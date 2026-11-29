@@ -512,6 +512,7 @@ export function Settings() {
   let tokenHudSub = '로컬 서버 연결 확인 필요';
   let tokenHudTone: 'ok' | 'warn' | 'danger' | 'neutral' = 'neutral';
   let tokenRemainingPct: number | null = null;
+  let tokenLifetimeUnknown = false;
 
   if (available) {
     if (connection.injection.phase === 'missing') {
@@ -548,17 +549,31 @@ export function Settings() {
         tokenHudSub = retrySeconds > 0 ? `재시도 대기 ${retrySeconds}초 남음` : '재조회 시 서버에서 자동 갱신';
         tokenHudTone = 'warn';
       } else if (tokenIssuedMs !== null && tokenIssuedMs > validServerNow) {
+        tokenLifetimeUnknown = true;
         tokenHudValue = '수명 미확인';
         tokenHudSub = `키 ${injectionLabel} · 토큰 발급 시각 역전 · 잔여율 미확인`;
         tokenHudTone = 'warn';
       } else {
+        tokenLifetimeUnknown = true;
         tokenHudValue = '수명 미확인';
         tokenHudSub = `키 ${injectionLabel} · 토큰 발급·만료 시각 미확인`;
         tokenHudTone = 'warn';
       }
     } else if (authentication.phase === 'expired') {
-      tokenHudValue = '만료·갱신 필요';
-      tokenHudSub = retrySeconds > 0 ? `재시도 대기 ${retrySeconds}초 남음` : '재조회 시 서버에서 자동 갱신';
+      const expiredWindowInconsistent = tokenIssuedMs === null
+        || tokenValidUntilMs === null
+        || tokenIssuedMs >= tokenValidUntilMs
+        || tokenIssuedMs > validServerNow;
+      tokenRemainingPct = null;
+      const baseAction = retrySeconds > 0 ? `재시도 대기 ${retrySeconds}초 남음` : '재조회 시 서버에서 자동 갱신';
+      if (expiredWindowInconsistent) {
+        tokenLifetimeUnknown = true;
+        tokenHudValue = '만료·갱신 필요 · 수명 미확인';
+        tokenHudSub = `${baseAction} · 발급·만료 시각 불명/모순으로 수명 미확인`;
+      } else {
+        tokenHudValue = '만료·갱신 필요';
+        tokenHudSub = baseAction;
+      }
       tokenHudTone = 'warn';
     } else if (authentication.phase === 'loading') {
       tokenHudValue = '인증 진행 중';
@@ -672,25 +687,42 @@ export function Settings() {
     }
   }
 
-  // 4) 공통 위험·긴급정지·불명 건수
+  // 4) 공통 위험·긴급정지·불명 건수 및 당일 KIS 주문 대조 3상태 (reconciled / unreconciled / unknown)
+  type OrdersReconcileState = 'reconciled' | 'unreconciled' | 'unknown';
+  const ordersReconcileStatus: OrdersReconcileState = !available || paperRisk == null
+    ? 'unknown'
+    : paperRisk.orders === null
+      ? 'unreconciled'
+      : 'reconciled';
+  const ordersReconciledAtKst = ordersReconcileStatus === 'reconciled' && paperRisk?.orders
+    ? formatKstTime(paperRisk.orders.observedAt)
+    : null;
+  const hubOrdersReconcileText = !available
+    ? '미대조 (서버 상태 미확인)'
+    : ordersReconcileStatus === 'reconciled'
+      ? (ordersReconciledAtKst ?? '없음')
+      : ordersReconcileStatus === 'unreconciled'
+        ? '미대조'
+        : '주문 대조 미확인';
+
   let riskHudValue = '미확인';
   let riskHudSub = '긴급정지·불명·주문 대조 미확인';
   let riskHudTone: 'ok' | 'warn' | 'danger' | 'neutral' = 'neutral';
 
   if (available) {
     riskHudValue = state.risk.halted ? '긴급정지 켜짐' : '긴급정지 꺼짐';
-    const unresolvedText = paperRisk === undefined
+    const unresolvedText = paperRisk == null
       ? '불명·전송 중 미확인'
       : `불명·전송 중 ${paperRisk.unresolvedCount}건`;
-    const ordersReconcileText = paperRisk === undefined
+    const ordersReconcileText = ordersReconcileStatus === 'unknown'
       ? '당일 주문 대조 미확인'
-      : paperRisk.orders === null
+      : ordersReconcileStatus === 'unreconciled'
         ? '당일 주문 미대조'
-        : `당일 주문 ${paperRisk.orders.rows.length}건 대조`;
+        : `당일 주문 ${paperRisk!.orders!.rows.length}건 대조`;
     riskHudSub = `${unresolvedText} · ${ordersReconcileText}`;
-    if (state.risk.halted || (paperRisk !== undefined && paperRisk.unresolvedCount > 0)) {
+    if (state.risk.halted || (paperRisk != null && paperRisk.unresolvedCount > 0)) {
       riskHudTone = 'danger';
-    } else if (paperRisk === undefined || paperRisk.orders === null) {
+    } else if (ordersReconcileStatus !== 'reconciled') {
       riskHudTone = 'warn';
     } else {
       riskHudTone = 'ok';
@@ -769,7 +801,7 @@ export function Settings() {
       else if (privateState.holdingSort === 'return-desc') cmp = compareNullableDesc(a.returnRate, b.returnRate);
       else if (privateState.holdingSort === 'weight-desc') {
         if (a.priced !== b.priced) cmp = a.priced ? -1 : 1;
-        else cmp = compareNullableDesc(a.weight ?? a.evalValue, b.weight ?? b.evalValue);
+        else if (a.weight !== null && b.weight !== null) cmp = compareNullableDesc(a.weight, b.weight);
       }
       return cmp !== 0 ? cmp : a.index - b.index;
     });
@@ -892,10 +924,21 @@ export function Settings() {
         maxPosition: live ? state.risk.maxPosition : null,
         dailyLoss: live ? state.risk.dailyLoss : null,
         paperManualMaxQty: live ? (state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY) : null,
-        unresolvedCount: live && paperRisk !== undefined ? paperRisk.unresolvedCount : null,
-        ordersReconciledAtKst: live
-          ? (paperRisk?.orders ? formatKstTime(paperRisk.orders.observedAt) : '미대조')
-          : null,
+        unresolvedCount: live && paperRisk != null ? paperRisk.unresolvedCount : null,
+        ordersReconciliation: {
+          status: ordersReconcileStatus,
+          reconciled: ordersReconcileStatus === 'reconciled'
+            ? true
+            : ordersReconcileStatus === 'unreconciled'
+              ? false
+              : null,
+          observedAtKst: ordersReconciledAtKst,
+        },
+        ordersReconciledAtKst: ordersReconcileStatus === 'reconciled'
+          ? ordersReconciledAtKst
+          : ordersReconcileStatus === 'unreconciled'
+            ? '미대조'
+            : null,
       },
       strategies: {
         kis: live ? kisStrategies.length : null,
@@ -994,7 +1037,11 @@ export function Settings() {
         : '최초 서버 응답 미수신';
     const missingSummary = d.stages.missingCount === null ? '미확인' : `${d.stages.missingCount}건`;
     const pagesSummary = d.stages.balancePages === null ? '확인 페이지 미확인' : `${d.stages.balancePages}페이지`;
-    const tokenPctSummary = d.stages.tokenRemainingPct === null ? '잔여율 미확인' : `잔여 ${d.stages.tokenRemainingPct}%`;
+    const tokenPctSummary = d.stages.tokenRemainingPct !== null
+      ? `잔여 ${d.stages.tokenRemainingPct}%`
+      : tokenLifetimeUnknown
+        ? '수명·잔여율 미확인'
+        : '잔여율 미확인';
     const realtimeOrderText = d.realtime.ordersAllowed === null
       ? '주문 허용 미확인'
       : d.realtime.ordersAllowed
@@ -1003,6 +1050,11 @@ export function Settings() {
     const realtimeCodeText = d.realtime.ordersAllowed === null && d.realtime.code === null
       ? '미확인'
       : (d.realtime.code ?? '구독 없음');
+    const ordersReconcileMarkdown = d.risk.ordersReconciliation.status === 'reconciled'
+      ? `주문 대조 ${d.risk.ordersReconciliation.observedAtKst ?? '없음'}`
+      : d.risk.ordersReconciliation.status === 'unreconciled'
+        ? '주문 대조 미대조'
+        : '주문 대조 미확인';
     const balanceLine = d.balanceSummary
       ? `- 모의 잔고 (${d.balanceSummary.observedStatus}): 예수금 ${won(d.balanceSummary.cash)}원 · 화면 총평가자산 ${d.balanceSummary.computedTotalEquity !== null ? `${won(d.balanceSummary.computedTotalEquity)}원` : '평가 불가'} · KIS 참고 총평가액 ${won(d.balanceSummary.kisReferenceTotalEquity)}원 · 보유 ${d.balanceSummary.holdingCount}종목`
       : d.available
@@ -1016,7 +1068,7 @@ export function Settings() {
       `- 연결 요약: ${d.connectionSummary}`,
       `- 3단계 점검: 키·계좌=${d.stages.injectionLabel} (누락 ${missingSummary}) / 인증=${d.stages.authLabel} (${tokenPctSummary}) / 잔고=${d.stages.balanceLabel} (${pagesSummary})`,
       `- 실시간 게이트: ${d.realtime.phaseLabel} · 종목 ${realtimeCodeText} · ${realtimeOrderText}`,
-      `- 공통 위험: ${d.risk.halted === null ? '미확인' : d.risk.halted ? '긴급정지 켜짐' : '긴급정지 꺼짐'} · 불명·전송 중 ${d.risk.unresolvedCount === null ? '미확인' : `${d.risk.unresolvedCount}건`} · 주문 대조 ${d.risk.ordersReconciledAtKst ?? '미확인'}`,
+      `- 공통 위험: ${d.risk.halted === null ? '미확인' : d.risk.halted ? '긴급정지 켜짐' : '긴급정지 꺼짐'} · 불명·전송 중 ${d.risk.unresolvedCount === null ? '미확인' : `${d.risk.unresolvedCount}건`} · ${ordersReconcileMarkdown}`,
       balanceLine,
       `- 최근 KIS 연결 이력: ${d.recentKisEventsCount === null ? '미확인' : `${d.recentKisEventsCount}건`}`,
       '- 보안 경계: 비밀값 0바이트 포함 (API 키·시크릿·계좌번호·토큰 제외)',
@@ -1569,7 +1621,7 @@ export function Settings() {
               <dl className="settings-hub-list">
                 <div><dt>KIS 모의 전략</dt><dd>{available ? `저장 ${kisStrategies.length}개 · 실행 중 ${kisStrategies.filter(s => s.active).length}개` : '미확인'}</dd></div>
                 <div><dt>로컬 DEMO 전략</dt><dd>{available ? `저장 ${demoStrategies.length}개 · 실행 중 ${demoStrategies.filter(s => s.active).length}개` : '미확인'}</dd></div>
-                <div><dt>당일 KIS 주문 대조</dt><dd>{available && paperRisk?.orders ? formatKstTime(paperRisk.orders.observedAt) : '미대조'}</dd></div>
+                <div><dt>당일 KIS 주문 대조</dt><dd>{hubOrdersReconcileText}</dd></div>
               </dl>
               <div className="settings-hub-links">
                 <Link className="text-link" to="/settings/trading">매매 설정 · 전용 계약 ↗</Link>

@@ -912,9 +912,10 @@ test('settings renders asset allocation bar, equity diff, holding metrics, multi
   await expect(holdings.nth(1)).toContainText('삼성전자');
   await expect(holdings.nth(2)).toContainText('미평가종목');
 
+  // When weight is unavailable due to an unpriced holding, weight-desc keeps priced holdings in original order and moves unpriced last
   await sortSelect.selectOption('weight-desc');
-  await expect(holdings.nth(0)).toContainText('KODEX 200');
-  await expect(holdings.nth(1)).toContainText('삼성전자');
+  await expect(holdings.nth(0)).toContainText('삼성전자');
+  await expect(holdings.nth(1)).toContainText('KODEX 200');
   await expect(holdings.nth(2)).toContainText('미평가종목');
 });
 
@@ -1262,6 +1263,110 @@ test('settings blocks false 100% token gauge on missing or future-reverted token
   await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
   const missingJson = JSON.parse(await readFile((await (await missingJsonPromise).path())!, 'utf8'));
   expect(missingJson.stages.tokenRemainingPct).toBeNull();
+
+  // Expired (validUntil <= serverNow) AND inconsistent issuedAt >= validUntil
+  state.connection.authentication = {
+    phase: 'ready',
+    lastSuccessAt: iso(-5000),
+    validUntil: iso(-10_000),
+    retryAt: null,
+    failure: null,
+  };
+  state.status.observedAt = state.status.lastSuccessAt = iso(2000);
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+
+  await expect(tokenCard).toContainText('만료·갱신 필요');
+  await expect(tokenCard).toContainText('수명 미확인');
+  await expect(tokenCard.locator('.settings-meter-track')).toHaveCount(0);
+
+  const expiredInconsistentJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const expiredInconsistentJson = JSON.parse(await readFile((await (await expiredInconsistentJsonPromise).path())!, 'utf8'));
+  expect(expiredInconsistentJson.stages.tokenRemainingPct).toBeNull();
+
+  // Expired (validUntil <= serverNow) AND missing issuedAt (null)
+  state.connection.authentication = {
+    phase: 'ready',
+    lastSuccessAt: null,
+    validUntil: iso(-10_000),
+    retryAt: null,
+    failure: null,
+  };
+  state.status.observedAt = state.status.lastSuccessAt = iso(3000);
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+
+  await expect(tokenCard).toContainText('만료·갱신 필요');
+  await expect(tokenCard).toContainText('수명 미확인');
+  await expect(tokenCard.locator('.settings-meter-track')).toHaveCount(0);
+
+  const expiredMissingJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const expiredMissingJson = JSON.parse(await readFile((await (await expiredMissingJsonPromise).path())!, 'utf8'));
+  expect(expiredMissingJson.stages.tokenRemainingPct).toBeNull();
+});
+
+test('settings separates missing paperRisk snapshot from explicit paperRisk.orders === null across hub, JSON, and Markdown', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copied?: string }).__copied = text;
+        },
+      },
+    });
+  });
+
+  const state = snapshot();
+  const now = new Date().toISOString();
+  state.status.observedAt = now;
+  state.status.lastSuccessAt = now;
+  state.paperRisk = undefined;
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  const strategyCard = page.getByLabel('전략 계약 및 데이터 운영 현황', { exact: true });
+  const orderReconcileDd = strategyCard.locator('div', { hasText: '당일 KIS 주문 대조' }).locator('dd');
+
+  // 1) Online + paperRisk === undefined -> unknown (never confirmed as 미대조)
+  await expect(orderReconcileDd).toHaveText('주문 대조 미확인');
+  await expect(orderReconcileDd).not.toContainText('미대조');
+
+  const unknownJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const unknownJson = JSON.parse(await readFile((await (await unknownJsonPromise).path())!, 'utf8'));
+  expect(unknownJson.risk.ordersReconciliation).toEqual({
+    status: 'unknown',
+    reconciled: null,
+    observedAtKst: null,
+  });
+  expect(unknownJson.risk.ordersReconciledAtKst).toBeNull();
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const unknownMd = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+  expect(unknownMd).toContain('주문 대조 미확인');
+  expect(unknownMd).not.toContain('주문 대조 미대조');
+
+  // 2) Online + paperRisk.orders === null -> explicit unreconciled (미대조)
+  state.paperRisk = { day: '20261128', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null };
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+
+  await expect(orderReconcileDd).toHaveText('미대조');
+
+  const unreconciledJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const unreconciledJson = JSON.parse(await readFile((await (await unreconciledJsonPromise).path())!, 'utf8'));
+  expect(unreconciledJson.risk.ordersReconciliation).toEqual({
+    status: 'unreconciled',
+    reconciled: false,
+    observedAtKst: null,
+  });
+  expect(unreconciledJson.risk.ordersReconciledAtKst).toBe('미대조');
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const unreconciledMd = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+  expect(unreconciledMd).toContain('주문 대조 미대조');
 });
 
 test('settings flags inverted sellable > qty as unknown on screen and CSV instead of confirming inverted quantity or 0 locked', async ({ page }) => {
