@@ -143,8 +143,8 @@ export function TradingSettingsHelpPanel({
             <h4>비교표(Diff) 확인 · 고정 · 별도 서버 기동</h4>
             <p>
               검토 단계에서 이전 고정본 또는 기본 정책 대비 변경 항목을 대조한 뒤 <strong>다음 실행 고정</strong>으로
-              전용 원장·JSON 파일을 생성합니다. 이후 별도 터미널에서 안내된 환경변수로 서버를 시작하면 읽기 전용
-              원장으로 적용됩니다.
+              전용 원장·JSON 파일을 생성합니다. 이후 별도 터미널·포트(<code>STOCK_PORT</code>)에서 watch·개발 서버 없이{' '}
+              <code>npm start</code>로 실행하면 읽기 전용 원장으로 적용됩니다.
             </p>
           </li>
         </ol>
@@ -265,9 +265,12 @@ export function TradingSettingsHelpPanel({
           <article className="ts-help-card">
             <h4>Q. 고정 파일 기동 명령과 로컬 진단 백업에 비밀값이 포함되나요?</h4>
             <p>
-              아니요. 기동 명령은 Infisical(<code>dev /kis</code>) 주입 플레이스홀더만 제시하며, 로컬 진단 JSON 다운로드와
-              Markdown 복사는 화이트리스트 표시 필드만 브라우저 내부에서 직렬화합니다(비밀값·토큰·계좌번호·주문번호{' '}
-              <strong>0바이트</strong>, 서버 쓰기 0건). 서버 기준 시각이 없으면 파일명에 <code>undated</code>를 사용합니다.
+              아니요. 기동 명령은 기본 일반 원장(<code>.local/workspace.sqlite</code>) 폴더 기준 <code>.local/</code>{' '}
+              예시 경로와 Infisical(<code>dev /kis</code>) 주입 플레이스홀더로 별도 터미널·포트(<code>STOCK_PORT</code>)에서
+              watch·개발 서버 없이 <code>npm start</code>를 실행하도록 안내합니다(전략 계약 실행 시{' '}
+              <code>KIS_WS_APPROVAL_KEY</code> 등 실시간 접속키 환경 별도 필요). 로컬 진단 JSON 다운로드와 Markdown 복사는
+              화이트리스트 표시 필드만 브라우저 내부에서 직렬화합니다(비밀값·토큰·계좌번호·주문번호 <strong>0바이트</strong>,
+              서버 쓰기 0건). 서버 기준 시각이 없으면 파일명에 <code>undated</code>를 사용합니다.
             </p>
           </article>
           <article className="ts-help-card">

@@ -642,16 +642,49 @@ test('목차 허브 4카드 HUD(온라인·오프라인 미확인 분리)와 모
   await expect(hud.getByLabel('저장 KIS 전략 호환 분포 카드')).toContainText('실시간 SMA 1 · 확정 일봉 1 · KIS 차단 1');
   await expect(hud.getByLabel('초안·고정본·한도 드리프트 현황 카드')).toContainText('한도 변경 · 재저장 필요');
 
-  // 2) 모든 뷰의 빠른 이동 #id 링크 목적지 DOM 실존 검증 (데드 #id 0개)
-  for (const path of ['/settings/trading', '/settings/trading/general', '/settings/trading/once/1', '/settings/trading/once/3']) {
-    await page.goto(path);
-    const deadHashes = await page.evaluate(() => {
+  // 2) 모든 뷰의 실제 로드 완료 후 빠른 이동 #id 링크 양성 건수·DOM 실존·포커스 이동 검증 (M2 · L4b)
+  const routeChecks: { path: string; ready: () => ReturnType<typeof page.locator>; focusLinkName?: string; expectedFocusId?: string }[] = [
+    {
+      path: '/settings/trading',
+      ready: () => page.getByRole('region', { name: '매매 설정 실행 준비 건전성 요약' }),
+      focusLinkName: '설정 메뉴',
+      expectedFocusId: 'ts-workflows',
+    },
+    {
+      path: '/settings/trading/general',
+      ready: () => page.getByLabel('주문당 수량 상한 (주)'),
+      focusLinkName: '금액 한도',
+      expectedFocusId: 'ts-general-risk',
+    },
+    {
+      path: '/settings/trading/once/1',
+      ready: () => page.getByRole('navigation', { name: '매매 설정 3단계 진행' }),
+      focusLinkName: '사전 점검',
+      expectedFocusId: 'ts-preflight',
+    },
+    {
+      path: '/settings/trading/once/3',
+      ready: () => page.locator('#ts-comparison'),
+      focusLinkName: '변경 비교',
+      expectedFocusId: 'ts-comparison',
+    },
+  ];
+  for (const rc of routeChecks) {
+    await page.goto(rc.path);
+    await expect(rc.ready()).toBeVisible();
+    const anchorAudit = await page.evaluate(() => {
       const links = [...document.querySelectorAll('.ts-quick-nav a[href^="#"]')];
-      return links
+      const dead = links
         .map(a => a.getAttribute('href')?.replace(/^#/, '') ?? '')
         .filter(id => !id || !document.getElementById(id));
+      return { total: links.length, dead };
     });
-    expect(deadHashes, `dead hash links on ${path}`).toEqual([]);
+    expect(anchorAudit.total, `expected >0 hash links on ${rc.path}`).toBeGreaterThan(0);
+    expect(anchorAudit.dead, `dead hash links on ${rc.path}`).toEqual([]);
+    if (rc.focusLinkName && rc.expectedFocusId) {
+      await page.getByRole('navigation', { name: '매매 설정 빠른 이동' }).getByRole('link', { name: rc.focusLinkName, exact: true }).click();
+      await expect(page.locator(`#${rc.expectedFocusId}`)).toBeFocused();
+    }
   }
 
   // 3) 오프라인(!available) 시 HUD와 목차 카드가 미확인으로 정직하게 분리됨
@@ -700,6 +733,20 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
       lastSignal: 'hold',
       lastTick: -1,
       rule: { kind: 'volatility_breakout', k: 0.5, useAdaptiveNoise: false, noiseLookback: 20, trendMaPeriod: 20, holdDays: 1 },
+    },
+    {
+      id: 'kis-sma-110',
+      name: '장기 110 SMA',
+      environment: 'kis-paper',
+      code: '005930',
+      fast: 5,
+      slow: 110,
+      qty: 1,
+      revision: 1,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      rule: { kind: 'ma_crossover', maType: 'sma', fast: 5, slow: 110 },
     },
   ];
 
@@ -767,11 +814,15 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await page.getByRole('button', { name: '정책 기본값 복원' }).click();
   await expect(preflight).toContainText('정책 조합 유효');
 
-  // 2) strategy: 호환 분류 + 기간 교집합 없음 + maxOrderAmount > maxTotalAmount + 외부 데이터 2건 미확인
+  // 2) strategy: 호환 분류(백테스트 전용 vs 주기 초과 구분 · L5b) + 기간 교집합 + maxOrderAmount > maxTotalAmount + 외부 데이터 2건 미확인
   await page.goto('/settings/trading/strategy/1?strategy=kis-vb-block');
-  await expect(preflight).toContainText('KIS 차단');
+  await expect(preflight).toContainText('KIS 계약 차단 · 백테스트 전용');
   await expect(preflight).toContainText('외부 미확인 2건');
   await expect(preflight.getByRole('link', { name: /일봉 현황\(\/data\)/ })).toHaveAttribute('href', '/data');
+
+  await page.getByLabel('저장 KIS 전략').selectOption('kis-sma-110');
+  await expect(preflight).toContainText('KIS 계약 차단 · 주기 초과');
+  await expect(preflight).not.toContainText('KIS 계약 차단 · 백테스트 전용');
 
   await page.getByLabel('저장 KIS 전략').selectOption('kis-sma-ok');
   await expect(preflight).toContainText('실시간 기본 SMA');
@@ -784,6 +835,7 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await page.getByLabel('종료 (KST)').fill('2026-12-07T15:00');
   await expect(preflight).toContainText('향후 평일 KRX 교집합 확인');
   await page.getByRole('button', { name: '한도·조건으로' }).click();
+  await expect(page.getByRole('group', { name: '안전 프리셋 및 정책 복원' })).toBeVisible();
   await page.getByLabel('주문당 최대 금액 (원)').fill('300000');
   await page.getByLabel('매수·매도 합산 한도 (원)').fill('200000');
   await expect(preflight).toContainText('주문당 최대 금액(300,000원)이 매수·매도 합산 한도(200,000원)보다 큽니다');
@@ -846,7 +898,9 @@ test('일반 한도(/general) 역전 경고, 미고정 초안 연쇄 영향 예�
   await page.getByLabel('1회 주문 한도 (원)', { exact: true }).fill('500000');
   await page.getByLabel('공통 손실 한도 (원)', { exact: true }).fill('300000');
   const warn = page.getByLabel('한도 논리 역전 주의');
-  await expect(warn).toContainText('1회 주문 한도가 종목별 최대 투자금보다 큽니다');
+  await expect(warn).toContainText(
+    '1회 주문 한도가 종목별 최대 투자금보다 큽니다. 매수 시 종목별 최대 투자금이 더 낮은 상한으로 작동해 1회 주문 한도 전액을 쓸 수 없습니다.',
+  );
   await expect(warn).toContainText('공통 손실 한도가 종목별 최대 투자금보다 큽니다');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
@@ -898,22 +952,28 @@ test('3단계 Diff 변경 건수·하이라이트·기본 행 초기 접힘과 �
   });
 
   await page.goto('/settings/trading/once/3');
-  const diffSummary = page.getByLabel('변경 항목 요약');
+  const diffSummary = page.getByRole('group', { name: '변경 항목 요약' });
   await expect(diffSummary).toContainText('이전 고정본 대비 변경');
   await expect(page.locator('tr.ts-diff-row')).not.toHaveCount(0);
   await expect(page.getByRole('row', { name: /고정 단가/ })).toContainText('해제');
   await expect(page.getByRole('row', { name: /KIS 응답 대기/ })).toHaveCount(0);
 
-  // 고정 파일 경로 및 기동 명령 복사 (시크릿 0바이트)
+  // 고정 파일 경로 및 기동 명령 복사 (npm start 통일 · 시크릿 0바이트 · M1)
   await page.getByText('다음 실행에 사용할 고정 파일').click();
+  await expect(page.locator('.ts-cmd-note')).toContainText('.local/workspace.sqlite');
+  await expect(page.locator('.ts-cmd-note')).toContainText('STOCK_PORT');
+  await expect(page.locator('.ts-cmd-note')).toContainText('npm start');
+  await expect(page.locator('.ts-cmd-note')).toContainText('KIS_WS_APPROVAL_KEY');
   await page.getByRole('button', { name: '고정 파일 경로 복사' }).click();
   await page.getByRole('button', { name: '기동 명령 예시 복사' }).click();
   const copiedList = await page.evaluate(
     () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [],
   );
   expect(copiedList[0]).toBe('trading-runs/approval-fixed-demo-id/approval-fixed-run-id.json');
-  expect(copiedList[1]).toContain('KIS_PAPER_APPROVAL_FILE=');
-  expect(copiedList[1]).toContain('infisical secrets-manager run --env dev --path /kis');
+  expect(copiedList[1]).toBe(
+    'KIS_PAPER_APPROVAL_FILE=".local/trading-runs/approval-fixed-demo-id/approval-fixed-run-id.json" infisical secrets-manager run --env dev --path /kis -- npm start',
+  );
+  expect(copiedList[1]).not.toContain('npm run dev');
   expect(copiedList[1]).not.toContain('KIS_APP_SECRET');
   expect(writes).toEqual([]);
 });
@@ -970,6 +1030,7 @@ test('로컬 진단 백업(카나리 양성 대조·비밀값 0바이트·클립
   });
 
   let stateMode: 'live' | 'null-clock' | 'fail-500' = 'live';
+  let settingsFail = false;
   const writes: string[] = [];
   await page.route('**/api/**', route => {
     const req = route.request();
@@ -981,7 +1042,10 @@ test('로컬 진단 백업(카나리 양성 대조·비밀값 0바이트·클립
       if (stateMode === 'null-clock') payload.status.observedAt = null;
       return route.fulfill({ json: payload });
     }
-    if (path === '/api/trading-settings') return route.fulfill({ json: { active: null, plans: {}, canFix: true } });
+    if (path === '/api/trading-settings') {
+      if (settingsFail) return route.fulfill({ status: 503, json: { error: `설정 오류 ${CANARY}` } });
+      return route.fulfill({ json: { active: null, plans: {}, canFix: true } });
+    }
     return route.abort();
   });
 
@@ -1045,6 +1109,26 @@ test('로컬 진단 백업(카나리 양성 대조·비밀값 0바이트·클립
   expect(offlineMd).toContain('공통 한도·긴급정지: 미확인');
   expect(offlineMd).toContain('저장 KIS 전략 호환 분포: 미확인');
   expect(offlineMd).not.toContain(CANARY);
+
+  // 4) /api/trading-settings 503 조회 실패 뷰에서도 로컬 진단 백업(dataState: 'failed') 동작 및 카나리 0바이트 검증 (L5a)
+  stateMode = 'live';
+  settingsFail = true;
+  await page.goto('/settings/trading');
+  await expect(page.getByRole('alert')).toContainText('매매 설정 조회 실패');
+  const failedJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const failedJsonText = await readFile((await (await failedJsonPromise).path())!, 'utf8');
+  const failedJson = JSON.parse(failedJsonText);
+  expect(failedJson.dataState).toBe('failed');
+  expect(failedJson.ledger).toEqual({ mode: 'unknown', canFix: null });
+  expect(failedJson.plans).toEqual({ once: null, strategy: null });
+  expect(failedJson.securityBoundary.secretBytesExported).toBe(0);
+  expect(failedJsonText).not.toContain(CANARY);
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const failedMd = await page.evaluate(() => (window as unknown as { __clip?: string }).__clip ?? '');
+  expect(failedMd).toContain('매매 설정 조회 실패');
+  expect(failedMd).not.toContain(CANARY);
   expect(writes).toEqual([]);
 });
 
@@ -1078,6 +1162,7 @@ test('data.active 전용 읽기 전용 화면의 사용량 프로그레스 바·
 
   await page.goto('/settings/trading');
   await expect(page.getByText('전용 실행 원장 · 읽기 전용')).toBeVisible();
+  await expect(page.getByRole('group', { name: '전용 원장 누적 사용량' })).toBeVisible();
   await expect(page.getByRole('progressbar', { name: '전송 시도 사용률' })).toHaveAttribute('aria-valuenow', '50');
   await expect(page.getByRole('progressbar', { name: '누적 금액 사용률' })).toHaveAttribute('aria-valuenow', '50');
 
@@ -1135,19 +1220,148 @@ test('매매 설정 전 하위 뷰가 4뷰포트(320·390·768·1440px)에서 �
     { width: 768, height: 1024 },
     { width: 1440, height: 960 },
   ];
-  const routes = ['/settings/trading', '/settings/trading/general', '/settings/trading/once/1', '/settings/trading/once/3'];
+  const routes: { path: string; ready: () => ReturnType<typeof page.locator> }[] = [
+    { path: '/settings/trading', ready: () => page.getByRole('region', { name: '매매 설정 실행 준비 건전성 요약' }) },
+    { path: '/settings/trading/general', ready: () => page.getByLabel('주문당 수량 상한 (주)') },
+    { path: '/settings/trading/once/1', ready: () => page.getByRole('navigation', { name: '매매 설정 3단계 진행' }) },
+    { path: '/settings/trading/once/3', ready: () => page.locator('#ts-comparison') },
+  ];
 
   for (const vp of viewports) {
     await page.setViewportSize(vp);
     for (const route of routes) {
-      await page.goto(route);
+      await page.goto(route.path);
+      await expect(route.ready()).toBeVisible();
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-      expect(overflow, `${route} @ ${vp.width}x${vp.height}`).toBeLessThanOrEqual(0);
+      expect(overflow, `${route.path} @ ${vp.width}x${vp.height}`).toBeLessThanOrEqual(0);
     }
-    // 도움말 열림 상태에서도 오버플로 0px 검증
+    // 도움말 열림 상태에서도 실제 로드 완료 후 오버플로 0px 검증 (M2)
     await page.goto('/settings/trading');
+    await expect(page.getByRole('region', { name: '매매 설정 실행 준비 건전성 요약' })).toBeVisible();
     await page.getByRole('button', { name: '매매 설정 사용방법', exact: true }).click();
+    await expect(page.getByRole('region', { name: '매매 설정 사용방법 도움말' })).toBeVisible();
     const overflowWithHelp = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflowWithHelp, `help open @ ${vp.width}x${vp.height}`).toBeLessThanOrEqual(0);
   }
+});
+
+test('불가능 날짜(2026-02-30) RangeError 방어·serverNow 상한 가드·연휴 시작 전략 기간 교집합 탐색을 검증한다', async ({
+  page,
+}) => {
+  const {
+    MAX_VALID_SERVER_NOW_MS,
+    buildFixedLaunchCommand,
+    evaluateOncePreflight,
+    formatServerFileStamp,
+    formatServerNowKst,
+    getValidServerNow,
+    isValidCalendarDate,
+  } = await import('../../src/pages/trading-settings-helpers');
+  const { defaultOncePolicy } = await import('../../shared/trading-policy');
+
+  // L1 & L2 순수 경계 검증
+  expect(isValidCalendarDate('2026-02-30')).toBe(false);
+  expect(isValidCalendarDate('2026-02-28')).toBe(true);
+  expect(isValidCalendarDate('2024-02-29')).toBe(true);
+  expect(isValidCalendarDate('2026-02-29')).toBe(false);
+
+  for (const invalid of [0, -1, -1000, NaN, Infinity, -Infinity, 8.64e15, MAX_VALID_SERVER_NOW_MS + 1, null, undefined]) {
+    expect(getValidServerNow(invalid)).toBeNull();
+  }
+  expect(getValidServerNow(MAX_VALID_SERVER_NOW_MS)).toBe(MAX_VALID_SERVER_NOW_MS);
+  expect(() => formatServerFileStamp(MAX_VALID_SERVER_NOW_MS)).not.toThrow();
+  expect(formatServerFileStamp(getValidServerNow(8.64e15))).toBe('undated');
+  expect(formatServerNowKst(getValidServerNow(8.64e15))).toBe('기준 시각 미확인');
+
+  // M1 전략 고정 명령 npm start 검증
+  expect(buildFixedLaunchCommand('strategy', 'd1', 'r1')).toBe(
+    'KIS_STRATEGY_CONTRACT_FILE=".local/trading-runs/strategy-d1/strategy-r1.json" infisical secrets-manager run --env dev --path /kis -- npm start',
+  );
+
+  // L1 불가능 날짜 sessionStorage 주입 -> 브라우저 RangeError 크래시 0건 + 차단 표시
+  const chuseokEpoch = Date.UTC(2026, 8, 24, 0, 0, 0); // 2026-09-24 09:00 KST (추석 연휴 목요일)
+  const chuseokIso = new Date(chuseokEpoch).toISOString();
+  const state = snapshot();
+  state.status.observedAt = chuseokIso;
+  state.status.lastSuccessAt = chuseokIso;
+  state.strategies = [
+    {
+      id: 'kis-chuseok-sma',
+      name: '추석 교집합 SMA',
+      environment: 'kis-paper',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      revision: 1,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      rule: { kind: 'ma_crossover', maType: 'sma', fast: 5, slow: 20 },
+    },
+  ];
+  const preflightBadDate = evaluateOncePreflight(
+    {
+      kind: 'once',
+      date: '2026-02-30',
+      code: '005930',
+      orderType: 'limit',
+      maxQty: 1,
+      maxAmount: 100_000,
+      allowExistingHolding: false,
+      cancelProbe: false,
+      policy: defaultOncePolicy('2026-02-30'),
+    },
+    state,
+    true,
+    chuseokEpoch,
+  );
+  expect(preflightBadDate.blockCount).toBeGreaterThan(0);
+
+  const pageErrors: string[] = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/trading-settings', route => route.fulfill({ json: { active: null, plans: {}, canFix: true } }));
+
+  const badDraft = {
+    base: null,
+    terms: {
+      kind: 'once' as const,
+      date: '2026-02-30',
+      code: '005930',
+      orderType: 'limit' as const,
+      maxQty: 1,
+      maxAmount: 100_000,
+      allowExistingHolding: false,
+      cancelProbe: false,
+      policy: defaultOncePolicy('2026-02-30'),
+    },
+  };
+  await page.addInitScript(serialized => {
+    sessionStorage.setItem('trading-draft-fixture-server-once', serialized);
+  }, JSON.stringify(badDraft));
+
+  await page.goto('/settings/trading/once/1');
+  const preflight = page.getByRole('region', { name: '실시간 사전 점검' });
+  await expect(preflight).toBeVisible();
+  await expect(preflight).toContainText('유효하지 않은 날짜(2026-02-30)');
+  await expect(preflight).toContainText('차단');
+
+  await page.goto('/settings/trading/once/2');
+  await expect(preflight).toContainText('유효하지 않은 날짜(2026-02-30)');
+
+  // L3 추석 연휴 시작(2026-09-24~25 공휴일) + 후속 거래일(2026-09-28 월) 포함 -> warn 하향 없이 ok 교집합 확인
+  await page.goto('/settings/trading/strategy/1?strategy=kis-chuseok-sma');
+  await expect(page.getByRole('navigation', { name: '매매 설정 3단계 진행' })).toBeVisible();
+  await page.getByLabel('시작 (KST)').fill('2026-09-24T09:00');
+  await page.getByLabel('종료 (KST)').fill('2026-09-28T15:00');
+  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2026-09-28 09:00~15:00 KST');
+  await expect(preflight).not.toContainText('모두 2026년 KRX 공휴일입니다');
+
+  // 연휴 공휴일(2026-09-24~25)에만 걸치는 기간 -> 공휴일 주의 표시
+  await page.getByLabel('종료 (KST)').fill('2026-09-25T15:00');
+  await expect(preflight).toContainText('모두 2026년 KRX 공휴일입니다');
+
+  expect(pageErrors).toEqual([]);
 });

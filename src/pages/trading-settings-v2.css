@@ -18,6 +18,12 @@
   scroll-margin-top: 12px;
 }
 
+.ts-anchor:focus-visible {
+  outline: 3px solid #50bfb2;
+  outline-offset: 3px;
+  border-radius: 9px;
+}
+
 /* 상단 초슬림 1줄 컨트롤 바 (모바일 390x844 첫 뷰포트 ratio: 1 보존 최우선) */
 .ts-tools {
   display: flex;

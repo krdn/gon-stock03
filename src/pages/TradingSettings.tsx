@@ -329,8 +329,8 @@ function Comparison({
   }
 
   return (
-    <div id="ts-comparison" className="ts-comparison-wrap ts-anchor">
-      <div className="ts-diff-summary" aria-label="변경 항목 요약">
+    <div id="ts-comparison" className="ts-comparison-wrap ts-anchor" tabIndex={-1}>
+      <div className="ts-diff-summary" role="group" aria-label="변경 항목 요약">
         {previous ? (
           totalPreviousDiff > 0 ? (
             <>
@@ -370,7 +370,7 @@ function PreflightCard({ summary }: { summary: PreflightSummary }) {
   }
 
   return (
-    <section id="ts-preflight" className="panel ts-preflight ts-anchor" aria-label="실시간 사전 점검">
+    <section id="ts-preflight" className="panel ts-preflight ts-anchor" aria-label="실시간 사전 점검" tabIndex={-1}>
       <header className="ts-preflight-head">
         <div>
           <h3>실시간 사전 점검</h3>
@@ -388,7 +388,7 @@ function PreflightCard({ summary }: { summary: PreflightSummary }) {
       </header>
 
       {summary.effectiveCaps.length > 0 && (
-        <div className="ts-caps-box" aria-label="공통 한도 대비 실효 적용 상한">
+        <div className="ts-caps-box" role="group" aria-label="공통 한도 대비 실효 적용 상한">
           <h4>공통 한도 대비 실효 상한</h4>
           <dl className="ts-caps-grid">
             {summary.effectiveCaps.map(cap => (
@@ -451,7 +451,9 @@ function TradingToolsBar({
     const id = hash.replace(/^#/, '');
     const target = document.getElementById(id);
     if (target) {
+      if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
       target.scrollIntoView({ behavior: 'auto', block: 'start' });
+      target.focus({ preventScroll: true });
     }
   }
 
@@ -508,7 +510,12 @@ function DiagnosticBackupSection({
   feedback: string;
 }) {
   return (
-    <section id={id} className="panel ts-backup-panel ts-anchor" aria-label="로컬 진단 백업">
+    <section
+      id={id}
+      className="panel ts-backup-panel ts-anchor"
+      aria-label="로컬 진단 백업"
+      tabIndex={id ? -1 : undefined}
+    >
       <div className="ts-backup-head">
         <div>
           <h3>로컬 진단 백업</h3>
@@ -800,7 +807,7 @@ function Editor({
   const fixedFilePath = fixed && initial?.runId ? buildFixedFilePath(kind, initial.id, initial.runId) : '';
   const fixedLaunchCommand = fixed && initial?.runId ? buildFixedLaunchCommand(kind, initial.id, initial.runId) : '';
   const fixedLaunchPreview = fixed
-    ? `${kind === 'once' ? 'KIS_PAPER_APPROVAL_FILE' : 'KIS_STRATEGY_CONTRACT_FILE'}=".local/<위 고정 파일 경로>" infisical secrets-manager run --env dev --path /kis -- ${kind === 'once' ? 'npm run dev' : 'npm run dev:realtime'}`
+    ? `${kind === 'once' ? 'KIS_PAPER_APPROVAL_FILE' : 'KIS_STRATEGY_CONTRACT_FILE'}=".local/<위 고정 파일 경로>" infisical secrets-manager run --env dev --path /kis -- npm start`
     : '';
 
   async function handleCopyFixed(text: string, label: string) {
@@ -814,7 +821,7 @@ function Editor({
 
   return (
     <div className="ts-wizard-wrap">
-      <nav id="ts-stepper" className="ts-stepper ts-anchor" aria-label="매매 설정 3단계 진행">
+      <nav id="ts-stepper" className="ts-stepper ts-anchor" aria-label="매매 설정 3단계 진행" tabIndex={-1}>
         <ol>
           {stages.map((label, index) => {
             const num = index + 1;
@@ -1174,7 +1181,7 @@ function Editor({
               )}
               {step === 2 && terms.kind === 'once' && (
                 <>
-                  <div className="ts-preset-box" aria-label="안전 프리셋 및 정책 복원">
+                  <div className="ts-preset-box" role="group" aria-label="안전 프리셋 및 정책 복원">
                     <div className="ts-preset-row">
                       <button
                         type="button"
@@ -1329,7 +1336,7 @@ function Editor({
               )}
               {step === 2 && terms.kind === 'strategy' && (
                 <>
-                  <div className="ts-preset-box" aria-label="안전 프리셋 및 정책 복원">
+                  <div className="ts-preset-box" role="group" aria-label="안전 프리셋 및 정책 복원">
                     <div className="ts-preset-row">
                       <button
                         type="button"
@@ -1444,8 +1451,11 @@ function Editor({
                                 </button>
                               </div>
                               <p className="ts-cmd-note">
-                                별도 터미널 예시 명령 (Infisical <code>dev /kis</code> 주입 · 비밀값 0바이트 · 브라우저
-                                기동·주문 없음):
+                                <code>.local/</code>은 기본 일반 원장(<code>.local/workspace.sqlite</code>) 폴더 기준 예시
+                                경로입니다. 별도 터미널·포트(<code>STOCK_PORT=&lt;포트&gt;</code>)에서 watch·개발 서버 없이
+                                Infisical <code>dev /kis</code> 주입으로 <code>npm start</code>를 실행하세요(비밀값 0바이트 ·
+                                브라우저 기동·주문 없음 · 전략 실행 시 <code>KIS_WS_APPROVAL_KEY</code> 등 실시간 접속키 환경
+                                별도 필요).
                               </p>
                               <pre className="ts-cmd-block">
                                 <code>{fixedLaunchPreview}</code>
@@ -1699,6 +1709,7 @@ export function TradingSettings() {
       <div className="ts-shell">
         <TradingToolsBar
           quickNav={[
+            { type: 'hash', hash: '#ts-failed-backup', label: '진단 백업' },
             { type: 'route', to: '/settings', label: '연결·설정' },
             { type: 'route', to: '/data', label: '데이터 상태' },
           ]}
@@ -1711,6 +1722,12 @@ export function TradingSettings() {
         <div role="alert">
           매매 설정 조회 실패 <button onClick={() => refresh(n => n + 1)}>다시 조회</button>
         </div>
+        <DiagnosticBackupSection
+          id="ts-failed-backup"
+          onDownloadJson={handleDownloadDiagnosticJson}
+          onCopyMarkdown={() => void handleCopyDiagnosticMarkdown()}
+          feedback={diagnosticFeedback}
+        />
       </div>
     );
 
@@ -1786,7 +1803,7 @@ export function TradingSettings() {
           onCloseHelp={closeHelp}
         />
 
-        <div id="ts-active-summary" className="ts-anchor">
+        <div id="ts-active-summary" className="ts-anchor" tabIndex={-1}>
           <Panel
             title="현재 실행 조건"
             className="ts-active-panel"
@@ -1828,7 +1845,7 @@ export function TradingSettings() {
               ))}
             </dl>
             {data.usage && (
-              <div className="ts-usage-box" aria-label="전용 원장 누적 사용량">
+              <div className="ts-usage-box" role="group" aria-label="전용 원장 누적 사용량">
                 <p>
                   사용 {data.usage.attempts}회 · {won(data.usage.amount)}원
                 </p>
@@ -2037,7 +2054,7 @@ export function TradingSettings() {
           </article>
         </section>
 
-        <div id="ts-workflows" className="plan-menu ts-anchor">
+        <div id="ts-workflows" className="plan-menu ts-anchor" tabIndex={-1}>
           {(['general', 'once', 'strategy'] as const).map((k, i) => {
             const Icon = [SlidersHorizontal, ClipboardList, Workflow][i];
             const plan = k === 'general' ? null : data.plans[k]?.draft;
@@ -2088,7 +2105,7 @@ export function TradingSettings() {
           })}
         </div>
 
-        <div id="ts-troubleshoot" className="ts-bottom-stack ts-anchor">
+        <div id="ts-troubleshoot" className="ts-bottom-stack ts-anchor" tabIndex={-1}>
           <details className="panel ts-troubleshoot-details">
             <summary>테스트 중단 사유와 조치</summary>
             <div className="ts-troubleshoot-body">
@@ -2170,7 +2187,7 @@ export function TradingSettings() {
       <div className="plan-page">
         {section === 'general' ? (
           <>
-            <div id="ts-general-qty" className="ts-anchor">
+            <div id="ts-general-qty" className="ts-anchor" tabIndex={-1}>
               <PaperQuantitySetting saved={state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY} />
             </div>
             {from === 'paper' && (
@@ -2182,7 +2199,7 @@ export function TradingSettings() {
                 주문 입력으로 돌아가기
               </Link>
             )}
-            <div id="ts-general-risk" className="ts-anchor">
+            <div id="ts-general-risk" className="ts-anchor" tabIndex={-1}>
               <RiskLimitSettings />
             </div>
             {from === 'risk' && (
@@ -2196,6 +2213,7 @@ export function TradingSettings() {
                 className="panel ts-cascade-notice ts-anchor"
                 role="status"
                 aria-label="미고정 초안 연쇄 영향 안내"
+                tabIndex={-1}
               >
                 <h3>미고정 초안 연쇄 영향 예고</h3>
                 <p>

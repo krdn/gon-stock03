@@ -29,34 +29,74 @@ import {
 /** 한국 표준시(UTC+9) 밀리초 오프셋. */
 export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 
+/** ECMA Date 최대 유한 epoch ms(`±8.64e15`)에서 KST 오프셋을 뺀 안전 상한. */
+export const MAX_VALID_SERVER_NOW_MS = 8.64e15 - KST_OFFSET_MS;
+
+/** 전략 기간 교집합 탐색 시 순회할 최대 일수(장기 연휴를 포함해 후속 거래일 탐지). */
+const MAX_STRATEGY_SCAN_DAYS = 31;
+
 /**
  * `useWorkbench().serverNow`에서 유효한 양수 유한 epoch ms만 추출한다.
- * 기기 시계 폴백을 절대 수행하지 않는다.
+ * 기기 시계 폴백을 절대 수행하지 않으며, ECMA Date + KST 오프셋 상한 초과값도 차단한다.
  */
 export function getValidServerNow(serverNow: unknown): number | null {
-  return typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0 ? serverNow : null;
+  return (
+    typeof serverNow === 'number'
+    && Number.isFinite(serverNow)
+    && serverNow > 0
+    && serverNow <= MAX_VALID_SERVER_NOW_MS
+  )
+    ? serverNow
+    : null;
 }
 
-/** 유효 epoch ms를 KST `YYYY-MM-DDTHH:mm` 문자열로 변환한다. */
+/** `YYYY-MM-DD` 문자열이 실제 존재하는 달력 날짜인지 왕복 검증한다(`2026-02-30` 등 불가능 날짜 차단). */
+export function isValidCalendarDate(date: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const [y, m, d] = date.split('-').map(Number);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  const probe = new Date(Date.UTC(y, m - 1, d));
+  return (
+    Number.isFinite(probe.getTime())
+    && probe.getUTCFullYear() === y
+    && probe.getUTCMonth() === m - 1
+    && probe.getUTCDate() === d
+  );
+}
+
+/** 유효 epoch ms를 KST `YYYY-MM-DDTHH:mm` 문자열로 변환한다(범위 초과·NaN 시 빈 문자열). */
 export function kstFromMs(ms: number): string {
+  if (!Number.isFinite(ms) || Math.abs(ms + KST_OFFSET_MS) > 8.64e15) return '';
   return new Date(ms + KST_OFFSET_MS).toISOString().slice(0, 16);
 }
 
-/** 유효 epoch ms를 KST `YYYY-MM-DD` 날짜 문자열로 변환한다. */
+/** 유효 epoch ms를 KST `YYYY-MM-DD` 날짜 문자열로 변환한다(범위 초과·NaN 시 빈 문자열). */
 export function kstDateFromMs(ms: number): string {
+  if (!Number.isFinite(ms) || Math.abs(ms + KST_OFFSET_MS) > 8.64e15) return '';
   return new Date(ms + KST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
 /** ISO 타임스탬프를 KST `YYYY-MM-DDTHH:mm` 문자열로 변환한다. */
 export function kstFromIso(value: string): string {
-  const parsed = Date.parse(value);
+  const parsed = parseStrictIsoMs(value);
   return Number.isFinite(parsed) ? kstFromMs(parsed) : '';
+}
+
+/** ISO 타임스탬프를 파싱하되 `YYYY-MM-DD` 불가능 달력 날짜와 ECMA+KST 범위 초과를 거부한다. */
+function parseStrictIsoMs(value: string): number {
+  if (!value || typeof value !== 'string') return NaN;
+  const dateMatch = value.match(/^(\d{4}-\d{2}-\d{2})T/);
+  if (dateMatch && !isValidCalendarDate(dateMatch[1])) return NaN;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && Math.abs(parsed + KST_OFFSET_MS) <= 8.64e15 ? parsed : NaN;
 }
 
 /** KST `YYYY-MM-DDTHH:mm` 입력값을 UTC ISO 문자열로 변환한다. */
 export function isoFromKstInput(value: string): string {
+  const dateMatch = value.match(/^(\d{4}-\d{2}-\d{2})T/);
+  if (dateMatch && !isValidCalendarDate(dateMatch[1])) return '';
   const time = Date.parse(value + '+09:00');
-  return Number.isFinite(time) ? new Date(time).toISOString() : '';
+  return Number.isFinite(time) && Math.abs(time + KST_OFFSET_MS) <= 8.64e15 ? new Date(time).toISOString() : '';
 }
 
 /** ISO 타임스탬프를 표시용 `YYYY-MM-DD HH:mm KST`로 변환한다. */
@@ -67,14 +107,16 @@ export function formatLocalKstTime(value: string): string {
 
 /** 유효한 `serverNow`를 한국시간 로캘 문자열로, 무효 시 `'기준 시각 미확인'`으로 변환한다. */
 export function formatServerNowKst(validServerNow: number | null): string {
-  if (validServerNow === null) return '기준 시각 미확인';
-  return new Date(validServerNow).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' });
+  const safeNow = getValidServerNow(validServerNow);
+  if (safeNow === null) return '기준 시각 미확인';
+  return new Date(safeNow).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' });
 }
 
 /** 유효한 `serverNow`를 진단 파일명용 KST `YYYYMMDD-HHmmss`로, 무효 시 `'undated'`로 변환한다. */
 export function formatServerFileStamp(validServerNow: number | null): string {
-  if (validServerNow === null) return 'undated';
-  const iso = new Date(validServerNow + KST_OFFSET_MS).toISOString();
+  const safeNow = getValidServerNow(validServerNow);
+  if (safeNow === null) return 'undated';
+  const iso = new Date(safeNow + KST_OFFSET_MS).toISOString();
   return `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}-${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}`;
 }
 
@@ -124,7 +166,11 @@ export function classifyKisStrategy(strategy: Pick<Strategy, 'rule' | 'overlay' 
 } {
   const blockReason = kisContractBlockReason(strategy);
   if (blockReason) {
-    const label = isPortfolioRule(strategy.rule) ? 'KIS 차단 · 다종목 전용' : 'KIS 차단 · 백테스트 전용';
+    const isBacktestOnly =
+      isPortfolioRule(strategy.rule)
+      || strategy.rule?.kind === 'volatility_breakout'
+      || Boolean(strategy.overlay?.volatilityParity);
+    const label = isBacktestOnly ? 'KIS 계약 차단 · 백테스트 전용' : 'KIS 계약 차단 · 주기 초과';
     return { kind: 'blocked', label, tone: 'danger', blockReason };
   }
   if (isBasicRealtimeSma(strategy.rule, strategy.overlay, strategy.slow)) {
@@ -183,7 +229,8 @@ export function evaluateRiskLimitWarnings(limits: {
   ) {
     warnings.push({
       id: 'order-gt-position',
-      message: '주의: 1회 주문 한도가 종목별 최대 투자금보다 큽니다. 실제 매수 시 종목별 한도가 먼저 적용됩니다.',
+      message:
+        '주의: 1회 주문 한도가 종목별 최대 투자금보다 큽니다. 매수 시 종목별 최대 투자금이 더 낮은 상한으로 작동해 1회 주문 한도 전액을 쓸 수 없습니다.',
     });
   }
   if (
@@ -323,16 +370,24 @@ export function evaluateOncePreflight(
 ): PreflightSummary {
   const policy = terms.policy ?? defaultOncePolicy(terms.date);
   const items: PreflightCheck[] = [];
-  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(terms.date);
+  const hasDateFormat = /^\d{4}-\d{2}-\d{2}$/.test(terms.date);
+  const validDate = isValidCalendarDate(terms.date);
   const year = validDate ? Number(terms.date.slice(0, 4)) : NaN;
 
   // 1) 실행일 요일·KRX 달력·신선도·특별 개장일
-  if (!validDate) {
+  if (!hasDateFormat) {
     items.push({
       id: 'once-calendar',
       label: '실행일 · KRX 달력',
       severity: 'block',
       detail: '실행일(YYYY-MM-DD)을 입력하세요.',
+    });
+  } else if (!validDate) {
+    items.push({
+      id: 'once-calendar',
+      label: '실행일 · KRX 달력',
+      severity: 'block',
+      detail: `유효하지 않은 날짜(${terms.date})입니다. 실제 존재하는 KRX 평일 거래일을 입력하세요.`,
     });
   } else if (isKstWeekend(terms.date)) {
     items.push({
@@ -377,8 +432,19 @@ export function evaluateOncePreflight(
 
   // 2) 실효 KRX 시간창 교집합 (`sessionBounds`)
   const official = validDate ? krxHours(terms.date, policy.exchangeNotice) : { open: '09:00', close: '15:30' };
-  const bounds = validDate ? sessionBounds(terms.date, policy.session, policy.exchangeNotice) : null;
-  if (!validDate || !bounds) {
+  const rawBounds = validDate ? sessionBounds(terms.date, policy.session, policy.exchangeNotice) : null;
+  const bounds =
+    rawBounds && Number.isFinite(rawBounds.start) && Number.isFinite(rawBounds.end) ? rawBounds : null;
+  if (!validDate) {
+    items.push({
+      id: 'once-session',
+      label: 'KRX 교집합 시간창',
+      severity: 'block',
+      detail: hasDateFormat
+        ? `유효하지 않은 날짜(${terms.date})로 실효 KRX 시간창을 계산할 수 없습니다.`
+        : '실행일을 입력하면 KRX 교집합 시간창을 계산합니다.',
+    });
+  } else if (!bounds) {
     items.push({
       id: 'once-session',
       label: 'KRX 교집합 시간창',
@@ -409,8 +475,10 @@ export function evaluateOncePreflight(
     items.push({
       id: 'once-clock',
       label: '과거일 · 세션 경과',
-      severity: 'warn',
-      detail: '실행일 미입력으로 과거일 여부를 판정할 수 없습니다.',
+      severity: hasDateFormat ? 'block' : 'warn',
+      detail: hasDateFormat
+        ? `유효하지 않은 날짜(${terms.date})로 과거일·세션 경과 여부를 판정할 수 없습니다.`
+        : '실행일 미입력으로 과거일 여부를 판정할 수 없습니다.',
     });
   } else {
     const todayKst = kstDateFromMs(validServerNow);
@@ -616,14 +684,17 @@ export function evaluateStrategyPreflight(
   }
 
   // 2) 계약 기간 및 `serverNow` 기반 향후 평일 KRX 교집합 세션 존재 여부
-  const startMs = Date.parse(terms.startsAt);
-  const endMs = Date.parse(terms.endsAt);
+  const startMs = parseStrictIsoMs(terms.startsAt);
+  const endMs = parseStrictIsoMs(terms.endsAt);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+    const hasInput = Boolean(terms.startsAt.trim() || terms.endsAt.trim());
     items.push({
       id: 'strategy-window',
       label: '계약 기간 · KRX 교집합 세션',
       severity: 'block',
-      detail: '시작·종료 시각(KST)을 모두 입력하세요.',
+      detail: hasInput
+        ? '유효하지 않은 시작·종료 시각(KST)이 포함되어 있습니다. 실제 존재하는 달력 날짜와 시각을 입력하세요.'
+        : '시작·종료 시각(KST)을 모두 입력하세요.',
     });
   } else if (!(startMs < endMs)) {
     items.push({
@@ -651,59 +722,86 @@ export function evaluateStrategyPreflight(
     } else {
       const begin = Math.max(validServerNow, startMs);
       const baseDay = kstDateFromMs(begin);
-      const openBase = Date.parse(baseDay + 'T09:00:00+09:00');
+      const endDay = kstDateFromMs(endMs);
+      const noonBase = baseDay ? Date.parse(baseDay + 'T12:00:00+09:00') : NaN;
       const candidates = new Set<string>();
-      for (let offset = 0; offset < 4; offset++) {
-        candidates.add(kstDateFromMs(openBase + offset * 86_400_000));
+      if (Number.isFinite(noonBase)) {
+        for (let offset = 0; offset < MAX_STRATEGY_SCAN_DAYS; offset++) {
+          const d = kstDateFromMs(noonBase + offset * 86_400_000);
+          if (!d) break;
+          candidates.add(d);
+          if (endDay && d >= endDay) break;
+        }
       }
-      candidates.add('2026-11-19');
-      if (policy.exchangeNotice?.date) candidates.add(policy.exchangeNotice.date);
+      if (policy.exchangeNotice?.date && isValidCalendarDate(policy.exchangeNotice.date)) {
+        const noticeDate = policy.exchangeNotice.date;
+        if ((!baseDay || noticeDate >= baseDay) && (!endDay || noticeDate <= endDay)) {
+          candidates.add(noticeDate);
+        }
+      }
       const sortedDates = [...candidates].sort();
 
-      let matched: { date: string; start: number; end: number } | null = null;
+      type OverlapSlot = { date: string; start: number; end: number };
+      let firstTradingDayOverlap: OverlapSlot | null = null;
+      let firstUnknownOverlap: OverlapSlot | null = null;
+      let firstHolidayOverlap: OverlapSlot | null = null;
+
       for (const date of sortedDates) {
+        if (!isValidCalendarDate(date)) continue;
         const bounds = sessionBounds(date, policy.session, policy.exchangeNotice);
-        if (!bounds) continue;
+        if (!bounds || !Number.isFinite(bounds.start) || !Number.isFinite(bounds.end)) continue;
         const overlapStart = Math.max(begin, bounds.start);
         const overlapEnd = Math.min(endMs, bounds.end);
         if (overlapStart < overlapEnd) {
-          matched = { date, start: overlapStart, end: overlapEnd };
-          break;
+          const slot: OverlapSlot = { date, start: overlapStart, end: overlapEnd };
+          const matchedYear = Number(date.slice(0, 4));
+          if (!isCalendarSnapshotFresh(matchedYear)) {
+            if (!firstUnknownOverlap) firstUnknownOverlap = slot;
+          } else if (isKrxTradingDay(date)) {
+            firstTradingDayOverlap = slot;
+            break;
+          } else if (!firstHolidayOverlap) {
+            firstHolidayOverlap = slot;
+          }
         }
       }
 
-      if (!matched) {
+      if (firstTradingDayOverlap) {
+        const slot = `${firstTradingDayOverlap.date} ${kstFromMs(firstTradingDayOverlap.start).slice(11, 16)}~${kstFromMs(firstTradingDayOverlap.end).slice(11, 16)} KST`;
+        const specialNotice = krxSessionNotice(firstTradingDayOverlap.date);
+        const extraNote = firstHolidayOverlap
+          ? ' · 연휴·공휴일 이후 거래일 포함'
+          : specialNotice
+            ? ` · 특별 개장일(${specialNotice.open}~${specialNotice.close})`
+            : '';
+        items.push({
+          id: 'strategy-window',
+          label: '계약 기간 · KRX 교집합 세션',
+          severity: 'ok',
+          detail: `기간 ${durationText} · 향후 평일 KRX 교집합 확인 (${slot}${extraNote})`,
+        });
+      } else if (firstUnknownOverlap) {
+        const slot = `${firstUnknownOverlap.date} ${kstFromMs(firstUnknownOverlap.start).slice(11, 16)}~${kstFromMs(firstUnknownOverlap.end).slice(11, 16)} KST`;
+        items.push({
+          id: 'strategy-window',
+          label: '계약 기간 · KRX 교집합 세션',
+          severity: 'unknown',
+          detail: `기간 ${durationText} · 교집합 ${slot} · 달력 스냅샷 미확인(2026년 외 — 휴장일 직접 확인 필요)`,
+        });
+      } else if (firstHolidayOverlap) {
+        items.push({
+          id: 'strategy-window',
+          label: '계약 기간 · KRX 교집합 세션',
+          severity: 'warn',
+          detail: `기간 ${durationText} · 탐색 구간 내 교집합 일자(${firstHolidayOverlap.date} 등)가 모두 2026년 KRX 공휴일입니다. 실제 거래일을 확인하세요.`,
+        });
+      } else {
         items.push({
           id: 'strategy-window',
           label: '계약 기간 · KRX 교집합 세션',
           severity: 'block',
           detail: `기간 ${durationText} · 향후 평일 KRX 교집합 세션이 없습니다. 시간창(${policy.session.open}~${policy.session.close} KST)과 기간을 조정하세요.`,
         });
-      } else {
-        const matchedYear = Number(matched.date.slice(0, 4));
-        const slot = `${matched.date} ${kstFromMs(matched.start).slice(11, 16)}~${kstFromMs(matched.end).slice(11, 16)} KST`;
-        if (!isCalendarSnapshotFresh(matchedYear)) {
-          items.push({
-            id: 'strategy-window',
-            label: '계약 기간 · KRX 교집합 세션',
-            severity: 'unknown',
-            detail: `기간 ${durationText} · 교집합 ${slot} · 달력 스냅샷 미확인(2026년 외 — 휴장일 직접 확인 필요)`,
-          });
-        } else if (!isKrxTradingDay(matched.date)) {
-          items.push({
-            id: 'strategy-window',
-            label: '계약 기간 · KRX 교집합 세션',
-            severity: 'warn',
-            detail: `기간 ${durationText} · 첫 교집합 일자(${matched.date})가 2026년 KRX 공휴일입니다. 거래일을 확인하세요.`,
-          });
-        } else {
-          items.push({
-            id: 'strategy-window',
-            label: '계약 기간 · KRX 교집합 세션',
-            severity: 'ok',
-            detail: `기간 ${durationText} · 향후 평일 KRX 교집합 확인 (${slot})`,
-          });
-        }
       }
     }
   }
@@ -812,12 +910,11 @@ export function buildFixedFilePath(kind: PlanKind, draftId: string, runId: strin
   return `trading-runs/${planStem(kind, draftId)}/${planStem(kind, runId)}.json`;
 }
 
-/** 별도 터미널에서 고정 파일로 실행하기 위한 시크릿 0바이트 예시 명령을 생성한다. */
+/** 별도 터미널·포트에서 watch·개발 서버 없이 `npm start`로 실행하기 위한 시크릿 0바이트 예시 명령을 생성한다. */
 export function buildFixedLaunchCommand(kind: PlanKind, draftId: string, runId: string): string {
   const envVar = kind === 'once' ? 'KIS_PAPER_APPROVAL_FILE' : 'KIS_STRATEGY_CONTRACT_FILE';
   const relPath = buildFixedFilePath(kind, draftId, runId);
-  const runScript = kind === 'once' ? 'npm run dev' : 'npm run dev:realtime';
-  return `${envVar}=".local/${relPath}" infisical secrets-manager run --env dev --path /kis -- ${runScript}`;
+  return `${envVar}=".local/${relPath}" infisical secrets-manager run --env dev --path /kis -- npm start`;
 }
 
 /** 비교 표 행의 변경 상태. */
@@ -1012,7 +1109,9 @@ export function buildTradingDiagnosticMarkdown(
       ? '일반 디스크 원장 (고정 가능)'
       : payload.ledger.mode === 'memory-no-fix'
         ? '인메모리 원장 (고정 제한)'
-        : '미확인';
+        : payload.dataState === 'failed'
+          ? '미확인 (매매 설정 조회 실패)'
+          : '미확인';
 
   const limitsLine = payload.commonLimits.halted === null
     ? '- 공통 한도·긴급정지: 미확인'
