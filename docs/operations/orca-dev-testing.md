@@ -4,7 +4,7 @@
 | --- | --- |
 | `4303` | Vite 개발 화면. `/api` 요청을 `127.0.0.1:4304`로 프록시한다. |
 | `4304` | 로컬 API. 기본 DB는 실행한 checkout의 `.local/workspace.sqlite`다. |
-| `4314` | Playwright의 격리 서버. 빌드된 화면과 API를 함께 제공한다. |
+| `4314` (기본, `E2E_PORT`로 변경 가능) | Playwright의 격리 서버. 빌드된 화면과 API를 함께 제공한다. |
 
 ## 워크트리와 실행 중인 서버 확인
 
@@ -65,18 +65,20 @@ orca tab create --url http://127.0.0.1:4303/dashboard --split right
 
 ## 격리 워크트리에서 검사
 
-검사 대상 checkout에서 Node 24와 `npm ci`로 의존성을 준비한다. 아래 예시는 Linux에서 필요한 `PATH`와 `HOME`만 전달해 기존 서버나 거래 실행에 사용하던 환경변수의 상속을 피한다. E2E를 실행하기 전에 `ss`로 `4314`와 일부 브라우저 테스트가 쓰는 로컬 fixture 포트 `4332`, `4387`이 비어 있는지 확인한다. 이미 사용 중이면 소유자의 실행이 끝난 뒤 다시 확인하거나 격리된 CI에서 실행한다.
+검사 대상 checkout에서 Node 24와 `npm ci`로 의존성을 준비한다. 아래 예시는 Linux에서 필요한 `PATH`와 `HOME`만 전달해 기존 서버나 거래 실행에 사용하던 환경변수의 상속을 피한다. E2E를 기본 포트로 실행하기 전에 `ss`로 `4314`가 비어 있는지 확인한다. 다른 워크트리에서 E2E를 병렬 실행해야 하면 `E2E_PORT`(`1024..65535`, 로컬 운영 포트 `4303`·`4304` 제외)에 빈 포트를 지정해 충돌 없이 분리 실행할 수 있다. 보조 fixture 서버는 OS 동적 포트(`listen(0)`)를 사용한다.
 
 ```bash
 env -i PATH="$PATH" HOME="$HOME" npm test
 env -i PATH="$PATH" HOME="$HOME" npm run build
 env -i PATH="$PATH" HOME="$HOME" npx playwright install chromium
-ss -H -ltnp '( sport = :4314 or sport = :4332 or sport = :4387 )'
+ss -H -ltnp '( sport = :4314 )'
 env -i PATH="$PATH" HOME="$HOME" npm run test:e2e
+# 다중 워크트리 병렬 실행 시 비기본 E2E 포트 지정 예시(4303·4304 제외)
+env -i PATH="$PATH" HOME="$HOME" E2E_PORT=4524 npm run test:e2e
 ```
 
 - `npm test`는 `tests/*.test.ts`를 실행한다. HTTP 테스트 헬퍼는 OS가 배정하는 임시 포트를 사용하고 테스트는 메모리 또는 임시 파일 DB를 사용한다. `npm run build`는 타입 검사 후 `dist/`를 생성한다. 두 명령에 `4314` 개발 서버를 띄울 필요는 없다.
-- `npm run test:e2e`는 `tests/browser`를 대상으로 한다. [Playwright 설정](../../playwright.config.ts)은 [E2E 서버 스크립트](../../scripts/e2e-server.ts)를 실행해 `4314`를 열며, 기존 리스너를 재사용하지 않는다. 스크립트는 `STOCK_DB=:memory:`를 지정하고 KIS 연결용 자격증명을 비운다. 일부 케이스는 브라우저 응답 fixture나 별도 테스트 서버·임시 DB를 사용한다. 브라우저 검사 결과는 이 테스트 환경의 동작을 보여 준다.
+- `npm run test:e2e`는 `tests/browser`를 대상으로 한다. [Playwright 설정](../../playwright.config.ts)은 [E2E 포트 헬퍼](../../tests/browser/e2e-port.ts)로 `E2E_PORT`(미지정 시 기본 `4314`, `1024..65535` 중 `4303`·`4304` 제외)를 검증하고 [E2E 서버 스크립트](../../scripts/e2e-server.ts)를 실행해 해당 포트를 열며, 기존 리스너를 재사용하지 않는다. 스크립트는 `STOCK_DB=:memory:`를 지정하고 KIS 연결용 자격증명을 비운다. 별도 fixture 서버가 필요한 브라우저 테스트는 `listen(0)` 동적 포트와 `[E2E_PORT, 0]` 허용 Origin 자동 등록을 사용하므로 서로 다른 `E2E_PORT`를 지정한 다중 워커가 동시에 E2E를 실행할 수 있다. 브라우저 검사 결과는 이 테스트 환경의 동작을 보여 준다.
 - 실패 시 첫 오류와 실패한 테스트 이름을 확인한다. 빌드 오류는 타입 검사·Vite 로그에서, 서버 기동 오류는 `dist/` 생성 여부와 사용 중인 포트에서, 브라우저 오류는 `playwright-report/`와 실패 시 남은 `test-results/` 트레이스에서 확인한다. 파일 단위 재실행도 같은 격리 환경에서 `npm run test:e2e -- tests/browser/data-status.spec.ts`처럼 경로를 지정한다.
 
 별도의 [파일럿 리플레이](../../scripts/pilot/replay-entry.sh)도 자체 격리 환경에서 같은 서버 스크립트와 `4314`를 사용한다.

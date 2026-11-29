@@ -3,6 +3,7 @@ import { addDays, type DailyRun, type StoredBar } from '../../shared/market-data
 import { portfolioOnly } from '../../shared/portfolio-rules';
 import { emptyStatus } from '../../shared/status';
 import { snapshot } from '../snapshot';
+import { E2E_PORT, listenFixtureServer, rewriteUrlPort } from './e2e-port';
 
 /** 초기 `/api/state` 스냅샷 로드 및 워크스페이스 연결 안정화 완료를 대기한다. */
 async function waitWorkbenchReady(page: Page) {
@@ -119,8 +120,8 @@ test('4A-2: 저장 일봉 다종목(dual_momentum·faber_gtaa) v3 실행·리밸
   store.saveDaily(runB.run, runB.bars);
   store.saveDaily(runSafe.run, runSafe.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4341]);
-  await new Promise<void>(resolve => server.listen(4341, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
   await page.route('**/api/**', async route => {
@@ -128,7 +129,7 @@ test('4A-2: 저장 일봉 다종목(dual_momentum·faber_gtaa) v3 실행·리밸
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
       dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4341') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -312,8 +313,8 @@ test('4A-2: 전략 스튜디오 다종목 왕복·evidence 해제·DEMO 차단(P
     },
   ]);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4342]);
-  await new Promise<void>(resolve => server.listen(4342, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const strategyPosts: Record<string, unknown>[] = [];
   const demoBacktestPosts: unknown[] = [];
@@ -326,7 +327,7 @@ test('4A-2: 전략 스튜디오 다종목 왕복·evidence 해제·DEMO 차단(P
     if (req.method() === 'POST' && pathname === '/api/backtest') {
       demoBacktestPosts.push(req.postDataJSON());
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4342') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -657,14 +658,14 @@ test('4A-2 보완 Major 1: v3 재현 응답에서 rebalances·benchmark·trades[
   store.saveDaily(runA.run, runA.bars);
   store.saveDaily(runB.run, runB.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4343]);
-  await new Promise<void>(resolve => server.listen(4343, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   let corruptMode: 'missing-rebalances' | 'missing-benchmark' | 'missing-trade-code' = 'missing-rebalances';
   await page.route('**/api/**', async route => {
     const req = route.request();
     const pathname = new URL(req.url()).pathname;
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4343') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     if (req.method() === 'POST' && pathname === '/api/backtest/replay') {
       const json = (await response.json()) as {
         result: Record<string, unknown>;
@@ -755,8 +756,8 @@ test('4A-2 보완 Major 2: 저장 일봉의 수동 날짜(from/to)·다종목 �
   store.saveDaily(rawANew.run, rawANew.bars);
   store.saveDaily(rawB.run, rawB.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4344]);
-  await new Promise<void>(resolve => server.listen(4344, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
   await page.route('**/api/**', async route => {
@@ -764,7 +765,7 @@ test('4A-2 보완 Major 2: 저장 일봉의 수동 날짜(from/to)·다종목 �
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
       dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4344') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -869,11 +870,11 @@ test('4A-2 보완 Minor 1: location.state 없이 /backtest?source=stored&strateg
     });
   });
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4345]);
-  await new Promise<void>(resolve => server.listen(4345, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4345') });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -929,8 +930,8 @@ test('4A-2 2차 보완 Major 1: 단일 종목 005930 선택·수동 날짜 변�
   store.saveDaily(runSecond.run, runSecond.bars);
   store.saveDaily(runFirst.run, runFirst.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4346]);
-  await new Promise<void>(resolve => server.listen(4346, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
   await page.route('**/api/**', async route => {
@@ -938,7 +939,7 @@ test('4A-2 2차 보완 Major 1: 단일 종목 005930 선택·수동 날짜 변�
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
       dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4346') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -993,14 +994,14 @@ test('4A-2 2차 보완 Minor 1: 미등록 strategyId 직접 진입 시 role=aler
   });
   store.saveDaily(runA.run, runA.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4347]);
-  await new Promise<void>(resolve => server.listen(4347, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const posts: string[] = [];
   await page.route('**/api/**', async route => {
     const req = route.request();
     if (req.method() === 'POST') posts.push(new URL(req.url()).pathname);
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4347') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -1081,8 +1082,8 @@ test('4A-2 3차 보완 Major 1: /api/state가 /api/data/daily보다 늦게 응�
     });
   });
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4348]);
-  await new Promise<void>(resolve => server.listen(4348, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   let dailyResolved = false;
   let releaseState = () => {};
@@ -1100,7 +1101,7 @@ test('4A-2 3차 보완 Major 1: /api/state가 /api/data/daily보다 늦게 응�
       await dailyDone;
       await new Promise(resolve => setTimeout(resolve, 120));
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4348') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
     if (req.method() === 'GET' && pathname === '/api/data/daily' && !dailyResolved) {
       dailyResolved = true;
@@ -1169,8 +1170,8 @@ test('4A-2 3차 보완 Minor 1: 전략 카드 클릭 후 삭제된 strategyId를
     });
   });
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4349]);
-  await new Promise<void>(resolve => server.listen(4349, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   let hideStrategy = false;
   const posts: string[] = [];
@@ -1178,7 +1179,7 @@ test('4A-2 3차 보완 Minor 1: 전략 카드 클릭 후 삭제된 strategyId를
     const req = route.request();
     const pathname = new URL(req.url()).pathname;
     if (req.method() === 'POST') posts.push(pathname);
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4349') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     if (req.method() === 'GET' && pathname === '/api/state' && hideStrategy) {
       const json = (await response.json()) as { strategies: { id: string }[] };
       json.strategies = json.strategies.filter(item => item.id !== strategyId);
@@ -1418,11 +1419,11 @@ test('4B-2: 43거래일 환경에서 16 기본 준비 봉 부족 경고·오류,
     },
   ]);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4351]);
-  await new Promise<void>(resolve => server.listen(4351, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4351') });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -1708,11 +1709,11 @@ test('4B-2 보완 Major 1: 다종목 체결 0건 시 무신호·안전자산 1�
   });
   for (const fx of [runHighA, runHighB, runFallA, runFallB, runHighSafe]) store.saveDaily(fx.run, fx.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4352]);
-  await new Promise<void>(resolve => server.listen(4352, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4352') });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -1793,8 +1794,8 @@ test('4B-2 보완 Minor 1: 선택 구간 내 중간 거래일 1일이 누락된 
   store.saveDaily(runA.run, runA.bars);
   store.saveDaily(runB.run, runB.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4353]);
-  await new Promise<void>(resolve => server.listen(4353, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: unknown[] = [];
   await page.route('**/api/**', async route => {
@@ -1802,7 +1803,7 @@ test('4B-2 보완 Minor 1: 선택 구간 내 중간 거래일 1일이 누락된 
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
       dailyPayloads.push(req.postDataJSON());
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4353') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -2035,8 +2036,8 @@ test('5-2: 43거래일 원장에서 18 가격 레짐 프리셋 준비 봉 부족
     },
   });
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4354]);
-  await new Promise<void>(resolve => server.listen(4354, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const strategyPosts: Record<string, unknown>[] = [];
   await page.route('**/api/**', async route => {
@@ -2044,7 +2045,7 @@ test('5-2: 43거래일 원장에서 18 가격 레짐 프리셋 준비 봉 부족
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/strategies') {
       strategyPosts.push(req.postDataJSON() as Record<string, unknown>);
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4354') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -2298,11 +2299,11 @@ test('5-2 1차 보완: 동일 바스켓 양방향 전환 시 레짐 판정 라�
   });
   for (const fx of [runCaution, runRiskB, runRiskOff, runHighSafe]) store.saveDaily(fx.run, fx.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4355]);
-  await new Promise<void>(resolve => server.listen(4355, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4355') });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
     await route.fulfill({ response });
   });
 
