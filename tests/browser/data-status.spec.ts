@@ -1231,20 +1231,21 @@ test('audit fix 1: unverified workbench state (initial 503 and post-success 503)
   expect(afterFailCopied).toContain('운용 종목 미확인');
 });
 
-test('audit fix 2: 0-bar pending and empty-window runs are never counted as confirmed stored in coverage, DEMO, JSON or copy summary', async ({ page }) => {
+test('audit fix 2: independent stored vs passed across 4 cases (0-bar, positive unverified, positive failed, positive passed) in coverage, DEMO, JSON and copy summary', async ({ page }) => {
   await page.addInitScript(() => {
-    (window as unknown as { __copiedZero?: string }).__copiedZero = '';
+    (window as unknown as { __copiedFour?: string }).__copiedFour = '';
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: {
         writeText: async (text: string) => {
-          (window as unknown as { __copiedZero?: string }).__copiedZero = text;
+          (window as unknown as { __copiedFour?: string }).__copiedFour = text;
         },
       },
     });
   });
 
-  const pendingZero = run({
+  // 1) 0봉 (pending pages=0) -> stored=false, passed=false
+  const zeroBarRun = run({
     id: '61000000-0000-4000-8000-000000000001',
     code: '005930',
     nextDate: '20260101',
@@ -1252,15 +1253,127 @@ test('audit fix 2: 0-bar pending and empty-window runs are never counted as conf
     status: { ...emptyStatus('kis-paper'), phase: 'partial', pages: 0 },
     quality: { state: 'pending', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
   });
-  const emptyWinRun = run({
+  // 2) 양수 봉 · 달력 미검증 (pages=1, emptyWindows=0, unverified) -> stored=true, passed=false
+  const unverifiedBarsRun = run({
     id: '61000000-0000-4000-8000-000000000002',
     code: '000660',
     nextDate: null,
     coverageComplete: true,
     status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
-    quality: { state: 'unverified', missingDates: [], unexpectedDates: [], candidateMissingDates: ['20260102'], duplicates: 0, emptyWindows: [{ from: '20260101', to: '20260415' }] },
+    quality: { state: 'unverified', missingDates: [], unexpectedDates: [], candidateMissingDates: ['20260106'], duplicates: 0, emptyWindows: [] },
+  });
+  // 3) 양수 봉 · 달력 불일치 (pages=1, emptyWindows=0, failed) -> stored=true, passed=false
+  const failedBarsRun = run({
+    id: '61000000-0000-4000-8000-000000000003',
+    code: '035420',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { state: 'failed', missingDates: ['20260106'], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+  });
+  // 4) 양수 봉 · 달력 통과 (pages=1, emptyWindows=0, passed) -> stored=true, passed=true
+  const passedBarsRun = run({
+    id: '61000000-0000-4000-8000-000000000004',
+    code: '069500',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { state: 'passed', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
   });
 
+  const allRuns = [zeroBarRun, unverifiedBarsRun, failedBarsRun, passedBarsRun];
+  const state = snapshot();
+  state.watchlist = ['005930', '000660', '035420', '069500'];
+  state.strategies = [];
+  state.positions = [];
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({ json: master }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: allRuns } }));
+  await page.route('**/api/data/daily/*', route => {
+    const target = allRuns.find(r => route.request().url().endsWith(r.id)) ?? zeroBarRun;
+    return route.fulfill({
+      json: {
+        run: target,
+        bars: target.id === zeroBarRun.id ? [] : bars.map(b => ({ ...b, code: target.code })),
+      },
+    });
+  });
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const hub = page.getByTestId('data-diagnostic-hub');
+  const cov = hub.getByTestId('hub-card-coverage');
+  // storedCount = 3/4 (75%), passedCount = 1/4 (25%)
+  await expect(cov).toContainText('3/4 (75%)');
+  await expect(cov).toContainText('1/4 (25%)');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).toContainText('저장 없음/수집 대기');
+  await expect(cov.locator('.data-cov-chip', { hasText: '000660' })).toContainText('확보 · 달력 미검증');
+  await expect(cov.locator('.data-cov-chip', { hasText: '035420' })).toContainText('확보 · 달력 불일치');
+  await expect(cov.locator('.data-cov-chip', { hasText: '069500' })).toContainText('확보 · 통과');
+
+  const demo = page.getByRole('region', { name: 'DEMO 합성 데이터' });
+  await demo.getByText('종목별 합성 봉 보기').click();
+  await expect(demo.locator('tr', { hasText: '005930' })).toContainText('저장 없음/수집 대기');
+  await expect(demo.locator('tr', { hasText: '000660' })).toContainText('확보 · 달력 미검증');
+  await expect(demo.locator('tr', { hasText: '035420' })).toContainText('확보 · 달력 불일치');
+  await expect(demo.locator('tr', { hasText: '069500' })).toContainText('확보 · 통과');
+
+  const [dl] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(parsed.coverage.targetCount).toBe(4);
+  expect(parsed.coverage.storedCount).toBe(3);
+  expect(parsed.coverage.passedCount).toBe(1);
+
+  await hub.getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const copied = await page.evaluate(() => (window as unknown as { __copiedFour?: string }).__copiedFour ?? '');
+  expect(copied).toContain('확보 3/4종목 · 달력 대조 통과 1/4종목');
+});
+
+test('audit2 fix 2: stale 0-bar detail cache is invalidated on list refresh without re-selecting the symbol', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedStale?: string }).__copiedStale = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedStale?: string }).__copiedStale = text;
+        },
+      },
+    });
+  });
+
+  const runAInitial = run({
+    id: '65000000-0000-4000-8000-000000000001',
+    code: '005930',
+    nextDate: '20260101',
+    coverageComplete: false,
+    status: { ...emptyStatus('kis-paper'), phase: 'partial', pages: 0 },
+    quality: { state: 'pending', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+  });
+  const runACompleted = run({
+    id: '65000000-0000-4000-8000-000000000001',
+    code: '005930',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 2, observedAt: attemptAt, lastSuccessAt: attemptAt },
+    quality: { state: 'passed', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+  });
+  const runB = run({
+    id: '65000000-0000-4000-8000-000000000002',
+    code: '000660',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { state: 'passed', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+  });
+
+  let aCompleted = false;
   const state = snapshot();
   state.watchlist = ['005930', '000660'];
   state.strategies = [];
@@ -1269,39 +1382,47 @@ test('audit fix 2: 0-bar pending and empty-window runs are never counted as conf
   await page.route('**/api/state', route => route.fulfill({ json: state }));
   await page.route('**/api/data/master', route => route.fulfill({ json: master }));
   await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
-  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [pendingZero, emptyWinRun] } }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [aCompleted ? runACompleted : runAInitial, runB] } }));
   await page.route('**/api/data/daily/*', route => {
-    const target = [pendingZero, emptyWinRun].find(r => route.request().url().endsWith(r.id)) ?? pendingZero;
-    return route.fulfill({ json: { run: target, bars: [] } });
+    if (route.request().url().endsWith(runAInitial.id)) {
+      return route.fulfill({ json: { run: aCompleted ? runACompleted : runAInitial, bars: aCompleted ? bars : [] } });
+    }
+    return route.fulfill({ json: { run: runB, bars: bars.map(b => ({ ...b, code: '000660' })) } });
   });
 
   await page.goto('/data');
   await waitForDataPageSettled(page);
 
-  const hub = page.getByTestId('data-diagnostic-hub');
-  await expect(hub.getByTestId('hub-card-coverage')).toContainText('0/2 (0%)');
-  await expect(hub.getByTestId('hub-card-coverage')).toContainText('2종목');
-  await expect(hub.getByTestId('hub-card-coverage')).not.toContainText('확보 · 통과');
+  // 1) 종목 A(005930)의 0봉 pending 상세를 관측 -> 캐시에 0봉 기록됨
+  await expect(page.getByRole('region', { name: '일봉 수집 상세' })).toContainText('저장 0봉');
+  const cov = page.getByTestId('hub-card-coverage');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).toContainText('저장 없음/수집 대기');
+
+  // 2) 종목 B(000660)로 전환
+  await page.getByRole('combobox', { name: '일봉 수집 기록' }).selectOption(runB.id);
+  await expect(page.getByRole('region', { name: '일봉 수집 상세' })).toContainText('000660');
+
+  // 3) 서버에서 종목 A가 양수 봉·passed로 완료된 상태에서 종목 A를 재선택하지 않고 목록만 새로고침
+  aCompleted = true;
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(cov).toContainText('2/2 (100%)');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).toContainText('확보 · 통과');
 
   const demo = page.getByRole('region', { name: 'DEMO 합성 데이터' });
   await demo.getByText('종목별 합성 봉 보기').click();
-  await expect(demo.locator('tr', { hasText: '005930' })).toContainText('저장 0봉');
-  await expect(demo.locator('tr', { hasText: '000660' })).toContainText('빈 응답(봉 미확인)');
-  await expect(demo.locator('tr', { hasText: '005930' })).not.toContainText('확보');
-  await expect(demo.locator('tr', { hasText: '000660' })).not.toContainText('확보');
+  await expect(demo.locator('tr', { hasText: '005930' })).toContainText('확보 · 통과');
 
   const [dl] = await Promise.all([
     page.waitForEvent('download'),
-    hub.getByRole('button', { name: '진단 요약 JSON' }).click(),
+    page.getByTestId('hub-card-backup').getByRole('button', { name: '진단 요약 JSON' }).click(),
   ]);
   const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
-  expect(parsed.coverage.storedCount).toBe(0);
-  expect(parsed.coverage.passedCount).toBe(0);
-  expect(parsed.coverage.recordOnlyCount).toBe(2);
+  expect(parsed.coverage.storedCount).toBe(2);
+  expect(parsed.coverage.passedCount).toBe(2);
 
-  await hub.getByRole('button', { name: '요약 텍스트 복사' }).click();
-  const copied = await page.evaluate(() => (window as unknown as { __copiedZero?: string }).__copiedZero ?? '');
-  expect(copied).toContain('확보(달력 대조 통과) 0/2종목');
+  await page.getByTestId('hub-card-backup').getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const copied = await page.evaluate(() => (window as unknown as { __copiedStale?: string }).__copiedStale ?? '');
+  expect(copied).toContain('확보 2/2종목 · 달력 대조 통과 2/2종목');
 });
 
 test('audit fix 3: in-flight retry after 503 never flips HUD, health, coverage or CSV button back to known/enabled until resolved', async ({ page }) => {
@@ -1461,7 +1582,7 @@ test('audit fixes 5 & 6: unverified daily run and master rows missing tradingHal
   await expect(health.locator('li', { hasText: 'KIS 저장 일봉' })).toContainText('주의');
   await expect(health.locator('li', { hasText: 'KIS 저장 일봉' })).toContainText('통과 0 · 미검증 1');
   await expect(health.locator('li', { hasText: 'KIS 저장 일봉' })).not.toContainText('정상');
-  await expect(health).toContainText('거래정지 0 (미확인 1종목)');
+  await expect(health).toContainText('위험 플래그 미확인 1종목');
 
   const [dl] = await Promise.all([
     page.waitForEvent('download'),
@@ -1469,9 +1590,173 @@ test('audit fixes 5 & 6: unverified daily run and master rows missing tradingHal
   ]);
   const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
   expect(parsed.master.status).toBe('warning');
+  expect(parsed.master.riskFlagUnknownCount).toBe(1);
   expect(parsed.master.haltedUnknownCount).toBe(1);
   expect(parsed.master.liquidationUnknownCount).toBe(1);
   expect(parsed.daily.status).toBe('warning');
+});
+
+test('audit2 fix 3: sync received during /api/state clock outage computes true 20-minute elapsed time upon recovery (with and without sync.serverNow)', async ({ page }) => {
+  const t1000 = new Date('2026-11-13T01:00:00.000Z');
+  const t1020 = new Date('2026-11-13T01:20:00.000Z');
+  await page.clock.install({ time: t1000 });
+
+  for (const includeSyncServerNow of [true, false]) {
+    // 1) 초기 /api/state 시계 무효(observedAt=null, 동일 instanceId 유지) 중 10:00 완료 sync 수신 -> 20분 뒤 10:20 복구
+    let clockMode: 'invalid' | 'ok' | 'offline' = 'invalid';
+    let currentTime = t1000;
+    const state = snapshot();
+    await page.route('**/api/state', route => {
+      if (clockMode === 'offline') return route.fulfill({ status: 503 });
+      if (clockMode === 'invalid') {
+        return route.fulfill({
+          json: {
+            ...state,
+            status: { ...state.status, phase: 'partial', complete: false, observedAt: null, lastSuccessAt: null },
+          },
+        });
+      }
+      const iso = currentTime.toISOString();
+      return route.fulfill({
+        json: { ...state, status: { ...state.status, phase: 'ready', complete: true, observedAt: iso, lastSuccessAt: iso } },
+      });
+    });
+    const completedAt1000 = syncRun({
+      startedAt: '2026-11-13T00:55:00.000Z',
+      finishedAt: t1000.toISOString(),
+    });
+    const syncPayload = includeSyncServerNow
+      ? syncInventory({ latest: completedAt1000, runs: [completedAt1000], serverNow: t1000.toISOString() })
+      : { active: null, latest: completedAt1000, runs: [completedAt1000], scopeNotice };
+    await page.route('**/api/data/master', route => route.fulfill({ json: master }));
+    await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [] } }));
+    await page.route('**/api/data/sync*', route => route.fulfill({ json: syncPayload }));
+
+    await page.goto('/data');
+    const summary = page.getByTestId('sync-summary');
+    await expect(summary).toContainText('기준 시각 미확인');
+
+    // 20분 뒤 10:20에 /api/state 복구(sync 재조회 없음) -> 장애 구간 20분이 소실되지 않고 '서버 기준 20분 전' 즉시 표시
+    clockMode = 'ok';
+    currentTime = t1020;
+    const recovered = page.waitForResponse('**/api/state');
+    await page.clock.fastForward(1_200_000);
+    await recovered;
+    await expect(summary).toContainText('서버 기준 20분 전');
+    await expect(summary).not.toContainText('방금 전');
+
+    // 2) 시계 재상실(503) 중 sync 수신 -> 추가 5분 뒤 10:25 복구 시 '서버 기준 25분 전'
+    clockMode = 'offline';
+    const lostPoll = page.waitForResponse('**/api/state');
+    await page.clock.fastForward(3500);
+    await lostPoll;
+    await expect(summary).toContainText('기준 시각 미확인');
+
+    await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+    await expect(summary).toContainText('기준 시각 미확인');
+
+    clockMode = 'ok';
+    currentTime = new Date(t1020.getTime() + 300_000);
+    const recovered2 = page.waitForResponse('**/api/state');
+    await page.clock.fastForward(300_000);
+    await recovered2;
+    await expect(summary).toContainText('서버 기준 25분 전');
+  }
+});
+
+test('audit2 fixes 4 & 5: incomplete/empty master never marks unregistered, and distinct missing risk flags count unique union rows', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedUnion?: string }).__copiedUnion = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedUnion?: string }).__copiedUnion = text;
+        },
+      },
+    });
+  });
+
+  const validSha = 'd'.repeat(64);
+  const state = snapshot();
+  state.watchlist = ['005930', '999999'];
+  state.strategies = [];
+  state.positions = [];
+
+  let masterMode: 'empty' | 'partial' | 'complete' = 'empty';
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [] } }));
+  await page.route('**/api/data/master', route => {
+    if (masterMode === 'empty') {
+      return route.fulfill({ json: { instruments: [], removed: [], sources: [] } });
+    }
+    if (masterMode === 'partial') {
+      return route.fulfill({
+        json: {
+          instruments: [
+            { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+          ],
+          removed: [],
+          sources: [
+            { exchange: 'KOSPI', source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+          ],
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        instruments: [
+          // 종목 A: tradingHalted만 결측, 종목 B: liquidation만 결측 -> 고유 합집합 2종목!
+          { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', liquidation: false },
+          { code: '000660', isin: 'KR7000660001', name: 'SK하이닉스', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', tradingHalted: false },
+        ],
+        removed: [],
+        sources: [
+          { exchange: 'KOSPI', source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+          { exchange: 'KOSDAQ', source: 'https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+        ],
+      },
+    });
+  });
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+  const cov = page.getByTestId('hub-card-coverage');
+
+  // 1) 빈 마스터: '마스터 미확인' (절대 '마스터 미등록' 금지)
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미확인');
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).not.toContainText('마스터 미등록');
+
+  // 2) KOSDAQ 누락 부분 마스터: 등록 종목 005930은 정상, 없는 999999는 여전히 '마스터 미확인'
+  masterMode = 'partial';
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).not.toContainText('마스터 미확인');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).not.toContainText('마스터 미등록');
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미확인');
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).not.toContainText('마스터 미등록');
+
+  // 3) 양 거래소 정상 완전 마스터: 999999는 '마스터 미등록' 확정 + 서로 다른 결측 2행은 고유 합집합 2종목 집계
+  masterMode = 'complete';
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미등록');
+
+  const health = page.getByTestId('hub-card-health');
+  await expect(health.locator('li', { hasText: '공개 마스터' })).toContainText('정지/정리 미확인 2종목');
+  await expect(health).toContainText('위험 플래그 미확인 2종목');
+
+  const [dl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByTestId('hub-card-backup').getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(parsed.master.riskFlagUnknownCount).toBe(2);
+  expect(parsed.master.haltedUnknownCount).toBe(1);
+  expect(parsed.master.liquidationUnknownCount).toBe(1);
+
+  await page.getByTestId('hub-card-backup').getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const copied = await page.evaluate(() => (window as unknown as { __copiedUnion?: string }).__copiedUnion ?? '');
+  expect(copied).toContain('정지/정리 미확인 2종목');
 });
 
 test('audit fixes 7, 8 & 9: shortcut hash nav preserves private state across reload/goBack, help Tier 1/2 matches server, HUD shows realtime code, coverage distinguishes master states and OHLCV pagination resets on refresh', async ({ page }) => {
