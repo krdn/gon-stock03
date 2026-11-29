@@ -280,6 +280,8 @@ test('원장·브로커 주문 필터링, 선행 0 정규화 매칭 및 페이�
   assert.equal(normalizeBrokerId('00001234'), '1234');
   assert.equal(normalizeBrokerId('00000'), '0');
   assert.equal(normalizeBrokerId(undefined), '');
+  assert.equal(normalizeBrokerId(' 001234'), ' 001234');
+  assert.equal(normalizeBrokerId('001234 '), '1234 ');
 
   const local = makeOrder({ brokerId: '00001234', organization: '00999' });
   const matchedBroker = makeBrokerOrder({ brokerId: '1234', organization: '999' });
@@ -287,6 +289,10 @@ test('원장·브로커 주문 필터링, 선행 0 정규화 매칭 및 페이�
 
   assert.equal(isBrokerOrderMatchedToLedger(matchedBroker, [local]), true);
   assert.equal(isBrokerOrderMatchedToLedger(externalBroker, [local]), false);
+  // 공백 포함 brokerId·organization은 트림하지 않고 server/paper.ts normalizeId와 동일하게 매칭 거부
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ brokerId: ' 001234' }), [local]), false);
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ brokerId: '001234 ' }), [local]), false);
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ organization: ' 00999' }), [local]), false);
   // server/paper.ts matches·L189 기준: qty·price·orderType·organization 불일치 시 매칭 거부
   assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ qty: 3 }), [local]), false);
   assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ price: 74_000 }), [local]), false);
