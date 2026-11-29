@@ -1,3 +1,227 @@
+/* 상단 초슬림 1줄 컨트롤 바 (모바일 첫 뷰포트 ratio: 1 보존 최우선) */
+.settings-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+}
+
+.settings-tools .settings-help-toggle {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+  gap: 6px;
+}
+
+.settings-quick-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.settings-quick-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-quick-nav a {
+  flex-shrink: 0;
+  padding: 5px 8px;
+  border-radius: 5px;
+  color: var(--teal);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.settings-quick-nav a:hover,
+.settings-quick-nav a:focus-visible {
+  background: #e5f3ee;
+}
+
+.settings-anchor {
+  min-width: 0;
+  scroll-margin-top: 12px;
+}
+
+.settings-anchor:focus-visible,
+#settings-hud:focus-visible {
+  outline: 3px solid #50bfb2;
+  outline-offset: 3px;
+  border-radius: 9px;
+}
+
+/* 4탭 WAI-ARIA 연결·설정 사용방법 도움말 패널 */
+.settings-help {
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--teal);
+  border-radius: 8px;
+  background: #fbfdfd;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-help-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.settings-help-head h3 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.4;
+  color: #1a2d37;
+}
+
+.settings-help-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.settings-help .button.small-button {
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.settings-help-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-help-tab {
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #dce3e7;
+  background: #f7f9fa;
+  color: #394c57;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+}
+
+.settings-help-tab:hover {
+  background: #edf3f2;
+  color: #135951;
+}
+
+.settings-help-tab.active {
+  background: var(--teal);
+  border-color: var(--teal);
+  color: #fff;
+  font-weight: 600;
+}
+
+.settings-help-tab:focus-visible,
+.settings-help-body:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.settings-help-body {
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #293b46;
+}
+
+.settings-help-body[hidden] {
+  display: none;
+}
+
+.settings-help-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.settings-help-steps li {
+  padding: 12px 13px;
+  border-radius: 7px;
+  border: 1px solid #e1eae7;
+  background: #f8fbfa;
+  min-width: 0;
+}
+
+.settings-help-step-no {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #e5f3ee;
+  color: #086a57;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.settings-help-steps h4,
+.settings-help-card h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #1b313c;
+}
+
+.settings-help-steps p,
+.settings-help-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #3c4f5a;
+}
+
+.settings-help-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.settings-help-faq {
+  display: grid;
+  gap: 10px;
+}
+
+.settings-help-card {
+  padding: 12px 13px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #fafcfc;
+  min-width: 0;
+}
+
+.settings-help-card code,
+.settings-help-steps code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #eaf1ef;
+  color: #145b52;
+  font-size: 11px;
+}
+
+/* 기존 overview 및 connection-guide 보강 */
 .settings-overview > .settings-guide {
   grid-column: 1 / -1;
   margin: 0;
@@ -8,11 +232,112 @@
   margin-top: 10px;
 }
 
+.settings-guide-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 10px 0 8px;
+}
+
+.settings-guide-tools .button.small-button {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.settings-inline-live {
+  font-size: 12px;
+  color: #135951;
+  font-weight: 500;
+}
+
+/* 4카드 연결·운영 건전성 HUD */
+.settings-hud {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+  scroll-margin-top: 12px;
+}
+
+.settings-hud-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #e1e9ed;
+  border-radius: 8px;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+
+.settings-hud-card.tone-ok {
+  border-color: #c7e2d9;
+  background: #f9fdfb;
+}
+
+.settings-hud-card.tone-warn {
+  border-color: #e7c894;
+  background: #fffcf5;
+}
+
+.settings-hud-card.tone-danger {
+  border-color: #e4b5af;
+  background: #fff8f7;
+}
+
+.settings-hud-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #516670;
+}
+
+.settings-hud-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: #1a2d37;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-hud-sub {
+  margin: 0;
+  font-size: 12px;
+  color: #485e68;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-meter-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: #e5ecef;
+  overflow: hidden;
+}
+
+.settings-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.settings-meter-fill.safe {
+  background: var(--teal);
+}
+
+.settings-meter-fill.warn {
+  background: #c5821f;
+}
+
+/* 모의 계좌 잔고 요약·자산 배분·보유종목 탐색기 */
 .settings-balance-summary {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px 16px;
-  margin: 0 0 18px;
+  margin: 0 0 14px;
   padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -45,13 +370,230 @@
 }
 
 .settings-balance-summary dd.up,
-.settings-holdings dd.up {
+.settings-holdings dd.up,
+.settings-holdings dd.settings-return-up {
   color: var(--red);
 }
 
 .settings-balance-summary dd.down,
-.settings-holdings dd.down {
+.settings-holdings dd.down,
+.settings-holdings dd.settings-return-down {
   color: var(--blue);
+}
+
+.settings-allocation {
+  margin: 0 0 18px;
+  padding: 12px 14px;
+  border: 1px solid #e2eae7;
+  border-radius: 8px;
+  background: #fbfdfc;
+  min-width: 0;
+}
+
+.settings-allocation-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #263943;
+}
+
+.settings-allocation-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-variant-numeric: tabular-nums;
+  color: #465b66;
+}
+
+.settings-allocation-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.settings-dot-cash,
+.settings-dot-invested {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.settings-dot-cash {
+  background: #5b8da3;
+}
+
+.settings-dot-invested {
+  background: var(--teal);
+}
+
+.settings-allocation-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: #e7eef0;
+  overflow: hidden;
+}
+
+.settings-allocation-cash {
+  background: #5b8da3;
+  height: 100%;
+}
+
+.settings-allocation-invested {
+  background: var(--teal);
+  height: 100%;
+}
+
+.settings-allocation-unavailable {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #7c4808;
+}
+
+.settings-equity-diff {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #495d68;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.settings-holdings-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 10px;
+}
+
+.settings-holdings-count {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-holdings-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fbfa;
+  min-width: 0;
+}
+
+.settings-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid #d5e0e4;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--muted);
+}
+
+.settings-search-box input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: #24333e;
+  font-size: 12px;
+  outline: none;
+}
+
+.settings-chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.settings-chip {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #d3dde2;
+  background: #fff;
+  color: #3a4f5b;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.settings-chip:hover {
+  border-color: var(--teal);
+  color: #135951;
+}
+
+.settings-chip.active {
+  background: var(--teal);
+  border-color: var(--teal);
+  color: #fff;
+  font-weight: 600;
+}
+
+.settings-sort-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.settings-sort-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.settings-sort-label select {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid #d5e0e4;
+  border-radius: 6px;
+  background: #fff;
+  color: #24333e;
+  font-size: 12px;
+}
+
+.settings-holdings-toolbar .button.small-button,
+.settings-filter-empty .button.small-button,
+.settings-export-actions .button.small-button {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.settings-lock-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #fff2da;
+  border: 1px solid #e4c691;
+  color: #7c4808;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .settings-stock-link {
@@ -59,6 +601,20 @@
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+}
+
+.settings-filter-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px;
+  border: 1px dashed #cfdbe0;
+  border-radius: 8px;
+  background: #fafcfd;
+  font-size: 13px;
+  color: var(--muted);
 }
 
 .settings-balance-links {
@@ -76,6 +632,160 @@
   font-weight: 500;
 }
 
+/* 최근 KIS 연결·인증 이력 타임라인 및 로컬 진단 백업 */
+.settings-events-panel {
+  min-width: 0;
+}
+
+.settings-events-panel .panel-head {
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.settings-events-panel .panel-head h2 {
+  font-size: 17px;
+}
+
+.settings-events-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.settings-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-live-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 8px 11px;
+  border-radius: 6px;
+  background: #edf5f2;
+  color: #135951;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-events-meta {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.settings-events-empty {
+  margin: 4px 0 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f9fbfc;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.settings-events-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.settings-event-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid #9ab3bc;
+  border-radius: 7px;
+  background: #fcfdfd;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-event-item.level-warning {
+  border-left-color: #c5821f;
+  background: #fffdf7;
+}
+
+.settings-event-item.level-error {
+  border-left-color: var(--red);
+  background: #fff9f8;
+}
+
+.settings-event-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.settings-event-level,
+.settings-event-env,
+.settings-event-target {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.settings-event-level.level-info {
+  background: #e7f2ef;
+  color: #0e6354;
+}
+
+.settings-event-level.level-warning {
+  background: #fff1d6;
+  color: #7c4808;
+}
+
+.settings-event-level.level-error {
+  background: #ffe8e5;
+  color: #962d26;
+}
+
+.settings-event-env {
+  background: #eef2f5;
+  color: #3a4f5b;
+}
+
+.settings-event-target {
+  background: #eaf1fb;
+  color: #24508f;
+}
+
+.settings-event-title {
+  font-size: 13px;
+  color: #1f313b;
+}
+
+.settings-event-head time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-event-detail {
+  margin: 0;
+  font-size: 12px;
+  color: #465b66;
+  line-height: 1.55;
+}
+
+/* 기존 3카드 워크스페이스 허브 */
 .settings-hub {
   min-width: 0;
 }
@@ -154,6 +864,30 @@
   border-top: 1px solid #e3eae7;
 }
 
+/* 서버·인증 상세 보안 경계 점검표 */
+.settings-security-boundary {
+  grid-column: 1 / -1;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.settings-boundary-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 18px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #3d525d;
+}
+
+@media (max-width: 1080px) {
+  .settings-hud {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 960px) {
   .settings-balance-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -164,6 +898,18 @@
   }
 }
 
+@media (max-width: 768px) {
+  .settings-help-steps,
+  .settings-help-grid,
+  .settings-boundary-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-sort-row {
+    margin-left: 0;
+  }
+}
+
 @media (max-width: 700px) {
   .settings-hub-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -171,9 +917,34 @@
 }
 
 @media (max-width: 640px) {
+  .settings-page {
+    gap: 12px;
+  }
+
+  .settings-tools {
+    flex-wrap: nowrap;
+    gap: 6px;
+    min-height: 30px;
+  }
+
+  .settings-tools .settings-help-toggle {
+    min-height: 30px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .settings-quick-nav a {
+    padding: 4px 6px;
+    font-size: 11px;
+  }
+
   .settings-actions .button {
     gap: 6px;
     padding-inline: 10px;
+  }
+
+  .settings-hud {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .settings-balance-summary,
@@ -184,5 +955,10 @@
 
   .settings-stock-link {
     margin-left: 0;
+  }
+
+  .settings-event-head time {
+    margin-left: 0;
+    width: 100%;
   }
 }

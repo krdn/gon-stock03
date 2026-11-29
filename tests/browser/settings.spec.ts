@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 import { snapshot } from '../snapshot';
 import type { ConnectionFailure } from '../../shared/model';
 
@@ -636,4 +637,422 @@ test('settings shows extended technical diagnostics with zero POSTs, zero secret
     expect(overflow).toBeLessThanOrEqual(0);
   }
   expect(posts).toEqual([]);
+});
+
+test('settings 4-tab WAI-ARIA help panel supports keyboard navigation, Escape focus return, and quick section links', async ({ page }) => {
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  const toggle = page.getByRole('button', { name: '연결·설정 사용방법', exact: true });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('region', { name: '연결·설정 사용방법 도움말' })).toHaveCount(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const helpRegion = page.getByRole('region', { name: '연결·설정 사용방법 도움말' });
+  await expect(helpRegion).toBeVisible();
+
+  const tabs = helpRegion.getByRole('tab');
+  await expect(tabs).toHaveCount(4);
+  await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+  await expect(tabs.nth(0)).toHaveAttribute('tabindex', '0');
+  await expect(tabs.nth(1)).toHaveAttribute('tabindex', '-1');
+
+  await tabs.nth(0).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(tabs.nth(1)).toBeFocused();
+  await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('Infisical 자동 주입 우선순위');
+
+  await page.keyboard.press('End');
+  await expect(tabs.nth(3)).toBeFocused();
+  await expect(tabs.nth(3)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('비밀값 0바이트');
+
+  await page.keyboard.press('ArrowRight');
+  await expect(tabs.nth(0)).toBeFocused();
+  await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+
+  await page.keyboard.press('ArrowLeft');
+  await expect(tabs.nth(3)).toBeFocused();
+
+  await page.keyboard.press('Home');
+  await expect(tabs.nth(0)).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(helpRegion).toHaveCount(0);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused();
+
+  // Quick navigation links jump without pushing extra browser history
+  const historyBefore = await page.evaluate(() => history.length);
+  const quickNav = page.getByRole('navigation', { name: '연결·설정 빠른 이동' });
+  await expect(quickNav.getByRole('link')).toHaveCount(5);
+  await quickNav.getByRole('link', { name: '서버 상세' }).click();
+  await expect(page.locator('#settings-technical')).toHaveAttribute('open', '');
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore);
+});
+
+test('settings 4-card HUD honestly reports clock outage, clock skew reversal, stale realtime quote, and unknown paperRisk without NaN or false allow', async ({ page }) => {
+  const epoch = Date.UTC(2026, 10, 28, 5, 0, 0);
+  const iso = (offsetMs = 0) => new Date(epoch + offsetMs).toISOString();
+  await page.clock.install({ time: epoch });
+  await page.clock.pauseAt(epoch);
+  const state = snapshot();
+  state.startedAt = iso(-3_720_000); // 1h 2m ago
+  state.status.observedAt = iso(0);
+  state.status.lastSuccessAt = iso(0);
+  state.connection.configured = true;
+  state.connection.injection = { phase: 'present', missing: [] };
+  state.connection.connected = true;
+  state.connection.authentication = {
+    phase: 'ready',
+    lastSuccessAt: iso(-600_000),
+    validUntil: iso(7_200_000),
+    retryAt: null,
+    failure: null,
+  };
+  state.connection.status = {
+    ...state.connection.status,
+    phase: 'ready',
+    complete: true,
+    observedAt: iso(0),
+    lastSuccessAt: iso(-10_000),
+    pages: 2,
+  };
+  // Stale realtime quote (> 5s old) even though server flags fresh/ordersAllowed true
+  state.realtime = {
+    phase: 'ready',
+    required: true,
+    ordersAllowed: true,
+    message: '실시간 대조 완료',
+    code: '005930',
+    lastQuoteAt: iso(-12_000),
+    lastNoticeAt: null,
+    reconciledAt: iso(0),
+    price: 75_000,
+    fresh: true,
+    quoteSeconds: 5,
+  };
+  state.paperRisk = undefined;
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  const tokenCard = page.getByLabel('KIS 키·토큰 수명 카드', { exact: true });
+  const balanceCard = page.getByLabel('잔고 신선도·조회 상태 카드', { exact: true });
+  const realtimeCard = page.getByLabel('실시간 WebSocket·주문 게이트 카드', { exact: true });
+  const riskCard = page.getByLabel('공통 위험·긴급정지·불명 건수 카드', { exact: true });
+
+  await expect(tokenCard).toContainText('2시간 남음');
+  await expect(balanceCard).toContainText('신선 · 50초 남음');
+  await expect(realtimeCard).toContainText('실시간 주문 차단');
+  await expect(realtimeCard).not.toContainText('실시간 주문 허용');
+  await expect(page.getByLabel('KIS 실시간 및 토큰 상태', { exact: true })).toContainText('005930 · 실시간 주문 차단');
+  await expect(riskCard).toContainText('불명·전송 중 미확인');
+  await expect(riskCard).toContainText('당일 주문 대조 미확인');
+  await expect(riskCard).not.toContainText('0건');
+
+  // Reverted realtime quote timestamp + paperRisk.orders === null
+  state.realtime = { ...state.realtime!, lastQuoteAt: iso(15_000) };
+  state.paperRisk = { day: '20261128', baselineEquity: 10_000_000, unresolvedCount: 1, orders: null };
+  state.startedAt = iso(60_000); // future startedAt reversal
+  state.status.observedAt = state.status.lastSuccessAt = iso(1000);
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+
+  await expect(realtimeCard).toContainText('신선도 미확인');
+  await expect(realtimeCard).not.toContainText('실시간 주문 허용');
+  await expect(riskCard).toContainText('불명·전송 중 1건');
+  await expect(riskCard).toContainText('당일 주문 미대조');
+  await expect(riskCard).not.toContainText('당일 주문 0건');
+
+  await page.getByText('서버·인증 상세 정보', { exact: true }).click();
+  await expect(page.locator('#settings-technical')).toContainText('경과 미확인');
+  await expect(page.locator('body')).not.toContainText('NaN');
+  await expect(page.locator('body')).not.toContainText('Invalid Date');
+
+  // Invalid serverNow (observedAt null) triggers honest fallback and undated export
+  state.status.observedAt = null;
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(tokenCard).toContainText('미확인');
+  await expect(balanceCard).toContainText('미확인');
+  await expect(realtimeCard).toContainText('미확인');
+  await expect(realtimeCard).not.toContainText('실시간 주문 허용');
+  await expect(page.locator('body')).not.toContainText('NaN');
+  await expect(page.locator('body')).not.toContainText('Invalid Date');
+});
+
+test('settings renders asset allocation bar, equity diff, holding metrics, multi-dimensional explorer, and private history.state invariant', async ({ page }) => {
+  const state = snapshot();
+  const now = new Date().toISOString();
+  state.connection.configured = true;
+  state.connection.injection = { phase: 'present', missing: [] };
+  state.connection.connected = true;
+  state.connection.authentication = { phase: 'ready', lastSuccessAt: now, validUntil: new Date(Date.now() + 3_600_000).toISOString(), retryAt: null, failure: null };
+  state.connection.status = { ...state.connection.status, phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now, pages: 1 };
+  state.connection.balance = {
+    cash: 1_000_000,
+    totalEquity: 2_390_000,
+    positions: [
+      { code: '069500', name: 'KODEX 200', qty: 10, sellable: 8, average: 77732.5, price: 80_000 },
+      { code: '005930', name: '삼성전자', qty: 3, sellable: 3, average: 193_530, price: 190_000 },
+      { code: '000660', name: 'SK하이닉스', qty: 1, average: 100_000.001, price: 100_000 },
+    ],
+  };
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  // Asset allocation bar & equity difference
+  const allocation = page.getByLabel('자산 배분 및 총평가액 비교', { exact: true });
+  await expect(allocation).toContainText('예수금 40.5%');
+  await expect(allocation).toContainText('주식·ETF 59.5%');
+  await expect(allocation).toContainText('차이 +80,000원');
+
+  // Holding extended metrics: cost basis, return rate (-0.00% prevented), weight, locked badge
+  const holdings = page.locator('.settings-holdings li');
+  await expect(holdings.nth(0)).toContainText('주문잠금 2주');
+  await expect(holdings.nth(0)).toContainText('777,325원');
+  await expect(holdings.nth(0)).toContainText('+2.92%');
+  await expect(holdings.nth(0)).toContainText('32.4%');
+  await expect(holdings.nth(2).locator('dl > div', { hasText: '수익률' }).locator('dd')).toHaveText('0.00%');
+  await expect(holdings.nth(2)).not.toContainText('-0.00%');
+
+  // Multi-dimensional filter & sort without URL query exposure or mutating original order
+  const searchInput = page.getByLabel('보유 종목 검색', { exact: true });
+  await expect(searchInput).toHaveAttribute('name', 'holding-search');
+  await expect(page.locator('input[type=password], input[name*=key]')).toHaveCount(0);
+
+  const historyStart = await page.evaluate(() => history.length);
+  await searchInput.fill('삼성');
+  await expect(holdings).toHaveCount(1);
+  await expect(holdings.first()).toContainText('삼성전자');
+  expect(page.url()).not.toContain('삼성');
+  expect(page.url()).not.toContain('search');
+
+  await searchInput.fill('없는종목XYZ');
+  await expect(holdings).toHaveCount(0);
+  await expect(page.locator('.settings-filter-empty')).toContainText('보유 종목 3개 중 0개 일치');
+  await expect(page.locator('.settings-no-holdings')).toHaveCount(0);
+
+  await page.locator('.settings-filter-empty').getByRole('button', { name: '필터 초기화' }).click();
+  await expect(holdings).toHaveCount(3);
+
+  // Filter: gain / loss / restricted
+  await page.getByRole('group', { name: '보유 종목 상태 필터' }).getByRole('button', { name: '수익', exact: true }).click();
+  await expect(holdings).toHaveCount(1);
+  await expect(holdings.first()).toContainText('KODEX 200');
+
+  await page.getByRole('group', { name: '보유 종목 상태 필터' }).getByRole('button', { name: '손실', exact: true }).click();
+  await expect(holdings).toHaveCount(1);
+  await expect(holdings.first()).toContainText('삼성전자');
+
+  await page.getByRole('group', { name: '보유 종목 상태 필터' }).getByRole('button', { name: '주문제한·평가불가', exact: true }).click();
+  await expect(holdings).toHaveCount(1);
+  await expect(holdings.first()).toContainText('KODEX 200');
+
+  await page.getByRole('group', { name: '보유 종목 상태 필터' }).getByRole('button', { name: '전체', exact: true }).click();
+  await expect(holdings).toHaveCount(3);
+
+  // Sort by return descending -> default restores exact original order
+  const sortSelect = page.getByLabel('보유 종목 정렬', { exact: true });
+  await sortSelect.selectOption('return-desc');
+  await expect(holdings.nth(0)).toContainText('KODEX 200');
+  await expect(holdings.nth(1)).toContainText('SK하이닉스');
+  await expect(holdings.nth(2)).toContainText('삼성전자');
+
+  // Navigating away and back preserves private state and ?guide=setup history.length + 1 invariant
+  await page.getByRole('button', { name: '연결 설정 방법' }).click();
+  await expect(page).toHaveURL(/\/settings\?guide=setup$/);
+  await page.locator('main').getByRole('link', { name: '매매 설정', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/trading$/);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/settings\?guide=setup$/);
+  await expect(sortSelect).toHaveValue('return-desc');
+  await expect(searchInput).toHaveValue('');
+  expect(await page.evaluate(() => history.length)).toBe(historyStart + 1);
+
+  await sortSelect.selectOption('default');
+  await expect(holdings.nth(0)).toContainText('KODEX 200');
+  await expect(holdings.nth(1)).toContainText('삼성전자');
+  await expect(holdings.nth(2)).toContainText('SK하이닉스');
+
+  // Unpriced holding puts null metric last on descending sort and shows allocation unavailable
+  state.connection.balance = {
+    cash: 500_000,
+    totalEquity: 700_000,
+    positions: [
+      { code: '000001', name: '미평가종목', qty: 5, average: 10_000, price: null },
+      { code: '069500', name: 'KODEX 200', qty: 2, average: 75_000, price: 80_000 },
+    ],
+  };
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(allocation).toContainText('일부 종목 현재가 미확인으로 비중 산출 불가');
+  await sortSelect.selectOption('value-desc');
+  await expect(holdings.nth(0)).toContainText('KODEX 200');
+  await expect(holdings.nth(1)).toContainText('미평가종목');
+});
+
+test('settings KIS event timeline filters accurately, links to /alerts?env=kis-paper, and handles offline fallback', async ({ page }) => {
+  const state = snapshot();
+  const now = new Date().toISOString();
+  let offline = false;
+  state.events = [
+    { id: 'ev-1', time: now, level: 'error', title: 'KIS 토큰 갱신 실패', detail: '호출 제한으로 갱신 대기', read: false, environment: 'kis-paper', target: 'settings' },
+    { id: 'ev-2', time: now, level: 'info', title: 'KIS 모의 주문 접수', detail: '005930 1주 접수', read: false, environment: 'kis-paper', target: 'paper' },
+    { id: 'ev-3', time: now, level: 'warning', title: 'DEMO 한도 주의', detail: '데모 전용 이벤트는 제외', read: false, environment: 'demo', target: 'risk' },
+  ];
+  await page.route('**/api/state', route => offline ? route.abort() : route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  const eventsSection = page.locator('#settings-events');
+  await expect(eventsSection.getByRole('link', { name: '알림·이벤트 전체 추적 ↗' })).toHaveAttribute('href', '/alerts?env=kis-paper');
+
+  const items = eventsSection.locator('.settings-event-item');
+  await expect(items).toHaveCount(2);
+  await expect(eventsSection).not.toContainText('DEMO 한도 주의');
+
+  const filterGroup = eventsSection.getByRole('group', { name: '연결 이력 필터' });
+  await filterGroup.getByRole('button', { name: '연결·설정만', exact: true }).click();
+  await expect(items).toHaveCount(1);
+  await expect(items.first()).toContainText('KIS 토큰 갱신 실패');
+
+  await filterGroup.getByRole('button', { name: '주의·오류만', exact: true }).click();
+  await expect(items).toHaveCount(1);
+  await expect(items.first()).toContainText('KIS 토큰 갱신 실패');
+
+  await filterGroup.getByRole('button', { name: '전체(KIS·연결)', exact: true }).click();
+  await expect(items).toHaveCount(2);
+
+  offline = true;
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(eventsSection).toContainText('로컬 서버에 연결되지 않아 최근 KIS 연결·인증 이력을 확인할 수 없습니다.');
+});
+
+test('settings local diagnostic JSON/CSV export and Markdown copy contain zero secrets, guard CSV formulas, preserve decimals, use undated on missing clock, and emit zero write requests', async ({ page }) => {
+  const epoch = Date.UTC(2026, 10, 28, 5, 30, 0);
+  const iso = new Date(epoch).toISOString();
+  const state = snapshot();
+  state.status.observedAt = iso;
+  state.status.lastSuccessAt = iso;
+  state.connection.configured = true;
+  state.connection.injection = { phase: 'present', missing: [] };
+  state.connection.connected = true;
+  state.connection.authentication = { phase: 'ready', lastSuccessAt: iso, validUntil: new Date(epoch + 3_600_000).toISOString(), retryAt: null, failure: null };
+  state.connection.status = { ...state.connection.status, phase: 'ready', complete: true, observedAt: iso, lastSuccessAt: iso, pages: 1 };
+  state.connection.balance = {
+    cash: 1_000_000,
+    totalEquity: 1_800_000,
+    positions: [
+      { code: '069500', name: '=CMD("danger")', qty: 10, sellable: 8, average: 77732.5, price: 80_000 },
+      { code: '005930', name: '\t+FORMULA', qty: 1, average: 100_000.2, price: null },
+    ],
+  };
+
+  const writes: string[] = [];
+  page.on('request', req => {
+    if (['POST', 'PUT', 'DELETE'].includes(req.method())) writes.push(`${req.method()} ${req.url()}`);
+  });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+
+  await page.addInitScript(() => {
+    let shouldFail = false;
+    (window as unknown as { __copied?: string; __setClipFail?: (v: boolean) => void }).__setClipFail = v => { shouldFail = v; };
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          if (shouldFail) throw new Error('denied');
+          (window as unknown as { __copied?: string }).__copied = text;
+        },
+      },
+    });
+  });
+
+  await page.goto('/settings');
+  await expect(page.locator('input[type=password], input[name*=key]')).toHaveCount(0);
+
+  // 1) JSON diagnostic download
+  const jsonDownloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const jsonDownload = await jsonDownloadPromise;
+  expect(jsonDownload.suggestedFilename()).toMatch(/^gon-stock03-settings-diagnostic-20261128-1430\d{2}\.json$/);
+  const jsonContent = await readFile((await jsonDownload.path())!, 'utf8');
+  const parsed = JSON.parse(jsonContent);
+  expect(parsed.securityBoundary.secretBytesExported).toBe(0);
+  expect(parsed.clockValid).toBe(true);
+  expect(jsonContent).not.toContain('KIS_APP_SECRET');
+  expect(jsonContent).not.toContain('fixture-secret');
+
+  // 2) Holdings CSV download (BOM + formula neutralization + decimal preservation)
+  const csvDownloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '보유종목 CSV 다운로드', exact: true }).click();
+  const csvDownload = await csvDownloadPromise;
+  expect(csvDownload.suggestedFilename()).toMatch(/^gon-stock03-settings-holdings-20261128-1430\d{2}\.csv$/);
+  const csvContent = await readFile((await csvDownload.path())!, 'utf8');
+  expect(csvContent.charCodeAt(0)).toBe(0xfeff);
+  expect(csvContent).toContain(`"'=CMD(""danger"")"`);
+  expect(csvContent).toContain(`"'\t+FORMULA"`);
+  expect(csvContent).toContain('"77732.5"');
+  expect(csvContent).toContain('"100000.2"');
+
+  // 3) Markdown summary copy success & failure feedback via aria-live="polite" (no role="alert")
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const copied = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+  expect(copied).toContain('GON Stock 연결·설정 진단 요약');
+  expect(copied).toContain('비밀값 0바이트 포함');
+  expect(copied).not.toContain('KIS_APP_SECRET');
+  await expect(page.locator('.settings-live-note')).toHaveAttribute('aria-live', 'polite');
+
+  await page.evaluate(() => (window as unknown as { __setClipFail?: (v: boolean) => void }).__setClipFail?.(true));
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  await expect(page.locator('.settings-live-note')).toContainText('클립보드 복사에 실패했습니다');
+  await expect(page.locator('#settings-events [role="alert"]')).toHaveCount(0);
+
+  // 4) Undated filenames when serverNow is invalid (observedAt null)
+  state.status.observedAt = null;
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+
+  const undatedJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const undatedJson = await undatedJsonPromise;
+  expect(undatedJson.suggestedFilename()).toBe('gon-stock03-settings-diagnostic-undated.json');
+
+  const undatedCsvPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '보유종목 CSV 다운로드', exact: true }).click();
+  const undatedCsv = await undatedCsvPromise;
+  expect(undatedCsv.suggestedFilename()).toBe('gon-stock03-settings-holdings-undated.csv');
+
+  expect(writes).toEqual([]);
+});
+
+test('settings maintains zero horizontal overflow across 320, 390, 768, and 1440 viewports with first-viewport CTA visibility', async ({ page }) => {
+  const state = snapshot();
+  const now = new Date().toISOString();
+  state.connection.configured = true;
+  state.connection.injection = { phase: 'present', missing: [] };
+  state.connection.connected = true;
+  state.connection.authentication = { phase: 'ready', lastSuccessAt: now, validUntil: new Date(Date.now() + 3_600_000).toISOString(), retryAt: null, failure: null };
+  state.connection.status = { ...state.connection.status, phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now, pages: 1 };
+  state.connection.balance = {
+    cash: 1_000_000,
+    totalEquity: 1_800_000,
+    positions: [{ code: '069500', name: 'KODEX 200', qty: 10, sellable: 8, average: 77732.5, price: 80_000 }],
+  };
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+
+  const viewports = [
+    { width: 320, height: 740 },
+    { width: 390, height: 844 },
+    { width: 768, height: 1024 },
+    { width: 1440, height: 900 },
+  ];
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    await page.goto('/settings');
+    await expect(page.getByRole('button', { name: 'KIS 모의 잔고 조회' })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('button', { name: '연결 설정 방법' })).toBeInViewport({ ratio: 1 });
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow, `${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(0);
+  }
 });
