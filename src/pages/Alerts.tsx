@@ -6,6 +6,7 @@ import { Empty, Panel } from '../components/ui';
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { AlertsHelpPanel } from '../components/AlertsHelpPanel';
 import type { ConnectionState, Event as WorkspaceEvent } from '../../shared/model';
+import { authenticationStatus } from '../../shared/status';
 import './Alerts.css';
 
 const ALERTS_MAX_EVENTS = 1000;
@@ -35,9 +36,20 @@ type AlertSortKey = 'newest' | 'oldest' | 'severity';
 type AlertPresetId = 'all' | 'urgent-unread' | 'kis-paper' | 'risk-failure' | 'request-id';
 
 interface AlertsPrivateState {
-  alertsSearch?: string;
-  trackedRequestId?: string | null;
+  alertsSearch: string;
+  trackedRequestId: string | null;
+  alertsUrgentOnly: boolean;
+  alertsRiskFailureOnly: boolean;
+  alertsRequestIdOnly: boolean;
 }
+
+const DEFAULT_ALERTS_PRIVATE_STATE: AlertsPrivateState = {
+  alertsSearch: '',
+  trackedRequestId: null,
+  alertsUrgentOnly: false,
+  alertsRiskFailureOnly: false,
+  alertsRequestIdOnly: false,
+};
 
 const ALERT_PERIOD_OPTIONS: { id: AlertPeriodFilter; label: string }[] = [
   { id: 'all', label: '전체 기간' },
@@ -114,40 +126,73 @@ function alertCause(event: WorkspaceEvent) {
   }
 }
 
-/** React Router location.state와 브라우저 history.state에서 프라이빗 검색어·추적 요청 ID를 복원한다. */
-function readAlertsPrivateState(locationState: unknown): { alertsSearch: string; trackedRequestId: string | null } {
-  const locObj = locationState && typeof locationState === 'object' ? (locationState as AlertsPrivateState) : null;
-  const histObj = history.state && typeof history.state === 'object'
-    ? (history.state as AlertsPrivateState & { usr?: AlertsPrivateState | null })
+function hasOwnKey(obj: unknown, key: string): obj is Record<string, unknown> {
+  return Boolean(obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+function readOwnPrivateField(sources: readonly unknown[], key: string): { found: boolean; value: unknown } {
+  for (const source of sources) {
+    if (hasOwnKey(source, key)) {
+      return { found: true, value: source[key] };
+    }
+  }
+  return { found: false, value: undefined };
+}
+
+/**
+ * window.history.state(최상위 -> usr) 최신값을 최우선으로 읽고 location.state는 최후 폴백으로만 사용한다.
+ * 명시적으로 기록된 키("", null, false)는 hasOwnProperty로 판정해 다음 소스로 fallthrough 하지 않는다.
+ */
+function readAlertsPrivateState(locationState: unknown): AlertsPrivateState {
+  const histObj = typeof history !== 'undefined' && history.state && typeof history.state === 'object'
+    ? (history.state as Record<string, unknown>)
     : null;
-  const usrObj = histObj?.usr && typeof histObj.usr === 'object' ? histObj.usr : null;
-  const alertsSearch = typeof locObj?.alertsSearch === 'string'
-    ? locObj.alertsSearch
-    : typeof usrObj?.alertsSearch === 'string'
-      ? usrObj.alertsSearch
-      : typeof histObj?.alertsSearch === 'string'
-        ? histObj.alertsSearch
-        : '';
-  const rawTracked = typeof locObj?.trackedRequestId === 'string'
-    ? locObj.trackedRequestId
-    : typeof usrObj?.trackedRequestId === 'string'
-      ? usrObj.trackedRequestId
-      : typeof histObj?.trackedRequestId === 'string'
-        ? histObj.trackedRequestId
-        : null;
+  const usrObj = histObj && hasOwnKey(histObj, 'usr') && histObj.usr && typeof histObj.usr === 'object'
+    ? (histObj.usr as Record<string, unknown>)
+    : null;
+  const sources = [histObj, usrObj, locationState];
+
+  const searchField = readOwnPrivateField(sources, 'alertsSearch');
+  const trackedField = readOwnPrivateField(sources, 'trackedRequestId');
+  const urgentField = readOwnPrivateField(sources, 'alertsUrgentOnly');
+  const riskField = readOwnPrivateField(sources, 'alertsRiskFailureOnly');
+  const requestIdOnlyField = readOwnPrivateField(sources, 'alertsRequestIdOnly');
+
   return {
-    alertsSearch,
-    trackedRequestId: rawTracked && rawTracked.length > 0 ? rawTracked : null,
+    alertsSearch: searchField.found && typeof searchField.value === 'string' ? searchField.value : '',
+    trackedRequestId: trackedField.found && typeof trackedField.value === 'string' && trackedField.value.length > 0
+      ? trackedField.value
+      : null,
+    alertsUrgentOnly: urgentField.found && typeof urgentField.value === 'boolean' ? urgentField.value : false,
+    alertsRiskFailureOnly: riskField.found && typeof riskField.value === 'boolean' ? riskField.value : false,
+    alertsRequestIdOnly: requestIdOnlyField.found && typeof requestIdOnlyField.value === 'boolean' ? requestIdOnlyField.value : false,
   };
 }
 
-/** 프라이빗 검색어와 추적 요청 ID를 URL에 노출하지 않고 history.state(usr 포함)에 안전하게 저장한다. */
-function persistAlertsPrivateHistory(alertsSearch: string, trackedRequestId: string | null) {
+/** 프라이빗 검색어·추적 요청 ID·프리셋을 URL 미노출 상태로 window.history.state 최상위와 usr에 함께 동기화한다. */
+function persistAlertsPrivateHistory(next: AlertsPrivateState) {
   try {
-    const base = history.state && typeof history.state === 'object' ? history.state : {};
-    const existingUsr = base.usr && typeof base.usr === 'object' ? base.usr : {};
-    const nextUsr = { ...existingUsr, alertsSearch, trackedRequestId };
-    history.replaceState({ ...base, usr: nextUsr, alertsSearch, trackedRequestId }, '');
+    const base = history.state && typeof history.state === 'object' ? (history.state as Record<string, unknown>) : {};
+    const existingUsr = hasOwnKey(base, 'usr') && base.usr && typeof base.usr === 'object'
+      ? (base.usr as Record<string, unknown>)
+      : {};
+    const nextUsr = {
+      ...existingUsr,
+      alertsSearch: next.alertsSearch,
+      trackedRequestId: next.trackedRequestId,
+      alertsUrgentOnly: next.alertsUrgentOnly,
+      alertsRiskFailureOnly: next.alertsRiskFailureOnly,
+      alertsRequestIdOnly: next.alertsRequestIdOnly,
+    };
+    history.replaceState({
+      ...base,
+      usr: nextUsr,
+      alertsSearch: next.alertsSearch,
+      trackedRequestId: next.trackedRequestId,
+      alertsUrgentOnly: next.alertsUrgentOnly,
+      alertsRiskFailureOnly: next.alertsRiskFailureOnly,
+      alertsRequestIdOnly: next.alertsRequestIdOnly,
+    }, '');
   } catch {
     /* 브라우저 history 쓰기가 제한돼도 인메모리 필터는 정상 동작한다. */
   }
@@ -186,28 +231,38 @@ function formatAlertsSlotPct(count: number): number {
   return Math.min(79, Math.max(0, Math.floor(ratio * 100)));
 }
 
-/** KIS REST 연결·인증·조회 상태를 정직하게 분류해 라벨로 반환한다. */
+/** KIS REST 연결·인증(만료 우선)·최초 미조회 상태를 정직하게 분류해 라벨로 반환한다. */
 function formatKisConnectionLabel(
   connection: ConnectionState,
   available: boolean,
   validServerNow: number | null,
 ): string {
   if (!available) return '미확인';
-  if (connection.connected && connection.status.phase === 'ready' && connection.status.complete) return '연결됨';
-  const authValidUntilMs = connection.authentication.validUntil ? Date.parse(connection.authentication.validUntil) : NaN;
-  const authExpired = connection.authentication.phase === 'expired'
-    || (validServerNow !== null && Number.isFinite(authValidUntilMs) && authValidUntilMs <= validServerNow);
-  if (authExpired) return '만료';
+  const auth = authenticationStatus(connection.authentication, validServerNow ?? NaN);
+  const balanceReady = connection.connected && connection.status.phase === 'ready' && connection.status.complete;
+
+  // server/kis.ts:307-311 계약상 잔고 캐시(ready) 유지 중에도 토큰이 만료될 수 있으므로 인증 만료를 먼저 판정한다.
+  if (auth.phase === 'expired') {
+    return balanceReady ? '잔고 캐시 유지 · 인증 만료' : '인증 만료';
+  }
   if (connection.status.phase === 'stale') return '오래됨';
+  if (connection.status.phase === 'partial') return '일부 수신';
+  if (connection.status.phase === 'loading' || auth.phase === 'loading') return '조회 중';
   if (
     connection.status.phase === 'error'
-    || connection.authentication.phase === 'error'
+    || auth.phase === 'error'
     || connection.injection.phase === 'invalid'
   ) {
     return '오류';
   }
-  if (connection.status.phase === 'partial') return '일부 수신';
-  if (connection.status.phase === 'loading' || connection.authentication.phase === 'loading') return '조회 중';
+  if (balanceReady) return '연결됨';
+
+  const neverQueried = connection.status.phase === 'disconnected'
+    && auth.phase === 'unverified'
+    && !connection.status.observedAt
+    && !connection.checkedAt
+    && !connection.failure;
+  if (neverQueried) return '미조회';
   if (connection.status.phase === 'disconnected') return '미연결';
   return '미확인';
 }
@@ -292,15 +347,19 @@ export function Alerts() {
   const [copyFeedback, setCopyFeedback] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [exportFeedback, setExportFeedback] = useState('');
-  const [query, setQuery] = useState(() => readAlertsPrivateState(location.state).alertsSearch);
-  const [trackedRequestId, setTrackedRequestId] = useState<string | null>(
-    () => readAlertsPrivateState(location.state).trackedRequestId,
-  );
+  const [privateState, setPrivateState] = useState<AlertsPrivateState>(() => readAlertsPrivateState(location.state));
+  const {
+    alertsSearch: query,
+    trackedRequestId,
+    alertsUrgentOnly: urgentOnly,
+    alertsRiskFailureOnly: riskFailureOnly,
+    alertsRequestIdOnly: requestIdOnly,
+  } = privateState;
+  const privateStateRef = useRef<AlertsPrivateState>(privateState);
+  privateStateRef.current = privateState;
+
   const [periodFilter, setPeriodFilter] = useState<AlertPeriodFilter>('all');
   const [sortBy, setSortBy] = useState<AlertSortKey>('newest');
-  const [urgentOnly, setUrgentOnly] = useState(false);
-  const [riskFailureOnly, setRiskFailureOnly] = useState(false);
-  const [requestIdOnly, setRequestIdOnly] = useState(false);
   const [groupInfo, setGroupInfo] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [page, setPage] = useState(1);
@@ -310,13 +369,35 @@ export function Alerts() {
   const realtimeDetails = useRef<HTMLDetailsElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  // 뒤로·앞으로 가기 또는 URL 파라미터 교체 시 location.state / history.state에서 프라이빗 상태 복원
+  // 뒤로·앞으로 가기, URL 파라미터 교체, instanceId 리마운트 시 window.history.state 최신값 최우선 복원
   useLayoutEffect(() => {
     const restored = readAlertsPrivateState(location.state);
-    setQuery(restored.alertsSearch);
-    setTrackedRequestId(restored.trackedRequestId);
-    if (restored.alertsSearch || restored.trackedRequestId) {
-      persistAlertsPrivateHistory(restored.alertsSearch, restored.trackedRequestId);
+    privateStateRef.current = restored;
+    setPrivateState(restored);
+    const hasAnyNonDefault = Boolean(
+      restored.alertsSearch
+      || restored.trackedRequestId
+      || restored.alertsUrgentOnly
+      || restored.alertsRiskFailureOnly
+      || restored.alertsRequestIdOnly,
+    );
+    const histObj = typeof history !== 'undefined' && history.state && typeof history.state === 'object'
+      ? (history.state as Record<string, unknown>)
+      : null;
+    const usrObj = histObj && hasOwnKey(histObj, 'usr') && histObj.usr && typeof histObj.usr === 'object'
+      ? (histObj.usr as Record<string, unknown>)
+      : null;
+    const hasExplicitUsrState = Boolean(
+      usrObj && (
+        hasOwnKey(usrObj, 'alertsSearch')
+        || hasOwnKey(usrObj, 'trackedRequestId')
+        || hasOwnKey(usrObj, 'alertsUrgentOnly')
+        || hasOwnKey(usrObj, 'alertsRiskFailureOnly')
+        || hasOwnKey(usrObj, 'alertsRequestIdOnly')
+      ),
+    );
+    if (hasAnyNonDefault || hasExplicitUsrState) {
+      persistAlertsPrivateHistory(restored);
     }
   }, [location.key, location.state]);
 
@@ -496,17 +577,35 @@ export function Alerts() {
     .map(([key, label]) => ({ key, label, count: targetUnreadCounts.get(key) ?? 0 }))
     .filter(item => item.count > 0);
 
-  // URL 파라미터 갱신 시 프라이빗 검색어·추적 요청 ID를 location.state로 그대로 보존
-  function commitParams(next: URLSearchParams, nextSearch = query, nextTracked = trackedRequestId) {
+  // 프라이빗 상태(검색어·추적 요청 ID·프리셋)를 React state + window.history.state(최상위 및 usr)에 원자적으로 반영
+  function applyPrivateState(patch: Partial<AlertsPrivateState>): AlertsPrivateState {
+    const next: AlertsPrivateState = { ...privateStateRef.current, ...patch };
+    privateStateRef.current = next;
+    setPrivateState(next);
+    persistAlertsPrivateHistory(next);
+    return next;
+  }
+
+  // URL 파라미터 갱신 시 최신 프라이빗 상태를 location.state와 window.history.state에 함께 동기화
+  function commitParams(next: URLSearchParams, privatePatch?: Partial<AlertsPrivateState>) {
+    const nextPrivate: AlertsPrivateState = privatePatch
+      ? { ...privateStateRef.current, ...privatePatch }
+      : privateStateRef.current;
+    privateStateRef.current = nextPrivate;
+    setPrivateState(nextPrivate);
     const existingState = location.state && typeof location.state === 'object'
       ? (location.state as Record<string, unknown>)
       : {};
-    const nextState = {
+    const nextUsrState = {
       ...existingState,
-      alertsSearch: nextSearch,
-      trackedRequestId: nextTracked,
+      alertsSearch: nextPrivate.alertsSearch,
+      trackedRequestId: nextPrivate.trackedRequestId,
+      alertsUrgentOnly: nextPrivate.alertsUrgentOnly,
+      alertsRiskFailureOnly: nextPrivate.alertsRiskFailureOnly,
+      alertsRequestIdOnly: nextPrivate.alertsRequestIdOnly,
     };
-    setParams(next, { replace: true, state: nextState });
+    setParams(next, { replace: true, state: nextUsrState });
+    persistAlertsPrivateHistory(nextPrivate);
   }
 
   function closeHelp() {
@@ -515,18 +614,16 @@ export function Alerts() {
   }
 
   function writePrivateSearch(value: string) {
-    setQuery(value);
     setPage(1);
-    persistAlertsPrivateHistory(value, trackedRequestId);
+    applyPrivateState({ alertsSearch: value });
   }
 
   function clearTrackedRequestId() {
-    setTrackedRequestId(null);
     setPage(1);
-    persistAlertsPrivateHistory(query, null);
+    applyPrivateState({ trackedRequestId: null });
   }
 
-  function updateFilter(key?: string, value?: string) {
+  function updateFilter(key?: string, value?: string, privatePatch?: Partial<AlertsPrivateState>) {
     const next = new URLSearchParams(params);
     if (!key) {
       alertFilters.forEach(group => next.delete(group.key));
@@ -536,31 +633,27 @@ export function Alerts() {
     } else {
       next.delete(key);
     }
-    if (key === 'level') {
-      setUrgentOnly(false);
-    }
+    const mergedPatch: Partial<AlertsPrivateState> = {
+      ...(key === 'level' ? { alertsUrgentOnly: false } : {}),
+      ...privatePatch,
+    };
     setFeedback('');
     setPage(1);
-    commitParams(next, query, trackedRequestId);
+    commitParams(next, Object.keys(mergedPatch).length > 0 ? mergedPatch : undefined);
   }
 
   function resetAllControls() {
     const next = new URLSearchParams(params);
     alertFilters.forEach(group => next.delete(group.key));
     next.delete('target');
-    setQuery('');
-    setTrackedRequestId(null);
     setPeriodFilter('all');
     setSortBy('newest');
-    setUrgentOnly(false);
-    setRiskFailureOnly(false);
-    setRequestIdOnly(false);
     setGroupInfo(false);
     setExpandedGroups({});
     setFeedback('');
     setPage(1);
-    commitParams(next, '', null);
-    persistAlertsPrivateHistory('', null);
+    commitParams(next, DEFAULT_ALERTS_PRIVATE_STATE);
+    persistAlertsPrivateHistory(DEFAULT_ALERTS_PRIVATE_STATE);
   }
 
   function applyPreset(preset: AlertPresetId) {
@@ -571,48 +664,48 @@ export function Alerts() {
     setPage(1);
 
     if (preset === 'all') {
-      setQuery('');
-      setTrackedRequestId(null);
       setPeriodFilter('all');
-      setUrgentOnly(false);
-      setRiskFailureOnly(false);
-      setRequestIdOnly(false);
-      commitParams(next, '', null);
-      persistAlertsPrivateHistory('', null);
+      commitParams(next, DEFAULT_ALERTS_PRIVATE_STATE);
+      persistAlertsPrivateHistory(DEFAULT_ALERTS_PRIVATE_STATE);
       return;
     }
     if (preset === 'urgent-unread') {
       next.set('read', 'unread');
-      setQuery('');
-      setTrackedRequestId(null);
       setPeriodFilter('all');
-      setUrgentOnly(true);
-      setRiskFailureOnly(false);
-      setRequestIdOnly(false);
-      commitParams(next, '', null);
-      persistAlertsPrivateHistory('', null);
+      const nextPrivate: AlertsPrivateState = {
+        ...DEFAULT_ALERTS_PRIVATE_STATE,
+        alertsUrgentOnly: true,
+      };
+      commitParams(next, nextPrivate);
+      persistAlertsPrivateHistory(nextPrivate);
       return;
     }
     if (preset === 'kis-paper') {
       next.set('env', 'kis-paper');
-      setUrgentOnly(false);
-      setRiskFailureOnly(false);
-      setRequestIdOnly(false);
-      commitParams(next, query, trackedRequestId);
+      const patch: Partial<AlertsPrivateState> = {
+        alertsUrgentOnly: false,
+        alertsRiskFailureOnly: false,
+        alertsRequestIdOnly: false,
+      };
+      commitParams(next, patch);
       return;
     }
     if (preset === 'risk-failure') {
-      setUrgentOnly(false);
-      setRiskFailureOnly(true);
-      setRequestIdOnly(false);
-      commitParams(next, query, trackedRequestId);
+      const patch: Partial<AlertsPrivateState> = {
+        alertsUrgentOnly: false,
+        alertsRiskFailureOnly: true,
+        alertsRequestIdOnly: false,
+      };
+      commitParams(next, patch);
       return;
     }
     if (preset === 'request-id') {
-      setUrgentOnly(false);
-      setRiskFailureOnly(false);
-      setRequestIdOnly(true);
-      commitParams(next, query, trackedRequestId);
+      const patch: Partial<AlertsPrivateState> = {
+        alertsUrgentOnly: false,
+        alertsRiskFailureOnly: false,
+        alertsRequestIdOnly: true,
+      };
+      commitParams(next, patch);
     }
   }
 
@@ -620,18 +713,17 @@ export function Alerts() {
     const next = new URLSearchParams(params);
     alertFilters.forEach(group => next.delete(group.key));
     next.delete('target');
-    setUrgentOnly(false);
-    setRiskFailureOnly(false);
-    setRequestIdOnly(false);
     setPeriodFilter('all');
     setGroupInfo(false);
     setExpandedGroups({});
     setFeedback('');
-    setQuery('');
-    setTrackedRequestId(requestId);
     setPage(1);
-    commitParams(next, '', requestId);
-    persistAlertsPrivateHistory('', requestId);
+    const nextPrivate: AlertsPrivateState = {
+      ...DEFAULT_ALERTS_PRIVATE_STATE,
+      trackedRequestId: requestId,
+    };
+    commitParams(next, nextPrivate);
+    persistAlertsPrivateHistory(nextPrivate);
   }
 
   function applyTargetUnreadFilter(targetKey: AlertTargetKey) {
@@ -640,11 +732,12 @@ export function Alerts() {
     next.delete('env');
     next.set('read', 'unread');
     next.set('target', targetKey);
-    setUrgentOnly(false);
-    setRiskFailureOnly(false);
-    setRequestIdOnly(false);
     setPage(1);
-    commitParams(next, query, trackedRequestId);
+    commitParams(next, {
+      alertsUrgentOnly: false,
+      alertsRiskFailureOnly: false,
+      alertsRequestIdOnly: false,
+    });
   }
 
   function toggleGroupExpand(groupKey: string) {
@@ -1294,12 +1387,11 @@ export function Alerts() {
                         <button
                           type="button"
                           className={`alerts-dist-btn ${level === lvl ? 'active' : ''}`}
-                          onClick={() => {
-                            setUrgentOnly(false);
-                            setRiskFailureOnly(false);
-                            setRequestIdOnly(false);
-                            updateFilter('level', lvl);
-                          }}
+                          onClick={() => updateFilter('level', lvl, {
+                            alertsUrgentOnly: false,
+                            alertsRiskFailureOnly: false,
+                            alertsRequestIdOnly: false,
+                          })}
                         >
                           <span>{LEVEL_LABELS[lvl]}</span>
                           <span className="alerts-dist-count">{count.toLocaleString('ko-KR')}건</span>
@@ -1328,12 +1420,11 @@ export function Alerts() {
                         <button
                           type="button"
                           className={`alerts-dist-btn ${environment === envKey ? 'active' : ''}`}
-                          onClick={() => {
-                            setUrgentOnly(false);
-                            setRiskFailureOnly(false);
-                            setRequestIdOnly(false);
-                            updateFilter('env', envKey);
-                          }}
+                          onClick={() => updateFilter('env', envKey, {
+                            alertsUrgentOnly: false,
+                            alertsRiskFailureOnly: false,
+                            alertsRequestIdOnly: false,
+                          })}
                         >
                           <span>{ENV_LABELS[envKey]}</span>
                           <span className="alerts-dist-count">{count.toLocaleString('ko-KR')}건</span>

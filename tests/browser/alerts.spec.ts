@@ -337,29 +337,38 @@ test('alerts HUD card 4 switches to blocked when realtime quoteSeconds expires a
   await page.clock.install({ time: new Date(baseEpoch) });
   const state = snapshot();
   let elapsed = 0;
-  let connMode: 'ready' | 'expired' | 'stale' | 'error' = 'ready';
+  let connMode: 'unqueried' | 'ready' | 'connected-expired-phase' | 'connected-expired-valid-until' | 'expired' | 'stale' | 'error' = 'unqueried';
 
   await page.route('**/api/state', route => {
     const nowIso = new Date(baseEpoch + elapsed).toISOString();
     const quoteIso = new Date(baseEpoch).toISOString();
-    const baseConnection = {
-      ...state.connection,
-      configured: true,
-      connected: connMode === 'ready',
-      status: {
-        ...state.connection.status,
-        phase: connMode === 'ready' ? 'ready' as const : connMode === 'stale' ? 'stale' as const : connMode === 'error' ? 'error' as const : 'ready' as const,
-        complete: connMode === 'ready',
-        observedAt: nowIso,
-        lastSuccessAt: nowIso,
-      },
-      authentication: {
-        ...state.connection.authentication,
-        phase: connMode === 'expired' ? 'expired' as const : connMode === 'error' ? 'error' as const : 'ready' as const,
-        lastSuccessAt: nowIso,
-        validUntil: connMode === 'expired' ? new Date(baseEpoch - 1000).toISOString() : new Date(baseEpoch + 3600_000).toISOString(),
-      },
-    };
+    const baseConnection = connMode === 'unqueried'
+      ? state.connection
+      : {
+        ...state.connection,
+        configured: true,
+        connected: connMode === 'ready' || connMode === 'connected-expired-phase' || connMode === 'connected-expired-valid-until',
+        checkedAt: nowIso,
+        status: {
+          ...state.connection.status,
+          phase: connMode === 'stale' ? 'stale' as const : connMode === 'error' ? 'error' as const : 'ready' as const,
+          complete: connMode === 'ready' || connMode === 'connected-expired-phase' || connMode === 'connected-expired-valid-until',
+          observedAt: nowIso,
+          lastSuccessAt: nowIso,
+        },
+        authentication: {
+          ...state.connection.authentication,
+          phase: connMode === 'expired' || connMode === 'connected-expired-phase'
+            ? 'expired' as const
+            : connMode === 'error'
+              ? 'error' as const
+              : 'ready' as const,
+          lastSuccessAt: nowIso,
+          validUntil: connMode === 'expired' || connMode === 'connected-expired-phase' || connMode === 'connected-expired-valid-until'
+            ? new Date(baseEpoch - 1000).toISOString()
+            : new Date(baseEpoch + 3600_000).toISOString(),
+        },
+      };
     return route.fulfill({
       json: {
         ...state,
@@ -385,24 +394,55 @@ test('alerts HUD card 4 switches to blocked when realtime quoteSeconds expires a
 
   await page.goto('/alerts');
   const card4 = page.getByRole('region', { name: '운영 경보 관제 요약' }).locator('.alerts-hud-card').nth(3);
+
+  // 최초 계좌 조회 전 초기 상태는 '미연결'이 아닌 '미조회'로 구분 표기
+  await expect(card4).toContainText('미조회 · 대조 완료');
+  await expect(card4).not.toContainText('미연결 · 대조 완료');
+  await expect(card4).toContainText('실시간 주문 허용');
+
+  // 정상 연결 + 인증 유효
+  connMode = 'ready';
+  elapsed = 1000;
+  const readyPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await readyPoll;
   await expect(card4).toContainText('연결됨 · 대조 완료');
   await expect(card4).toContainText('실시간 주문 허용');
 
+  // 실제 서버 조합(connected: true, status.phase: 'ready', authentication.phase: 'expired')은 '연결됨' 금지
+  connMode = 'connected-expired-phase';
+  elapsed += 1000;
+  const connExpPhasePoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await connExpPhasePoll;
+  await expect(card4).toContainText('잔고 캐시 유지 · 인증 만료');
+  await expect(card4).not.toContainText('연결됨');
+
+  // 실제 서버 조합(connected: true, status.phase: 'ready', authentication.phase: 'ready' + validUntil 경과)도 '연결됨' 금지
+  connMode = 'connected-expired-valid-until';
+  elapsed += 1000;
+  const connExpUntilPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await connExpUntilPoll;
+  await expect(card4).toContainText('잔고 캐시 유지 · 인증 만료');
+  await expect(card4).not.toContainText('연결됨');
+
   // 동일 realtime 스냅샷에서 serverNow만 quoteSeconds(5초) 만료 경계를 넘기면 즉시 차단 표기로 전환
+  connMode = 'ready';
   elapsed = 6000;
   const expiredPoll = page.waitForResponse('**/api/state');
-  await page.clock.fastForward(6000);
+  await page.clock.fastForward(3500);
   await expiredPoll;
   await expect(card4).toContainText('실시간 주문 차단 (시세 유효기간 만료)');
   await expect(card4).not.toContainText('실시간 주문 허용');
 
-  // KIS REST 연결 상태 정직 분류 (만료 / 오래됨 / 오류)
+  // KIS REST 연결 상태 정직 분류 (인증 만료 / 오래됨 / 오류)
   connMode = 'expired';
   elapsed += 3500;
   const pExp = page.waitForResponse('**/api/state');
   await page.clock.fastForward(3500);
   await pExp;
-  await expect(card4).toContainText('만료 · 대조 완료');
+  await expect(card4).toContainText('인증 만료 · 대조 완료');
 
   connMode = 'stale';
   elapsed += 3500;
@@ -573,6 +613,165 @@ test('alerts preserves private search across URL filter changes, navigation, goB
   // 일괄 읽음 처리 시 검색+필터 교집합 1건('match-kis')만 전송
   await page.getByRole('button', { name: '이 목록 1건 읽음 처리', exact: true }).click();
   expect(readPayloads).toEqual([{ ids: ['match-kis'] }]);
+});
+
+test('alerts preserves latest search and cleared trackedRequestId across instanceId remount without stale location.state resurrection', async ({ page }) => {
+  const baseEpoch = Date.parse('2026-11-20T05:00:00Z');
+  await page.clock.install({ time: new Date(baseEpoch) });
+  const state = snapshot();
+  const reqId = '12345678-1234-4234-8234-1234567890ab';
+  state.events = [
+    { id: 'kis-tracked', time: '2026-11-20T04:58:00Z', title: 'KIS 주문 응답', detail: '추적 대상 이벤트', level: 'warning', read: false, environment: 'kis-paper', target: 'paper', requestId: reqId },
+    { id: 'kis-search-hit', time: '2026-11-20T04:57:00Z', title: 'KIS 잔고 경보', detail: '리마운트검색대상 포함', level: 'warning', read: false, environment: 'kis-paper', target: 'settings' },
+    { id: 'kis-search-miss', time: '2026-11-20T04:56:00Z', title: 'KIS 일반 경고', detail: '다른 상세', level: 'warning', read: false, environment: 'kis-paper', target: 'settings' },
+  ];
+
+  let instanceId = 'server-v1';
+  let elapsed = 0;
+  const readPayloads: { ids: string[] }[] = [];
+  await page.route('**/api/state', route => {
+    const nowIso = new Date(baseEpoch + elapsed).toISOString();
+    return route.fulfill({
+      json: {
+        ...state,
+        instanceId,
+        startedAt: new Date(baseEpoch + elapsed - 60_000).toISOString(),
+        status: { ...state.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+      },
+    });
+  });
+  await page.route('**/api/events/read', route => {
+    const body = route.request().postDataJSON();
+    readPayloads.push(body);
+    for (const ev of state.events) {
+      if (body.ids.includes(ev.id)) ev.read = true;
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/alerts');
+
+  // 1) 요청 ID 추적 설정 (location.state에 trackedRequestId 저장됨)
+  const firstCard = page.locator('article.event').first();
+  await firstCard.getByText('요청 ID', { exact: true }).click();
+  await firstCard.getByRole('button', { name: '동일 요청 ID 추적', exact: true }).click();
+  await expect(page.locator('.alerts-tracked-banner')).toContainText(`추적 요청 ID: ${reqId}`);
+  await expect(page.locator('article.event')).toHaveCount(1);
+
+  // 2) URL 필터 선택 -> 추적 해제(null 기록) -> 검색어 입력('리마운트검색대상')
+  await page.getByLabel('환경', { exact: true }).selectOption('kis-paper');
+  await page.getByRole('button', { name: '추적 해제', exact: true }).click();
+  await expect(page.locator('.alerts-tracked-banner')).toHaveCount(0);
+  const searchInput = page.getByLabel('이벤트 검색', { exact: true });
+  await searchInput.fill('리마운트검색대상');
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('article.event').first()).toContainText('KIS 잔고 경보');
+
+  // 3) 서버 재시작(instanceId 변경 -> App.tsx <Routes key={instanceId}> 리마운트)
+  instanceId = 'server-v2';
+  elapsed += 3500;
+  const remountPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await remountPoll;
+
+  // 리마운트 후에도 검색어 유지 + 해제된 trackedRequestId 미부활 확인
+  await expect(page.getByLabel('이벤트 검색', { exact: true })).toHaveValue('리마운트검색대상');
+  await expect(page.locator('.alerts-tracked-banner')).toHaveCount(0);
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('article.event').first()).toContainText('KIS 잔고 경보');
+
+  // 4) 일괄 읽음 처리 시 현재 검색+필터 교집합('kis-search-hit') 1건만 전송
+  await page.getByRole('button', { name: '이 목록 1건 읽음 처리', exact: true }).click();
+  expect(readPayloads).toEqual([{ ids: ['kis-search-hit'] }]);
+});
+
+test('alerts preserves urgent-unread and other presets across cause navigation goBack and instanceId remount', async ({ page }) => {
+  const baseEpoch = Date.parse('2026-11-20T05:00:00Z');
+  await page.clock.install({ time: new Date(baseEpoch) });
+  const state = snapshot();
+  const reqId = '87654321-4321-4321-8321-210987654321';
+  state.events = [
+    { id: 'warn-unread', time: '2026-11-20T04:58:00Z', title: '신규 주문 긴급정지', detail: '주의 미읽음', level: 'warning', read: false, environment: 'shared', target: 'risk' },
+    { id: 'info-unread', time: '2026-11-20T04:57:00Z', title: '일반 안내 이벤트', detail: '안내 미읽음', level: 'info', read: false, environment: 'demo', target: 'orders', requestId: reqId },
+  ];
+
+  let instanceId = 'preset-v1';
+  let elapsed = 0;
+  const readPayloads: { ids: string[] }[] = [];
+  await page.route('**/api/state', route => {
+    const nowIso = new Date(baseEpoch + elapsed).toISOString();
+    return route.fulfill({
+      json: {
+        ...state,
+        instanceId,
+        startedAt: new Date(baseEpoch + elapsed - 60_000).toISOString(),
+        status: { ...state.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+      },
+    });
+  });
+  await page.route('**/api/events/read', route => {
+    const body = route.request().postDataJSON();
+    readPayloads.push(body);
+    for (const ev of state.events) {
+      if (body.ids.includes(ev.id)) ev.read = true;
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/alerts');
+  const presets = page.getByRole('group', { name: '빠른 트리아지 프리셋' });
+  const urgentBtn = presets.getByRole('button', { name: '미읽음 주의·오류', exact: true });
+
+  // 1) '미읽음 주의·오류' 프리셋 선택 -> 주의 1건만 표시 (URL에는 read=unread만 기록, 프리셋 쿼리 미노출)
+  await urgentBtn.click();
+  await expect(urgentBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(page).toHaveURL(/\/alerts\?read=unread$/);
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('article.event').first()).toContainText('신규 주문 긴급정지');
+
+  // 2) 원인 화면 이동 -> goBack() 복귀 시 프리셋 유지 확인
+  await page.locator('article.event').first().getByRole('link', { name: '위험관리 원인 화면', exact: true }).click();
+  await expect(page).toHaveURL(/\/risk/);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/alerts\?read=unread$/);
+  await expect(urgentBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('article.event').first()).toContainText('신규 주문 긴급정지');
+
+  // 3) instanceId 변경 리마운트 시에도 프리셋 유지 확인
+  instanceId = 'preset-v2';
+  elapsed += 3500;
+  const remountPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await remountPoll;
+  await expect(presets.getByRole('button', { name: '미읽음 주의·오류', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('article.event')).toHaveCount(1);
+
+  // 4) 일괄 읽음 클릭 시 주의 1건 ID만 전송 (안내 미읽음 제외!)
+  await page.getByRole('button', { name: '이 목록 1건 읽음 처리', exact: true }).click();
+  expect(readPayloads).toEqual([{ ids: ['warn-unread'] }]);
+
+  // 5) 다른 프리셋('요청 ID 추적')도 리마운트 유지 + '조건 지우기' 후 리마운트 시 미부활 확인
+  await presets.getByRole('button', { name: '요청 ID 추적', exact: true }).click();
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('article.event').first()).toContainText('일반 안내 이벤트');
+  instanceId = 'preset-v3';
+  elapsed += 3500;
+  const remountPoll2 = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await remountPoll2;
+  await expect(presets.getByRole('button', { name: '요청 ID 추적', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('article.event')).toHaveCount(1);
+
+  await page.getByRole('button', { name: '조건 지우기', exact: true }).click();
+  await expect(page.locator('article.event')).toHaveCount(2);
+  instanceId = 'preset-v4';
+  elapsed += 3500;
+  const remountPoll3 = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await remountPoll3;
+  await expect(presets.getByRole('button', { name: '요청 ID 추적', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('article.event')).toHaveCount(2);
 });
 
 test('alerts info grouping preserves error/warning/requestId and pagination marks all filtered unread items', async ({ page }) => {
