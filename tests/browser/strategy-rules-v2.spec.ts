@@ -4,6 +4,7 @@ import { strategyInput } from '../../shared/contracts';
 import type { DailyRun, StoredBar } from '../../shared/market-data';
 import { emptyStatus } from '../../shared/status';
 import { snapshot } from '../snapshot';
+import { E2E_PORT, listenFixtureServer, rewriteUrlPort } from './e2e-port';
 
 /** 초기 `/api/state` 스냅샷 로드 및 `<Routes key={instanceId}>` 안정화 완료를 대기한다. */
 async function waitWorkbenchReady(page: Page) {
@@ -124,8 +125,8 @@ test('전략 스튜디오 ↔ 저장 일봉 백테스트 v2 왕복·벤치마크
   const fixture = v2DailyFixture('005930');
   store.saveDaily(fixture.run, fixture.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4334]);
-  await new Promise<void>(resolve => server.listen(4334, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: unknown[] = [];
   await page.route('**/api/**', async route => {
@@ -133,7 +134,7 @@ test('전략 스튜디오 ↔ 저장 일봉 백테스트 v2 왕복·벤치마크
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
       dailyPayloads.push(req.postDataJSON());
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4334') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -279,11 +280,11 @@ test('영숫자 종목(00A123) 백테스트에서 전략 스튜디오로 이동 
   const fixture = v2DailyFixture('00A123');
   store.saveDaily(fixture.run, fixture.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4335]);
-  await new Promise<void>(resolve => server.listen(4335, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4335') });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -1110,8 +1111,8 @@ test('신규 7종 저장 일봉 백테스트 실행 및 /strategies ↔ /backtes
   const fixture = v2DailyFixture('005930');
   store.saveDaily(fixture.run, fixture.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4336]);
-  await new Promise<void>(resolve => server.listen(4336, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
   await page.route('**/api/**', async route => {
@@ -1119,7 +1120,7 @@ test('신규 7종 저장 일봉 백테스트 실행 및 /strategies ↔ /backtes
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
       dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4336') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -1559,11 +1560,11 @@ test('활성 프리셋 재클릭 시 evidence가 유지되고 샹들리에·거�
   const fixture = v2DailyFixture('005930');
   store.saveDaily(fixture.run, fixture.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4337]);
-  await new Promise<void>(resolve => server.listen(4337, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4337') });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -1628,11 +1629,11 @@ test('다른 수집 기록의 저장 실험을 불러와 폼을 수정한 뒤 �
   store.saveDaily(fixtureA.run, fixtureA.bars);
   store.saveDaily(fixtureB.run, fixtureB.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4338]);
-  await new Promise<void>(resolve => server.listen(4338, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4338') });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
     await route.fulfill({ response });
   });
 
@@ -1690,8 +1691,8 @@ test('3A-2: 윌리엄스 변동성 돌파·변동성 패리티 프리셋/입력 
   store.saveDaily(fixtureA.run, fixtureA.bars);
   store.saveDaily(fixtureB.run, fixtureB.bars);
 
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4339]);
-  await new Promise<void>(resolve => server.listen(4339, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
   await page.route('**/api/**', async route => {
@@ -1699,7 +1700,7 @@ test('3A-2: 윌리엄스 변동성 돌파·변동성 패리티 프리셋/입력 
     if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
       dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
     }
-    const response = await route.fetch({ url: req.url().replace(':4314', ':4339') });
+    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
     await route.fulfill({ response });
   });
 
