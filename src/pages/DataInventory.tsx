@@ -1770,14 +1770,18 @@ export function DataStatus() {
             riskFlagUnknownCount: null,
             removedCount: null,
             missingExchanges: masterMissingExchanges,
-            sources: master.sources.map(src => ({
-              exchange: src.exchange,
-              phase: src.phase,
-              count: src.count,
-              verifiedLabel: masterSourceLabel(src),
-              sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
-              lastSuccessAt: src.lastSuccessAt,
-            })),
+            sources: master.sources.map(src => {
+              const sourceHasSnapshot =
+                src.lastSuccessAt !== null || master.instruments.some(row => row.exchange === src.exchange);
+              return {
+                exchange: src.exchange,
+                phase: src.phase,
+                count: sourceHasSnapshot ? src.count : null,
+                verifiedLabel: masterSourceLabel(src),
+                sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
+                lastSuccessAt: src.lastSuccessAt,
+              };
+            }),
           }
           : {
             status: masterAllVerifiedHealthy ? 'healthy' : 'warning',
@@ -1791,14 +1795,18 @@ export function DataStatus() {
             riskFlagUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterRiskFlagUnknownCount,
             removedCount: master.removed.length,
             missingExchanges: masterMissingExchanges,
-            sources: master.sources.map(src => ({
-              exchange: src.exchange,
-              phase: src.phase,
-              count: src.count,
-              verifiedLabel: masterSourceLabel(src),
-              sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
-              lastSuccessAt: src.lastSuccessAt,
-            })),
+            sources: master.sources.map(src => {
+              const sourceHasSnapshot =
+                src.lastSuccessAt !== null || master.instruments.some(row => row.exchange === src.exchange);
+              return {
+                exchange: src.exchange,
+                phase: src.phase,
+                count: sourceHasSnapshot ? src.count : null,
+                verifiedLabel: masterSourceLabel(src),
+                sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
+                lastSuccessAt: src.lastSuccessAt,
+              };
+            }),
           },
       daily: !runsKnown
         ? { status: 'unknown' }
@@ -2362,10 +2370,12 @@ export function DataStatus() {
             )}
             {master?.sources.map(source => {
               const verifiedLabel = masterSourceLabel(source);
+              const sourceHasSnapshot =
+                source.lastSuccessAt !== null || master.instruments.some(row => row.exchange === source.exchange);
               return (
                 <div className="inventory-source" key={source.exchange}>
                   <h3>
-                    {source.exchange} · {source.count.toLocaleString('ko-KR')}종목{' '}
+                    {source.exchange} · {sourceHasSnapshot ? `${source.count.toLocaleString('ko-KR')}종목` : '종목 수 미확인'}{' '}
                     <Badge>
                       {(
                         {

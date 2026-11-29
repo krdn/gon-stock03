@@ -1817,6 +1817,12 @@ test('audit3 fix 1: initial master collection failure (HTTP 200, phase error, co
   await expect(hudMaster).not.toContainText('0종목');
   await expect(hudMaster).toContainText('미확인');
 
+  const masterRegion = page.getByRole('region', { name: '공개 마스터 상태' });
+  await expect(masterRegion).toContainText('KOSPI · 종목 수 미확인');
+  await expect(masterRegion).toContainText('KOSDAQ · 종목 수 미확인');
+  await expect(masterRegion).not.toContainText('KOSPI · 0종목');
+  await expect(masterRegion).not.toContainText('KOSDAQ · 0종목');
+
   const health = page.getByTestId('hub-card-health');
   await expect(health.locator('li', { hasText: '공개 마스터' })).toContainText('주의');
   await expect(health.locator('li', { hasText: '공개 마스터' })).toContainText('최초 마스터 수집 실패 · 저장 없음');
@@ -1838,6 +1844,8 @@ test('audit3 fix 1: initial master collection failure (HTTP 200, phase error, co
   expect(parsed.master.haltedCount).toBeNull();
   expect(parsed.master.liquidationCount).toBeNull();
   expect(parsed.master.removedCount).toBeNull();
+  expect(parsed.master.sources).toHaveLength(2);
+  expect(parsed.master.sources.every((s: { count: number | null }) => s.count === null)).toBe(true);
 
   await page.getByTestId('hub-card-backup').getByRole('button', { name: '요약 텍스트 복사' }).click();
   const copied = await page.evaluate(() => (window as unknown as { __copiedInitFail?: string }).__copiedInitFail ?? '');
@@ -1913,11 +1921,13 @@ test('audit3 fix 2: masterComplete 5-fold gate blocks unregistered on count mism
   await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미확인');
   await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).not.toContainText('마스터 미등록');
 
-  // 2) 비공식/합성 출처 -> 미관측 999999는 '마스터 미확인'
+  // 2) 비공식/합성 출처 -> 고유 마커('합성 예시 목록') 반영 확인 후 미관측 999999 '마스터 미확인' 단언
   mode = 'synthetic_source';
   await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(page.getByRole('region', { name: '공개 마스터 상태' }).getByText('합성 예시 목록')).toBeVisible();
   await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미확인');
   await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).not.toContainText('마스터 미등록');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).not.toContainText('마스터 미확인');
 
   // 3) 공식 출처 + 행 수 완결 일치 -> 미관측 999999만 '마스터 미등록' 확정
   mode = 'complete_official';
