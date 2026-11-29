@@ -742,10 +742,10 @@ test('journal hub distinguishes DEMO-only zero unlogged from confirmed KIS balan
   const card2 = hub.locator('.journal-hub-card').nth(1);
 
   // current === true + DEMO 미기록 0건 + KIS 잔고 미확인(!kisBalanceKnown) → 전체 복기 완료 단정 금지
-  await expect(card2).toContainText('DEMO 보유·체결 기준 미기록 없음 · KIS 저장 잔고 미확인');
+  await expect(card2).toContainText('일지 작성 가능 종목 기준 DEMO 보유·체결 미기록 없음 · KIS 저장 잔고 미확인');
   await expect(card2).not.toContainText('모두 복기 완료');
 
-  // KIS 전체 잔고 확인 후 미기록 0건일 때만 전체 복기 완료 표시
+  // KIS 전체 잔고 확인 후 미등록 보유 종목도 0건이고 미기록 후보가 0건일 때만 전체 복기 완료 표시
   const nowIso = new Date().toISOString();
   state.status.observedAt = state.status.lastSuccessAt = nowIso;
   state.revision += 1;
@@ -761,10 +761,50 @@ test('journal hub distinguishes DEMO-only zero unlogged from confirmed KIS balan
       positions: [{ code: '005930', name: '삼성전자', qty: 2, average: 70000, price: 70000 }],
     },
   };
-  await page.route('**/api/journal', async route => route.fulfill({ json: {} }));
   await Promise.all([
     page.waitForResponse('**/api/state'),
     page.reload(),
   ]);
-  await expect(card2).toContainText('DEMO 보유·체결 및 KIS 저장 잔고 보유 종목 모두 복기 완료 (미기록 없음)');
+  await expect(card2).toContainText('일지 작성 가능 종목 기준 DEMO 보유·체결 및 KIS 저장 잔고 보유 종목 모두 복기 완료 (미기록 없음)');
+
+  // KIS 저장 잔고에 작성 목록(instruments) 외 미등록 보유 종목(999001)이 있고 후보가 0건이면 완료 단정 금지
+  const nowIso2 = new Date().toISOString();
+  state.status.observedAt = state.status.lastSuccessAt = nowIso2;
+  state.revision += 1;
+  state.connection.status.observedAt = state.connection.status.lastSuccessAt = nowIso2;
+  state.connection.balance = {
+    cash: 500000,
+    totalEquity: 840000,
+    positions: [
+      { code: '005930', name: '삼성전자', qty: 2, average: 70000, price: 70000 },
+      { code: '999001', name: '미등록테스트종목', qty: 2, average: 100000, price: 100000 },
+    ],
+  };
+  await Promise.all([
+    page.waitForResponse('**/api/state'),
+    page.reload(),
+  ]);
+  await expect(card2).toContainText('일지 작성 가능 종목 기준 미기록 없음 · 작성 목록 외 보유 1종목 점검 제외');
+  await expect(card2).not.toContainText('모두 복기 완료');
+
+  // 후보(000660 SK하이닉스)가 1건 이상이면서 미등록 보유 종목(999001)도 함께 있을 때 후보 칩 + 제외 안내 병기
+  const nowIso3 = new Date().toISOString();
+  state.status.observedAt = state.status.lastSuccessAt = nowIso3;
+  state.revision += 1;
+  state.connection.status.observedAt = state.connection.status.lastSuccessAt = nowIso3;
+  state.connection.balance = {
+    cash: 300000,
+    totalEquity: 940000,
+    positions: [
+      { code: '005930', name: '삼성전자', qty: 2, average: 70000, price: 70000 },
+      { code: '000660', name: 'SK하이닉스', qty: 1, average: 180000, price: 185000 },
+      { code: '999001', name: '미등록테스트종목', qty: 2, average: 100000, price: 100000 },
+    ],
+  };
+  await Promise.all([
+    page.waitForResponse('**/api/state'),
+    page.reload(),
+  ]);
+  await expect(card2.locator('.journal-unlogged-chip').filter({ hasText: 'SK하이닉스' })).toContainText('KIS 보유');
+  await expect(card2).toContainText('작성 목록 외 보유 1종목 점검 제외');
 });

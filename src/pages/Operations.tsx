@@ -1469,12 +1469,17 @@ export function Journal() {
   const topStocks = targetOptions.slice(0, 5);
   const topMaxCount = topStocks[0]?.count ?? 1;
 
-  // 미기록 보유·체결 종목 점검 (current 상태에서만 확정 계산)
-  const unloggedStocks = (() => {
-    if (!current) return [];
+  // 미기록 보유·체결 종목 점검 (current 상태에서만 확정 계산; 작성 목록 외 종목은 별도 제외 집계)
+  const { unloggedStocks, excludedUnregisteredCount } = (() => {
+    if (!current) return { unloggedStocks: [], excludedUnregisteredCount: 0 };
     const reasonsByCode = new Map<string, string[]>();
+    const excludedUnregisteredCodes = new Set<string>();
     const addReason = (stockCode: string, reason: string) => {
-      if (!names.has(stockCode) || recordCountsByCode.has(stockCode)) return;
+      if (!names.has(stockCode)) {
+        excludedUnregisteredCodes.add(stockCode);
+        return;
+      }
+      if (recordCountsByCode.has(stockCode)) return;
       const list = reasonsByCode.get(stockCode) ?? [];
       if (!list.includes(reason)) list.push(reason);
       reasonsByCode.set(stockCode, list);
@@ -1490,11 +1495,14 @@ export function Journal() {
     for (const order of state.orders) {
       if (order.status === 'filled') addReason(order.code, 'DEMO 체결');
     }
-    return [...reasonsByCode.entries()].map(([stockCode, reasons]) => ({
-      code: stockCode,
-      name: names.get(stockCode) ?? stockCode,
-      reasons,
-    }));
+    return {
+      unloggedStocks: [...reasonsByCode.entries()].map(([stockCode, reasons]) => ({
+        code: stockCode,
+        name: names.get(stockCode) ?? stockCode,
+        reasons,
+      })),
+      excludedUnregisteredCount: excludedUnregisteredCodes.size,
+    };
   })();
 
   const scope = current ? '전체' : '수신';
@@ -1911,8 +1919,12 @@ export function Journal() {
             ) : unloggedStocks.length === 0 ? (
               <p className="journal-hub-muted">
                 {kisBalanceKnown
-                  ? 'DEMO 보유·체결 및 KIS 저장 잔고 보유 종목 모두 복기 완료 (미기록 없음)'
-                  : 'DEMO 보유·체결 기준 미기록 없음 · KIS 저장 잔고 미확인'}
+                  ? excludedUnregisteredCount > 0
+                    ? `일지 작성 가능 종목 기준 미기록 없음 · 작성 목록 외 보유 ${excludedUnregisteredCount}종목 점검 제외`
+                    : '일지 작성 가능 종목 기준 DEMO 보유·체결 및 KIS 저장 잔고 보유 종목 모두 복기 완료 (미기록 없음)'
+                  : excludedUnregisteredCount > 0
+                    ? `일지 작성 가능 종목 기준 DEMO 보유·체결 미기록 없음 · 작성 목록 외 보유 ${excludedUnregisteredCount}종목 점검 제외 · KIS 저장 잔고 미확인`
+                    : '일지 작성 가능 종목 기준 DEMO 보유·체결 미기록 없음 · KIS 저장 잔고 미확인'}
               </p>
             ) : (
               <>
@@ -1928,8 +1940,11 @@ export function Journal() {
                     </button>
                   ))}
                 </div>
+                {excludedUnregisteredCount > 0 && (
+                  <p className="journal-hub-muted">작성 목록 외 보유 {excludedUnregisteredCount}종목 점검 제외</p>
+                )}
                 {!kisBalanceKnown && (
-                  <p className="journal-hub-muted">KIS 저장 잔고 미확인 — DEMO 보유·체결 기준으로 점검했습니다.</p>
+                  <p className="journal-hub-muted">KIS 저장 잔고 미확인 — 일지 작성 가능 종목의 DEMO 보유·체결 기준으로 점검했습니다.</p>
                 )}
               </>
             )}
