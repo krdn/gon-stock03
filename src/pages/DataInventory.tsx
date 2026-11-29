@@ -1377,42 +1377,75 @@ export function DataStatus() {
     }
   }
 
-  // 마스터 통계 (tradingHalted / liquidation 선택 필드의 undefined 결측을 0건으로 단정하지 않고 분리 집계)
-  const masterTotalCount = masterKnown
+  // 마스터 통계 (최초 수집 실패와 저장 스냅샷, tradingHalted/liquidation 결측을 모두 엄격 분리)
+  const hasMasterSnapshot = Boolean(
+    masterKnown
+    && master !== null
+    && (
+      master.instruments.length > 0
+      || master.sources.some(src => src.lastSuccessAt !== null && src.count > 0)
+      || (master.sources.length > 0 && master.sources.every(src => src.phase === 'ready' && src.lastSuccessAt !== null))
+    ),
+  );
+  const masterInitialCollectionFailed = Boolean(
+    masterKnown
+    && master !== null
+    && !hasMasterSnapshot
+    && master.sources.length > 0
+    && master.sources.some(src => src.phase === 'error'),
+  );
+  const masterInitialUnconfirmed = Boolean(
+    masterKnown
+    && master !== null
+    && !hasMasterSnapshot
+    && master.sources.length > 0,
+  );
+  const masterTotalCount = hasMasterSnapshot && master
     ? Math.max(
       master.sources.reduce((sum, src) => sum + src.count, 0),
       master.instruments.length,
     )
     : 0;
-  const masterStockCount = masterKnown ? master.instruments.filter(item => item.kind === 'stock').length : 0;
-  const masterEtfCount = masterKnown ? master.instruments.filter(item => item.kind === 'etf').length : 0;
-  const masterHaltedItems = masterKnown ? master.instruments.filter(item => item.tradingHalted === true) : [];
-  const masterHaltedUnknownCount = masterKnown
+  const masterStockCount = hasMasterSnapshot && master ? master.instruments.filter(item => item.kind === 'stock').length : 0;
+  const masterEtfCount = hasMasterSnapshot && master ? master.instruments.filter(item => item.kind === 'etf').length : 0;
+  const masterHaltedItems = hasMasterSnapshot && master ? master.instruments.filter(item => item.tradingHalted === true) : [];
+  const masterHaltedUnknownCount = hasMasterSnapshot && master
     ? master.instruments.filter(item => item.tradingHalted === undefined).length
     : 0;
-  const masterLiquidationItems = masterKnown ? master.instruments.filter(item => item.liquidation === true) : [];
-  const masterLiquidationUnknownCount = masterKnown
+  const masterLiquidationItems = hasMasterSnapshot && master ? master.instruments.filter(item => item.liquidation === true) : [];
+  const masterLiquidationUnknownCount = hasMasterSnapshot && master
     ? master.instruments.filter(item => item.liquidation === undefined).length
     : 0;
   // 행 단위 합집합 고유 종목 수(tradingHalted 또는 liquidation 중 하나라도 결측인 고유 종목)
-  const masterRiskFlagUnknownCount = masterKnown
+  const masterRiskFlagUnknownCount = hasMasterSnapshot && master
     ? master.instruments.filter(item => item.tradingHalted === undefined || item.liquidation === undefined).length
     : 0;
-  const masterRowsMissingForFlags = masterKnown && masterTotalCount > 0 && master.instruments.length === 0;
+  const masterRowsMissingForFlags = hasMasterSnapshot && master !== null && masterTotalCount > 0 && master.instruments.length === 0;
   const masterHasUnknownFlags = masterRiskFlagUnknownCount > 0 || masterRowsMissingForFlags;
-  const hasReadyKospi = master?.sources.some(s => s.exchange === 'KOSPI' && s.phase === 'ready') ?? false;
-  const hasReadyKosdaq = master?.sources.some(s => s.exchange === 'KOSDAQ' && s.phase === 'ready') ?? false;
-  const masterComplete = masterKnown && hasReadyKospi && hasReadyKosdaq && (master?.instruments.length ?? 0) > 0;
+  // 5중 완결 검증: 양 거래소 ready + 공식 KIS 공개 마스터 출처(SHA-256 포함) + count > 0 + 시장별 실제 행 수 일치
+  const kospiSource = master?.sources.find(s => s.exchange === 'KOSPI');
+  const kosdaqSource = master?.sources.find(s => s.exchange === 'KOSDAQ');
+  const kospiItemsCount = master ? master.instruments.filter(item => item.exchange === 'KOSPI').length : 0;
+  const kosdaqItemsCount = master ? master.instruments.filter(item => item.exchange === 'KOSDAQ').length : 0;
+  const masterComplete = Boolean(
+    masterKnown
+    && master !== null
+    && kospiSource?.phase === 'ready'
+    && kosdaqSource?.phase === 'ready'
+    && masterSourceLabel(kospiSource) === 'KIS 공개 종목 마스터'
+    && masterSourceLabel(kosdaqSource) === 'KIS 공개 종목 마스터'
+    && kospiSource.count > 0
+    && kosdaqSource.count > 0
+    && kospiItemsCount === kospiSource.count
+    && kosdaqItemsCount === kosdaqSource.count,
+  );
   const masterMissingExchanges = masterKnown
     ? (['KOSPI', 'KOSDAQ'] as const).filter(ex => !master.sources.some(src => src.exchange === ex))
     : [];
   const masterVerifiedLabels = masterKnown
     ? [...new Set(master.sources.map(src => masterSourceLabel(src)))]
     : [];
-  const masterAllVerifiedHealthy = masterKnown
-    && master.sources.length >= 2
-    && masterMissingExchanges.length === 0
-    && master.sources.every(src => src.phase === 'ready' && masterSourceLabel(src) === 'KIS 공개 종목 마스터')
+  const masterAllVerifiedHealthy = masterComplete
     && masterHaltedItems.length === 0
     && masterLiquidationItems.length === 0
     && !masterHasUnknownFlags;
@@ -1638,13 +1671,19 @@ export function DataStatus() {
           : 'warn',
       detail: !masterKnown
         ? '마스터 미확인'
-        : `${masterTotalCount.toLocaleString('ko-KR')}종목 · ${masterVerifiedLabels.join(', ') || '출처 없음'}${
-          masterRiskFlagUnknownCount > 0
-            ? ` · 정지/정리 미확인 ${masterRiskFlagUnknownCount}종목`
-            : masterRowsMissingForFlags
-              ? ' · 종목 상태 미확인'
-              : ''
-        }`,
+        : masterInitialUnconfirmed
+          ? masterInitialCollectionFailed
+            ? '최초 마스터 수집 실패 · 저장 없음 (마스터 미확인)'
+            : '최초 마스터 수집 중 · 저장 없음 (마스터 미확인)'
+          : !hasMasterSnapshot
+            ? '저장된 마스터 없음'
+            : `${masterTotalCount.toLocaleString('ko-KR')}종목 · ${masterVerifiedLabels.join(', ') || '출처 없음'}${
+              masterRiskFlagUnknownCount > 0
+                ? ` · 정지/정리 미확인 ${masterRiskFlagUnknownCount}종목`
+                : masterRowsMissingForFlags
+                  ? ' · 종목 상태 미확인'
+                  : ''
+            }`,
     },
     {
       axis: 'KIS 저장 일봉',
@@ -1718,27 +1757,49 @@ export function DataStatus() {
         },
       master: !masterKnown
         ? { status: 'unknown' }
-        : {
-          status: masterAllVerifiedHealthy ? 'healthy' : 'warning',
-          totalCount: masterTotalCount,
-          stockCount: masterStockCount,
-          etfCount: masterEtfCount,
-          haltedCount: masterRowsMissingForFlags ? null : masterHaltedItems.length,
-          haltedUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterHaltedUnknownCount,
-          liquidationCount: masterRowsMissingForFlags ? null : masterLiquidationItems.length,
-          liquidationUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterLiquidationUnknownCount,
-          riskFlagUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterRiskFlagUnknownCount,
-          removedCount: master.removed.length,
-          missingExchanges: masterMissingExchanges,
-          sources: master.sources.map(src => ({
-            exchange: src.exchange,
-            phase: src.phase,
-            count: src.count,
-            verifiedLabel: masterSourceLabel(src),
-            sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
-            lastSuccessAt: src.lastSuccessAt,
-          })),
-        },
+        : masterInitialUnconfirmed
+          ? {
+            status: masterInitialCollectionFailed ? 'failed' : 'unverified',
+            totalCount: null,
+            stockCount: null,
+            etfCount: null,
+            haltedCount: null,
+            haltedUnknownCount: null,
+            liquidationCount: null,
+            liquidationUnknownCount: null,
+            riskFlagUnknownCount: null,
+            removedCount: null,
+            missingExchanges: masterMissingExchanges,
+            sources: master.sources.map(src => ({
+              exchange: src.exchange,
+              phase: src.phase,
+              count: src.count,
+              verifiedLabel: masterSourceLabel(src),
+              sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
+              lastSuccessAt: src.lastSuccessAt,
+            })),
+          }
+          : {
+            status: masterAllVerifiedHealthy ? 'healthy' : 'warning',
+            totalCount: masterTotalCount,
+            stockCount: masterStockCount,
+            etfCount: masterEtfCount,
+            haltedCount: masterRowsMissingForFlags ? null : masterHaltedItems.length,
+            haltedUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterHaltedUnknownCount,
+            liquidationCount: masterRowsMissingForFlags ? null : masterLiquidationItems.length,
+            liquidationUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterLiquidationUnknownCount,
+            riskFlagUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterRiskFlagUnknownCount,
+            removedCount: master.removed.length,
+            missingExchanges: masterMissingExchanges,
+            sources: master.sources.map(src => ({
+              exchange: src.exchange,
+              phase: src.phase,
+              count: src.count,
+              verifiedLabel: masterSourceLabel(src),
+              sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
+              lastSuccessAt: src.lastSuccessAt,
+            })),
+          },
       daily: !runsKnown
         ? { status: 'unknown' }
         : {
@@ -1953,43 +2014,54 @@ export function DataStatus() {
           <strong className="data-hud-value">
             {!masterKnown
               ? '마스터 미확인'
-              : master.sources.length === 0
-                ? '저장 마스터 없음'
-                : `${masterTotalCount.toLocaleString('ko-KR')}종목`}
+              : masterInitialUnconfirmed
+                ? masterInitialCollectionFailed
+                  ? '최초 수집 실패 · 저장 없음'
+                  : '최초 수집 중 · 저장 없음'
+                : master.sources.length === 0
+                  ? '저장 마스터 없음'
+                  : `${masterTotalCount.toLocaleString('ko-KR')}종목`}
           </strong>
           <p className="data-hud-sub">
             {!masterKnown
               ? masterError
                 ? '마스터 조회 실패 · 0종목 단정 안 함'
                 : '저장 마스터 확인 중'
-              : master.instruments.length > 0
-                ? `주식 ${masterStockCount.toLocaleString('ko-KR')} · ETF ${masterEtfCount.toLocaleString('ko-KR')}`
-                : master.sources.length > 0
-                  ? master.sources.map(src => `${src.exchange} ${src.count.toLocaleString('ko-KR')}`).join(' · ')
-                  : '시장 탐색에서 공식 마스터 수집 가능'}
+              : masterInitialUnconfirmed
+                ? '주식·ETF·종목 수 미확인 (저장된 스냅샷 없음)'
+                : master.instruments.length > 0
+                  ? `주식 ${masterStockCount.toLocaleString('ko-KR')} · ETF ${masterEtfCount.toLocaleString('ko-KR')}`
+                  : master.sources.length > 0
+                    ? master.sources.map(src => `${src.exchange} ${src.count.toLocaleString('ko-KR')}`).join(' · ')
+                    : '시장 탐색에서 공식 마스터 수집 가능'}
           </p>
           <p className="data-hud-sub">
             {!masterKnown
               ? '출처 검증 미확인'
-              : (() => {
-                const warnings: string[] = [];
-                if (masterRowsMissingForFlags) {
-                  warnings.push('거래정지·정리매매 미확인');
-                } else {
-                  if (masterRiskFlagUnknownCount > 0) {
-                    warnings.push(`위험 플래그 미확인 ${masterRiskFlagUnknownCount}종목`);
+              : masterInitialUnconfirmed
+                ? '출처·거래정지·정리매매 미확인'
+                : (() => {
+                  const warnings: string[] = [];
+                  if (master.sources.some(src => src.phase === 'error')) {
+                    warnings.push('일부 수집 실패 · 이전 스냅샷 유지');
                   }
-                  if (masterHaltedItems.length > 0) {
-                    warnings.push(`거래정지 ${masterHaltedItems.length}`);
+                  if (masterRowsMissingForFlags) {
+                    warnings.push('거래정지·정리매매 미확인');
+                  } else {
+                    if (masterRiskFlagUnknownCount > 0) {
+                      warnings.push(`위험 플래그 미확인 ${masterRiskFlagUnknownCount}종목`);
+                    }
+                    if (masterHaltedItems.length > 0) {
+                      warnings.push(`거래정지 ${masterHaltedItems.length}`);
+                    }
+                    if (masterLiquidationItems.length > 0) {
+                      warnings.push(`정리매매 ${masterLiquidationItems.length}`);
+                    }
                   }
-                  if (masterLiquidationItems.length > 0) {
-                    warnings.push(`정리매매 ${masterLiquidationItems.length}`);
-                  }
-                }
-                if (master.removed.length > 0) warnings.push(`제외 ${master.removed.length}`);
-                if (masterMissingExchanges.length > 0) warnings.push(`${masterMissingExchanges.join('/')} 누락`);
-                return `출처: ${masterVerifiedLabels.join(', ') || '미확인'}${warnings.length ? ` · 주의(${warnings.join(' · ')})` : ''}`;
-              })()}
+                  if (master.removed.length > 0) warnings.push(`제외 ${master.removed.length}`);
+                  if (masterMissingExchanges.length > 0) warnings.push(`${masterMissingExchanges.join('/')} 누락`);
+                  return `출처: ${masterVerifiedLabels.join(', ') || '미확인'}${warnings.length ? ` · 주의(${warnings.join(' · ')})` : ''}`;
+                })()}
           </p>
         </article>
 
@@ -2824,11 +2896,17 @@ export function DataStatus() {
                 <dd>
                   {!masterKnown
                     ? '마스터 미확인'
-                    : masterRowsMissingForFlags
-                      ? `거래정지·정리매매 미확인 (상세 행 미포함) · 제외 ${master.removed.length}`
-                      : masterRiskFlagUnknownCount > 0
-                        ? `위험 플래그 미확인 ${masterRiskFlagUnknownCount}종목 (거래정지 ${masterHaltedItems.length}·미확인 ${masterHaltedUnknownCount} / 정리매매 ${masterLiquidationItems.length}·미확인 ${masterLiquidationUnknownCount}) · 제외 ${master.removed.length}`
-                        : `거래정지 ${masterHaltedItems.length} · 정리매매 ${masterLiquidationItems.length} · 제외 ${master.removed.length}`}
+                    : masterInitialUnconfirmed
+                      ? masterInitialCollectionFailed
+                        ? '거래정지·정리매매·제외 미확인 (최초 수집 실패 · 저장 없음)'
+                        : '거래정지·정리매매·제외 미확인 (최초 수집 중 · 저장 없음)'
+                      : !hasMasterSnapshot
+                        ? '저장된 마스터 없음'
+                        : masterRowsMissingForFlags
+                          ? `거래정지·정리매매 미확인 (상세 행 미포함) · 제외 ${master.removed.length}`
+                          : masterRiskFlagUnknownCount > 0
+                            ? `위험 플래그 미확인 ${masterRiskFlagUnknownCount}종목 (거래정지 ${masterHaltedItems.length}·미확인 ${masterHaltedUnknownCount} / 정리매매 ${masterLiquidationItems.length}·미확인 ${masterLiquidationUnknownCount}) · 제외 ${master.removed.length}`
+                            : `거래정지 ${masterHaltedItems.length} · 정리매매 ${masterLiquidationItems.length} · 제외 ${master.removed.length}`}
                 </dd>
               </div>
               <div>

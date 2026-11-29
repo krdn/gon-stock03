@@ -1759,6 +1759,259 @@ test('audit2 fixes 4 & 5: incomplete/empty master never marks unregistered, and 
   expect(copied).toContain('정지/정리 미확인 2종목');
 });
 
+test('audit3 fix 1: initial master collection failure (HTTP 200, phase error, count 0, lastSuccessAt null) never outputs 0종목/0건 in HUD, health, coverage, JSON or copy summary', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedInitFail?: string }).__copiedInitFail = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedInitFail?: string }).__copiedInitFail = text;
+        },
+      },
+    });
+  });
+
+  const initialFailureMaster = {
+    instruments: [],
+    removed: [],
+    sources: [
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        phase: 'error',
+        observedAt: attemptAt,
+        lastSuccessAt: null,
+        error: '두 시장의 마스터 수집·검증·저장에 실패해 전체 교체를 보류했습니다.',
+        sha256: null,
+        count: 0,
+      },
+      {
+        exchange: 'KOSDAQ',
+        source: 'https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip',
+        phase: 'error',
+        observedAt: attemptAt,
+        lastSuccessAt: null,
+        error: '두 시장의 마스터 수집·검증·저장에 실패해 전체 교체를 보류했습니다.',
+        sha256: null,
+        count: 0,
+      },
+    ],
+  };
+
+  const state = snapshot();
+  state.watchlist = ['005930'];
+  state.strategies = [];
+  state.positions = [];
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({ json: initialFailureMaster }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [] } }));
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const hudMaster = page.getByTestId('hud-card-master');
+  await expect(hudMaster).toContainText('최초 수집 실패 · 저장 없음');
+  await expect(hudMaster).not.toContainText('0종목');
+  await expect(hudMaster).toContainText('미확인');
+
+  const health = page.getByTestId('hub-card-health');
+  await expect(health.locator('li', { hasText: '공개 마스터' })).toContainText('주의');
+  await expect(health.locator('li', { hasText: '공개 마스터' })).toContainText('최초 마스터 수집 실패 · 저장 없음');
+  await expect(health).not.toContainText('거래정지 0');
+
+  const cov = page.getByTestId('hub-card-coverage');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).toContainText('마스터 미확인');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).not.toContainText('마스터 미등록');
+
+  const [dl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByTestId('hub-card-backup').getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(parsed.master.status).toBe('failed');
+  expect(parsed.master.totalCount).toBeNull();
+  expect(parsed.master.stockCount).toBeNull();
+  expect(parsed.master.etfCount).toBeNull();
+  expect(parsed.master.haltedCount).toBeNull();
+  expect(parsed.master.liquidationCount).toBeNull();
+  expect(parsed.master.removedCount).toBeNull();
+
+  await page.getByTestId('hub-card-backup').getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const copied = await page.evaluate(() => (window as unknown as { __copiedInitFail?: string }).__copiedInitFail ?? '');
+  expect(copied).toContain('최초 마스터 수집 실패');
+  expect(copied).toContain('마스터 미확인');
+  expect(copied).not.toContain('0종목');
+});
+
+test('audit3 fix 2: masterComplete 5-fold gate blocks unregistered on count mismatch or synthetic source and allows only on verified complete match', async ({ page }) => {
+  const validSha = 'e'.repeat(64);
+  const state = snapshot();
+  state.watchlist = ['005930', '999999'];
+  state.strategies = [];
+  state.positions = [];
+
+  let mode: 'count_mismatch' | 'synthetic_source' | 'complete_official' = 'count_mismatch';
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [] } }));
+  await page.route('**/api/data/master', route => {
+    if (mode === 'count_mismatch') {
+      // 양 시장 ready·공식 출처이지만 KOSDAQ count:1 대비 instruments에는 KOSPI 행만 존재
+      return route.fulfill({
+        json: {
+          instruments: [
+            { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+          ],
+          removed: [],
+          sources: [
+            { exchange: 'KOSPI', source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+            { exchange: 'KOSDAQ', source: 'https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+          ],
+        },
+      });
+    }
+    if (mode === 'synthetic_source') {
+      // 양 시장 ready·행 수 일치하지만 비공식/합성 출처
+      return route.fulfill({
+        json: {
+          instruments: [
+            { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+            { code: '000660', isin: 'KR7000660001', name: 'SK하이닉스', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+          ],
+          removed: [],
+          sources: [
+            { exchange: 'KOSPI', source: 'https://example.test/master', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+            { exchange: 'KOSDAQ', source: 'https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: 'short-sha', count: 1 },
+          ],
+        },
+      });
+    }
+    // 양 시장 공식 출처 + 64자 hex sha256 + 행 수 완결 일치
+    return route.fulfill({
+      json: {
+        instruments: [
+          { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+          { code: '000660', isin: 'KR7000660001', name: 'SK하이닉스', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+        ],
+        removed: [],
+        sources: [
+          { exchange: 'KOSPI', source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+          { exchange: 'KOSDAQ', source: 'https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+        ],
+      },
+    });
+  });
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+  const cov = page.getByTestId('hub-card-coverage');
+
+  // 1) 행 수 불일치 부분 응답 -> 미관측 999999는 '마스터 미확인'
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미확인');
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).not.toContainText('마스터 미등록');
+
+  // 2) 비공식/합성 출처 -> 미관측 999999는 '마스터 미확인'
+  mode = 'synthetic_source';
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미확인');
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).not.toContainText('마스터 미등록');
+
+  // 3) 공식 출처 + 행 수 완결 일치 -> 미관측 999999만 '마스터 미등록' 확정
+  mode = 'complete_official';
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미등록');
+  await expect(cov.locator('.data-cov-chip', { hasText: '005930' })).not.toContainText('마스터 미등록');
+});
+
+test('audit3 fix 3: uninspected detail runs (all-empty pages === emptyWindows and partial pages > emptyWindows) classify accurately without detail API calls', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedUninspected?: string }).__copiedUninspected = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedUninspected?: string }).__copiedUninspected = text;
+        },
+      },
+    });
+  });
+
+  // 005930은 목록 첫 항목으로 기본 상세 조회 대상; 000660·035420은 상세 미조회 상태 유지
+  const anchorRun = run({
+    id: '66000000-0000-4000-8000-000000000001',
+    code: '005930',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { state: 'passed', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+  });
+  const allEmptyRun = run({
+    id: '66000000-0000-4000-8000-000000000002',
+    code: '000660',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { state: 'unverified', missingDates: [], unexpectedDates: [], candidateMissingDates: ['20260102'], duplicates: 0, emptyWindows: [{ from: '20260101', to: '20260115' }] },
+  });
+  const partialPositiveRun = run({
+    id: '66000000-0000-4000-8000-000000000003',
+    code: '035420',
+    nextDate: '20260201',
+    coverageComplete: false,
+    status: { ...emptyStatus('kis-paper'), phase: 'partial', complete: false, pages: 2, observedAt: attemptAt, lastSuccessAt: null },
+    quality: { state: 'pending', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [{ from: '20260101', to: '20260115' }] },
+  });
+
+  const detailRequests: string[] = [];
+  const state = snapshot();
+  state.watchlist = ['000660', '035420'];
+  state.strategies = [];
+  state.positions = [];
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({ json: master }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [anchorRun, allEmptyRun, partialPositiveRun] } }));
+  await page.route('**/api/data/daily/*', route => {
+    detailRequests.push(route.request().url());
+    return route.fulfill({ json: { run: anchorRun, bars } });
+  });
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  // 두 대상 run 모두 상세 API(/api/data/daily/:id)가 한 번도 호출되지 않았음을 단언
+  expect(detailRequests.some(u => u.includes(allEmptyRun.id))).toBe(false);
+  expect(detailRequests.some(u => u.includes(partialPositiveRun.id))).toBe(false);
+
+  const cov = page.getByTestId('hub-card-coverage');
+  await expect(cov).toContainText('1/2 (50%)');
+  await expect(cov).toContainText('0/2 (0%)');
+  await expect(cov.locator('.data-cov-chip', { hasText: '000660' })).toContainText('저장 없음/수집 대기');
+  await expect(cov.locator('.data-cov-chip', { hasText: '035420' })).toContainText('일부 확보 · 대조 대기');
+
+  const demo = page.getByRole('region', { name: 'DEMO 합성 데이터' });
+  await demo.getByText('종목별 합성 봉 보기').click();
+  await expect(demo.locator('tr', { hasText: '000660' })).toContainText('저장 없음/수집 대기');
+  await expect(demo.locator('tr', { hasText: '035420' })).toContainText('일부 확보 · 대조 대기');
+
+  const [dl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByTestId('hub-card-backup').getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(parsed.coverage.targetCount).toBe(2);
+  expect(parsed.coverage.storedCount).toBe(1);
+  expect(parsed.coverage.passedCount).toBe(0);
+
+  await page.getByTestId('hub-card-backup').getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const copied = await page.evaluate(() => (window as unknown as { __copiedUninspected?: string }).__copiedUninspected ?? '');
+  expect(copied).toContain('확보 1/2종목 · 달력 대조 통과 0/2종목');
+});
+
 test('audit fixes 7, 8 & 9: shortcut hash nav preserves private state across reload/goBack, help Tier 1/2 matches server, HUD shows realtime code, coverage distinguishes master states and OHLCV pagination resets on refresh', async ({ page }) => {
   const syncId = '77777777-7777-4777-8777-777777777777';
   const r1 = run({
