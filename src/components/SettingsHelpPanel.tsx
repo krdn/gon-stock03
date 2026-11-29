@@ -172,9 +172,11 @@ export function SettingsHelpPanel({
           <article className="settings-help-card">
             <h4>서버 메모리 주입 · 브라우저 비노출 경계</h4>
             <p>
-              발급된 단기 Access Token과 KIS 4개 키는 API 자식 프로세스 메모리에만 주입되며, Vite 웹 프로세스와 브라우저
-              DOM·네트워크 응답·진단 내보내기에는 단 1바이트도 전달하지 않습니다. <code>.secrets/**</code>와{' '}
-              <code>.local/**</code> 경로는 개발 서버 HTTP 403으로 차단됩니다.
+              Infisical 단기 Access Token은 런처(<code>npm run dev</code>)가 메모리에서만 소비해 <code>dev /kis</code>{' '}
+              비밀을 조회한 뒤 폐기합니다. API 자식 프로세스(<code>server/index.ts</code>)에는 <code>INFISICAL_*</code>{' '}
+              변수를 모두 제거한 상태에서 조회된 KIS 4개 설정(및 선택 OpenDART 키)만 전달하며, Vite 웹 프로세스에서는{' '}
+              <code>KIS_*</code>·<code>INFISICAL_*</code>·<code>OPENDART_*</code> 변수를 모두 제거하고{' '}
+              <code>.secrets/**</code>·<code>.local/**</code> 경로는 개발 서버 HTTP 403으로 차단합니다.
             </p>
           </article>
           <article className="settings-help-card">

@@ -664,6 +664,8 @@ test('settings 4-tab WAI-ARIA help panel supports keyboard navigation, Escape fo
   await expect(tabs.nth(1)).toBeFocused();
   await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
   await expect(helpRegion).toContainText('Infisical 자동 주입 우선순위');
+  await expect(helpRegion).toContainText('런처(npm run dev)가 메모리에서만 소비');
+  await expect(helpRegion).toContainText('INFISICAL_* 변수를 모두 제거');
 
   await page.keyboard.press('End');
   await expect(tabs.nth(3)).toBeFocused();
@@ -685,13 +687,29 @@ test('settings 4-tab WAI-ARIA help panel supports keyboard navigation, Escape fo
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await expect(toggle).toBeFocused();
 
-  // Quick navigation links jump without pushing extra browser history
+  // Quick navigation links omit dead #settings-balance when balance is null, and every rendered #id target exists in DOM
   const historyBefore = await page.evaluate(() => history.length);
   const quickNav = page.getByRole('navigation', { name: '연결·설정 빠른 이동' });
-  await expect(quickNav.getByRole('link')).toHaveCount(5);
+  await expect(quickNav.getByRole('link')).toHaveCount(4);
+  await expect(quickNav.getByRole('link', { name: '계좌 잔고' })).toHaveCount(0);
+  const missingTargetsWithoutBalance = await page.evaluate(() => {
+    const links = [...document.querySelectorAll('.settings-quick-nav a')];
+    return links
+      .map(a => new URL((a as HTMLAnchorElement).href).hash.replace(/^#/, ''))
+      .filter(id => !document.getElementById(id));
+  });
+  expect(missingTargetsWithoutBalance).toEqual([]);
+
   await quickNav.getByRole('link', { name: '서버 상세' }).click();
   await expect(page.locator('#settings-technical')).toHaveAttribute('open', '');
   expect(await page.evaluate(() => history.length)).toBe(historyBefore);
+
+  // When balance exists, #settings-balance link appears and resolves to a real DOM node
+  state.connection.balance = { cash: 100_000, totalEquity: 100_000, positions: [] };
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(quickNav.getByRole('link')).toHaveCount(5);
+  await expect(quickNav.getByRole('link', { name: '계좌 잔고' })).toBeVisible();
+  await expect(page.locator('#settings-balance')).toBeVisible();
 });
 
 test('settings 4-card HUD honestly reports clock outage, clock skew reversal, stale realtime quote, and unknown paperRisk without NaN or false allow', async ({ page }) => {
@@ -877,12 +895,13 @@ test('settings renders asset allocation bar, equity diff, holding metrics, multi
   await expect(holdings.nth(1)).toContainText('삼성전자');
   await expect(holdings.nth(2)).toContainText('SK하이닉스');
 
-  // Unpriced holding puts null metric last on descending sort and shows allocation unavailable
+  // Unpriced holding puts null metric last on descending sorts (including weight-desc) and shows allocation unavailable
   state.connection.balance = {
     cash: 500_000,
     totalEquity: 700_000,
     positions: [
       { code: '000001', name: '미평가종목', qty: 5, average: 10_000, price: null },
+      { code: '005930', name: '삼성전자', qty: 1, average: 70_000, price: 75_000 },
       { code: '069500', name: 'KODEX 200', qty: 2, average: 75_000, price: 80_000 },
     ],
   };
@@ -890,7 +909,13 @@ test('settings renders asset allocation bar, equity diff, holding metrics, multi
   await expect(allocation).toContainText('일부 종목 현재가 미확인으로 비중 산출 불가');
   await sortSelect.selectOption('value-desc');
   await expect(holdings.nth(0)).toContainText('KODEX 200');
-  await expect(holdings.nth(1)).toContainText('미평가종목');
+  await expect(holdings.nth(1)).toContainText('삼성전자');
+  await expect(holdings.nth(2)).toContainText('미평가종목');
+
+  await sortSelect.selectOption('weight-desc');
+  await expect(holdings.nth(0)).toContainText('KODEX 200');
+  await expect(holdings.nth(1)).toContainText('삼성전자');
+  await expect(holdings.nth(2)).toContainText('미평가종목');
 });
 
 test('settings KIS event timeline filters accurately, links to /alerts?env=kis-paper, and handles offline fallback', async ({ page }) => {
@@ -929,7 +954,8 @@ test('settings KIS event timeline filters accurately, links to /alerts?env=kis-p
   await expect(eventsSection).toContainText('로컬 서버에 연결되지 않아 최근 KIS 연결·인증 이력을 확인할 수 없습니다.');
 });
 
-test('settings local diagnostic JSON/CSV export and Markdown copy contain zero secrets, guard CSV formulas, preserve decimals, use undated on missing clock, and emit zero write requests', async ({ page }) => {
+test('settings local diagnostic JSON/CSV export and Markdown copy exclude injected canary secrets (with positive control), guard CSV formulas, preserve decimals, use undated on missing clock, and emit zero write requests', async ({ page }) => {
+  const CANARY = 'CANARY_SECRET_TOKEN_9911';
   const epoch = Date.UTC(2026, 10, 28, 5, 30, 0);
   const iso = new Date(epoch).toISOString();
   const state = snapshot();
@@ -948,6 +974,30 @@ test('settings local diagnostic JSON/CSV export and Markdown copy contain zero s
       { code: '005930', name: '\t+FORMULA', qty: 1, average: 100_000.2, price: null },
     ],
   };
+  // Inject canary into real non-whitelisted app state fields (journal, orders, event detail)
+  state.journal = [{ id: 'j-canary', date: iso, code: '005930', text: `비공개 일지 ${CANARY}` }];
+  state.orders = [{
+    id: 'ord-canary',
+    code: '005930',
+    side: 'buy',
+    qty: 1,
+    price: 70_000,
+    status: 'pending',
+    createdAt: iso,
+    source: 'manual',
+    fee: 10,
+    requestId: `req-${CANARY}`,
+  }];
+  state.events = [{
+    id: 'ev-canary',
+    time: iso,
+    level: 'info',
+    title: '연결 점검 이벤트',
+    detail: `비공개 상세 ${CANARY}`,
+    read: false,
+    environment: 'kis-paper',
+    target: 'settings',
+  }];
 
   const writes: string[] = [];
   page.on('request', req => {
@@ -972,6 +1022,9 @@ test('settings local diagnostic JSON/CSV export and Markdown copy contain zero s
   await page.goto('/settings');
   await expect(page.locator('input[type=password], input[name*=key]')).toHaveCount(0);
 
+  // Positive control: canary actually arrived in /api/state and rendered in non-whitelisted event timeline
+  await expect(page.locator('#settings-events')).toContainText(CANARY);
+
   // 1) JSON diagnostic download
   const jsonDownloadPromise = page.waitForEvent('download');
   await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
@@ -981,10 +1034,11 @@ test('settings local diagnostic JSON/CSV export and Markdown copy contain zero s
   const parsed = JSON.parse(jsonContent);
   expect(parsed.securityBoundary.secretBytesExported).toBe(0);
   expect(parsed.clockValid).toBe(true);
+  expect(jsonContent).not.toContain(CANARY);
   expect(jsonContent).not.toContain('KIS_APP_SECRET');
   expect(jsonContent).not.toContain('fixture-secret');
 
-  // 2) Holdings CSV download (BOM + formula neutralization + decimal preservation)
+  // 2) Holdings CSV download (BOM + formula neutralization + decimal preservation + zero canary)
   const csvDownloadPromise = page.waitForEvent('download');
   await page.getByRole('button', { name: '보유종목 CSV 다운로드', exact: true }).click();
   const csvDownload = await csvDownloadPromise;
@@ -995,12 +1049,14 @@ test('settings local diagnostic JSON/CSV export and Markdown copy contain zero s
   expect(csvContent).toContain(`"'\t+FORMULA"`);
   expect(csvContent).toContain('"77732.5"');
   expect(csvContent).toContain('"100000.2"');
+  expect(csvContent).not.toContain(CANARY);
 
-  // 3) Markdown summary copy success & failure feedback via aria-live="polite" (no role="alert")
+  // 3) Markdown summary copy success & failure feedback via aria-live="polite" (no role="alert") + zero canary
   await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
   const copied = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
   expect(copied).toContain('GON Stock 연결·설정 진단 요약');
   expect(copied).toContain('비밀값 0바이트 포함');
+  expect(copied).not.toContain(CANARY);
   expect(copied).not.toContain('KIS_APP_SECRET');
   await expect(page.locator('.settings-live-note')).toHaveAttribute('aria-live', 'polite');
 
@@ -1055,4 +1111,198 @@ test('settings maintains zero horizontal overflow across 320, 390, 768, and 1440
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow, `${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(0);
   }
+});
+
+test('settings distinguishes initial /api/state failure from valid empty response and stale offline snapshot across diagnostics and technical details', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copied?: string }).__copied = text;
+        },
+      },
+    });
+  });
+
+  // Case 1: Initial /api/state HTTP 500 failure (never observed a server snapshot)
+  let mode: 'fail-initial' | 'empty-live' | 'fail-after-live' = 'fail-initial';
+  const liveEmptyState = snapshot();
+  liveEmptyState.events = [];
+  liveEmptyState.connection.status = { ...liveEmptyState.connection.status, phase: 'disconnected', complete: false, pages: 0 };
+  liveEmptyState.connection.balance = undefined;
+
+  await page.route('**/api/state', route => {
+    if (mode === 'fail-initial' || mode === 'fail-after-live') {
+      return route.fulfill({ status: 500, json: { error: 'initial state unavailable' } });
+    }
+    return route.fulfill({ json: liveEmptyState });
+  });
+
+  await page.goto('/settings');
+  await expect(page.getByRole('heading', { name: '로컬 서버 연결을 확인하세요' })).toBeVisible();
+
+  await page.getByText('서버·인증 상세 정보', { exact: true }).click();
+  const technical = page.locator('#settings-technical');
+  await expect(technical.locator('dt', { hasText: /^확인한 페이지$/ }).locator('+ dd')).toHaveText('미확인');
+
+  const initJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const initJson = JSON.parse(await readFile((await (await initJsonPromise).path())!, 'utf8'));
+  expect(initJson.snapshotState).toBe('unobserved');
+  expect(initJson.available).toBe(false);
+  expect(initJson.server.stateRevision).toBeNull();
+  expect(initJson.server.startedAtKst).toBeNull();
+  expect(initJson.stages.balancePhase).toBe('unknown');
+  expect(initJson.stages.balanceComplete).toBeNull();
+  expect(initJson.stages.balancePages).toBeNull();
+  expect(initJson.realtime.phase).toBe('unknown');
+  expect(initJson.realtime.ordersAllowed).toBeNull();
+  expect(initJson.risk.halted).toBeNull();
+  expect(initJson.strategies).toEqual({ kis: null, demo: null });
+  expect(initJson.recentKisEventsCount).toBeNull();
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const initMd = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+  expect(initMd).toContain('최초 서버 응답 미수신');
+  expect(initMd).toContain('확인 페이지 미확인');
+  expect(initMd).toContain('주문 허용 미확인');
+  expect(initMd).toContain('모의 잔고: 미확인');
+  expect(initMd).toContain('최근 KIS 연결 이력: 미확인');
+  expect(initMd).not.toContain('0페이지');
+  expect(initMd).not.toContain('0건');
+
+  // Case 2: Valid live empty response (available: true, 0 pages, 0 events)
+  mode = 'empty-live';
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(technical.locator('dt', { hasText: /^확인한 페이지$/ }).locator('+ dd')).toHaveText('0');
+
+  const liveJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const liveJson = JSON.parse(await readFile((await (await liveJsonPromise).path())!, 'utf8'));
+  expect(liveJson.snapshotState).toBe('live');
+  expect(liveJson.available).toBe(true);
+  expect(liveJson.stages.balancePhase).toBe('disconnected');
+  expect(liveJson.stages.balanceComplete).toBe(false);
+  expect(liveJson.stages.balancePages).toBe(0);
+  expect(liveJson.recentKisEventsCount).toBe(0);
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const liveMd = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+  expect(liveMd).toContain('0페이지');
+  expect(liveMd).toContain('최근 KIS 연결 이력: 0건');
+
+  // Case 3: Subsequent refresh failure after prior snapshot -> marks stale-offline honestly
+  mode = 'fail-after-live';
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(technical.locator('dt', { hasText: /^확인한 페이지$/ }).locator('+ dd')).toContainText('이전 관측값 · 최신 미확인');
+
+  const staleJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const staleJson = JSON.parse(await readFile((await (await staleJsonPromise).path())!, 'utf8'));
+  expect(staleJson.snapshotState).toBe('stale-offline');
+  expect(staleJson.stages.balancePages).toBeNull();
+  expect(staleJson.recentKisEventsCount).toBeNull();
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const staleMd = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+  expect(staleMd).toContain('이전 관측값(최신 미확인)');
+});
+
+test('settings blocks false 100% token gauge on missing or future-reverted token issuedAt', async ({ page }) => {
+  const epoch = Date.UTC(2026, 10, 28, 5, 0, 0);
+  const iso = (offsetMs = 0) => new Date(epoch + offsetMs).toISOString();
+  await page.clock.install({ time: epoch });
+  await page.clock.pauseAt(epoch);
+
+  const state = snapshot();
+  state.status.observedAt = iso(0);
+  state.status.lastSuccessAt = iso(0);
+  state.connection.configured = true;
+  state.connection.injection = { phase: 'present', missing: [] };
+  state.connection.connected = true;
+  // Reverted issuedAt > serverNow
+  state.connection.authentication = {
+    phase: 'ready',
+    lastSuccessAt: iso(600_000),
+    validUntil: iso(7_200_000),
+    retryAt: null,
+    failure: null,
+  };
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  const tokenCard = page.getByLabel('KIS 키·토큰 수명 카드', { exact: true });
+  await expect(tokenCard).toContainText('미확인');
+  await expect(tokenCard).not.toContainText('100%');
+  await expect(tokenCard.locator('.settings-meter-track')).toHaveCount(0);
+
+  const revertedJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const revertedJson = JSON.parse(await readFile((await (await revertedJsonPromise).path())!, 'utf8'));
+  expect(revertedJson.stages.tokenRemainingPct).toBeNull();
+
+  // Missing issuedAt (null)
+  state.connection.authentication = {
+    phase: 'ready',
+    lastSuccessAt: null,
+    validUntil: iso(7_200_000),
+    retryAt: null,
+    failure: null,
+  };
+  state.status.observedAt = state.status.lastSuccessAt = iso(1000);
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+
+  await expect(tokenCard).toContainText('미확인');
+  await expect(tokenCard).not.toContainText('100%');
+  await expect(tokenCard.locator('.settings-meter-track')).toHaveCount(0);
+
+  const missingJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const missingJson = JSON.parse(await readFile((await (await missingJsonPromise).path())!, 'utf8'));
+  expect(missingJson.stages.tokenRemainingPct).toBeNull();
+});
+
+test('settings flags inverted sellable > qty as unknown on screen and CSV instead of confirming inverted quantity or 0 locked', async ({ page }) => {
+  const state = snapshot();
+  const now = new Date().toISOString();
+  state.connection.configured = true;
+  state.connection.injection = { phase: 'present', missing: [] };
+  state.connection.connected = true;
+  state.connection.authentication = { phase: 'ready', lastSuccessAt: now, validUntil: new Date(Date.now() + 3_600_000).toISOString(), retryAt: null, failure: null };
+  state.connection.status = { ...state.connection.status, phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now, pages: 1 };
+  state.connection.balance = {
+    cash: 1_000_000,
+    totalEquity: 1_400_000,
+    positions: [
+      { code: '069500', name: '역전종목', qty: 5, sellable: 9, average: 80_000, price: 80_000 },
+      { code: '005930', name: '정상종목', qty: 10, sellable: 10, average: 70_000, price: 70_000 },
+    ],
+  };
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  const invertedRow = page.locator('.settings-holdings li').nth(0);
+  await expect(invertedRow).toContainText('역전종목');
+  await expect(invertedRow).toContainText('주문가능 미확인');
+  await expect(invertedRow.locator('dl > div', { hasText: '주문가능 수량' }).locator('dd')).toHaveText('미확인');
+  await expect(invertedRow.locator('dl > div', { hasText: '주문가능 수량' }).locator('dd')).not.toHaveText('9주');
+
+  // Restricted filter includes the inverted-sellable holding
+  await page.getByRole('group', { name: '보유 종목 상태 필터' }).getByRole('button', { name: '주문제한·평가불가', exact: true }).click();
+  await expect(page.locator('.settings-holdings li')).toHaveCount(1);
+  await expect(page.locator('.settings-holdings li').first()).toContainText('역전종목');
+
+  // CSV exports both sellable and locked quantity as "미확인" for inverted row (not "9" or "0")
+  const csvPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '보유종목 CSV 다운로드', exact: true }).click();
+  const csvContent = await readFile((await (await csvPromise).path())!, 'utf8');
+  const lines = csvContent.trim().split(/\r?\n/);
+  const invertedCsvRow = lines.find(line => line.includes('"069500"'))!;
+  expect(invertedCsvRow).toContain('"069500","역전종목","5","미확인","미확인"');
+  expect(invertedCsvRow).not.toContain('"9"');
+  const normalCsvRow = lines.find(line => line.includes('"005930"'))!;
+  expect(normalCsvRow).toContain('"005930","정상종목","10","10","0"');
 });

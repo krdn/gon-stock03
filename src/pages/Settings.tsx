@@ -97,7 +97,6 @@ const QUICK_NAV_LINKS = [
 ] as const;
 
 const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
-const DEFAULT_TOKEN_LIFETIME_MS = 86_340_000;
 const SETTINGS_EVENTS_LIMIT = 20;
 const CSV_DANGEROUS_PATTERN = /^(?:[\t\r\n]|[\s\u0000-\u0020\u007F]*[=+\-@])/;
 
@@ -285,9 +284,10 @@ function summarizeConnectionStatus(
   connection: ConnectionState,
   auth: ConnectionState['authentication'],
   available: boolean,
+  hasObservedSnapshot: boolean,
   validServerNow: number | null,
 ): string {
-  if (!available) return '로컬 서버 미확인';
+  if (!available) return hasObservedSnapshot ? '로컬 서버 미확인 (이전 관측값 · 최신 미확인)' : '최초 서버 응답 미수신';
   if (connection.injection.phase === 'missing') return '필수 설정 미주입';
   if (connection.injection.phase === 'invalid') return '설정 형식 오류';
   if (validServerNow === null) return '기준 시각 미확인';
@@ -479,12 +479,33 @@ export function Settings() {
     return { title: '모의 잔고를 조회하세요', detail: '조회하면 한국투자증권 모의 계좌의 예수금과 보유 종목을 불러옵니다.', tone: 'neutral' };
   }
 
+  // 최초 /api/state 미수신·실패 vs 재조회 실패(이전 관측값 존재) vs 정상 수신 구분
+  const hasObservedSnapshot = Boolean(
+    server
+    || status.lastSuccessAt !== null
+    || connection.status.lastSuccessAt !== null
+    || connection.status.observedAt !== null
+    || connection.balance !== undefined
+    || connection.authentication.lastSuccessAt !== null,
+  );
+  const snapshotState: 'live' | 'stale-offline' | 'unobserved' = available
+    ? 'live'
+    : hasObservedSnapshot
+      ? 'stale-offline'
+      : 'unobserved';
+
   const summary = overview();
   const checkDisabled = !available || setupBlocked || busy || loading || retrySeconds > 0;
-  const connectionSummaryText = summarizeConnectionStatus(connection, authentication, available, validServerNow);
+  const connectionSummaryText = summarizeConnectionStatus(
+    connection,
+    authentication,
+    available,
+    hasObservedSnapshot,
+    validServerNow,
+  );
 
   // 4카드 HUD 지표 계산
-  // 1) KIS 키·토큰 수명
+  // 1) KIS 키·토큰 수명 (발급시각 <= serverNow < 만료시각 순서가 모두 유효할 때만 잔여율 산출)
   const tokenValidUntilMs = parseIsoMs(authentication.validUntil);
   const tokenIssuedMs = parseIsoMs(authentication.lastSuccessAt);
   let tokenHudValue = '미확인';
@@ -506,18 +527,33 @@ export function Settings() {
       tokenHudSub = `키 ${injectionLabel} · 인증 ${authLabel}`;
       tokenHudTone = 'warn';
     } else if (authentication.phase === 'ready') {
-      if (tokenValidUntilMs !== null && tokenValidUntilMs > validServerNow) {
+      const tokenOrderValid = tokenIssuedMs !== null
+        && tokenValidUntilMs !== null
+        && tokenIssuedMs <= validServerNow
+        && validServerNow < tokenValidUntilMs;
+      if (tokenOrderValid) {
         const remainingMs = tokenValidUntilMs - validServerNow;
-        const totalWindowMs = tokenIssuedMs !== null && tokenValidUntilMs > tokenIssuedMs
-          ? tokenValidUntilMs - tokenIssuedMs
-          : DEFAULT_TOKEN_LIFETIME_MS;
+        const totalWindowMs = tokenValidUntilMs - tokenIssuedMs;
         tokenRemainingPct = Math.max(0, Math.min(100, Math.round((remainingMs / totalWindowMs) * 100)));
         tokenHudValue = `${formatDurationKorean(remainingMs)} 남음`;
-        tokenHudSub = `키 ${injectionLabel} · 재확인 ${formatKstTime(authentication.validUntil)}`;
+        tokenHudSub = `키 ${injectionLabel} · 재확인 ${formatKstTime(authentication.validUntil)} · 잔여 ${tokenRemainingPct}%`;
         tokenHudTone = remainingMs <= 300_000 ? 'warn' : 'ok';
+      } else if (
+        tokenIssuedMs !== null
+        && tokenValidUntilMs !== null
+        && tokenIssuedMs < tokenValidUntilMs
+        && tokenValidUntilMs <= validServerNow
+      ) {
+        tokenHudValue = '만료·갱신 필요';
+        tokenHudSub = retrySeconds > 0 ? `재시도 대기 ${retrySeconds}초 남음` : '재조회 시 서버에서 자동 갱신';
+        tokenHudTone = 'warn';
+      } else if (tokenIssuedMs !== null && tokenIssuedMs > validServerNow) {
+        tokenHudValue = '수명 미확인';
+        tokenHudSub = `키 ${injectionLabel} · 토큰 발급 시각 역전 · 잔여율 미확인`;
+        tokenHudTone = 'warn';
       } else {
-        tokenHudValue = '기한 미확인';
-        tokenHudSub = `키 ${injectionLabel} · 토큰 발급됨`;
+        tokenHudValue = '수명 미확인';
+        tokenHudSub = `키 ${injectionLabel} · 토큰 발급·만료 시각 미확인`;
         tokenHudTone = 'warn';
       }
     } else if (authentication.phase === 'expired') {
@@ -682,7 +718,7 @@ export function Settings() {
 
   // 보유종목 확장 지표 및 다차원 탐색기 (원본 balance.positions 절대 무변이)
   const enrichedHoldings = (balance?.positions ?? []).map((p, index) => {
-    const priced = p.price !== null && p.price > 0;
+    const priced = p.price !== null && Number.isFinite(p.price) && p.price > 0;
     const costBasis = p.qty * p.average;
     const evalValue = priced ? p.qty * p.price! : null;
     const evalProfit = evalValue !== null ? evalValue - costBasis : null;
@@ -690,8 +726,13 @@ export function Settings() {
     const weight = canComputeAllocation && evalValue !== null && portfolio && portfolio.total !== null && portfolio.total > 0
       ? (evalValue / portfolio.total) * 100
       : null;
-    const lockedQty = p.sellable !== undefined && p.qty > p.sellable ? p.qty - p.sellable : 0;
-    const restricted = !priced || lockedQty > 0;
+    const sellableValid = p.sellable !== undefined
+      && Number.isFinite(p.sellable)
+      && p.sellable >= 0
+      && p.sellable <= p.qty;
+    const sellableInvalid = p.sellable !== undefined && !sellableValid;
+    const lockedQty = sellableValid ? p.qty - p.sellable! : null;
+    const restricted = !priced || sellableInvalid || (lockedQty !== null && lockedQty > 0);
     return {
       position: p,
       index,
@@ -701,6 +742,8 @@ export function Settings() {
       evalProfit,
       returnRate,
       weight,
+      sellableValid,
+      sellableInvalid,
       lockedQty,
       restricted,
     };
@@ -724,7 +767,10 @@ export function Settings() {
       if (privateState.holdingSort === 'value-desc') cmp = compareNullableDesc(a.evalValue, b.evalValue);
       else if (privateState.holdingSort === 'profit-desc') cmp = compareNullableDesc(a.evalProfit, b.evalProfit);
       else if (privateState.holdingSort === 'return-desc') cmp = compareNullableDesc(a.returnRate, b.returnRate);
-      else if (privateState.holdingSort === 'weight-desc') cmp = compareNullableDesc(a.weight, b.weight);
+      else if (privateState.holdingSort === 'weight-desc') {
+        if (a.priced !== b.priced) cmp = a.priced ? -1 : 1;
+        else cmp = compareNullableDesc(a.weight ?? a.evalValue, b.weight ?? b.evalValue);
+      }
       return cmp !== 0 ? cmp : a.index - b.index;
     });
 
@@ -798,55 +844,70 @@ export function Settings() {
 
   /** 화이트리스트 기반 비밀값 0바이트 진단 객체 생성 (raw state/connection 스프레드 금지). */
   function buildDiagnosticPayload() {
+    const live = available;
+    const unobserved = snapshotState === 'unobserved';
+    const staleOffline = snapshotState === 'stale-offline';
     return {
       schema: 'gon-stock03.settings-diagnostic.v1',
+      snapshotState,
       exportedAtKst: formatServerNowKst(validServerNow),
       clockValid: validServerNow !== null,
-      available,
+      available: live,
       connectionSummary: connectionSummaryText,
       server: {
         instancePrefix: server?.instanceId ? server.instanceId.slice(0, 8) : null,
-        startedAtKst: server ? formatKstTime(server.startedAt) : '미확인',
-        uptime: serverUptimeText,
-        stateRevision: available ? state.revision : null,
+        startedAtKst: server ? formatKstTime(server.startedAt) : null,
+        uptime: server ? serverUptimeText : null,
+        stateRevision: live ? state.revision : null,
       },
       stages: {
-        injectionPhase: available ? connection.injection.phase : 'unverified',
-        injectionLabel: available ? injectionLabel : '서버 상태 확인 필요',
-        missingCount: available ? missingFields.length : null,
-        authPhase: available ? authentication.phase : 'unverified',
-        authLabel: available ? authLabel : '서버 상태 확인 필요',
-        authLastSuccessAtKst: available ? formatKstTime(authentication.lastSuccessAt) : '미확인',
-        authValidUntilKst: available ? formatKstTime(authentication.validUntil) : '미확인',
-        balancePhase: available ? connection.status.phase : 'disconnected',
-        balanceLabel: available ? (loading ? '조회 중' : balanceLabel) : '서버 상태 확인 필요',
-        balanceComplete: available ? connection.status.complete : false,
-        balancePages: available ? connection.status.pages : 0,
-        balanceLastSuccessAtKst: available ? formatKstTime(connection.status.lastSuccessAt) : '미확인',
-        balanceObservedAtKst: available ? formatKstTime(connection.status.observedAt) : '미확인',
-        balanceSeconds: connection.balanceSeconds ?? 120,
+        injectionPhase: live ? connection.injection.phase : 'unknown',
+        injectionLabel: live ? injectionLabel : unobserved ? '미확인' : '이전 관측값(최신 미확인)',
+        missingCount: live ? missingFields.length : null,
+        authPhase: live ? authentication.phase : 'unknown',
+        authLabel: live ? authLabel : unobserved ? '미확인' : '이전 관측값(최신 미확인)',
+        authLastSuccessAtKst: live ? formatKstTime(authentication.lastSuccessAt) : null,
+        authValidUntilKst: live ? formatKstTime(authentication.validUntil) : null,
+        tokenRemainingPct: live ? tokenRemainingPct : null,
+        balancePhase: live ? connection.status.phase : 'unknown',
+        balanceLabel: live ? (loading ? '조회 중' : balanceLabel) : unobserved ? '미확인' : '이전 관측값(최신 미확인)',
+        balanceComplete: live ? connection.status.complete : null,
+        balancePages: live ? connection.status.pages : null,
+        balanceLastSuccessAtKst: live ? formatKstTime(connection.status.lastSuccessAt) : null,
+        balanceObservedAtKst: live ? formatKstTime(connection.status.observedAt) : null,
+        balanceSeconds: live ? (connection.balanceSeconds ?? 120) : null,
       },
       realtime: {
-        phase: available && realtime ? realtime.phase : 'unknown',
-        phaseLabel: realtimePhaseLabel,
-        fresh: realtimeFresh,
-        ordersAllowed: realtimeOrdersAllowed,
-        code: available && realtime ? realtime.code : null,
-        quoteSeconds,
-        lastQuoteAtKst: available && realtime ? formatKstTime(realtime.lastQuoteAt) : '미확인',
+        phase: live && realtime ? realtime.phase : 'unknown',
+        phaseLabel: live && realtime ? realtimePhaseLabel : '상태 미확인',
+        fresh: live && realtime ? realtimeFresh : null,
+        ordersAllowed: live && realtime ? realtimeOrdersAllowed : null,
+        code: live && realtime ? realtime.code : null,
+        quoteSeconds: live && realtime ? quoteSeconds : null,
+        lastQuoteAtKst: live && realtime ? formatKstTime(realtime.lastQuoteAt) : null,
       },
       risk: {
-        halted: available ? state.risk.halted : null,
-        maxOrder: available ? state.risk.maxOrder : null,
-        maxPosition: available ? state.risk.maxPosition : null,
-        dailyLoss: available ? state.risk.dailyLoss : null,
-        paperManualMaxQty: available ? (state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY) : null,
-        unresolvedCount: available && paperRisk !== undefined ? paperRisk.unresolvedCount : null,
-        ordersReconciledAtKst: available && paperRisk?.orders ? formatKstTime(paperRisk.orders.observedAt) : '미대조',
+        halted: live ? state.risk.halted : null,
+        maxOrder: live ? state.risk.maxOrder : null,
+        maxPosition: live ? state.risk.maxPosition : null,
+        dailyLoss: live ? state.risk.dailyLoss : null,
+        paperManualMaxQty: live ? (state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY) : null,
+        unresolvedCount: live && paperRisk !== undefined ? paperRisk.unresolvedCount : null,
+        ordersReconciledAtKst: live
+          ? (paperRisk?.orders ? formatKstTime(paperRisk.orders.observedAt) : '미대조')
+          : null,
+      },
+      strategies: {
+        kis: live ? kisStrategies.length : null,
+        demo: live ? demoStrategies.length : null,
       },
       balanceSummary: balance
         ? {
-          current: currentBalance,
+          observedStatus: live
+            ? (currentBalance ? '조회 완료' : '이전 조회 잔고')
+            : '이전 관측값(최신 미확인)',
+          current: live ? currentBalance : false,
+          staleOffline,
           cash: balance.cash,
           kisReferenceTotalEquity: balance.totalEquity,
           computedTotalEquity: portfolio?.total ?? null,
@@ -857,7 +918,7 @@ export function Settings() {
           unpricedCount: portfolio?.unpriced ?? 0,
         }
         : null,
-      recentKisEventsCount: kisConnectionEvents.length,
+      recentKisEventsCount: live ? kisConnectionEvents.length : null,
       securityBoundary: {
         secretBytesExported: 0,
         kisMode: 'paper-vts-only',
@@ -906,10 +967,10 @@ export function Settings() {
         p.code,
         p.name,
         String(p.qty),
-        p.sellable !== undefined ? String(p.sellable) : '미확인',
-        p.sellable !== undefined ? String(item.lockedQty) : '미확인',
+        item.sellableValid ? String(p.sellable!) : '미확인',
+        item.lockedQty !== null ? String(item.lockedQty) : '미확인',
         formatDecimalExact(p.average),
-        p.price !== null ? formatDecimalExact(p.price) : '평가 불가',
+        p.price !== null && Number.isFinite(p.price) ? formatDecimalExact(p.price) : '평가 불가',
         String(Math.round(item.costBasis)),
         item.evalValue !== null ? String(Math.round(item.evalValue)) : '평가 불가',
         item.evalProfit !== null ? String(Math.round(item.evalProfit)) : '평가 불가',
@@ -926,17 +987,38 @@ export function Settings() {
 
   async function copyMarkdownSummary() {
     const d = buildDiagnosticPayload();
+    const snapshotLabel = d.snapshotState === 'live'
+      ? '정상 수신 (최신)'
+      : d.snapshotState === 'stale-offline'
+        ? '이전 관측값(최신 미확인)'
+        : '최초 서버 응답 미수신';
+    const missingSummary = d.stages.missingCount === null ? '미확인' : `${d.stages.missingCount}건`;
+    const pagesSummary = d.stages.balancePages === null ? '확인 페이지 미확인' : `${d.stages.balancePages}페이지`;
+    const tokenPctSummary = d.stages.tokenRemainingPct === null ? '잔여율 미확인' : `잔여 ${d.stages.tokenRemainingPct}%`;
+    const realtimeOrderText = d.realtime.ordersAllowed === null
+      ? '주문 허용 미확인'
+      : d.realtime.ordersAllowed
+        ? '실시간 주문 허용'
+        : '실시간 주문 차단';
+    const realtimeCodeText = d.realtime.ordersAllowed === null && d.realtime.code === null
+      ? '미확인'
+      : (d.realtime.code ?? '구독 없음');
+    const balanceLine = d.balanceSummary
+      ? `- 모의 잔고 (${d.balanceSummary.observedStatus}): 예수금 ${won(d.balanceSummary.cash)}원 · 화면 총평가자산 ${d.balanceSummary.computedTotalEquity !== null ? `${won(d.balanceSummary.computedTotalEquity)}원` : '평가 불가'} · KIS 참고 총평가액 ${won(d.balanceSummary.kisReferenceTotalEquity)}원 · 보유 ${d.balanceSummary.holdingCount}종목`
+      : d.available
+        ? '- 모의 잔고: 미조회'
+        : '- 모의 잔고: 미확인';
     const lines = [
       '# GON Stock 연결·설정 진단 요약 (KIS 모의 전용)',
+      `- 스냅샷 상태: ${snapshotLabel}`,
       `- 생성 기준 시각 (KST): ${d.exportedAtKst}`,
-      `- 로컬 서버: ${d.available ? `연결됨 (인스턴스 ${d.server.instancePrefix ?? '미확인'}, 리비전 #${d.server.stateRevision ?? '-'}, 가동 ${d.server.uptime})` : '미확인'}`,
+      `- 로컬 서버: ${d.available ? `연결됨 (인스턴스 ${d.server.instancePrefix ?? '미확인'}, 리비전 #${d.server.stateRevision ?? '-'}, 가동 ${d.server.uptime ?? '미확인'})` : d.snapshotState === 'stale-offline' ? `미확인 (이전 관측값 · 인스턴스 ${d.server.instancePrefix ?? '미확인'})` : '미확인'}`,
       `- 연결 요약: ${d.connectionSummary}`,
-      `- 3단계 점검: 키·계좌=${d.stages.injectionLabel} (누락 ${d.stages.missingCount ?? '미확인'}건) / 인증=${d.stages.authLabel} / 잔고=${d.stages.balanceLabel} (${d.stages.balancePages}페이지)`,
-      `- 실시간 게이트: ${d.realtime.phaseLabel} · 종목 ${d.realtime.code ?? '구독 없음'} · ${d.realtime.ordersAllowed ? '실시간 주문 허용' : '실시간 주문 차단'}`,
-      `- 공통 위험: ${d.risk.halted === null ? '미확인' : d.risk.halted ? '긴급정지 켜짐' : '긴급정지 꺼짐'} · 불명·전송 중 ${d.risk.unresolvedCount === null ? '미확인' : `${d.risk.unresolvedCount}건`} · 주문 대조 ${d.risk.ordersReconciledAtKst}`,
-      d.balanceSummary
-        ? `- 모의 잔고 (${d.balanceSummary.current ? '조회 완료' : '이전 조회 잔고'}): 예수금 ${won(d.balanceSummary.cash)}원 · 화면 총평가자산 ${d.balanceSummary.computedTotalEquity !== null ? `${won(d.balanceSummary.computedTotalEquity)}원` : '평가 불가'} · KIS 참고 총평가액 ${won(d.balanceSummary.kisReferenceTotalEquity)}원 · 보유 ${d.balanceSummary.holdingCount}종목`
-        : '- 모의 잔고: 미조회',
+      `- 3단계 점검: 키·계좌=${d.stages.injectionLabel} (누락 ${missingSummary}) / 인증=${d.stages.authLabel} (${tokenPctSummary}) / 잔고=${d.stages.balanceLabel} (${pagesSummary})`,
+      `- 실시간 게이트: ${d.realtime.phaseLabel} · 종목 ${realtimeCodeText} · ${realtimeOrderText}`,
+      `- 공통 위험: ${d.risk.halted === null ? '미확인' : d.risk.halted ? '긴급정지 켜짐' : '긴급정지 꺼짐'} · 불명·전송 중 ${d.risk.unresolvedCount === null ? '미확인' : `${d.risk.unresolvedCount}건`} · 주문 대조 ${d.risk.ordersReconciledAtKst ?? '미확인'}`,
+      balanceLine,
+      `- 최근 KIS 연결 이력: ${d.recentKisEventsCount === null ? '미확인' : `${d.recentKisEventsCount}건`}`,
       '- 보안 경계: 비밀값 0바이트 포함 (API 키·시크릿·계좌번호·토큰 제외)',
     ];
     try {
@@ -993,7 +1075,7 @@ export function Settings() {
           연결·설정 사용방법
         </button>
         <nav className="settings-quick-nav" aria-label="연결·설정 빠른 이동">
-          {QUICK_NAV_LINKS.map(([hash, label]) => (
+          {QUICK_NAV_LINKS.filter(([hash]) => hash !== '#settings-balance' || Boolean(balance)).map(([hash, label]) => (
             <Link
               key={hash}
               to={{ pathname: location.pathname, search: location.search, hash }}
@@ -1284,9 +1366,14 @@ export function Settings() {
                           <div className="settings-stock">
                             <strong>{p.name}</strong>
                             <small>{p.code}</small>
-                            {item.lockedQty > 0 && (
+                            {item.lockedQty !== null && item.lockedQty > 0 && (
                               <span className="settings-lock-badge">
                                 주문잠금 {item.lockedQty.toLocaleString('ko-KR')}주
+                              </span>
+                            )}
+                            {item.sellableInvalid && (
+                              <span className="settings-lock-badge">
+                                주문가능 미확인
                               </span>
                             )}
                             <Link className="text-link settings-stock-link" to={'/paper?code=' + encodeURIComponent(p.code)}>
@@ -1311,7 +1398,10 @@ export function Settings() {
                               <dd>{item.weight !== null ? `${item.weight.toFixed(1)}%` : '산출 불가'}</dd>
                             </div>
                             {p.sellable !== undefined && (
-                              <div><dt>주문가능 수량</dt><dd>{p.sellable.toLocaleString('ko-KR')}주</dd></div>
+                              <div>
+                                <dt>주문가능 수량</dt>
+                                <dd>{item.sellableValid ? `${p.sellable.toLocaleString('ko-KR')}주` : '미확인'}</dd>
+                              </div>
                             )}
                           </dl>
                         </li>
@@ -1510,13 +1600,30 @@ export function Settings() {
           <div>
             <h3>마지막 관측 기록 (한국시간)</h3>
             <dl className="settings-server">
-              <dt>토큰 발급</dt><dd>{formatKstTime(authentication.lastSuccessAt)}</dd>
-              <dt>토큰 재확인</dt><dd>{formatKstTime(authentication.validUntil)}</dd>
-              <dt>잔고 전체 조회</dt><dd>{formatKstTime(connection.status.lastSuccessAt)}</dd>
-              <dt>확인한 페이지</dt><dd>{connection.status.pages}</dd>
-              <dt>최근 잔고 관측</dt><dd>{formatKstTime(connection.status.observedAt)}</dd>
-              <dt>잔고 신선도·제한시간</dt><dd>60초 유효 · 조회 제한 {connection.balanceSeconds ?? 120}초</dd>
-              <dt>실시간 시세 유효 창</dt><dd>{quoteSeconds}초 (serverNow 단조 시계 기준)</dd>
+              <dt>토큰 발급</dt><dd>{snapshotState === 'unobserved' ? '미확인' : formatKstTime(authentication.lastSuccessAt)}</dd>
+              <dt>토큰 재확인</dt><dd>{snapshotState === 'unobserved' ? '미확인' : formatKstTime(authentication.validUntil)}</dd>
+              <dt>잔고 전체 조회</dt><dd>{snapshotState === 'unobserved' ? '미확인' : formatKstTime(connection.status.lastSuccessAt)}</dd>
+              <dt>확인한 페이지</dt>
+              <dd>
+                {available
+                  ? connection.status.pages
+                  : snapshotState === 'stale-offline'
+                    ? `${connection.status.pages} (이전 관측값 · 최신 미확인)`
+                    : '미확인'}
+              </dd>
+              <dt>최근 잔고 관측</dt><dd>{snapshotState === 'unobserved' ? '미확인' : formatKstTime(connection.status.observedAt)}</dd>
+              <dt>잔고 신선도·제한시간</dt>
+              <dd>
+                {snapshotState === 'unobserved'
+                  ? '미확인'
+                  : `60초 유효 · 조회 제한 ${connection.balanceSeconds ?? 120}초`}
+              </dd>
+              <dt>실시간 시세 유효 창</dt>
+              <dd>
+                {snapshotState === 'unobserved'
+                  ? '미확인'
+                  : `${quoteSeconds}초 (serverNow 단조 시계 기준)`}
+              </dd>
             </dl>
             {available && connection.status.error && !loading && <p>{connection.status.error}</p>}
             {failure && failure.message !== connection.status.error && <p>{failure.message}</p>}
