@@ -51,6 +51,15 @@ const DEFAULT_ALERTS_PRIVATE_STATE: AlertsPrivateState = {
   alertsRequestIdOnly: false,
 };
 
+const CLEARED_PRESET_FLAGS: Pick<
+  AlertsPrivateState,
+  'alertsUrgentOnly' | 'alertsRiskFailureOnly' | 'alertsRequestIdOnly'
+> = {
+  alertsUrgentOnly: false,
+  alertsRiskFailureOnly: false,
+  alertsRequestIdOnly: false,
+};
+
 const ALERT_PERIOD_OPTIONS: { id: AlertPeriodFilter; label: string }[] = [
   { id: 'all', label: '전체 기간' },
   { id: 'today', label: '오늘(KST)' },
@@ -633,13 +642,14 @@ export function Alerts() {
     } else {
       next.delete(key);
     }
+    // 일반 드롭다운(level/env/read/target) 수동 변경 시 숨은 프리셋 플래그 3종을 모두 명시 해제하고 검색어·추적 ID는 보존한다.
     const mergedPatch: Partial<AlertsPrivateState> = {
-      ...(key === 'level' ? { alertsUrgentOnly: false } : {}),
+      ...CLEARED_PRESET_FLAGS,
       ...privatePatch,
     };
     setFeedback('');
     setPage(1);
-    commitParams(next, Object.keys(mergedPatch).length > 0 ? mergedPatch : undefined);
+    commitParams(next, mergedPatch);
   }
 
   function resetAllControls() {
@@ -653,7 +663,6 @@ export function Alerts() {
     setFeedback('');
     setPage(1);
     commitParams(next, DEFAULT_ALERTS_PRIVATE_STATE);
-    persistAlertsPrivateHistory(DEFAULT_ALERTS_PRIVATE_STATE);
   }
 
   function applyPreset(preset: AlertPresetId) {
@@ -666,46 +675,39 @@ export function Alerts() {
     if (preset === 'all') {
       setPeriodFilter('all');
       commitParams(next, DEFAULT_ALERTS_PRIVATE_STATE);
-      persistAlertsPrivateHistory(DEFAULT_ALERTS_PRIVATE_STATE);
       return;
     }
     if (preset === 'urgent-unread') {
       next.set('read', 'unread');
       setPeriodFilter('all');
-      const nextPrivate: AlertsPrivateState = {
+      commitParams(next, {
         ...DEFAULT_ALERTS_PRIVATE_STATE,
         alertsUrgentOnly: true,
-      };
-      commitParams(next, nextPrivate);
-      persistAlertsPrivateHistory(nextPrivate);
+      });
       return;
     }
     if (preset === 'kis-paper') {
       next.set('env', 'kis-paper');
-      const patch: Partial<AlertsPrivateState> = {
-        alertsUrgentOnly: false,
-        alertsRiskFailureOnly: false,
-        alertsRequestIdOnly: false,
-      };
-      commitParams(next, patch);
+      commitParams(next, {
+        ...CLEARED_PRESET_FLAGS,
+        trackedRequestId: null,
+      });
       return;
     }
     if (preset === 'risk-failure') {
-      const patch: Partial<AlertsPrivateState> = {
-        alertsUrgentOnly: false,
+      commitParams(next, {
+        ...CLEARED_PRESET_FLAGS,
         alertsRiskFailureOnly: true,
-        alertsRequestIdOnly: false,
-      };
-      commitParams(next, patch);
+        trackedRequestId: null,
+      });
       return;
     }
     if (preset === 'request-id') {
-      const patch: Partial<AlertsPrivateState> = {
-        alertsUrgentOnly: false,
-        alertsRiskFailureOnly: false,
+      commitParams(next, {
+        ...CLEARED_PRESET_FLAGS,
         alertsRequestIdOnly: true,
-      };
-      commitParams(next, patch);
+        trackedRequestId: null,
+      });
     }
   }
 
@@ -718,12 +720,10 @@ export function Alerts() {
     setExpandedGroups({});
     setFeedback('');
     setPage(1);
-    const nextPrivate: AlertsPrivateState = {
+    commitParams(next, {
       ...DEFAULT_ALERTS_PRIVATE_STATE,
       trackedRequestId: requestId,
-    };
-    commitParams(next, nextPrivate);
-    persistAlertsPrivateHistory(nextPrivate);
+    });
   }
 
   function applyTargetUnreadFilter(targetKey: AlertTargetKey) {
@@ -734,9 +734,8 @@ export function Alerts() {
     next.set('target', targetKey);
     setPage(1);
     commitParams(next, {
-      alertsUrgentOnly: false,
-      alertsRiskFailureOnly: false,
-      alertsRequestIdOnly: false,
+      ...CLEARED_PRESET_FLAGS,
+      trackedRequestId: null,
     });
   }
 
@@ -1387,11 +1386,7 @@ export function Alerts() {
                         <button
                           type="button"
                           className={`alerts-dist-btn ${level === lvl ? 'active' : ''}`}
-                          onClick={() => updateFilter('level', lvl, {
-                            alertsUrgentOnly: false,
-                            alertsRiskFailureOnly: false,
-                            alertsRequestIdOnly: false,
-                          })}
+                          onClick={() => updateFilter('level', lvl)}
                         >
                           <span>{LEVEL_LABELS[lvl]}</span>
                           <span className="alerts-dist-count">{count.toLocaleString('ko-KR')}건</span>
@@ -1420,11 +1415,7 @@ export function Alerts() {
                         <button
                           type="button"
                           className={`alerts-dist-btn ${environment === envKey ? 'active' : ''}`}
-                          onClick={() => updateFilter('env', envKey, {
-                            alertsUrgentOnly: false,
-                            alertsRiskFailureOnly: false,
-                            alertsRequestIdOnly: false,
-                          })}
+                          onClick={() => updateFilter('env', envKey)}
                         >
                           <span>{ENV_LABELS[envKey]}</span>
                           <span className="alerts-dist-count">{count.toLocaleString('ko-KR')}건</span>
@@ -1456,7 +1447,12 @@ export function Alerts() {
                         type="button"
                         className={`alerts-top-item ${query === item.title ? 'active' : ''}`}
                         onClick={() => {
-                          writePrivateSearch(item.title);
+                          setPage(1);
+                          applyPrivateState({
+                            ...CLEARED_PRESET_FLAGS,
+                            alertsSearch: item.title,
+                            trackedRequestId: null,
+                          });
                           searchInputRef.current?.focus();
                         }}
                       >

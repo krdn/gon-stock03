@@ -774,6 +774,92 @@ test('alerts preserves urgent-unread and other presets across cause navigation g
   await expect(page.locator('article.event')).toHaveCount(2);
 });
 
+test('alerts clears all hidden preset flags on manual dropdown changes and keeps them cleared across goBack and remount', async ({ page }) => {
+  const baseEpoch = Date.parse('2026-11-20T05:00:00Z');
+  await page.clock.install({ time: new Date(baseEpoch) });
+  const state = snapshot();
+  const reqId = '99999999-4444-4444-8444-111111111111';
+  state.events = [
+    { id: 'kis-warn', time: '2026-11-20T04:58:00Z', title: 'KIS 주문 요청 차단', detail: '주의 항목', level: 'warning', read: false, environment: 'kis-paper', target: 'paper', requestId: reqId },
+    { id: 'kis-info', time: '2026-11-20T04:57:00Z', title: 'KIS 연결·잔고 확인', detail: '정상 안내 항목', level: 'info', read: false, environment: 'kis-paper', target: 'settings' },
+    { id: 'demo-info', time: '2026-11-20T04:56:00Z', title: 'DEMO 체결 완료', detail: '데모 정상 안내', level: 'info', read: false, environment: 'demo', target: 'orders' },
+  ];
+
+  let instanceId = 'manual-drop-v1';
+  let elapsed = 0;
+  const readPayloads: { ids: string[] }[] = [];
+  await page.route('**/api/state', route => {
+    const nowIso = new Date(baseEpoch + elapsed).toISOString();
+    return route.fulfill({
+      json: {
+        ...state,
+        instanceId,
+        startedAt: new Date(baseEpoch + elapsed - 60_000).toISOString(),
+        status: { ...state.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+      },
+    });
+  });
+  await page.route('**/api/events/read', route => {
+    const body = route.request().postDataJSON();
+    readPayloads.push(body);
+    for (const ev of state.events) {
+      if (body.ids.includes(ev.id)) ev.read = true;
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/alerts');
+  const presets = page.getByRole('group', { name: '빠른 트리아지 프리셋' });
+  const urgentChip = presets.getByRole('button', { name: '미읽음 주의·오류', exact: true });
+  const riskChip = presets.getByRole('button', { name: '차단·실패·위험', exact: true });
+  const reqChip = presets.getByRole('button', { name: '요청 ID 추적', exact: true });
+
+  // 1) 차단·실패·위험 프리셋 -> 원인 영역(target) 수동 변경 시 숨은 riskFailureOnly 해제되어 일반 info 포함
+  await riskChip.click();
+  await expect(riskChip).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await page.getByLabel('원인 영역', { exact: true }).selectOption('settings');
+  await expect(riskChip).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('article.event').first()).toContainText('KIS 연결·잔고 확인');
+
+  // 2) 요청 ID 추적 프리셋 -> 중요도(level) 수동 변경 시 숨은 requestIdOnly 해제되어 requestId 없는 info 포함
+  await reqChip.click();
+  await expect(reqChip).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await page.getByLabel('중요도', { exact: true }).selectOption('info');
+  await expect(reqChip).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('article.event')).toHaveCount(2);
+
+  // 3) 미읽음 주의·오류 프리셋 -> 환경(env='kis-paper') 수동 변경 시 숨은 urgentOnly 해제되어 KIS info 포함
+  await urgentChip.click();
+  await expect(urgentChip).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await page.getByLabel('환경', { exact: true }).selectOption('kis-paper');
+  await expect(urgentChip).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('article.event')).toHaveCount(2);
+  await expect(page.locator('article.event')).toContainText(['KIS 주문 요청 차단', 'KIS 연결·잔고 확인']);
+
+  // 4) 원인 화면 이동 -> goBack() + instanceId 리마운트 후에도 숨은 프리셋 미부활 + info 포함 일괄 읽음 2건 정확 전송
+  await page.locator('article.event').nth(1).getByRole('link', { name: '연결·설정 원인 화면', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings/);
+  await page.goBack();
+  await expect(urgentChip).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('article.event')).toHaveCount(2);
+
+  instanceId = 'manual-drop-v2';
+  elapsed += 3500;
+  const remountPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await remountPoll;
+  await expect(urgentChip).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('article.event')).toHaveCount(2);
+
+  await page.getByRole('button', { name: '이 목록 2건 읽음 처리', exact: true }).click();
+  expect(readPayloads).toHaveLength(1);
+  expect([...readPayloads[0].ids].sort()).toEqual(['kis-info', 'kis-warn']);
+});
+
 test('alerts info grouping preserves error/warning/requestId and pagination marks all filtered unread items', async ({ page }) => {
   const state = snapshot();
   const baseMs = Date.parse('2026-11-20T05:00:00Z');
