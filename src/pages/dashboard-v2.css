@@ -637,6 +637,11 @@
   background: #e8effa;
   color: #28569b;
 }
+.dash-held-badge.kis-stale {
+  background: #fff3dc;
+  border: 1px solid #e7cb97;
+  color: #804d0e;
+}
 .dash-table-links {
   display: inline-flex;
   align-items: center;
@@ -800,6 +805,26 @@
 .dash-diag-meta {
   font-size: 11px;
   color: #4b616c;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.dash-stale-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fff3dc;
+  border: 1px solid #e7cb97;
+  color: #804d0e;
+  font-size: 10px;
+  font-weight: 600;
+}
+.dash-stale-note {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #78481b;
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }

@@ -483,6 +483,47 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
   assert.equal(payload.securityBoundary.accountNumberBytesExported, 0);
   assert.equal(payload.securityBoundary.brokerIdBytesExported, 0);
   assert.equal(payload.securityBoundary.requestIdBytesExported, 0);
+  assert.equal(payload.accounts.kis?.isCurrent, true);
+  assert.equal(payload.accounts.kis?.freshness, 'current');
+  assert.equal(payload.accounts.kis?.phase, 'ready');
+  assert.equal(payload.accounts.kis?.lastSuccessAtKst, '2026-11-29 10:02:03 KST');
+  assert.equal(mdText.includes('이전 전체 성공값 · 최신 아님'), false);
+
+  // stale / partial KIS 이전 잔고 -> isCurrent: false, freshness: 'stale-previous', Markdown 경고 문구 포함 + 카나리 0바이트 유지
+  for (const stalePhase of ['stale', 'partial'] as const) {
+    const staleConn: ConnectionState = {
+      ...connection,
+      connected: false,
+      status: {
+        ...connection.status,
+        phase: stalePhase,
+        complete: false,
+      },
+    };
+    const staleCtx = makeBaseContext({ state, connection: staleConn, realtime, paperRisk });
+    const stalePayload = buildDashboardDiagnosticPayload({
+      ...staleCtx,
+      hasObservedSnapshot: true,
+      demoPortfolio,
+      kisPortfolio,
+      radarItems: buildActionRadar(staleCtx),
+      missingSyntheticWatchlistCount: 0,
+    });
+    assert.equal(stalePayload.accounts.kis?.isCurrent, false);
+    assert.equal(stalePayload.accounts.kis?.freshness, 'stale-previous');
+    assert.equal(stalePayload.accounts.kis?.phase, stalePhase);
+    assert.equal(stalePayload.accounts.kis?.lastSuccessAtKst, '2026-11-29 10:02:03 KST');
+
+    const staleJson = JSON.stringify(stalePayload, null, 2);
+    const staleMd = buildDashboardDiagnosticMarkdown(stalePayload);
+    assert.match(staleMd, /\[이전 전체 성공값 · 최신 아님, 기준 2026-11-29 10:02:03 KST\]/);
+    for (const out of [staleJson, staleMd]) {
+      assert.equal(out.includes(SECRET), false);
+      assert.equal(out.includes(ACCOUNT_NO), false);
+      assert.equal(out.includes(BROKER_ID), false);
+      assert.equal(out.includes(REQUEST_ID), false);
+    }
+  }
 
   // 오프라인 + serverNow 무효 -> null / "unknown" / "미확인" / "undated"
   const offlineCtx = makeBaseContext({ available: false, validServerNow: null });

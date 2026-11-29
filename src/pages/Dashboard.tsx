@@ -66,6 +66,7 @@ function downloadLocalFile(filename: string, content: string, mimeType: string) 
  */
 export function InstrumentTable({ instruments }: { instruments: Instrument[] }) {
   const { state, connection, act, busy, available } = useWorkbench();
+  const currentBalance = available && connection.connected && connection.status.phase === 'ready' && connection.status.complete;
   const demoHeld = useMemo(
     () => new Set(state.positions.filter(p => p.qty > 0).map(p => p.code)),
     [state.positions],
@@ -92,7 +93,9 @@ export function InstrumentTable({ instruments }: { instruments: Instrument[] }) 
         <tbody>
           {instruments.map(s => {
             const hasDemo = demoHeld.has(s.code);
-            const hasKis = kisHeld.has(s.code);
+            const hasKis = available && kisHeld.has(s.code);
+            const hasKisCurrent = hasKis && currentBalance;
+            const hasKisStale = hasKis && !currentBalance;
             return (
               <tr key={s.code}>
                 <td>
@@ -114,10 +117,15 @@ export function InstrumentTable({ instruments }: { instruments: Instrument[] }) 
                       <span>{s.market}</span>
                     </small>
                   </Link>
-                  {(hasDemo || hasKis) && (
+                  {(hasDemo || hasKisCurrent || hasKisStale) && (
                     <div className="dash-held-row">
                       {hasDemo && <span className="dash-held-badge demo">DEMO 보유</span>}
-                      {hasKis && <span className="dash-held-badge kis">KIS 보유</span>}
+                      {hasKisCurrent && <span className="dash-held-badge kis">KIS 보유</span>}
+                      {hasKisStale && (
+                        <span className="dash-held-badge kis-stale" title="이전 전체 성공 KIS 잔고 기준 · 최신 아님">
+                          KIS 이전 보유
+                        </span>
+                      )}
                     </div>
                   )}
                 </td>
@@ -154,7 +162,8 @@ export function InstrumentTable({ instruments }: { instruments: Instrument[] }) 
 
 /**
  * `/dashboard` 16개 화면 통합 금융 컨트롤 타워.
- * `GET /api/state` 단일 원천 읽기 전용(`Zero-Mutation Read`)으로 동작하며,
+ * 진입·폴링·도움말·빠른 이동·탐색·로컬 백업은 `GET /api/state` 기반 읽기 전용(POST 0건)으로 동작하며,
+ * 관심종목 별표 토글(`POST /api/watchlist`)과 `MorningPortfolio` 명시적 버튼만 사용자 클릭 시 서버 상태를 변경한다.
  * 첫 뷰포트 계좌 요약 불변식과 오프라인·미대조 `미확인` 정직 분리 원칙을 준수한다.
  */
 export function Dashboard() {
@@ -308,6 +317,7 @@ export function Dashboard() {
   // 통합 계좌 자산 배분 대조 (진단 허브 전용)
   const demoAlloc = useMemo(() => computeAllocationSummary(available, demo), [available, demo]);
   const kisAlloc = useMemo(() => computeAllocationSummary(available, kis), [available, kis]);
+  const kisBalanceStale = available && Boolean(connection.balance) && !currentBalance;
 
   const kisEquityDiff = useMemo(() => {
     if (!available || !connection.balance || kis?.total === null || !kis) return null;
@@ -888,7 +898,10 @@ export function Dashboard() {
 
           <div className="dash-alloc-block">
             <div className="dash-alloc-head">
-              <strong>KIS 모의 배분</strong>
+              <strong>
+                KIS 모의 배분
+                {kisBalanceStale && <span className="dash-stale-tag">이전 전체 성공값 · 최신 아님</span>}
+              </strong>
               <span>{kisAlloc.available ? `현금 ${formatWeight(kisAlloc.cashWeight)} · 주식·ETF ${formatWeight(kisAlloc.investedWeight)}` : kisAlloc.allocReason}</span>
             </div>
             {kisAlloc.segments && (
@@ -908,15 +921,28 @@ export function Dashboard() {
                 ? `수익 ${kisAlloc.gainCount} · 손실 ${kisAlloc.lossCount} · 보합·미평가 ${kisAlloc.flatCount} · 최대 집중 ${kisAlloc.topHolding ? `${kisAlloc.topHolding.name} (${formatWeight(kisAlloc.topHolding.weight)})` : '없음'}`
                 : '미확인'}
             </p>
+            {kisBalanceStale && (
+              <p className="dash-stale-note">
+                이전 전체 성공값 · 최신 아님 · 잔고 최종 전체 성공 {confirmedAt(connection.status.lastSuccessAt)}
+              </p>
+            )}
           </div>
 
           <dl className="dash-diag-list">
             <div>
               <dt>KIS API 총평가(totalEquity) 참고 대조</dt>
               <dd>
-                {available && connection.balance
-                  ? `화면 합계 ${formatMoney(kis?.total)} · API 총평가 ${won(connection.balance.totalEquity)}원${kisEquityDiff !== null ? ` (차이 ${kisEquityDiff >= 0 ? '+' : ''}${won(kisEquityDiff)}원)` : ''}`
-                  : '미확인'}
+                {available && connection.balance ? (
+                  <>
+                    화면 합계 {formatMoney(kis?.total)} · API 총평가 {won(connection.balance.totalEquity)}원
+                    {kisEquityDiff !== null ? ` (차이 ${kisEquityDiff >= 0 ? '+' : ''}${won(kisEquityDiff)}원)` : ''}
+                    {kisBalanceStale && (
+                      <span className="dash-stale-note">
+                        {' '}· 이전 전체 성공값 · 최신 아님 (최종 전체 성공 {confirmedAt(connection.status.lastSuccessAt)})
+                      </span>
+                    )}
+                  </>
+                ) : '미확인'}
               </dd>
             </div>
           </dl>

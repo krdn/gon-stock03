@@ -1409,6 +1409,10 @@ export interface DashboardDiagnosticPayload {
       availableCash: number;
     } | null;
     kis: {
+      isCurrent: boolean;
+      freshness: 'current' | 'stale-previous';
+      phase: DataStatus['phase'];
+      lastSuccessAtKst: string;
       screenTotal: number | null;
       apiTotalEquity: number;
       cash: number;
@@ -1567,18 +1571,27 @@ export function buildDashboardDiagnosticPayload(input: DashboardDiagnosticInput)
         }
         : null,
       kis: live && input.connection.balance && input.kisPortfolio
-        ? {
-          screenTotal: input.kisPortfolio.total,
-          apiTotalEquity: input.connection.balance.totalEquity,
-          cash: input.kisPortfolio.cash,
-          invested: input.kisPortfolio.invested,
-          profit: input.kisPortfolio.profit,
-          holdingsCount: input.kisPortfolio.positions.length,
-          unpricedCount: input.kisPortfolio.unpriced,
-          ordersKnown: input.ordersFresh.ordersKnown,
-          pendingOrdersCount: input.ordersFresh.pendingCount,
-          unresolvedCount: input.ordersFresh.unresolvedCount,
-        }
+        ? (() => {
+          const isCurrent = input.connection.connected
+            && input.connection.status.phase === 'ready'
+            && input.connection.status.complete;
+          return {
+            isCurrent,
+            freshness: isCurrent ? 'current' : 'stale-previous',
+            phase: input.connection.status.phase,
+            lastSuccessAtKst: formatIsoKst(input.connection.status.lastSuccessAt, '없음'),
+            screenTotal: input.kisPortfolio.total,
+            apiTotalEquity: input.connection.balance.totalEquity,
+            cash: input.kisPortfolio.cash,
+            invested: input.kisPortfolio.invested,
+            profit: input.kisPortfolio.profit,
+            holdingsCount: input.kisPortfolio.positions.length,
+            unpricedCount: input.kisPortfolio.unpriced,
+            ordersKnown: input.ordersFresh.ordersKnown,
+            pendingOrdersCount: input.ordersFresh.pendingCount,
+            unresolvedCount: input.ordersFresh.unresolvedCount,
+          };
+        })()
         : null,
     },
     strategies: live
@@ -1684,8 +1697,11 @@ export function buildDashboardDiagnosticMarkdown(payload: DashboardDiagnosticPay
     ? `- DEMO 계좌: 총 평가자산 ${formatMoney(payload.accounts.demo.total)} · 현금 ${won(payload.accounts.demo.cash)}원 (예약 제외 가용 ${won(payload.accounts.demo.availableCash)}원) · 보유 ${payload.accounts.demo.holdingsCount}종목 · 미체결 ${payload.accounts.demo.pendingOrdersCount}건`
     : '- DEMO 계좌: 미확인';
 
+  const kisFreshnessNote = payload.accounts.kis && !payload.accounts.kis.isCurrent
+    ? ` [이전 전체 성공값 · 최신 아님, 기준 ${payload.accounts.kis.lastSuccessAtKst}]`
+    : '';
   const kisLine = payload.accounts.kis
-    ? `- KIS 모의 계좌: 화면 합계 ${formatMoney(payload.accounts.kis.screenTotal)} · API 총평가 참고 ${won(payload.accounts.kis.apiTotalEquity)}원 · 예수금 ${won(payload.accounts.kis.cash)}원 · 보유 ${payload.accounts.kis.holdingsCount}종목 · ${payload.accounts.kis.ordersKnown ? `미체결 ${payload.accounts.kis.pendingOrdersCount}건` : '미체결 미확인'} · 불명·전송 중 ${payload.accounts.kis.unresolvedCount !== null ? `${payload.accounts.kis.unresolvedCount}건` : '미확인'}`
+    ? `- KIS 모의 계좌${kisFreshnessNote}: 화면 합계 ${formatMoney(payload.accounts.kis.screenTotal)} · API 총평가 참고 ${won(payload.accounts.kis.apiTotalEquity)}원 · 예수금 ${won(payload.accounts.kis.cash)}원 · 보유 ${payload.accounts.kis.holdingsCount}종목 · ${payload.accounts.kis.ordersKnown ? `미체결 ${payload.accounts.kis.pendingOrdersCount}건` : '미체결 미확인'} · 불명·전송 중 ${payload.accounts.kis.unresolvedCount !== null ? `${payload.accounts.kis.unresolvedCount}건` : '미확인'}`
     : payload.available
       ? '- KIS 모의 계좌: 잔고 조회 전'
       : '- KIS 모의 계좌: 미확인';

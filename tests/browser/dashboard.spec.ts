@@ -532,3 +532,126 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     expect(apiPaths.every(entry => entry === 'GET /api/state' || entry === 'GET /api/morning')).toBe(true);
   });
 }
+
+test('진입·폴링·도움말·필터·정렬·백업은 POST 0건이고 관심종목 별표 명시 클릭 시 POST /api/watchlist 1건만 전송한다', async ({ page }) => {
+  await page.clock.install();
+  const state = dashboardState();
+  const posts: { path: string; body: unknown }[] = [];
+  page.on('request', req => {
+    if (req.method() !== 'GET') {
+      posts.push({ path: new URL(req.url()).pathname, body: req.postDataJSON() });
+    }
+  });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/watchlist', async route => {
+    const body = route.request().postDataJSON() as { code: string };
+    state.watchlist = state.watchlist.includes(body.code)
+      ? state.watchlist.filter(c => c !== body.code)
+      : [...state.watchlist, body.code];
+    state.revision += 1;
+    await route.fulfill({ json: { message: '관심종목을 업데이트했습니다.' } });
+  });
+
+  await page.goto('/dashboard');
+  await expect(page.getByRole('region', { name: '통합 관제 HUD' })).toBeVisible();
+
+  // 3초 폴링 + 도움말 정정 문구 확인 + Quick Nav + 필터·정렬 + 로컬 진단 백업 => POST 0건
+  const polled = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await polled;
+
+  await page.getByRole('button', { name: '사용방법 도움말', exact: true }).click();
+  const help = page.getByRole('region', { name: '대시보드 사용방법 도움말' });
+  await expect(help).toContainText('POST /api/watchlist');
+  await expect(help).toContainText('MorningPortfolio');
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('navigation', { name: '대시보드 빠른 이동' }).getByRole('link', { name: '관심종목·워크플로', exact: true }).click();
+  const watch = page.locator('#dash-watchlist');
+  await watch.getByRole('searchbox', { name: '관심종목 검색' }).fill('삼성');
+  await watch.getByRole('combobox', { name: '관심종목 정렬' }).selectOption('price-desc');
+  await watch.getByRole('button', { name: '조건 지우기', exact: true }).click();
+
+  await page.locator('.dash-backup-details summary').click();
+  const [dl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '진단 JSON 저장', exact: true }).click(),
+  ]);
+  expect(dl.suggestedFilename()).toMatch(/^gon-stock03-dashboard-diagnostic-/);
+  expect(posts).toEqual([]);
+
+  // 관심종목 별표 버튼 명시 클릭 -> POST /api/watchlist 정확히 1건만 전송
+  await watch.getByRole('button', { name: '삼성전자 관심 해제', exact: true }).click();
+  await expect.poll(() => posts.length).toBe(1);
+  expect(posts).toEqual([{ path: '/api/watchlist', body: { code: '005930' } }]);
+});
+
+test('최신 아님(!currentBalance) KIS 잔고는 KIS 이전 보유 배지·진단 허브 경고·백업 stale-previous로 명확히 구분한다', async ({ page }) => {
+  const fixedAt = '2026-11-20T01:00:00.000Z';
+  const state = dashboardState();
+  state.status.observedAt = fixedAt;
+  state.status.lastSuccessAt = fixedAt;
+  state.connection.connected = false;
+  state.connection.status = {
+    ...state.connection.status,
+    phase: 'stale',
+    complete: false,
+    observedAt: fixedAt,
+    lastSuccessAt: fixedAt,
+  };
+  await page.clock.setFixedTime(new Date(fixedAt));
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/dashboard');
+
+  // 1) InstrumentTable: 'KIS 이전 보유' 배지 표시 + 단독 'KIS 보유' 미표시
+  const samsungRow = page.locator('#dash-watchlist tbody tr').filter({ hasText: '삼성전자' });
+  const staleBadge = samsungRow.getByText('KIS 이전 보유', { exact: true });
+  await expect(staleBadge).toBeVisible();
+  await expect(staleBadge).toHaveAttribute('title', '이전 전체 성공 KIS 잔고 기준 · 최신 아님');
+  await expect(samsungRow.getByText('KIS 보유', { exact: true })).toHaveCount(0);
+
+  // 2) #dash-diagnostics: 배분·totalEquity 대조 모두 '이전 전체 성공값 · 최신 아님' 및 KST 시각 표시 (KIS 계좌 요약은 9,999원 미노출 유지)
+  await expect(page.getByRole('region', { name: 'KIS 계좌 요약' })).not.toContainText('9,999원');
+  const allocCard = page.getByRole('article', { name: '계좌 자산 배분 대조 카드' });
+  await expect(allocCard).toContainText('이전 전체 성공값 · 최신 아님');
+  await expect(allocCard).toContainText('2026-11-20 10:00:00 KST');
+  await expect(allocCard.locator('.dash-diag-list dd')).toContainText('API 총평가 9,999원');
+  await expect(allocCard.locator('.dash-diag-list dd')).toContainText('이전 전체 성공값 · 최신 아님');
+  await expect(allocCard.locator('.dash-diag-list dd')).toContainText('2026-11-20 10:00:00 KST');
+
+  // 3) 로컬 진단 백업 JSON(stale-previous) & Markdown 경고 문구 검증
+  const { readFile } = await import('node:fs/promises');
+  await page.locator('.dash-backup-details summary').click();
+  const [jsonDl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '진단 JSON 저장', exact: true }).click(),
+  ]);
+  const jsonPayload = JSON.parse(await readFile((await jsonDl.path())!, 'utf8'));
+  expect(jsonPayload.accounts.kis.isCurrent).toBe(false);
+  expect(jsonPayload.accounts.kis.freshness).toBe('stale-previous');
+  expect(jsonPayload.accounts.kis.phase).toBe('stale');
+  expect(jsonPayload.accounts.kis.lastSuccessAtKst).toBe('2026-11-20 10:00:00 KST');
+
+  const [mdDl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '진단 Markdown 저장', exact: true }).click(),
+  ]);
+  const mdText = await readFile((await mdDl.path())!, 'utf8');
+  expect(mdText).toContain('[이전 전체 성공값 · 최신 아님, 기준 2026-11-20 10:00:00 KST]');
+
+  // partial 상태에서도 동일하게 KIS 이전 보유·stale-previous 유지 확인
+  state.connection.status.phase = 'partial';
+  state.revision += 1;
+  await page.reload();
+  await expect(samsungRow.getByText('KIS 이전 보유', { exact: true })).toBeVisible();
+  await expect(samsungRow.getByText('KIS 보유', { exact: true })).toHaveCount(0);
+  await page.locator('.dash-backup-details summary').click();
+  const [partialJsonDl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '진단 JSON 저장', exact: true }).click(),
+  ]);
+  const partialPayload = JSON.parse(await readFile((await partialJsonDl.path())!, 'utf8'));
+  expect(partialPayload.accounts.kis.isCurrent).toBe(false);
+  expect(partialPayload.accounts.kis.freshness).toBe('stale-previous');
+  expect(partialPayload.accounts.kis.phase).toBe('partial');
+});

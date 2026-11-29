@@ -70,8 +70,10 @@ export function DashboardHelpPanel({
         <div>
           <h3>대시보드 통합 관제 사용방법</h3>
           <p className="dash-help-sub">
-            상단 계좌 요약부터 관제 HUD, 액션 레이더, 시장 관찰·매매 준비 상태, 관심종목 탐색, 진단 허브와 로컬 진단
-            백업까지 읽기 전용 단일 원천(<code>GET /api/state</code>) 기준의 운영 절차를 정리했습니다.
+            화면 진입·새로고침·3초 폴링·도움말·빠른 섹션 이동·시장/관심종목 검색·정렬·로컬 진단 백업은 읽기 전용(
+            <code>GET /api/state</code>, POST 0건, 추가 KIS API 호출 0건)이며, 관심종목 별표 토글(
+            <code>POST /api/watchlist</code>)과 장전 운용 계획(<code>MorningPortfolio</code>)의 명시적 실행 버튼만 사용자
+            클릭 시 서버 상태를 변경합니다.
           </p>
         </div>
         <button type="button" className="button secondary small-button" onClick={onClose}>
@@ -231,11 +233,13 @@ export function DashboardHelpPanel({
             </p>
           </article>
           <article className="dash-help-card">
-            <h4>중요 알림 중복 압축 · Zero-Mutation Read</h4>
+            <h4>중요 알림 중복 압축 · 읽기 전용(Zero-Mutation Read) 경계</h4>
             <p>
               동일한 등급·환경·대상·제목의 반복 경보는 최신 1건으로 압축해 <code>×N</code> 배지로 표시하여, 반복 경보 뒤에
-              가려지던 긴급정지·오류 경보를 놓치지 않게 합니다. 대시보드 탐색·필터·도움말·백업은 서버 쓰기 요청을 0건으로
-              유지합니다.
+              가려지던 긴급정지·오류 경보를 놓치지 않게 합니다. 화면 진입·새로고침·3초 폴링·도움말·빠른 섹션 이동·시장/관심종목
+              검색·정렬·로컬 진단 백업은 읽기 전용(POST 0건, 추가 KIS API 호출 0건)이며, 관심종목 별표 토글(
+              <code>POST /api/watchlist</code>)과 장전 운용 계획(<code>MorningPortfolio</code>)의 명시적 실행 버튼만 사용자
+              클릭 시 서버 상태를 변경합니다.
             </p>
           </article>
         </div>
