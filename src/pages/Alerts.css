@@ -447,6 +447,39 @@
   padding: 2px 4px;
 }
 
+.alerts-tracked-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  border: 1px solid #b6d6ce;
+  border-radius: 6px;
+  background: #edf7f4;
+  font-size: 12px;
+  color: #124d45;
+  min-width: 0;
+}
+
+.alerts-tracked-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.alerts-tracked-label code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #fff;
+  color: #145b52;
+  font-size: 11px;
+  word-break: break-all;
+}
+
 .alerts-presets {
   display: inline-flex;
   flex-wrap: wrap;

@@ -332,6 +332,93 @@ test('alerts 4-card HUD enforces status honesty across unreceived, partial, miss
   expect(posts).toEqual([]);
 });
 
+test('alerts HUD card 4 switches to blocked when realtime quoteSeconds expires and shows honest KIS REST status', async ({ page }) => {
+  const baseEpoch = Date.parse('2026-11-20T05:00:00Z');
+  await page.clock.install({ time: new Date(baseEpoch) });
+  const state = snapshot();
+  let elapsed = 0;
+  let connMode: 'ready' | 'expired' | 'stale' | 'error' = 'ready';
+
+  await page.route('**/api/state', route => {
+    const nowIso = new Date(baseEpoch + elapsed).toISOString();
+    const quoteIso = new Date(baseEpoch).toISOString();
+    const baseConnection = {
+      ...state.connection,
+      configured: true,
+      connected: connMode === 'ready',
+      status: {
+        ...state.connection.status,
+        phase: connMode === 'ready' ? 'ready' as const : connMode === 'stale' ? 'stale' as const : connMode === 'error' ? 'error' as const : 'ready' as const,
+        complete: connMode === 'ready',
+        observedAt: nowIso,
+        lastSuccessAt: nowIso,
+      },
+      authentication: {
+        ...state.connection.authentication,
+        phase: connMode === 'expired' ? 'expired' as const : connMode === 'error' ? 'error' as const : 'ready' as const,
+        lastSuccessAt: nowIso,
+        validUntil: connMode === 'expired' ? new Date(baseEpoch - 1000).toISOString() : new Date(baseEpoch + 3600_000).toISOString(),
+      },
+    };
+    return route.fulfill({
+      json: {
+        ...state,
+        startedAt: new Date(baseEpoch - 60_000).toISOString(),
+        status: { ...state.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+        connection: baseConnection,
+        realtime: {
+          phase: 'ready',
+          required: true,
+          ordersAllowed: true,
+          quoteSeconds: 5,
+          message: 'REST 대조 완료',
+          code: '005930',
+          lastQuoteAt: quoteIso,
+          lastNoticeAt: null,
+          reconciledAt: quoteIso,
+          price: 70000,
+          fresh: true,
+        },
+      },
+    });
+  });
+
+  await page.goto('/alerts');
+  const card4 = page.getByRole('region', { name: '운영 경보 관제 요약' }).locator('.alerts-hud-card').nth(3);
+  await expect(card4).toContainText('연결됨 · 대조 완료');
+  await expect(card4).toContainText('실시간 주문 허용');
+
+  // 동일 realtime 스냅샷에서 serverNow만 quoteSeconds(5초) 만료 경계를 넘기면 즉시 차단 표기로 전환
+  elapsed = 6000;
+  const expiredPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(6000);
+  await expiredPoll;
+  await expect(card4).toContainText('실시간 주문 차단 (시세 유효기간 만료)');
+  await expect(card4).not.toContainText('실시간 주문 허용');
+
+  // KIS REST 연결 상태 정직 분류 (만료 / 오래됨 / 오류)
+  connMode = 'expired';
+  elapsed += 3500;
+  const pExp = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await pExp;
+  await expect(card4).toContainText('만료 · 대조 완료');
+
+  connMode = 'stale';
+  elapsed += 3500;
+  const pStale = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await pStale;
+  await expect(card4).toContainText('오래됨 · 대조 완료');
+
+  connMode = 'error';
+  elapsed += 3500;
+  const pErr = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await pErr;
+  await expect(card4).toContainText('오류 · 대조 완료');
+});
+
 test('alerts multidimensional triage uses serverNow KST clock, private history search, and severity sort with zero POST', async ({ page }) => {
   // 브라우저 시계는 2026-12-25, 서버 기준 시각(serverNow)은 2026-11-20 05:00Z (14:00 KST)
   const serverEpoch = Date.parse('2026-11-20T05:00:00Z');
@@ -348,9 +435,17 @@ test('alerts multidimensional triage uses serverNow KST clock, private history s
   ];
 
   let failPoll = false;
-  await page.route('**/api/state', route => (
-    failPoll ? route.fulfill({ status: 503, body: '' }) : route.fulfill({ json: state })
-  ));
+  let pollElapsed = 0;
+  await page.route('**/api/state', route => {
+    if (failPoll) return route.fulfill({ status: 503, body: '' });
+    const nowIso = new Date(serverEpoch + pollElapsed).toISOString();
+    return route.fulfill({
+      json: {
+        ...state,
+        status: { ...state.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+      },
+    });
+  });
   const posts: string[] = [];
   page.on('request', req => { if (req.method() === 'POST') posts.push(req.url()); });
 
@@ -386,7 +481,7 @@ test('alerts multidimensional triage uses serverNow KST clock, private history s
   await expect(page.locator('.event')).toHaveCount(2);
   await expect(page.locator('.event')).not.toContainText(['기기 날짜 일치 미래항목']);
 
-  // 재조회 실패(503) -> serverNow 무효화 -> 기간 옵션만 disabled + 목록 보류 + 전환 안내 + 백업 비활성화
+  // 재조회 실패(503) -> serverNow 무효화 -> 기간 옵션만 disabled + 목록 보류 + 확정 0건 문구 제거 + 백업 비활성화
   failPoll = true;
   const failedPoll = page.waitForResponse('**/api/state');
   await page.clock.fastForward(3500);
@@ -398,12 +493,30 @@ test('alerts multidimensional triage uses serverNow KST clock, private history s
   await expect(periodSelect.locator('option[value="7d"]')).toBeDisabled();
   await expect(periodSelect.locator('option[value="all"]')).toBeEnabled();
   await expect(page.locator('.event')).toHaveCount(0);
+  await expect(page.locator('.alerts-scope [role="status"]')).toHaveText('수신 4건 · 기준 시각 미확인으로 기간 필터 결과·미읽음 집계 보류');
+  await expect(page.locator('.alerts-scope [role="status"]')).not.toContainText('0건');
+  const bulkReadBtn = page.getByRole('button', { name: '이 목록 읽음 처리', exact: true });
+  await expect(bulkReadBtn).toBeDisabled();
   await expect(page.getByText(/서버 기준 시각을 확인하거나 '전체 기간'으로 전환하세요/)).toBeVisible();
   const hub = page.getByRole('region', { name: '알림·이벤트 진단 및 감사 허브' });
   await expect(hub.getByRole('button', { name: 'JSON 내보내기' })).toBeDisabled();
   await expect(hub.getByRole('button', { name: 'CSV 내보내기' })).toBeDisabled();
 
-  // '전체 기간으로 전환' 클릭 -> 전체 4건 복원
+  // serverNow 복구 시 정상 집계('수신 4건 중 표시 2건 · 이 목록 미읽음 2건' 및 '이 목록 2건 읽음 처리')로 복귀
+  failPoll = false;
+  pollElapsed += 7000;
+  const recoveredPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await recoveredPoll;
+  await expect(page.locator('.alerts-scope')).toContainText('수신 4건 중 표시 2건 · 이 목록 미읽음 2건');
+  await expect(page.getByRole('button', { name: '이 목록 2건 읽음 처리', exact: true })).toBeEnabled();
+  await expect(page.locator('.event')).toHaveCount(2);
+
+  // 다시 503 무효화 후 '전체 기간으로 전환' 클릭 -> 전체 4건 복원
+  failPoll = true;
+  const failedAgain = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await failedAgain;
   await page.getByRole('button', { name: '전체 기간으로 전환', exact: true }).click();
   await expect(periodSelect).toHaveValue('all');
   await expect(page.locator('.event')).toHaveCount(4);
@@ -412,6 +525,54 @@ test('alerts multidimensional triage uses serverNow KST clock, private history s
   await page.getByRole('button', { name: '조건 지우기', exact: true }).click();
   await expect(page.getByLabel('정렬 기준', { exact: true })).toHaveValue('newest');
   expect(posts).toEqual([]);
+});
+
+test('alerts preserves private search across URL filter changes, navigation, goBack, and scoped bulk read', async ({ page }) => {
+  const state = snapshot();
+  state.events = [
+    { id: 'match-kis', time: '2026-11-20T04:55:00Z', title: 'KIS 토큰 만료 경고', detail: '핵심키워드 포함 KIS', level: 'warning', read: false, environment: 'kis-paper', target: 'settings' },
+    { id: 'other-kis', time: '2026-11-20T04:54:00Z', title: 'KIS 일반 잔고 조회', detail: '일반 상세', level: 'warning', read: false, environment: 'kis-paper', target: 'settings' },
+    { id: 'match-demo', time: '2026-11-20T04:53:00Z', title: 'DEMO 알림', detail: '핵심키워드 포함 DEMO', level: 'warning', read: false, environment: 'demo', target: 'orders' },
+  ];
+  const readPayloads: { ids: string[] }[] = [];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/events/read', route => {
+    const body = route.request().postDataJSON();
+    readPayloads.push(body);
+    for (const ev of state.events) {
+      if (body.ids.includes(ev.id)) ev.read = true;
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/alerts');
+  const searchInput = page.getByLabel('이벤트 검색', { exact: true });
+  await searchInput.fill('핵심키워드');
+  await expect(page.locator('article.event')).toHaveCount(2);
+
+  // 검색 입력 후 URL 필터(환경 -> 중요도 -> 원인 영역) 연속 변경 시 검색어 절대 유실 금지
+  await page.getByLabel('환경', { exact: true }).selectOption('kis-paper');
+  await expect(searchInput).toHaveValue('핵심키워드');
+  await page.getByLabel('중요도', { exact: true }).selectOption('warning');
+  await expect(searchInput).toHaveValue('핵심키워드');
+  await page.getByLabel('원인 영역', { exact: true }).selectOption('settings');
+  await expect(searchInput).toHaveValue('핵심키워드');
+  await expect(page).not.toHaveURL(/핵심키워드/);
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('article.event').first()).toContainText('KIS 토큰 만료 경고');
+
+  // 다른 화면 이동 후 뒤로 가기 시 검색어 + URL 필터 교집합 보존
+  await page.locator('article.event').first().getByRole('link', { name: '연결·설정 원인 화면', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings/);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/alerts\?.*env=kis-paper/);
+  await expect(searchInput).toHaveValue('핵심키워드');
+  await expect(page.locator('article.event')).toHaveCount(1);
+  await expect(page.locator('.alerts-scope')).toContainText('수신 3건 중 표시 1건 · 이 목록 미읽음 1건');
+
+  // 일괄 읽음 처리 시 검색+필터 교집합 1건('match-kis')만 전송
+  await page.getByRole('button', { name: '이 목록 1건 읽음 처리', exact: true }).click();
+  expect(readPayloads).toEqual([{ ids: ['match-kis'] }]);
 });
 
 test('alerts info grouping preserves error/warning/requestId and pagination marks all filtered unread items', async ({ page }) => {
@@ -488,7 +649,55 @@ test('alerts info grouping preserves error/warning/requestId and pagination mark
   expect(readPayload!.ids).toHaveLength(30);
 });
 
-test('alerts single read, requestId tracing, safe JSON/CSV local export, and responsive 0px overflow', async ({ page }) => {
+test('alerts info grouping caps expanded DOM cards to 25 per page while paginating and bulk-reading all matches', async ({ page }) => {
+  const state = snapshot();
+  const baseMs = Date.parse('2026-11-20T05:00:00Z');
+  state.events = Array.from({ length: 28 }, (_, i) => ({
+    id: `repeat-info-${i + 1}`,
+    time: new Date(baseMs - i * 1000).toISOString(),
+    title: '동일 반복 안내',
+    detail: `반복 상세 ${i + 1}`,
+    level: 'info' as const,
+    read: false,
+    environment: 'demo' as const,
+    target: 'strategies' as const,
+  }));
+
+  let readPayload: { ids: string[] } | null = null;
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/events/read', route => {
+    readPayload = route.request().postDataJSON();
+    for (const ev of state.events) {
+      if (readPayload?.ids.includes(ev.id)) ev.read = true;
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/alerts');
+  await page.getByRole('button', { name: '반복 안내 묶어보기', exact: true }).click();
+
+  // 1페이지(25건) 내 25건만 묶이고 펼침 시에도 페이지당 DOM .event <= 25 보장
+  const pagination = page.getByRole('navigation', { name: '이벤트 페이지 이동' });
+  await expect(pagination).toContainText('1–25 / 총 28건');
+  const groupCard1 = page.locator('article.event-group');
+  await expect(groupCard1).toHaveCount(1);
+  await expect(groupCard1).toContainText('반복 안내 25건 묶음');
+  await groupCard1.getByRole('button', { name: '25건 펼치기', exact: true }).click();
+  expect(await page.locator('article.event').count()).toBeLessThanOrEqual(25);
+  await expect(page.locator('article.event')).toHaveCount(25);
+
+  // 다음 페이지 이동 시 나머지 3건 묶음 정상 표시
+  await pagination.getByRole('button', { name: '다음 페이지', exact: true }).click();
+  await expect(pagination).toContainText('26–28 / 총 28건');
+  await expect(page.locator('article.event-group')).toContainText('반복 안내 3건 묶음');
+
+  // 헤더 일괄 읽음은 2페이지와 무관하게 전체 28건 미읽음 ID를 전송
+  await page.getByRole('button', { name: '이 목록 28건 읽음 처리', exact: true }).click();
+  expect(readPayload).not.toBeNull();
+  expect(readPayload!.ids).toHaveLength(28);
+});
+
+test('alerts single read, exact requestId tracing, ASCII control CSV defense, and responsive 0px overflow', async ({ page }) => {
   const serverEpoch = Date.parse('2026-11-20T05:00:00Z');
   await page.clock.install({ time: new Date(serverEpoch) });
   const state = snapshot();
@@ -496,9 +705,10 @@ test('alerts single read, requestId tracing, safe JSON/CSV local export, and res
   state.status.observedAt = state.status.lastSuccessAt = new Date(serverEpoch).toISOString();
   const sharedReqId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
   state.events = [
-    { id: 'paper:101', time: '2026-11-20T04:55:00Z', title: 'KIS 주문 응답', detail: '\n=SUM(A1:A2)', level: 'info', read: false, environment: 'kis-paper', target: 'paper', requestId: sharedReqId },
+    { id: 'paper:101', time: '2026-11-20T04:55:00Z', title: '\u0000=SUM(A1)', detail: '\n=SUM(A1:A2)', level: 'info', read: false, environment: 'kis-paper', target: 'paper', requestId: sharedReqId },
     { id: 'paper:102', time: '2026-11-20T04:56:00Z', title: '\n일반문자 제목', detail: '\t+1+1 수식 테스트', level: 'warning', read: false, environment: 'kis-paper', target: 'paper', requestId: sharedReqId },
-    { id: 'other-1', time: '2026-11-20T04:50:00Z', title: '다른 이벤트', detail: '무관한 항목', level: 'info', read: false, environment: 'demo', target: 'orders' },
+    { id: 'detail-mention', time: '2026-11-20T04:54:00Z', title: '\u0007+1 언급 이벤트', detail: `본문 언급만 포함: ${sharedReqId}`, level: 'info', read: false, environment: 'demo', target: 'orders' },
+    { id: 'ctrl-1', time: '2026-11-20T04:52:00Z', title: '\u001B@cmd 제어문자', detail: '\u007F-1 델 제어문자', level: 'info', read: false, environment: 'demo', target: 'orders' },
   ];
 
   let failSingleRead = true;
@@ -535,15 +745,18 @@ test('alerts single read, requestId tracing, safe JSON/CSV local export, and res
   expect(readCalls).toEqual([{ ids: ['paper:102'] }, { ids: ['paper:102'] }]);
   await expect(firstCard.locator('.unread-dot')).toHaveCount(0);
 
-  // 동일 요청 ID 추적: 다른 차단 필터(환경=DEMO)가 걸려 있어도 해제하고 동일 requestId 2건만 표시
+  // 동일 요청 ID 추적: detail에만 UUID가 언급된 다른 이벤트('detail-mention')를 목록·일괄 읽음·백업에서 모두 제외
   await page.getByLabel('환경', { exact: true }).selectOption('kis-paper');
   const reqSummary = firstCard.getByText('요청 ID', { exact: true });
   await reqSummary.click();
   await firstCard.getByRole('button', { name: '동일 요청 ID 추적', exact: true }).click();
+  await expect(page.locator('.alerts-tracked-banner')).toContainText(`추적 요청 ID: ${sharedReqId}`);
+  await expect(page.getByLabel('이벤트 검색', { exact: true })).toHaveValue('');
+  await expect(page).not.toHaveURL(new RegExp(sharedReqId));
   await expect(page.locator('article.event')).toHaveCount(2);
-  await expect(page.getByLabel('이벤트 검색', { exact: true })).toHaveValue(sharedReqId);
+  await expect(page.locator('article.event')).not.toContainText(['언급 이벤트']);
 
-  // JSON/CSV 로컬 백업 다운로드 + CSV 수식 인젝션 방어 (POST 추가 없음)
+  // 추적 중 JSON/CSV 백업은 정확 일치 2건만 포함 + POST 추가 없음
   const readCountBeforeExport = readCalls.length;
   const hub = page.getByRole('region', { name: '알림·이벤트 진단 및 감사 허브' });
   const [jsonDownload] = await Promise.all([
@@ -553,7 +766,7 @@ test('alerts single read, requestId tracing, safe JSON/CSV local export, and res
   expect(jsonDownload.suggestedFilename()).toBe('gon-stock-alerts-2026-11-20.json');
   const jsonBody = JSON.parse(await readFile((await jsonDownload.path())!, 'utf8'));
   expect(jsonBody.exportedCount).toBe(2);
-  expect(jsonBody.events).toHaveLength(2);
+  expect(jsonBody.events.map((e: { id: string }) => e.id).sort()).toEqual(['paper:101', 'paper:102']);
 
   const [csvDownload] = await Promise.all([
     page.waitForEvent('download'),
@@ -562,10 +775,30 @@ test('alerts single read, requestId tracing, safe JSON/CSV local export, and res
   expect(csvDownload.suggestedFilename()).toBe('gon-stock-alerts-2026-11-20.csv');
   const csvText = await readFile((await csvDownload.path())!, 'utf8');
   expect(csvText.startsWith('\uFEFF')).toBe(true);
+  expect(csvText).toContain('"\'\u0000=SUM(A1)"');
   expect(csvText).toContain('"\'\n=SUM(A1:A2)"');
   expect(csvText).toContain('"\'\n일반문자 제목"');
   expect(csvText).toContain('"\'\t+1+1 수식 테스트"');
+  expect(csvText).not.toContain('본문 언급만 포함');
   expect(readCalls).toHaveLength(readCountBeforeExport);
+
+  // 추적 중 일괄 읽음은 정확 일치 미읽음 1건('paper:101')만 전송 ('detail-mention' 제외!)
+  await page.getByRole('button', { name: '이 목록 1건 읽음 처리', exact: true }).click();
+  expect(readCalls[readCalls.length - 1]).toEqual({ ids: ['paper:101'] });
+
+  // 추적 해제 -> 전체 4건 복원 -> 비공백 ASCII 제어문자(\u0007+1, \u001B@cmd, \u007F-1) CSV 수식 방어 검증
+  await page.getByRole('button', { name: '추적 해제', exact: true }).click();
+  await expect(page.locator('.alerts-tracked-banner')).toHaveCount(0);
+  await expect(page.locator('article.event')).toHaveCount(4);
+
+  const [allCsvDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: 'CSV 내보내기' }).click(),
+  ]);
+  const allCsvText = await readFile((await allCsvDownload.path())!, 'utf8');
+  expect(allCsvText).toContain('"\'\u0007+1 언급 이벤트"');
+  expect(allCsvText).toContain('"\'\u001B@cmd 제어문자"');
+  expect(allCsvText).toContain('"\'\u007F-1 델 제어문자"');
 
   // serverNow 무효화 시 전체 기간 백업 파일명 alerts-undated.{json,csv}
   failStatePoll = true;

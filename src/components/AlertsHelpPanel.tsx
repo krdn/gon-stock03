@@ -163,9 +163,9 @@ export function AlertsHelpPanel({
           <article className="alerts-help-card">
             <h4>3단계 중요도 (오류 · 주의 · 안내)</h4>
             <p>
-              <strong>오류</strong>는 연결·저장·대조 실패 등 즉시 원인 확인이 필요한 장애, <strong>주의</strong>는
-              긴급정지·주문 차단·응답 불명 등 개입이 필요한 경고, <strong>안내</strong>는 정상 접수·상태 확인 등 일반
-              운영 기록을 나타냅니다.
+              <strong>오류</strong>는 데모 재생 실패 등 치명적 서버·실행 오류처럼 즉시 원인 확인이 필요한 장애,{' '}
+              <strong>주의</strong>는 KIS 연결 확인 실패·긴급정지·주문 차단·응답 불명/거부 등 운영자 개입이 필요한
+              경고, <strong>안내</strong>는 정상 접수·체결·잔고 확인 등 일반 운영 기록을 나타냅니다.
             </p>
           </article>
           <article className="alerts-help-card">
@@ -197,11 +197,12 @@ export function AlertsHelpPanel({
       >
         <div className="alerts-help-grid">
           <article className="alerts-help-card">
-            <h4>SQLite 읽음 영속성 · 최대 1,000건 순환 보관</h4>
+            <h4>SQLite 읽음 영속성 · 통합 최대 1,000건 조회 상한</h4>
             <p>
-              읽음 확인 결과는 로컬 SQLite 저장소에 기록되어 새로고침과 서버 재시작 뒤에도 유지됩니다. 보관 슬롯은 최대{' '}
-              <strong>1,000건</strong>까지 순환 보관되며, 800건 이상이면 주의 구간, 1,000건에 도달하면 가장 오래된
-              항목부터 밀려납니다.
+              읽음 확인 결과는 로컬 SQLite 저장소에 기록되어 새로고침과 서버 재시작 뒤에도 유지됩니다. 이 화면은{' '}
+              <code>paper_audit</code> 투영과 일반 워크스페이스 이벤트를 합쳐 최신순 상위{' '}
+              <strong>1,000건</strong>까지 통합 조회하며, 800건 이상이면 주의 구간, 1,000건에 도달하면 오래된 항목부터
+              목록 밖으로 밀려납니다.
             </p>
           </article>
           <article className="alerts-help-card">

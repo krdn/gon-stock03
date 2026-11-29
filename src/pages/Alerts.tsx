@@ -5,13 +5,14 @@ import { useWorkbench } from '../context';
 import { Empty, Panel } from '../components/ui';
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { AlertsHelpPanel } from '../components/AlertsHelpPanel';
-import type { Event as WorkspaceEvent } from '../../shared/model';
+import type { ConnectionState, Event as WorkspaceEvent } from '../../shared/model';
 import './Alerts.css';
 
 const ALERTS_MAX_EVENTS = 1000;
 const ALERTS_PAGE_SIZE = 25;
 const ALERTS_KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const ALERTS_DAY_MS = 24 * 60 * 60 * 1000;
+const CSV_DANGEROUS_PATTERN = /^(?:[\t\r\n]|[\s\u0000-\u0020\u007F]*[=+\-@])/;
 
 const alertFilters = [
   { key: 'level', label: '중요도', options: [['info', '안내'], ['warning', '주의'], ['error', '오류']] },
@@ -32,6 +33,11 @@ type AlertTargetKey = (typeof ALERT_TARGET_OPTIONS)[number][0];
 type AlertPeriodFilter = 'all' | 'today' | '24h' | '7d';
 type AlertSortKey = 'newest' | 'oldest' | 'severity';
 type AlertPresetId = 'all' | 'urgent-unread' | 'kis-paper' | 'risk-failure' | 'request-id';
+
+interface AlertsPrivateState {
+  alertsSearch?: string;
+  trackedRequestId?: string | null;
+}
 
 const ALERT_PERIOD_OPTIONS: { id: AlertPeriodFilter; label: string }[] = [
   { id: 'all', label: '전체 기간' },
@@ -108,6 +114,45 @@ function alertCause(event: WorkspaceEvent) {
   }
 }
 
+/** React Router location.state와 브라우저 history.state에서 프라이빗 검색어·추적 요청 ID를 복원한다. */
+function readAlertsPrivateState(locationState: unknown): { alertsSearch: string; trackedRequestId: string | null } {
+  const locObj = locationState && typeof locationState === 'object' ? (locationState as AlertsPrivateState) : null;
+  const histObj = history.state && typeof history.state === 'object'
+    ? (history.state as AlertsPrivateState & { usr?: AlertsPrivateState | null })
+    : null;
+  const usrObj = histObj?.usr && typeof histObj.usr === 'object' ? histObj.usr : null;
+  const alertsSearch = typeof locObj?.alertsSearch === 'string'
+    ? locObj.alertsSearch
+    : typeof usrObj?.alertsSearch === 'string'
+      ? usrObj.alertsSearch
+      : typeof histObj?.alertsSearch === 'string'
+        ? histObj.alertsSearch
+        : '';
+  const rawTracked = typeof locObj?.trackedRequestId === 'string'
+    ? locObj.trackedRequestId
+    : typeof usrObj?.trackedRequestId === 'string'
+      ? usrObj.trackedRequestId
+      : typeof histObj?.trackedRequestId === 'string'
+        ? histObj.trackedRequestId
+        : null;
+  return {
+    alertsSearch,
+    trackedRequestId: rawTracked && rawTracked.length > 0 ? rawTracked : null,
+  };
+}
+
+/** 프라이빗 검색어와 추적 요청 ID를 URL에 노출하지 않고 history.state(usr 포함)에 안전하게 저장한다. */
+function persistAlertsPrivateHistory(alertsSearch: string, trackedRequestId: string | null) {
+  try {
+    const base = history.state && typeof history.state === 'object' ? history.state : {};
+    const existingUsr = base.usr && typeof base.usr === 'object' ? base.usr : {};
+    const nextUsr = { ...existingUsr, alertsSearch, trackedRequestId };
+    history.replaceState({ ...base, usr: nextUsr, alertsSearch, trackedRequestId }, '');
+  } catch {
+    /* 브라우저 history 쓰기가 제한돼도 인메모리 필터는 정상 동작한다. */
+  }
+}
+
 /** epoch ms를 KST(Asia/Seoul) 달력 일자 인덱스로 변환한다. */
 function alertsKstDayIndex(ms: number): number {
   return Math.floor((ms + ALERTS_KST_OFFSET_MS) / ALERTS_DAY_MS);
@@ -141,6 +186,32 @@ function formatAlertsSlotPct(count: number): number {
   return Math.min(79, Math.max(0, Math.floor(ratio * 100)));
 }
 
+/** KIS REST 연결·인증·조회 상태를 정직하게 분류해 라벨로 반환한다. */
+function formatKisConnectionLabel(
+  connection: ConnectionState,
+  available: boolean,
+  validServerNow: number | null,
+): string {
+  if (!available) return '미확인';
+  if (connection.connected && connection.status.phase === 'ready' && connection.status.complete) return '연결됨';
+  const authValidUntilMs = connection.authentication.validUntil ? Date.parse(connection.authentication.validUntil) : NaN;
+  const authExpired = connection.authentication.phase === 'expired'
+    || (validServerNow !== null && Number.isFinite(authValidUntilMs) && authValidUntilMs <= validServerNow);
+  if (authExpired) return '만료';
+  if (connection.status.phase === 'stale') return '오래됨';
+  if (
+    connection.status.phase === 'error'
+    || connection.authentication.phase === 'error'
+    || connection.injection.phase === 'invalid'
+  ) {
+    return '오류';
+  }
+  if (connection.status.phase === 'partial') return '일부 수신';
+  if (connection.status.phase === 'loading' || connection.authentication.phase === 'loading') return '조회 중';
+  if (connection.status.phase === 'disconnected') return '미연결';
+  return '미확인';
+}
+
 /** 차단·실패·위험·긴급정지 계열 이벤트 여부를 판별한다. */
 function isRiskOrFailureEvent(event: WorkspaceEvent): boolean {
   return event.level === 'error'
@@ -149,9 +220,9 @@ function isRiskOrFailureEvent(event: WorkspaceEvent): boolean {
     || /차단|실패|오류|위험|긴급정지|불명|중단/.test(`${event.title} ${event.detail}`);
 }
 
-/** CSV 셀 수식 인젝션 방어(선행 공백·제어문자 포함 =,+,-,@ 또는 선행 탭/CR/LF 시 앞 ' 접두) 및 RFC 4180 따옴표 이스케이프. */
+/** CSV 셀 수식 인젝션 방어(선행 탭/CR/LF 및 ASCII 제어문자·공백 뒤 =,+,-,@ 앞 ' 접두) 및 RFC 4180 따옴표 이스케이프. */
 function escapeAlertsCsvCell(raw: string): string {
-  const guarded = /^[\t\r\n ]*[=+\-@]|^[\t\r\n]/.test(raw) ? `'${raw}` : raw;
+  const guarded = CSV_DANGEROUS_PATTERN.test(raw) ? `'${raw}` : raw;
   return `"${guarded.replace(/"/g, '""')}"`;
 }
 
@@ -174,7 +245,7 @@ function groupableInfoKey(event: WorkspaceEvent): string | null {
   return `${event.title}\u0000${event.environment ?? 'unknown'}\u0000${event.target ?? ''}\u0000${event.read ? '1' : '0'}`;
 }
 
-/** 정렬된 이벤트 목록에서 인접한 동일 패턴 안내(info, 무요청 ID) 2건 이상을 묶는다. */
+/** 현재 페이지 이벤트(최대 25건) 안에서 인접한 동일 패턴 안내(info, 무요청 ID) 2건 이상을 묶는다. */
 function buildDisplayItems(events: WorkspaceEvent[], groupInfo: boolean): DisplayEventItem[] {
   if (!groupInfo) {
     return events.map(event => ({ kind: 'single', key: event.id, event }));
@@ -208,11 +279,11 @@ function buildDisplayItems(events: WorkspaceEvent[], groupInfo: boolean): Displa
 /**
  * `/alerts` 알림·이벤트 관제 화면.
  * 4탭 WAI-ARIA 도움말, 상단 4카드 운영 경보 HUD, 다차원 트리아지/반복 안내 묶어보기/페이지네이션,
- * 개별·일괄 읽음 확인 및 동일 요청 ID 추적, 하단 3카드 진단·감사·로컬 백업 허브를 제공한다.
+ * 개별·일괄 읽음 확인 및 동일 요청 ID 정확 일치 추적, 하단 3카드 진단·감사·로컬 백업 허브를 제공한다.
  */
 export function Alerts() {
   const { state, act, status, server, serverNow, realtime, connection, paperRisk, available, busy } = useWorkbench();
-  const { key: visit } = useLocation();
+  const location = useLocation();
   const [params, setParams] = useSearchParams();
   const helpPanelId = useId();
 
@@ -221,7 +292,10 @@ export function Alerts() {
   const [copyFeedback, setCopyFeedback] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [exportFeedback, setExportFeedback] = useState('');
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(() => readAlertsPrivateState(location.state).alertsSearch);
+  const [trackedRequestId, setTrackedRequestId] = useState<string | null>(
+    () => readAlertsPrivateState(location.state).trackedRequestId,
+  );
   const [periodFilter, setPeriodFilter] = useState<AlertPeriodFilter>('all');
   const [sortBy, setSortBy] = useState<AlertSortKey>('newest');
   const [urgentOnly, setUrgentOnly] = useState(false);
@@ -236,9 +310,15 @@ export function Alerts() {
   const realtimeDetails = useRef<HTMLDetailsElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
+  // 뒤로·앞으로 가기 또는 URL 파라미터 교체 시 location.state / history.state에서 프라이빗 상태 복원
   useLayoutEffect(() => {
-    setQuery(typeof history.state?.alertsSearch === 'string' ? history.state.alertsSearch : '');
-  }, [visit]);
+    const restored = readAlertsPrivateState(location.state);
+    setQuery(restored.alertsSearch);
+    setTrackedRequestId(restored.trackedRequestId);
+    if (restored.alertsSearch || restored.trackedRequestId) {
+      persistAlertsPrivateHistory(restored.alertsSearch, restored.trackedRequestId);
+    }
+  }, [location.key, location.state]);
 
   useEffect(() => () => {
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
@@ -256,11 +336,33 @@ export function Alerts() {
 
   const validServerNow = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0 ? serverNow : null;
   const todayIdx = validServerNow !== null ? alertsKstDayIndex(validServerNow) : null;
-  const periodClockMissing = periodFilter !== 'all' && validServerNow === null;
+  const periodPending = periodFilter !== 'all' && validServerNow === null;
+
+  // RealtimeStatus.tsx:8-10과 동일한 시세 유효기간(quoteSeconds) 기반 실시간 주문 허용 판정 (서버 기준 시각 전용)
+  const realtimeQuoteAge = realtime?.lastQuoteAt && validServerNow !== null
+    ? validServerNow - Date.parse(realtime.lastQuoteAt)
+    : Infinity;
+  const realtimeFresh = Boolean(
+    available
+    && realtime?.fresh
+    && realtimeQuoteAge >= 0
+    && realtimeQuoteAge <= (realtime.quoteSeconds ?? 5) * 1000,
+  );
+  const realtimeOrdersAllowed = Boolean(realtimeFresh && realtime?.ordersAllowed);
+  const realtimeOrderGateLabel = !received
+    ? '연결 · 실시간 상태 미확인'
+    : !realtime
+      ? '허용 여부 미확인'
+      : realtimeOrdersAllowed
+        ? '실시간 주문 허용'
+        : realtime.ordersAllowed && available && validServerNow !== null && !realtimeFresh
+          ? '실시간 주문 차단 (시세 유효기간 만료)'
+          : '실시간 주문 차단';
+  const kisConnectionLabel = received ? formatKisConnectionLabel(connection, available, validServerNow) : '미확인';
 
   const realtimePhase = received && realtime ? REALTIME_PHASE_LABELS[realtime.phase] : '상태 미확인';
   const urgent = realtime?.phase === 'error' || realtime?.phase === 'disconnected' || realtime?.phase === 'reconciling'
-    || Boolean(realtime?.required && !realtime.ordersAllowed);
+    || Boolean(realtime?.required && !realtimeOrdersAllowed);
 
   useEffect(() => {
     if (received && urgent && realtimeDetails.current) realtimeDetails.current.open = true;
@@ -274,12 +376,13 @@ export function Alerts() {
     || target !== 'all'
     || periodFilter !== 'all'
     || Boolean(term)
+    || trackedRequestId !== null
     || urgentOnly
     || riskFailureOnly
     || requestIdOnly;
   const hasAnyControlActive = hasActiveFilter || sortBy !== 'newest' || groupInfo;
 
-  const filteredWithIndex = periodClockMissing
+  const filteredWithIndex = periodPending
     ? []
     : events
       .map((event, index) => ({
@@ -292,6 +395,7 @@ export function Alerts() {
         if (environment !== 'all' && (event.environment ?? 'unknown') !== environment) return false;
         if (read !== 'all' && event.read !== (read === 'read')) return false;
         if (target !== 'all' && (event.target ?? 'unassigned') !== target) return false;
+        if (trackedRequestId !== null && event.requestId !== trackedRequestId) return false;
         if (urgentOnly && event.level !== 'error' && event.level !== 'warning') return false;
         if (riskFailureOnly && !isRiskOrFailureEvent(event)) return false;
         if (requestIdOnly && !event.requestId) return false;
@@ -330,12 +434,12 @@ export function Alerts() {
 
   const unreadIds = sortedEvents.filter(e => !e.read).map(e => e.id);
 
-  // 반복 안내 묶어보기 및 25건 페이지네이션
-  const displayItems = buildDisplayItems(sortedEvents, groupInfo);
-  const totalPages = Math.max(1, Math.ceil(displayItems.length / ALERTS_PAGE_SIZE));
+  // 이벤트 기준 25건 페이지 분할을 먼저 적용한 뒤 현재 페이지(최대 25건) 안에서만 반복 안내 묶어보기 적용
+  const totalPages = Math.max(1, Math.ceil(sortedEvents.length / ALERTS_PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
   const pageStart = (currentPage - 1) * ALERTS_PAGE_SIZE;
-  const visibleItems = displayItems.slice(pageStart, pageStart + ALERTS_PAGE_SIZE);
+  const pageEvents = sortedEvents.slice(pageStart, pageStart + ALERTS_PAGE_SIZE);
+  const visibleItems = buildDisplayItems(pageEvents, groupInfo);
 
   // 상단 4카드 HUD & 하단 3카드 진단 허브 집계 (useWorkbench 데이터만 사용, 추가 API 호출 0건)
   const unreadErrorCount = events.filter(e => !e.read && e.level === 'error').length;
@@ -392,7 +496,19 @@ export function Alerts() {
     .map(([key, label]) => ({ key, label, count: targetUnreadCounts.get(key) ?? 0 }))
     .filter(item => item.count > 0);
 
-  // URL 및 프라이빗 검색 상태 조작 함수
+  // URL 파라미터 갱신 시 프라이빗 검색어·추적 요청 ID를 location.state로 그대로 보존
+  function commitParams(next: URLSearchParams, nextSearch = query, nextTracked = trackedRequestId) {
+    const existingState = location.state && typeof location.state === 'object'
+      ? (location.state as Record<string, unknown>)
+      : {};
+    const nextState = {
+      ...existingState,
+      alertsSearch: nextSearch,
+      trackedRequestId: nextTracked,
+    };
+    setParams(next, { replace: true, state: nextState });
+  }
+
   function closeHelp() {
     setHelpOpen(false);
     helpToggleRef.current?.focus();
@@ -401,11 +517,13 @@ export function Alerts() {
   function writePrivateSearch(value: string) {
     setQuery(value);
     setPage(1);
-    try {
-      history.replaceState({ ...history.state, alertsSearch: value }, '');
-    } catch {
-      /* 브라우저 history 쓰기가 제한돼도 인메모리 검색은 정상 동작한다. */
-    }
+    persistAlertsPrivateHistory(value, trackedRequestId);
+  }
+
+  function clearTrackedRequestId() {
+    setTrackedRequestId(null);
+    setPage(1);
+    persistAlertsPrivateHistory(query, null);
   }
 
   function updateFilter(key?: string, value?: string) {
@@ -423,15 +541,15 @@ export function Alerts() {
     }
     setFeedback('');
     setPage(1);
-    setParams(next, { replace: true });
+    commitParams(next, query, trackedRequestId);
   }
 
   function resetAllControls() {
     const next = new URLSearchParams(params);
     alertFilters.forEach(group => next.delete(group.key));
     next.delete('target');
-    setParams(next, { replace: true });
-    writePrivateSearch('');
+    setQuery('');
+    setTrackedRequestId(null);
     setPeriodFilter('all');
     setSortBy('newest');
     setUrgentOnly(false);
@@ -441,6 +559,8 @@ export function Alerts() {
     setExpandedGroups({});
     setFeedback('');
     setPage(1);
+    commitParams(next, '', null);
+    persistAlertsPrivateHistory('', null);
   }
 
   function applyPreset(preset: AlertPresetId) {
@@ -451,44 +571,48 @@ export function Alerts() {
     setPage(1);
 
     if (preset === 'all') {
-      setParams(next, { replace: true });
-      writePrivateSearch('');
+      setQuery('');
+      setTrackedRequestId(null);
       setPeriodFilter('all');
       setUrgentOnly(false);
       setRiskFailureOnly(false);
       setRequestIdOnly(false);
+      commitParams(next, '', null);
+      persistAlertsPrivateHistory('', null);
       return;
     }
     if (preset === 'urgent-unread') {
       next.set('read', 'unread');
-      setParams(next, { replace: true });
-      writePrivateSearch('');
+      setQuery('');
+      setTrackedRequestId(null);
       setPeriodFilter('all');
       setUrgentOnly(true);
       setRiskFailureOnly(false);
       setRequestIdOnly(false);
+      commitParams(next, '', null);
+      persistAlertsPrivateHistory('', null);
       return;
     }
     if (preset === 'kis-paper') {
       next.set('env', 'kis-paper');
-      setParams(next, { replace: true });
       setUrgentOnly(false);
       setRiskFailureOnly(false);
       setRequestIdOnly(false);
+      commitParams(next, query, trackedRequestId);
       return;
     }
     if (preset === 'risk-failure') {
-      setParams(next, { replace: true });
       setUrgentOnly(false);
       setRiskFailureOnly(true);
       setRequestIdOnly(false);
+      commitParams(next, query, trackedRequestId);
       return;
     }
     if (preset === 'request-id') {
-      setParams(next, { replace: true });
       setUrgentOnly(false);
       setRiskFailureOnly(false);
       setRequestIdOnly(true);
+      commitParams(next, query, trackedRequestId);
     }
   }
 
@@ -496,7 +620,6 @@ export function Alerts() {
     const next = new URLSearchParams(params);
     alertFilters.forEach(group => next.delete(group.key));
     next.delete('target');
-    setParams(next, { replace: true });
     setUrgentOnly(false);
     setRiskFailureOnly(false);
     setRequestIdOnly(false);
@@ -504,8 +627,11 @@ export function Alerts() {
     setGroupInfo(false);
     setExpandedGroups({});
     setFeedback('');
-    writePrivateSearch(requestId);
-    searchInputRef.current?.focus();
+    setQuery('');
+    setTrackedRequestId(requestId);
+    setPage(1);
+    commitParams(next, '', requestId);
+    persistAlertsPrivateHistory('', requestId);
   }
 
   function applyTargetUnreadFilter(targetKey: AlertTargetKey) {
@@ -514,11 +640,11 @@ export function Alerts() {
     next.delete('env');
     next.set('read', 'unread');
     next.set('target', targetKey);
-    setParams(next, { replace: true });
     setUrgentOnly(false);
     setRiskFailureOnly(false);
     setRequestIdOnly(false);
     setPage(1);
+    commitParams(next, query, trackedRequestId);
   }
 
   function toggleGroupExpand(groupKey: string) {
@@ -578,7 +704,7 @@ export function Alerts() {
   }
 
   function exportJson() {
-    if (!received || sortedEvents.length === 0 || periodClockMissing) return;
+    if (!received || sortedEvents.length === 0 || periodPending) return;
     const dateStamp = validServerNow !== null
       ? new Date(validServerNow + ALERTS_KST_OFFSET_MS).toISOString().slice(0, 10)
       : null;
@@ -596,7 +722,7 @@ export function Alerts() {
   }
 
   function exportCsv() {
-    if (!received || sortedEvents.length === 0 || periodClockMissing) return;
+    if (!received || sortedEvents.length === 0 || periodPending) return;
     const dateStamp = validServerNow !== null
       ? new Date(validServerNow + ALERTS_KST_OFFSET_MS).toISOString().slice(0, 10)
       : null;
@@ -691,8 +817,8 @@ export function Alerts() {
   }
 
   const presetAllActive = !hasActiveFilter;
-  const presetUrgentActive = urgentOnly && read === 'unread' && level === 'all' && environment === 'all' && target === 'all';
-  const presetKisActive = environment === 'kis-paper' && level === 'all' && read === 'all' && target === 'all' && !urgentOnly && !riskFailureOnly && !requestIdOnly;
+  const presetUrgentActive = urgentOnly && read === 'unread' && level === 'all' && environment === 'all' && target === 'all' && trackedRequestId === null;
+  const presetKisActive = environment === 'kis-paper' && level === 'all' && read === 'all' && target === 'all' && !urgentOnly && !riskFailureOnly && !requestIdOnly && trackedRequestId === null;
   const presetRiskActive = riskFailureOnly;
   const presetRequestActive = requestIdOnly;
 
@@ -706,11 +832,11 @@ export function Alerts() {
             <button
               type="button"
               className="button secondary"
-              disabled={!current || busy || !unreadIds.length}
+              disabled={!current || busy || periodPending || !unreadIds.length}
               onClick={() => void markVisibleRead()}
             >
               <Check size={16} aria-hidden="true" />
-              {current ? `이 목록 ${unreadIds.length}건 읽음 처리` : '이 목록 읽음 처리'}
+              {current && !periodPending ? `이 목록 ${unreadIds.length}건 읽음 처리` : '이 목록 읽음 처리'}
             </button>
             <button
               ref={helpToggleRef}
@@ -797,12 +923,12 @@ export function Alerts() {
             <strong className="alerts-hud-value">
               {!received
                 ? '미확인'
-                : `${connection.connected ? '연결됨' : '미연결'} · ${realtime ? REALTIME_PHASE_LABELS[realtime.phase] : '실시간 상태 미확인'}`}
+                : `${kisConnectionLabel} · ${realtime ? REALTIME_PHASE_LABELS[realtime.phase] : '실시간 상태 미확인'}`}
             </strong>
             <p className="alerts-hud-sub">
               {!received
                 ? '연결 · 실시간 상태 미확인'
-                : `${realtime ? (realtime.ordersAllowed ? '실시간 주문 허용' : '실시간 주문 차단') : '허용 여부 미확인'}${!current ? ' · 마지막 수신 기준' : ''}`}
+                : `${realtimeOrderGateLabel}${!current ? ' · 마지막 수신 기준' : ''}`}
             </p>
             <div className="alerts-hud-links">
               <Link className="text-link" to="/settings">연결·설정</Link>
@@ -930,6 +1056,21 @@ export function Alerts() {
             </div>
           </div>
 
+          {trackedRequestId !== null && (
+            <div className="alerts-tracked-banner" role="status" aria-live="polite">
+              <span className="alerts-tracked-label">
+                추적 요청 ID: <code>{trackedRequestId}</code>
+              </span>
+              <button
+                type="button"
+                className="alerts-action-btn"
+                onClick={clearTrackedRequestId}
+              >
+                추적 해제
+              </button>
+            </div>
+          )}
+
           <div className="alerts-presets" role="group" aria-label="빠른 트리아지 프리셋">
             <button
               type="button"
@@ -976,9 +1117,11 @@ export function Alerts() {
 
         <div className="alerts-scope">
           <span role="status">
-            {received && <>수신 {events.length}건 중 표시 {sortedEvents.length}건 · 이 목록 미읽음 {unreadIds.length}건</>}
+            {received && (periodPending
+              ? <>수신 {events.length}건 · 기준 시각 미확인으로 기간 필터 결과·미읽음 집계 보류</>
+              : <>수신 {events.length}건 중 표시 {sortedEvents.length}건 · 이 목록 미읽음 {unreadIds.length}건</>)}
           </span>
-          <small>최근 최대 1,000건 · 읽음만 로컬에 저장 · 외부 발송 없음</small>
+          <small>최신 통합 최대 1,000건(감사 투영·일반 합산) · 읽음만 로컬에 저장 · 외부 발송 없음</small>
         </div>
 
         {feedback && <p className="alerts-feedback" role="status" aria-live="polite">{feedback}</p>}
@@ -998,7 +1141,7 @@ export function Alerts() {
         {received && urgent && (
           <p className="alerts-warning" role="alert">
             {!current && '마지막 수신 기준 · '}KIS 실시간 {realtimePhase}
-            {realtime?.required && !realtime.ordersAllowed && ' · 실시간 기준 신규 주문 차단'} · <Link to="/paper">KIS 대조 화면</Link>
+            {realtime?.required && !realtimeOrdersAllowed && ' · 실시간 기준 신규 주문 차단'} · <Link to="/paper">KIS 대조 화면</Link>
           </p>
         )}
 
@@ -1007,7 +1150,7 @@ export function Alerts() {
           <RealtimeStatus />
         </details>
 
-        {periodClockMissing && (
+        {periodPending && (
           <div className="alerts-period-hold" role="status">
             <p>
               서버 기준 시각을 확인하거나 &apos;전체 기간&apos;으로 전환하세요. 기준 시각이 확인되기 전에는 기간 밖
@@ -1070,7 +1213,7 @@ export function Alerts() {
           );
         })}
 
-        {!periodClockMissing && !sortedEvents.length && (current || events.length > 0) && (
+        {!periodPending && !sortedEvents.length && (current || events.length > 0) && (
           <Empty title={events.length ? '조건에 맞는 이벤트가 없습니다' : '아직 이벤트가 없습니다'}>
             {events.length && hasActiveFilter
               ? <button type="button" className="text-link" onClick={resetAllControls}>필터 초기화</button>
@@ -1078,10 +1221,10 @@ export function Alerts() {
           </Empty>
         )}
 
-        {displayItems.length > ALERTS_PAGE_SIZE && (
+        {sortedEvents.length > ALERTS_PAGE_SIZE && (
           <nav className="alerts-pagination" aria-label="이벤트 페이지 이동">
             <span>
-              {pageStart + 1}–{Math.min(pageStart + ALERTS_PAGE_SIZE, displayItems.length)} / 총 {displayItems.length.toLocaleString('ko-KR')}건
+              {pageStart + 1}–{Math.min(pageStart + ALERTS_PAGE_SIZE, sortedEvents.length)} / 총 {sortedEvents.length.toLocaleString('ko-KR')}건
             </span>
             <div className="alerts-page-buttons">
               <button
@@ -1266,8 +1409,11 @@ export function Alerts() {
             <h3>운영 경계 · 로컬 백업 및 연계 관제</h3>
             <dl className="alerts-hub-list">
               <div>
-                <dt>보관 · 알림 범위</dt>
-                <dd>로컬 SQLite 영속 보관 (최대 1,000건 순환 · 읽음 상태만 저장 · SMS/이메일/슬랙 외부 발송 없음)</dd>
+                <dt>보관 · 조회 상한 및 발송 범위</dt>
+                <dd>
+                  로컬 SQLite 영속 보관(<code>paper_audit</code> 투영과 일반 워크스페이스 이벤트를 합쳐 최신순 상위
+                  1,000건 통합 조회 · 읽음 상태만 저장 · SMS/이메일/슬랙 외부 발송 없음)
+                </dd>
               </div>
               <div>
                 <dt>안전 경계 원칙</dt>
@@ -1278,7 +1424,7 @@ export function Alerts() {
                 <dd>
                   {!received
                     ? '미확인'
-                    : periodClockMissing
+                    : periodPending
                       ? '기간 필터 적용 중 기준 시각 미확인 — 전체 기간 전환 후 백업 가능'
                       : `${sortedEvents.length.toLocaleString('ko-KR')}건 (${hasActiveFilter ? '현재 필터 결과' : `${current ? '전체' : '수신'} 이벤트`}) · 서버 POST 0건`}
                 </dd>
@@ -1288,7 +1434,7 @@ export function Alerts() {
               <button
                 type="button"
                 className="button secondary small-button"
-                disabled={!received || sortedEvents.length === 0 || periodClockMissing}
+                disabled={!received || sortedEvents.length === 0 || periodPending}
                 onClick={exportJson}
               >
                 <Download size={13} aria-hidden="true" />
@@ -1297,7 +1443,7 @@ export function Alerts() {
               <button
                 type="button"
                 className="button secondary small-button"
-                disabled={!received || sortedEvents.length === 0 || periodClockMissing}
+                disabled={!received || sortedEvents.length === 0 || periodPending}
                 onClick={exportCsv}
               >
                 <Download size={13} aria-hidden="true" />
