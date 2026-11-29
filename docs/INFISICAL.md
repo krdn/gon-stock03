@@ -92,6 +92,9 @@ Infisical에 전용 machine identity를 만들고 필요한 환경·경로의 �
 비밀값이 필요한 신뢰된 job에만 주입한다. 외부 PR 코드와 `pull_request_target`에서 비밀값을 사용하지 않는다.
 OIDC를 쓸 수 없는 환경의 대체 인증은 별도로 결정하고 자격증명 보관·회전 방법을 기록한다.
 
+CI는 npm 레지스트리에서 고정 버전 CLI를 받아 `npm ci` 전에 작업 트리와 최근 20개 커밋을 마스킹 검사한다. 스캔에는 인증 토큰이 필요 없다.
+커밋·PR 전에 로컬에서 스테이징 전 변경분은 `infisical scan git-changes --redact`, 작업 트리 전체는 `infisical scan --no-git --redact`로 검사한다.
+
 ## 인증서와 권한 접근
 
 | 대상 | 기본 기능과 프로젝트별 설정 |

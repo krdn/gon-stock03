@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -438,4 +438,19 @@ test('Vite dev server blocks HTTP access to .secrets/infisical-dev.json and .loc
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('application CI scans the checkout and recent history before npm ci', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/application.yml', import.meta.url), 'utf8');
+  const steps = workflow.split(/^      - /m).slice(1).map(step => step.trimEnd());
+  const install = steps.indexOf('run: npm ci');
+  assert.ok(install >= 3);
+  assert.match(steps[install - 3], /^uses: actions\/checkout@\S+\n        with:\n          fetch-depth: 20$/);
+  assert.match(steps[install - 2], /^uses: actions\/setup-node@/);
+  assert.deepEqual(steps[install - 1].split('\n').map(line => line.trim()), [
+    'name: Secret scan (Infisical)',
+    'run: |',
+    'npx --yes @infisical/cli@0.45.14 scan --no-git --redact --silent',
+    'npx --yes @infisical/cli@0.45.14 scan --log-opts="-n 20" --redact --silent',
+  ]);
 });
