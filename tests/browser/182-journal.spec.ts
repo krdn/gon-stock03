@@ -479,6 +479,7 @@ test('journal hub shows analytics, unlogged trades, safe Markdown/CSV export, ze
     { id: 'h-6', code: '005930', date: '2026-10-01T00:40:00Z', text: '\t선행 탭 제어문자' },
     { id: 'h-7', code: '005930', date: '2026-10-01T00:30:00Z', text: '\r선행 CR 제어문자' },
     { id: 'h-8', code: '005930', date: '2026-10-01T00:20:00Z', text: '일반 "인용" 메모\n둘째 줄 확인' },
+    { id: 'h-9', code: '005930', date: '2026-10-01T00:10:00Z', text: '\n일반문자 선행 개행 일반 텍스트' },
   ];
   // 미기록 보유·체결 종목(035420 NAVER) 설정
   state.positions = [{ code: '035420', qty: 1, average: 210000 }];
@@ -506,17 +507,17 @@ test('journal hub shows analytics, unlogged trades, safe Markdown/CSV export, ze
   await expect(hub).toBeVisible();
 
   // 카드 1: 보관 한도, 최근 7일·30일, KST 3일 연속, 구조화 태그 비율
-  await expect(hub).toContainText('8 / 2,000건 (0%)');
+  await expect(hub).toContainText('9 / 2,000건 (0%)');
   await expect(hub).toContainText('3건 · 3건');
   await expect(hub).toContainText('3일');
-  await expect(hub).toContainText('3건 / 8건 (37%)');
+  await expect(hub).toContainText('3건 / 9건 (33%)');
 
   // 카드 2: TOP 5 클릭 → 대상 필터 적용, 조건 지우기 → 복원
   await hub.locator('.journal-top-item').filter({ hasText: 'SK하이닉스' }).click();
   await expect(page.getByRole('combobox', { name: '대상 필터' })).toHaveValue('000660');
   await expect(page.locator('.journal-entry')).toHaveCount(1);
   await page.getByRole('button', { name: '조건 지우기' }).click();
-  await expect(page.locator('.journal-entry')).toHaveCount(8);
+  await expect(page.locator('.journal-entry')).toHaveCount(9);
 
   // 카드 2: 복기 미작성 종목 칩 클릭 → 작성창 종목 선택 및 메모 포커스
   const unloggedChip = hub.locator('.journal-unlogged-chip').filter({ hasText: 'NAVER' });
@@ -553,6 +554,7 @@ test('journal hub shows analytics, unlogged trades, safe Markdown/CSV export, ze
   expect(csvText).toContain('"\'\t선행 탭 제어문자"');
   expect(csvText).toContain('"\'\r선행 CR 제어문자"');
   expect(csvText).toContain('"일반 ""인용"" 메모\n둘째 줄 확인"');
+  expect(csvText).toContain('"\'\n일반문자 선행 개행 일반 텍스트"');
 
   // 읽기 전용 조작 중 POST 0건 및 role="alert" 0건 확인
   expect(posts).toEqual([]);
@@ -668,35 +670,62 @@ test('journal never falls back to device clock when serverNow is invalid and use
   await expect(page.locator('.journal-entry')).toHaveCount(1);
   await expect(page.locator('.journal-entry').first()).toContainText('서버 기준 오늘 기록');
 
-  // 재조회 실패(503)로 serverNow가 NaN(무효) 전환 → 기기 시계(2026-12-25) 폴백 금지
+  // 재조회 실패(503)로 serverNow가 NaN(무효) 전환 → 기간 필터 암묵 확장 및 기간 밖 백업 혼입 차단
   failPoll = true;
   const failedPoll = page.waitForResponse('**/api/state');
   await page.clock.fastForward(3500);
   await failedPoll;
 
-  await expect(periodSelect).toBeDisabled();
-  await expect(periodSelect).toContainText('기준 시각 미확인');
-  // 기기 시계(2026-12-25)로 왜곡 필터링되지 않고 받은 2건 모두 유지
-  await expect(page.locator('.journal-entry')).toHaveCount(2);
+  // select 자체는 '전체 기간' 전환 가능하도록 활성 유지, 기간 옵션(today/7d/30d)만 disabled
+  await expect(periodSelect).toBeEnabled();
+  await expect(periodSelect).toHaveValue('today');
+  await expect(periodSelect.locator('option[value="today"]')).toBeDisabled();
+  await expect(periodSelect.locator('option[value="7d"]')).toBeDisabled();
+  await expect(periodSelect.locator('option[value="30d"]')).toBeDisabled();
+  await expect(periodSelect.locator('option[value="all"]')).toBeEnabled();
+
+  // 기간 필터('오늘') 활성 + 기준 시각 미확인 → 기간 밖 기록 미노출 + 전환 안내 + 백업 버튼 비활성화
+  await expect(page.locator('.journal-entry')).toHaveCount(0);
+  await expect(page.getByText("서버 기준 시각을 확인하거나 '전체 기간'으로 전환하세요.")).toBeVisible();
+  const mdBtn = hub.getByRole('button', { name: 'Markdown (.md) 내보내기' });
+  const csvBtn = hub.getByRole('button', { name: 'CSV (.csv) 내보내기' });
+  await expect(mdBtn).toBeDisabled();
+  await expect(csvBtn).toBeDisabled();
+
   // 허브 카드 1의 최근 7일·30일 및 KST 연속 일수도 기준 시각 미확인 표기
   const card1 = hub.locator('.journal-hub-card').first();
   await expect(card1).toContainText('기준 시각 미확인');
   await expect(card1).not.toContainText('1일');
 
-  // 로컬 백업 파일명이 기기 날짜(2026-12-25) 대신 journal-undated.md / journal-undated.csv 로 생성
+  // '전체 기간으로 전환' 선택 시에만 undated 백업 활성화 및 전체 2건 일치 확인
+  await page.getByRole('button', { name: '전체 기간으로 전환' }).click();
+  await expect(periodSelect).toHaveValue('all');
+  await expect(page.locator('.journal-entry')).toHaveCount(2);
+  await expect(mdBtn).toBeEnabled();
+  await expect(csvBtn).toBeEnabled();
+
   const [mdDownload] = await Promise.all([
     page.waitForEvent('download'),
-    hub.getByRole('button', { name: 'Markdown (.md) 내보내기' }).click(),
+    mdBtn.click(),
   ]);
   expect(mdDownload.suggestedFilename()).toBe('journal-undated.md');
   const mdText = await readFile((await mdDownload.path())!, 'utf8');
   expect(mdText).toContain('- 생성 시각: 기준 시각 미확인');
+  expect(mdText).toContain('- 내보낸 기록: 2건');
+  expect(mdText).toContain('서버 기준 오늘 기록');
+  expect(mdText).toContain('기기 날짜 일치 기록');
 
   const [csvDownload] = await Promise.all([
     page.waitForEvent('download'),
-    hub.getByRole('button', { name: 'CSV (.csv) 내보내기' }).click(),
+    csvBtn.click(),
   ]);
   expect(csvDownload.suggestedFilename()).toBe('journal-undated.csv');
+  const csvText = await readFile((await csvDownload.path())!, 'utf8');
+  expect(csvText.startsWith('\uFEFF')).toBe(true);
+  const csvLines = csvText.slice(1).split('\r\n');
+  expect(csvLines).toHaveLength(3);
+  expect(csvText).toContain('서버 기준 오늘 기록');
+  expect(csvText).toContain('기기 날짜 일치 기록');
 });
 
 test('journal hub distinguishes DEMO-only zero unlogged from confirmed KIS balance completion', async ({ page }) => {
@@ -737,5 +766,5 @@ test('journal hub distinguishes DEMO-only zero unlogged from confirmed KIS balan
     page.waitForResponse('**/api/state'),
     page.reload(),
   ]);
-  await expect(card2).toContainText('DEMO · KIS 보유·체결 종목 모두 복기 완료 (미기록 없음)');
+  await expect(card2).toContainText('DEMO 보유·체결 및 KIS 저장 잔고 보유 종목 모두 복기 완료 (미기록 없음)');
 });

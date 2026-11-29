@@ -250,8 +250,9 @@ export function JournalHelpPanel({
               브라우저 로컬 시계가 틀어져 있어도 일관되게 계산되도록 로컬 서버 기준 시각(<code>serverNow</code>)의
               한국 표준시(<code>Asia/Seoul</code>, KST) 달력 일자만 기준으로 계산합니다. 재조회 실패 등으로{' '}
               <code>serverNow</code>가 확인되지 않으면 기기 시계로 폴백하지 않고 <strong>기준 시각 미확인</strong>으로
-              표시하며, 백업 파일명도 날짜 없이 <code>journal-undated.md</code> / <code>journal-undated.csv</code>로
-              생성합니다.
+              표시하며, 기간 필터가 활성화된 동안에는 기간 밖 기록이 섞이지 않도록 목록과 백업을 보류합니다.{' '}
+              <strong>전체 기간</strong>으로 전환한 경우에만 날짜 없이 <code>journal-undated.md</code> /{' '}
+              <code>journal-undated.csv</code> 전체 백업을 내려받을 수 있습니다.
             </p>
           </article>
           <article className="journal-help-card">

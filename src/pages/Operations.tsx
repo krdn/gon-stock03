@@ -1167,41 +1167,43 @@ export function Journal() {
     }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ko') || a.code.localeCompare(b.code));
   const effectiveTargetCode = targetCode === 'all' || recordCountsByCode.has(targetCode) ? targetCode : 'all';
-  const effectivePeriodFilter: JournalPeriodFilter = todayIdx !== null ? periodFilter : 'all';
+  const periodClockMissing = periodFilter !== 'all' && validServerNow === null;
 
   const term = query.trim().toLowerCase();
-  const hasActiveFilter = Boolean(term || effectiveTargetCode !== 'all' || reviewTag !== 'all' || effectivePeriodFilter !== 'all');
+  const hasActiveFilter = Boolean(term || effectiveTargetCode !== 'all' || reviewTag !== 'all' || periodFilter !== 'all');
   const hasAnyControlActive = hasActiveFilter || sortBy !== 'newest';
 
-  const filteredWithIndex = records
-    .map((entry, index) => ({
-      entry,
-      index,
-      timeMs: Date.parse(entry.date),
-      tags: detectJournalTags(entry.text),
-    }))
-    .filter(({ entry, timeMs, tags }) => {
-      if (
-        term
-        && ![entry.text, entry.code, names.get(entry.code) ?? ''].some(value => value.toLowerCase().includes(term))
-      ) {
-        return false;
-      }
-      if (effectiveTargetCode !== 'all' && entry.code !== effectiveTargetCode) {
-        return false;
-      }
-      if (reviewTag !== 'all' && !tags.includes(reviewTag)) {
-        return false;
-      }
-      if (effectivePeriodFilter !== 'all' && todayIdx !== null) {
-        if (Number.isNaN(timeMs)) return false;
-        const diffDays = todayIdx - journalKstDayIndex(timeMs);
-        if (effectivePeriodFilter === 'today' && diffDays !== 0) return false;
-        if (effectivePeriodFilter === '7d' && (diffDays < 0 || diffDays >= 7)) return false;
-        if (effectivePeriodFilter === '30d' && (diffDays < 0 || diffDays >= 30)) return false;
-      }
-      return true;
-    });
+  const filteredWithIndex = periodClockMissing
+    ? []
+    : records
+      .map((entry, index) => ({
+        entry,
+        index,
+        timeMs: Date.parse(entry.date),
+        tags: detectJournalTags(entry.text),
+      }))
+      .filter(({ entry, timeMs, tags }) => {
+        if (
+          term
+          && ![entry.text, entry.code, names.get(entry.code) ?? ''].some(value => value.toLowerCase().includes(term))
+        ) {
+          return false;
+        }
+        if (effectiveTargetCode !== 'all' && entry.code !== effectiveTargetCode) {
+          return false;
+        }
+        if (reviewTag !== 'all' && !tags.includes(reviewTag)) {
+          return false;
+        }
+        if (periodFilter !== 'all' && todayIdx !== null) {
+          if (Number.isNaN(timeMs)) return false;
+          const diffDays = todayIdx - journalKstDayIndex(timeMs);
+          if (periodFilter === 'today' && diffDays !== 0) return false;
+          if (periodFilter === '7d' && (diffDays < 0 || diffDays >= 7)) return false;
+          if (periodFilter === '30d' && (diffDays < 0 || diffDays >= 30)) return false;
+        }
+        return true;
+      });
 
   const sortedItems = [...filteredWithIndex].sort((a, b) => {
     const aTime = Number.isNaN(a.timeMs) ? 0 : a.timeMs;
@@ -1326,7 +1328,7 @@ export function Journal() {
   }
 
   function exportMarkdown() {
-    if (!server || entries.length === 0) return;
+    if (!server || entries.length === 0 || periodClockMissing) return;
     const dateStamp = validServerNow !== null
       ? new Date(validServerNow + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10)
       : null;
@@ -1356,7 +1358,7 @@ export function Journal() {
   }
 
   function exportCsv() {
-    if (!server || entries.length === 0) return;
+    if (!server || entries.length === 0 || periodClockMissing) return;
     const dateStamp = validServerNow !== null
       ? new Date(validServerNow + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10)
       : null;
@@ -1572,15 +1574,17 @@ export function Journal() {
               </select>
               <select
                 aria-label="기간 필터"
-                disabled={todayIdx === null}
-                title={todayIdx === null ? '서버 기준 시각 확인 후 기간 필터 사용 가능' : undefined}
-                value={todayIdx === null ? 'unavailable' : periodFilter}
+                value={periodFilter}
                 onChange={e => selectPeriodFilter(e.target.value as JournalPeriodFilter)}
               >
-                {todayIdx === null && <option value="unavailable">기준 시각 미확인</option>}
-                {JOURNAL_PERIOD_OPTIONS.map(option => (
-                  <option key={option.id} value={option.id}>{option.label}</option>
-                ))}
+                {JOURNAL_PERIOD_OPTIONS.map(option => {
+                  const needsClock = option.id !== 'all' && todayIdx === null;
+                  return (
+                    <option key={option.id} value={option.id} disabled={needsClock}>
+                      {needsClock ? `${option.label} (기준 시각 미확인)` : option.label}
+                    </option>
+                  );
+                })}
               </select>
               <select
                 aria-label="정렬 기준"
@@ -1691,8 +1695,24 @@ export function Journal() {
       )}
 
       {(current || records.length > 0) && !entries.length && <div className="journal-empty">
-        <h3>{records.length ? (current ? '검색 결과가 없습니다' : '받은 기록에서 검색 결과가 없습니다') : '기록이 쌓이면 원칙이 보입니다'}</h3>
-        <p>{records.length ? '다른 종목명·코드·본문이나 필터 조건으로 확인해 보세요.' : '종목을 고르고 첫 매매 메모를 남겨보세요.'}</p>
+        {periodClockMissing ? (
+          <>
+            <h3>서버 기준 시각을 확인하지 못했습니다</h3>
+            <p>서버 기준 시각을 확인하거나 &apos;전체 기간&apos;으로 전환하세요.</p>
+            <button
+              type="button"
+              className="text-link journal-period-fallback-btn"
+              onClick={() => selectPeriodFilter('all')}
+            >
+              전체 기간으로 전환
+            </button>
+          </>
+        ) : (
+          <>
+            <h3>{records.length ? (current ? '검색 결과가 없습니다' : '받은 기록에서 검색 결과가 없습니다') : '기록이 쌓이면 원칙이 보입니다'}</h3>
+            <p>{records.length ? '다른 종목명·코드·본문이나 필터 조건으로 확인해 보세요.' : '종목을 고르고 첫 매매 메모를 남겨보세요.'}</p>
+          </>
+        )}
       </div>}
     </section>
 
@@ -1891,7 +1911,7 @@ export function Journal() {
             ) : unloggedStocks.length === 0 ? (
               <p className="journal-hub-muted">
                 {kisBalanceKnown
-                  ? 'DEMO · KIS 보유·체결 종목 모두 복기 완료 (미기록 없음)'
+                  ? 'DEMO 보유·체결 및 KIS 저장 잔고 보유 종목 모두 복기 완료 (미기록 없음)'
                   : 'DEMO 보유·체결 기준 미기록 없음 · KIS 저장 잔고 미확인'}
               </p>
             ) : (
@@ -1932,7 +1952,9 @@ export function Journal() {
               <dd>
                 {!server
                   ? '미확인'
-                  : `${entries.length.toLocaleString('ko-KR')}건 (${hasActiveFilter ? '현재 필터 결과' : `${scope} 기록`}) · 서버 POST 0건`}
+                  : periodClockMissing
+                    ? '기간 필터 적용 중 기준 시각 미확인 — 전체 기간 전환 후 백업 가능'
+                    : `${entries.length.toLocaleString('ko-KR')}건 (${hasActiveFilter ? '현재 필터 결과' : `${scope} 기록`}) · 서버 POST 0건`}
               </dd>
             </div>
           </dl>
@@ -1940,7 +1962,7 @@ export function Journal() {
             <button
               type="button"
               className="button secondary small-button"
-              disabled={!server || entries.length === 0}
+              disabled={!server || entries.length === 0 || periodClockMissing}
               onClick={exportMarkdown}
             >
               <Download size={13} aria-hidden="true" />
@@ -1949,7 +1971,7 @@ export function Journal() {
             <button
               type="button"
               className="button secondary small-button"
-              disabled={!server || entries.length === 0}
+              disabled={!server || entries.length === 0 || periodClockMissing}
               onClick={exportCsv}
             >
               <Download size={13} aria-hidden="true" />
