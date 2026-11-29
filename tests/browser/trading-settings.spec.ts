@@ -1,7 +1,15 @@
 import { readFile } from 'node:fs/promises';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { snapshot } from '../snapshot';
 import { listenFixtureServer, resolveOptionalFixturePort } from './e2e-port';
+
+/**
+ * 초기 `/api/state` 스냅샷 로드 및 `<Routes key={instanceId}>` 리마운트 안정화 완료를 대기한다.
+ * `max-width: 1000px` 이하 뷰포트에서는 `.connection-link`가 `display: none`이므로 `toBeAttached()`를 사용한다.
+ */
+async function waitForServerStateHydrated(page: Page) {
+  await expect(page.getByText('로컬 서버 연결', { exact: true })).toBeAttached();
+}
 
 test('mobile once workflow keeps edits across pages and reload, reviews before fixing and sends no trade', async ({
   page,
@@ -504,6 +512,7 @@ test('매매 설정 4탭 WAI-ARIA 도움말의 키보드 로빙·Escape 포커�
 
   for (const route of ['/settings/trading', '/settings/trading/general', '/settings/trading/once/1', '/settings/trading/strategy/1']) {
     await page.goto(route);
+    await waitForServerStateHydrated(page);
     const toggle = page.getByRole('button', { name: '매매 설정 사용방법', exact: true });
     await expect(toggle).toBeVisible();
     await expect(toggle).toHaveAttribute('aria-expanded', 'false');
@@ -669,6 +678,7 @@ test('목차 허브 4카드 HUD(온라인·오프라인 미확인 분리)와 모
   ];
   for (const rc of routeChecks) {
     await page.goto(rc.path);
+    await waitForServerStateHydrated(page);
     await expect(rc.ready()).toBeVisible();
     const anchorAudit = await page.evaluate(() => {
       const links = [...document.querySelectorAll('.ts-quick-nav a[href^="#"]')];
@@ -1229,12 +1239,14 @@ test('매매 설정 전 하위 뷰가 4뷰포트(320·390·768·1440px)에서 �
     await page.setViewportSize(vp);
     for (const route of routes) {
       await page.goto(route.path);
+      await waitForServerStateHydrated(page);
       await expect(route.ready()).toBeVisible();
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(overflow, `${route.path} @ ${vp.width}x${vp.height}`).toBeLessThanOrEqual(0);
     }
     // 도움말 열림 상태에서도 실제 로드 완료 후 오버플로 0px 검증 (M2)
     await page.goto('/settings/trading');
+    await waitForServerStateHydrated(page);
     await expect(page.getByRole('region', { name: '매매 설정 실행 준비 건전성 요약' })).toBeVisible();
     await page.getByRole('button', { name: '매매 설정 사용방법', exact: true }).click();
     await expect(page.getByRole('region', { name: '매매 설정 사용방법 도움말' })).toBeVisible();
