@@ -1,11 +1,9 @@
-import { RealtimeStatus } from '../components/RealtimeStatus';
 import { RiskHelpPanel } from '../components/RiskHelpPanel';
 import { JournalHelpPanel } from '../components/JournalHelpPanel';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import './Settings.css';
 import './Risk.css';
-import './Alerts.css';
 import './Journal.css';
 import { BookOpen, Check, ChevronDown, Copy, Download, Landmark, RefreshCw, Server, Settings2, ShieldCheck, Square, Wallet } from 'lucide-react';
 import { useWorkbench } from '../context';
@@ -2008,112 +2006,7 @@ export function Journal() {
     </section>
   </div>;
 }
-const alertFilters = [
-  { key: 'level', label: '중요도', options: [['info', '안내'], ['warning', '주의'], ['error', '오류']] },
-  { key: 'env', label: '환경', options: [['demo', 'DEMO'], ['kis-paper', 'KIS 모의'], ['shared', '공통 위험'], ['unknown', '미확인']] },
-  { key: 'read', label: '읽음 상태', options: [['unread', '미읽음'], ['read', '읽음']] },
-] as const;
-
-function alertCause(event: WorkspaceEvent) {
-  if (!event.target) return null;
-  const kis = event.environment === 'kis-paper';
-  const prefix = kis ? 'KIS 모의 ' : event.environment === 'demo' ? 'DEMO ' : '';
-  switch (event.target) {
-    case 'strategies': return { to: kis ? '/strategies?environment=kis-paper' : '/strategies', label: prefix + '전략' };
-    case 'orders': return { to: kis ? '/orders?view=kis' : '/orders', label: prefix + '주문·체결' };
-    case 'risk': return { to: kis ? '/risk?env=kis' : '/risk', label: '위험관리' };
-    case 'paper': return { to: '/paper', label: 'KIS 모의 매매' };
-    case 'settings': return { to: '/settings', label: '연결·설정' };
-  }
-}
-
-export function Alerts() {
-  const { state, act, status, server, realtime, available, busy } = useWorkbench();
-  const [params, setParams] = useSearchParams();
-  const [feedback, setFeedback] = useState('');
-  const selection = alertFilters.map(group => group.options.find(([id]) => id === params.get(group.key))?.[0] ?? 'all');
-  const [level, environment, read] = selection;
-  const received = Boolean(server);
-  const initialLoading = !received && status.phase === 'loading';
-  const current = received && available && status.complete;
-  const partial = received && (status.phase === 'partial' || (available && !status.complete));
-  const events = received ? state.events : [];
-  const rows = events.filter(e => (level === 'all' || e.level === level)
-    && (environment === 'all' || (e.environment ?? 'unknown') === environment)
-    && (read === 'all' || e.read === (read === 'read')));
-  const unreadIds = rows.filter(e => !e.read).map(e => e.id);
-  const filtered = level !== 'all' || environment !== 'all' || read !== 'all';
-  const realtimePhase = received && realtime ? { stopped: '미연결', connecting: '연결 중', reconciling: '대조 필요', ready: '대조 완료', disconnected: '수신 중단', error: '오류' }[realtime.phase] : '상태 미확인';
-  const urgent = realtime?.phase === 'error' || realtime?.phase === 'disconnected' || realtime?.phase === 'reconciling'
-    || Boolean(realtime?.required && !realtime.ordersAllowed);
-  const realtimeDetails = useRef<HTMLDetailsElement>(null);
-  useEffect(() => {
-    if (received && urgent && realtimeDetails.current) realtimeDetails.current.open = true;
-  }, [received, urgent]);
-
-  function updateFilter(key?: string, value?: string) {
-    const next = new URLSearchParams(params);
-    if (!key) alertFilters.forEach(group => next.delete(group.key));
-    else if (value && value !== 'all') next.set(key, value);
-    else next.delete(key);
-    setFeedback('');
-    setParams(next, { replace: true });
-  }
-
-  async function markVisibleRead() {
-    setFeedback('');
-    try {
-      await act('events/read', { ids: unreadIds });
-      setFeedback(`선택 당시 미읽음 ${unreadIds.length}건의 저장 요청을 처리했습니다.`);
-    } catch {
-      setFeedback('읽음 저장 결과를 확인하지 못했습니다. 목록의 읽음 상태를 확인한 뒤 다시 시도하세요.');
-    }
-  }
-
-  return <Panel className="alerts-page" title="워크스페이스 이벤트" action={
-    <button className="button secondary" disabled={!current || busy || !unreadIds.length} onClick={() => void markVisibleRead()}>
-      <Check size={16} aria-hidden="true" />{current ? `이 목록 ${unreadIds.length}건 읽음 처리` : '이 목록 읽음 처리'}
-    </button>
-  }>
-    <div className="alerts-filters">{alertFilters.map((group, index) => <div key={group.key}>
-      <label htmlFor={`alerts-${group.key}`}>{group.label}</label>
-      <select id={`alerts-${group.key}`} value={selection[index]} onChange={e => updateFilter(group.key, e.target.value)}>
-        <option value="all">전체</option>{group.options.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-      </select>
-    </div>)}</div>
-    <div className="alerts-scope"><span role="status">{received && <>수신 {events.length}건 중 표시 {rows.length}건 · 이 목록 미읽음 {unreadIds.length}건</>}</span>
-      <small>최근 최대 1,000건 · 읽음만 로컬에 저장 · 외부 발송 없음</small>
-    </div>
-    {feedback && <p className="alerts-feedback" role="status">{feedback}</p>}
-    {!current && <p className={initialLoading ? 'alerts-feedback' : 'alerts-warning'} role="status">{!received
-      ? initialLoading ? '이벤트를 불러오는 중입니다.' : '이벤트 수신 여부 미확인 · 로컬 서버 연결을 다시 확인하세요.'
-      : `${partial ? '이벤트 일부 수신' : '최신 이벤트 미확인'} · 받은 기록만 표시합니다. 추가 이벤트가 누락될 수 있어 읽음 저장을 중단합니다.`}
-      {received && status.lastSuccessAt && <> 마지막 전체 확인 <time dateTime={status.lastSuccessAt}>{new Date(status.lastSuccessAt).toLocaleString('ko-KR')}</time></>}
-    </p>}
-    {received && urgent && <p className="alerts-warning" role="alert">{!current && '마지막 수신 기준 · '}KIS 실시간 {realtimePhase}
-      {realtime?.required && !realtime.ordersAllowed && ' · 실시간 기준 신규 주문 차단'} · <Link to="/paper">KIS 대조 화면</Link>
-    </p>}
-    <details className="alerts-realtime" ref={realtimeDetails}><summary>{received && realtime && !current && '마지막 수신 기준 · '}KIS 실시간 {realtimePhase} 상세</summary><RealtimeStatus /></details>
-    {rows.map(e => {
-      const cause = alertCause(e);
-      return <article className={`event ${e.read ? 'read' : ''}`} key={e.id}>
-        <div>
-          <div className="alerts-meta"><span className={`alert-level ${e.level}`}>{{ info: '안내', warning: '주의', error: '오류' }[e.level]}</span>
-            <span>{e.environment ? { 'kis-paper': 'KIS 모의', shared: '공통 위험', demo: 'DEMO' }[e.environment] : '환경 미확인'}</span>
-            <span>{e.read ? '읽음' : '미읽음'}</span><time dateTime={e.time}>{new Date(e.time).toLocaleString('ko-KR')}</time>
-          </div>
-          <h3>{!e.read && <span className="unread-dot" aria-hidden="true" />}{e.title}</h3>
-          <p>{e.detail}</p>
-          {cause && <Link to={cause.to} className="text-link alerts-cause">{cause.label} 원인 화면</Link>}
-          {e.requestId && <details className="alerts-request"><summary>요청 ID</summary><code>{e.requestId}</code></details>}
-        </div>
-      </article>;
-    })}
-    {!rows.length && (current || events.length > 0) && <Empty title={events.length ? '조건에 맞는 이벤트가 없습니다' : '아직 이벤트가 없습니다'}>
-      {events.length && filtered ? <button className="text-link" onClick={() => updateFilter()}>필터 초기화</button> : '주문·전략·위험관리 동작이 이곳에 기록됩니다.'}
-    </Empty>}
-  </Panel>;
-}
+export { Alerts } from './Alerts';
 export { DataStatus } from './DataInventory';
 const connectionRecovery: Record<ConnectionFailure['kind'], { label: string; action: string }> = {
   missing: { label: '필수 설정 미주입', action: '연결 설정 방법을 열어 Infisical에 모의 계좌 정보를 등록한 뒤 서버를 다시 실행하세요.' },

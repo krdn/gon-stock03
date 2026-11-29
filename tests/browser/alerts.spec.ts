@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
 import { snapshot } from '../snapshot';
 
@@ -165,4 +166,431 @@ test('saving stopped DEMO and KIS strategies records their actual environment an
     await expect(page.getByLabel('전략 환경')).toHaveValue(environment);
   }
   expect(posts).toEqual(['/api/strategies', '/api/strategies']);
+});
+
+test('alerts 4-tab WAI-ARIA help panel supports keyboard circular navigation and focus return with zero POST', async ({ page }) => {
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  const posts: string[] = [];
+  page.on('request', req => { if (req.method() === 'POST') posts.push(req.url()); });
+
+  await page.goto('/alerts');
+  const toggle = page.getByRole('button', { name: '사용방법 도움말', exact: true });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('region', { name: '알림·이벤트 사용방법 도움말' })).toHaveCount(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const helpRegion = page.getByRole('region', { name: '알림·이벤트 사용방법 도움말' });
+  await expect(helpRegion).toBeVisible();
+
+  // 토글 직후 Tab 1회로 도움말 패널 진입
+  await page.keyboard.press('Tab');
+  const closeBtn = helpRegion.getByRole('button', { name: '닫기', exact: true });
+  await expect(closeBtn).toBeFocused();
+
+  // 4탭 WAI-ARIA 순환 탐색 (ArrowRight / ArrowLeft / Home / End)
+  const tablist = helpRegion.getByRole('tablist', { name: '알림·이벤트 도움말 분류' });
+  const tabs = tablist.getByRole('tab');
+  await expect(tabs).toHaveCount(4);
+  await tabs.first().focus();
+  await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('운영 경보 HUD에서 긴급 상황부터 점검');
+
+  await page.keyboard.press('ArrowRight');
+  await expect(tabs.nth(1)).toBeFocused();
+  await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('KIS 감사 투영 (paper:*)');
+
+  await page.keyboard.press('End');
+  await expect(tabs.nth(3)).toBeFocused();
+  await expect(tabs.nth(3)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('alerts-undated.json');
+
+  await page.keyboard.press('ArrowRight');
+  await expect(tabs.nth(0)).toBeFocused();
+  await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+
+  await page.keyboard.press('ArrowLeft');
+  await expect(tabs.nth(3)).toBeFocused();
+
+  await page.keyboard.press('Home');
+  await expect(tabs.nth(0)).toBeFocused();
+
+  // 닫기 시 토글 버튼으로 포커스 복귀
+  await closeBtn.click();
+  await expect(helpRegion).toHaveCount(0);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused();
+  expect(posts).toEqual([]);
+});
+
+test('alerts 4-card HUD enforces status honesty across unreceived, partial, missing paperRisk, and normal states', async ({ page }) => {
+  await page.clock.install();
+  const state = snapshot();
+  state.events = [
+    { id: 'paper:err1', time: '2026-11-20T01:00:00Z', title: 'KIS 주문 대조 실패', detail: '응답 오류', level: 'error', read: false, environment: 'kis-paper', target: 'paper' },
+    { id: 'warn1', time: '2026-11-20T00:50:00Z', title: '신규 주문 긴급정지', detail: '긴급정지 켜짐', level: 'warning', read: false, environment: 'shared', target: 'risk' },
+    { id: 'info1', time: '2026-11-20T00:40:00Z', title: 'DEMO 체결 완료', detail: '정상 체결', level: 'info', read: false, environment: 'demo', target: 'orders' },
+    { id: 'err-read', time: '2026-11-20T00:30:00Z', title: '이전 오류', detail: '확인 완료', level: 'error', read: true, environment: 'kis-paper', target: 'settings' },
+  ];
+
+  let mode: 'unreceived' | 'partial' | 'no-paper-risk' | 'normal' = 'unreceived';
+  const baseObserved = Date.parse(state.status.observedAt!);
+  let stepOffset = 0;
+  await page.route('**/api/state', route => {
+    if (mode === 'unreceived') return route.fulfill({ status: 503, body: '' });
+    const nowIso = new Date(baseObserved + stepOffset).toISOString();
+    if (mode === 'partial') {
+      return route.fulfill({
+        json: {
+          ...state,
+          status: { ...state.status, phase: 'partial', complete: false, observedAt: nowIso, lastSuccessAt: nowIso },
+          paperRisk: undefined,
+        },
+      });
+    }
+    if (mode === 'no-paper-risk') {
+      return route.fulfill({
+        json: {
+          ...state,
+          status: { ...state.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+          risk: { ...state.risk, halted: false },
+          paperRisk: undefined,
+          realtime: undefined,
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        ...state,
+        status: { ...state.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+        risk: { ...state.risk, halted: true },
+        paperRisk: { day: '20261120', baselineEquity: 10000000, unresolvedCount: 2, orders: null },
+        realtime: {
+          phase: 'ready', required: true, ordersAllowed: true, message: 'REST 대조 완료',
+          code: '005930', lastQuoteAt: nowIso, lastNoticeAt: null,
+          reconciledAt: nowIso, price: 70000, fresh: true,
+        },
+      },
+    });
+  });
+
+  const posts: string[] = [];
+  page.on('request', req => { if (req.method() === 'POST') posts.push(req.url()); });
+
+  await page.goto('/alerts');
+  const hud = page.getByRole('region', { name: '운영 경보 관제 요약' });
+  const cards = hud.locator('.alerts-hud-card');
+  await expect(cards).toHaveCount(4);
+
+  // !received: 모든 HUD 카드 '미확인', 0건/여유/정상 단정 금지
+  for (let i = 0; i < 4; i++) {
+    await expect(cards.nth(i)).toContainText('미확인');
+    await expect(cards.nth(i)).not.toContainText('0건');
+    await expect(cards.nth(i)).not.toContainText('여유');
+    await expect(cards.nth(i)).not.toContainText('정상');
+  }
+
+  // received && !current (partial): 수신 기준 / 마지막 수신 기준 표기
+  mode = 'partial';
+  await page.getByRole('button', { name: '다시 확인', exact: true }).click();
+  await expect(cards.nth(0)).toContainText('2건');
+  await expect(cards.nth(0)).toContainText('수신 기준');
+  await expect(cards.nth(1)).toContainText('수신 4 / 1,000건 (0%)');
+  await expect(cards.nth(1)).toContainText('마지막 수신 기준');
+  await expect(cards.nth(2)).toContainText('긴급정지 미확인');
+  await expect(cards.nth(2)).toContainText('불명·전송중 미확인');
+
+  // available && paperRisk/realtime undefined: 미확인 정직 표기
+  mode = 'no-paper-risk';
+  stepOffset += 3500;
+  const polled1 = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await polled1;
+  await expect(cards.nth(2)).toContainText('긴급정지 꺼짐 (정상)');
+  await expect(cards.nth(2)).toContainText('불명·전송중 미확인');
+  await expect(cards.nth(3)).toContainText('실시간 상태 미확인');
+  await expect(cards.nth(3)).toContainText('허용 여부 미확인');
+
+  // 정상 상태 + HUD 카드 1 원클릭 미읽음 주의·오류 필터
+  mode = 'normal';
+  stepOffset += 3500;
+  const polled2 = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await polled2;
+  await expect(cards.nth(0)).toContainText('오류 1 · 주의 1');
+  await expect(cards.nth(2)).toContainText('긴급정지 켜짐 (신규 주문 차단)');
+  await expect(cards.nth(2)).toContainText('불명·전송중 2건');
+  await expect(cards.nth(3)).toContainText('대조 완료');
+  await expect(cards.nth(3)).toContainText('실시간 주문 허용');
+
+  await cards.nth(0).getByRole('button', { name: /미읽음 주의·오류/ }).click();
+  await expect(page.locator('.event')).toHaveCount(2);
+  await expect(page.locator('.event').nth(0)).toContainText('KIS 주문 대조 실패');
+  await expect(page.locator('.event').nth(1)).toContainText('신규 주문 긴급정지');
+  expect(posts).toEqual([]);
+});
+
+test('alerts multidimensional triage uses serverNow KST clock, private history search, and severity sort with zero POST', async ({ page }) => {
+  // 브라우저 시계는 2026-12-25, 서버 기준 시각(serverNow)은 2026-11-20 05:00Z (14:00 KST)
+  const serverEpoch = Date.parse('2026-11-20T05:00:00Z');
+  await page.clock.install({ time: new Date('2026-12-25T05:00:00Z') });
+
+  const state = snapshot();
+  state.startedAt = new Date(serverEpoch - 60_000).toISOString();
+  state.status.observedAt = state.status.lastSuccessAt = new Date(serverEpoch).toISOString();
+  state.events = [
+    { id: 'today-info', time: '2026-11-20T04:30:00Z', title: '오늘 일반 안내', detail: '삼성전자 신호 확인', level: 'info', read: false, environment: 'demo', target: 'orders' },
+    { id: 'today-error', time: '2026-11-20T02:00:00Z', title: '오늘 연결 오류', detail: 'KIS 토큰 확인 필요', level: 'error', read: false, environment: 'kis-paper', target: 'settings' },
+    { id: 'within-7d-warn', time: '2026-11-17T03:00:00Z', title: '3일 전 주의', detail: '주문 한도 차단', level: 'warning', read: false, environment: 'shared', target: 'risk' },
+    { id: 'old-device-today', time: '2026-12-25T01:00:00Z', title: '기기 날짜 일치 미래항목', detail: '브라우저 시계 테스트', level: 'info', read: true, environment: 'demo', target: 'paper' },
+  ];
+
+  let failPoll = false;
+  await page.route('**/api/state', route => (
+    failPoll ? route.fulfill({ status: 503, body: '' }) : route.fulfill({ json: state })
+  ));
+  const posts: string[] = [];
+  page.on('request', req => { if (req.method() === 'POST') posts.push(req.url()); });
+
+  await page.goto('/alerts');
+  await expect(page.locator('.event')).toHaveCount(4);
+
+  // 원인 영역 URL target 동기화
+  const targetSelect = page.getByLabel('원인 영역', { exact: true });
+  await targetSelect.selectOption('settings');
+  await expect(page).toHaveURL(/target=settings/);
+  await expect(page.locator('.event')).toHaveCount(1);
+  await targetSelect.selectOption('all');
+  await expect(page).not.toHaveURL(/target=/);
+
+  // 심각도 우선 정렬 (error -> warning -> info)
+  await page.getByLabel('정렬 기준', { exact: true }).selectOption('severity');
+  await expect(page.locator('.event').nth(0)).toContainText('오늘 연결 오류');
+  await expect(page.locator('.event').nth(1)).toContainText('3일 전 주의');
+
+  // 프라이빗 검색 (history.state 저장, URL 미노출)
+  const searchInput = page.getByLabel('이벤트 검색', { exact: true });
+  await searchInput.fill('토큰');
+  await expect(page.locator('.event')).toHaveCount(1);
+  await expect(page).not.toHaveURL(/토큰|search|query/);
+  expect(await page.evaluate(() => history.state?.alertsSearch)).toBe('토큰');
+  await page.getByRole('button', { name: '검색 지우기', exact: true }).click();
+  await expect(searchInput).toHaveValue('');
+  await expect(searchInput).toBeFocused();
+
+  // serverNow 기준 '오늘(KST)' 기간 필터 (2026-11-20 KST 2건만 포함, 기기 날짜 12-25 제외)
+  const periodSelect = page.getByLabel('기간 필터', { exact: true });
+  await periodSelect.selectOption('today');
+  await expect(page.locator('.event')).toHaveCount(2);
+  await expect(page.locator('.event')).not.toContainText(['기기 날짜 일치 미래항목']);
+
+  // 재조회 실패(503) -> serverNow 무효화 -> 기간 옵션만 disabled + 목록 보류 + 전환 안내 + 백업 비활성화
+  failPoll = true;
+  const failedPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await failedPoll;
+
+  await expect(periodSelect).toBeEnabled();
+  await expect(periodSelect.locator('option[value="today"]')).toBeDisabled();
+  await expect(periodSelect.locator('option[value="24h"]')).toBeDisabled();
+  await expect(periodSelect.locator('option[value="7d"]')).toBeDisabled();
+  await expect(periodSelect.locator('option[value="all"]')).toBeEnabled();
+  await expect(page.locator('.event')).toHaveCount(0);
+  await expect(page.getByText(/서버 기준 시각을 확인하거나 '전체 기간'으로 전환하세요/)).toBeVisible();
+  const hub = page.getByRole('region', { name: '알림·이벤트 진단 및 감사 허브' });
+  await expect(hub.getByRole('button', { name: 'JSON 내보내기' })).toBeDisabled();
+  await expect(hub.getByRole('button', { name: 'CSV 내보내기' })).toBeDisabled();
+
+  // '전체 기간으로 전환' 클릭 -> 전체 4건 복원
+  await page.getByRole('button', { name: '전체 기간으로 전환', exact: true }).click();
+  await expect(periodSelect).toHaveValue('all');
+  await expect(page.locator('.event')).toHaveCount(4);
+
+  // 조건 지우기 통합 초기화
+  await page.getByRole('button', { name: '조건 지우기', exact: true }).click();
+  await expect(page.getByLabel('정렬 기준', { exact: true })).toHaveValue('newest');
+  expect(posts).toEqual([]);
+});
+
+test('alerts info grouping preserves error/warning/requestId and pagination marks all filtered unread items', async ({ page }) => {
+  const state = snapshot();
+  const baseMs = Date.parse('2026-11-20T05:00:00Z');
+  const generated: typeof state.events = [
+    // 연속 동일 info 무요청ID 3건 -> 묶음 대상
+    { id: 'grp-1', time: new Date(baseMs - 1_000).toISOString(), title: '전략 평가 완료', detail: '신호 없음 #1', level: 'info', read: false, environment: 'demo', target: 'strategies' },
+    { id: 'grp-2', time: new Date(baseMs - 2_000).toISOString(), title: '전략 평가 완료', detail: '신호 없음 #2', level: 'info', read: false, environment: 'demo', target: 'strategies' },
+    { id: 'grp-3', time: new Date(baseMs - 3_000).toISOString(), title: '전략 평가 완료', detail: '신호 없음 #3', level: 'info', read: false, environment: 'demo', target: 'strategies' },
+    // 동일 title이어도 requestId가 있으면 절대 묶지 않음
+    { id: 'req-1', time: new Date(baseMs - 4_000).toISOString(), title: '전략 평가 완료', detail: '요청 ID 보유', level: 'info', read: false, environment: 'demo', target: 'strategies', requestId: '11111111-2222-4333-8444-555555555555' },
+    // 동일 warning 2건 -> 절대 묶지 않음
+    { id: 'warn-a', time: new Date(baseMs - 5_000).toISOString(), title: '주문 한도 주의', detail: '주의 A', level: 'warning', read: false, environment: 'shared', target: 'risk' },
+    { id: 'warn-b', time: new Date(baseMs - 6_000).toISOString(), title: '주문 한도 주의', detail: '주의 B', level: 'warning', read: false, environment: 'shared', target: 'risk' },
+  ];
+  // 총 30건이 되도록 24건 추가
+  for (let i = 0; i < 24; i++) {
+    generated.push({
+      id: `item-${i + 1}`,
+      time: new Date(baseMs - (10 + i) * 1_000).toISOString(),
+      title: `일반 이벤트 ${i + 1}`,
+      detail: `상세 ${i + 1}`,
+      level: 'info',
+      read: false,
+      environment: 'demo',
+      target: 'orders',
+    });
+  }
+  state.events = generated;
+
+  let readPayload: { ids: string[] } | null = null;
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/events/read', route => {
+    readPayload = route.request().postDataJSON();
+    for (const ev of state.events) {
+      if (readPayload?.ids.includes(ev.id)) ev.read = true;
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/alerts');
+  const groupToggle = page.getByRole('button', { name: '반복 안내 묶어보기', exact: true });
+  await expect(groupToggle).toHaveAttribute('aria-pressed', 'false');
+
+  // 기본 OFF: 30건 중 1페이지 25건 노출
+  const pagination = page.getByRole('navigation', { name: '이벤트 페이지 이동' });
+  await expect(pagination).toContainText('1–25 / 총 30건');
+  await expect(page.locator('.event')).toHaveCount(25);
+  await pagination.getByRole('button', { name: '다음 페이지', exact: true }).click();
+  await expect(pagination).toContainText('26–30 / 총 30건');
+  await expect(page.locator('.event')).toHaveCount(5);
+  await pagination.getByRole('button', { name: '이전 페이지', exact: true }).click();
+  await expect(pagination).toContainText('1–25 / 총 30건');
+
+  // 묶어보기 ON: 3건 info 묶음 1개(.event-group), warning/requestId는 개별 .event 유지
+  await groupToggle.click();
+  await expect(groupToggle).toHaveAttribute('aria-pressed', 'true');
+  const groupCard = page.locator('article.event-group');
+  await expect(groupCard).toHaveCount(1);
+  await expect(groupCard).toContainText('반복 안내 3건 묶음');
+  await expect(page.locator('article.event').filter({ hasText: '요청 ID 보유' })).toHaveCount(1);
+  await expect(page.locator('article.event').filter({ hasText: '주문 한도 주의' })).toHaveCount(2);
+
+  // 펼치기 / 접기 동작
+  await groupCard.getByRole('button', { name: '3건 펼치기', exact: true }).click();
+  await expect(groupCard.locator('article.event')).toHaveCount(3);
+  await groupCard.getByRole('button', { name: '묶음 접기', exact: true }).click();
+  await expect(groupCard.locator('article.event')).toHaveCount(0);
+
+  // 헤더 일괄 읽음은 현재 1페이지가 아닌 필터 일치 전체 30건 미읽음 ID를 전송
+  await page.getByRole('button', { name: '이 목록 30건 읽음 처리', exact: true }).click();
+  expect(readPayload).not.toBeNull();
+  expect(readPayload!.ids).toHaveLength(30);
+});
+
+test('alerts single read, requestId tracing, safe JSON/CSV local export, and responsive 0px overflow', async ({ page }) => {
+  const serverEpoch = Date.parse('2026-11-20T05:00:00Z');
+  await page.clock.install({ time: new Date(serverEpoch) });
+  const state = snapshot();
+  state.startedAt = new Date(serverEpoch - 60_000).toISOString();
+  state.status.observedAt = state.status.lastSuccessAt = new Date(serverEpoch).toISOString();
+  const sharedReqId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  state.events = [
+    { id: 'paper:101', time: '2026-11-20T04:55:00Z', title: 'KIS 주문 응답', detail: '\n=SUM(A1:A2)', level: 'info', read: false, environment: 'kis-paper', target: 'paper', requestId: sharedReqId },
+    { id: 'paper:102', time: '2026-11-20T04:56:00Z', title: '\n일반문자 제목', detail: '\t+1+1 수식 테스트', level: 'warning', read: false, environment: 'kis-paper', target: 'paper', requestId: sharedReqId },
+    { id: 'other-1', time: '2026-11-20T04:50:00Z', title: '다른 이벤트', detail: '무관한 항목', level: 'info', read: false, environment: 'demo', target: 'orders' },
+  ];
+
+  let failSingleRead = true;
+  let failStatePoll = false;
+  const readCalls: { ids: string[] }[] = [];
+  await page.route('**/api/state', route => (
+    failStatePoll ? route.fulfill({ status: 503, body: '' }) : route.fulfill({ json: state })
+  ));
+  await page.route('**/api/events/read', route => {
+    const body = route.request().postDataJSON();
+    readCalls.push(body);
+    if (failSingleRead) {
+      return route.fulfill({ status: 500, json: { error: '저장소 오류' } });
+    }
+    for (const ev of state.events) {
+      if (body.ids.includes(ev.id)) ev.read = true;
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/alerts');
+
+  // KIS 감사 투영 배지 확인
+  const firstCard = page.locator('article.event').first();
+  await expect(firstCard).toContainText('KIS 감사 투영');
+
+  // 개별 1건 읽음 확인: 실패 시 미읽음 보존 -> 재시도 성공 시 해당 1건만 읽음
+  await firstCard.getByRole('button', { name: '읽음 확인', exact: true }).click();
+  await expect(page.locator('.alerts-feedback')).toContainText('읽음 저장 결과를 확인하지 못했습니다');
+  await expect(firstCard.locator('.unread-dot')).toHaveCount(1);
+
+  failSingleRead = false;
+  await firstCard.getByRole('button', { name: '읽음 확인', exact: true }).click();
+  expect(readCalls).toEqual([{ ids: ['paper:102'] }, { ids: ['paper:102'] }]);
+  await expect(firstCard.locator('.unread-dot')).toHaveCount(0);
+
+  // 동일 요청 ID 추적: 다른 차단 필터(환경=DEMO)가 걸려 있어도 해제하고 동일 requestId 2건만 표시
+  await page.getByLabel('환경', { exact: true }).selectOption('kis-paper');
+  const reqSummary = firstCard.getByText('요청 ID', { exact: true });
+  await reqSummary.click();
+  await firstCard.getByRole('button', { name: '동일 요청 ID 추적', exact: true }).click();
+  await expect(page.locator('article.event')).toHaveCount(2);
+  await expect(page.getByLabel('이벤트 검색', { exact: true })).toHaveValue(sharedReqId);
+
+  // JSON/CSV 로컬 백업 다운로드 + CSV 수식 인젝션 방어 (POST 추가 없음)
+  const readCountBeforeExport = readCalls.length;
+  const hub = page.getByRole('region', { name: '알림·이벤트 진단 및 감사 허브' });
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: 'JSON 내보내기' }).click(),
+  ]);
+  expect(jsonDownload.suggestedFilename()).toBe('gon-stock-alerts-2026-11-20.json');
+  const jsonBody = JSON.parse(await readFile((await jsonDownload.path())!, 'utf8'));
+  expect(jsonBody.exportedCount).toBe(2);
+  expect(jsonBody.events).toHaveLength(2);
+
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: 'CSV 내보내기' }).click(),
+  ]);
+  expect(csvDownload.suggestedFilename()).toBe('gon-stock-alerts-2026-11-20.csv');
+  const csvText = await readFile((await csvDownload.path())!, 'utf8');
+  expect(csvText.startsWith('\uFEFF')).toBe(true);
+  expect(csvText).toContain('"\'\n=SUM(A1:A2)"');
+  expect(csvText).toContain('"\'\n일반문자 제목"');
+  expect(csvText).toContain('"\'\t+1+1 수식 테스트"');
+  expect(readCalls).toHaveLength(readCountBeforeExport);
+
+  // serverNow 무효화 시 전체 기간 백업 파일명 alerts-undated.{json,csv}
+  failStatePoll = true;
+  const failed = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await failed;
+  const [undatedJson] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: 'JSON 내보내기' }).click(),
+  ]);
+  expect(undatedJson.suggestedFilename()).toBe('alerts-undated.json');
+  const [undatedCsv] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: 'CSV 내보내기' }).click(),
+  ]);
+  expect(undatedCsv.suggestedFilename()).toBe('alerts-undated.csv');
+
+  // 반응형 1440x900 / 390x844 / 320x740 가로 넘침 0px 검증
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+    { width: 320, height: 740 },
+  ]) {
+    await page.setViewportSize(viewport);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    expect(overflow, `${viewport.width}x${viewport.height}`).toBeLessThanOrEqual(0);
+  }
 });
