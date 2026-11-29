@@ -1,7 +1,7 @@
-import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
 import { snapshot } from '../snapshot';
+import { listenFixtureServer, resolveOptionalFixturePort } from './e2e-port';
 
 test('mobile once workflow keeps edits across pages and reload, reviews before fixing and sends no trade', async ({
   page,
@@ -105,10 +105,9 @@ test('실제 매매설정 화면이 하한가 2주와 지연 전략을 각각 �
     brokerCalls++;
     throw Error('unexpected broker call');
   });
-  const port = Number(process.env.TRADING_SETTINGS_FIXTURE_PORT ?? 4387),
-    server = makeServer(store, client, [port]);
-  server.listen(port, '127.0.0.1');
-  await once(server, 'listening');
+  const requestedPort = resolveOptionalFixturePort('TRADING_SETTINGS_FIXTURE_PORT'),
+    server = makeServer(store, client, [requestedPort]);
+  const port = await listenFixtureServer(server, requestedPort);
   try {
     const base = 'http://127.0.0.1:' + port + '/settings/trading';
     await page.setViewportSize({ width: 390, height: 844 });
@@ -448,10 +447,9 @@ test('실제 매매설정 화면이 확정 일봉 다중 전략(MACD+샹들리�
     brokerCalls++;
     throw Error('unexpected broker call');
   });
-  const port = Number(process.env.TRADING_SETTINGS_CONFIRMED_DAILY_PORT ?? 4388);
-  const server = makeServer(store, client, [port]);
-  server.listen(port, '127.0.0.1');
-  await once(server, 'listening');
+  const requestedPort = resolveOptionalFixturePort('TRADING_SETTINGS_CONFIRMED_DAILY_PORT');
+  const server = makeServer(store, client, [requestedPort]);
+  const port = await listenFixtureServer(server, requestedPort);
   try {
     const notice =
       '고정 시점의 검증 완료 일봉을 전용 원장에 복사하여 세션 직전 개장일 봉과 일치할 때 당일 1회 집행하며, 고정 이후 추가 수집한 일봉은 기존 전용 원장에 자동 반영되지 않습니다.';

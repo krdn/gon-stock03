@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { screens } from '../../src/specs';
 import { readFile } from 'node:fs/promises';
 import { snapshot } from '../snapshot';
+import { E2E_PORT, listenFixtureServer, rewriteUrlPort } from './e2e-port';
 
 test('stored risk limits hydrate after reload without overwriting user edits on polling', async ({ page, request }) => {
   const before = (await (await request.get('/api/state')).json()).risk;
@@ -329,10 +330,10 @@ test('stored daily backtest is separate from DEMO and replays a persisted experi
   const { KisClient } = await import('../../server/kis.ts');
   const { dailyFixture } = await import('../backtest-fixture.ts');
   const store = new Store(':memory:'), f = dailyFixture(); store.saveDaily(f.run, f.bars);
-  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [4314, 4332]);
-  await new Promise<void>(resolve => server.listen(4332, '127.0.0.1', resolve));
+  const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
+  const actualPort = await listenFixtureServer(server);
   await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: route.request().url().replace(':4314', ':4332') }); await route.fulfill({ response });
+    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) }); await route.fulfill({ response });
   });
   try {
     await page.goto('/backtest');
