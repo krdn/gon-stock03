@@ -362,3 +362,440 @@ test('원장 로딩 중에는 기다리며 복구 후보 조회 실패 시 불�
   await expect(page.getByRole('button', { name: '선택 주문 연결' })).toHaveCount(0);
   await expect(page.getByLabel('지정가 (원)')).toHaveValue('71000');
 });
+
+test('4탭 WAI-ARIA 도움말은 기본 접힘·키보드 이동·Escape 포커스 복귀·추가 API 0건을 보장한다', async ({ page }) => {
+  await setup(page);
+  let apiCalls = 0;
+  let writeCalls = 0;
+  page.on('request', req => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname.startsWith('/api/')) apiCalls++;
+    if (req.method() === 'POST') writeCalls++;
+  });
+
+  await page.goto('/paper');
+  await expect(page.getByText('앱의 KIS 주문 기록 없음', { exact: true })).toBeVisible();
+
+  const toggle = page.getByRole('button', { name: 'KIS 모의 매매 사용방법', exact: true });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('region', { name: 'KIS 모의 매매 사용방법 도움말' })).toHaveCount(0);
+
+  const callsBeforeHelp = apiCalls;
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const helpRegion = page.getByRole('region', { name: 'KIS 모의 매매 사용방법 도움말' });
+  await expect(helpRegion).toBeVisible();
+
+  const tabs = helpRegion.getByRole('tab');
+  await expect(tabs).toHaveCount(4);
+  await tabs.nth(0).focus();
+  await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+
+  await page.keyboard.press('ArrowRight');
+  await expect(tabs.nth(1)).toBeFocused();
+  await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('kis-paper-pending');
+
+  await page.keyboard.press('End');
+  await expect(tabs.nth(3)).toBeFocused();
+  await expect(tabs.nth(3)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('buyingPower');
+
+  await page.keyboard.press('ArrowLeft');
+  await expect(tabs.nth(2)).toBeFocused();
+  await expect(tabs.nth(2)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('cancelProbe');
+
+  await page.keyboard.press('Home');
+  await expect(tabs.nth(0)).toBeFocused();
+  await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+
+  await page.keyboard.press('Escape');
+  await expect(helpRegion).toHaveCount(0);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused();
+
+  expect(apiCalls).toBe(callsBeforeHelp);
+  expect(writeCalls).toBe(0);
+});
+
+test('4카드 HUD(온라인·오프라인)·빠른 이동 바 데드 #id 0건·종목 칩·일봉 추세·스텝퍼·비차단 Pre-Flight를 검증한다', async ({ page }) => {
+  await setup(page);
+  const state = snapshot();
+  state.watchlist = ['005930', '000660'];
+  state.connection = {
+    ...state.connection,
+    configured: true,
+    connected: true,
+    balance: {
+      cash: 250_000,
+      totalEquity: 1_800_000,
+      positions: [{ code: '005930', name: '삼성전자', qty: 20, sellable: 10, average: 70_000, price: 75_000 }],
+    },
+    status: {
+      ...state.connection.status,
+      phase: 'ready',
+      complete: true,
+      observedAt: state.status.observedAt,
+      lastSuccessAt: state.status.lastSuccessAt,
+    },
+  };
+  state.paperRisk = { day: '20261129', baselineEquity: 2_100_000, unresolvedCount: 0, orders: null };
+  state.risk = { maxOrder: 100_000, maxPosition: 1_500_000, dailyLoss: 200_000, halted: false };
+
+  const bars = Array.from({ length: 65 }, (_, i) => ({
+    date: `2026${String(Math.floor(i / 28) + 9).padStart(2, '0')}${String((i % 28) + 1).padStart(2, '0')}`,
+    close: 70_000 + i * 100,
+  }));
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/market', route => {
+    const reqCode = route.request().postDataJSON().code;
+    return route.fulfill({
+      json: {
+        quote: {
+          code: reqCode,
+          price: 75_000,
+          change: 1.25,
+          upper: 90_000,
+          lower: 50_000,
+          tickSize: 100,
+          stopped: false,
+          liquidation: true,
+          volume: 987_654,
+          sector: '전기전자',
+          receivedAt: state.status.observedAt!,
+        },
+        bars,
+      },
+    });
+  });
+
+  await page.goto('/paper');
+  await expect(page.getByText('앱의 KIS 주문 기록 없음', { exact: true })).toBeVisible();
+
+  // 빠른 이동 바 데드 #id 0건 양성 단언 + 포커스 이동 확인
+  const quickAudit = await page.evaluate(() => {
+    const links = [...document.querySelectorAll('.paper-quick-nav a')];
+    const ids = links.map(a => a.getAttribute('href')?.replace(/^#/, '') ?? '');
+    const dead = ids.filter(id => !id || !document.getElementById(id));
+    return { total: links.length, ids, dead };
+  });
+  expect(quickAudit.total).toBeGreaterThan(0);
+  expect(quickAudit.dead).toEqual([]);
+
+  await page.locator('.paper-quick-nav a[href="#paper-ledger"]').click();
+  await expect(page.locator('#paper-ledger')).toBeFocused();
+  await page.locator('.paper-quick-nav a[href="#paper-backup"]').click();
+  await expect(page.locator('#paper-backup')).toBeFocused();
+
+  // 종목 빠른 선택 칩 (단독 '삼성전자' 노드 없음 + 코드 전환)
+  const chipGroup = page.getByRole('group', { name: '보유·관심 종목 빠른 선택' });
+  await expect(chipGroup.getByRole('button', { name: '삼성전자 · 005930' })).toBeVisible();
+  await chipGroup.getByRole('button', { name: 'SK하이닉스 · 000660' }).click();
+  await expect(page.getByLabel('KIS 종목코드')).toHaveValue('000660');
+  await chipGroup.getByRole('button', { name: '삼성전자 · 005930' }).click();
+  await expect(page.getByLabel('KIS 종목코드')).toHaveValue('005930');
+
+  // 시세·일봉 조회 + 호가/가격제한폭 + 20/60/100일봉 추세
+  await page.getByRole('button', { name: '시세·일봉 조회' }).click();
+  await expect(page.getByLabel('호가 및 가격제한폭 요약')).toContainText('90,000원');
+  await expect(page.getByLabel('호가 및 가격제한폭 요약')).toContainText('정리매매 주의');
+  await page.locator('.paper-bars summary').click();
+  await expect(page.getByLabel('수정 일봉 구간 추세 요약')).toContainText('SMA 20');
+  await expect(page.getByLabel('수정 일봉 구간 추세 요약')).toContainText('SMA 60');
+  await page.getByRole('group', { name: '일봉 구간 선택' }).getByRole('button', { name: '20일' }).click();
+  await expect(page.locator('.paper-bars')).toContainText('표시 20거래일');
+
+  // 호가/수량 스텝퍼 + 비차단 Pre-Flight (role="note", 제출 버튼 활성 유지)
+  const priceSteppers = page.getByRole('group', { name: '호가 빠른 조정' });
+  await priceSteppers.getByRole('button', { name: '+1호가' }).click();
+  await expect(page.getByLabel('지정가 (원)')).toHaveValue('75100');
+  await priceSteppers.getByRole('button', { name: '현재가' }).click();
+  await expect(page.getByLabel('지정가 (원)')).toHaveValue('75000');
+
+  const qtySteppers = page.getByRole('group', { name: '수량 빠른 조정' });
+  await qtySteppers.getByRole('button', { name: '+1주' }).click();
+  await expect(page.getByLabel('수량 (주)', { exact: true })).toHaveValue('2');
+  await qtySteppers.getByRole('button', { name: /최대/ }).click();
+  await expect(page.getByLabel('수량 (주)', { exact: true })).toHaveValue('5');
+
+  // 호가단위 불일치 + 가격제한폭 초과 입력해도 Pre-Flight는 비차단 role="note"이며 주문 확인 버튼 활성 유지
+  await page.getByLabel('지정가 (원)').fill('95050');
+  const preflight = page.getByRole('note', { name: '클라이언트 추정 주문 사전 점검' });
+  await expect(preflight).toContainText('클라이언트 추정');
+  await expect(preflight).toContainText('가격제한폭');
+  await expect(preflight).toContainText('배수가 아닙니다');
+  await expect(preflight).toContainText('1회 주문 한도');
+  await expect(page.getByRole('button', { name: 'KIS 모의 주문 확인', exact: true })).toBeEnabled();
+
+  // 오프라인 초기 상태에서는 HUD 카드가 0건/허용 대신 미확인으로 표시
+  await page.route('**/api/state', route => route.fulfill({ status: 503, body: 'offline' }));
+  await page.reload();
+  const hud = page.getByRole('region', { name: 'KIS 모의 실행 건전성 요약' });
+  await expect(hud.getByLabel('주문 실행 게이트 카드')).toContainText('미확인');
+  await expect(hud.getByLabel('KIS 모의 계좌 요약 카드')).toContainText('미확인');
+});
+
+test('원장·브로커 필터/매칭 배지와 불명 주문 보기 필터 자동 초기화 포커스 복원을 검증한다', async ({ page }) => {
+  await setup(page);
+  const unknownOrder = { ...order, requestId: '11111111-1111-4111-8111-111111111111', status: 'unknown', brokerId: undefined };
+  const matchedOrder = { ...order, requestId: '22222222-2222-4222-8222-222222222222', status: 'filled', brokerId: '00001234', organization: '00999', filled: 2, remaining: 0, message: '체결 완료' };
+
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [unknownOrder, matchedOrder] } }));
+  await page.route('**/api/kis/orders', route =>
+    route.fulfill({
+      json: {
+        orders: [unknownOrder, matchedOrder],
+        brokerOrders: [
+          { brokerId: '1234', organization: '999', date: order.tradeDate, code: '005930', name: '삼성전자', side: 'buy', qty: 2, price: 70000, filled: 2, remaining: 0, cancelled: false },
+          { brokerId: '5678', organization: '999', date: order.tradeDate, code: '000660', name: 'SK하이닉스', side: 'sell', qty: 1, price: 180000, filled: 0, remaining: 1, cancelled: false },
+        ],
+      },
+    }),
+  );
+
+  await page.goto('/paper');
+  await page.getByRole('button', { name: '계좌·주문 조회' }).click();
+
+  // 선행 0 정규화 매칭 배지 확인
+  const brokerTable = page.locator('#paper-broker table');
+  await expect(brokerTable.getByRole('row').filter({ hasText: '1234' })).toContainText('앱 원장 일치');
+  await expect(brokerTable.getByRole('row').filter({ hasText: '5678' })).toContainText('외부 매체·미연결');
+
+  // 브로커 방향/검색 필터 확인 (단독 '매수'/'매도' 버튼 없이 select 사용)
+  await page.getByLabel('당일 주문 방향 필터').selectOption('sell');
+  await expect(brokerTable.locator('tbody tr')).toHaveCount(1);
+  await expect(brokerTable).toContainText('SK하이닉스');
+  await page.locator('#paper-broker').getByRole('button', { name: '필터 초기화' }).click();
+  await expect(brokerTable.locator('tbody tr')).toHaveCount(2);
+
+  // 원장 필터로 unknown 행을 숨긴 뒤 '불명 주문 보기' 클릭 시 필터 자동 초기화 + 포커스 복원
+  await page.getByRole('group', { name: '앱 주문 원장 상태 필터' }).getByRole('button', { name: '완료(체결·취소)' }).click();
+  await expect(page.locator('.paper-orders tbody tr')).toHaveCount(1);
+  await page.getByRole('button', { name: '불명 주문 보기' }).click();
+  await expect(page.locator('.paper-orders tbody tr')).toHaveCount(2);
+  await expect(page.getByRole('button', { name: '불명 복구 조회', exact: true })).toBeFocused();
+});
+
+test('온디맨드 감사 타임라인은 초기·새로고침 0건, 클릭 단건 조회, 빈배열·500 격리, 갱신 무효화, 20건 상한을 준수한다', async ({ page }) => {
+  await setup(page);
+  const reqNormal = '11111111-1111-4111-8111-111111111111';
+  const reqEmpty = '22222222-2222-4222-8222-222222222222';
+  const reqError = '33333333-3333-4333-8333-333333333333';
+  const reqMany = '44444444-4444-4444-8444-444444444444';
+
+  const ledgerOrders = [
+    { ...order, requestId: reqNormal, status: 'accepted', brokerId: '1234', message: '정상 주문' },
+    { ...order, requestId: reqEmpty, status: 'filled', brokerId: '2345', filled: 2, remaining: 0, message: '빈 감사' },
+    { ...order, requestId: reqError, status: 'rejected', brokerId: undefined, message: '오류 격리' },
+    { ...order, requestId: reqMany, status: 'partial', brokerId: '3456', filled: 1, remaining: 1, message: '다수 이력' },
+  ];
+
+  const auditCalls: string[] = [];
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: ledgerOrders } }));
+  await page.route('**/api/kis/orders', route => route.fulfill({ json: { orders: ledgerOrders, brokerOrders: [] } }));
+  await page.route('**/api/kis/audit*', route => {
+    const id = new URL(route.request().url()).searchParams.get('requestId') ?? '';
+    auditCalls.push(id);
+    if (id === reqEmpty) return route.fulfill({ json: { audit: [] } });
+    if (id === reqError) return route.fulfill({ status: 500, json: { error: 'INTERNAL_AUDIT_SECRET_500' } });
+    if (id === reqMany) {
+      const rows = Array.from({ length: 25 }, (_, i) => ({
+        id: `many-${i + 1}`,
+        requestId: reqMany,
+        at: `2026-11-29T01:${String(i).padStart(2, '0')}:00.000Z`,
+        actor: 'system',
+        action: 'reconcile',
+        before: 'accepted',
+        after: 'partial',
+      }));
+      return route.fulfill({ json: { audit: rows } });
+    }
+    return route.fulfill({
+      json: {
+        audit: [
+          {
+            id: 'aud-1',
+            requestId: reqNormal,
+            at: '2026-11-29T01:00:00.000Z',
+            actor: 'local-user',
+            action: 'recovery-confirm',
+            before: 'unknown',
+            after: 'accepted',
+            recovery: { evidenceId: 'ev-1', brokerId: 'AUDIT_BROKER_SECRET_99', organization: 'AUDIT_ORG_SECRET_88' },
+            evidence: {
+              observedAt: '2026-11-29T01:00:00.000Z',
+              tradeDate: '20261129',
+              orders: [{ brokerId: 'RAW_EVIDENCE_JSON_CANARY' }],
+              balance: { cash: 1000, totalEquity: 1000, positions: [{ code: '005930', qty: 1 }] },
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  await page.goto('/paper');
+  await expect(page.locator('.paper-orders tbody tr')).toHaveCount(4);
+  expect(auditCalls).toEqual([]);
+
+  await page.reload();
+  await expect(page.locator('.paper-orders tbody tr')).toHaveCount(4);
+  expect(auditCalls).toEqual([]);
+
+  // 1) 정상 단건 조회 + 원문 JSON/brokerId/organization 비노출
+  const normalRow = page.getByRole('row').filter({ hasText: reqNormal });
+  await normalRow.getByRole('button', { name: '감사 이력 보기' }).click();
+  expect(auditCalls).toEqual([reqNormal]);
+  const auditRegion = normalRow.getByRole('region', { name: `감사 이력 타임라인 (${reqNormal})` });
+  await expect(auditRegion).toContainText('불명 복구 연결 확정');
+  await expect(auditRegion).toContainText('응답 불명 → 접수');
+  await expect(auditRegion).toContainText('당일주문 1건 · 보유 1종목');
+  await expect(auditRegion).not.toContainText('AUDIT_BROKER_SECRET_99');
+  await expect(auditRegion).not.toContainText('AUDIT_ORG_SECRET_88');
+  await expect(auditRegion).not.toContainText('RAW_EVIDENCE_JSON_CANARY');
+
+  // 2) 원장 갱신(계좌·주문 조회) 시 열려 있는 감사 뷰 즉시 무효화
+  await page.getByRole('button', { name: '계좌·주문 조회' }).click();
+  await expect(auditRegion).toContainText('무효화되었습니다');
+  await expect(auditRegion.getByRole('button', { name: '감사 이력 다시 조회' })).toBeVisible();
+
+  // 3) 빈 배열 상태 구분
+  const emptyRow = page.getByRole('row').filter({ hasText: reqEmpty });
+  await emptyRow.getByRole('button', { name: '감사 이력 보기' }).click();
+  await expect(emptyRow).toContainText('기록된 감사 이력이 없습니다.');
+
+  // 4) 500 오류 인라인 격리 (내부 오류 텍스트 미노출, 주문 폼 정상 유지)
+  const errRow = page.getByRole('row').filter({ hasText: reqError });
+  await errRow.getByRole('button', { name: '감사 이력 보기' }).click();
+  await expect(errRow).toContainText('감사 이력을 불러오지 못했습니다.');
+  await expect(page.locator('body')).not.toContainText('INTERNAL_AUDIT_SECRET_500');
+  await expect(page.getByLabel('KIS 종목코드')).toBeVisible();
+
+  // 5) 20건 초과 상한 + /orders?view=kis 딥링크 안내
+  const manyRow = page.getByRole('row').filter({ hasText: reqMany });
+  await manyRow.getByRole('button', { name: '감사 이력 보기' }).click();
+  await expect(manyRow.locator('.paper-audit-item')).toHaveCount(20);
+  await expect(manyRow).toContainText('전체 25건 중 최신 20건만 표시합니다.');
+  await expect(manyRow.getByRole('link', { name: /주문 관리에서 전체 보기/ })).toHaveAttribute('href', '/orders?view=kis');
+});
+
+test('로컬 진단 백업(JSON·CSV·Markdown)은 카나리 0건·CSV 수식 방어·시계 무효 undated를 보장한다', async ({ page }) => {
+  const SECRET = 'CANARY_SECRET_TOKEN_9911';
+  const BROKER_ID = '9876543210';
+  const ORG_ID = '54321';
+  const EVIDENCE_RAW = 'CANARY_EVIDENCE_RAW_7788';
+
+  const state = snapshot();
+  state.connection.message = `${SECRET} ${EVIDENCE_RAW}`;
+  state.realtime = {
+    phase: 'ready',
+    required: false,
+    ordersAllowed: true,
+    message: SECRET,
+    code: '005930',
+    lastQuoteAt: state.status.observedAt,
+    lastNoticeAt: null,
+    reconciledAt: state.status.observedAt,
+    price: 75_000,
+    fresh: true,
+  };
+  const canaryOrder = {
+    ...order,
+    requestId: '=SUM(A1:A2)',
+    status: 'accepted',
+    brokerId: BROKER_ID,
+    organization: ORG_ID,
+    message: `${SECRET} ${BROKER_ID} ${ORG_ID} ${EVIDENCE_RAW}`,
+  };
+
+  await page.addInitScript(() => {
+    const store = { copied: '' };
+    (window as Window & { __paperCopied?: { copied: string } }).__paperCopied = store;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          store.copied = text;
+        },
+      },
+    });
+  });
+
+  await setup(page);
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [canaryOrder] } }));
+
+  await page.goto('/paper');
+  // 양성 대조: 카나리 주문이 실제로 원장에 로드되었음을 확인
+  await page.getByText('주문 식별 정보', { exact: true }).click();
+  await expect(page.getByText(`증권사 주문번호 ${BROKER_ID}`)).toBeVisible();
+
+  await page.locator('.paper-backup-details summary').click();
+
+  // 1) JSON 내보내기
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'JSON 내보내기' }).click(),
+  ]);
+  expect(jsonDownload.suggestedFilename()).toMatch(/^gon-stock03-paper-diagnostic-\d{8}-\d{6}\.json$/);
+  const { readFile } = await import('node:fs/promises');
+  const jsonText = await readFile((await jsonDownload.path())!, 'utf8');
+
+  // 2) CSV 내보내기 (UTF-8 BOM + 수식 방어)
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'CSV 내보내기' }).click(),
+  ]);
+  const csvText = await readFile((await csvDownload.path())!, 'utf8');
+  expect(csvText.startsWith('\uFEFF')).toBe(true);
+  expect(csvText).toContain(`"'=SUM(A1:A2)"`);
+
+  // 3) 진단 요약 복사
+  await page.getByRole('button', { name: '진단 요약 복사' }).click();
+  const mdText = await page.evaluate(
+    () => (window as Window & { __paperCopied?: { copied: string } }).__paperCopied?.copied ?? '',
+  );
+  expect(mdText).toContain('# GON Stock KIS 모의 매매 진단 요약');
+
+  for (const out of [jsonText, csvText, mdText]) {
+    expect(out).not.toContain(SECRET);
+    expect(out).not.toContain(BROKER_ID);
+    expect(out).not.toContain(ORG_ID);
+    expect(out).not.toContain(EVIDENCE_RAW);
+  }
+
+  // 4) serverNow 무효(초기 오프라인) 시 파일명 undated
+  await page.route('**/api/state', route => route.fulfill({ status: 503, body: 'offline' }));
+  await page.reload();
+  await expect(page.getByText('로컬 서버 연결 대기', { exact: true })).toBeVisible();
+  await page.locator('.paper-backup-details summary').click();
+  const [undatedDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'JSON 내보내기' }).click(),
+  ]);
+  expect(undatedDownload.suggestedFilename()).toBe('gon-stock03-paper-diagnostic-undated.json');
+});
+
+test('4뷰포트(1440·1280·768·390)에서 로드 완료 후 가로 오버플로 0px 및 콘솔 오류 0건을 유지한다', async ({ page }) => {
+  await setup(page);
+  const errors: string[] = [];
+  page.on('pageerror', e => errors.push(e.message));
+
+  const viewports = [
+    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
+    { width: 768, height: 1024 },
+    { width: 390, height: 844 },
+  ];
+
+  for (const vp of viewports) {
+    await page.setViewportSize(vp);
+    await page.goto('/paper');
+    await expect(page.getByText('앱의 KIS 주문 기록 없음', { exact: true })).toBeVisible();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow, `${vp.width}x${vp.height}`).toBeLessThanOrEqual(0);
+  }
+  expect(errors).toEqual([]);
+});
+
