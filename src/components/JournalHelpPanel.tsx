@@ -248,15 +248,19 @@ export function JournalHelpPanel({
             <h4>Q. 오늘·최근 7일·연속 기록 일수는 어떤 시각 기준으로 계산되나요?</h4>
             <p>
               브라우저 로컬 시계가 틀어져 있어도 일관되게 계산되도록 로컬 서버 기준 시각(<code>serverNow</code>)의
-              한국 표준시(<code>Asia/Seoul</code>, KST) 달력 일자를 기준으로 계산합니다.
+              한국 표준시(<code>Asia/Seoul</code>, KST) 달력 일자만 기준으로 계산합니다. 재조회 실패 등으로{' '}
+              <code>serverNow</code>가 확인되지 않으면 기기 시계로 폴백하지 않고 <strong>기준 시각 미확인</strong>으로
+              표시하며, 백업 파일명도 날짜 없이 <code>journal-undated.md</code> / <code>journal-undated.csv</code>로
+              생성합니다.
             </p>
           </article>
           <article className="journal-help-card">
             <h4>Q. Markdown·CSV 로컬 백업은 서버로 전송되나요? 엑셀 보안은 안전한가요?</h4>
             <p>
               내보내기는 현재 필터링된 기록을 브라우저 안에서만 파일로 생성해 다운로드하며 서버로 <code>POST</code>{' '}
-              요청을 보내지 않습니다. CSV는 UTF-8 BOM을 포함하고, <code>=</code>·<code>+</code>·<code>-</code>·
-              <code>@</code> 등으로 시작하는 셀 앞에 <code>&apos;</code>를 붙여 수식 인젝션을 방어합니다.
+              요청을 보내지 않습니다. CSV는 UTF-8 BOM을 포함하고, 선행 공백·줄바꿈(<code>\n</code>)·제어문자 뒤에{' '}
+              <code>=</code>·<code>+</code>·<code>-</code>·<code>@</code>가 오거나 탭·CR·LF로 시작하는 셀 앞에{' '}
+              <code>&apos;</code>를 붙여 수식 인젝션을 방어합니다.
             </p>
           </article>
           <article className="journal-help-card">

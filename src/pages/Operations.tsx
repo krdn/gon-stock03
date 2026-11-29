@@ -1042,11 +1042,6 @@ function detectJournalTags(text: string): JournalReviewTag[] {
   return ordered.filter(tag => JOURNAL_KEYWORD_TAG_PATTERNS[tag].test(text));
 }
 
-/** serverNow 우선(무효 시 Date.now() 폴백)으로 기준 epoch ms를 구한다. */
-function resolveJournalNowMs(serverNow: number): number {
-  return Number.isFinite(serverNow) && serverNow > 0 ? serverNow : Date.now();
-}
-
 /** epoch ms를 KST(Asia/Seoul) 달력 일자 인덱스로 변환한다. */
 function journalKstDayIndex(ms: number): number {
   return Math.floor((ms + JOURNAL_KST_OFFSET_MS) / JOURNAL_DAY_MS);
@@ -1072,9 +1067,9 @@ function formatJournalAveragePrice(value: number): string {
   return value.toLocaleString('ko-KR', { maximumFractionDigits: 4 });
 }
 
-/** CSV 셀 수식 인젝션 방어(=, +, -, @, 탭, CR 선행 시 앞 ' 접두) 및 RFC 4180 따옴표 이스케이프. */
+/** CSV 셀 수식 인젝션 방어(선행 공백·제어문자 포함 =, +, -, @ 또는 선행 탭/CR/LF 시 앞 ' 접두) 및 RFC 4180 따옴표 이스케이프. */
 function escapeJournalCsvCell(raw: string): string {
-  const guarded = /^[\s]*[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const guarded = /^[\t\r\n ]*[=+\-@]|^[\t\r\n]/.test(raw) ? `'${raw}` : raw;
   return `"${guarded.replace(/"/g, '""')}"`;
 }
 
@@ -1156,8 +1151,8 @@ export function Journal() {
   const validStock = names.has(code);
   const stockPlaceholder = instruments.length ? '종목을 다시 선택하세요' : current ? '선택할 종목 없음' : '종목 목록 미확인';
 
-  const nowMs = resolveJournalNowMs(serverNow);
-  const todayIdx = journalKstDayIndex(nowMs);
+  const validServerNow = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0 ? serverNow : null;
+  const todayIdx = validServerNow !== null ? journalKstDayIndex(validServerNow) : null;
 
   // 기록 보유 종목별 건수 집계 (대상 필터 및 TOP 5 분포 공용)
   const recordCountsByCode = new Map<string, number>();
@@ -1172,9 +1167,10 @@ export function Journal() {
     }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ko') || a.code.localeCompare(b.code));
   const effectiveTargetCode = targetCode === 'all' || recordCountsByCode.has(targetCode) ? targetCode : 'all';
+  const effectivePeriodFilter: JournalPeriodFilter = todayIdx !== null ? periodFilter : 'all';
 
   const term = query.trim().toLowerCase();
-  const hasActiveFilter = Boolean(term || effectiveTargetCode !== 'all' || reviewTag !== 'all' || periodFilter !== 'all');
+  const hasActiveFilter = Boolean(term || effectiveTargetCode !== 'all' || reviewTag !== 'all' || effectivePeriodFilter !== 'all');
   const hasAnyControlActive = hasActiveFilter || sortBy !== 'newest';
 
   const filteredWithIndex = records
@@ -1197,12 +1193,12 @@ export function Journal() {
       if (reviewTag !== 'all' && !tags.includes(reviewTag)) {
         return false;
       }
-      if (periodFilter !== 'all') {
+      if (effectivePeriodFilter !== 'all' && todayIdx !== null) {
         if (Number.isNaN(timeMs)) return false;
         const diffDays = todayIdx - journalKstDayIndex(timeMs);
-        if (periodFilter === 'today' && diffDays !== 0) return false;
-        if (periodFilter === '7d' && (diffDays < 0 || diffDays >= 7)) return false;
-        if (periodFilter === '30d' && (diffDays < 0 || diffDays >= 30)) return false;
+        if (effectivePeriodFilter === 'today' && diffDays !== 0) return false;
+        if (effectivePeriodFilter === '7d' && (diffDays < 0 || diffDays >= 7)) return false;
+        if (effectivePeriodFilter === '30d' && (diffDays < 0 || diffDays >= 30)) return false;
       }
       return true;
     });
@@ -1276,6 +1272,7 @@ export function Journal() {
   }
 
   function handleMemoKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || e.nativeEvent.keyCode === 229) return;
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       e.currentTarget.form?.requestSubmit();
@@ -1293,9 +1290,9 @@ export function Journal() {
   }
 
   function cloneEntryToDraft(entry: JournalEntry) {
-    if (!server) return;
+    if (!server || !names.has(entry.code)) return;
     draftRevision.current += 1;
-    if (names.has(entry.code)) setCode(entry.code);
+    setCode(entry.code);
     setText(entry.text.slice(0, JOURNAL_MAX_LENGTH));
     memoInput.current?.focus();
   }
@@ -1330,11 +1327,17 @@ export function Journal() {
 
   function exportMarkdown() {
     if (!server || entries.length === 0) return;
-    const dateStamp = new Date(nowMs + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10);
+    const dateStamp = validServerNow !== null
+      ? new Date(validServerNow + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10)
+      : null;
+    const createdAtLabel = validServerNow !== null
+      ? formatJournalKstTime(new Date(validServerNow).toISOString())
+      : '기준 시각 미확인';
+    const filename = dateStamp ? `gon-stock-journal-${dateStamp}.md` : 'journal-undated.md';
     const lines = [
       '# 매매일지 로컬 백업',
       '',
-      `- 생성 시각: ${formatJournalKstTime(new Date(nowMs).toISOString())}`,
+      `- 생성 시각: ${createdAtLabel}`,
       `- 내보낸 기록: ${entries.length}건 (${hasActiveFilter ? '현재 필터 결과' : `${current ? '전체' : '수신'} 기록`})`,
       '- 원장 경계: 매매일지는 로컬 회고 메모이며 DEMO·KIS 주문 승인 및 실제 체결 증거가 아닙니다.',
       '',
@@ -1348,13 +1351,16 @@ export function Journal() {
       lines.push(item.entry.text);
       lines.push('');
     }
-    downloadJournalFile(`gon-stock-journal-${dateStamp}.md`, lines.join('\n'), 'text/markdown;charset=utf-8');
+    downloadJournalFile(filename, lines.join('\n'), 'text/markdown;charset=utf-8');
     setExportFeedback(`Markdown 백업 파일(${entries.length}건)을 내려받았습니다.`);
   }
 
   function exportCsv() {
     if (!server || entries.length === 0) return;
-    const dateStamp = new Date(nowMs + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10);
+    const dateStamp = validServerNow !== null
+      ? new Date(validServerNow + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10)
+      : null;
+    const filename = dateStamp ? `gon-stock-journal-${dateStamp}.csv` : 'journal-undated.csv';
     const header = ['기록 시각(KST)', '종목코드', '종목명', '복기 태그', '메모 본문']
       .map(escapeJournalCsvCell)
       .join(',');
@@ -1370,7 +1376,7 @@ export function Journal() {
       ].map(escapeJournalCsvCell).join(',');
     });
     const csv = `\uFEFF${[header, ...rows].join('\r\n')}`;
-    downloadJournalFile(`gon-stock-journal-${dateStamp}.csv`, csv, 'text/csv;charset=utf-8');
+    downloadJournalFile(filename, csv, 'text/csv;charset=utf-8');
     setExportFeedback(`CSV 백업 파일(${entries.length}건)을 내려받았습니다.`);
   }
 
@@ -1410,10 +1416,10 @@ export function Journal() {
   const selectedDemoFilledCount = server && validStock
     ? state.orders.filter(o => o.code === code && o.status === 'filled').length
     : 0;
-  const kisBalanceVerified = Boolean(
-    current && connection.connected && connection.status.phase === 'ready' && connection.status.complete && connection.balance,
+  const kisBalanceKnown = Boolean(
+    current && connection.connected && connection.balance && connection.status.phase === 'ready' && connection.status.complete,
   );
-  const selectedKisPosition = kisBalanceVerified && validStock
+  const selectedKisPosition = kisBalanceKnown && validStock
     ? connection.balance!.positions.find(p => p.code === code && p.qty > 0)
     : undefined;
   const selectedStockJournalCount = server && validStock ? (recordCountsByCode.get(code) ?? 0) : 0;
@@ -1436,23 +1442,23 @@ export function Journal() {
         ? '주의 (80% 이상)'
         : '여유';
 
-  const recent7dCount = server
+  const recent7dCount = server && todayIdx !== null
     ? records.filter(r => {
       const ms = Date.parse(r.date);
       if (Number.isNaN(ms)) return false;
       const diff = todayIdx - journalKstDayIndex(ms);
       return diff >= 0 && diff < 7;
     }).length
-    : 0;
-  const recent30dCount = server
+    : null;
+  const recent30dCount = server && todayIdx !== null
     ? records.filter(r => {
       const ms = Date.parse(r.date);
       if (Number.isNaN(ms)) return false;
       const diff = todayIdx - journalKstDayIndex(ms);
       return diff >= 0 && diff < 30;
     }).length
-    : 0;
-  const streakDays = server ? calculateJournalStreak(records, todayIdx) : 0;
+    : null;
+  const streakDays = server && todayIdx !== null ? calculateJournalStreak(records, todayIdx) : null;
   const averageLength = server && records.length > 0
     ? Math.round(records.reduce((sum, r) => sum + r.text.length, 0) / records.length)
     : 0;
@@ -1474,7 +1480,7 @@ export function Journal() {
     for (const pos of state.positions) {
       if (pos.qty > 0) addReason(pos.code, 'DEMO 보유');
     }
-    if (kisBalanceVerified && connection.balance?.positions) {
+    if (kisBalanceKnown && connection.balance?.positions) {
       for (const pos of connection.balance.positions) {
         if (pos.qty > 0) addReason(pos.code, 'KIS 보유');
       }
@@ -1566,9 +1572,12 @@ export function Journal() {
               </select>
               <select
                 aria-label="기간 필터"
-                value={periodFilter}
+                disabled={todayIdx === null}
+                title={todayIdx === null ? '서버 기준 시각 확인 후 기간 필터 사용 가능' : undefined}
+                value={todayIdx === null ? 'unavailable' : periodFilter}
                 onChange={e => selectPeriodFilter(e.target.value as JournalPeriodFilter)}
               >
+                {todayIdx === null && <option value="unavailable">기준 시각 미확인</option>}
                 {JOURNAL_PERIOD_OPTIONS.map(option => (
                   <option key={option.id} value={option.id}>{option.label}</option>
                 ))}
@@ -1641,7 +1650,13 @@ export function Journal() {
               <Copy size={12} aria-hidden="true" />
               {copiedId === j.id ? '복사됨' : '복사'}
             </button>
-            <button type="button" className="journal-action-btn" disabled={!server} onClick={() => cloneEntryToDraft(j)}>
+            <button
+              type="button"
+              className="journal-action-btn"
+              disabled={!server || !names.has(j.code)}
+              title={!server ? '서버 연결 확인 후 사용 가능' : !names.has(j.code) ? '미등록 종목은 초안 복제 불가' : undefined}
+              onClick={() => cloneEntryToDraft(j)}
+            >
               초안 복제
             </button>
           </div>
@@ -1775,7 +1790,7 @@ export function Journal() {
                 <div>
                   <dt>KIS 저장 잔고</dt>
                   <dd>
-                    {!kisBalanceVerified
+                    {!kisBalanceKnown
                       ? 'KIS 잔고 미확인'
                       : selectedKisPosition
                         ? `보유 ${selectedKisPosition.qty.toLocaleString('ko-KR')}주 · 평단 ${formatJournalAveragePrice(selectedKisPosition.average)}원`
@@ -1822,11 +1837,11 @@ export function Journal() {
           <dl className="journal-hub-list">
             <div>
               <dt>최근 7일 · 30일 기록 (KST)</dt>
-              <dd>{!server ? '미확인' : unconfirmedZero ? '미확인 (수신 0건)' : `${recent7dCount.toLocaleString('ko-KR')}건 · ${recent30dCount.toLocaleString('ko-KR')}건${!current ? ' (수신 기준)' : ''}`}</dd>
+              <dd>{!server ? '미확인' : recent7dCount === null || recent30dCount === null ? '기준 시각 미확인' : unconfirmedZero ? '미확인 (수신 0건)' : `${recent7dCount.toLocaleString('ko-KR')}건 · ${recent30dCount.toLocaleString('ko-KR')}건${!current ? ' (수신 기준)' : ''}`}</dd>
             </div>
             <div>
               <dt>KST 연속 기록 일수</dt>
-              <dd>{!server ? '미확인' : unconfirmedZero ? '미확인 (수신 0건)' : `${streakDays.toLocaleString('ko-KR')}일${!current ? ' (수신 기준)' : ''}`}</dd>
+              <dd>{!server ? '미확인' : streakDays === null ? '기준 시각 미확인' : unconfirmedZero ? '미확인 (수신 0건)' : `${streakDays.toLocaleString('ko-KR')}일${!current ? ' (수신 기준)' : ''}`}</dd>
             </div>
             <div>
               <dt>평균 메모 길이</dt>
@@ -1874,20 +1889,29 @@ export function Journal() {
             {!current ? (
               <p className="journal-hub-muted">최신 상태 확인 후 점검</p>
             ) : unloggedStocks.length === 0 ? (
-              <p className="journal-hub-muted">미기록 보유·체결 종목 없음</p>
+              <p className="journal-hub-muted">
+                {kisBalanceKnown
+                  ? 'DEMO · KIS 보유·체결 종목 모두 복기 완료 (미기록 없음)'
+                  : 'DEMO 보유·체결 기준 미기록 없음 · KIS 저장 잔고 미확인'}
+              </p>
             ) : (
-              <div className="journal-unlogged-list">
-                {unloggedStocks.map(item => (
-                  <button
-                    key={item.code}
-                    type="button"
-                    className="journal-unlogged-chip"
-                    onClick={() => startUnloggedDraft(item.code)}
-                  >
-                    <strong>{item.name}</strong> <small>{item.code}</small> · {item.reasons.join('/')}
-                  </button>
-                ))}
-              </div>
+              <>
+                <div className="journal-unlogged-list">
+                  {unloggedStocks.map(item => (
+                    <button
+                      key={item.code}
+                      type="button"
+                      className="journal-unlogged-chip"
+                      onClick={() => startUnloggedDraft(item.code)}
+                    >
+                      <strong>{item.name}</strong> <small>{item.code}</small> · {item.reasons.join('/')}
+                    </button>
+                  ))}
+                </div>
+                {!kisBalanceKnown && (
+                  <p className="journal-hub-muted">KIS 저장 잔고 미확인 — DEMO 보유·체결 기준으로 점검했습니다.</p>
+                )}
+              </>
             )}
           </div>
         </article>

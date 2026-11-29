@@ -469,12 +469,16 @@ test('journal hub shows analytics, unlogged trades, safe Markdown/CSV export, ze
   state.startedAt = new Date(epoch - 60_000).toISOString();
   state.status.observedAt = state.status.lastSuccessAt = new Date(epoch).toISOString();
 
-  // 오늘·어제·그제 3일 연속 KST 기록 + CSV 수식 인젝션 페이로드 포함
+  // 오늘·어제·그제 3일 연속 KST 기록 + CSV 수식 인젝션 페이로드(선행 LF·제어문자·다중행 포함)
   state.journal = [
     { id: 'h-1', code: '005930', date: '2026-11-20T01:00:00Z', text: '=SUM(A1:A2) [진입] 오늘 삼성전자 기록' },
     { id: 'h-2', code: '005930', date: '2026-11-19T01:00:00Z', text: '  +cmd|[원칙] 어제 삼성전자 기록' },
     { id: 'h-3', code: '000660', date: '2026-11-18T01:00:00Z', text: '-100 [실수] 그제 하이닉스 교훈' },
     { id: 'h-4', code: '005930', date: '2026-10-01T01:00:00Z', text: '@formula 오래된 일반 메모' },
+    { id: 'h-5', code: '005930', date: '2026-10-01T00:50:00Z', text: '\n=SUM(A1) 선행 개행 수식' },
+    { id: 'h-6', code: '005930', date: '2026-10-01T00:40:00Z', text: '\t선행 탭 제어문자' },
+    { id: 'h-7', code: '005930', date: '2026-10-01T00:30:00Z', text: '\r선행 CR 제어문자' },
+    { id: 'h-8', code: '005930', date: '2026-10-01T00:20:00Z', text: '일반 "인용" 메모\n둘째 줄 확인' },
   ];
   // 미기록 보유·체결 종목(035420 NAVER) 설정
   state.positions = [{ code: '035420', qty: 1, average: 210000 }];
@@ -502,17 +506,17 @@ test('journal hub shows analytics, unlogged trades, safe Markdown/CSV export, ze
   await expect(hub).toBeVisible();
 
   // 카드 1: 보관 한도, 최근 7일·30일, KST 3일 연속, 구조화 태그 비율
-  await expect(hub).toContainText('4 / 2,000건 (0%)');
+  await expect(hub).toContainText('8 / 2,000건 (0%)');
   await expect(hub).toContainText('3건 · 3건');
   await expect(hub).toContainText('3일');
-  await expect(hub).toContainText('3건 / 4건 (75%)');
+  await expect(hub).toContainText('3건 / 8건 (37%)');
 
   // 카드 2: TOP 5 클릭 → 대상 필터 적용, 조건 지우기 → 복원
   await hub.locator('.journal-top-item').filter({ hasText: 'SK하이닉스' }).click();
   await expect(page.getByRole('combobox', { name: '대상 필터' })).toHaveValue('000660');
   await expect(page.locator('.journal-entry')).toHaveCount(1);
   await page.getByRole('button', { name: '조건 지우기' }).click();
-  await expect(page.locator('.journal-entry')).toHaveCount(4);
+  await expect(page.locator('.journal-entry')).toHaveCount(8);
 
   // 카드 2: 복기 미작성 종목 칩 클릭 → 작성창 종목 선택 및 메모 포커스
   const unloggedChip = hub.locator('.journal-unlogged-chip').filter({ hasText: 'NAVER' });
@@ -545,6 +549,10 @@ test('journal hub shows analytics, unlogged trades, safe Markdown/CSV export, ze
   expect(csvText).toContain('"\'  +cmd|[원칙] 어제 삼성전자 기록"');
   expect(csvText).toContain('"\'-100 [실수] 그제 하이닉스 교훈"');
   expect(csvText).toContain('"\'@formula 오래된 일반 메모"');
+  expect(csvText).toContain('"\'\n=SUM(A1) 선행 개행 수식"');
+  expect(csvText).toContain('"\'\t선행 탭 제어문자"');
+  expect(csvText).toContain('"\'\r선행 CR 제어문자"');
+  expect(csvText).toContain('"일반 ""인용"" 메모\n둘째 줄 확인"');
 
   // 읽기 전용 조작 중 POST 0건 및 role="alert" 0건 확인
   expect(posts).toEqual([]);
@@ -561,4 +569,173 @@ test('journal hub shows analytics, unlogged trades, safe Markdown/CSV export, ze
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(0);
   }
+});
+
+test('journal disables clone for unregistered stocks and blocks IME composing Ctrl+Enter submit', async ({ page }) => {
+  const state = snapshot();
+  state.journal = [
+    { id: 'unreg-1', code: '999999', date: '2026-11-20T02:00:00Z', text: '미등록 종목 과거 기록' },
+    { id: 'reg-1', code: '000660', date: '2026-11-20T01:00:00Z', text: 'SK하이닉스 등록 종목 기록' },
+  ];
+  const posts: string[] = [];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/journal', async route => {
+    const { code, text } = route.request().postDataJSON();
+    posts.push(`${code}:${text}`);
+    state.journal.unshift({ id: `ime-${posts.length}`, code, text, date: '2026-11-20T03:00:00Z' });
+    state.revision += 1;
+    await route.fulfill({ json: {} });
+  });
+
+  await page.goto('/journal');
+  const stock = page.getByRole('combobox', { name: '종목' });
+  const memo = page.getByRole('textbox', { name: '매매 메모' });
+  await expect(stock).toHaveValue('005930');
+  await memo.fill('기존 삼성전자 작성 초안');
+
+  // 미등록 종목(999999)의 초안 복제 버튼 비활성화 및 사유 안내 확인 (오귀속 차단)
+  const unregCard = page.locator('.journal-entry').filter({ hasText: '999999' });
+  const unregCloneBtn = unregCard.getByRole('button', { name: '초안 복제', exact: true });
+  await expect(unregCloneBtn).toBeDisabled();
+  await expect(unregCloneBtn).toHaveAttribute('title', '미등록 종목은 초안 복제 불가');
+  await expect(stock).toHaveValue('005930');
+  await expect(memo).toHaveValue('기존 삼성전자 작성 초안');
+
+  // 등록 종목(000660)은 정상 복제 가능
+  const regCard = page.locator('.journal-entry').filter({ hasText: '000660' });
+  const regCloneBtn = regCard.getByRole('button', { name: '초안 복제', exact: true });
+  await expect(regCloneBtn).toBeEnabled();
+  await regCloneBtn.click();
+  await expect(stock).toHaveValue('000660');
+  await expect(memo).toHaveValue('SK하이닉스 등록 종목 기록');
+
+  // 한글 IME 조합 중(isComposing: true / keyCode: 229) Ctrl+Enter 입력 시 조기 제출 차단
+  await memo.fill('한글 조합 중 메모');
+  await memo.evaluate((el: HTMLTextAreaElement) => {
+    const ev1 = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      ctrlKey: true,
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    el.dispatchEvent(ev1);
+    const ev2 = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(ev2, 'keyCode', { value: 229 });
+    el.dispatchEvent(ev2);
+  });
+  await page.waitForTimeout(150);
+  expect(posts).toEqual([]);
+  await expect(memo).toHaveValue('한글 조합 중 메모');
+
+  // 조합 확정 후 일반 Ctrl+Enter는 정상 제출
+  await memo.press('Control+Enter');
+  await expect.poll(() => posts.length).toBe(1);
+  expect(posts).toEqual(['000660:한글 조합 중 메모']);
+});
+
+test('journal never falls back to device clock when serverNow is invalid and uses undated export names', async ({ page }) => {
+  // 브라우저 기기 시계를 서버 기준일(2026-11-20)과 완전히 다른 날짜(2026-12-25)로 고정
+  const serverEpoch = Date.UTC(2026, 10, 20, 3, 0, 0);
+  const skewedDeviceEpoch = Date.UTC(2026, 11, 25, 3, 0, 0);
+  await page.clock.install({ time: skewedDeviceEpoch });
+
+  const state = snapshot();
+  state.startedAt = new Date(serverEpoch - 60_000).toISOString();
+  state.status.observedAt = state.status.lastSuccessAt = new Date(serverEpoch).toISOString();
+  state.journal = [
+    { id: 'srv-today', code: '005930', date: '2026-11-20T01:00:00Z', text: '서버 기준 오늘 기록' },
+    { id: 'dev-today', code: '000660', date: '2026-12-25T01:00:00Z', text: '기기 날짜 일치 기록' },
+  ];
+
+  let failPoll = false;
+  await page.route('**/api/state', route => (
+    failPoll ? route.fulfill({ status: 503 }) : route.fulfill({ json: state })
+  ));
+
+  await page.goto('/journal');
+  const periodSelect = page.getByRole('combobox', { name: '기간 필터' });
+  const hub = page.getByRole('region', { name: '매매일지 복기 분석 및 기록 진단 허브' });
+
+  // 초기 정상 상태: serverNow(2026-11-20) 기준으로 오늘 필터 1건
+  await expect(periodSelect).toBeEnabled();
+  await periodSelect.selectOption('today');
+  await expect(page.locator('.journal-entry')).toHaveCount(1);
+  await expect(page.locator('.journal-entry').first()).toContainText('서버 기준 오늘 기록');
+
+  // 재조회 실패(503)로 serverNow가 NaN(무효) 전환 → 기기 시계(2026-12-25) 폴백 금지
+  failPoll = true;
+  const failedPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await failedPoll;
+
+  await expect(periodSelect).toBeDisabled();
+  await expect(periodSelect).toContainText('기준 시각 미확인');
+  // 기기 시계(2026-12-25)로 왜곡 필터링되지 않고 받은 2건 모두 유지
+  await expect(page.locator('.journal-entry')).toHaveCount(2);
+  // 허브 카드 1의 최근 7일·30일 및 KST 연속 일수도 기준 시각 미확인 표기
+  const card1 = hub.locator('.journal-hub-card').first();
+  await expect(card1).toContainText('기준 시각 미확인');
+  await expect(card1).not.toContainText('1일');
+
+  // 로컬 백업 파일명이 기기 날짜(2026-12-25) 대신 journal-undated.md / journal-undated.csv 로 생성
+  const [mdDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: 'Markdown (.md) 내보내기' }).click(),
+  ]);
+  expect(mdDownload.suggestedFilename()).toBe('journal-undated.md');
+  const mdText = await readFile((await mdDownload.path())!, 'utf8');
+  expect(mdText).toContain('- 생성 시각: 기준 시각 미확인');
+
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: 'CSV (.csv) 내보내기' }).click(),
+  ]);
+  expect(csvDownload.suggestedFilename()).toBe('journal-undated.csv');
+});
+
+test('journal hub distinguishes DEMO-only zero unlogged from confirmed KIS balance completion', async ({ page }) => {
+  const state = snapshot();
+  state.positions = [{ code: '005930', qty: 2, average: 70000 }];
+  state.orders = [];
+  state.journal = [
+    { id: 'logged-1', code: '005930', date: '2026-11-20T01:00:00Z', text: '[진입] 삼성전자 복기 작성 완료' },
+  ];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+
+  await page.goto('/journal');
+  const hub = page.getByRole('region', { name: '매매일지 복기 분석 및 기록 진단 허브' });
+  const card2 = hub.locator('.journal-hub-card').nth(1);
+
+  // current === true + DEMO 미기록 0건 + KIS 잔고 미확인(!kisBalanceKnown) → 전체 복기 완료 단정 금지
+  await expect(card2).toContainText('DEMO 보유·체결 기준 미기록 없음 · KIS 저장 잔고 미확인');
+  await expect(card2).not.toContainText('모두 복기 완료');
+
+  // KIS 전체 잔고 확인 후 미기록 0건일 때만 전체 복기 완료 표시
+  const nowIso = new Date().toISOString();
+  state.status.observedAt = state.status.lastSuccessAt = nowIso;
+  state.revision += 1;
+  state.connection = {
+    ...state.connection,
+    configured: true,
+    connected: true,
+    checkedAt: nowIso,
+    status: { ...state.connection.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso, pages: 1 },
+    balance: {
+      cash: 500000,
+      totalEquity: 640000,
+      positions: [{ code: '005930', name: '삼성전자', qty: 2, average: 70000, price: 70000 }],
+    },
+  };
+  await page.route('**/api/journal', async route => route.fulfill({ json: {} }));
+  await Promise.all([
+    page.waitForResponse('**/api/state'),
+    page.reload(),
+  ]);
+  await expect(card2).toContainText('DEMO · KIS 보유·체결 종목 모두 복기 완료 (미기록 없음)');
 });
