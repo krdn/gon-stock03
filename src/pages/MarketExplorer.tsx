@@ -47,12 +47,15 @@ import {
   formatServerNowKst,
   getValidServerNow,
   isNumericSixCode,
+  isQuoteSortBy,
   isRemovedRow,
   isRowHalted,
   isRowLiquidation,
   isUnverifiedRow,
+  normalizeSignedZero,
   parseIsoMs,
   rowCategory,
+  sortPageRowsByQuote,
   type MarketRow,
   type MarketSortBy,
   type MarketStatusFilter,
@@ -198,7 +201,6 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
         sortBy: effectiveSortBy,
         includeExtendedSearch: !watchOnly,
       },
-      quotes,
       accountContext,
     );
   }, [
@@ -213,24 +215,33 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
     effectiveGroupFilter,
     effectiveSectorFilter,
     effectiveSortBy,
-    quotes,
     accountContext,
   ]);
 
   const lastPage = Math.max(0, Math.ceil(filtered.length / MARKET_PAGE_SIZE) - 1);
   const selectedIndex = selected ? filtered.findIndex(row => row.code === selected) : -1;
   const currentPage = selectedIndex < 0 ? Math.min(page, lastPage) : Math.floor(selectedIndex / MARKET_PAGE_SIZE);
-  const rows = filtered.slice(currentPage * MARKET_PAGE_SIZE, (currentPage + 1) * MARKET_PAGE_SIZE);
-  const codes = rows.filter(row => !isRemovedRow(row) && !isUnverifiedRow(row)).map(row => row.code).join(',');
-  const detail = rows.find(row => row.code === selected);
+  const pageRows = useMemo(
+    () => filtered.slice(currentPage * MARKET_PAGE_SIZE, (currentPage + 1) * MARKET_PAGE_SIZE),
+    [filtered, currentPage],
+  );
+  const codes = useMemo(
+    () => pageRows.filter(row => !isRemovedRow(row) && !isUnverifiedRow(row)).map(row => row.code).join(','),
+    [pageRows],
+  );
+  const displayRows = useMemo(
+    () => sortPageRowsByQuote(pageRows, effectiveSortBy, quotes),
+    [pageRows, effectiveSortBy, quotes],
+  );
+  const detail = pageRows.find(row => row.code === selected);
   const exactCode = useMemo(
     () => [...data.instruments, ...data.removed].find(row => row.code === query),
     [data, query],
   );
 
   const masterOverview = useMemo(() => computeMasterOverview(data, validServerNow), [data, validServerNow]);
-  const pageQuality = useMemo(() => computePageQuoteQuality(rows, quotes, validServerNow), [rows, quotes, validServerNow]);
-  const radarSummary = useMemo(() => computeMarketRadar(data, quotes, accountContext), [data, quotes, accountContext]);
+  const pageQuality = useMemo(() => computePageQuoteQuality(pageRows, quotes, validServerNow), [pageRows, quotes, validServerNow]);
+  const radarSummary = useMemo(() => computeMarketRadar(data, accountContext), [data, accountContext]);
   const hudCards = useMemo(
     () => buildMarketHudCards({
       available,
@@ -432,7 +443,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
   }
 
   async function toggleWatch(code: string) {
-    if (watchOnly) removalFocus.current = { code, index: rows.findIndex(row => row.code === code) };
+    if (watchOnly) removalFocus.current = { code, index: displayRows.findIndex(row => row.code === code) };
     setSaveError('');
     try {
       await act('watchlist', { code });
@@ -451,9 +462,9 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
       else updateView({ detail: null, page: currentPage ? String(currentPage + 1) : null });
     }
     if (document.activeElement !== document.body) return;
-    const target = rows.find(row => row.code === pending.code) ?? rows[Math.min(pending.index, rows.length - 1)];
+    const target = displayRows.find(row => row.code === pending.code) ?? displayRows[Math.min(pending.index, displayRows.length - 1)];
     ((target && document.getElementById('market-open-' + target.code)) ?? searchInput.current)?.focus();
-  }, [busy, rows]);
+  }, [busy, displayRows]);
 
   function changeFilter(value: string) {
     updateView({ market: value === '전체' ? null : value, page: null, detail: null });
@@ -695,7 +706,11 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                   onChange={e => { setStatusFilter(e.target.value as MarketStatusFilter); updateView({ page: null, detail: null }); }}
                 >
                   {MARKET_STATUS_OPTIONS.map(opt => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    <option key={opt.value} value={opt.value}>
+                      {opt.value === 'held' && accountContext.kisFreshness.freshness === 'stale-previous' && accountContext.kisStaleHeldCodes.size > 0
+                        ? '보유종목 (DEMO·KIS 이전 포함)'
+                        : opt.label}
+                    </option>
                   ))}
                 </select>
               </label>
@@ -730,7 +745,15 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                 <select
                   aria-label="정렬 기준"
                   value={sortBy}
-                  onChange={e => { setSortBy(e.target.value as MarketSortBy); updateView({ page: null, detail: null }); }}
+                  onChange={e => {
+                    const nextSort = e.target.value as MarketSortBy;
+                    const fullOrderChanged = !(
+                      (sortBy === 'default' || isQuoteSortBy(sortBy))
+                      && (nextSort === 'default' || isQuoteSortBy(nextSort))
+                    );
+                    setSortBy(nextSort);
+                    if (fullOrderChanged) updateView({ page: null, detail: null });
+                  }}
                 >
                   {MARKET_SORT_OPTIONS.map(opt => (
                     <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -764,7 +787,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
           <Empty title={status.phase === 'loading' ? '관심목록을 확인하고 있습니다' : '관심목록을 확인하지 못했습니다'}>
             로컬 서버 연결 후 저장된 목록을 표시합니다.
           </Empty>
-        ) : rows.length ? (
+        ) : displayRows.length ? (
           <div className="table-scroll">
             <table className="market-table">
               <thead>
@@ -779,7 +802,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                 </tr>
               </thead>
               <tbody>
-                {rows.map(row => {
+                {displayRows.map(row => {
                   const value = isRemovedRow(row) || isUnverifiedRow(row) ? undefined : quotes[row.code];
                   const quote = value?.quote;
                   const hasDemo = !watchOnly && accountContext.available && accountContext.demoHeldCodes.has(row.code);
@@ -822,7 +845,11 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                                 KIS 이전 보유
                               </span>
                             )}
-                            {strategyCount && <span className="market-badge strategy">전략 {strategyCount.total}</span>}
+                            {strategyCount && (
+                              <span className="market-badge strategy">
+                                전략 {strategyCount.total} (활성 {strategyCount.active})
+                              </span>
+                            )}
                             {rowSector && <span className="market-badge sector">{rowSector}</span>}
                             {rowAlpha && <span className="market-badge alpha">영문코드</span>}
                             {rowHalted && <span className="market-badge danger">거래정지</span>}
@@ -832,7 +859,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                         )}
                       </td>
                       <td className="number market-price"><small aria-hidden="true">현재가 </small>{quote ? won(quote.price) : '—'}</td>
-                      <td className="market-change">{quote ? <Change value={quote.change} /> : '—'}</td>
+                      <td className="market-change">{quote ? <Change value={normalizeSignedZero(quote.change)} /> : '—'}</td>
                       <td className="number market-volume">{quote?.volume === undefined ? '—' : won(quote.volume)}</td>
                       <td className="market-star">
                         <button
@@ -989,7 +1016,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
           <div className="check-row">
             <span>현재가 / 등락률 / 거래량</span>
             <strong>
-              {detailQuote ? won(detailQuote.price) + '원' : '—'} / {detailQuote ? <Change value={detailQuote.change} /> : '—'} / {detailQuote?.volume === undefined ? '—' : won(detailQuote.volume) + '주'}
+              {detailQuote ? won(detailQuote.price) + '원' : '—'} / {detailQuote ? <Change value={normalizeSignedZero(detailQuote.change)} /> : '—'} / {detailQuote?.volume === undefined ? '—' : won(detailQuote.volume) + '주'}
             </strong>
           </div>
 
@@ -1209,7 +1236,11 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                 disabled={!available}
                 onClick={() => applyRadarFilter({ status: 'held' })}
               >
-                보유종목 ({radarSummary.caution.held !== null ? won(radarSummary.caution.held) : '미확인'})
+                {radarSummary.caution.held === null
+                  ? '보유종목 (미확인)'
+                  : accountContext.kisFreshness.freshness === 'stale-previous' && (radarSummary.caution.heldKisStale ?? 0) > 0
+                    ? `보유종목 (${won(radarSummary.caution.held)} · KIS 이전 ${won(radarSummary.caution.heldKisStale!)} 포함)`
+                    : `보유종목 (${won(radarSummary.caution.held)})`}
               </button>
               <button
                 type="button"

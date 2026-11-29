@@ -75,6 +75,17 @@ export const MARKET_SECTOR_COLORS = [
   '#6c7e8c',
 ] as const;
 
+/** 로컬 진단 백업에서 설계상 제외되는 민감·자유 텍스트 분류 목록. */
+export const DIAGNOSTIC_EXCLUDED_CATEGORIES = [
+  'secrets',
+  'tokens',
+  'accountNumbers',
+  'brokerId',
+  'requestId',
+  'freeTextErrors',
+  'rawSearchQueries',
+] as const;
+
 /** 시장 탐색 테이블 행 타입. */
 export type MarketRow =
   | MasterInstrument
@@ -85,8 +96,8 @@ export type MarketRow =
 export type QuoteState = { quote?: KisQuote; error?: string };
 
 /**
- * `useWorkbench().serverNow`에서 유효한 양수 유한 epoch ms만 추출한다.
- * 기기 시계 폴백 없이 무효값·음수·NaN·Infinity 및 4자리 KST 연도 상한 초과값을 차단한다.
+ * `useWorkbench().serverNow`에 대해 유한 양수 범위 및 4자리 KST 연도 상한 가드를 적용한다.
+ * (`serverNow`의 단조 증가는 `App.tsx`가 보장하며, 본 함수는 무효값·음수·NaN·Infinity·상한 초과를 차단한다.)
  */
 export function getValidServerNow(serverNow: unknown): number | null {
   return (
@@ -142,6 +153,15 @@ export function formatDurationKorean(ms: number | null): string {
   return `${seconds}초`;
 }
 
+/**
+ * 극소 음수(`-0.001`, `-0.004`, `-0`)가 `toFixed(2)` 표시 시 `-0.00%`로 렌더링되지 않도록
+ * 양수 `0`으로 정규화한다. 비유한 입력은 `0`을 반환한다.
+ */
+export function normalizeSignedZero(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Number(value.toFixed(2)) === 0 ? 0 : value;
+}
+
 /** 백분율을 `-0.00%` 없이 부호·톤과 함께 포맷한다. */
 export function formatSignedPct(
   value: number | null | undefined,
@@ -150,7 +170,7 @@ export function formatSignedPct(
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return { text: fallback, tone: '' };
   }
-  const normalized = Math.abs(value) < 0.005 ? 0 : value;
+  const normalized = normalizeSignedZero(value);
   if (normalized > 0) return { text: `+${normalized.toFixed(2)}%`, tone: 'up' };
   if (normalized < 0) return { text: `${normalized.toFixed(2)}%`, tone: 'down' };
   return { text: '0.00%', tone: '' };
@@ -312,11 +332,14 @@ export interface MarketAccountContext {
   strategyCounts: ReadonlyMap<string, { total: number; active: number }>;
   demoHeldCodes: ReadonlySet<string>;
   kisHeldCodes: ReadonlySet<string>;
+  kisCurrentHeldCodes: ReadonlySet<string>;
+  kisStaleHeldCodes: ReadonlySet<string>;
+  currentHeldCodes: ReadonlySet<string>;
   anyHeldCodes: ReadonlySet<string>;
   strategyLinkedCodes: ReadonlySet<string>;
 }
 
-/** 워크스페이스 상태에서 종목별 관심·보유(DEMO/KIS)·전략 연결 맥락을 구성한다. */
+/** 워크스페이스 상태에서 종목별 관심·보유(DEMO/KIS 최신·이전 분리)·전략 연결 맥락을 구성한다. */
 export function buildAccountCodeContext(
   available: boolean,
   state: State,
@@ -336,6 +359,9 @@ export function buildAccountCodeContext(
       strategyCounts: new Map(),
       demoHeldCodes: new Set(),
       kisHeldCodes: new Set(),
+      kisCurrentHeldCodes: new Set(),
+      kisStaleHeldCodes: new Set(),
+      currentHeldCodes: new Set(),
       anyHeldCodes: new Set(),
       strategyLinkedCodes: new Set(),
     };
@@ -364,6 +390,9 @@ export function buildAccountCodeContext(
     }
   }
 
+  const kisCurrentHeldCodes = kisFreshness.isCurrent ? new Set<string>(kisHeldCodes) : new Set<string>();
+  const kisStaleHeldCodes = kisFreshness.freshness === 'stale-previous' ? new Set<string>(kisHeldCodes) : new Set<string>();
+  const currentHeldCodes = new Set<string>([...demoHeldCodes, ...kisCurrentHeldCodes]);
   const anyHeldCodes = new Set<string>([...demoHeldCodes, ...kisHeldCodes]);
   const strategyCounts = collectStrategyCodeCounts(state.strategies);
   const strategyLinkedCodes = new Set<string>(strategyCounts.keys());
@@ -377,6 +406,9 @@ export function buildAccountCodeContext(
     strategyCounts,
     demoHeldCodes,
     kisHeldCodes,
+    kisCurrentHeldCodes,
+    kisStaleHeldCodes,
+    currentHeldCodes,
     anyHeldCodes,
     strategyLinkedCodes,
   };
@@ -419,16 +451,21 @@ export const MARKET_STATUS_OPTIONS: readonly { value: MarketStatusFilter; label:
   { value: 'alphanumeric', label: '영문 포함 코드' },
 ];
 
-/** 정렬 기준 선택지. */
+/** 정렬 기준 선택지(시세 기준 3종은 현재 페이지 표시 순서에만 적용됨을 명시). */
 export const MARKET_SORT_OPTIONS: readonly { value: MarketSortBy; label: string }[] = [
   { value: 'default', label: '기본 순서' },
   { value: 'name-asc', label: '종목명 순' },
   { value: 'code-asc', label: '종목코드 순' },
-  { value: 'change-desc', label: '등락률 높은 순(수신 우선)' },
-  { value: 'change-asc', label: '등락률 낮은 순(수신 우선)' },
-  { value: 'volume-desc', label: '거래량 많은 순(수신 우선)' },
+  { value: 'change-desc', label: '등락률 높은 순 (현재 페이지)' },
+  { value: 'change-asc', label: '등락률 낮은 순 (현재 페이지)' },
+  { value: 'volume-desc', label: '거래량 많은 순 (현재 페이지)' },
   { value: 'context-first', label: '관심·보유 우선' },
 ];
+
+/** 시세 수신값 기반 현재 페이지 정렬 여부. */
+export function isQuoteSortBy(sortBy: MarketSortBy): boolean {
+  return sortBy === 'change-desc' || sortBy === 'change-asc' || sortBy === 'volume-desc';
+}
 
 /** 다차원 필터·정렬 입력 옵션. */
 export interface MarketFilterOptions {
@@ -454,13 +491,13 @@ export function countActiveAdvancedControls(
 }
 
 /**
- * 다차원 필터(시장·검색·ISIN·KRX 섹터·상태·증권그룹)와 정렬을 원본 배열 무변이로 적용한다.
- * 등락률·거래량 정렬은 수신된 유효 시세 종목을 항상 우선 배치한다.
+ * 다차원 필터(시장·검색·ISIN·KRX 섹터·상태·증권그룹)와 비-시세 기준 정렬을 원본 배열 무변이로 적용한다.
+ * `quotes`에 의존하지 않으므로 시세 수신 도중 페이지 구성과 조회 대상(`codes`)이 흔들리지 않는다.
+ * 시세 기반 정렬(`change-desc`/`change-asc`/`volume-desc`) 선택 시 전체 목록은 안정적인 기본 마스터 순서를 유지한다.
  */
 export function filterAndSortMarketRows(
   rows: readonly MarketRow[],
   options: MarketFilterOptions,
-  quotes: Record<string, QuoteState>,
   context: MarketAccountContext,
 ): MarketRow[] {
   const q = options.query.trim().toLocaleUpperCase('ko-KR');
@@ -480,16 +517,14 @@ export function filterAndSortMarketRows(
       if (!codeMatch && !nameMatch && !isinMatch && !sectorMatch) continue;
     }
 
-    const quote = isRemovedRow(row) || isUnverifiedRow(row) ? undefined : quotes[row.code]?.quote;
-
     if (options.statusFilter !== 'all') {
       let ok = false;
       if (options.statusFilter === 'active') {
-        ok = !isRemovedRow(row) && !isUnverifiedRow(row) && !isRowHalted(row, quote) && !isRowLiquidation(row, quote);
+        ok = !isRemovedRow(row) && !isUnverifiedRow(row) && !isRowHalted(row) && !isRowLiquidation(row);
       } else if (options.statusFilter === 'halted') {
-        ok = isRowHalted(row, quote);
+        ok = isRowHalted(row);
       } else if (options.statusFilter === 'liquidation') {
-        ok = isRowLiquidation(row, quote);
+        ok = isRowLiquidation(row);
       } else if (options.statusFilter === 'removed') {
         ok = isRemovedRow(row);
       } else if (options.statusFilter === 'watchlist') {
@@ -517,13 +552,14 @@ export function filterAndSortMarketRows(
     indexed.push({ row, index });
   }
 
-  if (options.sortBy === 'default') {
+  if (options.sortBy === 'default' || isQuoteSortBy(options.sortBy)) {
     return indexed.map(item => item.row);
   }
 
   const contextScore = (code: string): number => {
     let score = 0;
-    if (context.available && context.anyHeldCodes.has(code)) score += 4;
+    if (context.available && context.currentHeldCodes.has(code)) score += 4;
+    else if (context.available && context.kisStaleHeldCodes.has(code)) score += 3;
     if (context.watchlistSet.has(code)) score += 2;
     if (context.available && context.strategyLinkedCodes.has(code)) score += 1;
     return score;
@@ -536,20 +572,33 @@ export function filterAndSortMarketRows(
     if (options.sortBy === 'code-asc') {
       return a.row.code.localeCompare(b.row.code);
     }
-    if (options.sortBy === 'change-desc' || options.sortBy === 'change-asc') {
-      const qa = isRemovedRow(a.row) || isUnverifiedRow(a.row) ? undefined : quotes[a.row.code]?.quote;
-      const qb = isRemovedRow(b.row) || isUnverifiedRow(b.row) ? undefined : quotes[b.row.code]?.quote;
-      const va = qa && Number.isFinite(qa.change) ? qa.change : null;
-      const vb = qb && Number.isFinite(qb.change) ? qb.change : null;
-      if (va === null && vb === null) return a.index - b.index;
-      if (va === null) return 1;
-      if (vb === null) return -1;
-      const diff = options.sortBy === 'change-desc' ? vb - va : va - vb;
-      return diff !== 0 ? diff : a.index - b.index;
-    }
-    if (options.sortBy === 'volume-desc') {
-      const qa = isRemovedRow(a.row) || isUnverifiedRow(a.row) ? undefined : quotes[a.row.code]?.quote;
-      const qb = isRemovedRow(b.row) || isUnverifiedRow(b.row) ? undefined : quotes[b.row.code]?.quote;
+    // context-first
+    const diff = contextScore(b.row.code) - contextScore(a.row.code);
+    return diff !== 0 ? diff : a.index - b.index;
+  });
+
+  return indexed.map(item => item.row);
+}
+
+/**
+ * 현재 페이지 표시 행(`pageRows`, 최대 8종목)에만 시세 기반 정렬(`change-desc`/`change-asc`/`volume-desc`)을
+ * 원본 배열 무변이로 적용한다. 수신된 유효 시세 행을 우선 배치하며 비-시세 정렬 시 원래 순서를 그대로 반환한다.
+ */
+export function sortPageRowsByQuote(
+  pageRows: readonly MarketRow[],
+  sortBy: MarketSortBy,
+  quotes: Record<string, QuoteState>,
+): MarketRow[] {
+  if (!isQuoteSortBy(sortBy)) {
+    return [...pageRows];
+  }
+
+  const indexed = pageRows.map((row, index) => ({ row, index }));
+  indexed.sort((a, b) => {
+    const qa = isRemovedRow(a.row) || isUnverifiedRow(a.row) ? undefined : quotes[a.row.code]?.quote;
+    const qb = isRemovedRow(b.row) || isUnverifiedRow(b.row) ? undefined : quotes[b.row.code]?.quote;
+
+    if (sortBy === 'volume-desc') {
       const va = qa?.volume !== undefined && Number.isFinite(qa.volume) ? qa.volume : null;
       const vb = qb?.volume !== undefined && Number.isFinite(qb.volume) ? qb.volume : null;
       if (va === null && vb === null) return a.index - b.index;
@@ -558,8 +607,13 @@ export function filterAndSortMarketRows(
       const diff = vb - va;
       return diff !== 0 ? diff : a.index - b.index;
     }
-    // context-first
-    const diff = contextScore(b.row.code) - contextScore(a.row.code);
+
+    const va = qa && Number.isFinite(qa.change) ? qa.change : null;
+    const vb = qb && Number.isFinite(qb.change) ? qb.change : null;
+    if (va === null && vb === null) return a.index - b.index;
+    if (va === null) return 1;
+    if (vb === null) return -1;
+    const diff = sortBy === 'change-desc' ? vb - va : va - vb;
     return diff !== 0 ? diff : a.index - b.index;
   });
 
@@ -694,12 +748,15 @@ export const QUOTE_ERROR_KIND_LABELS: Record<QuoteErrorKind, string> = {
   other: '기타 조회 실패',
 };
 
-/** 시세 오류 메시지를 고정 분류 코드로 매핑한다(자유 원문 문자열 0바이트 보존). */
+/**
+ * 시세 오류 메시지를 구체 패턴 기반 고정 분류 코드로 매핑한다(자유 원문 문자열 0바이트 보존).
+ * 광범위 키워드(`/시간/`, `/실패/`, `/초과/`)로 인한 오분류를 피한다.
+ */
 export function classifyQuoteError(message: string): QuoteErrorKind {
-  if (/한도|초과|rate/i.test(message)) return 'rate-limit';
-  if (/일치하지/i.test(message)) return 'mismatch';
-  if (/연결|네트워크|미연결|인증|실패/i.test(message)) return 'connection';
-  if (/지연|시간|timeout/i.test(message)) return 'timeout';
+  if (/종목코드.*일치하지|code\s*mismatch/i.test(message)) return 'mismatch';
+  if (/호출\s*한도|한도\s*초과|초당\s*거래건수|rate\s*limit|too\s*many\s*requests|\b429\b/i.test(message)) return 'rate-limit';
+  if (/시간\s*초과|응답\s*지연|timeout|timed\s*out|aborted/i.test(message)) return 'timeout';
+  if (/연결|네트워크|미연결|인증|network|fetch|econnrefused/i.test(message)) return 'connection';
   return 'other';
 }
 
@@ -707,6 +764,12 @@ export function classifyQuoteError(message: string): QuoteErrorKind {
 export function sanitizeSha256Prefix(sha256: string | null | undefined): string | null {
   if (!sha256 || typeof sha256 !== 'string') return null;
   return /^[a-f0-9]{64}$/i.test(sha256) ? sha256.slice(0, 12).toLowerCase() : null;
+}
+
+/** 증권그룹 필터를 화이트리스트(`all` 또는 2~6자리 대문자 영숫자 코드)로 정제한다. */
+export function sanitizeGroupFilter(group: string): string {
+  if (group === 'all') return 'all';
+  return /^[A-Z0-9]{2,6}$/.test(group) ? group : 'custom';
 }
 
 /** 마스터 출처별 진단 요약. */
@@ -872,8 +935,9 @@ export function computePageQuoteQuality(
     }
 
     receivedCount += 1;
-    if (state.quote.change > 0) risingCount += 1;
-    else if (state.quote.change < 0) fallingCount += 1;
+    const normalizedChange = normalizeSignedZero(state.quote.change);
+    if (normalizedChange > 0) risingCount += 1;
+    else if (normalizedChange < 0) fallingCount += 1;
     else flatCount += 1;
 
     if (state.error) {
@@ -932,6 +996,8 @@ export interface MarketRadarSummary {
     alphanumeric: number;
     watchlist: number | null;
     held: number | null;
+    heldCurrent: number | null;
+    heldKisStale: number | null;
     strategy: number | null;
   };
   sectors: SectorDistributionItem[];
@@ -939,10 +1005,12 @@ export interface MarketRadarSummary {
   groups: GroupDistributionItem[];
 }
 
-/** 마스터·수신 시세·계좌 맥락 기반으로 주의 종목 건수와 KRX 섹터·증권그룹 분포를 집계한다. */
+/**
+ * 마스터·계좌 맥락 기반으로 주의 종목 건수와 KRX 섹터·증권그룹 분포를 집계한다.
+ * 보유 건수는 최신 확인 보유(`heldCurrent`)와 KIS 이전 보유(`heldKisStale`)를 분리 집계한다.
+ */
 export function computeMarketRadar(
   data: MasterDataSnapshot,
-  quotes: Record<string, QuoteState>,
   context: MarketAccountContext,
 ): MarketRadarSummary {
   let halted = 0;
@@ -950,6 +1018,8 @@ export function computeMarketRadar(
   let alphanumeric = 0;
   let watchlist = 0;
   let held = 0;
+  let heldCurrent = 0;
+  let heldKisStale = 0;
   let strategy = 0;
   let unassignedSectorCount = 0;
 
@@ -957,14 +1027,17 @@ export function computeMarketRadar(
   const groupMap = new Map<string, number>();
 
   for (const inst of data.instruments) {
-    const quote = quotes[inst.code]?.quote;
-    if (isRowHalted(inst, quote)) halted += 1;
-    if (isRowLiquidation(inst, quote)) liquidation += 1;
+    if (isRowHalted(inst)) halted += 1;
+    if (isRowLiquidation(inst)) liquidation += 1;
     if (!isNumericSixCode(inst.code)) alphanumeric += 1;
 
     if (context.watchlistSet.has(inst.code)) watchlist += 1;
-    if (context.available && context.anyHeldCodes.has(inst.code)) held += 1;
-    if (context.available && context.strategyLinkedCodes.has(inst.code)) strategy += 1;
+    if (context.available) {
+      if (context.anyHeldCodes.has(inst.code)) held += 1;
+      if (context.currentHeldCodes.has(inst.code)) heldCurrent += 1;
+      if (context.kisStaleHeldCodes.has(inst.code)) heldKisStale += 1;
+      if (context.strategyLinkedCodes.has(inst.code)) strategy += 1;
+    }
 
     if (inst.sector && inst.sector.trim()) {
       sectorMap.set(inst.sector, (sectorMap.get(inst.sector) ?? 0) + 1);
@@ -979,8 +1052,12 @@ export function computeMarketRadar(
 
   for (const rem of data.removed) {
     if (context.watchlistSet.has(rem.code)) watchlist += 1;
-    if (context.available && context.anyHeldCodes.has(rem.code)) held += 1;
-    if (context.available && context.strategyLinkedCodes.has(rem.code)) strategy += 1;
+    if (context.available) {
+      if (context.anyHeldCodes.has(rem.code)) held += 1;
+      if (context.currentHeldCodes.has(rem.code)) heldCurrent += 1;
+      if (context.kisStaleHeldCodes.has(rem.code)) heldKisStale += 1;
+      if (context.strategyLinkedCodes.has(rem.code)) strategy += 1;
+    }
   }
 
   const total = data.instruments.length;
@@ -1010,6 +1087,8 @@ export function computeMarketRadar(
       alphanumeric,
       watchlist: context.available ? watchlist : null,
       held: context.available ? held : null,
+      heldCurrent: context.available ? heldCurrent : null,
+      heldKisStale: context.available ? heldKisStale : null,
       strategy: context.available ? strategy : null,
     },
     sectors,
@@ -1143,7 +1222,7 @@ export function buildMarketHudCards(input: {
     };
   })();
 
-  // 4) 계좌 · 관심 · 전략 연계
+  // 4) 계좌 · 관심 · 전략 연계 (KIS 최신 보유 vs KIS 이전 보유 분리)
   const accountCard: MarketHudCard = (() => {
     if (!available) {
       return {
@@ -1155,22 +1234,31 @@ export function buildMarketHudCards(input: {
         sub: '로컬 서버 오프라인 · 관심·DEMO/KIS 보유·전략 연계 미확인',
       };
     }
+
+    const isStaleKis = context.kisFreshness.freshness === 'stale-previous';
+    const hasStaleKisHoldings = isStaleKis && context.kisStaleHeldCodes.size > 0;
+    const value = hasStaleKisHoldings
+      ? `관심 ${context.watchlistSet.size} · 최신 보유 ${context.currentHeldCodes.size} (KIS 이전 ${context.kisStaleHeldCodes.size}) · 전략 ${context.strategyLinkedCodes.size}`
+      : `관심 ${context.watchlistSet.size} · 보유 ${context.currentHeldCodes.size} · 전략 ${context.strategyLinkedCodes.size}`;
+
     const kisLabel = context.kisFreshness.isCurrent
-      ? `KIS 보유 ${context.kisHeldCodes.size}`
-      : context.kisFreshness.hasBalance
-        ? `KIS 이전 보유 ${context.kisHeldCodes.size}`
+      ? `KIS 보유 ${context.kisCurrentHeldCodes.size}`
+      : isStaleKis
+        ? `KIS 이전 보유 ${context.kisStaleHeldCodes.size} (최신 아님)`
         : `KIS ${context.kisFreshness.phaseLabel}`;
-    const tone: MarketHudTone = context.kisFreshness.freshness === 'stale-previous'
+
+    const tone: MarketHudTone = isStaleKis
       ? 'warn'
       : context.kisFreshness.isCurrent
         ? 'ok'
         : 'neutral';
+
     return {
       id: 'account',
       label: '계좌 · 관심 · 전략 연계',
-      sourceLabel: context.kisFreshness.isCurrent ? '로컬 · KIS 최신' : '로컬 정상',
+      sourceLabel: context.kisFreshness.isCurrent ? '로컬 · KIS 최신' : isStaleKis ? 'KIS 이전 잔고' : '로컬 정상',
       tone,
-      value: `관심 ${context.watchlistSet.size} · 보유 ${context.anyHeldCodes.size} · 전략 ${context.strategyLinkedCodes.size}`,
+      value,
       sub: `DEMO 보유 ${context.demoHeldCodes.size} · ${kisLabel} · 연결 종목 ${context.strategyLinkedCodes.size}개`,
     };
   })();
@@ -1180,7 +1268,7 @@ export function buildMarketHudCards(input: {
 
 /**
  * 시장 탐색 로컬 진단 스냅샷 화이트리스트 JSON 계약.
- * 비밀값·토큰·계좌번호·주문번호(`brokerId`·`requestId`)·자유 오류 원문 0바이트 포함을 강제한다.
+ * 비밀값·토큰·계좌번호·주문번호(`brokerId`·`requestId`)·자유 오류 원문·검색 원문을 설계상 제외한다.
  */
 export interface MarketDiagnosticPayload {
   schema: 'gon-stock03.market-diagnostic.v1';
@@ -1231,21 +1319,12 @@ export interface MarketDiagnosticPayload {
     } | null;
   };
   securityBoundary: {
-    secretBytesExported: 0;
-    accountNumberBytesExported: 0;
-    brokerIdBytesExported: 0;
-    requestIdBytesExported: 0;
-    freeTextErrorBytesExported: 0;
+    whitelistOnly: true;
+    excludedCategories: readonly (typeof DIAGNOSTIC_EXCLUDED_CATEGORIES)[number][];
   };
 }
 
 const VALID_MARKET_FILTERS = new Set(['전체', 'KOSPI', 'KOSDAQ', 'ETF']);
-
-/** 그룹 필터를 화이트리스트(`all` 또는 짧은 대문자 영숫자 코드)로 정제한다. */
-function sanitizeGroupFilter(group: string): string {
-  if (group === 'all') return 'all';
-  return /^[A-Z0-9]{2,6}$/.test(group) ? group : 'custom';
-}
 
 /** 로컬 진단 스냅샷 입력. */
 export interface MarketDiagnosticInput {
@@ -1344,11 +1423,8 @@ export function buildMarketDiagnosticPayload(input: MarketDiagnosticInput): Mark
       kis: kisSummary,
     },
     securityBoundary: {
-      secretBytesExported: 0,
-      accountNumberBytesExported: 0,
-      brokerIdBytesExported: 0,
-      requestIdBytesExported: 0,
-      freeTextErrorBytesExported: 0,
+      whitelistOnly: true,
+      excludedCategories: [...DIAGNOSTIC_EXCLUDED_CATEGORIES],
     },
   };
 }
@@ -1403,6 +1479,6 @@ export function buildMarketDiagnosticMarkdown(payload: MarketDiagnosticPayload):
     accountLine,
     kisLine,
     '- 읽기·쓰기 경계: 탐색·필터·정렬·도움말·진단 백업은 서버 상태 무변경 · 자동 조회는 현재 페이지 최대 8종목 POST /api/market/quote 조회 전용 · 상태 변경은 명시 클릭의 POST /api/watchlist, POST /api/data/master/refresh 2종',
-    '- 보안 경계: 비밀값·토큰·계좌번호·주문번호(brokerId·requestId)·자유 오류 원문 0바이트 포함',
+    '- 보안 경계: 화이트리스트 필드만 직렬화 (비밀값·토큰·계좌번호·주문번호(brokerId·requestId)·자유 오류 원문·검색 원문 제외)',
   ].join('\n');
 }

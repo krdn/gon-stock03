@@ -810,3 +810,94 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     expect(errors).toEqual([]);
   });
 }
+
+test('시세 기반 정렬(등락률·거래량)은 1·2페이지 호출 상한(8건/4건)과 행 집합을 유지하며 되먹임 재조회 0건을 보장한다', async ({ page }) => {
+  const quoteFixture: Record<string, { change: number; volume: number }> = {
+    '00088K': { change: -0.001, volume: 150_000 }, // 극소 음수 -0.00% 방지 검증 포함
+    '005930': { change: 3.4, volume: 800_000 },
+    '035420': { change: -1.2, volume: 220_000 },
+    '069500': { change: 1.1, volume: 950_000 },
+    '247540': { change: -3.5, volume: 40_000 },
+    '300000': { change: 0.2, volume: 300_000 },
+    '300001': { change: 5.8, volume: 120_000 },
+    '300002': { change: -0.4, volume: 500_000 },
+    // 2페이지 활성 4종목 (999999는 마스터 제외로 조회 대상 아님)
+    '300003': { change: -2.0, volume: 50_000 },
+    '300004': { change: 4.5, volume: 10_000 },
+    '300005': { change: 0.5, volume: 900_000 },
+    '300006': { change: -0.5, volume: 300_000 },
+  };
+  await setup(page);
+  const calls: string[] = [];
+  await page.route('**/api/market/quote', async route => {
+    const { code } = route.request().postDataJSON() as { code: string };
+    calls.push(code);
+    const fx = quoteFixture[code] ?? { change: 0, volume: 1000 };
+    await route.fulfill({ json: { quote: { ...quote(code), change: fx.change, volume: fx.volume } } });
+  });
+
+  await page.goto('/market');
+  await expect(page.getByText('검색 결과 13개', { exact: true })).toBeVisible();
+
+  // 1페이지: change-desc 활성화 상태에서 1라운드(정확히 8건)로 수렴, 중복 재시작 0건
+  await page.getByRole('button', { name: /고급 필터 · 정렬/ }).click();
+  const sortSelect = page.getByRole('combobox', { name: '정렬 기준', exact: true });
+  await sortSelect.selectOption('change-desc');
+  await expect.poll(() => calls.length).toBe(8);
+  await page.waitForTimeout(600);
+  expect(calls.length).toBe(8);
+  // 1페이지 최고 등락률 300001 (+5.80%)가 최상단, 극소 음수 -0.001은 -0.00%로 표시되지 않음
+  await expect(page.locator('tbody tr').first()).toContainText('300001');
+  await expect(page.locator('tbody tr').filter({ hasText: '한화우' })).not.toContainText('-0.00%');
+
+  // 2페이지로 이동 -> page 2 활성 4종목만 1라운드(정확히 4건) 조회, 1페이지로 밀림 0건
+  calls.length = 0;
+  await page.getByRole('button', { name: '다음 페이지', exact: true }).click();
+  await expect(page.getByText('2 / 2페이지', { exact: true })).toBeVisible();
+  await expect.poll(() => calls.length).toBe(4);
+  await page.waitForTimeout(600);
+  expect(calls.length).toBe(4);
+  expect(calls).toEqual(['300003', '300004', '300005', '300006']);
+  expect(calls).not.toContain('999999');
+
+  // 2페이지 유지 및 행 코드 집합 불변 + change-desc 순서 검증
+  await expect(page.getByText('2 / 2페이지', { exact: true })).toBeVisible();
+  const page2ChangeOrder = await page.locator('tbody tr button.market-name').evaluateAll(els =>
+    els.map(el => el.id.replace('market-open-', '')),
+  );
+  expect(page2ChangeOrder).toEqual(['300004', '300005', '300006', '300003', '999999']);
+
+  // volume-desc 전환 시 추가 /api/market/quote 호출 0건 + 현재 페이지 거래량 내림차순 정렬
+  await sortSelect.selectOption('volume-desc');
+  await page.waitForTimeout(500);
+  expect(calls.length).toBe(4);
+  await expect(page.getByText('2 / 2페이지', { exact: true })).toBeVisible();
+  const page2VolOrder = await page.locator('tbody tr button.market-name').evaluateAll(els =>
+    els.map(el => el.id.replace('market-open-', '')),
+  );
+  expect(page2VolOrder).toEqual(['300005', '300006', '300003', '300004', '999999']);
+});
+
+test('/watchlist 390px 모바일은 가로 오버플로 0px와 /market 전용 관제·도움말 UI 미노출을 유지한다', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state = snapshot();
+  state.watchlist = ['00088K', '005930'];
+  await setup(page, state);
+
+  await page.goto('/watchlist');
+  const first = page.locator('tbody tr').first();
+  await expect(first).toBeVisible();
+  await expect(first).toBeInViewport({ ratio: 0.95 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  expect(await page.locator('.table-scroll').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+
+  // /market 전용 위젯 0건 부정 단언
+  await expect(page.getByRole('button', { name: '사용방법 도움말', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: '시장 탐색 사용방법 도움말' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /고급 필터 · 정렬/ })).toHaveCount(0);
+  await expect(page.getByRole('navigation', { name: '시장 탐색 빠른 이동' })).toHaveCount(0);
+  await expect(page.locator('#market-hud')).toHaveCount(0);
+  await expect(page.locator('#market-radar')).toHaveCount(0);
+  await expect(page.locator('#market-diagnostics')).toHaveCount(0);
+  await expect(page.locator('#market-backup')).toHaveCount(0);
+});

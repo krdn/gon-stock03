@@ -5,6 +5,7 @@ import type { ConnectionState, DataStatus, KisQuote, State } from '../shared/mod
 import type { MasterDataSnapshot } from '../shared/market-data.ts';
 import { disconnectedConnection, emptyStatus } from '../shared/status.ts';
 import {
+  DIAGNOSTIC_EXCLUDED_CATEGORIES,
   MAX_VALID_SERVER_NOW_MS,
   buildAccountCodeContext,
   buildMarketDiagnosticMarkdown,
@@ -24,7 +25,10 @@ import {
   formatServerNowKst,
   formatSignedPct,
   getValidServerNow,
+  normalizeSignedZero,
+  sanitizeGroupFilter,
   sanitizeSha256Prefix,
+  sortPageRowsByQuote,
   type MarketRow,
   type QuoteState,
 } from '../src/pages/market-explorer-helpers.ts';
@@ -111,7 +115,7 @@ test('getValidServerNow·formatServerNowKst·formatServerFileStamp는 경계값�
   }
 });
 
-test('다차원 필터·ISIN·KRX 섹터 검색·정렬(수신 우선)은 원본 배열을 변이하지 않고 정확히 동작한다', () => {
+test('filterAndSortMarketRows는 quotes 무의존 다차원 필터·비시세 정렬을 수행하고 sortPageRowsByQuote는 현재 페이지만 정렬한다', () => {
   const master = sampleMaster();
   const rows: MarketRow[] = [...master.instruments, ...master.removed];
   const beforeCodes = rows.map(r => r.code);
@@ -143,69 +147,95 @@ test('다차원 필터·ISIN·KRX 섹터 검색·정렬(수신 우선)은 원본
   assert.deepEqual(stratCounts.get('005930'), { total: 1, active: 0 });
   assert.deepEqual(stratCounts.get('395400'), { total: 1, active: 0 });
 
-  const quotes: Record<string, QuoteState> = {
-    '005930': { quote: sampleQuote('005930', { change: 2.5, volume: 500_000 }) },
-    '035420': { quote: sampleQuote('035420', { change: -1.8, volume: 900_000 }) },
-    '069500': { quote: sampleQuote('069500', { change: 0.4, volume: 200_000 }) },
-  };
-
   // ISIN 검색
-  const isinHit = filterAndSortMarketRows(rows, { market: '전체', query: 'KR7035420', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx);
+  const isinHit = filterAndSortMarketRows(rows, { market: '전체', query: 'KR7035420', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx);
   assert.deepEqual(isinHit.map(r => r.code), ['035420']);
 
   // KRX 마스터 섹터 검색
-  const sectorSearch = filterAndSortMarketRows(rows, { market: '전체', query: '전기전자', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx);
+  const sectorSearch = filterAndSortMarketRows(rows, { market: '전체', query: '전기전자', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx);
   assert.deepEqual(sectorSearch.map(r => r.code), ['005930', '247540']);
 
   // 상태 필터: 거래정지 / 정리매매 / 마스터 제외 / 영문 코드 / 보유종목 / 전략 연결
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'halted', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'halted', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx).map(r => r.code),
     ['247540'],
   );
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'liquidation', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'liquidation', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx).map(r => r.code),
     ['395400'],
   );
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'removed', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'removed', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx).map(r => r.code),
     ['999999'],
   );
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'alphanumeric', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'alphanumeric', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx).map(r => r.code),
     ['00088K'],
   );
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'held', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'held', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx).map(r => r.code),
     ['005930', '035420'],
   );
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'strategy', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'strategy', groupFilter: 'all', sectorFilter: 'all', sortBy: 'default' }, ctx).map(r => r.code),
     ['005930', '035420', '069500', '395400'],
   );
 
   // 증권그룹 & 섹터 필터
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'RT', sectorFilter: 'all', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'RT', sectorFilter: 'all', sortBy: 'default' }, ctx).map(r => r.code),
     ['395400'],
   );
   assert.deepEqual(
-    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: '금융', sortBy: 'default' }, quotes, ctx).map(r => r.code),
+    filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: '금융', sortBy: 'default' }, ctx).map(r => r.code),
     ['00088K'],
   );
 
-  // 등락률 높은 순 / 낮은 순 / 거래량 많은 순: 수신 종목 우선 배치
-  const changeDesc = filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'change-desc' }, quotes, ctx);
-  assert.deepEqual(changeDesc.slice(0, 3).map(r => r.code), ['005930', '069500', '035420']);
-
-  const changeAsc = filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'change-asc' }, quotes, ctx);
-  assert.deepEqual(changeAsc.slice(0, 3).map(r => r.code), ['035420', '069500', '005930']);
-
-  const volDesc = filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'volume-desc' }, quotes, ctx);
-  assert.deepEqual(volDesc.slice(0, 3).map(r => r.code), ['035420', '005930', '069500']);
+  // 시세 정렬 선택 시 전체 filtered는 안정적인 마스터 순서를 그대로 유지(되먹임 루프 차단)
+  for (const quoteSort of ['change-desc', 'change-asc', 'volume-desc'] as const) {
+    const kept = filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: quoteSort }, ctx);
+    assert.deepEqual(kept.map(r => r.code), beforeCodes);
+  }
 
   // 관심·보유 우선 정렬: 보유+전략(5점) > 관심+전략(3점) > 관심(2점) > 전략(1점) > 나머지(0점)
-  const ctxFirst = filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'context-first' }, quotes, ctx);
+  const ctxFirst = filterAndSortMarketRows(rows, { market: '전체', query: '', statusFilter: 'all', groupFilter: 'all', sectorFilter: 'all', sortBy: 'context-first' }, ctx);
   assert.deepEqual(ctxFirst.slice(0, 4).map(r => r.code), ['005930', '035420', '069500', '00088K']);
+
+  // sortPageRowsByQuote: 현재 페이지 표시 행만 정렬, 수신 우선, removed/unverified 후순위, 원본 무변이
+  const pageSample: MarketRow[] = [
+    ...master.instruments.slice(0, 4),
+    master.removed[0],
+    { code: '888888', name: '미확인 종목', unverified: true },
+  ];
+  const pageBefore = pageSample.map(r => r.code);
+  const quotes: Record<string, QuoteState> = {
+    '005930': { quote: sampleQuote('005930', { change: 2.5, volume: 500_000 }) },
+    '035420': { quote: sampleQuote('035420', { change: -1.8, volume: 900_000 }) },
+    '069500': { quote: sampleQuote('069500', { change: 0.4, volume: 200_000 }) },
+    '999999': { quote: sampleQuote('999999', { change: 99.9, volume: 9_999_999 }) }, // removed는 시세 무시
+  };
+
+  assert.deepEqual(
+    sortPageRowsByQuote(pageSample, 'default', quotes).map(r => r.code),
+    pageBefore,
+  );
+  assert.deepEqual(
+    sortPageRowsByQuote(pageSample, 'name-asc', quotes).map(r => r.code),
+    pageBefore,
+  );
+  assert.deepEqual(
+    sortPageRowsByQuote(pageSample, 'change-desc', quotes).map(r => r.code),
+    ['005930', '069500', '035420', '00088K', '999999', '888888'],
+  );
+  assert.deepEqual(
+    sortPageRowsByQuote(pageSample, 'change-asc', quotes).map(r => r.code),
+    ['035420', '069500', '005930', '00088K', '999999', '888888'],
+  );
+  assert.deepEqual(
+    sortPageRowsByQuote(pageSample, 'volume-desc', quotes).map(r => r.code),
+    ['035420', '005930', '069500', '00088K', '999999', '888888'],
+  );
+  assert.deepEqual(pageSample.map(r => r.code), pageBefore);
 
   // 활성 고급 필터 수 & 증권그룹 한글 라벨
   assert.equal(countActiveAdvancedControls({ statusFilter: 'halted', groupFilter: 'ST', sectorFilter: 'all', sortBy: 'change-desc' }), 3);
@@ -218,7 +248,16 @@ test('다차원 필터·ISIN·KRX 섹터 검색·정렬(수신 우선)은 원본
   assert.deepEqual(rows.map(r => r.code), beforeCodes);
 });
 
-test('일일 가격 밴드 계산은 정상·상한가·하한가·무효 경계(upper<=lower, tickSize<=0) 및 -0.00% 방지를 정확히 처리한다', () => {
+test('normalizeSignedZero·computeDailyPriceBand는 극소 음수 -0.00% 방지와 price<=0·NaN 경계를 안전하게 처리한다', () => {
+  // normalizeSignedZero: -0 / -0.001 / -0.0049 -> +0, -0.005 -> 유지, 비유한 -> 0
+  assert.equal(Object.is(normalizeSignedZero(-0), 0), true);
+  assert.equal(Object.is(normalizeSignedZero(-0.001), 0), true);
+  assert.equal(Object.is(normalizeSignedZero(-0.0049), 0), true);
+  assert.equal(normalizeSignedZero(-0.005), -0.005);
+  assert.equal(normalizeSignedZero(-1.25), -1.25);
+  assert.equal(Object.is(normalizeSignedZero(NaN), 0), true);
+  assert.equal(Object.is(normalizeSignedZero(Infinity), 0), true);
+
   assert.equal(formatSignedPct(-0.004).text, '0.00%');
   assert.equal(formatSignedPct(-0.004).tone, '');
   assert.equal(formatSignedPct(0.004).text, '0.00%');
@@ -254,15 +293,57 @@ test('일일 가격 밴드 계산은 정상·상한가·하한가·무효 경계
   assert.equal(invalidBand.positionPct, null);
   assert.equal(invalidBand.tickSizeText, '미제공');
   assert.equal(invalidBand.estimatedTurnoverText, '미제공');
+
+  // price <= 0 및 NaN 경계 테스트
+  for (const badPrice of [0, -100, Number.NaN]) {
+    const res = computeDailyPriceBand(sampleQuote('005930', { price: badPrice, volume: 1000 }));
+    assert.equal(res.valid, false);
+    assert.equal(res.price, null);
+    assert.equal(res.positionPct, null);
+    assert.equal(res.estimatedTurnover, null);
+    assert.equal(res.estimatedTurnoverText, '계산 불가');
+    assert.equal(res.distanceToUpperPct.text, '미제공');
+  }
+  const allNan = computeDailyPriceBand(sampleQuote('005930', { price: Number.NaN, upper: Number.NaN, lower: Number.NaN, tickSize: Number.NaN, volume: Number.NaN }));
+  assert.equal(allNan.valid, false);
+  assert.equal(allNan.tickSizeText, '미제공');
+  assert.equal(allNan.estimatedTurnoverText, '계산 불가');
 });
 
-test('KIS 잔고 신선도 5단계(ready·stale·loading·error·partial)와 오프라인(!available) 분기를 정확히 구분한다', () => {
+test('classifyQuoteError는 오분류 없이 구체 패턴으로 오류를 분류하고 sanitizeGroupFilter는 비정상 입력을 차단한다', () => {
+  // 정상 분류
+  assert.equal(classifyQuoteError('KIS 모의 호출 한도 초과'), 'rate-limit');
+  assert.equal(classifyQuoteError('HTTP 429 Too Many Requests'), 'rate-limit');
+  assert.equal(classifyQuoteError('초당 거래건수를 초과했습니다'), 'rate-limit');
+  assert.equal(classifyQuoteError('현재가 응답의 종목코드가 일치하지 않습니다.'), 'mismatch');
+  assert.equal(classifyQuoteError('요청 시간 초과'), 'timeout');
+  assert.equal(classifyQuoteError('Request timed out'), 'timeout');
+  assert.equal(classifyQuoteError('현재가 조회에 실패했습니다. 연결을 확인하세요.'), 'connection');
+  assert.equal(classifyQuoteError('KIS 네트워크 오류'), 'connection');
+
+  // 오분류 방지(광범위 /시간/·/초과/·/실패/가 잘못 분류되지 않아야 함)
+  assert.equal(classifyQuoteError('장 운영 시간이 아닙니다'), 'other');
+  assert.equal(classifyQuoteError('최대 주문 금액 초과'), 'other');
+  assert.equal(classifyQuoteError('파싱 실패'), 'other');
+  assert.equal(classifyQuoteError('현재가 응답을 확인하지 못했습니다. 다시 조회하세요.'), 'other');
+
+  // sanitizeGroupFilter 정상 및 비정상/카나리 입력 차단
+  assert.equal(sanitizeGroupFilter('all'), 'all');
+  assert.equal(sanitizeGroupFilter('ST'), 'ST');
+  assert.equal(sanitizeGroupFilter('EF'), 'EF');
+  assert.equal(sanitizeGroupFilter('RT'), 'RT');
+  for (const bad of ['', 'A', 'st', 'TOO_LONG_GROUP', 'CANARY_SECRET', 'ST;DROP']) {
+    assert.equal(sanitizeGroupFilter(bad), 'custom');
+  }
+});
+
+test('KIS 잔고 신선도 5단계(ready·stale·loading·error·partial)·none 분기·오프라인과 HUD/레이더 KIS 이전 보유 구분을 검증한다', () => {
   const fixedIso = '2026-11-29T01:02:03.000Z';
   const baseConn: ConnectionState = {
     ...disconnectedConnection(true),
     connected: true,
     status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, observedAt: fixedIso, lastSuccessAt: fixedIso, pages: 1 },
-    balance: { cash: 100_000, totalEquity: 200_000, positions: [{ code: '005930', name: '삼성전자', qty: 1, average: 70_000, price: 75_000 }] },
+    balance: { cash: 100_000, totalEquity: 200_000, positions: [{ code: '035420', name: 'NAVER', qty: 2, average: 200_000, price: 210_000 }] },
   };
 
   // 1) ready + complete + connected -> current
@@ -286,7 +367,57 @@ test('KIS 잔고 신선도 5단계(ready·stale·loading·error·partial)와 오
     assert.match(res.note, /이전 전체 성공값 · 최신 아님/);
   }
 
-  // 3) 오프라인(!available) -> unknown + 보유종목 미표시
+  // 3) none 분기 (available=true, balance 없음)
+  const noneDisconnected = evaluateKisBalanceFreshness(true, disconnectedConnection(false));
+  assert.equal(noneDisconnected.freshness, 'none');
+  assert.equal(noneDisconnected.hasBalance, false);
+  assert.equal(noneDisconnected.note, '잔고 조회 전');
+
+  for (const phase of ['loading', 'error', 'partial'] as const) {
+    const res = evaluateKisBalanceFreshness(true, {
+      ...disconnectedConnection(true),
+      balance: undefined,
+      status: { ...emptyStatus('kis-paper'), phase, complete: false },
+    });
+    assert.equal(res.freshness, 'none');
+    assert.equal(res.hasBalance, false);
+    assert.match(res.note, /잔고 미확인/);
+  }
+
+  // 4) KIS stale-previous 보유 시 HUD/레이더에서 최신 보유 vs KIS 이전 보유 분리 집계
+  const state = initialState();
+  state.positions = [{ code: '005930', qty: 1, average: 70_000 }];
+  const staleConn: ConnectionState = {
+    ...baseConn,
+    connected: false,
+    status: { ...baseConn.status, phase: 'stale', complete: false },
+  };
+  const staleCtx = buildAccountCodeContext(true, state, staleConn, ['005930']);
+  assert.equal(staleCtx.currentHeldCodes.size, 1); // DEMO 005930만 최신 보유
+  assert.equal(staleCtx.kisStaleHeldCodes.size, 1); // KIS 이전 035420 분리
+  assert.equal(staleCtx.anyHeldCodes.size, 2);
+
+  const master = sampleMaster(fixedIso);
+  const radar = computeMarketRadar(master, staleCtx);
+  assert.equal(radar.caution.held, 2);
+  assert.equal(radar.caution.heldCurrent, 1);
+  assert.equal(radar.caution.heldKisStale, 1);
+
+  const hud = buildMarketHudCards({
+    available: true,
+    loadingMaster: false,
+    masterError: false,
+    validServerNow: Date.parse(fixedIso),
+    visible: true,
+    master: computeMasterOverview(master, Date.parse(fixedIso)),
+    pageQuality: computePageQuoteQuality(master.instruments, {}, Date.parse(fixedIso)),
+    radar,
+    context: staleCtx,
+  });
+  assert.match(hud[3].value, /최신 보유 1 \(KIS 이전 1\)/);
+  assert.match(hud[3].sub, /KIS 이전 보유 1 \(최신 아님\)/);
+
+  // 5) 오프라인(!available) -> unknown + 보유종목 미표시
   const offline = evaluateKisBalanceFreshness(false, baseConn);
   assert.equal(offline.available, false);
   assert.equal(offline.isCurrent, false);
@@ -318,8 +449,6 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
 
   assert.equal(sanitizeSha256Prefix(master.sources[0].sha256), 'aaaaaaaaaaaa');
   assert.equal(sanitizeSha256Prefix(master.sources[1].sha256), null);
-  assert.equal(classifyQuoteError('KIS 모의 호출 한도 초과'), 'rate-limit');
-  assert.equal(classifyQuoteError('현재가 응답의 종목코드가 일치하지 않습니다.'), 'mismatch');
 
   const state: State = initialState();
   state.events = [
@@ -343,13 +472,13 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
 
   const quotes: Record<string, QuoteState> = {
     '00088K': { error: `${RAW_QUOTE_ERROR} ${SECRET} ${ACCOUNT_NO}` },
-    '005930': { quote: sampleQuote('005930', { receivedAt: fixedIso }), error: `한도 초과 ${RAW_QUOTE_ERROR}` },
+    '005930': { quote: sampleQuote('005930', { receivedAt: fixedIso }), error: `호출 한도 초과 ${RAW_QUOTE_ERROR}` },
   };
 
   const ctx = buildAccountCodeContext(true, state, connection, ['005930']);
   const overview = computeMasterOverview(master, fixedMs);
   const pageQuality = computePageQuoteQuality(master.instruments, quotes, fixedMs);
-  const radar = computeMarketRadar(master, quotes, ctx);
+  const radar = computeMarketRadar(master, ctx);
 
   const payload = buildMarketDiagnosticPayload({
     available: true,
@@ -364,7 +493,7 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
     context: ctx,
     marketFilter: '전체',
     statusFilter: 'all',
-    groupFilter: 'all',
+    groupFilter: `BAD_${SECRET}`,
     sectorFilter: `섹터_${SECRET}`,
     searchQuery: `${SECRET} ${ACCOUNT_NO}`,
     sortBy: 'default',
@@ -374,6 +503,10 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
     visible: true,
     reading: false,
   });
+
+  assert.equal(payload.currentView.groupFilter, 'custom');
+  assert.equal(payload.securityBoundary.whitelistOnly, true);
+  assert.deepEqual(payload.securityBoundary.excludedCategories, [...DIAGNOSTIC_EXCLUDED_CATEGORIES]);
 
   const jsonText = JSON.stringify(payload, null, 2);
   const mdText = buildMarketDiagnosticMarkdown(payload);
@@ -386,11 +519,6 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
     assert.equal(out.includes(RAW_QUOTE_ERROR), false, '자유 시세 오류 원문이 유출되지 않아야 함');
     assert.equal(out.includes(RAW_MASTER_ERROR), false, '자유 마스터 오류 원문이 유출되지 않아야 함');
   }
-  assert.equal(payload.securityBoundary.secretBytesExported, 0);
-  assert.equal(payload.securityBoundary.accountNumberBytesExported, 0);
-  assert.equal(payload.securityBoundary.brokerIdBytesExported, 0);
-  assert.equal(payload.securityBoundary.requestIdBytesExported, 0);
-  assert.equal(payload.securityBoundary.freeTextErrorBytesExported, 0);
   assert.equal(payload.accounts.kis?.isCurrent, false);
   assert.equal(payload.accounts.kis?.freshness, 'stale-previous');
   assert.equal(payload.accounts.kis?.phase, 'stale');
@@ -401,7 +529,7 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
   const offlineCtx = buildAccountCodeContext(false, state, connection, []);
   const offlineOverview = computeMasterOverview(master, null);
   const offlineQuality = computePageQuoteQuality(master.instruments, quotes, null);
-  const offlineRadar = computeMarketRadar(master, quotes, offlineCtx);
+  const offlineRadar = computeMarketRadar(master, offlineCtx);
   const offlineHud = buildMarketHudCards({
     available: false,
     loadingMaster: false,
