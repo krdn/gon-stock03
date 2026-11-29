@@ -698,7 +698,7 @@ export function Settings() {
     ? formatKstTime(paperRisk.orders.observedAt)
     : null;
   const hubOrdersReconcileText = !available
-    ? '미대조 (서버 상태 미확인)'
+    ? '미대조 여부 미확인 (서버 상태 미확인)'
     : ordersReconcileStatus === 'reconciled'
       ? (ordersReconciledAtKst ?? '없음')
       : ordersReconcileStatus === 'unreconciled'

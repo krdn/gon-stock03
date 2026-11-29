@@ -1305,7 +1305,7 @@ test('settings blocks false 100% token gauge on missing or future-reverted token
   expect(expiredMissingJson.stages.tokenRemainingPct).toBeNull();
 });
 
-test('settings separates missing paperRisk snapshot from explicit paperRisk.orders === null across hub, JSON, and Markdown', async ({ page }) => {
+test('settings separates missing paperRisk snapshot, explicit paperRisk.orders === null, and offline transition after reconciliation across hub, JSON, and Markdown', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -1319,11 +1319,12 @@ test('settings separates missing paperRisk snapshot from explicit paperRisk.orde
 
   const state = snapshot();
   const now = new Date().toISOString();
+  let offline = false;
   state.status.observedAt = now;
   state.status.lastSuccessAt = now;
   state.paperRisk = undefined;
 
-  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/state', route => (offline ? route.abort() : route.fulfill({ json: state })));
   await page.goto('/settings');
 
   const strategyCard = page.getByLabel('전략 계약 및 데이터 운영 현황', { exact: true });
@@ -1367,6 +1368,31 @@ test('settings separates missing paperRisk snapshot from explicit paperRisk.orde
   await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
   const unreconciledMd = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
   expect(unreconciledMd).toContain('주문 대조 미대조');
+
+  // 3) Online reconciled -> subsequent GET failure (offline) must not assert 미대조 as confirmed
+  state.paperRisk = { day: '20261128', baselineEquity: 10_000_000, unresolvedCount: 0, orders: { observedAt: now, rows: [] } };
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(orderReconcileDd).not.toContainText('미대조');
+  await expect(orderReconcileDd).not.toHaveText('주문 대조 미확인');
+
+  offline = true;
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(orderReconcileDd).toHaveText('미대조 여부 미확인 (서버 상태 미확인)');
+
+  const offlineJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const offlineJson = JSON.parse(await readFile((await (await offlineJsonPromise).path())!, 'utf8'));
+  expect(offlineJson.risk.ordersReconciliation).toEqual({
+    status: 'unknown',
+    reconciled: null,
+    observedAtKst: null,
+  });
+  expect(offlineJson.risk.ordersReconciledAtKst).toBeNull();
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const offlineMd = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+  expect(offlineMd).toContain('주문 대조 미확인');
+  expect(offlineMd).not.toContain('주문 대조 미대조');
 });
 
 test('settings flags inverted sellable > qty as unknown on screen and CSV instead of confirming inverted quantity or 0 locked', async ({ page }) => {
