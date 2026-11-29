@@ -638,3 +638,516 @@ test('running active sync coexists with previous warning block without false act
   await expect(summary.getByTestId('sync-previous-warning')).toHaveCount(0);
   await expect(summary.getByTestId('sync-warning-badge')).toHaveCount(0);
 });
+
+test('4-tab WAI-ARIA help panel toggles, enters on single Tab, navigates with arrow/Home/End and restores focus on Escape', async ({ page }) => {
+  await setup(page);
+  const writes: string[] = [];
+  page.on('request', req => { if (req.method() !== 'GET') writes.push(`${req.method()} ${req.url()}`); });
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const toggle = page.getByRole('button', { name: '사용방법 도움말', exact: true });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('region', { name: '데이터 상태 사용방법 도움말' })).toHaveCount(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const helpRegion = page.getByRole('region', { name: '데이터 상태 사용방법 도움말' });
+  await expect(helpRegion).toBeVisible();
+
+  // 토글 클릭 직후 Tab 1회로 도움말 패널 내부(닫기 버튼)로 진입
+  await page.keyboard.press('Tab');
+  await expect(helpRegion.getByRole('button', { name: '닫기', exact: true })).toBeFocused();
+
+  const tabWorkflow = helpRegion.getByRole('tab', { name: '처음부터 따라하기' });
+  const tabSources = helpRegion.getByRole('tab', { name: '데이터 출처·주가 정책·동기화 티어 사전' });
+  const tabQuality = helpRegion.getByRole('tab', { name: '품질 판정·사유 코드·검증 한계 사전' });
+  const tabFaq = helpRegion.getByRole('tab', { name: '교차 추적·백업·안전 경계·FAQ' });
+
+  await tabWorkflow.focus();
+  await expect(tabWorkflow).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowRight');
+  await expect(tabSources).toBeFocused();
+  await expect(tabSources).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('KIS 공개 종목 마스터');
+
+  await page.keyboard.press('ArrowRight');
+  await expect(tabQuality).toBeFocused();
+  await expect(helpRegion).toContainText('BEFORE_CLOSE_BUFFER');
+
+  await page.keyboard.press('End');
+  await expect(tabFaq).toBeFocused();
+  await expect(tabFaq).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('undated');
+
+  await page.keyboard.press('Home');
+  await expect(tabWorkflow).toBeFocused();
+  await expect(tabWorkflow).toHaveAttribute('aria-selected', 'true');
+
+  // Escape 키로 닫기 및 토글 버튼 포커스 복귀
+  await page.keyboard.press('Escape');
+  await expect(helpRegion).toHaveCount(0);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused();
+  expect(writes).toEqual([]);
+});
+
+test('4-card health HUD handles normal, partial failure, realtime quoteSeconds expiry and problem quick filter', async ({ page }) => {
+  const now = new Date('2026-11-16T01:00:00.000Z');
+  await page.clock.install({ time: now });
+  let elapsed = 0;
+  const state = snapshot();
+  state.realtime = {
+    phase: 'ready',
+    required: true,
+    ordersAllowed: true,
+    message: 'REST 대조 완료',
+    code: '005930',
+    lastQuoteAt: now.toISOString(),
+    lastNoticeAt: null,
+    reconciledAt: now.toISOString(),
+    price: 70000,
+    fresh: true,
+    quoteSeconds: 5,
+  };
+  await page.route('**/api/state', route => {
+    const current = new Date(now.getTime() + elapsed).toISOString();
+    return route.fulfill({
+      json: { ...state, status: { ...state.status, observedAt: current, lastSuccessAt: current } },
+    });
+  });
+
+  const passedRun = run({
+    id: '20000000-0000-4000-8000-000000000001',
+    code: '005930',
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: attemptAt, lastSuccessAt: attemptAt },
+    quality: { ...run().quality, state: 'passed' },
+  });
+  const failedRun = run({
+    id: '20000000-0000-4000-8000-000000000002',
+    code: '000660',
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: attemptAt, lastSuccessAt: attemptAt },
+    quality: { ...run().quality, state: 'failed', missingDates: ['20260106'] },
+  });
+  const latestSync = syncRun({ totalSymbols: 30, succeededSymbols: 29, failedSymbols: 1, status: 'partial', reasonCode: 'CALENDAR_UNVERIFIED' });
+  await page.route('**/api/data/master', route => route.fulfill({ json: master }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory({ latest: latestSync, runs: [latestSync] }) }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [passedRun, failedRun] } }));
+  await page.route('**/api/data/daily/*', route => {
+    const target = [passedRun, failedRun].find(r => route.request().url().endsWith(r.id)) ?? passedRun;
+    return route.fulfill({ json: { run: target, bars: bars.map(b => ({ ...b, code: target.code })) } });
+  });
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const hud = page.getByTestId('data-hud');
+  await expect(hud.getByTestId('hud-card-sync')).toContainText('부분 완료 · 29/30종목 (96%)');
+  await expect(hud.getByTestId('hud-card-master')).toContainText('123종목');
+  await expect(hud.getByTestId('hud-card-daily')).toContainText('2건 · 2종목');
+  await expect(hud.getByTestId('hud-card-daily')).toContainText('통과 1 · 불일치 1');
+  await expect(hud.getByTestId('hud-card-realtime')).toContainText('시세 신선');
+  await expect(hud.getByTestId('hud-card-realtime')).toContainText('실시간 주문 허용');
+
+  // quoteSeconds(5초) 만료 시 실시간 주문 차단 전환
+  const polled = page.waitForResponse('**/api/state');
+  elapsed += 6000;
+  await page.clock.fastForward(6000);
+  await polled;
+  await expect(hud.getByTestId('hud-card-realtime')).toContainText('시세 유효기간 만료');
+  await expect(hud.getByTestId('hud-card-realtime')).toContainText('실시간 주문 차단');
+
+  // "문제 기록만 보기" 퀵 필터 동작
+  await hud.getByRole('button', { name: /문제 기록만 보기/ }).click();
+  await expect(page.getByRole('combobox', { name: '일봉 품질 필터' })).toHaveValue('problem');
+  await expect(page.getByRole('combobox', { name: '일봉 수집 기록' })).toHaveValue(failedRun.id);
+
+  // masterError / runsError 시 0종목·완료 단정 금지 및 미확인 분리 표기
+  await page.route('**/api/data/master', route => route.fulfill({ status: 503, body: 'err' }));
+  await page.route('**/api/data/daily', route => route.fulfill({ status: 503, body: 'err' }));
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(hud.getByTestId('hud-card-master')).toContainText('마스터 미확인');
+  await expect(hud.getByTestId('hud-card-daily')).toContainText('일봉 목록 미확인');
+});
+
+test('master section verifies official source label, copies SHA-256 fingerprint and previews halted/liquidation/removed items', async ({ page }) => {
+  const validSha = 'a'.repeat(64);
+  const fullMaster = {
+    instruments: [
+      { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+      { code: '069500', isin: 'KR7069500007', name: 'KODEX 200', exchange: 'KOSPI', kind: 'etf', group: 'EF' },
+      { code: '111111', isin: 'KR7111111001', name: '거래정지주', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: true },
+      { code: '222222', isin: 'KR7222222002', name: '정리매매주', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', liquidation: true },
+    ],
+    removed: [
+      { code: '333333', isin: 'KR7333333003', name: '상폐제외주', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', removedAt: successAt },
+    ],
+    sources: [
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        phase: 'ready',
+        observedAt: attemptAt,
+        lastSuccessAt: successAt,
+        error: null,
+        sha256: validSha,
+        count: 3,
+      },
+      {
+        exchange: 'KOSDAQ',
+        source: 'https://example.test/master',
+        phase: 'ready',
+        observedAt: attemptAt,
+        lastSuccessAt: successAt,
+        error: null,
+        sha256: 'fixture-hash',
+        count: 1,
+      },
+    ],
+  };
+
+  await setup(page);
+  await page.route('**/api/data/master', route => route.fulfill({ json: fullMaster }));
+  await page.addInitScript(() => {
+    (window as unknown as { __copied?: string }).__copied = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copied?: string }).__copied = text;
+        },
+      },
+    });
+  });
+
+  const writes: string[] = [];
+  page.on('request', req => { if (req.method() !== 'GET') writes.push(req.url()); });
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const masterRegion = page.getByRole('region', { name: '공개 마스터 상태' });
+  await expect(masterRegion).toContainText('KIS 공개 종목 마스터');
+  await expect(masterRegion).toContainText('합성 예시 목록');
+  await expect(masterRegion).toContainText(`SHA-256 ${validSha.slice(0, 12)}`);
+  await expect(masterRegion.getByTestId('master-summary-bar')).toContainText('주식 3');
+  await expect(masterRegion.getByTestId('master-summary-bar')).toContainText('ETF 1');
+  await expect(masterRegion.getByTestId('master-summary-bar')).toContainText('거래정지 1');
+  await expect(masterRegion.getByTestId('master-summary-bar')).toContainText('정리매매 1');
+  await expect(masterRegion.getByTestId('master-summary-bar')).toContainText('마스터 제외 1');
+
+  await masterRegion.getByRole('button', { name: 'KOSPI SHA-256 지문 복사' }).click();
+  expect(await page.evaluate(() => (window as unknown as { __copied?: string }).__copied)).toBe(validSha);
+  await expect(page.getByText('KOSPI SHA-256 지문을 클립보드에 복사했습니다.')).toBeVisible();
+
+  const preview = masterRegion.getByTestId('master-preview-details');
+  await preview.locator('summary').click();
+  await expect(preview).toContainText('거래정지주');
+  await expect(preview).toContainText('정리매매주');
+  await expect(preview).toContainText('상폐제외주');
+  expect(writes).toEqual([]);
+});
+
+test('daily explorer supports search/filters/sort, syncRunId cross-trace, private history survival and filter-hidden run guard', async ({ page }) => {
+  const syncId1 = '11111111-1111-4111-8111-111111111111';
+  const syncId2 = '22222222-2222-4222-8222-222222222222';
+  const r1 = run({
+    id: '30000000-0000-4000-8000-000000000001',
+    code: '005930',
+    adjustment: 'adjusted',
+    triggerSource: 'post_close_sync',
+    syncRunId: syncId1,
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: '2026-11-13T07:00:00.000Z', lastSuccessAt: '2026-11-13T07:00:00.000Z' },
+    quality: { ...run().quality, state: 'passed' },
+  });
+  const r2 = run({
+    id: '30000000-0000-4000-8000-000000000002',
+    code: '000660',
+    adjustment: 'raw',
+    triggerSource: 'manual',
+    syncRunId: syncId2,
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: '2026-11-12T07:00:00.000Z', lastSuccessAt: '2026-11-12T07:00:00.000Z' },
+    quality: { ...run().quality, state: 'failed', missingDates: ['20260105'] },
+  });
+  const syncItem1 = syncRun({
+    runId: syncId1,
+    status: 'partial',
+    summary: { ...syncRun().summary, failures: [{ code: '000660', reason: '호출 제한' }], omitted: ['035420'], halted: [], mismatch: [] },
+  });
+  const syncItem2 = syncRun({ runId: syncId2, status: 'succeeded' });
+
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({
+    json: {
+      ...master,
+      instruments: [
+        { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+        { code: '000660', isin: 'KR7000660001', name: 'SK하이닉스', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+      ],
+    },
+  }));
+  await page.route('**/api/data/sync*', route => route.fulfill({
+    json: syncInventory({ latest: syncItem1, runs: [syncItem1, syncItem2] }),
+  }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [r1, r2] } }));
+  await page.route('**/api/data/daily/*', route => {
+    const target = [r1, r2].find(r => route.request().url().endsWith(r.id)) ?? r1;
+    return route.fulfill({ json: { run: target, bars: bars.map(b => ({ ...b, code: target.code, adjustment: target.adjustment })) } });
+  });
+
+  await page.goto(`/data?run=${r1.id}`);
+  await waitForDataPageSettled(page);
+
+  // 동기화 이상 상세 펼침 및 마스터 종목명 병기 확인
+  const issues = page.getByTestId('sync-issues-details');
+  await issues.locator('summary').click();
+  await expect(issues).toContainText('SK하이닉스');
+  await expect(issues).toContainText('035420');
+
+  // syncRunId 교차 추적 버튼("수집 일봉 1건 보기") 클릭 -> r1은 필터로 숨겨지지만 오경고 없이 유지됨
+  await page.getByText('최근 동기화 이력 (2건)').click();
+  await page.getByTestId('sync-runs-list').locator('li').nth(1).getByRole('button', { name: '수집 일봉 1건 보기' }).click();
+  await expect(page.getByTestId('sync-trace-banner')).toContainText(syncId2);
+  await expect(page.getByText(/요청한 수집 기록을 찾을 수 없습니다/)).toHaveCount(0);
+  await expect(page.getByTestId('daily-hidden-notice')).toBeVisible();
+  await expect(page.getByRole('region', { name: '일봉 수집 상세' })).toContainText('005930');
+
+  // 필터 초기화 후 검색·정렬·goBack 보존·클리어 후 instanceId 리마운트 비부활 검증
+  await page.getByTestId('daily-hidden-notice').getByRole('button', { name: '필터 초기화' }).click();
+  await expect(page.getByTestId('daily-hidden-notice')).toHaveCount(0);
+
+  const searchInput = page.getByRole('searchbox', { name: '일봉 수집 기록 검색' });
+  await searchInput.fill('SK하이닉스');
+  expect(page.url()).not.toContain('SK');
+  await expect(page.getByTestId('daily-explorer')).toContainText('전체 2건 중 표시 1건');
+
+  await page.getByRole('link', { name: '시장 탐색에서 마스터 확인 →' }).click();
+  await expect(page).toHaveURL(/\/market$/);
+  await page.goBack();
+  await expect(searchInput).toHaveValue('SK하이닉스');
+
+  await page.getByRole('button', { name: '검색 지우기' }).click();
+  await expect(searchInput).toHaveValue('');
+
+  // instanceId 변경으로 실제 리마운트(<Routes key={instanceId}>)되어도 지운 검색어가 부활하지 않음
+  state.instanceId = 'restarted-data-instance';
+  await page.waitForResponse('**/api/state');
+  await expect(page.getByRole('alert').filter({ hasText: '서버가 다시 시작되었습니다' })).toBeVisible();
+  await expect(searchInput).toHaveValue('');
+
+  // 주가 정책·출처·정렬 다차원 필터 검증
+  await page.getByRole('combobox', { name: '주가 정책 필터' }).selectOption('raw');
+  await expect(page.getByTestId('daily-explorer')).toContainText('전체 2건 중 표시 1건');
+  await page.getByRole('combobox', { name: '주가 정책 필터' }).selectOption('all');
+  await page.getByRole('combobox', { name: '수집 출처 필터' }).selectOption('post_close_sync');
+  await expect(page.getByTestId('daily-explorer')).toContainText('전체 2건 중 표시 1건');
+  await page.getByRole('combobox', { name: '수집 출처 필터' }).selectOption('all');
+
+  // 정렬 검증: 종목코드순(000660 -> 005930)
+  await page.getByRole('combobox', { name: '일봉 정렬 기준' }).selectOption('code');
+  const optionTexts = await page.getByRole('combobox', { name: '일봉 수집 기록' }).locator('option').allTextContents();
+  expect(optionTexts[0]).toContain('000660');
+  expect(optionTexts[1]).toContain('005930');
+});
+
+test('DailyDetail avoids Date.now fallback when serverNow is invalid, keeps 3 badges, renders OHLCV pagination and formula-safe CSV', async ({ page }) => {
+  const oneBarRun = run({
+    id: '40000000-0000-4000-8000-000000000001',
+    code: '005930',
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { ...run().quality, state: 'passed' },
+  });
+  const manyBarsRun = run({
+    id: '40000000-0000-4000-8000-000000000002',
+    code: '000660',
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { ...run().quality, state: 'passed' },
+  });
+
+  const manyBars: StoredBar[] = Array.from({ length: 30 }, (_, idx) => {
+    const day = String(idx + 1).padStart(2, '0');
+    return {
+      date: `202603${day}`,
+      code: '000660',
+      adjustment: 'adjusted',
+      source: 'kis-rest',
+      collectedAt: successAt,
+      open: 100000 + idx * 100,
+      high: 102000 + idx * 100,
+      low: 99000 + idx * 100,
+      close: 101000 + idx * 100,
+      volume: 1000 + idx * 10,
+    };
+  });
+
+  // serverNow 무효 상태: /api/state 503으로 서버 기준 시각 미확인 유도
+  await page.route('**/api/state', route => route.fulfill({ status: 503 }));
+  await page.route('**/api/data/master', route => route.fulfill({
+    json: {
+      ...master,
+      instruments: [
+        { code: '005930', isin: 'KR7005930003', name: '\u0000=SUM(A1)', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: true },
+        { code: '000660', isin: 'KR7000660001', name: 'SK하이닉스', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+      ],
+    },
+  }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [oneBarRun, manyBarsRun] } }));
+  await page.route('**/api/data/daily/*', route => {
+    if (route.request().url().endsWith(oneBarRun.id)) {
+      return route.fulfill({ json: { run: oneBarRun, bars: [bars[0]] } });
+    }
+    return route.fulfill({ json: { run: manyBarsRun, bars: manyBars } });
+  });
+
+  await page.goto('/data');
+  const detail = page.getByRole('region', { name: '일봉 수집 상세' });
+  await expect(detail.locator('.badge')).toHaveCount(3);
+  await expect(detail.locator('.badge').nth(2)).toHaveText('신선도 미확인');
+  await expect(detail.getByTestId('daily-master-pills')).toContainText('거래정지');
+  await expect(detail.getByTestId('ohlcv-summary-strip')).toContainText('단일 거래일');
+
+  // OHLCV CSV 다운로드: undated 파일명 + \u0000=SUM(A1) 수식 인젝션 방어 확인
+  await detail.getByText('저장 거래일 펼치기').click();
+  const [download1] = await Promise.all([
+    page.waitForEvent('download'),
+    detail.getByRole('button', { name: 'OHLCV CSV 내보내기' }).click(),
+  ]);
+  expect(download1.suggestedFilename()).toBe('data-daily-ohlcv-005930-adjusted-undated.csv');
+  const ohlcvCsv = await (await download1.createReadStream()).toArray().then(chunks => Buffer.concat(chunks).toString('utf-8'));
+  expect(ohlcvCsv).toContain('"\'\u0000=SUM(A1)"');
+
+  // 30봉 기록 전환 -> 25건 초과 페이지네이션 동작
+  await page.getByRole('combobox', { name: '일봉 수집 기록' }).selectOption(manyBarsRun.id);
+  await expect(detail.locator('.badge')).toHaveCount(3);
+  await expect(detail.getByTestId('ohlcv-summary-strip')).toContainText('103,900원');
+  await detail.getByText('저장 거래일 펼치기').click();
+  const nav = detail.getByRole('navigation', { name: '저장 거래일 페이지 이동' });
+  await expect(nav).toContainText('1 / 2');
+  await nav.getByRole('button', { name: '다음 페이지' }).click();
+  await expect(nav).toContainText('2 / 2');
+  await expect(detail).toContainText('2026-03-30');
+});
+
+test('diagnostic hub separates KIS balance known vs unknown, handles runsError, exports safe JSON/CSV and stays overflow-free across 1440/390/320px', async ({ page }) => {
+  const injectionPayloads = [
+    { code: '100001', name: '=SUM(A1)' },
+    { code: '100002', name: '+1+1' },
+    { code: '100003', name: '-1-1' },
+    { code: '100004', name: '@cmd' },
+    { code: '100005', name: '\tTAB' },
+    { code: '100006', name: '\rCR' },
+    { code: '100007', name: '\n일반문자' },
+    { code: '100008', name: '\u0000=SUM(A1)' },
+  ];
+  const injRuns = injectionPayloads.map((p, idx) => run({
+    id: `50000000-0000-4000-8000-00000000000${idx + 1}`,
+    code: p.code,
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { ...run().quality, state: 'passed' },
+  }));
+  const state = snapshot();
+  state.watchlist = ['100001', '999999'];
+
+  const writes: string[] = [];
+  page.on('request', req => { if (req.method() !== 'GET') writes.push(`${req.method()} ${req.url()}`); });
+
+  let stateOffline = false;
+  await page.route('**/api/state', route => stateOffline ? route.fulfill({ status: 503 }) : route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({
+    json: {
+      ...master,
+      instruments: injectionPayloads.map(p => ({
+        code: p.code,
+        isin: `KR7${p.code}001`,
+        name: p.name,
+        exchange: 'KOSPI',
+        kind: 'stock',
+        group: 'ST',
+      })),
+    },
+  }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: injRuns } }));
+  await page.route('**/api/data/daily/*', route => {
+    const target = injRuns.find(r => route.request().url().endsWith(r.id)) ?? injRuns[0];
+    return route.fulfill({ json: { run: target, bars: bars.map(b => ({ ...b, code: target.code })) } });
+  });
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const hub = page.getByTestId('data-diagnostic-hub');
+  await expect(hub.getByTestId('coverage-basis-note')).toHaveText('KIS 저장 잔고 미확인 — 관심종목·전략·DEMO 기준');
+  await expect(hub.getByTestId('hub-card-coverage')).toContainText('100001');
+  await expect(hub.getByTestId('hub-card-coverage')).toContainText('999999');
+
+  // 확보 종목 칩 클릭 시 해당 일봉 기록 선택 및 이동
+  await hub.getByTestId('hub-card-coverage').getByRole('button', { name: /100001/ }).click();
+  await expect(page).toHaveURL(new RegExp('run=' + injRuns[0].id));
+  await expect(page.getByRole('combobox', { name: '일봉 수집 기록' })).toHaveValue(injRuns[0].id);
+
+  // 일봉 목록 CSV 다운로드: 8종 수식 인젝션 방어 전수 검증
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: '일봉 목록 CSV' }).click(),
+  ]);
+  expect(csvDownload.suggestedFilename()).toMatch(/^data-daily-runs-\d{4}-\d{2}-\d{2}\.csv$/);
+  const runsCsv = await (await csvDownload.createReadStream()).toArray().then(chunks => Buffer.concat(chunks).toString('utf-8'));
+  for (const payload of injectionPayloads) {
+    expect(runsCsv).toContain(`"'${payload.name}"`);
+  }
+
+  // KIS 저장 잔고 확인 상태로 전환 -> 기준 라벨 갱신
+  const nowIso = new Date().toISOString();
+  state.connection.connected = true;
+  state.connection.status = { ...state.connection.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso };
+  state.connection.balance = { cash: 1000000, totalEquity: 1500000, positions: [{ code: '888888', name: 'KIS보유주', qty: 2, average: 50000, price: 50000 }] };
+  await page.reload();
+  await expect(hub.getByTestId('coverage-basis-note')).toHaveText('KIS 저장 잔고 포함 — 보유·관심종목·전략·DEMO 기준');
+  await expect(hub.getByTestId('hub-card-coverage')).toContainText('888888');
+
+  // runsError 시 커버리지 단정 금지
+  await page.route('**/api/data/daily', route => route.fulfill({ status: 503 }));
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(hub.getByTestId('coverage-runs-unknown')).toHaveText('일봉 목록 미확인 — 확인 후 커버리지 진단 가능');
+
+  // serverNow 무효 시 JSON 백업 파일명 undated
+  stateOffline = true;
+  await page.reload();
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  expect(jsonDownload.suggestedFilename()).toBe('data-inventory-undated.json');
+
+  // 1440 / 390 / 320px 가로 넘침 0px 검증
+  stateOffline = false;
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: injRuns } }));
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+    { width: 320, height: 740 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await page.reload();
+    await waitForDataPageSettled(page);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow).toBeLessThanOrEqual(0);
+  }
+  expect(writes).toEqual([]);
+});
