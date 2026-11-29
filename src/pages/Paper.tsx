@@ -260,6 +260,7 @@ function PaperForm() {
   const [auditView, setAuditView] = useState<AuditViewState | null>(null);
   const auditAbortRef = useRef<AbortController | null>(null);
   const auditVersionRef = useRef(0);
+  const auditRequestIdRef = useRef<string | null>(null);
 
   const [backupFeedback, setBackupFeedback] = useState('');
 
@@ -291,15 +292,29 @@ function PaperForm() {
   useEffect(() => () => {
     marketVersion.current++;
     auditAbortRef.current?.abort();
+    auditRequestIdRef.current = null;
   }, []);
+
+  /** 열려 있는 온디맨드 감사 뷰를 닫고 진행 중 요청을 정리한다. */
+  function closeAudit() {
+    auditAbortRef.current?.abort();
+    auditAbortRef.current = null;
+    auditVersionRef.current++;
+    auditRequestIdRef.current = null;
+    setAuditView(null);
+  }
 
   /** 원장 갱신·복구 확정·주문 전송 시 열려 있는 온디맨드 감사 뷰를 즉시 무효화한다. */
   function invalidateAuditIfOpen(targetRequestId?: string) {
+    if (targetRequestId && auditRequestIdRef.current !== targetRequestId) return;
     auditAbortRef.current?.abort();
     auditAbortRef.current = null;
     auditVersionRef.current++;
     setAuditView(prev => {
-      if (!prev) return null;
+      if (!prev) {
+        auditRequestIdRef.current = null;
+        return null;
+      }
       if (targetRequestId && prev.requestId !== targetRequestId) return prev;
       return {
         requestId: prev.requestId,
@@ -542,6 +557,7 @@ function PaperForm() {
     const controller = new AbortController();
     auditAbortRef.current = controller;
     const version = ++auditVersionRef.current;
+    auditRequestIdRef.current = requestId;
     setAuditView({
       requestId,
       phase: 'loading',
@@ -606,10 +622,7 @@ function PaperForm() {
 
   function toggleAudit(requestId: string) {
     if (auditView?.requestId === requestId && auditView.phase !== 'stale') {
-      auditAbortRef.current?.abort();
-      auditAbortRef.current = null;
-      auditVersionRef.current++;
-      setAuditView(null);
+      closeAudit();
       return;
     }
     void fetchAudit(requestId);
@@ -1196,17 +1209,28 @@ function PaperForm() {
               </div>
               <DataStatusLine
                 label="KIS 현재가 상태"
-                status={freshness(
-                  {
-                    ...emptyStatus('kis-paper'),
-                    phase: 'ready',
-                    complete: true,
-                    observedAt: quote.receivedAt,
-                    lastSuccessAt: quote.receivedAt,
-                    staleAfterMs: QUOTE_REFRESH_MS,
-                  },
-                  validServerNow ?? NaN,
-                )}
+                status={
+                  validServerNow === null
+                    ? {
+                      ...emptyStatus('kis-paper'),
+                      phase: 'stale',
+                      complete: true,
+                      observedAt: quote.receivedAt,
+                      lastSuccessAt: quote.receivedAt,
+                      staleAfterMs: QUOTE_REFRESH_MS,
+                    }
+                    : freshness(
+                      {
+                        ...emptyStatus('kis-paper'),
+                        phase: 'ready',
+                        complete: true,
+                        observedAt: quote.receivedAt,
+                        lastSuccessAt: quote.receivedAt,
+                        staleAfterMs: QUOTE_REFRESH_MS,
+                      },
+                      validServerNow,
+                    )
+                }
               />
 
               {quoteMetrics && (

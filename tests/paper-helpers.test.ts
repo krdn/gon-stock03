@@ -88,11 +88,19 @@ test('serverNow 시계 가드는 무효값과 ECMA+KST 상한 초과를 차단�
   assert.equal(formatServerFileStamp(validMs), '20261129-100203');
   assert.notEqual(formatServerNowKst(validMs), '기준 시각 미확인');
 
-  // 경계값: 정확히 MAX_VALID_SERVER_NOW_MS는 허용, +1은 거부(RangeError 방지)
-  assert.equal(getValidServerNow(MAX_VALID_SERVER_NOW_MS), MAX_VALID_SERVER_NOW_MS);
+  // 경계값: 4자리 연도 KST 상한(9999-12-31 23:59:59.999 KST = 9999-12-31 14:59:59.999 UTC) 허용, 5자리 연도(10000년) 거부
+  const maxFourDigitKst = Date.UTC(9999, 11, 31, 14, 59, 59, 999);
+  assert.equal(MAX_VALID_SERVER_NOW_MS, maxFourDigitKst);
+  assert.equal(getValidServerNow(maxFourDigitKst), maxFourDigitKst);
+  assert.equal(formatServerFileStamp(maxFourDigitKst), '99991231-235959');
   assert.equal(getValidServerNow(MAX_VALID_SERVER_NOW_MS + 1), null);
   assert.equal(formatServerFileStamp(MAX_VALID_SERVER_NOW_MS + 1), 'undated');
   assert.equal(formatServerNowKst(MAX_VALID_SERVER_NOW_MS + 1), '기준 시각 미확인');
+
+  const year10000 = Date.UTC(10000, 0, 1);
+  assert.equal(getValidServerNow(year10000), null);
+  assert.equal(formatServerFileStamp(year10000), 'undated');
+  assert.equal(formatServerNowKst(year10000), '기준 시각 미확인');
 
   for (const invalid of [0, -100, NaN, Infinity, -Infinity, null, undefined, '2026-11-29']) {
     assert.equal(getValidServerNow(invalid), null);
@@ -279,6 +287,17 @@ test('원장·브로커 주문 필터링, 선행 0 정규화 매칭 및 페이�
 
   assert.equal(isBrokerOrderMatchedToLedger(matchedBroker, [local]), true);
   assert.equal(isBrokerOrderMatchedToLedger(externalBroker, [local]), false);
+  // server/paper.ts matches·L189 기준: qty·price·orderType·organization 불일치 시 매칭 거부
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ qty: 3 }), [local]), false);
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ price: 74_000 }), [local]), false);
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ orderType: 'market', price: 0 }), [local]), false);
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ organization: '888' }), [local]), false);
+  assert.equal(isBrokerOrderMatchedToLedger(makeBrokerOrder({ organization: '' }), [local]), false);
+
+  const marketLocal = makeOrder({ brokerId: '00005555', organization: '00123', orderType: 'market', price: 0, qty: 1 });
+  const marketBroker = makeBrokerOrder({ brokerId: '5555', organization: '123', orderType: 'market', price: 0, qty: 1 });
+  assert.equal(isBrokerOrderMatchedToLedger(marketBroker, [marketLocal]), true);
+  assert.equal(isBrokerOrderMatchedToLedger({ ...marketBroker, orderType: undefined }, [marketLocal]), false);
 
   const filteredBroker = filterBrokerOrders([matchedBroker, externalBroker], {
     query: '5678',

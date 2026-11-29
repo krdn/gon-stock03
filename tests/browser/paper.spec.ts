@@ -799,3 +799,136 @@ test('4뷰포트(1440·1280·768·390)에서 로드 완료 후 가로 오버플�
   expect(errors).toEqual([]);
 });
 
+test('타 행 감사 이력 로딩 중 다른 행 불명 복구 확정이 완료돼도 타 행 감사가 로딩 고착 없이 완료된다', async ({ page }) => {
+  await setup(page);
+  const reqAuditTarget = '11111111-1111-4111-8111-111111111111';
+  const reqRecoverTarget = '22222222-2222-4222-8222-222222222222';
+  const orderA = { ...order, requestId: reqAuditTarget, status: 'accepted', brokerId: '1234', message: '정상 접수' };
+  const orderB = { ...order, requestId: reqRecoverTarget, status: 'unknown', brokerId: undefined, message: '응답 불명' };
+  const candidateB = {
+    brokerId: '5678',
+    organization: '999',
+    date: orderB.tradeDate,
+    code: orderB.code,
+    name: '삼성전자',
+    side: 'buy',
+    qty: orderB.qty,
+    price: orderB.price,
+    filled: 1,
+    remaining: 1,
+    cancelled: false,
+  };
+
+  let releaseAudit!: () => void;
+  const auditGate = new Promise<void>(resolve => { releaseAudit = resolve; });
+
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [orderA, orderB] } }));
+  await page.route('**/api/kis/audit*', async route => {
+    const id = new URL(route.request().url()).searchParams.get('requestId');
+    expect(id).toBe(reqAuditTarget);
+    await auditGate;
+    return route.fulfill({
+      json: {
+        audit: [
+          {
+            id: 'aud-row-a',
+            requestId: reqAuditTarget,
+            at: '2026-11-29T01:05:00.000Z',
+            actor: 'system',
+            action: 'response',
+            before: 'sending',
+            after: 'accepted',
+          },
+        ],
+      },
+    });
+  });
+  await page.route('**/api/kis/recovery/inspect', route =>
+    route.fulfill({
+      json: {
+        order: orderB,
+        evidenceId: 'ev-row-b',
+        evidence: { observedAt: '2026-11-29T01:06:00.000Z', tradeDate: orderB.tradeDate },
+        candidates: [candidateB],
+      },
+    }),
+  );
+  await page.route('**/api/kis/recovery/confirm', route =>
+    route.fulfill({
+      json: {
+        order: { ...orderB, status: 'partial', brokerId: '5678', organization: '999', filled: 1, remaining: 1 },
+      },
+    }),
+  );
+
+  await page.goto('/paper');
+  const rowA = page.getByRole('row').filter({ hasText: reqAuditTarget });
+  const rowB = page.getByRole('row').filter({ hasText: reqRecoverTarget });
+
+  // 1) 행 A 감사 이력 조회 시작 -> loading 상태 진입
+  await rowA.getByRole('button', { name: '감사 이력 보기' }).click();
+  const auditRegionA = rowA.getByRole('region', { name: `감사 이력 타임라인 (${reqAuditTarget})` });
+  await expect(auditRegionA).toContainText('감사 이력을 조회하고 있습니다…');
+
+  // 2) 행 A가 로딩 중인 상태에서 행 B의 불명 복구 조회 및 연결 확정 수행
+  await rowB.getByRole('button', { name: '불명 복구 조회', exact: true }).click();
+  await page.getByLabel('KIS 앱의 주문번호·거래일·종목·방향·수량·가격을 확인했습니다').check();
+  await page.getByRole('button', { name: '선택 주문 연결', exact: true }).click();
+  await expect(rowB).toContainText('부분체결');
+
+  // 3) 행 A 감사 응답 해제 -> 로딩 고착·무효화 없이 정상 타임라인 렌더링 확인
+  releaseAudit();
+  await expect(auditRegionA).toContainText('주문 응답 기록');
+  await expect(auditRegionA).toContainText('전송 중 → 접수');
+  await expect(auditRegionA).not.toContainText('조회하고 있습니다');
+  await expect(auditRegionA).not.toContainText('무효화되었습니다');
+});
+
+test('serverNow 무효 시 KIS 현재가 상태는 정상이 아닌 오래됨(fail-closed)으로 표시된다', async ({ page }) => {
+  const fixedNow = new Date('2026-11-29T01:00:00.000Z');
+  await page.clock.install({ time: fixedNow });
+  const state = snapshot();
+  state.status.observedAt = fixedNow.toISOString();
+  state.status.lastSuccessAt = fixedNow.toISOString();
+
+  let failState = false;
+  await page.route('**/api/state', route =>
+    failState ? route.fulfill({ status: 503, body: 'clock unavailable' }) : route.fulfill({ json: state }),
+  );
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [] } }));
+  await page.route('**/api/kis/market', route =>
+    route.fulfill({
+      json: {
+        quote: {
+          code: '005930',
+          price: 75000,
+          change: 0,
+          upper: 90000,
+          lower: 50000,
+          tickSize: 100,
+          stopped: false,
+          // 3.5초 폴링 실패 직후에도 QUOTE_REFRESH_MS(3초) 미경과 상태를 유지해 validServerNow===null 자체의 fail-closed를 검증
+          receivedAt: new Date(fixedNow.getTime() + 10_000).toISOString(),
+        },
+        bars: [],
+      },
+    }),
+  );
+
+  await page.goto('/paper');
+  await page.getByRole('button', { name: '시세·일봉 조회' }).click();
+
+  const quoteStatus = page.getByRole('group', { name: 'KIS 현재가 상태', exact: true });
+  await expect(quoteStatus).toContainText('정상');
+
+  // /api/state 폴링 실패로 serverNow가 NaN(무효)이 되면 현재가 상태가 오래됨(fail-closed)으로 전환
+  failState = true;
+  const failedPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await failedPoll;
+
+  await expect(quoteStatus).toContainText('오래됨');
+  await expect(quoteStatus).not.toContainText('정상');
+});
+
+

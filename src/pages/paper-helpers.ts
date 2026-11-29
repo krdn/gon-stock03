@@ -15,8 +15,8 @@ import type { RealtimeStatus } from '../../shared/realtime.ts';
 /** 한국 표준시(UTC+9) 밀리초 오프셋. */
 export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 
-/** ECMA Date 최대 유한 epoch ms(`±8.64e15`)에서 KST 오프셋을 뺀 안전 상한. */
-export const MAX_VALID_SERVER_NOW_MS = 8.64e15 - KST_OFFSET_MS;
+/** 4자리 연도(`9999-12-31 23:59:59.999 KST`) 불변식을 보장하는 `serverNow` 상한 epoch ms. */
+export const MAX_VALID_SERVER_NOW_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999) - KST_OFFSET_MS;
 
 /** 온디맨드 감사 타임라인 화면 표시 상한(최신 N건). */
 export const PAPER_AUDIT_MAX_ROWS = 20;
@@ -893,7 +893,7 @@ export function normalizeBrokerId(id: string | null | undefined): string {
   return id.trim().replace(/^0+(?=\d)/, '');
 }
 
-/** 당일 브로커 주문이 이 앱의 KIS 주문 원장(`orders`)과 일치하는지 선행 0 정규화로 판정한다. */
+/** 당일 브로커 주문이 이 앱의 KIS 주문 원장(`orders`)과 일치하는지 `server/paper.ts` 동일 규칙으로 판정한다. */
 export function isBrokerOrderMatchedToLedger(
   brokerOrder: BrokerOrder,
   ledgerOrders: readonly PaperOrder[],
@@ -904,10 +904,17 @@ export function isBrokerOrderMatchedToLedger(
   return ledgerOrders.some(local => {
     if (!local.brokerId) return false;
     if (normalizeBrokerId(local.brokerId) !== targetBrokerId) return false;
-    if (local.tradeDate !== brokerOrder.date || local.code !== brokerOrder.code || local.side !== brokerOrder.side) {
+    if (local.organization && normalizeBrokerId(local.organization) !== targetOrg) {
       return false;
     }
-    if (local.organization && targetOrg && normalizeBrokerId(local.organization) !== targetOrg) {
+    if (
+      local.tradeDate !== brokerOrder.date
+      || local.code !== brokerOrder.code
+      || local.side !== brokerOrder.side
+      || local.qty !== brokerOrder.qty
+      || local.price !== brokerOrder.price
+      || (local.orderType ?? 'limit') !== (brokerOrder.orderType ?? 'limit')
+    ) {
       return false;
     }
     return true;
