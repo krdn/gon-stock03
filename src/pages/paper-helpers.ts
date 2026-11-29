@@ -890,10 +890,10 @@ export function evaluatePaperPreflight(input: PaperPreflightInput): PaperPreflig
 /** 증권사 주문번호·조직번호 선행 0 정규화 (`server/paper.ts` `normalizeId`와 동일 규칙). */
 export function normalizeBrokerId(id: string | null | undefined): string {
   if (!id || typeof id !== 'string') return '';
-  return id.trim().replace(/^0+(?=\d)/, '');
+  return id.replace(/^0+(?=\d)/, '');
 }
 
-/** 당일 브로커 주문이 이 앱의 KIS 주문 원장(`orders`)과 일치하는지 `server/paper.ts` 동일 규칙으로 판정한다. */
+/** 당일 브로커 주문이 이 앱의 KIS 주문 원장(`orders`)과 일치하는지 `server/paper.ts` 식별 필터(주문번호·조직번호·거래일·종목·방향·수량·가격·주문방식)와 동일하게 판정한다. */
 export function isBrokerOrderMatchedToLedger(
   brokerOrder: BrokerOrder,
   ledgerOrders: readonly PaperOrder[],

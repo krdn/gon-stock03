@@ -822,10 +822,10 @@ test('타 행 감사 이력 로딩 중 다른 행 불명 복구 확정이 완료
   let releaseAudit!: () => void;
   const auditGate = new Promise<void>(resolve => { releaseAudit = resolve; });
 
+  const auditRequestedIds: (string | null)[] = [];
   await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [orderA, orderB] } }));
   await page.route('**/api/kis/audit*', async route => {
-    const id = new URL(route.request().url()).searchParams.get('requestId');
-    expect(id).toBe(reqAuditTarget);
+    auditRequestedIds.push(new URL(route.request().url()).searchParams.get('requestId'));
     await auditGate;
     return route.fulfill({
       json: {
@@ -882,6 +882,7 @@ test('타 행 감사 이력 로딩 중 다른 행 불명 복구 확정이 완료
   await expect(auditRegionA).toContainText('전송 중 → 접수');
   await expect(auditRegionA).not.toContainText('조회하고 있습니다');
   await expect(auditRegionA).not.toContainText('무효화되었습니다');
+  expect(auditRequestedIds).toEqual([reqAuditTarget]);
 });
 
 test('serverNow 무효 시 KIS 현재가 상태는 정상이 아닌 오래됨(fail-closed)으로 표시된다', async ({ page }) => {

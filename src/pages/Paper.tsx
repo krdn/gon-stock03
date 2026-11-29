@@ -306,15 +306,13 @@ function PaperForm() {
 
   /** 원장 갱신·복구 확정·주문 전송 시 열려 있는 온디맨드 감사 뷰를 즉시 무효화한다. */
   function invalidateAuditIfOpen(targetRequestId?: string) {
+    if (!auditRequestIdRef.current) return;
     if (targetRequestId && auditRequestIdRef.current !== targetRequestId) return;
     auditAbortRef.current?.abort();
     auditAbortRef.current = null;
     auditVersionRef.current++;
     setAuditView(prev => {
-      if (!prev) {
-        auditRequestIdRef.current = null;
-        return null;
-      }
+      if (!prev) return null;
       if (targetRequestId && prev.requestId !== targetRequestId) return prev;
       return {
         requestId: prev.requestId,

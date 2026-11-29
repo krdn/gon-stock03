@@ -163,8 +163,8 @@ export function TradingSettingsHelpPanel({
             <h4>일반 주문·위험 (/general)</h4>
             <p>
               <strong>저장 즉시 적용</strong>되는 공통 안전장치입니다. 수동 주문당 수량 상한(KIS 모의)과 1회 주문
-              한도·종목별 최대 투자금·공통 손실 한도(DEMO·KIS 공통)를 설정합니다. 1회 주문 한도가 종목별 한도를 넘으면
-              실제 매수 시 종목별 한도가 먼저 적용됩니다.
+              한도·종목별 최대 투자금·공통 손실 한도(DEMO·KIS 공통)를 설정합니다. 1회 주문 한도가 종목별 최대 투자금보다
+              크면 매수 시 종목별 최대 투자금이 더 낮은 상한으로 작동해 1회 주문 한도 전액을 쓸 수 없습니다.
             </p>
           </article>
           <article className="ts-help-card">
