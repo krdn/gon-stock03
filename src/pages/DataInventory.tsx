@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { BookOpen, Copy, Download, Search } from 'lucide-react';
 import { z } from 'zod';
@@ -19,7 +19,7 @@ import {
   type StoredBar,
   type SyncRun,
 } from '../../shared/market-data';
-import { dailyDetailSchema, dailyRunsSchema, type SyncInventory } from '../../shared/data-inventory';
+import { dailyDetailSchema, dailyRunsSchema } from '../../shared/data-inventory';
 import { freshness } from '../../shared/status';
 
 const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
@@ -48,12 +48,6 @@ const qualityLabels: Record<DailyRun['quality']['state'], string> = {
   passed: '입력 달력 대조 통과',
   failed: '입력 달력 불일치',
 };
-const qualityShortLabels: Record<DailyRun['quality']['state'], string> = {
-  pending: '대기',
-  unverified: '미검증',
-  passed: '통과',
-  failed: '불일치',
-};
 
 const REALTIME_PHASE_LABELS = {
   stopped: '미연결',
@@ -64,6 +58,7 @@ const REALTIME_PHASE_LABELS = {
   error: '오류',
 } as const;
 
+type FetchPhase = 'idle' | 'ready' | 'error';
 type DailyQualityFilter = 'all' | 'passed' | 'failed' | 'unverified' | 'pending' | 'problem';
 type DailyAdjustmentFilter = 'all' | 'adjusted' | 'raw';
 type DailySourceFilter = 'all' | 'post_close_sync' | 'manual';
@@ -98,6 +93,14 @@ const DEFAULT_DATA_PRIVATE_STATE: DataPrivateState = {
   dailySort: 'newest',
   trackedSyncRunId: null,
 };
+
+const SHORTCUT_LINKS = [
+  ['#inventory-sync', '시세 동기화'],
+  ['#inventory-master', '마스터'],
+  ['#inventory-daily', 'KIS 일봉'],
+  ['#inventory-demo', 'DEMO 합성'],
+  ['#inventory-hub', '진단 허브'],
+] as const;
 
 const syncRunSchema = z.object({
   runId: z.string().min(1),
@@ -138,17 +141,23 @@ const morningScanSchema = z.object({
   incompleteCount: z.number().int().nonnegative(),
 });
 
+// serverNow 필드가 결측되어도 정상 동기화 이력 전체가 파싱 실패하지 않도록 optional 허용
 const syncInventorySchema = z.object({
   morningScan: morningScanSchema.nullable().optional(),
   active: syncRunSchema.nullable(),
   latest: syncRunSchema.nullable(),
   runs: z.array(syncRunSchema),
   scopeNotice: z.string().min(1),
-  serverNow: z.iso.datetime(),
-}) satisfies z.ZodType<SyncInventory>;
+  serverNow: z.iso.datetime().optional(),
+});
 
 type SyncRunView = z.infer<typeof syncRunSchema>;
 type SyncInventoryView = z.infer<typeof syncInventorySchema>;
+
+interface SyncClockAnchor {
+  syncServerNowMs: number | null;
+  fetchedAtServerNowMs: number | null;
+}
 
 const syncStatusLabels: Record<SyncRun['status'], string> = {
   running: '동기화 중',
@@ -307,20 +316,31 @@ function formatDuration(startedAt: string, finishedAt: string | null): string | 
 }
 
 /**
- * 서버 기준 시각(sync.serverNow 또는 유효한 워크벤치 serverNow) 대비 경과 시간을 계산한다.
- * 기준 시각이 모두 무효이면 기기 시계로 대체하지 않고 null을 반환한다.
+ * 워크벤치 서버 기준 시각(validServerNow)과 동기화 스냅샷 기준 시각을 결합해 경과 시간을 계산한다.
+ * - 워크벤치 서버 기준 시각이 상실/무효(null)이면 과거 sync.serverNow로 경과 시간을 위장하지 않고 null을 반환한다.
+ * - 기준 시각이 대상 시각보다 앞서는 역전/미래 시각(refMs < targetMs)도 '방금 전'으로 위장하지 않고 null을 반환한다.
  */
 function syncFreshness(
   timestamp: string | null,
-  serverNowIso: string | undefined,
+  anchor: SyncClockAnchor | null,
   validWorkbenchServerNow: number | null,
 ) {
-  if (!timestamp) return null;
+  if (!timestamp || validWorkbenchServerNow === null) return null;
   const targetMs = Date.parse(timestamp);
-  const syncRefMs = serverNowIso ? Date.parse(serverNowIso) : NaN;
-  const refMs = Number.isFinite(syncRefMs) && syncRefMs > 0 ? syncRefMs : validWorkbenchServerNow;
-  if (!Number.isFinite(targetMs) || refMs === null || !Number.isFinite(refMs)) return null;
-  const diffMs = Math.max(0, refMs - targetMs);
+  if (!Number.isFinite(targetMs)) return null;
+
+  let refMs: number;
+  if (anchor && anchor.syncServerNowMs !== null && Number.isFinite(anchor.syncServerNowMs)) {
+    const elapsed = anchor.fetchedAtServerNowMs !== null && validWorkbenchServerNow >= anchor.fetchedAtServerNowMs
+      ? validWorkbenchServerNow - anchor.fetchedAtServerNowMs
+      : 0;
+    refMs = anchor.syncServerNowMs + elapsed;
+  } else {
+    refMs = validWorkbenchServerNow;
+  }
+
+  if (!Number.isFinite(refMs) || refMs < targetMs) return null;
+  const diffMs = refMs - targetMs;
   const minutes = Math.floor(diffMs / 60_000);
   const stale = diffMs >= 7 * 86_400_000;
   if (minutes < 1) return { label: '방금 전', stale };
@@ -328,6 +348,41 @@ function syncFreshness(
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return { label: `${hours}시간 전`, stale };
   return { label: `${Math.floor(hours / 24)}일 전`, stale };
+}
+
+/**
+ * 일봉 수집 기록이 실제 저장 봉을 확보하고 달력 대조를 통과했는지 엄격하게 판별한다.
+ * 0봉 pending, status.pages === 0, 빈 응답 구간만 존재하는 run, 상세 조회에서 bars.length === 0이 확인된 run,
+ * 달력 미검증/불일치 기록은 '확보'로 집계하지 않는다.
+ */
+function isConfirmedStoredPassedRun(run: DailyRun, observedBarCounts: Record<string, number>): boolean {
+  const observed = observedBarCounts[run.id];
+  if (observed === 0) return false;
+  if (run.quality.state !== 'passed') return false;
+  if (run.status.pages <= 0) return false;
+  if (run.quality.emptyWindows.length >= run.status.pages) return false;
+  if (run.calendar && run.calendar.dates.length === 0) return false;
+  return true;
+}
+
+/** 0봉/수집 대기/빈 응답 구간만 있는 run 여부를 판별한다. */
+function isUnconfirmedZeroBarRun(run: DailyRun, observedBarCounts: Record<string, number>): boolean {
+  const observed = observedBarCounts[run.id];
+  if (observed === 0) return true;
+  if (run.quality.state === 'pending') return true;
+  if (run.status.pages <= 0) return true;
+  if (run.quality.emptyWindows.length >= run.status.pages) return true;
+  return false;
+}
+
+/** 저장 봉 확보 외의 일봉 기록 상태를 라벨로 구분한다(0봉/미검증/불일치를 '확보'로 오표시하지 않음). */
+function describeUnconfirmedDailyRecord(run: DailyRun, observedBarCounts: Record<string, number>): string {
+  const observed = observedBarCounts[run.id];
+  if (observed === 0) return '저장 0봉';
+  if (run.quality.state === 'pending' || run.status.pages <= 0) return '수집 대기(봉 미확인)';
+  if (run.quality.emptyWindows.length >= run.status.pages) return '빈 응답(봉 미확인)';
+  if (run.quality.state === 'failed') return '기록 존재 · 불일치';
+  return '기록 존재 · 달력 미검증';
 }
 
 /** 일봉 기록이 오류·불일치·미완료 등 점검 대상 문제 기록인지 판별한다. */
@@ -379,12 +434,14 @@ function DailyDetail({
   runs,
   masterMap,
   onSettled,
+  onBarsObserved,
 }: {
   id: string;
   revision: number;
   runs: DailyRun[];
   masterMap: Map<string, MasterInstrument>;
   onSettled: (id: string | null) => void;
+  onBarsObserved: (id: string, barCount: number) => void;
 }) {
   const { serverNow } = useWorkbench();
   const validServerNow = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0
@@ -396,10 +453,11 @@ function DailyDetail({
   const [barsPage, setBarsPage] = useState(1);
   const [exportFeedback, setExportFeedback] = useState('');
 
+  // 기록 변경 또는 새로고침(revision 증가) 시 OHLCV 페이지네이션을 1페이지로 초기화
   useEffect(() => {
     setBarsPage(1);
     setExportFeedback('');
-  }, [id]);
+  }, [id, revision]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -419,7 +477,10 @@ function DailyDetail({
         ) {
           throw new Error();
         }
-        if (!controller.signal.aborted) setDetail(next);
+        if (!controller.signal.aborted) {
+          setDetail(next);
+          onBarsObserved(id, next.bars.length);
+        }
       } catch {
         if (!controller.signal.aborted) setError('상세 조회 실패');
       } finally {
@@ -430,10 +491,17 @@ function DailyDetail({
       }
     })();
     return () => controller.abort();
-  }, [id, revision, onSettled]);
+  }, [id, revision, onSettled, onBarsObserved]);
 
   const run = detail?.run;
   const bars = detail?.bars ?? [];
+  const totalBarPages = Math.max(1, Math.ceil(bars.length / BARS_PAGE_SIZE));
+
+  // bars 길이가 줄어들어 현재 페이지가 총 페이지 수를 초과하면 유효 마지막 페이지로 클램핑
+  useEffect(() => {
+    setBarsPage(prev => (prev > totalBarPages ? totalBarPages : prev));
+  }, [totalBarPages]);
+
   const dailySource = resolveDailySource(run?.triggerSource);
   const masterInfo = run ? masterMap.get(run.code) : undefined;
   const lastSuccess = run
@@ -474,7 +542,6 @@ function DailyDetail({
         return `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
       })();
 
-  const totalBarPages = Math.max(1, Math.ceil(bars.length / BARS_PAGE_SIZE));
   const currentBarPage = Math.min(barsPage, totalBarPages);
   const barPageStart = (currentBarPage - 1) * BARS_PAGE_SIZE;
   const visibleBars = bars.slice(barPageStart, barPageStart + BARS_PAGE_SIZE);
@@ -786,11 +853,16 @@ export function DataStatus() {
   const [master, setMaster] = useState<MasterDataSnapshot | null>(null);
   const [runs, setRuns] = useState<DailyRun[] | null>(null);
   const [sync, setSync] = useState<SyncInventoryView | null>(null);
+  const [syncClockAnchor, setSyncClockAnchor] = useState<SyncClockAnchor | null>(null);
+  const [masterFetchPhase, setMasterFetchPhase] = useState<FetchPhase>('idle');
+  const [runsFetchPhase, setRunsFetchPhase] = useState<FetchPhase>('idle');
+  const [syncFetchPhase, setSyncFetchPhase] = useState<FetchPhase>('idle');
   const [masterError, setMasterError] = useState('');
   const [runsError, setRunsError] = useState('');
   const [syncError, setSyncError] = useState('');
   const [loading, setLoading] = useState(true);
   const [revision, setRevision] = useState(0);
+  const [observedBarCounts, setObservedBarCounts] = useState<Record<string, number>>({});
 
   const [helpOpen, setHelpOpen] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState('');
@@ -801,11 +873,30 @@ export function DataStatus() {
   const privateStateRef = useRef<DataPrivateState>(privateState);
   privateStateRef.current = privateState;
 
+  const validServerNow = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0
+    ? serverNow
+    : null;
+  const validServerNowRef = useRef<number | null>(validServerNow);
+  validServerNowRef.current = validServerNow;
+
   const helpToggleRef = useRef<HTMLButtonElement>(null);
   const dailySearchRef = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLSelectElement>(null);
   const alignedHash = useRef('');
   const copyTimerRef = useRef<number | null>(null);
+
+  const handleBarsObserved = useCallback((runId: string, barCount: number) => {
+    setObservedBarCounts(prev => (prev[runId] === barCount ? prev : { ...prev, [runId]: barCount }));
+  }, []);
+
+  // 동기화 응답 수신 당시 아직 serverNow가 초기화되지 않았다면 최초 유효 serverNow 도착 시 앵커 보완
+  useEffect(() => {
+    if (validServerNow !== null && syncClockAnchor && syncClockAnchor.fetchedAtServerNowMs === null) {
+      setSyncClockAnchor(prev => (prev && prev.fetchedAtServerNowMs === null
+        ? { ...prev, fetchedAtServerNowMs: validServerNow }
+        : prev));
+    }
+  }, [validServerNow, syncClockAnchor]);
 
   // 뒤로·앞으로 가기, URL 파라미터 교체, instanceId 리마운트 시 window.history.state 최신값 최우선 복원
   useLayoutEffect(() => {
@@ -845,12 +936,10 @@ export function DataStatus() {
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
   }, []);
 
+  // 오류 후 재조회(in-flight) 중에는 직전 실패 상태를 유지하고, 성공 완료 시에만 오류 해제·데이터 갱신·ready 전환을 원자적으로 반영한다.
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    setMasterError('');
-    setRunsError('');
-    setSyncError('');
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
     void Promise.allSettled([
       (async () => {
@@ -858,9 +947,16 @@ export function DataStatus() {
           const response = await fetch('/api/data/master', { signal });
           if (!response.ok) throw new Error();
           const next = masterDataSchema.parse(await response.json());
-          if (!controller.signal.aborted) setMaster(next);
+          if (!controller.signal.aborted) {
+            setMaster(next);
+            setMasterError('');
+            setMasterFetchPhase('ready');
+          }
         } catch {
-          if (!controller.signal.aborted) setMasterError('마스터 조회 실패');
+          if (!controller.signal.aborted) {
+            setMasterError('마스터 조회 실패');
+            setMasterFetchPhase('error');
+          }
         }
       })(),
       (async () => {
@@ -868,9 +964,16 @@ export function DataStatus() {
           const response = await fetch('/api/data/daily', { signal });
           if (!response.ok) throw new Error();
           const next = dailyRunsSchema.parse(await response.json());
-          if (!controller.signal.aborted) setRuns(next.runs);
+          if (!controller.signal.aborted) {
+            setRuns(next.runs);
+            setRunsError('');
+            setRunsFetchPhase('ready');
+          }
         } catch {
-          if (!controller.signal.aborted) setRunsError('일봉 목록 조회 실패');
+          if (!controller.signal.aborted) {
+            setRunsError('일봉 목록 조회 실패');
+            setRunsFetchPhase('error');
+          }
         }
       })(),
       (async () => {
@@ -878,9 +981,21 @@ export function DataStatus() {
           const response = await fetch('/api/data/sync?limit=10', { signal });
           if (!response.ok) throw new Error();
           const next = syncInventorySchema.parse(await response.json());
-          if (!controller.signal.aborted) setSync(next);
+          if (!controller.signal.aborted) {
+            const parsedSyncNow = next.serverNow ? Date.parse(next.serverNow) : NaN;
+            setSync(next);
+            setSyncClockAnchor({
+              syncServerNowMs: Number.isFinite(parsedSyncNow) && parsedSyncNow > 0 ? parsedSyncNow : null,
+              fetchedAtServerNowMs: validServerNowRef.current,
+            });
+            setSyncError('');
+            setSyncFetchPhase('ready');
+          }
         } catch {
-          if (!controller.signal.aborted) setSyncError('시세 동기화 조회 실패');
+          if (!controller.signal.aborted) {
+            setSyncError('시세 동기화 조회 실패');
+            setSyncFetchPhase('error');
+          }
         }
       })(),
     ]).finally(() => {
@@ -889,14 +1004,12 @@ export function DataStatus() {
     return () => controller.abort();
   }, [revision]);
 
-  const validServerNow = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0
-    ? serverNow
-    : null;
-
-  // 마스터 종목 코드 → 종목 정보 맵
+  // 마스터 종목 코드 → 종목 정보 맵 (활성 등록 종목과 제외 종목 구분)
+  const activeMasterMap = new Map<string, MasterInstrument>();
   const masterMap = new Map<string, MasterInstrument>();
   if (master) {
     for (const item of master.instruments) {
+      activeMasterMap.set(item.code, item);
       masterMap.set(item.code, item);
     }
     for (const item of master.removed) {
@@ -962,7 +1075,6 @@ export function DataStatus() {
         if (diff !== 0) return diff;
         return bTime - aTime || a.originalIndex - b.originalIndex;
       }
-      // newest 기본값: 무필터 기본 상태에서는 원본 배열 순서를 유지해 키보드 탐색 계약을 100% 보존
       if (!hasDailyFilterActive) return a.originalIndex - b.originalIndex;
       return bTime - aTime || a.originalIndex - b.originalIndex;
     });
@@ -1007,6 +1119,21 @@ export function DataStatus() {
     return () => cancelAnimationFrame(frame);
   }, [hash, loading, waitingForDetail]);
 
+  function buildNextUsrState(nextPrivate: DataPrivateState) {
+    const existingState = location.state && typeof location.state === 'object'
+      ? (location.state as Record<string, unknown>)
+      : {};
+    return {
+      ...existingState,
+      dailySearch: nextPrivate.dailySearch,
+      dailyQuality: nextPrivate.dailyQuality,
+      dailyAdjustment: nextPrivate.dailyAdjustment,
+      dailySource: nextPrivate.dailySource,
+      dailySort: nextPrivate.dailySort,
+      trackedSyncRunId: nextPrivate.trackedSyncRunId,
+    };
+  }
+
   function applyPrivateState(patch: Partial<DataPrivateState>): DataPrivateState {
     const next: DataPrivateState = { ...privateStateRef.current, ...patch };
     privateStateRef.current = next;
@@ -1025,21 +1152,9 @@ export function DataStatus() {
       : privateStateRef.current;
     privateStateRef.current = nextPrivate;
     setPrivateState(nextPrivate);
-    const existingState = location.state && typeof location.state === 'object'
-      ? (location.state as Record<string, unknown>)
-      : {};
-    const nextUsrState = {
-      ...existingState,
-      dailySearch: nextPrivate.dailySearch,
-      dailyQuality: nextPrivate.dailyQuality,
-      dailyAdjustment: nextPrivate.dailyAdjustment,
-      dailySource: nextPrivate.dailySource,
-      dailySort: nextPrivate.dailySort,
-      trackedSyncRunId: nextPrivate.trackedSyncRunId,
-    };
     const next = new URLSearchParams(params);
     next.set('run', id);
-    navigate({ search: next.toString(), hash }, { state: nextUsrState });
+    navigate({ search: next.toString(), hash }, { state: buildNextUsrState(nextPrivate) });
   }
 
   function scrollToSection(sectionId: string) {
@@ -1098,12 +1213,20 @@ export function DataStatus() {
     }, 3000);
   }
 
+  // 원천별 최신 확인 상태 (직전 오류 후 재시도 in-flight 동안에는 false 유지)
+  const workbenchKnown = Boolean(server && available);
+  const masterKnown = master !== null && masterFetchPhase === 'ready' && !masterError;
+  const runsKnown = runs !== null && runsFetchPhase === 'ready' && !runsError;
+  const syncKnown = sync !== null && syncFetchPhase === 'ready' && !syncError;
+
   // 동기화 요약 계산
   const displayRun = sync?.active ?? sync?.latest ?? null;
   const displaySource = displayRun ? resolveSyncSource(displayRun) : null;
   const displayWarning = displayRun !== null && syncWarningStatuses.has(displayRun.status);
   const displayTimestamp = displayRun ? (displayRun.finishedAt ?? displayRun.startedAt) : null;
-  const displayFreshness = displayRun ? syncFreshness(displayTimestamp, sync?.serverNow, validServerNow) : null;
+  const displayFreshness = displayRun
+    ? syncFreshness(displayTimestamp, syncClockAnchor, validServerNow)
+    : null;
   const displayDuration = displayRun ? formatDuration(displayRun.startedAt, displayRun.finishedAt) : null;
   const displayIssuesCount = displayRun
     ? displayRun.summary.failures.length
@@ -1134,8 +1257,7 @@ export function DataStatus() {
     }
   }
 
-  // 마스터 통계
-  const masterKnown = master !== null && !masterError;
+  // 마스터 통계 (tradingHalted / liquidation 선택 필드의 undefined 결측을 0건으로 단정하지 않고 분리 집계)
   const masterTotalCount = masterKnown
     ? Math.max(
       master.sources.reduce((sum, src) => sum + src.count, 0),
@@ -1144,24 +1266,45 @@ export function DataStatus() {
     : 0;
   const masterStockCount = masterKnown ? master.instruments.filter(item => item.kind === 'stock').length : 0;
   const masterEtfCount = masterKnown ? master.instruments.filter(item => item.kind === 'etf').length : 0;
-  const masterHaltedItems = masterKnown ? master.instruments.filter(item => item.tradingHalted) : [];
-  const masterLiquidationItems = masterKnown ? master.instruments.filter(item => item.liquidation) : [];
+  const masterHaltedItems = masterKnown ? master.instruments.filter(item => item.tradingHalted === true) : [];
+  const masterHaltedUnknownCount = masterKnown
+    ? master.instruments.filter(item => item.tradingHalted === undefined).length
+    : 0;
+  const masterLiquidationItems = masterKnown ? master.instruments.filter(item => item.liquidation === true) : [];
+  const masterLiquidationUnknownCount = masterKnown
+    ? master.instruments.filter(item => item.liquidation === undefined).length
+    : 0;
+  const masterRowsMissingForFlags = masterKnown && masterTotalCount > 0 && master.instruments.length === 0;
+  const masterHasUnknownFlags = masterHaltedUnknownCount > 0 || masterLiquidationUnknownCount > 0 || masterRowsMissingForFlags;
   const masterMissingExchanges = masterKnown
     ? (['KOSPI', 'KOSDAQ'] as const).filter(ex => !master.sources.some(src => src.exchange === ex))
     : [];
   const masterVerifiedLabels = masterKnown
     ? [...new Set(master.sources.map(src => masterSourceLabel(src)))]
     : [];
+  const masterAllVerifiedHealthy = masterKnown
+    && master.sources.length >= 2
+    && masterMissingExchanges.length === 0
+    && master.sources.every(src => src.phase === 'ready' && masterSourceLabel(src) === 'KIS 공개 종목 마스터')
+    && masterHaltedItems.length === 0
+    && masterLiquidationItems.length === 0
+    && !masterHasUnknownFlags;
+
+  const masterDisplayHalted = master ? master.instruments.filter(item => item.tradingHalted === true).length : 0;
+  const masterDisplayHaltedUnknown = master ? master.instruments.filter(item => item.tradingHalted === undefined).length : 0;
+  const masterDisplayLiquidation = master ? master.instruments.filter(item => item.liquidation === true).length : 0;
+  const masterDisplayLiquidationUnknown = master ? master.instruments.filter(item => item.liquidation === undefined).length : 0;
+
   const masterPreviewRows: { code: string; name: string; exchange: string; status: string; tone: 'warn' | 'danger' | 'neutral' }[] = master
     ? [
       ...master.instruments
-        .filter(item => item.tradingHalted || item.liquidation)
+        .filter(item => item.tradingHalted === true || item.liquidation === true)
         .map(item => ({
           code: item.code,
           name: item.name,
           exchange: item.exchange,
-          status: [item.tradingHalted ? '거래정지' : '', item.liquidation ? '정리매매' : ''].filter(Boolean).join(' · '),
-          tone: (item.liquidation ? 'danger' : 'warn') as 'warn' | 'danger',
+          status: [item.tradingHalted === true ? '거래정지' : '', item.liquidation === true ? '정리매매' : ''].filter(Boolean).join(' · '),
+          tone: (item.liquidation === true ? 'danger' : 'warn') as 'warn' | 'danger',
         })),
       ...master.removed.map(item => ({
         code: item.code,
@@ -1173,8 +1316,7 @@ export function DataStatus() {
     ].slice(0, MASTER_PREVIEW_LIMIT)
     : [];
 
-  // 일봉 품질 통계
-  const runsKnown = runs !== null && !runsError;
+  // 일봉 품질 통계 (unverified / pending 건수도 건강도 판정에 명시 반영)
   const dailyQualityCounts: Record<DailyRun['quality']['state'], number> = {
     passed: 0,
     failed: 0,
@@ -1194,6 +1336,12 @@ export function DataStatus() {
       totalEmptyWindows += item.quality.emptyWindows.length;
     }
   }
+  const dailyAllPassedHealthy = runsKnown
+    && runs.length > 0
+    && problemRunCount === 0
+    && dailyQualityCounts.passed > 0
+    && dailyQualityCounts.unverified === 0
+    && dailyQualityCounts.pending === 0;
 
   // RealtimeStatus.tsx:8-10과 완전히 동일한 시세 유효기간(quoteSeconds) 기반 주문 허용 판정
   const realtimeQuoteAge = realtime?.lastQuoteAt && validServerNow !== null
@@ -1228,9 +1376,13 @@ export function DataStatus() {
           : realtime.ordersAllowed && !realtimeFresh
             ? '실시간 주문 차단 (유효기간 만료)'
             : '실시간 주문 차단';
+  const realtimeCodeLabel = !available || !realtime
+    ? '상태 미확인'
+    : realtime.code
+      ? realtime.code
+      : '구독 없음';
 
   // HUD 톤 계산
-  const syncKnown = sync !== null && !syncError;
   const syncPct = displayRun ? formatPct(displayRun.succeededSymbols, displayRun.totalSymbols) : 0;
   const syncHudTone = !syncKnown
     ? ''
@@ -1244,9 +1396,10 @@ export function DataStatus() {
       || masterHaltedItems.length > 0
       || masterLiquidationItems.length > 0
       || master.removed.length > 0
+      || masterHasUnknownFlags
       ? 'tone-warn'
       : '';
-  const dailyHudTone = !runsKnown ? '' : problemRunCount > 0 ? 'tone-warn' : '';
+  const dailyHudTone = !runsKnown ? '' : runs.length > 0 && !dailyAllPassedHealthy ? 'tone-warn' : '';
   const realtimeHudTone = !available
     ? ''
     : state.risk.halted
@@ -1261,9 +1414,9 @@ export function DataStatus() {
         ? 'tone-warn'
         : '';
 
-  // 하단 허브 카드 1: 운용 종목 일봉 커버리지 진단
+  // 하단 허브 카드 1: 운용 종목 일봉 커버리지 진단 (workbenchKnown / kisBalanceKnown / runsKnown 엄격 분리)
   const kisBalanceKnown = Boolean(
-    available
+    workbenchKnown
     && connection.connected
     && connection.balance
     && connection.status.phase === 'ready'
@@ -1276,7 +1429,7 @@ export function DataStatus() {
     if (!coverageTargetsMap.has(code)) coverageTargetsMap.set(code, new Set());
     coverageTargetsMap.get(code)!.add(tag);
   };
-  if (server) {
+  if (workbenchKnown) {
     for (const code of state.watchlist) addCoverageTarget(code, '관심');
     for (const strat of state.strategies) addCoverageTarget(strat.code, '전략');
     for (const pos of state.positions) {
@@ -1290,8 +1443,18 @@ export function DataStatus() {
   }
   const coverageItems = [...coverageTargetsMap.entries()].map(([code, tags]) => {
     const matching = runsKnown ? runs.filter(item => item.code === code) : [];
-    const passedRun = matching.find(item => item.quality.state === 'passed');
-    const bestRun = passedRun ?? matching[0] ?? null;
+    const confirmedRun = matching.find(item => isConfirmedStoredPassedRun(item, observedBarCounts)) ?? null;
+    const fallbackRun = confirmedRun ?? matching[0] ?? null;
+    const masterRow = masterKnown ? activeMasterMap.get(code) : undefined;
+    const masterChipStatus: 'master_unknown' | 'master_unregistered' | 'liquidation' | 'halted' | 'registered' = !masterKnown
+      ? 'master_unknown'
+      : !masterRow
+        ? 'master_unregistered'
+        : masterRow.liquidation === true
+          ? 'liquidation'
+          : masterRow.tradingHalted === true
+            ? 'halted'
+            : 'registered';
     const stockName = masterMap.get(code)?.name
       ?? state.instruments.find(inst => inst.code === code)?.name
       ?? connection.balance?.positions.find(pos => pos.code === code)?.name
@@ -1300,15 +1463,20 @@ export function DataStatus() {
       code,
       stockName,
       tags: [...tags],
-      stored: matching.length > 0,
-      passed: Boolean(passedRun),
-      bestRun,
+      confirmedStored: Boolean(confirmedRun),
+      hasRecordOnly: !confirmedRun && matching.length > 0,
+      recordLabel: confirmedRun
+        ? '확보 · 통과'
+        : fallbackRun
+          ? describeUnconfirmedDailyRecord(fallbackRun, observedBarCounts)
+          : '미확보',
+      bestRun: fallbackRun,
+      masterChipStatus,
     };
   });
-  const coverageStoredCount = coverageItems.filter(item => item.stored).length;
-  const coveragePassedCount = coverageItems.filter(item => item.passed).length;
+  const coverageStoredCount = coverageItems.filter(item => item.confirmedStored).length;
+  const coverageRecordOnlyCount = coverageItems.filter(item => item.hasRecordOnly).length;
   const coverageStoredPct = formatPct(coverageStoredCount, coverageItems.length);
-  const coveragePassedPct = formatPct(coveragePassedCount, coverageItems.length);
 
   // 하단 허브 카드 2: 4축 파이프라인 건강도 체크리스트
   const healthAxes: { axis: string; status: '정상' | '주의' | '미확인'; tone: 'safe' | 'warn' | 'neutral'; detail: string }[] = [
@@ -1334,41 +1502,39 @@ export function DataStatus() {
       axis: '공개 마스터',
       status: !masterKnown
         ? '미확인'
-        : master.sources.length >= 2
-          && masterMissingExchanges.length === 0
-          && master.sources.every(src => src.phase === 'ready' && masterSourceLabel(src) === 'KIS 공개 종목 마스터')
-          && masterHaltedItems.length === 0
-          && masterLiquidationItems.length === 0
+        : masterAllVerifiedHealthy
           ? '정상'
           : '주의',
       tone: !masterKnown
         ? 'neutral'
-        : master.sources.length >= 2
-          && masterMissingExchanges.length === 0
-          && master.sources.every(src => src.phase === 'ready' && masterSourceLabel(src) === 'KIS 공개 종목 마스터')
-          && masterHaltedItems.length === 0
-          && masterLiquidationItems.length === 0
+        : masterAllVerifiedHealthy
           ? 'safe'
           : 'warn',
       detail: !masterKnown
         ? '마스터 미확인'
-        : `${masterTotalCount.toLocaleString('ko-KR')}종목 · ${masterVerifiedLabels.join(', ') || '출처 없음'}`,
+        : `${masterTotalCount.toLocaleString('ko-KR')}종목 · ${masterVerifiedLabels.join(', ') || '출처 없음'}${
+          masterHaltedUnknownCount > 0 || masterLiquidationUnknownCount > 0
+            ? ` · 정지/정리 미확인(${Math.max(masterHaltedUnknownCount, masterLiquidationUnknownCount)}종목)`
+            : masterRowsMissingForFlags
+              ? ' · 종목 상태 미확인'
+              : ''
+        }`,
     },
     {
       axis: 'KIS 저장 일봉',
       status: !runsKnown
         ? '미확인'
-        : runs.length > 0 && problemRunCount === 0
+        : dailyAllPassedHealthy
           ? '정상'
           : '주의',
       tone: !runsKnown
         ? 'neutral'
-        : runs.length > 0 && problemRunCount === 0
+        : dailyAllPassedHealthy
           ? 'safe'
           : 'warn',
       detail: !runsKnown
         ? '일봉 목록 미확인'
-        : `${runs.length}건 · 통과 ${dailyQualityCounts.passed} · 문제 ${problemRunCount}`,
+        : `${runs.length}건 · 통과 ${dailyQualityCounts.passed} · 미검증 ${dailyQualityCounts.unverified} · 대기 ${dailyQualityCounts.pending} · 문제 ${problemRunCount}`,
     },
     {
       axis: '실시간 · 시계',
@@ -1427,11 +1593,14 @@ export function DataStatus() {
       master: !masterKnown
         ? { status: 'unknown' }
         : {
+          status: masterAllVerifiedHealthy ? 'healthy' : 'warning',
           totalCount: masterTotalCount,
           stockCount: masterStockCount,
           etfCount: masterEtfCount,
-          haltedCount: masterHaltedItems.length,
-          liquidationCount: masterLiquidationItems.length,
+          haltedCount: masterRowsMissingForFlags ? null : masterHaltedItems.length,
+          haltedUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterHaltedUnknownCount,
+          liquidationCount: masterRowsMissingForFlags ? null : masterLiquidationItems.length,
+          liquidationUnknownCount: masterRowsMissingForFlags ? masterTotalCount : masterLiquidationUnknownCount,
           removedCount: master.removed.length,
           missingExchanges: masterMissingExchanges,
           sources: master.sources.map(src => ({
@@ -1446,6 +1615,7 @@ export function DataStatus() {
       daily: !runsKnown
         ? { status: 'unknown' }
         : {
+          status: dailyAllPassedHealthy ? 'healthy' : 'warning',
           totalRuns: runs.length,
           uniqueSymbols: uniqueDailyCodes.size,
           qualityCounts: dailyQualityCounts,
@@ -1453,18 +1623,34 @@ export function DataStatus() {
           totalDuplicates,
           totalEmptyWindows,
         },
-      coverage: {
-        kisBalanceKnown,
-        basis: kisBalanceKnown
-          ? 'KIS 저장 잔고·관심종목·전략·DEMO 기준'
-          : 'KIS 저장 잔고 미확인 — 관심종목·전략·DEMO 기준',
-        dailyKnown: runsKnown,
-        targetCount: coverageItems.length,
-        storedCount: runsKnown ? coverageStoredCount : null,
-        passedCount: runsKnown ? coveragePassedCount : null,
-      },
+      coverage: !workbenchKnown
+        ? {
+          status: 'unverified',
+          workbenchKnown: false,
+          kisBalanceKnown: false,
+          basis: '운용 종목 미확인 — 로컬 서버 상태 확인 전',
+          dailyKnown: runsKnown,
+          targetCount: null,
+          storedCount: null,
+          passedCount: null,
+          recordOnlyCount: null,
+        }
+        : {
+          status: runsKnown ? 'verified' : 'unverified',
+          workbenchKnown: true,
+          kisBalanceKnown,
+          basis: kisBalanceKnown
+            ? 'KIS 저장 잔고·관심종목·전략·DEMO 기준'
+            : 'KIS 저장 잔고 미확인 — 관심종목·전략·DEMO 기준',
+          dailyKnown: runsKnown,
+          targetCount: coverageItems.length,
+          storedCount: runsKnown ? coverageStoredCount : null,
+          passedCount: runsKnown ? coverageStoredCount : null,
+          recordOnlyCount: runsKnown ? coverageRecordOnlyCount : null,
+        },
       realtime: {
         available,
+        code: available && realtime ? realtime.code : null,
         phase: available && realtime ? realtime.phase : 'unknown',
         freshness: realtimeFreshnessLabel,
         orderGate: realtimeOrderGateLabel,
@@ -1515,24 +1701,45 @@ export function DataStatus() {
   }
 
   function copyDiagnosticSummary() {
+    const coverageLine = !workbenchKnown
+      ? '- 커버리지 모수: 운용 종목 미확인'
+      : `- 커버리지 모수: ${kisBalanceKnown ? 'KIS 저장 잔고 포함' : 'KIS 저장 잔고 미확인 — 관심종목·전략·DEMO 기준'} (${
+        runsKnown
+          ? `확보(달력 대조 통과) ${coverageStoredCount}/${coverageItems.length}종목${coverageRecordOnlyCount > 0 ? ` · 기록 존재(봉/달력 미확정) ${coverageRecordOnlyCount}종목` : ''}`
+          : '일봉 목록 미확인'
+      })`;
     const lines = [
       `[GON Stock 데이터 상태 진단 요약]`,
       `기준 시각: ${validServerNow !== null ? formatKstString(new Date(validServerNow).toISOString()) : '기준 시각 미확인'}`,
       ...healthAxes.map(item => `- ${item.axis}: [${item.status}] ${item.detail}`),
-      `- 커버리지 모수: ${kisBalanceKnown ? 'KIS 저장 잔고 포함' : 'KIS 저장 잔고 미확인 — 관심종목·전략·DEMO 기준'} (${runsKnown ? `${coverageStoredCount}/${coverageItems.length}종목 확보` : '일봉 목록 미확인'})`,
+      coverageLine,
     ];
     void copyToClipboard('hub:summary', lines.join('\n'), '데이터 상태 진단 요약을 클립보드에 복사했습니다.');
   }
+
+  const shortcutUsrState = buildNextUsrState(privateState);
 
   return (
     <div className="data-inventory">
       <div className="inventory-tools">
         <nav aria-label="저장 자료 바로가기">
-          <a href="#inventory-sync">시세 동기화</a>
-          <a href="#inventory-master">마스터</a>
-          <a href="#inventory-daily">KIS 일봉</a>
-          <a href="#inventory-demo">DEMO 합성</a>
-          <a href="#inventory-hub">진단 허브</a>
+          {SHORTCUT_LINKS.map(([targetHash, label]) => (
+            <Link
+              key={targetHash}
+              to={{ search, hash: targetHash }}
+              state={shortcutUsrState}
+              onClick={() => {
+                alignedHash.current = '';
+                const target = document.getElementById(targetHash.slice(1));
+                if (target) {
+                  target.focus({ preventScroll: true });
+                  target.scrollIntoView({ block: 'start' });
+                }
+              }}
+            >
+              {label}
+            </Link>
+          ))}
         </nav>
         <div className="inventory-tools-actions">
           <button
@@ -1639,11 +1846,30 @@ export function DataStatus() {
           <p className="data-hud-sub">
             {!masterKnown
               ? '출처 검증 미확인'
-              : `출처: ${masterVerifiedLabels.join(', ') || '미확인'}${
-                masterHaltedItems.length || masterLiquidationItems.length || master.removed.length || masterMissingExchanges.length
-                  ? ` · 주의(정지 ${masterHaltedItems.length} · 정리 ${masterLiquidationItems.length} · 제외 ${master.removed.length}${masterMissingExchanges.length ? ` · ${masterMissingExchanges.join('/')} 누락` : ''})`
-                  : ''
-              }`}
+              : (() => {
+                const warnings: string[] = [];
+                if (masterRowsMissingForFlags) {
+                  warnings.push('거래정지·정리매매 미확인');
+                } else {
+                  if (masterHaltedItems.length > 0 || masterHaltedUnknownCount > 0) {
+                    warnings.push(
+                      masterHaltedUnknownCount > 0
+                        ? `거래정지 ${masterHaltedItems.length} (미확인 ${masterHaltedUnknownCount}종목)`
+                        : `거래정지 ${masterHaltedItems.length}`,
+                    );
+                  }
+                  if (masterLiquidationItems.length > 0 || masterLiquidationUnknownCount > 0) {
+                    warnings.push(
+                      masterLiquidationUnknownCount > 0
+                        ? `정리매매 ${masterLiquidationItems.length} (미확인 ${masterLiquidationUnknownCount}종목)`
+                        : `정리매매 ${masterLiquidationItems.length}`,
+                    );
+                  }
+                }
+                if (master.removed.length > 0) warnings.push(`제외 ${master.removed.length}`);
+                if (masterMissingExchanges.length > 0) warnings.push(`${masterMissingExchanges.join('/')} 누락`);
+                return `출처: ${masterVerifiedLabels.join(', ') || '미확인'}${warnings.length ? ` · 주의(${warnings.join(' · ')})` : ''}`;
+              })()}
           </p>
         </article>
 
@@ -1683,6 +1909,9 @@ export function DataStatus() {
                 ? `${REALTIME_PHASE_LABELS[realtime.phase]} · ${realtimeFreshnessLabel}`
                 : '실시간 미연결'}
           </strong>
+          <p className="data-hud-sub" data-testid="hud-realtime-code">
+            구독 종목: {realtimeCodeLabel}
+          </p>
           <p className="data-hud-sub">
             {!available
               ? '로컬 서버 연결 확인 전'
@@ -2010,8 +2239,16 @@ export function DataStatus() {
                   <div className="master-summary-bar" data-testid="master-summary-bar">
                     <span>주식 {master.instruments.filter(i => i.kind === 'stock').length.toLocaleString('ko-KR')}</span>
                     <span>ETF {master.instruments.filter(i => i.kind === 'etf').length.toLocaleString('ko-KR')}</span>
-                    <span>거래정지 {master.instruments.filter(i => i.tradingHalted).length}</span>
-                    <span>정리매매 {master.instruments.filter(i => i.liquidation).length}</span>
+                    <span>
+                      {masterDisplayHaltedUnknown > 0
+                        ? `거래정지 ${masterDisplayHalted} (미확인 ${masterDisplayHaltedUnknown}종목)`
+                        : `거래정지 ${masterDisplayHalted}`}
+                    </span>
+                    <span>
+                      {masterDisplayLiquidationUnknown > 0
+                        ? `정리매매 ${masterDisplayLiquidation} (미확인 ${masterDisplayLiquidationUnknown}종목)`
+                        : `정리매매 ${masterDisplayLiquidation}`}
+                    </span>
                     <span>마스터 제외 {master.removed.length}</span>
                   </div>
                 )}
@@ -2019,7 +2256,7 @@ export function DataStatus() {
                   <details className="master-preview-details" data-testid="master-preview-details">
                     <summary>
                       거래정지·정리매매·제외 미리보기 ({masterPreviewRows.length}건
-                      {master.instruments.filter(i => i.tradingHalted || i.liquidation).length + master.removed.length > MASTER_PREVIEW_LIMIT
+                      {master.instruments.filter(i => i.tradingHalted === true || i.liquidation === true).length + master.removed.length > MASTER_PREVIEW_LIMIT
                         ? ' / 상위 20건'
                         : ''})
                     </summary>
@@ -2249,6 +2486,7 @@ export function DataStatus() {
                     runs={runs}
                     masterMap={masterMap}
                     onSettled={setSettledDetail}
+                    onBarsObserved={handleBarsObserved}
                   />
                 )}
               </>
@@ -2303,11 +2541,13 @@ export function DataStatus() {
                             ? '일봉 미확인'
                             : matchingRuns.length === 0
                               ? '미확보'
-                              : matchingRuns.some(r => r.quality.state === 'passed')
+                              : matchingRuns.some(r => isConfirmedStoredPassedRun(r, observedBarCounts))
                                 ? '확보 · 통과'
-                                : matchingRuns.some(r => r.quality.state === 'failed')
-                                  ? '확보 · 불일치'
-                                  : '확보 · 미검증/대기';
+                                : matchingRuns.every(r => isUnconfirmedZeroBarRun(r, observedBarCounts))
+                                  ? describeUnconfirmedDailyRecord(matchingRuns[0], observedBarCounts)
+                                  : matchingRuns.some(r => r.quality.state === 'failed')
+                                    ? '기록 존재 · 불일치'
+                                    : '기록 존재 · 달력 미검증';
                           return (
                             <tr key={instrument.code}>
                               <td>{instrument.name}</td>
@@ -2350,8 +2590,10 @@ export function DataStatus() {
         <div className="data-hub-grid">
           <article className="data-hub-card" data-testid="hub-card-coverage">
             <h3>운용 종목 일봉 커버리지 진단</h3>
-            {!server ? (
-              <p className="data-hub-muted">로컬 운용 종목 미확인 — 서버 연결 후 확인하세요.</p>
+            {!workbenchKnown ? (
+              <p className="data-hub-muted" data-testid="coverage-workbench-unknown">
+                운용 종목 미확인 — 로컬 서버 최신 상태 확인 후 커버리지를 진단합니다.
+              </p>
             ) : (
               <>
                 <p
@@ -2372,16 +2614,14 @@ export function DataStatus() {
                   <>
                     <div className="data-cov-metrics">
                       <div>
-                        <span>일봉 확보율</span>
+                        <span>일봉 확보율 (달력 대조 통과)</span>
                         <strong>
                           {coverageStoredCount}/{coverageItems.length} ({coverageStoredPct}%)
                         </strong>
                       </div>
                       <div>
-                        <span>달력 대조 통과율</span>
-                        <strong>
-                          {coveragePassedCount}/{coverageItems.length} ({coveragePassedPct}%)
-                        </strong>
+                        <span>기록 존재 (봉/달력 미확정)</span>
+                        <strong>{coverageRecordOnlyCount}종목</strong>
                       </div>
                     </div>
                     <div className="data-meter-track" aria-hidden="true">
@@ -2391,30 +2631,55 @@ export function DataStatus() {
                       />
                     </div>
                     <div className="data-cov-chips">
-                      {coverageItems.map(item =>
-                        item.bestRun ? (
+                      {coverageItems.map(item => {
+                        const masterTag = item.masterChipStatus === 'master_unknown'
+                          ? '마스터 미확인'
+                          : item.masterChipStatus === 'master_unregistered'
+                            ? '마스터 미등록'
+                            : item.masterChipStatus === 'liquidation'
+                              ? '정리매매'
+                              : item.masterChipStatus === 'halted'
+                                ? '거래정지'
+                                : null;
+                        const chipToneClass = item.confirmedStored
+                          ? 'passed'
+                          : item.hasRecordOnly
+                            ? 'stored'
+                            : 'missing';
+                        const masterClass = item.masterChipStatus === 'master_unknown'
+                          ? ' data-cov-chip--master-unknown'
+                          : item.masterChipStatus === 'master_unregistered'
+                            ? ' data-cov-chip--unregistered'
+                            : item.masterChipStatus === 'liquidation'
+                              ? ' data-cov-chip--liquidation'
+                              : item.masterChipStatus === 'halted'
+                                ? ' data-cov-chip--halted'
+                                : '';
+                        const chipBody = (
+                          <>
+                            <span>
+                              {item.code}
+                              {item.stockName ? ` ${item.stockName}` : ''}
+                            </span>
+                            {masterTag && <em className="data-cov-master-tag">{masterTag}</em>}
+                            <strong>{item.recordLabel}</strong>
+                          </>
+                        );
+                        return item.bestRun ? (
                           <button
                             key={item.code}
                             type="button"
-                            className={`data-cov-chip ${item.passed ? 'passed' : 'stored'}`}
+                            className={`data-cov-chip ${chipToneClass}${masterClass}`}
                             onClick={() => selectDailyRunFromHub(item.bestRun!.id)}
                           >
-                            <span>
-                              {item.code}
-                              {item.stockName ? ` ${item.stockName}` : ''}
-                            </span>
-                            <strong>{qualityShortLabels[item.bestRun.quality.state]}</strong>
+                            {chipBody}
                           </button>
                         ) : (
-                          <span key={item.code} className="data-cov-chip missing">
-                            <span>
-                              {item.code}
-                              {item.stockName ? ` ${item.stockName}` : ''}
-                            </span>
-                            <strong>미확보</strong>
+                          <span key={item.code} className={`data-cov-chip ${chipToneClass}${masterClass}`}>
+                            {chipBody}
                           </span>
-                        ),
-                      )}
+                        );
+                      })}
                     </div>
                   </>
                 )}
@@ -2447,9 +2712,19 @@ export function DataStatus() {
               <div>
                 <dt>마스터 특이·제외 종목</dt>
                 <dd>
-                  {masterKnown
-                    ? `거래정지 ${masterHaltedItems.length} · 정리매매 ${masterLiquidationItems.length} · 제외 ${master.removed.length}`
-                    : '마스터 미확인'}
+                  {!masterKnown
+                    ? '마스터 미확인'
+                    : masterRowsMissingForFlags
+                      ? `거래정지·정리매매 미확인 (상세 행 미포함) · 제외 ${master.removed.length}`
+                      : `${
+                        masterHaltedUnknownCount > 0
+                          ? `거래정지 ${masterHaltedItems.length} (미확인 ${masterHaltedUnknownCount}종목)`
+                          : `거래정지 ${masterHaltedItems.length}`
+                      } · ${
+                        masterLiquidationUnknownCount > 0
+                          ? `정리매매 ${masterLiquidationItems.length} (미확인 ${masterLiquidationUnknownCount}종목)`
+                          : `정리매매 ${masterLiquidationItems.length}`
+                      } · 제외 ${master.removed.length}`}
                 </dd>
               </div>
               <div>

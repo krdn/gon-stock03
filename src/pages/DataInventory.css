@@ -1171,6 +1171,45 @@
   color: #962d26;
 }
 
+.data-cov-chip--master-unknown {
+  border-style: dashed;
+}
+
+.data-cov-chip--unregistered {
+  border-style: dotted;
+  border-color: #c2a069;
+}
+
+.data-cov-chip--halted {
+  border-color: #d69c3a;
+  background: #fff8ea;
+}
+
+.data-cov-chip--liquidation {
+  border-color: #cf6b63;
+  background: #fff1ef;
+}
+
+.data-cov-master-tag {
+  font-style: normal;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #eef2f5;
+  color: #4b616c;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.data-cov-chip--halted .data-cov-master-tag {
+  background: #f9e4bc;
+  color: #6f4007;
+}
+
+.data-cov-chip--liquidation .data-cov-master-tag {
+  background: #fbd9d4;
+  color: #8f2620;
+}
+
 button.data-cov-chip:hover {
   border-color: var(--teal);
   background: #e5f3ee;

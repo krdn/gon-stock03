@@ -1151,3 +1151,444 @@ test('diagnostic hub separates KIS balance known vs unknown, handles runsError, 
   }
   expect(writes).toEqual([]);
 });
+
+test('audit fix 1: unverified workbench state (initial 503 and post-success 503) never exports cached or 0/0 coverage', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedSummary?: string }).__copiedSummary = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedSummary?: string }).__copiedSummary = text;
+        },
+      },
+    });
+  });
+
+  const passedRun = run({
+    id: '60000000-0000-4000-8000-000000000001',
+    code: '005930',
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { ...run().quality, state: 'passed' },
+  });
+  const state = snapshot();
+  state.watchlist = ['005930'];
+  let stateFail = true;
+
+  await page.route('**/api/state', route => stateFail ? route.fulfill({ status: 503 }) : route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({ json: master }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [passedRun] } }));
+  await page.route('**/api/data/daily/*', route => route.fulfill({ json: { run: passedRun, bars } }));
+
+  // 1) 최초 /api/state 503 실패 + /api/data/daily 성공
+  await page.goto('/data');
+  const hub = page.getByTestId('data-diagnostic-hub');
+  await expect(hub.getByTestId('coverage-workbench-unknown')).toContainText('운용 종목 미확인');
+  await expect(hub.getByTestId('hub-card-coverage')).not.toContainText('0/0');
+
+  const [dlInitial] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const initialJson = JSON.parse(await (await dlInitial.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(initialJson.coverage.status).toBe('unverified');
+  expect(initialJson.coverage.workbenchKnown).toBe(false);
+  expect(initialJson.coverage.targetCount).toBeNull();
+  expect(initialJson.coverage.storedCount).toBeNull();
+  expect(initialJson.coverage.passedCount).toBeNull();
+
+  await hub.getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const initialCopied = await page.evaluate(() => (window as unknown as { __copiedSummary?: string }).__copiedSummary ?? '');
+  expect(initialCopied).toContain('운용 종목 미확인');
+  expect(initialCopied).not.toContain('0/0');
+
+  // 2) 최초 성공 후 재조회 /api/state 503 실패 (캐시 모수 확정 금지)
+  stateFail = false;
+  await page.reload();
+  await waitForDataPageSettled(page);
+  await expect(hub.getByTestId('hub-card-coverage')).toContainText('005930');
+
+  stateFail = true;
+  await page.waitForResponse('**/api/state');
+  await expect(hub.getByTestId('coverage-workbench-unknown')).toContainText('운용 종목 미확인');
+  await expect(hub.getByTestId('hub-card-coverage')).not.toContainText('1/1');
+
+  const [dlAfterFail] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const afterFailJson = JSON.parse(await (await dlAfterFail.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(afterFailJson.coverage.status).toBe('unverified');
+  expect(afterFailJson.coverage.targetCount).toBeNull();
+  expect(afterFailJson.coverage.storedCount).toBeNull();
+  expect(afterFailJson.coverage.passedCount).toBeNull();
+
+  await hub.getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const afterFailCopied = await page.evaluate(() => (window as unknown as { __copiedSummary?: string }).__copiedSummary ?? '');
+  expect(afterFailCopied).toContain('운용 종목 미확인');
+});
+
+test('audit fix 2: 0-bar pending and empty-window runs are never counted as confirmed stored in coverage, DEMO, JSON or copy summary', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedZero?: string }).__copiedZero = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedZero?: string }).__copiedZero = text;
+        },
+      },
+    });
+  });
+
+  const pendingZero = run({
+    id: '61000000-0000-4000-8000-000000000001',
+    code: '005930',
+    nextDate: '20260101',
+    coverageComplete: false,
+    status: { ...emptyStatus('kis-paper'), phase: 'partial', pages: 0 },
+    quality: { state: 'pending', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+  });
+  const emptyWinRun = run({
+    id: '61000000-0000-4000-8000-000000000002',
+    code: '000660',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { state: 'unverified', missingDates: [], unexpectedDates: [], candidateMissingDates: ['20260102'], duplicates: 0, emptyWindows: [{ from: '20260101', to: '20260415' }] },
+  });
+
+  const state = snapshot();
+  state.watchlist = ['005930', '000660'];
+  state.strategies = [];
+  state.positions = [];
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({ json: master }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory() }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [pendingZero, emptyWinRun] } }));
+  await page.route('**/api/data/daily/*', route => {
+    const target = [pendingZero, emptyWinRun].find(r => route.request().url().endsWith(r.id)) ?? pendingZero;
+    return route.fulfill({ json: { run: target, bars: [] } });
+  });
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const hub = page.getByTestId('data-diagnostic-hub');
+  await expect(hub.getByTestId('hub-card-coverage')).toContainText('0/2 (0%)');
+  await expect(hub.getByTestId('hub-card-coverage')).toContainText('2종목');
+  await expect(hub.getByTestId('hub-card-coverage')).not.toContainText('확보 · 통과');
+
+  const demo = page.getByRole('region', { name: 'DEMO 합성 데이터' });
+  await demo.getByText('종목별 합성 봉 보기').click();
+  await expect(demo.locator('tr', { hasText: '005930' })).toContainText('저장 0봉');
+  await expect(demo.locator('tr', { hasText: '000660' })).toContainText('빈 응답(봉 미확인)');
+  await expect(demo.locator('tr', { hasText: '005930' })).not.toContainText('확보');
+  await expect(demo.locator('tr', { hasText: '000660' })).not.toContainText('확보');
+
+  const [dl] = await Promise.all([
+    page.waitForEvent('download'),
+    hub.getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(parsed.coverage.storedCount).toBe(0);
+  expect(parsed.coverage.passedCount).toBe(0);
+  expect(parsed.coverage.recordOnlyCount).toBe(2);
+
+  await hub.getByRole('button', { name: '요약 텍스트 복사' }).click();
+  const copied = await page.evaluate(() => (window as unknown as { __copiedZero?: string }).__copiedZero ?? '');
+  expect(copied).toContain('확보(달력 대조 통과) 0/2종목');
+});
+
+test('audit fix 3: in-flight retry after 503 never flips HUD, health, coverage or CSV button back to known/enabled until resolved', async ({ page }) => {
+  const passedRun = run({
+    id: '62000000-0000-4000-8000-000000000001',
+    code: '005930',
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { ...run().quality, state: 'passed' },
+  });
+  const okSync = syncInventory({ latest: syncRun(), runs: [syncRun()] });
+  await setup(page, [passedRun], okSync);
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+  const hud = page.getByTestId('data-hud');
+  const hub = page.getByTestId('data-diagnostic-hub');
+  const csvBtn = hub.getByRole('button', { name: '일봉 목록 CSV' });
+  await expect(csvBtn).toBeEnabled();
+
+  // 503 실패로 전환
+  await page.route('**/api/data/master', route => route.fulfill({ status: 503 }));
+  await page.route('**/api/data/daily', route => route.fulfill({ status: 503 }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ status: 503 }));
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(hud.getByTestId('hud-card-daily')).toContainText('일봉 목록 미확인');
+  await expect(hud.getByTestId('hud-card-master')).toContainText('마스터 미확인');
+  await expect(hud.getByTestId('hud-card-sync')).toContainText('동기화 상태 미확인');
+  await expect(csvBtn).toBeDisabled();
+
+  // 지연된 성공 응답(in-flight 재시도) 대기 중에도 미확인·비활성 유지
+  let releaseRetry!: () => void;
+  const retryGate = new Promise<void>(resolve => { releaseRetry = resolve; });
+  await page.route('**/api/data/master', async route => { await retryGate; await route.fulfill({ json: master }); });
+  await page.route('**/api/data/daily', async route => { await retryGate; await route.fulfill({ json: { runs: [passedRun] } }); });
+  await page.route('**/api/data/sync*', async route => { await retryGate; await route.fulfill({ json: okSync }); });
+
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(hud.getByTestId('hud-card-daily')).toContainText('일봉 목록 미확인');
+  await expect(hud.getByTestId('hud-card-master')).toContainText('마스터 미확인');
+  await expect(hud.getByTestId('hud-card-sync')).toContainText('동기화 상태 미확인');
+  await expect(hub.getByTestId('coverage-runs-unknown')).toBeVisible();
+  await expect(hub.getByTestId('hub-card-health')).toContainText('일봉 목록 미확인');
+  await expect(csvBtn).toBeDisabled();
+
+  // 응답 resolve 후 정상 복구
+  releaseRetry();
+  await expect(hud.getByTestId('hud-card-daily')).toContainText('1건 · 1종목');
+  await expect(hud.getByTestId('hud-card-master')).toContainText('123종목');
+  await expect(csvBtn).toBeEnabled();
+});
+
+test('audit fix 4: sync elapsed time advances with serverNow, handles missing sync.serverNow, lost serverNow and reversed future timestamps', async ({ page }) => {
+  const baseNow = new Date('2026-11-13T06:55:00.000Z');
+  await page.clock.install({ time: baseNow });
+  let elapsed = 0;
+  let stateOffline = false;
+  const state = snapshot();
+  await page.route('**/api/state', route => {
+    if (stateOffline) return route.fulfill({ status: 503 });
+    const current = new Date(baseNow.getTime() + elapsed).toISOString();
+    return route.fulfill({
+      json: { ...state, status: { ...state.status, observedAt: current, lastSuccessAt: current } },
+    });
+  });
+
+  const finishedRun = syncRun({ finishedAt: '2026-11-13T06:45:00.000Z' });
+  await page.route('**/api/data/master', route => route.fulfill({ json: master }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [] } }));
+  await page.route('**/api/data/sync*', route => route.fulfill({
+    json: syncInventory({ latest: finishedRun, runs: [finishedRun], serverNow: '2026-11-13T06:55:00.000Z' }),
+  }));
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+  const summary = page.getByTestId('sync-summary');
+  await expect(summary).toContainText('서버 기준 10분 전');
+
+  // 2분 경과 시 12분 전으로 갱신
+  const polled = page.waitForResponse('**/api/state');
+  elapsed += 120_000;
+  await page.clock.fastForward(120_000);
+  await polled;
+  await expect(summary).toContainText('서버 기준 12분 전');
+
+  // /api/state 상실(serverNow 무효) 시 '기준 시각 미확인'
+  stateOffline = true;
+  const failedPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await failedPoll;
+  await expect(summary).toContainText('기준 시각 미확인');
+
+  // 복구 후 역전/미래 시각(finishedAt > serverNow) -> '방금 전' 위장 금지, '기준 시각 미확인'
+  stateOffline = false;
+  elapsed += 3500;
+  const futureRun = syncRun({ finishedAt: '2026-11-13T07:30:00.000Z' });
+  await page.route('**/api/data/sync*', route => route.fulfill({
+    json: syncInventory({ latest: futureRun, runs: [futureRun], serverNow: '2026-11-13T06:55:00.000Z' }),
+  }));
+  const recoveredPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await recoveredPoll;
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(summary).toContainText('기준 시각 미확인');
+  await expect(summary).not.toContainText('방금 전');
+
+  // sync.serverNow 결측 시에도 정상 동기화 이력 파싱 및 워크벤치 serverNow 기반 계산
+  const withoutServerNow = {
+    active: null,
+    latest: finishedRun,
+    runs: [finishedRun],
+    scopeNotice,
+  };
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: withoutServerNow }));
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(summary.getByRole('alert')).toHaveCount(0);
+  await expect(summary.getByTestId('sync-symbol-counts')).toContainText('30종목 중 30종목 통과');
+  await expect(summary).toContainText('서버 기준 12분 전');
+});
+
+test('audit fixes 5 & 6: unverified daily run and master rows missing tradingHalted/liquidation flags stay warning instead of healthy/zero', async ({ page }) => {
+  const unverifiedOnly = run({
+    id: '63000000-0000-4000-8000-000000000001',
+    code: '005930',
+    nextDate: null,
+    coverageComplete: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { state: 'unverified', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+  });
+  const validSha = 'b'.repeat(64);
+  const masterMissingFlags = {
+    instruments: [
+      { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+      { code: '000660', isin: 'KR7000660001', name: 'SK하이닉스', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+    ],
+    removed: [],
+    sources: [
+      { exchange: 'KOSPI', source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+      { exchange: 'KOSDAQ', source: 'https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+    ],
+  };
+
+  await setup(page, [unverifiedOnly]);
+  await page.route('**/api/data/master', route => route.fulfill({ json: masterMissingFlags }));
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  const hud = page.getByTestId('data-hud');
+  await expect(hud.getByTestId('hud-card-master')).toContainText('미확인 1종목');
+  await expect(page.getByTestId('master-summary-bar')).toContainText('거래정지 0 (미확인 1종목)');
+  await expect(page.getByTestId('master-summary-bar')).toContainText('정리매매 0 (미확인 1종목)');
+
+  const health = page.getByTestId('hub-card-health');
+  await expect(health.locator('li', { hasText: '공개 마스터' })).toContainText('주의');
+  await expect(health.locator('li', { hasText: '공개 마스터' })).not.toContainText('정상');
+  await expect(health.locator('li', { hasText: 'KIS 저장 일봉' })).toContainText('주의');
+  await expect(health.locator('li', { hasText: 'KIS 저장 일봉' })).toContainText('통과 0 · 미검증 1');
+  await expect(health.locator('li', { hasText: 'KIS 저장 일봉' })).not.toContainText('정상');
+  await expect(health).toContainText('거래정지 0 (미확인 1종목)');
+
+  const [dl] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByTestId('hub-card-backup').getByRole('button', { name: '진단 요약 JSON' }).click(),
+  ]);
+  const parsed = JSON.parse(await (await dl.createReadStream()).toArray().then(c => Buffer.concat(c).toString('utf-8')));
+  expect(parsed.master.status).toBe('warning');
+  expect(parsed.master.haltedUnknownCount).toBe(1);
+  expect(parsed.master.liquidationUnknownCount).toBe(1);
+  expect(parsed.daily.status).toBe('warning');
+});
+
+test('audit fixes 7, 8 & 9: shortcut hash nav preserves private state across reload/goBack, help Tier 1/2 matches server, HUD shows realtime code, coverage distinguishes master states and OHLCV pagination resets on refresh', async ({ page }) => {
+  const syncId = '77777777-7777-4777-8777-777777777777';
+  const r1 = run({
+    id: '64000000-0000-4000-8000-000000000001',
+    code: '005930',
+    adjustment: 'raw',
+    syncRunId: syncId,
+    coverageComplete: true,
+    nextDate: null,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: successAt, lastSuccessAt: successAt },
+    quality: { ...run().quality, state: 'passed' },
+  });
+  const thirtyBars: StoredBar[] = Array.from({ length: 30 }, (_, idx) => ({
+    date: `202603${String(idx + 1).padStart(2, '0')}`,
+    code: '005930',
+    adjustment: 'raw',
+    source: 'kis-rest',
+    collectedAt: successAt,
+    open: 70000 + idx * 100,
+    high: 71000 + idx * 100,
+    low: 69000 + idx * 100,
+    close: 70500 + idx * 100,
+    volume: 1000 + idx,
+  }));
+  const state = snapshot();
+  state.watchlist = ['005930', '111111', '222222', '999999'];
+  state.strategies = [];
+  state.positions = [];
+  state.realtime = {
+    phase: 'ready',
+    required: true,
+    ordersAllowed: true,
+    message: 'REST 대조 완료',
+    code: '005930',
+    lastQuoteAt: new Date().toISOString(),
+    lastNoticeAt: null,
+    reconciledAt: new Date().toISOString(),
+    price: 70500,
+    fresh: true,
+    quoteSeconds: 60,
+  };
+  const validSha = 'c'.repeat(64);
+  const fullMaster = {
+    instruments: [
+      { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: false },
+      { code: '111111', isin: 'KR7111111001', name: '정지종목', exchange: 'KOSPI', kind: 'stock', group: 'ST', tradingHalted: true, liquidation: false },
+      { code: '222222', isin: 'KR7222222002', name: '정리종목', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', tradingHalted: false, liquidation: true },
+    ],
+    removed: [],
+    sources: [
+      { exchange: 'KOSPI', source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 2 },
+      { exchange: 'KOSDAQ', source: 'https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip', phase: 'ready', observedAt: attemptAt, lastSuccessAt: successAt, error: null, sha256: validSha, count: 1 },
+    ],
+  };
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/data/master', route => route.fulfill({ json: fullMaster }));
+  await page.route('**/api/data/sync*', route => route.fulfill({ json: syncInventory({ latest: syncRun({ runId: syncId }), runs: [syncRun({ runId: syncId })] }) }));
+  await page.route('**/api/data/daily', route => route.fulfill({ json: { runs: [r1] } }));
+  await page.route('**/api/data/daily/*', route => route.fulfill({ json: { run: r1, bars: thirtyBars } }));
+
+  await page.goto('/data');
+  await waitForDataPageSettled(page);
+
+  // Fix 8: 도움말 Tier 1 / Tier 2 설명이 server/market-sync.ts 실제 코드와 일치
+  await page.getByRole('button', { name: '사용방법 도움말', exact: true }).click();
+  const help = page.getByRole('region', { name: '데이터 상태 사용방법 도움말' });
+  await help.getByRole('tab', { name: '데이터 출처·주가 정책·동기화 티어 사전' }).click();
+  await expect(help).toContainText('069500');
+  await expect(help).toContainText('229200');
+  await expect(help).toContainText('이월 종목');
+  await expect(help).toContainText('최근 장전 후보');
+  await expect(help).toContainText('tier1Truncated');
+  await expect(help).toContainText('기본 시드');
+  await help.getByRole('button', { name: '닫기', exact: true }).click();
+
+  // Fix 9-1: HUD 카드 4 구독 종목 코드 표기
+  await expect(page.getByTestId('hud-realtime-code')).toHaveText('구독 종목: 005930');
+
+  // Fix 9-2: 커버리지 칩 마스터 미등록 / 거래정지 / 정리매매 구분 표기
+  const cov = page.getByTestId('hub-card-coverage');
+  await expect(cov.locator('.data-cov-chip', { hasText: '111111' })).toContainText('거래정지');
+  await expect(cov.locator('.data-cov-chip', { hasText: '222222' })).toContainText('정리매매');
+  await expect(cov.locator('.data-cov-chip', { hasText: '999999' })).toContainText('마스터 미등록');
+
+  // Fix 9-3: OHLCV 2페이지 이동 후 새로고침(revision 증가) 시 1페이지로 초기화
+  const detail = page.getByRole('region', { name: '일봉 수집 상세' });
+  await detail.getByText('저장 거래일 펼치기').click();
+  const nav = detail.getByRole('navigation', { name: '저장 거래일 페이지 이동' });
+  await nav.getByRole('button', { name: '다음 페이지' }).click();
+  await expect(nav).toContainText('2 / 2');
+  await page.getByRole('button', { name: '저장 상태 새로고침', exact: true }).click();
+  await expect(nav).toContainText('1 / 2');
+
+  // Fix 7: 프라이빗 syncRunId 추적 + 검색 + 필터 설정 후 상단 바로가기 해시 이동 -> reload / goBack 모두 보존
+  await page.getByText('최근 동기화 이력 (1건)').click();
+  await page.getByTestId('sync-runs-list').getByRole('button', { name: '수집 일봉 1건 보기' }).click();
+  await expect(page.getByTestId('sync-trace-banner')).toContainText(syncId);
+  const searchInput = page.getByRole('searchbox', { name: '일봉 수집 기록 검색' });
+  await searchInput.fill('삼성');
+  await page.getByRole('combobox', { name: '주가 정책 필터' }).selectOption('raw');
+
+  await page.getByRole('link', { name: '진단 허브', exact: true }).click();
+  await expect(page).toHaveURL(/#inventory-hub$/);
+  await expect(page.getByTestId('data-diagnostic-hub')).toBeFocused();
+  await expect(searchInput).toHaveValue('삼성');
+  await expect(page.getByRole('combobox', { name: '주가 정책 필터' })).toHaveValue('raw');
+  await expect(page.getByTestId('sync-trace-banner')).toContainText(syncId);
+
+  await page.reload();
+  await expect(searchInput).toHaveValue('삼성');
+  await expect(page.getByRole('combobox', { name: '주가 정책 필터' })).toHaveValue('raw');
+  await expect(page.getByTestId('sync-trace-banner')).toContainText(syncId);
+
+  await page.goBack();
+  await expect(searchInput).toHaveValue('삼성');
+  await expect(page.getByTestId('sync-trace-banner')).toContainText(syncId);
+});

@@ -190,10 +190,12 @@ export function DataInventoryHelpPanel({
           <article className="data-help-card">
             <h4>동기화 티어(Tier 1 / Tier 2) · 우선 범위 고지</h4>
             <p>
-              시세 동기화는 보유·관심·전략 종목을 <strong>Tier 1</strong>, 보완 종목을 <strong>Tier 2</strong>로
-              나누어 상한(기본 30·최대 50종목) 안에서 수집합니다. 모든 동기화 요약은{' '}
-              <strong>우선 범위 수집 기준(범위 밖 미검증)</strong> 고지를 함께 유지해 전 종목 완료로 오인하지 않도록
-              합니다.
+              <strong>Tier 1(우선 확보 대상)</strong>은 기준 ETF(<code>069500</code>, <code>229200</code>) → KIS
+              보유종목 → 이월 종목 → 최근 장전 후보 순으로 채우며, 상한(기본 30·최대 50종목)을 넘기면{' '}
+              <code>tier1Truncated</code>/<code>omitted</code>로 제외 기록됩니다.{' '}
+              <strong>Tier 2(남은 슬롯 보충)</strong>는 관심종목 → 전략 대상 종목(KIS 모의 전략 우선) → 기본 시드
+              순으로 남은 슬롯을 채우며, 모든 요약은 <strong>우선 범위 수집 기준(범위 밖 미검증)</strong> 고지를
+              유지합니다.
             </p>
           </article>
         </div>
