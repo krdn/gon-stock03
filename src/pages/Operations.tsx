@@ -1,15 +1,16 @@
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { RiskHelpPanel } from '../components/RiskHelpPanel';
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { JournalHelpPanel } from '../components/JournalHelpPanel';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import './Settings.css';
 import './Risk.css';
 import './Alerts.css';
 import './Journal.css';
-import { BookOpen, Check, ChevronDown, Landmark, RefreshCw, Server, Settings2, ShieldCheck, Square, Wallet } from 'lucide-react';
+import { BookOpen, Check, ChevronDown, Copy, Download, Landmark, RefreshCw, Server, Settings2, ShieldCheck, Square, Wallet } from 'lucide-react';
 import { useWorkbench } from '../context';
 import { Badge, Empty, Panel } from '../components/ui';
-import { equity, won, type ConnectionFailure, type Event as WorkspaceEvent } from '../../shared/model';
+import { equity, won, type ConnectionFailure, type Event as WorkspaceEvent, type Journal as JournalEntry } from '../../shared/model';
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import { portfolioValue } from '../../shared/portfolio';
 import { authenticationStatus } from '../../shared/status';
@@ -949,9 +950,170 @@ export function Risk() {
   </div>;
 }
 
+type JournalReviewTag = 'entry' | 'exit' | 'rule' | 'mistake';
+type JournalReviewTagFilter = 'all' | JournalReviewTag;
+type JournalPeriodFilter = 'all' | 'today' | '7d' | '30d';
+type JournalSortKey = 'newest' | 'oldest' | 'stock' | 'longest';
+
+const JOURNAL_MAX_ENTRIES = 2000;
+const JOURNAL_MAX_LENGTH = 2000;
+const JOURNAL_PAGE_SIZE = 20;
+const JOURNAL_KST_OFFSET_MS = 9 * 3_600_000;
+const JOURNAL_DAY_MS = 86_400_000;
+
+const JOURNAL_TAG_FILTERS: { id: JournalReviewTagFilter; label: string }[] = [
+  { id: 'all', label: '전체' },
+  { id: 'entry', label: '진입' },
+  { id: 'exit', label: '청산' },
+  { id: 'rule', label: '원칙' },
+  { id: 'mistake', label: '실수·교훈' },
+];
+
+const JOURNAL_TAG_LABELS: Record<JournalReviewTag, string> = {
+  entry: '진입',
+  exit: '청산',
+  rule: '원칙',
+  mistake: '실수·교훈',
+};
+
+const JOURNAL_EXPLICIT_TAG_PATTERNS: Record<JournalReviewTag, RegExp> = {
+  entry: /\[진입\]/,
+  exit: /\[청산\]/,
+  rule: /\[원칙\]/,
+  mistake: /\[실수\]/,
+};
+
+const JOURNAL_KEYWORD_TAG_PATTERNS: Record<JournalReviewTag, RegExp> = {
+  entry: /진입|매수\s*근거|분할\s*매수/,
+  exit: /청산|익절|손절|매도\s*근거|분할\s*매도/,
+  rule: /원칙|규칙|비중|손실\s*한도|체크리스트/,
+  mistake: /실수|교훈|추격|뇌동|개선|복기/,
+};
+
+const JOURNAL_PERIOD_OPTIONS: { id: JournalPeriodFilter; label: string }[] = [
+  { id: 'all', label: '전체 기간' },
+  { id: 'today', label: '오늘' },
+  { id: '7d', label: '최근 7일' },
+  { id: '30d', label: '최근 30일' },
+];
+
+const JOURNAL_SORT_OPTIONS: { id: JournalSortKey; label: string }[] = [
+  { id: 'newest', label: '최신순' },
+  { id: 'oldest', label: '오래된순' },
+  { id: 'stock', label: '종목명순' },
+  { id: 'longest', label: '긴 메모순' },
+];
+
+const JOURNAL_TEMPLATES: { id: JournalReviewTag; label: string; body: string }[] = [
+  {
+    id: 'entry',
+    label: '진입 근거',
+    body: '[진입]\n- 진입 근거: \n- 분할·비중 계획: \n- 손절·무효화 조건: ',
+  },
+  {
+    id: 'exit',
+    label: '청산 복기',
+    body: '[청산]\n- 청산 사유: \n- 계획 대비 실행: \n- 다음 개선점: ',
+  },
+  {
+    id: 'rule',
+    label: '원칙 점검',
+    body: '[원칙]\n- 오늘 지킨 원칙: \n- 흔들린 순간: \n- 내일 첫 점검 항목: ',
+  },
+  {
+    id: 'mistake',
+    label: '실수·교훈',
+    body: '[실수]\n- 발생한 실수: \n- 원인 분석: \n- 재발 방지 규칙: ',
+  },
+];
+
+const journalKstFormatter = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Seoul',
+  dateStyle: 'short',
+  timeStyle: 'medium',
+  hourCycle: 'h23',
+});
+
+/** 매매일지 본문에서 구조화 태그([진입]/[청산]/[원칙]/[실수] 우선, 미포함 시 대표 키워드)를 감지한다. */
+function detectJournalTags(text: string): JournalReviewTag[] {
+  const ordered: JournalReviewTag[] = ['entry', 'exit', 'rule', 'mistake'];
+  const explicit = ordered.filter(tag => JOURNAL_EXPLICIT_TAG_PATTERNS[tag].test(text));
+  if (explicit.length > 0) return explicit;
+  return ordered.filter(tag => JOURNAL_KEYWORD_TAG_PATTERNS[tag].test(text));
+}
+
+/** serverNow 우선(무효 시 Date.now() 폴백)으로 기준 epoch ms를 구한다. */
+function resolveJournalNowMs(serverNow: number): number {
+  return Number.isFinite(serverNow) && serverNow > 0 ? serverNow : Date.now();
+}
+
+/** epoch ms를 KST(Asia/Seoul) 달력 일자 인덱스로 변환한다. */
+function journalKstDayIndex(ms: number): number {
+  return Math.floor((ms + JOURNAL_KST_OFFSET_MS) / JOURNAL_DAY_MS);
+}
+
+/** ISO 시각을 KST YYYY-MM-DD HH:mm:ss 문자열로 변환한다. */
+function formatJournalKstTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : `${journalKstFormatter.format(date)} KST`;
+}
+
+/** 보관 한도 소진율 구간(0~79% / 80~99% / 100%)과 표시 백분율이 충돌하지 않도록 내림 정규화한다. */
+function formatJournalCapacityPct(count: number): number {
+  const ratio = count / JOURNAL_MAX_ENTRIES;
+  if (ratio <= 0) return 0;
+  if (ratio >= 1) return 100;
+  if (ratio >= 0.8) return Math.min(99, Math.max(80, Math.floor(ratio * 100)));
+  return Math.min(79, Math.max(0, Math.floor(ratio * 100)));
+}
+
+/** 평균 매입가를 소수점 최대 4자리까지 읽기 쉽게 포맷한다. */
+function formatJournalAveragePrice(value: number): string {
+  return value.toLocaleString('ko-KR', { maximumFractionDigits: 4 });
+}
+
+/** CSV 셀 수식 인젝션 방어(=, +, -, @, 탭, CR 선행 시 앞 ' 접두) 및 RFC 4180 따옴표 이스케이프. */
+function escapeJournalCsvCell(raw: string): string {
+  const guarded = /^[\s]*[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${guarded.replace(/"/g, '""')}"`;
+}
+
+/** KST 달력 기준 연속 기록 일수를 계산한다(오늘 또는 어제부터 거슬러 올라가는 연속 일수). */
+function calculateJournalStreak(records: JournalEntry[], todayIdx: number): number {
+  const days = new Set<number>();
+  for (const record of records) {
+    const ms = Date.parse(record.date);
+    if (Number.isNaN(ms)) continue;
+    const idx = journalKstDayIndex(ms);
+    if (idx <= todayIdx) days.add(idx);
+  }
+  let cursor = days.has(todayIdx) ? todayIdx : days.has(todayIdx - 1) ? todayIdx - 1 : -1;
+  let streak = 0;
+  while (cursor >= 0 && days.has(cursor)) {
+    streak += 1;
+    cursor -= 1;
+  }
+  return streak;
+}
+
+/** 브라우저 내부에서만 텍스트 파일을 생성해 다운로드한다(서버 POST 호출 0건). */
+function downloadJournalFile(filename: string, content: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function Journal() {
-  const { state, server, status, act, refresh, available, busy } = useWorkbench();
+  const { state, server, serverNow, status, connection, act, refresh, available, busy } = useWorkbench();
   const { key: visit } = useLocation();
+  const helpPanelId = useId();
+  const [helpOpen, setHelpOpen] = useState(false);
   const instruments = server ? state.instruments : [];
   const firstCode = instruments[0]?.code ?? '';
   const [code, setCode] = useState(firstCode);
@@ -961,31 +1123,258 @@ export function Journal() {
   useLayoutEffect(() => {
     setQuery(typeof history.state?.journalSearch === 'string' ? history.state.journalSearch : '');
   }, [visit]);
+  const [targetCode, setTargetCode] = useState<string>('all');
+  const [reviewTag, setReviewTag] = useState<JournalReviewTagFilter>('all');
+  const [periodFilter, setPeriodFilter] = useState<JournalPeriodFilter>('all');
+  const [sortBy, setSortBy] = useState<JournalSortKey>('newest');
+  const [page, setPage] = useState(1);
   const [feedback, setFeedback] = useState<{ message: string; blocked?: boolean }>();
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState('');
+  const [exportFeedback, setExportFeedback] = useState('');
+
+  const helpToggleRef = useRef<HTMLButtonElement>(null);
   const recordsTitle = useRef<HTMLHeadingElement>(null);
   const stockInput = useRef<HTMLSelectElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const memoInput = useRef<HTMLTextAreaElement>(null);
   const draftRevision = useRef(0);
+  const copyTimer = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimer.current) window.clearTimeout(copyTimer.current);
+  }, []);
+
   const current = Boolean(server) && available && status.complete;
   useEffect(() => {
     if (current) setFeedback(previous => previous?.blocked ? undefined : previous);
   }, [current]);
+
   const records = server ? state.journal : [];
+  const instrumentMap = new Map(instruments.map(s => [s.code, s]));
   const names = new Map(instruments.map(s => [s.code, s.name]));
   const validStock = names.has(code);
   const stockPlaceholder = instruments.length ? '종목을 다시 선택하세요' : current ? '선택할 종목 없음' : '종목 목록 미확인';
+
+  const nowMs = resolveJournalNowMs(serverNow);
+  const todayIdx = journalKstDayIndex(nowMs);
+
+  // 기록 보유 종목별 건수 집계 (대상 필터 및 TOP 5 분포 공용)
+  const recordCountsByCode = new Map<string, number>();
+  for (const record of records) {
+    recordCountsByCode.set(record.code, (recordCountsByCode.get(record.code) ?? 0) + 1);
+  }
+  const targetOptions = [...recordCountsByCode.entries()]
+    .map(([itemCode, count]) => ({
+      code: itemCode,
+      name: names.get(itemCode) ?? '종목명 미확인',
+      count,
+    }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ko') || a.code.localeCompare(b.code));
+  const effectiveTargetCode = targetCode === 'all' || recordCountsByCode.has(targetCode) ? targetCode : 'all';
+
   const term = query.trim().toLowerCase();
-  const entries = records.filter(j => [j.text, j.code, names.get(j.code) ?? ''].some(value => value.toLowerCase().includes(term)));
+  const hasActiveFilter = Boolean(term || effectiveTargetCode !== 'all' || reviewTag !== 'all' || periodFilter !== 'all');
+  const hasAnyControlActive = hasActiveFilter || sortBy !== 'newest';
+
+  const filteredWithIndex = records
+    .map((entry, index) => ({
+      entry,
+      index,
+      timeMs: Date.parse(entry.date),
+      tags: detectJournalTags(entry.text),
+    }))
+    .filter(({ entry, timeMs, tags }) => {
+      if (
+        term
+        && ![entry.text, entry.code, names.get(entry.code) ?? ''].some(value => value.toLowerCase().includes(term))
+      ) {
+        return false;
+      }
+      if (effectiveTargetCode !== 'all' && entry.code !== effectiveTargetCode) {
+        return false;
+      }
+      if (reviewTag !== 'all' && !tags.includes(reviewTag)) {
+        return false;
+      }
+      if (periodFilter !== 'all') {
+        if (Number.isNaN(timeMs)) return false;
+        const diffDays = todayIdx - journalKstDayIndex(timeMs);
+        if (periodFilter === 'today' && diffDays !== 0) return false;
+        if (periodFilter === '7d' && (diffDays < 0 || diffDays >= 7)) return false;
+        if (periodFilter === '30d' && (diffDays < 0 || diffDays >= 30)) return false;
+      }
+      return true;
+    });
+
+  const sortedItems = [...filteredWithIndex].sort((a, b) => {
+    const aTime = Number.isNaN(a.timeMs) ? 0 : a.timeMs;
+    const bTime = Number.isNaN(b.timeMs) ? 0 : b.timeMs;
+    if (sortBy === 'oldest') return aTime - bTime || b.index - a.index;
+    if (sortBy === 'stock') {
+      const aName = names.get(a.entry.code) ?? a.entry.code;
+      const bName = names.get(b.entry.code) ?? b.entry.code;
+      return aName.localeCompare(bName, 'ko') || a.entry.code.localeCompare(b.entry.code) || bTime - aTime || a.index - b.index;
+    }
+    if (sortBy === 'longest') {
+      return b.entry.text.length - a.entry.text.length || bTime - aTime || a.index - b.index;
+    }
+    return bTime - aTime || a.index - b.index;
+  });
+
+  const entries = sortedItems.map(item => item.entry);
+  const totalPages = Math.max(1, Math.ceil(entries.length / JOURNAL_PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const pageStart = (currentPage - 1) * JOURNAL_PAGE_SIZE;
+  const visibleItems = sortedItems.slice(pageStart, pageStart + JOURNAL_PAGE_SIZE);
+
+  function closeHelp() {
+    setHelpOpen(false);
+    helpToggleRef.current?.focus();
+  }
 
   function search(value: string) {
     setQuery(value);
+    setPage(1);
     // Keep free text out of the URL and keep the router's own history fields.
     try { history.replaceState({ ...history.state, journalSearch: value }, ''); }
     catch { /* Filtering still works when browser history writes are restricted. */ }
   }
 
-  async function save(e: React.FormEvent) {
+  function selectTargetFilter(nextCode: string) {
+    setTargetCode(nextCode);
+    setPage(1);
+  }
+
+  function selectReviewTag(nextTag: JournalReviewTagFilter) {
+    setReviewTag(nextTag);
+    setPage(1);
+  }
+
+  function selectPeriodFilter(nextPeriod: JournalPeriodFilter) {
+    setPeriodFilter(nextPeriod);
+    setPage(1);
+  }
+
+  function selectSort(nextSort: JournalSortKey) {
+    setSortBy(nextSort);
+    setPage(1);
+  }
+
+  function resetExplorerFilters() {
+    search('');
+    setTargetCode('all');
+    setReviewTag('all');
+    setPeriodFilter('all');
+    setSortBy('newest');
+    setPage(1);
+  }
+
+  function clearAllControls() {
+    resetExplorerFilters();
+    (records.length ? searchInput.current : recordsTitle.current)?.focus();
+  }
+
+  function handleMemoKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      e.currentTarget.form?.requestSubmit();
+    }
+  }
+
+  function applyTemplate(templateBody: string) {
+    if (!server) return;
+    draftRevision.current += 1;
+    setText(previous => {
+      const next = previous.trim().length === 0 ? templateBody : `${previous}\n\n${templateBody}`;
+      return next.slice(0, JOURNAL_MAX_LENGTH);
+    });
+    memoInput.current?.focus();
+  }
+
+  function cloneEntryToDraft(entry: JournalEntry) {
+    if (!server) return;
+    draftRevision.current += 1;
+    if (names.has(entry.code)) setCode(entry.code);
+    setText(entry.text.slice(0, JOURNAL_MAX_LENGTH));
+    memoInput.current?.focus();
+  }
+
+  function startUnloggedDraft(stockCode: string) {
+    if (!server || !names.has(stockCode)) return;
+    draftRevision.current += 1;
+    setCode(stockCode);
+    memoInput.current?.focus();
+  }
+
+  async function copyEntryText(entry: JournalEntry) {
+    if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        setCopiedId(null);
+        setCopyFeedback('클립보드 접근이 제한된 환경입니다. 본문을 직접 선택해 복사하세요.');
+      } else {
+        await navigator.clipboard.writeText(entry.text);
+        setCopiedId(entry.id);
+        setCopyFeedback(`${names.get(entry.code) ?? entry.code} 메모를 클립보드에 복사했습니다.`);
+      }
+    } catch {
+      setCopiedId(null);
+      setCopyFeedback('클립보드 복사를 완료하지 못했습니다. 본문을 직접 선택해 복사하세요.');
+    }
+    copyTimer.current = window.setTimeout(() => {
+      setCopiedId(null);
+      setCopyFeedback('');
+    }, 3000);
+  }
+
+  function exportMarkdown() {
+    if (!server || entries.length === 0) return;
+    const dateStamp = new Date(nowMs + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10);
+    const lines = [
+      '# 매매일지 로컬 백업',
+      '',
+      `- 생성 시각: ${formatJournalKstTime(new Date(nowMs).toISOString())}`,
+      `- 내보낸 기록: ${entries.length}건 (${hasActiveFilter ? '현재 필터 결과' : `${current ? '전체' : '수신'} 기록`})`,
+      '- 원장 경계: 매매일지는 로컬 회고 메모이며 DEMO·KIS 주문 승인 및 실제 체결 증거가 아닙니다.',
+      '',
+    ];
+    for (const item of sortedItems) {
+      const stockName = names.get(item.entry.code) ?? '종목명 미확인';
+      const tagSummary = item.tags.length > 0 ? item.tags.map(tag => `[${JOURNAL_TAG_LABELS[tag]}]`).join(' ') : '태그 없음';
+      lines.push(`## ${stockName} (${item.entry.code}) — ${formatJournalKstTime(item.entry.date)}`);
+      lines.push(`- 복기 태그: ${tagSummary}`);
+      lines.push('');
+      lines.push(item.entry.text);
+      lines.push('');
+    }
+    downloadJournalFile(`gon-stock-journal-${dateStamp}.md`, lines.join('\n'), 'text/markdown;charset=utf-8');
+    setExportFeedback(`Markdown 백업 파일(${entries.length}건)을 내려받았습니다.`);
+  }
+
+  function exportCsv() {
+    if (!server || entries.length === 0) return;
+    const dateStamp = new Date(nowMs + JOURNAL_KST_OFFSET_MS).toISOString().slice(0, 10);
+    const header = ['기록 시각(KST)', '종목코드', '종목명', '복기 태그', '메모 본문']
+      .map(escapeJournalCsvCell)
+      .join(',');
+    const rows = sortedItems.map(item => {
+      const stockName = names.get(item.entry.code) ?? '종목명 미확인';
+      const tagText = item.tags.map(tag => JOURNAL_TAG_LABELS[tag]).join(' · ');
+      return [
+        formatJournalKstTime(item.entry.date),
+        item.entry.code,
+        stockName,
+        tagText,
+        item.entry.text,
+      ].map(escapeJournalCsvCell).join(',');
+    });
+    const csv = `\uFEFF${[header, ...rows].join('\r\n')}`;
+    downloadJournalFile(`gon-stock-journal-${dateStamp}.csv`, csv, 'text/csv;charset=utf-8');
+    setExportFeedback(`CSV 백업 파일(${entries.length}건)을 내려받았습니다.`);
+  }
+
+  async function save(e: FormEvent) {
     e.preventDefault();
     if (!validStock || busy) return;
     if (!current) {
@@ -1005,30 +1394,293 @@ export function Journal() {
     }
   }
 
+  // 작성 도우미 · 글자수 진행 바 및 선택 종목 라이브 맥락 계산
+  const charPct = Math.min(100, Math.round((text.length / JOURNAL_MAX_LENGTH) * 100));
+  const charTone = text.length >= JOURNAL_MAX_LENGTH ? 'danger' : text.length >= 1800 ? 'warn' : 'safe';
+  const charStatusLabel = text.length >= JOURNAL_MAX_LENGTH
+    ? '2,000자 한도 도달'
+    : text.length >= 1800
+      ? `주의 · 잔여 ${(JOURNAL_MAX_LENGTH - text.length).toLocaleString('ko-KR')}자`
+      : `${text.length.toLocaleString('ko-KR')} / 2,000자`;
+
+  const selectedInstrument = validStock ? instrumentMap.get(code) : undefined;
+  const selectedDemoPosition = server && validStock
+    ? state.positions.find(p => p.code === code && p.qty > 0)
+    : undefined;
+  const selectedDemoFilledCount = server && validStock
+    ? state.orders.filter(o => o.code === code && o.status === 'filled').length
+    : 0;
+  const kisBalanceVerified = Boolean(
+    current && connection.connected && connection.status.phase === 'ready' && connection.status.complete && connection.balance,
+  );
+  const selectedKisPosition = kisBalanceVerified && validStock
+    ? connection.balance!.positions.find(p => p.code === code && p.qty > 0)
+    : undefined;
+  const selectedStockJournalCount = server && validStock ? (recordCountsByCode.get(code) ?? 0) : 0;
+
+  // 하단 3카드 진단 허브 지표 계산
+  const unconfirmedZero = Boolean(server && !current && records.length === 0);
+  const capacityPct = server && !unconfirmedZero ? formatJournalCapacityPct(records.length) : 0;
+  const capacityTone = !server || unconfirmedZero
+    ? 'neutral'
+    : records.length >= JOURNAL_MAX_ENTRIES
+      ? 'danger'
+      : records.length >= 1600
+        ? 'warn'
+        : 'safe';
+  const capacityBadgeLabel = !server || unconfirmedZero
+    ? '미확인'
+    : records.length >= JOURNAL_MAX_ENTRIES
+      ? '한도 도달 · 저장 차단'
+      : records.length >= 1600
+        ? '주의 (80% 이상)'
+        : '여유';
+
+  const recent7dCount = server
+    ? records.filter(r => {
+      const ms = Date.parse(r.date);
+      if (Number.isNaN(ms)) return false;
+      const diff = todayIdx - journalKstDayIndex(ms);
+      return diff >= 0 && diff < 7;
+    }).length
+    : 0;
+  const recent30dCount = server
+    ? records.filter(r => {
+      const ms = Date.parse(r.date);
+      if (Number.isNaN(ms)) return false;
+      const diff = todayIdx - journalKstDayIndex(ms);
+      return diff >= 0 && diff < 30;
+    }).length
+    : 0;
+  const streakDays = server ? calculateJournalStreak(records, todayIdx) : 0;
+  const averageLength = server && records.length > 0
+    ? Math.round(records.reduce((sum, r) => sum + r.text.length, 0) / records.length)
+    : 0;
+  const taggedCount = server ? records.filter(r => detectJournalTags(r.text).length > 0).length : 0;
+  const taggedPct = server && records.length > 0 ? Math.floor((taggedCount / records.length) * 100) : 0;
+  const topStocks = targetOptions.slice(0, 5);
+  const topMaxCount = topStocks[0]?.count ?? 1;
+
+  // 미기록 보유·체결 종목 점검 (current 상태에서만 확정 계산)
+  const unloggedStocks = (() => {
+    if (!current) return [];
+    const reasonsByCode = new Map<string, string[]>();
+    const addReason = (stockCode: string, reason: string) => {
+      if (!names.has(stockCode) || recordCountsByCode.has(stockCode)) return;
+      const list = reasonsByCode.get(stockCode) ?? [];
+      if (!list.includes(reason)) list.push(reason);
+      reasonsByCode.set(stockCode, list);
+    };
+    for (const pos of state.positions) {
+      if (pos.qty > 0) addReason(pos.code, 'DEMO 보유');
+    }
+    if (kisBalanceVerified && connection.balance?.positions) {
+      for (const pos of connection.balance.positions) {
+        if (pos.qty > 0) addReason(pos.code, 'KIS 보유');
+      }
+    }
+    for (const order of state.orders) {
+      if (order.status === 'filled') addReason(order.code, 'DEMO 체결');
+    }
+    return [...reasonsByCode.entries()].map(([stockCode, reasons]) => ({
+      code: stockCode,
+      name: names.get(stockCode) ?? stockCode,
+      reasons,
+    }));
+  })();
+
   const scope = current ? '전체' : '수신';
+  const snapshotSuffix = !current && records.length > 0 ? ' · 수신 기록 기준' : '';
   const showSearch = Boolean(server && (records.length || query));
+
   return <div className="grid-main journal-page">
     <section className="panel journal-records" aria-labelledby="journal-records-title">
-      <header className="journal-heading">
-        <div><h2 id="journal-records-title" tabIndex={-1} ref={recordsTitle}>나의 기록</h2><span className="journal-source">로컬 저장{records.length > 0 && ` · ${term ? `검색 ${entries.length}건 / ` : ''}${scope} ${records.length}건`}</span></div>
-        {records.length > 0 && <button type="button" className="button secondary journal-jump" onClick={() => (stockInput.current?.disabled ? memoInput.current : stockInput.current)?.focus()}>메모 작성</button>}
-        {showSearch && <div className="journal-search">
-          <input ref={searchInput} aria-label="일지 검색" placeholder="종목명·코드·본문 검색" value={query} onChange={e => search(e.target.value)} />
-          {query && <button type="button" onClick={() => { search(''); (records.length ? searchInput.current : recordsTitle.current)?.focus(); }}>검색 지우기</button>}
-        </div>}
+      <header className="panel-head journal-heading">
+        <div className="journal-title-group">
+          <h2 id="journal-records-title" tabIndex={-1} ref={recordsTitle}>나의 기록</h2>
+          <span className="journal-source">
+            로컬 저장{records.length > 0 && ` · ${hasActiveFilter ? `검색 ${entries.length}건 / ` : ''}${scope} ${records.length}건`}
+          </span>
+        </div>
+        <div className="journal-head-actions">
+          {records.length > 0 && (
+            <button
+              type="button"
+              className="button secondary journal-jump"
+              onClick={() => (stockInput.current?.disabled ? memoInput.current : stockInput.current)?.focus()}
+            >
+              메모 작성
+            </button>
+          )}
+          <button
+            ref={helpToggleRef}
+            type="button"
+            className={`button small-button ${helpOpen ? 'primary' : 'secondary'} journal-help-toggle`}
+            aria-expanded={helpOpen}
+            aria-controls={helpOpen ? helpPanelId : undefined}
+            onClick={() => setHelpOpen(open => !open)}
+          >
+            <BookOpen size={14} aria-hidden="true" />
+            사용방법 도움말
+          </button>
+        </div>
       </header>
+
+      {helpOpen && <JournalHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
+
+      {showSearch && (
+        <div className="journal-controls">
+          <div className="journal-controls-row">
+            <div className="journal-search">
+              <input
+                ref={searchInput}
+                aria-label="일지 검색"
+                placeholder="종목명·코드·본문 검색"
+                value={query}
+                onChange={e => search(e.target.value)}
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    search('');
+                    (records.length ? searchInput.current : recordsTitle.current)?.focus();
+                  }}
+                >
+                  검색 지우기
+                </button>
+              )}
+            </div>
+            <div className="journal-selects">
+              <select
+                aria-label="대상 필터"
+                value={effectiveTargetCode}
+                onChange={e => selectTargetFilter(e.target.value)}
+              >
+                <option value="all">전체 대상 ({records.length}건)</option>
+                {targetOptions.map(option => (
+                  <option key={option.code} value={option.code}>
+                    {option.name} ({option.code}) · {option.count}건
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="기간 필터"
+                value={periodFilter}
+                onChange={e => selectPeriodFilter(e.target.value as JournalPeriodFilter)}
+              >
+                {JOURNAL_PERIOD_OPTIONS.map(option => (
+                  <option key={option.id} value={option.id}>{option.label}</option>
+                ))}
+              </select>
+              <select
+                aria-label="정렬 기준"
+                value={sortBy}
+                onChange={e => selectSort(e.target.value as JournalSortKey)}
+              >
+                {JOURNAL_SORT_OPTIONS.map(option => (
+                  <option key={option.id} value={option.id}>{option.label}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="journal-tags-row">
+            <div className="journal-tag-group" role="group" aria-label="복기 유형 필터">
+              {JOURNAL_TAG_FILTERS.map(tag => (
+                <button
+                  key={tag.id}
+                  type="button"
+                  aria-pressed={reviewTag === tag.id}
+                  className={'journal-chip' + (reviewTag === tag.id ? ' active' : '')}
+                  onClick={() => selectReviewTag(tag.id)}
+                >
+                  {tag.label}
+                </button>
+              ))}
+            </div>
+            {hasAnyControlActive && (
+              <button type="button" className="text-link journal-reset-btn" onClick={clearAllControls}>
+                조건 지우기
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {!current && <p className="journal-status" role="status">{!server
         ? status.phase === 'loading' ? '저장한 기록을 불러오는 중입니다.' : '저장한 기록을 확인하지 못했습니다.'
         : status.phase === 'partial' || (available && !status.complete) ? '전체 기록을 확인하지 못했습니다. 받은 기록만 표시합니다.' : '마지막으로 받은 기록입니다. 최신 목록을 확인해야 합니다.'}</p>}
-      {entries.map(j => <article className="journal-entry" key={j.id}>
-        <div><strong>{names.get(j.code) ?? '종목명 미확인'} <small>{j.code}</small></strong><time dateTime={j.date}>{new Date(j.date).toLocaleString('ko-KR')}</time></div>
-        <p>{j.text}</p>
-      </article>)}
+
+      {copyFeedback && <p className="journal-live-note" role="status" aria-live="polite">{copyFeedback}</p>}
+
+      {visibleItems.map(({ entry: j, tags }) => {
+        const inst = instrumentMap.get(j.code);
+        return <article className="journal-entry" key={j.id}>
+          <div className="journal-entry-head">
+            <div className="journal-entry-meta">
+              <strong>{names.get(j.code) ?? '종목명 미확인'} <small>{j.code}</small></strong>
+              {inst && <span className="journal-meta-badge">{inst.market} · {inst.sector}</span>}
+              {tags.map(tag => (
+                <span key={tag} className={`journal-tag-badge ${tag}`}>{JOURNAL_TAG_LABELS[tag]}</span>
+              ))}
+            </div>
+            <time dateTime={j.date}>{new Date(j.date).toLocaleString('ko-KR')}</time>
+          </div>
+          <p>{j.text}</p>
+          <div className="journal-entry-actions">
+            <button type="button" className="journal-action-btn" onClick={() => selectTargetFilter(j.code)}>
+              이 종목만 보기
+            </button>
+            <Link className="journal-action-link" to={'/trade?mode=demo&code=' + encodeURIComponent(j.code)}>
+              DEMO 매매
+            </Link>
+            <Link className="journal-action-link" to={'/paper?code=' + encodeURIComponent(j.code)}>
+              KIS 모의
+            </Link>
+            <button type="button" className="journal-action-btn" onClick={() => void copyEntryText(j)}>
+              <Copy size={12} aria-hidden="true" />
+              {copiedId === j.id ? '복사됨' : '복사'}
+            </button>
+            <button type="button" className="journal-action-btn" disabled={!server} onClick={() => cloneEntryToDraft(j)}>
+              초안 복제
+            </button>
+          </div>
+        </article>;
+      })}
+
+      {entries.length > JOURNAL_PAGE_SIZE && (
+        <nav className="journal-pagination" aria-label="기록 페이지 이동">
+          <span className="journal-page-range">
+            {pageStart + 1}–{Math.min(pageStart + JOURNAL_PAGE_SIZE, entries.length)} / 총 {entries.length.toLocaleString('ko-KR')}건
+          </span>
+          <div className="journal-page-buttons">
+            <button
+              type="button"
+              className="button secondary small-button"
+              disabled={currentPage <= 1}
+              onClick={() => setPage(Math.max(1, currentPage - 1))}
+            >
+              이전 페이지
+            </button>
+            <span className="journal-page-indicator">{currentPage} / {totalPages}</span>
+            <button
+              type="button"
+              className="button secondary small-button"
+              disabled={currentPage >= totalPages}
+              onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
+            >
+              다음 페이지
+            </button>
+          </div>
+        </nav>
+      )}
+
       {(current || records.length > 0) && !entries.length && <div className="journal-empty">
         <h3>{records.length ? (current ? '검색 결과가 없습니다' : '받은 기록에서 검색 결과가 없습니다') : '기록이 쌓이면 원칙이 보입니다'}</h3>
-        <p>{records.length ? '다른 종목명·코드·본문으로 검색해 보세요.' : '종목을 고르고 첫 매매 메모를 남겨보세요.'}</p>
+        <p>{records.length ? '다른 종목명·코드·본문이나 필터 조건으로 확인해 보세요.' : '종목을 고르고 첫 매매 메모를 남겨보세요.'}</p>
       </div>}
     </section>
+
     <section className="panel journal-compose" aria-labelledby="journal-compose-title">
       <form onSubmit={save}>
         <header className="journal-heading"><h2 id="journal-compose-title">기록 작성</h2>
@@ -1038,14 +1690,260 @@ export function Journal() {
           </select></label>
         </header>
         <label className="field" htmlFor="journal-note">매매 메모</label>
-        <textarea ref={memoInput} id="journal-note" rows={3} required maxLength={2000} disabled={!server} value={text} placeholder="관찰한 이유나 다음에 지킬 원칙" onChange={e => { draftRevision.current += 1; setText(e.target.value); }} />
-        <div className="journal-submit"><span>{text.length.toLocaleString('ko-KR')} / 2,000</span><button className="button primary" disabled={!current || !validStock || busy}>일지 저장</button></div>
+        <textarea
+          ref={memoInput}
+          id="journal-note"
+          rows={3}
+          required
+          maxLength={JOURNAL_MAX_LENGTH}
+          disabled={!server}
+          value={text}
+          placeholder="관찰한 이유나 다음에 지킬 원칙 (Ctrl/Cmd+Enter 저장)"
+          onChange={e => { draftRevision.current += 1; setText(e.target.value); }}
+          onKeyDown={handleMemoKeyDown}
+        />
+        <div className="journal-submit">
+          <span>{text.length.toLocaleString('ko-KR')} / 2,000</span>
+          <button className="button primary" disabled={!current || !validStock || busy}>일지 저장</button>
+        </div>
         {feedback && <div className="journal-feedback">
           <p role={feedback.blocked ? 'alert' : undefined}>{feedback.message}</p>
           {feedback.blocked ? <button type="button" onClick={() => void refresh()}>로컬 상태 확인</button> :
-            <button type="button" onClick={() => { search(''); recordsTitle.current?.focus(); void refresh(); }}>전체 기록 확인</button>}
+            <button type="button" onClick={() => { resetExplorerFilters(); recordsTitle.current?.focus(); void refresh(); }}>전체 기록 확인</button>}
         </div>}
+
+        <div className="journal-char-meter" aria-label="메모 글자수 진행도">
+          <div className="journal-char-meter-head">
+            <span className={`journal-char-status ${charTone}`}>{charStatusLabel}</span>
+            <span className="journal-shortcut-hint">Ctrl/Cmd+Enter 저장</span>
+          </div>
+          <div className="journal-meter-track" aria-hidden="true">
+            <div className={`journal-meter-fill ${charTone}`} style={{ width: `${charPct}%` }} />
+          </div>
+        </div>
+
+        <div className="journal-templates-box">
+          <span className="journal-section-label">원클릭 복기 템플릿</span>
+          <div className="journal-templates" role="group" aria-label="원클릭 복기 템플릿">
+            {JOURNAL_TEMPLATES.map(template => (
+              <button
+                key={template.id}
+                type="button"
+                className="button secondary small-button journal-template-btn"
+                disabled={!server}
+                onClick={() => applyTemplate(template.body)}
+              >
+                {template.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="journal-stock-context" role="region" aria-label="선택 종목 복기 맥락">
+          <div className="journal-context-head">
+            <h3>선택 종목 복기 맥락</h3>
+            {server && validStock && !current && (
+              <span className="journal-context-stale">수신 스냅샷 기준 (최신 아님)</span>
+            )}
+          </div>
+          {!server ? (
+            <p className="journal-context-empty">서버 상태 미확인 — 최신 연결 후 종목 맥락을 확인하세요.</p>
+          ) : !validStock || !selectedInstrument ? (
+            <p className="journal-context-empty">유효한 종목을 선택하세요.</p>
+          ) : (
+            <>
+              <dl className="journal-context-list">
+                <div>
+                  <dt>종목 · 현재가 (DEMO 기준)</dt>
+                  <dd>
+                    {selectedInstrument.name} <small>{selectedInstrument.code}</small> · {won(selectedInstrument.price)}원 (
+                    <span className={selectedInstrument.change >= 0 ? 'up' : 'down'}>
+                      {selectedInstrument.change >= 0 ? '+' : ''}{selectedInstrument.change.toFixed(2)}%
+                    </span>
+                    )
+                  </dd>
+                </div>
+                <div>
+                  <dt>DEMO 보유 · 체결 이력</dt>
+                  <dd>
+                    {selectedDemoPosition
+                      ? `보유 ${selectedDemoPosition.qty.toLocaleString('ko-KR')}주 · 평단 ${formatJournalAveragePrice(selectedDemoPosition.average)}원`
+                      : '미보유'}
+                    {` · DEMO 체결 ${selectedDemoFilledCount.toLocaleString('ko-KR')}건`}
+                  </dd>
+                </div>
+                <div>
+                  <dt>KIS 저장 잔고</dt>
+                  <dd>
+                    {!kisBalanceVerified
+                      ? 'KIS 잔고 미확인'
+                      : selectedKisPosition
+                        ? `보유 ${selectedKisPosition.qty.toLocaleString('ko-KR')}주 · 평단 ${formatJournalAveragePrice(selectedKisPosition.average)}원`
+                        : '미보유 (KIS 저장 잔고 기준)'}
+                  </dd>
+                </div>
+                <div>
+                  <dt>이 종목 일지 기록</dt>
+                  <dd>{selectedStockJournalCount.toLocaleString('ko-KR')}건{!current ? ' (수신 기준)' : ''}</dd>
+                </div>
+              </dl>
+              <div className="journal-context-links">
+                <Link className="text-link" to={'/trade?mode=demo&code=' + encodeURIComponent(code)}>DEMO 매매</Link>
+                <Link className="text-link" to={'/paper?code=' + encodeURIComponent(code)}>KIS 모의</Link>
+              </div>
+            </>
+          )}
+        </div>
       </form>
+    </section>
+
+    <section className="journal-hub" role="region" aria-label="매매일지 복기 분석 및 기록 진단 허브">
+      <div className="journal-hub-grid">
+        <article className="journal-hub-card">
+          <h3>기록 습관 및 보관 한도 진단</h3>
+          <div className="journal-capacity-gauge" aria-label="로컬 일지 보관 한도 소진율">
+            <div className="journal-gauge-head">
+              <span>
+                {!server
+                  ? '로컬 보관 한도 미확인'
+                  : unconfirmedZero
+                    ? '수신 0건 (전체 보관 수량 미확인)'
+                    : `${records.length.toLocaleString('ko-KR')} / ${JOURNAL_MAX_ENTRIES.toLocaleString('ko-KR')}건 (${capacityPct}%)${snapshotSuffix}`}
+              </span>
+              <span className={`journal-gauge-badge ${capacityTone}`}>{capacityBadgeLabel}</span>
+            </div>
+            <div className="journal-meter-track" aria-hidden="true">
+              <div className={`journal-meter-fill ${capacityTone}`} style={{ width: `${capacityPct}%` }} />
+            </div>
+            {server && records.length >= JOURNAL_MAX_ENTRIES && (
+              <p className="journal-capacity-warn">보관 한도(2,000건)에 도달해 신규 일지 저장이 차단됩니다. 백업 후 관리하세요.</p>
+            )}
+          </div>
+          <dl className="journal-hub-list">
+            <div>
+              <dt>최근 7일 · 30일 기록 (KST)</dt>
+              <dd>{!server ? '미확인' : unconfirmedZero ? '미확인 (수신 0건)' : `${recent7dCount.toLocaleString('ko-KR')}건 · ${recent30dCount.toLocaleString('ko-KR')}건${!current ? ' (수신 기준)' : ''}`}</dd>
+            </div>
+            <div>
+              <dt>KST 연속 기록 일수</dt>
+              <dd>{!server ? '미확인' : unconfirmedZero ? '미확인 (수신 0건)' : `${streakDays.toLocaleString('ko-KR')}일${!current ? ' (수신 기준)' : ''}`}</dd>
+            </div>
+            <div>
+              <dt>평균 메모 길이</dt>
+              <dd>{!server ? '미확인' : unconfirmedZero ? '미확인 (수신 0건)' : records.length === 0 ? '기록 없음' : `${averageLength.toLocaleString('ko-KR')}자${!current ? ' (수신 기준)' : ''}`}</dd>
+            </div>
+            <div>
+              <dt>구조화 태그 포함 비율</dt>
+              <dd>{!server ? '미확인' : unconfirmedZero ? '미확인 (수신 0건)' : records.length === 0 ? '기록 없음' : `${taggedCount.toLocaleString('ko-KR')}건 / ${records.length.toLocaleString('ko-KR')}건 (${taggedPct}%)${!current ? ' (수신 기준)' : ''}`}</dd>
+            </div>
+          </dl>
+        </article>
+
+        <article className="journal-hub-card">
+          <h3>종목별 기록 분포 및 미기록 체결 점검</h3>
+          <div className="journal-hub-block">
+            <span className="journal-section-label">기록 상위 TOP 5 종목 (클릭 시 대상 필터)</span>
+            {!server ? (
+              <p className="journal-hub-muted">종목별 기록 분포 미확인</p>
+            ) : topStocks.length === 0 ? (
+              <p className="journal-hub-muted">기록이 쌓이면 종목별 분포가 표시됩니다.</p>
+            ) : (
+              <ul className="journal-top-list">
+                {topStocks.map(item => (
+                  <li key={item.code}>
+                    <button
+                      type="button"
+                      className={'journal-top-item' + (effectiveTargetCode === item.code ? ' active' : '')}
+                      onClick={() => selectTargetFilter(item.code)}
+                    >
+                      <span className="journal-top-label">
+                        <strong>{item.name}</strong> <small>{item.code}</small>
+                      </span>
+                      <span className="journal-top-count">{item.count.toLocaleString('ko-KR')}건</span>
+                      <span className="journal-top-bar" aria-hidden="true">
+                        <span style={{ width: `${Math.max(8, Math.round((item.count / topMaxCount) * 100))}%` }} />
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="journal-hub-block">
+            <span className="journal-section-label">복기 미작성 종목 점검</span>
+            {!current ? (
+              <p className="journal-hub-muted">최신 상태 확인 후 점검</p>
+            ) : unloggedStocks.length === 0 ? (
+              <p className="journal-hub-muted">미기록 보유·체결 종목 없음</p>
+            ) : (
+              <div className="journal-unlogged-list">
+                {unloggedStocks.map(item => (
+                  <button
+                    key={item.code}
+                    type="button"
+                    className="journal-unlogged-chip"
+                    onClick={() => startUnloggedDraft(item.code)}
+                  >
+                    <strong>{item.name}</strong> <small>{item.code}</small> · {item.reasons.join('/')}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </article>
+
+        <article className="journal-hub-card">
+          <h3>원장 경계 · 로컬 백업 및 연계 허브</h3>
+          <dl className="journal-hub-list">
+            <div>
+              <dt>일지 저장소 범위</dt>
+              <dd>로컬 SQLite 영속 보관 (최대 2,000건 · 메모당 2,000자)</dd>
+            </div>
+            <div>
+              <dt>체결 원장 분리 원칙</dt>
+              <dd>매매일지는 개인 회고 메모이며 DEMO·KIS 주문 승인 및 실제 체결 증거가 아닙니다.</dd>
+            </div>
+            <div>
+              <dt>백업 내보내기 대상</dt>
+              <dd>
+                {!server
+                  ? '미확인'
+                  : `${entries.length.toLocaleString('ko-KR')}건 (${hasActiveFilter ? '현재 필터 결과' : `${scope} 기록`}) · 서버 POST 0건`}
+              </dd>
+            </div>
+          </dl>
+          <div className="journal-export-actions">
+            <button
+              type="button"
+              className="button secondary small-button"
+              disabled={!server || entries.length === 0}
+              onClick={exportMarkdown}
+            >
+              <Download size={13} aria-hidden="true" />
+              Markdown (.md) 내보내기
+            </button>
+            <button
+              type="button"
+              className="button secondary small-button"
+              disabled={!server || entries.length === 0}
+              onClick={exportCsv}
+            >
+              <Download size={13} aria-hidden="true" />
+              CSV (.csv) 내보내기
+            </button>
+          </div>
+          {exportFeedback && (
+            <p className="journal-live-note" role="status" aria-live="polite">{exportFeedback}</p>
+          )}
+          <div className="journal-hub-links">
+            <Link className="text-link" to="/orders">주문·체결</Link>
+            <Link className="text-link" to="/portfolio">포트폴리오</Link>
+            <Link className="text-link" to="/risk">위험관리</Link>
+            <Link className="text-link" to="/trade?mode=demo">DEMO 트레이딩</Link>
+            <Link className="text-link" to="/paper">KIS 모의 매매</Link>
+          </div>
+        </article>
+      </div>
     </section>
   </div>;
 }
