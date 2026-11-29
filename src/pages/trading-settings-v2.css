@@ -1,16 +1,994 @@
+/* 매매 설정(/settings/trading*) v2 레이아웃·HUD·스테퍼·사전 점검·Diff·도움말 스타일 */
+
+.ts-shell {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  max-width: 1120px;
+}
+
+.ts-shell .plan-menu,
+.ts-shell .plan-page {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ts-anchor {
+  min-width: 0;
+  scroll-margin-top: 12px;
+}
+
+/* 상단 초슬림 1줄 컨트롤 바 (모바일 390x844 첫 뷰포트 ratio: 1 보존 최우선) */
+.ts-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+}
+
+.ts-tools .ts-help-toggle {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+  gap: 6px;
+}
+
+.ts-quick-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.ts-quick-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.ts-quick-nav a {
+  flex-shrink: 0;
+  padding: 5px 8px;
+  border-radius: 5px;
+  color: var(--teal);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.ts-quick-nav a:hover,
+.ts-quick-nav a:focus-visible {
+  background: #e5f3ee;
+}
+
+/* 4탭 WAI-ARIA 도움말 패널 */
+.ts-help {
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--teal);
+  border-radius: 8px;
+  background: #fbfdfd;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ts-help-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.ts-help-head h3 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.4;
+  color: #1a2d37;
+}
+
+.ts-help-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.ts-help .button.small-button {
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.ts-help-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ts-help-tab {
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #dce3e7;
+  background: #f7f9fa;
+  color: #394c57;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+}
+
+.ts-help-tab:hover {
+  background: #edf3f2;
+  color: #135951;
+}
+
+.ts-help-tab.active {
+  background: var(--teal);
+  border-color: var(--teal);
+  color: #fff;
+  font-weight: 600;
+}
+
+.ts-help-tab:focus-visible,
+.ts-help-body:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.ts-help-body {
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #293b46;
+}
+
+.ts-help-body[hidden] {
+  display: none;
+}
+
+.ts-help-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ts-help-steps li {
+  padding: 12px 13px;
+  border-radius: 7px;
+  border: 1px solid #e1eae7;
+  background: #f8fbfa;
+  min-width: 0;
+}
+
+.ts-help-step-no {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #e5f3ee;
+  color: #086a57;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ts-help-steps h4,
+.ts-help-card h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #1b313c;
+}
+
+.ts-help-steps p,
+.ts-help-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #3c4f5a;
+}
+
+.ts-help-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ts-help-faq {
+  display: grid;
+  gap: 10px;
+}
+
+.ts-help-card {
+  padding: 12px 13px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #fafcfc;
+  min-width: 0;
+}
+
+.ts-help-card code,
+.ts-help-steps code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #eaf1ef;
+  color: #145b52;
+  font-size: 11px;
+}
+
+.ts-help-body a {
+  color: var(--teal);
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+/* 4카드 실행 준비 건전성 HUD */
+.ts-hud {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.ts-hud-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #e1e9ed;
+  border-radius: 8px;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+
+.ts-hud-card.tone-ok {
+  border-color: #c7e2d9;
+  background: #f9fdfb;
+}
+
+.ts-hud-card.tone-warn {
+  border-color: #e7c894;
+  background: #fffcf5;
+}
+
+.ts-hud-card.tone-danger {
+  border-color: #e4b5af;
+  background: #fff8f7;
+}
+
+.ts-hud-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #516670;
+}
+
+.ts-hud-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: #1a2d37;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-hud-sub {
+  margin: 0;
+  font-size: 12px;
+  color: #485e68;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 목차 허브 3개 워크플로 카드 업그레이드 */
+.ts-workflow-card {
+  border-left: 3px solid #cfdbe0;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ts-workflow-card:hover {
+  background: #f9fcfb;
+  border-color: #b7d7ce;
+}
+
+.ts-workflow-card.tone-ok {
+  border-left-color: var(--teal);
+}
+
+.ts-workflow-card.tone-info {
+  border-left-color: #2f62ad;
+}
+
+.ts-workflow-card.tone-warn {
+  border-left-color: #c5821f;
+}
+
+.ts-workflow-card.tone-danger {
+  border-left-color: var(--red);
+}
+
+.plan-link > .ts-workflow-icon,
+.ts-workflow-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  border-radius: 8px;
+  background: #edf5f2;
+  color: var(--teal);
+}
+
+.plan-link > .ts-workflow-body,
+.ts-workflow-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ts-workflow-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ts-card-badge,
+.ts-compat-badge,
+.ts-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.ts-card-badge.tone-ok,
+.ts-compat-badge.tone-ok {
+  background: #e5f3ee;
+  color: #086a57;
+}
+
+.ts-card-badge.tone-info,
+.ts-compat-badge.tone-info,
+.ts-mode-badge {
+  background: #e9f0fb;
+  color: #235093;
+}
+
+.ts-card-badge.tone-warn {
+  background: #fff1d6;
+  color: #7c4808;
+}
+
+.ts-card-badge.tone-danger,
+.ts-compat-badge.tone-danger {
+  background: #ffe8e5;
+  color: #962d26;
+}
+
+.ts-card-badge.tone-neutral {
+  background: #eef2f5;
+  color: #4b5f6a;
+}
+
+/* 중단 사유 + 로컬 진단 백업 */
+.ts-bottom-stack {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ts-troubleshoot-details summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1f333e;
+}
+
+.ts-troubleshoot-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: #3a4f5a;
+}
+
+.ts-troubleshoot-body a {
+  color: var(--teal);
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.ts-troubleshoot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.ts-troubleshoot-grid > div {
+  padding: 10px 12px;
+  border: 1px solid #e1eae7;
+  border-radius: 7px;
+  background: #f8fbfa;
+  display: grid;
+  gap: 4px;
+}
+
+.ts-troubleshoot-grid strong {
+  font-size: 12px;
+  color: #1a2d37;
+}
+
+.ts-troubleshoot-grid span {
+  font-size: 12px;
+  color: #465b66;
+}
+
+.ts-backup-panel {
+  display: grid;
+  gap: 10px;
+}
+
+.ts-backup-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.ts-backup-head h3 {
+  margin: 0;
+  font-size: 14px;
+  color: #1b313c;
+}
+
+.ts-backup-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  max-width: 64ch;
+}
+
+.ts-backup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-backup-actions .button.small-button,
+.ts-preset-row .button.small-button,
+.ts-cmd-actions .button.small-button {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.ts-live-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: #edf5f2;
+  color: #135951;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* 일반 한도 힌트·역전 경고·연쇄 영향 안내 */
+.ts-compact-panel {
+  padding: 16px 20px;
+}
+
+.ts-compact-panel .panel-head {
+  margin-bottom: 12px;
+}
+
+.ts-qty-form {
+  margin-top: 0;
+  align-items: flex-end;
+}
+
+.ts-qty-form .field {
+  margin-bottom: 0;
+  flex: 1 1 160px;
+}
+
+.ts-status-line {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.ts-field-group {
+  margin-bottom: 14px;
+}
+
+.ts-field-group .field {
+  margin-bottom: 5px;
+}
+
+.ts-field-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #566b77;
+  overflow-wrap: anywhere;
+}
+
+.ts-inline-warn {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid #e7c894;
+  border-left: 3px solid #c5821f;
+  border-radius: 7px;
+  background: #fffbf2;
+  color: #72450a;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ts-inline-warn p {
+  margin: 0;
+}
+
+.ts-cascade-notice {
+  display: grid;
+  gap: 8px;
+  border-left: 3px solid #c5821f;
+  background: #fffdf7;
+}
+
+.ts-cascade-notice h3 {
+  margin: 0;
+  font-size: 14px;
+  color: #6b4108;
+}
+
+.ts-cascade-notice p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #465761;
+}
+
+.ts-cascade-drift {
+  font-weight: 600;
+  color: #8a4b08;
+}
+
+.ts-cascade-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+/* 3단계 위저드 스테퍼 + 2열 반응형 그리드 */
+.ts-wizard-wrap {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ts-stepper {
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  min-width: 0;
+}
+
+.ts-stepper ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ts-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #e4ecef;
+  background: #f8fafb;
+  color: #5b707b;
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+}
+
+.ts-step.current {
+  border-color: var(--teal);
+  background: #edf7f4;
+  color: #0b6456;
+  font-weight: 700;
+}
+
+.ts-step.done {
+  border-color: #c7e2d9;
+  background: #f5fbf8;
+  color: #166857;
+  font-weight: 600;
+}
+
+.ts-step-num {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #dfe7eb;
+  color: #3f5560;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ts-step.current .ts-step-num,
+.ts-step.done .ts-step-num {
+  background: var(--teal);
+  color: #fff;
+}
+
+.ts-step-label {
+  overflow-wrap: anywhere;
+}
+
+.ts-wizard-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.95fr);
+  gap: 16px;
+  align-items: start;
+  min-width: 0;
+}
+
+.ts-selected-strategy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 10px;
+  font-size: 13px;
+}
+
+.ts-selected-strategy p {
+  margin: 0;
+}
+
+/* 안전 프리셋 툴바 */
+.ts-preset-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 1px solid #e1eae7;
+  border-radius: 7px;
+  background: #f8fbfa;
+}
+
+.ts-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-preset-box small {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 실시간 Pre-flight 카드 */
+.ts-preflight {
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+  min-width: 0;
+}
+
+.ts-preflight-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-preflight-head h3 {
+  margin: 0;
+  font-size: 15px;
+  color: #192d37;
+}
+
+.ts-preflight-sub {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.ts-preflight-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ts-preflight-count.tone-ok {
+  background: #e5f3ee;
+  color: #086a57;
+}
+
+.ts-preflight-count.tone-warn {
+  background: #fff1d6;
+  color: #7c4808;
+}
+
+.ts-preflight-count.tone-block {
+  background: #ffe8e5;
+  color: #962d26;
+}
+
+.ts-caps-box {
+  padding: 10px 12px;
+  border: 1px solid #e1eae7;
+  border-radius: 7px;
+  background: #f7faf9;
+}
+
+.ts-caps-box h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: #2c434f;
+}
+
+.ts-caps-grid {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.ts-caps-grid > div {
+  padding-bottom: 6px;
+  border-bottom: 1px solid #e4ece9;
+}
+
+.ts-caps-grid > div:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.ts-caps-grid dt {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ts-caps-grid dd {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1a2d37;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.ts-caps-grid small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #536873;
+  overflow-wrap: anywhere;
+}
+
+.ts-preflight-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.ts-preflight-item {
+  padding: 9px 11px;
+  border: 1px solid #e3eaee;
+  border-left: 3px solid #9ab0ba;
+  border-radius: 6px;
+  background: #fcfdfd;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ts-preflight-item.sev-ok {
+  border-left-color: var(--teal);
+  background: #f9fdfb;
+}
+
+.ts-preflight-item.sev-info {
+  border-left-color: #2f62ad;
+  background: #f9fbff;
+}
+
+.ts-preflight-item.sev-warn {
+  border-left-color: #c5821f;
+  background: #fffcf5;
+}
+
+.ts-preflight-item.sev-block {
+  border-left-color: var(--red);
+  background: #fff8f7;
+}
+
+.ts-preflight-item.sev-unknown {
+  border-left-color: #6b7d88;
+  background: #f8fafb;
+}
+
+.ts-preflight-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.ts-preflight-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ts-preflight-badge.sev-ok {
+  background: #e5f3ee;
+  color: #086a57;
+}
+
+.ts-preflight-badge.sev-info {
+  background: #e9f0fb;
+  color: #235093;
+}
+
+.ts-preflight-badge.sev-warn {
+  background: #fff1d6;
+  color: #7c4808;
+}
+
+.ts-preflight-badge.sev-block {
+  background: #ffe8e5;
+  color: #962d26;
+}
+
+.ts-preflight-badge.sev-unknown {
+  background: #eaefF2;
+  color: #465a66;
+}
+
+.ts-unverified-tag {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #5b707b;
+  background: #eef2f5;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.ts-preflight-item p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #364b56;
+  overflow-wrap: anywhere;
+}
+
+.ts-preflight-link {
+  font-size: 12px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+/* 기존 v2 에디터 · 비교표 · Diff 강조 */
 .plan-editor .panel-head { margin-bottom: 10px; align-items: center; }
 .plan-editor .panel-head > span { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .plan-editor .panel-head h2:focus-visible, .plan-phase p:focus-visible { outline-offset: 3px; }
 .plan-editor .plan-fields { margin: 0; }
-.plan-phase { padding: 10px 14px; margin-bottom: 12px; background: #f1f5f8; border-left: 3px solid #577286; }
+.plan-phase { padding: 10px 14px; margin-bottom: 12px; background: #f1f5f8; border-left: 3px solid #577286; border-radius: 6px; }
 .plan-phase.fixed { background: #eef6f3; border-color: #287359; }
 .plan-phase p { margin: 0; font-weight: 650; }
 .plan-phase span, .plan-phase details { font-size: 13px; }
 .plan-phase details p { font-weight: 400; }
 .plan-editor summary { cursor: pointer; padding: 6px 0; }
+
+.ts-comparison-wrap {
+  margin-top: 10px;
+}
+
+.ts-diff-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.ts-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eef2f5;
+  color: #3b4f5a;
+  font-weight: 600;
+}
+
+.ts-diff-pill.has-changes {
+  background: #fff1d6;
+  color: #7c4808;
+}
+
+.ts-diff-breakdown {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .plan-editor .plan-comparison { width: 100%; min-width: 0; margin: 8px 0; font-size: 13px; }
-.plan-comparison :is(th, td) { padding: 4px 8px; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.plan-comparison :is(th, td) { padding: 5px 8px; height: auto; white-space: normal; overflow-wrap: anywhere; }
 .plan-comparison th[scope=row] { text-align: left; font-weight: 550; }
+
+.ts-diff-row.ts-diff-changed { background: #fffbf0; }
+.ts-diff-row.ts-diff-added { background: #f2fbf7; }
+.ts-diff-row.ts-diff-removed { background: #fff6f5; }
+.ts-diff-row.ts-diff-custom { background: #f5f9ff; }
+
+.ts-diff-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+
+.ts-diff-badge.ts-diff-changed { background: #ffe8ba; color: #7c4808; }
+.ts-diff-badge.ts-diff-added { background: #d8f3e8; color: #0a6855; }
+.ts-diff-badge.ts-diff-removed { background: #ffdcd8; color: #962d26; }
+.ts-diff-badge.ts-diff-custom { background: #dfeafe; color: #1f4d91; }
+
 .plan-more { border-block: 1px solid var(--line); padding: 3px 0; }
 .plan-more .field { margin-block: 10px; }
 .plan-return { justify-self: start; }
@@ -18,3 +996,214 @@
 .plan-snapshot p { margin: 3px 0; }
 .plan-snapshot strong { color: var(--navy); }
 .plan-editor .plan-snapshot summary { padding: 6px 0; }
+
+/* 고정 완료 기동 가이드 */
+.ts-fixed-path {
+  display: block;
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: #e5f0ec;
+  color: #134a3e;
+  overflow-wrap: anywhere;
+}
+
+.ts-cmd-box {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #d5e4de;
+}
+
+.ts-cmd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ts-cmd-note {
+  margin: 0;
+  font-size: 12px;
+  color: #3d525d;
+}
+
+.ts-cmd-block {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #172731;
+  color: #e6f3ef;
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 전용 실행 원장 읽기 전용(data.active) */
+.ts-active-panel {
+  display: grid;
+  gap: 10px;
+}
+
+.ts-readonly-lead {
+  font-size: 13px;
+  font-weight: 600;
+  color: #214e8a;
+}
+
+.ts-active-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.ts-active-dl {
+  margin: 0;
+}
+
+.ts-usage-box {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid #dfe8ec;
+  border-radius: 8px;
+  background: #f8fbfa;
+}
+
+.ts-usage-box > p {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1c313b;
+}
+
+.ts-usage-bars {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ts-usage-meter {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ts-usage-meter-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: #465b66;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-meter-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: #e3ebee;
+  overflow: hidden;
+}
+
+.ts-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.ts-meter-fill.safe {
+  background: var(--teal);
+}
+
+.ts-meter-fill.warn {
+  background: #c5821f;
+}
+
+.ts-active-actions {
+  margin-top: 4px;
+}
+
+.ts-active-textarea {
+  margin-top: 8px;
+  margin-bottom: 0;
+}
+
+/* 반응형 브레이크포인트 (1440 / 768 / 390 / 320 오버플로 0px 보장) */
+@media (max-width: 1080px) {
+  .ts-hud {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1040px) {
+  .ts-wizard-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 768px) {
+  .ts-help-steps,
+  .ts-help-grid,
+  .ts-troubleshoot-grid,
+  .ts-usage-bars {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .ts-shell {
+    gap: 10px;
+  }
+
+  .ts-shell .plan-page,
+  .ts-shell .plan-menu {
+    gap: 12px;
+  }
+
+  .ts-tools {
+    flex-wrap: nowrap;
+    gap: 6px;
+    min-height: 30px;
+  }
+
+  .ts-tools .ts-help-toggle {
+    min-height: 30px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .ts-quick-nav a {
+    padding: 4px 6px;
+    font-size: 11px;
+  }
+
+  .ts-hud {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ts-stepper {
+    padding: 8px 10px;
+  }
+
+  .ts-stepper ol {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .ts-compact-panel {
+    padding: 14px 16px;
+  }
+
+  .ts-preflight {
+    padding: 14px;
+  }
+
+  .plan-comparison :is(th, td) {
+    padding: 4px 6px;
+    font-size: 12px;
+  }
+}

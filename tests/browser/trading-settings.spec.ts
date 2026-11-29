@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
 import { snapshot } from '../snapshot';
 
@@ -488,5 +489,665 @@ test('실제 매매설정 화면이 확정 일봉 다중 전략(MACD+샹들리�
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('매매 설정 4탭 WAI-ARIA 도움말의 키보드 로빙·Escape 포커스 복귀·쓰기 0건을 검증한다', async ({ page }) => {
+  const writes: string[] = [];
+  await page.route('**/api/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (['POST', 'PUT', 'DELETE'].includes(req.method())) writes.push(`${req.method()} ${path}`);
+    if (path === '/api/state') return route.fulfill({ json: snapshot() });
+    if (path === '/api/trading-settings') return route.fulfill({ json: { active: null, plans: {}, canFix: true } });
+    return route.abort();
+  });
+
+  for (const route of ['/settings/trading', '/settings/trading/general', '/settings/trading/once/1', '/settings/trading/strategy/1']) {
+    await page.goto(route);
+    const toggle = page.getByRole('button', { name: '매매 설정 사용방법', exact: true });
+    await expect(toggle).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(toggle).not.toHaveAttribute('aria-controls');
+    await expect(page.getByRole('region', { name: '매매 설정 사용방법 도움말' })).toHaveCount(0);
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const panelId = await toggle.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+
+    const region = page.getByRole('region', { name: '매매 설정 사용방법 도움말' });
+    await expect(region).toBeVisible();
+    await expect(region).toHaveAttribute('id', panelId!);
+
+    const tabs = region.getByRole('tab');
+    await expect(tabs).toHaveCount(4);
+    await expect(region.locator('[role="tabpanel"]')).toHaveCount(4);
+    await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+    await expect(tabs.nth(0)).toHaveAttribute('tabindex', '0');
+    await expect(tabs.nth(1)).toHaveAttribute('tabindex', '-1');
+
+    // ArrowRight / End / ArrowRight 순환 / ArrowLeft / Home 로빙 탭인덱스
+    await tabs.nth(0).focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(tabs.nth(1)).toBeFocused();
+    await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+    await expect(region.locator('[role="tabpanel"]').nth(0)).toBeHidden();
+    await expect(region.locator('[role="tabpanel"]').nth(1)).toBeVisible();
+
+    await page.keyboard.press('End');
+    await expect(tabs.nth(3)).toBeFocused();
+    await expect(tabs.nth(3)).toHaveAttribute('aria-selected', 'true');
+    await expect(region).toContainText('비밀값·토큰·계좌번호·주문번호 0바이트');
+
+    await page.keyboard.press('ArrowRight');
+    await expect(tabs.nth(0)).toBeFocused();
+    await page.keyboard.press('ArrowLeft');
+    await expect(tabs.nth(3)).toBeFocused();
+    await page.keyboard.press('Home');
+    await expect(tabs.nth(0)).toBeFocused();
+
+    // Escape 닫기 및 토글 버튼 포커스 복귀
+    await page.keyboard.press('Escape');
+    await expect(region).toHaveCount(0);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(toggle).toBeFocused();
+  }
+  expect(writes).toEqual([]);
+});
+
+test('목차 허브 4카드 HUD(온라인·오프라인 미확인 분리)와 모든 뷰의 빠른 이동 링크 실존을 검증한다', async ({ page }) => {
+  const { defaultOncePolicy } = await import('../../shared/trading-policy');
+  const { planLimits } = await import('../../shared/trading-plan');
+  const state = snapshot();
+  state.risk = { maxOrder: 1_000_000, maxPosition: 4_000_000, dailyLoss: 300_000, halted: true };
+  state.paperManualMaxQty = 6;
+  state.strategies = [
+    {
+      id: 'kis-sma',
+      name: '실시간 기본 SMA',
+      environment: 'kis-paper',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      revision: 1,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      rule: { kind: 'ma_crossover', maType: 'sma', fast: 5, slow: 20 },
+    },
+    {
+      id: 'kis-daily',
+      name: '확정 일봉 MACD',
+      environment: 'kis-paper',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      revision: 1,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      rule: { kind: 'macd_momentum', fastPeriod: 12, slowPeriod: 26, signalPeriod: 9, requireZeroLineAbove: false },
+    },
+    {
+      id: 'kis-blocked',
+      name: '다종목 차단',
+      environment: 'kis-paper',
+      code: '069500',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      revision: 1,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      rule: { kind: 'dual_momentum', assets: ['069500', '005930'], safeAsset: null, lookbackDays: 60, rebalanceDays: 20 },
+    },
+  ];
+  const driftedLimits = { ...planLimits(state), maxOrder: 500_000 };
+  const oncePlan = {
+    draft: {
+      id: 'once-drift-1',
+      fixed: false,
+      limits: driftedLimits,
+      terms: {
+        kind: 'once' as const,
+        date: '2099-01-05',
+        code: '005930',
+        orderType: 'limit' as const,
+        maxQty: 2,
+        maxAmount: 200_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: defaultOncePolicy('2099-01-05'),
+      },
+    },
+  };
+  let offline = false;
+  await page.route('**/api/state', route => (offline ? route.fulfill({ status: 503, json: {} }) : route.fulfill({ json: state })));
+  await page.route('**/api/trading-settings', route =>
+    route.fulfill({ json: { active: null, plans: { once: oncePlan }, canFix: true } }),
+  );
+
+  // 1) 온라인 상태 4카드 HUD 검증
+  await page.goto('/settings/trading');
+  const hud = page.getByRole('region', { name: '매매 설정 실행 준비 건전성 요약' });
+  await expect(hud.getByLabel('공통 한도·긴급정지 게이트 카드')).toContainText('긴급정지 켜짐');
+  await expect(hud.getByLabel('공통 한도·긴급정지 게이트 카드')).toContainText('수동 6주');
+  await expect(hud.getByLabel('원장 모드·고정 가능 여부 카드')).toContainText('일반 디스크 원장 · 고정 가능');
+  await expect(hud.getByLabel('저장 KIS 전략 호환 분포 카드')).toContainText('총 3개 (지원 2 · 차단 1)');
+  await expect(hud.getByLabel('저장 KIS 전략 호환 분포 카드')).toContainText('실시간 SMA 1 · 확정 일봉 1 · KIS 차단 1');
+  await expect(hud.getByLabel('초안·고정본·한도 드리프트 현황 카드')).toContainText('한도 변경 · 재저장 필요');
+
+  // 2) 모든 뷰의 빠른 이동 #id 링크 목적지 DOM 실존 검증 (데드 #id 0개)
+  for (const path of ['/settings/trading', '/settings/trading/general', '/settings/trading/once/1', '/settings/trading/once/3']) {
+    await page.goto(path);
+    const deadHashes = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('.ts-quick-nav a[href^="#"]')];
+      return links
+        .map(a => a.getAttribute('href')?.replace(/^#/, '') ?? '')
+        .filter(id => !id || !document.getElementById(id));
+    });
+    expect(deadHashes, `dead hash links on ${path}`).toEqual([]);
+  }
+
+  // 3) 오프라인(!available) 시 HUD와 목차 카드가 미확인으로 정직하게 분리됨
+  offline = true;
+  await page.goto('/settings/trading');
+  await expect(hud.getByLabel('공통 한도·긴급정지 게이트 카드')).toContainText('미확인');
+  await expect(hud.getByLabel('공통 한도·긴급정지 게이트 카드')).not.toContainText('긴급정지 꺼짐');
+  await expect(hud.getByLabel('저장 KIS 전략 호환 분포 카드')).toContainText('미확인');
+  await expect(hud.getByLabel('저장 KIS 전략 호환 분포 카드')).not.toContainText('0개');
+  await expect(page.getByRole('link', { name: /일반 주문·위험/ })).toContainText('현재 한도 미확인');
+});
+
+test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단·serverNow 무효 폴백·외부 데이터 집계 제외·추가 API 0건을 검증한다', async ({ page }) => {
+  const epoch = Date.UTC(2026, 10, 29, 2, 0, 0); // 2026-11-29 11:00 KST
+  const iso = new Date(epoch).toISOString();
+  const state = snapshot();
+  state.status.observedAt = iso;
+  state.status.lastSuccessAt = iso;
+  state.risk = { maxOrder: 150_000, maxPosition: 500_000, dailyLoss: 100_000, halted: false };
+  state.paperManualMaxQty = 3;
+  state.strategies = [
+    {
+      id: 'kis-sma-ok',
+      name: '정상 SMA',
+      environment: 'kis-paper',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      revision: 2,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      rule: { kind: 'ma_crossover', maType: 'sma', fast: 5, slow: 20 },
+    },
+    {
+      id: 'kis-vb-block',
+      name: '차단 돌파',
+      environment: 'kis-paper',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      revision: 1,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      rule: { kind: 'volatility_breakout', k: 0.5, useAdaptiveNoise: false, noiseLookback: 20, trendMaPeriod: 20, holdDays: 1 },
+    },
+  ];
+
+  const unexpectedApis: string[] = [];
+  const writes: string[] = [];
+  let nullClock = false;
+  await page.route('**/api/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (['POST', 'PUT', 'DELETE'].includes(req.method())) writes.push(path);
+    if (path === '/api/state') {
+      const payload = structuredClone(state);
+      if (nullClock) payload.status.observedAt = null;
+      return route.fulfill({ json: payload });
+    }
+    if (path === '/api/trading-settings') return route.fulfill({ json: { active: null, plans: {}, canFix: true } });
+    unexpectedApis.push(path);
+    return route.abort();
+  });
+
+  // 1) once: 주말 / 2026 공휴일 / 과거일 / 특별 개장일 / 2099 달력 스냅샷 미확인 비차단
+  await page.goto('/settings/trading/once/1');
+  const preflight = page.getByRole('region', { name: '실시간 사전 점검' });
+
+  // 외부 데이터 미확인 항목: /data 딥링크 + 준비 완료 집계 제외 확인
+  await expect(preflight).toContainText('외부 미확인 1건');
+  await expect(preflight).toContainText('집계 제외');
+  await expect(preflight.getByRole('link', { name: /데이터 상태\(\/data\)/ })).toHaveAttribute('href', '/data');
+
+  // 주말(2026-11-28 토)
+  await page.getByLabel('실행일 (KST)').fill('2026-11-28');
+  await expect(preflight).toContainText('KST 주말입니다');
+  await expect(preflight).toContainText('실효 교집합 시간창 없음');
+
+  // 2026 공휴일(2026-12-25 성탄절)
+  await page.getByLabel('실행일 (KST)').fill('2026-12-25');
+  await expect(preflight).toContainText('2026년 KRX 휴장일(공휴일)');
+
+  // 과거일(2026-11-18) + 특별 개장일(2026-11-19)
+  await page.getByLabel('실행일 (KST)').fill('2026-11-19');
+  await expect(preflight).toContainText('특별 개장일(2026-11-19)');
+  await expect(preflight).toContainText('10:00~16:30 KST');
+  await expect(preflight).toContainText('과거 실행일 경고');
+
+  // 2099-01-05: 달력 스냅샷 미확인(2026년 외) 정직 표기 + 비차단으로 2단계 진행 가능
+  await page.getByLabel('실행일 (KST)').fill('2099-01-05');
+  await expect(preflight).toContainText('달력 스냅샷 미확인(2026년 외 — 휴장일 직접 확인 필요');
+  await page.getByRole('button', { name: '한도·조건으로' }).click();
+  await expect(page).toHaveURL(/\/settings\/trading\/once\/2$/);
+
+  // 2단계: 공통 한도 Math.min 실효 상한 + validOncePolicy 세부 위반(limitPrice > maxAmount) + 안전 프리셋 & 기본값 복원
+  await page.getByLabel('승인 최대 수량 (주)').fill('5');
+  await page.getByLabel('승인 주문대금 (원)').fill('250000');
+  const caps = preflight.getByLabel('공통 한도 대비 실효 적용 상한');
+  await expect(caps).toContainText('3주');
+  await expect(caps).toContainText('150,000원');
+  await expect(preflight).toContainText('승인 주문대금 20만원 이내 필요');
+
+  await page.getByRole('button', { name: '상한 지정 현재가 (1주·10만원)' }).click();
+  await expect(page.getByLabel('승인 최대 수량 (주)')).toHaveValue('1');
+  await expect(page.getByLabel('승인 주문대금 (원)')).toHaveValue('100000');
+  await page.getByLabel('승인 주문대금 (원)').fill('50000');
+  await expect(preflight).toContainText('고정/상한 단가(100,000원)가 승인 주문대금(50,000원)을 초과합니다');
+
+  await page.getByRole('button', { name: '정책 기본값 복원' }).click();
+  await expect(preflight).toContainText('정책 조합 유효');
+
+  // 2) strategy: 호환 분류 + 기간 교집합 없음 + maxOrderAmount > maxTotalAmount + 외부 데이터 2건 미확인
+  await page.goto('/settings/trading/strategy/1?strategy=kis-vb-block');
+  await expect(preflight).toContainText('KIS 차단');
+  await expect(preflight).toContainText('외부 미확인 2건');
+  await expect(preflight.getByRole('link', { name: /일봉 현황\(\/data\)/ })).toHaveAttribute('href', '/data');
+
+  await page.getByLabel('저장 KIS 전략').selectOption('kis-sma-ok');
+  await expect(preflight).toContainText('실시간 기본 SMA');
+  // 주말(2026-12-05 토 ~ 2026-12-06 일) 기간 -> 향후 평일 KRX 교집합 세션 없음
+  await page.getByLabel('시작 (KST)').fill('2026-12-05T09:00');
+  await page.getByLabel('종료 (KST)').fill('2026-12-06T15:00');
+  await expect(preflight).toContainText('향후 평일 KRX 교집합 세션이 없습니다');
+
+  await page.getByLabel('시작 (KST)').fill('2026-12-07T09:00');
+  await page.getByLabel('종료 (KST)').fill('2026-12-07T15:00');
+  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인');
+  await page.getByRole('button', { name: '한도·조건으로' }).click();
+  await page.getByLabel('주문당 최대 금액 (원)').fill('300000');
+  await page.getByLabel('매수·매도 합산 한도 (원)').fill('200000');
+  await expect(preflight).toContainText('주문당 최대 금액(300,000원)이 매수·매도 합산 한도(200,000원)보다 큽니다');
+  await page.getByRole('button', { name: '보수적 1회·10만원 매수 전용' }).click();
+  await expect(page.getByLabel('주문당 최대 금액 (원)')).toHaveValue('100000');
+
+  // 3) serverNow 무효(observedAt: null) -> 기준 시각 미확인 정직 표기 & NaN/Invalid Date 0건
+  nullClock = true;
+  await page.goto('/settings/trading/once/1');
+  await expect(preflight).toContainText('기준 시각 미확인');
+  await expect(page.locator('body')).not.toContainText('NaN');
+  await expect(page.locator('body')).not.toContainText('Invalid Date');
+
+  // 추가 API 요청 0건(/api/data/master, /api/data/daily 등 호출 없음) 및 쓰기 요청 0건 단언
+  expect(unexpectedApis).toEqual([]);
+  expect(writes).toEqual([]);
+});
+
+test('일반 한도(/general) 역전 경고, 미고정 초안 연쇄 영향 예고, 390x844 복귀 링크 ratio:1을 검증한다', async ({ page }) => {
+  const { defaultOncePolicy } = await import('../../shared/trading-policy');
+  const { planLimits } = await import('../../shared/trading-plan');
+  const state = snapshot();
+  const onceDraft = {
+    draft: {
+      id: 'unfixed-once',
+      fixed: false,
+      limits: planLimits(state),
+      terms: {
+        kind: 'once' as const,
+        date: '2099-01-05',
+        code: '005930',
+        orderType: 'limit' as const,
+        maxQty: 1,
+        maxAmount: 100_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: defaultOncePolicy('2099-01-05'),
+      },
+    },
+  };
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/trading-settings', route =>
+    route.fulfill({ json: { active: null, plans: { once: onceDraft }, canFix: true } }),
+  );
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/settings/trading/general?from=paper&code=069500');
+
+  // 모바일 390x844 로드 직후 복귀 링크 ratio: 1
+  const backLink = page.getByRole('link', { name: '주문 입력으로 돌아가기' });
+  await expect(backLink).toBeInViewport({ ratio: 1 });
+
+  // 미고정 초안 연쇄 영향 예고는 복귀 링크 및 RiskLimitSettings 아래에 배치되어 표시
+  const cascade = page.getByLabel('미고정 초안 연쇄 영향 안내');
+  await expect(cascade).toContainText('다음 한정 실행');
+  await expect(cascade).toContainText('limitsChanged');
+
+  // maxOrder > maxPosition 및 dailyLoss > maxPosition 논리 역전 경고
+  await page.getByLabel('종목별 최대 투자금 (원)', { exact: true }).fill('200000');
+  await page.getByLabel('1회 주문 한도 (원)', { exact: true }).fill('500000');
+  await page.getByLabel('공통 손실 한도 (원)', { exact: true }).fill('300000');
+  const warn = page.getByLabel('한도 논리 역전 주의');
+  await expect(warn).toContainText('1회 주문 한도가 종목별 최대 투자금보다 큽니다');
+  await expect(warn).toContainText('공통 손실 한도가 종목별 최대 투자금보다 큽니다');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test('3단계 Diff 변경 건수·하이라이트·기본 행 초기 접힘과 고정 파일 경로·기동 명령 복사(시크릿 0바이트)를 검증한다', async ({ page }) => {
+  const { defaultOncePolicy } = await import('../../shared/trading-policy');
+  const { planLimits } = await import('../../shared/trading-plan');
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ??= [];
+          (window as unknown as { __copiedTexts: string[] }).__copiedTexts.push(text);
+        },
+      },
+    });
+  });
+
+  const date = '2099-01-05';
+  const limits = planLimits(snapshot());
+  const nextTerms = {
+    kind: 'once' as const,
+    date,
+    code: '069500',
+    orderType: 'market' as const,
+    maxQty: 2,
+    maxAmount: 150_000,
+    allowExistingHolding: false,
+    cancelProbe: false,
+    policy: defaultOncePolicy(date),
+  };
+  const prevTerms = {
+    ...nextTerms,
+    orderType: 'limit' as const,
+    policy: { ...nextTerms.policy, priceMode: 'fixed' as const, limitPrice: 72_000, reconnects: 1 },
+  };
+  const plan = {
+    draft: { terms: nextTerms, limits, id: 'fixed-demo-id', runId: 'fixed-run-id', fixed: true },
+    previous: { terms: prevTerms, limits, id: 'older-id', fixed: true },
+  };
+  const writes: string[] = [];
+  await page.route('**/api/**', route => {
+    if (route.request().method() === 'POST') writes.push(route.request().url());
+    if (route.request().url().endsWith('/api/state')) return route.fulfill({ json: snapshot() });
+    if (route.request().url().endsWith('/api/trading-settings'))
+      return route.fulfill({ json: { active: null, plans: { once: plan }, canFix: true } });
+    return route.abort();
+  });
+
+  await page.goto('/settings/trading/once/3');
+  const diffSummary = page.getByLabel('변경 항목 요약');
+  await expect(diffSummary).toContainText('이전 고정본 대비 변경');
+  await expect(page.locator('tr.ts-diff-row')).not.toHaveCount(0);
+  await expect(page.getByRole('row', { name: /고정 단가/ })).toContainText('해제');
+  await expect(page.getByRole('row', { name: /KIS 응답 대기/ })).toHaveCount(0);
+
+  // 고정 파일 경로 및 기동 명령 복사 (시크릿 0바이트)
+  await page.getByText('다음 실행에 사용할 고정 파일').click();
+  await page.getByRole('button', { name: '고정 파일 경로 복사' }).click();
+  await page.getByRole('button', { name: '기동 명령 예시 복사' }).click();
+  const copiedList = await page.evaluate(
+    () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? [],
+  );
+  expect(copiedList[0]).toBe('trading-runs/approval-fixed-demo-id/approval-fixed-run-id.json');
+  expect(copiedList[1]).toContain('KIS_PAPER_APPROVAL_FILE=');
+  expect(copiedList[1]).toContain('infisical secrets-manager run --env dev --path /kis');
+  expect(copiedList[1]).not.toContain('KIS_APP_SECRET');
+  expect(writes).toEqual([]);
+});
+
+test('로컬 진단 백업(카나리 양성 대조·비밀값 0바이트·클립보드 실패 polite·undated·초기 실패 null/unknown)을 검증한다', async ({ page }) => {
+  const CANARY = 'CANARY_TS_SECRET_7741';
+  const epoch = Date.UTC(2026, 10, 28, 5, 30, 0);
+  const iso = new Date(epoch).toISOString();
+  const state = snapshot();
+  state.status.observedAt = iso;
+  state.status.lastSuccessAt = iso;
+  state.journal = [{ id: 'j1', date: iso, code: '005930', text: `비공개 메모 ${CANARY}` }];
+  state.orders = [
+    {
+      id: 'o1',
+      requestId: `req-${CANARY}`,
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      status: 'pending',
+      createdAt: iso,
+      source: 'manual',
+      fee: 0,
+    },
+  ];
+  state.events = [
+    {
+      id: 'e1',
+      time: iso,
+      level: 'info',
+      title: '점검 이벤트',
+      detail: `내부 상세 ${CANARY}`,
+      read: false,
+      environment: 'kis-paper',
+    },
+  ];
+  state.connection.failure = { kind: 'network', message: `실패 상세 ${CANARY}` };
+
+  await page.addInitScript(() => {
+    let failClip = false;
+    (window as unknown as { __clip?: string; __setClipFail?: (v: boolean) => void }).__setClipFail = v => {
+      failClip = v;
+    };
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          if (failClip) throw new Error('denied');
+          (window as unknown as { __clip?: string }).__clip = text;
+        },
+      },
+    });
+  });
+
+  let stateMode: 'live' | 'null-clock' | 'fail-500' = 'live';
+  const writes: string[] = [];
+  await page.route('**/api/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (['POST', 'PUT', 'DELETE'].includes(req.method())) writes.push(path);
+    if (path === '/api/state') {
+      if (stateMode === 'fail-500') return route.fulfill({ status: 500, json: { error: `오류 ${CANARY}` } });
+      const payload = structuredClone(state);
+      if (stateMode === 'null-clock') payload.status.observedAt = null;
+      return route.fulfill({ json: payload });
+    }
+    if (path === '/api/trading-settings') return route.fulfill({ json: { active: null, plans: {}, canFix: true } });
+    return route.abort();
+  });
+
+  // 1) 양성 대조: /api/state 응답 본문에 실제로 카나리가 포함되어 브라우저에 전달됨을 확인
+  const stateRespPromise = page.waitForResponse(r => new URL(r.url()).pathname === '/api/state');
+  await page.goto('/settings/trading');
+  const stateRespText = await (await stateRespPromise).text();
+  expect(stateRespText).toContain(CANARY);
+
+  // 진단 JSON 다운로드: KST 타임스탬프 파일명 + 비밀값/카나리 0바이트
+  const jsonDownloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const jsonDownload = await jsonDownloadPromise;
+  expect(jsonDownload.suggestedFilename()).toMatch(/^gon-stock03-trading-settings-diagnostic-20261128-1430\d{2}\.json$/);
+  const jsonText = await readFile((await jsonDownload.path())!, 'utf8');
+  const parsed = JSON.parse(jsonText);
+  expect(parsed.securityBoundary.secretBytesExported).toBe(0);
+  expect(parsed.securityBoundary.additionalApiCalls).toBe(0);
+  expect(parsed.clockValid).toBe(true);
+  expect(jsonText).not.toContain(CANARY);
+
+  // Markdown 요약 복사 성공 & 실패 시 aria-live="polite" (role="alert" 금지)
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const md = await page.evaluate(() => (window as unknown as { __clip?: string }).__clip ?? '');
+  expect(md).toContain('GON Stock 매매 설정 진단 요약');
+  expect(md).toContain('비밀값 0바이트 포함');
+  expect(md).not.toContain(CANARY);
+  await expect(page.locator('.ts-backup-panel .ts-live-note')).toHaveAttribute('aria-live', 'polite');
+
+  await page.evaluate(() => (window as unknown as { __setClipFail?: (v: boolean) => void }).__setClipFail?.(true));
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  await expect(page.locator('.ts-backup-panel .ts-live-note')).toContainText('클립보드 복사에 실패했습니다');
+  await expect(page.locator('.ts-backup-panel [role="alert"]')).toHaveCount(0);
+  await page.evaluate(() => (window as unknown as { __setClipFail?: (v: boolean) => void }).__setClipFail?.(false));
+
+  // 2) serverNow 무효(observedAt: null) -> undated 파일명
+  stateMode = 'null-clock';
+  await page.goto('/settings/trading');
+  const undatedPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const undatedDownload = await undatedPromise;
+  expect(undatedDownload.suggestedFilename()).toBe('gon-stock03-trading-settings-diagnostic-undated.json');
+  const undatedJson = JSON.parse(await readFile((await undatedDownload.path())!, 'utf8'));
+  expect(undatedJson.clockValid).toBe(false);
+  expect(undatedJson.exportedAtKst).toBe('기준 시각 미확인');
+
+  // 3) 최초 /api/state 500 실패 -> JSON null/unknown, Markdown 미확인 (0/false/정상 단정 금지)
+  stateMode = 'fail-500';
+  await page.goto('/settings/trading');
+  const offlineJsonPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const offlineJson = JSON.parse(await readFile((await (await offlineJsonPromise).path())!, 'utf8'));
+  expect(offlineJson.snapshotState).toBe('unobserved');
+  expect(offlineJson.available).toBe(false);
+  expect(offlineJson.commonLimits.halted).toBeNull();
+  expect(offlineJson.commonLimits.maxOrder).toBeNull();
+  expect(offlineJson.kisStrategies.total).toBeNull();
+
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  const offlineMd = await page.evaluate(() => (window as unknown as { __clip?: string }).__clip ?? '');
+  expect(offlineMd).toContain('공통 한도·긴급정지: 미확인');
+  expect(offlineMd).toContain('저장 KIS 전략 호환 분포: 미확인');
+  expect(offlineMd).not.toContain(CANARY);
+  expect(writes).toEqual([]);
+});
+
+test('data.active 전용 읽기 전용 화면의 사용량 프로그레스 바·JSON 복사·단일 textbox 불변식을 검증한다', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __activeCopied?: string }).__activeCopied = text;
+        },
+      },
+    });
+  });
+
+  const active = {
+    kind: 'strategy' as const,
+    strategyId: 'test-kis',
+    revision: 3,
+    startsAt: '2099-01-05T00:00:00Z',
+    endsAt: '2099-01-05T01:00:00Z',
+    maxOrderAmount: 90_000,
+    maxAttempts: 4,
+    maxTotalAmount: 200_000,
+    sellPolicy: 'deny' as const,
+  };
+  await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
+  await page.route('**/api/trading-settings', route =>
+    route.fulfill({ json: { active, plans: {}, canFix: false, usage: { attempts: 2, amount: 100_000 } } }),
+  );
+
+  await page.goto('/settings/trading');
+  await expect(page.getByText('전용 실행 원장 · 읽기 전용')).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: '전송 시도 사용률' })).toHaveAttribute('aria-valuenow', '50');
+  await expect(page.getByRole('progressbar', { name: '누적 금액 사용률' })).toHaveAttribute('aria-valuenow', '50');
+
+  // 원클릭 JSON 복사
+  await page.getByRole('button', { name: '설정 JSON 복사' }).click();
+  expect(await page.evaluate(() => (window as unknown as { __activeCopied?: string }).__activeCopied)).toBe(
+    JSON.stringify(active),
+  );
+
+  // 진단 JSON 다운로드 시 전용 모드에서 plans를 0/none이 아닌 null로 정직 표기
+  const dlPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const diagJson = JSON.parse(await readFile((await (await dlPromise).path())!, 'utf8'));
+  expect(diagJson.ledger.mode).toBe('active-readonly');
+  expect(diagJson.plans).toEqual({ once: null, strategy: null });
+
+  // 다음 실행용 설정 보기 클릭 시 visible textbox는 정확히 1개
+  await expect(page.getByRole('textbox')).toHaveCount(0);
+  await page.getByRole('button', { name: '다음 실행용 설정 보기' }).click();
+  await expect(page.getByRole('textbox')).toHaveCount(1);
+  await expect(page.getByRole('textbox')).toHaveValue(JSON.stringify(active));
+});
+
+test('매매 설정 전 하위 뷰가 4뷰포트(320·390·768·1440px)에서 가로 오버플로 0px를 유지한다', async ({ page }) => {
+  const { defaultOncePolicy } = await import('../../shared/trading-policy');
+  const { planLimits } = await import('../../shared/trading-plan');
+  const state = snapshot();
+  const oncePlan = {
+    draft: {
+      id: 'vp-once',
+      runId: 'vp-run',
+      fixed: true,
+      limits: planLimits(state),
+      terms: {
+        kind: 'once' as const,
+        date: '2099-01-05',
+        code: '005930',
+        orderType: 'limit' as const,
+        maxQty: 2,
+        maxAmount: 200_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: defaultOncePolicy('2099-01-05'),
+      },
+    },
+  };
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/trading-settings', route =>
+    route.fulfill({ json: { active: null, plans: { once: oncePlan }, canFix: true } }),
+  );
+
+  const viewports = [
+    { width: 320, height: 740 },
+    { width: 390, height: 844 },
+    { width: 768, height: 1024 },
+    { width: 1440, height: 960 },
+  ];
+  const routes = ['/settings/trading', '/settings/trading/general', '/settings/trading/once/1', '/settings/trading/once/3'];
+
+  for (const vp of viewports) {
+    await page.setViewportSize(vp);
+    for (const route of routes) {
+      await page.goto(route);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `${route} @ ${vp.width}x${vp.height}`).toBeLessThanOrEqual(0);
+    }
+    // 도움말 열림 상태에서도 오버플로 0px 검증
+    await page.goto('/settings/trading');
+    await page.getByRole('button', { name: '매매 설정 사용방법', exact: true }).click();
+    const overflowWithHelp = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflowWithHelp, `help open @ ${vp.width}x${vp.height}`).toBeLessThanOrEqual(0);
   }
 });
