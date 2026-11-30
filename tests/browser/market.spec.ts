@@ -486,6 +486,8 @@ test('4탭 WAI-ARIA 도움말은 열기·화살표/Home/End 탐색·Escape 토�
   await page.keyboard.press('ArrowRight');
   await expect(tab3).toBeFocused();
   await expect(panel.getByRole('tabpanel')).toContainText('거래정지 · 거래불가');
+  await expect(panel.getByRole('tabpanel')).toContainText('공개 마스터 스냅샷 기준');
+  await expect(panel.getByRole('tabpanel')).toContainText('수신된 KIS 시세를 즉시 반영');
 
   await page.keyboard.press('ArrowRight');
   await expect(tab4).toBeFocused();
@@ -841,14 +843,22 @@ test('시세 기반 정렬(등락률·거래량)은 1·2페이지 호출 상한(
 
   // 1페이지: change-desc 활성화 상태에서 1라운드(정확히 8건)로 수렴, 중복 재시작 0건
   await page.getByRole('button', { name: /고급 필터 · 정렬/ }).click();
+  const drawer = page.getByRole('region', { name: '고급 필터 및 정렬' });
+  await expect(drawer).toContainText('공개 마스터 스냅샷 기준');
+  await expect(drawer).toContainText('수신된 KIS 시세를 즉시 반영');
+  await expect(page.locator('#market-radar')).toContainText('공개 마스터 스냅샷 기준');
   const sortSelect = page.getByRole('combobox', { name: '정렬 기준', exact: true });
   await sortSelect.selectOption('change-desc');
+  await expect(drawer).toContainText('현재 페이지 최대 8종목의 시세 도착 순서에 따라 행이 재정렬되며, 조회 대상 종목 집합은 바뀌지 않습니다.');
   await expect.poll(() => calls.length).toBe(8);
   await page.waitForTimeout(600);
   expect(calls.length).toBe(8);
-  // 1페이지 최고 등락률 300001 (+5.80%)가 최상단, 극소 음수 -0.001은 -0.00%로 표시되지 않음
+  // 1페이지 최고 등락률 300001 (+5.80%)가 최상단, 극소 음수 -0.001은 -0.00% 대신 +0.00%(0.00%)로 표시됨
   await expect(page.locator('tbody tr').first()).toContainText('300001');
-  await expect(page.locator('tbody tr').filter({ hasText: '한화우' })).not.toContainText('-0.00%');
+  const hanwhaRow = page.locator('tbody tr').filter({ hasText: '한화우' });
+  await expect(hanwhaRow).not.toContainText('-0.00%');
+  await expect(hanwhaRow.locator('.market-change')).toContainText('0.00%');
+  await expect(hanwhaRow.locator('.market-change')).toContainText('+0.00%');
 
   // 2페이지로 이동 -> page 2 활성 4종목만 1라운드(정확히 4건) 조회, 1페이지로 밀림 0건
   calls.length = 0;

@@ -489,11 +489,17 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
   assert.equal(payload.accounts.kis?.lastSuccessAtKst, '2026-11-29 10:02:03 KST');
   assert.equal(mdText.includes('이전 전체 성공값 · 최신 아님'), false);
 
-  // stale / partial KIS 이전 잔고 -> isCurrent: false, freshness: 'stale-previous', Markdown 경고 문구 포함 + 카나리 0바이트 유지
-  for (const stalePhase of ['stale', 'partial'] as const) {
+  // stale / partial / loading / error KIS 이전 잔고 -> isCurrent: false, freshness: 'stale-previous', Markdown 경고 문구 포함 + 카나리 0바이트 유지
+  const stalePhaseCases: ReadonlyArray<{ phase: 'stale' | 'partial' | 'loading' | 'error'; connected: boolean }> = [
+    { phase: 'stale', connected: false },
+    { phase: 'partial', connected: false },
+    { phase: 'loading', connected: true },
+    { phase: 'error', connected: false },
+  ];
+  for (const { phase: stalePhase, connected } of stalePhaseCases) {
     const staleConn: ConnectionState = {
       ...connection,
-      connected: false,
+      connected,
       status: {
         ...connection.status,
         phase: stalePhase,
@@ -513,6 +519,10 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
     assert.equal(stalePayload.accounts.kis?.freshness, 'stale-previous');
     assert.equal(stalePayload.accounts.kis?.phase, stalePhase);
     assert.equal(stalePayload.accounts.kis?.lastSuccessAtKst, '2026-11-29 10:02:03 KST');
+    assert.equal(stalePayload.securityBoundary.secretBytesExported, 0);
+    assert.equal(stalePayload.securityBoundary.accountNumberBytesExported, 0);
+    assert.equal(stalePayload.securityBoundary.brokerIdBytesExported, 0);
+    assert.equal(stalePayload.securityBoundary.requestIdBytesExported, 0);
 
     const staleJson = JSON.stringify(stalePayload, null, 2);
     const staleMd = buildDashboardDiagnosticMarkdown(stalePayload);
