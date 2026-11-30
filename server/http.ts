@@ -26,10 +26,10 @@ import { readFile } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
-import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, orderInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
-import { advanceTick, backtest, cancelOrder, halt, placeOrder, record } from './engine.ts';
+import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
+import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
-import { KisClient, KisFailure } from './kis.ts';
+import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { Store } from './store.ts';
 import { PaperBroker, paperCapabilities, type PaperApproval } from './paper.ts';
 import type { StateSnapshot } from '../shared/model.ts';
@@ -404,6 +404,28 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
           const quote = await kis.quote(code); const bars = await kis.bars(code);
           json(res, 200, { quote, bars, message: 'KIS 현재가와 최근 일봉을 조회했습니다. 수신 시각과 거래일을 구분하세요.' }); return;
         }
+        if (path === '/api/kis/orderbook') {
+          const { code } = kisOrderbookInput.parse(input);
+          const orderbook = await kis.orderbook(code);
+          json(res, 200, {
+            ...orderbook,
+            message: orderbook.asks.length || orderbook.bids.length
+              ? 'KIS 10단계 호가·잔량을 조회했습니다.'
+              : '유효한 실시간 호가 잔량이 없습니다. 장외·호가 공백 시간인지 확인하세요.',
+          });
+          return;
+        }
+        if (path === '/api/kis/intraday') {
+          const { code } = kisIntradayInput.parse(input);
+          const intraday = await kis.intraday(code, paper.timingPolicy?.exchangeNotice);
+          json(res, 200, {
+            ...intraday,
+            message: intraday.bars.length
+              ? 'KIS 당일 체결 분봉을 조회했습니다.'
+              : '당일 정규장 체결 분봉이 아직 없습니다.',
+          });
+          return;
+        }
         if (path === '/api/kis/orders') { const result = await paper.refresh(); store.update(state => recordKisEvent(state, 'KIS 주문 대조 확인', 'REST 계좌·주문 대조를 확인했습니다.', 'paper', undefined, 'info')); json(res, 200, { ...result, cancellation: paper.cancellation(result.orders), message: 'KIS 모의 계좌와 당일 주문을 조회했습니다.' }); return; }
         if (path === '/api/kis/cancel-probe') {
           const { id, reconcileFirst } = idInput.extend({ reconcileFirst: z.boolean().optional() }).parse(input);
@@ -432,7 +454,19 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         if (path === '/api/risk/halt' && haltInput.parse(input).halted) realtime.stop();
         const result = store.update(state => {
           switch (path) {
-            case '/api/orders': return { order: placeOrder(state, orderInput.parse(input)), message: '데모 주문을 접수했습니다. 체결은 다음 봉에서 평가합니다.' };
+            case '/api/orders': {
+              const order = placeOrder(state, orderInput.parse(input));
+              return {
+                order,
+                message: (order.orderType ?? 'LIMIT') === 'MARKET'
+                  ? '데모 시장가 주문을 현재 합성 시세로 즉시 체결했습니다.'
+                  : '데모 주문을 접수했습니다. 체결은 다음 봉에서 평가합니다.',
+              };
+            }
+            case '/api/orders/revise': {
+              const order = reviseOrder(state, orderReviseInput.parse(input));
+              return { order, message: '미체결 데모 주문을 정정했습니다.' };
+            }
             case '/api/orders/cancel': cancelOrder(state, idInput.parse(input).id); return { message: '미체결 주문을 취소했습니다.' };
             case '/api/tick': advanceTick(state); return { message: `데모 봉 #${state.tick}에서 체결과 전략 신호를 평가했습니다.` };
             case '/api/playback': {
@@ -520,6 +554,48 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         }); } catch { json(res, 500, { error: storageErrorMessage }); return; }
       }
       const message = error instanceof ZodError ? '입력값을 확인하세요. 범위·필수 항목 또는 단기/장기 기간이 올바르지 않습니다.' : error instanceof Error ? error.message : '요청 처리에 실패했습니다.';
+      if (path === '/api/kis/orderbook' || path === '/api/kis/intraday') {
+        if (error instanceof ZodError) {
+          json(res, 400, { error: '입력값을 확인하세요. 6자리 종목 코드가 필요합니다.', code: 'invalid-input' });
+          return;
+        }
+        if (error instanceof KisFailure) {
+          const status = error.kind === 'rate-limit'
+            ? (error instanceof KisNotSent ? 503 : 429)
+            : error.kind === 'network' || error.kind === 'upstream'
+              ? 503
+              : 400;
+          json(res, status, { error: error.message, code: `kis-${error.kind}` });
+          return;
+        }
+        const bodyError = error instanceof Error && (error.message === '입력 크기 제한을 초과했습니다.' || error.message === '올바른 JSON 입력이 필요합니다.');
+        json(res, bodyError ? 400 : 503, {
+          error: bodyError ? error.message : 'KIS 시세 보조 조회를 완료하지 못했습니다. 잠시 후 다시 확인하세요.',
+          code: bodyError ? 'invalid-input' : 'kis-upstream',
+        });
+        return;
+      }
+      if (path === '/api/orders/revise') {
+        if (error instanceof DemoOrderError && (error.status === 404 || error.status === 409)) {
+          json(res, error.status, { error: error.message, code: error.code });
+          return;
+        }
+        try {
+          store.update(state => record(state, '주문 정정 차단', message, 'warning', {
+            environment: 'demo',
+            target: 'orders',
+            ...(eventRequestId ? { requestId: eventRequestId } : {}),
+          }));
+        } catch {
+          json(res, 500, { error: storageErrorMessage });
+          return;
+        }
+        json(res, 400, {
+          error: message,
+          code: error instanceof DemoOrderError ? error.code : 'demo-order-invalid',
+        });
+        return;
+      }
       if (path === '/api/orders') {
         try { store.update(state => record(state, '주문 요청 차단', message, 'warning')); }
         catch { json(res, 500, { error: storageErrorMessage }); return; }
@@ -571,6 +647,33 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         }, 60000)
       : undefined;
   scheduler?.unref();
+  const sockets = new Map<import('node:net').Socket, number>();
+  server.on('connection', socket => {
+    sockets.set(socket, 0);
+    socket.once('close', () => { sockets.delete(socket); });
+  });
+  server.on('request', (req, res) => {
+    const socket = req.socket;
+    sockets.set(socket, (sockets.get(socket) ?? 0) + 1);
+    res.once('close', () => {
+      const remaining = (sockets.get(socket) ?? 1) - 1;
+      if (remaining <= 0) {
+        sockets.set(socket, 0);
+        if (!server.listening) socket.destroy();
+      } else {
+        sockets.set(socket, remaining);
+      }
+    });
+  });
+  const rawClose = server.close.bind(server);
+  server.close = ((callback?: (err?: Error) => void) => {
+    rawClose(callback);
+    server.closeIdleConnections?.();
+    for (const [socket, active] of sockets) {
+      if (active <= 0) socket.destroy();
+    }
+    return server;
+  }) as typeof server.close;
   server.on('close', () => {
     clearInterval(scheduler);
     scan.close();
