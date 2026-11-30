@@ -5,6 +5,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, RefreshCw } from 'lucide-react';
 import { useWorkbench } from '../context';
 import { Badge, Empty, Panel, Stat, confirmedAt, phaseLabels } from '../components/ui';
+import { calcDemoFee } from '../../shared/contracts';
 import { equity, won } from '../../shared/model';
 import { portfolioValue } from '../../shared/portfolio';
 import { BALANCE_STALE_MS } from '../../shared/status';
@@ -22,9 +23,6 @@ type PortfolioSort = 'default' | 'value-desc' | 'weight-desc' | 'profit-desc' | 
 
 /** 자산 구성 비율 바 종목별 세그먼트 색상 팔레트. */
 const ALLOC_SEGMENT_COLORS = ['#2f62ad', '#3e8476', '#b6802e', '#765aa6', '#b23b44', '#397b91'];
-
-/** DEMO 지정가 예상 수수료(0.015% 올림) 계산. */
-const calcDemoFee = (amount: number) => Math.ceil((amount * 1.5) / 10000);
 
 /** 분할 매수 소수점 평균 매입가를 초대형 정수 정밀도 손실 없이 최대 4자리까지 포맷한다. */
 function formatAveragePrice(average: number): string {

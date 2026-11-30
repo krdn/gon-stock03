@@ -1,22 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ArrowRight, RefreshCw, Star } from 'lucide-react';
 import { z } from 'zod';
 import { useWorkbench } from '../context';
 import { Badge, Change, Chart, Empty } from '../components/ui';
 import { TradeInlineTooltip } from '../components/TradeInlineTooltip';
-import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
+import { DEFAULT_PAPER_MAX_QTY, kisIntradaySchema, kisOrderbookSchema } from '../../shared/contracts';
 import { MARKET_REFRESH_MS, MARKET_STALE_MS, marketDate, marketQuoteSchema } from '../../shared/market-data';
-import { won } from '../../shared/model';
+import { won, type KisIntraday, type KisOrderbook } from '../../shared/model';
 import {
   buildKisTickPriceGuide,
   calcPositionWeightPct,
   evaluateKrxMarketSession,
   explainLiveQuoteError,
+  formatKstHhmmss,
   formatSignedPct,
   formatSignedWon,
   isEditableShortcutTarget,
   resolveTradeShortcutAction,
+  summarizeKisIntraday,
+  summarizeKisOrderbook,
 } from './trade-helpers';
 import './trade-v2.css';
 
@@ -136,13 +139,32 @@ export function LiveTrading({ code, compactHelp = false }: { code: string; compa
   </section>;
 }
 
+type LiveChartRange = 20 | 60 | 100 | 'intraday';
+
 function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: boolean; compactHelp: boolean }) {
   const { state, available, serverNow, connection, realtime, paperRisk } = useWorkbench();
   const [params, setParams] = useSearchParams();
   const requested = params.get('range');
-  const range = requested === '20' ? 20 : requested === '100' ? 100 : 60;
+  const chartRange: LiveChartRange = requested === '20'
+    ? 20
+    : requested === '100'
+      ? 100
+      : requested === 'intraday'
+        ? 'intraday'
+        : 60;
+  const dailyRange = chartRange === 'intraday' ? 60 : chartRange;
   const [data, setData] = useState<z.infer<typeof marketSnapshot> | null>(null);
   const [reading, setReading] = useState(false), [error, setError] = useState(''), [refresh, setRefresh] = useState(0);
+  const [orderbookCycle, setOrderbookCycle] = useState(0);
+  const [orderbook, setOrderbook] = useState<KisOrderbook | null>(null);
+  const [orderbookLoading, setOrderbookLoading] = useState(false);
+  const [orderbookError, setOrderbookError] = useState('');
+  const orderbookGenRef = useRef(0);
+  const [intraday, setIntraday] = useState<KisIntraday | null>(null);
+  const [intradayLoading, setIntradayLoading] = useState(false);
+  const [intradayError, setIntradayError] = useState('');
+  const [intradayRefresh, setIntradayRefresh] = useState(0);
+  const intradayGenRef = useRef(0);
   const [visible, setVisible] = useState(document.visibilityState === 'visible');
 
   useEffect(() => {
@@ -154,7 +176,54 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
   useEffect(() => {
     setReading(false);
     if (!validCode || !available || !visible) return;
-    const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
+    let orderbookController: AbortController | null = null;
+    let timer: ReturnType<typeof setTimeout>;
+
+    async function readOrderbook() {
+      orderbookController?.abort();
+      orderbookController = new AbortController();
+      const gen = ++orderbookGenRef.current;
+      setOrderbookLoading(true);
+      try {
+        const obRes = await fetch('/api/kis/orderbook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: JSON.stringify({ code }),
+          signal: AbortSignal.any([controller.signal, orderbookController.signal, AbortSignal.timeout(12_000)]),
+        });
+        const obBody: unknown = await obRes.json().catch(() => null);
+        if (!obRes.ok) {
+          const failure = z.object({ error: z.string().min(1).max(500) }).safeParse(obBody);
+          throw new Error(
+            obRes.status < 500 && failure.success
+              ? failure.data.error
+              : '호가 잔량을 조회하지 못했습니다. 잠시 후 다시 확인하세요.',
+          );
+        }
+        const parsedOb = kisOrderbookSchema.safeParse(obBody);
+        if (!parsedOb.success || parsedOb.data.code !== code) {
+          throw new Error('호가 응답 계약을 확인하지 못했습니다.');
+        }
+        if (controller.signal.aborted || gen !== orderbookGenRef.current) return;
+        setOrderbook(parsedOb.data);
+        setOrderbookError('');
+      } catch (obFailure) {
+        if (controller.signal.aborted || gen !== orderbookGenRef.current) return;
+        setOrderbook(null);
+        setOrderbookError(
+          obFailure instanceof Error && obFailure.name === 'Error'
+            ? obFailure.message
+            : '호가 잔량을 조회하지 못했습니다. 잠시 후 다시 확인하세요.',
+        );
+      } finally {
+        if (!controller.signal.aborted && gen === orderbookGenRef.current) {
+          setOrderbookLoading(false);
+          setOrderbookCycle(value => value + 1);
+        }
+      }
+    }
+
     async function read() {
       setReading(true);
       try {
@@ -171,14 +240,75 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
         if (!parsed.success || parsed.data.quote.code !== code) throw new Error('시세 응답의 종목·가격·일봉을 확인하지 못했습니다. 다시 조회하세요.');
         if (controller.signal.aborted) return;
         setData(parsed.data); setError('');
+        // KIS 단일 큐 포화를 막기 위해 현재가·일봉 수신 성공 직후에만 호가를 직렬 호출한다.
+        void readOrderbook();
         timer = setTimeout(read, MARKET_REFRESH_MS);
       } catch (failure) {
         if (!controller.signal.aborted) setError(failure instanceof Error && failure.name === 'Error' ? failure.message : '현재가·일봉을 조회하지 못했습니다. 연결·설정을 확인한 뒤 다시 조회하세요.');
       } finally { if (!controller.signal.aborted) setReading(false); }
     }
     timer = setTimeout(read, 200);
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      orderbookController?.abort();
+      orderbookGenRef.current += 1;
+      clearTimeout(timer);
+    };
   }, [code, validCode, available, visible, refresh]);
+
+  // 당일 분봉은 사용자가 '당일 분봉' 탭을 명시적으로 활성화한 상태에서 호가 조회 완료 후 직렬 호출한다.
+  useEffect(() => {
+    if (chartRange !== 'intraday' || !validCode || !available || !visible || orderbookCycle === 0 || orderbookLoading) {
+      setIntradayLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const gen = ++intradayGenRef.current;
+    setIntradayError('');
+    setIntradayLoading(true);
+    void (async () => {
+      try {
+        const response = await fetch('/api/kis/intraday', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: JSON.stringify({ code }),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+        });
+        const body: unknown = await response.json().catch(() => null);
+        if (!response.ok) {
+          const failure = z.object({ error: z.string().min(1).max(500) }).safeParse(body);
+          throw new Error(
+            response.status < 500 && failure.success
+              ? failure.data.error
+              : '당일 분봉을 조회하지 못했습니다. 잠시 후 다시 확인하세요.',
+          );
+        }
+        const parsed = kisIntradaySchema.safeParse(body);
+        if (!parsed.success || parsed.data.code !== code) {
+          throw new Error('당일 분봉 응답 계약을 확인하지 못했습니다.');
+        }
+        if (controller.signal.aborted || gen !== intradayGenRef.current) return;
+        setIntraday(parsed.data);
+        setIntradayError('');
+      } catch (failure) {
+        if (controller.signal.aborted || gen !== intradayGenRef.current) return;
+        setIntraday(null);
+        setIntradayError(
+          failure instanceof Error && failure.name === 'Error'
+            ? failure.message
+            : '당일 분봉을 조회하지 못했습니다. 잠시 후 다시 확인하세요.',
+        );
+      } finally {
+        if (!controller.signal.aborted && gen === intradayGenRef.current) {
+          setIntradayLoading(false);
+        }
+      }
+    })();
+    return () => {
+      controller.abort();
+      intradayGenRef.current += 1;
+    };
+  }, [chartRange, code, validCode, available, visible, orderbookCycle, orderbookLoading, intradayRefresh]);
 
   const stale = data && (!available || !visible || Boolean(error) || serverNow - Date.parse(data.quote.receivedAt) >= MARKET_STALE_MS);
   const status = !validCode ? '종목코드 확인 필요' : !visible ? '자동 조회 일시정지'
@@ -186,15 +316,21 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
     : reading ? (data ? '조회 중 · 이전 수신값' : '조회 중')
     : error && !data ? '시세 조회 실패 · 수신값 없음'
     : stale ? '이전 수신값 · 최신 아님' : data ? '수신 완료' : '수신 대기';
-  const bars = data?.bars.slice(-range) ?? [];
-  function selectRange(n: number) {
-    if (requested === String(n) || (requested === null && n === 60)) return;
+  const bars = data?.bars.slice(-dailyRange) ?? [];
+  const orderbookSummary = orderbook ? summarizeKisOrderbook(orderbook) : null;
+  const intradaySummary = intraday ? summarizeKisIntraday(intraday.bars) : null;
+  function selectRange(next: LiveChartRange) {
+    if (next === 'intraday') {
+      if (requested === 'intraday') return;
+    } else if (requested === String(next) || (requested === null && next === 60)) {
+      return;
+    }
     const selection = new URLSearchParams(params);
-    selection.set('range', String(n));
+    selection.set('range', String(next));
     setParams(selection, { replace: true });
   }
 
-  // 실제 시세 전용 키보드 단축키 (R: 시세 재조회, 1/2/3: 20·60·100일봉) — 입력 요소·반복 키 차단 및 한글 IME 호환
+  // 실제 시세 전용 키보드 단축키 (R: 시세 재조회, 1/2/3/4: 20·60·100일봉·당일 분봉) — 입력 요소·반복 키 차단 및 한글 IME 호환
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (isEditableShortcutTarget(event.target)) return;
@@ -213,6 +349,9 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
       } else if (action === 'range3') {
         event.preventDefault();
         selectRange(100);
+      } else if (action === 'range4') {
+        event.preventDefault();
+        selectRange('intraday');
       }
     }
     window.addEventListener('keydown', handleKeyDown);
@@ -276,9 +415,13 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
   const kisPositionWeight = kisPosition && quote && kisBalance
     ? calcPositionWeightPct(kisPosition.qty, quote.price, kisBalance.totalEquity)
     : null;
+  const instrument = state.instruments.find(row => row.code === code);
   const manualMaxQty = state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY;
   const tickGuide = quote
-    ? buildKisTickPriceGuide(quote, kisBalance?.cash, state.risk.maxOrder, manualMaxQty)
+    ? buildKisTickPriceGuide(quote, kisBalance?.cash, state.risk.maxOrder, manualMaxQty, {
+        market: instrument?.market,
+        name: instrument?.name ?? kisPosition?.name,
+      })
     : null;
   const realtimeLabel = available && realtime ? realtimePhaseLabels[realtime.phase] : '실시간 미확인';
   const kisStrategies = state.strategies.filter(s => (s.environment ?? 'demo') === 'kis-paper' && s.code === code);
@@ -465,46 +608,213 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
         </dl>}
         {data ? <>
           <div className="chart-toolbar">
-            <div className="tabs" role="group" aria-label="일봉 범위">{[20, 60, 100].map(n => <button key={n} className={range === n ? 'active' : ''} aria-pressed={range === n} onClick={() => selectRange(n)}>{n}일봉</button>)}</div>
-            <p className="trade-bars-caption">KIS 수정 종가 · {bars.length}개 거래일{bars.length < range && ` (선택 ${range}일)`} · 마지막 거래일 {dateLabel(bars.at(-1)!.date)}</p>
+            <div className="tabs" role="group" aria-label="일봉 범위">
+              {([20, 60, 100] as const).map(n => (
+                <button key={n} type="button" className={chartRange === n ? 'active' : ''} aria-pressed={chartRange === n} onClick={() => selectRange(n)}>{n}일봉</button>
+              ))}
+              <button type="button" className={chartRange === 'intraday' ? 'active' : ''} aria-pressed={chartRange === 'intraday'} onClick={() => selectRange('intraday')}>당일 분봉</button>
+            </div>
+            {chartRange === 'intraday' ? (
+              <p className="trade-bars-caption">
+                {intradayLoading && !intraday
+                  ? 'KIS 당일 체결 분봉을 조회하고 있습니다...'
+                  : intraday && intraday.bars.length > 0
+                    ? `KIS 당일 체결 분봉 · ${intraday.bars.length}개 (최대 30개 · 당일 제공) · 기준 ${dateLabel(intraday.sessionDate)} ${formatKstHhmmss(intraday.bars.at(-1)!.time)}`
+                    : intradayError
+                      ? '당일 분봉 조회 실패 · 일봉·현재가는 유지됩니다'
+                      : 'KIS 당일 체결 분봉 · 최대 30개 · 당일 제공'}
+              </p>
+            ) : (
+              <p className="trade-bars-caption">KIS 수정 종가 · {bars.length}개 거래일{bars.length < dailyRange && ` (선택 ${dailyRange}일)`} · 마지막 거래일 {dateLabel(bars.at(-1)!.date)}</p>
+            )}
           </div>
-          <Chart values={bars.map(bar => bar.close)} height={250} label={`${code} KIS 수정 일봉 종가 ${bars.length}개`} />
-          <div className="chart-axis"><span>{dateLabel(bars[0].date)}</span><span>거래일 · 원</span><span>{dateLabel(bars.at(-1)!.date)}</span></div>
-          {trendSummary && <section className="trade-trend-summary" aria-label="선택 구간 일봉 추세 요약">
-            <dl className="trade-trend-grid">
-              <div>
-                <dt>선택 구간 수익률</dt>
-                <dd className={trendSummary.pct.tone}>{trendSummary.pct.text} <small>({trendSummary.diff.text})</small></dd>
+          {chartRange === 'intraday' ? (
+            intradayError ? (
+              <div className="trade-intraday-error" role="status">
+                <p>{intradayError}</p>
+                <button
+                  type="button"
+                  className="button secondary small-button"
+                  disabled={intradayLoading || !visible || !available || !validCode}
+                  onClick={() => setIntradayRefresh(v => v + 1)}
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                  당일 분봉 다시 조회
+                </button>
               </div>
-              <div>
-                <dt>구간 최고 / 최저 종가</dt>
-                <dd>{`최고 ${won(trendSummary.maxBar.close)}원 (${dateLabel(trendSummary.maxBar.date)} 기준) · 최저 ${won(trendSummary.minBar.close)}원 (${dateLabel(trendSummary.minBar.date)} 기준)`}</dd>
-              </div>
-              <div>
-                <dt className="trade-label-with-tip">
-                  <span>20일 이동평균 (SMA 20)</span>
-                  <TradeInlineTooltip
-                    label="20일 이동평균"
-                    title="단순 이동평균과 이격도"
-                    content="최근 20거래일 수정 종가의 평균과 현재 종가 대비 이격(%)입니다. 양수(+)는 평균 위, 음수(-)는 평균 아래 추세를 뜻합니다."
-                    compact={compactHelp}
-                  />
-                </dt>
-                <dd>{trendSummary.sma20
-                  ? <>{won(trendSummary.sma20.avg)}원 <small className={trendSummary.sma20.disparity.tone}>이격 {trendSummary.sma20.disparity.text}</small></>
-                  : '표본 부족 (20거래일 미만)'}</dd>
-              </div>
-              <div>
-                <dt>60일 이동평균 (SMA 60)</dt>
-                <dd>{trendSummary.sma60
-                  ? <>{won(trendSummary.sma60.avg)}원 <small className={trendSummary.sma60.disparity.tone}>이격 {trendSummary.sma60.disparity.text}</small></>
-                  : '표본 부족 (60거래일 미만)'}</dd>
-              </div>
-            </dl>
-          </section>}
+            ) : intradayLoading && !intraday ? (
+              <Empty title="당일 분봉을 조회하고 있습니다">KIS 당일 체결 분봉(최대 30개)을 수신하면 차트를 표시합니다.</Empty>
+            ) : intraday && intraday.bars.length === 0 ? (
+              <Empty title="당일 분봉 미제공">당일 정규장 체결 분봉이 아직 없습니다 (최대 30개 · 당일 제공)</Empty>
+            ) : intraday && intradaySummary ? (
+              <>
+                {intraday.bars.length >= 2 ? (
+                  <Chart values={intraday.bars.map(bar => bar.close)} height={250} label={`${code} KIS 당일 분봉 종가 ${intraday.bars.length}개`} />
+                ) : (
+                  <Empty title="당일 분봉 1개 수신">선 차트는 2개 이상 체결 분봉부터 표시합니다 (가짜 봉을 합성하지 않습니다).</Empty>
+                )}
+                <div className="chart-axis">
+                  <span>{intradaySummary.firstTime}</span>
+                  <span>당일 체결 분봉 · 원 (최대 30개)</span>
+                  <span>{intradaySummary.lastTime}</span>
+                </div>
+                <section className="trade-trend-summary" aria-label="당일 분봉 구간 요약">
+                  <dl className="trade-trend-grid">
+                    <div>
+                      <dt>분봉 구간 등락</dt>
+                      <dd className={intradaySummary.changePct.tone}>{intradaySummary.changePct.text} <small>({intradaySummary.changeDiff.text})</small></dd>
+                    </div>
+                    <div>
+                      <dt>구간 시가 / 종가</dt>
+                      <dd>{won(intradaySummary.open)}원 / {won(intradaySummary.close)}원</dd>
+                    </div>
+                    <div>
+                      <dt>구간 고가 / 저가</dt>
+                      <dd>고가 {won(intradaySummary.high)}원 · 저가 {won(intradaySummary.low)}원</dd>
+                    </div>
+                    <div>
+                      <dt>구간 누적 체결량</dt>
+                      <dd>{won(intradaySummary.totalVolume)}주</dd>
+                    </div>
+                  </dl>
+                </section>
+              </>
+            ) : (
+              <Empty title="당일 분봉 대기 중">당일 정규장 체결 분봉이 아직 없습니다 (최대 30개 · 당일 제공)</Empty>
+            )
+          ) : (
+            <>
+              <Chart values={bars.map(bar => bar.close)} height={250} label={`${code} KIS 수정 일봉 종가 ${bars.length}개`} />
+              <div className="chart-axis"><span>{dateLabel(bars[0].date)}</span><span>거래일 · 원</span><span>{dateLabel(bars.at(-1)!.date)}</span></div>
+              {trendSummary && <section className="trade-trend-summary" aria-label="선택 구간 일봉 추세 요약">
+                <dl className="trade-trend-grid">
+                  <div>
+                    <dt>선택 구간 수익률</dt>
+                    <dd className={trendSummary.pct.tone}>{trendSummary.pct.text} <small>({trendSummary.diff.text})</small></dd>
+                  </div>
+                  <div>
+                    <dt>구간 최고 / 최저 종가</dt>
+                    <dd>{`최고 ${won(trendSummary.maxBar.close)}원 (${dateLabel(trendSummary.maxBar.date)} 기준) · 최저 ${won(trendSummary.minBar.close)}원 (${dateLabel(trendSummary.minBar.date)} 기준)`}</dd>
+                  </div>
+                  <div>
+                    <dt className="trade-label-with-tip">
+                      <span>20일 이동평균 (SMA 20)</span>
+                      <TradeInlineTooltip
+                        label="20일 이동평균"
+                        title="단순 이동평균과 이격도"
+                        content="최근 20거래일 수정 종가의 평균과 현재 종가 대비 이격(%)입니다. 양수(+)는 평균 위, 음수(-)는 평균 아래 추세를 뜻합니다."
+                        compact={compactHelp}
+                      />
+                    </dt>
+                    <dd>{trendSummary.sma20
+                      ? <>{won(trendSummary.sma20.avg)}원 <small className={trendSummary.sma20.disparity.tone}>이격 {trendSummary.sma20.disparity.text}</small></>
+                      : '표본 부족 (20거래일 미만)'}</dd>
+                  </div>
+                  <div>
+                    <dt>60일 이동평균 (SMA 60)</dt>
+                    <dd>{trendSummary.sma60
+                      ? <>{won(trendSummary.sma60.avg)}원 <small className={trendSummary.sma60.disparity.tone}>이격 {trendSummary.sma60.disparity.text}</small></>
+                      : '표본 부족 (60거래일 미만)'}</dd>
+                  </div>
+                </dl>
+              </section>}
+            </>
+          )}
         </> : <Empty title={reading ? '실제 시세를 조회하고 있습니다' : '실제 시세 미수신'}>종목의 현재가와 일봉을 함께 수신하면 표시합니다.</Empty>}
       </div>
       <div className="trade-live-rail">
+        {data && quote && <section className="trade-orderbook" aria-label="실시간 10단계 호가·잔량">
+          <div className="trade-orderbook-head">
+            <h3 className="trade-label-with-tip">
+              <span>실시간 10단계 호가·잔량</span>
+              <TradeInlineTooltip
+                label="실시간 10단계 호가 잔량"
+                title="KIS 10단계 호가·잔량 (읽기 전용)"
+                content="KIS 모의 API의 매도 10~1호가와 매수 1~10호가 잔량을 표시합니다. 장외·호가 공백·조회 실패 시 가짜 잔량을 합성하지 않습니다."
+                compact={compactHelp}
+                align="right"
+              />
+            </h3>
+            <div className="trade-orderbook-meta">
+              {stale && orderbook && orderbookSummary?.hasDepth && !orderbookError && (
+                <Badge tone="amber">이전 수신값</Badge>
+              )}
+              {orderbook?.asprTime && (
+                <span className="trade-orderbook-time">기준 {formatKstHhmmss(orderbook.asprTime)} KST</span>
+              )}
+            </div>
+          </div>
+          {orderbookLoading && !orderbook && !orderbookError ? (
+            <p className="trade-orderbook-empty" role="status">실시간 10단계 호가·잔량을 조회하고 있습니다...</p>
+          ) : orderbook && orderbookSummary && orderbookSummary.hasDepth && !orderbookError ? (
+            <>
+              <div className="trade-orderbook-colhead" aria-hidden="true">
+                <span>구분</span>
+                <span>호가 (원)</span>
+                <span>잔량 (주)</span>
+              </div>
+              <div className="trade-orderbook-asks" role="list" aria-label="매도 호가 10단계">
+                {orderbookSummary.asksDesc.map(row => {
+                  const barPct = Math.max(2, Math.round((row.qty / orderbookSummary.maxQty) * 100));
+                  const isCurrent = row.price === quote.price;
+                  return (
+                    <div key={`ask-${row.level}`} role="listitem" className={`trade-ob-row ask${isCurrent ? ' current' : ''}`}>
+                      <span className="trade-ob-level">매도 {row.level}</span>
+                      <strong className="trade-ob-price">{won(row.price)}</strong>
+                      <span className="trade-ob-qty">
+                        <span className="trade-ob-bar ask" style={{ width: `${barPct}%` }} aria-hidden="true" />
+                        <span className="trade-ob-qty-text">{won(row.qty)}</span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="trade-orderbook-mid">
+                <span>스프레드 {orderbookSummary.spread !== null ? `${won(orderbookSummary.spread)}원` : '—'}</span>
+                {orderbook.expectedPrice !== undefined && (
+                  <span>예상체결 <strong>{won(orderbook.expectedPrice)}원</strong></span>
+                )}
+              </div>
+              <div className="trade-orderbook-bids" role="list" aria-label="매수 호가 10단계">
+                {orderbookSummary.bidsAsc.map(row => {
+                  const barPct = Math.max(2, Math.round((row.qty / orderbookSummary.maxQty) * 100));
+                  const isCurrent = row.price === quote.price;
+                  return (
+                    <div key={`bid-${row.level}`} role="listitem" className={`trade-ob-row bid${isCurrent ? ' current' : ''}`}>
+                      <span className="trade-ob-level">매수 {row.level}</span>
+                      <strong className="trade-ob-price">{won(row.price)}</strong>
+                      <span className="trade-ob-qty">
+                        <span className="trade-ob-bar bid" style={{ width: `${barPct}%` }} aria-hidden="true" />
+                        <span className="trade-ob-qty-text">{won(row.qty)}</span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="trade-orderbook-totals" role="group" aria-label="매도·매수 총 잔량 요약">
+                <div className="trade-ob-total ask">
+                  <span>총 매도 잔량</span>
+                  <strong>{won(orderbook.totalAskQty)}주</strong>
+                </div>
+                <div className="trade-ob-total bid">
+                  <span>총 매수 잔량</span>
+                  <strong>{won(orderbook.totalBidQty)}주</strong>
+                </div>
+              </div>
+              {orderbookSummary.askRatioPct !== null && orderbookSummary.bidRatioPct !== null && (
+                <div className="trade-ob-balance-bar" role="img" aria-label={`총 잔량 비율 매도 ${orderbookSummary.askRatioPct}% 대 매수 ${orderbookSummary.bidRatioPct}%`}>
+                  <span className="ask" style={{ width: `${orderbookSummary.askRatioPct}%` }} />
+                  <span className="bid" style={{ width: `${orderbookSummary.bidRatioPct}%` }} />
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="trade-orderbook-fallback" role="status">
+              <p>실시간 호가 잔량 미제공 (장외·호가 공백 또는 조회 실패)</p>
+              {orderbookError && <small>{orderbookError}</small>}
+            </div>
+          )}
+        </section>}
         {data && quote && tickGuide && tickGuide.levels.length > 0 && <div className="trade-tick-guide" role="group" aria-label="호가 단위 지정가 참고">
           <div className="trade-tick-guide-head">
             <span className="trade-tick-guide-title trade-label-with-tip">
@@ -618,12 +928,12 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
       <aside className="trade-shortcut-hint-bar" role="note" aria-label="단축키 빠른 힌트">
         <span><kbd>?</kbd> 도움말</span>
         <span><kbd>R</kbd> 시세 재조회</span>
-        <span><kbd>1</kbd>·<kbd>2</kbd>·<kbd>3</kbd> 일봉 범위</span>
+        <span><kbd>1</kbd>·<kbd>2</kbd>·<kbd>3</kbd>·<kbd>4</kbd> 일봉·분봉 범위</span>
       </aside>
     )}
     <details className="trade-data-details">
       <summary>시세 출처와 자동 갱신</summary>
-      <p>KIS 모의 서버의 KRX 현재가와 수정 일봉을 조회합니다. 완료 {MARKET_REFRESH_MS / 1000}초 후 다시 조회하며, 실패하면 직접 다시 조회할 수 있습니다. 장외에는 마지막 시세가 표시됩니다.</p>
+      <p>KIS 모의 서버의 KRX 현재가·수정 일봉·10단계 호가와 당일 체결 분봉(분봉 탭 활성화 시 최대 30개)을 조회합니다. 완료 {MARKET_REFRESH_MS / 1000}초 후 직렬 갱신하며, 실패하면 직접 다시 조회할 수 있습니다. 장외에는 마지막 시세가 표시되며 빈 호가는 합성하지 않습니다.</p>
       {data && quote && <div className="trade-facts"><div><span>거래량</span><strong>{quote.volume === undefined ? '미제공' : `${won(quote.volume)}주`}</strong></div><div><span>업종</span><strong>{quote.sector || '미제공'}</strong></div></div>}
     </details>
   </>;

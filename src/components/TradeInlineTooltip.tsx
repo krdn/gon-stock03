@@ -86,7 +86,10 @@ export function TradeInlineTooltip({
       if (rect.left + delta < margin) {
         delta = margin - rect.left;
       }
-      setShiftX(Math.round(delta));
+      const nextShift = Math.round(delta) || 0;
+      // 이전 shiftX와 동일해 React 리렌더가 생략되더라도 측정용 임시 초기화를 덮어쓰도록 DOM transform을 즉시 동기화
+      el.style.transform = nextShift !== 0 ? `translateX(${nextShift}px)` : '';
+      setShiftX(nextShift);
     }
     clampToViewport();
     window.addEventListener('resize', clampToViewport);

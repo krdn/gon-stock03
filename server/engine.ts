@@ -1,11 +1,31 @@
 import {isPortfolioRule,portfolioOnly} from '../shared/portfolio-rules.ts';
 import { breakoutEntry, assertCloseOnly, evaluateClose, warmup, type StrategyRule, type ExitOverlay, type RuleBar } from '../shared/strategy-rules.ts';
 import { randomUUID } from 'node:crypto';
-import { equity, type State, type BacktestInput, type BacktestResult, type Event } from '../shared/model.ts';
+import { equity, type DemoOrderType, type Order, type State, type BacktestInput, type BacktestResult, type Event } from '../shared/model.ts';
 import type { DailyPrice } from '../shared/market-data.ts';
-import type { OrderInput } from '../shared/contracts.ts';
+import { calcDemoFee, calcKrStockTax, MAX_ORDER_QTY, type OrderInputPayload, type OrderReviseInput } from '../shared/contracts.ts';
 
-export const fee = (amount: number, bps = 1.5) => Math.ceil(amount * bps / 10000);
+export const fee = calcDemoFee;
+
+export type DemoOrderErrorCode =
+  | 'demo-order-not-found'
+  | 'demo-order-not-pending'
+  | 'demo-order-revision-conflict'
+  | 'demo-order-invalid';
+
+/**
+ * DEMO 주문 정정·처리 중 HTTP 상태 코드가 구분되는 도메인 오류.
+ */
+export class DemoOrderError extends Error {
+  constructor(
+    readonly status: 400 | 404 | 409,
+    readonly code: DemoOrderErrorCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export function record(state: State, title: string, detail: string, level: Event['level'] = 'info', context: Pick<Event, 'environment' | 'target' | 'requestId'> = {}) {
   state.events.unshift({ id: randomUUID(), time: new Date().toISOString(), title, detail, level, read: false, ...context });
   state.events = state.events.slice(0, 1000);
@@ -15,34 +35,207 @@ export function halt(state: State, stopped: boolean) {
   if (stopped) { state.playing = false; state.strategies.forEach(s => { s.active = false; }); }
   record(state, stopped ? '신규 주문 긴급정지' : '신규 주문 허용', stopped ? '전략이 정지되었습니다. 미체결 주문은 별도 취소가 필요합니다.' : '전략은 개별 시작이 필요합니다.', stopped ? 'warning' : 'info');
 }
-export function placeOrder(state: State, input: OrderInput, source = 'manual') {
+/**
+ * DEMO 주문을 접수하거나 시장가('MARKET')인 경우 현재 합성 시세로 즉시 체결한다.
+ */
+export function placeOrder(state: State, input: OrderInputPayload, source = 'manual'): Order {
+  const effectiveOrderType: DemoOrderType = input.orderType ?? 'LIMIT';
   const existing = state.orders.find(o => o.requestId === input.requestId);
   if (existing) {
-    if (existing.code !== input.code || existing.qty !== input.qty || existing.price !== input.price || existing.side !== input.side) throw new Error('동일 요청 ID로 다른 주문을 보낼 수 없습니다.');
+    const existingOrderType: DemoOrderType = existing.orderType ?? 'LIMIT';
+    if (
+      existing.code !== input.code ||
+      existing.qty !== input.qty ||
+      existing.side !== input.side ||
+      existingOrderType !== effectiveOrderType ||
+      (effectiveOrderType === 'LIMIT' && existing.price !== input.price)
+    ) {
+      throw new Error('동일 요청 ID로 다른 주문을 보낼 수 없습니다.');
+    }
     return existing;
+  }
+  if (!Number.isSafeInteger(input.qty) || input.qty < 1 || input.qty > MAX_ORDER_QTY) {
+    throw new Error('주문 수량 범위를 확인하세요.');
+  }
+  if (effectiveOrderType === 'MARKET') {
+    if (input.price !== undefined && (!Number.isSafeInteger(input.price) || input.price < 0)) {
+      throw new Error('시장가 기준 가격 형식이 올바르지 않습니다.');
+    }
+  } else if (input.price === undefined || !Number.isSafeInteger(input.price) || input.price < 1 || input.price > 10_000_000) {
+    throw new Error('지정가 범위를 확인하세요.');
   }
   const instrument = state.instruments.find(s => s.code === input.code);
   if (!instrument) throw new Error('지원하지 않는 종목입니다.');
+  if (effectiveOrderType === 'MARKET' && (!Number.isSafeInteger(instrument.price) || instrument.price <= 0)) {
+    throw new Error('유효한 현재 합성 시세를 확인할 수 없어 시장가 주문을 체결할 수 없습니다.');
+  }
   if (state.risk.halted) throw new Error('신규 주문 정지 상태입니다.');
   if (state.startingEquity - equity(state) >= state.risk.dailyLoss) throw new Error('손실 한도를 초과했습니다.');
-  const amount = input.price * input.qty;
-  if (!Number.isSafeInteger(amount) || amount > state.risk.maxOrder) throw new Error('1회 주문 한도를 초과했습니다.');
+  const unitPrice = effectiveOrderType === 'MARKET' ? instrument.price : input.price!;
+  const amount = unitPrice * input.qty;
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > state.risk.maxOrder) throw new Error('1회 주문 한도를 초과했습니다.');
   const pending = state.orders.filter(o => o.status === 'pending');
   const position = state.positions.find(p => p.code === input.code);
+  const orderFee = fee(amount);
   if (input.side === 'buy') {
     const reserved = pending.filter(o => o.side === 'buy').reduce((sum, o) => sum + o.price * o.qty + fee(o.price * o.qty), 0);
-    if (amount + fee(amount) > state.cash - reserved) throw new Error('주문 가능한 현금이 부족합니다. 미체결 예약액을 확인하세요.');
+    if (!Number.isSafeInteger(amount + orderFee) || amount + orderFee > state.cash - reserved) {
+      throw new Error('주문 가능한 현금이 부족합니다. 미체결 예약액을 확인하세요.');
+    }
     const pendingExposure = pending.filter(o => o.side === 'buy' && o.code === input.code).reduce((sum, o) => sum + o.price * o.qty, 0);
-    if ((position?.qty ?? 0) * instrument.price + pendingExposure + amount > state.risk.maxPosition) throw new Error('종목별 최대 투자금을 초과했습니다.');
+    if ((position?.qty ?? 0) * instrument.price + pendingExposure + amount > state.risk.maxPosition) {
+      throw new Error('종목별 최대 투자금을 초과했습니다.');
+    }
   } else {
     const reserved = pending.filter(o => o.side === 'sell' && o.code === input.code).reduce((sum, o) => sum + o.qty, 0);
     if (input.qty > (position?.qty ?? 0) - reserved) throw new Error('매도 가능한 보유 수량이 부족합니다.');
   }
   if (state.orders.length >= 10000) throw new Error('데모 주문 보관 한도에 도달했습니다.');
-  const order = { ...input, id: randomUUID(), status: 'pending' as const, createdAt: new Date().toISOString(), source, fee: 0 };
+  const nowIso = new Date().toISOString();
+  if (effectiveOrderType === 'MARKET') {
+    const orderTax = input.side === 'sell' ? calcKrStockTax(amount, instrument.market) : 0;
+    const nextCash = input.side === 'buy'
+      ? state.cash - amount - orderFee
+      : state.cash + amount - orderFee - orderTax;
+    if (!Number.isFinite(nextCash) || nextCash < 0) {
+      throw new Error('체결 후 현금이 부족합니다.');
+    }
+    let currentPos = position;
+    if (input.side === 'buy') {
+      state.cash = nextCash;
+      if (!currentPos) {
+        currentPos = { code: input.code, qty: 0, average: 0 };
+        state.positions.push(currentPos);
+      }
+      currentPos.average = (currentPos.qty * currentPos.average + amount) / (currentPos.qty + input.qty);
+      currentPos.qty += input.qty;
+    } else {
+      if (!currentPos || currentPos.qty < input.qty) throw new Error('보유 수량 대조가 필요합니다.');
+      state.cash = nextCash;
+      currentPos.qty -= input.qty;
+      if (currentPos.qty === 0) {
+        for (const strategy of state.strategies) {
+          if (strategy.code === input.code && strategy.entryTick !== undefined) delete strategy.entryTick;
+        }
+      }
+    }
+    const order: Order = {
+      id: randomUUID(),
+      code: input.code,
+      side: input.side,
+      qty: input.qty,
+      price: unitPrice,
+      filledPrice: unitPrice,
+      status: 'filled',
+      createdAt: nowIso,
+      filledAt: nowIso,
+      source,
+      fee: orderFee,
+      tax: orderTax,
+      orderType: 'MARKET',
+      requestId: input.requestId,
+    };
+    state.orders.unshift(order);
+    record(state, '데모 주문 체결', `${instrument.name} 시장가 ${input.side === 'buy' ? '매수' : '매도'} ${input.qty}주 · ${unitPrice.toLocaleString('ko-KR')}원 · 비용 ${(orderFee + orderTax).toLocaleString('ko-KR')}원`);
+    if (!state.risk.halted && state.startingEquity - equity(state) >= state.risk.dailyLoss) halt(state, true);
+    return order;
+  }
+  const order: Order = {
+    id: randomUUID(),
+    code: input.code,
+    side: input.side,
+    qty: input.qty,
+    price: unitPrice,
+    ...(input.orderType !== undefined ? { orderType: input.orderType } : {}),
+    status: 'pending',
+    createdAt: nowIso,
+    source,
+    fee: 0,
+    requestId: input.requestId,
+  };
   state.orders.unshift(order);
   record(state, '데모 주문 접수', `${instrument.name} ${input.side === 'buy' ? '매수' : '매도'} ${input.qty}주 · 아직 체결되지 않았습니다.`);
   return order;
+}
+/**
+ * 미체결 DEMO 지정가 주문의 수량·단가를 단일 트랜잭션 안에서 원자적으로 정정한다.
+ */
+export function reviseOrder(state: State, input: OrderReviseInput): Order {
+  const target = state.orders.find(o => o.id === input.id);
+  if (!target) {
+    throw new DemoOrderError(404, 'demo-order-not-found', '정정할 데모 주문을 찾지 못했습니다.');
+  }
+  const targetOrderType: DemoOrderType = target.orderType ?? 'LIMIT';
+  if (target.status !== 'pending' || targetOrderType === 'MARKET') {
+    throw new DemoOrderError(409, 'demo-order-not-pending', '미체결 지정가 주문만 정정할 수 있습니다.');
+  }
+  const currentRevisionToken = target.revisedAt ?? target.createdAt;
+  if (input.expectedRevisedAt !== undefined && input.expectedRevisedAt !== currentRevisionToken) {
+    throw new DemoOrderError(409, 'demo-order-revision-conflict', '주문이 이미 변경되었습니다. 최신 상태를 확인한 뒤 다시 정정하세요.');
+  }
+  if (
+    !Number.isSafeInteger(input.qty) || input.qty < 1 || input.qty > MAX_ORDER_QTY ||
+    !Number.isSafeInteger(input.price) || input.price < 1 || input.price > 10_000_000
+  ) {
+    throw new DemoOrderError(400, 'demo-order-invalid', '정정 수량과 지정가 범위를 확인하세요.');
+  }
+  if (input.price === target.price && input.qty === target.qty) {
+    throw new DemoOrderError(400, 'demo-order-invalid', '기존 주문과 가격·수량이 동일합니다.');
+  }
+  const instrument = state.instruments.find(s => s.code === target.code);
+  if (!instrument) {
+    throw new DemoOrderError(400, 'demo-order-invalid', '지원하지 않는 종목입니다.');
+  }
+  if (state.risk.halted) {
+    throw new DemoOrderError(400, 'demo-order-invalid', '신규 주문 정지 상태입니다.');
+  }
+  if (state.startingEquity - equity(state) >= state.risk.dailyLoss) {
+    throw new DemoOrderError(400, 'demo-order-invalid', '손실 한도를 초과했습니다.');
+  }
+  const newAmount = input.price * input.qty;
+  if (!Number.isSafeInteger(newAmount) || newAmount <= 0 || newAmount > state.risk.maxOrder) {
+    throw new DemoOrderError(400, 'demo-order-invalid', '1회 주문 한도를 초과했습니다.');
+  }
+  const otherPending = state.orders.filter(o => o.status === 'pending' && o.id !== target.id);
+  const position = state.positions.find(p => p.code === target.code);
+  if (target.side === 'buy') {
+    const otherReservedCash = otherPending
+      .filter(o => o.side === 'buy')
+      .reduce((sum, o) => sum + o.price * o.qty + fee(o.price * o.qty), 0);
+    const newFee = fee(newAmount);
+    if (!Number.isSafeInteger(newAmount + newFee) || newAmount + newFee > state.cash - otherReservedCash) {
+      throw new DemoOrderError(400, 'demo-order-invalid', '주문 가능한 현금이 부족합니다. 미체결 예약액을 확인하세요.');
+    }
+    const otherExposure = otherPending
+      .filter(o => o.side === 'buy' && o.code === target.code)
+      .reduce((sum, o) => sum + o.price * o.qty, 0);
+    if ((position?.qty ?? 0) * instrument.price + otherExposure + newAmount > state.risk.maxPosition) {
+      throw new DemoOrderError(400, 'demo-order-invalid', '종목별 최대 투자금을 초과했습니다.');
+    }
+  } else {
+    const otherReservedQty = otherPending
+      .filter(o => o.side === 'sell' && o.code === target.code)
+      .reduce((sum, o) => sum + o.qty, 0);
+    if (input.qty > (position?.qty ?? 0) - otherReservedQty) {
+      throw new DemoOrderError(400, 'demo-order-invalid', '매도 가능한 보유 수량이 부족합니다.');
+    }
+  }
+  const prevQty = target.qty;
+  const prevPrice = target.price;
+  const prevTokenMs = Date.parse(currentRevisionToken);
+  const nowMs = Date.now();
+  const nowIso = new Date(Number.isFinite(prevTokenMs) && nowMs <= prevTokenMs ? prevTokenMs + 1 : nowMs).toISOString();
+  target.qty = input.qty;
+  target.price = input.price;
+  target.revisedAt = nowIso;
+  record(
+    state,
+    '데모 주문 정정',
+    `${instrument.name} ${target.side === 'buy' ? '매수' : '매도'} ${prevQty}주(${prevPrice.toLocaleString('ko-KR')}원) → ${input.qty}주(${input.price.toLocaleString('ko-KR')}원)`,
+    'info',
+    { environment: 'demo', target: 'orders', ...(input.requestId ? { requestId: input.requestId } : {}) },
+  );
+  return target;
 }
 export function cancelOrder(state: State, id: string) {
   const order = state.orders.find(o => o.id === id);
@@ -65,6 +258,7 @@ export function advanceTick(state: State) {
       continue;
     }
     const amount = instrument.price * order.qty, cost = fee(amount);
+    const tax = order.side === 'sell' ? calcKrStockTax(amount, instrument.market) : 0;
     let position = state.positions.find(p => p.code === order.code);
     if (order.side === 'buy') {
       state.cash -= amount + cost;
@@ -73,7 +267,9 @@ export function advanceTick(state: State) {
       position.qty += order.qty;
     } else {
       if (!position || position.qty < order.qty) throw new Error('보유 수량 대조가 필요합니다.');
-      state.cash += amount - cost; position.qty -= order.qty;
+      const nextCash = state.cash + amount - cost - tax;
+      if (!Number.isFinite(nextCash) || nextCash < 0) throw new Error('체결 후 현금이 부족합니다.');
+      state.cash = nextCash; position.qty -= order.qty;
     }
     const owner = state.strategies.find(s => s.id === order.source);
     if (owner?.rule?.kind === 'rsi2_pullback') owner.entryTick = order.side === 'buy' ? state.tick : undefined;
@@ -82,8 +278,8 @@ export function advanceTick(state: State) {
         if (strategy.code === order.code && strategy.entryTick !== undefined) delete strategy.entryTick;
       }
     }
-    order.status = 'filled'; order.filledPrice = instrument.price; order.filledAt = new Date().toISOString(); order.fee = cost;
-    record(state, '데모 주문 체결', `${instrument.name} ${order.qty}주 · ${instrument.price.toLocaleString('ko-KR')}원 · 비용 ${cost}원`);
+    order.status = 'filled'; order.filledPrice = instrument.price; order.filledAt = new Date().toISOString(); order.fee = cost; order.tax = tax;
+    record(state, '데모 주문 체결', `${instrument.name} ${order.qty}주 · ${instrument.price.toLocaleString('ko-KR')}원 · 비용 ${cost + tax}원`);
   }
   if (!state.risk.halted && state.startingEquity - equity(state) >= state.risk.dailyLoss) halt(state, true);
   for (const strategy of state.strategies) {

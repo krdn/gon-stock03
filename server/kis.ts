@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { ConnectionState, ConnectionFailure, KisQuote, KisBar, BrokerOrder, PaperOrder } from '../shared/model.ts';
+import type { ConnectionState, ConnectionFailure, KisQuote, KisBar, KisOrderbook, KisOrderbookLevel, KisIntraday, KisIntradayBar, BrokerOrder, PaperOrder } from '../shared/model.ts';
 import { authenticationStatus, disconnectedConnection, freshness, QUOTE_REFRESH_MS } from '../shared/status.ts';
-import { dailyInput, marketDate, type DailyInput, type DailyPrice } from '../shared/market-data.ts';
+import { dailyInput, INTRADAY_REFRESH_MS, MARKET_REFRESH_MS, marketDate, ORDERBOOK_REFRESH_MS, type DailyInput, type DailyPrice } from '../shared/market-data.ts';
+import { codeSchema } from '../shared/contracts.ts';
+import { isoDay } from '../shared/krx-calendar.ts';
+import { exchangeNotice, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
 
 const BASE = 'https://openapivts.koreainvestment.com:29443';
 const amount = z.string().regex(/^\d+(\.\d+)?$/).transform(Number).refine(Number.isFinite);
@@ -34,6 +37,48 @@ async function within<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> 
   finally { signal.removeEventListener('abort', abort); }
 }
 export const koreaDate = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date()).replaceAll('-', '');
+export const koreaTime = () => new Date(Date.now() + 9 * 3_600_000).toISOString().slice(11, 19).replaceAll(':', '');
+const MAX_SYMBOL_CACHE_ENTRIES = 100;
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V) {
+  if (cache.has(key)) cache.delete(key);
+  else if (cache.size >= MAX_SYMBOL_CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
+  cache.set(key, value);
+}
+const nonNegIntField = z.union([z.literal(''), z.string().regex(/^\d+$/)]).transform(v => (v === '' ? 0 : Number(v))).refine(Number.isSafeInteger);
+const optNonNegIntField = nonNegIntField.optional().transform(v => v ?? 0);
+const orderbookOutput1Schema = z.object({
+  askp1: nonNegIntField, askp2: optNonNegIntField, askp3: optNonNegIntField, askp4: optNonNegIntField, askp5: optNonNegIntField,
+  askp6: optNonNegIntField, askp7: optNonNegIntField, askp8: optNonNegIntField, askp9: optNonNegIntField, askp10: optNonNegIntField,
+  bidp1: nonNegIntField, bidp2: optNonNegIntField, bidp3: optNonNegIntField, bidp4: optNonNegIntField, bidp5: optNonNegIntField,
+  bidp6: optNonNegIntField, bidp7: optNonNegIntField, bidp8: optNonNegIntField, bidp9: optNonNegIntField, bidp10: optNonNegIntField,
+  askp_rsqn1: optNonNegIntField, askp_rsqn2: optNonNegIntField, askp_rsqn3: optNonNegIntField, askp_rsqn4: optNonNegIntField, askp_rsqn5: optNonNegIntField,
+  askp_rsqn6: optNonNegIntField, askp_rsqn7: optNonNegIntField, askp_rsqn8: optNonNegIntField, askp_rsqn9: optNonNegIntField, askp_rsqn10: optNonNegIntField,
+  bidp_rsqn1: optNonNegIntField, bidp_rsqn2: optNonNegIntField, bidp_rsqn3: optNonNegIntField, bidp_rsqn4: optNonNegIntField, bidp_rsqn5: optNonNegIntField,
+  bidp_rsqn6: optNonNegIntField, bidp_rsqn7: optNonNegIntField, bidp_rsqn8: optNonNegIntField, bidp_rsqn9: optNonNegIntField, bidp_rsqn10: optNonNegIntField,
+  total_askp_rsqn: nonNegIntField.optional(),
+  total_bidp_rsqn: nonNegIntField.optional(),
+  aspr_acpt_hour: z.union([z.literal(''), z.string().regex(/^\d{6}$/)]).optional(),
+});
+const orderbookResponseSchema = z.object({
+  rt_cd: z.unknown().optional(),
+  output1: orderbookOutput1Schema,
+  output2: z.union([
+    z.object({ antc_cnpr: nonNegIntField.optional() }),
+    z.array(z.object({ antc_cnpr: nonNegIntField.optional() })),
+  ]).optional(),
+});
+const intradayResponseSchema = z.object({
+  rt_cd: z.unknown().optional(),
+  output2: z.array(z.object({
+    stck_bsop_date: z.string().optional().default(''),
+    stck_cntg_hour: z.string().optional().default(''),
+    stck_oprc: z.string().optional().default(''),
+    stck_hgpr: z.string().optional().default(''),
+    stck_lwpr: z.string().optional().default(''),
+    stck_prpr: z.string().optional().default(''),
+    cntg_vol: z.string().optional().default(''),
+  })),
+});
 export class KisClient {
   private token?: { value: string; until: number };
   private auth?: Promise<string>;
@@ -46,16 +91,25 @@ export class KisClient {
   private accountState = disconnectedConnection();
   private quotes = new Map<string, KisQuote>();
   private quoteRequests = new Map<string, Promise<KisQuote>>();
+  private barsCache = new Map<string, { observedAt: number; sessionDate: string; rows: KisBar[] }>();
+  private barRequests = new Map<string, Promise<KisBar[]>>();
+  private orderbooks = new Map<string, KisOrderbook>();
+  private orderbookRequests = new Map<string, Promise<KisOrderbook>>();
+  private intradayCache = new Map<string, KisIntraday>();
+  private intradayCloseHours = new Map<string, string>();
+  private intradayRequests = new Map<string, Promise<KisIntraday>>();
   private requestDeadline = Infinity;
   private requestWallDeadline = Infinity;
   constructor(private credentials: Credentials, private transport: typeof fetch = fetch, private spacing = 1100) {}
   private requestSeconds = 15;
   private balanceSeconds = 120;
   private extraSpacingMs = 0;
-  configureTiming(policy: {requestSeconds:number; balanceSeconds:number; extraSpacingMs:number}) {
+  private exchangeNotice?: ExchangeNotice;
+  configureTiming(policy: {requestSeconds:number; balanceSeconds:number; extraSpacingMs:number; exchangeNotice?:ExchangeNotice}) {
     this.requestSeconds = policy.requestSeconds;
     this.balanceSeconds = policy.balanceSeconds;
     this.extraSpacingMs = policy.extraSpacingMs;
+    this.exchangeNotice = policy.exchangeNotice;
   }
   static fromEnvironment() {
     return new KisClient({ key: process.env.KIS_APP_KEY ?? '', secret: process.env.KIS_APP_SECRET ?? '', account: process.env.KIS_CANO ?? '', product: process.env.KIS_ACNT_PRDT_CD ?? '' });
@@ -173,7 +227,30 @@ export class KisClient {
     if (requireIdentity && (parsed.data.rt_cd !== '0' || q.stck_shrn_iscd !== code)) throw new Error('KIS 시세의 성공 코드·응답 종목을 확인하세요.');
     return { code, price: q.stck_prpr, change: q.prdy_ctrt, upper: q.stck_mxpr, lower: q.stck_llam, tickSize: q.aspr_unit, stopped: q.temp_stop_yn === 'Y', receivedAt: new Date().toISOString(), volume: q.acml_vol, sector: q.bstp_kor_isnm, liquidation: q.sltr_yn === undefined ? undefined : q.sltr_yn === 'Y' };
   }
+  /**
+   * 종목 최근 수정 일봉을 조회한다 (15초 TTL 캐시 · 동시 요청 합류 · 최대 100종목 상한).
+   */
   async bars(code: string): Promise<KisBar[]> {
+    const today = koreaDate();
+    const cached = this.barsCache.get(code);
+    if (cached && cached.sessionDate === today && Date.now() - cached.observedAt < MARKET_REFRESH_MS) {
+      this.barsCache.delete(code);
+      this.barsCache.set(code, cached);
+      return cached.rows.map(r => ({ ...r }));
+    }
+    const pending = this.barRequests.get(code);
+    if (pending) return (await pending).map(r => ({ ...r }));
+    const request = this.loadBars(code);
+    this.barRequests.set(code, request);
+    try {
+      const rows = await request;
+      setBoundedCache(this.barsCache, code, { observedAt: Date.now(), sessionDate: koreaDate(), rows });
+      return rows.map(r => ({ ...r }));
+    } finally {
+      this.barRequests.delete(code);
+    }
+  }
+  private async loadBars(code: string): Promise<KisBar[]> {
     const start = new Date(); start.setUTCDate(start.getUTCDate() - 180);
     const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice', 'FHKST03010100', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start.toISOString().slice(0, 10).replaceAll('-', ''), FID_INPUT_DATE_2: koreaDate(), FID_PERIOD_DIV_CODE: 'D', FID_ORG_ADJ_PRC: '0' });
     const parsed = z.object({ output2: z.array(z.object({ stck_bsop_date: z.string(), stck_clpr: z.string() })) }).safeParse(data);
@@ -181,6 +258,153 @@ export class KisClient {
     const rows = parsed.data.output2.filter(r => /^\d{8}$/.test(r.stck_bsop_date) && /^\d+(\.\d+)?$/.test(r.stck_clpr) && Number(r.stck_clpr) > 0).map(r => ({ date: r.stck_bsop_date, close: Number(r.stck_clpr) })).sort((a, b) => a.date.localeCompare(b.date));
     if (rows.length < 2 || new Set(rows.map(r => r.date)).size !== rows.length) throw new Error('KIS 일봉이 부족하거나 중복되었습니다.');
     return rows;
+  }
+  /**
+   * KIS 국내주식 10단계 호가·잔량 및 예상체결가를 읽기 전용으로 조회한다 (3초 TTL · 동시 요청 합류 · 최대 100종목).
+   */
+  async orderbook(code: string): Promise<KisOrderbook> {
+    const validCode = codeSchema.parse(code);
+    const cached = this.orderbooks.get(validCode);
+    if (cached && Date.now() - Date.parse(cached.observedAt) < ORDERBOOK_REFRESH_MS) {
+      this.orderbooks.delete(validCode);
+      this.orderbooks.set(validCode, cached);
+      return structuredClone(cached);
+    }
+    const pending = this.orderbookRequests.get(validCode);
+    if (pending) return structuredClone(await pending);
+    const request = this.loadOrderbook(validCode);
+    this.orderbookRequests.set(validCode, request);
+    try {
+      const snapshot = await request;
+      setBoundedCache(this.orderbooks, validCode, snapshot);
+      return structuredClone(snapshot);
+    } finally {
+      this.orderbookRequests.delete(validCode);
+    }
+  }
+  private async loadOrderbook(code: string): Promise<KisOrderbook> {
+    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn', 'FHKST01010200', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code });
+    const parsed = orderbookResponseSchema.safeParse(data);
+    if (!parsed.success) throw new KisFailure('KIS 호가 응답 계약이 일치하지 않습니다.', 'contract');
+    const out1 = parsed.data.output1 as Record<string, unknown> & z.infer<typeof orderbookOutput1Schema>;
+    const asks: KisOrderbookLevel[] = [];
+    const bids: KisOrderbookLevel[] = [];
+    for (let level = 1; level <= 10; level++) {
+      const askPrice = Number(out1[`askp${level}`] ?? 0);
+      const askQty = Number(out1[`askp_rsqn${level}`] ?? 0);
+      if (askPrice > 0) asks.push({ level, price: askPrice, qty: askQty });
+      const bidPrice = Number(out1[`bidp${level}`] ?? 0);
+      const bidQty = Number(out1[`bidp_rsqn${level}`] ?? 0);
+      if (bidPrice > 0) bids.push({ level, price: bidPrice, qty: bidQty });
+    }
+    const totalAskQty = asks.length === 0 ? 0 : (out1.total_askp_rsqn ?? asks.reduce((sum, row) => sum + row.qty, 0));
+    const totalBidQty = bids.length === 0 ? 0 : (out1.total_bidp_rsqn ?? bids.reduce((sum, row) => sum + row.qty, 0));
+    const rawAntc = Array.isArray(parsed.data.output2) ? parsed.data.output2[0]?.antc_cnpr : parsed.data.output2?.antc_cnpr;
+    const expectedPrice = rawAntc !== undefined && rawAntc > 0 ? rawAntc : undefined;
+    const asprTime = out1.aspr_acpt_hour && out1.aspr_acpt_hour !== '' ? out1.aspr_acpt_hour : null;
+    return {
+      code,
+      asks,
+      bids,
+      totalAskQty,
+      totalBidQty,
+      asprTime,
+      observedAt: new Date().toISOString(),
+      ...(expectedPrice !== undefined ? { expectedPrice } : {}),
+    };
+  }
+  private resolveNotice(explicit?: ExchangeNotice): ExchangeNotice | undefined {
+    if (explicit) return explicit;
+    if (this.exchangeNotice) return this.exchangeNotice;
+    const raw = process.env.KRX_EXCHANGE_NOTICE;
+    if (!raw) return undefined;
+    try {
+      const parsed = exchangeNotice.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  /**
+   * KIS 당일 체결 분봉을 읽기 전용으로 조회한다 (15초 TTL · 동시 요청 합류 · 최대 100종목 · 미래 시각 클램프).
+   */
+  async intraday(code: string, notice?: ExchangeNotice): Promise<KisIntraday> {
+    const validCode = codeSchema.parse(code);
+    const sessionDate = koreaDate();
+    const closeHour = krxHours(isoDay(sessionDate), this.resolveNotice(notice)).close.replace(':', '') + '00';
+    const cached = this.intradayCache.get(validCode);
+    if (
+      cached &&
+      cached.sessionDate === sessionDate &&
+      this.intradayCloseHours.get(validCode) === closeHour &&
+      Date.now() - Date.parse(cached.observedAt) < INTRADAY_REFRESH_MS
+    ) {
+      this.intradayCache.delete(validCode);
+      this.intradayCache.set(validCode, cached);
+      return structuredClone(cached);
+    }
+    const pending = this.intradayRequests.get(validCode);
+    if (pending) return structuredClone(await pending);
+    const request = this.loadIntraday(validCode, notice);
+    this.intradayRequests.set(validCode, request);
+    try {
+      const snapshot = await request;
+      setBoundedCache(this.intradayCache, validCode, snapshot);
+      setBoundedCache(this.intradayCloseHours, validCode, closeHour);
+      return structuredClone(snapshot);
+    } finally {
+      this.intradayRequests.delete(validCode);
+    }
+  }
+  private async loadIntraday(code: string, notice?: ExchangeNotice): Promise<KisIntraday> {
+    const sessionDate = koreaDate();
+    const session = krxHours(isoDay(sessionDate), this.resolveNotice(notice));
+    const closeHour = session.close.replace(':', '') + '00';
+    const currentHour = koreaTime();
+    const clampedHour = currentHour < closeHour ? currentHour : closeHour;
+    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice', 'FHKST03010200', {
+      FID_COND_MRKT_DIV_CODE: 'J',
+      FID_INPUT_ISCD: code,
+      FID_INPUT_HOUR_1: clampedHour,
+      FID_PW_DATA_INCU_YN: 'N',
+      FID_ETC_CLS_CODE: '',
+    });
+    const parsed = intradayResponseSchema.safeParse(data);
+    if (!parsed.success) throw new KisFailure('KIS 당일 분봉 응답 계약이 일치하지 않습니다.', 'contract');
+    const bars: KisIntradayBar[] = [];
+    for (const row of parsed.data.output2) {
+      if (
+        row.stck_bsop_date === '' &&
+        row.stck_cntg_hour === '' &&
+        [row.stck_oprc, row.stck_hgpr, row.stck_lwpr, row.stck_prpr, row.cntg_vol].every(v => v === '' || v === '0')
+      ) {
+        continue;
+      }
+      if (!/^\d{8}$/.test(row.stck_bsop_date)) throw new KisFailure('KIS 당일 분봉 영업일 형식이 올바르지 않습니다.', 'contract');
+      if (row.stck_bsop_date !== sessionDate) continue;
+      if (!/^\d{6}$/.test(row.stck_cntg_hour)) throw new KisFailure('KIS 당일 분봉 시각 형식이 올바르지 않습니다.', 'contract');
+      if (row.stck_cntg_hour > clampedHour) continue;
+      const values = [row.stck_oprc, row.stck_hgpr, row.stck_lwpr, row.stck_prpr, row.cntg_vol];
+      if (!values.every(v => /^\d+$/.test(v) && Number.isSafeInteger(Number(v)))) {
+        throw new KisFailure('KIS 당일 분봉 가격·거래량 형식이 올바르지 않습니다.', 'contract');
+      }
+      const [open, high, low, close, volume] = values.map(Number);
+      if (open <= 0 || high <= 0 || low <= 0 || close <= 0 || low > Math.min(open, close) || high < Math.max(open, close) || volume < 0) {
+        throw new KisFailure('KIS 당일 분봉 시고저종 관계가 올바르지 않습니다.', 'contract');
+      }
+      bars.push({ date: sessionDate, time: row.stck_cntg_hour, open, high, low, close, volume });
+    }
+    bars.sort((a, b) => a.time.localeCompare(b.time));
+    if (new Set(bars.map(b => b.time)).size !== bars.length) {
+      throw new KisFailure('KIS 당일 분봉 시각이 중복되었습니다.', 'contract');
+    }
+    return {
+      code,
+      sessionDate,
+      clampedHour,
+      bars,
+      observedAt: new Date().toISOString(),
+    };
   }
   async dailyPage(input: DailyInput, from: string, to: string): Promise<DailyPrice[]> {
     dailyInput.strip().parse(input); marketDate.parse(from); marketDate.parse(to);
