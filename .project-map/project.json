@@ -3,10 +3,10 @@
   "project": {
     "id": "gon-stock03",
     "title": "GON Stock · 개발 지도",
-    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오·다중 백테스트(18종) 과정",
-    "basis": "2026-11-28 · main f268790 · 상세 이력은 docs/STATE.md 및 연결 이슈·PR 참조",
+    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오(18종) → CI/E2E 하드닝 → 전 화면 16/16 v2 완성 과정",
+    "basis": "2026-11-30 · main 6ebdcdc",
     "source_label": "사용자 요구·공식 KIS 자료·로컬 실행 및 GitHub PR/CI 근거",
-    "initial_node": "strategy-studio"
+    "initial_node": "ui-ux-v2-all-screens"
   },
   "nodes": [
     {
@@ -576,6 +576,93 @@
           "PR #254 16종 폼·18카드·제외 FAQ 및 최종 검증",
           "https://github.com/krdn/gon-stock03/pull/254",
           "5단계 가격 레짐과 08·17 제외"
+        ]
+      ]
+    },
+    {
+      "id": "ci-security-e2e-hardening",
+      "step": "10",
+      "title": "CI 시크릿 스캔·병렬 E2E 포트 격리·레이스 수정",
+      "short": "Infisical 차단 게이트·동적 E2E_PORT·Routes 마운트 레이스 해소",
+      "state": "main 병합 완료(#286 · #291 · #294)",
+      "summary": "GitHub Actions에 결정론적 비밀값 스캔 차단 게이트(@infisical/cli infisical scan)를 도입하고, 다중 워커 병렬 실행을 위해 동적 E2E_PORT와 보조 fixture 23곳의 listen(0) 격리를 적용했으며, trading-settings.spec.ts의 초기 마운트 Routes instanceId 타이밍 레이스를 해소했다.",
+      "quote": "이슈 #285·#290·#293 기준: CI 비밀값 유출을 결정론적으로 차단하고 다중 워커 E2E 포트 충돌과 초기 마운트 레이스를 제거한다.",
+      "decision": "CI application 워크플로에서 @infisical/cli 기반 infisical scan을 필수 게이트로 실행하고, Playwright/e2e-server는 4303·4304를 제외한 동적 E2E_PORT(기본 4314)와 listen(0) 보조 fixture를 사용한다.",
+      "before": "CI에 결정론적 비밀값 스캔 차단 게이트가 없었고, 고정 포트(4314/보조 fixture)와 trading-settings 초기 마운트 타이밍 레이스가 병렬·반복 E2E 실행을 불안정하게 만들었다.",
+      "after": "PR #286(0527e8d), PR #291(bd4ca86), PR #294(13fa1ea)를 main에 병합하고 docs/INFISICAL.md와 docs/operations/orca-dev-testing.md에 로컬 사전 검사·격리 가이드를 반영했다.",
+      "points": [
+        "#286(0527e8d): .github/workflows/application.yml에 @infisical/cli infisical scan 차단 게이트 추가 및 docs/INFISICAL.md 로컬 사전 검사 가이드 반영",
+        "#291(bd4ca86): tests/browser/e2e-port.ts 공용 헬퍼 도입, playwright.config.ts·scripts/e2e-server.ts 동적 E2E_PORT 연동, 보조 fixture 23곳 listen(0) 전환",
+        "#294(13fa1ea): trading-settings.spec.ts 초기 마운트 <Routes key={instanceId}> 리마운트 타이밍 레이스 해소"
+      ],
+      "limits": [
+        "로컬 사전 비밀값 스캔은 개발자 환경에 @infisical/cli 또는 Infisical CLI 준비가 필요하다.",
+        "E2E_PORT는 4303/4304 운영·개발 포트를 차단하며 1024..65535 범위만 허용한다."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "PR #286 CI 시크릿 스캔",
+          "https://github.com/krdn/gon-stock03/pull/286",
+          "GitHub Actions infisical scan 차단 게이트"
+        ],
+        [
+          "PR #291 동적 E2E 포트",
+          "https://github.com/krdn/gon-stock03/pull/291",
+          "동적 E2E_PORT 및 보조 fixture 23곳 listen(0)"
+        ],
+        [
+          "PR #294 E2E 레이스 수정",
+          "https://github.com/krdn/gon-stock03/pull/294",
+          "trading-settings.spec.ts Routes instanceId 레이스 해소"
+        ]
+      ]
+    },
+    {
+      "id": "ui-ux-v2-all-screens",
+      "step": "11",
+      "title": "전 화면 16/16 AGI UI/UX v2 업그레이드 완료",
+      "short": "15개 기본 메뉴 + /settings/trading 전 화면 v2 완성(6ebdcdc1)",
+      "state": "main 병합 완료(6ebdcdc1 · 단위 438/438 · E2E 478/478 · PR #300 CI 4/4)",
+      "summary": "선행 전략 스튜디오 1~5단계(/strategies·/backtest, #231~#254 f268790)에 이어 나머지 전 화면(#259~#300)을 4탭 WAI-ARIA 도움말·관제 HUD·검색/필터·진단 백업 기준의 v2로 업그레이드해 16/16 전 화면 완성을 달성했다.",
+      "quote": "이슈 #302 기준: 2026-11-30 origin/main 6ebdcdc1 시점 전 화면 16/16 v2 완성 및 검증 수치·미검증 경계를 최신화한다.",
+      "decision": "전 화면에 KST 기준 시각·환경별 읽기/쓰기 경계·로컬 진단 화이트리스트 백업·Zero-Mutation Read 원칙을 적용하고, 설계실(/design) 비차단 Low 3건은 기준시점 후속(#301)으로 분리했다.",
+      "before": "전략 스튜디오(1~5단계) 외 14개 화면이 1차·2차 초기 UX 수준에 머물러 있었다.",
+      "after": "PR #259~#300 병합으로 전 화면 16/16 v2를 완성했다. PR #300(6ebdcdc1) 본문 보고 및 개별 CI 로그(46347102455) 기준 단위 438/438, 격리 Playwright E2E 478/478, PR CI 4/4 통과를 기록했다.",
+      "points": [
+        "/settings #259(712ee8f)·#275(66aac9d), /trade #261(9ddfd30), /orders #263(9460dd2), /portfolio #265(1808799)",
+        "/risk #267(7bbb32e), /journal #269(61eedb1), /alerts #271(f387cef), /data #273(59578f5)",
+        "/settings/trading #277(4097a33), /paper #280(363e8e2), 후속 #282(d16cc4d), /dashboard #284(1a17f6f)",
+        "/market #289(db5429e), /watchlist #296(81828a7), 후속 #298(946d461), /design #300(6ebdcdc1)",
+        "/strategies·/backtest 선행 1~5단계 #231~#254(f268790) 및 기준선 PR #300 단위 438/438 · 격리 E2E 478/478 · PR CI 4/4"
+      ],
+      "limits": [
+        "#25(2026-11-20 종결) 실제 KIS 모의계좌 부분체결 직후 잔량 취소 미관측 예외 1건 유지.",
+        "#197 승인 기반 KIS 모의 운용 장중 수용 대기, 실계좌 수익성 미검증 · 거래·수익성 보장 금지.",
+        "#301 설계실 비차단 Low 3건은 작업 기준시점(6ebdcdc1) 기준 후속(OPEN) 과제로 분리.",
+        "PR #300 본문/개별 CI 로그(46347102455) 수치는 병합 후 main CI 및 문서 Draft CI와 별개 기록."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "PR #300 설계실(/design) v2",
+          "https://github.com/krdn/gon-stock03/pull/300",
+          "16/16 전 화면 v2 완성 · 6ebdcdc1"
+        ],
+        [
+          "PR #300 CI 로그",
+          "https://github.com/krdn/gon-stock03/actions/runs/46347102455",
+          "단위 438/438 · 격리 E2E 478/478"
+        ],
+        [
+          "후속 이슈 #301",
+          "https://github.com/krdn/gon-stock03/issues/301",
+          "설계실 비차단 Low 3건 후속 정리"
+        ],
+        [
+          "문서 최신화 이슈 #302",
+          "https://github.com/krdn/gon-stock03/issues/302",
+          "STATE.md 및 프로젝트 지도 동기화 기준"
         ]
       ]
     }
