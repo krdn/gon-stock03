@@ -287,13 +287,67 @@ test('관심종목 빠른 추가(메모리 검색 0 API·제외 차단·등록�
   await expect(page.getByRole('region', { name: '관심종목 빠른 추가' })).toHaveCount(0);
   await expect(quickBtn).toBeFocused();
 
-  // 관심 해제 -> 1클릭 되돌리기 바로 복구
+  // 관심 해제 -> 1클릭 되돌리기 바로 복구 및 해당 행 포커스 복귀(L3)
   await page.getByRole('button', { name: '예시 반도체 관심 해제' }).click();
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await expect(page.getByRole('button', { name: '해제 되돌리기' })).toBeVisible();
   await page.getByRole('button', { name: '해제 되돌리기' }).click();
   await expect(page.locator('tbody tr')).toHaveCount(2);
+  await expect(page.getByRole('button', { name: '예시 반도체 상세' })).toBeFocused();
   expect(watchPosts).toEqual(['005930', '005930', '005930']);
+});
+
+test('마스터 제외(999999)·미확인(888888) 해제 시 되돌리기 버튼 0건과 재등록 불가 안내를 표시하고, 되돌리기 실패 시 재시도 루프를 차단한다', async ({ page }) => {
+  const state = await fixture(page, ['069500', '999999', '888888']);
+  const watchPosts: string[] = [];
+  let failNextWatchPost = false;
+  await page.route('**/api/watchlist', route => {
+    const { code } = route.request().postDataJSON() as { code: string };
+    watchPosts.push(code);
+    if (failNextWatchPost) {
+      failNextWatchPost = false;
+      return route.fulfill({ status: 400, json: { error: '지원하지 않는 종목입니다.' } });
+    }
+    state.watchlist = state.watchlist.includes(code)
+      ? state.watchlist.filter(c => c !== code)
+      : [...state.watchlist, code];
+    state.revision += 1;
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/watchlist');
+  await expect(page.locator('tbody tr')).toHaveCount(3);
+
+  // 1) 마스터 제외(999999) 해제 -> 해제 되돌리기 버튼 0건 + 불가 안내 + 닫기 포커스 복귀
+  await page.getByRole('button', { name: '예시 제외 관심 해제' }).click();
+  await expect(page.locator('tbody tr')).toHaveCount(2);
+  await expect(page.getByRole('button', { name: '해제 되돌리기' })).toHaveCount(0);
+  await expect(page.locator('.watchlist-undo-bar')).toContainText('마스터 제외 종목은 해제 후 다시 등록할 수 없습니다.');
+  expect(watchPosts).toEqual(['999999']);
+  await page.getByRole('button', { name: '해제 안내 닫기' }).click();
+  await expect(page.locator('.watchlist-undo-bar')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: '종목명 또는 코드 검색' })).toBeFocused();
+  expect(watchPosts).toEqual(['999999']);
+
+  // 2) 마스터 미확인(888888, state.instruments에도 없음) 해제 -> 해제 되돌리기 버튼 0건 + 불가 안내
+  await page.getByRole('button', { name: '888888 관심 해제' }).click();
+  await expect(page.locator('tbody tr')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: '해제 되돌리기' })).toHaveCount(0);
+  await expect(page.locator('.watchlist-undo-bar')).toContainText('마스터 미확인 종목은 해제 후 다시 등록할 수 없습니다.');
+  expect(watchPosts).toEqual(['999999', '888888']);
+  await page.getByRole('button', { name: '해제 안내 닫기' }).click();
+  await expect(page.getByRole('textbox', { name: '종목명 또는 코드 검색' })).toBeFocused();
+  expect(watchPosts).toEqual(['999999', '888888']);
+
+  // 3) 활성 종목(069500) 해제 후 되돌리기 서버 실패 시 되돌리기 버튼 제거(재시도 루프 차단)
+  await page.getByRole('button', { name: '예시 지수 ETF 관심 해제' }).click();
+  await expect(page.getByRole('button', { name: '해제 되돌리기' })).toBeVisible();
+  failNextWatchPost = true;
+  await page.getByRole('button', { name: '해제 되돌리기' }).click();
+  await expect(page.getByRole('button', { name: '해제 되돌리기' })).toHaveCount(0);
+  await expect(page.locator('.watchlist-undo-bar')).toContainText('해제 되돌리기에 실패했습니다.');
+  await page.getByRole('button', { name: '해제 안내 닫기' }).click();
+  await expect(page.getByRole('textbox', { name: '종목명 또는 코드 검색' })).toBeFocused();
 });
 
 test('관심종목 상세는 보유 평단 괴리·KIS 이전 잔고·일일 밴드·일지/미체결 맥락을 노출하고 #market-detail status 충돌이 없다', async ({ page }) => {
@@ -381,8 +435,18 @@ test('관심종목 상세는 보유 평단 괴리·KIS 이전 잔고·일일 밴
   await expect(detail).toContainText('미실현 추정치');
   await expect(detail).toContainText('일지 1건');
   await expect(detail).toContainText('KIS 미체결 1건');
+  await expect(detail).toContainText('관측 2026-11-29 10:02:03 KST');
   await expect(detail).not.toContainText(JOURNAL_CANARY);
   await expect(detail.getByRole('link', { name: /KIS 모의 매매 열기/ })).toHaveCount(1);
+
+  // L2: 하단 HUD 및 진단 허브에도 KIS 미체결 관측 KST 시각 표기
+  await expect(page.locator('#watchlist-hud')).toContainText('관측 2026-11-29 10:02:03 KST');
+  await expect(page.locator('#watchlist-diagnostics')).toContainText('관측 2026-11-29 10:02:03 KST');
+
+  // L1: 미보유 종목 상세는 중립 표기 '미보유'만 사용('매수 대기 후보' 문구 미노출)
+  await page.getByRole('button', { name: '예시 지수 ETF 상세' }).click();
+  await expect(detail).toContainText('미보유');
+  await expect(detail).not.toContainText('매수 대기');
 
   // 제외·미확인 상세에서는 트레이딩 시세 보기·KIS 모의 매매 열기 링크 모두 미노출
   await page.getByRole('button', { name: '예시 제외 상세' }).click();

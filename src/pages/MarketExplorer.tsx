@@ -69,6 +69,8 @@ import {
   type QuoteState,
 } from './market-explorer-helpers';
 import {
+  EMPTY_WATCHLIST_CONTEXT,
+  EMPTY_WATCHLIST_RADAR,
   WATCHLIST_FOCUS_OPTIONS,
   WATCHLIST_SORT_OPTIONS,
   buildWatchlistAccountContext,
@@ -76,6 +78,7 @@ import {
   buildWatchlistDiagnosticPayload,
   buildWatchlistHudCards,
   buildWatchlistPulseItems,
+  canRestoreRemovedWatchlistRow,
   computeHoldingGap,
   computeWatchlistRadar,
   countActiveWatchlistControls,
@@ -89,6 +92,7 @@ import './market-explorer.css';
 import './watchlist.css';
 
 const markets = ['전체', 'KOSPI', 'KOSDAQ', 'ETF'];
+const EMPTY_WATCHLIST_ROWS: MarketRow[] = [];
 
 /** 브라우저 내부에서만 로컬 진단 백업 파일을 내려받는다(서버 쓰기 호출 0건). */
 function downloadLocalFile(filename: string, content: string, mimeType: string) {
@@ -185,7 +189,15 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
   const [wlGroupFilter, setWlGroupFilter] = useState<string>('all');
   const [wlSectorFilter, setWlSectorFilter] = useState<string>('all');
   const [wlSortBy, setWlSortBy] = useState<WatchlistSortBy>('default');
-  const [lastRemoved, setLastRemoved] = useState<{ code: string; name: string } | null>(null);
+  const [lastRemoved, setLastRemoved] = useState<{
+    code: string;
+    name: string;
+    reason: 'active' | 'removed' | 'unverified';
+    canRestore: boolean;
+    restoreFailed?: boolean;
+  } | null>(null);
+  const restoreFocusCode = useRef<string | null>(null);
+  const undoDismissRef = useRef<HTMLButtonElement>(null);
   const watchlistBackupDetailsRef = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
@@ -193,6 +205,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
     setFiltersOpen(false);
     setQuickAddOpen(false);
     setLastRemoved(null);
+    restoreFocusCode.current = null;
     setBackupFeedback('');
   }, [watchOnly]);
 
@@ -202,6 +215,12 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
       setLastRemoved(null);
     }
   }, [lastRemoved, serverConfirmed, watchlist]);
+
+  useEffect(() => {
+    if (lastRemoved?.restoreFailed && document.activeElement === document.body) {
+      (undoDismissRef.current ?? searchInput.current)?.focus();
+    }
+  }, [lastRemoved?.restoreFailed]);
 
   useEffect(() => {
     if (!backupFeedback) return;
@@ -217,8 +236,10 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
     [available, state, connection, watchlist],
   );
   const watchlistContext = useMemo(
-    () => buildWatchlistAccountContext(available, serverConfirmed, state, connection, paperRisk, watchlist),
-    [available, serverConfirmed, state, connection, paperRisk, watchlist],
+    () => (watchOnly
+      ? buildWatchlistAccountContext(available, serverConfirmed, state, connection, paperRisk, watchlist)
+      : EMPTY_WATCHLIST_CONTEXT),
+    [watchOnly, available, serverConfirmed, state, connection, paperRisk, watchlist],
   );
 
   const query = search.trim().toLocaleUpperCase('ko-KR');
@@ -230,7 +251,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
   const effectiveSortBy: MarketSortBy = watchOnly ? wlSortBy : sortBy;
 
   const rawWatchlistRows = useMemo<MarketRow[]>(() => {
-    if (!watchOnly || waitingForWatchMaster || !serverConfirmed) return [];
+    if (!watchOnly || waitingForWatchMaster || !serverConfirmed) return EMPTY_WATCHLIST_ROWS;
     const masterRows: MarketRow[] = [...data.instruments, ...data.removed];
     const saved = new Set(watchlist);
     const knownCodes = new Set(masterRows.map(row => row.code));
@@ -333,27 +354,29 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
   );
 
   const watchlistRadar = useMemo(
-    () => computeWatchlistRadar(rawWatchlistRows, quotes, watchlistContext),
-    [rawWatchlistRows, quotes, watchlistContext],
+    () => (watchOnly ? computeWatchlistRadar(rawWatchlistRows, quotes, watchlistContext) : EMPTY_WATCHLIST_RADAR),
+    [watchOnly, rawWatchlistRows, quotes, watchlistContext],
   );
   const watchlistHudCards = useMemo(
-    () => buildWatchlistHudCards({
-      serverConfirmed,
-      available,
-      loadingMaster,
-      masterError: Boolean(masterError),
-      validServerNow,
-      visible,
-      master: masterOverview,
-      pageQuality,
-      radar: watchlistRadar,
-      context: watchlistContext,
-    }),
-    [serverConfirmed, available, loadingMaster, masterError, validServerNow, visible, masterOverview, pageQuality, watchlistRadar, watchlistContext],
+    () => (watchOnly
+      ? buildWatchlistHudCards({
+        serverConfirmed,
+        available,
+        loadingMaster,
+        masterError: Boolean(masterError),
+        validServerNow,
+        visible,
+        master: masterOverview,
+        pageQuality,
+        radar: watchlistRadar,
+        context: watchlistContext,
+      })
+      : []),
+    [watchOnly, serverConfirmed, available, loadingMaster, masterError, validServerNow, visible, masterOverview, pageQuality, watchlistRadar, watchlistContext],
   );
   const watchlistPulseItems = useMemo(
-    () => buildWatchlistPulseItems(displayRows, quotes, validServerNow, watchlistContext),
-    [displayRows, quotes, validServerNow, watchlistContext],
+    () => (watchOnly ? buildWatchlistPulseItems(displayRows, quotes, validServerNow, watchlistContext) : []),
+    [watchOnly, displayRows, quotes, validServerNow, watchlistContext],
   );
 
   const activeAdvancedCount = watchOnly
@@ -550,15 +573,23 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
 
   async function toggleWatch(code: string) {
     const wasSaved = watchlist.includes(code);
-    const rowName = displayRows.find(row => row.code === code)?.name
-      ?? rawWatchlistRows.find(row => row.code === code)?.name
-      ?? code;
+    const targetRow = displayRows.find(row => row.code === code)
+      ?? rawWatchlistRows.find(row => row.code === code);
+    const rowName = targetRow?.name ?? code;
+    const reason: 'active' | 'removed' | 'unverified' = !targetRow
+      ? 'unverified'
+      : isRemovedRow(targetRow)
+        ? 'removed'
+        : isUnverifiedRow(targetRow)
+          ? 'unverified'
+          : 'active';
+    const canRestore = canRestoreRemovedWatchlistRow(targetRow, state.instruments);
     if (watchOnly) removalFocus.current = { code, index: displayRows.findIndex(row => row.code === code) };
     setSaveError('');
     try {
       await act('watchlist', { code });
       if (watchOnly && wasSaved) {
-        setLastRemoved({ code, name: rowName });
+        setLastRemoved({ code, name: rowName, reason, canRestore });
       }
     } catch {
       setSaveError('관심목록 저장 실패 · 마지막 확인 목록을 표시합니다. 연결과 저장 상태를 확인한 뒤 다시 시도하세요.');
@@ -577,30 +608,45 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
   }
 
   async function handleUndoRemove() {
-    if (!lastRemoved || !serverConfirmed || !available || busy) return;
+    if (!lastRemoved || !lastRemoved.canRestore || lastRemoved.restoreFailed || !serverConfirmed || !available || busy) return;
     const target = lastRemoved;
+    restoreFocusCode.current = target.code;
     setSaveError('');
     try {
       await act('watchlist', { code: target.code });
       setLastRemoved(null);
     } catch {
+      restoreFocusCode.current = null;
       setSaveError('관심목록 저장 실패 · 마지막 확인 목록을 표시합니다. 연결과 저장 상태를 확인한 뒤 다시 시도하세요.');
+      setLastRemoved(prev => (prev ? { ...prev, canRestore: false, restoreFailed: true } : null));
     }
+  }
+
+  function handleDismissUndoBar() {
+    setLastRemoved(null);
+    searchInput.current?.focus();
   }
 
   const removalFocus = useRef<{ code: string; index: number } | null>(null);
   useLayoutEffect(() => {
     const pending = removalFocus.current;
-    if (busy || !pending) return;
-    removalFocus.current = null;
-    if (selected === pending.code && !watchlist.includes(pending.code)) {
-      if (location.state?.marketDetailFromList === true) navigate(-1);
-      else updateView({ detail: null, page: currentPage ? String(currentPage + 1) : null });
+    if (!busy && pending) {
+      removalFocus.current = null;
+      if (selected === pending.code && !watchlist.includes(pending.code)) {
+        if (location.state?.marketDetailFromList === true) navigate(-1);
+        else updateView({ detail: null, page: currentPage ? String(currentPage + 1) : null });
+      }
+      if (document.activeElement === document.body) {
+        const target = displayRows.find(row => row.code === pending.code) ?? displayRows[Math.min(pending.index, displayRows.length - 1)];
+        ((target && document.getElementById('market-open-' + target.code)) ?? searchInput.current)?.focus();
+      }
     }
-    if (document.activeElement !== document.body) return;
-    const target = displayRows.find(row => row.code === pending.code) ?? displayRows[Math.min(pending.index, displayRows.length - 1)];
-    ((target && document.getElementById('market-open-' + target.code)) ?? searchInput.current)?.focus();
-  }, [busy, displayRows]);
+    const restoredCode = restoreFocusCode.current;
+    if (!busy && restoredCode && watchlist.includes(restoredCode)) {
+      restoreFocusCode.current = null;
+      (document.getElementById('market-open-' + restoredCode) ?? searchInput.current)?.focus();
+    }
+  }, [busy, displayRows, watchlist]);
 
   function changeFilter(value: string) {
     updateView({ market: value === '전체' ? null : value, page: null, detail: null });
@@ -980,30 +1026,53 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
           />
         )}
 
-        {watchOnly && lastRemoved && (
-          <div className="watchlist-undo-bar" aria-live="polite">
-            <span>
-              <strong>{lastRemoved.name}</strong> ({lastRemoved.code})을(를) 관심종목에서 해제했습니다.
-            </span>
-            <div className="watchlist-undo-actions">
-              <button
-                type="button"
-                className="button secondary small-button"
-                disabled={busy || !available || !serverConfirmed}
-                onClick={() => void handleUndoRemove()}
-              >
-                <Undo2 size={13} aria-hidden="true" />
-                해제 되돌리기
-              </button>
-              <button
-                type="button"
-                className="button quiet small-button"
-                aria-label="해제 안내 닫기"
-                onClick={() => setLastRemoved(null)}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
-            </div>
+        {watchOnly && (
+          <div className="watchlist-live-bar-host" aria-live="polite" aria-atomic="true">
+            {lastRemoved && (
+              <div className="watchlist-undo-bar">
+                <span>
+                  {lastRemoved.restoreFailed ? (
+                    <>
+                      <strong>{lastRemoved.name}</strong> ({lastRemoved.code}) 해제 되돌리기에 실패했습니다. 연결과 마스터 상태를 확인한 뒤 다시 추가하세요.
+                    </>
+                  ) : lastRemoved.canRestore ? (
+                    <>
+                      <strong>{lastRemoved.name}</strong> ({lastRemoved.code})을(를) 관심종목에서 해제했습니다.
+                    </>
+                  ) : (
+                    <>
+                      <strong>{lastRemoved.name}</strong> ({lastRemoved.code})을(를) 관심종목에서 해제했습니다.{' '}
+                      {lastRemoved.reason === 'removed'
+                        ? '마스터 제외 종목은 해제 후 다시 등록할 수 없습니다.'
+                        : '마스터 미확인 종목은 해제 후 다시 등록할 수 없습니다.'}
+                    </>
+                  )}
+                </span>
+                <div className="watchlist-undo-actions">
+                  {lastRemoved.canRestore && !lastRemoved.restoreFailed && (
+                    <button
+                      type="button"
+                      className="button secondary small-button"
+                      disabled={busy || !available || !serverConfirmed}
+                      onClick={() => void handleUndoRemove()}
+                    >
+                      <Undo2 size={13} aria-hidden="true" />
+                      해제 되돌리기
+                    </button>
+                  )}
+                  <button
+                    ref={undoDismissRef}
+                    type="button"
+                    className="button quiet small-button"
+                    aria-label="해제 안내 닫기"
+                    onClick={handleDismissUndoBar}
+                  >
+                    <X size={13} aria-hidden="true" />
+                    닫기
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1525,7 +1594,7 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                     <dd>
                       {!watchlistContext.available ? '미확인' : (() => {
                         const pos = watchlistContext.demoPositions.get(detail.code);
-                        if (!pos) return '미보유 (매수 대기 후보)';
+                        if (!pos) return '미보유';
                         const gap = computeHoldingGap(detailQuote?.price, pos);
                         return (
                           <>
@@ -1582,11 +1651,14 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
                         const journalText = journalInfo
                           ? `일지 ${journalInfo.count}건${journalInfo.latestDate ? ` (최근 ${journalInfo.latestDate})` : ''}`
                           : '일지 없음';
+                        const observedSuffix = watchlistContext.kisOpenOrdersObservedAtKst
+                          ? ` · 관측 ${watchlistContext.kisOpenOrdersObservedAtKst}`
+                          : '';
                         const openText = !watchlistContext.kisOpenOrdersObserved
                           ? 'KIS 미체결 조회 전'
                           : openOrderInfo
-                            ? `KIS 미체결 ${openOrderInfo.count}건 (매수 ${openOrderInfo.buyCount} · 매도 ${openOrderInfo.sellCount} · 잔량 ${won(openOrderInfo.remainingQty)}주)`
-                            : 'KIS 미체결 없음';
+                            ? `KIS 미체결 ${openOrderInfo.count}건 (매수 ${openOrderInfo.buyCount} · 매도 ${openOrderInfo.sellCount} · 잔량 ${won(openOrderInfo.remainingQty)}주${observedSuffix})`
+                            : `KIS 미체결 없음${observedSuffix}`;
                         return `${journalText} · ${openText}`;
                       })()}
                     </dd>

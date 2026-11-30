@@ -445,6 +445,16 @@ export function WatchlistLowerWorkbench({
               </dd>
             </div>
             <div>
+              <dt>KIS 미체결 주문 관측 (KST)</dt>
+              <dd>
+                {!serverConfirmed || !available
+                  ? '미확인'
+                  : accountContext.kisOpenOrdersObserved
+                    ? `관심종목 내 ${won(radar.caution.openOrder ?? 0)}종목 · 관측 ${accountContext.kisOpenOrdersObservedAtKst ?? '시각 미확인'}`
+                    : '미체결 조회 기록 없음'}
+              </dd>
+            </div>
+            <div>
               <dt>오류 유형 분류 (원문 제외)</dt>
               <dd>
                 {pageErrorKinds.length > 0

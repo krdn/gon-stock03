@@ -20,6 +20,7 @@ import {
   buildWatchlistDiagnosticPayload,
   buildWatchlistHudCards,
   buildWatchlistPulseItems,
+  canRestoreRemovedWatchlistRow,
   computeHoldingGap,
   computeWatchlistRadar,
   countActiveWatchlistControls,
@@ -120,6 +121,40 @@ test('computeHoldingGap은 평단 괴리(%)·추정 미실현 손익을 계산�
   assert.equal(computeHoldingGap(70_000, undefined).valid, false);
   assert.equal(computeHoldingGap(70_000, { qty: 0, average: 70_000 }).valid, false);
   assert.equal(computeHoldingGap(70_000, { qty: 5, average: 0 }).valid, false);
+
+  // 소수점 평균 매입가(예: 66500.5) 평단 괴리율·추정 손익 계산 정확성 검증
+  const fractional = computeHoldingGap(70_000, { qty: 3, average: 66_500.5 });
+  assert.equal(fractional.valid, true);
+  assert.equal(fractional.gapPctFormatted.text, '+5.26%');
+  assert.equal(fractional.gapPctFormatted.tone, 'up');
+  assert.equal(fractional.estimatedPnl, 10_499); // Math.round((70000 - 66500.5) * 3) = Math.round(10498.5) = 10499
+  assert.equal(fractional.estimatedPnlText, '+10,499원');
+});
+
+test('canRestoreRemovedWatchlistRow는 removed·unverified(state.instruments 유무)·활성 종목별 복구 가능 여부를 판정한다', () => {
+  const master = sampleMaster();
+  const stateInstruments = [{ code: '005930' }, { code: '069500' }];
+
+  // undefined -> false
+  assert.equal(canRestoreRemovedWatchlistRow(undefined, stateInstruments), false);
+
+  // 마스터 제외(removed) -> state.instruments 포함 여부와 무관하게 재등록 차단(false)
+  assert.equal(canRestoreRemovedWatchlistRow(master.removed[0], stateInstruments), false);
+  assert.equal(canRestoreRemovedWatchlistRow({ ...master.removed[0], code: '005930' }, stateInstruments), false);
+
+  // 마스터 미확인(unverified) -> state.instruments 미포함 시 false, 포함 시 true
+  assert.equal(
+    canRestoreRemovedWatchlistRow({ code: '888888', name: '888888', unverified: true }, stateInstruments),
+    false,
+  );
+  assert.equal(
+    canRestoreRemovedWatchlistRow({ code: '005930', name: '삼성전자', unverified: true }, stateInstruments),
+    true,
+  );
+
+  // 활성 마스터 종목 -> true
+  assert.equal(canRestoreRemovedWatchlistRow(master.instruments[1], stateInstruments), true);
+  assert.equal(canRestoreRemovedWatchlistRow(master.instruments[0], []), true);
 });
 
 test('filterAndSortWatchlistRows는 quotes 무의존 다차원 필터·정렬을 수행하고 sortPageRowsByQuote는 현재 페이지만 정렬한다', () => {

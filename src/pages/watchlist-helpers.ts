@@ -2,6 +2,7 @@ import {
   won,
   type ConnectionState,
   type DataStatus,
+  type Instrument,
   type KisQuote,
   type Market,
   type PaperRiskSnapshot,
@@ -126,6 +127,58 @@ export interface WatchlistAccountContext extends MarketAccountContext {
   kisOpenOrderCodes: ReadonlySet<string>;
   kisOpenOrdersObserved: boolean;
   kisOpenOrdersObservedAtKst: string | null;
+}
+
+/** `/market` 등 비관심종목 경로에서 불필요한 연산을 우회하기 위한 불변 빈 관심종목 맥락 상수. */
+export const EMPTY_WATCHLIST_CONTEXT: WatchlistAccountContext = {
+  available: false,
+  serverConfirmed: false,
+  watchlistSet: new Set(),
+  demoPositions: new Map(),
+  kisPositions: new Map(),
+  kisFreshness: {
+    available: false,
+    isCurrent: false,
+    hasBalance: false,
+    freshness: 'unknown',
+    phase: 'unknown',
+    phaseLabel: '미확인',
+    lastSuccessAtKst: '미확인',
+    note: '미확인',
+  },
+  strategyCounts: new Map(),
+  demoHeldCodes: new Set(),
+  kisHeldCodes: new Set(),
+  kisCurrentHeldCodes: new Set(),
+  kisStaleHeldCodes: new Set(),
+  currentHeldCodes: new Set(),
+  anyHeldCodes: new Set(),
+  strategyLinkedCodes: new Set(),
+  journalSummary: new Map(),
+  journalLinkedCodes: new Set(),
+  kisOpenOrderSummary: new Map(),
+  kisOpenOrderCodes: new Set(),
+  kisOpenOrdersObserved: false,
+  kisOpenOrdersObservedAtKst: null,
+};
+
+/**
+ * 관심 해제 직전 행 정보와 로컬 `state.instruments` 목록을 기준으로
+ * 해제 후 `POST /api/watchlist`로 재등록(`해제 되돌리기`)이 가능한지 판정한다.
+ * - 마스터 제외(`removed`) 종목은 재등록 불가(`false`).
+ * - 마스터 미확인(`unverified`) 종목은 `state.instruments`에 존재하는 경우에만 서버 재등록 허용.
+ * - 활성 마스터 종목은 재등록 가능(`true`).
+ */
+export function canRestoreRemovedWatchlistRow(
+  row: MarketRow | undefined,
+  stateInstruments: readonly Pick<Instrument, 'code'>[],
+): boolean {
+  if (!row) return false;
+  if (isRemovedRow(row)) return false;
+  if (isUnverifiedRow(row)) {
+    return stateInstruments.some(inst => inst.code === row.code);
+  }
+  return true;
 }
 
 /**
@@ -517,6 +570,45 @@ export interface WatchlistRadarSummary {
   concentration: WatchlistSectorConcentration;
   groups: GroupDistributionItem[];
 }
+
+/** `/market` 등 비관심종목 경로에서 불필요한 연산을 우회하기 위한 불변 빈 레이더 집계 상수. */
+export const EMPTY_WATCHLIST_RADAR: WatchlistRadarSummary = {
+  serverConfirmed: false,
+  totalSaved: null,
+  activeCount: 0,
+  kospiCount: 0,
+  kosdaqCount: 0,
+  etfCount: 0,
+  caution: {
+    masterHalted: 0,
+    masterLiquidation: 0,
+    quoteHalted: 0,
+    quoteLiquidation: 0,
+    removed: 0,
+    unverified: 0,
+    alphanumeric: 0,
+    hygieneTotal: 0,
+    held: null,
+    heldCurrent: null,
+    heldKisStale: null,
+    unheld: null,
+    strategy: null,
+    journal: null,
+    openOrder: null,
+  },
+  sectors: [],
+  unassignedSectorCount: 0,
+  concentration: {
+    level: 'none',
+    topSector: null,
+    topSectorCount: 0,
+    topSectorSharePct: 0,
+    assignedCount: 0,
+    activeCount: 0,
+    summary: '서버 연결 후 관심종목 기준 섹터 편중도를 점검합니다.',
+  },
+  groups: [],
+};
 
 /**
  * 사용자의 관심종목 집합을 기준으로 마스터 주의 건수, 수신 시세 정지/정리매매 건수,
@@ -925,13 +1017,16 @@ export function buildWatchlistHudCards(input: {
       : context.kisFreshness.isCurrent || heldCurrent > 0
         ? 'ok'
         : 'neutral';
+    const openOrderText = context.kisOpenOrdersObserved
+      ? `${openOrderCount}종목 (관측 ${context.kisOpenOrdersObservedAtKst ?? '시각 미확인'})`
+      : '조회 전';
     return {
       id: 'account',
       label: '보유 · 전략 · 일지 · 미체결',
       sourceLabel: context.kisFreshness.isCurrent ? '로컬 · KIS 최신' : isStaleKis ? 'KIS 이전 잔고' : '로컬 정상',
       tone,
       value: `${heldText} · 후보 ${radar.caution.unheld ?? 0} · 전략 ${strategyCount}`,
-      sub: `매매일지 ${journalCount}종목 · KIS 미체결 ${context.kisOpenOrdersObserved ? `${openOrderCount}종목` : '조회 전'} · ${isStaleKis ? 'KIS 이전 잔고(최신 아님)' : `KIS ${context.kisFreshness.phaseLabel}`}`,
+      sub: `매매일지 ${journalCount}종목 · KIS 미체결 ${openOrderText} · ${isStaleKis ? 'KIS 이전 잔고(최신 아님)' : `KIS ${context.kisFreshness.phaseLabel}`}`,
     };
   })();
 
