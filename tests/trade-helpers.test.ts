@@ -7,6 +7,7 @@ import {
   buildKisTickPriceGuide,
   calcDemoFee,
   calcDemoSettlement,
+  calcMaxBuyableQtyWithFee,
   calcPositionWeightPct,
   calcRatioQty,
   evaluateDemoOrderGuards,
@@ -18,6 +19,7 @@ import {
   formatSignedWon,
   getValidServerNow,
   isEditableShortcutTarget,
+  isEtfOrEtnInstrument,
   krxStockTickSize,
   readCompactHelpPreference,
   resolveTradeShortcutAction,
@@ -282,4 +284,162 @@ test('resolveTradeShortcutAction supports Korean IME physical codes and blocks r
   assert.equal(resolveTradeShortcutAction({ key: '2', code: 'Digit2' }), 'range2');
   assert.equal(resolveTradeShortcutAction({ key: '3', code: 'Digit3' }), 'range3');
   assert.equal(resolveTradeShortcutAction({ key: 'Escape', code: 'Escape' }), 'escape');
+});
+
+test('N2: buildKisTickPriceGuide keeps 5원 fixed tick for 4,995원 ETF/ETN while preserving stock KRX boundary', () => {
+  const quote4995 = { price: 4_995, upper: 6_490, lower: 3_500, tickSize: 5 };
+
+  // 일반주식 4,995원: 5,000원 경계 통과 시 +2호가는 10원 단위로 5,010원
+  const stockGuide = buildKisTickPriceGuide(quote4995, 1_000_000, 1_000_000, 10, {
+    market: 'KOSPI',
+    name: '일반주식예시',
+  });
+  assert.deepEqual(stockGuide.levels.map(l => l.price), [4_985, 4_990, 4_995, 5_000, 5_010]);
+
+  // ETF 4,995원 (market: 'ETF'): 5원 고정 호가 유지 -> +2호가 5,005원
+  const etfByMarket = buildKisTickPriceGuide(quote4995, 1_000_000, 1_000_000, 10, {
+    market: 'ETF',
+    name: 'KODEX 200',
+  });
+  assert.deepEqual(etfByMarket.levels.map(l => l.price), [4_985, 4_990, 4_995, 5_000, 5_005]);
+
+  // ETF/ETN 이름·업종·명시 플래그 판별 확인
+  const etfByName = buildKisTickPriceGuide(quote4995, 1_000_000, 1_000_000, 10, {
+    name: 'TIGER 미국S&P500',
+  });
+  assert.deepEqual(etfByName.levels.map(l => l.price), [4_985, 4_990, 4_995, 5_000, 5_005]);
+
+  const etnBySector = buildKisTickPriceGuide(
+    { ...quote4995, sector: 'ETN' },
+    1_000_000,
+    1_000_000,
+    10,
+  );
+  assert.deepEqual(etnBySector.levels.map(l => l.price), [4_985, 4_990, 4_995, 5_000, 5_005]);
+
+  assert.equal(isEtfOrEtnInstrument({ isEtfOrEtn: true }), true);
+  assert.equal(isEtfOrEtnInstrument({ isEtfOrEtn: false, market: 'ETF' }), false);
+  assert.equal(isEtfOrEtnInstrument({ name: 'BNK금융지주', market: 'KOSPI' }), false);
+  assert.equal(isEtfOrEtnInstrument({ name: 'HK이노엔', market: 'KOSDAQ' }), false);
+});
+
+test('N3: buildKisTickPriceGuide preserves isCurrent and accurate +/- tick labels at lower/upper price bands', () => {
+  const lower = 70_000;
+  const upper = 130_000;
+
+  // 1) 하한가
+  const atLower = buildKisTickPriceGuide({ price: lower, upper, lower, tickSize: 100 }, 1_000_000, 1_000_000);
+  assert.deepEqual(atLower.levels, [
+    { offset: 0, label: '현재가', price: 70_000, isCurrent: true },
+    { offset: 1, label: '+1호가', price: 70_100, isCurrent: false },
+    { offset: 2, label: '+2호가', price: 70_200, isCurrent: false },
+  ]);
+
+  // 2) 하한가 + 1틱 (-2호가 클램프가 -1호가 라벨을 덮어쓰지 않아야 함)
+  const nearLower = buildKisTickPriceGuide({ price: lower + 100, upper, lower, tickSize: 100 }, 1_000_000, 1_000_000);
+  assert.deepEqual(nearLower.levels, [
+    { offset: -1, label: '-1호가', price: 70_000, isCurrent: false },
+    { offset: 0, label: '현재가', price: 70_100, isCurrent: true },
+    { offset: 1, label: '+1호가', price: 70_200, isCurrent: false },
+    { offset: 2, label: '+2호가', price: 70_300, isCurrent: false },
+  ]);
+
+  // 3) 상한가
+  const atUpper = buildKisTickPriceGuide({ price: upper, upper, lower, tickSize: 100 }, 1_000_000, 1_000_000);
+  assert.deepEqual(atUpper.levels, [
+    { offset: -2, label: '-2호가', price: 129_800, isCurrent: false },
+    { offset: -1, label: '-1호가', price: 129_900, isCurrent: false },
+    { offset: 0, label: '현재가', price: 130_000, isCurrent: true },
+  ]);
+
+  // 4) 상한가 - 1틱 (+2호가 클램프가 +1호가 라벨을 덮어쓰지 않아야 함)
+  const nearUpper = buildKisTickPriceGuide({ price: upper - 100, upper, lower, tickSize: 100 }, 1_000_000, 1_000_000);
+  assert.deepEqual(nearUpper.levels, [
+    { offset: -2, label: '-2호가', price: 129_700, isCurrent: false },
+    { offset: -1, label: '-1호가', price: 129_800, isCurrent: false },
+    { offset: 0, label: '현재가', price: 129_900, isCurrent: true },
+    { offset: 1, label: '+1호가', price: 130_000, isCurrent: false },
+  ]);
+});
+
+test('N4: resolveTradeShortcutAction blocks Shift+non-help, prioritizes ASCII key on non-QWERTY, and keeps Korean IME fallback', () => {
+  // Shift 조합 차단 (? 제외)
+  assert.equal(resolveTradeShortcutAction({ key: '!', code: 'Digit1', shiftKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: '@', code: 'Digit2', shiftKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: '#', code: 'Digit3', shiftKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'R', code: 'KeyR', shiftKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'B', code: 'KeyB', shiftKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'S', code: 'KeyS', shiftKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'Escape', code: 'Escape', shiftKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'ㄲ', code: 'KeyR', shiftKey: true }), null);
+
+  // ? (shiftKey: true) 정상 동작
+  assert.equal(resolveTradeShortcutAction({ key: '?', code: 'Slash', shiftKey: true }), 'help');
+  assert.equal(resolveTradeShortcutAction({ key: '?', code: 'BracketLeft', shiftKey: true }), 'help');
+  assert.equal(resolveTradeShortcutAction({ key: '/', code: 'Slash', shiftKey: true }), 'help');
+
+  // 비QWERTY(Dvorak): ASCII 영문·숫자 event.key 우선 (물리 event.code가 덮어쓰지 않음)
+  assert.equal(resolveTradeShortcutAction({ key: 'p', code: 'KeyR' }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'o', code: 'KeyS' }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'x', code: 'KeyB' }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'r', code: 'KeyO' }), 'refresh');
+  assert.equal(resolveTradeShortcutAction({ key: 'b', code: 'KeyN' }), 'buy');
+  assert.equal(resolveTradeShortcutAction({ key: 's', code: 'Semicolon' }), 'sell');
+  assert.equal(resolveTradeShortcutAction({ key: 'Z', code: 'Slash', shiftKey: true }), null);
+
+  // 한글 IME (비ASCII): 물리 event.code 폴백 유지
+  assert.equal(resolveTradeShortcutAction({ key: 'ㄱ', code: 'KeyR' }), 'refresh');
+  assert.equal(resolveTradeShortcutAction({ key: 'ㅠ', code: 'KeyB' }), 'buy');
+  assert.equal(resolveTradeShortcutAction({ key: 'ㄴ', code: 'KeyS' }), 'sell');
+  assert.equal(resolveTradeShortcutAction({ key: 'Process', code: 'Digit2' }), 'range2');
+});
+
+test('N5: calcMaxBuyableQtyWithFee solves large-budget low-price and ceil-fee boundaries in O(1)', () => {
+  // 불변식 검증 헬퍼: qty는 예산 이내이고, qty+1은 예산 초과(또는 cap 도달)
+  function assertExactQty(budget: number, price: number, maxCap?: number) {
+    const qty = calcMaxBuyableQtyWithFee(budget, price, maxCap);
+    const total = qty * price + calcDemoFee(qty * price);
+    assert.ok(total <= budget, `budget=${budget}, price=${price}, qty=${qty}, total=${total}`);
+    if (maxCap === undefined || qty < maxCap) {
+      const nextTotal = (qty + 1) * price + calcDemoFee((qty + 1) * price);
+      assert.ok(nextTotal > budget, `budget=${budget}, price=${price}, qty=${qty}, nextTotal=${nextTotal}`);
+    }
+    return qty;
+  }
+
+  // 극단적 큰 예산·저가 경계 (기존 while 루프면 약 150만~1.5억 회 반복)
+  const huge1 = assertExactQty(10_000_000_000, 1);
+  assert.equal(huge1, 9_998_500_224);
+  assertExactQty(1_000_000_000_000, 1);
+  assertExactQty(50_000_000_000, 5);
+  assertExactQty(10_000_000_000, 1, 100_000);
+  assert.equal(calcMaxBuyableQtyWithFee(10_000_000_000, 1, 100_000), 100_000);
+
+  // 수수료 올림(ceil) 경계 전수 대조
+  const edgeCases: [number, number][] = [
+    [0, 1],
+    [1, 1],
+    [2, 1],
+    [6_666, 1],
+    [6_667, 1],
+    [6_668, 1],
+    [6_669, 1],
+    [10_001, 1],
+    [10_002, 1],
+    [20_003, 1],
+    [145_600, 72_800],
+    [145_622, 72_800],
+    [380_600, 190_300],
+    [380_658, 190_300],
+    [999_999, 13],
+    [1_000_000, 7],
+  ];
+  for (const [budget, price] of edgeCases) {
+    assertExactQty(budget, price);
+  }
+
+  // buildKisTickPriceGuide 큰 예산·저가 연동 검증
+  const guide = buildKisTickPriceGuide({ price: 1, upper: 2, lower: 1, tickSize: 1 }, 10_000_000_000, 1_000_000, 5);
+  assert.equal(guide.maxBuyableQty, 9_998_500_224);
+  assert.equal(guide.estimatedOrderLimitQty, 5);
 });

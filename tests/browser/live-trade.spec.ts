@@ -592,3 +592,40 @@ test('audit fixes: KRX boundary ticks, manualMaxQty cap, IME/repeat shortcuts, a
     await page.keyboard.press('Escape');
   }
 });
+
+test('N1: open clamped tooltip stays inside viewport after height-only resize with unchanged horizontal delta', async ({ page }) => {
+  await local(page);
+  await page.route('**/api/kis/market', route => route.fulfill({ json: market('005930', 190_300) }));
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+
+  const tickTipBtn = page.getByRole('button', { name: '호가 단위 도움말', exact: true });
+  await tickTipBtn.click();
+  const tooltip = page.getByRole('tooltip');
+  await expect(tooltip).toBeVisible();
+
+  const readTransformTx = () => tooltip.evaluate(el => {
+    const t = getComputedStyle(el).transform;
+    if (!t || t === 'none') return 0;
+    const match = t.match(/matrix\(([^)]+)\)/);
+    return match ? Number(match[1].split(',')[4]) : 0;
+  });
+
+  const beforeBox = await tooltip.boundingBox();
+  const beforeTx = await readTransformTx();
+  expect(beforeTx, 'clamped tooltip must have non-zero horizontal shift before resize').not.toBe(0);
+  expect(beforeBox!.x).toBeGreaterThanOrEqual(0);
+  expect(beforeBox!.x + beforeBox!.width).toBeLessThanOrEqual(320);
+
+  // 높이만 변경되는 리사이즈(가로 폭 320 유지 -> 동일 delta 계산, React 리렌더 생략 조건)
+  await page.setViewportSize({ width: 320, height: 680 });
+
+  await expect(tooltip).toBeVisible();
+  const afterBox = await tooltip.boundingBox();
+  const afterTx = await readTransformTx();
+  expect(afterTx, 'clamped transform must not reset to 0 after height-only resize').toBe(beforeTx);
+  expect(afterBox!.x).toBeGreaterThanOrEqual(0);
+  expect(afterBox!.x + afterBox!.width).toBeLessThanOrEqual(320);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});

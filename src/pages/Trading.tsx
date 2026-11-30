@@ -16,6 +16,7 @@ import {
   DEMO_QTY_RATIOS,
   calcDemoFee,
   calcDemoSettlement,
+  calcMaxBuyableQtyWithFee,
   calcRatioQty,
   evaluateDemoOrderGuards,
   explainDemoCancelError,
@@ -240,8 +241,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
     const remPosition = Math.max(0, state.risk.maxPosition - holding * instrument.price - pendingExposure);
     const byPosition = Math.floor(remPosition / numPrice);
     const availCash = Math.max(0, state.cash - pendingBuy);
-    let byCash = Math.min(100_000, Math.floor(availCash / numPrice));
-    while (byCash > 0 && byCash * numPrice + calcDemoFee(byCash * numPrice) > availCash) byCash -= 1;
+    const byCash = calcMaxBuyableQtyWithFee(availCash, numPrice, 100_000);
     return Math.max(0, Math.min(100_000, byMaxOrder, byPosition, byCash));
   })();
 

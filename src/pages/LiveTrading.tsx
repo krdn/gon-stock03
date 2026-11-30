@@ -276,9 +276,13 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
   const kisPositionWeight = kisPosition && quote && kisBalance
     ? calcPositionWeightPct(kisPosition.qty, quote.price, kisBalance.totalEquity)
     : null;
+  const instrument = state.instruments.find(row => row.code === code);
   const manualMaxQty = state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY;
   const tickGuide = quote
-    ? buildKisTickPriceGuide(quote, kisBalance?.cash, state.risk.maxOrder, manualMaxQty)
+    ? buildKisTickPriceGuide(quote, kisBalance?.cash, state.risk.maxOrder, manualMaxQty, {
+        market: instrument?.market,
+        name: instrument?.name ?? kisPosition?.name,
+      })
     : null;
   const realtimeLabel = available && realtime ? realtimePhaseLabels[realtime.phase] : '실시간 미확인';
   const kisStrategies = state.strategies.filter(s => (s.environment ?? 'demo') === 'kis-paper' && s.code === code);
