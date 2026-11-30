@@ -30,7 +30,7 @@ test('dashboard separates account arithmetic, reservations, pending orders and c
   await expect(page.getByRole('link', { name: 'DEMO 주문 확인', exact: true })).toHaveAttribute('href', '/orders');
   await expect(page.getByRole('link', { name: 'KIS 주문 대조', exact: true })).toHaveAttribute('href', '/paper');
 
-  // DEMO 전환 시 DEMO 합성 배지 고정 + 산식/예약 문구 확인 + KIS 안전 스트립 대칭 유지(금액 미노출)
+  // DEMO 전환 시 DEMO 합성 배지 고정 + 산식/예약 문구 확인 + KIS 안전 스트립 대칭 유지(금액 미노출 + KST 시각·/settings 근거)
   await page.getByRole('button', { name: 'DEMO로 전환', exact: true }).click();
   await expect(demo).toContainText('DEMO 합성');
   await expect(demo).toContainText('1,300원');
@@ -39,8 +39,17 @@ test('dashboard separates account arithmetic, reservations, pending orders and c
   await expect(kis).toContainText('[KIS 모의]');
   await expect(kis).toContainText('불명·전송 중 1건');
   await expect(kis).toContainText('주문 대조 필요');
+  await expect(kis).toContainText('잔고 최종 전체 성공');
+  await expect(kis).toContainText('주문 최종 전체 성공');
+  await expect(kis.getByRole('link', { name: 'KIS 연결 설정', exact: true })).toHaveAttribute('href', '/settings');
   await expect(kis).not.toContainText('2,600원');
   await expect(kis).not.toContainText('9,999원');
+  await expect(kis).not.toContainText('원');
+
+  // M1: DEMO 전환 후 새로고침 시 localStorage 영속 없이 항상 KIS 모의 기본 복귀
+  await page.reload();
+  await expect(kis).toContainText('2,600원');
+  await expect(demo).toContainText('[DEMO 합성]');
 
   await page.getByRole('link', { name: '위험 경고 · 원인 화면' }).click();
   await expect(page).toHaveURL(/\/risk/);
@@ -98,8 +107,11 @@ test('dashboard does not call preview ready when the local server is unavailable
 
 test('dashboard refreshes loading and recovered balances and expires order evidence without a broker call', async ({ page }, testInfo) => {
   await page.clock.install(); const state = dashboardState();
-  const posts: string[] = []; page.on('request', r => { if (r.method() === 'POST') posts.push(r.url()); });
-  await page.route('**/api/state', route => route.fulfill({ json: state })); await page.goto('/dashboard');
+  const posts: string[] = []; let morningGets = 0;
+  page.on('request', r => { if (r.method() === 'POST') posts.push(r.url()); });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/morning', route => { morningGets++; return route.fulfill({ json: { report: null, signals: [] } }); });
+  await page.goto('/dashboard');
   const kis = page.getByRole('region', { name: 'KIS 계좌 요약' });
   await expect(kis).toContainText('미체결 1건');
   state.connection.status.phase = 'loading'; state.connection.status.complete = false;
@@ -114,7 +126,9 @@ test('dashboard refreshes loading and recovered balances and expires order evide
   await kis.screenshot({ path: testInfo.outputPath('kis-fixture-mobile.png') });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   state.status.lastSuccessAt = new Date(Date.parse(state.status.lastSuccessAt!) + 65000).toISOString(); state.status.observedAt = state.status.lastSuccessAt;
-  polled = page.waitForResponse('**/api/state'); await page.clock.fastForward(61000); await polled;
+  const morningPoll = page.waitForResponse(res => res.url().includes('/api/morning') && res.request().method() === 'GET');
+  polled = page.waitForResponse('**/api/state'); await page.clock.fastForward(61000); await Promise.all([polled, morningPoll]);
+  expect(morningGets).toBeGreaterThanOrEqual(2);
   await expect(kis.getByText('이전 전체 성공값 · 최신 아님')).toBeVisible();
   await expect(kis.getByText('미체결 미확인', { exact: false })).toBeVisible();
   await page.getByRole('link', { name: 'KIS 주문 대조', exact: true }).click(); await expect(page).toHaveURL(/\/paper/);
@@ -138,9 +152,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await expect(kis.getByText('2,600원', { exact: true })).toBeInViewport();
     await expect(demo).not.toContainText('1,300원');
     const warning = page.getByRole('link', { name: '위험 경고 · 원인 화면' });
-    if (viewport.width >= 1440) {
-      await expect(warning).toBeInViewport({ ratio: 1 });
-    }
+    // B1: 1440px 및 390px 양쪽 모두 위험 경고 · 원인 화면 첫 뷰포트 가시성(ratio: 1) 완전 복원
+    await expect(warning).toBeInViewport({ ratio: 1 });
     for (const [label, environment] of [['KIS 전략 평가 확인', 'kis-paper'], ['DEMO 전략 확인', 'demo']] as const) {
       const link = page.getByRole('link', { name: label, exact: true });
       if (viewport.width >= 1440) {
@@ -357,19 +370,19 @@ test('Phase 1 65:35 히어로·보유 상위·오늘 할 일·장전 계획 1줄
   await expect(kis.getByRole('link', { name: '전체 보유 보기' })).toHaveAttribute('href', '/portfolio?environment=kis-paper');
   await expect(kis).not.toContainText('9,999원');
 
-  // 3) 우 35% 오늘 할 일: 최대 3건 통합 + 장전 계획 1줄 차단 승격 + /portfolio?environment=kis-paper 위임 + 빠른 진입 2버튼
+  // 3) 우 35% 오늘 할 일: 최대 3건 통합 + 장전 계획 1줄 차단 승격(<section> 랜드마크) + /portfolio?environment=kis-paper 위임 + 빠른 진입 2버튼
   const rail = page.getByRole('complementary', { name: '오늘 할 일' });
   await expect(rail.locator('.dash-todo-item')).toHaveCount(3);
   await expect(rail).toContainText('불명·전송 중 KIS 주문 1건');
   await expect(rail).toContainText('장전 운용 계획 승인 차단');
-  const morningLine = rail.getByLabel('장전 운용 계획 요약');
+  const morningLine = page.getByRole('region', { name: '장전 운용 계획 요약' });
   await expect(morningLine).toContainText('승인 차단');
   await expect(morningLine.getByRole('link', { name: '계획 검토' })).toHaveAttribute('href', '/portfolio?environment=kis-paper');
-  const quickCta = rail.getByRole('group', { name: '빠른 진입' });
+  const quickCta = page.getByRole('group', { name: '빠른 진입' });
   await expect(quickCta.getByRole('link', { name: '트레이딩' })).toHaveAttribute('href', '/trade');
   await expect(quickCta.getByRole('link', { name: 'KIS 모의 매매' })).toHaveAttribute('href', '/paper');
 
-  // 4) 보조 스트립 금액 미노출 + KIS ↔ DEMO 대칭 전환 + 선택 환경 무관 불명 경고 상시 노출
+  // 4) 보조 스트립 금액 미노출 + KIS ↔ DEMO 대칭 전환 + 선택 환경 무관 불명 경고·KST 시각·/settings 링크 상시 노출
   const demo = page.getByRole('region', { name: 'DEMO 계좌 요약' });
   await expect(demo).toContainText('[DEMO 합성]');
   await expect(demo).not.toContainText('원');
@@ -379,6 +392,9 @@ test('Phase 1 65:35 히어로·보유 상위·오늘 할 일·장전 계획 1줄
   await expect(demo).toContainText('1,300원');
   await expect(kis).toContainText('[KIS 모의]');
   await expect(kis).toContainText('불명·전송 중 1건');
+  await expect(kis).toContainText('잔고 최종 전체 성공');
+  await expect(kis).toContainText('주문 최종 전체 성공');
+  await expect(kis.getByRole('link', { name: 'KIS 연결 설정', exact: true })).toHaveAttribute('href', '/settings');
   await expect(kis).not.toContainText('원');
   await expect(quickCta.getByRole('link', { name: 'DEMO 트레이딩' })).toHaveAttribute('href', '/trade?mode=demo');
   await expect(rail).toContainText('불명·전송 중 KIS 주문 1건');
@@ -545,17 +561,26 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await page.goto('/dashboard');
 
     const kis = page.getByRole('region', { name: 'KIS 계좌 요약' });
+    // B1: 1440px 및 390px 양쪽 모두 위험 경고 · 원인 화면 + 거래 상태 + 총 평가자산 + 보유 상위 첫 뷰포트(ratio: 1) 완전 복원
+    await expect(page.getByLabel('대시보드 거래 상태')).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('link', { name: '위험 경고 · 원인 화면' })).toBeInViewport({ ratio: 1 });
     await expect(kis.getByText('2,600원', { exact: true })).toBeInViewport({ ratio: 1 });
     await expect(kis.locator('.dash-holding-row').first()).toBeInViewport({ ratio: 1 });
 
     if (viewport.width >= 1440) {
-      await expect(page.getByRole('link', { name: '위험 경고 · 원인 화면' })).toBeInViewport({ ratio: 1 });
       await expect(page.getByRole('region', { name: 'DEMO 계좌 요약' })).toBeInViewport({ ratio: 1 });
     } else {
       const switchBtn = page.getByRole('button', { name: 'DEMO로 전환', exact: true });
       const box = await switchBtn.boundingBox();
       expect(box).not.toBeNull();
       expect(box!.height).toBeGreaterThanOrEqual(44);
+
+      // DEMO 전환 시에도 390×844 첫 화면에 [KIS 모의] 불명·전송 중 경고 및 시각 근거 가시성 유지
+      await switchBtn.click();
+      await expect(kis).toContainText('불명·전송 중 1건');
+      await expect(kis).toContainText('잔고 최종 전체 성공');
+      await expect(kis).toBeInViewport({ ratio: 1 });
+      await page.getByRole('button', { name: 'KIS로 돌아가기', exact: true }).click();
     }
 
     // 도움말 열림 상태 포함 가로 오버플로 0px 확인

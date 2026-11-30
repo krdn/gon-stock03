@@ -763,4 +763,48 @@ test('buildTodayTodoItems는 알림·레이더·장전 계획을 원인 중복 �
   // 고유 경보 4종 중 2종 표시 -> 외 2종 overflow
   assert.equal(todo.visibleAlertCount, 2);
   assert.equal(todo.overflowAlertCount, 2);
+  assert.ok(todo.overflowTotalCount >= 2);
+});
+
+test('buildTodayTodoItems는 warning 등급 긴급정지 알림을 rank 0으로 승격해 3건 절단 시 소실을 막고 긴급 레이더 넘침 건수를 집계한다', () => {
+  const fixedIso = '2026-11-29T01:02:03.000Z';
+  const state = initialState();
+  state.risk.halted = true;
+  state.strategies.push({
+    ...state.strategies[0],
+    id: 'st-unk',
+    name: 'KIS 불명 전략',
+    environment: 'kis-paper',
+    evaluations: [{ event: 'e1', at: fixedIso, revision: 1, signal: 'buy', status: 'unknown', reason: '응답 불명' }],
+  });
+  state.events = [
+    // warning 등급 긴급정지 알림이어도 state.risk.halted=true이면 rank 0 승격되어 절단되지 않아야 함
+    { id: 'h-warn', time: fixedIso, level: 'warning', title: '긴급정지 경고', detail: '신규 주문 차단', read: false, target: 'risk', environment: 'shared' },
+    { id: 'err-1', time: fixedIso, level: 'error', title: '오류 1', detail: '오류 상세 1', read: false, target: 'paper', environment: 'kis-paper' },
+    { id: 'err-2', time: fixedIso, level: 'error', title: '오류 2', detail: '오류 상세 2', read: false, target: 'paper', environment: 'kis-paper' },
+  ];
+  const connection: ConnectionState = {
+    ...disconnectedConnection(true),
+    connected: true,
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, observedAt: fixedIso, lastSuccessAt: fixedIso, pages: 1 },
+    balance: { cash: 100_000, totalEquity: 100_000, positions: [] },
+  };
+  const ctx = makeBaseContext({
+    state,
+    connection,
+    paperRisk: { day: '20261129', baselineEquity: 1_000_000, unresolvedCount: 2, orders: { observedAt: fixedIso, rows: [] } },
+  });
+  const todo = buildTodayTodoItems({
+    available: true,
+    radarItems: buildActionRadar(ctx),
+    dedupedAlerts: ctx.dedupedAlerts,
+    maxItems: 3,
+  });
+
+  // 1) warning 등급 긴급정지 알림이 rank 0으로 승격되어 상위 3건 안에 보존됨
+  assert.equal(todo.items.length, 3);
+  assert.ok(todo.items.some(i => i.kind === 'alert' && i.title === '긴급정지 경고'));
+  // 2) 긴급 항목이 3건을 초과하면 overflowUrgentCount > 0 으로 누락 없이 집계
+  assert.ok(todo.overflowUrgentCount >= 2);
+  assert.ok(todo.overflowTotalCount >= todo.overflowUrgentCount);
 });

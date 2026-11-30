@@ -1760,6 +1760,9 @@ export interface AccountMoneyDisplay {
 /**
  * 계좌 금액을 `'0원'`(확인된 실제 0원) / `'미확인'`(미조회·오프라인) / `'평가 불가'`(현재가 누락)
  * 3상태로 엄격히 분리해 표시 모델로 변환한다.
+ *
+ * 전제: `hasSnapshot === true`이고 `value == null`(또는 비유한수)인 경우(현재가 누락 등 평가 불가 전용)만
+ * `'평가 불가'`로 매핑하며, 미조회·오프라인 필드는 반드시 `hasSnapshot: false`로 전달해야 한다.
  * 한국 주식 표준 색상(상승 빨강 `+`, 하락 파랑 `−`, 보합 중립)을 일관 적용한다.
  */
 export function formatAccountMoneyState(
@@ -2054,6 +2057,8 @@ export interface TodayTodoResult {
   items: TodayTodoItem[];
   visibleAlertCount: number;
   overflowAlertCount: number;
+  overflowUrgentCount: number;
+  overflowTotalCount: number;
   urgentCount: number;
   warnCount: number;
 }
@@ -2073,9 +2078,10 @@ export function buildTodayTodoItems(input: {
   const candidates: Array<TodayTodoItem & { rank: number; order: number }> = [];
   let seq = 0;
 
-  const hasHaltAlert = input.dedupedAlerts.some(
-    a => a.event.target === 'risk' && a.event.title.includes('긴급정지'),
-  );
+  const isHaltAlert = (a: DedupedImportantAlert) =>
+    a.event.target === 'risk' && a.event.title.includes('긴급정지');
+  const hasRiskHaltedRadar = input.radarItems.some(i => i.id === 'risk-halted');
+  const hasHaltAlert = input.dedupedAlerts.some(isHaltAlert);
   const hasKisSettingsAlert = input.dedupedAlerts.some(
     a => a.event.environment === 'kis-paper' && a.event.target === 'settings',
   );
@@ -2100,9 +2106,10 @@ export function buildTodayTodoItems(input: {
     });
   }
 
-  // 2) 오류(error) 중요 알림 (반복 ×N 압축·원인 화면 링크 보존)
+  // 2) 오류(error) 중요 알림 + 긴급정지 발동 중 매칭된 경고 알림(rank 0 승격으로 3건 절단 소실 차단)
   for (const alert of input.dedupedAlerts) {
-    if (alert.event.level !== 'error') continue;
+    const elevatedHalt = hasRiskHaltedRadar && isHaltAlert(alert);
+    if (alert.event.level !== 'error' && !elevatedHalt) continue;
     candidates.push({
       id: `alert:${alert.key}`,
       kind: 'alert',
@@ -2115,7 +2122,7 @@ export function buildTodayTodoItems(input: {
       linkLabel: `${alert.event.title} · 원인 화면`,
       alertCount: alert.count,
       alertTime: alert.event.time,
-      rank: 1,
+      rank: elevatedHalt ? 0 : 1,
       order: seq++,
     });
   }
@@ -2137,9 +2144,10 @@ export function buildTodayTodoItems(input: {
     });
   }
 
-  // 4) 경고(warning) 중요 알림 (반복 ×N 압축·원인 화면 링크 보존)
+  // 4) 경고(warning) 중요 알림 (이미 긴급정지 rank 0으로 승격된 알림 제외, 반복 ×N 압축·원인 화면 링크 보존)
   for (const alert of input.dedupedAlerts) {
     if (alert.event.level === 'error') continue;
+    if (hasRiskHaltedRadar && isHaltAlert(alert)) continue;
     candidates.push({
       id: `alert:${alert.key}`,
       kind: 'alert',
@@ -2181,6 +2189,7 @@ export function buildTodayTodoItems(input: {
 
   candidates.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.order - b.order));
   const selected = candidates.slice(0, Math.max(1, maxItems));
+  const truncated = candidates.slice(selected.length);
 
   // 온라인 정상이고 처리할 긴급·주의·안내 항목이 없을 때만 단일 정상 안내
   if (selected.length === 0 && input.available) {
@@ -2202,6 +2211,8 @@ export function buildTodayTodoItems(input: {
   const items: TodayTodoItem[] = selected.map(({ rank: _rank, order: _order, ...rest }) => rest);
   const visibleAlertCount = items.filter(i => i.kind === 'alert').length;
   const overflowAlertCount = Math.max(0, input.dedupedAlerts.length - visibleAlertCount);
+  const overflowUrgentCount = truncated.filter(i => i.severity === 'urgent').length;
+  const overflowTotalCount = truncated.length;
   const urgentCount = candidates.filter(i => i.severity === 'urgent').length;
   const warnCount = candidates.filter(i => i.severity === 'warn').length;
 
@@ -2209,6 +2220,8 @@ export function buildTodayTodoItems(input: {
     items,
     visibleAlertCount,
     overflowAlertCount,
+    overflowUrgentCount,
+    overflowTotalCount,
     urgentCount,
     warnCount,
   };

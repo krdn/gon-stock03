@@ -15,9 +15,9 @@
 
 | 구간 | 그리드 구조 | 배치 순서 |
 | --- | --- | --- |
-| **Desktop (`1440×900`)** | 1단 상단 안전 경보(필요 시) → **65:35 비대칭 2열 메인** (`minmax(0, 1.86fr) minmax(300px, 1fr)`, `gap: 22px`) → 금액 미노출 보조 환경 1줄 스트립 → 2단 보조(관심종목 요약 + 4탭 도움말 토글) → 단일 `<details>` (`진단·백업 상세`) | 좌 65%: 주 환경 자산 히어로 + 보유 상위 3행 + 단일 전략/잔고 `<details>`<br>우 35%: `오늘 할 일`(최대 3건) + 장전 운용 계획 1줄 + 빠른 진입 2버튼 |
-| **Tablet (`≤ 1040px`)** | 단일 열 스택 (`grid-template-columns: minmax(0, 1fr)`, `gap: 20px`) | 주 환경 히어로 → `오늘 할 일` 레일 → 보조 환경 스트립 → 2단 보조 → `<details>` |
-| **Mobile (`390×844`)** | 단일 열 컴팩트 스택 (`gap: 16px`, 가로 오버플로 `0px`) | 주 환경 히어로(보유 상위 2행) → `오늘 할 일` 레일 → 보조 환경 스트립(전환 버튼 터치 높이 `≥ 44px`) → 관심종목 요약 → `<details>` |
+| **Desktop (`1440×900`)** | **65:35 비대칭 4-area 2열 메인** (`minmax(0, 1.86fr) minmax(300px, 1fr)`, `gap: 14px 20px`, 섹션 간 `gap: 20px`) → 2단 보조(관심종목 요약 + 4탭 도움말 토글) → 단일 `<details>` (`진단·백업 상세`) | 좌 65%: `hero`(주 환경 자산 히어로·보유 상위 3행·단일 전략/잔고 `<details>`) → `strip`(금액 미노출 보조 환경 1줄 스트립)<br>우 35%: `rail-top`(`오늘 할 일`·거래 상태·중요 알림 최대 3건) → `rail-bottom`(장전 운용 계획 1줄·빠른 진입 2버튼) |
+| **Tablet (`≤ 1040px`)** | 단일 열 스택 (`grid-template-columns: minmax(0, 1fr)`, `gap: 12px`) | 긴급/경보/오프라인 시: `rail-top` → `hero` → `strip` → `rail-bottom`<br>DEMO 보기 + KIS 안전 경고 시: `rail-top` → `strip`(`KIS 모의`) → `hero` → `rail-bottom`<br>평상시(정상): `hero` → `strip` → `rail-top` → `rail-bottom` |
+| **Mobile (`390×844`)** | 단일 열 컴팩트 스택 (`gap: 8px`, 섹션 간 `12px`, 가로 오버플로 `0px`) | 긴급/경보/오프라인 시: `rail-top`(거래 상태 + 경보 1스크린 가시) → `hero`(보유 상위 2행 1스크린 가시) → `strip`(전환 버튼 `≥ 44px`) → `rail-bottom`<br>DEMO + KIS 경고 시: `rail-top` → `strip`(`KIS 모의` 시각·불명 경고 1스크린 가시) → `hero` → `rail-bottom`<br>평상시(정상): `hero` → `strip`(전환 버튼 `≥ 44px`) → `rail-top` → `rail-bottom` |
 
 ### 1.2 모던 핀테크 클린 라이트 디자인 토큰
 

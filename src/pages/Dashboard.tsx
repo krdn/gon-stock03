@@ -43,28 +43,6 @@ import {
 } from './dashboard-helpers';
 import './dashboard-v2.css';
 
-/** 로컬 브라우저 환경 전환 저장 키 (서버 쓰기 0건). */
-const DASHBOARD_ENV_STORAGE_KEY = 'gon-stock03.dashboard.primary-env';
-
-/** 로컬 저장소에서 마지막 선택 주 환경을 안전하게 읽는다(기본값: `'kis'`). */
-function readStoredPrimaryEnv(): DashboardPrimaryEnv {
-  try {
-    const saved = window.localStorage.getItem(DASHBOARD_ENV_STORAGE_KEY);
-    return saved === 'demo' ? 'demo' : 'kis';
-  } catch {
-    return 'kis';
-  }
-}
-
-/** 사용자 명시적 환경 전환 선택만 로컬 저장소에 보존한다(서버 쓰기 0건). */
-function writeStoredPrimaryEnv(env: DashboardPrimaryEnv) {
-  try {
-    window.localStorage.setItem(DASHBOARD_ENV_STORAGE_KEY, env);
-  } catch {
-    // 브라우저 저장소 제한 환경에서는 메모리 상태만 유지한다.
-  }
-}
-
 /** 브라우저 내부에서만 로컬 진단 백업 파일을 내려받는다(서버 쓰기 호출 0건). */
 function downloadLocalFile(filename: string, content: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
@@ -188,8 +166,8 @@ export function InstrumentTable({ instruments }: { instruments: Instrument[] }) 
 export function Dashboard() {
   const { state, status, connection, paperRisk, available, realtime, server, serverNow } = useWorkbench();
 
-  // 순수 React 로컬 UI 상태 (서버 쓰기 0건)
-  const [primaryEnv, setPrimaryEnv] = useState<DashboardPrimaryEnv>(readStoredPrimaryEnv);
+  // 순수 React 세션 메모리 UI 상태 (서버 쓰기 0건, 재진입·새로고침 시 항상 KIS 모의 기본 복귀)
+  const [primaryEnv, setPrimaryEnv] = useState<DashboardPrimaryEnv>('kis');
   const [helpOpen, setHelpOpen] = useState(false);
   const helpPanelId = useId();
   const helpToggleRef = useRef<HTMLButtonElement>(null);
@@ -237,7 +215,9 @@ export function Dashboard() {
 
   function handleSwitchEnv(nextEnv: DashboardPrimaryEnv) {
     setPrimaryEnv(nextEnv);
-    writeStoredPrimaryEnv(nextEnv);
+    if (window.scrollY > 0) {
+      window.scrollTo(0, 0);
+    }
   }
 
   function closeHelp() {
@@ -462,12 +442,31 @@ export function Dashboard() {
   const isKisPrimary = primaryEnv === 'kis';
   const kisHasUnresolved = Boolean(paperRisk && paperRisk.unresolvedCount > 0);
   const activeHoldings = isKisPrimary ? kisTopHoldings : demoTopHoldings;
+  const hasMobileSafetyPriority = !available || state.risk.halted || dedupedAlerts.length > 0 || kisHasUnresolved;
+  const isDemoKisWarn = !isKisPrimary && (kisHasUnresolved || !currentBalance || !ordersFresh.ordersKnown);
+  const heroGridModifier = isDemoKisWarn
+    ? ' is-demo-kis-warn'
+    : hasMobileSafetyPriority
+      ? ' is-priority'
+      : ' is-calm';
+
+  const overflowSummaryText = (() => {
+    if (todayTodo.overflowAlertCount > 0 && todayTodo.overflowUrgentCount > 0) {
+      return `외 ${todayTodo.overflowAlertCount}종 경보 · 긴급 ${todayTodo.overflowUrgentCount}건 더 있음`;
+    }
+    if (todayTodo.overflowAlertCount > 0) {
+      return `외 ${todayTodo.overflowAlertCount}종 경보 더 있음`;
+    }
+    if (todayTodo.overflowUrgentCount > 0) {
+      return `외 긴급 ${todayTodo.overflowUrgentCount}건 더 있음`;
+    }
+    return '';
+  })();
 
   return (
     <div className="dash-home">
-      {/* 1스크린 65:35 비대칭 메인 (좌 65% 주 환경 히어로 + 보조 1줄 스트립 / 우 35% 오늘 할 일 레일) */}
-      <div className="dash-hero-grid">
-        <div className="dash-main-col">
+      {/* 1스크린 65:35 비대칭 메인 (Desktop 65:35 4-area Grid / Mobile 안전 경고 우선 배치) */}
+      <div className={`dash-hero-grid${heroGridModifier}`}>
         {isKisPrimary ? (
           <section className="dash-hero-card" aria-label="KIS 계좌 요약">
             <header className="dash-hero-head">
@@ -695,7 +694,7 @@ export function Dashboard() {
           </section>
         )}
 
-        {/* 금액 미노출 저채도 보조 환경 1줄 스트립 (KIS ↔ DEMO 대칭 안전 유지) */}
+        {/* 금액 미노출 저채도 보조 환경 1줄 스트립 (KIS ↔ DEMO 대칭 안전·시각·복구 근거 유지) */}
         {isKisPrimary ? (
           <section className="dash-env-strip" aria-label="DEMO 계좌 요약">
             <div className="dash-env-strip-main">
@@ -729,23 +728,33 @@ export function Dashboard() {
             aria-label="KIS 계좌 요약"
           >
             <div className="dash-env-strip-main">
-              <span className="dash-strip-pill kis">[KIS 모의]</span>
-              <span className="dash-strip-status">
-                REST · {available ? phaseLabels[connection.status.phase] : '로컬 상태 미확인'}
-                {' · '}
-                {ordersFresh.ordersKnown ? `미체결 ${ordersFresh.pendingCount}건` : '미체결 미확인'}
-                {' · '}
-                <strong className={kisHasUnresolved ? 'dash-warn-strong' : undefined}>
-                  {available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}
-                </strong>
-                {(!currentBalance || !ordersFresh.ordersKnown || kisHasUnresolved) && (
-                  <span className="dash-strip-alert"> · 주문 대조 필요</span>
-                )}
-              </span>
+              <div className="dash-strip-primary-line">
+                <span className="dash-strip-pill kis">[KIS 모의]</span>
+                <span className="dash-strip-status">
+                  REST · {available ? phaseLabels[connection.status.phase] : '로컬 상태 미확인'}
+                  {!kis ? ' · 잔고 미확인' : !currentBalance ? ' · 이전 전체 성공값 · 최신 아님' : ''}
+                  {' · '}
+                  {ordersFresh.ordersKnown ? `미체결 ${ordersFresh.pendingCount}건` : '미체결 미확인'}
+                  {' · '}
+                  <strong className={kisHasUnresolved ? 'dash-warn-strong' : undefined}>
+                    {available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}
+                  </strong>
+                  {(!currentBalance || !ordersFresh.ordersKnown || kisHasUnresolved) && (
+                    <span className="dash-strip-alert"> · 주문 대조 필요</span>
+                  )}
+                </span>
+              </div>
+              <div className="dash-strip-stamps">
+                <span>잔고 최종 전체 성공 {confirmedAt(connection.status.lastSuccessAt)}</span>
+                <span>주문 최종 전체 성공 {confirmedAt(paperRisk?.orders?.observedAt)}</span>
+              </div>
             </div>
             <div className="dash-env-strip-actions">
               <Link className="text-link" to="/paper">KIS 주문 대조</Link>
               <Link className="text-link" to="/strategies?environment=kis-paper">KIS 전략 평가 확인</Link>
+              <Link className="text-link" to="/settings">
+                {!currentBalance ? (available ? 'KIS 연결 원인 확인' : '연결·설정 확인') : 'KIS 연결 설정'}
+              </Link>
               <button
                 type="button"
                 className="button primary dash-env-switch"
@@ -757,9 +766,8 @@ export function Dashboard() {
             </div>
           </section>
         )}
-        </div>
 
-        {/* 우 35%: 오늘 할 일 (중요 알림 + 거래 상태 + 장전 계획 1줄 + 빠른 진입 2버튼) */}
+        {/* 우 35% 상단: 오늘 할 일 (중요 알림 + 거래 상태 + 중복 제거 최대 3건) */}
         <aside className="dash-rail" aria-label="오늘 할 일">
           <header className="dash-rail-head">
             <h2>오늘 할 일</h2>
@@ -829,9 +837,9 @@ export function Dashboard() {
                 </li>
               ))}
             </ol>
-            {todayTodo.overflowAlertCount > 0 && (
+            {overflowSummaryText && (
               <div className="dash-todo-more">
-                <span>외 {todayTodo.overflowAlertCount}종 경보 더 있음</span>
+                <span>{overflowSummaryText}</span>
                 <Link className="text-link" to="/alerts">전체 알림 보기</Link>
               </div>
             )}
@@ -839,8 +847,11 @@ export function Dashboard() {
               <strong className="dash-inline-warn">알림 최신 상태 미확인</strong>
             )}
           </section>
+        </aside>
 
-          <div className={`dash-morning-line tone-${morningPlan.tone}`} aria-label="장전 운용 계획 요약">
+        {/* 우 35% 하단: 장전 운용 계획 1줄 요약 + 빠른 진입 2버튼 */}
+        <div className="dash-rail-bottom">
+          <section className={`dash-morning-line tone-${morningPlan.tone}`} aria-label="장전 운용 계획 요약">
             <div className="dash-morning-meta">
               <span className="dash-morning-tag">장전 계획</span>
               <span className={`dash-morning-badge tone-${morningPlan.tone}`}>{morningPlan.badgeLabel}</span>
@@ -850,7 +861,7 @@ export function Dashboard() {
               {morningPlan.linkLabel}
               <ArrowRight size={13} aria-hidden="true" />
             </Link>
-          </div>
+          </section>
 
           <div className="dash-quick-cta" role="group" aria-label="빠른 진입">
             {isKisPrimary ? (
@@ -877,7 +888,7 @@ export function Dashboard() {
               </>
             )}
           </div>
-        </aside>
+        </div>
       </div>
 
       {/* 2단 보조 영역: 읽기 전용 관심종목 요약 + 4탭 WAI-ARIA 도움말 소형 토글 */}
