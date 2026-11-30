@@ -479,3 +479,48 @@ test('inline tooltips, contextual quote error cause/solution, help shortcuts, an
   await expect(alertBox).toContainText('호출량 제한');
   await expect(alertBox).toContainText('해결');
 });
+
+test('live trade terminal KPI strip, keyboard shortcuts (R/1/2/3/?), input focus guard, and responsive fit work', async ({ page }) => {
+  await local(page);
+  let calls = 0;
+  await page.route('**/api/kis/market', route => {
+    calls++;
+    return route.fulfill({ json: market() });
+  });
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  expect(calls).toBe(1);
+
+  const kpiStrip = page.getByRole('region', { name: '실제 시세 핵심 지표 요약' });
+  await expect(kpiStrip).toBeVisible();
+  await expect(kpiStrip).toContainText('190,300원');
+  const tabular = await page.getByLabel('실제 현재가').evaluate(el => getComputedStyle(el).fontVariantNumeric);
+  expect(tabular).toContain('tabular-nums');
+
+  // 종목코드 입력창 포커스 중에는 R/1/? 단축키 차단
+  await page.locator('.trade-stock-picker summary').click();
+  const codeInput = page.getByLabel('실제 시세 종목코드');
+  await codeInput.focus();
+  await page.keyboard.press('r');
+  await page.keyboard.press('?');
+  expect(calls).toBe(1);
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+
+  // 비입력 영역에서 R 재조회, 1/3 일봉 범위, ? 도움말 토글 동작
+  await page.locator('main h1').click();
+  await page.keyboard.press('1');
+  await expect(page.getByRole('button', { name: '20일봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('3');
+  await expect(page.getByRole('button', { name: '100일봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('r');
+  await expect.poll(() => calls).toBe(2);
+  await page.keyboard.press('?');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `live-ui-${width}`).toBe(true);
+  }
+});

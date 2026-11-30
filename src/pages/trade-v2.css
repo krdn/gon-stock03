@@ -365,8 +365,167 @@
   font-size: 11px;
 }
 
-/* 실제 시세 패널 */
-.trade-quote-panel { max-width: 1040px; min-width: 0; }
+/* 실제 시세 패널 — 금융 터미널형 2단 워크벤치 */
+.trade-quote-panel { max-width: 1360px; min-width: 0; }
+.trade-page .quote > strong,
+.trade-page .order-total strong,
+.trade-page .check-row strong,
+.trade-page .trade-facts strong,
+.trade-page .trade-kpi-value,
+.trade-page .trade-kpi-sub {
+  font-variant-numeric: tabular-nums;
+}
+.trade-page :is(button, a, input, select):focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+.trade-quote-inline-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 1초 인지 핵심 KPI 요약 스트립 */
+.trade-kpi-strip {
+  display: grid;
+  grid-template-columns: minmax(250px, 1.45fr) repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+  min-width: 0;
+}
+.trade-kpi-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 13px 15px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fbfa;
+  min-width: 0;
+}
+.trade-kpi-card.trade-kpi-primary {
+  background: #fff;
+  border-color: #cde0da;
+  border-left: 3px solid var(--teal);
+}
+.trade-kpi-card .quote {
+  margin: 2px 0 0;
+  gap: 8px 12px;
+}
+.trade-kpi-card .quote > strong {
+  font-size: 28px;
+  line-height: 1.2;
+}
+.trade-kpi-card .trade-quote-time {
+  margin: 2px 0 0;
+  font-size: 11px;
+}
+.trade-kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.trade-kpi-value {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: #182c36;
+  overflow-wrap: anywhere;
+}
+.trade-kpi-value.up { color: var(--red); }
+.trade-kpi-value.down { color: var(--blue); }
+.trade-kpi-sub {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.trade-kpi-placeholder {
+  margin: 6px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+/* 실제 시세 데스크톱 2단 터미널 레이아웃 */
+.trade-live-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(300px, 0.9fr);
+  align-items: start;
+  gap: 18px;
+  margin-top: 14px;
+  min-width: 0;
+}
+.trade-live-main,
+.trade-live-rail {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.trade-live-main .trade-quote-metrics {
+  margin: 0;
+}
+.trade-live-main .chart-toolbar {
+  margin-top: 2px;
+}
+.trade-live-rail .trade-tick-guide {
+  margin-top: 0;
+}
+.trade-live-rail .trade-tick-pills {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+.trade-live-rail .trade-tick-pill {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+}
+.trade-live-rail .trade-hub {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.trade-live-rail .trade-hub-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* 하단 단축키 힌트 바 */
+.trade-shortcut-hint-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+.trade-shortcut-hint-bar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.trade-shortcut-hint-bar kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid #cdd9dd;
+  border-bottom-width: 2px;
+  background: #f8fafb;
+  color: #203642;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+}
 .trade-stock-picker { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 16px; min-width: 0; }
 .trade-stock-picker .field { margin: 0; min-width: 0; }
 .trade-stock-picker > .field { flex: 1 1 190px; }
@@ -751,7 +910,12 @@
 
 /* DEMO 연습 레이아웃 */
 .demo-trade-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 18px; min-width: 0; }
-.demo-ticket { min-width: 0; }
+.demo-ticket { min-width: 0; border-top: 3px solid var(--red); transition: border-color .15s; }
+.demo-ticket[data-side="buy"] { border-top-color: var(--red); }
+.demo-ticket[data-side="sell"] { border-top-color: var(--blue); }
+.demo-ticket .side-tabs button { font-weight: 600; border: 1px solid transparent; transition: background .15s, border-color .15s, color .15s; }
+.demo-ticket .side-tabs .active.buy { background: #fdecec; border-color: #df9ea3; color: #9c2932; }
+.demo-ticket .side-tabs .active.sell { background: #e9f1fc; border-color: #9dbce5; color: #1d4e96; }
 .demo-ticket .stock-heading { align-items: end; }
 .demo-ticket .stock-heading .field { margin: 0; }
 .demo-ticket .stock-heading .badge { margin-bottom: 12px; }
@@ -1158,9 +1322,19 @@
 .demo-ticket-result .text-link, .demo-paper-link { display: inline-flex; align-items: center; gap: 4px; padding: 8px 0; }
 .demo-paper-link { margin-top: 8px; }
 
+@media (max-width: 1160px) {
+  .trade-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trade-kpi-card.trade-kpi-primary { grid-column: 1 / -1; }
+  .trade-live-grid { grid-template-columns: minmax(0, 1fr); }
+  .trade-live-rail .trade-tick-pills { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .trade-live-rail .trade-tick-pill { flex-direction: column; align-items: flex-start; }
+  .trade-live-rail .trade-hub-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
 @media (max-width: 1000px) {
   .demo-trade-layout { grid-template-columns: minmax(0, 1fr); }
-  .trade-hub-grid { grid-template-columns: minmax(0, 1fr); }
+  .trade-hub-grid,
+  .trade-live-rail .trade-hub-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 900px) {
@@ -1188,7 +1362,10 @@
   .trade-stock-picker { gap: 6px 12px; align-items: stretch; }
   .trade-stock-picker > .field { flex-basis: 155px; }
   .trade-quote-panel .chart-toolbar { align-items: flex-start; flex-direction: column; }
-  .trade-tick-pills { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trade-tick-pills,
+  .trade-live-rail .trade-tick-pills { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trade-quote-inline-actions { margin-left: 0; width: 100%; }
+  .trade-kpi-strip { grid-template-columns: minmax(0, 1fr); }
   .demo-chart-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .demo-position-grid { grid-template-columns: minmax(0, 1fr); }
   .demo-holding-pnl { margin-left: 0; text-align: left; }

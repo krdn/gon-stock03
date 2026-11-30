@@ -491,3 +491,38 @@ test('DEMO contextual validation guide shows cause and solution and inline toolt
   await expect(feeTip).toHaveCount(0);
   await expect(guide).toBeVisible();
 });
+
+test('DEMO keyboard shortcuts switch side/range/help, block while typing in inputs, and keep tabular-nums & side visual cues', async ({ page }) => {
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/trade?mode=demo&code=005930');
+
+  const ticket = page.locator('.demo-ticket');
+  await expect(ticket).toHaveAttribute('data-side', 'buy');
+  const tabular = await page.locator('.demo-ticket .order-total strong').evaluate(el => getComputedStyle(el).fontVariantNumeric);
+  expect(tabular).toContain('tabular-nums');
+
+  // 입력창 포커스 중에는 단축키(s, 1, ?)가 오동작하지 않아야 함
+  const qtyInput = page.getByLabel('주문 수량 (주)');
+  await qtyInput.focus();
+  await page.keyboard.press('s');
+  await page.keyboard.press('?');
+  await expect(ticket).toHaveAttribute('data-side', 'buy');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+
+  // 입력창 밖에서는 단축키가 즉시 동작
+  await page.locator('main h1').click();
+  await page.keyboard.press('s');
+  await expect(ticket).toHaveAttribute('data-side', 'sell');
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('b');
+  await expect(ticket).toHaveAttribute('data-side', 'buy');
+  await page.keyboard.press('1');
+  await expect(page.getByRole('button', { name: '30봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('3');
+  await expect(page.getByRole('button', { name: '120봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('?');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+});

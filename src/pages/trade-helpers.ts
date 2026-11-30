@@ -535,3 +535,31 @@ export function explainLiveQuoteError(errorMessage: string): ContextualErrorGuid
   };
 }
 
+/**
+ * 키보드 이벤트 대상이 입력·선택·편집 요소 또는 열린 모달 대화상자 내부인지 판별한다.
+ * 입력 중 단축키 오동작을 원천 차단하기 위해 사용한다.
+ */
+export function isEditableShortcutTarget(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  const contentEditable = el.getAttribute?.('contenteditable');
+  if (contentEditable === '' || contentEditable === 'true' || contentEditable === 'plaintext-only') return true;
+  const role = el.getAttribute?.('role');
+  if (role === 'textbox' || role === 'combobox' || role === 'spinbutton') return true;
+  if (typeof el.closest === 'function') {
+    if (el.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], dialog[open]')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+

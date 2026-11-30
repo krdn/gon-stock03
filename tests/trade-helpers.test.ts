@@ -15,6 +15,7 @@ import {
   formatSignedPct,
   formatSignedWon,
   getValidServerNow,
+  isEditableShortcutTarget,
   readCompactHelpPreference,
   writeCompactHelpPreference,
 } from '../src/pages/trade-helpers.ts';
@@ -180,4 +181,17 @@ test('readCompactHelpPreference and writeCompactHelpPreference persist safely an
   };
   assert.equal(readCompactHelpPreference(throwingStorage), false);
   assert.equal(writeCompactHelpPreference(true, throwingStorage), false);
+});
+
+test('isEditableShortcutTarget blocks inputs, selects, textareas, contenteditable, and open dialogs', () => {
+  assert.equal(isEditableShortcutTarget(null), false);
+  assert.equal(isEditableShortcutTarget({ tagName: 'BUTTON' }), false);
+  assert.equal(isEditableShortcutTarget({ tagName: 'DIV' }), false);
+  assert.equal(isEditableShortcutTarget({ tagName: 'INPUT' }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: 'TEXTAREA' }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: 'SELECT' }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: 'DIV', getAttribute: (n: string) => (n === 'contenteditable' ? 'true' : null) }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: 'SPAN', getAttribute: (n: string) => (n === 'role' ? 'textbox' : null) }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: 'BUTTON', closest: (sel: string) => (sel.includes('dialog[open]') ? {} : null) }), true);
 });
