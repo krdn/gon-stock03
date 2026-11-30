@@ -8,6 +8,12 @@ import {
   type PaperRiskSnapshot,
   type State,
 } from '../../shared/model.ts';
+import {
+  reportApprovalBlocked,
+  type MorningApprovalState,
+  type MorningCloseWarning,
+  type MorningReport,
+} from '../../shared/morning.ts';
 import { portfolioValue } from '../../shared/portfolio.ts';
 import type { RealtimeStatus } from '../../shared/realtime.ts';
 import { BALANCE_STALE_MS } from '../../shared/status.ts';
@@ -1736,4 +1742,531 @@ export function buildDashboardDiagnosticMarkdown(payload: DashboardDiagnosticPay
     radarLine,
     '- 보안 경계: 비밀값·토큰·계좌번호·주문번호(brokerId·requestId)·자유 오류 텍스트 0바이트 포함',
   ].join('\n');
+}
+
+/** 대시보드 주 환경 식별자 (`kis` 기본, 사용자 클릭 시 `demo` 전환). */
+export type DashboardPrimaryEnv = 'kis' | 'demo';
+
+/** 계좌 금액 3상태 분류 (`confirmed`: 확정 수치·실제 0원 포함, `unconfirmed`: 미확인, `unpriced`: 평가 불가). */
+export type AccountMoneyKind = 'confirmed' | 'unconfirmed' | 'unpriced';
+
+/** 계좌 금액 3상태 표시 모델. */
+export interface AccountMoneyDisplay {
+  kind: AccountMoneyKind;
+  text: string;
+  tone: '' | 'up' | 'down';
+}
+
+/**
+ * 계좌 금액을 `'0원'`(확인된 실제 0원) / `'미확인'`(미조회·오프라인) / `'평가 불가'`(현재가 누락)
+ * 3상태로 엄격히 분리해 표시 모델로 변환한다.
+ *
+ * 전제: `hasSnapshot === true`이고 `value == null`(또는 비유한수)인 경우(현재가 누락 등 평가 불가 전용)만
+ * `'평가 불가'`로 매핑하며, 미조회·오프라인 필드는 반드시 `hasSnapshot: false`로 전달해야 한다.
+ * 한국 주식 표준 색상(상승 빨강 `+`, 하락 파랑 `−`, 보합 중립)을 일관 적용한다.
+ */
+export function formatAccountMoneyState(
+  hasSnapshot: boolean,
+  value: number | null | undefined,
+  options: { unconfirmedLabel?: string; signed?: boolean } = {},
+): AccountMoneyDisplay {
+  const unconfirmedLabel = options.unconfirmedLabel ?? '미확인';
+  if (!hasSnapshot) {
+    return { kind: 'unconfirmed', text: unconfirmedLabel, tone: '' };
+  }
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return { kind: 'unpriced', text: '평가 불가', tone: '' };
+  }
+  if (options.signed) {
+    const rounded = Math.round(value);
+    if (rounded > 0) return { kind: 'confirmed', text: `+${won(rounded)}원`, tone: 'up' };
+    if (rounded < 0) return { kind: 'confirmed', text: `−${won(Math.abs(rounded))}원`, tone: 'down' };
+    return { kind: 'confirmed', text: '0원', tone: '' };
+  }
+  return { kind: 'confirmed', text: `${won(value)}원`, tone: '' };
+}
+
+/** 보유 상위 요약 행 모델. */
+export interface TopHoldingRow {
+  code: string;
+  name: string;
+  qty: number;
+  value: number | null;
+  profit: number | null;
+  returnRateText: string;
+  returnTone: '' | 'up' | 'down';
+  weight: number | null;
+}
+
+/**
+ * 포트폴리오 보유종목에서 평가액이 큰 순으로 상위 `limit`건을 원본 무변이로 추출한다.
+ * 현재가가 누락된 종목은 가짜 0원으로 대체하지 않고 평가 불가 상태로 뒤쪽에 배치한다.
+ */
+export function selectTopHoldings(
+  portfolio: PortfolioValuation | null,
+  limit = 3,
+): { rows: TopHoldingRow[]; totalCount: number } {
+  if (!portfolio || portfolio.positions.length === 0) {
+    return { rows: [], totalCount: 0 };
+  }
+  const sorted = [...portfolio.positions].sort((a, b) => {
+    if (a.value === null && b.value === null) return b.qty - a.qty;
+    if (a.value === null) return 1;
+    if (b.value === null) return -1;
+    return b.value - a.value;
+  });
+  const rows = sorted.slice(0, Math.max(0, limit)).map(pos => {
+    const cost = pos.average * pos.qty;
+    let returnRateText = '평가 불가';
+    let returnTone: '' | 'up' | 'down' = '';
+    if (pos.profit !== null && Number.isFinite(cost) && cost > 0) {
+      const rawPct = (pos.profit / cost) * 100;
+      if (Number.isFinite(rawPct)) {
+        const normalized = Math.abs(rawPct) < 0.005 ? 0 : rawPct;
+        if (normalized > 0) {
+          returnRateText = `+${normalized.toFixed(2)}%`;
+          returnTone = 'up';
+        } else if (normalized < 0) {
+          returnRateText = `−${Math.abs(normalized).toFixed(2)}%`;
+          returnTone = 'down';
+        } else {
+          returnRateText = '0.00%';
+        }
+      }
+    }
+    return {
+      code: pos.code,
+      name: pos.name,
+      qty: pos.qty,
+      value: pos.value,
+      profit: pos.profit,
+      returnRateText,
+      returnTone,
+      weight: pos.weight,
+    };
+  });
+  return { rows, totalCount: portfolio.positions.length };
+}
+
+/** `GET /api/morning` 읽기 전용 응답 요약 타입. */
+export interface MorningSummaryResponse {
+  run?: { armed: boolean; buyId: string | null; subscriptions: number; phase: string; session: string | null };
+  approval?: MorningApprovalState;
+  report: MorningReport | null;
+  closeWarning?: MorningCloseWarning | null;
+}
+
+/** 홈 화면 장전 운용 계획 1줄 요약 결과. */
+export interface MorningPlanOneLine {
+  status: 'offline' | 'loading' | 'error' | 'empty' | 'blocked' | 'close-warning' | 'pending-approval' | 'needs-resume' | 'ready';
+  badgeLabel: string;
+  summaryText: string;
+  tone: HudTone;
+  promoteToTodo: boolean;
+  todoSeverity: RadarSeverity;
+  todoTitle: string;
+  todoDetail: string;
+  to: '/portfolio?environment=kis-paper';
+  linkLabel: string;
+}
+
+/** 장전 승인 마감 임박 판정 기준(30분). */
+export const MORNING_CUTOFF_IMMINENT_MS = 30 * 60 * 1000;
+
+/**
+ * `GET /api/morning` 응답으로부터 홈 화면 장전 운용 계획 1줄 요약과
+ * `오늘 할 일` 상위 승격 여부(차단 사유·장후 마감 필요·마감 임박)를 계산한다.
+ */
+export function summarizeMorningPlan(input: {
+  available: boolean;
+  loaded: boolean;
+  loadError: boolean;
+  view: MorningSummaryResponse;
+  validServerNow: number | null;
+}): MorningPlanOneLine {
+  const to = '/portfolio?environment=kis-paper' as const;
+  const linkLabel = '계획 검토';
+
+  if (!input.available) {
+    return {
+      status: 'offline',
+      badgeLabel: '미확인',
+      summaryText: '로컬 서버 확인 전 장전 운용 계획을 읽을 수 없습니다.',
+      tone: 'neutral',
+      promoteToTodo: false,
+      todoSeverity: 'info',
+      todoTitle: '',
+      todoDetail: '',
+      to,
+      linkLabel,
+    };
+  }
+  if (input.loadError) {
+    return {
+      status: 'error',
+      badgeLabel: '미확인',
+      summaryText: '장전 운용 계획 상태를 확인하지 못했습니다.',
+      tone: 'warn',
+      promoteToTodo: false,
+      todoSeverity: 'info',
+      todoTitle: '',
+      todoDetail: '',
+      to,
+      linkLabel,
+    };
+  }
+  if (!input.loaded) {
+    return {
+      status: 'loading',
+      badgeLabel: '확인 중',
+      summaryText: '오늘의 장전 운용 계획을 확인하고 있습니다.',
+      tone: 'neutral',
+      promoteToTodo: false,
+      todoSeverity: 'info',
+      todoTitle: '',
+      todoDetail: '',
+      to,
+      linkLabel,
+    };
+  }
+
+  const report = input.view.report;
+  if (!report) {
+    return {
+      status: 'empty',
+      badgeLabel: '계획 없음',
+      summaryText: '저장된 오늘의 장전 운용 계획이 없습니다.',
+      tone: 'neutral',
+      promoteToTodo: false,
+      todoSeverity: 'info',
+      todoTitle: '',
+      todoDetail: '',
+      to,
+      linkLabel,
+    };
+  }
+
+  const closeWarning = input.view.closeWarning ?? null;
+  if (closeWarning?.missing) {
+    const detail = closeWarning.reasons[0]
+      ?? (closeWarning.canClose ? '장후 마감이 필요합니다.' : '수동 마감 불가 사유를 확인하세요.');
+    return {
+      status: 'close-warning',
+      badgeLabel: closeWarning.canClose ? '마감 필요' : '마감 차단',
+      summaryText: detail,
+      tone: 'warn',
+      promoteToTodo: true,
+      todoSeverity: 'warn',
+      todoTitle: closeWarning.canClose ? '장후 마감 확인 필요' : '장후 마감 차단 사유 확인',
+      todoDetail: detail,
+      to,
+      linkLabel,
+    };
+  }
+
+  const reportBlock = reportApprovalBlocked(report);
+  const approvalBlocked = input.view.approval ? !input.view.approval.allowed : reportBlock.blocked;
+  const approvalBlockReasons = input.view.approval ? input.view.approval.reasons : reportBlock.reasons;
+  const needsResume = Boolean(report.approvedAt && input.view.run && input.view.run.buyId !== report.id);
+
+  if (approvalBlocked && approvalBlockReasons.length > 0 && (!report.approvedAt || needsResume)) {
+    const reason = approvalBlockReasons[0];
+    return {
+      status: 'blocked',
+      badgeLabel: needsResume ? '재개 차단' : '승인 차단',
+      summaryText: reason,
+      tone: 'danger',
+      promoteToTodo: true,
+      todoSeverity: 'warn',
+      todoTitle: needsResume ? '장전 계획 감시 재개 차단' : '장전 운용 계획 승인 차단',
+      todoDetail: reason,
+      to,
+      linkLabel,
+    };
+  }
+
+  if (!report.approvedAt) {
+    const cutoffMs = parseIsoMs(report.cutoff);
+    const remainingMs = cutoffMs !== null && input.validServerNow !== null ? cutoffMs - input.validServerNow : null;
+    const cutoffImminent = remainingMs !== null && remainingMs > 0 && remainingMs <= MORNING_CUTOFF_IMMINENT_MS;
+    const candidateCount = report.candidates.length;
+    const summaryText = cutoffImminent
+      ? `승인 마감 임박 (${formatDurationKorean(remainingMs)} 남음) · 후보 ${candidateCount}종목 검토`
+      : `승인 대기 · 후보 ${candidateCount}종목 (포트폴리오에서 검토·승인)`;
+    return {
+      status: 'pending-approval',
+      badgeLabel: cutoffImminent ? '마감 임박 · 승인 대기' : '승인 대기',
+      summaryText,
+      tone: cutoffImminent ? 'warn' : 'neutral',
+      promoteToTodo: cutoffImminent,
+      todoSeverity: cutoffImminent ? 'warn' : 'info',
+      todoTitle: '장전 운용 계획 승인 마감 임박',
+      todoDetail: summaryText,
+      to,
+      linkLabel,
+    };
+  }
+
+  if (needsResume) {
+    const detail = '승인된 오늘 계획의 실시간 감시가 정지되어 있습니다.';
+    return {
+      status: 'needs-resume',
+      badgeLabel: '감시 재개 필요',
+      summaryText: detail,
+      tone: 'warn',
+      promoteToTodo: true,
+      todoSeverity: 'warn',
+      todoTitle: '승인된 장전 계획 감시 재개 필요',
+      todoDetail: detail,
+      to,
+      linkLabel,
+    };
+  }
+
+  return {
+    status: 'ready',
+    badgeLabel: '준비 완료',
+    summaryText: `${report.day} 운용 계획 승인 완료 · 후보 ${report.candidates.length}종목`,
+    tone: 'ok',
+    promoteToTodo: false,
+    todoSeverity: 'ok',
+    todoTitle: '',
+    todoDetail: '',
+    to,
+    linkLabel,
+  };
+}
+
+/** 중복 제거된 `오늘 할 일` 단일 스트림 항목. */
+export interface TodayTodoItem {
+  id: string;
+  kind: 'alert' | 'radar' | 'morning' | 'ok';
+  severity: RadarSeverity;
+  severityLabel: string;
+  envLabel: string;
+  title: string;
+  detail: string;
+  to: string;
+  linkLabel: string;
+  alertCount?: number;
+  alertTime?: string;
+}
+
+/** `오늘 할 일` 통합 스트림 집계 결과. */
+export interface TodayTodoResult {
+  items: TodayTodoItem[];
+  visibleAlertCount: number;
+  /** 3건 절단으로 화면에 표시되지 못한 중요 알림(`kind === 'alert'`) 건수. */
+  overflowAlertCount: number;
+  /** 3건 절단으로 화면에 표시되지 못한 알림 외 긴급 레이더(`kind !== 'alert' && severity === 'urgent'`) 건수. */
+  overflowRadarUrgentCount: number;
+  /** 3건 절단된 항목 중 긴급(`severity === 'urgent'`) 항목의 총 건수(`overflowTotalCount`의 부분집합). */
+  overflowUrgentCount: number;
+  /** 3건 절단으로 화면에 표시되지 못한 전체 항목 건수. */
+  overflowTotalCount: number;
+  urgentCount: number;
+  warnCount: number;
+}
+
+/**
+ * 중요 알림 + 액션 레이더 + 장전 운용 계획 승격 항목을 원인 기준으로 중복 제거해
+ * 상위 최대 `maxItems`(기본 3건)의 단일 `오늘 할 일` 스트림으로 통합한다.
+ */
+export function buildTodayTodoItems(input: {
+  available: boolean;
+  radarItems: readonly ActionRadarItem[];
+  dedupedAlerts: readonly DedupedImportantAlert[];
+  morningPlan?: MorningPlanOneLine | null;
+  maxItems?: number;
+}): TodayTodoResult {
+  const maxItems = input.maxItems ?? 3;
+  const candidates: Array<TodayTodoItem & { rank: number; order: number }> = [];
+  let seq = 0;
+
+  const isHaltAlert = (a: DedupedImportantAlert) =>
+    a.event.target === 'risk' && a.event.title.includes('긴급정지');
+  const hasRiskHaltedRadar = input.radarItems.some(i => i.id === 'risk-halted');
+  const hasHaltAlert = input.dedupedAlerts.some(isHaltAlert);
+  const hasKisSettingsAlert = input.dedupedAlerts.some(
+    a => a.event.environment === 'kis-paper' && a.event.target === 'settings',
+  );
+
+  // 1) 긴급(urgent) 레이더 항목 (공통·KIS 실전 안전 불변식 우선; DEMO 연습 일일 손실은 실제 경보 뒤 배치)
+  for (const item of input.radarItems) {
+    if (item.severity !== 'urgent' && item.id !== 'offline-local') continue;
+    if (item.id === 'risk-halted' && hasHaltAlert) continue;
+    if (item.id === 'demo-daily-loss') continue;
+    candidates.push({
+      id: `radar:${item.id}`,
+      kind: 'radar',
+      severity: item.severity,
+      severityLabel: item.severityLabel,
+      envLabel: item.envLabel,
+      title: item.title,
+      detail: item.detail,
+      to: item.to,
+      linkLabel: item.linkLabel,
+      rank: 0,
+      order: seq++,
+    });
+  }
+
+  // 2) 오류(error) 중요 알림 + 긴급정지 발동 중 매칭된 경고 알림(rank 0 승격으로 3건 절단 소실 차단)
+  for (const alert of input.dedupedAlerts) {
+    const elevatedHalt = hasRiskHaltedRadar && isHaltAlert(alert);
+    if (alert.event.level !== 'error' && !elevatedHalt) continue;
+    candidates.push({
+      id: `alert:${alert.key}`,
+      kind: 'alert',
+      severity: 'urgent',
+      severityLabel: alert.levelLabel,
+      envLabel: alert.envLabel,
+      title: alert.event.title,
+      detail: alert.event.detail,
+      to: alert.targetPath,
+      linkLabel: `${alert.event.title} · 원인 화면`,
+      alertCount: alert.count,
+      alertTime: alert.event.time,
+      rank: elevatedHalt ? 0 : 1,
+      order: seq++,
+    });
+  }
+
+  // 3) 장전 운용 계획 승격 항목 (마감 임박·승인 차단·장후 마감 필요)
+  if (input.morningPlan?.promoteToTodo) {
+    candidates.push({
+      id: `morning:${input.morningPlan.status}`,
+      kind: 'morning',
+      severity: input.morningPlan.todoSeverity,
+      severityLabel: input.morningPlan.todoSeverity === 'urgent' ? '긴급' : '주의',
+      envLabel: '장전 계획',
+      title: input.morningPlan.todoTitle,
+      detail: input.morningPlan.todoDetail,
+      to: input.morningPlan.to,
+      linkLabel: input.morningPlan.linkLabel,
+      rank: 2,
+      order: seq++,
+    });
+  }
+
+  // 4) 경고(warning) 중요 알림 (이미 긴급정지 rank 0으로 승격된 알림 제외, 반복 ×N 압축·원인 화면 링크 보존)
+  for (const alert of input.dedupedAlerts) {
+    if (alert.event.level === 'error') continue;
+    if (hasRiskHaltedRadar && isHaltAlert(alert)) continue;
+    candidates.push({
+      id: `alert:${alert.key}`,
+      kind: 'alert',
+      severity: 'warn',
+      severityLabel: alert.levelLabel,
+      envLabel: alert.envLabel,
+      title: alert.event.title,
+      detail: alert.event.detail,
+      to: alert.targetPath,
+      linkLabel: `${alert.event.title} · 원인 화면`,
+      alertCount: alert.count,
+      alertTime: alert.event.time,
+      rank: 3,
+      order: seq++,
+    });
+  }
+
+  // 5) DEMO 연습 일일 손실 및 주의(warn)·안내(info) 레이더 항목 (중복 경보 메타 요약 `important-alerts` 제거)
+  for (const item of input.radarItems) {
+    if (item.id === 'offline-local') continue;
+    if (item.severity === 'ok') continue;
+    if (item.severity === 'urgent' && item.id !== 'demo-daily-loss') continue;
+    if (item.id === 'important-alerts') continue;
+    if (item.id === 'kis-balance-check' && hasKisSettingsAlert) continue;
+    candidates.push({
+      id: `radar:${item.id}`,
+      kind: 'radar',
+      severity: item.severity,
+      severityLabel: item.severityLabel,
+      envLabel: item.envLabel,
+      title: item.title,
+      detail: item.detail,
+      to: item.to,
+      linkLabel: item.linkLabel,
+      rank: item.severity === 'info' ? 5 : 4,
+      order: seq++,
+    });
+  }
+
+  candidates.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.order - b.order));
+  const selected = candidates.slice(0, Math.max(1, maxItems));
+  const truncated = candidates.slice(selected.length);
+
+  // 온라인 정상이고 처리할 긴급·주의·안내 항목이 없을 때만 단일 정상 안내
+  if (selected.length === 0 && input.available) {
+    selected.push({
+      id: 'ok:all-clear',
+      kind: 'ok',
+      severity: 'ok',
+      severityLabel: '정상',
+      envLabel: '공통',
+      title: '긴급 차단·중요 경보 없음',
+      detail: '긴급정지 꺼짐 · KIS 잔고·주문 60초 대조 정상 · 미확정 주문 0건입니다.',
+      to: '/trade',
+      linkLabel: '트레이딩 열기',
+      rank: 6,
+      order: 0,
+    });
+  }
+
+  const items: TodayTodoItem[] = selected.map(({ rank: _rank, order: _order, ...rest }) => rest);
+  const visibleAlertCount = items.filter(i => i.kind === 'alert').length;
+  const overflowAlertCount = truncated.filter(i => i.kind === 'alert').length;
+  const overflowRadarUrgentCount = truncated.filter(i => i.kind !== 'alert' && i.severity === 'urgent').length;
+  const overflowUrgentCount = truncated.filter(i => i.severity === 'urgent').length;
+  const overflowTotalCount = truncated.length;
+  const urgentCount = candidates.filter(i => i.severity === 'urgent').length;
+  const warnCount = candidates.filter(i => i.severity === 'warn').length;
+
+  return {
+    items,
+    visibleAlertCount,
+    overflowAlertCount,
+    overflowRadarUrgentCount,
+    overflowUrgentCount,
+    overflowTotalCount,
+    urgentCount,
+    warnCount,
+  };
+}
+
+/**
+ * `buildTodayTodoItems` 절단 항목 요약을 이중계산·누락 없이 단일 문구로 생성한다.
+ * - 경보(`overflowAlertCount`), 비-알림 긴급 레이더(`overflowRadarUrgentCount`),
+ *   잔여 주의/안내 항목(`overflowOtherCount`)을 비중복 분리 표기한다.
+ */
+export function formatTodayTodoOverflowSummary(
+  todo: Pick<
+    TodayTodoResult,
+    'overflowAlertCount' | 'overflowRadarUrgentCount' | 'overflowUrgentCount' | 'overflowTotalCount'
+  >,
+): string {
+  const overflowOtherCount = Math.max(
+    0,
+    todo.overflowTotalCount - todo.overflowAlertCount - todo.overflowRadarUrgentCount,
+  );
+  const parts: string[] = [];
+
+  if (todo.overflowAlertCount > 0) {
+    if (todo.overflowRadarUrgentCount === 0 && todo.overflowUrgentCount > 0) {
+      parts.push(`${todo.overflowAlertCount}종 경보(긴급 ${todo.overflowUrgentCount}건 포함)`);
+    } else {
+      parts.push(`${todo.overflowAlertCount}종 경보`);
+    }
+  }
+
+  if (todo.overflowRadarUrgentCount > 0) {
+    parts.push(`긴급 조치 ${todo.overflowRadarUrgentCount}건`);
+  }
+
+  if (overflowOtherCount > 0) {
+    parts.push(`기타 주의 ${overflowOtherCount}건`);
+  }
+
+  if (parts.length === 0) return '';
+  return `외 ${parts.join(' · ')} 더 있음`;
 }

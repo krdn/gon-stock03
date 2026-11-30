@@ -101,7 +101,8 @@ test('KIS partial data keeps last complete money visibly separate from DEMO acro
   await expect(page.getByText('123,456원', { exact: true })).toBeVisible();
   await expect(page.getByText('당일 주문 없음', { exact: true })).toHaveCount(0);
   await page.getByRole('navigation').getByRole('link', { name: '대시보드', exact: true }).click();
-  await expect(page.locator('.stats-grid').first()).not.toContainText('123,456');
+  await expect(page.getByRole('region', { name: 'DEMO 계좌 요약' })).not.toContainText('123,456');
+  await expect(page.getByRole('region', { name: 'KIS 계좌 요약' })).toContainText('123,456원');
 });
 
 test('KIS success becomes stale with time even while local polling succeeds', async ({ page }) => {
