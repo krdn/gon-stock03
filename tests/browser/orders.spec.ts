@@ -726,3 +726,55 @@ test('KIS ledger distinguishes missing vs inactive minimumRun and history expose
   await expect(page.getByRole('list', { name: '지난 주문 목록' }).getByRole('listitem')).toHaveCount(2);
   await expect(subToolbar.getByRole('group', { name: '주문 출처 필터' }).getByRole('button', { name: '전체' })).toHaveAttribute('aria-pressed', 'true');
 });
+
+test('P2 DEMO order ledger displays MARKET badge, revisedAt timestamp, and sell tax details cleanly', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-mkt-sell',
+      requestId: 'req-mkt-sell',
+      code: '005930',
+      side: 'sell',
+      qty: 10,
+      price: 72_800,
+      filledPrice: 72_800,
+      status: 'filled',
+      createdAt: '2026-11-30T01:00:00.000Z',
+      filledAt: '2026-11-30T01:00:00.000Z',
+      source: 'manual',
+      fee: 110,
+      tax: 1_456,
+      orderType: 'MARKET',
+    },
+    {
+      id: 'demo-rev-buy',
+      requestId: 'req-rev-buy',
+      code: '000660',
+      side: 'buy',
+      qty: 2,
+      price: 181_000,
+      status: 'pending',
+      createdAt: '2026-11-30T01:01:00.000Z',
+      revisedAt: '2026-11-30T01:02:00.000Z',
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/orders?view=demo');
+
+  const mktRow = page.getByRole('row').filter({ hasText: '삼성전자' });
+  await expect(mktRow).toContainText('시장가');
+  await expect(mktRow).toContainText('거래세 1,456원');
+  await mktRow.locator('summary').click();
+  await expect(mktRow).toContainText('시장가 (즉시 체결)');
+  await expect(mktRow).toContainText('1,456원');
+
+  const revRow = page.getByRole('row').filter({ hasText: 'SK하이닉스' });
+  await expect(revRow).toContainText('정정됨');
+  await revRow.locator('summary').click();
+  await expect(revRow).toContainText('최근 정정 (KST)');
+
+  await expect(page.getByRole('region', { name: '주문·체결 분석 및 원장 진단 허브' })).toContainText('누적 거래세 1,456원');
+});
