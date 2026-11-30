@@ -1138,15 +1138,15 @@
 
 @media (max-width: 700px) {
   .dash-home {
-    gap: 10px;
+    gap: 8px;
   }
   .dash-hero-stack {
-    gap: 5px;
+    gap: 3px;
   }
-  /* R1·N3: 390×844 최소 폰트 >= 11px · 안전 링크 >= 24px · 보유 1행 y+h <= 785px(Ubuntu 폰트 여유 확보) */
+  /* M2·R1·N3: 390×844 폰트>=11px·안전링크>=24px 유지 + 수직 패딩/간격 압축으로 보유 1행 y+h <= 752px(Ubuntu CI < 785px) */
   .dash-rail {
-    padding: 4px 10px;
-    gap: 1px;
+    padding: 2px 10px;
+    gap: 0;
   }
   /* R1: 모바일 레일 제목·상태 줄·위험/전체 알림 링크 1행 통합 배치 */
   .dash-rail-bar {
@@ -1192,9 +1192,10 @@
     display: none;
   }
   .dash-todo-section {
-    gap: 1px;
+    gap: 0;
   }
-  .dash-todo-item {
+  .dash-todo-item,
+  .dash-todo-item:last-child {
     position: relative;
     display: flex;
     flex-wrap: wrap;
@@ -1244,12 +1245,13 @@
     min-height: 24px;
   }
   .dash-todo-more {
-    padding-top: 1px;
+    padding-top: 0;
+    border-top: 0;
     font-size: 11px;
   }
   .dash-hero-card {
-    padding: 5px 10px;
-    gap: 2px;
+    padding: 3px 10px;
+    gap: 1px;
   }
   /* R1: 히어로 헤더와 주문 대조·전략 링크 1행 컴팩트 배치 */
   .dash-hero-head {
@@ -1294,8 +1296,10 @@
   }
   .dash-hero-metrics {
     grid-template-columns: auto auto minmax(0, 1fr);
-    gap: 2px 6px;
-    padding: 2px 0;
+    gap: 0 6px;
+    padding: 1px 0;
+    border-top: 0;
+    border-bottom: 0;
   }
   .dash-hero-metrics dt {
     font-size: 11px;
@@ -1313,18 +1317,18 @@
     padding: 3px 8px;
     gap: 2px 8px;
   }
-  /* M1·P4: 잔고·주문 KST 최종 전체 성공 시각을 2행 스택으로 수평 잘림 0px 보장 */
+  /* M1·M2·P4: 잔고·주문 KST 최종 전체 성공 시각을 2행 스택으로 수평 잘림 0px 및 수직 여백 최소화 */
   .dash-hero-stamps {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 1px;
+    gap: 0;
     overflow-x: visible;
     font-size: 11px;
-    line-height: 1.25;
+    line-height: 1.15;
   }
   .dash-holdings {
-    gap: 1px;
+    gap: 0;
   }
   .dash-subhead h3 {
     font-size: 12px;
@@ -1338,8 +1342,9 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
   }
-  .dash-holding-row {
-    padding: 2px 0;
+  .dash-holding-row,
+  .dash-holding-row:last-child {
+    padding: 1px 0;
   }
   .dash-holding-name {
     display: flex;

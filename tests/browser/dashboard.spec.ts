@@ -587,14 +587,9 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
         const container = document.querySelector('section[aria-label="KIS 계좌 요약"] .dash-hero-stamps');
         if (!container) return null;
         const containerRect = container.getBoundingClientRect();
-        const spans = [...container.querySelectorAll(':scope > span')].map(span => {
-          const rect = span.getBoundingClientRect();
-          return {
-            text: (span.textContent ?? '').trim(),
-            right: rect.right,
-            width: rect.width,
-          };
-        });
+        const spans = [...container.querySelectorAll(':scope > span')].map(span => ({
+          right: span.getBoundingClientRect().right,
+        }));
         return {
           scrollWidth: container.scrollWidth,
           clientWidth: container.clientWidth,
