@@ -878,7 +878,7 @@ test('시세 기반 정렬(등락률·거래량)은 1·2페이지 호출 상한(
   expect(page2VolOrder).toEqual(['300005', '300006', '300003', '300004', '999999']);
 });
 
-test('/watchlist 390px 모바일은 가로 오버플로 0px와 /market 전용 관제·도움말 UI 미노출을 유지한다', async ({ page }) => {
+test('/watchlist 390px 모바일은 가로 오버플로 0px·첫 행 95% 뷰포트·관심종목 고유 관제 UI 존재 및 /market 전용 ID 0건을 유지한다', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const state = snapshot();
   state.watchlist = ['00088K', '005930'];
@@ -891,10 +891,24 @@ test('/watchlist 390px 모바일은 가로 오버플로 0px와 /market 전용 �
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   expect(await page.locator('.table-scroll').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
 
-  // /market 전용 위젯 0건 부정 단언
-  await expect(page.getByRole('button', { name: '사용방법 도움말', exact: true })).toHaveCount(0);
+  // /watchlist 고유 UI 존재 검증
+  await expect(page.getByRole('button', { name: '사용방법 도움말', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '빠른 추가', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /고급 필터 · 정렬/ })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: '관심종목 빠른 이동' })).toBeVisible();
+  await expect(page.locator('#watchlist-hud')).toBeVisible();
+  await expect(page.locator('#watchlist-radar')).toBeVisible();
+  await expect(page.locator('#watchlist-pulse')).toBeVisible();
+  await expect(page.locator('#watchlist-diagnostics')).toBeVisible();
+  await expect(page.locator('#watchlist-backup')).toBeVisible();
+
+  // 도움말 열기 -> /watchlist 전용 도움말 노출 및 /market 전용 도움말 0건
+  await page.getByRole('button', { name: '사용방법 도움말', exact: true }).click();
+  await expect(page.getByRole('region', { name: '관심종목 사용방법 도움말' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+
+  // /market 전용 위젯 및 ID 0건 부정 단언
   await expect(page.getByRole('region', { name: '시장 탐색 사용방법 도움말' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /고급 필터 · 정렬/ })).toHaveCount(0);
   await expect(page.getByRole('navigation', { name: '시장 탐색 빠른 이동' })).toHaveCount(0);
   await expect(page.locator('#market-hud')).toHaveCount(0);
   await expect(page.locator('#market-radar')).toHaveCount(0);

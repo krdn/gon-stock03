@@ -3,8 +3,545 @@
 .watchlist-actions { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px 12px; }
 .watchlist-actions p { margin: 8px 0; }
 
+/* 상단 헤더 액션 (1440×900 · 390×844 첫 행 뷰포트 95% 유지) */
+.watchlist-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.watchlist-head-btn {
+  min-height: 30px;
+  padding: 5px 10px;
+  font-size: 12px;
+  gap: 5px;
+}
+
+/* `/watchlist` 4탭 WAI-ARIA 도움말 패널 */
+.watchlist-help {
+  margin-bottom: 14px;
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--teal);
+  border-radius: 8px;
+  background: #fbfdfd;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.watchlist-help-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.watchlist-help-head > div { flex: 1 1 280px; min-width: 0; }
+.watchlist-help-head > button { flex-shrink: 0; }
+.watchlist-help-head h3 { margin: 0; font-size: 15px; line-height: 1.4; color: #1a2d37; }
+.watchlist-help-sub { margin: 4px 0 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.watchlist-help-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.watchlist-help-tab {
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #dce3e7;
+  background: #f7f9fa;
+  color: #394c57;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+}
+.watchlist-help-tab:hover { background: #edf3f2; color: #135951; }
+.watchlist-help-tab.active { background: var(--teal); border-color: var(--teal); color: #fff; font-weight: 600; }
+.watchlist-help-tab:focus-visible,
+.watchlist-help-body:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; border-radius: 6px; }
+.watchlist-help-body { min-width: 0; font-size: 13px; line-height: 1.6; color: #293b46; }
+.watchlist-help-body[hidden] { display: none; }
+.watchlist-help-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.watchlist-help-steps li {
+  padding: 12px 13px;
+  border-radius: 7px;
+  border: 1px solid #e1eae7;
+  background: #f8fbfa;
+  min-width: 0;
+}
+.watchlist-help-step-no {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #e5f3ee;
+  color: #086a57;
+  font-size: 11px;
+  font-weight: 700;
+}
+.watchlist-help-steps h4,
+.watchlist-help-card h4 { margin: 0 0 6px; font-size: 13px; line-height: 1.45; color: #1b313c; }
+.watchlist-help-steps p,
+.watchlist-help-card p { margin: 0; font-size: 12px; line-height: 1.6; color: #3c4f5a; }
+.watchlist-help-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.watchlist-help-faq { display: grid; gap: 10px; }
+.watchlist-help-card {
+  padding: 12px 13px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #fafcfc;
+  min-width: 0;
+}
+.watchlist-help-card code,
+.watchlist-help-steps code,
+.watchlist-help-sub code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #eaf1ef;
+  color: #145b52;
+  font-size: 11px;
+}
+.watchlist-help-card a { color: var(--teal); text-decoration: underline; }
+
+/* 기본 접힘 빠른 종목 추가 드로어 */
+.watchlist-quick-add {
+  margin: 8px 0 12px;
+  padding: 12px 14px;
+  border: 1px solid #d4e3e0;
+  border-left: 3px solid var(--teal);
+  border-radius: 8px;
+  background: #f7fbfa;
+  min-width: 0;
+}
+.watchlist-quick-add-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.watchlist-quick-add-head h3 { margin: 0; font-size: 14px; color: #1b313c; }
+.watchlist-quick-add-head p { margin: 3px 0 0; }
+.watchlist-quick-add-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.watchlist-quick-add-field { flex: 1 1 220px; max-width: 480px; }
+.watchlist-quick-add-note { margin: 8px 0 0; }
+.watchlist-quick-add-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.watchlist-quick-add-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #dce6e9;
+  border-radius: 7px;
+  background: #fff;
+}
+.watchlist-quick-add-info { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.watchlist-quick-add-info strong { font-size: 13px; color: #1b313c; overflow-wrap: anywhere; }
+.watchlist-quick-add-info small { font-size: 11px; color: var(--muted); }
+.watchlist-quick-add-item > button { flex-shrink: 0; }
+
+/* 관심 해제 1클릭 되돌리기 보조 바 (상시 마운트 polite live host, 비차단, #market-detail 바깥) */
+.watchlist-live-bar-host { margin: 0; padding: 0; min-height: 0; }
+.watchlist-undo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 6px 0 10px;
+  padding: 8px 12px;
+  border: 1px solid #cfe2dd;
+  border-radius: 7px;
+  background: #f1f8f6;
+  font-size: 12px;
+  color: #19373f;
+}
+.watchlist-undo-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 행 추가 배지 (매매일지 · 미체결 · 마스터 미확인) */
+.watchlist-badge-journal { background: #e9f5e9; color: #1c6b36; }
+.watchlist-badge-open { background: #fff0e5; color: #9a4508; }
+
+/* 상세 패널 보유 평단 괴리 확장 */
+.watchlist-detail-context { margin: 14px 0; }
+.watchlist-context-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+}
+.watchlist-context-grid > div { min-width: 0; }
+.watchlist-context-grid dt { font-size: 10px; color: var(--muted); }
+.watchlist-context-grid dd {
+  margin: 3px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #1f333d;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.watchlist-gap-line {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.watchlist-gap-line.up { color: var(--red); }
+.watchlist-gap-line.down { color: #2057a7; }
+.watchlist-gap-disclaimer { margin: 8px 0 0; }
+
+/* 하단 관제 워크벤치 (메인 Panel 및 #market-detail 아래) */
+.watchlist-lower {
+  margin-top: 16px;
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.watchlist-anchor { min-width: 0; scroll-margin-top: 12px; }
+.watchlist-anchor:focus-visible { outline: 3px solid #50bfb2; outline-offset: 3px; border-radius: 9px; }
+
+.watchlist-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  min-width: 0;
+}
+.watchlist-quick-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.watchlist-quick-nav::-webkit-scrollbar { display: none; }
+.watchlist-quick-nav a {
+  flex-shrink: 0;
+  padding: 5px 8px;
+  border-radius: 5px;
+  color: var(--teal);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.watchlist-quick-nav a:hover,
+.watchlist-quick-nav a:focus-visible { background: #e5f3ee; }
+.watchlist-tools-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 4카드 관제 HUD */
+.watchlist-hud {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.watchlist-hud-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #e1e9ed;
+  border-radius: 8px;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+.watchlist-hud-card.tone-ok { border-color: #c7e2d9; background: #f9fdfb; }
+.watchlist-hud-card.tone-warn { border-color: #e7c894; background: #fffcf5; }
+.watchlist-hud-card.tone-danger { border-color: #e4b5af; background: #fff8f7; }
+.watchlist-hud-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.watchlist-hud-label { font-size: 11px; font-weight: 600; color: #516670; }
+.watchlist-hud-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #eef3f5;
+  color: #465d68;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.watchlist-hud-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: #1a2d37;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+.watchlist-hud-sub { margin: 0; font-size: 11px; color: #485e68; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.watchlist-hud-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.watchlist-mini-chip {
+  padding: 2px 7px;
+  border: 1px solid #d5e0e4;
+  border-radius: 999px;
+  background: #fff;
+  color: #2c4350;
+  font-size: 10px;
+  font-weight: 600;
+}
+.watchlist-mini-chip:hover { border-color: var(--teal); color: var(--teal); }
+
+/* 편중 · 위생 레이더 */
+.watchlist-radar-head { margin-bottom: 14px; }
+.watchlist-radar-block { min-width: 0; }
+.watchlist-radar-block h3 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: #243844; }
+.watchlist-radar-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+  margin-bottom: 8px;
+}
+.watchlist-radar-subhead h3 { margin: 0; }
+.watchlist-radar-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.watchlist-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.watchlist-radar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 29px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #d7e1e6;
+  background: #fff;
+  color: #364c58;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.watchlist-radar-chip:hover:not(:disabled) { border-color: var(--teal); color: #0e6658; }
+.watchlist-radar-chip.sev-danger { border-color: #e4b5af; background: #fff8f7; color: #8f262d; }
+.watchlist-radar-chip.sev-warn { border-color: #e8cfa0; background: #fffcf4; color: #7c4b0e; }
+.watchlist-radar-chip.active { background: var(--teal); border-color: var(--teal); color: #fff; font-weight: 600; }
+.watchlist-boundary-hint { margin: 8px 0 0; }
+.watchlist-concentration-note {
+  margin: 0 0 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  background: #f5f8fa;
+  color: #3c525e;
+}
+.watchlist-concentration-note.level-concentrated { background: #fff4e4; border: 1px solid #e7c894; color: #7a460b; font-weight: 600; }
+.watchlist-concentration-note.level-elevated { background: #f8fbf2; border: 1px solid #d7e4c5; color: #3d5d1f; }
+.watchlist-swatch { display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.watchlist-dist-bar {
+  display: flex;
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #edf1f4;
+  margin-bottom: 10px;
+}
+.watchlist-dist-seg { height: 100%; min-width: 2px; }
+
+/* 현재 페이지 시세 펄스 비교 스트립 */
+.watchlist-pulse-head { margin-bottom: 12px; }
+.watchlist-pulse-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.watchlist-pulse-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 11px;
+  border: 1px solid #dde6ea;
+  border-radius: 8px;
+  background: #fbfdfd;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.watchlist-pulse-card:hover { border-color: var(--teal); background: #f4faf8; }
+.watchlist-pulse-card.selected { border-color: var(--teal); box-shadow: 0 0 0 2px rgba(8, 125, 114, 0.16); background: #f2faf7; }
+.watchlist-pulse-card.status-failed { border-color: #e4b5af; background: #fff9f8; }
+.watchlist-pulse-card.status-stale { border-color: #e8cfa0; background: #fffdf7; }
+.watchlist-pulse-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; }
+.watchlist-pulse-name { font-size: 12px; font-weight: 700; color: #1b313c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watchlist-pulse-code { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.watchlist-pulse-metrics { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-variant-numeric: tabular-nums; }
+.watchlist-pulse-price { font-size: 13px; color: #1a2d37; }
+.watchlist-pulse-change { font-size: 12px; font-weight: 700; color: #4a606c; }
+.watchlist-pulse-change.up { color: var(--red); }
+.watchlist-pulse-change.down { color: #2057a7; }
+.watchlist-pulse-bar-track { height: 5px; border-radius: 999px; background: #e9eff2; overflow: hidden; }
+.watchlist-pulse-bar-fill { height: 100%; border-radius: 999px; background: #7e96a3; }
+.watchlist-pulse-bar-fill.up { background: var(--red); }
+.watchlist-pulse-bar-fill.down { background: #2c67be; }
+.watchlist-pulse-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.watchlist-pulse-flags { display: inline-flex; flex-wrap: wrap; gap: 3px; }
+
+/* 진단 허브 3카드 */
+.watchlist-diagnostics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+.watchlist-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+.watchlist-diag-card h3 { margin: 0; font-size: 14px; font-weight: 600; color: #20333e; }
+.watchlist-diag-list { display: grid; gap: 8px; margin: 0; min-width: 0; }
+.watchlist-diag-list > div { min-width: 0; padding-bottom: 7px; border-bottom: 1px solid #eef1f3; }
+.watchlist-diag-list > div:last-child { padding-bottom: 0; border-bottom: 0; }
+.watchlist-diag-list dt { font-size: 11px; color: #526671; }
+.watchlist-diag-list dd {
+  margin: 3px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #20333e;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.watchlist-diag-list dd small { display: block; margin-top: 2px; font-size: 11px; font-weight: 400; color: var(--muted); }
+.watchlist-hub-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid #eef1f3;
+}
+
+/* 단방향 로컬 백업 */
+.watchlist-backup-details summary {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--teal);
+  cursor: pointer;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+}
+.watchlist-backup-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.watchlist-backup-body > p { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.watchlist-backup-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.watchlist-live-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 11px;
+  border-radius: 6px;
+  background: #edf5f2;
+  color: #135951;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* 반응형 브레이크포인트 */
+@media (max-width: 1100px) {
+  .watchlist-hud,
+  .watchlist-pulse-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .watchlist-diagnostics { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 900px) {
+  .watchlist-help-steps,
+  .watchlist-help-grid,
+  .watchlist-radar-grid,
+  .watchlist-quick-add-list,
+  .watchlist-context-grid { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 700px) {
+  .watchlist-explorer .panel-head { margin-bottom: 6px; gap: 6px; }
+  .watchlist-explorer .toolbar { gap: 6px; margin-bottom: 6px; }
+  .watchlist-explorer .market-list-meta { margin-bottom: 4px; gap: 3px 6px; }
+  .watchlist-head-actions { gap: 4px; }
+  .watchlist-head-btn,
+  .watchlist-explorer .market-help-toggle { min-height: 26px; padding: 3px 7px; font-size: 11px; }
+  .watchlist-explorer .market-meta-btn { min-height: 26px; padding: 3px 6px; font-size: 10px; }
+  .watchlist-explorer tbody tr { padding: 5px 0; gap: 2px 6px; }
+  .watchlist-explorer .market-name { min-height: 36px; }
+  .watchlist-help-tab { flex: 1 1 calc(50% - 6px); text-align: center; }
   .watchlist-explorer .watchlist-order { grid-column: 1 / -1; }
   .watchlist-explorer .watchlist-order:empty { display: none; }
-  .watchlist-explorer .table-action { display: inline-flex; align-items: center; min-height: 32px; }
+  .watchlist-explorer .table-action { display: inline-flex; align-items: center; min-height: 26px; }
+}
+@media (max-width: 600px) {
+  .watchlist-hud,
+  .watchlist-pulse-grid { grid-template-columns: minmax(0, 1fr); }
 }
