@@ -1,18 +1,23 @@
 name: Application checks
 on:
   push:
+    branches: [main]
   pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
-  application:
+  fast:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # actions/checkout v7.0.1 (tests/infisical-dev.test.ts 정규식 계약 유지)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 20
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
           cache: npm
@@ -23,5 +28,70 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
-      - run: npx playwright install --with-deps chromium
-      - run: npm run test:e2e
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-dist
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  e2e:
+    needs: [fast]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/2', '2/2']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Download dist artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-dist
+          path: dist
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Playwright system dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+      - name: Install Playwright browsers and dependencies (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright shard
+        run: npx playwright test --shard=${{ matrix.shard }}
+      - name: Upload Playwright test results on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-test-results-shard-${{ strategy.job-index }}
+          path: test-results/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  application:
+    needs: [fast, e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify upstream jobs succeeded
+        env:
+          FAST_RESULT: ${{ needs.fast.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          echo "fast=${FAST_RESULT}, e2e=${E2E_RESULT}"
+          if [ "${FAST_RESULT}" != "success" ] || [ "${E2E_RESULT}" != "success" ]; then
+            echo "선행 잡이 성공하지 않았습니다: fast=${FAST_RESULT}, e2e=${E2E_RESULT}" >&2
+            exit 1
+          fi
