@@ -82,7 +82,7 @@ test('portfolio missing price and zero-asset states never show invented money or
   await expect(page.locator('body')).not.toContainText('NaN'); await expect(page.locator('body')).not.toContainText('Infinity');
   await page.getByRole('navigation').getByRole('link', { name: '연결·설정', exact: true }).click();
   await expect(page).toHaveURL(/\/settings$/);
-  await expect(page.getByRole('listitem').filter({ hasText: '삼성전자' })).toContainText('평가 불가');
+  await expect(page.locator('.settings-holdings li').filter({ hasText: '삼성전자' })).toContainText('평가 불가');
   state.connection.balance = { cash: 0, totalEquity: 0, positions: [] };
   await page.getByRole('navigation').getByRole('link', { name: '포트폴리오', exact: true }).click();
   await expect(page).toHaveURL(/\/portfolio$/);
