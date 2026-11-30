@@ -3,7 +3,8 @@ import type { StrategyRule, ExitOverlay } from './strategy-rules.ts';
 export type Market = 'KOSPI' | 'KOSDAQ' | 'ETF';
 export interface Instrument { code: string; name: string; market: Market; sector: string; price: number; change: number; volume: number; history: number[] }
 export interface Position { code: string; qty: number; average: number }
-export interface Order { id: string; code: string; side: 'buy' | 'sell'; qty: number; price: number; filledPrice?: number; status: 'pending' | 'filled' | 'cancelled'; createdAt: string; filledAt?: string; source: string; fee: number; requestId: string }
+export type DemoOrderType = 'LIMIT' | 'MARKET';
+export interface Order { id: string; code: string; side: 'buy' | 'sell'; qty: number; price: number; filledPrice?: number; status: 'pending' | 'filled' | 'cancelled'; createdAt: string; filledAt?: string; source: string; fee: number; requestId: string; orderType?: DemoOrderType; tax?: number; revisedAt?: string }
 export interface StrategyEvaluation { event: string; at: string; revision: number; signal: 'buy' | 'sell' | 'hold'; status: 'hold' | 'blocked' | 'sending' | 'accepted' | 'unknown' | 'rejected'; reason: string; requestId?: string; brokerId?: string }
 export interface Strategy { rule?: StrategyRule | PortfolioRule; overlay?: ExitOverlay; evidence?: {experimentId:string; inputHash:string}; entryTick?: number; id: string; name: string; code: string; fast: number; slow: number; qty: number; active: boolean; lastSignal: 'buy' | 'sell' | 'hold'; lastTick: number; environment?: 'demo' | 'kis-paper'; revision?: number; run?: number; lastEvent?: string; evaluations?: StrategyEvaluation[] }
 export interface Risk { maxOrder: number; maxPosition: number; dailyLoss: number; halted: boolean }
@@ -27,6 +28,10 @@ export interface PaperRiskSnapshot { day: string; baselineEquity: number | null;
 export interface StateSnapshot extends State { realtime?: import('./realtime.ts').RealtimeStatus; instanceId: string; startedAt: string; status: DataStatus; connection: ConnectionState; paperRisk?: PaperRiskSnapshot }
 export interface KisQuote { code: string; price: number; change: number; upper: number; lower: number; tickSize: number; stopped: boolean; receivedAt: string; volume?: number; sector?: string; liquidation?: boolean }
 export interface KisBar { date: string; close: number }
+export interface KisOrderbookLevel { level: number; price: number; qty: number }
+export interface KisOrderbook { code: string; asks: KisOrderbookLevel[]; bids: KisOrderbookLevel[]; totalAskQty: number; totalBidQty: number; asprTime: string | null; observedAt: string; expectedPrice?: number }
+export interface KisIntradayBar { date: string; time: string; open: number; high: number; low: number; close: number; volume: number }
+export interface KisIntraday { code: string; sessionDate: string; clampedHour: string; bars: KisIntradayBar[]; observedAt: string }
 export interface BrokerOrder { fillAmount?: number; orderType?: 'market'; brokerId: string; date: string; code: string; name: string; side: 'buy' | 'sell'; qty: number; price: number; filled: number; remaining: number; cancelled: boolean; confirmedCancelQty?: number; organization: string }
 export interface PaperOrder { notSent?: boolean; priceCeiling?: number; orderType?: 'market'; strategy?: { id: string; revision: number; event: string; signalBarDate?: string; signal: 'buy' | 'sell' }; requestId: string; code: string; side: 'buy' | 'sell'; qty: number; price: number; createdAt: string; tradeDate: string; status: 'sending' | 'accepted' | 'unknown' | 'rejected' | 'partial' | 'filled' | 'cancelled'; brokerId?: string; organization?: string; filled: number; remaining: number; message: string }
 export interface PaperEvidence { observedAt: string; tradeDate: string; orders: BrokerOrder[]; balance: { cash: number; totalEquity: number; positions: { code: string; qty: number }[] } }
