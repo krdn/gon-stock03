@@ -7,11 +7,13 @@ import type { RealtimeStatus } from '../shared/realtime.ts';
 import { disconnectedConnection, emptyStatus } from '../shared/status.ts';
 import {
   MAX_VALID_SERVER_NOW_MS,
+  MORNING_CUTOFF_IMMINENT_MS,
   buildActionRadar,
   buildDashboardDiagnosticMarkdown,
   buildDashboardDiagnosticPayload,
   buildDashboardHud,
   buildOperatingWorkflow,
+  buildTodayTodoItems,
   computeAllocationSummary,
   computeDemoExposure,
   computeDemoRiskMetrics,
@@ -23,11 +25,14 @@ import {
   evaluateOrdersFreshness,
   evaluateRealtimeGate,
   filterAndSortWatchlist,
+  formatAccountMoneyState,
   formatServerFileStamp,
   formatServerNowKst,
   formatSignedPct,
   formatSignedWon,
   getValidServerNow,
+  selectTopHoldings,
+  summarizeMorningPlan,
   type DashboardHudInput,
 } from '../src/pages/dashboard-helpers.ts';
 
@@ -567,4 +572,195 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·계좌번호·brokerId�
   assert.match(offlineMd, /액션 레이더: 미확인/);
   assert.equal(offlineMd.includes('0원'), false);
   assert.equal(offlineMd.includes('0건'), false);
+});
+
+test('formatAccountMoneyState는 0원·미확인·평가 불가 3상태와 상승/하락/보합 부호를 엄격히 분리한다', () => {
+  // 1) 미확인 (스냅샷 없음 -> 0원 오표시 금지)
+  const unconfirmed = formatAccountMoneyState(false, 0, { unconfirmedLabel: '잔고 미확인' });
+  assert.equal(unconfirmed.kind, 'unconfirmed');
+  assert.equal(unconfirmed.text, '잔고 미확인');
+  assert.equal(unconfirmed.tone, '');
+
+  // 2) 평가 불가 (스냅샷은 있으나 현재가 누락 등 null/NaN)
+  for (const bad of [null, undefined, NaN, Infinity]) {
+    const unpriced = formatAccountMoneyState(true, bad);
+    assert.equal(unpriced.kind, 'unpriced');
+    assert.equal(unpriced.text, '평가 불가');
+    assert.equal(unpriced.tone, '');
+  }
+
+  // 3) 확인된 실제 0원
+  const zero = formatAccountMoneyState(true, 0);
+  assert.equal(zero.kind, 'confirmed');
+  assert.equal(zero.text, '0원');
+  assert.equal(zero.tone, '');
+
+  // 4) 부호 손익 (상승 빨강 +, 하락 파랑 −, -0원 방지 보합 중립)
+  const up = formatAccountMoneyState(true, 12340, { signed: true });
+  assert.equal(up.kind, 'confirmed');
+  assert.equal(up.text, '+12,340원');
+  assert.equal(up.tone, 'up');
+
+  const down = formatAccountMoneyState(true, -5600, { signed: true });
+  assert.equal(down.kind, 'confirmed');
+  assert.equal(down.text, '−5,600원');
+  assert.equal(down.tone, 'down');
+
+  const flat = formatAccountMoneyState(true, -0.3, { signed: true });
+  assert.equal(flat.kind, 'confirmed');
+  assert.equal(flat.text, '0원');
+  assert.equal(flat.tone, '');
+});
+
+test('selectTopHoldings는 평가액 순 상위 N행을 원본 무변이로 추출하고 현재가 누락을 평가 불가로 분리한다', () => {
+  assert.deepEqual(selectTopHoldings(null, 3), { rows: [], totalCount: 0 });
+
+  const portfolio = portfolioValue(50_000, [
+    { code: '005930', name: '삼성전자', qty: 2, average: 70_000, price: 75_000 }, // 150,000 (+7.14%)
+    { code: '000660', name: 'SK하이닉스', qty: 3, average: 150_000, price: 140_000 }, // 420,000 (−6.67%)
+    { code: '069500', name: 'KODEX 200', qty: 10, average: 30_000, price: 30_000 }, // 300,000 (0.00%)
+    { code: '035420', name: 'NAVER', qty: 5, average: 200_000, price: null }, // 평가 불가
+  ]);
+  const beforeCodes = portfolio.positions.map(p => p.code);
+
+  const top3 = selectTopHoldings(portfolio, 3);
+  assert.equal(top3.totalCount, 4);
+  assert.deepEqual(top3.rows.map(r => r.code), ['000660', '069500', '005930']);
+  assert.equal(top3.rows[0].returnRateText, '−6.67%');
+  assert.equal(top3.rows[0].returnTone, 'down');
+  assert.equal(top3.rows[1].returnRateText, '0.00%');
+  assert.equal(top3.rows[1].returnTone, '');
+  assert.equal(top3.rows[2].returnRateText, '+7.14%');
+  assert.equal(top3.rows[2].returnTone, 'up');
+
+  const top4 = selectTopHoldings(portfolio, 4);
+  assert.equal(top4.rows[3].code, '035420');
+  assert.equal(top4.rows[3].value, null);
+  assert.equal(top4.rows[3].returnRateText, '평가 불가');
+
+  assert.deepEqual(portfolio.positions.map(p => p.code), beforeCodes);
+});
+
+test('summarizeMorningPlan은 오프라인·승인 대기·마감 임박·차단·장후 마감·준비 완료를 정확히 분류한다', () => {
+  const baseNow = Date.parse('2026-11-30T00:00:00.000Z');
+  const baseReport = {
+    id: 'm1',
+    day: '2026-11-30',
+    createdAt: '2026-11-29T23:40:00.000Z',
+    cutoff: new Date(baseNow + MORNING_CUTOFF_IMMINENT_MS - 60_000).toISOString(),
+    cash: 1_000_000,
+    equity: 1_000_000,
+    holdings: [],
+    conclusion: '확인 완료',
+    exposureComplete: true,
+    universe: 2000,
+    evaluated: 1500,
+    watch: [],
+    candidates: [
+      {
+        code: '005930',
+        name: '삼성전자',
+        held: 0,
+        closes: [70_000, 71_000],
+        asOf: '20261129',
+        reference: 71_000,
+        exit: 66_000,
+        limit: 80_000,
+        relativeVolume: 1.5,
+      },
+    ],
+    retainedCash: 920_000,
+    dailyLoss: 10_000,
+    indicators: [],
+    news: [],
+    gaps: [],
+    approvedAt: null,
+  };
+
+  // 오프라인
+  const offline = summarizeMorningPlan({ available: false, loaded: false, loadError: false, view: { report: null }, validServerNow: null });
+  assert.equal(offline.badgeLabel, '미확인');
+  assert.equal(offline.promoteToTodo, false);
+  assert.equal(offline.to, '/portfolio?environment=kis-paper');
+
+  // 마감 임박 -> 오늘 할 일 승격
+  const imminent = summarizeMorningPlan({
+    available: true,
+    loaded: true,
+    loadError: false,
+    view: { report: baseReport },
+    validServerNow: baseNow,
+  });
+  assert.equal(imminent.status, 'pending-approval');
+  assert.equal(imminent.promoteToTodo, true);
+  assert.match(imminent.badgeLabel, /마감 임박/);
+
+  // 승인 차단 -> 오늘 할 일 승격
+  const blocked = summarizeMorningPlan({
+    available: true,
+    loaded: true,
+    loadError: false,
+    view: {
+      report: baseReport,
+      approval: { allowed: false, reasons: ['긴급정지가 켜져 있어 당일 승인을 차단했습니다.'] },
+    },
+    validServerNow: baseNow,
+  });
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.promoteToTodo, true);
+  assert.equal(blocked.badgeLabel, '승인 차단');
+
+  // 승인 완료 -> 준비 완료 (비승격)
+  const ready = summarizeMorningPlan({
+    available: true,
+    loaded: true,
+    loadError: false,
+    view: {
+      report: { ...baseReport, approvedAt: '2026-11-29T23:45:00.000Z' },
+      run: { armed: true, buyId: 'm1', subscriptions: 1, phase: 'ready', session: '2026-11-30' },
+    },
+    validServerNow: baseNow,
+  });
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.badgeLabel, '준비 완료');
+  assert.equal(ready.promoteToTodo, false);
+});
+
+test('buildTodayTodoItems는 알림·레이더·장전 계획을 원인 중복 제거해 최대 3건으로 통합하고 overflowAlertCount를 계산한다', () => {
+  const fixedIso = '2026-11-29T01:02:03.000Z';
+  const state = initialState();
+  state.risk.halted = true;
+  state.events = [
+    { id: 'h1', time: fixedIso, level: 'error', title: '신규 주문 긴급정지', detail: '신규 주문이 정지되었습니다', read: false, target: 'risk', environment: 'shared' },
+    { id: 's1', time: fixedIso, level: 'warning', title: 'KIS 연결 확인 실패', detail: '조회 거부', read: false, target: 'settings', environment: 'kis-paper' },
+    { id: 's2', time: fixedIso, level: 'warning', title: 'KIS 연결 확인 실패', detail: '조회 거부 2', read: false, target: 'settings', environment: 'kis-paper' },
+    { id: 'w2', time: fixedIso, level: 'warning', title: '주문 한도 경고', detail: '한도 임박', read: false, target: 'risk', environment: 'demo' },
+    { id: 'w3', time: fixedIso, level: 'warning', title: '전략 차단 경고', detail: '표본 부족', read: false, target: 'strategies', environment: 'kis-paper' },
+  ];
+
+  const ctx = makeBaseContext({
+    state,
+    paperRisk: { day: '20261129', baselineEquity: null, unresolvedCount: 1, orders: null },
+  });
+  const radarItems = buildActionRadar(ctx);
+  const todo = buildTodayTodoItems({
+    available: true,
+    radarItems,
+    dedupedAlerts: ctx.dedupedAlerts,
+    maxItems: 3,
+  });
+
+  // 최대 3건 상한
+  assert.equal(todo.items.length, 3);
+  // 중복 제거 확인: important-alerts, 중복 risk-halted, 중복 kis-balance-check 제외
+  assert.equal(todo.items.some(i => i.id === 'radar:important-alerts'), false);
+  assert.equal(todo.items.some(i => i.id === 'radar:risk-halted'), false);
+  assert.equal(todo.items[0].id, 'radar:kis-unresolved');
+  assert.equal(todo.items[1].kind, 'alert');
+  assert.equal(todo.items[1].title, '신규 주문 긴급정지');
+  assert.equal(todo.items[2].kind, 'alert');
+  assert.equal(todo.items[2].alertCount, 2);
+  // 고유 경보 4종 중 2종 표시 -> 외 2종 overflow
+  assert.equal(todo.visibleAlertCount, 2);
+  assert.equal(todo.overflowAlertCount, 2);
 });
