@@ -13,6 +13,9 @@ export const DEMO_QTY_RATIOS = [10, 25, 50, 100] as const;
 /** DEMO 지정가 예상 수수료율(0.015% 올림). */
 export const DEMO_FEE_BPS = 1.5;
 
+/** DEMO 지정가 예상 수수료율 소수 표현(0.00015). */
+export const DEMO_FEE_RATE = DEMO_FEE_BPS / 10000;
+
 /** 실제 국내주식(코스피·코스닥) 매도 시 2026년 기준 참고 추정 거래세율(0.20%, 코스피 거래세 0.05%+농특세 0.15% / 코스닥 0.20%, DEMO 미차감). */
 export const KR_STOCK_REF_TAX_RATE = 0.002;
 
@@ -99,6 +102,33 @@ export function formatSignedPct(value: number): { text: string; tone: '' | 'up' 
 export function calcDemoFee(amount: number): number {
   if (!Number.isFinite(amount) || amount <= 0) return 0;
   return Math.ceil((amount * DEMO_FEE_BPS) / 10000);
+}
+
+/**
+ * 주어진 예산과 단가로 예상 수수료(0.015% 올림)를 포함해 매수 가능한 최대 정수 수량을 O(1)로 계산한다.
+ * 폐형식 초기 추정치에서 실제 `calcDemoFee` 기준 상·하 경계 보정만 수행한다.
+ */
+export function calcMaxBuyableQtyWithFee(budget: number, price: number, maxCap?: number): number {
+  if (!Number.isFinite(budget) || budget <= 0 || !Number.isFinite(price) || price <= 0) return 0;
+  const cap = maxCap !== undefined && Number.isFinite(maxCap) && maxCap >= 0
+    ? Math.floor(maxCap)
+    : Number.POSITIVE_INFINITY;
+  if (cap <= 0) return 0;
+
+  const fits = (qty: number): boolean => {
+    if (qty <= 0) return true;
+    const amount = qty * price;
+    return amount + calcDemoFee(amount) <= budget;
+  };
+
+  let qty = Math.min(cap, Math.floor(budget / (price * (1 + DEMO_FEE_RATE))));
+  while (qty < cap && fits(qty + 1)) {
+    qty += 1;
+  }
+  while (qty > 0 && !fits(qty)) {
+    qty -= 1;
+  }
+  return Math.max(0, qty);
 }
 
 /** 최대 주문 가능 수량과 비중(%)으로 정수 수량을 계산한다. */
@@ -361,33 +391,65 @@ export function stepKrxPrice(
   return next > 0 ? next : 0;
 }
 
+/** KIS 호가 단위 가이드 산출 시 ETF/ETN 고정 호가 여부를 판별하기 위한 보조 종목 메타. */
+export interface KisTickGuideInstrumentMeta {
+  isEtfOrEtn?: boolean;
+  market?: Market;
+  sector?: string;
+  name?: string;
+}
+
+/** 종목 메타(`isEtfOrEtn`, `market`, `sector`, `name`)로 ETF/ETN 고정 호가 대상 여부를 판별한다. */
+export function isEtfOrEtnInstrument(meta?: KisTickGuideInstrumentMeta): boolean {
+  if (!meta) return false;
+  if (typeof meta.isEtfOrEtn === 'boolean') return meta.isEtfOrEtn;
+  if (meta.market === 'ETF') return true;
+  if (meta.sector && /(?:^|[^A-Z])(?:ETF|ETN)(?:$|[^A-Z])|상장지수/i.test(meta.sector)) return true;
+  if (
+    meta.name
+    && (
+      /(?:^|[^A-Z])(?:ETF|ETN)(?:$|[^A-Z])/i.test(meta.name)
+      || /^(?:KODEX|TIGER|KBSTAR|ARIRANG|HANARO|KOSEF|KINDEX|TIMEFOLIO|ACE|RISE|SOL|PLUS|KIWOOM|KOACT)\s/i.test(meta.name.trim())
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * KIS 현재가와 호가 단위(`tickSize`)로 지정가 참고 호가(-2~+2호가)와
  * KIS 현금·예상 수수료(0.015%)·1회 주문 한도·KIS 수동 주문 상한(`manualMaxQty`) 기준 매수가능 참고 수량을 산출한다.
  * DEMO 현금/가격은 절대 입력으로 받지 않는다.
  */
 export function buildKisTickPriceGuide(
-  quote: Pick<KisQuote, 'price' | 'upper' | 'lower' | 'tickSize'>,
+  quote: Pick<KisQuote, 'price' | 'upper' | 'lower' | 'tickSize'> & { sector?: string },
   balanceCash: number | undefined,
   maxOrder: number,
   manualMaxQty?: number,
+  instrumentMeta?: KisTickGuideInstrumentMeta,
 ): KisTickPriceGuide {
   const levels: KisTickLevel[] = [];
   const hasValidBand = quote.lower > 0 && quote.upper > quote.lower;
 
   if (quote.price > 0 && quote.tickSize > 0) {
-    // 일반 주식은 KRX 호가 구간표로 경계 전환을 계산하고, ETF/ETN 등 별도 고정 단위는 quote.tickSize를 유지한다.
-    const useKrxTable = quote.tickSize === krxStockTickSize(quote.price);
+    // ETF/ETN은 2,000~4,999원 등 일반주식 호가단위와 우연히 겹치는 구간에서도 quote.tickSize 고정 단위를 우선 적용한다.
+    const isFixedTick = isEtfOrEtnInstrument({
+      ...instrumentMeta,
+      sector: instrumentMeta?.sector ?? quote.sector,
+    });
+    const useKrxTable = !isFixedTick && quote.tickSize === krxStockTickSize(quote.price);
     const minus1 = stepKrxPrice(quote.price, -1, useKrxTable, quote.tickSize);
     const minus2 = minus1 > 0 ? stepKrxPrice(minus1, -1, useKrxTable, quote.tickSize) : 0;
     const plus1 = stepKrxPrice(quote.price, 1, useKrxTable, quote.tickSize);
     const plus2 = plus1 > 0 ? stepKrxPrice(plus1, 1, useKrxTable, quote.tickSize) : 0;
 
+    // 상·하한가 클램프 중복 시 현재가(0)와 가까운 호가(|offset| 작은 순)를 우선 보존한 뒤 최종 표시 순으로 정렬한다.
     const candidates: { offset: number; price: number }[] = [
-      { offset: -2, price: minus2 },
-      { offset: -1, price: minus1 },
       { offset: 0, price: quote.price },
+      { offset: -1, price: minus1 },
       { offset: 1, price: plus1 },
+      { offset: -2, price: minus2 },
       { offset: 2, price: plus2 },
     ];
 
@@ -406,15 +468,12 @@ export function buildKisTickPriceGuide(
         isCurrent: item.offset === 0,
       });
     }
+    levels.sort((a, b) => a.price - b.price || a.offset - b.offset);
   }
 
   let maxBuyableQty: number | null = null;
   if (balanceCash !== undefined && Number.isFinite(balanceCash) && balanceCash >= 0 && quote.price > 0) {
-    let byCash = Math.floor(balanceCash / quote.price);
-    while (byCash > 0 && byCash * quote.price + calcDemoFee(byCash * quote.price) > balanceCash) {
-      byCash -= 1;
-    }
-    maxBuyableQty = Math.max(0, byCash);
+    maxBuyableQty = calcMaxBuyableQtyWithFee(balanceCash, quote.price);
   }
 
   const byOrderLimit =
@@ -660,8 +719,9 @@ export type TradeShortcutAction = 'help' | 'escape' | 'refresh' | 'buy' | 'sell'
 
 /**
  * 키보드 이벤트에서 트레이딩 단축키 동작을 해석한다.
- * 키 반복(`event.repeat`) 및 조합키(`Ctrl`/`Meta`/`Alt`)는 차단하고,
- * 한글 IME 상태에서도 동작하도록 물리 키 `event.code`(`KeyR`, `KeyB`, `KeyS`, `Digit1~3`, `Shift+Slash`)를 함께 인식한다.
+ * 키 반복(`event.repeat`) 및 조합키(`Ctrl`/`Meta`/`Alt`, `?` 외 `Shift`)는 차단한다.
+ * `event.key`가 ASCII 영문·숫자일 때는 비QWERTY 자판의 논리 문자를 우선 인식하고,
+ * 비ASCII(한글 IME 등)일 때만 물리 키 `event.code`(`KeyR`, `KeyB`, `KeyS`, `Digit1~3`, `Shift+Slash`) 폴백을 적용한다.
  */
 export function resolveTradeShortcutAction(event: {
   key: string;
@@ -674,17 +734,30 @@ export function resolveTradeShortcutAction(event: {
 }): TradeShortcutAction | null {
   if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return null;
   const key = event.key;
-  const lower = key.toLowerCase();
   const code = event.code ?? '';
+  const isAsciiAlphaNum = /^[a-zA-Z0-9]$/.test(key);
 
+  if (key === '?' || (code === 'Slash' && Boolean(event.shiftKey) && !isAsciiAlphaNum)) return 'help';
+  if (event.shiftKey) return null;
   if (key === 'Escape' || code === 'Escape') return 'escape';
-  if (key === '?' || (code === 'Slash' && Boolean(event.shiftKey))) return 'help';
-  if (lower === 'r' || code === 'KeyR') return 'refresh';
-  if (lower === 'b' || code === 'KeyB') return 'buy';
-  if (lower === 's' || code === 'KeyS') return 'sell';
-  if (key === '1' || code === 'Digit1') return 'range1';
-  if (key === '2' || code === 'Digit2') return 'range2';
-  if (key === '3' || code === 'Digit3') return 'range3';
+
+  if (isAsciiAlphaNum) {
+    const lower = key.toLowerCase();
+    if (lower === 'r') return 'refresh';
+    if (lower === 'b') return 'buy';
+    if (lower === 's') return 'sell';
+    if (key === '1') return 'range1';
+    if (key === '2') return 'range2';
+    if (key === '3') return 'range3';
+    return null;
+  }
+
+  if (code === 'KeyR') return 'refresh';
+  if (code === 'KeyB') return 'buy';
+  if (code === 'KeyS') return 'sell';
+  if (code === 'Digit1') return 'range1';
+  if (code === 'Digit2') return 'range2';
+  if (code === 'Digit3') return 'range3';
   return null;
 }
 
