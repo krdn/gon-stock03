@@ -154,7 +154,7 @@ export interface DesignScreenCatalogEntry {
   keywords: readonly string[];
 }
 
-interface ScreenUpgradeMeta {
+export interface ScreenUpgradeMeta {
   v2Prs: readonly number[];
   helpComponent: string;
   feedbackIssue: number;
@@ -309,40 +309,54 @@ const TRADING_SETTINGS_ENTRY: DesignScreenCatalogEntry = {
   keywords: ['매매설정', '한정실행', '전략계약', '일반한도', '승인', '/settings/trading'],
 };
 
+/** `SCREEN_V2_META` 미등록 화면에 적용하는 fail-closed 기본 메타데이터. */
+const UNREGISTERED_SCREEN_META: ScreenUpgradeMeta = {
+  v2Prs: [],
+  helpComponent: '',
+  feedbackIssue: 0,
+  safetyBoundary: 'explicit-write',
+  safetyNote: '메타데이터 미등록 화면 — 안전 경계 확인 전 명시적 쓰기 주의 대상으로 분류',
+  keywords: [],
+};
+
+/**
+ * 기본 레지스트리 화면 명세 목록(`specs`)과 `/settings/trading` 매매 설정을 결합해 통합 카탈로그를 생성한다.
+ * `SCREEN_V2_META`에 미등록된 화면은 fail-closed(`explicit-write`)로 안전 분류한다.
+ */
+export function buildDesignScreenCatalog(
+  specs: readonly ScreenSpec[] = screens,
+  metaMap: Readonly<Record<string, ScreenUpgradeMeta>> = SCREEN_V2_META,
+): DesignScreenCatalogEntry[] {
+  return [
+    ...specs.map((s: ScreenSpec): DesignScreenCatalogEntry => {
+      const meta = Object.hasOwn(metaMap, s.id) ? metaMap[s.id] : UNREGISTERED_SCREEN_META;
+      return {
+        id: s.id,
+        specId: s.id,
+        title: s.title,
+        path: `/${s.id}`,
+        group: s.group,
+        stage: s.work.stage,
+        subtitle: s.subtitle,
+        purpose: s.purpose,
+        api: s.api,
+        acceptanceFirst: s.acceptance[0] ?? '',
+        feedbackIssue: meta.feedbackIssue,
+        workIssue: s.work.issue,
+        v2Prs: meta.v2Prs,
+        helpComponent: meta.helpComponent,
+        safetyBoundary: meta.safetyBoundary,
+        safetyBoundaryLabel: meta.safetyBoundary === 'read-only' ? '읽기 전용' : '명시적 쓰기',
+        safetyNote: meta.safetyNote,
+        keywords: meta.keywords,
+      };
+    }),
+    TRADING_SETTINGS_ENTRY,
+  ];
+}
+
 /** 15개 기본 레지스트리 화면 + `/settings/trading` 매매 설정 = 16개 전체 화면 통합 카탈로그. */
-export const DESIGN_SCREEN_CATALOG: readonly DesignScreenCatalogEntry[] = [
-  ...screens.map((s: ScreenSpec): DesignScreenCatalogEntry => {
-    const meta = SCREEN_V2_META[s.id] ?? {
-      v2Prs: [300],
-      helpComponent: 'src/components/DesignHelpPanel.tsx',
-      feedbackIssue: 185,
-      safetyBoundary: 'read-only' as const,
-      safetyNote: '읽기 전용 설계 항목',
-      keywords: [],
-    };
-    return {
-      id: s.id,
-      specId: s.id,
-      title: s.title,
-      path: `/${s.id}`,
-      group: s.group,
-      stage: s.work.stage,
-      subtitle: s.subtitle,
-      purpose: s.purpose,
-      api: s.api,
-      acceptanceFirst: s.acceptance[0] ?? '',
-      feedbackIssue: meta.feedbackIssue,
-      workIssue: s.work.issue,
-      v2Prs: meta.v2Prs,
-      helpComponent: meta.helpComponent,
-      safetyBoundary: meta.safetyBoundary,
-      safetyBoundaryLabel: meta.safetyBoundary === 'read-only' ? '읽기 전용' : '명시적 쓰기',
-      safetyNote: meta.safetyNote,
-      keywords: meta.keywords,
-    };
-  }),
-  TRADING_SETTINGS_ENTRY,
-];
+export const DESIGN_SCREEN_CATALOG: readonly DesignScreenCatalogEntry[] = buildDesignScreenCatalog(screens);
 
 /** 특정 화면 ID(`screens`의 id 또는 `'trading-settings'`)의 카탈로그 메타를 조회한다. */
 export function getDesignScreenCatalogEntry(id: string): DesignScreenCatalogEntry | undefined {
