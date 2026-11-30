@@ -2056,8 +2056,13 @@ export interface TodayTodoItem {
 export interface TodayTodoResult {
   items: TodayTodoItem[];
   visibleAlertCount: number;
+  /** 3건 절단으로 화면에 표시되지 못한 중요 알림(`kind === 'alert'`) 건수. */
   overflowAlertCount: number;
+  /** 3건 절단으로 화면에 표시되지 못한 알림 외 긴급 레이더(`kind !== 'alert' && severity === 'urgent'`) 건수. */
+  overflowRadarUrgentCount: number;
+  /** 3건 절단된 항목 중 긴급(`severity === 'urgent'`) 항목의 총 건수(`overflowTotalCount`의 부분집합). */
   overflowUrgentCount: number;
+  /** 3건 절단으로 화면에 표시되지 못한 전체 항목 건수. */
   overflowTotalCount: number;
   urgentCount: number;
   warnCount: number;
@@ -2210,7 +2215,8 @@ export function buildTodayTodoItems(input: {
 
   const items: TodayTodoItem[] = selected.map(({ rank: _rank, order: _order, ...rest }) => rest);
   const visibleAlertCount = items.filter(i => i.kind === 'alert').length;
-  const overflowAlertCount = Math.max(0, input.dedupedAlerts.length - visibleAlertCount);
+  const overflowAlertCount = truncated.filter(i => i.kind === 'alert').length;
+  const overflowRadarUrgentCount = truncated.filter(i => i.kind !== 'alert' && i.severity === 'urgent').length;
   const overflowUrgentCount = truncated.filter(i => i.severity === 'urgent').length;
   const overflowTotalCount = truncated.length;
   const urgentCount = candidates.filter(i => i.severity === 'urgent').length;
@@ -2220,6 +2226,7 @@ export function buildTodayTodoItems(input: {
     items,
     visibleAlertCount,
     overflowAlertCount,
+    overflowRadarUrgentCount,
     overflowUrgentCount,
     overflowTotalCount,
     urgentCount,

@@ -44,7 +44,7 @@ test('dashboard separates account arithmetic, reservations, pending orders and c
   await expect(kis.getByRole('link', { name: 'KIS 연결 설정', exact: true })).toHaveAttribute('href', '/settings');
   await expect(kis).not.toContainText('2,600원');
   await expect(kis).not.toContainText('9,999원');
-  await expect(kis).not.toContainText('원');
+  await expect(kis).not.toContainText(/\d[\d,]*원/);
 
   // M1: DEMO 전환 후 새로고침 시 localStorage 영속 없이 항상 KIS 모의 기본 복귀
   await page.reload();
@@ -66,7 +66,7 @@ test('dashboard shows disconnected and failed account without inventing zero bal
   await expect(kis).toContainText('미연결');
   await expect(kis).not.toContainText('0원');
   await expect(kis).toContainText('미체결 미확인');
-  await expect(kis.getByRole('link', { name: 'KIS 연결 원인 확인' })).toHaveAttribute('href', '/settings');
+  await expect(kis.getByRole('link', { name: 'KIS 연결 점검' })).toHaveAttribute('href', '/settings');
   await expect(demo).toContainText('[DEMO 합성]');
 
   state.connection.status.phase = 'error'; state.connection.status.error = '잔고 조회 실패'; state.revision++;
@@ -385,7 +385,7 @@ test('Phase 1 65:35 히어로·보유 상위·오늘 할 일·장전 계획 1줄
   // 4) 보조 스트립 금액 미노출 + KIS ↔ DEMO 대칭 전환 + 선택 환경 무관 불명 경고·KST 시각·/settings 링크 상시 노출
   const demo = page.getByRole('region', { name: 'DEMO 계좌 요약' });
   await expect(demo).toContainText('[DEMO 합성]');
-  await expect(demo).not.toContainText('원');
+  await expect(demo).not.toContainText(/\d[\d,]*원/);
 
   await page.getByRole('button', { name: 'DEMO로 전환', exact: true }).click();
   await expect(demo).toContainText('DEMO 합성');
@@ -395,7 +395,7 @@ test('Phase 1 65:35 히어로·보유 상위·오늘 할 일·장전 계획 1줄
   await expect(kis).toContainText('잔고 최종 전체 성공');
   await expect(kis).toContainText('주문 최종 전체 성공');
   await expect(kis.getByRole('link', { name: 'KIS 연결 설정', exact: true })).toHaveAttribute('href', '/settings');
-  await expect(kis).not.toContainText('원');
+  await expect(kis).not.toContainText(/\d[\d,]*원/);
   await expect(quickCta.getByRole('link', { name: 'DEMO 트레이딩' })).toHaveAttribute('href', '/trade?mode=demo');
   await expect(rail).toContainText('불명·전송 중 KIS 주문 1건');
 
@@ -575,6 +575,29 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       expect(box).not.toBeNull();
       expect(box!.height).toBeGreaterThanOrEqual(44);
 
+      // N3: 390×844 최소 폰트 >= 11px · 안전 링크 터치 높이 >= 24px 검증
+      const mobileMetrics = await page.evaluate(() => {
+        const fontTargets = [
+          '.dash-hero-stamps',
+          '.dash-hero-metrics dt',
+          '.dash-rail-status',
+          '.dash-todo-alert-link',
+        ];
+        const minFontPx = Math.min(
+          ...fontTargets
+            .map(sel => document.querySelector(sel))
+            .filter((el): el is Element => Boolean(el))
+            .map(el => Number.parseFloat(getComputedStyle(el).fontSize)),
+        );
+        const linkTargets = [
+          ...document.querySelectorAll('.dash-rail-status a, .dash-todo-alert-link, .dash-hero-links a'),
+        ];
+        const minLinkHeightPx = Math.min(...linkTargets.map(el => el.getBoundingClientRect().height));
+        return { minFontPx, minLinkHeightPx };
+      });
+      expect(mobileMetrics.minFontPx).toBeGreaterThanOrEqual(11);
+      expect(mobileMetrics.minLinkHeightPx).toBeGreaterThanOrEqual(24);
+
       // DEMO 전환 시에도 390×844 첫 화면에 [KIS 모의] 불명·전송 중 경고 및 시각 근거 가시성 유지
       await switchBtn.click();
       await expect(kis).toContainText('불명·전송 중 1건');
@@ -668,4 +691,110 @@ test('최신 아님(!currentBalance) KIS 잔고는 KIS 이전 보유 배지·단
   expect(partialPayload.accounts.kis.isCurrent).toBe(false);
   expect(partialPayload.accounts.kis.freshness).toBe('stale-previous');
   expect(partialPayload.accounts.kis.phase).toBe('partial');
+});
+
+test('N1: 390×844에서 알림 0건 + KIS 당일 손실 한도 도달 시 오늘 할 일 긴급 항목이 첫 뷰포트(ratio: 1)에 노출된다', async ({ page }) => {
+  const state = dashboardState();
+  const at = state.status.lastSuccessAt!;
+  state.events = [];
+  state.risk.halted = false;
+  state.risk.dailyLoss = 1000;
+  state.connection.balance = { cash: 1000, totalEquity: 1000, positions: [] };
+  state.paperRisk = {
+    day: '20261116',
+    baselineEquity: 3000,
+    unresolvedCount: 0,
+    orders: { observedAt: at, rows: [] },
+  };
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/dashboard');
+
+  const urgentItem = page.getByRole('complementary', { name: '오늘 할 일' }).getByText('KIS 당일 손실 한도 도달');
+  await expect(urgentItem).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test('N5: DEMO 보기에서 열화 KIS(잔고 미확인·이전 전체 성공값) 스트립은 KST 시각·KIS 연결 점검(/settings)·금액 미노출을 유지한다', async ({ page }) => {
+  const fixedAt = '2026-11-20T01:00:00.000Z';
+  // 1) 미연결(잔고 미확인) 상태에서 DEMO 전환
+  const disconnectedState = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: disconnectedState }));
+  await page.goto('/dashboard');
+  await page.getByRole('button', { name: 'DEMO로 전환', exact: true }).click();
+
+  const kis = page.getByRole('region', { name: 'KIS 계좌 요약' });
+  await expect(kis).toContainText('[KIS 모의]');
+  await expect(kis).toContainText('잔고 미확인');
+  await expect(kis).toContainText('잔고 최종 전체 성공 없음');
+  await expect(kis).toContainText('주문 최종 전체 성공 없음');
+  await expect(kis.getByRole('link', { name: 'KIS 연결 점검', exact: true })).toHaveAttribute('href', '/settings');
+  await expect(kis).not.toContainText(/\d[\d,]*원/);
+
+  // 2) 오래됨(stale) 이전 전체 성공값 상태에서 DEMO 전환
+  const staleState = dashboardState();
+  staleState.status.observedAt = fixedAt;
+  staleState.status.lastSuccessAt = fixedAt;
+  staleState.connection.connected = false;
+  staleState.connection.status = {
+    ...staleState.connection.status,
+    phase: 'stale',
+    complete: false,
+    observedAt: fixedAt,
+    lastSuccessAt: fixedAt,
+  };
+  staleState.paperRisk!.orders!.observedAt = fixedAt;
+  await page.clock.setFixedTime(new Date(fixedAt));
+  await page.route('**/api/state', route => route.fulfill({ json: staleState }));
+  await page.reload();
+  await page.getByRole('button', { name: 'DEMO로 전환', exact: true }).click();
+
+  await expect(kis).toContainText('이전 전체 성공값 · 최신 아님');
+  await expect(kis).toContainText('2026-11-20 10:00:00 KST');
+  await expect(kis.getByRole('link', { name: 'KIS 연결 점검', exact: true })).toHaveAttribute('href', '/settings');
+  await expect(kis).not.toContainText(/\d[\d,]*원/);
+});
+
+test('N7: 1440×900에서 우측 오늘 할 일에 긴 알림 3건이 들어가도 좌측 DEMO 계좌 요약 스트립이 첫 뷰포트(ratio: 1)를 유지한다', async ({ page }) => {
+  const state = dashboardState();
+  const at = state.status.lastSuccessAt!;
+  state.paperRisk!.unresolvedCount = 0;
+  state.events = [
+    {
+      id: 'long-1',
+      time: at,
+      level: 'error',
+      title: '장문 오류 경보 1 — KIS 모의 계좌 연속조회 검증 지연 발생',
+      detail: '연속조회 응답이 평소보다 지연되어 직전 완료 스냅샷과 주문 원장을 함께 확인해야 합니다. 연결·설정에서 상태를 점검하세요.',
+      read: false,
+      target: 'settings',
+      environment: 'kis-paper',
+    },
+    {
+      id: 'long-2',
+      time: at,
+      level: 'error',
+      title: '장문 오류 경보 2 — 공통 위험 한도 사전 점검 필요',
+      detail: '1회 주문 한도와 종목별 최대 노출 한도가 기준치에 근접했습니다. 신규 주문을 진행하기 전에 위험관리 화면에서 한도를 확인하세요.',
+      read: false,
+      target: 'risk',
+      environment: 'shared',
+    },
+    {
+      id: 'long-3',
+      time: at,
+      level: 'warning',
+      title: '장문 경고 3 — 실시간 WebSocket 시세 대조 만료 안내',
+      detail: '실시간 시세 수신이 일시 중단되어 전략 자동 평가가 보류되었습니다. 모의 매매 화면에서 REST 대조를 다시 실행해 주세요.',
+      read: false,
+      target: 'paper',
+      environment: 'kis-paper',
+    },
+  ];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/dashboard');
+
+  await expect(page.getByRole('region', { name: 'DEMO 계좌 요약' })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('region', { name: 'KIS 계좌 요약' }).getByText('2,600원', { exact: true })).toBeInViewport({ ratio: 1 });
 });

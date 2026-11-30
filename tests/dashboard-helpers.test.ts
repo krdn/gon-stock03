@@ -760,16 +760,19 @@ test('buildTodayTodoItems는 알림·레이더·장전 계획을 원인 중복 �
   assert.equal(todo.items[1].title, '신규 주문 긴급정지');
   assert.equal(todo.items[2].kind, 'alert');
   assert.equal(todo.items[2].alertCount, 2);
-  // 고유 경보 4종 중 2종 표시 -> 외 2종 overflow
+  // 고유 경보 4종 중 2종 표시 -> 외 2종 overflow (비중복 정확한 건수 검증)
   assert.equal(todo.visibleAlertCount, 2);
   assert.equal(todo.overflowAlertCount, 2);
-  assert.ok(todo.overflowTotalCount >= 2);
+  assert.equal(todo.overflowRadarUrgentCount, 0);
+  assert.equal(todo.overflowUrgentCount, 0);
+  assert.equal(todo.overflowTotalCount, 3);
 });
 
-test('buildTodayTodoItems는 warning 등급 긴급정지 알림을 rank 0으로 승격해 3건 절단 시 소실을 막고 긴급 레이더 넘침 건수를 집계한다', () => {
+test('buildTodayTodoItems는 warning 등급 긴급정지 알림을 rank 0으로 승격하고 error 알림·긴급 레이더 동시 절단 시 2중 집계하지 않는다', () => {
   const fixedIso = '2026-11-29T01:02:03.000Z';
   const state = initialState();
   state.risk.halted = true;
+  state.journal = [{ id: 'j1', date: fixedIso, code: '005930', text: '원칙 준수' }];
   state.strategies.push({
     ...state.strategies[0],
     id: 'st-unk',
@@ -801,10 +804,50 @@ test('buildTodayTodoItems는 warning 등급 긴급정지 알림을 rank 0으로 
     maxItems: 3,
   });
 
-  // 1) warning 등급 긴급정지 알림이 rank 0으로 승격되어 상위 3건 안에 보존됨
+  // 1) 상위 3건: kis-unresolved (rank 0), strategy-unknown (rank 0), 긴급정지 경고 (rank 0 승격)
+  //    (kis-daily-loss는 unresolvedCount=2로 인해 발생하지 않음; 절단 항목은 err-1, err-2 = error 알림 2건)
   assert.equal(todo.items.length, 3);
-  assert.ok(todo.items.some(i => i.kind === 'alert' && i.title === '긴급정지 경고'));
-  // 2) 긴급 항목이 3건을 초과하면 overflowUrgentCount > 0 으로 누락 없이 집계
-  assert.ok(todo.overflowUrgentCount >= 2);
-  assert.ok(todo.overflowTotalCount >= todo.overflowUrgentCount);
+  assert.deepEqual(todo.items.map(i => i.title), [
+    '불명·전송 중 KIS 주문 2건',
+    '전략 최근 평가 불명 1건',
+    '긴급정지 경고',
+  ]);
+  // 2) 잘린 error 알림 2건은 overflowAlertCount=2, overflowRadarUrgentCount=0(비중복), overflowUrgentCount=2(부분집합)
+  assert.equal(todo.overflowAlertCount, 2);
+  assert.equal(todo.overflowRadarUrgentCount, 0);
+  assert.equal(todo.overflowUrgentCount, 2);
+  assert.equal(todo.overflowTotalCount, 2);
+
+  // 3) error 알림 1건 + 긴급 레이더(demo-daily-loss) 1건 동시 절단 시 비중복 합계 검증
+  const stateBoth = initialState();
+  stateBoth.cash = 1_000;
+  stateBoth.risk.halted = true;
+  stateBoth.journal = [{ id: 'j1', date: fixedIso, code: '005930', text: '원칙 준수' }];
+  stateBoth.strategies.push({
+    ...stateBoth.strategies[0],
+    id: 'st-unk',
+    name: 'KIS 불명 전략',
+    environment: 'kis-paper',
+    evaluations: [{ event: 'e1', at: fixedIso, revision: 1, signal: 'buy', status: 'unknown', reason: '응답 불명' }],
+  });
+  stateBoth.events = [
+    { id: 'h-warn', time: fixedIso, level: 'warning', title: '긴급정지 경고', detail: '신규 주문 차단', read: false, target: 'risk', environment: 'shared' },
+    { id: 'err-1', time: fixedIso, level: 'error', title: '오류 1', detail: '오류 상세 1', read: false, target: 'paper', environment: 'kis-paper' },
+  ];
+  const ctxBoth = makeBaseContext({
+    state: stateBoth,
+    connection,
+    paperRisk: { day: '20261129', baselineEquity: 1_000_000, unresolvedCount: 2, orders: { observedAt: fixedIso, rows: [] } },
+  });
+  const todoBoth = buildTodayTodoItems({
+    available: true,
+    radarItems: buildActionRadar(ctxBoth),
+    dedupedAlerts: ctxBoth.dedupedAlerts,
+    maxItems: 3,
+  });
+  // 절단 항목: err-1(alert, urgent) + demo-daily-loss(radar, urgent) -> 비중복 1 + 1 = 2 (overflowUrgentCount=2)
+  assert.equal(todoBoth.overflowAlertCount, 1);
+  assert.equal(todoBoth.overflowRadarUrgentCount, 1);
+  assert.equal(todoBoth.overflowUrgentCount, 2);
+  assert.equal(todoBoth.overflowTotalCount, 2);
 });

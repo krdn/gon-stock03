@@ -5,21 +5,40 @@
   min-width: 0;
 }
 
-/* 1스크린 65:35 비대칭 메인 그리드 (Desktop 4-area Grid / Mobile 안전 경고 우선 배치) */
+/* 1스크린 65:35 비대칭 메인 (Desktop 좌/우 독립 2열 비결합 · Mobile DOM=시각=Tab 일치 스택) */
 .dash-hero-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.86fr) minmax(300px, 1fr);
-  grid-template-areas:
-    'hero rail-top'
-    'strip rail-bottom';
-  gap: 14px 20px;
-  align-items: stretch;
+  gap: 20px;
+  align-items: start;
   min-width: 0;
+}
+.dash-col-left,
+.dash-col-right {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  min-width: 0;
+}
+.dash-hero-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+
+/* 안전 링크 최소 터치 높이(WCAG 2.2 SC 2.5.8: >= 24px) */
+.dash-safe-link,
+.dash-hero-links .text-link,
+.dash-rail-status .text-link,
+.dash-hero-notices .text-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
 }
 
 /* 좌 65% 주 환경 히어로 카드 */
 .dash-hero-card {
-  grid-area: hero;
   min-width: 0;
   padding: 18px 22px 16px;
   border: 1px solid #e6ecf0;
@@ -316,7 +335,6 @@
 
 /* 우 35% 상단: 오늘 할 일 레일 */
 .dash-rail {
-  grid-area: rail-top;
   min-width: 0;
   padding: 18px 18px 16px;
   border: 1px solid #e6ecf0;
@@ -329,7 +347,6 @@
 }
 /* 우 35% 하단: 장전 계획 1줄 + 빠른 진입 2버튼 */
 .dash-rail-bottom {
-  grid-area: rail-bottom;
   min-width: 0;
   padding: 12px 14px;
   border: 1px solid #e6ecf0;
@@ -574,7 +591,6 @@
 
 /* 보조 환경 저채도 1줄 스트립 (금액 미노출!) */
 .dash-env-strip {
-  grid-area: strip;
   align-self: start;
   display: flex;
   flex-wrap: wrap;
@@ -609,7 +625,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 2px 14px;
-  font-size: 10px;
+  font-size: 11px;
   color: #5c707b;
   font-variant-numeric: tabular-nums;
 }
@@ -1106,26 +1122,7 @@
 @media (max-width: 1040px) {
   .dash-hero-grid {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas:
-      'rail-top'
-      'hero'
-      'strip'
-      'rail-bottom';
     gap: 12px;
-  }
-  .dash-hero-grid.is-calm {
-    grid-template-areas:
-      'hero'
-      'strip'
-      'rail-top'
-      'rail-bottom';
-  }
-  .dash-hero-grid.is-demo-kis-warn {
-    grid-template-areas:
-      'rail-top'
-      'strip'
-      'hero'
-      'rail-bottom';
   }
   .dash-diag-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -1141,63 +1138,81 @@
 
 @media (max-width: 700px) {
   .dash-home {
-    gap: 8px;
+    gap: 10px;
   }
-  .dash-hero-grid {
+  .dash-hero-stack {
     gap: 5px;
   }
-  /* 390×844 1스크린: 거래 상태·긴급 경보 + KIS 히어로(총 평가자산 30px·보유 1행) 동시 가시성 확보 */
+  /* N3: 390×844 최소 폰트 >= 11px · 안전 링크 터치 높이 >= 24px · 1스크린 ratio:1 동시 보장 */
   .dash-rail {
     padding: 5px 10px;
-    gap: 2px;
+    gap: 1px;
   }
   .dash-rail-head {
-    gap: 6px;
+    gap: 4px;
   }
   .dash-rail-head h2 {
-    font-size: 11.5px;
+    font-size: 12px;
+    line-height: 1.15;
+  }
+  .dash-rail-count {
+    padding: 1px 6px;
+    font-size: 11px;
     line-height: 1.15;
   }
   .dash-rail-status {
-    padding: 2px 7px;
-    gap: 2px 8px;
-    font-size: 10.5px;
-    line-height: 1.2;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    gap: 0 8px;
+    font-size: 11px;
+    line-height: 1.15;
   }
   .dash-rail-status-links {
-    gap: 4px 8px;
+    gap: 0 10px;
   }
   .dash-rail-status .text-link {
-    font-size: 10px;
-    line-height: 1.2;
+    font-size: 11px;
+    min-height: 24px;
   }
   .dash-todo-section {
-    gap: 2px;
+    gap: 1px;
   }
   .dash-todo-item {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: 1px 5px;
-    padding: 2px 0;
+    align-items: center;
+    gap: 0 5px;
+    padding: 1px 0;
+    max-width: 100%;
   }
   .dash-todo-top {
-    gap: 3px;
+    display: contents;
+  }
+  .dash-todo-sev,
+  .dash-todo-env,
+  .dash-alert-repeat,
+  .dash-todo-time {
+    font-size: 11px;
+    line-height: 1.15;
+  }
+  .dash-todo-time {
+    margin-left: 0;
   }
   .dash-todo-body {
     display: contents;
   }
   .dash-todo-body strong,
   .dash-todo-alert-link {
-    font-size: 10.5px;
+    font-size: 11px;
     line-height: 1.15;
-  }
-  .dash-todo-item:not(.dash-alert) .dash-todo-body p {
-    display: none;
+    max-width: 100%;
   }
   .dash-todo-body p {
-    flex-basis: 100%;
-    font-size: 9.5px;
+    flex: 1 1 90px;
+    min-width: 0;
+    max-width: 100%;
+    font-size: 11px;
     line-height: 1.15;
     display: -webkit-box;
     -webkit-line-clamp: 1;
@@ -1206,73 +1221,89 @@
   }
   .dash-todo-link {
     margin-top: 0;
-    font-size: 9.5px;
-    line-height: 1.15;
+    font-size: 11px;
+    min-height: 24px;
+  }
+  .dash-todo-more {
+    padding-top: 1px;
+    font-size: 11px;
   }
   .dash-hero-card {
-    padding: 7px 11px;
-    gap: 3px;
+    padding: 6px 10px;
+    gap: 2px;
   }
   .dash-hero-head {
-    gap: 1px 8px;
+    gap: 0 6px;
   }
   .dash-hero-title h2 {
     font-size: 13px;
     line-height: 1.15;
   }
+  .dash-env-pill {
+    padding: 1px 7px;
+    font-size: 11px;
+    line-height: 1.15;
+  }
   .dash-hero-links {
-    gap: 3px 10px;
+    gap: 0 10px;
   }
   .dash-hero-links .text-link {
-    font-size: 10px;
-    line-height: 1.15;
+    font-size: 11px;
+    min-height: 24px;
   }
   .dash-hero-balance {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
-    gap: 2px 8px;
+    gap: 0 8px;
+  }
+  .dash-hero-label {
+    font-size: 11px;
+  }
+  .dash-hero-label small {
+    font-size: 11px;
   }
   .dash-hero-figure {
     font-size: 30px;
-    line-height: 1.0;
+    line-height: 1.05;
   }
   .dash-hero-metrics {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 2px 6px;
-    padding: 3px 0;
+    grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.05fr) minmax(0, 1.53fr);
+    gap: 2px 5px;
+    padding: 2px 0;
   }
   .dash-hero-metrics dt {
-    font-size: 9px;
+    font-size: 11px;
     margin-bottom: 0;
+    line-height: 1.15;
   }
   .dash-hero-metrics dt small {
-    display: none;
+    font-size: 11px;
   }
   .dash-hero-metrics dd {
-    font-size: 10.5px;
+    font-size: 11px;
     line-height: 1.15;
   }
   .dash-hero-notices {
-    padding: 4px 8px;
+    padding: 3px 8px;
     gap: 2px 8px;
   }
   .dash-hero-stamps {
-    font-size: 9px;
+    font-size: 11px;
     line-height: 1.15;
     gap: 0 8px;
   }
   .dash-holdings {
-    gap: 2px;
+    gap: 1px;
   }
   .dash-subhead h3 {
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.15;
   }
   .dash-subhead .text-link {
-    font-size: 10px;
-    line-height: 1.15;
+    font-size: 11px;
+    min-height: 24px;
   }
   .dash-detail-stats {
     grid-template-columns: minmax(0, 1fr);
@@ -1281,15 +1312,26 @@
   .dash-holding-row {
     padding: 2px 0;
   }
+  .dash-holding-name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 6px;
+  }
+  .dash-holding-nums {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
   .dash-holding-name strong,
   .dash-holding-nums {
-    font-size: 11px;
-    line-height: 1.15;
+    font-size: 12px;
+    line-height: 1.2;
   }
   .dash-holding-name small,
   .dash-holding-rate {
-    font-size: 9.5px;
-    line-height: 1.15;
+    font-size: 11px;
+    line-height: 1.2;
   }
   /* 모바일 390px: 보유 종목 상위 2행 노출 */
   .dash-holding-row:nth-child(n + 3) {

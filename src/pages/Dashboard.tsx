@@ -168,7 +168,36 @@ export function Dashboard() {
 
   // 순수 React 세션 메모리 UI 상태 (서버 쓰기 0건, 재진입·새로고침 시 항상 KIS 모의 기본 복귀)
   const [primaryEnv, setPrimaryEnv] = useState<DashboardPrimaryEnv>('kis');
+  // 반응형(<=1040px) 여부에 따라 시각 순서와 DOM/Tab 포커스 순서를 100% 일치시킨다.
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 1040px)').matches
+      : false,
+  );
+  // 모바일(<=700px)에서는 첫 화면 가독성(>=11px · 링크 >=24px)과 히어로 동시 노출을 위해 오늘 할 일을 상위 2건으로 압축한다.
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 700px)').matches
+      : false,
+  );
   const [helpOpen, setHelpOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mqCompact = window.matchMedia('(max-width: 1040px)');
+    const mqMobile = window.matchMedia('(max-width: 700px)');
+    const sync = () => {
+      setIsCompactViewport(mqCompact.matches);
+      setIsMobileViewport(mqMobile.matches);
+    };
+    sync();
+    mqCompact.addEventListener('change', sync);
+    mqMobile.addEventListener('change', sync);
+    return () => {
+      mqCompact.removeEventListener('change', sync);
+      mqMobile.removeEventListener('change', sync);
+    };
+  }, []);
   const helpPanelId = useId();
   const helpToggleRef = useRef<HTMLButtonElement>(null);
   const backupDetailsRef = useRef<HTMLDetailsElement>(null);
@@ -339,9 +368,9 @@ export function Dashboard() {
       radarItems,
       dedupedAlerts,
       morningPlan,
-      maxItems: 3,
+      maxItems: isMobileViewport ? 2 : 3,
     }),
-    [available, radarItems, dedupedAlerts, morningPlan],
+    [available, radarItems, dedupedAlerts, morningPlan, isMobileViewport],
   );
 
   // 3상태 분리 금액 모델 ('0원' / '미확인' / '평가 불가')
@@ -442,454 +471,500 @@ export function Dashboard() {
   const isKisPrimary = primaryEnv === 'kis';
   const kisHasUnresolved = Boolean(paperRisk && paperRisk.unresolvedCount > 0);
   const activeHoldings = isKisPrimary ? kisTopHoldings : demoTopHoldings;
-  const hasMobileSafetyPriority = !available || state.risk.halted || dedupedAlerts.length > 0 || kisHasUnresolved;
+  // N1: 알림 0건이어도 긴급·주의 레이더(KIS 당일 손실 한도 도달·전략 불명 등) 발생 시 모바일 최상단 승격
+  const hasMobileSafetyPriority = (
+    !available
+    || state.risk.halted
+    || dedupedAlerts.length > 0
+    || kisHasUnresolved
+    || todayTodo.urgentCount > 0
+    || todayTodo.items.some(item => item.severity === 'urgent' || item.severity === 'warn')
+  );
   const isDemoKisWarn = !isKisPrimary && (kisHasUnresolved || !currentBalance || !ordersFresh.ordersKnown);
-  const heroGridModifier = isDemoKisWarn
-    ? ' is-demo-kis-warn'
-    : hasMobileSafetyPriority
-      ? ' is-priority'
-      : ' is-calm';
 
+  // N2: 잘린 error 알림이 경보·긴급 양쪽에 2중 집계되지 않도록 비중복/부분집합 문구로 분리
   const overflowSummaryText = (() => {
-    if (todayTodo.overflowAlertCount > 0 && todayTodo.overflowUrgentCount > 0) {
-      return `외 ${todayTodo.overflowAlertCount}종 경보 · 긴급 ${todayTodo.overflowUrgentCount}건 더 있음`;
+    if (todayTodo.overflowAlertCount > 0 && todayTodo.overflowRadarUrgentCount > 0) {
+      return `외 ${todayTodo.overflowAlertCount}종 경보 · 긴급 조치 ${todayTodo.overflowRadarUrgentCount}건 더 있음`;
     }
     if (todayTodo.overflowAlertCount > 0) {
-      return `외 ${todayTodo.overflowAlertCount}종 경보 더 있음`;
+      return todayTodo.overflowUrgentCount > 0
+        ? `외 ${todayTodo.overflowAlertCount}종 경보 더 있음 (긴급 ${todayTodo.overflowUrgentCount}건 포함)`
+        : `외 ${todayTodo.overflowAlertCount}종 경보 더 있음`;
     }
     if (todayTodo.overflowUrgentCount > 0) {
-      return `외 긴급 ${todayTodo.overflowUrgentCount}건 더 있음`;
+      return `외 긴급 조치 ${todayTodo.overflowUrgentCount}건 더 있음`;
     }
     return '';
   })();
 
-  return (
-    <div className="dash-home">
-      {/* 1스크린 65:35 비대칭 메인 (Desktop 65:35 4-area Grid / Mobile 안전 경고 우선 배치) */}
-      <div className={`dash-hero-grid${heroGridModifier}`}>
-        {isKisPrimary ? (
-          <section className="dash-hero-card" aria-label="KIS 계좌 요약">
-            <header className="dash-hero-head">
-              <div className="dash-hero-title">
-                <h2>KIS 모의 계좌</h2>
-                <span className={`dash-env-pill ${currentBalance ? 'ok' : 'warn'}`}>
-                  REST · {available ? phaseLabels[connection.status.phase] : '로컬 상태 미확인'}
-                </span>
-              </div>
-              <div className="dash-hero-links">
-                <PageLink to="/paper">KIS 주문 대조</PageLink>
-                <PageLink to="/strategies?environment=kis-paper">KIS 전략 평가 확인</PageLink>
-              </div>
-            </header>
+  const heroCard = isKisPrimary ? (
+    <section className="dash-hero-card" aria-label="KIS 계좌 요약">
+      <header className="dash-hero-head">
+        <div className="dash-hero-title">
+          <h2>KIS 모의 계좌</h2>
+          <span className={`dash-env-pill ${currentBalance ? 'ok' : 'warn'}`}>
+            REST · {available ? phaseLabels[connection.status.phase] : '로컬 상태 미확인'}
+          </span>
+        </div>
+        <div className="dash-hero-links">
+          <PageLink to="/paper">KIS 주문 대조</PageLink>
+          <PageLink to="/strategies?environment=kis-paper">KIS 전략 평가 확인</PageLink>
+        </div>
+      </header>
 
-            <div className="dash-hero-balance">
-              <span className="dash-hero-label">총 평가자산 <small>화면 합계</small></span>
-              <strong className={`dash-hero-figure${kisTotalDisplay.kind !== 'confirmed' ? ' is-muted' : ''}`}>
-                {kisTotalDisplay.text}
-              </strong>
-            </div>
+      <div className="dash-hero-balance">
+        <span className="dash-hero-label">총 평가자산 <small>화면 합계</small></span>
+        <strong className={`dash-hero-figure${kisTotalDisplay.kind !== 'confirmed' ? ' is-muted' : ''}`}>
+          {kisTotalDisplay.text}
+        </strong>
+      </div>
 
-            <dl className="dash-hero-metrics">
-              <div>
-                <dt>평가손익</dt>
-                <dd className={`number ${kisProfitDisplay.tone}`}>{kisProfitDisplay.text}</dd>
-              </div>
-              <div>
-                <dt>주문가능현금 <small>KIS 예수금 기준</small></dt>
-                <dd className="number">{kisCashDisplay.text}</dd>
-              </div>
-              <div>
-                <dt>당일 주문</dt>
-                <dd className="number">
-                  {ordersFresh.ordersKnown ? `미체결 ${ordersFresh.pendingCount}건` : '미체결 미확인'}
-                  {' · '}
-                  <strong className={kisHasUnresolved ? 'dash-warn-strong' : undefined}>
-                    {available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}
-                  </strong>
-                </dd>
-              </div>
-            </dl>
-
-            {(kis && !currentBalance) || connection.status.error || (kis && kis.unpriced > 0) || !currentBalance ? (
-              <div className="dash-hero-notices" role="status">
-                {kis && !currentBalance && <p className="dash-inline-warn">이전 전체 성공값 · 최신 아님</p>}
-                {connection.status.error && <p className="dash-inline-warn">{connection.status.error}</p>}
-                {kis && kis.unpriced > 0 && (
-                  <p className="dash-inline-warn">현재가 누락 {kis.unpriced}종목 · 전체 합계 평가 불가</p>
-                )}
-                {!currentBalance && (
-                  <PageLink to="/settings">{available ? 'KIS 연결 원인 확인' : '연결·설정 확인'}</PageLink>
-                )}
-              </div>
-            ) : null}
-
-            <div className="dash-hero-stamps">
-              <span>잔고 최종 전체 성공 {confirmedAt(connection.status.lastSuccessAt)}</span>
-              <span>주문 최종 전체 성공 {confirmedAt(paperRisk?.orders?.observedAt)}</span>
-            </div>
-
-            <div className="dash-holdings">
-              <div className="dash-subhead">
-                <h3>보유 종목 상위 {activeHoldings.totalCount > 0 ? `(${activeHoldings.totalCount}종목)` : ''}</h3>
-                <Link className="text-link" to="/portfolio?environment=kis-paper">
-                  전체 보유 보기
-                  <ArrowRight size={14} aria-hidden="true" />
-                </Link>
-              </div>
-              {activeHoldings.rows.length > 0 ? (
-                <ul className="dash-holding-list" aria-label="KIS 보유 종목 상위">
-                  {activeHoldings.rows.map(row => (
-                    <li key={row.code} className="dash-holding-row">
-                      <Link className="dash-holding-name" to={`/paper?code=${encodeURIComponent(row.code)}`}>
-                        <strong>{row.name}</strong>
-                        <small>{row.code} · {row.qty.toLocaleString('ko-KR')}주</small>
-                      </Link>
-                      <div className="dash-holding-nums">
-                        <span className="number">{formatMoney(row.value)}</span>
-                        <span className={`number dash-holding-rate ${row.returnTone}`}>{row.returnRateText}</span>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="dash-holding-empty">
-                  {kis ? '보유 종목이 없습니다.' : '전체 잔고 확인 후 보유 상위 종목을 표시합니다.'}
-                </p>
-              )}
-            </div>
-
-            <details className="dash-hero-details">
-              <summary>KIS 잔고와 전략 상세</summary>
-              <DataStatusLine label="대시보드 KIS 조회 상태" status={connection.status} showPages />
-              {kis ? (
-                <div className="dash-detail-stats">
-                  <Stat label="보유 평가손익" value={kisProfitDisplay.text} tone={kisProfitDisplay.tone || undefined} sub="원본 평균가 기준 · 비용 전" />
-                  <Stat label="KIS 모의 예수금" value={kisCashDisplay.text} sub="주문 가능 금액이 아닙니다" />
-                  <Stat label="주식·ETF 평가액" value={formatMoney(kis.invested)} sub="양수 보유수량 × 현재가" />
-                </div>
-              ) : (
-                <p className="dash-detail-note">전체 잔고 조회 전에는 금액을 표시하지 않습니다.</p>
-              )}
-              <p className="dash-detail-note">
-                주문 전체 대조 후 60초가 지나면 미체결 여부는 미확인입니다. 불명·전송 중 건수는 로컬 원장을 기준으로 합니다.
-              </p>
-              <section className="dash-strategy-box" aria-label="KIS 전략 현황">
-                <h4>KIS 실행 전략</h4>
-                <p>
-                  {available ? `${kisStrategies.filter(s => s.active).length} / ${kisStrategies.length}` : '미확인'}
-                  {' · '}
-                  {!available
-                    ? '상태 미확인'
-                    : realtimeGate.ready
-                      ? '실시간 입력 준비'
-                      : `실시간 입력 차단 · ${realtime?.message ?? '실시간 미확인'}`}
-                </p>
-                {available && !kisStrategies.length && <p>저장된 KIS 전략 없음</p>}
-                {hasLocalSnapshot && kisStrategies.map(s => (
-                  <p key={s.id}>
-                    {s.name} · {available ? (s.active ? '실행 중' : '정지') : '이전 확인값'} · revision {s.revision ?? 1} ·{' '}
-                    {s.evaluations?.[0]
-                      ? `${{ buy: '매수', sell: '매도', hold: '관망' }[s.evaluations[0].signal]} · ${s.evaluations[0].reason}`
-                      : '평가 기록 없음'}
-                    {s.evaluations?.[0] && <> · 평가 {confirmedAt(s.evaluations[0].at)}</>}
-                  </p>
-                ))}
-              </section>
-              <div className="dash-detail-links">
-                {currentBalance && <PageLink to="/settings">KIS 연결 설정</PageLink>}
-                <PageLink to="/portfolio?environment=kis-paper">계좌 상세</PageLink>
-              </div>
-            </details>
-          </section>
-        ) : (
-          <section className="dash-hero-card is-demo" aria-label="DEMO 계좌 요약">
-            <header className="dash-hero-head">
-              <div className="dash-hero-title">
-                <h2>DEMO 계좌</h2>
-                <span className="dash-env-pill demo-fixed">DEMO 합성</span>
-              </div>
-              <div className="dash-hero-links">
-                <PageLink to="/orders">DEMO 주문 확인</PageLink>
-                <PageLink to="/strategies?environment=demo">DEMO 전략 확인</PageLink>
-              </div>
-            </header>
-
-            <div className="dash-hero-balance">
-              <span className="dash-hero-label">총 평가자산 <small>합성 시나리오 · 로컬 원장</small></span>
-              <strong className={`dash-hero-figure${demoTotalDisplay.kind !== 'confirmed' ? ' is-muted' : ''}`}>
-                {demoTotalDisplay.text}
-              </strong>
-            </div>
-
-            <dl className="dash-hero-metrics">
-              <div>
-                <dt>평가손익</dt>
-                <dd className={`number ${demoProfitDisplay.tone}`}>{demoProfitDisplay.text}</dd>
-              </div>
-              <div>
-                <dt>주문가능현금 <small>예약액 제외</small></dt>
-                <dd className="number">{demoAvailableCashDisplay.text}</dd>
-              </div>
-              <div>
-                <dt>미체결 주문</dt>
-                <dd className="number">미체결 {available ? `${demoRisk.pendingCount}건` : '미확인'}</dd>
-              </div>
-            </dl>
-
-            {(!available || (hasLocalSnapshot && demo.unpriced > 0)) && (
-              <div className="dash-hero-notices" role="status">
-                {!available && <p className="dash-inline-warn">{localNotice}{status.error && ` · ${status.error}`}</p>}
-                {hasLocalSnapshot && demo.unpriced > 0 && (
-                  <p className="dash-inline-warn">현재가 누락 {demo.unpriced}종목 · 전체 합계 평가 불가</p>
-                )}
-              </div>
-            )}
-
-            <div className="dash-hero-stamps">
-              <span>로컬 확인 {confirmedAt(status.lastSuccessAt)}</span>
-            </div>
-
-            <div className="dash-holdings">
-              <div className="dash-subhead">
-                <h3>보유 종목 상위 {activeHoldings.totalCount > 0 ? `(${activeHoldings.totalCount}종목)` : ''}</h3>
-                <Link className="text-link" to="/portfolio?environment=demo">
-                  전체 보유 보기
-                  <ArrowRight size={14} aria-hidden="true" />
-                </Link>
-              </div>
-              {activeHoldings.rows.length > 0 ? (
-                <ul className="dash-holding-list" aria-label="DEMO 보유 종목 상위">
-                  {activeHoldings.rows.map(row => (
-                    <li key={row.code} className="dash-holding-row">
-                      <Link className="dash-holding-name" to={`/trade?mode=demo&code=${encodeURIComponent(row.code)}`}>
-                        <strong>{row.name}</strong>
-                        <small>{row.code} · {row.qty.toLocaleString('ko-KR')}주</small>
-                      </Link>
-                      <div className="dash-holding-nums">
-                        <span className="number">{formatMoney(row.value)}</span>
-                        <span className={`number dash-holding-rate ${row.returnTone}`}>{row.returnRateText}</span>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="dash-holding-empty">
-                  {hasLocalSnapshot ? 'DEMO 보유 종목이 없습니다.' : '로컬 상태 확인 후 보유 상위 종목을 표시합니다.'}
-                </p>
-              )}
-            </div>
-
-            <details className="dash-hero-details">
-              <summary>DEMO 잔고와 전략 상세</summary>
-              <DataStatusLine label="대시보드 DEMO 조회 상태" status={status} />
-              <div className="stats-grid three dash-detail-stats">
-                <Stat label="보유 평가손익" value={demoProfitDisplay.text} tone={demoProfitDisplay.tone || undefined} sub="수수료 차감 전 평가손익" />
-                <Stat label="보유 현금" value={hasLocalSnapshot ? formatMoney(demo.cash) : '미확인'} sub="예약액은 현금에서 아직 차감되지 않음" />
-                <Stat label="실행 전략" value={available ? `${demoStrategies.filter(s => s.active).length} / ${demoStrategies.length}` : '미확인'} sub="로컬 봉 재생 시 평가" />
-              </div>
-              <p className="dash-detail-note">
-                DEMO 주문 가능액은 보유 현금에서 미체결 매수 예약액(지정가 × 수량 + 예상 수수료)을 제외합니다. 현금은 체결 시 차감됩니다.
-              </p>
-            </details>
-          </section>
-        )}
-
-        {/* 금액 미노출 저채도 보조 환경 1줄 스트립 (KIS ↔ DEMO 대칭 안전·시각·복구 근거 유지) */}
-        {isKisPrimary ? (
-          <section className="dash-env-strip" aria-label="DEMO 계좌 요약">
-            <div className="dash-env-strip-main">
-              <span className="dash-strip-pill">[DEMO 합성]</span>
-              <span className="dash-strip-status">
-                {!available
-                  ? `${localNotice} · 미체결 미확인`
-                  : demo.unpriced > 0
-                    ? `현재가 누락 ${demo.unpriced}종목 · 미체결 ${demoRisk.pendingCount}건`
-                    : demoRisk.pendingCount > 0
-                      ? `정상 · 미체결 ${demoRisk.pendingCount}건`
-                      : '정상 · 미체결 0건'}
-              </span>
-            </div>
-            <div className="dash-env-strip-actions">
-              <Link className="text-link" to="/orders">DEMO 주문 확인</Link>
-              <Link className="text-link" to="/strategies?environment=demo">DEMO 전략 확인</Link>
-              <button
-                type="button"
-                className="button secondary dash-env-switch"
-                onClick={() => handleSwitchEnv('demo')}
-              >
-                <ArrowLeftRight size={14} aria-hidden="true" />
-                DEMO로 전환
-              </button>
-            </div>
-          </section>
-        ) : (
-          <section
-            className={`dash-env-strip${kisHasUnresolved || !currentBalance || !ordersFresh.ordersKnown ? ' is-warn' : ''}`}
-            aria-label="KIS 계좌 요약"
-          >
-            <div className="dash-env-strip-main">
-              <div className="dash-strip-primary-line">
-                <span className="dash-strip-pill kis">[KIS 모의]</span>
-                <span className="dash-strip-status">
-                  REST · {available ? phaseLabels[connection.status.phase] : '로컬 상태 미확인'}
-                  {!kis ? ' · 잔고 미확인' : !currentBalance ? ' · 이전 전체 성공값 · 최신 아님' : ''}
-                  {' · '}
-                  {ordersFresh.ordersKnown ? `미체결 ${ordersFresh.pendingCount}건` : '미체결 미확인'}
-                  {' · '}
-                  <strong className={kisHasUnresolved ? 'dash-warn-strong' : undefined}>
-                    {available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}
-                  </strong>
-                  {(!currentBalance || !ordersFresh.ordersKnown || kisHasUnresolved) && (
-                    <span className="dash-strip-alert"> · 주문 대조 필요</span>
-                  )}
-                </span>
-              </div>
-              <div className="dash-strip-stamps">
-                <span>잔고 최종 전체 성공 {confirmedAt(connection.status.lastSuccessAt)}</span>
-                <span>주문 최종 전체 성공 {confirmedAt(paperRisk?.orders?.observedAt)}</span>
-              </div>
-            </div>
-            <div className="dash-env-strip-actions">
-              <Link className="text-link" to="/paper">KIS 주문 대조</Link>
-              <Link className="text-link" to="/strategies?environment=kis-paper">KIS 전략 평가 확인</Link>
-              <Link className="text-link" to="/settings">
-                {!currentBalance ? (available ? 'KIS 연결 원인 확인' : '연결·설정 확인') : 'KIS 연결 설정'}
-              </Link>
-              <button
-                type="button"
-                className="button primary dash-env-switch"
-                onClick={() => handleSwitchEnv('kis')}
-              >
-                <ArrowLeftRight size={14} aria-hidden="true" />
-                KIS로 돌아가기
-              </button>
-            </div>
-          </section>
-        )}
-
-        {/* 우 35% 상단: 오늘 할 일 (중요 알림 + 거래 상태 + 중복 제거 최대 3건) */}
-        <aside className="dash-rail" aria-label="오늘 할 일">
-          <header className="dash-rail-head">
-            <h2>오늘 할 일</h2>
-            <Badge tone={!available ? 'neutral' : todayTodo.urgentCount > 0 || todayTodo.warnCount > 0 ? 'neutral' : 'teal'}>
-              {!available
-                ? '상태 미확인'
-                : todayTodo.urgentCount > 0
-                  ? `긴급 ${todayTodo.urgentCount}`
-                  : todayTodo.warnCount > 0
-                    ? `주의 ${todayTodo.warnCount}`
-                    : '정상'}
-            </Badge>
-          </header>
-
-          <section className="dash-rail-status" aria-label="대시보드 거래 상태">
-            <strong className={!available || state.risk.halted ? 'dash-warn-strong' : undefined}>
-              {!available ? '상태 미확인 · 신규 작업 차단' : state.risk.halted ? '신규 주문 정지' : '긴급정지 꺼짐'}
+      <dl className="dash-hero-metrics">
+        <div>
+          <dt>평가손익</dt>
+          <dd className={`number ${kisProfitDisplay.tone}`}>{kisProfitDisplay.text}</dd>
+        </div>
+        <div>
+          <dt title="KIS 예수금 기준">주문가능현금 <small>예수금</small></dt>
+          <dd className="number">{kisCashDisplay.text}</dd>
+        </div>
+        <div>
+          <dt>당일 주문</dt>
+          <dd className="number">
+            {ordersFresh.ordersKnown ? `미체결 ${ordersFresh.pendingCount}건` : '미체결 미확인'}
+            {' · '}
+            <strong className={kisHasUnresolved ? 'dash-warn-strong' : undefined}>
+              {available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}
             </strong>
-            <div className="dash-rail-status-links">
-              <PageLink to="/risk">위험·정지 원인 확인</PageLink>
-              <PageLink to="/alerts">전체 알림</PageLink>
-            </div>
-            {!dedupedAlerts.length && (
-              <span className="dash-rail-no-alerts">
-                {available ? '현재 표시할 중요 알림 없음' : '중요 알림 미확인'}
-              </span>
-            )}
-          </section>
+          </dd>
+        </div>
+      </dl>
 
-          <section
-            className="dash-todo-section"
-            aria-label={dedupedAlerts.length > 0 ? '중요 알림' : '오늘 할 일 목록'}
-          >
-            <ol className="dash-todo-list">
-              {todayTodo.items.map(item => (
-                <li
-                  key={item.id}
-                  className={`dash-todo-item sev-${item.severity}${item.kind === 'alert' ? ' dash-alert' : ''}`}
-                >
-                  <div className="dash-todo-top">
-                    <span className={`dash-todo-sev sev-${item.severity}`}>{item.severityLabel}</span>
-                    <span className="dash-todo-env">{item.envLabel}</span>
-                    {item.kind === 'alert' && item.alertCount && item.alertCount > 1 && (
-                      <span className="dash-alert-repeat" aria-label={`${item.alertCount}회 반복`}>
-                        ×{item.alertCount}
-                      </span>
-                    )}
-                    {item.kind === 'alert' && item.alertTime && (
-                      <span className="dash-todo-time">{confirmedAt(item.alertTime)}</span>
-                    )}
-                  </div>
-                  {item.kind === 'alert' ? (
-                    <div className="dash-todo-body">
-                      <Link className="dash-todo-alert-link" to={item.to}>{item.linkLabel}</Link>
-                      <p>{item.detail}</p>
-                    </div>
-                  ) : (
-                    <div className="dash-todo-body">
-                      <strong>{item.title}</strong>
-                      <p>{item.detail}</p>
-                      <Link className="text-link dash-todo-link" to={item.to}>
-                        {item.linkLabel}
-                        <ArrowRight size={13} aria-hidden="true" />
-                      </Link>
-                    </div>
-                  )}
-                </li>
-              ))}
-            </ol>
-            {overflowSummaryText && (
-              <div className="dash-todo-more">
-                <span>{overflowSummaryText}</span>
-                <Link className="text-link" to="/alerts">전체 알림 보기</Link>
-              </div>
-            )}
-            {!available && dedupedAlerts.length > 0 && (
-              <strong className="dash-inline-warn">알림 최신 상태 미확인</strong>
-            )}
-          </section>
-        </aside>
+      {(kis && !currentBalance) || connection.status.error || (kis && kis.unpriced > 0) || !currentBalance ? (
+        <div className="dash-hero-notices" role="status">
+          {kis && !currentBalance && <p className="dash-inline-warn">이전 전체 성공값 · 최신 아님</p>}
+          {connection.status.error && <p className="dash-inline-warn">{connection.status.error}</p>}
+          {kis && kis.unpriced > 0 && (
+            <p className="dash-inline-warn">현재가 누락 {kis.unpriced}종목 · 전체 합계 평가 불가</p>
+          )}
+          {!currentBalance && (
+            <PageLink to="/settings">{available ? 'KIS 연결 점검' : '연결·설정 확인'}</PageLink>
+          )}
+        </div>
+      ) : null}
 
-        {/* 우 35% 하단: 장전 운용 계획 1줄 요약 + 빠른 진입 2버튼 */}
-        <div className="dash-rail-bottom">
-          <section className={`dash-morning-line tone-${morningPlan.tone}`} aria-label="장전 운용 계획 요약">
-            <div className="dash-morning-meta">
-              <span className="dash-morning-tag">장전 계획</span>
-              <span className={`dash-morning-badge tone-${morningPlan.tone}`}>{morningPlan.badgeLabel}</span>
-            </div>
-            <p className="dash-morning-text">{morningPlan.summaryText}</p>
-            <Link className="text-link dash-morning-link" to={morningPlan.to}>
-              {morningPlan.linkLabel}
-              <ArrowRight size={13} aria-hidden="true" />
-            </Link>
-          </section>
+      <div className="dash-hero-stamps">
+        <span>잔고 최종 전체 성공 {confirmedAt(connection.status.lastSuccessAt)}</span>
+        <span>주문 최종 전체 성공 {confirmedAt(paperRisk?.orders?.observedAt)}</span>
+      </div>
 
-          <div className="dash-quick-cta" role="group" aria-label="빠른 진입">
-            {isKisPrimary ? (
-              <>
-                <Link to="/trade" className="button primary">
-                  트레이딩
-                  <ArrowRight size={15} aria-hidden="true" />
+      <div className="dash-holdings">
+        <div className="dash-subhead">
+          <h3>보유 종목 상위 {activeHoldings.totalCount > 0 ? `(${activeHoldings.totalCount}종목)` : ''}</h3>
+          <Link className="text-link dash-safe-link" to="/portfolio?environment=kis-paper">
+            전체 보유 보기
+            <ArrowRight size={14} aria-hidden="true" />
+          </Link>
+        </div>
+        {activeHoldings.rows.length > 0 ? (
+          <ul className="dash-holding-list" aria-label="KIS 보유 종목 상위">
+            {activeHoldings.rows.map(row => (
+              <li key={row.code} className="dash-holding-row">
+                <Link className="dash-holding-name" to={`/paper?code=${encodeURIComponent(row.code)}`}>
+                  <strong>{row.name}</strong>
+                  <small>{row.code} · {row.qty.toLocaleString('ko-KR')}주</small>
                 </Link>
-                <Link to="/paper" className="button secondary">
-                  KIS 모의 매매
-                  <ArrowRight size={15} aria-hidden="true" />
-                </Link>
-              </>
-            ) : (
-              <>
-                <Link to="/trade?mode=demo" className="button primary">
-                  DEMO 트레이딩
-                  <ArrowRight size={15} aria-hidden="true" />
-                </Link>
-                <Link to="/paper" className="button secondary">
-                  KIS 모의 매매
-                  <ArrowRight size={15} aria-hidden="true" />
-                </Link>
-              </>
-            )}
+                <div className="dash-holding-nums">
+                  <span className="number">{formatMoney(row.value)}</span>
+                  <span className={`number dash-holding-rate ${row.returnTone}`}>{row.returnRateText}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="dash-holding-empty">
+            {kis ? '보유 종목이 없습니다.' : '전체 잔고 확인 후 보유 상위 종목을 표시합니다.'}
+          </p>
+        )}
+      </div>
+
+      <details className="dash-hero-details">
+        <summary>KIS 잔고와 전략 상세</summary>
+        <DataStatusLine label="대시보드 KIS 조회 상태" status={connection.status} showPages />
+        {kis ? (
+          <div className="dash-detail-stats">
+            <Stat label="보유 평가손익" value={kisProfitDisplay.text} tone={kisProfitDisplay.tone || undefined} sub="원본 평균가 기준 · 비용 전" />
+            <Stat label="KIS 모의 예수금" value={kisCashDisplay.text} sub="주문 가능 금액이 아닙니다" />
+            <Stat label="주식·ETF 평가액" value={formatMoney(kis.invested)} sub="양수 보유수량 × 현재가" />
           </div>
+        ) : (
+          <p className="dash-detail-note">전체 잔고 조회 전에는 금액을 표시하지 않습니다.</p>
+        )}
+        <p className="dash-detail-note">
+          주문 전체 대조 후 60초가 지나면 미체결 여부는 미확인입니다. 불명·전송 중 건수는 로컬 원장을 기준으로 합니다.
+        </p>
+        <section className="dash-strategy-box" aria-label="KIS 전략 현황">
+          <h4>KIS 실행 전략</h4>
+          <p>
+            {available ? `${kisStrategies.filter(s => s.active).length} / ${kisStrategies.length}` : '미확인'}
+            {' · '}
+            {!available
+              ? '상태 미확인'
+              : realtimeGate.ready
+                ? '실시간 입력 준비'
+                : `실시간 입력 차단 · ${realtime?.message ?? '실시간 미확인'}`}
+          </p>
+          {available && !kisStrategies.length && <p>저장된 KIS 전략 없음</p>}
+          {hasLocalSnapshot && kisStrategies.map(s => (
+            <p key={s.id}>
+              {s.name} · {available ? (s.active ? '실행 중' : '정지') : '이전 확인값'} · revision {s.revision ?? 1} ·{' '}
+              {s.evaluations?.[0]
+                ? `${{ buy: '매수', sell: '매도', hold: '관망' }[s.evaluations[0].signal]} · ${s.evaluations[0].reason}`
+                : '평가 기록 없음'}
+              {s.evaluations?.[0] && <> · 평가 {confirmedAt(s.evaluations[0].at)}</>}
+            </p>
+          ))}
+        </section>
+        <div className="dash-detail-links">
+          {currentBalance && <PageLink to="/settings">KIS 연결 설정</PageLink>}
+          <PageLink to="/portfolio?environment=kis-paper">계좌 상세</PageLink>
+        </div>
+      </details>
+    </section>
+  ) : (
+    <section className="dash-hero-card is-demo" aria-label="DEMO 계좌 요약">
+      <header className="dash-hero-head">
+        <div className="dash-hero-title">
+          <h2>DEMO 계좌</h2>
+          <span className="dash-env-pill demo-fixed">DEMO 합성</span>
+        </div>
+        <div className="dash-hero-links">
+          <PageLink to="/orders">DEMO 주문 확인</PageLink>
+          <PageLink to="/strategies?environment=demo">DEMO 전략 확인</PageLink>
+        </div>
+      </header>
+
+      <div className="dash-hero-balance">
+        <span className="dash-hero-label">총 평가자산 <small>합성 시나리오 · 로컬 원장</small></span>
+        <strong className={`dash-hero-figure${demoTotalDisplay.kind !== 'confirmed' ? ' is-muted' : ''}`}>
+          {demoTotalDisplay.text}
+        </strong>
+      </div>
+
+      <dl className="dash-hero-metrics">
+        <div>
+          <dt>평가손익</dt>
+          <dd className={`number ${demoProfitDisplay.tone}`}>{demoProfitDisplay.text}</dd>
+        </div>
+        <div>
+          <dt>주문가능현금 <small>예약액 제외</small></dt>
+          <dd className="number">{demoAvailableCashDisplay.text}</dd>
+        </div>
+        <div>
+          <dt>미체결 주문</dt>
+          <dd className="number">미체결 {available ? `${demoRisk.pendingCount}건` : '미확인'}</dd>
+        </div>
+      </dl>
+
+      {(!available || (hasLocalSnapshot && demo.unpriced > 0)) && (
+        <div className="dash-hero-notices" role="status">
+          {!available && <p className="dash-inline-warn">{localNotice}{status.error && ` · ${status.error}`}</p>}
+          {hasLocalSnapshot && demo.unpriced > 0 && (
+            <p className="dash-inline-warn">현재가 누락 {demo.unpriced}종목 · 전체 합계 평가 불가</p>
+          )}
+        </div>
+      )}
+
+      <div className="dash-hero-stamps">
+        <span>로컬 확인 {confirmedAt(status.lastSuccessAt)}</span>
+      </div>
+
+      <div className="dash-holdings">
+        <div className="dash-subhead">
+          <h3>보유 종목 상위 {activeHoldings.totalCount > 0 ? `(${activeHoldings.totalCount}종목)` : ''}</h3>
+          <Link className="text-link dash-safe-link" to="/portfolio?environment=demo">
+            전체 보유 보기
+            <ArrowRight size={14} aria-hidden="true" />
+          </Link>
+        </div>
+        {activeHoldings.rows.length > 0 ? (
+          <ul className="dash-holding-list" aria-label="DEMO 보유 종목 상위">
+            {activeHoldings.rows.map(row => (
+              <li key={row.code} className="dash-holding-row">
+                <Link className="dash-holding-name" to={`/trade?mode=demo&code=${encodeURIComponent(row.code)}`}>
+                  <strong>{row.name}</strong>
+                  <small>{row.code} · {row.qty.toLocaleString('ko-KR')}주</small>
+                </Link>
+                <div className="dash-holding-nums">
+                  <span className="number">{formatMoney(row.value)}</span>
+                  <span className={`number dash-holding-rate ${row.returnTone}`}>{row.returnRateText}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="dash-holding-empty">
+            {hasLocalSnapshot ? 'DEMO 보유 종목이 없습니다.' : '로컬 상태 확인 후 보유 상위 종목을 표시합니다.'}
+          </p>
+        )}
+      </div>
+
+      <details className="dash-hero-details">
+        <summary>DEMO 잔고와 전략 상세</summary>
+        <DataStatusLine label="대시보드 DEMO 조회 상태" status={status} />
+        <div className="stats-grid three dash-detail-stats">
+          <Stat label="보유 평가손익" value={demoProfitDisplay.text} tone={demoProfitDisplay.tone || undefined} sub="수수료 차감 전 평가손익" />
+          <Stat label="보유 현금" value={hasLocalSnapshot ? formatMoney(demo.cash) : '미확인'} sub="예약액은 현금에서 아직 차감되지 않음" />
+          <Stat label="실행 전략" value={available ? `${demoStrategies.filter(s => s.active).length} / ${demoStrategies.length}` : '미확인'} sub="로컬 봉 재생 시 평가" />
+        </div>
+        <p className="dash-detail-note">
+          DEMO 주문 가능액은 보유 현금에서 미체결 매수 예약액(지정가 × 수량 + 예상 수수료)을 제외합니다. 현금은 체결 시 차감됩니다.
+        </p>
+      </details>
+    </section>
+  );
+
+  // 금액 미노출 저채도 보조 환경 1줄 스트립 (KIS ↔ DEMO 대칭 안전·시각·복구 근거 유지)
+  const envStrip = isKisPrimary ? (
+    <section className="dash-env-strip" aria-label="DEMO 계좌 요약">
+      <div className="dash-env-strip-main">
+        <span className="dash-strip-pill">[DEMO 합성]</span>
+        <span className="dash-strip-status">
+          {!available
+            ? `${localNotice} · 미체결 미확인`
+            : demo.unpriced > 0
+              ? `현재가 누락 ${demo.unpriced}종목 · 미체결 ${demoRisk.pendingCount}건`
+              : demoRisk.pendingCount > 0
+                ? `정상 · 미체결 ${demoRisk.pendingCount}건`
+                : '정상 · 미체결 0건'}
+        </span>
+      </div>
+      <div className="dash-env-strip-actions">
+        <Link className="text-link dash-safe-link" to="/orders">DEMO 주문 확인</Link>
+        <Link className="text-link dash-safe-link" to="/strategies?environment=demo">DEMO 전략 확인</Link>
+        <button
+          type="button"
+          className="button secondary dash-env-switch"
+          onClick={() => handleSwitchEnv('demo')}
+        >
+          <ArrowLeftRight size={14} aria-hidden="true" />
+          DEMO로 전환
+        </button>
+      </div>
+    </section>
+  ) : (
+    <section
+      className={`dash-env-strip${kisHasUnresolved || !currentBalance || !ordersFresh.ordersKnown ? ' is-warn' : ''}`}
+      aria-label="KIS 계좌 요약"
+    >
+      <div className="dash-env-strip-main">
+        <div className="dash-strip-primary-line">
+          <span className="dash-strip-pill kis">[KIS 모의]</span>
+          <span className="dash-strip-status">
+            REST · {available ? phaseLabels[connection.status.phase] : '로컬 상태 미확인'}
+            {!kis ? ' · 잔고 미확인' : !currentBalance ? ' · 이전 전체 성공값 · 최신 아님' : ''}
+            {' · '}
+            {ordersFresh.ordersKnown ? `미체결 ${ordersFresh.pendingCount}건` : '미체결 미확인'}
+            {' · '}
+            <strong className={kisHasUnresolved ? 'dash-warn-strong' : undefined}>
+              {available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}
+            </strong>
+            {(!currentBalance || !ordersFresh.ordersKnown || kisHasUnresolved) && (
+              <span className="dash-strip-alert"> · 주문 대조 필요</span>
+            )}
+          </span>
+        </div>
+        <div className="dash-strip-stamps">
+          <span>잔고 최종 전체 성공 {confirmedAt(connection.status.lastSuccessAt)}</span>
+          <span>주문 최종 전체 성공 {confirmedAt(paperRisk?.orders?.observedAt)}</span>
         </div>
       </div>
+      <div className="dash-env-strip-actions">
+        <Link className="text-link dash-safe-link" to="/paper">KIS 주문 대조</Link>
+        <Link className="text-link dash-safe-link" to="/strategies?environment=kis-paper">KIS 전략 평가 확인</Link>
+        <Link className="text-link dash-safe-link" to="/settings">
+          {!currentBalance ? (available ? 'KIS 연결 점검' : '연결·설정 확인') : 'KIS 연결 설정'}
+        </Link>
+        <button
+          type="button"
+          className="button primary dash-env-switch"
+          onClick={() => handleSwitchEnv('kis')}
+        >
+          <ArrowLeftRight size={14} aria-hidden="true" />
+          KIS로 돌아가기
+        </button>
+      </div>
+    </section>
+  );
+
+  // 오늘 할 일 (거래 상태 + 중복 제거 중요 알림·레이더 최대 3건)
+  const railTop = (
+    <aside className="dash-rail" aria-label="오늘 할 일">
+      <header className="dash-rail-head">
+        <h2>오늘 할 일</h2>
+        <Badge tone={!available ? 'neutral' : todayTodo.urgentCount > 0 || todayTodo.warnCount > 0 ? 'neutral' : 'teal'}>
+          {!available
+            ? '상태 미확인'
+            : todayTodo.urgentCount > 0
+              ? `긴급 ${todayTodo.urgentCount}`
+              : todayTodo.warnCount > 0
+                ? `주의 ${todayTodo.warnCount}`
+                : '정상'}
+        </Badge>
+      </header>
+
+      <section className="dash-rail-status" aria-label="대시보드 거래 상태">
+        <strong className={!available || state.risk.halted ? 'dash-warn-strong' : undefined}>
+          {!available ? '상태 미확인 · 신규 작업 차단' : state.risk.halted ? '신규 주문 정지' : '긴급정지 꺼짐'}
+        </strong>
+        <div className="dash-rail-status-links">
+          <PageLink to="/risk">위험·정지 원인 확인</PageLink>
+          <PageLink to="/alerts">전체 알림</PageLink>
+        </div>
+        {!dedupedAlerts.length && (
+          <span className="dash-rail-no-alerts">
+            {available ? '현재 표시할 중요 알림 없음' : '중요 알림 미확인'}
+          </span>
+        )}
+      </section>
+
+      <section
+        className="dash-todo-section"
+        aria-label={dedupedAlerts.length > 0 ? '중요 알림' : '오늘 할 일 목록'}
+      >
+        <ol className="dash-todo-list">
+          {todayTodo.items.map(item => (
+            <li
+              key={item.id}
+              className={`dash-todo-item sev-${item.severity}${item.kind === 'alert' ? ' dash-alert' : ''}`}
+            >
+              <div className="dash-todo-top">
+                <span className={`dash-todo-sev sev-${item.severity}`}>{item.severityLabel}</span>
+                <span className="dash-todo-env">{item.envLabel}</span>
+                {item.kind === 'alert' && item.alertCount && item.alertCount > 1 && (
+                  <span className="dash-alert-repeat" aria-label={`${item.alertCount}회 반복`}>
+                    ×{item.alertCount}
+                  </span>
+                )}
+                {item.kind === 'alert' && item.alertTime && (
+                  <span className="dash-todo-time">{confirmedAt(item.alertTime)}</span>
+                )}
+              </div>
+              {item.kind === 'alert' ? (
+                <div className="dash-todo-body">
+                  <Link className="dash-todo-alert-link dash-safe-link" to={item.to}>{item.linkLabel}</Link>
+                  <p>{item.detail}</p>
+                </div>
+              ) : (
+                <div className="dash-todo-body">
+                  <strong>{item.title}</strong>
+                  <p>{item.detail}</p>
+                  <Link className="text-link dash-todo-link dash-safe-link" to={item.to}>
+                    {item.linkLabel}
+                    <ArrowRight size={13} aria-hidden="true" />
+                  </Link>
+                </div>
+              )}
+            </li>
+          ))}
+        </ol>
+        {overflowSummaryText && (
+          <div className="dash-todo-more">
+            <span>{overflowSummaryText}</span>
+            <Link className="text-link dash-safe-link" to="/alerts">전체 알림 보기</Link>
+          </div>
+        )}
+        {!available && dedupedAlerts.length > 0 && (
+          <strong className="dash-inline-warn">알림 최신 상태 미확인</strong>
+        )}
+      </section>
+    </aside>
+  );
+
+  // 장전 운용 계획 1줄 요약 + 빠른 진입 2버튼
+  const railBottom = (
+    <div className="dash-rail-bottom">
+      <section className={`dash-morning-line tone-${morningPlan.tone}`} aria-label="장전 운용 계획 요약">
+        <div className="dash-morning-meta">
+          <span className="dash-morning-tag">장전 계획</span>
+          <span className={`dash-morning-badge tone-${morningPlan.tone}`}>{morningPlan.badgeLabel}</span>
+        </div>
+        <p className="dash-morning-text">{morningPlan.summaryText}</p>
+        <Link className="text-link dash-morning-link dash-safe-link" to={morningPlan.to}>
+          {morningPlan.linkLabel}
+          <ArrowRight size={13} aria-hidden="true" />
+        </Link>
+      </section>
+
+      <div className="dash-quick-cta" role="group" aria-label="빠른 진입">
+        {isKisPrimary ? (
+          <>
+            <Link to="/trade" className="button primary">
+              트레이딩
+              <ArrowRight size={15} aria-hidden="true" />
+            </Link>
+            <Link to="/paper" className="button secondary">
+              KIS 모의 매매
+              <ArrowRight size={15} aria-hidden="true" />
+            </Link>
+          </>
+        ) : (
+          <>
+            <Link to="/trade?mode=demo" className="button primary">
+              DEMO 트레이딩
+              <ArrowRight size={15} aria-hidden="true" />
+            </Link>
+            <Link to="/paper" className="button secondary">
+              KIS 모의 매매
+              <ArrowRight size={15} aria-hidden="true" />
+            </Link>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="dash-home">
+      {/* N7(데스크톱 좌/우 독립 2열 비결합) · N6(모바일 시각=DOM=Tab 순서 일치) */}
+      {isCompactViewport ? (
+        <div className="dash-hero-stack">
+          {isDemoKisWarn ? (
+            <>
+              {railTop}
+              {envStrip}
+              {heroCard}
+              {railBottom}
+            </>
+          ) : hasMobileSafetyPriority ? (
+            <>
+              {railTop}
+              {heroCard}
+              {envStrip}
+              {railBottom}
+            </>
+          ) : (
+            <>
+              {heroCard}
+              {envStrip}
+              {railTop}
+              {railBottom}
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="dash-hero-grid">
+          <div className="dash-col-left">
+            {heroCard}
+            {envStrip}
+          </div>
+          <div className="dash-col-right">
+            {railTop}
+            {railBottom}
+          </div>
+        </div>
+      )}
 
       {/* 2단 보조 영역: 읽기 전용 관심종목 요약 + 4탭 WAI-ARIA 도움말 소형 토글 */}
       <section id="dash-watchlist" className="dash-anchor dash-watch-panel" aria-label="관심종목 요약">
