@@ -1,6 +1,7 @@
 import { useRef, useState, type KeyboardEvent } from 'react';
-import { X } from 'lucide-react';
+import { Keyboard, SlidersHorizontal, X } from 'lucide-react';
 import { MARKET_REFRESH_MS, MARKET_STALE_MS } from '../../shared/market-data';
+import { TRADE_SHORTCUTS } from '../pages/trade-helpers';
 
 /** 트레이딩 사용방법 도움말 탭 식별자. */
 export type TradeHelpTabId = 'workflow' | 'quote-chart' | 'order-risk' | 'faq';
@@ -15,14 +16,18 @@ export const TRADE_HELP_TABS: { id: TradeHelpTabId; label: string }[] = [
 
 /**
  * `/trade` 상단에서 열고 닫는 4탭 WAI-ARIA 대화형 트레이딩 도움말 패널.
- * `실제 시세` 조회와 `DEMO 연습` 지정가 주문의 절차·지표·안전장치를 안내한다.
+ * `실제 시세` 조회와 `DEMO 연습` 지정가 주문의 절차·지표·안전장치·단축키를 안내한다.
  */
 export function TradeHelpPanel({
   panelId,
   onClose,
+  compactHelp = false,
+  onToggleCompactHelp,
 }: {
   panelId: string;
   onClose: () => void;
+  compactHelp?: boolean;
+  onToggleCompactHelp?: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<TradeHelpTabId>('workflow');
   const tabRefs = useRef<Partial<Record<TradeHelpTabId, HTMLButtonElement | null>>>({});
@@ -56,18 +61,37 @@ export function TradeHelpPanel({
       className="panel trade-help"
       role="region"
       aria-label="트레이딩 사용방법 도움말"
+      onKeyDown={event => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          onClose();
+        }
+      }}
     >
       <div className="trade-help-head">
         <div>
           <h2>트레이딩 사용방법</h2>
           <p className="trade-help-sub">
-            실제 KIS 시세·호가·일봉 판독부터 DEMO 지정가 주문, 한도 사전 점검, 원장 복구까지 핵심 절차를 정리했습니다.
+            실제 KIS 시세·호가·일봉 판독부터 DEMO 지정가 주문, 한도·오입력 가드, 단축키, 원장 복구까지 핵심 절차를 정리했습니다.
           </p>
         </div>
-        <button type="button" className="button secondary small-button" onClick={onClose}>
-          <X size={14} aria-hidden="true" />
-          닫기
-        </button>
+        <div className="trade-help-head-actions">
+          {onToggleCompactHelp && (
+            <button
+              type="button"
+              className={`button secondary small-button${compactHelp ? ' active' : ''}`}
+              aria-pressed={compactHelp}
+              onClick={onToggleCompactHelp}
+            >
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              인라인 힌트 {compactHelp ? '숨김 중' : '표시 중'}
+            </button>
+          )}
+          <button type="button" className="button secondary small-button" onClick={onClose}>
+            <X size={14} aria-hidden="true" />
+            닫기
+          </button>
+        </div>
       </div>
 
       <div className="trade-help-tabs" role="tablist" aria-label="트레이딩 도움말 분류">
@@ -136,11 +160,29 @@ export function TradeHelpPanel({
             <h3>KIS 모의 원장 대조 또는 DEMO 주문 확인</h3>
             <p>
               실제 KIS 모의 주문 실행과 원장 대조·불명 복구는 전용 화면(<code>/paper</code>)에서 진행합니다. DEMO
-              지정가 주문은 확인 모달에서 시세와 금액을 재확인해 접수하며, 응답이 끊긴 요청은 멱등 대조로 중복
-              주문을 막습니다.
+              지정가 주문은 확인 모달에서 시세·괴리·고액 가드를 재확인해 접수하며, 응답이 끊긴 요청은 멱등 대조로
+              중복 주문을 막습니다.
             </p>
           </li>
         </ol>
+        <div className="trade-help-shortcuts" role="region" aria-label="트레이딩 키보드 단축키 안내">
+          <div className="trade-help-shortcuts-head">
+            <h3>
+              <Keyboard size={14} aria-hidden="true" />
+              키보드 단축키 빠른 안내
+            </h3>
+            <span>입력창·선택창에 포커스 중에는 오동작 방지를 위해 자동 비활성화됩니다.</span>
+          </div>
+          <ul className="trade-shortcut-list">
+            {TRADE_SHORTCUTS.map(item => (
+              <li key={item.keys}>
+                <kbd>{item.keys}</kbd>
+                <span className="trade-shortcut-scope">{item.scope}</span>
+                <span>{item.description}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       </div>
 
       <div
@@ -189,6 +231,14 @@ export function TradeHelpPanel({
               권리락·액면분할이 반영된 KIS 수정 종가 일봉을 최대 100거래일까지 조회해 20·60·100일 구간으로 잘라
               보여줍니다. 선택 구간 수익률, 최고·최저 종가와 기준일, 최근 20거래일(SMA 20)·60거래일(SMA 60) 단순
               이동평균과 이격도를 함께 산출합니다.
+            </p>
+          </article>
+          <article className="trade-help-card">
+            <h3>KRX 장 상태 · 호가 단위 지정가 참고</h3>
+            <p>
+              서버 기준 시각과 KRX 휴장일 달력을 대조해 정규장·장전·장후(장외)·휴장일을 상단 배지로 표시합니다.
+              현재가와 <code>tickSize</code>로 계산한 -2~+2호가 참고 바는 <code>/paper</code> 주문 전 유효 호가를
+              미리 확인하는 읽기 전용 보조 지표입니다.
             </p>
           </article>
         </div>
@@ -241,6 +291,14 @@ export function TradeHelpPanel({
               주문 전송 직전 요청 고유 ID를 브라우저 <code>sessionStorage</code>(<code>demo-order-pending</code>)에
               저장합니다. 네트워크 단절 등으로 응답을 받지 못하면 새 주문을 차단하고, 원장 대조 또는 시세 확인 후
               같은 요청 ID로 멱등 재시도해 중복 체결을 예방합니다.
+            </p>
+          </article>
+          <article className="trade-help-card">
+            <h3>비중(%) 버튼 · 오입력 가드 · 미체결 빠른 취소</h3>
+            <p>
+              <code>10%·25%·50%·100%</code> 버튼은 최대 가능 수량 기준 비중을 즉시 계산합니다. 불리한 방향 10%
+              초과 가격 괴리나 1회 한도 80% 이상 고액 주문은 확인 모달에서 체크박스 재확인을 요구하며, 우측 미체결
+              목록에서 즉시 취소하거나 취소 후 조건을 티켓으로 불러올 수 있습니다.
             </p>
           </article>
         </div>

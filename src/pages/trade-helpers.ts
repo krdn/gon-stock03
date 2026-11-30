@@ -374,3 +374,164 @@ export function calcPositionWeightPct(qty: number, price: number, totalEquity: n
   if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) return null;
   return Math.round(((qty * price) / totalEquity) * 1000) / 10;
 }
+
+/** 도움말/힌트 간소화 설정 localStorage 키. */
+export const TRADE_COMPACT_HELP_STORAGE_KEY = 'gon-trade-help-compact';
+
+/** 트레이딩 화면 단축키 안내 목록. */
+export const TRADE_SHORTCUTS: { keys: string; scope: string; description: string }[] = [
+  { keys: '?', scope: '공통', description: '사용방법 도움말 패널 열기 · 닫기' },
+  { keys: 'Esc', scope: '공통', description: '열린 도움말 패널 또는 인라인 툴팁 닫기' },
+  { keys: 'R', scope: '실제 시세', description: 'KIS 현재가 · 일봉 즉시 다시 조회' },
+  { keys: 'B / S', scope: 'DEMO 연습', description: '매수(B) · 매도(S) 주문 방향 빠른 전환' },
+  { keys: '1 / 2 / 3', scope: '차트 공통', description: '차트 구간 전환 (실제 20·60·100일 / DEMO 30·60·120봉)' },
+];
+
+/** 맥락형 오류 원인 및 해결 안내 구조. */
+export interface ContextualErrorGuide {
+  cause: string;
+  solution: string;
+  actionTo?: string;
+  actionLabel?: string;
+}
+
+/** localStorage에서 도움말 간소화 설정을 안전하게 읽는다. */
+export function readCompactHelpPreference(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    return target?.getItem(TRADE_COMPACT_HELP_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** localStorage에 도움말 간소화 설정을 안전하게 저장한다. */
+export function writeCompactHelpPreference(compact: boolean, storage?: Pick<Storage, 'setItem'> | null): boolean {
+  try {
+    const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    target?.setItem(TRADE_COMPACT_HELP_STORAGE_KEY, compact ? '1' : '0');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** DEMO 주문 검증 실패·차단·거부 메시지에 대한 원인 + 해결 방법을 반환한다. */
+export function explainDemoValidation(message: string): ContextualErrorGuide | null {
+  const text = message.trim();
+  if (!text) return null;
+
+  if (text.includes('정수로 입력')) {
+    return {
+      cause: '주문 가격(1~10,000,000원) 또는 수량(1~100,000주)이 허용 정수 범위를 벗어났습니다.',
+      solution: '가격과 수량을 1 이상의 정수로 입력하거나 현재가 적용 · 수량 비중 버튼을 사용하세요.',
+    };
+  }
+  if (text.includes('손실 한도')) {
+    return {
+      cause: '현재 DEMO 계좌의 당일 평가손실이 설정된 일일 손실 한도에 도달했습니다.',
+      solution: '위험관리 화면에서 당일 손실 현황과 한도를 점검한 뒤 거래를 재개하세요.',
+      actionTo: '/risk',
+      actionLabel: '위험관리 열기',
+    };
+  }
+  if (text.includes('1회 주문 한도')) {
+    return {
+      cause: '주문 금액(가격 × 수량)이 공통 1회 주문 한도를 초과했습니다.',
+      solution: '최대 가능 버튼이나 수량 비중(25%/50%)으로 한도 이내 수량을 자동 맞추거나 위험관리에서 한도를 조정하세요.',
+      actionTo: '/risk',
+      actionLabel: '한도 설정 확인',
+    };
+  }
+  if (text.includes('예약 제외 현금') || text.includes('현금이 부족')) {
+    return {
+      cause: '미체결 매수 예약액과 예상 수수료(0.015% 올림)를 합산하면 주문 가능 현금을 초과합니다.',
+      solution: '최대 가능 버튼으로 수량을 줄이거나 우측 미체결 목록에서 대기 주문을 취소해 예약 현금을 확보하세요.',
+    };
+  }
+  if (text.includes('종목별 최대 투자금')) {
+    return {
+      cause: '기존 보유 평가액 + 미체결 매수액 + 신규 주문 금액 합계가 종목별 최대 투자금을 초과합니다.',
+      solution: '주문 수량을 줄이거나 위험관리 화면에서 종목별 최대 투자금 한도를 확인하세요.',
+      actionTo: '/risk',
+      actionLabel: '위험관리 열기',
+    };
+  }
+  if (text.includes('매도 가능 수량') || text.includes('보유 수량이 부족')) {
+    return {
+      cause: '현재 보유 수량에서 이미 대기 중인 매도 미체결 수량을 뺀 잔여 수량보다 많이 입력했습니다.',
+      solution: '보유 매도 전환 또는 최대 가능 버튼으로 수량을 맞추거나 기존 매도 미체결을 먼저 취소하세요.',
+    };
+  }
+  if (text.includes('신규 주문 정지')) {
+    return {
+      cause: '공통 긴급정지(Halt)가 켜져 모든 DEMO·KIS 모의 신규 주문이 차단된 상태입니다.',
+      solution: '위험관리 화면에서 미체결·불명 주문을 확인한 뒤 긴급정지를 해제하세요.',
+      actionTo: '/risk',
+      actionLabel: '긴급정지 관리',
+    };
+  }
+  if (text.includes('최신 로컬 상태')) {
+    return {
+      cause: '로컬 서버 연결이 일시 중단되었거나 마지막 상태 스냅샷 신선도가 만료되었습니다.',
+      solution: '상단 상태 배너의 다시 확인 버튼을 눌러 최신 상태를 동기화한 뒤 주문하세요.',
+    };
+  }
+  if (text.includes('미확인 DEMO 요청')) {
+    return {
+      cause: '직전 주문 응답을 받지 못해 중복 체결을 막기 위해 새 주문이 일시 잠겼습니다.',
+      solution: '상단 복구 패널에서 DEMO 주문 대조로 원장 접수 여부를 먼저 확인하세요.',
+      actionTo: '/orders?view=demo',
+      actionLabel: 'DEMO 원장 보기',
+    };
+  }
+  if (text.includes('요청 보존 저장소')) {
+    return {
+      cause: '브라우저 sessionStorage 접근이 차단되었거나 저장된 요청 데이터가 손상되었습니다.',
+      solution: 'DEMO 주문 원장에서 기존 주문을 대조하고 브라우저 저장소 설정을 복구한 뒤 새로고침하세요.',
+      actionTo: '/orders?view=demo',
+      actionLabel: 'DEMO 원장 대조',
+    };
+  }
+  if (text.includes('진행 중인 요청')) {
+    return {
+      cause: '이전 요청 응답을 처리하고 있어 중복 전송을 방지하고 있습니다.',
+      solution: '처리가 끝날 때까지 잠시 기다린 뒤 다시 시도하세요.',
+    };
+  }
+
+  return {
+    cause: '서버 검증 또는 일시적 통신 문제로 주문이 접수되지 않았습니다.',
+    solution: '입력 가격·수량과 DEMO 주문 원장 상태를 확인한 뒤 다시 시도하세요.',
+    actionTo: '/orders?view=demo',
+    actionLabel: 'DEMO 원장 확인',
+  };
+}
+
+/** 실제 시세(KIS) 조회 오류 메시지에 대한 원인 + 해결 방법을 반환한다. */
+export function explainLiveQuoteError(errorMessage: string): ContextualErrorGuide | null {
+  const text = errorMessage.trim();
+  if (!text) return null;
+
+  if (text.includes('재시도 대기') || text.includes('1분') || text.includes('호출')) {
+    return {
+      cause: 'KIS 모의 API 인증·호출량 제한(Rate Limit)이 잠시 작동했습니다.',
+      solution: '안내된 대기 시간이 지난 뒤 시세 다시 조회 버튼을 눌러 재시도하세요.',
+    };
+  }
+  if (text.includes('종목·가격·일봉을 확인하지 못했습니다')) {
+    return {
+      cause: '수신된 시세의 종목코드·가격 또는 일봉 날짜 순서가 응답 계약과 일치하지 않습니다.',
+      solution: '시세 다시 조회로 재요청하고 오류가 반복되면 데이터 상태 화면에서 수집 기록을 점검하세요.',
+      actionTo: '/data',
+      actionLabel: '데이터 상태 확인',
+    };
+  }
+  return {
+    cause: 'KIS 모의 인증 만료, API 키 미주입, 또는 일시적 네트워크·서버 응답 지연이 발생했습니다.',
+    solution: '연결·설정에서 KIS 토큰과 잔고 연결 상태를 확인한 뒤 시세 다시 조회 버튼을 누르세요.',
+    actionTo: '/settings',
+    actionLabel: '연결·설정 열기',
+  };
+}
+

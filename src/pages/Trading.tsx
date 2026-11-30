@@ -1,12 +1,13 @@
 import './orders-current-v2.css';
 import { LiveTrading } from './LiveTrading';
 import { TradeHelpPanel } from '../components/TradeHelpPanel';
+import { TradeInlineTooltip } from '../components/TradeInlineTooltip';
 import { OrdersHelpPanel } from '../components/OrdersHelpPanel';
 import { HistoryOrder, paperStatus, type LedgerOrder } from '../components/HistoryOrder';
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
-import { AlertTriangle, ArrowRight, BookOpen, RotateCcw, X } from 'lucide-react';
+import { AlertTriangle, ArrowRight, BookOpen, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { useWorkbench } from '../context';
 import { Badge, Change, Chart, Empty, Panel, phaseLabels } from '../components/ui';
 import { DEFAULT_PAPER_MAX_QTY, orderInput, paperLedgerSchema, orderHistorySchema, type OrderInput, type PaperLedger } from '../../shared/contracts';
@@ -17,8 +18,11 @@ import {
   calcDemoSettlement,
   calcRatioQty,
   evaluateDemoOrderGuards,
+  explainDemoValidation,
   formatSignedPct,
   formatSignedWon,
+  readCompactHelpPreference,
+  writeCompactHelpPreference,
 } from './trade-helpers';
 
 export function Trade() {
@@ -26,6 +30,7 @@ export function Trade() {
   const code = params.get('code') ?? '005930';
   const demo = params.get('mode') === 'demo';
   const [helpOpen, setHelpOpen] = useState(false);
+  const [compactHelp, setCompactHelp] = useState<boolean>(() => readCompactHelpPreference());
   const helpPanelId = useId();
   const helpToggleRef = useRef<HTMLButtonElement>(null);
 
@@ -34,40 +39,67 @@ export function Trade() {
     helpToggleRef.current?.focus();
   }
 
+  function toggleCompactHelp() {
+    setCompactHelp(prev => {
+      const next = !prev;
+      writeCompactHelpPreference(next);
+      return next;
+    });
+  }
+
   return <>
     <div className="trade-top-bar">
       <div className="tabs trade-mode" role="group" aria-label="트레이딩 환경">
         <button className={!demo ? 'active' : ''} aria-pressed={!demo} onClick={() => { if (demo) setParams({ code }); }}>실제 시세</button>
         <button className={demo ? 'active' : ''} aria-pressed={demo} onClick={() => { if (!demo) setParams({ code, mode: 'demo' }); }}>DEMO 연습</button>
       </div>
-      <button
-        ref={helpToggleRef}
-        type="button"
-        className={`button small-button ${helpOpen ? 'primary' : 'secondary'} trade-help-toggle`}
-        aria-expanded={helpOpen}
-        aria-controls={helpOpen ? helpPanelId : undefined}
-        onClick={() => setHelpOpen(open => !open)}
-      >
-        <BookOpen size={14} aria-hidden="true" />
-        사용방법 도움말
-      </button>
+      <div className="trade-top-actions">
+        <button
+          type="button"
+          className={`button small-button secondary trade-compact-toggle${compactHelp ? ' active' : ''}`}
+          aria-pressed={compactHelp}
+          title={compactHelp ? '간소화 모드 켜짐: 인라인 툴팁과 보조 힌트를 숨깁니다.' : '간소화 모드 꺼짐: 인라인 툴팁과 보조 힌트를 표시합니다.'}
+          onClick={toggleCompactHelp}
+        >
+          <SlidersHorizontal size={13} aria-hidden="true" />
+          힌트 간소화 {compactHelp ? 'ON' : 'OFF'}
+        </button>
+        <button
+          ref={helpToggleRef}
+          type="button"
+          className={`button small-button ${helpOpen ? 'primary' : 'secondary'} trade-help-toggle`}
+          aria-expanded={helpOpen}
+          aria-controls={helpOpen ? helpPanelId : undefined}
+          onClick={() => setHelpOpen(open => !open)}
+        >
+          <BookOpen size={14} aria-hidden="true" />
+          사용방법 도움말
+        </button>
+      </div>
     </div>
-    {helpOpen && <TradeHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
-    {demo ? <DemoTrade /> : <LiveTrading code={code} />}
+    {helpOpen && (
+      <TradeHelpPanel
+        panelId={helpPanelId}
+        onClose={closeHelp}
+        compactHelp={compactHelp}
+        onToggleCompactHelp={toggleCompactHelp}
+      />
+    )}
+    {demo ? <DemoTrade compactHelp={compactHelp} /> : <LiveTrading code={code} compactHelp={compactHelp} />}
   </>;
 }
 
-function DemoTrade() {
+function DemoTrade({ compactHelp }: { compactHelp: boolean }) {
   const { state, server, status } = useWorkbench();
   const [params] = useSearchParams();
   const code = params.get('code') ?? '005930';
   const instrument = state.instruments.find(s => s.code === code);
   if (!server) return <Panel><Empty title={status.phase === 'loading' ? 'DEMO 상태를 확인하고 있습니다' : 'DEMO 상태를 확인하지 못했습니다'}>로컬 서버 상태 확인 후 시세·자산과 주문 입력을 표시합니다.</Empty></Panel>;
   if (!instrument) return <Panel><Empty title={state.instruments.length ? '지원하지 않는 DEMO 종목입니다' : 'DEMO 종목이 없습니다'}>요청 종목: {code || '미입력'}. 다른 종목으로 자동 변경하지 않습니다.</Empty><div className="button-row">{state.instruments.map(s => <Link className="button secondary" key={s.code} to={`/trade?mode=demo&code=${s.code}`}>{s.name} · {s.code}</Link>)}{/^\d{6}$/.test(code) && <Link className="button secondary" to={`/paper?code=${code}`}>선택 종목 KIS 모의 매매<ArrowRight size={16} /></Link>}</div></Panel>;
-  return <TradeForm instrument={instrument} />;
+  return <TradeForm instrument={instrument} compactHelp={compactHelp} />;
 }
 
-function TradeForm({ instrument }: { instrument: Instrument }) {
+function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compactHelp: boolean }) {
   const { state, act, busy, available, refresh } = useWorkbench();
   const [, setParams] = useSearchParams();
   const [side, setSide] = useState<'buy' | 'sell'>('buy'), [qty, setQty] = useState('1'), [price, setPrice] = useState(String(instrument.price)), [range, setRange] = useState(60);
@@ -303,6 +335,12 @@ function TradeForm({ instrument }: { instrument: Instrument }) {
     : storageError ? '요청 보존 저장소를 확인한 뒤 주문할 수 있습니다.'
     : unresolved ? '미확인 DEMO 요청을 원장과 대조하세요.'
     : busy ? '진행 중인 요청을 처리하고 있습니다.' : inputError;
+  const validationGuide = blockedReason ? explainDemoValidation(blockedReason) : null;
+  const isOrderNoticeSuccess = orderNotice === ''
+    || Object.values(orderStatus).includes(orderNotice)
+    || orderNotice.startsWith('미체결 주문을 취소')
+    || orderNotice.startsWith('선택한 미체결 주문을 취소');
+  const orderErrorGuide = !isOrderNoticeSuccess ? explainDemoValidation(orderNotice) : null;
   return <div className="trade-page">{storageError && <div className="notice warning" role="alert">요청 보존 저장소를 확인할 수 없어 신규 주문을 차단했습니다. 저장소 접근 실패 또는 저장값 손상을 해결하기 전에 <Link className="text-link" to="/orders?view=demo">원장 확인</Link>에서 보존 요청을 대조하세요. 접근을 복구한 경우 새로고침하세요. 저장값을 임의로 삭제하거나 새 요청으로 재전송하지 마세요.</div>}{unresolved && <Panel title={storageError ? "DEMO 요청 보존 확인 필요" : "DEMO 주문 응답 미확인"}><p>{storageError ? '저장된 요청을 보존했습니다. DEMO 주문 대조로 원장을 확인하세요. 저장소 문제를 해결하기 전에는 같은 요청 재시도도 차단합니다.' : '새 요청을 차단했습니다. 로컬 원장을 대조하세요. 같은 요청 재시도는 기존 접수를 돌려주거나 미접수 요청을 접수하며 KIS에는 전송하지 않습니다.'}</p><p>{unresolved.code} · {unresolved.side === 'buy' ? '매수' : '매도'} · {unresolved.qty}주 × {won(unresolved.price)}원</p>{!storageError && <p>현재 DEMO 합성 시세: {retryInstrument ? won(retryInstrument.price) + '원' : '미확인'} · 원래 지정가와 현재 시세를 확인한 뒤 같은 요청을 재시도하세요.</p>}<div className="button-row"><button className="button secondary" disabled={busy} onClick={() => void refresh()}>DEMO 주문 대조</button><button className="button secondary" disabled={busy || blocked || !retryInstrument} onClick={() => setRetryQuote(retryInstrument!.price)}>재시도 시세 확인</button><button className="button secondary" disabled={busy || blocked || !retryInstrument || retryQuote !== retryInstrument.price} onClick={() => { if (retryInstrument && retryQuote === retryInstrument.price) void send(unresolved); }}>같은 DEMO 요청 재시도</button></div></Panel>}
     <div className="demo-trade-layout">
       <section className="panel demo-ticket" aria-label="DEMO 지정가 주문">
@@ -315,7 +353,17 @@ function TradeForm({ instrument }: { instrument: Instrument }) {
           <Badge>{instrument.market}</Badge>
         </div>
         <div className="quote"><strong>{won(instrument.price)}<small>원</small></strong><Change value={instrument.change} /><span className="muted">DEMO 합성 시세 · 봉 #{state.tick}</span></div>
-        <p className="trade-ticket-note">로컬 DEMO 지정가 주문 · 다음 데모 봉에서 체결을 평가합니다.</p>
+        {!compactHelp && (
+          <p className="trade-ticket-note trade-label-with-tip">
+            <span>로컬 DEMO 지정가 주문 · 다음 데모 봉에서 체결을 평가합니다.</span>
+            <TradeInlineTooltip
+              label="DEMO 지정가 주문 유형"
+              title="지정가 주문 체결 기준"
+              content="DEMO는 지정가 주문만 지원합니다. 다음 데모 봉 가격이 매수는 지정가 이하, 매도는 지정가 이상일 때 체결되며 KIS로 전송되지 않습니다."
+              compact={compactHelp}
+            />
+          </p>
+        )}
         <form onSubmit={review}>
           <div className="side-tabs" role="group" aria-label="DEMO 매매 방향">{(['buy', 'sell'] as const).map(value =>
             <button type="button" key={value} className={side === value ? value + ' active' : ''} aria-pressed={side === value} onClick={() => setSide(value)}>{value === 'buy' ? '매수' : '매도'}</button>
@@ -350,7 +398,18 @@ function TradeForm({ instrument }: { instrument: Instrument }) {
             })}
           </div>
           <div className="order-total"><span>주문 금액</span><strong>{validNumbers ? won(amount) : '—'}<small>원</small></strong></div>
-          <div className="check-row"><span>지정가 기준 예상 수수료</span><strong>{validNumbers ? won(estimatedFee) : '—'}원</strong></div>
+          <div className="check-row">
+            <span className="trade-label-with-tip">
+              <span>지정가 기준 예상 수수료</span>
+              <TradeInlineTooltip
+                label="예상 수수료"
+                title="DEMO 체결 수수료 기준"
+                content="체결 금액의 0.015%를 원 단위 올림으로 계산합니다. 실제 증권사 수수료·유관기관 수수료와 다를 수 있습니다."
+                compact={compactHelp}
+              />
+            </span>
+            <strong>{validNumbers ? won(estimatedFee) : '—'}원</strong>
+          </div>
           <div className="check-row trade-settlement-row">
             <span>{side === 'buy' ? '예상 총 필요금액 (수수료 포함)' : '예상 실수령액 (수수료 차감)'}</span>
             <strong>{settlement ? `${won(settlement.netAmount)}원` : '—'}</strong>
@@ -361,7 +420,18 @@ function TradeForm({ instrument }: { instrument: Instrument }) {
               <strong>{settlement ? `${won(settlement.referenceKrTax)}원` : '—'}</strong>
             </div>
           )}
-          <div className="check-row"><span>예약 제외 현금</span><strong>{won(state.cash - pendingBuy)}원</strong></div>
+          <div className="check-row">
+            <span className="trade-label-with-tip">
+              <span>예약 제외 현금</span>
+              <TradeInlineTooltip
+                label="예약 제외 현금"
+                title="미체결 예약 차감 가용 현금"
+                content="총 현금에서 대기 중인 매수 미체결 금액과 예상 수수료를 먼저 제외한 실질 주문 가능 현금입니다."
+                compact={compactHelp}
+              />
+            </span>
+            <strong>{won(state.cash - pendingBuy)}원</strong>
+          </div>
           <div className="check-row" role="group" aria-label="매도 가능 수량"><span>예약 제외 매도 가능 수량</span><strong>{sellable}주</strong></div>
           <dl className="demo-order-impact" aria-label="DEMO 주문 영향 및 한도 진단">
             {side === 'buy' ? <>
@@ -378,11 +448,28 @@ function TradeForm({ instrument }: { instrument: Instrument }) {
               <dd className={projectedSellPnl?.tone ?? ''}>{projectedSellPnl?.text ?? '—'}</dd>
             </div>}
             <div>
-              <dt>종목별 최대 투자금 노출</dt>
+              <dt className="trade-label-with-tip">
+                <span>종목별 최대 투자금 노출</span>
+                <TradeInlineTooltip
+                  label="종목별 최대 투자금 노출"
+                  title="단일 종목 집중 투자 한도"
+                  content="현재 보유 평가액 + 대기 중인 매수 주문 + 이번 주문 금액의 합계입니다. 설정된 종목별 상한을 넘으면 접수되지 않습니다."
+                  compact={compactHelp}
+                />
+              </dt>
               <dd className={projectedExposure > state.risk.maxPosition ? 'trade-limit-over' : ''}>{won(projectedExposure)}원 / {won(state.risk.maxPosition)}원 ({exposurePct}%)</dd>
             </div>
             <div>
-              <dt>일일 손실 한도 여유액</dt>
+              <dt className="trade-label-with-tip">
+                <span>일일 손실 한도 여유액</span>
+                <TradeInlineTooltip
+                  label="일일 손실 한도 여유액"
+                  title="당일 누적 손실 차단선"
+                  content="시작 자산 대비 현재 평가손실이 일일 손실 한도에 도달하면 신규 주문이 자동 차단됩니다."
+                  compact={compactHelp}
+                  align="right"
+                />
+              </dt>
               <dd className={lossLimitHit ? 'trade-limit-over' : ''}>{won(dailyLossRemaining)}원 / {won(state.risk.dailyLoss)}원</dd>
             </div>
           </dl>
@@ -406,12 +493,40 @@ function TradeForm({ instrument }: { instrument: Instrument }) {
             <p>서버에서 잔고와 위험 한도를 검사합니다. 데모 수수료는 체결 금액의 0.015%를 올림합니다.</p>
           </details>
           <p id="demo-order-validation" role="status" className="trade-validation">{blockedReason}</p>
+          {validationGuide && (
+            <dl className="trade-error-cause-solution trade-validation-guide" aria-label="입력 검증 원인 및 해결 안내">
+              <div><dt>원인</dt><dd>{validationGuide.cause}</dd></div>
+              <div>
+                <dt>해결</dt>
+                <dd>
+                  {validationGuide.solution}
+                  {validationGuide.actionTo && validationGuide.actionLabel && (
+                    <> <Link className="text-link" to={validationGuide.actionTo}>{validationGuide.actionLabel} ↗</Link></>
+                  )}
+                </dd>
+              </div>
+            </dl>
+          )}
           <button aria-describedby="demo-order-validation" className={`button wide ${side === 'buy' ? 'buy-button' : 'sell-button'}`} disabled={blocked || busy || Boolean(unresolved) || Boolean(inputError)} type="submit">{side === 'buy' ? '매수' : '매도'} 주문 확인<ArrowRight size={16} /></button>
         </form>
         <div className="demo-ticket-result">
           {orderNotice && <p role="status">{orderNotice}</p>}
           <Link className="text-link" to="/orders?view=demo">DEMO 주문 원장<ArrowRight size={15} /></Link>
         </div>
+        {orderErrorGuide && (
+          <dl className="trade-error-cause-solution trade-validation-guide" aria-label="주문 오류 원인 및 해결 안내">
+            <div><dt>원인</dt><dd>{orderErrorGuide.cause}</dd></div>
+            <div>
+              <dt>해결</dt>
+              <dd>
+                {orderErrorGuide.solution}
+                {orderErrorGuide.actionTo && orderErrorGuide.actionLabel && (
+                  <> <Link className="text-link" to={orderErrorGuide.actionTo}>{orderErrorGuide.actionLabel} ↗</Link></>
+                )}
+              </dd>
+            </div>
+          </dl>
+        )}
       </section>
       <Panel title="DEMO 합성 차트">
         <div className="chart-toolbar"><div className="tabs" role="group" aria-label="합성 차트 범위">{[30, 60, 120].map(n => <button key={n} className={range === n ? 'active' : ''} aria-pressed={range === n} onClick={() => setRange(n)}>{n}봉</button>)}</div><span className="muted">합성 종가 · {history.length}개 봉</span></div>
@@ -504,7 +619,7 @@ function TradeForm({ instrument }: { instrument: Instrument }) {
               })}
             </ul>
           )}
-          <p className="demo-inline-footnote">DEMO는 원자적 정정 API가 없어 취소 후 재입력으로 조건을 티켓에 불러옵니다.</p>
+          {!compactHelp && <p className="demo-inline-footnote">DEMO는 원자적 정정 API가 없어 취소 후 재입력으로 조건을 티켓에 불러옵니다.</p>}
         </section>
         {heldPositions.length > 0 && (
           <section className="demo-holdings-list" aria-label="DEMO 보유 종목 빠른 전환">

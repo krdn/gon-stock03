@@ -4,6 +4,7 @@ import { AlertTriangle, ArrowRight, RefreshCw, Star } from 'lucide-react';
 import { z } from 'zod';
 import { useWorkbench } from '../context';
 import { Badge, Change, Chart, Empty } from '../components/ui';
+import { TradeInlineTooltip } from '../components/TradeInlineTooltip';
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import { MARKET_REFRESH_MS, MARKET_STALE_MS, marketDate, marketQuoteSchema } from '../../shared/market-data';
 import { won } from '../../shared/model';
@@ -11,6 +12,7 @@ import {
   buildKisTickPriceGuide,
   calcPositionWeightPct,
   evaluateKrxMarketSession,
+  explainLiveQuoteError,
   formatSignedPct,
   formatSignedWon,
 } from './trade-helpers';
@@ -33,7 +35,7 @@ const realtimePhaseLabels = {
 } as const;
 
 /** 실제 KIS 모의 시세 조회 및 종목 진단 화면 (`/trade` 기본 모드). */
-export function LiveTrading({ code }: { code: string }) {
+export function LiveTrading({ code, compactHelp = false }: { code: string; compactHelp?: boolean }) {
   const { state, connection, available, busy, act } = useWorkbench();
   const [params, setParams] = useSearchParams();
   const [inputCode, setInputCode] = useState(code);
@@ -124,12 +126,15 @@ export function LiveTrading({ code }: { code: string }) {
         })}
       </div>
     </div>}
-    {!validCode && <p role="alert">숫자 6자리 종목코드를 입력하세요.</p>}
-    <LiveQuote key={code} code={code} validCode={validCode} />
+    {!validCode && <div className="trade-error-guide" role="alert">
+      <p>숫자 6자리 종목코드를 입력하세요.</p>
+      {!compactHelp && <p className="trade-error-solution"><strong>해결:</strong> KRX 숫자 6자리 코드(예: <code>005930</code>)를 입력하거나 상단 종목 목록·관심종목 칩에서 선택하세요.</p>}
+    </div>}
+    <LiveQuote key={code} code={code} validCode={validCode} compactHelp={compactHelp} />
   </section>;
 }
 
-function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
+function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: boolean; compactHelp: boolean }) {
   const { state, available, serverNow, connection, realtime, paperRisk } = useWorkbench();
   const [params, setParams] = useSearchParams();
   const requested = params.get('range');
@@ -273,6 +278,8 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
     preTradeAlerts.push({ id: 'stale-account', level: 'info', text: 'KIS 계좌 잔고가 오래된 상태입니다. 주문 전 최신 잔고를 다시 조회하세요.', link: { to: '/settings', label: '잔고 조회' } });
   }
 
+  const quoteErrorGuide = error ? explainLiveQuoteError(error) : null;
+
   return <>
     <div className="trade-quote-source">
       <strong>KIS 모의 · KRX 시세</strong>
@@ -290,7 +297,25 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
       <div className="quote"><strong role="group" aria-label="실제 현재가">{won(quote.price)}<small>원</small></strong><Change value={quote.change} />{stale && <Badge tone="amber">이전 수신값</Badge>}{quote.stopped && <Badge tone="amber">거래정지</Badge>}{quote.liquidation && <Badge tone="amber">정리매매 · 주의</Badge>}</div>
       <p className="trade-quote-time">서버 시세 수신 <time dateTime={quote.receivedAt}>{new Date(quote.receivedAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} KST</time> · 체결 시각 미제공</p>
     </>}
-    {error && <p className="notice warning" role="alert">{error} <Link className="text-link" to="/settings">연결·설정</Link></p>}
+    {error && <div className="notice warning trade-contextual-alert" role="alert">
+      <div className="trade-contextual-alert-body">
+        <p className="trade-contextual-alert-main">{error} <Link className="text-link" to="/settings">연결·설정</Link></p>
+        {quoteErrorGuide && (
+          <dl className="trade-error-cause-solution">
+            <div><dt>원인</dt><dd>{quoteErrorGuide.cause}</dd></div>
+            <div>
+              <dt>해결</dt>
+              <dd>
+                {quoteErrorGuide.solution}
+                {quoteErrorGuide.actionTo && quoteErrorGuide.actionLabel && quoteErrorGuide.actionTo !== '/settings' && (
+                  <> <Link className="text-link" to={quoteErrorGuide.actionTo}>{quoteErrorGuide.actionLabel} ↗</Link></>
+                )}
+              </dd>
+            </div>
+          </dl>
+        )}
+      </div>
+    </div>}
     {preTradeAlerts.length > 0 && <div className="trade-guard-strip" role="region" aria-label="KIS 거래 전 안전 점검">
       {preTradeAlerts.map(item => (
         <div key={item.id} className={`trade-guard-item ${item.level}`}>
@@ -314,11 +339,28 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
         <dd>{quote.lower > 0 ? <>{won(quote.lower)}원{lowerRoom !== null && <small className={`trade-metric-sub ${lowerRoom.tone}`}>하단 여유 {lowerRoom.text}</small>}</> : '계산 불가'}</dd>
       </div>
       <div>
-        <dt>호가 단위</dt>
+        <dt className="trade-label-with-tip">
+          <span>호가 단위</span>
+          <TradeInlineTooltip
+            label="호가 단위"
+            title="KRX 최소 호가 단위 (tickSize)"
+            content="지정가 주문 시 허용되는 최소 가격 간격입니다. 호가 단위 배수가 아닌 가격을 입력하면 거래소에서 주문이 거부됩니다."
+            compact={compactHelp}
+            align="right"
+          />
+        </dt>
         <dd>{won(quote.tickSize)}원</dd>
       </div>
       <div>
-        <dt>가격제한폭 위치</dt>
+        <dt className="trade-label-with-tip">
+          <span>가격제한폭 위치</span>
+          <TradeInlineTooltip
+            label="가격제한폭 위치"
+            title="당일 가격제한폭 내 현재 위치"
+            content="당일 하한가(0%)~상한가(100%) 범위에서 현재가의 상대 위치입니다. 80% 이상·20% 이하 극단 구간은 변동성 주의가 필요합니다."
+            compact={compactHelp}
+          />
+        </dt>
         <dd>
           {validBand && bandPct !== null ? <>
             <span>{bandPct}%</span>
@@ -337,8 +379,16 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
     </dl>}
     {data && quote && tickGuide && tickGuide.levels.length > 0 && <div className="trade-tick-guide" role="group" aria-label="호가 단위 지정가 참고">
       <div className="trade-tick-guide-head">
-        <span className="trade-tick-guide-title">호가 단위 지정가 참고</span>
-        <span className="trade-tick-guide-sub">단위 {won(quote.tickSize)}원 · KIS 주문 입력 참고용</span>
+        <span className="trade-tick-guide-title trade-label-with-tip">
+          <span>호가 단위 지정가 참고</span>
+          <TradeInlineTooltip
+            label="호가 단위 지정가 참고"
+            title="지정가 입력 전 참고 호가"
+            content="현재가를 중심으로 ±1~2호가 단위 가격을 미리 계산했습니다. 실제 KIS 모의 주문 전송은 전용 /paper 화면에서 수행합니다."
+            compact={compactHelp}
+          />
+        </span>
+        {!compactHelp && <span className="trade-tick-guide-sub">단위 {won(quote.tickSize)}원 · KIS 주문 입력 참고용</span>}
       </div>
       <div className="trade-tick-pills">
         {tickGuide.levels.map(level => (
@@ -367,7 +417,15 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
             <dd>{`최고 ${won(trendSummary.maxBar.close)}원 (${dateLabel(trendSummary.maxBar.date)} 기준) · 최저 ${won(trendSummary.minBar.close)}원 (${dateLabel(trendSummary.minBar.date)} 기준)`}</dd>
           </div>
           <div>
-            <dt>20일 이동평균 (SMA 20)</dt>
+            <dt className="trade-label-with-tip">
+              <span>20일 이동평균 (SMA 20)</span>
+              <TradeInlineTooltip
+                label="20일 이동평균"
+                title="단순 이동평균과 이격도"
+                content="최근 20거래일 수정 종가의 평균과 현재 종가 대비 이격(%)입니다. 양수(+)는 평균 위, 음수(-)는 평균 아래 추세를 뜻합니다."
+                compact={compactHelp}
+              />
+            </dt>
             <dd>{trendSummary.sma20
               ? <>{won(trendSummary.sma20.avg)}원 <small className={trendSummary.sma20.disparity.tone}>이격 {trendSummary.sma20.disparity.text}</small></>
               : '표본 부족 (20거래일 미만)'}</dd>
@@ -415,7 +473,15 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
           </dl>
         </article>
         <article className="trade-hub-card">
-          <h3>KIS 주문 · 위험 준비 상태</h3>
+          <h3 className="trade-label-with-tip">
+            <span>KIS 주문 · 위험 준비 상태</span>
+            <TradeInlineTooltip
+              label="KIS 주문 위험 준비 상태"
+              title="주문 전 필수 안전장치"
+              content="공통 긴급정지, 1회·종목 한도, KIS 수동 수량 상한, 실시간 대조 및 불명 주문 건수를 주문 전 한눈에 확인합니다."
+              compact={compactHelp}
+            />
+          </h3>
           <dl className="trade-hub-list">
             <div>
               <dt>신규 주문 제어</dt>

@@ -11,8 +11,224 @@
 .trade-top-bar .trade-mode {
   margin-bottom: 0;
 }
+.trade-top-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.trade-compact-toggle.active {
+  border-color: #b7d7cd;
+  background: #eaf5f1;
+  color: #0e6658;
+  font-weight: 600;
+}
 .trade-help-toggle {
   flex-shrink: 0;
+}
+
+/* 인라인 맥락형 툴팁 (hover/focus/click) */
+.trade-label-with-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+.trade-tooltip-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+.trade-tooltip-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: #5b717d;
+  background: #edf3f5;
+  transition: background .15s, color .15s;
+}
+.trade-tooltip-trigger:hover,
+.trade-tooltip-trigger.open {
+  background: #dff0ec;
+  color: #0a6b5c;
+}
+.trade-tooltip-trigger:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+.trade-tooltip-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 45;
+  width: 260px;
+  max-width: min(260px, calc(100vw - 48px));
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 1px solid #2b4450;
+  background: #172a34;
+  color: #eef5f7;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.55;
+  box-shadow: 0 10px 26px rgba(16, 29, 41, 0.22);
+  text-align: left;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.trade-tooltip-wrap.align-right .trade-tooltip-popover {
+  left: auto;
+  right: 0;
+}
+.trade-tooltip-popover strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #8ee3cd;
+}
+
+/* 오류 원인 + 해결 방법 맥락형 안내 */
+.trade-contextual-alert {
+  align-items: flex-start;
+}
+.trade-contextual-alert-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+.trade-contextual-alert-main {
+  margin: 0;
+  font-weight: 600;
+}
+.trade-error-guide {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid #ecc6c8;
+  background: #fdf4f4;
+  color: #8b2d34;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.trade-error-solution {
+  margin: 4px 0 0;
+  color: #465a66;
+  font-size: 11px;
+}
+.trade-error-cause-solution {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid #e6dac4;
+  background: rgba(255, 255, 255, 0.72);
+  font-size: 11px;
+  line-height: 1.55;
+  color: #364a56;
+}
+.trade-validation-guide {
+  margin: -4px 0 12px;
+  border-color: #ecd0d2;
+  background: #fff8f8;
+}
+.trade-error-cause-solution > div {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 6px;
+  align-items: baseline;
+}
+.trade-error-cause-solution dt {
+  font-weight: 700;
+  color: #6b4316;
+}
+.trade-validation-guide dt {
+  color: #8f2d34;
+}
+.trade-error-cause-solution dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 도움말 헤더 액션 및 단축키 안내 */
+.trade-help-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.trade-help-shortcuts {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 7px;
+  border: 1px solid #dce6e3;
+  background: #f5faf8;
+}
+.trade-help-shortcuts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 10px;
+}
+.trade-help-shortcuts-head h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  color: #16303b;
+}
+.trade-help-shortcuts-head span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.trade-shortcut-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+.trade-shortcut-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: #2d424e;
+}
+.trade-shortcut-list kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid #c6d4d8;
+  border-bottom-width: 2px;
+  background: #fff;
+  color: #17303c;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+}
+.trade-shortcut-scope {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e5f1ed;
+  color: #0d6658;
+  font-size: 10px;
+  font-weight: 600;
 }
 
 /* 4탭 WAI-ARIA 트레이딩 사용방법 도움말 패널 */
@@ -961,6 +1177,14 @@
 }
 
 @media (max-width: 600px) {
+  .trade-top-bar { gap: 6px; margin-bottom: 10px; }
+  .trade-top-bar .tabs button { padding: 6px 8px; font-size: 10px; }
+  .trade-top-actions { gap: 4px; }
+  .trade-top-actions .button.small-button { padding: 4px 7px; gap: 4px; font-size: 10px; min-height: 28px; }
+  .demo-ticket { padding: 14px 15px; }
+  .demo-ticket .quote { margin: 6px 0 2px; }
+  .demo-ticket .side-tabs { margin: 8px 0; }
+  .trade-ticket-note { font-size: 11px; line-height: 1.4; }
   .trade-stock-picker { gap: 6px 12px; align-items: stretch; }
   .trade-stock-picker > .field { flex-basis: 155px; }
   .trade-quote-panel .chart-toolbar { align-items: flex-start; flex-direction: column; }
@@ -968,6 +1192,8 @@
   .demo-chart-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .demo-position-grid { grid-template-columns: minmax(0, 1fr); }
   .demo-holding-pnl { margin-left: 0; text-align: left; }
+  .trade-shortcut-list { grid-template-columns: minmax(0, 1fr); }
+  .trade-tooltip-popover { left: auto; right: -8px; }
 }
 
 @media (max-width: 520px) {

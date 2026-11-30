@@ -430,3 +430,52 @@ test('live trade shows KRX session badge, KIS holdings quick chips, tick referen
   await expect(page).toHaveURL(/code=000660/);
   await expect(page.getByLabel('실제 현재가')).toHaveText('210,000원');
 });
+
+test('inline tooltips, contextual quote error cause/solution, help shortcuts, and compact-help persistence work', async ({ page }) => {
+  await local(page);
+  let failQuote = false;
+  await page.route('**/api/kis/market', route =>
+    failQuote
+      ? route.fulfill({ status: 400, json: { error: '인증 재시도 대기 중입니다. 1분 후 다시 확인하세요.' } })
+      : route.fulfill({ json: market() }),
+  );
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+
+  // 1) 인라인 툴팁: 클릭/키보드 열기 및 Escape 닫기
+  const tickTipBtn = page.getByRole('button', { name: '호가 단위 도움말', exact: true });
+  await expect(tickTipBtn).toBeVisible();
+  await tickTipBtn.click();
+  await expect(page.getByRole('tooltip')).toContainText('지정가 주문 시 허용되는 최소 가격 간격');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+
+  // 2) 도움말 패널 내 단축키 안내 확인 및 Escape 닫기 + 포커스 복원
+  const helpToggle = page.getByRole('button', { name: '사용방법 도움말', exact: true });
+  await helpToggle.click();
+  const helpRegion = page.getByRole('region', { name: '트레이딩 사용방법 도움말' });
+  await expect(helpRegion.getByRole('region', { name: '트레이딩 키보드 단축키 안내' })).toBeVisible();
+  await helpRegion.getByRole('tab', { name: '처음부터 따라하기' }).focus();
+  await page.keyboard.press('Escape');
+  await expect(helpRegion).toHaveCount(0);
+  await expect(helpToggle).toBeFocused();
+
+  // 3) 힌트 간소화 토글 ON -> 인라인 툴팁 숨김 & 새로고침 후 영속화 유지
+  const compactToggle = page.getByRole('button', { name: /힌트 간소화/ });
+  await expect(compactToggle).toHaveAttribute('aria-pressed', 'false');
+  await compactToggle.click();
+  await expect(compactToggle).toHaveAttribute('aria-pressed', 'true');
+  await expect(tickTipBtn).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  await expect(page.getByRole('button', { name: /힌트 간소화/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: '호가 단위 도움말', exact: true })).toHaveCount(0);
+
+  // 4) 시세 오류 시 원인 + 해결 방법 맥락형 안내 표시
+  failQuote = true;
+  await page.getByRole('button', { name: '시세 다시 조회' }).click();
+  const alertBox = page.getByRole('alert');
+  await expect(alertBox).toContainText('원인');
+  await expect(alertBox).toContainText('호출량 제한');
+  await expect(alertBox).toContainText('해결');
+});

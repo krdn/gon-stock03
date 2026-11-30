@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  TRADE_COMPACT_HELP_STORAGE_KEY,
+  TRADE_SHORTCUTS,
   buildKisTickPriceGuide,
   calcDemoFee,
   calcDemoSettlement,
@@ -8,9 +10,13 @@ import {
   calcRatioQty,
   evaluateDemoOrderGuards,
   evaluateKrxMarketSession,
+  explainDemoValidation,
+  explainLiveQuoteError,
   formatSignedPct,
   formatSignedWon,
   getValidServerNow,
+  readCompactHelpPreference,
+  writeCompactHelpPreference,
 } from '../src/pages/trade-helpers.ts';
 
 test('formatSignedWon and formatSignedPct handle positive, negative, zero, and non-finite safely', () => {
@@ -138,4 +144,40 @@ test('buildKisTickPriceGuide and calcPositionWeightPct compute KIS tick levels a
 
   assert.equal(calcPositionWeightPct(10, 190300, 7_000_000), 27.2);
   assert.equal(calcPositionWeightPct(10, 190300, 0), null);
+});
+
+test('explainDemoValidation and explainLiveQuoteError return structured cause and solution guides', () => {
+  assert.equal(explainDemoValidation(''), null);
+  assert.equal(explainDemoValidation('1회 주문 한도를 초과합니다.')?.actionTo, '/risk');
+  assert.ok(explainDemoValidation('수수료를 포함한 주문 금액이 예약 제외 현금을 초과합니다.')?.solution.includes('최대 가능'));
+  assert.ok(explainDemoValidation('예약 제외 매도 가능 수량을 초과합니다.')?.solution.includes('매도 전환'));
+  assert.equal(explainDemoValidation('신규 주문 정지 상태입니다.')?.actionTo, '/risk');
+  assert.equal(explainDemoValidation('미확인 DEMO 요청을 원장과 대조하세요.')?.actionTo, '/orders?view=demo');
+
+  assert.equal(explainLiveQuoteError(''), null);
+  assert.ok(explainLiveQuoteError('인증 재시도 대기 중입니다. 1분 후 다시 확인하세요.')?.cause.includes('호출량'));
+  assert.equal(explainLiveQuoteError('시세 응답의 종목·가격·일봉을 확인하지 못했습니다.')?.actionTo, '/data');
+  assert.equal(explainLiveQuoteError('현재가·일봉을 조회하지 못했습니다.')?.actionTo, '/settings');
+  assert.ok(TRADE_SHORTCUTS.length >= 5);
+});
+
+test('readCompactHelpPreference and writeCompactHelpPreference persist safely and tolerate storage errors', () => {
+  const map = new Map<string, string>();
+  const mockStorage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, value); },
+  };
+  assert.equal(readCompactHelpPreference(mockStorage), false);
+  assert.equal(writeCompactHelpPreference(true, mockStorage), true);
+  assert.equal(map.get(TRADE_COMPACT_HELP_STORAGE_KEY), '1');
+  assert.equal(readCompactHelpPreference(mockStorage), true);
+  assert.equal(writeCompactHelpPreference(false, mockStorage), true);
+  assert.equal(readCompactHelpPreference(mockStorage), false);
+
+  const throwingStorage = {
+    getItem: () => { throw new Error('blocked'); },
+    setItem: () => { throw new Error('blocked'); },
+  };
+  assert.equal(readCompactHelpPreference(throwingStorage), false);
+  assert.equal(writeCompactHelpPreference(true, throwingStorage), false);
 });

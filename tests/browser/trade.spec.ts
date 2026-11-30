@@ -465,3 +465,29 @@ test('DEMO ratio buttons, settlement net amount, high-risk guard ack, inline pen
   await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('5');
 });
+
+test('DEMO contextual validation guide shows cause and solution and inline tooltips respect compact-help toggle', async ({ page }) => {
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/trade?mode=demo&code=005930');
+
+  // 1) 인라인 툴팁 확인
+  const feeTip = page.getByRole('button', { name: '예상 수수료 도움말', exact: true });
+  await feeTip.click();
+  await expect(page.getByRole('tooltip')).toContainText('0.015%');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+
+  // 2) 입력 검증 실패 시 원인 + 해결 방법 표시
+  await page.getByLabel('주문 수량 (주)').fill('100');
+  const guide = page.getByLabel('입력 검증 원인 및 해결 안내');
+  await expect(guide).toContainText('원인');
+  await expect(guide).toContainText('1회 주문 한도를 초과');
+  await expect(guide).toContainText('해결');
+  await expect(guide.getByRole('link', { name: '한도 설정 확인 ↗' })).toHaveAttribute('href', '/risk');
+
+  // 3) 힌트 간소화 토글 ON 시 인라인 툴팁 숨김, 핵심 검증 원인은 유지
+  await page.getByRole('button', { name: /힌트 간소화/ }).click();
+  await expect(feeTip).toHaveCount(0);
+  await expect(guide).toBeVisible();
+});
