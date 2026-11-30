@@ -1,9 +1,32 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { sanitizeE2eEnv } from '../scripts/e2e-server.ts';
+
+/** 계약·승인 격리 시 키 자체가 삭제되어야 하는 환경변수 4종(독립 명세 목록). */
+const EXPECTED_DELETED_APPROVAL_KEYS = [
+  'KIS_STRATEGY_CONTRACT',
+  'KIS_STRATEGY_CONTRACT_FILE',
+  'KIS_PAPER_APPROVAL',
+  'KIS_PAPER_APPROVAL_FILE',
+] as const;
+
+/** 자격증명·실시간 격리 시 빈 문자열로 초기화되어야 하는 환경변수 7종(독립 명세 목록). */
+const EXPECTED_CLEARED_CREDENTIAL_KEYS = [
+  'KIS_WS_SESSION',
+  'KIS_WS_APPROVAL_KEY',
+  'KIS_HTS_ID',
+  'KIS_APP_KEY',
+  'KIS_APP_SECRET',
+  'KIS_CANO',
+  'KIS_ACNT_PRDT_CD',
+] as const;
 
 /**
  * 로컬 루프백에서 사용 가능한 임시 포트(`4303`·`4304` 제외)를 할당받아 반환한다.
@@ -24,22 +47,50 @@ async function allocateFreeE2ePort(): Promise<number> {
 }
 
 /**
- * 지정된 환경변수 오버라이드로 `scripts/e2e-server.ts`를 기동하고 준비된 기준 URL과 종료 핸들을 반환한다.
+ * 지정된 환경변수 오버라이드로 `scripts/e2e-server.ts`를 기동하고,
+ * 종료 시 자식 프로세스 런타임 `process.env` 스냅샷과 종료코드를 함께 반환한다.
  */
 async function startIsolatedE2eServer(overrides: NodeJS.ProcessEnv): Promise<{
   baseUrl: string;
-  stopServer: () => Promise<number | null>;
+  stopServer: () => Promise<{
+    exitCode: number | null;
+    runtimeEnv: { present: Record<string, boolean>; values: Record<string, string | undefined> };
+  }>;
 }> {
+  const probeDir = mkdtempSync(join(tmpdir(), 'gon-e2e-env-probe-'));
+  const probeScript = join(probeDir, 'env-probe.mjs');
+  const envSnapshotPath = join(probeDir, 'runtime-env.json');
+  const trackedKeys = [...EXPECTED_DELETED_APPROVAL_KEYS, ...EXPECTED_CLEARED_CREDENTIAL_KEYS, 'STOCK_DB', 'STOCK_PORT'];
+  writeFileSync(
+    probeScript,
+    `import { writeFileSync } from 'node:fs';
+const keys = ${JSON.stringify(trackedKeys)};
+process.on('exit', () => {
+  const present = {};
+  const values = {};
+  for (const key of keys) {
+    present[key] = Object.prototype.hasOwnProperty.call(process.env, key);
+    values[key] = process.env[key];
+  }
+  writeFileSync(${JSON.stringify(envSnapshotPath)}, JSON.stringify({ present, values }));
+});
+`,
+  );
+
   for (let attempt = 0; attempt < 3; attempt++) {
     const port = await allocateFreeE2ePort();
-    const child = spawn(process.execPath, ['--import', 'tsx', 'scripts/e2e-server.ts'], {
-      env: {
-        ...process.env,
-        ...overrides,
-        E2E_PORT: String(port),
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', '--import', pathToFileURL(probeScript).href, 'scripts/e2e-server.ts'],
+      {
+        env: {
+          ...process.env,
+          ...overrides,
+          E2E_PORT: String(port),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
       },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    );
     const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
     let stdout = '';
     let stderr = '';
@@ -69,22 +120,65 @@ async function startIsolatedE2eServer(overrides: NodeJS.ProcessEnv): Promise<{
       return {
         baseUrl,
         stopServer: async () => {
-          child.kill('SIGTERM');
-          const [code] = await exited;
-          return code;
+          try {
+            child.kill('SIGTERM');
+            const [exitCode] = await exited;
+            const runtimeEnv = JSON.parse(readFileSync(envSnapshotPath, 'utf8')) as {
+              present: Record<string, boolean>;
+              values: Record<string, string | undefined>;
+            };
+            return { exitCode, runtimeEnv };
+          } finally {
+            rmSync(probeDir, { recursive: true, force: true });
+          }
         },
       };
     } catch (error) {
       child.kill('SIGTERM');
       await exited.catch(() => undefined);
       if (attempt < 2 && stderr.includes('EADDRINUSE')) continue;
+      rmSync(probeDir, { recursive: true, force: true });
       throw error;
     }
   }
+  rmSync(probeDir, { recursive: true, force: true });
   throw new Error('포트 충돌로 e2e-server를 시작하지 못했습니다.');
 }
 
-test('scripts/e2e-server.ts: KIS 계약·승인 환경변수 4종과 자격증명을 모두 격리하고 데모 메모리 서버로 기동한다', async () => {
+test('sanitizeE2eEnv: 계약·승인 4종은 키 자체를 삭제하고 자격증명·WS/HTS 7종은 빈 문자열로 초기화한다', () => {
+  const env: NodeJS.ProcessEnv = {
+    E2E_PORT: '4524',
+    STOCK_DB: '/tmp/polluted.sqlite',
+    KIS_STRATEGY_CONTRACT: '{"contractId":"c1"}',
+    KIS_STRATEGY_CONTRACT_FILE: '/tmp/strategy.json',
+    KIS_PAPER_APPROVAL: '{"requestId":"r1"}',
+    KIS_PAPER_APPROVAL_FILE: '/tmp/approval.json',
+    KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":true}',
+    KIS_WS_APPROVAL_KEY: 'polluted-ws-approval',
+    KIS_HTS_ID: 'polluted-hts-id',
+    KIS_APP_KEY: 'polluted-app-key',
+    KIS_APP_SECRET: 'polluted-app-secret',
+    KIS_CANO: '12345678',
+    KIS_ACNT_PRDT_CD: '01',
+    UNRELATED_VAR: 'keep-me',
+  };
+
+  sanitizeE2eEnv(env);
+
+  assert.equal(env.STOCK_PORT, '4524');
+  assert.equal(env.STOCK_DB, ':memory:');
+  assert.equal(env.UNRELATED_VAR, 'keep-me');
+  for (const key of EXPECTED_DELETED_APPROVAL_KEYS) {
+    assert.equal(Object.hasOwn(env, key), false, `${key} must be deleted`);
+    assert.equal(env[key], undefined);
+  }
+  for (const key of EXPECTED_CLEARED_CREDENTIAL_KEYS) {
+    assert.equal(Object.hasOwn(env, key), true, `${key} must be explicitly set to empty string`);
+    assert.equal(env[key], '', `${key} must be empty string`);
+  }
+});
+
+test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격증명·WS/HTS 7종을 모두 격리하고 미주입 상태로 응답한다', async () => {
   const { baseUrl, stopServer } = await startIsolatedE2eServer({
     STOCK_DB: '/nonexistent/polluted-ledger.sqlite',
     KIS_STRATEGY_CONTRACT: '{invalid-contract-json',
@@ -93,7 +187,7 @@ test('scripts/e2e-server.ts: KIS 계약·승인 환경변수 4종과 자격증�
     KIS_PAPER_APPROVAL_FILE: '/nonexistent/paper-approval.json',
     KIS_APP_KEY: 'polluted-app-key',
     KIS_APP_SECRET: 'polluted-app-secret',
-    KIS_CANO: '99999999',
+    KIS_CANO: '12345678',
     KIS_ACNT_PRDT_CD: '01',
     KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":true}',
     KIS_WS_APPROVAL_KEY: 'polluted-ws-approval',
@@ -109,15 +203,58 @@ test('scripts/e2e-server.ts: KIS 계약·승인 환경변수 4종과 자격증�
 
     const stateRes = await fetch(`${baseUrl}/api/state`);
     assert.equal(stateRes.status, 200);
-    const state = (await stateRes.json()) as { status: { environment: string } };
+    const state = (await stateRes.json()) as {
+      status: { environment: string };
+      connection: {
+        configured: boolean;
+        connected: boolean;
+        injection: { phase: string; missing: string[] };
+      };
+      realtime: { phase: string; fresh: boolean; ordersAllowed: boolean };
+    };
     assert.equal(state.status.environment, 'demo');
+    assert.equal(state.connection.configured, false);
+    assert.equal(state.connection.connected, false);
+    assert.equal(state.connection.injection.phase, 'missing');
+    assert.deepEqual(state.connection.injection.missing, [
+      'KIS_APP_KEY',
+      'KIS_APP_SECRET',
+      'KIS_CANO',
+      'KIS_ACNT_PRDT_CD',
+    ]);
+    assert.equal(state.realtime.phase, 'stopped');
+    assert.equal(state.realtime.fresh, false);
+    assert.equal(state.realtime.ordersAllowed, false);
+
+    // KIS_WS_APPROVAL_KEY·KIS_HTS_ID·KIS_WS_SESSION이 초기화되어 실시간 시작 요청도 즉시 거부되어야 한다.
+    const wsStartRes = await fetch(`${baseUrl}/api/kis/realtime/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        'X-Workbench': 'local',
+      },
+      body: JSON.stringify({ code: '005930' }),
+    });
+    assert.equal(wsStartRes.status, 400);
+    const wsStartBody = (await wsStartRes.json()) as { error?: string };
+    assert.match(wsStartBody.error ?? '', /실시간 시작에는 서버 비밀주입/);
   } finally {
-    const exitCode = await stopServer();
+    const { exitCode, runtimeEnv } = await stopServer();
     assert.equal(exitCode, 0);
+    assert.equal(runtimeEnv.values.STOCK_DB, ':memory:');
+    assert.equal(baseUrl, `http://127.0.0.1:${runtimeEnv.values.STOCK_PORT}`);
+    for (const key of EXPECTED_DELETED_APPROVAL_KEYS) {
+      assert.equal(runtimeEnv.present[key], false, `runtime ${key} must be unset`);
+    }
+    for (const key of EXPECTED_CLEARED_CREDENTIAL_KEYS) {
+      assert.equal(runtimeEnv.present[key], true, `runtime ${key} must exist`);
+      assert.equal(runtimeEnv.values[key], '', `runtime ${key} must be cleared`);
+    }
   }
 });
 
-test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소, 40자리 액션 SHA, 슬래시 없는 아티팩트 이름을 유지한다', () => {
+test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소, 40자리 액션 SHA, OS 버전 캐시 키, 슬래시 없는 아티팩트 이름을 유지한다', () => {
   const appWorkflow = readFileSync(new URL('../.github/workflows/application.yml', import.meta.url), 'utf8');
   const cfgWorkflow = readFileSync(new URL('../.github/workflows/workflow-config.yml', import.meta.url), 'utf8');
 
@@ -143,6 +280,11 @@ test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소,
   assert.match(appWorkflow, /\n  fast:\n/);
   assert.match(appWorkflow, /\n  e2e:\n    needs: \[fast\]\n/);
   assert.match(appWorkflow, /shard: \['1\/2', '2\/2'\]/);
+  assert.doesNotMatch(appWorkflow, /env\.ImageOS/);
+  assert.match(
+    appWorkflow,
+    /key: playwright-\$\{\{ runner\.os \}\}-\$\{\{ steps\.os-info\.outputs\.version \}\}-\$\{\{ hashFiles\('package-lock\.json'\) \}\}/,
+  );
   assert.match(appWorkflow, /\n  application:\n    needs: \[fast, e2e\]\n    if: always\(\)\n/);
 
   const uploadBlocks = appWorkflow.split(/uses:\s*actions\/upload-artifact@[0-9a-f]{40}/).slice(1);
