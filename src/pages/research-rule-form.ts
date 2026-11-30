@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DEMO_FEE_BPS } from '../../shared/contracts';
 import { backtestResultSchema, portfolioResultSchema, type Experiment } from '../../shared/backtest';
 import { masterCodeSchema } from '../../shared/market-data';
 import {
@@ -336,7 +337,7 @@ export const evaluationTime = new Intl.DateTimeFormat('ko-KR', {
 });
 
 /** 백테스트 기본 자금·비용 가정. */
-export const defaultCosts: CostAssumptions = { capital: 10000000, feeBps: 1.5, slippageBps: 5 };
+export const defaultCosts: CostAssumptions = { capital: 10000000, feeBps: DEMO_FEE_BPS, slippageBps: 5 };
 
 /** `YYYYMMDD` 문자열을 `<input type="date">` 형식(`YYYY-MM-DD`)으로 변환한다. */
 export const dateInput = (value?: string) =>

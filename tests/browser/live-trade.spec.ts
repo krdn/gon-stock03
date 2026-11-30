@@ -5,12 +5,52 @@ const market = (code = '005930', price = 190300) => ({
   quote: { code, price, change: -3.3, upper: 255800, lower: 137800, tickSize: 100, stopped: false, volume: 15771834, receivedAt: new Date().toISOString() },
   bars: [{ date: '20261113', close: 206000 }, { date: '20261116', close: 196800 }, { date: '20261117', close: price }],
 });
+const orderbook = (code = '005930', midPrice = 190300) => ({
+  code,
+  asks: Array.from({ length: 10 }, (_, idx) => ({
+    level: idx + 1,
+    price: midPrice + (idx + 1) * 100,
+    qty: (idx + 1) * 1000,
+  })),
+  bids: Array.from({ length: 10 }, (_, idx) => ({
+    level: idx + 1,
+    price: midPrice - idx * 100,
+    qty: (idx + 1) * 1200,
+  })),
+  totalAskQty: 55_000,
+  totalBidQty: 66_000,
+  asprTime: '101530',
+  observedAt: new Date().toISOString(),
+  expectedPrice: midPrice,
+});
+const intraday = (code = '005930', basePrice = 190300) => ({
+  code,
+  sessionDate: '20261117',
+  clampedHour: '103000',
+  bars: [
+    { date: '20261117', time: '102700', open: basePrice - 300, high: basePrice - 100, low: basePrice - 400, close: basePrice - 200, volume: 12_000 },
+    { date: '20261117', time: '102800', open: basePrice - 200, high: basePrice + 100, low: basePrice - 300, close: basePrice, volume: 18_500 },
+    { date: '20261117', time: '102900', open: basePrice, high: basePrice + 300, low: basePrice - 100, close: basePrice + 200, volume: 21_000 },
+  ],
+  observedAt: new Date().toISOString(),
+});
+async function mockAuxKis(page: Page) {
+  await page.route('**/api/kis/orderbook', route => {
+    const { code } = route.request().postDataJSON() as { code: string };
+    return route.fulfill({ json: orderbook(code) });
+  });
+  await page.route('**/api/kis/intraday', route => {
+    const { code } = route.request().postDataJSON() as { code: string };
+    return route.fulfill({ json: intraday(code) });
+  });
+}
 async function local(page: Page) {
   await page.route('**/api/state', async route => {
     const state = snapshot();
     state.status.staleAfterMs = 3_600_000;
     await route.fulfill({ json: state });
   });
+  await mockAuxKis(page);
 }
 
 test('trade defaults to actual KIS quote and dated bars without demo money or order transmission', async ({ page }) => {
@@ -20,13 +60,14 @@ test('trade defaults to actual KIS quote and dated bars without demo money or or
   await page.goto('/trade');
   await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
   await expect(page.getByRole('img', { name: '005930 KIS 수정 일봉 종가 3개' })).toBeVisible();
+  await expect(page.getByRole('region', { name: '실시간 10단계 호가·잔량' })).toContainText('총 매도 잔량');
   await expect(page.getByText('2026-11-17', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '실제 시세', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('link', { name: 'KIS 모의 주문 화면' })).toHaveAttribute('href', '/paper?code=005930');
   await expect(page.getByLabel('주문 가격 (원)')).toHaveCount(0);
   await expect(page.locator('main')).not.toContainText('72,800');
   await expect(page.locator('main')).not.toContainText('8,341,000');
-  expect(posts).toEqual(['/api/kis/market']);
+  expect(posts).toEqual(['/api/kis/market', '/api/kis/orderbook']);
 });
 
 test('initial quote failure has no synthetic fallback and manual retry recovers', async ({ page }) => {
@@ -139,6 +180,7 @@ test('trusted API client errors preserve rate-limit recovery instructions', asyn
 test('local connection loss pauses quotes and recovery resumes without orders', async ({ page }) => {
   await page.clock.install(); let failed = false; let calls = 0;
   await page.route('**/api/state', route => failed ? route.fulfill({ status: 503, json: {} }) : route.fulfill({ json: snapshot() }));
+  await mockAuxKis(page);
   await page.route('**/api/kis/market', route => { calls++; return route.fulfill({ json: market() }); });
   await page.goto('/trade'); await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
   failed = true; const response = page.waitForResponse('**/api/state'); await page.clock.fastForward(3500); await response;
@@ -157,6 +199,7 @@ for (const offset of [-120_000, 120_000]) {
     const serverTime = Date.parse(state.status.observedAt!);
     await page.clock.install({ time: new Date(serverTime + offset) });
     await page.route('**/api/state', route => route.fulfill({ json: state }));
+    await mockAuxKis(page);
     const value = market();
     value.quote.receivedAt = new Date(serverTime - 26_000).toISOString();
     await page.route('**/api/kis/market', route => route.fulfill({ json: value }));
@@ -180,6 +223,7 @@ test('keyboard range preserves actual count, code and return URL without extra m
   await page.goto('/trade?code=000660&range=bad');
   const range = page.getByRole('group', { name: '일봉 범위' });
   await expect(range.getByRole('button', { name: '60일봉' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('region', { name: '실시간 10단계 호가·잔량' })).toContainText('총 매도 잔량');
   await range.getByRole('button', { name: '60일봉' }).press('Enter');
   await expect(page).toHaveURL(/range=60/);
   for (const n of [20, 60, 100]) {
@@ -189,20 +233,22 @@ test('keyboard range preserves actual count, code and return URL without extra m
     await expect(page).toHaveURL(new RegExp('range=' + n));
     await expect(page.getByText(`KIS 수정 종가 · 3개 거래일 (선택 ${n}일) · 마지막 거래일 2026-11-17`)).toBeVisible();
   }
-  expect(posts).toEqual(['/api/kis/market']);
+  expect(posts).toEqual(['/api/kis/market', '/api/kis/orderbook']);
   await page.reload();
   await expect(range.getByRole('button', { name: '100일봉' })).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('link', { name: 'KIS 모의 주문 화면' }).press('Enter');
   await expect(page).toHaveURL(/\/paper\?code=000660$/);
   await page.goBack();
   await expect(range.getByRole('button', { name: '100일봉' })).toHaveAttribute('aria-pressed', 'true');
-  expect(posts.every(path => path === '/api/kis/market')).toBe(true);
+  expect(posts.every(path => path === '/api/kis/market' || path === '/api/kis/orderbook')).toBe(true);
+  expect(posts).not.toContain('/api/kis/intraday');
 });
 
 test('partial local state retains labeled previous quote and blocks retry', async ({ page }) => {
   const state = snapshot();
   await page.clock.install();
   await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await mockAuxKis(page);
   await page.route('**/api/kis/market', route => route.fulfill({ json: market() }));
   await page.goto('/trade'); await expect(page.getByLabel('실제 현재가')).toBeVisible();
   state.status.phase = 'partial'; state.status.complete = false;
@@ -256,6 +302,7 @@ test('live trade renders quote band metrics, trend/SMA summary, and explicit wat
     if (r.method() === 'POST') posts.push({ path: new URL(r.url()).pathname, body: r.postDataJSON() });
   });
   await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await mockAuxKis(page);
   await page.route('**/api/watchlist', async route => {
     const { code } = route.request().postDataJSON();
     state.watchlist = state.watchlist.includes(code)
@@ -291,7 +338,8 @@ test('live trade renders quote band metrics, trend/SMA summary, and explicit wat
   });
   await page.goto('/trade');
   await expect(page.getByLabel('실제 현재가')).toHaveText('182,000원');
-  expect(posts.map(p => p.path)).toEqual(['/api/kis/market']);
+  await expect(page.getByRole('region', { name: '실시간 10단계 호가·잔량' })).toContainText('총 매도 잔량');
+  expect(posts.map(p => p.path)).toEqual(['/api/kis/market', '/api/kis/orderbook']);
   await expect(page.locator('main')).not.toContainText('72,800');
   await expect(page.locator('main')).not.toContainText('8,341,000');
 
@@ -357,6 +405,7 @@ test('live trade workspace diagnostic hub renders KIS holdings, paperRisk fallba
   state.journal.push({ id: 'j-1', date: new Date().toISOString(), code: '005930', text: '실제 시세 점검 메모' });
   let offline = false;
   await page.route('**/api/state', route => offline ? route.fulfill({ status: 503, json: {} }) : route.fulfill({ json: state }));
+  await mockAuxKis(page);
   await page.route('**/api/kis/market', route => route.fulfill({ json: market('005930', 190300) }));
 
   await page.goto('/trade');
@@ -405,6 +454,7 @@ test('live trade shows KRX session badge, KIS holdings quick chips, tick referen
   };
   await page.clock.install({ time: new Date('2026-11-30T08:30:00.000Z') });
   await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await mockAuxKis(page);
   await page.route('**/api/kis/market', route => {
     const { code } = route.request().postDataJSON();
     return route.fulfill({ json: market(code, code === '000660' ? 210000 : 190300) });
@@ -536,6 +586,7 @@ test('audit fixes: KRX boundary ticks, manualMaxQty cap, IME/repeat shortcuts, a
   };
   let calls = 0;
   await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await mockAuxKis(page);
   await page.route('**/api/kis/market', route => {
     calls++;
     return route.fulfill({
@@ -628,4 +679,142 @@ test('N1: open clamped tooltip stays inside viewport after height-only resize wi
   expect(afterBox!.x).toBeGreaterThanOrEqual(0);
   expect(afterBox!.x + afterBox!.width).toBeLessThanOrEqual(320);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test('P2 orderbook renders 10 levels with tabular-nums, handles empty after-hours without synthetic depth, and isolates 429/503 errors', async ({ page }) => {
+  await local(page);
+  let obMode: 'normal' | 'empty' | 'rate-limit' | 'server-error' = 'normal';
+  await page.route('**/api/kis/market', route => route.fulfill({ json: market('005930', 190_300) }));
+  await page.route('**/api/kis/orderbook', route => {
+    if (obMode === 'empty') {
+      return route.fulfill({
+        json: {
+          code: '005930',
+          asks: [],
+          bids: [],
+          totalAskQty: 0,
+          totalBidQty: 0,
+          asprTime: null,
+          observedAt: new Date().toISOString(),
+        },
+      });
+    }
+    if (obMode === 'rate-limit') {
+      return route.fulfill({ status: 429, json: { error: 'KIS 모의 호출 한도를 초과했습니다.', code: 'kis-rate-limit' } });
+    }
+    if (obMode === 'server-error') {
+      return route.fulfill({ status: 503, body: 'private-ob-upstream-secret' });
+    }
+    return route.fulfill({ json: orderbook('005930', 190_300) });
+  });
+
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+
+  const ob = page.getByRole('region', { name: '실시간 10단계 호가·잔량' });
+  await expect(ob).toBeVisible();
+  await expect(ob.getByRole('list', { name: '매도 호가 10단계' }).getByRole('listitem')).toHaveCount(10);
+  await expect(ob.getByRole('list', { name: '매수 호가 10단계' }).getByRole('listitem')).toHaveCount(10);
+  await expect(ob).toContainText('매도 10');
+  await expect(ob).toContainText('매수 10');
+  await expect(ob).toContainText('총 매도 잔량');
+  await expect(ob).toContainText('55,000주');
+  await expect(ob).toContainText('66,000주');
+  await expect(ob).toContainText('기준 10:15:30 KST');
+  const obTabular = await ob.evaluate(el => getComputedStyle(el).fontVariantNumeric);
+  expect(obTabular).toContain('tabular-nums');
+
+  // 장외·호가 공백(빈 배열) -> 가짜 잔량 미합성 + 미제공 안내 + 지정가 호가 가이드 보조 유지
+  obMode = 'empty';
+  await page.getByRole('button', { name: '시세 다시 조회' }).click();
+  await expect(ob).toContainText('실시간 호가 잔량 미제공 (장외·호가 공백 또는 조회 실패)');
+  await expect(ob.getByRole('list', { name: '매도 호가 10단계' })).toHaveCount(0);
+  await expect(page.getByRole('group', { name: '호가 단위 지정가 참고' })).toBeVisible();
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+
+  // 429 호가 오류 격리: 현재가·일봉 정상 유지
+  obMode = 'rate-limit';
+  await page.getByRole('button', { name: '시세 다시 조회' }).click();
+  await expect(ob).toContainText('실시간 호가 잔량 미제공 (장외·호가 공백 또는 조회 실패)');
+  await expect(ob).toContainText('호출 한도를 초과');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  await expect(page.getByRole('img', { name: '005930 KIS 수정 일봉 종가 3개' })).toBeVisible();
+
+  // 503 호가 오류 격리 + 내부 원문 비노출
+  obMode = 'server-error';
+  await page.getByRole('button', { name: '시세 다시 조회' }).click();
+  await expect(ob).toContainText('실시간 호가 잔량 미제공 (장외·호가 공백 또는 조회 실패)');
+  await expect(page.locator('main')).not.toContainText('private-ob-upstream-secret');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+});
+
+test('P2 intraday tab calls /api/kis/intraday only when explicitly activated, handles empty bars, blocks rapid-switch race, and fits 320-1440px', async ({ page }) => {
+  await local(page);
+  const intradayCodes: string[] = [];
+  let intraMode: 'normal' | 'empty' | 'race' = 'normal';
+  let releaseOld!: () => void;
+  let oldResolved = false;
+  const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+
+  await page.route('**/api/kis/market', route => {
+    const { code } = route.request().postDataJSON() as { code: string };
+    return route.fulfill({ json: market(code, code === '000660' ? 210_000 : 190_300) });
+  });
+  await page.route('**/api/kis/intraday', async route => {
+    const { code } = route.request().postDataJSON() as { code: string };
+    intradayCodes.push(code);
+    if (intraMode === 'empty') {
+      await route.fulfill({
+        json: { code, sessionDate: '20261117', clampedHour: '085000', bars: [], observedAt: new Date().toISOString() },
+      });
+      return;
+    }
+    if (intraMode === 'race' && code === '005930') {
+      await oldGate;
+      await route.fulfill({ json: intraday('005930', 190_300) }).catch(() => {});
+      oldResolved = true;
+      return;
+    }
+    await route.fulfill({ json: intraday(code, code === '000660' ? 210_000 : 190_300) });
+  });
+
+  // 1) 일봉 기본 진입 시 /api/kis/intraday 호출 0회
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  await expect(page.getByRole('region', { name: '실시간 10단계 호가·잔량' })).toContainText('총 매도 잔량');
+  expect(intradayCodes).toEqual([]);
+
+  // 2) '당일 분봉' 탭 명시 활성화 시에만 호출 + 차트·요약 표시
+  const rangeGroup = page.getByRole('group', { name: '일봉 범위' });
+  await rangeGroup.getByRole('button', { name: '당일 분봉', exact: true }).click();
+  await expect(rangeGroup.getByRole('button', { name: '당일 분봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('img', { name: '005930 KIS 당일 분봉 종가 3개' })).toBeVisible();
+  await expect(page.getByLabel('당일 분봉 구간 요약')).toContainText('51,500주');
+  expect(intradayCodes).toEqual(['005930']);
+
+  // 3) 320~1440px 뷰포트에서 10단계 호가 + 당일 분봉 탭 가로 오버플로 0px
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `intraday-ob-${width}`).toBe(true);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 4) 장전·휴장 200 빈 응답(bars: []) -> 에러(role="alert")가 아니라 빈 상태 표시
+  intraMode = 'empty';
+  await page.getByRole('button', { name: '시세 다시 조회' }).click();
+  await expect(page.getByText('당일 정규장 체결 분봉이 아직 없습니다 (최대 30개 · 당일 제공)')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  // 5) 빠른 종목 전환 시 이전 종목 지연 분봉 응답 역전 차단
+  intraMode = 'race';
+  await rangeGroup.getByRole('button', { name: '60일봉', exact: true }).click();
+  const pendingSamsung = page.waitForRequest('**/api/kis/intraday');
+  await rangeGroup.getByRole('button', { name: '당일 분봉', exact: true }).click();
+  await pendingSamsung;
+  await page.getByLabel('실제 시세 종목', { exact: true }).selectOption('000660');
+  await expect(page.getByRole('img', { name: '000660 KIS 당일 분봉 종가 3개' })).toBeVisible();
+  releaseOld();
+  await expect.poll(() => oldResolved).toBe(true);
+  await expect(page.getByRole('img', { name: '000660 KIS 당일 분봉 종가 3개' })).toBeVisible();
+  await expect(page.getByRole('img', { name: '005930 KIS 당일 분봉 종가 3개' })).toHaveCount(0);
 });

@@ -1,20 +1,32 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEMO_FEE_BPS as CONTRACT_FEE_BPS,
+  DEMO_FEE_RATE as CONTRACT_FEE_RATE,
+  KR_STOCK_REF_TAX_RATE as CONTRACT_TAX_RATE,
+  calcDemoFee as contractCalcDemoFee,
+  calcKrStockTax as contractCalcKrStockTax,
+} from '../shared/contracts.ts';
+import {
+  DEMO_FEE_BPS,
+  DEMO_FEE_RATE,
   KR_STOCK_REF_TAX_RATE,
   TRADE_COMPACT_HELP_STORAGE_KEY,
   TRADE_SHORTCUTS,
   buildKisTickPriceGuide,
   calcDemoFee,
   calcDemoSettlement,
+  calcKrStockTax,
   calcMaxBuyableQtyWithFee,
   calcPositionWeightPct,
   calcRatioQty,
   evaluateDemoOrderGuards,
   evaluateKrxMarketSession,
   explainDemoCancelError,
+  explainDemoReviseError,
   explainDemoValidation,
   explainLiveQuoteError,
+  formatKstHhmmss,
   formatSignedPct,
   formatSignedWon,
   getValidServerNow,
@@ -23,6 +35,8 @@ import {
   krxStockTickSize,
   readCompactHelpPreference,
   resolveTradeShortcutAction,
+  summarizeKisIntraday,
+  summarizeKisOrderbook,
   writeCompactHelpPreference,
 } from '../src/pages/trade-helpers.ts';
 
@@ -38,7 +52,13 @@ test('formatSignedWon and formatSignedPct handle positive, negative, zero, and n
   assert.deepEqual(formatSignedPct(Number.POSITIVE_INFINITY), { text: '—', tone: '' });
 });
 
-test('calcRatioQty and calcDemoSettlement compute ratio shares, fee, net amount, and reference KR tax', () => {
+test('calcRatioQty and calcDemoSettlement compute ratio shares, fee, KR sell tax (0.20% vs ETF 0), net amount, and expected realized PnL', () => {
+  assert.equal(DEMO_FEE_BPS, CONTRACT_FEE_BPS);
+  assert.equal(DEMO_FEE_RATE, CONTRACT_FEE_RATE);
+  assert.equal(KR_STOCK_REF_TAX_RATE, CONTRACT_TAX_RATE);
+  assert.equal(calcDemoFee, contractCalcDemoFee);
+  assert.equal(calcKrStockTax, contractCalcKrStockTax);
+
   assert.equal(calcRatioQty(13, 10), 1);
   assert.equal(calcRatioQty(13, 25), 3);
   assert.equal(calcRatioQty(13, 50), 6);
@@ -49,17 +69,34 @@ test('calcRatioQty and calcDemoSettlement compute ratio shares, fee, net amount,
   const buy = calcDemoSettlement({ side: 'buy', qty: 2, price: 72800, market: 'KOSPI' });
   assert.equal(buy.orderAmount, 145600);
   assert.equal(buy.estimatedFee, calcDemoFee(145600));
+  assert.equal(buy.estimatedTax, 0);
   assert.equal(buy.netAmount, 145600 + buy.estimatedFee);
   assert.equal(buy.referenceKrTax, 0);
+  assert.equal(buy.expectedRealizedPnl, null);
 
-  const sellStock = calcDemoSettlement({ side: 'sell', qty: 10, price: 70000, market: 'KOSPI' });
+  // 코스피 매도: 수수료(올림) + 2026년 0.20% 거래세(원 미만 절사) 모두 정산 및 실현손익 차감
+  const sellStock = calcDemoSettlement({ side: 'sell', qty: 10, price: 70000, market: 'KOSPI', averageCost: 65000 });
   assert.equal(KR_STOCK_REF_TAX_RATE, 0.002);
   assert.equal(sellStock.orderAmount, 700000);
-  assert.equal(sellStock.netAmount, 700000 - sellStock.estimatedFee);
+  assert.equal(sellStock.estimatedFee, 105);
+  assert.equal(sellStock.estimatedTax, 1400);
   assert.equal(sellStock.referenceKrTax, 1400);
+  assert.equal(sellStock.netAmount, 700000 - 105 - 1400);
+  assert.equal(sellStock.expectedRealizedPnl, (70000 - 65000) * 10 - 105 - 1400);
 
-  const sellEtf = calcDemoSettlement({ side: 'sell', qty: 10, price: 36200, market: 'ETF' });
+  // 코스닥 매도 소수 절사(Math.floor) 경계: 145,600 * 0.002 = 291.2 -> 291원
+  const sellKosdaq = calcDemoSettlement({ side: 'sell', qty: 2, price: 72800, market: 'KOSDAQ', averageCost: 70200.25 });
+  assert.equal(sellKosdaq.estimatedFee, 22);
+  assert.equal(sellKosdaq.estimatedTax, 291);
+  assert.equal(sellKosdaq.netAmount, 145600 - 22 - 291);
+  assert.equal(sellKosdaq.expectedRealizedPnl, 5199.5 - 22 - 291);
+
+  // ETF 매도: 거래세 0원 면제, 수수료만 차감
+  const sellEtf = calcDemoSettlement({ side: 'sell', qty: 10, price: 36200, market: 'ETF', averageCost: 35000 });
+  assert.equal(sellEtf.estimatedTax, 0);
   assert.equal(sellEtf.referenceKrTax, 0);
+  assert.equal(sellEtf.netAmount, 362000 - sellEtf.estimatedFee);
+  assert.equal(sellEtf.expectedRealizedPnl, (36200 - 35000) * 10 - sellEtf.estimatedFee);
 });
 
 test('evaluateDemoOrderGuards detects adverse extreme gap, high amount, passive gap, and full liquidation', () => {
@@ -442,4 +479,95 @@ test('N5: calcMaxBuyableQtyWithFee solves large-budget low-price and ceil-fee bo
   const guide = buildKisTickPriceGuide({ price: 1, upper: 2, lower: 1, tickSize: 1 }, 10_000_000_000, 1_000_000, 5);
   assert.equal(guide.maxBuyableQty, 9_998_500_224);
   assert.equal(guide.estimatedOrderLimitQty, 5);
+});
+
+test('formatKstHhmmss, summarizeKisOrderbook, and summarizeKisIntraday handle normal and empty KIS payloads without synthetic fallback', () => {
+  assert.equal(formatKstHhmmss('093015'), '09:30:15');
+  assert.equal(formatKstHhmmss(null), '—');
+  assert.equal(formatKstHhmmss('invalid'), '—');
+
+  const emptyOb = summarizeKisOrderbook({
+    code: '005930',
+    asks: [],
+    bids: [],
+    totalAskQty: 0,
+    totalBidQty: 0,
+    asprTime: null,
+    observedAt: '2026-11-30T01:00:00.000Z',
+  });
+  assert.equal(emptyOb.hasDepth, false);
+  assert.equal(emptyOb.spread, null);
+  assert.equal(emptyOb.askRatioPct, null);
+  assert.equal(emptyOb.bidRatioPct, null);
+
+  const depthOb = summarizeKisOrderbook({
+    code: '005930',
+    asks: [
+      { level: 1, price: 72_900, qty: 1_200 },
+      { level: 3, price: 73_100, qty: 3_000 },
+      { level: 2, price: 73_000, qty: 2_000 },
+    ],
+    bids: [
+      { level: 2, price: 72_700, qty: 4_000 },
+      { level: 1, price: 72_800, qty: 1_500 },
+    ],
+    totalAskQty: 6_200,
+    totalBidQty: 5_500,
+    asprTime: '101530',
+    observedAt: '2026-11-30T01:15:30.000Z',
+    expectedPrice: 72_800,
+  });
+  assert.equal(depthOb.hasDepth, true);
+  assert.deepEqual(depthOb.asksDesc.map(r => r.level), [3, 2, 1]);
+  assert.deepEqual(depthOb.bidsAsc.map(r => r.level), [1, 2]);
+  assert.equal(depthOb.maxQty, 4_000);
+  assert.equal(depthOb.spread, 100);
+  assert.equal(depthOb.askRatioPct, 53);
+  assert.equal(depthOb.bidRatioPct, 47);
+
+  assert.equal(summarizeKisIntraday([]), null);
+  const intra = summarizeKisIntraday([
+    { date: '20261130', time: '090100', open: 72_000, high: 72_500, low: 71_900, close: 72_300, volume: 10_000 },
+    { date: '20261130', time: '090200', open: 72_300, high: 73_100, low: 72_200, close: 72_900, volume: 15_000 },
+  ]);
+  assert.ok(intra);
+  assert.equal(intra.open, 72_000);
+  assert.equal(intra.high, 73_100);
+  assert.equal(intra.low, 71_900);
+  assert.equal(intra.close, 72_900);
+  assert.equal(intra.totalVolume, 25_000);
+  assert.equal(intra.firstTime, '09:01:00');
+  assert.equal(intra.lastTime, '09:02:00');
+  assert.equal(intra.changeDiff.text, '+900원');
+  assert.equal(intra.changePct.text, '+1.25%');
+});
+
+test('explainDemoReviseError covers 404, 409 not-pending/revision-conflict, and 400 validation codes', () => {
+  assert.equal(explainDemoReviseError(''), null);
+
+  const notFound = explainDemoReviseError('정정할 데모 주문을 찾지 못했습니다.', 'demo-order-not-found', 404);
+  assert.ok(notFound?.cause.includes('찾을 수 없습니다'));
+  assert.equal(notFound?.actionTo, '/orders?view=demo');
+
+  const conflict = explainDemoReviseError('주문이 이미 변경되었습니다.', 'demo-order-revision-conflict', 409);
+  assert.ok(conflict?.cause.includes('동시 정정 충돌'));
+  assert.ok(conflict?.solution.includes('최신 가격·수량'));
+
+  const notPending = explainDemoReviseError('미체결 지정가 주문만 정정할 수 있습니다.', 'demo-order-not-pending', 409);
+  assert.ok(notPending?.cause.includes('이미 체결되었거나 취소'));
+  assert.equal(notPending?.actionTo, '/orders?view=demo');
+
+  assert.ok(explainDemoReviseError('기존 주문과 가격·수량이 동일합니다.', 'demo-order-invalid', 400)?.cause.includes('변경 사항이 없습니다'));
+  assert.equal(explainDemoReviseError('신규 주문 정지 상태입니다.', 'demo-order-invalid', 400)?.actionTo, '/risk');
+  assert.equal(explainDemoReviseError('1회 주문 한도를 초과했습니다.', 'demo-order-invalid', 400)?.actionTo, '/risk');
+  assert.ok(explainDemoReviseError('주문 가능한 현금이 부족합니다. 미체결 예약액을 확인하세요.', 'demo-order-invalid', 400)?.cause.includes('가용 현금을 초과'));
+  assert.ok(explainDemoReviseError('매도 가능한 보유 수량이 부족합니다.', 'demo-order-invalid', 400)?.cause.includes('보유 수량을 초과'));
+  assert.equal(explainDemoReviseError('종목별 최대 투자금을 초과했습니다.', 'demo-order-invalid', 400)?.actionTo, '/risk');
+  assert.equal(explainDemoReviseError('손실 한도를 초과했습니다.', 'demo-order-invalid', 400)?.actionTo, '/risk');
+});
+
+test('resolveTradeShortcutAction supports 4/Digit4 for intraday tab and blocks Shift+4', () => {
+  assert.equal(resolveTradeShortcutAction({ key: '4', code: 'Digit4' }), 'range4');
+  assert.equal(resolveTradeShortcutAction({ key: 'Process', code: 'Digit4' }), 'range4');
+  assert.equal(resolveTradeShortcutAction({ key: '$', code: 'Digit4', shiftKey: true }), null);
 });

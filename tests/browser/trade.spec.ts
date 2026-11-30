@@ -358,9 +358,10 @@ test('DEMO order impact simulation, chart range stats, holding/pending summary, 
   await expect(impact).toContainText('200,000원 / 300,000원');
 
   // 매도 전환: 부분 매도 10주 -> 남는 보유 20×72,800(1,456,000) + 미체결매수 140,000 = 1,596,000원 (40%)
+  // 2주 매도 예상 실현손익: (72,800 - 70,200.25)×2 - 수수료 22 - 거래세 291(0.20% 절사) = +4,886.5 -> +4,887원
   await page.getByRole('button', { name: '매도', exact: true }).click();
-  await expect(impact).toContainText('예상 실현손익 (수수료 반영)');
-  await expect(impact).toContainText('+5,178원');
+  await expect(impact).toContainText('예상 실현손익 (수수료·세금 반영)');
+  await expect(impact).toContainText('+4,887원');
   await page.getByLabel('주문 수량 (주)').fill('10');
   await expect(impact).toContainText('1,596,000원 / 4,000,000원 (40%)');
   // 전량 매도 30주 -> 남는 보유 0 + 미체결매수 140,000 = 140,000원 (4%)
@@ -406,6 +407,7 @@ test('DEMO ratio buttons, settlement net amount, high-risk guard ack, inline pen
     { id: 'ord-pending-2', requestId: 'req-2', code: '005930', side: 'sell', qty: 3, price: 76000, status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 },
   ];
   const cancelledIds: string[] = [];
+  const revisedPayloads: { id: string; qty: number; price: number; expectedRevisedAt?: string }[] = [];
   await page.route('**/api/state', route => route.fulfill({ json: state }));
   await page.route('**/api/orders/cancel', route => {
     const { id } = route.request().postDataJSON();
@@ -414,6 +416,18 @@ test('DEMO ratio buttons, settlement net amount, high-risk guard ack, inline pen
     if (target) target.status = 'cancelled';
     state.revision++;
     return route.fulfill({ json: { message: '미체결 주문을 취소했습니다.' } });
+  });
+  await page.route('**/api/orders/revise', route => {
+    const body = route.request().postDataJSON() as { id: string; qty: number; price: number; expectedRevisedAt?: string };
+    revisedPayloads.push(body);
+    const target = state.orders.find(o => o.id === body.id);
+    if (target) {
+      target.price = body.price;
+      target.qty = body.qty;
+      target.revisedAt = '2026-11-30T02:00:00.000Z';
+    }
+    state.revision++;
+    return route.fulfill({ json: { order: target, message: '미체결 데모 주문을 정정했습니다.' } });
   });
   await page.route('**/api/orders', route => {
     const body = route.request().postDataJSON();
@@ -444,18 +458,23 @@ test('DEMO ratio buttons, settlement net amount, high-risk guard ack, inline pen
   await expect(submitBtn).toBeEnabled();
   await page.getByRole('button', { name: '돌아가기', exact: true }).click();
 
-  // 3) 인라인 미체결 빠른 취소 및 취소 후 재입력
+  // 3) 인라인 미체결 빠른 취소 및 인라인 원자적 정정
   const pendingSection = page.getByRole('region', { name: '선택 종목 DEMO 미체결 빠른 관리' });
   await expect(pendingSection).toContainText('2주 × 71,000원');
   await expect(pendingSection).toContainText('3주 × 76,000원');
   await pendingSection.getByRole('button', { name: '주문 취소', exact: true }).first().click();
   await expect.poll(() => cancelledIds).toEqual(['ord-pending-1']);
 
-  await pendingSection.getByRole('button', { name: '취소 후 재입력', exact: true }).first().click();
-  await expect.poll(() => cancelledIds).toEqual(['ord-pending-1', 'ord-pending-2']);
-  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByLabel('주문 가격 (원)')).toHaveValue('76000');
-  await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('3');
+  await pendingSection.getByRole('button', { name: '정정', exact: true }).first().click();
+  const reviseForm = pendingSection.getByRole('form', { name: '미체결 주문 인라인 정정' });
+  await expect(reviseForm).toBeVisible();
+  await reviseForm.getByLabel('정정 가격 (원)').fill('77000');
+  await reviseForm.getByLabel('정정 수량 (주)').fill('4');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect.poll(() => revisedPayloads.length).toBe(1);
+  expect(revisedPayloads[0]).toMatchObject({ id: 'ord-pending-2', price: 77000, qty: 4 });
+  await expect(pendingSection).toContainText('4주 × 77,000원');
+  await expect(pendingSection).toContainText('정정됨');
 
   // 4) 보유 종목 빠른 매도 전환 (SK하이닉스 5주 보유 -> 매도 탭 & 수량 5주 자동 세팅)
   const holdingsSection = page.getByRole('region', { name: 'DEMO 보유 종목 빠른 전환' });
@@ -560,4 +579,208 @@ test('DEMO audit fixes: 2026 0.20% reference tax, cancel-specific error guide, K
   await expect(errorGuide).toContainText('이미 체결되었거나 취소');
   await expect(errorGuide).not.toContainText('주문이 접수되지 않았습니다');
   await expect(page.getByRole('note', { name: 'DEMO 단축키 빠른 힌트' })).toBeVisible();
+});
+
+test('P2 DEMO market order fills immediately, shows tax/market badges, and preserves LIMIT Tab flow', async ({ page }) => {
+  const state = snapshot();
+  const orderBodies: Record<string, unknown>[] = [];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders', route => {
+    const body = route.request().postDataJSON() as { code: string; side: 'buy' | 'sell'; qty: number; price: number; orderType?: 'LIMIT' | 'MARKET'; requestId: string };
+    orderBodies.push(body);
+    const inst = state.instruments.find(i => i.code === body.code)!;
+    const fillPrice = inst.price;
+    const amount = fillPrice * body.qty;
+    const fee = Math.ceil((amount * 1.5) / 10_000);
+    const tax = body.side === 'sell' && inst.market !== 'ETF' ? Math.floor(amount * 0.002) : 0;
+    const filledOrder = {
+      id: `mkt-${orderBodies.length}`,
+      code: body.code,
+      side: body.side,
+      qty: body.qty,
+      price: fillPrice,
+      filledPrice: fillPrice,
+      status: 'filled' as const,
+      createdAt: new Date().toISOString(),
+      filledAt: new Date().toISOString(),
+      source: 'manual',
+      fee,
+      tax,
+      orderType: 'MARKET' as const,
+      requestId: body.requestId,
+    };
+    state.orders.unshift(filledOrder);
+    state.revision++;
+    return route.fulfill({ json: { order: filledOrder, message: '데모 시장가 주문을 현재 합성 시세로 즉시 체결했습니다.' } });
+  });
+
+  await page.goto('/trade?mode=demo&code=005930');
+  const typeGroup = page.getByRole('group', { name: 'DEMO 주문 유형' });
+  await expect(typeGroup.getByRole('button', { name: '지정가', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  // 시장가 전환 -> 가격 읽기 전용 + 즉시 체결 안내 + 가격 빠른 조정 비활성
+  await typeGroup.getByRole('button', { name: '시장가', exact: true }).click();
+  await expect(typeGroup.getByRole('button', { name: '시장가', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('note').filter({ hasText: '현재 합성 시세 기준 즉시 체결(지정가 미체결 대기 없음)' })).toBeVisible();
+  const priceInput = page.getByLabel('주문 가격 (원)');
+  await expect(priceInput).toHaveAttribute('readonly', '');
+  await expect(page.getByRole('group', { name: '주문 가격 빠른 조정' }).getByRole('button', { name: '+1%', exact: true })).toBeDisabled();
+
+  // 매도 시장가 2주 주문 -> POST /api/orders에 orderType: 'MARKET' 전달 & 즉시 체결 내역에 시장가·거래세 표시
+  await page.getByRole('button', { name: '매도', exact: true }).click();
+  await page.getByLabel('주문 수량 (주)').fill('2');
+  await page.getByRole('button', { name: '매도 주문 확인' }).click();
+  const dlg = page.getByRole('dialog');
+  await expect(dlg).toContainText('시장가 · 2주');
+  await expect(dlg).toContainText('거래세 291원');
+  await dlg.getByRole('button', { name: '데모 시장가 즉시 체결', exact: true }).click();
+
+  await expect.poll(() => orderBodies.length).toBe(1);
+  expect(orderBodies[0]).toMatchObject({ code: '005930', side: 'sell', qty: 2, orderType: 'MARKET' });
+  const filledSection = page.getByRole('region', { name: '선택 종목 최근 DEMO 체결 내역' });
+  await expect(filledSection).toContainText('시장가');
+  await expect(filledSection).toContainText('거래세 291원');
+
+  // 지정가 복귀 시 가격 편집 및 키보드 Tab(가격 -> 수량) 흐름 복원
+  await typeGroup.getByRole('button', { name: '지정가', exact: true }).click();
+  await expect(priceInput).not.toHaveAttribute('readonly', '');
+  await priceInput.focus();
+  await page.keyboard.press('Tab');
+  await expect(page.getByLabel('주문 수량 (주)')).toBeFocused();
+});
+
+test('P2 DEMO sell tax 0.20% vs ETF 0원 exemption is reflected in net settlement and expected realized PnL', async ({ page }) => {
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+
+  // 1) 코스피 삼성전자(005930, 평단 70,200) 매도: 10주 × 72,800 = 728,000, 수수료 110원, 거래세 1,456원
+  //    실수령액 726,434원, 예상 실현손익 (72,800 - 70,200)×10 - 110 - 1,456 = +24,434원
+  await page.goto('/trade?mode=demo&code=005930');
+  await page.getByRole('button', { name: '매도', exact: true }).click();
+  await page.getByLabel('주문 수량 (주)').fill('10');
+  await expect(page.locator('.trade-tax-ref')).toContainText('국내주식 매도 거래세 (2026년 기준 0.20% · DEMO 정산 반영)');
+  await expect(page.locator('.trade-tax-ref')).toContainText('1,456원');
+  await expect(page.locator('.trade-settlement-row')).toContainText('726,434원');
+  await expect(page.getByLabel('DEMO 주문 영향 및 한도 진단')).toContainText('+24,434원');
+
+  // 2) ETF KODEX 200(069500, 평단 35,100) 매도: 10주 × 36,200 = 362,000, 수수료 55원, 거래세 0원
+  //    실수령액 361,945원, 예상 실현손익 (36,200 - 35,100)×10 - 55 = +10,945원
+  await page.getByLabel('트레이딩 종목').selectOption('069500');
+  await page.getByLabel('주문 수량 (주)').fill('10');
+  await expect(page.locator('.trade-tax-ref')).toContainText('ETF 매도 거래세 (면제 · 0원)');
+  await expect(page.locator('.trade-tax-ref')).toContainText('0원');
+  await expect(page.locator('.trade-settlement-row')).toContainText('361,945원');
+  await expect(page.getByLabel('DEMO 주문 영향 및 한도 진단')).toContainText('+10,945원');
+});
+
+test('P2 DEMO inline atomic revise handles 200, 409 conflict/not-pending, 404, 400 validation, and 320-1440px fit', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'rev-1',
+      requestId: 'req-rev-1',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 71_000,
+      status: 'pending',
+      createdAt: '2026-11-30T01:00:00.000Z',
+      revisedAt: '2026-11-30T01:05:00.000Z',
+      source: 'manual',
+      fee: 0,
+    },
+  ];
+  let mode: 'ok' | '400-same' | '400-limit' | '409-conflict' | '409-not-pending' | '404' = '400-same';
+  const sentTokens: (string | undefined)[] = [];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/revise', route => {
+    const body = route.request().postDataJSON() as { id: string; qty: number; price: number; expectedRevisedAt?: string };
+    sentTokens.push(body.expectedRevisedAt);
+    if (mode === '400-same') {
+      return route.fulfill({ status: 400, json: { error: '기존 주문과 가격·수량이 동일합니다.', code: 'demo-order-invalid' } });
+    }
+    if (mode === '400-limit') {
+      return route.fulfill({ status: 400, json: { error: '1회 주문 한도를 초과했습니다.', code: 'demo-order-invalid' } });
+    }
+    if (mode === '409-conflict') {
+      state.orders[0].price = 71_500;
+      state.orders[0].revisedAt = '2026-11-30T01:06:00.000Z';
+      state.revision++;
+      return route.fulfill({ status: 409, json: { error: '주문이 이미 변경되었습니다. 최신 상태를 확인한 뒤 다시 정정하세요.', code: 'demo-order-revision-conflict' } });
+    }
+    if (mode === '409-not-pending') {
+      state.orders[0].status = 'filled';
+      state.orders[0].filledPrice = 71_500;
+      state.revision++;
+      return route.fulfill({ status: 409, json: { error: '미체결 지정가 주문만 정정할 수 있습니다.', code: 'demo-order-not-pending' } });
+    }
+    if (mode === '404') {
+      return route.fulfill({ status: 404, json: { error: '정정할 데모 주문을 찾지 못했습니다.', code: 'demo-order-not-found' } });
+    }
+    state.orders[0].price = body.price;
+    state.orders[0].qty = body.qty;
+    state.orders[0].revisedAt = '2026-11-30T01:07:00.000Z';
+    state.revision++;
+    return route.fulfill({ json: { order: state.orders[0], message: '미체결 데모 주문을 정정했습니다.' } });
+  });
+
+  await page.goto('/trade?mode=demo&code=005930');
+  const pendingSection = page.getByRole('region', { name: '선택 종목 DEMO 미체결 빠른 관리' });
+
+  // 인라인 정정 폼 열기 + 320~1440px 오버플로 0px 확인
+  await pendingSection.getByRole('button', { name: '정정', exact: true }).click();
+  const reviseForm = pendingSection.getByRole('form', { name: '미체결 주문 인라인 정정' });
+  await expect(reviseForm).toBeVisible();
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `demo-revise-${width}`).toBe(true);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // 1) 400 무변이 -> 인라인 폼 유지 + 원인/해결 안내 + expectedRevisedAt 전달 검증
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  const reviseGuide = pendingSection.getByLabel('주문 정정 오류 원인 및 해결 안내');
+  await expect(reviseGuide).toContainText('변경 사항이 없습니다');
+  await expect(reviseForm).toBeVisible();
+  expect(sentTokens[0]).toBe('2026-11-30T01:05:00.000Z');
+
+  // 2) 400 1회 한도 초과 -> 원인/해결 + 위험관리 링크
+  mode = '400-limit';
+  await reviseForm.getByLabel('정정 수량 (주)').fill('50');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(reviseGuide).toContainText('1회 주문 한도');
+  await expect(reviseGuide.getByRole('link', { name: '한도 설정 확인 ↗' })).toHaveAttribute('href', '/risk');
+
+  // 3) 409 동시 정정 충돌 -> 폼 닫힘 + 최신 가격(71,500원) 자동 반영 + 충돌 안내
+  mode = '409-conflict';
+  await reviseForm.getByLabel('정정 수량 (주)').fill('3');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(reviseGuide).toContainText('동시 정정 충돌');
+  await expect(reviseForm).toHaveCount(0);
+  await expect(pendingSection).toContainText('2주 × 71,500원');
+
+  // 4) 200 정상 정정 (최신 revisedAt 토큰 전달 확인)
+  mode = 'ok';
+  await pendingSection.getByRole('button', { name: '정정', exact: true }).click();
+  await reviseForm.getByLabel('정정 가격 (원)').fill('72000');
+  await reviseForm.getByLabel('정정 수량 (주)').fill('3');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  expect(sentTokens[3]).toBe('2026-11-30T01:06:00.000Z');
+  await expect(pendingSection).toContainText('3주 × 72,000원');
+  await expect(reviseForm).toHaveCount(0);
+
+  // 5) 404 주문 미발견 안내
+  mode = '404';
+  await pendingSection.getByRole('button', { name: '정정', exact: true }).click();
+  await reviseForm.getByLabel('정정 가격 (원)').fill('72100');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(reviseGuide).toContainText('찾을 수 없습니다');
+
+  // 6) 409 이미 체결/취소됨 -> 폼 닫힘 + 최신 체결 상태 반영
+  mode = '409-not-pending';
+  await pendingSection.getByRole('button', { name: '정정', exact: true }).click();
+  await reviseForm.getByLabel('정정 가격 (원)').fill('72200');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(reviseGuide).toContainText('이미 체결되었거나 취소');
+  await expect(pendingSection).toContainText('대기 중인 DEMO 미체결 주문이 없습니다');
 });
