@@ -16,6 +16,7 @@ import {
   formatSignedPct,
   formatSignedWon,
   isEditableShortcutTarget,
+  resolveTradeShortcutAction,
 } from './trade-helpers';
 import './trade-v2.css';
 
@@ -193,24 +194,23 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
     setParams(selection, { replace: true });
   }
 
-  // 실제 시세 전용 키보드 단축키 (R: 시세 재조회, 1/2/3: 20·60·100일봉) — 입력 요소 포커스 중 완전 차단
+  // 실제 시세 전용 키보드 단축키 (R: 시세 재조회, 1/2/3: 20·60·100일봉) — 입력 요소·반복 키 차단 및 한글 IME 호환
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (isEditableShortcutTarget(event.target)) return;
-      const key = event.key.toLowerCase();
-      if (key === 'r') {
+      const action = resolveTradeShortcutAction(event);
+      if (action === 'refresh') {
         if (!reading && visible && available && validCode) {
           event.preventDefault();
           setRefresh(value => value + 1);
         }
-      } else if (key === '1') {
+      } else if (action === 'range1') {
         event.preventDefault();
         selectRange(20);
-      } else if (key === '2') {
+      } else if (action === 'range2') {
         event.preventDefault();
         selectRange(60);
-      } else if (key === '3') {
+      } else if (action === 'range3') {
         event.preventDefault();
         selectRange(100);
       }
@@ -276,8 +276,9 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
   const kisPositionWeight = kisPosition && quote && kisBalance
     ? calcPositionWeightPct(kisPosition.qty, quote.price, kisBalance.totalEquity)
     : null;
+  const manualMaxQty = state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY;
   const tickGuide = quote
-    ? buildKisTickPriceGuide(quote, kisBalance?.cash, state.risk.maxOrder)
+    ? buildKisTickPriceGuide(quote, kisBalance?.cash, state.risk.maxOrder, manualMaxQty)
     : null;
   const realtimeLabel = available && realtime ? realtimePhaseLabels[realtime.phase] : '실시간 미확인';
   const kisStrategies = state.strategies.filter(s => (s.environment ?? 'demo') === 'kis-paper' && s.code === code);
@@ -351,7 +352,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
             : !kisBalance
               ? '연결·설정에서 잔고 조회'
               : tickGuide?.estimatedOrderLimitQty !== null && tickGuide?.estimatedOrderLimitQty !== undefined
-                ? `현재가 · 1회 한도 내 최대 ${tickGuide.estimatedOrderLimitQty.toLocaleString('ko-KR')}주`
+                ? `현재가 · 1회 한도·수동 상한 내 최대 ${tickGuide.estimatedOrderLimitQty.toLocaleString('ko-KR')}주`
                 : '시세 수신 후 수량 참고'}
         </span>
       </div>
@@ -556,7 +557,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
                     ? '상태 미확인'
                     : !kisBalance
                       ? 'KIS 잔고 미조회'
-                      : `${won(kisBalance.cash)}원${tickGuide?.estimatedOrderLimitQty !== null && tickGuide?.estimatedOrderLimitQty !== undefined ? ` · 1회 한도 내 최대 ${tickGuide.estimatedOrderLimitQty.toLocaleString('ko-KR')}주` : ''}`}</dd>
+                      : `${won(kisBalance.cash)}원${tickGuide?.estimatedOrderLimitQty !== null && tickGuide?.estimatedOrderLimitQty !== undefined ? ` · 1회 한도·수동 상한 내 최대 ${tickGuide.estimatedOrderLimitQty.toLocaleString('ko-KR')}주` : ''}`}</dd>
                 </div>
               </dl>
             </article>
@@ -614,11 +615,11 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
       </div>
     </div>
     {!compactHelp && (
-      <div className="trade-shortcut-hint-bar" aria-label="단축키 빠른 힌트">
+      <aside className="trade-shortcut-hint-bar" role="note" aria-label="단축키 빠른 힌트">
         <span><kbd>?</kbd> 도움말</span>
         <span><kbd>R</kbd> 시세 재조회</span>
         <span><kbd>1</kbd>·<kbd>2</kbd>·<kbd>3</kbd> 일봉 범위</span>
-      </div>
+      </aside>
     )}
     <details className="trade-data-details">
       <summary>시세 출처와 자동 갱신</summary>

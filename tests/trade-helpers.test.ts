@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  KR_STOCK_REF_TAX_RATE,
   TRADE_COMPACT_HELP_STORAGE_KEY,
   TRADE_SHORTCUTS,
   buildKisTickPriceGuide,
@@ -10,13 +11,16 @@ import {
   calcRatioQty,
   evaluateDemoOrderGuards,
   evaluateKrxMarketSession,
+  explainDemoCancelError,
   explainDemoValidation,
   explainLiveQuoteError,
   formatSignedPct,
   formatSignedWon,
   getValidServerNow,
   isEditableShortcutTarget,
+  krxStockTickSize,
   readCompactHelpPreference,
+  resolveTradeShortcutAction,
   writeCompactHelpPreference,
 } from '../src/pages/trade-helpers.ts';
 
@@ -47,9 +51,10 @@ test('calcRatioQty and calcDemoSettlement compute ratio shares, fee, net amount,
   assert.equal(buy.referenceKrTax, 0);
 
   const sellStock = calcDemoSettlement({ side: 'sell', qty: 10, price: 70000, market: 'KOSPI' });
+  assert.equal(KR_STOCK_REF_TAX_RATE, 0.002);
   assert.equal(sellStock.orderAmount, 700000);
   assert.equal(sellStock.netAmount, 700000 - sellStock.estimatedFee);
-  assert.equal(sellStock.referenceKrTax, 1050);
+  assert.equal(sellStock.referenceKrTax, 1400);
 
   const sellEtf = calcDemoSettlement({ side: 'sell', qty: 10, price: 36200, market: 'ETF' });
   assert.equal(sellEtf.referenceKrTax, 0);
@@ -69,7 +74,7 @@ test('evaluateDemoOrderGuards detects adverse extreme gap, high amount, passive 
     projectedExposure: 3_300_000,
   });
   assert.equal(highRiskBuy.requiresExplicitAck, true);
-  assert.ok(highRiskBuy.warnings.some(w => w.id === 'adverse-price-extreme' && w.requiresAck));
+  assert.ok(highRiskBuy.warnings.some(w => w.id === 'adverse-price-extreme' && w.requiresAck && w.detail.includes('큰 가격 괴리 오입력 가능성') && w.detail.includes('다음 봉 시세 기준')));
   assert.ok(highRiskBuy.warnings.some(w => w.id === 'high-amount' && w.requiresAck));
   assert.ok(highRiskBuy.warnings.some(w => w.id === 'high-exposure' && !w.requiresAck));
 
@@ -125,26 +130,77 @@ test('evaluateKrxMarketSession classifies pre, regular, after, special session, 
   assert.equal(evaluateKrxMarketSession(Date.parse('2026-12-25T11:00:00+09:00')).phase, 'holiday');
 });
 
-test('buildKisTickPriceGuide and calcPositionWeightPct compute KIS tick levels and balance capacity without DEMO fallback', () => {
-  const guide = buildKisTickPriceGuide(
-    { price: 190300, upper: 255800, lower: 137800, tickSize: 100 },
+test('buildKisTickPriceGuide handles KRX tick boundaries, ETF fixed ticks, fee, and manualMaxQty cap', () => {
+  assert.equal(krxStockTickSize(1_999), 1);
+  assert.equal(krxStockTickSize(2_000), 5);
+  assert.equal(krxStockTickSize(5_000), 10);
+  assert.equal(krxStockTickSize(20_000), 50);
+  assert.equal(krxStockTickSize(50_000), 100);
+  assert.equal(krxStockTickSize(200_000), 500);
+  assert.equal(krxStockTickSize(500_000), 1_000);
+
+  // KRX 구간 경계 전수 검증 (200,000 / 199,900 / 50,000 / 49,950 / 20,000 / 5,000 / 2,000 / 500,000)
+  const boundaries: { price: number; tickSize: number; expected: number[] }[] = [
+    { price: 200_000, tickSize: 500, expected: [199_800, 199_900, 200_000, 200_500, 201_000] },
+    { price: 199_900, tickSize: 100, expected: [199_700, 199_800, 199_900, 200_000, 200_500] },
+    { price: 50_000, tickSize: 100, expected: [49_900, 49_950, 50_000, 50_100, 50_200] },
+    { price: 49_950, tickSize: 50, expected: [49_850, 49_900, 49_950, 50_000, 50_100] },
+    { price: 20_000, tickSize: 50, expected: [19_980, 19_990, 20_000, 20_050, 20_100] },
+    { price: 5_000, tickSize: 10, expected: [4_990, 4_995, 5_000, 5_010, 5_020] },
+    { price: 2_000, tickSize: 5, expected: [1_998, 1_999, 2_000, 2_005, 2_010] },
+    { price: 500_000, tickSize: 1_000, expected: [499_000, 499_500, 500_000, 501_000, 502_000] },
+  ];
+  for (const b of boundaries) {
+    const res = buildKisTickPriceGuide(
+      { price: b.price, upper: Math.round(b.price * 1.3), lower: Math.round(b.price * 0.7), tickSize: b.tickSize },
+      5_000_000,
+      1_000_000,
+      5,
+    );
+    assert.deepEqual(res.levels.map(l => l.price), b.expected, `boundary ${b.price}`);
+  }
+
+  // ETF 5원 고정 호가 단위 예외 보존 (36,200원은 일반 주식 50원 구간이지만 tickSize=5이면 5원 고정 유지)
+  const etfGuide = buildKisTickPriceGuide(
+    { price: 36_200, upper: 47_060, lower: 25_340, tickSize: 5 },
+    1_000_000,
+    1_000_000,
+    5,
+  );
+  assert.deepEqual(etfGuide.levels.map(l => l.price), [36_190, 36_195, 36_200, 36_205, 36_210]);
+  assert.equal(etfGuide.estimatedOrderLimitQty, 5);
+
+  // manualMaxQty 상한 및 수수료(0.015%) 경계 검증
+  const cappedByManual = buildKisTickPriceGuide(
+    { price: 190_300, upper: 255_800, lower: 137_800, tickSize: 100 },
     5_000_000,
     1_000_000,
+    3,
   );
-  assert.deepEqual(guide.levels.map(l => l.price), [190100, 190200, 190300, 190400, 190500]);
-  assert.equal(guide.maxBuyableQty, 26);
-  assert.equal(guide.estimatedOrderLimitQty, 5);
+  assert.equal(cappedByManual.maxBuyableQty, 26);
+  assert.equal(cappedByManual.estimatedOrderLimitQty, 3);
+
+  // 2주×190,300 = 380,600원은 수수료 58원 포함 시 현금 380,600원 초과 -> 1주
+  const feeEdge = buildKisTickPriceGuide(
+    { price: 190_300, upper: 255_800, lower: 137_800, tickSize: 100 },
+    380_600,
+    1_000_000,
+    5,
+  );
+  assert.equal(feeEdge.maxBuyableQty, 1);
+  assert.equal(feeEdge.estimatedOrderLimitQty, 1);
 
   const withoutBalance = buildKisTickPriceGuide(
-    { price: 190300, upper: 255800, lower: 137800, tickSize: 100 },
+    { price: 190_300, upper: 255_800, lower: 137_800, tickSize: 100 },
     undefined,
     1_000_000,
+    5,
   );
   assert.equal(withoutBalance.maxBuyableQty, null);
   assert.equal(withoutBalance.estimatedOrderLimitQty, null);
 
-  assert.equal(calcPositionWeightPct(10, 190300, 7_000_000), 27.2);
-  assert.equal(calcPositionWeightPct(10, 190300, 0), null);
+  assert.equal(calcPositionWeightPct(10, 190_300, 7_000_000), 27.2);
+  assert.equal(calcPositionWeightPct(10, 190_300, 0), null);
 });
 
 test('explainDemoValidation and explainLiveQuoteError return structured cause and solution guides', () => {
@@ -194,4 +250,36 @@ test('isEditableShortcutTarget blocks inputs, selects, textareas, contenteditabl
   assert.equal(isEditableShortcutTarget({ tagName: 'DIV', getAttribute: (n: string) => (n === 'contenteditable' ? 'true' : null) }), true);
   assert.equal(isEditableShortcutTarget({ tagName: 'SPAN', getAttribute: (n: string) => (n === 'role' ? 'textbox' : null) }), true);
   assert.equal(isEditableShortcutTarget({ tagName: 'BUTTON', closest: (sel: string) => (sel.includes('dialog[open]') ? {} : null) }), true);
+});
+
+test('explainDemoCancelError returns cancel-specific cause and solution without order-submission wording', () => {
+  assert.equal(explainDemoCancelError(''), null);
+  const alreadyFilled = explainDemoCancelError('미체결 주문만 취소할 수 있습니다.');
+  assert.ok(alreadyFilled?.cause.includes('이미 체결'));
+  assert.ok(!alreadyFilled?.cause.includes('접수되지 않았'));
+  assert.equal(alreadyFilled?.actionTo, '/orders?view=demo');
+
+  const offline = explainDemoCancelError('최신 로컬 상태를 확인한 뒤 다시 시도하세요.');
+  assert.ok(offline?.cause.includes('로컬 서버'));
+
+  const generic = explainDemoCancelError('알 수 없는 취소 오류');
+  assert.ok(generic?.cause.includes('미체결 취소'));
+  assert.ok(!generic?.cause.includes('접수되지 않았'));
+});
+
+test('resolveTradeShortcutAction supports Korean IME physical codes and blocks repeat or modifier keys', () => {
+  assert.equal(resolveTradeShortcutAction({ key: 'r', code: 'KeyR', repeat: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'r', code: 'KeyR', ctrlKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 'b', code: 'KeyB', metaKey: true }), null);
+  assert.equal(resolveTradeShortcutAction({ key: 's', code: 'KeyS', altKey: true }), null);
+
+  // 한글 IME 입력 상태 (ㄱ/ㅠ/ㄴ/Shift+Slash)
+  assert.equal(resolveTradeShortcutAction({ key: 'ㄱ', code: 'KeyR' }), 'refresh');
+  assert.equal(resolveTradeShortcutAction({ key: 'ㅠ', code: 'KeyB' }), 'buy');
+  assert.equal(resolveTradeShortcutAction({ key: 'ㄴ', code: 'KeyS' }), 'sell');
+  assert.equal(resolveTradeShortcutAction({ key: '/', code: 'Slash', shiftKey: true }), 'help');
+  assert.equal(resolveTradeShortcutAction({ key: '1', code: 'Digit1' }), 'range1');
+  assert.equal(resolveTradeShortcutAction({ key: '2', code: 'Digit2' }), 'range2');
+  assert.equal(resolveTradeShortcutAction({ key: '3', code: 'Digit3' }), 'range3');
+  assert.equal(resolveTradeShortcutAction({ key: 'Escape', code: 'Escape' }), 'escape');
 });

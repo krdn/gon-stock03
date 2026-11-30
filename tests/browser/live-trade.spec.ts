@@ -422,7 +422,7 @@ test('live trade shows KRX session badge, KIS holdings quick chips, tick referen
 
   const hub = page.getByLabel('선택 종목 KIS 모의 매매 및 워크스페이스 현황');
   await expect(hub).toContainText('5,000,000원');
-  await expect(hub).toContainText('1회 한도 내 최대 5주');
+  await expect(hub).toContainText('1회 한도·수동 상한 내 최대 5주');
   await expect(page.locator('main')).not.toContainText('8,341,000');
 
   const holdingsBar = page.getByRole('group', { name: 'KIS 보유 종목 빠른 선택' });
@@ -522,5 +522,73 @@ test('live trade terminal KPI strip, keyboard shortcuts (R/1/2/3/?), input focus
   for (const width of [320, 390, 768, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `live-ui-${width}`).toBe(true);
+  }
+});
+
+test('audit fixes: KRX boundary ticks, manualMaxQty cap, IME/repeat shortcuts, and WCAG 24px/320px hover+Esc tooltip', async ({ page }) => {
+  const state = snapshot();
+  state.status.staleAfterMs = 3_600_000;
+  state.paperManualMaxQty = 3;
+  state.connection.balance = {
+    cash: 5_000_000,
+    totalEquity: 7_000_000,
+    positions: [],
+  };
+  let calls = 0;
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/market', route => {
+    calls++;
+    return route.fulfill({
+      json: {
+        quote: { code: '005930', price: 200_000, change: 1.0, upper: 260_000, lower: 140_000, tickSize: 500, stopped: false, liquidation: false, volume: 1000, sector: '전기·전자', receivedAt: new Date().toISOString() },
+        bars: [{ date: '20261116', close: 198_000 }, { date: '20261117', close: 200_000 }],
+      },
+    });
+  });
+
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('200,000원');
+  expect(calls).toBe(1);
+
+  // M2: 200,000원 구간 경계 호가 (-2=199,800 / -1=199,900 / 0=200,000 / +1=200,500 / +2=201,000)
+  const tickGuide = page.getByRole('group', { name: '호가 단위 지정가 참고' });
+  await expect(tickGuide).toContainText('199,800원');
+  await expect(tickGuide).toContainText('199,900원');
+  await expect(tickGuide).toContainText('200,500원');
+  await expect(tickGuide).toContainText('201,000원');
+
+  // m1: paperManualMaxQty=3이 매수가능 참고 수량에도 일관 반영
+  await expect(page.getByRole('region', { name: '실제 시세 핵심 지표 요약' })).toContainText('1회 한도·수동 상한 내 최대 3주');
+
+  // m4: role="note" 단축키 힌트 바 및 24x24px 터치 타깃 + hover 후 Escape 닫기
+  await expect(page.getByRole('note', { name: '단축키 빠른 힌트' })).toBeVisible();
+  const tickTipBtn = page.getByRole('button', { name: '호가 단위 도움말', exact: true });
+  const triggerBox = await tickTipBtn.boundingBox();
+  expect(triggerBox!.width).toBeGreaterThanOrEqual(24);
+  expect(triggerBox!.height).toBeGreaterThanOrEqual(24);
+  await tickTipBtn.hover();
+  await expect(page.getByRole('tooltip')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+
+  // m3: repeat=true 차단 및 한글 IME KeyR 재조회
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', repeat: true, bubbles: true }));
+  });
+  expect(calls).toBe(1);
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ㄱ', code: 'KeyR', bubbles: true }));
+  });
+  await expect.poll(() => calls).toBe(2);
+
+  // m4: 320px/390px 좁은 뷰포트에서 툴팁 팝오버가 뷰포트 [0, width] 안으로 완전히 클램프됨
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await tickTipBtn.click();
+    const popBox = await page.getByRole('tooltip').boundingBox();
+    expect(popBox!.x, `tooltip-left-${width}`).toBeGreaterThanOrEqual(0);
+    expect(popBox!.x + popBox!.width, `tooltip-right-${width}`).toBeLessThanOrEqual(width);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `overflow-${width}`).toBe(true);
+    await page.keyboard.press('Escape');
   }
 });

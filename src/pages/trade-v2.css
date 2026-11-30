@@ -44,8 +44,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
   border-radius: 50%;
   color: #5b717d;
   background: #edf3f5;
@@ -66,7 +68,7 @@
   left: 0;
   z-index: 45;
   width: 260px;
-  max-width: min(260px, calc(100vw - 48px));
+  max-width: min(260px, calc(100vw - 24px));
   padding: 10px 12px;
   border-radius: 7px;
   border: 1px solid #2b4450;
@@ -1370,7 +1372,6 @@
   .demo-position-grid { grid-template-columns: minmax(0, 1fr); }
   .demo-holding-pnl { margin-left: 0; text-align: left; }
   .trade-shortcut-list { grid-template-columns: minmax(0, 1fr); }
-  .trade-tooltip-popover { left: auto; right: -8px; }
 }
 
 @media (max-width: 520px) {

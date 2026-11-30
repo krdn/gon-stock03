@@ -526,3 +526,38 @@ test('DEMO keyboard shortcuts switch side/range/help, block while typing in inpu
   await page.keyboard.press('Escape');
   await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
 });
+
+test('DEMO audit fixes: 2026 0.20% reference tax, cancel-specific error guide, Korean IME shortcut, and accurate guard text', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    { id: 'ord-filled-race', requestId: 'req-race', code: '005930', side: 'buy', qty: 2, price: 72000, status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 },
+  ];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/cancel', route =>
+    route.fulfill({ status: 400, json: { error: '미체결 주문만 취소할 수 있습니다.' } }),
+  );
+  await page.goto('/trade?mode=demo&code=005930');
+
+  // m5: 고괴리 가드 문구가 DEMO 다음 봉 시세 기준 체결 동작을 정확히 안내
+  await page.getByLabel('주문 가격 (원)').fill('84000');
+  await expect(page.getByRole('region', { name: '주문 전 위험 경고' })).toContainText('큰 가격 괴리 오입력 가능성');
+  await page.getByRole('button', { name: '현재가 적용', exact: true }).click();
+
+  // m3: 한글 IME KeyS로 매도 전환 + M1: 2026년 0.20% 참고 세율 표기 (10주×72,800 = 728,000 × 0.002 = 1,456원)
+  await page.locator('main h1').click();
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ㄴ', code: 'KeyS', bubbles: true }));
+  });
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByLabel('주문 수량 (주)').fill('10');
+  await expect(page.locator('.trade-tax-ref')).toContainText('2026년 기준 0.20%');
+  await expect(page.locator('.trade-tax-ref')).toContainText('1,456원');
+
+  // m2: 미체결 취소 실패 시 일반 주문 미접수가 아닌 취소 전용 원인·해결 안내 표시
+  const pendingSection = page.getByRole('region', { name: '선택 종목 DEMO 미체결 빠른 관리' });
+  await pendingSection.getByRole('button', { name: '주문 취소', exact: true }).click();
+  const errorGuide = page.getByLabel('주문 오류 원인 및 해결 안내');
+  await expect(errorGuide).toContainText('이미 체결되었거나 취소');
+  await expect(errorGuide).not.toContainText('주문이 접수되지 않았습니다');
+  await expect(page.getByRole('note', { name: 'DEMO 단축키 빠른 힌트' })).toBeVisible();
+});

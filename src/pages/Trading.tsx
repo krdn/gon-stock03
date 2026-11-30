@@ -18,11 +18,13 @@ import {
   calcDemoSettlement,
   calcRatioQty,
   evaluateDemoOrderGuards,
+  explainDemoCancelError,
   explainDemoValidation,
   formatSignedPct,
   formatSignedWon,
   isEditableShortcutTarget,
   readCompactHelpPreference,
+  resolveTradeShortcutAction,
   writeCompactHelpPreference,
 } from './trade-helpers';
 
@@ -48,18 +50,18 @@ export function Trade() {
     });
   }
 
-  // 공통 키보드 단축키 (? 도움말 토글, Esc 도움말 닫기) — 입력 요소 포커스 중 오동작 방지
+  // 공통 키보드 단축키 (? 도움말 토글, Esc 도움말 닫기) — 입력 요소·반복 키 차단 및 한글 IME 호환
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.key === 'Escape' && helpOpen) {
+      const action = resolveTradeShortcutAction(event);
+      if (action === 'escape' && helpOpen) {
         if (document.querySelector('dialog[open]')) return;
         event.preventDefault();
         closeHelp();
         return;
       }
       if (isEditableShortcutTarget(event.target)) return;
-      if (event.key === '?') {
+      if (action === 'help') {
         event.preventDefault();
         setHelpOpen(open => !open);
       }
@@ -144,6 +146,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
     catch { setStorageError(true); }
   }
   const [orderNotice, setOrderNotice] = useState('');
+  const [orderNoticeKind, setOrderNoticeKind] = useState<'idle' | 'success' | 'order-error' | 'cancel-error'>('idle');
   const [retryQuote, setRetryQuote] = useState<number | null>(null);
   const retryInstrument = state.instruments.find(i => i.code === unresolved?.code);
   const reconciled = unresolved && available ? state.orders.find(o => o.requestId === unresolved.requestId) : undefined;
@@ -151,6 +154,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
     if (reconciled && !storageError) {
       clearPending();
       setOrderNotice(orderStatus[reconciled.status]);
+      setOrderNoticeKind('success');
     }
   }, [reconciled, storageError]);
   useEffect(() => {
@@ -176,25 +180,24 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
   useEffect(() => { if (confirm) dialog.current?.showModal(); else dialog.current?.close(); }, [confirm]);
   useEffect(() => { setRiskAck(false); }, [side, qty, price, confirm]);
 
-  // DEMO 전용 키보드 단축키 (B 매수, S 매도, 1/2/3 봉 범위) — 입력창·모달 포커스 중 차단
+  // DEMO 전용 키보드 단축키 (B 매수, S 매도, 1/2/3 봉 범위) — 입력창·모달·반복 키 차단 및 한글 IME 호환
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey || event.metaKey || event.altKey || confirm) return;
-      if (isEditableShortcutTarget(event.target)) return;
-      const key = event.key.toLowerCase();
-      if (key === 'b') {
+      if (confirm || isEditableShortcutTarget(event.target)) return;
+      const action = resolveTradeShortcutAction(event);
+      if (action === 'buy') {
         event.preventDefault();
         setSide('buy');
-      } else if (key === 's') {
+      } else if (action === 'sell') {
         event.preventDefault();
         setSide('sell');
-      } else if (key === '1') {
+      } else if (action === 'range1') {
         event.preventDefault();
         setRange(30);
-      } else if (key === '2') {
+      } else if (action === 'range2') {
         event.preventDefault();
         setRange(60);
-      } else if (key === '3') {
+      } else if (action === 'range3') {
         event.preventDefault();
         setRange(120);
       }
@@ -284,7 +287,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
 
   function review(e: React.FormEvent) {
     e.preventDefault(); if (blocked || busy || unresolved || sending.current || inputError) return;
-    setRequestId(crypto.randomUUID()); setReviewedQuote(instrument.price); setRiskAck(false); setConfirm(true); setOrderNotice('');
+    setRequestId(crypto.randomUUID()); setReviewedQuote(instrument.price); setRiskAck(false); setConfirm(true); setOrderNotice(''); setOrderNoticeKind('idle');
   }
   async function send(input: OrderInput) {
     if (sending.current || busy || blocked) return;
@@ -297,11 +300,13 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
       const result = await act<{ order: { status: keyof typeof orderStatus } }>('orders', input);
       clearPending();
       setOrderNotice(orderStatus[result.order.status]);
+      setOrderNoticeKind('success');
     } catch (error) {
       if (error instanceof Error && 'definitive' in error && error.definitive === true && !(retry && 'notSent' in error && error.notSent === true)) {
         clearPending();
       }
       setOrderNotice(error instanceof Error ? error.message : '주문 결과를 확인하지 못했습니다.');
+      setOrderNoticeKind('order-error');
     } finally { sending.current = false; }
   }
   async function submit() {
@@ -322,8 +327,10 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
       } else {
         setOrderNotice('선택한 미체결 주문을 취소했습니다.');
       }
+      setOrderNoticeKind('success');
     } catch (error) {
       setOrderNotice(error instanceof Error ? error.message : '미체결 주문을 취소하지 못했습니다.');
+      setOrderNoticeKind('cancel-error');
     } finally {
       setCancellingId(null);
     }
@@ -384,11 +391,11 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
     : unresolved ? '미확인 DEMO 요청을 원장과 대조하세요.'
     : busy ? '진행 중인 요청을 처리하고 있습니다.' : inputError;
   const validationGuide = blockedReason ? explainDemoValidation(blockedReason) : null;
-  const isOrderNoticeSuccess = orderNotice === ''
-    || Object.values(orderStatus).includes(orderNotice)
-    || orderNotice.startsWith('미체결 주문을 취소')
-    || orderNotice.startsWith('선택한 미체결 주문을 취소');
-  const orderErrorGuide = !isOrderNoticeSuccess ? explainDemoValidation(orderNotice) : null;
+  const orderErrorGuide = orderNoticeKind === 'cancel-error'
+    ? explainDemoCancelError(orderNotice)
+    : orderNoticeKind === 'order-error'
+      ? explainDemoValidation(orderNotice)
+      : null;
   return <div className="trade-page">{storageError && <div className="notice warning" role="alert">요청 보존 저장소를 확인할 수 없어 신규 주문을 차단했습니다. 저장소 접근 실패 또는 저장값 손상을 해결하기 전에 <Link className="text-link" to="/orders?view=demo">원장 확인</Link>에서 보존 요청을 대조하세요. 접근을 복구한 경우 새로고침하세요. 저장값을 임의로 삭제하거나 새 요청으로 재전송하지 마세요.</div>}{unresolved && <Panel title={storageError ? "DEMO 요청 보존 확인 필요" : "DEMO 주문 응답 미확인"}><p>{storageError ? '저장된 요청을 보존했습니다. DEMO 주문 대조로 원장을 확인하세요. 저장소 문제를 해결하기 전에는 같은 요청 재시도도 차단합니다.' : '새 요청을 차단했습니다. 로컬 원장을 대조하세요. 같은 요청 재시도는 기존 접수를 돌려주거나 미접수 요청을 접수하며 KIS에는 전송하지 않습니다.'}</p><p>{unresolved.code} · {unresolved.side === 'buy' ? '매수' : '매도'} · {unresolved.qty}주 × {won(unresolved.price)}원</p>{!storageError && <p>현재 DEMO 합성 시세: {retryInstrument ? won(retryInstrument.price) + '원' : '미확인'} · 원래 지정가와 현재 시세를 확인한 뒤 같은 요청을 재시도하세요.</p>}<div className="button-row"><button className="button secondary" disabled={busy} onClick={() => void refresh()}>DEMO 주문 대조</button><button className="button secondary" disabled={busy || blocked || !retryInstrument} onClick={() => setRetryQuote(retryInstrument!.price)}>재시도 시세 확인</button><button className="button secondary" disabled={busy || blocked || !retryInstrument || retryQuote !== retryInstrument.price} onClick={() => { if (retryInstrument && retryQuote === retryInstrument.price) void send(unresolved); }}>같은 DEMO 요청 재시도</button></div></Panel>}
     <div className="demo-trade-layout">
       <section className="panel demo-ticket" data-side={side} aria-label="DEMO 지정가 주문">
@@ -464,7 +471,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
           </div>
           {side === 'sell' && instrument.market !== 'ETF' && (
             <div className="check-row trade-tax-ref">
-              <span>참고 · 실제 국내주식 매도세 추정 (0.15% · DEMO 미부과)</span>
+              <span>참고 · 실제 국내주식 매도세 추정 (2026년 기준 0.20% · DEMO 미부과)</span>
               <strong>{settlement ? `${won(settlement.referenceKrTax)}원` : '—'}</strong>
             </div>
           )}
@@ -706,12 +713,12 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
         </details>
         <Link className="text-link demo-paper-link" to={`/paper?code=${instrument.code}`}>선택 종목 KIS 모의 매매<ArrowRight size={15} /></Link>
         {!compactHelp && (
-          <div className="trade-shortcut-hint-bar" aria-label="DEMO 단축키 빠른 힌트">
+          <aside className="trade-shortcut-hint-bar" role="note" aria-label="DEMO 단축키 빠른 힌트">
             <span><kbd>B</kbd> 매수</span>
             <span><kbd>S</kbd> 매도</span>
             <span><kbd>1</kbd>·<kbd>2</kbd>·<kbd>3</kbd> 차트 범위</span>
             <span><kbd>?</kbd> 도움말</span>
-          </div>
+          </aside>
         )}
       </Panel>
     </div>
