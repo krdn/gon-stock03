@@ -1,12 +1,19 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowRight, RefreshCw, Star } from 'lucide-react';
+import { AlertTriangle, ArrowRight, RefreshCw, Star } from 'lucide-react';
 import { z } from 'zod';
 import { useWorkbench } from '../context';
 import { Badge, Change, Chart, Empty } from '../components/ui';
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import { MARKET_REFRESH_MS, MARKET_STALE_MS, marketDate, marketQuoteSchema } from '../../shared/market-data';
 import { won } from '../../shared/model';
+import {
+  buildKisTickPriceGuide,
+  calcPositionWeightPct,
+  evaluateKrxMarketSession,
+  formatSignedPct,
+  formatSignedWon,
+} from './trade-helpers';
 import './trade-v2.css';
 
 const marketSnapshot = z.object({
@@ -25,32 +32,17 @@ const realtimePhaseLabels = {
   error: '실시간 오류',
 } as const;
 
-/** 손익/차이 금액을 `-0원` 없이 부호·색상과 함께 포맷한다. */
-function formatSignedWon(value: number): { text: string; tone: '' | 'up' | 'down' } {
-  if (!Number.isFinite(value)) return { text: '평가 불가', tone: '' };
-  const rounded = Math.round(value);
-  if (rounded > 0) return { text: `+${rounded.toLocaleString('ko-KR')}원`, tone: 'up' };
-  if (rounded < 0) return { text: `${rounded.toLocaleString('ko-KR')}원`, tone: 'down' };
-  return { text: '0원', tone: '' };
-}
-
-/** 비율(%)을 `-0.00%` 없이 부호·색상과 함께 포맷한다. */
-function formatSignedPct(value: number): { text: string; tone: '' | 'up' | 'down' } {
-  if (!Number.isFinite(value)) return { text: '—', tone: '' };
-  const rounded = Math.round(value * 100) / 100;
-  if (rounded > 0) return { text: `+${rounded.toFixed(2)}%`, tone: 'up' };
-  if (rounded < 0) return { text: `${rounded.toFixed(2)}%`, tone: 'down' };
-  return { text: '0.00%', tone: '' };
-}
-
 /** 실제 KIS 모의 시세 조회 및 종목 진단 화면 (`/trade` 기본 모드). */
 export function LiveTrading({ code }: { code: string }) {
-  const { state, available, busy, act } = useWorkbench();
+  const { state, connection, available, busy, act } = useWorkbench();
   const [params, setParams] = useSearchParams();
   const [inputCode, setInputCode] = useState(code);
   const validCode = /^\d{6}$/.test(code);
   const instrument = state.instruments.find(row => row.code === code);
   const inWatchlist = state.watchlist.includes(code);
+  const kisHoldings = available && connection.balance
+    ? connection.balance.positions.filter(p => p.qty > 0)
+    : [];
   useEffect(() => setInputCode(code), [code]);
   function choose(next: string) {
     if (next === code) return;
@@ -103,6 +95,31 @@ export function LiveTrading({ code }: { code: string }) {
             <span>{item ? item.name : wCode}</span>
             {item && <small>{wCode}</small>}
             {!isNumericCode && <small>숫자 코드만 조회</small>}
+          </button>;
+        })}
+      </div>
+    </div>}
+    {kisHoldings.length > 0 && <div className="trade-watchlist-bar trade-holdings-bar" role="group" aria-label="KIS 보유 종목 빠른 선택">
+      <span className="trade-watchlist-label">KIS 보유</span>
+      <div className="trade-watchlist-chips">
+        {kisHoldings.map(pos => {
+          const isNumericCode = /^\d{6}$/.test(pos.code);
+          const active = pos.code === code;
+          const posReturn = pos.price !== null && pos.average > 0
+            ? formatSignedPct(((pos.price - pos.average) / pos.average) * 100)
+            : null;
+          return <button
+            key={pos.code}
+            type="button"
+            className={`trade-watch-chip trade-holding-chip${active ? ' active' : ''}`}
+            aria-pressed={active}
+            disabled={!isNumericCode}
+            title={!isNumericCode ? '숫자 6자리 종목코드만 시세 조회를 지원합니다.' : undefined}
+            onClick={() => { if (isNumericCode) choose(pos.code); }}
+          >
+            <span>{pos.name || pos.code}</span>
+            <small>{pos.qty.toLocaleString('ko-KR')}주</small>
+            {posReturn && <small className={posReturn.tone}>{posReturn.text}</small>}
           </button>;
         })}
       </div>
@@ -213,11 +230,22 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
   })();
 
   // 선택 종목 KIS 모의 보유·위험·연계 허브 계산 (DEMO 현금/가격 미사용)
-  const kisPosition = available && connection.balance
-    ? connection.balance.positions.find(p => p.code === code && p.qty > 0)
+  const marketSession = evaluateKrxMarketSession(available ? serverNow : NaN);
+  const kisBalance = available && connection.balance ? connection.balance : undefined;
+  const kisPosition = kisBalance
+    ? kisBalance.positions.find(p => p.code === code && p.qty > 0)
     : undefined;
   const kisPositionProfit = kisPosition && quote
-    ? formatSignedWon((quote.price - kisPosition.average) * kisPosition.qty)
+    ? formatSignedWon((quote.price - kisPosition.average) * kisPosition.qty, '평가 불가')
+    : null;
+  const kisPositionReturn = kisPosition && quote && kisPosition.average > 0
+    ? formatSignedPct(((quote.price - kisPosition.average) / kisPosition.average) * 100)
+    : null;
+  const kisPositionWeight = kisPosition && quote && kisBalance
+    ? calcPositionWeightPct(kisPosition.qty, quote.price, kisBalance.totalEquity)
+    : null;
+  const tickGuide = quote
+    ? buildKisTickPriceGuide(quote, kisBalance?.cash, state.risk.maxOrder)
     : null;
   const realtimeLabel = available && realtime ? realtimePhaseLabels[realtime.phase] : '실시간 미확인';
   const kisStrategies = state.strategies.filter(s => (s.environment ?? 'demo') === 'kis-paper' && s.code === code);
@@ -225,16 +253,53 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
   const journalCount = state.journal.filter(j => j.code === code).length;
   const paperTarget = validCode ? `/paper?code=${encodeURIComponent(code)}` : '/paper';
 
+  const preTradeAlerts: { id: string; level: 'high' | 'info'; text: string; link?: { to: string; label: string } }[] = [];
+  if (quote?.stopped) {
+    preTradeAlerts.push({ id: 'stopped', level: 'high', text: '거래정지 종목입니다. 주문이 거부되므로 해제 여부를 먼저 확인하세요.' });
+  }
+  if (quote?.liquidation) {
+    preTradeAlerts.push({ id: 'liquidation', level: 'high', text: '정리매매 지정 종목입니다. 가격 급변과 상장폐지 일정을 반드시 확인하세요.' });
+  }
+  if (available && state.risk.halted) {
+    preTradeAlerts.push({ id: 'halted', level: 'high', text: '긴급정지가 켜져 신규 주문이 차단됩니다.', link: { to: '/risk', label: '위험관리 확인' } });
+  }
+  if (available && paperRisk && paperRisk.unresolvedCount > 0) {
+    preTradeAlerts.push({ id: 'unresolved', level: 'high', text: `불명·전송 중 KIS 주문 ${paperRisk.unresolvedCount}건이 남아 있습니다. 원장 대조 후 주문하세요.`, link: { to: paperTarget, label: '원장 대조' } });
+  }
+  if (available && !marketSession.isRegular && marketSession.phase !== 'unknown') {
+    preTradeAlerts.push({ id: 'session', level: 'info', text: `${marketSession.label} · ${marketSession.detail}` });
+  }
+  if (available && connection.status.phase === 'stale') {
+    preTradeAlerts.push({ id: 'stale-account', level: 'info', text: 'KIS 계좌 잔고가 오래된 상태입니다. 주문 전 최신 잔고를 다시 조회하세요.', link: { to: '/settings', label: '잔고 조회' } });
+  }
+
   return <>
     <div className="trade-quote-source">
       <strong>KIS 모의 · KRX 시세</strong>
       <span role="group" aria-label="실제 시세 상태" className={stale || error ? 'trade-quote-warning' : ''}>{status}</span>
+      <span
+        className={`trade-session-badge phase-${marketSession.phase}`}
+        role="status"
+        aria-label="KRX 장 상태"
+        title={marketSession.detail}
+      >
+        {marketSession.label}
+      </span>
     </div>
     {data && quote && <>
       <div className="quote"><strong role="group" aria-label="실제 현재가">{won(quote.price)}<small>원</small></strong><Change value={quote.change} />{stale && <Badge tone="amber">이전 수신값</Badge>}{quote.stopped && <Badge tone="amber">거래정지</Badge>}{quote.liquidation && <Badge tone="amber">정리매매 · 주의</Badge>}</div>
       <p className="trade-quote-time">서버 시세 수신 <time dateTime={quote.receivedAt}>{new Date(quote.receivedAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} KST</time> · 체결 시각 미제공</p>
     </>}
     {error && <p className="notice warning" role="alert">{error} <Link className="text-link" to="/settings">연결·설정</Link></p>}
+    {preTradeAlerts.length > 0 && <div className="trade-guard-strip" role="region" aria-label="KIS 거래 전 안전 점검">
+      {preTradeAlerts.map(item => (
+        <div key={item.id} className={`trade-guard-item ${item.level}`}>
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span>{item.text}</span>
+          {item.link && <Link className="text-link" to={item.link.to}>{item.link.label} ↗</Link>}
+        </div>
+      ))}
+    </div>}
     <div className="trade-quote-actions">
       <button className="button secondary" disabled={reading || !visible || !available || !validCode} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15} />시세 다시 조회</button>
       {validCode && <Link className="text-link" to={`/paper?code=${code}`}>KIS 모의 주문 화면<ArrowRight size={15} /></Link>}
@@ -242,11 +307,11 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
     {data && quote && <dl className="trade-quote-metrics" aria-label="실제 호가 및 가격제한폭 요약">
       <div>
         <dt>상한가</dt>
-        <dd>{quote.upper > 0 ? <>{won(quote.upper)}원{upperRoom !== null && <small className={upperRoom.tone}> 상단 여유 {upperRoom.text}</small>}</> : '계산 불가'}</dd>
+        <dd>{quote.upper > 0 ? <>{won(quote.upper)}원{upperRoom !== null && <small className={`trade-metric-sub ${upperRoom.tone}`}>상단 여유 {upperRoom.text}</small>}</> : '계산 불가'}</dd>
       </div>
       <div>
         <dt>하한가</dt>
-        <dd>{quote.lower > 0 ? <>{won(quote.lower)}원{lowerRoom !== null && <small className={lowerRoom.tone}> 하단 여유 {lowerRoom.text}</small>}</> : '계산 불가'}</dd>
+        <dd>{quote.lower > 0 ? <>{won(quote.lower)}원{lowerRoom !== null && <small className={`trade-metric-sub ${lowerRoom.tone}`}>하단 여유 {lowerRoom.text}</small>}</> : '계산 불가'}</dd>
       </div>
       <div>
         <dt>호가 단위</dt>
@@ -270,6 +335,20 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
         <dd>{quote.sector || '미제공'} · {tradeStateLabel}</dd>
       </div>
     </dl>}
+    {data && quote && tickGuide && tickGuide.levels.length > 0 && <div className="trade-tick-guide" role="group" aria-label="호가 단위 지정가 참고">
+      <div className="trade-tick-guide-head">
+        <span className="trade-tick-guide-title">호가 단위 지정가 참고</span>
+        <span className="trade-tick-guide-sub">단위 {won(quote.tickSize)}원 · KIS 주문 입력 참고용</span>
+      </div>
+      <div className="trade-tick-pills">
+        {tickGuide.levels.map(level => (
+          <div key={level.offset} className={`trade-tick-pill${level.isCurrent ? ' current' : level.offset > 0 ? ' ask' : ' bid'}`}>
+            <span>{level.label}</span>
+            <strong>{won(level.price)}원</strong>
+          </div>
+        ))}
+      </div>
+    </div>}
     {data ? <>
       <div className="chart-toolbar">
         <div className="tabs" role="group" aria-label="일봉 범위">{[20, 60, 100].map(n => <button key={n} className={range === n ? 'active' : ''} aria-pressed={range === n} onClick={() => selectRange(n)}>{n}일봉</button>)}</div>
@@ -311,7 +390,7 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
               <dt>보유 요약</dt>
               <dd>{!available
                 ? '상태 미확인'
-                : !connection.balance
+                : !kisBalance
                   ? 'KIS 잔고 미조회 (연결·설정에서 조회)'
                   : !kisPosition
                     ? '해당 종목 KIS 모의 보유 없음'
@@ -319,8 +398,20 @@ function LiveQuote({ code, validCode }: { code: string; validCode: boolean }) {
             </div>
             {kisPosition && <div>
               <dt>현재 수신가 기준 평가손익</dt>
-              <dd className={kisPositionProfit?.tone ?? ''}>{kisPositionProfit ? kisPositionProfit.text : '현재가 수신 후 계산'}</dd>
+              <dd className={kisPositionProfit?.tone ?? ''}>
+                {kisPositionProfit ? kisPositionProfit.text : '현재가 수신 후 계산'}
+                {kisPositionReturn && <small className={`trade-metric-sub ${kisPositionReturn.tone}`}>{kisPositionReturn.text}</small>}
+                {kisPositionWeight !== null && <small className="trade-metric-sub muted">비중 {kisPositionWeight}%</small>}
+              </dd>
             </div>}
+            <div>
+              <dt>KIS 주문가능 현금 · 매수 참고</dt>
+              <dd>{!available
+                ? '상태 미확인'
+                : !kisBalance
+                  ? 'KIS 잔고 미조회'
+                  : `${won(kisBalance.cash)}원${tickGuide?.estimatedOrderLimitQty !== null && tickGuide?.estimatedOrderLimitQty !== undefined ? ` · 1회 한도 내 최대 ${tickGuide.estimatedOrderLimitQty.toLocaleString('ko-KR')}주` : ''}`}</dd>
+            </div>
           </dl>
         </article>
         <article className="trade-hub-card">

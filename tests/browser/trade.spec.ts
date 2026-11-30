@@ -398,3 +398,70 @@ test('DEMO trade with help open fits 320-1440px and preserves 390x844 input view
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `demo-${width}`).toBe(true);
   }
 });
+
+test('DEMO ratio buttons, settlement net amount, high-risk guard ack, inline pending cancel/reload, and quick sell switch work', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    { id: 'ord-pending-1', requestId: 'req-1', code: '005930', side: 'buy', qty: 2, price: 71000, status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 },
+    { id: 'ord-pending-2', requestId: 'req-2', code: '005930', side: 'sell', qty: 3, price: 76000, status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 },
+  ];
+  const cancelledIds: string[] = [];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/cancel', route => {
+    const { id } = route.request().postDataJSON();
+    cancelledIds.push(id);
+    const target = state.orders.find(o => o.id === id);
+    if (target) target.status = 'cancelled';
+    state.revision++;
+    return route.fulfill({ json: { message: '미체결 주문을 취소했습니다.' } });
+  });
+  await page.route('**/api/orders', route => {
+    const body = route.request().postDataJSON();
+    const order = { ...body, id: 'ord-new', status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 };
+    state.orders.unshift(order);
+    state.revision++;
+    return route.fulfill({ json: { order } });
+  });
+
+  await page.goto('/trade?mode=demo&code=005930');
+
+  // 1) 비중 버튼(50%) 및 정산 금액 확인 (최대 가능 13주 -> 50% = 6주)
+  const ratioGroup = page.getByRole('group', { name: '주문 수량 비중 빠른 선택' });
+  await ratioGroup.getByRole('button', { name: /50%/ }).click();
+  await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('6');
+  await expect(page.locator('.trade-settlement-row')).toContainText('예상 총 필요금액 (수수료 포함)');
+
+  // 2) 고위험 가드 (현재가 72,800 대비 +15% = 84,000원, 10주 = 840,000원 -> 한도의 84%) -> 모달 체크박스 확인 전 비활성화
+  await page.getByLabel('주문 가격 (원)').fill('84000');
+  await page.getByLabel('주문 수량 (주)').fill('10');
+  const guardRegion = page.getByRole('region', { name: '주문 전 위험 경고' });
+  await expect(guardRegion).toContainText('높은 매수 지정가');
+  await expect(guardRegion).toContainText('고액 주문');
+  await page.getByRole('button', { name: '매수 주문 확인' }).click();
+  const submitBtn = page.getByRole('button', { name: '데모 주문 접수', exact: true });
+  await expect(submitBtn).toBeDisabled();
+  await page.getByRole('dialog').getByRole('checkbox').check();
+  await expect(submitBtn).toBeEnabled();
+  await page.getByRole('button', { name: '돌아가기', exact: true }).click();
+
+  // 3) 인라인 미체결 빠른 취소 및 취소 후 재입력
+  const pendingSection = page.getByRole('region', { name: '선택 종목 DEMO 미체결 빠른 관리' });
+  await expect(pendingSection).toContainText('2주 × 71,000원');
+  await expect(pendingSection).toContainText('3주 × 76,000원');
+  await pendingSection.getByRole('button', { name: '주문 취소', exact: true }).first().click();
+  await expect.poll(() => cancelledIds).toEqual(['ord-pending-1']);
+
+  await pendingSection.getByRole('button', { name: '취소 후 재입력', exact: true }).first().click();
+  await expect.poll(() => cancelledIds).toEqual(['ord-pending-1', 'ord-pending-2']);
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('주문 가격 (원)')).toHaveValue('76000');
+  await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('3');
+
+  // 4) 보유 종목 빠른 매도 전환 (SK하이닉스 5주 보유 -> 매도 탭 & 수량 5주 자동 세팅)
+  const holdingsSection = page.getByRole('region', { name: 'DEMO 보유 종목 빠른 전환' });
+  await holdingsSection.locator('li', { hasText: 'SK하이닉스' }).getByRole('button', { name: '매도 전환', exact: true }).click();
+  await expect(page).toHaveURL(/code=000660/);
+  await expect(page).toHaveURL(/mode=demo/);
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('5');
+});

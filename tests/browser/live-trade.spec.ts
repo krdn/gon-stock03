@@ -389,3 +389,44 @@ test('live trade workspace diagnostic hub renders KIS holdings, paperRisk fallba
   await expect(hub).toContainText('상태 미확인');
   await expect(hub).not.toContainText('불명·전송 중 2건');
 });
+
+test('live trade shows KRX session badge, KIS holdings quick chips, tick reference bar, and pre-trade guards without demo cash', async ({ page }) => {
+  const state = snapshot();
+  state.status.staleAfterMs = 3_600_000;
+  state.status.observedAt = '2026-11-30T08:30:00.000Z'; // 17:30 KST (장후·장외)
+  state.status.lastSuccessAt = state.status.observedAt;
+  state.connection.balance = {
+    cash: 5_000_000,
+    totalEquity: 7_000_000,
+    positions: [
+      { code: '005930', name: '삼성전자', qty: 10, sellable: 10, average: 185000, price: 190300 },
+      { code: '000660', name: 'SK하이닉스', qty: 2, sellable: 2, average: 200000, price: 210000 },
+    ],
+  };
+  await page.clock.install({ time: new Date('2026-11-30T08:30:00.000Z') });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/market', route => {
+    const { code } = route.request().postDataJSON();
+    return route.fulfill({ json: market(code, code === '000660' ? 210000 : 190300) });
+  });
+
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  await expect(page.getByLabel('KRX 장 상태')).toHaveText('장후 · 장외');
+  await expect(page.getByRole('region', { name: 'KIS 거래 전 안전 점검' })).toContainText('정규장(09:00~15:30 KST)이 종료');
+
+  const tickGuide = page.getByRole('group', { name: '호가 단위 지정가 참고' });
+  await expect(tickGuide).toContainText('190,100원');
+  await expect(tickGuide).toContainText('190,300원');
+  await expect(tickGuide).toContainText('190,500원');
+
+  const hub = page.getByLabel('선택 종목 KIS 모의 매매 및 워크스페이스 현황');
+  await expect(hub).toContainText('5,000,000원');
+  await expect(hub).toContainText('1회 한도 내 최대 5주');
+  await expect(page.locator('main')).not.toContainText('8,341,000');
+
+  const holdingsBar = page.getByRole('group', { name: 'KIS 보유 종목 빠른 선택' });
+  await holdingsBar.getByRole('button', { name: /SK하이닉스/ }).click();
+  await expect(page).toHaveURL(/code=000660/);
+  await expect(page.getByLabel('실제 현재가')).toHaveText('210,000원');
+});

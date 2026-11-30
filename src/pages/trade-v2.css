@@ -265,6 +265,145 @@
   font-size: 11px;
   font-weight: 500;
 }
+.trade-metric-sub {
+  margin-left: 6px;
+}
+.trade-metric-sub.up { color: var(--red); }
+.trade-metric-sub.down { color: var(--blue); }
+
+/* KRX 장 상태 배지 */
+.trade-session-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid #d5e0e4;
+  background: #f2f5f7;
+  color: #465b66;
+}
+.trade-session-badge.phase-regular {
+  border-color: #b5ddd3;
+  background: #e5f4ef;
+  color: #0b6959;
+}
+.trade-session-badge.phase-pre,
+.trade-session-badge.phase-after {
+  border-color: #ead7b3;
+  background: #fdf6e7;
+  color: #845418;
+}
+.trade-session-badge.phase-holiday {
+  border-color: #d6dde3;
+  background: #eef2f5;
+  color: #4f616d;
+}
+
+/* KIS 거래 전 안전 점검 스트립 */
+.trade-guard-strip {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 4px;
+  min-width: 0;
+}
+.trade-guard-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 11px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: 1px solid #dce5e9;
+  background: #f4f8f9;
+  color: #364c58;
+}
+.trade-guard-item.high {
+  border-color: #ecc9c8;
+  background: #fdf2f2;
+  color: #8b2d34;
+}
+.trade-guard-item svg {
+  flex-shrink: 0;
+}
+
+/* KIS 호가 단위 지정가 참고 바 */
+.trade-tick-guide {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fafcfc;
+  min-width: 0;
+}
+.trade-tick-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+.trade-tick-guide-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #20333e;
+}
+.trade-tick-guide-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+.trade-tick-pills {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.trade-tick-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid #dfe6ea;
+  background: #fff;
+  min-width: 0;
+}
+.trade-tick-pill span {
+  font-size: 10px;
+  color: var(--muted);
+}
+.trade-tick-pill strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: #20333e;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.trade-tick-pill.ask {
+  border-color: #efd4d6;
+  background: #fff8f8;
+}
+.trade-tick-pill.ask strong { color: var(--red); }
+.trade-tick-pill.bid {
+  border-color: #d2dff2;
+  background: #f6f9fe;
+}
+.trade-tick-pill.bid strong { color: var(--blue); }
+.trade-tick-pill.current {
+  border-color: #087d72;
+  background: #e8f5f1;
+}
+.trade-tick-pill.current strong { color: #086357; }
+
+/* KIS 보유 종목 칩 강조 */
+.trade-holdings-bar {
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.trade-holding-chip small.up { color: var(--red); font-weight: 600; }
+.trade-holding-chip small.down { color: var(--blue); font-weight: 600; }
 .trade-band-meter {
   margin-top: 6px;
   height: 6px;
@@ -317,6 +456,10 @@
   font-size: 11px;
   font-weight: 500;
 }
+.trade-trend-grid dd.up,
+.trade-trend-grid dd small.up { color: var(--red); }
+.trade-trend-grid dd.down,
+.trade-trend-grid dd small.down { color: var(--blue); }
 
 /* 선택 종목 KIS 모의 매매·워크스페이스 진단 허브 (3카드) */
 .trade-hub {
@@ -426,7 +569,7 @@
 }
 
 .demo-ticket .quantity-buttons {
-  margin: 8px 0 12px;
+  margin: 8px 0 6px;
   flex-wrap: wrap;
 }
 .demo-ticket .quantity-buttons .trade-max-qty {
@@ -435,6 +578,121 @@
   border-color: #c9dfd8;
   color: #0e6658;
   font-weight: 600;
+}
+.trade-ratio-buttons {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0 0 12px;
+}
+.trade-ratio-buttons button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 6px;
+  border: 1px solid #dce3e7;
+  border-radius: 5px;
+  background: #f7f9fa;
+  color: #2c404b;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.trade-ratio-buttons button small {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.trade-ratio-buttons button:hover:not(:disabled) {
+  background: #eaf4f1;
+  border-color: #b7d7cd;
+  color: #0d6658;
+}
+.trade-settlement-row strong {
+  color: #16303b;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.trade-tax-ref span {
+  font-size: 10px;
+}
+.trade-tax-ref strong {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.trade-order-guards {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.trade-guard-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid #ead8b8;
+  background: #fff9ec;
+  color: #7c5119;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.trade-guard-card.high {
+  border-color: #ecc6c8;
+  background: #fdf2f2;
+  color: #8f2d34;
+}
+.trade-guard-card svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.trade-guard-card strong {
+  display: block;
+  font-size: 12px;
+}
+.trade-guard-card p {
+  margin: 2px 0 0;
+  font-size: 11px;
+}
+.trade-dialog-guards {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 1px solid #ead8b8;
+  background: #fff9ec;
+  margin: 10px 0;
+}
+.trade-dialog-guard-line {
+  margin: 0 !important;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #7c5119;
+}
+.trade-dialog-guard-line.high {
+  color: #8f2d34;
+}
+.trade-ack-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0 4px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 1px solid #ecc6c8;
+  background: #fdf4f4;
+  color: #7e252c;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.trade-ack-check input {
+  margin-top: 3px;
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
 }
 .demo-ticket .order-total { margin-top: 8px; }
 
@@ -524,6 +782,134 @@
   font-weight: 600;
   color: #20333e;
 }
+.demo-position-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.demo-pending-orders,
+.demo-holdings-list {
+  margin-top: 12px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fafcfc;
+  min-width: 0;
+}
+.demo-sub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-bottom: 10px;
+}
+.demo-sub-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #20333e;
+}
+.demo-sub-head .muted {
+  font-size: 11px;
+}
+.demo-empty-inline {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.demo-inline-footnote {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.demo-pending-list,
+.demo-holdings-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.demo-pending-row,
+.demo-holding-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid #e3eaee;
+  background: #fff;
+  min-width: 0;
+}
+.demo-holding-row.current {
+  border-color: #b7d7cd;
+  background: #f2f9f7;
+}
+.demo-pending-info,
+.demo-holding-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+.demo-holding-info {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.demo-pending-info strong,
+.demo-holding-info strong {
+  font-variant-numeric: tabular-nums;
+  color: #1f333e;
+}
+.demo-pending-info small,
+.demo-holding-info small {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.demo-side-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+}
+.demo-side-pill.buy {
+  background: #fdeeee;
+  color: var(--red);
+}
+.demo-side-pill.sell {
+  background: #edf3fc;
+  color: var(--blue);
+}
+.demo-pending-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.demo-holding-pnl {
+  margin-left: auto;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.demo-holding-pnl strong {
+  display: block;
+}
+.demo-holding-pnl small {
+  display: block;
+  font-size: 10px;
+}
+.demo-holding-pnl.up { color: var(--red); }
+.demo-holding-pnl.down { color: var(--blue); }
 .demo-position-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -578,8 +964,10 @@
   .trade-stock-picker { gap: 6px 12px; align-items: stretch; }
   .trade-stock-picker > .field { flex-basis: 155px; }
   .trade-quote-panel .chart-toolbar { align-items: flex-start; flex-direction: column; }
+  .trade-tick-pills { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .demo-chart-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .demo-position-grid { grid-template-columns: minmax(0, 1fr); }
+  .demo-holding-pnl { margin-left: 0; text-align: left; }
 }
 
 @media (max-width: 520px) {
@@ -587,4 +975,5 @@
   .trade-help-tab { flex: 1 1 calc(50% - 6px); text-align: center; }
   .trade-quote-metrics { grid-template-columns: minmax(0, 1fr); }
   .demo-order-impact { grid-template-columns: minmax(0, 1fr); }
+  .trade-ratio-buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
