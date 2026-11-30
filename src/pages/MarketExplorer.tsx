@@ -617,7 +617,6 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
       setLastRemoved(null);
     } catch {
       restoreFocusCode.current = null;
-      setSaveError('관심목록 저장 실패 · 마지막 확인 목록을 표시합니다. 연결과 저장 상태를 확인한 뒤 다시 시도하세요.');
       setLastRemoved(prev => (prev ? { ...prev, canRestore: false, restoreFailed: true } : null));
     }
   }
@@ -1027,60 +1026,66 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
         )}
 
         {watchOnly && (
-          <div className="watchlist-live-bar-host" aria-live="polite" aria-atomic="true">
+          <div className={lastRemoved ? 'watchlist-live-bar-host watchlist-undo-bar' : 'watchlist-live-bar-host'}>
+            <span className="watchlist-undo-message" aria-live="polite" aria-atomic="true">
+              {lastRemoved ? (
+                lastRemoved.restoreFailed ? (
+                  <>
+                    <strong>{lastRemoved.name}</strong> ({lastRemoved.code}) 해제 되돌리기에 실패했습니다. 연결과 마스터 상태를 확인한 뒤 다시 추가하세요.
+                  </>
+                ) : lastRemoved.canRestore ? (
+                  <>
+                    <strong>{lastRemoved.name}</strong> ({lastRemoved.code})을(를) 관심종목에서 해제했습니다.
+                  </>
+                ) : (
+                  <>
+                    <strong>{lastRemoved.name}</strong> ({lastRemoved.code})을(를) 관심종목에서 해제했습니다.{' '}
+                    {lastRemoved.reason === 'removed'
+                      ? '마스터 제외 종목은 해제 후 다시 등록할 수 없습니다.'
+                      : '마스터 미확인 종목은 해제 후 다시 등록할 수 없습니다.'}
+                  </>
+                )
+              ) : null}
+            </span>
             {lastRemoved && (
-              <div className="watchlist-undo-bar">
-                <span>
-                  {lastRemoved.restoreFailed ? (
-                    <>
-                      <strong>{lastRemoved.name}</strong> ({lastRemoved.code}) 해제 되돌리기에 실패했습니다. 연결과 마스터 상태를 확인한 뒤 다시 추가하세요.
-                    </>
-                  ) : lastRemoved.canRestore ? (
-                    <>
-                      <strong>{lastRemoved.name}</strong> ({lastRemoved.code})을(를) 관심종목에서 해제했습니다.
-                    </>
-                  ) : (
-                    <>
-                      <strong>{lastRemoved.name}</strong> ({lastRemoved.code})을(를) 관심종목에서 해제했습니다.{' '}
-                      {lastRemoved.reason === 'removed'
-                        ? '마스터 제외 종목은 해제 후 다시 등록할 수 없습니다.'
-                        : '마스터 미확인 종목은 해제 후 다시 등록할 수 없습니다.'}
-                    </>
-                  )}
-                </span>
-                <div className="watchlist-undo-actions">
-                  {lastRemoved.canRestore && !lastRemoved.restoreFailed && (
-                    <button
-                      type="button"
-                      className="button secondary small-button"
-                      disabled={busy || !available || !serverConfirmed}
-                      onClick={() => void handleUndoRemove()}
-                    >
-                      <Undo2 size={13} aria-hidden="true" />
-                      해제 되돌리기
-                    </button>
-                  )}
+              <div className="watchlist-undo-actions">
+                {lastRemoved.canRestore && !lastRemoved.restoreFailed && (
                   <button
-                    ref={undoDismissRef}
                     type="button"
-                    className="button quiet small-button"
-                    aria-label="해제 안내 닫기"
-                    onClick={handleDismissUndoBar}
+                    className="button secondary small-button"
+                    disabled={busy || !available || !serverConfirmed}
+                    onClick={() => void handleUndoRemove()}
                   >
-                    <X size={13} aria-hidden="true" />
-                    닫기
+                    <Undo2 size={13} aria-hidden="true" />
+                    해제 되돌리기
                   </button>
-                </div>
+                )}
+                <button
+                  ref={undoDismissRef}
+                  type="button"
+                  className="button quiet small-button"
+                  aria-label="해제 안내 닫기"
+                  onClick={handleDismissUndoBar}
+                >
+                  <X size={13} aria-hidden="true" />
+                  닫기
+                </button>
               </div>
             )}
           </div>
+        )}
+
+        {!watchOnly && !filtersOpen && isQuoteSortBy(effectiveSortBy) && (
+          <p className="muted tiny">
+            현재 페이지 최대 {MARKET_PAGE_SIZE}종목의 시세 도착 순서에 따라 행이 재정렬되며, 조회 대상 종목 집합은 바뀌지 않습니다.
+          </p>
         )}
 
         {!watchOnly && filtersOpen && (
           <div id={filterDrawerId} className="market-filter-drawer" role="region" aria-label="고급 필터 및 정렬">
             <div className="market-filter-grid">
               <label className="market-filter-field">
-                <span>거래 · 연계 상태</span>
+                <span>거래 · 연계 상태 (마스터 기준)</span>
                 <select
                   aria-label="상태 필터"
                   value={statusFilter}
@@ -1143,7 +1148,16 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
               </label>
             </div>
             <div className="market-filter-foot">
-              <span className="muted tiny">고급 필터·정렬은 현재 브라우저 화면 상태이며 서버 상태를 변경하지 않습니다.</span>
+              <div>
+                <span className="muted tiny">
+                  고급 필터·정렬은 현재 브라우저 화면 상태이며 서버 상태를 변경하지 않습니다. 거래정지·정리매매 필터와 레이더 건수는 공개 마스터 스냅샷 기준이며, 개별 행 배지·상세는 수신된 KIS 시세를 즉시 반영합니다.
+                </span>
+                {isQuoteSortBy(effectiveSortBy) && (
+                  <p className="muted tiny">
+                    현재 페이지 최대 {MARKET_PAGE_SIZE}종목의 시세 도착 순서에 따라 행이 재정렬되며, 조회 대상 종목 집합은 바뀌지 않습니다.
+                  </p>
+                )}
+              </div>
               <button
                 type="button"
                 className="button secondary small-button"
@@ -1760,7 +1774,12 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
           </header>
 
           <div className="market-radar-block">
-            <h3>원클릭 주의 · 자산 필터</h3>
+            <div className="market-radar-subhead">
+              <h3>원클릭 주의 · 자산 필터</h3>
+              <span className="muted tiny">
+                거래정지·정리매매 필터와 레이더 건수는 공개 마스터 스냅샷 기준이며, 개별 행 배지·상세는 수신된 KIS 시세를 즉시 반영합니다.
+              </span>
+            </div>
             <div className="market-chip-row" role="group" aria-label="주의 및 자산 필터 칩">
               <button
                 type="button"

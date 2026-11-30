@@ -317,15 +317,20 @@ test('마스터 제외(999999)·미확인(888888) 해제 시 되돌리기 버튼
 
   await page.goto('/watchlist');
   await expect(page.locator('tbody tr')).toHaveCount(3);
+  await expect(page.locator('.watchlist-undo-bar')).toHaveCount(0);
+  expect(await page.locator('.watchlist-live-bar-host').evaluate(el => el.getBoundingClientRect().height)).toBe(0);
+  await expect(page.locator('[aria-live="polite"] button')).toHaveCount(0);
 
   // 1) 마스터 제외(999999) 해제 -> 해제 되돌리기 버튼 0건 + 불가 안내 + 닫기 포커스 복귀
   await page.getByRole('button', { name: '예시 제외 관심 해제' }).click();
   await expect(page.locator('tbody tr')).toHaveCount(2);
   await expect(page.getByRole('button', { name: '해제 되돌리기' })).toHaveCount(0);
   await expect(page.locator('.watchlist-undo-bar')).toContainText('마스터 제외 종목은 해제 후 다시 등록할 수 없습니다.');
+  await expect(page.locator('[aria-live="polite"] button')).toHaveCount(0);
   expect(watchPosts).toEqual(['999999']);
   await page.getByRole('button', { name: '해제 안내 닫기' }).click();
   await expect(page.locator('.watchlist-undo-bar')).toHaveCount(0);
+  expect(await page.locator('.watchlist-live-bar-host').evaluate(el => el.getBoundingClientRect().height)).toBe(0);
   await expect(page.getByRole('textbox', { name: '종목명 또는 코드 검색' })).toBeFocused();
   expect(watchPosts).toEqual(['999999']);
 
@@ -334,19 +339,25 @@ test('마스터 제외(999999)·미확인(888888) 해제 시 되돌리기 버튼
   await expect(page.locator('tbody tr')).toHaveCount(1);
   await expect(page.getByRole('button', { name: '해제 되돌리기' })).toHaveCount(0);
   await expect(page.locator('.watchlist-undo-bar')).toContainText('마스터 미확인 종목은 해제 후 다시 등록할 수 없습니다.');
+  await expect(page.locator('[aria-live="polite"] button')).toHaveCount(0);
   expect(watchPosts).toEqual(['999999', '888888']);
   await page.getByRole('button', { name: '해제 안내 닫기' }).click();
   await expect(page.getByRole('textbox', { name: '종목명 또는 코드 검색' })).toBeFocused();
   expect(watchPosts).toEqual(['999999', '888888']);
 
-  // 3) 활성 종목(069500) 해제 후 되돌리기 서버 실패 시 되돌리기 버튼 제거(재시도 루프 차단)
+  // 3) 활성 종목(069500) 해제 후 되돌리기 서버 실패 시 상단 role="alert" 중복 없이 undo 바 1곳에서만 실패 안내 + 재시도 루프 차단
   await page.getByRole('button', { name: '예시 지수 ETF 관심 해제' }).click();
   await expect(page.getByRole('button', { name: '해제 되돌리기' })).toBeVisible();
+  await expect(page.locator('[aria-live="polite"] button')).toHaveCount(0);
   failNextWatchPost = true;
   await page.getByRole('button', { name: '해제 되돌리기' }).click();
   await expect(page.getByRole('button', { name: '해제 되돌리기' })).toHaveCount(0);
-  await expect(page.locator('.watchlist-undo-bar')).toContainText('해제 되돌리기에 실패했습니다.');
+  await expect(page.getByRole('alert').filter({ hasText: '관심목록 저장 실패' })).toHaveCount(0);
+  await expect(page.locator('.watchlist-undo-bar .watchlist-undo-message')).toContainText('해제 되돌리기에 실패했습니다.');
+  await expect(page.locator('[aria-live="polite"] button')).toHaveCount(0);
   await page.getByRole('button', { name: '해제 안내 닫기' }).click();
+  await expect(page.locator('.watchlist-undo-bar')).toHaveCount(0);
+  expect(await page.locator('.watchlist-live-bar-host').evaluate(el => el.getBoundingClientRect().height)).toBe(0);
   await expect(page.getByRole('textbox', { name: '종목명 또는 코드 검색' })).toBeFocused();
 });
 

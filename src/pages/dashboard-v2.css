@@ -808,7 +808,8 @@
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
-.dash-stale-tag {
+.dash-stale-tag,
+.dash-alloc-head .dash-stale-tag {
   display: inline-flex;
   align-items: center;
   margin-left: 6px;

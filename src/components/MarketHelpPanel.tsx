@@ -213,7 +213,8 @@ export function MarketHelpPanel({
               <strong>정상</strong>(거래 가능 여부 별도 확인) · <strong>거래정지 · 거래불가</strong> ·{' '}
               <strong>정리매매 · 주의</strong> · <strong>마스터 제외 · 상장폐지 확인 필요</strong> ·{' '}
               <strong>마스터 미확인</strong> 5가지로 구분합니다. 제외·미확인 종목은 시세 조회 대상에서 자동 제외되며
-              상장폐지로 임의 단정하지 않습니다.
+              상장폐지로 임의 단정하지 않습니다. 거래정지·정리매매 필터와 레이더 건수는 공개 마스터 스냅샷 기준이며,
+              개별 행 배지·상세는 수신된 KIS 시세를 즉시 반영합니다.
             </p>
           </article>
           <article className="market-help-card">

@@ -168,9 +168,13 @@
 .watchlist-quick-add-info small { font-size: 11px; color: var(--muted); }
 .watchlist-quick-add-item > button { flex-shrink: 0; }
 
-/* 관심 해제 1클릭 되돌리기 보조 바 (상시 마운트 polite live host, 비차단, #market-detail 바깥) */
+/* 관심 해제 1클릭 되돌리기 보조 바 (상시 마운트 polite live 텍스트 + 형제 액션 분리, 비차단, #market-detail 바깥) */
 .watchlist-live-bar-host { margin: 0; padding: 0; min-height: 0; }
-.watchlist-undo-bar {
+.watchlist-live-bar-host:not(.watchlist-undo-bar) {
+  line-height: 0;
+  font-size: 0;
+}
+.watchlist-live-bar-host.watchlist-undo-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -183,6 +187,11 @@
   background: #f1f8f6;
   font-size: 12px;
   color: #19373f;
+}
+.watchlist-undo-message {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .watchlist-undo-actions {
   display: inline-flex;
