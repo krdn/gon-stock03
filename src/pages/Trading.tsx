@@ -134,6 +134,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
   const [riskAck, setRiskAck] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
+  const [editExpectedRevisedAt, setEditExpectedRevisedAt] = useState<string | undefined>(undefined);
   const [revisePrice, setRevisePrice] = useState('');
   const [reviseQty, setReviseQty] = useState('');
   const [revisingId, setRevisingId] = useState<string | null>(null);
@@ -171,6 +172,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
     setConfirm(false);
     setRiskAck(false);
     setEditingOrderId(null);
+    setEditExpectedRevisedAt(undefined);
     setReviseError(null);
     if (pendingQuickSellCode.current === instrument.code) {
       pendingQuickSellCode.current = null;
@@ -192,6 +194,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
   useEffect(() => {
     if (editingOrderId && !revisingId && !state.orders.some(o => o.id === editingOrderId && o.status === 'pending' && o.code === instrument.code)) {
       setEditingOrderId(null);
+      setEditExpectedRevisedAt(undefined);
     }
   }, [editingOrderId, revisingId, state.orders, instrument.code]);
 
@@ -349,7 +352,10 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
     setReviseError(null);
     try {
       await act('orders/cancel', { id: order.id });
-      if (editingOrderId === order.id) setEditingOrderId(null);
+      if (editingOrderId === order.id) {
+        setEditingOrderId(null);
+        setEditExpectedRevisedAt(undefined);
+      }
       setOrderNotice('선택한 미체결 주문을 취소했습니다.');
       setOrderNoticeKind('success');
     } catch (error) {
@@ -361,12 +367,15 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
   }
   function startEditOrder(order: Order) {
     setEditingOrderId(order.id);
+    // 편집 시작 시점의 주문 버전 토큰을 고정 캡처해 백그라운드 갱신으로 인한 무경고 덮어쓰기를 차단한다.
+    setEditExpectedRevisedAt(order.revisedAt ?? (order.createdAt || undefined));
     setRevisePrice(String(order.price));
     setReviseQty(String(order.qty));
     setReviseError(null);
   }
   function cancelEditOrder() {
     setEditingOrderId(null);
+    setEditExpectedRevisedAt(undefined);
     setReviseError(null);
   }
   async function revisePendingOrder(order: Order, event: React.FormEvent) {
@@ -387,7 +396,7 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
     }
     setRevisingId(order.id);
     setReviseError(null);
-    const expectedToken = order.revisedAt ?? (order.createdAt || undefined);
+    const expectedToken = editExpectedRevisedAt;
     try {
       const response = await fetch('/api/orders/revise', {
         method: 'POST',
@@ -409,12 +418,14 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
         setReviseError({ message: errorMessage, code: errorCode, status: response.status });
         if (response.status === 404 || response.status === 409) {
           setEditingOrderId(null);
+          setEditExpectedRevisedAt(undefined);
         }
         await refresh();
         return;
       }
       await refresh();
       setEditingOrderId(null);
+      setEditExpectedRevisedAt(undefined);
       setReviseError(null);
       setOrderNotice(typeof body?.message === 'string' ? body.message : '미체결 데모 주문을 정정했습니다.');
       setOrderNoticeKind('success');
@@ -762,6 +773,8 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
                 const isEditing = editingOrderId === order.id;
                 const isRevising = revisingId === order.id;
                 const canRevise = (order.orderType ?? 'LIMIT') === 'LIMIT';
+                const currentOrderToken = order.revisedAt ?? (order.createdAt || undefined);
+                const orderChangedWhileEditing = isEditing && currentOrderToken !== editExpectedRevisedAt;
                 return (
                   <li key={order.id} className={`demo-pending-row${isEditing ? ' editing' : ''}`}>
                     <div className="demo-pending-top">
@@ -795,6 +808,19 @@ function TradeForm({ instrument, compactHelp }: { instrument: Instrument; compac
                     </div>
                     {isEditing && (
                       <form className="demo-revise-form" aria-label="미체결 주문 인라인 정정" onSubmit={e => void revisePendingOrder(order, e)}>
+                        {orderChangedWhileEditing && (
+                          <div className="demo-revise-stale-warn" role="status">
+                            <p>다른 경로에서 주문이 변경되었습니다. 최신 조건으로 다시 열거나 제출 시 충돌(409)이 확인됩니다.</p>
+                            <button
+                              type="button"
+                              className="button secondary small-button"
+                              disabled={isRevising}
+                              onClick={() => startEditOrder(order)}
+                            >
+                              최신값으로 다시 불러오기
+                            </button>
+                          </div>
+                        )}
                         <div className="demo-revise-inputs">
                           <label className="field">정정 가격 (원)
                             <input

@@ -818,3 +818,93 @@ test('P2 intraday tab calls /api/kis/intraday only when explicitly activated, ha
   await expect(page.getByRole('img', { name: '000660 KIS 당일 분봉 종가 3개' })).toBeVisible();
   await expect(page.getByRole('img', { name: '005930 KIS 당일 분봉 종가 3개' })).toHaveCount(0);
 });
+
+test('P2 audit: intraday 429/503 isolation, error reset on retry, strict orderbook->intraday serial chain, stale orderbook badge, and ARIA roles', async ({ page }) => {
+  await local(page);
+  let failMarket = false;
+  let intraMode: '429' | '503' | 'gated-ok' | 'ok' = '429';
+  let intraCalls = 0;
+  let holdOrderbook = false;
+  let releaseOrderbook!: () => void;
+  let releaseIntraday!: () => void;
+  const orderbookGate = new Promise<void>(resolve => { releaseOrderbook = resolve; });
+  const intradayGate = new Promise<void>(resolve => { releaseIntraday = resolve; });
+
+  await page.route('**/api/kis/market', route =>
+    failMarket
+      ? route.fulfill({ status: 500, json: {} })
+      : route.fulfill({ json: market('005930', 190_300) }),
+  );
+  await page.route('**/api/kis/orderbook', async route => {
+    if (holdOrderbook) await orderbookGate;
+    await route.fulfill({ json: orderbook('005930', 190_300) });
+  });
+  await page.route('**/api/kis/intraday', async route => {
+    intraCalls++;
+    if (intraMode === '429') {
+      await route.fulfill({ status: 429, json: { error: 'KIS 분봉 호출 한도를 초과했습니다.', code: 'kis-rate-limit' } });
+      return;
+    }
+    if (intraMode === '503') {
+      await route.fulfill({ status: 503, body: 'private-intraday-upstream-secret' });
+      return;
+    }
+    if (intraMode === 'gated-ok') {
+      await intradayGate;
+    }
+    await route.fulfill({ json: intraday('005930', 190_300) });
+  });
+
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+
+  // 1) 호가 요약 ARIA role="group" 및 비율 바 role="img" 확인
+  const ob = page.getByRole('region', { name: '실시간 10단계 호가·잔량' });
+  await expect(ob.getByRole('group', { name: '매도·매수 총 잔량 요약' })).toBeVisible();
+  await expect(ob.getByRole('img', { name: /총 잔량 비율 매도 .* 대 매수/ })).toBeVisible();
+  expect(intraCalls).toBe(0);
+
+  // 2) 분봉 429 격리: 오류 표출 + 현재가/호가 정상 유지
+  const rangeGroup = page.getByRole('group', { name: '일봉 범위' });
+  await rangeGroup.getByRole('button', { name: '당일 분봉', exact: true }).click();
+  await expect(page.locator('.trade-intraday-error')).toContainText('KIS 분봉 호출 한도를 초과했습니다.');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+
+  // 3) 분봉 503 격리: 내부 원문 미노출 + 일봉 전환 정상 동작
+  intraMode = '503';
+  await page.getByRole('button', { name: '당일 분봉 다시 조회', exact: true }).click();
+  await expect(page.locator('.trade-intraday-error')).toContainText('당일 분봉을 조회하지 못했습니다.');
+  await expect(page.locator('main')).not.toContainText('private-intraday-upstream-secret');
+  await rangeGroup.getByRole('button', { name: '60일봉', exact: true }).click();
+  await expect(page.getByRole('img', { name: '005930 KIS 수정 일봉 종가 3개' })).toBeVisible();
+
+  // 4) 분봉 재조회 시작 시 이전 오류 배너 즉시 초기화
+  await rangeGroup.getByRole('button', { name: '당일 분봉', exact: true }).click();
+  await expect(page.locator('.trade-intraday-error')).toBeVisible();
+  intraMode = 'gated-ok';
+  const retryReq = page.waitForRequest('**/api/kis/intraday');
+  await page.getByRole('button', { name: '당일 분봉 다시 조회', exact: true }).click();
+  await retryReq;
+  await expect(page.locator('.trade-intraday-error')).toHaveCount(0);
+  releaseIntraday();
+  await expect(page.getByRole('img', { name: '005930 KIS 당일 분봉 종가 3개' })).toBeVisible();
+
+  // 5) 호가 완료 전 분봉 동시 호출 차단 (직렬 체인 검증)
+  intraMode = 'ok';
+  holdOrderbook = true;
+  const beforeIntraCalls = intraCalls;
+  const obReq = page.waitForRequest('**/api/kis/orderbook');
+  await page.getByRole('button', { name: '시세 다시 조회', exact: true }).click();
+  await obReq;
+  await page.waitForTimeout(150);
+  expect(intraCalls).toBe(beforeIntraCalls);
+  releaseOrderbook();
+  await expect.poll(() => intraCalls).toBe(beforeIntraCalls + 1);
+
+  // 6) 이후 현재가 조회 실패(500) 시 직전 호가에도 '이전 수신값' 배지 표식
+  holdOrderbook = false;
+  failMarket = true;
+  await page.getByRole('button', { name: '시세 다시 조회', exact: true }).click();
+  await expect(page.getByLabel('실제 시세 상태')).toContainText('이전 수신값 · 최신 아님');
+  await expect(ob).toContainText('이전 수신값');
+});

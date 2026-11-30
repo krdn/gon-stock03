@@ -729,6 +729,12 @@
   font-weight: 600;
   color: #1c313c;
 }
+.trade-orderbook-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .trade-orderbook-time {
   font-size: 11px;
   color: var(--muted);
@@ -1541,6 +1547,24 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+.demo-revise-stale-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #ead8b8;
+  background: #fff9ec;
+  color: #7c5119;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.demo-revise-stale-warn p {
+  margin: 0;
+  font-weight: 600;
 }
 .demo-revise-error {
   margin-top: 10px;

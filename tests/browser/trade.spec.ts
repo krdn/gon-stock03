@@ -784,3 +784,127 @@ test('P2 DEMO inline atomic revise handles 200, 409 conflict/not-pending, 404, 4
   await expect(reviseGuide).toContainText('이미 체결되었거나 취소');
   await expect(pendingSection).toContainText('대기 중인 DEMO 미체결 주문이 없습니다');
 });
+
+test('P2 audit M1: inline revise captures expectedRevisedAt at edit start, warns on background update, triggers 409 on stale submit, and reloads latest values', async ({ page }) => {
+  await page.clock.install();
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'rev-stale-1',
+      requestId: 'req-rev-stale-1',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 71_000,
+      status: 'pending',
+      createdAt: '2026-11-30T01:00:00.000Z',
+      revisedAt: '2026-11-30T01:05:00.000Z',
+      source: 'manual',
+      fee: 0,
+    },
+  ];
+  const sentPayloads: { id: string; price: number; qty: number; expectedRevisedAt?: string }[] = [];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/revise', route => {
+    const body = route.request().postDataJSON() as { id: string; price: number; qty: number; expectedRevisedAt?: string };
+    sentPayloads.push(body);
+    const current = state.orders[0];
+    const currentToken = current.revisedAt ?? current.createdAt;
+    if (body.expectedRevisedAt !== undefined && body.expectedRevisedAt !== currentToken) {
+      return route.fulfill({
+        status: 409,
+        json: { error: '주문이 이미 변경되었습니다. 최신 상태를 확인한 뒤 다시 정정하세요.', code: 'demo-order-revision-conflict' },
+      });
+    }
+    current.price = body.price;
+    current.qty = body.qty;
+    current.revisedAt = '2026-11-30T01:10:00.000Z';
+    state.revision++;
+    return route.fulfill({ json: { order: current, message: '미체결 데모 주문을 정정했습니다.' } });
+  });
+
+  await page.goto('/trade?mode=demo&code=005930');
+  const pendingSection = page.getByRole('region', { name: '선택 종목 DEMO 미체결 빠른 관리' });
+
+  // 1) 정정 폼을 연 시점에 revisedAt='01:05:00' 고정 캡처
+  await pendingSection.getByRole('button', { name: '정정', exact: true }).click();
+  const reviseForm = pendingSection.getByRole('form', { name: '미체결 주문 인라인 정정' });
+  await expect(reviseForm.getByLabel('정정 가격 (원)')).toHaveValue('71000');
+  await expect(reviseForm.getByLabel('정정 수량 (주)')).toHaveValue('2');
+
+  // 2) 백그라운드 3초 폴링으로 다른 경로에서 주문이 변경됨 (revisedAt='01:08:00', 5주 × 71,800원)
+  state.orders[0].price = 71_800;
+  state.orders[0].qty = 5;
+  state.orders[0].revisedAt = '2026-11-30T01:08:00.000Z';
+  state.revision++;
+  let polled = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await polled;
+
+  // 경고 및 '최신값으로 다시 불러오기' 버튼 노출 확인
+  await expect(reviseForm).toContainText('다른 경로에서 주문이 변경되었습니다. 최신 조건으로 다시 열거나 제출 시 충돌(409)이 확인됩니다.');
+  await expect(reviseForm.getByRole('button', { name: '최신값으로 다시 불러오기', exact: true })).toBeVisible();
+
+  // 3) 다시 불러오지 않고 그대로 제출 시, 최신 토큰('01:08:00')이 아닌 편집 시작 시점의 기존 토큰('01:05:00')을 전송해 409 충돌 트리거
+  await reviseForm.getByLabel('정정 가격 (원)').fill('71200');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect.poll(() => sentPayloads.length).toBe(1);
+  expect(sentPayloads[0].expectedRevisedAt).toBe('2026-11-30T01:05:00.000Z');
+  await expect(pendingSection.getByLabel('주문 정정 오류 원인 및 해결 안내')).toContainText('동시 정정 충돌');
+  await expect(reviseForm).toHaveCount(0);
+
+  // 4) 다시 열어 외부 변경 후 '최신값으로 다시 불러오기' 클릭 -> 경고 해소 + 최신 입력값/토큰 재캡처 -> 200 성공
+  await pendingSection.getByRole('button', { name: '정정', exact: true }).click();
+  state.orders[0].price = 72_200;
+  state.orders[0].qty = 4;
+  state.orders[0].revisedAt = '2026-11-30T01:09:00.000Z';
+  state.revision++;
+  polled = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3500);
+  await polled;
+  await expect(reviseForm).toContainText('다른 경로에서 주문이 변경되었습니다.');
+  await reviseForm.getByRole('button', { name: '최신값으로 다시 불러오기', exact: true }).click();
+  await expect(reviseForm).not.toContainText('다른 경로에서 주문이 변경되었습니다.');
+  await expect(reviseForm.getByLabel('정정 가격 (원)')).toHaveValue('72200');
+  await expect(reviseForm.getByLabel('정정 수량 (주)')).toHaveValue('4');
+
+  await reviseForm.getByLabel('정정 가격 (원)').fill('72400');
+  await reviseForm.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect.poll(() => sentPayloads.length).toBe(2);
+  expect(sentPayloads[1].expectedRevisedAt).toBe('2026-11-30T01:09:00.000Z');
+  await expect(pendingSection).toContainText('4주 × 72,400원');
+});
+
+test('P2 audit: DEMO MARKET order validates insufficient cash client-side and explains server-side cash shortage', async ({ page }) => {
+  const state = snapshot();
+  state.startingEquity -= state.cash - 72_800;
+  state.cash = 72_800; // 1주 × 72,800 + 수수료 11원 = 72,811원 > 72,800원
+  let rejectServerCash = false;
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders', route => {
+    if (rejectServerCash) {
+      return route.fulfill({ status: 400, json: { error: '체결 후 현금이 부족합니다.' } });
+    }
+    return route.fulfill({ json: { order: { ...route.request().postDataJSON(), id: 'ok', status: 'filled', filledPrice: 72_800, fee: 11 } } });
+  });
+
+  await page.goto('/trade?mode=demo&code=005930');
+  await page.getByRole('group', { name: 'DEMO 주문 유형' }).getByRole('button', { name: '시장가', exact: true }).click();
+
+  // 1) 클라이언트 사전 검증: 수수료 포함 현금 부족으로 차단
+  await expect(page.getByRole('status').filter({ hasText: '수수료를 포함한 주문 금액이 예약 제외 현금을 초과합니다.' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '매수 주문 확인' })).toBeDisabled();
+
+  // 2) 현금 확보 후 서버에서 시장가 '체결 후 현금이 부족합니다.' 거부 시 시장가 전용 원인·해결 안내 표시
+  state.startingEquity += 20_000;
+  state.cash = 92_800;
+  state.revision++;
+  rejectServerCash = true;
+  await page.reload();
+  await page.getByRole('group', { name: 'DEMO 주문 유형' }).getByRole('button', { name: '시장가', exact: true }).click();
+  await page.getByRole('button', { name: '매수 주문 확인' }).click();
+  await page.getByRole('button', { name: '데모 시장가 즉시 체결', exact: true }).click();
+  const errorGuide = page.getByLabel('주문 오류 원인 및 해결 안내');
+  await expect(errorGuide).toContainText('시장가 즉시 체결 금액과 수수료');
+  await expect(errorGuide).toContainText('최대 가능 버튼');
+});

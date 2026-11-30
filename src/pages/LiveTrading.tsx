@@ -155,7 +155,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
   const dailyRange = chartRange === 'intraday' ? 60 : chartRange;
   const [data, setData] = useState<z.infer<typeof marketSnapshot> | null>(null);
   const [reading, setReading] = useState(false), [error, setError] = useState(''), [refresh, setRefresh] = useState(0);
-  const [marketCycle, setMarketCycle] = useState(0);
+  const [orderbookCycle, setOrderbookCycle] = useState(0);
   const [orderbook, setOrderbook] = useState<KisOrderbook | null>(null);
   const [orderbookLoading, setOrderbookLoading] = useState(false);
   const [orderbookError, setOrderbookError] = useState('');
@@ -219,6 +219,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
       } finally {
         if (!controller.signal.aborted && gen === orderbookGenRef.current) {
           setOrderbookLoading(false);
+          setOrderbookCycle(value => value + 1);
         }
       }
     }
@@ -239,7 +240,6 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
         if (!parsed.success || parsed.data.quote.code !== code) throw new Error('시세 응답의 종목·가격·일봉을 확인하지 못했습니다. 다시 조회하세요.');
         if (controller.signal.aborted) return;
         setData(parsed.data); setError('');
-        setMarketCycle(value => value + 1);
         // KIS 단일 큐 포화를 막기 위해 현재가·일봉 수신 성공 직후에만 호가를 직렬 호출한다.
         void readOrderbook();
         timer = setTimeout(read, MARKET_REFRESH_MS);
@@ -256,14 +256,15 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
     };
   }, [code, validCode, available, visible, refresh]);
 
-  // 당일 분봉은 사용자가 '당일 분봉' 탭을 명시적으로 활성화한 상태에서만 호출한다.
+  // 당일 분봉은 사용자가 '당일 분봉' 탭을 명시적으로 활성화한 상태에서 호가 조회 완료 후 직렬 호출한다.
   useEffect(() => {
-    if (chartRange !== 'intraday' || !validCode || !available || !visible || marketCycle === 0) {
+    if (chartRange !== 'intraday' || !validCode || !available || !visible || orderbookCycle === 0 || orderbookLoading) {
       setIntradayLoading(false);
       return;
     }
     const controller = new AbortController();
     const gen = ++intradayGenRef.current;
+    setIntradayError('');
     setIntradayLoading(true);
     void (async () => {
       try {
@@ -307,7 +308,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
       controller.abort();
       intradayGenRef.current += 1;
     };
-  }, [chartRange, code, validCode, available, visible, marketCycle, intradayRefresh]);
+  }, [chartRange, code, validCode, available, visible, orderbookCycle, orderbookLoading, intradayRefresh]);
 
   const stale = data && (!available || !visible || Boolean(error) || serverNow - Date.parse(data.quote.receivedAt) >= MARKET_STALE_MS);
   const status = !validCode ? '종목코드 확인 필요' : !visible ? '자동 조회 일시정지'
@@ -734,9 +735,14 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
                 align="right"
               />
             </h3>
-            {orderbook?.asprTime && (
-              <span className="trade-orderbook-time">기준 {formatKstHhmmss(orderbook.asprTime)} KST</span>
-            )}
+            <div className="trade-orderbook-meta">
+              {stale && orderbook && orderbookSummary?.hasDepth && !orderbookError && (
+                <Badge tone="amber">이전 수신값</Badge>
+              )}
+              {orderbook?.asprTime && (
+                <span className="trade-orderbook-time">기준 {formatKstHhmmss(orderbook.asprTime)} KST</span>
+              )}
+            </div>
           </div>
           {orderbookLoading && !orderbook && !orderbookError ? (
             <p className="trade-orderbook-empty" role="status">실시간 10단계 호가·잔량을 조회하고 있습니다...</p>
@@ -785,7 +791,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
                   );
                 })}
               </div>
-              <div className="trade-orderbook-totals" aria-label="매도·매수 총 잔량 요약">
+              <div className="trade-orderbook-totals" role="group" aria-label="매도·매수 총 잔량 요약">
                 <div className="trade-ob-total ask">
                   <span>총 매도 잔량</span>
                   <strong>{won(orderbook.totalAskQty)}주</strong>
@@ -796,7 +802,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
                 </div>
               </div>
               {orderbookSummary.askRatioPct !== null && orderbookSummary.bidRatioPct !== null && (
-                <div className="trade-ob-balance-bar" aria-label={`총 잔량 비율 매도 ${orderbookSummary.askRatioPct}% 대 매수 ${orderbookSummary.bidRatioPct}%`}>
+                <div className="trade-ob-balance-bar" role="img" aria-label={`총 잔량 비율 매도 ${orderbookSummary.askRatioPct}% 대 매수 ${orderbookSummary.bidRatioPct}%`}>
                   <span className="ask" style={{ width: `${orderbookSummary.askRatioPct}%` }} />
                   <span className="bid" style={{ width: `${orderbookSummary.bidRatioPct}%` }} />
                 </div>

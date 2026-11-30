@@ -670,6 +670,18 @@ export function explainDemoValidation(message: string): ContextualErrorGuide | n
       actionLabel: '한도 설정 확인',
     };
   }
+  if (text.includes('유효한 현재 합성 시세를 확인할 수 없어')) {
+    return {
+      cause: '선택 종목의 현재 DEMO 합성 시세가 유효하지 않아 시장가 즉시 체결 단가를 확정할 수 없습니다.',
+      solution: '상단 다시 확인 버튼으로 최신 로컬 상태를 동기화하거나 다음 데모 봉 재생 후 다시 시도하세요.',
+    };
+  }
+  if (text.includes('체결 후 현금이 부족합니다')) {
+    return {
+      cause: '시장가 즉시 체결 금액과 수수료(매도 시 거래세 포함)를 정산하면 계좌 현금이 부족해집니다.',
+      solution: '최대 가능 버튼으로 수량을 줄이거나 미체결 매수 주문을 취소해 가용 현금을 확보한 뒤 다시 주문하세요.',
+    };
+  }
   if (text.includes('예약 제외 현금') || text.includes('현금이 부족')) {
     return {
       cause: '미체결 매수 예약액과 예상 수수료(0.015% 올림)를 합산하면 주문 가능 현금을 초과합니다.',

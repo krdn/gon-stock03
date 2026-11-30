@@ -249,6 +249,8 @@ test('explainDemoValidation and explainLiveQuoteError return structured cause an
   assert.ok(explainDemoValidation('예약 제외 매도 가능 수량을 초과합니다.')?.solution.includes('매도 전환'));
   assert.equal(explainDemoValidation('신규 주문 정지 상태입니다.')?.actionTo, '/risk');
   assert.equal(explainDemoValidation('미확인 DEMO 요청을 원장과 대조하세요.')?.actionTo, '/orders?view=demo');
+  assert.ok(explainDemoValidation('유효한 현재 합성 시세를 확인할 수 없어 시장가 주문을 체결할 수 없습니다.')?.cause.includes('시장가 즉시 체결 단가'));
+  assert.ok(explainDemoValidation('체결 후 현금이 부족합니다.')?.cause.includes('시장가 즉시 체결 금액'));
 
   assert.equal(explainLiveQuoteError(''), null);
   assert.ok(explainLiveQuoteError('인증 재시도 대기 중입니다. 1분 후 다시 확인하세요.')?.cause.includes('호출량'));
