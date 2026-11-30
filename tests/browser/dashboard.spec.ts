@@ -575,27 +575,43 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       expect(box).not.toBeNull();
       expect(box!.height).toBeGreaterThanOrEqual(44);
 
-      // N3: 390×844 최소 폰트 >= 11px · 안전 링크 터치 높이 >= 24px 검증
+      // R1: Ubuntu CI 폰트 차이를 흡수하도록 390×844 첫 보유 종목 하단 y + height <= 785px(여유 >= 59px) 확인
+      const firstHoldingBox = await kis.locator('.dash-holding-row').first().boundingBox();
+      expect(firstHoldingBox).not.toBeNull();
+      expect(firstHoldingBox!.y + firstHoldingBox!.height).toBeLessThanOrEqual(785);
+
+      // R4·N3: 390×844 가시 요소 querySelectorAll 전수 최소 폰트 >= 11px · 안전 링크 전수 터치 높이 >= 24px 검증
       const mobileMetrics = await page.evaluate(() => {
+        const isVisuallyHidden = (el: Element) => {
+          const r = el.getBoundingClientRect();
+          return r.width <= 1 && r.height <= 1;
+        };
         const fontTargets = [
-          '.dash-hero-stamps',
-          '.dash-hero-metrics dt',
-          '.dash-rail-status',
-          '.dash-todo-alert-link',
-        ];
-        const minFontPx = Math.min(
-          ...fontTargets
-            .map(sel => document.querySelector(sel))
-            .filter((el): el is Element => Boolean(el))
-            .map(el => Number.parseFloat(getComputedStyle(el).fontSize)),
-        );
+          ...document.querySelectorAll(
+            '.dash-hero-stamps, .dash-hero-stamps > span, .dash-hero-metrics dt, .dash-hero-metrics dd, .dash-rail-status, .dash-todo-sev, .dash-todo-env, .dash-todo-time, .dash-todo-alert-link, .dash-todo-body strong, .dash-morning-badge, .dash-held-badge',
+          ),
+        ].filter(el => !isVisuallyHidden(el));
+        const minFontPx = fontTargets.length > 0
+          ? Math.min(...fontTargets.map(el => Number.parseFloat(getComputedStyle(el).fontSize)))
+          : 0;
         const linkTargets = [
-          ...document.querySelectorAll('.dash-rail-status a, .dash-todo-alert-link, .dash-hero-links a'),
-        ];
-        const minLinkHeightPx = Math.min(...linkTargets.map(el => el.getBoundingClientRect().height));
-        return { minFontPx, minLinkHeightPx };
+          ...document.querySelectorAll(
+            '.dash-rail-status a, .dash-todo-alert-link, .dash-todo-link, .dash-todo-more a, .dash-hero-links a, .dash-subhead a, .dash-morning-link',
+          ),
+        ].filter(el => !isVisuallyHidden(el));
+        const minLinkHeightPx = linkTargets.length > 0
+          ? Math.min(...linkTargets.map(el => el.getBoundingClientRect().height))
+          : 0;
+        return {
+          fontCount: fontTargets.length,
+          minFontPx,
+          linkCount: linkTargets.length,
+          minLinkHeightPx,
+        };
       });
+      expect(mobileMetrics.fontCount).toBeGreaterThan(0);
       expect(mobileMetrics.minFontPx).toBeGreaterThanOrEqual(11);
+      expect(mobileMetrics.linkCount).toBeGreaterThan(0);
       expect(mobileMetrics.minLinkHeightPx).toBeGreaterThanOrEqual(24);
 
       // DEMO 전환 시에도 390×844 첫 화면에 [KIS 모의] 불명·전송 중 경고 및 시각 근거 가시성 유지
@@ -712,6 +728,14 @@ test('N1: 390×844에서 알림 0건 + KIS 당일 손실 한도 도달 시 오�
 
   const urgentItem = page.getByRole('complementary', { name: '오늘 할 일' }).getByText('KIS 당일 손실 한도 도달');
   await expect(urgentItem).toBeInViewport({ ratio: 1 });
+  // R5: 모바일 긴급 승격 시 DOM 순서상 '오늘 할 일' <aside>가 'KIS 계좌 요약'보다 앞서야 함
+  const asidePrecedesKis = await page.evaluate(() => {
+    const aside = document.querySelector('aside[aria-label="오늘 할 일"]');
+    const kisRegion = document.querySelector('section[aria-label="KIS 계좌 요약"]');
+    if (!aside || !kisRegion) return false;
+    return (aside.compareDocumentPosition(kisRegion) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  });
+  expect(asidePrecedesKis).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 

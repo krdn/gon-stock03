@@ -2233,3 +2233,40 @@ export function buildTodayTodoItems(input: {
     warnCount,
   };
 }
+
+/**
+ * `buildTodayTodoItems` 절단 항목 요약을 이중계산·누락 없이 단일 문구로 생성한다.
+ * - 경보(`overflowAlertCount`), 비-알림 긴급 레이더(`overflowRadarUrgentCount`),
+ *   잔여 주의/안내 항목(`overflowOtherCount`)을 비중복 분리 표기한다.
+ */
+export function formatTodayTodoOverflowSummary(
+  todo: Pick<
+    TodayTodoResult,
+    'overflowAlertCount' | 'overflowRadarUrgentCount' | 'overflowUrgentCount' | 'overflowTotalCount'
+  >,
+): string {
+  const overflowOtherCount = Math.max(
+    0,
+    todo.overflowTotalCount - todo.overflowAlertCount - todo.overflowRadarUrgentCount,
+  );
+  const parts: string[] = [];
+
+  if (todo.overflowAlertCount > 0) {
+    if (todo.overflowRadarUrgentCount === 0 && todo.overflowUrgentCount > 0) {
+      parts.push(`${todo.overflowAlertCount}종 경보(긴급 ${todo.overflowUrgentCount}건 포함)`);
+    } else {
+      parts.push(`${todo.overflowAlertCount}종 경보`);
+    }
+  }
+
+  if (todo.overflowRadarUrgentCount > 0) {
+    parts.push(`긴급 조치 ${todo.overflowRadarUrgentCount}건`);
+  }
+
+  if (overflowOtherCount > 0) {
+    parts.push(`기타 주의 ${overflowOtherCount}건`);
+  }
+
+  if (parts.length === 0) return '';
+  return `외 ${parts.join(' · ')} 더 있음`;
+}

@@ -34,6 +34,7 @@ import {
   formatMoney,
   formatServerFileStamp,
   formatServerNowKst,
+  formatTodayTodoOverflowSummary,
   formatWeight,
   getValidServerNow,
   selectTopHoldings,
@@ -482,24 +483,11 @@ export function Dashboard() {
   );
   const isDemoKisWarn = !isKisPrimary && (kisHasUnresolved || !currentBalance || !ordersFresh.ordersKnown);
 
-  // N2: 잘린 error 알림이 경보·긴급 양쪽에 2중 집계되지 않도록 비중복/부분집합 문구로 분리
-  const overflowSummaryText = (() => {
-    if (todayTodo.overflowAlertCount > 0 && todayTodo.overflowRadarUrgentCount > 0) {
-      return `외 ${todayTodo.overflowAlertCount}종 경보 · 긴급 조치 ${todayTodo.overflowRadarUrgentCount}건 더 있음`;
-    }
-    if (todayTodo.overflowAlertCount > 0) {
-      return todayTodo.overflowUrgentCount > 0
-        ? `외 ${todayTodo.overflowAlertCount}종 경보 더 있음 (긴급 ${todayTodo.overflowUrgentCount}건 포함)`
-        : `외 ${todayTodo.overflowAlertCount}종 경보 더 있음`;
-    }
-    if (todayTodo.overflowUrgentCount > 0) {
-      return `외 긴급 조치 ${todayTodo.overflowUrgentCount}건 더 있음`;
-    }
-    return '';
-  })();
+  // N2·R3: 잘린 경보·비-알림 긴급 레이더·기타 주의 항목을 이중계산·누락 없이 단일 문구로 요약
+  const overflowSummaryText = formatTodayTodoOverflowSummary(todayTodo);
 
   const heroCard = isKisPrimary ? (
-    <section className="dash-hero-card" aria-label="KIS 계좌 요약">
+    <section key="dash-hero" className="dash-hero-card" aria-label="KIS 계좌 요약">
       <header className="dash-hero-head">
         <div className="dash-hero-title">
           <h2>KIS 모의 계좌</h2>
@@ -633,7 +621,7 @@ export function Dashboard() {
       </details>
     </section>
   ) : (
-    <section className="dash-hero-card is-demo" aria-label="DEMO 계좌 요약">
+    <section key="dash-hero" className="dash-hero-card is-demo" aria-label="DEMO 계좌 요약">
       <header className="dash-hero-head">
         <div className="dash-hero-title">
           <h2>DEMO 계좌</h2>
@@ -727,7 +715,7 @@ export function Dashboard() {
 
   // 금액 미노출 저채도 보조 환경 1줄 스트립 (KIS ↔ DEMO 대칭 안전·시각·복구 근거 유지)
   const envStrip = isKisPrimary ? (
-    <section className="dash-env-strip" aria-label="DEMO 계좌 요약">
+    <section key="dash-strip" className="dash-env-strip" aria-label="DEMO 계좌 요약">
       <div className="dash-env-strip-main">
         <span className="dash-strip-pill">[DEMO 합성]</span>
         <span className="dash-strip-status">
@@ -755,6 +743,7 @@ export function Dashboard() {
     </section>
   ) : (
     <section
+      key="dash-strip"
       className={`dash-env-strip${kisHasUnresolved || !currentBalance || !ordersFresh.ordersKnown ? ' is-warn' : ''}`}
       aria-label="KIS 계좌 요약"
     >
@@ -800,34 +789,36 @@ export function Dashboard() {
 
   // 오늘 할 일 (거래 상태 + 중복 제거 중요 알림·레이더 최대 3건)
   const railTop = (
-    <aside className="dash-rail" aria-label="오늘 할 일">
-      <header className="dash-rail-head">
-        <h2>오늘 할 일</h2>
-        <Badge tone={!available ? 'neutral' : todayTodo.urgentCount > 0 || todayTodo.warnCount > 0 ? 'neutral' : 'teal'}>
-          {!available
-            ? '상태 미확인'
-            : todayTodo.urgentCount > 0
-              ? `긴급 ${todayTodo.urgentCount}`
-              : todayTodo.warnCount > 0
-                ? `주의 ${todayTodo.warnCount}`
-                : '정상'}
-        </Badge>
-      </header>
+    <aside key="dash-rail-top" className="dash-rail" aria-label="오늘 할 일">
+      <div className="dash-rail-bar">
+        <header className="dash-rail-head">
+          <h2>오늘 할 일</h2>
+          <Badge tone={!available ? 'neutral' : todayTodo.urgentCount > 0 || todayTodo.warnCount > 0 ? 'neutral' : 'teal'}>
+            {!available
+              ? '상태 미확인'
+              : todayTodo.urgentCount > 0
+                ? `긴급 ${todayTodo.urgentCount}`
+                : todayTodo.warnCount > 0
+                  ? `주의 ${todayTodo.warnCount}`
+                  : '정상'}
+          </Badge>
+        </header>
 
-      <section className="dash-rail-status" aria-label="대시보드 거래 상태">
-        <strong className={!available || state.risk.halted ? 'dash-warn-strong' : undefined}>
-          {!available ? '상태 미확인 · 신규 작업 차단' : state.risk.halted ? '신규 주문 정지' : '긴급정지 꺼짐'}
-        </strong>
-        <div className="dash-rail-status-links">
-          <PageLink to="/risk">위험·정지 원인 확인</PageLink>
-          <PageLink to="/alerts">전체 알림</PageLink>
-        </div>
-        {!dedupedAlerts.length && (
-          <span className="dash-rail-no-alerts">
-            {available ? '현재 표시할 중요 알림 없음' : '중요 알림 미확인'}
-          </span>
-        )}
-      </section>
+        <section className="dash-rail-status" aria-label="대시보드 거래 상태">
+          <strong className={!available || state.risk.halted ? 'dash-warn-strong' : undefined}>
+            {!available ? '상태 미확인 · 신규 작업 차단' : state.risk.halted ? '신규 주문 정지' : '긴급정지 꺼짐'}
+          </strong>
+          <div className="dash-rail-status-links">
+            <PageLink to="/risk">위험·정지 원인 확인</PageLink>
+            <PageLink to="/alerts">전체 알림</PageLink>
+          </div>
+          {!dedupedAlerts.length && (
+            <span className="dash-rail-no-alerts">
+              {available ? '현재 표시할 중요 알림 없음' : '중요 알림 미확인'}
+            </span>
+          )}
+        </section>
+      </div>
 
       <section
         className="dash-todo-section"
@@ -884,7 +875,7 @@ export function Dashboard() {
 
   // 장전 운용 계획 1줄 요약 + 빠른 진입 2버튼
   const railBottom = (
-    <div className="dash-rail-bottom">
+    <div key="dash-rail-bottom" className="dash-rail-bottom">
       <section className={`dash-morning-line tone-${morningPlan.tone}`} aria-label="장전 운용 계획 요약">
         <div className="dash-morning-meta">
           <span className="dash-morning-tag">장전 계획</span>
@@ -925,33 +916,19 @@ export function Dashboard() {
     </div>
   );
 
+  // R2: 3분기 전환 시 동일 key 기반 배열 렌더링으로 하위 트리 재마운트·<details>/포커스 소실 방지
+  const compactStackBlocks = isDemoKisWarn
+    ? [railTop, envStrip, heroCard, railBottom]
+    : hasMobileSafetyPriority
+      ? [railTop, heroCard, envStrip, railBottom]
+      : [heroCard, envStrip, railTop, railBottom];
+
   return (
     <div className="dash-home">
-      {/* N7(데스크톱 좌/우 독립 2열 비결합) · N6(모바일 시각=DOM=Tab 순서 일치) */}
+      {/* N7(데스크톱 좌/우 독립 2열 비결합) · N6(모바일 시각=DOM=Tab 순서 일치) · R2(명시적 key 보존) */}
       {isCompactViewport ? (
         <div className="dash-hero-stack">
-          {isDemoKisWarn ? (
-            <>
-              {railTop}
-              {envStrip}
-              {heroCard}
-              {railBottom}
-            </>
-          ) : hasMobileSafetyPriority ? (
-            <>
-              {railTop}
-              {heroCard}
-              {envStrip}
-              {railBottom}
-            </>
-          ) : (
-            <>
-              {heroCard}
-              {envStrip}
-              {railTop}
-              {railBottom}
-            </>
-          )}
+          {compactStackBlocks}
         </div>
       ) : (
         <div className="dash-hero-grid">

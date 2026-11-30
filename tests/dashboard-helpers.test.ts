@@ -30,6 +30,7 @@ import {
   formatServerNowKst,
   formatSignedPct,
   formatSignedWon,
+  formatTodayTodoOverflowSummary,
   getValidServerNow,
   selectTopHoldings,
   summarizeMorningPlan,
@@ -850,4 +851,53 @@ test('buildTodayTodoItems는 warning 등급 긴급정지 알림을 rank 0으로 
   assert.equal(todoBoth.overflowRadarUrgentCount, 1);
   assert.equal(todoBoth.overflowUrgentCount, 2);
   assert.equal(todoBoth.overflowTotalCount, 2);
+  assert.equal(formatTodayTodoOverflowSummary(todoBoth), '외 1종 경보 · 긴급 조치 1건 더 있음');
+});
+
+test('R3: formatTodayTodoOverflowSummary는 경보·긴급 레이더·기타 주의 넘침을 이중계산과 누락 없이 조합한다', () => {
+  assert.equal(
+    formatTodayTodoOverflowSummary({
+      overflowAlertCount: 0,
+      overflowRadarUrgentCount: 0,
+      overflowUrgentCount: 0,
+      overflowTotalCount: 0,
+    }),
+    '',
+  );
+  assert.equal(
+    formatTodayTodoOverflowSummary({
+      overflowAlertCount: 2,
+      overflowRadarUrgentCount: 0,
+      overflowUrgentCount: 2,
+      overflowTotalCount: 2,
+    }),
+    '외 2종 경보(긴급 2건 포함) 더 있음',
+  );
+  assert.equal(
+    formatTodayTodoOverflowSummary({
+      overflowAlertCount: 0,
+      overflowRadarUrgentCount: 0,
+      overflowUrgentCount: 0,
+      overflowTotalCount: 2,
+    }),
+    '외 기타 주의 2건 더 있음',
+  );
+  assert.equal(
+    formatTodayTodoOverflowSummary({
+      overflowAlertCount: 1,
+      overflowRadarUrgentCount: 1,
+      overflowUrgentCount: 2,
+      overflowTotalCount: 4,
+    }),
+    '외 1종 경보 · 긴급 조치 1건 · 기타 주의 2건 더 있음',
+  );
+  assert.equal(
+    formatTodayTodoOverflowSummary({
+      overflowAlertCount: 0,
+      overflowRadarUrgentCount: 1,
+      overflowUrgentCount: 1,
+      overflowTotalCount: 2,
+    }),
+    '외 긴급 조치 1건 · 기타 주의 1건 더 있음',
+  );
 });

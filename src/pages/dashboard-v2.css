@@ -356,6 +356,10 @@
   align-content: center;
   gap: 8px;
 }
+.dash-rail-bar {
+  display: grid;
+  gap: 8px;
+}
 .dash-rail-head {
   display: flex;
   align-items: center;
@@ -546,7 +550,7 @@
   align-items: center;
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   background: #e9eff3;
   color: #425965;
@@ -765,7 +769,7 @@
   align-items: center;
   padding: 1px 6px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
 }
 .dash-held-badge.demo {
@@ -1120,10 +1124,6 @@
 
 /* 반응형 브레이크포인트 */
 @media (max-width: 1040px) {
-  .dash-hero-grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 12px;
-  }
   .dash-diag-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1143,10 +1143,18 @@
   .dash-hero-stack {
     gap: 5px;
   }
-  /* N3: 390×844 최소 폰트 >= 11px · 안전 링크 터치 높이 >= 24px · 1스크린 ratio:1 동시 보장 */
+  /* R1·N3: 390×844 최소 폰트 >= 11px · 안전 링크 >= 24px · 보유 1행 y+h <= 785px(Ubuntu 폰트 여유 확보) */
   .dash-rail {
-    padding: 5px 10px;
+    padding: 4px 10px;
     gap: 1px;
+  }
+  /* R1: 모바일 레일 제목·상태 줄·위험/전체 알림 링크 1행 통합 배치 */
+  .dash-rail-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0 6px;
   }
   .dash-rail-head {
     gap: 4px;
@@ -1161,29 +1169,38 @@
     line-height: 1.15;
   }
   .dash-rail-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     padding: 0;
     border: 0;
     background: transparent;
-    gap: 0 8px;
+    gap: 0 6px;
     font-size: 11px;
     line-height: 1.15;
   }
   .dash-rail-status-links {
-    gap: 0 10px;
+    gap: 0 6px;
   }
   .dash-rail-status .text-link {
     font-size: 11px;
     min-height: 24px;
   }
+  /* 모바일 1행 압축 시 장식 화살표 아이콘(aria-hidden)만 숨겨 텍스트·터치 높이 유지 */
+  .dash-rail-status .text-link svg,
+  .dash-hero-links .text-link svg {
+    display: none;
+  }
   .dash-todo-section {
     gap: 1px;
   }
   .dash-todo-item {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 0 5px;
-    padding: 1px 0;
+    padding: 0;
     max-width: 100%;
   }
   .dash-todo-top {
@@ -1208,16 +1225,18 @@
     line-height: 1.15;
     max-width: 100%;
   }
+  /* R1: 모바일 레이더·알림 보조 설명은 display:none 대신 .sr-only 시각 숨김으로 접근성 트리 100% 유지 */
   .dash-todo-body p {
-    flex: 1 1 90px;
-    min-width: 0;
-    max-width: 100%;
-    font-size: 11px;
-    line-height: 1.15;
-    display: -webkit-box;
-    -webkit-line-clamp: 1;
-    -webkit-box-orient: vertical;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
     overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
   .dash-todo-link {
     margin-top: 0;
@@ -1229,23 +1248,28 @@
     font-size: 11px;
   }
   .dash-hero-card {
-    padding: 6px 10px;
+    padding: 5px 10px;
     gap: 2px;
   }
+  /* R1: 히어로 헤더와 주문 대조·전략 링크 1행 컴팩트 배치 */
   .dash-hero-head {
-    gap: 0 6px;
+    align-items: center;
+    gap: 0 4px;
+  }
+  .dash-hero-title {
+    gap: 4px;
   }
   .dash-hero-title h2 {
-    font-size: 13px;
+    font-size: 12px;
     line-height: 1.15;
   }
   .dash-env-pill {
-    padding: 1px 7px;
+    padding: 1px 4px;
     font-size: 11px;
     line-height: 1.15;
   }
   .dash-hero-links {
-    gap: 0 10px;
+    gap: 0 6px;
   }
   .dash-hero-links .text-link {
     font-size: 11px;
@@ -1269,8 +1293,8 @@
     line-height: 1.05;
   }
   .dash-hero-metrics {
-    grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.05fr) minmax(0, 1.53fr);
-    gap: 2px 5px;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 2px 6px;
     padding: 2px 0;
   }
   .dash-hero-metrics dt {
@@ -1289,10 +1313,23 @@
     padding: 3px 8px;
     gap: 2px 8px;
   }
+  /* R1: 잔고·주문 KST 최종 전체 성공 시각을 1행 컴팩트 인라인으로 압축(문서 가로 오버플로 0px 유지) */
   .dash-hero-stamps {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
     font-size: 11px;
     line-height: 1.15;
-    gap: 0 8px;
+  }
+  .dash-hero-stamps::-webkit-scrollbar {
+    display: none;
+  }
+  .dash-hero-stamps > span {
+    flex: 0 0 auto;
+    white-space: nowrap;
   }
   .dash-holdings {
     gap: 1px;
