@@ -1,19 +1,56 @@
 import { isPortfolioRule, portfolioRuleSchema } from './portfolio-rules.ts';
 import { strategyRuleSchema, exitOverlaySchema } from './strategy-rules.ts';
 import { z } from 'zod';
-import type { PaperOrder, StateSnapshot } from './model.ts';
+import type { KisIntraday, KisOrderbook, Market, PaperOrder, StateSnapshot } from './model.ts';
 import { masterCodeSchema, marketDate } from './market-data.ts';
 
 export const storageErrorMessage = '요청과 이벤트 저장에 실패했습니다. 저장소 상태를 확인하세요.';
+
+/** DEMO 주문 기본 수수료율(1.5bp = 0.015%, 원 미만 올림). */
+export const DEMO_FEE_BPS = 1.5;
+/** DEMO 주문 기본 수수료율 소수 표현(0.00015). */
+export const DEMO_FEE_RATE = DEMO_FEE_BPS / 10_000;
+/** 2026년 기준 국내주식(코스피·코스닥) 매도 증권거래세율(0.20%, ETF 면제, 원 미만 절사). */
+export const KR_STOCK_REF_TAX_RATE = 0.002;
+
+/**
+ * DEMO 주문 금액 기준 수수료를 원 미만 올림으로 계산한다.
+ */
+export function calcDemoFee(amount: number, bps = DEMO_FEE_BPS): number {
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(bps) || bps <= 0) return 0;
+  return Math.ceil((amount * bps) / 10_000);
+}
+
+/**
+ * 국내주식 매도 금액 기준 증권거래세(0.20% 원 미만 절사)를 계산한다.
+ * 명시적 ETF('ETF')만 면제하며, KOSPI·KOSDAQ·분류 불명확 종목은 보수적으로 과세한다.
+ */
+export function calcKrStockTax(amount: number, market?: Market | string | null): number {
+  if (!Number.isFinite(amount) || amount <= 0 || market === 'ETF') return 0;
+  return Math.floor(amount * KR_STOCK_REF_TAX_RATE);
+}
 
 export const codeSchema = z.string().regex(/^\d{6}$/);
 const integer = (min: number, max: number) => z.number().int().min(min).max(max);
 export const DEFAULT_PAPER_MAX_QTY = 5;
 export const MAX_ORDER_QTY = 100000;
 export const paperQuantitySetting = z.object({ maxQty: integer(1, MAX_ORDER_QTY) }).strict();
-export const orderInput = z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), qty: integer(1, MAX_ORDER_QTY), price: integer(1, 10000000), requestId: z.uuid() }).strict();
-export const paperOrderInput = z.union([orderInput, orderInput.extend({ code: z.literal('005930'), side: z.literal('buy'), qty: z.literal(1), price: z.literal(0), orderType: z.literal('market') })]);
-export const configuredPaperOrderInput = z.union([orderInput, orderInput.extend({ side: z.literal('buy'), priceMode: z.literal('cappedCurrent') }), orderInput.extend({ price: z.literal(0), orderType: z.literal('market') })]);
+export const demoOrderTypeSchema = z.enum(['LIMIT', 'MARKET']);
+const limitOrderInput = z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), qty: integer(1, MAX_ORDER_QTY), price: integer(1, 10000000), requestId: z.uuid() }).strict();
+const demoOrderUnion = z.union([
+  limitOrderInput.extend({ orderType: z.literal('LIMIT').optional() }),
+  z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), qty: integer(1, MAX_ORDER_QTY), price: z.int().nonnegative().default(0), orderType: z.literal('MARKET'), requestId: z.uuid() }).strict(),
+]);
+export const orderInput = Object.assign(demoOrderUnion, { pick: limitOrderInput.pick.bind(limitOrderInput) });
+export const orderReviseInput = z.object({
+  id: z.string().min(1).max(80),
+  qty: integer(1, MAX_ORDER_QTY),
+  price: integer(1, 10_000_000),
+  expectedRevisedAt: z.string().min(1).optional(),
+  requestId: z.uuid().optional(),
+}).strict();
+export const paperOrderInput = z.union([limitOrderInput, limitOrderInput.extend({ code: z.literal('005930'), side: z.literal('buy'), qty: z.literal(1), price: z.literal(0), orderType: z.literal('market') })]);
+export const configuredPaperOrderInput = z.union([limitOrderInput, limitOrderInput.extend({ side: z.literal('buy'), priceMode: z.literal('cappedCurrent') }), limitOrderInput.extend({ price: z.literal(0), orderType: z.literal('market') })]);
 export type PaperOrderInput = z.infer<typeof configuredPaperOrderInput>;
 export function samePaperIntent(order: PaperOrder, request: PaperOrderInput) {
   const capped = 'priceMode' in request;
@@ -43,6 +80,43 @@ export const paperRecoveryInput = z.object({ id: z.uuid(), evidenceId: z.uuid(),
 export type PaperRecoveryInput = z.infer<typeof paperRecoveryInput>;
 export const haltInput = z.object({ halted: z.boolean() }).strict();
 export type OrderInput = z.infer<typeof orderInput>;
+export type OrderInputPayload = z.input<typeof orderInput>;
+export type OrderReviseInput = z.infer<typeof orderReviseInput>;
+
+export const kisOrderbookInput = z.object({ code: codeSchema }).strict();
+export const kisOrderbookLevelSchema = z.object({
+  level: integer(1, 10),
+  price: z.int().positive(),
+  qty: z.int().nonnegative(),
+});
+export const kisOrderbookSchema = z.object({
+  code: codeSchema,
+  asks: z.array(kisOrderbookLevelSchema).max(10),
+  bids: z.array(kisOrderbookLevelSchema).max(10),
+  totalAskQty: z.int().nonnegative(),
+  totalBidQty: z.int().nonnegative(),
+  asprTime: z.string().regex(/^\d{6}$/).nullable(),
+  observedAt: z.iso.datetime(),
+  expectedPrice: z.int().positive().optional(),
+}) satisfies z.ZodType<KisOrderbook>;
+
+export const kisIntradayInput = z.object({ code: codeSchema }).strict();
+export const kisIntradayBarSchema = z.object({
+  date: marketDate,
+  time: z.string().regex(/^\d{6}$/),
+  open: z.int().positive(),
+  high: z.int().positive(),
+  low: z.int().positive(),
+  close: z.int().positive(),
+  volume: z.int().nonnegative(),
+});
+export const kisIntradaySchema = z.object({
+  code: codeSchema,
+  sessionDate: marketDate,
+  clampedHour: z.string().regex(/^\d{6}$/),
+  bars: z.array(kisIntradayBarSchema),
+  observedAt: z.iso.datetime(),
+}) satisfies z.ZodType<KisIntraday>;
 
 const paperRunViewSchema = z.discriminatedUnion('active', [
   z.object({ active: z.literal(false) }),
@@ -90,7 +164,7 @@ export const stateSnapshotSchema = z.object({
   cash: z.number(), startingEquity: z.number(),
   instruments: z.array(z.object({ code: codeSchema, name: z.string(), market: z.enum(['KOSPI', 'KOSDAQ', 'ETF']), sector: z.string(), price: z.number(), change: z.number(), volume: z.number(), history: z.array(z.number()) })),
   positions: z.array(z.object({ code: codeSchema, qty: z.number(), average: z.number() })),
-  orders: z.array(z.object({ id: z.string(), code: codeSchema, side: z.enum(['buy', 'sell']), qty: z.number(), price: z.number(), filledPrice: z.number().optional(), status: z.enum(['pending', 'filled', 'cancelled']), createdAt: z.string(), filledAt: z.string().optional(), source: z.string(), fee: z.number(), requestId: z.string() })),
+  orders: z.array(z.object({ id: z.string(), code: codeSchema, side: z.enum(['buy', 'sell']), qty: z.number(), price: z.number(), filledPrice: z.number().optional(), status: z.enum(['pending', 'filled', 'cancelled']), createdAt: z.string(), filledAt: z.string().optional(), source: z.string(), fee: z.number(), requestId: z.string(), orderType: demoOrderTypeSchema.optional(), tax: z.number().nonnegative().optional(), revisedAt: z.string().optional() })),
   watchlist: z.array(masterCodeSchema),
   strategies: z.array(z.object({ ...strategyFields, entryTick: z.int().nonnegative().optional(), id: z.string(), name: z.string(), code: masterCodeSchema, fast: z.number(), slow: z.number(), qty: z.number(), active: z.boolean(), lastSignal: z.enum(['buy', 'sell', 'hold']), lastTick: z.number(), environment: z.enum(['demo', 'kis-paper']).optional(), revision: z.number().int().positive().optional(), run: z.number().int().nonnegative().optional(), lastEvent: z.string().optional(), evaluations: z.array(z.object({ event: z.string(), at: z.iso.datetime(), revision: z.number().int().positive(), signal: z.enum(['buy', 'sell', 'hold']), status: z.enum(['hold', 'blocked', 'sending', 'accepted', 'unknown', 'rejected']), reason: z.string(), requestId: z.uuid().optional(), brokerId: z.string().optional() })).optional() })),
   paperManualMaxQty: paperQuantitySetting.shape.maxQty.default(DEFAULT_PAPER_MAX_QTY),

@@ -513,3 +513,197 @@ test('GET 401 with EGW00103 or EGW00105 classifies as permission without reissui
     assert.equal(client.connection().failure?.kind, 'permission');
   }
 });
+
+test('bars caches for 15s, coalesces concurrent reads, clones results and bounds cache at 100 symbols', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T11:00:00+09:00') });
+  let barCalls = 0;
+  const client = new KisClient(credentials, async url => {
+    if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+    barCalls++;
+    return Response.json({
+      rt_cd: '0',
+      output2: [
+        { stck_bsop_date: '20261127', stck_clpr: String(70000 + barCalls) },
+        { stck_bsop_date: '20261130', stck_clpr: String(71000 + barCalls) },
+      ],
+    });
+  }, 0);
+  const [first, second] = await Promise.all([client.bars('005930'), client.bars('005930')]);
+  assert.equal(barCalls, 1);
+  assert.deepEqual(first, second);
+  first[0].close = 1;
+  t.mock.timers.tick(14_999);
+  const cached = await client.bars('005930');
+  assert.equal(barCalls, 1);
+  assert.equal(cached[0].close, 70001);
+  t.mock.timers.tick(1);
+  const refreshed = await client.bars('005930');
+  assert.equal(barCalls, 2);
+  assert.equal(refreshed[0].close, 70002);
+
+  let capCalls = 0;
+  const capped = new KisClient(credentials, async url => {
+    if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+    capCalls++;
+    return Response.json({
+      rt_cd: '0',
+      output2: [
+        { stck_bsop_date: '20261127', stck_clpr: '10000' },
+        { stck_bsop_date: '20261130', stck_clpr: '10100' },
+      ],
+    });
+  }, 0);
+  for (let i = 0; i < 100; i++) await capped.bars(String(i).padStart(6, '0'));
+  assert.equal(capCalls, 100);
+  await capped.bars('000000');
+  assert.equal(capCalls, 100, 'accessing 000000 refreshes its LRU order');
+  await capped.bars('100000');
+  assert.equal(capCalls, 101);
+  await capped.bars('000000');
+  assert.equal(capCalls, 101, '000000 stays cached');
+  await capped.bars('000001');
+  assert.equal(capCalls, 102, 'oldest non-refreshed 000001 was evicted at 100 cap');
+});
+
+test('orderbook normalizes up to 10 valid levels, handles off-hours empty levels, caches 3s and enforces 100 cap', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T10:30:00+09:00') });
+  let calls = 0;
+  let offHours = false;
+  const seenRequests: { url: string; trId: string | null }[] = [];
+  const client = new KisClient(credentials, async (url, init) => {
+    const rawUrl = String(url);
+    if (rawUrl.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+    calls++;
+    seenRequests.push({ url: rawUrl, trId: new Headers(init?.headers).get('tr_id') });
+    if (offHours) {
+      return Response.json({
+        rt_cd: '0',
+        output1: {
+          askp1: '0', askp2: '', bidp1: '0', bidp2: '',
+          askp_rsqn1: '0', bidp_rsqn1: '0',
+          total_askp_rsqn: '0', total_bidp_rsqn: '0',
+          aspr_acpt_hour: '000000',
+        },
+        output2: { antc_cnpr: '0' },
+      });
+    }
+    const output1: Record<string, string> = {
+      total_askp_rsqn: '5500',
+      total_bidp_rsqn: '7700',
+      aspr_acpt_hour: '103000',
+    };
+    for (let i = 1; i <= 10; i++) {
+      output1[`askp${i}`] = i <= 8 ? String(72800 + i * 100) : '0';
+      output1[`askp_rsqn${i}`] = i <= 8 ? String(i * 100) : '0';
+      output1[`bidp${i}`] = i <= 9 ? String(72900 - i * 100) : '';
+      output1[`bidp_rsqn${i}`] = i <= 9 ? String(i * 120) : '';
+    }
+    return Response.json({ rt_cd: '0', output1, output2: [{ antc_cnpr: '72850' }] });
+  }, 0);
+
+  const [ob1, ob2] = await Promise.all([client.orderbook('005930'), client.orderbook('005930')]);
+  assert.equal(calls, 1);
+  assert.ok(seenRequests[0].url.startsWith('https://openapivts.koreainvestment.com:29443/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn?'));
+  assert.ok(seenRequests[0].url.includes('FID_COND_MRKT_DIV_CODE=J'));
+  assert.ok(seenRequests[0].url.includes('FID_INPUT_ISCD=005930'));
+  assert.equal(seenRequests[0].trId, 'FHKST01010200');
+  assert.equal(ob1.asks.length, 8);
+  assert.equal(ob1.bids.length, 9);
+  assert.deepEqual(ob1.asks[0], { level: 1, price: 72900, qty: 100 });
+  assert.deepEqual(ob1.bids[0], { level: 1, price: 72800, qty: 120 });
+  assert.equal(ob1.totalAskQty, 5500);
+  assert.equal(ob1.totalBidQty, 7700);
+  assert.equal(ob1.expectedPrice, 72850);
+  assert.equal(ob1.asprTime, '103000');
+  assert.equal(ob1.observedAt, ob2.observedAt);
+
+  t.mock.timers.tick(2_999);
+  assert.equal((await client.orderbook('005930')).observedAt, ob1.observedAt);
+  assert.equal(calls, 1);
+
+  offHours = true;
+  t.mock.timers.tick(1);
+  const emptyOb = await client.orderbook('005930');
+  assert.equal(calls, 2);
+  assert.deepEqual(emptyOb.asks, []);
+  assert.deepEqual(emptyOb.bids, []);
+  assert.equal(emptyOb.totalAskQty, 0);
+  assert.equal(emptyOb.totalBidQty, 0);
+  assert.equal(emptyOb.expectedPrice, undefined);
+
+  await assert.rejects(client.orderbook('ABCDEF'), /Invalid|regex/i);
+
+  let capReads = 0;
+  const capped = new KisClient(credentials, async url => {
+    if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+    capReads++;
+    return Response.json({ rt_cd: '0', output1: { askp1: '1000', bidp1: '990', askp_rsqn1: '1', bidp_rsqn1: '2' } });
+  }, 0);
+  for (let i = 0; i < 101; i++) await capped.orderbook(String(i).padStart(6, '0'));
+  assert.equal(capReads, 101);
+  await capped.orderbook('000000');
+  assert.equal(capReads, 102, 'oldest entry evicted above 100 symbols');
+});
+
+test('intraday clamps FID_INPUT_HOUR_1 to KRX close, filters prior-day and future bars, and returns empty array pre-open', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T10:15:30+09:00') });
+  const queriedHours: string[] = [];
+  let payloadRows: Record<string, string>[] = [
+    { stck_bsop_date: '20261127', stck_cntg_hour: '152900', stck_oprc: '71000', stck_hgpr: '71200', stck_lwpr: '70900', stck_prpr: '71100', cntg_vol: '500' },
+    { stck_bsop_date: '20261130', stck_cntg_hour: '101600', stck_oprc: '72800', stck_hgpr: '72900', stck_lwpr: '72700', stck_prpr: '72800', cntg_vol: '999' },
+    { stck_bsop_date: '20261130', stck_cntg_hour: '101500', stck_oprc: '72600', stck_hgpr: '72800', stck_lwpr: '72500', stck_prpr: '72700', cntg_vol: '320' },
+    { stck_bsop_date: '20261130', stck_cntg_hour: '090100', stck_oprc: '72000', stck_hgpr: '72300', stck_lwpr: '71900', stck_prpr: '72200', cntg_vol: '410' },
+  ];
+  const client = new KisClient(credentials, async (url, init) => {
+    const rawUrl = String(url);
+    if (rawUrl.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+    assert.equal(new Headers(init?.headers).get('tr_id'), 'FHKST03010200');
+    queriedHours.push(new URL(rawUrl).searchParams.get('FID_INPUT_HOUR_1') ?? '');
+    return Response.json({ rt_cd: '0', output2: payloadRows });
+  }, 0);
+
+  const [inSession, coalesced] = await Promise.all([client.intraday('005930'), client.intraday('005930')]);
+  assert.deepEqual(queriedHours, ['101530']);
+  assert.equal(inSession.sessionDate, '20261130');
+  assert.equal(inSession.clampedHour, '101530');
+  assert.deepEqual(inSession.bars.map(b => b.time), ['090100', '101500']);
+  assert.equal(inSession.observedAt, coalesced.observedAt);
+
+  t.mock.timers.tick(14_999);
+  await client.intraday('005930');
+  assert.equal(queriedHours.length, 1, '15s cache hit');
+
+  // 장 마감 후(18:45:30 KST)에는 정규장 마감 153000으로 클램프한다.
+  t.mock.timers.setTime(Date.parse('2026-11-30T18:45:30+09:00'));
+  payloadRows = [
+    { stck_bsop_date: '20261130', stck_cntg_hour: '153000', stck_oprc: '72700', stck_hgpr: '72900', stck_lwpr: '72600', stck_prpr: '72800', cntg_vol: '1200' },
+    { stck_bsop_date: '20261130', stck_cntg_hour: '180000', stck_oprc: '72800', stck_hgpr: '72800', stck_lwpr: '72800', stck_prpr: '72800', cntg_vol: '10' },
+  ];
+  const afterClose = await client.intraday('005930');
+  assert.equal(queriedHours.at(-1), '153000');
+  assert.equal(afterClose.clampedHour, '153000');
+  assert.deepEqual(afterClose.bars.map(b => b.time), ['153000']);
+
+  // 특별장(2026-11-19 수능일 10:00~16:30) 마감 후에는 163000으로 클램프한다.
+  t.mock.timers.setTime(Date.parse('2026-11-19T17:10:00+09:00'));
+  payloadRows = [
+    { stck_bsop_date: '20261119', stck_cntg_hour: '162500', stck_oprc: '70100', stck_hgpr: '70300', stck_lwpr: '70000', stck_prpr: '70200', cntg_vol: '800' },
+  ];
+  const csatSession = await client.intraday('005930');
+  assert.equal(queriedHours.at(-1), '163000');
+  assert.equal(csatSession.sessionDate, '20261119');
+  assert.equal(csatSession.clampedHour, '163000');
+  assert.equal(csatSession.bars.length, 1);
+
+  // 장전(08:30:00 KST) 전일 행·빈 플레이스홀더(0 또는 '')만 있으면 에러 없이 bars: [] 반환한다.
+  t.mock.timers.setTime(Date.parse('2026-12-01T08:30:00+09:00'));
+  payloadRows = [
+    { stck_bsop_date: '20261130', stck_cntg_hour: '153000', stck_oprc: '72700', stck_hgpr: '72900', stck_lwpr: '72600', stck_prpr: '72800', cntg_vol: '1200' },
+    { stck_bsop_date: '', stck_cntg_hour: '', stck_oprc: '0', stck_hgpr: '0', stck_lwpr: '0', stck_prpr: '0', cntg_vol: '0' },
+  ];
+  const preOpen = await client.intraday('005930');
+  assert.equal(queriedHours.at(-1), '083000');
+  assert.equal(preOpen.sessionDate, '20261201');
+  assert.deepEqual(preOpen.bars, []);
+});
+

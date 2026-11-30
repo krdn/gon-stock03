@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -9,7 +10,7 @@ import { orderHistory } from '../server/order-history.ts';
 import { KisClient } from '../server/kis.ts';
 import { placeOrder, cancelOrder, advanceTick } from '../server/engine.ts';
 import { initialState } from '../shared/fixtures.ts';
-import { paperLedgerSchema } from '../shared/contracts.ts';
+import { paperLedgerSchema, stateSnapshotSchema } from '../shared/contracts.ts';
 import { startTestServer } from './test-server.ts';
 
 const input = () => ({ requestId: randomUUID(), code: '005930', side: 'buy' as const, qty: 1, price: 80000 });
@@ -85,3 +86,146 @@ test('archived runs show only saved broker evidence; missing files and backup al
     assert.deepEqual(main.paperOrders(), []); assert.deepEqual(readFileSync(file), before);
   } finally { main.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('SQLite schema_version stays 1 and legacy orders without orderType/tax/revisedAt load, revise and fill seamlessly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'legacy-orders-'));
+  const dbPath = join(dir, 'workspace.sqlite');
+  let store = new Store(dbPath);
+  store.close();
+
+  // 구형 주문 레코드(orderType, tax, revisedAt 필드 부재) 직접 저장
+  const rawDb = new DatabaseSync(dbPath);
+  const versionRow = rawDb.prepare('SELECT schema_version, body FROM workspace WHERE id=1').get() as { schema_version: number; body: string };
+  assert.equal(versionRow.schema_version, 1);
+  const legacyState = JSON.parse(versionRow.body);
+  legacyState.orders = [
+    {
+      id: 'legacy-pending-buy',
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      status: 'pending',
+      createdAt: '2026-11-10T01:00:00.000Z',
+      source: 'manual',
+      fee: 0,
+      requestId: 'legacy-req-1',
+    },
+    {
+      id: 'legacy-filled-sell',
+      code: '005930',
+      side: 'sell',
+      qty: 2,
+      price: 72_000,
+      filledPrice: 72_000,
+      status: 'filled',
+      createdAt: '2026-11-09T01:00:00.000Z',
+      filledAt: '2026-11-09T01:01:00.000Z',
+      source: 'manual',
+      fee: 22,
+      requestId: 'legacy-req-2',
+    },
+  ];
+  const originalCash = legacyState.cash;
+  rawDb.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(legacyState));
+  rawDb.close();
+
+  store = new Store(dbPath);
+  let kisCalls = 0;
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+    async () => { kisCalls++; throw new Error('unexpected KIS network call'); },
+    0,
+  );
+  const { url, close } = await startTestServer(store, kis);
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  try {
+    const snap1 = stateSnapshotSchema.parse(await (await fetch(`${url}/api/state`)).json());
+    assert.equal(snap1.orders.length, 2);
+    assert.equal(snap1.orders[0].orderType ?? 'LIMIT', 'LIMIT');
+    assert.equal(snap1.orders[1].tax ?? 0, 0);
+    assert.equal(snap1.cash, originalCash);
+
+    // 구형 미체결 주문 정정 (createdAt 기반 낙관적 토큰 호환)
+    const revRes = await fetch(`${url}/api/orders/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'legacy-pending-buy', qty: 2, price: 85_000, expectedRevisedAt: '2026-11-10T01:00:00.000Z' }),
+    });
+    assert.equal(revRes.status, 200);
+    const revBody = await revRes.json();
+    assert.equal(revBody.order.qty, 2);
+    assert.equal(revBody.order.price, 85_000);
+    assert.ok(revBody.order.revisedAt);
+
+    // 다음 봉 체결 후에도 과거 체결 주문은 무변이, schema_version === 1, KisClient 호출 0회
+    const tickRes = await fetch(`${url}/api/tick`, { method: 'POST', headers, body: '{}' });
+    assert.equal(tickRes.status, 200);
+    const snap2 = stateSnapshotSchema.parse(await (await fetch(`${url}/api/state`)).json());
+    assert.equal(snap2.orders.find(o => o.id === 'legacy-pending-buy')?.status, 'filled');
+    const untouchedSell = snap2.orders.find(o => o.id === 'legacy-filled-sell')!;
+    assert.equal(untouchedSell.fee, 22);
+    assert.equal(untouchedSell.tax, undefined);
+    assert.equal(kisCalls, 0);
+  } finally {
+    await close();
+    store.close();
+  }
+
+  const checkDb = new DatabaseSync(dbPath);
+  const afterVersion = checkDb.prepare('SELECT schema_version FROM workspace WHERE id=1').get() as { schema_version: number };
+  assert.equal(afterVersion.schema_version, 1);
+  checkDb.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('DEMO order revise never touches KisClient and KIS VTS cancel/revise/cancel-probe stay Hard-Gate 409 blocked', async () => {
+  const store = new Store(':memory:');
+  let kisCalls = 0;
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+    async () => { kisCalls++; throw new Error('must never call KIS'); },
+    0,
+  );
+  const { url, close } = await startTestServer(store, kis);
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  try {
+    const createRes = await fetch(`${url}/api/orders`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 70_000, requestId: randomUUID() }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = (await createRes.json()).order;
+
+    const reviseRes = await fetch(`${url}/api/orders/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: created.id, qty: 2, price: 71_000, requestId: randomUUID() }),
+    });
+    assert.equal(reviseRes.status, 200);
+    assert.equal(kisCalls, 0);
+
+    for (const kisBlockedPath of ['/api/kis/cancel', '/api/kis/revise']) {
+      const blocked = await fetch(`${url}${kisBlockedPath}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ id: randomUUID() }),
+      });
+      assert.equal(blocked.status, 409);
+      const body = await blocked.json();
+      assert.equal(body.code, 'vts-change-blocked');
+    }
+    const probeBlocked = await fetch(`${url}/api/kis/cancel-probe`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: randomUUID() }),
+    });
+    assert.equal(probeBlocked.status, 409);
+    assert.equal(kisCalls, 0);
+  } finally {
+    await close();
+    store.close();
+  }
+});
+

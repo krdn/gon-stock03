@@ -5,6 +5,8 @@ export const masterCodeSchema = z.string().regex(/^[0-9A-Z]{6}$/);
 export const MARKET_PAGE_SIZE = 8;
 export const MARKET_REFRESH_MS = 15_000;
 export const MARKET_STALE_MS = 30_000;
+export const ORDERBOOK_REFRESH_MS = 3_000;
+export const INTRADAY_REFRESH_MS = 15_000;
 
 const isoDate = (value: string) => `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6)}`;
 export const marketDate = z.string().regex(/^\d{8}$/).refine(value => {

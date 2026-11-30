@@ -64,3 +64,180 @@ test('state API shares a validated status contract without broker I/O, secrets o
     for (const value of [body, JSON.stringify(stale), JSON.stringify(logs)]) for (const secret of ['fixture-key', 'fixture-secret', 'fixture-token', '00000000']) assert.ok(!value.includes(secret));
   } finally { console.log = oldLog; console.error = oldError; await close(); store.close(); }
 });
+
+test('KIS orderbook and intraday HTTP endpoints isolate failures from /api/kis/market, fail-closed on rate-limit/queue cap and redact secrets', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { kisOrderbookSchema, kisIntradaySchema } = await import('../shared/contracts.ts');
+  const { koreaDate } = await import('../server/kis.ts');
+  const store = new Store(':memory:');
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  let mode: 'ok' | 'offhours' | 'ratelimit-429' | 'ratelimit-egw' | 'raw-crash' = 'ok';
+  let holdQueue: Promise<void> | null = null;
+  let barHits = 0;
+  const today = koreaDate();
+
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+    async url => {
+      const u = String(url);
+      if (u.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+      if (holdQueue) await holdQueue;
+      if (u.includes('inquire-price')) {
+        return Response.json({
+          rt_cd: '0',
+          output: { stck_prpr: '72800', prdy_ctrt: '1.5', stck_mxpr: '94600', stck_llam: '51000', aspr_unit: '100', temp_stop_yn: 'N' },
+        });
+      }
+      if (u.includes('inquire-daily-itemchartprice')) {
+        barHits++;
+        return Response.json({
+          rt_cd: '0',
+          output2: [
+            { stck_bsop_date: '20261127', stck_clpr: '71800' },
+            { stck_bsop_date: today, stck_clpr: '72800' },
+          ],
+        });
+      }
+      if (mode === 'ratelimit-429') {
+        return new Response('fixture-secret fixture-token raw-header', { status: 429 });
+      }
+      if (mode === 'ratelimit-egw') {
+        return Response.json({ rt_cd: '1', msg_cd: 'EGW00201', msg1: 'fixture-secret 12345678' });
+      }
+      if (mode === 'raw-crash') {
+        throw new Error('fixture-secret fixture-token 12345678');
+      }
+      if (u.includes('inquire-asking-price-exp-ccn')) {
+        if (mode === 'offhours') {
+          return Response.json({ rt_cd: '0', output1: { askp1: '0', bidp1: '0', total_askp_rsqn: '0', total_bidp_rsqn: '0', aspr_acpt_hour: '000000' } });
+        }
+        return Response.json({
+          rt_cd: '0',
+          output1: { askp1: '72900', askp_rsqn1: '300', bidp1: '72800', bidp_rsqn1: '450', total_askp_rsqn: '300', total_bidp_rsqn: '450', aspr_acpt_hour: '100500' },
+          output2: { antc_cnpr: '72800' },
+        });
+      }
+      if (u.includes('inquire-time-itemchartprice')) {
+        if (mode === 'offhours') {
+          return Response.json({ rt_cd: '0', output2: [] });
+        }
+        return Response.json({
+          rt_cd: '0',
+          output2: [{ stck_bsop_date: today, stck_cntg_hour: '090000', stck_oprc: '72500', stck_hgpr: '72900', stck_lwpr: '72400', stck_prpr: '72800', cntg_vol: '1000' }],
+        });
+      }
+      return Response.json({ rt_cd: '0' });
+    },
+    0,
+  );
+
+  const { url: baseUrl, close } = await startTestServer(store, kis);
+  const post = (path: string, payload: unknown) => fetch(`${baseUrl}${path}`, { method: 'POST', headers, body: JSON.stringify(payload) });
+  try {
+    // 1) 코드 화이트리스트 검증 (400)
+    assert.equal((await post('/api/kis/orderbook', { code: 'BAD' })).status, 400);
+    assert.equal((await post('/api/kis/intraday', { code: '005930', extra: 1 })).status, 400);
+
+    // 2) 정상 200 응답 및 스키마 확인
+    const obOk = await post('/api/kis/orderbook', { code: '005930' });
+    assert.equal(obOk.status, 200);
+    const obJson = await obOk.json();
+    assert.equal(kisOrderbookSchema.safeParse(obJson).success, true);
+    assert.equal(obJson.asks.length, 1);
+    assert.equal(obJson.expectedPrice, 72800);
+
+    const intraOk = await post('/api/kis/intraday', { code: '005930' });
+    assert.equal(intraOk.status, 200);
+    const intraJson = await intraOk.json();
+    assert.equal(kisIntradaySchema.safeParse(intraJson).success, true);
+
+    // 3) 장외 빈 배열 200 반환 (다른 종목 코드로 캐시 미적중 조회)
+    mode = 'offhours';
+    const obOff = await (await post('/api/kis/orderbook', { code: '000660' })).json();
+    assert.deepEqual(obOff.asks, []);
+    assert.deepEqual(obOff.bids, []);
+    const intraOff = await (await post('/api/kis/intraday', { code: '000660' })).json();
+    assert.deepEqual(intraOff.bars, []);
+    assert.equal(intraOff.sessionDate, today);
+
+    // 4) Rate-limit (429 / EGW00201) 시 429 반환 및 비밀정보 0 노출 + /api/kis/market 격리 확인
+    mode = 'ratelimit-429';
+    const rl429 = await post('/api/kis/orderbook', { code: '035420' });
+    assert.equal(rl429.status, 429);
+    const rl429Text = await rl429.text();
+    mode = 'ratelimit-egw';
+    const rlEgw = await post('/api/kis/intraday', { code: '035420' });
+    assert.equal(rlEgw.status, 429);
+    const rlEgwText = await rlEgw.text();
+
+    mode = 'raw-crash';
+    const crashRes = await post('/api/kis/orderbook', { code: '005380' });
+    assert.equal(crashRes.status, 503);
+    const crashText = await crashRes.text();
+
+    for (const text of [rl429Text, rlEgwText, crashText]) {
+      for (const secret of ['fixture-key', 'fixture-secret', 'fixture-token', '12345678', 'raw-header']) {
+        assert.ok(!text.includes(secret), `leaked ${secret} in ${text}`);
+      }
+    }
+
+    // 호가·분봉 연속 장애 직후에도 /api/kis/market은 동일 스키마 { quote, bars, message }로 정상 동작하며 bars를 15초 캐시한다.
+    mode = 'ok';
+    const mkt1 = await post('/api/kis/market', { code: '069500' });
+    assert.equal(mkt1.status, 200);
+    const mktJson = await mkt1.json();
+    assert.deepEqual(Object.keys(mktJson).sort(), ['bars', 'message', 'quote']);
+    const mkt2 = await post('/api/kis/market', { code: '069500' });
+    assert.equal(mkt2.status, 200);
+    assert.equal(barHits, 1, 'bars cached across /api/kis/market calls');
+
+    // 5) 큐 포화(pending >= 30) 시 503 fail-closed (고정 타이머 대기 없이 초과분 503 확정 직후 큐 해제)
+    let releaseQueue!: () => void;
+    holdQueue = new Promise<void>(resolve => { releaseQueue = resolve; });
+    let rejectedCount = 0;
+    const batch = Array.from({ length: 32 }, (_, idx) =>
+      post('/api/kis/orderbook', { code: String(100000 + idx) }).then(res => {
+        if (res.status === 503 && ++rejectedCount >= 2) releaseQueue();
+        return res;
+      }),
+    );
+    const batchRes = await Promise.all(batch);
+    assert.equal(batchRes.filter(r => r.status === 503).length, 2, 'excess queued requests fail closed with 503');
+    assert.equal(batchRes.filter(r => r.status === 200).length, 30);
+    holdQueue = null;
+
+    // 6) HTTP /api/orders(MARKET) 및 /api/orders/revise(404/409/400 차단 이벤트 + 롤백) 검증
+    const missingRev = await post('/api/orders/revise', { id: 'no-such-order', qty: 1, price: 70_000 });
+    assert.equal(missingRev.status, 404);
+    assert.equal((await missingRev.json()).code, 'demo-order-not-found');
+
+    const limRes = await post('/api/orders', { code: '005930', side: 'buy', qty: 1, price: 70_000, requestId: randomUUID() });
+    assert.equal(limRes.status, 200);
+    const limOrder = (await limRes.json()).order;
+
+    // 무변이 정정 시 400 + '주문 정정 차단' 경고 이벤트 저장 및 기존 주문 보존
+    const noopRev = await post('/api/orders/revise', { id: limOrder.id, qty: 1, price: 70_000 });
+    assert.equal(noopRev.status, 400);
+    assert.equal((await noopRev.json()).code, 'demo-order-invalid');
+    const afterNoop = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.ok(afterNoop.events.some((e: { title: string; level: string }) => e.title === '주문 정정 차단' && e.level === 'warning'));
+    assert.equal(afterNoop.orders.find((o: { id: string }) => o.id === limOrder.id).revisedAt, undefined);
+
+    // 시장가 주문 HTTP 즉시 체결 및 시장가 정정 시 409 차단
+    const mktOrderRes = await post('/api/orders', { code: '005930', side: 'sell', qty: 2, orderType: 'MARKET', requestId: randomUUID() });
+    assert.equal(mktOrderRes.status, 200);
+    const mktOrderBody = await mktOrderRes.json();
+    assert.equal(mktOrderBody.order.status, 'filled');
+    assert.equal(mktOrderBody.order.orderType, 'MARKET');
+    assert.equal(mktOrderBody.order.tax, 291);
+
+    const mktRev = await post('/api/orders/revise', { id: mktOrderBody.order.id, qty: 1, price: 72_800 });
+    assert.equal(mktRev.status, 409);
+    assert.equal((await mktRev.json()).code, 'demo-order-not-pending');
+  } finally {
+    holdQueue = null;
+    await close();
+    store.close();
+  }
+});
+
