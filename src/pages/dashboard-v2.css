@@ -1313,23 +1313,15 @@
     padding: 3px 8px;
     gap: 2px 8px;
   }
-  /* R1: 잔고·주문 KST 최종 전체 성공 시각을 1행 컴팩트 인라인으로 압축(문서 가로 오버플로 0px 유지) */
+  /* M1·P4: 잔고·주문 KST 최종 전체 성공 시각을 2행 스택으로 수평 잘림 0px 보장 */
   .dash-hero-stamps {
     display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 10px;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    overflow-x: visible;
     font-size: 11px;
-    line-height: 1.15;
-  }
-  .dash-hero-stamps::-webkit-scrollbar {
-    display: none;
-  }
-  .dash-hero-stamps > span {
-    flex: 0 0 auto;
-    white-space: nowrap;
+    line-height: 1.25;
   }
   .dash-holdings {
     gap: 1px;

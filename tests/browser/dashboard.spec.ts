@@ -580,6 +580,36 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       expect(firstHoldingBox).not.toBeNull();
       expect(firstHoldingBox!.y + firstHoldingBox!.height).toBeLessThanOrEqual(785);
 
+      // M1·P4: 390×844에서 잔고·주문 최종 전체 성공 KST 시각 2개 모두 수평 클리핑 0px·ratio:1 가시성 보장
+      await expect(kis.locator('.dash-hero-stamps > span', { hasText: '잔고 최종 전체 성공' })).toBeInViewport({ ratio: 1 });
+      await expect(kis.locator('.dash-hero-stamps > span', { hasText: '주문 최종 전체 성공' })).toBeInViewport({ ratio: 1 });
+      const stampLayout = await page.evaluate(() => {
+        const container = document.querySelector('section[aria-label="KIS 계좌 요약"] .dash-hero-stamps');
+        if (!container) return null;
+        const containerRect = container.getBoundingClientRect();
+        const spans = [...container.querySelectorAll(':scope > span')].map(span => {
+          const rect = span.getBoundingClientRect();
+          return {
+            text: (span.textContent ?? '').trim(),
+            right: rect.right,
+            width: rect.width,
+          };
+        });
+        return {
+          scrollWidth: container.scrollWidth,
+          clientWidth: container.clientWidth,
+          containerRight: containerRect.right,
+          spans,
+        };
+      });
+      expect(stampLayout).not.toBeNull();
+      expect(stampLayout!.spans.length).toBe(2);
+      expect(stampLayout!.scrollWidth).toBeLessThanOrEqual(stampLayout!.clientWidth);
+      for (const span of stampLayout!.spans) {
+        expect(span.right).toBeLessThanOrEqual(stampLayout!.containerRight + 0.5);
+        expect(span.right).toBeLessThanOrEqual(390);
+      }
+
       // R4·N3: 390×844 가시 요소 querySelectorAll 전수 최소 폰트 >= 11px · 안전 링크 전수 터치 높이 >= 24px 검증
       const mobileMetrics = await page.evaluate(() => {
         const isVisuallyHidden = (el: Element) => {
