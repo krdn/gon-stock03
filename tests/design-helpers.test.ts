@@ -137,7 +137,15 @@ test('16화면 통합 카탈로그·도움말 탭·보안 불변식·주문 비�
   assert.deepEqual(getDesignScreenCatalogEntry('market')?.v2Prs, [289, 298]);
   assert.deepEqual(getDesignScreenCatalogEntry('watchlist')?.v2Prs, [296, 298]);
   assert.deepEqual(getDesignScreenCatalogEntry('trading-settings')?.v2Prs, [277, 282]);
-  assert.deepEqual(getDesignScreenCatalogEntry('design')?.v2Prs, [299]);
+  assert.deepEqual(getDesignScreenCatalogEntry('design')?.v2Prs, [300]);
+
+  // portfolio·settings는 POST /api/kis/check 호출 시 로컬 상태·이벤트 저장이 발생하므로 explicit-write로 분류
+  for (const id of ['portfolio', 'settings'] as const) {
+    const entry = getDesignScreenCatalogEntry(id);
+    assert.equal(entry?.safetyBoundary, 'explicit-write');
+    assert.match(entry?.safetyNote ?? '', /POST \/api\/kis\/check/);
+    assert.match(entry?.safetyNote ?? '', /로컬 연결 상태·이벤트 저장/);
+  }
   assert.equal(DESIGN_HELP_TABS.length, 4);
   assert.equal(SECURITY_INVARIANTS.length, 5);
   assert.equal(ORDER_STEP_COMPARISONS.length, 5);
@@ -197,9 +205,13 @@ test('filterDesignScreens 및 filterApiContractRows는 검색어·그룹·단계
   assert.equal(all.length, 16);
 
   const readOnly = filterDesignScreens({ query: '', group: 'all', stage: 'all', boundary: 'read-only' });
-  assert.ok(readOnly.length >= 3);
+  assert.deepEqual(readOnly.map(item => item.id), ['data', 'design']);
   assert.equal(readOnly.every(item => item.safetyBoundary === 'read-only'), true);
-  assert.equal(readOnly.some(item => item.id === 'design'), true);
+
+  const explicitWrite = filterDesignScreens({ query: '', group: 'all', stage: 'all', boundary: 'explicit-write' });
+  assert.equal(explicitWrite.length, 14);
+  assert.equal(explicitWrite.some(item => item.id === 'portfolio'), true);
+  assert.equal(explicitWrite.some(item => item.id === 'settings'), true);
 
   const tradingSettings = filterDesignScreens({ query: '/settings/trading', group: '운영', stage: '04 주문·위험', boundary: 'explicit-write' });
   assert.equal(tradingSettings.length, 1);
@@ -260,6 +272,10 @@ test('HUD·화면 상세·계층 상태·주문 한도 요약은 오프라인(!a
   assert.equal(partialHud[1].tone, 'danger');
   assert.match(partialHud[1].value, /긴급정지 켜짐/);
   assert.match(partialHud[1].sub, /이전 전체 성공값 · 최신 아님/);
+  assert.match(partialHud[2].sub, /읽기 전용 2화면 · 명시적 쓰기 14화면/);
+  assert.match(partialHud[3].sub, /#25 종결\(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외\)/);
+  assert.match(partialHud[3].sub, /#197\(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용\) 장중 운용 수용 대기/);
+  assert.doesNotMatch(partialHud[3].sub, /#25·#197 대기/);
 
   const portfolioCtx = buildScreenRuntimeContext('portfolio', partialInput);
   assert.match(portfolioCtx.kisNote ?? '', /이전 전체 성공값 · 최신 아님/);
@@ -365,6 +381,8 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·토큰·계좌번호·�
   });
 
   assert.equal(payload.schema, 'gon-stock03.design-diagnostic.v1');
+  assert.equal(payload.coverage.readOnlyScreens, 2);
+  assert.equal(payload.coverage.explicitWriteScreens, 14);
   assert.equal(payload.securityBoundary.whitelistOnly, true);
   assert.deepEqual(payload.securityBoundary.excludedCategories, [...DESIGN_DIAGNOSTIC_EXCLUDED_CATEGORIES]);
   assert.equal(payload.runtime.kis.isCurrent, false);
@@ -375,6 +393,10 @@ test('로컬 진단 백업(JSON·Markdown)은 비밀값·토큰·계좌번호·�
   const jsonText = JSON.stringify(payload);
   const mdText = buildDesignDiagnosticMarkdown(payload);
   assert.match(mdText, /이전 전체 성공값 · 최신 아님/);
+  assert.match(mdText, /읽기 전용 2화면 · 명시적 쓰기 14화면/);
+  assert.match(mdText, /#25 종결\(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외\)/);
+  assert.match(mdText, /#197\(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용\) 장중 운용 수용 대기/);
+  assert.doesNotMatch(mdText, /#25·#197/);
 
   for (const canary of canaries) {
     assert.equal(jsonText.includes(canary), false, `JSON leaked canary: ${canary}`);

@@ -144,7 +144,9 @@ test('design v2 4-tab WAI-ARIA help panel supports keyboard navigation, Escape f
 
   await page.keyboard.press('ArrowLeft');
   await expect(tabs.nth(2)).toBeFocused();
-  await expect(helpRegion).toContainText('실제 KIS 장중 운용 수용');
+  await expect(helpRegion).toContainText('#25 종결 예외 · #197 장중 운용 수용 경계 분리');
+  await expect(helpRegion).toContainText('2026-11-20 종결');
+  await expect(helpRegion).toContainText('장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용');
 
   await page.keyboard.press('Home');
   await expect(tabs.nth(0)).toBeFocused();
@@ -192,20 +194,34 @@ test('design v2 HUD, Quick Nav, 16-screen explorer, extended tabs and zero-secre
     await expect(page.locator(href!)).toHaveCount(1);
   }
 
-  // 4카드 HUD + KIS 부분실패(이전 전체 성공값 · 최신 아님) 표시 확인
+  // 4카드 HUD + KIS 부분실패(이전 전체 성공값 · 최신 아님) + 읽기 전용 2화면·명시적 쓰기 14화면 + #25 종결/#197 대기 정합 확인
   const hud = page.locator('#design-hud');
   await expect(hud).toContainText('16/16 화면 v2');
   await expect(hud).toContainText('이전 전체 성공값 · 최신 아님');
   await expect(hud).toContainText('10건 조사');
+  await expect(hud).toContainText('읽기 전용 2화면 · 명시적 쓰기 14화면');
   await expect(hud).toContainText('7단계');
+  await expect(hud).toContainText('#25 종결(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외)');
+  await expect(hud).toContainText('#197(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용) 장중 운용 수용 대기');
 
-  // 16화면 통합 검색·필터 동작 확인
+  // 16화면 통합 검색·필터 동작 및 .design-search-wrap 키보드 포커스 링 확인
   const explorer = page.locator('#design-explorer');
   await expect(explorer).toContainText('16 / 16화면');
+  const screenSearchInput = explorer.getByLabel('16화면 통합 검색');
+  await screenSearchInput.focus();
+  const screenSearchOutline = await explorer.locator('.design-search-wrap').evaluate(el => {
+    const s = getComputedStyle(el);
+    return { style: s.outlineStyle, width: parseFloat(s.outlineWidth) };
+  });
+  expect(screenSearchOutline.style).not.toBe('none');
+  expect(screenSearchOutline.width).toBeGreaterThanOrEqual(2);
+
   await explorer.getByLabel('안전 경계 필터').selectOption('read-only');
+  await expect(explorer).toContainText('2 / 16화면');
+  await expect(explorer).toContainText('데이터 상태');
   await expect(explorer).toContainText('설계실');
   await explorer.getByRole('button', { name: '필터 초기화' }).click();
-  await explorer.getByLabel('16화면 통합 검색').fill('/settings/trading');
+  await screenSearchInput.fill('/settings/trading');
   await expect(explorer).toContainText('1 / 16화면');
   await expect(explorer).toContainText('매매 설정');
 
@@ -225,6 +241,8 @@ test('design v2 HUD, Quick Nav, 16-screen explorer, extended tabs and zero-secre
   expect(parsed.schema).toBe('gon-stock03.design-diagnostic.v1');
   expect(parsed.securityBoundary.whitelistOnly).toBe(true);
   expect(parsed.coverage.totalScreens).toBe(16);
+  expect(parsed.coverage.readOnlyScreens).toBe(2);
+  expect(parsed.coverage.explicitWriteScreens).toBe(14);
   expect(jsonText).not.toContain('CANARY_RAW_ERROR_SECRET_TOKEN');
   expect(jsonText).not.toContain('CANARY_JOURNAL_BODY_TEXT');
   expect(jsonText).not.toContain('/settings/trading');
@@ -236,14 +254,19 @@ test('design v2 HUD, Quick Nav, 16-screen explorer, extended tabs and zero-secre
   expect(mdDownload.suggestedFilename()).toMatch(/^gon-stock03-design-diagnostic-.*\.md$/);
   const mdText = await readFile((await mdDownload.path())!, 'utf-8');
   expect(mdText).toContain('이전 전체 성공값 · 최신 아님');
+  expect(mdText).toContain('읽기 전용 2화면 · 명시적 쓰기 14화면');
+  expect(mdText).toContain('#25 종결(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외)');
+  expect(mdText).toContain('#197(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용) 장중 운용 수용 대기');
   expect(mdText).not.toContain('CANARY_RAW_ERROR_SECRET_TOKEN');
   expect(mdText).not.toContain('CANARY_JOURNAL_BODY_TEXT');
 
-  // screens 탭 v2 업그레이드·안전 경계·실시간 맥락 카드 검증
+  // screens 탭 v2 업그레이드·안전 경계·실시간 맥락 카드 검증 (설계실 #300 PR 링크 포함)
   await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '화면별 상세' }).click();
   await expect(page.getByRole('heading', { name: 'v2 업그레이드 이력 · 운영 안전 경계 · 실시간 맥락' })).toBeVisible();
   await expect(page.locator('.design-v2-card')).toContainText('#284');
   await expect(page.locator('.design-v2-card')).toContainText('DashboardHelpPanel.tsx');
+  await page.getByRole('group', { name: '설계 화면 선택' }).getByRole('button', { name: /설계실/ }).click();
+  await expect(page.locator('.design-v2-card').getByRole('link', { name: '#300' })).toHaveAttribute('href', repository + '/pull/300');
 
   // architecture 탭 실시간 계층 + 5대 보안 불변식
   await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '시스템 구조' }).click();
@@ -261,9 +284,17 @@ test('design v2 HUD, Quick Nav, 16-screen explorer, extended tabs and zero-secre
   await expect(page.getByRole('heading', { name: '최근 완료 마일스톤' })).toBeVisible();
   await expect(page.locator('.design-milestone-card')).toHaveCount(4);
 
-  // sources 탭 API 계약 지도 검색·필터
+  // sources 탭 API 계약 지도 검색·필터 및 .design-search-wrap 포커스 링 검증
   await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '리서치·API' }).click();
-  await page.getByLabel('API 계약 검색').fill('inquire-balance');
+  const apiSearchInput = page.getByLabel('API 계약 검색');
+  await apiSearchInput.focus();
+  const apiSearchOutline = await page.locator('.design-api-filter-bar .design-search-wrap').evaluate(el => {
+    const s = getComputedStyle(el);
+    return { style: s.outlineStyle, width: parseFloat(s.outlineWidth) };
+  });
+  expect(apiSearchOutline.style).not.toBe('none');
+  expect(apiSearchOutline.width).toBeGreaterThanOrEqual(2);
+  await apiSearchInput.fill('inquire-balance');
   await expect(page.locator('table tbody tr')).toHaveCount(3);
   await page.getByLabel('API 그룹 필터').selectOption('매매');
   await expect(page.locator('table tbody tr')).toHaveCount(1);

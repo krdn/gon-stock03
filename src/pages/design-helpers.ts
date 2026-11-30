@@ -209,8 +209,8 @@ export const SCREEN_V2_META: Readonly<Record<string, ScreenUpgradeMeta>> = {
     v2Prs: [265],
     helpComponent: 'src/components/PortfolioHelpPanel.tsx',
     feedbackIssue: 174,
-    safetyBoundary: 'read-only',
-    safetyNote: '자산 구성·손익·비중 조회 및 수동 KIS 잔고 재조회(POST /api/kis/check 조회 전용)만 수행하며 주문·설정 변경 없음.',
+    safetyBoundary: 'explicit-write',
+    safetyNote: '기본 화면 조회는 읽기 전용이며, 수동 KIS 잔고 조회(POST /api/kis/check) 클릭 시에만 KIS 잔고 조회와 로컬 연결 상태·이벤트 저장을 수행합니다(주문·한도 변경 없음).',
     keywords: ['잔고', '보유', '비중', '손익', '예수금', '완전성'],
   },
   strategies: {
@@ -265,12 +265,12 @@ export const SCREEN_V2_META: Readonly<Record<string, ScreenUpgradeMeta>> = {
     v2Prs: [259, 275],
     helpComponent: 'src/components/SettingsHelpPanel.tsx',
     feedbackIssue: 162,
-    safetyBoundary: 'read-only',
-    safetyNote: '서버 필수 설정·토큰·모의 잔고 단계별 조회(POST /api/kis/check 조회 전용). 비밀값은 Infisical → 서버 프로세스에만 주입.',
+    safetyBoundary: 'explicit-write',
+    safetyNote: '기본 화면 조회는 읽기 전용이며, 수동 KIS 잔고 조회(POST /api/kis/check) 클릭 시에만 KIS 잔고 조회와 로컬 연결 상태·이벤트 저장을 수행합니다(주문·한도 변경 없음). 비밀값은 Infisical → 서버 프로세스에만 주입됩니다.',
     keywords: ['Infisical', '토큰', '인증', '연결', '잔고', '모의'],
   },
   design: {
-    v2Prs: [299],
+    v2Prs: [300],
     helpComponent: 'src/components/DesignHelpPanel.tsx',
     feedbackIssue: 185,
     safetyBoundary: 'read-only',
@@ -313,7 +313,7 @@ const TRADING_SETTINGS_ENTRY: DesignScreenCatalogEntry = {
 export const DESIGN_SCREEN_CATALOG: readonly DesignScreenCatalogEntry[] = [
   ...screens.map((s: ScreenSpec): DesignScreenCatalogEntry => {
     const meta = SCREEN_V2_META[s.id] ?? {
-      v2Prs: [299],
+      v2Prs: [300],
       helpComponent: 'src/components/DesignHelpPanel.tsx',
       feedbackIssue: 185,
       safetyBoundary: 'read-only' as const,
@@ -587,7 +587,7 @@ export function buildDesignHudCards(input: DesignRuntimeInput): DesignHudCard[] 
     sourceLabel: '00–06 · 7단계 로드맵',
     tone: 'neutral',
     value: `${DESIGN_STAGES.length}단계 · 격리 검증 완료`,
-    sub: '단위·격리 E2E·브라우저 실측 완료 / 실제 KIS 장중 운용 수용은 #25·#197 대기',
+    sub: '단위·격리 E2E·브라우저 실측 완료 / #25 종결(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외) · #197(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용) 장중 운용 수용 대기',
   };
 
   return [coverageCard, runtimeCard, contractsCard, verificationCard];
@@ -992,7 +992,7 @@ export const ORDER_STEP_COMPARISONS: readonly OrderStepComparison[] = [
     title: '체결·취소',
     demoBehavior: '다음 합성 봉 재생 시 지정가 도달 여부를 평가해 체결하며, 미체결 주문은 /orders에서 즉시 취소해 예약을 반환합니다.',
     kisBehavior: 'REST 일별 주문 체결(inquire-daily-ccld)과 잔고 연속조회로 대조합니다. 웹 정정·취소 경로는 409 차단 상태를 유지합니다.',
-    guardRule: '같은 원주문의 부분체결 직후 잔량 취소는 장중 미관측(#25). 실시간 통보 수신 후에도 REST 원장 재확인이 필요합니다.',
+    guardRule: '같은 원주문의 부분체결 직후 잔량 취소는 장중 미관측 1건 예외(#25 종결 · 2026-11-20 기록). 실시간 통보 수신 후에도 REST 원장 재확인이 필요합니다.',
   },
   {
     stepIndex: 4,
@@ -1063,10 +1063,10 @@ export const RECENT_MILESTONES: readonly RoadmapMilestone[] = [
   {
     id: 'ui-v2-sweep',
     title: '전 화면 AGI UI/UX v2 업그레이드',
-    rangeLabel: '#259–#299',
+    rangeLabel: '#259–#300',
     status: '16/16 완성',
     summary: '기본 15화면과 /settings/trading 매매 설정에 4탭 WAI-ARIA 도움말, 관제 HUD, 진단 허브, 0바이트 보안 백업을 일관 적용했습니다.',
-    referenceUrl: `${REPOSITORY_URL}/issues/299`,
+    referenceUrl: `${REPOSITORY_URL}/pull/300`,
   },
   {
     id: 'infisical-ci',
@@ -1305,7 +1305,7 @@ export function buildDesignDiagnosticMarkdown(payload: DesignDiagnosticPayload):
     countsLine,
     `- 현재 설계실 뷰: 탭 ${payload.activeView.tab} · 화면 필터 결과 ${payload.activeView.filteredScreenCount}/${payload.coverage.totalScreens} · API 지도 결과 ${payload.activeView.filteredApiCount}건`,
     '- 읽기 전용 경계: 설계실 진입·6탭 전환·도움말·검색·필터·로컬 백업 전 과정 비-GET 요청 0건, KIS 업무 API 자동 호출 0건',
-    '- 검증 경계: 오프라인 단위·격리 E2E·브라우저 실측 완료 범위와 실제 KIS 장중 운용 수용(#25·#197)을 분리합니다.',
+    '- 검증 경계: 오프라인 단위·격리 E2E·브라우저 실측 완료 범위와 #25 종결(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외) · #197(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용) 장중 운용 수용 대기를 분리합니다.',
     '- 보안 경계: 화이트리스트 필드만 직렬화 (비밀값·토큰·계좌번호·주문번호(brokerId·requestId)·자유 오류 원문 0바이트 제외)',
   ].join('\n');
 }

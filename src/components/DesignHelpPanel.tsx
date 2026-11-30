@@ -206,11 +206,12 @@ export function DesignHelpPanel({
             </p>
           </article>
           <article className="design-help-card">
-            <h4>실제 KIS 장중 운용 수용 (#25 · #197) 분리</h4>
+            <h4>#25 종결 예외 · #197 장중 운용 수용 경계 분리</h4>
             <p>
-              오프라인 fixture 및 격리 브라우저 통과는 실제 증권사 장중 체결·부분체결 잔량 취소·장중 장애 복구 수용을
-              대신하지 않습니다. 실제 장중 관측과 사용자 수용은 GitHub <strong>#25</strong> 및 <strong>#197</strong>에
-              별도 기록합니다.
+              오프라인 fixture 및 격리 브라우저 통과는 실제 증권사 장중 운용 수용을 대신하지 않습니다.{' '}
+              <strong>#25</strong>는 2026-11-20 종결되었고 부분체결 직후 잔량 취소 미관측 1건만 예외 기록으로 남아
+              있으며, <strong>#197</strong>(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용)이 실제 장중 운용 수용
+              대기 중입니다.
             </p>
           </article>
           <article className="design-help-card">

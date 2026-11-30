@@ -559,7 +559,7 @@ export function Design() {
                       <a
                         key={pr}
                         className="text-link"
-                        href={`${repository}/${pr === 299 ? 'issues' : 'pull'}/${pr}`}
+                        href={`${repository}/pull/${pr}`}
                         target="_blank"
                         rel="noreferrer"
                       >
@@ -710,7 +710,9 @@ export function Design() {
         action={<Badge tone="teal">오프라인·격리 검증 완료</Badge>}
       >
         <p className="muted prose">
-          초기 00–06 단계 계획 이후 완료된 주요 업그레이드 마일스톤입니다. 실제 KIS 장중 운용·체결 수용은 별도 이슈(#25·#197)로 분리 관리합니다.
+          초기 00–06 단계 계획 이후 완료된 주요 업그레이드 마일스톤입니다. #25는 2026-11-20 종결(부분체결 직후 잔량 취소
+          미관측 1건 예외)되었으며, #197(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용)이 실제 장중 운용 수용 대기
+          중입니다.
         </p>
         <div className="design-milestones-grid">
           {RECENT_MILESTONES.map(ms => (

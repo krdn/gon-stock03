@@ -247,6 +247,11 @@
   background: #fff;
   color: var(--muted);
 }
+.design-search-wrap:focus-within {
+  border-color: var(--teal);
+  outline: 2px solid var(--teal);
+  outline-offset: 1px;
+}
 .design-search-wrap input {
   flex: 1;
   min-width: 0;
