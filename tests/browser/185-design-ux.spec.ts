@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 import { snapshot } from '../snapshot';
 
 const expectedIssues = [
@@ -107,4 +108,218 @@ test('mobile design separates the local guide from its GitHub file in keyboard o
   await expect(file).toBeFocused();
   await expect(file).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test('design v2 4-tab WAI-ARIA help panel supports keyboard navigation, Escape focus return and zero mutations', async ({ page }) => {
+  await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
+  const mutations: string[] = [];
+  page.on('request', req => { if (req.method() !== 'GET') mutations.push(req.method()); });
+  await page.goto('/design');
+
+  const toggle = page.getByRole('button', { name: '사용방법 도움말', exact: true });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('region', { name: '설계실 사용방법 도움말' })).toHaveCount(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const helpRegion = page.getByRole('region', { name: '설계실 사용방법 도움말' });
+  await expect(helpRegion).toBeVisible();
+
+  const tablist = helpRegion.getByRole('tablist', { name: '설계실 도움말 분류' });
+  const tabs = tablist.getByRole('tab');
+  await expect(tabs).toHaveCount(4);
+  await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+  await expect(tabs.nth(0)).toHaveAttribute('tabindex', '0');
+  await expect(tabs.nth(1)).toHaveAttribute('tabindex', '-1');
+
+  await tabs.nth(0).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(tabs.nth(1)).toBeFocused();
+  await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await expect(helpRegion).toContainText('Infisical 서버 전용 비밀 주입 경계');
+
+  await page.keyboard.press('End');
+  await expect(tabs.nth(3)).toBeFocused();
+  await expect(helpRegion).toContainText('비-GET 요청 0건');
+
+  await page.keyboard.press('ArrowLeft');
+  await expect(tabs.nth(2)).toBeFocused();
+  await expect(helpRegion).toContainText('#25 종결 예외 · #197 장중 운용 수용 경계 분리');
+  await expect(helpRegion).toContainText('2026-11-20 종결');
+  await expect(helpRegion).toContainText('장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용');
+
+  await page.keyboard.press('Home');
+  await expect(tabs.nth(0)).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('region', { name: '설계실 사용방법 도움말' })).toHaveCount(0);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused();
+  expect(mutations).toEqual([]);
+});
+
+test('design v2 HUD, Quick Nav, 16-screen explorer, extended tabs and zero-secret local backup', async ({ page }) => {
+  const state = snapshot();
+  state.connection.balance = {
+    cash: 10_000_000,
+    totalEquity: 12_000_000,
+    positions: [{ code: '005930', name: '삼성전자', qty: 10, average: 70_000, price: 75_000 }],
+  };
+  state.connection.status = {
+    ...state.connection.status,
+    phase: 'partial',
+    complete: false,
+    pages: 1,
+    lastSuccessAt: state.updatedAt,
+    error: 'CANARY_RAW_ERROR_SECRET_TOKEN',
+  };
+  state.journal.push({
+    id: 'j-e2e',
+    date: '2026-11-30',
+    code: '005930',
+    text: 'CANARY_JOURNAL_BODY_TEXT',
+  });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  const mutations: string[] = [];
+  page.on('request', req => { if (req.method() !== 'GET') mutations.push(req.method()); });
+
+  await page.goto('/design');
+
+  // Quick Nav 데드 #id 0건 검증
+  const quickNavLinks = page.getByRole('navigation', { name: '설계실 빠른 이동' }).getByRole('link');
+  await expect(quickNavLinks).toHaveCount(4);
+  for (const link of await quickNavLinks.all()) {
+    const href = await link.getAttribute('href');
+    expect(href).toMatch(/^#design-/);
+    await expect(page.locator(href!)).toHaveCount(1);
+  }
+
+  // 4카드 HUD + KIS 부분실패(이전 전체 성공값 · 최신 아님) + 읽기 전용 2화면·명시적 쓰기 14화면 + #25 종결/#197 대기 정합 확인
+  const hud = page.locator('#design-hud');
+  await expect(hud).toContainText('16/16 화면 v2');
+  await expect(hud).toContainText('이전 전체 성공값 · 최신 아님');
+  await expect(hud).toContainText('10건 조사');
+  await expect(hud).toContainText('읽기 전용 2화면 · 명시적 쓰기 14화면');
+  await expect(hud).toContainText('7단계');
+  await expect(hud).toContainText('#25 종결(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외)');
+  await expect(hud).toContainText('#197(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용) 장중 운용 수용 대기');
+
+  // 16화면 통합 검색·필터 동작 및 .design-search-wrap 키보드 포커스 링 확인
+  const explorer = page.locator('#design-explorer');
+  await expect(explorer).toContainText('16 / 16화면');
+  const screenSearchInput = explorer.getByLabel('16화면 통합 검색');
+  await screenSearchInput.focus();
+  const screenSearchOutline = await explorer.locator('.design-search-wrap').evaluate(el => {
+    const s = getComputedStyle(el);
+    return { style: s.outlineStyle, width: parseFloat(s.outlineWidth) };
+  });
+  expect(screenSearchOutline.style).not.toBe('none');
+  expect(screenSearchOutline.width).toBeGreaterThanOrEqual(2);
+
+  await explorer.getByLabel('안전 경계 필터').selectOption('read-only');
+  await expect(explorer).toContainText('2 / 16화면');
+  await expect(explorer).toContainText('데이터 상태');
+  await expect(explorer).toContainText('설계실');
+  await explorer.getByRole('button', { name: '필터 초기화' }).click();
+  await screenSearchInput.fill('/settings/trading');
+  await expect(explorer).toContainText('1 / 16화면');
+  await expect(explorer).toContainText('매매 설정');
+
+  // 로컬 백업 JSON/Markdown 다운로드 및 카나리 0바이트 검증
+  const backup = page.locator('#design-backup');
+  await backup.locator('summary').click();
+  await expect(backup).toContainText('이전 전체 성공값 · 최신 아님');
+
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    backup.getByRole('button', { name: '진단 JSON 저장' }).click(),
+  ]);
+  expect(jsonDownload.suggestedFilename()).toMatch(/^gon-stock03-design-diagnostic-.*\.json$/);
+  const jsonPath = await jsonDownload.path();
+  const jsonText = await readFile(jsonPath!, 'utf-8');
+  const parsed = JSON.parse(jsonText);
+  expect(parsed.schema).toBe('gon-stock03.design-diagnostic.v1');
+  expect(parsed.securityBoundary.whitelistOnly).toBe(true);
+  expect(parsed.coverage.totalScreens).toBe(16);
+  expect(parsed.coverage.readOnlyScreens).toBe(2);
+  expect(parsed.coverage.explicitWriteScreens).toBe(14);
+  expect(jsonText).not.toContain('CANARY_RAW_ERROR_SECRET_TOKEN');
+  expect(jsonText).not.toContain('CANARY_JOURNAL_BODY_TEXT');
+  expect(jsonText).not.toContain('/settings/trading');
+
+  const [mdDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    backup.getByRole('button', { name: '진단 Markdown 저장' }).click(),
+  ]);
+  expect(mdDownload.suggestedFilename()).toMatch(/^gon-stock03-design-diagnostic-.*\.md$/);
+  const mdText = await readFile((await mdDownload.path())!, 'utf-8');
+  expect(mdText).toContain('이전 전체 성공값 · 최신 아님');
+  expect(mdText).toContain('읽기 전용 2화면 · 명시적 쓰기 14화면');
+  expect(mdText).toContain('#25 종결(2026-11-20 · 부분체결 직후 잔량 취소 미관측 1건 예외)');
+  expect(mdText).toContain('#197(장전 포트폴리오 운용 계획·승인 기반 KIS 모의 운용) 장중 운용 수용 대기');
+  expect(mdText).not.toContain('CANARY_RAW_ERROR_SECRET_TOKEN');
+  expect(mdText).not.toContain('CANARY_JOURNAL_BODY_TEXT');
+
+  // screens 탭 v2 업그레이드·안전 경계·실시간 맥락 카드 검증 (설계실 #300 PR 링크 포함)
+  await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '화면별 상세' }).click();
+  await expect(page.getByRole('heading', { name: 'v2 업그레이드 이력 · 운영 안전 경계 · 실시간 맥락' })).toBeVisible();
+  await expect(page.locator('.design-v2-card')).toContainText('#284');
+  await expect(page.locator('.design-v2-card')).toContainText('DashboardHelpPanel.tsx');
+  await page.getByRole('group', { name: '설계 화면 선택' }).getByRole('button', { name: /설계실/ }).click();
+  await expect(page.locator('.design-v2-card').getByRole('link', { name: '#300' })).toHaveAttribute('href', repository + '/pull/300');
+
+  // architecture 탭 실시간 계층 + 5대 보안 불변식
+  await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '시스템 구조' }).click();
+  await expect(page.getByRole('heading', { name: '실시간 계층 연결 상태 (읽기 전용)' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '5대 보안·격리 불변식 매트릭스' })).toBeVisible();
+  await expect(page.locator('.design-invariant-card')).toHaveCount(5);
+
+  // flow 탭 DEMO vs KIS 대조 + 현재 로컬 한도
+  await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '주문 흐름' }).click();
+  await expect(page.getByRole('heading', { name: /DEMO 합성 vs KIS 모의 대조/ })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '현재 로컬 긴급정지 · 공통 위험 한도' })).toBeVisible();
+
+  // roadmap 탭 최근 완료 마일스톤
+  await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '개발 단계' }).click();
+  await expect(page.getByRole('heading', { name: '최근 완료 마일스톤' })).toBeVisible();
+  await expect(page.locator('.design-milestone-card')).toHaveCount(4);
+
+  // sources 탭 API 계약 지도 검색·필터 및 .design-search-wrap 포커스 링 검증
+  await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '리서치·API' }).click();
+  const apiSearchInput = page.getByLabel('API 계약 검색');
+  await apiSearchInput.focus();
+  const apiSearchOutline = await page.locator('.design-api-filter-bar .design-search-wrap').evaluate(el => {
+    const s = getComputedStyle(el);
+    return { style: s.outlineStyle, width: parseFloat(s.outlineWidth) };
+  });
+  expect(apiSearchOutline.style).not.toBe('none');
+  expect(apiSearchOutline.width).toBeGreaterThanOrEqual(2);
+  await apiSearchInput.fill('inquire-balance');
+  await expect(page.locator('table tbody tr')).toHaveCount(3);
+  await page.getByLabel('API 그룹 필터').selectOption('매매');
+  await expect(page.locator('table tbody tr')).toHaveCount(1);
+
+  expect(mutations).toEqual([]);
+});
+
+test('design v2 separates offline states honestly and keeps zero horizontal overflow across viewports', async ({ page }) => {
+  await page.route('**/api/state', route => route.fulfill({ status: 503 }));
+  await page.goto('/design');
+  await expect(page.locator('#design-hud')).toContainText('미확인');
+
+  await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '시스템 구조' }).click();
+  await expect(page.locator('.design-layer-grid')).toContainText('미확인');
+
+  await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: '주문 흐름' }).click();
+  await expect(page.locator('.design-risk-grid')).toContainText('미확인');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/design');
+  await page.getByRole('button', { name: '사용방법 도움말', exact: true }).click();
+  await page.locator('#design-backup summary').click();
+  for (const tabName of ['전체 설계', '화면별 상세', '시스템 구조', '주문 흐름', '개발 단계', '리서치·API']) {
+    await page.getByRole('group', { name: '설계 주제' }).getByRole('button', { name: tabName, exact: true }).click();
+    const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+    expect(scrollWidth, `overflow on mobile tab ${tabName}`).toBeLessThanOrEqual(390);
+  }
 });
