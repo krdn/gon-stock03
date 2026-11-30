@@ -1,0 +1,691 @@
+import { isCalendarSnapshotFresh, isKrxTradingDay, krxSessionNotice } from '../../shared/krx-calendar.ts';
+import type { KisQuote, Market } from '../../shared/model.ts';
+
+/** 한국 표준시(UTC+9) 밀리초 오프셋. */
+export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** 4자리 연도(`9999-12-31 23:59:59.999 KST`) 불변식을 보장하는 `serverNow` 상한 epoch ms. */
+export const MAX_VALID_SERVER_NOW_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999) - KST_OFFSET_MS;
+
+/** DEMO 수량 비중(%) 빠른 선택 옵션. */
+export const DEMO_QTY_RATIOS = [10, 25, 50, 100] as const;
+
+/** DEMO 지정가 예상 수수료율(0.015% 올림). */
+export const DEMO_FEE_BPS = 1.5;
+
+/** 실제 국내주식(코스피·코스닥) 매도 시 2026년 기준 참고 추정 거래세율(0.20%, 코스피 거래세 0.05%+농특세 0.15% / 코스닥 0.20%, DEMO 미차감). */
+export const KR_STOCK_REF_TAX_RATE = 0.002;
+
+/** 주문 전 오입력 경고 항목. */
+export interface TradeOrderGuard {
+  id:
+    | 'adverse-price-extreme'
+    | 'adverse-price-warn'
+    | 'passive-price-gap'
+    | 'high-amount'
+    | 'full-liquidation'
+    | 'high-exposure';
+  severity: 'high' | 'medium';
+  title: string;
+  detail: string;
+  requiresAck: boolean;
+}
+
+/** 주문 전 오입력·리스크 가드 평가 결과. */
+export interface DemoOrderGuardResult {
+  priceDiffPct: number | null;
+  warnings: TradeOrderGuard[];
+  requiresExplicitAck: boolean;
+}
+
+/** KRX 장 상태 분류 결과. */
+export interface KrxMarketSession {
+  phase: 'regular' | 'pre' | 'after' | 'holiday' | 'unknown';
+  label: string;
+  detail: string;
+  sessionHours: string | null;
+  isRegular: boolean;
+}
+
+/** KIS 호가 단위 기반 지정가 참고 단계. */
+export interface KisTickLevel {
+  offset: number;
+  label: string;
+  price: number;
+  isCurrent: boolean;
+}
+
+/** KIS 호가 단위 참고 및 주문가능 수량 요약. */
+export interface KisTickPriceGuide {
+  levels: KisTickLevel[];
+  maxBuyableQty: number | null;
+  estimatedOrderLimitQty: number | null;
+}
+
+/**
+ * `useWorkbench().serverNow`에서 유효한 양수 유한 epoch ms만 추출한다.
+ * 기기 시계 폴백 없이 무효·음수·상한 초과 값을 차단한다.
+ */
+export function getValidServerNow(serverNow: unknown): number | null {
+  return (
+    typeof serverNow === 'number'
+    && Number.isFinite(serverNow)
+    && serverNow > 0
+    && serverNow <= MAX_VALID_SERVER_NOW_MS
+  )
+    ? serverNow
+    : null;
+}
+
+/** 손익/차이 금액을 `-0원` 없이 부호·색상과 함께 포맷한다. */
+export function formatSignedWon(value: number, invalidFallback = '—'): { text: string; tone: '' | 'up' | 'down' } {
+  if (!Number.isFinite(value)) return { text: invalidFallback, tone: '' };
+  const rounded = Math.round(value);
+  if (rounded > 0) return { text: `+${rounded.toLocaleString('ko-KR')}원`, tone: 'up' };
+  if (rounded < 0) return { text: `${rounded.toLocaleString('ko-KR')}원`, tone: 'down' };
+  return { text: '0원', tone: '' };
+}
+
+/** 비율(%)을 `-0.00%` 없이 부호·색상과 함께 포맷한다. */
+export function formatSignedPct(value: number): { text: string; tone: '' | 'up' | 'down' } {
+  if (!Number.isFinite(value)) return { text: '—', tone: '' };
+  const rounded = Math.round(value * 100) / 100;
+  if (rounded > 0) return { text: `+${rounded.toFixed(2)}%`, tone: 'up' };
+  if (rounded < 0) return { text: `${rounded.toFixed(2)}%`, tone: 'down' };
+  return { text: '0.00%', tone: '' };
+}
+
+/** DEMO 지정가 예상 수수료(0.015% 올림) 계산. */
+export function calcDemoFee(amount: number): number {
+  if (!Number.isFinite(amount) || amount <= 0) return 0;
+  return Math.ceil((amount * DEMO_FEE_BPS) / 10000);
+}
+
+/** 최대 주문 가능 수량과 비중(%)으로 정수 수량을 계산한다. */
+export function calcRatioQty(maxOrderableQty: number, pct: number): number {
+  if (!Number.isSafeInteger(maxOrderableQty) || maxOrderableQty < 1) return 0;
+  if (!Number.isFinite(pct) || pct <= 0) return 0;
+  if (pct >= 100) return maxOrderableQty;
+  return Math.floor((maxOrderableQty * pct) / 100);
+}
+
+/** DEMO 주문 예상 체결 금액·수수료·정산 금액·참고 세금을 계산한다. */
+export function calcDemoSettlement(input: {
+  side: 'buy' | 'sell';
+  qty: number;
+  price: number;
+  market: Market;
+}): {
+  orderAmount: number;
+  estimatedFee: number;
+  netAmount: number;
+  referenceKrTax: number;
+} {
+  const orderAmount = input.qty * input.price;
+  const estimatedFee = calcDemoFee(orderAmount);
+  const netAmount = input.side === 'buy'
+    ? orderAmount + estimatedFee
+    : Math.max(0, orderAmount - estimatedFee);
+  const referenceKrTax = input.side === 'sell' && input.market !== 'ETF'
+    ? Math.round(orderAmount * KR_STOCK_REF_TAX_RATE)
+    : 0;
+  return { orderAmount, estimatedFee, netAmount, referenceKrTax };
+}
+
+/** DEMO 주문 접수 전 가격 괴리·고액·전량 청산·집중 투자 위험을 판정한다. */
+export function evaluateDemoOrderGuards(input: {
+  side: 'buy' | 'sell';
+  qty: number;
+  price: number;
+  currentPrice: number;
+  holding: number;
+  sellable: number;
+  maxOrder: number;
+  maxPosition: number;
+  projectedExposure: number;
+}): DemoOrderGuardResult {
+  const {
+    side,
+    qty,
+    price,
+    currentPrice,
+    holding,
+    sellable,
+    maxOrder,
+    maxPosition,
+    projectedExposure,
+  } = input;
+
+  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty <= 0) {
+    return { priceDiffPct: null, warnings: [], requiresExplicitAck: false };
+  }
+
+  const warnings: TradeOrderGuard[] = [];
+  const priceDiffPct = currentPrice > 0
+    ? Math.round((((price - currentPrice) / currentPrice) * 100) * 100) / 100
+    : null;
+
+  if (priceDiffPct !== null) {
+    if (side === 'buy' && priceDiffPct > 10) {
+      warnings.push({
+        id: 'adverse-price-extreme',
+        severity: 'high',
+        title: `현재가 대비 +${priceDiffPct.toFixed(2)}% 높은 매수 지정가`,
+        detail: '현재가보다 10% 넘게 높게 입력했습니다. 큰 가격 괴리 오입력 가능성이 있으며, 조건 충족 시 다음 봉 시세 기준으로 체결됩니다.',
+        requiresAck: true,
+      });
+    } else if (side === 'sell' && priceDiffPct < -10) {
+      warnings.push({
+        id: 'adverse-price-extreme',
+        severity: 'high',
+        title: `현재가 대비 ${priceDiffPct.toFixed(2)}% 낮은 매도 지정가`,
+        detail: '현재가보다 10% 넘게 낮게 입력했습니다. 큰 가격 괴리 오입력 가능성이 있으며, 조건 충족 시 다음 봉 시세 기준으로 체결됩니다.',
+        requiresAck: true,
+      });
+    } else if ((side === 'buy' && priceDiffPct >= 5) || (side === 'sell' && priceDiffPct <= -5)) {
+      warnings.push({
+        id: 'adverse-price-warn',
+        severity: 'medium',
+        title: `현재가 대비 ${priceDiffPct > 0 ? `+${priceDiffPct.toFixed(2)}%` : `${priceDiffPct.toFixed(2)}%`} 불리한 지정가`,
+        detail: '현재가 대비 큰 가격 괴리 오입력 가능성이 있습니다. 가격을 다시 확인하세요(조건 충족 시 다음 봉 시세 기준 체결).',
+        requiresAck: false,
+      });
+    } else if ((side === 'buy' && priceDiffPct <= -5) || (side === 'sell' && priceDiffPct >= 5)) {
+      warnings.push({
+        id: 'passive-price-gap',
+        severity: 'medium',
+        title: `현재가 대비 ${priceDiffPct > 0 ? `+${priceDiffPct.toFixed(2)}%` : `${priceDiffPct.toFixed(2)}%`} 괴리`,
+        detail: '현재가와 차이가 커서 다음 데모 봉에서 바로 체결되지 않고 미체결 대기할 가능성이 높습니다.',
+        requiresAck: false,
+      });
+    }
+  }
+
+  const orderAmount = qty * price;
+  if (maxOrder > 0 && orderAmount <= maxOrder && orderAmount >= maxOrder * 0.8) {
+    const ratio = Math.round((orderAmount / maxOrder) * 100);
+    warnings.push({
+      id: 'high-amount',
+      severity: 'high',
+      title: `1회 주문 한도의 ${ratio}% 고액 주문`,
+      detail: `주문 금액이 1회 한도(${maxOrder.toLocaleString('ko-KR')}원)의 80% 이상입니다. 수량과 가격을 다시 확인하세요.`,
+      requiresAck: true,
+    });
+  }
+
+  if (side === 'sell' && holding > 0 && sellable > 0 && qty === holding) {
+    warnings.push({
+      id: 'full-liquidation',
+      severity: 'medium',
+      title: '보유 수량 전량 매도',
+      detail: `보유 중인 ${holding.toLocaleString('ko-KR')}주를 전량 매도하는 주문입니다.`,
+      requiresAck: false,
+    });
+  }
+
+  if (side === 'buy' && maxPosition > 0 && projectedExposure <= maxPosition && projectedExposure >= maxPosition * 0.8) {
+    const ratio = Math.round((projectedExposure / maxPosition) * 100);
+    warnings.push({
+      id: 'high-exposure',
+      severity: 'medium',
+      title: `종목별 투자 한도 ${ratio}% 도달`,
+      detail: '체결 시 종목별 최대 투자금의 80% 이상을 사용하므로 추가 분할 매수 여력이 줄어듭니다.',
+      requiresAck: false,
+    });
+  }
+
+  return {
+    priceDiffPct,
+    warnings,
+    requiresExplicitAck: warnings.some(w => w.requiresAck),
+  };
+}
+
+/** `HH:MM` 시각 문자열을 분 단위 정수로 변환한다. */
+function parseMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+/**
+ * 서버 기준 시각(`serverNow`)과 공식 KRX 휴장일 스냅샷으로 현재 장 상태를 판별한다.
+ * 기기 시계로 대체하지 않으며, 시각 미확인 시 `'unknown'`을 반환한다.
+ */
+export function evaluateKrxMarketSession(serverNow: unknown): KrxMarketSession {
+  const validNow = getValidServerNow(serverNow);
+  if (validNow === null) {
+    return {
+      phase: 'unknown',
+      label: '장 상태 미확인',
+      detail: '서버 기준 시각 확인 후 정규장·장외 여부를 표시합니다.',
+      sessionHours: null,
+      isRegular: false,
+    };
+  }
+
+  const kstIso = new Date(validNow + KST_OFFSET_MS).toISOString();
+  const year = Number(kstIso.slice(0, 4));
+  const yyyymmdd = `${kstIso.slice(0, 4)}${kstIso.slice(5, 7)}${kstIso.slice(8, 10)}`;
+
+  if (!isCalendarSnapshotFresh(year)) {
+    return {
+      phase: 'unknown',
+      label: '거래일 달력 범위 밖',
+      detail: `${year}년 KRX 휴장일 달력이 반영되지 않아 장 상태를 확정할 수 없습니다.`,
+      sessionHours: null,
+      isRegular: false,
+    };
+  }
+
+  if (!isKrxTradingDay(yyyymmdd)) {
+    return {
+      phase: 'holiday',
+      label: '휴장일 · 주말',
+      detail: 'KRX 비거래일입니다. 직전 거래일 최종 시세가 표시되며 정규장 주문은 개장 후 접수됩니다.',
+      sessionHours: null,
+      isRegular: false,
+    };
+  }
+
+  const notice = krxSessionNotice(yyyymmdd);
+  const open = notice?.open ?? '09:00';
+  const close = notice?.close ?? '15:30';
+  const sessionHours = `${open}~${close} KST`;
+  const currentMinutes = Number(kstIso.slice(11, 13)) * 60 + Number(kstIso.slice(14, 16));
+  const openMinutes = parseMinutes(open);
+  const closeMinutes = parseMinutes(close);
+
+  if (currentMinutes < openMinutes) {
+    return {
+      phase: 'pre',
+      label: '장전 · 개장 전',
+      detail: `정규장(${sessionHours}) 개장 전입니다. 직전 거래일 기준 시세가 표시됩니다.`,
+      sessionHours,
+      isRegular: false,
+    };
+  }
+
+  if (currentMinutes < closeMinutes) {
+    return {
+      phase: 'regular',
+      label: '정규장 거래 중',
+      detail: `KRX 정규장(${sessionHours}) 시간입니다. REST 시세가 주기적으로 갱신됩니다.`,
+      sessionHours,
+      isRegular: true,
+    };
+  }
+
+  return {
+    phase: 'after',
+    label: '장후 · 장외',
+    detail: `정규장(${sessionHours})이 종료되었습니다. 마지막 정규장 시세가 표시됩니다.`,
+    sessionHours,
+    isRegular: false,
+  };
+}
+
+/**
+ * 현행 KRX 일반 주식 가격대별 최소 호가 단위(원)를 반환한다.
+ * (`<2,000: 1`, `<5,000: 5`, `<20,000: 10`, `<50,000: 50`, `<200,000: 100`, `<500,000: 500`, `>=500,000: 1,000`)
+ */
+export function krxStockTickSize(price: number): number {
+  if (price < 2_000) return 1;
+  if (price < 5_000) return 5;
+  if (price < 20_000) return 10;
+  if (price < 50_000) return 50;
+  if (price < 200_000) return 100;
+  if (price < 500_000) return 500;
+  return 1_000;
+}
+
+/**
+ * KRX 호가 구간 경계 규칙 또는 고정 호가 단위(ETF/ETN 등)로 1틱 상향·하향 이동한다.
+ * 하향 시 `price <= 1`이면 더 내려가지 않고 `0`을 반환한다.
+ */
+export function stepKrxPrice(
+  price: number,
+  direction: 1 | -1,
+  useKrxTable: boolean,
+  fixedTickSize: number,
+): number {
+  if (!Number.isFinite(price) || price <= 0) return 0;
+  if (!useKrxTable) {
+    const next = price + direction * fixedTickSize;
+    return next > 0 ? next : 0;
+  }
+  if (direction === 1) {
+    return price + krxStockTickSize(price);
+  }
+  if (price <= 1) return 0;
+  const next = price - krxStockTickSize(price - 1);
+  return next > 0 ? next : 0;
+}
+
+/**
+ * KIS 현재가와 호가 단위(`tickSize`)로 지정가 참고 호가(-2~+2호가)와
+ * KIS 현금·예상 수수료(0.015%)·1회 주문 한도·KIS 수동 주문 상한(`manualMaxQty`) 기준 매수가능 참고 수량을 산출한다.
+ * DEMO 현금/가격은 절대 입력으로 받지 않는다.
+ */
+export function buildKisTickPriceGuide(
+  quote: Pick<KisQuote, 'price' | 'upper' | 'lower' | 'tickSize'>,
+  balanceCash: number | undefined,
+  maxOrder: number,
+  manualMaxQty?: number,
+): KisTickPriceGuide {
+  const levels: KisTickLevel[] = [];
+  const hasValidBand = quote.lower > 0 && quote.upper > quote.lower;
+
+  if (quote.price > 0 && quote.tickSize > 0) {
+    // 일반 주식은 KRX 호가 구간표로 경계 전환을 계산하고, ETF/ETN 등 별도 고정 단위는 quote.tickSize를 유지한다.
+    const useKrxTable = quote.tickSize === krxStockTickSize(quote.price);
+    const minus1 = stepKrxPrice(quote.price, -1, useKrxTable, quote.tickSize);
+    const minus2 = minus1 > 0 ? stepKrxPrice(minus1, -1, useKrxTable, quote.tickSize) : 0;
+    const plus1 = stepKrxPrice(quote.price, 1, useKrxTable, quote.tickSize);
+    const plus2 = plus1 > 0 ? stepKrxPrice(plus1, 1, useKrxTable, quote.tickSize) : 0;
+
+    const candidates: { offset: number; price: number }[] = [
+      { offset: -2, price: minus2 },
+      { offset: -1, price: minus1 },
+      { offset: 0, price: quote.price },
+      { offset: 1, price: plus1 },
+      { offset: 2, price: plus2 },
+    ];
+
+    const seen = new Set<number>();
+    for (const item of candidates) {
+      if (item.price <= 0) continue;
+      const bounded = hasValidBand
+        ? Math.min(quote.upper, Math.max(quote.lower, item.price))
+        : item.price;
+      if (seen.has(bounded)) continue;
+      seen.add(bounded);
+      levels.push({
+        offset: item.offset,
+        label: item.offset === 0 ? '현재가' : item.offset > 0 ? `+${item.offset}호가` : `${item.offset}호가`,
+        price: bounded,
+        isCurrent: item.offset === 0,
+      });
+    }
+  }
+
+  let maxBuyableQty: number | null = null;
+  if (balanceCash !== undefined && Number.isFinite(balanceCash) && balanceCash >= 0 && quote.price > 0) {
+    let byCash = Math.floor(balanceCash / quote.price);
+    while (byCash > 0 && byCash * quote.price + calcDemoFee(byCash * quote.price) > balanceCash) {
+      byCash -= 1;
+    }
+    maxBuyableQty = Math.max(0, byCash);
+  }
+
+  const byOrderLimit =
+    maxBuyableQty !== null && maxOrder > 0 && quote.price > 0
+      ? Math.floor(maxOrder / quote.price)
+      : null;
+  const byManualLimit =
+    manualMaxQty !== undefined && Number.isSafeInteger(manualMaxQty) && manualMaxQty > 0
+      ? manualMaxQty
+      : Number.POSITIVE_INFINITY;
+
+  const estimatedOrderLimitQty =
+    maxBuyableQty !== null && byOrderLimit !== null
+      ? Math.max(0, Math.min(maxBuyableQty, byOrderLimit, byManualLimit))
+      : null;
+
+  return { levels, maxBuyableQty, estimatedOrderLimitQty };
+}
+
+/** 계좌 총평가액 대비 특정 종목 평가액 비중(%)을 계산한다. */
+export function calcPositionWeightPct(qty: number, price: number, totalEquity: number | undefined): number | null {
+  if (!totalEquity || !Number.isFinite(totalEquity) || totalEquity <= 0) return null;
+  if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) return null;
+  return Math.round(((qty * price) / totalEquity) * 1000) / 10;
+}
+
+/** 도움말/힌트 간소화 설정 localStorage 키. */
+export const TRADE_COMPACT_HELP_STORAGE_KEY = 'gon-trade-help-compact';
+
+/** 트레이딩 화면 단축키 안내 목록. */
+export const TRADE_SHORTCUTS: { keys: string; scope: string; description: string }[] = [
+  { keys: '?', scope: '공통', description: '사용방법 도움말 패널 열기 · 닫기' },
+  { keys: 'Esc', scope: '공통', description: '열린 도움말 패널 또는 인라인 툴팁 닫기' },
+  { keys: 'R', scope: '실제 시세', description: 'KIS 현재가 · 일봉 즉시 다시 조회' },
+  { keys: 'B / S', scope: 'DEMO 연습', description: '매수(B) · 매도(S) 주문 방향 빠른 전환' },
+  { keys: '1 / 2 / 3', scope: '차트 공통', description: '차트 구간 전환 (실제 20·60·100일 / DEMO 30·60·120봉)' },
+];
+
+/** 맥락형 오류 원인 및 해결 안내 구조. */
+export interface ContextualErrorGuide {
+  cause: string;
+  solution: string;
+  actionTo?: string;
+  actionLabel?: string;
+}
+
+/** localStorage에서 도움말 간소화 설정을 안전하게 읽는다. */
+export function readCompactHelpPreference(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    return target?.getItem(TRADE_COMPACT_HELP_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** localStorage에 도움말 간소화 설정을 안전하게 저장한다. */
+export function writeCompactHelpPreference(compact: boolean, storage?: Pick<Storage, 'setItem'> | null): boolean {
+  try {
+    const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+    target?.setItem(TRADE_COMPACT_HELP_STORAGE_KEY, compact ? '1' : '0');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** DEMO 주문 검증 실패·차단·거부 메시지에 대한 원인 + 해결 방법을 반환한다. */
+export function explainDemoValidation(message: string): ContextualErrorGuide | null {
+  const text = message.trim();
+  if (!text) return null;
+
+  if (text.includes('정수로 입력')) {
+    return {
+      cause: '주문 가격(1~10,000,000원) 또는 수량(1~100,000주)이 허용 정수 범위를 벗어났습니다.',
+      solution: '가격과 수량을 1 이상의 정수로 입력하거나 현재가 적용 · 수량 비중 버튼을 사용하세요.',
+    };
+  }
+  if (text.includes('손실 한도')) {
+    return {
+      cause: '현재 DEMO 계좌의 당일 평가손실이 설정된 일일 손실 한도에 도달했습니다.',
+      solution: '위험관리 화면에서 당일 손실 현황과 한도를 점검한 뒤 거래를 재개하세요.',
+      actionTo: '/risk',
+      actionLabel: '위험관리 열기',
+    };
+  }
+  if (text.includes('1회 주문 한도')) {
+    return {
+      cause: '주문 금액(가격 × 수량)이 공통 1회 주문 한도를 초과했습니다.',
+      solution: '최대 가능 버튼이나 수량 비중(25%/50%)으로 한도 이내 수량을 자동 맞추거나 위험관리에서 한도를 조정하세요.',
+      actionTo: '/risk',
+      actionLabel: '한도 설정 확인',
+    };
+  }
+  if (text.includes('예약 제외 현금') || text.includes('현금이 부족')) {
+    return {
+      cause: '미체결 매수 예약액과 예상 수수료(0.015% 올림)를 합산하면 주문 가능 현금을 초과합니다.',
+      solution: '최대 가능 버튼으로 수량을 줄이거나 우측 미체결 목록에서 대기 주문을 취소해 예약 현금을 확보하세요.',
+    };
+  }
+  if (text.includes('종목별 최대 투자금')) {
+    return {
+      cause: '기존 보유 평가액 + 미체결 매수액 + 신규 주문 금액 합계가 종목별 최대 투자금을 초과합니다.',
+      solution: '주문 수량을 줄이거나 위험관리 화면에서 종목별 최대 투자금 한도를 확인하세요.',
+      actionTo: '/risk',
+      actionLabel: '위험관리 열기',
+    };
+  }
+  if (text.includes('매도 가능 수량') || text.includes('보유 수량이 부족')) {
+    return {
+      cause: '현재 보유 수량에서 이미 대기 중인 매도 미체결 수량을 뺀 잔여 수량보다 많이 입력했습니다.',
+      solution: '보유 매도 전환 또는 최대 가능 버튼으로 수량을 맞추거나 기존 매도 미체결을 먼저 취소하세요.',
+    };
+  }
+  if (text.includes('신규 주문 정지')) {
+    return {
+      cause: '공통 긴급정지(Halt)가 켜져 모든 DEMO·KIS 모의 신규 주문이 차단된 상태입니다.',
+      solution: '위험관리 화면에서 미체결·불명 주문을 확인한 뒤 긴급정지를 해제하세요.',
+      actionTo: '/risk',
+      actionLabel: '긴급정지 관리',
+    };
+  }
+  if (text.includes('최신 로컬 상태')) {
+    return {
+      cause: '로컬 서버 연결이 일시 중단되었거나 마지막 상태 스냅샷 신선도가 만료되었습니다.',
+      solution: '상단 상태 배너의 다시 확인 버튼을 눌러 최신 상태를 동기화한 뒤 주문하세요.',
+    };
+  }
+  if (text.includes('미확인 DEMO 요청')) {
+    return {
+      cause: '직전 주문 응답을 받지 못해 중복 체결을 막기 위해 새 주문이 일시 잠겼습니다.',
+      solution: '상단 복구 패널에서 DEMO 주문 대조로 원장 접수 여부를 먼저 확인하세요.',
+      actionTo: '/orders?view=demo',
+      actionLabel: 'DEMO 원장 보기',
+    };
+  }
+  if (text.includes('요청 보존 저장소')) {
+    return {
+      cause: '브라우저 sessionStorage 접근이 차단되었거나 저장된 요청 데이터가 손상되었습니다.',
+      solution: 'DEMO 주문 원장에서 기존 주문을 대조하고 브라우저 저장소 설정을 복구한 뒤 새로고침하세요.',
+      actionTo: '/orders?view=demo',
+      actionLabel: 'DEMO 원장 대조',
+    };
+  }
+  if (text.includes('진행 중인 요청')) {
+    return {
+      cause: '이전 요청 응답을 처리하고 있어 중복 전송을 방지하고 있습니다.',
+      solution: '처리가 끝날 때까지 잠시 기다린 뒤 다시 시도하세요.',
+    };
+  }
+
+  return {
+    cause: '서버 검증 또는 일시적 통신 문제로 주문이 접수되지 않았습니다.',
+    solution: '입력 가격·수량과 DEMO 주문 원장 상태를 확인한 뒤 다시 시도하세요.',
+    actionTo: '/orders?view=demo',
+    actionLabel: 'DEMO 원장 확인',
+  };
+}
+
+/** DEMO 미체결 취소 실패 메시지에 대한 취소 전용 원인 + 해결 방법을 반환한다. */
+export function explainDemoCancelError(message: string): ContextualErrorGuide | null {
+  const text = message.trim();
+  if (!text) return null;
+
+  if (text.includes('미체결 주문만 취소') || text.includes('체결') || text.includes('취소할 수 없습니다')) {
+    return {
+      cause: '취소 요청 직전에 해당 주문이 이미 체결되었거나 취소 처리되었을 수 있습니다.',
+      solution: 'DEMO 주문 원장과 보유 수량을 새로고침해 최신 체결·취소 상태를 확인하세요.',
+      actionTo: '/orders?view=demo',
+      actionLabel: 'DEMO 원장 확인',
+    };
+  }
+  if (text.includes('최신 로컬 상태')) {
+    return {
+      cause: '로컬 서버 연결이 끊어졌거나 상태 스냅샷 신선도가 만료되어 취소 요청이 차단되었습니다.',
+      solution: '상단 다시 확인 버튼으로 최신 상태를 동기화한 뒤 미체결 목록을 다시 확인하세요.',
+    };
+  }
+  return {
+    cause: '일시적 통신 오류 또는 주문 상태 변경으로 미체결 취소가 완료되지 않았습니다.',
+    solution: 'DEMO 주문 원장에서 해당 주문의 최종 상태(체결·취소·대기)를 확인한 뒤 필요 시 다시 시도하세요.',
+    actionTo: '/orders?view=demo',
+    actionLabel: 'DEMO 원장 확인',
+  };
+}
+
+/** 실제 시세(KIS) 조회 오류 메시지에 대한 원인 + 해결 방법을 반환한다. */
+export function explainLiveQuoteError(errorMessage: string): ContextualErrorGuide | null {
+  const text = errorMessage.trim();
+  if (!text) return null;
+
+  if (text.includes('재시도 대기') || text.includes('1분') || text.includes('호출')) {
+    return {
+      cause: 'KIS 모의 API 인증·호출량 제한(Rate Limit)이 잠시 작동했습니다.',
+      solution: '안내된 대기 시간이 지난 뒤 시세 다시 조회 버튼을 눌러 재시도하세요.',
+    };
+  }
+  if (text.includes('종목·가격·일봉을 확인하지 못했습니다')) {
+    return {
+      cause: '수신된 시세의 종목코드·가격 또는 일봉 날짜 순서가 응답 계약과 일치하지 않습니다.',
+      solution: '시세 다시 조회로 재요청하고 오류가 반복되면 데이터 상태 화면에서 수집 기록을 점검하세요.',
+      actionTo: '/data',
+      actionLabel: '데이터 상태 확인',
+    };
+  }
+  return {
+    cause: 'KIS 모의 인증 만료, API 키 미주입, 또는 일시적 네트워크·서버 응답 지연이 발생했습니다.',
+    solution: '연결·설정에서 KIS 토큰과 잔고 연결 상태를 확인한 뒤 시세 다시 조회 버튼을 누르세요.',
+    actionTo: '/settings',
+    actionLabel: '연결·설정 열기',
+  };
+}
+
+/**
+ * 키보드 이벤트 대상이 입력·선택·편집 요소 또는 열린 모달 대화상자 내부인지 판별한다.
+ * 입력 중 단축키 오동작을 원천 차단하기 위해 사용한다.
+ */
+export function isEditableShortcutTarget(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  const contentEditable = el.getAttribute?.('contenteditable');
+  if (contentEditable === '' || contentEditable === 'true' || contentEditable === 'plaintext-only') return true;
+  const role = el.getAttribute?.('role');
+  if (role === 'textbox' || role === 'combobox' || role === 'spinbutton') return true;
+  if (typeof el.closest === 'function') {
+    if (el.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], dialog[open]')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 트레이딩 화면 단축키 동작 식별자. */
+export type TradeShortcutAction = 'help' | 'escape' | 'refresh' | 'buy' | 'sell' | 'range1' | 'range2' | 'range3';
+
+/**
+ * 키보드 이벤트에서 트레이딩 단축키 동작을 해석한다.
+ * 키 반복(`event.repeat`) 및 조합키(`Ctrl`/`Meta`/`Alt`)는 차단하고,
+ * 한글 IME 상태에서도 동작하도록 물리 키 `event.code`(`KeyR`, `KeyB`, `KeyS`, `Digit1~3`, `Shift+Slash`)를 함께 인식한다.
+ */
+export function resolveTradeShortcutAction(event: {
+  key: string;
+  code?: string;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  repeat?: boolean;
+}): TradeShortcutAction | null {
+  if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return null;
+  const key = event.key;
+  const lower = key.toLowerCase();
+  const code = event.code ?? '';
+
+  if (key === 'Escape' || code === 'Escape') return 'escape';
+  if (key === '?' || (code === 'Slash' && Boolean(event.shiftKey))) return 'help';
+  if (lower === 'r' || code === 'KeyR') return 'refresh';
+  if (lower === 'b' || code === 'KeyB') return 'buy';
+  if (lower === 's' || code === 'KeyS') return 'sell';
+  if (key === '1' || code === 'Digit1') return 'range1';
+  if (key === '2' || code === 'Digit2') return 'range2';
+  if (key === '3' || code === 'Digit3') return 'range3';
+  return null;
+}
+
+

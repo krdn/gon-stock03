@@ -398,3 +398,166 @@ test('DEMO trade with help open fits 320-1440px and preserves 390x844 input view
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `demo-${width}`).toBe(true);
   }
 });
+
+test('DEMO ratio buttons, settlement net amount, high-risk guard ack, inline pending cancel/reload, and quick sell switch work', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    { id: 'ord-pending-1', requestId: 'req-1', code: '005930', side: 'buy', qty: 2, price: 71000, status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 },
+    { id: 'ord-pending-2', requestId: 'req-2', code: '005930', side: 'sell', qty: 3, price: 76000, status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 },
+  ];
+  const cancelledIds: string[] = [];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/cancel', route => {
+    const { id } = route.request().postDataJSON();
+    cancelledIds.push(id);
+    const target = state.orders.find(o => o.id === id);
+    if (target) target.status = 'cancelled';
+    state.revision++;
+    return route.fulfill({ json: { message: '미체결 주문을 취소했습니다.' } });
+  });
+  await page.route('**/api/orders', route => {
+    const body = route.request().postDataJSON();
+    const order = { ...body, id: 'ord-new', status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 };
+    state.orders.unshift(order);
+    state.revision++;
+    return route.fulfill({ json: { order } });
+  });
+
+  await page.goto('/trade?mode=demo&code=005930');
+
+  // 1) 비중 버튼(50%) 및 정산 금액 확인 (최대 가능 13주 -> 50% = 6주)
+  const ratioGroup = page.getByRole('group', { name: '주문 수량 비중 빠른 선택' });
+  await ratioGroup.getByRole('button', { name: /50%/ }).click();
+  await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('6');
+  await expect(page.locator('.trade-settlement-row')).toContainText('예상 총 필요금액 (수수료 포함)');
+
+  // 2) 고위험 가드 (현재가 72,800 대비 +15% = 84,000원, 10주 = 840,000원 -> 한도의 84%) -> 모달 체크박스 확인 전 비활성화
+  await page.getByLabel('주문 가격 (원)').fill('84000');
+  await page.getByLabel('주문 수량 (주)').fill('10');
+  const guardRegion = page.getByRole('region', { name: '주문 전 위험 경고' });
+  await expect(guardRegion).toContainText('높은 매수 지정가');
+  await expect(guardRegion).toContainText('고액 주문');
+  await page.getByRole('button', { name: '매수 주문 확인' }).click();
+  const submitBtn = page.getByRole('button', { name: '데모 주문 접수', exact: true });
+  await expect(submitBtn).toBeDisabled();
+  await page.getByRole('dialog').getByRole('checkbox').check();
+  await expect(submitBtn).toBeEnabled();
+  await page.getByRole('button', { name: '돌아가기', exact: true }).click();
+
+  // 3) 인라인 미체결 빠른 취소 및 취소 후 재입력
+  const pendingSection = page.getByRole('region', { name: '선택 종목 DEMO 미체결 빠른 관리' });
+  await expect(pendingSection).toContainText('2주 × 71,000원');
+  await expect(pendingSection).toContainText('3주 × 76,000원');
+  await pendingSection.getByRole('button', { name: '주문 취소', exact: true }).first().click();
+  await expect.poll(() => cancelledIds).toEqual(['ord-pending-1']);
+
+  await pendingSection.getByRole('button', { name: '취소 후 재입력', exact: true }).first().click();
+  await expect.poll(() => cancelledIds).toEqual(['ord-pending-1', 'ord-pending-2']);
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('주문 가격 (원)')).toHaveValue('76000');
+  await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('3');
+
+  // 4) 보유 종목 빠른 매도 전환 (SK하이닉스 5주 보유 -> 매도 탭 & 수량 5주 자동 세팅)
+  const holdingsSection = page.getByRole('region', { name: 'DEMO 보유 종목 빠른 전환' });
+  await holdingsSection.locator('li', { hasText: 'SK하이닉스' }).getByRole('button', { name: '매도 전환', exact: true }).click();
+  await expect(page).toHaveURL(/code=000660/);
+  await expect(page).toHaveURL(/mode=demo/);
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('주문 수량 (주)')).toHaveValue('5');
+});
+
+test('DEMO contextual validation guide shows cause and solution and inline tooltips respect compact-help toggle', async ({ page }) => {
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/trade?mode=demo&code=005930');
+
+  // 1) 인라인 툴팁 확인
+  const feeTip = page.getByRole('button', { name: '예상 수수료 도움말', exact: true });
+  await feeTip.click();
+  await expect(page.getByRole('tooltip')).toContainText('0.015%');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+
+  // 2) 입력 검증 실패 시 원인 + 해결 방법 표시
+  await page.getByLabel('주문 수량 (주)').fill('100');
+  const guide = page.getByLabel('입력 검증 원인 및 해결 안내');
+  await expect(guide).toContainText('원인');
+  await expect(guide).toContainText('1회 주문 한도를 초과');
+  await expect(guide).toContainText('해결');
+  await expect(guide.getByRole('link', { name: '한도 설정 확인 ↗' })).toHaveAttribute('href', '/risk');
+
+  // 3) 힌트 간소화 토글 ON 시 인라인 툴팁 숨김, 핵심 검증 원인은 유지
+  await page.getByRole('button', { name: /힌트 간소화/ }).click();
+  await expect(feeTip).toHaveCount(0);
+  await expect(guide).toBeVisible();
+});
+
+test('DEMO keyboard shortcuts switch side/range/help, block while typing in inputs, and keep tabular-nums & side visual cues', async ({ page }) => {
+  const state = snapshot();
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/trade?mode=demo&code=005930');
+
+  const ticket = page.locator('.demo-ticket');
+  await expect(ticket).toHaveAttribute('data-side', 'buy');
+  const tabular = await page.locator('.demo-ticket .order-total strong').evaluate(el => getComputedStyle(el).fontVariantNumeric);
+  expect(tabular).toContain('tabular-nums');
+
+  // 입력창 포커스 중에는 단축키(s, 1, ?)가 오동작하지 않아야 함
+  const qtyInput = page.getByLabel('주문 수량 (주)');
+  await qtyInput.focus();
+  await page.keyboard.press('s');
+  await page.keyboard.press('?');
+  await expect(ticket).toHaveAttribute('data-side', 'buy');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+
+  // 입력창 밖에서는 단축키가 즉시 동작
+  await page.locator('main h1').click();
+  await page.keyboard.press('s');
+  await expect(ticket).toHaveAttribute('data-side', 'sell');
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('b');
+  await expect(ticket).toHaveAttribute('data-side', 'buy');
+  await page.keyboard.press('1');
+  await expect(page.getByRole('button', { name: '30봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('3');
+  await expect(page.getByRole('button', { name: '120봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('?');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+});
+
+test('DEMO audit fixes: 2026 0.20% reference tax, cancel-specific error guide, Korean IME shortcut, and accurate guard text', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    { id: 'ord-filled-race', requestId: 'req-race', code: '005930', side: 'buy', qty: 2, price: 72000, status: 'pending', createdAt: new Date().toISOString(), source: 'manual', fee: 0 },
+  ];
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/cancel', route =>
+    route.fulfill({ status: 400, json: { error: '미체결 주문만 취소할 수 있습니다.' } }),
+  );
+  await page.goto('/trade?mode=demo&code=005930');
+
+  // m5: 고괴리 가드 문구가 DEMO 다음 봉 시세 기준 체결 동작을 정확히 안내
+  await page.getByLabel('주문 가격 (원)').fill('84000');
+  await expect(page.getByRole('region', { name: '주문 전 위험 경고' })).toContainText('큰 가격 괴리 오입력 가능성');
+  await page.getByRole('button', { name: '현재가 적용', exact: true }).click();
+
+  // m3: 한글 IME KeyS로 매도 전환 + M1: 2026년 0.20% 참고 세율 표기 (10주×72,800 = 728,000 × 0.002 = 1,456원)
+  await page.locator('main h1').click();
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ㄴ', code: 'KeyS', bubbles: true }));
+  });
+  await expect(page.getByRole('button', { name: '매도', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByLabel('주문 수량 (주)').fill('10');
+  await expect(page.locator('.trade-tax-ref')).toContainText('2026년 기준 0.20%');
+  await expect(page.locator('.trade-tax-ref')).toContainText('1,456원');
+
+  // m2: 미체결 취소 실패 시 일반 주문 미접수가 아닌 취소 전용 원인·해결 안내 표시
+  const pendingSection = page.getByRole('region', { name: '선택 종목 DEMO 미체결 빠른 관리' });
+  await pendingSection.getByRole('button', { name: '주문 취소', exact: true }).click();
+  const errorGuide = page.getByLabel('주문 오류 원인 및 해결 안내');
+  await expect(errorGuide).toContainText('이미 체결되었거나 취소');
+  await expect(errorGuide).not.toContainText('주문이 접수되지 않았습니다');
+  await expect(page.getByRole('note', { name: 'DEMO 단축키 빠른 힌트' })).toBeVisible();
+});

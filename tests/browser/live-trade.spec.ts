@@ -389,3 +389,206 @@ test('live trade workspace diagnostic hub renders KIS holdings, paperRisk fallba
   await expect(hub).toContainText('상태 미확인');
   await expect(hub).not.toContainText('불명·전송 중 2건');
 });
+
+test('live trade shows KRX session badge, KIS holdings quick chips, tick reference bar, and pre-trade guards without demo cash', async ({ page }) => {
+  const state = snapshot();
+  state.status.staleAfterMs = 3_600_000;
+  state.status.observedAt = '2026-11-30T08:30:00.000Z'; // 17:30 KST (장후·장외)
+  state.status.lastSuccessAt = state.status.observedAt;
+  state.connection.balance = {
+    cash: 5_000_000,
+    totalEquity: 7_000_000,
+    positions: [
+      { code: '005930', name: '삼성전자', qty: 10, sellable: 10, average: 185000, price: 190300 },
+      { code: '000660', name: 'SK하이닉스', qty: 2, sellable: 2, average: 200000, price: 210000 },
+    ],
+  };
+  await page.clock.install({ time: new Date('2026-11-30T08:30:00.000Z') });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/market', route => {
+    const { code } = route.request().postDataJSON();
+    return route.fulfill({ json: market(code, code === '000660' ? 210000 : 190300) });
+  });
+
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  await expect(page.getByLabel('KRX 장 상태')).toHaveText('장후 · 장외');
+  await expect(page.getByRole('region', { name: 'KIS 거래 전 안전 점검' })).toContainText('정규장(09:00~15:30 KST)이 종료');
+
+  const tickGuide = page.getByRole('group', { name: '호가 단위 지정가 참고' });
+  await expect(tickGuide).toContainText('190,100원');
+  await expect(tickGuide).toContainText('190,300원');
+  await expect(tickGuide).toContainText('190,500원');
+
+  const hub = page.getByLabel('선택 종목 KIS 모의 매매 및 워크스페이스 현황');
+  await expect(hub).toContainText('5,000,000원');
+  await expect(hub).toContainText('1회 한도·수동 상한 내 최대 5주');
+  await expect(page.locator('main')).not.toContainText('8,341,000');
+
+  const holdingsBar = page.getByRole('group', { name: 'KIS 보유 종목 빠른 선택' });
+  await holdingsBar.getByRole('button', { name: /SK하이닉스/ }).click();
+  await expect(page).toHaveURL(/code=000660/);
+  await expect(page.getByLabel('실제 현재가')).toHaveText('210,000원');
+});
+
+test('inline tooltips, contextual quote error cause/solution, help shortcuts, and compact-help persistence work', async ({ page }) => {
+  await local(page);
+  let failQuote = false;
+  await page.route('**/api/kis/market', route =>
+    failQuote
+      ? route.fulfill({ status: 400, json: { error: '인증 재시도 대기 중입니다. 1분 후 다시 확인하세요.' } })
+      : route.fulfill({ json: market() }),
+  );
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+
+  // 1) 인라인 툴팁: 클릭/키보드 열기 및 Escape 닫기
+  const tickTipBtn = page.getByRole('button', { name: '호가 단위 도움말', exact: true });
+  await expect(tickTipBtn).toBeVisible();
+  await tickTipBtn.click();
+  await expect(page.getByRole('tooltip')).toContainText('지정가 주문 시 허용되는 최소 가격 간격');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+
+  // 2) 도움말 패널 내 단축키 안내 확인 및 Escape 닫기 + 포커스 복원
+  const helpToggle = page.getByRole('button', { name: '사용방법 도움말', exact: true });
+  await helpToggle.click();
+  const helpRegion = page.getByRole('region', { name: '트레이딩 사용방법 도움말' });
+  await expect(helpRegion.getByRole('region', { name: '트레이딩 키보드 단축키 안내' })).toBeVisible();
+  await helpRegion.getByRole('tab', { name: '처음부터 따라하기' }).focus();
+  await page.keyboard.press('Escape');
+  await expect(helpRegion).toHaveCount(0);
+  await expect(helpToggle).toBeFocused();
+
+  // 3) 힌트 간소화 토글 ON -> 인라인 툴팁 숨김 & 새로고침 후 영속화 유지
+  const compactToggle = page.getByRole('button', { name: /힌트 간소화/ });
+  await expect(compactToggle).toHaveAttribute('aria-pressed', 'false');
+  await compactToggle.click();
+  await expect(compactToggle).toHaveAttribute('aria-pressed', 'true');
+  await expect(tickTipBtn).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  await expect(page.getByRole('button', { name: /힌트 간소화/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: '호가 단위 도움말', exact: true })).toHaveCount(0);
+
+  // 4) 시세 오류 시 원인 + 해결 방법 맥락형 안내 표시
+  failQuote = true;
+  await page.getByRole('button', { name: '시세 다시 조회' }).click();
+  const alertBox = page.getByRole('alert');
+  await expect(alertBox).toContainText('원인');
+  await expect(alertBox).toContainText('호출량 제한');
+  await expect(alertBox).toContainText('해결');
+});
+
+test('live trade terminal KPI strip, keyboard shortcuts (R/1/2/3/?), input focus guard, and responsive fit work', async ({ page }) => {
+  await local(page);
+  let calls = 0;
+  await page.route('**/api/kis/market', route => {
+    calls++;
+    return route.fulfill({ json: market() });
+  });
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('190,300원');
+  expect(calls).toBe(1);
+
+  const kpiStrip = page.getByRole('region', { name: '실제 시세 핵심 지표 요약' });
+  await expect(kpiStrip).toBeVisible();
+  await expect(kpiStrip).toContainText('190,300원');
+  const tabular = await page.getByLabel('실제 현재가').evaluate(el => getComputedStyle(el).fontVariantNumeric);
+  expect(tabular).toContain('tabular-nums');
+
+  // 종목코드 입력창 포커스 중에는 R/1/? 단축키 차단
+  await page.locator('.trade-stock-picker summary').click();
+  const codeInput = page.getByLabel('실제 시세 종목코드');
+  await codeInput.focus();
+  await page.keyboard.press('r');
+  await page.keyboard.press('?');
+  expect(calls).toBe(1);
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+
+  // 비입력 영역에서 R 재조회, 1/3 일봉 범위, ? 도움말 토글 동작
+  await page.locator('main h1').click();
+  await page.keyboard.press('1');
+  await expect(page.getByRole('button', { name: '20일봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('3');
+  await expect(page.getByRole('button', { name: '100일봉', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('r');
+  await expect.poll(() => calls).toBe(2);
+  await page.keyboard.press('?');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('region', { name: '트레이딩 사용방법 도움말' })).toHaveCount(0);
+
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `live-ui-${width}`).toBe(true);
+  }
+});
+
+test('audit fixes: KRX boundary ticks, manualMaxQty cap, IME/repeat shortcuts, and WCAG 24px/320px hover+Esc tooltip', async ({ page }) => {
+  const state = snapshot();
+  state.status.staleAfterMs = 3_600_000;
+  state.paperManualMaxQty = 3;
+  state.connection.balance = {
+    cash: 5_000_000,
+    totalEquity: 7_000_000,
+    positions: [],
+  };
+  let calls = 0;
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/market', route => {
+    calls++;
+    return route.fulfill({
+      json: {
+        quote: { code: '005930', price: 200_000, change: 1.0, upper: 260_000, lower: 140_000, tickSize: 500, stopped: false, liquidation: false, volume: 1000, sector: '전기·전자', receivedAt: new Date().toISOString() },
+        bars: [{ date: '20261116', close: 198_000 }, { date: '20261117', close: 200_000 }],
+      },
+    });
+  });
+
+  await page.goto('/trade');
+  await expect(page.getByLabel('실제 현재가')).toHaveText('200,000원');
+  expect(calls).toBe(1);
+
+  // M2: 200,000원 구간 경계 호가 (-2=199,800 / -1=199,900 / 0=200,000 / +1=200,500 / +2=201,000)
+  const tickGuide = page.getByRole('group', { name: '호가 단위 지정가 참고' });
+  await expect(tickGuide).toContainText('199,800원');
+  await expect(tickGuide).toContainText('199,900원');
+  await expect(tickGuide).toContainText('200,500원');
+  await expect(tickGuide).toContainText('201,000원');
+
+  // m1: paperManualMaxQty=3이 매수가능 참고 수량에도 일관 반영
+  await expect(page.getByRole('region', { name: '실제 시세 핵심 지표 요약' })).toContainText('1회 한도·수동 상한 내 최대 3주');
+
+  // m4: role="note" 단축키 힌트 바 및 24x24px 터치 타깃 + hover 후 Escape 닫기
+  await expect(page.getByRole('note', { name: '단축키 빠른 힌트' })).toBeVisible();
+  const tickTipBtn = page.getByRole('button', { name: '호가 단위 도움말', exact: true });
+  const triggerBox = await tickTipBtn.boundingBox();
+  expect(triggerBox!.width).toBeGreaterThanOrEqual(24);
+  expect(triggerBox!.height).toBeGreaterThanOrEqual(24);
+  await tickTipBtn.hover();
+  await expect(page.getByRole('tooltip')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+
+  // m3: repeat=true 차단 및 한글 IME KeyR 재조회
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', repeat: true, bubbles: true }));
+  });
+  expect(calls).toBe(1);
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ㄱ', code: 'KeyR', bubbles: true }));
+  });
+  await expect.poll(() => calls).toBe(2);
+
+  // m4: 320px/390px 좁은 뷰포트에서 툴팁 팝오버가 뷰포트 [0, width] 안으로 완전히 클램프됨
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await tickTipBtn.click();
+    const popBox = await page.getByRole('tooltip').boundingBox();
+    expect(popBox!.x, `tooltip-left-${width}`).toBeGreaterThanOrEqual(0);
+    expect(popBox!.x + popBox!.width, `tooltip-right-${width}`).toBeLessThanOrEqual(width);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `overflow-${width}`).toBe(true);
+    await page.keyboard.press('Escape');
+  }
+});
