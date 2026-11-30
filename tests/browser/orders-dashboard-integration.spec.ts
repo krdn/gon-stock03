@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { snapshot } from '../snapshot';
 
-test('dashboard and orders retain both environment contracts across navigation without mutations', async ({ page }) => {
+test('dashboard and orders retain both environment contracts across navigation without mutations', async ({ page }, testInfo) => {
   const posts: string[] = [];
   page.on('request', request => { if (request.method() === 'POST') posts.push(request.url()); });
   await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
@@ -17,17 +17,17 @@ test('dashboard and orders retain both environment contracts across navigation w
   await page.getByRole('button', { name: 'KIS 모의 원장', exact: true }).click();
   await expect(page.getByText('저장된 KIS 주문이 없습니다')).toBeVisible();
   await expect(page.getByText('로컬 읽기 성공은 최신 KIS 상태 확인이 아닙니다.', { exact: false })).toBeVisible();
-  await page.screenshot({ path: 'docs/verification/assets/orders-dashboard-integration/orders-desktop.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('orders-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().right)).toBeLessThanOrEqual(0);
-  await page.screenshot({ path: 'docs/verification/assets/orders-dashboard-integration/orders-mobile.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('orders-mobile.png'), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.getByRole('button', { name: '메뉴 열기' }).click();
   await page.getByRole('navigation', { name: '주 메뉴' }).getByRole('link', { name: '대시보드', exact: true }).click();
   await expect(page.getByRole('region', { name: 'DEMO 계좌 요약' })).toBeVisible();
   await expect(page.getByRole('region', { name: 'KIS 계좌 요약' })).toContainText('미연결');
   await expect.poll(() => page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().right)).toBeLessThanOrEqual(0);
-  await page.screenshot({ path: 'docs/verification/assets/orders-dashboard-integration/dashboard-mobile.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('dashboard-mobile.png'), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(posts).toEqual([]);
 });
