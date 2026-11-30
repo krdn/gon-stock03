@@ -4,6 +4,7 @@ import { initialState } from '../shared/fixtures.ts';
 import type { ConnectionState, DataStatus, PaperRiskSnapshot, State } from '../shared/model.ts';
 import type { RealtimeStatus } from '../shared/realtime.ts';
 import { disconnectedConnection, emptyStatus } from '../shared/status.ts';
+import { screens, type ScreenSpec } from '../src/specs.ts';
 import {
   DESIGN_DIAGNOSTIC_EXCLUDED_CATEGORIES,
   DESIGN_HELP_TABS,
@@ -11,12 +12,14 @@ import {
   MAX_VALID_SERVER_NOW_MS,
   ORDER_STEP_COMPARISONS,
   RECENT_MILESTONES,
+  SCREEN_V2_META,
   SECURITY_INVARIANTS,
   TOTAL_API_CONTRACT_COUNT,
   buildArchitectureLayerStatuses,
   buildDesignDiagnosticMarkdown,
   buildDesignDiagnosticPayload,
   buildDesignHudCards,
+  buildDesignScreenCatalog,
   buildFlowRiskContext,
   buildScreenRuntimeContext,
   evaluateDesignKisFreshness,
@@ -151,6 +154,59 @@ test('16화면 통합 카탈로그·도움말 탭·보안 불변식·주문 비�
   assert.equal(ORDER_STEP_COMPARISONS.length, 5);
   assert.equal(RECENT_MILESTONES.length, 4);
   assert.ok(TOTAL_API_CONTRACT_COUNT >= 16);
+});
+
+test('실제 screens 15개 전원이 SCREEN_V2_META에 누락 0건으로 등록되어 있다', () => {
+  assert.equal(screens.length, 15);
+  const missingIds = screens
+    .filter(s => !Object.hasOwn(SCREEN_V2_META, s.id))
+    .map(s => s.id);
+  assert.deepEqual(missingIds, []);
+
+  const extraIds = Object.keys(SCREEN_V2_META).filter(id => !screens.some(s => s.id === id));
+  assert.deepEqual(extraIds, []);
+});
+
+test('buildDesignScreenCatalog는 SCREEN_V2_META 미등록 화면을 fail-closed(explicit-write)로 분류한다', () => {
+  const makeFakeSpec = (id: string, title: string): ScreenSpec => ({
+    id,
+    title,
+    group: '운영',
+    subtitle: '미등록 테스트 화면',
+    purpose: '안전 경계 미등록 시 fail-closed 분류 검증',
+    actions: ['조회'],
+    data: ['상태'],
+    failure: ['오류 처리'],
+    acceptance: ['안전 경계 기본값 확인'],
+    api: ['GET /api/state'],
+    phase: '검증',
+    work: {
+      issue: 999,
+      stage: '04 주문·위험',
+      current: '테스트',
+      boundary: '테스트 경계',
+      evidence: 'src/pages/Design.tsx',
+    },
+  });
+
+  const catalog = buildDesignScreenCatalog([
+    makeFakeSpec('unregistered-lab', '미등록 실험실'),
+    makeFakeSpec('toString', '프로토타입 키 방어'),
+  ]);
+
+  assert.equal(catalog.length, 3);
+  for (const id of ['unregistered-lab', 'toString']) {
+    const entry = catalog.find(item => item.id === id);
+    assert.ok(entry, `${id} entry missing`);
+    assert.equal(entry.safetyBoundary, 'explicit-write');
+    assert.equal(entry.safetyBoundaryLabel, '명시적 쓰기');
+    assert.match(entry.safetyNote, /메타데이터 미등록 화면/);
+    assert.match(entry.safetyNote, /명시적 쓰기/);
+    assert.deepEqual(entry.v2Prs, []);
+    assert.equal(entry.helpComponent, '');
+    assert.equal(entry.feedbackIssue, 0);
+  }
+  assert.equal(catalog[2].id, 'trading-settings');
 });
 
 test('evaluateDesignKisFreshness는 6분기(ready/stale/loading/error/partial/none)와 오프라인(unknown)을 정확히 구분한다', () => {

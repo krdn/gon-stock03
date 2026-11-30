@@ -89,6 +89,7 @@ test('design missing addresses, partial account and offline local data retain th
   await page.getByRole('button', { name: /체결·취소/ }).press('Enter');
   await page.reload();
   await expect(page.locator('.step-detail')).toContainText('장중 미관측');
+  await expect(page.locator('.step-detail')).toContainText('2026-11-20 #25 종결 시 예외 1건 기록');
 });
 
 test('mobile design separates the local guide from its GitHub file in keyboard order', async ({ page }) => {
@@ -225,9 +226,29 @@ test('design v2 HUD, Quick Nav, 16-screen explorer, extended tabs and zero-secre
   await expect(explorer).toContainText('1 / 16화면');
   await expect(explorer).toContainText('매매 설정');
 
-  // 로컬 백업 JSON/Markdown 다운로드 및 카나리 0바이트 검증
+  // 로컬 백업 summary 키보드 포커스 내부 포커스 링(클리핑 방지) 및 JSON/Markdown 다운로드 카나리 0바이트 검증
   const backup = page.locator('#design-backup');
-  await backup.locator('summary').click();
+  const backupSummary = backup.locator('> summary');
+  await explorer.locator('a, button').last().focus();
+  await page.keyboard.press('Tab');
+  await expect(backupSummary).toBeFocused();
+  const backupFocusStyle = await backupSummary.evaluate(el => {
+    const s = getComputedStyle(el);
+    return {
+      matchesFocusVisible: el.matches(':focus-visible'),
+      outlineStyle: s.outlineStyle,
+      outlineWidth: parseFloat(s.outlineWidth),
+      outlineOffset: parseFloat(s.outlineOffset),
+      boxShadow: s.boxShadow,
+    };
+  });
+  expect(backupFocusStyle.matchesFocusVisible).toBe(true);
+  expect(backupFocusStyle.outlineStyle).not.toBe('none');
+  expect(backupFocusStyle.outlineWidth).toBeGreaterThanOrEqual(2);
+  expect(backupFocusStyle.outlineOffset).toBeLessThanOrEqual(-2);
+  expect(backupFocusStyle.boxShadow).toContain('inset');
+
+  await backupSummary.click();
   await expect(backup).toContainText('이전 전체 성공값 · 최신 아님');
 
   const [jsonDownload] = await Promise.all([
