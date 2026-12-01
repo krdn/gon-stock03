@@ -628,7 +628,7 @@ export function Dashboard() {
           <span className="dash-env-pill demo-fixed">DEMO 합성</span>
         </div>
         <div className="dash-hero-links">
-          <PageLink to="/orders">DEMO 주문 확인</PageLink>
+          <PageLink to="/orders?view=demo">DEMO 주문 확인</PageLink>
           <PageLink to="/strategies?environment=demo">DEMO 전략 확인</PageLink>
         </div>
       </header>
@@ -729,7 +729,7 @@ export function Dashboard() {
         </span>
       </div>
       <div className="dash-env-strip-actions">
-        <Link className="text-link dash-safe-link" to="/orders">DEMO 주문 확인</Link>
+        <Link className="text-link dash-safe-link" to="/orders?view=demo">DEMO 주문 확인</Link>
         <Link className="text-link dash-safe-link" to="/strategies?environment=demo">DEMO 전략 확인</Link>
         <button
           type="button"
