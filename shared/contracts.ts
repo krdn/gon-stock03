@@ -129,19 +129,78 @@ export const paperCancellationSchema = z.object({
 });
 export type PaperCancellation = z.infer<typeof paperCancellationSchema>;
 
+export const paperOrderStatusSchema = z.enum(['sending', 'accepted', 'unknown', 'rejected', 'partial', 'filled', 'cancelled']);
+export const orderOriginSchema = z.enum(['manual', 'strategy', 'morning']);
+export type OrderOrigin = z.infer<typeof orderOriginSchema>;
+
 export const paperLedgerSchema = z.object({ minimumRun: paperRunViewSchema.optional(), orders: z.array(z.object({
   strategy: z.object({ id: z.string(), revision: z.number().int().positive(), event: z.string(), signalBarDate: marketDate.optional(), signal: z.enum(['buy', 'sell']) }).optional(),
   lastMatchedAt: z.iso.datetime().optional(), sourceLabel: z.string().optional(), sourceId: z.string().optional(),
   priceCeiling: z.int().positive().optional(), requestId: z.string().min(1).max(80), code: codeSchema, side: z.enum(['buy', 'sell']),
   qty: z.number().int().positive(), price: z.number().nonnegative(), orderType: z.literal('market').optional(),
   createdAt: z.string().refine(value => Number.isFinite(Date.parse(value))), tradeDate: z.string().regex(/^\d{8}$/),
-  status: z.enum(['sending', 'accepted', 'unknown', 'rejected', 'partial', 'filled', 'cancelled']),
+  status: paperOrderStatusSchema,
   brokerId: z.string().regex(/^\d{1,10}$/).optional(), filled: z.number().int().nonnegative(), remaining: z.number().int().nonnegative(),
+  fillAmount: z.int().positive().optional().catch(undefined),
+  confirmedCancelQty: z.int().nonnegative().optional().catch(undefined),
+  executionObservedAt: z.iso.datetime().optional().catch(undefined),
+  instrumentName: z.string().trim().min(1).max(100).optional().catch(undefined),
+  origin: orderOriginSchema.optional().catch(undefined),
 }).refine(order => order.filled + order.remaining <= order.qty && (order.orderType === 'market' ? order.price === 0 : order.price > 0))) });
 export type PaperLedger = z.infer<typeof paperLedgerSchema>;
 export const orderHistorySchema = paperLedgerSchema.extend({
   sourceCount: z.int().nonnegative(), unavailable: z.array(z.string()),
 });
+
+/**
+ * 확인된 누적 체결금액(`fillAmount`)과 체결수량(`filled`)으로 평균 체결단가를 계산한다.
+ * 화면 표시 직전에만 반올림하도록 원시 나눗셈 값을 그대로 반환하며, 근거가 불충분하면 `undefined`를 반환한다.
+ */
+export function averageFillPrice(order: { filled: number; fillAmount?: number }): number | undefined {
+  if (
+    !Number.isSafeInteger(order.filled) ||
+    order.filled <= 0 ||
+    typeof order.fillAmount !== 'number' ||
+    !Number.isSafeInteger(order.fillAmount) ||
+    order.fillAmount <= 0
+  ) {
+    return undefined;
+  }
+  return order.fillAmount / order.filled;
+}
+
+export const paperAuditActorSchema = z.enum(['system', 'local-user']);
+export const paperAuditActionSchema = z.enum([
+  'cancel-attempt',
+  'cancel-response',
+  'sending',
+  'response',
+  'reconcile',
+  'restart',
+  'recovery-inspect',
+  'recovery-confirm',
+]);
+
+/** `/orders` 온디맨드 단건 감사 타임라인 항목 스키마 (`evidence`/`recovery` 원문 비노출). */
+export const auditTimelineEntrySchema = z.strictObject({
+  id: z.string().min(1).max(80),
+  at: z.iso.datetime(),
+  actor: paperAuditActorSchema,
+  action: paperAuditActionSchema,
+  before: paperOrderStatusSchema.nullable(),
+  after: paperOrderStatusSchema,
+  observedAt: z.iso.datetime().optional(),
+  tradeDate: z.string().regex(/^\d{8}$/).optional(),
+  recovered: z.boolean(),
+});
+export type AuditTimelineEntry = z.infer<typeof auditTimelineEntrySchema>;
+
+/** `GET /api/kis/audit?requestId=...&view=timeline` 엄격 응답 스키마 (최신 20건 시간순 + 전체 건수). */
+export const auditTimelineResponseSchema = z.strictObject({
+  audit: z.array(auditTimelineEntrySchema).max(20),
+  total: z.int().nonnegative(),
+});
+export type AuditTimelineResponse = z.infer<typeof auditTimelineResponseSchema>;
 
 export const dataStatusSchema = z.object({
   environment: z.enum(['demo', 'kis-paper']), source: z.enum(['synthetic', 'kis-rest']),

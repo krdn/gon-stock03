@@ -36,7 +36,7 @@ import type { StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
 import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts';
-import { orderHistory } from './order-history.ts';
+import { attachInstrumentNames, orderHistory, projectAuditTimeline } from './order-history.ts';
 import { MarketData } from './market-data.ts';
 import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
 
@@ -242,11 +242,50 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         catch { json(res, 500, { error: '지난 실행 목록을 읽지 못했습니다.' }); }
         return;
       }
-      if (path === '/api/kis/ledger' && req.method === 'GET') { const orders = store.displayPaperOrders(); json(res, 200, { orders, cancellation: paper.cancellation(orders), minimumRun: paper.approvalStatus(), strategyBudget: paper.strategyBudget() }); return; }
+      if (path === '/api/kis/ledger' && req.method === 'GET') {
+        try {
+          const cancellation = paper.cancellation(store.paperOrders());
+          const orders = attachInstrumentNames(store, store.displayPaperOrders());
+          json(res, 200, { orders, cancellation, minimumRun: paper.approvalStatus(), strategyBudget: paper.strategyBudget() });
+        } catch {
+          json(res, 500, { error: '주문 원장을 읽지 못했습니다.' });
+        }
+        return;
+      }
       if (path === '/api/kis/capabilities' && req.method === 'GET') { json(res, 200, paperCapabilities); return; }
       if (path === '/api/kis/audit' && req.method === 'GET') {
-        const id = idInput.parse({ id: new URL(req.url!, 'http://127.0.0.1').searchParams.get('requestId') }).id;
-        json(res, 200, { audit: store.paperAudit(id) }); return;
+        const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
+        const rawSearch = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : '';
+        const segments = rawSearch.length > 0 ? rawSearch.split('&') : [];
+        const params = parsedUrl.searchParams;
+        const keysValid =
+          segments.length > 0 &&
+          segments.every(seg => seg.length > 0) &&
+          [...params.keys()].every(key => key === 'requestId' || key === 'view');
+        const requestIds = params.getAll('requestId');
+        const views = params.getAll('view');
+        if (
+          !keysValid ||
+          requestIds.length !== 1 ||
+          requestIds[0].trim().length === 0 ||
+          views.length > 1 ||
+          (views.length === 1 && views[0] !== 'timeline')
+        ) {
+          json(res, 400, { error: '입력값을 확인하세요. 범위·필수 항목 또는 단기/장기 기간이 올바르지 않습니다.' });
+          return;
+        }
+        const id = idInput.parse({ id: requestIds[0] }).id;
+        try {
+          const rawAudit = store.paperAudit(id);
+          if (views.length === 0) {
+            json(res, 200, { audit: rawAudit });
+            return;
+          }
+          json(res, 200, projectAuditTimeline(rawAudit, id));
+        } catch {
+          json(res, 500, { error: '감사 이력을 읽지 못했습니다.' });
+        }
+        return;
       }
       if (path === '/api/data/master' && req.method === 'GET') { json(res, 200, store.masterData()); return; }
       if (path === '/api/data/sync' && req.method === 'GET') {
