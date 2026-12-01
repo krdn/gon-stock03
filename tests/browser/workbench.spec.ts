@@ -69,7 +69,7 @@ test('manual order is confirmed, filled later, and reflected in portfolio; watch
   await page.goto('/trade?mode=demo'); await page.getByLabel('주문 가격 (원)').fill('80000'); await page.getByLabel('주문 수량 (주)').fill('1');
   await page.getByRole('button', { name: '매수 주문 확인' }).click(); await expect(page.getByRole('dialog')).toBeVisible();
   await page.getByRole('button', { name: '데모 주문 접수', exact: true }).click(); await expect(page.getByRole('dialog')).not.toBeVisible();
-  await page.goto('/orders'); await expect(page.getByText('접수 · 미체결', { exact: true })).toBeVisible();
+  await page.goto('/orders?view=demo'); await expect(page.getByText('접수 · 미체결', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '다음 데모 봉 재생' }).click(); await expect(page.getByRole('cell', { name: '체결', exact: true })).toBeVisible();
   await page.goto('/portfolio'); await page.getByRole('button', { name: '로컬 DEMO', exact: true }).click(); await expect(page.getByRole('row').filter({ hasText: '삼성전자' })).toContainText('31주');
   await page.goto('/watchlist'); await page.getByRole('button', { name: 'NAVER 관심 해제', exact: true }).click();

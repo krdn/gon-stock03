@@ -9,7 +9,7 @@ test('orders searches DEMO name/code together with status and displays fills and
     { id: 'filled-id', requestId: 'filled-request', code: '000660', side: 'sell', qty: 1, price: 100000, filledPrice: 101000, status: 'filled', createdAt: '2026-11-15T01:00:00Z', filledAt: '2026-11-15T01:01:00Z', source: 'manual', fee: 16 },
   ];
   await page.route('**/api/state', route => route.fulfill({ json: state }));
-  await page.goto('/orders');
+  await page.goto('/orders?view=demo');
   await page.getByLabel('주문 종목 검색').fill('삼성');
   await expect(page.getByRole('table')).toContainText('pending-id'); await expect(page.getByRole('table')).not.toContainText('filled-id');
   await expect(page.getByRole('table')).toContainText('접수 · 미체결');
@@ -25,14 +25,20 @@ test('KIS ledger is read-only, separates status and dates and links without any 
   const state = snapshot(); const posts: string[] = []; let reads = 0;
   page.on('request', r => { if (r.method() === 'POST') posts.push(r.url()); });
   await page.route('**/api/state', route => route.fulfill({ json: state }));
-  await page.route('**/api/kis/ledger', route => { reads++; return route.fulfill({ json: { orders: [paper, { ...paper, requestId: '22222222-2222-4222-8222-222222222222', status: 'unknown', brokerId: undefined, filled: 0, remaining: 3 }] } }); });
-  await page.goto('/orders'); await page.getByRole('button', { name: 'KIS 모의 원장', exact: true }).click();
+  await page.route('**/api/kis/ledger', route => { reads++; return route.fulfill({ json: { orders: [
+    paper,
+    { ...paper, requestId: '22222222-2222-4222-8222-222222222222', status: 'unknown', brokerId: undefined, filled: 0, remaining: 3 },
+    { ...paper, requestId: '33333333-3333-4333-8333-333333333334', status: 'filled', filled: 2, remaining: 0, qty: 2, fillAmount: 141_000, executionObservedAt: '2026-11-15T01:05:00.000Z' },
+  ] } }); });
+  await page.goto('/orders'); await expect(page.getByRole('button', { name: 'KIS 모의 원장', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('table')).toContainText('부분체결');
+  await expect(page.getByRole('table')).toContainText('70,500원');
   await page.locator('tbody summary').first().click();
   await expect(page.getByText('20261115', { exact: true }).first()).toBeVisible();
   await expect(page.getByRole('table')).toContainText('00001234');
+  await expect(page.getByRole('table').getByRole('row').filter({ hasText: paper.requestId })).toContainText('미확인');
   await page.locator('summary').filter({ hasText: '원장 정보' }).click();
-  await expect(page.getByText('평균 체결가·수수료는 현재 원장에 미제공')).toBeVisible();
+  await expect(page.getByText('수수료는 현재 KIS 원장에 미제공입니다.')).toBeVisible();
   await expect(page.getByText('로컬 원장 읽기 완료', { exact: false })).toBeVisible();
   await expect(page.getByRole('table')).not.toContainText('not for display');
   await page.getByLabel('상태 필터').selectOption('unknown');
@@ -73,7 +79,7 @@ test('duplicate DEMO cancel sends once and a fill racing ahead is shown after th
   await page.route('**/api/state', route => route.fulfill({ json: state }));
   let posts = 0; let release!: () => void; const pending = new Promise<void>(resolve => { release = resolve; });
   await page.route('**/api/orders/cancel', async route => { posts++; await pending; await route.fulfill({ status: 400, json: { error: '미체결 주문만 취소할 수 있습니다.' } }); });
-  await page.goto('/orders');
+  await page.goto('/orders?view=demo');
   await page.getByRole('table').getByRole('button', { name: '취소', exact: true }).evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
   await expect.poll(() => posts).toBe(1);
   state.orders[0].status = 'filled'; state.orders[0].filledPrice = 75000; state.orders[0].fee = 12; state.revision++;
@@ -93,7 +99,9 @@ test('switching environments discards an older ledger response and first-read fa
     if (reads === 2) { await pending; await route.fulfill({ json: { orders: [paper] } }); return; }
     await route.fulfill({ json: { orders: [{ ...paper, brokerId: '00005678', status: 'filled', filled: 3, remaining: 0 }] } });
   });
-  await page.goto('/orders'); await page.getByRole('button', { name: 'KIS 모의 원장', exact: true }).click();
+  await page.goto('/orders?view=demo');
+  await expect(page.getByText('아직 주문이 없습니다')).toBeVisible();
+  await page.getByRole('button', { name: 'KIS 모의 원장', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('원장을 읽지 못했습니다');
   await expect(page.getByText('저장된 KIS 주문이 없습니다')).toHaveCount(0);
   await page.getByRole('button', { name: '원장 다시 읽기' }).click(); await expect.poll(() => reads).toBe(2);
@@ -180,7 +188,8 @@ test('history restores navigation, supports private identifier search and shows 
   await expect(list.getByRole('listitem')).toHaveCount(2);
   await expect(search).toHaveValue(''); expect(page.url()).not.toContain('status=');
   await page.goto('/orders?view=bad&status=bad');
-  await expect(page.getByRole('button', { name:'DEMO 주문', exact:true })).toHaveAttribute('aria-pressed','true');
+  await expect(page.getByRole('button', { name: 'KIS 모의 원장', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: '현재 원장', exact: true })).toHaveAttribute('aria-pressed', 'true');
   expect(writes).toEqual([]);
 });
 
@@ -243,7 +252,7 @@ test('DEMO distinguishes first-read failure, confirmed empty and stale orders, a
     await firstResponse;
     return online ? r.fulfill({ json: state }) : r.fulfill({ status: 503, json: {} });
   });
-  await page.goto('/orders?status=pending');
+  await page.goto('/orders?view=demo&status=pending');
   await expect(page.getByText('DEMO 주문 확인 중…')).toBeVisible();
   await expect(page.getByText(/DEMO 주문 내역 미확인/)).toHaveCount(0);
   await expect(page.getByRole('searchbox')).toHaveCount(0);
@@ -291,7 +300,7 @@ test('current order actions, keyboard details and read time stay separate from t
     }
     return route.abort();
   });
-  await page.goto('/orders');
+  await page.goto('/orders?view=demo');
   await expect(page.getByText('아직 주문이 없습니다')).toBeVisible();
   const view = page.getByRole('button', { name: 'KIS 모의 원장', exact: true });
   await view.focus(); await page.keyboard.press('Enter');
@@ -343,7 +352,7 @@ test('orders 4-tab WAI-ARIA help supports keyboard navigation, restores focus an
   await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
   await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [paper] } }));
   await page.route('**/api/kis/history', route => route.fulfill({ json: { sourceCount: 1, unavailable: [], orders: [paper] } }));
-  await page.goto('/orders');
+  await page.goto('/orders?view=demo');
 
   const toggle = page.getByRole('button', { name: '사용방법 도움말' });
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
@@ -434,7 +443,7 @@ test('DEMO supports side/source sub-filters, pagination over 20 rows, pending re
   }, {
     code: '005930', side: 'buy', qty: 2, price: 70000, requestId: matchedReqId,
   });
-  await page.goto('/orders');
+  await page.goto('/orders?view=demo');
 
   // 페이지네이션: 기본 20건씩 (thead 1 + tbody 20 = 21 rows)
   const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
@@ -597,7 +606,7 @@ test('orders page has zero horizontal overflow across 1440, 768, 390 and 320 vie
   await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [paper] } }));
   await page.route('**/api/kis/history', route => route.fulfill({ json: { sourceCount: 1, unavailable: [], orders: [paper] } }));
 
-  await page.goto('/orders');
+  await page.goto('/orders?view=demo');
   await page.getByRole('button', { name: '사용방법 도움말' }).click();
 
   for (const [width, height] of [[1440, 900], [768, 1024], [390, 844], [320, 740]]) {
@@ -652,7 +661,7 @@ test('DEMO guards unpriced fills, cancelled residual filledPrice, daily loss blo
     code: '005930', side: 'buy', qty: 2, price: 70000, requestId: conflictReqId,
   });
 
-  await page.goto('/orders');
+  await page.goto('/orders?view=demo');
 
   // Major 1: unpriced filled order excluded from total + explicit note
   const hub = page.getByRole('region', { name: '주문·체결 분석 및 원장 진단 허브' });
@@ -777,4 +786,973 @@ test('P2 DEMO order ledger displays MARKET badge, revisedAt timestamp, and sell 
   await expect(revRow).toContainText('최근 정정 (KST)');
 
   await expect(page.getByRole('region', { name: '주문·체결 분석 및 원장 진단 허브' })).toContainText('누적 거래세 1,456원');
+});
+
+
+test('PR-2 DEMO inline revise pins expectedRevisedAt, handles both 409 codes, blocks duplicate submits and marks network failure unconfirmed', async ({ page }) => {
+  const initialCreatedAt = '2026-11-30T01:00:00.000Z';
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-rev-target',
+      requestId: 'req-rev-target',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      status: 'pending',
+      createdAt: initialCreatedAt,
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+
+  const revisePayloads: Record<string, unknown>[] = [];
+  let reviseMode: 'ok' | 'conflict' | 'not-pending' | 'network-fail' = 'ok';
+  let releasePending!: () => void;
+  let holdPending = false;
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/revise', async route => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    revisePayloads.push(body);
+    if (holdPending) {
+      await new Promise<void>(resolve => { releasePending = resolve; });
+    }
+    if (reviseMode === 'network-fail') {
+      await route.abort('failed');
+      return;
+    }
+    if (reviseMode === 'conflict') {
+      await route.fulfill({ status: 409, json: { code: 'demo-order-revision-conflict', error: '이미 변경된 주문입니다.' } });
+      return;
+    }
+    if (reviseMode === 'not-pending') {
+      await route.fulfill({ status: 409, json: { code: 'demo-order-not-pending', error: '미체결 지정가 주문만 정정할 수 있습니다.' } });
+      return;
+    }
+    state.orders[0] = {
+      ...state.orders[0],
+      price: Number(body.price),
+      qty: Number(body.qty),
+      revisedAt: '2026-11-30T01:05:00.000Z',
+    };
+    state.revision += 1;
+    await route.fulfill({ json: { order: state.orders[0], message: '미체결 데모 주문을 정정했습니다.' } });
+  });
+
+  await page.goto('/orders?view=demo');
+  const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+  const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+
+  // Esc 키로 인라인 정정 닫고 정정 버튼으로 포커스 복귀
+  await reviseBtn.click();
+  await expect(page.getByRole('form', { name: /인라인 정정/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('form', { name: /인라인 정정/ })).toHaveCount(0);
+  await expect(reviseBtn).toBeFocused();
+
+  // 1) 동기 이중 클릭 차단 + 토큰 고정 전송 + 성공
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('71000');
+  await page.getByLabel('정정 수량 (주)').fill('3');
+  holdPending = true;
+  await page.getByRole('button', { name: '정정 확인', exact: true }).evaluate((btn: HTMLButtonElement) => {
+    btn.click();
+    btn.click();
+  });
+  await expect.poll(() => revisePayloads.length).toBe(1);
+  holdPending = false;
+  releasePending();
+  await expect(page.getByText('미체결 데모 주문을 정정했습니다.')).toBeVisible();
+  expect(revisePayloads[0].expectedRevisedAt).toBe(initialCreatedAt);
+  expect(typeof revisePayloads[0].requestId).toBe('string');
+  expect(revisePayloads.length).toBe(1);
+
+  // 2) 409 demo-order-revision-conflict: 편집 닫기 + 이유 표시 + 자동 재시도 0회
+  reviseMode = 'conflict';
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('72000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('이미 변경된 주문');
+  await expect(page.getByRole('alert')).toContainText('동시 정정 충돌(409)');
+  await expect(page.getByRole('form', { name: /인라인 정정/ })).toHaveCount(0);
+  expect(revisePayloads.length).toBe(2);
+  expect(revisePayloads[1].expectedRevisedAt).toBe('2026-11-30T01:05:00.000Z');
+
+  // 3) 409 demo-order-not-pending 구분
+  reviseMode = 'not-pending';
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('73000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('미체결 지정가 주문만 정정');
+  await expect(page.getByRole('form', { name: /인라인 정정/ })).toHaveCount(0);
+  expect(revisePayloads.length).toBe(3);
+
+  // 4) 네트워크 실패: '정정 결과 미확인 (확인 필요)' 표시 + 편집 닫기 + 자동 재전송 0회
+  reviseMode = 'network-fail';
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('74000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+  await expect(page.getByRole('alert')).not.toContainText('정정하지 못했습니다');
+  await expect(page.getByRole('form', { name: /인라인 정정/ })).toHaveCount(0);
+  expect(revisePayloads.length).toBe(4);
+});
+
+test('PR-2 KIS on-demand audit timeline uses view=timeline, rejects raw responses strictly and never calls audit in history', async ({ page }) => {
+  const auditRequests: string[] = [];
+  const posts: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'POST') posts.push(req.url());
+  });
+
+  const morningOrder = {
+    ...paper,
+    requestId: '77777777-7777-4777-8777-777777777777',
+    code: '005930',
+    instrumentName: '삼성전자',
+    origin: 'morning',
+    status: 'filled',
+    filled: 3,
+    remaining: 0,
+    fillAmount: 211_500,
+    lastMatchedAt: '2026-11-15T01:05:20.000Z',
+    executionObservedAt: '2026-11-15T01:05:18.000Z',
+  };
+  const legacyOrder = {
+    ...paper,
+    requestId: '88888888-8888-4888-8888-888888888888',
+    code: '000660',
+    status: 'filled',
+    filled: 2,
+    remaining: 0,
+    qty: 2,
+  };
+
+  let auditMode: 'valid' | 'raw-leak' = 'valid';
+  await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [morningOrder, legacyOrder] } }));
+  await page.route('**/api/kis/history', route => route.fulfill({ json: { sourceCount: 1, unavailable: [], orders: [morningOrder] } }));
+  await page.route('**/api/kis/audit*', route => {
+    auditRequests.push(route.request().url());
+    if (auditMode === 'raw-leak') {
+      return route.fulfill({
+        json: {
+          total: 1,
+          audit: [
+            {
+              id: 'aud-leak',
+              at: '2026-11-15T01:05:20.000Z',
+              actor: 'system',
+              action: 'reconcile',
+              before: 'accepted',
+              after: 'filled',
+              recovered: false,
+              evidence: { secret: 'CANARY_AUDIT_RAW_LEAK' },
+            },
+          ],
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        total: 25,
+        audit: [
+          {
+            id: 'aud-1',
+            at: '2026-11-15T01:05:20.000Z',
+            actor: 'system',
+            action: 'reconcile',
+            before: 'accepted',
+            after: 'filled',
+            observedAt: '2026-11-15T01:05:18.000Z',
+            tradeDate: '20261115',
+            recovered: false,
+          },
+        ],
+      },
+    });
+  });
+
+  await page.goto('/orders');
+  const table = page.getByRole('table', { name: '현재 KIS 주문 목록' });
+  const morningRow = table.getByRole('row').filter({ hasText: morningOrder.requestId });
+  const legacyRow = table.getByRole('row').filter({ hasText: legacyOrder.requestId });
+
+  // 평균 체결단가(70,500원), 장전 포트폴리오, 구형 DB 출처 미확인 표시
+  await expect(morningRow).toContainText('70,500원');
+  await expect(morningRow).toContainText('장전 포트폴리오');
+  await expect(legacyRow).toContainText('출처 미확인');
+  await expect(legacyRow).toContainText('미확인');
+
+  // 화면 진입 및 상세 펼치기만으로는 감사 API 호출 0회
+  await morningRow.locator('summary').click();
+  expect(auditRequests).toEqual([]);
+
+  // 명시적 '감사 이력 보기' 클릭 시에만 view=timeline 호출
+  const auditBtn = morningRow.getByRole('button', { name: '감사 이력 보기', exact: true });
+  await auditBtn.click();
+  await expect.poll(() => auditRequests.length).toBe(1);
+  expect(auditRequests[0]).toContain('view=timeline');
+  expect(auditRequests[0]).toContain(encodeURIComponent(morningOrder.requestId));
+  await expect(morningRow.getByRole('region', { name: /단건 감사 타임라인/ })).toContainText('전체 25건 중 최신 1건');
+  await expect(morningRow.getByRole('region', { name: /단건 감사 타임라인/ })).toContainText('KIS 원장 대조');
+
+  // Esc로 감사 타임라인 닫기 및 트리거 버튼 포커스 복귀
+  await page.keyboard.press('Escape');
+  await expect(morningRow.getByRole('region', { name: /단건 감사 타임라인/ })).toHaveCount(0);
+  await expect(auditBtn).toBeFocused();
+
+  // strict 검증 실패 응답(raw evidence 포함) 차단: 카나리 DOM 비노출 + raw 재조회 0회
+  auditMode = 'raw-leak';
+  await legacyRow.locator('summary').click();
+  await legacyRow.getByRole('button', { name: '감사 이력 보기', exact: true }).click();
+  await expect(legacyRow.getByRole('alert')).toContainText('감사 이력 조회 불가');
+  await expect(page.locator('body')).not.toContainText('CANARY_AUDIT_RAW_LEAK');
+  expect(auditRequests.length).toBe(2);
+
+  // 지난 KIS 실행 기록에서는 감사 버튼·호출 0회
+  await page.getByRole('button', { name: '지난 KIS 실행 기록', exact: true }).click();
+  const historyList = page.getByRole('list', { name: '지난 주문 목록' });
+  await historyList.locator('summary').first().click();
+  await expect(historyList).toContainText('이 실행의 감사 이력은 조회할 수 없습니다.');
+  await expect(historyList.getByRole('button', { name: /감사 이력/ })).toHaveCount(0);
+  expect(auditRequests.length).toBe(2);
+  expect(posts).toEqual([]);
+});
+
+test('PR-2 local CSV/JSON export keeps zero canaries, zero POSTs, keyboard shortcuts and 4-viewport 3-2-1 hub layout', async ({ page }) => {
+  const posts: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'POST') posts.push(req.url());
+  });
+
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-exp-1',
+      requestId: 'CANARY_DEMO_REQ_ID',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      status: 'pending',
+      createdAt: '2026-11-15T01:00:00.000Z',
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+  const poisonedPaper = {
+    ...paper,
+    requestId: 'CANARY_KIS_REQ_ID',
+    brokerId: '00998877',
+    organization: 'CANARY_ORG_NUM',
+    message: 'CANARY_RAW_MSG',
+    sourceLabel: 'CANARY_PATH_LABEL',
+    instrumentName: '=CMD_TEST',
+    origin: 'morning',
+    status: 'filled',
+    filled: 2,
+    remaining: 0,
+    qty: 2,
+    fillAmount: 140_000,
+  };
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [poisonedPaper] } }));
+  await page.route('**/api/kis/history', route => route.fulfill({ json: { sourceCount: 1, unavailable: ['CANARY_UNAVAIL'], orders: [poisonedPaper] } }));
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/orders');
+  await expect(page.locator('.connection-link')).toHaveText('로컬 서버 연결');
+  await expect(page.getByRole('searchbox')).toBeVisible();
+
+  // `/` 키로 검색창 포커스, `?` 키로 도움말 열기, `Esc`로 도움말 닫기 및 포커스 복귀
+  await page.keyboard.press('/');
+  await expect(page.getByRole('searchbox')).toBeFocused();
+  await page.getByRole('searchbox').blur();
+  await page.keyboard.press('?');
+  await expect(page.getByRole('region', { name: '주문·체결 사용방법 도움말' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('region', { name: '주문·체결 사용방법 도움말' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '사용방법 도움말' })).toBeFocused();
+
+  // CSV / JSON 다운로드 검증 (카나리 0건 + 수식 방어 + POST 0건)
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '필터 결과 CSV 내보내기' }).click(),
+  ]);
+  expect(csvDownload.suggestedFilename()).toMatch(/^orders-kis-\d{8}-\d{6}\.csv$/);
+  const csvPath = await csvDownload.path();
+  const fs = await import('node:fs');
+  const csvText = fs.readFileSync(csvPath!, 'utf8');
+  for (const canary of ['CANARY_KIS_REQ_ID', '00998877', 'CANARY_ORG_NUM', 'CANARY_RAW_MSG', 'CANARY_PATH_LABEL']) {
+    expect(csvText).not.toContain(canary);
+  }
+  expect(csvText).toContain(`"'=CMD_TEST"`);
+
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '필터 결과 JSON 내보내기' }).click(),
+  ]);
+  expect(jsonDownload.suggestedFilename()).toMatch(/^orders-kis-\d{8}-\d{6}\.json$/);
+  const jsonText = fs.readFileSync((await jsonDownload.path())!, 'utf8');
+  for (const canary of ['CANARY_KIS_REQ_ID', '00998877', 'CANARY_ORG_NUM', 'CANARY_RAW_MSG', 'CANARY_PATH_LABEL']) {
+    expect(jsonText).not.toContain(canary);
+  }
+
+  // 1440px 3개 환경 모두 하단 진단 허브 3열 확인
+  const getHubCols = () =>
+    page.locator('.orders-hub-grid').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length);
+
+  expect(await getHubCols()).toBe(3);
+  await page.getByRole('button', { name: '지난 KIS 실행 기록', exact: true }).click();
+  await expect(page.getByRole('list', { name: '지난 주문 목록' })).toBeVisible();
+  expect(await getHubCols()).toBe(3);
+  await page.getByRole('button', { name: 'DEMO 주문', exact: true }).click();
+  await expect(page.getByRole('table', { name: 'DEMO 주문 목록' })).toBeVisible();
+  expect(await getHubCols()).toBe(3);
+
+  // 768px -> 2열, 390px -> 1열, 320px -> 1열 + 가로 오버플로 0px + 폰트 >= 11px + 모바일 터치 >= 44px
+  for (const [width, height, expectedCols] of [
+    [1440, 900, 3],
+    [768, 1024, 2],
+    [390, 844, 1],
+    [320, 740, 1],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    expect(await getHubCols()).toBe(expectedCols);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    const minFontInfo = await page.locator('main.compact-orders').evaluate(main => {
+      let min = Infinity;
+      let sample = '';
+      const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!node.textContent?.trim()) continue;
+        const el = node.parentElement;
+        if (!el || el.closest('.sr-only, [hidden]')) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        const size = parseFloat(getComputedStyle(el).fontSize);
+        if (Number.isFinite(size) && size < min) {
+          min = size;
+          sample = `${el.tagName}.${el.className}:${node.textContent.trim().slice(0, 20)}`;
+        }
+      }
+      return { min, sample };
+    });
+    expect(minFontInfo.min, `width=${width} smallest=${minFontInfo.sample}`).toBeGreaterThanOrEqual(11);
+  }
+
+  // 390px 모바일 주요 버튼 터치 높이 >= 44px 확인
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const btn of [
+    page.getByRole('button', { name: 'KIS 모의 원장', exact: true }),
+    page.getByRole('button', { name: 'DEMO 주문', exact: true }),
+    page.getByRole('button', { name: '사용방법 도움말' }),
+    page.getByRole('table').getByRole('button', { name: '취소', exact: true }),
+  ]) {
+    const box = await btn.boundingBox();
+    expect(box!.height).toBeGreaterThanOrEqual(44);
+  }
+
+  expect(posts).toEqual([]);
+});
+
+test('PR-2 M1 DEMO mutation shares global lock, Esc lock during submit, navigation feedback persistence and freshness gate', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-m1-1',
+      requestId: 'req-demo-m1-1',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      status: 'pending',
+      createdAt: '2026-11-30T01:00:00.000Z',
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+
+  let revisePosts = 0;
+  let cancelPosts = 0;
+  let holdState = false;
+  const stateResolvers: Array<() => void> = [];
+  let releaseRevise!: () => void;
+  const revisePending = new Promise<void>(resolve => { releaseRevise = resolve; });
+
+  await page.route('**/api/state', async route => {
+    if (holdState) {
+      await new Promise<void>(resolve => { stateResolvers.push(resolve); });
+    }
+    await route.fulfill({ json: state });
+  });
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [paper] } }));
+  await page.route('**/api/orders/revise', async route => {
+    revisePosts += 1;
+    await revisePending;
+    await route.abort('failed');
+  });
+  await page.route('**/api/orders/cancel', async route => {
+    cancelPosts += 1;
+    await route.fulfill({ json: { message: '미체결 주문을 취소했습니다.' } });
+  });
+
+  await page.goto('/orders?view=demo');
+  const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+  await table.getByRole('button', { name: '정정', exact: true }).click();
+  await page.getByLabel('정정 가격 (원)').fill('71000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect.poll(() => revisePosts).toBe(1);
+
+  // 전송 중 Esc는 인라인 정정 폼을 닫지 않음
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('form', { name: /인라인 정정/ })).toBeVisible();
+
+  // 응답 보류 중 KIS -> DEMO 재진입해도 전역 잠금 유지, 취소 중복 POST 0건
+  await page.getByRole('button', { name: 'KIS 모의 원장', exact: true }).click();
+  await expect(page.getByRole('table', { name: '현재 KIS 주문 목록' })).toBeVisible();
+  await page.getByRole('button', { name: 'DEMO 주문', exact: true }).click();
+  await expect(table).toBeVisible();
+  const cancelBtn = table.getByRole('button', { name: '취소', exact: true });
+  await expect(cancelBtn).toBeDisabled();
+  await cancelBtn.evaluate((btn: HTMLButtonElement) => btn.click());
+  expect(cancelPosts).toBe(0);
+  expect(revisePosts).toBe(1);
+
+  // /risk 화면 이탈 중 네트워크 실패 시 전역 토스트 표시 + SPA 복귀 시 결과 안내 유지(중복 alert 없음)
+  await page.getByRole('link', { name: '긴급정지 관리' }).click();
+  await expect(page).toHaveURL(/\/risk$/);
+  releaseRevise();
+  await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/orders\?view=demo/);
+  await expect(page.getByRole('alert')).toHaveCount(1);
+  await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+  await expect(cancelBtn).toBeEnabled();
+
+  // visibilitychange 직후(React 재렌더 전 동기 클릭 포함) stale 신선도 게이트로 POST 0건 차단
+  holdState = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    const tableEl = document.querySelector('table[aria-label="DEMO 주문 목록"]');
+    const buttons = Array.from(tableEl?.querySelectorAll('button') ?? []) as HTMLButtonElement[];
+    const cancel = buttons.find(b => b.textContent?.trim() === '취소');
+    cancel?.click();
+  });
+  await expect(page.getByRole('alert')).toContainText('최신 로컬 상태를 확인한 뒤 다시 시도하세요.');
+  expect(cancelPosts).toBe(0);
+  holdState = false;
+  for (const resolve of stateResolvers) resolve();
+});
+
+test('PR-2 M2 KIS concurrent audit timelines resolve out-of-order, time out at 8s, interrupt on ledger reload and ignore collapsed details on Esc', async ({ page }) => {
+  await page.clock.install();
+  const reqA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const reqB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const orderA = { ...paper, requestId: reqA, code: '005930', instrumentName: '삼성전자', brokerId: '00001001' };
+  const orderB = { ...paper, requestId: reqB, code: '000660', instrumentName: 'SK하이닉스', brokerId: '00002002' };
+
+  let stateNow = Date.now();
+  let stateRev = 1;
+  await page.route('**/api/state', route => {
+    stateNow += 1000;
+    const base = snapshot();
+    base.revision = ++stateRev;
+    base.status.observedAt = new Date(stateNow).toISOString();
+    base.status.lastSuccessAt = new Date(stateNow).toISOString();
+    return route.fulfill({ json: base });
+  });
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [orderA, orderB] } }));
+
+  let modeA: 'deferred' | 'hang' = 'deferred';
+  let releaseA!: () => void;
+  let releaseB!: () => void;
+  const pendingA = new Promise<void>(resolve => { releaseA = resolve; });
+  const pendingB = new Promise<void>(resolve => { releaseB = resolve; });
+  const hangResolvers: Array<() => void> = [];
+
+  await page.route('**/api/kis/audit*', async route => {
+    const url = new URL(route.request().url());
+    const reqId = url.searchParams.get('requestId');
+    if (reqId === reqA) {
+      if (modeA === 'hang') {
+        await new Promise<void>(resolve => { hangResolvers.push(resolve); });
+        await route.abort('aborted').catch(() => {});
+        return;
+      }
+      await pendingA;
+      await route.fulfill({
+        json: {
+          total: 1,
+          audit: [
+            {
+              id: 'aud-a-1',
+              at: '2026-11-15T01:05:20.000Z',
+              actor: 'system',
+              action: 'reconcile',
+              before: 'accepted',
+              after: 'filled',
+              recovered: false,
+            },
+          ],
+        },
+      });
+      return;
+    }
+    await pendingB;
+    await route.fulfill({
+      json: {
+        total: 1,
+        audit: [
+          {
+            id: 'aud-b-1',
+            at: '2026-11-15T01:06:00.000Z',
+            actor: 'local-user',
+            action: 'cancel-attempt',
+            before: 'accepted',
+            after: 'cancelled',
+            recovered: false,
+          },
+        ],
+      },
+    });
+  });
+
+  try {
+    await page.goto('/orders');
+    const table = page.getByRole('table', { name: '현재 KIS 주문 목록' });
+    const rowA = table.getByRole('row').filter({ hasText: reqA });
+    const rowB = table.getByRole('row').filter({ hasText: reqB });
+
+    // A·B 동시 감사 조회 후 B 먼저, A 나중(역순) 응답 -> 둘 다 정상 완료(영구 로딩 없음)
+    await rowA.locator('summary').click();
+    await rowB.locator('summary').click();
+    await rowA.getByRole('button', { name: '감사 이력 보기', exact: true }).click();
+    await rowB.getByRole('button', { name: '감사 이력 보기', exact: true }).click();
+    await expect(rowA.getByText('감사 이력 읽는 중…')).toBeVisible();
+    await expect(rowB.getByText('감사 이력 읽는 중…')).toBeVisible();
+
+    releaseB();
+    await expect(rowB.getByRole('region', { name: /단건 감사 타임라인/ })).toContainText('한정 잔량 취소 시도');
+    releaseA();
+    await expect(rowA.getByRole('region', { name: /단건 감사 타임라인/ })).toContainText('KIS 원장 대조');
+    await expect(rowA.getByText('감사 이력 읽는 중…')).toHaveCount(0);
+
+    // Nit 1: A·B 상세를 접은 뒤 도움말 열고 Esc -> 접힌 상세 안의 감사 패널이 Esc를 가로채지 않음
+    await rowA.locator('summary').click();
+    await rowB.locator('summary').click();
+    await page.getByRole('button', { name: '사용방법 도움말' }).click();
+    await expect(page.getByRole('region', { name: '주문·체결 사용방법 도움말' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('region', { name: '주문·체결 사용방법 도움말' })).toHaveCount(0);
+
+    // A 8초 타임아웃 검증
+    modeA = 'hang';
+    await rowA.locator('summary').click();
+    await page.getByRole('button', { name: '원장 다시 읽기' }).click();
+    await rowA.getByRole('button', { name: '감사 이력 보기', exact: true }).click();
+    await expect(rowA.getByText('감사 이력 읽는 중…')).toBeVisible();
+    await page.clock.fastForward(8100);
+    await expect(rowA.getByRole('alert')).toContainText('감사 이력 조회 시간이 초과되었습니다(8초)');
+    await expect(rowA.getByRole('button', { name: '감사 이력 다시 조회' })).toBeVisible();
+
+    // 원장 재조회 시 로딩 중이던 감사 패널 유지 + 중단 안내 및 재조회 버튼 노출
+    await rowA.getByRole('button', { name: '감사 이력 다시 조회' }).click();
+    await expect(rowA.getByText('감사 이력 읽는 중…')).toBeVisible();
+    await page.getByRole('button', { name: '원장 다시 읽기' }).click();
+    await expect(rowA.getByRole('alert')).toContainText('원장이 갱신되어 감사 조회를 중단했습니다. 다시 조회해 주세요.');
+    await expect(rowA.getByRole('button', { name: '감사 이력 다시 조회' })).toBeVisible();
+  } finally {
+    for (const resolve of hangResolvers) resolve();
+  }
+});
+
+test('PR-2 M3 disconnected state guards KST period filter, disables export and marks KIS export as stale', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-m3-1',
+      requestId: 'req-demo-m3-1',
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      status: 'pending',
+      createdAt: '2026-11-15T01:00:00.000Z',
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+  let online = true;
+  await page.route('**/api/state', route =>
+    online ? route.fulfill({ json: state }) : route.fulfill({ status: 503, json: {} }),
+  );
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [paper] } }));
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/orders');
+  await expect(page.locator('.connection-link')).toHaveText('로컬 서버 연결');
+  await expect(page.getByRole('table', { name: '현재 KIS 주문 목록' })).toBeVisible();
+
+  // /api/state 503 단절 전환 (visibilitychange로 즉시 재조회 유도)
+  online = false;
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect(page.locator('.connection-link')).toHaveText('화면 미리보기');
+
+  // 단절 상태에서 KIS JSON/CSV 내보내기는 반드시 stale('이전 스냅샷') 표기
+  const fs = await import('node:fs');
+  const [jsonDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '필터 결과 JSON 내보내기' }).click(),
+  ]);
+  const exportedJson = JSON.parse(fs.readFileSync((await jsonDownload.path())!, 'utf8')) as {
+    snapshotState: string;
+    snapshotStateLabel: string;
+    periodFilter: string;
+  };
+  expect(exportedJson.snapshotState).toBe('stale');
+  expect(exportedJson.snapshotStateLabel).toBe('이전 스냅샷');
+  expect(exportedJson.periodFilter).toBe('all');
+
+  const [csvDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '필터 결과 CSV 내보내기' }).click(),
+  ]);
+  const exportedCsv = fs.readFileSync((await csvDownload.path())!, 'utf8');
+  expect(exportedCsv).toContain('스냅샷상태=이전 스냅샷(stale)');
+  expect(exportedCsv).toContain('기간필터=전체 기간(all)');
+
+  // 기준 시각 미확인 상태에서 '오늘 (KST)' 선택 시 전체 통과/0건 오표시 차단 + 내보내기 비활성화
+  await page.getByLabel('KST 기간 필터').selectOption('today');
+  await expect(page.getByText('기준 시각 미확인 — 서버 연결 확인 후 기간 필터를 적용할 수 있습니다.')).toBeVisible();
+  await expect(page.getByRole('table', { name: '현재 KIS 주문 목록' })).toHaveCount(0);
+  await expect(page.getByText('검색 조건에 맞는 주문이 없습니다')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '필터 결과 JSON 내보내기' })).toBeDisabled();
+
+  // 전체 기간으로 복귀 시 정상 복구
+  await page.getByRole('button', { name: '전체 기간으로 보기' }).click();
+  await expect(page.getByRole('table', { name: '현재 KIS 주문 목록' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeEnabled();
+
+  // DEMO 단절 상태에서도 동일 보호 확인
+  await page.getByRole('button', { name: 'DEMO 주문', exact: true }).click();
+  await expect(page.getByRole('table', { name: 'DEMO 주문 목록' })).toBeVisible();
+  await page.getByLabel('KST 기간 필터').selectOption('today');
+  await expect(page.getByText('기준 시각 미확인 — 서버 연결 확인 후 기간 필터를 적용할 수 있습니다.')).toBeVisible();
+  await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '필터 결과 JSON 내보내기' })).toBeDisabled();
+});
+
+test('PR-2 Astra M2 DEMO revise/cancel enforces strict HTTP 200 contract, restores focus and distinguishes refresh failure', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-m2-1',
+      requestId: 'req-demo-m2-1',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      status: 'pending',
+      createdAt: '2026-11-30T01:00:00.000Z',
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+
+  let stateOnline = true;
+  let reviseMode: 'malformed-error' | 'empty-obj' | 'valid-refresh-fail' = 'malformed-error';
+  let revisePosts = 0;
+  let cancelPosts = 0;
+
+  await page.route('**/api/state', route =>
+    stateOnline ? route.fulfill({ json: state }) : route.fulfill({ status: 503, json: {} }),
+  );
+  await page.route('**/api/orders/revise', async route => {
+    revisePosts += 1;
+    const req = route.request().postDataJSON() as { id: string; qty: number; price: number };
+    if (reviseMode === 'malformed-error') {
+      await route.fulfill({ status: 200, json: { error: 'malformed' } });
+      return;
+    }
+    if (reviseMode === 'empty-obj') {
+      await route.fulfill({ status: 200, json: {} });
+      return;
+    }
+    stateOnline = false;
+    await route.fulfill({
+      status: 200,
+      json: {
+        message: '미체결 데모 주문을 정정했습니다.',
+        order: { ...state.orders[0], id: req.id, qty: req.qty, price: req.price },
+      },
+    });
+  });
+  await page.route('**/api/orders/cancel', async route => {
+    cancelPosts += 1;
+    await route.fulfill({ status: 200, json: { error: 'malformed' } });
+  });
+
+  await page.goto('/orders?view=demo');
+  const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+  const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+  const cancelBtn = table.getByRole('button', { name: '취소', exact: true });
+
+  // 1) HTTP 200 {"error":"malformed"} -> 성공 미표시 + 결과 미확인 + 자동 재전송 0회 + 포커스 BODY 이탈 방지
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('71000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+  await expect(page.getByRole('alert')).not.toContainText('정정했습니다');
+  expect(revisePosts).toBe(1);
+  expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
+
+  // 2) HTTP 200 {} -> 결과 미확인 + 자동 재전송 0회
+  reviseMode = 'empty-obj';
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('72000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+  expect(revisePosts).toBe(2);
+
+  // 3) 취소 HTTP 200 {"error":"malformed"} -> 결과 미확인 + 자동 재전송 0회 + 포커스 BODY 이탈 방지
+  await cancelBtn.click();
+  await expect(page.getByRole('alert')).toContainText('취소 결과 미확인 (확인 필요)');
+  expect(cancelPosts).toBe(1);
+  expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
+
+  // 4) 유효 HTTP 200 직후 후속 refresh 실패(503) -> 확인 불가 구분 안내 + 자동 재전송 0회
+  reviseMode = 'valid-refresh-fail';
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('73000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
+  expect(revisePosts).toBe(3);
+});
+
+test('PR-2 R2 non-200 2xx(202) returns unconfirmed without retry, and submit disables orphan close button', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-r2-202',
+      requestId: 'req-demo-r2-202',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      status: 'pending',
+      createdAt: '2026-11-30T01:00:00.000Z',
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+
+  let revisePosts = 0;
+  let cancelPosts = 0;
+  let holdRevise = true;
+  let releaseRevise!: () => void;
+  const revisePending = new Promise<void>(resolve => { releaseRevise = resolve; });
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/revise', async route => {
+    revisePosts += 1;
+    const req = route.request().postDataJSON() as { id: string; qty: number; price: number };
+    if (holdRevise) await revisePending;
+    await route.fulfill({
+      status: 202,
+      json: {
+        message: '미체결 데모 주문을 정정했습니다.',
+        order: { ...state.orders[0], id: req.id, qty: req.qty, price: req.price },
+      },
+    });
+  });
+  await page.route('**/api/orders/cancel', async route => {
+    cancelPosts += 1;
+    await route.fulfill({
+      status: 202,
+      json: { message: '미체결 주문을 취소했습니다.' },
+    });
+  });
+
+  await page.goto('/orders?view=demo');
+  const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+  const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+  const cancelBtn = table.getByRole('button', { name: '취소', exact: true });
+
+  // 1) 정정 전송 중에는 인라인 '정정 취소' 및 필터 밖 '정정 닫기' 버튼 모두 비활성화(Opus N-4)
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('71000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect.poll(() => revisePosts).toBe(1);
+  await expect(page.getByRole('button', { name: '정정 취소', exact: true })).toBeDisabled();
+  await page.getByLabel('주문 종목 검색').fill('없는종목');
+  await expect(page.getByRole('button', { name: '정정 닫기', exact: true })).toBeDisabled();
+  await page.getByLabel('주문 종목 검색').fill('');
+
+  // 2) 정정 HTTP 202 Accepted + 비어있지 않은 message -> 성공 미표시 + 결과 미확인 + 재전송 0회
+  holdRevise = false;
+  releaseRevise();
+  await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+  await expect(page.getByRole('alert')).not.toContainText('정정했습니다');
+  expect(revisePosts).toBe(1);
+
+  // 3) 취소 HTTP 202 Accepted + 비어있지 않은 message -> 성공 미표시 + 결과 미확인 + 재전송 0회
+  await cancelBtn.click();
+  await expect(page.getByRole('alert')).toContainText('취소 결과 미확인 (확인 필요)');
+  await expect(page.getByRole('alert')).not.toContainText('취소했습니다');
+  expect(cancelPosts).toBe(1);
+});
+
+test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outcome (503 fail vs 200 ok)', async ({ page }) => {
+  await page.clock.install();
+  let stateNow = Date.now();
+  let stateRev = 1;
+  const order = {
+    id: 'demo-r2-race',
+    requestId: 'req-demo-r2-race',
+    code: '005930',
+    side: 'buy' as const,
+    qty: 2,
+    price: 70_000,
+    status: 'pending' as const,
+    createdAt: '2026-11-30T01:00:00.000Z',
+    source: 'manual',
+    fee: 0,
+    orderType: 'LIMIT' as const,
+  };
+  const makeFreshState = () => {
+    stateNow += 2000;
+    const base = snapshot();
+    base.revision = ++stateRev;
+    base.orders = [{ ...order }];
+    base.status.observedAt = new Date(stateNow).toISOString();
+    base.status.lastSuccessAt = new Date(stateNow).toISOString();
+    return base;
+  };
+
+  let racePhase: 'normal' | 'overtake-fail' | 'overtake-ok' = 'normal';
+  let postRefreshCount = 0;
+  let heldResolvers: Array<() => void> = [];
+
+  await page.route('**/api/state', async route => {
+    if (racePhase === 'normal') {
+      await route.fulfill({ json: makeFreshState() });
+      return;
+    }
+    postRefreshCount += 1;
+    const myIndex = postRefreshCount;
+    if (myIndex === 1) {
+      // 변경 직후 시작된 1차 GET을 보류시켜 3초 뒤 2차 폴링 GET에 추월당하게 만든다.
+      await new Promise<void>(resolve => { heldResolvers.push(resolve); });
+      if (racePhase === 'overtake-fail') {
+        await route.fulfill({ json: makeFreshState() });
+      } else {
+        await route.fulfill({ status: 503, json: {} });
+      }
+      return;
+    }
+    if (racePhase === 'overtake-fail') {
+      await route.fulfill({ status: 503, json: {} });
+      return;
+    }
+    await route.fulfill({ json: makeFreshState() });
+  });
+
+  await page.route('**/api/orders/revise', async route => {
+    const req = route.request().postDataJSON() as { id: string; qty: number; price: number };
+    order.price = req.price;
+    order.qty = req.qty;
+    postRefreshCount = 0;
+    await route.fulfill({
+      status: 200,
+      json: {
+        message: '미체결 데모 주문을 정정했습니다.',
+        order: { ...order },
+      },
+    });
+  });
+
+  try {
+    await page.goto('/orders?view=demo');
+    const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+    const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+    await expect(reviseBtn).toBeEnabled();
+
+    // 케이스 1: 추월한 최신 GET이 503 실패 -> 1차 GET이 ignored 되어도 refreshFailed=true 경고 표시
+    racePhase = 'overtake-fail';
+    await reviseBtn.click();
+    await page.getByLabel('정정 가격 (원)').fill('71000');
+    await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+    await expect.poll(() => postRefreshCount).toBe(1);
+    await page.clock.fastForward(3100);
+    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
+    for (const resolve of heldResolvers.splice(0)) resolve();
+    await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
+
+    // 정상 연결 복구
+    racePhase = 'normal';
+    await page.getByRole('button', { name: '다시 확인' }).click();
+    await expect(reviseBtn).toBeEnabled();
+
+    // 케이스 2: 추월한 최신 GET이 200 성공 -> 1차 GET이 ignored 되어도 refreshFailed=false 정상 완료 표시
+    racePhase = 'overtake-ok';
+    await reviseBtn.click();
+    await page.getByLabel('정정 가격 (원)').fill('72000');
+    await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+    await expect.poll(() => postRefreshCount).toBe(1);
+    await page.clock.fastForward(3100);
+    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
+    for (const resolve of heldResolvers.splice(0)) resolve();
+    await expect(page.locator('.orders-action-feedback.is-success')).toContainText('미체결 데모 주문을 정정했습니다.');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  } finally {
+    for (const resolve of heldResolvers) resolve();
+  }
+});
+
+test('PR-2 R2 closed loading audit panel stays closed on ledger reload (Opus N-1)', async ({ page }) => {
+  const reqA = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const orderA = { ...paper, requestId: reqA, code: '005930', instrumentName: '삼성전자', brokerId: '00003003' };
+  const hangResolvers: Array<() => void> = [];
+
+  await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [orderA] } }));
+  await page.route('**/api/kis/audit*', async route => {
+    await new Promise<void>(resolve => { hangResolvers.push(resolve); });
+    await route.abort('aborted').catch(() => {});
+  });
+
+  try {
+    await page.goto('/orders');
+    const rowA = page.getByRole('table', { name: '현재 KIS 주문 목록' }).getByRole('row').filter({ hasText: reqA });
+    await rowA.locator('summary').click();
+    await rowA.getByRole('button', { name: '감사 이력 보기', exact: true }).click();
+    await expect(rowA.getByText('감사 이력 읽는 중…')).toBeVisible();
+
+    // 로딩 중 사용자가 감사 패널을 닫은 뒤 원장 재조회 -> 닫힌 상태가 강제 재오픈되지 않음
+    await rowA.getByRole('button', { name: '감사 이력 닫기', exact: true }).click();
+    await expect(rowA.getByRole('region', { name: /단건 감사 타임라인/ })).toHaveCount(0);
+    await page.getByRole('button', { name: '원장 다시 읽기' }).click();
+    await expect(rowA.getByRole('region', { name: /단건 감사 타임라인/ })).toHaveCount(0);
+    await expect(rowA.getByRole('button', { name: '감사 이력 보기', exact: true })).toHaveAttribute('aria-expanded', 'false');
+  } finally {
+    for (const resolve of hangResolvers) resolve();
+  }
 });

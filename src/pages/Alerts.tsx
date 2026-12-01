@@ -128,7 +128,7 @@ function alertCause(event: WorkspaceEvent) {
   const prefix = kis ? 'KIS 모의 ' : event.environment === 'demo' ? 'DEMO ' : '';
   switch (event.target) {
     case 'strategies': return { to: kis ? '/strategies?environment=kis-paper' : '/strategies', label: prefix + '전략' };
-    case 'orders': return { to: kis ? '/orders?view=kis' : '/orders', label: prefix + '주문·체결' };
+    case 'orders': return { to: kis ? '/orders?view=kis' : event.environment === 'demo' ? '/orders?view=demo' : '/orders', label: prefix + '주문·체결' };
     case 'risk': return { to: kis ? '/risk?env=kis' : '/risk', label: '위험관리' };
     case 'paper': return { to: '/paper', label: 'KIS 모의 매매' };
     case 'settings': return { to: '/settings', label: '연결·설정' };

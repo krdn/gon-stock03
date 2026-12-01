@@ -27,7 +27,7 @@ test('dashboard separates account arithmetic, reservations, pending orders and c
   await expect(demo).toContainText('[DEMO 합성]');
   await expect(demo).not.toContainText('1,300원');
   await expect(demo).not.toContainText('0원');
-  await expect(page.getByRole('link', { name: 'DEMO 주문 확인', exact: true })).toHaveAttribute('href', '/orders');
+  await expect(page.getByRole('link', { name: 'DEMO 주문 확인', exact: true })).toHaveAttribute('href', '/orders?view=demo');
   await expect(page.getByRole('link', { name: 'KIS 주문 대조', exact: true })).toHaveAttribute('href', '/paper');
 
   // DEMO 전환 시 DEMO 합성 배지 고정 + 산식/예약 문구 확인 + KIS 안전 스트립 대칭 유지(금액 미노출 + KST 시각·/settings 근거)

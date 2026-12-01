@@ -11,8 +11,8 @@ test('dashboard and orders retain both environment contracts across navigation w
   await expect(page.getByRole('region', { name: 'DEMO 계좌 요약' })).toBeVisible();
   await expect(page.getByRole('region', { name: 'KIS 계좌 요약' })).toContainText('미연결');
   await page.getByRole('link', { name: 'DEMO 주문 확인', exact: true }).click();
-  await expect(page).toHaveURL(/\/orders$/);
-  await expect(page.locator('.top-actions')).toContainText('DEMO / KIS 모의 · 환경 선택');
+  await expect(page).toHaveURL(/\/orders\?view=demo$/);
+  await expect(page.locator('.top-actions')).toContainText('DEMO 연습');
   await expect(page.getByRole('button', { name: 'DEMO 주문', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('button', { name: 'KIS 모의 원장', exact: true }).click();
   await expect(page.getByText('저장된 KIS 주문이 없습니다')).toBeVisible();

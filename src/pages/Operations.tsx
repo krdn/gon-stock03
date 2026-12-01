@@ -687,7 +687,7 @@ export function Risk() {
         }}>
         {halted ? <Check size={15} aria-hidden="true" /> : <Square size={15} aria-hidden="true" />}{!available ? '신규 주문 상태 ' + unavailableValue : halted ? '신규 주문 허용' : '신규 주문 긴급정지'}
       </button>
-      <div className="risk-order-links"><Link to="/orders">DEMO 미체결 주문 확인</Link><Link to="/paper">KIS 주문 대조·불명 복구</Link></div>
+      <div className="risk-order-links"><Link to="/orders?view=demo">DEMO 미체결 주문 확인</Link><Link to="/paper">KIS 주문 대조·불명 복구</Link></div>
       <dl className="risk-caps">
         <div><dt>1회 주문 한도</dt><dd>{money(state.risk.maxOrder)}</dd></div>
         <div><dt>종목별 한도</dt><dd>{money(state.risk.maxPosition)}</dd></div>
