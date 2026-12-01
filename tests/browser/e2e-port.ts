@@ -4,6 +4,16 @@ import type { AddressInfo } from 'node:net';
 /** 기본 Playwright 격리 E2E 서버 포트(GitHub Actions CI 하위 호환 기본값). */
 export const DEFAULT_E2E_PORT = 4314;
 
+/** CI 환경 기본 Playwright 워커 수(PR-A 2-shard 결합 전까지 단일 워커 유지). */
+export const DEFAULT_CI_E2E_WORKERS = 1;
+
+/** 로컬 환경 기본 Playwright 워커 수. */
+export const DEFAULT_LOCAL_E2E_WORKERS = 3;
+
+/** 허용 Playwright 워커 수 하한·상한. */
+export const MIN_E2E_WORKERS = 1;
+export const MAX_E2E_WORKERS = 8;
+
 /** 로컬 개발·운영 서버용 예약 포트(E2E·fixture 바인딩 금지). */
 const RESERVED_LOCAL_PORTS = new Set([4303, 4304]);
 const MIN_USER_PORT = 1024;
@@ -32,12 +42,97 @@ function parseValidatedUserPort(envName: string, raw: string): number {
 }
 
 /**
- * `E2E_PORT` 환경변수를 검증해 유효한 포트 번호를 반환한다.
+ * `E2E_PORT` 환경변수를 검증해 유효한 기준 포트 번호를 반환한다.
  * 미지정(`undefined` 또는 빈 문자열)이면 기본값 `4314`를 반환한다.
  */
-export function resolveE2ePort(raw: string | undefined = process.env.E2E_PORT): number {
-  if (raw === undefined || raw === '') return DEFAULT_E2E_PORT;
-  return parseValidatedUserPort('E2E_PORT', raw);
+export function resolveE2ePort(raw?: string): number {
+  const value = arguments.length >= 1 ? raw : process.env.E2E_PORT;
+  if (value === undefined || value === '') return DEFAULT_E2E_PORT;
+  return parseValidatedUserPort('E2E_PORT', value);
+}
+
+/**
+ * `E2E_WORKERS` 환경변수를 검증해 허용 범위(`1..8`)의 워커 수를 반환한다.
+ * 미지정(`undefined` 또는 빈 문자열)이면 CI에서는 `1`, 로컬에서는 `3`을 반환한다.
+ */
+export function resolveE2eWorkers(raw?: string, ci?: string): number {
+  const value = arguments.length >= 1 ? raw : process.env.E2E_WORKERS;
+  const ciValue = arguments.length >= 2 ? ci : process.env.CI;
+  if (value === undefined || value === '') {
+    return ciValue ? DEFAULT_CI_E2E_WORKERS : DEFAULT_LOCAL_E2E_WORKERS;
+  }
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new RangeError(
+      `유효하지 않은 E2E_WORKERS 값입니다: ${JSON.stringify(value)} (${MIN_E2E_WORKERS}..${MAX_E2E_WORKERS} 범위의 정수여야 합니다).`,
+    );
+  }
+  const workers = Number(value);
+  if (!Number.isSafeInteger(workers) || workers < MIN_E2E_WORKERS || workers > MAX_E2E_WORKERS) {
+    throw new RangeError(
+      `E2E_WORKERS(${workers})가 허용 범위를 벗어났습니다 (${MIN_E2E_WORKERS}..${MAX_E2E_WORKERS}).`,
+    );
+  }
+  return workers;
+}
+
+/**
+ * 기준 포트 `basePort`부터 `workers`개 연속 포트 블록(`basePort .. basePort + workers - 1`) 전체가
+ * `1024..65535` 범위 내이고 로컬 운영 포트(`4303`, `4304`)와 겹치지 않음을 검증해 포트 목록을 반환한다.
+ */
+export function resolveE2ePortBlock(basePort: number, workers: number): number[] {
+  if (!Number.isSafeInteger(basePort) || basePort < MIN_USER_PORT || basePort > MAX_USER_PORT) {
+    throw new RangeError(
+      `기준 E2E_PORT(${basePort})가 허용 범위를 벗어났습니다 (${MIN_USER_PORT}..${MAX_USER_PORT}).`,
+    );
+  }
+  if (!Number.isSafeInteger(workers) || workers < MIN_E2E_WORKERS || workers > MAX_E2E_WORKERS) {
+    throw new RangeError(
+      `E2E_WORKERS(${workers})가 허용 범위를 벗어났습니다 (${MIN_E2E_WORKERS}..${MAX_E2E_WORKERS}).`,
+    );
+  }
+  const endPort = basePort + workers - 1;
+  const ports: number[] = [];
+  for (let i = 0; i < workers; i++) {
+    const port = basePort + i;
+    if (!Number.isSafeInteger(port) || port < MIN_USER_PORT || port > MAX_USER_PORT) {
+      throw new RangeError(
+        `E2E 포트 블록(${basePort}..${endPort})의 포트 ${port}가 허용 범위를 벗어났습니다 (${MIN_USER_PORT}..${MAX_USER_PORT}).`,
+      );
+    }
+    if (RESERVED_LOCAL_PORTS.has(port)) {
+      throw new RangeError(
+        `E2E 포트 블록(${basePort}..${endPort})에 로컬 운영 포트(${port})가 포함되어 사용할 수 없습니다.`,
+      );
+    }
+    ports.push(port);
+  }
+  return ports;
+}
+
+/**
+ * Playwright 워커의 `TEST_PARALLEL_INDEX` 환경변수를 검증해 `0..workers-1` 범위의 정수를 반환한다.
+ * 미지정(`undefined` 또는 빈 문자열)이면 `0`을 반환한다.
+ */
+export function resolveTestParallelIndex(raw?: string, workers: number = E2E_WORKERS): number {
+  const value = arguments.length >= 1 ? raw : process.env.TEST_PARALLEL_INDEX;
+  if (!Number.isSafeInteger(workers) || workers < MIN_E2E_WORKERS || workers > MAX_E2E_WORKERS) {
+    throw new RangeError(
+      `E2E_WORKERS(${workers})가 허용 범위를 벗어났습니다 (${MIN_E2E_WORKERS}..${MAX_E2E_WORKERS}).`,
+    );
+  }
+  if (value === undefined || value === '') return 0;
+  if (!/^(0|[1-9]\d*)$/.test(value)) {
+    throw new RangeError(
+      `유효하지 않은 TEST_PARALLEL_INDEX 값입니다: ${JSON.stringify(value)} (0..${workers - 1} 범위의 정수여야 합니다).`,
+    );
+  }
+  const index = Number(value);
+  if (!Number.isSafeInteger(index) || index < 0 || index >= workers) {
+    throw new RangeError(
+      `TEST_PARALLEL_INDEX(${index})가 허용 범위를 벗어났습니다 (0..${workers - 1}).`,
+    );
+  }
+  return index;
 }
 
 /**
@@ -53,10 +148,25 @@ export function resolveOptionalFixturePort(
   return parseValidatedUserPort(envName, raw);
 }
 
-/** 현재 프로세스의 Playwright E2E 메인 서버 포트(숫자, 기본 `4314`). */
-export const E2E_PORT: number = resolveE2ePort();
+/** Playwright 전체 실행의 기준 E2E 포트(숫자, 기본 `4314`). */
+export const E2E_BASE_PORT: number = resolveE2ePort();
 
-/** 현재 프로세스의 Playwright E2E 메인 서버 기준 URL. */
+/** Playwright 병렬 워커 수(CI 기본 `1`, 로컬 기본 `3`, `1..8`). */
+export const E2E_WORKERS: number = resolveE2eWorkers();
+
+/** 워커별 독립 `e2e-server`가 바인딩할 검증 완료 연속 포트 목록(`base .. base + W - 1`). */
+export const E2E_SERVER_PORTS: readonly number[] = resolveE2ePortBlock(E2E_BASE_PORT, E2E_WORKERS);
+
+/** 현재 프로세스의 Playwright 워커 병렬 인덱스(`0..E2E_WORKERS-1`, 미지정 시 `0`). */
+export const E2E_PARALLEL_INDEX: number = resolveTestParallelIndex(
+  process.env.TEST_PARALLEL_INDEX,
+  E2E_WORKERS,
+);
+
+/** 현재 워커 프로세스의 Playwright E2E 메인 서버 포트(`E2E_BASE_PORT + TEST_PARALLEL_INDEX`). */
+export const E2E_PORT: number = E2E_BASE_PORT + E2E_PARALLEL_INDEX;
+
+/** 현재 워커 프로세스의 Playwright E2E 메인 서버 기준 URL. */
 export const E2E_BASE_URL = `http://127.0.0.1:${E2E_PORT}`;
 
 /**

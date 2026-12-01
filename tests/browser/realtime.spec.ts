@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { snapshot } from '../snapshot';
 
 for (const path of ['/orders', '/alerts', '/data']) {
-  test(`${path} 실시간 중단·대조·지연은 동일한 상태이며 조회는 POST를 실행하지 않는다`, async ({ page }) => {
+  test(`${path} 실시간 중단·대조·지연은 동일한 상태이며 조회는 POST를 실행하지 않는다`, async ({ page }, testInfo) => {
     const now = new Date('2026-11-16T01:00:00Z'); await page.clock.install({ time: now });
     const state = snapshot();
     state.realtime = { phase: 'disconnected', required: true, ordersAllowed: false, message: '실시간 연결끊김 · REST 대조 필요', code: '005930', lastQuoteAt: now.toISOString(), lastNoticeAt: null, reconciledAt: null, price: 70000, fresh: false };
@@ -18,9 +18,9 @@ for (const path of ['/orders', '/alerts', '/data']) {
     const polled = page.waitForResponse('**/api/state'); elapsed += 3000; await page.clock.fastForward(3000); await polled;
     await expect(panel).toContainText('신규 주문 허용');
     elapsed += 3000; await page.clock.fastForward(3000); await expect(panel).toContainText('신규 주문 차단');
-    await page.screenshot({ path: `/tmp/gon19-${path.slice(1)}-desktop.png`, fullPage: true, animations: 'disabled' });
+    await page.screenshot({ path: testInfo.outputPath(`gon19-${path.slice(1)}-desktop.png`), fullPage: true, animations: 'disabled' });
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.screenshot({ path: `/tmp/gon19-${path.slice(1)}-mobile.png`, fullPage: true, animations: 'disabled' });
+    await page.screenshot({ path: testInfo.outputPath(`gon19-${path.slice(1)}-mobile.png`), fullPage: true, animations: 'disabled' });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(posts).toEqual([]);
   });

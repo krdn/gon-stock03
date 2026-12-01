@@ -81,9 +81,11 @@ test('portfolio missing price and zero-asset states never show invented money or
   await expect(page.getByRole('row').filter({ hasText: '삼성전자' })).toContainText('산출 불가');
   await expect(page.locator('body')).not.toContainText('NaN'); await expect(page.locator('body')).not.toContainText('Infinity');
   await page.getByRole('navigation').getByRole('link', { name: '연결·설정', exact: true }).click();
-  await expect(page.getByRole('row').filter({ hasText: '삼성전자' })).toContainText('평가 불가');
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.locator('.settings-holdings li').filter({ hasText: '삼성전자' })).toContainText('평가 불가');
   state.connection.balance = { cash: 0, totalEquity: 0, positions: [] };
   await page.getByRole('navigation').getByRole('link', { name: '포트폴리오', exact: true }).click();
+  await expect(page).toHaveURL(/\/portfolio$/);
   const updated = page.waitForResponse('**/api/state'); await page.clock.fastForward(3500); await updated;
   await expect(page.getByText('총자산 0원 · 비중을 산출하지 않습니다.', { exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: '보유종목 없음' })).toBeVisible();
@@ -95,7 +97,7 @@ test('portfolio missing price and zero-asset states never show invented money or
   await expect(page.getByText('총자산 0원 · 비중을 산출하지 않습니다.', { exact: true })).toBeVisible();
 });
 
-test('portfolio detail navigation is environment-specific and layouts stay usable at mobile width', async ({ page }) => {
+test('portfolio detail navigation is environment-specific and layouts stay usable at mobile width', async ({ page }, testInfo) => {
   const state = portfolioState(); const errors: string[] = []; let posts = 0;
   page.on('pageerror', error => errors.push(error.message)); page.on('request', req => { if (req.method() === 'POST') posts++; });
   await page.route('**/api/state', route => route.fulfill({ json: state }));
@@ -108,8 +110,8 @@ test('portfolio detail navigation is environment-specific and layouts stay usabl
   await expect(page.getByRole('table')).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   await expect.poll(() => page.locator('.sidebar').evaluate(element => element.getBoundingClientRect().right)).toBeLessThanOrEqual(0);
-  await page.screenshot({ path: 'test-results/portfolio-mobile.png', fullPage: true });
-  await page.setViewportSize({ width: 1440, height: 1050 }); await page.screenshot({ path: 'test-results/portfolio-desktop.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('portfolio-mobile.png'), fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1050 }); await page.screenshot({ path: testInfo.outputPath('portfolio-desktop.png'), fullPage: true });
   expect(errors).toEqual([]); expect(posts).toBe(0);
 });
 
