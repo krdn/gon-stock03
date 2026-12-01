@@ -691,7 +691,7 @@ test('서버 단절(referenceKstDate=null / available=false) 기간 필터 보�
 });
 
 test('CSV 수식·제어문자 경계와 DEMO 정정/취소 HTTP 200 엄격 응답 계약을 검증한다', () => {
-  // 선행 공백(일반/NBSP/전각/BOM/zero-width) 뒤 수식·전각 수식·제어문자 전 경계 방어
+  // 선행 공백(일반/NBSP/전각/줄·단락 구분자 U+2028·U+2029/BOM/zero-width) 뒤 수식·전각 수식·제어문자 전 경계 방어
   const dangerousCells = [
     ' \t=1',
     '  \r+1',
@@ -705,6 +705,10 @@ test('CSV 수식·제어문자 경계와 DEMO 정정/취소 HTTP 200 엄격 응�
     '\u200B－1',
     '\u2060＠CMD',
     '\u00A0=EVIL',
+    '\u2028=SUM(1,1)',
+    '\u2029=SUM(1,1)',
+    ' \u2028+1',
+    '\u2029\t=1',
   ];
   for (const raw of dangerousCells) {
     const escaped = escapeCsvCell(raw);

@@ -54,6 +54,11 @@ export default function App() {
   const trustedClock = !clock.current.needsObservation && Number.isFinite(clock.current.observedAt);
   const serverNow = trustedClock ? Math.max(clock.current.displayFloor, clock.current.observedAt + (tick - clock.current.receivedAt)) : NaN;
   const requests = useRef({ issued: 0, applied: 0 });
+  const refreshTracker = useRef({
+    appliedSeq: 0,
+    appliedOutcome: null as 'ok' | 'restarted' | 'failed' | null,
+    inFlight: new Map<number, Promise<'ok' | 'restarted' | 'failed' | 'ignored'>>(),
+  });
   const status = currentStatus(localStatus, trustedClock ? clock.current.local.until : -Infinity, tick);
   const accountStatus = currentStatus(connectionState.status, trustedClock ? clock.current.account.until : -Infinity, tick);
   const connection = { ...connectionState, status: accountStatus, connected: connectionState.connected && accountStatus.phase === 'ready' };
@@ -81,57 +86,105 @@ export default function App() {
       error: waiting ? null : reason === 'regression' ? '저장 상태가 이전 버전으로 바뀌었습니다. 페이지를 새로고침해 다시 확인하세요.' : '로컬 상태를 확인하지 못했습니다. 연결과 서버 버전을 확인하세요.' }));
     setConnection(old => ({ ...old, connected: false, status: { ...old.status, phase: waiting ? 'loading' : old.status.lastSuccessAt ? 'stale' : 'disconnected', complete: false, error: waiting ? null : '로컬 상태를 신뢰할 수 없어 KIS 상태를 다시 확인해야 합니다.' } }));
   }, []);
-  const refreshState = useCallback(async (): Promise<'ok' | 'restarted' | 'failed' | 'ignored'> => {
+  const refreshState = useCallback((): Promise<'ok' | 'restarted' | 'failed' | 'ignored'> => {
     const sentAt = performance.now();
     const sequence = ++requests.current.issued;
     const atStart = snapshot.current;
-    try {
-      const response = await fetch('/api/state', { signal: AbortSignal.timeout(8000) });
-      if (!response.ok) throw new Error('서버를 연결하지 못했습니다.');
-      const result = stateSnapshotSchema.parse(await response.json());
-      if (sequence < requests.current.applied) return 'ignored';
-      requests.current.applied = sequence;
-      const previous = snapshot.current;
-      if (previous && previous.instanceId === result.instanceId && result.revision < previous.revision) {
-        if (atStart !== previous) return 'ignored';
-        invalidate('regression'); return 'failed';
+    const run = (async (): Promise<'ok' | 'restarted' | 'failed' | 'ignored'> => {
+      try {
+        const response = await fetch('/api/state', { signal: AbortSignal.timeout(8000) });
+        if (!response.ok) throw new Error('서버를 연결하지 못했습니다.');
+        const result = stateSnapshotSchema.parse(await response.json());
+        if (sequence < requests.current.applied) return 'ignored';
+        requests.current.applied = sequence;
+        const previous = snapshot.current;
+        if (previous && previous.instanceId === result.instanceId && result.revision < previous.revision) {
+          if (atStart !== previous) return 'ignored';
+          invalidate('regression');
+          refreshTracker.current.appliedSeq = sequence;
+          refreshTracker.current.appliedOutcome = 'failed';
+          return 'failed';
+        }
+        const restarted = previous !== null && previous.instanceId !== result.instanceId;
+        const bodyTime = Date.parse(result.status.observedAt ?? '');
+        const httpDate = Date.parse(response.headers.get('Date') ?? '');
+        // HTTP Date is truncated to seconds. A body from after the response cannot establish time.
+        const observedAt = bodyTime >= httpDate + 1000 ? NaN : bodyTime;
+        const last = clock.current;
+        if (retiredServers.current.has(result.instanceId)) {
+          invalidate();
+          refreshTracker.current.appliedSeq = sequence;
+          refreshTracker.current.appliedOutcome = 'failed';
+          return 'failed';
+        }
+        if (restarted) {
+          retiredServers.current.add(previous.instanceId);
+          setNotice({ text: '서버가 다시 시작되었습니다. 주문과 한도를 다시 확인하세요.', error: true });
+        }
+        const sameObservation = !restarted && observedAt === last.observedAt;
+        const keepAnchor = sameObservation || (!restarted && !Number.isFinite(observedAt));
+        const replayAfterFailure = sameObservation && last.needsObservation && result.status.phase === 'ready' && result.status.complete;
+        if ((!restarted && observedAt < last.observedAt) || replayAfterFailure) {
+          invalidate();
+          refreshTracker.current.appliedSeq = sequence;
+          refreshTracker.current.appliedOutcome = 'failed';
+          return 'failed';
+        }
+        const receivedAt = performance.now();
+        const serverAt = Math.max(observedAt, Number.isFinite(httpDate) ? httpDate : observedAt,
+          sameObservation ? observedAt + Math.max(0, sentAt - last.receivedAt) : observedAt);
+        clock.current = {
+          observedAt: keepAnchor ? last.observedAt : Number.isFinite(observedAt) ? observedAt : -Infinity,
+          receivedAt: keepAnchor ? last.receivedAt : receivedAt,
+          // Hold a previously reached expiry while a newer, delayed sample catches up.
+          displayFloor: restarted ? 0 : Math.max(last.displayFloor, last.observedAt + (receivedAt - last.receivedAt)),
+          local: statusDeadline(result.status, serverAt, sentAt, last.local, restarted),
+          account: statusDeadline(result.connection.status, serverAt, sentAt, last.account, restarted),
+          needsObservation: !Number.isFinite(observedAt) || result.status.phase !== 'ready' || !result.status.complete || !result.status.lastSuccessAt,
+        };
+        snapshot.current = result; setState(result); setLocalStatus(result.status); setConnection(result.connection);
+        const outcome = restarted ? 'restarted' : 'ok';
+        refreshTracker.current.appliedSeq = sequence;
+        refreshTracker.current.appliedOutcome = outcome;
+        return outcome;
+      } catch {
+        if (sequence < requests.current.applied) return 'ignored';
+        requests.current.applied = sequence;
+        invalidate();
+        refreshTracker.current.appliedSeq = sequence;
+        refreshTracker.current.appliedOutcome = 'failed';
+        return 'failed';
+      } finally {
+        refreshTracker.current.inFlight.delete(sequence);
       }
-      const restarted = previous !== null && previous.instanceId !== result.instanceId;
-      const bodyTime = Date.parse(result.status.observedAt ?? '');
-      const httpDate = Date.parse(response.headers.get('Date') ?? '');
-      // HTTP Date is truncated to seconds. A body from after the response cannot establish time.
-      const observedAt = bodyTime >= httpDate + 1000 ? NaN : bodyTime;
-      const last = clock.current;
-      if (retiredServers.current.has(result.instanceId)) { invalidate(); return 'failed'; }
-      if (restarted) {
-        retiredServers.current.add(previous.instanceId);
-        setNotice({ text: '서버가 다시 시작되었습니다. 주문과 한도를 다시 확인하세요.', error: true });
-      }
-      const sameObservation = !restarted && observedAt === last.observedAt;
-      const keepAnchor = sameObservation || (!restarted && !Number.isFinite(observedAt));
-      const replayAfterFailure = sameObservation && last.needsObservation && result.status.phase === 'ready' && result.status.complete;
-      if ((!restarted && observedAt < last.observedAt) || replayAfterFailure) { invalidate(); return 'failed'; }
-      const receivedAt = performance.now();
-      const serverAt = Math.max(observedAt, Number.isFinite(httpDate) ? httpDate : observedAt,
-        sameObservation ? observedAt + Math.max(0, sentAt - last.receivedAt) : observedAt);
-      clock.current = {
-        observedAt: keepAnchor ? last.observedAt : Number.isFinite(observedAt) ? observedAt : -Infinity,
-        receivedAt: keepAnchor ? last.receivedAt : receivedAt,
-        // Hold a previously reached expiry while a newer, delayed sample catches up.
-        displayFloor: restarted ? 0 : Math.max(last.displayFloor, last.observedAt + (receivedAt - last.receivedAt)),
-        local: statusDeadline(result.status, serverAt, sentAt, last.local, restarted),
-        account: statusDeadline(result.connection.status, serverAt, sentAt, last.account, restarted),
-        needsObservation: !Number.isFinite(observedAt) || result.status.phase !== 'ready' || !result.status.complete || !result.status.lastSuccessAt,
-      };
-      snapshot.current = result; setState(result); setLocalStatus(result.status); setConnection(result.connection);
-      return restarted ? 'restarted' : 'ok';
-    } catch {
-      if (sequence < requests.current.applied) return 'ignored';
-      requests.current.applied = sequence;
-      invalidate();
-      return 'failed';
-    }
+    })();
+    refreshTracker.current.inFlight.set(sequence, run);
+    return run;
   }, [invalidate]);
+  /** 변경 요청 직후 상태 재조회가 후속 폴링/복귀 요청에 추월되어 ignored 된 경우, 추월한 최신 관측의 실제 성공 여부를 반환한다. */
+  const syncStateAfterAction = useCallback(async (): Promise<'ok' | 'restarted' | 'failed'> => {
+    const minSeq = requests.current.issued + 1;
+    const outcome = await refreshState();
+    if (outcome !== 'ignored') return outcome;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let latestPendingSeq = -1;
+      let latestPending: Promise<'ok' | 'restarted' | 'failed' | 'ignored'> | null = null;
+      for (const [seq, promise] of refreshTracker.current.inFlight.entries()) {
+        if (seq >= minSeq && seq > refreshTracker.current.appliedSeq && seq > latestPendingSeq) {
+          latestPendingSeq = seq;
+          latestPending = promise;
+        }
+      }
+      if (!latestPending) break;
+      await latestPending;
+    }
+
+    if (refreshTracker.current.appliedSeq >= minSeq && refreshTracker.current.appliedOutcome !== null) {
+      return refreshTracker.current.appliedOutcome;
+    }
+    return 'failed';
+  }, [refreshState]);
   const refresh = useCallback(async () => { await refreshState(); }, [refreshState]);
   useEffect(() => {
     void refresh();
@@ -139,7 +192,10 @@ export default function App() {
     // A suspended browser may pause its monotonic clock. Require a new GET before accepting actions on return.
     const resume = () => {
       if (document.visibilityState !== 'visible') return;
-      requests.current.applied = ++requests.current.issued;
+      const resumeSeq = ++requests.current.issued;
+      requests.current.applied = resumeSeq;
+      refreshTracker.current.appliedSeq = resumeSeq;
+      refreshTracker.current.appliedOutcome = 'failed';
       invalidate('resume'); void refresh();
     };
     const restored = (event: PageTransitionEvent) => { if (event.persisted) resume(); };
@@ -237,9 +293,9 @@ export default function App() {
       const code = parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody) && typeof (parsedBody as { code?: unknown }).code === 'string'
         ? (parsedBody as { code: string }).code
         : undefined;
-      const synced = await refreshState();
+      const synced = await syncStateAfterAction();
       const result: ActJsonResult = {
-        ok: response.ok,
+        ok: response.status === 200,
         status: response.status,
         body: parsedBody,
         code,
@@ -256,7 +312,7 @@ export default function App() {
       }
       return result;
     } catch {
-      const synced = await refreshState();
+      const synced = await syncStateAfterAction();
       const result: ActJsonResult = {
         ok: false,
         status: null,

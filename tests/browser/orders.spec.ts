@@ -1545,3 +1545,214 @@ test('PR-2 Astra M2 DEMO revise/cancel enforces strict HTTP 200 contract, restor
   await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
   expect(revisePosts).toBe(3);
 });
+
+test('PR-2 R2 non-200 2xx(202) returns unconfirmed without retry, and submit disables orphan close button', async ({ page }) => {
+  const state = snapshot();
+  state.orders = [
+    {
+      id: 'demo-r2-202',
+      requestId: 'req-demo-r2-202',
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      status: 'pending',
+      createdAt: '2026-11-30T01:00:00.000Z',
+      source: 'manual',
+      fee: 0,
+      orderType: 'LIMIT',
+    },
+  ];
+
+  let revisePosts = 0;
+  let cancelPosts = 0;
+  let holdRevise = true;
+  let releaseRevise!: () => void;
+  const revisePending = new Promise<void>(resolve => { releaseRevise = resolve; });
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/orders/revise', async route => {
+    revisePosts += 1;
+    const req = route.request().postDataJSON() as { id: string; qty: number; price: number };
+    if (holdRevise) await revisePending;
+    await route.fulfill({
+      status: 202,
+      json: {
+        message: '미체결 데모 주문을 정정했습니다.',
+        order: { ...state.orders[0], id: req.id, qty: req.qty, price: req.price },
+      },
+    });
+  });
+  await page.route('**/api/orders/cancel', async route => {
+    cancelPosts += 1;
+    await route.fulfill({
+      status: 202,
+      json: { message: '미체결 주문을 취소했습니다.' },
+    });
+  });
+
+  await page.goto('/orders?view=demo');
+  const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+  const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+  const cancelBtn = table.getByRole('button', { name: '취소', exact: true });
+
+  // 1) 정정 전송 중에는 인라인 '정정 취소' 및 필터 밖 '정정 닫기' 버튼 모두 비활성화(Opus N-4)
+  await reviseBtn.click();
+  await page.getByLabel('정정 가격 (원)').fill('71000');
+  await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+  await expect.poll(() => revisePosts).toBe(1);
+  await expect(page.getByRole('button', { name: '정정 취소', exact: true })).toBeDisabled();
+  await page.getByLabel('주문 종목 검색').fill('없는종목');
+  await expect(page.getByRole('button', { name: '정정 닫기', exact: true })).toBeDisabled();
+  await page.getByLabel('주문 종목 검색').fill('');
+
+  // 2) 정정 HTTP 202 Accepted + 비어있지 않은 message -> 성공 미표시 + 결과 미확인 + 재전송 0회
+  holdRevise = false;
+  releaseRevise();
+  await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+  await expect(page.getByRole('alert')).not.toContainText('정정했습니다');
+  expect(revisePosts).toBe(1);
+
+  // 3) 취소 HTTP 202 Accepted + 비어있지 않은 message -> 성공 미표시 + 결과 미확인 + 재전송 0회
+  await cancelBtn.click();
+  await expect(page.getByRole('alert')).toContainText('취소 결과 미확인 (확인 필요)');
+  await expect(page.getByRole('alert')).not.toContainText('취소했습니다');
+  expect(cancelPosts).toBe(1);
+});
+
+test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outcome (503 fail vs 200 ok)', async ({ page }) => {
+  await page.clock.install();
+  let stateNow = Date.now();
+  let stateRev = 1;
+  const order = {
+    id: 'demo-r2-race',
+    requestId: 'req-demo-r2-race',
+    code: '005930',
+    side: 'buy' as const,
+    qty: 2,
+    price: 70_000,
+    status: 'pending' as const,
+    createdAt: '2026-11-30T01:00:00.000Z',
+    source: 'manual',
+    fee: 0,
+    orderType: 'LIMIT' as const,
+  };
+  const makeFreshState = () => {
+    stateNow += 2000;
+    const base = snapshot();
+    base.revision = ++stateRev;
+    base.orders = [{ ...order }];
+    base.status.observedAt = new Date(stateNow).toISOString();
+    base.status.lastSuccessAt = new Date(stateNow).toISOString();
+    return base;
+  };
+
+  let racePhase: 'normal' | 'overtake-fail' | 'overtake-ok' = 'normal';
+  let postRefreshCount = 0;
+  let heldResolvers: Array<() => void> = [];
+
+  await page.route('**/api/state', async route => {
+    if (racePhase === 'normal') {
+      await route.fulfill({ json: makeFreshState() });
+      return;
+    }
+    postRefreshCount += 1;
+    const myIndex = postRefreshCount;
+    if (myIndex === 1) {
+      // 변경 직후 시작된 1차 GET을 보류시켜 3초 뒤 2차 폴링 GET에 추월당하게 만든다.
+      await new Promise<void>(resolve => { heldResolvers.push(resolve); });
+      if (racePhase === 'overtake-fail') {
+        await route.fulfill({ json: makeFreshState() });
+      } else {
+        await route.fulfill({ status: 503, json: {} });
+      }
+      return;
+    }
+    if (racePhase === 'overtake-fail') {
+      await route.fulfill({ status: 503, json: {} });
+      return;
+    }
+    await route.fulfill({ json: makeFreshState() });
+  });
+
+  await page.route('**/api/orders/revise', async route => {
+    const req = route.request().postDataJSON() as { id: string; qty: number; price: number };
+    order.price = req.price;
+    order.qty = req.qty;
+    postRefreshCount = 0;
+    await route.fulfill({
+      status: 200,
+      json: {
+        message: '미체결 데모 주문을 정정했습니다.',
+        order: { ...order },
+      },
+    });
+  });
+
+  try {
+    await page.goto('/orders?view=demo');
+    const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+    const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+    await expect(reviseBtn).toBeEnabled();
+
+    // 케이스 1: 추월한 최신 GET이 503 실패 -> 1차 GET이 ignored 되어도 refreshFailed=true 경고 표시
+    racePhase = 'overtake-fail';
+    await reviseBtn.click();
+    await page.getByLabel('정정 가격 (원)').fill('71000');
+    await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+    await expect.poll(() => postRefreshCount).toBe(1);
+    await page.clock.fastForward(3100);
+    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
+    for (const resolve of heldResolvers.splice(0)) resolve();
+    await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
+
+    // 정상 연결 복구
+    racePhase = 'normal';
+    await page.getByRole('button', { name: '다시 확인' }).click();
+    await expect(reviseBtn).toBeEnabled();
+
+    // 케이스 2: 추월한 최신 GET이 200 성공 -> 1차 GET이 ignored 되어도 refreshFailed=false 정상 완료 표시
+    racePhase = 'overtake-ok';
+    await reviseBtn.click();
+    await page.getByLabel('정정 가격 (원)').fill('72000');
+    await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+    await expect.poll(() => postRefreshCount).toBe(1);
+    await page.clock.fastForward(3100);
+    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
+    for (const resolve of heldResolvers.splice(0)) resolve();
+    await expect(page.locator('.orders-action-feedback.is-success')).toContainText('미체결 데모 주문을 정정했습니다.');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  } finally {
+    for (const resolve of heldResolvers) resolve();
+  }
+});
+
+test('PR-2 R2 closed loading audit panel stays closed on ledger reload (Opus N-1)', async ({ page }) => {
+  const reqA = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const orderA = { ...paper, requestId: reqA, code: '005930', instrumentName: '삼성전자', brokerId: '00003003' };
+  const hangResolvers: Array<() => void> = [];
+
+  await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [orderA] } }));
+  await page.route('**/api/kis/audit*', async route => {
+    await new Promise<void>(resolve => { hangResolvers.push(resolve); });
+    await route.abort('aborted').catch(() => {});
+  });
+
+  try {
+    await page.goto('/orders');
+    const rowA = page.getByRole('table', { name: '현재 KIS 주문 목록' }).getByRole('row').filter({ hasText: reqA });
+    await rowA.locator('summary').click();
+    await rowA.getByRole('button', { name: '감사 이력 보기', exact: true }).click();
+    await expect(rowA.getByText('감사 이력 읽는 중…')).toBeVisible();
+
+    // 로딩 중 사용자가 감사 패널을 닫은 뒤 원장 재조회 -> 닫힌 상태가 강제 재오픈되지 않음
+    await rowA.getByRole('button', { name: '감사 이력 닫기', exact: true }).click();
+    await expect(rowA.getByRole('region', { name: /단건 감사 타임라인/ })).toHaveCount(0);
+    await page.getByRole('button', { name: '원장 다시 읽기' }).click();
+    await expect(rowA.getByRole('region', { name: /단건 감사 타임라인/ })).toHaveCount(0);
+    await expect(rowA.getByRole('button', { name: '감사 이력 보기', exact: true })).toHaveAttribute('aria-expanded', 'false');
+  } finally {
+    for (const resolve of hangResolvers) resolve();
+  }
+});

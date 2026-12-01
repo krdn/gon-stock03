@@ -710,7 +710,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 toastError: true,
               };
             }
-            if (res.ok) {
+            if (res.ok && res.status === 200) {
               const checked = validateDemoReviseSuccessBody(res.body, {
                 id: targetId,
                 qty: nextQty,
@@ -736,6 +736,14 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 feedback: { kind: 'status', message: checked.message },
                 toastText: checked.message,
                 toastError: false,
+              };
+            }
+            if (res.status !== null && res.status >= 200 && res.status < 300) {
+              const msg = `정정 결과 미확인 (확인 필요) · 계약 외 응답 상태(${res.status})로 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.`;
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
               };
             }
             if (res.status !== null && res.status >= 500) {
@@ -826,7 +834,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 toastError: true,
               };
             }
-            if (res.ok) {
+            if (res.ok && res.status === 200) {
               const checked = validateDemoCancelSuccessBody(res.body);
               if (!checked.valid) {
                 const msg = '취소 결과 미확인 (확인 필요) · 서버 응답 형식이 계약과 일치하지 않습니다. 최신 원장을 확인하세요.';
@@ -848,6 +856,14 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 feedback: { kind: 'status', message: checked.message },
                 toastText: checked.message,
                 toastError: false,
+              };
+            }
+            if (res.status !== null && res.status >= 200 && res.status < 300) {
+              const msg = `취소 결과 미확인 (확인 필요) · 계약 외 응답 상태(${res.status})로 취소 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.`;
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
               };
             }
             if (res.status !== null && res.status >= 500) {
@@ -1236,7 +1252,12 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
               ? `정정 중이던 주문(${editDraft.orderId})이 이미 체결·취소되어 정정할 수 없습니다.`
               : `정정 중이던 주문(${editDraft.orderId})이 현재 필터·페이지 밖에 있습니다. 안전을 위해 편집을 닫거나 필터를 초기화하세요.`}
           </p>
-          <button type="button" className="button secondary small-button" onClick={() => closeEdit(editDraft.orderId)}>
+          <button
+            type="button"
+            className="button secondary small-button"
+            disabled={busy || Boolean(mutating)}
+            onClick={() => closeEdit(editDraft.orderId)}
+          >
             정정 닫기
           </button>
         </div>
@@ -1759,7 +1780,7 @@ function DemoOrderRowGroup({
                   <button
                     type="button"
                     className="button secondary small-button"
-                    disabled={isRevisingThis}
+                    disabled={busy || mutatingAny}
                     onClick={onCloseEdit}
                   >
                     정정 취소
@@ -1900,12 +1921,19 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
                 if (row.phase === 'ready' || row.phase === 'empty') {
                   updated[reqId] = { ...row, phase: 'stale' };
                 } else if (row.phase === 'loading') {
-                  updated[reqId] = {
-                    ...row,
-                    phase: 'error',
-                    open: true,
-                    error: '원장이 갱신되어 감사 조회를 중단했습니다. 다시 조회해 주세요.',
-                  };
+                  updated[reqId] = row.open
+                    ? {
+                        ...row,
+                        phase: 'error',
+                        open: true,
+                        error: '원장이 갱신되어 감사 조회를 중단했습니다. 다시 조회해 주세요.',
+                      }
+                    : {
+                        ...row,
+                        phase: 'idle',
+                        open: false,
+                        error: '',
+                      };
                 } else {
                   updated[reqId] = row;
                 }
