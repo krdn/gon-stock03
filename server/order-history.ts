@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
@@ -113,8 +113,16 @@ function resolveOrigin(
   morning: { ids: Set<string>; complete: boolean },
 ): OrderOrigin | undefined {
   if (order.strategy) return 'strategy';
-  if (morning.ids.has(order.requestId)) return 'morning';
+  if (typeof order.requestId === 'string' && morning.ids.has(order.requestId)) return 'morning';
   if (morning.complete) return 'manual';
+  return undefined;
+}
+
+function peekNormalizedBrokerId(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.length > 0) return normalizeOrderId(value);
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return normalizeOrderId(String(value));
+  }
   return undefined;
 }
 
@@ -152,14 +160,28 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
 
     const checkedMs = milliseconds(row.checked);
     let legacyMs = -Infinity;
-    const canExtractExecution = Boolean(order.brokerId) && MATCHABLE_ORDER_STATUSES.has(order.status);
+    const hasValidBrokerId = typeof order.brokerId === 'string' && order.brokerId.length > 0;
+    const hasValidOrg = order.organization === undefined || typeof order.organization === 'string';
+    const hasValidOrderType =
+      order.orderType === undefined || order.orderType === 'market' || order.orderType === 'limit';
+    const canExtractExecution =
+      hasValidBrokerId &&
+      hasValidOrg &&
+      hasValidOrderType &&
+      typeof order.tradeDate === 'string' &&
+      typeof order.code === 'string' &&
+      typeof order.status === 'string' &&
+      MATCHABLE_ORDER_STATUSES.has(order.status);
     let execution:
       | { fillAmount?: number; confirmedCancelQty?: number; executionObservedAt: string }
       | undefined;
 
-    if (selectAudits) {
-      const targetBrokerId = order.brokerId ? normalizeOrderId(order.brokerId) : '';
-      const targetOrg = order.organization ? normalizeOrderId(order.organization) : undefined;
+    if (selectAudits && typeof order.requestId === 'string') {
+      const targetBrokerId = hasValidBrokerId ? normalizeOrderId(order.brokerId!) : '';
+      const targetOrg =
+        typeof order.organization === 'string' && order.organization.length > 0
+          ? normalizeOrderId(order.organization)
+          : undefined;
       const targetOrderType = order.orderType ?? 'limit';
 
       for (const auditRow of selectAudits.iterate(order.requestId)) {
@@ -177,42 +199,64 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
         const ms = Date.parse(evidence.observedAt);
         if (!Number.isFinite(ms)) continue;
 
+        // 구형 원장(paper_order_checks 부재 포함) 및 unknown 주문에서도 전체 유효 감사 시각의 최댓값을 보장한다.
         legacyMs = Math.max(legacyMs, ms);
 
         if (!execution && canExtractExecution && Array.isArray(evidence.orders)) {
-          const matchedRows: z.infer<typeof evidenceOrderRowSchema>[] = [];
+          let matched: z.infer<typeof evidenceOrderRowSchema> | undefined;
+          let ambiguous = false;
+
           for (const rawCandidate of evidence.orders) {
             if (!rawCandidate || typeof rawCandidate !== 'object' || Array.isArray(rawCandidate)) continue;
             const peek = rawCandidate as Record<string, unknown>;
             if (
               peek.date !== order.tradeDate ||
               peek.code !== order.code ||
-              typeof peek.brokerId !== 'string' ||
-              normalizeOrderId(peek.brokerId) !== targetBrokerId
+              peekNormalizedBrokerId(peek.brokerId) !== targetBrokerId
             ) {
               continue;
             }
-            const candidateResult = evidenceOrderRowSchema.safeParse(rawCandidate);
-            if (!candidateResult.success) continue;
-            const candidate = candidateResult.data;
+            // 명시적으로 다른 정상 문자열 organization을 가진 행만 타 조직 주문으로 제외한다.
             if (
-              (!targetOrg ||
-                (candidate.organization !== undefined &&
-                  normalizeOrderId(candidate.organization) === targetOrg)) &&
-              candidate.side === order.side &&
-              candidate.qty === order.qty &&
-              candidate.filled === order.filled &&
-              candidate.remaining === order.remaining &&
-              candidate.price === order.price &&
-              (candidate.orderType ?? 'limit') === targetOrderType
+              targetOrg !== undefined &&
+              typeof peek.organization === 'string' &&
+              peek.organization.trim().length > 0 &&
+              normalizeOrderId(peek.organization) !== targetOrg
             ) {
-              matchedRows.push(candidate);
-              if (matchedRows.length > 1) break;
+              continue;
             }
+            // 동일 (brokerId, tradeDate, code) 후보가 2건 이상이거나 손상·수량 모순이면 해당 감사 전체를 기각한다.
+            if (matched !== undefined) {
+              ambiguous = true;
+              break;
+            }
+            const candidateResult = evidenceOrderRowSchema.safeParse(rawCandidate);
+            if (!candidateResult.success) {
+              ambiguous = true;
+              break;
+            }
+            const candidate = candidateResult.data;
+            const orgMatches =
+              !targetOrg ||
+              (candidate.organization !== undefined &&
+                candidate.organization.trim().length > 0 &&
+                normalizeOrderId(candidate.organization) === targetOrg);
+            if (
+              !orgMatches ||
+              candidate.side !== order.side ||
+              candidate.qty !== order.qty ||
+              candidate.filled !== order.filled ||
+              candidate.remaining !== order.remaining ||
+              candidate.price !== order.price ||
+              (candidate.orderType ?? 'limit') !== targetOrderType
+            ) {
+              ambiguous = true;
+              break;
+            }
+            matched = candidate;
           }
 
-          if (matchedRows.length === 1) {
-            const matched = matchedRows[0];
+          if (!ambiguous && matched !== undefined) {
             const fillAmount =
               order.filled > 0 &&
               typeof matched.fillAmount === 'number' &&
@@ -234,11 +278,8 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
                 ...(confirmedCancelQty !== undefined ? { confirmedCancelQty } : {}),
                 executionObservedAt: new Date(ms).toISOString(),
               };
-              break;
             }
           }
-        } else if (!canExtractExecution) {
-          break;
         }
       }
     }
@@ -254,21 +295,27 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
   });
 }
 
+function collectInstrumentNames(target: Map<string, string>, rows: unknown): void {
+  if (!Array.isArray(rows)) return;
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const item = raw as { code?: unknown; name?: unknown };
+    if (typeof item.code !== 'string' || typeof item.name !== 'string') continue;
+    const code = item.code.trim();
+    const trimmed = item.name.trim();
+    if (code.length > 0 && trimmed.length >= 1 && trimmed.length <= 100 && !target.has(code)) {
+      target.set(code, trimmed);
+    }
+  }
+}
+
 function loadInstrumentNameMap(store: Store): Map<string, string> {
   const names = new Map<string, string>();
   try {
-    const master = store.masterData();
-    for (const item of master.instruments) {
-      const trimmed = typeof item.name === 'string' ? item.name.trim() : '';
-      if (item.code && trimmed.length >= 1 && trimmed.length <= 100 && !names.has(item.code)) {
-        names.set(item.code, trimmed);
-      }
-    }
-    for (const item of master.removed) {
-      const trimmed = typeof item.name === 'string' ? item.name.trim() : '';
-      if (item.code && trimmed.length >= 1 && trimmed.length <= 100 && !names.has(item.code)) {
-        names.set(item.code, trimmed);
-      }
+    const master = store.masterData() as { instruments?: unknown; removed?: unknown } | null | undefined;
+    if (master && typeof master === 'object') {
+      collectInstrumentNames(names, master.instruments);
+      collectInstrumentNames(names, master.removed);
     }
   } catch {
     // 마스터 조회 실패 시 종목명만 생략하고 원장 조회는 정상 유지한다.
@@ -288,7 +335,7 @@ export function attachInstrumentNames<T extends { code: string }>(
   const names = loadInstrumentNameMap(store);
   if (names.size === 0) return [...orders];
   return orders.map(order => {
-    const instrumentName = names.get(order.code);
+    const instrumentName = typeof order.code === 'string' ? names.get(order.code) : undefined;
     return instrumentName !== undefined ? { ...order, instrumentName } : order;
   });
 }
@@ -361,6 +408,22 @@ function registeredArchives(active: string) {
   }
 }
 
+function hasSidecarFile(sidecarPath: string): boolean {
+  try {
+    lstatSync(sidecarPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return true;
+  }
+}
+
+function immutableSqliteUri(filePath: string): string {
+  const fileUrl = pathToFileURL(filePath);
+  fileUrl.search = '?immutable=1';
+  return fileUrl.href;
+}
+
 export function orderHistory(store: Store) {
   const orders: PaperLedger['orders'] = [];
   const unavailable: string[] = [];
@@ -387,12 +450,15 @@ export function orderHistory(store: Store) {
           realpathSync(path) !== path) throw new Error('invalid archive');
       const fileStat = statSync(path);
       if (!fileStat.isFile() || fileStat.nlink !== 1 || (process.getuid && fileStat.uid !== process.getuid())) throw new Error('invalid archive');
-      const openTarget = existsSync(path + '-wal') ? path : `${pathToFileURL(path).href}?immutable=1`;
-      db = new DatabaseSync(openTarget, { readOnly: true });
+      // -wal 또는 -journal이 남아 있는 미정리 아카이브는 열지 않고 unavailable로 차단해 -shm 생성과 미커밋 상태 노출을 막는다.
+      if (hasSidecarFile(path + '-wal') || hasSidecarFile(path + '-journal')) {
+        throw new Error('archive journal sidecar present');
+      }
+      db = new DatabaseSync(immutableSqliteUri(path), { readOnly: true });
       const rawOrders = displayOrders(db);
       const namedOrders = rawOrders.length > 0
         ? rawOrders.map(order => {
-            const instrumentName = getNames().get(order.code);
+            const instrumentName = typeof order.code === 'string' ? getNames().get(order.code) : undefined;
             return instrumentName !== undefined ? { ...order, instrumentName } : order;
           })
         : rawOrders;

@@ -255,10 +255,23 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
       if (path === '/api/kis/capabilities' && req.method === 'GET') { json(res, 200, paperCapabilities); return; }
       if (path === '/api/kis/audit' && req.method === 'GET') {
-        const params = new URL(req.url!, 'http://127.0.0.1').searchParams;
+        const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
+        const rawSearch = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : '';
+        const segments = rawSearch.length > 0 ? rawSearch.split('&') : [];
+        const params = parsedUrl.searchParams;
+        const keysValid =
+          segments.length > 0 &&
+          segments.every(seg => seg.length > 0) &&
+          [...params.keys()].every(key => key === 'requestId' || key === 'view');
         const requestIds = params.getAll('requestId');
         const views = params.getAll('view');
-        if (requestIds.length !== 1 || requestIds[0].trim().length === 0 || views.length > 1 || (views.length === 1 && views[0] !== 'timeline')) {
+        if (
+          !keysValid ||
+          requestIds.length !== 1 ||
+          requestIds[0].trim().length === 0 ||
+          views.length > 1 ||
+          (views.length === 1 && views[0] !== 'timeline')
+        ) {
           json(res, 400, { error: '입력값을 확인하세요. 범위·필수 항목 또는 단기/장기 기간이 올바르지 않습니다.' });
           return;
         }
