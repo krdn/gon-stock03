@@ -244,9 +244,8 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
       if (path === '/api/kis/ledger' && req.method === 'GET') {
         try {
-          const rawOrders = store.displayPaperOrders();
-          const cancellation = paper.cancellation(rawOrders);
-          const orders = attachInstrumentNames(store, rawOrders);
+          const cancellation = paper.cancellation(store.paperOrders());
+          const orders = attachInstrumentNames(store, store.displayPaperOrders());
           json(res, 200, { orders, cancellation, minimumRun: paper.approvalStatus(), strategyBudget: paper.strategyBudget() });
         } catch {
           json(res, 500, { error: '주문 원장을 읽지 못했습니다.' });

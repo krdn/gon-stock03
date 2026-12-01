@@ -30,20 +30,22 @@ const MATCHABLE_ORDER_STATUSES = new Set<PaperOrder['status']>([
   'cancelled',
 ]);
 
+const MATCHABLE_AUDIT_ACTIONS = new Set(['reconcile', 'recovery-confirm']);
+
 const normalizeOrderId = (id: string) => id.replace(/^0+(?=\d)/, '');
 
-const auditEnvelopeSchema = z.object({
-  action: z.enum(['reconcile', 'recovery-confirm']),
-  after: z.enum(['accepted', 'partial', 'filled', 'cancelled']),
-  evidence: z.object({
-    tradeDate: z.string(),
-    observedAt: observedTime,
-    orders: z.unknown().optional(),
-  }),
-});
+/** `server/kis.ts:12` KIS 주문번호 계약(1~10자리 양의 숫자 문자열). */
+function isValidKisBrokerId(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{1,10}$/.test(value) && Number(value) > 0;
+}
+
+/** `server/kis.ts:13` KIS 기관번호 계약(1~5자리 양의 숫자 문자열). */
+function isValidKisOrganization(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{1,5}$/.test(value) && Number(value) > 0;
+}
 
 const evidenceOrderRowSchema = z.object({
-  brokerId: z.string().min(1),
+  brokerId: z.string().regex(/^\d{1,10}$/).refine(value => Number(value) > 0),
   organization: z.string().optional(),
   date: z.string(),
   code: z.string(),
@@ -52,7 +54,7 @@ const evidenceOrderRowSchema = z.object({
   price: z.number(),
   filled: z.number(),
   remaining: z.number(),
-  orderType: z.string().optional(),
+  orderType: z.enum(['market', 'limit']).optional(),
   fillAmount: z.unknown().optional(),
   confirmedCancelQty: z.unknown().optional(),
 });
@@ -109,7 +111,7 @@ function loadMorningState(db: DatabaseSync): { ids: Set<string>; complete: boole
 }
 
 function resolveOrigin(
-  order: PaperOrder,
+  order: Pick<PaperOrder, 'strategy' | 'requestId'>,
   morning: { ids: Set<string>; complete: boolean },
 ): OrderOrigin | undefined {
   if (order.strategy) return 'strategy';
@@ -119,8 +121,10 @@ function resolveOrigin(
 }
 
 function peekNormalizedBrokerId(value: unknown): string | undefined {
-  if (typeof value === 'string' && value.length > 0) return normalizeOrderId(value);
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+  if (typeof value === 'string' && /^\d+$/.test(value) && Number(value) > 0) {
+    return normalizeOrderId(value);
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
     return normalizeOrderId(String(value));
   }
   return undefined;
@@ -155,36 +159,47 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
       instrumentName: _in,
       origin: _or,
       lastMatchedAt: _lm,
-      ...order
+      brokerId: rawBrokerId,
+      organization: rawOrganization,
+      ...orderBase
     } = rawParsed as PaperOrder & Record<string, unknown>;
+
+    const hasValidBrokerId = isValidKisBrokerId(rawBrokerId);
+    const hasValidOrg = rawOrganization === undefined || isValidKisOrganization(rawOrganization);
+    const sanitizedOrder: PaperOrder = {
+      ...(orderBase as Omit<PaperOrder, 'brokerId' | 'organization'>),
+      ...(hasValidBrokerId ? { brokerId: rawBrokerId } : {}),
+      ...(isValidKisOrganization(rawOrganization) ? { organization: rawOrganization } : {}),
+    };
 
     const checkedMs = milliseconds(row.checked);
     let legacyMs = -Infinity;
-    const hasValidBrokerId = typeof order.brokerId === 'string' && order.brokerId.length > 0;
-    const hasValidOrg = order.organization === undefined || typeof order.organization === 'string';
     const hasValidOrderType =
-      order.orderType === undefined || order.orderType === 'market' || order.orderType === 'limit';
+      sanitizedOrder.orderType === undefined || sanitizedOrder.orderType === 'market';
     const canExtractExecution =
       hasValidBrokerId &&
       hasValidOrg &&
       hasValidOrderType &&
-      typeof order.tradeDate === 'string' &&
-      typeof order.code === 'string' &&
-      typeof order.status === 'string' &&
-      MATCHABLE_ORDER_STATUSES.has(order.status);
+      typeof sanitizedOrder.tradeDate === 'string' &&
+      typeof sanitizedOrder.code === 'string' &&
+      typeof sanitizedOrder.status === 'string' &&
+      MATCHABLE_ORDER_STATUSES.has(sanitizedOrder.status);
     let execution:
       | { fillAmount?: number; confirmedCancelQty?: number; executionObservedAt: string }
       | undefined;
 
-    if (selectAudits && typeof order.requestId === 'string') {
-      const targetBrokerId = hasValidBrokerId ? normalizeOrderId(order.brokerId!) : '';
-      const targetOrg =
-        typeof order.organization === 'string' && order.organization.length > 0
-          ? normalizeOrderId(order.organization)
-          : undefined;
-      const targetOrderType = order.orderType ?? 'limit';
+    if (
+      selectAudits &&
+      typeof sanitizedOrder.requestId === 'string' &&
+      typeof sanitizedOrder.tradeDate === 'string'
+    ) {
+      const targetBrokerId = hasValidBrokerId ? normalizeOrderId(rawBrokerId) : '';
+      const targetOrg = isValidKisOrganization(rawOrganization)
+        ? normalizeOrderId(rawOrganization)
+        : undefined;
+      const targetOrderType = sanitizedOrder.orderType ?? 'limit';
 
-      for (const auditRow of selectAudits.iterate(order.requestId)) {
+      for (const auditRow of selectAudits.iterate(sanitizedOrder.requestId)) {
         if (typeof auditRow.body !== 'string') continue;
         let parsedJson: unknown;
         try {
@@ -192,102 +207,118 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
         } catch {
           continue;
         }
-        const envResult = auditEnvelopeSchema.safeParse(parsedJson);
-        if (!envResult.success) continue;
-        const { evidence } = envResult.data;
-        if (evidence.tradeDate !== order.tradeDate) continue;
-        const ms = Date.parse(evidence.observedAt);
+        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) continue;
+        const envelope = parsedJson as { action?: unknown; after?: unknown; evidence?: unknown };
+        if (
+          typeof envelope.action !== 'string' ||
+          !MATCHABLE_AUDIT_ACTIONS.has(envelope.action) ||
+          typeof envelope.after !== 'string' ||
+          !MATCHABLE_ORDER_STATUSES.has(envelope.after as PaperOrder['status']) ||
+          !envelope.evidence ||
+          typeof envelope.evidence !== 'object' ||
+          Array.isArray(envelope.evidence)
+        ) {
+          continue;
+        }
+        const rawEvidence = envelope.evidence as {
+          tradeDate?: unknown;
+          observedAt?: unknown;
+          orders?: unknown;
+        };
+        if (rawEvidence.tradeDate !== sanitizedOrder.tradeDate) continue;
+        const ms = milliseconds(rawEvidence.observedAt);
         if (!Number.isFinite(ms)) continue;
 
-        // 구형 원장(paper_order_checks 부재 포함) 및 unknown 주문에서도 전체 유효 감사 시각의 최댓값을 보장한다.
         legacyMs = Math.max(legacyMs, ms);
 
-        if (!execution && canExtractExecution && Array.isArray(evidence.orders)) {
-          let matched: z.infer<typeof evidenceOrderRowSchema> | undefined;
-          let ambiguous = false;
+        // 이미 체결 근거가 확정되었거나 보강 대상이 아닌 주문은 evidence.orders 순회·Zod 검증을 생략한다.
+        if (execution || !canExtractExecution || !Array.isArray(rawEvidence.orders)) continue;
+        const rawOrders = rawEvidence.orders;
 
-          for (const rawCandidate of evidence.orders) {
-            if (!rawCandidate || typeof rawCandidate !== 'object' || Array.isArray(rawCandidate)) continue;
-            const peek = rawCandidate as Record<string, unknown>;
-            if (
-              peek.date !== order.tradeDate ||
-              peek.code !== order.code ||
-              peekNormalizedBrokerId(peek.brokerId) !== targetBrokerId
-            ) {
-              continue;
-            }
-            // 명시적으로 다른 정상 문자열 organization을 가진 행만 타 조직 주문으로 제외한다.
-            if (
-              targetOrg !== undefined &&
-              typeof peek.organization === 'string' &&
-              peek.organization.trim().length > 0 &&
-              normalizeOrderId(peek.organization) !== targetOrg
-            ) {
-              continue;
-            }
-            // 동일 (brokerId, tradeDate, code) 후보가 2건 이상이거나 손상·수량 모순이면 해당 감사 전체를 기각한다.
-            if (matched !== undefined) {
-              ambiguous = true;
-              break;
-            }
-            const candidateResult = evidenceOrderRowSchema.safeParse(rawCandidate);
-            if (!candidateResult.success) {
-              ambiguous = true;
-              break;
-            }
-            const candidate = candidateResult.data;
-            const orgMatches =
-              !targetOrg ||
-              (candidate.organization !== undefined &&
-                candidate.organization.trim().length > 0 &&
-                normalizeOrderId(candidate.organization) === targetOrg);
-            if (
-              !orgMatches ||
-              candidate.side !== order.side ||
-              candidate.qty !== order.qty ||
-              candidate.filled !== order.filled ||
-              candidate.remaining !== order.remaining ||
-              candidate.price !== order.price ||
-              (candidate.orderType ?? 'limit') !== targetOrderType
-            ) {
-              ambiguous = true;
-              break;
-            }
-            matched = candidate;
+        let matched: z.infer<typeof evidenceOrderRowSchema> | undefined;
+        let ambiguous = false;
+
+        for (const rawCandidate of rawOrders) {
+          if (!rawCandidate || typeof rawCandidate !== 'object' || Array.isArray(rawCandidate)) continue;
+          const peek = rawCandidate as Record<string, unknown>;
+          if (
+            peek.date !== sanitizedOrder.tradeDate ||
+            peek.code !== sanitizedOrder.code ||
+            peekNormalizedBrokerId(peek.brokerId) !== targetBrokerId
+          ) {
+            continue;
           }
+          // KIS 기관번호 계약(1~5자리 양의 숫자 문자열)을 만족하는 유효한 다른 기관번호일 때만 타 기관 주문으로 제외한다.
+          // 'BROKEN', 빈 문자열, 공백, 비문자열, 누락 등 손상 기관번호는 모호 후보로 처리한다.
+          if (
+            targetOrg !== undefined &&
+            isValidKisOrganization(peek.organization) &&
+            normalizeOrderId(peek.organization) !== targetOrg
+          ) {
+            continue;
+          }
+          if (matched !== undefined) {
+            ambiguous = true;
+            break;
+          }
+          const candidateResult = evidenceOrderRowSchema.safeParse(rawCandidate);
+          if (!candidateResult.success) {
+            ambiguous = true;
+            break;
+          }
+          const candidate = candidateResult.data;
+          const orgMatches =
+            targetOrg === undefined
+              ? candidate.organization === undefined || isValidKisOrganization(candidate.organization)
+              : isValidKisOrganization(candidate.organization) &&
+                normalizeOrderId(candidate.organization) === targetOrg;
+          if (
+            !orgMatches ||
+            candidate.side !== sanitizedOrder.side ||
+            candidate.qty !== sanitizedOrder.qty ||
+            candidate.filled !== sanitizedOrder.filled ||
+            candidate.remaining !== sanitizedOrder.remaining ||
+            candidate.price !== sanitizedOrder.price ||
+            (candidate.orderType ?? 'limit') !== targetOrderType
+          ) {
+            ambiguous = true;
+            break;
+          }
+          matched = candidate;
+        }
 
-          if (!ambiguous && matched !== undefined) {
-            const fillAmount =
-              order.filled > 0 &&
-              typeof matched.fillAmount === 'number' &&
-              Number.isSafeInteger(matched.fillAmount) &&
-              matched.fillAmount > 0
-                ? matched.fillAmount
-                : undefined;
-            const confirmedCancelQty =
-              typeof matched.confirmedCancelQty === 'number' &&
-              Number.isSafeInteger(matched.confirmedCancelQty) &&
-              matched.confirmedCancelQty >= 0 &&
-              order.filled + matched.confirmedCancelQty + order.remaining === order.qty
-                ? matched.confirmedCancelQty
-                : undefined;
+        if (!ambiguous && matched !== undefined) {
+          const fillAmount =
+            sanitizedOrder.filled > 0 &&
+            typeof matched.fillAmount === 'number' &&
+            Number.isSafeInteger(matched.fillAmount) &&
+            matched.fillAmount > 0
+              ? matched.fillAmount
+              : undefined;
+          const confirmedCancelQty =
+            typeof matched.confirmedCancelQty === 'number' &&
+            Number.isSafeInteger(matched.confirmedCancelQty) &&
+            matched.confirmedCancelQty >= 0 &&
+            sanitizedOrder.filled + matched.confirmedCancelQty + sanitizedOrder.remaining ===
+              sanitizedOrder.qty
+              ? matched.confirmedCancelQty
+              : undefined;
 
-            if (fillAmount !== undefined || confirmedCancelQty !== undefined) {
-              execution = {
-                ...(fillAmount !== undefined ? { fillAmount } : {}),
-                ...(confirmedCancelQty !== undefined ? { confirmedCancelQty } : {}),
-                executionObservedAt: new Date(ms).toISOString(),
-              };
-            }
+          if (fillAmount !== undefined || confirmedCancelQty !== undefined) {
+            execution = {
+              ...(fillAmount !== undefined ? { fillAmount } : {}),
+              ...(confirmedCancelQty !== undefined ? { confirmedCancelQty } : {}),
+              executionObservedAt: new Date(ms).toISOString(),
+            };
           }
         }
       }
     }
 
     const at = Math.max(checkedMs, legacyMs);
-    const origin = resolveOrigin(order, morning);
+    const origin = resolveOrigin(sanitizedOrder, morning);
     return {
-      ...order,
+      ...sanitizedOrder,
       ...(Number.isFinite(at) ? { lastMatchedAt: new Date(at).toISOString() } : {}),
       ...(execution ?? {}),
       ...(origin !== undefined ? { origin } : {}),
@@ -450,11 +481,11 @@ export function orderHistory(store: Store) {
           realpathSync(path) !== path) throw new Error('invalid archive');
       const fileStat = statSync(path);
       if (!fileStat.isFile() || fileStat.nlink !== 1 || (process.getuid && fileStat.uid !== process.getuid())) throw new Error('invalid archive');
-      // -wal 또는 -journal이 남아 있는 미정리 아카이브는 열지 않고 unavailable로 차단해 -shm 생성과 미커밋 상태 노출을 막는다.
-      if (hasSidecarFile(path + '-wal') || hasSidecarFile(path + '-journal')) {
+      const hasWal = hasSidecarFile(`${path}-wal`);
+      if (hasSidecarFile(`${path}-journal`) || (hasWal && !hasSidecarFile(`${path}-shm`))) {
         throw new Error('archive journal sidecar present');
       }
-      db = new DatabaseSync(immutableSqliteUri(path), { readOnly: true });
+      db = new DatabaseSync(hasWal ? path : immutableSqliteUri(path), { readOnly: true });
       const rawOrders = displayOrders(db);
       const namedOrders = rawOrders.length > 0
         ? rawOrders.map(order => {
