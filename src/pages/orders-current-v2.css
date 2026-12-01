@@ -118,6 +118,21 @@
   margin-bottom: 10px;
 }
 
+.current-orders .panel-head h2,
+.history-panel .panel-head h2 {
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+.orders-period-unavailable {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 8px 0;
+}
+
 .orders-panel-actions {
   display: flex;
   align-items: center;
@@ -1288,6 +1303,18 @@
     padding: 10px 12px;
   }
 
+  .current-orders .panel-head,
+  .history-panel .panel-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+
+  .compact-orders .orders-panel-actions {
+    justify-content: flex-start;
+  }
+
   .compact-orders .empty {
     padding: 18px 10px;
   }
@@ -1376,6 +1403,38 @@
     min-width: 44px;
   }
 
+  .compact-orders .trade-tooltip-trigger {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .compact-orders .history-info summary {
+    min-height: 44px;
+    align-content: center;
+    padding: 8px 0;
+  }
+
+  .compact-orders .orders-revise-fields {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .compact-orders .orders-revise-fields .field {
+    flex: none;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .compact-orders .orders-revise-fields input {
+    min-height: 44px;
+  }
+
+  .compact-orders .orders-revise-actions .button {
+    flex: 1;
+  }
+
   .compact-orders .title-actions .button {
     font-size: 11px;
     min-height: 44px;
@@ -1438,6 +1497,8 @@
   }
 
   .orders-revise-fields .field {
+    flex: none;
+    width: 100%;
     min-width: 0;
   }
 

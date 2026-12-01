@@ -13,7 +13,7 @@ import {
 } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, Download, History, Pencil, RefreshCw, SlidersHorizontal } from 'lucide-react';
-import { useWorkbench } from '../context';
+import { useWorkbench, type ActJsonOptions, type ActJsonResult, type DemoOrderFeedback } from '../context';
 import { OrdersHelpPanel } from '../components/OrdersHelpPanel';
 import { HistoryOrder, paperStatus, type LedgerOrder } from '../components/HistoryOrder';
 import { RealtimeStatus } from '../components/RealtimeStatus';
@@ -32,7 +32,6 @@ import { explainDemoCancelError, explainDemoReviseError, type ContextualErrorGui
 import {
   DEMO_STATUS_FILTERS,
   KIS_STATUS_FILTERS,
-  SNAPSHOT_STATE_LABELS,
   buildDemoExportCsv,
   buildDemoExportPayload,
   buildInstrumentNameIndex,
@@ -51,8 +50,10 @@ import {
   formatKisOrderOrigin,
   formatKisOrderOriginDetail,
   formatKstDateTime,
+  getSnapshotStateLabel,
   getValidServerNow,
   hasAnyActiveFilter,
+  isPeriodFilterUnavailable,
   matchesKisIdentifier,
   matchesKisSymbol,
   paginateOrders,
@@ -61,9 +62,12 @@ import {
   parseOrderView,
   parseSearchQuery,
   resolveKisOrderName,
+  resolveKisSnapshotState,
   resolveOrdersShortcutAction,
   selectDemoWorkspaceProps,
   selectKisWorkspaceProps,
+  validateDemoCancelSuccessBody,
+  validateDemoReviseSuccessBody,
   type OrderPeriodFilter,
   type OrderSideFilter,
   type OrderSnapshotState,
@@ -118,12 +122,6 @@ type DemoEditDraft = {
   qty: string;
 };
 
-type DemoActionFeedback = {
-  kind: 'status' | 'error';
-  message: string;
-  guide?: ContextualErrorGuide | null;
-};
-
 /** sessionStorage에 보존된 DEMO 미확인 요청을 안전하게 읽는다. */
 function readPendingDemoOrder(): OrderInput | null {
   try {
@@ -160,13 +158,19 @@ export function Orders() {
   const environment = parseOrderView(params.get('view'));
   const filter = parseOrderStatus(environment, params.get('status'));
   const [helpOpen, setHelpOpen] = useState(false);
+  const helpOpenRef = useRef(helpOpen);
+  helpOpenRef.current = helpOpen;
   const helpPanelId = useId();
   const helpToggleRef = useRef<HTMLButtonElement>(null);
 
   const actRef = useRef(workbench.act);
   actRef.current = workbench.act;
-  const refreshRef = useRef(workbench.refresh);
-  refreshRef.current = workbench.refresh;
+  const actJsonRef = useRef(workbench.actJson);
+  actJsonRef.current = workbench.actJson;
+  const setDemoOrderFeedbackRef = useRef(workbench.setDemoOrderFeedback);
+  setDemoOrderFeedbackRef.current = workbench.setDemoOrderFeedback;
+  const clearOrdersToastRef = useRef(workbench.clearOrdersToast);
+  clearOrdersToastRef.current = workbench.clearOrdersToast;
   const serverNowRef = useRef(workbench.serverNow);
   serverNowRef.current = workbench.serverNow;
 
@@ -176,7 +180,15 @@ export function Orders() {
   paramsRef.current = params;
 
   const stableAct = useCallback(<T = unknown>(path: string, body?: unknown) => actRef.current<T>(path, body), []);
-  const stableRefresh = useCallback(() => refreshRef.current(), []);
+  const stableActJson = useCallback(
+    (path: string, body?: unknown, options?: ActJsonOptions) => actJsonRef.current(path, body, options),
+    [],
+  );
+  const stableSetDemoOrderFeedback = useCallback(
+    (feedback: DemoOrderFeedback | null) => setDemoOrderFeedbackRef.current(feedback),
+    [],
+  );
+  const stableClearOrdersToast = useCallback(() => clearOrdersToastRef.current(), []);
   const getServerNow = useCallback(() => serverNowRef.current, []);
 
   const registerSearchFocus = useCallback((fn: (() => boolean) | null) => {
@@ -187,18 +199,18 @@ export function Orders() {
   }, []);
 
   const closeHelp = useCallback(() => {
+    helpOpenRef.current = false;
     setHelpOpen(false);
     helpToggleRef.current?.focus();
   }, []);
 
   const toggleHelp = useCallback(() => {
-    setHelpOpen(prev => {
-      const next = !prev;
-      if (!next) {
-        window.queueMicrotask(() => helpToggleRef.current?.focus());
-      }
-      return next;
-    });
+    const next = !helpOpenRef.current;
+    helpOpenRef.current = next;
+    setHelpOpen(next);
+    if (!next) {
+      window.queueMicrotask(() => helpToggleRef.current?.focus());
+    }
   }, []);
 
   const choose = useCallback(
@@ -331,7 +343,10 @@ export function Orders() {
           filter={filter}
           setFilter={setFilter}
           act={stableAct}
-          refresh={stableRefresh}
+          actJson={stableActJson}
+          demoOrderFeedback={workbench.demoOrderFeedback}
+          setDemoOrderFeedback={stableSetDemoOrderFeedback}
+          clearOrdersToast={stableClearOrdersToast}
           getServerNow={getServerNow}
           helpOpen={helpOpen}
           helpPanelId={helpPanelId}
@@ -387,7 +402,10 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   filter,
   setFilter,
   act,
-  refresh,
+  actJson,
+  demoOrderFeedback,
+  setDemoOrderFeedback,
+  clearOrdersToast,
   getServerNow,
   helpOpen,
   helpPanelId,
@@ -400,7 +418,10 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   filter: string;
   setFilter: (status: string) => void;
   act: <T = unknown>(path: string, body?: unknown) => Promise<T>;
-  refresh: () => Promise<void>;
+  actJson: (path: string, body?: unknown, options?: ActJsonOptions) => Promise<ActJsonResult>;
+  demoOrderFeedback: DemoOrderFeedback | null;
+  setDemoOrderFeedback: (feedback: DemoOrderFeedback | null) => void;
+  clearOrdersToast: () => void;
   getServerNow: () => number;
   helpOpen: boolean;
   helpPanelId: string;
@@ -423,13 +444,48 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
 
   const [editDraft, setEditDraft] = useState<DemoEditDraft | null>(null);
   const [mutating, setMutating] = useState<{ kind: 'cancel' | 'revise'; orderId: string } | null>(null);
-  const [actionFeedback, setActionFeedback] = useState<DemoActionFeedback | null>(null);
   const [exportNotice, setExportNotice] = useState('');
 
   const searchField = useRef<HTMLInputElement>(null);
-  const actionLockRef = useRef(false);
   const editTriggerRefs = useRef(new Map<string, HTMLButtonElement | null>());
   const feedbackRef = useRef<HTMLDivElement>(null);
+  const focusFeedbackPendingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    clearOrdersToast();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [clearOrdersToast]);
+
+  useEffect(() => {
+    if (!focusFeedbackPendingRef.current || !demoOrderFeedback) return;
+    focusFeedbackPendingRef.current = false;
+    feedbackRef.current?.focus();
+  }, [demoOrderFeedback]);
+
+  const actionFeedback = useMemo(() => {
+    if (!demoOrderFeedback) return null;
+    let guide: ContextualErrorGuide | null = null;
+    if (demoOrderFeedback.kind === 'error') {
+      if (demoOrderFeedback.action === 'revise') {
+        guide = explainDemoReviseError(
+          demoOrderFeedback.message,
+          demoOrderFeedback.code,
+          demoOrderFeedback.status ?? undefined,
+        );
+      } else if (demoOrderFeedback.action === 'cancel') {
+        guide = explainDemoCancelError(demoOrderFeedback.message);
+      }
+    }
+    return {
+      kind: demoOrderFeedback.kind,
+      message: demoOrderFeedback.message,
+      guide,
+    };
+  }, [demoOrderFeedback]);
 
   useEffect(() => {
     setPage(1);
@@ -490,9 +546,11 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   const total = orders.length;
   const resultCount = filteredRows.length;
   const hasSnapshot = available || Boolean(statusLastSuccessAt);
+  const periodUnavailable = isPeriodFilterUnavailable(periodFilter, referenceKstDate);
   const snapshotState: OrderSnapshotState = available ? 'live' : statusLastSuccessAt ? 'stale' : 'unobserved';
+  const snapshotStateLabel = getSnapshotStateLabel('demo', snapshotState);
   const showControls = Boolean(total) || (hasSnapshot && filtered);
-  const canExport = snapshotState !== 'unobserved';
+  const canExport = snapshotState !== 'unobserved' && !periodUnavailable;
 
   const closeEdit = useCallback((restoreFocusToId?: string) => {
     setEditDraft(null);
@@ -520,12 +578,13 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   useEffect(() => {
     registerEscHandler(() => {
       if (!editDraft) return false;
+      if (busy || Boolean(mutating)) return true;
       const targetId = editDraft.orderId;
       closeEdit(targetId);
       return true;
     });
     return () => registerEscHandler(null);
-  }, [closeEdit, editDraft, registerEscHandler]);
+  }, [busy, closeEdit, editDraft, mutating, registerEscHandler]);
 
   function clearConditions() {
     setQuery('');
@@ -540,10 +599,10 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   }
 
   function openEdit(order: Order) {
-    if (!available || busy || actionLockRef.current || order.status !== 'pending' || order.orderType === 'MARKET') {
+    if (!available || busy || Boolean(mutating) || order.status !== 'pending' || order.orderType === 'MARKET') {
       return;
     }
-    setActionFeedback(null);
+    setDemoOrderFeedback(null);
     setEditDraft({
       orderId: order.id,
       code: order.code,
@@ -559,16 +618,19 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
 
   async function submitRevise(event: FormEvent) {
     event.preventDefault();
-    if (!editDraft || actionLockRef.current || busy || !available) return;
+    if (!editDraft || busy || Boolean(mutating)) return;
 
     const liveOrder = orders.find(
       o => o.id === editDraft.orderId && o.status === 'pending' && o.orderType !== 'MARKET',
     );
     if (!liveOrder) {
-      setActionFeedback({
+      focusFeedbackPendingRef.current = true;
+      setDemoOrderFeedback({
         kind: 'error',
         message: '대상 주문이 이미 체결·취소되었거나 정정 대상에서 제외되어 전송을 차단했습니다.',
-        guide: explainDemoReviseError('미체결 지정가 주문만 정정할 수 있습니다.', 'demo-order-not-pending', 409),
+        code: 'demo-order-not-pending',
+        status: 409,
+        action: 'revise',
       });
       closeEdit();
       return;
@@ -584,172 +646,254 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
       || nextQty < 1
       || nextQty > 100_000
     ) {
-      setActionFeedback({
+      setDemoOrderFeedback({
         kind: 'error',
         message: '정정 수량(1~100,000주)과 지정가(1~10,000,000원) 범위를 확인하세요.',
-        guide: explainDemoReviseError('정정 수량과 지정가 범위를 확인하세요.', 'demo-order-invalid', 400),
+        code: 'demo-order-invalid',
+        status: 400,
+        action: 'revise',
       });
       return;
     }
 
     if (nextPrice === liveOrder.price && nextQty === liveOrder.qty && (liveOrder.revisedAt ?? liveOrder.createdAt) === editDraft.expectedRevisedAt) {
-      setActionFeedback({
+      setDemoOrderFeedback({
         kind: 'error',
         message: '입력한 정정 가격과 수량이 기존 주문과 동일합니다.',
-        guide: explainDemoReviseError('기존 주문과 동일합니다.', 'demo-order-unchanged', 400),
+        code: 'demo-order-unchanged',
+        status: 400,
+        action: 'revise',
       });
       return;
     }
 
-    actionLockRef.current = true;
     const targetId = editDraft.orderId;
     const pinnedToken = editDraft.expectedRevisedAt;
     setMutating({ kind: 'revise', orderId: targetId });
-    setActionFeedback(null);
+    setDemoOrderFeedback(null);
+    focusFeedbackPendingRef.current = true;
 
     try {
-      const response = await fetch('/api/orders/revise', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
-        body: JSON.stringify({
+      const result = await actJson(
+        'orders/revise',
+        {
           id: targetId,
           qty: nextQty,
           price: nextPrice,
           expectedRevisedAt: pinnedToken,
           requestId: crypto.randomUUID(),
-        }),
-      });
-      const body = (await response.json().catch(() => null)) as {
-        error?: unknown;
-        code?: unknown;
-        message?: unknown;
-      } | null;
+        },
+        {
+          timeoutMs: 15_000,
+          interpretOutcome: res => {
+            if (res.notSent && !res.busyBlocked) {
+              const msg = '최신 로컬 상태를 확인한 뒤 다시 시도하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            if (res.timedOut) {
+              const msg = '정정 결과 미확인 (확인 필요) · 응답 대기 시간(15초)을 초과해 서버 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            if (res.networkError) {
+              const msg = '정정 결과 미확인 (확인 필요) · 네트워크 응답을 받지 못해 서버 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            if (res.ok) {
+              const checked = validateDemoReviseSuccessBody(res.body, {
+                id: targetId,
+                qty: nextQty,
+                price: nextPrice,
+              });
+              if (!checked.valid) {
+                const msg = '정정 결과 미확인 (확인 필요) · 서버 응답 형식이 계약과 일치하지 않습니다. 최신 원장을 확인하세요.';
+                return {
+                  feedback: { kind: 'error', message: msg },
+                  toastText: msg,
+                  toastError: true,
+                };
+              }
+              if (res.refreshFailed) {
+                const msg = '정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다. 원장을 새로고침해 확인하세요.';
+                return {
+                  feedback: { kind: 'error', message: msg },
+                  toastText: msg,
+                  toastError: true,
+                };
+              }
+              return {
+                feedback: { kind: 'status', message: checked.message },
+                toastText: checked.message,
+                toastError: false,
+              };
+            }
+            if (res.status !== null && res.status >= 500) {
+              const msg = '정정 결과 미확인 (확인 필요) · 서버 응답 오류(5xx)로 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            const bodyRecord = res.body && typeof res.body === 'object' && !Array.isArray(res.body)
+              ? (res.body as { error?: unknown })
+              : null;
+            const errorMessage =
+              typeof bodyRecord?.error === 'string' && bodyRecord.error.trim()
+                ? bodyRecord.error
+                : res.status === 409
+                  ? '동시 수정 충돌 또는 상태 변경으로 주문을 정정할 수 없습니다.'
+                  : res.status === 404
+                    ? '정정 대상 주문을 찾지 못했습니다.'
+                    : '정정 입력 조건을 확인하세요.';
+            return {
+              feedback: {
+                kind: 'error',
+                message: errorMessage,
+                code: res.code,
+                status: res.status,
+                action: 'revise',
+              },
+              toastText: errorMessage,
+              toastError: true,
+            };
+          },
+        },
+      );
 
-      if (response.ok) {
-        if (!body || typeof body !== 'object') {
-          setEditDraft(null);
-          setActionFeedback({
-            kind: 'error',
-            message: '정정 결과 미확인 (확인 필요) · 서버 응답 형식을 해석하지 못했습니다. 최신 원장을 확인하세요.',
-          });
-          await refresh();
-          return;
-        }
-        setEditDraft(null);
-        await refresh();
-        setActionFeedback({
-          kind: 'status',
-          message: typeof body.message === 'string' && body.message.trim() ? body.message : '미체결 데모 주문을 정정했습니다.',
-        });
+      if (result.busyBlocked) {
+        focusFeedbackPendingRef.current = false;
         return;
       }
 
-      const errorCode = typeof body?.code === 'string' ? body.code : undefined;
-      if (response.status >= 500) {
+      if (!mountedRef.current) return;
+      const keepDraftOpen =
+        (result.notSent && !result.busyBlocked)
+        || (!result.ok && !result.networkError && !result.timedOut && result.status === 400);
+      if (!keepDraftOpen) {
         setEditDraft(null);
-        setActionFeedback({
-          kind: 'error',
-          message: '정정 결과 미확인 (확인 필요) · 서버 응답 오류(5xx)로 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.',
-        });
-        await refresh();
-        return;
       }
-
-      const errorMessage =
-        typeof body?.error === 'string' && body.error.trim()
-          ? body.error
-          : response.status === 409
-            ? '동시 수정 충돌 또는 상태 변경으로 주문을 정정할 수 없습니다.'
-            : response.status === 404
-              ? '정정 대상 주문을 찾지 못했습니다.'
-              : '정정 입력 조건을 확인하세요.';
-
-      const guide = explainDemoReviseError(errorMessage, errorCode, response.status);
-      setActionFeedback({ kind: 'error', message: errorMessage, guide });
-
-      if (response.status === 404 || response.status === 409) {
-        setEditDraft(null);
-        await refresh();
-      }
-    } catch {
-      setEditDraft(null);
-      setActionFeedback({
-        kind: 'error',
-        message: '정정 결과 미확인 (확인 필요) · 네트워크 응답을 받지 못해 서버 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.',
-      });
-      await refresh();
     } finally {
-      actionLockRef.current = false;
-      setMutating(null);
+      if (mountedRef.current) setMutating(null);
     }
   }
 
   async function cancelDemoOrder(order: Order) {
-    if (actionLockRef.current || busy || !available || order.status !== 'pending') return;
-    actionLockRef.current = true;
+    if (busy || Boolean(mutating) || order.status !== 'pending') return;
     setMutating({ kind: 'cancel', orderId: order.id });
-    setActionFeedback(null);
+    setDemoOrderFeedback(null);
+    focusFeedbackPendingRef.current = true;
 
     try {
-      const response = await fetch('/api/orders/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
-        body: JSON.stringify({ id: order.id }),
-      });
-      const body = (await response.json().catch(() => null)) as { error?: unknown; message?: unknown } | null;
+      const result = await actJson(
+        'orders/cancel',
+        { id: order.id },
+        {
+          timeoutMs: 15_000,
+          interpretOutcome: res => {
+            if (res.notSent && !res.busyBlocked) {
+              const msg = '최신 로컬 상태를 확인한 뒤 다시 시도하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            if (res.timedOut) {
+              const msg = '취소 결과 미확인 (확인 필요) · 응답 대기 시간(15초)을 초과해 취소 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            if (res.networkError) {
+              const msg = '취소 결과 미확인 (확인 필요) · 네트워크 응답을 받지 못해 취소 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            if (res.ok) {
+              const checked = validateDemoCancelSuccessBody(res.body);
+              if (!checked.valid) {
+                const msg = '취소 결과 미확인 (확인 필요) · 서버 응답 형식이 계약과 일치하지 않습니다. 최신 원장을 확인하세요.';
+                return {
+                  feedback: { kind: 'error', message: msg },
+                  toastText: msg,
+                  toastError: true,
+                };
+              }
+              if (res.refreshFailed) {
+                const msg = '취소 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다. 원장을 새로고침해 확인하세요.';
+                return {
+                  feedback: { kind: 'error', message: msg },
+                  toastText: msg,
+                  toastError: true,
+                };
+              }
+              return {
+                feedback: { kind: 'status', message: checked.message },
+                toastText: checked.message,
+                toastError: false,
+              };
+            }
+            if (res.status !== null && res.status >= 500) {
+              const msg = '취소 결과 미확인 (확인 필요) · 서버 응답 오류(5xx)로 취소 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.';
+              return {
+                feedback: { kind: 'error', message: msg },
+                toastText: msg,
+                toastError: true,
+              };
+            }
+            const bodyRecord = res.body && typeof res.body === 'object' && !Array.isArray(res.body)
+              ? (res.body as { error?: unknown })
+              : null;
+            const errorMessage =
+              typeof bodyRecord?.error === 'string' && bodyRecord.error.trim()
+                ? bodyRecord.error
+                : '미체결 주문을 취소할 수 없습니다.';
+            return {
+              feedback: {
+                kind: 'error',
+                message: errorMessage,
+                status: res.status,
+                action: 'cancel',
+              },
+              toastText: errorMessage,
+              toastError: true,
+            };
+          },
+        },
+      );
 
-      if (response.ok) {
-        if (!body || typeof body !== 'object') {
-          setActionFeedback({
-            kind: 'error',
-            message: '취소 결과 미확인 (확인 필요) · 서버 응답 형식을 해석하지 못했습니다. 최신 원장을 확인하세요.',
-          });
-          await refresh();
-          return;
-        }
-        if (editDraft?.orderId === order.id) setEditDraft(null);
-        await refresh();
-        setActionFeedback({
-          kind: 'status',
-          message: typeof body.message === 'string' && body.message.trim() ? body.message : '선택한 미체결 주문을 취소했습니다.',
-        });
+      if (result.busyBlocked) {
+        focusFeedbackPendingRef.current = false;
         return;
       }
 
-      if (response.status >= 500) {
-        setActionFeedback({
-          kind: 'error',
-          message: '취소 결과 미확인 (확인 필요) · 서버 응답 오류(5xx)로 취소 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.',
-        });
-        await refresh();
-        return;
+      if (mountedRef.current && editDraft?.orderId === order.id && !result.notSent) {
+        setEditDraft(null);
       }
-
-      const errorMessage =
-        typeof body?.error === 'string' && body.error.trim()
-          ? body.error
-          : '미체결 주문을 취소할 수 없습니다.';
-      if (editDraft?.orderId === order.id) setEditDraft(null);
-      setActionFeedback({
-        kind: 'error',
-        message: errorMessage,
-        guide: explainDemoCancelError(errorMessage),
-      });
-      await refresh();
-    } catch {
-      setActionFeedback({
-        kind: 'error',
-        message: '취소 결과 미확인 (확인 필요) · 네트워크 응답을 받지 못해 취소 반영 여부를 확정할 수 없습니다. 최신 원장을 확인하세요.',
-      });
-      await refresh();
     } finally {
-      actionLockRef.current = false;
-      setMutating(null);
+      if (mountedRef.current) setMutating(null);
     }
   }
 
   function handleExport(format: 'csv' | 'json') {
-    if (snapshotState === 'unobserved') return;
+    if (snapshotState === 'unobserved' || periodUnavailable) return;
     const now = getServerNow();
     const input = {
       orders: filteredRows,
@@ -759,6 +903,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
       serverNow: now,
       ledgerReadAt: statusLastSuccessAt,
       filtered,
+      periodFilter,
       sort: sortKey,
     };
     const filename = buildOrdersExportFilename('demo', now, format);
@@ -768,7 +913,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
       downloadTextFile(filename, JSON.stringify(buildDemoExportPayload(input), null, 2), 'application/json;charset=utf-8');
     }
     setExportNotice(
-      `${format.toUpperCase()} 내보내기 완료 (${filteredRows.length}건 · ${SNAPSHOT_STATE_LABELS[snapshotState]} · ${filename})`,
+      `${format.toUpperCase()} 내보내기 완료 (${filteredRows.length}건 · ${snapshotStateLabel} · ${filename})`,
     );
   }
 
@@ -963,7 +1108,9 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
 
             <div className="orders-export-group" aria-label="로컬 파일 내보내기">
               <span className="orders-export-meta">
-                필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${SNAPSHOT_STATE_LABELS[snapshotState]}` : ''}
+                {periodUnavailable
+                  ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
+                  : <>필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${snapshotStateLabel}` : ''}</>}
               </span>
               <button
                 type="button"
@@ -1025,11 +1172,23 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
         </div>
       )}
 
-      {filtered && Boolean(total) && (
+      {filtered && Boolean(total) && !periodUnavailable && (
         <p className="order-counts" role="status">
           검색 결과 {resultCount}건 / 전체 {total}건
           {resultCount > 0 && <> · {clearButton}</>}
         </p>
+      )}
+      {periodUnavailable && (
+        <div className="orders-period-unavailable notice warning" role="status">
+          <span>기준 시각 미확인 — 서버 연결 확인 후 기간 필터를 적용할 수 있습니다.</span>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => setPeriodFilter('all')}
+          >
+            전체 기간으로 보기
+          </button>
+        </div>
       )}
       {exportNotice && (
         <p className="orders-export-feedback" role="status">
@@ -1083,7 +1242,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
         </div>
       )}
 
-      {filteredRows.length > 0 ? (
+      {periodUnavailable ? null : filteredRows.length > 0 ? (
         <CurrentOrderTable demo>
           {pagination.rows.map(o => {
             const name = nameIndex.get(o.code) ?? o.code;
@@ -1154,9 +1313,11 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
       {!showControls && (
         <div className="orders-export-bar" role="region" aria-label="주문 내보내기 상태">
           <span className="orders-export-meta">
-            {canExport
-              ? `확정 원장 0건 · ${SNAPSHOT_STATE_LABELS[snapshotState]}`
-              : '원장 미확인 · 조회 성공 후 내보내기 가능'}
+            {periodUnavailable
+              ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
+              : canExport
+                ? `확정 원장 0건 · ${snapshotState === 'live' ? '내보내기 가능' : snapshotStateLabel}`
+                : '원장 미확인 · 조회 성공 후 내보내기 가능'}
           </span>
           <div className="orders-export-group">
             <button
@@ -1534,8 +1695,8 @@ function DemoOrderRowGroup({
       </tr>
 
       {isEditingThis && editDraft && (
-        <tr className="orders-revise-row">
-          <td colSpan={8}>
+        <tr role="row" className="orders-revise-row">
+          <td role="cell" colSpan={8}>
             <form
               className="orders-revise-form"
               aria-label={`${name} DEMO 미체결 주문 인라인 정정`}
@@ -1668,7 +1829,10 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   // 현재 KIS 원장 전용 단건 감사 타임라인 상태 (지난 실행에서는 호출 0회)
   const [auditMap, setAuditMap] = useState<Record<string, AuditRowState>>({});
   const auditControllersRef = useRef(new Map<string, AbortController>());
-  const auditGenRef = useRef(0);
+  const ledgerEpochRef = useRef(0);
+  const ledgerGenerationRef = useRef(0);
+  const auditRowSeqRef = useRef(new Map<string, number>());
+  const detailRefs = useRef(new Map<string, HTMLDetailsElement | null>());
   const auditTriggerRefs = useRef(new Map<string, HTMLButtonElement | null>());
   const lastOpenedAuditIdRef = useRef<string | null>(null);
   const searchField = useRef<HTMLInputElement>(null);
@@ -1679,17 +1843,19 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
 
   // 원장 세대 변경·언마운트 시 진행 중 감사 요청 중단
   const abortAllAudits = useCallback(() => {
-    auditGenRef.current += 1;
+    ledgerEpochRef.current += 1;
     for (const controller of auditControllersRef.current.values()) {
       controller.abort();
     }
     auditControllersRef.current.clear();
+    auditRowSeqRef.current.clear();
   }, []);
 
   useEffect(() => () => abortAllAudits(), [abortAllAudits]);
 
   // 인스턴스 변경 시 감사 캐시 초기화
   useEffect(() => {
+    ledgerGenerationRef.current = 0;
     abortAllAudits();
     setAuditMap({});
   }, [abortAllAudits, serverInstanceId]);
@@ -1711,35 +1877,42 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
         if (active) {
           const validNow = getValidServerNow(getServerNow());
           const readAt = validNow !== null ? new Date(validNow).toISOString() : null;
-          setLedger(prev => {
-            const nextGen = prev.generation + 1;
-            if (!history && prev.generation > 0) {
-              // 원장 재조회 시 기존 단건 감사 결과는 이전 원장 기준(stale)으로 표시
-              abortAllAudits();
-              setAuditMap(oldMap => {
-                const updated: Record<string, AuditRowState> = {};
-                for (const [reqId, row] of Object.entries(oldMap)) {
-                  if (row.phase === 'ready' || row.phase === 'empty') {
-                    updated[reqId] = { ...row, phase: 'stale' };
-                  } else if (row.phase === 'loading') {
-                    updated[reqId] = { ...row, phase: 'idle', open: false };
-                  } else {
-                    updated[reqId] = row;
-                  }
-                }
-                return updated;
-              });
-            }
-            return {
-              orders: result.orders,
-              minimumRun: result.minimumRun,
-              unavailable: result.unavailable,
-              sourceCount: result.sourceCount,
-              phase: 'ready',
-              readAt,
-              generation: nextGen,
-            };
+          const hadPriorLedger = ledgerGenerationRef.current > 0;
+          const nextGen = ledgerGenerationRef.current + 1;
+          ledgerGenerationRef.current = nextGen;
+
+          setLedger({
+            orders: result.orders,
+            minimumRun: result.minimumRun,
+            unavailable: result.unavailable,
+            sourceCount: result.sourceCount,
+            phase: 'ready',
+            readAt,
+            generation: nextGen,
           });
+
+          if (!history && hadPriorLedger) {
+            // 원장 재조회 시 진행 중 감사 요청은 중단하되 패널은 유지하고 재조회 안내로 전환한다.
+            abortAllAudits();
+            setAuditMap(oldMap => {
+              const updated: Record<string, AuditRowState> = {};
+              for (const [reqId, row] of Object.entries(oldMap)) {
+                if (row.phase === 'ready' || row.phase === 'empty') {
+                  updated[reqId] = { ...row, phase: 'stale' };
+                } else if (row.phase === 'loading') {
+                  updated[reqId] = {
+                    ...row,
+                    phase: 'error',
+                    open: true,
+                    error: '원장이 갱신되어 감사 조회를 중단했습니다. 다시 조회해 주세요.',
+                  };
+                } else {
+                  updated[reqId] = row;
+                }
+              }
+              return updated;
+            });
+          }
         }
       } catch {
         if (active) setLedger(old => ({ ...old, phase: 'error' }));
@@ -1759,8 +1932,10 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
 
       const controller = new AbortController();
       auditControllersRef.current.set(requestId, controller);
-      const token = ++auditGenRef.current;
-      const currentLedgerGen = ledger.generation;
+      const epoch = ledgerEpochRef.current;
+      const rowSeq = (auditRowSeqRef.current.get(requestId) ?? 0) + 1;
+      auditRowSeqRef.current.set(requestId, rowSeq);
+      const currentLedgerGen = ledgerGenerationRef.current;
       lastOpenedAuditIdRef.current = requestId;
 
       setAuditMap(prev => ({
@@ -1776,11 +1951,20 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
         },
       }));
 
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 8000);
+
+      const isStale = () =>
+        epoch !== ledgerEpochRef.current || rowSeq !== auditRowSeqRef.current.get(requestId);
+
       try {
         const response = await fetch(`/api/kis/audit?requestId=${encodeURIComponent(requestId)}&view=timeline`, {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+          signal: controller.signal,
         });
-        if (controller.signal.aborted || token !== auditGenRef.current) return;
+        if (isStale() || (controller.signal.aborted && !timedOut)) return;
         if (!response.ok) {
           setAuditMap(prev => ({
             ...prev,
@@ -1797,7 +1981,23 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
           return;
         }
         const raw: unknown = await response.json().catch(() => null);
-        if (controller.signal.aborted || token !== auditGenRef.current) return;
+        if (isStale()) return;
+        if (timedOut) {
+          setAuditMap(prev => ({
+            ...prev,
+            [requestId]: {
+              phase: 'error',
+              open: true,
+              entries: [],
+              total: 0,
+              truncated: false,
+              error: '감사 이력 조회 시간이 초과되었습니다(8초). 다시 조회해 주세요.',
+              ledgerGeneration: currentLedgerGen,
+            },
+          }));
+          return;
+        }
+        if (controller.signal.aborted) return;
         const parsed = parseAuditTimelineStrict(raw);
         if (!parsed.ok) {
           // strict 검증 실패 시 응답을 상태·DOM·내보내기에 절대 넣지 않는다(raw 재조회 금지).
@@ -1828,7 +2028,23 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
           },
         }));
       } catch {
-        if (controller.signal.aborted || token !== auditGenRef.current) return;
+        if (isStale()) return;
+        if (timedOut) {
+          setAuditMap(prev => ({
+            ...prev,
+            [requestId]: {
+              phase: 'error',
+              open: true,
+              entries: [],
+              total: 0,
+              truncated: false,
+              error: '감사 이력 조회 시간이 초과되었습니다(8초). 다시 조회해 주세요.',
+              ledgerGeneration: currentLedgerGen,
+            },
+          }));
+          return;
+        }
+        if (controller.signal.aborted) return;
         setAuditMap(prev => ({
           ...prev,
           [requestId]: {
@@ -1842,12 +2058,13 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
           },
         }));
       } finally {
+        window.clearTimeout(timeoutId);
         if (auditControllersRef.current.get(requestId) === controller) {
           auditControllersRef.current.delete(requestId);
         }
       }
     },
-    [history, ledger.generation],
+    [history],
   );
 
   const handleToggleAudit = useCallback(
@@ -1857,6 +2074,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
       if (current?.open) {
         auditControllersRef.current.get(requestId)?.abort();
         auditControllersRef.current.delete(requestId);
+        auditRowSeqRef.current.set(requestId, (auditRowSeqRef.current.get(requestId) ?? 0) + 1);
         setAuditMap(prev => ({
           ...prev,
           [requestId]: { ...prev[requestId], open: false },
@@ -1892,7 +2110,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   useEffect(() => {
     registerEscHandler(() => {
       const openIds = Object.entries(auditMap)
-        .filter(([, row]) => row.open)
+        .filter(([id, row]) => row.open && Boolean(detailRefs.current.get(id)?.open))
         .map(([id]) => id);
       if (openIds.length === 0) return false;
       const targetId =
@@ -1901,6 +2119,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
           : openIds[openIds.length - 1];
       auditControllersRef.current.get(targetId)?.abort();
       auditControllersRef.current.delete(targetId);
+      auditRowSeqRef.current.set(targetId, (auditRowSeqRef.current.get(targetId) ?? 0) + 1);
       setAuditMap(prev => ({
         ...prev,
         [targetId]: { ...prev[targetId], open: false },
@@ -1959,15 +2178,17 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   const total = ledger.orders?.length ?? 0;
   const resultCount = filteredRows.length;
   const hasSnapshot = ledger.orders !== null;
-  const snapshotState: OrderSnapshotState = !hasSnapshot
-    ? 'unobserved'
-    : ledger.phase !== 'ready'
-      ? 'stale'
-      : history && ledger.unavailable.length > 0
-        ? 'partial'
-        : 'live';
+  const periodUnavailable = isPeriodFilterUnavailable(periodFilter, referenceKstDate);
+  const snapshotState = resolveKisSnapshotState({
+    hasOrders: hasSnapshot,
+    ledgerPhase: ledger.phase,
+    available,
+    isHistory: history,
+    unavailableCount: ledger.unavailable.length,
+  });
+  const snapshotStateLabel = getSnapshotStateLabel(mode, snapshotState);
   const showControls = history || Boolean(total) || (hasSnapshot && filtered);
-  const canExport = snapshotState !== 'unobserved';
+  const canExport = snapshotState !== 'unobserved' && !periodUnavailable;
 
   function clearConditions() {
     setQuery('');
@@ -1982,7 +2203,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   }
 
   function handleExport(format: 'csv' | 'json') {
-    if (snapshotState === 'unobserved') return;
+    if (snapshotState === 'unobserved' || periodUnavailable) return;
     const now = getServerNow();
     const input = {
       view: mode,
@@ -1993,6 +2214,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
       serverNow: now,
       ledgerReadAt: ledger.readAt,
       filtered,
+      periodFilter,
       sort: sortKey,
       sourceCount: ledger.sourceCount,
       unavailableArchiveCount: ledger.unavailable.length,
@@ -2004,7 +2226,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
       downloadTextFile(filename, JSON.stringify(buildKisExportPayload(input), null, 2), 'application/json;charset=utf-8');
     }
     setExportNotice(
-      `${format.toUpperCase()} 내보내기 완료 (${filteredRows.length}건 · ${SNAPSHOT_STATE_LABELS[snapshotState]} · ${filename})`,
+      `${format.toUpperCase()} 내보내기 완료 (${filteredRows.length}건 · ${snapshotStateLabel} · ${filename})`,
     );
   }
 
@@ -2076,7 +2298,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
             <strong className="orders-kpi-value">{summary.total.toLocaleString('ko-KR')}건</strong>
             <small className="orders-kpi-sub">
               매수 {summary.buyCount} · 매도 {summary.sellCount}
-              {snapshotState !== 'live' ? ` · ${SNAPSHOT_STATE_LABELS[snapshotState]}` : ''}
+              {snapshotState !== 'live' ? ` · ${snapshotStateLabel}` : ''}
             </small>
           </article>
           <article className="orders-kpi-card">
@@ -2220,7 +2442,9 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
 
             <div className="orders-export-group" aria-label="로컬 파일 내보내기">
               <span className="orders-export-meta">
-                필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${SNAPSHOT_STATE_LABELS[snapshotState]}` : ''}
+                {periodUnavailable
+                  ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
+                  : <>필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${snapshotStateLabel}` : ''}</>}
               </span>
               <button
                 type="button"
@@ -2282,11 +2506,23 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
         </div>
       )}
 
-      {filtered && Boolean(total) && (
+      {filtered && Boolean(total) && !periodUnavailable && (
         <p className="order-counts" role="status">
           검색 결과 {resultCount}건 / 전체 {total}건
           {resultCount > 0 && <> · {clearButton}</>}
         </p>
+      )}
+      {periodUnavailable && (
+        <div className="orders-period-unavailable notice warning" role="status">
+          <span>기준 시각 미확인 — 서버 연결 확인 후 기간 필터를 적용할 수 있습니다.</span>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => setPeriodFilter('all')}
+          >
+            전체 기간으로 보기
+          </button>
+        </div>
       )}
       {exportNotice && (
         <p className="orders-export-feedback" role="status">
@@ -2294,7 +2530,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
         </p>
       )}
 
-      {filteredRows.length > 0 && history ? (
+      {periodUnavailable ? null : filteredRows.length > 0 && history ? (
         <ul className="history-list" aria-label="지난 주문 목록">
           {pagination.rows.map(o => (
             <HistoryOrder
@@ -2377,7 +2613,22 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
                   <Link to={`/paper?code=${o.code}`}>KIS 원장·복구 화면</Link>
                 </td>
                 <td role="cell" className="order-detail">
-                  <details>
+                  <details
+                    ref={el => {
+                      if (el) detailRefs.current.set(o.requestId, el);
+                      else detailRefs.current.delete(o.requestId);
+                    }}
+                    onToggle={e => {
+                      if (!e.currentTarget.open && auditMap[o.requestId]?.open) {
+                        auditControllersRef.current.get(o.requestId)?.abort();
+                        auditControllersRef.current.delete(o.requestId);
+                        auditRowSeqRef.current.set(o.requestId, (auditRowSeqRef.current.get(o.requestId) ?? 0) + 1);
+                        setAuditMap(prev =>
+                          prev[o.requestId] ? { ...prev, [o.requestId]: { ...prev[o.requestId], open: false } } : prev,
+                        );
+                      }
+                    }}
+                  >
                     <summary aria-label={`${displayName} KIS 주문 상세`}>주문 상세</summary>
                     <div className="order-detail-body">
                       <dl>
@@ -2560,9 +2811,11 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
       {!showControls && (
         <div className="orders-export-bar" role="region" aria-label="주문 내보내기 상태">
           <span className="orders-export-meta">
-            {canExport
-              ? `확정 원장 0건 · ${SNAPSHOT_STATE_LABELS[snapshotState]}`
-              : '원장 미확인 · 조회 성공 후 내보내기 가능'}
+            {periodUnavailable
+              ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
+              : canExport
+                ? `확정 원장 0건 · ${snapshotState === 'live' ? '내보내기 가능' : snapshotStateLabel}`
+                : '원장 미확인 · 조회 성공 후 내보내기 가능'}
           </span>
           <div className="orders-export-group">
             <button

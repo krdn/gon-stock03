@@ -24,8 +24,13 @@ export const PAPER_AUDIT_MAX_ROWS = 20;
 /** 원장 페이지네이션 기본 페이지 크기. */
 export const PAPER_LEDGER_PAGE_SIZE = 20;
 
-/** CSV 수식 인젝션 선행 문자 및 제어문자 패턴. */
-const CSV_DANGEROUS_PATTERN = /^(?:[\t\r\n]|[\s\u0000-\u0020\u007F]*[=+\-@])/;
+/**
+ * CSV 수식 인젝션 선행 문자 및 제어문자 패턴.
+ * 일반·전각 공백, BOM(\uFEFF), zero-width(\u200B, \u2060) 뒤의
+ * ASCII 수식 접두(= + - @), 전각 수식 접두(＝ ＋ － ＠), 탭·개행·ASCII 제어문자(\u0000-\u001F, \u007F)를 모두 방어한다.
+ */
+const CSV_DANGEROUS_PATTERN =
+  /^[ \u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\uFEFF\u200B\u2060]*(?:[=+\-@\uFF1D\uFF0B\uFF0D\uFF20\u0000-\u001F\u007F])/;
 
 /** 주문 상태 한국어 라벨. */
 export const PAPER_ORDER_STATUS_LABELS: Record<PaperOrder['status'], string> = {

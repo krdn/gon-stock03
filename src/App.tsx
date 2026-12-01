@@ -6,7 +6,7 @@ import type { StateSnapshot, DataStatus as DataStatusContract } from '../shared/
 import { stateSnapshotSchema, storageErrorMessage } from '../shared/contracts';
 import { disconnectedConnection, emptyStatus } from '../shared/status';
 import { screens } from './specs';
-import { WorkbenchContext } from './context';
+import { WorkbenchContext, type ActJsonOptions, type ActJsonResult, type DemoOrderFeedback } from './context';
 import { Badge, DataStatusLine, phaseLabels } from './components/ui';
 import { Dashboard, Market, Portfolio } from './pages/Workspace';
 import { Trade } from './pages/Trading';
@@ -59,10 +59,17 @@ export default function App() {
   const connection = { ...connectionState, status: accountStatus, connected: connectionState.connected && accountStatus.phase === 'ready' };
   const available = status.phase === 'ready';
   const [pendingActions, setPendingActions] = useState(0);
+  const pendingActionsRef = useRef(0);
   const busy = pendingActions > 0;
-  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [notice, setNotice] = useState<{ text: string; error: boolean; source?: 'orders-action' } | null>(null);
+  const [demoOrderFeedback, setDemoOrderFeedback] = useState<DemoOrderFeedback | null>(null);
   const [menu, setMenu] = useState(false);
   const location = useLocation();
+  const locationRef = useRef(location);
+  locationRef.current = location;
+  const clearOrdersToast = useCallback(() => {
+    setNotice(prev => (prev?.source === 'orders-action' ? null : prev));
+  }, []);
   const trading = /^\/settings\/trading(?:\/|$)/.test(location.pathname);
   const [, , , tradingSection, step] = location.pathname.split('/');
   const tradingTitle = ({ general:'일반 주문·위험', once:'다음 한정 실행', strategy:'다음 전략 계약' } as Record<string,string>)[tradingSection] ?? '매매 설정';
@@ -161,6 +168,7 @@ export default function App() {
       const message = '최신 로컬 상태를 확인한 뒤 다시 시도하세요.';
       setNotice({ text: message, error: true }); throw Object.assign(new Error(message), { definitive: true, notSent: true });
     }
+    pendingActionsRef.current += 1;
     setPendingActions(count => count + 1);
     if (path === 'kis/check' || path === 'kis/orders') setConnection(old => ({ ...old, connected: false, checkStartedAt: null, status: { ...old.status, phase: 'loading', complete: false, error: null, pages: 0 } }));
     let message = '요청을 처리하지 못했습니다. 잠시 후 다시 확인하세요.';
@@ -177,7 +185,99 @@ export default function App() {
       else if (synced === 'failed') setNotice({ text: '요청 응답을 받았지만 최신 로컬 상태를 확인하지 못했습니다. 상태를 새로고침하세요.', error: true });
       return result as T;
     } catch { if (controller?.signal.aborted) message = '응답 확인 지연: 브라우저 대기를 종료했습니다. 서버 취소를 보장하지 않습니다. 연결 상태를 새로고침하세요.'; setNotice({ text: message, error: true }); await refreshState(); throw Object.assign(new Error(message), { definitive }); }
-    finally { window.clearTimeout(timer); setPendingActions(count => Math.max(0, count - 1)); }
+    finally { window.clearTimeout(timer); pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1); setPendingActions(count => Math.max(0, count - 1)); }
+  }
+  async function actJson(path: string, body?: unknown, options?: ActJsonOptions): Promise<ActJsonResult> {
+    const emitOutcome = (result: ActJsonResult) => {
+      if (!options?.interpretOutcome) return;
+      const interpreted = options.interpretOutcome(result);
+      setDemoOrderFeedback(interpreted.feedback);
+      const onDemoOrders = locationRef.current.pathname === '/orders' && parseOrderViewFromSearch(locationRef.current.search) === 'demo';
+      if (!onDemoOrders) {
+        setNotice({ text: interpreted.toastText, error: interpreted.toastError, source: 'orders-action' });
+      } else {
+        setNotice(prev => (prev?.source === 'orders-action' ? null : prev));
+      }
+    };
+
+    if (pendingActionsRef.current > 0) {
+      return { ok: false, status: null, body: null, notSent: true, busyBlocked: true, networkError: false, timedOut: false, refreshFailed: false };
+    }
+    if (instanceId !== snapshot.current?.instanceId || clock.current.needsObservation || currentStatus(localStatus, clock.current.local.until, performance.now()).phase !== 'ready') {
+      const blockedResult: ActJsonResult = { ok: false, status: null, body: null, notSent: true, busyBlocked: false, networkError: false, timedOut: false, refreshFailed: false };
+      emitOutcome(blockedResult);
+      return blockedResult;
+    }
+
+    pendingActionsRef.current += 1;
+    setPendingActions(count => count + 1);
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutMs = options?.timeoutMs ?? 15_000;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      let response: Response;
+      let parsedBody: unknown;
+      try {
+        response = await fetch('/api/' + path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: JSON.stringify(body ?? {}),
+          signal: controller.signal,
+        });
+        parsedBody = await response.json().catch(() => null);
+        if (timedOut) throw new Error('timeout');
+      } finally {
+        window.clearTimeout(timer);
+      }
+      const code = parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody) && typeof (parsedBody as { code?: unknown }).code === 'string'
+        ? (parsedBody as { code: string }).code
+        : undefined;
+      const synced = await refreshState();
+      const result: ActJsonResult = {
+        ok: response.ok,
+        status: response.status,
+        body: parsedBody,
+        code,
+        notSent: false,
+        busyBlocked: false,
+        networkError: false,
+        timedOut: false,
+        refreshFailed: synced === 'failed',
+      };
+      if (synced !== 'restarted') {
+        emitOutcome(result);
+      } else if (options?.interpretOutcome) {
+        setDemoOrderFeedback(options.interpretOutcome(result).feedback);
+      }
+      return result;
+    } catch {
+      const synced = await refreshState();
+      const result: ActJsonResult = {
+        ok: false,
+        status: null,
+        body: null,
+        notSent: false,
+        busyBlocked: false,
+        networkError: !timedOut,
+        timedOut,
+        refreshFailed: synced === 'failed',
+      };
+      if (synced !== 'restarted') {
+        emitOutcome(result);
+      } else if (options?.interpretOutcome) {
+        setDemoOrderFeedback(options.interpretOutcome(result).feedback);
+      }
+      return result;
+    } finally {
+      window.clearTimeout(timer);
+      pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
+      setPendingActions(count => Math.max(0, count - 1));
+    }
   }
   const routes = [Dashboard, Market, WatchlistPage, Trade, Orders, Portfolio, Strategies, Backtest, Risk, Journal, Alerts, DataStatus, Settings, Design, Paper];
   const environmentStatus = <section className="status-strip" aria-label="환경과 데이터 상태"><DataStatusLine label="로컬 상태" status={status} /><DataStatusLine label="KIS 계좌 상태" status={connection.status} showPages /></section>;
@@ -190,7 +290,7 @@ export default function App() {
     if (statusDetails.current) statusDetails.current.open = environmentWarning;
   }, [compactOrders, environmentWarning]);
   const deferHaltStatus = current.id === 'settings' && available && !state.risk.halted;
-  return <WorkbenchContext.Provider value={{ state, status, connection, serverNow, server: snapshot.current ? { instanceId: snapshot.current.instanceId, startedAt: snapshot.current.startedAt } : undefined, paperRisk: snapshot.current?.paperRisk, realtime: snapshot.current?.realtime, busy, available, act, refresh }}><a className="skip-link" href="#main">본문으로 이동</a><div className={compactOrders ? 'app-shell orders-route' : 'app-shell'}>
+  return <WorkbenchContext.Provider value={{ state, status, connection, serverNow, server: snapshot.current ? { instanceId: snapshot.current.instanceId, startedAt: snapshot.current.startedAt } : undefined, paperRisk: snapshot.current?.paperRisk, realtime: snapshot.current?.realtime, busy, available, act, actJson, demoOrderFeedback, setDemoOrderFeedback, clearOrdersToast, refresh }}><a className="skip-link" href="#main">본문으로 이동</a><div className={compactOrders ? 'app-shell orders-route' : 'app-shell'}>
     {menu && <button className="scrim" aria-label="메뉴 닫기" onClick={() => setMenu(false)} />}
     <aside className={`sidebar ${menu ? 'open' : ''}`}><Link to="/dashboard" className="brand"><span className="brand-symbol"><Activity size={22} /></span><div>GON<span className="brand-light"> STOCK</span><small>PERSONAL TRADING WORKSPACE</small></div></Link><div className="workspace-label"><span className="avatar">G</span><div>나의 워크스페이스<small>국내 주식 · ETF</small></div><Badge tone="dark">LOCAL</Badge></div><nav aria-label="주 메뉴">{screens.map((screen, i) => { const Icon = icons[i]; return <div key={screen.id}>{(i === 0 || screen.group !== screens[i - 1].group) && <p className="nav-group">{screen.group}</p>}<NavLink end={screen.id==='settings'} to={'/' + screen.id}><Icon size={18} /><span>{screen.title}</span>{screen.id === 'alerts' && <small className="nav-count">{state.events.filter(e => !e.read).length}</small>}{screen.id === 'design' && <small className="nav-new">GUIDE</small>}</NavLink>{screen.id === 'settings' && <NavLink to="/settings/trading"><SlidersHorizontal size={18}/><span>매매 설정</span></NavLink>}</div>; })}</nav><div className="sidebar-bottom"><span className="status-dot" /><div>로컬 데모 환경<small>KIS 모의투자 별도 연결</small></div><CircleHelp size={17} /></div></aside>
     <div className="workspace"><header className="topbar"><div className="breadcrumb"><button className="icon-button mobile-menu" aria-label="메뉴 열기" onClick={() => setMenu(!menu)}><Menu size={20} /></button><span>워크스페이스</span><ChevronRight size={14} /><strong>{current.title}</strong></div><div className="top-actions"><Badge tone={current.id === 'paper' ? 'neutral' : 'teal'}>{current.id === 'trade' && new URLSearchParams(location.search).get('mode') !== 'demo' ? 'KIS 실제 시세 · REST' : current.id === 'settings' ? 'KIS 모의 계좌 · REST' : current.id === 'paper' ? 'KIS 실제 모의 계좌' : current.id === 'dashboard' ? 'DEMO / KIS 모의 · 계좌 요약' : current.id === 'orders' && ordersView ? getOrdersTopBadgeLabel(ordersView) : current.id === 'alerts' ? 'DEMO / KIS 모의 · 운영 이벤트' : current.id === 'risk' ? 'DEMO / KIS 모의 · 공통 한도' : current.id === 'portfolio' ? 'DEMO / KIS 모의 · 환경 선택' : current.id === 'strategies' ? 'DEMO / KIS 모의 · 전략 환경 선택' : current.id === 'backtest' ? 'KIS 저장 일봉 / DEMO 실험' : current.id === 'data' ? '공개 마스터 / KIS 일봉 / 합성' : current.id === 'market' || current.id === 'watchlist' ? '종목 목록 · KIS 모의 시세' : '합성 데이터 · 로컬 데모'}</Badge><Link to="/settings" className="connection-link"><span className={`status-dot ${available ? '' : 'amber'}`} />{available ? '로컬 서버 연결' : '화면 미리보기'}</Link><Link className="icon-button" to="/alerts" aria-label="알림 열기"><Bell size={18} /></Link><span className="avatar small">G</span></div></header>

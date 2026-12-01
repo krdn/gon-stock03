@@ -21,6 +21,8 @@ import {
   formatKstDateTime,
   formatTradeDate,
   getOrdersTopBadgeLabel,
+  getSnapshotStateLabel,
+  isPeriodFilterUnavailable,
   isTradeDateWithinPeriod,
   paginateOrders,
   parseAuditTimelineStrict,
@@ -29,12 +31,15 @@ import {
   parseOrderViewFromSearch,
   resolveKisOrderName,
   resolveKisOrderOrigin,
+  resolveKisSnapshotState,
   resolveOrdersShortcutAction,
   selectDemoWorkspaceProps,
   selectKisWorkspaceProps,
   shallowPropsEqual,
   shiftKstTradeDate,
   toKstTradeDate,
+  validateDemoCancelSuccessBody,
+  validateDemoReviseSuccessBody,
   type LedgerOrder,
   type OrdersFilterCriteria,
   type OrdersSubscriberInput,
@@ -595,4 +600,144 @@ test('키보드 단축키 해석기는 입력 요소·IME 조합·조합키·반
   assert.equal(resolveOrdersShortcutAction({ key: '/', target: inputTarget }), null);
   assert.equal(resolveOrdersShortcutAction({ key: '?', shiftKey: true, target: inputTarget }), null);
   assert.equal(resolveOrdersShortcutAction({ key: 'Escape', target: inputTarget }), 'escape');
+
+  // Nit 5: 물리 키(event.code) 추론 제거 — 비미국 자판에서 code='Slash'여도 key가 다르면 무시하고 key 기준만 허용
+  assert.equal(resolveOrdersShortcutAction({ key: '-', code: 'Slash' }), null);
+  assert.equal(resolveOrdersShortcutAction({ key: '_', code: 'Slash', shiftKey: true }), null);
+  assert.equal(resolveOrdersShortcutAction({ key: '/', code: 'Digit7' }), 'search');
+  assert.equal(resolveOrdersShortcutAction({ key: '?', code: 'Minus', shiftKey: true }), 'help');
+});
+
+test('서버 단절(referenceKstDate=null / available=false) 기간 필터 보호 및 KIS 내보내기 상태 라벨을 검증한다', () => {
+  // 기준 KST 날짜 미확인 시 기간 필터는 조용히 전체 통과시키지 않고 차단 + periodUnavailable 표시
+  assert.equal(isPeriodFilterUnavailable('all', null), false);
+  assert.equal(isPeriodFilterUnavailable('today', null), true);
+  assert.equal(isPeriodFilterUnavailable('7d', null), true);
+  assert.equal(isPeriodFilterUnavailable('30d', 'invalid'), true);
+  assert.equal(isPeriodFilterUnavailable('today', '20261115'), false);
+
+  assert.equal(isTradeDateWithinPeriod('20261115', 'all', null), true);
+  assert.equal(isTradeDateWithinPeriod('20261115', 'today', null), false);
+  assert.equal(isTradeDateWithinPeriod('20261115', '7d', null), false);
+  assert.equal(isTradeDateWithinPeriod('20261115', '30d', null), false);
+
+  const nameIndex = buildInstrumentNameIndex([{ code: '005930', name: '삼성전자' }]);
+  const kisSample = [makeKisOrder({ tradeDate: '20261115' })];
+  const demoSample = [makeDemoOrder({ createdAt: '2026-11-15T01:00:00.000Z' })];
+  assert.equal(
+    filterAndSortKisOrders(kisSample, nameIndex, { ...defaultCriteria, period: 'today', referenceKstDate: null }).length,
+    0,
+  );
+  assert.equal(
+    filterAndSortDemoOrders(demoSample, nameIndex, { ...defaultCriteria, period: '7d', referenceKstDate: null }).length,
+    0,
+  );
+
+  // KIS available=false -> 반드시 stale, 정상 로컬 읽기 라벨은 '로컬 원장 읽기 완료'
+  assert.equal(
+    resolveKisSnapshotState({ hasOrders: true, ledgerPhase: 'ready', available: false, isHistory: false, unavailableCount: 0 }),
+    'stale',
+  );
+  assert.equal(
+    resolveKisSnapshotState({ hasOrders: true, ledgerPhase: 'ready', available: true, isHistory: false, unavailableCount: 0 }),
+    'live',
+  );
+  assert.equal(
+    resolveKisSnapshotState({ hasOrders: true, ledgerPhase: 'ready', available: true, isHistory: true, unavailableCount: 1 }),
+    'partial',
+  );
+  assert.equal(
+    resolveKisSnapshotState({ hasOrders: false, ledgerPhase: 'loading', available: true, isHistory: false, unavailableCount: 0 }),
+    'unobserved',
+  );
+  assert.equal(getSnapshotStateLabel('kis', 'live'), '로컬 원장 읽기 완료');
+  assert.equal(getSnapshotStateLabel('history', 'live'), '로컬 원장 읽기 완료');
+  assert.equal(getSnapshotStateLabel('demo', 'live'), '최신');
+  assert.equal(getSnapshotStateLabel('kis', 'stale'), '이전 스냅샷');
+
+  // 내보내기 JSON/CSV에 periodFilter 및 정정된 상태 라벨 기록
+  const liveKisPayload = buildKisExportPayload({
+    view: 'kis',
+    orders: kisSample,
+    totalLedgerCount: 1,
+    nameIndex,
+    snapshotState: 'live',
+    serverNow: Date.parse('2026-11-15T01:02:03.000Z'),
+    ledgerReadAt: '2026-11-15T01:00:00.000Z',
+    filtered: true,
+    periodFilter: 'today',
+    sort: 'default',
+    sourceCount: 1,
+    unavailableArchiveCount: 0,
+  });
+  assert.equal(liveKisPayload.snapshotStateLabel, '로컬 원장 읽기 완료');
+  assert.equal(liveKisPayload.periodFilter, 'today');
+  const liveKisCsv = buildKisExportCsv({
+    view: 'kis',
+    orders: kisSample,
+    totalLedgerCount: 1,
+    nameIndex,
+    snapshotState: 'live',
+    serverNow: Date.parse('2026-11-15T01:02:03.000Z'),
+    ledgerReadAt: '2026-11-15T01:00:00.000Z',
+    filtered: true,
+    periodFilter: 'today',
+    sort: 'default',
+    sourceCount: 1,
+    unavailableArchiveCount: 0,
+  });
+  assert.equal(liveKisCsv.includes('스냅샷상태=로컬 원장 읽기 완료(live)'), true);
+  assert.equal(liveKisCsv.includes('기간필터=오늘 (KST)(today)'), true);
+});
+
+test('CSV 수식·제어문자 경계와 DEMO 정정/취소 HTTP 200 엄격 응답 계약을 검증한다', () => {
+  // 선행 공백(일반/NBSP/전각/BOM/zero-width) 뒤 수식·전각 수식·제어문자 전 경계 방어
+  const dangerousCells = [
+    ' \t=1',
+    '  \r+1',
+    ' \n-1',
+    '\x00payload',
+    '  \x07bell',
+    '\x1fctrl',
+    ' \x7fdel',
+    '\u3000＝SUM(A1)',
+    '\uFEFF＋1',
+    '\u200B－1',
+    '\u2060＠CMD',
+    '\u00A0=EVIL',
+  ];
+  for (const raw of dangerousCells) {
+    const escaped = escapeCsvCell(raw);
+    assert.equal(escaped.startsWith(`"'`), true, `${JSON.stringify(raw)} 는 선행 작은따옴표로 방어되어야 함`);
+  }
+  assert.equal(escapeCsvCell('삼성전자 보통주'), '"삼성전자 보통주"');
+
+  // POST /api/orders/revise 200 엄격 계약
+  const expected = { id: 'ord-1', qty: 3, price: 71_000 };
+  assert.equal(validateDemoReviseSuccessBody(null, expected).valid, false);
+  assert.equal(validateDemoReviseSuccessBody([], expected).valid, false);
+  assert.equal(validateDemoReviseSuccessBody({}, expected).valid, false);
+  assert.equal(
+    validateDemoReviseSuccessBody({ error: 'malformed', message: 'ok', order: expected }, expected).valid,
+    false,
+  );
+  assert.equal(validateDemoReviseSuccessBody({ message: '   ', order: expected }, expected).valid, false);
+  assert.equal(validateDemoReviseSuccessBody({ message: '정정 완료' }, expected).valid, false);
+  assert.equal(
+    validateDemoReviseSuccessBody({ message: '정정 완료', order: { id: 'ord-1', qty: 2, price: 71_000 } }, expected).valid,
+    false,
+  );
+  const validRevise = validateDemoReviseSuccessBody(
+    { message: '미체결 데모 주문을 정정했습니다.', order: { id: 'ord-1', qty: 3, price: 71_000 } },
+    expected,
+  );
+  assert.equal(validRevise.valid, true);
+
+  // POST /api/orders/cancel 200 엄격 계약
+  assert.equal(validateDemoCancelSuccessBody(null).valid, false);
+  assert.equal(validateDemoCancelSuccessBody([]).valid, false);
+  assert.equal(validateDemoCancelSuccessBody({}).valid, false);
+  assert.equal(validateDemoCancelSuccessBody({ error: 'malformed', message: 'ok' }).valid, false);
+  assert.equal(validateDemoCancelSuccessBody({ message: '  ' }).valid, false);
+  assert.equal(validateDemoCancelSuccessBody({ message: '미체결 주문을 취소했습니다.' }).valid, true);
 });

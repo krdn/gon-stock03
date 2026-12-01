@@ -81,11 +81,46 @@ export const ORDER_ORIGIN_LABELS: Record<ResolvedKisOrigin, string> = {
 };
 
 export const SNAPSHOT_STATE_LABELS: Record<OrderSnapshotState, string> = {
-  live: '최신',
+  live: '로컬 원장 읽기 완료',
   stale: '이전 스냅샷',
   partial: '일부 누락',
   unobserved: '미확인',
 };
+
+export const ORDER_PERIOD_LABELS: Record<OrderPeriodFilter, string> = {
+  all: '전체 기간',
+  today: '오늘 (KST)',
+  '7d': '최근 7일',
+  '30d': '최근 30일',
+};
+
+/** 환경과 스냅샷 상태에 맞는 정직한 상태 라벨을 반환한다. */
+export function getSnapshotStateLabel(view: OrderView, state: OrderSnapshotState): string {
+  if (state === 'live') return view === 'demo' ? '최신' : '로컬 원장 읽기 완료';
+  return SNAPSHOT_STATE_LABELS[state];
+}
+
+/**
+ * KIS 원장(현재·지난 실행)의 스냅샷 상태를 판정한다.
+ * 서버 연결이 단절(`available === false`)되거나 재조회가 실패하면 반드시 `'stale'`로 구분한다.
+ */
+export function resolveKisSnapshotState(input: {
+  hasOrders: boolean;
+  ledgerPhase: 'loading' | 'ready' | 'error';
+  available: boolean;
+  isHistory: boolean;
+  unavailableCount: number;
+}): OrderSnapshotState {
+  if (!input.hasOrders) return 'unobserved';
+  if (!input.available || input.ledgerPhase !== 'ready') return 'stale';
+  if (input.isHistory && input.unavailableCount > 0) return 'partial';
+  return 'live';
+}
+
+/** 기간 필터가 선택됐으나 기준 KST 날짜(`serverNow`)를 확인할 수 없는 상태인지 판정한다. */
+export function isPeriodFilterUnavailable(period: OrderPeriodFilter, referenceKstDate: string | null): boolean {
+  return period !== 'all' && (!referenceKstDate || !/^\d{8}$/.test(referenceKstDate));
+}
 
 /**
  * URL `view` 쿼리를 정규화한다.
@@ -190,19 +225,22 @@ export function shiftKstTradeDate(yyyymmdd: string, deltaDays: number): string |
   return `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}`;
 }
 
-/** 정규화된 KST 거래일이 선택한 기간 필터 범위에 포함되는지 판정한다. */
+/**
+ * 정규화된 KST 거래일이 선택한 기간 필터 범위에 포함되는지 판정한다.
+ * 기간 필터가 선택됐는데 `referenceKstDate`가 미확인(`null`)이면 조용히 전체 통과시키지 않고 `false`를 반환한다.
+ */
 export function isTradeDateWithinPeriod(
   tradeDate: string | null,
   period: OrderPeriodFilter,
   referenceKstDate: string | null,
 ): boolean {
   if (period === 'all') return true;
-  if (!referenceKstDate || !/^\d{8}$/.test(referenceKstDate)) return true;
+  if (!referenceKstDate || !/^\d{8}$/.test(referenceKstDate)) return false;
   if (!tradeDate || !/^\d{8}$/.test(tradeDate)) return false;
   if (period === 'today') return tradeDate === referenceKstDate;
   const lookbackDays = period === '7d' ? 6 : 29;
   const lowerBound = shiftKstTradeDate(referenceKstDate, -lookbackDays);
-  if (!lowerBound) return true;
+  if (!lowerBound) return false;
   return tradeDate >= lowerBound && tradeDate <= referenceKstDate;
 }
 
@@ -742,8 +780,9 @@ export function paginateOrders<T>(items: readonly T[], page: number, pageSize: P
 export type OrdersShortcutAction = 'search' | 'help' | 'escape';
 
 /**
- * `/orders` 전역 키보드 단축키(`/`, `?`, `Escape`)를 해석한다.
- * IME 조합·반복 키·조합키·편집 요소 내부 입력을 차단하되, `Escape`는 열린 레이어 닫기를 위해 허용한다.
+ * `/orders` 전역 키보드 단축키(`/`, `?`, `Escape`)를 `event.key` 기준으로 해석한다.
+ * 비미국 자판 오판을 막기 위해 물리 키 `event.code` 추론을 사용하지 않으며,
+ * IME 조합·반복 키·조합키·편집 요소 내부 입력을 차단하되 `Escape`는 열린 레이어 닫기를 위해 허용한다.
  */
 export function resolveOrdersShortcutAction(event: {
   key: string;
@@ -760,7 +799,7 @@ export function resolveOrdersShortcutAction(event: {
   if (event.isComposing || event.keyCode === 229) return null;
   if (event.repeat) return null;
 
-  if (event.key === 'Escape' || event.code === 'Escape') {
+  if (event.key === 'Escape') {
     if (event.ctrlKey || event.metaKey || event.altKey) return null;
     return 'escape';
   }
@@ -768,13 +807,52 @@ export function resolveOrdersShortcutAction(event: {
   if (event.ctrlKey || event.metaKey || event.altKey) return null;
   if (isEditableShortcutTarget(event.target)) return null;
 
-  if (event.key === '?' || (event.code === 'Slash' && Boolean(event.shiftKey))) {
+  if (event.key === '?') {
     return 'help';
   }
-  if (!event.shiftKey && (event.key === '/' || event.code === 'Slash')) {
+  if (!event.shiftKey && event.key === '/') {
     return 'search';
   }
   return null;
+}
+
+/**
+ * `POST /api/orders/revise` HTTP 200 응답 본문의 엄격 계약을 검증한다.
+ * 비배열 객체, `error` 키 부재, 비어있지 않은 `message`, 요청한 `order.id`/`qty`/`price` 일치를 모두 요구한다.
+ */
+export function validateDemoReviseSuccessBody(
+  body: unknown,
+  expected: { id: string; qty: number; price: number },
+): { valid: true; message: string } | { valid: false } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { valid: false };
+  const record = body as Record<string, unknown>;
+  if ('error' in record) return { valid: false };
+  if (typeof record.message !== 'string' || record.message.trim().length === 0) return { valid: false };
+  const order = record.order;
+  if (!order || typeof order !== 'object' || Array.isArray(order)) return { valid: false };
+  const orderRecord = order as Record<string, unknown>;
+  if (
+    orderRecord.id !== expected.id
+    || orderRecord.qty !== expected.qty
+    || orderRecord.price !== expected.price
+  ) {
+    return { valid: false };
+  }
+  return { valid: true, message: record.message.trim() };
+}
+
+/**
+ * `POST /api/orders/cancel` HTTP 200 응답 본문의 엄격 계약을 검증한다.
+ * 비배열 객체, `error` 키 부재, 비어있지 않은 `message`를 모두 요구한다.
+ */
+export function validateDemoCancelSuccessBody(
+  body: unknown,
+): { valid: true; message: string } | { valid: false } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { valid: false };
+  const record = body as Record<string, unknown>;
+  if ('error' in record) return { valid: false };
+  if (typeof record.message !== 'string' || record.message.trim().length === 0) return { valid: false };
+  return { valid: true, message: record.message.trim() };
 }
 
 /** 단건 감사 타임라인 표시 항목(허용 필드만 보유). */
@@ -895,6 +973,7 @@ export interface DemoExportInput {
   serverNow: unknown;
   ledgerReadAt: string | null;
   filtered: boolean;
+  periodFilter?: OrderPeriodFilter;
   sort: OrderSortKey;
 }
 
@@ -907,6 +986,7 @@ export interface KisExportInput {
   serverNow: unknown;
   ledgerReadAt: string | null;
   filtered: boolean;
+  periodFilter?: OrderPeriodFilter;
   sort: OrderSortKey;
   sourceCount: number;
   unavailableArchiveCount: number;
@@ -972,15 +1052,17 @@ function projectKisExportRow(
 /** DEMO 필터·정렬 결과 전체의 화이트리스트 JSON 객체를 생성한다. */
 export function buildDemoExportPayload(input: DemoExportInput) {
   const safeNow = getValidServerNow(input.serverNow);
+  const periodFilter = input.periodFilter ?? 'all';
   return {
     schema: 'gon-stock03.orders-export.v1' as const,
     environment: 'demo' as const,
     view: 'demo' as const,
     snapshotState: input.snapshotState,
-    snapshotStateLabel: SNAPSHOT_STATE_LABELS[input.snapshotState],
+    snapshotStateLabel: getSnapshotStateLabel('demo', input.snapshotState),
     exportedAtKst: safeNow !== null ? formatKstDateTime(safeNow, '기준 시각 미확인') : '기준 시각 미확인',
     ledgerReadAtKst: input.ledgerReadAt ? formatKstDateTime(input.ledgerReadAt, '기준 시각 미확인') : '기준 시각 미확인',
     filtered: input.filtered,
+    periodFilter,
     sort: input.sort,
     totalLedgerCount: input.totalLedgerCount,
     exportedCount: input.orders.length,
@@ -991,15 +1073,17 @@ export function buildDemoExportPayload(input: DemoExportInput) {
 /** KIS(현재/지난) 필터·정렬 결과 전체의 화이트리스트 JSON 객체를 생성한다. */
 export function buildKisExportPayload(input: KisExportInput) {
   const safeNow = getValidServerNow(input.serverNow);
+  const periodFilter = input.periodFilter ?? 'all';
   return {
     schema: 'gon-stock03.orders-export.v1' as const,
     environment: 'kis-paper' as const,
     view: input.view,
     snapshotState: input.snapshotState,
-    snapshotStateLabel: SNAPSHOT_STATE_LABELS[input.snapshotState],
+    snapshotStateLabel: getSnapshotStateLabel(input.view, input.snapshotState),
     exportedAtKst: safeNow !== null ? formatKstDateTime(safeNow, '기준 시각 미확인') : '기준 시각 미확인',
     ledgerReadAtKst: input.ledgerReadAt ? formatKstDateTime(input.ledgerReadAt, '기준 시각 미확인') : '기준 시각 미확인',
     filtered: input.filtered,
+    periodFilter,
     sort: input.sort,
     sourceCount: input.sourceCount,
     unavailableArchiveCount: input.unavailableArchiveCount,
@@ -1019,6 +1103,7 @@ export function buildDemoExportCsv(input: DemoExportInput): string {
     `내보내기시각(KST)=${payload.exportedAtKst}`,
     `원장읽기시각(KST)=${payload.ledgerReadAtKst}`,
     `필터적용=${payload.filtered ? '예' : '아니오'}`,
+    `기간필터=${ORDER_PERIOD_LABELS[payload.periodFilter]}(${payload.periodFilter})`,
     `내보내기건수=${payload.exportedCount}/${payload.totalLedgerCount}`,
   ].map(escapeCsvCell).join(',');
 
@@ -1081,6 +1166,7 @@ export function buildKisExportCsv(input: KisExportInput): string {
     `내보내기시각(KST)=${payload.exportedAtKst}`,
     `원장읽기시각(KST)=${payload.ledgerReadAtKst}`,
     `필터적용=${payload.filtered ? '예' : '아니오'}`,
+    `기간필터=${ORDER_PERIOD_LABELS[payload.periodFilter]}(${payload.periodFilter})`,
     `읽은원장수=${payload.sourceCount}`,
     `읽기실패원장수=${payload.unavailableArchiveCount}`,
     `내보내기건수=${payload.exportedCount}/${payload.totalLedgerCount}`,
