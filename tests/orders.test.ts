@@ -1,16 +1,24 @@
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { Store } from '../server/store.ts';
-import { orderHistory } from '../server/order-history.ts';
+import { displayOrders, orderHistory } from '../server/order-history.ts';
 import { KisClient } from '../server/kis.ts';
+import { dailyHolding } from '../server/realtime.ts';
 import { placeOrder, cancelOrder, advanceTick } from '../server/engine.ts';
 import { initialState } from '../shared/fixtures.ts';
-import { paperLedgerSchema, stateSnapshotSchema } from '../shared/contracts.ts';
+import {
+  auditTimelineResponseSchema,
+  averageFillPrice,
+  orderHistorySchema,
+  paperLedgerSchema,
+  stateSnapshotSchema,
+} from '../shared/contracts.ts';
 import { startTestServer } from './test-server.ts';
 
 const input = () => ({ requestId: randomUUID(), code: '005930', side: 'buy' as const, qty: 1, price: 80000 });
@@ -229,3 +237,1579 @@ test('DEMO order revise never touches KisClient and KIS VTS cancel/revise/cancel
   }
 });
 
+
+test('averageFillPrice returns unrounded ratio only for positive safe-integer fillAmount and filled', () => {
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: 199 }), 99.5);
+  assert.equal(averageFillPrice({ filled: 5, fillAmount: 498 }), 99.6);
+  assert.equal(averageFillPrice({ filled: 3, fillAmount: 210_000 }), 70_000);
+  assert.equal(averageFillPrice({ filled: 0, fillAmount: 70_000 }), undefined);
+  assert.equal(averageFillPrice({ filled: -1, fillAmount: 70_000 }), undefined);
+  assert.equal(averageFillPrice({ filled: 1.5, fillAmount: 150 }), undefined);
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: undefined }), undefined);
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: 0 }), undefined);
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: -100 }), undefined);
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: 99.5 }), undefined);
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: Number.NaN }), undefined);
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: Number.POSITIVE_INFINITY }), undefined);
+  assert.equal(averageFillPrice({ filled: 2, fillAmount: Number.MAX_SAFE_INTEGER + 1 }), undefined);
+});
+
+test('displayOrders extracts unique execution/cancel evidence across all 11 boundary cases, null rows, corrupt audit JSON and matches dailyHolding.entryPrice', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orders-evidence-'));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const store = new Store(dbPath);
+  const tradeDate = '20261113';
+  const balance = { cash: 500_000, totalEquity: 900_000, positions: [{ code: '005930', qty: 5 }] };
+
+  // 1) 비정수 평균(498 / 5 = 99.6) + +09:00 → UTC ISO 정규화 + 주문번호/조직번호 앞자리 0 처리
+  const ordNonInt = {
+    requestId: randomUUID(),
+    code: '005930',
+    side: 'buy' as const,
+    qty: 5,
+    price: 100,
+    createdAt: '2026-11-13T01:00:00.000Z',
+    tradeDate,
+    status: 'filled' as const,
+    brokerId: '00042',
+    organization: '00950',
+    filled: 5,
+    remaining: 0,
+    message: 'KIS 주문 조회와 대조했습니다.',
+  };
+  store.savePaper(ordNonInt, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'accepted',
+    evidence: {
+      observedAt: '2026-11-13T11:15:30+09:00',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '42',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: 'BROKER_NAME_CANARY',
+          side: 'buy',
+          qty: 5,
+          price: 100,
+          filled: 5,
+          remaining: 0,
+          cancelled: false,
+          fillAmount: 498,
+          confirmedCancelQty: 0,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 2) 체결 0주(filled === 0): fillAmount가 0이거나 양수로 들어와도 미채택, 취소확인 0도 미채택 시 생략
+  const ordZeroFill = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '101',
+    organization: '950',
+    status: 'accepted' as const,
+    qty: 2,
+    filled: 0,
+    remaining: 2,
+  };
+  store.savePaper(ordZeroFill, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'sending',
+    evidence: {
+      observedAt: '2026-11-13T02:00:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '101',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 2,
+          price: 100,
+          filled: 0,
+          remaining: 2,
+          cancelled: false,
+          fillAmount: 70_000,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 3) 정상 confirmedCancelQty (부분체결 1주 + 취소확인 2주 + 잔량 0주 === 3주)
+  const ordValidCancel = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '102',
+    organization: '950',
+    status: 'cancelled' as const,
+    qty: 3,
+    filled: 1,
+    remaining: 0,
+  };
+  store.savePaper(ordValidCancel, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'partial',
+    evidence: {
+      observedAt: '2026-11-13T11:30:00+09:00',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '102',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 3,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: true,
+          fillAmount: 99,
+          confirmedCancelQty: 2,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 4) 오래된 취소수량 0 (filled 1 + confirmedCancelQty 0 + remaining 0 !== qty 3 → undefined)
+  const ordStaleZeroCancel = {
+    ...ordValidCancel,
+    requestId: randomUUID(),
+    brokerId: '103',
+  };
+  store.savePaper(ordStaleZeroCancel, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'partial',
+    evidence: {
+      observedAt: '2026-11-13T02:35:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '103',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 3,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: true,
+          fillAmount: 98,
+          confirmedCancelQty: 0,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 5) confirmedCancelQty 누락 시 qty - filled - remaining 차분 생성 금지 + 서로 다른 감사 근거 혼용 금지
+  const ordNoSynthCancel = {
+    ...ordValidCancel,
+    requestId: randomUUID(),
+    brokerId: '104',
+  };
+  // 이전 감사: fillAmount만 존재
+  store.savePaper(ordNoSynthCancel, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'partial',
+    evidence: {
+      observedAt: '2026-11-13T02:40:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '104',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 3,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: true,
+          fillAmount: 97,
+        },
+      ],
+      balance,
+    },
+  });
+  // 최신 감사: confirmedCancelQty만 존재(fillAmount 누락) → 최신 감사에서 정지하고 이전 감사의 fillAmount를 섞지 않음
+  store.appendPaperAudit({
+    requestId: ordNoSynthCancel.requestId,
+    actor: 'system',
+    action: 'reconcile',
+    before: 'partial',
+    after: 'cancelled',
+    evidence: {
+      observedAt: '2026-11-13T02:45:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '104',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 3,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: true,
+          confirmedCancelQty: 2,
+        },
+      ],
+      balance,
+    },
+  });
+  // 차분 합성 금지 단독 케이스
+  const ordMissingCancelField = {
+    ...ordValidCancel,
+    requestId: randomUUID(),
+    brokerId: '1041',
+  };
+  store.savePaper(ordMissingCancelField, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'partial',
+    evidence: {
+      observedAt: '2026-11-13T02:46:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '1041',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 3,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: true,
+          fillAmount: 96,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 6) 이전 체결수량(filled: 1, remaining: 2) 근거는 현재 전량체결(filled: 3, remaining: 0) 주문에서 제외
+  const ordPriorQtyMismatch = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '105',
+    organization: '950',
+    qty: 3,
+    filled: 3,
+    remaining: 0,
+  };
+  store.savePaper(ordPriorQtyMismatch, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'accepted',
+    evidence: {
+      observedAt: '2026-11-13T02:50:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '105',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 3,
+          price: 100,
+          filled: 1,
+          remaining: 2,
+          cancelled: false,
+          fillAmount: 100,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 7) 금액·취소수량이 모두 없는 구형 근거만 있는 경우 lastMatchedAt은 보존하되 체결금액 근거는 undefined
+  const ordLegacyNoAmount = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '106',
+    organization: '950',
+    qty: 1,
+    filled: 1,
+    remaining: 0,
+  };
+  store.savePaper(ordLegacyNoAmount, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'accepted',
+    evidence: {
+      observedAt: '2026-11-13T03:00:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '106',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 1,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: false,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 8) recovery-inspect 및 9) after=unknown 감사 제외
+  const ordInspectAndUnknownAfter = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '107',
+    organization: '950',
+    qty: 1,
+    filled: 1,
+    remaining: 0,
+  };
+  store.savePaper(ordInspectAndUnknownAfter);
+  store.appendPaperAudit({
+    requestId: ordInspectAndUnknownAfter.requestId,
+    actor: 'local-user',
+    action: 'recovery-inspect',
+    before: 'unknown',
+    after: 'filled',
+    evidence: {
+      observedAt: '2026-11-13T03:10:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '107',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 1,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: false,
+          fillAmount: 100,
+        },
+      ],
+      balance,
+    },
+  });
+  store.appendPaperAudit({
+    requestId: ordInspectAndUnknownAfter.requestId,
+    actor: 'system',
+    action: 'reconcile',
+    before: 'filled',
+    after: 'unknown',
+    evidence: {
+      observedAt: '2026-11-13T03:11:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '107',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 1,
+          price: 100,
+          filled: 1,
+          remaining: 0,
+          cancelled: false,
+          fillAmount: 100,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 10) 현재 상태가 unknown인 주문은 과거 부분체결 근거가 있어도 제외
+  const ordCurrentlyUnknown = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '108',
+    organization: '950',
+    status: 'unknown' as const,
+    qty: 2,
+    filled: 1,
+    remaining: 1,
+  };
+  store.savePaper(ordCurrentlyUnknown);
+  store.appendPaperAudit({
+    requestId: ordCurrentlyUnknown.requestId,
+    actor: 'system',
+    action: 'reconcile',
+    before: 'accepted',
+    after: 'partial',
+    evidence: {
+      observedAt: '2026-11-13T03:20:00.000Z',
+      tradeDate,
+      orders: [
+        {
+          brokerId: '108',
+          organization: '950',
+          date: tradeDate,
+          code: '005930',
+          name: '삼성전자',
+          side: 'buy',
+          qty: 2,
+          price: 100,
+          filled: 1,
+          remaining: 1,
+          cancelled: false,
+          fillAmount: 100,
+        },
+      ],
+      balance,
+    },
+  });
+
+  // 11) 중복 일치 후보(2건 이상) 제외
+  const ordDuplicateMatch = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '109',
+    organization: '950',
+    qty: 1,
+    filled: 1,
+    remaining: 0,
+  };
+  const dupRow = {
+    brokerId: '109',
+    organization: '950',
+    date: tradeDate,
+    code: '005930',
+    name: '삼성전자',
+    side: 'buy' as const,
+    qty: 1,
+    price: 100,
+    filled: 1,
+    remaining: 0,
+    cancelled: false,
+    fillAmount: 100,
+  };
+  store.savePaper(ordDuplicateMatch, {
+    actor: 'system',
+    action: 'reconcile',
+    before: 'accepted',
+    evidence: {
+      observedAt: '2026-11-13T03:30:00.000Z',
+      tradeDate,
+      orders: [dupRow, { ...dupRow, brokerId: '00109' }],
+      balance,
+    },
+  });
+
+  // 12) null 근거 행 · 손상 근거 객체 · 손상 감사 JSON 1건 안전 격리
+  const ordCorruptIsolated = {
+    ...ordNonInt,
+    requestId: randomUUID(),
+    brokerId: '110',
+    organization: '950',
+    qty: 2,
+    filled: 2,
+    remaining: 0,
+  };
+  store.savePaper(ordCorruptIsolated);
+  store.close();
+
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(
+    randomUUID(),
+    ordCorruptIsolated.requestId,
+    JSON.stringify({
+      id: randomUUID(),
+      requestId: ordCorruptIsolated.requestId,
+      at: '2026-11-13T03:40:00.000Z',
+      actor: 'local-user',
+      action: 'recovery-confirm',
+      before: 'unknown',
+      after: 'filled',
+      evidence: {
+        observedAt: '2026-11-13T12:40:00+09:00',
+        tradeDate,
+        orders: [
+          null,
+          'corrupt-primitive',
+          { brokerId: '110', date: tradeDate, code: '005930', side: 'invalid-side' },
+          {
+            brokerId: '110',
+            organization: '950',
+            date: tradeDate,
+            code: '005930',
+            side: 'buy',
+            qty: 2,
+            price: 100,
+            filled: 2,
+            remaining: 0,
+            fillAmount: 199,
+            extraSecret: 'ROW_SPREAD_CANARY_SECRET',
+          },
+        ],
+      },
+    }),
+  );
+  // 최신 rowid에 손상된 JSON 감사 1건 추가 → 건너뛰고 직전 유효 근거(199원) 채택해야 함
+  rawDb.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(
+    randomUUID(),
+    ordCorruptIsolated.requestId,
+    'AUDIT_CORRUPT_CANARY{"broken":true',
+  );
+
+  try {
+    const displayed = displayOrders(rawDb);
+    const byId = new Map(displayed.map(o => [o.requestId, o]));
+
+    const rNonInt = byId.get(ordNonInt.requestId)!;
+    assert.equal(rNonInt.fillAmount, 498);
+    assert.equal(rNonInt.confirmedCancelQty, 0);
+    assert.equal(rNonInt.executionObservedAt, '2026-11-13T02:15:30.000Z');
+    assert.equal(averageFillPrice(rNonInt), 99.6);
+
+    const rZero = byId.get(ordZeroFill.requestId)!;
+    assert.equal(rZero.fillAmount, undefined);
+    assert.equal(rZero.confirmedCancelQty, undefined);
+    assert.equal(rZero.executionObservedAt, undefined);
+    assert.equal(averageFillPrice(rZero), undefined);
+
+    const rValidCancel = byId.get(ordValidCancel.requestId)!;
+    assert.equal(rValidCancel.fillAmount, 99);
+    assert.equal(rValidCancel.confirmedCancelQty, 2);
+    assert.equal(rValidCancel.executionObservedAt, '2026-11-13T02:30:00.000Z');
+
+    const rStaleZero = byId.get(ordStaleZeroCancel.requestId)!;
+    assert.equal(rStaleZero.fillAmount, 98);
+    assert.equal(rStaleZero.confirmedCancelQty, undefined);
+
+    const rNoMix = byId.get(ordNoSynthCancel.requestId)!;
+    assert.equal(rNoMix.fillAmount, undefined);
+    assert.equal(rNoMix.confirmedCancelQty, 2);
+    assert.equal(rNoMix.executionObservedAt, '2026-11-13T02:45:00.000Z');
+
+    const rMissingCancel = byId.get(ordMissingCancelField.requestId)!;
+    assert.equal(rMissingCancel.fillAmount, 96);
+    assert.equal(rMissingCancel.confirmedCancelQty, undefined);
+
+    const rPriorMismatch = byId.get(ordPriorQtyMismatch.requestId)!;
+    assert.equal(rPriorMismatch.fillAmount, undefined);
+    assert.equal(rPriorMismatch.executionObservedAt, undefined);
+
+    const rLegacy = byId.get(ordLegacyNoAmount.requestId)!;
+    assert.equal(rLegacy.lastMatchedAt, '2026-11-13T03:00:00.000Z');
+    assert.equal(rLegacy.fillAmount, undefined);
+    assert.equal(rLegacy.confirmedCancelQty, undefined);
+    assert.equal(rLegacy.executionObservedAt, undefined);
+
+    const rInspect = byId.get(ordInspectAndUnknownAfter.requestId)!;
+    assert.equal(rInspect.fillAmount, undefined);
+    assert.equal(rInspect.executionObservedAt, undefined);
+    assert.equal(rInspect.lastMatchedAt, undefined);
+
+    const rUnknown = byId.get(ordCurrentlyUnknown.requestId)!;
+    assert.equal(rUnknown.fillAmount, undefined);
+    assert.equal(rUnknown.executionObservedAt, undefined);
+    assert.equal(rUnknown.lastMatchedAt, '2026-11-13T03:20:00.000Z');
+
+    const rDup = byId.get(ordDuplicateMatch.requestId)!;
+    assert.equal(rDup.fillAmount, undefined);
+    assert.equal(rDup.executionObservedAt, undefined);
+
+    const rCorrupt = byId.get(ordCorruptIsolated.requestId)!;
+    assert.equal(rCorrupt.fillAmount, 199);
+    assert.equal(averageFillPrice(rCorrupt), 99.5);
+    assert.equal(rCorrupt.executionObservedAt, '2026-11-13T03:40:00.000Z');
+
+    const serialized = JSON.stringify(paperLedgerSchema.parse({ orders: displayed }));
+    assert.doesNotMatch(serialized, /ROW_SPREAD_CANARY_SECRET|AUDIT_CORRUPT_CANARY|BROKER_NAME_CANARY/);
+  } finally {
+    rawDb.close();
+  }
+
+  // dailyHolding().entryPrice 일치 검증 (별도 정상 원장에서 동일 비정수 체결단가 99.6 비교)
+  const holdStore = new Store(':memory:');
+  try {
+    holdStore.savePaper(ordNonInt, {
+      actor: 'system',
+      action: 'reconcile',
+      before: 'accepted',
+      evidence: {
+        observedAt: '2026-11-13T11:15:30+09:00',
+        tradeDate,
+        orders: [
+          {
+            brokerId: '42',
+            organization: '950',
+            date: tradeDate,
+            code: '005930',
+            name: '삼성전자',
+            side: 'buy',
+            qty: 5,
+            price: 100,
+            filled: 5,
+            remaining: 0,
+            cancelled: false,
+            fillAmount: 498,
+          },
+        ],
+        balance,
+      },
+    });
+    const [enriched] = holdStore.displayPaperOrders();
+    const holding = dailyHolding(
+      holdStore,
+      holdStore.paperOrders(),
+      [{ date: tradeDate, open: 100, high: 101, low: 99, close: 100, volume: 1000 }],
+      1,
+    );
+    assert.equal(averageFillPrice(enriched), 99.6);
+    assert.equal(holding?.entryPrice, averageFillPrice(enriched));
+  } finally {
+    holdStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('origin classification handles strategy, morning_claim, released morning_signals, NULL signal rows, missing legacy tables/columns and never cross-joins DBs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orders-origin-'));
+  const activePath = join(dir, 'active.sqlite');
+  const store = new Store(activePath);
+  const sharedManualInArchiveId = randomUUID();
+
+  const strategyOrder = {
+    ...input(),
+    createdAt: '2026-11-14T01:00:00.000Z',
+    tradeDate: '20261114',
+    status: 'accepted' as const,
+    filled: 0,
+    remaining: 1,
+    message: '전략 접수',
+    strategy: { id: 'strat-1', revision: 1, event: 'ev-1', signal: 'buy' as const },
+  };
+  const claimedMorningOrder = {
+    ...input(),
+    createdAt: '2026-11-14T01:01:00.000Z',
+    tradeDate: '20261114',
+    status: 'accepted' as const,
+    filled: 0,
+    remaining: 1,
+    message: '장전 접수',
+  };
+  const rejectedMorningOrder = {
+    ...input(),
+    createdAt: '2026-11-14T01:02:00.000Z',
+    tradeDate: '20261114',
+    status: 'rejected' as const,
+    filled: 0,
+    remaining: 1,
+    message: '장전 미전송 거부',
+  };
+  const manualOrder = {
+    ...input(),
+    createdAt: '2026-11-14T01:03:00.000Z',
+    tradeDate: '20261114',
+    status: 'accepted' as const,
+    filled: 0,
+    remaining: 1,
+    message: '일반 수동 주문',
+  };
+
+  store.savePaper(strategyOrder);
+  store.savePaper(claimedMorningOrder);
+  store.savePaper(rejectedMorningOrder);
+  store.savePaper(manualOrder);
+
+  // morning_signals에 NULL request 행과 거부된 장전 주문(claim 삭제 상태) 기록, morning_claim에는 활성 장전 주문과 교차 오염 검사용 ID 기록
+  store.morningSignal('MORNING_REPORT_CANARY_ID', 'ev-null', '005930', 'buy', 80_000, '2026-11-14T01:00:00.000Z', '보류', null);
+  store.morningSignal('MORNING_REPORT_CANARY_ID', 'ev-rejected', '005930', 'buy', 80_000, '2026-11-14T01:02:00.000Z', 'rejected', rejectedMorningOrder.requestId);
+  store.close();
+
+  const rawActive = new DatabaseSync(activePath);
+  rawActive.prepare('INSERT INTO morning_claim VALUES (?,?,?,?)').run(claimedMorningOrder.requestId, 'MORNING_REPORT_CANARY_ID', '005930', 777_777);
+  rawActive.prepare('INSERT INTO morning_claim VALUES (?,?,?,?)').run(sharedManualInArchiveId, 'MORNING_REPORT_CANARY_ID', '005930', 888_888);
+  rawActive.close();
+
+  // 아카이브 1: 정상 스키마 아카이브 (동일 requestId가 활성 DB morning_claim에 있어도 아카이브 내부 기준 'manual'이어야 함)
+  const archiveFullPath = join(dir, 'archive-full.sqlite');
+  const archiveFullStore = new Store(archiveFullPath);
+  archiveFullStore.savePaper({
+    ...manualOrder,
+    requestId: sharedManualInArchiveId,
+    createdAt: '2026-11-13T01:00:00.000Z',
+  });
+  archiveFullStore.close();
+
+  // 아카이브 2: morning 테이블이 아예 없는 구형 스키마 → 일반 주문은 origin === undefined, 전략 주문은 'strategy'
+  const archiveNoTablesPath = join(dir, 'archive-no-morning.sqlite');
+  const dbNoTables = new DatabaseSync(archiveNoTablesPath);
+  dbNoTables.exec('CREATE TABLE paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL);');
+  const legacyUnknownOriginId = randomUUID();
+  const legacyStrategyId = randomUUID();
+  dbNoTables.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    legacyUnknownOriginId,
+    JSON.stringify({ ...manualOrder, requestId: legacyUnknownOriginId, createdAt: '2026-11-12T01:00:00.000Z' }),
+  );
+  dbNoTables.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    legacyStrategyId,
+    JSON.stringify({ ...strategyOrder, requestId: legacyStrategyId, createdAt: '2026-11-12T02:00:00.000Z' }),
+  );
+  dbNoTables.close();
+
+  // 아카이브 3: morning_claim은 있으나 morning_signals에 request 컬럼이 없는 불완전 스키마 → 미일치 주문은 origin === undefined
+  const archiveNoColPath = join(dir, 'archive-no-request-col.sqlite');
+  const dbNoCol = new DatabaseSync(archiveNoColPath);
+  dbNoCol.exec(`
+    CREATE TABLE paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+    CREATE TABLE morning_claim (request TEXT PRIMARY KEY, report TEXT NOT NULL, code TEXT NOT NULL, buy_amount INTEGER NOT NULL);
+    CREATE TABLE morning_signals (report TEXT NOT NULL, event TEXT NOT NULL, code TEXT NOT NULL);
+  `);
+  const legacyPartialSchemaManualId = randomUUID();
+  const legacyPartialSchemaClaimedId = randomUUID();
+  dbNoCol.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    legacyPartialSchemaManualId,
+    JSON.stringify({ ...manualOrder, requestId: legacyPartialSchemaManualId, createdAt: '2026-11-11T01:00:00.000Z' }),
+  );
+  dbNoCol.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    legacyPartialSchemaClaimedId,
+    JSON.stringify({ ...claimedMorningOrder, requestId: legacyPartialSchemaClaimedId, createdAt: '2026-11-11T02:00:00.000Z' }),
+  );
+  dbNoCol.prepare('INSERT INTO morning_claim VALUES (?,?,?,?)').run(legacyPartialSchemaClaimedId, 'REPORT_SECRET_99', '005930', 555_555);
+  dbNoCol.close();
+
+  writeFileSync(
+    activePath + '.history.json',
+    JSON.stringify([
+      { label: '정상 아카이브', file: 'archive-full.sqlite' },
+      { label: '구형 테이블 누락 아카이브', file: 'archive-no-morning.sqlite' },
+      { label: '구형 컬럼 누락 아카이브', file: 'archive-no-request-col.sqlite' },
+    ]),
+  );
+
+  const reopened = new Store(activePath);
+  try {
+    const activeOrders = reopened.displayPaperOrders();
+    const activeMap = new Map(activeOrders.map(o => [o.requestId, o]));
+    assert.equal(activeMap.get(strategyOrder.requestId)?.origin, 'strategy');
+    assert.equal(activeMap.get(claimedMorningOrder.requestId)?.origin, 'morning');
+    assert.equal(activeMap.get(rejectedMorningOrder.requestId)?.origin, 'morning');
+    assert.equal(activeMap.get(manualOrder.requestId)?.origin, 'manual');
+
+    const history = orderHistorySchema.parse(orderHistory(reopened));
+    assert.equal(history.sourceCount, 3);
+    assert.deepEqual(history.unavailable, []);
+    const histMap = new Map(history.orders.map(o => [o.requestId, o]));
+    assert.equal(histMap.get(sharedManualInArchiveId)?.origin, 'manual');
+    assert.equal(histMap.get(legacyUnknownOriginId)?.origin, undefined);
+    assert.equal(histMap.get(legacyStrategyId)?.origin, 'strategy');
+    assert.equal(histMap.get(legacyPartialSchemaManualId)?.origin, undefined);
+    assert.equal(histMap.get(legacyPartialSchemaClaimedId)?.origin, 'morning');
+
+    const combinedText = JSON.stringify({ activeOrders: paperLedgerSchema.parse({ orders: activeOrders }), history });
+    assert.doesNotMatch(combinedText, /MORNING_REPORT_CANARY_ID|REPORT_SECRET_99|777777|888888|555555/);
+  } finally {
+    reopened.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archive history preserves zero-mutation read across legacy DELETE and WAL DBs and attaches active master instrumentName once with fault isolation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orders-archive-master-'));
+  const activePath = join(dir, 'workspace.sqlite');
+  const store = new Store(activePath);
+
+  // 활성 마스터에 005930(현재 상장) 등록 후, 000660은 이차 갱신에서 제거되어 market_removed로 이동하도록 설정
+  const nowIso = '2026-11-15T00:00:00.000Z';
+  store.saveMasters([
+    {
+      exchange: 'KOSPI',
+      source: 'synthetic',
+      sha256: 'a'.repeat(64),
+      collectedAt: nowIso,
+      rows: [
+        { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+        { code: '000660', isin: 'KR7000660001', name: '구하이닉스제거본', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+      ],
+    },
+  ]);
+  store.saveMasters([
+    {
+      exchange: 'KOSPI',
+      source: 'synthetic',
+      sha256: 'b'.repeat(64),
+      collectedAt: nowIso,
+      rows: [
+        { code: '005930', isin: 'KR7005930003', name: '삼성전자최신', exchange: 'KOSPI', kind: 'stock', group: 'ST' },
+      ],
+    },
+  ]);
+  // DEMO state.instruments에만 있는 코드(035420)는 KIS instrumentName으로 쓰이면 안 됨
+  store.update(state => {
+    state.instruments.push({
+      code: '035420',
+      name: 'DEMO_ONLY_NAVER_NAME',
+      market: 'KOSPI',
+      sector: 'IT',
+      price: 200_000,
+      change: 0,
+      volume: 1000,
+      history: [200_000],
+    });
+  });
+
+  // 1) 구형 DELETE 저널 스키마 아카이브 (보조 테이블 전무 + 아카이브 자체 가짜 market_instruments 포함)
+  const legacyPath = join(dir, 'legacy-delete.sqlite');
+  const legacyDb = new DatabaseSync(legacyPath);
+  legacyDb.exec('PRAGMA journal_mode = DELETE; CREATE TABLE paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE market_instruments (code TEXT PRIMARY KEY, exchange TEXT NOT NULL, body TEXT NOT NULL);');
+  const reqRemovedMaster = randomUUID();
+  const reqDemoOnly = randomUUID();
+  legacyDb.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    reqRemovedMaster,
+    JSON.stringify({
+      requestId: reqRemovedMaster,
+      code: '000660',
+      side: 'buy',
+      qty: 1,
+      price: 120_000,
+      createdAt: '2026-11-10T01:00:00.000Z',
+      tradeDate: '20261110',
+      status: 'filled',
+      filled: 1,
+      remaining: 0,
+      message: '구형 체결',
+    }),
+  );
+  legacyDb.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    reqDemoOnly,
+    JSON.stringify({
+      requestId: reqDemoOnly,
+      code: '035420',
+      side: 'buy',
+      qty: 1,
+      price: 200_000,
+      createdAt: '2026-11-10T01:05:00.000Z',
+      tradeDate: '20261110',
+      status: 'accepted',
+      filled: 0,
+      remaining: 1,
+      message: '구형 접수',
+    }),
+  );
+  legacyDb.prepare('INSERT INTO market_instruments VALUES (?,?,?)').run(
+    '035420',
+    'KOSPI',
+    JSON.stringify({ code: '035420', isin: 'KR7035420009', name: 'ARCHIVE_MASTER_FAKE_NAME', exchange: 'KOSPI', kind: 'stock', group: 'ST' }),
+  );
+  legacyDb.close();
+
+  // 2) WAL 모드 합성 아카이브
+  const walPath = join(dir, 'wal-archive.sqlite');
+  const walStore = new Store(walPath);
+  const reqActiveMaster = randomUUID();
+  walStore.savePaper(
+    {
+      requestId: reqActiveMaster,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: '2026-11-12T01:00:00.000Z',
+      tradeDate: '20261112',
+      status: 'filled',
+      brokerId: '777',
+      organization: '01',
+      filled: 2,
+      remaining: 0,
+      message: 'WAL 체결',
+    },
+    {
+      actor: 'system',
+      action: 'reconcile',
+      before: 'accepted',
+      evidence: {
+        observedAt: '2026-11-12T10:05:00+09:00',
+        tradeDate: '20261112',
+        orders: [
+          {
+            brokerId: '777',
+            organization: '01',
+            date: '20261112',
+            code: '005930',
+            name: 'EVIDENCE_BROKER_FAKE_NAME',
+            side: 'buy',
+            qty: 2,
+            price: 70_000,
+            filled: 2,
+            remaining: 0,
+            cancelled: false,
+            fillAmount: 139_500,
+          },
+        ],
+        balance: { cash: 100_000, totalEquity: 239_500, positions: [] },
+      },
+    },
+  );
+  walStore.close();
+
+  const sha256 = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex');
+  const snapshotDbMeta = (p: string) => {
+    const loc = existsSync(p + '-wal') ? p : `${pathToFileURL(p).href}?immutable=1`;
+    const db = new DatabaseSync(loc, { readOnly: true });
+    try {
+      const schema = db.prepare('SELECT type, name, sql FROM sqlite_schema ORDER BY type, name').all();
+      const rows = db.prepare('SELECT request_id, body FROM paper_orders ORDER BY request_id').all();
+      return { schema, rows };
+    } finally {
+      db.close();
+    }
+  };
+
+  // 3) 미체크포인트(-wal 잔존) WAL 아카이브 사본도 준비하여 .sqlite 및 -wal 바이트 불변 검증
+  const uncheckpointedSrc = join(dir, 'uncheckpointed-src.sqlite');
+  const uncheckpointedDb = new DatabaseSync(uncheckpointedSrc);
+  uncheckpointedDb.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL);');
+  const reqUncheckpointed = randomUUID();
+  uncheckpointedDb.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    reqUncheckpointed,
+    JSON.stringify({
+      requestId: reqUncheckpointed,
+      code: '005930',
+      side: 'sell',
+      qty: 1,
+      price: 71_000,
+      createdAt: '2026-11-12T02:00:00.000Z',
+      tradeDate: '20261112',
+      status: 'accepted',
+      filled: 0,
+      remaining: 1,
+      message: '미체크포인트 WAL 주문',
+    }),
+  );
+  const walLiveCopyPath = join(dir, 'wal-live-copy.sqlite');
+  copyFileSync(uncheckpointedSrc, walLiveCopyPath);
+  copyFileSync(uncheckpointedSrc + '-wal', walLiveCopyPath + '-wal');
+  copyFileSync(uncheckpointedSrc + '-shm', walLiveCopyPath + '-shm');
+  uncheckpointedDb.close();
+
+  const legacyHashBefore = sha256(legacyPath);
+  const walHashBefore = sha256(walPath);
+  const walLiveHashBefore = sha256(walLiveCopyPath);
+  const walLiveWalHashBefore = sha256(walLiveCopyPath + '-wal');
+  const legacyMetaBefore = snapshotDbMeta(legacyPath);
+  const walMetaBefore = snapshotDbMeta(walPath);
+  assert.equal(existsSync(legacyPath + '-wal'), false);
+  assert.equal(existsSync(legacyPath + '-shm'), false);
+  assert.equal(existsSync(walPath + '-wal'), false);
+  assert.equal(existsSync(walPath + '-shm'), false);
+
+  writeFileSync(
+    activePath + '.history.json',
+    JSON.stringify([
+      { label: '구형 아카이브', file: 'legacy-delete.sqlite' },
+      { label: 'WAL 아카이브', file: 'wal-archive.sqlite' },
+      { label: '미체크포인트 WAL 아카이브', file: 'wal-live-copy.sqlite' },
+    ]),
+  );
+
+  let kisCalls = 0;
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+    async () => {
+      kisCalls++;
+      throw new Error('unexpected KIS call');
+    },
+    0,
+  );
+  let masterCalls = 0;
+  const origMasterData = store.masterData.bind(store);
+  store.masterData = () => {
+    masterCalls++;
+    return origMasterData();
+  };
+
+  const { url, close } = await startTestServer(store, kis);
+  try {
+    // 활성 원장 주문이 0건일 때 /api/kis/ledger는 masterData()를 호출하지 않아야 함
+    const emptyLedgerRes = await fetch(`${url}/api/kis/ledger`);
+    assert.equal(emptyLedgerRes.status, 200);
+    assert.equal(masterCalls, 0);
+
+    // 3개 아카이브에 총 4건 주문이 있을 때 /api/kis/history는 masterData()를 정확히 1회만 호출해야 함
+    const histRes = await fetch(`${url}/api/kis/history`);
+    assert.equal(histRes.status, 200);
+    assert.equal(masterCalls, 1);
+    const histBody = orderHistorySchema.parse(await histRes.json());
+    assert.equal(histBody.sourceCount, 3);
+    assert.deepEqual(histBody.unavailable, []);
+    assert.equal(histBody.orders.length, 4);
+
+    const byId = new Map(histBody.orders.map(o => [o.requestId, o]));
+    assert.equal(byId.get(reqActiveMaster)?.instrumentName, '삼성전자최신');
+    assert.equal(byId.get(reqActiveMaster)?.fillAmount, 139_500);
+    assert.equal(byId.get(reqUncheckpointed)?.instrumentName, '삼성전자최신');
+    assert.equal(byId.get(reqRemovedMaster)?.instrumentName, '구하이닉스제거본');
+    assert.equal(byId.get(reqDemoOnly)?.instrumentName, undefined);
+
+    // 아카이브 파일 바이트·스키마·행 무결성 및 닫힌 DB의 -wal/-shm 미생성 검증
+    assert.equal(sha256(legacyPath), legacyHashBefore);
+    assert.equal(sha256(walPath), walHashBefore);
+    assert.equal(sha256(walLiveCopyPath), walLiveHashBefore);
+    assert.equal(sha256(walLiveCopyPath + '-wal'), walLiveWalHashBefore);
+    assert.deepEqual(snapshotDbMeta(legacyPath), legacyMetaBefore);
+    assert.deepEqual(snapshotDbMeta(walPath), walMetaBefore);
+    assert.equal(existsSync(legacyPath + '-wal'), false);
+    assert.equal(existsSync(legacyPath + '-shm'), false);
+    assert.equal(existsSync(walPath + '-wal'), false);
+    assert.equal(existsSync(walPath + '-shm'), false);
+    assert.equal(kisCalls, 0);
+
+    // 활성 원장에 주문 추가 후 masterData() 장애 발생 시에도 /ledger와 /history 모두 200 성공(instrumentName만 생략)
+    store.savePaper({
+      ...input(),
+      createdAt: '2026-11-15T01:00:00.000Z',
+      tradeDate: '20261115',
+      status: 'accepted',
+      filled: 0,
+      remaining: 1,
+      message: '마스터 장애 격리 확인',
+    });
+    store.masterData = () => {
+      throw new Error('MASTER_FAILURE_CANARY_SECRET');
+    };
+    const degradedLedgerRes = await fetch(`${url}/api/kis/ledger`);
+    assert.equal(degradedLedgerRes.status, 200);
+    const degradedLedgerText = await degradedLedgerRes.text();
+    assert.doesNotMatch(degradedLedgerText, /MASTER_FAILURE_CANARY_SECRET/);
+    const degradedLedger = JSON.parse(degradedLedgerText);
+    assert.equal(degradedLedger.orders.length, 1);
+    assert.equal(degradedLedger.orders[0].instrumentName, undefined);
+
+    const degradedHistRes = await fetch(`${url}/api/kis/history`);
+    assert.equal(degradedHistRes.status, 200);
+    const degradedHist = orderHistorySchema.parse(await degradedHistRes.json());
+    assert.equal(degradedHist.orders.length, 4);
+    assert.ok(degradedHist.orders.every(o => o.instrumentName === undefined));
+    assert.equal(kisCalls, 0);
+  } finally {
+    await close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('/paper backward compatibility lock: /api/kis/ledger preserves organization, message, cancellation, full minimumRun, strategyBudget, and DEMO /api/orders/cancel stays 400', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-16T10:01:00+09:00') });
+  const dir = mkdtempSync(join(tmpdir(), 'orders-paper-compat-'));
+  const approvalDbPath = join(dir, 'approval.sqlite');
+  const contractDbPath = join(dir, 'contract.sqlite');
+
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+    async () => {
+      throw new Error('unexpected KIS network I/O');
+    },
+    0,
+  );
+  const fingerprint = kis.accountFingerprint();
+  const approvalOrderId = randomUUID();
+  const approval = {
+    date: '2026-11-16',
+    requestId: approvalOrderId,
+    ledgerPath: approvalDbPath,
+    accountFingerprint: fingerprint,
+    cancelProbe: true as const,
+    code: '069500' as const,
+    maxQty: 1,
+    maxAmount: 100_000,
+  };
+
+  const approvalStore = new Store(approvalDbPath);
+  approvalStore.savePaper({
+    requestId: approvalOrderId,
+    code: '069500',
+    side: 'buy',
+    qty: 1,
+    price: 35_000,
+    createdAt: '2026-11-16T01:00:30.000Z',
+    tradeDate: '20261116',
+    status: 'accepted',
+    brokerId: '000555',
+    organization: '00950',
+    filled: 0,
+    remaining: 1,
+    message: 'KIS 모의 주문 접수 안내 문구',
+  });
+
+  const srvApproval = await startTestServer(approvalStore, kis, approval);
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  try {
+    const res = await fetch(`${srvApproval.url}/api/kis/ledger`);
+    assert.equal(res.status, 200);
+    const rawLedger = await res.json();
+
+    // 원시 /ledger 응답에 organization, message, 활성 cancellation, 전체 minimumRun(공개 항목 전수) 보존 검증
+    assert.equal(rawLedger.orders.length, 1);
+    const target = rawLedger.orders[0];
+    assert.equal(target.organization, '00950');
+    assert.equal(target.message, 'KIS 모의 주문 접수 안내 문구');
+    assert.equal(rawLedger.cancellation.candidate?.requestId, approvalOrderId);
+    assert.deepEqual(rawLedger.minimumRun, {
+      active: true,
+      date: '2026-11-16',
+      requestId: approvalOrderId,
+      cancelProbe: true,
+      code: '069500',
+      maxQty: 1,
+      maxAmount: 100_000,
+    });
+
+    // PaperCancellation.tsx:66-74의 Number(o.organization) === Number(target.organization) 대조 로직 호환 증명
+    const brokerOrders = [
+      {
+        brokerId: '555',
+        organization: '950',
+        date: '20261116',
+        code: '069500',
+        name: 'KODEX 200',
+        side: 'buy',
+        qty: 1,
+        price: 35_000,
+        filled: 0,
+        remaining: 1,
+        cancelled: false,
+      },
+    ];
+    const matchedBrokerRow = brokerOrders.find(
+      o =>
+        o.date === target.tradeDate &&
+        o.code === target.code &&
+        o.side === target.side &&
+        o.qty === target.qty &&
+        o.price === target.price &&
+        Number(o.brokerId) === Number(target.brokerId) &&
+        Number(o.organization) === Number(target.organization),
+    );
+    assert.ok(matchedBrokerRow, 'organization 필드가 보존되어야 PaperCancellation 대조가 성립한다');
+
+    // POST /api/orders/cancel 현행 400 계약 무변경 확인
+    const cancelMissing = await fetch(`${srvApproval.url}/api/orders/cancel`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'non-existent-demo-order' }),
+    });
+    assert.equal(cancelMissing.status, 400);
+  } finally {
+    await srvApproval.close();
+    approvalStore.close();
+  }
+
+  // 전략 계약(contract) 환경에서 strategyBudget 보존 검증
+  const contractStore = new Store(contractDbPath);
+  const strategyId = randomUUID();
+  contractStore.update(state => {
+    state.strategies.push({
+      id: strategyId,
+      name: 'KIS 계약 전략',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      active: false,
+      lastSignal: 'hold',
+      lastTick: -1,
+      environment: 'kis-paper',
+      revision: 1,
+      run: 0,
+      evaluations: [],
+    });
+  });
+  const contract = {
+    contractId: randomUUID(),
+    ledgerPath: contractDbPath,
+    accountFingerprint: fingerprint,
+    strategyId,
+    revision: 1,
+    code: '005930',
+    fast: 5,
+    slow: 20,
+    qty: 1,
+    startsAt: '2026-11-16T00:00:00.000Z',
+    endsAt: '2026-11-16T07:00:00.000Z',
+    maxOrderAmount: 100_000,
+    maxAttempts: 3,
+    maxTotalAmount: 300_000,
+    sellPolicy: 'deny' as const,
+  };
+  const srvContract = await startTestServer(contractStore, kis, undefined, undefined, contract);
+  try {
+    const res = await fetch(`${srvContract.url}/api/kis/ledger`);
+    assert.equal(res.status, 200);
+    const rawLedger = await res.json();
+    assert.deepEqual(rawLedger.strategyBudget, {
+      attempts: 0,
+      amount: 0,
+      maxAttempts: 3,
+      maxTotalAmount: 300_000,
+    });
+  } finally {
+    await srvContract.close();
+    contractStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('display field isolation: malformed optional display fields degrade to undefined while core invariants fail, and server raw output types are valid before parse()', async () => {
+  const baseOrder = {
+    ...input(),
+    createdAt: '2026-11-15T01:00:00.000Z',
+    tradeDate: '20261115',
+    status: 'filled' as const,
+    brokerId: '321',
+    filled: 1,
+    remaining: 0,
+  };
+
+  // 잘못된 신규 표시 필드 5종이 들어와도 원장 전체 파싱은 성공하고 각 필드만 undefined 처리됨
+  const parsedWithBadDisplayFields = paperLedgerSchema.parse({
+    orders: [
+      {
+        ...baseOrder,
+        fillAmount: -500,
+        confirmedCancelQty: -1,
+        executionObservedAt: '2026-11-15T10:00:00+09:00',
+        instrumentName: '   ',
+        origin: 'unknown-origin',
+        evidence: { canary: 'MUST_BE_STRIPPED' },
+      },
+    ],
+  });
+  const isolated = parsedWithBadDisplayFields.orders[0];
+  assert.equal(isolated.fillAmount, undefined);
+  assert.equal(isolated.confirmedCancelQty, undefined);
+  assert.equal(isolated.executionObservedAt, undefined);
+  assert.equal(isolated.instrumentName, undefined);
+  assert.equal(isolated.origin, undefined);
+  assert.equal('evidence' in isolated, false);
+
+  // 기존 수량·가격 불변식 위반은 여전히 엄격히 거부됨
+  for (const invalidPatch of [
+    { filled: 1, remaining: 1, qty: 1 },
+    { price: 0 },
+    { orderType: 'market', price: 70_000 },
+    { remaining: -1 },
+  ]) {
+    assert.equal(
+      paperLedgerSchema.safeParse({ orders: [{ ...baseOrder, ...invalidPatch }] }).success,
+      false,
+    );
+  }
+
+  // 서버 원시 출력(parse() 호출 전) 직접 타입·값 단언 (.catch(undefined) 뒤에 서버 버그가 숨지 않음을 검증)
+  const store = new Store(':memory:');
+  store.saveMasters([
+    {
+      exchange: 'KOSPI',
+      source: 'synthetic',
+      sha256: 'c'.repeat(64),
+      collectedAt: '2026-11-15T00:00:00.000Z',
+      rows: [{ code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST' }],
+    },
+  ]);
+  store.savePaper(
+    { ...baseOrder, organization: '01', message: 'KIS 체결 대조' },
+    {
+      actor: 'system',
+      action: 'reconcile',
+      before: 'accepted',
+      evidence: {
+        observedAt: '2026-11-15T10:30:00+09:00',
+        tradeDate: '20261115',
+        orders: [
+          {
+            brokerId: '321',
+            organization: '01',
+            date: '20261115',
+            code: '005930',
+            name: '삼성전자',
+            side: 'buy',
+            qty: 1,
+            price: 80_000,
+            filled: 1,
+            remaining: 0,
+            cancelled: false,
+            fillAmount: 79_900,
+            confirmedCancelQty: 0,
+          },
+        ],
+        balance: { cash: 100_000, totalEquity: 179_900, positions: [] },
+      },
+    },
+  );
+  const { url, close } = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }));
+  try {
+    const rawLedger = await (await fetch(`${url}/api/kis/ledger`)).json();
+    const rawRow = rawLedger.orders[0];
+    assert.equal(typeof rawRow.fillAmount, 'number');
+    assert.equal(rawRow.fillAmount, 79_900);
+    assert.equal(typeof rawRow.confirmedCancelQty, 'number');
+    assert.equal(rawRow.confirmedCancelQty, 0);
+    assert.equal(rawRow.executionObservedAt, '2026-11-15T01:30:00.000Z');
+    assert.equal(rawRow.instrumentName, '삼성전자');
+    assert.equal(rawRow.origin, 'manual');
+    assert.equal('evidence' in rawRow, false);
+  } finally {
+    await close();
+    store.close();
+  }
+});
+
+test('audit timeline enforces query validation, 0-byte canary isolation, latest-20 chronological cap, raw compatibility and 500 error redaction', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orders-audit-security-'));
+  const dbPath = join(dir, 'security.sqlite');
+  const store = new Store(dbPath);
+  const targetId = randomUUID();
+  const manyId = randomUUID();
+  const otherId = randomUUID();
+
+  store.savePaper({
+    requestId: targetId,
+    code: '005930',
+    side: 'buy',
+    qty: 1,
+    price: 75_000,
+    createdAt: '2026-11-16T01:00:00.000Z',
+    tradeDate: '20261116',
+    status: 'accepted',
+    brokerId: '888',
+    organization: 'ORG_CANARY_999',
+    filled: 0,
+    remaining: 1,
+    message: 'ORDER_MESSAGE_CANARY_SECRET',
+  });
+
+  // targetId 감사 기록(복구 근거·타 주문·계좌 잔고·보유종목 카나리 포함)
+  store.appendPaperAudit({
+    requestId: targetId,
+    actor: 'local-user',
+    action: 'recovery-confirm',
+    before: 'unknown',
+    after: 'accepted',
+    recovery: {
+      evidenceId: 'RECOVERY_EVIDENCE_CANARY_ID',
+      brokerId: 'RECOVERY_BROKER_CANARY_77',
+      organization: 'RECOVERY_ORG_CANARY_66',
+    },
+    evidence: {
+      observedAt: '2026-11-16T10:05:00+09:00',
+      tradeDate: '20261116',
+      orders: [
+        {
+          brokerId: 'OTHER_ORDER_BROKER_CANARY',
+          organization: 'ORG_CANARY_999',
+          date: '20261116',
+          code: '000660',
+          name: 'OTHER_ORDER_NAME_CANARY',
+          side: 'sell',
+          qty: 99,
+          price: 123_456,
+          filled: 99,
+          remaining: 0,
+          cancelled: false,
+          fillAmount: 12_222_144,
+        },
+      ],
+      balance: {
+        cash: 987_654_321,
+        totalEquity: 876_543_210,
+        positions: [{ code: '035720', qty: 777 }],
+      },
+    },
+  });
+
+  // 타 주문 감사 기록
+  store.appendPaperAudit({
+    requestId: otherId,
+    actor: 'system',
+    action: 'sending',
+    before: null,
+    after: 'sending',
+  });
+
+  // 25건 감사 기록(최신 20건 시간순 정렬 및 total === 25 검증용)
+  store.close();
+  const rawDb = new DatabaseSync(dbPath);
+  for (let i = 1; i <= 25; i++) {
+    rawDb.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(
+      `many-aud-${i}`,
+      manyId,
+      JSON.stringify({
+        id: `many-aud-${i}`,
+        requestId: manyId,
+        at: `2026-11-16T11:${String(i).padStart(2, '0')}:00+09:00`,
+        actor: 'system',
+        action: 'reconcile',
+        before: 'accepted',
+        after: 'partial',
+        extraSecret: 'RAW_AUDIT_SPREAD_CANARY',
+        ledgerPath: '/secret/host/path/ledger.sqlite',
+      }),
+    );
+  }
+  // SQLite request_id 컬럼은 targetId지만 JSON body.requestId가 다른 변조 레코드 → 서버 2차 필터로 제외되어야 함
+  rawDb.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(
+    'mismatched-req-row',
+    targetId,
+    JSON.stringify({
+      id: 'mismatched-req-row',
+      requestId: otherId,
+      at: '2026-11-16T01:10:00.000Z',
+      actor: 'system',
+      action: 'sending',
+      before: null,
+      after: 'sending',
+    }),
+  );
+  rawDb.close();
+
+  const reopened = new Store(dbPath);
+  const { url, close } = await startTestServer(reopened, new KisClient({ key: '', secret: '', account: '', product: '' }));
+  try {
+    // 1) 잘못된 쿼리 파라미터 전수 400 거부(raw 폴백 금지)
+    for (const badQuery of [
+      '',
+      '?requestId=',
+      '?requestId=%20%20',
+      `?requestId=${targetId}&requestId=${otherId}`,
+      `?requestId=${targetId}&view=`,
+      `?requestId=${targetId}&view=raw`,
+      `?requestId=${targetId}&view=foo`,
+      `?requestId=${targetId}&view=timeline&view=timeline`,
+      '?view=timeline',
+    ]) {
+      const badRes = await fetch(`${url}/api/kis/audit${badQuery}`);
+      assert.equal(badRes.status, 400, `Expected 400 for query: ${badQuery}`);
+    }
+
+    // 2) view 미지정 시 기존 /paper용 raw 응답 유지
+    const rawRes = await fetch(`${url}/api/kis/audit?requestId=${targetId}`);
+    assert.equal(rawRes.status, 200);
+    const rawJson = await rawRes.json();
+    assert.ok(Array.isArray(rawJson.audit));
+    assert.equal(rawJson.audit[0].recovery.brokerId, 'RECOVERY_BROKER_CANARY_77');
+
+    // 3) view=timeline 응답 바이트 전체 카나리 0건 & strict 스키마 검증
+    const tlRes = await fetch(`${url}/api/kis/audit?requestId=${targetId}&view=timeline`);
+    assert.equal(tlRes.status, 200);
+    const tlText = await tlRes.text();
+    for (const canary of [
+      'ORG_CANARY_999',
+      'ORDER_MESSAGE_CANARY_SECRET',
+      'RECOVERY_EVIDENCE_CANARY_ID',
+      'RECOVERY_BROKER_CANARY_77',
+      'RECOVERY_ORG_CANARY_66',
+      'OTHER_ORDER_BROKER_CANARY',
+      'OTHER_ORDER_NAME_CANARY',
+      '12222144',
+      '987654321',
+      '876543210',
+      '035720',
+      'ordersCount',
+      'positionsCount',
+      'mismatched-req-row',
+      otherId,
+    ]) {
+      assert.equal(tlText.includes(canary), false, `Canary leaked in timeline: ${canary}`);
+    }
+    const tlParsed = auditTimelineResponseSchema.parse(JSON.parse(tlText));
+    assert.equal(tlParsed.total, 1);
+    assert.equal(tlParsed.audit.length, 1);
+    assert.equal(tlParsed.audit[0].recovered, true);
+    assert.equal(tlParsed.audit[0].observedAt, '2026-11-16T01:05:00.000Z');
+    assert.equal(tlParsed.audit[0].tradeDate, '20261116');
+
+    // 4) 25건 중 최신 20건(#6~#25) 시간순 반환 + total === 25 + 임의 자유 문자열/경로 카나리 0바이트
+    const manyRes = await fetch(`${url}/api/kis/audit?requestId=${manyId}&view=timeline`);
+    assert.equal(manyRes.status, 200);
+    const manyText = await manyRes.text();
+    assert.doesNotMatch(manyText, /RAW_AUDIT_SPREAD_CANARY|\/secret\/host\/path/);
+    const manyParsed = auditTimelineResponseSchema.parse(JSON.parse(manyText));
+    assert.equal(manyParsed.total, 25);
+    assert.equal(manyParsed.audit.length, 20);
+    assert.equal(manyParsed.audit[0].id, 'many-aud-6');
+    assert.equal(manyParsed.audit[19].id, 'many-aud-25');
+    assert.equal(manyParsed.audit[0].at, '2026-11-16T02:06:00.000Z');
+    assert.equal(manyParsed.audit[19].at, '2026-11-16T02:25:00.000Z');
+
+    // 5) 미존재 요청 ID는 200 빈 타임라인
+    const emptyTl = auditTimelineResponseSchema.parse(
+      await (await fetch(`${url}/api/kis/audit?requestId=${randomUUID()}&view=timeline`)).json(),
+    );
+    assert.deepEqual(emptyTl, { audit: [], total: 0 });
+  } finally {
+    await close();
+    reopened.close();
+  }
+
+  // 6) 손상 JSON 카나리 주입 시 /ledger 및 /audit 500 고정 문구 반환 및 원문 0바이트 노출 검증
+  const brokenStore = new Store(dbPath);
+  const brokenServer = await startTestServer(
+    brokenStore,
+    new KisClient({ key: '', secret: '', account: '', product: '' }),
+  );
+  const corruptAuditId = randomUUID();
+  const corruptDb = new DatabaseSync(dbPath);
+  corruptDb.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(
+    randomUUID(),
+    corruptAuditId,
+    'CORRUPT_AUDIT_CANARY_SECRET{"bad":1',
+  );
+  corruptDb.prepare('INSERT INTO paper_orders VALUES (?,?)').run(
+    randomUUID(),
+    'CORRUPT_LEDGER_CANARY_SECRET{"bad":1',
+  );
+  corruptDb.close();
+  try {
+    const ledger500 = await fetch(`${brokenServer.url}/api/kis/ledger`);
+    assert.equal(ledger500.status, 500);
+    const ledger500Text = await ledger500.text();
+    assert.doesNotMatch(ledger500Text, /CORRUPT_LEDGER_CANARY_SECRET/);
+
+    for (const suffix of [`?requestId=${corruptAuditId}`, `?requestId=${corruptAuditId}&view=timeline`]) {
+      const audit500 = await fetch(`${brokenServer.url}/api/kis/audit${suffix}`);
+      assert.equal(audit500.status, 500);
+      const audit500Text = await audit500.text();
+      assert.doesNotMatch(audit500Text, /CORRUPT_AUDIT_CANARY_SECRET/);
+    }
+  } finally {
+    await brokenServer.close();
+    brokenStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
