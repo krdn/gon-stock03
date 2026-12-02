@@ -20,8 +20,11 @@ import { pathToFileURL } from 'node:url';
 import { createTrainBenchmarkUniverse } from '../../shared/quant/benchmark-data.ts';
 import {
   MIN_RAW_EXECUTION_SAMPLES,
+  calcSellTax,
+  isPriceLimitBlocked,
   isWithinKrxPriceLimitBand,
   roundToKrxTick,
+  verifyRawExecutionEvidence,
 } from '../../shared/quant/friction.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
 import type {
@@ -1015,6 +1018,11 @@ function toVerifiedExecutionKstYmd(rawFilledAt: unknown): {
   return { filledAt: trimmed, kstYmd };
 }
 
+type BrokerExecutionExtractionOutcome =
+  | { status: 'valid'; record: VerifiedBrokerExecutionRecord }
+  | { status: 'corrupted_broker_exec'; tradeKey: string }
+  | { status: 'not_broker_exec' };
+
 /**
  * 실제 브로커 체결 확인 필드가 전수 존재하는 원천 레코드만 검증 추출한다.
  * - 필수 조건:
@@ -1023,56 +1031,56 @@ function toVerifiedExecutionKstYmd(rawFilledAt: unknown): {
  *   3) 검증된 실제 체결가(`filledPrice` / `fillPrice`, 주문 희망가 `price` 폴백 금지)
  *   4) 검증된 실제 체결수량(`filledQty` / `filled`, 주문 희망수량 `qty` 폴백 금지 및 주문수량 존재 시 완전 체결 일치 필수)
  *   5) 검증된 실제 체결일시(`filledAt` / `executedAt`, 주문 생성일시 `createdAt` 폴백 금지 및 KST 거래일 일치 필수)
- *   6) 기록된 세금 숫자 필드(`reportedSellTax` 등 유한 비음수, 매수 시 0원 필수)
+ *   6) 기록된 세금 정수 필드(`reportedSellTax` 등 유한 비음수 정수, 매수 시 0원 필수)
  */
-function extractVerifiedBrokerExecutionRecord(
+function inspectBrokerExecutionRecord(
   raw: Record<string, unknown>,
-): VerifiedBrokerExecutionRecord | null {
-  if (raw.status !== 'filled') return null;
+): BrokerExecutionExtractionOutcome {
+  if (raw.status !== 'filled') return { status: 'not_broker_exec' };
   if (
     raw.notSent === true ||
     raw.not_sent === true ||
     raw.notSent === 1 ||
     raw.not_sent === 1
   ) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
   if (
     raw.cancelled === true ||
     raw.cancelled === 1 ||
     raw.cancelled === 'true'
   ) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
   if (
     raw.remaining !== undefined &&
     raw.remaining !== null &&
     (typeof raw.remaining !== 'number' || raw.remaining !== 0)
   ) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
   if (
     raw.remaining_qty !== undefined &&
     raw.remaining_qty !== null &&
     (typeof raw.remaining_qty !== 'number' || raw.remaining_qty !== 0)
   ) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
 
   const rawDate = raw.date ?? raw.trade_date ?? raw.tradeDate;
   if (typeof rawDate !== 'string' || !/^\d{8}$/.test(rawDate)) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
 
   const rawCode = raw.code;
   if (typeof rawCode !== 'string' || rawCode.trim().length === 0) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
   const code = rawCode.trim().toUpperCase();
 
   const side = raw.side;
   if (side !== 'buy' && side !== 'sell') {
-    return null;
+    return { status: 'not_broker_exec' };
   }
 
   const brokerOrderId = toVerifiedBrokerIdentifier(
@@ -1087,7 +1095,7 @@ function extractVerifiedBrokerExecutionRecord(
       raw.exec_id,
   );
   if (brokerOrderId === null || executionId === null) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
 
   const rawFilledPrice =
@@ -1102,7 +1110,7 @@ function extractVerifiedBrokerExecutionRecord(
     !Number.isFinite(rawFilledPrice) ||
     rawFilledPrice <= 0
   ) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
 
   const rawFilledQty =
@@ -1116,7 +1124,7 @@ function extractVerifiedBrokerExecutionRecord(
     !Number.isSafeInteger(rawFilledQty) ||
     rawFilledQty <= 0
   ) {
-    return null;
+    return { status: 'not_broker_exec' };
   }
   if (raw.qty !== undefined && raw.qty !== null) {
     if (
@@ -1124,19 +1132,7 @@ function extractVerifiedBrokerExecutionRecord(
       !Number.isSafeInteger(raw.qty) ||
       raw.qty !== rawFilledQty
     ) {
-      return null;
-    }
-  }
-
-  const rawFillAmount =
-    raw.fillAmount ?? raw.fill_amount ?? raw.filledAmount ?? raw.filled_amount;
-  if (rawFillAmount !== undefined && rawFillAmount !== null) {
-    if (
-      typeof rawFillAmount !== 'number' ||
-      !Number.isFinite(rawFillAmount) ||
-      Math.abs(rawFillAmount - rawFilledPrice * rawFilledQty) > 1e-6
-    ) {
-      return null;
+      return { status: 'not_broker_exec' };
     }
   }
 
@@ -1149,7 +1145,21 @@ function extractVerifiedBrokerExecutionRecord(
       raw.execution_time,
   );
   if (execTime === null || execTime.kstYmd !== rawDate) {
-    return null;
+    return { status: 'not_broker_exec' };
+  }
+
+  const tradeKey = JSON.stringify([rawDate, code, side, rawFilledQty]);
+
+  const rawFillAmount =
+    raw.fillAmount ?? raw.fill_amount ?? raw.filledAmount ?? raw.filled_amount;
+  if (rawFillAmount !== undefined && rawFillAmount !== null) {
+    if (
+      typeof rawFillAmount !== 'number' ||
+      !Number.isFinite(rawFillAmount) ||
+      Math.abs(rawFillAmount - rawFilledPrice * rawFilledQty) > 1e-6
+    ) {
+      return { status: 'corrupted_broker_exec', tradeKey };
+    }
   }
 
   const rawTax =
@@ -1158,23 +1168,31 @@ function extractVerifiedBrokerExecutionRecord(
     raw.sellTax ??
     raw.sell_tax ??
     raw.tax;
-  if (typeof rawTax !== 'number' || !Number.isFinite(rawTax) || rawTax < 0) {
-    return null;
+  if (
+    typeof rawTax !== 'number' ||
+    !Number.isFinite(rawTax) ||
+    !Number.isSafeInteger(rawTax) ||
+    rawTax < 0
+  ) {
+    return { status: 'corrupted_broker_exec', tradeKey };
   }
   if (side === 'buy' && rawTax !== 0) {
-    return null;
+    return { status: 'corrupted_broker_exec', tradeKey };
   }
 
   return {
-    date: rawDate,
-    code,
-    side,
-    qty: rawFilledQty,
-    filledPrice: rawFilledPrice,
-    filledAt: execTime.filledAt,
-    brokerOrderId,
-    executionId,
-    reportedSellTax: rawTax,
+    status: 'valid',
+    record: {
+      date: rawDate,
+      code,
+      side,
+      qty: rawFilledQty,
+      filledPrice: rawFilledPrice,
+      filledAt: execTime.filledAt,
+      brokerOrderId,
+      executionId,
+      reportedSellTax: rawTax,
+    },
   };
 }
 /**
@@ -1183,6 +1201,10 @@ function extractVerifiedBrokerExecutionRecord(
  * 실제 브로커 체결 증빙 필드가 완비된 원장의 세금 기록)이 모두 존재할 때만 원천 대조 증거를 생성한다.
  * - 브로커 체결 증빙(체결 완료 상태 + 브로커 주문번호/체결번호 + 실체결가·실체결수량·실체결일시) 없이
  *   `paper_orders`의 `tax` 값만으로는 절대 증거를 생성하지 않는다.
+ * - ① 봉 시가(`rawOpen`) 호가단위·전일종가 ±30% 가격제한·독립 조정계수 정합성,
+ *   ② 브로커 실체결가(`fillPrice`) 호가단위·전일종가 ±30% 가격제한·당일 원가격 고저(`[rawLow, rawHigh]`) 범위,
+ *   ③ 실체결가 기준 매도세(`calcSellTax(fillPrice * qty, isEtf)`, 매수·ETF는 `0`원) 엄격 일치를 모두 통과해야 하며
+ *   어느 하나라도 위반하면 즉시 거부(`null` / `MISSING_RAW_EXECUTION_BASIS` Fail-Closed)한다.
  * - 가격 비율(`adjustedPrice / rawPrice`)이나 검증기 자체 세금식으로 값을 합성하는 순환 생성을 일절 금지하며,
  *   독립 원가격·조정계수·브로커 실체결 원천이 하나라도 없으면 `null`(Fail-Closed `MISSING_RAW_EXECUTION_BASIS`)을 반환한다.
  */
@@ -1333,9 +1355,15 @@ export function deriveServerRawExecutionEvidence(
 
     // 실제 브로커 체결 확인 필드가 모두 존재하는 독립 체결 레코드 멀티셋 조회(합성 계산 및 tax 단독 수용 금지)
     const verifiedExecQueueByTradeKey = new Map<string, VerifiedBrokerExecutionRecord[]>();
+    const corruptedExecTradeKeys = new Set<string>();
     const appendVerifiedExecutionRecord = (candidateObj: Record<string, unknown>) => {
-      const verified = extractVerifiedBrokerExecutionRecord(candidateObj);
-      if (!verified) return;
+      const outcome = inspectBrokerExecutionRecord(candidateObj);
+      if (outcome.status === 'not_broker_exec') return;
+      if (outcome.status === 'corrupted_broker_exec') {
+        corruptedExecTradeKeys.add(outcome.tradeKey);
+        return;
+      }
+      const verified = outcome.record;
       const key = JSON.stringify([
         verified.date,
         verified.code,
@@ -1416,21 +1444,29 @@ export function deriveServerRawExecutionEvidence(
     const samples: RawExecutionCheckSample[] = [];
 
     for (const tr of evalTrades) {
-      if (samples.length >= targetSampleCap) break;
       const assetInfo = assetMap.get(tr.code);
       const rawInfo = rawLookup.get(tr.code);
-      if (!assetInfo || !rawInfo) continue;
+      if (!assetInfo || !rawInfo) return null;
 
       const adjBar = assetInfo.adjByDate.get(tr.date);
       const rawIdx = rawInfo.idxByDate.get(tr.date);
-      if (!adjBar || rawIdx === undefined || rawIdx <= 0) continue;
+      if (!adjBar || rawIdx === undefined || rawIdx <= 0) return null;
 
       const rawEntry = rawInfo.entries[rawIdx]!;
       const prevRawEntry = rawInfo.entries[rawIdx - 1]!;
-      const rawPrice = rawEntry.bar.open;
-      const adjustedPrice = adjBar.open;
+      const barRawOpen = rawEntry.bar.open;
+      const barAdjustedOpen = adjBar.open;
       const prevRawClose = prevRawEntry.bar.close;
-      if (rawPrice <= 0 || adjustedPrice <= 0 || prevRawClose <= 0) continue;
+      if (
+        !Number.isFinite(barRawOpen) ||
+        barRawOpen <= 0 ||
+        !Number.isFinite(barAdjustedOpen) ||
+        barAdjustedOpen <= 0 ||
+        !Number.isFinite(prevRawClose) ||
+        prevRawClose <= 0
+      ) {
+        return null;
+      }
 
       // 독립 원천의 조정계수만 허용(비율 나눗셈 합성 금지)
       const independentAdjustmentFactor =
@@ -1441,49 +1477,119 @@ export function deriveServerRawExecutionEvidence(
         !Number.isFinite(independentAdjustmentFactor) ||
         independentAdjustmentFactor <= 0
       ) {
-        continue;
+        return null;
       }
 
-      // 검증된 브로커 실체결 레코드 매칭 및 체결가 범위·호가·가격제한 정합성 대조
+      // ① 봉 시가(barRawOpen) 검증: KRX 호가단위 · 전일종가 ±30% 가격제한 · 실제 봉 수정시가(barAdjustedOpen) 정합성
+      const barOpenTickAligned =
+        Math.abs(barRawOpen - roundToKrxTick(barRawOpen, assetInfo.isEtf, 'nearest')) <= 1e-9;
+      const barOpenWithinPriceLimit =
+        isWithinKrxPriceLimitBand(prevRawClose, barRawOpen) &&
+        !isPriceLimitBlocked(prevRawClose, barRawOpen, tr.side);
+      const expectedBarAdjustedOpen = barRawOpen * independentAdjustmentFactor;
+      const barAdjRelErr =
+        Math.abs(expectedBarAdjustedOpen - barAdjustedOpen) / Math.max(1, barAdjustedOpen);
+      if (
+        !barOpenTickAligned ||
+        !barOpenWithinPriceLimit ||
+        !Number.isFinite(barAdjRelErr) ||
+        barAdjRelErr > 1e-3
+      ) {
+        return null;
+      }
+
+      // ②·③ 브로커 실체결가(fillPrice) 물리 정합성 및 실체결가 기준 매도세(reportedSellTax) 엄격 대조
       const tradeKey = JSON.stringify([tr.date, tr.code, tr.side, tr.qty]);
       const execQueue = verifiedExecQueueByTradeKey.get(tradeKey);
       if (!execQueue || execQueue.length === 0) {
+        if (corruptedExecTradeKeys.has(tradeKey)) {
+          return null;
+        }
         continue;
       }
+      const hasDailyRawRange =
+        Number.isFinite(rawEntry.bar.low) &&
+        rawEntry.bar.low > 0 &&
+        Number.isFinite(rawEntry.bar.high) &&
+        rawEntry.bar.high >= rawEntry.bar.low;
+
       const matchIdx = execQueue.findIndex((exec) => {
-        const tickAligned =
-          Math.abs(
-            exec.filledPrice - roundToKrxTick(exec.filledPrice, assetInfo.isEtf, 'nearest'),
-          ) <= 1e-9;
-        const withinDailyRange =
-          exec.filledPrice >= rawEntry.bar.low - 1e-9 &&
-          exec.filledPrice <= rawEntry.bar.high + 1e-9;
-        const withinPriceLimit = isWithinKrxPriceLimitBand(prevRawClose, exec.filledPrice);
-        return tickAligned && withinDailyRange && withinPriceLimit;
+        const fillPrice = exec.filledPrice;
+        if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
+          return false;
+        }
+        const fillTickAligned =
+          Math.abs(fillPrice - roundToKrxTick(fillPrice, assetInfo.isEtf, 'nearest')) <= 1e-9;
+        const fillWithinDailyRange = hasDailyRawRange
+          ? fillPrice >= rawEntry.bar.low - 1e-9 && fillPrice <= rawEntry.bar.high + 1e-9
+          : true;
+        const fillWithinPriceLimit =
+          isWithinKrxPriceLimitBand(prevRawClose, fillPrice) &&
+          !isPriceLimitBlocked(prevRawClose, fillPrice, tr.side);
+        if (!fillTickAligned || !fillWithinDailyRange || !fillWithinPriceLimit) {
+          return false;
+        }
+
+        if (!Number.isSafeInteger(exec.reportedSellTax) || exec.reportedSellTax < 0) {
+          return false;
+        }
+        if (tr.side === 'buy' || assetInfo.isEtf) {
+          return exec.reportedSellTax === 0;
+        }
+        // friction.ts(verifyRawExecutionEvidence:441)의 원 미만 절사 매도세 정합 계약과 100% 결속
+        const expectedFillTax = calcSellTax(fillPrice * tr.qty, false);
+        return exec.reportedSellTax === expectedFillTax;
       });
       if (matchIdx < 0) {
-        continue;
+        return null;
       }
       const [matchedExec] = execQueue.splice(matchIdx, 1);
+      const fillPrice = matchedExec!.filledPrice;
       const reportedSellTax = matchedExec!.reportedSellTax;
 
-      samples.push({
-        date: tr.date,
-        code: tr.code,
-        side: tr.side,
-        isEtf: assetInfo.isEtf,
-        rawPrice,
-        adjustedPrice,
-        adjustmentFactor: independentAdjustmentFactor,
-        prevRawClose,
-        qty: tr.qty,
-        reportedSellTax,
-      });
+      // ①단계에서 실제 봉 barAdjustedOpen ↔ barRawOpen * independentAdjustmentFactor 정합성을 선검증 완료했으므로,
+      // 관측 봉 시가 비율(barAdjustedOpen / barRawOpen)로 실체결가 대응 수정주가를 사상한다(독립 조정계수 비합성).
+      const adjustedFillPrice = (barAdjustedOpen * fillPrice) / barRawOpen;
+      const fillAdjRelErr =
+        Math.abs(fillPrice * independentAdjustmentFactor - adjustedFillPrice) /
+        Math.max(1, adjustedFillPrice);
+      if (
+        !Number.isFinite(adjustedFillPrice) ||
+        adjustedFillPrice <= 0 ||
+        !Number.isFinite(fillAdjRelErr) ||
+        fillAdjRelErr > 1e-3
+      ) {
+        return null;
+      }
+
+      if (samples.length < targetSampleCap) {
+        samples.push({
+          date: tr.date,
+          code: tr.code,
+          side: tr.side,
+          isEtf: assetInfo.isEtf,
+          rawPrice: fillPrice,
+          adjustedPrice: adjustedFillPrice,
+          adjustmentFactor: independentAdjustmentFactor,
+          prevRawClose,
+          qty: tr.qty,
+          reportedSellTax,
+        });
+      }
     }
 
-    return samples.length >= requiredSamples && samples.length > 0
-      ? { samples, sourceId: 'independent-raw-and-broker-ledger' }
-      : null;
+    if (samples.length < requiredSamples || samples.length === 0) {
+      return null;
+    }
+    const candidateEvidence: RawExecutionEvidence = {
+      samples,
+      sourceId: 'independent-raw-and-broker-ledger',
+    };
+    const verification = verifyRawExecutionEvidence(candidateEvidence, {
+      evalTradeCount: evalTrades.length,
+      evalTrades,
+    });
+    return verification.passed ? candidateEvidence : null;
   } finally {
     db.close();
   }
