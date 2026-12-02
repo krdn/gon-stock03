@@ -55,8 +55,11 @@ import {
 interface EvalPinsConfig {
   schemaVersion: string;
   cumulativeTrials: number;
-  syntheticHoldoutFullInputSha256: string;
-  observedHoldoutFullInputSha256: string | null;
+  expectedHoldoutDatasetKind:
+    | 'synthetic_regime_benchmark'
+    | 'observed_daily_adjusted'
+    | 'observed_daily_raw';
+  expectedHoldoutFullInputSha256: string | null;
 }
 
 interface ScorerScorePayload {
@@ -77,21 +80,24 @@ interface ScorerModule {
   computeFullEvaluationInputSha256: (universe: UniverseSeries) => string;
   loadEvalPins: (pinsPath?: string) => EvalPinsConfig;
   parseCliCumulativeTrials: (args: string[]) => number | null;
+  verifyHoldoutManifestCumulativeTrials: (
+    manifest: Record<string, unknown> | null | undefined,
+    expectedNCumulative: number,
+  ) => void;
   loadVerifiedHoldoutUniverse: (
     holdoutDir: string | undefined,
     options?: {
       evalPins?: EvalPinsConfig;
       pinsPath?: string;
       pinnedHoldoutSha256?: string | null;
+      cliCumulativeTrials?: unknown;
+      expectedNCumulative?: number;
     },
   ) => UniverseSeries;
   resolveCumulativeTrials: (options?: {
     nBudget?: number;
     pinCumulativeTrials?: unknown;
     cliCumulativeTrials?: unknown;
-    envValue?: unknown;
-    manifestCumulativeTrials?: unknown;
-    metaCumulativeTrials?: unknown;
   }) => { nBudget: number; nCumulative: number; source: string };
   scoreGenomeOnUniverse: (
     genome: StrategyGenomeV1,
@@ -100,9 +106,6 @@ interface ScorerModule {
     options?: {
       pinCumulativeTrials?: unknown;
       cliCumulativeTrials?: unknown;
-      nCumulative?: unknown;
-      envCumulativeTrials?: unknown;
-      manifestCumulativeTrials?: unknown;
       pinsPath?: string;
       fullInputSha256?: string;
     },
@@ -651,8 +654,8 @@ test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs·eval-pins.json 및 share
   assert.equal(exportFullSha, scorerFullSha, 'research-export와 scorer의 fullInputSha256이 일치해야 합니다.');
   assert.equal(loadedPins.schemaVersion, 'gon-stock03.rsi.eval-pins/1');
   assert.equal(loadedPins.cumulativeTrials, 72);
-  assert.equal(loadedPins.syntheticHoldoutFullInputSha256, exportFullSha);
-  assert.equal(loadedPins.observedHoldoutFullInputSha256, null);
+  assert.equal(loadedPins.expectedHoldoutDatasetKind, 'synthetic_regime_benchmark');
+  assert.equal(loadedPins.expectedHoldoutFullInputSha256, exportFullSha);
 
   const quantFiles = readdirSync(QUANT_DIR)
     .filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'))
@@ -1508,52 +1511,94 @@ function validateLedgerV2Standalone(records: Array<Record<string, any>>): {
   return { valid: true };
 }
 
-test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 수용하고 하향 불가·비정상 입력 거부·stderr 진단 로그를 보장한다', async () => {
-  const { FIXED_DSR_N_BUDGET, resolveCumulativeTrials } = await loadScorerModule();
-  // 10-1) 단위 검증: 기본값·상향 주입·하향 방지·다중 소스 최대값·비정상 입력 Fail-Closed 거부
-  assert.deepEqual(resolveCumulativeTrials({ envValue: undefined }), {
+test('10. [Astra M1 + R3 M1] scorer.mjs는 동결 eval-pins·공통 CLI만으로 양 split 동일 nCumulative를 고정하고 manifest 불일치를 HOLDOUT_TRIALS_MISMATCH로 차단한다', async () => {
+  const {
+    FIXED_DSR_N_BUDGET,
+    resolveCumulativeTrials,
+    verifyHoldoutManifestCumulativeTrials,
+  } = await loadScorerModule();
+  // 10-1) 단위 검증: 기본값·pin/CLI 상향·하향 방지·비정상 입력 거부·manifest 누적 시행 수 일치/불일치 검증
+  assert.deepEqual(resolveCumulativeTrials({}), {
     nBudget: FIXED_DSR_N_BUDGET,
     nCumulative: 72,
     source: 'budget_default',
   });
-  assert.deepEqual(resolveCumulativeTrials({ envValue: '   ' }), {
+  assert.deepEqual(resolveCumulativeTrials({ cliCumulativeTrials: '   ' }), {
     nBudget: FIXED_DSR_N_BUDGET,
     nCumulative: 72,
     source: 'budget_default',
   });
-  assert.deepEqual(resolveCumulativeTrials({ envValue: '240' }), {
+  assert.deepEqual(resolveCumulativeTrials({ pinCumulativeTrials: 240 }), {
     nBudget: 72,
     nCumulative: 240,
-    source: 'env:RSI_CUMULATIVE_TRIALS',
+    source: 'eval_pins',
   });
-  assert.deepEqual(resolveCumulativeTrials({ envValue: '18' }), {
+  assert.deepEqual(resolveCumulativeTrials({ pinCumulativeTrials: 18 }), {
     nBudget: 72,
     nCumulative: 72,
-    source: 'env:RSI_CUMULATIVE_TRIALS(clamped_to_budget)',
+    source: 'eval_pins(clamped_to_budget)',
   });
   assert.deepEqual(
-    resolveCumulativeTrials({ envValue: '120', manifestCumulativeTrials: 300, metaCumulativeTrials: 180 }),
+    resolveCumulativeTrials({ pinCumulativeTrials: 120, cliCumulativeTrials: '300' }),
     {
       nBudget: 72,
       nCumulative: 300,
-      source: 'manifest',
+      source: 'cli:--cumulative-trials',
     },
   );
-  assert.deepEqual(resolveCumulativeTrials({ metaCumulativeTrials: 30 }), {
+  assert.deepEqual(
+    resolveCumulativeTrials({ pinCumulativeTrials: 288, cliCumulativeTrials: 288 }),
+    {
+      nBudget: 72,
+      nCumulative: 288,
+      source: 'max(eval_pins,cli:--cumulative-trials)',
+    },
+  );
+  assert.deepEqual(resolveCumulativeTrials({ cliCumulativeTrials: 30 }), {
     nBudget: 72,
     nCumulative: 72,
-    source: 'run_meta(clamped_to_budget)',
+    source: 'cli:--cumulative-trials(clamped_to_budget)',
   });
 
   for (const invalidVal of ['0', '-5', '72.5', 'NaN', 'Infinity', 'abc', 0, -10, 12.3, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.throws(
-      () => resolveCumulativeTrials({ envValue: invalidVal }),
+      () => resolveCumulativeTrials({ cliCumulativeTrials: invalidVal }),
       /INVALID_CUMULATIVE_TRIALS/,
       `비정상 입력(${String(invalidVal)})은 거부되어야 합니다.`,
     );
   }
 
-  // 10-2) CLI subprocess 검증: 미설정 / 상향(288) / 하향 시도(12 -> 72 고정) / 비정상(0, -5, 72.5, NaN)
+  // manifest 누적 시행 수 검증기 단위 테스트: 미기재·일치 통과, 불일치 HOLDOUT_TRIALS_MISMATCH, 비정상 INVALID_CUMULATIVE_TRIALS
+  assert.doesNotThrow(() => verifyHoldoutManifestCumulativeTrials({}, 72));
+  assert.doesNotThrow(() => verifyHoldoutManifestCumulativeTrials({ cumulativeTrials: 72 }, 72));
+  assert.doesNotThrow(() =>
+    verifyHoldoutManifestCumulativeTrials({ cumulativeTrials: 288, meta: { cumulativeTrials: 288 } }, 288),
+  );
+  assert.throws(
+    () => verifyHoldoutManifestCumulativeTrials({ cumulativeTrials: 360 }, 72),
+    /HOLDOUT_TRIALS_MISMATCH/,
+  );
+  assert.throws(
+    () => verifyHoldoutManifestCumulativeTrials({ nCumulative: 144 }, 72),
+    /HOLDOUT_TRIALS_MISMATCH/,
+  );
+  assert.throws(
+    () => verifyHoldoutManifestCumulativeTrials({ meta: { cumulativeTrials: 360 } }, 72),
+    /HOLDOUT_TRIALS_MISMATCH/,
+  );
+  assert.throws(
+    () => verifyHoldoutManifestCumulativeTrials({ cumulativeTrials: 72, nCumulative: 360 }, 72),
+    /HOLDOUT_TRIALS_MISMATCH/,
+  );
+  for (const badManifestTrials of [0, -5, 72.5, '72', null, true]) {
+    assert.throws(
+      () => verifyHoldoutManifestCumulativeTrials({ cumulativeTrials: badManifestTrials }, 72),
+      /INVALID_CUMULATIVE_TRIALS/,
+      `비정상 manifest.cumulativeTrials(${String(badManifestTrials)})는 거부되어야 합니다.`,
+    );
+  }
+
+  // 10-2) CLI subprocess 검증: 기본 / env 우회 차단 / 공통 CLI 상향(288) / 하향 클램프(12->72) / Holdout manifest 불일치·일치·비정상
   const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-dsr-cum-'));
   try {
     const subjStdout = execFileSync(
@@ -1563,10 +1608,10 @@ test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 
     );
     const captureFile = writeCaptureEnvelope(workTmpDir, 'capture.json', subjStdout);
 
-    const runCliScorer = (envExtra: Record<string, string>) =>
+    const runCliTrainScorer = (extraArgs: string[] = [], envExtra: Record<string, string> = {}) =>
       spawnSync(
         process.execPath,
-        ['--no-warnings', path.join(EVAL_DIR, 'scorer.mjs'), captureFile],
+        ['--no-warnings', path.join(EVAL_DIR, 'scorer.mjs'), captureFile, ...extraArgs],
         {
           cwd: tmpdir(),
           env: {
@@ -1580,8 +1625,8 @@ test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 
         },
       );
 
-    const baseRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: '' });
-    assert.equal(baseRes.status, 0, `빈 문자열 기본 실행 실패: ${baseRes.stderr}`);
+    const baseRes = runCliTrainScorer();
+    assert.equal(baseRes.status, 0, `기본 train 실행 실패: ${baseRes.stderr}`);
     assert.ok(baseRes.stderr.includes('nBudget=72'));
     assert.ok(baseRes.stderr.includes('nCumulative=72'));
     assert.ok(baseRes.stderr.includes('nCumulativeSource=eval_pins'));
@@ -1590,21 +1635,28 @@ test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 
     assert.equal(baseJson.meta.nCumulative, 72);
     assert.equal(baseJson.meta.nCumulativeSource, 'eval_pins');
 
-    const highRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: '288' });
-    assert.equal(highRes.status, 0, `상향 누적 실행 실패: ${highRes.stderr}`);
+    // 외부 환경변수 RSI_CUMULATIVE_TRIALS는 양 split 고정 계약을 덮어쓸 수 없음
+    const envIgnoredRes = runCliTrainScorer([], { RSI_CUMULATIVE_TRIALS: '288' });
+    assert.equal(envIgnoredRes.status, 0, `환경변수 무시 실행 실패: ${envIgnoredRes.stderr}`);
+    const envIgnoredJson = JSON.parse(envIgnoredRes.stdout.trim());
+    assert.equal(envIgnoredJson.meta.nCumulative, 72);
+    assert.equal(envIgnoredJson.meta.nCumulativeSource, 'eval_pins');
+
+    const highRes = runCliTrainScorer(['--cumulative-trials=288']);
+    assert.equal(highRes.status, 0, `CLI 상향 누적 실행 실패: ${highRes.stderr}`);
     assert.ok(highRes.stderr.includes('nBudget=72'));
     assert.ok(highRes.stderr.includes('nCumulative=288'));
-    assert.ok(highRes.stderr.includes('nCumulativeSource=env:RSI_CUMULATIVE_TRIALS'));
+    assert.ok(highRes.stderr.includes('nCumulativeSource=cli:--cumulative-trials'));
     const highJson = JSON.parse(highRes.stdout.trim());
     assert.equal(highJson.meta.nBudget, 72);
     assert.equal(highJson.meta.nCumulative, 288);
-    assert.equal(highJson.meta.nCumulativeSource, 'env:RSI_CUMULATIVE_TRIALS');
+    assert.equal(highJson.meta.nCumulativeSource, 'cli:--cumulative-trials');
     assert.ok(
       highJson.metricVector.dsrQuality <= baseJson.metricVector.dsrQuality,
       '누적 시행 수 증가 시 dsrQuality는 단조 비증가해야 합니다.',
     );
 
-    const lowRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: '12' });
+    const lowRes = runCliTrainScorer(['--cumulative-trials=12']);
     assert.equal(lowRes.status, 0, `하향 시도 클램프 실행 실패: ${lowRes.stderr}`);
     const lowJson = JSON.parse(lowRes.stdout.trim());
     assert.equal(lowJson.meta.nBudget, 72);
@@ -1621,42 +1673,91 @@ test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 
       assert.equal(parsed.totalScore, highJson.totalScore);
     }
 
-    // manifest.cumulativeTrials 주입 시 holdout CLI 채점에서도 max(72, 360)=360 반영 확인
+    // Holdout manifest.cumulativeTrials: 동결 런 nCumulative(72)와 불일치(360) 시 상향 적용 금지 -> 즉시 HOLDOUT_TRIALS_MISMATCH 거부
     const holdoutCumDir = path.join(workTmpDir, 'holdout-cum-manifest');
     exportSyntheticHoldout({ outDir: holdoutCumDir });
     const holdoutManifestPath = path.join(holdoutCumDir, 'manifest.json');
-    chmodSync(holdoutManifestPath, 0o600);
-    const holdoutManifestObj = JSON.parse(readFileSync(holdoutManifestPath, 'utf8'));
-    holdoutManifestObj.cumulativeTrials = 360;
-    writeFileSync(holdoutManifestPath, `${JSON.stringify(holdoutManifestObj, null, 2)}\n`, 'utf8');
-    chmodSync(holdoutManifestPath, 0o400);
-
-    const holdoutCumRes = spawnSync(
-      process.execPath,
-      ['--no-warnings', path.join(EVAL_DIR, 'scorer.mjs'), captureFile, holdoutCumDir],
-      {
-        cwd: tmpdir(),
-        env: {
-          PATH: process.env.PATH ?? '',
-          RSI_SPLIT: 'holdout',
-          RSI_EVAL_STAGE: 'scorer',
+    const writeHoldoutManifestTrials = (value: unknown) => {
+      chmodSync(holdoutManifestPath, 0o600);
+      const obj = JSON.parse(readFileSync(holdoutManifestPath, 'utf8'));
+      obj.cumulativeTrials = value;
+      writeFileSync(holdoutManifestPath, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+      chmodSync(holdoutManifestPath, 0o400);
+    };
+    const runHoldoutWithArgs = (extraArgs: string[] = []) =>
+      spawnSync(
+        process.execPath,
+        ['--no-warnings', path.join(EVAL_DIR, 'scorer.mjs'), captureFile, holdoutCumDir, ...extraArgs],
+        {
+          cwd: tmpdir(),
+          env: {
+            PATH: process.env.PATH ?? '',
+            RSI_SPLIT: 'holdout',
+            RSI_EVAL_STAGE: 'scorer',
+          },
+          encoding: 'utf8',
+          timeout: 60_000,
         },
-        encoding: 'utf8',
-        timeout: 60_000,
-      },
+      );
+
+    writeHoldoutManifestTrials(360);
+    const holdoutMismatchRes = runHoldoutWithArgs();
+    assert.notEqual(
+      holdoutMismatchRes.status,
+      0,
+      'Holdout manifest.cumulativeTrials(360) != 동결 nCumulative(72)는 즉시 거부되어야 합니다.',
     );
-    assert.equal(holdoutCumRes.status, 0, `holdout manifest 누적 시행 실행 실패: ${holdoutCumRes.stderr}`);
-    assert.ok(holdoutCumRes.stderr.includes('nBudget=72'));
-    assert.ok(holdoutCumRes.stderr.includes('nCumulative=360'));
-    assert.ok(holdoutCumRes.stderr.includes('nCumulativeSource=manifest'));
-    const holdoutCumJson = JSON.parse(holdoutCumRes.stdout.trim());
-    assert.equal(holdoutCumJson.meta.nBudget, 72);
-    assert.equal(holdoutCumJson.meta.nCumulative, 360);
-    assert.equal(holdoutCumJson.meta.nCumulativeSource, 'manifest');
+    assert.ok(
+      holdoutMismatchRes.stderr.includes('HOLDOUT_TRIALS_MISMATCH'),
+      `HOLDOUT_TRIALS_MISMATCH 누락: ${holdoutMismatchRes.stderr}`,
+    );
+
+    // 공통 CLI --cumulative-trials=360으로 동결 런 설정과 정확히 일치시키면 정상 통과
+    const holdoutMatchedCliRes = runHoldoutWithArgs(['--cumulative-trials=360']);
+    assert.equal(
+      holdoutMatchedCliRes.status,
+      0,
+      `동결 런 nCumulative(360) 일치 Holdout 실행 실패: ${holdoutMatchedCliRes.stderr}`,
+    );
+    assert.ok(holdoutMatchedCliRes.stderr.includes('nBudget=72'));
+    assert.ok(holdoutMatchedCliRes.stderr.includes('nCumulative=360'));
+    assert.ok(holdoutMatchedCliRes.stderr.includes('nCumulativeSource=cli:--cumulative-trials'));
+    const holdoutMatchedCliJson = JSON.parse(holdoutMatchedCliRes.stdout.trim());
+    assert.equal(holdoutMatchedCliJson.meta.nBudget, 72);
+    assert.equal(holdoutMatchedCliJson.meta.nCumulative, 360);
+    assert.equal(holdoutMatchedCliJson.meta.nCumulativeSource, 'cli:--cumulative-trials');
+
+    // Holdout manifest.cumulativeTrials가 기본 동결 eval-pins(72)와 정확히 일치하면 정상 통과
+    writeHoldoutManifestTrials(72);
+    const holdoutMatchedPinRes = runHoldoutWithArgs();
+    assert.equal(
+      holdoutMatchedPinRes.status,
+      0,
+      `기본 eval-pins(72) 일치 Holdout 실행 실패: ${holdoutMatchedPinRes.stderr}`,
+    );
+    const holdoutMatchedPinJson = JSON.parse(holdoutMatchedPinRes.stdout.trim());
+    assert.equal(holdoutMatchedPinJson.meta.nBudget, 72);
+    assert.equal(holdoutMatchedPinJson.meta.nCumulative, 72);
+    assert.equal(holdoutMatchedPinJson.meta.nCumulativeSource, 'eval_pins');
+
+    // Holdout manifest.cumulativeTrials 비정상 값(0, -5, 72.5, '72', null) -> 즉시 INVALID_CUMULATIVE_TRIALS 거부
+    for (const badManifestVal of [0, -5, 72.5, '72', null]) {
+      writeHoldoutManifestTrials(badManifestVal);
+      const badManifestRes = runHoldoutWithArgs();
+      assert.notEqual(
+        badManifestRes.status,
+        0,
+        `비정상 manifest.cumulativeTrials=${String(badManifestVal)}는 거부되어야 합니다.`,
+      );
+      assert.ok(
+        badManifestRes.stderr.includes('INVALID_CUMULATIVE_TRIALS'),
+        `오류 코드 누락(${String(badManifestVal)}): ${badManifestRes.stderr}`,
+      );
+    }
 
     for (const bad of ['0', '-5', '72.5', 'NaN', 'Infinity', 'not-a-number']) {
-      const badRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: bad });
-      assert.notEqual(badRes.status, 0, `비정상 RSI_CUMULATIVE_TRIALS='${bad}'는 거부되어야 합니다.`);
+      const badRes = runCliTrainScorer([`--cumulative-trials=${bad}`]);
+      assert.notEqual(badRes.status, 0, `비정상 --cumulative-trials='${bad}'는 거부되어야 합니다.`);
       assert.ok(badRes.stderr.includes('INVALID_CUMULATIVE_TRIALS'), `오류 코드 누락(${bad}): ${badRes.stderr}`);
     }
   } finally {
@@ -1749,7 +1850,7 @@ test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha·fullInputSha256 �
       /HOLDOUT_PIN_MISMATCH/,
     );
 
-    // 관측 데이터(observed_daily_adjusted) Holdout 번들에서의 eval-pins.json observedHoldoutFullInputSha256 필수 검증
+    // 관측 데이터(observed_daily_adjusted) Holdout 번들에서의 단일 쌍(expectedHoldoutDatasetKind + expectedHoldoutFullInputSha256) 검증
     const obsHoldoutDir = path.join(workTmpDir, 'observed-holdout');
     mkdirSync(obsHoldoutDir, { recursive: true });
     const baseSynth = createHoldoutBenchmarkUniverse();
@@ -1794,17 +1895,49 @@ test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha·fullInputSha256 �
 
     assert.throws(
       () => loadVerifiedHoldoutUniverse(obsHoldoutDir),
+      /HOLDOUT_KIND_MISMATCH/,
+      '기본 합성 런 eval-pins.json에 관측 Holdout 번들을 제출하면 즉시 HOLDOUT_KIND_MISMATCH로 거부되어야 합니다.',
+    );
+    assert.throws(
+      () =>
+        loadVerifiedHoldoutUniverse(obsHoldoutDir, {
+          evalPins: {
+            ...defaultPins,
+            expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+            expectedHoldoutFullInputSha256: null,
+          },
+        }),
       /HOLDOUT_PIN_REQUIRED/,
-      '기본 eval-pins.json(observedHoldoutFullInputSha256: null)에서는 관측 Holdout이 즉시 HOLDOUT_PIN_REQUIRED로 거부되어야 합니다.',
+      '관측 런에서 expectedHoldoutFullInputSha256이 null이면 즉시 HOLDOUT_PIN_REQUIRED로 거부되어야 합니다.',
     );
     const loadedObs = loadVerifiedHoldoutUniverse(obsHoldoutDir, {
-      evalPins: { ...defaultPins, observedHoldoutFullInputSha256: obsFullInputSha256 },
+      evalPins: {
+        ...defaultPins,
+        expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+        expectedHoldoutFullInputSha256: obsFullInputSha256,
+      },
     });
     assert.equal(loadedObs.datasetKind, 'observed_daily_adjusted');
     assert.throws(
       () =>
+        loadVerifiedHoldoutUniverse(defaultDir, {
+          evalPins: {
+            ...defaultPins,
+            expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+            expectedHoldoutFullInputSha256: obsFullInputSha256,
+          },
+        }),
+      /HOLDOUT_KIND_MISMATCH/,
+      '관측 런 eval-pins.json에 공개 합성 번들을 제출하면 즉시 HOLDOUT_KIND_MISMATCH로 거부되어야 합니다.',
+    );
+    assert.throws(
+      () =>
         loadVerifiedHoldoutUniverse(obsHoldoutDir, {
-          evalPins: { ...defaultPins, observedHoldoutFullInputSha256: 'b'.repeat(64) },
+          evalPins: {
+            ...defaultPins,
+            expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+            expectedHoldoutFullInputSha256: 'b'.repeat(64),
+          },
         }),
       /HOLDOUT_PIN_MISMATCH/,
     );
@@ -1856,9 +1989,7 @@ test('12. [Carbon M2] bindGenomeToUniverse는 safeAsset을 우선 예약하고 �
   assert.equal(boundSingle2.universe.safeAsset, '900104');
   assert.equal(boundSingle2.universe.codes.includes('900104'), false);
   assert.equal(boundSingle2.universe.codes.length, 9);
-  const scoredSingle = scoreGenomeOnUniverse(singleWithPresentSafe, holdoutU, 'holdout', {
-    envCumulativeTrials: undefined,
-  });
+  const scoredSingle = scoreGenomeOnUniverse(singleWithPresentSafe, holdoutU, 'holdout');
   assert.equal(typeof scoredSingle.totalScore, 'number');
 
   // 12-3) 포트폴리오 게놈: signal.safeAsset='900010'(미노출), universe.safeAsset=null(명시적 null), assets는 Holdout에 전부 존재
@@ -1929,9 +2060,7 @@ test('12. [Carbon M2] bindGenomeToUniverse는 safeAsset을 우선 예약하고 �
   assert.equal(boundPort2.universe.codes.includes('900104'), false);
   assert.equal(boundPort2.universe.codes.includes('900103'), false);
 
-  const scoredPort = scoreGenomeOnUniverse(portSplitSafe, holdoutU, 'holdout', {
-    envCumulativeTrials: undefined,
-  });
+  const scoredPort = scoreGenomeOnUniverse(portSplitSafe, holdoutU, 'holdout');
   assert.equal(typeof scoredPort.totalScore, 'number');
 });
 
@@ -2254,8 +2383,8 @@ test('15. [Astra M5] 실제 decideKeepOrRevert 런타임 판정(KEEP/HOLDOUT_REG
     const rsi2Genome = JSON.parse(readFileSync(path.join(SEEDS_DIR, 'seed-rsi2.json'), 'utf8')) as StrategyGenomeV1;
 
     const scorePair = (g: StrategyGenomeV1) => ({
-      train: scoreGenomeOnUniverse(g, trainU, 'train', { envCumulativeTrials: undefined }),
-      holdout: scoreGenomeOnUniverse(g, holdoutU, 'holdout', { envCumulativeTrials: undefined }),
+      train: scoreGenomeOnUniverse(g, trainU, 'train'),
+      holdout: scoreGenomeOnUniverse(g, holdoutU, 'holdout'),
     });
 
     const baseScores = scorePair(baseGenome);
@@ -2786,6 +2915,37 @@ test('17. [Astra R2 M1] clearenv 모사 동결 eval-pins.json 양 split 동일 �
       'cumulativeTrials 증가(72->288) 시 dsrQuality는 단조 비증가해야 합니다.',
     );
 
+    // 17-2b) clearenv에서 동결 eval-pins(288)와 Holdout manifest.cumulativeTrials 불일치(72)->HOLDOUT_TRIALS_MISMATCH, 일치(288)->통과
+    const snapManifestPath = path.join(sealedHoldoutDir, 'manifest.json');
+    const origSnapManifest = JSON.parse(readFileSync(snapManifestPath, 'utf8'));
+    const setSnapManifestTrials = (val: number | undefined) => {
+      chmodSync(snapManifestPath, 0o600);
+      const next = { ...origSnapManifest };
+      if (val === undefined) {
+        delete next.cumulativeTrials;
+      } else {
+        next.cumulativeTrials = val;
+      }
+      writeFileSync(snapManifestPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+      chmodSync(snapManifestPath, 0o400);
+    };
+    try {
+      setSnapManifestTrials(72);
+      const holdoutMismatch288 = runClearenvScorer(evalSnapDir, 'holdout');
+      assert.notEqual(holdoutMismatch288.status, 0);
+      assert.ok(
+        holdoutMismatch288.stderr.includes('HOLDOUT_TRIALS_MISMATCH'),
+        `clearenv manifest 불일치(72 vs 288) HOLDOUT_TRIALS_MISMATCH 누락: ${holdoutMismatch288.stderr}`,
+      );
+
+      setSnapManifestTrials(288);
+      const holdoutMatch288 = runClearenvScorer(evalSnapDir, 'holdout');
+      assert.equal(holdoutMatch288.status, 0, `clearenv manifest 일치(288) 실패: ${holdoutMatch288.stderr}`);
+      assert.equal(JSON.parse(holdoutMatch288.stdout.trim()).meta.nCumulative, 288);
+    } finally {
+      setSnapManifestTrials(undefined);
+    }
+
     // 17-3) CLI --cumulative-trials <N> 및 --cumulative-trials=<N> 지원(양 split 동일 적용 + 하향 불가)
     const trainCliSpace = runClearenvScorer(evalSnapDir, 'train', ['--cumulative-trials', '360']);
     const holdoutCliEq = runClearenvScorer(evalSnapDir, 'holdout', ['--cumulative-trials=432']);
@@ -2857,6 +3017,30 @@ test('17. [Astra R2 M1] clearenv 모사 동결 eval-pins.json 양 split 동일 �
         content: JSON.stringify({ ...origPins, cumulativeTrials: null }),
         expectedCode: /INVALID_CUMULATIVE_TRIALS/,
       },
+      {
+        name: 'missing-expected-kind',
+        content: JSON.stringify({
+          schemaVersion: origPins.schemaVersion,
+          cumulativeTrials: origPins.cumulativeTrials,
+          expectedHoldoutFullInputSha256: origPins.expectedHoldoutFullInputSha256,
+        }),
+        expectedCode: /EVAL_PINS_INVALID/,
+      },
+      {
+        name: 'invalid-expected-kind',
+        content: JSON.stringify({ ...origPins, expectedHoldoutDatasetKind: 'invalid_kind' }),
+        expectedCode: /EVAL_PINS_INVALID/,
+      },
+      {
+        name: 'legacy-dual-pin-keys',
+        content: JSON.stringify({
+          schemaVersion: origPins.schemaVersion,
+          cumulativeTrials: origPins.cumulativeTrials,
+          syntheticHoldoutFullInputSha256: origPins.expectedHoldoutFullInputSha256,
+          observedHoldoutFullInputSha256: null,
+        }),
+        expectedCode: /EVAL_PINS_INVALID/,
+      },
     ];
 
     for (const tc of badPinCases) {
@@ -2877,7 +3061,7 @@ test('17. [Astra R2 M1] clearenv 모사 동결 eval-pins.json 양 split 동일 �
   }
 });
 
-test('18. [Astra R2 M2] 관측 Holdout(observed_daily_adjusted / raw)은 eval-pins.json observedHoldoutFullInputSha256 핀이 필수이며 null 시 HOLDOUT_PIN_REQUIRED로 거부한다', () => {
+test('18. [Astra R2 M2 + R3 M2] 단일 쌍(expectedHoldoutDatasetKind + expectedHoldoutFullInputSha256) 고정·HOLDOUT_KIND_MISMATCH·HOLDOUT_PIN_REQUIRED·HOLDOUT_PIN_MISMATCH 검증', () => {
   const { contract } = parseAndValidateProgramMdStandalone(readFileSync(PROGRAM_MD_PATH, 'utf8'));
   const evalSnapDir = createIsolatedFrozenEvalSnapshot(contract.frozen.repoPaths);
   const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-obs-pin-'));
@@ -2894,6 +3078,10 @@ test('18. [Astra R2 M2] 관측 Holdout(observed_daily_adjusted / raw)은 eval-pi
       },
     );
     const captureFile = writeCaptureEnvelope(workTmpDir, 'capture.json', subjStdout);
+
+    // 공개 합성 Holdout 번들 준비
+    const synthDir = path.join(workTmpDir, 'synth-holdout');
+    exportSyntheticHoldout({ outDir: synthDir });
 
     const writeObservedHoldoutBundle = (
       dirName: string,
@@ -2946,55 +3134,176 @@ test('18. [Astra R2 M2] 관측 Holdout(observed_daily_adjusted / raw)은 eval-pi
     const obsAdj = writeObservedHoldoutBundle('obs-adj-holdout', 'observed_daily_adjusted');
     const obsRaw = writeObservedHoldoutBundle('obs-raw-holdout', 'observed_daily_raw');
 
+    const runScorerSplit = (
+      split: 'train' | 'holdout',
+      holdoutDir?: string,
+      extraEnv: Record<string, string> = {},
+    ) => {
+      const args = ['--no-warnings', path.join(evalSnapDir, 'rsi/eval/scorer.mjs'), captureFile];
+      if (split === 'holdout' && holdoutDir) args.push(holdoutDir);
+      return spawnSync(process.execPath, args, {
+        cwd: tmpdir(),
+        env: { RSI_SPLIT: split, RSI_EVAL_STAGE: 'scorer', ...extraEnv },
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+    };
     const runHoldoutScorer = (holdoutDir: string, extraEnv: Record<string, string> = {}) =>
-      spawnSync(
-        process.execPath,
-        ['--no-warnings', path.join(evalSnapDir, 'rsi/eval/scorer.mjs'), captureFile, holdoutDir],
-        {
-          cwd: tmpdir(),
-          env: { RSI_SPLIT: 'holdout', RSI_EVAL_STAGE: 'scorer', ...extraEnv },
-          encoding: 'utf8',
-          timeout: 60_000,
-        },
-      );
+      runScorerSplit('holdout', holdoutDir, extraEnv);
 
-    // 18-1) 공개 기본값(observedHoldoutFullInputSha256: null) -> adjusted / raw 모두 HOLDOUT_PIN_REQUIRED 거부
+    const pinsPath = path.join(evalSnapDir, 'rsi/eval/eval-pins.json');
+    const origPins = JSON.parse(readFileSync(pinsPath, 'utf8'));
+
+    // 18-1) 공개 기본 합성 런(expectedHoldoutDatasetKind: synthetic_regime_benchmark)에 관측 번들(adjusted/raw) 제출 -> 즉시 HOLDOUT_KIND_MISMATCH 거부
     for (const [label, bundle] of [
       ['observed_daily_adjusted', obsAdj],
       ['observed_daily_raw', obsRaw],
     ] as const) {
-      const resNullPin = runHoldoutScorer(bundle.dir);
-      assert.notEqual(resNullPin.status, 0, `${label}: 핀 null 시 거부되어야 합니다.`);
+      const resKindMismatch = runHoldoutScorer(bundle.dir);
+      assert.notEqual(resKindMismatch.status, 0, `${label}: 합성 런에 관측 번들 제출 시 거부되어야 합니다.`);
       assert.ok(
-        resNullPin.stderr.includes('HOLDOUT_PIN_REQUIRED'),
-        `${label}: HOLDOUT_PIN_REQUIRED 누락: ${resNullPin.stderr}`,
+        resKindMismatch.stderr.includes('HOLDOUT_KIND_MISMATCH'),
+        `${label}: HOLDOUT_KIND_MISMATCH 누락: ${resKindMismatch.stderr}`,
       );
     }
 
-    // 환경변수 RSI_PINNED_HOLDOUT_SHA256으로 우회 시도해도 eval-pins.json null 핀이면 여전히 HOLDOUT_PIN_REQUIRED 거부
+    // 18-2) 관측 런(expectedHoldoutDatasetKind: observed_daily_adjusted, expectedHoldoutFullInputSha256: null)
+    //       train split 진단은 정상 통과하되, holdout split은 즉시 HOLDOUT_PIN_REQUIRED 거부(환경변수 우회 시도 포함)
+    writeFileSync(
+      pinsPath,
+      `${JSON.stringify(
+        {
+          ...origPins,
+          expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+          expectedHoldoutFullInputSha256: null,
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+    const trainWithNullHoldoutPin = runScorerSplit('train');
+    assert.equal(
+      trainWithNullHoldoutPin.status,
+      0,
+      `expectedHoldoutFullInputSha256=null에서도 train 진단은 통과해야 합니다: ${trainWithNullHoldoutPin.stderr}`,
+    );
+
+    const resNullPinObs = runHoldoutScorer(obsAdj.dir);
+    assert.notEqual(resNullPinObs.status, 0);
+    assert.ok(
+      resNullPinObs.stderr.includes('HOLDOUT_PIN_REQUIRED'),
+      `관측 런 null 핀 HOLDOUT_PIN_REQUIRED 누락: ${resNullPinObs.stderr}`,
+    );
+
     const envBypassAttempt = runHoldoutScorer(obsAdj.dir, {
       RSI_PINNED_HOLDOUT_SHA256: obsAdj.fullInputSha256,
     });
     assert.notEqual(envBypassAttempt.status, 0);
     assert.ok(envBypassAttempt.stderr.includes('HOLDOUT_PIN_REQUIRED'));
 
-    const pinsPath = path.join(evalSnapDir, 'rsi/eval/eval-pins.json');
-    const origPins = JSON.parse(readFileSync(pinsPath, 'utf8'));
-
-    // 18-2) 잘못된 형식의 observedHoldoutFullInputSha256 -> 즉시 거부(HOLDOUT_PIN_REQUIRED 포함)
+    // observed_daily_raw 관측 런에서도 null 핀 시 즉시 HOLDOUT_PIN_REQUIRED 거부
     writeFileSync(
       pinsPath,
-      `${JSON.stringify({ ...origPins, observedHoldoutFullInputSha256: 'not-64-hex' }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          ...origPins,
+          expectedHoldoutDatasetKind: 'observed_daily_raw',
+          expectedHoldoutFullInputSha256: null,
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+    const resNullPinRaw = runHoldoutScorer(obsRaw.dir);
+    assert.notEqual(resNullPinRaw.status, 0);
+    assert.ok(resNullPinRaw.stderr.includes('HOLDOUT_PIN_REQUIRED'));
+
+    // 18-3) 잘못된 형식의 expectedHoldoutFullInputSha256 -> 즉시 거부(HOLDOUT_PIN_REQUIRED 포함)
+    writeFileSync(
+      pinsPath,
+      `${JSON.stringify(
+        {
+          ...origPins,
+          expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+          expectedHoldoutFullInputSha256: 'not-64-hex',
+        },
+        null,
+        2,
+      )}\n`,
       'utf8',
     );
     const badFormatRes = runHoldoutScorer(obsAdj.dir);
     assert.notEqual(badFormatRes.status, 0);
     assert.ok(badFormatRes.stderr.includes('HOLDOUT_PIN_REQUIRED'));
 
-    // 18-3) 다른 64자리 SHA-256 핀 -> HOLDOUT_PIN_MISMATCH 거부
+    // 18-4) 관측 런(expectedHoldoutDatasetKind: observed_daily_adjusted + 유효 64-hex 핀) 설정 후 교차 종류·위조·일치 검증
     writeFileSync(
       pinsPath,
-      `${JSON.stringify({ ...origPins, observedHoldoutFullInputSha256: 'c'.repeat(64) }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          ...origPins,
+          expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+          expectedHoldoutFullInputSha256: obsAdj.fullInputSha256,
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    // 핵심 공격 차단: 관측 런에 공개 합성 번들 제출 -> 즉시 HOLDOUT_KIND_MISMATCH 거부
+    const obsRunWithSynthRes = runHoldoutScorer(synthDir);
+    assert.notEqual(obsRunWithSynthRes.status, 0, '관측 런에 공개 합성 번들 제출은 거부되어야 합니다.');
+    assert.ok(
+      obsRunWithSynthRes.stderr.includes('HOLDOUT_KIND_MISMATCH'),
+      `관측 런 합성 번들 HOLDOUT_KIND_MISMATCH 누락: ${obsRunWithSynthRes.stderr}`,
+    );
+
+    // 관측 adjusted 런에 observed_daily_raw 제출 -> 즉시 HOLDOUT_KIND_MISMATCH 거부
+    const obsAdjRunWithRawRes = runHoldoutScorer(obsRaw.dir);
+    assert.notEqual(obsAdjRunWithRawRes.status, 0);
+    assert.ok(
+      obsAdjRunWithRawRes.stderr.includes('HOLDOUT_KIND_MISMATCH'),
+      `observed_daily_raw 교차 제출 HOLDOUT_KIND_MISMATCH 누락: ${obsAdjRunWithRawRes.stderr}`,
+    );
+
+    // manifest.datasetKind만 observed_daily_adjusted로 위조하고 universe.datasetKind는 synthetic인 경우에도 HOLDOUT_KIND_MISMATCH 거부
+    const spoofedDir = path.join(workTmpDir, 'spoofed-manifest-kind');
+    exportSyntheticHoldout({ outDir: spoofedDir });
+    const spoofedManifestPath = path.join(spoofedDir, 'manifest.json');
+    chmodSync(spoofedManifestPath, 0o600);
+    const spoofedManifest = JSON.parse(readFileSync(spoofedManifestPath, 'utf8'));
+    spoofedManifest.datasetKind = 'observed_daily_adjusted';
+    writeFileSync(spoofedManifestPath, `${JSON.stringify(spoofedManifest, null, 2)}\n`, 'utf8');
+    const spoofedRes = runHoldoutScorer(spoofedDir);
+    assert.notEqual(spoofedRes.status, 0);
+    assert.ok(
+      spoofedRes.stderr.includes('HOLDOUT_KIND_MISMATCH'),
+      `위조 manifest.datasetKind HOLDOUT_KIND_MISMATCH 누락: ${spoofedRes.stderr}`,
+    );
+
+    // 정확한 관측 번들 + 정확한 단일 핀 설정 -> clearenv에서 정상 통과
+    const okRes = runHoldoutScorer(obsAdj.dir);
+    assert.equal(okRes.status, 0, `정확한 관측 핀 통과 실패: ${okRes.stderr}`);
+    const parsedOk = JSON.parse(okRes.stdout.trim());
+    assert.equal(parsedOk.hardGatesPassed, true);
+    assert.equal(parsedOk.meta.datasetKind, 'observed_daily_adjusted');
+    assert.equal(parsedOk.meta.fullInputSha256, obsAdj.fullInputSha256);
+
+    // 18-5) 다른 64자리 SHA-256 핀 -> HOLDOUT_PIN_MISMATCH 거부
+    writeFileSync(
+      pinsPath,
+      `${JSON.stringify(
+        {
+          ...origPins,
+          expectedHoldoutDatasetKind: 'observed_daily_adjusted',
+          expectedHoldoutFullInputSha256: 'c'.repeat(64),
+        },
+        null,
+        2,
+      )}\n`,
       'utf8',
     );
     const wrongPinRes = runHoldoutScorer(obsAdj.dir);
@@ -3003,19 +3312,6 @@ test('18. [Astra R2 M2] 관측 Holdout(observed_daily_adjusted / raw)은 eval-pi
       wrongPinRes.stderr.includes('HOLDOUT_PIN_MISMATCH'),
       `HOLDOUT_PIN_MISMATCH 누락: ${wrongPinRes.stderr}`,
     );
-
-    // 18-4) 정확한 64자리 소문자 fullInputSha256 핀 설정 -> clearenv에서 정상 통과
-    writeFileSync(
-      pinsPath,
-      `${JSON.stringify({ ...origPins, observedHoldoutFullInputSha256: obsAdj.fullInputSha256 }, null, 2)}\n`,
-      'utf8',
-    );
-    const okRes = runHoldoutScorer(obsAdj.dir);
-    assert.equal(okRes.status, 0, `정확한 관측 핀 통과 실패: ${okRes.stderr}`);
-    const parsedOk = JSON.parse(okRes.stdout.trim());
-    assert.equal(parsedOk.hardGatesPassed, true);
-    assert.equal(parsedOk.meta.datasetKind, 'observed_daily_adjusted');
-    assert.equal(parsedOk.meta.fullInputSha256, obsAdj.fullInputSha256);
   } finally {
     rmSync(evalSnapDir, { recursive: true, force: true });
     rmSync(workTmpDir, { recursive: true, force: true });
