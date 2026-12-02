@@ -9,7 +9,7 @@
 `krdn/gon-stock03`는 **공개(PUBLIC)** GitHub 저장소입니다. 다음 보안 경계는 어떤 경우에도 위반할 수 없습니다.
 
 1. **공개 원격 PR·CI 허용 범위**:
-   - 공개 가능한 합성 벤치마크 시드(`rsi/seeds/*.json`), 초기 합성 후보(`rsi/candidate.json`), 동결 평가·제안 하네스(`rsi/eval/*.mjs`), `rsi/program.md`, 계약 테스트(`tests/rsi-harness.test.ts`), 문서만 커밋합니다.
+   - 공개 가능한 합성 벤치마크 시드(`rsi/seeds/*.json`), 초기 합성 후보(`rsi/candidate.json`), 동결 평가·제안 하네스(`rsi/eval/*.mjs`, `rsi/eval/eval-pins.json`), `rsi/program.md`, 계약 테스트(`tests/rsi-harness.test.ts`), 문서만 커밋합니다.
 2. **커밋 절대 금지 목록**:
    - KIS 원천 시세 데이터(`workspace.sqlite`, `observed-benchmark.json` 등)
    - 외부 봉인 Holdout 원본(`holdout-benchmark.json`, `manifest.json`)
@@ -49,9 +49,13 @@ git worktree add \
 ```
 
 - 모든 개인 실전 RSI 등반과 챔피언 기록은 반드시 위 **원격 0개 독립 로컬 clone** 아래의 linked child worktree(`rsi/*`)에서만 수행합니다.
-- **공개 하네스 vs 개인 독립 로컬 Clone 데이터 분리 원칙**:
-  - **공개 하네스(이 저장소·CI)**: `RSI_SPLIT=train`은 동결 `shared/quant/benchmark-data.ts`의 결정론 합성 벤치마크(`krx-synth-train-v1`, 10종목 × 1,000거래일)에 고정되고, `RSI_SPLIT=holdout`은 아래 3.1의 `holdout-benchmark.json`을 `EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA` 튜플 핀으로 검증합니다. 합성 결과는 `PromotionGuard`에서 `SYNTHETIC_NOT_PROMOTABLE`로 영구 승격 불가입니다.
-  - **개인 독립 로컬 Clone(실전 관측 데이터)**: 3.2에서 추출한 `observed-benchmark.json` 전체 시계열을 그대로 Holdout에 넣지 말고, 반드시 **시간축 기준 `[Train / Holdout]`으로 사전 분리**한 뒤 미접촉 Holdout 구간만 별도 외부 봉인 디렉터리에 `holdout-benchmark.json` + `manifest.json`(`datasetSha` 필수)으로 배치하고, 실행 시 `RSI_PINNED_HOLDOUT_SHA256=<holdout datasetSha>`로 Holdout 튜플 핀을 고정해야 합니다. (다회 런 누적 시행 수는 `RSI_CUMULATIVE_TRIALS=<양의 정수>`로 주입하며 `max(72, injected)` 하향 불가 정책이 적용됩니다.)
+- **공개 하네스 vs 개인 독립 로컬 Clone 데이터·신뢰 핀(`rsi/eval/eval-pins.json`) 분리 원칙**:
+  - `gon-orca-bots` `rsi-runner.mjs`는 `scorer.mjs`를 `bwrap --clearenv`로 실행하므로 외부 환경변수 대신 동결 스냅샷(`{EVAL_DIR}/rsi/eval/eval-pins.json`, `frozen.repoPaths` 24건 포함)을 직접 읽습니다.
+  - **공개 하네스(이 저장소·CI)**: `RSI_SPLIT=train`은 동결 `shared/quant/benchmark-data.ts`의 결정론 합성 벤치마크(`krx-synth-train-v1`, 10종목 × 1,000거래일)에 고정되고, `RSI_SPLIT=holdout`은 아래 3.1의 `holdout-benchmark.json`을 `datasetSha` + `fullInputSha256` + `eval-pins.json`의 `syntheticHoldoutFullInputSha256` 3단계 검증으로 고정합니다. 공개 기본값은 `cumulativeTrials: 72`, `observedHoldoutFullInputSha256: null`이며, 합성 결과는 `PromotionGuard`에서 `SYNTHETIC_NOT_PROMOTABLE`로 영구 승격 불가입니다.
+  - **개인 독립 로컬 Clone(실전 관측 데이터 & 다회 재등반)**:
+    1. 3.2에서 추출한 `observed-benchmark.json` 전체 시계열을 그대로 Holdout에 넣지 말고, **시간축 기준 `[Train / Holdout]`으로 사전 분리**한 뒤 미접촉 Holdout 구간만 별도 외부 봉인 디렉터리에 `holdout-benchmark.json` + `manifest.json`(`datasetSha`·`fullInputSha256` 필수)으로 배치합니다.
+    2. 독립 로컬 clone의 신뢰 기준 커밋(`BASE_SHA`)에서 `rsi/eval/eval-pins.json`의 **`observedHoldoutFullInputSha256`**에 관측 Holdout의 64자리 소문자 `fullInputSha256` 핀을 기록·커밋해야만 관측 Holdout 채점이 통과합니다(`null`·누락·형식 오류 시 즉시 `HOLDOUT_PIN_REQUIRED` 거부, 변조 시 `HOLDOUT_PIN_MISMATCH` 거부).
+    3. 다회 재등반 누적 시행 수 역시 신뢰 커밋의 `rsi/eval/eval-pins.json` **`cumulativeTrials`**를 상향 갱신(또는 `program.md`의 `train`/`holdout` 양 `scorer.argv`에 `--cumulative-trials=<양의정수>` 명시)하면 `bwrap --clearenv` 환경에서도 `train`·`holdout` 양 split에 `max(72, pin.cumulativeTrials, cli)`가 동일하게 적용됩니다.
 
 ---
 
@@ -61,7 +65,7 @@ git worktree add \
 
 | 모드 | 출력 데이터 파일명 | `datasetKind` | 주요 용도 |
 | --- | --- | --- | --- |
-| `--mode synthetic-holdout` | `holdout-benchmark.json` | `synthetic_regime_benchmark` | 공개 하네스 `scorer.mjs`의 `{HOLDOUT_DIR}` 직접 입력 (`EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA` 핀 검증) |
+| `--mode synthetic-holdout` | `holdout-benchmark.json` | `synthetic_regime_benchmark` | 공개 하네스 `scorer.mjs`의 `{HOLDOUT_DIR}` 직접 입력 (`eval-pins.json` `syntheticHoldoutFullInputSha256` 핀 검증) |
 | `--mode observed-export` | `observed-benchmark.json` | `observed_daily_adjusted` / `observed_daily_raw` | 개인 독립 로컬 clone의 원천 관측 일봉 추출·표본 진단 (시간축 `[Train / Holdout]` 분할 전 원천 파일) |
 
 ### 3.1 공개 합성 Holdout 벤치마크 생성 (500거래일 + 미노출 4종목)
@@ -75,7 +79,7 @@ node --no-warnings scripts/research-export.ts \
 - 기존 봉인 파일을 의도적으로 재생성할 때만 `--force`를 추가합니다(기존 `0400` 권한을 해제하지 않고 임시 파일→POSIX `renameSync`로 원자적 교체).
 - 생성 결과:
   - `holdout-benchmark.json` (`0400`): `datasetKind: "synthetic_regime_benchmark"`, 500거래일, 미노출 4종목(`900101`~`900104`) 포함 10종목.
-  - `manifest.json` (`0400`): `schemaVersion: "research-sealed-manifest/1"`, 파일 SHA-256 및 `datasetSha`(OHLCV 전 봉 튜플 해시) 필수 포함.
+  - `manifest.json` (`0400`): `schemaVersion: "research-sealed-manifest/1"`, 파일 SHA-256, `datasetSha`(OHLCV 전 봉 해시), `fullInputSha256`(전체 평가 입력 정규화 해시: `datasetKind`·`benchmarkCode`·`dates`·자산/봉 순서 및 메타 포함) 필수 포함.
 
 ### 3.2 로컬 `workspace.sqlite` 관측 일봉 읽기 전용 내보내기 및 표본 진단
 
@@ -88,16 +92,16 @@ node --no-warnings scripts/research-export.ts \
 ```
 
 - `DatabaseSync(..., { readOnly: true })`로만 `daily_runs`와 `daily_bars`를 읽으므로 운영 원장에 쓰기 잠금이나 변경을 일으키지 않습니다.
-- `quality.state !== 'passed'`이거나 부분 수집/미완료(`coverageComplete !== true`, `nextDate !== null`, `status.complete === false`, `status.error` 존재 등) 상태인 `daily_runs`는 유일 후보라도 절대 포함하지 않고 `rejectedRuns[]`로 격리하며, 통과 run이 0건이면 `NO_ELIGIBLE_OBSERVED_RUNS` 오류로 실패합니다.
+- `quality.state !== 'passed'`이거나 부분 수집/미완료(`coverageComplete !== true`, `nextDate !== null` 또는 누락, `status` 누락/비객체, `status.complete !== true`, `status.error` 존재 등) 상태인 `daily_runs`는 유일 후보라도 절대 포함하지 않고 `rejectedRuns[]`로 격리하며, 통과 run이 0건이면 `NO_ELIGIBLE_OBSERVED_RUNS` 오류로 실패합니다.
 - 정족수 기준 시계열 대비 중첩 일수가 기준(기본 80%) 미만인 단기 신규상장/부분 수집 종목은 `skippedShortCodes[]`로 분리해 주력 장기 종목의 공통 교집합 절단을 방지합니다. 필요 시 `--codes` 옵션(쉼표 구분 6자리 코드)으로 대상 유니버스를 명시적으로 필터링할 수 있습니다.
-- 출력 파일명은 `holdout-benchmark.json`과 구분되는 **`observed-benchmark.json`**(`0400`)이며, 출력 JSON의 `sampleSufficiency`에서 `PromotionGuard` 기준(`756`거래일, `train >= 630`, `holdout >= 126`) 대비 현재 일수와 부족분을 즉시 확인할 수 있습니다. 개인 독립 로컬 clone에서 관측 Holdout 채점에 사용할 때는 시간축 분할 후 Holdout 구간을 별도 디렉터리의 `holdout-benchmark.json` + `manifest.json`으로 봉인하고 `RSI_PINNED_HOLDOUT_SHA256`으로 핀을 고정하세요.
+- 출력 파일명은 `holdout-benchmark.json`과 구분되는 **`observed-benchmark.json`**(`0400`)이며, `manifest.json`에 `datasetSha`와 `fullInputSha256`이 함께 기록됩니다. 출력 JSON의 `sampleSufficiency`에서 `PromotionGuard` 기준(`756`거래일, `train >= 630`, `holdout >= 126`) 대비 현재 일수와 부족분을 즉시 확인할 수 있습니다. 개인 독립 로컬 clone에서 관측 Holdout 채점에 사용할 때는 시간축 분할 후 Holdout 구간을 별도 디렉터리의 `holdout-benchmark.json` + `manifest.json`으로 봉인하고 신뢰 커밋의 `rsi/eval/eval-pins.json` `observedHoldoutFullInputSha256`에 64자리 소문자 SHA-256 핀을 커밋하세요.
 
 ---
 
 ## 4. `rsi-runner.mjs` 표준 실행 레시피 (`lock → dry-run → run → verify → digest`)
 
 전제:
-- `rsi/program.md` 및 `frozen.repoPaths` 23개 파일이 신뢰 기준 커밋(`BASE_SHA`)에 커밋되어 있어야 합니다.
+- `rsi/program.md` 및 `frozen.repoPaths` 24개 파일(`rsi/eval/eval-pins.json` 포함)이 신뢰 기준 커밋(`BASE_SHA`)에 커밋되어 있어야 합니다.
 - 현재 작업 경로는 `rsi/<주제>` 브랜치의 linked child worktree여야 합니다.
 - 외부 봉인 Holdout 디렉터리(`HOLDOUT_DIR`)가 Step 3.1로 준비되어 있어야 합니다.
 
@@ -147,8 +151,9 @@ node "$RUNNER" digest --run-dir "$RUN_DIR" --label "gon-stock03 전략 RSI 등�
 | --- | --- | :---: |
 | `rsi/program.md` | `rsi-program/1` 계약 및 변이 지시문 | 신뢰 커밋 잠금 |
 | `rsi/candidate.json` | 단일 가변 후보 게놈 (`seed-unconstrained-baseline` 출발) | **유일 가변 타깃** |
+| `rsi/eval/eval-pins.json` | `bwrap --clearenv` 불변 신뢰 설정(`cumulativeTrials`, `synthetic/observedHoldoutFullInputSha256`) | 동결 (`0444`) |
 | `rsi/eval/subject.mjs` | Stage 1 후보 정규화·검증(`{HOLDOUT_DIR}` 미참조) | 동결 (`0444`) |
-| `rsi/eval/scorer.mjs` | Stage 2 무워크트리 격리 채점기(WFO · B군 마찰 · 비용×2 · DSR `N=max(72, injected)` · Holdout 핀 검증) | 동결 (`0444`) |
+| `rsi/eval/scorer.mjs` | Stage 2 무워크트리 격리 채점기(WFO · B군 마찰 · 비용×2 · DSR `N=max(72, pin, cli)` · `fullInputSha256` 3단계 핀 검증) | 동결 (`0444`) |
 | `rsi/eval/propose.mjs` | `patch-json` 1회 1가설 제안기(가드레일·사이징·패밀리 3축) | 동결 (`0444`) |
 | `rsi/seeds/*.json` | 공개 합성 시드 게놈 카탈로그 7종 | 동결 (`0444`) |
 | `scripts/research-export.ts` | Git 외부 봉인 Holdout/관측 데이터 내보내기 CLI | 변경 금지 범위 |

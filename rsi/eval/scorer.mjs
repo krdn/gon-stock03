@@ -9,11 +9,14 @@
  * - `RSI_SPLIT === 'train'`일 때는 동결 `shared/quant/benchmark-data.ts`의 결정론 멀티레짐 생성기
  *   (`synthetic_regime_benchmark`, 10종목 × 1,000거래일)를 사용하고,
  *   `RSI_SPLIT === 'holdout'`일 때는 외부 봉인 `{HOLDOUT_DIR}`의 `manifest.json` SHA-256과
- *   `holdout-benchmark.json` 실데이터 해시(`computeUniverseDatasetSha`) 및 Holdout 튜플 핀
- *   (`EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA` / `RSI_PINNED_HOLDOUT_SHA256`)을 엄격 검증한 뒤 채점한다.
- * - Expanding Purged WFO + B군 시장 물리 고정 + 비용×2 스트레스 + 고정 예산/신뢰 누적 DSR
- *   (`N_budget = 72`, `N_cumulative = max(72, injected)`)을 수행해 `parseStrictEvaluationJson` 호환
- *   단일 JSON 객체 1개만 `stdout`으로 출력한다.
+ *   `holdout-benchmark.json` 실데이터 해시(`computeUniverseDatasetSha`),
+ *   전체 평가 입력 정규화 해시(`computeFullEvaluationInputSha256`) 및 동결 신뢰 설정
+ *   (`{EVAL_DIR}/rsi/eval/eval-pins.json`) 핀을 엄격 검증한 뒤 채점한다.
+ * - `bwrap --clearenv` 환경에서도 외부 env에 의존하지 않고 동결 `eval-pins.json`과 선택 CLI 인자
+ *   (`--cumulative-trials`)로 `train`·`holdout` 양 split에 동일한 누적 DSR 시행 수
+ *   (`N_budget = 72`, `N_cumulative = max(72, pin.cumulativeTrials, cli)`)을 적용한다.
+ * - Expanding Purged WFO + B군 시장 물리 고정 + 비용×2 스트레스 + 고정 예산/신뢰 누적 DSR을
+ *   수행해 `parseStrictEvaluationJson` 호환 단일 JSON 객체 1개만 `stdout`으로 출력한다.
  * - 동결 부트스트랩(`__rsi_eval_bootstrap.mjs`)의 fd 3 nonce 봉투 전송을 보장하기 위해
  *   정상 완료 시 절대 조기 `process.exit(0)`을 호출하지 않고 자연 반환한다.
  */
@@ -21,7 +24,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTrainBenchmarkUniverse } from '../../shared/quant/benchmark-data.ts';
 import { DEFAULT_FRICTION_CONFIG, isFrictionRelaxed } from '../../shared/quant/friction.ts';
 import {
@@ -60,16 +63,34 @@ export const HOLDOUT_BENCHMARK_FILENAME = 'holdout-benchmark.json';
 /** 외부 봉인 Holdout 매니페스트 파일명 */
 export const HOLDOUT_MANIFEST_FILENAME = 'manifest.json';
 
+/** 동결 평가 신뢰 설정 스키마 버전 */
+export const EVAL_PINS_SCHEMA_VERSION = 'gon-stock03.rsi.eval-pins/1';
+
+/** 동결 평가 신뢰 설정 기본 경로 (`{EVAL_DIR}/rsi/eval/eval-pins.json`) */
+export const DEFAULT_EVAL_PINS_PATH = fileURLToPath(new URL('./eval-pins.json', import.meta.url));
+
 /**
  * 기본 결정론 합성 Holdout(`createHoldoutBenchmarkUniverse('krx-synth-holdout-v1')`)의
- * OHLCV 전 봉 실데이터 튜플 기대 SHA-256 핀.
- * 외부 디렉터리 재수출을 통한 Holdout 기준 변경을 원천 차단한다.
+ * OHLCV 전 봉 실데이터 튜플 기대 SHA-256.
  */
 export const EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA =
   '408f30a8ce12798e1906a42847eefce7550275234d1f6fd74beee8e73072d668';
 
+/**
+ * 기본 결정론 합성 Holdout(`createHoldoutBenchmarkUniverse('krx-synth-holdout-v1')`)의
+ * 전체 평가 입력 정규화 SHA-256 핀(`datasetKind`, `benchmarkCode`, `dates`, 자산·봉 순서 및 메타 포함).
+ */
+export const EXPECTED_SYNTHETIC_HOLDOUT_FULL_INPUT_SHA256 =
+  'cf08399928a178f423836d830618cda91a9736664f3cdd8f44a4afeedd6201ac';
+
 const SHA256_LOWER_HEX_RE = /^[0-9a-f]{64}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const ALLOWED_EVAL_PINS_KEYS = new Set([
+  'schemaVersion',
+  'cumulativeTrials',
+  'syntheticHoldoutFullInputSha256',
+  'observedHoldoutFullInputSha256',
+]);
 
 /** 6대 불변 MetricVector6 키 순서 */
 export const METRIC_IDS = Object.freeze([
@@ -102,6 +123,195 @@ const ALLOWED_DATASET_KINDS = new Set([
  */
 function sha256Hex(content) {
   return createHash('sha256').update(content).digest('hex');
+}
+
+/**
+ * 전체 평가 입력 정규화 해시 계산용 유한 숫자를 정규화한다(`-0` -> `0`, 비유한값 Fail-Closed).
+ * @param {unknown} value
+ * @param {string} label
+ * @returns {number}
+ */
+function normalizeFullInputNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`FULL_INPUT_SHA_INVALID: ${label}에 비유한 수치(${String(value)})가 포함되어 있습니다.`);
+  }
+  return Object.is(value, -0) ? 0 : value;
+}
+
+/**
+ * 전체 평가 입력 정규화 해시 계산용 선택 문자열 필드를 정규화한다(`undefined`/`null` -> `null`).
+ * @param {unknown} value
+ * @param {string} label
+ * @returns {string | null}
+ */
+function normalizeOptionalStringField(value, label) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw new Error(
+      `FULL_INPUT_SHA_INVALID: ${label} 필드는 문자열·null·undefined만 허용됩니다(type=${typeof value}).`,
+    );
+  }
+  return value;
+}
+
+/**
+ * 전체 평가 입력 정규화 SHA-256 해시를 계산한다.
+ * - `datasetKind`, `benchmarkCode`, `dates`, 그리고 자산 배열 순서·봉 배열 순서를 보존한
+ *   `assets[].{ code, name, sector, isEtf, bars[{ date, open, high, low, close, volume }] }`를
+ *   고정 키 순서로 결정론 JSON 직렬화해 SHA-256(64자리 소문자 16진수)을 산출한다.
+ * - 동결 스냅샷(`frozen.repoPaths`)에서 `scripts/` 없이 독립 실행되며,
+ *   `scripts/research-export.ts`의 `computeFullEvaluationInputSha256`와 100% 동일한 규칙을 유지한다.
+ *
+ * @param {any} universe
+ * @returns {string}
+ */
+export function computeFullEvaluationInputSha256(universe) {
+  if (!universe || typeof universe !== 'object' || Array.isArray(universe)) {
+    throw new Error('FULL_INPUT_SHA_INVALID: 유효한 UniverseSeries 객체가 필요합니다.');
+  }
+  if (typeof universe.datasetKind !== 'string' || !universe.datasetKind) {
+    throw new Error('FULL_INPUT_SHA_INVALID: universe.datasetKind가 유효하지 않습니다.');
+  }
+  if (!Array.isArray(universe.dates)) {
+    throw new Error('FULL_INPUT_SHA_INVALID: universe.dates 배열이 필요합니다.');
+  }
+  if (!Array.isArray(universe.assets)) {
+    throw new Error('FULL_INPUT_SHA_INVALID: universe.assets 배열이 필요합니다.');
+  }
+
+  const normalized = {
+    datasetKind: universe.datasetKind,
+    benchmarkCode: normalizeOptionalStringField(universe.benchmarkCode, 'universe.benchmarkCode'),
+    dates: universe.dates.map((d, idx) => {
+      if (typeof d !== 'string') {
+        throw new Error(`FULL_INPUT_SHA_INVALID: universe.dates[${idx}]는 문자열이어야 합니다.`);
+      }
+      return d;
+    }),
+    assets: universe.assets.map((asset, assetIdx) => {
+      if (!asset || typeof asset !== 'object' || Array.isArray(asset)) {
+        throw new Error(`FULL_INPUT_SHA_INVALID: universe.assets[${assetIdx}]가 객체가 아닙니다.`);
+      }
+      if (typeof asset.code !== 'string' || !asset.code) {
+        throw new Error(`FULL_INPUT_SHA_INVALID: universe.assets[${assetIdx}].code가 유효하지 않습니다.`);
+      }
+      if (typeof asset.isEtf !== 'boolean') {
+        throw new Error(`FULL_INPUT_SHA_INVALID: universe.assets[${assetIdx}].isEtf는 boolean이어야 합니다.`);
+      }
+      if (!Array.isArray(asset.bars)) {
+        throw new Error(`FULL_INPUT_SHA_INVALID: universe.assets[${assetIdx}].bars 배열이 필요합니다.`);
+      }
+      return {
+        code: asset.code,
+        name: normalizeOptionalStringField(asset.name, `universe.assets[${assetIdx}].name`),
+        sector: normalizeOptionalStringField(asset.sector, `universe.assets[${assetIdx}].sector`),
+        isEtf: asset.isEtf,
+        bars: asset.bars.map((bar, barIdx) => {
+          const tag = `universe.assets[${assetIdx}](${asset.code}).bars[${barIdx}]`;
+          if (!bar || typeof bar !== 'object' || Array.isArray(bar) || typeof bar.date !== 'string') {
+            throw new Error(`FULL_INPUT_SHA_INVALID: ${tag} 형식이 유효하지 않습니다.`);
+          }
+          return {
+            date: bar.date,
+            open: normalizeFullInputNumber(bar.open, `${tag}.open`),
+            high: normalizeFullInputNumber(bar.high, `${tag}.high`),
+            low: normalizeFullInputNumber(bar.low, `${tag}.low`),
+            close: normalizeFullInputNumber(bar.close, `${tag}.close`),
+            volume: normalizeFullInputNumber(bar.volume, `${tag}.volume`),
+          };
+        }),
+      };
+    }),
+  };
+
+  return sha256Hex(JSON.stringify(normalized));
+}
+
+/**
+ * 동결 신뢰 설정(`eval-pins.json`) 객체 스키마를 Fail-Closed로 엄격 검증한다.
+ *
+ * @param {unknown} raw
+ * @returns {{
+ *   schemaVersion: string,
+ *   cumulativeTrials: number,
+ *   syntheticHoldoutFullInputSha256: string,
+ *   observedHoldoutFullInputSha256: string | null,
+ * }}
+ */
+export function validateEvalPins(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('EVAL_PINS_INVALID: eval-pins.json은 JSON 객체여야 합니다.');
+  }
+  const obj = /** @type {Record<string, unknown>} */ (raw);
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_EVAL_PINS_KEYS.has(key)) {
+      throw new Error(`EVAL_PINS_INVALID: eval-pins.json에 허용되지 않은 키가 있습니다: '${key}'.`);
+    }
+  }
+  if (obj.schemaVersion !== EVAL_PINS_SCHEMA_VERSION) {
+    throw new Error(
+      `EVAL_PINS_SCHEMA_MISMATCH: expected=${EVAL_PINS_SCHEMA_VERSION}, actual=${String(obj.schemaVersion)}`,
+    );
+  }
+  if (
+    typeof obj.cumulativeTrials !== 'number' ||
+    !Number.isSafeInteger(obj.cumulativeTrials) ||
+    obj.cumulativeTrials < 1
+  ) {
+    throw new Error(
+      `INVALID_CUMULATIVE_TRIALS (EVAL_PINS_INVALID): eval-pins.json cumulativeTrials는 1 이상의 안전한 정수여야 합니다(actual=${String(obj.cumulativeTrials)}).`,
+    );
+  }
+  if (
+    typeof obj.syntheticHoldoutFullInputSha256 !== 'string' ||
+    !SHA256_LOWER_HEX_RE.test(obj.syntheticHoldoutFullInputSha256)
+  ) {
+    throw new Error(
+      `EVAL_PINS_INVALID: syntheticHoldoutFullInputSha256은 64자리 소문자 16진수 SHA-256이어야 합니다(actual=${String(obj.syntheticHoldoutFullInputSha256)}).`,
+    );
+  }
+  const hasObservedKey = Object.prototype.hasOwnProperty.call(obj, 'observedHoldoutFullInputSha256');
+  const rawObsPin = obj.observedHoldoutFullInputSha256;
+  const validObsPin =
+    rawObsPin === null || (typeof rawObsPin === 'string' && SHA256_LOWER_HEX_RE.test(rawObsPin));
+  if (!hasObservedKey || !validObsPin) {
+    throw new Error(
+      `EVAL_PINS_INVALID (HOLDOUT_PIN_REQUIRED): observedHoldoutFullInputSha256은 null 또는 64자리 소문자 16진수 SHA-256이어야 합니다(actual=${String(rawObsPin)}).`,
+    );
+  }
+
+  return Object.freeze({
+    schemaVersion: EVAL_PINS_SCHEMA_VERSION,
+    cumulativeTrials: obj.cumulativeTrials,
+    syntheticHoldoutFullInputSha256: obj.syntheticHoldoutFullInputSha256,
+    observedHoldoutFullInputSha256: rawObsPin,
+  });
+}
+
+/**
+ * 동결 스냅샷 내부의 `eval-pins.json`을 심볼릭 링크 차단 방식으로 읽고 스키마 검증한다.
+ * `bwrap --clearenv` 환경에서도 외부 환경변수에 의존하지 않고 동일하게 동작한다.
+ *
+ * @param {string} [pinsPath]
+ */
+export function loadEvalPins(pinsPath = DEFAULT_EVAL_PINS_PATH) {
+  let rawBuf;
+  try {
+    rawBuf = readRegularBufferNoFollow(pinsPath, 'eval-pins');
+  } catch (err) {
+    throw new Error(
+      `EVAL_PINS_INVALID: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBuf.toString('utf8'));
+  } catch (err) {
+    throw new Error(
+      `EVAL_PINS_CORRUPT: eval-pins.json JSON 파싱 실패: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return validateEvalPins(parsed);
 }
 
 /**
@@ -166,11 +376,14 @@ function parseStrictPositiveIntTrials(raw, label) {
 }
 
 /**
- * 기본 탐색 예산(`nBudget = 72`)과 신뢰 주입 누적 시행 수(`RSI_CUMULATIVE_TRIALS`, `manifest`, 런 메타)를
- * 결합해 하향 불가(`Math.max(nBudget, injected)`) 누적 DSR 시행 수를 산출한다.
+ * 기본 탐색 예산(`nBudget = 72`)과 신뢰 누적 시행 수(`eval-pins.json`, CLI `--cumulative-trials`,
+ * 선택적 `RSI_CUMULATIVE_TRIALS` / `manifest` / 런 메타)를 결합해
+ * 하향 불가(`Math.max(nBudget, pin.cumulativeTrials, cli, ...)`) 누적 DSR 시행 수를 산출한다.
  *
  * @param {{
  *   nBudget?: number,
+ *   pinCumulativeTrials?: unknown,
+ *   cliCumulativeTrials?: unknown,
  *   envValue?: unknown,
  *   manifestCumulativeTrials?: unknown,
  *   metaCumulativeTrials?: unknown,
@@ -184,6 +397,20 @@ export function resolveCumulativeTrials(options = {}) {
       : Math.max(FIXED_DSR_N_BUDGET, parseStrictPositiveIntTrials(options.nBudget, 'nBudget') ?? FIXED_DSR_N_BUDGET);
 
   const candidates = [];
+  const pinParsed = parseStrictPositiveIntTrials(
+    options.pinCumulativeTrials,
+    'eval-pins.cumulativeTrials',
+  );
+  if (pinParsed !== null) {
+    candidates.push({ source: 'eval_pins', value: pinParsed });
+  }
+  const cliParsed = parseStrictPositiveIntTrials(
+    options.cliCumulativeTrials,
+    'cli:--cumulative-trials',
+  );
+  if (cliParsed !== null) {
+    candidates.push({ source: 'cli:--cumulative-trials', value: cliParsed });
+  }
   const envParsed = parseStrictPositiveIntTrials(options.envValue, 'RSI_CUMULATIVE_TRIALS');
   if (envParsed !== null) {
     candidates.push({ source: 'env:RSI_CUMULATIVE_TRIALS', value: envParsed });
@@ -367,15 +594,32 @@ export function loadAndVerifyCapture(capturePath) {
 }
 
 /**
- * 외부 봉인 `{HOLDOUT_DIR}`에서 `manifest.json` SHA-256, `manifest.datasetSha` 실데이터 해시,
- * `universe.datasetSha`, 합성 Holdout 고정 핀(`EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA`) 및
- * 선택적 환경 핀(`RSI_PINNED_HOLDOUT_SHA256`)을 모두 엄격 검증한 뒤 번들을 반환한다.
+ * 외부 봉인 `{HOLDOUT_DIR}`에서 다음 3단계 무결성·핀 검증을 모두 통과한 번들만 반환한다:
+ * 1. `manifest.sha256` 파일 바이트 대조 및 `manifest.datasetSha` === `computeUniverseDatasetSha(universe)`
+ * 2. `manifest.fullInputSha256` === `computeFullEvaluationInputSha256(universe)`
+ * 3. `computedFullInputSha256` === 동결 `eval-pins.json` 핀
+ *    (`syntheticHoldoutFullInputSha256` 또는 비합성 관측 Holdout의 필수 `observedHoldoutFullInputSha256`).
+ *    관측 Holdout 핀이 `null`·누락·형식 오류이면 즉시 `HOLDOUT_PIN_REQUIRED`로 거부한다.
  * 누락·심볼릭 링크·JSON 손상·해시/핀 불일치 시 즉시 예외를 던진다.
  *
  * @param {string | undefined} holdoutDir
- * @param {{ pinnedHoldoutSha256?: string | null }} [options]
+ * @param {{
+ *   evalPins?: {
+ *     schemaVersion: string,
+ *     cumulativeTrials: number,
+ *     syntheticHoldoutFullInputSha256: string,
+ *     observedHoldoutFullInputSha256: string | null,
+ *   },
+ *   pinsPath?: string,
+ *   pinnedHoldoutSha256?: string | null,
+ * }} [options]
  */
 export function loadVerifiedHoldoutBundle(holdoutDir, options = {}) {
+  const evalPins =
+    options.evalPins !== undefined
+      ? validateEvalPins(options.evalPins)
+      : loadEvalPins(options.pinsPath);
+
   if (typeof holdoutDir !== 'string' || !holdoutDir.trim()) {
     throw new Error('HOLDOUT_DIR_MISSING: holdout 채점에는 {HOLDOUT_DIR} 경로가 필수입니다.');
   }
@@ -451,14 +695,13 @@ export function loadVerifiedHoldoutBundle(holdoutDir, options = {}) {
     throw new Error('HOLDOUT_BENCHMARK_SCHEMA_INVALID: 유효한 UniverseSeries 구조가 아닙니다.');
   }
 
-  // 1) manifest.datasetSha 필수 존재 및 64자리 소문자 16진수 SHA-256 형식 검증
+  // 1단계: manifest.datasetSha 필수 존재 및 OHLCV 실데이터 해시(computeUniverseDatasetSha) 대조
   if (typeof manifest.datasetSha !== 'string' || !SHA256_LOWER_HEX_RE.test(manifest.datasetSha)) {
     throw new Error(
       `HOLDOUT_DATASET_SHA_MISMATCH: manifest.datasetSha가 누락되었거나 64자리 소문자 16진수 SHA-256 형식이 아닙니다(actual=${String(manifest.datasetSha)}).`,
     );
   }
 
-  // 2) OHLCV 전 종목·전 봉 실데이터 해시 재계산 및 manifest/universe.datasetSha 필수 대조
   let computedDatasetSha;
   try {
     computedDatasetSha = computeUniverseDatasetSha(universe);
@@ -478,43 +721,92 @@ export function loadVerifiedHoldoutBundle(holdoutDir, options = {}) {
     );
   }
 
-  // 3) 합성 Holdout 튜플 고정 핀 검증(실행 중 외부 디렉터리 재수출에 의한 기준 변경 차단)
+  // 2단계: manifest.fullInputSha256 필수 존재 및 전체 평가 입력 정규화 해시(computeFullEvaluationInputSha256) 대조
   if (
-    universe.datasetKind === 'synthetic_regime_benchmark' &&
-    computedDatasetSha !== EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA
+    typeof manifest.fullInputSha256 !== 'string' ||
+    !SHA256_LOWER_HEX_RE.test(manifest.fullInputSha256)
   ) {
     throw new Error(
-      `HOLDOUT_PIN_MISMATCH: synthetic holdout datasetSha 불일치(expected=${EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA}, actual=${computedDatasetSha}).`,
+      `HOLDOUT_FULL_INPUT_SHA_MISMATCH: manifest.fullInputSha256이 누락되었거나 64자리 소문자 16진수 SHA-256 형식이 아닙니다(actual=${String(manifest.fullInputSha256)}).`,
     );
   }
 
-  // 4) 선택적 환경변수/옵션 Holdout 튜플 핀(RSI_PINNED_HOLDOUT_SHA256) 대조(합성·관측 공통)
-  const rawPinned =
-    'pinnedHoldoutSha256' in options
-      ? options.pinnedHoldoutSha256
-      : process.env.RSI_PINNED_HOLDOUT_SHA256;
-  if (rawPinned !== undefined && rawPinned !== null && String(rawPinned).trim() !== '') {
-    const pinnedHex = String(rawPinned).trim();
-    if (!SHA256_HEX_RE.test(pinnedHex)) {
+  let computedFullInputSha256;
+  try {
+    computedFullInputSha256 = computeFullEvaluationInputSha256(universe);
+  } catch (err) {
+    throw new Error(
+      `HOLDOUT_FULL_INPUT_SHA_MISMATCH: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (manifest.fullInputSha256 !== computedFullInputSha256) {
+    throw new Error(
+      `HOLDOUT_FULL_INPUT_SHA_MISMATCH: manifest=${manifest.fullInputSha256}, computed=${computedFullInputSha256}`,
+    );
+  }
+
+  // 3단계: 동결 eval-pins.json의 fullInputSha256 핀 대조(관측 Holdout은 핀 미설정 시 HOLDOUT_PIN_REQUIRED 필수 거부)
+  if (universe.datasetKind === 'synthetic_regime_benchmark') {
+    const pinnedSynth = evalPins.syntheticHoldoutFullInputSha256;
+    if (typeof pinnedSynth !== 'string' || !SHA256_LOWER_HEX_RE.test(pinnedSynth)) {
       throw new Error(
-        `HOLDOUT_PIN_MISMATCH: RSI_PINNED_HOLDOUT_SHA256은 64자리 16진수 SHA-256이어야 합니다(actual=${pinnedHex}).`,
+        'HOLDOUT_PIN_REQUIRED: syntheticHoldoutFullInputSha256 핀이 설정되어 있지 않습니다.',
       );
     }
-    if (computedDatasetSha !== pinnedHex.toLowerCase()) {
+    if (computedFullInputSha256 !== pinnedSynth) {
       throw new Error(
-        `HOLDOUT_PIN_MISMATCH: RSI_PINNED_HOLDOUT_SHA256 불일치(expected=${pinnedHex.toLowerCase()}, actual=${computedDatasetSha}).`,
+        `HOLDOUT_PIN_MISMATCH: synthetic holdout fullInputSha256 불일치(expected=${pinnedSynth}, actual=${computedFullInputSha256}).`,
+      );
+    }
+  } else {
+    const pinnedObserved = evalPins.observedHoldoutFullInputSha256;
+    if (typeof pinnedObserved !== 'string' || !SHA256_LOWER_HEX_RE.test(pinnedObserved)) {
+      throw new Error(
+        `HOLDOUT_PIN_REQUIRED: 비합성(${universe.datasetKind}) Holdout 평가에는 동결 eval-pins.json의 observedHoldoutFullInputSha256(64자리 소문자 SHA-256) 핀 설정이 필수입니다.`,
+      );
+    }
+    if (computedFullInputSha256 !== pinnedObserved) {
+      throw new Error(
+        `HOLDOUT_PIN_MISMATCH: observed holdout fullInputSha256 불일치(expected=${pinnedObserved}, actual=${computedFullInputSha256}).`,
       );
     }
   }
 
-  return { universe, manifest, computedDatasetSha };
+  // 선택적 호출자 명시 추가 핀 옵션 검증(eval-pins.json 필수 검증을 절대 완화하지 않음)
+  if ('pinnedHoldoutSha256' in options) {
+    const rawPinned = options.pinnedHoldoutSha256;
+    if (rawPinned !== undefined && rawPinned !== null && String(rawPinned).trim() !== '') {
+      const pinnedHex = String(rawPinned).trim();
+      if (!SHA256_LOWER_HEX_RE.test(pinnedHex)) {
+        throw new Error(
+          `HOLDOUT_PIN_MISMATCH: pinnedHoldoutSha256은 64자리 소문자 16진수 SHA-256이어야 합니다(actual=${pinnedHex}).`,
+        );
+      }
+      if (computedFullInputSha256 !== pinnedHex) {
+        throw new Error(
+          `HOLDOUT_PIN_MISMATCH: pinnedHoldoutSha256 불일치(expected=${pinnedHex}, actual=${computedFullInputSha256}).`,
+        );
+      }
+    }
+  }
+
+  return { universe, manifest, computedDatasetSha, computedFullInputSha256 };
 }
 
 /**
  * 외부 봉인 `{HOLDOUT_DIR}`을 엄격 검증한 뒤 Holdout `UniverseSeries`를 로드한다.
  *
  * @param {string | undefined} holdoutDir
- * @param {{ pinnedHoldoutSha256?: string | null }} [options]
+ * @param {{
+ *   evalPins?: {
+ *     schemaVersion: string,
+ *     cumulativeTrials: number,
+ *     syntheticHoldoutFullInputSha256: string,
+ *     observedHoldoutFullInputSha256: string | null,
+ *   },
+ *   pinsPath?: string,
+ *   pinnedHoldoutSha256?: string | null,
+ * }} [options]
  */
 export function loadVerifiedHoldoutUniverse(holdoutDir, options = {}) {
   return loadVerifiedHoldoutBundle(holdoutDir, options).universe;
@@ -722,14 +1014,25 @@ function buildWfoConfigForLength(totalBars) {
  * @param {any} universe
  * @param {"train" | "holdout"} split
  * @param {{
+ *   pinCumulativeTrials?: unknown,
+ *   cliCumulativeTrials?: unknown,
  *   nCumulative?: unknown,
  *   envCumulativeTrials?: unknown,
  *   manifestCumulativeTrials?: unknown,
+ *   pinsPath?: string,
+ *   fullInputSha256?: string,
  * }} [options]
  */
 export function scoreGenomeOnUniverse(genome, universe, split, options = {}) {
+  const pinCumulativeTrials =
+    'pinCumulativeTrials' in options
+      ? options.pinCumulativeTrials
+      : loadEvalPins(options.pinsPath).cumulativeTrials;
+
   const cumulativeInfo = resolveCumulativeTrials({
     nBudget: FIXED_DSR_N_BUDGET,
+    pinCumulativeTrials,
+    cliCumulativeTrials: options.cliCumulativeTrials,
     envValue:
       'envCumulativeTrials' in options
         ? options.envCumulativeTrials
@@ -738,6 +1041,7 @@ export function scoreGenomeOnUniverse(genome, universe, split, options = {}) {
     metaCumulativeTrials: options.nCumulative,
   });
 
+  const fullInputSha256 = options.fullInputSha256 ?? computeFullEvaluationInputSha256(universe);
   const boundGenome = bindGenomeToUniverse(genome, universe);
 
   const baseSim = simulateStrategy(universe, boundGenome, {
@@ -802,6 +1106,7 @@ export function scoreGenomeOnUniverse(genome, universe, split, options = {}) {
       evaluatedGenomeId: boundGenome.id,
       datasetKind: universe.datasetKind,
       datasetSha: universe.datasetSha ?? null,
+      fullInputSha256,
       frictionVersion: baseSim.frictionVersion,
       nBudget: evalResult.nBudget,
       nCumulative: evalResult.nCumulative,
@@ -819,16 +1124,73 @@ export function scoreGenomeOnUniverse(genome, universe, split, options = {}) {
 }
 
 /**
- * CLI 인자에서 플래그 값을 추출한다.
+ * CLI 인자에서 플래그 값(`--flag value` 및 `--flag=value`)을 추출한다.
  * @param {string[]} args
  * @param {string} flag
  * @returns {string | undefined}
  */
 function getOpt(args, flag) {
-  const idx = args.indexOf(flag);
-  return idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith('--')
-    ? args[idx + 1]
-    : undefined;
+  const prefix = `${flag}=`;
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    if (tok === flag) {
+      return i + 1 < args.length && args[i + 1] && !args[i + 1].startsWith('--')
+        ? args[i + 1]
+        : undefined;
+    }
+    if (tok.startsWith(prefix)) {
+      const val = tok.slice(prefix.length);
+      return val || undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * CLI 인자에서 `--cumulative-trials <양의정수>` 또는 `--cumulative-trials=<양의정수>`를 엄격 추출한다.
+ * 플래그가 전달되었지만 값이 누락·빈 문자열·비정상인 경우 즉시 Fail-Closed 예외를 던진다.
+ *
+ * @param {string[]} args
+ * @returns {number | null}
+ */
+export function parseCliCumulativeTrials(args) {
+  let foundValue = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    let rawVal;
+    if (tok === '--cumulative-trials') {
+      if (i + 1 >= args.length) {
+        throw new Error(
+          'INVALID_CUMULATIVE_TRIALS: --cumulative-trials 옵션 값이 누락되었습니다.',
+        );
+      }
+      rawVal = args[i + 1];
+      i += 1;
+      if (rawVal === '' || rawVal.startsWith('--')) {
+        throw new Error(
+          `INVALID_CUMULATIVE_TRIALS: --cumulative-trials 옵션 값이 비어 있거나 잘못되었습니다(actual=${JSON.stringify(rawVal)}).`,
+        );
+      }
+    } else if (tok.startsWith('--cumulative-trials=')) {
+      rawVal = tok.slice('--cumulative-trials='.length);
+      if (rawVal.trim() === '') {
+        throw new Error(
+          'INVALID_CUMULATIVE_TRIALS: --cumulative-trials= 옵션 값이 비어 있습니다.',
+        );
+      }
+    } else {
+      continue;
+    }
+
+    const parsed = parseStrictPositiveIntTrials(rawVal, 'cli:--cumulative-trials');
+    if (parsed === null) {
+      throw new Error(
+        `INVALID_CUMULATIVE_TRIALS: --cumulative-trials는 양의 정수여야 합니다(actual=${JSON.stringify(rawVal)}).`,
+      );
+    }
+    foundValue = foundValue === null ? parsed : Math.max(foundValue, parsed);
+  }
+  return foundValue;
 }
 
 /**
@@ -862,12 +1224,29 @@ function getPositionals(args) {
  * @param {string[]} [argv]
  */
 export function main(argv = process.argv.slice(2)) {
+  let evalPins;
+  try {
+    evalPins = loadEvalPins();
+  } catch (err) {
+    console.error(`[rsi/scorer] ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  let cliCumulativeTrials = null;
+  try {
+    cliCumulativeTrials = parseCliCumulativeTrials(argv);
+  } catch (err) {
+    console.error(`[rsi/scorer] ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+    return;
+  }
+
   const positionals = getPositionals(argv);
   const capturePath =
     getOpt(argv, '--capture') || positionals[0] || process.env.RSI_SUBJECT_CAPTURE_FILE;
   const holdoutDir = getOpt(argv, '--holdout-dir') || positionals[1];
   const rawSplit = (getOpt(argv, '--split') || process.env.RSI_SPLIT || 'train').trim();
-  const cliCumulativeTrials = getOpt(argv, '--cumulative-trials');
 
   if (rawSplit !== 'train' && rawSplit !== 'holdout') {
     console.error(`[rsi/scorer] 지원하지 않는 RSI_SPLIT 값입니다: '${rawSplit}'`);
@@ -884,15 +1263,16 @@ export function main(argv = process.argv.slice(2)) {
 
   let universe;
   let holdoutManifest = null;
+  let computedFullInputSha256;
   try {
     if (split === 'holdout') {
-      const bundle = loadVerifiedHoldoutBundle(holdoutDir, {
-        pinnedHoldoutSha256: process.env.RSI_PINNED_HOLDOUT_SHA256,
-      });
+      const bundle = loadVerifiedHoldoutBundle(holdoutDir, { evalPins });
       universe = bundle.universe;
       holdoutManifest = bundle.manifest;
+      computedFullInputSha256 = bundle.computedFullInputSha256;
     } else {
       universe = createTrainBenchmarkUniverse(TRAIN_BENCHMARK_SEED);
+      computedFullInputSha256 = computeFullEvaluationInputSha256(universe);
     }
   } catch (err) {
     console.error(`[rsi/scorer] ${err instanceof Error ? err.message : String(err)}`);
@@ -910,9 +1290,10 @@ export function main(argv = process.argv.slice(2)) {
   try {
     cumulativeInfo = resolveCumulativeTrials({
       nBudget: FIXED_DSR_N_BUDGET,
+      pinCumulativeTrials: evalPins.cumulativeTrials,
+      cliCumulativeTrials,
       envValue: process.env.RSI_CUMULATIVE_TRIALS,
       manifestCumulativeTrials,
-      metaCumulativeTrials: cliCumulativeTrials,
     });
   } catch (err) {
     console.error(`[rsi/scorer] ${err instanceof Error ? err.message : String(err)}`);
@@ -952,9 +1333,11 @@ export function main(argv = process.argv.slice(2)) {
 
   try {
     const result = scoreGenomeOnUniverse(captureCheck.genome, universe, split, {
+      pinCumulativeTrials: evalPins.cumulativeTrials,
+      cliCumulativeTrials,
       envCumulativeTrials: process.env.RSI_CUMULATIVE_TRIALS,
       manifestCumulativeTrials,
-      nCumulative: cliCumulativeTrials,
+      fullInputSha256: computedFullInputSha256,
     });
     console.log(JSON.stringify(result));
   } catch (err) {

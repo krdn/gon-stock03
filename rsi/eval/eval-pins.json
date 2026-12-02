@@ -1,0 +1,6 @@
+{
+  "schemaVersion": "gon-stock03.rsi.eval-pins/1",
+  "cumulativeTrials": 72,
+  "syntheticHoldoutFullInputSha256": "cf08399928a178f423836d830618cda91a9736664f3cdd8f44a4afeedd6201ac",
+  "observedHoldoutFullInputSha256": null
+}

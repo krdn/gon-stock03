@@ -91,6 +91,7 @@ export interface SealedBenchmarkManifest {
   datasetKind: DatasetKind;
   datasetId: string;
   datasetSha: string;
+  fullInputSha256: string;
   fileName: string;
   sha256: string;
   byteLength: number;
@@ -128,6 +129,7 @@ export interface SyntheticHoldoutExportSummary {
   manifestPath: string;
   datasetKind: 'synthetic_regime_benchmark';
   datasetSha: string;
+  fullInputSha256: string;
   sha256: string;
   assetCount: number;
   tradingDays: number;
@@ -144,6 +146,7 @@ export interface ObservedExportSummary {
   manifestPath: string;
   datasetKind: 'observed_daily_adjusted' | 'observed_daily_raw';
   datasetSha: string;
+  fullInputSha256: string;
   sha256: string;
   assetCount: number;
   tradingDays: number;
@@ -188,6 +191,111 @@ interface RawMasterInstrumentRow {
 
 function sha256Hex(content: Buffer | string): string {
   return createHash('sha256').update(content).digest('hex');
+}
+
+function normalizeFullInputNumber(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new ResearchExportError(
+      'FULL_INPUT_SHA_INVALID',
+      `${label}에 비유한 수치(${String(value)})가 포함되어 있습니다.`,
+    );
+  }
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function normalizeOptionalStringField(value: unknown, label: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw new ResearchExportError(
+      'FULL_INPUT_SHA_INVALID',
+      `${label} 필드는 문자열·null·undefined만 허용됩니다(type=${typeof value}).`,
+    );
+  }
+  return value;
+}
+
+/**
+ * 전체 평가 입력 정규화 SHA-256 해시를 계산한다.
+ * - `datasetKind`, `benchmarkCode`, `dates`, 그리고 자산 배열 순서·봉 배열 순서를 보존한
+ *   `assets[].{ code, name, sector, isEtf, bars[{ date, open, high, low, close, volume }] }`를
+ *   고정 키 순서로 결정론 JSON 직렬화해 SHA-256(64자리 소문자 16진수)을 산출한다.
+ * - `rsi/eval/scorer.mjs`의 `computeFullEvaluationInputSha256`와 100% 동일한 정규화 규칙을 유지한다.
+ */
+export function computeFullEvaluationInputSha256(universe: UniverseSeries): string {
+  if (!universe || typeof universe !== 'object' || Array.isArray(universe)) {
+    throw new ResearchExportError('FULL_INPUT_SHA_INVALID', '유효한 UniverseSeries 객체가 필요합니다.');
+  }
+  if (typeof universe.datasetKind !== 'string' || !universe.datasetKind) {
+    throw new ResearchExportError('FULL_INPUT_SHA_INVALID', 'universe.datasetKind가 유효하지 않습니다.');
+  }
+  if (!Array.isArray(universe.dates)) {
+    throw new ResearchExportError('FULL_INPUT_SHA_INVALID', 'universe.dates 배열이 필요합니다.');
+  }
+  if (!Array.isArray(universe.assets)) {
+    throw new ResearchExportError('FULL_INPUT_SHA_INVALID', 'universe.assets 배열이 필요합니다.');
+  }
+
+  const normalized = {
+    datasetKind: universe.datasetKind,
+    benchmarkCode: normalizeOptionalStringField(universe.benchmarkCode, 'universe.benchmarkCode'),
+    dates: universe.dates.map((d, idx) => {
+      if (typeof d !== 'string') {
+        throw new ResearchExportError(
+          'FULL_INPUT_SHA_INVALID',
+          `universe.dates[${idx}]는 문자열이어야 합니다.`,
+        );
+      }
+      return d;
+    }),
+    assets: universe.assets.map((asset, assetIdx) => {
+      if (!asset || typeof asset !== 'object' || Array.isArray(asset)) {
+        throw new ResearchExportError(
+          'FULL_INPUT_SHA_INVALID',
+          `universe.assets[${assetIdx}]가 객체가 아닙니다.`,
+        );
+      }
+      if (typeof asset.code !== 'string' || !asset.code) {
+        throw new ResearchExportError(
+          'FULL_INPUT_SHA_INVALID',
+          `universe.assets[${assetIdx}].code가 유효하지 않습니다.`,
+        );
+      }
+      if (typeof asset.isEtf !== 'boolean') {
+        throw new ResearchExportError(
+          'FULL_INPUT_SHA_INVALID',
+          `universe.assets[${assetIdx}].isEtf는 boolean이어야 합니다.`,
+        );
+      }
+      if (!Array.isArray(asset.bars)) {
+        throw new ResearchExportError(
+          'FULL_INPUT_SHA_INVALID',
+          `universe.assets[${assetIdx}].bars 배열이 필요합니다.`,
+        );
+      }
+      return {
+        code: asset.code,
+        name: normalizeOptionalStringField(asset.name, `universe.assets[${assetIdx}].name`),
+        sector: normalizeOptionalStringField(asset.sector, `universe.assets[${assetIdx}].sector`),
+        isEtf: asset.isEtf,
+        bars: asset.bars.map((bar: Bar, barIdx: number) => {
+          const tag = `universe.assets[${assetIdx}](${asset.code}).bars[${barIdx}]`;
+          if (!bar || typeof bar !== 'object' || Array.isArray(bar) || typeof bar.date !== 'string') {
+            throw new ResearchExportError('FULL_INPUT_SHA_INVALID', `${tag} 형식이 유효하지 않습니다.`);
+          }
+          return {
+            date: bar.date,
+            open: normalizeFullInputNumber(bar.open, `${tag}.open`),
+            high: normalizeFullInputNumber(bar.high, `${tag}.high`),
+            low: normalizeFullInputNumber(bar.low, `${tag}.low`),
+            close: normalizeFullInputNumber(bar.close, `${tag}.close`),
+            volume: normalizeFullInputNumber(bar.volume, `${tag}.volume`),
+          };
+        }),
+      };
+    }),
+  };
+
+  return sha256Hex(JSON.stringify(normalized));
 }
 
 function isSameOrInside(targetPath: string, parentDir: string): boolean {
@@ -497,6 +605,7 @@ export function exportSyntheticHoldout(options: {
 
   const universe = createHoldoutBenchmarkUniverse(seed);
   const datasetSha = computeUniverseDatasetSha(universe);
+  const fullInputSha256 = computeFullEvaluationInputSha256(universe);
   const serialized = `${JSON.stringify(universe, null, 2)}\n`;
   const dataSha256 = sha256Hex(serialized);
 
@@ -512,6 +621,7 @@ export function exportSyntheticHoldout(options: {
     datasetKind: 'synthetic_regime_benchmark',
     datasetId: universe.datasetId ?? `holdout:${seed}`,
     datasetSha,
+    fullInputSha256,
     fileName: HOLDOUT_BENCHMARK_FILE,
     sha256: dataSha256,
     byteLength,
@@ -534,6 +644,7 @@ export function exportSyntheticHoldout(options: {
     manifestPath,
     datasetKind: 'synthetic_regime_benchmark',
     datasetSha,
+    fullInputSha256,
     sha256: dataSha256,
     assetCount: universe.assets.length,
     tradingDays: universe.dates.length,
@@ -605,7 +716,8 @@ export function parseCodesFilter(raw?: string | readonly string[]): string[] | n
 }
 
 /**
- * `daily_runs` 행이 품질 통과(`quality.state === 'passed'`) 및 완전 수집 상태인지 엄격 검증한다.
+ * `daily_runs` 행이 품질 통과(`quality.state === 'passed'`) 및 완전 수집 상태
+ * (`coverageComplete === true`, `nextDate === null`, `status?.complete === true`)인지 엄격 검증한다.
  */
 function inspectRunEligibility(run: RawDailyRunRow): string[] {
   const reasons: string[] = [];
@@ -615,11 +727,13 @@ function inspectRunEligibility(run: RawDailyRunRow): string[] {
   if (run.coverageComplete !== true) {
     reasons.push('coverage_incomplete');
   }
-  if (run.nextDate !== undefined && run.nextDate !== null) {
-    reasons.push('partial_next_date_pending');
+  if (run.nextDate !== null) {
+    reasons.push(run.nextDate === undefined ? 'next_date_missing' : 'partial_next_date_pending');
   }
-  if (run.status !== undefined) {
-    if (run.status.complete === false) {
+  if (!run.status || typeof run.status !== 'object' || Array.isArray(run.status)) {
+    reasons.push('status_missing');
+  } else {
+    if (run.status.complete !== true) {
       reasons.push('status_incomplete');
     }
     if (typeof run.status.error === 'string' && run.status.error.trim().length > 0) {
@@ -906,6 +1020,7 @@ export function exportObservedFromSqlite(options: {
 
     const datasetSha = computeUniverseDatasetSha(draftUniverse);
     const finalUniverse: UniverseSeries = { ...draftUniverse, datasetSha };
+    const fullInputSha256 = computeFullEvaluationInputSha256(finalUniverse);
 
     const sampleSufficiency = evaluateObservedSampleSufficiency(commonDates.length, datasetKind);
     const serialized = `${JSON.stringify(finalUniverse, null, 2)}\n`;
@@ -920,6 +1035,7 @@ export function exportObservedFromSqlite(options: {
       datasetKind,
       datasetId: finalUniverse.datasetId ?? `observed:${selectedAdjustment}`,
       datasetSha,
+      fullInputSha256,
       fileName: OBSERVED_BENCHMARK_FILE,
       sha256: dataSha256,
       byteLength,
@@ -946,6 +1062,7 @@ export function exportObservedFromSqlite(options: {
       manifestPath,
       datasetKind,
       datasetSha,
+      fullInputSha256,
       sha256: dataSha256,
       assetCount: assets.length,
       tradingDays: commonDates.length,

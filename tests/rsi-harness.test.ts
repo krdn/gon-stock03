@@ -45,11 +45,19 @@ import {
 } from '../shared/quant/index.ts';
 import {
   assertOutsideGitRepository,
+  computeFullEvaluationInputSha256,
   exportObservedFromSqlite,
   exportSyntheticHoldout,
   ResearchExportError,
   writeSealedReadOnlyFile,
 } from '../scripts/research-export.ts';
+
+interface EvalPinsConfig {
+  schemaVersion: string;
+  cumulativeTrials: number;
+  syntheticHoldoutFullInputSha256: string;
+  observedHoldoutFullInputSha256: string | null;
+}
 
 interface ScorerScorePayload {
   totalScore: number;
@@ -61,15 +69,26 @@ interface ScorerScorePayload {
 }
 
 interface ScorerModule {
+  EVAL_PINS_SCHEMA_VERSION: string;
   EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA: string;
+  EXPECTED_SYNTHETIC_HOLDOUT_FULL_INPUT_SHA256: string;
   FIXED_DSR_N_BUDGET: number;
   bindGenomeToUniverse: (genome: StrategyGenomeV1, universe: UniverseSeries) => StrategyGenomeV1;
+  computeFullEvaluationInputSha256: (universe: UniverseSeries) => string;
+  loadEvalPins: (pinsPath?: string) => EvalPinsConfig;
+  parseCliCumulativeTrials: (args: string[]) => number | null;
   loadVerifiedHoldoutUniverse: (
     holdoutDir: string | undefined,
-    options?: { pinnedHoldoutSha256?: string | null },
+    options?: {
+      evalPins?: EvalPinsConfig;
+      pinsPath?: string;
+      pinnedHoldoutSha256?: string | null;
+    },
   ) => UniverseSeries;
   resolveCumulativeTrials: (options?: {
     nBudget?: number;
+    pinCumulativeTrials?: unknown;
+    cliCumulativeTrials?: unknown;
     envValue?: unknown;
     manifestCumulativeTrials?: unknown;
     metaCumulativeTrials?: unknown;
@@ -79,9 +98,13 @@ interface ScorerModule {
     universe: UniverseSeries,
     split: 'train' | 'holdout',
     options?: {
+      pinCumulativeTrials?: unknown;
+      cliCumulativeTrials?: unknown;
       nCumulative?: unknown;
       envCumulativeTrials?: unknown;
       manifestCumulativeTrials?: unknown;
+      pinsPath?: string;
+      fullInputSha256?: string;
     },
   ) => ScorerScorePayload;
 }
@@ -589,20 +612,47 @@ test('1. rsi/program.md는 rsi-program/1 단일 JSON 펜스·허용/금지 키·
   }
 });
 
-test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs 및 shared/quant/*.ts의 AST 전체 상대 import 폐포·package.json·시드 전수를 누락 없이 포함한다', () => {
+test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs·eval-pins.json 및 shared/quant/*.ts의 AST 전체 상대 import 폐포·package.json·시드 전수(총 24건)를 누락 없이 포함한다', async () => {
+  const scorerMod = await loadScorerModule();
   const raw = readFileSync(PROGRAM_MD_PATH, 'utf8');
   const { contract } = parseAndValidateProgramMdStandalone(raw);
   const frozenList: string[] = contract.frozen?.repoPaths ?? [];
   const frozenSet = new Set(frozenList);
 
   assert.equal(frozenSet.size, frozenList.length, 'frozen.repoPaths에 중복 항목이 없어야 합니다.');
+  assert.equal(frozenList.length, 24, `frozen.repoPaths는 정확히 24건이어야 합니다(현재 ${frozenList.length}건).`);
   assert.ok(frozenSet.has('package.json'), 'package.json이 frozen.repoPaths에 포함되어야 합니다.');
+  assert.ok(
+    frozenSet.has('rsi/eval/eval-pins.json'),
+    'rsi/eval/eval-pins.json이 frozen.repoPaths에 포함되어야 합니다.',
+  );
 
   const evalScripts = readdirSync(EVAL_DIR)
     .filter((f) => f.endsWith('.mjs'))
     .map((f) => path.join(EVAL_DIR, f))
     .sort();
   assert.equal(evalScripts.length, 3, 'rsi/eval/에는 3개(.mjs) 스크립트가 존재해야 합니다.');
+
+  const evalJsonFiles = readdirSync(EVAL_DIR)
+    .filter((f) => f.endsWith('.json'))
+    .map((f) => path.join(EVAL_DIR, f))
+    .sort();
+  assert.deepEqual(
+    evalJsonFiles.map((p) => path.basename(p)),
+    ['eval-pins.json'],
+    'rsi/eval/에는 eval-pins.json 동결 설정 파일이 존재해야 합니다.',
+  );
+
+  // eval-pins.json 기본 스키마 및 합성 Holdout fullInputSha256 교차 일치 검증
+  const loadedPins = scorerMod.loadEvalPins();
+  const synthHoldoutUniverse = createHoldoutBenchmarkUniverse();
+  const exportFullSha = computeFullEvaluationInputSha256(synthHoldoutUniverse);
+  const scorerFullSha = scorerMod.computeFullEvaluationInputSha256(synthHoldoutUniverse);
+  assert.equal(exportFullSha, scorerFullSha, 'research-export와 scorer의 fullInputSha256이 일치해야 합니다.');
+  assert.equal(loadedPins.schemaVersion, 'gon-stock03.rsi.eval-pins/1');
+  assert.equal(loadedPins.cumulativeTrials, 72);
+  assert.equal(loadedPins.syntheticHoldoutFullInputSha256, exportFullSha);
+  assert.equal(loadedPins.observedHoldoutFullInputSha256, null);
 
   const quantFiles = readdirSync(QUANT_DIR)
     .filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'))
@@ -626,7 +676,7 @@ test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs 및 shared/quant/*.ts의 
       missingFromFrozen.push(rel);
     }
   }
-  for (const absPath of [...quantFiles, ...evalScripts, ...seedFiles]) {
+  for (const absPath of [...quantFiles, ...evalScripts, ...evalJsonFiles, ...seedFiles]) {
     const rel = path.relative(REPO_ROOT, absPath).replaceAll('\\', '/');
     if (!frozenSet.has(rel)) {
       missingFromFrozen.push(rel);
@@ -1134,6 +1184,11 @@ test('8. scripts/research-export.ts는 저장소 내부 경로를 FORBIDDEN_REPO
     assert.equal(manifest.schemaVersion, 'research-sealed-manifest/1');
     assert.equal(manifest.fileName, 'holdout-benchmark.json');
     assert.equal(manifest.sha256, sha256Hex(readFileSync(dataFile)));
+    const expectedSynthFullSha = computeFullEvaluationInputSha256(
+      JSON.parse(readFileSync(dataFile, 'utf8')) as UniverseSeries,
+    );
+    assert.equal(manifest.fullInputSha256, expectedSynthFullSha);
+    assert.equal(summary.fullInputSha256, expectedSynthFullSha);
 
     // --force 없이 재실행 시 OUTPUT_ALREADY_EXISTS 거부
     const cliNoForce = spawnSync(
@@ -1177,6 +1232,8 @@ test('8. scripts/research-export.ts는 저장소 내부 경로를 FORBIDDEN_REPO
           to: '20250228',
           startedAt: '2025-02-28T09:00:00Z',
           coverageComplete: true,
+          nextDate: null,
+          status: { complete: true },
           quality: { state: 'passed' },
         }),
       );
@@ -1234,6 +1291,11 @@ test('8. scripts/research-export.ts는 저장소 내부 경로를 FORBIDDEN_REPO
       obsManifest.sha256,
       sha256Hex(readFileSync(path.join(obsOutDir, 'observed-benchmark.json'))),
     );
+    const expectedObsFullSha = computeFullEvaluationInputSha256(
+      JSON.parse(readFileSync(path.join(obsOutDir, 'observed-benchmark.json'), 'utf8')) as UniverseSeries,
+    );
+    assert.equal(obsManifest.fullInputSha256, expectedObsFullSha);
+    assert.equal(obsSummary.fullInputSha256, expectedObsFullSha);
   } finally {
     rmSync(workTmpDir, { recursive: true, force: true });
   }
@@ -1522,11 +1584,11 @@ test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 
     assert.equal(baseRes.status, 0, `빈 문자열 기본 실행 실패: ${baseRes.stderr}`);
     assert.ok(baseRes.stderr.includes('nBudget=72'));
     assert.ok(baseRes.stderr.includes('nCumulative=72'));
-    assert.ok(baseRes.stderr.includes('nCumulativeSource=budget_default'));
+    assert.ok(baseRes.stderr.includes('nCumulativeSource=eval_pins'));
     const baseJson = JSON.parse(baseRes.stdout.trim());
     assert.equal(baseJson.meta.nBudget, 72);
     assert.equal(baseJson.meta.nCumulative, 72);
-    assert.equal(baseJson.meta.nCumulativeSource, 'budget_default');
+    assert.equal(baseJson.meta.nCumulativeSource, 'eval_pins');
 
     const highRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: '288' });
     assert.equal(highRes.status, 0, `상향 누적 실행 실패: ${highRes.stderr}`);
@@ -1547,7 +1609,7 @@ test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 
     const lowJson = JSON.parse(lowRes.stdout.trim());
     assert.equal(lowJson.meta.nBudget, 72);
     assert.equal(lowJson.meta.nCumulative, 72, 'nCumulative는 nBudget=72 미만으로 하향될 수 없습니다.');
-    assert.equal(lowJson.meta.nCumulativeSource, 'env:RSI_CUMULATIVE_TRIALS(clamped_to_budget)');
+    assert.equal(lowJson.meta.nCumulativeSource, 'eval_pins');
     assert.equal(lowJson.totalScore, baseJson.totalScore);
 
     // parseStrictEvaluationJson 호환성 확인
@@ -1602,16 +1664,23 @@ test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 
   }
 });
 
-test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha 필수 검증 및 Holdout 튜플 해시 핀 고정(HOLDOUT_DATASET_SHA_MISMATCH / HOLDOUT_PIN_MISMATCH)', async () => {
-  const { EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA, loadVerifiedHoldoutUniverse } = await loadScorerModule();
+test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha·fullInputSha256 필수 검증 및 eval-pins.json 핀 고정(HOLDOUT_DATASET_SHA_MISMATCH / HOLDOUT_PIN_MISMATCH / HOLDOUT_PIN_REQUIRED)', async () => {
+  const {
+    EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA,
+    EXPECTED_SYNTHETIC_HOLDOUT_FULL_INPUT_SHA256,
+    loadEvalPins,
+    loadVerifiedHoldoutUniverse,
+  } = await loadScorerModule();
+  const defaultPins = loadEvalPins();
   const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-holdout-pin-'));
   try {
-    // 11-1) 기본 synthetic-holdout 출력의 datasetSha가 EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA와 100% 일치
+    // 11-1) 기본 synthetic-holdout 출력의 datasetSha 및 fullInputSha256이 기대 핀과 100% 일치
     const defaultDir = path.join(workTmpDir, 'default-synth');
     const defaultSummary = exportSyntheticHoldout({ outDir: defaultDir });
     assert.equal(defaultSummary.datasetSha, EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA);
+    assert.equal(defaultSummary.fullInputSha256, EXPECTED_SYNTHETIC_HOLDOUT_FULL_INPUT_SHA256);
     const loadedDefault = loadVerifiedHoldoutUniverse(defaultDir, {
-      pinnedHoldoutSha256: EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA,
+      pinnedHoldoutSha256: EXPECTED_SYNTHETIC_HOLDOUT_FULL_INPUT_SHA256,
     });
     assert.equal(loadedDefault.dates.length, 500);
 
@@ -1680,7 +1749,7 @@ test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha 필수 검증 및 H
       /HOLDOUT_PIN_MISMATCH/,
     );
 
-    // 관측 데이터(observed_daily_adjusted) Holdout 번들에서의 RSI_PINNED_HOLDOUT_SHA256 검증
+    // 관측 데이터(observed_daily_adjusted) Holdout 번들에서의 eval-pins.json observedHoldoutFullInputSha256 필수 검증
     const obsHoldoutDir = path.join(workTmpDir, 'observed-holdout');
     mkdirSync(obsHoldoutDir, { recursive: true });
     const baseSynth = createHoldoutBenchmarkUniverse();
@@ -1693,6 +1762,7 @@ test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha 필수 검증 및 H
     };
     const obsDatasetSha = computeUniverseDatasetSha(obsDraft);
     const obsFinal: UniverseSeries = { ...obsDraft, datasetSha: obsDatasetSha };
+    const obsFullInputSha256 = computeFullEvaluationInputSha256(obsFinal);
     const obsText = `${JSON.stringify(obsFinal, null, 2)}\n`;
     writeFileSync(path.join(obsHoldoutDir, 'holdout-benchmark.json'), obsText, 'utf8');
     writeFileSync(
@@ -1704,6 +1774,7 @@ test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha 필수 검증 및 H
           datasetKind: 'observed_daily_adjusted',
           datasetId: obsFinal.datasetId,
           datasetSha: obsDatasetSha,
+          fullInputSha256: obsFullInputSha256,
           fileName: 'holdout-benchmark.json',
           sha256: sha256Hex(obsText),
           byteLength: Buffer.byteLength(obsText, 'utf8'),
@@ -1721,10 +1792,20 @@ test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha 필수 검증 및 H
       'utf8',
     );
 
-    const loadedObs = loadVerifiedHoldoutUniverse(obsHoldoutDir, { pinnedHoldoutSha256: obsDatasetSha });
+    assert.throws(
+      () => loadVerifiedHoldoutUniverse(obsHoldoutDir),
+      /HOLDOUT_PIN_REQUIRED/,
+      '기본 eval-pins.json(observedHoldoutFullInputSha256: null)에서는 관측 Holdout이 즉시 HOLDOUT_PIN_REQUIRED로 거부되어야 합니다.',
+    );
+    const loadedObs = loadVerifiedHoldoutUniverse(obsHoldoutDir, {
+      evalPins: { ...defaultPins, observedHoldoutFullInputSha256: obsFullInputSha256 },
+    });
     assert.equal(loadedObs.datasetKind, 'observed_daily_adjusted');
     assert.throws(
-      () => loadVerifiedHoldoutUniverse(obsHoldoutDir, { pinnedHoldoutSha256: 'b'.repeat(64) }),
+      () =>
+        loadVerifiedHoldoutUniverse(obsHoldoutDir, {
+          evalPins: { ...defaultPins, observedHoldoutFullInputSha256: 'b'.repeat(64) },
+        }),
       /HOLDOUT_PIN_MISMATCH/,
     );
   } finally {
@@ -1991,12 +2072,12 @@ test('14. [Astra M4 + Carbon m2] observed-export는 비통과/미완료 run을 r
         CREATE TABLE daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id, date));
       `);
       const badRuns = [
-        { id: 'r-failed', code: '005930', adjustment: 'adjusted', coverageComplete: true, quality: { state: 'failed' } },
-        { id: 'r-unverified', code: '000660', adjustment: 'adjusted', coverageComplete: true, quality: { state: 'unverified' } },
-        { id: 'r-partial-cov', code: '035420', adjustment: 'adjusted', coverageComplete: false, quality: { state: 'passed' } },
-        { id: 'r-partial-next', code: '051910', adjustment: 'adjusted', coverageComplete: true, nextDate: '20250215', quality: { state: 'passed' } },
-        { id: 'r-status-inc', code: '069500', adjustment: 'adjusted', coverageComplete: true, status: { complete: false, phase: 'loading' }, quality: { state: 'passed' } },
-        { id: 'r-status-err', code: '105560', adjustment: 'adjusted', coverageComplete: true, status: { complete: true, error: 'rate limit' }, quality: { state: 'passed' } },
+        { id: 'r-failed', code: '005930', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: { complete: true }, quality: { state: 'failed' } },
+        { id: 'r-unverified', code: '000660', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: { complete: true }, quality: { state: 'unverified' } },
+        { id: 'r-partial-cov', code: '035420', adjustment: 'adjusted', coverageComplete: false, nextDate: null, status: { complete: true }, quality: { state: 'passed' } },
+        { id: 'r-partial-next', code: '051910', adjustment: 'adjusted', coverageComplete: true, nextDate: '20250215', status: { complete: true }, quality: { state: 'passed' } },
+        { id: 'r-status-inc', code: '069500', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: { complete: false, phase: 'loading' }, quality: { state: 'passed' } },
+        { id: 'r-status-err', code: '105560', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: { complete: true, error: 'rate limit' }, quality: { state: 'passed' } },
       ];
       const insRun = failDb.prepare('INSERT INTO daily_runs VALUES (?, ?)');
       const insBar = failDb.prepare('INSERT INTO daily_bars VALUES (?, ?, ?)');
@@ -2621,4 +2702,562 @@ test('16. [Carbon m4 + m5] collectRelativeImportGraphAst는 비리터럴 동적 
   assert.equal(propFromAllIn.kind, 'patch');
   const mutatedFromAllIn = JSON.parse(propFromAllIn.edits![0].utf8) as StrategyGenomeV1;
   assert.equal(mutatedFromAllIn.sizing.kind, 'vol_target', 'all_in 출발 시에는 시드 기본 sizing을 채택해야 합니다.');
+});
+
+test('17. [Astra R2 M1] clearenv 모사 동결 eval-pins.json 양 split 동일 적용·CLI --cumulative-trials 지원 및 비정상 입력/손상 eval-pins Fail-Closed 검증', () => {
+  const { contract } = parseAndValidateProgramMdStandalone(readFileSync(PROGRAM_MD_PATH, 'utf8'));
+  const evalSnapDir = createIsolatedFrozenEvalSnapshot(contract.frozen.repoPaths);
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-clearenv-pins-'));
+  const sealedHoldoutDir = path.join(workTmpDir, 'sealed-holdout');
+
+  try {
+    assert.equal(existsSync(path.join(evalSnapDir, 'node_modules')), false);
+    assert.equal(existsSync(path.join(evalSnapDir, 'rsi/eval/eval-pins.json')), true);
+
+    exportSyntheticHoldout({ outDir: sealedHoldoutDir });
+
+    const subjStdout = execFileSync(
+      process.execPath,
+      ['--no-warnings', path.join(evalSnapDir, 'rsi/eval/subject.mjs')],
+      {
+        cwd: REPO_ROOT,
+        env: { RSI_SPLIT: 'train', RSI_EVAL_STAGE: 'subject' },
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    );
+    const captureFile = writeCaptureEnvelope(workTmpDir, 'capture.json', subjStdout);
+
+    const runClearenvScorer = (
+      snapDir: string,
+      split: 'train' | 'holdout',
+      extraArgs: string[] = [],
+    ) => {
+      const args = ['--no-warnings', path.join(snapDir, 'rsi/eval/scorer.mjs'), captureFile];
+      if (split === 'holdout') args.push(sealedHoldoutDir);
+      args.push(...extraArgs);
+      return spawnSync(process.execPath, args, {
+        cwd: tmpdir(),
+        // bwrap --clearenv 모사: 외부 환경변수 전면 제거
+        env: { RSI_SPLIT: split, RSI_EVAL_STAGE: 'scorer' },
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+    };
+
+    // 17-1) 기본 eval-pins.json(72)에서 clearenv 양 split 실행
+    const baseTrain = runClearenvScorer(evalSnapDir, 'train');
+    assert.equal(baseTrain.status, 0, `clearenv 기본 train 실패: ${baseTrain.stderr}`);
+    const baseTrainJson = JSON.parse(baseTrain.stdout.trim());
+    assert.equal(baseTrainJson.meta.nBudget, 72);
+    assert.equal(baseTrainJson.meta.nCumulative, 72);
+    assert.equal(baseTrainJson.meta.nCumulativeSource, 'eval_pins');
+
+    // 17-2) 동결 스냅샷의 eval-pins.json cumulativeTrials를 288로 갱신 -> clearenv에서 train·holdout 양 split 동일하게 288 적용
+    const pinsPath = path.join(evalSnapDir, 'rsi/eval/eval-pins.json');
+    const origPins = JSON.parse(readFileSync(pinsPath, 'utf8'));
+    writeFileSync(
+      pinsPath,
+      `${JSON.stringify({ ...origPins, cumulativeTrials: 288 }, null, 2)}\n`,
+      'utf8',
+    );
+
+    const train288 = runClearenvScorer(evalSnapDir, 'train');
+    const holdout288 = runClearenvScorer(evalSnapDir, 'holdout');
+    assert.equal(train288.status, 0, `clearenv train(288) 실패: ${train288.stderr}`);
+    assert.equal(holdout288.status, 0, `clearenv holdout(288) 실패: ${holdout288.stderr}`);
+
+    for (const [label, res] of [
+      ['train', train288],
+      ['holdout', holdout288],
+    ] as const) {
+      assert.ok(res.stderr.includes('nBudget=72'), `${label}: stderr nBudget 누락`);
+      assert.ok(res.stderr.includes('nCumulative=288'), `${label}: stderr nCumulative=288 누락`);
+      assert.ok(res.stderr.includes('nCumulativeSource=eval_pins'), `${label}: stderr nCumulativeSource 누락`);
+      const parsed = JSON.parse(res.stdout.trim());
+      assert.equal(parsed.hardGatesPassed, true);
+      assert.equal(parsed.meta.nBudget, 72);
+      assert.equal(parsed.meta.nCumulative, 288);
+      assert.equal(parsed.meta.nCumulativeSource, 'eval_pins');
+    }
+    const train288Json = JSON.parse(train288.stdout.trim());
+    assert.ok(
+      train288Json.metricVector.dsrQuality <= baseTrainJson.metricVector.dsrQuality,
+      'cumulativeTrials 증가(72->288) 시 dsrQuality는 단조 비증가해야 합니다.',
+    );
+
+    // 17-3) CLI --cumulative-trials <N> 및 --cumulative-trials=<N> 지원(양 split 동일 적용 + 하향 불가)
+    const trainCliSpace = runClearenvScorer(evalSnapDir, 'train', ['--cumulative-trials', '360']);
+    const holdoutCliEq = runClearenvScorer(evalSnapDir, 'holdout', ['--cumulative-trials=432']);
+    assert.equal(trainCliSpace.status, 0, `CLI space 옵션 실패: ${trainCliSpace.stderr}`);
+    assert.equal(holdoutCliEq.status, 0, `CLI '=' 옵션 실패: ${holdoutCliEq.stderr}`);
+    assert.equal(JSON.parse(trainCliSpace.stdout.trim()).meta.nCumulative, 360);
+    assert.equal(JSON.parse(trainCliSpace.stdout.trim()).meta.nCumulativeSource, 'cli:--cumulative-trials');
+    assert.equal(JSON.parse(holdoutCliEq.stdout.trim()).meta.nCumulative, 432);
+    assert.equal(JSON.parse(holdoutCliEq.stdout.trim()).meta.nCumulativeSource, 'cli:--cumulative-trials');
+
+    // CLI로 pin(288) 미만(144)을 전달해도 하향 불가 -> 288 유지
+    const cliLowerAttempt = runClearenvScorer(evalSnapDir, 'train', ['--cumulative-trials=144']);
+    assert.equal(cliLowerAttempt.status, 0, `CLI 하향 클램프 실패: ${cliLowerAttempt.stderr}`);
+    assert.equal(JSON.parse(cliLowerAttempt.stdout.trim()).meta.nCumulative, 288);
+    assert.equal(JSON.parse(cliLowerAttempt.stdout.trim()).meta.nCumulativeSource, 'eval_pins');
+
+    // 17-4) 비정상 CLI --cumulative-trials 입력 -> 즉시 Fail-Closed 거부
+    const invalidCliArgsList: string[][] = [
+      ['--cumulative-trials', '0'],
+      ['--cumulative-trials', '-5'],
+      ['--cumulative-trials=-5'],
+      ['--cumulative-trials', '72.5'],
+      ['--cumulative-trials=NaN'],
+      ['--cumulative-trials=abc'],
+      ['--cumulative-trials='],
+      ['--cumulative-trials'],
+      ['--cumulative-trials', '--split', 'train'],
+    ];
+    for (const badArgs of invalidCliArgsList) {
+      const badRes = runClearenvScorer(evalSnapDir, 'train', badArgs);
+      assert.notEqual(badRes.status, 0, `비정상 CLI 인자(${badArgs.join(' ')})는 거부되어야 합니다.`);
+      assert.ok(
+        badRes.stderr.includes('INVALID_CUMULATIVE_TRIALS'),
+        `오류 코드 누락(${badArgs.join(' ')}): ${badRes.stderr}`,
+      );
+    }
+
+    // 17-5) eval-pins.json 누락·JSON 손상·스키마 오류·비정상 cumulativeTrials -> train/holdout 양쪽 Fail-Closed 거부
+    const badPinCases: Array<{ name: string; content: string | null; expectedCode: RegExp }> = [
+      { name: 'missing', content: null, expectedCode: /EVAL_PINS_INVALID/ },
+      { name: 'corrupt-json', content: '{invalid json', expectedCode: /EVAL_PINS_CORRUPT/ },
+      {
+        name: 'wrong-schema',
+        content: JSON.stringify({ ...origPins, schemaVersion: 'wrong/1' }),
+        expectedCode: /EVAL_PINS_SCHEMA_MISMATCH/,
+      },
+      {
+        name: 'trials-zero',
+        content: JSON.stringify({ ...origPins, cumulativeTrials: 0 }),
+        expectedCode: /INVALID_CUMULATIVE_TRIALS/,
+      },
+      {
+        name: 'trials-neg',
+        content: JSON.stringify({ ...origPins, cumulativeTrials: -10 }),
+        expectedCode: /INVALID_CUMULATIVE_TRIALS/,
+      },
+      {
+        name: 'trials-float',
+        content: JSON.stringify({ ...origPins, cumulativeTrials: 72.5 }),
+        expectedCode: /INVALID_CUMULATIVE_TRIALS/,
+      },
+      {
+        name: 'trials-string',
+        content: JSON.stringify({ ...origPins, cumulativeTrials: '72' }),
+        expectedCode: /INVALID_CUMULATIVE_TRIALS/,
+      },
+      {
+        name: 'trials-null',
+        content: JSON.stringify({ ...origPins, cumulativeTrials: null }),
+        expectedCode: /INVALID_CUMULATIVE_TRIALS/,
+      },
+    ];
+
+    for (const tc of badPinCases) {
+      if (tc.content === null) {
+        rmSync(pinsPath, { force: true });
+      } else {
+        writeFileSync(pinsPath, `${tc.content}\n`, 'utf8');
+      }
+      for (const split of ['train', 'holdout'] as const) {
+        const res = runClearenvScorer(evalSnapDir, split);
+        assert.notEqual(res.status, 0, `${tc.name}(${split}): 손상/누락 eval-pins.json은 거부되어야 합니다.`);
+        assert.match(res.stderr, tc.expectedCode, `${tc.name}(${split}): 예상 오류 코드 불일치`);
+      }
+    }
+  } finally {
+    rmSync(evalSnapDir, { recursive: true, force: true });
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('18. [Astra R2 M2] 관측 Holdout(observed_daily_adjusted / raw)은 eval-pins.json observedHoldoutFullInputSha256 핀이 필수이며 null 시 HOLDOUT_PIN_REQUIRED로 거부한다', () => {
+  const { contract } = parseAndValidateProgramMdStandalone(readFileSync(PROGRAM_MD_PATH, 'utf8'));
+  const evalSnapDir = createIsolatedFrozenEvalSnapshot(contract.frozen.repoPaths);
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-obs-pin-'));
+
+  try {
+    const subjStdout = execFileSync(
+      process.execPath,
+      ['--no-warnings', path.join(evalSnapDir, 'rsi/eval/subject.mjs')],
+      {
+        cwd: REPO_ROOT,
+        env: { RSI_SPLIT: 'holdout', RSI_EVAL_STAGE: 'subject' },
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    );
+    const captureFile = writeCaptureEnvelope(workTmpDir, 'capture.json', subjStdout);
+
+    const writeObservedHoldoutBundle = (
+      dirName: string,
+      datasetKind: 'observed_daily_adjusted' | 'observed_daily_raw',
+    ) => {
+      const dir = path.join(workTmpDir, dirName);
+      mkdirSync(dir, { recursive: true });
+      const base = createHoldoutBenchmarkUniverse();
+      const draft: UniverseSeries = {
+        datasetKind,
+        datasetId: `observed:${datasetKind}:test`,
+        dates: base.dates,
+        assets: base.assets,
+        benchmarkCode: base.benchmarkCode,
+      };
+      const datasetSha = computeUniverseDatasetSha(draft);
+      const finalU: UniverseSeries = { ...draft, datasetSha };
+      const fullInputSha256 = computeFullEvaluationInputSha256(finalU);
+      const text = `${JSON.stringify(finalU, null, 2)}\n`;
+      writeFileSync(path.join(dir, 'holdout-benchmark.json'), text, 'utf8');
+      writeFileSync(
+        path.join(dir, 'manifest.json'),
+        `${JSON.stringify(
+          {
+            schemaVersion: 'research-sealed-manifest/1',
+            mode: 'observed-export',
+            datasetKind,
+            datasetId: finalU.datasetId,
+            datasetSha,
+            fullInputSha256,
+            fileName: 'holdout-benchmark.json',
+            sha256: sha256Hex(text),
+            byteLength: Buffer.byteLength(text, 'utf8'),
+            assetCount: finalU.assets.length,
+            tradingDays: finalU.dates.length,
+            firstDate: finalU.dates[0],
+            lastDate: finalU.dates[finalU.dates.length - 1],
+            codes: finalU.assets.map((a) => a.code),
+            benchmarkCode: finalU.benchmarkCode ?? null,
+            createdAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      return { dir, fullInputSha256 };
+    };
+
+    const obsAdj = writeObservedHoldoutBundle('obs-adj-holdout', 'observed_daily_adjusted');
+    const obsRaw = writeObservedHoldoutBundle('obs-raw-holdout', 'observed_daily_raw');
+
+    const runHoldoutScorer = (holdoutDir: string, extraEnv: Record<string, string> = {}) =>
+      spawnSync(
+        process.execPath,
+        ['--no-warnings', path.join(evalSnapDir, 'rsi/eval/scorer.mjs'), captureFile, holdoutDir],
+        {
+          cwd: tmpdir(),
+          env: { RSI_SPLIT: 'holdout', RSI_EVAL_STAGE: 'scorer', ...extraEnv },
+          encoding: 'utf8',
+          timeout: 60_000,
+        },
+      );
+
+    // 18-1) 공개 기본값(observedHoldoutFullInputSha256: null) -> adjusted / raw 모두 HOLDOUT_PIN_REQUIRED 거부
+    for (const [label, bundle] of [
+      ['observed_daily_adjusted', obsAdj],
+      ['observed_daily_raw', obsRaw],
+    ] as const) {
+      const resNullPin = runHoldoutScorer(bundle.dir);
+      assert.notEqual(resNullPin.status, 0, `${label}: 핀 null 시 거부되어야 합니다.`);
+      assert.ok(
+        resNullPin.stderr.includes('HOLDOUT_PIN_REQUIRED'),
+        `${label}: HOLDOUT_PIN_REQUIRED 누락: ${resNullPin.stderr}`,
+      );
+    }
+
+    // 환경변수 RSI_PINNED_HOLDOUT_SHA256으로 우회 시도해도 eval-pins.json null 핀이면 여전히 HOLDOUT_PIN_REQUIRED 거부
+    const envBypassAttempt = runHoldoutScorer(obsAdj.dir, {
+      RSI_PINNED_HOLDOUT_SHA256: obsAdj.fullInputSha256,
+    });
+    assert.notEqual(envBypassAttempt.status, 0);
+    assert.ok(envBypassAttempt.stderr.includes('HOLDOUT_PIN_REQUIRED'));
+
+    const pinsPath = path.join(evalSnapDir, 'rsi/eval/eval-pins.json');
+    const origPins = JSON.parse(readFileSync(pinsPath, 'utf8'));
+
+    // 18-2) 잘못된 형식의 observedHoldoutFullInputSha256 -> 즉시 거부(HOLDOUT_PIN_REQUIRED 포함)
+    writeFileSync(
+      pinsPath,
+      `${JSON.stringify({ ...origPins, observedHoldoutFullInputSha256: 'not-64-hex' }, null, 2)}\n`,
+      'utf8',
+    );
+    const badFormatRes = runHoldoutScorer(obsAdj.dir);
+    assert.notEqual(badFormatRes.status, 0);
+    assert.ok(badFormatRes.stderr.includes('HOLDOUT_PIN_REQUIRED'));
+
+    // 18-3) 다른 64자리 SHA-256 핀 -> HOLDOUT_PIN_MISMATCH 거부
+    writeFileSync(
+      pinsPath,
+      `${JSON.stringify({ ...origPins, observedHoldoutFullInputSha256: 'c'.repeat(64) }, null, 2)}\n`,
+      'utf8',
+    );
+    const wrongPinRes = runHoldoutScorer(obsAdj.dir);
+    assert.notEqual(wrongPinRes.status, 0);
+    assert.ok(
+      wrongPinRes.stderr.includes('HOLDOUT_PIN_MISMATCH'),
+      `HOLDOUT_PIN_MISMATCH 누락: ${wrongPinRes.stderr}`,
+    );
+
+    // 18-4) 정확한 64자리 소문자 fullInputSha256 핀 설정 -> clearenv에서 정상 통과
+    writeFileSync(
+      pinsPath,
+      `${JSON.stringify({ ...origPins, observedHoldoutFullInputSha256: obsAdj.fullInputSha256 }, null, 2)}\n`,
+      'utf8',
+    );
+    const okRes = runHoldoutScorer(obsAdj.dir);
+    assert.equal(okRes.status, 0, `정확한 관측 핀 통과 실패: ${okRes.stderr}`);
+    const parsedOk = JSON.parse(okRes.stdout.trim());
+    assert.equal(parsedOk.hardGatesPassed, true);
+    assert.equal(parsedOk.meta.datasetKind, 'observed_daily_adjusted');
+    assert.equal(parsedOk.meta.fullInputSha256, obsAdj.fullInputSha256);
+  } finally {
+    rmSync(evalSnapDir, { recursive: true, force: true });
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('19. [Astra R2 M3] fullInputSha256 교차 일치 및 자산 순서 반전·benchmarkCode·sector 변경 재수출 위조 시 HOLDOUT_PIN_MISMATCH 차단 검증', async () => {
+  const scorerMod = await loadScorerModule();
+  const { contract } = parseAndValidateProgramMdStandalone(readFileSync(PROGRAM_MD_PATH, 'utf8'));
+  const evalSnapDir = createIsolatedFrozenEvalSnapshot(contract.frozen.repoPaths);
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-fullinput-tamper-'));
+
+  try {
+    // 19-1) research-export.ts와 scorer.mjs의 computeFullEvaluationInputSha256 교차 일치 검증(Train & Holdout)
+    for (const u of [createTrainBenchmarkUniverse(), createHoldoutBenchmarkUniverse()]) {
+      assert.equal(
+        computeFullEvaluationInputSha256(u),
+        scorerMod.computeFullEvaluationInputSha256(u),
+        '두 모듈의 computeFullEvaluationInputSha256은 바이트 단위로 동일해야 합니다.',
+      );
+    }
+
+    const subjStdout = execFileSync(
+      process.execPath,
+      ['--no-warnings', path.join(evalSnapDir, 'rsi/eval/subject.mjs')],
+      {
+        cwd: REPO_ROOT,
+        env: { RSI_SPLIT: 'holdout', RSI_EVAL_STAGE: 'subject' },
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    );
+    const captureFile = writeCaptureEnvelope(workTmpDir, 'capture.json', subjStdout);
+
+    // 19-2) manifest.fullInputSha256 누락/불일치 -> HOLDOUT_FULL_INPUT_SHA_MISMATCH 거부
+    const missingFullDir = path.join(workTmpDir, 'missing-full-sha');
+    exportSyntheticHoldout({ outDir: missingFullDir });
+    const missingManifestPath = path.join(missingFullDir, 'manifest.json');
+    chmodSync(missingManifestPath, 0o600);
+    const mf = JSON.parse(readFileSync(missingManifestPath, 'utf8'));
+    delete mf.fullInputSha256;
+    writeFileSync(missingManifestPath, `${JSON.stringify(mf, null, 2)}\n`, 'utf8');
+    assert.throws(
+      () => scorerMod.loadVerifiedHoldoutUniverse(missingFullDir),
+      /HOLDOUT_FULL_INPUT_SHA_MISMATCH/,
+    );
+
+    // 19-3) 재수출 위조 공격 3종: sha256·datasetSha·fullInputSha256까지 모두 정상 재계산해도 eval-pins.json에서 즉시 HOLDOUT_PIN_MISMATCH 거부
+    const baseHoldout = createHoldoutBenchmarkUniverse();
+    const origDatasetSha = computeUniverseDatasetSha(baseHoldout);
+    const origFullSha = computeFullEvaluationInputSha256(baseHoldout);
+
+    const forgeryCases: Array<{ name: string; mutate: (u: UniverseSeries) => UniverseSeries }> = [
+      {
+        name: 'reversed-assets',
+        mutate: (u) => ({
+          ...u,
+          assets: [...u.assets].reverse(),
+        }),
+      },
+      {
+        name: 'changed-benchmark-code',
+        mutate: (u) => ({
+          ...u,
+          benchmarkCode: '900103',
+        }),
+      },
+      {
+        name: 'changed-sector',
+        mutate: (u) => ({
+          ...u,
+          assets: u.assets.map((a, idx) => (idx === 0 ? { ...a, sector: 'BondETF' } : a)),
+        }),
+      },
+    ];
+
+    for (const fc of forgeryCases) {
+      const forgedDir = path.join(workTmpDir, `forged-${fc.name}`);
+      mkdirSync(forgedDir, { recursive: true });
+
+      const forgedDraft = fc.mutate(structuredClone(baseHoldout));
+      const forgedDatasetSha = computeUniverseDatasetSha({ ...forgedDraft, datasetSha: undefined });
+      const forgedUniverse: UniverseSeries = { ...forgedDraft, datasetSha: forgedDatasetSha };
+      const forgedFullSha = computeFullEvaluationInputSha256(forgedUniverse);
+
+      // datasetSha는 동일하게 유지되어도 fullInputSha256은 반드시 달라져야 함
+      assert.equal(forgedDatasetSha, origDatasetSha, `${fc.name}: datasetSha 동일성 전제 확인`);
+      assert.notEqual(forgedFullSha, origFullSha, `${fc.name}: fullInputSha256은 반드시 변경되어야 합니다.`);
+
+      const text = `${JSON.stringify(forgedUniverse, null, 2)}\n`;
+      writeFileSync(path.join(forgedDir, 'holdout-benchmark.json'), text, 'utf8');
+      writeFileSync(
+        path.join(forgedDir, 'manifest.json'),
+        `${JSON.stringify(
+          {
+            schemaVersion: 'research-sealed-manifest/1',
+            mode: 'synthetic-holdout',
+            datasetKind: 'synthetic_regime_benchmark',
+            datasetId: forgedUniverse.datasetId ?? 'holdout:forged',
+            datasetSha: forgedDatasetSha,
+            fullInputSha256: forgedFullSha,
+            fileName: 'holdout-benchmark.json',
+            sha256: sha256Hex(text),
+            byteLength: Buffer.byteLength(text, 'utf8'),
+            assetCount: forgedUniverse.assets.length,
+            tradingDays: forgedUniverse.dates.length,
+            firstDate: forgedUniverse.dates[0],
+            lastDate: forgedUniverse.dates[forgedUniverse.dates.length - 1],
+            codes: forgedUniverse.assets.map((a) => a.code),
+            benchmarkCode: forgedUniverse.benchmarkCode ?? null,
+            createdAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+
+      const res = spawnSync(
+        process.execPath,
+        ['--no-warnings', path.join(evalSnapDir, 'rsi/eval/scorer.mjs'), captureFile, forgedDir],
+        {
+          cwd: tmpdir(),
+          env: { RSI_SPLIT: 'holdout', RSI_EVAL_STAGE: 'scorer' },
+          encoding: 'utf8',
+          timeout: 60_000,
+        },
+      );
+      assert.notEqual(res.status, 0, `${fc.name}: 위조 재수출 Holdout은 거부되어야 합니다.`);
+      assert.ok(
+        res.stderr.includes('HOLDOUT_PIN_MISMATCH'),
+        `${fc.name}: HOLDOUT_PIN_MISMATCH 누락: ${res.stderr}`,
+      );
+    }
+  } finally {
+    rmSync(evalSnapDir, { recursive: true, force: true });
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('20. [Astra R2 M4] observed-export는 nextDate === null 및 status.complete === true 누락·미완료 run을 rejectedRuns로 격리하고 적격 부재 시 NO_ELIGIBLE_OBSERVED_RUNS로 거부한다', () => {
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-obs-strict-complete-'));
+  const dbPath = path.join(workTmpDir, 'strict-complete.sqlite');
+
+  const dates: string[] = [];
+  const cursor = new Date('2025-01-02T00:00:00Z');
+  while (dates.length < 30) {
+    if (cursor.getUTCDay() !== 0 && cursor.getUTCDay() !== 6) {
+      dates.push(cursor.toISOString().slice(0, 10).replaceAll('-', ''));
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+
+  try {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE daily_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id, date));
+      `);
+      const incompleteRuns: Array<Record<string, unknown>> = [
+        { id: 'r-no-next', code: '005930', adjustment: 'adjusted', coverageComplete: true, status: { complete: true }, quality: { state: 'passed' } },
+        { id: 'r-no-status', code: '000660', adjustment: 'adjusted', coverageComplete: true, nextDate: null, quality: { state: 'passed' } },
+        { id: 'r-null-status', code: '035420', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: null, quality: { state: 'passed' } },
+        { id: 'r-str-status', code: '051910', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: 'complete', quality: { state: 'passed' } },
+        { id: 'r-empty-status', code: '069500', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: {}, quality: { state: 'passed' } },
+        { id: 'r-status-false', code: '105560', adjustment: 'adjusted', coverageComplete: true, nextDate: null, status: { complete: false }, quality: { state: 'passed' } },
+        { id: 'r-next-date-str', code: '035720', adjustment: 'adjusted', coverageComplete: true, nextDate: '2026-01-02', status: { complete: true }, quality: { state: 'passed' } },
+      ];
+      const insRun = db.prepare('INSERT INTO daily_runs VALUES (?, ?)');
+      const insBar = db.prepare('INSERT INTO daily_bars VALUES (?, ?, ?)');
+      for (const r of incompleteRuns) {
+        insRun.run(String(r.id), JSON.stringify(r));
+        for (const d of dates) {
+          insBar.run(
+            String(r.id),
+            d,
+            JSON.stringify({ date: d, open: 20_000, high: 20_500, low: 19_500, close: 20_100, volume: 300_000 }),
+          );
+        }
+      }
+    } finally {
+      db.close();
+    }
+
+    // 20-1) 적격 run 0건 -> 7건 전부 rejectedRuns로 격리되고 NO_ELIGIBLE_OBSERVED_RUNS로 실패
+    const failOutDir = path.join(workTmpDir, 'fail-out');
+    let capturedRejected: Array<{ runId: string; reasons: string[] }> = [];
+    assert.throws(
+      () => exportObservedFromSqlite({ dbPath, outDir: failOutDir }),
+      (err: unknown) => {
+        if (!(err instanceof ResearchExportError) || err.code !== 'NO_ELIGIBLE_OBSERVED_RUNS') {
+          return false;
+        }
+        capturedRejected = (err.details?.rejectedRuns as Array<{ runId: string; reasons: string[] }>) ?? [];
+        return true;
+      },
+    );
+    assert.equal(capturedRejected.length, 7);
+    const byId = new Map(capturedRejected.map((r) => [r.runId, r.reasons]));
+    assert.ok(byId.get('r-no-next')?.includes('next_date_missing'));
+    assert.ok(byId.get('r-no-status')?.includes('status_missing'));
+    assert.ok(byId.get('r-null-status')?.includes('status_missing'));
+    assert.ok(byId.get('r-str-status')?.includes('status_missing'));
+    assert.ok(byId.get('r-empty-status')?.includes('status_incomplete'));
+    assert.ok(byId.get('r-status-false')?.includes('status_incomplete'));
+    assert.ok(byId.get('r-next-date-str')?.includes('partial_next_date_pending'));
+    assert.equal(existsSync(failOutDir), false);
+
+    // 20-2) 명시적 nextDate: null && status: { complete: true } 적격 1건 추가 시 해당 1건만 내보내고 나머지 7건은 rejectedRuns 유지
+    const db2 = new DatabaseSync(dbPath);
+    try {
+      db2.prepare('INSERT INTO daily_runs VALUES (?, ?)').run(
+        'r-valid',
+        JSON.stringify({
+          id: 'r-valid',
+          code: '005380',
+          adjustment: 'adjusted',
+          coverageComplete: true,
+          nextDate: null,
+          status: { complete: true },
+          quality: { state: 'passed' },
+        }),
+      );
+      const insBar = db2.prepare('INSERT INTO daily_bars VALUES (?, ?, ?)');
+      for (const d of dates) {
+        insBar.run(
+          'r-valid',
+          d,
+          JSON.stringify({ date: d, open: 200_000, high: 202_000, low: 198_000, close: 201_000, volume: 400_000 }),
+        );
+      }
+    } finally {
+      db2.close();
+    }
+
+    const okOutDir = path.join(workTmpDir, 'ok-out');
+    const summary = exportObservedFromSqlite({ dbPath, outDir: okOutDir });
+    assert.deepEqual(summary.exportedCodes, ['005380']);
+    assert.equal(summary.rejectedRuns.length, 7);
+    assert.ok(/^[0-9a-f]{64}$/.test(summary.fullInputSha256));
+  } finally {
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
 });
