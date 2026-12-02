@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "strategy-genome/1",
+  "id": "9ea0d3dafacf824d0b9e44be484fe2a1a041a69b9b0871db364c98375b32e3be",
+  "parentId": null,
+  "family": "single_rule",
+  "signal": {
+    "kind": "rsi2_pullback",
+    "rsiPeriod": 2,
+    "oversoldThreshold": 15,
+    "longTrendMa": 100,
+    "exitShortMa": 5,
+    "maxHoldingDays": 10
+  },
+  "universe": {
+    "codes": [
+      "900001",
+      "900002",
+      "900003",
+      "900004",
+      "900005",
+      "900006",
+      "900007",
+      "900008",
+      "900009"
+    ]
+  },
+  "execution": {
+    "timing": "next_open"
+  },
+  "sizing": {
+    "kind": "fixed_fraction",
+    "fraction": 0.7
+  },
+  "risk": {
+    "unconstrained": true,
+    "rules": []
+  },
+  "parents": [],
+  "provenance": {
+    "origin": "seed_catalog",
+    "notes": "RSI(2) 단기 과매도 눌림목 평균회귀 공개 합성 시드",
+    "tags": [
+      "seed",
+      "rsi2",
+      "mean-reversion"
+    ]
+  }
+}

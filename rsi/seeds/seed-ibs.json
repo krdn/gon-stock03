@@ -1,0 +1,47 @@
+{
+  "schemaVersion": "strategy-genome/1",
+  "id": "95e171271e8e0e1362ad79e37701a24832fcc2700401e1893d8fc9b3e661d919",
+  "parentId": null,
+  "family": "p1_alpha",
+  "signal": {
+    "kind": "ibs_reversion",
+    "entryIbs": 0.2,
+    "exitIbs": 0.8,
+    "trendMaPeriod": 80,
+    "maxHoldDays": 8
+  },
+  "universe": {
+    "codes": [
+      "900001",
+      "900002",
+      "900003",
+      "900004",
+      "900005",
+      "900006",
+      "900007",
+      "900008",
+      "900009"
+    ]
+  },
+  "execution": {
+    "timing": "next_open"
+  },
+  "sizing": {
+    "kind": "fixed_fraction",
+    "fraction": 0.7
+  },
+  "risk": {
+    "unconstrained": true,
+    "rules": []
+  },
+  "parents": [],
+  "provenance": {
+    "origin": "seed_catalog",
+    "notes": "IBS(Internal Bar Strength) 단기 회귀 공개 합성 시드",
+    "tags": [
+      "seed",
+      "ibs",
+      "p1-alpha"
+    ]
+  }
+}

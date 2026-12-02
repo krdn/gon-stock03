@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "strategy-genome/1",
+  "id": "d5dd78199d3c64a618a62def05107095ddb86058114f09d299555012c4a601b1",
+  "parentId": null,
+  "family": "single_rule",
+  "signal": {
+    "kind": "donchian_breakout",
+    "entryLookback": 20,
+    "exitLookback": 10,
+    "volumeMultiplier": 1
+  },
+  "universe": {
+    "codes": [
+      "900001",
+      "900002",
+      "900003",
+      "900004",
+      "900005",
+      "900006",
+      "900007",
+      "900008",
+      "900009"
+    ]
+  },
+  "execution": {
+    "timing": "next_open"
+  },
+  "sizing": {
+    "kind": "vol_target",
+    "volLookback": 20,
+    "targetAnnualVolPct": 18,
+    "maxAllocationPct": 90
+  },
+  "risk": {
+    "unconstrained": true,
+    "rules": []
+  },
+  "parents": [],
+  "provenance": {
+    "origin": "seed_catalog",
+    "notes": "돈치안 채널 돌파(20/10) 공개 합성 시드",
+    "tags": [
+      "seed",
+      "donchian",
+      "trend"
+    ]
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": "strategy-genome/1",
+  "id": "6b9a193c8d0cf9eb7593169a7c1cfc260552f77062dbfd17cf1fbcd075a512dc",
+  "parentId": null,
+  "family": "single_rule",
+  "signal": {
+    "kind": "ma_crossover",
+    "maType": "ema",
+    "fast": 10,
+    "slow": 40,
+    "regimePeriod": null,
+    "minRelativeVolume": 0
+  },
+  "universe": {
+    "codes": [
+      "900001",
+      "900002",
+      "900003",
+      "900004",
+      "900005",
+      "900006",
+      "900007",
+      "900008",
+      "900009"
+    ]
+  },
+  "execution": {
+    "timing": "next_open"
+  },
+  "sizing": {
+    "kind": "all_in"
+  },
+  "risk": {
+    "unconstrained": true,
+    "rules": []
+  },
+  "parents": [],
+  "provenance": {
+    "origin": "seed_catalog",
+    "notes": "Plane R 무제한(unconstrained) EMA 교차 기준선 — 가드레일·사이징 진화 출발점",
+    "tags": [
+      "seed",
+      "unconstrained-baseline",
+      "ma-crossover"
+    ]
+  }
+}
