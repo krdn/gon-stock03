@@ -6,9 +6,9 @@
  * - 상승·횡보·2020-03형 급락·고변동 반등·장기 약세 레짐, GARCH형 변동성 클러스터링,
  *   시가 갭, 개별 종목 ±30% 상하한가 이벤트 및 2023 KRX 호가단위 반올림을 포함한다.
  */
-import { createHash } from 'node:crypto';
 import { createSeededRng } from './bootstrap.ts';
 import { roundToKrxTick } from './friction.ts';
+import { computeUniverseDatasetSha } from './guardrail-induction.ts';
 import type { AssetSeries, Bar, UniverseSeries } from './types.ts';
 
 interface SyntheticAssetProfile {
@@ -214,24 +214,17 @@ export function generateSyntheticBenchmarkUniverse(
     };
   });
 
-  const shaHash = createHash('sha256');
-  shaHash.update(`seed:${options.seed}\nkind:synthetic_regime_benchmark\ndates:${dates.join(',')}\n`);
-  for (const asset of assets) {
-    shaHash.update(`asset:${asset.code}:${asset.isEtf ? 1 : 0}:${asset.bars.length}\n`);
-    for (const bar of asset.bars) {
-      shaHash.update(`${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume};`);
-    }
-    shaHash.update('\n');
-  }
-  const datasetSha = shaHash.digest('hex');
-
-  return {
+  const draftUniverse: UniverseSeries = {
     datasetKind: 'synthetic_regime_benchmark',
     datasetId: options.datasetId ?? `synth:${options.seed}`,
-    datasetSha,
     dates,
     assets,
     benchmarkCode: assets.find((a) => a.code === '900008')?.code ?? assets[0].code,
+  };
+
+  return {
+    ...draftUniverse,
+    datasetSha: computeUniverseDatasetSha(draftUniverse),
   };
 }
 

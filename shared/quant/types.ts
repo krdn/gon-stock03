@@ -496,6 +496,13 @@ export interface RawExecutionCheckSample {
   reportedSellTax: number;
 }
 
+/** 원가격 검증 대조용 평가 구간 체결 식별 키. */
+export interface ExecutionTradeRef {
+  date: string;
+  code: string;
+  side: OrderSide;
+}
+
 /** 실행일 원가격/조정계수 및 KRX 시장 물리 대조 증거 객체. */
 export interface RawExecutionEvidence {
   samples: readonly RawExecutionCheckSample[];
@@ -506,6 +513,8 @@ export interface RawExecutionEvidence {
 export interface RawExecutionVerificationResult {
   passed: boolean;
   checkedSamples: number;
+  requiredSamples: number;
+  matchedEvalTradeCount: number;
   tickAlignedCount: number;
   priceLimitValidCount: number;
   sellTaxValidCount: number;
@@ -606,6 +615,12 @@ export interface SimulationResult {
   ruinBreached: boolean;
   invariantsVerified: boolean;
   invariantViolationReason?: string;
+  /** 종료 시점 현금 잔액(독립 TradeRecord[] shadow 원장 재검산 대조용). */
+  finalCash?: number;
+  /** 종료 시점 종목별 보유 수량(독립 TradeRecord[] shadow 원장 재검산 대조용). */
+  finalPositions?: Record<string, number>;
+  /** 종료 봉 종가 기준 종목별 평가 단가(독립 TradeRecord[] shadow 원장 재검산 대조용). */
+  finalMarkPrices?: Record<string, number>;
   parityMode: boolean;
 }
 
@@ -666,6 +681,7 @@ export interface PerformanceMetrics {
 export type HardGateFailureCode =
   | 'NON_FINITE_VALUE'
   | 'NON_FINITE_METRIC'
+  | 'INVALID_THRESHOLD'
   | 'INVARIANT_VIOLATION'
   | 'FRICTION_RELAXED'
   | 'RUIN_BREACHED'
@@ -769,6 +785,9 @@ export type PromotionRejectionCode =
   | 'DEMO_FIXTURE_NOT_PROMOTABLE'
   | 'UNSUPPORTED_DATASET_KIND'
   | 'INVALID_SPLIT_COUNTS'
+  | 'INVALID_THRESHOLD'
+  | 'INVALID_METRIC_RANGE'
+  | 'INVALID_TRIAL_COUNTS'
   | 'INSUFFICIENT_DATA'
   | 'INSUFFICIENT_FOR_PROMOTION'
   | 'MISSING_RAW_EXECUTION_BASIS'
@@ -789,6 +808,10 @@ export interface PromotionGuardInput {
   holdoutDays: number;
   /** 실행일 원가격/조정계수·KRX 호가/가격제한/세금 대조 증거 객체(필수). */
   rawExecutionEvidence?: RawExecutionEvidence;
+  /** 평가 구간 총 체결 건수(선택: 미지정 시 evalTrades 길이, 둘 다 미지정 시 최소 10건 표본 요구). */
+  evalTradeCount?: number;
+  /** 평가 구간 체결 목록((date, code, side) 대조 검증용, 선택). */
+  evalTrades?: readonly ExecutionTradeRef[];
   /** 레거시 불리언 플래그(단독 true로는 우회 불가하며 rawExecutionEvidence 실검증 통과가 필수). */
   rawExecutionCheckPassed?: boolean;
   riskHalted: boolean;
@@ -941,7 +964,7 @@ export type GuardrailInductionResult =
       splitBoundaries: GuardrailSplitBoundaries;
     }
   | {
-      status: 'INSUFFICIENT_DATA';
+      status: 'INSUFFICIENT_DATA' | 'INSUFFICIENT_TRIAL_BUDGET';
       rejectionReason: string;
       unconstrainedWinner: true;
       adoptedPolicy: RiskPolicyGenome;

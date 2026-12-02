@@ -414,6 +414,29 @@ export function createAssetIndicatorCache(asset: Pick<AssetSeries, 'code' | 'bar
 }
 
 /**
+ * 윌리엄스 변동성 돌파의 전일(t = execIndex - 1) 기준 인과적 진입 대기(armed) 여부를 판정한다.
+ * 당일 봉(execIndex)의 시가·고가·저가·종가는 일절 참조하지 않는다.
+ */
+export function isBreakoutArmed(
+  cache: AssetIndicatorCache,
+  execIndex: number,
+  rule: Extract<LegacySingleSignalSpec, { kind: 'volatility_breakout' }>,
+): boolean {
+  const prevIdx = execIndex - 1;
+  if (prevIdx < 0 || execIndex >= cache.bars.length) return false;
+  const requiredPrior = signalWarmup(rule);
+  if (execIndex < requiredPrior) return false;
+
+  const prev = cache.bars[prevIdx];
+  const range = prev.high - prev.low;
+  const trendMa = cache.sma(rule.trendMaPeriod)[prevIdx];
+  if (range <= 0 || !Number.isFinite(trendMa) || prev.close <= trendMa) return false;
+
+  const k = rule.useAdaptiveNoise ? cache.noiseSma(rule.noiseLookback)[prevIdx] : rule.k;
+  return Number.isFinite(k);
+}
+
+/**
  * 윌리엄스 변동성 돌파의 당일 목표가 진입 판정(전일 t = execIndex - 1 기준, 당일 시가·고가만 참조).
  * 기존 shared/strategy-rules.ts의 breakoutEntry()와 정확히 일치한다.
  */
@@ -422,19 +445,12 @@ export function evaluateBreakoutEntry(
   execIndex: number,
   rule: Extract<LegacySingleSignalSpec, { kind: 'volatility_breakout' }>,
 ): number | undefined {
+  if (!isBreakoutArmed(cache, execIndex, rule)) return undefined;
   const prevIdx = execIndex - 1;
-  if (prevIdx < 0 || execIndex >= cache.bars.length) return undefined;
-  const requiredPrior = signalWarmup(rule);
-  if (execIndex < requiredPrior) return undefined;
-
   const prev = cache.bars[prevIdx];
   const today = cache.bars[execIndex];
   const range = prev.high - prev.low;
-  const trendMa = cache.sma(rule.trendMaPeriod)[prevIdx];
-  if (range <= 0 || !Number.isFinite(trendMa) || prev.close <= trendMa) return undefined;
-
   const k = rule.useAdaptiveNoise ? cache.noiseSma(rule.noiseLookback)[prevIdx] : rule.k;
-  if (!Number.isFinite(k)) return undefined;
   const target = today.open + k * range;
   if (today.high >= target) {
     return Math.max(today.open, target);

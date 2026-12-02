@@ -8,6 +8,7 @@
  *   DSR 비정상 시행 수·분산, 장부 불변식 위반 시 즉시 Hard Gate 실패(6키 모두 0)를 강제한다.
  */
 import { isFrictionRelaxed } from './friction.ts';
+import { verifySpotLedgerInvariants } from './simulator.ts';
 import type {
   EvaluationResult,
   HardGateFailureCode,
@@ -22,6 +23,12 @@ const EULER_MASCHERONI = 0.5772156649015329;
 
 /** 비용·장부 합계 검산 허용 오차. */
 const COST_EPS = 1e-6;
+
+/** evaluateSimulation C군 활동 Hard Gate 하향 불가 기본 하한 상수. */
+export const DEFAULT_EVAL_MIN_SAMPLE_DAYS = 20;
+export const DEFAULT_EVAL_MIN_ROUND_TRIPS = 3;
+export const DEFAULT_EVAL_MIN_TRADE_DAYS = 4;
+export const DEFAULT_EVAL_MIN_EXPOSURE = 0.05;
 
 /** 6대 불변 MetricVector6 가중치(합 = 1.00). */
 export const METRIC_VECTOR_WEIGHTS: Readonly<MetricVector6> = {
@@ -365,82 +372,81 @@ export function computeDrawdownAndCvar(dailyReturns: readonly number[]): {
 }
 
 /**
- * 동일 포지션 분할 주문을 합산하여 독립 왕복 거래 수(0 → >0 → 0 완결 기준)를 집계한다.
- * 한 포지션을 10번에 나누어 매수·매도해도 포지션이 완전히 청산(positionAfter === 0)될 때 1회로만 카운트한다.
+ * 동일 포지션 분할 주문을 합산하여 평가 창(bar >= evalStartIndex) 내 독립 왕복 거래 수
+ * (0 → >0 → 0 완결 기준)를 집계한다.
+ * - evalStartIndex 이전(trade.bar < evalStartIndex) 체결 이력에서 종목별 초기 보유 수량을 복원하여,
+ *   평가 창 진입 전부터 이미 보유 중이던 포지션에 추가 매수 후 전량 청산하는 경우는 신규 독립 왕복으로 세지 않는다.
+ * - 기존 보유 포지션이 0으로 완전 청산된 이후 평가 창 내에서 새로 0 → >0 진입하여 0으로 닫힌 에피소드만 1회 카운트한다.
  */
-export function countIndependentRoundTrips(trades: readonly TradeRecord[]): {
+export function countIndependentRoundTrips(
+  trades: readonly TradeRecord[],
+  evalStartIndex = 0,
+): {
   independentRoundTrips: number;
   episodePnls: number[];
 } {
-  const openState = new Map<string, { opened: boolean; accumPnl: number }>();
+  const stateByCode = new Map<
+    string,
+    { holdingQty: number; seen: boolean; openedInEval: boolean; accumPnl: number }
+  >();
+
+  // 1) 평가 창 진입 이전(bar < evalStartIndex) 보유 수량 복원
+  for (const trade of trades) {
+    if (trade.bar >= evalStartIndex) continue;
+    let state = stateByCode.get(trade.code);
+    if (!state) {
+      state = { holdingQty: 0, seen: true, openedInEval: false, accumPnl: 0 };
+      stateByCode.set(trade.code, state);
+    }
+    state.holdingQty = Math.max(0, trade.positionAfter);
+    state.seen = true;
+  }
+
+  // 2) 평가 창 내부(bar >= evalStartIndex)에서 0 → >0 → 0 완전 에피소드만 집계
   let completed = 0;
   const episodePnls: number[] = [];
 
   for (const trade of trades) {
-    let state = openState.get(trade.code);
+    if (trade.bar < evalStartIndex) continue;
+    let state = stateByCode.get(trade.code);
     if (!state) {
-      state = { opened: false, accumPnl: 0 };
-      openState.set(trade.code, state);
+      // evalStartIndex 이전 이력이 생략된 직접 호출에서도 positionAfter/qty로 진입 직전 보유분을 보수 복원
+      const inferredPrev =
+        trade.side === 'buy'
+          ? Math.max(0, trade.positionAfter - trade.qty)
+          : Math.max(0, trade.positionAfter + trade.qty);
+      state = { holdingQty: inferredPrev, seen: true, openedInEval: false, accumPnl: 0 };
+      stateByCode.set(trade.code, state);
     }
-    if (trade.side === 'buy' && trade.positionAfter > 0 && !state.opened) {
-      state.opened = true;
+
+    const prevQty = state.holdingQty;
+    if (trade.side === 'buy' && prevQty === 0 && trade.positionAfter > 0 && !state.openedInEval) {
+      state.openedInEval = true;
       state.accumPnl = 0;
     }
-    if (trade.realizedPnl !== undefined && state.opened) {
+    if (trade.realizedPnl !== undefined && state.openedInEval) {
       state.accumPnl += trade.realizedPnl;
     }
-    if (trade.side === 'sell' && trade.positionAfter === 0 && state.opened) {
-      completed += 1;
-      episodePnls.push(state.accumPnl);
-      state.opened = false;
+    if (trade.side === 'sell' && trade.positionAfter === 0) {
+      if (state.openedInEval) {
+        completed += 1;
+        episodePnls.push(state.accumPnl);
+      }
+      state.openedInEval = false;
       state.accumPnl = 0;
     }
+    state.holdingQty = Math.max(0, trade.positionAfter);
   }
 
   return { independentRoundTrips: completed, episodePnls };
 }
 
 /**
- * 시뮬레이션 체결 기록의 구조적 현물 장부 불변식(정수 수량·체결대금·보유수량 연속성·비음수 현금 흐름)을 독립 검산한다.
+ * 시뮬레이션 체결 기록의 구조적 현물 장부 불변식을 초기 현금 + TradeRecord[] 기반
+ * 독립 shadow 원장 재검산(verifySpotLedgerInvariants)으로 검증한다.
  */
 function checkTradeLedgerIntegrity(sim: SimulationResult): boolean {
-  if (sim.invariantsVerified !== true || sim.invariantViolationReason !== undefined) {
-    return false;
-  }
-  if (!Number.isFinite(sim.initialCapital) || sim.initialCapital <= 0) {
-    return false;
-  }
-  let runningCash = sim.initialCapital;
-  const holdings = new Map<string, number>();
-
-  for (const tr of sim.trades) {
-    if (!Number.isInteger(tr.qty) || tr.qty <= 0) return false;
-    if (!Number.isFinite(tr.fillPrice) || tr.fillPrice <= 0) return false;
-    if (!Number.isFinite(tr.notional) || Math.abs(tr.notional - tr.fillPrice * tr.qty) > COST_EPS) {
-      return false;
-    }
-    if (!Number.isInteger(tr.positionAfter) || tr.positionAfter < 0) return false;
-
-    const prevHeld = holdings.get(tr.code) ?? 0;
-    if (tr.side === 'buy') {
-      const nextHeld = prevHeld + tr.qty;
-      if (tr.positionAfter !== nextHeld) return false;
-      runningCash -= tr.notional + (Number.isFinite(tr.cost.commission) ? tr.cost.commission : 0);
-      holdings.set(tr.code, nextHeld);
-    } else if (tr.side === 'sell') {
-      if (tr.qty > prevHeld) return false;
-      const nextHeld = prevHeld - tr.qty;
-      if (tr.positionAfter !== nextHeld) return false;
-      const fee = Number.isFinite(tr.cost.commission) ? tr.cost.commission : 0;
-      const tax = Number.isFinite(tr.cost.tax) ? tr.cost.tax : 0;
-      runningCash += tr.notional - fee - tax;
-      holdings.set(tr.code, nextHeld);
-    } else {
-      return false;
-    }
-    if (runningCash < -COST_EPS) return false;
-  }
-  return true;
+  return verifySpotLedgerInvariants(sim).ok;
 }
 
 /** 전략 평가 추가 옵션. */
@@ -491,10 +497,48 @@ export function evaluateSimulation(
   const nCumulative = dsrInputsInvalid ? 1 : nCumulativeRaw;
   const safeTrialsVariance = dsrInputsInvalid ? undefined : options.trialsVarianceDaily;
 
-  const minSampleDays = options.minSampleDays ?? 20;
-  const minRoundTrips = options.minRoundTrips ?? 3;
-  const minTradeDays = options.minTradeDays ?? 4;
-  const minExposure = options.minExposure ?? 0.05;
+  // Fail-Closed 활동 하한 검증: NaN/비유한/음수 즉시 INVALID_THRESHOLD, 기본 하한 미만 하향 우회는 Math.max로 차단(상향만 허용)
+  let invalidThreshold = false;
+  const resolveIntFloor = (raw: number | undefined, defaultFloor: number): number => {
+    if (raw === undefined) return defaultFloor;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      invalidThreshold = true;
+      return defaultFloor;
+    }
+    return Math.max(defaultFloor, raw);
+  };
+  const resolveRatioFloor = (raw: number | undefined, defaultFloor: number): number => {
+    if (raw === undefined) return defaultFloor;
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+      invalidThreshold = true;
+      return defaultFloor;
+    }
+    return Math.max(defaultFloor, raw);
+  };
+
+  const minSampleDays = resolveIntFloor(options.minSampleDays, DEFAULT_EVAL_MIN_SAMPLE_DAYS);
+  const minRoundTrips = resolveIntFloor(options.minRoundTrips, DEFAULT_EVAL_MIN_ROUND_TRIPS);
+  const minTradeDays = resolveIntFloor(options.minTradeDays, DEFAULT_EVAL_MIN_TRADE_DAYS);
+  const minExposure = resolveRatioFloor(options.minExposure, DEFAULT_EVAL_MIN_EXPOSURE);
+
+  if (
+    options.ruleComplexityCount !== undefined &&
+    (typeof options.ruleComplexityCount !== 'number' ||
+      !Number.isInteger(options.ruleComplexityCount) ||
+      options.ruleComplexityCount < 0)
+  ) {
+    invalidThreshold = true;
+  }
+
+  const extraMetricOptionInvalid =
+    (options.oosPositiveFoldRatio !== undefined &&
+      (typeof options.oosPositiveFoldRatio !== 'number' ||
+        !Number.isFinite(options.oosPositiveFoldRatio) ||
+        options.oosPositiveFoldRatio < 0 ||
+        options.oosPositiveFoldRatio > 1)) ||
+    (options.stressExpectedReturnPct !== undefined &&
+      (typeof options.stressExpectedReturnPct !== 'number' ||
+        !Number.isFinite(options.stressExpectedReturnPct)));
 
   const evalStartIndex =
     Number.isInteger(sim.evalStartIndex) && sim.evalStartIndex >= 0
@@ -529,10 +573,17 @@ export function evaluateSimulation(
       sim.evalTotalCommission + sim.evalTotalTax + sim.evalTotalSlippage - sim.evalTotalCost,
     ) > COST_EPS;
 
-  let evalNotional = 0;
-  let evalTradeCostSum = 0;
-  for (const t of evalTrades) {
+  let hasInvalidTradeFriction = false;
+
+  // 전체 체결(워밍업 포함)의 비용/마찰 필드(impactBps, spreadBps 포함) 유한·비음수 전수 검증
+  for (const t of sim.trades) {
     const c = t.cost;
+    if (!c || typeof c !== 'object') {
+      hasNonFiniteCost = true;
+      hasInvalidCostBreakdown = true;
+      hasInvalidTradeFriction = true;
+      continue;
+    }
     const finiteFields =
       Number.isFinite(c.commission) &&
       Number.isFinite(c.tax) &&
@@ -543,17 +594,32 @@ export function evaluateSimulation(
     if (!finiteFields) {
       hasNonFiniteCost = true;
       hasInvalidCostBreakdown = true;
-    } else {
-      if (
-        c.commission < 0 ||
-        c.tax < 0 ||
-        c.slippage < 0 ||
-        c.totalCost < 0 ||
-        Math.abs(c.commission + c.tax + c.slippage - c.totalCost) > COST_EPS ||
-        c.frictionVersion !== sim.frictionVersion
-      ) {
-        hasInvalidCostBreakdown = true;
+      if (!Number.isFinite(c.impactBps) || !Number.isFinite(c.spreadBps)) {
+        hasInvalidTradeFriction = true;
       }
+      continue;
+    }
+    if (c.impactBps < 0 || c.spreadBps < 0) {
+      hasInvalidCostBreakdown = true;
+      hasInvalidTradeFriction = true;
+    }
+    if (
+      c.commission < 0 ||
+      c.tax < 0 ||
+      c.slippage < 0 ||
+      c.totalCost < 0 ||
+      Math.abs(c.commission + c.tax + c.slippage - c.totalCost) > COST_EPS ||
+      c.frictionVersion !== sim.frictionVersion
+    ) {
+      hasInvalidCostBreakdown = true;
+    }
+  }
+
+  let evalNotional = 0;
+  let evalTradeCostSum = 0;
+  for (const t of evalTrades) {
+    const c = t.cost;
+    if (c && typeof c === 'object' && Number.isFinite(c.totalCost)) {
       evalTradeCostSum += c.totalCost;
     }
     evalNotional += t.notional;
@@ -580,7 +646,9 @@ export function evaluateSimulation(
         !Number.isFinite(t.cost.commission) ||
         !Number.isFinite(t.cost.tax) ||
         !Number.isFinite(t.cost.slippage) ||
-        !Number.isFinite(t.cost.totalCost),
+        !Number.isFinite(t.cost.totalCost) ||
+        !Number.isFinite(t.cost.impactBps) ||
+        !Number.isFinite(t.cost.spreadBps),
     );
 
   const ddStats = computeDrawdownAndCvar(dailyReturns);
@@ -606,8 +674,8 @@ export function evaluateSimulation(
   const downsideDev = sampleDays > 0 ? Math.sqrt(downsideSqSum / sampleDays) * Math.sqrt(252) : 0;
   const sortino = downsideDev > 1e-12 ? (meanDaily * 252) / downsideDev : (meanDaily > 0 ? 10 : 0);
 
-  // 평가 창(bar >= evalStartIndex) 전용 거래·노출·회전율·비용 지표
-  const { independentRoundTrips, episodePnls } = countIndependentRoundTrips(evalTrades);
+  // 평가 창(bar >= evalStartIndex) 전용 거래·노출·회전율·비용 지표(진입 전 보유분 복원 포함)
+  const { independentRoundTrips, episodePnls } = countIndependentRoundTrips(sim.trades, evalStartIndex);
   const distinctTradeDays = new Set(evalTrades.map((t) => t.date)).size;
   const timeWeightedExposure =
     sim.exposureSeries.length > 0
@@ -676,9 +744,14 @@ export function evaluateSimulation(
   };
 
   if (hasNonFinite) pushFailure('NON_FINITE_VALUE');
-  if (dsrInputsInvalid || hasNonFiniteCost) pushFailure('NON_FINITE_METRIC');
+  if (dsrInputsInvalid || hasNonFiniteCost || extraMetricOptionInvalid) pushFailure('NON_FINITE_METRIC');
+  if (invalidThreshold) pushFailure('INVALID_THRESHOLD');
   if (!checkTradeLedgerIntegrity(sim)) pushFailure('INVARIANT_VIOLATION');
-  if (sim.parityMode === true || isFrictionRelaxed(sim.frictionConfig, sim.frictionVersion).relaxed) {
+  if (
+    sim.parityMode === true ||
+    hasInvalidTradeFriction ||
+    isFrictionRelaxed(sim.frictionConfig, sim.frictionVersion).relaxed
+  ) {
     pushFailure('FRICTION_RELAXED');
   }
   if (sim.ruinBreached || ddStats.maxDrawdown >= 0.7 || sim.finalEquity < sim.initialCapital * 0.3) {

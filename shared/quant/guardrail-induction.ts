@@ -39,6 +39,14 @@ import type {
 const MIN_TRAIN_POST_WARMUP_BARS = 20;
 /** 최종 미접촉 홀드아웃 최소 봉 수. */
 const MIN_HOLDOUT_BARS = 20;
+/** LOO 가지치기 포함 가드레일 유도 최소 시행 예산(U 부검 1 + 학습 후보 1 + OOS 검증 1 + LOO 여유 1). */
+export const MIN_GUARDRAIL_TRIAL_BUDGET = 4;
+
+/** m개 채택 규칙에 대해 LOO 가지치기가 최악의 경우 소비할 수 있는 미캐시 평가 횟수 상계. */
+function looWorstCaseTrials(ruleCount: number): number {
+  if (ruleCount <= 1) return 0;
+  return Math.floor((ruleCount * ruleCount + ruleCount - 4) / 2);
+}
 
 /** 기본 수동 프리셋 리스크 정책(H팔 비교 기준선). */
 export const DEFAULT_MANUAL_PRESET_RISK: RiskPolicyGenome = {
@@ -261,23 +269,43 @@ function ruleSetKey(rules: readonly AdaptiveGuardrailRule[]): string {
   return rules.map(ruleSignature).sort().join('|');
 }
 
+function normalizeShaNumber(value: number, label: string): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`유니버스 datasetSha 계산 실패(${label}): 비유한 수치(${String(value)})가 포함되어 있습니다.`);
+  }
+  return Object.is(value, -0) ? '0' : String(value);
+}
+
 /**
- * 유니버스의 결정론 SHA-256 해시를 산출한다.
- * universe.datasetSha가 없을 때는 종목·날짜만이 아니라 모든 종목의 모든 봉 OHLCV 수치 전부를 해시에 포함한다.
+ * 유니버스의 결정론 SHA-256 해시를 전 종목·전 봉 OHLCV 실데이터로부터 항상 재계산한다.
+ * - universe.datasetSha가 제공된 경우에도 무조건 실데이터 해시를 재계산하여 대조하며,
+ *   불일치(위조 문자열 또는 단 1봉 OHLCV/volume/isEtf 변조) 시 즉시 명시적 Error를 던진다.
  */
 export function computeUniverseDatasetSha(universe: UniverseSeries): string {
-  if (universe.datasetSha && universe.datasetSha.length > 0) return universe.datasetSha;
   const hash = createHash('sha256');
   hash.update(`kind:${universe.datasetKind}\n`);
   hash.update(`dates:${universe.dates.join(',')}\n`);
-  for (const asset of universe.assets) {
+  const sortedAssets = [...universe.assets].sort((a, b) => a.code.localeCompare(b.code));
+  for (const asset of sortedAssets) {
     hash.update(`asset:${asset.code}:${asset.isEtf ? 1 : 0}:${asset.bars.length}\n`);
-    for (const bar of asset.bars) {
-      hash.update(`${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume};`);
+    for (let i = 0; i < asset.bars.length; i++) {
+      const bar = asset.bars[i];
+      const tag = `${asset.code}[${i}]`;
+      hash.update(
+        `${bar.date},${normalizeShaNumber(bar.open, `${tag}.open`)},${normalizeShaNumber(bar.high, `${tag}.high`)},${normalizeShaNumber(bar.low, `${tag}.low`)},${normalizeShaNumber(bar.close, `${tag}.close`)},${normalizeShaNumber(bar.volume, `${tag}.volume`)};`,
+      );
     }
     hash.update('\n');
   }
-  return hash.digest('hex');
+  const computed = hash.digest('hex');
+  if (universe.datasetSha !== undefined) {
+    if (typeof universe.datasetSha !== 'string' || universe.datasetSha !== computed) {
+      throw new Error(
+        `유니버스 datasetSha 무결성 불일치(provided=${String(universe.datasetSha)}, computed=${computed}).`,
+      );
+    }
+  }
+  return computed;
 }
 
 /**
@@ -297,24 +325,21 @@ export function induceGuardrails(
 
   const seed = config.seed ?? 'guardrail-induction-v1';
   const bootstrapB = Math.max(40, Math.floor(config.bootstrapB ?? 200));
-  const maxTrials = Math.max(10, Math.floor(config.maxTrials ?? 60));
   const maxRules = Math.max(1, Math.min(8, Math.floor(config.maxRules ?? 4)));
   const complexityPenalty = config.complexityPenaltyPerRule ?? 0.003;
   const priorTrials = Math.max(0, Math.floor(config.priorCumulativeTrials ?? 0));
+  // 실데이터 전 종목·전 봉 OHLCV 기반 해시 재계산 및 universe.datasetSha 무결성 대조
   const datasetSha = computeUniverseDatasetSha(universe);
 
   const totalBars = universe.dates.length;
   const warmup = genomeWarmup(baseGenome);
-  const holdoutBars =
-    config.holdoutBars !== undefined
-      ? config.holdoutBars
-      : Math.max(MIN_HOLDOUT_BARS, Math.floor(totalBars * 0.2));
 
-  const rejectInsufficient = (
+  const rejectWithStatus = (
+    status: 'INSUFFICIENT_DATA' | 'INSUFFICIENT_TRIAL_BUDGET',
     rejectionReason: string,
     splitBoundaries: GuardrailSplitBoundaries,
   ): GuardrailInductionResult => ({
-    status: 'INSUFFICIENT_DATA',
+    status,
     rejectionReason,
     unconstrainedWinner: true,
     adoptedPolicy: { unconstrained: true, rules: [] },
@@ -327,6 +352,38 @@ export function induceGuardrails(
     datasetSha,
     splitBoundaries,
   });
+
+  // maxTrials 상한 엄격 검증: 내부 상향 금지, 비유한/비정수/최소 예산 미달 시 명시 거부
+  const rawMaxTrials = config.maxTrials ?? 60;
+  if (
+    typeof rawMaxTrials !== 'number' ||
+    !Number.isInteger(rawMaxTrials) ||
+    rawMaxTrials < MIN_GUARDRAIL_TRIAL_BUDGET
+  ) {
+    return rejectWithStatus(
+      'INSUFFICIENT_TRIAL_BUDGET',
+      `maxTrials(${String(config.maxTrials)})는 LOO 포함 최소 탐색 예산(${MIN_GUARDRAIL_TRIAL_BUDGET}) 이상의 유한 양의 정수여야 합니다.`,
+      {
+        trainStart: 0,
+        trainEnd: 0,
+        selectionOosStart: 0,
+        selectionOosEnd: 0,
+        holdoutStart: totalBars,
+        holdoutEnd: totalBars,
+      },
+    );
+  }
+  const maxTrials = rawMaxTrials;
+
+  const holdoutBars =
+    config.holdoutBars !== undefined
+      ? config.holdoutBars
+      : Math.max(MIN_HOLDOUT_BARS, Math.floor(totalBars * 0.2));
+
+  const rejectInsufficient = (
+    rejectionReason: string,
+    splitBoundaries: GuardrailSplitBoundaries,
+  ): GuardrailInductionResult => rejectWithStatus('INSUFFICIENT_DATA', rejectionReason, splitBoundaries);
 
   if (!Number.isInteger(holdoutBars) || holdoutBars < MIN_HOLDOUT_BARS || holdoutBars >= totalBars) {
     return rejectInsufficient(
@@ -415,11 +472,13 @@ export function induceGuardrails(
     holdoutBars: 0,
   };
 
-  // LOO 가지치기용 예산 사전 예약(예산 소진으로 LOO가 생략되지 않도록 구조적 보장)
-  const reservedForLoo = Math.min(maxRules, Math.max(1, maxTrials - 3));
-  const searchBudgetCap = maxTrials - reservedForLoo;
-  const oosSelectionReserve = Math.min(maxRules, Math.max(2, Math.floor((searchBudgetCap - 1) / 2)));
-  const trainScreenCap = Math.max(1, searchBudgetCap - oosSelectionReserve);
+  // LOO 가지치기 및 Selection-OOS 검증용 예산 사전 예약(항상 trialsConsumed <= maxTrials 엄격 준수)
+  const oosAndLooReserve = Math.max(2, Math.min(maxRules * 2, Math.floor((maxTrials - 1) / 2)));
+  const trainScreenCap = Math.max(2, maxTrials - oosAndLooReserve);
+  const hasValidBenchmark =
+    typeof universe.benchmarkCode === 'string' &&
+    universe.benchmarkCode.trim().length > 0 &&
+    universe.assets.some((a) => a.code === universe.benchmarkCode && a.bars.length > 0);
 
   let trialsConsumed = 0;
   let candidateRulesTested = 0;
@@ -442,6 +501,7 @@ export function induceGuardrails(
 
   for (const cid of targetClusters) {
     for (const rule of buildCandidateGuardrailsForCluster(cid)) {
+      if (rule.kind === 'regime_block' && !hasValidBenchmark) continue;
       const sig = ruleSignature(rule);
       if (!seenSig.has(sig)) {
         seenSig.add(sig);
@@ -457,7 +517,7 @@ export function induceGuardrails(
   const rankedCandidates: ScoredCandidate[] = [];
 
   for (const candidate of candidatePool) {
-    if (trialsConsumed >= trainScreenCap) break;
+    if (trialsConsumed >= trainScreenCap || trialsConsumed >= maxTrials) break;
     const candGenome = withRiskPolicy(baseGenome, { unconstrained: false, rules: [candidate] });
     // 후보 규칙의 워밍업이 고정된 학습 창 또는 홀드아웃 전 워밍업을 초과하면 학습 창을 확장하지 않고 건너뜀
     const candWarmup = genomeWarmup(candGenome);
@@ -519,14 +579,17 @@ export function induceGuardrails(
   const topToValidate = rankedCandidates.slice(0, Math.min(10, rankedCandidates.length));
   for (const item of topToValidate) {
     if (currentRules.length >= maxRules) break;
-    // 후보 1건 OOS 검증(1 trial) 후 LOO 가지치기(채택될 최대 규칙 수)에 필요한 예산을 항상 예약 유지
-    const minNeededAfterStep = currentRules.length + 1;
-    if (trialsConsumed + 1 + minNeededAfterStep > maxTrials || trialsConsumed >= searchBudgetCap) {
-      break;
-    }
     if (currentRules.some((r) => r.kind === item.rule.kind)) continue;
 
+    // 후보 1건 OOS 검증(1 trial) 후 채택 시 최악의 LOO 가지치기 비용까지 포함한 예산이 maxTrials 이하인지 엄격 확인
     const nextRules = [...currentRules, item.rule];
+    const nextAlreadyCached = selectionOosCache.has(ruleSetKey(nextRules));
+    const stepCost = nextAlreadyCached ? 0 : 1;
+    const worstCaseLooAfterAdopt = looWorstCaseTrials(nextRules.length);
+    if (trialsConsumed + stepCost + worstCaseLooAfterAdopt > maxTrials) {
+      break;
+    }
+
     const nextOos = evaluateSelectionOos(nextRules, true);
     if (nextOos.dates.length === 0 || currentOos.dates.length === 0) continue;
 
@@ -576,7 +639,7 @@ export function induceGuardrails(
     }
   }
 
-  // 4단계: 예약 예산으로 Leave-One-Out Ablation 가지치기(Selection-OOS 전용)
+  // 4단계: 예약 예산으로 Leave-One-Out Ablation 가지치기(Selection-OOS 전용, trialsConsumed <= maxTrials 엄격 준수)
   const prunedRules: AdaptiveGuardrailRule[] = [];
   if (currentRules.length > 0) {
     let survivors = [...currentRules];
@@ -588,7 +651,7 @@ export function induceGuardrails(
       for (let i = 0; i < survivors.length; i++) {
         const target = survivors[i];
         const without = survivors.filter((_, idx) => idx !== i);
-        const alreadyCached = selectionOosCache.has(ruleSetKey(without));
+        const alreadyCached = without.length === 0 || selectionOosCache.has(ruleSetKey(without));
         if (!alreadyCached && trialsConsumed >= maxTrials) {
           break;
         }
@@ -618,6 +681,18 @@ export function induceGuardrails(
     for (let i = 0; i < survivors.length; i++) {
       const target = survivors[i];
       const withoutFinal = survivors.filter((_, idx) => idx !== i);
+      const alreadyCached = withoutFinal.length === 0 || selectionOosCache.has(ruleSetKey(withoutFinal));
+      if (!alreadyCached && trialsConsumed >= maxTrials) {
+        finalizedSurvivors.push({
+          ...structuredClone(target),
+          provenance: {
+            origin: 'ablated_survivor',
+            failureClusterId: target.provenance.failureClusterId,
+            evidence: target.provenance.evidence,
+          },
+        });
+        continue;
+      }
       const withoutFinalOos =
         withoutFinal.length === 0 ? baseOos : evaluateSelectionOos(withoutFinal, true);
 

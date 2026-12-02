@@ -783,6 +783,17 @@ export function validateStrategyGenome(raw: unknown): GenomeValidationResult {
     if (!['next_open', 'intraday_breakout', 'next_close'].includes(String(raw.execution.timing))) {
       errors.push("genome.execution.timing: 'next_open' | 'intraday_breakout' | 'next_close' 중 하나여야 합니다.");
     }
+    if (isRecord(raw.signal) && typeof raw.signal.kind === 'string' && typeof raw.execution.timing === 'string') {
+      if (raw.signal.kind === 'volatility_breakout' && raw.execution.timing !== 'intraday_breakout') {
+        errors.push(
+          `genome.execution.timing: volatility_breakout 신호는 'intraday_breakout' 실행 타이밍 전용입니다(현재 '${raw.execution.timing}').`,
+        );
+      } else if (raw.signal.kind !== 'volatility_breakout' && raw.execution.timing === 'intraday_breakout') {
+        errors.push(
+          `genome.execution.timing: 'intraday_breakout' 실행 타이밍은 volatility_breakout 신호 전용입니다(현재 '${raw.signal.kind}').`,
+        );
+      }
+    }
     if (raw.execution.rebalanceDays !== undefined && !isIntInRange(raw.execution.rebalanceDays, 1, 120)) {
       errors.push('genome.execution.rebalanceDays: 1~120 정수여야 합니다.');
     }

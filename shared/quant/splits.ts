@@ -148,6 +148,7 @@ export function buildExpandingPurgedWalkForward(
 
 /**
  * 유니버스 시계열을 전 종목 동일 거래일 인덱스 범위 [start, end)로 안전하게 절단한다.
+ * 부분 절단 시 부모 유니버스의 datasetSha는 제거하여 하위 슬라이스의 해시 오용을 방지한다.
  */
 export function sliceUniverseByIndex(
   universe: UniverseSeries,
@@ -156,8 +157,11 @@ export function sliceUniverseByIndex(
 ): UniverseSeries {
   const s = Math.max(0, Math.floor(start));
   const e = Math.min(universe.dates.length, Math.floor(end));
+  const isFullRange = s === 0 && e === universe.dates.length;
+  const { datasetSha, ...rest } = universe;
   return {
-    ...universe,
+    ...rest,
+    ...(isFullRange && datasetSha !== undefined ? { datasetSha } : {}),
     dates: universe.dates.slice(s, e),
     assets: universe.assets.map((asset) => ({
       ...asset,
@@ -494,13 +498,23 @@ export function runCpcvDiagnostic(
   };
 }
 
+/** PromotionGuard 활동성 하향 불가 기본 하한 상수. */
+export const DEFAULT_PROMO_MIN_ROUND_TRIPS = 10;
+export const DEFAULT_PROMO_MIN_TRADE_DAYS = 10;
+export const DEFAULT_PROMO_MIN_EXPOSURE = 0.05;
+
 /**
  * 단일 승격 가드(PromotionGuard) — 완전 Fail-Closed:
  * - tradingDays < 252 시 INSUFFICIENT_DATA를 최우선 primaryReason으로 배치한다.
  * - trainDays/holdoutDays/tradingDays 정수·비음수·합계 정합성(INVALID_SPLIT_COUNTS)을 강제한다.
+ * - nBudget/nCumulative 정수·순서 정합성(nBudget >= 1 && nCumulative >= nBudget, INVALID_TRIAL_COUNTS)을 강제한다.
+ * - 비율/확률(dsrCumulative, dsrBudget, oosPositiveFoldRatio, timeWeightedExposure)은 [0, 1] 유한 실수,
+ *   카운트(independentRoundTrips, distinctTradeDays)는 유한 음이 아닌 정수로 강제한다(INVALID_METRIC_RANGE).
+ * - 활동 하한(minRoundTrips, minTradeDays, minExposure)은 NaN/비유한/음수 시 INVALID_THRESHOLD 거부,
+ *   기본 하한 미만 하향 시도는 Math.max로 차단(상향만 허용)한다.
  * - datasetKind는 정확히 'observed_daily_adjusted'만 허용하며 알 수 없는 문자열 포함 전부 거부한다.
- * - rawExecutionEvidence를 friction.ts(KRX 호가·±30% 가격제한·매도세·조정계수)로 실제 검증해
- *   단순 boolean 우회를 차단한다.
+ * - rawExecutionEvidence를 friction.ts(최소 표본·evalTrades 실대조·KRX 호가·±30% 가격제한·매도세·조정계수)로
+ *   실제 검증해 단순 boolean 또는 1건 자기신고 위조 우회를 차단한다.
  * - riskHalted !== false(true, undefined, null)를 모두 HALTED_BLOCKED로 거부한다.
  */
 export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVerdict {
@@ -548,13 +562,74 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
     pushReason('INSUFFICIENT_FOR_PROMOTION');
   }
 
-  // 4. 구조화된 실행일 원가격/조정계수 + KRX 호가·가격제한·세금 검증(단순 boolean 우회 불가)
-  const rawExecutionVerification = verifyRawExecutionEvidence(input.rawExecutionEvidence);
+  // 4. 시행 횟수(nBudget, nCumulative) 정수 및 순서 정합성(1 <= nBudget <= nCumulative)
+  const trialCountsValid =
+    typeof input.nBudget === 'number' &&
+    Number.isInteger(input.nBudget) &&
+    input.nBudget >= 1 &&
+    typeof input.nCumulative === 'number' &&
+    Number.isInteger(input.nCumulative) &&
+    input.nCumulative >= input.nBudget;
+  if (!trialCountsValid) {
+    pushReason('INVALID_TRIAL_COUNTS');
+  }
+
+  // 5. 비율/확률 [0, 1] 범위 및 활동 카운트 음이 아닌 정수 범위 검증
+  const isUnitRatio = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+  const isNonNegInt = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+  const dsrCumInRange = isUnitRatio(input.dsrCumulative);
+  const dsrBudgetInRange = isUnitRatio(input.dsrBudget);
+  const oosRatioInRange = isUnitRatio(input.oosPositiveFoldRatio);
+  const exposureInRange = isUnitRatio(input.timeWeightedExposure);
+  const roundTripsValid = isNonNegInt(input.independentRoundTrips);
+  const tradeDaysValid = isNonNegInt(input.distinctTradeDays);
+
+  if (
+    !dsrCumInRange ||
+    !dsrBudgetInRange ||
+    !oosRatioInRange ||
+    !exposureInRange ||
+    !roundTripsValid ||
+    !tradeDaysValid
+  ) {
+    pushReason('INVALID_METRIC_RANGE');
+  }
+
+  // 6. 활동 하한 검증: NaN/비유한/음수 즉시 INVALID_THRESHOLD, 기본 하한 미만 하향은 Math.max로 차단(상향만 허용)
+  const resolveIntFloor = (raw: number | undefined, defaultFloor: number): number => {
+    if (raw === undefined) return defaultFloor;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      pushReason('INVALID_THRESHOLD');
+      return defaultFloor;
+    }
+    return Math.max(defaultFloor, raw);
+  };
+  const resolveRatioFloor = (raw: number | undefined, defaultFloor: number): number => {
+    if (raw === undefined) return defaultFloor;
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+      pushReason('INVALID_THRESHOLD');
+      return defaultFloor;
+    }
+    return Math.max(defaultFloor, raw);
+  };
+
+  const minRoundTrips = resolveIntFloor(input.minRoundTrips, DEFAULT_PROMO_MIN_ROUND_TRIPS);
+  const minTradeDays = resolveIntFloor(input.minTradeDays, DEFAULT_PROMO_MIN_TRADE_DAYS);
+  const minExposure = resolveRatioFloor(input.minExposure, DEFAULT_PROMO_MIN_EXPOSURE);
+
+  // 7. 구조화된 실행일 원가격/조정계수 + 최소 표본/평가 체결 실대조 + KRX 호가·가격제한·세금 검증
+  const rawExecutionVerification = verifyRawExecutionEvidence(input.rawExecutionEvidence, {
+    evalTradeCount: input.evalTradeCount,
+    evalTrades: input.evalTrades,
+  });
   if (!rawExecutionVerification.passed || input.rawExecutionCheckPassed === false) {
     pushReason('MISSING_RAW_EXECUTION_BASIS');
   }
 
-  // 5. 긴급정지(riskHalted !== false 모두 거부) 및 C군 Hard Gate
+  // 8. 긴급정지(riskHalted !== false 모두 거부) 및 C군 Hard Gate
   if (input.riskHalted !== false) {
     pushReason('HALTED_BLOCKED');
   }
@@ -562,25 +637,22 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
     pushReason('HARD_GATES_FAILED');
   }
 
-  // 6. 누적 시행 횟수 기반 DSR 및 OOS 폴드 안정성 검증
-  if (!Number.isFinite(input.dsrCumulative) || input.dsrCumulative < 0.95) {
+  // 9. 누적 시행 횟수 기반 DSR 및 OOS 폴드 안정성 검증
+  if (!dsrCumInRange || input.dsrCumulative < 0.95) {
     pushReason('LOW_DSR_CUMULATIVE');
   }
-  if (!Number.isFinite(input.oosPositiveFoldRatio) || input.oosPositiveFoldRatio < 0.6) {
+  if (!oosRatioInRange || input.oosPositiveFoldRatio < 0.6) {
     pushReason('LOW_OOS_POSITIVE_FOLD_RATIO');
   }
 
-  // 7. 최소 활동성 및 비용×2 스트레스 검증
-  const minRoundTrips = input.minRoundTrips ?? 10;
-  const minTradeDays = input.minTradeDays ?? 10;
-  const minExposure = input.minExposure ?? 0.05;
-  if (!Number.isFinite(input.independentRoundTrips) || input.independentRoundTrips < minRoundTrips) {
+  // 10. 최소 활동성 및 비용×2 스트레스 검증
+  if (!roundTripsValid || input.independentRoundTrips < minRoundTrips) {
     pushReason('MIN_ROUND_TRIPS');
   }
-  if (!Number.isFinite(input.distinctTradeDays) || input.distinctTradeDays < minTradeDays) {
+  if (!tradeDaysValid || input.distinctTradeDays < minTradeDays) {
     pushReason('MIN_TRADE_DAYS');
   }
-  if (!Number.isFinite(input.timeWeightedExposure) || input.timeWeightedExposure < minExposure) {
+  if (!exposureInRange || input.timeWeightedExposure < minExposure) {
     pushReason('MIN_EXPOSURE');
   }
   if (!Number.isFinite(input.stress2xExpectedReturnPct) || input.stress2xExpectedReturnPct <= 0) {
@@ -589,10 +661,14 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
 
   const eligible = reasons.length === 0;
   const safeNBudget =
-    Number.isFinite(input.nBudget) && input.nBudget >= 1 ? Math.floor(input.nBudget) : 1;
+    typeof input.nBudget === 'number' && Number.isInteger(input.nBudget) && input.nBudget >= 1
+      ? input.nBudget
+      : 1;
   const safeNCum =
-    Number.isFinite(input.nCumulative) && input.nCumulative >= safeNBudget
-      ? Math.floor(input.nCumulative)
+    typeof input.nCumulative === 'number' &&
+    Number.isInteger(input.nCumulative) &&
+    input.nCumulative >= safeNBudget
+      ? input.nCumulative
       : safeNBudget;
 
   return {

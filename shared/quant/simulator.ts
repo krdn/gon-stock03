@@ -9,6 +9,7 @@
  *   단일 및 포트폴리오 전략 모두에 실행·기록한다.
  */
 import {
+  DEFAULT_FRICTION_CONFIG,
   calcCommission,
   capQtyByAdvParticipation,
   computeFillPriceAndCost,
@@ -25,6 +26,7 @@ import {
   evaluatePortfolioSignalAt,
   evaluateSingleSignalAt,
   genomeWarmup,
+  isBreakoutArmed,
   isPortfolioSignal,
   validateUniverseDateAlignment,
   type AssetIndicatorCache,
@@ -77,19 +79,335 @@ export interface SpotLedgerInvariantCheckInput {
   equity: number;
 }
 
+/** 초기 현금과 TradeRecord[]만으로 독립 shadow 원장을 처음부터 재생·재검산하는 입력. */
+export interface SpotLedgerReplayInput {
+  initialCash: number;
+  trades: readonly TradeRecord[];
+  expectedCash?: number;
+  expectedPositions?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  finalMarkPrices?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  expectedFinalEquity?: number;
+  expectedTotalCommission?: number;
+  expectedTotalTax?: number;
+  expectedTotalSlippage?: number;
+}
+
 /** 현물 장부 불변식 검산 결과. */
 export interface SpotLedgerInvariantCheckResult {
   ok: boolean;
   reason?: string;
+  replayedCash?: number;
+  replayedPositions?: Record<string, number>;
+  replayedEquity?: number;
+}
+
+function toNumericMap(
+  input: ReadonlyMap<string, number> | Readonly<Record<string, number>> | undefined,
+): Map<string, number> | undefined {
+  if (input === undefined) return undefined;
+  if (input instanceof Map) return new Map<string, number>(input);
+  const out = new Map<string, number>();
+  for (const [k, v] of Object.entries(input)) {
+    out.set(k, v);
+  }
+  return out;
 }
 
 /**
- * 매 체결 및 일일 정산 후 비동어반복 현금 보존식, 독립 원장(shadow ledger) 수량/현금 일치,
- * 및 자본 일치를 검산하여 결과를 반환한다.
+ * 시뮬레이터 내부 변수를 신뢰하지 않고 초기 현금(initialCash)과 TradeRecord[]만으로
+ * 처음부터 끝까지 독립 shadow 원장(현금·종목별 보유수량·체결별 현금 보존식·총비용·최종 자본)을
+ * 재생·재계산하여 불변식 위반 여부를 검산한다.
+ */
+export function replaySpotLedgerFromTrades(
+  input: SpotLedgerReplayInput,
+): SpotLedgerInvariantCheckResult {
+  if (!Number.isFinite(input.initialCash) || input.initialCash <= 0) {
+    return {
+      ok: false,
+      reason: `독립 원장 재검산 실패: initialCash가 양의 유한 숫자가 아닙니다(${String(input.initialCash)}).`,
+    };
+  }
+  if (!Array.isArray(input.trades)) {
+    return { ok: false, reason: '독립 원장 재검산 실패: trades가 배열이 아닙니다.' };
+  }
+
+  let replayCash = input.initialCash;
+  const replayHoldings = new Map<string, number>();
+  let replayCommission = 0;
+  let replayTax = 0;
+  let replaySlippage = 0;
+
+  for (let idx = 0; idx < input.trades.length; idx++) {
+    const tr = input.trades[idx];
+    const tag = `trades[${idx}](bar=${String(tr?.bar)}, code=${String(tr?.code)})`;
+    if (!tr || typeof tr !== 'object') {
+      return { ok: false, reason: `독립 원장 재검산 실패(${tag}): 유효한 체결 객체가 아닙니다.` };
+    }
+    if (typeof tr.code !== 'string' || tr.code.length === 0) {
+      return { ok: false, reason: `독립 원장 재검산 실패(${tag}): 종목 코드가 비어 있습니다.` };
+    }
+    if (!Number.isInteger(tr.qty) || tr.qty <= 0) {
+      return { ok: false, reason: `독립 원장 재검산 실패(${tag}): 수량이 양의 정수가 아닙니다(${String(tr.qty)}).` };
+    }
+    if (!Number.isFinite(tr.referencePrice) || tr.referencePrice <= 0) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): 기준가가 양의 유한 숫자가 아닙니다(${String(tr.referencePrice)}).`,
+      };
+    }
+    if (!Number.isFinite(tr.fillPrice) || tr.fillPrice <= 0) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): 체결 단가가 양의 유한 숫자가 아닙니다(${String(tr.fillPrice)}).`,
+      };
+    }
+    const expectedNotional = tr.fillPrice * tr.qty;
+    if (!Number.isFinite(tr.notional) || Math.abs(tr.notional - expectedNotional) > INVARIANT_EPS) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): 체결 대금 불일치(notional=${String(tr.notional)}, fillPrice*qty=${expectedNotional}).`,
+      };
+    }
+    if (!Number.isInteger(tr.positionAfter) || tr.positionAfter < 0) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): positionAfter가 음이 아닌 정수가 아닙니다(${String(tr.positionAfter)}).`,
+      };
+    }
+    const c = tr.cost;
+    if (
+      !c ||
+      typeof c !== 'object' ||
+      !Number.isFinite(c.commission) ||
+      c.commission < 0 ||
+      !Number.isFinite(c.tax) ||
+      c.tax < 0 ||
+      !Number.isFinite(c.slippage) ||
+      c.slippage < 0 ||
+      !Number.isFinite(c.totalCost) ||
+      c.totalCost < 0 ||
+      !Number.isFinite(c.impactBps) ||
+      c.impactBps < 0 ||
+      !Number.isFinite(c.spreadBps) ||
+      c.spreadBps < 0
+    ) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): 비용/마찰 필드가 비유한이거나 음수입니다.`,
+      };
+    }
+    if (Math.abs(c.commission + c.tax + c.slippage - c.totalCost) > INVARIANT_EPS) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): 비용 합계 불일치(sum=${c.commission + c.tax + c.slippage}, totalCost=${c.totalCost}).`,
+      };
+    }
+
+    const prevHeld = replayHoldings.get(tr.code) ?? 0;
+    const prevCash = replayCash;
+    if (tr.side === 'buy') {
+      if (c.tax > INVARIANT_EPS) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패(${tag}): 매수 체결에 매도세(${c.tax})가 기록되었습니다.`,
+        };
+      }
+      const outlay = tr.notional + c.commission;
+      if (outlay > prevCash + INVARIANT_EPS) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패(${tag}): 매수 총액(${outlay})이 가용 현금(${prevCash})을 초과했습니다.`,
+        };
+      }
+      const nextCash = prevCash - outlay;
+      replayCash = nextCash < 0 && nextCash >= -1e-9 ? 0 : nextCash;
+      const nextHeld = prevHeld + tr.qty;
+      if (tr.positionAfter !== nextHeld) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패(${tag}): 매수 후 보유 수량 불일치(recorded=${tr.positionAfter}, expected=${nextHeld}).`,
+        };
+      }
+      replayHoldings.set(tr.code, nextHeld);
+    } else if (tr.side === 'sell') {
+      if (tr.qty > prevHeld) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패(${tag}): 공매도 위반(매도 수량=${tr.qty} > 보유 수량=${prevHeld}).`,
+        };
+      }
+      const proceeds = tr.notional - c.commission - c.tax;
+      replayCash = prevCash + proceeds;
+      const nextHeld = prevHeld - tr.qty;
+      if (tr.positionAfter !== nextHeld) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패(${tag}): 매도 후 보유 수량 불일치(recorded=${tr.positionAfter}, expected=${nextHeld}).`,
+        };
+      }
+      replayHoldings.set(tr.code, nextHeld);
+    } else {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): 허용되지 않은 side('${String(tr.side)}')입니다.`,
+      };
+    }
+
+    if (!Number.isFinite(replayCash) || replayCash < -INVARIANT_EPS) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패(${tag}): 체결 후 현금이 음수(${replayCash})가 되었습니다.`,
+      };
+    }
+
+    replayCommission += c.commission;
+    replayTax += c.tax;
+    replaySlippage += c.slippage;
+  }
+
+  if (
+    input.expectedTotalCommission !== undefined &&
+    (!Number.isFinite(input.expectedTotalCommission) ||
+      Math.abs(replayCommission - input.expectedTotalCommission) > INVARIANT_EPS)
+  ) {
+    return {
+      ok: false,
+      reason: `독립 원장 재검산 실패: 누적 수수료 불일치(replayed=${replayCommission}, expected=${String(input.expectedTotalCommission)}).`,
+    };
+  }
+  if (
+    input.expectedTotalTax !== undefined &&
+    (!Number.isFinite(input.expectedTotalTax) ||
+      Math.abs(replayTax - input.expectedTotalTax) > INVARIANT_EPS)
+  ) {
+    return {
+      ok: false,
+      reason: `독립 원장 재검산 실패: 누적 매도세 불일치(replayed=${replayTax}, expected=${String(input.expectedTotalTax)}).`,
+    };
+  }
+  if (
+    input.expectedTotalSlippage !== undefined &&
+    (!Number.isFinite(input.expectedTotalSlippage) ||
+      Math.abs(replaySlippage - input.expectedTotalSlippage) > INVARIANT_EPS)
+  ) {
+    return {
+      ok: false,
+      reason: `독립 원장 재검산 실패: 누적 슬리피지 불일치(replayed=${replaySlippage}, expected=${String(input.expectedTotalSlippage)}).`,
+    };
+  }
+
+  if (
+    input.expectedCash !== undefined &&
+    (!Number.isFinite(input.expectedCash) || Math.abs(replayCash - input.expectedCash) > INVARIANT_EPS)
+  ) {
+    return {
+      ok: false,
+      reason: `독립 원장 재검산 실패: 최종 현금 불일치(replayed=${replayCash}, expected=${String(input.expectedCash)}).`,
+    };
+  }
+
+  const expectedPosMap = toNumericMap(input.expectedPositions);
+  if (expectedPosMap !== undefined) {
+    const allCodes = new Set<string>([...replayHoldings.keys(), ...expectedPosMap.keys()]);
+    for (const code of allCodes) {
+      const rq = replayHoldings.get(code) ?? 0;
+      const eq = expectedPosMap.get(code) ?? 0;
+      if (!Number.isInteger(eq) || eq < 0 || rq !== eq) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패: 최종 보유 수량 불일치(${code}: replayed=${rq}, expected=${String(eq)}).`,
+        };
+      }
+    }
+  }
+
+  const replayedPositionsObj: Record<string, number> = {};
+  for (const [code, q] of replayHoldings) {
+    if (q > 0) replayedPositionsObj[code] = q;
+  }
+
+  let replayedEquity: number | undefined;
+  const markMap = toNumericMap(input.finalMarkPrices);
+  if (markMap !== undefined) {
+    let marketValue = 0;
+    for (const [code, q] of replayHoldings) {
+      if (q <= 0) continue;
+      const px = markMap.get(code);
+      if (px === undefined || !Number.isFinite(px) || px <= 0) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패: 최종 보유 종목(${code})의 평가 단가가 누락되었거나 무효입니다.`,
+        };
+      }
+      marketValue += q * px;
+    }
+    replayedEquity = replayCash + marketValue;
+    if (
+      input.expectedFinalEquity !== undefined &&
+      (!Number.isFinite(input.expectedFinalEquity) ||
+        Math.abs(input.expectedFinalEquity - replayedEquity) > INVARIANT_EPS)
+    ) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패: 최종 자본 불일치(replayed=${replayedEquity}, expected=${String(input.expectedFinalEquity)}).`,
+      };
+    }
+  } else if (input.expectedFinalEquity !== undefined && Object.keys(replayedPositionsObj).length === 0) {
+    replayedEquity = replayCash;
+    if (
+      !Number.isFinite(input.expectedFinalEquity) ||
+      Math.abs(input.expectedFinalEquity - replayCash) > INVARIANT_EPS
+    ) {
+      return {
+        ok: false,
+        reason: `독립 원장 재검산 실패: 무포지션 최종 자본 불일치(replayedCash=${replayCash}, expected=${String(input.expectedFinalEquity)}).`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    replayedCash: replayCash,
+    replayedPositions: replayedPositionsObj,
+    ...(replayedEquity !== undefined ? { replayedEquity } : {}),
+  };
+}
+
+/**
+ * 현물 장부 불변식 검산기:
+ * 1) SimulationResult 또는 SpotLedgerReplayInput 전달 시 초기 현금과 TradeRecord[]만으로
+ *    독립 shadow 원장을 처음부터 끝까지 재생·재검산한다.
+ * 2) 단일 스텝 SpotLedgerInvariantCheckInput 전달 시 매 체결/정산 직후 현금 보존식·원장·자본을 검산한다.
  */
 export function verifySpotLedgerInvariants(
-  params: SpotLedgerInvariantCheckInput,
+  params: SpotLedgerInvariantCheckInput | SpotLedgerReplayInput | SimulationResult,
 ): SpotLedgerInvariantCheckResult {
+  if ('trades' in params) {
+    if ('initialCapital' in params) {
+      if (params.invariantsVerified !== true || params.invariantViolationReason !== undefined) {
+        return {
+          ok: false,
+          reason: params.invariantViolationReason ?? '시뮬레이션 결과의 invariantsVerified가 false입니다.',
+        };
+      }
+      const hasEndSnapshot =
+        params.finalCash !== undefined ||
+        params.finalPositions !== undefined ||
+        params.finalMarkPrices !== undefined;
+      return replaySpotLedgerFromTrades({
+        initialCash: params.initialCapital,
+        trades: params.trades,
+        expectedCash: params.finalCash,
+        expectedPositions: params.finalPositions,
+        finalMarkPrices: params.finalMarkPrices,
+        expectedFinalEquity: hasEndSnapshot ? params.finalEquity : undefined,
+        expectedTotalCommission: params.totalCommission,
+        expectedTotalTax: params.totalTax,
+        expectedTotalSlippage: params.totalSlippage,
+      });
+    }
+    return replaySpotLedgerFromTrades(params);
+  }
   if (!Number.isFinite(params.cash) || params.cash < -1e-9) {
     return { ok: false, reason: `현물 장부 불변식 위반: 가용 현금이 음수이거나 비유한입니다(${params.cash}).` };
   }
@@ -335,6 +653,13 @@ export function simulateStrategy(
     ? `parity-flat-bps:${options.parityFeeBps ?? 0}:${options.paritySlippageBps ?? 0}`
     : computeFrictionVersion(frictionConfig);
 
+  // B군 표준 시뮬레이션에서는 항상 20일 이상 표준 ADV 상한을 적용(단, frictionConfig 스냅샷은 원본 유지해 평가 단계에서 FRICTION_RELAXED도 차단)
+  const effectiveAdvLookback =
+    Number.isInteger(frictionConfig.advLookback) &&
+    frictionConfig.advLookback >= DEFAULT_FRICTION_CONFIG.advLookback
+      ? frictionConfig.advLookback
+      : DEFAULT_FRICTION_CONFIG.advLookback;
+
   const portfolioRule = isPortfolioSignal(genome.signal) ? genome.signal : null;
   const effectiveSafeAsset: string | null = portfolioRule
     ? (genome.universe.safeAsset !== undefined ? genome.universe.safeAsset : portfolioRule.safeAsset)
@@ -389,8 +714,31 @@ export function simulateStrategy(
     return sum / (end + 1);
   };
 
-  const benchmarkCode = universe.benchmarkCode ?? targetCodes[0];
-  const benchmarkCache = caches.get(benchmarkCode);
+  const activeRules: readonly AdaptiveGuardrailRule[] = genome.risk.unconstrained
+    ? []
+    : genome.risk.rules;
+
+  const hasActiveRegimeBlock = getRulesByKind(activeRules, 'regime_block').length > 0;
+  let benchmarkCache: AssetIndicatorCache | undefined;
+  if (hasActiveRegimeBlock) {
+    const rawBenchCode = universe.benchmarkCode;
+    if (typeof rawBenchCode !== 'string' || rawBenchCode.trim().length === 0) {
+      throw new Error(
+        'regime_block 가드레일이 활성화되어 있으나 universe.benchmarkCode가 지정되지 않았습니다.',
+      );
+    }
+    const foundBench = caches.get(rawBenchCode);
+    if (!foundBench || foundBench.bars.length === 0) {
+      throw new Error(
+        `regime_block 가드레일에 지정된 벤치마크 종목(${rawBenchCode})이 유니버스에 없거나 시계열이 비어 있습니다.`,
+      );
+    }
+    benchmarkCache = foundBench;
+  } else {
+    const fallbackBenchmarkCode = universe.benchmarkCode ?? targetCodes[0];
+    benchmarkCache = caches.get(fallbackBenchmarkCode);
+  }
+
   const totalBars = universe.dates.length;
   const warmupBars = genomeWarmup(genome);
   if (totalBars <= warmupBars) {
@@ -405,10 +753,6 @@ export function simulateStrategy(
 
   const getExecPrice = (code: string, barIdx: number): number =>
     useCloseForExec ? caches.get(code)!.bars[barIdx].close : caches.get(code)!.bars[barIdx].open;
-
-  const activeRules: readonly AdaptiveGuardrailRule[] = genome.risk.unconstrained
-    ? []
-    : genome.risk.rules;
 
   const positions = new Map<string, PositionBook>();
   const shadowPositions = new Map<string, number>();
@@ -530,7 +874,7 @@ export function simulateStrategy(
       };
     } else {
       const dailyVol = t >= 0 ? cache.rollingVol(frictionConfig.volLookback, false)[t] : 0.02;
-      const advNotional = getEffectiveAdvNotional(code, frictionConfig.advLookback, t);
+      const advNotional = getEffectiveAdvNotional(code, effectiveAdvLookback, t);
 
       // 2) B군 물리 ADV 참여율 상한 적용(기본 ADV20의 20% 초과 수량 상한 절사)
       if (frictionConfig.maxAdvParticipation > 0) {
@@ -891,7 +1235,7 @@ export function simulateStrategy(
       return parityUnitsAt(budget, price, feeBps);
     }
     const dailyVol = t >= 0 ? cache.rollingVol(frictionConfig.volLookback, false)[t] : 0.02;
-    const advNotional = getEffectiveAdvNotional(code, frictionConfig.advLookback, t);
+    const advNotional = getEffectiveAdvNotional(code, effectiveAdvLookback, t);
     return affordableUnitsBPhysics({
       budget,
       referencePrice,
@@ -962,7 +1306,9 @@ export function simulateStrategy(
       }
 
       for (const rule of getRulesByKind(activeRules, 'regime_block')) {
-        if (!benchmarkCache) continue;
+        if (!benchmarkCache || benchmarkCache.bars.length === 0) {
+          throw new Error('regime_block 가드레일 실행 중 벤치마크 시계열이 누락되었습니다.');
+        }
         const maPeriod = Number(rule.params.trendMaPeriod ?? 100);
         const volLb = Number(rule.params.volLookback ?? 20);
         const maxVol = Number(rule.params.maxAnnualVolPct ?? 30);
@@ -1188,24 +1534,53 @@ export function simulateStrategy(
         }
       };
 
-      for (const code of riskyCodes) {
-        const cache = caches.get(code)!;
-        const pos = positions.get(code)!;
-        const holding = pos.qty > 0 ? { barsHeld: i - pos.entryBar, entryPrice: pos.avgPrice } : undefined;
-        const refExecutionPrice = getExecPrice(code, i);
+      if (genome.signal.kind === 'volatility_breakout') {
+        const vbSignal = genome.signal;
+        // Phase A (당일 시가 · 엄격 인과 구간): 전일(t = i - 1) 정보만으로 청산 및 안전자산 전환 결정
+        // 당일 고가(bars[i].high)는 일절 참조하지 않는다.
+        const heldAtOpen = new Set<string>();
+        for (const code of riskyCodes) {
+          if (positions.get(code)!.qty > 0) heldAtOpen.add(code);
+        }
 
-        // 1) 보유 중 포지션 가드레일(샹들리에·비율손절·ATR손절·시간청산) 우선 점검
-        if (pos.qty > 0 && t >= 0 && activeRules.length > 0 && i >= warmupBars) {
-          const stopReason = checkPositionExitGuardrails({
-            barIdx: i,
-            t,
-            pos,
-            cache,
-            activeRules,
-            date: universe.dates[i],
-            guardrailTriggers,
-          });
-          if (stopReason) {
+        for (const code of riskyCodes) {
+          if (!heldAtOpen.has(code)) continue;
+          const cache = caches.get(code)!;
+          const pos = positions.get(code)!;
+          const holding = { barsHeld: i - pos.entryBar, entryPrice: pos.avgPrice };
+          const refExecutionPrice = getExecPrice(code, i);
+
+          if (pos.qty > 0 && t >= 0 && activeRules.length > 0 && i >= warmupBars) {
+            const stopReason = checkPositionExitGuardrails({
+              barIdx: i,
+              t,
+              pos,
+              cache,
+              activeRules,
+              date: universe.dates[i],
+              guardrailTriggers,
+            });
+            if (stopReason) {
+              if (
+                executeOrder({
+                  barIdx: i,
+                  code,
+                  side: 'sell',
+                  qty: pos.qty,
+                  referencePrice: refExecutionPrice,
+                  reason: stopReason,
+                  markPrices: execMarks,
+                })
+              ) {
+                tradesToday += 1;
+              }
+              continue;
+            }
+          }
+
+          if (t < 0 || i < warmupBars || pos.qty <= 0) continue;
+          const decision = evaluateSingleSignalAt(cache, t, vbSignal, holding, benchmarkCache);
+          if (decision.kind === 'target' && (decision.sideHint === 'sell' || decision.targetWeight <= 0)) {
             if (
               executeOrder({
                 barIdx: i,
@@ -1213,29 +1588,169 @@ export function simulateStrategy(
                 side: 'sell',
                 qty: pos.qty,
                 referencePrice: refExecutionPrice,
-                reason: stopReason,
+                reason: decision.reason,
                 markPrices: execMarks,
               })
             ) {
               tradesToday += 1;
             }
-            continue;
           }
         }
 
-        // 2) 윌리엄스 변동성 돌파 진입 확인(execution.timing 계약 적용)
-        if (
-          genome.signal.kind === 'volatility_breakout' &&
-          pos.qty === 0 &&
+        // 전일(t = i - 1) 기준 변동성 돌파 대기(armed) 여부로 안전자산 시가 전환을 인과적으로 사전 처리
+        const anyBreakoutArmed =
           i >= warmupBars &&
           !entryBlockedGlobal &&
           !flattenAll &&
-          (execTiming === 'intraday_breakout' || execTiming === 'next_close')
-        ) {
-          const breakoutPx = evaluateBreakoutEntry(cache, i, genome.signal);
-          if (breakoutPx !== undefined && countOpenRisky() < maxAssetsLimit) {
+          execTiming === 'intraday_breakout' &&
+          countOpenRisky() < maxAssetsLimit &&
+          riskyCodes.some(
+            (code) =>
+              !heldAtOpen.has(code) &&
+              positions.get(code)!.qty === 0 &&
+              isBreakoutArmed(caches.get(code)!, i, vbSignal),
+          );
+
+        if (effectiveSafeAsset && i >= warmupBars && !flattenAll) {
+          const safePos = positions.get(effectiveSafeAsset)!;
+          if (anyBreakoutArmed) {
+            if (safePos.qty > 0) {
+              liquidateSafeAssetIfHeld('변동성 돌파 대기 현금 확보를 위한 안전 자산 시가 청산');
+            }
+          } else if (countOpenRisky() === 0 && safePos.qty === 0 && cash > 0) {
+            const { equity: safeEq } = computeCurrentEquity(i, true);
+            const safeRefPx = getExecPrice(effectiveSafeAsset, i);
+            const safeQty = computeBuyQty({
+              barIdx: i,
+              code: effectiveSafeAsset,
+              targetWeight: 1,
+              referencePrice: safeRefPx,
+              equityNow: safeEq,
+              ddScale,
+            });
             if (
-              !checkEntryBarGuardrails({
+              safeQty > 0 &&
+              executeOrder({
+                barIdx: i,
+                code: effectiveSafeAsset,
+                side: 'buy',
+                qty: safeQty,
+                referencePrice: safeRefPx,
+                reason: '유휴 현금 안전 자산(safeAsset) 대피 배치',
+                markPrices: execMarks,
+              })
+            ) {
+              tradesToday += 1;
+            }
+          }
+        }
+
+        // Phase B (당일 장중 돌파): 이미 가용한 현금만 사용하며 안전자산 시가 소급 매도/매수 절대 불가
+        if (i >= warmupBars && !entryBlockedGlobal && !flattenAll && execTiming === 'intraday_breakout') {
+          const { equity: postOpenEquity } = computeCurrentEquity(i, true);
+          for (const code of riskyCodes) {
+            if (heldAtOpen.has(code) || positions.get(code)!.qty > 0) continue;
+            if (countOpenRisky() >= maxAssetsLimit) break;
+            const cache = caches.get(code)!;
+            const breakoutPx = evaluateBreakoutEntry(cache, i, vbSignal);
+            if (breakoutPx !== undefined) {
+              if (
+                !checkEntryBarGuardrails({
+                  barIdx: i,
+                  code,
+                  cache,
+                  activeRules,
+                  positions,
+                  tradesToday,
+                  date: universe.dates[i],
+                  guardrailTriggers,
+                })
+              ) {
+                const qty = computeBuyQty({
+                  barIdx: i,
+                  code,
+                  targetWeight: perAssetSlotWeight,
+                  referencePrice: breakoutPx,
+                  equityNow: postOpenEquity,
+                  ddScale,
+                });
+                if (
+                  qty > 0 &&
+                  executeOrder({
+                    barIdx: i,
+                    code,
+                    side: 'buy',
+                    qty,
+                    referencePrice: breakoutPx,
+                    reason: '전일 변동폭 기준 당일 목표가 상향 돌파',
+                    markPrices: execMarks,
+                  })
+                ) {
+                  tradesToday += 1;
+                }
+              }
+            }
+          }
+        }
+      } else {
+        for (const code of riskyCodes) {
+          const cache = caches.get(code)!;
+          const pos = positions.get(code)!;
+          const holding = pos.qty > 0 ? { barsHeld: i - pos.entryBar, entryPrice: pos.avgPrice } : undefined;
+          const refExecutionPrice = getExecPrice(code, i);
+
+          // 1) 보유 중 포지션 가드레일(샹들리에·비율손절·ATR손절·시간청산) 우선 점검
+          if (pos.qty > 0 && t >= 0 && activeRules.length > 0 && i >= warmupBars) {
+            const stopReason = checkPositionExitGuardrails({
+              barIdx: i,
+              t,
+              pos,
+              cache,
+              activeRules,
+              date: universe.dates[i],
+              guardrailTriggers,
+            });
+            if (stopReason) {
+              if (
+                executeOrder({
+                  barIdx: i,
+                  code,
+                  side: 'sell',
+                  qty: pos.qty,
+                  referencePrice: refExecutionPrice,
+                  reason: stopReason,
+                  markPrices: execMarks,
+                })
+              ) {
+                tradesToday += 1;
+              }
+              continue;
+            }
+          }
+
+          // 2) 전일 종가(t = i - 1) 기반 신호 평가 → execution.timing(next_open | next_close) 체결
+          if (t < 0 || i < warmupBars) continue;
+          const decision = evaluateSingleSignalAt(cache, t, genome.signal, holding, benchmarkCache);
+          if (decision.kind === 'abstain') continue;
+
+          if ((decision.sideHint === 'sell' || decision.targetWeight <= 0) && pos.qty > 0) {
+            if (
+              executeOrder({
+                barIdx: i,
+                code,
+                side: 'sell',
+                qty: pos.qty,
+                referencePrice: refExecutionPrice,
+                reason: decision.reason,
+                markPrices: execMarks,
+              })
+            ) {
+              tradesToday += 1;
+            }
+          } else if (decision.targetWeight > 0 && pos.qty === 0 && !entryBlockedGlobal && !flattenAll) {
+            if (countOpenRisky() >= maxAssetsLimit) continue;
+            if (
+              checkEntryBarGuardrails({
                 barIdx: i,
                 code,
                 cache,
@@ -1246,123 +1761,62 @@ export function simulateStrategy(
                 guardrailTriggers,
               })
             ) {
-              liquidateSafeAssetIfHeld('위험 자산 진입을 위한 안전 자산 청산');
-              const entryRefPx = execTiming === 'next_close' ? cache.bars[i].close : breakoutPx;
-              const qty = computeBuyQty({
+              continue;
+            }
+            liquidateSafeAssetIfHeld('위험 자산 진입을 위한 안전 자산 청산');
+            const desiredWeight = Math.min(1, decision.targetWeight * perAssetSlotWeight);
+            const qty = computeBuyQty({
+              barIdx: i,
+              code,
+              targetWeight: desiredWeight,
+              referencePrice: refExecutionPrice,
+              equityNow: execEquity,
+              ddScale,
+            });
+            if (
+              qty > 0 &&
+              executeOrder({
                 barIdx: i,
                 code,
-                targetWeight: perAssetSlotWeight,
-                referencePrice: entryRefPx,
-                equityNow: execEquity,
-                ddScale,
-              });
-              if (
-                qty > 0 &&
-                executeOrder({
-                  barIdx: i,
-                  code,
-                  side: 'buy',
-                  qty,
-                  referencePrice: entryRefPx,
-                  reason: '전일 변동폭 기준 당일 목표가 상향 돌파',
-                  markPrices: execMarks,
-                })
-              ) {
-                tradesToday += 1;
-              }
+                side: 'buy',
+                qty,
+                referencePrice: refExecutionPrice,
+                reason: decision.reason,
+                markPrices: execMarks,
+              })
+            ) {
+              tradesToday += 1;
             }
-            continue;
           }
         }
 
-        // 3) 전일 종가(t = i - 1) 기반 신호 평가 → execution.timing(next_open | next_close) 체결
-        if (t < 0 || i < warmupBars) continue;
-        const decision = evaluateSingleSignalAt(cache, t, genome.signal, holding, benchmarkCache);
-        if (decision.kind === 'abstain') continue;
-
-        if ((decision.sideHint === 'sell' || decision.targetWeight <= 0) && pos.qty > 0) {
-          if (
-            executeOrder({
-              barIdx: i,
-              code,
-              side: 'sell',
-              qty: pos.qty,
-              referencePrice: refExecutionPrice,
-              reason: decision.reason,
-              markPrices: execMarks,
-            })
-          ) {
-            tradesToday += 1;
-          }
-        } else if (decision.targetWeight > 0 && pos.qty === 0 && !entryBlockedGlobal && !flattenAll) {
-          if (countOpenRisky() >= maxAssetsLimit) continue;
-          if (
-            checkEntryBarGuardrails({
-              barIdx: i,
-              code,
-              cache,
-              activeRules,
-              positions,
-              tradesToday,
-              date: universe.dates[i],
-              guardrailTriggers,
-            })
-          ) {
-            continue;
-          }
-          liquidateSafeAssetIfHeld('위험 자산 진입을 위한 안전 자산 청산');
-          const desiredWeight = Math.min(1, decision.targetWeight * perAssetSlotWeight);
-          const qty = computeBuyQty({
-            barIdx: i,
-            code,
-            targetWeight: desiredWeight,
-            referencePrice: refExecutionPrice,
-            equityNow: execEquity,
-            ddScale,
-          });
-          if (
-            qty > 0 &&
-            executeOrder({
-              barIdx: i,
-              code,
-              side: 'buy',
-              qty,
-              referencePrice: refExecutionPrice,
-              reason: decision.reason,
-              markPrices: execMarks,
-            })
-          ) {
-            tradesToday += 1;
-          }
-        }
-      }
-
-      // 4) universe.safeAsset 계약: 위험 자산 보유가 0일 때 유휴 현금을 안전 자산에 배치
-      if (effectiveSafeAsset && i >= warmupBars && !flattenAll && countOpenRisky() === 0) {
-        const safePos = positions.get(effectiveSafeAsset)!;
-        if (safePos.qty === 0 && cash > 0) {
-          const safeRefPx = getExecPrice(effectiveSafeAsset, i);
-          const safeQty = computeBuyQty({
-            barIdx: i,
-            code: effectiveSafeAsset,
-            targetWeight: 1,
-            referencePrice: safeRefPx,
-            equityNow: execEquity,
-            ddScale,
-          });
-          if (
-            safeQty > 0 &&
-            executeOrder({
+        // 3) universe.safeAsset 계약: 위험 자산 보유가 0일 때 유휴 현금을 안전 자산에 배치
+        if (effectiveSafeAsset && i >= warmupBars && !flattenAll && countOpenRisky() === 0) {
+          const safePos = positions.get(effectiveSafeAsset)!;
+          if (safePos.qty === 0 && cash > 0) {
+            const safeRefPx = getExecPrice(effectiveSafeAsset, i);
+            const safeQty = computeBuyQty({
               barIdx: i,
               code: effectiveSafeAsset,
-              side: 'buy',
-              qty: safeQty,
+              targetWeight: 1,
               referencePrice: safeRefPx,
-              reason: '유휴 현금 안전 자산(safeAsset) 대피 배치',
-              markPrices: execMarks,
-            })
-          ) {
-            tradesToday += 1;
+              equityNow: execEquity,
+              ddScale,
+            });
+            if (
+              safeQty > 0 &&
+              executeOrder({
+                barIdx: i,
+                code: effectiveSafeAsset,
+                side: 'buy',
+                qty: safeQty,
+                referencePrice: safeRefPx,
+                reason: '유휴 현금 안전 자산(safeAsset) 대피 배치',
+                markPrices: execMarks,
+              })
+            ) {
+              tradesToday += 1;
+            }
           }
         }
       }
@@ -1400,39 +1854,29 @@ export function simulateStrategy(
   const totalCost = totalCommission + totalTax + totalSlippage;
   const evalTotalCost = evalTotalCommission + evalTotalTax + evalTotalSlippage;
 
-  // 시뮬레이션 종료 시 전체 체결 원장 독립 재검산(누적 현금·보유수량·최종자본 일치 확인)
-  let replayCash = initialCapital;
-  const replayHoldings = new Map<string, number>();
-  for (const tr of trades) {
-    const held = replayHoldings.get(tr.code) ?? 0;
-    if (tr.side === 'buy') {
-      replayCash -= tr.notional + tr.cost.commission;
-      replayHoldings.set(tr.code, held + tr.qty);
-    } else {
-      replayCash += tr.notional - tr.cost.commission - tr.cost.tax;
-      replayHoldings.set(tr.code, held - tr.qty);
-    }
-    if (replayCash < -1e-6 || (replayHoldings.get(tr.code) ?? 0) < 0) {
-      recordInvariantCheck({
-        ok: false,
-        reason: `종료 원장 재검산 실패: bar=${tr.bar} code=${tr.code} cash=${replayCash}`,
-      });
-      break;
-    }
-  }
+  // 시뮬레이션 종료 시 내부 변수를 신뢰하지 않고 초기 현금 + TradeRecord[]만으로 독립 shadow 원장 전수 재검산
   const lastIdx = totalBars - 1;
-  let replayMarketValue = 0;
-  for (const [code, q] of replayHoldings) {
-    if (q > 0) {
-      replayMarketValue += q * caches.get(code)!.bars[lastIdx].close;
-    }
+  const finalPositionsObj: Record<string, number> = {};
+  const finalMarkPricesObj: Record<string, number> = {};
+  for (const code of targetCodes) {
+    const pos = positions.get(code)!;
+    if (pos.qty > 0) finalPositionsObj[code] = pos.qty;
+    finalMarkPricesObj[code] = caches.get(code)!.bars[lastIdx].close;
   }
-  if (Math.abs(finalEquity - (replayCash + replayMarketValue)) > INVARIANT_EPS) {
-    recordInvariantCheck({
-      ok: false,
-      reason: `종료 원장 자본 불일치(finalEquity=${finalEquity}, replayEquity=${replayCash + replayMarketValue}).`,
-    });
-  }
+
+  recordInvariantCheck(
+    verifySpotLedgerInvariants({
+      initialCash: initialCapital,
+      trades,
+      expectedCash: cash,
+      expectedPositions: finalPositionsObj,
+      finalMarkPrices: finalMarkPricesObj,
+      expectedFinalEquity: finalEquity,
+      expectedTotalCommission: totalCommission,
+      expectedTotalTax: totalTax,
+      expectedTotalSlippage: totalSlippage,
+    }),
+  );
 
   return {
     genomeId: genome.id,
@@ -1464,6 +1908,9 @@ export function simulateStrategy(
     ruinBreached,
     invariantsVerified,
     ...(invariantViolationReason !== undefined ? { invariantViolationReason } : {}),
+    finalCash: cash,
+    finalPositions: finalPositionsObj,
+    finalMarkPrices: finalMarkPricesObj,
     parityMode,
   };
 }

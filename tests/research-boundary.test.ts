@@ -49,10 +49,30 @@ const FORBIDDEN_QUANT_IDENTIFIERS = new Set([
   'createRequire',
   'process',
   'globalThis',
+  'global',
+  'self',
+  'window',
   'eval',
   'Function',
   'WebSocket',
   'XMLHttpRequest',
+]);
+
+/** computed 멤버 접근 시 대상 자체가 금지되는 전역 객체 식별자 목록. */
+const FORBIDDEN_GLOBAL_ROOTS = new Set([
+  'global',
+  'globalThis',
+  'self',
+  'window',
+  'process',
+]);
+
+/** computed 키(정적 문자열 평가 포함)로 절대 허용하지 않는 위험 속성 키 목록. */
+const FORBIDDEN_COMPUTED_KEYS = new Set([
+  ...FORBIDDEN_QUANT_IDENTIFIERS,
+  'constructor',
+  '__proto__',
+  'prototype',
 ]);
 
 /** 연구 레이어가 직·간접적으로 절대 import할 수 없는 실행·브로커·원장 모듈 목록. */
@@ -136,20 +156,70 @@ function walkAst(node: unknown, visit: (n: AstNode) => void): void {
 }
 
 /**
- * 문자열 리터럴·템플릿 리터럴·이항 덧셈('a' + 'b')·배열 join(['a','b'].join('.'))을 정적으로 평가해
+ * 괄호 및 TypeScript 타입 단언(as, !, satisfies, <T>expr, optional chain) 래퍼를 벗겨 원본 표현식 노드를 반환한다.
+ */
+function unwrapExpression(node: unknown): AstNode | null {
+  let cur = isAstNode(node) ? node : null;
+  while (cur) {
+    if (
+      cur.type === 'ParenthesizedExpression' ||
+      cur.type === 'TSAsExpression' ||
+      cur.type === 'TSTypeAssertion' ||
+      cur.type === 'TSNonNullExpression' ||
+      cur.type === 'TSSatisfiesExpression' ||
+      cur.type === 'ChainExpression'
+    ) {
+      cur = isAstNode(cur.expression) ? cur.expression : null;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+/**
+ * 하위 표현식에 String.fromCharCode / String.fromCodePoint 기반 동적 문자열 조립이 포함되어 있는지 탐지한다.
+ */
+function containsStringCodeBuilder(node: unknown): boolean {
+  let found = false;
+  walkAst(node, (n) => {
+    if (found) return;
+    if (n.type === 'CallExpression') {
+      const callee = unwrapExpression(n.callee);
+      if (callee?.type === 'MemberExpression') {
+        const prop = unwrapExpression(callee.property);
+        const propName =
+          callee.computed === false && prop?.type === 'Identifier'
+            ? String(prop.name)
+            : tryEvalStaticString(prop);
+        if (propName === 'fromCharCode' || propName === 'fromCodePoint') {
+          found = true;
+        }
+      } else if (
+        callee?.type === 'Identifier' &&
+        (callee.name === 'fromCharCode' || callee.name === 'fromCodePoint')
+      ) {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
+/**
+ * 문자열 리터럴·템플릿 리터럴·이항 덧셈('a' + 'b')·배열 join(['a','b'].join('.'))·
+ * String.fromCharCode/fromCodePoint(숫자 리터럴)를 정적으로 평가해
  * 문자열 결합 기반 호스트/식별자 우회 패턴을 탐지한다.
  */
 function tryEvalStaticString(node: unknown): string | null {
-  if (!isAstNode(node)) return null;
-  if (node.type === 'Literal' && typeof node.value === 'string') {
-    return node.value;
+  const unwrapped = unwrapExpression(node);
+  if (!unwrapped) return null;
+  if (unwrapped.type === 'Literal' && typeof unwrapped.value === 'string') {
+    return unwrapped.value;
   }
-  if (node.type === 'ParenthesizedExpression') {
-    return tryEvalStaticString(node.expression);
-  }
-  if (node.type === 'TemplateLiteral') {
-    const quasis = Array.isArray(node.quasis) ? (node.quasis as AstNode[]) : [];
-    const expressions = Array.isArray(node.expressions) ? (node.expressions as AstNode[]) : [];
+  if (unwrapped.type === 'TemplateLiteral') {
+    const quasis = Array.isArray(unwrapped.quasis) ? (unwrapped.quasis as AstNode[]) : [];
+    const expressions = Array.isArray(unwrapped.expressions) ? (unwrapped.expressions as AstNode[]) : [];
     let out = '';
     for (let i = 0; i < quasis.length; i++) {
       const valObj = quasis[i].value as Record<string, unknown> | undefined;
@@ -162,30 +232,55 @@ function tryEvalStaticString(node: unknown): string | null {
     }
     return out;
   }
-  if (node.type === 'BinaryExpression' && node.operator === '+') {
-    const left = tryEvalStaticString(node.left);
-    const right = tryEvalStaticString(node.right);
+  if (unwrapped.type === 'BinaryExpression' && unwrapped.operator === '+') {
+    const left = tryEvalStaticString(unwrapped.left);
+    const right = tryEvalStaticString(unwrapped.right);
     if (left !== null && right !== null) return left + right;
     return null;
   }
-  if (node.type === 'CallExpression' && isAstNode(node.callee) && node.callee.type === 'MemberExpression') {
-    const callee = node.callee;
-    const prop = callee.property as AstNode | undefined;
-    const isJoin =
-      (callee.computed === false && prop?.type === 'Identifier' && prop.name === 'join') ||
-      (callee.computed === true && tryEvalStaticString(prop) === 'join');
-    if (isJoin && isAstNode(callee.object) && callee.object.type === 'ArrayExpression') {
-      const args = Array.isArray(node.arguments) ? node.arguments : [];
-      const sep = args.length === 0 ? ',' : tryEvalStaticString(args[0]);
-      if (sep === null) return null;
-      const elements = Array.isArray(callee.object.elements) ? callee.object.elements : [];
-      const parts: string[] = [];
-      for (const el of elements) {
-        const v = tryEvalStaticString(el);
-        if (v === null) return null;
-        parts.push(v);
+  if (unwrapped.type === 'CallExpression') {
+    const callee = unwrapExpression(unwrapped.callee);
+    if (callee?.type === 'MemberExpression') {
+      const prop = unwrapExpression(callee.property);
+      const propName =
+        callee.computed === false && prop?.type === 'Identifier'
+          ? String(prop.name)
+          : tryEvalStaticString(prop);
+      const obj = unwrapExpression(callee.object);
+
+      if (propName === 'join' && obj?.type === 'ArrayExpression') {
+        const args = Array.isArray(unwrapped.arguments) ? unwrapped.arguments : [];
+        const sep = args.length === 0 ? ',' : tryEvalStaticString(args[0]);
+        if (sep === null) return null;
+        const elements = Array.isArray(obj.elements) ? obj.elements : [];
+        const parts: string[] = [];
+        for (const el of elements) {
+          const v = tryEvalStaticString(el);
+          if (v === null) return null;
+          parts.push(v);
+        }
+        return parts.join(sep);
       }
-      return parts.join(sep);
+
+      if (
+        (propName === 'fromCharCode' || propName === 'fromCodePoint') &&
+        obj?.type === 'Identifier' &&
+        obj.name === 'String'
+      ) {
+        const args = Array.isArray(unwrapped.arguments) ? unwrapped.arguments : [];
+        const codes: number[] = [];
+        for (const arg of args) {
+          const a = unwrapExpression(arg);
+          if (a?.type === 'Literal' && typeof a.value === 'number' && Number.isInteger(a.value)) {
+            codes.push(a.value);
+          } else {
+            return null;
+          }
+        }
+        return propName === 'fromCharCode'
+          ? String.fromCharCode(...codes)
+          : String.fromCodePoint(...codes);
+      }
     }
   }
   return null;
@@ -312,15 +407,33 @@ function analyzeSourceAst(source: string): AstAnalysisResult {
       }
     }
 
-    // 3) 금지 식별자 탐지(fetch, require, createRequire, process, globalThis, eval, Function, WebSocket, XMLHttpRequest)
+    // 3) 금지 식별자 탐지(fetch, require, createRequire, process, globalThis, global, self, window, eval, Function, WebSocket, XMLHttpRequest)
     if (node.type === 'Identifier' && typeof node.name === 'string' && FORBIDDEN_QUANT_IDENTIFIERS.has(node.name)) {
       forbiddenExpressions.push(`금지 식별자 '${node.name}'`);
     }
 
-    // 4) import.meta.resolve / import.meta['resolve'] 및 computed globalThis['fetch'] 탐지
+    // 3-b) 구조 분해 할당을 통한 constructor / __proto__ / 금지 식별자 추출 차단
+    if (node.type === 'ObjectPattern' && Array.isArray(node.properties)) {
+      for (const item of node.properties) {
+        if (!isAstNode(item) || item.type !== 'Property') continue;
+        const keyNode = unwrapExpression(item.key);
+        const keyName =
+          item.computed === false && keyNode?.type === 'Identifier'
+            ? String(keyNode.name)
+            : tryEvalStaticString(keyNode);
+        if (keyName !== null && FORBIDDEN_COMPUTED_KEYS.has(keyName)) {
+          forbiddenExpressions.push(`구조 분해 할당으로 금지 속성 '${keyName}' 접근`);
+        }
+        if (item.computed === true && containsStringCodeBuilder(keyNode)) {
+          forbiddenExpressions.push('구조 분해 할당에서 String.fromCharCode/fromCodePoint 동적 키 금지');
+        }
+      }
+    }
+
+    // 4) import.meta.resolve · .constructor 전면 차단 · 전역/함수/prototype/constructor/fromCharCode computed 접근 차단
     if (node.type === 'MemberExpression') {
-      const obj = node.object as AstNode | undefined;
-      const prop = node.property as AstNode | undefined;
+      const obj = unwrapExpression(node.object);
+      const prop = unwrapExpression(node.property);
       const isImportMeta =
         obj?.type === 'MetaProperty' &&
         isAstNode(obj.meta) &&
@@ -336,10 +449,43 @@ function analyzeSourceAst(source: string): AstAnalysisResult {
           forbiddenExpressions.push('금지 표현식 import.meta.resolve');
         }
       }
+
+      if (node.computed === false && prop?.type === 'Identifier') {
+        if (prop.name === 'constructor') {
+          forbiddenExpressions.push("금지 멤버 접근 '.constructor'");
+        } else if (prop.name === '__proto__') {
+          forbiddenExpressions.push("금지 멤버 접근 '.__proto__'");
+        }
+      }
+
       if (node.computed === true) {
         const keyVal = tryEvalStaticString(prop);
-        if (keyVal !== null && FORBIDDEN_QUANT_IDENTIFIERS.has(keyVal)) {
-          forbiddenExpressions.push(`계산된 속성 접근으로 금지 식별자 '${keyVal}' 참조`);
+        if (keyVal !== null && FORBIDDEN_COMPUTED_KEYS.has(keyVal)) {
+          forbiddenExpressions.push(`계산된 속성 접근으로 금지 키 '${keyVal}' 참조`);
+        }
+        if (containsStringCodeBuilder(prop)) {
+          forbiddenExpressions.push('String.fromCharCode/fromCodePoint 기반 동적 속성 접근 금지');
+        }
+        if (obj?.type === 'Identifier' && typeof obj.name === 'string' && FORBIDDEN_GLOBAL_ROOTS.has(obj.name)) {
+          forbiddenExpressions.push(`금지 전역 객체 '${obj.name}'에 대한 계산된 속성 접근 금지`);
+        }
+        if (
+          obj !== null &&
+          (obj.type === 'ArrowFunctionExpression' ||
+            obj.type === 'FunctionExpression' ||
+            obj.type === 'ClassExpression')
+        ) {
+          forbiddenExpressions.push(`함수/클래스 표현식(${obj.type})에 대한 계산된 속성 접근 금지`);
+        }
+        if (obj?.type === 'MemberExpression') {
+          const objProp = unwrapExpression(obj.property);
+          const objPropName =
+            obj.computed === false && objProp?.type === 'Identifier'
+              ? String(objProp.name)
+              : tryEvalStaticString(objProp);
+          if (objPropName === 'constructor' || objPropName === 'prototype' || objPropName === '__proto__') {
+            forbiddenExpressions.push(`'${objPropName}' 대상 계산된 속성 접근 금지`);
+          }
         }
       }
     }
@@ -622,6 +768,69 @@ test('음성(negative) 경계 테스트: createRequire · node:https+결합 fetc
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('[2차 회귀 #9-1 Opus m1] 음성 우회 테스트: (global as any)[String.fromCharCode(...)] 및 self 동적 속성 접근이 AST 검사기에서 반드시 거부된다', () => {
+  const dummyQuantFile = join(QUANT_DIR, '_adversarial_global_fromcharcode.ts');
+  const globalFromCharCodeProbe = `
+    export const steal = (codes: number[]) => {
+      const f1 = (global as any)[String.fromCharCode(102, 101, 116, 99, 104)];
+      const f2 = (self as any)[String.fromCharCode(...codes)];
+      return [f1, f2];
+    };
+  `;
+  const violations = checkQuantModuleSource(dummyQuantFile, globalFromCharCodeProbe, {
+    checkResolvedFileExists: false,
+  });
+  assert.ok(violations.length > 0, '(global as any)[String.fromCharCode(...)] 우회가 반드시 거부되어야 합니다.');
+  assert.ok(violations.some((m) => m.includes("'global'")), `global 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((m) => m.includes("'self'")), `self 차단 누락: ${violations.join('; ')}`);
+  assert.ok(
+    violations.some((m) => m.includes('fromCharCode')),
+    `String.fromCharCode 동적 속성 접근 차단 누락: ${violations.join('; ')}`,
+  );
+  assert.ok(
+    violations.some((m) => m.includes("'fetch'")),
+    `String.fromCharCode 정적 'fetch' 키 탐지 누락: ${violations.join('; ')}`,
+  );
+
+  // 전역 객체 이름 없이 임의 객체 + String.fromCharCode 계산 키 우회도 차단
+  const genericFromCharCodeProbe = `
+    export const dynLookup = (obj: Record<string, unknown>, codes: number[]) => obj[String.fromCharCode(...codes)];
+  `;
+  const genericViolations = checkQuantModuleSource(dummyQuantFile, genericFromCharCodeProbe, {
+    checkResolvedFileExists: false,
+  });
+  assert.ok(
+    genericViolations.some((m) => m.includes('fromCharCode')),
+    `임의 객체 String.fromCharCode computed 접근 차단 누락: ${genericViolations.join('; ')}`,
+  );
+});
+
+test('[2차 회귀 #9-2 Opus m1] 음성 우회 테스트: (() => 0).constructor(...) 및 함수/prototype computed 키 우회가 AST 검사기에서 반드시 거부된다', () => {
+  const dummyQuantFile = join(QUANT_DIR, '_adversarial_ctor_bypass.ts');
+  const ctorBypassProbe = `
+    export const escape = (dynKey: string) => {
+      const fn1 = (() => 0).constructor('return 1')();
+      const fn2 = (() => 0)[dynKey];
+      const fn3 = (() => 0)['constr' + 'uctor'];
+      const { constructor: Ctor } = () => 0;
+      return [fn1, fn2, fn3, Ctor];
+    };
+  `;
+  const violations = checkQuantModuleSource(dummyQuantFile, ctorBypassProbe, {
+    checkResolvedFileExists: false,
+  });
+  assert.ok(violations.length > 0, '(() => 0).constructor(...) 우회가 반드시 거부되어야 합니다.');
+  assert.ok(violations.some((m) => m.includes('.constructor')), `.constructor 접근 차단 누락: ${violations.join('; ')}`);
+  assert.ok(
+    violations.some((m) => m.includes('ArrowFunctionExpression')),
+    `함수 표현식 computed 접근 차단 누락: ${violations.join('; ')}`,
+  );
+  assert.ok(
+    violations.some((m) => m.includes("'constructor'")),
+    `문자열 결합/구조분해 constructor 키 차단 누락: ${violations.join('; ')}`,
+  );
 });
 
 test('Node 24 무 node_modules 격리 디렉터리에서 shared/quant/* 시뮬레이터·지표·DSR·가드레일 유도가 정상 실행된다', () => {
