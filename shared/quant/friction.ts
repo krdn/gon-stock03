@@ -261,7 +261,7 @@ export function capQtyByAdvParticipation(
 export interface RawExecutionVerificationOptions {
   /** 평가 구간 총 체결 건수(선택: 지정 시 evalTrades.length와 정확히 일치해야 함). */
   evalTradeCount?: number;
-  /** 평가 구간 실제 체결 목록((date, code, side) 실대조 필수, 빈 배열·미제공 시 거부). */
+  /** 평가 구간 실제 체결 목록((date, code, side, qty) 4-튜플 실대조 필수, 빈 배열·미제공 시 거부). */
   evalTrades?: readonly ExecutionTradeRef[];
 }
 
@@ -270,7 +270,7 @@ export interface RawExecutionVerificationOptions {
  * - evalTrades가 비어 있거나 미제공이면 실대조 0건 통과 우회를 막기 위해 즉시 거부한다.
  * - 최소 실대조 표본 수: Math.min(10, evalTrades.length)건 이상(0건 불가, 평가 체결 >= 10건이면 최소 10건 이상).
  * - evalTradeCount가 지정되면 evalTrades.length와 정확히 일치해야 한다.
- * - 모든 표본의 (date, code, side)가 실제 평가 구간 체결 목록(evalTrades)과 멀티셋 대조 일치해야 하며,
+ * - 모든 표본의 (date, code, side, qty) 4-튜플이 실제 평가 구간 체결 목록(evalTrades)과 1:1 멀티셋 대조 일치해야 하며,
  *   원가격/조정계수 유한 양수, 조정계수 정합성, KRX 호가·±30% 가격제한·매도세 함수 연동을 전부 통과해야 한다.
  */
 export function verifyRawExecutionEvidence(
@@ -299,15 +299,20 @@ export function verifyRawExecutionEvidence(
         !tr ||
         typeof tr !== 'object' ||
         typeof tr.date !== 'string' ||
-        tr.date.trim().length === 0 ||
+        tr.date.length === 0 ||
+        tr.date !== tr.date.trim() ||
         typeof tr.code !== 'string' ||
-        tr.code.trim().length === 0 ||
-        (tr.side !== 'buy' && tr.side !== 'sell')
+        tr.code.length === 0 ||
+        tr.code !== tr.code.trim() ||
+        (tr.side !== 'buy' && tr.side !== 'sell') ||
+        typeof tr.qty !== 'number' ||
+        !Number.isSafeInteger(tr.qty) ||
+        tr.qty <= 0
       ) {
-        failures.push(`evalTrades[${i}]: 유효한 (date, code, side) 객체가 아닙니다.`);
+        failures.push(`evalTrades[${i}]: 유효한 (date, code, side, qty) 객체가 아닙니다.`);
         continue;
       }
-      const key = `${tr.date}|${tr.code}|${tr.side}`;
+      const key = JSON.stringify([tr.date, tr.code, tr.side, tr.qty]);
       evalKeyCounts.set(key, (evalKeyCounts.get(key) ?? 0) + 1);
     }
     if (
@@ -356,11 +361,13 @@ export function verifyRawExecutionEvidence(
     }
     if (
       typeof s.date !== 'string' ||
-      s.date.trim().length === 0 ||
+      s.date.length === 0 ||
+      s.date !== s.date.trim() ||
       typeof s.code !== 'string' ||
-      s.code.trim().length === 0
+      s.code.length === 0 ||
+      s.code !== s.code.trim()
     ) {
-      failures.push(`${prefix}: date/code 문자열이 비어 있습니다.`);
+      failures.push(`${prefix}: date/code 문자열이 비어 있거나 공백을 포함하고 있습니다.`);
       continue;
     }
     if (s.side !== 'buy' && s.side !== 'sell') {
@@ -380,8 +387,9 @@ export function verifyRawExecutionEvidence(
       s.adjustmentFactor <= 0 ||
       !Number.isFinite(s.prevRawClose) ||
       s.prevRawClose <= 0 ||
-      !Number.isInteger(s.qty) ||
-      s.qty < 1 ||
+      typeof s.qty !== 'number' ||
+      !Number.isSafeInteger(s.qty) ||
+      s.qty <= 0 ||
       !Number.isFinite(s.reportedSellTax) ||
       s.reportedSellTax < 0
     ) {
@@ -389,7 +397,7 @@ export function verifyRawExecutionEvidence(
       continue;
     }
 
-    const sampleKey = `${s.date}|${s.code}|${s.side}`;
+    const sampleKey = JSON.stringify([s.date, s.code, s.side, s.qty]);
 
     if (evalKeyCounts !== null) {
       const remaining = evalKeyCounts.get(sampleKey) ?? 0;
@@ -398,7 +406,7 @@ export function verifyRawExecutionEvidence(
         matchedEvalTradeCount += 1;
       } else {
         failures.push(
-          `${prefix}: 평가 구간 체결 목록(evalTrades)에 일치하지 않거나 중복 초과된 표본(${s.date}, ${s.code}, ${s.side})입니다.`,
+          `${prefix}: 평가 구간 체결 목록(evalTrades)에 일치하지 않거나 중복 초과된 표본(${s.date}, ${s.code}, ${s.side}, qty=${s.qty})입니다.`,
         );
       }
     }

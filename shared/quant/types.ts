@@ -490,7 +490,7 @@ export interface RawExecutionCheckSample {
   adjustmentFactor: number;
   /** 전일 원주가 종가(KRX ±30% 가격제한 검증 기준). */
   prevRawClose: number;
-  /** 체결 수량(양의 정수). */
+  /** 체결 수량(양의 유한 정수 필수; evalTrades (date, code, side, qty) 4-튜플 실대조 키 포함). */
   qty: number;
   /** 기록된 매도 증권거래세(매수 또는 ETF는 0). */
   reportedSellTax: number;

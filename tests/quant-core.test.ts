@@ -3775,3 +3775,190 @@ test('[4차 회귀 #1 Astra R4 B1] PromotionGuard 분할체결 원장 독립 왕
     assert.ok(v.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
   }
 });
+
+// ============================================================================
+// 5차 재감사 마감 패치 1건(Astra R5 — rawExecutionEvidence 4-튜플 멀티셋 키에 qty 포함) 회귀 테스트
+// ============================================================================
+
+test('[5차 회귀 #1 Astra R5] verifyRawExecutionEvidence (date, code, side, qty) 4-튜플 멀티셋 대조 · 첫 매수 qty 변조 및 무효 sample.qty 차단', () => {
+  const makeWeekdays = (count: number): string[] => {
+    const out: string[] = [];
+    const cursor = new Date(Date.UTC(2024, 2, 4));
+    while (out.length < count) {
+      const day = cursor.getUTCDay();
+      if (day !== 0 && day !== 6) {
+        const y = cursor.getUTCFullYear();
+        const m = String(cursor.getUTCMonth() + 1).padStart(2, '0');
+        const d = String(cursor.getUTCDate()).padStart(2, '0');
+        out.push(`${y}${m}${d}`);
+      }
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    return out;
+  };
+
+  const makeSampleFromTrade = (tr: ExecutionTradeRef, idx: number, overrideQty?: number) => {
+    const isEtf = tr.code === '069500';
+    const rawPrice = isEtf ? 36_400 + idx * 5 : 75_000 + idx * 100;
+    const prevRawClose = isEtf ? 36_200 + idx * 5 : 74_800 + idx * 100;
+    const qty = overrideQty ?? tr.qty;
+    return {
+      date: tr.date,
+      code: tr.code,
+      side: tr.side,
+      isEtf,
+      rawPrice,
+      adjustedPrice: rawPrice,
+      adjustmentFactor: 1,
+      prevRawClose,
+      qty,
+      reportedSellTax: tr.side === 'sell' ? calcSellTax(rawPrice * qty, isEtf) : 0,
+    };
+  };
+
+  const promoBase = {
+    datasetKind: 'observed_daily_adjusted' as const,
+    tradingDays: 800,
+    trainDays: 650,
+    holdoutDays: 150,
+    riskHalted: false,
+    hardGatesPassed: true,
+    dsrBudget: 0.99,
+    dsrCumulative: 0.97,
+    nBudget: 10,
+    nCumulative: 30,
+    oosPositiveFoldRatio: 0.75,
+    independentRoundTrips: 10,
+    distinctTradeDays: 20,
+    timeWeightedExposure: 0.35,
+    stress2xExpectedReturnPct: 3.5,
+  };
+
+  // 1) Astra R5 핵심 반례:
+  //    실제 원증빙 20건은 첫 매수 qty=2, 이후 19건 전부 qty=1 (실제 보유량이 한 번도 0이 안 되어 독립 왕복 0회).
+  //    공격자가 evalTrades 첫 매수만 qty=1로 변조해 독립 왕복 10회처럼 위조하더라도 4-튜플 멀티셋 대조로 즉시 차단되어야 한다.
+  const days20 = makeWeekdays(20);
+  const forgedEvalTrades: ExecutionTradeRef[] = Array.from({ length: 20 }, (_, idx) => ({
+    date: days20[idx],
+    code: '005930',
+    side: idx % 2 === 0 ? 'buy' : 'sell',
+    qty: 1,
+    bar: idx,
+  }));
+  const realRawSamples20 = forgedEvalTrades.map((tr, idx) =>
+    makeSampleFromTrade(tr, idx, idx === 0 ? 2 : 1),
+  );
+
+  // 1a) 20건 원증빙 전체 제출(19건 일치, 첫 1건 qty=2 vs 1 불일치) -> 반드시 거부
+  const fullCheck = verifyRawExecutionEvidence(
+    { sourceId: 'astra-r5-raw-20', samples: realRawSamples20 },
+    { evalTrades: forgedEvalTrades, evalTradeCount: forgedEvalTrades.length },
+  );
+  assert.equal(fullCheck.passed, false);
+  assert.equal(fullCheck.matchedEvalTradeCount, 19);
+  assert.ok(fullCheck.failures.some((m) => m.includes('qty=2')));
+
+  const forgedVerdict20 = evaluatePromotionGuard({
+    ...promoBase,
+    evalTrades: forgedEvalTrades,
+    evalTradeCount: forgedEvalTrades.length,
+    rawExecutionEvidence: { sourceId: 'astra-r5-raw-20', samples: realRawSamples20 },
+  });
+  assert.equal(forgedVerdict20.eligible, false);
+  assert.equal(forgedVerdict20.recommendedStage, 'research');
+  assert.ok(forgedVerdict20.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  assert.equal(forgedVerdict20.rawExecutionVerification.passed, false);
+
+  // 1b) 10건 부분 표본(첫 매수 qty=2 포함) 제출 -> 동일하게 거부
+  const forgedVerdict10 = evaluatePromotionGuard({
+    ...promoBase,
+    evalTrades: forgedEvalTrades,
+    evalTradeCount: forgedEvalTrades.length,
+    rawExecutionEvidence: { sourceId: 'astra-r5-raw-10', samples: realRawSamples20.slice(0, 10) },
+  });
+  assert.equal(forgedVerdict10.eligible, false);
+  assert.equal(forgedVerdict10.recommendedStage, 'research');
+  assert.ok(forgedVerdict10.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  // 1c) 대조군: 원증빙·evalTrades 모두 첫 매수 qty=1로 정합 일치(실제 10회 왕복) -> 정상 승격 통과
+  const honestSamples20 = forgedEvalTrades.map((tr, idx) => makeSampleFromTrade(tr, idx));
+  const honestVerdict = evaluatePromotionGuard({
+    ...promoBase,
+    evalTrades: forgedEvalTrades,
+    evalTradeCount: forgedEvalTrades.length,
+    rawExecutionEvidence: { sourceId: 'astra-r5-honest-20', samples: honestSamples20 },
+  });
+  assert.equal(honestVerdict.eligible, true);
+  assert.equal(honestVerdict.recommendedStage, 'paper_probation');
+  assert.equal(honestVerdict.rawExecutionVerification.passed, true);
+  assert.equal(honestVerdict.rawExecutionVerification.matchedEvalTradeCount, 20);
+
+  // 2) 동일 (date, code, side)에서 수량만 다른 분할 체결(qty=1, qty=2)에 대해 qty=1 표본을 2회 중복 제출 시 멀티셋 초과 차단
+  const splitSameDayTrades: ExecutionTradeRef[] = [
+    { date: days20[0], code: '005930', side: 'buy', qty: 1, bar: 0 },
+    { date: days20[0], code: '005930', side: 'buy', qty: 2, bar: 0 },
+    { date: days20[1], code: '005930', side: 'sell', qty: 3, bar: 1 },
+    ...forgedEvalTrades.slice(2).map((tr) => ({ ...tr })),
+  ];
+  const dupQty1Samples = [
+    makeSampleFromTrade(splitSameDayTrades[0], 0, 1),
+    makeSampleFromTrade(splitSameDayTrades[0], 1, 1), // qty=1 2회 제출(원장은 qty=1 1건 + qty=2 1건)
+    ...splitSameDayTrades.slice(2, 10).map((tr, idx) => makeSampleFromTrade(tr, idx + 2)),
+  ];
+  const dupMultiplicityRes = verifyRawExecutionEvidence(
+    { samples: dupQty1Samples },
+    { evalTrades: splitSameDayTrades },
+  );
+  assert.equal(dupMultiplicityRes.passed, false);
+  const dupMultiplicityVerdict = evaluatePromotionGuard({
+    ...promoBase,
+    evalTrades: splitSameDayTrades,
+    evalTradeCount: splitSameDayTrades.length,
+    rawExecutionEvidence: { samples: dupQty1Samples },
+  });
+  assert.equal(dupMultiplicityVerdict.eligible, false);
+  assert.ok(dupMultiplicityVerdict.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  // 3) sample.qty 누락 · 0 · 음수 · 비정수 · NaN · Infinity · 문자열 · 비안전정수 -> 즉시 거부
+  for (const badQty of [
+    undefined,
+    null,
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    '1',
+    Number.MAX_SAFE_INTEGER + 2,
+  ] as unknown[]) {
+    const mutatedSamples = honestSamples20.slice(0, 10).map((s, idx) =>
+      idx === 0 ? ({ ...s, qty: badQty } as unknown as (typeof honestSamples20)[number]) : s,
+    );
+    const directRes = verifyRawExecutionEvidence(
+      { samples: mutatedSamples },
+      { evalTrades: forgedEvalTrades },
+    );
+    assert.equal(directRes.passed, false, `sample.qty=${String(badQty)} 직접 검증 거부`);
+
+    const promoRes = evaluatePromotionGuard({
+      ...promoBase,
+      evalTrades: forgedEvalTrades,
+      evalTradeCount: forgedEvalTrades.length,
+      rawExecutionEvidence: { samples: mutatedSamples },
+    });
+    assert.equal(promoRes.eligible, false, `sample.qty=${String(badQty)} PromotionGuard 거부`);
+    assert.ok(promoRes.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  }
+
+  // 4) verifyRawExecutionEvidence 직접 호출 시 evalTrades[i].qty 누락/0/비정수도 즉시 거부
+  for (const badTradeQty of [undefined, 0, -2, 2.5, Number.NaN, '1'] as unknown[]) {
+    const badTrades = forgedEvalTrades.map((tr, idx) =>
+      idx === 0 ? ({ ...tr, qty: badTradeQty } as unknown as ExecutionTradeRef) : tr,
+    );
+    const directTradeRes = verifyRawExecutionEvidence(
+      { samples: honestSamples20.slice(0, 10) },
+      { evalTrades: badTrades },
+    );
+    assert.equal(directTradeRes.passed, false, `evalTrades[0].qty=${String(badTradeQty)} 거부`);
+  }
+});
