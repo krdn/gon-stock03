@@ -1,20 +1,20 @@
 /**
  * 연구 라운드 워커 오케스트레이터(`server/research/research-runner.ts`).
- * - `.js`(빌드 산출물) 및 `.ts`(Node 24 / tsx 직접 실행) 양쪽 환경에서 워커 경로를 자동 해석한다.
- * - 워커 스레드 생성 시 `{ env: { NODE_ENV: process.env.NODE_ENV ?? 'production' } }`만 주입하여
- *   호스트 비밀값·브로커 자격증명·DB 핸들 노출을 원천 차단한다.
- * - 타임아웃 초과 시 `await worker.terminate()` 완료를 확인한 뒤 `TIMEOUT` 실패 및 lease 해제를 수행한다.
+ * - `.js`(빌드 산출물) 및 `.ts`(Node 24 직접 실행) 양쪽 환경에서 워커 경로를 자동 해석한다.
+ * - 워커 스레드 생성 시 `{ env: { NODE_ENV }, resourceLimits: { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 64 } }`만
+ *   주입하여 호스트 비밀값·브로커 자격증명·DB 핸들 노출과 메모리 폭주를 원천 차단한다.
+ * - 모든 `worker.terminate()` 및 타임아웃 비동기 정리를 `terminatingPromises`로 추적해 `dispose()`가 전수 `await`한다.
  */
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Worker } from 'node:worker_threads';
+import { Worker, type WorkerOptions } from 'node:worker_threads';
 import {
   loadResearchDatasetById,
   parseResearchDatasetId,
 } from './datasets.ts';
 import {
   DEFAULT_BASELINE_GENOME_ID,
-  ResearchStore,
+  type ResearchStore,
 } from './research-store.ts';
 import type {
   MainToWorkerMessage,
@@ -35,6 +35,31 @@ import {
 
 const DEFAULT_RUN_TIMEOUT_MS = 60_000;
 const DEFAULT_LEASE_MS = 60_000;
+
+export const WORKER_RESOURCE_LIMITS = {
+  maxOldGenerationSizeMb: 512,
+  maxYoungGenerationSizeMb: 64,
+} as const;
+
+/**
+ * 호스트 환경변수를 일절 상속하지 않는 격리 워커 생성 옵션을 구성한다.
+ */
+export function buildIsolatedWorkerOptions(
+  nodeEnv: string,
+  initData: WorkerInitData,
+): WorkerOptions {
+  const safeNodeEnv =
+    typeof nodeEnv === 'string' && nodeEnv.trim().length > 0 ? nodeEnv.trim() : 'production';
+  return {
+    env: { NODE_ENV: safeNodeEnv },
+    execArgv: ['--no-warnings'],
+    resourceLimits: {
+      maxOldGenerationSizeMb: WORKER_RESOURCE_LIMITS.maxOldGenerationSizeMb,
+      maxYoungGenerationSizeMb: WORKER_RESOURCE_LIMITS.maxYoungGenerationSizeMb,
+    },
+    workerData: initData,
+  };
+}
 
 /**
  * 현재 모듈 위치 기준으로 컴파일 산출물(`research-worker.js`) 우선,
@@ -59,9 +84,12 @@ export function resolveWorkerScriptUrl(): URL {
 export interface ResearchRunnerOptions {
   store: ResearchStore;
   getWorkspaceDbPath: () => string;
+  nodeEnv?: string;
   runTimeoutMs?: number;
   leaseMs?: number;
   iterationDelayMs?: number;
+  resolveWorkerUrl?: () => URL;
+  onWorkerSpawned?: (info: { runId: string; options: WorkerOptions }) => void;
 }
 
 export interface StartResearchRunInput {
@@ -88,6 +116,7 @@ interface ActiveWorkerHandle {
   fencingToken: number;
   worker: Worker;
   timeoutId: ReturnType<typeof setTimeout>;
+  heartbeatId: ReturnType<typeof setInterval>;
   terminating: boolean;
   completionPromise: Promise<void>;
 }
@@ -98,21 +127,64 @@ interface ActiveWorkerHandle {
 export class ResearchRunner {
   private readonly store: ResearchStore;
   private readonly getWorkspaceDbPath: () => string;
+  private readonly nodeEnv: string;
   private readonly runTimeoutMs: number;
   private readonly leaseMs: number;
   private readonly iterationDelayMs: number;
+  private readonly resolveWorkerUrl: () => URL;
+  private readonly onWorkerSpawned?: (info: { runId: string; options: WorkerOptions }) => void;
   private readonly activeWorkers = new Map<string, ActiveWorkerHandle>();
+  private readonly terminatingPromises = new Set<Promise<void>>();
   private disposed = false;
 
   constructor(options: ResearchRunnerOptions) {
     this.store = options.store;
     this.getWorkspaceDbPath = options.getWorkspaceDbPath;
+    this.nodeEnv =
+      options.nodeEnv && options.nodeEnv.trim().length > 0
+        ? options.nodeEnv.trim()
+        : 'production';
     this.runTimeoutMs = Math.max(50, Math.floor(options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS));
-    this.leaseMs = Math.max(1_000, Math.floor(options.leaseMs ?? DEFAULT_LEASE_MS));
+    this.leaseMs = Math.max(300, Math.floor(options.leaseMs ?? DEFAULT_LEASE_MS));
     this.iterationDelayMs = Math.max(0, Math.floor(options.iterationDelayMs ?? 0));
+    this.resolveWorkerUrl = options.resolveWorkerUrl ?? resolveWorkerScriptUrl;
+    this.onWorkerSpawned = options.onWorkerSpawned;
 
-    // 부팅 시 만료/잔존 running run 복구 재확인
+    // 부팅 시 만료된 running 및 고아 queued run만 안전 회수 (타 인스턴스 유효 lease 보존)
     this.store.recoverInterruptedRunsOnBoot();
+  }
+
+  getPendingTerminationCount(): number {
+    return this.terminatingPromises.size;
+  }
+
+  private trackTerminationPromise(promise: Promise<void>): Promise<void> {
+    const tracked = promise
+      .catch(() => {
+        // 미처리 rejection 원천 차단
+      })
+      .finally(() => {
+        this.terminatingPromises.delete(tracked);
+      });
+    this.terminatingPromises.add(tracked);
+    return tracked;
+  }
+
+  private terminateWorkerTracked(worker: Worker): Promise<void> {
+    return this.trackTerminationPromise(
+      (async () => {
+        try {
+          await worker.terminate();
+        } catch {
+          // 이미 종료된 워커 예외 무시
+        }
+      })(),
+    );
+  }
+
+  private clearHandleTimers(handle: Pick<ActiveWorkerHandle, 'timeoutId' | 'heartbeatId'>): void {
+    clearTimeout(handle.timeoutId);
+    clearInterval(handle.heartbeatId);
   }
 
   private normalizeStartParams(input: StartResearchRunInput): {
@@ -279,7 +351,43 @@ export class ResearchRunner {
     return this.store.getRun(runId) ?? paused;
   }
 
+  /**
+   * 일시정지된 라운드를 재개하기 전 `run.datasetSha`와 재로드된 데이터셋 SHA의 일치를 검증한다.
+   * 불일치 시 즉시 `409 DATASET_SHA_DRIFT_ON_RESUME`로 거부한다.
+   */
   resumeRun(runId: string, expectedRevision?: number): ResearchRunRecord {
+    const existing = this.store.getRunOrThrow(runId);
+    if (expectedRevision !== undefined && expectedRevision !== existing.revision) {
+      throw new ResearchHttpError(
+        409,
+        'REVISION_CONFLICT',
+        `expectedRevision(${expectedRevision})이 현재 revision(${existing.revision})과 일치하지 않습니다.`,
+        { expectedRevision, currentRevision: existing.revision },
+      );
+    }
+    if (existing.state !== 'paused') {
+      throw new ResearchHttpError(
+        409,
+        'INVALID_RUN_STATE_TRANSITION',
+        `현재 상태('${existing.state}')에서는 재개할 수 없습니다.`,
+      );
+    }
+
+    const reloaded = loadResearchDatasetById(existing.datasetId, this.getWorkspaceDbPath(), {
+      bypassCache: true,
+    });
+    if (reloaded.summary.datasetSha !== existing.datasetSha) {
+      throw new ResearchHttpError(
+        409,
+        'DATASET_SHA_DRIFT_ON_RESUME',
+        `재개 시점 데이터셋 SHA(${String(reloaded.summary.datasetSha)})가 라운드 시작 시점 SHA(${String(existing.datasetSha)})와 일치하지 않습니다.`,
+        {
+          expectedDatasetSha: existing.datasetSha,
+          actualDatasetSha: reloaded.summary.datasetSha,
+        },
+      );
+    }
+
     const resumed = this.store.resumeRun(runId, expectedRevision);
     this.spawnWorkerForRun(resumed.id);
     return this.store.getRun(resumed.id) ?? resumed;
@@ -303,7 +411,7 @@ export class ResearchRunner {
     const active = this.activeWorkers.get(runId);
     if (!active) return;
     active.terminating = true;
-    clearTimeout(active.timeoutId);
+    this.clearHandleTimers(active);
     this.activeWorkers.delete(runId);
 
     try {
@@ -315,271 +423,401 @@ export class ResearchRunner {
       // 이미 종료된 포트 무시
     }
 
-    try {
-      await active.worker.terminate();
-    } catch {
-      // 이미 종료됨
-    }
+    await this.terminateWorkerTracked(active.worker);
   }
 
   private spawnWorkerForRun(runId: string): void {
     const leased = this.store.acquireRunLease(runId, this.leaseMs);
     if (!leased) return;
 
-    const rootParentId = leased.parentGenomeId ?? DEFAULT_BASELINE_GENOME_ID;
-    const rootParentRec = this.store.getGenomeOrThrow(rootParentId);
-    const currentChampRec =
-      this.store.getGenome(leased.progress.championGenomeId) ?? rootParentRec;
+    let worker: Worker | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let heartbeatId: ReturnType<typeof setInterval> | null = null;
 
-    const lineageId =
-      typeof leased.config.lineageId === 'string' && leased.config.lineageId.length > 0
-        ? leased.config.lineageId
-        : rootParentRec.lineageId;
+    try {
+      const rootParentId = leased.parentGenomeId ?? DEFAULT_BASELINE_GENOME_ID;
+      const rootParentRec = this.store.getGenomeOrThrow(rootParentId);
 
-    const loadedDataset =
-      leased.datasetId === 'observed-daily-local'
-        ? loadResearchDatasetById('observed-daily-local', this.getWorkspaceDbPath())
-        : null;
+      const checkpointChampId =
+        leased.checkpoint?.currentChampionGenomeId ?? leased.progress.championGenomeId;
+      const currentChampRec = this.store.getGenome(checkpointChampId) ?? rootParentRec;
 
-    const initData: WorkerInitData = {
-      runId: leased.id,
-      fencingToken: leased.fencingToken,
-      datasetId: leased.datasetId,
-      datasetKind: loadedDataset?.summary.datasetKind ?? leased.datasetKind,
-      observedUniverse: loadedDataset?.universe ?? null,
-      observedTradingDays: loadedDataset?.summary.tradingDays ?? 0,
-      seed: leased.seed,
-      mode: leased.mode,
-      budgetPreset: leased.budgetPreset,
-      lineageId,
-      rootParentGenome: rootParentRec.genome,
-      resumeFromIteration: leased.progress.completedIterations,
-      currentChampionGenome: currentChampRec.genome,
-      currentChampionDetScore: currentChampRec.latestMetrics?.deterministicScore ?? null,
-      iterationDelayMs: this.iterationDelayMs,
-    };
+      const lineageId =
+        typeof leased.config.lineageId === 'string' && leased.config.lineageId.length > 0
+          ? leased.config.lineageId
+          : rootParentRec.lineageId;
 
-    const workerUrl = resolveWorkerScriptUrl();
-    const worker = new Worker(workerUrl, {
-      env: { NODE_ENV: process.env.NODE_ENV ?? 'production' },
-      execArgv: ['--no-warnings'],
-      workerData: initData,
-    });
+      const loadedDataset =
+        leased.datasetId === 'observed-daily-local'
+          ? loadResearchDatasetById('observed-daily-local', this.getWorkspaceDbPath(), {
+              bypassCache: leased.checkpoint !== null,
+            })
+          : null;
 
-    let settleCompletion!: () => void;
-    const completionPromise = new Promise<void>((resolve) => {
-      settleCompletion = resolve;
-    });
-
-    const timeoutId = setTimeout(() => {
-      const handle = this.activeWorkers.get(runId);
-      if (!handle || handle.fencingToken !== leased.fencingToken || handle.terminating) {
-        return;
+      if (
+        leased.checkpoint !== null &&
+        leased.datasetId === 'observed-daily-local' &&
+        (loadedDataset?.summary.datasetSha ?? null) !== leased.datasetSha
+      ) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SHA_DRIFT_ON_RESUME',
+          '재개 워커 기동 시점 데이터셋 SHA 불일치가 감지되었습니다.',
+        );
       }
-      handle.terminating = true;
-      this.activeWorkers.delete(runId);
-      void (async () => {
-        try {
-          await handle.worker.terminate();
-        } catch {
-          // 워커 강제 종료 예외 무시
-        }
-        this.store.failRun({
-          runId: leased.id,
-          fencingToken: leased.fencingToken,
-          errorCode: 'TIMEOUT',
-          message: `연구 워커 제한 시간(${this.runTimeoutMs}ms)을 초과하여 안전 종료했습니다.`,
-        });
-        settleCompletion();
-      })();
-    }, this.runTimeoutMs);
-    timeoutId.unref?.();
 
-    const handle: ActiveWorkerHandle = {
-      runId: leased.id,
-      fencingToken: leased.fencingToken,
-      worker,
-      timeoutId,
-      terminating: false,
-      completionPromise,
-    };
-    this.activeWorkers.set(leased.id, handle);
+      const priorScoredTrialsCount = this.store
+        .listTrialsForRun(leased.id)
+        .filter((t) => t.status === 'scored').length;
 
-    worker.on('message', (msg: WorkerToMainMessage) => {
-      if (handle.terminating || this.disposed) return;
-
-      try {
-        if (msg.type === 'REGISTER_TRIAL') {
-          const reg = this.store.registerTrialBeforeEval({
-            runId: leased.id,
-            fencingToken: leased.fencingToken,
-            iteration: msg.iteration,
-            lineageId,
-            genomeId: msg.genomeId,
-            parentGenomeId: msg.parentGenomeId,
-            family: msg.family,
-            unconstrained: msg.unconstrained,
-            leaseMs: this.leaseMs,
-          });
-          worker.postMessage({
-            type: 'TRIAL_REGISTERED',
-            requestId: msg.requestId,
-            allowed: reg.allowed,
-            trialId: reg.trialId,
-            cumulativeTrials: reg.cumulativeTrials,
-          } satisfies MainToWorkerMessage);
-          return;
-        }
-
-        if (msg.type === 'ITERATION_RESULT') {
-          const saved = this.store.recordScoredIteration({
-            runId: leased.id,
-            fencingToken: leased.fencingToken,
-            trialId: msg.trialId,
-            iteration: msg.iteration,
-            hypothesis: msg.hypothesis,
-            lineageId,
-            genome: msg.genome,
-            parentGenomeId: msg.parentGenomeId,
-            trainScore: msg.trainScore,
-            holdoutScore: msg.holdoutScore,
-            evaluation: msg.evaluation,
-            ablation: msg.ablation,
-            guardrailEvidence: msg.guardrailEvidence,
-            wfo: msg.wfo,
-            cpcv: msg.cpcv,
-            stress: msg.stress,
-            acceptedAsChampion: msg.acceptedAsChampion,
-            championGenomeId: msg.championGenomeId,
-            championScore: msg.championScore,
-            championDeterministicHash: msg.championDeterministicHash,
-          });
-          worker.postMessage({
-            type: 'ITERATION_ACK',
-            requestId: msg.requestId,
-            continueRun: saved,
-          } satisfies MainToWorkerMessage);
-          return;
-        }
-
-        if (msg.type === 'RUN_INSUFFICIENT_DATA') {
-          handle.terminating = true;
-          clearTimeout(handle.timeoutId);
-          this.activeWorkers.delete(leased.id);
-          const nCum = Math.max(1, this.store.countCumulativeTrials());
-          this.store.completeRun({
-            runId: leased.id,
-            fencingToken: leased.fencingToken,
-            datasetSha: msg.datasetSha,
-            summary: { ...msg.summary, nCumulative: nCum },
-            errorCode: 'INSUFFICIENT_DATA',
-            diagnosticEvent: {
-              eventType: 'DIAGNOSTIC_INSUFFICIENT_DATA',
-              payload: msg.diagnosticPayload,
-            },
-          });
-          worker.unref();
-          settleCompletion();
-          return;
-        }
-
-        if (msg.type === 'RUN_FINISHED') {
-          handle.terminating = true;
-          clearTimeout(handle.timeoutId);
-          this.activeWorkers.delete(leased.id);
-          const actualNCum = Math.max(msg.summary.nBudget, this.store.countCumulativeTrials());
-          this.store.completeRun({
-            runId: leased.id,
-            fencingToken: leased.fencingToken,
-            datasetSha: msg.datasetSha,
-            summary: { ...msg.summary, nCumulative: actualNCum },
-          });
-          worker.unref();
-          settleCompletion();
-          return;
-        }
-
-        if (msg.type === 'RUN_STOPPED') {
-          handle.terminating = true;
-          clearTimeout(handle.timeoutId);
-          this.activeWorkers.delete(leased.id);
-          worker.unref();
-          settleCompletion();
-          return;
-        }
-
-        if (msg.type === 'WORKER_ERROR') {
-          handle.terminating = true;
-          clearTimeout(handle.timeoutId);
-          this.activeWorkers.delete(leased.id);
-          this.store.failRun({
-            runId: leased.id,
-            fencingToken: leased.fencingToken,
-            errorCode: msg.errorCode || 'WORKER_EXECUTION_ERROR',
-            message: msg.message,
-          });
-          worker.unref();
-          settleCompletion();
-        }
-      } catch (err) {
-        clearTimeout(handle.timeoutId);
-        this.activeWorkers.delete(leased.id);
-        this.store.failRun({
-          runId: leased.id,
-          fencingToken: leased.fencingToken,
-          errorCode: 'RUNNER_PERSIST_ERROR',
-          message: err instanceof Error ? err.message : String(err),
-        });
-        void worker.terminate().catch(() => {});
-        settleCompletion();
-      }
-    });
-
-    worker.on('error', (err) => {
-      if (handle.terminating || this.disposed) return;
-      clearTimeout(handle.timeoutId);
-      this.activeWorkers.delete(leased.id);
-      this.store.failRun({
+      // 전역 research_genomes.latest_metrics_json 점수를 절대 주입하지 않음 (체크포인트 복원 또는 현재 데이터셋 직접 재평가만 허용)
+      const initData: WorkerInitData = {
         runId: leased.id,
         fencingToken: leased.fencingToken,
-        errorCode: 'WORKER_THREAD_CRASH',
-        message: err instanceof Error ? err.message : String(err),
-      });
-      settleCompletion();
-    });
+        nodeEnv: this.nodeEnv,
+        datasetId: leased.datasetId,
+        datasetKind: loadedDataset?.summary.datasetKind ?? leased.datasetKind,
+        observedUniverse: loadedDataset?.universe ?? null,
+        observedTradingDays: loadedDataset?.summary.tradingDays ?? 0,
+        seed: leased.seed,
+        mode: leased.mode,
+        budgetPreset: leased.budgetPreset,
+        lineageId,
+        rootParentGenome: rootParentRec.genome,
+        currentChampionGenome: currentChampRec.genome,
+        checkpoint: leased.checkpoint,
+        priorRunTrialsCount: priorScoredTrialsCount,
+        iterationDelayMs: this.iterationDelayMs,
+      };
 
-    worker.on('exit', (code) => {
-      clearTimeout(handle.timeoutId);
-      if (this.activeWorkers.get(leased.id)?.fencingToken === leased.fencingToken) {
+      const workerUrl = this.resolveWorkerUrl();
+      const workerOptions = buildIsolatedWorkerOptions(this.nodeEnv, initData);
+      worker = new Worker(workerUrl, workerOptions);
+      this.onWorkerSpawned?.({ runId: leased.id, options: workerOptions });
+
+      let settleCompletion!: () => void;
+      const completionPromise = new Promise<void>((resolve) => {
+        settleCompletion = resolve;
+      });
+
+      const heartbeatIntervalMs = Math.max(150, Math.floor(this.leaseMs / 3));
+      heartbeatId = setInterval(() => {
+        const active = this.activeWorkers.get(leased.id);
+        if (!active || active.fencingToken !== leased.fencingToken || active.terminating || this.disposed) {
+          return;
+        }
+        try {
+          if (!this.store.isClosed()) {
+            const renewed = this.store.renewRunLease({
+              runId: leased.id,
+              fencingToken: leased.fencingToken,
+              leaseMs: this.leaseMs,
+            });
+            if (!renewed) {
+              active.terminating = true;
+              this.clearHandleTimers(active);
+              this.activeWorkers.delete(leased.id);
+              void this.terminateWorkerTracked(active.worker);
+            }
+          }
+        } catch {
+          // 종료 경합 중 heartbeat 예외 무시
+        }
+      }, heartbeatIntervalMs);
+      heartbeatId.unref?.();
+
+      timeoutId = setTimeout(() => {
+        const handleRef = this.activeWorkers.get(runId);
+        if (!handleRef || handleRef.fencingToken !== leased.fencingToken || handleRef.terminating) {
+          return;
+        }
+        handleRef.terminating = true;
+        this.clearHandleTimers(handleRef);
+        this.activeWorkers.delete(runId);
+
+        void this.trackTerminationPromise(
+          (async () => {
+            try {
+              await this.terminateWorkerTracked(handleRef.worker);
+              if (!this.store.isClosed()) {
+                this.store.failRun({
+                  runId: leased.id,
+                  fencingToken: leased.fencingToken,
+                  errorCode: 'TIMEOUT',
+                  message: `연구 워커 제한 시간(${this.runTimeoutMs}ms)을 초과하여 안전 종료했습니다.`,
+                });
+              }
+            } catch {
+              // dispose() 중 DB 닫힘이나 경합으로 인한 미처리 rejection 원천 차단
+            } finally {
+              settleCompletion();
+            }
+          })(),
+        );
+      }, this.runTimeoutMs);
+      timeoutId.unref?.();
+
+      const activeWorker = worker;
+      const handle: ActiveWorkerHandle = {
+        runId: leased.id,
+        fencingToken: leased.fencingToken,
+        worker: activeWorker,
+        timeoutId,
+        heartbeatId,
+        terminating: false,
+        completionPromise,
+      };
+      this.activeWorkers.set(leased.id, handle);
+
+      activeWorker.on('message', (msg: WorkerToMainMessage) => {
+        if (handle.terminating || this.disposed || this.store.isClosed()) return;
+
+        try {
+          if (msg.type === 'REGISTER_TRIAL') {
+            const reg = this.store.registerTrialBeforeEval({
+              runId: leased.id,
+              fencingToken: leased.fencingToken,
+              iteration: msg.iteration,
+              lineageId,
+              genome: msg.genome,
+              genomeId: msg.genomeId,
+              parentGenomeId: msg.parentGenomeId,
+              family: msg.family,
+              unconstrained: msg.unconstrained,
+              leaseMs: this.leaseMs,
+            });
+            activeWorker.postMessage({
+              type: 'TRIAL_REGISTERED',
+              requestId: msg.requestId,
+              allowed: reg.allowed,
+              trialId: reg.trialId,
+              cumulativeTrials: reg.cumulativeTrials,
+            } satisfies MainToWorkerMessage);
+            return;
+          }
+
+          if (msg.type === 'SCORE_TRIAL') {
+            const scored = this.store.scoreRegisteredTrial({
+              runId: leased.id,
+              fencingToken: leased.fencingToken,
+              trialId: msg.trialId,
+              lineageId,
+              genome: msg.genome,
+              parentGenomeId: msg.parentGenomeId,
+              trainScore: msg.trainScore,
+              holdoutScore: msg.holdoutScore,
+              evaluation: msg.evaluation,
+              ablation: msg.ablation,
+              guardrailEvidence: msg.guardrailEvidence,
+              wfo: msg.wfo,
+              cpcv: msg.cpcv,
+              stress: msg.stress,
+              trialEvidence: msg.trialEvidence,
+              checkpoint: msg.checkpoint,
+            });
+            activeWorker.postMessage({
+              type: 'TRIAL_SCORED',
+              requestId: msg.requestId,
+              continueRun: scored,
+            } satisfies MainToWorkerMessage);
+            return;
+          }
+
+          if (msg.type === 'ITERATION_RESULT') {
+            const saved = this.store.recordScoredIteration({
+              runId: leased.id,
+              fencingToken: leased.fencingToken,
+              trialId: msg.trialId,
+              iteration: msg.iteration,
+              hypothesis: msg.hypothesis,
+              lineageId,
+              genome: msg.genome,
+              parentGenomeId: msg.parentGenomeId,
+              trainScore: msg.trainScore,
+              holdoutScore: msg.holdoutScore,
+              evaluation: msg.evaluation,
+              ablation: msg.ablation,
+              guardrailEvidence: msg.guardrailEvidence,
+              wfo: msg.wfo,
+              cpcv: msg.cpcv,
+              stress: msg.stress,
+              trialEvidence: msg.trialEvidence,
+              checkpoint: msg.checkpoint,
+              acceptedAsChampion: msg.acceptedAsChampion,
+              championGenomeId: msg.championGenomeId,
+              championScore: msg.championScore,
+              championDeterministicHash: msg.championDeterministicHash,
+            });
+            activeWorker.postMessage({
+              type: 'ITERATION_ACK',
+              requestId: msg.requestId,
+              continueRun: saved,
+            } satisfies MainToWorkerMessage);
+            return;
+          }
+
+          if (msg.type === 'RUN_INSUFFICIENT_DATA') {
+            handle.terminating = true;
+            this.clearHandleTimers(handle);
+            this.activeWorkers.delete(leased.id);
+            const nCum = Math.max(1, this.store.countCumulativeTrials());
+            this.store.completeRun({
+              runId: leased.id,
+              fencingToken: leased.fencingToken,
+              datasetSha: msg.datasetSha,
+              summary: { ...msg.summary, nCumulative: nCum },
+              errorCode: 'INSUFFICIENT_DATA',
+              diagnosticEvent: {
+                eventType: 'DIAGNOSTIC_INSUFFICIENT_DATA',
+                payload: msg.diagnosticPayload,
+              },
+            });
+            activeWorker.unref();
+            settleCompletion();
+            return;
+          }
+
+          if (msg.type === 'RUN_FINISHED') {
+            handle.terminating = true;
+            this.clearHandleTimers(handle);
+            this.activeWorkers.delete(leased.id);
+            const actualNCum = Math.max(msg.summary.nBudget, this.store.countCumulativeTrials());
+            this.store.completeRun({
+              runId: leased.id,
+              fencingToken: leased.fencingToken,
+              datasetSha: msg.datasetSha,
+              summary: { ...msg.summary, nCumulative: actualNCum },
+            });
+            activeWorker.unref();
+            settleCompletion();
+            return;
+          }
+
+          if (msg.type === 'RUN_STOPPED') {
+            handle.terminating = true;
+            this.clearHandleTimers(handle);
+            this.activeWorkers.delete(leased.id);
+            activeWorker.unref();
+            settleCompletion();
+            return;
+          }
+
+          if (msg.type === 'WORKER_ERROR') {
+            handle.terminating = true;
+            this.clearHandleTimers(handle);
+            this.activeWorkers.delete(leased.id);
+            this.store.failRun({
+              runId: leased.id,
+              fencingToken: leased.fencingToken,
+              errorCode: msg.errorCode || 'WORKER_EXECUTION_ERROR',
+              message: msg.message,
+            });
+            activeWorker.unref();
+            settleCompletion();
+          }
+        } catch (err) {
+          handle.terminating = true;
+          this.clearHandleTimers(handle);
+          this.activeWorkers.delete(leased.id);
+          try {
+            if (!this.store.isClosed()) {
+              this.store.failRun({
+                runId: leased.id,
+                fencingToken: leased.fencingToken,
+                errorCode: 'RUNNER_PERSIST_ERROR',
+                message: err instanceof Error ? err.message : String(err),
+              });
+            }
+          } catch {
+            // DB 닫힘 무시
+          }
+          void this.terminateWorkerTracked(activeWorker);
+          settleCompletion();
+        }
+      });
+
+      activeWorker.on('error', (err) => {
+        if (handle.terminating || this.disposed || this.store.isClosed()) return;
+        handle.terminating = true;
+        this.clearHandleTimers(handle);
         this.activeWorkers.delete(leased.id);
-        if (!handle.terminating && code !== 0) {
+        try {
           this.store.failRun({
             runId: leased.id,
             fencingToken: leased.fencingToken,
-            errorCode: 'WORKER_ABNORMAL_EXIT',
-            message: `워커 스레드가 비정상 종료되었습니다(exitCode=${code}).`,
+            errorCode: 'WORKER_THREAD_CRASH',
+            message: err instanceof Error ? err.message : String(err),
           });
+        } catch {
+          // DB 닫힘 무시
         }
+        settleCompletion();
+      });
+
+      activeWorker.on('exit', (code) => {
+        this.clearHandleTimers(handle);
+        if (this.activeWorkers.get(leased.id)?.fencingToken === leased.fencingToken) {
+          this.activeWorkers.delete(leased.id);
+          if (!handle.terminating && code !== 0 && !this.store.isClosed()) {
+            try {
+              this.store.failRun({
+                runId: leased.id,
+                fencingToken: leased.fencingToken,
+                errorCode: 'WORKER_ABNORMAL_EXIT',
+                message: `워커 스레드가 비정상 종료되었습니다(exitCode=${code}).`,
+              });
+            } catch {
+              // DB 닫힘 무시
+            }
+          }
+        }
+        settleCompletion();
+      });
+    } catch (spawnErr) {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (heartbeatId !== null) clearInterval(heartbeatId);
+      this.activeWorkers.delete(leased.id);
+      if (worker !== null) {
+        void this.terminateWorkerTracked(worker);
       }
-      settleCompletion();
-    });
+      if (!this.store.isClosed()) {
+        this.store.failRun({
+          runId: leased.id,
+          fencingToken: leased.fencingToken,
+          errorCode: 'SPAWN_FAILED',
+          message: spawnErr instanceof Error ? spawnErr.message : String(spawnErr),
+        });
+      }
+      if (spawnErr instanceof ResearchHttpError) {
+        throw spawnErr;
+      }
+      throw new ResearchHttpError(
+        500,
+        'SPAWN_FAILED',
+        `연구 워커 기동에 실패했습니다: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`,
+      );
+    }
   }
 
   /**
-   * 실행 중인 모든 워커 스레드를 안전 종료한다.
+   * 실행 중이거나 종료 중인 모든 워커 스레드의 `terminate()` 완료를 전수 `await`한다.
    */
   async dispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    const handles = [...this.activeWorkers.values()];
-    this.activeWorkers.clear();
+    if (!this.disposed) {
+      this.disposed = true;
+      const handles = [...this.activeWorkers.values()];
+      this.activeWorkers.clear();
 
-    await Promise.allSettled(
-      handles.map(async (h) => {
+      for (const h of handles) {
         h.terminating = true;
-        clearTimeout(h.timeoutId);
-        await h.worker.terminate();
-      }),
-    );
+        this.clearHandleTimers(h);
+        void this.terminateWorkerTracked(h.worker);
+      }
+    }
+
+    while (this.terminatingPromises.size > 0) {
+      const snapshot = [...this.terminatingPromises];
+      await Promise.allSettled(snapshot);
+    }
   }
 }

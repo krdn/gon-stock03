@@ -8,15 +8,14 @@
 import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import type { WorkerOptions } from 'node:worker_threads';
 import { runPairedAblation } from '../../shared/quant/bootstrap.ts';
 import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import { DEFAULT_MANUAL_PRESET_RISK } from '../../shared/quant/guardrail-induction.ts';
 import { genomeWarmup } from '../../shared/quant/signals.ts';
 import { sliceUniverseByIndex } from '../../shared/quant/splits.ts';
 import type {
-  ExecutionTradeRef,
   PromotionStage,
-  RawExecutionEvidence,
   StrategyFamily,
 } from '../../shared/quant/types.ts';
 import { ArenaEngine } from './arena-engine.ts';
@@ -26,7 +25,7 @@ import {
 } from './datasets.ts';
 import { evaluateAndCreateCandidate } from './promotion.ts';
 import { ResearchRunner } from './research-runner.ts';
-import { ResearchStore } from './research-store.ts';
+import { ResearchStore, assertIsolatedResearchDbPath } from './research-store.ts';
 import { readLocalRsiRuns } from './rsi-runs-reader.ts';
 import {
   ALLOWED_PROMOTION_STAGES,
@@ -36,10 +35,13 @@ import {
   assertAllowedObjectKeys,
   assertSafeIdentifier,
   isPlainObject,
+  isResearchSecurityError,
   isRiskHaltedFailClosed,
   type ArenaSessionState,
   type ResearchRunState,
 } from './types.ts';
+
+export { isResearchSecurityError };
 
 const MAX_JSON_BODY_BYTES = 65_536;
 const ALLOWED_FAMILIES: ReadonlySet<string> = new Set([
@@ -55,13 +57,18 @@ export interface ResearchMountOptions {
   researchDbPath?: string;
   workspaceDbPath?: string;
   getWorkspaceDbPath?: () => string;
-  getRiskHalted?: () => unknown;
+  getRiskHalted?: (barIndex?: number) => unknown;
   maxConcurrentRuns?: number;
   runTimeoutMs?: number;
   leaseMs?: number;
   iterationDelayMs?: number;
   rsiDir?: string;
   seedsDir?: string;
+  nodeEnv?: string;
+  projectRoot?: string;
+  leaseOwner?: string;
+  resolveWorkerUrl?: () => URL;
+  onWorkerSpawned?: (info: { runId: string; options: WorkerOptions }) => void;
   eagerInit?: boolean;
 }
 
@@ -212,9 +219,12 @@ function parseOptionalExpectedRevision(body: Record<string, unknown>): number | 
  * 독립 실행 및 테스트 주입이 가능한 연구 서비스 인스턴스를 생성한다.
  */
 export function createResearchService(options: ResearchMountOptions): ResearchServiceInstance {
+  const defaultWsFallback = options.projectRoot
+    ? path.resolve(options.projectRoot, '.local/workspace.sqlite')
+    : path.resolve('.local/workspace.sqlite');
   const getWorkspaceDbPath =
     options.getWorkspaceDbPath ??
-    (() => options.workspaceDbPath ?? path.resolve('.local/workspace.sqlite'));
+    (() => options.workspaceDbPath ?? defaultWsFallback);
   const getRiskHalted = options.getRiskHalted ?? (() => true);
 
   const workspaceDbPath = getWorkspaceDbPath();
@@ -235,14 +245,18 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     seedsDir: options.seedsDir,
     maxConcurrentRuns: options.maxConcurrentRuns,
     allowDistinctInMemory: usingDefaultInMemory,
+    leaseOwner: options.leaseOwner,
   });
 
   const runner = new ResearchRunner({
     store,
     getWorkspaceDbPath,
+    nodeEnv: options.nodeEnv,
     runTimeoutMs: options.runTimeoutMs,
     leaseMs: options.leaseMs,
     iterationDelayMs: options.iterationDelayMs,
+    resolveWorkerUrl: options.resolveWorkerUrl,
+    onWorkerSpawned: options.onWorkerSpawned,
   });
 
   const arena = new ArenaEngine({
@@ -261,6 +275,7 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
       if (!closePromise) {
         closePromise = (async () => {
           await runner.dispose();
+          arena.dispose();
           store.close();
         })();
       }
@@ -270,11 +285,50 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
 }
 
 /**
+ * 비보안 연구 초기화 오류가 발생했을 때 운영 서버 부팅을 막지 않고
+ * `/api/research/*` 요청에만 `503 RESEARCH_SERVICE_UNAVAILABLE`을 응답하는 격하 핸들러를 생성한다.
+ */
+export function createDegradedResearchMount(cause: unknown): ResearchMountHandle {
+  const detailMsg =
+    cause instanceof Error && cause.message.length > 0
+      ? cause.message
+      : '연구 서브시스템을 초기화하지 못했습니다.';
+
+  const unavailableError = () =>
+    new ResearchHttpError(
+      503,
+      'RESEARCH_SERVICE_UNAVAILABLE',
+      `연구 서비스가 일시적으로 비활성화되었습니다: ${detailMsg}`,
+    );
+
+  return {
+    hasActiveService(): boolean {
+      return false;
+    },
+    getService(): ResearchServiceInstance {
+      throw unavailableError();
+    },
+    async close(): Promise<void> {
+      // 비활성 상태 종료 무동작
+    },
+    async handle(_req: IncomingMessage, res: ServerResponse, _pathname: string): Promise<void> {
+      const err = unavailableError();
+      sendJson(res, err.status, {
+        code: err.code,
+        error: err.message,
+      });
+    },
+  };
+}
+
+/**
  * `server/http.ts`에 최소 접촉으로 장착되는 `/api/research/*` 라우트 핸들러를 생성한다.
+ * - `FORBIDDEN_SHARED_WORKSPACE_DB` 등 보안 격리 위반은 부팅 즉시 예외를 throw해 서버 기동을 차단한다.
+ * - 시드 손상 등 비보안 초기화 오류는 운영 서버 부팅을 막지 않고 `/api/research/*`만 503으로 격하한다.
  */
 export function createResearchMount(
   baseCallbacks: {
-    getRiskHalted: () => unknown;
+    getRiskHalted: (barIndex?: number) => unknown;
     getWorkspaceDbPath: () => string;
   },
   customOptions?: ResearchMountOptions,
@@ -288,21 +342,61 @@ export function createResearchMount(
   const getWorkspaceDbPath = mergedOptions.getWorkspaceDbPath!;
   const getRiskHalted = mergedOptions.getRiskHalted!;
 
+  // 부팅 시점 물리 DB 격리 보안 가드 선실행 (위반 시 무조건 부팅 차단)
+  const wsPath = getWorkspaceDbPath();
+  const explicitResearchPath = mergedOptions.researchDbPath;
+  const usingDefaultInMemory =
+    explicitResearchPath === undefined && wsPath.trim() === ':memory:';
+  const resolvedResearchDbPath =
+    explicitResearchPath !== undefined
+      ? explicitResearchPath
+      : usingDefaultInMemory
+        ? ':memory:'
+        : path.join(path.dirname(path.resolve(wsPath)), 'research.sqlite');
+
+  assertIsolatedResearchDbPath(resolvedResearchDbPath, wsPath, {
+    allowDistinctInMemory: usingDefaultInMemory,
+  });
+
   let service: ResearchServiceInstance | null = null;
+  let initFailure: unknown = null;
   let closing = false;
 
   const ensureService = (): ResearchServiceInstance => {
     if (closing) {
       throw new ResearchHttpError(503, 'SERVICE_CLOSING', '서버가 종료 중입니다.');
     }
-    if (!service) {
-      service = createResearchService(mergedOptions);
+    if (service) {
+      return service;
     }
-    return service;
+    if (initFailure !== null) {
+      const msg =
+        initFailure instanceof Error
+          ? initFailure.message
+          : '연구 서비스 초기화에 실패했습니다.';
+      throw new ResearchHttpError(
+        503,
+        'RESEARCH_SERVICE_UNAVAILABLE',
+        `연구 서비스가 비활성화 상태입니다: ${msg}`,
+      );
+    }
+    try {
+      service = createResearchService(mergedOptions);
+      return service;
+    } catch (err) {
+      if (isResearchSecurityError(err)) {
+        throw err;
+      }
+      initFailure = err;
+      const msg = err instanceof Error ? err.message : '연구 서비스 초기화에 실패했습니다.';
+      throw new ResearchHttpError(
+        503,
+        'RESEARCH_SERVICE_UNAVAILABLE',
+        `연구 서비스가 비활성화 상태입니다: ${msg}`,
+      );
+    }
   };
 
-  // 명시적 researchOptions가 주입되었거나 기존 디스크 연구 DB가 존재하면 부팅 즉시 격리 가드·복구 실행
-  const wsPath = getWorkspaceDbPath();
   const defaultDiskResearchPath =
     wsPath.trim() !== ':memory:'
       ? path.join(path.dirname(path.resolve(wsPath)), 'research.sqlite')
@@ -313,7 +407,15 @@ export function createResearchMount(
     mergedOptions.eagerInit === true ||
     (defaultDiskResearchPath !== null && existsSync(defaultDiskResearchPath))
   ) {
-    service = createResearchService(mergedOptions);
+    try {
+      service = createResearchService(mergedOptions);
+    } catch (err) {
+      if (isResearchSecurityError(err)) {
+        throw err;
+      }
+      initFailure = err;
+      service = null;
+    }
   }
 
   return {
@@ -573,7 +675,7 @@ export function createResearchMount(
             const body = await readStrictJsonBody(req);
             assertAllowedObjectKeys(
               body,
-              new Set(['genomeId', 'rawExecutionEvidence', 'evalTrades']),
+              new Set(['genomeId']),
               'POST /runs/:id/candidates',
             );
             const candidate = evaluateAndCreateCandidate({
@@ -582,8 +684,6 @@ export function createResearchMount(
               getWorkspaceDbPath,
               runId,
               genomeId: body.genomeId,
-              rawExecutionEvidence: body.rawExecutionEvidence as RawExecutionEvidence | undefined,
-              evalTrades: body.evalTrades as readonly ExecutionTradeRef[] | undefined,
             });
             sendJson(res, 200, { candidate });
             return;
@@ -749,7 +849,7 @@ export function createResearchMount(
             const body = await readStrictJsonBody(req);
             assertAllowedObjectKeys(
               body,
-              new Set(['genomeIds', 'datasetId', 'speedMode']),
+              new Set(['genomeIds', 'datasetId', 'speedMode', 'haltAtBarIndex']),
               'POST /api/research/arena/start',
             );
             const arena = svc.arena.startArena(body);
@@ -782,7 +882,7 @@ export function createResearchMount(
             const body = await readStrictJsonBody(req);
             assertAllowedObjectKeys(
               body,
-              new Set(['bars', 'expectedRevision']),
+              new Set(['bars', 'expectedRevision', 'haltAtBarIndex']),
               'POST /api/research/arena/:id/step',
             );
             const arena = svc.arena.stepArena(arenaId, body);

@@ -48,12 +48,14 @@ import {
   type ResearchCandidateRecord,
   type ResearchDatasetId,
   type ResearchGenomeRecord,
+  type ResearchRunCheckpoint,
   type ResearchRunEventRecord,
   type ResearchRunMode,
   type ResearchRunProgress,
   type ResearchRunRecord,
   type ResearchRunState,
   type ResearchRunSummary,
+  type ResearchTrialEvidenceSnapshot,
   type ResearchTrialRecord,
   type ResearchTrialStatus,
   type StressMatrixSummary,
@@ -140,21 +142,80 @@ function resolveViaExistingAncestorRealpath(absPath: string): string {
   }
 }
 
-function collidesWithSqliteSidecars(pathA: string, pathB: string): boolean {
-  for (const sA of SQLITE_SIDECAR_SUFFIXES) {
-    for (const sB of SQLITE_SIDECAR_SUFFIXES) {
-      if (`${pathA}${sA}` === `${pathB}${sB}`) {
-        return true;
-      }
+interface ConstituentFileIdentity {
+  rawPath: string;
+  canonicalPaths: Set<string>;
+  inodes: Array<{ dev: number | bigint; ino: number | bigint }>;
+}
+
+function inspectConstituentFileIdentity(filePath: string): ConstituentFileIdentity {
+  const absPath = path.resolve(filePath);
+  const canonicalPaths = new Set<string>([absPath]);
+  const inodes: Array<{ dev: number | bigint; ino: number | bigint }> = [];
+
+  const lst = lstatSync(absPath, { throwIfNoEntry: false });
+  if (lst?.isSymbolicLink()) {
+    const rawTarget = readlinkSync(absPath);
+    const directTarget = path.resolve(path.dirname(absPath), rawTarget);
+    canonicalPaths.add(directTarget);
+    canonicalPaths.add(resolveViaExistingAncestorRealpath(directTarget));
+  } else if (lst) {
+    inodes.push({ dev: lst.dev, ino: lst.ino });
+  }
+
+  const physPath = resolvePhysicalPathWithSymlinks(absPath);
+  canonicalPaths.add(physPath);
+  canonicalPaths.add(resolveViaExistingAncestorRealpath(physPath));
+  canonicalPaths.add(resolveViaExistingAncestorRealpath(absPath));
+
+  try {
+    if (existsSync(absPath)) {
+      const real = realpathSync(absPath);
+      canonicalPaths.add(real);
+      const st = statSync(absPath);
+      inodes.push({ dev: st.dev, ino: st.ino });
+    }
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'ELOOP') {
+      throw new ResearchHttpError(
+        500,
+        'FORBIDDEN_SHARED_WORKSPACE_DB',
+        `FORBIDDEN_SHARED_WORKSPACE_DB: 심볼릭 링크 루프가 감지되었습니다(${absPath}).`,
+      );
     }
   }
-  return false;
+
+  return { rawPath: absPath, canonicalPaths, inodes };
+}
+
+function collectBaseAndSidecarPaths(baseAbsPath: string): string[] {
+  const bases = new Set<string>([
+    baseAbsPath,
+    resolvePhysicalPathWithSymlinks(baseAbsPath),
+    resolveViaExistingAncestorRealpath(baseAbsPath),
+  ]);
+  if (existsSync(baseAbsPath)) {
+    try {
+      bases.add(realpathSync(baseAbsPath));
+    } catch {
+      // 깨진 링크는 물리 해석 경로로 이미 포함됨
+    }
+  }
+  const expanded = new Set<string>();
+  for (const b of bases) {
+    for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+      expanded.add(`${b}${suffix}`);
+    }
+  }
+  return [...expanded];
 }
 
 /**
- * `researchDbPath`와 운영 `workspaceDbPath`의 물리 격리를 강제 검증한다.
- * 동일 경로, 파일 심볼릭 링크, 부모 디렉터리 심볼릭 링크, 하드링크(`dev`/`ino`), SQLite 사이드카 충돌 시
- * 즉시 `FORBIDDEN_SHARED_WORKSPACE_DB` 예외를 던진다.
+ * `researchDbPath`와 운영 `workspaceDbPath`의 본체 및 모든 SQLite 사이드카(`-wal`, `-shm`, `-journal`)
+ * 전체 쌍에 대해 경로 정규화(`lstatSync`/`readlinkSync`/`realpathSync`/조상 `realpathSync`) 및
+ * 실존 파일 물리 식별자(`dev`, `ino`) 교차 대조를 수행한다.
+ * 어느 한 쌍이라도 충돌하거나 별칭(하드링크·심링크)이면 DB 오픈 전 즉시 `FORBIDDEN_SHARED_WORKSPACE_DB`를 던진다.
  */
 export function assertIsolatedResearchDbPath(
   researchDbPath: string,
@@ -193,70 +254,36 @@ export function assertIsolatedResearchDbPath(
   const absR = path.resolve(trimR);
   const absW = path.resolve(trimW);
 
-  if (collidesWithSqliteSidecars(absR, absW)) {
-    throw new ResearchHttpError(
-      500,
-      'FORBIDDEN_SHARED_WORKSPACE_DB',
-      'FORBIDDEN_SHARED_WORKSPACE_DB: 연구 DB 경로가 운영 workspace DB와 충돌합니다.',
-    );
-  }
+  const rDescriptors = collectBaseAndSidecarPaths(absR).map((p) =>
+    inspectConstituentFileIdentity(p),
+  );
+  const wDescriptors = collectBaseAndSidecarPaths(absW).map((p) =>
+    inspectConstituentFileIdentity(p),
+  );
 
-  // 파일 자체가 심볼릭 링크인 경우 타깃 직접 검사
-  const lstR = lstatSync(absR, { throwIfNoEntry: false });
-  const lstW = lstatSync(absW, { throwIfNoEntry: false });
-  if (lstR?.isSymbolicLink()) {
-    const rawTarget = readlinkSync(absR);
-    const resolvedLinkTarget = path.resolve(path.dirname(absR), rawTarget);
-    if (collidesWithSqliteSidecars(resolvedLinkTarget, absW)) {
-      throw new ResearchHttpError(
-        500,
-        'FORBIDDEN_SHARED_WORKSPACE_DB',
-        'FORBIDDEN_SHARED_WORKSPACE_DB: 연구 DB 심볼릭 링크가 운영 workspace DB를 가리킵니다.',
-      );
-    }
-  }
+  for (const dR of rDescriptors) {
+    for (const dW of wDescriptors) {
+      for (const pR of dR.canonicalPaths) {
+        if (dW.canonicalPaths.has(pR)) {
+          throw new ResearchHttpError(
+            500,
+            'FORBIDDEN_SHARED_WORKSPACE_DB',
+            `FORBIDDEN_SHARED_WORKSPACE_DB: 연구 DB 또는 사이드카(${dR.rawPath})가 운영 workspace DB 또는 사이드카(${dW.rawPath})와 충돌합니다.`,
+          );
+        }
+      }
 
-  // 부모·중간·파일 심볼릭 링크 전체 재귀 해석 비교 (미생성 파일 및 깨진 링크 포함)
-  const physR = resolvePhysicalPathWithSymlinks(absR);
-  const physW = resolvePhysicalPathWithSymlinks(absW);
-  if (collidesWithSqliteSidecars(physR, physW)) {
-    throw new ResearchHttpError(
-      500,
-      'FORBIDDEN_SHARED_WORKSPACE_DB',
-      'FORBIDDEN_SHARED_WORKSPACE_DB: 물리 경로 해석 결과 연구 DB와 운영 workspace DB가 동일합니다.',
-    );
-  }
-
-  // 실존 부모 디렉터리 realpathSync + 정규화 파일명 비교
-  const ancR = resolveViaExistingAncestorRealpath(absR);
-  const ancW = resolveViaExistingAncestorRealpath(absW);
-  if (collidesWithSqliteSidecars(ancR, ancW)) {
-    throw new ResearchHttpError(
-      500,
-      'FORBIDDEN_SHARED_WORKSPACE_DB',
-      'FORBIDDEN_SHARED_WORKSPACE_DB: 부모 디렉터리 realpath 기준 연구 DB와 운영 workspace DB가 충돌합니다.',
-    );
-  }
-
-  // 양쪽 파일이 모두 실존하면 realpathSync 및 statSync(dev, ino) 비교 (하드링크 차단 포함)
-  if (existsSync(absR) && existsSync(absW)) {
-    const realR = realpathSync(absR);
-    const realW = realpathSync(absW);
-    if (collidesWithSqliteSidecars(realR, realW)) {
-      throw new ResearchHttpError(
-        500,
-        'FORBIDDEN_SHARED_WORKSPACE_DB',
-        'FORBIDDEN_SHARED_WORKSPACE_DB: realpathSync 기준 동일한 DB 파일입니다.',
-      );
-    }
-    const stR = statSync(absR);
-    const stW = statSync(absW);
-    if (stR.dev === stW.dev && stR.ino === stW.ino) {
-      throw new ResearchHttpError(
-        500,
-        'FORBIDDEN_SHARED_WORKSPACE_DB',
-        'FORBIDDEN_SHARED_WORKSPACE_DB: 동일한 파일시스템 inode(dev/ino)를 공유합니다.',
-      );
+      for (const idR of dR.inodes) {
+        for (const idW of dW.inodes) {
+          if (idR.dev === idW.dev && idR.ino === idW.ino) {
+            throw new ResearchHttpError(
+              500,
+              'FORBIDDEN_SHARED_WORKSPACE_DB',
+              `FORBIDDEN_SHARED_WORKSPACE_DB: 연구 DB 구성 파일(${dR.rawPath})과 운영 workspace DB 구성 파일(${dW.rawPath})이 동일한 물리 inode(dev/ino)를 공유합니다.`,
+            );
+          }
+        }
+      }
     }
   }
 }
@@ -267,6 +294,7 @@ export interface ResearchStoreOptions {
   seedsDir?: string;
   maxConcurrentRuns?: number;
   allowDistinctInMemory?: boolean;
+  leaseOwner?: string;
 }
 
 export interface CreateRunRequest {
@@ -312,7 +340,10 @@ export class ResearchStore {
       options.workspaceDbPath.trim() === ':memory:'
         ? ':memory:'
         : path.resolve(options.workspaceDbPath.trim());
-    this.instanceId = `research-store-${randomUUID()}`;
+    this.instanceId =
+      options.leaseOwner && options.leaseOwner.trim().length > 0
+        ? options.leaseOwner.trim()
+        : `research-store-${randomUUID()}`;
     this.maxConcurrentRuns = Math.max(1, Math.floor(options.maxConcurrentRuns ?? 2));
 
     if (this.researchDbPath !== ':memory:') {
@@ -357,6 +388,7 @@ export class ResearchStore {
         parent_genome_id TEXT,
         config_json TEXT NOT NULL,
         progress_json TEXT NOT NULL,
+        checkpoint_json TEXT,
         summary_json TEXT,
         error_code TEXT,
         created_at TEXT NOT NULL,
@@ -390,6 +422,8 @@ export class ResearchStore {
         metric_vector_json TEXT,
         hard_gates_passed INTEGER,
         gate_failures_json TEXT,
+        genome_json TEXT,
+        trial_evidence_json TEXT,
         created_at TEXT NOT NULL
       );
 
@@ -451,16 +485,37 @@ export class ResearchStore {
 
       CREATE INDEX IF NOT EXISTS idx_research_candidates_run ON research_candidates(run_id, created_at DESC);
     `);
+
+    const ensureColumn = (table: string, column: string, definition: string) => {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: unknown }>;
+      if (!cols.some((c) => String(c.name) === column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+    ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
+    ensureColumn('research_trials', 'genome_json', 'TEXT');
+    ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
   }
 
   /**
    * `rsi/seeds/*.json` 공개 합성 시드 7종을 `research_genomes`에 `INSERT OR IGNORE`로 멱등 등록한다.
+   * 시드 파일 읽기 또는 `JSON.parse`/스키마 검증 실패 시 비보안 `RESEARCH_SERVICE_UNAVAILABLE`(503) 예외를 던진다.
    */
   private loadFrozenSeedsIdempotent(seedsDir: string): void {
     if (!existsSync(seedsDir)) return;
-    const files = readdirSync(seedsDir)
-      .filter((f) => f.endsWith('.json'))
-      .sort();
+    let files: string[];
+    try {
+      files = readdirSync(seedsDir)
+        .filter((f) => f.endsWith('.json'))
+        .sort();
+    } catch (err) {
+      throw new ResearchHttpError(
+        503,
+        'RESEARCH_SERVICE_UNAVAILABLE',
+        `연구 시드 디렉터리를 읽지 못했습니다: ${err instanceof Error ? err.message : String(err)}`,
+        { causeCode: 'SEED_DIR_READ_ERROR' },
+      );
+    }
 
     const now = new Date().toISOString();
     const stmt = this.db.prepare(`
@@ -477,9 +532,27 @@ export class ResearchStore {
         const lst = lstatSync(fullPath, { throwIfNoEntry: false });
         if (!lst || lst.isSymbolicLink() || !lst.isFile()) continue;
 
-        const raw = JSON.parse(readFileSync(fullPath, 'utf8')) as unknown;
+        let raw: unknown;
+        try {
+          raw = JSON.parse(readFileSync(fullPath, 'utf8')) as unknown;
+        } catch (err) {
+          throw new ResearchHttpError(
+            503,
+            'RESEARCH_SERVICE_UNAVAILABLE',
+            `연구 시드 JSON 파싱에 실패했습니다(${fileName}): ${err instanceof Error ? err.message : String(err)}`,
+            { causeCode: 'SEED_JSON_PARSE_ERROR', fileName },
+          );
+        }
+
         const validated = validateStrategyGenome(raw);
-        if (!validated.ok) continue;
+        if (!validated.ok) {
+          throw new ResearchHttpError(
+            503,
+            'RESEARCH_SERVICE_UNAVAILABLE',
+            `연구 시드 게놈 검증에 실패했습니다(${fileName}): ${validated.errors.join('; ')}`,
+            { causeCode: 'SEED_VALIDATION_ERROR', fileName },
+          );
+        }
 
         const genome = validated.genome;
         const lineageId = `lin-seed-${genome.id.slice(0, 12)}`;
@@ -498,8 +571,9 @@ export class ResearchStore {
   }
 
   /**
-   * 부팅 시 이전 프로세스 잔존 또는 만료된 lease를 가진 `running` 상태 run을
-   * 자동 재개 없이 `failed` + `INTERRUPTED_REQUIRES_VERIFY`로 안전 전환한다.
+   * 부팅 시 타 활성 인스턴스의 미만료(`lease_expires_at > now`) lease는 보존하고,
+   * 만료된 `running` run(`lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= now`)과
+   * lease 미할당/만료 고아 `queued` run만 자동 재개 없이 `failed`(`INTERRUPTED_REQUIRES_VERIFY`)로 회수한다.
    */
   recoverInterruptedRunsOnBoot(): number {
     const now = new Date().toISOString();
@@ -507,14 +581,34 @@ export class ResearchStore {
       const staleRuns = this.db
         .prepare(
           `SELECT id FROM research_runs
-           WHERE state = 'running'
-             AND (lease_owner IS NULL OR lease_owner != ? OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+           WHERE state IN ('running', 'queued')
+             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
         )
-        .all(this.instanceId, now) as Array<{ id: unknown }>;
+        .all(now) as Array<{ id: unknown }>;
 
       let recovered = 0;
       for (const row of staleRuns) {
         const runId = String(row.id);
+        const updateRes = this.db
+          .prepare(
+            `UPDATE research_runs
+             SET state = 'failed',
+                 error_code = 'INTERRUPTED_REQUIRES_VERIFY',
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 fencing_token = fencing_token + 1,
+                 revision = revision + 1,
+                 updated_at = ?
+             WHERE id = ?
+               AND state IN ('running', 'queued')
+               AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+          )
+          .run(now, runId, now);
+
+        if (Number(updateRes.changes ?? 0) === 0) {
+          continue;
+        }
+
         this.db
           .prepare(
             `UPDATE research_trials
@@ -523,26 +617,13 @@ export class ResearchStore {
           )
           .run(JSON.stringify(['INTERRUPTED_REQUIRES_VERIFY']), runId);
 
-        this.db
-          .prepare(
-            `UPDATE research_runs
-             SET state = 'failed',
-                 error_code = 'INTERRUPTED_REQUIRES_VERIFY',
-                 lease_owner = NULL,
-                 lease_expires_at = NULL,
-                 revision = revision + 1,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(now, runId);
-
         this.appendEventInternal(
           runId,
           'RUN_INTERRUPTED_RECOVERY',
           {
             errorCode: 'INTERRUPTED_REQUIRES_VERIFY',
             message:
-              '이전 실행 프로세스 중단 또는 lease 만료가 감지되어 자동 재개 없이 검증 필요 상태로 전환했습니다.',
+              '이전 실행 프로세스 중단, 고아 대기열 또는 lease 만료가 감지되어 자동 재개 없이 검증 필요 상태로 전환했습니다.',
           },
           now,
         );
@@ -616,6 +697,7 @@ export class ResearchStore {
       parentGenomeId: row.parent_genome_id === null ? null : String(row.parent_genome_id),
       config: JSON.parse(String(row.config_json)) as Record<string, unknown>,
       progress: JSON.parse(String(row.progress_json)) as ResearchRunProgress,
+      checkpoint: parseJsonOrNull<ResearchRunCheckpoint>(row.checkpoint_json),
       summary: parseJsonOrNull<ResearchRunSummary>(row.summary_json),
       errorCode: row.error_code === null ? null : String(row.error_code),
       createdAt: String(row.created_at),
@@ -659,6 +741,8 @@ export class ResearchStore {
       hardGatesPassed:
         row.hard_gates_passed === null ? null : Number(row.hard_gates_passed) === 1,
       gateFailures: parseJsonOrNull<string[]>(row.gate_failures_json) ?? [],
+      genome: parseJsonOrNull<StrategyGenomeV1>(row.genome_json),
+      trialEvidence: parseJsonOrNull<ResearchTrialEvidenceSnapshot>(row.trial_evidence_json),
       createdAt: String(row.created_at),
     };
   }
@@ -860,6 +944,36 @@ export class ResearchStore {
   }
 
   /**
+   * 활성 실행 중인 run의 `lease_owner`와 `fencing_token` 소유권을 검증한 뒤 `lease_expires_at`을 연장한다.
+   */
+  renewRunLease(params: {
+    runId: string;
+    fencingToken: number;
+    leaseOwner?: string;
+    leaseMs?: number;
+  }): boolean {
+    if (this.closed) return false;
+    return this.inTransaction(() => {
+      const owner = params.leaseOwner ?? this.instanceId;
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const expiresIso = new Date(now.getTime() + (params.leaseMs ?? 60_000)).toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE research_runs
+           SET lease_expires_at = ?,
+               updated_at = ?
+           WHERE id = ?
+             AND state = 'running'
+             AND lease_owner = ?
+             AND fencing_token = ?`,
+        )
+        .run(expiresIso, nowIso, params.runId, owner, params.fencingToken);
+      return Number(res.changes ?? 0) > 0;
+    });
+  }
+
+  /**
    * 평가/결과 열람 전 시행(trial)을 `status='registered'`로 사전 등록하고 누적 시행 수를 반환한다.
    */
   registerTrialBeforeEval(params: {
@@ -867,6 +981,7 @@ export class ResearchStore {
     fencingToken: number;
     iteration: number;
     lineageId: string;
+    genome: StrategyGenomeV1;
     genomeId: string;
     parentGenomeId: string | null;
     family: StrategyFamily;
@@ -879,6 +994,15 @@ export class ResearchStore {
     runState: ResearchRunState;
   } {
     return this.inTransaction(() => {
+      const check = validateStrategyGenome(params.genome);
+      if (!check.ok || check.genome.id !== params.genomeId) {
+        throw new ResearchHttpError(
+          400,
+          'INVALID_TRIAL_GENOME',
+          `사전 등록 게놈 검증 실패(genomeId=${params.genomeId}).`,
+        );
+      }
+
       const row = this.db
         .prepare('SELECT * FROM research_runs WHERE id = ?')
         .get(params.runId) as Record<string, unknown> | undefined;
@@ -891,7 +1015,11 @@ export class ResearchStore {
         };
       }
       const run = this.mapRunRow(row);
-      if (run.state !== 'running' || run.fencingToken !== params.fencingToken) {
+      if (
+        run.state !== 'running' ||
+        run.leaseOwner !== this.instanceId ||
+        run.fencingToken !== params.fencingToken
+      ) {
         return {
           allowed: false,
           trialId: null,
@@ -911,23 +1039,29 @@ export class ResearchStore {
             trial_id, run_id, lineage_id, genome_id, parent_genome_id,
             family, unconstrained, status,
             train_score, holdout_score, metric_vector_json, hard_gates_passed, gate_failures_json,
+            genome_json, trial_evidence_json,
             created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'registered', NULL, NULL, NULL, NULL, NULL, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'registered', NULL, NULL, NULL, NULL, NULL, ?, NULL, ?)`,
         )
         .run(
           trialId,
           params.runId,
           params.lineageId,
-          params.genomeId,
+          check.genome.id,
           params.parentGenomeId,
           params.family,
           params.unconstrained ? 1 : 0,
+          JSON.stringify(check.genome),
           nowIso,
         );
 
       this.db
-        .prepare('UPDATE research_runs SET lease_expires_at = ?, updated_at = ? WHERE id = ?')
-        .run(expiresIso, nowIso, params.runId);
+        .prepare(
+          `UPDATE research_runs
+           SET lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND state = 'running' AND lease_owner = ? AND fencing_token = ?`,
+        )
+        .run(expiresIso, nowIso, params.runId, this.instanceId, params.fencingToken);
 
       const cumulativeTrials = this.countCumulativeTrials();
       this.appendEventInternal(
@@ -936,7 +1070,7 @@ export class ResearchStore {
         {
           trialId,
           iteration: params.iteration,
-          genomeId: params.genomeId,
+          genomeId: check.genome.id,
           parentGenomeId: params.parentGenomeId,
           nCumulative: cumulativeTrials,
         },
@@ -953,14 +1087,13 @@ export class ResearchStore {
   }
 
   /**
-   * 단일 iteration 채점 완료 시 게놈·계통수 노드·trial 점수·진행률·이벤트를 원자적으로 영속 기록한다.
+   * 사전 등록된 개별 시행(기준선 `iteration=0` 또는 가드레일 유도 내부 시행 포함)을 채점 완료(`status='scored'`)로 기록한다.
+   * 등록 당시 `genome_id`와 채점 대상 `genome.id`가 100% 일치하지 않으면 즉시 예외를 던진다.
    */
-  recordScoredIteration(params: {
+  scoreRegisteredTrial(params: {
     runId: string;
     fencingToken: number;
     trialId: string;
-    iteration: number;
-    hypothesis: string;
     lineageId: string;
     genome: StrategyGenomeV1;
     parentGenomeId: string | null;
@@ -970,30 +1103,66 @@ export class ResearchStore {
     ablation: AblationReport | null;
     guardrailEvidence: GuardrailEvidence[];
     wfo: WalkForwardReport;
-    cpcv: CpcvDiagnosticReport;
+    cpcv: CpcvDiagnosticReport | null;
     stress: StressMatrixSummary;
-    acceptedAsChampion: boolean;
-    championGenomeId: string;
-    championScore: number;
-    championDeterministicHash: string;
+    trialEvidence: ResearchTrialEvidenceSnapshot;
+    checkpoint?: ResearchRunCheckpoint;
   }): boolean {
     return this.inTransaction(() => {
+      const check = validateStrategyGenome(params.genome);
+      if (!check.ok) {
+        throw new ResearchHttpError(
+          500,
+          'INVALID_SCORED_GENOME',
+          `채점 게놈 검증 실패: ${check.errors.join('; ')}`,
+        );
+      }
+
       const row = this.db
         .prepare('SELECT * FROM research_runs WHERE id = ?')
         .get(params.runId) as Record<string, unknown> | undefined;
       if (!row) return false;
       const run = this.mapRunRow(row);
-      if (run.state !== 'running' || run.fencingToken !== params.fencingToken) {
+      if (
+        run.state !== 'running' ||
+        run.leaseOwner !== this.instanceId ||
+        run.fencingToken !== params.fencingToken
+      ) {
         this.db
           .prepare("UPDATE research_trials SET status = 'cancelled' WHERE trial_id = ? AND status = 'registered'")
           .run(params.trialId);
         return false;
       }
 
+      const trialRow = this.db
+        .prepare('SELECT genome_id, status FROM research_trials WHERE trial_id = ? AND run_id = ?')
+        .get(params.trialId, params.runId) as { genome_id: unknown; status: unknown } | undefined;
+      if (!trialRow) {
+        throw new ResearchHttpError(
+          500,
+          'UNREGISTERED_TRIAL_SCORING_FORBIDDEN',
+          `사전 등록되지 않은 trial(${params.trialId})은 채점할 수 없습니다.`,
+        );
+      }
+      if (String(trialRow.genome_id) !== check.genome.id) {
+        throw new ResearchHttpError(
+          500,
+          'TRIAL_GENOME_ID_MISMATCH',
+          `사전 등록된 genome_id(${String(trialRow.genome_id)})와 채점된 genome.id(${check.genome.id})가 일치하지 않습니다.`,
+        );
+      }
+      if (String(trialRow.status) !== 'registered') {
+        throw new ResearchHttpError(
+          500,
+          'INVALID_TRIAL_STATE_FOR_SCORING',
+          `trial(${params.trialId}) 상태('${String(trialRow.status)}')에서는 채점할 수 없습니다.`,
+        );
+      }
+
       const now = new Date().toISOString();
 
       this.upsertGenomeInternal({
-        genome: params.genome,
+        genome: check.genome,
         parentGenomeId: params.parentGenomeId,
         lineageId: params.lineageId,
         stage: 'research',
@@ -1014,8 +1183,10 @@ export class ResearchStore {
                holdout_score = ?,
                metric_vector_json = ?,
                hard_gates_passed = ?,
-               gate_failures_json = ?
-           WHERE trial_id = ?`,
+               gate_failures_json = ?,
+               genome_json = ?,
+               trial_evidence_json = ?
+           WHERE trial_id = ? AND run_id = ? AND genome_id = ? AND status = 'registered'`,
         )
         .run(
           params.trainScore,
@@ -1023,13 +1194,159 @@ export class ResearchStore {
           JSON.stringify(params.evaluation.metricVector),
           params.evaluation.hardGatesPassed ? 1 : 0,
           JSON.stringify(params.evaluation.gateFailures),
+          JSON.stringify(check.genome),
+          JSON.stringify(params.trialEvidence),
           params.trialId,
+          params.runId,
+          check.genome.id,
+        );
+
+      if (params.checkpoint) {
+        this.db
+          .prepare(
+            `UPDATE research_runs
+             SET checkpoint_json = ?, updated_at = ?
+             WHERE id = ? AND state = 'running' AND lease_owner = ? AND fencing_token = ?`,
+          )
+          .run(
+            JSON.stringify(params.checkpoint),
+            now,
+            params.runId,
+            this.instanceId,
+            params.fencingToken,
+          );
+      }
+
+      return true;
+    });
+  }
+
+  /**
+   * 단일 iteration 채점 완료 시 게놈·계통수 노드·trial 점수·진행률·체크포인트·이벤트를 원자적으로 영속 기록한다.
+   * 등록된 `genome_id`와 채점된 `genome.id`의 100% 일치를 강제 검증한다.
+   */
+  recordScoredIteration(params: {
+    runId: string;
+    fencingToken: number;
+    trialId: string;
+    iteration: number;
+    hypothesis: string;
+    lineageId: string;
+    genome: StrategyGenomeV1;
+    parentGenomeId: string | null;
+    trainScore: number;
+    holdoutScore: number | null;
+    evaluation: EvaluationResult;
+    ablation: AblationReport | null;
+    guardrailEvidence: GuardrailEvidence[];
+    wfo: WalkForwardReport;
+    cpcv: CpcvDiagnosticReport;
+    stress: StressMatrixSummary;
+    trialEvidence: ResearchTrialEvidenceSnapshot;
+    checkpoint: ResearchRunCheckpoint;
+    acceptedAsChampion: boolean;
+    championGenomeId: string;
+    championScore: number;
+    championDeterministicHash: string;
+  }): boolean {
+    return this.inTransaction(() => {
+      const check = validateStrategyGenome(params.genome);
+      if (!check.ok) {
+        throw new ResearchHttpError(
+          500,
+          'INVALID_SCORED_GENOME',
+          `채점 게놈 검증 실패: ${check.errors.join('; ')}`,
+        );
+      }
+
+      const row = this.db
+        .prepare('SELECT * FROM research_runs WHERE id = ?')
+        .get(params.runId) as Record<string, unknown> | undefined;
+      if (!row) return false;
+      const run = this.mapRunRow(row);
+      if (
+        run.state !== 'running' ||
+        run.leaseOwner !== this.instanceId ||
+        run.fencingToken !== params.fencingToken
+      ) {
+        this.db
+          .prepare("UPDATE research_trials SET status = 'cancelled' WHERE trial_id = ? AND status = 'registered'")
+          .run(params.trialId);
+        return false;
+      }
+
+      const trialRow = this.db
+        .prepare('SELECT genome_id, status FROM research_trials WHERE trial_id = ? AND run_id = ?')
+        .get(params.trialId, params.runId) as { genome_id: unknown; status: unknown } | undefined;
+      if (!trialRow) {
+        throw new ResearchHttpError(
+          500,
+          'UNREGISTERED_TRIAL_SCORING_FORBIDDEN',
+          `사전 등록되지 않은 trial(${params.trialId})은 채점할 수 없습니다.`,
+        );
+      }
+      if (String(trialRow.genome_id) !== check.genome.id) {
+        throw new ResearchHttpError(
+          500,
+          'TRIAL_GENOME_ID_MISMATCH',
+          `사전 등록된 genome_id(${String(trialRow.genome_id)})와 채점된 genome.id(${check.genome.id})가 일치하지 않습니다.`,
+        );
+      }
+      const prevStatus = String(trialRow.status);
+      if (prevStatus !== 'registered' && prevStatus !== 'scored') {
+        throw new ResearchHttpError(
+          500,
+          'INVALID_TRIAL_STATE_FOR_SCORING',
+          `trial(${params.trialId}) 상태('${prevStatus}')에서는 채점할 수 없습니다.`,
+        );
+      }
+
+      const now = new Date().toISOString();
+
+      this.upsertGenomeInternal({
+        genome: check.genome,
+        parentGenomeId: params.parentGenomeId,
+        lineageId: params.lineageId,
+        stage: 'research',
+        latestMetrics: params.evaluation,
+        ablation: params.ablation,
+        guardrailEvidence: params.guardrailEvidence,
+        wfo: params.wfo,
+        cpcv: params.cpcv,
+        stress: params.stress,
+        now,
+      });
+
+      this.db
+        .prepare(
+          `UPDATE research_trials
+           SET status = 'scored',
+               train_score = ?,
+               holdout_score = ?,
+               metric_vector_json = ?,
+               hard_gates_passed = ?,
+               gate_failures_json = ?,
+               genome_json = ?,
+               trial_evidence_json = ?
+           WHERE trial_id = ? AND run_id = ? AND genome_id = ?`,
+        )
+        .run(
+          params.trainScore,
+          params.holdoutScore,
+          JSON.stringify(params.evaluation.metricVector),
+          params.evaluation.hardGatesPassed ? 1 : 0,
+          JSON.stringify(params.evaluation.gateFailures),
+          JSON.stringify(check.genome),
+          JSON.stringify(params.trialEvidence),
+          params.trialId,
+          params.runId,
+          check.genome.id,
         );
 
       const nextProgress: ResearchRunProgress = {
         completedIterations: params.iteration,
         totalIterations: run.progress.totalIterations,
-        currentGenomeId: params.genome.id,
+        currentGenomeId: check.genome.id,
         championGenomeId: params.championGenomeId,
         championScore: params.championScore,
         championDeterministicHash: params.championDeterministicHash,
@@ -1040,10 +1357,18 @@ export class ResearchStore {
         .prepare(
           `UPDATE research_runs
            SET progress_json = ?,
+               checkpoint_json = ?,
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND state = 'running' AND lease_owner = ? AND fencing_token = ?`,
         )
-        .run(JSON.stringify(nextProgress), now, params.runId);
+        .run(
+          JSON.stringify(nextProgress),
+          JSON.stringify(params.checkpoint),
+          now,
+          params.runId,
+          this.instanceId,
+          params.fencingToken,
+        );
 
       this.appendEventInternal(
         params.runId,
@@ -1051,7 +1376,7 @@ export class ResearchStore {
         {
           iteration: params.iteration,
           trialId: params.trialId,
-          genomeId: params.genome.id,
+          genomeId: check.genome.id,
           parentGenomeId: params.parentGenomeId,
           hypothesis: params.hypothesis,
           trainScore: params.trainScore,
@@ -1085,7 +1410,11 @@ export class ResearchStore {
         .get(params.runId) as Record<string, unknown> | undefined;
       if (!row) return null;
       const run = this.mapRunRow(row);
-      if (run.state !== 'running' || run.fencingToken !== params.fencingToken) {
+      if (
+        run.state !== 'running' ||
+        run.leaseOwner !== this.instanceId ||
+        run.fencingToken !== params.fencingToken
+      ) {
         return run;
       }
 
@@ -1232,7 +1561,7 @@ export class ResearchStore {
         .prepare("UPDATE research_trials SET status = 'cancelled' WHERE run_id = ? AND status = 'registered'")
         .run(runId);
 
-      this.db
+      const pauseRes = this.db
         .prepare(
           `UPDATE research_runs
            SET state = 'paused',
@@ -1241,9 +1570,17 @@ export class ResearchStore {
                fencing_token = fencing_token + 1,
                revision = revision + 1,
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND revision = ?`,
         )
-        .run(now, runId);
+        .run(now, runId, run.revision);
+
+      if (Number(pauseRes.changes ?? 0) === 0) {
+        throw new ResearchHttpError(
+          409,
+          'REVISION_CONFLICT',
+          `일시정지 중 동시 revision 충돌이 발생했습니다(${runId}).`,
+        );
+      }
 
       this.appendEventInternal(
         runId,
@@ -1285,16 +1622,24 @@ export class ResearchStore {
       }
 
       const now = new Date().toISOString();
-      this.db
+      const resumeRes = this.db
         .prepare(
           `UPDATE research_runs
            SET state = 'queued',
                fencing_token = fencing_token + 1,
                revision = revision + 1,
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND revision = ? AND state = 'paused'`,
         )
-        .run(now, runId);
+        .run(now, runId, run.revision);
+
+      if (Number(resumeRes.changes ?? 0) === 0) {
+        throw new ResearchHttpError(
+          409,
+          'REVISION_CONFLICT',
+          `재개 중 동시 revision 충돌이 발생했습니다(${runId}).`,
+        );
+      }
 
       this.appendEventInternal(
         runId,
@@ -1374,7 +1719,7 @@ export class ResearchStore {
         nCumulative: Math.max(1, this.countCumulativeTrials()),
       };
 
-      this.db
+      const cancelRes = this.db
         .prepare(
           `UPDATE research_runs
            SET state = 'cancelled',
@@ -1384,9 +1729,17 @@ export class ResearchStore {
                fencing_token = fencing_token + 1,
                revision = revision + 1,
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND revision = ?`,
         )
-        .run(JSON.stringify(partialSummary), now, runId);
+        .run(JSON.stringify(partialSummary), now, runId, run.revision);
+
+      if (Number(cancelRes.changes ?? 0) === 0) {
+        throw new ResearchHttpError(
+          409,
+          'REVISION_CONFLICT',
+          `취소 중 동시 revision 충돌이 발생했습니다(${runId}).`,
+        );
+      }
 
       this.appendEventInternal(
         runId,
@@ -1468,6 +1821,20 @@ export class ResearchStore {
       .prepare('SELECT * FROM research_trials WHERE run_id = ? ORDER BY rowid ASC')
       .all(runId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapTrialRow(r));
+  }
+
+  /**
+   * 특정 `run_id` 내에서 `status = 'scored'`로 채점 완료된 해당 `genome_id`의 시행 레코드를 조회한다.
+   */
+  getScoredTrialForRunAndGenome(runId: string, genomeId: string): ResearchTrialRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM research_trials
+         WHERE run_id = ? AND genome_id = ? AND status = 'scored'
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(runId, genomeId) as Record<string, unknown> | undefined;
+    return row ? this.mapTrialRow(row) : null;
   }
 
   private upsertGenomeInternal(params: {
@@ -1674,36 +2041,60 @@ export class ResearchStore {
   }
 
   /**
-   * Arena 세션 상태를 원자적으로 갱신한다.
+   * Arena 세션 상태·커서를 SQL CAS(`WHERE id = ? AND revision = ?`, `revision = revision + 1`)로 원자 갱신한다.
+   * `changes === 0`이면 즉시 `409 Conflict` (`REVISION_CONFLICT`) 예외를 던진다.
    */
-  updateArenaSession(session: ResearchArenaSessionRecord): ResearchArenaSessionRecord {
-    this.db
-      .prepare(
-        `UPDATE research_arena_sessions
-         SET state = ?,
-             revision = ?,
-             tape_cursor = ?,
-             halted_at_seq = ?,
-             final_ledger_hash = ?,
-             standings_json = ?,
-             telemetry_json = ?,
-             events_json = ?,
-             updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        session.state,
-        session.revision,
-        session.tapeCursor,
-        session.haltedAtSeq,
-        session.finalLedgerHash,
-        JSON.stringify(session.standings),
-        JSON.stringify(session.telemetry),
-        JSON.stringify(session.events),
-        session.updatedAt,
-        session.id,
-      );
-    return this.getArenaSession(session.id)!;
+  updateArenaSession(
+    session: Omit<ResearchArenaSessionRecord, 'revision'>,
+    expectedRevision: number,
+  ): ResearchArenaSessionRecord {
+    return this.inTransaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE research_arena_sessions
+           SET state = ?,
+               revision = revision + 1,
+               tape_cursor = ?,
+               halted_at_seq = ?,
+               final_ledger_hash = ?,
+               standings_json = ?,
+               telemetry_json = ?,
+               events_json = ?,
+               updated_at = ?
+           WHERE id = ? AND revision = ?`,
+        )
+        .run(
+          session.state,
+          session.tapeCursor,
+          session.haltedAtSeq,
+          session.finalLedgerHash,
+          JSON.stringify(session.standings),
+          JSON.stringify(session.telemetry),
+          JSON.stringify(session.events),
+          session.updatedAt,
+          session.id,
+          expectedRevision,
+        );
+
+      if (Number(result.changes ?? 0) === 0) {
+        const current = this.getArenaSession(session.id);
+        if (!current) {
+          throw new ResearchHttpError(
+            404,
+            'ARENA_NOT_FOUND',
+            `Arena 세션을 찾을 수 없습니다(${session.id}).`,
+          );
+        }
+        throw new ResearchHttpError(
+          409,
+          'REVISION_CONFLICT',
+          `expectedRevision(${expectedRevision})이 현재 revision(${current.revision})과 일치하지 않습니다.`,
+          { expectedRevision, currentRevision: current.revision },
+        );
+      }
+
+      return this.getArenaSession(session.id)!;
+    });
   }
 
   getArenaSession(arenaId: string): ResearchArenaSessionRecord | null {
@@ -1813,6 +2204,10 @@ export class ResearchStore {
       arenaSessions: countQuery('SELECT COUNT(*) AS cnt FROM research_arena_sessions'),
       candidates: countQuery('SELECT COUNT(*) AS cnt FROM research_candidates'),
     };
+  }
+
+  isClosed(): boolean {
+    return this.closed;
   }
 
   close(): void {

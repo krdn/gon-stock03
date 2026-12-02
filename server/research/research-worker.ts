@@ -1,16 +1,21 @@
 /**
  * CPU 집약적 연구 연산 격리 워커(`server/research/research-worker.ts`).
  * - 메인 HTTP 이벤트 루프와 분리된 `worker_threads`에서 실행된다.
- * - 호스트 비밀·브로커 자격증명·DB 핸들을 일절 받지 않으며, 순수 `shared/quant/*` 단일 진실 원천으로
- *   시드 기반 결정론 변이, Failure-Driven Guardrail Induction, Expanding Purged WFO, CPCV 진단,
- *   비용 ×1/×2/×3 스트레스 매트릭스, U/H/E Paired Ablation 및 이중 DSR을 수행한다.
- * - 각 iteration 평가 실행 전에 반드시 메인 스레드 Runner로 `REGISTER_TRIAL` 체크포인트 메시지를 보내
- *   `status='registered'` 사전 등록 완료 응답(`TRIAL_REGISTERED`)을 수신한 뒤에만 시뮬레이션을 실행한다.
+ * - 호스트 전역(`process` 등)·브로커 자격증명·DB 핸들을 일절 참조하지 않으며,
+ *   순수 `shared/quant/*` 단일 진실 원천으로 결정론 변이, Failure-Driven Guardrail Induction,
+ *   Expanding Purged WFO, CPCV 진단, 비용 ×1/×2/×3 스트레스, U/H/E Paired Ablation 및 이중 DSR을 수행한다.
+ * - 기준선(`iteration = 0`), 변이 후보, 가드레일 유도 내부 시행 후보 **전수**에 대해
+ *   시뮬레이션 실행 전 `REGISTER_TRIAL`(`status='registered'`) 완료 응답을 수신한 뒤에만 평가하며,
+ *   등록된 `genome_id`와 채점된 `genome_id`의 100% 일치를 보장한다.
  */
 import { createHash } from 'node:crypto';
 import { parentPort, workerData } from 'node:worker_threads';
 import { createTrainBenchmarkUniverse } from '../../shared/quant/benchmark-data.ts';
-import { createSeededRng, runPairedAblation } from '../../shared/quant/bootstrap.ts';
+import {
+  comparePairedReturnSeries,
+  createSeededRng,
+  runPairedAblation,
+} from '../../shared/quant/bootstrap.ts';
 import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import {
   canonicalizeGenome,
@@ -19,17 +24,18 @@ import {
 } from '../../shared/quant/genome.ts';
 import {
   DEFAULT_MANUAL_PRESET_RISK,
+  autopsySimulationFailures,
+  buildCandidateGuardrailsForCluster,
   computeUniverseDatasetSha,
-  induceGuardrails,
 } from '../../shared/quant/guardrail-induction.ts';
 import { computeDrawdownAndCvar, evaluateSimulation } from '../../shared/quant/metrics.ts';
 import { genomeWarmup, isPortfolioSignal } from '../../shared/quant/signals.ts';
 import { simulateStrategy } from '../../shared/quant/simulator.ts';
 import {
+  buildExpandingPurgedWalkForward,
   runCpcvDiagnostic,
   runWalkForwardEvaluation,
   sliceUniverseByIndex,
-  type WalkForwardConfig,
 } from '../../shared/quant/splits.ts';
 import type {
   AblationReport,
@@ -37,9 +43,11 @@ import type {
   CpcvDiagnosticReport,
   DatasetKind,
   EvaluationResult,
+  FailureClusterId,
   GuardrailEvidence,
   RiskPolicyGenome,
   SignalSpec,
+  SimulationResult,
   SizingSpec,
   StrategyFamily,
   StrategyGenomeV1,
@@ -48,10 +56,13 @@ import type {
 } from '../../shared/quant/types.ts';
 import {
   BUDGET_PRESET_ITERATIONS,
+  buildResearchWfoConfig,
   type ResearchBudgetPreset,
   type ResearchDatasetId,
+  type ResearchRunCheckpoint,
   type ResearchRunMode,
   type ResearchRunSummary,
+  type ResearchTrialEvidenceSnapshot,
   type StressMatrixSummary,
 } from './types.ts';
 
@@ -62,6 +73,7 @@ const SYNTHETIC_SEED = 'krx-synth-train-v1';
 export interface WorkerInitData {
   runId: string;
   fencingToken: number;
+  nodeEnv: string;
   datasetId: ResearchDatasetId;
   datasetKind: DatasetKind;
   observedUniverse: UniverseSeries | null;
@@ -71,9 +83,9 @@ export interface WorkerInitData {
   budgetPreset: ResearchBudgetPreset;
   lineageId: string;
   rootParentGenome: StrategyGenomeV1;
-  resumeFromIteration: number;
   currentChampionGenome: StrategyGenomeV1;
-  currentChampionDetScore: number | null;
+  checkpoint: ResearchRunCheckpoint | null;
+  priorRunTrialsCount: number;
   iterationDelayMs?: number;
 }
 
@@ -82,10 +94,28 @@ export type WorkerToMainMessage =
       type: 'REGISTER_TRIAL';
       requestId: number;
       iteration: number;
+      genome: StrategyGenomeV1;
       genomeId: string;
       parentGenomeId: string | null;
       family: StrategyFamily;
       unconstrained: boolean;
+    }
+  | {
+      type: 'SCORE_TRIAL';
+      requestId: number;
+      trialId: string;
+      genome: StrategyGenomeV1;
+      parentGenomeId: string | null;
+      trainScore: number;
+      holdoutScore: number | null;
+      evaluation: EvaluationResult;
+      ablation: AblationReport | null;
+      guardrailEvidence: GuardrailEvidence[];
+      wfo: WalkForwardReport;
+      cpcv: CpcvDiagnosticReport;
+      stress: StressMatrixSummary;
+      trialEvidence: ResearchTrialEvidenceSnapshot;
+      checkpoint?: ResearchRunCheckpoint;
     }
   | {
       type: 'ITERATION_RESULT';
@@ -104,6 +134,8 @@ export type WorkerToMainMessage =
       wfo: WalkForwardReport;
       cpcv: CpcvDiagnosticReport;
       stress: StressMatrixSummary;
+      trialEvidence: ResearchTrialEvidenceSnapshot;
+      checkpoint: ResearchRunCheckpoint;
       acceptedAsChampion: boolean;
       championGenomeId: string;
       championScore: number;
@@ -139,6 +171,11 @@ export type MainToWorkerMessage =
       cumulativeTrials: number;
     }
   | {
+      type: 'TRIAL_SCORED';
+      requestId: number;
+      continueRun: boolean;
+    }
+  | {
       type: 'ITERATION_ACK';
       requestId: number;
       continueRun: boolean;
@@ -150,6 +187,36 @@ export type MainToWorkerMessage =
 
 function computeChampionHash(genome: StrategyGenomeV1): string {
   return createHash('sha256').update(canonicalizeGenome(genome)).digest('hex');
+}
+
+function buildValidatedGenomeWithRisk(
+  base: StrategyGenomeV1,
+  risk: RiskPolicyGenome,
+  notes: string,
+  tag: string,
+): StrategyGenomeV1 | null {
+  const parents = base.parents.includes(base.id)
+    ? [...base.parents].slice(-8)
+    : [...base.parents, base.id].slice(-8);
+  const draft: Omit<StrategyGenomeV1, 'id'> = {
+    schemaVersion: 'strategy-genome/1',
+    parentId: base.id,
+    family: base.family,
+    signal: structuredClone(base.signal),
+    universe: structuredClone(base.universe),
+    execution: structuredClone(base.execution),
+    sizing: structuredClone(base.sizing),
+    risk: structuredClone(risk),
+    parents,
+    provenance: {
+      origin: base.provenance.origin,
+      notes,
+      tags: [...(base.provenance.tags ?? []).slice(-4), tag],
+    },
+  };
+  const candidate = { ...draft, id: computeGenomeId(draft) };
+  const check = validateStrategyGenome(candidate);
+  return check.ok ? check.genome : null;
 }
 
 /**
@@ -181,7 +248,6 @@ function bindGenomeCodesToUniverse(
     const targetCount = Math.min(Math.max(2, rawCodes.length), Math.min(6, riskPool.length));
     const nextAssets = riskPool.slice(0, targetCount);
     if (nextAssets.length < 2) {
-      // 단일 종목 유니버스인 경우 단일 규칙으로 안전 폴백
       const singleDraft: Omit<StrategyGenomeV1, 'id'> = {
         ...genome,
         family: 'single_rule',
@@ -230,39 +296,6 @@ function bindGenomeCodesToUniverse(
   const rebound = { ...draft, id: computeGenomeId(draft) };
   const check = validateStrategyGenome(rebound);
   return check.ok ? check.genome : genome;
-}
-
-function buildWfoConfig(totalDevBars: number): WalkForwardConfig {
-  if (totalDevBars >= 600) {
-    return {
-      minTrainBars: 260,
-      testBars: 100,
-      stepBars: 100,
-      purgeBars: 5,
-      embargoBars: 5,
-      holdoutBars: 0,
-    };
-  }
-  if (totalDevBars >= 320) {
-    return {
-      minTrainBars: 160,
-      testBars: 55,
-      stepBars: 55,
-      purgeBars: 5,
-      embargoBars: 5,
-      holdoutBars: 0,
-    };
-  }
-  const minTrainBars = Math.max(60, Math.floor(totalDevBars * 0.5));
-  const testBars = Math.max(25, Math.floor(totalDevBars * 0.2));
-  return {
-    minTrainBars,
-    testBars,
-    stepBars: testBars,
-    purgeBars: 5,
-    embargoBars: 5,
-    holdoutBars: 0,
-  };
 }
 
 interface CandidateProposal {
@@ -489,7 +522,7 @@ function proposeDeterministicCandidate(params: {
     }
 
     const rChoice = rng();
-    if (params.mode === 'guardrail_induction' || rChoice < 0.45) {
+    if (params.mode !== 'guardrail_induction' && rChoice < 0.45) {
       const ruleIdx = Math.floor(rng() * GUARDRAIL_CANDIDATE_POOL.length);
       const picked = GUARDRAIL_CANDIDATE_POOL[ruleIdx]!;
       const existing = parent.risk.unconstrained ? [] : structuredClone(parent.risk.rules);
@@ -497,7 +530,7 @@ function proposeDeterministicCandidate(params: {
       const nextRules = [...filtered, structuredClone(picked)];
       const cand = tryFinalize(
         { risk: { unconstrained: false, rules: nextRules } },
-        `적응형 가드레일(${picked.kind}) 유도 탐색`,
+        `적응형 가드레일(${picked.kind}) 변이 탐색`,
         `guardrail-${picked.kind}-${params.iteration}-${attempt}`,
       );
       if (cand) return cand;
@@ -506,7 +539,7 @@ function proposeDeterministicCandidate(params: {
     if (rChoice < 0.72) {
       const sizing = SIZING_CANDIDATE_POOL[Math.floor(rng() * SIZING_CANDIDATE_POOL.length)]!;
       const cand = tryFinalize(
-        { sizing },
+        { sizing, ...(params.mode === 'guardrail_induction' ? { risk: { unconstrained: true, rules: [] } } : {}) },
         `포지션 사이징(${sizing.kind}) 탐색`,
         `sizing-${sizing.kind}-${params.iteration}-${attempt}`,
       );
@@ -519,6 +552,7 @@ function proposeDeterministicCandidate(params: {
       {
         family: chosen.family,
         signal: chosen.signal,
+        ...(params.mode === 'guardrail_induction' ? { risk: { unconstrained: true, rules: [] } } : {}),
       },
       chosen.label,
       `signal-${chosen.signal.kind}-${params.iteration}-${attempt}`,
@@ -526,11 +560,11 @@ function proposeDeterministicCandidate(params: {
     if (cand) return cand;
   }
 
-  // 모든 조합이 충돌한 극단 상황에서도 고유 태그로 유효한 자식 노드 보장
   const fallbackDraft: Omit<StrategyGenomeV1, 'id'> = {
     ...parent,
     parentId: parent.id,
     parents: baseParents,
+    ...(params.mode === 'guardrail_induction' ? { risk: { unconstrained: true, rules: [] } } : {}),
     provenance: {
       origin: `l1_${params.mode}`,
       notes: `결정론 재탐색 반복 #${params.iteration}`,
@@ -546,6 +580,23 @@ function proposeDeterministicCandidate(params: {
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface EvaluatedTrialBundle {
+  trialId: string;
+  genome: StrategyGenomeV1;
+  parentGenomeId: string | null;
+  devSim1x: SimulationResult;
+  detEval: EvaluationResult;
+  cumEval: EvaluationResult;
+  holdoutEval: EvaluationResult;
+  ablation: AblationReport;
+  guardrailEvidence: GuardrailEvidence[];
+  wfo: WalkForwardReport;
+  cpcv: CpcvDiagnosticReport;
+  stress: StressMatrixSummary;
+  trialEvidence: ResearchTrialEvidenceSnapshot;
+  cumulativeTrials: number;
 }
 
 async function runWorkerMain(init: WorkerInitData): Promise<void> {
@@ -577,7 +628,10 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     }
   });
 
-  const sendAndWait = (payload: WorkerToMainMessage, requestId: number): Promise<MainToWorkerMessage> =>
+  const sendAndWait = (
+    payload: WorkerToMainMessage,
+    requestId: number,
+  ): Promise<MainToWorkerMessage> =>
     new Promise((resolve) => {
       pendingResolvers.set(requestId, resolve);
       port.postMessage(payload);
@@ -613,6 +667,7 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       championHoldoutScore: null,
       nBudget: 1,
       nCumulative: 1,
+      evaluationsCount: 0,
     };
     port.postMessage({
       type: 'RUN_INSUFFICIENT_DATA',
@@ -630,82 +685,61 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
   }
 
   const totalIterations = BUDGET_PRESET_ITERATIONS[init.budgetPreset];
-  const bootstrapB = init.budgetPreset === 'deep' ? 100 : init.budgetPreset === 'standard' ? 70 : 50;
-  const induceMaxTrials = init.budgetPreset === 'deep' ? 12 : init.budgetPreset === 'standard' ? 8 : 6;
+  const bootstrapB = init.budgetPreset === 'deep' ? 80 : init.budgetPreset === 'standard' ? 60 : 45;
+  const induceScreenCap = init.budgetPreset === 'deep' ? 3 : 2;
+  const deterministicBudgetAnchor = totalIterations + 1;
 
   const totalBars = universe.dates.length;
   const holdoutBars = Math.max(25, Math.floor(totalBars * 0.2));
   const holdoutStart = totalBars - holdoutBars;
   const devUniverse = sliceUniverseByIndex(universe, 0, holdoutStart);
-  const wfConfig = buildWfoConfig(devUniverse.dates.length);
+  const wfConfig = buildResearchWfoConfig(devUniverse.dates.length);
+  const wfFoldsInfo = buildExpandingPurgedWalkForward(devUniverse.dates, wfConfig);
+  const trainCutEnd =
+    wfFoldsInfo.folds.length > 0
+      ? wfFoldsInfo.folds[0]!.trainEnd
+      : Math.max(60, Math.floor(devUniverse.dates.length * 0.6));
+  const pureTrainUniverse = sliceUniverseByIndex(devUniverse, 0, trainCutEnd);
+  const hasValidBenchmark =
+    typeof universe.benchmarkCode === 'string' &&
+    universe.benchmarkCode.trim().length > 0 &&
+    universe.assets.some((a) => a.code === universe.benchmarkCode && a.bars.length > 0);
 
-  let championGenome = bindGenomeCodesToUniverse(init.currentChampionGenome, universe);
-  let championDetScore = init.currentChampionDetScore ?? -1;
-  let championCumScore = init.currentChampionDetScore ?? 0;
-  let championHoldoutScore: number | null = null;
-  let latestNCumulative = totalIterations;
-  let unconstrainedWinnerFlag = championGenome.risk.unconstrained;
+  let runTrialsEvaluated = Math.max(0, init.priorRunTrialsCount);
+  let latestNCumulative = Math.max(deterministicBudgetAnchor, runTrialsEvaluated);
 
-  // 부모 기준선이 아직 평가되지 않았다면 내부 기준 점수를 산출
-  if (championDetScore < 0) {
-    const baseSim = simulateStrategy(devUniverse, championGenome, {
-      initialCapital: INITIAL_CAPITAL,
-      friction: DEFAULT_FRICTION_CONFIG,
-    });
-    const baseStress2x = simulateStrategy(devUniverse, championGenome, {
-      initialCapital: INITIAL_CAPITAL,
-      friction: { ...DEFAULT_FRICTION_CONFIG, costMultiplier: 2 },
-    });
-    const baseStressStats = computeDrawdownAndCvar(baseStress2x.dailyReturns);
-    const baseWfo = runWalkForwardEvaluation(devUniverse, championGenome, wfConfig, {
-      initialCapital: INITIAL_CAPITAL,
-      friction: DEFAULT_FRICTION_CONFIG,
-    });
-    const baseEval = evaluateSimulation(baseSim, {
-      nBudget: totalIterations,
-      nCumulative: totalIterations,
-      stressExpectedReturnPct: baseStressStats.totalReturnPct,
-      oosPositiveFoldRatio: baseWfo.oosPositiveFoldRatio,
-      ruleComplexityCount: championGenome.risk.unconstrained ? 0 : championGenome.risk.rules.length,
-    });
-    championDetScore = baseEval.deterministicScore;
-    championCumScore = baseEval.totalScore;
-  }
-
-  const seenIds = new Set<string>([init.rootParentGenome.id, championGenome.id]);
-
-  for (let iter = init.resumeFromIteration + 1; iter <= totalIterations; iter++) {
-    if (stopRequested) {
-      port.postMessage({ type: 'RUN_STOPPED', reason: 'control_stop' } satisfies WorkerToMainMessage);
-      return;
+  /**
+   * 모든 후보 게놈 평가의 단일 관문:
+   * 1) `validateStrategyGenome` 및 내용 주소 해시(`id`) 불변 고정
+   * 2) 시뮬레이션 실행 전 `REGISTER_TRIAL`(`status='registered'`) 사전 등록 필수 대기
+   * 3) 개발 구간 1x/2x/3x + WFO + CPCV + 봉인 홀드아웃 U/H/E Ablation 평가
+   * 4) 내부 시행/기준선인 경우 즉시 `SCORE_TRIAL` 전송해 등록된 `genome_id`와 100% 일치 채점 기록
+   */
+  const evaluateCandidateWithPreRegistration = async (params: {
+    iteration: number;
+    genome: StrategyGenomeV1;
+    parentGenomeId: string | null;
+    ablationSeedTag: string;
+    persistViaScoreTrial: boolean;
+    checkpointOnScore?: ResearchRunCheckpoint;
+  }): Promise<EvaluatedTrialBundle | null> => {
+    const validated = validateStrategyGenome(params.genome);
+    if (!validated.ok) {
+      throw new Error(`유효하지 않은 평가 후보 게놈입니다: ${validated.errors.join('; ')}`);
     }
+    const immutableGenome = validated.genome;
 
-    const activeParent = championGenome;
-    const proposal = proposeDeterministicCandidate({
-      parent: activeParent,
-      universe,
-      seed: init.seed,
-      mode: init.mode,
-      budgetPreset: init.budgetPreset,
-      rootGenomeId: init.rootParentGenome.id,
-      iteration: iter,
-      seenIds,
-    });
-
-    let evaluatedGenome = proposal.genome;
-    let hypothesis = proposal.hypothesis;
-
-    // 2. 결과 열람/시뮬레이션 실행 전 반드시 trial 사전 등록(status='registered')
     const regReqId = nextReqId++;
     const regReply = await sendAndWait(
       {
         type: 'REGISTER_TRIAL',
         requestId: regReqId,
-        iteration: iter,
-        genomeId: evaluatedGenome.id,
-        parentGenomeId: activeParent.id,
-        family: evaluatedGenome.family,
-        unconstrained: evaluatedGenome.risk.unconstrained,
+        iteration: params.iteration,
+        genome: immutableGenome,
+        genomeId: immutableGenome.id,
+        parentGenomeId: params.parentGenomeId,
+        family: immutableGenome.family,
+        unconstrained: immutableGenome.risk.unconstrained,
       },
       regReqId,
     );
@@ -717,62 +751,31 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       !regReply.allowed ||
       !regReply.trialId
     ) {
-      port.postMessage({ type: 'RUN_STOPPED', reason: 'registration_halted' } satisfies WorkerToMainMessage);
-      return;
+      return null;
     }
 
-    if (init.iterationDelayMs && init.iterationDelayMs > 0) {
+    if (init.iterationDelayMs && init.iterationDelayMs > 0 && params.iteration >= 1) {
       await sleepMs(init.iterationDelayMs);
       if (stopRequested) {
-        port.postMessage({ type: 'RUN_STOPPED', reason: 'control_stop' } satisfies WorkerToMainMessage);
-        return;
+        return null;
       }
     }
 
+    runTrialsEvaluated += 1;
+    const nBudgetNow = Math.max(deterministicBudgetAnchor, runTrialsEvaluated);
     const cumulativeTrials = Math.max(1, regReply.cumulativeTrials);
-    const effectiveNCumulative = Math.max(totalIterations, cumulativeTrials);
-    latestNCumulative = cumulativeTrials;
+    const effectiveNCumulative = Math.max(nBudgetNow, cumulativeTrials);
+    latestNCumulative = effectiveNCumulative;
 
-    // 3. Failure-Driven Guardrail Induction 실행(guardrail_induction 모드 또는 첫 반복)
-    let inductionOut = null;
-    if (init.mode === 'guardrail_induction' || iter === 1) {
-      inductionOut = induceGuardrails(universe, evaluatedGenome, {
-        initialCapital: INITIAL_CAPITAL,
-        friction: DEFAULT_FRICTION_CONFIG,
-        seed: `${init.seed}::induce::${iter}`,
-        bootstrapB,
-        maxTrials: induceMaxTrials,
-        holdoutBars,
-        priorCumulativeTrials: cumulativeTrials,
-      });
-
-      if (inductionOut.status === 'ok' && !inductionOut.unconstrainedWinner) {
-        const inducedDraft: Omit<StrategyGenomeV1, 'id'> = {
-          ...evaluatedGenome,
-          parentId: activeParent.id,
-          risk: structuredClone(inductionOut.adoptedPolicy),
-        };
-        const inducedCandidate = { ...inducedDraft, id: computeGenomeId(inducedDraft) };
-        const checkInduced = validateStrategyGenome(inducedCandidate);
-        if (checkInduced.ok && !seenIds.has(checkInduced.genome.id)) {
-          evaluatedGenome = checkInduced.genome;
-          hypothesis = `${hypothesis} + 유도 가드레일(${inductionOut.adoptedPolicy.rules.map((r) => r.kind).join(',')})`;
-        }
-      }
-    }
-
-    seenIds.add(evaluatedGenome.id);
-
-    // 4. 개발 구간 시뮬레이션 + 비용 ×2/×3 스트레스 + Expanding Purged WFO + CPCV 진단
-    const devSim1x = simulateStrategy(devUniverse, evaluatedGenome, {
+    const devSim1x = simulateStrategy(devUniverse, immutableGenome, {
       initialCapital: INITIAL_CAPITAL,
       friction: DEFAULT_FRICTION_CONFIG,
     });
-    const devSim2x = simulateStrategy(devUniverse, evaluatedGenome, {
+    const devSim2x = simulateStrategy(devUniverse, immutableGenome, {
       initialCapital: INITIAL_CAPITAL,
       friction: { ...DEFAULT_FRICTION_CONFIG, costMultiplier: 2 },
     });
-    const devSim3x = simulateStrategy(devUniverse, evaluatedGenome, {
+    const devSim3x = simulateStrategy(devUniverse, immutableGenome, {
       initialCapital: INITIAL_CAPITAL,
       friction: { ...DEFAULT_FRICTION_CONFIG, costMultiplier: 3 },
     });
@@ -783,7 +786,7 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     const eval2x = evaluateSimulation(devSim2x, { nBudget: 1, nCumulative: 1 });
     const eval3x = evaluateSimulation(devSim3x, { nBudget: 1, nCumulative: 1 });
 
-    const wfo = runWalkForwardEvaluation(devUniverse, evaluatedGenome, wfConfig, {
+    const wfo = runWalkForwardEvaluation(devUniverse, immutableGenome, wfConfig, {
       initialCapital: INITIAL_CAPITAL,
       friction: DEFAULT_FRICTION_CONFIG,
     });
@@ -795,22 +798,20 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       embargoBars: 5,
     });
 
-    const ruleComplexityCount = evaluatedGenome.risk.unconstrained
+    const ruleComplexityCount = immutableGenome.risk.unconstrained
       ? 0
-      : evaluatedGenome.risk.rules.length;
+      : immutableGenome.risk.rules.length;
 
-    // 결정론 챔피언 비교용 예산 고정 점수 (이전 DB 누적 시행 수와 무관하게 100% 재현)
     const detEval = evaluateSimulation(devSim1x, {
-      nBudget: totalIterations,
-      nCumulative: totalIterations,
+      nBudget: deterministicBudgetAnchor,
+      nCumulative: deterministicBudgetAnchor,
       stressExpectedReturnPct: stats2x.totalReturnPct,
       oosPositiveFoldRatio: wfo.oosPositiveFoldRatio,
       ruleComplexityCount,
     });
 
-    // 실측 누적 시행 수(N_cumulative) 기반 공식 평가 지표
     const cumEval = evaluateSimulation(devSim1x, {
-      nBudget: totalIterations,
+      nBudget: nBudgetNow,
       nCumulative: effectiveNCumulative,
       stressExpectedReturnPct: stats2x.totalReturnPct,
       oosPositiveFoldRatio: wfo.oosPositiveFoldRatio,
@@ -831,55 +832,410 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       survived3x: stats3x.totalReturnPct > -25 && !devSim3x.ruinBreached,
     };
 
-    // 5. 봉인 홀드아웃 [holdoutStart, totalBars) 평가 및 U/H/E Paired Ablation 산출
     const warmup = Math.max(
-      genomeWarmup(evaluatedGenome),
-      genomeWarmup({ ...evaluatedGenome, risk: DEFAULT_MANUAL_PRESET_RISK }),
+      genomeWarmup(immutableGenome),
+      genomeWarmup({ ...immutableGenome, risk: DEFAULT_MANUAL_PRESET_RISK }),
     );
     const holdoutPrefix = Math.max(0, holdoutStart - warmup - 1);
     const holdoutSlice = sliceUniverseByIndex(universe, holdoutPrefix, totalBars);
     const localHoldoutEvalStart = holdoutStart - holdoutPrefix;
 
-    const ablation: AblationReport =
-      inductionOut && inductionOut.status === 'ok'
-        ? inductionOut.ablationReport
-        : runPairedAblation({
-            universe: holdoutSlice,
-            baseGenome: evaluatedGenome,
-            manualPresetRisk: DEFAULT_MANUAL_PRESET_RISK,
-            evolvedRisk: evaluatedGenome.risk,
-            initialCapital: INITIAL_CAPITAL,
-            friction: DEFAULT_FRICTION_CONFIG,
-            seed: `${init.seed}::ablation::${iter}`,
-            bootstrapB,
-            nBudget: totalIterations,
-            nCumulative: effectiveNCumulative,
-            evalStartIndex: localHoldoutEvalStart,
-          });
+    const ablation = runPairedAblation({
+      universe: holdoutSlice,
+      baseGenome: immutableGenome,
+      manualPresetRisk: DEFAULT_MANUAL_PRESET_RISK,
+      evolvedRisk: immutableGenome.risk,
+      initialCapital: INITIAL_CAPITAL,
+      friction: DEFAULT_FRICTION_CONFIG,
+      seed: `${init.seed}::ablation::${params.ablationSeedTag}`,
+      bootstrapB,
+      nBudget: nBudgetNow,
+      nCumulative: effectiveNCumulative,
+      evalStartIndex: localHoldoutEvalStart,
+    });
 
     const holdoutSim = ablation.arms.E.simulation;
     const holdoutEval = evaluateSimulation(holdoutSim, {
-      nBudget: totalIterations,
+      nBudget: nBudgetNow,
       nCumulative: effectiveNCumulative,
       ruleComplexityCount,
     });
 
-    const guardrailEvidence: GuardrailEvidence[] = evaluatedGenome.risk.rules
+    const guardrailEvidence: GuardrailEvidence[] = immutableGenome.risk.rules
       .map((r) => r.provenance.evidence)
       .filter((ev): ev is GuardrailEvidence => ev !== undefined);
 
+    const trialEvidence: ResearchTrialEvidenceSnapshot = {
+      datasetSha: datasetSha!,
+      datasetKind: universe.datasetKind,
+      tradingDays: totalBars,
+      trainDays: holdoutStart,
+      holdoutDays: holdoutBars,
+      nBudget: nBudgetNow,
+      nCumulative: effectiveNCumulative,
+      evaluation: cumEval,
+      wfo,
+      stress,
+    };
+
+    if (params.persistViaScoreTrial) {
+      const scoreReqId = nextReqId++;
+      const scoreAck = await sendAndWait(
+        {
+          type: 'SCORE_TRIAL',
+          requestId: scoreReqId,
+          trialId: regReply.trialId,
+          genome: immutableGenome,
+          parentGenomeId: params.parentGenomeId,
+          trainScore: cumEval.totalScore,
+          holdoutScore: holdoutEval.totalScore,
+          evaluation: cumEval,
+          ablation,
+          guardrailEvidence,
+          wfo,
+          cpcv,
+          stress,
+          trialEvidence,
+          ...(params.checkpointOnScore ? { checkpoint: params.checkpointOnScore } : {}),
+        },
+        scoreReqId,
+      );
+      if (
+        stopRequested ||
+        scoreAck.type === 'CONTROL_STOP' ||
+        (scoreAck.type === 'TRIAL_SCORED' && !scoreAck.continueRun)
+      ) {
+        return null;
+      }
+    }
+
+    return {
+      trialId: regReply.trialId,
+      genome: immutableGenome,
+      parentGenomeId: params.parentGenomeId,
+      devSim1x,
+      detEval,
+      cumEval,
+      holdoutEval,
+      ablation,
+      guardrailEvidence,
+      wfo,
+      cpcv,
+      stress,
+      trialEvidence,
+      cumulativeTrials,
+    };
+  };
+
+  let championGenome: StrategyGenomeV1;
+  let championDetScore: number;
+  let championCumScore: number;
+  let championHoldoutScore: number | null;
+  let unconstrainedWinnerFlag: boolean;
+  let triedHypotheses: string[];
+  let seenIds: Set<string>;
+  let startIter: number;
+
+  // 2. 체크포인트 복원(resume) vs 현재 데이터셋 기준선 직접 재평가(신규/분기 run)
+  if (init.checkpoint !== null) {
+    championGenome = bindGenomeCodesToUniverse(init.currentChampionGenome, universe);
+    championDetScore = init.checkpoint.currentChampionDetScore;
+    championCumScore = init.checkpoint.currentChampionCumScore;
+    championHoldoutScore = init.checkpoint.currentChampionHoldoutScore;
+    unconstrainedWinnerFlag = init.checkpoint.unconstrainedWinnerFlag;
+    triedHypotheses = [...init.checkpoint.triedHypotheses];
+    seenIds = new Set(init.checkpoint.seenGenomeIds);
+    seenIds.add(init.rootParentGenome.id);
+    seenIds.add(championGenome.id);
+    startIter = init.checkpoint.iteration + 1;
+  } else {
+    // 전역 research_genomes.latest_metrics_json을 절대 재사용하지 않고 현재 run 데이터셋에서 기준선 직접 재평가
+    const boundBaseline = bindGenomeCodesToUniverse(init.rootParentGenome, universe);
+    seenIds = new Set<string>([init.rootParentGenome.id, boundBaseline.id]);
+    triedHypotheses = ['기준선 게놈 현재 데이터셋 직접 재평가'];
+
+    const baselineBundle = await evaluateCandidateWithPreRegistration({
+      iteration: 0,
+      genome: boundBaseline,
+      parentGenomeId: boundBaseline.parentId,
+      ablationSeedTag: 'baseline-0',
+      persistViaScoreTrial: false,
+    });
+    if (!baselineBundle) {
+      port.postMessage({ type: 'RUN_STOPPED', reason: 'baseline_stopped' } satisfies WorkerToMainMessage);
+      return;
+    }
+
+    championGenome = baselineBundle.genome;
+    championDetScore = baselineBundle.detEval.deterministicScore;
+    championCumScore = baselineBundle.cumEval.totalScore;
+    championHoldoutScore = baselineBundle.holdoutEval.totalScore;
+    unconstrainedWinnerFlag = championGenome.risk.unconstrained;
+
+    const baselineCheckpoint: ResearchRunCheckpoint = {
+      iteration: 0,
+      currentGenomeId: championGenome.id,
+      currentChampionGenomeId: championGenome.id,
+      currentChampionDetScore: championDetScore,
+      currentChampionCumScore: championCumScore,
+      currentChampionHoldoutScore: championHoldoutScore,
+      unconstrainedWinnerFlag,
+      triedHypotheses: [...triedHypotheses],
+      seenGenomeIds: [...seenIds],
+    };
+
+    const scoreReqId = nextReqId++;
+    const scoreAck = await sendAndWait(
+      {
+        type: 'SCORE_TRIAL',
+        requestId: scoreReqId,
+        trialId: baselineBundle.trialId,
+        genome: baselineBundle.genome,
+        parentGenomeId: baselineBundle.parentGenomeId,
+        trainScore: baselineBundle.cumEval.totalScore,
+        holdoutScore: baselineBundle.holdoutEval.totalScore,
+        evaluation: baselineBundle.cumEval,
+        ablation: baselineBundle.ablation,
+        guardrailEvidence: baselineBundle.guardrailEvidence,
+        wfo: baselineBundle.wfo,
+        cpcv: baselineBundle.cpcv,
+        stress: baselineBundle.stress,
+        trialEvidence: baselineBundle.trialEvidence,
+        checkpoint: baselineCheckpoint,
+      },
+      scoreReqId,
+    );
+    if (
+      stopRequested ||
+      scoreAck.type === 'CONTROL_STOP' ||
+      (scoreAck.type === 'TRIAL_SCORED' && !scoreAck.continueRun)
+    ) {
+      port.postMessage({ type: 'RUN_STOPPED', reason: 'baseline_ack_stopped' } satisfies WorkerToMainMessage);
+      return;
+    }
+    startIter = 1;
+  }
+
+  // 3. 반복 탐색 루프 (체크포인트 이어받기 포함)
+  for (let iter = startIter; iter <= totalIterations; iter++) {
+    if (stopRequested) {
+      port.postMessage({ type: 'RUN_STOPPED', reason: 'control_stop' } satisfies WorkerToMainMessage);
+      return;
+    }
+
+    const activeParent = championGenome;
+    const proposal = proposeDeterministicCandidate({
+      parent: activeParent,
+      universe,
+      seed: init.seed,
+      mode: init.mode,
+      budgetPreset: init.budgetPreset,
+      rootGenomeId: init.rootParentGenome.id,
+      iteration: iter,
+      seenIds,
+    });
+
+    let chosenBundle: EvaluatedTrialBundle | null = null;
+    let chosenHypothesis = proposal.hypothesis;
+
+    if (init.mode === 'guardrail_induction') {
+      // (a) 무제한(U팔) 후보 사전 등록 -> 시뮬레이션 -> 채점
+      const genomeU =
+        proposal.genome.risk.unconstrained && proposal.genome.risk.rules.length === 0
+          ? proposal.genome
+          : (buildValidatedGenomeWithRisk(
+              proposal.genome,
+              { unconstrained: true, rules: [] },
+              `${proposal.hypothesis} (U팔 부검 기준)`,
+              `induce-u-${iter}`,
+            ) ?? proposal.genome);
+      seenIds.add(genomeU.id);
+
+      const bundleU = await evaluateCandidateWithPreRegistration({
+        iteration: iter,
+        genome: genomeU,
+        parentGenomeId: activeParent.id,
+        ablationSeedTag: `induce-u-${iter}`,
+        persistViaScoreTrial: true,
+      });
+      if (!bundleU) {
+        port.postMessage({ type: 'RUN_STOPPED', reason: 'induction_u_stopped' } satisfies WorkerToMainMessage);
+        return;
+      }
+
+      // (b) 순수 학습 구간 실패 부검 및 군집별 가드레일 후보 사전 등록 평가
+      const trainSimU = simulateStrategy(pureTrainUniverse, genomeU, {
+        initialCapital: INITIAL_CAPITAL,
+        friction: DEFAULT_FRICTION_CONFIG,
+      });
+      const autopsy = autopsySimulationFailures(trainSimU, pureTrainUniverse);
+      const targetClusters: FailureClusterId[] =
+        autopsy.clusters.length > 0 ? autopsy.clusters.map((c) => c.id) : ['DD_CLUST', 'TAIL'];
+
+      const candidateRules: AdaptiveGuardrailRule[] = [];
+      const seenRuleKinds = new Set<string>();
+      for (const cid of targetClusters) {
+        for (const rule of buildCandidateGuardrailsForCluster(cid)) {
+          if (rule.kind === 'regime_block' && !hasValidBenchmark) continue;
+          if (seenRuleKinds.has(rule.kind)) continue;
+          seenRuleKinds.add(rule.kind);
+          candidateRules.push(rule);
+          if (candidateRules.length >= induceScreenCap) break;
+        }
+        if (candidateRules.length >= induceScreenCap) break;
+      }
+
+      const adoptedRules: AdaptiveGuardrailRule[] = [];
+      let currentRefWfo = bundleU.wfo;
+
+      for (let rIdx = 0; rIdx < candidateRules.length; rIdx++) {
+        const rule = candidateRules[rIdx]!;
+        const candGenome = buildValidatedGenomeWithRisk(
+          genomeU,
+          { unconstrained: false, rules: [rule] },
+          `${proposal.hypothesis} + 후보 가드레일(${rule.kind})`,
+          `induce-cand-${iter}-${rIdx}`,
+        );
+        if (!candGenome || seenIds.has(candGenome.id)) continue;
+        if (genomeWarmup(candGenome) >= pureTrainUniverse.dates.length) continue;
+        seenIds.add(candGenome.id);
+
+        // 유도 내부 시행 후보도 시뮬레이션 전 반드시 사전 등록 & 1:1 채점!
+        const candBundle = await evaluateCandidateWithPreRegistration({
+          iteration: iter,
+          genome: candGenome,
+          parentGenomeId: genomeU.id,
+          ablationSeedTag: `induce-cand-${iter}-${rIdx}`,
+          persistViaScoreTrial: true,
+        });
+        if (!candBundle) {
+          port.postMessage({ type: 'RUN_STOPPED', reason: 'induction_cand_stopped' } satisfies WorkerToMainMessage);
+          return;
+        }
+
+        if (
+          candBundle.wfo.combinedOosDates.length > 0 &&
+          currentRefWfo.combinedOosDates.length > 0
+        ) {
+          const paired = comparePairedReturnSeries(
+            candBundle.wfo.combinedOosReturns,
+            currentRefWfo.combinedOosReturns,
+            {
+              datesA: candBundle.wfo.combinedOosDates,
+              datesB: currentRefWfo.combinedOosDates,
+              seed: `${init.seed}::induce_oos::${iter}::${rIdx}`,
+              bootstrapB,
+              numTrialsForDsr: Math.max(1, candBundle.cumulativeTrials),
+            },
+          );
+          const mddImproved = paired.mddImprovement.ciLow > 0;
+          const cvarImproved = paired.cvar95Improvement.ciLow > 0;
+          const bestRisk = mddImproved
+            ? { metric: 'maxDrawdown' as const, ci: paired.mddImprovement }
+            : cvarImproved
+              ? { metric: 'cvar95' as const, ci: paired.cvar95Improvement }
+              : null;
+
+          if (
+            bestRisk !== null &&
+            paired.calmar.mean >= 0 &&
+            paired.dsr.mean >= -0.05 &&
+            bestRisk.ci.mean - 0.003 > 0
+          ) {
+            const ev: GuardrailEvidence = {
+              metric: bestRisk.metric,
+              deltaMean: bestRisk.ci.mean,
+              ciLow: bestRisk.ci.ciLow,
+              ciHigh: bestRisk.ci.ciHigh,
+              folds: Math.max(1, candBundle.wfo.folds.length),
+              bootstrapB,
+              datasetSha: datasetSha!,
+              split: 'selection_oos',
+            };
+            adoptedRules.push({
+              ...structuredClone(rule),
+              provenance: {
+                origin: 'ablated_survivor',
+                failureClusterId: rule.provenance.failureClusterId,
+                evidence: ev,
+              },
+            });
+            currentRefWfo = candBundle.wfo;
+          }
+        }
+      }
+
+      if (adoptedRules.length > 0) {
+        const inducedHypothesis = `${proposal.hypothesis} + 유도 가드레일(${adoptedRules.map((r) => r.kind).join(',')})`;
+        const survivorGenome = buildValidatedGenomeWithRisk(
+          genomeU,
+          { unconstrained: false, rules: adoptedRules },
+          inducedHypothesis,
+          `induce-survivor-${iter}`,
+        );
+        if (survivorGenome && !seenIds.has(survivorGenome.id)) {
+          seenIds.add(survivorGenome.id);
+          const survivorBundle = await evaluateCandidateWithPreRegistration({
+            iteration: iter,
+            genome: survivorGenome,
+            parentGenomeId: activeParent.id,
+            ablationSeedTag: `induce-survivor-${iter}`,
+            persistViaScoreTrial: false,
+          });
+          if (!survivorBundle) {
+            port.postMessage({ type: 'RUN_STOPPED', reason: 'induction_survivor_stopped' } satisfies WorkerToMainMessage);
+            return;
+          }
+          chosenBundle = survivorBundle;
+          chosenHypothesis = inducedHypothesis;
+        }
+      }
+
+      if (!chosenBundle) {
+        chosenBundle = bundleU;
+        chosenHypothesis = `${proposal.hypothesis} (무제한 기준선 유지)`;
+      }
+    } else {
+      seenIds.add(proposal.genome.id);
+      chosenBundle = await evaluateCandidateWithPreRegistration({
+        iteration: iter,
+        genome: proposal.genome,
+        parentGenomeId: activeParent.id,
+        ablationSeedTag: `iter-${iter}`,
+        persistViaScoreTrial: false,
+      });
+      if (!chosenBundle) {
+        port.postMessage({ type: 'RUN_STOPPED', reason: 'registration_halted' } satisfies WorkerToMainMessage);
+        return;
+      }
+    }
+
+    triedHypotheses.push(chosenHypothesis);
+
     const isBetter =
-      detEval.deterministicScore > championDetScore ||
-      (detEval.deterministicScore === championDetScore &&
-        evaluatedGenome.id.localeCompare(championGenome.id) < 0);
+      chosenBundle.detEval.deterministicScore > championDetScore ||
+      (chosenBundle.detEval.deterministicScore === championDetScore &&
+        chosenBundle.genome.id.localeCompare(championGenome.id) < 0);
 
     if (isBetter) {
-      championGenome = evaluatedGenome;
-      championDetScore = detEval.deterministicScore;
-      championCumScore = cumEval.totalScore;
-      championHoldoutScore = holdoutEval.totalScore;
-      unconstrainedWinnerFlag = evaluatedGenome.risk.unconstrained;
+      championGenome = chosenBundle.genome;
+      championDetScore = chosenBundle.detEval.deterministicScore;
+      championCumScore = chosenBundle.cumEval.totalScore;
+      championHoldoutScore = chosenBundle.holdoutEval.totalScore;
+      unconstrainedWinnerFlag = chosenBundle.genome.risk.unconstrained;
     }
+
+    const checkpoint: ResearchRunCheckpoint = {
+      iteration: iter,
+      currentGenomeId: chosenBundle.genome.id,
+      currentChampionGenomeId: championGenome.id,
+      currentChampionDetScore: championDetScore,
+      currentChampionCumScore: championCumScore,
+      currentChampionHoldoutScore: championHoldoutScore,
+      unconstrainedWinnerFlag,
+      triedHypotheses: [...triedHypotheses],
+      seenGenomeIds: [...seenIds],
+    };
 
     const championHash = computeChampionHash(championGenome);
     const iterReqId = nextReqId++;
@@ -887,20 +1243,22 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       {
         type: 'ITERATION_RESULT',
         requestId: iterReqId,
-        trialId: regReply.trialId,
+        trialId: chosenBundle.trialId,
         iteration: iter,
-        hypothesis,
-        genome: evaluatedGenome,
-        parentGenomeId: activeParent.id,
-        trainScore: cumEval.totalScore,
-        holdoutScore: holdoutEval.totalScore,
-        deterministicScore: detEval.deterministicScore,
-        evaluation: cumEval,
-        ablation,
-        guardrailEvidence,
-        wfo,
-        cpcv,
-        stress,
+        hypothesis: chosenHypothesis,
+        genome: chosenBundle.genome,
+        parentGenomeId: chosenBundle.parentGenomeId,
+        trainScore: chosenBundle.cumEval.totalScore,
+        holdoutScore: chosenBundle.holdoutEval.totalScore,
+        deterministicScore: chosenBundle.detEval.deterministicScore,
+        evaluation: chosenBundle.cumEval,
+        ablation: chosenBundle.ablation,
+        guardrailEvidence: chosenBundle.guardrailEvidence,
+        wfo: chosenBundle.wfo,
+        cpcv: chosenBundle.cpcv,
+        stress: chosenBundle.stress,
+        trialEvidence: chosenBundle.trialEvidence,
+        checkpoint,
         acceptedAsChampion: isBetter,
         championGenomeId: championGenome.id,
         championScore: championCumScore,
@@ -909,12 +1267,17 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       iterReqId,
     );
 
-    if (stopRequested || ack.type === 'CONTROL_STOP' || (ack.type === 'ITERATION_ACK' && !ack.continueRun)) {
+    if (
+      stopRequested ||
+      ack.type === 'CONTROL_STOP' ||
+      (ack.type === 'ITERATION_ACK' && !ack.continueRun)
+    ) {
       port.postMessage({ type: 'RUN_STOPPED', reason: 'iteration_stopped' } satisfies WorkerToMainMessage);
       return;
     }
   }
 
+  const finalNBudget = Math.max(1, runTrialsEvaluated);
   const finalSummary: ResearchRunSummary = {
     status: 'ok',
     datasetId: init.datasetId,
@@ -929,8 +1292,9 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     championHash: computeChampionHash(championGenome),
     championScore: championCumScore,
     championHoldoutScore,
-    nBudget: totalIterations,
-    nCumulative: Math.max(totalIterations, latestNCumulative),
+    nBudget: finalNBudget,
+    nCumulative: Math.max(finalNBudget, latestNCumulative),
+    evaluationsCount: runTrialsEvaluated,
     unconstrainedWinner: unconstrainedWinnerFlag,
   };
 

@@ -39,7 +39,7 @@ import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts
 import { attachInstrumentNames, orderHistory, projectAuditTimeline } from './order-history.ts';
 import { MarketData } from './market-data.ts';
 import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
-import { createResearchMount, type ResearchMountOptions } from './research/routes.ts';
+import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
 
 async function body(req: IncomingMessage, limit = 16384) {
   const chunks: Buffer[] = []; let size = 0;
@@ -51,7 +51,21 @@ function json(res: ServerResponse, status: number, data: unknown) {
 }
 export function makeServer(store: Store, kis = KisClient.fromEnvironment(), ports = [4303, 4304], approval?: PaperApproval, realtimeOptions?: { config?: RealtimeConfig; connect?: SocketFactory; now?: () => number }, contract?: StrategyContract, checkInstrument?: () => void, researchOptions?: ResearchMountOptions) {
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
-  const research = createResearchMount({ getRiskHalted: () => store.read().risk.halted, getWorkspaceDbPath: () => store.path }, researchOptions);
+  let research: ResearchMountHandle;
+  try {
+    research = createResearchMount(
+      { getRiskHalted: () => store.read().risk.halted, getWorkspaceDbPath: () => store.path },
+      {
+        rsiDir: process.env.GON_ORCA_RSI_DIR,
+        nodeEnv: process.env.NODE_ENV,
+        projectRoot: process.cwd(),
+        ...researchOptions,
+      },
+    );
+  } catch (err) {
+    if (isResearchSecurityError(err)) throw err;
+    research = createDegradedResearchMount(err);
+  }
   const realtime = new Realtime(store, paper, realtimeOptions?.config ?? Realtime.configuration(paper.timingPolicy?.exchangeNotice), realtimeOptions?.connect, realtimeOptions?.now);
   const market: MarketData = new MarketData(store, kis, fetch, (): boolean => sync.running);
   const account = () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured');

@@ -1,55 +1,67 @@
 /**
  * 로컬 `bwrap` `rsi-runner.mjs` 실행 결과 읽기 전용 파서(`server/research/rsi-runs-reader.ts`).
- * - 기본 경로: `process.env.GON_ORCA_RSI_DIR || path.join(os.homedir(), '.local/state/gon-orca-bots/rsi')`
- * - 디렉터리 미존재 시 예외 없이 `[]`를 반환한다.
- * - `project === 'krdn/gon-stock03'`인 실행 결과만 선별 반환한다.
- * - 심볼릭 링크 탈출(`..`) 경로 순회를 차단하고, 비밀값 패턴 및 호스트 절대경로(`/home/...`, `/Users/...` 등)를
- *   모든 문자열 필드에서 철저히 마스킹한다.
+ * - 주입된 `rsiDir` 또는 기본 홈 하위 `.local/state/gon-orca-bots/rsi` 경로만 조회한다.
+ * - `summary.json`, `lock.json`(`program.lock.json` 포함), `ledger.jsonl` 간 `project` 표식을 전수 대조해
+ *   서로 상충하거나 `'krdn/gon-stock03'`이 아니면 즉시 배제한다.
+ * - 원문 `digest` 자유 텍스트나 `hypothesis` 원문을 절대 반환하지 않고 구조화된 허용 필드만 반환한다.
+ * - `openSync(O_RDONLY | O_NOFOLLOW)` -> `fstatSync(fd)` -> `readSync(fd)` -> `closeSync(fd)` 단일 fd 읽기와
+ *   요청당 최대 20개 디렉터리 · 총 4 MiB 바이트 예산을 강제한다.
  */
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const TARGET_RSI_PROJECT = 'krdn/gon-stock03';
-const MAX_READ_BYTES = 2 * 1024 * 1024;
+export const MAX_RSI_SCAN_DIRS = 20;
+export const MAX_RSI_TOTAL_READ_BYTES = 4 * 1024 * 1024;
 
-export interface ExternalRsiIterationSummary {
+const SAFE_STRUCTURED_ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
+const SAFE_CODE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+const SAFE_METRIC_KEY_RE = /^[A-Za-z0-9_]{1,64}$/;
+const SAFE_ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}[T ][0-9:.+-Z]{5,32}$/;
+
+export interface ExternalRsiStepSummary {
   iteration: number;
-  nodeId: string | null;
-  parentNodeId: string | null;
-  hypothesis: string;
   action: string;
   reasonCode: string | null;
   trainScore: number | null;
-  trainDelta: number | null;
   holdoutScore: number | null;
-  holdoutDelta: number | null;
-  loggedAt: string | null;
 }
 
 export interface ExternalRsiRunEntry {
   runId: string;
+  status: string;
   lineageId: string | null;
-  project: typeof TARGET_RSI_PROJECT;
-  branch: string | null;
-  trustedBaseSha: string | null;
-  finalHeadSha: string | null;
-  lockSha256: string | null;
-  sandbox: string | null;
-  startedAt: string | null;
-  endedAt: string | null;
-  stopReason: string | null;
-  initialScore: number | null;
-  finalScore: number | null;
-  totalImprovement: number | null;
-  initialHoldoutScore: number | null;
-  finalHoldoutScore: number | null;
-  iterationsRun: number;
+  baselineTrainScore: number | null;
+  bestTrainScore: number | null;
+  baselineHoldoutScore: number | null;
+  bestHoldoutScore: number | null;
   keptCount: number;
   revertedCount: number;
   errorCount: number;
-  digest: string;
-  iterations: ExternalRsiIterationSummary[];
+  verified: boolean;
+  createdAt: string | null;
+  metricDeltas: Record<string, number>;
+  steps: ExternalRsiStepSummary[];
+}
+
+export interface RsiReadTraversalStats {
+  scannedDirs: number;
+  bytesRead: number;
+}
+
+interface TraversalBudget {
+  remainingBytes: number;
+  bytesRead: number;
 }
 
 function isStrictlyInsideDir(targetPath: string, baseDir: string): boolean {
@@ -58,9 +70,12 @@ function isStrictlyInsideDir(targetPath: string, baseDir: string): boolean {
 }
 
 /**
- * 문자열 내 비밀 토큰 패턴 및 호스트 파일시스템 절대 경로(`/home/...`, `/Users/...`, `/tmp/...` 등)를 제거한다.
+ * 문자열 내 비밀 토큰 패턴 및 호스트 파일시스템 절대 경로를 마스킹한다.
  */
-export function redactSecretsAndHostPaths(raw: string, extraSensitiveDirs: readonly string[] = []): string {
+export function redactSecretsAndHostPaths(
+  raw: string,
+  extraSensitiveDirs: readonly string[] = [],
+): string {
   let out = raw;
 
   const homeDir = os.homedir();
@@ -71,25 +86,21 @@ export function redactSecretsAndHostPaths(raw: string, extraSensitiveDirs: reado
     }
   }
 
-  // 호스트 절대경로 패턴 마스킹 (Unix /home, /Users, /root, /tmp, /var, /opt, /etc, /private 및 Windows 드라이브)
   out = out.replace(
     /(?:\/(?:home|Users|root|tmp|var|opt|etc|private|mnt|srv)\/[^\s"'`:,;)\]}]+|[A-Za-z]:\\[^\s"'`:,;)\]}]+)/g,
     '<redacted-path>',
   );
 
-  // 키-값 형태 비밀정보 마스킹
   out = out.replace(
     /\b(KIS_APP_KEY|KIS_APP_SECRET|KIS_ACCESS_TOKEN|INFISICAL_TOKEN|INFISICAL_CLIENT_ID|INFISICAL_CLIENT_SECRET|DATABASE_URL|API_KEY|APP_SECRET|ACCESS_TOKEN|SECRET_KEY|PRIVATE_KEY|PASSWORD|PASSWD|AUTHORIZATION)\s*([:=])\s*([^\s"',;)\]}]+)/gi,
     '$1$2[REDACTED]',
   );
 
-  // JSON 키 기반 비밀 필드 마스킹
   out = out.replace(
     /"(secret|token|password|apiKey|appSecret|appKey|accessToken|clientSecret)"\s*:\s*"[^"]*"/gi,
     '"$1":"[REDACTED]"',
   );
 
-  // Bearer / 알려진 토큰 접두사 / DB URI 마스킹
   out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]');
   out = out.replace(
     /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|st\.[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g,
@@ -100,36 +111,74 @@ export function redactSecretsAndHostPaths(raw: string, extraSensitiveDirs: reado
   return out;
 }
 
-function readSafeRegularTextFile(
+/**
+ * TOCTOU 없이 단일 파일 디스크립터로 정규 텍스트 파일을 예산 한도 내에서 읽는다.
+ * - 심볼릭 링크(`O_NOFOLLOW` / `ELOOP`), 비정규 파일, 예산 초과 시 `{ exists: true, ok: false }`를 반환한다.
+ */
+function readSingleFdBoundedText(
   parentRealDir: string,
   fileName: string,
-): string | null {
+  budget: TraversalBudget,
+): { exists: boolean; ok: boolean; content: string | null } {
   if (
     !fileName ||
     fileName.includes('..') ||
     fileName.includes('/') ||
-    fileName.includes('\\')
+    fileName.includes('\\') ||
+    fileName.includes('\0')
   ) {
-    return null;
+    return { exists: true, ok: false, content: null };
   }
-  const candidate = path.join(parentRealDir, fileName);
-  const st = lstatSync(candidate, { throwIfNoEntry: false });
-  if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_READ_BYTES) {
-    return null;
-  }
-  let realFile: string;
+
+  const filePath = path.join(parentRealDir, fileName);
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+
+  let fd: number;
   try {
-    realFile = realpathSync(candidate);
-  } catch {
-    return null;
+    fd = openSync(filePath, openFlags);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'ENOENT') {
+      return { exists: false, ok: true, content: null };
+    }
+    return { exists: true, ok: false, content: null };
   }
-  if (!isStrictlyInsideDir(realFile, parentRealDir)) {
-    return null;
-  }
+
   try {
-    return readFileSync(realFile, 'utf8');
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size < 0 || st.size > budget.remainingBytes) {
+      return { exists: true, ok: false, content: null };
+    }
+    if (st.size === 0) {
+      return { exists: true, ok: true, content: '' };
+    }
+
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const bytesRead = readSync(fd, buf, offset, st.size - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      budget.remainingBytes -= bytesRead;
+      budget.bytesRead += bytesRead;
+      if (budget.remainingBytes < 0) {
+        return { exists: true, ok: false, content: null };
+      }
+    }
+
+    return {
+      exists: true,
+      ok: true,
+      content: buf.subarray(0, offset).toString('utf8'),
+    };
   } catch {
-    return null;
+    return { exists: true, ok: false, content: null };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // 닫기 예외 무시
+    }
   }
 }
 
@@ -137,243 +186,335 @@ function toFiniteOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-function toCleanStringOrNull(
-  value: unknown,
-  sensitiveDirs: readonly string[],
-): string | null {
-  if (typeof value !== 'string' || value.trim().length === 0) return null;
-  return redactSecretsAndHostPaths(value.trim(), sensitiveDirs);
+function toSafeIdOrNull(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!SAFE_STRUCTURED_ID_RE.test(trimmed) || trimmed.includes('..')) {
+    return null;
+  }
+  return trimmed;
+}
+
+function toSafeCodeOrNull(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!SAFE_CODE_TOKEN_RE.test(trimmed) || trimmed.includes('..')) {
+    return null;
+  }
+  return trimmed;
+}
+
+function toSafeTimestampOrNull(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return SAFE_ISO_TIME_RE.test(trimmed) ? trimmed : null;
+}
+
+function parsePlainJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // 손상 JSON 거부
+  }
+  return null;
+}
+
+function extractLockProject(lockObj: Record<string, unknown>): {
+  valid: boolean;
+  project: string | null;
+} {
+  const topProject = typeof lockObj.project === 'string' ? lockObj.project : null;
+  const contractObj =
+    typeof lockObj.contract === 'object' && lockObj.contract !== null && !Array.isArray(lockObj.contract)
+      ? (lockObj.contract as Record<string, unknown>)
+      : null;
+  const contractProject =
+    contractObj && typeof contractObj.project === 'string' ? contractObj.project : null;
+
+  if (topProject !== null && contractProject !== null && topProject !== contractProject) {
+    return { valid: false, project: null };
+  }
+  const resolved = topProject ?? contractProject;
+  return { valid: resolved !== null, project: resolved };
 }
 
 function parseSingleRunDirectory(
   runRealDir: string,
   fallbackName: string,
-  sensitiveDirs: readonly string[],
+  budget: TraversalBudget,
 ): ExternalRsiRunEntry | null {
-  const lockRaw = readSafeRegularTextFile(runRealDir, 'program.lock.json');
-  const summaryRaw = readSafeRegularTextFile(runRealDir, 'summary.json');
-  const ledgerRaw = readSafeRegularTextFile(runRealDir, 'ledger.jsonl');
-  const digestTxtRaw =
-    readSafeRegularTextFile(runRealDir, 'digest.txt') ??
-    readSafeRegularTextFile(runRealDir, 'digest.md') ??
-    readSafeRegularTextFile(runRealDir, 'digest');
-  const digestJsonRaw = readSafeRegularTextFile(runRealDir, 'digest.json');
+  const summaryRes = readSingleFdBoundedText(runRealDir, 'summary.json', budget);
+  if (!summaryRes.ok) return null;
 
-  if (!lockRaw && !summaryRaw && !ledgerRaw) {
+  const lockRes = readSingleFdBoundedText(runRealDir, 'lock.json', budget);
+  if (!lockRes.ok) return null;
+
+  const progLockRes = readSingleFdBoundedText(runRealDir, 'program.lock.json', budget);
+  if (!progLockRes.ok) return null;
+
+  const ledgerRes = readSingleFdBoundedText(runRealDir, 'ledger.jsonl', budget);
+  if (!ledgerRes.ok) return null;
+
+  if (!summaryRes.exists && !ledgerRes.exists) {
     return null;
   }
 
-  let lockObj: Record<string, unknown> | null = null;
-  if (lockRaw) {
-    try {
-      const parsed = JSON.parse(lockRaw) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        lockObj = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // 손상 파일 무시
-    }
-  }
+  const declaredProjects: string[] = [];
 
   let summaryObj: Record<string, unknown> | null = null;
-  if (summaryRaw) {
-    try {
-      const parsed = JSON.parse(summaryRaw) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        summaryObj = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // 손상 파일 무시
+  if (summaryRes.exists) {
+    summaryObj = parsePlainJsonObject(summaryRes.content ?? '');
+    if (!summaryObj) return null;
+    const summaryProject = typeof summaryObj.project === 'string' ? summaryObj.project : null;
+    if (summaryProject !== TARGET_RSI_PROJECT) {
+      return null;
     }
+    declaredProjects.push(summaryProject);
+  }
+
+  let lockObj: Record<string, unknown> | null = null;
+  if (lockRes.exists) {
+    const parsedLock = parsePlainJsonObject(lockRes.content ?? '');
+    if (!parsedLock) return null;
+    const lp = extractLockProject(parsedLock);
+    if (!lp.valid || lp.project !== TARGET_RSI_PROJECT) {
+      return null;
+    }
+    declaredProjects.push(lp.project);
+    lockObj = parsedLock;
+  }
+
+  if (progLockRes.exists) {
+    const parsedProgLock = parsePlainJsonObject(progLockRes.content ?? '');
+    if (!parsedProgLock) return null;
+    const plp = extractLockProject(parsedProgLock);
+    if (!plp.valid || plp.project !== TARGET_RSI_PROJECT) {
+      return null;
+    }
+    declaredProjects.push(plp.project);
+    if (!lockObj) lockObj = parsedProgLock;
   }
 
   const ledgerRecords: Array<Record<string, unknown>> = [];
-  if (ledgerRaw) {
-    for (const line of ledgerRaw.split(/\r?\n/)) {
+  if (ledgerRes.exists) {
+    const ledgerProjectSet = new Set<string>();
+    for (const line of (ledgerRes.content ?? '').split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          ledgerRecords.push(parsed as Record<string, unknown>);
+      const rec = parsePlainJsonObject(trimmed);
+      if (!rec) return null;
+      if ('project' in rec) {
+        if (typeof rec.project !== 'string' || rec.project !== TARGET_RSI_PROJECT) {
+          return null;
         }
-      } catch {
-        // 손상 줄 무시
+        ledgerProjectSet.add(rec.project);
       }
+      ledgerRecords.push(rec);
     }
+    if (ledgerProjectSet.size !== 1 || !ledgerProjectSet.has(TARGET_RSI_PROJECT)) {
+      return null;
+    }
+    declaredProjects.push(TARGET_RSI_PROJECT);
+  }
+
+  if (
+    declaredProjects.length === 0 ||
+    declaredProjects.some((proj) => proj !== TARGET_RSI_PROJECT)
+  ) {
+    return null;
   }
 
   const startRec = ledgerRecords.find((r) => r.type === 'run_start') ?? null;
   const endRec = ledgerRecords.find((r) => r.type === 'run_end') ?? null;
   const iterRecs = ledgerRecords.filter((r) => r.type === 'iteration');
 
-  const lockContract =
-    lockObj && typeof lockObj.contract === 'object' && lockObj.contract !== null
-      ? (lockObj.contract as Record<string, unknown>)
-      : null;
-
-  const detectedProject =
-    (typeof summaryObj?.project === 'string' ? summaryObj.project : null) ??
-    (typeof lockContract?.project === 'string' ? lockContract.project : null) ??
-    (typeof startRec?.project === 'string' ? startRec.project : null);
-
-  if (detectedProject !== TARGET_RSI_PROJECT) {
-    return null;
-  }
-
   const baselineObj =
     startRec && typeof startRec.baseline === 'object' && startRec.baseline !== null
       ? (startRec.baseline as Record<string, unknown>)
       : null;
 
-  const initialScore =
-    toFiniteOrNull(summaryObj?.initialScore) ??
-    toFiniteOrNull(endRec?.initialScore) ??
-    toFiniteOrNull(baselineObj?.train);
-
-  const finalScore =
-    toFiniteOrNull(summaryObj?.finalScore) ??
-    toFiniteOrNull(endRec?.finalScore) ??
-    initialScore;
-
-  const totalImprovement =
-    toFiniteOrNull(summaryObj?.totalImprovement) ??
-    (initialScore !== null && finalScore !== null
-      ? Number((finalScore - initialScore).toFixed(4))
-      : null);
-
-  const initialHoldoutScore =
-    toFiniteOrNull(summaryObj?.initialHoldoutScore) ??
-    toFiniteOrNull(endRec?.initialHoldoutScore) ??
-    toFiniteOrNull(baselineObj?.holdout);
-
-  const finalHoldoutScore =
-    toFiniteOrNull(summaryObj?.finalHoldoutScore) ??
-    toFiniteOrNull(endRec?.finalHoldoutScore) ??
-    initialHoldoutScore;
-
-  const iterations: ExternalRsiIterationSummary[] = iterRecs.map((rec, idx) => {
+  const steps: ExternalRsiStepSummary[] = iterRecs.map((rec, idx) => {
     const scores =
       typeof rec.scores === 'object' && rec.scores !== null
         ? (rec.scores as Record<string, unknown>)
         : null;
+    const rawIter = toFiniteOrNull(rec.iteration);
+    const iteration =
+      rawIter !== null && Number.isInteger(rawIter) && rawIter >= 0 ? rawIter : idx + 1;
+    const action = toSafeCodeOrNull(rec.action)?.toUpperCase() ?? 'UNKNOWN';
+    const reasonCode = toSafeCodeOrNull(rec.reasonCode);
+    const trainScore = toFiniteOrNull(scores?.trainAfter ?? scores?.train ?? rec.trainScore);
+    const holdoutScore = toFiniteOrNull(scores?.holdout ?? rec.holdoutScore);
     return {
-      iteration: toFiniteOrNull(rec.iteration) ?? idx + 1,
-      nodeId: toCleanStringOrNull(rec.nodeId, sensitiveDirs),
-      parentNodeId: toCleanStringOrNull(rec.parentNodeId, sensitiveDirs),
-      hypothesis:
-        toCleanStringOrNull(rec.hypothesis, sensitiveDirs) ?? `반복 #${idx + 1}`,
-      action: toCleanStringOrNull(rec.action, sensitiveDirs) ?? 'UNKNOWN',
-      reasonCode: toCleanStringOrNull(rec.reasonCode, sensitiveDirs),
-      trainScore: toFiniteOrNull(scores?.trainAfter ?? scores?.train),
-      trainDelta: toFiniteOrNull(scores?.trainDelta),
-      holdoutScore: toFiniteOrNull(scores?.holdout),
-      holdoutDelta: toFiniteOrNull(scores?.holdoutDelta),
-      loggedAt: toCleanStringOrNull(rec.loggedAtKst ?? rec.loggedAt, sensitiveDirs),
+      iteration,
+      action,
+      reasonCode,
+      trainScore,
+      holdoutScore,
     };
   });
 
-  const keptCount =
-    toFiniteOrNull(summaryObj?.keptCount) ??
-    toFiniteOrNull(endRec?.keptCount) ??
-    iterations.filter((it) => it.action === 'KEEP').length;
+  const baselineTrainScore =
+    toFiniteOrNull(summaryObj?.baselineTrainScore) ??
+    toFiniteOrNull(summaryObj?.initialScore) ??
+    toFiniteOrNull(endRec?.initialScore) ??
+    toFiniteOrNull(baselineObj?.train);
 
-  const revertedCount =
-    toFiniteOrNull(summaryObj?.revertedCount) ??
-    toFiniteOrNull(endRec?.revertedCount) ??
-    iterations.filter((it) => it.action !== 'KEEP' && it.action !== 'ERROR').length;
+  const keptStepTrainScores = steps
+    .filter((s) => s.action === 'KEEP' && s.trainScore !== null)
+    .map((s) => s.trainScore as number);
+  const maxStepTrain =
+    keptStepTrainScores.length > 0 ? Math.max(...keptStepTrainScores) : null;
 
-  const errorCount =
-    toFiniteOrNull(summaryObj?.errorCount) ??
-    toFiniteOrNull(endRec?.errorCount) ??
-    iterations.filter((it) => it.action === 'ERROR').length;
+  const bestTrainScore =
+    toFiniteOrNull(summaryObj?.bestTrainScore) ??
+    toFiniteOrNull(summaryObj?.finalScore) ??
+    toFiniteOrNull(endRec?.finalScore) ??
+    (baselineTrainScore !== null && maxStepTrain !== null
+      ? Math.max(baselineTrainScore, maxStepTrain)
+      : maxStepTrain ?? baselineTrainScore);
 
-  const iterationsRun =
-    toFiniteOrNull(summaryObj?.iterationsRun) ?? iterations.length;
+  const baselineHoldoutScore =
+    toFiniteOrNull(summaryObj?.baselineHoldoutScore) ??
+    toFiniteOrNull(summaryObj?.initialHoldoutScore) ??
+    toFiniteOrNull(endRec?.initialHoldoutScore) ??
+    toFiniteOrNull(baselineObj?.holdout);
 
-  let rawDigest: string | null = null;
-  if (digestTxtRaw) {
-    rawDigest = digestTxtRaw.trim();
-  } else if (digestJsonRaw) {
-    try {
-      const dj = JSON.parse(digestJsonRaw) as Record<string, unknown>;
-      if (typeof dj?.digest === 'string') rawDigest = dj.digest;
-    } catch {
-      // 무시
+  const keptStepHoldouts = steps
+    .filter((s) => s.action === 'KEEP' && s.holdoutScore !== null)
+    .map((s) => s.holdoutScore as number);
+  const lastKeptHoldout =
+    keptStepHoldouts.length > 0 ? keptStepHoldouts[keptStepHoldouts.length - 1]! : null;
+
+  const bestHoldoutScore =
+    toFiniteOrNull(summaryObj?.bestHoldoutScore) ??
+    toFiniteOrNull(summaryObj?.finalHoldoutScore) ??
+    toFiniteOrNull(endRec?.finalHoldoutScore) ??
+    lastKeptHoldout ??
+    baselineHoldoutScore;
+
+  const keptCount = Math.max(
+    0,
+    Math.floor(
+      toFiniteOrNull(summaryObj?.keptCount) ??
+        toFiniteOrNull(endRec?.keptCount) ??
+        steps.filter((s) => s.action === 'KEEP').length,
+    ),
+  );
+
+  const revertedCount = Math.max(
+    0,
+    Math.floor(
+      toFiniteOrNull(summaryObj?.revertedCount) ??
+        toFiniteOrNull(endRec?.revertedCount) ??
+        steps.filter((s) => s.action !== 'KEEP' && s.action !== 'ERROR').length,
+    ),
+  );
+
+  const errorCount = Math.max(
+    0,
+    Math.floor(
+      toFiniteOrNull(summaryObj?.errorCount) ??
+        toFiniteOrNull(endRec?.errorCount) ??
+        steps.filter((s) => s.action === 'ERROR').length,
+    ),
+  );
+
+  const rawStatus = toSafeCodeOrNull(
+    summaryObj?.status ?? endRec?.status ?? summaryObj?.stopReason ?? endRec?.stopReason,
+  );
+  const status = rawStatus
+    ? rawStatus.toUpperCase()
+    : endRec || summaryObj?.endedAt
+      ? 'COMPLETED'
+      : 'IN_PROGRESS';
+
+  const verified =
+    typeof summaryObj?.verified === 'boolean'
+      ? summaryObj.verified
+      : typeof endRec?.verified === 'boolean'
+        ? endRec.verified
+        : steps.some((s) => s.action === 'KEEP' && s.reasonCode === 'SCORE_IMPROVED_AND_VERIFIED') ||
+          (errorCount === 0 && (endRec !== null || summaryObj?.endedAt !== undefined));
+
+  const createdAt = toSafeTimestampOrNull(
+    summaryObj?.createdAt ??
+      summaryObj?.startedAt ??
+      startRec?.startedAtKst ??
+      startRec?.startedAt ??
+      endRec?.endedAtKst ??
+      endRec?.endedAt,
+  );
+
+  const metricDeltas: Record<string, number> = {};
+  if (baselineTrainScore !== null && bestTrainScore !== null) {
+    metricDeltas.trainDelta = Number((bestTrainScore - baselineTrainScore).toFixed(4));
+  }
+  if (baselineHoldoutScore !== null && bestHoldoutScore !== null) {
+    metricDeltas.holdoutDelta = Number((bestHoldoutScore - baselineHoldoutScore).toFixed(4));
+  }
+  const rawDeltas =
+    (summaryObj && typeof summaryObj.metricDeltas === 'object' && summaryObj.metricDeltas !== null
+      ? (summaryObj.metricDeltas as Record<string, unknown>)
+      : null) ??
+    (endRec && typeof endRec.metricDeltas === 'object' && endRec.metricDeltas !== null
+      ? (endRec.metricDeltas as Record<string, unknown>)
+      : null);
+  if (rawDeltas && !Array.isArray(rawDeltas)) {
+    for (const [k, v] of Object.entries(rawDeltas)) {
+      if (SAFE_METRIC_KEY_RE.test(k) && typeof v === 'number' && Number.isFinite(v)) {
+        metricDeltas[k] = v;
+      }
     }
-  } else if (typeof summaryObj?.digest === 'string') {
-    rawDigest = summaryObj.digest;
   }
 
   const runId =
-    toCleanStringOrNull(summaryObj?.runId ?? lockObj?.runId ?? startRec?.runId, sensitiveDirs) ??
-    redactSecretsAndHostPaths(fallbackName, sensitiveDirs);
+    toSafeIdOrNull(summaryObj?.runId ?? lockObj?.runId ?? startRec?.runId) ??
+    toSafeIdOrNull(fallbackName);
+  if (!runId) {
+    return null;
+  }
 
-  const stopReason = toCleanStringOrNull(
-    summaryObj?.stopReason ?? endRec?.stopReason,
-    sensitiveDirs,
+  const lineageId = toSafeIdOrNull(
+    summaryObj?.lineageId ?? startRec?.lineageId ?? endRec?.lineageId,
   );
-
-  const fallbackDigest = `${TARGET_RSI_PROJECT} (${runId}): 점수 ${String(initialScore ?? '-')} -> ${String(finalScore ?? '-')} (KEEP ${keptCount}/${iterationsRun}, 종료=${stopReason ?? 'IN_PROGRESS'})`;
-  const digest = redactSecretsAndHostPaths(rawDigest || fallbackDigest, sensitiveDirs);
 
   return {
     runId,
-    lineageId: toCleanStringOrNull(
-      summaryObj?.lineageId ?? startRec?.lineageId ?? endRec?.lineageId,
-      sensitiveDirs,
-    ),
-    project: TARGET_RSI_PROJECT,
-    branch: toCleanStringOrNull(summaryObj?.branch ?? startRec?.branch, sensitiveDirs),
-    trustedBaseSha: toCleanStringOrNull(
-      summaryObj?.trustedBaseSha ?? lockObj?.trustedBaseSha ?? startRec?.trustedBaseSha,
-      sensitiveDirs,
-    ),
-    finalHeadSha: toCleanStringOrNull(
-      summaryObj?.finalHeadSha ?? endRec?.finalHeadSha ?? startRec?.startSha,
-      sensitiveDirs,
-    ),
-    lockSha256: toCleanStringOrNull(
-      summaryObj?.lockSha256 ?? lockObj?.lockSha256 ?? startRec?.lockSha256,
-      sensitiveDirs,
-    ),
-    sandbox: toCleanStringOrNull(summaryObj?.sandbox ?? startRec?.sandbox, sensitiveDirs),
-    startedAt: toCleanStringOrNull(
-      summaryObj?.startedAt ?? startRec?.startedAtKst ?? startRec?.startedAt,
-      sensitiveDirs,
-    ),
-    endedAt: toCleanStringOrNull(
-      summaryObj?.endedAt ?? endRec?.endedAtKst ?? endRec?.endedAt,
-      sensitiveDirs,
-    ),
-    stopReason,
-    initialScore,
-    finalScore,
-    totalImprovement,
-    initialHoldoutScore,
-    finalHoldoutScore,
-    iterationsRun,
+    status,
+    lineageId,
+    baselineTrainScore,
+    bestTrainScore,
+    baselineHoldoutScore,
+    bestHoldoutScore,
     keptCount,
     revertedCount,
     errorCount,
-    digest,
-    iterations,
+    verified,
+    createdAt,
+    metricDeltas,
+    steps,
   };
 }
 
 /**
  * 로컬 `bwrap` RSI 등반 기록 디렉터리에서 `krdn/gon-stock03` 항목만 안전 파싱해 반환한다.
  */
-export function readLocalRsiRuns(options: { rsiDir?: string } = {}): ExternalRsiRunEntry[] {
+export function readLocalRsiRuns(
+  options: { rsiDir?: string; onStats?: (stats: RsiReadTraversalStats) => void } = {},
+): ExternalRsiRunEntry[] {
   const configuredDir =
-    options.rsiDir ??
-    (process.env.GON_ORCA_RSI_DIR && process.env.GON_ORCA_RSI_DIR.trim().length > 0
-      ? process.env.GON_ORCA_RSI_DIR.trim()
-      : path.join(os.homedir(), '.local', 'state', 'gon-orca-bots', 'rsi'));
+    options.rsiDir && options.rsiDir.trim().length > 0
+      ? options.rsiDir.trim()
+      : path.join(os.homedir(), '.local', 'state', 'gon-orca-bots', 'rsi');
 
   const absBase = path.resolve(configuredDir);
   const baseStat = lstatSync(absBase, { throwIfNoEntry: false });
   if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+    options.onStats?.({ scannedDirs: 0, bytesRead: 0 });
     return [];
   }
 
@@ -381,29 +522,41 @@ export function readLocalRsiRuns(options: { rsiDir?: string } = {}): ExternalRsi
   try {
     realBase = realpathSync(absBase);
   } catch {
+    options.onStats?.({ scannedDirs: 0, bytesRead: 0 });
     return [];
   }
 
-  const sensitiveDirs = [realBase, absBase];
   let dirEntries;
   try {
     dirEntries = readdirSync(realBase, { withFileTypes: true });
   } catch {
+    options.onStats?.({ scannedDirs: 0, bytesRead: 0 });
     return [];
   }
 
+  const candidateEntries = dirEntries
+    .filter(
+      (entry) =>
+        Boolean(entry.name) &&
+        !entry.name.startsWith('.') &&
+        !entry.name.includes('..') &&
+        !entry.name.includes('/') &&
+        !entry.name.includes('\\') &&
+        !entry.isSymbolicLink() &&
+        entry.isDirectory(),
+    )
+    .sort((a, b) => b.name.localeCompare(a.name));
+
+  const budget: TraversalBudget = {
+    remainingBytes: MAX_RSI_TOTAL_READ_BYTES,
+    bytesRead: 0,
+  };
+  let scannedDirs = 0;
   const results: ExternalRsiRunEntry[] = [];
-  for (const entry of dirEntries) {
-    if (
-      !entry.name ||
-      entry.name.startsWith('.') ||
-      entry.name.includes('..') ||
-      entry.name.includes('/') ||
-      entry.name.includes('\\') ||
-      entry.isSymbolicLink() ||
-      !entry.isDirectory()
-    ) {
-      continue;
+
+  for (const entry of candidateEntries) {
+    if (scannedDirs >= MAX_RSI_SCAN_DIRS || budget.remainingBytes <= 0) {
+      break;
     }
 
     const candidateSub = path.join(realBase, entry.name);
@@ -422,15 +575,18 @@ export function readLocalRsiRuns(options: { rsiDir?: string } = {}): ExternalRsi
       continue;
     }
 
-    const parsed = parseSingleRunDirectory(realSub, entry.name, sensitiveDirs);
+    scannedDirs += 1;
+    const parsed = parseSingleRunDirectory(realSub, entry.name, budget);
     if (parsed) {
       results.push(parsed);
     }
   }
 
+  options.onStats?.({ scannedDirs, bytesRead: budget.bytesRead });
+
   results.sort((a, b) => {
-    const tA = a.startedAt ?? a.runId;
-    const tB = b.startedAt ?? b.runId;
+    const tA = a.createdAt ?? a.runId;
+    const tB = b.createdAt ?? b.runId;
     return tB.localeCompare(tA);
   });
 

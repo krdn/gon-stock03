@@ -20,6 +20,7 @@ import type {
   StrategyGenomeV1,
   WalkForwardReport,
 } from '../../shared/quant/types.ts';
+import type { WalkForwardConfig } from '../../shared/quant/splits.ts';
 
 /** 허용 연구 데이터셋 식별자(화이트리스트). */
 export type ResearchDatasetId = 'synthetic-regime-benchmark' | 'observed-daily-local';
@@ -134,16 +135,64 @@ export class ResearchHttpError extends Error {
 
 /**
  * Fail-Closed 위험 정지 판정기.
- * `getRiskHalted()`가 예외 없이 엄격히 `=== false`를 반환한 경우에만 정상(`false`)으로 인정하고,
+ * `getRiskHalted(barIndex)`가 예외 없이 엄격히 `=== false`를 반환한 경우에만 정상(`false`)으로 인정하고,
  * `true`, 예외 throw, `undefined`, `null`, 비-불리언 반환은 모두 위험 정지(`true`)로 간주한다.
  */
-export function isRiskHaltedFailClosed(getRiskHalted: () => unknown): boolean {
+export function isRiskHaltedFailClosed(
+  getRiskHalted: (barIndex?: number) => unknown,
+  barIndex?: number,
+): boolean {
   try {
-    const result = getRiskHalted();
+    const result = barIndex === undefined ? getRiskHalted() : getRiskHalted(barIndex);
     return result !== false;
   } catch {
     return true;
   }
+}
+
+/**
+ * 부팅 시 절대 503 격하 없이 즉시 throw해야 하는 보안 격리 위반 예외인지 판별한다.
+ */
+export function isResearchSecurityError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 'FORBIDDEN_SHARED_WORKSPACE_DB' || code === 'FORBIDDEN_PROMOTION_STAGE';
+}
+
+/**
+ * 연구 워커와 승격 심사기가 공유하는 개발 구간 Expanding Purged WFO 기본 설정을 생성한다.
+ */
+export function buildResearchWfoConfig(totalDevBars: number): WalkForwardConfig {
+  if (totalDevBars >= 600) {
+    return {
+      minTrainBars: 260,
+      testBars: 100,
+      stepBars: 100,
+      purgeBars: 5,
+      embargoBars: 5,
+      holdoutBars: 0,
+    };
+  }
+  if (totalDevBars >= 320) {
+    return {
+      minTrainBars: 160,
+      testBars: 55,
+      stepBars: 55,
+      purgeBars: 5,
+      embargoBars: 5,
+      holdoutBars: 0,
+    };
+  }
+  const minTrainBars = Math.max(60, Math.floor(totalDevBars * 0.5));
+  const testBars = Math.max(25, Math.floor(totalDevBars * 0.2));
+  return {
+    minTrainBars,
+    testBars,
+    stepBars: testBars,
+    purgeBars: 5,
+    embargoBars: 5,
+    holdoutBars: 0,
+  };
 }
 
 /** 비용 스트레스(×1, ×2, ×3) 매트릭스 요약. */
@@ -190,7 +239,21 @@ export interface ResearchRunSummary {
   championHoldoutScore: number | null;
   nBudget: number;
   nCumulative: number;
+  evaluationsCount?: number;
   unconstrainedWinner?: boolean;
+}
+
+/** 라운드 완료마다 영속 저장되어 pause/resume 시 이어받는 결정론 체크포인트. */
+export interface ResearchRunCheckpoint {
+  iteration: number;
+  currentGenomeId: string;
+  currentChampionGenomeId: string;
+  currentChampionDetScore: number;
+  currentChampionCumScore: number;
+  currentChampionHoldoutScore: number | null;
+  unconstrainedWinnerFlag: boolean;
+  triedHypotheses: string[];
+  seenGenomeIds: string[];
 }
 
 /** 영속화된 연구 라운드 레코드. */
@@ -212,6 +275,7 @@ export interface ResearchRunRecord {
   parentGenomeId: string | null;
   config: Record<string, unknown>;
   progress: ResearchRunProgress;
+  checkpoint: ResearchRunCheckpoint | null;
   summary: ResearchRunSummary | null;
   errorCode: string | null;
   createdAt: string;
@@ -225,6 +289,20 @@ export interface ResearchRunEventRecord {
   eventType: string;
   payload: Record<string, unknown>;
   createdAt: string;
+}
+
+/** 개별 채점 시행에 귀속되는 불변 평가 증거 스냅샷. */
+export interface ResearchTrialEvidenceSnapshot {
+  datasetSha: string;
+  datasetKind: DatasetKind;
+  tradingDays: number;
+  trainDays: number;
+  holdoutDays: number;
+  nBudget: number;
+  nCumulative: number;
+  evaluation: EvaluationResult;
+  wfo: WalkForwardReport;
+  stress: StressMatrixSummary;
 }
 
 /** 연구 시행(trial) 원장 레코드. */
@@ -242,6 +320,8 @@ export interface ResearchTrialRecord {
   metricVector: MetricVector6 | null;
   hardGatesPassed: boolean | null;
   gateFailures: string[];
+  genome: StrategyGenomeV1 | null;
+  trialEvidence: ResearchTrialEvidenceSnapshot | null;
   createdAt: string;
 }
 

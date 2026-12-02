@@ -2,10 +2,10 @@
  * DEMO Shadow Arena 엔진(`server/research/arena-engine.ts`).
  * - 최대 6개 게놈을 전략별 독립 shadow book + 동일 시장 이벤트 테이프에서 동시 토너먼트 실행한다.
  * - `speedMode`('realtime' | 'accelerated' | 'batch')는 테이프 진행 보폭만 다르고,
- *   전체 테이프 완주 시 전 전략 원장·체결·자산곡선·최종 순위의 정규화 SHA-256(`finalLedgerHash`)이
- *   3가지 모드에서 100% 동일하게 산출된다.
- * - `getRiskHalted()`는 Fail-Closed(`=== false` 외 모든 반환값·예외를 차단)로 동작하며,
- *   진행 중 감지 시 `{ seq, type: 'HALT_STOP', barIndex }` 이벤트와 `halted_at_seq`를 영속 기록한다.
+ *   전체 완주 시 `finalLedgerHash` 및 동일 `barIndex` HALT 발동 시 `tapeCursor`·`haltedAtSeq`·
+ *   `HALT_STOP` 제어 이벤트·부분 원장 해시(`partialLedgerHash`)가 3모드에서 100% 일치한다.
+ * - `bundleCache`는 활성 미완료 세션에 한해 LRU 상한(최대 8개)만 유지하며,
+ *   `completed` / `halted` / `cancelled` 종료 전이 및 `dispose()` 시 즉시 정리된다.
  */
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
@@ -25,7 +25,7 @@ import {
   loadResearchDatasetById,
   parseResearchDatasetId,
 } from './datasets.ts';
-import { ResearchStore } from './research-store.ts';
+import type { ResearchStore } from './research-store.ts';
 import {
   ARENA_SPEED_MODES,
   ResearchHttpError,
@@ -40,6 +40,7 @@ import {
 
 const ARENA_INITIAL_CAPITAL = 100_000_000;
 const MAX_ARENA_GENOMES = 6;
+export const MAX_ARENA_BUNDLE_CACHE_SIZE = 8;
 
 const DEFAULT_STEP_BARS: Readonly<Record<ArenaSpeedMode, number>> = {
   realtime: 25,
@@ -117,15 +118,34 @@ function normalizePositionsRecord(raw: Record<string, number> | undefined): Reco
   return out;
 }
 
+function parseOptionalHaltAtBarIndex(raw: unknown, totalBars?: number): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      'haltAtBarIndex는 0 이상의 정수여야 합니다.',
+    );
+  }
+  if (totalBars !== undefined && raw > totalBars) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      `haltAtBarIndex(${raw})가 전체 봉 수(${totalBars})를 초과할 수 없습니다.`,
+    );
+  }
+  return raw;
+}
+
 export interface ArenaEngineOptions {
   store: ResearchStore;
-  getRiskHalted: () => unknown;
+  getRiskHalted: (barIndex?: number) => unknown;
   getWorkspaceDbPath: () => string;
 }
 
 export class ArenaEngine {
   private readonly store: ResearchStore;
-  private readonly getRiskHalted: () => unknown;
+  private readonly getRiskHalted: (barIndex?: number) => unknown;
   private readonly getWorkspaceDbPath: () => string;
   private readonly bundleCache = new Map<string, CachedArenaBundle>();
 
@@ -135,8 +155,22 @@ export class ArenaEngine {
     this.getWorkspaceDbPath = options.getWorkspaceDbPath;
   }
 
+  /**
+   * 현재 메모리에 보유 중인 활성 Arena 번들 캐시 크기를 반환한다.
+   */
+  getBundleCacheSize(): number {
+    return this.bundleCache.size;
+  }
+
+  /**
+   * 엔진 종료 시 모든 캐시된 Arena 시뮬레이션 번들을 즉시 해제한다.
+   */
+  dispose(): void {
+    this.bundleCache.clear();
+  }
+
   private assertNotHaltedForStart(): void {
-    if (isRiskHaltedFailClosed(this.getRiskHalted)) {
+    if (isRiskHaltedFailClosed(this.getRiskHalted, 0)) {
       throw new ResearchHttpError(
         409,
         'RISK_HALTED_BLOCKED',
@@ -146,13 +180,23 @@ export class ArenaEngine {
     }
   }
 
-  private getOrComputeBundle(session: {
-    id: string;
-    datasetId: ResearchArenaSessionRecord['datasetId'];
-    genomeIds: readonly string[];
-  }): CachedArenaBundle {
+  private getOrComputeBundle(
+    session: {
+      id: string;
+      datasetId: ResearchArenaSessionRecord['datasetId'];
+      datasetSha?: string;
+      genomeIds: readonly string[];
+    },
+    retainInCache = true,
+  ): CachedArenaBundle {
     const cached = this.bundleCache.get(session.id);
-    if (cached) return cached;
+    if (cached) {
+      if (retainInCache) {
+        this.bundleCache.delete(session.id);
+        this.bundleCache.set(session.id, cached);
+      }
+      return cached;
+    }
 
     const loaded = loadResearchDatasetById(session.datasetId, this.getWorkspaceDbPath());
     if (!loaded.universe || loaded.universe.dates.length < 60 || loaded.universe.assets.length === 0) {
@@ -163,6 +207,17 @@ export class ArenaEngine {
       );
     }
     const universe = loaded.universe;
+    if (
+      typeof session.datasetSha === 'string' &&
+      session.datasetSha.length > 0 &&
+      (universe.datasetSha ?? loaded.summary.datasetSha ?? '') !== session.datasetSha
+    ) {
+      throw new ResearchHttpError(
+        409,
+        'DATASET_SHA_MISMATCH',
+        'Arena 세션의 datasetSha와 현재 데이터셋 해시가 일치하지 않습니다.',
+      );
+    }
 
     const strategies: CachedStrategySimulation[] = session.genomeIds.map((gid) => {
       const rec = this.store.getGenomeOrThrow(gid);
@@ -180,20 +235,29 @@ export class ArenaEngine {
     });
 
     const bundle: CachedArenaBundle = { universe, strategies };
-    this.bundleCache.set(session.id, bundle);
+    if (retainInCache) {
+      while (this.bundleCache.size >= MAX_ARENA_BUNDLE_CACHE_SIZE) {
+        const oldestKey = this.bundleCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.bundleCache.delete(oldestKey);
+      }
+      this.bundleCache.set(session.id, bundle);
+    }
     return bundle;
   }
 
   /**
    * 주어진 테이프 커서(`0 <= cursor <= totalBars`) 시점의 전 전략 shadow book 순위표와
-   * 완주 시 정규화 원장 해시(`finalLedgerHash`)를 결정론적으로 산출한다.
+   * 정규화 원장 해시(`ledgerHash` / 완주 시 `finalLedgerHash`)를 결정론적으로 산출한다.
    */
   private projectAtCursor(
     bundle: CachedArenaBundle,
     datasetId: ResearchArenaSessionRecord['datasetId'],
     cursor: number,
+    configuredHaltAtBar: number | null = null,
   ): {
     standings: ArenaStandingEntry[];
+    ledgerHash: string;
     finalLedgerHash: string | null;
     telemetry: Record<string, unknown>;
   } {
@@ -216,6 +280,27 @@ export class ArenaEngine {
       entry: ArenaStandingEntry;
       ledgerSnapshot: Record<string, unknown>;
     }> = [];
+
+    const serializeTrade = (t: SimulationResult['trades'][number]) => ({
+      bar: t.bar,
+      date: t.date,
+      signalDate: t.signalDate,
+      code: t.code,
+      side: t.side,
+      qty: t.qty,
+      referencePrice: t.referencePrice,
+      fillPrice: t.fillPrice,
+      notional: t.notional,
+      positionAfter: t.positionAfter,
+      realizedPnl: t.realizedPnl ?? null,
+      cost: {
+        commission: t.cost.commission,
+        tax: t.cost.tax,
+        slippage: t.cost.slippage,
+        totalCost: t.cost.totalCost,
+        frictionVersion: t.cost.frictionVersion,
+      },
+    });
 
     for (const strat of bundle.strategies) {
       const sim = strat.simulation;
@@ -242,26 +327,24 @@ export class ArenaEngine {
           entry: zeroEntry,
           ledgerSnapshot: {
             genomeId: strat.requestedGenomeId,
+            evaluatedGenomeId: strat.boundGenome.id,
             initialCapital: ARENA_INITIAL_CAPITAL,
             finalEquity: ARENA_INITIAL_CAPITAL,
             finalCash: ARENA_INITIAL_CAPITAL,
             finalPositions: {},
-            trades: [],
+            totalCommission: 0,
+            totalTax: 0,
+            totalSlippage: 0,
+            totalCost: 0,
             equityCurve: [],
+            trades: [],
           },
         });
         continue;
       }
 
       if (clampedCursor === totalBars) {
-        const fullEval = evaluateSimulation(sim, {
-          nBudget: nStrategies,
-          nCumulative: Math.max(nStrategies, this.store.countCumulativeTrials()),
-          ruleComplexityCount: strat.boundGenome.risk.unconstrained
-            ? 0
-            : strat.boundGenome.risk.rules.length,
-        });
-        // 모드 간 100% 동일 순위·해시 보장을 위해 순위·원장 점수는 세션 고정 nBudget 기준 결정론 점수 사용
+        // 모드 및 외부 누적 시행 수와 무관하게 100% 동일한 결정론 순위·해시 산출
         const arenaDetEval = evaluateSimulation(sim, {
           nBudget: nStrategies,
           nCumulative: nStrategies,
@@ -269,7 +352,6 @@ export class ArenaEngine {
             ? 0
             : strat.boundGenome.risk.rules.length,
         });
-        void fullEval;
 
         const positions = normalizePositionsRecord(sim.finalPositions);
         const cash = sim.finalCash ?? ARENA_INITIAL_CAPITAL;
@@ -306,39 +388,21 @@ export class ArenaEngine {
             totalSlippage: sim.totalSlippage,
             totalCost: sim.totalCost,
             equityCurve: sim.equityCurve,
-            trades: sim.trades.map((t) => ({
-              bar: t.bar,
-              date: t.date,
-              signalDate: t.signalDate,
-              code: t.code,
-              side: t.side,
-              qty: t.qty,
-              referencePrice: t.referencePrice,
-              fillPrice: t.fillPrice,
-              notional: t.notional,
-              positionAfter: t.positionAfter,
-              realizedPnl: t.realizedPnl ?? null,
-              cost: {
-                commission: t.cost.commission,
-                tax: t.cost.tax,
-                slippage: t.cost.slippage,
-                totalCost: t.cost.totalCost,
-                frictionVersion: t.cost.frictionVersion,
-              },
-            })),
+            trades: sim.trades.map(serializeTrade),
           },
         });
         continue;
       }
 
-      // 부분 진행 커서(0 < clampedCursor < totalBars): 체결 원장 prefix를 독립 재검산하여 정확한 현금·보유수량·자본 산출
+      // 부분 진행 커서(0 < clampedCursor < totalBars): 체결 원장 prefix 재검산 및 부분 원장 스냅샷 구성
       const prefixTrades = sim.trades.filter((t) => t.bar < clampedCursor);
       const replay = replaySpotLedgerFromTrades({
         initialCash: sim.initialCapital,
         trades: prefixTrades,
         finalMarkPrices: markPricesAtCursor,
       });
-      const currentEquity = sim.equityCurve[clampedCursor - 1] ?? replay.replayedEquity ?? sim.initialCapital;
+      const currentEquity =
+        sim.equityCurve[clampedCursor - 1] ?? replay.replayedEquity ?? sim.initialCapital;
       const cash = replay.replayedCash ?? sim.initialCapital;
       const positions = normalizePositionsRecord(replay.replayedPositions);
 
@@ -350,7 +414,16 @@ export class ArenaEngine {
         prefixReturns.push(prev > 0 ? curr / prev - 1 : 0);
       }
       const stats = computeDrawdownAndCvar(prefixReturns);
-      const totalCost = prefixTrades.reduce((acc, t) => acc + t.cost.totalCost, 0);
+      let totalCommission = 0;
+      let totalTax = 0;
+      let totalSlippage = 0;
+      let totalCost = 0;
+      for (const t of prefixTrades) {
+        totalCommission += t.cost.commission;
+        totalTax += t.cost.tax;
+        totalSlippage += t.cost.slippage;
+        totalCost += t.cost.totalCost;
+      }
 
       rawEntries.push({
         entry: {
@@ -371,7 +444,20 @@ export class ArenaEngine {
           hardGatesPassed: false,
           totalScore: 0,
         },
-        ledgerSnapshot: {},
+        ledgerSnapshot: {
+          genomeId: strat.requestedGenomeId,
+          evaluatedGenomeId: strat.boundGenome.id,
+          initialCapital: sim.initialCapital,
+          finalEquity: currentEquity,
+          finalCash: cash,
+          finalPositions: positions,
+          totalCommission,
+          totalTax,
+          totalSlippage,
+          totalCost,
+          equityCurve: prefixCurves,
+          trades: prefixTrades.map(serializeTrade),
+        },
       });
     }
 
@@ -390,21 +476,22 @@ export class ArenaEngine {
       rank: idx + 1,
     }));
 
-    let finalLedgerHash: string | null = null;
-    if (clampedCursor === totalBars) {
-      const sortedSnapshots = [...rawEntries]
-        .map((r) => r.ledgerSnapshot)
-        .sort((a, b) => String(a.genomeId).localeCompare(String(b.genomeId)));
-      finalLedgerHash = canonicalJsonSha256({
-        schemaVersion: 'arena-final-ledger/1',
-        datasetId,
-        datasetKind: bundle.universe.datasetKind,
-        datasetSha: bundle.universe.datasetSha ?? '',
-        totalBars,
-        strategies: sortedSnapshots,
-        standings,
-      }).sha256;
-    }
+    const sortedSnapshots = [...rawEntries]
+      .map((r) => r.ledgerSnapshot)
+      .sort((a, b) => String(a.genomeId).localeCompare(String(b.genomeId)));
+
+    const ledgerHash = canonicalJsonSha256({
+      schemaVersion: 'arena-final-ledger/1',
+      datasetId,
+      datasetKind: bundle.universe.datasetKind,
+      datasetSha: bundle.universe.datasetSha ?? '',
+      barIndex: clampedCursor,
+      totalBars,
+      strategies: sortedSnapshots,
+      standings,
+    }).sha256;
+
+    const finalLedgerHash = clampedCursor === totalBars ? ledgerHash : null;
 
     const currentDate =
       clampedCursor > 0
@@ -413,6 +500,7 @@ export class ArenaEngine {
 
     return {
       standings,
+      ledgerHash,
       finalLedgerHash,
       telemetry: {
         currentBarIndex: clampedCursor,
@@ -420,6 +508,9 @@ export class ArenaEngine {
         progressPct: Number(((clampedCursor / totalBars) * 100).toFixed(2)),
         currentDate,
         leaderGenomeId: standings[0]?.genomeId ?? null,
+        ledgerHash,
+        ...(clampedCursor < totalBars ? { partialLedgerHash: ledgerHash } : {}),
+        ...(configuredHaltAtBar !== null ? { haltAtBarIndex: configuredHaltAtBar } : {}),
       },
     };
   }
@@ -431,6 +522,7 @@ export class ArenaEngine {
     genomeIds?: unknown;
     datasetId?: unknown;
     speedMode?: unknown;
+    haltAtBarIndex?: unknown;
   }): ResearchArenaSessionRecord {
     this.assertNotHaltedForStart();
 
@@ -495,10 +587,16 @@ export class ArenaEngine {
       );
     }
 
+    const haltAtBarIndex = parseOptionalHaltAtBarIndex(
+      input.haltAtBarIndex,
+      loaded.universe.dates.length,
+    );
+
     const id = `arena-${randomUUID()}`;
     const now = new Date().toISOString();
-    const bundle = this.getOrComputeBundle({ id, datasetId, genomeIds });
-    const initialProj = this.projectAtCursor(bundle, datasetId, 0);
+    const datasetSha = loaded.universe.datasetSha ?? loaded.summary.datasetSha ?? '';
+    const bundle = this.getOrComputeBundle({ id, datasetId, datasetSha, genomeIds }, true);
+    const initialProj = this.projectAtCursor(bundle, datasetId, 0, haltAtBarIndex);
 
     const initialEvents: ArenaEventEntry[] = [
       {
@@ -506,7 +604,11 @@ export class ArenaEngine {
         type: 'ARENA_STARTED',
         barIndex: 0,
         date: bundle.universe.dates[0] ?? null,
-        detail: { speedMode, genomeCount: genomeIds.length },
+        detail: {
+          speedMode,
+          genomeCount: genomeIds.length,
+          ...(haltAtBarIndex !== null ? { haltAtBarIndex } : {}),
+        },
         at: now,
       },
     ];
@@ -515,7 +617,7 @@ export class ArenaEngine {
       id,
       datasetId,
       datasetKind: bundle.universe.datasetKind,
-      datasetSha: bundle.universe.datasetSha ?? loaded.summary.datasetSha ?? '',
+      datasetSha,
       speedMode,
       state: 'ready',
       revision: 1,
@@ -535,16 +637,19 @@ export class ArenaEngine {
   }
 
   /**
-   * Arena 테이프를 한 스텝 전진시킨다.
-   * 진행 전·진행 중 `getRiskHalted()`가 엄격 `=== false`가 아니면 즉시 `HALT_STOP` 이벤트를 남기고
-   * `state = 'halted'`로 영속 정지시킨 뒤 `409 RISK_HALTED_BLOCKED`를 반환한다.
+   * Arena 테이프를 전진시킨다.
+   * - 각 봉 경계(`barIndex`)마다 `getRiskHalted(barIndex)`(Fail-Closed `!== false`) 및 `haltAtBarIndex` 제어 조건을 검사한다.
+   * - 동일 `barIndex`에서 HALT가 발동하면 배속 모드(`realtime`/`accelerated`/`batch`)와 무관하게
+   *   정확히 동일한 `tapeCursor`, 테이프 결정론 `haltedAtSeq`(`barIndex + 2`), `{ seq, type: 'HALT_STOP', barIndex }`,
+   *   순위표 및 부분 원장 해시(`partialLedgerHash`)로 정지하며 `bundleCache`에서 즉시 제거한다.
    */
   stepArena(
     arenaId: string,
-    input: { bars?: unknown; expectedRevision?: unknown } = {},
+    input: { bars?: unknown; expectedRevision?: unknown; haltAtBarIndex?: unknown } = {},
   ): ResearchArenaSessionRecord {
     const session = this.store.getArenaSessionOrThrow(arenaId);
 
+    let casRevision = session.revision;
     if (input.expectedRevision !== undefined) {
       if (
         typeof input.expectedRevision !== 'number' ||
@@ -565,6 +670,7 @@ export class ArenaEngine {
           { expectedRevision: input.expectedRevision, currentRevision: session.revision },
         );
       }
+      casRevision = input.expectedRevision;
     }
 
     let stepBars = DEFAULT_STEP_BARS[session.speedMode];
@@ -584,7 +690,19 @@ export class ArenaEngine {
       stepBars = input.bars;
     }
 
+    const storedHaltAtBar =
+      typeof session.telemetry.haltAtBarIndex === 'number' &&
+      Number.isSafeInteger(session.telemetry.haltAtBarIndex)
+        ? session.telemetry.haltAtBarIndex
+        : null;
+    const stepHaltAtBar = parseOptionalHaltAtBarIndex(input.haltAtBarIndex, session.totalBars);
+    const effectiveHaltAtBar =
+      storedHaltAtBar !== null && stepHaltAtBar !== null
+        ? Math.min(storedHaltAtBar, stepHaltAtBar)
+        : storedHaltAtBar ?? stepHaltAtBar;
+
     if (session.state === 'halted') {
+      this.bundleCache.delete(session.id);
       throw new ResearchHttpError(
         409,
         'RISK_HALTED_BLOCKED',
@@ -594,6 +712,7 @@ export class ArenaEngine {
     }
 
     if (session.state === 'cancelled') {
+      this.bundleCache.delete(session.id);
       throw new ResearchHttpError(
         409,
         'INVALID_ARENA_STATE_TRANSITION',
@@ -601,78 +720,114 @@ export class ArenaEngine {
       );
     }
 
-    const haltAtBar = (barIndex: number, bundle: CachedArenaBundle | null): never => {
-      const now = new Date().toISOString();
-      const nextSeq = (session.events[session.events.length - 1]?.seq ?? 0) + 1;
-      const haltEvent: ArenaEventEntry = {
-        seq: nextSeq,
-        type: 'HALT_STOP',
-        barIndex,
-        date: bundle ? (bundle.universe.dates[Math.min(barIndex, bundle.universe.dates.length - 1)] ?? null) : null,
-        detail: { reason: 'RISK_HALTED_BLOCKED' },
-        at: now,
-      };
-      const proj = bundle
-        ? this.projectAtCursor(bundle, session.datasetId, barIndex)
-        : { standings: session.standings, telemetry: session.telemetry };
-
-      const haltedSession = this.store.updateArenaSession({
-        ...session,
-        state: 'halted',
-        revision: session.revision + 1,
-        tapeCursor: barIndex,
-        haltedAtSeq: nextSeq,
-        finalLedgerHash: null,
-        standings: proj.standings,
-        telemetry: proj.telemetry,
-        events: [...session.events, haltEvent],
-        updatedAt: now,
-      });
-
-      throw new ResearchHttpError(
-        409,
-        'RISK_HALTED_BLOCKED',
-        '위험 정지(Fail-Closed)가 감지되어 Arena 세션을 즉시 정지했습니다.',
-        { arena: haltedSession, haltedAtSeq: nextSeq },
-      );
-    };
-
-    if (isRiskHaltedFailClosed(this.getRiskHalted)) {
-      if (session.state === 'completed') {
+    if (session.state === 'completed') {
+      this.bundleCache.delete(session.id);
+      if (isRiskHaltedFailClosed(this.getRiskHalted, session.tapeCursor)) {
         throw new ResearchHttpError(
           409,
           'RISK_HALTED_BLOCKED',
           '위험 정지(Fail-Closed) 상태에서는 Arena 스텝 요청이 차단됩니다.',
         );
       }
-      const bundleForHalt = this.bundleCache.get(session.id) ?? null;
-      return haltAtBar(session.tapeCursor, bundleForHalt);
-    }
-
-    if (session.state === 'completed') {
       return session;
     }
 
-    const bundle = this.getOrComputeBundle(session);
+    const bundle = this.getOrComputeBundle(session, true);
     const totalBars = bundle.universe.dates.length;
-    const targetCursor = Math.min(totalBars, session.tapeCursor + stepBars);
 
+    const haltAtBar = (barIndex: number): never => {
+      const now = new Date().toISOString();
+      const haltSeq = barIndex + 2;
+      const proj = this.projectAtCursor(bundle, session.datasetId, barIndex, effectiveHaltAtBar);
+      const haltDate =
+        barIndex > 0
+          ? (bundle.universe.dates[Math.min(barIndex - 1, totalBars - 1)] ?? null)
+          : (bundle.universe.dates[0] ?? null);
+      const haltEvent: ArenaEventEntry = {
+        seq: haltSeq,
+        type: 'HALT_STOP',
+        barIndex,
+        date: haltDate,
+        detail: {
+          reason: 'RISK_HALTED_BLOCKED',
+          partialLedgerHash: proj.ledgerHash,
+        },
+        at: now,
+      };
+
+      this.bundleCache.delete(session.id);
+
+      const haltedSession = this.store.updateArenaSession(
+        {
+          id: session.id,
+          datasetId: session.datasetId,
+          datasetKind: session.datasetKind,
+          datasetSha: session.datasetSha,
+          speedMode: session.speedMode,
+          state: 'halted',
+          tapeCursor: barIndex,
+          totalBars: session.totalBars,
+          haltedAtSeq: haltSeq,
+          finalLedgerHash: null,
+          genomeIds: session.genomeIds,
+          standings: proj.standings,
+          telemetry: {
+            ...proj.telemetry,
+            partialLedgerHash: proj.ledgerHash,
+          },
+          events: [...session.events, haltEvent],
+          createdAt: session.createdAt,
+          updatedAt: now,
+        },
+        casRevision,
+      );
+
+      throw new ResearchHttpError(
+        409,
+        'RISK_HALTED_BLOCKED',
+        '위험 정지(Fail-Closed)가 감지되어 Arena 세션을 즉시 정지했습니다.',
+        {
+          arena: haltedSession,
+          haltedAtSeq: haltSeq,
+          partialLedgerHash: proj.ledgerHash,
+        },
+      );
+    };
+
+    const shouldHaltAt = (barIndex: number): boolean =>
+      isRiskHaltedFailClosed(this.getRiskHalted, barIndex) ||
+      (effectiveHaltAtBar !== null && barIndex >= effectiveHaltAtBar);
+
+    if (shouldHaltAt(session.tapeCursor)) {
+      return haltAtBar(session.tapeCursor);
+    }
+
+    const targetCursor = Math.min(totalBars, session.tapeCursor + stepBars);
     let cursor = session.tapeCursor;
     while (cursor < targetCursor) {
-      if (isRiskHaltedFailClosed(this.getRiskHalted)) {
-        return haltAtBar(cursor, bundle);
+      if (shouldHaltAt(cursor)) {
+        return haltAtBar(cursor);
       }
       cursor += 1;
     }
 
+    // 목표 봉 경계 도달 시점에도 제어 조건 발동 여부 확인 (예: barIndex === 25/200 경계 일치 시)
+    if (cursor < totalBars && shouldHaltAt(cursor)) {
+      return haltAtBar(cursor);
+    }
+
     const now = new Date().toISOString();
-    const proj = this.projectAtCursor(bundle, session.datasetId, cursor);
+    const proj = this.projectAtCursor(bundle, session.datasetId, cursor, effectiveHaltAtBar);
     const completed = cursor >= totalBars;
 
+    if (completed) {
+      this.bundleCache.delete(session.id);
+    }
+
     const events = [...session.events];
-    let nextSeq = (events[events.length - 1]?.seq ?? 0) + 1;
+    const stepSeq = cursor + 1;
     events.push({
-      seq: nextSeq,
+      seq: stepSeq,
       type: 'STEP_COMPLETED',
       barIndex: cursor,
       date: bundle.universe.dates[Math.max(0, cursor - 1)] ?? null,
@@ -681,9 +836,8 @@ export class ArenaEngine {
     });
 
     if (completed) {
-      nextSeq += 1;
       events.push({
-        seq: nextSeq,
+        seq: totalBars + 2,
         type: 'ARENA_COMPLETED',
         barIndex: cursor,
         date: bundle.universe.dates[totalBars - 1] ?? null,
@@ -692,17 +846,27 @@ export class ArenaEngine {
       });
     }
 
-    return this.store.updateArenaSession({
-      ...session,
-      state: completed ? 'completed' : 'running',
-      revision: session.revision + 1,
-      tapeCursor: cursor,
-      finalLedgerHash: proj.finalLedgerHash,
-      standings: proj.standings,
-      telemetry: proj.telemetry,
-      events,
-      updatedAt: now,
-    });
+    return this.store.updateArenaSession(
+      {
+        id: session.id,
+        datasetId: session.datasetId,
+        datasetKind: session.datasetKind,
+        datasetSha: session.datasetSha,
+        speedMode: session.speedMode,
+        state: completed ? 'completed' : 'running',
+        tapeCursor: cursor,
+        totalBars: session.totalBars,
+        haltedAtSeq: session.haltedAtSeq,
+        finalLedgerHash: proj.finalLedgerHash,
+        genomeIds: session.genomeIds,
+        standings: proj.standings,
+        telemetry: proj.telemetry,
+        events,
+        createdAt: session.createdAt,
+        updatedAt: now,
+      },
+      casRevision,
+    );
   }
 
   /**
@@ -713,6 +877,7 @@ export class ArenaEngine {
     expectedRevision?: number,
   ): { arena: ResearchArenaSessionRecord; replayed: boolean } {
     const session = this.store.getArenaSessionOrThrow(arenaId);
+    this.bundleCache.delete(session.id);
 
     if (session.state === 'cancelled') {
       if (
@@ -729,6 +894,7 @@ export class ArenaEngine {
       return { arena: session, replayed: true };
     }
 
+    const casRevision = expectedRevision ?? session.revision;
     if (expectedRevision !== undefined && expectedRevision !== session.revision) {
       throw new ResearchHttpError(
         409,
@@ -746,23 +912,38 @@ export class ArenaEngine {
     }
 
     const now = new Date().toISOString();
-    const nextSeq = (session.events[session.events.length - 1]?.seq ?? 0) + 1;
+    const cancelSeq = Math.max(
+      session.tapeCursor + 2,
+      (session.events[session.events.length - 1]?.seq ?? 0) + 1,
+    );
     const cancelEvent: ArenaEventEntry = {
-      seq: nextSeq,
+      seq: cancelSeq,
       type: 'ARENA_CANCELLED',
       barIndex: session.tapeCursor,
       at: now,
     };
 
-    this.bundleCache.delete(session.id);
-
-    const updated = this.store.updateArenaSession({
-      ...session,
-      state: 'cancelled',
-      revision: session.revision + 1,
-      events: [...session.events, cancelEvent],
-      updatedAt: now,
-    });
+    const updated = this.store.updateArenaSession(
+      {
+        id: session.id,
+        datasetId: session.datasetId,
+        datasetKind: session.datasetKind,
+        datasetSha: session.datasetSha,
+        speedMode: session.speedMode,
+        state: 'cancelled',
+        tapeCursor: session.tapeCursor,
+        totalBars: session.totalBars,
+        haltedAtSeq: session.haltedAtSeq,
+        finalLedgerHash: session.finalLedgerHash,
+        genomeIds: session.genomeIds,
+        standings: session.standings,
+        telemetry: session.telemetry,
+        events: [...session.events, cancelEvent],
+        createdAt: session.createdAt,
+        updatedAt: now,
+      },
+      casRevision,
+    );
     return { arena: updated, replayed: false };
   }
 }
