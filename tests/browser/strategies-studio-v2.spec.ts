@@ -1,0 +1,443 @@
+/**
+ * 전략 스튜디오 v2 (`/strategies`) 7탭 UI/UX 및 실제 `/api/research/*` 연동 E2E 검증 9대 시나리오.
+ * - 동적 루프백 포트(`127.0.0.1`)를 사용하며 KIS 실주문 경로(`/api/kis/order`, `/api/kis/strategies/run`)
+ *   호출 0건을 단언한다.
+ * - 전역 긴급정지 등 공유 서버 상태를 변경하는 테스트는 `finally` 블록에서 반드시 원복한다.
+ */
+import { expect, test, type Page } from '@playwright/test';
+import { E2E_PORT, listenFixtureServer, rewriteUrlPort } from './e2e-port';
+
+/** 워크스페이스 초기 연결 안정화 대기(데스크톱·모바일 공통). */
+async function waitWorkbenchReady(page: Page) {
+  await expect(page.getByRole('group', { name: '로컬 상태', exact: true })).toContainText('정상');
+}
+
+/** 격리 메모리 서버(동적 루프백 포트)와 `/api/**` 프록시를 구성하는 헬퍼. */
+async function mountIsolatedResearchFixture(
+  page: Page,
+  researchOptions?: { iterationDelayMs?: number },
+) {
+  const { Store } = await import('../../server/store.ts');
+  const { makeServer } = await import('../../server/http.ts');
+  const { KisClient } = await import('../../server/kis.ts');
+
+  const store = new Store(':memory:');
+  const server = makeServer(
+    store,
+    new KisClient({ key: '', secret: '', account: '', product: '' }),
+    [E2E_PORT, 0],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    researchOptions,
+  );
+  const actualPort = await listenFixtureServer(server);
+
+  let closed = false;
+  await page.route('**/api/**', async route => {
+    if (closed) {
+      await route.abort().catch(() => {});
+      return;
+    }
+    try {
+      const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
+      if (!closed) {
+        await route.fulfill({ response });
+      }
+    } catch {
+      // 페이지 전환·테스트 종료 시 진행 중 요청 무시
+    }
+  });
+
+  return {
+    port: actualPort,
+    async dispose() {
+      closed = true;
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      store.close();
+    },
+  };
+}
+
+test('시나리오 1: 7탭 WAI-ARIA roving tabindex, URL ?tab= 동기화(?environment= 보존), 게놈 빌더 저장·Diff, 검증 랩 렌더링', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture(page);
+  try {
+    await page.goto('/strategies?environment=kis-paper');
+    await waitWorkbenchReady(page);
+
+    const tablist = page.getByRole('tablist', { name: '전략 스튜디오 영역' });
+    const tabs = tablist.getByRole('tab');
+    await expect(tabs).toHaveCount(7);
+    await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+    await expect(tabs.nth(0)).toHaveAttribute('tabindex', '0');
+    await expect(tabs.nth(1)).toHaveAttribute('tabindex', '-1');
+
+    // 키보드 ArrowRight / End / Home roving tabindex 및 ?environment= 보존 확인
+    await tabs.nth(0).focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(tabs.nth(1)).toBeFocused();
+    await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+    await expect(page).toHaveURL(/tab=evolution.*environment=kis-paper$/);
+
+    await page.keyboard.press('End');
+    await expect(tabs.nth(6)).toBeFocused();
+    await expect(page).toHaveURL(/tab=operations.*environment=kis-paper$/);
+
+    await page.keyboard.press('Home');
+    await expect(tabs.nth(0)).toBeFocused();
+    await expect(page).toHaveURL(/tab=overview.*environment=kis-paper$/);
+
+    // 게놈 빌더 탭: P1 알파 + 적응형 가드레일 추가 후 저장 및 Diff 비교
+    await tabs.nth(2).click();
+    await expect(page).toHaveURL(/tab=genomes/);
+    await page.getByLabel('게놈 패밀리').selectOption('p1_alpha');
+    await page.getByLabel('게놈 신호 유형').selectOption('ts_momentum');
+    await page.getByLabel('포지션 사이징').selectOption('atr_risk');
+    await page.getByLabel('추가할 적응형 가드레일').selectOption('drawdown_throttle');
+    await page.getByRole('button', { name: '가드레일 추가', exact: true }).click();
+    await page.getByLabel('게놈 메모').fill('E2E 시나리오1 P1 가드레일 게놈');
+    await page.getByRole('button', { name: '게놈 저장', exact: true }).click();
+    await expect(page.getByText(/게놈 저장 완료:/)).toBeVisible();
+    await expect(page.getByText('research_only').first()).toBeVisible();
+
+    // 검증 랩 탭 확인
+    await tabs.nth(4).click();
+    await expect(page).toHaveURL(/tab=validation/);
+    await expect(page.getByText('진단 전용', { exact: true })).toBeVisible();
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 2: 고정 seed 진화 라운드 완료 → 챔피언 게놈 해시 결정론 일치 및 새로고침 후 동일 run/결과 유지', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture(page);
+  try {
+    await page.goto('/strategies?tab=evolution');
+    await waitWorkbenchReady(page);
+
+    // 1회차 고정 시드 실행
+    await page.getByLabel('연구 데이터셋').selectOption('synthetic-regime-benchmark');
+    await page.getByLabel('탐색 모드').selectOption('evolution');
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('20261203');
+    const selectedParent = await page.getByLabel('부모 게놈').inputValue();
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+
+    const statusBox = page.getByTestId('evolution-run-status');
+    await expect(statusBox).toContainText('완료', { timeout: 30_000 });
+    const firstRunId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    const firstChampId = (await page.getByTestId('champion-genome-id').textContent())?.trim() ?? '';
+    const firstChampHash = (await page.getByTestId('champion-hash').textContent())?.trim() ?? '';
+    expect(firstRunId).toMatch(/^run-/);
+    expect(firstChampId).toMatch(/^[a-f0-9]{64}$/);
+    expect(firstChampHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // 페이지 새로고침 후 동일 run 및 챔피언 결과 유지 검증
+    await page.reload();
+    await waitWorkbenchReady(page);
+    await expect(page.getByTestId('active-run-id')).toHaveText(firstRunId);
+    await expect(page.getByTestId('champion-genome-id')).toHaveText(firstChampId);
+    await expect(page.getByTestId('champion-hash')).toHaveText(firstChampHash);
+    await expect(statusBox).toContainText('완료');
+
+    // 검증 랩에서 실측 WFO · CPCV(진단 전용) · PSR/DSR · 부트스트랩 히스토그램 SVG · 비용 스트레스 확인
+    await page.getByRole('tab', { name: '검증 랩', exact: true }).click();
+    await expect(page.getByText('Purged Expanding Walk-Forward 폴드별 OOS 성과표')).toBeVisible();
+    await expect(page.getByText('진단 전용', { exact: true })).toBeVisible();
+    await expect(page.getByText('×0.5 (완화 차단)')).toBeVisible();
+    await expect(page.getByText('×3 (3배 극한 스트레스)')).toBeVisible();
+    await expect(page.getByRole('img', { name: /블록 부트스트랩/ })).toBeVisible();
+
+    // 동일 시드·동일 부모 게놈 2회차 실행 → 챔피언 게놈 해시 100% 결정론 일치 검증
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    await page.getByLabel('부모 게놈').selectOption(selectedParent);
+    await page.getByLabel('결정론 시드').fill('20261203');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(firstRunId, { timeout: 10_000 });
+    await expect(statusBox).toContainText('완료', { timeout: 30_000 });
+    const secondChampHash = (await page.getByTestId('champion-hash').textContent())?.trim() ?? '';
+    expect(secondChampHash).toBe(firstChampHash);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 3: 진화 라운드 일시정지(pause) · 재개(resume) · 중단(cancel) 및 중단 후 부분 결과 보존', async ({
+  page,
+}) => {
+  // 결정론 워커 지연(350ms/iter)으로 pause → resume → cancel 전이를 100% 안정 검증
+  const fixture = await mountIsolatedResearchFixture(page, { iterationDelayMs: 350 });
+  try {
+    await page.goto('/strategies?tab=evolution');
+    await waitWorkbenchReady(page);
+
+    await page.getByLabel('예산 프리셋').selectOption('deep');
+    await page.getByLabel('결정론 시드').fill('pause-resume-cancel-77');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+
+    const statusBox = page.getByTestId('evolution-run-status');
+    await expect(statusBox).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+
+    // 일시정지
+    const pauseBtn = page.getByRole('button', { name: '일시정지', exact: true });
+    await expect(pauseBtn).toBeEnabled({ timeout: 10_000 });
+    await pauseBtn.click();
+    await expect(statusBox).toContainText('일시정지', { timeout: 10_000 });
+
+    // 재개
+    const resumeBtn = page.getByRole('button', { name: '재개', exact: true });
+    await expect(resumeBtn).toBeEnabled();
+    await resumeBtn.click();
+    await expect(statusBox).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+
+    // 중단 및 부분 결과 보존 확인
+    const cancelBtn = page.getByRole('button', { name: '라운드 중단', exact: true });
+    await expect(cancelBtn).toBeEnabled();
+    await cancelBtn.click();
+    await expect(statusBox).toContainText('중단됨 (부분 보존)', { timeout: 10_000 });
+    await expect(page.getByTestId('cancelled-partial-notice')).toBeVisible();
+    const preservedChamp = (await page.getByTestId('champion-genome-id').textContent())?.trim() ?? '';
+    expect(preservedChamp).toMatch(/^[a-f0-9]{64}$/);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 4: 계통수(role=tree) 키보드 탐색 및 스테핑 스톤 분기(branch) → 자식 노드 표시', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture(page);
+  try {
+    await page.goto('/strategies?tab=evolution');
+    await waitWorkbenchReady(page);
+
+    // 기준 라운드 1회 완료
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('lineage-root-11');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+
+    // role="tree" 키보드 탐색(ArrowDown / ArrowUp / Enter)
+    const tree = page.getByRole('tree', { name: '전략 계통수' });
+    const items = tree.getByRole('treeitem');
+    const countBefore = await items.count();
+    expect(countBefore).toBeGreaterThanOrEqual(2);
+
+    await items.first().focus();
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(items.nth(1)).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(items.nth(1)).toHaveAttribute('aria-selected', 'true');
+
+    // 선택 노드에서 스테핑 스톤 분기 실행
+    const prevRunId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    await page.getByRole('button', { name: '스테핑 스톤에서 분기', exact: true }).click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(prevRunId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+
+    // 계통수에 자식 노드(aria-level >= 2) 표시 확인
+    const childNodes = tree.locator('[role="treeitem"][data-depth="2"], [role="treeitem"][data-depth="3"]');
+    await expect(childNodes.first()).toBeVisible({ timeout: 10_000 });
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 5: 가드레일 Ablation 탭 U/H/E 3행 비교표 · 95% CI · 인라인 SVG 자산곡선 · 발견 근거 표시', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture(page);
+  try {
+    await page.goto('/strategies?tab=guardrails');
+    await waitWorkbenchReady(page);
+
+    const table = page.getByTestId('ablation-3arm-table');
+    await expect(table).toBeVisible({ timeout: 20_000 });
+    await expect(table.locator('tbody tr[data-arm-row="U"]')).toHaveCount(1);
+    await expect(table.locator('tbody tr[data-arm-row="H"]')).toHaveCount(1);
+    await expect(table.locator('tbody tr[data-arm-row="E"]')).toHaveCount(1);
+
+    // 95% CI 테이블 확인
+    const ciTable = page.getByTestId('ablation-ci-table');
+    await expect(ciTable).toBeVisible();
+    await expect(ciTable).toContainText('E − U');
+    await expect(ciTable).toContainText('E − H');
+
+    // 인라인 SVG 3팔 자산곡선 겹침 차트 + LOO 기여도 막대 SVG 확인
+    const eqSvg = page.getByRole('img', { name: /3팔 누적 수익률 겹침 차트/ });
+    await expect(eqSvg).toBeVisible();
+    await expect(eqSvg.locator('polyline[data-arm="U"]')).toHaveCount(1);
+    await expect(eqSvg.locator('polyline[data-arm="H"]')).toHaveCount(1);
+    await expect(eqSvg.locator('polyline[data-arm="E"]')).toHaveCount(1);
+
+    await expect(page.getByRole('img', { name: /LOO 기여도/ })).toBeVisible();
+    await expect(page.getByTestId('guardrail-evidence-panel')).toBeVisible();
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 6: DEMO Shadow Arena 토너먼트 + 후보 승격 판정 사유 코드 표시 + KIS 주문 API 호출 0건 단언', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture(page);
+  const forbiddenOrderCalls: string[] = [];
+  page.on('request', req => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname === '/api/kis/order' || pathname === '/api/kis/strategies/run') {
+      forbiddenOrderCalls.push(`${req.method()} ${pathname}`);
+    }
+  });
+
+  try {
+    // 1. 완료 라운드 1회 생성
+    await page.goto('/strategies?tab=evolution');
+    await waitWorkbenchReady(page);
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('arena-promo-99');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+
+    // 2. 아레나·승격 탭 이동 → Shadow Arena 실행
+    await page.getByRole('tab', { name: '아레나·승격', exact: true }).click();
+    await page.getByLabel('Arena 배속 모드').selectOption('batch');
+    await page.getByRole('button', { name: '아레나 시작', exact: true }).click();
+
+    await expect(page.getByTestId('arena-leaderboard-section')).toBeVisible({ timeout: 20_000 });
+    const finalHash = (await page.getByTestId('arena-final-hash').textContent())?.trim() ?? '';
+    expect(finalHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // 3. 승격 후보 판정 실행 → 합성 데이터셋 거부 사유 코드(SYNTHETIC_NOT_PROMOTABLE) 정직 표시
+    await page.getByRole('button', { name: '승격 후보 판정 실행', exact: true }).click();
+    const candList = page.getByTestId('candidates-list');
+    await expect(candList).toBeVisible({ timeout: 20_000 });
+    await expect(candList).toContainText(/SYNTHETIC_NOT_PROMOTABLE|INSUFFICIENT_DATA/);
+
+    // /settings/trading 이동 링크 존재 확인 및 KIS 실주문 API 요청 0건 단언
+    await expect(page.getByRole('link', { name: /\/settings\/trading/ }).first()).toHaveAttribute(
+      'href',
+      '/settings/trading',
+    );
+    expect(forbiddenOrderCalls).toEqual([]);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 7: 전역 긴급정지(POST /api/risk/halt) ON → Arena·승격 비활성·배너 표시, 오프라인 연구 허용 (종료 시 복구)', async ({
+  page,
+  request,
+}) => {
+  await request.post('/api/risk/halt', {
+    headers: { 'X-Workbench': 'local', 'Content-Type': 'application/json' },
+    data: { halted: true },
+  });
+
+  try {
+    await page.goto('/strategies?tab=arena');
+    await waitWorkbenchReady(page);
+
+    // 전역 긴급정지 경고 배너 확인
+    const banner = page.getByTestId('global-halt-banner');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('전역 긴급정지 활성 중 — 오프라인 연구만 허용, 아레나·승격·주문 차단됨');
+
+    // Arena 시작 및 승격 후보 판정 버튼 비활성화 확인
+    await expect(page.getByRole('button', { name: '아레나 시작', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '승격 후보 판정 실행', exact: true })).toBeDisabled();
+    await expect(page.getByTestId('arena-halt-block')).toBeVisible();
+    await expect(page.getByTestId('promotion-halt-block')).toBeVisible();
+
+    // 오프라인 연구(진화 랩)는 허용 및 안내 문구 확인
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    await expect(page.getByText(/전역 긴급정지 활성 중에도 오프라인 연구\(Plane R\) 진화 라운드는 허용됩니다/)).toBeVisible();
+    const startRunBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await expect(startRunBtn).toBeEnabled();
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('halted-offline-ok-1');
+    await startRunBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+  } finally {
+    // 공유 서버 전역 긴급정지 반드시 해제 복구
+    await request.post('/api/risk/halt', {
+      headers: { 'X-Workbench': 'local', 'Content-Type': 'application/json' },
+      data: { halted: false },
+    });
+  }
+});
+
+test('시나리오 8: Live 단계 영구 잠금(aria-disabled=true + 이유), Candidate 0건 빈 상태, 데이터 표본 부족 정직 배지', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture(page);
+  try {
+    await page.goto('/strategies');
+    await waitWorkbenchReady(page);
+
+    // 4평면 Plane L 영구 잠금 확인
+    const planeL = page.getByTestId('plane-l-locked');
+    await expect(planeL).toHaveAttribute('aria-disabled', 'true');
+    await expect(planeL).toContainText('영구 잠금');
+    await expect(planeL).toContainText('코드 경로 부재');
+
+    // 데이터 표본 부족 정직 배지 및 합성 데이터셋 승격 불가 배지 확인
+    const obsDataset = page.locator('[data-dataset-id="observed-daily-local"]');
+    await expect(obsDataset).toContainText('표본 부족 · 승격 불가 (INSUFFICIENT_DATA)');
+    const synthDataset = page.locator('[data-dataset-id="synthetic-regime-benchmark"]');
+    await expect(synthDataset).toContainText('연구·RSI 실증 전용 (승격 영구 불가)');
+
+    // 아레나·승격 탭: Live 스테퍼 영구 잠금 및 Candidate 0건 빈 상태 확인
+    await page.getByRole('tab', { name: '아레나·승격', exact: true }).click();
+    const liveStage = page.getByTestId('live-stage-locked');
+    await expect(liveStage).toHaveAttribute('aria-disabled', 'true');
+    await expect(liveStage).toContainText('영구 잠금');
+    await expect(page.getByTestId('candidates-empty-state')).toContainText('승격 후보 0건');
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 9: 390px 모바일 뷰포트 전 7탭 가로 오버플로 0 및 주요 버튼 터치 타깃 >= 44px 검증', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture(page);
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/strategies');
+    await waitWorkbenchReady(page);
+
+    const tabNames = ['개요', '진화 랩', '게놈 빌더', '가드레일 Ablation', '검증 랩', '아레나·승격', '운영 전략'];
+    for (const name of tabNames) {
+      const tabBtn = page.getByRole('tab', { name, exact: true });
+      const box = await tabBtn.boundingBox();
+      expect(box, `모바일 탭 버튼 박스 누락: ${name}`).not.toBeNull();
+      expect(box!.height, `모바일 탭 터치 타깃 높이 < 44px: ${name}`).toBeGreaterThanOrEqual(44);
+
+      await tabBtn.click();
+      // 가로 스크롤 오버플로 0 확인
+      const metrics = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(metrics.scrollWidth, `모바일 가로 오버플로 발생 (${name} 탭)`).toBeLessThanOrEqual(metrics.innerWidth);
+    }
+
+    // 주요 액션 버튼 터치 타깃 >= 44px 확인 (진화 랩)
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    for (const btnName of ['진화 라운드 시작', '일시정지', '재개', '라운드 중단']) {
+      const box = await page.getByRole('button', { name: btnName, exact: true }).boundingBox();
+      expect(box, `버튼 박스 누락: ${btnName}`).not.toBeNull();
+      expect(box!.height, `버튼 터치 타깃 높이 < 44px: ${btnName}`).toBeGreaterThanOrEqual(44);
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});

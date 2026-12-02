@@ -1,0 +1,721 @@
+/**
+ * 전략 스튜디오 v2 연구 백엔드(`/api/research/*`) 타입 안전 HTTP 클라이언트.
+ * - 모든 POST 요청에 `X-Workbench: local`과 `Content-Type: application/json` 헤더를 포함한다.
+ * - 실제 주문 API(`/api/kis/order`, `/api/kis/strategies/run`)는 일절 호출하지 않는다.
+ */
+import type {
+  AblationReport,
+  CpcvDiagnosticReport,
+  DatasetKind,
+  EvaluationResult,
+  GuardrailEvidence,
+  LegacyExitOverlay,
+  LegacyPortfolioSignalSpec,
+  LegacySingleSignalSpec,
+  MetricVector6,
+  PromotionRejectionCode,
+  PromotionStage,
+  StrategyFamily,
+  StrategyGenomeV1,
+  WalkForwardReport,
+} from '../../../shared/quant/types';
+
+/** 허용 연구 데이터셋 식별자. */
+export type ResearchDatasetId = 'synthetic-regime-benchmark' | 'observed-daily-local';
+
+/** 연구 라운드 실행 상태. */
+export type ResearchRunState =
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+/** 연구 라운드 탐색 모드. */
+export type ResearchRunMode = 'evolution' | 'guardrail_induction' | 'ablation';
+
+/** 연구 라운드 시행 예산 프리셋. */
+export type ResearchBudgetPreset = 'quick' | 'standard' | 'deep';
+
+/** 개별 시행 상태. */
+export type ResearchTrialStatus = 'registered' | 'scored' | 'failed' | 'cancelled';
+
+/** Arena 배속 모드. */
+export type ArenaSpeedMode = 'realtime' | 'accelerated' | 'batch';
+
+/** Arena 세션 상태. */
+export type ArenaSessionState =
+  | 'ready'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'halted'
+  | 'cancelled';
+
+/** 데이터셋 충분성 진단 상태. */
+export type DatasetSufficiencyStatus =
+  | 'SYNTHETIC_BENCHMARK'
+  | 'SUFFICIENT_FOR_PROMOTION'
+  | 'INSUFFICIENT_FOR_PROMOTION'
+  | 'INSUFFICIENT_DATA';
+
+/** 데이터셋 요약 DTO (`GET /api/research/datasets`). */
+export interface ResearchDatasetSummary {
+  id: ResearchDatasetId;
+  label: string;
+  datasetKind: DatasetKind;
+  available: boolean;
+  promotable: boolean;
+  tradingDays: number;
+  assetCount: number;
+  codes: string[];
+  firstDate: string | null;
+  lastDate: string | null;
+  datasetSha: string | null;
+  sufficiencyStatus: DatasetSufficiencyStatus;
+}
+
+/** 비용 스트레스(×1, ×2, ×3) 요약. */
+export interface StressMatrixSummary {
+  cost1xReturnPct: number;
+  cost2xReturnPct: number;
+  cost3xReturnPct: number;
+  cost1xMaxDrawdown: number;
+  cost2xMaxDrawdown: number;
+  cost3xMaxDrawdown: number;
+  cost1xSharpe: number;
+  cost2xSharpe: number;
+  cost3xSharpe: number;
+  survived2x: boolean;
+  survived3x: boolean;
+}
+
+/** 연구 라운드 진행률 스냅샷. */
+export interface ResearchRunProgress {
+  completedIterations: number;
+  totalIterations: number;
+  currentGenomeId: string;
+  championGenomeId: string;
+  championScore: number | null;
+  championDeterministicHash: string | null;
+  lastTrialId: string | null;
+}
+
+/** 연구 라운드 완료·진단 요약. */
+export interface ResearchRunSummary {
+  status: 'ok' | 'INSUFFICIENT_DATA' | 'cancelled' | 'failed';
+  reasonCode?: string;
+  datasetId: ResearchDatasetId;
+  datasetKind: DatasetKind;
+  datasetSha: string | null;
+  tradingDays: number;
+  trainDays: number;
+  holdoutDays: number;
+  completedIterations: number;
+  totalIterations: number;
+  championGenomeId: string;
+  championHash: string;
+  championScore: number | null;
+  championHoldoutScore: number | null;
+  nBudget: number;
+  nCumulative: number;
+  initialPriorTrials?: number;
+  evaluationsCount?: number;
+  unconstrainedWinner?: boolean;
+}
+
+/** 연구 라운드 레코드. */
+export interface ResearchRunRecord {
+  id: string;
+  idempotencyKey: string | null;
+  requestHash: string;
+  state: ResearchRunState;
+  revision: number;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  fencingToken: number;
+  datasetId: ResearchDatasetId;
+  datasetKind: DatasetKind;
+  datasetSha: string | null;
+  seed: string;
+  mode: ResearchRunMode;
+  budgetPreset: ResearchBudgetPreset;
+  parentGenomeId: string | null;
+  config: Record<string, unknown>;
+  progress: ResearchRunProgress;
+  checkpoint: Record<string, unknown> | null;
+  summary: ResearchRunSummary | null;
+  errorCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 연구 라운드 이벤트 레코드. */
+export interface ResearchRunEventRecord {
+  runId: string;
+  seq: number;
+  eventType: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+/** 개별 채점 시행 불변 증거 스냅샷. */
+export interface ResearchTrialEvidenceSnapshot {
+  datasetSha: string;
+  datasetKind: DatasetKind;
+  tradingDays: number;
+  trainDays: number;
+  holdoutDays: number;
+  nBudget: number;
+  nCumulative: number;
+  rawCumulativeTrials?: number;
+  evaluation: EvaluationResult;
+  wfo: WalkForwardReport;
+  stress: StressMatrixSummary;
+  deterministicEvaluation?: EvaluationResult;
+  holdoutEvaluation?: EvaluationResult;
+  ablation?: AblationReport;
+  guardrailEvidence?: GuardrailEvidence[];
+  cpcv?: CpcvDiagnosticReport;
+}
+
+/** 연구 시행(trial) 레코드. */
+export interface ResearchTrialRecord {
+  trialId: string;
+  runId: string;
+  trialKey?: string | null;
+  lineageId: string;
+  genomeId: string;
+  parentGenomeId: string | null;
+  family: StrategyFamily;
+  unconstrained: boolean;
+  status: ResearchTrialStatus;
+  trainScore: number | null;
+  holdoutScore: number | null;
+  metricVector: MetricVector6 | null;
+  hardGatesPassed: boolean | null;
+  gateFailures: string[];
+  genome: StrategyGenomeV1 | null;
+  trialEvidence: ResearchTrialEvidenceSnapshot | null;
+  createdAt: string;
+}
+
+/** 영속화된 전략 게놈 레코드. */
+export interface ResearchGenomeRecord {
+  genomeId: string;
+  parentGenomeId: string | null;
+  lineageId: string;
+  stage: PromotionStage;
+  family: StrategyFamily;
+  unconstrained: boolean;
+  genome: StrategyGenomeV1;
+  latestMetrics: EvaluationResult | null;
+  ablation: AblationReport | null;
+  guardrailEvidence: GuardrailEvidence[] | null;
+  wfo: WalkForwardReport | null;
+  cpcv: CpcvDiagnosticReport | null;
+  stress: StressMatrixSummary | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Arena 순위표 항목. */
+export interface ArenaStandingEntry {
+  rank: number;
+  genomeId: string;
+  family: StrategyFamily;
+  unconstrained: boolean;
+  initialCapital: number;
+  currentEquity: number;
+  cash: number;
+  positions: Record<string, number>;
+  totalReturnPct: number;
+  maxDrawdown: number;
+  cvar95: number;
+  sharpe: number;
+  tradeCount: number;
+  totalCost: number;
+  hardGatesPassed: boolean;
+  totalScore: number;
+}
+
+/** Arena 테이프 이벤트 항목. */
+export interface ArenaEventEntry {
+  seq: number;
+  type: 'ARENA_STARTED' | 'STEP_COMPLETED' | 'HALT_STOP' | 'ARENA_COMPLETED' | 'ARENA_CANCELLED';
+  barIndex: number;
+  date?: string | null;
+  detail?: Record<string, unknown>;
+  at: string;
+}
+
+/** Arena 세션 레코드. */
+export interface ResearchArenaSessionRecord {
+  id: string;
+  datasetId: ResearchDatasetId;
+  datasetKind: DatasetKind;
+  datasetSha: string;
+  speedMode: ArenaSpeedMode;
+  state: ArenaSessionState;
+  revision: number;
+  tapeCursor: number;
+  totalBars: number;
+  haltedAtSeq: number | null;
+  finalLedgerHash: string | null;
+  genomeIds: string[];
+  standings: ArenaStandingEntry[];
+  telemetry: Record<string, unknown>;
+  events: ArenaEventEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 읽기 전용 레거시 매매 설정 호환 계약 DTO. */
+export interface CompatibleContractDto {
+  readOnly: true;
+  projectionKind: 'single' | 'portfolio';
+  code: string;
+  rule: LegacySingleSignalSpec | LegacyPortfolioSignalSpec;
+  overlay?: LegacyExitOverlay;
+  strategyPayload: {
+    name: string;
+    code: string;
+    fast: number;
+    slow: number;
+    qty: number;
+    environment: 'kis-paper';
+    rule: LegacySingleSignalSpec | LegacyPortfolioSignalSpec;
+    overlay?: LegacyExitOverlay;
+  };
+  tradingSettingsDraftTemplate: {
+    expectedId: null;
+    terms: {
+      kind: 'strategy';
+      strategyId: string;
+      revision: number;
+      startsAt: string;
+      endsAt: string;
+      maxOrderAmount: number;
+      maxAttempts: number;
+      maxTotalAmount: number;
+      sellPolicy: 'account';
+    };
+  };
+}
+
+/** 불변 승격 후보(Candidate) 레코드. */
+export interface ResearchCandidateRecord {
+  id: string;
+  runId: string;
+  genomeId: string;
+  artifactHash: string;
+  eligible: boolean;
+  recommendedStage: PromotionStage;
+  primaryReason: PromotionRejectionCode | null;
+  reasons: PromotionRejectionCode[];
+  compatibleContractDto: CompatibleContractDto | null;
+  evidence: Record<string, unknown>;
+  createdAt: string;
+}
+
+/** 로컬 `bwrap` RSI 무인 등반 회차 단계 요약. */
+export interface ExternalRsiStepSummary {
+  iteration: number;
+  action: string;
+  reasonCode: string | null;
+  trainScore: number | null;
+  holdoutScore: number | null;
+}
+
+/** 로컬 `bwrap` RSI 무인 등반 실행 기록. */
+export interface ExternalRsiRunEntry {
+  runId: string;
+  status: string;
+  lineageId: string | null;
+  baselineTrainScore: number | null;
+  bestTrainScore: number | null;
+  baselineHoldoutScore: number | null;
+  bestHoldoutScore: number | null;
+  keptCount: number;
+  revertedCount: number;
+  errorCount: number;
+  verified: boolean;
+  createdAt: string | null;
+  metricDeltas: Record<string, number>;
+  steps: ExternalRsiStepSummary[];
+}
+
+/** 개요 API 집계 카운트. */
+export interface ResearchOverviewCounts {
+  genomes: number;
+  seeds: number;
+  runs: number;
+  activeRuns: number;
+  completedRuns: number;
+  trialsCumulative: number;
+  arenaSessions: number;
+  candidates: number;
+}
+
+/** `GET /api/research/overview` 응답. */
+export interface ResearchOverviewResponse {
+  counts: ResearchOverviewCounts;
+  nCumulative: number;
+  riskHalted: boolean;
+  promotionStageCeiling: 'paper_probation';
+  allowedStages: PromotionStage[];
+  datasets: ResearchDatasetSummary[];
+  recentRuns: ResearchRunRecord[];
+  topGenomes: ResearchGenomeRecord[];
+}
+
+/** `GET /api/research/ablation/:genomeId` 응답. */
+export interface ResearchAblationResponse {
+  genomeId: string;
+  ablation: AblationReport;
+  guardrailEvidence: GuardrailEvidence[];
+}
+
+/** 연구 API 구조화 예외. */
+export class ResearchApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details: Record<string, unknown>;
+
+  constructor(status: number, code: string, message: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.name = 'ResearchApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/** 연구 API 공통 fetch 래퍼. */
+async function researchRequest<T>(
+  path: string,
+  options: { method?: 'GET' | 'POST'; body?: Record<string, unknown>; signal?: AbortSignal } = {},
+): Promise<T> {
+  const method = options.method ?? 'GET';
+  const init: RequestInit = {
+    method,
+    signal: options.signal,
+  };
+  if (method === 'POST') {
+    init.headers = {
+      'Content-Type': 'application/json',
+      'X-Workbench': 'local',
+    };
+    init.body = JSON.stringify(options.body ?? {});
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`/api/research${path}`, init);
+  } catch (err) {
+    throw new ResearchApiError(
+      0,
+      'NETWORK_ERROR',
+      err instanceof Error ? `네트워크 요청 실패: ${err.message}` : '연구 서버와 통신할 수 없습니다.',
+    );
+  }
+
+  const parsed = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!response.ok) {
+    const code =
+      parsed && typeof parsed.code === 'string'
+        ? parsed.code
+        : parsed && typeof parsed.errorCode === 'string'
+          ? parsed.errorCode
+          : `HTTP_${response.status}`;
+    const message =
+      parsed && typeof parsed.error === 'string'
+        ? parsed.error
+        : `연구 요청에 실패했습니다 (HTTP ${response.status}).`;
+    throw new ResearchApiError(response.status, code, message, parsed ?? {});
+  }
+
+  return parsed as T;
+}
+
+/** 개요 스냅샷을 조회한다 (`GET /api/research/overview`). */
+export function fetchResearchOverview(signal?: AbortSignal): Promise<ResearchOverviewResponse> {
+  return researchRequest<ResearchOverviewResponse>('/overview', { signal });
+}
+
+/** 데이터셋 가용성 및 표본 요약을 조회한다 (`GET /api/research/datasets`). */
+export async function fetchResearchDatasets(signal?: AbortSignal): Promise<ResearchDatasetSummary[]> {
+  const res = await researchRequest<{ datasets: ResearchDatasetSummary[] }>('/datasets', { signal });
+  return res.datasets ?? [];
+}
+
+/** 연구 라운드 목록을 조회한다 (`GET /api/research/runs`). */
+export async function fetchResearchRuns(
+  params: { limit?: number; state?: ResearchRunState } = {},
+  signal?: AbortSignal,
+): Promise<ResearchRunRecord[]> {
+  const q = new URLSearchParams();
+  if (params.limit !== undefined) q.set('limit', String(params.limit));
+  if (params.state !== undefined) q.set('state', params.state);
+  const suffix = q.toString() ? `?${q.toString()}` : '';
+  const res = await researchRequest<{ runs: ResearchRunRecord[] }>(`/runs${suffix}`, { signal });
+  return res.runs ?? [];
+}
+
+/** 신규 연구 라운드를 시작한다 (`POST /api/research/runs`). */
+export function startResearchRun(input: {
+  datasetId: ResearchDatasetId;
+  seed: string;
+  mode: ResearchRunMode;
+  budgetPreset: ResearchBudgetPreset;
+  parentGenomeId?: string;
+  idempotencyKey?: string;
+}): Promise<{ run: ResearchRunRecord; replayed: boolean }> {
+  const body: Record<string, unknown> = {
+    datasetId: input.datasetId,
+    seed: input.seed,
+    mode: input.mode,
+    budgetPreset: input.budgetPreset,
+  };
+  if (input.parentGenomeId) body.parentGenomeId = input.parentGenomeId;
+  if (input.idempotencyKey) body.idempotencyKey = input.idempotencyKey;
+  return researchRequest<{ run: ResearchRunRecord; replayed: boolean }>('/runs', {
+    method: 'POST',
+    body,
+  });
+}
+
+/** 단일 연구 라운드와 소속 시행 목록을 조회한다 (`GET /api/research/runs/:id`). */
+export function fetchResearchRunDetail(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<{ run: ResearchRunRecord; trials: ResearchTrialRecord[] }> {
+  return researchRequest<{ run: ResearchRunRecord; trials: ResearchTrialRecord[] }>(
+    `/runs/${encodeURIComponent(runId)}`,
+    { signal },
+  );
+}
+
+/** 연구 라운드 이벤트 증분 스트림을 조회한다 (`GET /api/research/runs/:id/events?after=seq`). */
+export function fetchResearchRunEvents(
+  runId: string,
+  after = 0,
+  signal?: AbortSignal,
+): Promise<{
+  runId: string;
+  state: ResearchRunState;
+  revision: number;
+  lastSeq: number;
+  events: ResearchRunEventRecord[];
+}> {
+  return researchRequest(`/runs/${encodeURIComponent(runId)}/events?after=${Math.max(0, Math.floor(after))}`, {
+    signal,
+  });
+}
+
+/** 연구 라운드를 일시정지한다 (`POST /api/research/runs/:id/pause`). */
+export function pauseResearchRun(
+  runId: string,
+  expectedRevision?: number,
+): Promise<{ run: ResearchRunRecord }> {
+  const body: Record<string, unknown> = {};
+  if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
+  return researchRequest<{ run: ResearchRunRecord }>(`/runs/${encodeURIComponent(runId)}/pause`, {
+    method: 'POST',
+    body,
+  });
+}
+
+/** 일시정지된 연구 라운드를 재개한다 (`POST /api/research/runs/:id/resume`). */
+export function resumeResearchRun(
+  runId: string,
+  expectedRevision?: number,
+): Promise<{ run: ResearchRunRecord }> {
+  const body: Record<string, unknown> = {};
+  if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
+  return researchRequest<{ run: ResearchRunRecord }>(`/runs/${encodeURIComponent(runId)}/resume`, {
+    method: 'POST',
+    body,
+  });
+}
+
+/** 연구 라운드를 중단하고 부분 결과를 보존한다 (`POST /api/research/runs/:id/cancel`). */
+export function cancelResearchRun(
+  runId: string,
+  expectedRevision?: number,
+): Promise<{ run: ResearchRunRecord; replayed: boolean }> {
+  const body: Record<string, unknown> = {};
+  if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
+  return researchRequest<{ run: ResearchRunRecord; replayed: boolean }>(
+    `/runs/${encodeURIComponent(runId)}/cancel`,
+    { method: 'POST', body },
+  );
+}
+
+/** 선택 스테핑 스톤 게놈에서 자식 연구 라운드를 분기한다 (`POST /api/research/runs/:id/branch`). */
+export function branchResearchRun(
+  runId: string,
+  input: {
+    genomeId: string;
+    seed?: string;
+    mode?: ResearchRunMode;
+    budgetPreset?: ResearchBudgetPreset;
+    datasetId?: ResearchDatasetId;
+  },
+): Promise<{
+  run: ResearchRunRecord;
+  parentGenomeId: string;
+  lineageId: string;
+  replayed: boolean;
+}> {
+  const body: Record<string, unknown> = { genomeId: input.genomeId };
+  if (input.seed) body.seed = input.seed;
+  if (input.mode) body.mode = input.mode;
+  if (input.budgetPreset) body.budgetPreset = input.budgetPreset;
+  if (input.datasetId) body.datasetId = input.datasetId;
+  return researchRequest(`/runs/${encodeURIComponent(runId)}/branch`, {
+    method: 'POST',
+    body,
+  });
+}
+
+/** 게놈 카탈로그를 조회한다 (`GET /api/research/genomes`). */
+export async function fetchResearchGenomes(
+  params: { stage?: PromotionStage; lineageId?: string; family?: StrategyFamily; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<ResearchGenomeRecord[]> {
+  const q = new URLSearchParams();
+  if (params.stage) q.set('stage', params.stage);
+  if (params.lineageId) q.set('lineageId', params.lineageId);
+  if (params.family) q.set('family', params.family);
+  if (params.limit !== undefined) q.set('limit', String(params.limit));
+  const suffix = q.toString() ? `?${q.toString()}` : '';
+  const res = await researchRequest<{ genomes: ResearchGenomeRecord[] }>(`/genomes${suffix}`, { signal });
+  return res.genomes ?? [];
+}
+
+/** 신규 전략·리스크 게놈을 검증·저장한다 (`POST /api/research/genomes`). */
+export function saveResearchGenome(input: {
+  genome: Omit<StrategyGenomeV1, 'id'>;
+  parentGenomeId?: string | null;
+  lineageId?: string;
+}): Promise<{ genome: ResearchGenomeRecord }> {
+  const body: Record<string, unknown> = { genome: input.genome };
+  if (input.parentGenomeId !== undefined) body.parentGenomeId = input.parentGenomeId;
+  if (input.lineageId !== undefined) body.lineageId = input.lineageId;
+  return researchRequest<{ genome: ResearchGenomeRecord }>('/genomes', {
+    method: 'POST',
+    body,
+  });
+}
+
+/** 단일 게놈과 직계 자식 게놈 목록을 조회한다 (`GET /api/research/genomes/:id`). */
+export function fetchResearchGenomeDetail(
+  genomeId: string,
+  signal?: AbortSignal,
+): Promise<{ genome: ResearchGenomeRecord; children: ResearchGenomeRecord[] }> {
+  return researchRequest(`/genomes/${encodeURIComponent(genomeId)}`, { signal });
+}
+
+/** 게놈의 U/H/E 3팔 Paired Ablation 리포트를 조회한다 (`GET /api/research/ablation/:genomeId`). */
+export function fetchGenomeAblation(
+  genomeId: string,
+  signal?: AbortSignal,
+): Promise<ResearchAblationResponse> {
+  return researchRequest<ResearchAblationResponse>(`/ablation/${encodeURIComponent(genomeId)}`, {
+    signal,
+  });
+}
+
+/** Shadow Arena 세션 목록을 조회한다 (`GET /api/research/arena`). */
+export async function fetchArenaSessions(
+  params: { limit?: number; state?: ArenaSessionState } = {},
+  signal?: AbortSignal,
+): Promise<ResearchArenaSessionRecord[]> {
+  const q = new URLSearchParams();
+  if (params.limit !== undefined) q.set('limit', String(params.limit));
+  if (params.state) q.set('state', params.state);
+  const suffix = q.toString() ? `?${q.toString()}` : '';
+  const res = await researchRequest<{ sessions: ResearchArenaSessionRecord[] }>(`/arena${suffix}`, {
+    signal,
+  });
+  return res.sessions ?? [];
+}
+
+/** DEMO Shadow Arena 토너먼트를 시작한다 (`POST /api/research/arena/start`). */
+export function startArenaSession(input: {
+  genomeIds: string[];
+  datasetId: ResearchDatasetId;
+  speedMode: ArenaSpeedMode;
+}): Promise<{ arena: ResearchArenaSessionRecord }> {
+  return researchRequest<{ arena: ResearchArenaSessionRecord }>('/arena/start', {
+    method: 'POST',
+    body: {
+      genomeIds: input.genomeIds,
+      datasetId: input.datasetId,
+      speedMode: input.speedMode,
+    },
+  });
+}
+
+/** Arena 테이프를 한 스텝 전진한다 (`POST /api/research/arena/:id/step`). */
+export function stepArenaSession(
+  arenaId: string,
+  input: { bars?: number; expectedRevision?: number } = {},
+): Promise<{ arena: ResearchArenaSessionRecord }> {
+  const body: Record<string, unknown> = {};
+  if (input.bars !== undefined) body.bars = input.bars;
+  if (input.expectedRevision !== undefined) body.expectedRevision = input.expectedRevision;
+  return researchRequest<{ arena: ResearchArenaSessionRecord }>(
+    `/arena/${encodeURIComponent(arenaId)}/step`,
+    { method: 'POST', body },
+  );
+}
+
+/** Arena 세션을 중단한다 (`POST /api/research/arena/:id/cancel`). */
+export function cancelArenaSession(
+  arenaId: string,
+  expectedRevision?: number,
+): Promise<{ arena: ResearchArenaSessionRecord; replayed: boolean }> {
+  const body: Record<string, unknown> = {};
+  if (expectedRevision !== undefined) body.expectedRevision = expectedRevision;
+  return researchRequest<{ arena: ResearchArenaSessionRecord; replayed: boolean }>(
+    `/arena/${encodeURIComponent(arenaId)}/cancel`,
+    { method: 'POST', body },
+  );
+}
+
+/** 완료 연구 라운드에 대해 PromotionGuard 승격 후보 판정을 실행한다 (`POST /api/research/runs/:id/candidates`). */
+export function evaluateRunCandidate(
+  runId: string,
+  genomeId?: string,
+): Promise<{ candidate: ResearchCandidateRecord }> {
+  const body: Record<string, unknown> = {};
+  if (genomeId) body.genomeId = genomeId;
+  return researchRequest<{ candidate: ResearchCandidateRecord }>(
+    `/runs/${encodeURIComponent(runId)}/candidates`,
+    { method: 'POST', body },
+  );
+}
+
+/** 승격 후보 목록을 조회한다 (`GET /api/research/candidates`). */
+export async function fetchResearchCandidates(
+  params: { limit?: number; eligible?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<ResearchCandidateRecord[]> {
+  const q = new URLSearchParams();
+  if (params.limit !== undefined) q.set('limit', String(params.limit));
+  if (params.eligible !== undefined) q.set('eligible', String(params.eligible));
+  const suffix = q.toString() ? `?${q.toString()}` : '';
+  const res = await researchRequest<{ candidates: ResearchCandidateRecord[] }>(`/candidates${suffix}`, {
+    signal,
+  });
+  return res.candidates ?? [];
+}
+
+/** 로컬 `bwrap` 커널 샌드박스 RSI 무인 등반 기록을 조회한다 (`GET /api/research/rsi-runs`). */
+export async function fetchLocalRsiRuns(signal?: AbortSignal): Promise<ExternalRsiRunEntry[]> {
+  const res = await researchRequest<{ runs: ExternalRsiRunEntry[] }>('/rsi-runs', { signal });
+  return res.runs ?? [];
+}
