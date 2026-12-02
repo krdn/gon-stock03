@@ -998,3 +998,192 @@ test('시나리오 12 (R3 회귀): 지연 genomes 도착 시 미확정 시작 �
     await fixture.dispose();
   }
 });
+
+test('시나리오 13 (R4 회귀): 언마운트된 인스턴스의 지연 branch 응답 차단 및 지연 A 응답 도착 시 후속 B 분기 멱등키 보존(중복 생성 0)', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseBranchPart1: () => void = () => {};
+  let releaseBranchPart2A: () => void = () => {};
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+
+    const startBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+
+    // 기준 라운드 B, A 2건 완료
+    await page.getByLabel('결정론 시드').fill('r4-run-b-01');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    const runBId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(runBId).toMatch(/^run-/);
+
+    await page.getByLabel('결정론 시드').fill('r4-run-a-02');
+    await startBtn.click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(runBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    const runAId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(runAId).not.toBe(runBId);
+
+    // 1. [Major 1] A 분기 보류 → 개요 탭 전환(언마운트) → 진화 랩 재진입 → B 선택 → 지연 A 분기 응답 도착 후에도 B·URL 유지 검증
+    const part1Gate = new Promise<void>(resolve => {
+      releaseBranchPart1 = resolve;
+    });
+    let part1Intercepted = false;
+    await page.route(`**/api/research/runs/${runAId}/branch`, async route => {
+      part1Intercepted = true;
+      const resp = await route.fetch();
+      await part1Gate;
+      await route.fulfill({ response: resp });
+    });
+
+    const branchBtn = page.getByRole('button', { name: '스테핑 스톤에서 분기', exact: true });
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect.poll(() => part1Intercepted, { timeout: 5_000 }).toBe(true);
+
+    // 개요 탭 전환으로 EvolutionTab 언마운트 후 진화 랩 재진입(신규 인스턴스 마운트)
+    await page.getByRole('tab', { name: '개요', exact: true }).click();
+    await expect(page).toHaveURL(/tab=overview/);
+    await expect(page.getByTestId('active-run-id')).toHaveCount(0);
+
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    await expect(page).toHaveURL(/tab=evolution/);
+
+    const runSelector = page.getByLabel('조회할 진화 라운드');
+    await runSelector.selectOption(runBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId, { timeout: 10_000 });
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+
+    // 언마운트된 이전 인스턴스의 지연 A 분기 응답 해제 → 새 인스턴스의 선택창·URL(run B)은 절대 덮어쓰이지 않아야 함
+    releaseBranchPart1();
+    await expect
+      .poll(async () => runSelector.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(3);
+    await page.waitForTimeout(450);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId);
+    await expect(runSelector).toHaveValue(runBId);
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+    await page.unroute(`**/api/research/runs/${runAId}/branch`);
+
+    // Part 1 자식 라운드가 서버에서 완료될 때까지 대기(maxConcurrentRuns=1 준수)
+    await expect
+      .poll(
+        async () => {
+          const data = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+            runs: Array<{ state: string }>;
+          };
+          return data.runs.filter(r => r.state === 'queued' || r.state === 'running').length;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(0);
+
+    // 2. [Major 2] 동일 탭에서 A 분기 보류(keyA) → B 분기 응답 유실(keyB) → 지연 A 정상 응답(202) 도착 → B 재클릭 시 keyB 그대로 재사용(중복 생성 0)
+    const runsBeforePart2 = ((await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+      runs: Array<{ id: string }>;
+    }).runs.length;
+
+    await runSelector.selectOption(runAId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runAId, { timeout: 10_000 });
+
+    const part2AGate = new Promise<void>(resolve => {
+      releaseBranchPart2A = resolve;
+    });
+    let part2AIntercepted = false;
+    let part2AStatus = 0;
+    let seenKeyA = '';
+    await page.route(`**/api/research/runs/${runAId}/branch`, async route => {
+      const parsed = JSON.parse(route.request().postData() ?? '{}') as { idempotencyKey?: string };
+      seenKeyA = parsed.idempotencyKey ?? '';
+      // 실서버에 먼저 전달해 202 정상 생성을 확보하고, 브라우저로의 응답 전달만 보류한다
+      const resp = await route.fetch();
+      part2AStatus = resp.status();
+      part2AIntercepted = true;
+      await part2AGate;
+      await route.fulfill({ response: resp });
+    });
+
+    const seenRunBBranchPosts: Array<{ idempotencyKey?: string; seed?: string }> = [];
+    let simulatedRunBLoss = false;
+    let runBFirstServerStatus = 0;
+    await page.route(`**/api/research/runs/${runBId}/branch`, async route => {
+      const rawBody = route.request().postData() ?? '{}';
+      const parsed = JSON.parse(rawBody) as { idempotencyKey?: string; seed?: string };
+      seenRunBBranchPosts.push({ idempotencyKey: parsed.idempotencyKey, seed: parsed.seed });
+
+      if (!simulatedRunBLoss) {
+        simulatedRunBLoss = true;
+        const serverResp = await fetch(route.request().url(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: rawBody,
+        });
+        runBFirstServerStatus = serverResp.status;
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    // A 분기 보류 시작(keyA, 실서버 202 확보 및 완료 후 B 분기 진행으로 maxConcurrentRuns=1 충족)
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect.poll(() => part2AIntercepted, { timeout: 5_000 }).toBe(true);
+    expect(seenKeyA).toBeTruthy();
+    expect(part2AStatus).toBe(202);
+    await expect
+      .poll(
+        async () => {
+          const data = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+            runs: Array<{ state: string }>;
+          };
+          return data.runs.filter(r => r.state === 'queued' || r.state === 'running').length;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(0);
+
+    // 동일 탭에서 B로 전환해 분기 시도(keyB) → 서버 202 생성 후 브라우저 응답 유실
+    await runSelector.selectOption(runBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId, { timeout: 10_000 });
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect(page.getByText(/네트워크 요청 실패/)).toBeVisible({ timeout: 10_000 });
+    expect(runBFirstServerStatus).toBe(202);
+    expect(seenRunBBranchPosts.length).toBe(1);
+    expect(seenRunBBranchPosts[0].idempotencyKey).toBeTruthy();
+    expect(seenRunBBranchPosts[0].idempotencyKey).not.toBe(seenKeyA);
+
+    // 지연된 A 분기 정상 응답(202, keyA) 도착 → B의 pendingBranchIntentRef(keyB)를 삭제하지 않아야 함
+    releaseBranchPart2A();
+    await expect
+      .poll(async () => runSelector.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(runsBeforePart2 + 2);
+    await page.waitForTimeout(300);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId);
+
+    // B 분기 재클릭 → 보존된 keyB·동일 seed 재사용으로 중복 자식 run 없이 기존 자식 run 복원
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(runBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await page.unroute(`**/api/research/runs/${runAId}/branch`);
+    await page.unroute(`**/api/research/runs/${runBId}/branch`);
+
+    expect(seenRunBBranchPosts.length).toBe(2);
+    expect(seenRunBBranchPosts[1].idempotencyKey).toBe(seenRunBBranchPosts[0].idempotencyKey);
+    expect(seenRunBBranchPosts[1].seed).toBe(seenRunBBranchPosts[0].seed);
+
+    const runsAfterPart2 = ((await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+      runs: Array<{ id: string }>;
+    }).runs.length;
+    expect(runsAfterPart2, '지연 A 분기 응답이 B의 멱등키를 삭제해 중복 분기 run이 생성됨').toBe(runsBeforePart2 + 2);
+  } finally {
+    releaseBranchPart1();
+    releaseBranchPart2A();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});

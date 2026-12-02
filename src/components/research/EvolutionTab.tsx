@@ -150,7 +150,8 @@ export function EvolutionTab({
   // 선택된 run이 없으면 가장 최근 run을 자동 복원(새로고침 시 동일 run/결과 유지)
   const effectiveRunId = selectedRunId ?? runs[0]?.id ?? null;
 
-  // 최신 선택 run ID·선택 세대·제어 연산 ID·미확정 멱등키·상태 전이·영구 폴링 중단 추적용 ref
+  // 마운트 생명주기·최신 선택 run ID·선택 세대·제어 연산 ID·미확정 멱등키·상태 전이·영구 폴링 중단 추적용 ref
+  const mountedRef = useRef(true);
   const selectedRunIdRef = useRef<string | null>(effectiveRunId);
   const selectionGenRef = useRef(0);
   if (selectedRunIdRef.current !== effectiveRunId) {
@@ -207,6 +208,7 @@ export function EvolutionTab({
       try {
         const detail = await fetchResearchRunDetail(requestedRunId, signal);
         if (
+          !mountedRef.current ||
           signal?.aborted ||
           requestedRunId !== selectedRunIdRef.current ||
           capturedGen !== selectionGenRef.current
@@ -217,6 +219,7 @@ export function EvolutionTab({
         const afterSeq = resetEvents ? 0 : lastSeqRef.current;
         const evRes = await fetchResearchRunEvents(requestedRunId, afterSeq, signal);
         if (
+          !mountedRef.current ||
           signal?.aborted ||
           requestedRunId !== selectedRunIdRef.current ||
           capturedGen !== selectionGenRef.current
@@ -260,6 +263,7 @@ export function EvolutionTab({
         return { kind: 'ok', state: detail.run.state };
       } catch (err) {
         if (
+          !mountedRef.current ||
           signal?.aborted ||
           isAbortError(err) ||
           requestedRunId !== selectedRunIdRef.current ||
@@ -333,6 +337,7 @@ export function EvolutionTab({
 
     const pollOnce = async () => {
       if (
+        !mountedRef.current ||
         cancelled ||
         controller.signal.aborted ||
         permanentPollErrorRunIdsRef.current.has(effectiveRunId)
@@ -341,6 +346,7 @@ export function EvolutionTab({
       }
       const result = await loadRunSnapshot(effectiveRunId, false, controller.signal);
       if (
+        !mountedRef.current ||
         cancelled ||
         controller.signal.aborted ||
         result.kind === 'aborted_or_stale' ||
@@ -359,6 +365,7 @@ export function EvolutionTab({
       // 일시 5xx/408/429/네트워크 오류: 선택된 활성 라운드가 유지되는 동안 자동 복구 재시도 예약
       const lastKnown = prevRunStateByIdRef.current.get(effectiveRunId) ?? activeRunState;
       if (
+        mountedRef.current &&
         selectedRunIdRef.current === effectiveRunId &&
         !isRunTerminal(lastKnown) &&
         !permanentPollErrorRunIdsRef.current.has(effectiveRunId)
@@ -380,14 +387,17 @@ export function EvolutionTab({
     };
   }, [effectiveRunId, activeRunState, pollStoppedPermanent, loadRunSnapshot]);
 
-  // 언마운트 시 수동 새로고침 요청 취소
+  // 마운트 생명주기 추적(React StrictMode 더블 마운트 호환) 및 언마운트 시 지연 응답·수동 새로고침 차단
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      selectionGenRef.current += 1;
       manualRefreshAbortRef.current?.abort();
     };
   }, []);
 
-  /** 원클릭 진화 라운드 시작 (`POST /api/research/runs`) — 실패·응답 유실 재시도 시 동일 멱등키·동일 페이로드 재사용. */
+  /** 원클릭 진화 라운드 시작 (`POST /api/research/runs`) — 실패·응답 유실 재시도 시 동일 멱등키·동일 페이로드 재사용 및 언마운트·세대 가드 적용. */
   async function handleStartRun() {
     let payload: PendingStartPayload;
     let idempotencyKey: string;
@@ -410,6 +420,9 @@ export function EvolutionTab({
       idempotencyKey = createRunIdempotencyKey('ui-run');
       pendingStartIntentRef.current = { idempotencyKey, payload };
     }
+    const usedKey = idempotencyKey;
+    const capturedGen = selectionGenRef.current;
+    const capturedSelectedRunId = selectedRunIdRef.current;
 
     setSubmitting(true);
     setFeedback('');
@@ -417,10 +430,21 @@ export function EvolutionTab({
     try {
       const res = await startResearchRun({
         ...payload,
-        idempotencyKey,
+        idempotencyKey: usedKey,
       });
-      // 성공 응답을 확인한 경우에만 미확정 멱등키·페이로드 인텐트를 폐기한다
-      pendingStartIntentRef.current = null;
+      // 본 요청이 사용한 멱등키(usedKey)와 일치할 때만 미확정 시작 인텐트를 폐기한다
+      if (pendingStartIntentRef.current?.idempotencyKey === usedKey) {
+        pendingStartIntentRef.current = null;
+      }
+      // 언마운트되었거나 시작 응답 대기 중 사용자가 다른 라운드로 전환했다면 선택창·URL·로컬 상태를 덮어쓰지 않고 목록만 동기화한다
+      if (
+        !mountedRef.current ||
+        selectionGenRef.current !== capturedGen ||
+        selectedRunIdRef.current !== capturedSelectedRunId
+      ) {
+        void onDataMutatedRef.current();
+        return;
+      }
       permanentPollErrorRunIdsRef.current.delete(res.run.id);
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       if (isRunTerminal(res.run.state)) {
@@ -428,17 +452,32 @@ export function EvolutionTab({
       }
       selectedRunIdRef.current = res.run.id;
       selectionGenRef.current += 1;
+      const switchedGen = selectionGenRef.current;
       setActiveRun(res.run);
       setTrials([]);
       setEvents([]);
       lastSeqRef.current = 0;
       onSelectRunId(res.run.id);
       await onDataMutatedRef.current();
-      setFeedback(`진화 라운드 ${shortHash(res.run.id, 14)} 시작됨 (seed=${res.run.seed})`);
+      if (
+        mountedRef.current &&
+        selectedRunIdRef.current === res.run.id &&
+        selectionGenRef.current === switchedGen
+      ) {
+        setFeedback(`진화 라운드 ${shortHash(res.run.id, 14)} 시작됨 (seed=${res.run.seed})`);
+      }
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : '진화 라운드 시작에 실패했습니다.');
+      if (
+        mountedRef.current &&
+        selectionGenRef.current === capturedGen &&
+        selectedRunIdRef.current === capturedSelectedRunId
+      ) {
+        setFeedback(err instanceof Error ? err.message : '진화 라운드 시작에 실패했습니다.');
+      }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   }
 
@@ -455,11 +494,15 @@ export function EvolutionTab({
       return { value, retried: false, fromRevision: currentRev, toRevision: currentRev };
     } catch (err) {
       if (err instanceof ResearchApiError && err.status === 409 && err.code === 'REVISION_CONFLICT') {
-        const fresh = await fetchResearchRunDetail(runId);
-        if (runId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
-          setActiveRun(fresh.run);
-          setTrials(fresh.trials);
+        if (!mountedRef.current || runId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+          throw err;
         }
+        const fresh = await fetchResearchRunDetail(runId);
+        if (!mountedRef.current || runId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+          throw err;
+        }
+        setActiveRun(fresh.run);
+        setTrials(fresh.trials);
         if (canRetryState(fresh.run.state)) {
           const value = await action(fresh.run.revision);
           return { value, retried: true, fromRevision: currentRev, toRevision: fresh.run.revision };
@@ -485,16 +528,20 @@ export function EvolutionTab({
         s => s === 'queued' || s === 'running',
       );
       const res = outcome.value;
-      prevRunStateByIdRef.current.set(res.run.id, res.run.state);
-      // 전역 라운드 목록 동기화는 안전하게 수행하되, 선택된 run이 바뀌었으면 현재 화면의 activeRun은 절대 덮어쓰지 않는다
-      if (targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+      // 언마운트되었거나 선택된 run이 바뀌었으면 로컬 상태·선택창은 건드리지 않고 목록만 안전 동기화한다
+      if (!mountedRef.current || targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
         void onDataMutatedRef.current();
         return;
       }
+      prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       setActiveRun(res.run);
       await loadRunSnapshot(res.run.id, false);
+      if (!mountedRef.current) {
+        void onDataMutatedRef.current();
+        return;
+      }
       await onDataMutatedRef.current();
-      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+      if (mountedRef.current && targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
         setFeedback(
           outcome.retried
             ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 일시정지 완료 (revision ${res.run.revision}).`
@@ -502,11 +549,11 @@ export function EvolutionTab({
         );
       }
     } catch (err) {
-      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+      if (mountedRef.current && targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
         setFeedback(err instanceof Error ? err.message : '일시정지에 실패했습니다.');
       }
     } finally {
-      if (opId === activeControlOpIdRef.current) {
+      if (mountedRef.current && opId === activeControlOpIdRef.current) {
         setControlBusy(null);
       }
     }
@@ -528,16 +575,20 @@ export function EvolutionTab({
         s => s === 'paused',
       );
       const res = outcome.value;
-      prevRunStateByIdRef.current.set(res.run.id, res.run.state);
-      notifiedTerminalRunIdsRef.current.delete(res.run.id);
-      if (targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+      if (!mountedRef.current || targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
         void onDataMutatedRef.current();
         return;
       }
+      prevRunStateByIdRef.current.set(res.run.id, res.run.state);
+      notifiedTerminalRunIdsRef.current.delete(res.run.id);
       setActiveRun(res.run);
       await loadRunSnapshot(res.run.id, false);
+      if (!mountedRef.current) {
+        void onDataMutatedRef.current();
+        return;
+      }
       await onDataMutatedRef.current();
-      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+      if (mountedRef.current && targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
         setFeedback(
           outcome.retried
             ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 재개 완료 (revision ${res.run.revision}).`
@@ -545,11 +596,11 @@ export function EvolutionTab({
         );
       }
     } catch (err) {
-      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+      if (mountedRef.current && targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
         setFeedback(err instanceof Error ? err.message : '재개에 실패했습니다.');
       }
     } finally {
-      if (opId === activeControlOpIdRef.current) {
+      if (mountedRef.current && opId === activeControlOpIdRef.current) {
         setControlBusy(null);
       }
     }
@@ -571,18 +622,22 @@ export function EvolutionTab({
         s => s === 'queued' || s === 'running' || s === 'paused',
       );
       const res = outcome.value;
+      if (!mountedRef.current || targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+        void onDataMutatedRef.current();
+        return;
+      }
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       if (isRunTerminal(res.run.state)) {
         notifiedTerminalRunIdsRef.current.add(res.run.id);
       }
-      if (targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+      setActiveRun(res.run);
+      await loadRunSnapshot(res.run.id, false);
+      if (!mountedRef.current) {
         void onDataMutatedRef.current();
         return;
       }
-      setActiveRun(res.run);
-      await loadRunSnapshot(res.run.id, false);
       await onDataMutatedRef.current();
-      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+      if (mountedRef.current && targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
         setFeedback(
           outcome.retried
             ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 중단 완료 · 채점된 부분 결과가 보존되었습니다.`
@@ -590,11 +645,11 @@ export function EvolutionTab({
         );
       }
     } catch (err) {
-      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+      if (mountedRef.current && targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
         setFeedback(err instanceof Error ? err.message : '중단에 실패했습니다.');
       }
     } finally {
-      if (opId === activeControlOpIdRef.current) {
+      if (mountedRef.current && opId === activeControlOpIdRef.current) {
         setControlBusy(null);
       }
     }
@@ -642,7 +697,9 @@ export function EvolutionTab({
     setFocusedTreeId(id);
     setSelectedNodeId(id);
     window.requestAnimationFrame(() => {
-      treeRefs.current.get(id)?.focus();
+      if (mountedRef.current) {
+        treeRefs.current.get(id)?.focus();
+      }
     });
   };
 
@@ -689,7 +746,7 @@ export function EvolutionTab({
     }
   }
 
-  /** 스테핑 스톤에서 자식 분기 라운드 시작 (`POST /api/research/runs/:id/branch`) — 실패·응답 유실 재시도 시 동일 멱등키·시드 재사용 및 지연 응답 시 타 라운드 선택 보호. */
+  /** 스테핑 스톤에서 자식 분기 라운드 시작 (`POST /api/research/runs/:id/branch`) — 실패·응답 유실 재시도 시 동일 멱등키·시드 재사용 및 언마운트·타 라운드 선택 보호. */
   async function handleBranchFromSteppingStone() {
     const targetRunId = (activeRun?.id === effectiveRunId ? activeRun?.id : effectiveRunId) ?? runs[0]?.id;
     if (!targetRunId || !selectedNodeId) {
@@ -711,6 +768,7 @@ export function EvolutionTab({
       branchSeed = `${baseSeed}-br-${suffix}`;
       pendingBranchIntentRef.current = { signature: branchSignature, idempotencyKey, branchSeed };
     }
+    const usedKey = idempotencyKey;
 
     const opId = ++activeControlOpIdRef.current;
     setControlBusy('branch');
@@ -723,22 +781,25 @@ export function EvolutionTab({
         mode,
         budgetPreset: 'quick',
         seed: branchSeed,
-        idempotencyKey,
+        idempotencyKey: usedKey,
       });
-      // 성공 응답을 확인한 경우에만 미확정 분기 멱등키를 폐기한다
-      pendingBranchIntentRef.current = null;
-      permanentPollErrorRunIdsRef.current.delete(res.run.id);
-      prevRunStateByIdRef.current.set(res.run.id, res.run.state);
-      if (isRunTerminal(res.run.state)) {
-        notifiedTerminalRunIdsRef.current.add(res.run.id);
+      // 본 요청이 사용한 멱등키(usedKey)와 일치할 때만 미확정 분기 인텐트를 폐기한다 (후속 타 라운드 분기 키 보호)
+      if (pendingBranchIntentRef.current?.idempotencyKey === usedKey) {
+        pendingBranchIntentRef.current = null;
       }
-      // 분기 대기 중 사용자가 다른 라운드(run B)로 전환했다면 현재 선택·URL·activeRun·피드백을 덮어쓰지 않고 목록만 안전 동기화한다
+      // 언마운트되었거나 분기 대기 중 사용자가 다른 라운드(run B)로 전환했다면 현재 선택·URL·activeRun·피드백을 덮어쓰지 않고 목록만 안전 동기화한다
       if (
+        !mountedRef.current ||
         selectionGenRef.current !== capturedGen ||
         selectedRunIdRef.current !== capturedSelectedRunId
       ) {
         void onDataMutatedRef.current();
         return;
+      }
+      permanentPollErrorRunIdsRef.current.delete(res.run.id);
+      prevRunStateByIdRef.current.set(res.run.id, res.run.state);
+      if (isRunTerminal(res.run.state)) {
+        notifiedTerminalRunIdsRef.current.add(res.run.id);
       }
       selectedRunIdRef.current = res.run.id;
       selectionGenRef.current += 1;
@@ -749,18 +810,23 @@ export function EvolutionTab({
       lastSeqRef.current = 0;
       onSelectRunId(res.run.id);
       await onDataMutatedRef.current();
-      if (selectedRunIdRef.current === res.run.id && selectionGenRef.current === switchedGen) {
+      if (
+        mountedRef.current &&
+        selectedRunIdRef.current === res.run.id &&
+        selectionGenRef.current === switchedGen
+      ) {
         setFeedback(`스테핑 스톤 ${shortHash(selectedNodeId, 10)}에서 자식 분기 라운드(${shortHash(res.run.id, 12)})를 시작했습니다.`);
       }
     } catch (err) {
       if (
+        mountedRef.current &&
         selectionGenRef.current === capturedGen &&
         selectedRunIdRef.current === capturedSelectedRunId
       ) {
         setFeedback(err instanceof Error ? err.message : '스테핑 스톤 분기에 실패했습니다.');
       }
     } finally {
-      if (opId === activeControlOpIdRef.current) {
+      if (mountedRef.current && opId === activeControlOpIdRef.current) {
         setControlBusy(null);
       }
     }
