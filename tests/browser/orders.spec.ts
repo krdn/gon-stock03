@@ -1847,11 +1847,10 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
 
-    // S1 실패 처리 완료 후 진행 중인 S2(200 OK)를 해제한다.
+    // S1 실패 처리 완료 후 진행 중인 S2(200 OK)를 해제하되, 최종 UI·요청 수 단언까지 armed 감시를 유지한다.
     const releaseS2Ok = s2Resolver!;
     s2Resolver = null;
     releaseS2Ok();
-    armed = false;
 
     await expect(page.locator('.orders-action-feedback.is-success')).toContainText('미체결 데모 주문을 정정했습니다.');
     await expect(page.getByRole('alert')).toHaveCount(0);
@@ -1859,6 +1858,7 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     await expect(page.getByRole('button', { name: '다시 확인' })).toHaveCount(0);
     expect(postRefreshCount).toBe(2);
     expect(unexpectedRefreshIndices).toEqual([]);
+    armed = false;
 
     // 시나리오 2: S1(503) 실패 처리 후 진행 중인 S2도 503으로 연쇄 실패하면 fail-closed 경고를 유지한다.
     await expect(reviseBtn).toBeEnabled();
@@ -1880,13 +1880,13 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     const releaseS2Fail = s2Resolver!;
     s2Resolver = null;
     releaseS2Fail();
-    armed = false;
 
     await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
     await expect(page.locator('.orders-action-feedback.is-success')).toHaveCount(0);
     await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
     expect(postRefreshCount).toBe(2);
     expect(unexpectedRefreshIndices).toEqual([]);
+    armed = false;
   } finally {
     armed = false;
     const pendingS1 = s1Resolver as (() => void) | null;

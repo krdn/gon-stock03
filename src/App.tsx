@@ -186,7 +186,7 @@ export default function App() {
       }
     }
 
-    // 최대 3회 대기 상한 초과 후에도 최신 성공 관측이 확정되지 않으면 fail-closed로 'failed'(최신 상태 미확인 경고)를 반환한다.
+    // 루프 종료(조기 break 또는 최대 3회 후속 대기 완료) 시 minSeq 이후 마지막 적용 결과를 반환하고, 적용 기록이 없으면 fail-closed로 'failed'를 반환한다.
     if (refreshTracker.current.appliedSeq >= minSeq && refreshTracker.current.appliedOutcome !== null) {
       return refreshTracker.current.appliedOutcome;
     }
