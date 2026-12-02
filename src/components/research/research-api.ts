@@ -594,6 +594,7 @@ export function branchResearchRun(
     mode?: ResearchRunMode;
     budgetPreset?: ResearchBudgetPreset;
     datasetId?: ResearchDatasetId;
+    idempotencyKey?: string;
   },
 ): Promise<{
   run: ResearchRunRecord;
@@ -606,6 +607,7 @@ export function branchResearchRun(
   if (input.mode) body.mode = input.mode;
   if (input.budgetPreset) body.budgetPreset = input.budgetPreset;
   if (input.datasetId) body.datasetId = input.datasetId;
+  if (input.idempotencyKey) body.idempotencyKey = input.idempotencyKey;
   return researchRequest(`/runs/${encodeURIComponent(runId)}/branch`, {
     method: 'POST',
     body,

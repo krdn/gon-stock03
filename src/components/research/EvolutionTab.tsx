@@ -72,12 +72,18 @@ function isRunTerminal(state: ResearchRunRecord['state']): boolean {
   return state === 'completed' || state === 'cancelled' || state === 'failed';
 }
 
+/** 스냅샷 조회 결과 판별 유니온(중단·만료 vs 일시 오류 vs 정상). */
+type RunSnapshotResult =
+  | { kind: 'ok'; state: ResearchRunRecord['state'] }
+  | { kind: 'transient_error'; message: string }
+  | { kind: 'aborted_or_stale' };
+
 /** 요청별 고유 idempotencyKey를 생성한다. */
-function createRunIdempotencyKey(): string {
+function createRunIdempotencyKey(prefix: 'ui-run' | 'ui-branch' = 'ui-run'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `ui-run-${crypto.randomUUID()}`;
+    return `${prefix}-${crypto.randomUUID()}`;
   }
-  return `ui-run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /** ② 진화 랩 본문. */
@@ -116,6 +122,7 @@ export function EvolutionTab({
   const [submitting, setSubmitting] = useState(false);
   const [controlBusy, setControlBusy] = useState<'pause' | 'resume' | 'cancel' | 'branch' | null>(null);
   const [feedback, setFeedback] = useState('');
+  const [pollError, setPollError] = useState('');
 
   // 부모 게놈 기본값: 하드코딩 해시 없이 게놈 목록의 unconstrained 루트 시드에서 동적 선택
   useEffect(() => {
@@ -138,9 +145,20 @@ export function EvolutionTab({
   // 선택된 run이 없으면 가장 최근 run을 자동 복원(새로고침 시 동일 run/결과 유지)
   const effectiveRunId = selectedRunId ?? runs[0]?.id ?? null;
 
-  // 최신 선택 run ID·상위 콜백·상태 전이 추적용 ref (폴링 중 레이스 및 완료 후 무한 재조회 차단)
+  // 최신 선택 run ID·선택 세대·제어 연산 ID·미확정 멱등키·상태 전이 추적용 ref
   const selectedRunIdRef = useRef<string | null>(effectiveRunId);
-  selectedRunIdRef.current = effectiveRunId;
+  const selectionGenRef = useRef(0);
+  if (selectedRunIdRef.current !== effectiveRunId) {
+    selectedRunIdRef.current = effectiveRunId;
+    selectionGenRef.current += 1;
+  }
+  const activeControlOpIdRef = useRef(0);
+  const pendingStartIntentRef = useRef<{ signature: string; idempotencyKey: string } | null>(null);
+  const pendingBranchIntentRef = useRef<{
+    signature: string;
+    idempotencyKey: string;
+    branchSeed: string;
+  } | null>(null);
   const onDataMutatedRef = useRef(onDataMutated);
   onDataMutatedRef.current = onDataMutated;
   const prevRunStateByIdRef = useRef<Map<string, ResearchRunRecord['state']>>(new Map());
@@ -152,19 +170,33 @@ export function EvolutionTab({
       requestedRunId: string,
       resetEvents = false,
       signal?: AbortSignal,
-    ): Promise<ResearchRunRecord['state'] | null> => {
+    ): Promise<RunSnapshotResult> => {
+      const capturedGen = selectionGenRef.current;
       try {
         const detail = await fetchResearchRunDetail(requestedRunId, signal);
-        if (signal?.aborted || requestedRunId !== selectedRunIdRef.current) return null;
+        if (
+          signal?.aborted ||
+          requestedRunId !== selectedRunIdRef.current ||
+          capturedGen !== selectionGenRef.current
+        ) {
+          return { kind: 'aborted_or_stale' };
+        }
 
         const afterSeq = resetEvents ? 0 : lastSeqRef.current;
         const evRes = await fetchResearchRunEvents(requestedRunId, afterSeq, signal);
-        if (signal?.aborted || requestedRunId !== selectedRunIdRef.current) return null;
+        if (
+          signal?.aborted ||
+          requestedRunId !== selectedRunIdRef.current ||
+          capturedGen !== selectionGenRef.current
+        ) {
+          return { kind: 'aborted_or_stale' };
+        }
 
         const filteredEvents = evRes.events.filter(ev => ev.runId === requestedRunId);
         const prevState = prevRunStateByIdRef.current.get(requestedRunId);
         prevRunStateByIdRef.current.set(requestedRunId, detail.run.state);
 
+        setPollError('');
         setActiveRun(detail.run);
         setTrials(detail.trials);
         if (resetEvents) {
@@ -192,21 +224,29 @@ export function EvolutionTab({
           notifiedTerminalRunIdsRef.current.add(requestedRunId);
           void onDataMutatedRef.current();
         }
-        return detail.run.state;
+        return { kind: 'ok', state: detail.run.state };
       } catch (err) {
-        if (signal?.aborted || isAbortError(err) || requestedRunId !== selectedRunIdRef.current) {
-          return null;
+        if (
+          signal?.aborted ||
+          isAbortError(err) ||
+          requestedRunId !== selectedRunIdRef.current ||
+          capturedGen !== selectionGenRef.current
+        ) {
+          return { kind: 'aborted_or_stale' };
         }
-        setFeedback(err instanceof Error ? err.message : '라운드 상세를 불러오지 못했습니다.');
-        return null;
+        const message = err instanceof Error ? err.message : '라운드 상세를 일시적으로 불러오지 못했습니다.';
+        setPollError(message);
+        return { kind: 'transient_error', message };
       }
     },
     [],
   );
 
-  // 선택 라운드 변경 시 즉시 이벤트·시퀀스 초기화 후 AbortController로 초기 스냅샷 1회 조회
+  // 선택 라운드 변경 시 즉시 이벤트·시퀀스·일시오류·제어잠금 초기화 후 AbortController로 초기 스냅샷 1회 조회
   useEffect(() => {
     setEvents([]);
+    setPollError('');
+    setControlBusy(null);
     lastSeqRef.current = 0;
     if (!effectiveRunId) {
       setActiveRun(null);
@@ -223,9 +263,10 @@ export function EvolutionTab({
     };
   }, [effectiveRunId, loadRunSnapshot]);
 
-  // 활성(queued/running) 라운드에 한해 in-flight 중첩 없는 직렬 setTimeout 체인으로 폴링
+  // 활성(queued/running) 라운드에 한해 직렬 setTimeout 체인으로 폴링(일시 5xx/네트워크 오류 시 600ms 후 자동 재시도·복구)
+  const listedRunState = effectiveRunId ? (runs.find(r => r.id === effectiveRunId)?.state ?? null) : null;
   const activeRunState =
-    activeRun && activeRun.id === effectiveRunId ? activeRun.state : null;
+    activeRun && activeRun.id === effectiveRunId ? activeRun.state : listedRunState;
 
   useEffect(() => {
     if (!effectiveRunId || !activeRunState || !isRunActive(activeRunState)) return;
@@ -235,12 +276,22 @@ export function EvolutionTab({
 
     const pollOnce = async () => {
       if (cancelled || controller.signal.aborted) return;
-      const latestState = await loadRunSnapshot(effectiveRunId, false, controller.signal);
-      if (cancelled || controller.signal.aborted) return;
-      if (latestState && isRunActive(latestState)) {
+      const result = await loadRunSnapshot(effectiveRunId, false, controller.signal);
+      if (cancelled || controller.signal.aborted || result.kind === 'aborted_or_stale') return;
+      if (result.kind === 'ok') {
+        if (isRunActive(result.state)) {
+          timerId = window.setTimeout(() => {
+            void pollOnce();
+          }, 350);
+        }
+        return;
+      }
+      // 일시 5xx/네트워크 오류: 선택된 활성 라운드가 유지되는 동안 자동 복구 재시도 예약
+      const lastKnown = prevRunStateByIdRef.current.get(effectiveRunId) ?? activeRunState;
+      if (selectedRunIdRef.current === effectiveRunId && !isRunTerminal(lastKnown)) {
         timerId = window.setTimeout(() => {
           void pollOnce();
-        }, 350);
+        }, 600);
       }
     };
 
@@ -262,15 +313,25 @@ export function EvolutionTab({
     };
   }, []);
 
-  /** 원클릭 진화 라운드 시작 (`POST /api/research/runs`). */
+  /** 원클릭 진화 라운드 시작 (`POST /api/research/runs`) — 실패·응답 유실 재시도 시 동일 멱등키 재사용. */
   async function handleStartRun() {
     const cleanSeed = seedInput.trim();
     if (!/^[A-Za-z0-9._:-]{1,80}$/.test(cleanSeed)) {
       setFeedback('시드는 영문·숫자·._:- 조합 1~80자로 입력하세요 (예: 42).');
       return;
     }
+    const signature = `${datasetId}|${mode}|${budgetPreset}|${cleanSeed}|${parentGenomeId}`;
+    let idempotencyKey: string;
+    if (pendingStartIntentRef.current?.signature === signature) {
+      idempotencyKey = pendingStartIntentRef.current.idempotencyKey;
+    } else {
+      idempotencyKey = createRunIdempotencyKey('ui-run');
+      pendingStartIntentRef.current = { signature, idempotencyKey };
+    }
+
     setSubmitting(true);
     setFeedback('');
+    setPollError('');
     try {
       const res = await startResearchRun({
         datasetId,
@@ -278,13 +339,16 @@ export function EvolutionTab({
         mode,
         budgetPreset,
         parentGenomeId: parentGenomeId || undefined,
-        idempotencyKey: createRunIdempotencyKey(),
+        idempotencyKey,
       });
+      // 성공 응답을 확인한 경우에만 미확정 멱등키를 폐기한다
+      pendingStartIntentRef.current = null;
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       if (isRunTerminal(res.run.state)) {
         notifiedTerminalRunIdsRef.current.add(res.run.id);
       }
       selectedRunIdRef.current = res.run.id;
+      selectionGenRef.current += 1;
       setActiveRun(res.run);
       setTrials([]);
       setEvents([]);
@@ -302,6 +366,7 @@ export function EvolutionTab({
   /** CAS expectedRevision 충돌(409) 시 최신 revision으로 1회 안전 재시도한다. */
   async function runWithCasRetry<T>(
     runId: string,
+    capturedGen: number,
     currentRev: number,
     action: (rev: number) => Promise<T>,
     canRetryState: (state: ResearchRunRecord['state']) => boolean,
@@ -312,7 +377,7 @@ export function EvolutionTab({
     } catch (err) {
       if (err instanceof ResearchApiError && err.status === 409 && err.code === 'REVISION_CONFLICT') {
         const fresh = await fetchResearchRunDetail(runId);
-        if (runId === selectedRunIdRef.current) {
+        if (runId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
           setActiveRun(fresh.run);
           setTrials(fresh.trials);
         }
@@ -326,71 +391,104 @@ export function EvolutionTab({
   }
 
   async function handlePause() {
-    if (!activeRun) return;
+    if (!activeRun || !effectiveRunId || activeRun.id !== effectiveRunId) return;
+    const targetRunId = activeRun.id;
+    const capturedGen = selectionGenRef.current;
+    const opId = ++activeControlOpIdRef.current;
     setControlBusy('pause');
     setFeedback('');
     try {
       const outcome = await runWithCasRetry(
-        activeRun.id,
+        targetRunId,
+        capturedGen,
         activeRun.revision,
-        rev => pauseResearchRun(activeRun.id, rev),
+        rev => pauseResearchRun(targetRunId, rev),
         s => s === 'queued' || s === 'running',
       );
       const res = outcome.value;
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
+      // 전역 라운드 목록 동기화는 안전하게 수행하되, 선택된 run이 바뀌었으면 현재 화면의 activeRun은 절대 덮어쓰지 않는다
+      if (targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+        void onDataMutatedRef.current();
+        return;
+      }
       setActiveRun(res.run);
       await loadRunSnapshot(res.run.id, false);
       await onDataMutatedRef.current();
-      setFeedback(
-        outcome.retried
-          ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 일시정지 완료 (revision ${res.run.revision}).`
-          : `라운드 일시정지 완료 (revision ${res.run.revision}).`,
-      );
+      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+        setFeedback(
+          outcome.retried
+            ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 일시정지 완료 (revision ${res.run.revision}).`
+            : `라운드 일시정지 완료 (revision ${res.run.revision}).`,
+        );
+      }
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : '일시정지에 실패했습니다.');
+      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+        setFeedback(err instanceof Error ? err.message : '일시정지에 실패했습니다.');
+      }
     } finally {
-      setControlBusy(null);
+      if (opId === activeControlOpIdRef.current) {
+        setControlBusy(null);
+      }
     }
   }
 
   async function handleResume() {
-    if (!activeRun) return;
+    if (!activeRun || !effectiveRunId || activeRun.id !== effectiveRunId) return;
+    const targetRunId = activeRun.id;
+    const capturedGen = selectionGenRef.current;
+    const opId = ++activeControlOpIdRef.current;
     setControlBusy('resume');
     setFeedback('');
     try {
       const outcome = await runWithCasRetry(
-        activeRun.id,
+        targetRunId,
+        capturedGen,
         activeRun.revision,
-        rev => resumeResearchRun(activeRun.id, rev),
+        rev => resumeResearchRun(targetRunId, rev),
         s => s === 'paused',
       );
       const res = outcome.value;
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       notifiedTerminalRunIdsRef.current.delete(res.run.id);
+      if (targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+        void onDataMutatedRef.current();
+        return;
+      }
       setActiveRun(res.run);
       await loadRunSnapshot(res.run.id, false);
       await onDataMutatedRef.current();
-      setFeedback(
-        outcome.retried
-          ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 재개 완료 (revision ${res.run.revision}).`
-          : `라운드 재개 완료 (revision ${res.run.revision}).`,
-      );
+      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+        setFeedback(
+          outcome.retried
+            ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 재개 완료 (revision ${res.run.revision}).`
+            : `라운드 재개 완료 (revision ${res.run.revision}).`,
+        );
+      }
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : '재개에 실패했습니다.');
+      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+        setFeedback(err instanceof Error ? err.message : '재개에 실패했습니다.');
+      }
     } finally {
-      setControlBusy(null);
+      if (opId === activeControlOpIdRef.current) {
+        setControlBusy(null);
+      }
     }
   }
 
   async function handleCancel() {
-    if (!activeRun) return;
+    if (!activeRun || !effectiveRunId || activeRun.id !== effectiveRunId) return;
+    const targetRunId = activeRun.id;
+    const capturedGen = selectionGenRef.current;
+    const opId = ++activeControlOpIdRef.current;
     setControlBusy('cancel');
     setFeedback('');
     try {
       const outcome = await runWithCasRetry(
-        activeRun.id,
+        targetRunId,
+        capturedGen,
         activeRun.revision,
-        rev => cancelResearchRun(activeRun.id, rev),
+        rev => cancelResearchRun(targetRunId, rev),
         s => s === 'queued' || s === 'running' || s === 'paused',
       );
       const res = outcome.value;
@@ -398,23 +496,37 @@ export function EvolutionTab({
       if (isRunTerminal(res.run.state)) {
         notifiedTerminalRunIdsRef.current.add(res.run.id);
       }
+      if (targetRunId !== selectedRunIdRef.current || capturedGen !== selectionGenRef.current) {
+        void onDataMutatedRef.current();
+        return;
+      }
       setActiveRun(res.run);
       await loadRunSnapshot(res.run.id, false);
       await onDataMutatedRef.current();
-      setFeedback(
-        outcome.retried
-          ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 중단 완료 · 채점된 부분 결과가 보존되었습니다.`
-          : `라운드 중단 완료 · 채점된 부분 결과가 보존되었습니다.`,
-      );
+      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+        setFeedback(
+          outcome.retried
+            ? `CAS 충돌(409, rev.${outcome.fromRevision}→${outcome.toRevision}) 감지 후 최신 revision으로 자동 재시도하여 라운드 중단 완료 · 채점된 부분 결과가 보존되었습니다.`
+            : `라운드 중단 완료 · 채점된 부분 결과가 보존되었습니다.`,
+        );
+      }
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : '중단에 실패했습니다.');
+      if (targetRunId === selectedRunIdRef.current && capturedGen === selectionGenRef.current) {
+        setFeedback(err instanceof Error ? err.message : '중단에 실패했습니다.');
+      }
     } finally {
-      setControlBusy(null);
+      if (opId === activeControlOpIdRef.current) {
+        setControlBusy(null);
+      }
     }
   }
 
+  // 현재 선택된 run과 일치하는 스냅샷만 화면/계통수/제어 버튼에 반영(지연 응답 오표시 차단)
+  const isCurrentActiveRun = Boolean(activeRun && effectiveRunId && activeRun.id === effectiveRunId);
+  const displayedRun = isCurrentActiveRun ? activeRun : null;
+
   // 계통수 및 파레토 데이터 구성
-  const championId = activeRun?.summary?.championGenomeId ?? activeRun?.progress.championGenomeId ?? null;
+  const championId = displayedRun?.summary?.championGenomeId ?? displayedRun?.progress.championGenomeId ?? null;
   const treeRoots = useMemo(
     () => buildLineageTree(genomes, trials, championId),
     [genomes, trials, championId],
@@ -498,30 +610,48 @@ export function EvolutionTab({
     }
   }
 
-  /** 스테핑 스톤에서 자식 분기 라운드 시작 (`POST /api/research/runs/:id/branch`). */
+  /** 스테핑 스톤에서 자식 분기 라운드 시작 (`POST /api/research/runs/:id/branch`) — 실패·응답 유실 재시도 시 동일 멱등키·시드 재사용. */
   async function handleBranchFromSteppingStone() {
-    const targetRunId = activeRun?.id ?? runs[0]?.id;
+    const targetRunId = (activeRun?.id === effectiveRunId ? activeRun?.id : effectiveRunId) ?? runs[0]?.id;
     if (!targetRunId || !selectedNodeId) {
       setFeedback('분기 기준 라운드와 스테핑 스톤 노드를 먼저 선택하세요.');
       return;
     }
+    const baseSeed = seedInput.trim().slice(0, 48) || '42';
+    const branchSignature = `${targetRunId}|${selectedNodeId}|${datasetId}|${mode}|quick|${baseSeed}`;
+    let idempotencyKey: string;
+    let branchSeed: string;
+    if (pendingBranchIntentRef.current?.signature === branchSignature) {
+      idempotencyKey = pendingBranchIntentRef.current.idempotencyKey;
+      branchSeed = pendingBranchIntentRef.current.branchSeed;
+    } else {
+      idempotencyKey = createRunIdempotencyKey('ui-branch');
+      const suffix = Date.now().toString(36).slice(-4);
+      branchSeed = `${baseSeed}-br-${suffix}`;
+      pendingBranchIntentRef.current = { signature: branchSignature, idempotencyKey, branchSeed };
+    }
+
+    const opId = ++activeControlOpIdRef.current;
     setControlBusy('branch');
     setFeedback('');
+    setPollError('');
     try {
-      const suffix = Date.now().toString(36).slice(-4);
-      const branchSeed = `${seedInput.trim().slice(0, 48) || '42'}-br-${suffix}`;
       const res = await branchResearchRun(targetRunId, {
         genomeId: selectedNodeId,
         datasetId,
         mode,
         budgetPreset: 'quick',
         seed: branchSeed,
+        idempotencyKey,
       });
+      // 성공 응답을 확인한 경우에만 미확정 분기 멱등키를 폐기한다
+      pendingBranchIntentRef.current = null;
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       if (isRunTerminal(res.run.state)) {
         notifiedTerminalRunIdsRef.current.add(res.run.id);
       }
       selectedRunIdRef.current = res.run.id;
+      selectionGenRef.current += 1;
       setActiveRun(res.run);
       setTrials([]);
       setEvents([]);
@@ -532,7 +662,9 @@ export function EvolutionTab({
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : '스테핑 스톤 분기에 실패했습니다.');
     } finally {
-      setControlBusy(null);
+      if (opId === activeControlOpIdRef.current) {
+        setControlBusy(null);
+      }
     }
   }
 
@@ -567,16 +699,17 @@ export function EvolutionTab({
   }, [trials, genomes, yMetric, championId]);
 
   const progressPct =
-    activeRun && activeRun.progress.totalIterations > 0
-      ? Math.min(100, Math.round((activeRun.progress.completedIterations / activeRun.progress.totalIterations) * 100))
+    displayedRun && displayedRun.progress.totalIterations > 0
+      ? Math.min(100, Math.round((displayedRun.progress.completedIterations / displayedRun.progress.totalIterations) * 100))
       : 0;
-  const canPause = Boolean(activeRun && (activeRun.state === 'queued' || activeRun.state === 'running'));
-  const canResume = Boolean(activeRun && activeRun.state === 'paused');
+  const canPause = Boolean(displayedRun && (displayedRun.state === 'queued' || displayedRun.state === 'running'));
+  const canResume = Boolean(displayedRun && displayedRun.state === 'paused');
   const canCancel = Boolean(
-    activeRun && (activeRun.state === 'queued' || activeRun.state === 'running' || activeRun.state === 'paused'),
+    displayedRun &&
+      (displayedRun.state === 'queued' || displayedRun.state === 'running' || displayedRun.state === 'paused'),
   );
   const championHash =
-    activeRun?.summary?.championHash ?? activeRun?.progress.championDeterministicHash ?? null;
+    displayedRun?.summary?.championHash ?? displayedRun?.progress.championDeterministicHash ?? null;
 
   return (
     <div className="sv2-stack">
@@ -756,6 +889,29 @@ export function EvolutionTab({
           )}
         </div>
 
+        {pollError && (
+          <div className="sv2-status-note warn sv2-error-row" role="alert" data-testid="evolution-poll-error">
+            <span>
+              라운드 상태 조회 일시 오류: {pollError}
+              {activeRunState && isRunActive(activeRunState) ? ' (자동 재시도 중...)' : ''}
+            </span>
+            {effectiveRunId && (
+              <button
+                type="button"
+                className="button secondary sv2-btn-sm"
+                onClick={() => {
+                  manualRefreshAbortRef.current?.abort();
+                  const controller = new AbortController();
+                  manualRefreshAbortRef.current = controller;
+                  void loadRunSnapshot(effectiveRunId, false, controller.signal);
+                }}
+              >
+                지금 재시도
+              </button>
+            )}
+          </div>
+        )}
+
         {feedback && (
           <p className="sv2-status-note info" role="status">
             {feedback}
@@ -764,32 +920,34 @@ export function EvolutionTab({
 
         {/* 실시간 진행률 (aria-live="polite") */}
         <div className="sv2-run-live" aria-live="polite" data-testid="evolution-run-status">
-          {!activeRun ? (
+          {!displayedRun ? (
             <p className="sv2-muted">
-              진화 라운드를 시작하면 워커 스레드에서 Purged WFO·CPCV·비용 스트레스·U/H/E Ablation을 결정론적으로 실행합니다.
+              {effectiveRunId
+                ? '선택된 진화 라운드 상세 정보를 불러오는 중입니다…'
+                : '진화 라운드를 시작하면 워커 스레드에서 Purged WFO·CPCV·비용 스트레스·U/H/E Ablation을 결정론적으로 실행합니다.'}
             </p>
           ) : (
             <>
               <div className="sv2-run-live-head">
                 <div className="sv2-chip-row">
-                  <strong data-testid="active-run-id">{activeRun.id}</strong>
+                  <strong data-testid="active-run-id">{displayedRun.id}</strong>
                   <Badge
                     tone={
-                      activeRun.state === 'completed'
+                      displayedRun.state === 'completed'
                         ? 'teal'
-                        : activeRun.state === 'paused' || activeRun.state === 'cancelled'
+                        : displayedRun.state === 'paused' || displayedRun.state === 'cancelled'
                           ? 'amber'
                           : 'neutral'
                     }
                   >
-                    {RUN_STATE_LABELS[activeRun.state]}
+                    {RUN_STATE_LABELS[displayedRun.state]}
                   </Badge>
-                  <Badge tone="neutral">rev.{activeRun.revision}</Badge>
-                  <Badge tone="neutral">seed: {activeRun.seed}</Badge>
-                  {activeRun.errorCode && <Badge tone="amber">{activeRun.errorCode}</Badge>}
+                  <Badge tone="neutral">rev.{displayedRun.revision}</Badge>
+                  <Badge tone="neutral">seed: {displayedRun.seed}</Badge>
+                  {displayedRun.errorCode && <Badge tone="amber">{displayedRun.errorCode}</Badge>}
                 </div>
                 <span className="number">
-                  {activeRun.progress.completedIterations} / {activeRun.progress.totalIterations} 회 ({progressPct}%)
+                  {displayedRun.progress.completedIterations} / {displayedRun.progress.totalIterations} 회 ({progressPct}%)
                 </span>
               </div>
 
@@ -809,7 +967,7 @@ export function EvolutionTab({
                   <dt>챔피언 게놈 ID</dt>
                   <dd>
                     <code data-testid="champion-genome-id">
-                      {activeRun.summary?.championGenomeId ?? activeRun.progress.championGenomeId}
+                      {displayedRun.summary?.championGenomeId ?? displayedRun.progress.championGenomeId}
                     </code>
                   </dd>
                 </div>
@@ -822,22 +980,22 @@ export function EvolutionTab({
                 <div>
                   <dt>챔피언 점수 (Train / Holdout)</dt>
                   <dd className="number">
-                    {fmtNum(activeRun.summary?.championScore ?? activeRun.progress.championScore, 4)} /{' '}
-                    {fmtNum(activeRun.summary?.championHoldoutScore, 4)}
+                    {fmtNum(displayedRun.summary?.championScore ?? displayedRun.progress.championScore, 4)} /{' '}
+                    {fmtNum(displayedRun.summary?.championHoldoutScore, 4)}
                   </dd>
                 </div>
                 <div>
                   <dt>시행 원장 (채점 시행 수)</dt>
                   <dd className="number">
                     {trials.filter(t => t.status === 'scored').length}건 채점 / 전체 {trials.length}건
-                    {activeRun.summary && ` · N_cum ${activeRun.summary.nCumulative}`}
+                    {displayedRun.summary && ` · N_cum ${displayedRun.summary.nCumulative}`}
                   </dd>
                 </div>
               </dl>
 
-              {activeRun.state === 'cancelled' && (
+              {displayedRun.state === 'cancelled' && (
                 <p className="sv2-status-note warn" data-testid="cancelled-partial-notice">
-                  중단 시점까지의 부분 결과가 보존되었습니다(완료 반복 {activeRun.progress.completedIterations}회, 보존 시행 {trials.length}건, 챔피언 {shortHash(activeRun.progress.championGenomeId, 12)}).
+                  중단 시점까지의 부분 결과가 보존되었습니다(완료 반복 {displayedRun.progress.completedIterations}회, 보존 시행 {trials.length}건, 챔피언 {shortHash(displayedRun.progress.championGenomeId, 12)}).
                 </p>
               )}
             </>

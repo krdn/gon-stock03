@@ -103,14 +103,24 @@ export function Strategies() {
   const [rsiRuns, setRsiRuns] = useState<ExternalRsiRunEntry[]>([]);
   const [arenaSessions, setArenaSessions] = useState<ResearchArenaSessionRecord[]>([]);
   const [candidates, setCandidates] = useState<ResearchCandidateRecord[]>([]);
+  const [candidatesLoading, setCandidatesLoading] = useState(false);
+  const [candidatesLoaded, setCandidatesLoaded] = useState(false);
   const [researchLoading, setResearchLoading] = useState(false);
   const [researchSettledCount, setResearchSettledCount] = useState(0);
   const [sectionErrors, setSectionErrors] = useState<ResearchSectionErrors>(EMPTY_SECTION_ERRORS);
 
-  // 요청 세대 카운터 및 AbortController (늦은 병렬 응답이 최신 상태를 덮어쓰는 레이스 차단)
+  // 개요·상세 조회가 공유하는 컬렉션별 단일 단조 세대 카운터 + AbortController (역전 덮어쓰기 원천 차단)
+  const collectionSeqRef = useRef<Record<keyof ResearchSectionErrors, number>>({
+    overview: 0,
+    datasets: 0,
+    genomes: 0,
+    runs: 0,
+    arenas: 0,
+    candidates: 0,
+    rsiRuns: 0,
+  });
   const coreGenerationRef = useRef(0);
   const coreAbortRef = useRef<AbortController | null>(null);
-  const detailedGenerationRef = useRef(0);
   const detailedAbortRef = useRef<AbortController | null>(null);
 
   const [selectedRunId, setSelectedRunId] = useState<string | null>(urlRunId);
@@ -126,12 +136,16 @@ export function Strategies() {
     setEditorDraft(editorDraftFromTransfer(routerDraft));
   }, [routerDraft, location.key]);
 
-  /** 개요·데이터셋·RSI 기록을 세대 검증 및 AbortController와 함께 조회한다. */
+  /** 개요·데이터셋·RSI 기록을 컬렉션 공용 세대 카운터 및 AbortController와 함께 조회한다. */
   const loadCoreResearch = useCallback(async () => {
     coreAbortRef.current?.abort();
     const controller = new AbortController();
     coreAbortRef.current = controller;
-    const gen = ++coreGenerationRef.current;
+    const coreGen = ++coreGenerationRef.current;
+
+    const ovSeq = ++collectionSeqRef.current.overview;
+    const dsSeq = ++collectionSeqRef.current.datasets;
+    const rsiSeq = ++collectionSeqRef.current.rsiRuns;
 
     setResearchLoading(true);
     const [ovRes, dsRes, rsiRes] = await Promise.allSettled([
@@ -139,48 +153,66 @@ export function Strategies() {
       fetchResearchDatasets(controller.signal),
       fetchLocalRsiRuns(controller.signal),
     ]);
-    if (controller.signal.aborted || gen !== coreGenerationRef.current) return;
+    if (controller.signal.aborted) return;
 
     const nextErrors: Partial<ResearchSectionErrors> = {};
 
-    if (ovRes.status === 'fulfilled') {
-      setOverview(ovRes.value);
-      nextErrors.overview = '';
-      setRuns(prev => (prev.length === 0 ? ovRes.value.recentRuns : prev));
-      setGenomes(prev => (prev.length === 0 ? ovRes.value.topGenomes : prev));
-      if (dsRes.status !== 'fulfilled') {
-        setDatasets(prev => (prev.length === 0 ? (ovRes.value.datasets ?? prev) : prev));
+    if (ovSeq === collectionSeqRef.current.overview) {
+      if (ovRes.status === 'fulfilled') {
+        setOverview(ovRes.value);
+        nextErrors.overview = '';
+        setRuns(prev => (prev.length === 0 ? ovRes.value.recentRuns : prev));
+        setGenomes(prev => (prev.length === 0 ? ovRes.value.topGenomes : prev));
+      } else if (!isAbortError(ovRes.reason)) {
+        nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
       }
-    } else if (!isAbortError(ovRes.reason)) {
-      nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
     }
 
-    if (dsRes.status === 'fulfilled') {
-      setDatasets(dsRes.value);
-      nextErrors.datasets = '';
-    } else if (!isAbortError(dsRes.reason)) {
-      nextErrors.datasets = formatFetchFailure(dsRes.reason, '데이터셋 표본 진단을 불러오지 못했습니다.');
+    if (dsSeq === collectionSeqRef.current.datasets) {
+      if (dsRes.status === 'fulfilled') {
+        setDatasets(dsRes.value);
+        nextErrors.datasets = '';
+      } else if (!isAbortError(dsRes.reason)) {
+        if (ovRes.status === 'fulfilled') {
+          setDatasets(prev => (prev.length === 0 ? (ovRes.value.datasets ?? prev) : prev));
+        }
+        nextErrors.datasets = formatFetchFailure(dsRes.reason, '데이터셋 표본 진단을 불러오지 못했습니다.');
+      }
     }
 
-    if (rsiRes.status === 'fulfilled') {
-      setRsiRuns(rsiRes.value);
-      nextErrors.rsiRuns = '';
-    } else if (!isAbortError(rsiRes.reason)) {
-      nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
+    if (rsiSeq === collectionSeqRef.current.rsiRuns) {
+      if (rsiRes.status === 'fulfilled') {
+        setRsiRuns(rsiRes.value);
+        nextErrors.rsiRuns = '';
+      } else if (!isAbortError(rsiRes.reason)) {
+        nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
+      }
     }
 
-    setSectionErrors(prev => ({ ...prev, ...nextErrors }));
-    setResearchLoading(false);
-    setResearchSettledCount(c => c + 1);
+    if (Object.keys(nextErrors).length > 0) {
+      setSectionErrors(prev => ({ ...prev, ...nextErrors }));
+    }
+    if (coreGen === coreGenerationRef.current) {
+      setResearchLoading(false);
+      setResearchSettledCount(c => c + 1);
+    }
   }, []);
 
-  /** 진화·게놈·Ablation·검증·아레나 전용 상세 컬렉션을 세대 검증 및 AbortController와 함께 최신화한다. */
+  /** 진화·게놈·Ablation·검증·아레나 전용 상세 컬렉션을 컬렉션 공용 세대 카운터 및 AbortController와 함께 최신화한다. */
   const loadDetailedResearch = useCallback(async () => {
     detailedAbortRef.current?.abort();
     const controller = new AbortController();
     detailedAbortRef.current = controller;
-    const gen = ++detailedGenerationRef.current;
 
+    const ovSeq = ++collectionSeqRef.current.overview;
+    const dsSeq = ++collectionSeqRef.current.datasets;
+    const gSeq = ++collectionSeqRef.current.genomes;
+    const rSeq = ++collectionSeqRef.current.runs;
+    const aSeq = ++collectionSeqRef.current.arenas;
+    const cSeq = ++collectionSeqRef.current.candidates;
+    const rsiSeq = ++collectionSeqRef.current.rsiRuns;
+
+    setCandidatesLoading(true);
     const [ovRes, gRes, rRes, aRes, cRes, rsiRes] = await Promise.allSettled([
       fetchResearchOverview(controller.signal),
       fetchResearchGenomes({ limit: 200 }, controller.signal),
@@ -189,55 +221,79 @@ export function Strategies() {
       fetchResearchCandidates({ limit: 50 }, controller.signal),
       fetchLocalRsiRuns(controller.signal),
     ]);
-    if (controller.signal.aborted || gen !== detailedGenerationRef.current) return;
+    if (controller.signal.aborted) {
+      if (cSeq === collectionSeqRef.current.candidates) {
+        setCandidatesLoading(false);
+      }
+      return;
+    }
 
     const nextErrors: Partial<ResearchSectionErrors> = {};
 
-    if (ovRes.status === 'fulfilled') {
-      setOverview(ovRes.value);
+    if (ovSeq === collectionSeqRef.current.overview) {
+      if (ovRes.status === 'fulfilled') {
+        setOverview(ovRes.value);
+        nextErrors.overview = '';
+      } else if (!isAbortError(ovRes.reason)) {
+        nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
+      }
+    }
+
+    if (dsSeq === collectionSeqRef.current.datasets && ovRes.status === 'fulfilled') {
       setDatasets(ovRes.value.datasets);
-      nextErrors.overview = '';
       nextErrors.datasets = '';
-    } else if (!isAbortError(ovRes.reason)) {
-      nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
     }
 
-    if (gRes.status === 'fulfilled') {
-      setGenomes(gRes.value);
-      nextErrors.genomes = '';
-    } else if (!isAbortError(gRes.reason)) {
-      nextErrors.genomes = formatFetchFailure(gRes.reason, '게놈 카탈로그를 불러오지 못했습니다.');
+    if (gSeq === collectionSeqRef.current.genomes) {
+      if (gRes.status === 'fulfilled') {
+        setGenomes(gRes.value);
+        nextErrors.genomes = '';
+      } else if (!isAbortError(gRes.reason)) {
+        nextErrors.genomes = formatFetchFailure(gRes.reason, '게놈 카탈로그를 불러오지 못했습니다.');
+      }
     }
 
-    if (rRes.status === 'fulfilled') {
-      setRuns(rRes.value);
-      nextErrors.runs = '';
-    } else if (!isAbortError(rRes.reason)) {
-      nextErrors.runs = formatFetchFailure(rRes.reason, '연구 라운드 목록을 불러오지 못했습니다.');
+    if (rSeq === collectionSeqRef.current.runs) {
+      if (rRes.status === 'fulfilled') {
+        setRuns(rRes.value);
+        nextErrors.runs = '';
+      } else if (!isAbortError(rRes.reason)) {
+        nextErrors.runs = formatFetchFailure(rRes.reason, '연구 라운드 목록을 불러오지 못했습니다.');
+      }
     }
 
-    if (aRes.status === 'fulfilled') {
-      setArenaSessions(aRes.value);
-      nextErrors.arenas = '';
-    } else if (!isAbortError(aRes.reason)) {
-      nextErrors.arenas = formatFetchFailure(aRes.reason, 'Shadow Arena 세션을 불러오지 못했습니다.');
+    if (aSeq === collectionSeqRef.current.arenas) {
+      if (aRes.status === 'fulfilled') {
+        setArenaSessions(aRes.value);
+        nextErrors.arenas = '';
+      } else if (!isAbortError(aRes.reason)) {
+        nextErrors.arenas = formatFetchFailure(aRes.reason, 'Shadow Arena 세션을 불러오지 못했습니다.');
+      }
     }
 
-    if (cRes.status === 'fulfilled') {
-      setCandidates(cRes.value);
-      nextErrors.candidates = '';
-    } else if (!isAbortError(cRes.reason)) {
-      nextErrors.candidates = formatFetchFailure(cRes.reason, '승격 후보(Candidate) 목록을 불러오지 못했습니다.');
+    if (cSeq === collectionSeqRef.current.candidates) {
+      setCandidatesLoading(false);
+      if (cRes.status === 'fulfilled') {
+        setCandidates(cRes.value);
+        setCandidatesLoaded(true);
+        nextErrors.candidates = '';
+      } else if (!isAbortError(cRes.reason)) {
+        nextErrors.candidates = formatFetchFailure(cRes.reason, '승격 후보(Candidate) 목록을 불러오지 못했습니다.');
+      }
     }
 
-    if (rsiRes.status === 'fulfilled') {
-      setRsiRuns(rsiRes.value);
-      nextErrors.rsiRuns = '';
-    } else if (!isAbortError(rsiRes.reason)) {
-      nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
+    if (rsiSeq === collectionSeqRef.current.rsiRuns) {
+      if (rsiRes.status === 'fulfilled') {
+        setRsiRuns(rsiRes.value);
+        nextErrors.rsiRuns = '';
+      } else if (!isAbortError(rsiRes.reason)) {
+        nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
+      }
     }
 
-    setSectionErrors(prev => ({ ...prev, ...nextErrors }));
+    if (Object.keys(nextErrors).length > 0) {
+      setSectionErrors(prev => ({ ...prev, ...nextErrors }));
+    }
   }, []);
 
   // 마운트 및 전역 긴급정지 상태 전환 시 연구 개요 동기화
@@ -542,6 +598,8 @@ export function Strategies() {
                   runs={runs}
                   arenaSessions={arenaSessions}
                   candidates={candidates}
+                  candidatesLoading={candidatesLoading}
+                  candidatesLoaded={candidatesLoaded}
                   arenasError={sectionErrors.arenas}
                   candidatesError={sectionErrors.candidates}
                   runsError={sectionErrors.runs}

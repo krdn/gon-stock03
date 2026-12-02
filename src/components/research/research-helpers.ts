@@ -969,9 +969,11 @@ export function buildFinitePolylineSegments(
   ) {
     return [];
   }
-  const span = maxV - minV;
-  if (!Number.isFinite(span)) return [];
-  const safeSpan = Math.max(span, 1e-6);
+  const halfMin = minV * 0.5;
+  const halfMax = maxV * 0.5;
+  const halfSpan = halfMax - halfMin;
+  if (!Number.isFinite(halfSpan)) return [];
+  const safeHalfSpan = Math.max(halfSpan, 0.5e-6);
   const denom = Math.max(totalLen - 1, 1);
 
   const segments: string[] = [];
@@ -985,7 +987,8 @@ export function buildFinitePolylineSegments(
       continue;
     }
     const x = padLeft + (i / denom) * plotW;
-    const y = padTop + (1 - (v - minV) / safeSpan) * plotH;
+    const normY = (v * 0.5 - halfMin) / safeHalfSpan;
+    const y = padTop + (1 - Math.max(0, Math.min(1, normY))) * plotH;
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
       if (current.length >= 2) segments.push(current.join(' '));
       current = [];
@@ -1009,6 +1012,53 @@ export function sanitizeFiniteLooItems<T extends { mean: number; ciLow: number; 
   return items.filter(
     item => Number.isFinite(item.mean) && Number.isFinite(item.ciLow) && Number.isFinite(item.ciHigh),
   );
+}
+
+/**
+ * LOO 막대 및 95% CI 수염의 SVG X 좌표를 오버플로 없이 계산한다.
+ * - `Number.MAX_VALUE` / `-Number.MAX_VALUE` 입력에서도 `v + absMax`·`2 * absMax` 오버플로(`Infinity/Infinity=NaN`)가
+ *   발생하지 않도록 먼저 `norm = v / absMax` (`[-1, 1]`)로 정규화한 뒤 픽셀 좌표를 산출한다.
+ */
+export function computeLooBarGeometry(
+  item: { mean: number; ciLow: number; ciHigh: number },
+  opts: { absMax: number; padLeft: number; plotW: number },
+): { zeroX: number; xVal: number; barX: number; barW: number; ciL: number; ciH: number } | null {
+  const { absMax, padLeft, plotW } = opts;
+  if (
+    !Number.isFinite(absMax) ||
+    absMax <= 0 ||
+    !Number.isFinite(padLeft) ||
+    !Number.isFinite(plotW) ||
+    plotW <= 0 ||
+    !Number.isFinite(item.mean) ||
+    !Number.isFinite(item.ciLow) ||
+    !Number.isFinite(item.ciHigh)
+  ) {
+    return null;
+  }
+  const scaleNorm = (v: number): number => {
+    const norm = Math.max(-1, Math.min(1, v / absMax));
+    return padLeft + (norm + 1) * 0.5 * plotW;
+  };
+  const zeroX = padLeft + 0.5 * plotW;
+  const xVal = scaleNorm(item.mean);
+  const ciLowX = scaleNorm(item.ciLow);
+  const ciHighX = scaleNorm(item.ciHigh);
+  const ciL = Math.min(ciLowX, ciHighX);
+  const ciH = Math.max(ciLowX, ciHighX);
+  const barX = Math.min(zeroX, xVal);
+  const barW = Math.max(2, Math.abs(xVal - zeroX));
+  if (
+    !Number.isFinite(zeroX) ||
+    !Number.isFinite(xVal) ||
+    !Number.isFinite(barX) ||
+    !Number.isFinite(barW) ||
+    !Number.isFinite(ciL) ||
+    !Number.isFinite(ciH)
+  ) {
+    return null;
+  }
+  return { zeroX, xVal, barX, barW, ciL, ciH };
 }
 
 /** 숫자 포맷터: 소수 자릿수 안전 출력. */

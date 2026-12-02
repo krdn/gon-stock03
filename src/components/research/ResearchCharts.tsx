@@ -9,6 +9,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 import type { AblationReport, AdaptiveGuardrailRule, GuardrailEvidence } from '../../../shared/quant/types';
 import {
   buildFinitePolylineSegments,
+  computeLooBarGeometry,
   filterFiniteParetoPoints,
   fmtNum,
   sanitizeFiniteLooItems,
@@ -539,11 +540,7 @@ export function LooContributionSvg({
 
   const rawVals = items.flatMap(i => [i.mean, i.ciLow, i.ciHigh, 0]).filter(Number.isFinite);
   const absMax = Math.max(0.5, ...rawVals.map(v => Math.abs(v)));
-  const scaleX = (v: number) => {
-    const safeV = Number.isFinite(v) ? v : 0;
-    return pad.left + ((safeV + absMax) / (2 * absMax)) * plotW;
-  };
-  const zeroX = scaleX(0);
+  const zeroX = pad.left + 0.5 * plotW;
 
   return (
     <div ref={boxRef} className="sv2-chart-box">
@@ -562,15 +559,13 @@ export function LooContributionSvg({
           <>
             <line x1={zeroX} x2={zeroX} y1={pad.top} y2={height - pad.bottom + 4} stroke="#9fb0ba" strokeDasharray="3 3" />
             {items.map((item, idx) => {
+              const geom = computeLooBarGeometry(item, { absMax, padLeft: pad.left, plotW });
+              if (!geom) return null;
               const rowTop = pad.top + idx * rowH;
               const cy = stacked ? rowTop + 34 : rowTop + rowH / 2;
-              const xVal = scaleX(item.mean);
-              const barX = Math.min(zeroX, xVal);
-              const barW = Math.max(2, Math.abs(xVal - zeroX));
-              const ciL = scaleX(item.ciLow);
-              const ciH = scaleX(item.ciHigh);
+              const { barX, barW, ciL, ciH } = geom;
               const positive = item.mean >= 0;
-              const formattedVal = `${item.mean >= 0 ? '+' : ''}${item.mean.toFixed(2)}${item.unit}`;
+              const formattedVal = `${item.mean >= 0 ? '+' : ''}${Math.abs(item.mean) >= 1e6 ? item.mean.toExponential(2) : item.mean.toFixed(2)}${item.unit}`;
               return (
                 <g key={item.label}>
                   {stacked ? (
@@ -660,10 +655,14 @@ export function BootstrapHistogramSvg({
   }
 
   const maxCount = Math.max(1, ...histogram.bins.map(b => b.count));
-  const rawSpan = histogram.maxVal - histogram.minVal;
-  const span = Number.isFinite(rawSpan) ? Math.max(rawSpan, 0.01) : 1;
-  const scaleX = (v: number) =>
-    pad.left + Math.max(0, Math.min(1, (v - histogram.minVal) / span)) * plotW;
+  const halfMin = histogram.minVal * 0.5;
+  const halfMax = histogram.maxVal * 0.5;
+  const rawHalfSpan = halfMax - halfMin;
+  const safeHalfSpan = Number.isFinite(rawHalfSpan) ? Math.max(rawHalfSpan, 0.005) : 0.5;
+  const scaleX = (v: number) => {
+    const norm = Math.max(0, Math.min(1, (v * 0.5 - halfMin) / safeHalfSpan));
+    return pad.left + norm * plotW;
+  };
   const barW = plotW / histogram.bins.length;
 
   const ciLowX = scaleX(histogram.ciLow);

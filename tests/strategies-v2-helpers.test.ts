@@ -19,6 +19,7 @@ import {
   canonicalizeJsonDisplay,
   checkGenomeLegacyCompatibility,
   computeBlockBootstrapHistogram,
+  computeLooBarGeometry,
   describeDatasetBadge,
   diffGenomes,
   filterFiniteParetoPoints,
@@ -278,6 +279,51 @@ test('SVG 차트 비유한 좌표 가드 헬퍼는 NaN/Infinity를 구간 분리
     { label: 'inf', mean: 0.1, ciLow: Number.NEGATIVE_INFINITY, ciHigh: 0.2 },
   ]);
   assert.deepEqual(finiteLoo.map(i => i.label), ['ok']);
+
+  // Number.MAX_VALUE / -Number.MAX_VALUE LOO 좌표 오버플로(Infinity/Infinity=NaN) 차단 검증
+  const maxPosGeom = computeLooBarGeometry(
+    { mean: Number.MAX_VALUE, ciLow: -Number.MAX_VALUE, ciHigh: Number.MAX_VALUE },
+    { absMax: Number.MAX_VALUE, padLeft: 14, plotW: 260 },
+  );
+  assert.ok(maxPosGeom !== null);
+  for (const coord of Object.values(maxPosGeom)) {
+    assert.equal(Number.isFinite(coord), true);
+  }
+  assert.equal(maxPosGeom.ciL, 14);
+  assert.equal(maxPosGeom.ciH, 274);
+  assert.equal(maxPosGeom.xVal, 274);
+
+  const maxNegGeom = computeLooBarGeometry(
+    { mean: -Number.MAX_VALUE, ciLow: -Number.MAX_VALUE, ciHigh: 0 },
+    { absMax: Number.MAX_VALUE, padLeft: 20, plotW: 200 },
+  );
+  assert.ok(maxNegGeom !== null);
+  for (const coord of Object.values(maxNegGeom)) {
+    assert.equal(Number.isFinite(coord), true);
+  }
+  assert.equal(maxNegGeom.barX, 20);
+  assert.equal(maxNegGeom.barW, 100);
+  assert.equal(
+    computeLooBarGeometry(
+      { mean: Number.NaN, ciLow: 0, ciHigh: 1 },
+      { absMax: 1, padLeft: 10, plotW: 100 },
+    ),
+    null,
+  );
+
+  // 극단 범위 [-Number.MAX_VALUE, Number.MAX_VALUE] polyline 분할 오버플로 차단 검증
+  const extremeSegs = buildFinitePolylineSegments([-Number.MAX_VALUE, 0, Number.MAX_VALUE], {
+    minV: -Number.MAX_VALUE,
+    maxV: Number.MAX_VALUE,
+    totalLen: 3,
+    padLeft: 20,
+    padTop: 10,
+    plotW: 200,
+    plotH: 100,
+  });
+  assert.equal(extremeSegs.length, 1);
+  assert.equal(extremeSegs[0].includes('NaN'), false);
+  assert.equal(extremeSegs[0].includes('Infinity'), false);
 });
 
 test('describeDatasetBadge는 INSUFFICIENT_FOR_PROMOTION과 INSUFFICIENT_DATA를 정직하게 구분하고 isAbortError를 판별한다', () => {

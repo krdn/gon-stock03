@@ -42,6 +42,8 @@ export interface ArenaTabProps {
   runs: ResearchRunRecord[];
   arenaSessions: ResearchArenaSessionRecord[];
   candidates: ResearchCandidateRecord[];
+  candidatesLoading?: boolean;
+  candidatesLoaded?: boolean;
   arenasError?: string;
   candidatesError?: string;
   runsError?: string;
@@ -97,6 +99,8 @@ export function ArenaTab({
   runs,
   arenaSessions,
   candidates,
+  candidatesLoading = false,
+  candidatesLoaded = true,
   arenasError = '',
   candidatesError = '',
   runsError = '',
@@ -596,6 +600,10 @@ export function ArenaTab({
               </button>
             )}
           </div>
+        ) : (candidatesLoading || !candidatesLoaded) && displayedCandidates.length === 0 ? (
+          <p className="sv2-status-note info sv2-mt-sm" role="status" data-testid="candidates-loading-state">
+            후보 판정 목록을 불러오는 중입니다…
+          </p>
         ) : displayedCandidates.length === 0 ? (
           <div className="sv2-empty-inline sv2-mt-sm" data-testid="candidates-empty-state">
             <p>

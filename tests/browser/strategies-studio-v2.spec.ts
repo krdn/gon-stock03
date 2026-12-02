@@ -527,3 +527,211 @@ test('시나리오 9: 390px 모바일 뷰포트 전 7탭 가로 오버플로 0 �
     await fixture.dispose();
   }
 });
+
+test('시나리오 10 (R2 회귀): 후보 최초 로딩 중 0건 조기 미노출 및 개요·상세 RSI 공유 세대 역전 차단', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseCandidates: () => void = () => {};
+  let releaseSlowOverviewRsi: () => void = () => {};
+  try {
+    // 1. 후보 최초 응답 보류 중에는 로딩 안내만 표시하고 "승격 후보 0건"을 조기 표시하지 않음
+    let candidatesReleased = false;
+    let heldCandCount = 0;
+    const candidatesGate = new Promise<void>(resolve => {
+      releaseCandidates = () => {
+        candidatesReleased = true;
+        resolve();
+      };
+    });
+    await page.route('**/api/research/candidates**', async route => {
+      if (!candidatesReleased) {
+        heldCandCount += 1;
+        await candidatesGate;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=arena`);
+    await waitWorkbenchReady(page);
+    await expect.poll(() => heldCandCount, { timeout: 5_000 }).toBeGreaterThanOrEqual(1);
+    await expect(page.getByTestId('candidates-loading-state')).toBeVisible();
+    await expect(page.getByTestId('candidates-empty-state')).toHaveCount(0);
+
+    releaseCandidates();
+    await expect(page.getByTestId('candidates-empty-state')).toBeVisible({ timeout: 10_000 });
+    await page.unroute('**/api/research/candidates**');
+
+    // 2. 개요 RSI(늦은 200 성공)가 최신 상세 RSI(503 오류 배너)를 덮어쓰지 못함을 검증
+    await page.goto(`${fixture.baseUrl}/strategies`);
+    await waitWorkbenchReady(page);
+    await expect(page.getByRole('button', { name: '연구 상태 새로고침', exact: true })).toBeEnabled();
+
+    const slowOverviewRsiGate = new Promise<void>(resolve => {
+      releaseSlowOverviewRsi = resolve;
+    });
+    let rsiCallCount = 0;
+    await page.route('**/api/research/rsi-runs', async route => {
+      rsiCallCount += 1;
+      if (rsiCallCount === 1) {
+        await slowOverviewRsiGate;
+        await route.continue();
+        return;
+      }
+      if (rsiCallCount === 2) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'RSI_TEMP_UNAVAILABLE', error: 'RSI 저장소 일시 점검 중' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    // 개요 새로고침으로 1번째 RSI 요청을 보류시킨 뒤 진화 랩 진입 → 2번째 상세 RSI(503) 유발
+    await page.getByRole('button', { name: '연구 상태 새로고침', exact: true }).click();
+    await expect.poll(() => rsiCallCount, { timeout: 5_000 }).toBe(1);
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    const rsiAlert = page.getByTestId('evolution-rsi-error');
+    await expect(rsiAlert).toBeVisible({ timeout: 10_000 });
+    await expect(rsiAlert).toContainText('RSI 저장소 일시 점검 중');
+
+    // 보류된 1번째(개요) RSI 200 응답을 뒤늦게 해제해도 최신 503 오류 배너가 유지되어야 함
+    releaseSlowOverviewRsi();
+    await page.waitForTimeout(350);
+    await expect(rsiAlert).toBeVisible();
+    await page.unroute('**/api/research/rsi-runs');
+  } finally {
+    releaseCandidates();
+    releaseSlowOverviewRsi();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 11 (R2 회귀): 시작 멱등키 재사용(중복 생성 0) · 활성 폴링 503 후 자동 복구 · 지연 제어 응답 run B 보호', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture({ iterationDelayMs: 260 });
+  let releaseDelayedPause: () => void = () => {};
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+
+    // 1. 첫 POST /api/research/runs를 실서버에 전달해 생성되게 둔 뒤 브라우저 응답만 유실(abort) → 재클릭 시 동일 idempotencyKey 재사용 검증
+    const seenStartKeys: string[] = [];
+    let simulatedLoss = false;
+    await page.route('**/api/research/runs', async route => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      const rawBody = route.request().postData() ?? '{}';
+      const parsed = JSON.parse(rawBody) as { idempotencyKey?: string };
+      if (parsed.idempotencyKey) seenStartKeys.push(parsed.idempotencyKey);
+
+      if (!simulatedLoss) {
+        simulatedLoss = true;
+        // 실서버에는 정상 전달해 run 1건을 생성한 뒤 클라이언트 응답만 유실 시뮬레이션
+        await fetch(route.request().url(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: rawBody,
+        });
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('idem-recover-88');
+    const startBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await startBtn.click();
+    await expect(page.getByText(/네트워크 요청 실패/)).toBeVisible({ timeout: 10_000 });
+
+    // 동일 입력 재클릭 → 보관된 동일 idempotencyKey 재사용으로 중복 run 없이 동일 run 복원
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await page.unroute('**/api/research/runs');
+
+    expect(seenStartKeys.length).toBe(2);
+    expect(seenStartKeys[0]).toBeTruthy();
+    expect(seenStartKeys[1]).toBe(seenStartKeys[0]);
+    const runsAfterIdem = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=20`)).json()) as {
+      runs: Array<{ id: string }>;
+    };
+    expect(runsAfterIdem.runs.length, '멱등키 재사용 실패로 중복 run이 생성됨').toBe(1);
+    const completedRunBId = runsAfterIdem.runs[0].id;
+
+    // 2. 활성 폴링 중 1회 503 일시 오류 발생 후 자동 복구 및 완료 도달 검증
+    let injectedTransient503 = false;
+    await page.route('**/api/research/runs/*', async route => {
+      const url = new URL(route.request().url());
+      if (
+        route.request().method() === 'GET' &&
+        /^\/api\/research\/runs\/run-[^/]+$/.test(url.pathname) &&
+        !url.pathname.endsWith(completedRunBId) &&
+        !injectedTransient503
+      ) {
+        injectedTransient503 = true;
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'TRANSIENT_503', error: '일시적 조회 장애' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.getByLabel('결정론 시드').fill('poll-recover-99');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-poll-error')).toBeVisible({ timeout: 10_000 });
+    // 자동 재시도로 일시 오류 배너가 해소되고 최종 완료까지 도달해야 함
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await expect(page.getByTestId('evolution-poll-error')).toHaveCount(0);
+    await page.unroute('**/api/research/runs/*');
+
+    // 3. 지연된 run A pause 응답이 완료된 run B를 덮어쓰지 않고 재개 버튼을 활성화하지 않음 검증
+    const delayedPauseGate = new Promise<void>(resolve => {
+      releaseDelayedPause = resolve;
+    });
+    let pauseIntercepted = false;
+    await page.route('**/api/research/runs/*/pause', async route => {
+      pauseIntercepted = true;
+      await delayedPauseGate;
+      await route.continue();
+    });
+
+    await page.getByLabel('예산 프리셋').selectOption('deep');
+    await page.getByLabel('결정론 시드').fill('race-run-a-77');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+
+    const pauseBtn = page.getByRole('button', { name: '일시정지', exact: true });
+    await expect(pauseBtn).toBeEnabled({ timeout: 10_000 });
+    await pauseBtn.click();
+    await expect.poll(() => pauseIntercepted, { timeout: 5_000 }).toBe(true);
+
+    // run A pause 응답 대기 중 완료된 run B로 전환
+    await page.getByLabel('조회할 진화 라운드').selectOption(completedRunBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(completedRunBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료');
+    const resumeBtn = page.getByRole('button', { name: '재개', exact: true });
+    await expect(resumeBtn).toBeDisabled();
+
+    // 지연된 run A pause 응답 해제 → run B의 activeRun 및 재개 비활성 상태가 절대 덮어쓰이지 않아야 함
+    releaseDelayedPause();
+    await page.waitForTimeout(500);
+    await expect(page.getByTestId('active-run-id')).toHaveText(completedRunBId);
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료');
+    await expect(resumeBtn).toBeDisabled();
+    await page.unroute('**/api/research/runs/*/pause');
+  } finally {
+    releaseDelayedPause();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
