@@ -469,60 +469,137 @@ test('시나리오 8: Live 단계 영구 잠금(aria-disabled=true · 클릭 무
   }
 });
 
-test('시나리오 9: 390px 모바일 뷰포트 전 7탭 가로 오버플로 0 · 터치 타깃 >= 44px · SVG 실표시 글자 >= 11px 검증', async ({
+test('시나리오 9: 390×844 및 320×568 모바일 뷰포트 전 7탭(긴 영문 사유 코드 포함) 가로 오버플로 0 · 터치 타깃 >= 44px · SVG 실표시 글자 >= 11px 검증', async ({
   page,
 }) => {
   const fixture = await mountIsolatedResearchFixture();
   try {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${fixture.baseUrl}/strategies`);
-    await waitWorkbenchReady(page);
+    // 실데이터(완료 라운드 + Shadow Arena 리더보드 + 거부 사유 코드 포함 승격 후보) 사전 적재
+    const postHeaders = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+    const startedRun = (await (
+      await fetch(`${fixture.baseUrl}/api/research/runs`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({
+          datasetId: 'synthetic-regime-benchmark',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          seed: 'mobile-ovf-320',
+        }),
+      })
+    ).json()) as { run: { id: string } };
+    let completedRunId = '';
+    for (let i = 0; i < 60; i++) {
+      const detail = (await (
+        await fetch(`${fixture.baseUrl}/api/research/runs/${startedRun.run.id}`)
+      ).json()) as { run: { id: string; state: string } };
+      if (detail.run.state === 'completed') {
+        completedRunId = detail.run.id;
+        break;
+      }
+      await page.waitForTimeout(250);
+    }
+    expect(completedRunId).toBeTruthy();
+
+    const genomesRes = (await (
+      await fetch(`${fixture.baseUrl}/api/research/genomes?limit=10`)
+    ).json()) as { genomes: Array<{ genomeId: string }> };
+    const arenaStart = (await (
+      await fetch(`${fixture.baseUrl}/api/research/arena/start`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({
+          genomeIds: genomesRes.genomes.slice(0, 2).map(g => g.genomeId),
+          datasetId: 'synthetic-regime-benchmark',
+          speedMode: 'batch',
+        }),
+      })
+    ).json()) as { arena: { id: string; revision: number } };
+    await fetch(`${fixture.baseUrl}/api/research/arena/${arenaStart.arena.id}/step`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({ expectedRevision: arenaStart.arena.revision }),
+    });
+    await fetch(`${fixture.baseUrl}/api/research/runs/${completedRunId}/candidates`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({}),
+    });
 
     const tabNames = ['개요', '진화 랩', '게놈 빌더', '가드레일 Ablation', '검증 랩', '아레나·승격', '운영 전략'];
-    for (const name of tabNames) {
-      const tabBtn = page.getByRole('tab', { name, exact: true });
-      const box = await tabBtn.boundingBox();
-      expect(box, `모바일 탭 버튼 박스 누락: ${name}`).not.toBeNull();
-      expect(box!.height, `모바일 탭 터치 타깃 높이 < 44px: ${name}`).toBeGreaterThanOrEqual(44);
 
-      await tabBtn.click();
-      const metrics = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      }));
-      expect(metrics.scrollWidth, `모바일 가로 오버플로 발생 (${name} 탭)`).toBeLessThanOrEqual(metrics.innerWidth);
-    }
+    for (const vp of [
+      { label: '390x844', width: 390, height: 844 },
+      { label: '320x568', width: 320, height: 568 },
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.goto(`${fixture.baseUrl}/strategies`);
+      await waitWorkbenchReady(page);
 
-    // 주요 액션 버튼 터치 타깃 >= 44px 확인 (진화 랩)
-    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
-    for (const btnName of ['진화 라운드 시작', '일시정지', '재개', '라운드 중단']) {
-      const box = await page.getByRole('button', { name: btnName, exact: true }).boundingBox();
-      expect(box, `버튼 박스 누락: ${btnName}`).not.toBeNull();
-      expect(box!.height, `버튼 터치 타깃 높이 < 44px: ${btnName}`).toBeGreaterThanOrEqual(44);
-    }
+      for (const name of tabNames) {
+        const tabBtn = page.getByRole('tab', { name, exact: true });
+        const box = await tabBtn.boundingBox();
+        expect(box, `모바일(${vp.label}) 탭 버튼 박스 누락: ${name}`).not.toBeNull();
+        expect(box!.height, `모바일(${vp.label}) 탭 터치 타깃 높이 < 44px: ${name}`).toBeGreaterThanOrEqual(44);
 
-    // 가드레일 Ablation 탭 SVG 내부 모든 <text> 실표시 크기 >= 11px 검증
-    await page.getByRole('tab', { name: '가드레일 Ablation', exact: true }).click();
-    await expect(page.getByTestId('ablation-3arm-table')).toBeVisible({ timeout: 20_000 });
-    const minSvgEffectiveFont = await page.evaluate(() => {
-      const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
-      if (!panel) return 0;
-      const svgs = Array.from(panel.querySelectorAll('svg.sv2-svg'));
-      let minEffective = Infinity;
-      for (const svg of svgs) {
-        const vb = svg.getAttribute('viewBox')?.trim().split(/\s+/).map(Number);
-        const svgRect = svg.getBoundingClientRect();
-        const scale = vb && vb.length === 4 && vb[2] > 0 ? svgRect.width / vb[2] : 1;
-        for (const txt of Array.from(svg.querySelectorAll('text'))) {
-          if (!(txt.textContent || '').trim()) continue;
-          const fs = parseFloat(getComputedStyle(txt).fontSize) || Number(txt.getAttribute('font-size')) || 0;
-          const eff = fs * scale;
-          if (eff < minEffective) minEffective = eff;
+        await tabBtn.click();
+        if (name === '아레나·승격') {
+          await expect(page.getByTestId('candidates-list')).toBeVisible({ timeout: 10_000 });
+          await expect(page.getByTestId('candidates-list')).toContainText(/SYNTHETIC_NOT_PROMOTABLE|INSUFFICIENT_DATA/);
+          // 호환 계약 DTO <details>를 펼친 상태에서도 가로 오버플로 0px 확인
+          const dtoSummary = page.locator('[data-testid="candidates-list"] details summary').first();
+          if (await dtoSummary.isVisible()) {
+            await dtoSummary.click();
+          }
         }
+        if (name === '가드레일 Ablation') {
+          await expect(page.getByTestId('ablation-3arm-table')).toBeVisible({ timeout: 20_000 });
+        }
+
+        const metrics = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          innerWidth: window.innerWidth,
+        }));
+        expect(
+          metrics.scrollWidth,
+          `모바일(${vp.label}) 가로 오버플로 발생 (${name} 탭): scrollWidth=${metrics.scrollWidth} > clientWidth=${metrics.clientWidth}`,
+        ).toBeLessThanOrEqual(metrics.clientWidth);
       }
-      return Number.isFinite(minEffective) ? minEffective : 0;
-    });
-    expect(minSvgEffectiveFont, '390px 모바일 SVG 실표시 글자 크기 < 11px').toBeGreaterThanOrEqual(11);
+
+      if (vp.width === 390) {
+        // 주요 액션 버튼 터치 타깃 >= 44px 확인 (진화 랩)
+        await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+        for (const btnName of ['진화 라운드 시작', '일시정지', '재개', '라운드 중단']) {
+          const box = await page.getByRole('button', { name: btnName, exact: true }).boundingBox();
+          expect(box, `버튼 박스 누락: ${btnName}`).not.toBeNull();
+          expect(box!.height, `버튼 터치 타깃 높이 < 44px: ${btnName}`).toBeGreaterThanOrEqual(44);
+        }
+
+        // 가드레일 Ablation 탭 SVG 내부 모든 <text> 실표시 크기 >= 11px 검증
+        await page.getByRole('tab', { name: '가드레일 Ablation', exact: true }).click();
+        await expect(page.getByTestId('ablation-3arm-table')).toBeVisible({ timeout: 20_000 });
+        const minSvgEffectiveFont = await page.evaluate(() => {
+          const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+          if (!panel) return 0;
+          const svgs = Array.from(panel.querySelectorAll('svg.sv2-svg'));
+          let minEffective = Infinity;
+          for (const svg of svgs) {
+            const vb = svg.getAttribute('viewBox')?.trim().split(/\s+/).map(Number);
+            const svgRect = svg.getBoundingClientRect();
+            const scale = vb && vb.length === 4 && vb[2] > 0 ? svgRect.width / vb[2] : 1;
+            for (const txt of Array.from(svg.querySelectorAll('text'))) {
+              if (!(txt.textContent || '').trim()) continue;
+              const fs = parseFloat(getComputedStyle(txt).fontSize) || Number(txt.getAttribute('font-size')) || 0;
+              const eff = fs * scale;
+              if (eff < minEffective) minEffective = eff;
+            }
+          }
+          return Number.isFinite(minEffective) ? minEffective : 0;
+        });
+        expect(minSvgEffectiveFont, '390px 모바일 SVG 실표시 글자 크기 < 11px').toBeGreaterThanOrEqual(11);
+      }
+    }
   } finally {
     await fixture.dispose();
   }

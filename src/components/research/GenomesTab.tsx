@@ -731,7 +731,9 @@ export function GenomesTab({
                     : selectedRecord.genome.risk.rules.map(r => `${r.kind}(${formatGuardrailParams(r)})`).join(' · ')}
                 </Badge>
               </div>
-              <pre className="sv2-code-block">{canonicalizeJsonDisplay(selectedRecord.genome)}</pre>
+              <div className="sv2-code-scroll">
+                <pre className="sv2-code-block">{canonicalizeJsonDisplay(selectedRecord.genome)}</pre>
+              </div>
             </>
           )}
         </Panel>

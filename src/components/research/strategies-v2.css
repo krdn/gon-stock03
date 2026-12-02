@@ -7,9 +7,118 @@
 
 .sv2-root {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   color: #24333e;
+}
+
+/* 전 7탭 가로 오버플로 원천 차단: 그리드/플렉스/패널/긴 영문 코드·배지·버튼·표·코드블록 Containment */
+.sv2-research-scope,
+.sv2-research-scope *,
+.sv2-research-scope *::before,
+.sv2-research-scope *::after {
+  box-sizing: border-box;
+}
+
+.sv2-root > *,
+.sv2-tabpanel,
+.sv2-tabpanel > *,
+.sv2-research-scope,
+.sv2-research-scope .panel,
+.sv2-research-scope .panel > *,
+.sv2-research-scope .panel-head,
+.sv2-research-scope .panel-head > *,
+.sv2-stack > *,
+.sv2-stack-sm > *,
+.sv2-stack-xs > *,
+.sv2-grid-2 > *,
+.sv2-overview-top-grid > *,
+.sv2-kpi-row-3 > *,
+.sv2-evidence-grid > *,
+.sv2-form-grid-5 > *,
+.sv2-form-grid-4 > *,
+.sv2-form-grid-3 > *,
+.sv2-form-grid-2 > *,
+.sv2-dl-grid > *,
+.sv2-stepper > *,
+.sv2-checklist > *,
+.sv2-candidate-card,
+.sv2-candidate-card > *,
+.sv2-evidence-card,
+.sv2-rsi-card,
+.sv2-dataset-item,
+.sv2-champion-item,
+.sv2-kpi-card,
+.sv2-run-live,
+.sv2-quick-launcher,
+.sv2-details,
+.sv2-rejection-box,
+.sv2-rejection-box ul,
+.sv2-rejection-box li {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-research-scope .panel-head {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.sv2-research-scope .button,
+.sv2-research-scope .badge,
+.sv2-research-scope .sv2-pill,
+.sv2-research-scope .text-link,
+.sv2-research-scope .sv2-tab,
+.sv2-research-scope .number {
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sv2-table td.number,
+.sv2-table th.number {
+  white-space: nowrap;
+}
+
+.sv2-research-scope .button,
+.sv2-research-scope .sv2-tab {
+  text-align: center;
+}
+
+.sv2-research-scope code,
+.sv2-research-scope p,
+.sv2-research-scope li,
+.sv2-research-scope strong,
+.sv2-research-scope small,
+.sv2-research-scope dd,
+.sv2-research-scope dt,
+.sv2-research-scope h2,
+.sv2-research-scope h3,
+.sv2-research-scope summary {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+.sv2-research-scope select,
+.sv2-research-scope input,
+.sv2-research-scope textarea {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-research-scope .sv2-inline-actions,
+.sv2-research-scope .sv2-chip-row,
+.sv2-research-scope .sv2-filter-row,
+.sv2-research-scope .sv2-action-bar,
+.sv2-research-scope .sv2-seg {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 /* 가시 글자 최소 11px 보장 (신규 v2 연구 UI 스코프 한정 — 기존 운영 전략 워크벤치 스타일 보존) */
@@ -84,6 +193,7 @@
   border-radius: 12px;
   padding: 18px 20px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
 }
@@ -262,6 +372,11 @@
   min-width: 0;
 }
 
+.sv2-operations-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .sv2-tabpanel[hidden] {
   display: none;
 }
@@ -269,18 +384,21 @@
 /* 공통 레이아웃 유틸리티 */
 .sv2-stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
 }
 
 .sv2-stack-sm {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
 }
 
 .sv2-stack-xs {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   min-width: 0;
 }
@@ -789,8 +907,10 @@
 
 .sv2-chart-box {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .sv2-svg {
@@ -920,6 +1040,8 @@
 /* 테이블 */
 .sv2-table-scroll {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -1003,6 +1125,14 @@
   margin-left: auto;
 }
 
+.sv2-code-scroll {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .sv2-code-block {
   margin: 0;
   padding: 12px;
@@ -1012,10 +1142,14 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   line-height: 1.5;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   max-height: 300px;
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* 가드레일 근거 카드 & Progressive Disclosure */
@@ -1069,6 +1203,13 @@
   border: 1px solid #e2eaee;
   background: #f9fbfc;
   min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-step > div {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
 }
 
 .sv2-step.active {
@@ -1125,11 +1266,14 @@
   flex-wrap: wrap;
   gap: 8px;
   margin: 8px 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sv2-pick-chip {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 7px 11px;
   border-radius: 8px;
@@ -1137,7 +1281,11 @@
   background: #fff;
   cursor: pointer;
   min-height: 36px;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .sv2-pick-chip.checked {
@@ -1152,7 +1300,10 @@
   padding: 14px;
   background: #fcfdfe;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sv2-checklist {
@@ -1162,13 +1313,20 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px 14px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sv2-checklist li {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .sv2-checklist li.ok {
@@ -1305,5 +1463,24 @@
 
   .sv2-action-bar .button {
     flex: 1 1 calc(50% - 6px);
+  }
+}
+
+@media (max-width: 480px) {
+  .sv2-research-scope .panel {
+    padding: 12px;
+  }
+
+  .sv2-candidate-card {
+    padding: 10px;
+  }
+
+  .sv2-action-bar .button {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .sv2-header-card {
+    padding: 12px;
   }
 }

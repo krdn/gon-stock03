@@ -25,7 +25,7 @@ import {
 function useMeasuredChartWidth(ref: RefObject<HTMLDivElement | null>, desktopDefault: number): number {
   const [width, setWidth] = useState<number>(() => {
     if (typeof window !== 'undefined' && window.innerWidth <= 768) {
-      return Math.min(desktopDefault, Math.max(260, window.innerWidth - 84));
+      return Math.min(desktopDefault, Math.max(200, window.innerWidth - 84));
     }
     return desktopDefault;
   });
@@ -34,7 +34,7 @@ function useMeasuredChartWidth(ref: RefObject<HTMLDivElement | null>, desktopDef
     const el = ref.current;
     if (!el) return;
     const measured = Math.floor(el.getBoundingClientRect().width);
-    if (Number.isFinite(measured) && measured >= 220) {
+    if (Number.isFinite(measured) && measured >= 180) {
       setWidth(prev => (Math.abs(prev - measured) >= 2 ? measured : prev));
     }
   }, [ref]);
@@ -44,7 +44,7 @@ function useMeasuredChartWidth(ref: RefObject<HTMLDivElement | null>, desktopDef
     if (!el) return;
     const measureNow = () => {
       const measured = Math.floor(el.getBoundingClientRect().width);
-      if (Number.isFinite(measured) && measured >= 220) {
+      if (Number.isFinite(measured) && measured >= 180) {
         setWidth(prev => (Math.abs(prev - measured) >= 2 ? measured : prev));
       }
     };
@@ -52,7 +52,7 @@ function useMeasuredChartWidth(ref: RefObject<HTMLDivElement | null>, desktopDef
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(entries => {
       const nextW = Math.floor(entries[0]?.contentRect.width ?? el.getBoundingClientRect().width);
-      if (Number.isFinite(nextW) && nextW >= 220) {
+      if (Number.isFinite(nextW) && nextW >= 180) {
         setWidth(prev => (Math.abs(prev - nextW) >= 2 ? nextW : prev));
       }
     });

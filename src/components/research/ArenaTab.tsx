@@ -701,9 +701,11 @@ export function ArenaTab({
                           </Link>
                           에서 소유자가 직접 수행해야 합니다.
                         </p>
-                        <pre className="sv2-code-block">
-                          {canonicalizeJsonDisplay(cand.compatibleContractDto)}
-                        </pre>
+                        <div className="sv2-code-scroll">
+                          <pre className="sv2-code-block">
+                            {canonicalizeJsonDisplay(cand.compatibleContractDto)}
+                          </pre>
+                        </div>
                       </div>
                     ) : (
                       <p className="sv2-muted">
