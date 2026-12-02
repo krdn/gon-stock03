@@ -4,13 +4,14 @@
  *   3팔 비교표, 쌍체 블록 부트스트랩 95% CI, 인라인 SVG 자산곡선 겹침 차트,
  *   자율 발견 근거(실패 군집 배지 + LOO 기여도 막대 SVG + Progressive Disclosure `<details>`)를 표시한다.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, Shield } from 'lucide-react';
 import type { BootstrapCi } from '../../../shared/quant/types';
 import { Badge, Panel } from '../ui';
 import {
   ResearchApiError,
   fetchGenomeAblation,
+  isAbortError,
   type ResearchAblationResponse,
   type ResearchGenomeRecord,
 } from './research-api';
@@ -29,6 +30,8 @@ import { AblationEquityCurvesSvg, LooContributionSvg } from './ResearchCharts';
 /** 가드레일 Ablation 탭 속성. */
 export interface GuardrailsTabProps {
   genomes: ResearchGenomeRecord[];
+  genomesError?: string;
+  onRetryCollections?: () => void;
   selectedGenomeId: string | null;
   onSelectGenomeId: (genomeId: string) => void;
 }
@@ -38,6 +41,9 @@ function formatBootstrapCi(ci: BootstrapCi, scale = 1, unit = ''): string {
   const mean = ci.mean * scale;
   const low = ci.ciLow * scale;
   const high = ci.ciHigh * scale;
+  if (!Number.isFinite(mean) || !Number.isFinite(low) || !Number.isFinite(high)) {
+    return '계산 불가';
+  }
   const sign = mean > 0 ? '+' : '';
   return `${sign}${mean.toFixed(2)}${unit} [${low.toFixed(2)}${unit}, ${high.toFixed(2)}${unit}]`;
 }
@@ -45,6 +51,8 @@ function formatBootstrapCi(ci: BootstrapCi, scale = 1, unit = ''): string {
 /** ④ 가드레일 Ablation 본문. */
 export function GuardrailsTab({
   genomes,
+  genomesError = '',
+  onRetryCollections,
   selectedGenomeId,
   onSelectGenomeId,
 }: GuardrailsTabProps) {
@@ -62,24 +70,46 @@ export function GuardrailsTab({
   const [errorInfo, setErrorInfo] = useState<{ code: string; message: string; missingCodes?: string[] } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  // 게놈 전환 시 stale Ablation 응답 차단용 세대 카운터 및 최신 게놈 ID ref
+  const requestGenRef = useRef(0);
+  const activeGenomeIdRef = useRef(effectiveGenomeId);
+  activeGenomeIdRef.current = effectiveGenomeId;
+
   useEffect(() => {
+    const reqGen = ++requestGenRef.current;
+    // 게놈 전환 즉시 이전 게놈의 Ablation 데이터를 비워 오표시를 원천 차단한다
+    setAblationData(null);
+    setErrorInfo(null);
+
     if (!effectiveGenomeId) {
-      setAblationData(null);
-      setErrorInfo(null);
+      setLoading(false);
       return;
     }
+
     const controller = new AbortController();
     setLoading(true);
-    setErrorInfo(null);
     void fetchGenomeAblation(effectiveGenomeId, controller.signal)
       .then(res => {
-        if (!controller.signal.aborted) {
-          setAblationData(res);
-          setLoading(false);
+        if (
+          controller.signal.aborted ||
+          reqGen !== requestGenRef.current ||
+          activeGenomeIdRef.current !== effectiveGenomeId ||
+          res.genomeId !== effectiveGenomeId
+        ) {
+          return;
         }
+        setAblationData(res);
+        setLoading(false);
       })
       .catch(err => {
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          reqGen !== requestGenRef.current ||
+          activeGenomeIdRef.current !== effectiveGenomeId
+        ) {
+          return;
+        }
         setAblationData(null);
         if (err instanceof ResearchApiError) {
           const missing = Array.isArray(err.details.missingCodes)
@@ -97,9 +127,13 @@ export function GuardrailsTab({
     return () => controller.abort();
   }, [effectiveGenomeId, reloadNonce]);
 
-  const ablation = ablationData?.ablation ?? null;
+  const ablation =
+    ablationData && ablationData.genomeId === effectiveGenomeId ? ablationData.ablation : null;
   const rules = selectedRecord?.genome.risk.rules ?? [];
-  const guardrailEvidence = ablationData?.guardrailEvidence ?? selectedRecord?.guardrailEvidence ?? [];
+  const guardrailEvidence =
+    ablationData && ablationData.genomeId === effectiveGenomeId
+      ? ablationData.guardrailEvidence
+      : (selectedRecord?.guardrailEvidence ?? []);
 
   return (
     <div className="sv2-stack">
@@ -134,6 +168,21 @@ export function GuardrailsTab({
           </div>
         }
       >
+        {genomesError && (
+          <div className="sv2-status-note warn sv2-error-row sv2-mb-sm" role="alert" data-testid="guardrails-genomes-error">
+            <span>게놈 목록 조회 실패: {genomesError}</span>
+            {onRetryCollections && (
+              <button
+                type="button"
+                className="button secondary sv2-btn-sm"
+                onClick={onRetryCollections}
+              >
+                다시 시도
+              </button>
+            )}
+          </div>
+        )}
+
         {selectedRecord && (
           <div className="sv2-chip-row sv2-mb-sm">
             <code>{selectedRecord.genomeId}</code>

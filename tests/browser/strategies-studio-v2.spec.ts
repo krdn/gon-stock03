@@ -1,22 +1,53 @@
 /**
  * 전략 스튜디오 v2 (`/strategies`) 7탭 UI/UX 및 실제 `/api/research/*` 연동 E2E 검증 9대 시나리오.
- * - 동적 루프백 포트(`127.0.0.1`)를 사용하며 KIS 실주문 경로(`/api/kis/order`, `/api/kis/strategies/run`)
+ * - `page.route` 가로채기 없이 격리 실백엔드 서버의 동적 루프백 동일 origin(`http://127.0.0.1:<port>`)으로 직접 검증한다.
+ * - 전 9개 시나리오 공통 네트워크 감시에서 `/api/kis/order`, `/api/kis/strategies/run`, `POST /api/trading-settings/draft`
  *   호출 0건을 단언한다.
- * - 전역 긴급정지 등 공유 서버 상태를 변경하는 테스트는 `finally` 블록에서 반드시 원복한다.
+ * - 전역 긴급정지 등 상태 변경 테스트는 격리 서버에서 수행하고 `finally`에서 원복·종료한다.
  */
-import { expect, test, type Page } from '@playwright/test';
-import { E2E_PORT, listenFixtureServer, rewriteUrlPort } from './e2e-port';
+import { expect, test, type Page, type Request } from '@playwright/test';
+import { listenFixtureServer } from './e2e-port';
+
+/** 전 시나리오 공통 금지 요청 수집기. */
+let forbiddenRequests: string[] = [];
+let activePageRequestListener: ((req: Request) => void) | null = null;
+
+test.beforeEach(({ page }) => {
+  forbiddenRequests = [];
+  activePageRequestListener = req => {
+    const pathname = new URL(req.url()).pathname;
+    if (
+      pathname === '/api/kis/order' ||
+      pathname === '/api/kis/strategies/run' ||
+      (req.method() === 'POST' && pathname === '/api/trading-settings/draft')
+    ) {
+      forbiddenRequests.push(`${req.method()} ${pathname}`);
+    }
+  };
+  page.on('request', activePageRequestListener);
+});
+
+test.afterEach(({ page }) => {
+  if (activePageRequestListener) {
+    page.off('request', activePageRequestListener);
+    activePageRequestListener = null;
+  }
+  expect(
+    forbiddenRequests,
+    `금지된 주문·전략실행·계약초안 API 요청이 감지되었습니다: ${forbiddenRequests.join(', ')}`,
+  ).toEqual([]);
+});
 
 /** 워크스페이스 초기 연결 안정화 대기(데스크톱·모바일 공통). */
 async function waitWorkbenchReady(page: Page) {
   await expect(page.getByRole('group', { name: '로컬 상태', exact: true })).toContainText('정상');
 }
 
-/** 격리 메모리 서버(동적 루프백 포트)와 `/api/**` 프록시를 구성하는 헬퍼. */
-async function mountIsolatedResearchFixture(
-  page: Page,
-  researchOptions?: { iterationDelayMs?: number },
-) {
+/**
+ * 격리 메모리 서버를 동적 루프백 포트(`127.0.0.1:0`)로 기동해 동일 origin 앱+API를 직접 제공한다.
+ * - `page.route` 프록시/모킹 없이 실제 정적 `dist/`와 `/api/research/*`에 직접 연결한다.
+ */
+async function mountIsolatedResearchFixture(researchOptions?: { iterationDelayMs?: number }) {
   const { Store } = await import('../../server/store.ts');
   const { makeServer } = await import('../../server/http.ts');
   const { KisClient } = await import('../../server/kis.ts');
@@ -25,7 +56,7 @@ async function mountIsolatedResearchFixture(
   const server = makeServer(
     store,
     new KisClient({ key: '', secret: '', account: '', product: '' }),
-    [E2E_PORT, 0],
+    [0],
     undefined,
     undefined,
     undefined,
@@ -33,28 +64,12 @@ async function mountIsolatedResearchFixture(
     researchOptions,
   );
   const actualPort = await listenFixtureServer(server);
-
-  let closed = false;
-  await page.route('**/api/**', async route => {
-    if (closed) {
-      await route.abort().catch(() => {});
-      return;
-    }
-    try {
-      const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
-      if (!closed) {
-        await route.fulfill({ response });
-      }
-    } catch {
-      // 페이지 전환·테스트 종료 시 진행 중 요청 무시
-    }
-  });
+  const baseUrl = `http://127.0.0.1:${actualPort}`;
 
   return {
     port: actualPort,
+    baseUrl,
     async dispose() {
-      closed = true;
-      await page.unrouteAll({ behavior: 'ignoreErrors' });
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       store.close();
@@ -65,9 +80,9 @@ async function mountIsolatedResearchFixture(
 test('시나리오 1: 7탭 WAI-ARIA roving tabindex, URL ?tab= 동기화(?environment= 보존), 게놈 빌더 저장·Diff, 검증 랩 렌더링', async ({
   page,
 }) => {
-  const fixture = await mountIsolatedResearchFixture(page);
+  const fixture = await mountIsolatedResearchFixture();
   try {
-    await page.goto('/strategies?environment=kis-paper');
+    await page.goto(`${fixture.baseUrl}/strategies?environment=kis-paper`);
     await waitWorkbenchReady(page);
 
     const tablist = page.getByRole('tablist', { name: '전략 스튜디오 영역' });
@@ -109,17 +124,20 @@ test('시나리오 1: 7탭 WAI-ARIA roving tabindex, URL ?tab= 동기화(?enviro
     await tabs.nth(4).click();
     await expect(page).toHaveURL(/tab=validation/);
     await expect(page.getByText('진단 전용', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('client-bootstrap-disclaimer')).toContainText(
+      '클라이언트 재표본 분포 (참고용 — 공식 승격 CI는 서버 Ablation 기준)',
+    );
   } finally {
     await fixture.dispose();
   }
 });
 
-test('시나리오 2: 고정 seed 진화 라운드 완료 → 챔피언 게놈 해시 결정론 일치 및 새로고침 후 동일 run/결과 유지', async ({
+test('시나리오 2: 고정 seed 진화 라운드 완료 → 완료 후 무재조회(1.5초 ≤ 1회) · 결정론 일치 · 새로고침 복원', async ({
   page,
 }) => {
-  const fixture = await mountIsolatedResearchFixture(page);
+  const fixture = await mountIsolatedResearchFixture();
   try {
-    await page.goto('/strategies?tab=evolution');
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
     await waitWorkbenchReady(page);
 
     // 1회차 고정 시드 실행
@@ -138,6 +156,22 @@ test('시나리오 2: 고정 seed 진화 라운드 완료 → 챔피언 게놈 �
     expect(firstRunId).toMatch(/^run-/);
     expect(firstChampId).toMatch(/^[a-f0-9]{64}$/);
     expect(firstChampHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // B1 회귀 단언: 완료 후 1.5초 대기 동안 GET /api/research/runs/:id 및 /api/research/overview 추가 호출 각 <= 1회
+    await page.waitForTimeout(250);
+    let postRunDetailGets = 0;
+    let postOverviewGets = 0;
+    const idleWatcher = (req: Request) => {
+      if (req.method() !== 'GET') return;
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === `/api/research/runs/${firstRunId}`) postRunDetailGets += 1;
+      if (pathname === '/api/research/overview') postOverviewGets += 1;
+    };
+    page.on('request', idleWatcher);
+    await page.waitForTimeout(1500);
+    page.off('request', idleWatcher);
+    expect(postRunDetailGets, '완료 후 GET /api/research/runs/:id 무한 재조회 발생').toBeLessThanOrEqual(1);
+    expect(postOverviewGets, '완료 후 GET /api/research/overview 무한 재조회 발생').toBeLessThanOrEqual(1);
 
     // 페이지 새로고침 후 동일 run 및 챔피언 결과 유지 검증
     await page.reload();
@@ -173,9 +207,9 @@ test('시나리오 3: 진화 라운드 일시정지(pause) · 재개(resume) · 
   page,
 }) => {
   // 결정론 워커 지연(350ms/iter)으로 pause → resume → cancel 전이를 100% 안정 검증
-  const fixture = await mountIsolatedResearchFixture(page, { iterationDelayMs: 350 });
+  const fixture = await mountIsolatedResearchFixture({ iterationDelayMs: 350 });
   try {
-    await page.goto('/strategies?tab=evolution');
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
     await waitWorkbenchReady(page);
 
     await page.getByLabel('예산 프리셋').selectOption('deep');
@@ -213,9 +247,9 @@ test('시나리오 3: 진화 라운드 일시정지(pause) · 재개(resume) · 
 test('시나리오 4: 계통수(role=tree) 키보드 탐색 및 스테핑 스톤 분기(branch) → 자식 노드 표시', async ({
   page,
 }) => {
-  const fixture = await mountIsolatedResearchFixture(page);
+  const fixture = await mountIsolatedResearchFixture();
   try {
-    await page.goto('/strategies?tab=evolution');
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
     await waitWorkbenchReady(page);
 
     // 기준 라운드 1회 완료
@@ -254,9 +288,9 @@ test('시나리오 4: 계통수(role=tree) 키보드 탐색 및 스테핑 스톤
 test('시나리오 5: 가드레일 Ablation 탭 U/H/E 3행 비교표 · 95% CI · 인라인 SVG 자산곡선 · 발견 근거 표시', async ({
   page,
 }) => {
-  const fixture = await mountIsolatedResearchFixture(page);
+  const fixture = await mountIsolatedResearchFixture();
   try {
-    await page.goto('/strategies?tab=guardrails');
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
     await waitWorkbenchReady(page);
 
     const table = page.getByTestId('ablation-3arm-table');
@@ -285,21 +319,13 @@ test('시나리오 5: 가드레일 Ablation 탭 U/H/E 3행 비교표 · 95% CI �
   }
 });
 
-test('시나리오 6: DEMO Shadow Arena 토너먼트 + 후보 승격 판정 사유 코드 표시 + KIS 주문 API 호출 0건 단언', async ({
+test('시나리오 6: DEMO Shadow Arena 토너먼트 + 후보 승격 판정 사유 코드·명시적 판정 텍스트 + KIS 주문 API 0건 단언', async ({
   page,
 }) => {
-  const fixture = await mountIsolatedResearchFixture(page);
-  const forbiddenOrderCalls: string[] = [];
-  page.on('request', req => {
-    const pathname = new URL(req.url()).pathname;
-    if (pathname === '/api/kis/order' || pathname === '/api/kis/strategies/run') {
-      forbiddenOrderCalls.push(`${req.method()} ${pathname}`);
-    }
-  });
-
+  const fixture = await mountIsolatedResearchFixture();
   try {
     // 1. 완료 라운드 1회 생성
-    await page.goto('/strategies?tab=evolution');
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
     await waitWorkbenchReady(page);
     await page.getByLabel('예산 프리셋').selectOption('quick');
     await page.getByLabel('결정론 시드').fill('arena-promo-99');
@@ -315,18 +341,19 @@ test('시나리오 6: DEMO Shadow Arena 토너먼트 + 후보 승격 판정 사�
     const finalHash = (await page.getByTestId('arena-final-hash').textContent())?.trim() ?? '';
     expect(finalHash).toMatch(/^[a-f0-9]{64}$/);
 
-    // 3. 승격 후보 판정 실행 → 합성 데이터셋 거부 사유 코드(SYNTHETIC_NOT_PROMOTABLE) 정직 표시
+    // 3. 승격 후보 판정 실행 → 합성 데이터셋 거부 사유 코드 및 명시적 통과/미충족 텍스트 확인
     await page.getByRole('button', { name: '승격 후보 판정 실행', exact: true }).click();
     const candList = page.getByTestId('candidates-list');
     await expect(candList).toBeVisible({ timeout: 20_000 });
     await expect(candList).toContainText(/SYNTHETIC_NOT_PROMOTABLE|INSUFFICIENT_DATA/);
+    await expect(candList).toContainText('미충족');
+    await expect(candList).toContainText('통과');
 
-    // /settings/trading 이동 링크 존재 확인 및 KIS 실주문 API 요청 0건 단언
+    // /settings/trading 이동 링크 존재 확인 (주문 버튼 0건, 금지 API 0건은 afterEach에서 공통 단언)
     await expect(page.getByRole('link', { name: /\/settings\/trading/ }).first()).toHaveAttribute(
       'href',
       '/settings/trading',
     );
-    expect(forbiddenOrderCalls).toEqual([]);
   } finally {
     await fixture.dispose();
   }
@@ -336,13 +363,14 @@ test('시나리오 7: 전역 긴급정지(POST /api/risk/halt) ON → Arena·승
   page,
   request,
 }) => {
-  await request.post('/api/risk/halt', {
+  const fixture = await mountIsolatedResearchFixture();
+  await request.post(`${fixture.baseUrl}/api/risk/halt`, {
     headers: { 'X-Workbench': 'local', 'Content-Type': 'application/json' },
     data: { halted: true },
   });
 
   try {
-    await page.goto('/strategies?tab=arena');
+    await page.goto(`${fixture.baseUrl}/strategies?tab=arena`);
     await waitWorkbenchReady(page);
 
     // 전역 긴급정지 경고 배너 확인
@@ -366,27 +394,46 @@ test('시나리오 7: 전역 긴급정지(POST /api/risk/halt) ON → Arena·승
     await startRunBtn.click();
     await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
   } finally {
-    // 공유 서버 전역 긴급정지 반드시 해제 복구
-    await request.post('/api/risk/halt', {
-      headers: { 'X-Workbench': 'local', 'Content-Type': 'application/json' },
-      data: { halted: false },
-    });
+    await request
+      .post(`${fixture.baseUrl}/api/risk/halt`, {
+        headers: { 'X-Workbench': 'local', 'Content-Type': 'application/json' },
+        data: { halted: false },
+      })
+      .catch(() => {});
+    await fixture.dispose();
   }
 });
 
-test('시나리오 8: Live 단계 영구 잠금(aria-disabled=true + 이유), Candidate 0건 빈 상태, 데이터 표본 부족 정직 배지', async ({
+test('시나리오 8: Live 단계 영구 잠금(aria-disabled=true · 클릭 무효과 0요청), Candidate 0건 빈 상태, 표본 부족 정직 배지', async ({
   page,
 }) => {
-  const fixture = await mountIsolatedResearchFixture(page);
+  const fixture = await mountIsolatedResearchFixture();
   try {
-    await page.goto('/strategies');
+    await page.goto(`${fixture.baseUrl}/strategies`);
     await waitWorkbenchReady(page);
 
-    // 4평면 Plane L 영구 잠금 확인
+    // 4평면 Plane L 영구 잠금 및 클릭 무효과(요청 0건 + URL·속성 불변) 검증
     const planeL = page.getByTestId('plane-l-locked');
     await expect(planeL).toHaveAttribute('aria-disabled', 'true');
     await expect(planeL).toContainText('영구 잠금');
     await expect(planeL).toContainText('코드 경로 부재');
+
+    await page.waitForTimeout(200);
+    const planeLUrlBefore = page.url();
+    const planeLClickRequests: string[] = [];
+    const planeLWatcher = (req: Request) => {
+      const pathname = new URL(req.url()).pathname;
+      if (!(req.method() === 'GET' && pathname === '/api/state')) {
+        planeLClickRequests.push(`${req.method()} ${pathname}`);
+      }
+    };
+    page.on('request', planeLWatcher);
+    await planeL.click({ force: true });
+    await page.waitForTimeout(300);
+    page.off('request', planeLWatcher);
+    expect(planeLClickRequests, 'Plane L 클릭 시 네트워크 요청이 발생했습니다').toEqual([]);
+    expect(page.url()).toBe(planeLUrlBefore);
+    await expect(planeL).toHaveAttribute('aria-disabled', 'true');
 
     // 데이터 표본 부족 정직 배지 및 합성 데이터셋 승격 불가 배지 확인
     const obsDataset = page.locator('[data-dataset-id="observed-daily-local"]');
@@ -394,24 +441,41 @@ test('시나리오 8: Live 단계 영구 잠금(aria-disabled=true + 이유), Ca
     const synthDataset = page.locator('[data-dataset-id="synthetic-regime-benchmark"]');
     await expect(synthDataset).toContainText('연구·RSI 실증 전용 (승격 영구 불가)');
 
-    // 아레나·승격 탭: Live 스테퍼 영구 잠금 및 Candidate 0건 빈 상태 확인
+    // 아레나·승격 탭: Live 스테퍼 영구 잠금 클릭 무효과 및 Candidate 0건 빈 상태 확인
     await page.getByRole('tab', { name: '아레나·승격', exact: true }).click();
     const liveStage = page.getByTestId('live-stage-locked');
     await expect(liveStage).toHaveAttribute('aria-disabled', 'true');
     await expect(liveStage).toContainText('영구 잠금');
     await expect(page.getByTestId('candidates-empty-state')).toContainText('승격 후보 0건');
+
+    await page.waitForTimeout(200);
+    const liveUrlBefore = page.url();
+    const liveClickRequests: string[] = [];
+    const liveWatcher = (req: Request) => {
+      const pathname = new URL(req.url()).pathname;
+      if (!(req.method() === 'GET' && pathname === '/api/state')) {
+        liveClickRequests.push(`${req.method()} ${pathname}`);
+      }
+    };
+    page.on('request', liveWatcher);
+    await liveStage.click({ force: true });
+    await page.waitForTimeout(300);
+    page.off('request', liveWatcher);
+    expect(liveClickRequests, 'Live 스테퍼 클릭 시 네트워크 요청이 발생했습니다').toEqual([]);
+    expect(page.url()).toBe(liveUrlBefore);
+    await expect(liveStage).toHaveAttribute('aria-disabled', 'true');
   } finally {
     await fixture.dispose();
   }
 });
 
-test('시나리오 9: 390px 모바일 뷰포트 전 7탭 가로 오버플로 0 및 주요 버튼 터치 타깃 >= 44px 검증', async ({
+test('시나리오 9: 390px 모바일 뷰포트 전 7탭 가로 오버플로 0 · 터치 타깃 >= 44px · SVG 실표시 글자 >= 11px 검증', async ({
   page,
 }) => {
-  const fixture = await mountIsolatedResearchFixture(page);
+  const fixture = await mountIsolatedResearchFixture();
   try {
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto('/strategies');
+    await page.goto(`${fixture.baseUrl}/strategies`);
     await waitWorkbenchReady(page);
 
     const tabNames = ['개요', '진화 랩', '게놈 빌더', '가드레일 Ablation', '검증 랩', '아레나·승격', '운영 전략'];
@@ -422,7 +486,6 @@ test('시나리오 9: 390px 모바일 뷰포트 전 7탭 가로 오버플로 0 �
       expect(box!.height, `모바일 탭 터치 타깃 높이 < 44px: ${name}`).toBeGreaterThanOrEqual(44);
 
       await tabBtn.click();
-      // 가로 스크롤 오버플로 0 확인
       const metrics = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
@@ -437,6 +500,29 @@ test('시나리오 9: 390px 모바일 뷰포트 전 7탭 가로 오버플로 0 �
       expect(box, `버튼 박스 누락: ${btnName}`).not.toBeNull();
       expect(box!.height, `버튼 터치 타깃 높이 < 44px: ${btnName}`).toBeGreaterThanOrEqual(44);
     }
+
+    // 가드레일 Ablation 탭 SVG 내부 모든 <text> 실표시 크기 >= 11px 검증
+    await page.getByRole('tab', { name: '가드레일 Ablation', exact: true }).click();
+    await expect(page.getByTestId('ablation-3arm-table')).toBeVisible({ timeout: 20_000 });
+    const minSvgEffectiveFont = await page.evaluate(() => {
+      const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+      if (!panel) return 0;
+      const svgs = Array.from(panel.querySelectorAll('svg.sv2-svg'));
+      let minEffective = Infinity;
+      for (const svg of svgs) {
+        const vb = svg.getAttribute('viewBox')?.trim().split(/\s+/).map(Number);
+        const svgRect = svg.getBoundingClientRect();
+        const scale = vb && vb.length === 4 && vb[2] > 0 ? svgRect.width / vb[2] : 1;
+        for (const txt of Array.from(svg.querySelectorAll('text'))) {
+          if (!(txt.textContent || '').trim()) continue;
+          const fs = parseFloat(getComputedStyle(txt).fontSize) || Number(txt.getAttribute('font-size')) || 0;
+          const eff = fs * scale;
+          if (eff < minEffective) minEffective = eff;
+        }
+      }
+      return Number.isFinite(minEffective) ? minEffective : 0;
+    });
+    expect(minSvgEffectiveFont, '390px 모바일 SVG 실표시 글자 크기 < 11px').toBeGreaterThanOrEqual(11);
   } finally {
     await fixture.dispose();
   }

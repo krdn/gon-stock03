@@ -11,11 +11,13 @@ import type {
   ExternalRsiRunEntry,
   ResearchDatasetSummary,
   ResearchOverviewResponse,
+  ResearchSectionErrors,
 } from './research-api';
 import {
   FAMILY_LABELS,
   RUN_STATE_LABELS,
   SIGNAL_KIND_LABELS,
+  describeDatasetBadge,
   fmtNum,
   fmtPctFromRatio,
   shortHash,
@@ -28,28 +30,11 @@ export interface OverviewTabProps {
   datasets: ResearchDatasetSummary[];
   rsiRuns: ExternalRsiRunEntry[];
   loading: boolean;
-  error: string;
+  sectionErrors: ResearchSectionErrors;
   isRiskHalted: boolean;
   onRefresh: () => void;
   onSelectTab: (tab: StudioTabId, opts?: { genomeId?: string; runId?: string }) => void;
   operationsSlot?: ReactNode;
-}
-
-/** 데이터셋 충분성 진단 배지와 설명을 산출한다. */
-function describeDatasetBadge(ds: ResearchDatasetSummary): {
-  tone: 'teal' | 'warn' | 'danger' | 'neutral';
-  text: string;
-} {
-  if (ds.datasetKind === 'synthetic_regime_benchmark') {
-    return { tone: 'neutral', text: '연구·RSI 실증 전용 (승격 영구 불가)' };
-  }
-  if (ds.tradingDays < 756 || ds.sufficiencyStatus === 'INSUFFICIENT_DATA' || ds.sufficiencyStatus === 'INSUFFICIENT_FOR_PROMOTION') {
-    return { tone: 'danger', text: '표본 부족 · 승격 불가 (INSUFFICIENT_DATA)' };
-  }
-  if (ds.promotable && ds.sufficiencyStatus === 'SUFFICIENT_FOR_PROMOTION') {
-    return { tone: 'teal', text: '수정주가 756거래일 충족 (승격 심사 가능)' };
-  }
-  return { tone: 'warn', text: '관측 일봉 · 원주가 또는 미충족 (승격 불가)' };
 }
 
 /** ① 개요 탭 본문. */
@@ -58,7 +43,7 @@ export function OverviewTab({
   datasets,
   rsiRuns,
   loading,
-  error,
+  sectionErrors,
   isRiskHalted,
   onRefresh,
   onSelectTab,
@@ -71,8 +56,9 @@ export function OverviewTab({
 
   return (
     <div className="sv2-stack">
-      {/* 상단 진단 제어 및 전역 긴급정지 상태 카드 */}
-      <div className="sv2-overview-top-grid">
+      <div className="sv2-stack sv2-research-scope">
+        {/* 상단 진단 제어 및 전역 긴급정지 상태 카드 */}
+        <div className="sv2-overview-top-grid">
         <Panel
           eyebrow="FAIL-CLOSED SAFETY"
           title="전역 긴급정지 · 실행 격리 상태"
@@ -108,15 +94,25 @@ export function OverviewTab({
               <Badge tone="neutral">실거래 주문 경로: 0건</Badge>
             </div>
           </div>
-          {error && (
-            <p className="sv2-status-note warn" role="status">
-              연구 서버 조회 안내: {error}
-            </p>
+          {sectionErrors.overview && (
+            <div className="sv2-status-note warn sv2-error-row" role="alert" data-testid="overview-fetch-error">
+              <span>연구 개요 조회 실패: {sectionErrors.overview}</span>
+              <button type="button" className="button secondary sv2-btn-sm" onClick={onRefresh} disabled={loading}>
+                다시 시도
+              </button>
+            </div>
           )}
         </Panel>
 
         <Panel eyebrow="DATA SUFFICIENCY" title="데이터 가용성 & 표본 진단">
-          {effectiveDatasets.length === 0 ? (
+          {sectionErrors.datasets ? (
+            <div className="sv2-status-note warn sv2-error-row" role="alert" data-testid="datasets-fetch-error">
+              <span>데이터셋 조회 실패: {sectionErrors.datasets}</span>
+              <button type="button" className="button secondary sv2-btn-sm" onClick={onRefresh} disabled={loading}>
+                다시 시도
+              </button>
+            </div>
+          ) : effectiveDatasets.length === 0 ? (
             <p className="sv2-muted" role="status">
               {loading ? '데이터셋 요약을 불러오는 중입니다.' : '조회된 연구 데이터셋이 없습니다.'}
             </p>
@@ -254,7 +250,14 @@ export function OverviewTab({
             </button>
           }
         >
-          {!latestRsi ? (
+          {sectionErrors.rsiRuns ? (
+            <div className="sv2-status-note warn sv2-error-row" role="alert" data-testid="overview-rsi-error">
+              <span>로컬 bwrap RSI 기록 조회 실패: {sectionErrors.rsiRuns}</span>
+              <button type="button" className="button secondary sv2-btn-sm" onClick={onRefresh} disabled={loading}>
+                다시 시도
+              </button>
+            </div>
+          ) : !latestRsi ? (
             <div className="sv2-empty-inline">
               <p>로컬 bwrap 커널 샌드박스 RSI 무인 등반 기록이 아직 없습니다.</p>
               <p className="sv2-muted">
@@ -335,11 +338,12 @@ export function OverviewTab({
           </button>
         </div>
       </section>
+      </div>
 
-      {/* 하위 호환 운영 전략 워크벤치 (기본 /strategies 진입 시 즉시 사용 가능) */}
+      {/* 하위 호환 운영 전략 워크벤치 (기본 /strategies 진입 시 즉시 사용 가능 — 기존 CSS 스코프 보존) */}
       {operationsSlot && (
         <section className="sv2-ops-bridge" aria-label="운영 전략 즉시 작업">
-          <header className="sv2-ops-bridge-head">
+          <header className="sv2-ops-bridge-head sv2-research-scope">
             <div>
               <span className="eyebrow">OPERATIONS WORKBENCH</span>
               <h2>운영 전략 관리 · DEMO 합성 / KIS 모의</h2>

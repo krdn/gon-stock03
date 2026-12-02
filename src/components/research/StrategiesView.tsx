@@ -40,6 +40,7 @@ import {
   fetchResearchGenomes,
   fetchResearchOverview,
   fetchResearchRuns,
+  isAbortError,
   type ExternalRsiRunEntry,
   type ResearchArenaSessionRecord,
   type ResearchCandidateRecord,
@@ -47,7 +48,23 @@ import {
   type ResearchGenomeRecord,
   type ResearchOverviewResponse,
   type ResearchRunRecord,
+  type ResearchSectionErrors,
 } from './research-api';
+
+const EMPTY_SECTION_ERRORS: ResearchSectionErrors = {
+  overview: '',
+  datasets: '',
+  genomes: '',
+  runs: '',
+  arenas: '',
+  candidates: '',
+  rsiRuns: '',
+};
+
+/** 실패 사유 객체를 사용자 안내 문자열로 정규화한다. */
+function formatFetchFailure(reason: unknown, fallback: string): string {
+  return reason instanceof Error && reason.message ? reason.message : fallback;
+}
 import {
   STUDIO_TABS,
   buildStudioSearchParams,
@@ -88,7 +105,13 @@ export function Strategies() {
   const [candidates, setCandidates] = useState<ResearchCandidateRecord[]>([]);
   const [researchLoading, setResearchLoading] = useState(false);
   const [researchSettledCount, setResearchSettledCount] = useState(0);
-  const [researchError, setResearchError] = useState('');
+  const [sectionErrors, setSectionErrors] = useState<ResearchSectionErrors>(EMPTY_SECTION_ERRORS);
+
+  // 요청 세대 카운터 및 AbortController (늦은 병렬 응답이 최신 상태를 덮어쓰는 레이스 차단)
+  const coreGenerationRef = useRef(0);
+  const coreAbortRef = useRef<AbortController | null>(null);
+  const detailedGenerationRef = useRef(0);
+  const detailedAbortRef = useRef<AbortController | null>(null);
 
   const [selectedRunId, setSelectedRunId] = useState<string | null>(urlRunId);
   const [selectedGenomeId, setSelectedGenomeId] = useState<string | null>(null);
@@ -103,73 +126,157 @@ export function Strategies() {
     setEditorDraft(editorDraftFromTransfer(routerDraft));
   }, [routerDraft, location.key]);
 
-  /** 개요·데이터셋·RSI 기록을 조회한다. */
-  const loadCoreResearch = useCallback(async (signal?: AbortSignal) => {
+  /** 개요·데이터셋·RSI 기록을 세대 검증 및 AbortController와 함께 조회한다. */
+  const loadCoreResearch = useCallback(async () => {
+    coreAbortRef.current?.abort();
+    const controller = new AbortController();
+    coreAbortRef.current = controller;
+    const gen = ++coreGenerationRef.current;
+
     setResearchLoading(true);
-    setResearchError('');
     const [ovRes, dsRes, rsiRes] = await Promise.allSettled([
-      fetchResearchOverview(signal),
-      fetchResearchDatasets(signal),
-      fetchLocalRsiRuns(signal),
+      fetchResearchOverview(controller.signal),
+      fetchResearchDatasets(controller.signal),
+      fetchLocalRsiRuns(controller.signal),
     ]);
-    if (signal?.aborted) return;
+    if (controller.signal.aborted || gen !== coreGenerationRef.current) return;
+
+    const nextErrors: Partial<ResearchSectionErrors> = {};
 
     if (ovRes.status === 'fulfilled') {
       setOverview(ovRes.value);
-      setDatasets(prev => (dsRes.status === 'fulfilled' ? dsRes.value : ovRes.value.datasets ?? prev));
+      nextErrors.overview = '';
       setRuns(prev => (prev.length === 0 ? ovRes.value.recentRuns : prev));
       setGenomes(prev => (prev.length === 0 ? ovRes.value.topGenomes : prev));
-    } else {
-      setResearchError(ovRes.reason instanceof Error ? ovRes.reason.message : '연구 개요를 불러오지 못했습니다.');
+      if (dsRes.status !== 'fulfilled') {
+        setDatasets(prev => (prev.length === 0 ? (ovRes.value.datasets ?? prev) : prev));
+      }
+    } else if (!isAbortError(ovRes.reason)) {
+      nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
     }
 
     if (dsRes.status === 'fulfilled') {
       setDatasets(dsRes.value);
+      nextErrors.datasets = '';
+    } else if (!isAbortError(dsRes.reason)) {
+      nextErrors.datasets = formatFetchFailure(dsRes.reason, '데이터셋 표본 진단을 불러오지 못했습니다.');
     }
+
     if (rsiRes.status === 'fulfilled') {
       setRsiRuns(rsiRes.value);
+      nextErrors.rsiRuns = '';
+    } else if (!isAbortError(rsiRes.reason)) {
+      nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
     }
+
+    setSectionErrors(prev => ({ ...prev, ...nextErrors }));
     setResearchLoading(false);
     setResearchSettledCount(c => c + 1);
   }, []);
 
-  /** 진화·게놈·Ablation·검증·아레나 전용 상세 컬렉션을 최신화한다. */
-  const loadDetailedResearch = useCallback(async (signal?: AbortSignal) => {
+  /** 진화·게놈·Ablation·검증·아레나 전용 상세 컬렉션을 세대 검증 및 AbortController와 함께 최신화한다. */
+  const loadDetailedResearch = useCallback(async () => {
+    detailedAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailedAbortRef.current = controller;
+    const gen = ++detailedGenerationRef.current;
+
     const [ovRes, gRes, rRes, aRes, cRes, rsiRes] = await Promise.allSettled([
-      fetchResearchOverview(signal),
-      fetchResearchGenomes({ limit: 200 }, signal),
-      fetchResearchRuns({ limit: 50 }, signal),
-      fetchArenaSessions({ limit: 30 }, signal),
-      fetchResearchCandidates({ limit: 50 }, signal),
-      fetchLocalRsiRuns(signal),
+      fetchResearchOverview(controller.signal),
+      fetchResearchGenomes({ limit: 200 }, controller.signal),
+      fetchResearchRuns({ limit: 50 }, controller.signal),
+      fetchArenaSessions({ limit: 30 }, controller.signal),
+      fetchResearchCandidates({ limit: 50 }, controller.signal),
+      fetchLocalRsiRuns(controller.signal),
     ]);
-    if (signal?.aborted) return;
+    if (controller.signal.aborted || gen !== detailedGenerationRef.current) return;
+
+    const nextErrors: Partial<ResearchSectionErrors> = {};
 
     if (ovRes.status === 'fulfilled') {
       setOverview(ovRes.value);
       setDatasets(ovRes.value.datasets);
+      nextErrors.overview = '';
+      nextErrors.datasets = '';
+    } else if (!isAbortError(ovRes.reason)) {
+      nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
     }
-    if (gRes.status === 'fulfilled') setGenomes(gRes.value);
-    if (rRes.status === 'fulfilled') setRuns(rRes.value);
-    if (aRes.status === 'fulfilled') setArenaSessions(aRes.value);
-    if (cRes.status === 'fulfilled') setCandidates(cRes.value);
-    if (rsiRes.status === 'fulfilled') setRsiRuns(rsiRes.value);
+
+    if (gRes.status === 'fulfilled') {
+      setGenomes(gRes.value);
+      nextErrors.genomes = '';
+    } else if (!isAbortError(gRes.reason)) {
+      nextErrors.genomes = formatFetchFailure(gRes.reason, '게놈 카탈로그를 불러오지 못했습니다.');
+    }
+
+    if (rRes.status === 'fulfilled') {
+      setRuns(rRes.value);
+      nextErrors.runs = '';
+    } else if (!isAbortError(rRes.reason)) {
+      nextErrors.runs = formatFetchFailure(rRes.reason, '연구 라운드 목록을 불러오지 못했습니다.');
+    }
+
+    if (aRes.status === 'fulfilled') {
+      setArenaSessions(aRes.value);
+      nextErrors.arenas = '';
+    } else if (!isAbortError(aRes.reason)) {
+      nextErrors.arenas = formatFetchFailure(aRes.reason, 'Shadow Arena 세션을 불러오지 못했습니다.');
+    }
+
+    if (cRes.status === 'fulfilled') {
+      setCandidates(cRes.value);
+      nextErrors.candidates = '';
+    } else if (!isAbortError(cRes.reason)) {
+      nextErrors.candidates = formatFetchFailure(cRes.reason, '승격 후보(Candidate) 목록을 불러오지 못했습니다.');
+    }
+
+    if (rsiRes.status === 'fulfilled') {
+      setRsiRuns(rsiRes.value);
+      nextErrors.rsiRuns = '';
+    } else if (!isAbortError(rsiRes.reason)) {
+      nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
+    }
+
+    setSectionErrors(prev => ({ ...prev, ...nextErrors }));
   }, []);
 
   // 마운트 및 전역 긴급정지 상태 전환 시 연구 개요 동기화
   useEffect(() => {
-    const controller = new AbortController();
-    void loadCoreResearch(controller.signal);
-    return () => controller.abort();
+    void loadCoreResearch();
+    return () => {
+      coreAbortRef.current?.abort();
+    };
   }, [loadCoreResearch, state.risk.halted]);
 
   // 연구 전용 탭 진입 시 전체 카탈로그·라운드·아레나·후보 데이터 동기화
   useEffect(() => {
     if (activeTab === 'overview' || activeTab === 'operations') return;
-    const controller = new AbortController();
-    void loadDetailedResearch(controller.signal);
-    return () => controller.abort();
+    void loadDetailedResearch();
+    return () => {
+      detailedAbortRef.current?.abort();
+    };
   }, [activeTab, loadDetailedResearch]);
+
+  /** 참조가 고정된 연구 상태 갱신 콜백(하위 탭 effect 무한 재조회 방지). */
+  const handleDataMutated = useCallback(async () => {
+    await loadDetailedResearch();
+  }, [loadDetailedResearch]);
+
+  const handleRefreshCore = useCallback(() => {
+    void loadCoreResearch();
+  }, [loadCoreResearch]);
+
+  const handleRefreshDetailed = useCallback(() => {
+    void loadDetailedResearch();
+  }, [loadDetailedResearch]);
+
+  const handleGenomeSaved = useCallback(
+    async (saved: ResearchGenomeRecord) => {
+      setSelectedGenomeId(saved.genomeId);
+      await loadDetailedResearch();
+    },
+    [loadDetailedResearch],
+  );
 
   const isRiskHalted = Boolean(state.risk.halted || overview?.riskHalted);
 
@@ -257,7 +364,7 @@ export function Strategies() {
   return (
     <section className="strategy-studio sv2-root" aria-label="전략 작업">
       {/* v2 상단 헤더 · 전역 긴급정지 배너 · 4평면 상태 필 */}
-      <header className="sv2-header-card">
+      <header className="sv2-header-card sv2-research-scope">
         <div className="sv2-header-top">
           <div className="sv2-header-title">
             <span className="eyebrow">STRATEGY STUDIO V2 · AUTONOMOUS EVOLUTION</span>
@@ -318,7 +425,7 @@ export function Strategies() {
       {helpOpen && <ResearchHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
 
       {/* 7개 탭 내비게이션 바 (WAI-ARIA roving tabindex) */}
-      <div className="sv2-tablist-wrap">
+      <div className="sv2-tablist-wrap sv2-research-scope">
         <div className="sv2-tablist" role="tablist" aria-label="전략 스튜디오 영역">
           {STUDIO_TABS.map((tab, idx) => {
             const selected = activeTab === tab.id;
@@ -363,65 +470,87 @@ export function Strategies() {
                 datasets={datasets}
                 rsiRuns={rsiRuns}
                 loading={researchLoading}
-                error={researchError}
+                sectionErrors={sectionErrors}
                 isRiskHalted={isRiskHalted}
-                onRefresh={() => void loadCoreResearch()}
+                onRefresh={handleRefreshCore}
                 onSelectTab={selectTab}
                 operationsSlot={operationsWorkbench}
               />
             )}
 
             {isCurrent && tab.id === 'evolution' && (
-              <EvolutionTab
-                datasets={datasets}
-                genomes={genomes}
-                runs={runs}
-                rsiRuns={rsiRuns}
-                selectedRunId={selectedRunId}
-                isRiskHalted={isRiskHalted}
-                onSelectRunId={handleSelectRunId}
-                onDataMutated={() => loadDetailedResearch()}
-                onOpenGenomeInTab={(target, genomeId) => selectTab(target, { genomeId })}
-              />
+              <div className="sv2-research-scope">
+                <EvolutionTab
+                  datasets={datasets}
+                  genomes={genomes}
+                  runs={runs}
+                  rsiRuns={rsiRuns}
+                  runsError={sectionErrors.runs}
+                  genomesError={sectionErrors.genomes}
+                  rsiError={sectionErrors.rsiRuns}
+                  onRetryCollections={handleRefreshDetailed}
+                  selectedRunId={selectedRunId}
+                  isRiskHalted={isRiskHalted}
+                  onSelectRunId={handleSelectRunId}
+                  onDataMutated={handleDataMutated}
+                  onOpenGenomeInTab={(target, genomeId) => selectTab(target, { genomeId })}
+                />
+              </div>
             )}
 
             {isCurrent && tab.id === 'genomes' && (
-              <GenomesTab
-                genomes={genomes}
-                onGenomeSaved={async saved => {
-                  setSelectedGenomeId(saved.genomeId);
-                  await loadDetailedResearch();
-                }}
-                onInspectGenome={(target, genomeId) => selectTab(target, { genomeId })}
-              />
+              <div className="sv2-research-scope">
+                <GenomesTab
+                  genomes={genomes}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  onGenomeSaved={handleGenomeSaved}
+                  onInspectGenome={(target, genomeId) => selectTab(target, { genomeId })}
+                />
+              </div>
             )}
 
             {isCurrent && tab.id === 'guardrails' && (
-              <GuardrailsTab
-                genomes={genomes}
-                selectedGenomeId={selectedGenomeId}
-                onSelectGenomeId={setSelectedGenomeId}
-              />
+              <div className="sv2-research-scope">
+                <GuardrailsTab
+                  genomes={genomes}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  selectedGenomeId={selectedGenomeId}
+                  onSelectGenomeId={setSelectedGenomeId}
+                />
+              </div>
             )}
 
             {isCurrent && tab.id === 'validation' && (
-              <ValidationTab
-                genomes={genomes}
-                selectedGenomeId={selectedGenomeId}
-                onSelectGenomeId={setSelectedGenomeId}
-              />
+              <div className="sv2-research-scope">
+                <ValidationTab
+                  genomes={genomes}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  selectedGenomeId={selectedGenomeId}
+                  onSelectGenomeId={setSelectedGenomeId}
+                />
+              </div>
             )}
 
             {isCurrent && tab.id === 'arena' && (
-              <ArenaTab
-                datasets={datasets}
-                genomes={genomes}
-                runs={runs}
-                arenaSessions={arenaSessions}
-                candidates={candidates}
-                isRiskHalted={isRiskHalted}
-                onDataMutated={() => loadDetailedResearch()}
-              />
+              <div className="sv2-research-scope">
+                <ArenaTab
+                  datasets={datasets}
+                  genomes={genomes}
+                  runs={runs}
+                  arenaSessions={arenaSessions}
+                  candidates={candidates}
+                  arenasError={sectionErrors.arenas}
+                  candidatesError={sectionErrors.candidates}
+                  runsError={sectionErrors.runs}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  isRiskHalted={isRiskHalted}
+                  onDataMutated={handleDataMutated}
+                />
+              </div>
             )}
 
             {isCurrent && tab.id === 'operations' && operationsWorkbench}

@@ -23,6 +23,8 @@ import { BootstrapHistogramSvg } from './ResearchCharts';
 /** 검증 랩 탭 속성. */
 export interface ValidationTabProps {
   genomes: ResearchGenomeRecord[];
+  genomesError?: string;
+  onRetryCollections?: () => void;
   selectedGenomeId: string | null;
   onSelectGenomeId: (genomeId: string) => void;
 }
@@ -30,6 +32,8 @@ export interface ValidationTabProps {
 /** ⑤ 검증 랩 본문. */
 export function ValidationTab({
   genomes,
+  genomesError = '',
+  onRetryCollections,
   selectedGenomeId,
   onSelectGenomeId,
 }: ValidationTabProps) {
@@ -95,6 +99,21 @@ export function ValidationTab({
           </label>
         }
       >
+        {genomesError && (
+          <div className="sv2-status-note warn sv2-error-row sv2-mb-sm" role="alert" data-testid="validation-genomes-error">
+            <span>검증 대상 게놈 목록 조회 실패: {genomesError}</span>
+            {onRetryCollections && (
+              <button
+                type="button"
+                className="button secondary sv2-btn-sm"
+                onClick={onRetryCollections}
+              >
+                다시 시도
+              </button>
+            )}
+          </div>
+        )}
+
         {rec && (
           <div className="sv2-chip-row sv2-mb-sm">
             <code>{rec.genomeId}</code>
@@ -224,6 +243,9 @@ export function ValidationTab({
               )
             }
           >
+            <p className="sv2-muted sv2-mb-xs" data-testid="client-bootstrap-disclaimer">
+              <Badge tone="neutral">클라이언트 재표본 분포 (참고용 — 공식 승격 CI는 서버 Ablation 기준)</Badge>
+            </p>
             {histogram ? (
               <BootstrapHistogramSvg
                 histogram={histogram}
@@ -234,8 +256,8 @@ export function ValidationTab({
                 }
               />
             ) : (
-              <p className="sv2-muted">
-                블록 부트스트랩 분포를 계산할 실측 일간 수익률 표본이 아직 없습니다.
+              <p className="sv2-muted" role="status">
+                블록 부트스트랩 분포를 계산할 수 없습니다 (유효한 실측 일간 수익률 표본 부족 또는 비유한 수치 포함).
               </p>
             )}
           </Panel>

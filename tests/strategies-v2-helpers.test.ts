@@ -13,15 +13,19 @@ import {
   STUDIO_TABS,
   buildDefaultSignal,
   buildDefaultSizing,
+  buildFinitePolylineSegments,
   buildLineageTree,
   buildStudioSearchParams,
   canonicalizeJsonDisplay,
   checkGenomeLegacyCompatibility,
   computeBlockBootstrapHistogram,
+  describeDatasetBadge,
   diffGenomes,
+  filterFiniteParetoPoints,
   parseStudioTabFromSearch,
+  sanitizeFiniteLooItems,
 } from '../src/components/research/research-helpers.ts';
-import type { ResearchGenomeRecord } from '../src/components/research/research-api.ts';
+import { isAbortError, type ResearchGenomeRecord } from '../src/components/research/research-api.ts';
 
 function makeValidatedGenome(draft: Omit<StrategyGenomeV1, 'id'>): StrategyGenomeV1 {
   const full: StrategyGenomeV1 = { ...draft, id: computeGenomeId(draft) };
@@ -217,4 +221,110 @@ test('buildLineageTree와 computeBlockBootstrapHistogram은 결정론 결과를 
   assert.deepEqual(h1, h2);
   assert.equal(h1.bins.reduce((s, b) => s + b.count, 0), 80);
   assert.ok(h1.ciLow <= h1.mean && h1.mean <= h1.ciHigh);
+});
+
+test('computeBlockBootstrapHistogram은 NaN/Infinity/-Infinity/1e100 오버플로 입력을 예외 없이 null로 안전 차단한다', () => {
+  const nan6 = [Number.NaN, Number.NaN, Number.NaN, Number.NaN, Number.NaN, Number.NaN];
+  const inf6 = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  const negInf6 = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY];
+  const overflow6 = [1e100, 1e100, 1e100, 1e100, 1e100, 1e100];
+  const mixedNan = [0.01, -0.01, Number.NaN, 0.02, -0.005, 0.003];
+  const finite6 = [0.01, -0.005, 0.004, 0.008, -0.002, 0.006];
+
+  assert.equal(computeBlockBootstrapHistogram({ returnsA: nan6, seed: 's1' }), null);
+  assert.equal(computeBlockBootstrapHistogram({ returnsA: inf6, seed: 's2' }), null);
+  assert.equal(computeBlockBootstrapHistogram({ returnsA: negInf6, seed: 's3' }), null);
+  assert.equal(computeBlockBootstrapHistogram({ returnsA: overflow6, seed: 's4' }), null);
+  assert.equal(computeBlockBootstrapHistogram({ returnsA: mixedNan, seed: 's5' }), null);
+  assert.equal(computeBlockBootstrapHistogram({ returnsA: finite6, returnsB: mixedNan, seed: 's6' }), null);
+  assert.equal(computeBlockBootstrapHistogram({ returnsA: finite6, returnsB: overflow6, seed: 's7' }), null);
+});
+
+test('SVG 차트 비유한 좌표 가드 헬퍼는 NaN/Infinity를 구간 분리·필터링해 비유한 좌표를 0건으로 유지한다', () => {
+  const segs = buildFinitePolylineSegments(
+    [0, 1.5, 2.5, Number.NaN, 3.0, Number.POSITIVE_INFINITY, 4.0, 5.0, Number.NEGATIVE_INFINITY],
+    { minV: 0, maxV: 5, totalLen: 9, padLeft: 40, padTop: 20, plotW: 200, plotH: 100 },
+  );
+  assert.equal(segs.length, 2);
+  for (const seg of segs) {
+    assert.equal(seg.includes('NaN'), false);
+    assert.equal(seg.includes('Infinity'), false);
+    assert.ok(seg.split(' ').length >= 2);
+  }
+  assert.deepEqual(
+    buildFinitePolylineSegments([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY], {
+      minV: 0,
+      maxV: 1,
+      totalLen: 3,
+      padLeft: 10,
+      padTop: 10,
+      plotW: 100,
+      plotH: 100,
+    }),
+    [],
+  );
+
+  const finitePareto = filterFiniteParetoPoints([
+    { id: 'ok', x: 0.4, y: 0.7 },
+    { id: 'bad1', x: Number.NaN, y: 0.5 },
+    { id: 'bad2', x: 0.5, y: Number.POSITIVE_INFINITY },
+    { id: 'bad3', x: Number.NEGATIVE_INFINITY, y: 0.2 },
+  ]);
+  assert.deepEqual(finitePareto.map(p => p.id), ['ok']);
+
+  const finiteLoo = sanitizeFiniteLooItems([
+    { label: 'ok', mean: 0.2, ciLow: 0.05, ciHigh: 0.35 },
+    { label: 'nan', mean: Number.NaN, ciLow: 0, ciHigh: 1 },
+    { label: 'inf', mean: 0.1, ciLow: Number.NEGATIVE_INFINITY, ciHigh: 0.2 },
+  ]);
+  assert.deepEqual(finiteLoo.map(i => i.label), ['ok']);
+});
+
+test('describeDatasetBadge는 INSUFFICIENT_FOR_PROMOTION과 INSUFFICIENT_DATA를 정직하게 구분하고 isAbortError를 판별한다', () => {
+  assert.match(
+    describeDatasetBadge({
+      datasetKind: 'observed_daily_adjusted',
+      promotable: false,
+      sufficiencyStatus: 'INSUFFICIENT_FOR_PROMOTION',
+    }).text,
+    /INSUFFICIENT_FOR_PROMOTION/,
+  );
+  assert.doesNotMatch(
+    describeDatasetBadge({
+      datasetKind: 'observed_daily_adjusted',
+      promotable: false,
+      sufficiencyStatus: 'INSUFFICIENT_FOR_PROMOTION',
+    }).text,
+    /INSUFFICIENT_DATA/,
+  );
+  assert.match(
+    describeDatasetBadge({
+      datasetKind: 'observed_daily_raw',
+      promotable: false,
+      sufficiencyStatus: 'INSUFFICIENT_DATA',
+    }).text,
+    /INSUFFICIENT_DATA/,
+  );
+  assert.match(
+    describeDatasetBadge({
+      datasetKind: 'synthetic_regime_benchmark',
+      promotable: false,
+      sufficiencyStatus: 'SYNTHETIC_BENCHMARK',
+    }).text,
+    /연구·RSI 실증 전용/,
+  );
+  assert.equal(
+    describeDatasetBadge({
+      datasetKind: 'observed_daily_adjusted',
+      promotable: true,
+      sufficiencyStatus: 'SUFFICIENT_FOR_PROMOTION',
+    }).tone,
+    'teal',
+  );
+
+  const domAbort = new DOMException('aborted', 'AbortError');
+  const errAbort = Object.assign(new Error('aborted'), { name: 'AbortError' });
+  assert.equal(isAbortError(domAbort), true);
+  assert.equal(isAbortError(errAbort), true);
+  assert.equal(isAbortError(new Error('network failed')), false);
 });

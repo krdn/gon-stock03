@@ -5,7 +5,7 @@
  * - `POST /api/research/runs/:id/candidates` PromotionGuard 심사·사유 코드 정직 표시·Candidate 0건 빈 상태
  * - 호환 DTO(`compatibleContractDto`) 읽기 전용 미리보기 + `/settings/trading` 이동 링크 (주문 버튼 0건!)
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Lock, Play, ShieldAlert, SkipForward, Square, XCircle } from 'lucide-react';
 import { Badge, Panel } from '../ui';
@@ -42,9 +42,53 @@ export interface ArenaTabProps {
   runs: ResearchRunRecord[];
   arenaSessions: ResearchArenaSessionRecord[];
   candidates: ResearchCandidateRecord[];
+  arenasError?: string;
+  candidatesError?: string;
+  runsError?: string;
+  genomesError?: string;
+  onRetryCollections?: () => void;
   isRiskHalted: boolean;
   onDataMutated: () => Promise<void> | void;
 }
+
+const STANDARD_PROMOTION_CHECKS: ReadonlyArray<{ label: string; codes: readonly string[] }> = [
+  {
+    label: '수정주가 756거래일 이상 (합성·원주가 차단)',
+    codes: [
+      'SYNTHETIC_NOT_PROMOTABLE',
+      'RAW_NOT_PROMOTABLE',
+      'DEMO_FIXTURE_NOT_PROMOTABLE',
+      'INSUFFICIENT_DATA',
+      'INSUFFICIENT_FOR_PROMOTION',
+    ],
+  },
+  {
+    label: '실행일 원가격 · KRX 호가/가격제한/세금 대조',
+    codes: ['MISSING_RAW_EXECUTION_BASIS'],
+  },
+  {
+    label: '누적 시행 반영 DSR & WFO OOS 양수 폴드',
+    codes: ['LOW_DSR_CUMULATIVE', 'LOW_OOS_POSITIVE_FOLD_RATIO'],
+  },
+  {
+    label: '독립 왕복·거래일·노출 비중 & ×2 비용 생존',
+    codes: [
+      'MIN_ROUND_TRIPS',
+      'MIN_TRADE_DAYS',
+      'MIN_EXPOSURE',
+      'FAILED_2X_COST_STRESS',
+      'HARD_GATES_FAILED',
+    ],
+  },
+  {
+    label: '전역 긴급정지 해제 (Fail-Closed)',
+    codes: ['HALTED_BLOCKED'],
+  },
+];
+
+const MAPPED_PROMOTION_CODES = new Set<string>(
+  STANDARD_PROMOTION_CHECKS.flatMap(group => [...group.codes]),
+);
 
 /** ⑥ 아레나·승격 본문. */
 export function ArenaTab({
@@ -53,10 +97,16 @@ export function ArenaTab({
   runs,
   arenaSessions,
   candidates,
+  arenasError = '',
+  candidatesError = '',
+  runsError = '',
+  genomesError = '',
+  onRetryCollections,
   isRiskHalted,
   onDataMutated,
 }: ArenaTabProps) {
   const [selectedGenomeIds, setSelectedGenomeIds] = useState<string[]>([]);
+  const participantsInitializedRef = useRef(false);
   const [datasetId, setDatasetId] = useState<ResearchDatasetId>('synthetic-regime-benchmark');
   const [speedMode, setSpeedMode] = useState<ArenaSpeedMode>('batch');
   const [activeArena, setActiveArena] = useState<ResearchArenaSessionRecord | null>(
@@ -74,11 +124,12 @@ export function ArenaTab({
   const [candidateFeedback, setCandidateFeedback] = useState('');
   const [latestCandidate, setLatestCandidate] = useState<ResearchCandidateRecord | null>(null);
 
+  // 참가자 기본 선택은 최초 1회만 수행해 마지막 참가자 해제 후 자동 재선택을 방지한다
   useEffect(() => {
-    if (selectedGenomeIds.length === 0 && genomes.length > 0) {
-      setSelectedGenomeIds(genomes.slice(0, Math.min(3, genomes.length)).map(g => g.genomeId));
-    }
-  }, [genomes, selectedGenomeIds.length]);
+    if (participantsInitializedRef.current || genomes.length === 0) return;
+    participantsInitializedRef.current = true;
+    setSelectedGenomeIds(genomes.slice(0, Math.min(3, genomes.length)).map(g => g.genomeId));
+  }, [genomes]);
 
   useEffect(() => {
     if (!activeArena && arenaSessions.length > 0) {
@@ -302,6 +353,19 @@ export function ArenaTab({
           </p>
         )}
 
+        {(arenasError || genomesError) && (
+          <div className="sv2-status-note warn sv2-error-row sv2-mb-sm" role="alert" data-testid="arena-fetch-error">
+            <span>
+              Shadow Arena 데이터 조회 실패: {[arenasError, genomesError].filter(Boolean).join(' · ')}
+            </span>
+            {onRetryCollections && (
+              <button type="button" className="button secondary sv2-btn-sm" onClick={onRetryCollections}>
+                다시 시도
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="sv2-form-grid-3">
           <label className="field">
             Arena 데이터셋
@@ -512,7 +576,27 @@ export function ArenaTab({
           </p>
         )}
 
-        {displayedCandidates.length === 0 ? (
+        {runsError && (
+          <div className="sv2-status-note warn sv2-error-row sv2-mt-sm" role="alert" data-testid="promotion-runs-error">
+            <span>완료 라운드 목록 조회 실패: {runsError}</span>
+            {onRetryCollections && (
+              <button type="button" className="button secondary sv2-btn-sm" onClick={onRetryCollections}>
+                다시 시도
+              </button>
+            )}
+          </div>
+        )}
+
+        {candidatesError ? (
+          <div className="sv2-status-note warn sv2-error-row sv2-mt-sm" role="alert" data-testid="candidates-fetch-error">
+            <span>승격 후보 목록 조회 실패: {candidatesError}</span>
+            {onRetryCollections && (
+              <button type="button" className="button secondary sv2-btn-sm" onClick={onRetryCollections}>
+                다시 시도
+              </button>
+            )}
+          </div>
+        ) : displayedCandidates.length === 0 ? (
           <div className="sv2-empty-inline sv2-mt-sm" data-testid="candidates-empty-state">
             <p>
               <strong>승격 후보 0건</strong> — 아직 승격 심사를 통과하거나 기록된 Candidate가 없습니다.
@@ -525,32 +609,25 @@ export function ArenaTab({
           <div className="sv2-stack-sm sv2-mt-sm" data-testid="candidates-list">
             {displayedCandidates.map(cand => {
               const reasons = cand.reasons ?? [];
-              const checks = [
-                {
-                  label: '수정주가 756거래일 이상 (합성·원주가 차단)',
-                  passed: !reasons.some(r =>
-                    ['SYNTHETIC_NOT_PROMOTABLE', 'RAW_NOT_PROMOTABLE', 'DEMO_FIXTURE_NOT_PROMOTABLE', 'INSUFFICIENT_DATA', 'INSUFFICIENT_FOR_PROMOTION'].includes(r),
-                  ),
-                },
-                {
-                  label: '실행일 원가격 · KRX 호가/가격제한/세금 대조',
-                  passed: !reasons.includes('MISSING_RAW_EXECUTION_BASIS'),
-                },
-                {
-                  label: '누적 시행 반영 DSR & WFO OOS 양수 폴드',
-                  passed: !reasons.some(r => ['LOW_DSR_CUMULATIVE', 'LOW_OOS_POSITIVE_FOLD_RATIO'].includes(r)),
-                },
-                {
-                  label: '독립 왕복·거래일·노출 비중 & ×2 비용 생존',
-                  passed: !reasons.some(r =>
-                    ['MIN_ROUND_TRIPS', 'MIN_TRADE_DAYS', 'MIN_EXPOSURE', 'FAILED_2X_COST_STRESS', 'HARD_GATES_FAILED'].includes(r),
-                  ),
-                },
-                {
-                  label: '전역 긴급정지 해제 (Fail-Closed)',
-                  passed: !reasons.includes('HALTED_BLOCKED'),
-                },
-              ];
+              const checks: Array<{ label: string; passed: boolean }> = STANDARD_PROMOTION_CHECKS.map(group => ({
+                label: group.label,
+                passed: !reasons.some(r => group.codes.includes(r)),
+              }));
+
+              // 기본 5항목에 매핑되지 않은 거부 사유 코드를 동적 실패 항목으로 추가(모순 제거)
+              const unmappedReasons = reasons.filter(r => !MAPPED_PROMOTION_CODES.has(r));
+              for (const code of unmappedReasons) {
+                checks.push({
+                  label: `기타 검증 사유 (${code})`,
+                  passed: false,
+                });
+              }
+              if (!cand.eligible && checks.every(chk => chk.passed)) {
+                checks.push({
+                  label: `기타 검증 사유 (${cand.primaryReason ?? 'UNKNOWN'})`,
+                  passed: false,
+                });
+              }
 
               return (
                 <article key={cand.id} className="sv2-candidate-card">
@@ -561,7 +638,7 @@ export function ArenaTab({
                     </Badge>
                     <Badge tone="neutral">권장 단계: {STAGE_LABELS[cand.recommendedStage]}</Badge>
                     {cand.primaryReason && (
-                      <Badge tone="amber" >주요 사유: {cand.primaryReason}</Badge>
+                      <Badge tone="amber">주요 사유: {cand.primaryReason}</Badge>
                     )}
                   </div>
                   <p className="sv2-muted">
@@ -569,7 +646,7 @@ export function ArenaTab({
                     <code>{shortHash(cand.artifactHash, 14)}</code>
                   </p>
 
-                  {/* PromotionGuard 체크리스트 */}
+                  {/* PromotionGuard 체크리스트 (시각·스크린리더 공용 명시적 통과/미충족 판정 텍스트 포함) */}
                   <ul className="sv2-checklist">
                     {checks.map(chk => (
                       <li key={chk.label} className={chk.passed ? 'ok' : 'fail'}>
@@ -578,6 +655,9 @@ export function ArenaTab({
                         ) : (
                           <XCircle size={14} aria-hidden="true" />
                         )}
+                        <span className={`sv2-check-verdict ${chk.passed ? 'ok' : 'fail'}`}>
+                          {chk.passed ? '통과' : '미충족'}
+                        </span>
                         <span>{chk.label}</span>
                       </li>
                     ))}

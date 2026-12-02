@@ -377,6 +377,17 @@ export interface ResearchAblationResponse {
   guardrailEvidence: GuardrailEvidence[];
 }
 
+/** 연구 컬렉션별 개별 조회 오류 상태(실패를 빈 배열 0건으로 위장하지 않기 위한 분리 저장소). */
+export interface ResearchSectionErrors {
+  overview: string;
+  datasets: string;
+  genomes: string;
+  runs: string;
+  arenas: string;
+  candidates: string;
+  rsiRuns: string;
+}
+
 /** 연구 API 구조화 예외. */
 export class ResearchApiError extends Error {
   readonly status: number;
@@ -390,6 +401,16 @@ export class ResearchApiError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+/** `AbortController` 취소로 발생한 `AbortError`인지 판별한다. */
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if ('name' in err && (err as { name?: unknown }).name === 'AbortError') return true;
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
+    return true;
+  }
+  return false;
 }
 
 /** 연구 API 공통 fetch 래퍼. */
@@ -414,6 +435,9 @@ async function researchRequest<T>(
   try {
     response = await fetch(`/api/research${path}`, init);
   } catch (err) {
+    if (options.signal?.aborted || isAbortError(err)) {
+      throw err;
+    }
     throw new ResearchApiError(
       0,
       'NETWORK_ERROR',
@@ -421,7 +445,15 @@ async function researchRequest<T>(
     );
   }
 
-  const parsed = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = (await response.json()) as Record<string, unknown> | null;
+  } catch (err) {
+    if (options.signal?.aborted || isAbortError(err)) {
+      throw err;
+    }
+    parsed = null;
+  }
   if (!response.ok) {
     const code =
       parsed && typeof parsed.code === 'string'

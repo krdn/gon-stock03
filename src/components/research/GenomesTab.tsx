@@ -38,6 +38,8 @@ import {
 /** 게놈 빌더 탭 속성. */
 export interface GenomesTabProps {
   genomes: ResearchGenomeRecord[];
+  genomesError?: string;
+  onRetryCollections?: () => void;
   onGenomeSaved: (saved: ResearchGenomeRecord) => Promise<void> | void;
   onInspectGenome: (tab: 'guardrails' | 'validation', genomeId: string) => void;
 }
@@ -45,7 +47,13 @@ export interface GenomesTabProps {
 const DEFAULT_CODES = ['900001', '900002', '900003'];
 
 /** ③ 게놈 빌더 본문. */
-export function GenomesTab({ genomes, onGenomeSaved, onInspectGenome }: GenomesTabProps) {
+export function GenomesTab({
+  genomes,
+  genomesError = '',
+  onRetryCollections,
+  onGenomeSaved,
+  onInspectGenome,
+}: GenomesTabProps) {
   // 카탈로그 필터
   const [familyFilter, setFamilyFilter] = useState<'all' | StrategyFamily>('all');
   const [stageFilter, setStageFilter] = useState<'all' | PromotionStage>('all');
@@ -376,8 +384,22 @@ export function GenomesTab({ genomes, onGenomeSaved, onInspectGenome }: GenomesT
           </div>
         }
       >
-        <div className="sv2-table-scroll">
-          <table className="sv2-table">
+        {genomesError ? (
+          <div className="sv2-status-note warn sv2-error-row sv2-mb-sm" role="alert" data-testid="genomes-fetch-error">
+            <span>게놈 카탈로그 조회 실패: {genomesError}</span>
+            {onRetryCollections && (
+              <button
+                type="button"
+                className="button secondary sv2-btn-sm"
+                onClick={onRetryCollections}
+              >
+                다시 시도
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="sv2-table-scroll">
+            <table className="sv2-table">
             <caption>등록된 전략·리스크 게놈 카탈로그</caption>
             <thead>
               <tr>
@@ -448,6 +470,7 @@ export function GenomesTab({ genomes, onGenomeSaved, onInspectGenome }: GenomesT
             </tbody>
           </table>
         </div>
+        )}
       </Panel>
 
       {/* 중단: 인터랙티브 전략·리스크 게놈 빌더 */}

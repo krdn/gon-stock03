@@ -17,6 +17,7 @@ import type {
   ArenaSessionState,
   ArenaSpeedMode,
   ResearchBudgetPreset,
+  ResearchDatasetSummary,
   ResearchGenomeRecord,
   ResearchRunMode,
   ResearchRunState,
@@ -803,8 +804,35 @@ function createBrowserSeededRng(seed: string): () => number {
 }
 
 /**
+ * 데이터셋 충분성 진단 배지 문구와 톤을 서버 `sufficiencyStatus` 그대로 정직하게 매핑한다.
+ * - `INSUFFICIENT_FOR_PROMOTION`(252~755거래일)과 `INSUFFICIENT_DATA`(<252거래일)를 엄격 구분한다.
+ */
+export function describeDatasetBadge(
+  ds: Pick<ResearchDatasetSummary, 'datasetKind' | 'promotable' | 'sufficiencyStatus'>,
+): {
+  tone: 'teal' | 'warn' | 'danger' | 'neutral';
+  text: string;
+} {
+  if (ds.datasetKind === 'synthetic_regime_benchmark' || ds.sufficiencyStatus === 'SYNTHETIC_BENCHMARK') {
+    return { tone: 'neutral', text: '연구·RSI 실증 전용 (승격 영구 불가)' };
+  }
+  if (ds.sufficiencyStatus === 'INSUFFICIENT_FOR_PROMOTION') {
+    return { tone: 'warn', text: '승격 표본 부족 · 연구 전용 (INSUFFICIENT_FOR_PROMOTION)' };
+  }
+  if (ds.sufficiencyStatus === 'INSUFFICIENT_DATA') {
+    return { tone: 'danger', text: '표본 부족 · 승격 불가 (INSUFFICIENT_DATA)' };
+  }
+  if (ds.promotable && ds.sufficiencyStatus === 'SUFFICIENT_FOR_PROMOTION') {
+    return { tone: 'teal', text: '수정주가 756거래일 충족 (승격 심사 가능)' };
+  }
+  return { tone: 'warn', text: '관측 일봉 · 원주가 또는 미충족 (승격 불가)' };
+}
+
+/**
  * 실제 일간 수익률 시계열(단일 또는 E-U 쌍체 차이)에 대해 Politis-Romano 정상 블록 부트스트랩
  * 누적 수익률(%) 분포 히스토그램을 결정론적으로 계산한다.
+ * - 입력 배열의 모든 원소와 중간 누적값·평균·분산·표준편차·구간 경계에 대해 `Number.isFinite`를 엄격 검증하며,
+ *   비유한(`NaN`, `Infinity`, `-Infinity`) 또는 오버플로 입력 시 예외 없이 `null`을 반환한다.
  */
 export function computeBlockBootstrapHistogram(params: {
   returnsA: readonly number[];
@@ -818,20 +846,29 @@ export function computeBlockBootstrapHistogram(params: {
   const n = returnsB ? Math.min(returnsA.length, returnsB.length) : returnsA.length;
   if (n < 5) return null;
 
+  // 입력 원소 유한성 사전 엄격 검증 (NaN/Infinity를 0으로 묵인하지 않고 계산 불가 null 반환)
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(returnsA[i])) return null;
+    if (returnsB && !Number.isFinite(returnsB[i])) return null;
+  }
+
   const b = Math.max(20, Math.min(300, Math.floor(params.bootstrapB ?? 120)));
   const avgBlockLength = Math.max(2, Math.floor(params.avgBlockLength ?? Math.round(Math.cbrt(n))));
   const pRestart = 1 / avgBlockLength;
   const rng = createBrowserSeededRng(params.seed);
 
   const samples: number[] = new Array<number>(b);
+  let sum = 0;
   for (let rep = 0; rep < b; rep++) {
     let idx = Math.floor(rng() * n);
     let eqA = 1;
     let eqB = 1;
     for (let i = 0; i < n; i++) {
-      eqA *= 1 + (Number.isFinite(returnsA[idx]) ? returnsA[idx] : 0);
+      eqA *= 1 + returnsA[idx];
+      if (!Number.isFinite(eqA)) return null;
       if (returnsB) {
-        eqB *= 1 + (Number.isFinite(returnsB[idx]) ? returnsB[idx] : 0);
+        eqB *= 1 + returnsB[idx];
+        if (!Number.isFinite(eqB)) return null;
       }
       if (rng() < pRestart) {
         idx = Math.floor(rng() * n);
@@ -841,32 +878,137 @@ export function computeBlockBootstrapHistogram(params: {
     }
     const retA = (eqA - 1) * 100;
     const retB = returnsB ? (eqB - 1) * 100 : 0;
-    samples[rep] = returnsB ? retA - retB : retA;
+    const val = returnsB ? retA - retB : retA;
+    if (!Number.isFinite(val)) return null;
+    samples[rep] = val;
+    sum += val;
+    if (!Number.isFinite(sum)) return null;
   }
 
+  const mean = sum / b;
+  if (!Number.isFinite(mean)) return null;
+
+  // 제곱합·분산·표준편차 오버플로(Infinity) 여부 검증
+  let sumSq = 0;
+  for (let rep = 0; rep < b; rep++) {
+    const diff = samples[rep] - mean;
+    const sq = diff * diff;
+    sumSq += sq;
+    if (!Number.isFinite(diff) || !Number.isFinite(sq) || !Number.isFinite(sumSq)) {
+      return null;
+    }
+  }
+  const variance = sumSq / b;
+  const std = Math.sqrt(variance);
+  if (!Number.isFinite(variance) || !Number.isFinite(std)) return null;
+
   const sorted = [...samples].sort((x, y) => x - y);
-  const mean = samples.reduce((s, v) => s + v, 0) / b;
   const ciLow = sorted[Math.max(0, Math.floor(0.025 * (b - 1)))];
   const ciHigh = sorted[Math.min(b - 1, Math.ceil(0.975 * (b - 1)))];
   const minVal = sorted[0];
   const maxVal = sorted[b - 1];
+  if (
+    !Number.isFinite(ciLow) ||
+    !Number.isFinite(ciHigh) ||
+    !Number.isFinite(minVal) ||
+    !Number.isFinite(maxVal)
+  ) {
+    return null;
+  }
+
   const binCount = Math.max(6, Math.min(20, params.binCount ?? 12));
-  const span = Math.max(maxVal - minVal, 0.01);
+  const rawSpan = maxVal - minVal;
+  if (!Number.isFinite(rawSpan)) return null;
+  const span = Math.max(rawSpan, 0.01);
   const step = span / binCount;
+  if (!Number.isFinite(step) || step <= 0) return null;
 
   const bins: HistogramBin[] = Array.from({ length: binCount }, (_, i) => ({
     from: minVal + i * step,
     to: minVal + (i + 1) * step,
     count: 0,
   }));
+  if (bins.some(bin => !Number.isFinite(bin.from) || !Number.isFinite(bin.to))) {
+    return null;
+  }
 
   for (const val of samples) {
     const rawIdx = Math.floor((val - minVal) / step);
+    if (!Number.isFinite(rawIdx)) return null;
     const bi = Math.max(0, Math.min(binCount - 1, rawIdx));
     bins[bi].count += 1;
   }
 
   return { bins, mean, ciLow, ciHigh, b, avgBlockLength, minVal, maxVal };
+}
+
+/**
+ * 시계열 배열을 유한 좌표 구간별 SVG polyline `points` 문자열 배열로 변환한다.
+ * - `NaN`/`Infinity`/`-Infinity` 항목에서 구간을 안전하게 분리하고 건너뛰어 비유한 좌표 생성을 0건으로 보장한다.
+ */
+export function buildFinitePolylineSegments(
+  values: readonly number[],
+  opts: {
+    minV: number;
+    maxV: number;
+    totalLen: number;
+    padLeft: number;
+    padTop: number;
+    plotW: number;
+    plotH: number;
+  },
+): string[] {
+  const { minV, maxV, totalLen, padLeft, padTop, plotW, plotH } = opts;
+  if (
+    !Number.isFinite(minV) ||
+    !Number.isFinite(maxV) ||
+    !Number.isFinite(plotW) ||
+    !Number.isFinite(plotH) ||
+    plotW <= 0 ||
+    plotH <= 0
+  ) {
+    return [];
+  }
+  const span = maxV - minV;
+  if (!Number.isFinite(span)) return [];
+  const safeSpan = Math.max(span, 1e-6);
+  const denom = Math.max(totalLen - 1, 1);
+
+  const segments: string[] = [];
+  let current: string[] = [];
+
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) {
+      if (current.length >= 2) segments.push(current.join(' '));
+      current = [];
+      continue;
+    }
+    const x = padLeft + (i / denom) * plotW;
+    const y = padTop + (1 - (v - minV) / safeSpan) * plotH;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      if (current.length >= 2) segments.push(current.join(' '));
+      current = [];
+      continue;
+    }
+    current.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+  }
+  if (current.length >= 2) segments.push(current.join(' '));
+  return segments;
+}
+
+/** 파레토 산점도 점에서 비유한 좌표를 제거한다. */
+export function filterFiniteParetoPoints<T extends { x: number; y: number }>(points: readonly T[]): T[] {
+  return points.filter(pt => Number.isFinite(pt.x) && Number.isFinite(pt.y));
+}
+
+/** LOO 기여도 항목에서 평균·신뢰구간이 모두 유한한 항목만 남긴다. */
+export function sanitizeFiniteLooItems<T extends { mean: number; ciLow: number; ciHigh: number }>(
+  items: readonly T[],
+): T[] {
+  return items.filter(
+    item => Number.isFinite(item.mean) && Number.isFinite(item.ciLow) && Number.isFinite(item.ciHigh),
+  );
 }
 
 /** 숫자 포맷터: 소수 자릿수 안전 출력. */

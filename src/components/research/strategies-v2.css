@@ -12,45 +12,69 @@
   color: #24333e;
 }
 
-/* 가시 글자 최소 11px 보장 */
-.sv2-root,
-.sv2-root button,
-.sv2-root input,
-.sv2-root select,
-.sv2-root textarea,
-.sv2-root label,
-.sv2-root th,
-.sv2-root td,
-.sv2-root small,
-.sv2-root code,
-.sv2-root .badge,
-.sv2-root .eyebrow,
-.sv2-root .cell-small,
-.sv2-root .text-link {
+/* 가시 글자 최소 11px 보장 (신규 v2 연구 UI 스코프 한정 — 기존 운영 전략 워크벤치 스타일 보존) */
+.sv2-research-scope,
+.sv2-research-scope button,
+.sv2-research-scope input,
+.sv2-research-scope select,
+.sv2-research-scope textarea,
+.sv2-research-scope label,
+.sv2-research-scope th,
+.sv2-research-scope td,
+.sv2-research-scope small,
+.sv2-research-scope code,
+.sv2-research-scope .badge,
+.sv2-research-scope .eyebrow,
+.sv2-research-scope .cell-small,
+.sv2-research-scope .text-link {
   font-size: max(11px, 0.6875rem);
 }
 
-.sv2-root .badge {
+.sv2-research-scope .badge {
   font-size: 11px;
   padding: 3px 8px;
 }
 
-.sv2-root .badge.amber {
+.sv2-research-scope .badge.amber {
   background: #fff3dc;
   color: #7c490d;
   border: 1px solid #ebd1a0;
 }
 
-.sv2-root .panel-head .eyebrow,
-.sv2-root .eyebrow {
+.sv2-research-scope .panel-head .eyebrow,
+.sv2-research-scope .eyebrow {
   font-size: 11px;
   letter-spacing: 0.08em;
   color: #566b77;
   margin-bottom: 4px;
 }
 
-.sv2-root .button.small-button {
+.sv2-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.sv2-check-verdict {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
   font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.sv2-check-verdict.ok {
+  background: #dff3ec;
+  color: #086a57;
+}
+
+.sv2-check-verdict.fail {
+  background: #fde8ea;
+  color: #9c2b34;
 }
 
 /* v2 상단 헤더 & 4평면 상태 필 */
@@ -1218,27 +1242,30 @@
 }
 
 @media (max-width: 768px) {
-  /* 모바일 터치 타깃 >= 44px 엄수 */
-  .sv2-root .sv2-tab,
-  .sv2-root .sv2-btn,
-  .sv2-root .sv2-btn-sm,
-  .sv2-root .button,
-  .sv2-root .button.small-button,
-  .sv2-root .text-link,
-  .sv2-root .sv2-pick-chip,
-  .sv2-root .sv2-tree-item,
-  .sv2-root .sv2-seg button,
-  .sv2-root .sv2-details summary,
-  .sv2-root .field input,
-  .sv2-root .field select,
-  .sv2-root .sv2-inline-select select,
-  .sv2-root .sv2-filter-row select {
+  /* 모바일 터치 타깃 >= 44px 엄수 (v2 신규 연구 UI 스코프 한정 — 기존 운영 전략 워크벤치 제외) */
+  .sv2-research-scope .sv2-tab,
+  .sv2-research-scope .sv2-btn,
+  .sv2-research-scope .sv2-btn-sm,
+  .sv2-research-scope .button,
+  .sv2-research-scope .text-link,
+  .sv2-research-scope .sv2-pick-chip,
+  .sv2-research-scope .sv2-tree-item,
+  .sv2-research-scope .sv2-seg button,
+  .sv2-research-scope .sv2-details summary,
+  .sv2-research-scope .field input,
+  .sv2-research-scope .field select,
+  .sv2-research-scope .sv2-inline-select select,
+  .sv2-research-scope .sv2-filter-row select {
     min-height: 44px;
   }
 
-  .sv2-root .text-link {
+  .sv2-research-scope .text-link {
     display: inline-flex;
     align-items: center;
+  }
+
+  .sv2-research-scope .panel .panel {
+    padding: 12px;
   }
 
   .sv2-header-card {
