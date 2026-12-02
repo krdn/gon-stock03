@@ -17,6 +17,7 @@ import { simulateStrategy } from './simulator.ts';
 import type {
   CpcvDiagnosticReport,
   CpcvPathDetail,
+  ExecutionTradeRef,
   FrictionConfig,
   PromotionGuardInput,
   PromotionRejectionCode,
@@ -503,6 +504,147 @@ export const DEFAULT_PROMO_MIN_ROUND_TRIPS = 10;
 export const DEFAULT_PROMO_MIN_TRADE_DAYS = 10;
 export const DEFAULT_PROMO_MIN_EXPOSURE = 0.05;
 
+/** 평가 구간 체결 원장 재생 검증 결과. */
+interface PromotionEvalLedgerReplayResult {
+  valid: boolean;
+  totalTradeCount: number;
+  distinctTradeDays: number;
+  recomputedRoundTrips: number;
+}
+
+/**
+ * PromotionGuard용 평가 구간 체결 원장(evalTrades)을 initialPositions에서 시작해 순서대로 재생한다.
+ * - 각 체결의 date/code/side/qty(양의 안전 정수) 및 선택적 bar(비음수 안전 정수) 유효성과
+ *   원장 전체의 date·bar 비감소 순서를 검증한다.
+ * - initialPositions가 제공되면 평범한 레코드 객체이며 모든 보유 수량이 비음수 안전 정수인지 검증한다.
+ * - metrics.ts의 countIndependentRoundTrips와 동일한 규칙으로, 평가창 내에서 보유 수량이
+ *   0 → >0 → 0으로 완전 진입·청산된 에피소드만 1회 독립 왕복으로 재계산한다.
+ * - initialPositions[code] > 0으로 평가창 시작 시 이미 보유 중이던 포지션의 잔량 청산은
+ *   신규 독립 왕복으로 세지 않으며, 재생 중 매도 수량이 현재 보유 수량을 초과(음수 보유)하면 즉시 무효 처리한다.
+ */
+function replayPromotionEvalLedger(
+  evalTrades: readonly ExecutionTradeRef[] | undefined,
+  initialPositions: Readonly<Record<string, number>> | undefined,
+): PromotionEvalLedgerReplayResult {
+  const invalid: PromotionEvalLedgerReplayResult = {
+    valid: false,
+    totalTradeCount: 0,
+    distinctTradeDays: 0,
+    recomputedRoundTrips: 0,
+  };
+
+  const positions = new Map<string, { holdingQty: number; openedInEval: boolean }>();
+  if (initialPositions !== undefined) {
+    if (
+      initialPositions === null ||
+      typeof initialPositions !== 'object' ||
+      Array.isArray(initialPositions)
+    ) {
+      return invalid;
+    }
+    const proto = Object.getPrototypeOf(initialPositions);
+    if (proto !== Object.prototype && proto !== null) {
+      return invalid;
+    }
+    for (const [code, qty] of Object.entries(initialPositions)) {
+      if (
+        typeof code !== 'string' ||
+        code.length === 0 ||
+        code !== code.trim() ||
+        typeof qty !== 'number' ||
+        !Number.isSafeInteger(qty) ||
+        qty < 0
+      ) {
+        return invalid;
+      }
+      positions.set(code, { holdingQty: qty, openedInEval: false });
+    }
+  }
+
+  if (!Array.isArray(evalTrades) || evalTrades.length === 0) {
+    return invalid;
+  }
+
+  const distinctDates = new Set<string>();
+  let prevDate: string | null = null;
+  let prevBar: number | null = null;
+  let recomputedRoundTrips = 0;
+
+  for (const tr of evalTrades) {
+    if (
+      !tr ||
+      typeof tr !== 'object' ||
+      typeof tr.date !== 'string' ||
+      tr.date.length === 0 ||
+      tr.date !== tr.date.trim() ||
+      typeof tr.code !== 'string' ||
+      tr.code.length === 0 ||
+      tr.code !== tr.code.trim() ||
+      (tr.side !== 'buy' && tr.side !== 'sell') ||
+      typeof tr.qty !== 'number' ||
+      !Number.isSafeInteger(tr.qty) ||
+      tr.qty <= 0
+    ) {
+      return invalid;
+    }
+
+    if (prevDate !== null && tr.date < prevDate) {
+      return invalid;
+    }
+    prevDate = tr.date;
+
+    if (tr.bar !== undefined) {
+      if (typeof tr.bar !== 'number' || !Number.isSafeInteger(tr.bar) || tr.bar < 0) {
+        return invalid;
+      }
+      if (prevBar !== null && tr.bar < prevBar) {
+        return invalid;
+      }
+      prevBar = tr.bar;
+    }
+
+    distinctDates.add(tr.date);
+
+    let state = positions.get(tr.code);
+    if (!state) {
+      state = { holdingQty: 0, openedInEval: false };
+      positions.set(tr.code, state);
+    }
+
+    if (tr.side === 'buy') {
+      const prevQty = state.holdingQty;
+      const nextQty = prevQty + tr.qty;
+      if (!Number.isSafeInteger(nextQty)) {
+        return invalid;
+      }
+      if (prevQty === 0 && nextQty > 0) {
+        state.openedInEval = true;
+      }
+      state.holdingQty = nextQty;
+    } else {
+      // 보유 수량 초과 매도(음수 보유) 원장은 즉시 거부
+      if (tr.qty > state.holdingQty) {
+        return invalid;
+      }
+      const nextQty = state.holdingQty - tr.qty;
+      state.holdingQty = nextQty;
+      if (nextQty === 0) {
+        if (state.openedInEval) {
+          recomputedRoundTrips += 1;
+        }
+        state.openedInEval = false;
+      }
+    }
+  }
+
+  return {
+    valid: true,
+    totalTradeCount: evalTrades.length,
+    distinctTradeDays: distinctDates.size,
+    recomputedRoundTrips,
+  };
+}
+
 /**
  * 단일 승격 가드(PromotionGuard) — 완전 Fail-Closed:
  * - tradingDays < 252 시 INSUFFICIENT_DATA를 최우선 primaryReason으로 배치한다.
@@ -513,8 +655,10 @@ export const DEFAULT_PROMO_MIN_EXPOSURE = 0.05;
  * - 활동 하한(minRoundTrips, minTradeDays, minExposure)은 NaN/비유한/음수 시 INVALID_THRESHOLD 거부,
  *   기본 하한 미만 하향 시도는 Math.max로 차단(상향만 허용)한다.
  * - datasetKind는 정확히 'observed_daily_adjusted'만 허용하며 알 수 없는 문자열 포함 전부 거부한다.
- * - rawExecutionEvidence를 friction.ts(최소 표본·evalTrades 실대조·KRX 호가·±30% 가격제한·매도세·조정계수)로
- *   실제 검증해 단순 boolean 또는 1건 자기신고 위조 우회를 차단한다.
+ * - evalTrades 원장(qty·initialPositions·date/bar 비감소 순서·비음수 보유)을 순서대로 재생하여
+ *   countIndependentRoundTrips와 동일한 0 → >0 → 0 독립 왕복 횟수를 직접 재계산·대조하고,
+ *   rawExecutionEvidence를 friction.ts(최소 표본·evalTrades 실대조·KRX 호가·±30% 가격제한·매도세·조정계수)로
+ *   실제 검증해 분할체결 부풀리기·단순 boolean·1건 자기신고 위조 우회를 모두 차단한다.
  * - riskHalted !== false(true, undefined, null)를 모두 HALTED_BLOCKED로 거부한다.
  */
 export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVerdict {
@@ -620,38 +764,17 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
   const minTradeDays = resolveIntFloor(input.minTradeDays, DEFAULT_PROMO_MIN_TRADE_DAYS);
   const minExposure = resolveRatioFloor(input.minExposure, DEFAULT_PROMO_MIN_EXPOSURE);
 
-  // 7. evalTrades 필수화 + 자기신고(independentRoundTrips/distinctTradeDays/evalTradeCount) 실대조 + 원가격/KRX 물리 검증
+  // 7. evalTrades 원장 순서 재생(qty·initialPositions·독립 왕복 실재계산) + 자기신고 대조 + 원가격/KRX 물리 검증
   const rawExecutionVerification = verifyRawExecutionEvidence(input.rawExecutionEvidence, {
     evalTradeCount: input.evalTradeCount,
     evalTrades: input.evalTrades,
   });
 
-  let evalTradesUsable = Array.isArray(input.evalTrades) && input.evalTrades.length > 0;
-  let evalBuyCount = 0;
-  let evalSellCount = 0;
-  const evalDistinctDateSet = new Set<string>();
-  if (evalTradesUsable) {
-    for (const tr of input.evalTrades!) {
-      if (
-        !tr ||
-        typeof tr !== 'object' ||
-        typeof tr.date !== 'string' ||
-        tr.date.trim().length === 0 ||
-        typeof tr.code !== 'string' ||
-        tr.code.trim().length === 0 ||
-        (tr.side !== 'buy' && tr.side !== 'sell')
-      ) {
-        evalTradesUsable = false;
-        break;
-      }
-      evalDistinctDateSet.add(tr.date);
-      if (tr.side === 'buy') evalBuyCount += 1;
-      else evalSellCount += 1;
-    }
-  }
-
-  const evalTotalTradeCount = evalTradesUsable ? input.evalTrades!.length : 0;
-  const evalDistinctTradeDays = evalTradesUsable ? evalDistinctDateSet.size : 0;
+  const ledgerReplay = replayPromotionEvalLedger(input.evalTrades, input.initialPositions);
+  const evalTradesUsable = ledgerReplay.valid;
+  const evalTotalTradeCount = ledgerReplay.totalTradeCount;
+  const evalDistinctTradeDays = ledgerReplay.distinctTradeDays;
+  const recomputedRoundTrips = ledgerReplay.recomputedRoundTrips;
   const minMatchedSamples = Math.min(MIN_RAW_EXECUTION_SAMPLES, evalTotalTradeCount);
 
   if (
@@ -668,12 +791,7 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
     if (input.evalTradeCount !== undefined && input.evalTradeCount !== evalTotalTradeCount) {
       pushReason('MISSING_RAW_EXECUTION_BASIS');
     }
-    if (
-      roundTripsValid &&
-      (evalTotalTradeCount < input.independentRoundTrips * 2 ||
-        evalBuyCount < input.independentRoundTrips ||
-        evalSellCount < input.independentRoundTrips)
-    ) {
+    if (roundTripsValid && recomputedRoundTrips !== input.independentRoundTrips) {
       pushReason('MISSING_RAW_EXECUTION_BASIS');
     }
     if (tradeDaysValid && evalDistinctTradeDays < input.distinctTradeDays) {
@@ -697,14 +815,11 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
     pushReason('LOW_OOS_POSITIVE_FOLD_RATIO');
   }
 
-  // 10. 최소 활동성(자기신고 및 evalTrades 실측 재검산 동시 충족) 및 비용×2 스트레스 검증
+  // 10. 최소 활동성(자기신고 및 evalTrades 원장 재생 실측치 동시 충족) 및 비용×2 스트레스 검증
   if (
     !roundTripsValid ||
     input.independentRoundTrips < minRoundTrips ||
-    (evalTradesUsable &&
-      (evalTotalTradeCount < minRoundTrips * 2 ||
-        evalBuyCount < minRoundTrips ||
-        evalSellCount < minRoundTrips))
+    (evalTradesUsable && recomputedRoundTrips < minRoundTrips)
   ) {
     pushReason('MIN_ROUND_TRIPS');
   }

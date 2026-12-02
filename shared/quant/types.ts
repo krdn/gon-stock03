@@ -496,11 +496,15 @@ export interface RawExecutionCheckSample {
   reportedSellTax: number;
 }
 
-/** 원가격 검증 대조용 평가 구간 체결 식별 키. */
+/** 원가격 검증 대조 및 독립 왕복 재검산용 평가 구간 체결 원장 항목. */
 export interface ExecutionTradeRef {
   date: string;
   code: string;
   side: OrderSide;
+  /** 체결 수량(양의 유한 정수 필수). */
+  qty: number;
+  /** 선택적 바 인덱스(지정 시 유한 비음수 정수이며 원장 전체 비감소 순서 필수). */
+  bar?: number;
 }
 
 /** 실행일 원가격/조정계수 및 KRX 시장 물리 대조 증거 객체. */
@@ -810,8 +814,10 @@ export interface PromotionGuardInput {
   rawExecutionEvidence?: RawExecutionEvidence;
   /** 평가 구간 총 체결 건수(선택: 지정 시 evalTrades.length와 정확히 일치해야 함). */
   evalTradeCount?: number;
-  /** 평가 구간 체결 목록((date, code, side) 실대조 및 자기신고 재검산 필수). */
+  /** 평가 구간 체결 목록((date, code, side, qty) 실대조 및 독립 왕복 실재계산 필수). */
   evalTrades?: readonly ExecutionTradeRef[];
+  /** 평가창 시작 직전 종목별 보유 수량(선택, 기본 0; 지정 시 모든 값은 유한 비음수 정수 필수). */
+  initialPositions?: Readonly<Record<string, number>>;
   /** 레거시 불리언 플래그(단독 true로는 우회 불가하며 rawExecutionEvidence 실검증 통과가 필수). */
   rawExecutionCheckPassed?: boolean;
   riskHalted: boolean;
