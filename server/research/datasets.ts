@@ -4,12 +4,24 @@
  * - 'observed-daily-local'은 운영 workspace.sqlite를 오직 `new DatabaseSync(path, { readOnly: true })`로만 열어
  *   일봉을 조회하며, 파일이나 테이블이 부재할 때 절대 파일을 생성·수정하지 않고 빈 요약을 반환한다.
  */
-import { lstatSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  statSync,
+} from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { createTrainBenchmarkUniverse } from '../../shared/quant/benchmark-data.ts';
 import {
   MIN_RAW_EXECUTION_SAMPLES,
+  isWithinKrxPriceLimitBand,
+  roundToKrxTick,
 } from '../../shared/quant/friction.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
 import type {
@@ -88,13 +100,34 @@ interface RawStoredBarRow {
   adjustmentFactor?: number;
 }
 
-export interface ObservedDbStatSnapshot {
-  mtimeMs: number;
-  size: number;
-  walMtimeMs: number;
-  walSize: number;
+export interface SingleFileStatFingerprint {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+export interface WalContentFingerprint {
+  /** WAL 헤더 32바이트(magic, pageSize, checkpointSeq, salt1, salt2, headerChecksum) hex. */
+  headerHex: string;
+  /** 마지막 유효 프레임 헤더 체크섬·SHM mxFrame 프레임 헤더·물리 파일 말미(tail bytes) 결합 지문. */
+  tailChecksumHex: string;
+}
+
+export interface DbFileFingerprint {
+  absDbPath: string;
+  db: SingleFileStatFingerprint;
+  dbHeaderHex: string;
+  wal: SingleFileStatFingerprint | null;
+  walContent: WalContentFingerprint | null;
+  shm: SingleFileStatFingerprint | null;
+  shmHeaderHex: string | null;
+  journal: SingleFileStatFingerprint | null;
   stateKey: string;
 }
+
+export type ObservedDbStatSnapshot = DbFileFingerprint;
 
 interface RawMasterInstrumentRow {
   code: string;
@@ -106,9 +139,12 @@ interface RawMasterInstrumentRow {
 let cachedSyntheticBenchmark: LoadedResearchDataset | null = null;
 
 const MAX_OBSERVED_CACHE_ENTRIES = 16;
+const MAX_WAL_FULL_DIGEST_BYTES = 2 * 1024 * 1024;
+const MAX_WAL_FRAME_SCAN_STEPS = 4096;
 
 interface CachedObservedDatasetEntry {
   stateKey: string;
+  fingerprint: DbFileFingerprint;
   dataset: LoadedResearchDataset;
 }
 
@@ -148,44 +184,341 @@ export function clearObservedDatasetCache(): void {
   observedCacheRaceSkips = 0;
 }
 
-function captureObservedDbStatSnapshot(absDbPath: string): ObservedDbStatSnapshot | null {
-  const dbStat = lstatSync(absDbPath, { throwIfNoEntry: false });
-  if (!dbStat || dbStat.isSymbolicLink() || !dbStat.isFile()) {
+function captureRegularFileStatNs(filePath: string): {
+  exists: boolean;
+  valid: boolean;
+  stat: SingleFileStatFingerprint | null;
+} {
+  const lst = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  if (!lst) {
+    return { exists: false, valid: true, stat: null };
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    return { exists: true, valid: false, stat: null };
+  }
+  let st;
+  try {
+    st = statSync(filePath, { bigint: true });
+  } catch {
+    return { exists: true, valid: false, stat: null };
+  }
+  if (!st.isFile() || st.size < 0n || st.dev !== lst.dev || st.ino !== lst.ino) {
+    return { exists: true, valid: false, stat: null };
+  }
+  return {
+    exists: true,
+    valid: true,
+    stat: {
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+    },
+  };
+}
+
+function isSameSingleFileStat(
+  a: SingleFileStatFingerprint | null,
+  b: SingleFileStatFingerprint | null,
+): boolean {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+
+function readExactSliceViaFd(
+  fd: number,
+  offset: number,
+  length: number,
+): Buffer {
+  if (length <= 0) {
+    return Buffer.alloc(0);
+  }
+  const buf = Buffer.alloc(length);
+  let total = 0;
+  while (total < length) {
+    const n = readSync(fd, buf, total, length - total, offset + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total === length ? buf : buf.subarray(0, total);
+}
+
+function openVerifiedRegularFd(
+  filePath: string,
+  expectedStat: SingleFileStatFingerprint,
+): number | null {
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch {
     return null;
   }
-  const walStat = lstatSync(`${absDbPath}-wal`, { throwIfNoEntry: false });
-  if (walStat && (walStat.isSymbolicLink() || !walStat.isFile())) {
+  try {
+    const fst = fstatSync(fd, { bigint: true });
+    if (
+      !fst.isFile() ||
+      fst.dev !== expectedStat.dev ||
+      fst.ino !== expectedStat.ino ||
+      fst.size !== expectedStat.size
+    ) {
+      closeSync(fd);
+      return null;
+    }
+    return fd;
+  } catch {
+    try {
+      closeSync(fd);
+    } catch {
+      // 닫기 예외 무시
+    }
     return null;
   }
-  const walMtimeMs = walStat ? walStat.mtimeMs : -1;
-  const walSize = walStat ? walStat.size : -1;
+}
+
+function readPrefixHexForExpectedFile(
+  filePath: string,
+  expectedStat: SingleFileStatFingerprint,
+  maxBytes: number,
+): { ok: boolean; hex: string; raw: Buffer } {
+  if (expectedStat.size === 0n) {
+    return { ok: true, hex: '', raw: Buffer.alloc(0) };
+  }
+  const fd = openVerifiedRegularFd(filePath, expectedStat);
+  if (fd === null) {
+    return { ok: false, hex: '', raw: Buffer.alloc(0) };
+  }
+  try {
+    const toRead = Math.min(maxBytes, Number(expectedStat.size));
+    const buf = readExactSliceViaFd(fd, 0, toRead);
+    return { ok: true, hex: buf.toString('hex'), raw: buf };
+  } catch {
+    return { ok: false, hex: '', raw: Buffer.alloc(0) };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // 닫기 예외 무시
+    }
+  }
+}
+
+function readWalContentFingerprint(
+  walPath: string,
+  walStat: SingleFileStatFingerprint,
+  shmHeaderBuf: Buffer | null,
+): WalContentFingerprint | null {
+  if (walStat.size === 0n) {
+    return { headerHex: '', tailChecksumHex: '' };
+  }
+  const fd = openVerifiedRegularFd(walPath, walStat);
+  if (fd === null) {
+    return null;
+  }
+  try {
+    const fileSize = Number(walStat.size);
+    const headerLen = Math.min(32, fileSize);
+    const headerBuf = readExactSliceViaFd(fd, 0, headerLen);
+    const headerHex = headerBuf.toString('hex');
+
+    const tailHasher = createHash('sha256');
+    tailHasher.update('wal-tail-v1:');
+    tailHasher.update(headerBuf);
+
+    // 1) 물리 WAL 파일 말미(최대 64바이트) 지문
+    const eofTailLen = Math.min(64, fileSize);
+    const eofTailBuf = readExactSliceViaFd(fd, Math.max(0, fileSize - eofTailLen), eofTailLen);
+    tailHasher.update(':eof:');
+    tailHasher.update(eofTailBuf);
+
+    // 2) 소형/중형 WAL(<= 2 MiB)은 전체 바이트 해시까지 포함하여 프레임 재사용 덮어쓰기를 전수 포착
+    if (fileSize <= MAX_WAL_FULL_DIGEST_BYTES) {
+      const fullBuf = readExactSliceViaFd(fd, 0, fileSize);
+      tailHasher.update(':full:');
+      tailHasher.update(fullBuf);
+    }
+
+    // 3) WAL 헤더(32B) 기반 유효 salt 프레임 스캔 및 SHM mxFrame 프레임 헤더 체크섬 추출
+    if (headerBuf.length === 32 && fileSize >= 56) {
+      const rawPageSize = headerBuf.readUInt32BE(8);
+      const pageSize = rawPageSize === 1 ? 65_536 : rawPageSize;
+      const salt1 = headerBuf.readUInt32BE(16);
+      const salt2 = headerBuf.readUInt32BE(20);
+
+      if (pageSize >= 512 && pageSize <= 65_536) {
+        const frameStride = 24 + pageSize;
+        if (shmHeaderBuf && shmHeaderBuf.length >= 48) {
+          const mxFrameLe = shmHeaderBuf.readUInt32LE(16);
+          if (mxFrameLe >= 1 && 32 + mxFrameLe * frameStride <= fileSize) {
+            const mxFrameHdr = readExactSliceViaFd(
+              fd,
+              32 + (mxFrameLe - 1) * frameStride,
+              24,
+            );
+            tailHasher.update(`:shmMx=${mxFrameLe}:`);
+            tailHasher.update(mxFrameHdr);
+          }
+        }
+
+        const totalFrames = Math.floor((fileSize - 32) / frameStride);
+        const scanFrames = Math.min(totalFrames, MAX_WAL_FRAME_SCAN_STEPS);
+        let lastValidFrameIdx = -1;
+        let lastValidFrameHdr: Buffer | null = null;
+        for (let idx = 0; idx < scanFrames; idx++) {
+          const hdr = readExactSliceViaFd(fd, 32 + idx * frameStride, 24);
+          if (hdr.length < 24) break;
+          const fSalt1 = hdr.readUInt32BE(8);
+          const fSalt2 = hdr.readUInt32BE(12);
+          if (fSalt1 !== salt1 || fSalt2 !== salt2) {
+            break;
+          }
+          lastValidFrameIdx = idx;
+          lastValidFrameHdr = hdr;
+        }
+        tailHasher.update(`:lastValidIdx=${lastValidFrameIdx}:`);
+        if (lastValidFrameHdr) {
+          tailHasher.update(lastValidFrameHdr);
+        }
+      }
+    }
+
+    const postReadFst = fstatSync(fd, { bigint: true });
+    if (
+      postReadFst.dev !== walStat.dev ||
+      postReadFst.ino !== walStat.ino ||
+      postReadFst.size !== walStat.size ||
+      postReadFst.mtimeNs !== walStat.mtimeNs ||
+      postReadFst.ctimeNs !== walStat.ctimeNs
+    ) {
+      return null;
+    }
+
+    return {
+      headerHex,
+      tailChecksumHex: tailHasher.digest('hex'),
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // 닫기 예외 무시
+    }
+  }
+}
+
+function serializeStatForKey(st: SingleFileStatFingerprint | null): unknown {
+  if (st === null) return null;
+  return [
+    st.dev.toString(),
+    st.ino.toString(),
+    st.size.toString(),
+    st.mtimeNs.toString(),
+    st.ctimeNs.toString(),
+  ];
+}
+
+/**
+ * DB 본체 파일과 `-wal`, `-shm`, `-journal` 사이드카에 대해 `statSync(p, { bigint: true })` 나노초 단위
+ * `(dev, ino, size, mtimeNs, ctimeNs)` 및 SQLite 헤더(100B)·WAL 헤더(32B)·마지막 프레임 체크섬(tail bytes)·
+ * SHM `WalIndexHdr`(136B)을 수집해 불변 스냅샷 지문(`DbFileFingerprint`)을 구성한다.
+ */
+export function captureDbFileFingerprint(absDbPath: string): DbFileFingerprint | null {
+  const dbRes = captureRegularFileStatNs(absDbPath);
+  if (!dbRes.exists || !dbRes.valid || dbRes.stat === null) {
+    return null;
+  }
+  const walPath = `${absDbPath}-wal`;
+  const shmPath = `${absDbPath}-shm`;
+  const journalPath = `${absDbPath}-journal`;
+
+  const walRes = captureRegularFileStatNs(walPath);
+  if (!walRes.valid) return null;
+
+  const shmRes = captureRegularFileStatNs(shmPath);
+  if (!shmRes.valid) return null;
+
+  const journalRes = captureRegularFileStatNs(journalPath);
+  if (!journalRes.valid) return null;
+
+  const dbPrefix = readPrefixHexForExpectedFile(absDbPath, dbRes.stat, 100);
+  if (!dbPrefix.ok) return null;
+
+  let shmHeaderHex: string | null = null;
+  let shmHeaderBuf: Buffer | null = null;
+  if (shmRes.stat !== null) {
+    const shmPrefix = readPrefixHexForExpectedFile(shmPath, shmRes.stat, 136);
+    if (!shmPrefix.ok) return null;
+    shmHeaderHex = shmPrefix.hex;
+    shmHeaderBuf = shmPrefix.raw;
+  }
+
+  let walContent: WalContentFingerprint | null = null;
+  if (walRes.stat !== null) {
+    walContent = readWalContentFingerprint(walPath, walRes.stat, shmHeaderBuf);
+    if (walContent === null) return null;
+  }
+
   const stateKey = JSON.stringify([
     absDbPath,
-    dbStat.mtimeMs,
-    dbStat.size,
-    walMtimeMs,
-    walSize,
+    serializeStatForKey(dbRes.stat),
+    dbPrefix.hex,
+    serializeStatForKey(walRes.stat),
+    walContent ? [walContent.headerHex, walContent.tailChecksumHex] : null,
+    serializeStatForKey(shmRes.stat),
+    shmHeaderHex,
+    serializeStatForKey(journalRes.stat),
   ]);
+
   return {
-    mtimeMs: dbStat.mtimeMs,
-    size: dbStat.size,
-    walMtimeMs,
-    walSize,
+    absDbPath,
+    db: dbRes.stat,
+    dbHeaderHex: dbPrefix.hex,
+    wal: walRes.stat,
+    walContent,
+    shm: shmRes.stat,
+    shmHeaderHex,
+    journal: journalRes.stat,
     stateKey,
   };
 }
 
-function isSameObservedStatSnapshot(
-  beforeStat: ObservedDbStatSnapshot,
-  afterStat: ObservedDbStatSnapshot | null,
+export function isSameDbFileFingerprint(
+  beforeFp: DbFileFingerprint,
+  afterFp: DbFileFingerprint | null,
 ): boolean {
-  return (
-    afterStat !== null &&
-    beforeStat.mtimeMs === afterStat.mtimeMs &&
-    beforeStat.size === afterStat.size &&
-    beforeStat.walMtimeMs === afterStat.walMtimeMs &&
-    beforeStat.walSize === afterStat.walSize
-  );
+  if (afterFp === null) return false;
+  if (beforeFp.stateKey !== afterFp.stateKey) return false;
+  if (beforeFp.absDbPath !== afterFp.absDbPath) return false;
+  if (!isSameSingleFileStat(beforeFp.db, afterFp.db)) return false;
+  if (beforeFp.dbHeaderHex !== afterFp.dbHeaderHex) return false;
+  if (!isSameSingleFileStat(beforeFp.wal, afterFp.wal)) return false;
+  if ((beforeFp.walContent === null) !== (afterFp.walContent === null)) return false;
+  if (
+    beforeFp.walContent !== null &&
+    afterFp.walContent !== null &&
+    (beforeFp.walContent.headerHex !== afterFp.walContent.headerHex ||
+      beforeFp.walContent.tailChecksumHex !== afterFp.walContent.tailChecksumHex)
+  ) {
+    return false;
+  }
+  if (!isSameSingleFileStat(beforeFp.shm, afterFp.shm)) return false;
+  if (beforeFp.shmHeaderHex !== afterFp.shmHeaderHex) return false;
+  if (!isSameSingleFileStat(beforeFp.journal, afterFp.journal)) return false;
+  return true;
 }
 
 /**
@@ -299,13 +632,18 @@ function parseValidBar(rawBody: string, seenDates: Set<string>): Bar | null {
 
 /**
  * 운영 `workspace.sqlite`를 오직 `readOnly: true` 모드로 열어 관측 일봉 시리즈를 구성한다.
- * - 읽기 직전 `beforeStat(mtimeMs, size, walMtimeMs, walSize)`과 읽기 직후 `afterStat`을 대조하여
- *   읽기 도중 외부 커밋이 발생한 경우 stale 데이터를 새 WAL 키로 캐싱하지 않고 캐시 저장을 생략한다.
+ * - SQLite 읽기 직전 `beforeFp(DbFileFingerprint)`를 측정해 캐시를 조회하고,
+ *   SQLite 읽기 종료 직후 `afterFp`를 재측정하여 단 하나라도 다르면(외부 커밋·WAL 프레임 덮어쓰기 등)
+ *   절대 캐시에 저장하지 않는다.
  * - 파일이 없거나 `:memory:`이거나 테이블/데이터가 없으면 파일을 일절 생성하지 않고 정상 빈 요약을 반환한다.
  */
 export function loadObservedDailyDataset(
   workspaceDbPath: string,
-  options: { bypassCache?: boolean; onBeforeAfterStatForTest?: () => void } = {},
+  options: {
+    bypassCache?: boolean;
+    onBeforeAfterStatForTest?: () => void;
+    onDuringReadForTest?: () => void;
+  } = {},
 ): LoadedResearchDataset {
   if (
     typeof workspaceDbPath !== 'string' ||
@@ -316,15 +654,15 @@ export function loadObservedDailyDataset(
   }
 
   const absDbPath = path.resolve(workspaceDbPath.trim());
-  const lookupStat = captureObservedDbStatSnapshot(absDbPath);
-  if (lookupStat === null) {
+  const beforeFp = captureDbFileFingerprint(absDbPath);
+  if (beforeFp === null) {
     observedDatasetCache.delete(absDbPath);
     return buildEmptyObservedDataset();
   }
 
   if (!options.bypassCache) {
     const cached = observedDatasetCache.get(absDbPath);
-    if (cached && cached.stateKey === lookupStat.stateKey) {
+    if (cached && isSameDbFileFingerprint(cached.fingerprint, beforeFp)) {
       observedCacheHits += 1;
       observedDatasetCache.delete(absDbPath);
       observedDatasetCache.set(absDbPath, cached);
@@ -337,25 +675,253 @@ export function loadObservedDailyDataset(
   }
 
   observedCacheParses += 1;
-  let db: DatabaseSync;
+
+  const readObservedFromHandle = (db: DatabaseSync): LoadedResearchDataset => {
+    let inReadTx = false;
+    try {
+      db.exec('BEGIN DEFERRED');
+      inReadTx = true;
+      db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+      options.onDuringReadForTest?.();
+
+      const tableRows = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{ name: unknown }>;
+      const tableNames = new Set(tableRows.map((r) => String(r.name)));
+
+      const masterMap = new Map<string, RawMasterInstrumentRow>();
+      if (tableNames.has('market_instruments')) {
+        const mRows = db.prepare('SELECT code, body FROM market_instruments').all() as Array<{
+          code: unknown;
+          body: unknown;
+        }>;
+        for (const row of mRows) {
+          try {
+            const parsed = JSON.parse(String(row.body)) as RawMasterInstrumentRow;
+            if (parsed && typeof parsed.code === 'string') {
+              masterMap.set(parsed.code.toUpperCase(), parsed);
+            }
+          } catch {
+            // 손상 행 무시
+          }
+        }
+      }
+
+      const bestBarsByCode = new Map<string, { bars: Bar[]; qualityRank: number; to: string }>();
+      let datasetKind: 'observed_daily_adjusted' | 'observed_daily_raw' = 'observed_daily_raw';
+
+      if (tableNames.has('daily_runs') && tableNames.has('daily_bars')) {
+        const runRows = db
+          .prepare('SELECT id, body FROM daily_runs ORDER BY rowid DESC')
+          .all() as Array<{ id: unknown; body: unknown }>;
+        const runs: RawDailyRunRow[] = [];
+        for (const row of runRows) {
+          try {
+            const parsed = JSON.parse(String(row.body)) as RawDailyRunRow;
+            if (parsed && typeof parsed.id === 'string' && typeof parsed.code === 'string') {
+              runs.push({ ...parsed, code: parsed.code.toUpperCase() });
+            }
+          } catch {
+            // 손상 행 무시
+          }
+        }
+
+        const eligibleRuns = runs.filter(isEligibleDailyRun);
+        const hasAdjusted = eligibleRuns.some((r) => r.adjustment === 'adjusted');
+        const targetAdjustment: 'adjusted' | 'raw' = hasAdjusted ? 'adjusted' : 'raw';
+        datasetKind =
+          targetAdjustment === 'adjusted' ? 'observed_daily_adjusted' : 'observed_daily_raw';
+
+        const barStmt = db.prepare(
+          'SELECT date, body FROM daily_bars WHERE run_id = ? ORDER BY date ASC',
+        );
+        for (const run of eligibleRuns.filter((r) => r.adjustment === targetAdjustment)) {
+          const rawBars = barStmt.all(run.id) as Array<{ date: unknown; body: unknown }>;
+          const seenDates = new Set<string>();
+          const parsedBars: Bar[] = [];
+          for (const br of rawBars) {
+            const valid = parseValidBar(String(br.body), seenDates);
+            if (valid) parsedBars.push(valid);
+          }
+          if (parsedBars.length === 0) continue;
+          parsedBars.sort((a, b) => a.date.localeCompare(b.date));
+
+          const qualityRank = run.quality?.state === 'passed' ? 2 : 1;
+          const toStr = String(run.to ?? parsedBars[parsedBars.length - 1]?.date ?? '');
+          const prev = bestBarsByCode.get(run.code);
+          if (
+            !prev ||
+            qualityRank > prev.qualityRank ||
+            (qualityRank === prev.qualityRank && parsedBars.length > prev.bars.length) ||
+            (qualityRank === prev.qualityRank &&
+              parsedBars.length === prev.bars.length &&
+              toStr > prev.to)
+          ) {
+            bestBarsByCode.set(run.code, { bars: parsedBars, qualityRank, to: toStr });
+          }
+        }
+      }
+
+      // daily_runs에 적격 수집본이 없고 morning_daily_bars가 존재하는 경우 원주가 일봉 보조 조회
+      if (bestBarsByCode.size === 0 && tableNames.has('morning_daily_bars')) {
+        datasetKind = 'observed_daily_raw';
+        const rows = db
+          .prepare('SELECT code, date, body FROM morning_daily_bars ORDER BY code ASC, date ASC')
+          .all() as Array<{ code: unknown; date: unknown; body: unknown }>;
+        const grouped = new Map<string, { seen: Set<string>; bars: Bar[] }>();
+        for (const row of rows) {
+          const code = String(row.code ?? '').toUpperCase();
+          if (!/^[0-9A-Z]{6}$/.test(code)) continue;
+          let bucket = grouped.get(code);
+          if (!bucket) {
+            bucket = { seen: new Set<string>(), bars: [] };
+            grouped.set(code, bucket);
+          }
+          const valid = parseValidBar(String(row.body), bucket.seen);
+          if (valid) bucket.bars.push(valid);
+        }
+        for (const [code, bucket] of grouped.entries()) {
+          if (bucket.bars.length > 0) {
+            bucket.bars.sort((a, b) => a.date.localeCompare(b.date));
+            bestBarsByCode.set(code, {
+              bars: bucket.bars,
+              qualityRank: 1,
+              to: bucket.bars[bucket.bars.length - 1]!.date,
+            });
+          }
+        }
+      }
+
+      if (bestBarsByCode.size === 0) {
+        return buildEmptyObservedDataset();
+      }
+
+      const sortedCodes = [...bestBarsByCode.keys()].sort((a, b) => {
+        const diff = bestBarsByCode.get(b)!.bars.length - bestBarsByCode.get(a)!.bars.length;
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
+
+      const quorumIdx = Math.floor((sortedCodes.length - 1) / 2);
+      const quorumLen = bestBarsByCode.get(sortedCodes[quorumIdx]!)!.bars.length;
+      const minOverlap = Math.max(1, Math.ceil(quorumLen * DEFAULT_MIN_OVERLAP_RATIO));
+
+      const anchorCode = sortedCodes[0]!;
+      let commonDatesSet = new Set<string>(bestBarsByCode.get(anchorCode)!.bars.map((b) => b.date));
+      const includedCodes: string[] = [anchorCode];
+
+      for (let i = 1; i < sortedCodes.length; i++) {
+        const code = sortedCodes[i]!;
+        const cDates = new Set<string>(bestBarsByCode.get(code)!.bars.map((b) => b.date));
+        const overlap = [...commonDatesSet].filter((d) => cDates.has(d));
+        if (overlap.length >= minOverlap) {
+          commonDatesSet = new Set(overlap);
+          includedCodes.push(code);
+        }
+      }
+
+      includedCodes.sort();
+      const commonDates = [...commonDatesSet].sort();
+      if (commonDates.length === 0) {
+        return buildEmptyObservedDataset();
+      }
+
+      const commonSet = new Set(commonDates);
+      const assets: AssetSeries[] = includedCodes.map((code) => {
+        const meta = masterMap.get(code);
+        const bars = bestBarsByCode.get(code)!.bars.filter((b) => commonSet.has(b.date));
+        return {
+          code,
+          ...(meta?.name ? { name: meta.name } : {}),
+          isEtf: meta?.kind === 'etf' || code === '069500',
+          ...(meta?.sector ? { sector: meta.sector } : {}),
+          bars,
+        };
+      });
+
+      const benchmarkCode = assets.find((a) => a.isEtf)?.code ?? assets[0]?.code;
+      const draftUniverse: UniverseSeries = {
+        datasetKind,
+        datasetId: 'observed-daily-local',
+        dates: commonDates,
+        assets,
+        ...(benchmarkCode ? { benchmarkCode } : {}),
+      };
+      const datasetSha = computeUniverseDatasetSha(draftUniverse);
+      const universe: UniverseSeries = { ...draftUniverse, datasetSha };
+
+      const tradingDays = commonDates.length;
+      const sufficiencyStatus: ResearchDatasetSummary['sufficiencyStatus'] =
+        tradingDays >= MIN_PROMOTION_TRADING_DAYS
+          ? 'SUFFICIENT_FOR_PROMOTION'
+          : tradingDays >= MIN_RESEARCH_TRADING_DAYS
+            ? 'INSUFFICIENT_FOR_PROMOTION'
+            : 'INSUFFICIENT_DATA';
+
+      return {
+        summary: {
+          id: 'observed-daily-local',
+          label: '로컬 관측 일봉 데이터셋 (읽기 전용)',
+          datasetKind,
+          available: true,
+          promotable:
+            datasetKind === 'observed_daily_adjusted' && tradingDays >= MIN_PROMOTION_TRADING_DAYS,
+          tradingDays,
+          assetCount: assets.length,
+          codes: includedCodes,
+          firstDate: commonDates[0] ?? null,
+          lastDate: commonDates[commonDates.length - 1] ?? null,
+          datasetSha,
+          sufficiencyStatus,
+        },
+        universe,
+      };
+    } finally {
+      if (inReadTx) {
+        try {
+          db.exec('COMMIT');
+        } catch {
+          // 읽기 전용 트랜잭션 종료 예외 무시
+        }
+      }
+      db.close();
+    }
+  };
+
+  // 사이드카(-wal/-shm/-journal)가 전혀 없는 정상 종료 DB는 immutable URI로 읽어 0바이트 사이드카 생성을 원천 방지하고,
+  // 활성 사이드카가 존재하면 표준 readOnly WAL 모드로 읽는다.
+  const canOpenSidecarFreeImmutable =
+    beforeFp.wal === null && beforeFp.shm === null && beforeFp.journal === null;
+  let taintedByRetry = false;
+  let parsedDataset: LoadedResearchDataset;
+
   try {
-    db = new DatabaseSync(absDbPath, { readOnly: true });
+    const openTarget = canOpenSidecarFreeImmutable
+      ? `${pathToFileURL(absDbPath).href}?immutable=1`
+      : absDbPath;
+    const db = new DatabaseSync(openTarget, { readOnly: true });
+    parsedDataset = readObservedFromHandle(db);
   } catch {
-    observedDatasetCache.delete(absDbPath);
-    return buildEmptyObservedDataset();
+    if (!canOpenSidecarFreeImmutable) {
+      observedDatasetCache.delete(absDbPath);
+      return buildEmptyObservedDataset();
+    }
+    // 읽기 도중 외부 프로세스가 DB를 열거나 변경해 immutable 읽기가 실패한 경우 표준 readOnly로 1회 폴백(캐시 저장은 절대 금지)
+    taintedByRetry = true;
+    try {
+      const retryDb = new DatabaseSync(absDbPath, { readOnly: true });
+      parsedDataset = readObservedFromHandle(retryDb);
+    } catch {
+      observedDatasetCache.delete(absDbPath);
+      return buildEmptyObservedDataset();
+    }
   }
 
-  let beforeStat: ObservedDbStatSnapshot | null = null;
-
-  const maybeCacheAfterRead = (loaded: LoadedResearchDataset): void => {
-    options.onBeforeAfterStatForTest?.();
-    const afterStat = captureObservedDbStatSnapshot(absDbPath);
-    if (beforeStat === null || !isSameObservedStatSnapshot(beforeStat, afterStat)) {
-      observedCacheRaceSkips += 1;
-      observedDatasetCache.delete(absDbPath);
-      return;
-    }
-
+  options.onBeforeAfterStatForTest?.();
+  const afterFp = captureDbFileFingerprint(absDbPath);
+  if (taintedByRetry || !isSameDbFileFingerprint(beforeFp, afterFp)) {
+    observedCacheRaceSkips += 1;
+    observedDatasetCache.delete(absDbPath);
+  } else {
     if (
       observedDatasetCache.size >= MAX_OBSERVED_CACHE_ENTRIES &&
       !observedDatasetCache.has(absDbPath)
@@ -366,228 +932,17 @@ export function loadObservedDailyDataset(
       }
     }
     observedDatasetCache.delete(absDbPath);
-    observedDatasetCache.set(absDbPath, { stateKey: beforeStat.stateKey, dataset: loaded });
-  };
-
-  let parsedDataset: LoadedResearchDataset | null = null;
-  let inReadTx = false;
-  try {
-    db.exec('BEGIN DEFERRED');
-    inReadTx = true;
-    // 읽기 트랜잭션 스냅샷(WAL read-mark) 획득 직후 · 실제 테이블 조회 직전 스냅샷 측정
-    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
-    beforeStat = captureObservedDbStatSnapshot(absDbPath);
-
-    const tableRows = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name: unknown }>;
-    const tableNames = new Set(tableRows.map((r) => String(r.name)));
-
-    const masterMap = new Map<string, RawMasterInstrumentRow>();
-    if (tableNames.has('market_instruments')) {
-      const mRows = db.prepare('SELECT code, body FROM market_instruments').all() as Array<{
-        code: unknown;
-        body: unknown;
-      }>;
-      for (const row of mRows) {
-        try {
-          const parsed = JSON.parse(String(row.body)) as RawMasterInstrumentRow;
-          if (parsed && typeof parsed.code === 'string') {
-            masterMap.set(parsed.code.toUpperCase(), parsed);
-          }
-        } catch {
-          // 손상 행 무시
-        }
-      }
-    }
-
-    const bestBarsByCode = new Map<string, { bars: Bar[]; qualityRank: number; to: string }>();
-    let datasetKind: 'observed_daily_adjusted' | 'observed_daily_raw' = 'observed_daily_raw';
-
-    if (tableNames.has('daily_runs') && tableNames.has('daily_bars')) {
-      const runRows = db
-        .prepare('SELECT id, body FROM daily_runs ORDER BY rowid DESC')
-        .all() as Array<{ id: unknown; body: unknown }>;
-      const runs: RawDailyRunRow[] = [];
-      for (const row of runRows) {
-        try {
-          const parsed = JSON.parse(String(row.body)) as RawDailyRunRow;
-          if (parsed && typeof parsed.id === 'string' && typeof parsed.code === 'string') {
-            runs.push({ ...parsed, code: parsed.code.toUpperCase() });
-          }
-        } catch {
-          // 손상 행 무시
-        }
-      }
-
-      const eligibleRuns = runs.filter(isEligibleDailyRun);
-      const hasAdjusted = eligibleRuns.some((r) => r.adjustment === 'adjusted');
-      const targetAdjustment: 'adjusted' | 'raw' = hasAdjusted ? 'adjusted' : 'raw';
-      datasetKind =
-        targetAdjustment === 'adjusted' ? 'observed_daily_adjusted' : 'observed_daily_raw';
-
-      const barStmt = db.prepare(
-        'SELECT date, body FROM daily_bars WHERE run_id = ? ORDER BY date ASC',
-      );
-      for (const run of eligibleRuns.filter((r) => r.adjustment === targetAdjustment)) {
-        const rawBars = barStmt.all(run.id) as Array<{ date: unknown; body: unknown }>;
-        const seenDates = new Set<string>();
-        const parsedBars: Bar[] = [];
-        for (const br of rawBars) {
-          const valid = parseValidBar(String(br.body), seenDates);
-          if (valid) parsedBars.push(valid);
-        }
-        if (parsedBars.length === 0) continue;
-        parsedBars.sort((a, b) => a.date.localeCompare(b.date));
-
-        const qualityRank = run.quality?.state === 'passed' ? 2 : 1;
-        const toStr = String(run.to ?? parsedBars[parsedBars.length - 1]?.date ?? '');
-        const prev = bestBarsByCode.get(run.code);
-        if (
-          !prev ||
-          qualityRank > prev.qualityRank ||
-          (qualityRank === prev.qualityRank && parsedBars.length > prev.bars.length) ||
-          (qualityRank === prev.qualityRank &&
-            parsedBars.length === prev.bars.length &&
-            toStr > prev.to)
-        ) {
-          bestBarsByCode.set(run.code, { bars: parsedBars, qualityRank, to: toStr });
-        }
-      }
-    }
-
-    // daily_runs에 적격 수집본이 없고 morning_daily_bars가 존재하는 경우 원주가 일봉 보조 조회
-    if (bestBarsByCode.size === 0 && tableNames.has('morning_daily_bars')) {
-      datasetKind = 'observed_daily_raw';
-      const rows = db
-        .prepare('SELECT code, date, body FROM morning_daily_bars ORDER BY code ASC, date ASC')
-        .all() as Array<{ code: unknown; date: unknown; body: unknown }>;
-      const grouped = new Map<string, { seen: Set<string>; bars: Bar[] }>();
-      for (const row of rows) {
-        const code = String(row.code ?? '').toUpperCase();
-        if (!/^[0-9A-Z]{6}$/.test(code)) continue;
-        let bucket = grouped.get(code);
-        if (!bucket) {
-          bucket = { seen: new Set<string>(), bars: [] };
-          grouped.set(code, bucket);
-        }
-        const valid = parseValidBar(String(row.body), bucket.seen);
-        if (valid) bucket.bars.push(valid);
-      }
-      for (const [code, bucket] of grouped.entries()) {
-        if (bucket.bars.length > 0) {
-          bucket.bars.sort((a, b) => a.date.localeCompare(b.date));
-          bestBarsByCode.set(code, {
-            bars: bucket.bars,
-            qualityRank: 1,
-            to: bucket.bars[bucket.bars.length - 1]!.date,
-          });
-        }
-      }
-    }
-
-    if (bestBarsByCode.size === 0) {
-      parsedDataset = buildEmptyObservedDataset();
-      return parsedDataset;
-    }
-
-    const sortedCodes = [...bestBarsByCode.keys()].sort((a, b) => {
-      const diff = bestBarsByCode.get(b)!.bars.length - bestBarsByCode.get(a)!.bars.length;
-      return diff !== 0 ? diff : a.localeCompare(b);
+    observedDatasetCache.set(absDbPath, {
+      stateKey: beforeFp.stateKey,
+      fingerprint: beforeFp,
+      dataset: parsedDataset,
     });
-
-    const quorumIdx = Math.floor((sortedCodes.length - 1) / 2);
-    const quorumLen = bestBarsByCode.get(sortedCodes[quorumIdx]!)!.bars.length;
-    const minOverlap = Math.max(1, Math.ceil(quorumLen * DEFAULT_MIN_OVERLAP_RATIO));
-
-    const anchorCode = sortedCodes[0]!;
-    let commonDatesSet = new Set<string>(bestBarsByCode.get(anchorCode)!.bars.map((b) => b.date));
-    const includedCodes: string[] = [anchorCode];
-
-    for (let i = 1; i < sortedCodes.length; i++) {
-      const code = sortedCodes[i]!;
-      const cDates = new Set<string>(bestBarsByCode.get(code)!.bars.map((b) => b.date));
-      const overlap = [...commonDatesSet].filter((d) => cDates.has(d));
-      if (overlap.length >= minOverlap) {
-        commonDatesSet = new Set(overlap);
-        includedCodes.push(code);
-      }
-    }
-
-    includedCodes.sort();
-    const commonDates = [...commonDatesSet].sort();
-    if (commonDates.length === 0) {
-      parsedDataset = buildEmptyObservedDataset();
-      return parsedDataset;
-    }
-
-    const commonSet = new Set(commonDates);
-    const assets: AssetSeries[] = includedCodes.map((code) => {
-      const meta = masterMap.get(code);
-      const bars = bestBarsByCode.get(code)!.bars.filter((b) => commonSet.has(b.date));
-      return {
-        code,
-        ...(meta?.name ? { name: meta.name } : {}),
-        isEtf: meta?.kind === 'etf' || code === '069500',
-        ...(meta?.sector ? { sector: meta.sector } : {}),
-        bars,
-      };
-    });
-
-    const benchmarkCode = assets.find((a) => a.isEtf)?.code ?? assets[0]?.code;
-    const draftUniverse: UniverseSeries = {
-      datasetKind,
-      datasetId: 'observed-daily-local',
-      dates: commonDates,
-      assets,
-      ...(benchmarkCode ? { benchmarkCode } : {}),
-    };
-    const datasetSha = computeUniverseDatasetSha(draftUniverse);
-    const universe: UniverseSeries = { ...draftUniverse, datasetSha };
-
-    const tradingDays = commonDates.length;
-    const sufficiencyStatus: ResearchDatasetSummary['sufficiencyStatus'] =
-      tradingDays >= MIN_PROMOTION_TRADING_DAYS
-        ? 'SUFFICIENT_FOR_PROMOTION'
-        : tradingDays >= MIN_RESEARCH_TRADING_DAYS
-          ? 'INSUFFICIENT_FOR_PROMOTION'
-          : 'INSUFFICIENT_DATA';
-
-    parsedDataset = {
-      summary: {
-        id: 'observed-daily-local',
-        label: '로컬 관측 일봉 데이터셋 (읽기 전용)',
-        datasetKind,
-        available: true,
-        promotable:
-          datasetKind === 'observed_daily_adjusted' && tradingDays >= MIN_PROMOTION_TRADING_DAYS,
-        tradingDays,
-        assetCount: assets.length,
-        codes: includedCodes,
-        firstDate: commonDates[0] ?? null,
-        lastDate: commonDates[commonDates.length - 1] ?? null,
-        datasetSha,
-        sufficiencyStatus,
-      },
-      universe,
-    };
-    return {
-      summary: structuredClone(parsedDataset.summary),
-      universe: parsedDataset.universe,
-    };
-  } finally {
-    if (inReadTx) {
-      try {
-        db.exec('COMMIT');
-      } catch {
-        // 읽기 전용 트랜잭션 종료 예외 무시
-      }
-    }
-    db.close();
-    if (parsedDataset !== null) {
-      maybeCacheAfterRead(parsedDataset);
-    }
   }
+
+  return {
+    summary: structuredClone(parsedDataset.summary),
+    universe: parsedDataset.universe,
+  };
 }
 
 interface StoredRawBarWithFactor {
@@ -615,12 +970,221 @@ function parseValidRawBarWithFactor(
   }
 }
 
+interface VerifiedBrokerExecutionRecord {
+  date: string;
+  code: string;
+  side: 'buy' | 'sell';
+  qty: number;
+  filledPrice: number;
+  filledAt: string;
+  brokerOrderId: string;
+  executionId: string;
+  reportedSellTax: number;
+}
+
+const ISO_EXECUTION_TIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function toVerifiedBrokerIdentifier(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 80 ||
+    /[\s\0]/.test(trimmed) ||
+    /^0+$/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function toVerifiedExecutionKstYmd(rawFilledAt: unknown): {
+  filledAt: string;
+  kstYmd: string;
+} | null {
+  if (typeof rawFilledAt !== 'string') return null;
+  const trimmed = rawFilledAt.trim();
+  if (!ISO_EXECUTION_TIME_RE.test(trimmed)) return null;
+  const epochMs = Date.parse(trimmed);
+  if (!Number.isFinite(epochMs)) return null;
+  const kstYmd = new Date(epochMs + 9 * 3_600_000)
+    .toISOString()
+    .slice(0, 10)
+    .replaceAll('-', '');
+  return { filledAt: trimmed, kstYmd };
+}
+
+/**
+ * 실제 브로커 체결 확인 필드가 전수 존재하는 원천 레코드만 검증 추출한다.
+ * - 필수 조건:
+ *   1) 체결 완료 상태(`status === 'filled'`, 미전송·취소·잔량 0 초과 즉시 거부)
+ *   2) 비어있지 않은 브로커 주문번호(`brokerOrderId` / `brokerId`) **및** 브로커 체결번호(`executionId` / `brokerExecutionId`)
+ *   3) 검증된 실제 체결가(`filledPrice` / `fillPrice`, 주문 희망가 `price` 폴백 금지)
+ *   4) 검증된 실제 체결수량(`filledQty` / `filled`, 주문 희망수량 `qty` 폴백 금지 및 주문수량 존재 시 완전 체결 일치 필수)
+ *   5) 검증된 실제 체결일시(`filledAt` / `executedAt`, 주문 생성일시 `createdAt` 폴백 금지 및 KST 거래일 일치 필수)
+ *   6) 기록된 세금 숫자 필드(`reportedSellTax` 등 유한 비음수, 매수 시 0원 필수)
+ */
+function extractVerifiedBrokerExecutionRecord(
+  raw: Record<string, unknown>,
+): VerifiedBrokerExecutionRecord | null {
+  if (raw.status !== 'filled') return null;
+  if (
+    raw.notSent === true ||
+    raw.not_sent === true ||
+    raw.notSent === 1 ||
+    raw.not_sent === 1
+  ) {
+    return null;
+  }
+  if (
+    raw.cancelled === true ||
+    raw.cancelled === 1 ||
+    raw.cancelled === 'true'
+  ) {
+    return null;
+  }
+  if (
+    raw.remaining !== undefined &&
+    raw.remaining !== null &&
+    (typeof raw.remaining !== 'number' || raw.remaining !== 0)
+  ) {
+    return null;
+  }
+  if (
+    raw.remaining_qty !== undefined &&
+    raw.remaining_qty !== null &&
+    (typeof raw.remaining_qty !== 'number' || raw.remaining_qty !== 0)
+  ) {
+    return null;
+  }
+
+  const rawDate = raw.date ?? raw.trade_date ?? raw.tradeDate;
+  if (typeof rawDate !== 'string' || !/^\d{8}$/.test(rawDate)) {
+    return null;
+  }
+
+  const rawCode = raw.code;
+  if (typeof rawCode !== 'string' || rawCode.trim().length === 0) {
+    return null;
+  }
+  const code = rawCode.trim().toUpperCase();
+
+  const side = raw.side;
+  if (side !== 'buy' && side !== 'sell') {
+    return null;
+  }
+
+  const brokerOrderId = toVerifiedBrokerIdentifier(
+    raw.brokerOrderId ?? raw.broker_order_id ?? raw.brokerId ?? raw.broker_id,
+  );
+  const executionId = toVerifiedBrokerIdentifier(
+    raw.executionId ??
+      raw.execution_id ??
+      raw.brokerExecutionId ??
+      raw.broker_execution_id ??
+      raw.execId ??
+      raw.exec_id,
+  );
+  if (brokerOrderId === null || executionId === null) {
+    return null;
+  }
+
+  const rawFilledPrice =
+    raw.filledPrice ??
+    raw.filled_price ??
+    raw.fillPrice ??
+    raw.fill_price ??
+    raw.executedPrice ??
+    raw.executed_price;
+  if (
+    typeof rawFilledPrice !== 'number' ||
+    !Number.isFinite(rawFilledPrice) ||
+    rawFilledPrice <= 0
+  ) {
+    return null;
+  }
+
+  const rawFilledQty =
+    raw.filledQty ??
+    raw.filled_qty ??
+    raw.executedQty ??
+    raw.executed_qty ??
+    raw.filled;
+  if (
+    typeof rawFilledQty !== 'number' ||
+    !Number.isSafeInteger(rawFilledQty) ||
+    rawFilledQty <= 0
+  ) {
+    return null;
+  }
+  if (raw.qty !== undefined && raw.qty !== null) {
+    if (
+      typeof raw.qty !== 'number' ||
+      !Number.isSafeInteger(raw.qty) ||
+      raw.qty !== rawFilledQty
+    ) {
+      return null;
+    }
+  }
+
+  const rawFillAmount =
+    raw.fillAmount ?? raw.fill_amount ?? raw.filledAmount ?? raw.filled_amount;
+  if (rawFillAmount !== undefined && rawFillAmount !== null) {
+    if (
+      typeof rawFillAmount !== 'number' ||
+      !Number.isFinite(rawFillAmount) ||
+      Math.abs(rawFillAmount - rawFilledPrice * rawFilledQty) > 1e-6
+    ) {
+      return null;
+    }
+  }
+
+  const execTime = toVerifiedExecutionKstYmd(
+    raw.filledAt ??
+      raw.filled_at ??
+      raw.executedAt ??
+      raw.executed_at ??
+      raw.executionTime ??
+      raw.execution_time,
+  );
+  if (execTime === null || execTime.kstYmd !== rawDate) {
+    return null;
+  }
+
+  const rawTax =
+    raw.reportedSellTax ??
+    raw.reported_sell_tax ??
+    raw.sellTax ??
+    raw.sell_tax ??
+    raw.tax;
+  if (typeof rawTax !== 'number' || !Number.isFinite(rawTax) || rawTax < 0) {
+    return null;
+  }
+  if (side === 'buy' && rawTax !== 0) {
+    return null;
+  }
+
+  return {
+    date: rawDate,
+    code,
+    side,
+    qty: rawFilledQty,
+    filledPrice: rawFilledPrice,
+    filledAt: execTime.filledAt,
+    brokerOrderId,
+    executionId,
+    reportedSellTax: rawTax,
+  };
+}
 /**
  * 수정주가(`observed_daily_adjusted`) 유니버스와 서버가 시뮬레이션한 `evalTrades`를 기준으로,
  * 운영 `workspace.sqlite`에 실제 독립 원천(`observed_daily_raw` 저장 원가격 + 독립 조정계수 원천 +
- * 별도 브로커 체결 원장의 명시적 세금 기록)이 모두 존재할 때만 원천 대조 증거를 생성한다.
+ * 실제 브로커 체결 증빙 필드가 완비된 원장의 세금 기록)이 모두 존재할 때만 원천 대조 증거를 생성한다.
+ * - 브로커 체결 증빙(체결 완료 상태 + 브로커 주문번호/체결번호 + 실체결가·실체결수량·실체결일시) 없이
+ *   `paper_orders`의 `tax` 값만으로는 절대 증거를 생성하지 않는다.
  * - 가격 비율(`adjustedPrice / rawPrice`)이나 검증기 자체 세금식으로 값을 합성하는 순환 생성을 일절 금지하며,
- *   독립 원가격·조정계수·브로커 세금 원천이 하나라도 없으면 `null`(Fail-Closed `MISSING_RAW_EXECUTION_BASIS`)을 반환한다.
+ *   독립 원가격·조정계수·브로커 실체결 원천이 하나라도 없으면 `null`(Fail-Closed `MISSING_RAW_EXECUTION_BASIS`)을 반환한다.
  */
 export function deriveServerRawExecutionEvidence(
   workspaceDbPath: string,
@@ -643,15 +1207,32 @@ export function deriveServerRawExecutionEvidence(
     return null;
   }
   const walSt = lstatSync(`${absDbPath}-wal`, { throwIfNoEntry: false });
-  if (walSt?.isSymbolicLink()) {
+  const shmSt = lstatSync(`${absDbPath}-shm`, { throwIfNoEntry: false });
+  const journalSt = lstatSync(`${absDbPath}-journal`, { throwIfNoEntry: false });
+  if (
+    (walSt && (walSt.isSymbolicLink() || !walSt.isFile())) ||
+    (shmSt && (shmSt.isSymbolicLink() || !shmSt.isFile())) ||
+    (journalSt && (journalSt.isSymbolicLink() || !journalSt.isFile()))
+  ) {
     return null;
   }
 
+  const sidecarFree = !walSt && !shmSt && !journalSt;
   let db: DatabaseSync;
   try {
-    db = new DatabaseSync(absDbPath, { readOnly: true });
+    const openTarget = sidecarFree
+      ? `${pathToFileURL(absDbPath).href}?immutable=1`
+      : absDbPath;
+    db = new DatabaseSync(openTarget, { readOnly: true });
   } catch {
-    return null;
+    if (!sidecarFree) {
+      return null;
+    }
+    try {
+      db = new DatabaseSync(absDbPath, { readOnly: true });
+    } catch {
+      return null;
+    }
   }
 
   try {
@@ -750,96 +1331,62 @@ export function deriveServerRawExecutionEvidence(
       }
     }
 
-    // 별도 브로커 체결·세금 원장 멀티셋 조회(합성 계산 금지, 기록된 세금 숫자 필드만 인정)
-    const brokerTaxQueueByTradeKey = new Map<string, number[]>();
-    const appendBrokerTaxRecord = (
-      date: unknown,
-      code: unknown,
-      side: unknown,
-      qty: unknown,
-      recordedTax: unknown,
-    ) => {
-      if (
-        typeof date !== 'string' ||
-        !/^\d{8}$/.test(date) ||
-        typeof code !== 'string' ||
-        code.trim().length === 0 ||
-        (side !== 'buy' && side !== 'sell') ||
-        typeof qty !== 'number' ||
-        !Number.isSafeInteger(qty) ||
-        qty <= 0 ||
-        typeof recordedTax !== 'number' ||
-        !Number.isFinite(recordedTax) ||
-        recordedTax < 0
-      ) {
-        return;
-      }
-      const key = JSON.stringify([date, code.trim().toUpperCase(), side, qty]);
-      const bucket = brokerTaxQueueByTradeKey.get(key);
+    // 실제 브로커 체결 확인 필드가 모두 존재하는 독립 체결 레코드 멀티셋 조회(합성 계산 및 tax 단독 수용 금지)
+    const verifiedExecQueueByTradeKey = new Map<string, VerifiedBrokerExecutionRecord[]>();
+    const appendVerifiedExecutionRecord = (candidateObj: Record<string, unknown>) => {
+      const verified = extractVerifiedBrokerExecutionRecord(candidateObj);
+      if (!verified) return;
+      const key = JSON.stringify([
+        verified.date,
+        verified.code,
+        verified.side,
+        verified.qty,
+      ]);
+      const bucket = verifiedExecQueueByTradeKey.get(key);
       if (bucket) {
-        bucket.push(recordedTax);
+        bucket.push(verified);
       } else {
-        brokerTaxQueueByTradeKey.set(key, [recordedTax]);
+        verifiedExecQueueByTradeKey.set(key, [verified]);
       }
     };
 
     if (tableNames.has('broker_executions')) {
-      const bCols = db
-        .prepare('PRAGMA table_info(broker_executions)')
-        .all() as Array<{ name: unknown }>;
-      const bColSet = new Set(bCols.map((c) => String(c.name)));
-      if (
-        bColSet.has('date') &&
-        bColSet.has('code') &&
-        bColSet.has('side') &&
-        bColSet.has('qty') &&
-        bColSet.has('reported_sell_tax')
-      ) {
-        const bRows = db
-          .prepare(
-            'SELECT date, code, side, qty, reported_sell_tax FROM broker_executions ORDER BY rowid ASC',
-          )
-          .all() as Array<{
-          date: unknown;
-          code: unknown;
-          side: unknown;
-          qty: unknown;
-          reported_sell_tax: unknown;
-        }>;
-        for (const r of bRows) {
-          appendBrokerTaxRecord(r.date, r.code, r.side, r.qty, r.reported_sell_tax);
-        }
+      const bRows = db
+        .prepare('SELECT * FROM broker_executions ORDER BY rowid ASC')
+        .all() as Array<Record<string, unknown>>;
+      for (const r of bRows) {
+        appendVerifiedExecutionRecord(r);
       }
     }
 
     if (tableNames.has('paper_orders')) {
       const pRows = db
-        .prepare('SELECT body FROM paper_orders ORDER BY rowid ASC')
-        .all() as Array<{ body: unknown }>;
+        .prepare('SELECT * FROM paper_orders ORDER BY rowid ASC')
+        .all() as Array<Record<string, unknown>>;
       for (const r of pRows) {
-        try {
-          const parsed = JSON.parse(String(r.body)) as Record<string, unknown>;
-          if (!parsed || parsed.status !== 'filled') continue;
-          const recordedTax =
-            parsed.reportedSellTax ?? parsed.sellTax ?? parsed.tax;
-          const filledQty =
-            typeof parsed.filled === 'number' && parsed.filled > 0
-              ? parsed.filled
-              : parsed.qty;
-          appendBrokerTaxRecord(
-            parsed.tradeDate,
-            parsed.code,
-            parsed.side,
-            filledQty,
-            recordedTax,
-          );
-        } catch {
-          // 손상 행 무시
+        if (typeof r.body === 'string' && r.body.trim().length > 0) {
+          try {
+            const parsed = JSON.parse(r.body) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              const merged: Record<string, unknown> = {};
+              for (const [colKey, colVal] of Object.entries(r)) {
+                if (colKey !== 'body' && colVal !== null && colVal !== undefined) {
+                  merged[colKey] = colVal;
+                }
+              }
+              Object.assign(merged, parsed as Record<string, unknown>);
+              appendVerifiedExecutionRecord(merged);
+            }
+          } catch {
+            // 손상 JSON 행 무시
+          }
+        } else {
+          appendVerifiedExecutionRecord(r);
         }
       }
     }
 
-    if (brokerTaxQueueByTradeKey.size === 0) {
+    if (verifiedExecQueueByTradeKey.size === 0) {
       return null;
     }
 
@@ -897,13 +1444,28 @@ export function deriveServerRawExecutionEvidence(
         continue;
       }
 
-      // 별도 브로커 원장에 기록된 독립 세금 값만 소비(calcSellTax 합성 금지)
+      // 검증된 브로커 실체결 레코드 매칭 및 체결가 범위·호가·가격제한 정합성 대조
       const tradeKey = JSON.stringify([tr.date, tr.code, tr.side, tr.qty]);
-      const taxQueue = brokerTaxQueueByTradeKey.get(tradeKey);
-      if (!taxQueue || taxQueue.length === 0) {
+      const execQueue = verifiedExecQueueByTradeKey.get(tradeKey);
+      if (!execQueue || execQueue.length === 0) {
         continue;
       }
-      const reportedSellTax = taxQueue.shift()!;
+      const matchIdx = execQueue.findIndex((exec) => {
+        const tickAligned =
+          Math.abs(
+            exec.filledPrice - roundToKrxTick(exec.filledPrice, assetInfo.isEtf, 'nearest'),
+          ) <= 1e-9;
+        const withinDailyRange =
+          exec.filledPrice >= rawEntry.bar.low - 1e-9 &&
+          exec.filledPrice <= rawEntry.bar.high + 1e-9;
+        const withinPriceLimit = isWithinKrxPriceLimitBand(prevRawClose, exec.filledPrice);
+        return tickAligned && withinDailyRange && withinPriceLimit;
+      });
+      if (matchIdx < 0) {
+        continue;
+      }
+      const [matchedExec] = execQueue.splice(matchIdx, 1);
+      const reportedSellTax = matchedExec!.reportedSellTax;
 
       samples.push({
         date: tr.date,

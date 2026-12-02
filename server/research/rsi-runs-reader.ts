@@ -61,6 +61,32 @@ export interface RsiReadTraversalStats {
   bytesRead: number;
 }
 
+export type RsiReadProbeStage = 'before_open' | 'after_open' | 'after_read';
+
+export interface RsiReadProbeContext {
+  rootDir: string;
+  runDir: string;
+  entryName: string;
+  fileName: string;
+  filePath: string;
+}
+
+interface InodeIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+
+interface RunLineageIdentity {
+  absRootDir: string;
+  realRootDir: string;
+  rootIdentity: InodeIdentity;
+  candidateRunDir: string;
+  realRunDir: string;
+  runIdentity: InodeIdentity;
+  entryName: string;
+  onProbeForTest?: (stage: RsiReadProbeStage, ctx: RsiReadProbeContext) => void;
+}
+
 interface TraversalBudget {
   remainingBytes: number;
   bytesRead: number;
@@ -113,12 +139,87 @@ export function redactSecretsAndHostPaths(
   return out;
 }
 
+function verifyDirectoryInodeIdentity(dirPath: string, expected: InodeIdentity): boolean {
+  try {
+    const st = lstatSync(dirPath, { bigint: true, throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+      return false;
+    }
+    return st.dev === expected.dev && st.ino === expected.ino;
+  } catch {
+    return false;
+  }
+}
+
+function verifyRootDirectoryIdentity(
+  absRootDir: string,
+  realRootDir: string,
+  expectedRoot: InodeIdentity,
+): boolean {
+  if (!verifyDirectoryInodeIdentity(absRootDir, expectedRoot)) {
+    return false;
+  }
+  if (!verifyDirectoryInodeIdentity(realRootDir, expectedRoot)) {
+    return false;
+  }
+  try {
+    return realpathSync(absRootDir) === realRootDir;
+  } catch {
+    return false;
+  }
+}
+
+function verifyRunLineageIdentity(lineage: RunLineageIdentity): boolean {
+  if (
+    !verifyRootDirectoryIdentity(
+      lineage.absRootDir,
+      lineage.realRootDir,
+      lineage.rootIdentity,
+    )
+  ) {
+    return false;
+  }
+  if (!verifyDirectoryInodeIdentity(lineage.candidateRunDir, lineage.runIdentity)) {
+    return false;
+  }
+  if (!verifyDirectoryInodeIdentity(lineage.realRunDir, lineage.runIdentity)) {
+    return false;
+  }
+  try {
+    const currentRealSub = realpathSync(lineage.candidateRunDir);
+    if (
+      currentRealSub !== lineage.realRunDir ||
+      !isStrictlyInsideDir(currentRealSub, lineage.realRootDir)
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function verifyPathMatchesFdIdentity(filePath: string, fdIdentity: InodeIdentity): boolean {
+  try {
+    const pathStat = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (!pathStat || pathStat.isSymbolicLink() || !pathStat.isFile()) {
+      return false;
+    }
+    return pathStat.dev === fdIdentity.dev && pathStat.ino === fdIdentity.ino;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 특수 파일(FIFO·소켓·디바이스·심링크·디렉터리) 블로킹 및 TOCTOU를 원천 차단하며
+ * 특수 파일(FIFO·소켓·디바이스·심링크·디렉터리) 블로킹 및 상위 디렉터리/파일 교체 TOCTOU를 원천 차단하며
  * 단일 파일 디스크립터로 정규 텍스트 파일을 예산 한도 내에서 읽는다.
+ * - `openSync` 직전, `openSync` + `fstatSync(fd)` 직후, `readSync(fd)` 직후 세 시점 모두
+ *   루트 디렉터리·run 하위 디렉터리의 `lstatSync` `(dev, ino)`(`isDirectory()`)와
+ *   대상 파일 `lstatSync(filePath)` `(dev, ino)` ↔ `fstatSync(fd)` `(dev, ino)` 동일성을 대조한다.
  */
 function readSingleFdBoundedText(
-  parentRealDir: string,
+  lineage: RunLineageIdentity,
   fileName: string,
   budget: TraversalBudget,
 ): { exists: boolean; ok: boolean; content: string | null } {
@@ -132,26 +233,43 @@ function readSingleFdBoundedText(
     return { exists: true, ok: false, content: null };
   }
 
-  const filePath = path.join(parentRealDir, fileName);
+  // 1) openSync 직전 상위 루트·run 디렉터리 (dev, ino) 및 isDirectory() 검증
+  if (!verifyRunLineageIdentity(lineage)) {
+    return { exists: true, ok: false, content: null };
+  }
 
-  // 1차 선차단: openSync 전에 lstatSync로 미존재/심링크/비정규 파일(FIFO·소켓·디바이스·디렉터리) 및 예산 초과 즉시 거부
+  const filePath = path.join(lineage.realRunDir, fileName);
+  const probeCtx: RsiReadProbeContext = {
+    rootDir: lineage.realRootDir,
+    runDir: lineage.candidateRunDir,
+    entryName: lineage.entryName,
+    fileName,
+    filePath,
+  };
+
+  // 2) openSync 직전 대상 파일 lstatSync 선차단(미존재/심링크/비정규 파일/예산 초과 즉시 거부)
   let preStat;
   try {
-    preStat = lstatSync(filePath, { throwIfNoEntry: false });
+    preStat = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
   } catch {
     return { exists: true, ok: false, content: null };
   }
   if (!preStat) {
+    if (!verifyRunLineageIdentity(lineage)) {
+      return { exists: true, ok: false, content: null };
+    }
     return { exists: false, ok: true, content: null };
   }
   if (
     preStat.isSymbolicLink() ||
     !preStat.isFile() ||
-    preStat.size < 0 ||
-    preStat.size > budget.remainingBytes
+    preStat.size < 0n ||
+    preStat.size > BigInt(budget.remainingBytes)
   ) {
     return { exists: true, ok: false, content: null };
   }
+
+  lineage.onProbeForTest?.('before_open', probeCtx);
 
   const openFlags =
     fsConstants.O_RDONLY |
@@ -166,47 +284,90 @@ function readSingleFdBoundedText(
       err && typeof err === 'object' && 'code' in err
         ? String((err as { code?: unknown }).code)
         : '';
-    if (code === 'ENOENT') {
+    if (code === 'ENOENT' && verifyRunLineageIdentity(lineage)) {
       return { exists: false, ok: true, content: null };
     }
     return { exists: true, ok: false, content: null };
   }
 
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size < 0 || st.size > budget.remainingBytes) {
-      return { exists: true, ok: false, content: null };
-    }
-    if (st.size === 0) {
-      return { exists: true, ok: true, content: '' };
-    }
-
-    const buf = Buffer.allocUnsafe(st.size);
-    let offset = 0;
-    while (offset < st.size) {
-      const bytesRead = readSync(fd, buf, offset, st.size - offset, offset);
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-      budget.remainingBytes -= bytesRead;
-      budget.bytesRead += bytesRead;
-      if (budget.remainingBytes < 0) {
-        return { exists: true, ok: false, content: null };
-      }
-    }
-
-    return {
-      exists: true,
-      ok: true,
-      content: buf.subarray(0, offset).toString('utf8'),
-    };
-  } catch {
-    return { exists: true, ok: false, content: null };
-  } finally {
+  let closed = false;
+  const closeFdOnce = (): void => {
+    if (closed) return;
+    closed = true;
     try {
       closeSync(fd);
     } catch {
       // 닫기 예외 무시
     }
+  };
+
+  try {
+    // 3) openSync 직후 fstatSync(fd) + 상위 디렉터리 및 lstatSync(filePath) <-> fstatSync(fd) (dev, ino) 재대조
+    const st = fstatSync(fd, { bigint: true });
+    if (
+      !st.isFile() ||
+      st.size < 0n ||
+      st.size > BigInt(budget.remainingBytes) ||
+      st.dev !== preStat.dev ||
+      st.ino !== preStat.ino
+    ) {
+      closeFdOnce();
+      return { exists: true, ok: false, content: null };
+    }
+
+    const expectedFdIdentity: InodeIdentity = { dev: st.dev, ino: st.ino };
+    lineage.onProbeForTest?.('after_open', probeCtx);
+
+    if (
+      !verifyRunLineageIdentity(lineage) ||
+      !verifyPathMatchesFdIdentity(filePath, expectedFdIdentity)
+    ) {
+      closeFdOnce();
+      return { exists: true, ok: false, content: null };
+    }
+
+    const targetSize = Number(st.size);
+    const buf = targetSize > 0 ? Buffer.allocUnsafe(targetSize) : Buffer.alloc(0);
+    let offset = 0;
+    while (offset < targetSize) {
+      const bytesRead = readSync(fd, buf, offset, targetSize - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      budget.remainingBytes -= bytesRead;
+      budget.bytesRead += bytesRead;
+      if (budget.remainingBytes < 0) {
+        buf.fill(0);
+        closeFdOnce();
+        return { exists: true, ok: false, content: null };
+      }
+    }
+
+    // 4) 읽기 직후 상위 디렉터리 및 lstatSync(filePath) <-> fstatSync(fd) (dev, ino) 최종 재대조
+    lineage.onProbeForTest?.('after_read', probeCtx);
+
+    const postReadFdStat = fstatSync(fd, { bigint: true });
+    if (
+      !postReadFdStat.isFile() ||
+      postReadFdStat.dev !== expectedFdIdentity.dev ||
+      postReadFdStat.ino !== expectedFdIdentity.ino ||
+      !verifyRunLineageIdentity(lineage) ||
+      !verifyPathMatchesFdIdentity(filePath, expectedFdIdentity)
+    ) {
+      buf.fill(0);
+      closeFdOnce();
+      return { exists: true, ok: false, content: null };
+    }
+
+    return {
+      exists: true,
+      ok: true,
+      content: targetSize === 0 ? '' : buf.subarray(0, offset).toString('utf8'),
+    };
+  } catch {
+    closeFdOnce();
+    return { exists: true, ok: false, content: null };
+  } finally {
+    closeFdOnce();
   }
 }
 
@@ -270,21 +431,25 @@ function extractLockProject(lockObj: Record<string, unknown>): {
 }
 
 function parseSingleRunDirectory(
-  runRealDir: string,
+  lineage: RunLineageIdentity,
   fallbackName: string,
   budget: TraversalBudget,
 ): ExternalRsiRunEntry | null {
-  const summaryRes = readSingleFdBoundedText(runRealDir, 'summary.json', budget);
+  if (!verifyRunLineageIdentity(lineage)) return null;
+
+  const summaryRes = readSingleFdBoundedText(lineage, 'summary.json', budget);
   if (!summaryRes.ok) return null;
 
-  const lockRes = readSingleFdBoundedText(runRealDir, 'lock.json', budget);
+  const lockRes = readSingleFdBoundedText(lineage, 'lock.json', budget);
   if (!lockRes.ok) return null;
 
-  const progLockRes = readSingleFdBoundedText(runRealDir, 'program.lock.json', budget);
+  const progLockRes = readSingleFdBoundedText(lineage, 'program.lock.json', budget);
   if (!progLockRes.ok) return null;
 
-  const ledgerRes = readSingleFdBoundedText(runRealDir, 'ledger.jsonl', budget);
+  const ledgerRes = readSingleFdBoundedText(lineage, 'ledger.jsonl', budget);
   if (!ledgerRes.ok) return null;
+
+  if (!verifyRunLineageIdentity(lineage)) return null;
 
   if (!summaryRes.exists && !ledgerRes.exists) {
     return null;
@@ -532,7 +697,11 @@ function parseSingleRunDirectory(
  * 로컬 `bwrap` RSI 등반 기록 디렉터리에서 `krdn/gon-stock03` 항목만 안전 파싱해 반환한다.
  */
 export function readLocalRsiRuns(
-  options: { rsiDir?: string; onStats?: (stats: RsiReadTraversalStats) => void } = {},
+  options: {
+    rsiDir?: string;
+    onStats?: (stats: RsiReadTraversalStats) => void;
+    onProbeForTest?: (stage: RsiReadProbeStage, ctx: RsiReadProbeContext) => void;
+  } = {},
 ): ExternalRsiRunEntry[] {
   const configuredDir =
     options.rsiDir && options.rsiDir.trim().length > 0
@@ -540,16 +709,21 @@ export function readLocalRsiRuns(
       : path.join(os.homedir(), '.local', 'state', 'gon-orca-bots', 'rsi');
 
   const absBase = path.resolve(configuredDir);
-  const baseStat = lstatSync(absBase, { throwIfNoEntry: false });
+  const baseStat = lstatSync(absBase, { bigint: true, throwIfNoEntry: false });
   if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
     options.onStats?.({ enumeratedEntries: 0, scannedDirs: 0, bytesRead: 0 });
     return [];
   }
+  const rootIdentity: InodeIdentity = { dev: baseStat.dev, ino: baseStat.ino };
 
   let realBase: string;
   try {
     realBase = realpathSync(absBase);
   } catch {
+    options.onStats?.({ enumeratedEntries: 0, scannedDirs: 0, bytesRead: 0 });
+    return [];
+  }
+  if (!verifyRootDirectoryIdentity(absBase, realBase, rootIdentity)) {
     options.onStats?.({ enumeratedEntries: 0, scannedDirs: 0, bytesRead: 0 });
     return [];
   }
@@ -607,12 +781,17 @@ export function readLocalRsiRuns(
     if (scannedDirs >= MAX_RSI_SCAN_DIRS || budget.remainingBytes <= 0) {
       break;
     }
+    if (!verifyRootDirectoryIdentity(absBase, realBase, rootIdentity)) {
+      options.onStats?.({ enumeratedEntries, scannedDirs, bytesRead: budget.bytesRead });
+      return [];
+    }
 
     const candidateSub = path.join(realBase, entryName);
-    const subStat = lstatSync(candidateSub, { throwIfNoEntry: false });
+    const subStat = lstatSync(candidateSub, { bigint: true, throwIfNoEntry: false });
     if (!subStat || subStat.isSymbolicLink() || !subStat.isDirectory()) {
       continue;
     }
+    const runIdentity: InodeIdentity = { dev: subStat.dev, ino: subStat.ino };
 
     let realSub: string;
     try {
@@ -620,12 +799,29 @@ export function readLocalRsiRuns(
     } catch {
       continue;
     }
-    if (!isStrictlyInsideDir(realSub, realBase)) {
+    if (
+      !isStrictlyInsideDir(realSub, realBase) ||
+      !verifyDirectoryInodeIdentity(realSub, runIdentity)
+    ) {
       continue;
     }
 
     scannedDirs += 1;
-    const parsed = parseSingleRunDirectory(realSub, entryName, budget);
+    const lineage: RunLineageIdentity = {
+      absRootDir: absBase,
+      realRootDir: realBase,
+      rootIdentity,
+      candidateRunDir: candidateSub,
+      realRunDir: realSub,
+      runIdentity,
+      entryName,
+      onProbeForTest: options.onProbeForTest,
+    };
+    const parsed = parseSingleRunDirectory(lineage, entryName, budget);
+    if (!verifyRootDirectoryIdentity(absBase, realBase, rootIdentity)) {
+      options.onStats?.({ enumeratedEntries, scannedDirs, bytesRead: budget.bytesRead });
+      return [];
+    }
     if (parsed) {
       results.push(parsed);
     }

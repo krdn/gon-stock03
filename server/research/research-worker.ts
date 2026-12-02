@@ -87,7 +87,12 @@ export interface WorkerInitData {
   rootParentGenome: StrategyGenomeV1;
   currentChampionGenome: StrategyGenomeV1;
   checkpoint: ResearchRunCheckpoint | null;
+  /** 해당 run 최초 시작 시점의 기존 누적 시행 수 오프셋. */
+  initialPriorTrials?: number;
+  /** 타 run(`run_id != currentRunId`) 누적 시행 수(구형 체크포인트 폴백용). */
   priorRunTrialsCount: number;
+  /** 현재 run의 기채점(`status = 'scored'`) 시행 수(구형 scoredCandidates 미존재 체크포인트 폴백용). */
+  currentRunScoredTrialsCount?: number;
   iterationDelayMs?: number;
 }
 
@@ -750,6 +755,18 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
   const tradingDays = universe ? universe.dates.length : init.observedTradingDays;
   const datasetSha = universe ? (universe.datasetSha ?? computeUniverseDatasetSha(universe)) : null;
 
+  const resolvedInitialPriorTrials =
+    init.checkpoint !== null &&
+    typeof init.checkpoint.initialPriorTrials === 'number' &&
+    Number.isFinite(init.checkpoint.initialPriorTrials) &&
+    init.checkpoint.initialPriorTrials >= 0
+      ? Math.floor(init.checkpoint.initialPriorTrials)
+      : typeof init.initialPriorTrials === 'number' &&
+          Number.isFinite(init.initialPriorTrials) &&
+          init.initialPriorTrials >= 0
+        ? Math.floor(init.initialPriorTrials)
+        : Math.max(0, Math.floor(init.priorRunTrialsCount));
+
   if (!universe || universe.assets.length === 0 || tradingDays < MIN_RESEARCH_DAYS) {
     const boundRoot = universe
       ? bindGenomeCodesToUniverse(init.rootParentGenome, universe)
@@ -770,7 +787,8 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       championScore: null,
       championHoldoutScore: null,
       nBudget: 1,
-      nCumulative: 1,
+      nCumulative: Math.max(1, resolvedInitialPriorTrials),
+      initialPriorTrials: resolvedInitialPriorTrials,
       evaluationsCount: 0,
     };
     port.postMessage({
@@ -818,14 +836,24 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     }
   }
   const evaluatedTrialKeys = new Set<string>(scoredCandidateMap.keys());
-  const legacyPriorOffset =
-    init.checkpoint !== null && scoredCandidateMap.size === 0
-      ? Math.max(0, init.priorRunTrialsCount)
+  const initialPriorTrials = resolvedInitialPriorTrials;
+  const legacyScoredOffset =
+    init.checkpoint !== null
+      ? typeof init.checkpoint.legacyScoredOffset === 'number' &&
+        Number.isFinite(init.checkpoint.legacyScoredOffset) &&
+        init.checkpoint.legacyScoredOffset >= 0
+        ? Math.floor(init.checkpoint.legacyScoredOffset)
+        : !init.checkpoint.scoredCandidates || scoredCandidateMap.size === 0
+          ? Math.max(
+              0,
+              Math.floor(init.currentRunScoredTrialsCount ?? 0) - scoredCandidateMap.size,
+            )
+          : 0
       : 0;
 
   let latestNCumulative = Math.max(
     deterministicBudgetAnchor,
-    legacyPriorOffset + evaluatedTrialKeys.size,
+    initialPriorTrials + legacyScoredOffset + evaluatedTrialKeys.size,
   );
   for (const entry of scoredCandidateMap.values()) {
     if (Number.isFinite(entry.nCumulative)) {
@@ -867,6 +895,8 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     unconstrainedWinnerFlag,
     triedHypotheses: [...triedHypotheses],
     seenGenomeIds: [...committedSeenIds],
+    initialPriorTrials,
+    ...(legacyScoredOffset > 0 ? { legacyScoredOffset } : {}),
     scoredCandidates: [...scoredCandidateMap.values()],
   });
 
@@ -1045,9 +1075,13 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     }
 
     evaluatedTrialKeys.add(trialKey);
-    const runTrialsEvaluatedNow = legacyPriorOffset + evaluatedTrialKeys.size;
+    const runTrialsEvaluatedNow = legacyScoredOffset + evaluatedTrialKeys.size;
     const nBudgetNow = Math.max(deterministicBudgetAnchor, runTrialsEvaluatedNow);
-    const cumulativeTrials = Math.max(1, regReply.cumulativeTrials);
+    const cumulativeTrials = Math.max(
+      1,
+      initialPriorTrials + runTrialsEvaluatedNow,
+      regReply.cumulativeTrials,
+    );
     const effectiveNCumulative = Math.max(nBudgetNow, cumulativeTrials);
     latestNCumulative = Math.max(latestNCumulative, effectiveNCumulative);
 
@@ -1617,8 +1651,13 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     }
   }
 
-  const totalRunEvaluated = legacyPriorOffset + evaluatedTrialKeys.size;
+  const totalRunEvaluated = legacyScoredOffset + evaluatedTrialKeys.size;
   const finalNBudget = Math.max(1, totalRunEvaluated);
+  const finalNCumulative = Math.max(
+    finalNBudget,
+    initialPriorTrials + totalRunEvaluated,
+    latestNCumulative,
+  );
   const finalSummary: ResearchRunSummary = {
     status: 'ok',
     datasetId: init.datasetId,
@@ -1634,7 +1673,8 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     championScore: championCumScore,
     championHoldoutScore,
     nBudget: finalNBudget,
-    nCumulative: Math.max(finalNBudget, latestNCumulative),
+    nCumulative: finalNCumulative,
+    initialPriorTrials,
     evaluationsCount: totalRunEvaluated,
     unconstrainedWinner: unconstrainedWinnerFlag,
   };

@@ -239,6 +239,7 @@ export interface ResearchRunSummary {
   championHoldoutScore: number | null;
   nBudget: number;
   nCumulative: number;
+  initialPriorTrials?: number;
   evaluationsCount?: number;
   unconstrainedWinner?: boolean;
 }
@@ -268,6 +269,10 @@ export interface ResearchRunCheckpoint {
   unconstrainedWinnerFlag: boolean;
   triedHypotheses: string[];
   seenGenomeIds: string[];
+  /** 해당 run 최초 시작 시점의 기존 누적 시행 수 오프셋(`run_id != currentRunId`). */
+  initialPriorTrials?: number;
+  /** 구형 체크포인트(`scoredCandidates` 미존재) 복원 시 보존되는 현재 run 기채점 수 오프셋. */
+  legacyScoredOffset?: number;
   scoredCandidates?: ScoredCandidateCheckpointEntry[];
 }
 

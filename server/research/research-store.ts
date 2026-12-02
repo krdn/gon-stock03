@@ -879,6 +879,17 @@ export class ResearchStore {
     return Number(row.cnt ?? 0);
   }
 
+  /**
+   * 현재 라운드(`run_id != currentRunId`)를 제외한 타 라운드의 누적 시행 횟수를 반환한다.
+   * 구형 체크포인트 재개 폴백 시 현재 라운드의 기등록 시행을 중복 합산하지 않기 위해 사용한다.
+   */
+  countPriorTrialsExcludingRun(runId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM research_trials WHERE run_id != ?')
+      .get(runId) as { cnt: unknown };
+    return Number(row.cnt ?? 0);
+  }
+
   countActiveRuns(): number {
     this.reclaimExpiredAndOrphanRuns();
     const row = this.db

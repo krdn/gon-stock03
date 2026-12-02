@@ -503,9 +503,17 @@ export class ResearchRunner {
         );
       }
 
-      const priorScoredTrialsCount = this.store
+      const otherRunPriorTrialsCount = this.store.countPriorTrialsExcludingRun(leased.id);
+      const currentRunScoredTrialsCount = this.store
         .listTrialsForRun(leased.id)
         .filter((t) => t.status === 'scored').length;
+      const resolvedInitialPriorTrials =
+        leased.checkpoint !== null &&
+        typeof leased.checkpoint.initialPriorTrials === 'number' &&
+        Number.isFinite(leased.checkpoint.initialPriorTrials) &&
+        leased.checkpoint.initialPriorTrials >= 0
+          ? Math.floor(leased.checkpoint.initialPriorTrials)
+          : otherRunPriorTrialsCount;
 
       // 전역 research_genomes.latest_metrics_json 점수를 절대 주입하지 않음 (체크포인트 복원 또는 현재 데이터셋 직접 재평가만 허용)
       const initData: WorkerInitData = {
@@ -523,7 +531,9 @@ export class ResearchRunner {
         rootParentGenome: rootParentRec.genome,
         currentChampionGenome: currentChampRec.genome,
         checkpoint: leased.checkpoint,
-        priorRunTrialsCount: priorScoredTrialsCount,
+        initialPriorTrials: resolvedInitialPriorTrials,
+        priorRunTrialsCount: otherRunPriorTrialsCount,
+        currentRunScoredTrialsCount,
         iterationDelayMs: this.iterationDelayMs,
       };
 
@@ -720,7 +730,11 @@ export class ResearchRunner {
             handle.terminating = true;
             this.clearHandleTimers(handle);
             this.activeWorkers.delete(leased.id);
-            const actualNCum = Math.max(msg.summary.nBudget, this.store.countCumulativeTrials());
+            const actualNCum = Math.max(
+              msg.summary.nBudget,
+              msg.summary.nCumulative,
+              this.store.countCumulativeTrials(),
+            );
             this.store.completeRun({
               runId: leased.id,
               fencingToken: leased.fencingToken,

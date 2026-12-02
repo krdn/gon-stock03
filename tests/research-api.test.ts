@@ -26,9 +26,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,6 +42,7 @@ import { Worker } from 'node:worker_threads';
 import { makeServer } from '../server/http.ts';
 import { KisClient } from '../server/kis.ts';
 import {
+  captureDbFileFingerprint,
   clearObservedDatasetCache,
   deriveServerRawExecutionEvidence,
   getObservedDatasetCacheStats,
@@ -70,8 +73,13 @@ import {
 import { buildResearchWfoConfig } from '../server/research/types.ts';
 import { Store } from '../server/store.ts';
 import { comparePairedReturnSeries } from '../shared/quant/bootstrap.ts';
-import { DEFAULT_FRICTION_CONFIG } from '../shared/quant/friction.ts';
+import {
+  DEFAULT_FRICTION_CONFIG,
+  calcSellTax,
+  verifyRawExecutionEvidence,
+} from '../shared/quant/friction.ts';
 import { computeGenomeId, fromLegacyStrategy } from '../shared/quant/genome.ts';
+import { simulateStrategy } from '../shared/quant/simulator.ts';
 import { runWalkForwardEvaluation, sliceUniverseByIndex } from '../shared/quant/splits.ts';
 import type { AdaptiveGuardrailRule, StrategyGenomeV1 } from '../shared/quant/types.ts';
 import type { DailyRun, StoredBar } from '../shared/market-data.ts';
@@ -3405,6 +3413,835 @@ test('[2차 재감사 지연 초기화 + Carbon Minor] 부팅 시 .local/researc
       await degSrv.close();
       degStore.close();
     }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[3차 마감 M4] tax 컬럼/필드만 있는 paper_orders(브로커 체결번호·실체결 증빙 부재)만 존재 시 rawExecutionEvidence === null 및 승격 MISSING_RAW_EXECUTION_BASIS 거부', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r3-m4-'));
+  const wsPath = join(tmpDir, 'ws-paper-tax-only.sqlite');
+  const wsRelOnlyPath = join(tmpDir, 'ws-relational-paper-tax.sqlite');
+  const resPath = join(tmpDir, 'res.sqlite');
+
+  seedObservedDailyDatabase(wsPath, 800, 'adjusted');
+  seedObservedDailyDatabase(wsPath, 800, 'raw');
+
+  const loaded = loadObservedDailyDataset(wsPath, { bypassCache: true });
+  assert.equal(loaded.summary.datasetKind, 'observed_daily_adjusted');
+  assert.equal(loaded.summary.tradingDays, 800);
+  assert.ok(loaded.universe);
+
+  const activeGenome = fromLegacyStrategy({
+    code: '005930',
+    rule: { kind: 'ma_crossover', maType: 'ema', fast: 5, slow: 18 },
+    origin: 'r3_m4_strict_broker_basis',
+  });
+
+  const holdoutDays = Math.max(25, Math.floor(loaded.universe.dates.length * 0.2));
+  const trainDays = loaded.universe.dates.length - holdoutDays;
+  const devUniverse = sliceUniverseByIndex(loaded.universe, 0, trainDays);
+  const devSim = simulateStrategy(devUniverse, activeGenome, {
+    initialCapital: 100_000_000,
+    friction: DEFAULT_FRICTION_CONFIG,
+  });
+  const evalTrades = devSim.trades
+    .filter((tr) => tr.bar >= devSim.evalStartIndex)
+    .map((tr) => ({
+      date: tr.date,
+      code: tr.code,
+      side: tr.side,
+      qty: tr.qty,
+      bar: tr.bar,
+    }));
+  assert.ok(evalTrades.length >= 10, '승격 원가격 대조를 위한 충분한 평가 체결 표본이 존재해야 합니다.');
+
+  const openByDate = new Map(
+    loaded.universe.assets[0]!.bars.map((b) => [b.date, b.open] as const),
+  );
+
+  // 1) 독립 기업행위 조정계수는 완비하되, paper_orders에는 tax 컬럼/필드만 있고 브로커 체결번호·실체결가·실체결일시 증빙이 부재한 상태 구성
+  const setupWsDb = new DatabaseSync(wsPath);
+  try {
+    setupWsDb.exec(`
+      CREATE TABLE IF NOT EXISTS corporate_action_factors (
+        code TEXT NOT NULL,
+        date TEXT NOT NULL,
+        adjustment_factor REAL NOT NULL,
+        PRIMARY KEY (code, date)
+      );
+    `);
+    const insFactor = setupWsDb.prepare(
+      'INSERT OR REPLACE INTO corporate_action_factors (code, date, adjustment_factor) VALUES (?, ?, 1.0)',
+    );
+    for (const d of loaded.universe.dates) {
+      insFactor.run('005930', d);
+    }
+
+    const pCols = setupWsDb
+      .prepare('PRAGMA table_info(paper_orders)')
+      .all() as Array<{ name: unknown }>;
+    if (!pCols.some((c) => String(c.name) === 'tax')) {
+      setupWsDb.exec('ALTER TABLE paper_orders ADD COLUMN tax REAL');
+    }
+
+    const insPaper = setupWsDb.prepare(
+      'INSERT OR REPLACE INTO paper_orders (request_id, body, tax) VALUES (?, ?, ?)',
+    );
+    evalTrades.forEach((tr, idx) => {
+      const rawOpen = openByDate.get(tr.date)!;
+      const taxVal = tr.side === 'sell' ? calcSellTax(rawOpen * tr.qty, false) : 0;
+      const bodyObj: Record<string, unknown> = {
+        requestId: `req-tax-only-${idx}`,
+        tradeDate: tr.date,
+        code: tr.code,
+        side: tr.side,
+        qty: tr.qty,
+        filled: tr.qty,
+        remaining: 0,
+        price: rawOpen,
+        status: 'filled',
+        tax: taxVal,
+        createdAt: `${tr.date.slice(0, 4)}-${tr.date.slice(4, 6)}-${tr.date.slice(6, 8)}T00:01:00.000Z`,
+        // 절반에는 주문번호(brokerId)만 넣고 체결번호(executionId)/실체결가(filledPrice)/실체결일시(filledAt)는 여전히 부재
+        ...(idx % 2 === 0 ? { brokerId: String(100000 + idx) } : {}),
+      };
+      insPaper.run(`req-tax-only-${idx}`, JSON.stringify(bodyObj), taxVal);
+    });
+  } finally {
+    setupWsDb.close();
+  }
+  clearObservedDatasetCache();
+
+  // 직접 호출 시 반드시 null 반환
+  assert.equal(
+    deriveServerRawExecutionEvidence(wsPath, loaded.universe, evalTrades),
+    null,
+    '브로커 체결번호 및 실체결가·실체결일시 증빙이 없는 paper_orders.tax만으로는 증거를 생성해서는 안 됩니다.',
+  );
+
+  // 2) 순수 관계형 컬럼(body 없이 tax 컬럼만 있는 paper_orders) 테이블 형태에서도 반드시 null 반환
+  seedObservedDailyDatabase(wsRelOnlyPath, 800, 'adjusted');
+  seedObservedDailyDatabase(wsRelOnlyPath, 800, 'raw');
+  const relDb = new DatabaseSync(wsRelOnlyPath);
+  try {
+    relDb.exec(`
+      DROP TABLE IF EXISTS paper_orders;
+      CREATE TABLE paper_orders (
+        request_id TEXT PRIMARY KEY,
+        trade_date TEXT NOT NULL,
+        code TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        tax REAL NOT NULL
+      );
+      CREATE TABLE corporate_action_factors (
+        code TEXT NOT NULL,
+        date TEXT NOT NULL,
+        adjustment_factor REAL NOT NULL,
+        PRIMARY KEY (code, date)
+      );
+    `);
+    const insFactorRel = relDb.prepare(
+      'INSERT INTO corporate_action_factors (code, date, adjustment_factor) VALUES (?, ?, 1.0)',
+    );
+    for (const d of loaded.universe.dates) {
+      insFactorRel.run('005930', d);
+    }
+    const insRelPaper = relDb.prepare(
+      'INSERT INTO paper_orders (request_id, trade_date, code, side, qty, status, tax) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    evalTrades.forEach((tr, idx) => {
+      const rawOpen = openByDate.get(tr.date)!;
+      const taxVal = tr.side === 'sell' ? calcSellTax(rawOpen * tr.qty, false) : 0;
+      insRelPaper.run(`rel-${idx}`, tr.date, tr.code, tr.side, tr.qty, 'filled', taxVal);
+    });
+  } finally {
+    relDb.close();
+  }
+  assert.equal(
+    deriveServerRawExecutionEvidence(wsRelOnlyPath, loaded.universe, evalTrades),
+    null,
+    '관계형 tax 컬럼만 있는 paper_orders만 존재할 때도 반드시 null이어야 합니다.',
+  );
+
+  // 3) Candidate 승격 심사 API에서 rawExecutionEvidence === null 및 MISSING_RAW_EXECUTION_BASIS 거부 단언
+  const opMem = new Store(':memory:');
+  const srv = await startResearchHttpServer(opMem, {
+    researchDbPath: resPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+  });
+
+  try {
+    const saveGenRes = await srv.post('/api/research/genomes', { genome: activeGenome });
+    assert.equal(saveGenRes.status, 200);
+
+    const runRes = await srv.post('/api/research/runs', {
+      datasetId: 'observed-daily-local',
+      seed: 'r3-m4-tax-only-paper-orders',
+      budgetPreset: 'quick',
+      parentGenomeId: activeGenome.id,
+    });
+    assert.equal(runRes.status, 202);
+    const runId = ((await runRes.json()) as any).run.id as string;
+    const done = await waitForRunTerminal(srv.get, runId, 30_000);
+    assert.equal(done.run.state, 'completed');
+    assert.equal(done.run.summary.status, 'ok');
+
+    const candRes = await srv.post(`/api/research/runs/${runId}/candidates`, {
+      genomeId: activeGenome.id,
+    });
+    assert.equal(candRes.status, 200);
+    const cand = ((await candRes.json()) as any).candidate as Record<string, any>;
+    assert.equal(cand.eligible, false);
+    assert.equal(cand.evidence.rawExecutionEvidence, null);
+    assert.equal(cand.primaryReason, 'MISSING_RAW_EXECUTION_BASIS');
+    assert.ok(cand.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+    // 4) 양성 대조: 브로커 체결 완료 상태 + 주문번호 + 체결번호 + 실체결가 + 실체결수량 + 실체결일시(KST 거래일 일치)가 모두 완비된 원천 레코드가 있을 때만 증거 인정
+    const fullProofDb = new DatabaseSync(wsPath);
+    try {
+      fullProofDb.exec(`
+        CREATE TABLE broker_executions (
+          execution_id TEXT PRIMARY KEY,
+          broker_order_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          date TEXT NOT NULL,
+          code TEXT NOT NULL,
+          side TEXT NOT NULL,
+          qty INTEGER NOT NULL,
+          filled_qty INTEGER NOT NULL,
+          remaining_qty INTEGER NOT NULL,
+          filled_price REAL NOT NULL,
+          filled_at TEXT NOT NULL,
+          reported_sell_tax REAL NOT NULL
+        );
+      `);
+      const insExec = fullProofDb.prepare(`
+        INSERT INTO broker_executions (
+          execution_id, broker_order_id, status, date, code, side,
+          qty, filled_qty, remaining_qty, filled_price, filled_at, reported_sell_tax
+        ) VALUES (?, ?, 'filled', ?, ?, ?, ?, ?, 0, ?, ?, ?)
+      `);
+      evalTrades.forEach((tr, idx) => {
+        const rawOpen = openByDate.get(tr.date)!;
+        const taxVal = tr.side === 'sell' ? calcSellTax(rawOpen * tr.qty, false) : 0;
+        const isoKst = `${tr.date.slice(0, 4)}-${tr.date.slice(4, 6)}-${tr.date.slice(6, 8)}T09:00:05+09:00`;
+        insExec.run(
+          `EXEC-${1000 + idx}`,
+          `ORD-${2000 + idx}`,
+          tr.date,
+          tr.code,
+          tr.side,
+          tr.qty,
+          tr.qty,
+          rawOpen,
+          isoKst,
+          taxVal,
+        );
+      });
+    } finally {
+      fullProofDb.close();
+    }
+
+    const verifiedEvidence = deriveServerRawExecutionEvidence(
+      wsPath,
+      loaded.universe,
+      evalTrades,
+    );
+    assert.ok(verifiedEvidence, '모든 브로커 체결 증빙 필드가 완비되면 원천 증거가 생성되어야 합니다.');
+    const verification = verifyRawExecutionEvidence(verifiedEvidence, {
+      evalTradeCount: evalTrades.length,
+      evalTrades,
+    });
+    assert.equal(verification.passed, true);
+  } finally {
+    await srv.close();
+    opMem.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[3차 마감 M6] WAL 연속 커밋(PASSIVE 체크포인트 후 동일 크기 프레임 덮어쓰기 포함) 직후 일반/우회 조회 일치 및 읽기 도중 WAL 변경 시 캐시 미저장 단언', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r3-m6-'));
+  const wsWalPath = join(tmpDir, 'ws-live-wal.sqlite');
+  seedObservedDailyDatabase(wsWalPath, 50, 'raw');
+  clearObservedDatasetCache();
+
+  const allDates = buildWeekdayYmdList('20250102', 90);
+  const liveWriter = new DatabaseSync(wsWalPath);
+
+  const commitDaysInWal = (dayCount: number, closeShift = 0): void => {
+    const sliceDates = allDates.slice(0, dayCount);
+    const runId = 'daily-50-raw-005930';
+    const runBody: DailyRun = {
+      id: runId,
+      code: '005930',
+      from: sliceDates[0]!,
+      to: sliceDates[sliceDates.length - 1]!,
+      adjustment: 'raw',
+      source: 'kis-rest',
+      exchange: 'KRX',
+      endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+      startedAt: '2026-11-28T07:00:00.000Z',
+      captureDate: '20261128',
+      nextDate: null,
+      coverageComplete: true,
+      quality: {
+        state: 'passed',
+        missingDates: [],
+        unexpectedDates: [],
+        candidateMissingDates: [],
+        duplicates: 0,
+        emptyWindows: [],
+      },
+      status: {
+        environment: 'kis-paper',
+        source: 'kis-rest',
+        phase: 'ready',
+        complete: true,
+        observedAt: '2026-11-28T07:00:05.000Z',
+        lastSuccessAt: '2026-11-28T07:00:05.000Z',
+        staleAfterMs: 60_000,
+        error: null,
+        pages: 1,
+      },
+    };
+    liveWriter.exec('BEGIN IMMEDIATE');
+    try {
+      liveWriter
+        .prepare('INSERT OR REPLACE INTO daily_runs (id, body) VALUES (?, ?)')
+        .run(runId, JSON.stringify(runBody));
+      liveWriter.prepare('DELETE FROM daily_bars WHERE run_id = ?').run(runId);
+      const insBar = liveWriter.prepare(
+        'INSERT INTO daily_bars (run_id, date, body) VALUES (?, ?, ?)',
+      );
+      sliceDates.forEach((date, idx) => {
+        const close = 70_000 + idx * 100 + closeShift;
+        const bar: StoredBar = {
+          code: '005930',
+          date,
+          open: close - 100,
+          high: close + 300,
+          low: close - 300,
+          close,
+          volume: 1_500_000 + idx * 10_000,
+          collectedAt: '2026-11-28T07:00:05.000Z',
+          source: 'kis-rest',
+          adjustment: 'raw',
+        };
+        insBar.run(runId, date, JSON.stringify(bar));
+      });
+      liveWriter.exec('COMMIT');
+    } catch (err) {
+      liveWriter.exec('ROLLBACK');
+      throw err;
+    }
+  };
+
+  try {
+    liveWriter.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+
+    // 1) 초기 WAL 커밋(52일) 후 bigint stat + 32B WAL 헤더 + tail 프레임 체크섬 지문 구성 확인
+    commitDaysInWal(52);
+    const fp52 = captureDbFileFingerprint(wsWalPath);
+    assert.ok(fp52, '활성 WAL DB의 DbFileFingerprint가 수집되어야 합니다.');
+    assert.equal(typeof fp52.db.mtimeNs, 'bigint');
+    assert.equal(typeof fp52.db.ctimeNs, 'bigint');
+    assert.ok(fp52.wal !== null && fp52.wal.size > 0n);
+    assert.ok(fp52.walContent !== null && fp52.walContent.headerHex.length === 64);
+    assert.ok(fp52.walContent!.tailChecksumHex.length === 64);
+    assert.ok(fp52.shm !== null);
+
+    // 2) 연속 WAL 커밋 및 PASSIVE 체크포인트 이후 동일 파일 크기 프레임 재사용 덮어쓰기에서도
+    //    일반 조회와 캐시 우회 조회가 매번 100% 동일한 최신 일수·datasetSha를 반환함을 단언
+    const stepPlan: Array<{ days: number; shift: number; passiveCheckpointBefore?: boolean }> = [
+      { days: 55, shift: 0 },
+      { days: 60, shift: 100 },
+      { days: 68, shift: 200 },
+      { days: 54, shift: 300, passiveCheckpointBefore: true },
+      { days: 56, shift: 400 },
+      { days: 62, shift: 500 },
+    ];
+
+    for (const step of stepPlan) {
+      if (step.passiveCheckpointBefore) {
+        liveWriter.exec('PRAGMA wal_checkpoint(PASSIVE);');
+      }
+      commitDaysInWal(step.days, step.shift);
+
+      const normalRead = loadObservedDailyDataset(wsWalPath);
+      const bypassRead = loadObservedDailyDataset(wsWalPath, { bypassCache: true });
+
+      assert.equal(
+        normalRead.summary.tradingDays,
+        step.days,
+        `연속 WAL 커밋(${step.days}일) 직후 일반 조회가 stale 캐시 없이 최신 일수를 반환해야 합니다.`,
+      );
+      assert.deepEqual(normalRead.summary, bypassRead.summary);
+
+      // 변경이 없을 때는 정상 캐시 적중 확인
+      const prevHits = getObservedDatasetCacheStats().hits;
+      const hitRead = loadObservedDailyDataset(wsWalPath);
+      assert.deepEqual(hitRead.summary, bypassRead.summary);
+      assert.equal(getObservedDatasetCacheStats().hits, prevHits + 1);
+    }
+
+    // 3) SQLite 읽기 도중(read-mark 획득 직후 테이블 스캔 중) 외부 WAL 커밋이 발생하면 절대 캐시에 저장되지 않음을 단언
+    clearObservedDatasetCache();
+    const inFlightRead = loadObservedDailyDataset(wsWalPath, {
+      onDuringReadForTest: () => {
+        commitDaysInWal(75, 900);
+      },
+    });
+    assert.equal(inFlightRead.summary.tradingDays, 62, '진행 중이던 읽기 트랜잭션은 기존 스냅샷(62일)을 읽습니다.');
+    const raceStats = getObservedDatasetCacheStats();
+    assert.equal(
+      raceStats.cachedPaths,
+      0,
+      '읽기 전후 DbFileFingerprint 불일치 시 stale 데이터(62일)가 절대 캐시에 저장되어서는 안 됩니다.',
+    );
+    assert.equal(raceStats.skippedRaceWrites, 1);
+
+    const afterRaceNormal = loadObservedDailyDataset(wsWalPath);
+    const afterRaceBypass = loadObservedDailyDataset(wsWalPath, { bypassCache: true });
+    assert.equal(afterRaceNormal.summary.tradingDays, 75);
+    assert.deepEqual(afterRaceNormal.summary, afterRaceBypass.summary);
+  } finally {
+    liveWriter.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[3차 마감 M1] 동일 seed에서 2회 이상 연속 pause→resume→pause→resume 시 무중단 완주 run과 initialPriorTrials·scored·nBudget·nCumulative·챔피언 해시 100% 일치 및 구형 체크포인트 폴백 검증', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r3-m1-'));
+  const wsPath = join(tmpDir, 'ws.sqlite');
+  const resUninterruptedPath = join(tmpDir, 'res-uninterrupted.sqlite');
+  const resMultiPausePath = join(tmpDir, 'res-multi-pause.sqlite');
+
+  const opA = new Store(':memory:');
+  const opB = new Store(':memory:');
+
+  const srvA = await startResearchHttpServer(opA, {
+    researchDbPath: resUninterruptedPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+  });
+
+  const srvB = await startResearchHttpServer(opB, {
+    researchDbPath: resMultiPausePath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+    iterationDelayMs: 65,
+  });
+
+  try {
+    // 0) 두 저장소 모두 동일한 선행 라운드를 먼저 완주시켜 initialPriorTrials > 0 (비자명 오프셋 = 5) 상태를 동일하게 구성
+    for (const srv of [srvA, srvB]) {
+      const warmRes = await srv.post('/api/research/runs', {
+        datasetId: 'synthetic-regime-benchmark',
+        seed: 'r3-m1-warmup-prior-offset',
+        mode: 'evolution',
+        budgetPreset: 'quick',
+      });
+      assert.equal(warmRes.status, 202);
+      const warmId = ((await warmRes.json()) as any).run.id as string;
+      const warmDone = await waitForRunTerminal(srv.get, warmId, 20_000);
+      assert.equal(warmDone.run.state, 'completed');
+      assert.equal(warmDone.trials.length, 5);
+    }
+
+    const targetSeed = 'r3-m1-double-pause-resume-parity';
+
+    // 1) 무중단 완주 기준 run (srvA)
+    const startARes = await srvA.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: targetSeed,
+      mode: 'guardrail_induction',
+      budgetPreset: 'quick',
+    });
+    assert.equal(startARes.status, 202);
+    const runAId = ((await startARes.json()) as any).run.id as string;
+    const doneA = await waitForRunTerminal(srvA.get, runAId, 30_000);
+    assert.equal(doneA.run.state, 'completed');
+    assert.equal(doneA.run.summary.status, 'ok');
+    assert.equal(doneA.run.checkpoint.initialPriorTrials, 5);
+    assert.equal(doneA.run.summary.initialPriorTrials, 5);
+
+    // 2) 동일 seed에서 2회 연속 pause -> resume -> pause -> resume 수행 (srvB)
+    const startBRes = await srvB.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: targetSeed,
+      mode: 'guardrail_induction',
+      budgetPreset: 'quick',
+    });
+    assert.equal(startBRes.status, 202);
+    const runBId = ((await startBRes.json()) as any).run.id as string;
+
+    const waitForScoredAtLeast = async (minScoredCount: number): Promise<number> => {
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline) {
+        const poll = (await (await srvB.get(`/api/research/runs/${runBId}`)).json()) as {
+          run: Record<string, any>;
+          trials: Array<Record<string, any>>;
+        };
+        const scoredNow = poll.trials.filter((t) => t.status === 'scored').length;
+        if (poll.run.state === 'running' && poll.run.checkpoint && scoredNow >= minScoredCount) {
+          return scoredNow;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`scored >= ${minScoredCount} 대기 시간 초과`);
+    };
+
+    // 1차 pause -> resume
+    const scoredAtPause1 = await waitForScoredAtLeast(2);
+    const pause1Res = await srvB.post(`/api/research/runs/${runBId}/pause`, {});
+    assert.equal(pause1Res.status, 200);
+    const paused1Run = ((await pause1Res.json()) as any).run as Record<string, any>;
+    assert.equal(paused1Run.state, 'paused');
+    assert.equal(paused1Run.checkpoint.initialPriorTrials, 5);
+
+    const resume1Res = await srvB.post(`/api/research/runs/${runBId}/resume`, {
+      expectedRevision: paused1Run.revision,
+    });
+    assert.equal(resume1Res.status, 200);
+
+    // 2차 pause -> resume (최소 2건 이상 추가 채점 진행된 뒤 두 번째 일시정지·재개)
+    await waitForScoredAtLeast(scoredAtPause1 + 2);
+    const pause2Res = await srvB.post(`/api/research/runs/${runBId}/pause`, {});
+    assert.equal(pause2Res.status, 200);
+    const paused2Run = ((await pause2Res.json()) as any).run as Record<string, any>;
+    assert.equal(paused2Run.state, 'paused');
+    assert.equal(
+      paused2Run.checkpoint.initialPriorTrials,
+      5,
+      '2차 일시정지 시점에도 최초 시행 수 오프셋(5)이 변함없이 보존되어야 합니다.',
+    );
+
+    const resume2Res = await srvB.post(`/api/research/runs/${runBId}/resume`, {
+      expectedRevision: paused2Run.revision,
+    });
+    assert.equal(resume2Res.status, 200);
+
+    const doneB = await waitForRunTerminal(srvB.get, runBId, 30_000);
+    assert.equal(doneB.run.state, 'completed');
+    assert.equal(doneB.run.summary.status, 'ok');
+
+    const scoredCountA = doneA.trials.filter((t: any) => t.status === 'scored').length;
+    const scoredCountB = doneB.trials.filter((t: any) => t.status === 'scored').length;
+
+    assert.equal(doneB.run.checkpoint.initialPriorTrials, doneA.run.checkpoint.initialPriorTrials);
+    assert.equal(doneB.run.summary.initialPriorTrials, doneA.run.summary.initialPriorTrials);
+    assert.equal(scoredCountB, scoredCountA);
+    assert.equal(doneB.trials.length, doneA.trials.length);
+    assert.equal(doneB.run.summary.nBudget, doneA.run.summary.nBudget);
+    assert.equal(doneB.run.summary.nCumulative, doneA.run.summary.nCumulative);
+    assert.equal(doneB.run.summary.evaluationsCount, doneA.run.summary.evaluationsCount);
+    assert.equal(doneB.run.summary.championGenomeId, doneA.run.summary.championGenomeId);
+    assert.equal(doneB.run.summary.championHash, doneA.run.summary.championHash);
+    assert.equal(doneB.run.summary.championScore, doneA.run.summary.championScore);
+    assert.equal(doneB.run.summary.championHoldoutScore, doneA.run.summary.championHoldoutScore);
+
+    // 3) 구형 체크포인트(initialPriorTrials 및 scoredCandidates 미존재) 폴백 + 재차 pause/resume 시에도
+    //    현재 run 기등록 trial을 중복 합산하지 않고 run_id != currentRunId 오프셋을 정확히 보존함 검증
+    const expectedPriorBeforeLegacy = 5 + doneB.trials.length;
+    const legacyStartRes = await srvB.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: 'r3-m1-legacy-ckpt-fallback',
+      mode: 'evolution',
+      budgetPreset: 'standard',
+    });
+    assert.equal(legacyStartRes.status, 202);
+    const legacyRunId = ((await legacyStartRes.json()) as any).run.id as string;
+
+    const legacyDeadline = Date.now() + 15_000;
+    while (Date.now() < legacyDeadline) {
+      const check = (await (await srvB.get(`/api/research/runs/${legacyRunId}`)).json()) as any;
+      if (check.run.state === 'running' && check.run.checkpoint?.iteration >= 2) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const legacyPause1 = await srvB.post(`/api/research/runs/${legacyRunId}/pause`, {});
+    assert.equal(legacyPause1.status, 200);
+    const legacyPaused1Run = ((await legacyPause1.json()) as any).run as Record<string, any>;
+
+    // DB의 checkpoint_json에서 initialPriorTrials와 scoredCandidates를 제거해 구형 체크포인트 재현
+    const rawResDb = new DatabaseSync(resMultiPausePath);
+    try {
+      const strippedCkpt = { ...legacyPaused1Run.checkpoint };
+      delete strippedCkpt.initialPriorTrials;
+      delete strippedCkpt.scoredCandidates;
+      delete strippedCkpt.legacyScoredOffset;
+      rawResDb
+        .prepare('UPDATE research_runs SET checkpoint_json = ? WHERE id = ?')
+        .run(JSON.stringify(strippedCkpt), legacyRunId);
+    } finally {
+      rawResDb.close();
+    }
+
+    const legacyResume1 = await srvB.post(`/api/research/runs/${legacyRunId}/resume`, {
+      expectedRevision: legacyPaused1Run.revision,
+    });
+    assert.equal(legacyResume1.status, 200);
+
+    // 구형 체크포인트 복원 후 1회 더 진행시키고 2차 pause -> resume 수행
+    const targetNextIter = (legacyPaused1Run.checkpoint.iteration as number) + 1;
+    const legacyDeadline2 = Date.now() + 15_000;
+    while (Date.now() < legacyDeadline2) {
+      const check = (await (await srvB.get(`/api/research/runs/${legacyRunId}`)).json()) as any;
+      if (check.run.state === 'running' && check.run.checkpoint?.iteration >= targetNextIter) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const legacyPause2 = await srvB.post(`/api/research/runs/${legacyRunId}/pause`, {});
+    assert.equal(legacyPause2.status, 200);
+    const legacyPaused2Run = ((await legacyPause2.json()) as any).run as Record<string, any>;
+    assert.equal(
+      legacyPaused2Run.checkpoint.initialPriorTrials,
+      expectedPriorBeforeLegacy,
+      '구형 체크포인트 폴백 시에도 현재 run의 기등록 trial을 중복 합산하지 않고 타 run 누적 수를 복원해야 합니다.',
+    );
+
+    const legacyResume2 = await srvB.post(`/api/research/runs/${legacyRunId}/resume`, {
+      expectedRevision: legacyPaused2Run.revision,
+    });
+    assert.equal(legacyResume2.status, 200);
+
+    const legacyDone = await waitForRunTerminal(srvB.get, legacyRunId, 25_000);
+    assert.equal(legacyDone.run.state, 'completed');
+    assert.equal(legacyDone.run.checkpoint.initialPriorTrials, expectedPriorBeforeLegacy);
+    assert.equal(legacyDone.run.summary.initialPriorTrials, expectedPriorBeforeLegacy);
+    assert.equal(legacyDone.run.summary.nBudget, 9); // baseline(0) + standard(8)
+    assert.equal(legacyDone.run.summary.nCumulative, expectedPriorBeforeLegacy + 9);
+  } finally {
+    await srvA.close();
+    await srvB.close();
+    opA.close();
+    opB.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[3차 마감 M8] rsi-runs-reader 열린 fd 읽기 전·직후·완료 시점 상위 디렉터리 및 파일 심링크/타 디렉터리 inode 교체 시 즉시 폐기·거부 검증', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r3-m8-'));
+  try {
+    const outsideSpoofDir = join(tmpDir, 'outside-spoof-run');
+    mkdirSync(outsideSpoofDir, { recursive: true });
+    writeFileSync(
+      join(outsideSpoofDir, 'summary.json'),
+      JSON.stringify({
+        runId: 'spoofed-outside-run',
+        project: 'krdn/gon-stock03',
+        initialScore: 10,
+        finalScore: 99.9,
+      }),
+      'utf8',
+    );
+
+    // (1) 상위 run 디렉터리가 심볼릭 링크로 교체되는 TOCTOU (before_open / after_open / after_read 3단계 전수)
+    for (const stage of ['before_open', 'after_open', 'after_read'] as const) {
+      const rsiRoot = join(tmpDir, `rsi-sym-swap-${stage}`);
+      mkdirSync(rsiRoot, { recursive: true });
+
+      const cleanDir = join(rsiRoot, 'rsi-20261203-a-clean');
+      mkdirSync(cleanDir, { recursive: true });
+      writeFileSync(
+        join(cleanDir, 'summary.json'),
+        JSON.stringify({
+          runId: `clean-${stage}`,
+          project: 'krdn/gon-stock03',
+          initialScore: 50,
+          finalScore: 55,
+        }),
+        'utf8',
+      );
+
+      const victimDir = join(rsiRoot, 'rsi-20261203-z-victim');
+      mkdirSync(victimDir, { recursive: true });
+      writeFileSync(
+        join(victimDir, 'summary.json'),
+        JSON.stringify({
+          runId: `victim-sym-${stage}`,
+          project: 'krdn/gon-stock03',
+          initialScore: 50,
+          finalScore: 88,
+        }),
+        'utf8',
+      );
+
+      let swapped = false;
+      const runs = readLocalRsiRuns({
+        rsiDir: rsiRoot,
+        onProbeForTest: (curStage, ctx) => {
+          if (!swapped && curStage === stage && ctx.entryName === 'rsi-20261203-z-victim') {
+            swapped = true;
+            renameSync(ctx.runDir, `${ctx.runDir}-moved`);
+            symlinkSync(outsideSpoofDir, ctx.runDir);
+          }
+        },
+      });
+
+      assert.equal(swapped, true);
+      assert.equal(runs.length, 1, `stage=${stage}: 심링크로 교체된 상위 run 디렉터리는 즉시 폐기되어야 합니다.`);
+      assert.equal(runs[0]!.runId, `clean-${stage}`);
+    }
+
+    // (2) 상위 run 디렉터리가 심링크가 아닌 다른 실제 디렉터리 inode로 교체되는 TOCTOU (before_open / after_open / after_read 3단계 전수)
+    for (const stage of ['before_open', 'after_open', 'after_read'] as const) {
+      const rsiRoot = join(tmpDir, `rsi-dir-inode-swap-${stage}`);
+      mkdirSync(rsiRoot, { recursive: true });
+
+      const cleanDir = join(rsiRoot, 'rsi-20261203-a-clean');
+      mkdirSync(cleanDir, { recursive: true });
+      writeFileSync(
+        join(cleanDir, 'summary.json'),
+        JSON.stringify({
+          runId: `clean-inode-${stage}`,
+          project: 'krdn/gon-stock03',
+          initialScore: 45,
+          finalScore: 52,
+        }),
+        'utf8',
+      );
+
+      const victimDir = join(rsiRoot, 'rsi-20261203-z-victim');
+      mkdirSync(victimDir, { recursive: true });
+      writeFileSync(
+        join(victimDir, 'summary.json'),
+        JSON.stringify({
+          runId: `victim-orig-${stage}`,
+          project: 'krdn/gon-stock03',
+          initialScore: 45,
+          finalScore: 77,
+        }),
+        'utf8',
+      );
+
+      const replacementRealDir = join(tmpDir, `replacement-real-dir-${stage}`);
+      mkdirSync(replacementRealDir, { recursive: true });
+      writeFileSync(
+        join(replacementRealDir, 'summary.json'),
+        JSON.stringify({
+          runId: `victim-replaced-inode-${stage}`,
+          project: 'krdn/gon-stock03',
+          initialScore: 45,
+          finalScore: 99,
+        }),
+        'utf8',
+      );
+
+      let swapped = false;
+      const runs = readLocalRsiRuns({
+        rsiDir: rsiRoot,
+        onProbeForTest: (curStage, ctx) => {
+          if (!swapped && curStage === stage && ctx.entryName === 'rsi-20261203-z-victim') {
+            swapped = true;
+            renameSync(ctx.runDir, `${ctx.runDir}-old`);
+            renameSync(replacementRealDir, ctx.runDir);
+          }
+        },
+      });
+
+      assert.equal(swapped, true);
+      assert.equal(
+        runs.length,
+        1,
+        `stage=${stage}: 다른 디렉터리 inode로 교체된 run 디렉터리 데이터는 폐기·거부되어야 합니다.`,
+      );
+      assert.equal(runs[0]!.runId, `clean-inode-${stage}`);
+    }
+
+    // (3) 열린 fd 대상 파일(summary.json)이 after_open / after_read 시점에 새 파일 inode 또는 심링크로 교체될 때 즉시 폐기·거부
+    for (const mode of ['new_file_inode', 'file_symlink'] as const) {
+      for (const stage of ['after_open', 'after_read'] as const) {
+        const rsiRoot = join(tmpDir, `rsi-file-swap-${mode}-${stage}`);
+        mkdirSync(rsiRoot, { recursive: true });
+
+        const targetRunDir = join(rsiRoot, 'rsi-20261203-file-victim');
+        mkdirSync(targetRunDir, { recursive: true });
+        writeFileSync(
+          join(targetRunDir, 'summary.json'),
+          JSON.stringify({
+            runId: `file-victim-${mode}-${stage}`,
+            project: 'krdn/gon-stock03',
+            initialScore: 50,
+            finalScore: 60,
+          }),
+          'utf8',
+        );
+
+        let swapped = false;
+        const runs = readLocalRsiRuns({
+          rsiDir: rsiRoot,
+          onProbeForTest: (curStage, ctx) => {
+            if (!swapped && curStage === stage && ctx.fileName === 'summary.json') {
+              swapped = true;
+              unlinkSync(ctx.filePath);
+              if (mode === 'file_symlink') {
+                symlinkSync(join(outsideSpoofDir, 'summary.json'), ctx.filePath);
+              } else {
+                writeFileSync(
+                  ctx.filePath,
+                  JSON.stringify({
+                    runId: 'swapped-new-inode',
+                    project: 'krdn/gon-stock03',
+                    initialScore: 50,
+                    finalScore: 95,
+                  }),
+                  'utf8',
+                );
+              }
+            }
+          },
+        });
+
+        assert.equal(swapped, true);
+        assert.deepEqual(
+          runs,
+          [],
+          `mode=${mode}, stage=${stage}: 열린 fd와 대상 경로의 (dev, ino) 불일치 감지 시 즉시 폐기되어야 합니다.`,
+        );
+      }
+    }
+
+    // (4) 최상위 rsiDir 루트 디렉터리가 읽기 도중 다른 디렉터리 inode로 교체될 때 전체 순회 즉시 중단·거부
+    const rootSwapPath = join(tmpDir, 'rsi-root-swap');
+    mkdirSync(rootSwapPath, { recursive: true });
+    const subInRoot = join(rootSwapPath, 'rsi-20261203-sub');
+    mkdirSync(subInRoot, { recursive: true });
+    writeFileSync(
+      join(subInRoot, 'summary.json'),
+      JSON.stringify({
+        runId: 'root-swap-victim',
+        project: 'krdn/gon-stock03',
+        initialScore: 50,
+        finalScore: 60,
+      }),
+      'utf8',
+    );
+    const otherRootDir = join(tmpDir, 'other-root-replacement');
+    mkdirSync(otherRootDir, { recursive: true });
+
+    const rootSwappedRuns = readLocalRsiRuns({
+      rsiDir: rootSwapPath,
+      onProbeForTest: (curStage) => {
+        if (curStage === 'after_open' && existsSync(otherRootDir)) {
+          renameSync(rootSwapPath, `${rootSwapPath}-moved`);
+          renameSync(otherRootDir, rootSwapPath);
+        }
+      },
+    });
+    assert.deepEqual(rootSwappedRuns, []);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
