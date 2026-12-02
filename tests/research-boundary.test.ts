@@ -83,11 +83,15 @@ const FORBIDDEN_TARGET_MODULES = new Set([
   'server/store.ts',
   'server/engine.ts',
   'server/http.ts',
+  'server/trading-plans.ts',
 ]);
 
-/** 실전 KIS 호스트 차단용 핵심 토큰(테스트 소스 자체 오염 방지를 위해 분리 정의). */
+/** 실전 및 모의 KIS 호스트 차단용 핵심 토큰(테스트 소스 자체 오염 방지를 위해 분리 정의). */
 const LIVE_HOST_BRAND = ['korea', 'investment'].join('');
 const LIVE_HOST_PORT = ['94', '43'].join('');
+const PAPER_HOST_TOKEN = ['openapi', 'vts'].join('');
+const PAPER_HOST_PORT = ['294', '43'].join('');
+const FORBIDDEN_DRAFT_FN = ['save', 'Trading', 'Draft'].join('');
 
 const RESOLVABLE_EXTENSIONS = ['.ts', '.mts', '.tsx', '.js', '.mjs', '.cjs'] as const;
 
@@ -993,4 +997,215 @@ console.log(JSON.stringify({
   } finally {
     rmSync(sandboxDir, { recursive: true, force: true });
   }
+});
+
+/** server/research/**에서 허용하는 Node 내장 모듈 화이트리스트. */
+const ALLOWED_RESEARCH_SERVER_BUILTINS = new Set([
+  'node:crypto',
+  'node:fs',
+  'node:http',
+  'node:os',
+  'node:path',
+  'node:sqlite',
+  'node:url',
+  'node:worker_threads',
+]);
+
+/** server/research/**에서 AST 수준으로 차단하는 위험 식별자·호출 목록. */
+const FORBIDDEN_RESEARCH_SERVER_IDENTIFIERS = new Set([
+  'fetch',
+  'require',
+  'createRequire',
+  'eval',
+  'Function',
+  'WebSocket',
+  'XMLHttpRequest',
+  FORBIDDEN_DRAFT_FN,
+]);
+
+/**
+ * server/research/** 단일 모듈 소스에 대해 AST 의존 경계·호스트 토큰·실거래 단계 잠금·saveTradingDraft 부재를 검증한다.
+ */
+function checkResearchServerModuleSource(
+  filePath: string,
+  source: string,
+  options: { checkResolvedFileExists?: boolean } = {},
+): string[] {
+  const checkExists = options.checkResolvedFileExists ?? true;
+  const relFile = relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+  const analysis = analyzeSourceAst(source);
+  const violations: string[] = [];
+
+  if (analysis.nonTopLevelImports > 0) {
+    violations.push(`${relFile}: 정적 import 문은 파일 최상단에만 배치해야 합니다.`);
+  }
+  if (analysis.nonErasableFindings.length > 0) {
+    violations.push(`${relFile}: 비-erasable 문법 발견(${analysis.nonErasableFindings.join(', ')}).`);
+  }
+  for (const finding of analysis.liveHostFindings) {
+    violations.push(`${relFile}: ${finding}`);
+  }
+
+  const lower = source.toLowerCase();
+  if (lower.includes(PAPER_HOST_TOKEN)) {
+    violations.push(`${relFile}: KIS 모의 호스트 토큰('${PAPER_HOST_TOKEN}')이 포함되어 있습니다.`);
+  }
+  if (new RegExp(`(?:^|[^\\d])${PAPER_HOST_PORT}(?:$|[^\\d])`).test(source)) {
+    violations.push(`${relFile}: KIS 모의 포트('${PAPER_HOST_PORT}')가 포함되어 있습니다.`);
+  }
+  if (source.includes(FORBIDDEN_DRAFT_FN)) {
+    violations.push(`${relFile}: 금지된 운영 원장 쓰기 식별자('${FORBIDDEN_DRAFT_FN}')가 포함되어 있습니다.`);
+  }
+
+  walkAst(analysis.ast, (node) => {
+    if (
+      node.type === 'Identifier' &&
+      typeof node.name === 'string' &&
+      FORBIDDEN_RESEARCH_SERVER_IDENTIFIERS.has(node.name)
+    ) {
+      violations.push(`${relFile}: 금지 식별자 '${node.name}'`);
+    }
+    if (node.type === 'Literal' && typeof node.value === 'string') {
+      const litVal = node.value;
+      if (litVal === 'live') {
+        violations.push(`${relFile}: 금지된 PromotionStage 문자열 리터럴 'live'가 발견되었습니다.`);
+      }
+      if (litVal.toLowerCase().includes(PAPER_HOST_TOKEN) || litVal.includes(PAPER_HOST_PORT)) {
+        violations.push(`${relFile}: 문자열 리터럴에 KIS 모의 호스트/포트가 포함되어 있습니다.`);
+      }
+      if (litVal.includes(FORBIDDEN_DRAFT_FN)) {
+        violations.push(`${relFile}: 문자열 리터럴에 '${FORBIDDEN_DRAFT_FN}'가 포함되어 있습니다.`);
+      }
+      if (/CHECK\s*\(\s*(?:recommended_)?stage\s+IN\s*\([^)]*'live'/i.test(litVal)) {
+        violations.push(`${relFile}: SQLite CHECK 제약에 'live' 단계가 포함되어 있습니다.`);
+      }
+    }
+    if (node.type === 'TemplateLiteral') {
+      const joined = tryEvalStaticString(node);
+      if (joined !== null) {
+        if (/CHECK\s*\(\s*(?:recommended_)?stage\s+IN\s*\([^)]*'live'/i.test(joined)) {
+          violations.push(`${relFile}: SQLite CHECK 제약에 'live' 단계가 포함되어 있습니다.`);
+        }
+        if (joined.toLowerCase().includes(PAPER_HOST_TOKEN) || joined.includes(PAPER_HOST_PORT)) {
+          violations.push(`${relFile}: 템플릿 리터럴에 KIS 모의 호스트/포트가 포함되어 있습니다.`);
+        }
+      }
+    }
+  });
+
+  for (const entry of analysis.specifiers) {
+    if (entry.kind === 'dynamic_import') {
+      violations.push(`${relFile}: 동적 import()는 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.kind === 'require') {
+      violations.push(`${relFile}: require() 호출은 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+
+    if (entry.specifier.startsWith('node:')) {
+      if (!ALLOWED_RESEARCH_SERVER_BUILTINS.has(entry.specifier)) {
+        violations.push(`${relFile}: 허용되지 않은 Node 내장 모듈('${entry.specifier}')입니다.`);
+      }
+      continue;
+    }
+
+    if (!entry.specifier.startsWith('./') && !entry.specifier.startsWith('../')) {
+      violations.push(`${relFile}: bare import가 금지됩니다('${entry.specifier}').`);
+      continue;
+    }
+
+    if (!entry.specifier.endsWith('.ts')) {
+      violations.push(`${relFile}: 상대 import/export에는 .ts 확장자를 명시해야 합니다('${entry.specifier}').`);
+    }
+
+    const candidatePath = resolve(dirname(filePath), entry.specifier);
+    const inResearchDir = isPathInsideDir(candidatePath, RESEARCH_SERVER_DIR);
+    const inQuantDir = isPathInsideDir(candidatePath, QUANT_DIR);
+    if (!inResearchDir && !inQuantDir) {
+      violations.push(
+        `${relFile}: server/research 및 shared/quant 외부 경로를 참조할 수 없습니다('${entry.specifier}' -> ${relative(REPO_ROOT, candidatePath)}).`,
+      );
+      continue;
+    }
+
+    if (checkExists) {
+      const resolved = resolveRelativeModuleStrict(filePath, entry.specifier);
+      if (resolved === null) {
+        violations.push(`${relFile}: 상대 모듈 해석 실패('${entry.specifier}').`);
+      } else {
+        const relTarget = relative(REPO_ROOT, resolved).replaceAll('\\', '/');
+        if (FORBIDDEN_TARGET_MODULES.has(relTarget)) {
+          violations.push(`${relFile}: 금지 모듈 직접 참조(${relTarget}).`);
+        }
+      }
+    }
+  }
+
+  return Array.from(new Set(violations));
+}
+
+test('server/research/** 전 모듈은 금지 운영 모듈·saveTradingDraft·KIS 실전/모의 호스트·live 단계가 0건이고 erasable TS를 만족한다', () => {
+  const researchFiles = collectTsFiles(RESEARCH_SERVER_DIR);
+  assert.ok(researchFiles.length >= 8, `server/research에 최소 8개의 TS 모듈이 존재해야 합니다(현재 ${researchFiles.length}개).`);
+
+  for (const file of researchFiles) {
+    const source = readFileSync(file, 'utf8');
+    const violations = checkResearchServerModuleSource(file, source, {
+      checkResolvedFileExists: true,
+    });
+    assert.deepEqual(
+      violations,
+      [],
+      `${relative(REPO_ROOT, file)} 연구 서버 경계 위반:\n${violations.join('\n')}`,
+    );
+  }
+
+  const transitiveViolations = checkTransitiveImportGraph(researchFiles);
+  assert.deepEqual(
+    transitiveViolations,
+    [],
+    `server/research 전이 import 그래프 위반: ${transitiveViolations.join(', ')}`,
+  );
+});
+
+test('.gitignore에 .local/ 또는 .local/research.sqlite 격리 규칙이 등재되어 있다', () => {
+  const gitignorePath = join(REPO_ROOT, '.gitignore');
+  const lines = readFileSync(gitignorePath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+
+  const hasLocalIgnore = lines.some(
+    (line) =>
+      line === '.local/' ||
+      line === '.local' ||
+      line === '/.local/' ||
+      line.startsWith('.local/research.sqlite'),
+  );
+  assert.equal(hasLocalIgnore, true, '.gitignore에 .local/ 또는 .local/research.sqlite 항목이 필수입니다.');
+});
+
+test('server/research/** 음성(negative) 경계 검증: saveTradingDraft · server/kis · 모의/실전 호스트 · live 리터럴 우회를 AST 검사기가 즉시 거부한다', () => {
+  const dummyResearchFile = join(RESEARCH_SERVER_DIR, '_adversarial_research_probe.ts');
+  const adversarialSource = `
+    import { createRequire } from 'node:module';
+    import { ${FORBIDDEN_DRAFT_FN} } from '../trading-plans.ts';
+    const vtsUrl = 'https://${PAPER_HOST_TOKEN}.${LIVE_HOST_BRAND}.com:${PAPER_HOST_PORT}';
+    const badStage = 'live';
+    export async function bypass(p: string) {
+      const dyn = await import('../kis.ts');
+      return [createRequire, ${FORBIDDEN_DRAFT_FN}, vtsUrl, badStage, dyn, p];
+    }
+  `;
+  const violations = checkResearchServerModuleSource(dummyResearchFile, adversarialSource, {
+    checkResolvedFileExists: false,
+  });
+  assert.ok(violations.some((v) => v.includes(FORBIDDEN_DRAFT_FN)), 'saveTradingDraft 탐지 누락');
+  assert.ok(violations.some((v) => v.includes('trading-plans.ts') || v.includes('외부 경로')), 'trading-plans 외부 참조 차단 누락');
+  assert.ok(violations.some((v) => v.includes(PAPER_HOST_TOKEN)), '모의 KIS 호스트 차단 누락');
+  assert.ok(violations.some((v) => v.includes(LIVE_HOST_BRAND)), '실전 KIS 호스트 차단 누락');
+  assert.ok(violations.some((v) => v.includes("'live'")), 'live 리터럴 차단 누락');
+  assert.ok(violations.some((v) => v.includes('동적 import')), '동적 import 차단 누락');
+  assert.ok(violations.some((v) => v.includes('createRequire')), 'createRequire 차단 누락');
 });
