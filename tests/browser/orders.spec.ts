@@ -1621,8 +1621,10 @@ test('PR-2 R2 non-200 2xx(202) returns unconfirmed without retry, and submit dis
 });
 
 test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outcome (503 fail vs 200 ok)', async ({ page }) => {
-  await page.clock.install();
-  let stateNow = Date.now();
+  const baseTime = Date.UTC(2026, 10, 30, 1, 0, 0);
+  await page.clock.install({ time: baseTime });
+  await page.clock.pauseAt(baseTime + 1000);
+  let stateNow = baseTime + 1000;
   let stateRev = 1;
   const order = {
     id: 'demo-r2-race',
@@ -1704,9 +1706,12 @@ test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outco
     await page.getByRole('button', { name: '정정 확인', exact: true }).click();
     await expect.poll(() => postRefreshCount).toBe(1);
     await page.clock.fastForward(3100);
-    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
-    // 2차 추월 GET(503)이 브라우저 DOM에 반영된 뒤 1차 GET을 해제해 outcome === 'ignored'를 결정적으로 고정한다.
+    await expect.poll(() => postRefreshCount).toBe(2);
+    // 2차 추월 GET(503)이 브라우저 DOM에 반영된 뒤에도 1차 GET 해제 전에는 액션 피드백과 실패 경고가 아직 확정되지 않았음을 검증한다.
     await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: '정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다' })).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
     for (const resolve of heldResolvers.splice(0)) resolve();
     armed = false;
     await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
@@ -1723,9 +1728,12 @@ test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outco
     await page.getByRole('button', { name: '정정 확인', exact: true }).click();
     await expect.poll(() => postRefreshCount).toBe(1);
     await page.clock.fastForward(3100);
-    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
-    // 2차 추월 GET(200)이 브라우저 DOM에 반영된 뒤 1차 GET을 해제해 outcome === 'ignored'를 결정적으로 고정한다.
+    await expect.poll(() => postRefreshCount).toBe(2);
+    // 2차 추월 GET(200)이 브라우저 DOM에 반영된 뒤에도 1차 GET 해제 전에는 액션 피드백과 실패 경고가 아직 확정되지 않았음을 검증한다.
     await expect(table).toContainText('72,000원');
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: '정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다' })).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
     for (const resolve of heldResolvers.splice(0)) resolve();
     armed = false;
     await expect(page.locator('.orders-action-feedback.is-success')).toContainText('미체결 데모 주문을 정정했습니다.');
@@ -1737,9 +1745,10 @@ test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outco
 });
 
 test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (200 ok recovery vs 503 chained fail)', async ({ page }) => {
-  let stateNow = Date.now();
-  await page.clock.install({ time: stateNow });
-  await page.clock.pauseAt(stateNow);
+  const baseTime = Date.UTC(2026, 10, 30, 1, 0, 0);
+  await page.clock.install({ time: baseTime });
+  await page.clock.pauseAt(baseTime + 1000);
+  let stateNow = baseTime + 1000;
   let stateRev = 1;
   const order = {
     id: 'demo-r3-early-fail-race',
@@ -1767,6 +1776,7 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
   let scenario: 'normal' | 's1-fail-s2-ok' | 's1-fail-s2-fail' = 'normal';
   let armed = false;
   let postRefreshCount = 0;
+  let unexpectedRefreshIndices: number[] = [];
   let s1Resolver: (() => void) | null = null;
   let s2Resolver: (() => void) | null = null;
 
@@ -1791,11 +1801,9 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
       }
       return;
     }
-    if (scenario === 's1-fail-s2-ok') {
-      await route.fulfill({ json: makeFreshState() });
-    } else {
-      await route.fulfill({ status: 503, json: {} });
-    }
+    // 예상 외 3차 이후 GET은 200으로 숨기지 않고 명시적으로 기록·실패시켜 추가 재시도 회귀를 차단한다.
+    unexpectedRefreshIndices.push(myIndex);
+    await route.fulfill({ status: 500, json: { error: `unexpected extra /api/state #${myIndex}` } });
   });
 
   await page.route('**/api/orders/revise', async route => {
@@ -1803,6 +1811,7 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     order.price = req.price;
     order.qty = req.qty;
     postRefreshCount = 0;
+    unexpectedRefreshIndices = [];
     s1Resolver = null;
     s2Resolver = null;
     armed = true;
@@ -1835,6 +1844,8 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     s1Resolver = null;
     releaseS1Ok();
     await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
 
     // S1 실패 처리 완료 후 진행 중인 S2(200 OK)를 해제한다.
     const releaseS2Ok = s2Resolver!;
@@ -1846,6 +1857,8 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(table).toContainText('71,000원');
     await expect(page.getByRole('button', { name: '다시 확인' })).toHaveCount(0);
+    expect(postRefreshCount).toBe(2);
+    expect(unexpectedRefreshIndices).toEqual([]);
 
     // 시나리오 2: S1(503) 실패 처리 후 진행 중인 S2도 503으로 연쇄 실패하면 fail-closed 경고를 유지한다.
     await expect(reviseBtn).toBeEnabled();
@@ -1862,6 +1875,7 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     releaseS1Fail();
     await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
     await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
 
     const releaseS2Fail = s2Resolver!;
     s2Resolver = null;
@@ -1871,6 +1885,8 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
     await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
     await expect(page.locator('.orders-action-feedback.is-success')).toHaveCount(0);
     await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
+    expect(postRefreshCount).toBe(2);
+    expect(unexpectedRefreshIndices).toEqual([]);
   } finally {
     armed = false;
     const pendingS1 = s1Resolver as (() => void) | null;

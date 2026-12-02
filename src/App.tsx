@@ -168,6 +168,7 @@ export default function App() {
     if (outcome === 'ok' || outcome === 'restarted') return outcome;
 
     let lastWaitedSeq = minSeq;
+    // 연쇄 추월·폴링 중첩 시 무한 대기를 막기 위해 후속 inFlight 대기는 최대 3회로 제한한다.
     for (let attempt = 0; attempt < 3; attempt++) {
       let latestPendingSeq = -1;
       let latestPending: Promise<'ok' | 'restarted' | 'failed' | 'ignored'> | null = null;
@@ -185,6 +186,7 @@ export default function App() {
       }
     }
 
+    // 최대 3회 대기 상한 초과 후에도 최신 성공 관측이 확정되지 않으면 fail-closed로 'failed'(최신 상태 미확인 경고)를 반환한다.
     if (refreshTracker.current.appliedSeq >= minSeq && refreshTracker.current.appliedOutcome !== null) {
       return refreshTracker.current.appliedOutcome;
     }
