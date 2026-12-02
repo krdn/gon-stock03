@@ -10,7 +10,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { createTrainBenchmarkUniverse } from '../../shared/quant/benchmark-data.ts';
 import {
   MIN_RAW_EXECUTION_SAMPLES,
-  calcSellTax,
 } from '../../shared/quant/friction.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
 import type {
@@ -86,6 +85,15 @@ interface RawStoredBarRow {
   low: number;
   close: number;
   volume: number;
+  adjustmentFactor?: number;
+}
+
+export interface ObservedDbStatSnapshot {
+  mtimeMs: number;
+  size: number;
+  walMtimeMs: number;
+  walSize: number;
+  stateKey: string;
 }
 
 interface RawMasterInstrumentRow {
@@ -108,20 +116,23 @@ const observedDatasetCache = new Map<string, CachedObservedDatasetEntry>();
 let observedCacheHits = 0;
 let observedCacheMisses = 0;
 let observedCacheParses = 0;
+let observedCacheRaceSkips = 0;
 
 /**
- * 관측 일봉 요약 캐시 적중/미적중/파싱 통계를 반환한다.
+ * 관측 일봉 요약 캐시 적중/미적중/파싱/레이스 생략 통계를 반환한다.
  */
 export function getObservedDatasetCacheStats(): {
   hits: number;
   misses: number;
   parses: number;
+  skippedRaceWrites: number;
   cachedPaths: number;
 } {
   return {
     hits: observedCacheHits,
     misses: observedCacheMisses,
     parses: observedCacheParses,
+    skippedRaceWrites: observedCacheRaceSkips,
     cachedPaths: observedDatasetCache.size,
   };
 }
@@ -134,20 +145,47 @@ export function clearObservedDatasetCache(): void {
   observedCacheHits = 0;
   observedCacheMisses = 0;
   observedCacheParses = 0;
+  observedCacheRaceSkips = 0;
 }
 
-function buildObservedFileStateKey(
-  absDbPath: string,
-  dbMtimeMs: number,
-  dbSize: number,
-): string | null {
-  const walStat = lstatSync(`${absDbPath}-wal`, { throwIfNoEntry: false });
-  if (walStat?.isSymbolicLink()) {
+function captureObservedDbStatSnapshot(absDbPath: string): ObservedDbStatSnapshot | null {
+  const dbStat = lstatSync(absDbPath, { throwIfNoEntry: false });
+  if (!dbStat || dbStat.isSymbolicLink() || !dbStat.isFile()) {
     return null;
   }
-  const walMtimeMs = walStat && walStat.isFile() ? walStat.mtimeMs : -1;
-  const walSize = walStat && walStat.isFile() ? walStat.size : -1;
-  return JSON.stringify([absDbPath, dbMtimeMs, dbSize, walMtimeMs, walSize]);
+  const walStat = lstatSync(`${absDbPath}-wal`, { throwIfNoEntry: false });
+  if (walStat && (walStat.isSymbolicLink() || !walStat.isFile())) {
+    return null;
+  }
+  const walMtimeMs = walStat ? walStat.mtimeMs : -1;
+  const walSize = walStat ? walStat.size : -1;
+  const stateKey = JSON.stringify([
+    absDbPath,
+    dbStat.mtimeMs,
+    dbStat.size,
+    walMtimeMs,
+    walSize,
+  ]);
+  return {
+    mtimeMs: dbStat.mtimeMs,
+    size: dbStat.size,
+    walMtimeMs,
+    walSize,
+    stateKey,
+  };
+}
+
+function isSameObservedStatSnapshot(
+  beforeStat: ObservedDbStatSnapshot,
+  afterStat: ObservedDbStatSnapshot | null,
+): boolean {
+  return (
+    afterStat !== null &&
+    beforeStat.mtimeMs === afterStat.mtimeMs &&
+    beforeStat.size === afterStat.size &&
+    beforeStat.walMtimeMs === afterStat.walMtimeMs &&
+    beforeStat.walSize === afterStat.walSize
+  );
 }
 
 /**
@@ -261,12 +299,13 @@ function parseValidBar(rawBody: string, seenDates: Set<string>): Bar | null {
 
 /**
  * 운영 `workspace.sqlite`를 오직 `readOnly: true` 모드로 열어 관측 일봉 시리즈를 구성한다.
- * - `(workspaceDbPath, mtimeMs, size, walMtimeMs, walSize)` 키 기반 캐시로 동일 상태 재파싱을 방지한다.
+ * - 읽기 직전 `beforeStat(mtimeMs, size, walMtimeMs, walSize)`과 읽기 직후 `afterStat`을 대조하여
+ *   읽기 도중 외부 커밋이 발생한 경우 stale 데이터를 새 WAL 키로 캐싱하지 않고 캐시 저장을 생략한다.
  * - 파일이 없거나 `:memory:`이거나 테이블/데이터가 없으면 파일을 일절 생성하지 않고 정상 빈 요약을 반환한다.
  */
 export function loadObservedDailyDataset(
   workspaceDbPath: string,
-  options: { bypassCache?: boolean } = {},
+  options: { bypassCache?: boolean; onBeforeAfterStatForTest?: () => void } = {},
 ): LoadedResearchDataset {
   if (
     typeof workspaceDbPath !== 'string' ||
@@ -277,21 +316,15 @@ export function loadObservedDailyDataset(
   }
 
   const absDbPath = path.resolve(workspaceDbPath.trim());
-  const st = lstatSync(absDbPath, { throwIfNoEntry: false });
-  if (!st || st.isSymbolicLink() || !st.isFile()) {
-    observedDatasetCache.delete(absDbPath);
-    return buildEmptyObservedDataset();
-  }
-
-  const stateKey = buildObservedFileStateKey(absDbPath, st.mtimeMs, st.size);
-  if (stateKey === null) {
+  const lookupStat = captureObservedDbStatSnapshot(absDbPath);
+  if (lookupStat === null) {
     observedDatasetCache.delete(absDbPath);
     return buildEmptyObservedDataset();
   }
 
   if (!options.bypassCache) {
     const cached = observedDatasetCache.get(absDbPath);
-    if (cached && cached.stateKey === stateKey) {
+    if (cached && cached.stateKey === lookupStat.stateKey) {
       observedCacheHits += 1;
       observedDatasetCache.delete(absDbPath);
       observedDatasetCache.set(absDbPath, cached);
@@ -312,12 +345,16 @@ export function loadObservedDailyDataset(
     return buildEmptyObservedDataset();
   }
 
-  const storeInCacheAndClone = (loaded: LoadedResearchDataset): LoadedResearchDataset => {
-    const postSt = lstatSync(absDbPath, { throwIfNoEntry: false });
-    const settledKey =
-      postSt && !postSt.isSymbolicLink() && postSt.isFile()
-        ? (buildObservedFileStateKey(absDbPath, postSt.mtimeMs, postSt.size) ?? stateKey)
-        : stateKey;
+  let beforeStat: ObservedDbStatSnapshot | null = null;
+
+  const maybeCacheAfterRead = (loaded: LoadedResearchDataset): void => {
+    options.onBeforeAfterStatForTest?.();
+    const afterStat = captureObservedDbStatSnapshot(absDbPath);
+    if (beforeStat === null || !isSameObservedStatSnapshot(beforeStat, afterStat)) {
+      observedCacheRaceSkips += 1;
+      observedDatasetCache.delete(absDbPath);
+      return;
+    }
 
     if (
       observedDatasetCache.size >= MAX_OBSERVED_CACHE_ENTRIES &&
@@ -329,15 +366,18 @@ export function loadObservedDailyDataset(
       }
     }
     observedDatasetCache.delete(absDbPath);
-    observedDatasetCache.set(absDbPath, { stateKey: settledKey, dataset: loaded });
-    return {
-      summary: structuredClone(loaded.summary),
-      universe: loaded.universe,
-    };
+    observedDatasetCache.set(absDbPath, { stateKey: beforeStat.stateKey, dataset: loaded });
   };
 
   let parsedDataset: LoadedResearchDataset | null = null;
+  let inReadTx = false;
   try {
+    db.exec('BEGIN DEFERRED');
+    inReadTx = true;
+    // 읽기 트랜잭션 스냅샷(WAL read-mark) 획득 직후 · 실제 테이블 조회 직전 스냅샷 측정
+    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+    beforeStat = captureObservedDbStatSnapshot(absDbPath);
+
     const tableRows = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
       .all() as Array<{ name: unknown }>;
@@ -536,23 +576,57 @@ export function loadObservedDailyDataset(
       universe: parsedDataset.universe,
     };
   } finally {
+    if (inReadTx) {
+      try {
+        db.exec('COMMIT');
+      } catch {
+        // 읽기 전용 트랜잭션 종료 예외 무시
+      }
+    }
     db.close();
     if (parsedDataset !== null) {
-      storeInCacheAndClone(parsedDataset);
+      maybeCacheAfterRead(parsedDataset);
     }
+  }
+}
+
+interface StoredRawBarWithFactor {
+  bar: Bar;
+  explicitAdjustmentFactor: number | null;
+}
+
+function parseValidRawBarWithFactor(
+  rawBody: string,
+  seenDates: Set<string>,
+): StoredRawBarWithFactor | null {
+  try {
+    const parsed = JSON.parse(rawBody) as RawStoredBarRow;
+    const valid = parseValidBar(rawBody, seenDates);
+    if (!valid) return null;
+    const explicitAdjustmentFactor =
+      typeof parsed.adjustmentFactor === 'number' &&
+      Number.isFinite(parsed.adjustmentFactor) &&
+      parsed.adjustmentFactor > 0
+        ? parsed.adjustmentFactor
+        : null;
+    return { bar: valid, explicitAdjustmentFactor };
+  } catch {
+    return null;
   }
 }
 
 /**
  * 수정주가(`observed_daily_adjusted`) 유니버스와 서버가 시뮬레이션한 `evalTrades`를 기준으로,
- * 운영 `workspace.sqlite`에 저장된 읽기 전용 원주가(`raw`) 일봉 원장에서만 실행일 대조 증거를 직접 도출한다.
- * 클라이언트 입력은 일절 사용하지 않으며, 원주가 원장이 부재하면 `undefined`를 반환한다.
+ * 운영 `workspace.sqlite`에 실제 독립 원천(`observed_daily_raw` 저장 원가격 + 독립 조정계수 원천 +
+ * 별도 브로커 체결 원장의 명시적 세금 기록)이 모두 존재할 때만 원천 대조 증거를 생성한다.
+ * - 가격 비율(`adjustedPrice / rawPrice`)이나 검증기 자체 세금식으로 값을 합성하는 순환 생성을 일절 금지하며,
+ *   독립 원가격·조정계수·브로커 세금 원천이 하나라도 없으면 `null`(Fail-Closed `MISSING_RAW_EXECUTION_BASIS`)을 반환한다.
  */
 export function deriveServerRawExecutionEvidence(
   workspaceDbPath: string,
   universe: UniverseSeries,
   evalTrades: readonly ExecutionTradeRef[],
-): RawExecutionEvidence | undefined {
+): RawExecutionEvidence | null {
   if (
     universe.datasetKind !== 'observed_daily_adjusted' ||
     evalTrades.length === 0 ||
@@ -560,24 +634,24 @@ export function deriveServerRawExecutionEvidence(
     workspaceDbPath.trim().length === 0 ||
     workspaceDbPath.trim() === ':memory:'
   ) {
-    return undefined;
+    return null;
   }
 
   const absDbPath = path.resolve(workspaceDbPath.trim());
   const st = lstatSync(absDbPath, { throwIfNoEntry: false });
   if (!st || st.isSymbolicLink() || !st.isFile()) {
-    return undefined;
+    return null;
   }
   const walSt = lstatSync(`${absDbPath}-wal`, { throwIfNoEntry: false });
   if (walSt?.isSymbolicLink()) {
-    return undefined;
+    return null;
   }
 
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(absDbPath, { readOnly: true });
   } catch {
-    return undefined;
+    return null;
   }
 
   try {
@@ -586,90 +660,187 @@ export function deriveServerRawExecutionEvidence(
       .all() as Array<{ name: unknown }>;
     const tableNames = new Set(tableRows.map((r) => String(r.name)));
 
-    const rawBarsByCode = new Map<string, { bars: Bar[]; qualityRank: number; to: string }>();
+    if (!tableNames.has('daily_runs') || !tableNames.has('daily_bars')) {
+      return null;
+    }
 
-    if (tableNames.has('daily_runs') && tableNames.has('daily_bars')) {
-      const runRows = db
-        .prepare('SELECT id, body FROM daily_runs ORDER BY rowid DESC')
-        .all() as Array<{ id: unknown; body: unknown }>;
-      const rawRuns: RawDailyRunRow[] = [];
-      for (const row of runRows) {
-        try {
-          const parsed = JSON.parse(String(row.body)) as RawDailyRunRow;
-          if (
-            parsed &&
-            typeof parsed.id === 'string' &&
-            typeof parsed.code === 'string' &&
-            parsed.adjustment === 'raw' &&
-            isEligibleDailyRun(parsed)
-          ) {
-            rawRuns.push({ ...parsed, code: parsed.code.toUpperCase() });
-          }
-        } catch {
-          // 손상 행 무시
-        }
-      }
+    const rawBarsByCode = new Map<
+      string,
+      { entries: StoredRawBarWithFactor[]; qualityRank: number; to: string }
+    >();
 
-      const barStmt = db.prepare(
-        'SELECT date, body FROM daily_bars WHERE run_id = ? ORDER BY date ASC',
-      );
-      for (const run of rawRuns) {
-        const rawBars = barStmt.all(run.id) as Array<{ date: unknown; body: unknown }>;
-        const seenDates = new Set<string>();
-        const parsedBars: Bar[] = [];
-        for (const br of rawBars) {
-          const valid = parseValidBar(String(br.body), seenDates);
-          if (valid) parsedBars.push(valid);
-        }
-        if (parsedBars.length === 0) continue;
-        parsedBars.sort((a, b) => a.date.localeCompare(b.date));
-
-        const qualityRank = run.quality?.state === 'passed' ? 2 : 1;
-        const toStr = String(run.to ?? parsedBars[parsedBars.length - 1]?.date ?? '');
-        const prev = rawBarsByCode.get(run.code);
+    const runRows = db
+      .prepare('SELECT id, body FROM daily_runs ORDER BY rowid DESC')
+      .all() as Array<{ id: unknown; body: unknown }>;
+    const rawRuns: RawDailyRunRow[] = [];
+    for (const row of runRows) {
+      try {
+        const parsed = JSON.parse(String(row.body)) as RawDailyRunRow;
         if (
-          !prev ||
-          qualityRank > prev.qualityRank ||
-          (qualityRank === prev.qualityRank && parsedBars.length > prev.bars.length) ||
-          (qualityRank === prev.qualityRank &&
-            parsedBars.length === prev.bars.length &&
-            toStr > prev.to)
+          parsed &&
+          typeof parsed.id === 'string' &&
+          typeof parsed.code === 'string' &&
+          parsed.adjustment === 'raw' &&
+          isEligibleDailyRun(parsed)
         ) {
-          rawBarsByCode.set(run.code, { bars: parsedBars, qualityRank, to: toStr });
+          rawRuns.push({ ...parsed, code: parsed.code.toUpperCase() });
         }
+      } catch {
+        // 손상 행 무시
       }
     }
 
-    if (rawBarsByCode.size === 0 && tableNames.has('morning_daily_bars')) {
-      const rows = db
-        .prepare('SELECT code, date, body FROM morning_daily_bars ORDER BY code ASC, date ASC')
-        .all() as Array<{ code: unknown; date: unknown; body: unknown }>;
-      const grouped = new Map<string, { seen: Set<string>; bars: Bar[] }>();
-      for (const row of rows) {
-        const code = String(row.code ?? '').toUpperCase();
-        if (!/^[0-9A-Z]{6}$/.test(code)) continue;
-        let bucket = grouped.get(code);
-        if (!bucket) {
-          bucket = { seen: new Set<string>(), bars: [] };
-          grouped.set(code, bucket);
-        }
-        const valid = parseValidBar(String(row.body), bucket.seen);
-        if (valid) bucket.bars.push(valid);
+    const barStmt = db.prepare(
+      'SELECT date, body FROM daily_bars WHERE run_id = ? ORDER BY date ASC',
+    );
+    for (const run of rawRuns) {
+      const rawBars = barStmt.all(run.id) as Array<{ date: unknown; body: unknown }>;
+      const seenDates = new Set<string>();
+      const parsedEntries: StoredRawBarWithFactor[] = [];
+      for (const br of rawBars) {
+        const validEntry = parseValidRawBarWithFactor(String(br.body), seenDates);
+        if (validEntry) parsedEntries.push(validEntry);
       }
-      for (const [code, bucket] of grouped.entries()) {
-        if (bucket.bars.length > 0) {
-          bucket.bars.sort((a, b) => a.date.localeCompare(b.date));
-          rawBarsByCode.set(code, {
-            bars: bucket.bars,
-            qualityRank: 1,
-            to: bucket.bars[bucket.bars.length - 1]!.date,
-          });
-        }
+      if (parsedEntries.length === 0) continue;
+      parsedEntries.sort((a, b) => a.bar.date.localeCompare(b.bar.date));
+
+      const qualityRank = run.quality?.state === 'passed' ? 2 : 1;
+      const toStr = String(
+        run.to ?? parsedEntries[parsedEntries.length - 1]?.bar.date ?? '',
+      );
+      const prev = rawBarsByCode.get(run.code);
+      if (
+        !prev ||
+        qualityRank > prev.qualityRank ||
+        (qualityRank === prev.qualityRank && parsedEntries.length > prev.entries.length) ||
+        (qualityRank === prev.qualityRank &&
+          parsedEntries.length === prev.entries.length &&
+          toStr > prev.to)
+      ) {
+        rawBarsByCode.set(run.code, { entries: parsedEntries, qualityRank, to: toStr });
       }
     }
 
     if (rawBarsByCode.size === 0) {
-      return undefined;
+      return null;
+    }
+
+    // 독립 기업행위 조정계수 테이블 조회(존재 시)
+    const independentFactorByCodeDate = new Map<string, number>();
+    if (tableNames.has('corporate_action_factors')) {
+      const factorCols = db
+        .prepare('PRAGMA table_info(corporate_action_factors)')
+        .all() as Array<{ name: unknown }>;
+      const colSet = new Set(factorCols.map((c) => String(c.name)));
+      if (colSet.has('code') && colSet.has('date') && colSet.has('adjustment_factor')) {
+        const fRows = db
+          .prepare('SELECT code, date, adjustment_factor FROM corporate_action_factors')
+          .all() as Array<{ code: unknown; date: unknown; adjustment_factor: unknown }>;
+        for (const r of fRows) {
+          const factor = Number(r.adjustment_factor);
+          if (
+            typeof r.code === 'string' &&
+            typeof r.date === 'string' &&
+            Number.isFinite(factor) &&
+            factor > 0
+          ) {
+            independentFactorByCodeDate.set(`${r.code.toUpperCase()}::${r.date}`, factor);
+          }
+        }
+      }
+    }
+
+    // 별도 브로커 체결·세금 원장 멀티셋 조회(합성 계산 금지, 기록된 세금 숫자 필드만 인정)
+    const brokerTaxQueueByTradeKey = new Map<string, number[]>();
+    const appendBrokerTaxRecord = (
+      date: unknown,
+      code: unknown,
+      side: unknown,
+      qty: unknown,
+      recordedTax: unknown,
+    ) => {
+      if (
+        typeof date !== 'string' ||
+        !/^\d{8}$/.test(date) ||
+        typeof code !== 'string' ||
+        code.trim().length === 0 ||
+        (side !== 'buy' && side !== 'sell') ||
+        typeof qty !== 'number' ||
+        !Number.isSafeInteger(qty) ||
+        qty <= 0 ||
+        typeof recordedTax !== 'number' ||
+        !Number.isFinite(recordedTax) ||
+        recordedTax < 0
+      ) {
+        return;
+      }
+      const key = JSON.stringify([date, code.trim().toUpperCase(), side, qty]);
+      const bucket = brokerTaxQueueByTradeKey.get(key);
+      if (bucket) {
+        bucket.push(recordedTax);
+      } else {
+        brokerTaxQueueByTradeKey.set(key, [recordedTax]);
+      }
+    };
+
+    if (tableNames.has('broker_executions')) {
+      const bCols = db
+        .prepare('PRAGMA table_info(broker_executions)')
+        .all() as Array<{ name: unknown }>;
+      const bColSet = new Set(bCols.map((c) => String(c.name)));
+      if (
+        bColSet.has('date') &&
+        bColSet.has('code') &&
+        bColSet.has('side') &&
+        bColSet.has('qty') &&
+        bColSet.has('reported_sell_tax')
+      ) {
+        const bRows = db
+          .prepare(
+            'SELECT date, code, side, qty, reported_sell_tax FROM broker_executions ORDER BY rowid ASC',
+          )
+          .all() as Array<{
+          date: unknown;
+          code: unknown;
+          side: unknown;
+          qty: unknown;
+          reported_sell_tax: unknown;
+        }>;
+        for (const r of bRows) {
+          appendBrokerTaxRecord(r.date, r.code, r.side, r.qty, r.reported_sell_tax);
+        }
+      }
+    }
+
+    if (tableNames.has('paper_orders')) {
+      const pRows = db
+        .prepare('SELECT body FROM paper_orders ORDER BY rowid ASC')
+        .all() as Array<{ body: unknown }>;
+      for (const r of pRows) {
+        try {
+          const parsed = JSON.parse(String(r.body)) as Record<string, unknown>;
+          if (!parsed || parsed.status !== 'filled') continue;
+          const recordedTax =
+            parsed.reportedSellTax ?? parsed.sellTax ?? parsed.tax;
+          const filledQty =
+            typeof parsed.filled === 'number' && parsed.filled > 0
+              ? parsed.filled
+              : parsed.qty;
+          appendBrokerTaxRecord(
+            parsed.tradeDate,
+            parsed.code,
+            parsed.side,
+            filledQty,
+            recordedTax,
+          );
+        } catch {
+          // 손상 행 무시
+        }
+      }
+    }
+
+    if (brokerTaxQueueByTradeKey.size === 0) {
+      return null;
     }
 
     const assetMap = new Map(
@@ -683,20 +854,18 @@ export function deriveServerRawExecutionEvidence(
     );
     const rawLookup = new Map<
       string,
-      { bars: Bar[]; idxByDate: Map<string, number> }
+      { entries: StoredRawBarWithFactor[]; idxByDate: Map<string, number> }
     >();
     for (const [code, entry] of rawBarsByCode.entries()) {
       const idxByDate = new Map<string, number>();
-      for (let i = 0; i < entry.bars.length; i++) {
-        idxByDate.set(entry.bars[i]!.date, i);
+      for (let i = 0; i < entry.entries.length; i++) {
+        idxByDate.set(entry.entries[i]!.bar.date, i);
       }
-      rawLookup.set(code, { bars: entry.bars, idxByDate });
+      rawLookup.set(code, { entries: entry.entries, idxByDate });
     }
 
-    const targetSampleCap = Math.max(
-      MIN_RAW_EXECUTION_SAMPLES,
-      Math.min(32, evalTrades.length),
-    );
+    const requiredSamples = Math.min(MIN_RAW_EXECUTION_SAMPLES, evalTrades.length);
+    const targetSampleCap = Math.max(requiredSamples, Math.min(32, evalTrades.length));
     const samples: RawExecutionCheckSample[] = [];
 
     for (const tr of evalTrades) {
@@ -709,16 +878,32 @@ export function deriveServerRawExecutionEvidence(
       const rawIdx = rawInfo.idxByDate.get(tr.date);
       if (!adjBar || rawIdx === undefined || rawIdx <= 0) continue;
 
-      const rawBar = rawInfo.bars[rawIdx]!;
-      const prevRawBar = rawInfo.bars[rawIdx - 1]!;
-      const rawPrice = rawBar.open;
+      const rawEntry = rawInfo.entries[rawIdx]!;
+      const prevRawEntry = rawInfo.entries[rawIdx - 1]!;
+      const rawPrice = rawEntry.bar.open;
       const adjustedPrice = adjBar.open;
-      const prevRawClose = prevRawBar.close;
+      const prevRawClose = prevRawEntry.bar.close;
       if (rawPrice <= 0 || adjustedPrice <= 0 || prevRawClose <= 0) continue;
 
-      const adjustmentFactor = adjustedPrice / rawPrice;
-      const reportedSellTax =
-        tr.side === 'sell' ? calcSellTax(rawPrice * tr.qty, assetInfo.isEtf) : 0;
+      // 독립 원천의 조정계수만 허용(비율 나눗셈 합성 금지)
+      const independentAdjustmentFactor =
+        independentFactorByCodeDate.get(`${tr.code}::${tr.date}`) ??
+        rawEntry.explicitAdjustmentFactor;
+      if (
+        typeof independentAdjustmentFactor !== 'number' ||
+        !Number.isFinite(independentAdjustmentFactor) ||
+        independentAdjustmentFactor <= 0
+      ) {
+        continue;
+      }
+
+      // 별도 브로커 원장에 기록된 독립 세금 값만 소비(calcSellTax 합성 금지)
+      const tradeKey = JSON.stringify([tr.date, tr.code, tr.side, tr.qty]);
+      const taxQueue = brokerTaxQueueByTradeKey.get(tradeKey);
+      if (!taxQueue || taxQueue.length === 0) {
+        continue;
+      }
+      const reportedSellTax = taxQueue.shift()!;
 
       samples.push({
         date: tr.date,
@@ -727,14 +912,16 @@ export function deriveServerRawExecutionEvidence(
         isEtf: assetInfo.isEtf,
         rawPrice,
         adjustedPrice,
-        adjustmentFactor,
+        adjustmentFactor: independentAdjustmentFactor,
         prevRawClose,
         qty: tr.qty,
         reportedSellTax,
       });
     }
 
-    return samples.length > 0 ? { samples } : undefined;
+    return samples.length >= requiredSamples && samples.length > 0
+      ? { samples, sourceId: 'independent-raw-and-broker-ledger' }
+      : null;
   } finally {
     db.close();
   }

@@ -243,7 +243,21 @@ export interface ResearchRunSummary {
   unconstrainedWinner?: boolean;
 }
 
-/** 라운드 완료마다 영속 저장되어 pause/resume 시 이어받는 결정론 체크포인트. */
+/** 체크포인트에 보존되는 채점 완료 후보 메타데이터(pause/resume 중복 평가 방지용). */
+export interface ScoredCandidateCheckpointEntry {
+  iteration: number;
+  candidateKey: string;
+  trialKey: string;
+  trialId: string;
+  genomeId: string;
+  trainScore: number;
+  holdoutScore: number | null;
+  deterministicScore: number;
+  nBudget: number;
+  nCumulative: number;
+}
+
+/** 라운드 및 내부 시행 채점마다 영속 저장되어 pause/resume 시 이어받는 결정론 체크포인트. */
 export interface ResearchRunCheckpoint {
   iteration: number;
   currentGenomeId: string;
@@ -254,6 +268,7 @@ export interface ResearchRunCheckpoint {
   unconstrainedWinnerFlag: boolean;
   triedHypotheses: string[];
   seenGenomeIds: string[];
+  scoredCandidates?: ScoredCandidateCheckpointEntry[];
 }
 
 /** 영속화된 연구 라운드 레코드. */
@@ -300,15 +315,22 @@ export interface ResearchTrialEvidenceSnapshot {
   holdoutDays: number;
   nBudget: number;
   nCumulative: number;
+  rawCumulativeTrials?: number;
   evaluation: EvaluationResult;
   wfo: WalkForwardReport;
   stress: StressMatrixSummary;
+  deterministicEvaluation?: EvaluationResult;
+  holdoutEvaluation?: EvaluationResult;
+  ablation?: AblationReport;
+  guardrailEvidence?: GuardrailEvidence[];
+  cpcv?: CpcvDiagnosticReport;
 }
 
 /** 연구 시행(trial) 원장 레코드. */
 export interface ResearchTrialRecord {
   trialId: string;
   runId: string;
+  trialKey?: string | null;
   lineageId: string;
   genomeId: string;
   parentGenomeId: string | null;

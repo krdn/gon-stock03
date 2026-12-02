@@ -65,6 +65,9 @@ import {
 export const DEFAULT_BASELINE_GENOME_ID =
   '6b9a193c8d0cf9eb7593169a7c1cfc260552f77062dbfd17cf1fbcd075a512dc';
 
+/** 신규 queued 라운드가 lease 획득 전 오판 회수되지 않도록 보호하는 기본 유예 기간(ms). */
+export const QUEUED_ORPHAN_GRACE_MS = 30_000;
+
 const MAX_SYMLINK_HOPS = 40;
 const SQLITE_SIDECAR_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
 
@@ -295,6 +298,8 @@ export interface ResearchStoreOptions {
   maxConcurrentRuns?: number;
   allowDistinctInMemory?: boolean;
   leaseOwner?: string;
+  queuedOrphanGraceMs?: number;
+  now?: () => number;
 }
 
 export interface CreateRunRequest {
@@ -324,7 +329,10 @@ export class ResearchStore {
   readonly workspaceDbPath: string;
   readonly instanceId: string;
   readonly maxConcurrentRuns: number;
+  readonly queuedOrphanGraceMs: number;
+  private readonly nowFn: () => number;
   private readonly db: DatabaseSync;
+  private inTx = false;
   private closed = false;
 
   constructor(options: ResearchStoreOptions) {
@@ -345,6 +353,11 @@ export class ResearchStore {
         ? options.leaseOwner.trim()
         : `research-store-${randomUUID()}`;
     this.maxConcurrentRuns = Math.max(1, Math.floor(options.maxConcurrentRuns ?? 2));
+    this.queuedOrphanGraceMs = Math.max(
+      0,
+      Math.floor(options.queuedOrphanGraceMs ?? QUEUED_ORPHAN_GRACE_MS),
+    );
+    this.nowFn = options.now ?? (() => Date.now());
 
     if (this.researchDbPath !== ':memory:') {
       mkdirSync(path.dirname(this.researchDbPath), { recursive: true, mode: 0o700 });
@@ -411,6 +424,7 @@ export class ResearchStore {
       CREATE TABLE IF NOT EXISTS research_trials (
         trial_id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+        trial_key TEXT,
         lineage_id TEXT NOT NULL,
         genome_id TEXT NOT NULL,
         parent_genome_id TEXT,
@@ -493,8 +507,14 @@ export class ResearchStore {
       }
     };
     ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
+    ensureColumn('research_trials', 'trial_key', 'TEXT');
     ensureColumn('research_trials', 'genome_json', 'TEXT');
     ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_research_trials_run_trial_key
+      ON research_trials(run_id, trial_key)
+      WHERE trial_key IS NOT NULL;
+    `);
   }
 
   /**
@@ -571,24 +591,70 @@ export class ResearchStore {
   }
 
   /**
-   * 부팅 시 타 활성 인스턴스의 미만료(`lease_expires_at > now`) lease는 보존하고,
+   * 미만료(`lease_expires_at > now`) lease 및 유예 기간(`QUEUED_ORPHAN_GRACE_MS`) 이내 신규 `queued` run은 보존하고,
    * 만료된 `running` run(`lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= now`)과
-   * lease 미할당/만료 고아 `queued` run만 자동 재개 없이 `failed`(`INTERRUPTED_REQUIRES_VERIFY`)로 회수한다.
+   * 만료/유예 경과 고아 `queued` run(`updated_at < now - queuedOrphanGraceMs`)만
+   * 자동 재개 없이 `failed`(`INTERRUPTED_REQUIRES_VERIFY`)로 즉시 회수한다.
    */
-  recoverInterruptedRunsOnBoot(): number {
-    const now = new Date().toISOString();
+  reclaimExpiredAndOrphanRuns(nowOverrideMs?: number): number {
+    if (this.closed) return 0;
+    const nowMs = nowOverrideMs ?? this.nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const queuedCutoffMs = nowMs - this.queuedOrphanGraceMs;
+
     return this.inTransaction(() => {
-      const staleRuns = this.db
+      const activeRows = this.db
         .prepare(
-          `SELECT id FROM research_runs
-           WHERE state IN ('running', 'queued')
-             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+          `SELECT id, state, revision, lease_owner, lease_expires_at, updated_at
+           FROM research_runs
+           WHERE state IN ('running', 'queued')`,
         )
-        .all(now) as Array<{ id: unknown }>;
+        .all() as Array<{
+        id: unknown;
+        state: unknown;
+        revision: unknown;
+        lease_owner: unknown;
+        lease_expires_at: unknown;
+        updated_at: unknown;
+      }>;
 
       let recovered = 0;
-      for (const row of staleRuns) {
+      for (const row of activeRows) {
         const runId = String(row.id);
+        const state = String(row.state);
+        const revision = Number(row.revision);
+        const leaseOwner = row.lease_owner === null ? null : String(row.lease_owner);
+        const leaseExpiresAt = row.lease_expires_at === null ? null : String(row.lease_expires_at);
+        const updatedAt = String(row.updated_at ?? '');
+
+        let shouldReclaim = false;
+        if (state === 'running') {
+          if (leaseOwner === null || leaseExpiresAt === null) {
+            shouldReclaim = true;
+          } else {
+            const expMs = Date.parse(leaseExpiresAt);
+            if (!Number.isFinite(expMs) || expMs <= nowMs) {
+              shouldReclaim = true;
+            }
+          }
+        } else if (state === 'queued') {
+          if (leaseExpiresAt !== null) {
+            const expMs = Date.parse(leaseExpiresAt);
+            if (!Number.isFinite(expMs) || expMs <= nowMs) {
+              shouldReclaim = true;
+            }
+          } else {
+            const updatedMs = Date.parse(updatedAt);
+            if (!Number.isFinite(updatedMs) || updatedMs < queuedCutoffMs) {
+              shouldReclaim = true;
+            }
+          }
+        }
+
+        if (!shouldReclaim) {
+          continue;
+        }
+
         const updateRes = this.db
           .prepare(
             `UPDATE research_runs
@@ -600,10 +666,10 @@ export class ResearchStore {
                  revision = revision + 1,
                  updated_at = ?
              WHERE id = ?
-               AND state IN ('running', 'queued')
-               AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+               AND state = ?
+               AND revision = ?`,
           )
-          .run(now, runId, now);
+          .run(nowIso, runId, state, revision);
 
         if (Number(updateRes.changes ?? 0) === 0) {
           continue;
@@ -623,9 +689,9 @@ export class ResearchStore {
           {
             errorCode: 'INTERRUPTED_REQUIRES_VERIFY',
             message:
-              '이전 실행 프로세스 중단, 고아 대기열 또는 lease 만료가 감지되어 자동 재개 없이 검증 필요 상태로 전환했습니다.',
+              '이전 실행 프로세스 중단, 고아 대기열 유예 경과 또는 lease 만료가 감지되어 자동 재개 없이 검증 필요 상태로 전환했습니다.',
           },
-          now,
+          nowIso,
         );
         recovered += 1;
       }
@@ -633,8 +699,19 @@ export class ResearchStore {
     });
   }
 
+  /**
+   * 부팅 시 만료된 `running` run과 유예 경과 고아 `queued` run만 회수한다.
+   */
+  recoverInterruptedRunsOnBoot(): number {
+    return this.reclaimExpiredAndOrphanRuns();
+  }
+
   private inTransaction<T>(fn: () => T): T {
+    if (this.inTx) {
+      return fn();
+    }
     this.db.exec('BEGIN IMMEDIATE');
+    this.inTx = true;
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -646,6 +723,8 @@ export class ResearchStore {
         // 롤백 실패 무시
       }
       throw err;
+    } finally {
+      this.inTx = false;
     }
   }
 
@@ -653,7 +732,7 @@ export class ResearchStore {
     runId: string,
     eventType: string,
     payload: Record<string, unknown>,
-    now = new Date().toISOString(),
+    now = new Date(this.nowFn()).toISOString(),
   ): ResearchRunEventRecord {
     const seqRow = this.db
       .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM research_run_events WHERE run_id = ?')
@@ -729,6 +808,8 @@ export class ResearchStore {
     return {
       trialId: String(row.trial_id),
       runId: String(row.run_id),
+      trialKey:
+        row.trial_key === null || row.trial_key === undefined ? null : String(row.trial_key),
       lineageId: String(row.lineage_id),
       genomeId: String(row.genome_id),
       parentGenomeId: row.parent_genome_id === null ? null : String(row.parent_genome_id),
@@ -799,6 +880,7 @@ export class ResearchStore {
   }
 
   countActiveRuns(): number {
+    this.reclaimExpiredAndOrphanRuns();
     const row = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM research_runs WHERE state IN ('queued','running')")
       .get() as { cnt: unknown };
@@ -839,7 +921,7 @@ export class ResearchStore {
         );
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
       const id = `run-${randomUUID()}`;
       const totalIterations = BUDGET_PRESET_ITERATIONS[req.budgetPreset];
       const initialProgress: ResearchRunProgress = {
@@ -915,9 +997,9 @@ export class ResearchStore {
       const run = this.mapRunRow(row);
       if (run.state !== 'queued') return null;
 
-      const now = new Date();
-      const nowIso = now.toISOString();
-      const expiresIso = new Date(now.getTime() + leaseMs).toISOString();
+      const nowMs = this.nowFn();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresIso = new Date(nowMs + leaseMs).toISOString();
       const nextFencing = run.fencingToken + 1;
 
       this.db
@@ -955,9 +1037,9 @@ export class ResearchStore {
     if (this.closed) return false;
     return this.inTransaction(() => {
       const owner = params.leaseOwner ?? this.instanceId;
-      const now = new Date();
-      const nowIso = now.toISOString();
-      const expiresIso = new Date(now.getTime() + (params.leaseMs ?? 60_000)).toISOString();
+      const nowMs = this.nowFn();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresIso = new Date(nowMs + (params.leaseMs ?? 60_000)).toISOString();
       const res = this.db
         .prepare(
           `UPDATE research_runs
@@ -975,11 +1057,15 @@ export class ResearchStore {
 
   /**
    * 평가/결과 열람 전 시행(trial)을 `status='registered'`로 사전 등록하고 누적 시행 수를 반환한다.
+   * - 동일 `(run_id, trial_key)`가 이미 `status='scored'` 상태이면 재등록·재평가를 생략하고 기존 채점 레코드를 반환한다.
+   * - 직전 `pause`로 중단된 동일 `(run_id, trial_key)` 미완성 행(`status='cancelled' | 'registered'`)이 있으면
+   *   중복 행을 추가하지 않고 해당 행을 `registered`로 재활성화한다.
    */
   registerTrialBeforeEval(params: {
     runId: string;
     fencingToken: number;
     iteration: number;
+    trialKey?: string;
     lineageId: string;
     genome: StrategyGenomeV1;
     genomeId: string;
@@ -992,6 +1078,7 @@ export class ResearchStore {
     trialId: string | null;
     cumulativeTrials: number;
     runState: ResearchRunState;
+    reusedScoredTrial?: ResearchTrialRecord | null;
   } {
     return this.inTransaction(() => {
       const check = validateStrategyGenome(params.genome);
@@ -1012,6 +1099,7 @@ export class ResearchStore {
           trialId: null,
           cumulativeTrials: this.countCumulativeTrials(),
           runState: 'failed',
+          reusedScoredTrial: null,
         };
       }
       const run = this.mapRunRow(row);
@@ -1025,27 +1113,97 @@ export class ResearchStore {
           trialId: null,
           cumulativeTrials: this.countCumulativeTrials(),
           runState: run.state,
+          reusedScoredTrial: null,
         };
       }
 
-      const now = new Date();
-      const nowIso = now.toISOString();
-      const expiresIso = new Date(now.getTime() + (params.leaseMs ?? 60_000)).toISOString();
+      const nowMs = this.nowFn();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresIso = new Date(nowMs + (params.leaseMs ?? 60_000)).toISOString();
+      const normalizedTrialKey =
+        typeof params.trialKey === 'string' && params.trialKey.trim().length > 0
+          ? params.trialKey.trim()
+          : null;
+
+      if (normalizedTrialKey !== null) {
+        const existingTrialRow = this.db
+          .prepare('SELECT * FROM research_trials WHERE run_id = ? AND trial_key = ?')
+          .get(params.runId, normalizedTrialKey) as Record<string, unknown> | undefined;
+
+        if (existingTrialRow) {
+          const existingTrial = this.mapTrialRow(existingTrialRow);
+          if (existingTrial.genomeId !== check.genome.id) {
+            throw new ResearchHttpError(
+              500,
+              'TRIAL_GENOME_ID_MISMATCH',
+              `결정론 trial_key(${normalizedTrialKey})의 기존 genome_id(${existingTrial.genomeId})와 요청 genomeId(${check.genome.id})가 일치하지 않습니다.`,
+            );
+          }
+
+          this.db
+            .prepare(
+              `UPDATE research_runs
+               SET lease_expires_at = ?, updated_at = ?
+               WHERE id = ? AND state = 'running' AND lease_owner = ? AND fencing_token = ?`,
+            )
+            .run(expiresIso, nowIso, params.runId, this.instanceId, params.fencingToken);
+
+          if (existingTrial.status === 'scored') {
+            return {
+              allowed: true,
+              trialId: existingTrial.trialId,
+              cumulativeTrials:
+                existingTrial.trialEvidence?.nCumulative ?? this.countCumulativeTrials(),
+              runState: 'running',
+              reusedScoredTrial: existingTrial,
+            };
+          }
+
+          this.db
+            .prepare(
+              `UPDATE research_trials
+               SET status = 'registered',
+                   parent_genome_id = ?,
+                   family = ?,
+                   unconstrained = ?,
+                   genome_json = ?
+               WHERE trial_id = ? AND run_id = ?`,
+            )
+            .run(
+              params.parentGenomeId,
+              params.family,
+              params.unconstrained ? 1 : 0,
+              JSON.stringify(check.genome),
+              existingTrial.trialId,
+              params.runId,
+            );
+
+          return {
+            allowed: true,
+            trialId: existingTrial.trialId,
+            cumulativeTrials: this.countCumulativeTrials(),
+            runState: 'running',
+            reusedScoredTrial: null,
+          };
+        }
+      }
+
       const trialId = `trial-${params.runId}-${params.iteration}-${randomUUID().slice(0, 8)}`;
 
       this.db
         .prepare(
           `INSERT INTO research_trials (
-            trial_id, run_id, lineage_id, genome_id, parent_genome_id,
+            trial_id, run_id, trial_key, lineage_id, genome_id, parent_genome_id,
             family, unconstrained, status,
             train_score, holdout_score, metric_vector_json, hard_gates_passed, gate_failures_json,
             genome_json, trial_evidence_json,
             created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'registered', NULL, NULL, NULL, NULL, NULL, ?, NULL, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'registered', NULL, NULL, NULL, NULL, NULL, ?, NULL, ?)`,
         )
         .run(
           trialId,
           params.runId,
+          normalizedTrialKey,
           params.lineageId,
           check.genome.id,
           params.parentGenomeId,
@@ -1069,6 +1227,7 @@ export class ResearchStore {
         'TRIAL_REGISTERED',
         {
           trialId,
+          trialKey: normalizedTrialKey,
           iteration: params.iteration,
           genomeId: check.genome.id,
           parentGenomeId: params.parentGenomeId,
@@ -1082,6 +1241,7 @@ export class ResearchStore {
         trialId,
         cumulativeTrials,
         runState: 'running',
+        reusedScoredTrial: null,
       };
     });
   }
@@ -1159,7 +1319,7 @@ export class ResearchStore {
         );
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
 
       this.upsertGenomeInternal({
         genome: check.genome,
@@ -1301,7 +1461,7 @@ export class ResearchStore {
         );
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
 
       this.upsertGenomeInternal({
         genome: check.genome,
@@ -1418,7 +1578,7 @@ export class ResearchStore {
         return run;
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
       const nextProgress: ResearchRunProgress = {
         ...run.progress,
         completedIterations: params.summary.completedIterations,
@@ -1502,7 +1662,7 @@ export class ResearchStore {
         return run;
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
       this.db
         .prepare(
           `UPDATE research_trials
@@ -1556,7 +1716,7 @@ export class ResearchStore {
         );
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
       this.db
         .prepare("UPDATE research_trials SET status = 'cancelled' WHERE run_id = ? AND status = 'registered'")
         .run(runId);
@@ -1621,7 +1781,7 @@ export class ResearchStore {
         );
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
       const resumeRes = this.db
         .prepare(
           `UPDATE research_runs
@@ -1695,7 +1855,7 @@ export class ResearchStore {
         );
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(this.nowFn()).toISOString();
       this.db
         .prepare("UPDATE research_trials SET status = 'cancelled' WHERE run_id = ? AND status = 'registered'")
         .run(runId);
@@ -2192,6 +2352,7 @@ export class ResearchStore {
     arenaSessions: number;
     candidates: number;
   } {
+    this.reclaimExpiredAndOrphanRuns();
     const countQuery = (sql: string) =>
       Number((this.db.prepare(sql).get() as { cnt: unknown }).cnt ?? 0);
     return {

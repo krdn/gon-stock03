@@ -14,6 +14,7 @@ import {
 } from './datasets.ts';
 import {
   DEFAULT_BASELINE_GENOME_ID,
+  QUEUED_ORPHAN_GRACE_MS,
   type ResearchStore,
 } from './research-store.ts';
 import type {
@@ -32,6 +33,8 @@ import {
   type ResearchRunMode,
   type ResearchRunRecord,
 } from './types.ts';
+
+export { QUEUED_ORPHAN_GRACE_MS };
 
 const DEFAULT_RUN_TIMEOUT_MS = 60_000;
 const DEFAULT_LEASE_MS = 60_000;
@@ -87,6 +90,7 @@ export interface ResearchRunnerOptions {
   nodeEnv?: string;
   runTimeoutMs?: number;
   leaseMs?: number;
+  sweepIntervalMs?: number;
   iterationDelayMs?: number;
   resolveWorkerUrl?: () => URL;
   onWorkerSpawned?: (info: { runId: string; options: WorkerOptions }) => void;
@@ -135,6 +139,7 @@ export class ResearchRunner {
   private readonly onWorkerSpawned?: (info: { runId: string; options: WorkerOptions }) => void;
   private readonly activeWorkers = new Map<string, ActiveWorkerHandle>();
   private readonly terminatingPromises = new Set<Promise<void>>();
+  private readonly sweepTimer: ReturnType<typeof setInterval>;
   private disposed = false;
 
   constructor(options: ResearchRunnerOptions) {
@@ -145,13 +150,42 @@ export class ResearchRunner {
         ? options.nodeEnv.trim()
         : 'production';
     this.runTimeoutMs = Math.max(50, Math.floor(options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS));
-    this.leaseMs = Math.max(300, Math.floor(options.leaseMs ?? DEFAULT_LEASE_MS));
+    this.leaseMs = Math.max(50, Math.floor(options.leaseMs ?? DEFAULT_LEASE_MS));
     this.iterationDelayMs = Math.max(0, Math.floor(options.iterationDelayMs ?? 0));
     this.resolveWorkerUrl = options.resolveWorkerUrl ?? resolveWorkerScriptUrl;
     this.onWorkerSpawned = options.onWorkerSpawned;
 
-    // 부팅 시 만료된 running 및 고아 queued run만 안전 회수 (타 인스턴스 유효 lease 보존)
-    this.store.recoverInterruptedRunsOnBoot();
+    // 부팅 시 만료된 running 및 유예 경과 고아 queued run만 안전 회수 (타 인스턴스 유효 lease 및 신규 queued 보존)
+    this.store.reclaimExpiredAndOrphanRuns();
+
+    const sweepMs = Math.max(
+      50,
+      Math.floor(options.sweepIntervalMs ?? Math.min(5_000, Math.max(100, Math.floor(this.leaseMs / 2)))),
+    );
+    this.sweepTimer = setInterval(() => {
+      if (this.disposed || this.store.isClosed()) return;
+      try {
+        this.reclaimAndEvictStaleHandles();
+      } catch {
+        // 종료 경합 중 청소 예외 무시
+      }
+    }, sweepMs);
+    this.sweepTimer.unref?.();
+  }
+
+  private reclaimAndEvictStaleHandles(): number {
+    const reclaimed = this.store.reclaimExpiredAndOrphanRuns();
+    for (const [runId, handle] of this.activeWorkers.entries()) {
+      if (handle.terminating) continue;
+      const cur = this.store.getRun(runId);
+      if (!cur || cur.state !== 'running' || cur.fencingToken !== handle.fencingToken) {
+        handle.terminating = true;
+        this.clearHandleTimers(handle);
+        this.activeWorkers.delete(runId);
+        void this.terminateWorkerTracked(handle.worker);
+      }
+    }
+    return reclaimed;
   }
 
   getPendingTerminationCount(): number {
@@ -256,6 +290,9 @@ export class ResearchRunner {
     if (this.disposed) {
       throw new ResearchHttpError(503, 'SERVICE_DISPOSED', '연구 서비스가 종료 중입니다.');
     }
+
+    // 신규 실행 요청 진입 시 만료 lease running 및 유예 경과 고아 queued를 선회수해 429 영구 고착 방지
+    this.reclaimAndEvictStaleHandles();
 
     const params = this.normalizeStartParams(input);
     const parentGenomeRec = this.store.getGenomeOrThrow(params.parentGenomeId);
@@ -500,7 +537,7 @@ export class ResearchRunner {
         settleCompletion = resolve;
       });
 
-      const heartbeatIntervalMs = Math.max(150, Math.floor(this.leaseMs / 3));
+      const heartbeatIntervalMs = Math.max(30, Math.floor(this.leaseMs / 3));
       heartbeatId = setInterval(() => {
         const active = this.activeWorkers.get(leased.id);
         if (!active || active.fencingToken !== leased.fencingToken || active.terminating || this.disposed) {
@@ -578,6 +615,7 @@ export class ResearchRunner {
               runId: leased.id,
               fencingToken: leased.fencingToken,
               iteration: msg.iteration,
+              trialKey: msg.trialKey,
               lineageId,
               genome: msg.genome,
               genomeId: msg.genomeId,
@@ -592,6 +630,7 @@ export class ResearchRunner {
               allowed: reg.allowed,
               trialId: reg.trialId,
               cumulativeTrials: reg.cumulativeTrials,
+              reusedScoredTrial: reg.reusedScoredTrial ?? null,
             } satisfies MainToWorkerMessage);
             return;
           }
@@ -805,6 +844,7 @@ export class ResearchRunner {
   async dispose(): Promise<void> {
     if (!this.disposed) {
       this.disposed = true;
+      clearInterval(this.sweepTimer);
       const handles = [...this.activeWorkers.values()];
       this.activeWorkers.clear();
 

@@ -22,6 +22,7 @@ import { once } from 'node:events';
 import {
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -40,7 +41,10 @@ import { makeServer } from '../server/http.ts';
 import { KisClient } from '../server/kis.ts';
 import {
   clearObservedDatasetCache,
+  deriveServerRawExecutionEvidence,
   getObservedDatasetCacheStats,
+  loadObservedDailyDataset,
+  loadSyntheticBenchmarkDataset,
 } from '../server/research/datasets.ts';
 import {
   WORKER_RESOURCE_LIMITS,
@@ -49,6 +53,7 @@ import {
 } from '../server/research/research-runner.ts';
 import {
   DEFAULT_BASELINE_GENOME_ID,
+  QUEUED_ORPHAN_GRACE_MS,
   ResearchStore,
 } from '../server/research/research-store.ts';
 import { evaluateAndCreateCandidate } from '../server/research/promotion.ts';
@@ -57,12 +62,18 @@ import {
   type ResearchMountOptions,
 } from '../server/research/routes.ts';
 import {
+  MAX_RSI_ENUMERATED_ENTRIES,
   MAX_RSI_SCAN_DIRS,
   MAX_RSI_TOTAL_READ_BYTES,
   readLocalRsiRuns,
 } from '../server/research/rsi-runs-reader.ts';
+import { buildResearchWfoConfig } from '../server/research/types.ts';
 import { Store } from '../server/store.ts';
+import { comparePairedReturnSeries } from '../shared/quant/bootstrap.ts';
+import { DEFAULT_FRICTION_CONFIG } from '../shared/quant/friction.ts';
 import { computeGenomeId, fromLegacyStrategy } from '../shared/quant/genome.ts';
+import { runWalkForwardEvaluation, sliceUniverseByIndex } from '../shared/quant/splits.ts';
+import type { AdaptiveGuardrailRule, StrategyGenomeV1 } from '../shared/quant/types.ts';
 import type { DailyRun, StoredBar } from '../shared/market-data.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
@@ -2485,6 +2496,914 @@ test('[1차 감사 보완 #11+#12 Astra M8+M9+Opus m3+m4+m8] rsi-runs 출처 불
     } finally {
       await cacheSrv.close();
       dummyMem.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[2차 재감사 M1] guardrail_induction 유도 내부 채점 직후 pause -> resume 시 무중단 완주와 scored 수·nBudget·nCumulative·챔피언 해시가 100% 일치한다', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r2-m1-'));
+  const wsPath = join(tmpDir, 'ws.sqlite');
+  const resUninterruptedPath = join(tmpDir, 'res-uninterrupted.sqlite');
+  const resPausedPath = join(tmpDir, 'res-paused.sqlite');
+
+  const opStoreA = new Store(':memory:');
+  const opStoreB = new Store(':memory:');
+
+  const srvA = await startResearchHttpServer(opStoreA, {
+    researchDbPath: resUninterruptedPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+  });
+
+  const srvB = await startResearchHttpServer(opStoreB, {
+    researchDbPath: resPausedPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+    iterationDelayMs: 75,
+  });
+
+  try {
+    const sharedSeed = 'r2-m1-pause-resume-exact-parity';
+
+    // 1) 중단 없이 완주한 기준 run
+    const startARes = await srvA.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: sharedSeed,
+      mode: 'guardrail_induction',
+      budgetPreset: 'quick',
+    });
+    assert.equal(startARes.status, 202);
+    const runAId = ((await startARes.json()) as any).run.id as string;
+    const doneA = await waitForRunTerminal(srvA.get, runAId, 30_000);
+    assert.equal(doneA.run.state, 'completed');
+    assert.equal(doneA.run.summary.status, 'ok');
+
+    // 2) 동일 seed로 시작해 유도 내부 채점(iteration >= 1 내부 시행 scored 직후, 해당 iteration 완료 전)에서 pause -> resume
+    const startBRes = await srvB.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: sharedSeed,
+      mode: 'guardrail_induction',
+      budgetPreset: 'quick',
+    });
+    assert.equal(startBRes.status, 202);
+    const runBId = ((await startBRes.json()) as any).run.id as string;
+
+    let midSnapshot: any = null;
+    const pollDeadline = Date.now() + 15_000;
+    while (Date.now() < pollDeadline) {
+      const pollRes = await srvB.get(`/api/research/runs/${runBId}`);
+      const pollData = (await pollRes.json()) as {
+        run: Record<string, any>;
+        trials: Array<Record<string, any>>;
+      };
+      const scoredTrials = pollData.trials.filter((t) => t.status === 'scored');
+      const ckptCandidates: Array<Record<string, any>> =
+        pollData.run.checkpoint?.scoredCandidates ?? [];
+      const hasMidIterationInternalScore = ckptCandidates.some(
+        (c) => c.iteration > pollData.run.progress.completedIterations,
+      );
+
+      if (
+        pollData.run.state === 'running' &&
+        scoredTrials.length >= 2 &&
+        hasMidIterationInternalScore
+      ) {
+        midSnapshot = pollData;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(
+      midSnapshot,
+      '유도 내부 시행이 최소 1건 이상 채점된 직후(iteration 완료 전) 스냅샷이 포착되어야 합니다.',
+    );
+
+    const pauseRes = await srvB.post(`/api/research/runs/${runBId}/pause`, {});
+    assert.equal(pauseRes.status, 200);
+    const pausedRun = ((await pauseRes.json()) as any).run as Record<string, any>;
+    assert.equal(pausedRun.state, 'paused');
+    assert.ok(Array.isArray(pausedRun.checkpoint?.scoredCandidates));
+    const internalEntryBeforeResume = (
+      pausedRun.checkpoint.scoredCandidates as Array<Record<string, any>>
+    ).find((c) => c.iteration >= 1)!;
+    assert.ok(internalEntryBeforeResume, '체크포인트에 유도 내부 채점 완료 엔트리가 보존되어야 합니다.');
+
+    const resumeRes = await srvB.post(`/api/research/runs/${runBId}/resume`, {
+      expectedRevision: pausedRun.revision,
+    });
+    assert.equal(resumeRes.status, 200);
+
+    const doneB = await waitForRunTerminal(srvB.get, runBId, 30_000);
+    assert.equal(doneB.run.state, 'completed');
+    assert.equal(doneB.run.summary.status, 'ok');
+
+    const scoredCountA = doneA.trials.filter((t: any) => t.status === 'scored').length;
+    const scoredCountB = doneB.trials.filter((t: any) => t.status === 'scored').length;
+
+    assert.equal(
+      scoredCountB,
+      scoredCountA,
+      `pause/resume 후 scored 수(${scoredCountB})가 무중단 완주(${scoredCountA})와 100% 일치해야 합니다.`,
+    );
+    assert.equal(doneB.trials.length, doneA.trials.length, '중복/잔존 미채점 trial 행이 없어야 합니다.');
+    assert.equal(doneB.run.summary.nBudget, doneA.run.summary.nBudget);
+    assert.equal(doneB.run.summary.nCumulative, doneA.run.summary.nCumulative);
+    assert.equal(doneB.run.summary.evaluationsCount, doneA.run.summary.evaluationsCount);
+    assert.equal(doneB.run.summary.championGenomeId, doneA.run.summary.championGenomeId);
+    assert.equal(doneB.run.summary.championHash, doneA.run.summary.championHash);
+    assert.equal(doneB.run.summary.championScore, doneA.run.summary.championScore);
+    assert.equal(doneB.run.summary.championHoldoutScore, doneA.run.summary.championHoldoutScore);
+
+    // 이미 채점 완료되었던 유도 내부 trialKey가 재등록 없이 기존 trialId 그대로 재사용되었는지 검증
+    const matchingKeyTrials = doneB.trials.filter(
+      (t: any) => t.trialKey === internalEntryBeforeResume.trialKey,
+    );
+    assert.equal(matchingKeyTrials.length, 1);
+    assert.equal(matchingKeyTrials[0]!.trialId, internalEntryBeforeResume.trialId);
+  } finally {
+    await srvA.close();
+    await srvB.close();
+    opStoreA.close();
+    opStoreB.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[2차 재감사 M2 + M5] 만료 lease running 슬롯 자동 회수(429 고착 해소 -> 202 수락) 및 QUEUED_ORPHAN_GRACE_MS 유예 이내 신규 queued 보존·경과 고아 회수 검증', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r2-m2-m5-'));
+  const wsPath = join(tmpDir, 'ws.sqlite');
+  const resLeasePath = join(tmpDir, 'res-lease.sqlite');
+  const resGracePath = join(tmpDir, 'res-grace.sqlite');
+
+  assert.equal(QUEUED_ORPHAN_GRACE_MS, 30_000);
+
+  let fakeNowMs = Date.parse('2026-12-03T00:00:00.000Z');
+  const dummyProgress =
+    '{"completedIterations":0,"totalIterations":4,"currentGenomeId":"g","championGenomeId":"g","championScore":null,"championDeterministicHash":null,"lastTrialId":null}';
+
+  // 1) [M2] 타 인스턴스의 미만료 lease 보존 -> lease 만료 경과 -> POST /api/research/runs 시 INTERRUPTED_REQUIRES_VERIFY 회수 및 202 수락
+  const setupLeaseStore = new ResearchStore({
+    researchDbPath: resLeasePath,
+    workspaceDbPath: wsPath,
+    now: () => fakeNowMs,
+  });
+  setupLeaseStore.close();
+
+  const rawLeaseDb = new DatabaseSync(resLeasePath);
+  const crashedRunId = 'run-crashed-foreign-lease';
+  try {
+    const createdIso = new Date(fakeNowMs - 5_000).toISOString();
+    const validUntilIso = new Date(fakeNowMs + 10_000).toISOString(); // 현재 시점 기준 미만료(+10초)
+    rawLeaseDb
+      .prepare(
+        `INSERT INTO research_runs (
+          id, idempotency_key, request_hash, state, revision,
+          lease_owner, lease_expires_at, fencing_token,
+          dataset_id, dataset_kind, dataset_sha, seed, mode, budget_preset,
+          parent_genome_id, config_json, progress_json, summary_json, error_code,
+          created_at, updated_at
+        ) VALUES (?, NULL, 'h-crashed', 'running', 2, 'crashed-foreign-worker', ?, 2,
+          'synthetic-regime-benchmark', 'synthetic_regime_benchmark', NULL,
+          'crashed-seed', 'evolution', 'quick', ?, '{}', ?, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        crashedRunId,
+        validUntilIso,
+        DEFAULT_BASELINE_GENOME_ID,
+        dummyProgress,
+        createdIso,
+        createdIso,
+      );
+  } finally {
+    rawLeaseDb.close();
+  }
+
+  const opMem = new Store(':memory:');
+  const srv = await startResearchHttpServer(opMem, {
+    researchDbPath: resLeasePath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+    maxConcurrentRuns: 1,
+    now: () => fakeNowMs,
+    eagerInit: true,
+  });
+
+  try {
+    // (1-a) 부팅 직후 미만료 상태: 타 인스턴스 running 보존 + 신규 POST /runs는 429
+    const preservedCheck = (await (await srv.get(`/api/research/runs/${crashedRunId}`)).json()) as {
+      run: Record<string, any>;
+    };
+    assert.equal(preservedCheck.run.state, 'running');
+    assert.equal(preservedCheck.run.leaseOwner, 'crashed-foreign-worker');
+
+    const whileUnexpiredRes = await srv.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: 'blocked-while-unexpired',
+      budgetPreset: 'quick',
+    });
+    assert.equal(whileUnexpiredRes.status, 429);
+    assert.equal(((await whileUnexpiredRes.json()) as any).code, 'CONCURRENCY_LIMIT_EXCEEDED');
+
+    // (1-b) lease 만료 시점 경과(+15초) 후 재기동 없이 POST /api/research/runs 호출 -> 만료 run 회수 + 신규 run 202 수락!
+    fakeNowMs += 15_000;
+
+    const acceptedRes = await srv.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: 'accepted-after-lease-expiry',
+      budgetPreset: 'quick',
+    });
+    assert.equal(
+      acceptedRes.status,
+      202,
+      'lease 만료 경과 후에는 429 고착 없이 신규 run이 202로 정상 수락되어야 합니다.',
+    );
+    const acceptedRunId = ((await acceptedRes.json()) as any).run.id as string;
+
+    const reclaimedCheck = (await (await srv.get(`/api/research/runs/${crashedRunId}`)).json()) as {
+      run: Record<string, any>;
+    };
+    assert.equal(reclaimedCheck.run.state, 'failed');
+    assert.equal(reclaimedCheck.run.errorCode, 'INTERRUPTED_REQUIRES_VERIFY');
+    assert.equal(reclaimedCheck.run.leaseOwner, null);
+    assert.equal(reclaimedCheck.run.leaseExpiresAt, null);
+
+    const acceptedDone = await waitForRunTerminal(srv.get, acceptedRunId);
+    assert.equal(acceptedDone.run.state, 'completed');
+
+    // (1-c) 실제 벽시계(wall-clock) 짧은 leaseMs 만료 시나리오도 추가 검증
+    const realClockResPath = join(tmpDir, 'res-realclock-lease.sqlite');
+    const setupRealClock = new ResearchStore({
+      researchDbPath: realClockResPath,
+      workspaceDbPath: wsPath,
+    });
+    setupRealClock.close();
+
+    const rawRealDb = new DatabaseSync(realClockResPath);
+    try {
+      const nowReal = Date.now();
+      rawRealDb
+        .prepare(
+          `INSERT INTO research_runs (
+            id, idempotency_key, request_hash, state, revision,
+            lease_owner, lease_expires_at, fencing_token,
+            dataset_id, dataset_kind, dataset_sha, seed, mode, budget_preset,
+            parent_genome_id, config_json, progress_json, summary_json, error_code,
+            created_at, updated_at
+          ) VALUES ('run-realclock-expiring', NULL, 'h-rc', 'running', 2, 'dead-worker-rc', ?, 2,
+            'synthetic-regime-benchmark', 'synthetic_regime_benchmark', NULL,
+            'rc-seed', 'evolution', 'quick', ?, '{}', ?, NULL, NULL, ?, ?)`,
+        )
+        .run(
+          new Date(nowReal + 120).toISOString(),
+          DEFAULT_BASELINE_GENOME_ID,
+          dummyProgress,
+          new Date(nowReal - 1_000).toISOString(),
+          new Date(nowReal - 1_000).toISOString(),
+        );
+    } finally {
+      rawRealDb.close();
+    }
+
+    const realSrv = await startResearchHttpServer(opMem, {
+      researchDbPath: realClockResPath,
+      workspaceDbPath: wsPath,
+      getWorkspaceDbPath: () => wsPath,
+      getRiskHalted: () => false,
+      maxConcurrentRuns: 1,
+      eagerInit: true,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 180));
+      const realPostRes = await realSrv.post('/api/research/runs', {
+        datasetId: 'synthetic-regime-benchmark',
+        seed: 'realclock-after-expiry',
+        budgetPreset: 'quick',
+      });
+      assert.equal(realPostRes.status, 202);
+      const realNewRunId = ((await realPostRes.json()) as any).run.id as string;
+      const oldExpired = (
+        (await (await realSrv.get('/api/research/runs/run-realclock-expiring')).json()) as any
+      ).run;
+      assert.equal(oldExpired.state, 'failed');
+      assert.equal(oldExpired.errorCode, 'INTERRUPTED_REQUIRES_VERIFY');
+      await waitForRunTerminal(realSrv.get, realNewRunId);
+    } finally {
+      await realSrv.close();
+    }
+
+    // 2) [M5] 신규 생성 queued(updated_at 유예 이내) 보존 vs 유예 경과 고아 queued 회수
+    let graceClockMs = Date.parse('2026-12-03T01:00:00.000Z');
+    const setupGrace = new ResearchStore({
+      researchDbPath: resGracePath,
+      workspaceDbPath: wsPath,
+      now: () => graceClockMs,
+    });
+    setupGrace.close();
+
+    const rawGraceDb = new DatabaseSync(resGracePath);
+    try {
+      const freshUpdatedIso = new Date(graceClockMs - 5_000).toISOString(); // 5초 전 (30초 유예 이내)
+      const staleUpdatedIso = new Date(graceClockMs - 35_000).toISOString(); // 35초 전 (30초 유예 경과)
+
+      rawGraceDb
+        .prepare(
+          `INSERT INTO research_runs (
+            id, idempotency_key, request_hash, state, revision,
+            lease_owner, lease_expires_at, fencing_token,
+            dataset_id, dataset_kind, dataset_sha, seed, mode, budget_preset,
+            parent_genome_id, config_json, progress_json, summary_json, error_code,
+            created_at, updated_at
+          ) VALUES
+          ('run-fresh-queued', NULL, 'hq1', 'queued', 1, NULL, NULL, 1,
+            'synthetic-regime-benchmark', 'synthetic_regime_benchmark', NULL,
+            'sq1', 'evolution', 'quick', ?, '{}', ?, NULL, NULL, ?, ?),
+          ('run-stale-queued', NULL, 'hq2', 'queued', 1, NULL, NULL, 1,
+            'synthetic-regime-benchmark', 'synthetic_regime_benchmark', NULL,
+            'sq2', 'evolution', 'quick', ?, '{}', ?, NULL, NULL, ?, ?)`,
+        )
+        .run(
+          DEFAULT_BASELINE_GENOME_ID,
+          dummyProgress,
+          freshUpdatedIso,
+          freshUpdatedIso,
+          DEFAULT_BASELINE_GENOME_ID,
+          dummyProgress,
+          staleUpdatedIso,
+          staleUpdatedIso,
+        );
+    } finally {
+      rawGraceDb.close();
+    }
+
+    const bootedStore = new ResearchStore({
+      researchDbPath: resGracePath,
+      workspaceDbPath: wsPath,
+      queuedOrphanGraceMs: QUEUED_ORPHAN_GRACE_MS,
+      now: () => graceClockMs,
+    });
+    try {
+      // 부팅 및 명시적 countActiveRuns 스윕 후에도 유예 이내 run-fresh-queued는 보존!
+      assert.equal(bootedStore.countActiveRuns(), 1);
+      const freshRun = bootedStore.getRunOrThrow('run-fresh-queued');
+      assert.equal(
+        freshRun.state,
+        'queued',
+        '유예 기간(QUEUED_ORPHAN_GRACE_MS) 이내에 생성된 정상 queued run은 고아로 오판 회수되어서는 안 됩니다.',
+      );
+
+      const staleRun = bootedStore.getRunOrThrow('run-stale-queued');
+      assert.equal(staleRun.state, 'failed');
+      assert.equal(staleRun.errorCode, 'INTERRUPTED_REQUIRES_VERIFY');
+
+      // 이제 시계를 +30초 전진시켜 run-fresh-queued도 유예(총 35초 > 30초)를 넘기면 회수됨 검증
+      graceClockMs += 30_000;
+      assert.equal(bootedStore.countActiveRuns(), 0);
+      const reclaimedAfterGrace = bootedStore.getRunOrThrow('run-fresh-queued');
+      assert.equal(reclaimedAfterGrace.state, 'failed');
+      assert.equal(reclaimedAfterGrace.errorCode, 'INTERRUPTED_REQUIRES_VERIFY');
+    } finally {
+      bootedStore.close();
+    }
+  } finally {
+    await srv.close();
+    opMem.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[2차 재감사 M3] 최종 결합 세트 대비 실제 Leave-One-Out(LOO) 제거 CI 기록 및 순이득 없는 중복 가드레일 LOO 가지치기 검증', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r2-m3-'));
+  const wsPath = join(tmpDir, 'ws.sqlite');
+  const resPath = join(tmpDir, 'res.sqlite');
+  const opMem = new Store(':memory:');
+
+  const srv = await startResearchHttpServer(opMem, {
+    researchDbPath: resPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+  });
+
+  try {
+    // 1) 유효 가드레일 2종(max_weight + time_stop)과 순이득이 전혀 없는 중복 규칙(max_trades_per_day=20)을 결합한 부모 게놈 등록
+    const baseSingle = fromLegacyStrategy({
+      code: '900001',
+      rule: { kind: 'ma_crossover', maType: 'sma', fast: 5, slow: 25 },
+      origin: 'r2_m3_test',
+    });
+
+    const ruleMaxWeight: AdaptiveGuardrailRule = {
+      kind: 'max_weight',
+      params: { maxWeightPct: 50 },
+      provenance: { origin: 'induced', failureClusterId: 'RUIN' },
+    };
+    const ruleTimeStop: AdaptiveGuardrailRule = {
+      kind: 'time_stop',
+      params: { maxBars: 15 },
+      provenance: { origin: 'induced', failureClusterId: 'OVERTRADE' },
+    };
+    const ruleRedundantNoOp: AdaptiveGuardrailRule = {
+      kind: 'max_trades_per_day',
+      params: { maxTrades: 20 },
+      provenance: { origin: 'induced', failureClusterId: 'OVERTRADE' },
+    };
+
+    const multiDraft: Omit<StrategyGenomeV1, 'id'> = {
+      ...baseSingle,
+      risk: {
+        unconstrained: false,
+        rules: [ruleMaxWeight, ruleTimeStop, ruleRedundantNoOp],
+      },
+    };
+    const multiParentGenome: StrategyGenomeV1 = {
+      ...multiDraft,
+      id: computeGenomeId(multiDraft),
+    };
+
+    const regParentRes = await srv.post('/api/research/genomes', { genome: multiParentGenome });
+    assert.equal(regParentRes.status, 200);
+
+    // 2) guardrail_induction 실행
+    const testSeed = 'r2-m3-loo-prune-and-ci';
+    const runRes = await srv.post('/api/research/runs', {
+      datasetId: 'synthetic-regime-benchmark',
+      seed: testSeed,
+      mode: 'guardrail_induction',
+      budgetPreset: 'quick',
+      parentGenomeId: multiParentGenome.id,
+    });
+    assert.equal(runRes.status, 202);
+    const runId = ((await runRes.json()) as any).run.id as string;
+    const done = await waitForRunTerminal(srv.get, runId, 30_000);
+    assert.equal(done.run.state, 'completed');
+    assert.equal(done.run.summary.status, 'ok');
+
+    // iteration 1에서 생성·채점된 LOO 생존 게놈 확인
+    const eventsRes = await srv.get(`/api/research/runs/${runId}/events?after=0`);
+    const events = ((await eventsRes.json()) as any).events as Array<Record<string, any>>;
+    const iter1Ev = events.find(
+      (e) => e.eventType === 'ITERATION_SCORED' && e.payload.iteration === 1,
+    );
+    assert.ok(iter1Ev, 'iteration 1 채점 이벤트가 존재해야 합니다.');
+
+    const iter1GenomeId = iter1Ev.payload.genomeId as string;
+    const iter1GenomeRec = ((await (await srv.get(`/api/research/genomes/${iter1GenomeId}`)).json()) as any)
+      .genome as Record<string, any>;
+    const survivedRules = iter1GenomeRec.genome.risk.rules as AdaptiveGuardrailRule[];
+
+    // (a) 순이득 없는 중복 규칙(max_trades_per_day)이 LOO 가지치기로 제거되고 다중 유효 규칙(>=2개)이 생존했음을 단언
+    assert.equal(
+      survivedRules.some((r) => r.kind === 'max_trades_per_day'),
+      false,
+      '순이득이 없는 중복 가드레일(max_trades_per_day=20)은 LOO 가지치기로 반드시 제거되어야 합니다.',
+    );
+    assert.ok(
+      survivedRules.length >= 2,
+      `다중 유효 가드레일 세트가 생존해야 합니다(실제=${survivedRules.map((r) => r.kind).join(',')}).`,
+    );
+    assert.ok(survivedRules.some((r) => r.kind === 'max_weight'));
+    assert.ok(survivedRules.some((r) => r.kind === 'time_stop'));
+
+    // (b) 각 생존 규칙의 provenance.evidence가 단일 규칙(vs U) CI가 아니라 최종 생존 결합 세트 S 대비 실제 S \ {r} LOO CI임을 독립 재계산으로 단언!
+    const synthUniv = loadSyntheticBenchmarkDataset().universe!;
+    const holdoutBars = Math.max(25, Math.floor(synthUniv.dates.length * 0.2));
+    const devUniv = sliceUniverseByIndex(synthUniv, 0, synthUniv.dates.length - holdoutBars);
+    const wfCfg = buildResearchWfoConfig(devUniv.dates.length);
+
+    const evalRulesWfo = (rules: readonly AdaptiveGuardrailRule[]) => {
+      const d: Omit<StrategyGenomeV1, 'id'> = {
+        ...iter1GenomeRec.genome,
+        risk: {
+          unconstrained: rules.length === 0,
+          rules: structuredClone(rules) as AdaptiveGuardrailRule[],
+        },
+      };
+      return runWalkForwardEvaluation(
+        devUniv,
+        { ...d, id: computeGenomeId(d) },
+        wfCfg,
+        { initialCapital: 100_000_000, friction: DEFAULT_FRICTION_CONFIG },
+      );
+    };
+
+    const fullWfo = evalRulesWfo(survivedRules);
+    const wfoUnconstrained = evalRulesWfo([]);
+
+    const sigOf = (r: AdaptiveGuardrailRule) =>
+      `${r.kind}:${Object.keys(r.params).sort().map((k) => `${k}=${String(r.params[k])}`).join(',')}`;
+    const fullSetKey = survivedRules.map(sigOf).sort().join('|');
+
+    for (let i = 0; i < survivedRules.length; i++) {
+      const rule = survivedRules[i]!;
+      assert.equal(rule.provenance.origin, 'ablated_survivor');
+      const recordedEv = rule.provenance.evidence!;
+      assert.ok(recordedEv, `생존 규칙(${rule.kind})에 LOO evidence가 기록되어야 합니다.`);
+      assert.equal(recordedEv.split, 'selection_oos');
+      assert.equal(recordedEv.datasetSha, synthUniv.datasetSha);
+      assert.ok(recordedEv.ciLow > 0, `생존 규칙(${rule.kind})의 LOO 95% 하한은 양수여야 합니다.`);
+
+      const withoutRules = survivedRules.filter((_, idx) => idx !== i);
+      const withoutWfo = evalRulesWfo(withoutRules);
+      const singleRuleWfo = evalRulesWfo([rule]);
+
+      const expectedLooSeed = `${testSeed}::induce_loo::1::${fullSetKey}::minus::${sigOf(rule)}`;
+      const expectedLooPaired = comparePairedReturnSeries(
+        fullWfo.combinedOosReturns,
+        withoutWfo.combinedOosReturns,
+        {
+          datesA: fullWfo.combinedOosDates,
+          datesB: withoutWfo.combinedOosDates,
+          seed: expectedLooSeed,
+          bootstrapB: 45,
+          numTrialsForDsr: 1, // mddImprovement/cvar95Improvement는 numTrialsForDsr와 무관하게 100% 동일
+        },
+      );
+      const singleVsUPaired = comparePairedReturnSeries(
+        singleRuleWfo.combinedOosReturns,
+        wfoUnconstrained.combinedOosReturns,
+        {
+          datesA: singleRuleWfo.combinedOosDates,
+          datesB: wfoUnconstrained.combinedOosDates,
+          seed: expectedLooSeed,
+          bootstrapB: 45,
+          numTrialsForDsr: 1,
+        },
+      );
+
+      const expectedCi =
+        recordedEv.metric === 'maxDrawdown'
+          ? expectedLooPaired.mddImprovement
+          : expectedLooPaired.cvar95Improvement;
+      const singleRuleCi =
+        recordedEv.metric === 'maxDrawdown'
+          ? singleVsUPaired.mddImprovement
+          : singleVsUPaired.cvar95Improvement;
+
+      assert.equal(
+        recordedEv.deltaMean,
+        expectedCi.mean,
+        `${rule.kind}: 기록된 deltaMean이 최종 결합 세트 대비 실제 LOO 제거 CI와 정확히 일치해야 합니다.`,
+      );
+      assert.equal(recordedEv.ciLow, expectedCi.ciLow);
+      assert.equal(recordedEv.ciHigh, expectedCi.ciHigh);
+      assert.notEqual(
+        recordedEv.deltaMean,
+        singleRuleCi.mean,
+        `${rule.kind}: 단일 규칙(vs U) CI가 결합 세트의 LOO 증거로 잘못 기록되어서는 안 됩니다.`,
+      );
+    }
+  } finally {
+    await srv.close();
+    opMem.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[2차 재감사 M4] 독립 원가격·브로커 세금 원천 부재 시 rawExecutionEvidence === null 및 승격 심사 MISSING_RAW_EXECUTION_BASIS Fail-Closed 거부', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r2-m4-'));
+  const wsPath = join(tmpDir, 'ws-adj-800.sqlite');
+  const resPath = join(tmpDir, 'res.sqlite');
+
+  // 승격 최소 거래일(>=756)을 충족하는 800거래일 수정주가(adjusted) + 원주가(raw) 일봉을 함께 넣되,
+  // 독립 조정계수 원천 및 별도 브로커 세금 원장은 없는 상태 구성(과거 항등식 합성 우회 차단 검증!)
+  seedObservedDailyDatabase(wsPath, 800, 'adjusted');
+  seedObservedDailyDatabase(wsPath, 800, 'raw');
+
+  const loaded = loadObservedDailyDataset(wsPath, { bypassCache: true });
+  assert.equal(loaded.summary.datasetKind, 'observed_daily_adjusted');
+  assert.equal(loaded.summary.tradingDays, 800);
+  assert.ok(loaded.universe);
+
+  const sampleDate = loaded.universe.dates[250]!;
+  const directEvidence = deriveServerRawExecutionEvidence(wsPath, loaded.universe, [
+    { date: sampleDate, code: '005930', side: 'sell', qty: 10, bar: 250 },
+  ]);
+  assert.equal(
+    directEvidence,
+    null,
+    '독립 조정계수 및 별도 브로커 원장 세금 기록이 없으면 항등식 합성 없이 반드시 null을 반환해야 합니다.',
+  );
+
+  const opMem = new Store(':memory:');
+  const srv = await startResearchHttpServer(opMem, {
+    researchDbPath: resPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+  });
+
+  try {
+    const activeGenome = fromLegacyStrategy({
+      code: '005930',
+      rule: { kind: 'ma_crossover', maType: 'ema', fast: 5, slow: 18 },
+      origin: 'r2_m4_promo_test',
+    });
+    const saveGenRes = await srv.post('/api/research/genomes', { genome: activeGenome });
+    assert.equal(saveGenRes.status, 200);
+
+    const runRes = await srv.post('/api/research/runs', {
+      datasetId: 'observed-daily-local',
+      seed: 'r2-m4-missing-raw-basis',
+      budgetPreset: 'quick',
+      parentGenomeId: activeGenome.id,
+    });
+    assert.equal(runRes.status, 202);
+    const runId = ((await runRes.json()) as any).run.id as string;
+    const done = await waitForRunTerminal(srv.get, runId, 30_000);
+    assert.equal(done.run.state, 'completed');
+    assert.equal(done.run.summary.status, 'ok');
+
+    const candRes = await srv.post(`/api/research/runs/${runId}/candidates`, {
+      genomeId: activeGenome.id,
+    });
+    assert.equal(candRes.status, 200);
+    const cand = ((await candRes.json()) as any).candidate as Record<string, any>;
+
+    assert.equal(cand.eligible, false);
+    assert.equal(cand.evidence.rawExecutionEvidence, null);
+    assert.equal(cand.primaryReason, 'MISSING_RAW_EXECUTION_BASIS');
+    assert.ok(cand.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  } finally {
+    await srv.close();
+    opMem.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[2차 재감사 M6] 관측 일봉 캐시 읽기 전후 스냅샷 불일치(동시 외부 커밋 레이스) 시 stale 결과가 새 키로 캐시에 기록되지 않는다', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r2-m6-'));
+  try {
+    const wsRacePath = join(tmpDir, 'ws-race.sqlite');
+    seedObservedDailyDatabase(wsRacePath, 50, 'raw');
+    clearObservedDatasetCache();
+
+    // 읽기 완료 직후 · afterStat 측정 직전에 외부 커밋(70거래일 갱신)이 끼어든 레이스 재현
+    const staleRead = loadObservedDailyDataset(wsRacePath, {
+      onBeforeAfterStatForTest: () => {
+        seedObservedDailyDatabase(wsRacePath, 70, 'raw', 450);
+      },
+    });
+    assert.equal(staleRead.summary.tradingDays, 50);
+
+    const statsAfterRace = getObservedDatasetCacheStats();
+    assert.equal(
+      statsAfterRace.cachedPaths,
+      0,
+      '읽기 전후 스냅샷 불일치 시 stale 결과가 새 파일/WAL 키로 캐시에 저장되어서는 안 됩니다.',
+    );
+    assert.equal(statsAfterRace.skippedRaceWrites, 1);
+
+    // 후속 일반 조회 시 stale 50일이 아닌 최신 70일 데이터가 정확히 파싱·캐싱되어야 함
+    const freshRead = loadObservedDailyDataset(wsRacePath);
+    assert.equal(freshRead.summary.tradingDays, 70);
+    assert.notEqual(freshRead.summary.datasetSha, staleRead.summary.datasetSha);
+    assert.equal(getObservedDatasetCacheStats().cachedPaths, 1);
+
+    // 변경 없는 재호출 시 캐시 적중 확인
+    const hitRead = loadObservedDailyDataset(wsRacePath);
+    assert.equal(hitRead.summary.tradingDays, 70);
+    assert.equal(getObservedDatasetCacheStats().hits, 1);
+
+    // WAL 사이드카(-wal)만 읽기 도중 외부 커밋으로 변한 경우에도 stale 캐시 기록 생략 검증
+    clearObservedDatasetCache();
+    loadObservedDailyDataset(wsRacePath, {
+      onBeforeAfterStatForTest: () => {
+        writeFileSync(`${wsRacePath}-wal`, Buffer.alloc(4152, 1));
+      },
+    });
+    assert.equal(getObservedDatasetCacheStats().cachedPaths, 0);
+    assert.equal(getObservedDatasetCacheStats().skippedRaceWrites, 1);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[2차 재감사 M7 + M8] rsi-runs 디렉터리 열거 상한(100개) 선적용 및 실제 FIFO(mkfifo) 특수 파일 블로킹 없이 즉시 건너뛰기 검증', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r2-m7-m8-'));
+  try {
+    // 1) [M7] 140개 디렉터리 환경에서 opendirSync 스트리밍 엔트리 열거 상한(MAX_RSI_ENUMERATED_ENTRIES = 100) 선적용 단언
+    assert.equal(MAX_RSI_ENUMERATED_ENTRIES, 100);
+    const largeRsiRoot = join(tmpDir, 'rsi-140-dirs');
+    mkdirSync(largeRsiRoot, { recursive: true });
+    for (let i = 1; i <= 140; i++) {
+      const sub = join(largeRsiRoot, `rsi-entry-${String(i).padStart(4, '0')}`);
+      mkdirSync(sub, { recursive: true });
+      writeFileSync(
+        join(sub, 'summary.json'),
+        JSON.stringify({
+          runId: `run-cap-${i}`,
+          project: 'krdn/gon-stock03',
+          initialScore: 50,
+          finalScore: 51,
+        }),
+        'utf8',
+      );
+    }
+
+    let largeStats = { enumeratedEntries: 0, scannedDirs: 0, bytesRead: 0 };
+    const largeRuns = readLocalRsiRuns({
+      rsiDir: largeRsiRoot,
+      onStats: (st) => {
+        largeStats = st;
+      },
+    });
+    assert.equal(
+      largeStats.enumeratedEntries,
+      MAX_RSI_ENUMERATED_ENTRIES,
+      `140개 디렉터리 환경에서도 최대 ${MAX_RSI_ENUMERATED_ENTRIES}개 엔트리만 열거되어야 합니다(실제=${largeStats.enumeratedEntries}).`,
+    );
+    assert.equal(largeStats.scannedDirs, MAX_RSI_SCAN_DIRS);
+    assert.equal(largeRuns.length, 20);
+
+    // 2) [M8] 실제 Linux FIFO(mkfifo, writer 없음) 배치 시 블로킹 없이 즉시 안전 스킵 및 정상 완료 단언
+    const fifoRsiRoot = join(tmpDir, 'rsi-fifo-root');
+    mkdirSync(fifoRsiRoot, { recursive: true });
+
+    // (2-a) 정상 run 디렉터리
+    const validSub = join(fifoRsiRoot, 'rsi-20261203-valid');
+    mkdirSync(validSub, { recursive: true });
+    writeFileSync(
+      join(validSub, 'summary.json'),
+      JSON.stringify({
+        runId: 'rsi-valid-after-fifo',
+        project: 'krdn/gon-stock03',
+        initialScore: 48.5,
+        finalScore: 54.2,
+      }),
+      'utf8',
+    );
+
+    // (2-b) summary.json 및 ledger.jsonl이 실제 FIFO(writer 없음)인 함정 디렉터리 + 루트 직하 FIFO
+    const trapSub = join(fifoRsiRoot, 'rsi-20261203-z-fifo-trap');
+    mkdirSync(trapSub, { recursive: true });
+    const fifoSummary = join(trapSub, 'summary.json');
+    const fifoLedger = join(trapSub, 'ledger.jsonl');
+    const fifoRootEntry = join(fifoRsiRoot, 'rsi-root-pipe');
+    execFileSync('mkfifo', [fifoSummary, fifoLedger, fifoRootEntry]);
+
+    assert.equal(lstatSync(fifoSummary).isFIFO(), true);
+    assert.equal(lstatSync(fifoLedger).isFIFO(), true);
+
+    const startMs = Date.now();
+    const fifoSafeRuns = readLocalRsiRuns({ rsiDir: fifoRsiRoot });
+    const elapsedMs = Date.now() - startMs;
+
+    assert.ok(elapsedMs < 2_000, `FIFO 스킵이 블로킹 없이 즉시 완료되어야 합니다(elapsed=${elapsedMs}ms).`);
+    assert.equal(fifoSafeRuns.length, 1);
+    assert.equal(fifoSafeRuns[0]!.runId, 'rsi-valid-after-fifo');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[2차 재감사 지연 초기화 + Carbon Minor] 부팅 시 .local/research.sqlite 미생성 지연 초기화 · FORBIDDEN_SHARED_WORKSPACE_DB 부팅 즉시 throw · 비보안 503 격하 및 미채점 실종목 게놈 Ablation 422 검증', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r2-lazy-422-'));
+  try {
+    // 1) [항목 9-1] HTTP 서버 부팅 직후에는 .local/research.sqlite가 디스크에 생성되지 않다가 첫 /api/research/* 요청 시 생성됨
+    const localDir = join(tmpDir, '.local');
+    mkdirSync(localDir, { recursive: true });
+    const defaultWsPath = join(localDir, 'workspace.sqlite');
+    const defaultResearchPath = join(localDir, 'research.sqlite');
+
+    const opStore = new Store(defaultWsPath);
+    const lazySrv = await startResearchHttpServer(opStore, {
+      getRiskHalted: () => false,
+    });
+
+    try {
+      assert.equal(
+        existsSync(defaultResearchPath),
+        false,
+        'HTTP 서버 부팅 직후에는 .local/research.sqlite가 디스크에 생성되어서는 안 됩니다.',
+      );
+
+      // 비연구 운영 엔드포인트(/api/state) 호출 후에도 여전히 미생성 유지
+      const stateRes = await lazySrv.get('/api/state');
+      assert.equal(stateRes.status, 200);
+      assert.equal(
+        existsSync(defaultResearchPath),
+        false,
+        '운영 API 요청만으로는 .local/research.sqlite가 생성되어서는 안 됩니다.',
+      );
+
+      // 첫 /api/research/* 요청 시점에 지연 초기화로 생성 확인
+      const firstResearchRes = await lazySrv.get('/api/research/overview');
+      assert.equal(firstResearchRes.status, 200);
+      assert.equal(
+        existsSync(defaultResearchPath),
+        true,
+        '첫 /api/research/* 요청 처리 시 .local/research.sqlite가 생성되어야 합니다.',
+      );
+
+      // 4) [항목 10 Carbon Minor] 실종목('005930') 게놈 등록 직후 미채점 상태에서 GET /api/research/ablation/:genomeId -> 422 DATASET_UNIVERSE_MISMATCH
+      const realStockGenome = fromLegacyStrategy({
+        code: '005930',
+        rule: { kind: 'ma_crossover', maType: 'ema', fast: 10, slow: 40 },
+        origin: 'external_real_stock',
+      });
+      const regRealRes = await lazySrv.post('/api/research/genomes', { genome: realStockGenome });
+      assert.equal(regRealRes.status, 200);
+
+      const ablMismatchRes = await lazySrv.get(`/api/research/ablation/${realStockGenome.id}`);
+      assert.equal(
+        ablMismatchRes.status,
+        422,
+        '미채점 외부 실종목 게놈의 Ablation 조회는 500이 아니라 422 Unprocessable Entity여야 합니다.',
+      );
+      const ablMismatchBody = (await ablMismatchRes.json()) as Record<string, any>;
+      assert.equal(ablMismatchBody.errorCode, 'DATASET_UNIVERSE_MISMATCH');
+      assert.equal(ablMismatchBody.code, 'DATASET_UNIVERSE_MISMATCH');
+      assert.deepEqual(ablMismatchBody.missingCodes, ['005930']);
+
+      // 다종목 포트폴리오 실종목 게놈(safeAsset 포함)도 미채점 상태에서 422 DATASET_UNIVERSE_MISMATCH 응답 확인
+      const realPortfolioGenome = fromLegacyStrategy({
+        code: '900001',
+        rule: {
+          kind: 'dual_momentum',
+          assets: ['900001', '005930'],
+          safeAsset: '069500',
+          rebalanceDays: 20,
+          lookbackDays: 60,
+        },
+        origin: 'external_real_portfolio',
+      });
+      const regPortRes = await lazySrv.post('/api/research/genomes', { genome: realPortfolioGenome });
+      assert.equal(regPortRes.status, 200);
+      const portAblRes = await lazySrv.get(`/api/research/ablation/${realPortfolioGenome.id}`);
+      assert.equal(portAblRes.status, 422);
+      const portAblBody = (await portAblRes.json()) as Record<string, any>;
+      assert.equal(portAblBody.errorCode, 'DATASET_UNIVERSE_MISMATCH');
+      assert.deepEqual(portAblBody.missingCodes, ['005930', '069500']);
+    } finally {
+      await lazySrv.close();
+      opStore.close();
+    }
+
+    // 2) [항목 9-2] FORBIDDEN_SHARED_WORKSPACE_DB 위반(동일 경로 · 심링크 · 사이드카 별칭)은 첫 요청을 기다리지 않고 부팅 즉시 throw
+    const secDir = join(tmpDir, 'sec-boot');
+    mkdirSync(secDir, { recursive: true });
+    const secWsPath = join(secDir, 'workspace.sqlite');
+    const secOpStore = new Store(secWsPath);
+    try {
+      const symResearch = join(secDir, 'sym-research.sqlite');
+      symlinkSync(secWsPath, symResearch);
+
+      const sidecarAliasResearch = join(secDir, 'sidecar-alias-research.sqlite');
+      linkSync(secWsPath, `${sidecarAliasResearch}-wal`);
+
+      for (const badPath of [secWsPath, symResearch, sidecarAliasResearch]) {
+        assert.throws(
+          () =>
+            makeServer(
+              secOpStore,
+              KisClient.fromEnvironment(),
+              [0],
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              { researchDbPath: badPath },
+            ),
+          (err: any) => err?.code === 'FORBIDDEN_SHARED_WORKSPACE_DB',
+          `경로 '${badPath}' 위반은 첫 요청을 기다리지 않고 서버 부팅 시점에 즉시 throw되어야 합니다.`,
+        );
+      }
+    } finally {
+      secOpStore.close();
+    }
+
+    // 3) [항목 9-3] 비보안 지연 초기화 실패(손상된 시드) 시 서버 정상 부팅 + /api/state 200 + /api/research/*만 503 응답 유지
+    const degDir = join(tmpDir, 'deg-lazy');
+    mkdirSync(degDir, { recursive: true });
+    const degWsPath = join(degDir, 'workspace.sqlite');
+    const degResPath = join(degDir, 'research.sqlite');
+    const brokenSeedsDir = join(degDir, 'broken-seeds');
+    mkdirSync(brokenSeedsDir, { recursive: true });
+    writeFileSync(join(brokenSeedsDir, 'corrupt.json'), '{not-json', 'utf8');
+
+    const degStore = new Store(degWsPath);
+    const degSrv = await startResearchHttpServer(degStore, {
+      researchDbPath: degResPath,
+      workspaceDbPath: degWsPath,
+      seedsDir: brokenSeedsDir,
+      getRiskHalted: () => false,
+    });
+    try {
+      assert.equal(existsSync(degResPath), false, '지연 초기화 전에는 DB 파일이 없어야 합니다.');
+      const okState = await degSrv.get('/api/state');
+      assert.equal(okState.status, 200);
+
+      const res503 = await degSrv.get('/api/research/overview');
+      assert.equal(res503.status, 503);
+      assert.equal(((await res503.json()) as any).code, 'RESEARCH_SERVICE_UNAVAILABLE');
+    } finally {
+      await degSrv.close();
+      degStore.close();
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });

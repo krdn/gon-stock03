@@ -5,18 +5,18 @@
  * - 운영 모듈(`server/kis`, `server/paper`, `server/realtime`, `server/store`, `server/engine`, `server/http`)을
  *   일절 import하지 않고 오직 읽기 전용 콜백(`getRiskHalted`, `getWorkspaceDbPath`)만 주입받는다.
  */
-import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { WorkerOptions } from 'node:worker_threads';
 import { runPairedAblation } from '../../shared/quant/bootstrap.ts';
 import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import { DEFAULT_MANUAL_PRESET_RISK } from '../../shared/quant/guardrail-induction.ts';
-import { genomeWarmup } from '../../shared/quant/signals.ts';
+import { genomeWarmup, isPortfolioSignal } from '../../shared/quant/signals.ts';
 import { sliceUniverseByIndex } from '../../shared/quant/splits.ts';
 import type {
   PromotionStage,
   StrategyFamily,
+  StrategyGenomeV1,
 } from '../../shared/quant/types.ts';
 import { ArenaEngine } from './arena-engine.ts';
 import {
@@ -61,6 +61,9 @@ export interface ResearchMountOptions {
   maxConcurrentRuns?: number;
   runTimeoutMs?: number;
   leaseMs?: number;
+  sweepIntervalMs?: number;
+  queuedOrphanGraceMs?: number;
+  now?: () => number;
   iterationDelayMs?: number;
   rsiDir?: string;
   seedsDir?: string;
@@ -215,6 +218,25 @@ function parseOptionalExpectedRevision(body: Record<string, unknown>): number | 
   return body.expectedRevision;
 }
 
+function collectRequiredGenomeCodes(genome: StrategyGenomeV1): string[] {
+  const codes = new Set<string>();
+  for (const c of genome.universe.codes) {
+    codes.add(c);
+  }
+  if (typeof genome.universe.safeAsset === 'string' && genome.universe.safeAsset.length > 0) {
+    codes.add(genome.universe.safeAsset);
+  }
+  if (isPortfolioSignal(genome.signal)) {
+    for (const c of genome.signal.assets) {
+      codes.add(c);
+    }
+    if (typeof genome.signal.safeAsset === 'string' && genome.signal.safeAsset.length > 0) {
+      codes.add(genome.signal.safeAsset);
+    }
+  }
+  return [...codes];
+}
+
 /**
  * 독립 실행 및 테스트 주입이 가능한 연구 서비스 인스턴스를 생성한다.
  */
@@ -246,6 +268,8 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     maxConcurrentRuns: options.maxConcurrentRuns,
     allowDistinctInMemory: usingDefaultInMemory,
     leaseOwner: options.leaseOwner,
+    queuedOrphanGraceMs: options.queuedOrphanGraceMs,
+    now: options.now,
   });
 
   const runner = new ResearchRunner({
@@ -254,6 +278,7 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     nodeEnv: options.nodeEnv,
     runTimeoutMs: options.runTimeoutMs,
     leaseMs: options.leaseMs,
+    sweepIntervalMs: options.sweepIntervalMs,
     iterationDelayMs: options.iterationDelayMs,
     resolveWorkerUrl: options.resolveWorkerUrl,
     onWorkerSpawned: options.onWorkerSpawned,
@@ -397,16 +422,8 @@ export function createResearchMount(
     }
   };
 
-  const defaultDiskResearchPath =
-    wsPath.trim() !== ':memory:'
-      ? path.join(path.dirname(path.resolve(wsPath)), 'research.sqlite')
-      : null;
-
-  if (
-    customOptions !== undefined ||
-    mergedOptions.eagerInit === true ||
-    (defaultDiskResearchPath !== null && existsSync(defaultDiskResearchPath))
-  ) {
+  // eagerInit === true가 명시된 경우에만 부팅 즉시 오픈하고, 기본 경로에서는 첫 /api/research/* 요청까지 DB 생성을 지연한다.
+  if (mergedOptions.eagerInit === true) {
     try {
       service = createResearchService(mergedOptions);
     } catch (err) {
@@ -782,6 +799,22 @@ export function createResearchMount(
           let ablation = rec.ablation;
           if (!ablation) {
             const synth = loadSyntheticBenchmarkDataset().universe!;
+            const availCodes = new Set(synth.assets.map((a) => a.code));
+            const requiredCodes = collectRequiredGenomeCodes(rec.genome);
+            const missingCodes = requiredCodes.filter((c) => !availCodes.has(c));
+            if (missingCodes.length > 0) {
+              throw new ResearchHttpError(
+                422,
+                'DATASET_UNIVERSE_MISMATCH',
+                `미채점 게놈(${genomeId})의 대상 종목(${missingCodes.join(', ')})이 기본 합성 벤치마크 유니버스에 포함되어 있지 않습니다.`,
+                {
+                  errorCode: 'DATASET_UNIVERSE_MISMATCH',
+                  genomeId,
+                  missingCodes,
+                },
+              );
+            }
+
             const totalBars = synth.dates.length;
             const holdoutBars = Math.max(25, Math.floor(totalBars * 0.2));
             const holdoutStart = totalBars - holdoutBars;

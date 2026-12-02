@@ -324,7 +324,7 @@ export function evaluateAndCreateCandidate(
     tradingDays,
     trainDays,
     holdoutDays,
-    rawExecutionEvidence,
+    rawExecutionEvidence: rawExecutionEvidence ?? undefined,
     evalTradeCount: evalTrades.length,
     evalTrades,
     initialPositions: {},
@@ -370,6 +370,7 @@ export function evaluateAndCreateCandidate(
     dsrCumulative: verdict.dsrCumulative,
     oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
     stress2xExpectedReturnPct: stats2x.totalReturnPct,
+    rawExecutionEvidence,
     rawExecutionVerification: verdict.rawExecutionVerification,
     legacyCompatibility: legacyProjection.compatible
       ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }

@@ -4,16 +4,16 @@
  * - `summary.json`, `lock.json`(`program.lock.json` 포함), `ledger.jsonl` 간 `project` 표식을 전수 대조해
  *   서로 상충하거나 `'krdn/gon-stock03'`이 아니면 즉시 배제한다.
  * - 원문 `digest` 자유 텍스트나 `hypothesis` 원문을 절대 반환하지 않고 구조화된 허용 필드만 반환한다.
- * - `openSync(O_RDONLY | O_NOFOLLOW)` -> `fstatSync(fd)` -> `readSync(fd)` -> `closeSync(fd)` 단일 fd 읽기와
- *   요청당 최대 20개 디렉터리 · 총 4 MiB 바이트 예산을 강제한다.
+ * - `lstatSync` 선차단 -> `openSync(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` -> `fstatSync(fd)` -> `readSync(fd)` -> `closeSync(fd)`
+ *   단일 fd 읽기와 `opendirSync` 스트리밍 열거 상한(최대 100개 엔트리) · 최대 20개 run · 총 4 MiB 바이트 예산을 강제한다.
  */
 import {
   closeSync,
   constants as fsConstants,
   fstatSync,
   lstatSync,
+  opendirSync,
   openSync,
-  readdirSync,
   readSync,
   realpathSync,
 } from 'node:fs';
@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const TARGET_RSI_PROJECT = 'krdn/gon-stock03';
+export const MAX_RSI_ENUMERATED_ENTRIES = 100;
 export const MAX_RSI_SCAN_DIRS = 20;
 export const MAX_RSI_TOTAL_READ_BYTES = 4 * 1024 * 1024;
 
@@ -55,6 +56,7 @@ export interface ExternalRsiRunEntry {
 }
 
 export interface RsiReadTraversalStats {
+  enumeratedEntries: number;
   scannedDirs: number;
   bytesRead: number;
 }
@@ -112,8 +114,8 @@ export function redactSecretsAndHostPaths(
 }
 
 /**
- * TOCTOU 없이 단일 파일 디스크립터로 정규 텍스트 파일을 예산 한도 내에서 읽는다.
- * - 심볼릭 링크(`O_NOFOLLOW` / `ELOOP`), 비정규 파일, 예산 초과 시 `{ exists: true, ok: false }`를 반환한다.
+ * 특수 파일(FIFO·소켓·디바이스·심링크·디렉터리) 블로킹 및 TOCTOU를 원천 차단하며
+ * 단일 파일 디스크립터로 정규 텍스트 파일을 예산 한도 내에서 읽는다.
  */
 function readSingleFdBoundedText(
   parentRealDir: string,
@@ -131,13 +133,39 @@ function readSingleFdBoundedText(
   }
 
   const filePath = path.join(parentRealDir, fileName);
-  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+
+  // 1차 선차단: openSync 전에 lstatSync로 미존재/심링크/비정규 파일(FIFO·소켓·디바이스·디렉터리) 및 예산 초과 즉시 거부
+  let preStat;
+  try {
+    preStat = lstatSync(filePath, { throwIfNoEntry: false });
+  } catch {
+    return { exists: true, ok: false, content: null };
+  }
+  if (!preStat) {
+    return { exists: false, ok: true, content: null };
+  }
+  if (
+    preStat.isSymbolicLink() ||
+    !preStat.isFile() ||
+    preStat.size < 0 ||
+    preStat.size > budget.remainingBytes
+  ) {
+    return { exists: true, ok: false, content: null };
+  }
+
+  const openFlags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
 
   let fd: number;
   try {
     fd = openSync(filePath, openFlags);
   } catch (err) {
-    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
     if (code === 'ENOENT') {
       return { exists: false, ok: true, content: null };
     }
@@ -514,7 +542,7 @@ export function readLocalRsiRuns(
   const absBase = path.resolve(configuredDir);
   const baseStat = lstatSync(absBase, { throwIfNoEntry: false });
   if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
-    options.onStats?.({ scannedDirs: 0, bytesRead: 0 });
+    options.onStats?.({ enumeratedEntries: 0, scannedDirs: 0, bytesRead: 0 });
     return [];
   }
 
@@ -522,30 +550,51 @@ export function readLocalRsiRuns(
   try {
     realBase = realpathSync(absBase);
   } catch {
-    options.onStats?.({ scannedDirs: 0, bytesRead: 0 });
+    options.onStats?.({ enumeratedEntries: 0, scannedDirs: 0, bytesRead: 0 });
     return [];
   }
 
-  let dirEntries;
+  let dir;
   try {
-    dirEntries = readdirSync(realBase, { withFileTypes: true });
+    dir = opendirSync(realBase);
   } catch {
-    options.onStats?.({ scannedDirs: 0, bytesRead: 0 });
+    options.onStats?.({ enumeratedEntries: 0, scannedDirs: 0, bytesRead: 0 });
     return [];
   }
 
-  const candidateEntries = dirEntries
-    .filter(
-      (entry) =>
+  const candidateEntryNames: string[] = [];
+  let enumeratedEntries = 0;
+  try {
+    while (enumeratedEntries < MAX_RSI_ENUMERATED_ENTRIES) {
+      const entry = dir.readSync();
+      if (entry === null) {
+        break;
+      }
+      enumeratedEntries += 1;
+      if (
         Boolean(entry.name) &&
         !entry.name.startsWith('.') &&
         !entry.name.includes('..') &&
         !entry.name.includes('/') &&
         !entry.name.includes('\\') &&
         !entry.isSymbolicLink() &&
-        entry.isDirectory(),
-    )
-    .sort((a, b) => b.name.localeCompare(a.name));
+        entry.isDirectory()
+      ) {
+        candidateEntryNames.push(entry.name);
+      }
+    }
+  } catch {
+    options.onStats?.({ enumeratedEntries, scannedDirs: 0, bytesRead: 0 });
+    return [];
+  } finally {
+    try {
+      dir.closeSync();
+    } catch {
+      // 디렉터리 핸들 닫기 예외 무시
+    }
+  }
+
+  candidateEntryNames.sort((a, b) => b.localeCompare(a));
 
   const budget: TraversalBudget = {
     remainingBytes: MAX_RSI_TOTAL_READ_BYTES,
@@ -554,12 +603,12 @@ export function readLocalRsiRuns(
   let scannedDirs = 0;
   const results: ExternalRsiRunEntry[] = [];
 
-  for (const entry of candidateEntries) {
+  for (const entryName of candidateEntryNames) {
     if (scannedDirs >= MAX_RSI_SCAN_DIRS || budget.remainingBytes <= 0) {
       break;
     }
 
-    const candidateSub = path.join(realBase, entry.name);
+    const candidateSub = path.join(realBase, entryName);
     const subStat = lstatSync(candidateSub, { throwIfNoEntry: false });
     if (!subStat || subStat.isSymbolicLink() || !subStat.isDirectory()) {
       continue;
@@ -576,13 +625,13 @@ export function readLocalRsiRuns(
     }
 
     scannedDirs += 1;
-    const parsed = parseSingleRunDirectory(realSub, entry.name, budget);
+    const parsed = parseSingleRunDirectory(realSub, entryName, budget);
     if (parsed) {
       results.push(parsed);
     }
   }
 
-  options.onStats?.({ scannedDirs, bytesRead: budget.bytesRead });
+  options.onStats?.({ enumeratedEntries, scannedDirs, bytesRead: budget.bytesRead });
 
   results.sort((a, b) => {
     const tA = a.createdAt ?? a.runId;
