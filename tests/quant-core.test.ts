@@ -12,8 +12,10 @@ import { atr, bollinger, dmi, ema, macd, rsi, sma } from '../shared/indicators.t
 import type { PortfolioRule } from '../shared/portfolio-rules.ts';
 import { STRATEGY_CATALOG, type ExitOverlay, type StrategyRule } from '../shared/strategy-rules.ts';
 import {
+  DEFAULT_FRICTION_CONFIG,
   GUARDRAIL_KINDS,
   adxDmiSeries,
+  alignDatedReturnSeries,
   atrSeries,
   bollingerSeries,
   buildEnsembleGenome,
@@ -23,11 +25,15 @@ import {
   canonicalizeGenome,
   comparePairedReturnSeries,
   computeDeflatedSharpeRatio,
+  computeExpectedMaxSharpe,
   computeFillPriceAndCost,
+  computeFrictionVersion,
   computeGenomeId,
   computeProbabilisticSharpeRatio,
+  computeUniverseDatasetSha,
   countIndependentRoundTrips,
   createHoldoutBenchmarkUniverse,
+  createSeededRng,
   createTrainBenchmarkUniverse,
   disparitySeries,
   donchianSeries,
@@ -42,6 +48,9 @@ import {
   keltnerSeries,
   krxTickSize,
   macdSeries,
+  normalCdf,
+  normalInvCdf,
+  pairedMultiAssetBootstrapSample,
   rollingAdvSeries,
   rollingVolatilitySeries,
   roundToKrxTick,
@@ -54,15 +63,72 @@ import {
   toLegacyProjection,
   tsMomentumSeries,
   validateStrategyGenome,
+  verifySpotLedgerInvariants,
   zscoreSeries,
   type AdaptiveGuardrailRule,
   type Bar,
+  type DatasetKind,
   type GuardrailKind,
+  type RawExecutionEvidence,
   type SimulationResult,
   type StrategyGenomeV1,
   type TradeRecord,
   type UniverseSeries,
 } from '../shared/quant/index.ts';
+
+/** 게놈을 일부 수정한 뒤 내용 주소 id를 재계산하는 테스트 헬퍼. */
+function patchGenome(
+  base: StrategyGenomeV1,
+  patch: Partial<Omit<StrategyGenomeV1, 'id'>>,
+): StrategyGenomeV1 {
+  const draft = { ...base, ...patch };
+  return { ...draft, id: computeGenomeId(draft) };
+}
+
+/** PromotionGuard 통과용 표준 KRX 원가격/조정계수 검증 증거 생성 헬퍼. */
+function makeValidRawExecutionEvidence(): RawExecutionEvidence {
+  return {
+    sourceId: 'kis-adjusted-vs-raw-check-v1',
+    samples: [
+      {
+        date: '20240603',
+        code: '005930',
+        side: 'buy',
+        isEtf: false,
+        rawPrice: 75_200,
+        adjustedPrice: 75_200,
+        adjustmentFactor: 1,
+        prevRawClose: 74_800,
+        qty: 10,
+        reportedSellTax: 0,
+      },
+      {
+        date: '20240610',
+        code: '005930',
+        side: 'sell',
+        isEtf: false,
+        rawPrice: 76_500,
+        adjustedPrice: 76_500,
+        adjustmentFactor: 1,
+        prevRawClose: 75_900,
+        qty: 10,
+        reportedSellTax: calcSellTax(76_500 * 10, false),
+      },
+      {
+        date: '20240612',
+        code: '069500',
+        side: 'sell',
+        isEtf: true,
+        rawPrice: 36_405,
+        adjustedPrice: 36_405,
+        adjustmentFactor: 1,
+        prevRawClose: 36_200,
+        qty: 20,
+        reportedSellTax: 0,
+      },
+    ],
+  };
+}
 
 /** 단일 종목 바 배열을 UniverseSeries로 래핑한다. */
 function wrapSingleUniverse(
@@ -95,27 +161,39 @@ test('지표 15종이 기존 shared/indicators.ts와 수치 정합성을 유지�
   const macdRes = macdSeries(closes, 12, 26, 9);
   const dmi14 = adxDmiSeries(bars, 14);
 
+  // 워밍업 이후 다수 인덱스 전구간 수치 패리티 검증(Opus m9)
+  const checkIndices: number[] = [];
+  for (let idx = 40; idx < bars.length; idx += 7) {
+    checkIndices.push(idx);
+  }
   const last = bars.length - 1;
-  assert.ok(Math.abs(sma20[last] - sma(closes, 20)) < 1e-8);
-  assert.ok(Math.abs(ema12[last] - ema(closes, 12)) < 1e-8);
-  assert.ok(Math.abs(rsi14[last] - rsi(closes, 14)) < 1e-8);
-  assert.ok(Math.abs(atr14[last] - atr(bars, 14)) < 1e-8);
+  if (!checkIndices.includes(last)) checkIndices.push(last);
 
-  const legBb = bollinger(closes, 20, 2);
-  assert.ok(Math.abs(bb20.mid[last] - legBb.mid) < 1e-8);
-  assert.ok(Math.abs(bb20.upper[last] - legBb.upper) < 1e-8);
-  assert.ok(Math.abs(bb20.lower[last] - legBb.lower) < 1e-8);
+  for (const idx of checkIndices) {
+    const subBars = bars.slice(0, idx + 1);
+    const subCloses = closes.slice(0, idx + 1);
 
-  const legMacd = macd(closes, 12, 26, 9);
-  assert.ok(Math.abs(macdRes.line[last] - legMacd.value) < 1e-8);
-  assert.ok(Math.abs(macdRes.hist[last] - legMacd.hist) < 1e-8);
-  assert.ok(Math.abs(macdRes.hist[last - 1] - legMacd.prevHist) < 1e-8);
+    assert.ok(Math.abs(sma20[idx] - sma(subCloses, 20)) < 1e-8, `sma20[${idx}] 패리티`);
+    assert.ok(Math.abs(ema12[idx] - ema(subCloses, 12)) < 1e-8, `ema12[${idx}] 패리티`);
+    assert.ok(Math.abs(rsi14[idx] - rsi(subCloses, 14)) < 1e-8, `rsi14[${idx}] 패리티`);
+    assert.ok(Math.abs(atr14[idx] - atr(subBars, 14)) < 1e-8, `atr14[${idx}] 패리티`);
 
-  const legDmi = dmi(bars, 14);
-  assert.ok(Math.abs(dmi14.plusDI[last] - legDmi.plusDI) < 1e-8);
-  assert.ok(Math.abs(dmi14.minusDI[last] - legDmi.minusDI) < 1e-8);
-  assert.ok(Math.abs(dmi14.adx[last] - legDmi.adx) < 1e-8);
-  assert.ok(Math.abs(dmi14.adx[last - 1] - legDmi.prev.adx) < 1e-8);
+    const legBb = bollinger(subCloses, 20, 2);
+    assert.ok(Math.abs(bb20.mid[idx] - legBb.mid) < 1e-8, `bb20.mid[${idx}] 패리티`);
+    assert.ok(Math.abs(bb20.upper[idx] - legBb.upper) < 1e-8, `bb20.upper[${idx}] 패리티`);
+    assert.ok(Math.abs(bb20.lower[idx] - legBb.lower) < 1e-8, `bb20.lower[${idx}] 패리티`);
+
+    const legMacd = macd(subCloses, 12, 26, 9);
+    assert.ok(Math.abs(macdRes.line[idx] - legMacd.value) < 1e-8, `macd.line[${idx}] 패리티`);
+    assert.ok(Math.abs(macdRes.hist[idx] - legMacd.hist) < 1e-8, `macd.hist[${idx}] 패리티`);
+    assert.ok(Math.abs(macdRes.hist[idx - 1] - legMacd.prevHist) < 1e-8, `macd.prevHist[${idx}] 패리티`);
+
+    const legDmi = dmi(subBars, 14);
+    assert.ok(Math.abs(dmi14.plusDI[idx] - legDmi.plusDI) < 1e-8, `plusDI[${idx}] 패리티`);
+    assert.ok(Math.abs(dmi14.minusDI[idx] - legDmi.minusDI) < 1e-8, `minusDI[${idx}] 패리티`);
+    assert.ok(Math.abs(dmi14.adx[idx] - legDmi.adx) < 1e-8, `adx[${idx}] 패리티`);
+    assert.ok(Math.abs(dmi14.adx[idx - 1] - legDmi.prev.adx) < 1e-8, `prevAdx[${idx}] 패리티`);
+  }
 
   // 추가 P1/시장 지표 8종 유한성 및 경계 확인
   const dc = donchianSeries(bars, 20);
@@ -394,28 +472,28 @@ test('게놈 엄격 검증기: 비허용 필드 거부 · 순환 참조 차단 �
   }
 
   // P1 신규 신호 및 다중 가드레일은 research_only 반환
-  const p1Genome: StrategyGenomeV1 = {
-    ...base,
+  const p1Genome = patchGenome(base, {
     family: 'p1_alpha',
     signal: { kind: 'ts_momentum', lookbackDays: 60, skipDays: 5, volLookback: 20, targetAnnualVolPct: 18, threshold: 0.02 },
     sizing: { kind: 'all_in' },
     risk: { unconstrained: true, rules: [] },
-  };
+  });
   assert.equal(validateStrategyGenome(p1Genome).ok, true);
   const p1Proj = toLegacyProjection(p1Genome);
   assert.equal(p1Proj.compatible, false);
   if (!p1Proj.compatible) assert.equal(p1Proj.reason, 'research_only');
 
-  const multiGuardrailProj = toLegacyProjection({
-    ...base,
-    risk: {
-      unconstrained: false,
-      rules: [
-        { kind: 'stop_pct', params: { pct: 5 }, provenance: { origin: 'induced' } },
-        { kind: 'time_stop', params: { maxBars: 15 }, provenance: { origin: 'induced' } },
-      ],
-    },
-  });
+  const multiGuardrailProj = toLegacyProjection(
+    patchGenome(base, {
+      risk: {
+        unconstrained: false,
+        rules: [
+          { kind: 'stop_pct', params: { pct: 5 }, provenance: { origin: 'induced' } },
+          { kind: 'time_stop', params: { maxBars: 15 }, provenance: { origin: 'induced' } },
+        ],
+      },
+    }),
+  );
   assert.equal(multiGuardrailProj.compatible, false);
   if (!multiGuardrailProj.compatible) assert.equal(multiGuardrailProj.reason, 'research_only');
 });
@@ -447,33 +525,34 @@ test('미래 봉 변조 시 과거 신호·체결·자본 곡선 불변(Look-ahe
   };
 
   const primaryCode = baseUniverse.assets[0].code;
+  const baseSingleLookahead = fromLegacyStrategy({
+    code: primaryCode,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.basic,
+  });
+  const baseEnsembleLookahead = buildEnsembleGenome({
+    codes: [primaryCode],
+    threshold: 0.25,
+    members: [
+      { id: 'm1', weight: 0.5, signal: STRATEGY_CATALOG.ma_crossover.presets.aggressive },
+      { id: 'm2', weight: 0.5, signal: { kind: 'ibs_reversion', entryIbs: 0.25, exitIbs: 0.7, trendMaPeriod: 40, maxHoldDays: 7 } },
+    ],
+  });
   const testGenomes: StrategyGenomeV1[] = [
-    fromLegacyStrategy({ code: primaryCode, rule: STRATEGY_CATALOG.ma_crossover.presets.basic }),
+    baseSingleLookahead,
     fromLegacyStrategy({ code: primaryCode, rule: STRATEGY_CATALOG.donchian_breakout.presets.aggressive }),
-    {
-      ...fromLegacyStrategy({ code: primaryCode, rule: STRATEGY_CATALOG.ma_crossover.presets.basic }),
+    patchGenome(baseSingleLookahead, {
       family: 'p1_alpha',
       signal: { kind: 'ts_momentum', lookbackDays: 40, skipDays: 5, volLookback: 20, targetAnnualVolPct: 20, threshold: 0.01 },
-    },
-    {
-      ...fromLegacyStrategy({ code: primaryCode, rule: STRATEGY_CATALOG.ma_crossover.presets.basic }),
+    }),
+    patchGenome(baseSingleLookahead, {
       family: 'p1_alpha',
       signal: { kind: 'zscore_reversion', lookback: 20, entryZ: 1.5, exitZ: 0.2, trendMaPeriod: 50, stopZ: 3.5 },
-    },
-    {
-      ...fromLegacyStrategy({ code: primaryCode, rule: STRATEGY_CATALOG.ma_crossover.presets.basic }),
+    }),
+    patchGenome(baseSingleLookahead, {
       family: 'p1_alpha',
       signal: { kind: 'ibs_reversion', entryIbs: 0.2, exitIbs: 0.75, trendMaPeriod: 50, maxHoldDays: 7 },
-    },
-    {
-      ...buildEnsembleGenome({
-        codes: [primaryCode],
-        threshold: 0.25,
-        members: [
-          { id: 'm1', weight: 0.5, signal: STRATEGY_CATALOG.ma_crossover.presets.aggressive },
-          { id: 'm2', weight: 0.5, signal: { kind: 'ibs_reversion', entryIbs: 0.25, exitIbs: 0.7, trendMaPeriod: 40, maxHoldDays: 7 } },
-        ],
-      }),
+    }),
+    patchGenome(baseEnsembleLookahead, {
       signal: {
         kind: 'ensemble',
         threshold: 0.25,
@@ -483,7 +562,7 @@ test('미래 봉 변조 시 과거 신호·체결·자본 곡선 불변(Look-ahe
         ],
         regimeWeighting: { enabled: true, trendMaPeriod: 50, volLookback: 20, volThresholdAnnualPct: 25 },
       },
-    },
+    }),
     fromLegacyStrategy({
       code: baseUniverse.assets[0].code,
       rule: {
@@ -591,7 +670,10 @@ test('B군 시장 물리(KRX 호가단위·상하한가 체결 불가·거래별
     { kind: 'fractional_kelly', lambda: 0.4, lookbackTrades: 30, minFraction: 0.1, maxFraction: 0.7 },
   ];
   for (const sizing of sizings) {
-    const g: StrategyGenomeV1 = { ...fromLegacyStrategy({ code, rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive }), sizing };
+    const g = patchGenome(
+      fromLegacyStrategy({ code, rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive }),
+      { sizing },
+    );
     const res = simulateStrategy(synth, g, { initialCapital: 10_000_000 });
     assert.equal(res.invariantsVerified, true, `사이징 ${sizing.kind} 장부 불변식 통과`);
     const tradeCostSum = res.trades.reduce((s, t) => s + t.cost.totalCost, 0);
@@ -626,14 +708,14 @@ test('B군 시장 물리(KRX 호가단위·상하한가 체결 불가·거래별
   const baseSingle = fromLegacyStrategy({ code, rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive });
   const bypassRes = simulateStrategy(
     synth,
-    { ...baseSingle, risk: { unconstrained: true, rules: all15Rules.slice(0, 5) } },
+    patchGenome(baseSingle, { risk: { unconstrained: true, rules: all15Rules.slice(0, 5) } }),
     { initialCapital: 10_000_000 },
   );
   assert.equal(bypassRes.guardrailTriggers.length, 0);
 
   // unconstrained: false이면 15종 가드레일이 모두 유효 검증 및 정상 실행되어야 함(8개 상한 분할)
-  const batchA = { ...baseSingle, risk: { unconstrained: false, rules: all15Rules.slice(0, 8) } };
-  const batchB = { ...baseSingle, risk: { unconstrained: false, rules: all15Rules.slice(8, 15) } };
+  const batchA = patchGenome(baseSingle, { risk: { unconstrained: false, rules: all15Rules.slice(0, 8) } });
+  const batchB = patchGenome(baseSingle, { risk: { unconstrained: false, rules: all15Rules.slice(8, 15) } });
   assert.equal(validateStrategyGenome(batchA).ok, true);
   assert.equal(validateStrategyGenome(batchB).ok, true);
   const activeResA = simulateStrategy(synth, batchA, { initialCapital: 10_000_000 });
@@ -645,24 +727,36 @@ test('B군 시장 물리(KRX 호가단위·상하한가 체결 불가·거래별
 });
 
 test('C군 Hard Gate 치팅 방어: 0거래 · 분할체결 부풀리기 · 먼지노출 시 6키 모두 0 출력', () => {
+  const stdFrictionConfig = { ...DEFAULT_FRICTION_CONFIG };
+  const stdFrictionVersion = computeFrictionVersion(stdFrictionConfig);
+  const allDates = Array.from({ length: 120 }, (_, i) => `2024${String(i + 1).padStart(4, '0')}`);
   const baseSim: SimulationResult = {
     genomeId: 'test-genome',
     datasetKind: 'synthetic_regime_benchmark',
-    frictionVersion: 'krx-b-physics-v1:test',
+    frictionVersion: stdFrictionVersion,
+    frictionConfig: stdFrictionConfig,
     initialCapital: 10_000_000,
     finalEquity: 10_800_000,
     warmupBars: 20,
-    dates: Array.from({ length: 120 }, (_, i) => `2024${String(i + 1).padStart(4, '0')}`),
+    evalStartIndex: 20,
+    dates: allDates,
+    evalDates: allDates.slice(20),
     equityCurve: Array.from({ length: 120 }, (_, i) => 10_000_000 + i * 6_000),
     dailyReturns: Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? 0.002 : -0.0005)),
     exposureSeries: Array.from({ length: 100 }, () => 0.4),
     trades: [],
+    episodePnls: [],
     guardrailTriggers: [],
     blockedByPriceLimit: 0,
+    cappedByAdvParticipation: 0,
     totalCommission: 0,
     totalTax: 0,
     totalSlippage: 0,
     totalCost: 0,
+    evalTotalCommission: 0,
+    evalTotalTax: 0,
+    evalTotalSlippage: 0,
+    evalTotalCost: 0,
     ruinBreached: false,
     invariantsVerified: true,
     parityMode: false,
@@ -699,7 +793,15 @@ test('C군 Hard Gate 치팅 방어: 0거래 · 분할체결 부풀리기 · 먼�
     referencePrice: 10_000,
     fillPrice: 10_000,
     notional: qty * 10_000,
-    cost: { commission: 10, tax: 0, slippage: 5, totalCost: 15, impactBps: 0, spreadBps: 5, frictionVersion: 'v1' },
+    cost: {
+      commission: 10,
+      tax: 0,
+      slippage: 5,
+      totalCost: 15,
+      impactBps: 0,
+      spreadBps: 5,
+      frictionVersion: stdFrictionVersion,
+    },
     reason: 'split-test',
     positionAfter: posAfter,
     ...(side === 'sell' ? { realizedPnl: 100 } : {}),
@@ -721,6 +823,9 @@ test('C군 Hard Gate 치팅 방어: 0거래 · 분할체결 부풀리기 · 먼�
     totalCommission: 80,
     totalSlippage: 40,
     totalCost: 120,
+    evalTotalCommission: 80,
+    evalTotalSlippage: 40,
+    evalTotalCost: 120,
   });
   assertAllSixZero(splitEval);
   assert.ok(splitEval.gateFailures.includes('MIN_ROUND_TRIPS'));
@@ -731,13 +836,19 @@ test('C군 Hard Gate 치팅 방어: 0거래 · 분할체결 부풀리기 · 먼�
     dustTrades.push(makeTrade(21 + k * 4, 'buy', 1, 1));
     dustTrades.push(makeTrade(22 + k * 4, 'sell', 1, 0));
   }
-  const dustEval = evaluateSimulation({
-    ...baseSim,
-    exposureSeries: Array.from({ length: 100 }, () => 0.005),
+  const dustCostFields = {
     trades: dustTrades,
     totalCommission: 100,
     totalSlippage: 50,
     totalCost: 150,
+    evalTotalCommission: 100,
+    evalTotalSlippage: 50,
+    evalTotalCost: 150,
+  };
+  const dustEval = evaluateSimulation({
+    ...baseSim,
+    exposureSeries: Array.from({ length: 100 }, () => 0.005),
+    ...dustCostFields,
   });
   assertAllSixZero(dustEval);
   assert.ok(dustEval.gateFailures.includes('MIN_EXPOSURE'));
@@ -747,10 +858,7 @@ test('C군 Hard Gate 치팅 방어: 0거래 · 분할체결 부풀리기 · 먼�
     ...baseSim,
     ruinBreached: true,
     finalEquity: 2_000_000,
-    trades: dustTrades,
-    totalCommission: 100,
-    totalSlippage: 50,
-    totalCost: 150,
+    ...dustCostFields,
   });
   assertAllSixZero(ruinEval);
   assert.ok(ruinEval.gateFailures.includes('RUIN_BREACHED'));
@@ -758,22 +866,19 @@ test('C군 Hard Gate 치팅 방어: 0거래 · 분할체결 부풀리기 · 먼�
   const nanEval = evaluateSimulation({
     ...baseSim,
     dailyReturns: [Number.NaN, ...baseSim.dailyReturns.slice(1)],
-    trades: dustTrades,
-    totalCommission: 100,
-    totalSlippage: 50,
-    totalCost: 150,
+    ...dustCostFields,
   });
   assertAllSixZero(nanEval);
   assert.ok(nanEval.gateFailures.includes('NON_FINITE_VALUE'));
 
   // 5) Hard Gate 전부 통과 시 totalScore === deterministicScore === round(100 * weightedSum, 4)
-  const validEval = evaluateSimulation({
-    ...baseSim,
-    trades: dustTrades,
-    totalCommission: 100,
-    totalSlippage: 50,
-    totalCost: 150,
-  }, { nBudget: 2, nCumulative: 5, stressExpectedReturnPct: 3.5, oosPositiveFoldRatio: 0.8 });
+  const validEval = evaluateSimulation(
+    {
+      ...baseSim,
+      ...dustCostFields,
+    },
+    { nBudget: 2, nCumulative: 5, stressExpectedReturnPct: 3.5, oosPositiveFoldRatio: 0.8 },
+  );
   assert.equal(validEval.hardGatesPassed, true);
   assert.equal(validEval.totalScore, validEval.deterministicScore);
   const mv = validEval.metricVector;
@@ -894,7 +999,7 @@ test('Paired Block Bootstrap 동일 정책 차이 0, 멀티레짐 벤치마크, 
   assert.equal(identicalAblation.eMinusU.cvar95.mean, 0);
   assert.equal(identicalAblation.eMinusU.netReturn.mean, 0);
 
-  // 5) Failure-Driven Guardrail Induction + Leave-One-Out Ablation + U/H/E Paired CI 동작 검증
+  // 5) Failure-Driven Guardrail Induction + 3분할 + Leave-One-Out Ablation + 미접촉 Holdout U/H/E 검증
   const induction = induceGuardrails(trainA, baseGenome, {
     initialCapital: 10_000_000,
     seed: 'induction-smoke-v1',
@@ -905,32 +1010,43 @@ test('Paired Block Bootstrap 동일 정책 차이 0, 멀티레짐 벤치마크, 
     purgeBars: 5,
     embargoBars: 5,
   });
-  assert.ok(induction.trialsConsumed > 0);
-  assert.ok(induction.datasetSha.length === 64);
-  assert.ok(induction.oosFoldsUsed >= 1);
-  assert.equal(induction.ablationReport.arms.U.unconstrained, true);
-  assert.equal(induction.ablationReport.arms.H.unconstrained, false);
-  if (induction.unconstrainedWinner) {
-    assert.equal(induction.adoptedPolicy.unconstrained, true);
-    assert.equal(induction.adoptedPolicy.rules.length, 0);
-  } else {
-    assert.equal(induction.adoptedPolicy.unconstrained, false);
-    assert.ok(induction.adoptedPolicy.rules.length >= 1);
-    for (const rule of induction.adoptedPolicy.rules) {
-      assert.ok(rule.provenance.evidence !== undefined, '채택 규칙에는 통계 근거 원장이 기록되어야 합니다.');
-      assert.ok(rule.provenance.evidence!.ciLow > 0 || Number.isFinite(rule.provenance.evidence!.deltaMean));
-      assert.equal(rule.provenance.evidence!.datasetSha, induction.datasetSha);
+  assert.equal(induction.status, 'ok');
+  if (induction.status === 'ok') {
+    assert.ok(induction.trialsConsumed > 0);
+    assert.ok(induction.datasetSha.length === 64);
+    assert.ok(induction.oosFoldsUsed >= 1);
+    assert.ok(induction.splitBoundaries.trainEnd < induction.splitBoundaries.selectionOosStart);
+    assert.ok(induction.splitBoundaries.selectionOosEnd <= induction.splitBoundaries.holdoutStart);
+    assert.equal(induction.ablationReport.arms.U.unconstrained, true);
+    assert.equal(induction.ablationReport.arms.H.unconstrained, false);
+    // 최종 U/H/E 평가는 오직 미접촉 [holdoutStart, holdoutEnd) 구간에서만 실행
+    assert.deepEqual(
+      induction.ablationReport.arms.U.simulation.evalDates,
+      trainA.dates.slice(induction.splitBoundaries.holdoutStart, induction.splitBoundaries.holdoutEnd),
+    );
+    if (induction.unconstrainedWinner) {
+      assert.equal(induction.adoptedPolicy.unconstrained, true);
+      assert.equal(induction.adoptedPolicy.rules.length, 0);
+    } else {
+      assert.equal(induction.adoptedPolicy.unconstrained, false);
+      assert.ok(induction.adoptedPolicy.rules.length >= 1);
+      for (const rule of induction.adoptedPolicy.rules) {
+        assert.ok(rule.provenance.evidence !== undefined, '채택 규칙에는 통계 근거 원장이 기록되어야 합니다.');
+        assert.equal(rule.provenance.origin, 'ablated_survivor');
+        assert.equal(rule.provenance.evidence!.split, 'selection_oos');
+        assert.equal(rule.provenance.evidence!.datasetSha, induction.datasetSha);
+      }
     }
   }
 });
 
-test('PromotionGuard 전 경계값 테스트(41일 raw · 251일/400일/800일 adjusted · synthetic · raw · halted · DSR 이중 집계)', () => {
+test('PromotionGuard 전 경계값 테스트(41일 raw · 251일/400일/800일 adjusted · synthetic · raw · halted · 구조화된 원주가 근거 · DSR 이중 집계)', () => {
   const passingBase = {
     datasetKind: 'observed_daily_adjusted' as const,
     tradingDays: 800,
     trainDays: 650,
     holdoutDays: 150,
-    rawExecutionCheckPassed: true,
+    rawExecutionEvidence: makeValidRawExecutionEvidence(),
     riskHalted: false,
     hardGatesPassed: true,
     dsrBudget: 0.99,
@@ -949,10 +1065,11 @@ test('PromotionGuard 전 경계값 테스트(41일 raw · 251일/400일/800일 a
   assert.equal(ok.eligible, true);
   assert.equal(ok.recommendedStage, 'paper_probation');
   assert.deepEqual(ok.reasons, []);
+  assert.equal(ok.rawExecutionVerification.passed, true);
   assert.equal(ok.nBudget, 12);
   assert.equal(ok.nCumulative, 48);
 
-  // 41일 raw -> INSUFFICIENT_DATA 및 RAW_NOT_PROMOTABLE
+  // 41일 raw -> primaryReason === INSUFFICIENT_DATA 최우선, reasons에 RAW_NOT_PROMOTABLE 병기
   const raw41 = evaluatePromotionGuard({
     ...passingBase,
     datasetKind: 'observed_daily_raw',
@@ -961,6 +1078,7 @@ test('PromotionGuard 전 경계값 테스트(41일 raw · 251일/400일/800일 a
     holdoutDays: 11,
   });
   assert.equal(raw41.eligible, false);
+  assert.equal(raw41.primaryReason, 'INSUFFICIENT_DATA');
   assert.ok(raw41.reasons.includes('INSUFFICIENT_DATA'));
   assert.ok(raw41.reasons.includes('RAW_NOT_PROMOTABLE'));
 
@@ -1045,5 +1163,1031 @@ test('PromotionGuard 전 경계값 테스트(41일 raw · 251일/400일/800일 a
     evaluatePromotionGuard({ ...passingBase, stress2xExpectedReturnPct: 0 }).reasons.includes(
       'FAILED_2X_COST_STRESS',
     ),
+  );
+});
+
+
+// ============================================================================
+// 1차 양대 적대적 교차 감사(Opus 5.5 × Astra 6.2) 통합 보완 16개 항목 전 반례 회귀 테스트
+// ============================================================================
+
+test('[회귀 #1 Astra B1] induceGuardrails는 trainEnd < warmup + 최소 학습 봉일 때 학습 창을 OOS로 확장하지 않고 INSUFFICIENT_DATA를 반환한다', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'b1-no-oos-leak',
+    tradingDays: 200,
+    startDate: '20230102',
+  });
+  // ma_crossover(5, 20)의 warmup === 21
+  const genome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: { kind: 'ma_crossover', maType: 'sma', fast: 5, slow: 20 },
+  });
+  // minTrainBars=15, purgeBars=5 -> folds[0].trainEnd === 10 < warmup(21) + 20 = 41
+  const res = induceGuardrails(synth, genome, {
+    initialCapital: 10_000_000,
+    minTrainBars: 15,
+    testBars: 30,
+    purgeBars: 5,
+    embargoBars: 2,
+    holdoutBars: 40,
+    bootstrapB: 40,
+    maxTrials: 12,
+  });
+
+  assert.equal(res.status, 'INSUFFICIENT_DATA');
+  assert.equal(res.splitBoundaries.trainEnd, 10);
+  assert.ok(res.splitBoundaries.trainEnd < res.splitBoundaries.selectionOosStart);
+  assert.equal(res.trialsConsumed, 0);
+  assert.equal(res.candidateRulesTested, 0);
+  assert.equal(res.unconstrainedWinner, true);
+  assert.equal(res.ablationReport, null);
+  assert.equal(res.autopsy, null);
+});
+
+test('[회귀 #2 Astra B2 + Opus M5/m1/m2] PromotionGuard 완전 Fail-Closed: 미지원 datasetKind · riskHalted 비명시 · 분할일수 불일치 · 단순 boolean 우회 차단', () => {
+  const validBase = {
+    datasetKind: 'observed_daily_adjusted' as const,
+    tradingDays: 800,
+    trainDays: 650,
+    holdoutDays: 150,
+    rawExecutionEvidence: makeValidRawExecutionEvidence(),
+    riskHalted: false,
+    hardGatesPassed: true,
+    dsrBudget: 0.99,
+    dsrCumulative: 0.97,
+    nBudget: 10,
+    nCumulative: 30,
+    oosPositiveFoldRatio: 0.75,
+    independentRoundTrips: 20,
+    distinctTradeDays: 30,
+    timeWeightedExposure: 0.4,
+    stress2xExpectedReturnPct: 3.5,
+  };
+
+  // 1) 알 수 없는 datasetKind 문자열 -> UNSUPPORTED_DATASET_KIND
+  const unknownKind = evaluatePromotionGuard({
+    ...validBase,
+    datasetKind: 'custom_unverified_feed' as unknown as DatasetKind,
+  });
+  assert.equal(unknownKind.eligible, false);
+  assert.ok(unknownKind.reasons.includes('UNSUPPORTED_DATASET_KIND'));
+
+  // 2) riskHalted가 undefined 또는 null -> HALTED_BLOCKED (riskHalted !== false)
+  const haltedUndef = evaluatePromotionGuard({
+    ...validBase,
+    riskHalted: undefined as unknown as boolean,
+  });
+  assert.equal(haltedUndef.eligible, false);
+  assert.ok(haltedUndef.reasons.includes('HALTED_BLOCKED'));
+
+  const haltedNull = evaluatePromotionGuard({
+    ...validBase,
+    riskHalted: null as unknown as boolean,
+  });
+  assert.equal(haltedNull.eligible, false);
+  assert.ok(haltedNull.reasons.includes('HALTED_BLOCKED'));
+
+  // 3) trainDays + holdoutDays > tradingDays, 소수, 음수 -> INVALID_SPLIT_COUNTS
+  const sumExceeds = evaluatePromotionGuard({
+    ...validBase,
+    tradingDays: 800,
+    trainDays: 700,
+    holdoutDays: 200,
+  });
+  assert.equal(sumExceeds.eligible, false);
+  assert.ok(sumExceeds.reasons.includes('INVALID_SPLIT_COUNTS'));
+
+  const nonIntSplit = evaluatePromotionGuard({
+    ...validBase,
+    trainDays: 650.5,
+  });
+  assert.equal(nonIntSplit.eligible, false);
+  assert.ok(nonIntSplit.reasons.includes('INVALID_SPLIT_COUNTS'));
+
+  const negativeHoldout = evaluatePromotionGuard({
+    ...validBase,
+    holdoutDays: -5,
+  });
+  assert.equal(negativeHoldout.eligible, false);
+  assert.ok(negativeHoldout.reasons.includes('INVALID_SPLIT_COUNTS'));
+
+  // 4) 단순 boolean rawExecutionCheckPassed: true만 있고 rawExecutionEvidence 없으면 우회 불가
+  const boolBypass = evaluatePromotionGuard({
+    ...validBase,
+    rawExecutionEvidence: undefined,
+    rawExecutionCheckPassed: true,
+  });
+  assert.equal(boolBypass.eligible, false);
+  assert.ok(boolBypass.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  assert.equal(boolBypass.rawExecutionVerification.passed, false);
+
+  // 5) rawExecutionEvidence의 KRX 호가 위반(50,007원은 50원 호가단위 위반) -> 거부
+  const badTickEv = evaluatePromotionGuard({
+    ...validBase,
+    rawExecutionEvidence: {
+      samples: [
+        {
+          date: '20240603',
+          code: '005930',
+          side: 'buy',
+          isEtf: false,
+          rawPrice: 50_007,
+          adjustedPrice: 50_007,
+          adjustmentFactor: 1,
+          prevRawClose: 50_000,
+          qty: 10,
+          reportedSellTax: 0,
+        },
+      ],
+    },
+  });
+  assert.equal(badTickEv.eligible, false);
+  assert.ok(badTickEv.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  // 6) rawExecutionEvidence의 ±30% 상한가 초과(+32%) 및 매도세 오기입 -> 거부
+  const badLimitAndTax = evaluatePromotionGuard({
+    ...validBase,
+    rawExecutionEvidence: {
+      samples: [
+        {
+          date: '20240603',
+          code: '005930',
+          side: 'sell',
+          isEtf: false,
+          rawPrice: 66_000,
+          adjustedPrice: 66_000,
+          adjustmentFactor: 1,
+          prevRawClose: 50_000, // +32%
+          qty: 10,
+          reportedSellTax: 0, // 주식 매도세 누락
+        },
+      ],
+    },
+  });
+  assert.equal(badLimitAndTax.eligible, false);
+  assert.ok(badLimitAndTax.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  assert.ok(badLimitAndTax.rawExecutionVerification.failures.length >= 2);
+
+  // 7) 41일 observed_daily_raw -> primaryReason === 'INSUFFICIENT_DATA' 우선순위
+  const raw41 = evaluatePromotionGuard({
+    ...validBase,
+    datasetKind: 'observed_daily_raw',
+    tradingDays: 41,
+    trainDays: 30,
+    holdoutDays: 11,
+  });
+  assert.equal(raw41.primaryReason, 'INSUFFICIENT_DATA');
+  assert.ok(raw41.reasons.includes('RAW_NOT_PROMOTABLE'));
+});
+
+test('[회귀 #3 Astra B3 + Opus m5] 시뮬레이터 날짜 정렬 검증 + 비동어반복 현금 보존식 + INVARIANT_VIOLATION 도달 가능성', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'b3-date-alignment',
+    tradingDays: 80,
+    startDate: '20230102',
+  });
+  const genome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: { kind: 'ma_crossover', maType: 'sma', fast: 5, slow: 20 },
+  });
+
+  // 1) 역순 날짜 -> 명시적 Error
+  const reversedDatesUniverse: UniverseSeries = {
+    ...synth,
+    dates: [synth.dates[1], synth.dates[0], ...synth.dates.slice(2)],
+  };
+  assert.throws(
+    () => simulateStrategy(reversedDatesUniverse, genome, { initialCapital: 10_000_000 }),
+    /엄격 오름차순|날짜/,
+  );
+
+  // 2) 중복 날짜 -> 명시적 Error
+  const dupDates = [...synth.dates];
+  dupDates[10] = dupDates[9];
+  const dupUniverse: UniverseSeries = {
+    ...synth,
+    dates: dupDates,
+    assets: synth.assets.map((a) => ({
+      ...a,
+      bars: a.bars.map((b, i) => (i === 10 ? { ...b, date: dupDates[10] } : b)),
+    })),
+  };
+  assert.throws(
+    () => simulateStrategy(dupUniverse, genome, { initialCapital: 10_000_000 }),
+    /엄격 오름차순|날짜/,
+  );
+
+  // 3) 멀티종목 날짜 격자 불일치(다른 날 봉) -> 명시적 Error
+  const misalignedUniverse: UniverseSeries = {
+    ...synth,
+    assets: synth.assets.map((a, idx) =>
+      idx === 1
+        ? {
+            ...a,
+            bars: a.bars.map((b, i) => (i === 30 ? { ...b, date: '20991231' } : b)),
+          }
+        : a,
+    ),
+  };
+  assert.throws(
+    () => simulateStrategy(misalignedUniverse, genome, { initialCapital: 10_000_000 }),
+    /불일치|오름차순/,
+  );
+
+  // 4) 비동어반복 현금 보존식 검산기(verifySpotLedgerInvariants) 위반 탐지
+  const brokenBuyCash = verifySpotLedgerInvariants({
+    cash: 9_000_000, // 실제론 9_000_000이 아니라 8_999_850이어야 함
+    shadowCash: 8_999_850,
+    prevCash: 10_000_000,
+    side: 'buy',
+    qty: 100,
+    prevHoldingQty: 0,
+    fillPrice: 10_000,
+    notional: 1_000_000,
+    commission: 150,
+    tax: 0,
+    positions: new Map([['900001', { code: '900001', qty: 100, avgPrice: 10_000 }]]),
+    shadowPositions: new Map([['900001', 100]]),
+    markPrices: new Map([['900001', 10_000]]),
+    equity: 10_000_000,
+  });
+  assert.equal(brokenBuyCash.ok, false);
+
+  const brokenSellCash = verifySpotLedgerInvariants({
+    cash: 10_000_000, // 세금·수수료 미차감 오류
+    shadowCash: 10_000_000,
+    prevCash: 9_000_000,
+    side: 'sell',
+    qty: 100,
+    prevHoldingQty: 100,
+    fillPrice: 10_000,
+    notional: 1_000_000,
+    commission: 150,
+    tax: 2_000,
+    positions: new Map([['900001', { code: '900001', qty: 0, avgPrice: 0 }]]),
+    shadowPositions: new Map([['900001', 0]]),
+    markPrices: new Map([['900001', 10_000]]),
+    equity: 10_000_000,
+  });
+  assert.equal(brokenSellCash.ok, false);
+  assert.match(brokenSellCash.reason ?? '', /매도 현금 보존식/);
+
+  // 5) 실제 시뮬레이션에서 invariantsVerified: false 또는 원장 변조 시 INVARIANT_VIOLATION Hard Gate 도달
+  const cleanSim = simulateStrategy(synth, genome, { initialCapital: 10_000_000 });
+  assert.equal(cleanSim.invariantsVerified, true);
+  const brokenInvEval = evaluateSimulation({
+    ...cleanSim,
+    invariantsVerified: false,
+    invariantViolationReason: '강제 주입 현금 보존식 위반',
+  });
+  assert.equal(brokenInvEval.hardGatesPassed, false);
+  assert.ok(brokenInvEval.gateFailures.includes('INVARIANT_VIOLATION'));
+  assert.equal(brokenInvEval.totalScore, 0);
+  assert.equal(brokenInvEval.metricVector.dsrQuality, 0);
+});
+
+test('[회귀 #4 Opus M1] evaluateSimulation 마찰 우회(FRICTION_RELAXED) 전면 차단 및 2배 스트레스 보수 설정 허용', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'm1-friction-relaxed',
+    tradingDays: 260,
+    startDate: '20220103',
+  });
+  const genome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+
+  // 1) parityMode: true -> FRICTION_RELAXED + 6키 모두 0
+  const paritySim = simulateStrategy(synth, genome, {
+    initialCapital: 10_000_000,
+    parityMode: true,
+    parityFeeBps: 1.5,
+    paritySlippageBps: 5,
+  });
+  const parityEval = evaluateSimulation(paritySim);
+  assert.equal(parityEval.hardGatesPassed, false);
+  assert.ok(parityEval.gateFailures.includes('FRICTION_RELAXED'));
+  assert.equal(parityEval.totalScore, 0);
+  assert.equal(parityEval.deterministicScore, 0);
+  assert.deepEqual(Object.values(parityEval.metricVector), [0, 0, 0, 0, 0, 0]);
+
+  // 2) 개별 B군 물리 완화 설정 모두 FRICTION_RELAXED 거부
+  const relaxedPartials = [
+    { applySellTax: false },
+    { applyPriceLimits: false },
+    { applyTickRounding: false },
+    { costMultiplier: 0.5 },
+    { commissionBps: 0.5 },
+    { halfSpreadBps: 1 },
+    { impactCoeff: 0 },
+    { maxAdvParticipation: 0.5 },
+  ];
+  for (const partial of relaxedPartials) {
+    const relaxedSim = simulateStrategy(synth, genome, {
+      initialCapital: 10_000_000,
+      friction: partial,
+    });
+    const ev = evaluateSimulation(relaxedSim);
+    assert.equal(ev.hardGatesPassed, false, `완화 설정(${JSON.stringify(partial)}) 차단`);
+    assert.ok(ev.gateFailures.includes('FRICTION_RELAXED'), `FRICTION_RELAXED 포함: ${JSON.stringify(partial)}`);
+    assert.equal(ev.totalScore, 0);
+  }
+
+  // 3) frictionVersion 위조 -> FRICTION_RELAXED
+  const stdSim = simulateStrategy(synth, genome, { initialCapital: 10_000_000 });
+  const tamperedVerEval = evaluateSimulation({ ...stdSim, frictionVersion: 'krx-b-physics-v1:tampered' });
+  assert.equal(tamperedVerEval.hardGatesPassed, false);
+  assert.ok(tamperedVerEval.gateFailures.includes('FRICTION_RELAXED'));
+
+  // 4) costMultiplier = 2 (보수적 2배 스트레스 설정) -> FRICTION_RELAXED 미발생 허용
+  const stress2xSim = simulateStrategy(synth, genome, {
+    initialCapital: 10_000_000,
+    friction: { costMultiplier: 2 },
+  });
+  const stress2xEval = evaluateSimulation(stress2xSim);
+  assert.equal(stress2xEval.gateFailures.includes('FRICTION_RELAXED'), false);
+});
+
+test('[회귀 #5 Astra M1] 거래별 비용 NaN · 음수 · 합계 불일치 · evalTotalCost 불일치 즉시 게이트 실패(6키 모두 0)', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'm1-cost-integrity',
+    tradingDays: 260,
+    startDate: '20220103',
+  });
+  const genome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+  const sim = simulateStrategy(synth, genome, { initialCapital: 10_000_000 });
+  assert.ok(sim.trades.length >= 2);
+
+  const checkRejected = (mutated: SimulationResult, label: string) => {
+    const ev = evaluateSimulation(mutated);
+    assert.equal(ev.hardGatesPassed, false, `${label}: hardGatesPassed === false`);
+    assert.equal(ev.totalScore, 0, `${label}: totalScore === 0`);
+    assert.equal(ev.deterministicScore, 0, `${label}: deterministicScore === 0`);
+    assert.deepEqual(Object.values(ev.metricVector), [0, 0, 0, 0, 0, 0], `${label}: 6키 모두 0`);
+    assert.ok(
+      ev.gateFailures.includes('MISSING_COST_BREAKDOWN') || ev.gateFailures.includes('NON_FINITE_METRIC'),
+      `${label}: MISSING_COST_BREAKDOWN 또는 NON_FINITE_METRIC 포함`,
+    );
+  };
+
+  // NaN commission
+  const nanComm = structuredClone(sim);
+  nanComm.trades[0].cost.commission = Number.NaN;
+  checkRejected(nanComm, 'NaN commission');
+
+  // 음수 tax
+  const negTax = structuredClone(sim);
+  negTax.trades[0].cost.tax = -10;
+  checkRejected(negTax, '음수 tax');
+
+  // commission + tax + slippage !== totalCost (> 1e-6)
+  const badSum = structuredClone(sim);
+  badSum.trades[0].cost.totalCost += 0.01;
+  checkRejected(badSum, '거래별 합계 불일치');
+
+  // evalTotalCost 불일치 (> 1e-6)
+  const badEvalTotal = structuredClone(sim);
+  badEvalTotal.evalTotalCost += 0.01;
+  checkRejected(badEvalTotal, 'evalTotalCost 불일치');
+});
+
+test('[회귀 #6 + #16 Astra M2 + Opus m9/m12] Bailey & López de Prado(2014) DSR 수치 골든값 + 비정상 numTrials/분산 Fail-Closed + trialsVarianceSource', () => {
+  // 1) Bailey & López de Prado(2014) 공식 수치 골든값 직접 검증
+  const gamma = 0.5772156649015329;
+  const nTrials = 100;
+  const vDaily = 0.0025; // sqrt(V) = 0.05
+  const expectedSrStar =
+    Math.sqrt(vDaily) *
+    ((1 - gamma) * normalInvCdf(1 - 1 / nTrials) + gamma * normalInvCdf(1 - 1 / (nTrials * Math.E)));
+  const actualSrStar = computeExpectedMaxSharpe(nTrials, vDaily);
+  assert.ok(Math.abs(actualSrStar - expectedSrStar) < 1e-10, `SR* 골든값 일치(${actualSrStar} vs ${expectedSrStar})`);
+  assert.ok(actualSrStar > 0.126 && actualSrStar < 0.127, 'N=100, V=0.0025의 SR* ≈ 0.12653');
+
+  // 관측 SR=0.15, T=252, γ3=-0.5, γ4=4.0에서 닫힌 형식 골든 DSR 검증
+  const srObs = 0.15;
+  const T = 252;
+  const skew = -0.5;
+  const kurt = 4.0;
+  const seGolden = Math.sqrt((1 - skew * srObs + ((kurt - 1) / 4) * srObs * srObs) / (T - 1));
+  const goldenDsr = normalCdf((srObs - expectedSrStar) / seGolden);
+  const actualDsr = computeProbabilisticSharpeRatio(srObs, actualSrStar, T, skew, kurt);
+  assert.ok(Math.abs(actualDsr - goldenDsr) < 1e-10, `DSR 골든값 일치(${actualDsr} vs ${goldenDsr})`);
+
+  // 2) trialsVarianceSource 명시('default_conservative' vs 'empirical')
+  const sampleReturns = Array.from({ length: 300 }, (_, i) => 0.001 + Math.sin(i * 0.6) * 0.009);
+  const dsrDefault = computeDeflatedSharpeRatio({ dailyReturns: sampleReturns, numTrials: 20 });
+  assert.equal(dsrDefault.trialsVarianceSource, 'default_conservative');
+  const dsrEmpirical = computeDeflatedSharpeRatio({
+    dailyReturns: sampleReturns,
+    numTrials: 20,
+    trialsVarianceDaily: 0.003,
+  });
+  assert.equal(dsrEmpirical.trialsVarianceSource, 'empirical');
+  assert.equal(dsrEmpirical.trialsVarianceUsed, 0.003);
+
+  // 3) 비정상 numTrials / trialsVarianceDaily -> 조용히 0 폴백 금지, 즉시 예외
+  assert.throws(() => computeExpectedMaxSharpe(0, 0.0025), /numTrials/);
+  assert.throws(() => computeExpectedMaxSharpe(-3, 0.0025), /numTrials/);
+  assert.throws(() => computeExpectedMaxSharpe(2.5, 0.0025), /numTrials/);
+  assert.throws(() => computeExpectedMaxSharpe(Number.NaN, 0.0025), /numTrials/);
+  assert.throws(() => computeExpectedMaxSharpe(10, Number.NaN), /trialsVarianceDaily/);
+  assert.throws(() => computeExpectedMaxSharpe(10, -0.001), /trialsVarianceDaily/);
+  assert.throws(() => computeExpectedMaxSharpe(10, Number.POSITIVE_INFINITY), /trialsVarianceDaily/);
+  assert.throws(() => computeExpectedMaxSharpe(10, 0), /trialsVarianceDaily/);
+  assert.throws(
+    () => computeDeflatedSharpeRatio({ dailyReturns: sampleReturns, numTrials: 0 }),
+    /numTrials/,
+  );
+  assert.throws(
+    () =>
+      computeDeflatedSharpeRatio({
+        dailyReturns: sampleReturns,
+        numTrials: 10,
+        trialsVarianceDaily: -0.01,
+      }),
+    /trialsVarianceDaily/,
+  );
+
+  // 4) evaluateSimulation에 비정상 nBudget/trialsVarianceDaily 전달 시 NON_FINITE_METRIC 게이트 실패
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'm2-dsr-gate',
+    tradingDays: 220,
+    startDate: '20220103',
+  });
+  const genome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+  const sim = simulateStrategy(synth, genome, { initialCapital: 10_000_000 });
+  const badVarEval = evaluateSimulation(sim, {
+    nBudget: 5,
+    nCumulative: 10,
+    trialsVarianceDaily: Number.NaN,
+  });
+  assert.equal(badVarEval.hardGatesPassed, false);
+  assert.ok(badVarEval.gateFailures.includes('NON_FINITE_METRIC'));
+  assert.equal(badVarEval.totalScore, 0);
+
+  const badTrialEval = evaluateSimulation(sim, { nBudget: 0, nCumulative: 0 });
+  assert.equal(badTrialEval.hardGatesPassed, false);
+  assert.ok(badTrialEval.gateFailures.includes('NON_FINITE_METRIC'));
+  assert.equal(badTrialEval.totalScore, 0);
+});
+
+test('[회귀 #7 Astra M3 + Opus m6] 최종 체결가 ±30% 상하한가 밴드 차단 및 B군 ADV20 20% 참여율 상한 강제', () => {
+  // 1) 전일 종가 10,000원 -> 당일 시가 12,940원(+29.4%, 사전 29.5% 근접 판정 통과)이나
+  //    슬리피지+호가 반올림 후 최종 체결가가 13,000원(+30%)을 초과하면 반드시 차단
+  assert.equal(isPriceLimitBlocked(10_000, 12_940, 'buy'), false, '사전 29.5% 판정은 통과하는 경계값');
+  const postSlipLimitBars: Bar[] = [];
+  for (let i = 0; i < 35; i++) {
+    const basePx = i < 15 ? 10_000 : i < 20 ? 9_400 : i === 20 ? 10_000 : 10_200;
+    const open = i === 21 ? 12_940 : basePx;
+    const close = i === 21 ? 12_940 : basePx;
+    postSlipLimitBars.push({
+      date: `2024${String(Math.floor(i / 28) + 1).padStart(2, '0')}${String((i % 28) + 1).padStart(2, '0')}`,
+      open,
+      high: Math.max(open, close) + 50,
+      low: Math.min(open, close) - 50,
+      close,
+      volume: 50_000,
+    });
+  }
+  const fastCross = fromLegacyStrategy({
+    code: '900001',
+    rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 5 },
+  });
+  // 슬리피지+반올림 후 fillPrice가 13,000원 초과(예: ~13,040원)가 되어 최종 체결가 ±30% 밴드 검사에서 차단
+  const previewFill = computeFillPriceAndCost({
+    side: 'buy',
+    referencePrice: 12_940,
+    qty: 300,
+    isEtf: false,
+    dailyVol: 0.03,
+    advNotional: 500_000_000,
+    config: { costMultiplier: 10 },
+  });
+  assert.ok(previewFill.fillPrice > 13_000, `슬리피지 후 최종 체결가(${previewFill.fillPrice}) > 13,000원`);
+  const limitSim = simulateStrategy(wrapSingleUniverse('900001', postSlipLimitBars, false), fastCross, {
+    initialCapital: 5_000_000,
+    friction: { costMultiplier: 10 },
+  });
+  assert.ok(limitSim.blockedByPriceLimit >= 1, '슬리피지 반영 최종 체결가 ±30% 초과가 차단되어야 합니다.');
+  assert.equal(
+    limitSim.trades.some((tr) => tr.bar === 21 && tr.side === 'buy'),
+    false,
+    '상한가 13,000원 초과 매수는 절대 체결되어서는 안 됩니다.',
+  );
+
+  // 2) 저유동성 종목에서 ADV20의 20% 물리 참여율 상한 강제
+  const lowAdvBars: Bar[] = [];
+  for (let i = 0; i < 60; i++) {
+    const px = i < 25 ? 10_000 : i < 30 ? 9_500 : 10_500 + (i - 30) * 50;
+    lowAdvBars.push({
+      date: `2024${String(Math.floor(i / 28) + 1).padStart(2, '0')}${String((i % 28) + 1).padStart(2, '0')}`,
+      open: px,
+      high: px + 100,
+      low: px - 100,
+      close: px,
+      volume: 20, // 일 거래대금 ~200,000원 -> 20% 상한 = ~40,000원(최대 3~4주)
+    });
+  }
+  const advSim = simulateStrategy(wrapSingleUniverse('900001', lowAdvBars, false), fastCross, {
+    initialCapital: 20_000_000,
+  });
+  assert.ok(advSim.cappedByAdvParticipation >= 1 || advSim.trades.length > 0);
+  const adv20 = rollingAdvSeries(lowAdvBars, 20);
+  for (const tr of advSim.trades) {
+    const barAdv = adv20[tr.bar - 1];
+    assert.ok(
+      tr.notional <= barAdv * 0.2 + 1e-6,
+      `ADV20 20% 참여율 상한 준수(notional=${tr.notional}, cap=${barAdv * 0.2})`,
+    );
+  }
+});
+
+test('[회귀 #8 Astra M4 + Opus m8] 매수 수수료 실현손익 안분 반영 및 부분 청산 포지션 에피소드 누적 손익/연패 추적', () => {
+  // 1) 단일 왕복 매수->매도 시 realizedPnl이 매수 수수료+매도 수수료+매도세 전부 차감한 순현금 변화와 정확히 일치
+  const bars: Bar[] = [];
+  for (let i = 0; i < 40; i++) {
+    // bar 10 상향 돌파 매수(bar 11), bar 20 하향 돌파 매도(bar 21)
+    let px = 10_000;
+    if (i < 8) px = 10_200;
+    else if (i < 10) px = 9_600;
+    else if (i < 18) px = 10_800;
+    else px = 9_500;
+    bars.push({
+      date: `2024${String(Math.floor(i / 28) + 1).padStart(2, '0')}${String((i % 28) + 1).padStart(2, '0')}`,
+      open: px,
+      high: px + 50,
+      low: px - 50,
+      close: px,
+      volume: 500_000,
+    });
+  }
+  const g = fromLegacyStrategy({
+    code: '900001',
+    rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 5 },
+  });
+  const sim = simulateStrategy(wrapSingleUniverse('900001', bars, false), g, {
+    initialCapital: 5_000_000,
+  });
+  const buyTr = sim.trades.find((t) => t.side === 'buy');
+  const sellTr = sim.trades.find((t) => t.side === 'sell');
+  assert.ok(buyTr && sellTr, '최소 1회 왕복 체결이 있어야 합니다.');
+  const exactCashPnl =
+    (sellTr!.notional - sellTr!.cost.commission - sellTr!.cost.tax) -
+    (buyTr!.notional + buyTr!.cost.commission);
+  assert.ok(
+    Math.abs((sellTr!.realizedPnl ?? 0) - exactCashPnl) < 1e-6,
+    `매수 수수료 포함 실현손익 일치(realizedPnl=${sellTr!.realizedPnl}, exactCashPnl=${exactCashPnl})`,
+  );
+  assert.ok(
+    Math.abs(sim.episodePnls[0] - exactCashPnl) < 1e-6,
+    'episodePnls[0]이 전체 왕복 순손익과 일치해야 합니다.',
+  );
+
+  // 2) 다중 부분 청산 에피소드: 1차 부분 매도 큰 손실 + 최종 매도 소폭 이익 -> 전체 에피소드 순손실로 집계 및 연패 쿨다운 발동
+  //    bar 11에 ~480주 매수(@ ~10,400원), 이후 20봉간 저거래량(vol=1,000 -> ADV20 ≈ 10.5M, 20% ≈ 2.1M) 유지 후
+  //    time_stop(maxBars=20) 발동:
+  //    - bar 31: 시가 8,500원 급락 상태에서 ADV 20% 상한으로 절반가량 1차 부분 청산(큰 손실)
+  //    - bar 32: 시가 10,800원 반등 상태에서 time_stop 재발동으로 잔여 수량 완전 청산(소폭 이익)
+  //    최종 단건은 양수이나 전체 에피소드는 순손실이므로 episodePnls[0] < 0 및 loss_streak_cooldown 발동!
+  const splitExitBars: Bar[] = [];
+  for (let i = 0; i < 45; i++) {
+    const d = `2024${String(Math.floor(i / 28) + 1).padStart(2, '0')}${String((i % 28) + 1).padStart(2, '0')}`;
+    let px = 10_000;
+    let vol = 5_000;
+    if (i < 8) {
+      px = 10_200;
+    } else if (i < 10) {
+      px = 9_500;
+    } else if (i === 10) {
+      px = 10_400;
+    } else if (i <= 31) {
+      px = 10_500; // bar 11에 SMA2 > SMA5 상향 돌파 -> bar 12 매수(entryBar = 12)
+      vol = 1_000; // ADV20 ≈ 10,500,000 -> 20% ≈ 2,100,000 (~240주 상한)
+    } else if (i === 32) {
+      px = 8_500; // bar 32 (barsHeld = 20): time_stop 1차 부분 청산(큰 손실)
+      vol = 10_000;
+    } else if (i === 33) {
+      px = 10_800; // bar 33 (barsHeld = 21): time_stop 2차 최종 완전 청산(소폭 이익)
+      vol = 10_000;
+    } else {
+      px = 10_800;
+      vol = 10_000;
+    }
+    splitExitBars.push({ date: d, open: px, high: px + 50, low: px - 50, close: px, volume: vol });
+  }
+  const splitExitGenome = patchGenome(
+    fromLegacyStrategy({
+      code: '900001',
+      rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 5 },
+    }),
+    {
+      risk: {
+        unconstrained: false,
+        rules: [
+          {
+            kind: 'time_stop',
+            params: { maxBars: 20 },
+            provenance: { origin: 'manual_preset' },
+          },
+          {
+            kind: 'loss_streak_cooldown',
+            params: { maxConsecutiveLosses: 1, cooldownBars: 5 },
+            provenance: { origin: 'manual_preset' },
+          },
+        ],
+      },
+    },
+  );
+  const splitExitSim = simulateStrategy(
+    wrapSingleUniverse('900001', splitExitBars, false),
+    splitExitGenome,
+    { initialCapital: 5_000_000 },
+  );
+  assert.equal(splitExitSim.invariantsVerified, true);
+  const sells = splitExitSim.trades.filter((tr) => tr.side === 'sell');
+  assert.ok(sells.length >= 2, `부분 청산 2회 이상 발생 확인(실제 ${sells.length}회)`);
+  assert.ok(sells[0].positionAfter > 0, '1차 매도는 부분 청산이어야 합니다.');
+  assert.ok((sells[0].realizedPnl ?? 0) < 0, '1차 부분 매도는 큰 손실이어야 합니다.');
+  const finalCloseSell = sells.find((s) => s.positionAfter === 0);
+  assert.ok(finalCloseSell !== undefined, '최종 완전 청산이 존재해야 합니다.');
+  assert.ok((finalCloseSell!.realizedPnl ?? 0) > 0, '최종 잔여 매도 단건은 소폭 이익이어야 합니다.');
+  // 에피소드 전체 누적 손익은 음수여야 하며, 최종 단건이 양수여도 loss_streak_cooldown이 발동해야 함!
+  assert.ok(splitExitSim.episodePnls[0] < 0, `전체 에피소드 누적 손익 음수(${splitExitSim.episodePnls[0]})`);
+  const sumTranchePnls = sells.reduce((s, tr) => s + (tr.realizedPnl ?? 0), 0);
+  assert.ok(Math.abs(sumTranchePnls - splitExitSim.episodePnls[0]) < 1e-6);
+  assert.ok(
+    splitExitSim.guardrailTriggers.some((ev) => ev.kind === 'loss_streak_cooldown'),
+    '부분 청산 마지막 단건이 이익이어도 전체 에피소드가 손실이면 loss_streak_cooldown이 발동해야 합니다.',
+  );
+});
+
+test('[회귀 #9 Astra M5] 포트폴리오 전략에도 5종 사이징(fixed_fraction 등)과 max_weight/vol_target/liquidity_cap 가드레일이 실제 적용된다', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'm5-portfolio-sizing',
+    tradingDays: 260,
+    startDate: '20220103',
+  });
+  const pRule = {
+    kind: 'dual_momentum' as const,
+    assets: [synth.assets[0].code, synth.assets[1].code, synth.assets[7].code],
+    safeAsset: synth.assets[9].code,
+    rebalanceDays: 20,
+    lookbackDays: 40,
+  };
+  const allInGenome = fromLegacyStrategy({ code: pRule.assets[0], rule: pRule });
+  const fixed10Genome = patchGenome(allInGenome, {
+    sizing: { kind: 'fixed_fraction', fraction: 0.1 },
+  });
+  const guardedPortGenome = patchGenome(allInGenome, {
+    risk: {
+      unconstrained: false,
+      rules: [
+        { kind: 'max_weight', params: { maxWeightPct: 30 }, provenance: { origin: 'manual_preset' } },
+        { kind: 'vol_target', params: { volLookback: 20, targetAnnualVolPct: 10, maxScale: 1 }, provenance: { origin: 'manual_preset' } },
+        { kind: 'liquidity_cap', params: { advLookback: 20, maxParticipationPct: 0.1 }, provenance: { origin: 'manual_preset' } },
+      ],
+    },
+  });
+
+  const simAllIn = simulateStrategy(synth, allInGenome, { initialCapital: 10_000_000 });
+  const simFixed10 = simulateStrategy(synth, fixed10Genome, { initialCapital: 10_000_000 });
+  const simGuarded = simulateStrategy(synth, guardedPortGenome, { initialCapital: 10_000_000 });
+
+  assert.equal(simAllIn.invariantsVerified, true);
+  assert.equal(simFixed10.invariantsVerified, true);
+  assert.equal(simGuarded.invariantsVerified, true);
+  assert.ok(simAllIn.trades.length > 0 && simFixed10.trades.length > 0);
+  // fixed_fraction=0.1은 all_in 대비 첫 매수 규모와 최종 자본이 명확히 달라야 함
+  const maxBuyAllIn = Math.max(...simAllIn.trades.filter((t) => t.side === 'buy').map((t) => t.notional));
+  const maxBuyFixed10 = Math.max(...simFixed10.trades.filter((t) => t.side === 'buy').map((t) => t.notional));
+  assert.ok(maxBuyFixed10 < maxBuyAllIn * 0.25, `fixed_fraction=0.1(${maxBuyFixed10}) < all_in(${maxBuyAllIn})`);
+  assert.notEqual(simAllIn.finalEquity, simFixed10.finalEquity);
+  assert.ok(
+    simGuarded.guardrailTriggers.some((ev) => ev.kind === 'max_weight'),
+    '포트폴리오 전략에서 max_weight 가드레일이 실제로 동작해야 합니다.',
+  );
+  assert.ok(
+    simGuarded.guardrailTriggers.some((ev) => ev.kind === 'vol_target'),
+    '포트폴리오 전략에서 vol_target 가드레일이 실제로 동작해야 합니다.',
+  );
+});
+
+test('[회귀 #10 Astra M6/M7 + Opus m7] 게놈 id 일치 강제 · simulateStrategy 검증 · 무손실 toLegacyProjection · execution.timing/safeAsset/maxAssets · 전체 OHLCV datasetSha', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'm6-m7-contracts',
+    tradingDays: 200,
+    startDate: '20230102',
+  });
+  const base = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+
+  // 1) 외부 id: 'wrong' 거부 및 simulateStrategy 무효 게놈 차단
+  const wrongIdGenome: StrategyGenomeV1 = { ...base, id: 'wrong' };
+  assert.equal(validateStrategyGenome(wrongIdGenome).ok, false);
+  assert.throws(() => simulateStrategy(synth, wrongIdGenome, { initialCapital: 10_000_000 }), /유효하지 않은 전략 게놈/);
+
+  // 2) 손실 있는 레거시 투영 모두 research_only 반환
+  const partialAlloc = patchGenome(base, { sizing: { kind: 'all_in', maxAllocationPct: 50 } });
+  const projPartial = toLegacyProjection(partialAlloc);
+  assert.equal(projPartial.compatible, false);
+  if (!projPartial.compatible) assert.equal(projPartial.reason, 'research_only');
+
+  const closeTimingGenome = patchGenome(base, { execution: { timing: 'next_close' } });
+  const projClose = toLegacyProjection(closeTimingGenome);
+  assert.equal(projClose.compatible, false);
+  if (!projClose.compatible) assert.equal(projClose.reason, 'research_only');
+
+  const badVbTiming = patchGenome(
+    fromLegacyStrategy({ code: synth.assets[0].code, rule: STRATEGY_CATALOG.volatility_breakout.presets.basic }),
+    { execution: { timing: 'next_open' } },
+  );
+  assert.equal(toLegacyProjection(badVbTiming).compatible, false);
+
+  const singleWithSafe = patchGenome(base, {
+    universe: { codes: [synth.assets[0].code], safeAsset: synth.assets[9].code },
+  });
+  assert.equal(toLegacyProjection(singleWithSafe).compatible, false);
+
+  // 3) execution.timing === 'next_close'가 실제로 종가 체결을 실행하여 next_open과 다른 결과 산출
+  const openSim = simulateStrategy(synth, base, { initialCapital: 10_000_000 });
+  const closeSim = simulateStrategy(synth, closeTimingGenome, { initialCapital: 10_000_000 });
+  assert.ok(openSim.trades.length > 0 && closeSim.trades.length > 0);
+  assert.notEqual(openSim.trades[0].referencePrice, closeSim.trades[0].referencePrice);
+  assert.equal(
+    closeSim.trades[0].referencePrice,
+    synth.assets[0].bars[closeSim.trades[0].bar].close,
+    'next_close는 체결일 종가를 기준가로 사용해야 합니다.',
+  );
+
+  // 4) universe.safeAsset 및 universe.maxAssets 계약 실제 적용
+  const safeSim = simulateStrategy(synth, singleWithSafe, { initialCapital: 10_000_000 });
+  assert.equal(safeSim.invariantsVerified, true);
+  assert.ok(
+    safeSim.trades.some((t) => t.code === synth.assets[9].code),
+    '단일 전략의 universe.safeAsset 대피 자산 체결이 실제로 발생해야 합니다.',
+  );
+
+  const multiSingleMax1 = patchGenome(base, {
+    universe: {
+      codes: [synth.assets[0].code, synth.assets[1].code, synth.assets[2].code],
+      maxAssets: 1,
+    },
+  });
+  const max1Sim = simulateStrategy(synth, multiSingleMax1, { initialCapital: 10_000_000 });
+  assert.equal(max1Sim.invariantsVerified, true);
+  // 동시 보유 위험 종목 수가 절대 1개를 초과하지 않음을 검증
+  const openMap = new Map<string, number>();
+  for (const tr of max1Sim.trades) {
+    openMap.set(tr.code, tr.positionAfter);
+    const heldCount = Array.from(openMap.values()).filter((q) => q > 0).length;
+    assert.ok(heldCount <= 1, `universe.maxAssets=1 위반(동시 보유 ${heldCount}종목)`);
+  }
+
+  // 5) fallback datasetSha가 중간 봉 OHLCV 변조에 민감함 검증
+  const noShaA: UniverseSeries = { ...synth, datasetSha: undefined };
+  const noShaB: UniverseSeries = {
+    ...synth,
+    datasetSha: undefined,
+    assets: synth.assets.map((a, idx) =>
+      idx === 0
+        ? {
+            ...a,
+            bars: a.bars.map((b, bi) => (bi === 100 ? { ...b, close: b.close + 100 } : b)),
+          }
+        : a,
+    ),
+  };
+  assert.notEqual(computeUniverseDatasetSha(noShaA), computeUniverseDatasetSha(noShaB));
+});
+
+test('[회귀 #11 Astra M8 + Opus m3/m4] WFO purge/embargo 비축소 · stepBars>=testBars · fitGenome 훅 · CPCV 나머지 보존 & negativeOosPathRatio', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'm8-wfo-cpcv',
+    tradingDays: 400,
+    startDate: '20220103',
+  });
+
+  // 1) stepBars < testBars -> OOS 중복 집계 방지를 위해 즉시 오류
+  assert.throws(
+    () =>
+      buildExpandingPurgedWalkForward(synth.dates, {
+        minTrainBars: 120,
+        testBars: 60,
+        stepBars: 30,
+        purgeBars: 5,
+        embargoBars: 5,
+      }),
+    /stepBars/,
+  );
+
+  // 2) purgeBars가 요청보다 절대 축소되지 않음(minTrainBars=5, purgeBars=10 -> 첫 폴드 스킵)
+  const strictPurge = buildExpandingPurgedWalkForward(synth.dates.slice(0, 100), {
+    minTrainBars: 5,
+    testBars: 20,
+    purgeBars: 10,
+    embargoBars: 5,
+  });
+  for (const f of strictPurge.folds) {
+    assert.equal(f.purgeEnd - f.purgeStart, 10, 'purgeBars 축소 금지');
+    assert.equal(f.embargoEnd - f.embargoStart, 5, 'embargoBars 축소 금지');
+    assert.ok(f.trainEnd > f.trainStart);
+  }
+
+  // 3) WFO optional fitGenome(trainSlice, fold) 훅 검증
+  const baseGenome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.basic,
+  });
+  const fitSliceLengths: number[] = [];
+  const wf = runWalkForwardEvaluation(
+    synth,
+    baseGenome,
+    { minTrainBars: 150, testBars: 60, purgeBars: 5, embargoBars: 5, holdoutBars: 40 },
+    {
+      initialCapital: 10_000_000,
+      fitGenome: (trainSlice, fold) => {
+        fitSliceLengths.push(trainSlice.dates.length);
+        assert.equal(trainSlice.dates.length, fold.trainEnd - fold.trainStart);
+        assert.equal(trainSlice.dates[trainSlice.dates.length - 1], fold.trainEndDate);
+        return baseGenome;
+      },
+    },
+  );
+  assert.equal(fitSliceLengths.length, wf.folds.length);
+  assert.equal(new Set(wf.combinedOosDates).size, wf.combinedOosDates.length, 'OOS 날짜 중복 0건');
+
+  // 4) CPCV: 나머지 날짜 유실 0(103일 / 6그룹), 양측 purge+embargo 마스크, 용량 부족 거부, negativeOosPathRatio 명칭
+  const returns103 = Array.from({ length: 103 }, (_, i) => Math.sin(i * 0.5) * 0.01 + 0.0005);
+  const cpcvOk = runCpcvDiagnostic(returns103, { nGroups: 6, kTestGroups: 2, purgeBars: 3, embargoBars: 3 });
+  assert.equal(cpcvOk.status, 'ok');
+  assert.equal(cpcvOk.totalSamples, 103);
+  assert.equal(cpcvOk.groupBounds[0].start, 0);
+  assert.equal(cpcvOk.groupBounds[cpcvOk.groupBounds.length - 1].end, 103);
+  const sumGroupLen = cpcvOk.groupBounds.reduce((s, b) => s + (b.end - b.start), 0);
+  assert.equal(sumGroupLen, 103, 'CPCV 나머지 날짜 유실 0건');
+  assert.equal('pboProxy' in cpcvOk, false, 'pboProxy 대신 negativeOosPathRatio 사용');
+  assert.ok(cpcvOk.negativeOosPathRatio >= 0 && cpcvOk.negativeOosPathRatio <= 1);
+  // 경로 [0, 2]처럼 학습 블록 1이 좌우 테스트 블록 사이에 끼인 경우 purge와 embargo가 모두 적용됨
+  const path02 = cpcvOk.pathDetails.find((p) => p.testGroups[0] === 0 && p.testGroups[1] === 2);
+  assert.ok(path02 !== undefined);
+  assert.equal(path02!.purgedCount, 3);
+  assert.equal(path02!.embargoedCount, 6); // 블록 0 우측 3 + 블록 2 우측 3
+
+  // 경계 용량 부족(purgeBars=10, embargoBars=10 -> 최소 그룹 크기 17 < 21) 시 축소 대신 INSUFFICIENT_DATA 거부
+  const cpcvTooBigPurge = runCpcvDiagnostic(returns103, {
+    nGroups: 6,
+    kTestGroups: 2,
+    purgeBars: 10,
+    embargoBars: 10,
+  });
+  assert.equal(cpcvTooBigPurge.status, 'INSUFFICIENT_DATA');
+  assert.equal(cpcvTooBigPurge.totalPaths, 0);
+});
+
+test('[회귀 #12 Astra M9 + Opus M3 + Astra m1] 가드레일 유도 3분할 · 미접촉 Holdout U/H/E · LOO 예산 예약 · 실측 candidateRulesTested', () => {
+  const trainA = createTrainBenchmarkUniverse();
+  const baseGenome = fromLegacyStrategy({
+    code: trainA.assets[4].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+
+  // tight maxTrials=10으로 예산 제한 시 candidateRulesTested는 전체 후보 수보다 작은 실제 시뮬레이션 횟수여야 함
+  const tight = induceGuardrails(trainA, baseGenome, {
+    initialCapital: 10_000_000,
+    seed: 'm9-tight-budget',
+    bootstrapB: 50,
+    maxTrials: 10,
+    maxRules: 3,
+    minTrainBars: 400,
+    testBars: 120,
+    purgeBars: 5,
+    embargoBars: 5,
+  });
+  assert.equal(tight.status, 'ok');
+  if (tight.status === 'ok') {
+    assert.ok(tight.trialsConsumed <= 10, `총 예산 준수(${tight.trialsConsumed} <= 10)`);
+    assert.ok(tight.candidateRulesTested <= tight.trialsConsumed, '실측 평가 횟수가 소비 시행 횟수 이하');
+    assert.ok(tight.candidateRulesTested < 10, '후보 풀 전체 길이가 아니라 실제 평가 실행 횟수만 기록');
+    // 기본 holdoutBars = 20% = 200봉, 최종 U/H/E 평가는 오직 [800, 1000) 미접촉 구간
+    assert.equal(tight.splitBoundaries.holdoutEnd - tight.splitBoundaries.holdoutStart, 200);
+    assert.equal(tight.ablationReport.arms.U.simulation.evalDates.length, 200);
+    assert.deepEqual(
+      tight.ablationReport.arms.U.simulation.evalDates,
+      trainA.dates.slice(800, 1000),
+    );
+    // holdoutBars <= 0 요청은 Fail-Closed 거부
+    const zeroHoldout = induceGuardrails(trainA, baseGenome, {
+      initialCapital: 10_000_000,
+      holdoutBars: 0,
+    });
+    assert.equal(zeroHoldout.status, 'INSUFFICIENT_DATA');
+  }
+});
+
+test('[회귀 #13 Astra M10 + Opus M2] evalStartIndex 이전 워밍업 거래로 OOS 활동 하한·비용을 채우는 우회 차단', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'm10-eval-window-align',
+    tradingDays: 180,
+    startDate: '20230102',
+  });
+  const genome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+  const sim = simulateStrategy(synth, genome, {
+    initialCapital: 10_000_000,
+    evalStartIndex: 140,
+  });
+  assert.equal(sim.evalStartIndex, 140);
+  const evalTrades = sim.trades.filter((t) => t.bar >= 140);
+  const expectedEvalCost = evalTrades.reduce((s, t) => s + t.cost.totalCost, 0);
+  assert.ok(Math.abs(sim.evalTotalCost - expectedEvalCost) < 1e-6);
+
+  // 모든 거래가 evalStartIndex 이전(bar < 140)에만 있고 평가 구간에는 거래가 0건인 반례 구성
+  const warmupOnlyTrades = sim.trades.filter((t) => t.bar < 140);
+  assert.ok(warmupOnlyTrades.length >= 2, '워밍업 구간에 거래가 존재해야 합니다.');
+  const warmupTotalCost = warmupOnlyTrades.reduce((s, t) => s + t.cost.totalCost, 0);
+  const warmupOnlySim: SimulationResult = {
+    ...sim,
+    trades: warmupOnlyTrades,
+    totalCommission: warmupOnlyTrades.reduce((s, t) => s + t.cost.commission, 0),
+    totalTax: warmupOnlyTrades.reduce((s, t) => s + t.cost.tax, 0),
+    totalSlippage: warmupOnlyTrades.reduce((s, t) => s + t.cost.slippage, 0),
+    totalCost: warmupTotalCost,
+    evalTotalCommission: 0,
+    evalTotalTax: 0,
+    evalTotalSlippage: 0,
+    evalTotalCost: 0,
+  };
+  const ev = evaluateSimulation(warmupOnlySim);
+  assert.equal(ev.metrics.independentRoundTrips, 0);
+  assert.equal(ev.metrics.distinctTradeDays, 0);
+  assert.equal(ev.metrics.totalCost, 0);
+  assert.equal(ev.hardGatesPassed, false);
+  assert.ok(ev.gateFailures.includes('MIN_ROUND_TRIPS'));
+  assert.ok(ev.gateFailures.includes('MISSING_COST_BREAKDOWN'));
+  assert.equal(ev.totalScore, 0);
+});
+
+test('[회귀 #14 Astra M12] Paired Bootstrap 공통 날짜 교집합 1:1 정렬 및 길이 불일치·NaN/Infinity 즉시 거부', () => {
+  // 1) 앞뒤 구간이 서로 달라도 date 키 교집합에서 수익률이 동일하면 Paired 차이 정확히 0
+  const datesA = ['20240101', '20240102', '20240103', '20240104', '20240105', '20240108'];
+  const retA = [0.05, 0.01, -0.02, 0.015, -0.005, 0.02];
+  const datesB = ['20240102', '20240103', '20240104', '20240105', '20240108', '20240109'];
+  const retB = [0.01, -0.02, 0.015, -0.005, 0.02, -0.09];
+
+  const aligned = alignDatedReturnSeries(datesA, retA, datesB, retB);
+  assert.deepEqual(aligned.commonDates, ['20240102', '20240103', '20240104', '20240105', '20240108']);
+  assert.deepEqual(aligned.alignedA, aligned.alignedB);
+
+  const diff = comparePairedReturnSeries(retA, retB, {
+    datesA,
+    datesB,
+    seed: 'date-intersection-zero',
+    bootstrapB: 60,
+  });
+  assert.equal(diff.netReturn.mean, 0);
+  assert.equal(diff.mdd.mean, 0);
+  assert.equal(diff.cvar95.mean, 0);
+
+  // 2) 날짜 키 없이 길이가 다르면 조용히 자르지 않고 즉시 오류
+  assert.throws(
+    () => comparePairedReturnSeries([0.01, 0.02, 0.03], [0.01, 0.02], { bootstrapB: 40 }),
+    /일치하지 않습니다/,
+  );
+
+  // 3) NaN / Infinity 표본 즉시 거부
+  assert.throws(
+    () => comparePairedReturnSeries([0.01, Number.NaN, 0.02], [0.01, 0.0, 0.02], { bootstrapB: 40 }),
+    /비유한/,
+  );
+  assert.throws(
+    () =>
+      alignDatedReturnSeries(
+        ['20240101', '20240102'],
+        [0.01, Number.POSITIVE_INFINITY],
+        ['20240101', '20240102'],
+        [0.01, 0.02],
+      ),
+    /비유한/,
+  );
+
+  // 4) 다종목 부트스트랩: 길이 불일치 및 NaN 즉시 거부
+  const rng = createSeededRng('multi-asset-neg');
+  assert.throws(
+    () => pairedMultiAssetBootstrapSample({ A: [0.01, 0.02, 0.03], B: [0.01, 0.02] }, 2, rng),
+    /불일치/,
+  );
+  assert.throws(
+    () => pairedMultiAssetBootstrapSample({ A: [0.01, Number.NaN], B: [0.01, 0.02] }, 2, rng),
+    /비유한/,
   );
 });

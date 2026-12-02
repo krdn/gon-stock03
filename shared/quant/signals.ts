@@ -175,10 +175,82 @@ export interface AssetIndicatorCache {
 }
 
 /**
+ * 단일 종목 봉 배열의 날짜가 엄격 오름차순·유일 문자열인지 검증한다.
+ */
+export function validateBarDatesAscending(bars: readonly Bar[], label = 'asset'): void {
+  for (let i = 0; i < bars.length; i++) {
+    const d = bars[i]?.date;
+    if (typeof d !== 'string' || d.length === 0) {
+      throw new Error(`시계열 날짜 검증 실패(${label}[${i}]): 비어 있거나 문자열이 아닌 날짜입니다.`);
+    }
+    if (i > 0 && !(d > bars[i - 1].date)) {
+      throw new Error(
+        `시계열 날짜 검증 실패(${label}[${i}]): 날짜가 엄격 오름차순·유일하지 않습니다(prev=${bars[i - 1].date}, curr=${d}).`,
+      );
+    }
+  }
+}
+
+/**
+ * 유니버스 공통 날짜 격자(엄격 오름차순·유일)와 전 종목 봉 길이·날짜 100% 일치를 검증한다.
+ * 어긋나면 즉시 명시적 Error를 던져 서로 다른 날 봉 간 체결·비교를 원천 차단한다.
+ */
+export function validateUniverseDateAlignment(
+  universe: UniverseSeries,
+  requiredCodes?: readonly string[],
+): void {
+  const dates = universe.dates;
+  if (!Array.isArray(dates) || dates.length === 0) {
+    throw new Error('유니버스 날짜 격자가 비어 있습니다.');
+  }
+  for (let i = 0; i < dates.length; i++) {
+    const d = dates[i];
+    if (typeof d !== 'string' || d.length === 0) {
+      throw new Error(`유니버스 공통 날짜 격자[${i}]가 유효한 문자열이 아닙니다.`);
+    }
+    if (i > 0 && !(d > dates[i - 1])) {
+      throw new Error(
+        `유니버스 공통 날짜 격자가 엄격 오름차순·유일하지 않습니다(idx=${i}, prev=${dates[i - 1]}, curr=${d}).`,
+      );
+    }
+  }
+
+  const seenCodes = new Set<string>();
+  for (const asset of universe.assets) {
+    if (seenCodes.has(asset.code)) {
+      throw new Error(`유니버스에 중복 종목 코드(${asset.code})가 존재합니다.`);
+    }
+    seenCodes.add(asset.code);
+    if (asset.bars.length !== dates.length) {
+      throw new Error(
+        `종목(${asset.code}) 봉 길이(${asset.bars.length})가 유니버스 공통 날짜 길이(${dates.length})와 일치하지 않습니다.`,
+      );
+    }
+    validateBarDatesAscending(asset.bars, asset.code);
+    for (let i = 0; i < dates.length; i++) {
+      if (asset.bars[i].date !== dates[i]) {
+        throw new Error(
+          `종목(${asset.code}) 인덱스 ${i} 날짜(${asset.bars[i].date})가 공통 격자(${dates[i]})와 불일치합니다.`,
+        );
+      }
+    }
+  }
+
+  if (requiredCodes) {
+    for (const code of requiredCodes) {
+      if (!seenCodes.has(code)) {
+        throw new Error(`유니버스에 필요한 종목(${code}) 시계열이 없습니다.`);
+      }
+    }
+  }
+}
+
+/**
  * 단일 종목의 지표 캐시를 생성한다. 각 지표는 최초 요청 시 전체 배열을 O(n)으로 한 번만 계산하며
  * 모든 지표가 인과적(causal: 인덱스 t는 0..t만 의존)이므로 미래참조 누수가 구조적으로 불가능하다.
  */
 export function createAssetIndicatorCache(asset: Pick<AssetSeries, 'code' | 'bars'>): AssetIndicatorCache {
+  validateBarDatesAscending(asset.bars, asset.code);
   const bars = asset.bars;
   const closes = bars.map((b) => b.close);
   const volumes = bars.map((b) => b.volume);
@@ -891,9 +963,10 @@ export function evaluatePortfolioSignalAt(
 }
 
 /**
- * 전체 유니버스에 대한 지표 캐시 맵을 생성한다.
+ * 전체 유니버스에 대한 날짜 정렬 검증 후 지표 캐시 맵을 생성한다.
  */
 export function buildUniverseCaches(universe: UniverseSeries): Map<string, AssetIndicatorCache> {
+  validateUniverseDateAlignment(universe);
   const map = new Map<string, AssetIndicatorCache>();
   for (const asset of universe.assets) {
     map.set(asset.code, createAssetIndicatorCache(asset));

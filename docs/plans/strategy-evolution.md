@@ -55,11 +55,12 @@ flowchart LR
 - 대상 가드레일 15종(`GuardrailKind`):
   - `stop_pct`, `stop_atr`, `trailing_chandelier`, `time_stop`, `portfolio_daily_loss`, `drawdown_throttle`, `max_concurrent`, `max_weight`, `vol_target`, `regime_block`, `liquidity_cap`, `gap_block`, `limit_proximity_block`, `loss_streak_cooldown`, `max_trades_per_day`
 - 진화 절차:
-  1. **Failure-Driven Guardrail Induction**: 무제한(`U`팔) 실행 후 결정론 실패 부검(`TAIL`, `DD_CLUST`, `RUIN`, `OVERTRADE`, `FRICTION`, `GAP`)으로 실패 군집을 분류하고, 서명별 후보 가드레일 격자를 **학습 폴드에서만** 탐색한다(모든 시도는 `trialsConsumed`에 투명 집계).
-  2. **Paired Block Bootstrap CI 검증**: OOS 폴드에서 동일 신호·초기 장부·구간·비용·`(code, date, scenario)` 키 난수 스트림으로 **U(무제한) / H(수동 프리셋) / E(자율 진화)** 3팔을 비교한다. 위험 지표 개선 `ciLow > 0`, `deltaCalmar >= 0`, `deltaDsr >= -0.05`, 복잡도 벌점 차감 후 순이득 `> 0`을 모두 만족해야 채택한다.
-  3. **Leave-One-Out Ablation**: 채택된 규칙 중 하나를 제거해도 OOS 성과/위험이 악화되지 않는 중복 규칙은 즉시 가지치기한다.
-  4. **정직한 기각 보고**: 통계적 개선이 입증되지 않으면 `unconstrainedWinner: true`를 반환하고 불필요한 가드레일을 덧붙이지 않는다.
-  5. **근거 원장 기록**: 생존 규칙은 `provenance.evidence`에 `{ metric, deltaMean, ciLow, ciHigh, folds, bootstrapB, datasetSha }`를 기록한다.
+  1. **3분할 시간축 분리(Train / Selection-OOS / Holdout-Eval)**: `trainEnd`는 불변 고정하여 OOS 침범을 원천 차단하고, 후보 탐색·채택·LOO 가지치기는 오직 `[Train → Selection-OOS]` 내부에서만 수행한다. 최종 U/H/E 비교(`runPairedAblation`)는 선택·가지치기에 전혀 쓰지 않은 봉인 평가 구간(`[holdoutStart, end)`, 기본 전체 길이의 20%)에서만 실행한다.
+  2. **Failure-Driven Guardrail Induction**: 무제한(`U`팔) 학습 실행 후 결정론 실패 부검(`TAIL`, `DD_CLUST`, `RUIN`, `OVERTRADE`, `FRICTION`, `GAP`)으로 실패 군집을 분류하고, 서명별 후보 가드레일 격자를 **학습 구간에서만** 탐색한다(`candidateRulesTested`에는 실제 시뮬레이션 실행 횟수만 기록, 모든 시도를 `trialsConsumed`에 누적).
+  3. **Paired Block Bootstrap CI 검증**: Selection-OOS 및 봉인 Holdout 구간에서 `date` 키 기준 공통 거래일 교집합 1:1 정렬과 `(code, date, scenario)` 키 난수 스트림으로 **U(무제한) / H(수동 프리셋) / E(자율 진화)** 3팔을 비교한다. 위험 지표 개선 `ciLow > 0`, `deltaCalmar >= 0`, `deltaDsr >= -0.05`, 복잡도 벌점 차감 후 순이득 `> 0`을 모두 만족해야 채택한다.
+  4. **예산 예약 Leave-One-Out Ablation**: LOO 가지치기용 시행 예산을 사전 예약하여 예산 소진 시 LOO가 생략되지 않도록 보장하고, 제거해도 OOS 성과/위험이 악화되지 않는 중복 규칙은 즉시 가지치기한다.
+  5. **정직한 기각 보고**: 통계적 개선이 입증되지 않으면 `unconstrainedWinner: true`를 반환하고 불필요한 가드레일을 덧붙이지 않는다. 학습/홀드아웃 구간이 부족하면 창을 늘리지 않고 `status: 'INSUFFICIENT_DATA'`로 즉시 거부한다.
+  6. **근거 원장 기록**: 최종 생존 규칙의 `provenance.evidence`에는 최종 규칙 세트 대비 LOO 제거 CI와 `{ metric, deltaMean, ciLow, ciHigh, folds, bootstrapB, datasetSha, split: 'selection_oos' }`를 기록한다.
 
 ### 3.2 B군 — 시장 물리 (절대 불변)
 - **2023 KRX 개정 호가단위표**:
@@ -69,24 +70,25 @@ flowchart LR
 - **매도 증권거래세 및 수수료**:
   - 주식 매도세 `0.20%`(20 bps, 원 미만 절사), ETF `0%` (`shared/contracts.ts` `calcKrStockTax`와 단위 테스트 패리티 검증).
   - 매매 수수료 기본 `1.5 bps`(원 미만 올림, `calcDemoFee`와 일치).
-- **스프레드 + 시장 충격 슬리피지**:
+- **스프레드 + 시장 충격 슬리피지 + ADV 참여율 상한**:
   - 반스프레드(주식 기본 5 bps, ETF 기본 2 bps) + 제곱근 시장 충격 $k \cdot \sigma \cdot \sqrt{Q / \text{ADV}_{20}}$.
+  - 기본 물리 참여율 상한 `maxAdvParticipation = 0.20`(ADV20의 20% 초과 수량 상한 절사)을 `parityMode` 외 모든 경로에 강제한다.
   - 모든 거래에 `{ commission, tax, slippage, totalCost }` 비용 내역과 `frictionVersion` 해시를 강제 기록한다.
 - **KRX ±30% 상하한가 체결 불가**:
-  - 상한가 근접/도달 시 매수 체결 불가, 하한가 근접/도달 시 매도 체결 불가.
-- **현물 장부 물리 불변식** (매 체결 직후 런타임 단언):
-  - `freeCash >= 0`
-  - `buyCost + notional <= prevCash`
-  - `sellQty <= holdingQty`
-  - `Number.isInteger(qty)` 및 `Number.isFinite(fillPrice)`
-  - `|equity - (cash + sum(qty * markPrice))| <= 1e-6`
+  - 사전 시가/기준가 ±30% 상하한가 근접 차단뿐 아니라, 슬리피지·호가단위 반올림이 끝난 **최종 체결가**에 대해서도 전일 종가 대비 ±30% 가격제한폭 이탈 체결을 원천 차단한다.
+- **현물 장부 물리 불변식** (매 체결·봉 종가 시 비동어반복 이중 원장 검산):
+  - `freeCash >= 0` 및 독립 원장 현금 일치 `|cash - shadowCash| <= 1e-6`
+  - 체결별 현금 보존식: 매수 `|(cashAfter - cashBefore) - (-(notional + commission))| <= 1e-6`, 매도 `|(cashAfter - cashBefore) - (notional - commission - tax)| <= 1e-6`
+  - `sellQty <= holdingQty`, `Number.isInteger(qty)`, `Number.isFinite(fillPrice)`
+  - `|equity - (cash + sum(qty * markPrice))| <= 1e-6` (실제 검산 결과를 `invariantsVerified` / `invariantViolationReason`으로 기록)
 
 ### 3.3 C군 — 안전 Hard Gate (절대 불변)
-- 비유한 수(`NaN`, `Infinity`) **0건**
-- 파산(자본 < 초기자본 30% 또는 MDD ≥ 70%) **0건**
-- 최소 활동성: 최소 독립 왕복 거래 수(`independentRoundTrips` — 동일 포지션 분할 주문 합산 집계), 최소 서로 다른 거래일(`distinctTradeDays`), 최소 시간가중 자본노출(`timeWeightedExposure`) 하한 충족
-- 비용 집계 검증: 거래가 존재하고 거래별 비용 내역 합 > 0 (`costOverride` 등 우회 필드 스키마 단계 즉시 거부)
-- 구조적 미래참조(Look-ahead) 차단: 인덱스 `t` 판단 시 `0..t` 과거/당일 봉만 접근, 체결은 `t+1` 시가(변동성 돌파는 당일 돌파가), `warmupBars` 성과 집계 제외
+- 비유한 수(`NaN`, `Infinity`) **0건** (`NON_FINITE_VALUE` / `NON_FINITE_METRIC`)
+- 마찰 우회 차단 (`FRICTION_RELAXED`): `parityMode === true`, B군 표준 `DEFAULT_FRICTION_CONFIG` 미만 완화(`applySellTax`/`applyPriceLimits`/`applyTickRounding` 해제, `costMultiplier < 1`, 수수료/스프레드/충격 계수 축소, `maxAdvParticipation > 0.20`), 또는 `frictionVersion` 불일치 시 즉시 게이트 실패(`costMultiplier >= 1` 보수적·스트레스 설정은 허용)
+- 파산(자본 < 초기자본 30% 또는 MDD ≥ 70%) **0건** (`RUIN_BREACHED`)
+- 최소 활동성(평가 창 `trade.bar >= evalStartIndex` 전용 집계): 최소 독립 왕복 거래 수(`independentRoundTrips` — 동일 포지션 분할 주문 합산 집계), 최소 서로 다른 거래일(`distinctTradeDays`), 최소 시간가중 자본노출(`timeWeightedExposure`) 하한 충족
+- 비용 집계 검증 (`MISSING_COST_BREAKDOWN`): 평가 구간 모든 거래의 `commission`/`tax`/`slippage`/`totalCost` 유한·비음수·합계 오차 `<= 1e-6` 및 `evalTotalCost` 일치 검증(`costOverride` 등 우회 필드 스키마 단계 즉시 거부)
+- 구조적 미래참조(Look-ahead) 차단: 진입 시 유니버스 날짜 엄격 오름차순·유일성 및 멀티종목 100% 정렬 강제, 인덱스 `t` 판단 시 `0..t` 과거/당일 봉만 접근, `warmupBars` 및 `evalStartIndex` 이전 거래 성과 집계 제외
 - 실거래 차단: `'live'` 리터럴 및 실전 KIS 호스트 부재
 - **게이트 실패 시 스칼라 계약 유지**: Hard Gate가 1건이라도 실패하면 6대 메트릭 키(`MetricVector6`)를 누락하지 않고 **모두 `0`**으로 출력하며 `hardGatesPassed: false`, `totalScore: 0`, `deterministicScore: 0`, `gateFailures: [...]`를 반환한다(`METRIC_SET_CHANGED` 방지).
 
@@ -121,21 +123,30 @@ flowchart LR
 | `observed_daily_adjusted` | `252..755` 또는 `train < 630` 또는 `holdout < 126` | 거부 | `INSUFFICIENT_FOR_PROMOTION` |
 | `observed_daily_adjusted` | `>= 756` (`train >= 630` ∧ `holdout >= 126`) | 추가 게이트 검증 | 전 항목 충족 시 `eligible: true` (`paper_probation` 후보) |
 
-### 5.2 필수 통계·안전 승격 요건
-- `rawExecutionCheckPassed === true` (`MISSING_RAW_EXECUTION_BASIS` 차단 — 수정주가 신호와 원주가 체결/호가 근거 대조 완료 필수)
-- `riskHalted === false` (`HALTED_BLOCKED` 차단)
+### 5.2 필수 통계·안전 승격 요건 (완전 Fail-Closed)
+- `datasetKind === 'observed_daily_adjusted'` 화이트리스트만 허용(알 수 없는 문자열은 `UNSUPPORTED_DATASET_KIND` 거부)
+- `trainDays`, `holdoutDays`, `tradingDays` 유한 비음수 정수 및 `trainDays + holdoutDays <= tradingDays` 정합성 강제(`INVALID_SPLIT_COUNTS` 거부)
+- `tradingDays < 252` 시 `primaryReason === 'INSUFFICIENT_DATA'` 최우선 반환(예: 41일 `observed_daily_raw`도 `primaryReason: 'INSUFFICIENT_DATA'`, `reasons`에 `RAW_NOT_PROMOTABLE` 병기)
+- 구조화된 `rawExecutionEvidence`(표본 수 ≥ 1, 원가격/수정주가/조정계수 유한·양수·정합성 및 `friction.ts` KRX 호가단위·±30% 가격제한·매도세 함수 실검증 통과 필수; 단순 `rawExecutionCheckPassed: true` 우회 불가, 실패 시 `MISSING_RAW_EXECUTION_BASIS`)
+- `riskHalted === false` 엄격 검사(`true`·`undefined`·`null` 모두 `HALTED_BLOCKED` 차단)
 - `hardGatesPassed === true` (`HARD_GATES_FAILED` 차단)
 - `dsrCumulative >= 0.95` (`LOW_DSR_CUMULATIVE` 차단)
 - OOS 양(+) 폴드 비율 `>= 0.60` (`LOW_OOS_POSITIVE_FOLD_RATIO` 차단)
 - 최소 독립 왕복 거래·서로 다른 거래일·시간가중 자본노출 충족 (`MIN_ROUND_TRIPS`, `MIN_TRADE_DAYS`, `MIN_EXPOSURE`)
 - 비용×2 스트레스 기대수익 `> 0` (`FAILED_2X_COST_STRESS` 차단)
 
-### 5.3 DSR 시행 횟수 이중 투명 집계 (`N_budget` / `N_cumulative`)
+### 5.3 DSR 시행 횟수 이중 투명 집계 (`N_budget` / `N_cumulative`) 및 보수 분산 추정치 근거
 - Bailey & López de Prado(2014) Deflated Sharpe Ratio를 비정규 수익률 분포(표본 왜도 $\gamma_3$, 일반 첨도 $\gamma_4$ — 정규분포 기준 $\gamma_4 = 3$)의 Sharpe 표준오차로 계산한다.
 - 모든 평가 결과는 두 가지 시행 횟수를 병기한다.
   - **`N_budget`**: 단일 탐색 세션/예산 내에서 소비한 시행 횟수(`dsrBudget` 산출).
   - **`N_cumulative`**: 동일 전략군·데이터셋에 대해 과거 세션을 포함해 누적 소비한 전체 시행 횟수(`dsrCumulative` 산출).
 - **승격 판정(`PromotionGuard`) 및 `MetricVector6.dsrQuality`는 반드시 보수적인 `dsrCumulative`(`N_cumulative` 기반)를 사용한다.** 세션 재시작을 통한 다중검정 세탁(p-hacking)을 구조적으로 차단한다.
+- **시행 간 분산(`trialsVarianceDaily`) Fail-Closed 및 보수 추정치 선택 근거**:
+  - `numTrials`가 1 이상의 유한 정수가 아니거나, 호출자가 전달한 `trialsVarianceDaily`가 `NaN`·비유한·음수(또는 `numTrials > 1`에서 0 이하)이면 조용히 0으로 폴백하지 않고 즉시 예외 또는 `NON_FINITE_METRIC` Hard Gate 실패로 거부한다.
+  - 다중 전략 탐색 원장에서 실측된 시행 간 일간 샤프 분산이 제공되면 `trialsVarianceSource: 'empirical'`로 기록한다.
+  - 아직 실측 분산이 없는 단일 전략 평가·초기 탐색 시에는 **보수적 기본 추정치** $V_{\text{default}} = \max\!\left(\frac{1}{T - 1},\; \frac{0.8^2}{252}\right)$를 적용하고 결과 메타에 `trialsVarianceSource: 'default_conservative'`를 명시한다.
+    1. **$\frac{0.8^2}{252} \approx 0.00254$ 항목**: 다양한 전략군(추세·회귀·자산배분) 탐색 공간에서 연율화 샤프 비율의 횡단면 표준편차가 약 0.8 수준임을 가정한 보수적 사전분포로, 탐색 초기 실측 분산이 과소 추정되어 $SR^*$가 지나치게 낮아지는 낙관 편향을 방지한다.
+    2. **$\frac{1}{T - 1}$ 하한 항목**: 귀무가설($SR = 0$) 하 표본 크기 $T$에서 관측 일간 샤프 추정치의 점근 분산 하한을 반영해, 짧은 표본($T < 252$)에서 기대 최대 샤프 $SR^*$가 과소 산출되지 않도록 방어한다.
 
 ---
 
@@ -152,7 +163,7 @@ flowchart LR
 
 `rsi-runner` 동결 스냅샷 및 `bwrap` 샌드박스에서 `node_modules` 없이 직접 실행할 수 있도록 `shared/quant/*` 12개 모듈은 다음 기술 불변식을 강제한다.
 
-1. **bare import 0건**: npm 패키지 import 금지(`zod` 포함). `node:crypto` 등 `node:` 접두사 표준 모듈만 최소 허용.
+1. **bare import 0건 및 내장 모듈 최소 허용**: npm 패키지 import 금지(`zod` 포함). Node 내장 모듈은 **`node:crypto`만 허용**(`node:module`, `node:https`, `node:fs` 등 전부 차단)하며 `fetch`, `require`, `createRequire`, `process`, `globalThis`, `eval`, `Function`, `WebSocket`, `XMLHttpRequest`, `import.meta.resolve` 접근을 AST에서 전면 차단한다.
 2. **상대 import/export `.ts` 확장자 명시**: 모든 상대 경로는 `./types.ts` 등 문자열 리터럴 `.ts` 확장자를 명시.
 3. **정적 최상단 import 전용**: 동적 `import()` 및 JSON import(`with { type: 'json' }`) 금지.
 4. **erasable TypeScript 문법 전용**: `enum`, 값 있는 `namespace`, 생성자 매개변수 속성, `import x = require()`, 데코레이터 전부 금지.

@@ -658,7 +658,12 @@ function validateRisk(raw: unknown, path: string, errors: string[]): void {
         if (!isRecord(ev)) {
           errors.push(`${rPath}.provenance.evidence: 객체여야 합니다.`);
         } else {
-          checkAllowedKeys(ev, new Set(['metric', 'deltaMean', 'ciLow', 'ciHigh', 'folds', 'bootstrapB', 'datasetSha']), `${rPath}.provenance.evidence`, errors);
+          checkAllowedKeys(
+            ev,
+            new Set(['metric', 'deltaMean', 'ciLow', 'ciHigh', 'folds', 'bootstrapB', 'datasetSha', 'split']),
+            `${rPath}.provenance.evidence`,
+            errors,
+          );
           if (!['cvar95', 'maxDrawdown', 'calmar', 'dsr', 'netReturn'].includes(String(ev.metric))) {
             errors.push(`${rPath}.provenance.evidence.metric: 허용되지 않은 지표입니다.`);
           }
@@ -671,6 +676,9 @@ function validateRisk(raw: unknown, path: string, errors: string[]): void {
           if (!isIntInRange(ev.bootstrapB, 10, 50_000)) errors.push(`${rPath}.provenance.evidence.bootstrapB: 10~50000 정수여야 합니다.`);
           if (typeof ev.datasetSha !== 'string' || ev.datasetSha.length === 0) {
             errors.push(`${rPath}.provenance.evidence.datasetSha: 비어 있지 않은 문자열이어야 합니다.`);
+          }
+          if (ev.split !== undefined && ev.split !== 'selection_oos' && ev.split !== 'holdout_eval') {
+            errors.push(`${rPath}.provenance.evidence.split: 'selection_oos' 또는 'holdout_eval'이어야 합니다.`);
           }
         }
       }
@@ -808,7 +816,18 @@ export function validateStrategyGenome(raw: unknown): GenomeValidationResult {
   if (errors.length > 0) {
     return { ok: false, errors };
   }
-  return { ok: true, genome: raw as unknown as StrategyGenomeV1 };
+
+  // 내용 주소 해시(id === computeGenomeId(canonical)) 엄격 일치 검증
+  const typed = raw as unknown as StrategyGenomeV1;
+  const expectedId = computeGenomeId(typed);
+  if (typed.id !== expectedId) {
+    return {
+      ok: false,
+      errors: [`genome.id: 내용 주소 해시 불일치(expected=${expectedId}, actual=${typed.id}).`],
+    };
+  }
+
+  return { ok: true, genome: typed };
 }
 
 /**
@@ -937,28 +956,58 @@ export function fromLegacyStrategy(input: FromLegacyStrategyInput): StrategyGeno
 }
 
 /**
- * StrategyGenomeV1을 기존 레거시 전략 규칙/오버레이 호환 DTO로 역변환한다.
- * P1 신규 신호, 앙상블, 다중 가드레일, 비호환 사이징 등은 { compatible: false, reason: 'research_only' }를 반환한다.
+ * StrategyGenomeV1을 기존 레거시 전략 규칙/오버레이 호환 DTO로 무손실 역변환한다.
+ * P1 신규 신호, 앙상블, 다중 가드레일, 비호환 사이징, maxAllocationPct < 100,
+ * 비표준 execution.timing, safeAsset/maxAssets 제약 등 의미 손실이 생기는 투영은
+ * 모두 { compatible: false, reason: 'research_only' }를 반환한다.
  */
 export function toLegacyProjection(genome: StrategyGenomeV1): LegacyProjectionResult {
+  const validation = validateStrategyGenome(genome);
+  if (!validation.ok) {
+    return { compatible: false, reason: 'research_only', details: validation.errors };
+  }
+
   const details: string[] = [];
 
   if (LEGACY_PORTFOLIO_KINDS.has(genome.signal.kind)) {
+    const rule = genome.signal as LegacyPortfolioSignalSpec;
     if (genome.sizing.kind !== 'all_in') {
       details.push(`다종목 레거시 전략은 ${genome.sizing.kind} 사이징을 지원하지 않습니다.`);
+    } else if (genome.sizing.maxAllocationPct !== undefined && genome.sizing.maxAllocationPct < 100) {
+      details.push(`다종목 레거시 전략은 maxAllocationPct(${genome.sizing.maxAllocationPct}%) 축소를 지원하지 않습니다.`);
     }
     if (!genome.risk.unconstrained && genome.risk.rules.length > 0) {
       details.push('다종목 레거시 전략은 추가 가드레일 오버레이를 지원하지 않습니다.');
     }
+    if (genome.execution.timing !== 'next_open') {
+      details.push(`다종목 레거시 전략은 execution.timing='${genome.execution.timing}'을 지원하지 않습니다(next_open 전용).`);
+    }
+    if (genome.execution.rebalanceDays !== undefined && genome.execution.rebalanceDays !== rule.rebalanceDays) {
+      details.push(
+        `execution.rebalanceDays(${genome.execution.rebalanceDays})가 신호 rebalanceDays(${rule.rebalanceDays})와 달라 무손실 투영이 불가합니다.`,
+      );
+    }
+    if (genome.universe.safeAsset !== undefined && genome.universe.safeAsset !== rule.safeAsset) {
+      details.push('universe.safeAsset이 포트폴리오 규칙의 safeAsset과 달라 무손실 투영이 불가합니다.');
+    }
+    if (genome.universe.maxAssets !== undefined && genome.universe.maxAssets < rule.assets.length) {
+      details.push(`universe.maxAssets(${genome.universe.maxAssets}) 제약은 레거시 포트폴리오 엔진으로 무손실 투영할 수 없습니다.`);
+    }
+    if (
+      genome.universe.codes.length !== rule.assets.length ||
+      genome.universe.codes.some((c, idx) => c !== rule.assets[idx])
+    ) {
+      details.push('universe.codes와 포트폴리오 신호 assets 목록이 일치하지 않습니다.');
+    }
     if (details.length > 0) {
       return { compatible: false, reason: 'research_only', details };
     }
-    const rule = structuredClone(genome.signal) as LegacyPortfolioSignalSpec;
+    const clonedRule = structuredClone(rule);
     return {
       compatible: true,
       kind: 'portfolio',
-      code: rule.assets[0],
-      rule,
+      code: clonedRule.assets[0],
+      rule: clonedRule,
     };
   }
 
@@ -968,6 +1017,22 @@ export function toLegacyProjection(genome: StrategyGenomeV1): LegacyProjectionRe
   if (genome.universe.codes.length !== 1) {
     details.push(`레거시 단일 전략은 정확히 1개 종목만 허용합니다(현재 ${genome.universe.codes.length}개).`);
   }
+  if (genome.universe.safeAsset !== undefined && genome.universe.safeAsset !== null) {
+    details.push('레거시 단일 전략은 universe.safeAsset 대피 자산을 지원하지 않습니다.');
+  }
+  if (genome.universe.maxAssets !== undefined && genome.universe.maxAssets !== 1) {
+    details.push(`레거시 단일 전략은 universe.maxAssets(${genome.universe.maxAssets}) 설정을 지원하지 않습니다.`);
+  }
+  const expectedTiming =
+    genome.signal.kind === 'volatility_breakout' ? 'intraday_breakout' : 'next_open';
+  if (genome.execution.timing !== expectedTiming) {
+    details.push(
+      `레거시 ${genome.signal.kind} 실행 타이밍은 '${expectedTiming}'만 무손실 호환됩니다(현재 '${genome.execution.timing}').`,
+    );
+  }
+  if (genome.execution.rebalanceDays !== undefined) {
+    details.push('레거시 단일 전략은 execution.rebalanceDays 주기를 지원하지 않습니다.');
+  }
 
   const overlay: LegacyExitOverlay = {};
   if (genome.sizing.kind === 'vol_target') {
@@ -976,7 +1041,13 @@ export function toLegacyProjection(genome: StrategyGenomeV1): LegacyProjectionRe
       targetAnnualVolPct: genome.sizing.targetAnnualVolPct,
       maxAllocationPct: genome.sizing.maxAllocationPct,
     };
-  } else if (genome.sizing.kind !== 'all_in') {
+  } else if (genome.sizing.kind === 'all_in') {
+    if (genome.sizing.maxAllocationPct !== undefined && genome.sizing.maxAllocationPct < 100) {
+      details.push(
+        `all_in.maxAllocationPct(${genome.sizing.maxAllocationPct}%) < 100은 레거시 실행기에서 손실되므로 research_only입니다.`,
+      );
+    }
+  } else {
     details.push(`사이징(${genome.sizing.kind})은 레거시 오버레이로 표현할 수 없습니다.`);
   }
 

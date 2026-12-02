@@ -2,23 +2,58 @@
  * 연구 코어(shared/quant/**) 및 향후 server/research/** 물리 경계 · 무의존성 · Node 24 격리 실행 테스트.
  *
  * 검증 항목:
- * 1. AST 기반 정적/동적 import·export 그래프 해석으로 실행/원장/브로커 모듈 비접근 강제
- * 2. shared/quant/** 내 bare import 0건, 상대 경로 .ts 확장자 명시, 정적 최상단 import, erasable TS 문법 전용 강제
- * 3. 실전 KIS 호스트 부재 및 PromotionStage의 'live' 리터럴 부재 강제
- * 4. 임시 디렉터리에 node_modules 없이 shared/quant/*.ts만 복사한 Node 24 네이티브 격리 실행 검증
+ * 1. 프로젝트 직접 devDependencies('vite')의 공식 AST 파서(parseAst) 기반 정적/동적 import·export 그래프 해석으로
+ *    실행/원장/브로커 모듈 비접근 및 중간 모듈 미해석 즉시 실패 강제
+ *    (참고: 본 저장소는 typescript 7.0.2(TSGo)를 사용하며 루트 export에 ts.createSourceFile이 부재하므로
+ *     전이 의존성 'rolldown/parseAst' 대신 직접 devDependencies인 'vite'의 공식 parseAst를 사용한다.)
+ * 2. shared/quant/** 내 bare import 0건, 허용 내장 모듈은 node:crypto 단독 고정,
+ *    상대 경로 .ts 확장자 명시, 최상단 정적 import, erasable TS 문법 전용,
+ *    path.resolve + path.relative 기반 경로 경계(shared/quant-x 접두사 우회 차단) 강제
+ * 3. AST 금지 식별자/호출/표현식(fetch, require, createRequire, process, globalThis, eval,
+ *    Function, WebSocket, XMLHttpRequest, import.meta.resolve, 비리터럴 동적 import(expr)) 차단
+ * 4. 실전 KIS 호스트 토큰(koreainvestment + 9443 조합 포함) 부재 및 PromotionStage의 'live' 리터럴 부재 강제
+ * 5. 음성(negative) 우회 공격 테스트(createRequire, node:https+문자열결합 fetch, shared/quant-x 경로,
+ *    비리터럴 동적 import + import.meta.resolve, 미해석 중간 모듈)가 AST 검사기에서 반드시 거부됨 검증
+ * 6. 임시 디렉터리에 node_modules 없이 shared/quant/*.ts만 복사한 Node 24 네이티브 격리 실행 검증
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
-import { parseAst } from 'rolldown/parseAst';
+import { parseAst } from 'vite';
 import { PROMOTION_STAGES } from '../shared/quant/types.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
-const QUANT_DIR = join(REPO_ROOT, 'shared', 'quant');
-const RESEARCH_SERVER_DIR = join(REPO_ROOT, 'server', 'research');
+const QUANT_DIR = resolve(REPO_ROOT, 'shared', 'quant');
+const RESEARCH_SERVER_DIR = resolve(REPO_ROOT, 'server', 'research');
+
+/** shared/quant/**에서 허용하는 유일한 Node 내장 모듈. */
+const ALLOWED_QUANT_NODE_BUILTINS = new Set(['node:crypto']);
+
+/** shared/quant/**에서 AST 수준으로 전면 차단하는 위험 식별자·호출·전역 객체 목록. */
+const FORBIDDEN_QUANT_IDENTIFIERS = new Set([
+  'fetch',
+  'require',
+  'createRequire',
+  'process',
+  'globalThis',
+  'eval',
+  'Function',
+  'WebSocket',
+  'XMLHttpRequest',
+]);
 
 /** 연구 레이어가 직·간접적으로 절대 import할 수 없는 실행·브로커·원장 모듈 목록. */
 const FORBIDDEN_TARGET_MODULES = new Set([
@@ -30,8 +65,11 @@ const FORBIDDEN_TARGET_MODULES = new Set([
   'server/http.ts',
 ]);
 
-/** 실전 KIS 운영 호스트 문자열(테스트 자체 오염 방지를 위해 조합 표현). */
-const REAL_KIS_LIVE_HOST = ['openapi', 'koreainvestment', 'com:9443'].join('.');
+/** 실전 KIS 호스트 차단용 핵심 토큰(테스트 소스 자체 오염 방지를 위해 분리 정의). */
+const LIVE_HOST_BRAND = ['korea', 'investment'].join('');
+const LIVE_HOST_PORT = ['94', '43'].join('');
+
+const RESOLVABLE_EXTENSIONS = ['.ts', '.mts', '.tsx', '.js', '.mjs', '.cjs'] as const;
 
 type AstNode = { type: string; [key: string]: unknown };
 
@@ -54,6 +92,37 @@ function collectTsFiles(dir: string): string[] {
   return results.sort();
 }
 
+/**
+ * path.resolve + path.relative 기반 엄격 디렉터리 내부 여부 판정.
+ * startsWith와 달리 shared/quant-x/ 같은 동일 접두사 외부 경로 우회를 완전히 차단한다.
+ */
+function isPathInsideDir(targetPath: string, baseDir: string): boolean {
+  const rel = relative(resolve(baseDir), resolve(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * 상대 모듈 경로를 .ts/.mts/.tsx/.js/.mjs/.cjs 및 index.*까지 엄격 해석한다.
+ * 해석 실패 시 null을 반환해 호출부가 즉시 테스트 실패 처리하도록 강제한다.
+ */
+function resolveRelativeModuleStrict(fromFile: string, specifier: string): string | null {
+  if (!specifier.startsWith('.')) return null;
+  const base = resolve(dirname(fromFile), specifier);
+  const candidates: string[] = [base];
+  for (const ext of RESOLVABLE_EXTENSIONS) {
+    candidates.push(`${base}${ext}`);
+  }
+  for (const ext of RESOLVABLE_EXTENSIONS) {
+    candidates.push(join(base, `index${ext}`));
+  }
+  for (const cand of candidates) {
+    if (existsSync(cand) && statSync(cand).isFile()) {
+      return resolve(cand);
+    }
+  }
+  return null;
+}
+
 function walkAst(node: unknown, visit: (n: AstNode) => void): void {
   if (!isAstNode(node)) return;
   visit(node);
@@ -66,24 +135,86 @@ function walkAst(node: unknown, visit: (n: AstNode) => void): void {
   }
 }
 
+/**
+ * 문자열 리터럴·템플릿 리터럴·이항 덧셈('a' + 'b')·배열 join(['a','b'].join('.'))을 정적으로 평가해
+ * 문자열 결합 기반 호스트/식별자 우회 패턴을 탐지한다.
+ */
+function tryEvalStaticString(node: unknown): string | null {
+  if (!isAstNode(node)) return null;
+  if (node.type === 'Literal' && typeof node.value === 'string') {
+    return node.value;
+  }
+  if (node.type === 'ParenthesizedExpression') {
+    return tryEvalStaticString(node.expression);
+  }
+  if (node.type === 'TemplateLiteral') {
+    const quasis = Array.isArray(node.quasis) ? (node.quasis as AstNode[]) : [];
+    const expressions = Array.isArray(node.expressions) ? (node.expressions as AstNode[]) : [];
+    let out = '';
+    for (let i = 0; i < quasis.length; i++) {
+      const valObj = quasis[i].value as Record<string, unknown> | undefined;
+      out += String(valObj?.cooked ?? valObj?.raw ?? '');
+      if (i < expressions.length) {
+        const part = tryEvalStaticString(expressions[i]);
+        if (part === null) return null;
+        out += part;
+      }
+    }
+    return out;
+  }
+  if (node.type === 'BinaryExpression' && node.operator === '+') {
+    const left = tryEvalStaticString(node.left);
+    const right = tryEvalStaticString(node.right);
+    if (left !== null && right !== null) return left + right;
+    return null;
+  }
+  if (node.type === 'CallExpression' && isAstNode(node.callee) && node.callee.type === 'MemberExpression') {
+    const callee = node.callee;
+    const prop = callee.property as AstNode | undefined;
+    const isJoin =
+      (callee.computed === false && prop?.type === 'Identifier' && prop.name === 'join') ||
+      (callee.computed === true && tryEvalStaticString(prop) === 'join');
+    if (isJoin && isAstNode(callee.object) && callee.object.type === 'ArrayExpression') {
+      const args = Array.isArray(node.arguments) ? node.arguments : [];
+      const sep = args.length === 0 ? ',' : tryEvalStaticString(args[0]);
+      if (sep === null) return null;
+      const elements = Array.isArray(callee.object.elements) ? callee.object.elements : [];
+      const parts: string[] = [];
+      for (const el of elements) {
+        const v = tryEvalStaticString(el);
+        if (v === null) return null;
+        parts.push(v);
+      }
+      return parts.join(sep);
+    }
+  }
+  return null;
+}
+
 interface ExtractedSpecifier {
   specifier: string;
+  isLiteral: boolean;
   kind: 'import' | 'export' | 'dynamic_import' | 'require';
   hasAttributes: boolean;
 }
 
-function extractSpecifiersFromFile(filePath: string): {
+interface AstAnalysisResult {
   ast: AstNode;
   specifiers: ExtractedSpecifier[];
   nonErasableFindings: string[];
   nonTopLevelImports: number;
-} {
-  const source = readFileSync(filePath, 'utf8');
+  forbiddenExpressions: string[];
+  liveHostFindings: string[];
+}
+
+function analyzeSourceAst(source: string): AstAnalysisResult {
   const ast = parseAst(source, { lang: 'ts' }) as unknown as AstNode;
   const specifiers: ExtractedSpecifier[] = [];
   const nonErasableFindings: string[] = [];
+  const forbiddenExpressions: string[] = [];
+  const liveHostFindings: string[] = [];
 
-  // 최상위 문장 중 import 문이 실행문 뒤에 배치되었는지 확인
+  // 최상위 문장 중 import 선언이 실행문 뒤에 배치되었는지 검사
   const body = Array.isArray(ast.body) ? (ast.body as AstNode[]) : [];
   let seenNonImport = false;
   let nonTopLevelImports = 0;
@@ -95,32 +226,139 @@ function extractSpecifiersFromFile(filePath: string): {
     }
   }
 
+  // 원문 텍스트 기준 실전 호스트 토큰 검사
+  const lowerSource = source.toLowerCase();
+  if (lowerSource.includes(LIVE_HOST_BRAND)) {
+    liveHostFindings.push(`원문에 '${LIVE_HOST_BRAND}' 토큰이 포함되어 있습니다.`);
+  }
+  if (new RegExp(`:${LIVE_HOST_PORT}\\b`).test(source)) {
+    liveHostFindings.push(`원문에 실전 포트 ':${LIVE_HOST_PORT}' 패턴이 포함되어 있습니다.`);
+  }
+  if (
+    lowerSource.includes('openapi') &&
+    new RegExp(`(?:^|[^\\d])${LIVE_HOST_PORT}(?:$|[^\\d])`).test(source)
+  ) {
+    liveHostFindings.push(`원문에 'openapi'와 '${LIVE_HOST_PORT}' 조합이 포함되어 있습니다.`);
+  }
+
+  const checkLiveHostString = (value: string, label: string) => {
+    const low = value.toLowerCase();
+    if (low.includes(LIVE_HOST_BRAND)) {
+      liveHostFindings.push(`${label}: '${LIVE_HOST_BRAND}' 문자열이 탐지되었습니다.`);
+    }
+    if (low.includes(`:${LIVE_HOST_PORT}`) || (low.includes('openapi') && low.includes(LIVE_HOST_PORT))) {
+      liveHostFindings.push(`${label}: 실전 KIS 포트 '${LIVE_HOST_PORT}' 패턴이 탐지되었습니다.`);
+    }
+  };
+
   walkAst(ast, (node) => {
+    // 1) 정적 import / export
     if (node.type === 'ImportDeclaration') {
       const src = node.source as AstNode | undefined;
       if (src && typeof src.value === 'string') {
         const attrs = Array.isArray(node.attributes) ? node.attributes : [];
-        specifiers.push({ specifier: src.value, kind: 'import', hasAttributes: attrs.length > 0 });
+        specifiers.push({
+          specifier: src.value,
+          isLiteral: true,
+          kind: 'import',
+          hasAttributes: attrs.length > 0,
+        });
       }
     } else if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
       const src = node.source as AstNode | undefined;
       if (src && typeof src.value === 'string') {
         const attrs = Array.isArray(node.attributes) ? node.attributes : [];
-        specifiers.push({ specifier: src.value, kind: 'export', hasAttributes: attrs.length > 0 });
+        specifiers.push({
+          specifier: src.value,
+          isLiteral: true,
+          kind: 'export',
+          hasAttributes: attrs.length > 0,
+        });
       }
     } else if (node.type === 'ImportExpression') {
+      // 2) 동적 import(expr) — 리터럴 여부 구분
       const src = node.source as AstNode | undefined;
-      const val = src && typeof src.value === 'string' ? src.value : '<dynamic>';
-      specifiers.push({ specifier: val, kind: 'dynamic_import', hasAttributes: false });
+      const isPlainLiteral =
+        (src?.type === 'Literal' && typeof src.value === 'string') ||
+        (src?.type === 'TemplateLiteral' && Array.isArray(src.expressions) && src.expressions.length === 0);
+      if (isPlainLiteral) {
+        const val = tryEvalStaticString(src) ?? '';
+        specifiers.push({
+          specifier: val,
+          isLiteral: true,
+          kind: 'dynamic_import',
+          hasAttributes: false,
+        });
+      } else {
+        specifiers.push({
+          specifier: '<non-literal-dynamic-import>',
+          isLiteral: false,
+          kind: 'dynamic_import',
+          hasAttributes: false,
+        });
+        forbiddenExpressions.push('비리터럴 동적 import(expr) 호출');
+      }
     } else if (node.type === 'CallExpression') {
       const callee = node.callee as AstNode | undefined;
       if (callee?.type === 'Identifier' && callee.name === 'require') {
-        const args = Array.isArray(node.arguments) ? (node.arguments as AstNode[]) : [];
-        const first = args[0];
-        const val = first && typeof first.value === 'string' ? first.value : '<require>';
-        specifiers.push({ specifier: val, kind: 'require', hasAttributes: false });
+        const args = Array.isArray(node.arguments) ? node.arguments : [];
+        const lit = args.length > 0 ? tryEvalStaticString(args[0]) : null;
+        specifiers.push({
+          specifier: lit ?? '<dynamic-require>',
+          isLiteral: lit !== null,
+          kind: 'require',
+          hasAttributes: false,
+        });
       }
-    } else if (
+    }
+
+    // 3) 금지 식별자 탐지(fetch, require, createRequire, process, globalThis, eval, Function, WebSocket, XMLHttpRequest)
+    if (node.type === 'Identifier' && typeof node.name === 'string' && FORBIDDEN_QUANT_IDENTIFIERS.has(node.name)) {
+      forbiddenExpressions.push(`금지 식별자 '${node.name}'`);
+    }
+
+    // 4) import.meta.resolve / import.meta['resolve'] 및 computed globalThis['fetch'] 탐지
+    if (node.type === 'MemberExpression') {
+      const obj = node.object as AstNode | undefined;
+      const prop = node.property as AstNode | undefined;
+      const isImportMeta =
+        obj?.type === 'MetaProperty' &&
+        isAstNode(obj.meta) &&
+        obj.meta.name === 'import' &&
+        isAstNode(obj.property) &&
+        obj.property.name === 'meta';
+      if (isImportMeta) {
+        const propName =
+          node.computed === false && prop?.type === 'Identifier'
+            ? String(prop.name)
+            : tryEvalStaticString(prop);
+        if (propName === 'resolve' || propName === null) {
+          forbiddenExpressions.push('금지 표현식 import.meta.resolve');
+        }
+      }
+      if (node.computed === true) {
+        const keyVal = tryEvalStaticString(prop);
+        if (keyVal !== null && FORBIDDEN_QUANT_IDENTIFIERS.has(keyVal)) {
+          forbiddenExpressions.push(`계산된 속성 접근으로 금지 식별자 '${keyVal}' 참조`);
+        }
+      }
+    }
+
+    // 5) 정적 문자열 결합에서 실전 KIS 호스트 토큰 탐지
+    if (
+      node.type === 'Literal' ||
+      node.type === 'TemplateLiteral' ||
+      node.type === 'BinaryExpression' ||
+      node.type === 'CallExpression'
+    ) {
+      const evaluated = tryEvalStaticString(node);
+      if (evaluated !== null) {
+        checkLiveHostString(evaluated, node.type);
+      }
+    }
+
+    // 6) 비-erasable TypeScript 문법 금지
+    if (
       node.type === 'TSEnumDeclaration' ||
       node.type === 'TSParameterProperty' ||
       node.type === 'TSImportEqualsDeclaration' ||
@@ -132,122 +370,168 @@ function extractSpecifiersFromFile(filePath: string): {
     }
   });
 
-  return { ast, specifiers, nonErasableFindings, nonTopLevelImports };
+  return {
+    ast,
+    specifiers,
+    nonErasableFindings,
+    nonTopLevelImports,
+    forbiddenExpressions: Array.from(new Set(forbiddenExpressions)),
+    liveHostFindings: Array.from(new Set(liveHostFindings)),
+  };
 }
 
-function resolveRelativeFile(fromFile: string, specifier: string): string | null {
-  if (!specifier.startsWith('.')) return null;
-  const base = resolve(dirname(fromFile), specifier);
-  const candidates = [base, `${base}.ts`, `${base}.tsx`, join(base, 'index.ts')];
-  for (const cand of candidates) {
-    if (existsSync(cand) && statSync(cand).isFile()) return cand;
+/**
+ * shared/quant/** 단일 모듈 소스에 대해 모든 경계·보안·문법 불변식을 검사해 위반 목록을 반환한다.
+ */
+function checkQuantModuleSource(
+  filePath: string,
+  source: string,
+  options: { checkResolvedFileExists?: boolean } = {},
+): string[] {
+  const checkExists = options.checkResolvedFileExists ?? true;
+  const relFile = relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+  const analysis = analyzeSourceAst(source);
+  const violations: string[] = [];
+
+  if (analysis.nonTopLevelImports > 0) {
+    violations.push(`${relFile}: 정적 import 문은 파일 최상단에만 배치해야 합니다.`);
   }
-  return base;
+  if (analysis.nonErasableFindings.length > 0) {
+    violations.push(`${relFile}: 비-erasable 문법 발견(${analysis.nonErasableFindings.join(', ')}).`);
+  }
+  for (const expr of analysis.forbiddenExpressions) {
+    violations.push(`${relFile}: ${expr}`);
+  }
+  for (const finding of analysis.liveHostFindings) {
+    violations.push(`${relFile}: ${finding}`);
+  }
+
+  for (const entry of analysis.specifiers) {
+    if (entry.kind === 'dynamic_import') {
+      violations.push(`${relFile}: 동적 import()는 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.kind === 'require') {
+      violations.push(`${relFile}: require() 호출은 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.hasAttributes) {
+      violations.push(`${relFile}: import attributes는 금지됩니다(${entry.specifier}).`);
+    }
+
+    if (entry.specifier.startsWith('node:')) {
+      if (!ALLOWED_QUANT_NODE_BUILTINS.has(entry.specifier)) {
+        violations.push(
+          `${relFile}: 허용되지 않은 Node 내장 모듈('${entry.specifier}')입니다(node:crypto만 허용).`,
+        );
+      }
+      continue;
+    }
+
+    if (!entry.specifier.startsWith('./') && !entry.specifier.startsWith('../')) {
+      violations.push(`${relFile}: bare import가 금지됩니다('${entry.specifier}').`);
+      continue;
+    }
+
+    if (!entry.specifier.endsWith('.ts')) {
+      violations.push(`${relFile}: 상대 import/export에는 .ts 확장자를 명시해야 합니다('${entry.specifier}').`);
+    }
+
+    const candidatePath = resolve(dirname(filePath), entry.specifier);
+    if (!isPathInsideDir(candidatePath, QUANT_DIR)) {
+      violations.push(
+        `${relFile}: shared/quant 외부 경로를 참조할 수 없습니다('${entry.specifier}' -> ${relative(REPO_ROOT, candidatePath)}).`,
+      );
+      continue;
+    }
+
+    if (checkExists) {
+      const resolved = resolveRelativeModuleStrict(filePath, entry.specifier);
+      if (resolved === null) {
+        violations.push(`${relFile}: 상대 모듈 해석 실패('${entry.specifier}').`);
+      } else if (!isPathInsideDir(resolved, QUANT_DIR)) {
+        violations.push(`${relFile}: 해석된 모듈이 shared/quant 외부입니다('${entry.specifier}').`);
+      }
+    }
+  }
+
+  return violations;
 }
 
-test('shared/quant/** 및 server/research/**는 금지된 실행·브로커·원장 모듈을 직·간접 import하지 않는다', () => {
-  const rootFiles = [...collectTsFiles(QUANT_DIR), ...collectTsFiles(RESEARCH_SERVER_DIR)];
-  assert.ok(rootFiles.length >= 12, 'shared/quant에 12개 이상의 TS 모듈이 존재해야 합니다.');
-
+/**
+ * 지정된 루트 파일 집합에서 출발해 직·간접 상대 import/export 그래프 전체를 추적하고,
+ * 금지 모듈 접근·비리터럴 동적 import·중간 모듈 해석 실패를 모두 검출한다.
+ */
+function checkTransitiveImportGraph(rootFiles: readonly string[]): string[] {
   const visited = new Set<string>();
   const queue = [...rootFiles];
   const violations: string[] = [];
 
   while (queue.length > 0) {
-    const file = queue.shift()!;
+    const file = resolve(queue.shift()!);
     if (visited.has(file)) continue;
     visited.add(file);
 
-    const { specifiers } = extractSpecifiersFromFile(file);
-    for (const entry of specifiers) {
+    const source = readFileSync(file, 'utf8');
+    const analysis = analyzeSourceAst(source);
+    const relFrom = relative(REPO_ROOT, file).replaceAll('\\', '/');
+
+    for (const entry of analysis.specifiers) {
+      if (entry.kind === 'dynamic_import' && !entry.isLiteral) {
+        violations.push(`${relFrom}: 비리터럴 동적 import(expr)는 그래프 우회 위험으로 금지됩니다.`);
+        continue;
+      }
       if (!entry.specifier.startsWith('.')) continue;
-      const resolved = resolveRelativeFile(file, entry.specifier);
-      if (!resolved) continue;
-      const rel = relative(REPO_ROOT, resolved).replaceAll('\\', '/');
-      if (FORBIDDEN_TARGET_MODULES.has(rel)) {
-        violations.push(`${relative(REPO_ROOT, file)} -> ${rel} (${entry.kind})`);
-      } else if (existsSync(resolved) && resolved.endsWith('.ts') && !visited.has(resolved)) {
+
+      const resolved = resolveRelativeModuleStrict(file, entry.specifier);
+      if (resolved === null) {
+        violations.push(`${relFrom}: 중간 모듈 해석 실패('${entry.specifier}').`);
+        continue;
+      }
+
+      const relTarget = relative(REPO_ROOT, resolved).replaceAll('\\', '/');
+      if (FORBIDDEN_TARGET_MODULES.has(relTarget)) {
+        violations.push(`${relFrom} -> ${relTarget} (${entry.kind})`);
+      } else if (!visited.has(resolved)) {
         queue.push(resolved);
       }
     }
   }
 
-  assert.deepEqual(violations, [], `금지 모듈 참조가 발견되었습니다: ${violations.join(', ')}`);
+  return violations;
+}
+
+test('shared/quant/** 및 server/research/**는 금지된 실행·브로커·원장 모듈을 직·간접 import하지 않으며 중간 모듈 해석 실패 0건이다', () => {
+  const rootFiles = [...collectTsFiles(QUANT_DIR), ...collectTsFiles(RESEARCH_SERVER_DIR)];
+  assert.ok(rootFiles.length >= 12, 'shared/quant에 12개 이상의 TS 모듈이 존재해야 합니다.');
+
+  const violations = checkTransitiveImportGraph(rootFiles);
+  assert.deepEqual(violations, [], `금지 모듈 참조 또는 해석 실패가 발견되었습니다: ${violations.join(', ')}`);
 });
 
-test('shared/quant/**는 bare import 0건, 상대 경로 .ts 명시, 최상단 정적 import, erasable TS 문법만 사용한다', () => {
+test('shared/quant/**는 node:crypto 단독 허용 · 금지 식별자 0건 · erasable TS · 경로 경계를 만족한다', () => {
   const quantFiles = collectTsFiles(QUANT_DIR);
   assert.equal(quantFiles.length, 12, 'shared/quant 모듈은 정확히 12개여야 합니다.');
 
   for (const file of quantFiles) {
-    const relFile = relative(REPO_ROOT, file);
-    const { specifiers, nonErasableFindings, nonTopLevelImports } = extractSpecifiersFromFile(file);
-
-    assert.equal(
-      nonTopLevelImports,
-      0,
-      `${relFile}: 정적 import 문은 파일 최상단에만 배치해야 합니다.`,
-    );
+    const source = readFileSync(file, 'utf8');
+    const violations = checkQuantModuleSource(file, source, { checkResolvedFileExists: true });
     assert.deepEqual(
-      nonErasableFindings,
+      violations,
       [],
-      `${relFile}: 비-erasable 문법이 발견되었습니다: ${nonErasableFindings.join(', ')}`,
+      `${relative(REPO_ROOT, file)} 경계 위반:\n${violations.join('\n')}`,
     );
-
-    for (const entry of specifiers) {
-      assert.notEqual(
-        entry.kind,
-        'dynamic_import',
-        `${relFile}: 동적 import()는 금지됩니다(${entry.specifier}).`,
-      );
-      assert.notEqual(
-        entry.kind,
-        'require',
-        `${relFile}: require() 호출은 금지됩니다(${entry.specifier}).`,
-      );
-      assert.equal(
-        entry.hasAttributes,
-        false,
-        `${relFile}: JSON import 등 import attributes는 금지됩니다(${entry.specifier}).`,
-      );
-
-      if (entry.specifier.startsWith('node:')) {
-        continue;
-      }
-      assert.ok(
-        entry.specifier.startsWith('./') || entry.specifier.startsWith('../'),
-        `${relFile}: bare import가 금지됩니다('${entry.specifier}').`,
-      );
-      assert.ok(
-        entry.specifier.endsWith('.ts'),
-        `${relFile}: 상대 import/export에는 .ts 확장자를 명시해야 합니다('${entry.specifier}').`,
-      );
-
-      const resolved = resolveRelativeFile(file, entry.specifier);
-      assert.ok(
-        resolved !== null && resolved.startsWith(QUANT_DIR),
-        `${relFile}: shared/quant 외부 경로를 참조할 수 없습니다('${entry.specifier}').`,
-      );
-    }
   }
 });
 
-test("shared/quant/**에 실전 KIS 호스트가 없고 PromotionStage에 'live' 리터럴이 없다", () => {
-  const quantFiles = collectTsFiles(QUANT_DIR);
-  for (const file of quantFiles) {
-    const source = readFileSync(file, 'utf8');
-    assert.equal(
-      source.includes(REAL_KIS_LIVE_HOST),
-      false,
-      `${relative(REPO_ROOT, file)}: 실전 KIS 호스트 문자열이 포함되어서는 안 됩니다.`,
-    );
-  }
-
-  // types.ts AST에서 PromotionStage 타입 별칭의 리터럴 유니온을 직접 검사
+test("shared/quant/**에 실전 KIS 호스트 토큰이 없고 PromotionStage에 'live' 리터럴이 없다", () => {
   const typesFile = join(QUANT_DIR, 'types.ts');
-  const { ast } = extractSpecifiersFromFile(typesFile);
-  let promotionStageLiterals: string[] | null = null;
+  const source = readFileSync(typesFile, 'utf8');
+  const { ast, liveHostFindings } = analyzeSourceAst(source);
+  assert.deepEqual(liveHostFindings, []);
 
+  // AST에서 PromotionStage 타입 별칭의 리터럴 유니온을 직접 추출 검사
+  let promotionStageLiterals: string[] | null = null;
   walkAst(ast, (node) => {
     if (node.type === 'TSTypeAliasDeclaration') {
       const id = node.id as AstNode | undefined;
@@ -270,6 +554,74 @@ test("shared/quant/**에 실전 KIS 호스트가 없고 PromotionStage에 'live'
     false,
     "PROMOTION_STAGES 런타임 상수에 'live'가 포함되어서는 안 됩니다.",
   );
+});
+
+test('음성(negative) 경계 테스트: createRequire · node:https+결합 fetch · shared/quant-x 경로 · 비리터럴 동적 import · 미해석 중간 모듈 우회를 AST 검사기가 모두 거부한다', () => {
+  const dummyQuantFile = join(QUANT_DIR, '_adversarial_probe.ts');
+
+  // 1) createRequire 우회(node:module + createRequire)
+  const createRequireProbe = `
+    import { createRequire } from 'node:module';
+    const req = createRequire('file:///tmp/x.ts');
+    export const leak = req('../../server/kis.ts');
+  `;
+  const v1 = checkQuantModuleSource(dummyQuantFile, createRequireProbe, { checkResolvedFileExists: false });
+  assert.ok(v1.some((m) => m.includes('node:module')), `node:module 차단 누락: ${v1.join('; ')}`);
+  assert.ok(v1.some((m) => m.includes('createRequire')), `createRequire 차단 누락: ${v1.join('; ')}`);
+
+  // 2) node:https + 문자열 결합 실전 KIS 호스트 + globalThis['fetch'] 우회
+  const httpsAndConcatFetchProbe = `
+    import https from 'node:https';
+    const host = ['openapi', '${LIVE_HOST_BRAND}', 'com'].join('.') + ':' + '${LIVE_HOST_PORT}';
+    const fn = globalThis['fetch'];
+    export const call = () => [https, fn('https://' + host)];
+  `;
+  const v2 = checkQuantModuleSource(dummyQuantFile, httpsAndConcatFetchProbe, { checkResolvedFileExists: false });
+  assert.ok(v2.some((m) => m.includes('node:https')), `node:https 차단 누락: ${v2.join('; ')}`);
+  assert.ok(v2.some((m) => m.includes('globalThis') || m.includes('fetch')), `globalThis/fetch 차단 누락: ${v2.join('; ')}`);
+  assert.ok(v2.some((m) => m.includes(LIVE_HOST_BRAND)), `실전 호스트 결합 문자열 탐지 누락: ${v2.join('; ')}`);
+
+  // 3) shared/quant-x/ 동일 접두사 경로 우회 차단(path.resolve + path.relative 검증)
+  const prefixBypassProbe = `
+    import { evil } from '../quant-x/evil.ts';
+    export const x = evil;
+  `;
+  const v3 = checkQuantModuleSource(dummyQuantFile, prefixBypassProbe, { checkResolvedFileExists: false });
+  assert.ok(v3.some((m) => m.includes('외부 경로')), `shared/quant-x 접두사 우회 차단 누락: ${v3.join('; ')}`);
+  assert.equal(isPathInsideDir(resolve(REPO_ROOT, 'shared', 'quant-x', 'evil.ts'), QUANT_DIR), false);
+  assert.equal(isPathInsideDir(resolve(QUANT_DIR, 'types.ts'), QUANT_DIR), true);
+
+  // 4) 비리터럴 동적 import(expr) + import.meta.resolve + eval/Function/process/WebSocket/XMLHttpRequest
+  const dynamicAndMetaProbe = `
+    export async function attack(seg: string) {
+      const mod = await import('../../server/' + seg);
+      const resolved = import.meta.resolve('./types.ts');
+      const fn = new Function('return 1');
+      return [mod, resolved, fn, process.env, WebSocket, XMLHttpRequest, eval('1')];
+    }
+  `;
+  const v4 = checkQuantModuleSource(dummyQuantFile, dynamicAndMetaProbe, { checkResolvedFileExists: false });
+  assert.ok(v4.some((m) => m.includes('동적 import')), `비리터럴 동적 import 차단 누락: ${v4.join('; ')}`);
+  assert.ok(v4.some((m) => m.includes('import.meta.resolve')), `import.meta.resolve 차단 누락: ${v4.join('; ')}`);
+  assert.ok(v4.some((m) => m.includes('Function')), `Function 차단 누락: ${v4.join('; ')}`);
+  assert.ok(v4.some((m) => m.includes('process')), `process 차단 누락: ${v4.join('; ')}`);
+  assert.ok(v4.some((m) => m.includes('WebSocket')), `WebSocket 차단 누락: ${v4.join('; ')}`);
+  assert.ok(v4.some((m) => m.includes('XMLHttpRequest')), `XMLHttpRequest 차단 누락: ${v4.join('; ')}`);
+  assert.ok(v4.some((m) => m.includes('eval')), `eval 차단 누락: ${v4.join('; ')}`);
+
+  // 5) 중간 모듈(.mjs/.mts/.js/.cjs) 해석 실패 시 즉시 위반 반환
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-stock03-graph-neg-'));
+  try {
+    const entryFile = join(tmpDir, 'entry.ts');
+    writeFileSync(entryFile, "import { missing } from './nonexistent-helper.mjs';\nexport const v = missing;\n", 'utf8');
+    const graphViolations = checkTransitiveImportGraph([entryFile]);
+    assert.ok(
+      graphViolations.some((m) => m.includes('중간 모듈 해석 실패')),
+      `미해석 중간 모듈 실패 누락: ${graphViolations.join('; ')}`,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('Node 24 무 node_modules 격리 디렉터리에서 shared/quant/* 시뮬레이터·지표·DSR·가드레일 유도가 정상 실행된다', () => {
@@ -336,7 +688,22 @@ const verdict = evaluatePromotionGuard({
   tradingDays: universe.dates.length,
   trainDays: 200,
   holdoutDays: 60,
-  rawExecutionCheckPassed: true,
+  rawExecutionEvidence: {
+    samples: [
+      {
+        date: '20220104',
+        code: '900001',
+        side: 'sell',
+        isEtf: false,
+        rawPrice: 72_000,
+        adjustedPrice: 72_000,
+        adjustmentFactor: 1,
+        prevRawClose: 71_500,
+        qty: 10,
+        reportedSellTax: 1_440,
+      },
+    ],
+  },
   riskHalted: false,
   hardGatesPassed: evaluated.hardGatesPassed,
   dsrBudget: evaluated.metrics.dsrBudget,
@@ -360,6 +727,7 @@ console.log(JSON.stringify({
   trades: sim.trades.length,
   dsrFinite: Number.isFinite(dsr.dsr),
   metricKeys: Object.keys(evaluated.metricVector).sort(),
+  inductionStatus: induced.status,
   trialsConsumed: induced.trialsConsumed,
   unconstrainedWinner: induced.unconstrainedWinner,
   promotionEligible: verdict.eligible,
@@ -388,6 +756,7 @@ console.log(JSON.stringify({
       trades: number;
       dsrFinite: boolean;
       metricKeys: string[];
+      inductionStatus: string;
       trialsConsumed: number;
       promotionEligible: boolean;
       promotionReasons: string[];
@@ -408,6 +777,7 @@ console.log(JSON.stringify({
       'stressRobustQuality',
       'tailRiskQuality',
     ]);
+    assert.equal(parsed.inductionStatus, 'ok');
     assert.ok(parsed.trialsConsumed > 0);
     assert.equal(parsed.promotionEligible, false);
     assert.ok(parsed.promotionReasons.includes('SYNTHETIC_NOT_PROMOTABLE'));

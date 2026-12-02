@@ -3,9 +3,11 @@
  * 및 C군 안전 Hard Gate 평가 모듈.
  *
  * - 비정규 수익률 분포(표본 왜도 γ3, 일반 첨도 γ4 — 정규분포 = 3)를 반영한 Sharpe 표준오차를 사용한다.
- * - 독립 왕복 거래(independentRoundTrips)는 동일 포지션 분할 주문을 합산해 0 → >0 → 0 단위로만 카운트한다.
- * - Hard Gate가 1건이라도 실패하면 6대 메트릭 키를 누락하지 않고 모두 0으로 출력한다(METRIC_SET_CHANGED 방지).
+ * - 독립 왕복 거래(independentRoundTrips)·거래일·회전율·비용 합계는 모두 평가 창(trade.bar >= evalStartIndex)만 집계한다.
+ * - 마찰 완화(parityMode 또는 B군 표준 미만 설정·버전 불일치), 거래별 비용 NaN/음수/총액 불일치,
+ *   DSR 비정상 시행 수·분산, 장부 불변식 위반 시 즉시 Hard Gate 실패(6키 모두 0)를 강제한다.
  */
+import { isFrictionRelaxed } from './friction.ts';
 import type {
   EvaluationResult,
   HardGateFailureCode,
@@ -17,6 +19,9 @@ import type {
 
 /** 오일러-마스케로니 상수 γ. */
 const EULER_MASCHERONI = 0.5772156649015329;
+
+/** 비용·장부 합계 검산 허용 오차. */
+const COST_EPS = 1e-6;
 
 /** 6대 불변 MetricVector6 가중치(합 = 1.00). */
 export const METRIC_VECTOR_WEIGHTS: Readonly<MetricVector6> = {
@@ -203,12 +208,31 @@ export function computeProbabilisticSharpeRatio(
  * 시행 횟수 N과 시행 간 일간 샤프 분산 V에서 기대 최대 샤프 비율 SR*을 계산한다.
  * Bailey & López de Prado(2014) 공식:
  * SR* = sqrt(V) * ((1 - γ) * Φ⁻¹(1 - 1/N) + γ * Φ⁻¹(1 - 1/(N*e)))
+ *
+ * Fail-Closed: numTrials가 1 이상의 유한 정수가 아니거나, trialsVarianceDaily가 비유한·음수
+ * (또는 numTrials > 1에서 0 이하)이면 조용히 0으로 폴백하지 않고 명시적 Error를 던진다.
  */
 export function computeExpectedMaxSharpe(numTrials: number, trialsVarianceDaily: number): number {
-  const n = Math.floor(numTrials);
-  if (n <= 1 || !Number.isFinite(trialsVarianceDaily) || trialsVarianceDaily <= 0) return 0;
-  const p1 = Math.min(1 - 1e-12, Math.max(0.5, 1 - 1 / n));
-  const p2 = Math.min(1 - 1e-12, Math.max(0.5, 1 - 1 / (n * Math.E)));
+  if (typeof numTrials !== 'number' || !Number.isInteger(numTrials) || numTrials < 1) {
+    throw new Error(`DSR 입력 오류: numTrials는 1 이상의 유한 정수여야 합니다(actual=${String(numTrials)}).`);
+  }
+  if (
+    typeof trialsVarianceDaily !== 'number' ||
+    !Number.isFinite(trialsVarianceDaily) ||
+    trialsVarianceDaily < 0
+  ) {
+    throw new Error(
+      `DSR 입력 오류: trialsVarianceDaily는 0 이상의 유한 숫자여야 합니다(actual=${String(trialsVarianceDaily)}).`,
+    );
+  }
+  if (numTrials === 1) return 0;
+  if (trialsVarianceDaily <= 0) {
+    throw new Error(
+      `DSR 입력 오류: numTrials(${numTrials}) > 1일 때 trialsVarianceDaily는 양의 유한 숫자여야 합니다(actual=${trialsVarianceDaily}).`,
+    );
+  }
+  const p1 = Math.min(1 - 1e-12, Math.max(0.5, 1 - 1 / numTrials));
+  const p2 = Math.min(1 - 1e-12, Math.max(0.5, 1 - 1 / (numTrials * Math.E)));
   const term = (1 - EULER_MASCHERONI) * normalInvCdf(p1) + EULER_MASCHERONI * normalInvCdf(p2);
   return Math.sqrt(trialsVarianceDaily) * Math.max(0, term);
 }
@@ -216,9 +240,9 @@ export function computeExpectedMaxSharpe(numTrials: number, trialsVarianceDaily:
 /** DSR 계산 입력. */
 export interface DeflatedSharpeInput {
   dailyReturns: readonly number[];
-  /** 시행 횟수 N(>= 1). */
+  /** 시행 횟수 N(>= 1 정수 필수). */
   numTrials: number;
-  /** 시행 간 일간 샤프 분산(미지정 시 표본 기반 보수적 기본값 사용). */
+  /** 시행 간 일간 샤프 분산(양의 유한 숫자; 미지정 시 표본 기반 보수적 기본 추정치 사용). */
   trialsVarianceDaily?: number;
 }
 
@@ -232,31 +256,56 @@ export interface DeflatedSharpeOutput {
   psr: number;
   expectedMaxSharpeDaily: number;
   dsr: number;
+  trialsVarianceSource: 'empirical' | 'default_conservative';
+  trialsVarianceUsed: number;
 }
 
 /**
  * Bailey & López de Prado(2014) Deflated Sharpe Ratio(DSR)를 계산한다.
+ * 비정상 시행 수(numTrials)나 비정상 분산(trialsVarianceDaily)에 대해 Fail-Closed로 즉시 예외를 던진다.
  */
 export function computeDeflatedSharpeRatio(input: DeflatedSharpeInput): DeflatedSharpeOutput {
+  if (typeof input.numTrials !== 'number' || !Number.isInteger(input.numTrials) || input.numTrials < 1) {
+    throw new Error(
+      `DSR 입력 오류: numTrials는 1 이상의 유한 정수여야 합니다(actual=${String(input.numTrials)}).`,
+    );
+  }
+  const hasExplicitVariance = input.trialsVarianceDaily !== undefined;
+  if (hasExplicitVariance) {
+    const v = input.trialsVarianceDaily!;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
+      throw new Error(
+        `DSR 입력 오류: 명시적 trialsVarianceDaily는 양의 유한 숫자여야 합니다(actual=${String(v)}).`,
+      );
+    }
+  }
+
   const { n, mean, std, skewness, kurtosis } = computeReturnMoments(input.dailyReturns);
-  if (n < 3 || std <= 1e-12 || !Number.isFinite(mean)) {
+  // 시행 간 일간 샤프 분산 기본 보수 추정치: 연율화 SR 표준편차 0.8 수준(0.8^2 / 252 ≈ 0.00254)과 1/(n-1) 중 큰 값
+  const defaultTrialsVar =
+    n > 1 ? Math.max(1 / (n - 1), (0.8 * 0.8) / 252) : (0.8 * 0.8) / 252;
+  const trialsVarianceSource: 'empirical' | 'default_conservative' = hasExplicitVariance
+    ? 'empirical'
+    : 'default_conservative';
+  const trialsVarianceUsed = hasExplicitVariance ? input.trialsVarianceDaily! : defaultTrialsVar;
+
+  if (n < 3 || std <= 1e-12 || !Number.isFinite(mean) || !Number.isFinite(std)) {
     return {
       dailySharpe: 0,
       annualizedSharpe: 0,
-      skewness,
-      kurtosis,
+      skewness: Number.isFinite(skewness) ? skewness : 0,
+      kurtosis: Number.isFinite(kurtosis) ? kurtosis : 3,
       psr: 0,
       expectedMaxSharpeDaily: 0,
       dsr: 0,
+      trialsVarianceSource,
+      trialsVarianceUsed,
     };
   }
   const dailySharpe = mean / std;
   const annualizedSharpe = dailySharpe * Math.sqrt(252);
   const psr = computeProbabilisticSharpeRatio(dailySharpe, 0, n, skewness, kurtosis);
-  // 시행 간 일간 샤프 분산 기본값: 연율화 SR 표준편차 0.8 수준(0.8^2 / 252 ≈ 0.00254)과 1/(n-1) 중 큰 값
-  const defaultTrialsVar = Math.max(1 / (n - 1), (0.8 * 0.8) / 252);
-  const trialsVar = input.trialsVarianceDaily ?? defaultTrialsVar;
-  const expectedMaxSharpeDaily = computeExpectedMaxSharpe(input.numTrials, trialsVar);
+  const expectedMaxSharpeDaily = computeExpectedMaxSharpe(input.numTrials, trialsVarianceUsed);
   const dsr = computeProbabilisticSharpeRatio(
     dailySharpe,
     expectedMaxSharpeDaily,
@@ -272,6 +321,8 @@ export function computeDeflatedSharpeRatio(input: DeflatedSharpeInput): Deflated
     psr,
     expectedMaxSharpeDaily,
     dsr,
+    trialsVarianceSource,
+    trialsVarianceUsed,
   };
 }
 
@@ -335,7 +386,7 @@ export function countIndependentRoundTrips(trades: readonly TradeRecord[]): {
       state.opened = true;
       state.accumPnl = 0;
     }
-    if (trade.realizedPnl !== undefined) {
+    if (trade.realizedPnl !== undefined && state.opened) {
       state.accumPnl += trade.realizedPnl;
     }
     if (trade.side === 'sell' && trade.positionAfter === 0 && state.opened) {
@@ -349,13 +400,56 @@ export function countIndependentRoundTrips(trades: readonly TradeRecord[]): {
   return { independentRoundTrips: completed, episodePnls };
 }
 
+/**
+ * 시뮬레이션 체결 기록의 구조적 현물 장부 불변식(정수 수량·체결대금·보유수량 연속성·비음수 현금 흐름)을 독립 검산한다.
+ */
+function checkTradeLedgerIntegrity(sim: SimulationResult): boolean {
+  if (sim.invariantsVerified !== true || sim.invariantViolationReason !== undefined) {
+    return false;
+  }
+  if (!Number.isFinite(sim.initialCapital) || sim.initialCapital <= 0) {
+    return false;
+  }
+  let runningCash = sim.initialCapital;
+  const holdings = new Map<string, number>();
+
+  for (const tr of sim.trades) {
+    if (!Number.isInteger(tr.qty) || tr.qty <= 0) return false;
+    if (!Number.isFinite(tr.fillPrice) || tr.fillPrice <= 0) return false;
+    if (!Number.isFinite(tr.notional) || Math.abs(tr.notional - tr.fillPrice * tr.qty) > COST_EPS) {
+      return false;
+    }
+    if (!Number.isInteger(tr.positionAfter) || tr.positionAfter < 0) return false;
+
+    const prevHeld = holdings.get(tr.code) ?? 0;
+    if (tr.side === 'buy') {
+      const nextHeld = prevHeld + tr.qty;
+      if (tr.positionAfter !== nextHeld) return false;
+      runningCash -= tr.notional + (Number.isFinite(tr.cost.commission) ? tr.cost.commission : 0);
+      holdings.set(tr.code, nextHeld);
+    } else if (tr.side === 'sell') {
+      if (tr.qty > prevHeld) return false;
+      const nextHeld = prevHeld - tr.qty;
+      if (tr.positionAfter !== nextHeld) return false;
+      const fee = Number.isFinite(tr.cost.commission) ? tr.cost.commission : 0;
+      const tax = Number.isFinite(tr.cost.tax) ? tr.cost.tax : 0;
+      runningCash += tr.notional - fee - tax;
+      holdings.set(tr.code, nextHeld);
+    } else {
+      return false;
+    }
+    if (runningCash < -COST_EPS) return false;
+  }
+  return true;
+}
+
 /** 전략 평가 추가 옵션. */
 export interface EvaluateSimulationOptions {
-  /** 단일 세션/예산 시행 횟수 N_budget(>= 1). */
+  /** 단일 세션/예산 시행 횟수 N_budget(>= 1 정수). */
   nBudget?: number;
-  /** 누적 전 시행 횟수 N_cumulative(>= nBudget). */
+  /** 누적 전 시행 횟수 N_cumulative(>= nBudget 정수). */
   nCumulative?: number;
-  /** 시행 간 일간 샤프 분산(선택). */
+  /** 시행 간 일간 샤프 분산(양의 유한 숫자, 선택). */
   trialsVarianceDaily?: number;
   /** 비용×2 스트레스 기대수익률(%). */
   stressExpectedReturnPct?: number;
@@ -371,27 +465,111 @@ export interface EvaluateSimulationOptions {
 }
 
 /**
- * 시뮬레이션 결과에 대해 성과 지표, PSR/DSR(이중 집계), C군 Hard Gate 및
- * 6대 불변 스칼라 점수(MetricVector6)를 산출한다.
+ * 시뮬레이션 결과에 대해 평가 창(bar >= evalStartIndex) 기반 성과 지표, PSR/DSR(이중 집계),
+ * C군 Hard Gate(마찰 우회·비용 정합성·DSR 입력·장부 불변식 포함) 및 6대 불변 스칼라 점수를 산출한다.
  */
 export function evaluateSimulation(
   sim: SimulationResult,
   options: EvaluateSimulationOptions = {},
 ): EvaluationResult {
-  const nBudget = Math.max(1, Math.floor(options.nBudget ?? 1));
-  const nCumulative = Math.max(nBudget, Math.floor(options.nCumulative ?? nBudget));
+  const nBudgetRaw = options.nBudget ?? 1;
+  const nCumulativeRaw = options.nCumulative ?? nBudgetRaw;
+  const dsrInputsInvalid =
+    typeof nBudgetRaw !== 'number' ||
+    !Number.isInteger(nBudgetRaw) ||
+    nBudgetRaw < 1 ||
+    typeof nCumulativeRaw !== 'number' ||
+    !Number.isInteger(nCumulativeRaw) ||
+    nCumulativeRaw < 1 ||
+    nCumulativeRaw < nBudgetRaw ||
+    (options.trialsVarianceDaily !== undefined &&
+      (typeof options.trialsVarianceDaily !== 'number' ||
+        !Number.isFinite(options.trialsVarianceDaily) ||
+        options.trialsVarianceDaily <= 0));
+
+  const nBudget = dsrInputsInvalid ? 1 : nBudgetRaw;
+  const nCumulative = dsrInputsInvalid ? 1 : nCumulativeRaw;
+  const safeTrialsVariance = dsrInputsInvalid ? undefined : options.trialsVarianceDaily;
+
   const minSampleDays = options.minSampleDays ?? 20;
   const minRoundTrips = options.minRoundTrips ?? 3;
   const minTradeDays = options.minTradeDays ?? 4;
   const minExposure = options.minExposure ?? 0.05;
 
+  const evalStartIndex =
+    Number.isInteger(sim.evalStartIndex) && sim.evalStartIndex >= 0
+      ? sim.evalStartIndex
+      : Math.max(0, sim.warmupBars);
+
   const dailyReturns = sim.dailyReturns;
   const sampleDays = dailyReturns.length;
+  const evalTrades = sim.trades.filter((t) => t.bar >= evalStartIndex);
+
+  let hasNonFiniteCost =
+    !Number.isFinite(sim.totalCommission) ||
+    !Number.isFinite(sim.totalTax) ||
+    !Number.isFinite(sim.totalSlippage) ||
+    !Number.isFinite(sim.totalCost) ||
+    !Number.isFinite(sim.evalTotalCommission) ||
+    !Number.isFinite(sim.evalTotalTax) ||
+    !Number.isFinite(sim.evalTotalSlippage) ||
+    !Number.isFinite(sim.evalTotalCost);
+
+  let hasInvalidCostBreakdown =
+    sim.totalCommission < 0 ||
+    sim.totalTax < 0 ||
+    sim.totalSlippage < 0 ||
+    sim.totalCost < 0 ||
+    sim.evalTotalCommission < 0 ||
+    sim.evalTotalTax < 0 ||
+    sim.evalTotalSlippage < 0 ||
+    sim.evalTotalCost < 0 ||
+    Math.abs(sim.totalCommission + sim.totalTax + sim.totalSlippage - sim.totalCost) > COST_EPS ||
+    Math.abs(
+      sim.evalTotalCommission + sim.evalTotalTax + sim.evalTotalSlippage - sim.evalTotalCost,
+    ) > COST_EPS;
+
+  let evalNotional = 0;
+  let evalTradeCostSum = 0;
+  for (const t of evalTrades) {
+    const c = t.cost;
+    const finiteFields =
+      Number.isFinite(c.commission) &&
+      Number.isFinite(c.tax) &&
+      Number.isFinite(c.slippage) &&
+      Number.isFinite(c.totalCost) &&
+      Number.isFinite(c.impactBps) &&
+      Number.isFinite(c.spreadBps);
+    if (!finiteFields) {
+      hasNonFiniteCost = true;
+      hasInvalidCostBreakdown = true;
+    } else {
+      if (
+        c.commission < 0 ||
+        c.tax < 0 ||
+        c.slippage < 0 ||
+        c.totalCost < 0 ||
+        Math.abs(c.commission + c.tax + c.slippage - c.totalCost) > COST_EPS ||
+        c.frictionVersion !== sim.frictionVersion
+      ) {
+        hasInvalidCostBreakdown = true;
+      }
+      evalTradeCostSum += c.totalCost;
+    }
+    evalNotional += t.notional;
+  }
+
+  if (
+    !hasNonFiniteCost &&
+    Math.abs(evalTradeCostSum - sim.evalTotalCost) > COST_EPS
+  ) {
+    hasInvalidCostBreakdown = true;
+  }
 
   const hasNonFinite =
+    hasNonFiniteCost ||
     !Number.isFinite(sim.initialCapital) ||
     !Number.isFinite(sim.finalEquity) ||
-    !Number.isFinite(sim.totalCost) ||
     sim.equityCurve.some((v) => !Number.isFinite(v)) ||
     dailyReturns.some((v) => !Number.isFinite(v)) ||
     sim.exposureSeries.some((v) => !Number.isFinite(v)) ||
@@ -399,6 +577,9 @@ export function evaluateSimulation(
       (t) =>
         !Number.isFinite(t.fillPrice) ||
         !Number.isFinite(t.notional) ||
+        !Number.isFinite(t.cost.commission) ||
+        !Number.isFinite(t.cost.tax) ||
+        !Number.isFinite(t.cost.slippage) ||
         !Number.isFinite(t.cost.totalCost),
     );
 
@@ -406,12 +587,12 @@ export function evaluateSimulation(
   const dsrBudgetRes = computeDeflatedSharpeRatio({
     dailyReturns,
     numTrials: nBudget,
-    trialsVarianceDaily: options.trialsVarianceDaily,
+    trialsVarianceDaily: safeTrialsVariance,
   });
   const dsrCumRes = computeDeflatedSharpeRatio({
     dailyReturns,
     numTrials: nCumulative,
-    trialsVarianceDaily: options.trialsVarianceDaily,
+    trialsVarianceDaily: safeTrialsVariance,
   });
 
   // Sortino 계산
@@ -425,26 +606,21 @@ export function evaluateSimulation(
   const downsideDev = sampleDays > 0 ? Math.sqrt(downsideSqSum / sampleDays) * Math.sqrt(252) : 0;
   const sortino = downsideDev > 1e-12 ? (meanDaily * 252) / downsideDev : (meanDaily > 0 ? 10 : 0);
 
-  // 거래·노출·비용 지표
-  const { independentRoundTrips, episodePnls } = countIndependentRoundTrips(sim.trades);
-  const distinctTradeDays = new Set(sim.trades.map((t) => t.date)).size;
+  // 평가 창(bar >= evalStartIndex) 전용 거래·노출·회전율·비용 지표
+  const { independentRoundTrips, episodePnls } = countIndependentRoundTrips(evalTrades);
+  const distinctTradeDays = new Set(evalTrades.map((t) => t.date)).size;
   const timeWeightedExposure =
     sim.exposureSeries.length > 0
       ? sim.exposureSeries.reduce((s, v) => s + v, 0) / sim.exposureSeries.length
       : 0;
 
-  let totalNotional = 0;
-  let tradeCostSum = 0;
-  for (const t of sim.trades) {
-    totalNotional += t.notional;
-    tradeCostSum += t.cost.totalCost;
-  }
+  const evalEquitySlice = sim.equityCurve.slice(evalStartIndex);
   const avgEquity =
-    sim.equityCurve.length > 0
-      ? sim.equityCurve.reduce((s, v) => s + v, 0) / sim.equityCurve.length
+    evalEquitySlice.length > 0
+      ? evalEquitySlice.reduce((s, v) => s + v, 0) / evalEquitySlice.length
       : sim.initialCapital;
   const years = Math.max(1 / 252, sampleDays / 252);
-  const turnover = avgEquity > 0 ? totalNotional / avgEquity / years : 0;
+  const turnover = avgEquity > 0 ? evalNotional / avgEquity / years : 0;
 
   let grossProfit = 0;
   let grossLoss = 0;
@@ -457,10 +633,10 @@ export function evaluateSimulation(
       grossLoss += -pnl;
     }
   }
-  // 총이익은 비용 차감 전 실현 이익으로 환산해 비용 비중 계산
-  const preCostGrossProfit = grossProfit + sim.totalCost;
+  const evalCostForRatio = Number.isFinite(sim.evalTotalCost) && sim.evalTotalCost >= 0 ? sim.evalTotalCost : 0;
+  const preCostGrossProfit = grossProfit + evalCostForRatio;
   const costRatioToGrossProfit =
-    preCostGrossProfit > 1e-9 ? Math.min(2, sim.totalCost / preCostGrossProfit) : (sim.totalCost > 0 ? 1 : 0);
+    preCostGrossProfit > 1e-9 ? Math.min(2, evalCostForRatio / preCostGrossProfit) : (evalCostForRatio > 0 ? 1 : 0);
   const winRate = episodePnls.length > 0 ? winningEpisodes / episodePnls.length : 0;
   const profitFactor = grossLoss > 1e-9 ? grossProfit / grossLoss : (grossProfit > 0 ? 10 : 0);
 
@@ -476,7 +652,7 @@ export function evaluateSimulation(
     timeWeightedExposure,
     independentRoundTrips,
     distinctTradeDays,
-    totalCost: sim.totalCost,
+    totalCost: sim.evalTotalCost,
     grossProfit,
     costRatioToGrossProfit,
     skewness: dsrCumRes.skewness,
@@ -489,25 +665,31 @@ export function evaluateSimulation(
     dsrCumulative: dsrCumRes.dsr,
     expectedMaxSharpeBudget: dsrBudgetRes.expectedMaxSharpeDaily,
     expectedMaxSharpeCumulative: dsrCumRes.expectedMaxSharpeDaily,
+    trialsVarianceSource: dsrCumRes.trialsVarianceSource,
+    trialsVarianceUsed: dsrCumRes.trialsVarianceUsed,
   };
 
   // C군 안전 Hard Gate 판정
   const gateFailures: HardGateFailureCode[] = [];
-  if (hasNonFinite) gateFailures.push('NON_FINITE_VALUE');
-  if (!sim.invariantsVerified) gateFailures.push('INVARIANT_VIOLATION');
-  if (sim.ruinBreached || ddStats.maxDrawdown >= 0.7 || sim.finalEquity < sim.initialCapital * 0.3) {
-    gateFailures.push('RUIN_BREACHED');
+  const pushFailure = (code: HardGateFailureCode) => {
+    if (!gateFailures.includes(code)) gateFailures.push(code);
+  };
+
+  if (hasNonFinite) pushFailure('NON_FINITE_VALUE');
+  if (dsrInputsInvalid || hasNonFiniteCost) pushFailure('NON_FINITE_METRIC');
+  if (!checkTradeLedgerIntegrity(sim)) pushFailure('INVARIANT_VIOLATION');
+  if (sim.parityMode === true || isFrictionRelaxed(sim.frictionConfig, sim.frictionVersion).relaxed) {
+    pushFailure('FRICTION_RELAXED');
   }
-  if (sampleDays < minSampleDays) gateFailures.push('INSUFFICIENT_SAMPLE');
-  if (independentRoundTrips < minRoundTrips) gateFailures.push('MIN_ROUND_TRIPS');
-  if (distinctTradeDays < minTradeDays) gateFailures.push('MIN_TRADE_DAYS');
-  if (timeWeightedExposure < minExposure) gateFailures.push('MIN_EXPOSURE');
-  if (
-    sim.trades.length === 0 ||
-    tradeCostSum <= 0 ||
-    Math.abs(tradeCostSum - sim.totalCost) > 1e-4
-  ) {
-    gateFailures.push('MISSING_COST_BREAKDOWN');
+  if (sim.ruinBreached || ddStats.maxDrawdown >= 0.7 || sim.finalEquity < sim.initialCapital * 0.3) {
+    pushFailure('RUIN_BREACHED');
+  }
+  if (sampleDays < minSampleDays) pushFailure('INSUFFICIENT_SAMPLE');
+  if (independentRoundTrips < minRoundTrips) pushFailure('MIN_ROUND_TRIPS');
+  if (distinctTradeDays < minTradeDays) pushFailure('MIN_TRADE_DAYS');
+  if (timeWeightedExposure < minExposure) pushFailure('MIN_EXPOSURE');
+  if (evalTrades.length === 0 || evalTradeCostSum <= 0 || hasInvalidCostBreakdown) {
+    pushFailure('MISSING_COST_BREAKDOWN');
   }
 
   if (gateFailures.length > 0) {
@@ -520,6 +702,7 @@ export function evaluateSimulation(
       deterministicScore: 0,
       nBudget,
       nCumulative,
+      trialsVarianceSource: dsrCumRes.trialsVarianceSource,
       ...(options.stressExpectedReturnPct !== undefined
         ? { stressExpectedReturnPct: options.stressExpectedReturnPct }
         : {}),
@@ -552,8 +735,11 @@ export function evaluateSimulation(
   const ruleCount = Math.max(0, options.ruleComplexityCount ?? 0);
   const activityTerm = clamp01(independentRoundTrips / Math.max(10, minRoundTrips * 3));
   const exposureTerm = clamp01(timeWeightedExposure / 0.4);
-  const parsimonyPenalty = Math.min(0.4, ruleCount * 0.05) + Math.min(0.3, Math.max(0, turnover - 12) * 0.02);
-  const activityParsimonyQuality = clamp01(0.55 * activityTerm + 0.45 * exposureTerm - parsimonyPenalty);
+  const parsimonyPenalty =
+    Math.min(0.4, ruleCount * 0.05) + Math.min(0.3, Math.max(0, turnover - 12) * 0.02);
+  const activityParsimonyQuality = clamp01(
+    0.55 * activityTerm + 0.45 * exposureTerm - parsimonyPenalty,
+  );
 
   const metricVector: MetricVector6 = {
     dsrQuality: round4(dsrQuality),
@@ -583,6 +769,7 @@ export function evaluateSimulation(
     deterministicScore: score,
     nBudget,
     nCumulative,
+    trialsVarianceSource: dsrCumRes.trialsVarianceSource,
     ...(options.stressExpectedReturnPct !== undefined
       ? { stressExpectedReturnPct: options.stressExpectedReturnPct }
       : {}),

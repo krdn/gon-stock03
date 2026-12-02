@@ -3,13 +3,22 @@
  * 연구·시뮬레이션의 기본 경로에서는 본 시장 물리를 우회하거나 임의로 완화할 수 없다.
  */
 import { createHash } from 'node:crypto';
-import type { CostBreakdown, FrictionConfig, OrderSide } from './types.ts';
+import type {
+  CostBreakdown,
+  FrictionConfig,
+  OrderSide,
+  RawExecutionEvidence,
+  RawExecutionVerificationResult,
+} from './types.ts';
 
 /** 기본 매매 수수료율(1.5 bps, shared/contracts.ts DEMO_FEE_BPS와 동일). */
 export const DEFAULT_COMMISSION_BPS = 1.5;
 
 /** 2026년 기준 국내주식 매도 증권거래세율(0.20%, ETF 면제, 원 미만 절사). */
 export const KR_STOCK_SELL_TAX_RATE = 0.002;
+
+/** B군 시장 물리 기본 ADV20 최대 참여율 상한(20%). */
+export const DEFAULT_MAX_ADV_PARTICIPATION = 0.2;
 
 /** B군 시장 물리 기본 버전 식별자. */
 export const BASE_FRICTION_VERSION = 'krx-b-physics-v1';
@@ -26,6 +35,7 @@ export const DEFAULT_FRICTION_CONFIG: Readonly<FrictionConfig> = {
   applySellTax: true,
   applyPriceLimits: true,
   costMultiplier: 1,
+  maxAdvParticipation: DEFAULT_MAX_ADV_PARTICIPATION,
 };
 
 /**
@@ -43,6 +53,8 @@ export function resolveFrictionConfig(partial?: Partial<FrictionConfig>): Fricti
     applySellTax: partial?.applySellTax ?? DEFAULT_FRICTION_CONFIG.applySellTax,
     applyPriceLimits: partial?.applyPriceLimits ?? DEFAULT_FRICTION_CONFIG.applyPriceLimits,
     costMultiplier: partial?.costMultiplier ?? DEFAULT_FRICTION_CONFIG.costMultiplier,
+    maxAdvParticipation:
+      partial?.maxAdvParticipation ?? DEFAULT_FRICTION_CONFIG.maxAdvParticipation,
   };
 }
 
@@ -62,9 +74,63 @@ export function computeFrictionVersion(config: FrictionConfig): string {
     applySellTax: config.applySellTax,
     applyPriceLimits: config.applyPriceLimits,
     costMultiplier: config.costMultiplier,
+    maxAdvParticipation: config.maxAdvParticipation,
   });
   const digest = createHash('sha256').update(payload).digest('hex').slice(0, 12);
   return `${BASE_FRICTION_VERSION}:${digest}`;
+}
+
+/**
+ * 시뮬레이션에 적용된 마찰 설정이 B군 표준(DEFAULT_FRICTION_CONFIG)보다 완화되었거나
+ * frictionVersion이 변조·불일치하는지 검사한다.
+ * costMultiplier >= 1이면서 모든 B군 마찰 계수가 표준 이상(보수적·스트레스 설정)이면 허용한다.
+ */
+export function isFrictionRelaxed(
+  config: FrictionConfig | undefined,
+  frictionVersion: string | undefined,
+): { relaxed: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  if (!config || typeof config !== 'object') {
+    return { relaxed: true, reasons: ['frictionConfig가 누락되었습니다.'] };
+  }
+  if (config.applySellTax !== true) reasons.push('applySellTax가 비활성화되었습니다.');
+  if (config.applyPriceLimits !== true) reasons.push('applyPriceLimits가 비활성화되었습니다.');
+  if (config.applyTickRounding !== true) reasons.push('applyTickRounding이 비활성화되었습니다.');
+  if (!Number.isFinite(config.costMultiplier) || config.costMultiplier < DEFAULT_FRICTION_CONFIG.costMultiplier) {
+    reasons.push(`costMultiplier(${String(config.costMultiplier)})가 B군 표준(1) 미만입니다.`);
+  }
+  if (!Number.isFinite(config.commissionBps) || config.commissionBps < DEFAULT_FRICTION_CONFIG.commissionBps) {
+    reasons.push(`commissionBps(${String(config.commissionBps)})가 B군 표준(${DEFAULT_FRICTION_CONFIG.commissionBps}) 미만입니다.`);
+  }
+  if (!Number.isFinite(config.halfSpreadBps) || config.halfSpreadBps < DEFAULT_FRICTION_CONFIG.halfSpreadBps) {
+    reasons.push(`halfSpreadBps(${String(config.halfSpreadBps)})가 B군 표준(${DEFAULT_FRICTION_CONFIG.halfSpreadBps}) 미만입니다.`);
+  }
+  if (!Number.isFinite(config.etfHalfSpreadBps) || config.etfHalfSpreadBps < DEFAULT_FRICTION_CONFIG.etfHalfSpreadBps) {
+    reasons.push(`etfHalfSpreadBps(${String(config.etfHalfSpreadBps)})가 B군 표준(${DEFAULT_FRICTION_CONFIG.etfHalfSpreadBps}) 미만입니다.`);
+  }
+  if (!Number.isFinite(config.impactCoeff) || config.impactCoeff < DEFAULT_FRICTION_CONFIG.impactCoeff) {
+    reasons.push(`impactCoeff(${String(config.impactCoeff)})가 B군 표준(${DEFAULT_FRICTION_CONFIG.impactCoeff}) 미만입니다.`);
+  }
+  if (!Number.isInteger(config.advLookback) || config.advLookback < 1) {
+    reasons.push(`advLookback(${String(config.advLookback)})가 유효하지 않습니다.`);
+  }
+  if (!Number.isInteger(config.volLookback) || config.volLookback < 2) {
+    reasons.push(`volLookback(${String(config.volLookback)})가 유효하지 않습니다.`);
+  }
+  if (
+    !Number.isFinite(config.maxAdvParticipation) ||
+    config.maxAdvParticipation <= 0 ||
+    config.maxAdvParticipation > DEFAULT_FRICTION_CONFIG.maxAdvParticipation
+  ) {
+    reasons.push(
+      `maxAdvParticipation(${String(config.maxAdvParticipation)})가 B군 상한(${DEFAULT_FRICTION_CONFIG.maxAdvParticipation})을 초과하거나 무효입니다.`,
+    );
+  }
+  const expectedVersion = computeFrictionVersion(config);
+  if (typeof frictionVersion !== 'string' || frictionVersion !== expectedVersion) {
+    reasons.push(`frictionVersion 불일치(expected=${expectedVersion}, actual=${String(frictionVersion)}).`);
+  }
+  return { relaxed: reasons.length > 0, reasons };
 }
 
 /**
@@ -143,6 +209,147 @@ export function isPriceLimitBlocked(
   const ret = openPrice / prevClose - 1;
   if (side === 'buy') return ret >= threshold;
   return ret <= -threshold;
+}
+
+/**
+ * 슬리피지 및 호가단위 반올림이 완료된 최종 체결가가 전일 종가 대비 ±30% KRX 가격제한폭 이내인지 검증한다.
+ */
+export function isWithinKrxPriceLimitBand(
+  prevClose: number,
+  fillPrice: number,
+  limitPct = 0.3,
+): boolean {
+  if (!Number.isFinite(prevClose) || prevClose <= 0 || !Number.isFinite(fillPrice) || fillPrice <= 0) {
+    return false;
+  }
+  const upper = prevClose * (1 + limitPct) + 1e-9;
+  const lower = prevClose * (1 - limitPct) - 1e-9;
+  return fillPrice <= upper && fillPrice >= lower;
+}
+
+/**
+ * 일평균 거래대금(ADV) 대비 B군 물리 최대 참여율(기본 20%)을 초과하지 않도록 주문 수량을 상한 절사한다.
+ */
+export function capQtyByAdvParticipation(
+  qty: number,
+  referencePrice: number,
+  advNotional: number,
+  maxAdvParticipation = DEFAULT_MAX_ADV_PARTICIPATION,
+): number {
+  const cleanQty = Math.max(0, Math.floor(qty));
+  if (cleanQty <= 0) return 0;
+  if (!Number.isFinite(referencePrice) || referencePrice <= 0) return 0;
+  if (!Number.isFinite(maxAdvParticipation) || maxAdvParticipation <= 0) return 0;
+  if (!Number.isFinite(advNotional)) return 0;
+  if (advNotional <= 0) return 0;
+  const maxNotional = advNotional * maxAdvParticipation;
+  const maxUnits = Math.floor((maxNotional + 1e-9) / referencePrice);
+  return Math.min(cleanQty, Math.max(0, maxUnits));
+}
+
+/**
+ * PromotionGuard용 구조화된 실행일 원가격/조정계수 및 KRX 시장 물리(호가단위·±30% 가격제한·매도세) 대조 검증기.
+ * 표본 수 >= 1, 원가격/조정계수 유한 양수, 조정계수 정합성, KRX 호가·가격제한·세금 함수 연동을 전부 통과해야 한다.
+ */
+export function verifyRawExecutionEvidence(
+  evidence: RawExecutionEvidence | undefined | null,
+): RawExecutionVerificationResult {
+  const failures: string[] = [];
+  if (!evidence || typeof evidence !== 'object' || !Array.isArray(evidence.samples) || evidence.samples.length === 0) {
+    return {
+      passed: false,
+      checkedSamples: 0,
+      tickAlignedCount: 0,
+      priceLimitValidCount: 0,
+      sellTaxValidCount: 0,
+      failures: ['실행일 원주가 검증 표본(samples)이 1건 이상 필요합니다.'],
+    };
+  }
+
+  let tickAlignedCount = 0;
+  let priceLimitValidCount = 0;
+  let sellTaxValidCount = 0;
+
+  for (let i = 0; i < evidence.samples.length; i++) {
+    const s = evidence.samples[i];
+    const prefix = `samples[${i}]`;
+    if (!s || typeof s !== 'object') {
+      failures.push(`${prefix}: 유효한 표본 객체가 아닙니다.`);
+      continue;
+    }
+    if (typeof s.date !== 'string' || s.date.length === 0 || typeof s.code !== 'string' || s.code.length === 0) {
+      failures.push(`${prefix}: date/code 문자열이 비어 있습니다.`);
+      continue;
+    }
+    if (s.side !== 'buy' && s.side !== 'sell') {
+      failures.push(`${prefix}: side는 'buy' 또는 'sell'이어야 합니다.`);
+      continue;
+    }
+    if (typeof s.isEtf !== 'boolean') {
+      failures.push(`${prefix}: isEtf boolean 값이 필요합니다.`);
+      continue;
+    }
+    if (
+      !Number.isFinite(s.rawPrice) ||
+      s.rawPrice <= 0 ||
+      !Number.isFinite(s.adjustedPrice) ||
+      s.adjustedPrice <= 0 ||
+      !Number.isFinite(s.adjustmentFactor) ||
+      s.adjustmentFactor <= 0 ||
+      !Number.isFinite(s.prevRawClose) ||
+      s.prevRawClose <= 0 ||
+      !Number.isInteger(s.qty) ||
+      s.qty < 1 ||
+      !Number.isFinite(s.reportedSellTax) ||
+      s.reportedSellTax < 0
+    ) {
+      failures.push(`${prefix}: 원가격·수정주가·조정계수·전일종가·수량·세금 값이 유한 양수/정수 조건을 위반했습니다.`);
+      continue;
+    }
+
+    // 수정주가 = 원주가 × 조정계수 정합성(허용 상대오차 0.1%)
+    const expectedAdj = s.rawPrice * s.adjustmentFactor;
+    const relErr = Math.abs(expectedAdj - s.adjustedPrice) / Math.max(1, s.adjustedPrice);
+    if (relErr > 1e-3) {
+      failures.push(
+        `${prefix}: 조정계수 불일치(rawPrice*factor=${expectedAdj.toFixed(4)}, adjustedPrice=${s.adjustedPrice}).`,
+      );
+    }
+
+    // KRX 호가단위 정합성 검증
+    const alignedTick = roundToKrxTick(s.rawPrice, s.isEtf, 'nearest');
+    if (Math.abs(s.rawPrice - alignedTick) <= 1e-9) {
+      tickAlignedCount += 1;
+    } else {
+      failures.push(`${prefix}: 원가격(${s.rawPrice})이 KRX 호가단위(${krxTickSize(s.rawPrice, s.isEtf)}원)에 맞지 않습니다.`);
+    }
+
+    // KRX ±30% 가격제한폭 및 체결 가능 여부 검증
+    const inBand = isWithinKrxPriceLimitBand(s.prevRawClose, s.rawPrice);
+    const blocked = isPriceLimitBlocked(s.prevRawClose, s.rawPrice, s.side);
+    if (inBand && !blocked) {
+      priceLimitValidCount += 1;
+    } else {
+      failures.push(`${prefix}: 원가격(${s.rawPrice})이 전일종가(${s.prevRawClose}) 대비 ±30% 상하한가 제한을 위반했습니다.`);
+    }
+
+    // KRX 증권거래세 검증(주식 매도 0.20%, ETF·매수 0원)
+    const expectedTax = s.side === 'sell' ? calcSellTax(s.rawPrice * s.qty, s.isEtf) : 0;
+    if (s.reportedSellTax === expectedTax) {
+      sellTaxValidCount += 1;
+    } else {
+      failures.push(`${prefix}: 매도세 불일치(expected=${expectedTax}, reported=${s.reportedSellTax}).`);
+    }
+  }
+
+  return {
+    passed: evidence.samples.length >= 1 && failures.length === 0,
+    checkedSamples: evidence.samples.length,
+    tickAlignedCount,
+    priceLimitValidCount,
+    sellTaxValidCount,
+    failures,
+  };
 }
 
 /** 체결 단가·비용 계산 입력. */

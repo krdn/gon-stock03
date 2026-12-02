@@ -214,13 +214,16 @@ export function generateSyntheticBenchmarkUniverse(
     };
   });
 
-  const shaPayload = JSON.stringify({
-    seed: options.seed,
-    datasetKind: 'synthetic_regime_benchmark',
-    dates: [dates[0], dates[dates.length - 1], dates.length],
-    codes: assets.map((a) => ({ code: a.code, firstClose: a.bars[0].close, lastClose: a.bars[a.bars.length - 1].close })),
-  });
-  const datasetSha = createHash('sha256').update(shaPayload).digest('hex');
+  const shaHash = createHash('sha256');
+  shaHash.update(`seed:${options.seed}\nkind:synthetic_regime_benchmark\ndates:${dates.join(',')}\n`);
+  for (const asset of assets) {
+    shaHash.update(`asset:${asset.code}:${asset.isEtf ? 1 : 0}:${asset.bars.length}\n`);
+    for (const bar of asset.bars) {
+      shaHash.update(`${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume};`);
+    }
+    shaHash.update('\n');
+  }
+  const datasetSha = shaHash.digest('hex');
 
   return {
     datasetKind: 'synthetic_regime_benchmark',

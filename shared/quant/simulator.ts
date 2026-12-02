@@ -1,16 +1,23 @@
 /**
  * 현물 장부 물리 불변식 단언 시뮬레이터 모듈.
- * - 매 체결 및 종가 평가 시 현물 장부 불변식(음수 현금 금지, 보유 초과 매도 금지, 정수 수량, 자본 일치)을 런타임 단언한다.
- * - 기본 경로(parityMode: false)는 항상 B군 시장 물리(KRX 호가단위·매도세·수수료·스프레드+충격 슬리피지·±30% 상하한가)를 활성화한다.
- * - risk.unconstrained === true 시 A군 선택 리스크 규칙을 전부 우회하고, false 시 15종 가드레일 전수를 실행·기록한다.
+ * - 진입 시 게놈 유효성(validateStrategyGenome)과 유니버스 공통 날짜 격자 100% 정렬을 강제 검증한다.
+ * - 매 체결 및 종가 평가 시 비동어반복 현금 보존식·독립 원장(shadow ledger) 대조·자본 일치를 검산해
+ *   실제 invariantsVerified / invariantViolationReason으로 기록한다.
+ * - 기본 경로(parityMode: false)는 항상 B군 시장 물리(KRX 호가단위·매도세·수수료·스프레드+충격 슬리피지·
+ *   최종 체결가 ±30% 가격제한·ADV20 20% 참여율 상한)를 활성화한다.
+ * - risk.unconstrained === true 시 A군 선택 리스크 규칙을 전부 우회하고, false 시 15종 가드레일을
+ *   단일 및 포트폴리오 전략 모두에 실행·기록한다.
  */
 import {
   calcCommission,
+  capQtyByAdvParticipation,
   computeFillPriceAndCost,
   computeFrictionVersion,
   isPriceLimitBlocked,
+  isWithinKrxPriceLimitBand,
   resolveFrictionConfig,
 } from './friction.ts';
+import { validateStrategyGenome } from './genome.ts';
 import { rollingAdvSeries } from './indicators.ts';
 import {
   buildUniverseCaches,
@@ -19,6 +26,7 @@ import {
   evaluateSingleSignalAt,
   genomeWarmup,
   isPortfolioSignal,
+  validateUniverseDateAlignment,
   type AssetIndicatorCache,
 } from './signals.ts';
 import type {
@@ -37,72 +45,150 @@ import type {
 interface PositionBook {
   code: string;
   qty: number;
+  /** 수수료 제외 평균 매입 단가(손절 기준가 참조). */
   avgPrice: number;
+  /** 미상각 진입 수수료 잔액(원). */
+  unamortizedEntryFee: number;
+  /** 현재 포지션 에피소드 누적 투입 원가(매수 대금 + 진입 수수료). */
+  episodeTotalCostBasis: number;
+  /** 현재 포지션 에피소드 누적 실현 손익(진입/청산 수수료·매도세 전부 반영). */
+  episodeRealizedPnl: number;
   entryBar: number;
   trailStop?: number;
 }
 
 const INVARIANT_EPS = 1e-6;
 
-/**
- * 매 체결 및 일일 정산 후 현물 장부 물리 불변식을 런타임 단언한다.
- */
-function assertSpotLedgerInvariants(params: {
+/** 현물 장부 불변식 검산 입력. */
+export interface SpotLedgerInvariantCheckInput {
   cash: number;
+  shadowCash: number;
   prevCash?: number;
   side?: OrderSide;
   qty?: number;
   prevHoldingQty?: number;
   fillPrice?: number;
   notional?: number;
-  buyCommission?: number;
-  positions: ReadonlyMap<string, PositionBook>;
+  commission?: number;
+  tax?: number;
+  positions: ReadonlyMap<string, Pick<PositionBook, 'code' | 'qty' | 'avgPrice'>>;
+  shadowPositions: ReadonlyMap<string, number>;
   markPrices: ReadonlyMap<string, number>;
   equity: number;
-}): void {
+}
+
+/** 현물 장부 불변식 검산 결과. */
+export interface SpotLedgerInvariantCheckResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * 매 체결 및 일일 정산 후 비동어반복 현금 보존식, 독립 원장(shadow ledger) 수량/현금 일치,
+ * 및 자본 일치를 검산하여 결과를 반환한다.
+ */
+export function verifySpotLedgerInvariants(
+  params: SpotLedgerInvariantCheckInput,
+): SpotLedgerInvariantCheckResult {
   if (!Number.isFinite(params.cash) || params.cash < -1e-9) {
-    throw new Error(`현물 장부 불변식 위반: 가용 현금이 음수입니다(${params.cash}).`);
+    return { ok: false, reason: `현물 장부 불변식 위반: 가용 현금이 음수이거나 비유한입니다(${params.cash}).` };
   }
+  if (!Number.isFinite(params.shadowCash) || Math.abs(params.cash - params.shadowCash) > INVARIANT_EPS) {
+    return {
+      ok: false,
+      reason: `현물 장부 불변식 위반: 독립 현금 원장 불일치(cash=${params.cash}, shadowCash=${params.shadowCash}).`,
+    };
+  }
+
   if (params.side !== undefined) {
     if (params.qty === undefined || !Number.isInteger(params.qty) || params.qty <= 0) {
-      throw new Error(`현물 장부 불변식 위반: 체결 수량이 양의 정수가 아닙니다(${String(params.qty)}).`);
+      return { ok: false, reason: `현물 장부 불변식 위반: 체결 수량이 양의 정수가 아닙니다(${String(params.qty)}).` };
     }
     if (params.fillPrice === undefined || !Number.isFinite(params.fillPrice) || params.fillPrice <= 0) {
-      throw new Error(`현물 장부 불변식 위반: 체결 단가가 유한 양수가 아닙니다(${String(params.fillPrice)}).`);
+      return { ok: false, reason: `현물 장부 불변식 위반: 체결 단가가 유한 양수가 아닙니다(${String(params.fillPrice)}).` };
     }
+    const notional = params.notional ?? 0;
+    const expectedNotional = params.fillPrice * params.qty;
+    if (!Number.isFinite(notional) || Math.abs(notional - expectedNotional) > INVARIANT_EPS) {
+      return {
+        ok: false,
+        reason: `현물 장부 불변식 위반: 체결 대금 불일치(notional=${notional}, fillPrice*qty=${expectedNotional}).`,
+      };
+    }
+    const commission = params.commission ?? 0;
+    const tax = params.tax ?? 0;
+    const prevCash = params.prevCash ?? 0;
+    const actualCashDelta = params.cash - prevCash;
+
     if (params.side === 'buy') {
-      const prevCash = params.prevCash ?? 0;
-      const spent = (params.notional ?? 0) + (params.buyCommission ?? 0);
+      const spent = notional + commission;
       if (spent > prevCash + 1e-9) {
-        throw new Error(`현물 장부 불변식 위반: 매수 총액(${spent})이 직전 현금(${prevCash})을 초과했습니다.`);
+        return {
+          ok: false,
+          reason: `현물 장부 불변식 위반: 매수 총액(${spent})이 직전 현금(${prevCash})을 초과했습니다.`,
+        };
+      }
+      const expectedDelta = -(notional + commission);
+      if (Math.abs(actualCashDelta - expectedDelta) > INVARIANT_EPS) {
+        return {
+          ok: false,
+          reason: `현물 장부 불변식 위반: 매수 현금 보존식 불일치(delta=${actualCashDelta}, expected=${expectedDelta}).`,
+        };
       }
     } else {
       const prevHolding = params.prevHoldingQty ?? 0;
       if (params.qty > prevHolding) {
-        throw new Error(`현물 장부 불변식 위반: 매도 수량(${params.qty})이 보유 수량(${prevHolding})을 초과했습니다.`);
+        return {
+          ok: false,
+          reason: `현물 장부 불변식 위반: 매도 수량(${params.qty})이 보유 수량(${prevHolding})을 초과했습니다.`,
+        };
+      }
+      const expectedDelta = notional - commission - tax;
+      if (Math.abs(actualCashDelta - expectedDelta) > INVARIANT_EPS) {
+        return {
+          ok: false,
+          reason: `현물 장부 불변식 위반: 매도 현금 보존식 불일치(delta=${actualCashDelta}, expected=${expectedDelta}).`,
+        };
       }
     }
   }
 
   let marketValue = 0;
+  let shadowMarketValue = 0;
   for (const [code, pos] of params.positions) {
     if (!Number.isInteger(pos.qty) || pos.qty < 0) {
-      throw new Error(`현물 장부 불변식 위반: 보유 수량 손상(${code}=${pos.qty}).`);
+      return { ok: false, reason: `현물 장부 불변식 위반: 보유 수량 손상(${code}=${pos.qty}).` };
+    }
+    const shadowQty = params.shadowPositions.get(code) ?? 0;
+    if (pos.qty !== shadowQty) {
+      return {
+        ok: false,
+        reason: `현물 장부 불변식 위반: 독립 원장 보유 수량 불일치(${code}: book=${pos.qty}, shadow=${shadowQty}).`,
+      };
     }
     if (pos.qty === 0) continue;
     const mark = params.markPrices.get(code) ?? pos.avgPrice;
     if (!Number.isFinite(mark) || mark <= 0) {
-      throw new Error(`현물 장부 불변식 위반: 평가 가격 손상(${code}=${mark}).`);
+      return { ok: false, reason: `현물 장부 불변식 위반: 평가 가격 손상(${code}=${mark}).` };
     }
     marketValue += pos.qty * mark;
+    shadowMarketValue += shadowQty * mark;
   }
 
   const expectedEquity = params.cash + marketValue;
-  if (!Number.isFinite(params.equity) || Math.abs(params.equity - expectedEquity) > INVARIANT_EPS) {
-    throw new Error(
-      `현물 장부 불변식 위반: 평가 자본 불일치(actual=${params.equity}, expected=${expectedEquity}).`,
-    );
+  const shadowEquity = params.shadowCash + shadowMarketValue;
+  if (
+    !Number.isFinite(params.equity) ||
+    Math.abs(params.equity - expectedEquity) > INVARIANT_EPS ||
+    Math.abs(params.equity - shadowEquity) > INVARIANT_EPS
+  ) {
+    return {
+      ok: false,
+      reason: `현물 장부 불변식 위반: 평가 자본 불일치(actual=${params.equity}, expected=${expectedEquity}, shadow=${shadowEquity}).`,
+    };
   }
+
+  return { ok: true };
 }
 
 /**
@@ -118,8 +204,8 @@ function parityUnitsAt(budget: number, price: number, feeBps: number): number {
 }
 
 /**
- * B군 시장 물리(제곱근 충격 슬리피지 + KRX 호가 반올림 + 수수료) 하에서
- * 예산을 절대 초과하지 않는 최대 정수 매수 수량을 이진 탐색으로 구한다.
+ * B군 시장 물리(제곱근 충격 슬리피지 + KRX 호가 반올림 + 수수료 + ADV 참여율 상한) 하에서
+ * 예산과 ADV 참여율 상한을 절대 초과하지 않는 최대 정수 매수 수량을 이진 탐색으로 구한다.
  */
 function affordableUnitsBPhysics(params: {
   budget: number;
@@ -133,10 +219,20 @@ function affordableUnitsBPhysics(params: {
   if (!Number.isFinite(budget) || budget <= 0 || !Number.isFinite(referencePrice) || referencePrice <= 0) {
     return 0;
   }
-  const upper = Math.floor(budget / referencePrice);
+  let upper = Math.floor(budget / referencePrice);
   if (upper <= 0) return 0;
 
-  const totalOutlay = (qty: number): number => {
+  if (config.maxAdvParticipation > 0) {
+    upper = capQtyByAdvParticipation(upper, referencePrice, advNotional, config.maxAdvParticipation);
+    if (upper <= 0) return 0;
+  }
+
+  const maxAdvNotional =
+    config.maxAdvParticipation > 0 && Number.isFinite(advNotional) && advNotional > 0
+      ? advNotional * config.maxAdvParticipation
+      : Number.POSITIVE_INFINITY;
+
+  const isFeasible = (qty: number): boolean => {
     const res = computeFillPriceAndCost({
       side: 'buy',
       referencePrice,
@@ -146,23 +242,23 @@ function affordableUnitsBPhysics(params: {
       advNotional,
       config,
     });
-    return res.notional + res.cost.commission;
+    return res.notional + res.cost.commission <= budget && res.notional <= maxAdvNotional + 1e-6;
   };
 
-  if (totalOutlay(upper) <= budget) return upper;
+  if (isFeasible(upper)) return upper;
 
   let lo = 0;
   let hi = upper;
   while (lo < hi) {
     const mid = lo + Math.ceil((hi - lo) / 2);
-    if (totalOutlay(mid) <= budget) lo = mid;
+    if (isFeasible(mid)) lo = mid;
     else hi = mid - 1;
   }
   return lo;
 }
 
 /**
- * 과거 종료 거래 수익률만으로 Fractional Kelly 비율을 추정한다(미래참조 0).
+ * 과거 종료 에피소드 수익률만으로 Fractional Kelly 비율을 추정한다(미래참조 0).
  */
 function estimateFractionalKellyFraction(
   closedReturns: readonly number[],
@@ -210,10 +306,16 @@ export function simulateStrategy(
   genome: StrategyGenomeV1,
   options: SimulateOptions,
 ): SimulationResult {
+  const validation = validateStrategyGenome(genome);
+  if (!validation.ok) {
+    throw new Error(`유효하지 않은 전략 게놈입니다: ${validation.errors.join('; ')}`);
+  }
+
   const initialCapital = options.initialCapital;
   if (!Number.isFinite(initialCapital) || initialCapital <= 0) {
     throw new Error('초기 자본은 양의 유한 숫자여야 합니다.');
   }
+
   const parityMode = options.parityMode === true;
   const frictionConfig: FrictionConfig = parityMode
     ? resolveFrictionConfig({
@@ -225,6 +327,7 @@ export function simulateStrategy(
         applySellTax: false,
         applyPriceLimits: false,
         costMultiplier: 1,
+        maxAdvParticipation: 1,
       })
     : resolveFrictionConfig(options.friction);
 
@@ -232,6 +335,22 @@ export function simulateStrategy(
     ? `parity-flat-bps:${options.parityFeeBps ?? 0}:${options.paritySlippageBps ?? 0}`
     : computeFrictionVersion(frictionConfig);
 
+  const portfolioRule = isPortfolioSignal(genome.signal) ? genome.signal : null;
+  const effectiveSafeAsset: string | null = portfolioRule
+    ? (genome.universe.safeAsset !== undefined ? genome.universe.safeAsset : portfolioRule.safeAsset)
+    : (genome.universe.safeAsset ?? null);
+
+  const riskyCodes: string[] = portfolioRule
+    ? [...portfolioRule.assets]
+    : [...genome.universe.codes];
+
+  const targetCodes: string[] =
+    effectiveSafeAsset && !riskyCodes.includes(effectiveSafeAsset)
+      ? [...riskyCodes, effectiveSafeAsset]
+      : [...riskyCodes];
+
+  // 유니버스 공통 날짜 격자·전 종목 날짜 100% 정렬 검증 후 지표 캐시 생성
+  validateUniverseDateAlignment(universe, targetCodes);
   const caches = buildUniverseCaches(universe);
   const assetMetaMap = new Map(universe.assets.map((a) => [a.code, a]));
   const advCacheMap = new Map<string, Map<number, number[]>>();
@@ -251,15 +370,24 @@ export function simulateStrategy(
     return arr;
   };
 
-  const targetCodes = isPortfolioSignal(genome.signal)
-    ? (genome.signal.safeAsset ? [...genome.signal.assets, genome.signal.safeAsset] : [...genome.signal.assets])
-    : [...genome.universe.codes];
-
-  for (const code of targetCodes) {
-    if (!caches.has(code)) {
-      throw new Error(`유니버스에 필요한 종목(${code}) 시계열이 없습니다.`);
+  /**
+   * 인덱스 t 시점의 인과적 ADV(0..t 구간만 참조)를 반환한다.
+   * 초기 period 미만 봉에서도 실제 0..t 평균 거래대금을 산출해 ADV 참여율 상한을 일관 적용한다.
+   */
+  const getEffectiveAdvNotional = (code: string, period: number, t: number): number => {
+    if (t < 0) return 0;
+    const series = getAdvSeries(code, period);
+    const val = series[t];
+    if (Number.isFinite(val)) return val;
+    const bars = caches.get(code)?.bars;
+    if (!bars || bars.length === 0) return 0;
+    const end = Math.min(t, bars.length - 1);
+    let sum = 0;
+    for (let k = 0; k <= end; k++) {
+      sum += bars[k].close * bars[k].volume;
     }
-  }
+    return sum / (end + 1);
+  };
 
   const benchmarkCode = universe.benchmarkCode ?? targetCodes[0];
   const benchmarkCache = caches.get(benchmarkCode);
@@ -269,28 +397,56 @@ export function simulateStrategy(
     throw new Error(`판정과 다음 봉 체결에 최소 ${warmupBars + 1}봉이 필요합니다(현재 ${totalBars}봉).`);
   }
 
+  const execTiming =
+    parityMode && options.parityExecution !== undefined
+      ? (options.parityExecution === 'close' ? 'next_close' : 'next_open')
+      : genome.execution.timing;
+  const useCloseForExec = execTiming === 'next_close';
+
+  const getExecPrice = (code: string, barIdx: number): number =>
+    useCloseForExec ? caches.get(code)!.bars[barIdx].close : caches.get(code)!.bars[barIdx].open;
+
   const activeRules: readonly AdaptiveGuardrailRule[] = genome.risk.unconstrained
     ? []
     : genome.risk.rules;
 
   const positions = new Map<string, PositionBook>();
+  const shadowPositions = new Map<string, number>();
   for (const code of targetCodes) {
-    positions.set(code, { code, qty: 0, avgPrice: 0, entryBar: -1 });
+    positions.set(code, {
+      code,
+      qty: 0,
+      avgPrice: 0,
+      unamortizedEntryFee: 0,
+      episodeTotalCostBasis: 0,
+      episodeRealizedPnl: 0,
+      entryBar: -1,
+    });
+    shadowPositions.set(code, 0);
   }
 
   let cash = initialCapital;
+  let shadowCash = initialCapital;
   let peakEquity = initialCapital;
   let prevDayEquity = initialCapital;
   let totalCommission = 0;
   let totalTax = 0;
   let totalSlippage = 0;
+  let evalTotalCommission = 0;
+  let evalTotalTax = 0;
+  let evalTotalSlippage = 0;
   let blockedByPriceLimit = 0;
+  let cappedByAdvParticipation = 0;
   let ruinBreached = false;
+  let invariantsVerified = true;
+  let invariantViolationReason: string | undefined;
   let consecutiveLosses = 0;
   let cooldownUntilBar = -1;
 
   const closedTradeReturns: number[] = [];
+  const episodePnls: number[] = [];
   const equityCurve: number[] = [];
+  const evalDates: string[] = [];
   const dailyReturns: number[] = [];
   const exposureSeries: number[] = [];
   const trades: TradeRecord[] = [];
@@ -298,7 +454,19 @@ export function simulateStrategy(
 
   const evalStart = Math.max(warmupBars, options.evalStartIndex ?? warmupBars);
 
-  const computeCurrentEquity = (barIdx: number, useOpen = false): { equity: number; markPrices: Map<string, number> } => {
+  const recordInvariantCheck = (result: SpotLedgerInvariantCheckResult): void => {
+    if (!result.ok) {
+      invariantsVerified = false;
+      if (invariantViolationReason === undefined) {
+        invariantViolationReason = result.reason;
+      }
+    }
+  };
+
+  const computeCurrentEquity = (
+    barIdx: number,
+    useOpen = false,
+  ): { equity: number; markPrices: Map<string, number> } => {
     const markPrices = new Map<string, number>();
     let invested = 0;
     for (const code of targetCodes) {
@@ -321,13 +489,13 @@ export function simulateStrategy(
     markPrices: Map<string, number>;
   }): boolean => {
     const { barIdx, code, side, qty, referencePrice, reason, markPrices } = params;
-    if (qty <= 0) return false;
+    if (!Number.isInteger(qty) || qty <= 0) return false;
     const asset = assetMetaMap.get(code)!;
     const cache = caches.get(code)!;
     const pos = positions.get(code)!;
     const t = barIdx - 1;
 
-    // B군 ±30% 상하한가 체결 불가 판정
+    // 1) B군 사전 ±30% 상하한가 근접/도달 차단
     if (!parityMode && frictionConfig.applyPriceLimits && t >= 0) {
       const prevClose = cache.bars[t].close;
       if (isPriceLimitBlocked(prevClose, referencePrice, side)) {
@@ -338,6 +506,7 @@ export function simulateStrategy(
 
     const prevCash = cash;
     const prevHoldingQty = pos.qty;
+    let effectiveQty = qty;
 
     let fillPrice: number;
     let notional: number;
@@ -347,9 +516,9 @@ export function simulateStrategy(
       const slipBps = options.paritySlippageBps ?? 0;
       const feeBps = options.parityFeeBps ?? 0;
       fillPrice = referencePrice * (1 + (side === 'buy' ? 1 : -1) * (slipBps / 10_000));
-      notional = fillPrice * qty;
+      notional = fillPrice * effectiveQty;
       const commission = calcCommission(notional, feeBps);
-      const slippage = Math.abs(fillPrice - referencePrice) * qty;
+      const slippage = Math.abs(fillPrice - referencePrice) * effectiveQty;
       cost = {
         commission,
         tax: 0,
@@ -361,16 +530,63 @@ export function simulateStrategy(
       };
     } else {
       const dailyVol = t >= 0 ? cache.rollingVol(frictionConfig.volLookback, false)[t] : 0.02;
-      const advNotional = t >= 0 ? getAdvSeries(code, frictionConfig.advLookback)[t] : 0;
-      const filled = computeFillPriceAndCost({
+      const advNotional = getEffectiveAdvNotional(code, frictionConfig.advLookback, t);
+
+      // 2) B군 물리 ADV 참여율 상한 적용(기본 ADV20의 20% 초과 수량 상한 절사)
+      if (frictionConfig.maxAdvParticipation > 0) {
+        const cappedQty = capQtyByAdvParticipation(
+          effectiveQty,
+          referencePrice,
+          advNotional,
+          frictionConfig.maxAdvParticipation,
+        );
+        if (cappedQty < effectiveQty) {
+          cappedByAdvParticipation += 1;
+          effectiveQty = cappedQty;
+        }
+        if (effectiveQty <= 0) return false;
+      }
+
+      const maxAdvNotional =
+        frictionConfig.maxAdvParticipation > 0
+          ? advNotional * frictionConfig.maxAdvParticipation
+          : Number.POSITIVE_INFINITY;
+
+      let filled = computeFillPriceAndCost({
         side,
         referencePrice,
-        qty,
+        qty: effectiveQty,
         isEtf: asset.isEtf,
         dailyVol: Number.isFinite(dailyVol) ? dailyVol : 0.02,
-        advNotional: Number.isFinite(advNotional) ? advNotional : 0,
+        advNotional,
         config: frictionConfig,
       });
+
+      // 매수 슬리피지·호가 반올림 후 최종 체결대금이 ADV 참여율 상한을 미세 초과하면 수량 보정
+      while (effectiveQty > 0 && filled.notional > maxAdvNotional + 1e-6) {
+        effectiveQty -= 1;
+        cappedByAdvParticipation += 1;
+        if (effectiveQty <= 0) return false;
+        filled = computeFillPriceAndCost({
+          side,
+          referencePrice,
+          qty: effectiveQty,
+          isEtf: asset.isEtf,
+          dailyVol: Number.isFinite(dailyVol) ? dailyVol : 0.02,
+          advNotional,
+          config: frictionConfig,
+        });
+      }
+
+      // 3) 슬리피지 및 호가단위 반올림이 완료된 최종 체결가의 ±30% 가격제한폭 재검증
+      if (frictionConfig.applyPriceLimits && t >= 0) {
+        const prevClose = cache.bars[t].close;
+        if (!isWithinKrxPriceLimitBand(prevClose, filled.fillPrice)) {
+          blockedByPriceLimit += 1;
+          return false;
+        }
+      }
+
       fillPrice = filled.fillPrice;
       notional = filled.notional;
       cost = filled.cost;
@@ -380,34 +596,66 @@ export function simulateStrategy(
     if (side === 'buy') {
       const outlay = notional + cost.commission;
       if (outlay > cash + 1e-9) return false;
-      cash = Math.max(0, cash - outlay);
-      const nextQty = pos.qty + qty;
-      pos.avgPrice = pos.qty === 0 ? fillPrice : (pos.qty * pos.avgPrice + notional) / nextQty;
+      const nextCash = cash - outlay;
+      cash = nextCash < 0 && nextCash >= -1e-9 ? 0 : nextCash;
+      shadowCash -= outlay;
+      if (shadowCash < 0 && shadowCash >= -1e-9) shadowCash = 0;
+
+      const nextQty = pos.qty + effectiveQty;
       if (pos.qty === 0) {
+        pos.avgPrice = fillPrice;
+        pos.unamortizedEntryFee = cost.commission;
+        pos.episodeTotalCostBasis = notional + cost.commission;
+        pos.episodeRealizedPnl = 0;
         pos.entryBar = barIdx;
         pos.trailStop = undefined;
+      } else {
+        pos.avgPrice = (pos.qty * pos.avgPrice + notional) / nextQty;
+        pos.unamortizedEntryFee += cost.commission;
+        pos.episodeTotalCostBasis += notional + cost.commission;
       }
       pos.qty = nextQty;
+      shadowPositions.set(code, (shadowPositions.get(code) ?? 0) + effectiveQty);
     } else {
-      if (qty > pos.qty) return false;
+      if (effectiveQty > pos.qty) return false;
       const proceeds = notional - cost.commission - cost.tax;
-      if (cash + proceeds < 0) return false;
-      const tradeCostBasis = pos.avgPrice * qty;
+      if (cash + proceeds < -1e-9) return false;
+
+      // 진입 수수료를 청산 수량 비율로 안분하여 실현손익에 정확히 차감
+      const allocatedEntryFee =
+        effectiveQty === pos.qty
+          ? pos.unamortizedEntryFee
+          : pos.unamortizedEntryFee * (effectiveQty / pos.qty);
+      const tradeCostBasis = pos.avgPrice * effectiveQty + allocatedEntryFee;
       realizedPnl = proceeds - tradeCostBasis;
-      const tradeRet = tradeCostBasis > 0 ? realizedPnl / tradeCostBasis : 0;
+
       cash += proceeds;
-      pos.qty -= qty;
+      shadowCash += proceeds;
+      pos.unamortizedEntryFee = Math.max(0, pos.unamortizedEntryFee - allocatedEntryFee);
+      pos.episodeRealizedPnl += realizedPnl;
+      pos.qty -= effectiveQty;
+      shadowPositions.set(code, (shadowPositions.get(code) ?? 0) - effectiveQty);
+
       if (pos.qty === 0) {
+        const episodePnl = pos.episodeRealizedPnl;
+        const episodeRet =
+          pos.episodeTotalCostBasis > 0 ? episodePnl / pos.episodeTotalCostBasis : 0;
+        episodePnls.push(episodePnl);
+        closedTradeReturns.push(episodeRet);
+
         pos.avgPrice = 0;
+        pos.unamortizedEntryFee = 0;
+        pos.episodeTotalCostBasis = 0;
+        pos.episodeRealizedPnl = 0;
         pos.entryBar = -1;
         pos.trailStop = undefined;
-        closedTradeReturns.push(tradeRet);
-        if (realizedPnl < 0) {
+
+        // 포지션 에피소드 전체 누적 손익 기준으로 연패 카운트 갱신
+        if (episodePnl < 0) {
           consecutiveLosses += 1;
         } else {
           consecutiveLosses = 0;
         }
-        // loss_streak_cooldown 발동 확인
         for (const rule of getRulesByKind(activeRules, 'loss_streak_cooldown')) {
           const maxStreak = Number(rule.params.maxConsecutiveLosses ?? 3);
           const cdBars = Number(rule.params.cooldownBars ?? 5);
@@ -430,27 +678,37 @@ export function simulateStrategy(
     totalCommission += cost.commission;
     totalTax += cost.tax;
     totalSlippage += cost.slippage;
+    if (barIdx >= evalStart) {
+      evalTotalCommission += cost.commission;
+      evalTotalTax += cost.tax;
+      evalTotalSlippage += cost.slippage;
+    }
 
-    const postMarkEquity =
-      cash +
-      Array.from(positions.values()).reduce(
-        (s, p) => s + p.qty * (markPrices.get(p.code) ?? p.avgPrice),
-        0,
-      );
+    // 비동어반복 현금 보존식 + 독립 원장 + 평가 자본 검산
+    let postInvested = 0;
+    for (const p of positions.values()) {
+      if (p.qty > 0) postInvested += p.qty * (markPrices.get(p.code) ?? p.avgPrice);
+    }
+    const postMarkEquity = cash + postInvested;
 
-    assertSpotLedgerInvariants({
-      cash,
-      prevCash,
-      side,
-      qty,
-      prevHoldingQty,
-      fillPrice,
-      notional,
-      buyCommission: side === 'buy' ? cost.commission : 0,
-      positions,
-      markPrices,
-      equity: postMarkEquity,
-    });
+    recordInvariantCheck(
+      verifySpotLedgerInvariants({
+        cash,
+        shadowCash,
+        prevCash,
+        side,
+        qty: effectiveQty,
+        prevHoldingQty,
+        fillPrice,
+        notional,
+        commission: cost.commission,
+        tax: cost.tax,
+        positions,
+        shadowPositions,
+        markPrices,
+        equity: postMarkEquity,
+      }),
+    );
 
     trades.push({
       bar: barIdx,
@@ -458,7 +716,7 @@ export function simulateStrategy(
       signalDate: t >= 0 ? universe.dates[t] : universe.dates[barIdx],
       code,
       side,
-      qty,
+      qty: effectiveQty,
       referencePrice,
       fillPrice,
       notional,
@@ -471,22 +729,23 @@ export function simulateStrategy(
   };
 
   /**
-   * 5종 사이징과 A군 가드레일(drawdown_throttle, max_weight, vol_target, liquidity_cap)을 결합해
-   * 매수 수량을 산출한다.
+   * 5종 사이징과 A군 가드레일(max_weight, vol_target, liquidity_cap)을 결합해
+   * 단일 및 포트폴리오 전략 공용 목표 예산(원)을 산출한다.
    */
-  const computeBuyQty = (params: {
+  const computeSizedBudget = (params: {
     barIdx: number;
     code: string;
     targetWeight: number;
     referencePrice: number;
     equityNow: number;
     ddScale: number;
+    capToCash: boolean;
   }): number => {
-    const { barIdx, code, referencePrice, equityNow, ddScale } = params;
+    const { barIdx, code, referencePrice, equityNow, ddScale, capToCash } = params;
     const t = barIdx - 1;
-    const asset = assetMetaMap.get(code)!;
     const cache = caches.get(code)!;
     let weight = Math.min(1, Math.max(0, params.targetWeight));
+    if (weight <= 0) return 0;
 
     // A군 max_weight 가드레일
     for (const rule of getRulesByKind(activeRules, 'max_weight')) {
@@ -534,12 +793,16 @@ export function simulateStrategy(
     switch (sizing.kind) {
       case 'all_in': {
         const maxAlloc = (sizing.maxAllocationPct ?? 100) / 100;
-        const basePool = parityMode ? cash : Math.min(cash, equityNow * weight * maxAlloc * ddScale);
-        budget = parityMode ? cash * Math.min(1, weight * maxAlloc * ddScale) : basePool;
+        const rawBudget =
+          parityMode && capToCash
+            ? cash * Math.min(1, weight * maxAlloc * ddScale)
+            : equityNow * weight * maxAlloc * ddScale;
+        budget = capToCash ? Math.min(cash, rawBudget) : rawBudget;
         break;
       }
       case 'fixed_fraction': {
-        budget = Math.min(cash, equityNow * sizing.fraction * weight * ddScale);
+        const rawBudget = equityNow * sizing.fraction * weight * ddScale;
+        budget = capToCash ? Math.min(cash, rawBudget) : rawBudget;
         break;
       }
       case 'vol_target': {
@@ -549,14 +812,17 @@ export function simulateStrategy(
           Number.isFinite(annVolPct) && annVolPct > 0
             ? Math.min(cap, sizing.targetAnnualVolPct / annVolPct)
             : cap;
-        const base = parityMode ? cash : equityNow;
-        budget = Math.min(cash, base * alloc * weight * ddScale);
+        const base = parityMode && capToCash ? cash : equityNow;
+        const rawBudget = base * alloc * weight * ddScale;
+        budget = capToCash ? Math.min(cash, rawBudget) : rawBudget;
         break;
       }
       case 'atr_risk': {
         const atrVal = t >= 0 ? cache.atr(sizing.atrPeriod)[t] : Number.NaN;
         const maxAlloc = (sizing.maxAllocationPct ?? 100) / 100;
-        const maxBudget = Math.min(cash, equityNow * maxAlloc * weight * ddScale);
+        const maxBudget = capToCash
+          ? Math.min(cash, equityNow * maxAlloc * weight * ddScale)
+          : equityNow * maxAlloc * weight * ddScale;
         if (Number.isFinite(atrVal) && atrVal > 0) {
           const riskAmount = equityNow * (sizing.riskPerTradeBps / 10_000) * ddScale;
           const stopDist = atrVal * sizing.atrStopMultiple;
@@ -575,7 +841,8 @@ export function simulateStrategy(
           sizing.minFraction ?? 0.05,
           sizing.maxFraction,
         );
-        budget = Math.min(cash, equityNow * frac * weight * ddScale);
+        const rawBudget = equityNow * frac * weight * ddScale;
+        budget = capToCash ? Math.min(cash, rawBudget) : rawBudget;
         break;
       }
     }
@@ -584,7 +851,7 @@ export function simulateStrategy(
     for (const rule of getRulesByKind(activeRules, 'liquidity_cap')) {
       const lb = Number(rule.params.advLookback ?? 20);
       const maxPart = Number(rule.params.maxParticipationPct ?? 2) / 100;
-      const advVal = t >= 0 ? getAdvSeries(code, lb)[t] : Number.NaN;
+      const advVal = getEffectiveAdvNotional(code, lb, t);
       if (Number.isFinite(advVal) && advVal > 0) {
         const capNotional = advVal * maxPart;
         if (budget > capNotional) {
@@ -601,29 +868,55 @@ export function simulateStrategy(
       }
     }
 
+    return Math.max(0, budget);
+  };
+
+  /**
+   * 예산을 B군 물리(또는 패리티) 조건 하의 매수 가능 정수 수량으로 환산한다.
+   */
+  const budgetToBuyQty = (
+    barIdx: number,
+    code: string,
+    budget: number,
+    referencePrice: number,
+  ): number => {
     if (budget <= 0) return 0;
+    const t = barIdx - 1;
+    const asset = assetMetaMap.get(code)!;
+    const cache = caches.get(code)!;
     if (parityMode) {
       const slipBps = options.paritySlippageBps ?? 0;
       const feeBps = options.parityFeeBps ?? 0;
       const price = referencePrice * (1 + slipBps / 10_000);
       return parityUnitsAt(budget, price, feeBps);
     }
-
     const dailyVol = t >= 0 ? cache.rollingVol(frictionConfig.volLookback, false)[t] : 0.02;
-    const advNotional = t >= 0 ? getAdvSeries(code, frictionConfig.advLookback)[t] : 0;
+    const advNotional = getEffectiveAdvNotional(code, frictionConfig.advLookback, t);
     return affordableUnitsBPhysics({
       budget,
       referencePrice,
       isEtf: asset.isEtf,
       dailyVol: Number.isFinite(dailyVol) ? dailyVol : 0.02,
-      advNotional: Number.isFinite(advNotional) ? advNotional : 0,
+      advNotional,
       config: frictionConfig,
     });
   };
 
+  const computeBuyQty = (params: {
+    barIdx: number;
+    code: string;
+    targetWeight: number;
+    referencePrice: number;
+    equityNow: number;
+    ddScale: number;
+  }): number => {
+    const budget = computeSizedBudget({ ...params, capToCash: true });
+    return budgetToBuyQty(params.barIdx, params.code, budget, params.referencePrice);
+  };
+
   for (let i = 0; i < totalBars; i++) {
     const t = i - 1;
-    const { equity: openEquity, markPrices: openMarks } = computeCurrentEquity(i, true);
+    const { equity: execEquity, markPrices: execMarks } = computeCurrentEquity(i, !useCloseForExec);
     let tradesToday = 0;
 
     // 포트폴리오 단위 일간 손실 한도 & 낙폭 스로틀 & 레짐 차단 평가(전일 종가 t 기준)
@@ -701,8 +994,18 @@ export function simulateStrategy(
       for (const code of targetCodes) {
         const pos = positions.get(code)!;
         if (pos.qty > 0) {
-          const refPx = options.parityExecution === 'close' ? caches.get(code)!.bars[i].close : caches.get(code)!.bars[i].open;
-          if (executeOrder({ barIdx: i, code, side: 'sell', qty: pos.qty, referencePrice: refPx, reason: '일간 손실 한도 긴급 청산', markPrices: openMarks })) {
+          const refPx = getExecPrice(code, i);
+          if (
+            executeOrder({
+              barIdx: i,
+              code,
+              side: 'sell',
+              qty: pos.qty,
+              referencePrice: refPx,
+              reason: '일간 손실 한도 긴급 청산',
+              markPrices: execMarks,
+            })
+          ) {
             tradesToday += 1;
           }
         }
@@ -710,8 +1013,13 @@ export function simulateStrategy(
     }
 
     if (isPortfolioSignal(genome.signal)) {
-      const rule = genome.signal;
-      const rebalDays = genome.execution.rebalanceDays ?? rule.rebalanceDays;
+      const pRule = genome.signal;
+      const effectiveRule =
+        effectiveSafeAsset === pRule.safeAsset
+          ? pRule
+          : { ...pRule, safeAsset: effectiveSafeAsset };
+      const rebalDays = genome.execution.rebalanceDays ?? effectiveRule.rebalanceDays;
+
       // 1) 개별 보유 포지션 가드레일 손절/시간청산 먼저 점검
       if (t >= 0 && activeRules.length > 0) {
         for (const code of targetCodes) {
@@ -727,44 +1035,66 @@ export function simulateStrategy(
             guardrailTriggers,
           });
           if (stopReason) {
-            const refPx = caches.get(code)!.bars[i].open;
-            if (executeOrder({ barIdx: i, code, side: 'sell', qty: pos.qty, referencePrice: refPx, reason: stopReason, markPrices: openMarks })) {
+            const refPx = getExecPrice(code, i);
+            if (
+              executeOrder({
+                barIdx: i,
+                code,
+                side: 'sell',
+                qty: pos.qty,
+                referencePrice: refPx,
+                reason: stopReason,
+                markPrices: execMarks,
+              })
+            ) {
               tradesToday += 1;
             }
           }
         }
       }
 
-      // 2) 정기 리밸런싱 실행
+      // 2) 정기 리밸런싱 실행(사이징 5종 + A군 가드레일 + universe.maxAssets + execution.timing 적용)
       if (i >= warmupBars && (i - warmupBars) % rebalDays === 0 && !flattenAll) {
-        const { weights, reason } = evaluatePortfolioSignalAt(caches, t, rule);
-        const { equity: curEq, markPrices: curMarks } = computeCurrentEquity(i, true);
+        const { weights: rawWeights, reason } = evaluatePortfolioSignalAt(caches, t, effectiveRule);
+        const weights: Record<string, number> = { ...rawWeights };
+
+        // universe.maxAssets 제한 적용(위험 자산 상위 maxAssets종만 유지, 잔여 비중은 safeAsset 배정)
+        if (genome.universe.maxAssets !== undefined) {
+          const rankedRisky = effectiveRule.assets
+            .map((code, idx) => ({ code, idx, w: weights[code] ?? 0 }))
+            .filter((item) => item.w > 0)
+            .sort((a, b) => b.w - a.w || a.idx - b.idx);
+          if (rankedRisky.length > genome.universe.maxAssets) {
+            let droppedWeight = 0;
+            for (let k = genome.universe.maxAssets; k < rankedRisky.length; k++) {
+              droppedWeight += rankedRisky[k].w;
+              weights[rankedRisky[k].code] = 0;
+            }
+            if (effectiveSafeAsset) {
+              weights[effectiveSafeAsset] = Math.min(1, (weights[effectiveSafeAsset] ?? 0) + droppedWeight);
+            }
+          }
+        }
+
+        const { equity: curEq, markPrices: curMarks } = computeCurrentEquity(i, !useCloseForExec);
 
         const targetQtys = new Map<string, number>();
         for (const code of targetCodes) {
-          let w = (weights[code] ?? 0) * ddScale;
-          if (entryBlockedGlobal && code !== rule.safeAsset) {
+          let w = weights[code] ?? 0;
+          if (entryBlockedGlobal && code !== effectiveSafeAsset) {
             w = 0;
           }
-          for (const mw of getRulesByKind(activeRules, 'max_weight')) {
-            const cap = Number(mw.params.maxWeightPct ?? 100) / 100;
-            if (w > cap) w = cap;
-          }
-          const refPx = caches.get(code)!.bars[i].open;
-          const budget = curEq * w;
-          const asset = assetMetaMap.get(code)!;
-          const dailyVol = caches.get(code)!.rollingVol(frictionConfig.volLookback, false)[t];
-          const advNotional = getAdvSeries(code, frictionConfig.advLookback)[t];
-          const targetQty = parityMode
-            ? parityUnitsAt(budget, refPx * (1 + (options.paritySlippageBps ?? 0) / 10_000), options.parityFeeBps ?? 0)
-            : affordableUnitsBPhysics({
-                budget,
-                referencePrice: refPx,
-                isEtf: asset.isEtf,
-                dailyVol: Number.isFinite(dailyVol) ? dailyVol : 0.02,
-                advNotional: Number.isFinite(advNotional) ? advNotional : 0,
-                config: frictionConfig,
-              });
+          const refPx = getExecPrice(code, i);
+          const budget = computeSizedBudget({
+            barIdx: i,
+            code,
+            targetWeight: w,
+            referencePrice: refPx,
+            equityNow: curEq,
+            ddScale,
+            capToCash: false,
+          });
+          const targetQty = budgetToBuyQty(i, code, budget, refPx);
           targetQtys.set(code, targetQty);
         }
 
@@ -774,30 +1104,50 @@ export function simulateStrategy(
             const pos = positions.get(code)!;
             const targetQty = targetQtys.get(code) ?? 0;
             const diff = targetQty - pos.qty;
-            const refPx = caches.get(code)!.bars[i].open;
+            const refPx = getExecPrice(code, i);
             if (side === 'sell' && diff < 0) {
-              if (executeOrder({ barIdx: i, code, side: 'sell', qty: -diff, referencePrice: refPx, reason, markPrices: curMarks })) {
+              if (
+                executeOrder({
+                  barIdx: i,
+                  code,
+                  side: 'sell',
+                  qty: -diff,
+                  referencePrice: refPx,
+                  reason,
+                  markPrices: curMarks,
+                })
+              ) {
                 tradesToday += 1;
               }
             } else if (side === 'buy' && diff > 0) {
-              if (checkEntryBarGuardrails({ barIdx: i, code, cache: caches.get(code)!, activeRules, positions, tradesToday, date: universe.dates[i], guardrailTriggers })) {
+              if (
+                checkEntryBarGuardrails({
+                  barIdx: i,
+                  code,
+                  cache: caches.get(code)!,
+                  activeRules,
+                  positions,
+                  tradesToday,
+                  date: universe.dates[i],
+                  guardrailTriggers,
+                })
+              ) {
                 continue;
               }
-              const asset = assetMetaMap.get(code)!;
-              const dailyVol = caches.get(code)!.rollingVol(frictionConfig.volLookback, false)[t];
-              const advNotional = getAdvSeries(code, frictionConfig.advLookback)[t];
-              const maxAff = parityMode
-                ? parityUnitsAt(cash, refPx * (1 + (options.paritySlippageBps ?? 0) / 10_000), options.parityFeeBps ?? 0)
-                : affordableUnitsBPhysics({
-                    budget: cash,
-                    referencePrice: refPx,
-                    isEtf: asset.isEtf,
-                    dailyVol: Number.isFinite(dailyVol) ? dailyVol : 0.02,
-                    advNotional: Number.isFinite(advNotional) ? advNotional : 0,
-                    config: frictionConfig,
-                  });
+              const maxAff = budgetToBuyQty(i, code, cash, refPx);
               const buyQty = Math.min(diff, maxAff);
-              if (buyQty > 0 && executeOrder({ barIdx: i, code, side: 'buy', qty: buyQty, referencePrice: refPx, reason, markPrices: curMarks })) {
+              if (
+                buyQty > 0 &&
+                executeOrder({
+                  barIdx: i,
+                  code,
+                  side: 'buy',
+                  qty: buyQty,
+                  referencePrice: refPx,
+                  reason,
+                  markPrices: curMarks,
+                })
+              ) {
                 tradesToday += 1;
               }
             }
@@ -805,15 +1155,44 @@ export function simulateStrategy(
         }
       }
     } else {
-      // 단일/P1/앙상블 신호 처리(복수 종목 유니버스 실행 시 동일 비중 분배 지원)
-      const perAssetSlotWeight = 1 / Math.max(1, targetCodes.length);
+      // 단일/P1/앙상블 신호 처리(복수 종목 유니버스·maxAssets·safeAsset·execution.timing 계약 적용)
+      const maxAssetsLimit = genome.universe.maxAssets ?? riskyCodes.length;
+      const perAssetSlotWeight = 1 / Math.max(1, Math.min(riskyCodes.length, maxAssetsLimit));
 
-      for (const code of targetCodes) {
+      const countOpenRisky = (): number => {
+        let count = 0;
+        for (const rc of riskyCodes) {
+          if ((positions.get(rc)?.qty ?? 0) > 0) count += 1;
+        }
+        return count;
+      };
+
+      const liquidateSafeAssetIfHeld = (reason: string): void => {
+        if (!effectiveSafeAsset) return;
+        const safePos = positions.get(effectiveSafeAsset)!;
+        if (safePos.qty > 0) {
+          const safeRefPx = getExecPrice(effectiveSafeAsset, i);
+          if (
+            executeOrder({
+              barIdx: i,
+              code: effectiveSafeAsset,
+              side: 'sell',
+              qty: safePos.qty,
+              referencePrice: safeRefPx,
+              reason,
+              markPrices: execMarks,
+            })
+          ) {
+            tradesToday += 1;
+          }
+        }
+      };
+
+      for (const code of riskyCodes) {
         const cache = caches.get(code)!;
         const pos = positions.get(code)!;
         const holding = pos.qty > 0 ? { barsHeld: i - pos.entryBar, entryPrice: pos.avgPrice } : undefined;
-        const refExecutionPrice =
-          options.parityExecution === 'close' ? cache.bars[i].close : cache.bars[i].open;
+        const refExecutionPrice = getExecPrice(code, i);
 
         // 1) 보유 중 포지션 가드레일(샹들리에·비율손절·ATR손절·시간청산) 우선 점검
         if (pos.qty > 0 && t >= 0 && activeRules.length > 0 && i >= warmupBars) {
@@ -827,27 +1206,68 @@ export function simulateStrategy(
             guardrailTriggers,
           });
           if (stopReason) {
-            if (executeOrder({ barIdx: i, code, side: 'sell', qty: pos.qty, referencePrice: refExecutionPrice, reason: stopReason, markPrices: openMarks })) {
+            if (
+              executeOrder({
+                barIdx: i,
+                code,
+                side: 'sell',
+                qty: pos.qty,
+                referencePrice: refExecutionPrice,
+                reason: stopReason,
+                markPrices: execMarks,
+              })
+            ) {
               tradesToday += 1;
             }
             continue;
           }
         }
 
-        // 2) 윌리엄스 변동성 돌파 당일 목표가 진입 확인
-        if (genome.signal.kind === 'volatility_breakout' && pos.qty === 0 && i >= warmupBars && !entryBlockedGlobal) {
+        // 2) 윌리엄스 변동성 돌파 진입 확인(execution.timing 계약 적용)
+        if (
+          genome.signal.kind === 'volatility_breakout' &&
+          pos.qty === 0 &&
+          i >= warmupBars &&
+          !entryBlockedGlobal &&
+          !flattenAll &&
+          (execTiming === 'intraday_breakout' || execTiming === 'next_close')
+        ) {
           const breakoutPx = evaluateBreakoutEntry(cache, i, genome.signal);
-          if (breakoutPx !== undefined) {
-            if (!checkEntryBarGuardrails({ barIdx: i, code, cache, activeRules, positions, tradesToday, date: universe.dates[i], guardrailTriggers })) {
+          if (breakoutPx !== undefined && countOpenRisky() < maxAssetsLimit) {
+            if (
+              !checkEntryBarGuardrails({
+                barIdx: i,
+                code,
+                cache,
+                activeRules,
+                positions,
+                tradesToday,
+                date: universe.dates[i],
+                guardrailTriggers,
+              })
+            ) {
+              liquidateSafeAssetIfHeld('위험 자산 진입을 위한 안전 자산 청산');
+              const entryRefPx = execTiming === 'next_close' ? cache.bars[i].close : breakoutPx;
               const qty = computeBuyQty({
                 barIdx: i,
                 code,
                 targetWeight: perAssetSlotWeight,
-                referencePrice: breakoutPx,
-                equityNow: openEquity,
+                referencePrice: entryRefPx,
+                equityNow: execEquity,
                 ddScale,
               });
-              if (qty > 0 && executeOrder({ barIdx: i, code, side: 'buy', qty, referencePrice: breakoutPx, reason: '전일 변동폭 기준 당일 목표가 상향 돌파', markPrices: openMarks })) {
+              if (
+                qty > 0 &&
+                executeOrder({
+                  barIdx: i,
+                  code,
+                  side: 'buy',
+                  qty,
+                  referencePrice: entryRefPx,
+                  reason: '전일 변동폭 기준 당일 목표가 상향 돌파',
+                  markPrices: execMarks,
+                })
+              ) {
                 tradesToday += 1;
               }
             }
@@ -855,29 +1275,93 @@ export function simulateStrategy(
           }
         }
 
-        // 3) 전일 종가(t = i - 1) 기반 신호 평가 → 당일 시가 체결
+        // 3) 전일 종가(t = i - 1) 기반 신호 평가 → execution.timing(next_open | next_close) 체결
         if (t < 0 || i < warmupBars) continue;
         const decision = evaluateSingleSignalAt(cache, t, genome.signal, holding, benchmarkCache);
         if (decision.kind === 'abstain') continue;
 
         if ((decision.sideHint === 'sell' || decision.targetWeight <= 0) && pos.qty > 0) {
-          if (executeOrder({ barIdx: i, code, side: 'sell', qty: pos.qty, referencePrice: refExecutionPrice, reason: decision.reason, markPrices: openMarks })) {
+          if (
+            executeOrder({
+              barIdx: i,
+              code,
+              side: 'sell',
+              qty: pos.qty,
+              referencePrice: refExecutionPrice,
+              reason: decision.reason,
+              markPrices: execMarks,
+            })
+          ) {
             tradesToday += 1;
           }
         } else if (decision.targetWeight > 0 && pos.qty === 0 && !entryBlockedGlobal && !flattenAll) {
-          if (checkEntryBarGuardrails({ barIdx: i, code, cache, activeRules, positions, tradesToday, date: universe.dates[i], guardrailTriggers })) {
+          if (countOpenRisky() >= maxAssetsLimit) continue;
+          if (
+            checkEntryBarGuardrails({
+              barIdx: i,
+              code,
+              cache,
+              activeRules,
+              positions,
+              tradesToday,
+              date: universe.dates[i],
+              guardrailTriggers,
+            })
+          ) {
             continue;
           }
+          liquidateSafeAssetIfHeld('위험 자산 진입을 위한 안전 자산 청산');
           const desiredWeight = Math.min(1, decision.targetWeight * perAssetSlotWeight);
           const qty = computeBuyQty({
             barIdx: i,
             code,
             targetWeight: desiredWeight,
             referencePrice: refExecutionPrice,
-            equityNow: openEquity,
+            equityNow: execEquity,
             ddScale,
           });
-          if (qty > 0 && executeOrder({ barIdx: i, code, side: 'buy', qty, referencePrice: refExecutionPrice, reason: decision.reason, markPrices: openMarks })) {
+          if (
+            qty > 0 &&
+            executeOrder({
+              barIdx: i,
+              code,
+              side: 'buy',
+              qty,
+              referencePrice: refExecutionPrice,
+              reason: decision.reason,
+              markPrices: execMarks,
+            })
+          ) {
+            tradesToday += 1;
+          }
+        }
+      }
+
+      // 4) universe.safeAsset 계약: 위험 자산 보유가 0일 때 유휴 현금을 안전 자산에 배치
+      if (effectiveSafeAsset && i >= warmupBars && !flattenAll && countOpenRisky() === 0) {
+        const safePos = positions.get(effectiveSafeAsset)!;
+        if (safePos.qty === 0 && cash > 0) {
+          const safeRefPx = getExecPrice(effectiveSafeAsset, i);
+          const safeQty = computeBuyQty({
+            barIdx: i,
+            code: effectiveSafeAsset,
+            targetWeight: 1,
+            referencePrice: safeRefPx,
+            equityNow: execEquity,
+            ddScale,
+          });
+          if (
+            safeQty > 0 &&
+            executeOrder({
+              barIdx: i,
+              code: effectiveSafeAsset,
+              side: 'buy',
+              qty: safeQty,
+              referencePrice: safeRefPx,
+              reason: '유휴 현금 안전 자산(safeAsset) 대피 배치',
+              markPrices: execMarks,
+            })
+          ) {
             tradesToday += 1;
           }
         }
@@ -886,12 +1370,16 @@ export function simulateStrategy(
 
     // 종가 기준 일일 평가 및 현물 장부 불변식 최종 검증
     const { equity: closeEquity, markPrices: closeMarks } = computeCurrentEquity(i, false);
-    assertSpotLedgerInvariants({
-      cash,
-      positions,
-      markPrices: closeMarks,
-      equity: closeEquity,
-    });
+    recordInvariantCheck(
+      verifySpotLedgerInvariants({
+        cash,
+        shadowCash,
+        positions,
+        shadowPositions,
+        markPrices: closeMarks,
+        equity: closeEquity,
+      }),
+    );
 
     equityCurve.push(closeEquity);
     if (closeEquity > peakEquity) peakEquity = closeEquity;
@@ -900,6 +1388,7 @@ export function simulateStrategy(
     if (i >= evalStart) {
       const prevEq = i > 0 ? equityCurve[i - 1] : prevDayEquity;
       const dayRet = prevEq > 0 ? closeEquity / prevEq - 1 : 0;
+      evalDates.push(universe.dates[i]);
       dailyReturns.push(dayRet);
       const investedValue = Math.max(0, closeEquity - cash);
       exposureSeries.push(closeEquity > 0 ? Math.min(1, investedValue / closeEquity) : 0);
@@ -909,27 +1398,72 @@ export function simulateStrategy(
 
   const finalEquity = equityCurve[equityCurve.length - 1] ?? initialCapital;
   const totalCost = totalCommission + totalTax + totalSlippage;
+  const evalTotalCost = evalTotalCommission + evalTotalTax + evalTotalSlippage;
+
+  // 시뮬레이션 종료 시 전체 체결 원장 독립 재검산(누적 현금·보유수량·최종자본 일치 확인)
+  let replayCash = initialCapital;
+  const replayHoldings = new Map<string, number>();
+  for (const tr of trades) {
+    const held = replayHoldings.get(tr.code) ?? 0;
+    if (tr.side === 'buy') {
+      replayCash -= tr.notional + tr.cost.commission;
+      replayHoldings.set(tr.code, held + tr.qty);
+    } else {
+      replayCash += tr.notional - tr.cost.commission - tr.cost.tax;
+      replayHoldings.set(tr.code, held - tr.qty);
+    }
+    if (replayCash < -1e-6 || (replayHoldings.get(tr.code) ?? 0) < 0) {
+      recordInvariantCheck({
+        ok: false,
+        reason: `종료 원장 재검산 실패: bar=${tr.bar} code=${tr.code} cash=${replayCash}`,
+      });
+      break;
+    }
+  }
+  const lastIdx = totalBars - 1;
+  let replayMarketValue = 0;
+  for (const [code, q] of replayHoldings) {
+    if (q > 0) {
+      replayMarketValue += q * caches.get(code)!.bars[lastIdx].close;
+    }
+  }
+  if (Math.abs(finalEquity - (replayCash + replayMarketValue)) > INVARIANT_EPS) {
+    recordInvariantCheck({
+      ok: false,
+      reason: `종료 원장 자본 불일치(finalEquity=${finalEquity}, replayEquity=${replayCash + replayMarketValue}).`,
+    });
+  }
 
   return {
     genomeId: genome.id,
     datasetKind: universe.datasetKind,
     frictionVersion,
+    frictionConfig: { ...frictionConfig },
     initialCapital,
     finalEquity,
     warmupBars,
+    evalStartIndex: evalStart,
     dates: [...universe.dates],
+    evalDates,
     equityCurve,
     dailyReturns,
     exposureSeries,
     trades,
+    episodePnls,
     guardrailTriggers,
     blockedByPriceLimit,
+    cappedByAdvParticipation,
     totalCommission,
     totalTax,
     totalSlippage,
     totalCost,
+    evalTotalCommission,
+    evalTotalTax,
+    evalTotalSlippage,
+    evalTotalCost,
     ruinBreached,
-    invariantsVerified: true,
+    invariantsVerified,
+    ...(invariantViolationReason !== undefined ? { invariantViolationReason } : {}),
     parityMode,
   };
 }

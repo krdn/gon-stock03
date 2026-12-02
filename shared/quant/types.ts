@@ -169,6 +169,8 @@ export interface GuardrailEvidence {
   folds: number;
   bootstrapB: number;
   datasetSha: string;
+  /** 근거 산출 분할(선택 OOS 검증 vs 봉인 홀드아웃). */
+  split?: 'selection_oos' | 'holdout_eval';
 }
 
 /** 가드레일 규칙 생성 출처. */
@@ -470,6 +472,44 @@ export interface FrictionConfig {
   applySellTax: boolean;
   applyPriceLimits: boolean;
   costMultiplier: number;
+  /** 일평균 거래대금(ADV) 대비 단일 체결 최대 참여율 상한(B군 기본 0.20 = 20%). */
+  maxAdvParticipation: number;
+}
+
+/** 실행일 원주가·조정계수 및 KRX 호가/가격제한/세금 검증 표본 1건. */
+export interface RawExecutionCheckSample {
+  date: string;
+  code: string;
+  side: OrderSide;
+  isEtf: boolean;
+  /** 실행일 원주가(미수정 체결 기준가). */
+  rawPrice: number;
+  /** 실행일 수정주가(신호 산출 기준가). */
+  adjustedPrice: number;
+  /** 수정계수(adjustedPrice / rawPrice, 유한 양수). */
+  adjustmentFactor: number;
+  /** 전일 원주가 종가(KRX ±30% 가격제한 검증 기준). */
+  prevRawClose: number;
+  /** 체결 수량(양의 정수). */
+  qty: number;
+  /** 기록된 매도 증권거래세(매수 또는 ETF는 0). */
+  reportedSellTax: number;
+}
+
+/** 실행일 원가격/조정계수 및 KRX 시장 물리 대조 증거 객체. */
+export interface RawExecutionEvidence {
+  samples: readonly RawExecutionCheckSample[];
+  sourceId?: string;
+}
+
+/** 구조화된 원가격/KRX 물리 검증 결과. */
+export interface RawExecutionVerificationResult {
+  passed: boolean;
+  checkedSamples: number;
+  tickAlignedCount: number;
+  priceLimitValidCount: number;
+  sellTaxValidCount: number;
+  failures: string[];
 }
 
 /** 거래 1건의 비용 내역. */
@@ -529,24 +569,43 @@ export interface SimulationResult {
   genomeId: string;
   datasetKind: DatasetKind;
   frictionVersion: string;
+  /** 시뮬레이션에 실제 적용된 B군 마찰 설정 스냅샷. */
+  frictionConfig: FrictionConfig;
   initialCapital: number;
   finalEquity: number;
   warmupBars: number;
+  /** 성과·거래·비용 평가 시작 바 인덱스(Math.max(warmupBars, options.evalStartIndex ?? warmupBars)). */
+  evalStartIndex: number;
   dates: string[];
+  /** evalStartIndex 이후 일간 수익률에 1:1 대응하는 거래일 배열. */
+  evalDates: string[];
   equityCurve: number[];
   /** 워밍업(또는 evalStartIndex) 이후 일간 수익률 벡터. */
   dailyReturns: number[];
   /** 워밍업(또는 evalStartIndex) 이후 일별 자본노출 비중 [0, 1]. */
   exposureSeries: number[];
   trades: TradeRecord[];
+  /** 포지션 진입 → 완전 청산 에피소드별 누적 실현손익(진입/청산 수수료·매도세 전부 반영). */
+  episodePnls: number[];
   guardrailTriggers: GuardrailTriggerEvent[];
   blockedByPriceLimit: number;
+  /** ADV 참여율 상한으로 절사·차단된 체결 건수. */
+  cappedByAdvParticipation: number;
   totalCommission: number;
   totalTax: number;
   totalSlippage: number;
   totalCost: number;
+  /** 평가 창(bar >= evalStartIndex) 누적 수수료. */
+  evalTotalCommission: number;
+  /** 평가 창(bar >= evalStartIndex) 누적 매도세. */
+  evalTotalTax: number;
+  /** 평가 창(bar >= evalStartIndex) 누적 슬리피지. */
+  evalTotalSlippage: number;
+  /** 평가 창(bar >= evalStartIndex) 누적 총비용. */
+  evalTotalCost: number;
   ruinBreached: boolean;
   invariantsVerified: boolean;
+  invariantViolationReason?: string;
   parityMode: boolean;
 }
 
@@ -597,12 +656,18 @@ export interface PerformanceMetrics {
   dsrCumulative: number;
   expectedMaxSharpeBudget: number;
   expectedMaxSharpeCumulative: number;
+  /** DSR 계산에 사용된 시행 간 분산 출처(실측 vs 보수적 기본 추정치). */
+  trialsVarianceSource: 'empirical' | 'default_conservative';
+  /** DSR 계산에 실제 적용된 시행 간 일간 샤프 분산 값. */
+  trialsVarianceUsed: number;
 }
 
 /** C군 안전 Hard Gate 실패 사유 코드. */
 export type HardGateFailureCode =
   | 'NON_FINITE_VALUE'
+  | 'NON_FINITE_METRIC'
   | 'INVARIANT_VIOLATION'
+  | 'FRICTION_RELAXED'
   | 'RUIN_BREACHED'
   | 'MISSING_COST_BREAKDOWN'
   | 'INSUFFICIENT_SAMPLE'
@@ -620,6 +685,7 @@ export interface EvaluationResult {
   deterministicScore: number;
   nBudget: number;
   nCumulative: number;
+  trialsVarianceSource: 'empirical' | 'default_conservative';
   stressExpectedReturnPct?: number;
   oosPositiveFoldRatio?: number;
 }
@@ -650,6 +716,7 @@ export interface WalkForwardFoldResult {
   oosCvar95: number;
   oosTrades: number;
   positive: boolean;
+  dailyDates: string[];
   dailyReturns: number[];
 }
 
@@ -661,21 +728,38 @@ export interface WalkForwardReport {
   oosPositiveFoldRatio: number;
   meanOosReturnPct: number;
   medianOosReturnPct: number;
+  combinedOosDates: string[];
   combinedOosReturns: number[];
+}
+
+/** CPCV 경로별 상세 진단 항목. */
+export interface CpcvPathDetail {
+  testGroups: number[];
+  trainCount: number;
+  oosCount: number;
+  purgedCount: number;
+  embargoedCount: number;
+  trainSharpe: number;
+  oosSharpe: number;
 }
 
 /** CPCV 진단 전용 리포트(승격 기준이 아닌 과적합 진단 지표). */
 export interface CpcvDiagnosticReport {
   kind: 'diagnostic_cpcv';
+  status: 'ok' | 'INSUFFICIENT_DATA';
   nGroups: number;
   kTestGroups: number;
   totalPaths: number;
   purgeBars: number;
   embargoBars: number;
+  totalSamples: number;
+  groupBounds: { start: number; end: number }[];
   meanOosSharpe: number;
-  negativeOosRatio: number;
-  pboProxy: number;
+  meanTrainSharpe: number;
+  /** 전체 조합 경로 중 OOS 샤프 비율이 0 이하인 경로 비율(오해 방지를 위해 pboProxy 대신 명시 명칭 사용). */
+  negativeOosPathRatio: number;
   pathSharpes: number[];
+  pathDetails: CpcvPathDetail[];
 }
 
 /** 승격 가드(PromotionGuard) 거부 사유 코드. */
@@ -683,6 +767,8 @@ export type PromotionRejectionCode =
   | 'SYNTHETIC_NOT_PROMOTABLE'
   | 'RAW_NOT_PROMOTABLE'
   | 'DEMO_FIXTURE_NOT_PROMOTABLE'
+  | 'UNSUPPORTED_DATASET_KIND'
+  | 'INVALID_SPLIT_COUNTS'
   | 'INSUFFICIENT_DATA'
   | 'INSUFFICIENT_FOR_PROMOTION'
   | 'MISSING_RAW_EXECUTION_BASIS'
@@ -701,7 +787,10 @@ export interface PromotionGuardInput {
   tradingDays: number;
   trainDays: number;
   holdoutDays: number;
-  rawExecutionCheckPassed: boolean;
+  /** 실행일 원가격/조정계수·KRX 호가/가격제한/세금 대조 증거 객체(필수). */
+  rawExecutionEvidence?: RawExecutionEvidence;
+  /** 레거시 불리언 플래그(단독 true로는 우회 불가하며 rawExecutionEvidence 실검증 통과가 필수). */
+  rawExecutionCheckPassed?: boolean;
   riskHalted: boolean;
   hardGatesPassed: boolean;
   dsrBudget: number;
@@ -728,6 +817,7 @@ export interface PromotionVerdict {
   nCumulative: number;
   dsrBudget: number;
   dsrCumulative: number;
+  rawExecutionVerification: RawExecutionVerificationResult;
 }
 
 /** 부트스트랩 신뢰구간 통계. */
@@ -819,19 +909,48 @@ export interface GuardrailInductionConfig {
   testBars?: number;
   purgeBars?: number;
   embargoBars?: number;
+  /** 최종 U/H/E 평가 전용 미접촉 홀드아웃 구간 길이(기본값 전체 길이의 20%, 양수 필수). */
+  holdoutBars?: number;
   manualPresetRisk?: RiskPolicyGenome;
   priorCumulativeTrials?: number;
 }
 
-/** Failure-Driven Guardrail Induction 최종 결과. */
-export interface GuardrailInductionResult {
-  unconstrainedWinner: boolean;
-  adoptedPolicy: RiskPolicyGenome;
-  candidateRulesTested: number;
-  trialsConsumed: number;
-  prunedRules: AdaptiveGuardrailRule[];
-  autopsy: FailureAutopsy;
-  ablationReport: AblationReport;
-  oosFoldsUsed: number;
-  datasetSha: string;
+/** 가드레일 유도 3분할(Train / Selection-OOS / Holdout-Eval) 경계 메타데이터. */
+export interface GuardrailSplitBoundaries {
+  trainStart: number;
+  trainEnd: number;
+  selectionOosStart: number;
+  selectionOosEnd: number;
+  holdoutStart: number;
+  holdoutEnd: number;
 }
+
+/** Failure-Driven Guardrail Induction 최종 결과. */
+export type GuardrailInductionResult =
+  | {
+      status: 'ok';
+      unconstrainedWinner: boolean;
+      adoptedPolicy: RiskPolicyGenome;
+      candidateRulesTested: number;
+      trialsConsumed: number;
+      prunedRules: AdaptiveGuardrailRule[];
+      autopsy: FailureAutopsy;
+      ablationReport: AblationReport;
+      oosFoldsUsed: number;
+      datasetSha: string;
+      splitBoundaries: GuardrailSplitBoundaries;
+    }
+  | {
+      status: 'INSUFFICIENT_DATA';
+      rejectionReason: string;
+      unconstrainedWinner: true;
+      adoptedPolicy: RiskPolicyGenome;
+      candidateRulesTested: 0;
+      trialsConsumed: 0;
+      prunedRules: AdaptiveGuardrailRule[];
+      autopsy: null;
+      ablationReport: null;
+      oosFoldsUsed: 0;
+      datasetSha: string;
+      splitBoundaries: GuardrailSplitBoundaries;
+    };

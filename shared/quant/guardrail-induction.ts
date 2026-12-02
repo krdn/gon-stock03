@@ -1,19 +1,25 @@
 /**
  * Failure-Driven Guardrail Induction 및 Leave-One-Out Ablation 가지치기 모듈.
  *
- * 1. unconstrained: true(U팔) 실행 후 결정론 실패 부검(TAIL, DD_CLUST, RUIN, OVERTRADE, FRICTION, GAP)
- * 2. 서명별 가드레일 후보 격자 탐색(학습 폴드 전용, 모든 시도를 trialsConsumed에 누적)
- * 3. OOS 폴드 Paired Block Bootstrap 검증(위험 개선 ciLow > 0 ∧ deltaCalmar >= 0 ∧ deltaDsr >= -0.05 ∧ 순이득 > 0)
- * 4. Leave-One-Out Ablation으로 불필요한 규칙 제거
- * 5. 개선 미입증 시 unconstrainedWinner: true를 정직하게 보고
+ * - 3분할 시간축 분리([0, trainEnd) 학습 / [selectionOosStart, selectionOosEnd) 선택 OOS / [holdoutStart, end) 미접촉 홀드아웃):
+ *   1. trainEnd를 절대 OOS로 확장하지 않으며, 학습 길이가 warmup + 최소 학습 봉에 미달하면 즉시 INSUFFICIENT_DATA를 반환한다.
+ *   2. 후보 탐색·채택·LOO 가지치기는 오직 [Train → Selection-OOS] 내부에서만 수행한다.
+ *   3. LOO 가지치기용 시행 예산을 사전 예약하여 예산 소진으로 LOO가 생략되지 않도록 보장하고,
+ *      최종 생존 규칙의 provenance.evidence에 최종 세트 대비 LOO 제거 CI와 split: 'selection_oos'를 기록한다.
+ *   4. 최종 U/H/E runPairedAblation은 선택·가지치기에 전혀 쓰지 않은 [holdoutStart, end) 평가 구간에서만 실행한다.
+ *   5. candidateRulesTested에는 실제 학습 평가가 실행된 횟수만 기록한다.
  */
 import { createHash } from 'node:crypto';
 import { comparePairedReturnSeries, runPairedAblation } from './bootstrap.ts';
-import { computeGenomeId } from './genome.ts';
+import { computeGenomeId, validateStrategyGenome } from './genome.ts';
 import { computeDrawdownAndCvar, evaluateSimulation } from './metrics.ts';
-import { genomeWarmup } from './signals.ts';
+import { genomeWarmup, validateUniverseDateAlignment } from './signals.ts';
 import { simulateStrategy } from './simulator.ts';
-import { buildExpandingPurgedWalkForward, runWalkForwardEvaluation, sliceUniverseByIndex } from './splits.ts';
+import {
+  buildExpandingPurgedWalkForward,
+  runWalkForwardEvaluation,
+  sliceUniverseByIndex,
+} from './splits.ts';
 import type {
   AdaptiveGuardrailRule,
   FailureAutopsy,
@@ -22,11 +28,17 @@ import type {
   GuardrailEvidence,
   GuardrailInductionConfig,
   GuardrailInductionResult,
+  GuardrailSplitBoundaries,
   RiskPolicyGenome,
   SimulationResult,
   StrategyGenomeV1,
   UniverseSeries,
 } from './types.ts';
+
+/** 워밍업 이후 최소 학습 평가 봉 수. */
+const MIN_TRAIN_POST_WARMUP_BARS = 20;
+/** 최종 미접촉 홀드아웃 최소 봉 수. */
+const MIN_HOLDOUT_BARS = 20;
 
 /** 기본 수동 프리셋 리스크 정책(H팔 비교 기준선). */
 export const DEFAULT_MANUAL_PRESET_RISK: RiskPolicyGenome = {
@@ -91,7 +103,6 @@ export function autopsySimulationFailures(
     const open = bars[tr.bar].open;
     const gapPct = prevClose > 0 ? Math.abs(open / prevClose - 1) * 100 : 0;
     if (gapPct >= 2.5) {
-      // 다음 동일 종목 매도 체결이 손실인지 확인
       const nextExit = sim.trades.slice(i + 1).find((e) => e.code === tr.code && e.side === 'sell');
       if (nextExit && (nextExit.realizedPnl ?? 0) < 0) {
         gapLossCount += 1;
@@ -239,52 +250,181 @@ function withRiskPolicy(base: StrategyGenomeV1, risk: RiskPolicyGenome): Strateg
 }
 
 function ruleSignature(rule: AdaptiveGuardrailRule): string {
-  return `${rule.kind}:${JSON.stringify(rule.params)}`;
+  const sortedParams = Object.keys(rule.params)
+    .sort()
+    .map((k) => `${k}=${String(rule.params[k])}`)
+    .join(',');
+  return `${rule.kind}:${sortedParams}`;
 }
 
-function computeDatasetSha(universe: UniverseSeries): string {
-  if (universe.datasetSha) return universe.datasetSha;
-  const summary = {
-    kind: universe.datasetKind,
-    dates: [universe.dates[0], universe.dates[universe.dates.length - 1], universe.dates.length],
-    codes: universe.assets.map((a) => a.code),
-  };
-  return createHash('sha256').update(JSON.stringify(summary)).digest('hex');
+function ruleSetKey(rules: readonly AdaptiveGuardrailRule[]): string {
+  return rules.map(ruleSignature).sort().join('|');
 }
 
 /**
- * Failure-Driven Guardrail Induction + OOS Paired Block Bootstrap 채택 + Leave-One-Out 가지치기를 수행한다.
+ * 유니버스의 결정론 SHA-256 해시를 산출한다.
+ * universe.datasetSha가 없을 때는 종목·날짜만이 아니라 모든 종목의 모든 봉 OHLCV 수치 전부를 해시에 포함한다.
+ */
+export function computeUniverseDatasetSha(universe: UniverseSeries): string {
+  if (universe.datasetSha && universe.datasetSha.length > 0) return universe.datasetSha;
+  const hash = createHash('sha256');
+  hash.update(`kind:${universe.datasetKind}\n`);
+  hash.update(`dates:${universe.dates.join(',')}\n`);
+  for (const asset of universe.assets) {
+    hash.update(`asset:${asset.code}:${asset.isEtf ? 1 : 0}:${asset.bars.length}\n`);
+    for (const bar of asset.bars) {
+      hash.update(`${bar.date},${bar.open},${bar.high},${bar.low},${bar.close},${bar.volume};`);
+    }
+    hash.update('\n');
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * Failure-Driven Guardrail Induction + 3분할(Train / Selection-OOS / Holdout-Eval) +
+ * 예산 예약 LOO 가지치기 + 미접촉 Holdout U/H/E Paired Ablation을 수행한다.
  */
 export function induceGuardrails(
   universe: UniverseSeries,
   baseGenome: StrategyGenomeV1,
   config: GuardrailInductionConfig,
 ): GuardrailInductionResult {
+  const validation = validateStrategyGenome(baseGenome);
+  if (!validation.ok) {
+    throw new Error(`유효하지 않은 기본 전략 게놈입니다: ${validation.errors.join('; ')}`);
+  }
+  validateUniverseDateAlignment(universe);
+
   const seed = config.seed ?? 'guardrail-induction-v1';
   const bootstrapB = Math.max(40, Math.floor(config.bootstrapB ?? 200));
   const maxTrials = Math.max(10, Math.floor(config.maxTrials ?? 60));
   const maxRules = Math.max(1, Math.min(8, Math.floor(config.maxRules ?? 4)));
   const complexityPenalty = config.complexityPenaltyPerRule ?? 0.003;
   const priorTrials = Math.max(0, Math.floor(config.priorCumulativeTrials ?? 0));
-  const datasetSha = computeDatasetSha(universe);
+  const datasetSha = computeUniverseDatasetSha(universe);
 
   const totalBars = universe.dates.length;
   const warmup = genomeWarmup(baseGenome);
-  const minTrainBars = config.minTrainBars ?? Math.max(warmup + 60, Math.floor(totalBars * 0.45));
-  const testBars = config.testBars ?? Math.max(60, Math.floor(totalBars * 0.15));
+  const holdoutBars =
+    config.holdoutBars !== undefined
+      ? config.holdoutBars
+      : Math.max(MIN_HOLDOUT_BARS, Math.floor(totalBars * 0.2));
+
+  const rejectInsufficient = (
+    rejectionReason: string,
+    splitBoundaries: GuardrailSplitBoundaries,
+  ): GuardrailInductionResult => ({
+    status: 'INSUFFICIENT_DATA',
+    rejectionReason,
+    unconstrainedWinner: true,
+    adoptedPolicy: { unconstrained: true, rules: [] },
+    candidateRulesTested: 0,
+    trialsConsumed: 0,
+    prunedRules: [],
+    autopsy: null,
+    ablationReport: null,
+    oosFoldsUsed: 0,
+    datasetSha,
+    splitBoundaries,
+  });
+
+  if (!Number.isInteger(holdoutBars) || holdoutBars < MIN_HOLDOUT_BARS || holdoutBars >= totalBars) {
+    return rejectInsufficient(
+      `holdoutBars(${String(holdoutBars)})는 최소 ${MIN_HOLDOUT_BARS}봉 이상이며 전체 봉 수(${totalBars}) 미만인 정수여야 합니다.`,
+      {
+        trainStart: 0,
+        trainEnd: 0,
+        selectionOosStart: 0,
+        selectionOosEnd: 0,
+        holdoutStart: Math.max(0, totalBars - Math.max(0, Math.floor(Number(holdoutBars) || 0))),
+        holdoutEnd: totalBars,
+      },
+    );
+  }
+
+  const holdoutStart = totalBars - holdoutBars;
+  const holdoutEnd = totalBars;
+  const selectionEnd = holdoutStart;
+
+  const minTrainBars =
+    config.minTrainBars ?? Math.max(warmup + 40, Math.floor(selectionEnd * 0.5));
+  const testBars = config.testBars ?? Math.max(30, Math.floor(selectionEnd * 0.2));
   const purgeBars = config.purgeBars ?? 5;
   const embargoBars = config.embargoBars ?? 5;
 
-  const wfSpec = { minTrainBars, testBars, stepBars: testBars, purgeBars, embargoBars, holdoutBars: 0 };
-  const { folds } = buildExpandingPurgedWalkForward(universe.dates, wfSpec);
+  const wfFullSpec = {
+    minTrainBars,
+    testBars,
+    stepBars: testBars,
+    purgeBars,
+    embargoBars,
+    holdoutBars,
+  };
+  const { folds } = buildExpandingPurgedWalkForward(universe.dates, wfFullSpec);
 
-  // 학습 전용 슬라이스(첫 번째 OOS 시작 전 순수 학습 구간)
-  const trainCutEnd = folds.length > 0 ? folds[0].trainEnd : Math.floor(totalBars * 0.6);
-  const trainUniverse = sliceUniverseByIndex(universe, 0, Math.max(warmup + 25, trainCutEnd));
+  if (folds.length === 0) {
+    return rejectInsufficient(
+      `[0, ${selectionEnd}) 선택 구간에서 유효한 Purged Walk-Forward 폴드를 1개도 구성할 수 없습니다.`,
+      {
+        trainStart: 0,
+        trainEnd: Math.max(0, minTrainBars - purgeBars),
+        selectionOosStart: 0,
+        selectionOosEnd: 0,
+        holdoutStart,
+        holdoutEnd,
+      },
+    );
+  }
+
+  // trainEnd는 folds[0].trainEnd로 불변 고정 — OOS 시작점(folds[0].testStart) 침범 절대 금지
+  const trainCutEnd = folds[0].trainEnd;
+  const selectionOosStart = folds[0].testStart;
+  const selectionOosEnd = folds[folds.length - 1].testEnd;
+  const splitBoundaries: GuardrailSplitBoundaries = {
+    trainStart: 0,
+    trainEnd: trainCutEnd,
+    selectionOosStart,
+    selectionOosEnd,
+    holdoutStart,
+    holdoutEnd,
+  };
+
+  const minRequiredTrainBars = warmup + MIN_TRAIN_POST_WARMUP_BARS;
+  if (trainCutEnd < minRequiredTrainBars) {
+    return rejectInsufficient(
+      `학습 구간 길이(${trainCutEnd}봉)가 워밍업(${warmup}봉) + 최소 학습 봉(${MIN_TRAIN_POST_WARMUP_BARS}봉) = ${minRequiredTrainBars}봉보다 짧아 OOS 침범 없이 유도를 수행할 수 없습니다.`,
+      splitBoundaries,
+    );
+  }
+  if (holdoutStart < warmup || holdoutEnd - holdoutStart < MIN_HOLDOUT_BARS) {
+    return rejectInsufficient(
+      `봉인 홀드아웃 구간([${holdoutStart}, ${holdoutEnd}))이 워밍업 또는 최소 평가 길이를 수용할 수 없습니다.`,
+      splitBoundaries,
+    );
+  }
+
+  // 선택·탐색·가지치기는 오직 [0, holdoutStart) 슬라이스만 접근(홀드아웃 물리 격리)
+  const selectionUniverse = sliceUniverseByIndex(universe, 0, holdoutStart);
+  const trainUniverse = sliceUniverseByIndex(selectionUniverse, 0, trainCutEnd);
+  const wfSelectionSpec = {
+    minTrainBars,
+    testBars,
+    stepBars: testBars,
+    purgeBars,
+    embargoBars,
+    holdoutBars: 0,
+  };
+
+  // LOO 가지치기용 예산 사전 예약(예산 소진으로 LOO가 생략되지 않도록 구조적 보장)
+  const reservedForLoo = Math.min(maxRules, Math.max(1, maxTrials - 3));
+  const searchBudgetCap = maxTrials - reservedForLoo;
+  const oosSelectionReserve = Math.min(maxRules, Math.max(2, Math.floor((searchBudgetCap - 1) / 2)));
+  const trainScreenCap = Math.max(1, searchBudgetCap - oosSelectionReserve);
 
   let trialsConsumed = 0;
+  let candidateRulesTested = 0;
 
-  // 1단계: 무제한(U팔) 학습 실행 및 실패 부검
+  // 1단계: 무제한(U팔) 학습 구간 실행 및 실패 부검
   const genomeU = withRiskPolicy(baseGenome, { unconstrained: true, rules: [] });
   const trainSimU = simulateStrategy(trainUniverse, genomeU, {
     initialCapital: config.initialCapital,
@@ -294,13 +434,11 @@ export function induceGuardrails(
   const autopsy = autopsySimulationFailures(trainSimU, trainUniverse);
   const baseTrainStats = computeDrawdownAndCvar(trainSimU.dailyReturns);
 
-  // 2단계: 실패 군집 서명 기반 후보 격자 수집 및 학습 폴드 평가
+  // 2단계: 실패 군집 서명 기반 후보 격자 수집 및 학습 구간 평가(예산 상한 준수)
   const candidatePool: AdaptiveGuardrailRule[] = [];
   const seenSig = new Set<string>();
   const targetClusters: FailureClusterId[] =
-    autopsy.clusters.length > 0
-      ? autopsy.clusters.map((c) => c.id)
-      : ['DD_CLUST', 'TAIL'];
+    autopsy.clusters.length > 0 ? autopsy.clusters.map((c) => c.id) : ['DD_CLUST', 'TAIL'];
 
   for (const cid of targetClusters) {
     for (const rule of buildCandidateGuardrailsForCluster(cid)) {
@@ -319,13 +457,19 @@ export function induceGuardrails(
   const rankedCandidates: ScoredCandidate[] = [];
 
   for (const candidate of candidatePool) {
-    if (trialsConsumed >= maxTrials) break;
+    if (trialsConsumed >= trainScreenCap) break;
     const candGenome = withRiskPolicy(baseGenome, { unconstrained: false, rules: [candidate] });
+    // 후보 규칙의 워밍업이 고정된 학습 창 또는 홀드아웃 전 워밍업을 초과하면 학습 창을 확장하지 않고 건너뜀
+    const candWarmup = genomeWarmup(candGenome);
+    if (candWarmup >= trainUniverse.dates.length || candWarmup > holdoutStart) continue;
+
     const candTrainSim = simulateStrategy(trainUniverse, candGenome, {
       initialCapital: config.initialCapital,
       friction: config.friction,
     });
     trialsConsumed += 1;
+    candidateRulesTested += 1;
+
     const st = computeDrawdownAndCvar(candTrainSim.dailyReturns);
     const mddGain = baseTrainStats.maxDrawdown - st.maxDrawdown;
     const cvarGain = baseTrainStats.cvar95 - st.cvar95;
@@ -337,43 +481,59 @@ export function induceGuardrails(
   }
   rankedCandidates.sort((a, b) => b.trainScoreGain - a.trainScoreGain);
 
-  // 3단계: OOS 폴드 Paired Block Bootstrap 기반 채택 검증
-  const evaluateOosReturns = (rules: readonly AdaptiveGuardrailRule[]): number[] => {
+  // 3단계: Selection-OOS 폴드 Paired Block Bootstrap(date 키 교집합 정렬) 기반 채택 검증
+  interface DatedOosSeries {
+    dates: string[];
+    returns: number[];
+  }
+  const selectionOosCache = new Map<string, DatedOosSeries>();
+  const evaluateSelectionOos = (
+    rules: readonly AdaptiveGuardrailRule[],
+    countTrial: boolean,
+  ): DatedOosSeries => {
+    const key = ruleSetKey(rules);
+    const cached = selectionOosCache.get(key);
+    if (cached) return cached;
+
     const g = withRiskPolicy(baseGenome, {
       unconstrained: rules.length === 0,
       rules: structuredClone(rules) as AdaptiveGuardrailRule[],
     });
-    if (folds.length > 0) {
-      const wf = runWalkForwardEvaluation(universe, g, wfSpec, {
-        initialCapital: config.initialCapital,
-        friction: config.friction,
-      });
-      return wf.combinedOosReturns;
-    }
-    const sim = simulateStrategy(universe, g, {
+    const wf = runWalkForwardEvaluation(selectionUniverse, g, wfSelectionSpec, {
       initialCapital: config.initialCapital,
       friction: config.friction,
-      evalStartIndex: Math.max(warmup, trainCutEnd),
     });
-    return sim.dailyReturns;
+    if (countTrial) trialsConsumed += 1;
+    const out: DatedOosSeries = {
+      dates: wf.combinedOosDates,
+      returns: wf.combinedOosReturns,
+    };
+    selectionOosCache.set(key, out);
+    return out;
   };
 
-  const baseOosReturns = evaluateOosReturns([]);
+  const baseOos = evaluateSelectionOos([], false);
   let currentRules: AdaptiveGuardrailRule[] = [];
-  let currentOosReturns = baseOosReturns;
-  const candidateEvidence = new Map<string, GuardrailEvidence>();
+  let currentOos = baseOos;
 
   const topToValidate = rankedCandidates.slice(0, Math.min(10, rankedCandidates.length));
   for (const item of topToValidate) {
-    if (currentRules.length >= maxRules || trialsConsumed >= maxTrials) break;
+    if (currentRules.length >= maxRules) break;
+    // 후보 1건 OOS 검증(1 trial) 후 LOO 가지치기(채택될 최대 규칙 수)에 필요한 예산을 항상 예약 유지
+    const minNeededAfterStep = currentRules.length + 1;
+    if (trialsConsumed + 1 + minNeededAfterStep > maxTrials || trialsConsumed >= searchBudgetCap) {
+      break;
+    }
     if (currentRules.some((r) => r.kind === item.rule.kind)) continue;
 
     const nextRules = [...currentRules, item.rule];
-    const nextOosReturns = evaluateOosReturns(nextRules);
-    trialsConsumed += 1;
+    const nextOos = evaluateSelectionOos(nextRules, true);
+    if (nextOos.dates.length === 0 || currentOos.dates.length === 0) continue;
 
-    const paired = comparePairedReturnSeries(nextOosReturns, currentOosReturns, {
-      seed: `${seed}::oos::${item.rule.kind}::${trialsConsumed}`,
+    const paired = comparePairedReturnSeries(nextOos.returns, currentOos.returns, {
+      datesA: nextOos.dates,
+      datesB: currentOos.dates,
+      seed: `${seed}::selection_oos::${item.rule.kind}::${trialsConsumed}`,
       bootstrapB,
       avgBlockLength: config.avgBlockLength,
       numTrialsForDsr: priorTrials + trialsConsumed,
@@ -398,9 +558,10 @@ export function induceGuardrails(
         deltaMean: bestRiskCi.ci.mean,
         ciLow: bestRiskCi.ci.ciLow,
         ciHigh: bestRiskCi.ci.ciHigh,
-        folds: Math.max(1, folds.length),
+        folds: folds.length,
         bootstrapB,
         datasetSha,
+        split: 'selection_oos',
       };
       const adoptedRule: AdaptiveGuardrailRule = {
         ...structuredClone(item.rule),
@@ -411,66 +572,98 @@ export function induceGuardrails(
         },
       };
       currentRules = [...currentRules, adoptedRule];
-      currentOosReturns = nextOosReturns;
-      candidateEvidence.set(ruleSignature(adoptedRule), evidence);
+      currentOos = nextOos;
     }
   }
 
-  // 4단계: Leave-One-Out Ablation 가지치기(제거해도 악화되지 않는 규칙 삭제)
+  // 4단계: 예약 예산으로 Leave-One-Out Ablation 가지치기(Selection-OOS 전용)
   const prunedRules: AdaptiveGuardrailRule[] = [];
   if (currentRules.length > 0) {
     let survivors = [...currentRules];
-    let survivorOos = currentOosReturns;
-    let i = 0;
-    while (i < survivors.length && trialsConsumed < maxTrials) {
+    let survivorOos = currentOos;
+
+    let changed = true;
+    while (changed && survivors.length > 0) {
+      changed = false;
+      for (let i = 0; i < survivors.length; i++) {
+        const target = survivors[i];
+        const without = survivors.filter((_, idx) => idx !== i);
+        const alreadyCached = selectionOosCache.has(ruleSetKey(without));
+        if (!alreadyCached && trialsConsumed >= maxTrials) {
+          break;
+        }
+        const withoutOos =
+          without.length === 0 ? baseOos : evaluateSelectionOos(without, true);
+
+        const fullStats = computeDrawdownAndCvar(survivorOos.returns);
+        const withoutStats = computeDrawdownAndCvar(withoutOos.returns);
+
+        const noWorsening =
+          withoutStats.maxDrawdown <= fullStats.maxDrawdown + 1e-6 &&
+          withoutStats.cvar95 <= fullStats.cvar95 + 1e-6 &&
+          withoutStats.calmar >= fullStats.calmar - 1e-6;
+
+        if (noWorsening) {
+          prunedRules.push(target);
+          survivors = without;
+          survivorOos = withoutOos;
+          changed = true;
+          break;
+        }
+      }
+    }
+
+    // 최종 생존 규칙 세트 대비 LOO 제거 CI와 split: 'selection_oos'를 모든 생존 규칙에 기록
+    const finalizedSurvivors: AdaptiveGuardrailRule[] = [];
+    for (let i = 0; i < survivors.length; i++) {
       const target = survivors[i];
-      const without = survivors.filter((_, idx) => idx !== i);
-      const withoutOos = without.length === 0 ? baseOosReturns : evaluateOosReturns(without);
-      trialsConsumed += 1;
+      const withoutFinal = survivors.filter((_, idx) => idx !== i);
+      const withoutFinalOos =
+        withoutFinal.length === 0 ? baseOos : evaluateSelectionOos(withoutFinal, true);
 
-      const fullStats = computeDrawdownAndCvar(survivorOos);
-      const withoutStats = computeDrawdownAndCvar(withoutOos);
-
-      // 제거해도 MDD, CVaR95, Calmar 어느 것도 악화되지 않으면 불필요 규칙으로 가지치기
-      const noWorsening =
-        withoutStats.maxDrawdown <= fullStats.maxDrawdown + 1e-6 &&
-        withoutStats.cvar95 <= fullStats.cvar95 + 1e-6 &&
-        withoutStats.calmar >= fullStats.calmar - 1e-6;
-
-      if (noWorsening) {
-        prunedRules.push(target);
-        survivors = without;
-        survivorOos = withoutOos;
-      } else {
-        // 생존 규칙의 근거 원장 갱신(전체 vs 제거 비교 기준)
-        const pairedVsWithout = comparePairedReturnSeries(survivorOos, withoutOos, {
-          seed: `${seed}::loo::${target.kind}::${i}`,
+      const pairedVsWithout = comparePairedReturnSeries(
+        survivorOos.returns,
+        withoutFinalOos.returns,
+        {
+          datesA: survivorOos.dates,
+          datesB: withoutFinalOos.dates,
+          seed: `${seed}::loo_final::${target.kind}::${i}`,
           bootstrapB,
           avgBlockLength: config.avgBlockLength,
           numTrialsForDsr: priorTrials + trialsConsumed,
-        });
-        const existingEv = candidateEvidence.get(ruleSignature(target));
-        const ev: GuardrailEvidence = existingEv ?? {
-          metric: 'maxDrawdown',
-          deltaMean: pairedVsWithout.mddImprovement.mean,
-          ciLow: pairedVsWithout.mddImprovement.ciLow,
-          ciHigh: pairedVsWithout.mddImprovement.ciHigh,
-          folds: Math.max(1, folds.length),
-          bootstrapB,
-          datasetSha,
-        };
-        survivors[i] = {
-          ...structuredClone(target),
-          provenance: {
-            origin: 'ablated_survivor',
-            failureClusterId: target.provenance.failureClusterId,
-            evidence: ev,
-          },
-        };
-        i += 1;
-      }
+        },
+      );
+
+      const chosen =
+        pairedVsWithout.mddImprovement.mean > 0 &&
+        pairedVsWithout.mddImprovement.ciLow >= pairedVsWithout.cvar95Improvement.ciLow
+          ? { metric: 'maxDrawdown' as const, ci: pairedVsWithout.mddImprovement }
+          : pairedVsWithout.cvar95Improvement.mean > 0
+            ? { metric: 'cvar95' as const, ci: pairedVsWithout.cvar95Improvement }
+            : { metric: 'calmar' as const, ci: pairedVsWithout.calmar };
+
+      const looEvidence: GuardrailEvidence = {
+        metric: chosen.metric,
+        deltaMean: chosen.ci.mean,
+        ciLow: chosen.ci.ciLow,
+        ciHigh: chosen.ci.ciHigh,
+        folds: folds.length,
+        bootstrapB,
+        datasetSha,
+        split: 'selection_oos',
+      };
+
+      finalizedSurvivors.push({
+        ...structuredClone(target),
+        provenance: {
+          origin: 'ablated_survivor',
+          failureClusterId: target.provenance.failureClusterId,
+          evidence: looEvidence,
+        },
+      });
     }
-    currentRules = survivors;
+
+    currentRules = finalizedSurvivors;
   }
 
   const unconstrainedWinner = currentRules.length === 0;
@@ -478,31 +671,43 @@ export function induceGuardrails(
     ? { unconstrained: true, rules: [] }
     : { unconstrained: false, rules: currentRules };
 
-  // 5단계: 최종 U / H / E 3팔 Paired Ablation 리포트 생성
+  // 5단계: 선택·가지치기에 전혀 쓰지 않은 [holdoutStart, holdoutEnd) 봉인 평가 구간에서만 최종 U/H/E 비교 실행
+  const manualRisk = config.manualPresetRisk ?? DEFAULT_MANUAL_PRESET_RISK;
+  const maxArmWarmup = Math.max(
+    warmup,
+    genomeWarmup(withRiskPolicy(baseGenome, manualRisk)),
+    genomeWarmup(withRiskPolicy(baseGenome, adoptedPolicy)),
+  );
+  const holdoutPrefixStart = Math.max(0, holdoutStart - maxArmWarmup - 1);
+  const holdoutEvalUniverse = sliceUniverseByIndex(universe, holdoutPrefixStart, holdoutEnd);
+  const localHoldoutEvalStart = holdoutStart - holdoutPrefixStart;
+
   const ablationReport = runPairedAblation({
-    universe,
+    universe: holdoutEvalUniverse,
     baseGenome,
-    manualPresetRisk: config.manualPresetRisk ?? DEFAULT_MANUAL_PRESET_RISK,
+    manualPresetRisk: manualRisk,
     evolvedRisk: adoptedPolicy,
     initialCapital: config.initialCapital,
     friction: config.friction,
-    seed: `${seed}::final_uhe`,
+    seed: `${seed}::final_uhe_holdout`,
     bootstrapB,
     avgBlockLength: config.avgBlockLength,
     nBudget: trialsConsumed,
     nCumulative: priorTrials + trialsConsumed,
-    evalStartIndex: folds.length > 0 ? folds[0].testStart : undefined,
+    evalStartIndex: localHoldoutEvalStart,
   });
 
   return {
+    status: 'ok',
     unconstrainedWinner,
     adoptedPolicy,
-    candidateRulesTested: candidatePool.length,
+    candidateRulesTested,
     trialsConsumed,
     prunedRules,
     autopsy,
     ablationReport,
-    oosFoldsUsed: Math.max(1, folds.length),
+    oosFoldsUsed: folds.length,
     datasetSha,
+    splitBoundaries,
   };
 }
