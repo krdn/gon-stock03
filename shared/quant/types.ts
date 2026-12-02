@@ -808,9 +808,9 @@ export interface PromotionGuardInput {
   holdoutDays: number;
   /** 실행일 원가격/조정계수·KRX 호가/가격제한/세금 대조 증거 객체(필수). */
   rawExecutionEvidence?: RawExecutionEvidence;
-  /** 평가 구간 총 체결 건수(선택: 미지정 시 evalTrades 길이, 둘 다 미지정 시 최소 10건 표본 요구). */
+  /** 평가 구간 총 체결 건수(선택: 지정 시 evalTrades.length와 정확히 일치해야 함). */
   evalTradeCount?: number;
-  /** 평가 구간 체결 목록((date, code, side) 대조 검증용, 선택). */
+  /** 평가 구간 체결 목록((date, code, side) 실대조 및 자기신고 재검산 필수). */
   evalTrades?: readonly ExecutionTradeRef[];
   /** 레거시 불리언 플래그(단독 true로는 우회 불가하며 rawExecutionEvidence 실검증 통과가 필수). */
   rawExecutionCheckPassed?: boolean;

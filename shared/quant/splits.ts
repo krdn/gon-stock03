@@ -10,7 +10,7 @@
  * - PromotionGuard는 완전 Fail-Closed로 observed_daily_adjusted 화이트리스트, split 정합성,
  *   구조화된 rawExecutionEvidence(friction.ts 연동), riskHalted === false 및 primaryReason 우선순위를 강제한다.
  */
-import { verifyRawExecutionEvidence } from './friction.ts';
+import { MIN_RAW_EXECUTION_SAMPLES, verifyRawExecutionEvidence } from './friction.ts';
 import { computeDeflatedSharpeRatio, computeDrawdownAndCvar } from './metrics.ts';
 import { genomeWarmup } from './signals.ts';
 import { simulateStrategy } from './simulator.ts';
@@ -620,13 +620,65 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
   const minTradeDays = resolveIntFloor(input.minTradeDays, DEFAULT_PROMO_MIN_TRADE_DAYS);
   const minExposure = resolveRatioFloor(input.minExposure, DEFAULT_PROMO_MIN_EXPOSURE);
 
-  // 7. 구조화된 실행일 원가격/조정계수 + 최소 표본/평가 체결 실대조 + KRX 호가·가격제한·세금 검증
+  // 7. evalTrades 필수화 + 자기신고(independentRoundTrips/distinctTradeDays/evalTradeCount) 실대조 + 원가격/KRX 물리 검증
   const rawExecutionVerification = verifyRawExecutionEvidence(input.rawExecutionEvidence, {
     evalTradeCount: input.evalTradeCount,
     evalTrades: input.evalTrades,
   });
-  if (!rawExecutionVerification.passed || input.rawExecutionCheckPassed === false) {
+
+  let evalTradesUsable = Array.isArray(input.evalTrades) && input.evalTrades.length > 0;
+  let evalBuyCount = 0;
+  let evalSellCount = 0;
+  const evalDistinctDateSet = new Set<string>();
+  if (evalTradesUsable) {
+    for (const tr of input.evalTrades!) {
+      if (
+        !tr ||
+        typeof tr !== 'object' ||
+        typeof tr.date !== 'string' ||
+        tr.date.trim().length === 0 ||
+        typeof tr.code !== 'string' ||
+        tr.code.trim().length === 0 ||
+        (tr.side !== 'buy' && tr.side !== 'sell')
+      ) {
+        evalTradesUsable = false;
+        break;
+      }
+      evalDistinctDateSet.add(tr.date);
+      if (tr.side === 'buy') evalBuyCount += 1;
+      else evalSellCount += 1;
+    }
+  }
+
+  const evalTotalTradeCount = evalTradesUsable ? input.evalTrades!.length : 0;
+  const evalDistinctTradeDays = evalTradesUsable ? evalDistinctDateSet.size : 0;
+  const minMatchedSamples = Math.min(MIN_RAW_EXECUTION_SAMPLES, evalTotalTradeCount);
+
+  if (
+    !evalTradesUsable ||
+    !rawExecutionVerification.passed ||
+    rawExecutionVerification.matchedEvalTradeCount < minMatchedSamples ||
+    rawExecutionVerification.matchedEvalTradeCount < 1 ||
+    input.rawExecutionCheckPassed === false
+  ) {
     pushReason('MISSING_RAW_EXECUTION_BASIS');
+  }
+
+  if (evalTradesUsable) {
+    if (input.evalTradeCount !== undefined && input.evalTradeCount !== evalTotalTradeCount) {
+      pushReason('MISSING_RAW_EXECUTION_BASIS');
+    }
+    if (
+      roundTripsValid &&
+      (evalTotalTradeCount < input.independentRoundTrips * 2 ||
+        evalBuyCount < input.independentRoundTrips ||
+        evalSellCount < input.independentRoundTrips)
+    ) {
+      pushReason('MISSING_RAW_EXECUTION_BASIS');
+    }
+    if (tradeDaysValid && evalDistinctTradeDays < input.distinctTradeDays) {
+      pushReason('MISSING_RAW_EXECUTION_BASIS');
+    }
   }
 
   // 8. 긴급정지(riskHalted !== false 모두 거부) 및 C군 Hard Gate
@@ -645,11 +697,22 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
     pushReason('LOW_OOS_POSITIVE_FOLD_RATIO');
   }
 
-  // 10. 최소 활동성 및 비용×2 스트레스 검증
-  if (!roundTripsValid || input.independentRoundTrips < minRoundTrips) {
+  // 10. 최소 활동성(자기신고 및 evalTrades 실측 재검산 동시 충족) 및 비용×2 스트레스 검증
+  if (
+    !roundTripsValid ||
+    input.independentRoundTrips < minRoundTrips ||
+    (evalTradesUsable &&
+      (evalTotalTradeCount < minRoundTrips * 2 ||
+        evalBuyCount < minRoundTrips ||
+        evalSellCount < minRoundTrips))
+  ) {
     pushReason('MIN_ROUND_TRIPS');
   }
-  if (!tradeDaysValid || input.distinctTradeDays < minTradeDays) {
+  if (
+    !tradeDaysValid ||
+    input.distinctTradeDays < minTradeDays ||
+    (evalTradesUsable && evalDistinctTradeDays < minTradeDays)
+  ) {
     pushReason('MIN_TRADE_DAYS');
   }
   if (!exposureInRange || input.timeWeightedExposure < minExposure) {

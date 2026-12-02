@@ -61,6 +61,9 @@ interface PositionBook {
 
 const INVARIANT_EPS = 1e-6;
 
+/** 매도 체결 기록의 realizedPnl 독립 재생 대조 허용 오차(원). */
+const REALIZED_PNL_EPS = 1e-2;
+
 /** 현물 장부 불변식 검산 입력. */
 export interface SpotLedgerInvariantCheckInput {
   cash: number;
@@ -99,6 +102,8 @@ export interface SpotLedgerInvariantCheckResult {
   replayedCash?: number;
   replayedPositions?: Record<string, number>;
   replayedEquity?: number;
+  /** 거래 인덱스별 독립 재생 실현손익(매도 체결만 유한 숫자, 매수는 undefined). */
+  replayedTradeRealizedPnls?: (number | undefined)[];
 }
 
 function toNumericMap(
@@ -132,7 +137,11 @@ export function replaySpotLedgerFromTrades(
   }
 
   let replayCash = input.initialCash;
-  const replayHoldings = new Map<string, number>();
+  const replayBook = new Map<
+    string,
+    { qty: number; avgPrice: number; unamortizedEntryFee: number }
+  >();
+  const replayedTradeRealizedPnls: (number | undefined)[] = new Array(input.trades.length);
   let replayCommission = 0;
   let replayTax = 0;
   let replaySlippage = 0;
@@ -203,13 +212,20 @@ export function replaySpotLedgerFromTrades(
       };
     }
 
-    const prevHeld = replayHoldings.get(tr.code) ?? 0;
+    const prevBook = replayBook.get(tr.code) ?? { qty: 0, avgPrice: 0, unamortizedEntryFee: 0 };
+    const prevHeld = prevBook.qty;
     const prevCash = replayCash;
     if (tr.side === 'buy') {
       if (c.tax > INVARIANT_EPS) {
         return {
           ok: false,
           reason: `독립 원장 재검산 실패(${tag}): 매수 체결에 매도세(${c.tax})가 기록되었습니다.`,
+        };
+      }
+      if (tr.realizedPnl !== undefined) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패(${tag}): 매수 체결에 realizedPnl(${String(tr.realizedPnl)})이 기록되었습니다.`,
         };
       }
       const outlay = tr.notional + c.commission;
@@ -228,7 +244,17 @@ export function replaySpotLedgerFromTrades(
           reason: `독립 원장 재검산 실패(${tag}): 매수 후 보유 수량 불일치(recorded=${tr.positionAfter}, expected=${nextHeld}).`,
         };
       }
-      replayHoldings.set(tr.code, nextHeld);
+      const nextAvgPrice =
+        prevHeld === 0
+          ? tr.fillPrice
+          : (prevHeld * prevBook.avgPrice + tr.notional) / nextHeld;
+      const nextEntryFee = prevBook.unamortizedEntryFee + c.commission;
+      replayBook.set(tr.code, {
+        qty: nextHeld,
+        avgPrice: nextAvgPrice,
+        unamortizedEntryFee: nextEntryFee,
+      });
+      replayedTradeRealizedPnls[idx] = undefined;
     } else if (tr.side === 'sell') {
       if (tr.qty > prevHeld) {
         return {
@@ -237,6 +263,23 @@ export function replaySpotLedgerFromTrades(
         };
       }
       const proceeds = tr.notional - c.commission - c.tax;
+      const allocatedEntryFee =
+        tr.qty === prevHeld
+          ? prevBook.unamortizedEntryFee
+          : prevBook.unamortizedEntryFee * (tr.qty / prevHeld);
+      const expectedCostBasis = prevBook.avgPrice * tr.qty + allocatedEntryFee;
+      const expectedRealizedPnl = proceeds - expectedCostBasis;
+      if (
+        tr.realizedPnl === undefined ||
+        !Number.isFinite(tr.realizedPnl) ||
+        Math.abs(tr.realizedPnl - expectedRealizedPnl) > REALIZED_PNL_EPS
+      ) {
+        return {
+          ok: false,
+          reason: `독립 원장 재검산 실패(${tag}): 매도 실현손익(realizedPnl) 불일치(recorded=${String(tr.realizedPnl)}, expected=${expectedRealizedPnl}).`,
+        };
+      }
+
       replayCash = prevCash + proceeds;
       const nextHeld = prevHeld - tr.qty;
       if (tr.positionAfter !== nextHeld) {
@@ -245,7 +288,16 @@ export function replaySpotLedgerFromTrades(
           reason: `독립 원장 재검산 실패(${tag}): 매도 후 보유 수량 불일치(recorded=${tr.positionAfter}, expected=${nextHeld}).`,
         };
       }
-      replayHoldings.set(tr.code, nextHeld);
+      if (nextHeld === 0) {
+        replayBook.set(tr.code, { qty: 0, avgPrice: 0, unamortizedEntryFee: 0 });
+      } else {
+        replayBook.set(tr.code, {
+          qty: nextHeld,
+          avgPrice: prevBook.avgPrice,
+          unamortizedEntryFee: Math.max(0, prevBook.unamortizedEntryFee - allocatedEntryFee),
+        });
+      }
+      replayedTradeRealizedPnls[idx] = expectedRealizedPnl;
     } else {
       return {
         ok: false,
@@ -308,9 +360,9 @@ export function replaySpotLedgerFromTrades(
 
   const expectedPosMap = toNumericMap(input.expectedPositions);
   if (expectedPosMap !== undefined) {
-    const allCodes = new Set<string>([...replayHoldings.keys(), ...expectedPosMap.keys()]);
+    const allCodes = new Set<string>([...replayBook.keys(), ...expectedPosMap.keys()]);
     for (const code of allCodes) {
-      const rq = replayHoldings.get(code) ?? 0;
+      const rq = replayBook.get(code)?.qty ?? 0;
       const eq = expectedPosMap.get(code) ?? 0;
       if (!Number.isInteger(eq) || eq < 0 || rq !== eq) {
         return {
@@ -322,15 +374,16 @@ export function replaySpotLedgerFromTrades(
   }
 
   const replayedPositionsObj: Record<string, number> = {};
-  for (const [code, q] of replayHoldings) {
-    if (q > 0) replayedPositionsObj[code] = q;
+  for (const [code, book] of replayBook) {
+    if (book.qty > 0) replayedPositionsObj[code] = book.qty;
   }
 
   let replayedEquity: number | undefined;
   const markMap = toNumericMap(input.finalMarkPrices);
   if (markMap !== undefined) {
     let marketValue = 0;
-    for (const [code, q] of replayHoldings) {
+    for (const [code, book] of replayBook) {
+      const q = book.qty;
       if (q <= 0) continue;
       const px = markMap.get(code);
       if (px === undefined || !Number.isFinite(px) || px <= 0) {
@@ -369,6 +422,7 @@ export function replaySpotLedgerFromTrades(
     ok: true,
     replayedCash: replayCash,
     replayedPositions: replayedPositionsObj,
+    replayedTradeRealizedPnls,
     ...(replayedEquity !== undefined ? { replayedEquity } : {}),
   };
 }
@@ -634,6 +688,21 @@ export function simulateStrategy(
     throw new Error('초기 자본은 양의 유한 숫자여야 합니다.');
   }
 
+  if (
+    options.parityExecution !== undefined &&
+    options.parityExecution !== 'open' &&
+    options.parityExecution !== 'close'
+  ) {
+    throw new Error(
+      `유효하지 않은 parityExecution 옵션입니다(${String(options.parityExecution)}). 'open' 또는 'close'만 허용됩니다.`,
+    );
+  }
+  if (genome.signal.kind === 'volatility_breakout' && options.parityExecution !== undefined) {
+    throw new Error(
+      `실행 타이밍 비호환: volatility_breakout 신호는 장중 돌파(intraday_breakout) 전용이므로 parityExecution('${options.parityExecution}')과 함께 실행할 수 없습니다.`,
+    );
+  }
+
   const parityMode = options.parityMode === true;
   const frictionConfig: FrictionConfig = parityMode
     ? resolveFrictionConfig({
@@ -653,10 +722,10 @@ export function simulateStrategy(
     ? `parity-flat-bps:${options.parityFeeBps ?? 0}:${options.paritySlippageBps ?? 0}`
     : computeFrictionVersion(frictionConfig);
 
-  // B군 표준 시뮬레이션에서는 항상 20일 이상 표준 ADV 상한을 적용(단, frictionConfig 스냅샷은 원본 유지해 평가 단계에서 FRICTION_RELAXED도 차단)
-  const effectiveAdvLookback =
-    Number.isInteger(frictionConfig.advLookback) &&
-    frictionConfig.advLookback >= DEFAULT_FRICTION_CONFIG.advLookback
+  // 커스텀 advLookback 지정 시에도 B군 마찰 상한에는 항상 ADV20 절대 상한(Math.min(advCustom, adv20))을 병행 강제
+  // (frictionConfig 스냅샷은 원본 유지해 평가 단계에서 advLookback !== 20을 FRICTION_RELAXED로도 차단)
+  const customAdvLookback =
+    Number.isInteger(frictionConfig.advLookback) && frictionConfig.advLookback >= 1
       ? frictionConfig.advLookback
       : DEFAULT_FRICTION_CONFIG.advLookback;
 
@@ -712,6 +781,22 @@ export function simulateStrategy(
       sum += bars[k].close * bars[k].volume;
     }
     return sum / (end + 1);
+  };
+
+  /**
+   * B군 마찰 참여율 상한 및 시장 충격 계산용 인과적 ADV(원)를 반환한다.
+   * 커스텀 advLookback(예: 60일 또는 1일)을 지정하더라도 유동성 급감 봉에서 장기 평균으로 상한이 부풀려지지 않도록
+   * 항상 ADV20 절대 상한 Math.min(advCustom, adv20)을 병행 강제한다.
+   */
+  const getBPhysicsAdvNotional = (code: string, t: number): number => {
+    const adv20 = getEffectiveAdvNotional(code, DEFAULT_FRICTION_CONFIG.advLookback, t);
+    if (customAdvLookback === DEFAULT_FRICTION_CONFIG.advLookback) {
+      return adv20;
+    }
+    const advCustom = getEffectiveAdvNotional(code, customAdvLookback, t);
+    if (!Number.isFinite(advCustom) || advCustom < 0) return adv20;
+    if (!Number.isFinite(adv20) || adv20 <= 0) return 0;
+    return Math.min(advCustom, adv20);
   };
 
   const activeRules: readonly AdaptiveGuardrailRule[] = genome.risk.unconstrained
@@ -874,7 +959,7 @@ export function simulateStrategy(
       };
     } else {
       const dailyVol = t >= 0 ? cache.rollingVol(frictionConfig.volLookback, false)[t] : 0.02;
-      const advNotional = getEffectiveAdvNotional(code, effectiveAdvLookback, t);
+      const advNotional = getBPhysicsAdvNotional(code, t);
 
       // 2) B군 물리 ADV 참여율 상한 적용(기본 ADV20의 20% 초과 수량 상한 절사)
       if (frictionConfig.maxAdvParticipation > 0) {
@@ -1235,7 +1320,7 @@ export function simulateStrategy(
       return parityUnitsAt(budget, price, feeBps);
     }
     const dailyVol = t >= 0 ? cache.rollingVol(frictionConfig.volLookback, false)[t] : 0.02;
-    const advNotional = getEffectiveAdvNotional(code, effectiveAdvLookback, t);
+    const advNotional = getBPhysicsAdvNotional(code, t);
     return affordableUnitsBPhysics({
       budget,
       referencePrice,

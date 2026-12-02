@@ -373,21 +373,30 @@ export function computeDrawdownAndCvar(dailyReturns: readonly number[]): {
 
 /**
  * 동일 포지션 분할 주문을 합산하여 평가 창(bar >= evalStartIndex) 내 독립 왕복 거래 수
- * (0 → >0 → 0 완결 기준)를 집계한다.
+ * (0 → >0 → 0 완결 기준)와 독립 재생 실현손익 기반 에피소드 손익을 집계한다.
  * - evalStartIndex 이전(trade.bar < evalStartIndex) 체결 이력에서 종목별 초기 보유 수량을 복원하여,
  *   평가 창 진입 전부터 이미 보유 중이던 포지션에 추가 매수 후 전량 청산하는 경우는 신규 독립 왕복으로 세지 않는다.
  * - 기존 보유 포지션이 0으로 완전 청산된 이후 평가 창 내에서 새로 0 → >0 진입하여 0으로 닫힌 에피소드만 1회 카운트한다.
+ * - 입력 trade.realizedPnl을 무비판적으로 신뢰하지 않고 독립 재생된 실현손익(또는 가중평균 원가·안분 진입수수료·청산비용 재계산)만 사용한다.
  */
 export function countIndependentRoundTrips(
   trades: readonly TradeRecord[],
   evalStartIndex = 0,
+  replayedRealizedPnls?: readonly (number | undefined)[],
 ): {
   independentRoundTrips: number;
   episodePnls: number[];
 } {
   const stateByCode = new Map<
     string,
-    { holdingQty: number; seen: boolean; openedInEval: boolean; accumPnl: number }
+    {
+      holdingQty: number;
+      avgPrice: number;
+      unamortizedEntryFee: number;
+      seen: boolean;
+      openedInEval: boolean;
+      accumPnl: number;
+    }
   >();
 
   // 1) 평가 창 진입 이전(bar < evalStartIndex) 보유 수량 복원
@@ -395,7 +404,14 @@ export function countIndependentRoundTrips(
     if (trade.bar >= evalStartIndex) continue;
     let state = stateByCode.get(trade.code);
     if (!state) {
-      state = { holdingQty: 0, seen: true, openedInEval: false, accumPnl: 0 };
+      state = {
+        holdingQty: 0,
+        avgPrice: 0,
+        unamortizedEntryFee: 0,
+        seen: true,
+        openedInEval: false,
+        accumPnl: 0,
+      };
       stateByCode.set(trade.code, state);
     }
     state.holdingQty = Math.max(0, trade.positionAfter);
@@ -406,7 +422,8 @@ export function countIndependentRoundTrips(
   let completed = 0;
   const episodePnls: number[] = [];
 
-  for (const trade of trades) {
+  for (let idx = 0; idx < trades.length; idx++) {
+    const trade = trades[idx];
     if (trade.bar < evalStartIndex) continue;
     let state = stateByCode.get(trade.code);
     if (!state) {
@@ -415,38 +432,74 @@ export function countIndependentRoundTrips(
         trade.side === 'buy'
           ? Math.max(0, trade.positionAfter - trade.qty)
           : Math.max(0, trade.positionAfter + trade.qty);
-      state = { holdingQty: inferredPrev, seen: true, openedInEval: false, accumPnl: 0 };
+      state = {
+        holdingQty: inferredPrev,
+        avgPrice: 0,
+        unamortizedEntryFee: 0,
+        seen: true,
+        openedInEval: false,
+        accumPnl: 0,
+      };
       stateByCode.set(trade.code, state);
     }
 
     const prevQty = state.holdingQty;
-    if (trade.side === 'buy' && prevQty === 0 && trade.positionAfter > 0 && !state.openedInEval) {
-      state.openedInEval = true;
-      state.accumPnl = 0;
-    }
-    if (trade.realizedPnl !== undefined && state.openedInEval) {
-      state.accumPnl += trade.realizedPnl;
-    }
-    if (trade.side === 'sell' && trade.positionAfter === 0) {
-      if (state.openedInEval) {
-        completed += 1;
-        episodePnls.push(state.accumPnl);
+    const comm =
+      trade.cost && typeof trade.cost === 'object' && Number.isFinite(trade.cost.commission)
+        ? trade.cost.commission
+        : 0;
+    const tax =
+      trade.cost && typeof trade.cost === 'object' && Number.isFinite(trade.cost.tax)
+        ? trade.cost.tax
+        : 0;
+
+    if (trade.side === 'buy') {
+      if (prevQty === 0 && trade.positionAfter > 0 && !state.openedInEval) {
+        state.openedInEval = true;
+        state.accumPnl = 0;
+        state.avgPrice = Number.isFinite(trade.fillPrice) ? trade.fillPrice : 0;
+        state.unamortizedEntryFee = comm;
+      } else if (state.openedInEval && prevQty + trade.qty > 0) {
+        const nextQty = prevQty + trade.qty;
+        const notional = Number.isFinite(trade.notional)
+          ? trade.notional
+          : (Number.isFinite(trade.fillPrice) ? trade.fillPrice : 0) * trade.qty;
+        state.avgPrice = (prevQty * state.avgPrice + notional) / nextQty;
+        state.unamortizedEntryFee += comm;
       }
-      state.openedInEval = false;
-      state.accumPnl = 0;
+    } else if (trade.side === 'sell') {
+      if (state.openedInEval) {
+        const effectivePrev = Math.max(prevQty, trade.qty);
+        const allocatedEntryFee =
+          effectivePrev > 0 && trade.qty < effectivePrev
+            ? state.unamortizedEntryFee * (trade.qty / effectivePrev)
+            : state.unamortizedEntryFee;
+        const replayedPnl = replayedRealizedPnls?.[idx];
+        const pnl =
+          replayedPnl !== undefined && Number.isFinite(replayedPnl)
+            ? replayedPnl
+            : (Number.isFinite(trade.notional) ? trade.notional : 0) -
+              comm -
+              tax -
+              (state.avgPrice * trade.qty + allocatedEntryFee);
+        state.unamortizedEntryFee = Math.max(0, state.unamortizedEntryFee - allocatedEntryFee);
+        state.accumPnl += pnl;
+      }
+      if (trade.positionAfter === 0) {
+        if (state.openedInEval) {
+          completed += 1;
+          episodePnls.push(state.accumPnl);
+        }
+        state.openedInEval = false;
+        state.accumPnl = 0;
+        state.avgPrice = 0;
+        state.unamortizedEntryFee = 0;
+      }
     }
     state.holdingQty = Math.max(0, trade.positionAfter);
   }
 
   return { independentRoundTrips: completed, episodePnls };
-}
-
-/**
- * 시뮬레이션 체결 기록의 구조적 현물 장부 불변식을 초기 현금 + TradeRecord[] 기반
- * 독립 shadow 원장 재검산(verifySpotLedgerInvariants)으로 검증한다.
- */
-function checkTradeLedgerIntegrity(sim: SimulationResult): boolean {
-  return verifySpotLedgerInvariants(sim).ok;
 }
 
 /** 전략 평가 추가 옵션. */
@@ -643,6 +696,7 @@ export function evaluateSimulation(
       (t) =>
         !Number.isFinite(t.fillPrice) ||
         !Number.isFinite(t.notional) ||
+        (t.realizedPnl !== undefined && !Number.isFinite(t.realizedPnl)) ||
         !Number.isFinite(t.cost.commission) ||
         !Number.isFinite(t.cost.tax) ||
         !Number.isFinite(t.cost.slippage) ||
@@ -650,6 +704,9 @@ export function evaluateSimulation(
         !Number.isFinite(t.cost.impactBps) ||
         !Number.isFinite(t.cost.spreadBps),
     );
+
+  // 초기 현금 + TradeRecord[] 기반 독립 shadow 원장 및 매도 realizedPnl 전수 재검산
+  const ledgerCheck = verifySpotLedgerInvariants(sim);
 
   const ddStats = computeDrawdownAndCvar(dailyReturns);
   const dsrBudgetRes = computeDeflatedSharpeRatio({
@@ -674,8 +731,12 @@ export function evaluateSimulation(
   const downsideDev = sampleDays > 0 ? Math.sqrt(downsideSqSum / sampleDays) * Math.sqrt(252) : 0;
   const sortino = downsideDev > 1e-12 ? (meanDaily * 252) / downsideDev : (meanDaily > 0 ? 10 : 0);
 
-  // 평가 창(bar >= evalStartIndex) 전용 거래·노출·회전율·비용 지표(진입 전 보유분 복원 포함)
-  const { independentRoundTrips, episodePnls } = countIndependentRoundTrips(sim.trades, evalStartIndex);
+  // 평가 창(bar >= evalStartIndex) 전용 거래·노출·회전율·비용 지표(독립 재생 실현손익만 사용)
+  const { independentRoundTrips, episodePnls } = countIndependentRoundTrips(
+    sim.trades,
+    evalStartIndex,
+    ledgerCheck.replayedTradeRealizedPnls,
+  );
   const distinctTradeDays = new Set(evalTrades.map((t) => t.date)).size;
   const timeWeightedExposure =
     sim.exposureSeries.length > 0
@@ -746,7 +807,7 @@ export function evaluateSimulation(
   if (hasNonFinite) pushFailure('NON_FINITE_VALUE');
   if (dsrInputsInvalid || hasNonFiniteCost || extraMetricOptionInvalid) pushFailure('NON_FINITE_METRIC');
   if (invalidThreshold) pushFailure('INVALID_THRESHOLD');
-  if (!checkTradeLedgerIntegrity(sim)) pushFailure('INVARIANT_VIOLATION');
+  if (!ledgerCheck.ok) pushFailure('INVARIANT_VIOLATION');
   if (
     sim.parityMode === true ||
     hasInvalidTradeFriction ||

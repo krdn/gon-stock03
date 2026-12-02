@@ -115,6 +115,75 @@ function makeValidRawExecutionEvidence(count = 10): RawExecutionEvidence {
   };
 }
 
+/**
+ * PromotionGuard 정상 통과용 일관된 evalTrades · evalTradeCount · rawExecutionEvidence 픽스처 생성 헬퍼.
+ * independentRoundTrips 이상 매수/매도 쌍(>= 2 * roundTrips)과 정확히 distinctDays개의 고유 거래일을 생성하고,
+ * 첫 sampleCount건과 1:1 실대조 일치하는 KRX 원주가 표본을 함께 반환한다.
+ */
+function makeConsistentPromotionExecutionFixture(
+  roundTrips: number,
+  distinctDays: number,
+  sampleCount = 10,
+): {
+  evalTrades: ExecutionTradeRef[];
+  evalTradeCount: number;
+  rawExecutionEvidence: RawExecutionEvidence;
+} {
+  const dates: string[] = [];
+  const cursor = new Date(Date.UTC(2024, 0, 2));
+  while (dates.length < distinctDays) {
+    const day = cursor.getUTCDay();
+    if (day !== 0 && day !== 6) {
+      const y = cursor.getUTCFullYear();
+      const m = String(cursor.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(cursor.getUTCDate()).padStart(2, '0');
+      dates.push(`${y}${m}${d}`);
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+
+  const pairs = Math.max(roundTrips, Math.ceil(distinctDays / 2));
+  const totalTrades = pairs * 2;
+  const evalTrades: ExecutionTradeRef[] = [];
+  for (let idx = 0; idx < totalTrades; idx++) {
+    const isEtf = idx % 3 === 2;
+    const side: 'buy' | 'sell' = idx % 2 === 0 ? 'buy' : 'sell';
+    const date = idx < distinctDays ? dates[idx] : dates[idx % distinctDays];
+    const code = idx < distinctDays ? (isEtf ? '069500' : '005930') : isEtf ? '069500' : '000660';
+    evalTrades.push({ date, code, side });
+  }
+
+  const actualSamples = Math.min(sampleCount, evalTrades.length);
+  const samples = Array.from({ length: actualSamples }, (_, idx) => {
+    const tr = evalTrades[idx];
+    const isEtf = tr.code === '069500';
+    const rawPrice = isEtf ? 36_400 + idx * 5 : 75_000 + idx * 100;
+    const prevRawClose = isEtf ? 36_200 + idx * 5 : 74_800 + idx * 100;
+    const qty = 10 + idx;
+    return {
+      date: tr.date,
+      code: tr.code,
+      side: tr.side,
+      isEtf,
+      rawPrice,
+      adjustedPrice: rawPrice,
+      adjustmentFactor: 1,
+      prevRawClose,
+      qty,
+      reportedSellTax: tr.side === 'sell' ? calcSellTax(rawPrice * qty, isEtf) : 0,
+    };
+  });
+
+  return {
+    evalTrades,
+    evalTradeCount: evalTrades.length,
+    rawExecutionEvidence: {
+      sourceId: 'kis-adjusted-vs-raw-check-v1',
+      samples,
+    },
+  };
+}
+
 /** 단일 종목 바 배열을 UniverseSeries로 래핑한다. */
 function wrapSingleUniverse(
   code: string,
@@ -768,29 +837,33 @@ test('C군 Hard Gate 치팅 방어: 0거래 · 분할체결 부풀리기 · 먼�
   assert.ok(zeroTradesEval.gateFailures.includes('MISSING_COST_BREAKDOWN'));
 
   // 2) 분할체결 부풀리기(동일 포지션 유지 중 10건 분할 매수/매도 후 1회 완결 -> 독립 왕복 1회로 집계)
-  const makeTrade = (bar: number, side: 'buy' | 'sell', qty: number, posAfter: number): TradeRecord => ({
-    bar,
-    date: `202402${String(bar).padStart(2, '0')}`,
-    signalDate: `202402${String(bar - 1).padStart(2, '0')}`,
-    code: '900001',
-    side,
-    qty,
-    referencePrice: 10_000,
-    fillPrice: 10_000,
-    notional: qty * 10_000,
-    cost: {
-      commission: 10,
-      tax: 0,
-      slippage: 5,
-      totalCost: 15,
-      impactBps: 0,
-      spreadBps: 5,
-      frictionVersion: stdFrictionVersion,
-    },
-    reason: 'split-test',
-    positionAfter: posAfter,
-    ...(side === 'sell' ? { realizedPnl: 100 } : {}),
-  });
+  const makeTrade = (bar: number, side: 'buy' | 'sell', qty: number, posAfter: number): TradeRecord => {
+    const fillPrice = side === 'sell' ? 10_120 : 10_000;
+    const referencePrice = side === 'sell' ? 10_125 : 9_995;
+    return {
+      bar,
+      date: `202402${String(bar).padStart(2, '0')}`,
+      signalDate: `202402${String(bar - 1).padStart(2, '0')}`,
+      code: '900001',
+      side,
+      qty,
+      referencePrice,
+      fillPrice,
+      notional: qty * fillPrice,
+      cost: {
+        commission: 10,
+        tax: 0,
+        slippage: 5 * qty,
+        totalCost: 10 + 5 * qty,
+        impactBps: 0,
+        spreadBps: 5,
+        frictionVersion: stdFrictionVersion,
+      },
+      reason: 'split-test',
+      positionAfter: posAfter,
+      ...(side === 'sell' ? { realizedPnl: 100 * qty } : {}),
+    };
+  };
   const splitTrades: TradeRecord[] = [
     makeTrade(21, 'buy', 1, 1),
     makeTrade(22, 'buy', 1, 2),
@@ -1031,7 +1104,7 @@ test('PromotionGuard 전 경계값 테스트(41일 raw · 251일/400일/800일 a
     tradingDays: 800,
     trainDays: 650,
     holdoutDays: 150,
-    rawExecutionEvidence: makeValidRawExecutionEvidence(),
+    ...makeConsistentPromotionExecutionFixture(25, 40, 10),
     riskHalted: false,
     hardGatesPassed: true,
     dsrBudget: 0.99,
@@ -1195,7 +1268,7 @@ test('[회귀 #2 Astra B2 + Opus M5/m1/m2] PromotionGuard 완전 Fail-Closed: �
     tradingDays: 800,
     trainDays: 650,
     holdoutDays: 150,
-    rawExecutionEvidence: makeValidRawExecutionEvidence(),
+    ...makeConsistentPromotionExecutionFixture(20, 30, 10),
     riskHalted: false,
     hardGatesPassed: true,
     dsrBudget: 0.99,
@@ -2372,7 +2445,7 @@ test('[2차 회귀 #2 Astra B2 + Opus M1] evaluateSimulation · evaluatePromotio
     tradingDays: 800,
     trainDays: 650,
     holdoutDays: 150,
-    rawExecutionEvidence: makeValidRawExecutionEvidence(10),
+    ...makeConsistentPromotionExecutionFixture(25, 40, 10),
     riskHalted: false,
     hardGatesPassed: true,
     dsrBudget: 0.99,
@@ -2549,6 +2622,7 @@ test('[2차 회귀 #5 Astra M3] 평가창 진입 전 보유 포지션 추가매�
     side: 'buy' | 'sell',
     qty: number,
     posAfter: number,
+    fillPrice = 10_000,
     realizedPnl?: number,
   ): TradeRecord => ({
     bar,
@@ -2557,9 +2631,9 @@ test('[2차 회귀 #5 Astra M3] 평가창 진입 전 보유 포지션 추가매�
     code: '900001',
     side,
     qty,
-    referencePrice: 10_000,
-    fillPrice: 10_000,
-    notional: qty * 10_000,
+    referencePrice: fillPrice,
+    fillPrice,
+    notional: qty * fillPrice,
     cost: {
       commission: 10,
       tax: 0,
@@ -2575,22 +2649,22 @@ test('[2차 회귀 #5 Astra M3] 평가창 진입 전 보유 포지션 추가매�
   });
 
   // evalStartIndex = 20
-  // bar 10: 평가창 이전 매수 10주 (보유 10)
-  // bar 21: 평가창 내 추가매수 2주 (보유 12) -> 기존 포지션 확장이므로 신규 에피소드 아님!
-  // bar 22: 전량 매도 12주 (보유 0) -> 왕복 카운트 0 유지!
-  // bar 25: 평가창 내 0 -> 5 신규 진입
-  // bar 26: 5 -> 0 완전 청산 -> 왕복 카운트 1!
+  // bar 10: 평가창 이전 매수 10주 @ 10,000 (수수료 10)
+  // bar 21: 평가창 내 추가매수 2주 @ 10,000 (수수료 10, 누적 원가 120,020) -> 기존 포지션 확장이므로 신규 에피소드 아님!
+  // bar 22: 전량 매도 12주 @ 10,050 (수수료 10, 순매도 120,590 -> 실현손익 570) -> 왕복 카운트 0 유지!
+  // bar 25: 평가창 내 0 -> 5 신규 진입 @ 10,000 (수수료 10, 원가 50,010)
+  // bar 26: 5 -> 0 완전 청산 @ 10,064 (수수료 10, 순매도 50,310 -> 실현손익 300) -> 왕복 카운트 1!
   const carryInOnly: TradeRecord[] = [
     mkTr(10, 'buy', 10, 10),
     mkTr(21, 'buy', 2, 12),
-    mkTr(22, 'sell', 12, 0, 500),
+    mkTr(22, 'sell', 12, 0, 10_050, 570),
   ];
   assert.equal(countIndependentRoundTrips(carryInOnly, 20).independentRoundTrips, 0);
 
   const carryInPlusOneFresh: TradeRecord[] = [
     ...carryInOnly,
     mkTr(25, 'buy', 5, 5),
-    mkTr(26, 'sell', 5, 0, 300),
+    mkTr(26, 'sell', 5, 0, 10_064, 300),
   ];
   const counted = countIndependentRoundTrips(carryInPlusOneFresh, 20);
   assert.equal(counted.independentRoundTrips, 1);
@@ -2887,13 +2961,13 @@ test('[2차 회귀 #11 Opus m3] rawExecutionEvidence 최소 표본 수(Math.min(
   assert.equal(promoWithMismatch.eligible, false);
   assert.ok(promoWithMismatch.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
 
+  const consistentPromo20 = makeConsistentPromotionExecutionFixture(20, 25, 10);
   const promoWithFullMatch = evaluatePromotionGuard({
     datasetKind: 'observed_daily_adjusted',
     tradingDays: 800,
     trainDays: 650,
     holdoutDays: 150,
-    rawExecutionEvidence: ev10,
-    evalTrades: evalTrades10,
+    ...consistentPromo20,
     riskHalted: false,
     hardGatesPassed: true,
     dsrBudget: 0.99,
@@ -2970,4 +3044,378 @@ test('[2차 회귀 #12 Opus m5] TradeRecord[] 기반 독립 shadow 원장 재검
     commSyncTampered.evalTotalCost += 500;
   }
   assertTamperCaught(commSyncTampered, 'cost.commission+합계 동시 변조');
+});
+
+// ============================================================================
+// 3차 재감사 최종 초미니 핀셋 보완 4건(Astra R3 B1 · M1 · M2 · M3) 전 반례 회귀 테스트
+// ============================================================================
+
+test('[3차 회귀 #1 Astra R3 B1] evaluatePromotionGuard evalTrades 필수화 · 최소 실대조 표본 강제 · 자기신고 모순 차단', () => {
+  const validFixture = makeConsistentPromotionExecutionFixture(20, 25, 10);
+  const passingBase = {
+    datasetKind: 'observed_daily_adjusted' as const,
+    tradingDays: 800,
+    trainDays: 650,
+    holdoutDays: 150,
+    ...validFixture,
+    riskHalted: false,
+    hardGatesPassed: true,
+    dsrBudget: 0.99,
+    dsrCumulative: 0.96,
+    nBudget: 10,
+    nCumulative: 30,
+    oosPositiveFoldRatio: 0.75,
+    independentRoundTrips: 20,
+    distinctTradeDays: 25,
+    timeWeightedExposure: 0.35,
+    stress2xExpectedReturnPct: 3.5,
+  };
+
+  // 0) 일관된 evalTrades + 10건 실대조 표본 -> 정상 승격 통과 유지
+  const okVerdict = evaluatePromotionGuard(passingBase);
+  assert.equal(okVerdict.eligible, true);
+  assert.equal(okVerdict.recommendedStage, 'paper_probation');
+  assert.equal(okVerdict.rawExecutionVerification.passed, true);
+  assert.equal(okVerdict.rawExecutionVerification.matchedEvalTradeCount, 10);
+
+  // 1) 보고된 핵심 우회 반례: independentRoundTrips=20, distinctTradeDays=25, evalTradeCount=1,
+  //    매수 표본 1건, evalTrades 생략 조합 -> 대조 0건 통과 불가, 반드시 MISSING_RAW_EXECUTION_BASIS 거부
+  const singleBuySample = validFixture.rawExecutionEvidence.samples.find((s) => s.side === 'buy')!;
+  assert.ok(singleBuySample !== undefined);
+  const bypassNoEvalTrades = evaluatePromotionGuard({
+    ...passingBase,
+    evalTrades: undefined,
+    evalTradeCount: 1,
+    rawExecutionEvidence: { samples: [singleBuySample] },
+    independentRoundTrips: 20,
+    distinctTradeDays: 25,
+  });
+  assert.equal(bypassNoEvalTrades.eligible, false);
+  assert.equal(bypassNoEvalTrades.recommendedStage, 'research');
+  assert.ok(bypassNoEvalTrades.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  assert.equal(bypassNoEvalTrades.rawExecutionVerification.passed, false);
+  assert.equal(bypassNoEvalTrades.rawExecutionVerification.matchedEvalTradeCount, 0);
+
+  // 2) 10건 유효 표본이 있더라도 evalTrades 생략 또는 빈 배열이면 즉시 거부(verifyRawExecutionEvidence 포함)
+  const directNoTrades = verifyRawExecutionEvidence(validFixture.rawExecutionEvidence);
+  assert.equal(directNoTrades.passed, false);
+  assert.equal(directNoTrades.matchedEvalTradeCount, 0);
+
+  const missingEvalTrades = evaluatePromotionGuard({
+    ...passingBase,
+    evalTrades: undefined,
+    evalTradeCount: undefined,
+  });
+  assert.equal(missingEvalTrades.eligible, false);
+  assert.ok(missingEvalTrades.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  const emptyEvalTrades = evaluatePromotionGuard({
+    ...passingBase,
+    evalTrades: [],
+    evalTradeCount: undefined,
+  });
+  assert.equal(emptyEvalTrades.eligible, false);
+  assert.ok(emptyEvalTrades.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  // 3) 자기신고 모순 #1: evalTrades.length < independentRoundTrips * 2 (20건 체결로 20회 왕복 주장)
+  const smallFixture = makeConsistentPromotionExecutionFixture(10, 20, 10);
+  const contradictionRoundTrips = evaluatePromotionGuard({
+    ...passingBase,
+    ...smallFixture, // 20건 체결, 20거래일, 10건 실대조 일치
+    independentRoundTrips: 20, // 최소 40건 필요 -> 모순
+    distinctTradeDays: 20,
+  });
+  assert.equal(contradictionRoundTrips.eligible, false);
+  assert.ok(contradictionRoundTrips.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  // 4) 자기신고 모순 #2: evalDistinctTradeDays < distinctTradeDays (15일 체결로 25거래일 주장)
+  const fewerDaysFixture = makeConsistentPromotionExecutionFixture(20, 15, 10);
+  const contradictionDays = evaluatePromotionGuard({
+    ...passingBase,
+    ...fewerDaysFixture, // 40건 체결, 고유 거래일 15일
+    independentRoundTrips: 20,
+    distinctTradeDays: 25,
+  });
+  assert.equal(contradictionDays.eligible, false);
+  assert.ok(contradictionDays.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  // 5) 자기신고 모순 #3: evalDistinctTradeDays < minTradeDays(10) (40건 체결이나 고유 거래일 8일)
+  const lowDaysFixture = makeConsistentPromotionExecutionFixture(20, 8, 10);
+  const underMinDays = evaluatePromotionGuard({
+    ...passingBase,
+    ...lowDaysFixture, // 40건 체결, 고유 거래일 8일
+    independentRoundTrips: 20,
+    distinctTradeDays: 25,
+  });
+  assert.equal(underMinDays.eligible, false);
+  assert.ok(underMinDays.reasons.includes('MIN_TRADE_DAYS'));
+  assert.ok(underMinDays.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+
+  // 6) 자기신고 모순 #4: evalTradeCount !== evalTrades.length (40건인데 1 또는 39 또는 41 보고)
+  for (const wrongCount of [1, 39, 41]) {
+    const mismatchCount = evaluatePromotionGuard({
+      ...passingBase,
+      evalTradeCount: wrongCount,
+    });
+    assert.equal(mismatchCount.eligible, false, `evalTradeCount=${wrongCount} 불일치 거부`);
+    assert.ok(mismatchCount.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  }
+
+  // 7) 자기신고 모순 #5: 매수 35건 + 매도 5건 = 40건으로 independentRoundTrips=20 주장(매도 부족)
+  const skewedEvalTrades: ExecutionTradeRef[] = validFixture.evalTrades.map((tr, idx) => ({
+    ...tr,
+    side: idx < 35 ? 'buy' : 'sell',
+  }));
+  const skewedSamples = skewedEvalTrades.slice(0, 10).map((tr, idx) => {
+    const isEtf = tr.code === '069500';
+    const rawPrice = isEtf ? 36_400 + idx * 5 : 75_000 + idx * 100;
+    const prevRawClose = isEtf ? 36_200 + idx * 5 : 74_800 + idx * 100;
+    const qty = 10 + idx;
+    return {
+      date: tr.date,
+      code: tr.code,
+      side: tr.side,
+      isEtf,
+      rawPrice,
+      adjustedPrice: rawPrice,
+      adjustmentFactor: 1,
+      prevRawClose,
+      qty,
+      reportedSellTax: tr.side === 'sell' ? calcSellTax(rawPrice * qty, isEtf) : 0,
+    };
+  });
+  const skewedVerdict = evaluatePromotionGuard({
+    ...passingBase,
+    evalTrades: skewedEvalTrades,
+    evalTradeCount: skewedEvalTrades.length,
+    rawExecutionEvidence: { samples: skewedSamples },
+    independentRoundTrips: 20,
+    distinctTradeDays: 25,
+  });
+  assert.equal(skewedVerdict.eligible, false);
+  assert.ok(skewedVerdict.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+});
+
+test('[3차 회귀 #2 Astra R3 M1] advLookback !== 20(60일 포함) FRICTION_RELAXED 차단 및 ADV20 절대 상한 병행 강제', () => {
+  // 1) isFrictionRelaxed: 20일 외 모든 값(작은 값 및 21, 30, 60, 120 등 큰 값 모두) 차단
+  for (const nonStdLb of [1, 10, 19, 21, 30, 60, 120]) {
+    const cfg = { ...DEFAULT_FRICTION_CONFIG, advLookback: nonStdLb };
+    const check = isFrictionRelaxed(cfg, computeFrictionVersion(cfg));
+    assert.equal(check.relaxed, true, `advLookback=${nonStdLb}는 FRICTION_RELAXED여야 합니다.`);
+  }
+  assert.equal(
+    isFrictionRelaxed(DEFAULT_FRICTION_CONFIG, computeFrictionVersion(DEFAULT_FRICTION_CONFIG)).relaxed,
+    false,
+  );
+
+  // 2) 유동성 급감 시나리오: 초기 50봉 일 거래대금 5억 원, 최근 20봉(bar 50..69) 일 거래량 9주(~9만 원 -> ADV20 20% 상한 ~18,000원)
+  //    advLookback: 60 지정 시 ADV60 20% 상한은 수천만 원이지만, B군 시뮬레이터는 항상 Math.min(advCustom, adv20)을 강제해야 함!
+  const dates: string[] = [];
+  const cursor = new Date(Date.UTC(2024, 0, 2));
+  while (dates.length < 90) {
+    const day = cursor.getUTCDay();
+    if (day !== 0 && day !== 6) {
+      dates.push(
+        `${cursor.getUTCFullYear()}${String(cursor.getUTCMonth() + 1).padStart(2, '0')}${String(cursor.getUTCDate()).padStart(2, '0')}`,
+      );
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+
+  const collapseBars: Bar[] = [];
+  for (let i = 0; i < 90; i++) {
+    let px = 10_000;
+    let vol = 50_000; // 초기 50봉 고유동성(일 5억 원)
+    if (i < 50) {
+      px = 10_000 - i * 10; // 하락세 유지로 bar 50 이전 진입 없음
+      vol = 50_000;
+    } else if (i < 65) {
+      px = 9_500;
+      vol = 9; // 초저유동성 급감 구간 시작
+    } else if (i < 69) {
+      px = 9_500 - (i - 64) * 100; // 9400, 9300, 9200, 9100
+      vol = 9;
+    } else if (i === 69) {
+      px = 10_500; // bar 69 종가 급반등 -> SMA2 > SMA5 상향 돌파, bar 70 매수 발생!
+      vol = 9;
+    } else {
+      px = 10_500;
+      vol = 9;
+    }
+    collapseBars.push({
+      date: dates[i],
+      open: px,
+      high: px + 50,
+      low: px - 50,
+      close: px,
+      volume: vol,
+    });
+  }
+
+  const fastCross = fromLegacyStrategy({
+    code: '900001',
+    rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 5 },
+  });
+  const adv60Sim = simulateStrategy(wrapSingleUniverse('900001', collapseBars, false), fastCross, {
+    initialCapital: 20_000_000,
+    friction: { advLookback: 60 },
+  });
+  assert.equal(adv60Sim.invariantsVerified, true);
+  const collapseTrades = adv60Sim.trades.filter((tr) => tr.bar >= 70);
+  assert.ok(collapseTrades.length >= 1, '유동성 급감 봉(bar >= 70)에 최소 1건 체결이 발생해야 합니다.');
+
+  const adv20 = rollingAdvSeries(collapseBars, 20);
+  const adv60 = rollingAdvSeries(collapseBars, 60);
+  assert.ok(adv60[69] > adv20[69] * 100, 'ADV60이 ADV20보다 100배 이상 부풀려진 상황 확인');
+  for (const tr of adv60Sim.trades) {
+    const barAdv20 = adv20[tr.bar - 1];
+    assert.ok(
+      Number.isFinite(barAdv20) && tr.notional <= barAdv20 * 0.2 + 1e-6,
+      `advLookback=60이어도 체결 대금(${tr.notional})이 ADV20 20% 상한(${barAdv20 * 0.2})을 절대 초과해서는 안 됩니다.`,
+    );
+  }
+
+  // 3) evaluateSimulation에서도 advLookback: 60은 FRICTION_RELAXED 및 totalScore: 0 거부
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'r3-m1-adv60-eval',
+    tradingDays: 260,
+    startDate: '20220103',
+  });
+  const stdGenome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+  const sim60Full = simulateStrategy(synth, stdGenome, {
+    initialCapital: 10_000_000,
+    friction: { advLookback: 60 },
+  });
+  const eval60 = evaluateSimulation(sim60Full);
+  assert.equal(eval60.hardGatesPassed, false);
+  assert.ok(eval60.gateFailures.includes('FRICTION_RELAXED'));
+  assert.equal(eval60.totalScore, 0);
+  assert.equal(eval60.deterministicScore, 0);
+  assert.deepEqual(Object.values(eval60.metricVector), [0, 0, 0, 0, 0, 0]);
+});
+
+test('[3차 회귀 #3 Astra R3 M2] 매도 TradeRecord.realizedPnl 변조 시 verifySpotLedgerInvariants false 및 INVARIANT_VIOLATION totalScore 0 차단', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'r3-m2-realized-pnl-tamper',
+    tradingDays: 260,
+    startDate: '20220103',
+  });
+  const genome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.ma_crossover.presets.aggressive,
+  });
+  const cleanSim = simulateStrategy(synth, genome, { initialCapital: 10_000_000 });
+  const cleanEval = evaluateSimulation(cleanSim);
+  assert.equal(cleanSim.invariantsVerified, true);
+  assert.equal(verifySpotLedgerInvariants(cleanSim).ok, true);
+  assert.equal(cleanEval.hardGatesPassed, true);
+
+  const sellIdx = cleanSim.trades.findIndex((t) => t.side === 'sell');
+  const buyIdx = cleanSim.trades.findIndex((t) => t.side === 'buy');
+  assert.ok(sellIdx >= 0 && buyIdx >= 0, '매수·매도 체결이 모두 존재해야 합니다.');
+
+  const assertPnlTamperBlocked = (tampered: SimulationResult, label: string) => {
+    const check = verifySpotLedgerInvariants(tampered);
+    assert.equal(check.ok, false, `${label}: verifySpotLedgerInvariants === false`);
+    const ev = evaluateSimulation(tampered);
+    assert.equal(ev.hardGatesPassed, false, `${label}: hardGatesPassed === false`);
+    assert.ok(ev.gateFailures.includes('INVARIANT_VIOLATION'), `${label}: INVARIANT_VIOLATION 포함`);
+    assert.equal(ev.totalScore, 0, `${label}: totalScore === 0`);
+    assert.equal(ev.deterministicScore, 0, `${label}: deterministicScore === 0`);
+    assert.deepEqual(Object.values(ev.metricVector), [0, 0, 0, 0, 0, 0], `${label}: 6키 모두 0`);
+    // 변조된 trade.realizedPnl이 지표(승률·총이익)를 조작하지 못함을 추가 확인
+    assert.equal(ev.metrics.winRate, cleanEval.metrics.winRate, `${label}: 독립 재생 승률 불변`);
+    assert.ok(
+      Math.abs(ev.metrics.grossProfit - cleanEval.metrics.grossProfit) < 1e-6,
+      `${label}: 독립 재생 grossProfit 불변`,
+    );
+  };
+
+  // 1) 매도 1건의 realizedPnl만 대폭 부풀리기 변조
+  const inflatedPnl = structuredClone(cleanSim);
+  inflatedPnl.trades[sellIdx].realizedPnl = (inflatedPnl.trades[sellIdx].realizedPnl ?? 0) + 5_000_000;
+  assertPnlTamperBlocked(inflatedPnl, '매도 realizedPnl +500만원 변조');
+
+  // 2) 허용 오차(1e-2) 미세 초과 변조(+0.05원)
+  const smallDeltaPnl = structuredClone(cleanSim);
+  smallDeltaPnl.trades[sellIdx].realizedPnl = (smallDeltaPnl.trades[sellIdx].realizedPnl ?? 0) + 0.05;
+  assertPnlTamperBlocked(smallDeltaPnl, '매도 realizedPnl +0.05원 변조');
+
+  // 3) 매도 realizedPnl 삭제(undefined)
+  const missingPnl = structuredClone(cleanSim);
+  delete missingPnl.trades[sellIdx].realizedPnl;
+  assertPnlTamperBlocked(missingPnl, '매도 realizedPnl 삭제');
+
+  // 4) 매도 realizedPnl에 NaN 주입
+  const nanPnl = structuredClone(cleanSim);
+  nanPnl.trades[sellIdx].realizedPnl = Number.NaN;
+  assertPnlTamperBlocked(nanPnl, '매도 realizedPnl NaN 주입');
+
+  // 5) 매수 거래에 realizedPnl 임의 주입
+  const buyWithPnl = structuredClone(cleanSim);
+  buyWithPnl.trades[buyIdx].realizedPnl = 1_000_000;
+  assertPnlTamperBlocked(buyWithPnl, '매수 realizedPnl 임의 주입');
+});
+
+test('[3차 회귀 #4 Astra R3 M3] 유효한 volatility_breakout 게놈에 비호환 parityExecution(open/close) 전달 시 명시적 Error를 던진다', () => {
+  const synth = generateSyntheticBenchmarkUniverse({
+    seed: 'r3-m3-vb-parity-exec',
+    tradingDays: 120,
+    startDate: '20230102',
+  });
+  const vbGenome = fromLegacyStrategy({
+    code: synth.assets[0].code,
+    rule: STRATEGY_CATALOG.volatility_breakout.presets.basic,
+  });
+  assert.equal(validateStrategyGenome(vbGenome).ok, true);
+  assert.equal(vbGenome.execution.timing, 'intraday_breakout');
+
+  // parityExecution: 'open' 및 'close' (parityMode true/false 모두) 조용한 0거래 대신 즉시 예외
+  assert.throws(
+    () =>
+      simulateStrategy(synth, vbGenome, {
+        initialCapital: 10_000_000,
+        parityMode: true,
+        parityExecution: 'open',
+      }),
+    /volatility_breakout|parityExecution/,
+  );
+  assert.throws(
+    () =>
+      simulateStrategy(synth, vbGenome, {
+        initialCapital: 10_000_000,
+        parityMode: true,
+        parityExecution: 'close',
+      }),
+    /volatility_breakout|parityExecution/,
+  );
+  assert.throws(
+    () =>
+      simulateStrategy(synth, vbGenome, {
+        initialCapital: 10_000_000,
+        parityExecution: 'open',
+      }),
+    /volatility_breakout|parityExecution/,
+  );
+  assert.throws(
+    () =>
+      simulateStrategy(synth, vbGenome, {
+        initialCapital: 10_000_000,
+        parityExecution: 'close',
+      }),
+    /volatility_breakout|parityExecution/,
+  );
+
+  // parityExecution 미지정 parityMode: true는 정상 장중 돌파 체결 유지
+  const validParityVb = simulateStrategy(synth, vbGenome, {
+    initialCapital: 10_000_000,
+    parityMode: true,
+    parityFeeBps: 5,
+    paritySlippageBps: 3,
+  });
+  assert.equal(validParityVb.invariantsVerified, true);
+  assert.ok(validParityVb.trades.length > 0, 'parityExecution 미지정 시 volatility_breakout은 정상 체결되어야 합니다.');
 });

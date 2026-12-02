@@ -118,10 +118,10 @@ export function isFrictionRelaxed(
   if (
     !Number.isFinite(config.advLookback) ||
     !Number.isInteger(config.advLookback) ||
-    config.advLookback < DEFAULT_FRICTION_CONFIG.advLookback
+    config.advLookback !== DEFAULT_FRICTION_CONFIG.advLookback
   ) {
     reasons.push(
-      `advLookback(${String(config.advLookback)})가 B군 표준(${DEFAULT_FRICTION_CONFIG.advLookback}일) 미만이거나 유효하지 않습니다.`,
+      `advLookback(${String(config.advLookback)})가 B군 표준(${DEFAULT_FRICTION_CONFIG.advLookback}일)과 일치하지 않습니다.`,
     );
   }
   if (!Number.isFinite(config.volLookback) || !Number.isInteger(config.volLookback) || config.volLookback < 2) {
@@ -259,18 +259,19 @@ export function capQtyByAdvParticipation(
 
 /** 원가격/KRX 시장 물리 대조 검증 추가 옵션. */
 export interface RawExecutionVerificationOptions {
-  /** 평가 구간 총 체결 건수(유한 양의 정수, 0 불가). */
+  /** 평가 구간 총 체결 건수(선택: 지정 시 evalTrades.length와 정확히 일치해야 함). */
   evalTradeCount?: number;
-  /** 평가 구간 실제 체결 목록((date, code, side) 대조 검증용). */
+  /** 평가 구간 실제 체결 목록((date, code, side) 실대조 필수, 빈 배열·미제공 시 거부). */
   evalTrades?: readonly ExecutionTradeRef[];
 }
 
 /**
  * PromotionGuard용 구조화된 실행일 원가격/조정계수 및 KRX 시장 물리(호가단위·±30% 가격제한·매도세) 대조 검증기.
- * - 최소 표본 수: evalTradeCount 또는 evalTrades가 주어지면 Math.min(10, count) 이상(0건 불가),
- *   둘 다 미지정 시에도 최소 10건 이상의 서로 다른 (date, code, side) 표본을 요구한다.
- * - evalTrades가 주어지면 모든 표본의 (date, code, side)가 실제 평가 구간 체결 목록과 멀티셋 대조 일치해야 한다.
- * - 원가격/조정계수 유한 양수, 조정계수 정합성, KRX 호가·±30% 가격제한·매도세 함수 연동을 전부 통과해야 한다.
+ * - evalTrades가 비어 있거나 미제공이면 실대조 0건 통과 우회를 막기 위해 즉시 거부한다.
+ * - 최소 실대조 표본 수: Math.min(10, evalTrades.length)건 이상(0건 불가, 평가 체결 >= 10건이면 최소 10건 이상).
+ * - evalTradeCount가 지정되면 evalTrades.length와 정확히 일치해야 한다.
+ * - 모든 표본의 (date, code, side)가 실제 평가 구간 체결 목록(evalTrades)과 멀티셋 대조 일치해야 하며,
+ *   원가격/조정계수 유한 양수, 조정계수 정합성, KRX 호가·±30% 가격제한·매도세 함수 연동을 전부 통과해야 한다.
  */
 export function verifyRawExecutionEvidence(
   evidence: RawExecutionEvidence | undefined | null,
@@ -287,44 +288,37 @@ export function verifyRawExecutionEvidence(
   }
 
   let evalKeyCounts: Map<string, number> | null = null;
-  if (options.evalTrades !== undefined) {
-    if (!Array.isArray(options.evalTrades) || options.evalTrades.length === 0) {
-      failures.push('evalTrades가 비어 있거나 배열이 아닙니다(0건 체결은 검증 불가).');
-    } else {
-      evalKeyCounts = new Map<string, number>();
-      for (let i = 0; i < options.evalTrades.length; i++) {
-        const tr = options.evalTrades[i];
-        if (
-          !tr ||
-          typeof tr !== 'object' ||
-          typeof tr.date !== 'string' ||
-          tr.date.length === 0 ||
-          typeof tr.code !== 'string' ||
-          tr.code.length === 0 ||
-          (tr.side !== 'buy' && tr.side !== 'sell')
-        ) {
-          failures.push(`evalTrades[${i}]: 유효한 (date, code, side) 객체가 아닙니다.`);
-          continue;
-        }
-        const key = `${tr.date}|${tr.code}|${tr.side}`;
-        evalKeyCounts.set(key, (evalKeyCounts.get(key) ?? 0) + 1);
-      }
-      if (
-        options.evalTradeCount !== undefined &&
-        evalTradeCountValid &&
-        options.evalTradeCount < options.evalTrades.length
-      ) {
-        failures.push(
-          `evalTradeCount(${options.evalTradeCount})가 evalTrades 길이(${options.evalTrades.length})보다 작습니다.`,
-        );
-      }
-    }
-  }
-
   let requiredSamples = MIN_RAW_EXECUTION_SAMPLES;
-  if (options.evalTradeCount !== undefined && evalTradeCountValid) {
-    requiredSamples = Math.min(MIN_RAW_EXECUTION_SAMPLES, options.evalTradeCount);
-  } else if (Array.isArray(options.evalTrades) && options.evalTrades.length > 0) {
+  if (!Array.isArray(options.evalTrades) || options.evalTrades.length === 0) {
+    failures.push('평가 구간 체결 목록(evalTrades)이 제공되지 않았거나 비어 있습니다(0건 실대조 불가).');
+  } else {
+    evalKeyCounts = new Map<string, number>();
+    for (let i = 0; i < options.evalTrades.length; i++) {
+      const tr = options.evalTrades[i];
+      if (
+        !tr ||
+        typeof tr !== 'object' ||
+        typeof tr.date !== 'string' ||
+        tr.date.trim().length === 0 ||
+        typeof tr.code !== 'string' ||
+        tr.code.trim().length === 0 ||
+        (tr.side !== 'buy' && tr.side !== 'sell')
+      ) {
+        failures.push(`evalTrades[${i}]: 유효한 (date, code, side) 객체가 아닙니다.`);
+        continue;
+      }
+      const key = `${tr.date}|${tr.code}|${tr.side}`;
+      evalKeyCounts.set(key, (evalKeyCounts.get(key) ?? 0) + 1);
+    }
+    if (
+      options.evalTradeCount !== undefined &&
+      evalTradeCountValid &&
+      options.evalTradeCount !== options.evalTrades.length
+    ) {
+      failures.push(
+        `evalTradeCount(${options.evalTradeCount})가 evalTrades 길이(${options.evalTrades.length})와 일치하지 않습니다.`,
+      );
+    }
     requiredSamples = Math.min(MIN_RAW_EXECUTION_SAMPLES, options.evalTrades.length);
   }
 
@@ -352,7 +346,6 @@ export function verifyRawExecutionEvidence(
   let priceLimitValidCount = 0;
   let sellTaxValidCount = 0;
   let matchedEvalTradeCount = 0;
-  const uniqueSampleKeys = new Set<string>();
 
   for (let i = 0; i < evidence.samples.length; i++) {
     const s = evidence.samples[i];
@@ -361,7 +354,12 @@ export function verifyRawExecutionEvidence(
       failures.push(`${prefix}: 유효한 표본 객체가 아닙니다.`);
       continue;
     }
-    if (typeof s.date !== 'string' || s.date.length === 0 || typeof s.code !== 'string' || s.code.length === 0) {
+    if (
+      typeof s.date !== 'string' ||
+      s.date.trim().length === 0 ||
+      typeof s.code !== 'string' ||
+      s.code.trim().length === 0
+    ) {
       failures.push(`${prefix}: date/code 문자열이 비어 있습니다.`);
       continue;
     }
@@ -392,7 +390,6 @@ export function verifyRawExecutionEvidence(
     }
 
     const sampleKey = `${s.date}|${s.code}|${s.side}`;
-    uniqueSampleKeys.add(sampleKey);
 
     if (evalKeyCounts !== null) {
       const remaining = evalKeyCounts.get(sampleKey) ?? 0;
@@ -441,20 +438,19 @@ export function verifyRawExecutionEvidence(
     }
   }
 
-  if (evalKeyCounts !== null) {
-    if (matchedEvalTradeCount < requiredSamples) {
-      failures.push(
-        `평가 구간 체결(evalTrades)과 실제 대조 일치한 표본 수(${matchedEvalTradeCount})가 최소 요구 표본 수(${requiredSamples}) 미만입니다.`,
-      );
-    }
-  } else if (uniqueSampleKeys.size < requiredSamples) {
+  if (evalKeyCounts !== null && matchedEvalTradeCount < requiredSamples) {
     failures.push(
-      `중복을 제외한 고유 (date, code, side) 원주가 검증 표본 수(${uniqueSampleKeys.size})가 최소 요구 표본 수(${requiredSamples}) 미만입니다.`,
+      `평가 구간 체결(evalTrades)과 실제 대조 일치한 표본 수(${matchedEvalTradeCount})가 최소 요구 표본 수(${requiredSamples}) 미만입니다.`,
     );
   }
 
   return {
-    passed: evidence.samples.length >= requiredSamples && failures.length === 0,
+    passed:
+      evalKeyCounts !== null &&
+      evidence.samples.length >= requiredSamples &&
+      matchedEvalTradeCount >= requiredSamples &&
+      matchedEvalTradeCount >= 1 &&
+      failures.length === 0,
     checkedSamples: evidence.samples.length,
     requiredSamples,
     matchedEvalTradeCount,
