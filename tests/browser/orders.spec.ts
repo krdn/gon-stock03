@@ -1621,8 +1621,10 @@ test('PR-2 R2 non-200 2xx(202) returns unconfirmed without retry, and submit dis
 });
 
 test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outcome (503 fail vs 200 ok)', async ({ page }) => {
-  await page.clock.install();
-  let stateNow = Date.now();
+  const baseTime = Date.UTC(2026, 10, 30, 1, 0, 0);
+  await page.clock.install({ time: baseTime });
+  await page.clock.pauseAt(baseTime + 1000);
+  let stateNow = baseTime + 1000;
   let stateRev = 1;
   const order = {
     id: 'demo-r2-race',
@@ -1648,11 +1650,12 @@ test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outco
   };
 
   let racePhase: 'normal' | 'overtake-fail' | 'overtake-ok' = 'normal';
+  let armed = false;
   let postRefreshCount = 0;
   let heldResolvers: Array<() => void> = [];
 
   await page.route('**/api/state', async route => {
-    if (racePhase === 'normal') {
+    if (racePhase === 'normal' || !armed) {
       await route.fulfill({ json: makeFreshState() });
       return;
     }
@@ -1680,6 +1683,7 @@ test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outco
     order.price = req.price;
     order.qty = req.qty;
     postRefreshCount = 0;
+    armed = true;
     await route.fulfill({
       status: 200,
       json: {
@@ -1702,8 +1706,14 @@ test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outco
     await page.getByRole('button', { name: '정정 확인', exact: true }).click();
     await expect.poll(() => postRefreshCount).toBe(1);
     await page.clock.fastForward(3100);
-    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => postRefreshCount).toBe(2);
+    // 2차 추월 GET(503)이 브라우저 DOM에 반영된 뒤에도 1차 GET 해제 전에는 액션 피드백과 실패 경고가 아직 확정되지 않았음을 검증한다.
+    await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: '정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다' })).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
     for (const resolve of heldResolvers.splice(0)) resolve();
+    armed = false;
     await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
 
     // 정상 연결 복구
@@ -1718,12 +1728,173 @@ test('PR-2 R2 overtaken post-action refresh reflects actual overtaking GET outco
     await page.getByRole('button', { name: '정정 확인', exact: true }).click();
     await expect.poll(() => postRefreshCount).toBe(1);
     await page.clock.fastForward(3100);
-    await expect.poll(() => postRefreshCount).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => postRefreshCount).toBe(2);
+    // 2차 추월 GET(200)이 브라우저 DOM에 반영된 뒤에도 1차 GET 해제 전에는 액션 피드백과 실패 경고가 아직 확정되지 않았음을 검증한다.
+    await expect(table).toContainText('72,000원');
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: '정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다' })).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
     for (const resolve of heldResolvers.splice(0)) resolve();
+    armed = false;
     await expect(page.locator('.orders-action-feedback.is-success')).toContainText('미체결 데모 주문을 정정했습니다.');
     await expect(page.getByRole('alert')).toHaveCount(0);
   } finally {
+    armed = false;
     for (const resolve of heldResolvers) resolve();
+  }
+});
+
+test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (200 ok recovery vs 503 chained fail)', async ({ page }) => {
+  const baseTime = Date.UTC(2026, 10, 30, 1, 0, 0);
+  await page.clock.install({ time: baseTime });
+  await page.clock.pauseAt(baseTime + 1000);
+  let stateNow = baseTime + 1000;
+  let stateRev = 1;
+  const order = {
+    id: 'demo-r3-early-fail-race',
+    requestId: 'req-demo-r3-early-fail-race',
+    code: '005930',
+    side: 'buy' as const,
+    qty: 2,
+    price: 70_000,
+    status: 'pending' as const,
+    createdAt: '2026-11-30T01:00:00.000Z',
+    source: 'manual',
+    fee: 0,
+    orderType: 'LIMIT' as const,
+  };
+  const makeFreshState = () => {
+    stateNow += 2000;
+    const base = snapshot();
+    base.revision = ++stateRev;
+    base.orders = [{ ...order }];
+    base.status.observedAt = new Date(stateNow).toISOString();
+    base.status.lastSuccessAt = new Date(stateNow).toISOString();
+    return base;
+  };
+
+  let scenario: 'normal' | 's1-fail-s2-ok' | 's1-fail-s2-fail' = 'normal';
+  let armed = false;
+  let postRefreshCount = 0;
+  let unexpectedRefreshIndices: number[] = [];
+  let s1Resolver: (() => void) | null = null;
+  let s2Resolver: (() => void) | null = null;
+
+  await page.route('**/api/state', async route => {
+    if (scenario === 'normal' || !armed) {
+      await route.fulfill({ json: makeFreshState() });
+      return;
+    }
+    postRefreshCount += 1;
+    const myIndex = postRefreshCount;
+    if (myIndex === 1) {
+      await new Promise<void>(resolve => { s1Resolver = resolve; });
+      await route.fulfill({ status: 503, json: {} });
+      return;
+    }
+    if (myIndex === 2) {
+      await new Promise<void>(resolve => { s2Resolver = resolve; });
+      if (scenario === 's1-fail-s2-ok') {
+        await route.fulfill({ json: makeFreshState() });
+      } else {
+        await route.fulfill({ status: 503, json: {} });
+      }
+      return;
+    }
+    // 예상 외 3차 이후 GET은 200으로 숨기지 않고 명시적으로 기록·실패시켜 추가 재시도 회귀를 차단한다.
+    unexpectedRefreshIndices.push(myIndex);
+    await route.fulfill({ status: 500, json: { error: `unexpected extra /api/state #${myIndex}` } });
+  });
+
+  await page.route('**/api/orders/revise', async route => {
+    const req = route.request().postDataJSON() as { id: string; qty: number; price: number };
+    order.price = req.price;
+    order.qty = req.qty;
+    postRefreshCount = 0;
+    unexpectedRefreshIndices = [];
+    s1Resolver = null;
+    s2Resolver = null;
+    armed = true;
+    await route.fulfill({
+      status: 200,
+      json: {
+        message: '미체결 데모 주문을 정정했습니다.',
+        order: { ...order },
+      },
+    });
+  });
+
+  try {
+    await page.goto('/orders?view=demo');
+    const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+    const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+    await expect(reviseBtn).toBeEnabled();
+
+    // 시나리오 1: S1(503)이 먼저 실패해 처리 완료되더라도 이미 진행 중인 S2(200 OK)가 성공하면 최종 성공으로 수렴한다.
+    scenario = 's1-fail-s2-ok';
+    await reviseBtn.click();
+    await page.getByLabel('정정 가격 (원)').fill('71000');
+    await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+    await expect.poll(() => s1Resolver !== null).toBe(true);
+    await page.clock.fastForward(3100);
+    await expect.poll(() => s2Resolver !== null).toBe(true);
+
+    // S2를 보류한 상태에서 S1(503)을 먼저 해제하고 브라우저가 S1 실패를 처리 완료할 때까지 대기한다.
+    const releaseS1Ok = s1Resolver!;
+    s1Resolver = null;
+    releaseS1Ok();
+    await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
+
+    // S1 실패 처리 완료 후 진행 중인 S2(200 OK)를 해제하되, 최종 UI·요청 수 단언까지 armed 감시를 유지한다.
+    const releaseS2Ok = s2Resolver!;
+    s2Resolver = null;
+    releaseS2Ok();
+
+    await expect(page.locator('.orders-action-feedback.is-success')).toContainText('미체결 데모 주문을 정정했습니다.');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(table).toContainText('71,000원');
+    await expect(page.getByRole('button', { name: '다시 확인' })).toHaveCount(0);
+    expect(postRefreshCount).toBe(2);
+    expect(unexpectedRefreshIndices).toEqual([]);
+    armed = false;
+
+    // 시나리오 2: S1(503) 실패 처리 후 진행 중인 S2도 503으로 연쇄 실패하면 fail-closed 경고를 유지한다.
+    await expect(reviseBtn).toBeEnabled();
+    scenario = 's1-fail-s2-fail';
+    await reviseBtn.click();
+    await page.getByLabel('정정 가격 (원)').fill('72000');
+    await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+    await expect.poll(() => s1Resolver !== null).toBe(true);
+    await page.clock.fastForward(3100);
+    await expect.poll(() => s2Resolver !== null).toBe(true);
+
+    const releaseS1Fail = s1Resolver!;
+    s1Resolver = null;
+    releaseS1Fail();
+    await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.locator('.orders-action-feedback')).toHaveCount(0);
+
+    const releaseS2Fail = s2Resolver!;
+    s2Resolver = null;
+    releaseS2Fail();
+
+    await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
+    await expect(page.locator('.orders-action-feedback.is-success')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible();
+    expect(postRefreshCount).toBe(2);
+    expect(unexpectedRefreshIndices).toEqual([]);
+    armed = false;
+  } finally {
+    armed = false;
+    const pendingS1 = s1Resolver as (() => void) | null;
+    const pendingS2 = s2Resolver as (() => void) | null;
+    s1Resolver = null;
+    s2Resolver = null;
+    pendingS1?.();
+    pendingS2?.();
   }
 });
 
