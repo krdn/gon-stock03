@@ -4584,3 +4584,184 @@ test('[4차 마감 M4-2] 시가(73,900원)와 실체결가(74,000원)가 다른 
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('[5차 마감 M4-3] 저가(75,000원)·고가(73,000원) 역전 봉에서 실체결가(74,000원, 브로커 체결 증빙 및 실체결가 기준 매도세 정상) 표본은 즉시 거부되어 rawExecutionEvidence === null 및 MISSING_RAW_EXECUTION_BASIS 차단', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-r5-inverted-hl-'));
+  const wsPath = join(tmpDir, 'ws-inverted-high-low.sqlite');
+  const resPath = join(tmpDir, 'res-inverted-high-low.sqlite');
+
+  seedObservedDailyDatabase(wsPath, 800, 'adjusted');
+  seedObservedDailyDatabase(wsPath, 800, 'raw');
+  clearObservedDatasetCache();
+
+  const loaded = loadObservedDailyDataset(wsPath, { bypassCache: true });
+  assert.equal(loaded.summary.datasetKind, 'observed_daily_adjusted');
+  assert.ok(loaded.universe);
+
+  const activeGenome = fromLegacyStrategy({
+    code: '005930',
+    rule: { kind: 'ma_crossover', maType: 'ema', fast: 5, slow: 18 },
+    origin: 'r5_inverted_high_low_reject',
+  });
+
+  const holdoutDays = Math.max(25, Math.floor(loaded.universe.dates.length * 0.2));
+  const trainDays = loaded.universe.dates.length - holdoutDays;
+  const devUniverse = sliceUniverseByIndex(loaded.universe, 0, trainDays);
+  const devSim = simulateStrategy(devUniverse, activeGenome, {
+    initialCapital: 100_000_000,
+    friction: DEFAULT_FRICTION_CONFIG,
+  });
+  const evalTrades = devSim.trades
+    .filter((tr) => tr.bar >= devSim.evalStartIndex)
+    .map((tr) => ({
+      date: tr.date,
+      code: tr.code,
+      side: tr.side,
+      qty: tr.qty,
+      bar: tr.bar,
+    }));
+
+  const barByDate = new Map(
+    loaded.universe.assets[0]!.bars.map((b) => [b.date, b] as const),
+  );
+  const targetSell = evalTrades.find(
+    (tr) => tr.side === 'sell' && tr.qty === 1_426 && barByDate.get(tr.date)?.open === 73_900,
+  );
+  assert.ok(targetSell, '대상 매도 평가 표본(시가 73,900원 · 1,426주)이 존재해야 합니다.');
+  assert.equal(calcSellTax(74_000 * 1_426, false), 211_048);
+
+  const setupDb = new DatabaseSync(wsPath);
+  try {
+    // 대상 거래일의 원가격 일봉만 저가 75,000원 · 고가 73,000원(high < low 역전 봉)으로 변조
+    const rawRow = setupDb
+      .prepare('SELECT body FROM daily_bars WHERE run_id = ? AND date = ?')
+      .get('daily-800-raw-005930', targetSell.date) as { body: string } | undefined;
+    assert.ok(rawRow);
+    const invertedRawBar = {
+      ...(JSON.parse(rawRow.body) as Record<string, unknown>),
+      low: 75_000,
+      high: 73_000,
+    };
+    const updRes = setupDb
+      .prepare('UPDATE daily_bars SET body = ? WHERE run_id = ? AND date = ?')
+      .run(JSON.stringify(invertedRawBar), 'daily-800-raw-005930', targetSell.date);
+    assert.equal(updRes.changes, 1);
+
+    setupDb.exec(`
+      CREATE TABLE corporate_action_factors (
+        code TEXT NOT NULL,
+        date TEXT NOT NULL,
+        adjustment_factor REAL NOT NULL,
+        PRIMARY KEY (code, date)
+      );
+      CREATE TABLE broker_executions (
+        execution_id TEXT PRIMARY KEY,
+        broker_order_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        date TEXT NOT NULL,
+        code TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty INTEGER NOT NULL,
+        filled_qty INTEGER NOT NULL,
+        remaining_qty INTEGER NOT NULL,
+        filled_price REAL NOT NULL,
+        filled_at TEXT NOT NULL,
+        reported_sell_tax REAL NOT NULL
+      );
+    `);
+    const insFactor = setupDb.prepare(
+      'INSERT INTO corporate_action_factors (code, date, adjustment_factor) VALUES (?, ?, 1.0)',
+    );
+    for (const d of loaded.universe.dates) {
+      insFactor.run('005930', d);
+    }
+
+    const insExec = setupDb.prepare(`
+      INSERT INTO broker_executions (
+        execution_id, broker_order_id, status, date, code, side,
+        qty, filled_qty, remaining_qty, filled_price, filled_at, reported_sell_tax
+      ) VALUES (?, ?, 'filled', ?, ?, ?, ?, ?, 0, ?, ?, ?)
+    `);
+    evalTrades.forEach((tr, idx) => {
+      const barOpen = barByDate.get(tr.date)!.open;
+      const isTarget = tr.date === targetSell.date && tr.side === 'sell' && tr.qty === 1_426;
+      const fillPrice = isTarget ? 74_000 : barOpen;
+      const reportedTax =
+        tr.side === 'sell' ? (isTarget ? 211_048 : calcSellTax(fillPrice * tr.qty, false)) : 0;
+      const isoKst = `${tr.date.slice(0, 4)}-${tr.date.slice(4, 6)}-${tr.date.slice(6, 8)}T09:00:05+09:00`;
+      insExec.run(
+        `EXEC-R5-INV-${1000 + idx}`,
+        `ORD-R5-INV-${2000 + idx}`,
+        tr.date,
+        tr.code,
+        tr.side,
+        tr.qty,
+        tr.qty,
+        fillPrice,
+        isoKst,
+        reportedTax,
+      );
+    });
+  } finally {
+    setupDb.close();
+  }
+  clearObservedDatasetCache();
+
+  // 단건 및 전체 evalTrades 모두 고저 역전 봉(75,000 > 73,000)에서 체결가 74,000원 즉시 거부(null) 단언
+  assert.equal(
+    deriveServerRawExecutionEvidence(wsPath, loaded.universe, [targetSell]),
+    null,
+    '저가 75,000원 · 고가 73,000원 역전 봉의 체결가 74,000원 단건 표본은 즉시 null로 거부되어야 합니다.',
+  );
+  assert.equal(
+    deriveServerRawExecutionEvidence(wsPath, loaded.universe, evalTrades),
+    null,
+    '정상 브로커 증빙·세금이 있어도 고저 역전 봉 표본이 포함되면 즉시 null로 거부되어야 합니다.',
+  );
+
+  // 승격 평가(POST /api/research/runs/:id/candidates) 시 rawExecutionEvidence === null 및 MISSING_RAW_EXECUTION_BASIS 반환 단언
+  const opMem = new Store(':memory:');
+  const srv = await startResearchHttpServer(opMem, {
+    researchDbPath: resPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+  });
+  try {
+    const saveGenRes = await srv.post('/api/research/genomes', { genome: activeGenome });
+    assert.equal(saveGenRes.status, 200);
+    const runRes = await srv.post('/api/research/runs', {
+      datasetId: 'observed-daily-local',
+      seed: 'r5-inverted-high-low-seed',
+      budgetPreset: 'quick',
+      parentGenomeId: activeGenome.id,
+    });
+    assert.equal(runRes.status, 202);
+    const runPayload = (await runRes.json()) as { run: { id: string } };
+    const runId = runPayload.run.id;
+    const done = await waitForRunTerminal(srv.get, runId, 30_000);
+    assert.equal(done.run.state, 'completed');
+
+    const candRes = await srv.post(`/api/research/runs/${runId}/candidates`, {
+      genomeId: activeGenome.id,
+    });
+    assert.equal(candRes.status, 200);
+    const candPayload = (await candRes.json()) as {
+      candidate: {
+        eligible: boolean;
+        primaryReason: string;
+        reasons: string[];
+        evidence: { rawExecutionEvidence: unknown };
+      };
+    };
+    const cand = candPayload.candidate;
+    assert.equal(cand.eligible, false);
+    assert.equal(cand.evidence.rawExecutionEvidence, null);
+    assert.equal(cand.primaryReason, 'MISSING_RAW_EXECUTION_BASIS');
+    assert.ok(cand.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+  } finally {
+    await srv.close();
+    opMem.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

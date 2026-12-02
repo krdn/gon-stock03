@@ -1507,11 +1507,14 @@ export function deriveServerRawExecutionEvidence(
         }
         continue;
       }
+      const rawHigh = rawEntry.bar.high;
+      const rawLow = rawEntry.bar.low;
       const hasDailyRawRange =
-        Number.isFinite(rawEntry.bar.low) &&
-        rawEntry.bar.low > 0 &&
-        Number.isFinite(rawEntry.bar.high) &&
-        rawEntry.bar.high >= rawEntry.bar.low;
+        Number.isFinite(rawHigh) &&
+        Number.isFinite(rawLow) &&
+        rawHigh > 0 &&
+        rawLow > 0 &&
+        rawHigh >= rawLow;
 
       const matchIdx = execQueue.findIndex((exec) => {
         const fillPrice = exec.filledPrice;
@@ -1520,9 +1523,8 @@ export function deriveServerRawExecutionEvidence(
         }
         const fillTickAligned =
           Math.abs(fillPrice - roundToKrxTick(fillPrice, assetInfo.isEtf, 'nearest')) <= 1e-9;
-        const fillWithinDailyRange = hasDailyRawRange
-          ? fillPrice >= rawEntry.bar.low - 1e-9 && fillPrice <= rawEntry.bar.high + 1e-9
-          : true;
+        const fillWithinDailyRange =
+          hasDailyRawRange && rawLow <= fillPrice && fillPrice <= rawHigh;
         const fillWithinPriceLimit =
           isWithinKrxPriceLimitBand(prevRawClose, fillPrice) &&
           !isPriceLimitBlocked(prevRawClose, fillPrice, tr.side);
