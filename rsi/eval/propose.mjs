@@ -506,6 +506,8 @@ function buildPrioritizedHypotheses(current, weakestId) {
       }
       // 이미 유도된 적응형 리스크 가드레일이 있으면 새 전략 패밀리 탐색에도 계승
       const preservedRisk = g.risk.unconstrained ? seed.risk : g.risk;
+      // 이미 진화된 포지션 사이징(all_in 외)이 있으면 1회 1축 원칙에 맞게 계승
+      const preservedSizing = g.sizing?.kind !== 'all_in' ? g.sizing : seed.sizing;
       return finalizeMutatedGenome(
         g,
         {
@@ -513,7 +515,7 @@ function buildPrioritizedHypotheses(current, weakestId) {
           signal: seed.signal,
           universe: seed.universe,
           execution: seed.execution,
-          sizing: seed.sizing,
+          sizing: preservedSizing,
           risk: preservedRisk,
         },
         entry.tag,

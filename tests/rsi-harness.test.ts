@@ -25,7 +25,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -35,15 +35,89 @@ import {
   METRIC_VECTOR_WEIGHTS,
   canonicalizeGenome,
   computeGenomeId,
+  computeUniverseDatasetSha,
+  createHoldoutBenchmarkUniverse,
+  createTrainBenchmarkUniverse,
   evaluatePromotionGuard,
   validateStrategyGenome,
   type StrategyGenomeV1,
+  type UniverseSeries,
 } from '../shared/quant/index.ts';
 import {
   assertOutsideGitRepository,
+  exportObservedFromSqlite,
   exportSyntheticHoldout,
   ResearchExportError,
+  writeSealedReadOnlyFile,
 } from '../scripts/research-export.ts';
+
+interface ScorerScorePayload {
+  totalScore: number;
+  deterministicScore: number;
+  hardGatesPassed: boolean;
+  components: Array<{ id: string; kind: string; normalizedScore: number; weight: number }>;
+  metricVector: Record<string, number>;
+  meta: Record<string, unknown>;
+}
+
+interface ScorerModule {
+  EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA: string;
+  FIXED_DSR_N_BUDGET: number;
+  bindGenomeToUniverse: (genome: StrategyGenomeV1, universe: UniverseSeries) => StrategyGenomeV1;
+  loadVerifiedHoldoutUniverse: (
+    holdoutDir: string | undefined,
+    options?: { pinnedHoldoutSha256?: string | null },
+  ) => UniverseSeries;
+  resolveCumulativeTrials: (options?: {
+    nBudget?: number;
+    envValue?: unknown;
+    manifestCumulativeTrials?: unknown;
+    metaCumulativeTrials?: unknown;
+  }) => { nBudget: number; nCumulative: number; source: string };
+  scoreGenomeOnUniverse: (
+    genome: StrategyGenomeV1,
+    universe: UniverseSeries,
+    split: 'train' | 'holdout',
+    options?: {
+      nCumulative?: unknown;
+      envCumulativeTrials?: unknown;
+      manifestCumulativeTrials?: unknown;
+    },
+  ) => ScorerScorePayload;
+}
+
+interface ProposeModule {
+  buildCandidatePatchProposal: (payload: {
+    v?: number;
+    iteration?: number;
+    baselineTrainScore?: number;
+    lowestComponents?: Array<{ id: string; normalizedScore: number; weight: number }>;
+    history?: Array<Record<string, unknown>>;
+    instructions?: string;
+    files?: Array<{ path: string; sha256: string; utf8: string }>;
+  }) => {
+    kind: 'patch' | 'stop';
+    hypothesis: string | null;
+    edits?: Array<{ path: string; beforeSha256: string; utf8: string }>;
+  };
+}
+
+let cachedScorerMod: ScorerModule | null = null;
+let cachedProposeMod: ProposeModule | null = null;
+
+async function loadScorerModule(): Promise<ScorerModule> {
+  if (!cachedScorerMod) {
+    cachedScorerMod = (await import(pathToFileURL(path.join(EVAL_DIR, 'scorer.mjs')).href)) as ScorerModule;
+  }
+  return cachedScorerMod;
+}
+
+async function loadProposeModule(): Promise<ProposeModule> {
+  if (!cachedProposeMod) {
+    cachedProposeMod = (await import(pathToFileURL(path.join(EVAL_DIR, 'propose.mjs')).href)) as ProposeModule;
+  }
+  return cachedProposeMod;
+}
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const RSI_DIR = path.join(REPO_ROOT, 'rsi');
@@ -73,7 +147,21 @@ const EXPECTED_SEED_FILES = [
   'seed-ensemble.json',
 ] as const;
 
-const LOCAL_ORCA_BOTS_SRC = '/home/gon/orca/projects/gon-orca-bots/src';
+/**
+ * 로컬 `gon-orca-bots` 모듈 경로를 환경변수(`GON_ORCA_BOTS_DIR`) 또는 `$HOME/.local/opt/gon-orca-bots`
+ * 기준으로 동적 탐색한다(루트 및 `src/` 하위 경로 모두 지원).
+ */
+function resolveGonOrcaBotsModule(fileName: string): string | null {
+  const baseDir = process.env.GON_ORCA_BOTS_DIR?.trim()
+    ? path.resolve(process.env.GON_ORCA_BOTS_DIR.trim())
+    : path.join(homedir(), '.local', 'opt', 'gon-orca-bots');
+  for (const candidate of [path.join(baseDir, fileName), path.join(baseDir, 'src', fileName)]) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
 type AstNode = { type: string; [key: string]: unknown };
 
@@ -296,7 +384,12 @@ function collectRelativeImportGraphAst(entryFiles: readonly string[]): Set<strin
         }
       } else if (node.type === 'ImportExpression') {
         const src = node.source as AstNode | undefined;
-        if (src?.type === 'Literal' && typeof src.value === 'string' && src.value.startsWith('.')) {
+        if (!src || src.type !== 'Literal' || typeof src.value !== 'string') {
+          assert.fail(
+            `${path.relative(REPO_ROOT, file)}: 비리터럴 동적 import(expr)는 frozen.repoPaths 정적 폐포 검증을 우회할 수 있어 금지됩니다.`,
+          );
+        }
+        if (src.value.startsWith('.')) {
           relSpecs.push(src.value);
         }
       }
@@ -486,8 +579,8 @@ test('1. rsi/program.md는 rsi-program/1 단일 JSON 펜스·허용/금지 키·
   });
 
   // 로컬 환경에 gon-orca-bots가 설치되어 있으면 실모듈 parseProgramMarkdown 교차 검증도 함께 수행
-  const localParserPath = path.join(LOCAL_ORCA_BOTS_SRC, 'rsi-program.mjs');
-  if (existsSync(localParserPath)) {
+  const localParserPath = resolveGonOrcaBotsModule('rsi-program.mjs');
+  if (localParserPath) {
     const mod = await import(pathToFileURL(localParserPath).href);
     const official = mod.parseProgramMarkdown(raw);
     assert.equal(official.contract.schemaVersion, 'rsi-program/1');
@@ -728,8 +821,8 @@ test('5. scorer.mjs는 node_modules·워크트리 없는 동결 스냅샷에서 
       assert.equal(res.totalScore, round4(100 * weightedSum), `${label} 가중합 점수 일치 검증`);
 
       // 로컬에 gon-orca-bots가 있으면 parseStrictEvaluationJson 교차 대조
-      const localRunnerPath = path.join(LOCAL_ORCA_BOTS_SRC, 'rsi-runner.mjs');
-      if (existsSync(localRunnerPath)) {
+      const localRunnerPath = resolveGonOrcaBotsModule('rsi-runner.mjs');
+      if (localRunnerPath) {
         const runnerMod = await import(pathToFileURL(localRunnerPath).href);
         const strictParsed = runnerMod.parseStrictEvaluationJson(rawJson, label);
         assert.equal(strictParsed.valid, true, `${label}: parseStrictEvaluationJson 실패`);
@@ -1190,4 +1283,1342 @@ test('9. synthetic_regime_benchmark 후보는 PromotionGuard에서 영구 거부
     [],
     `공개 저장소에 비공개 파일이 추적되고 있습니다: ${forbiddenTracked.join(', ')}`,
   );
+});
+
+/**
+ * `gon-orca-bots` `decideKeepOrRevert` 결정론 계약 독립 검증기(CI 독립 실행용).
+ * 로컬 환경에 `gon-orca-bots/rsi-climber.mjs`가 존재하면 실모듈 반환값과 100% 교차 대조한다.
+ */
+function decideKeepOrRevertContract(ctx: {
+  hardGatesPassed: boolean;
+  baselineTrainScore: number;
+  candidateTrainScore: number;
+  baselineDeterministicScore?: number | null;
+  candidateDeterministicScore?: number | null;
+  baselineHoldoutScore?: number | null;
+  candidateHoldoutScore?: number | null;
+  initialHoldoutScore?: number | null;
+  minImprovement?: number;
+  holdoutTolerance?: number;
+  cumulativeHoldoutTolerance?: number | null;
+  requireHoldout?: boolean;
+  requireDeterministicGain?: boolean;
+}): {
+  action: 'KEEP' | 'REVERT';
+  reasonCode: string;
+  trainDelta: number;
+  holdoutDelta: number | null;
+} {
+  const minImprovement = ctx.minImprovement ?? 0.1;
+  const holdoutTolerance = ctx.holdoutTolerance ?? 0;
+  const validScores =
+    Number.isFinite(ctx.baselineTrainScore) && Number.isFinite(ctx.candidateTrainScore);
+  const trainDelta = validScores
+    ? +(ctx.candidateTrainScore - ctx.baselineTrainScore).toFixed(4)
+    : 0;
+  const hasHoldout =
+    typeof ctx.baselineHoldoutScore === 'number' &&
+    Number.isFinite(ctx.baselineHoldoutScore) &&
+    typeof ctx.candidateHoldoutScore === 'number' &&
+    Number.isFinite(ctx.candidateHoldoutScore);
+  const holdoutDelta = hasHoldout
+    ? +(ctx.candidateHoldoutScore! - ctx.baselineHoldoutScore!).toFixed(4)
+    : null;
+
+  if (!validScores || ctx.hardGatesPassed !== true) {
+    return { action: 'REVERT', reasonCode: 'HARD_GATE_FAILED', trainDelta, holdoutDelta };
+  }
+  if (ctx.requireDeterministicGain) {
+    const validDet =
+      typeof ctx.baselineDeterministicScore === 'number' &&
+      Number.isFinite(ctx.baselineDeterministicScore) &&
+      typeof ctx.candidateDeterministicScore === 'number' &&
+      Number.isFinite(ctx.candidateDeterministicScore);
+    if (!validDet) {
+      return { action: 'REVERT', reasonCode: 'MISSING_DETERMINISTIC_SCORE', trainDelta, holdoutDelta };
+    }
+    if (ctx.candidateDeterministicScore! <= ctx.baselineDeterministicScore!) {
+      return { action: 'REVERT', reasonCode: 'NO_DETERMINISTIC_GAIN', trainDelta, holdoutDelta };
+    }
+  }
+  if (trainDelta < minImprovement) {
+    return { action: 'REVERT', reasonCode: 'INSUFFICIENT_IMPROVEMENT', trainDelta, holdoutDelta };
+  }
+  if (ctx.requireHoldout && !hasHoldout) {
+    return { action: 'REVERT', reasonCode: 'MISSING_REQUIRED_HOLDOUT', trainDelta, holdoutDelta: null };
+  }
+  if (hasHoldout && holdoutDelta! < -holdoutTolerance) {
+    return { action: 'REVERT', reasonCode: 'HOLDOUT_REGRESSION', trainDelta, holdoutDelta };
+  }
+  if (
+    hasHoldout &&
+    typeof ctx.initialHoldoutScore === 'number' &&
+    Number.isFinite(ctx.initialHoldoutScore)
+  ) {
+    const cumTol =
+      typeof ctx.cumulativeHoldoutTolerance === 'number' &&
+      Number.isFinite(ctx.cumulativeHoldoutTolerance)
+        ? ctx.cumulativeHoldoutTolerance
+        : holdoutTolerance;
+    const cumulativeDelta = +(ctx.candidateHoldoutScore! - ctx.initialHoldoutScore).toFixed(4);
+    if (cumulativeDelta < -cumTol) {
+      return { action: 'REVERT', reasonCode: 'CUMULATIVE_HOLDOUT_REGRESSION', trainDelta, holdoutDelta };
+    }
+  }
+  return { action: 'KEEP', reasonCode: 'SCORE_IMPROVED_AND_VERIFIED', trainDelta, holdoutDelta };
+}
+
+/**
+ * `rsi-ledger/2` JSONL 상태 전이 독립 검증기(CI 독립 실행용).
+ * `run_start` → (`PREPARE` → `KEEP` | `REVERT`) → `run_end` 불변식 및
+ * `parentNodeId`, `parentSha`, `candidateSha`, `resultSha` 연쇄 일치를 검증한다.
+ */
+function validateLedgerV2Standalone(records: Array<Record<string, any>>): {
+  valid: boolean;
+  reason?: string;
+} {
+  if (records.length === 0 || records[0].type !== 'run_start' || records[0].schema !== 'rsi-ledger/2') {
+    return { valid: false, reason: '첫 행이 rsi-ledger/2 run_start가 아닙니다.' };
+  }
+  const runId = records[0].runId;
+  let lastConfirmedSha: string = records[0].startSha;
+  let currentParentNodeId: string | null = null;
+  let lastIteration = 0;
+  let openPrepare: Record<string, any> | null = null;
+  let ended = false;
+
+  for (let i = 1; i < records.length; i += 1) {
+    const rec = records[i];
+    if (ended) return { valid: false, reason: 'run_end 이후 추가 레코드가 있습니다.' };
+    if (rec.schema !== 'rsi-ledger/2' || rec.runId !== runId) {
+      return { valid: false, reason: 'schema 또는 runId가 일치하지 않습니다.' };
+    }
+    if (rec.type === 'PREPARE') {
+      if (openPrepare || rec.iteration <= lastIteration || rec.parentSha !== lastConfirmedSha) {
+        return { valid: false, reason: 'PREPARE 상태 전이 위반' };
+      }
+      if (rec.parentNodeId !== currentParentNodeId) {
+        return { valid: false, reason: 'PREPARE parentNodeId 불일치' };
+      }
+      openPrepare = rec;
+    } else if (rec.type === 'iteration') {
+      if (rec.iteration <= lastIteration || rec.parentSha !== lastConfirmedSha) {
+        return { valid: false, reason: 'iteration 번호 또는 parentSha 불일치' };
+      }
+      if (rec.parentNodeId !== currentParentNodeId) {
+        return { valid: false, reason: `iteration parentNodeId 불일치(expected=${String(currentParentNodeId)}, actual=${String(rec.parentNodeId)})` };
+      }
+      if (rec.action === 'KEEP') {
+        if (
+          !openPrepare ||
+          openPrepare.iteration !== rec.iteration ||
+          rec.candidateSha !== openPrepare.expectedCommit ||
+          rec.resultSha !== rec.candidateSha
+        ) {
+          return { valid: false, reason: '선행 PREPARE 누락 또는 candidateSha 불일치 KEEP 감지' };
+        }
+        lastConfirmedSha = rec.candidateSha;
+        currentParentNodeId = rec.nodeId;
+        openPrepare = null;
+      } else if (rec.action === 'REVERT' || rec.action === 'ERROR') {
+        if (openPrepare) {
+          if (openPrepare.iteration !== rec.iteration) {
+            return { valid: false, reason: '미결 PREPARE iteration 불일치' };
+          }
+          openPrepare = null;
+        }
+        if (rec.candidateSha !== null || rec.resultSha !== lastConfirmedSha) {
+          return { valid: false, reason: 'REVERT candidateSha/resultSha 불일치' };
+        }
+      } else {
+        return { valid: false, reason: `알 수 없는 action: ${String(rec.action)}` };
+      }
+      lastIteration = rec.iteration;
+    } else if (rec.type === 'run_end') {
+      if (openPrepare || rec.finalHeadSha !== lastConfirmedSha) {
+        return { valid: false, reason: 'run_end finalHeadSha 불일치 또는 미결 PREPARE 잔존' };
+      }
+      ended = true;
+    } else {
+      return { valid: false, reason: `알 수 없는 type: ${String(rec.type)}` };
+    }
+  }
+  return { valid: true };
+}
+
+test('10. [Astra M1] scorer.mjs는 신뢰 누적 DSR 시행 수(nCumulative)를 수용하고 하향 불가·비정상 입력 거부·stderr 진단 로그를 보장한다', async () => {
+  const { FIXED_DSR_N_BUDGET, resolveCumulativeTrials } = await loadScorerModule();
+  // 10-1) 단위 검증: 기본값·상향 주입·하향 방지·다중 소스 최대값·비정상 입력 Fail-Closed 거부
+  assert.deepEqual(resolveCumulativeTrials({ envValue: undefined }), {
+    nBudget: FIXED_DSR_N_BUDGET,
+    nCumulative: 72,
+    source: 'budget_default',
+  });
+  assert.deepEqual(resolveCumulativeTrials({ envValue: '   ' }), {
+    nBudget: FIXED_DSR_N_BUDGET,
+    nCumulative: 72,
+    source: 'budget_default',
+  });
+  assert.deepEqual(resolveCumulativeTrials({ envValue: '240' }), {
+    nBudget: 72,
+    nCumulative: 240,
+    source: 'env:RSI_CUMULATIVE_TRIALS',
+  });
+  assert.deepEqual(resolveCumulativeTrials({ envValue: '18' }), {
+    nBudget: 72,
+    nCumulative: 72,
+    source: 'env:RSI_CUMULATIVE_TRIALS(clamped_to_budget)',
+  });
+  assert.deepEqual(
+    resolveCumulativeTrials({ envValue: '120', manifestCumulativeTrials: 300, metaCumulativeTrials: 180 }),
+    {
+      nBudget: 72,
+      nCumulative: 300,
+      source: 'manifest',
+    },
+  );
+  assert.deepEqual(resolveCumulativeTrials({ metaCumulativeTrials: 30 }), {
+    nBudget: 72,
+    nCumulative: 72,
+    source: 'run_meta(clamped_to_budget)',
+  });
+
+  for (const invalidVal of ['0', '-5', '72.5', 'NaN', 'Infinity', 'abc', 0, -10, 12.3, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () => resolveCumulativeTrials({ envValue: invalidVal }),
+      /INVALID_CUMULATIVE_TRIALS/,
+      `비정상 입력(${String(invalidVal)})은 거부되어야 합니다.`,
+    );
+  }
+
+  // 10-2) CLI subprocess 검증: 미설정 / 상향(288) / 하향 시도(12 -> 72 고정) / 비정상(0, -5, 72.5, NaN)
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-dsr-cum-'));
+  try {
+    const subjStdout = execFileSync(
+      process.execPath,
+      ['--no-warnings', path.join(EVAL_DIR, 'subject.mjs')],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 15_000 },
+    );
+    const captureFile = writeCaptureEnvelope(workTmpDir, 'capture.json', subjStdout);
+
+    const runCliScorer = (envExtra: Record<string, string>) =>
+      spawnSync(
+        process.execPath,
+        ['--no-warnings', path.join(EVAL_DIR, 'scorer.mjs'), captureFile],
+        {
+          cwd: tmpdir(),
+          env: {
+            PATH: process.env.PATH ?? '',
+            RSI_SPLIT: 'train',
+            RSI_EVAL_STAGE: 'scorer',
+            ...envExtra,
+          },
+          encoding: 'utf8',
+          timeout: 60_000,
+        },
+      );
+
+    const baseRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: '' });
+    assert.equal(baseRes.status, 0, `빈 문자열 기본 실행 실패: ${baseRes.stderr}`);
+    assert.ok(baseRes.stderr.includes('nBudget=72'));
+    assert.ok(baseRes.stderr.includes('nCumulative=72'));
+    assert.ok(baseRes.stderr.includes('nCumulativeSource=budget_default'));
+    const baseJson = JSON.parse(baseRes.stdout.trim());
+    assert.equal(baseJson.meta.nBudget, 72);
+    assert.equal(baseJson.meta.nCumulative, 72);
+    assert.equal(baseJson.meta.nCumulativeSource, 'budget_default');
+
+    const highRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: '288' });
+    assert.equal(highRes.status, 0, `상향 누적 실행 실패: ${highRes.stderr}`);
+    assert.ok(highRes.stderr.includes('nBudget=72'));
+    assert.ok(highRes.stderr.includes('nCumulative=288'));
+    assert.ok(highRes.stderr.includes('nCumulativeSource=env:RSI_CUMULATIVE_TRIALS'));
+    const highJson = JSON.parse(highRes.stdout.trim());
+    assert.equal(highJson.meta.nBudget, 72);
+    assert.equal(highJson.meta.nCumulative, 288);
+    assert.equal(highJson.meta.nCumulativeSource, 'env:RSI_CUMULATIVE_TRIALS');
+    assert.ok(
+      highJson.metricVector.dsrQuality <= baseJson.metricVector.dsrQuality,
+      '누적 시행 수 증가 시 dsrQuality는 단조 비증가해야 합니다.',
+    );
+
+    const lowRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: '12' });
+    assert.equal(lowRes.status, 0, `하향 시도 클램프 실행 실패: ${lowRes.stderr}`);
+    const lowJson = JSON.parse(lowRes.stdout.trim());
+    assert.equal(lowJson.meta.nBudget, 72);
+    assert.equal(lowJson.meta.nCumulative, 72, 'nCumulative는 nBudget=72 미만으로 하향될 수 없습니다.');
+    assert.equal(lowJson.meta.nCumulativeSource, 'env:RSI_CUMULATIVE_TRIALS(clamped_to_budget)');
+    assert.equal(lowJson.totalScore, baseJson.totalScore);
+
+    // parseStrictEvaluationJson 호환성 확인
+    const localRunnerPath = resolveGonOrcaBotsModule('rsi-runner.mjs');
+    if (localRunnerPath) {
+      const runnerMod = await import(pathToFileURL(localRunnerPath).href);
+      const parsed = runnerMod.parseStrictEvaluationJson(highRes.stdout.trim(), 'train');
+      assert.equal(parsed.valid, true);
+      assert.equal(parsed.totalScore, highJson.totalScore);
+    }
+
+    // manifest.cumulativeTrials 주입 시 holdout CLI 채점에서도 max(72, 360)=360 반영 확인
+    const holdoutCumDir = path.join(workTmpDir, 'holdout-cum-manifest');
+    exportSyntheticHoldout({ outDir: holdoutCumDir });
+    const holdoutManifestPath = path.join(holdoutCumDir, 'manifest.json');
+    chmodSync(holdoutManifestPath, 0o600);
+    const holdoutManifestObj = JSON.parse(readFileSync(holdoutManifestPath, 'utf8'));
+    holdoutManifestObj.cumulativeTrials = 360;
+    writeFileSync(holdoutManifestPath, `${JSON.stringify(holdoutManifestObj, null, 2)}\n`, 'utf8');
+    chmodSync(holdoutManifestPath, 0o400);
+
+    const holdoutCumRes = spawnSync(
+      process.execPath,
+      ['--no-warnings', path.join(EVAL_DIR, 'scorer.mjs'), captureFile, holdoutCumDir],
+      {
+        cwd: tmpdir(),
+        env: {
+          PATH: process.env.PATH ?? '',
+          RSI_SPLIT: 'holdout',
+          RSI_EVAL_STAGE: 'scorer',
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+    assert.equal(holdoutCumRes.status, 0, `holdout manifest 누적 시행 실행 실패: ${holdoutCumRes.stderr}`);
+    assert.ok(holdoutCumRes.stderr.includes('nBudget=72'));
+    assert.ok(holdoutCumRes.stderr.includes('nCumulative=360'));
+    assert.ok(holdoutCumRes.stderr.includes('nCumulativeSource=manifest'));
+    const holdoutCumJson = JSON.parse(holdoutCumRes.stdout.trim());
+    assert.equal(holdoutCumJson.meta.nBudget, 72);
+    assert.equal(holdoutCumJson.meta.nCumulative, 360);
+    assert.equal(holdoutCumJson.meta.nCumulativeSource, 'manifest');
+
+    for (const bad of ['0', '-5', '72.5', 'NaN', 'Infinity', 'not-a-number']) {
+      const badRes = runCliScorer({ RSI_CUMULATIVE_TRIALS: bad });
+      assert.notEqual(badRes.status, 0, `비정상 RSI_CUMULATIVE_TRIALS='${bad}'는 거부되어야 합니다.`);
+      assert.ok(badRes.stderr.includes('INVALID_CUMULATIVE_TRIALS'), `오류 코드 누락(${bad}): ${badRes.stderr}`);
+    }
+  } finally {
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('11. [Astra M2 + Carbon m1] Holdout manifest.datasetSha 필수 검증 및 Holdout 튜플 해시 핀 고정(HOLDOUT_DATASET_SHA_MISMATCH / HOLDOUT_PIN_MISMATCH)', async () => {
+  const { EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA, loadVerifiedHoldoutUniverse } = await loadScorerModule();
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-holdout-pin-'));
+  try {
+    // 11-1) 기본 synthetic-holdout 출력의 datasetSha가 EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA와 100% 일치
+    const defaultDir = path.join(workTmpDir, 'default-synth');
+    const defaultSummary = exportSyntheticHoldout({ outDir: defaultDir });
+    assert.equal(defaultSummary.datasetSha, EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA);
+    const loadedDefault = loadVerifiedHoldoutUniverse(defaultDir, {
+      pinnedHoldoutSha256: EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA,
+    });
+    assert.equal(loadedDefault.dates.length, 500);
+
+    // 11-2) manifest.datasetSha 누락·null·형식 오류·값 변조 및 universe.datasetSha 변조 -> HOLDOUT_DATASET_SHA_MISMATCH
+    const mutateManifestField = (label: string, mutator: (m: Record<string, any>) => void) => {
+      const dir = path.join(workTmpDir, `bad-dsha-${label}`);
+      exportSyntheticHoldout({ outDir: dir });
+      const mp = path.join(dir, 'manifest.json');
+      chmodSync(mp, 0o600);
+      const manifest = JSON.parse(readFileSync(mp, 'utf8'));
+      mutator(manifest);
+      writeFileSync(mp, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      assert.throws(
+        () => loadVerifiedHoldoutUniverse(dir),
+        /HOLDOUT_DATASET_SHA_MISMATCH/,
+        `${label}: HOLDOUT_DATASET_SHA_MISMATCH가 발생해야 합니다.`,
+      );
+    };
+
+    mutateManifestField('missing', (m) => {
+      delete m.datasetSha;
+    });
+    mutateManifestField('null', (m) => {
+      m.datasetSha = null;
+    });
+    mutateManifestField('bad-format', (m) => {
+      m.datasetSha = 'not-a-64-hex-sha';
+    });
+    mutateManifestField('uppercase-hex', (m) => {
+      m.datasetSha = EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA.toUpperCase();
+    });
+    mutateManifestField('wrong-hex', (m) => {
+      const flip = m.datasetSha.startsWith('0') ? '1' : '0';
+      m.datasetSha = `${flip}${m.datasetSha.slice(1)}`;
+    });
+
+    // universe.datasetSha 변조(파일 sha256은 재계산해 일치시키되 universe.datasetSha만 틀리게 조작)
+    const badUniverseShaDir = path.join(workTmpDir, 'bad-universe-dsha');
+    exportSyntheticHoldout({ outDir: badUniverseShaDir });
+    const dp = path.join(badUniverseShaDir, 'holdout-benchmark.json');
+    const mp = path.join(badUniverseShaDir, 'manifest.json');
+    chmodSync(dp, 0o600);
+    chmodSync(mp, 0o600);
+    const uObj = JSON.parse(readFileSync(dp, 'utf8'));
+    uObj.datasetSha = 'f'.repeat(64);
+    const uStr = `${JSON.stringify(uObj, null, 2)}\n`;
+    writeFileSync(dp, uStr, 'utf8');
+    const mObj = JSON.parse(readFileSync(mp, 'utf8'));
+    mObj.sha256 = sha256Hex(uStr);
+    writeFileSync(mp, `${JSON.stringify(mObj, null, 2)}\n`, 'utf8');
+    assert.throws(() => loadVerifiedHoldoutUniverse(badUniverseShaDir), /HOLDOUT_DATASET_SHA_MISMATCH/);
+
+    // 11-3) 다른 시드로 정상 재수출된 synthetic Holdout -> EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA 핀 불일치(HOLDOUT_PIN_MISMATCH)
+    const altSeedDir = path.join(workTmpDir, 'alt-seed-synth');
+    const altSummary = exportSyntheticHoldout({ outDir: altSeedDir, seed: 'krx-synth-holdout-alt-v9' });
+    assert.notEqual(altSummary.datasetSha, EXPECTED_SYNTHETIC_HOLDOUT_DATASET_SHA);
+    assert.throws(() => loadVerifiedHoldoutUniverse(altSeedDir), /HOLDOUT_PIN_MISMATCH/);
+
+    // 11-4) RSI_PINNED_HOLDOUT_SHA256 불일치 및 형식 오류 -> HOLDOUT_PIN_MISMATCH (합성·관측 모두)
+    assert.throws(
+      () => loadVerifiedHoldoutUniverse(defaultDir, { pinnedHoldoutSha256: 'a'.repeat(64) }),
+      /HOLDOUT_PIN_MISMATCH/,
+    );
+    assert.throws(
+      () => loadVerifiedHoldoutUniverse(defaultDir, { pinnedHoldoutSha256: 'invalid-pin' }),
+      /HOLDOUT_PIN_MISMATCH/,
+    );
+
+    // 관측 데이터(observed_daily_adjusted) Holdout 번들에서의 RSI_PINNED_HOLDOUT_SHA256 검증
+    const obsHoldoutDir = path.join(workTmpDir, 'observed-holdout');
+    mkdirSync(obsHoldoutDir, { recursive: true });
+    const baseSynth = createHoldoutBenchmarkUniverse();
+    const obsDraft: UniverseSeries = {
+      datasetKind: 'observed_daily_adjusted',
+      datasetId: 'observed:adjusted:holdout-test',
+      dates: baseSynth.dates.slice(0, 80),
+      assets: baseSynth.assets.slice(0, 3).map((a) => ({ ...a, bars: a.bars.slice(0, 80) })),
+      benchmarkCode: baseSynth.assets[0].code,
+    };
+    const obsDatasetSha = computeUniverseDatasetSha(obsDraft);
+    const obsFinal: UniverseSeries = { ...obsDraft, datasetSha: obsDatasetSha };
+    const obsText = `${JSON.stringify(obsFinal, null, 2)}\n`;
+    writeFileSync(path.join(obsHoldoutDir, 'holdout-benchmark.json'), obsText, 'utf8');
+    writeFileSync(
+      path.join(obsHoldoutDir, 'manifest.json'),
+      `${JSON.stringify(
+        {
+          schemaVersion: 'research-sealed-manifest/1',
+          mode: 'observed-export',
+          datasetKind: 'observed_daily_adjusted',
+          datasetId: obsFinal.datasetId,
+          datasetSha: obsDatasetSha,
+          fileName: 'holdout-benchmark.json',
+          sha256: sha256Hex(obsText),
+          byteLength: Buffer.byteLength(obsText, 'utf8'),
+          assetCount: obsFinal.assets.length,
+          tradingDays: obsFinal.dates.length,
+          firstDate: obsFinal.dates[0],
+          lastDate: obsFinal.dates[obsFinal.dates.length - 1],
+          codes: obsFinal.assets.map((a) => a.code),
+          benchmarkCode: obsFinal.benchmarkCode ?? null,
+          createdAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    const loadedObs = loadVerifiedHoldoutUniverse(obsHoldoutDir, { pinnedHoldoutSha256: obsDatasetSha });
+    assert.equal(loadedObs.datasetKind, 'observed_daily_adjusted');
+    assert.throws(
+      () => loadVerifiedHoldoutUniverse(obsHoldoutDir, { pinnedHoldoutSha256: 'b'.repeat(64) }),
+      /HOLDOUT_PIN_MISMATCH/,
+    );
+  } finally {
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('12. [Carbon M2] bindGenomeToUniverse는 safeAsset을 우선 예약하고 단일·포트폴리오 게놈 모두 UNIVERSE_BIND_INVALID 없이 Holdout에 바인딩한다', async () => {
+  const { bindGenomeToUniverse, scoreGenomeOnUniverse } = await loadScorerModule();
+  const holdoutU = createHoldoutBenchmarkUniverse();
+  const holdoutCodes = new Set(holdoutU.assets.map((a) => a.code));
+  const baseSingle = JSON.parse(readFileSync(CANDIDATE_PATH, 'utf8')) as StrategyGenomeV1;
+
+  // 12-1) 단일 게놈 + Holdout 미노출 safeAsset('900010') + 9종목(Holdout과 겹치지 않는 다수 종목 포함)
+  const singleWithMissingSafeDraft: Omit<StrategyGenomeV1, 'id'> = {
+    ...baseSingle,
+    universe: {
+      codes: ['900001', '900002', '900003', '900004', '900005', '900006', '900007', '900008', '900009'],
+      safeAsset: '900010',
+    },
+  };
+  const singleWithMissingSafe: StrategyGenomeV1 = {
+    ...singleWithMissingSafeDraft,
+    id: computeGenomeId(singleWithMissingSafeDraft),
+  };
+  assert.equal(validateStrategyGenome(singleWithMissingSafe).ok, true);
+
+  const boundSingle1 = bindGenomeToUniverse(singleWithMissingSafe, holdoutU);
+  assert.equal(boundSingle1.universe.safeAsset, '900104', 'BondETF(900104)가 우선 safeAsset으로 예약되어야 합니다.');
+  assert.equal(boundSingle1.universe.codes.includes('900104'), false, '예약된 safeAsset이 codes에 중복 편입되면 안 됩니다.');
+  assert.ok(boundSingle1.universe.codes.every((c) => holdoutCodes.has(c)));
+
+  // 12-2) 단일 게놈 + 이미 Holdout에 존재하는 safeAsset('900104') + 10개 미노출 위험 종목(충돌 유발 시나리오)
+  const singleWithPresentSafeDraft: Omit<StrategyGenomeV1, 'id'> = {
+    ...baseSingle,
+    universe: {
+      codes: ['900001', '900007', '900008', '900009', '800001', '800002', '800003', '800004', '800005', '800006'],
+      safeAsset: '900104',
+    },
+  };
+  const singleWithPresentSafe: StrategyGenomeV1 = {
+    ...singleWithPresentSafeDraft,
+    id: computeGenomeId(singleWithPresentSafeDraft),
+  };
+  assert.equal(validateStrategyGenome(singleWithPresentSafe).ok, true);
+
+  const boundSingle2 = bindGenomeToUniverse(singleWithPresentSafe, holdoutU);
+  assert.equal(boundSingle2.universe.safeAsset, '900104');
+  assert.equal(boundSingle2.universe.codes.includes('900104'), false);
+  assert.equal(boundSingle2.universe.codes.length, 9);
+  const scoredSingle = scoreGenomeOnUniverse(singleWithPresentSafe, holdoutU, 'holdout', {
+    envCumulativeTrials: undefined,
+  });
+  assert.equal(typeof scoredSingle.totalScore, 'number');
+
+  // 12-3) 포트폴리오 게놈: signal.safeAsset='900010'(미노출), universe.safeAsset=null(명시적 null), assets는 Holdout에 전부 존재
+  const portNullUniSafeDraft: Omit<StrategyGenomeV1, 'id'> = {
+    schemaVersion: 'strategy-genome/1',
+    parentId: null,
+    family: 'portfolio_allocation',
+    signal: {
+      kind: 'dual_momentum',
+      assets: ['900001', '900002', '900003'],
+      safeAsset: '900010',
+      rebalanceDays: 20,
+      lookbackDays: 60,
+    },
+    universe: {
+      codes: ['900001', '900002', '900003'],
+      safeAsset: null,
+    },
+    execution: { timing: 'next_open', rebalanceDays: 20 },
+    sizing: { kind: 'all_in', maxAllocationPct: 100 },
+    risk: { unconstrained: true, rules: [] },
+    parents: [],
+    provenance: { origin: 'test_fixture' },
+  };
+  const portNullUniSafe: StrategyGenomeV1 = {
+    ...portNullUniSafeDraft,
+    id: computeGenomeId(portNullUniSafeDraft),
+  };
+  assert.equal(validateStrategyGenome(portNullUniSafe).ok, true);
+
+  const boundPort1 = bindGenomeToUniverse(portNullUniSafe, holdoutU);
+  assert.equal(boundPort1.signal.kind, 'dual_momentum');
+  if (boundPort1.signal.kind === 'dual_momentum') {
+    assert.equal(boundPort1.signal.safeAsset, '900104', 'universe.safeAsset이 null이어도 signal.safeAsset은 독립 바인딩되어야 합니다.');
+    assert.equal(boundPort1.signal.assets.includes('900104'), false);
+  }
+  assert.equal(boundPort1.universe.safeAsset, null, '명시적 universe.safeAsset=null은 그대로 보존되어야 합니다.');
+
+  // 12-4) 포트폴리오 게놈: signal.safeAsset='900103'(Holdout 존재), universe.safeAsset='900010'(미노출), assets 일부 미노출
+  const portSplitSafeDraft: Omit<StrategyGenomeV1, 'id'> = {
+    ...portNullUniSafeDraft,
+    signal: {
+      kind: 'faber_gtaa',
+      assets: ['900001', '900007', '900008', '900009'],
+      safeAsset: '900103',
+      rebalanceDays: 20,
+      smaPeriod: 100,
+    },
+    universe: {
+      codes: ['900001', '900007', '900008', '900009'],
+      safeAsset: '900010',
+    },
+  };
+  const portSplitSafe: StrategyGenomeV1 = {
+    ...portSplitSafeDraft,
+    id: computeGenomeId(portSplitSafeDraft),
+  };
+  assert.equal(validateStrategyGenome(portSplitSafe).ok, true);
+
+  const boundPort2 = bindGenomeToUniverse(portSplitSafe, holdoutU);
+  if (boundPort2.signal.kind === 'faber_gtaa') {
+    assert.equal(boundPort2.signal.safeAsset, '900103', 'Holdout에 존재하는 signal.safeAsset(900103)은 유지되어야 합니다.');
+    assert.equal(boundPort2.signal.assets.includes('900103'), false);
+    assert.equal(boundPort2.signal.assets.includes('900104'), false);
+    assert.ok(boundPort2.signal.assets.every((c) => holdoutCodes.has(c)));
+  }
+  assert.equal(boundPort2.universe.safeAsset, '900104', '미노출 universe.safeAsset은 독립적으로 BondETF(900104)로 바인딩되어야 합니다.');
+  assert.equal(boundPort2.universe.codes.includes('900104'), false);
+  assert.equal(boundPort2.universe.codes.includes('900103'), false);
+
+  const scoredPort = scoreGenomeOnUniverse(portSplitSafe, holdoutU, 'holdout', {
+    envCumulativeTrials: undefined,
+  });
+  assert.equal(typeof scoredPort.totalScore, 'number');
+});
+
+test('13. [Carbon M1 + Astra M3 + Astra m1] research-export는 dangling/순환 symlink·bare Git·.git 내부를 거부하고 force 교체 실패 시 기존 0400 권한을 보존한다', () => {
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-export-hardening-'));
+  try {
+    // 13-1) 저장소 내부 미생성 경로를 가리키는 dangling symlink -> FORBIDDEN_REPO_OUTPUT_DIR
+    const danglingToRepo = path.join(workTmpDir, 'dangling-to-repo');
+    symlinkSync(path.join(REPO_ROOT, 'rsi', 'does-not-exist-yet', 'sealed'), danglingToRepo);
+    assert.throws(
+      () => assertOutsideGitRepository(danglingToRepo),
+      (err: unknown) => err instanceof ResearchExportError && err.code === 'FORBIDDEN_REPO_OUTPUT_DIR',
+    );
+    assert.throws(
+      () => assertOutsideGitRepository(path.join(danglingToRepo, 'nested-child')),
+      (err: unknown) => err instanceof ResearchExportError && err.code === 'FORBIDDEN_REPO_OUTPUT_DIR',
+    );
+
+    // 13-2) 저장소 외부 미생성 경로를 가리키는 dangling symlink -> FORBIDDEN_SYMLINK_OUTPUT_DIR
+    const danglingOutside = path.join(workTmpDir, 'dangling-outside');
+    symlinkSync(path.join(workTmpDir, 'target-does-not-exist'), danglingOutside);
+    assert.throws(
+      () => assertOutsideGitRepository(danglingOutside),
+      (err: unknown) => err instanceof ResearchExportError && err.code === 'FORBIDDEN_SYMLINK_OUTPUT_DIR',
+    );
+    assert.throws(
+      () => assertOutsideGitRepository(path.join(danglingOutside, 'sub')),
+      (err: unknown) => err instanceof ResearchExportError && err.code === 'FORBIDDEN_SYMLINK_OUTPUT_DIR',
+    );
+
+    // 13-3) 순환 심볼릭 링크 -> FORBIDDEN_SYMLINK_OUTPUT_DIR
+    const loopA = path.join(workTmpDir, 'loop-a');
+    const loopB = path.join(workTmpDir, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    assert.throws(
+      () => assertOutsideGitRepository(loopA),
+      (err: unknown) => err instanceof ResearchExportError && err.code === 'FORBIDDEN_SYMLINK_OUTPUT_DIR',
+    );
+
+    // 13-4) bare Git 저장소 및 하위 경로 거부 -> FORBIDDEN_REPO_OUTPUT_DIR
+    const bareRepoDir = path.join(workTmpDir, 'sample-bare.git');
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRepoDir], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 10_000,
+    });
+    for (const target of [
+      bareRepoDir,
+      path.join(bareRepoDir, 'sealed-out'),
+      path.join(bareRepoDir, 'objects', 'sealed-out'),
+    ]) {
+      assert.throws(
+        () => assertOutsideGitRepository(target),
+        (err: unknown) => err instanceof ResearchExportError && err.code === 'FORBIDDEN_REPO_OUTPUT_DIR',
+        `bare Git 경로(${target})는 거부되어야 합니다.`,
+      );
+    }
+
+    // 13-5) 일반 Git 저장소 `.git` 관리 디렉터리 내부 거부 -> FORBIDDEN_REPO_OUTPUT_DIR
+    const normalRepoDir = path.join(workTmpDir, 'sample-normal-repo');
+    execFileSync('git', ['init', '-b', 'main', normalRepoDir], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 10_000,
+    });
+    assert.throws(
+      () => assertOutsideGitRepository(path.join(normalRepoDir, '.git', 'sealed-out')),
+      (err: unknown) => err instanceof ResearchExportError && err.code === 'FORBIDDEN_REPO_OUTPUT_DIR',
+    );
+
+    // 13-6) force 교체 실패 시 기존 0400 파일 권한·내용 완전 보존 및 임시 파일 정리
+    const sealDir = path.join(workTmpDir, 'atomic-seal-dir');
+    mkdirSync(sealDir, { recursive: true, mode: 0o700 });
+    const sealedFile = path.join(sealDir, 'holdout-benchmark.json');
+    writeSealedReadOnlyFile(sealedFile, '{"v":1}\n', false);
+    assert.equal(lstatSync(sealedFile).mode & 0o777, 0o400);
+
+    // 13-6a) rename 단계 실패 주입
+    assert.throws(
+      () =>
+        writeSealedReadOnlyFile(sealedFile, '{"v":2}\n', true, {
+          rename: () => {
+            throw new Error('INJECTED_RENAME_EIO');
+          },
+        }),
+      /INJECTED_RENAME_EIO/,
+    );
+    assert.equal(lstatSync(sealedFile).mode & 0o777, 0o400, '교체 실패 후에도 기존 파일 권한은 0400이어야 합니다.');
+    assert.equal(readFileSync(sealedFile, 'utf8'), '{"v":1}\n', '교체 실패 후에도 기존 파일 내용이 유지되어야 합니다.');
+    assert.deepEqual(
+      readdirSync(sealDir).filter((f) => f.startsWith('.tmp-sealed-')),
+      [],
+      '실패한 임시 파일이 잔존하면 안 됩니다.',
+    );
+
+    // 13-6b) 실제 OS 쓰기 실패(디렉터리 읽기 전용 0500) 시 기존 파일 권한 0400 유지
+    chmodSync(sealDir, 0o500);
+    try {
+      assert.throws(() => writeSealedReadOnlyFile(sealedFile, '{"v":3}\n', true));
+      assert.equal(lstatSync(sealedFile).mode & 0o777, 0o400);
+      assert.equal(readFileSync(sealedFile, 'utf8'), '{"v":1}\n');
+    } finally {
+      chmodSync(sealDir, 0o700);
+    }
+
+    // 13-6c) 정상 --force 교체 시 0400 권한 및 새 내용 반영
+    writeSealedReadOnlyFile(sealedFile, '{"v":4}\n', true);
+    assert.equal(lstatSync(sealedFile).mode & 0o777, 0o400);
+    assert.equal(readFileSync(sealedFile, 'utf8'), '{"v":4}\n');
+  } finally {
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('14. [Astra M4 + Carbon m2] observed-export는 비통과/미완료 run을 rejectedRuns[]로 배제하고 단기 종목을 skippedShortCodes[]로 분리하며 --codes 필터를 지원한다', () => {
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-obs-quality-'));
+
+  const buildWeekdayYmds = (startIso: string, count: number): string[] => {
+    const out: string[] = [];
+    const cur = new Date(`${startIso}T00:00:00Z`);
+    while (out.length < count) {
+      if (cur.getUTCDay() !== 0 && cur.getUTCDay() !== 6) {
+        out.push(cur.toISOString().slice(0, 10).replaceAll('-', ''));
+      }
+      cur.setUTCDate(cur.getUTCDate() + 1);
+    }
+    return out;
+  };
+
+  try {
+    // 14-1) 품질 실패/미완료 run만 존재하는 DB -> NO_ELIGIBLE_OBSERVED_RUNS로 실패, 비통과 run 절대 내보내지 않음
+    const failOnlyDbPath = path.join(workTmpDir, 'fail-only.sqlite');
+    const failDb = new DatabaseSync(failOnlyDbPath);
+    try {
+      failDb.exec(`
+        CREATE TABLE daily_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id, date));
+      `);
+      const badRuns = [
+        { id: 'r-failed', code: '005930', adjustment: 'adjusted', coverageComplete: true, quality: { state: 'failed' } },
+        { id: 'r-unverified', code: '000660', adjustment: 'adjusted', coverageComplete: true, quality: { state: 'unverified' } },
+        { id: 'r-partial-cov', code: '035420', adjustment: 'adjusted', coverageComplete: false, quality: { state: 'passed' } },
+        { id: 'r-partial-next', code: '051910', adjustment: 'adjusted', coverageComplete: true, nextDate: '20250215', quality: { state: 'passed' } },
+        { id: 'r-status-inc', code: '069500', adjustment: 'adjusted', coverageComplete: true, status: { complete: false, phase: 'loading' }, quality: { state: 'passed' } },
+        { id: 'r-status-err', code: '105560', adjustment: 'adjusted', coverageComplete: true, status: { complete: true, error: 'rate limit' }, quality: { state: 'passed' } },
+      ];
+      const insRun = failDb.prepare('INSERT INTO daily_runs VALUES (?, ?)');
+      const insBar = failDb.prepare('INSERT INTO daily_bars VALUES (?, ?, ?)');
+      const dates20 = buildWeekdayYmds('2025-01-02', 20);
+      for (const r of badRuns) {
+        insRun.run(r.id, JSON.stringify(r));
+        for (const d of dates20) {
+          insBar.run(r.id, d, JSON.stringify({ date: d, open: 10000, high: 10100, low: 9900, close: 10050, volume: 100000 }));
+        }
+      }
+    } finally {
+      failDb.close();
+    }
+
+    const failOutDir = path.join(workTmpDir, 'fail-out');
+    assert.throws(
+      () => exportObservedFromSqlite({ dbPath: failOnlyDbPath, outDir: failOutDir }),
+      (err: unknown) => {
+        if (!(err instanceof ResearchExportError) || err.code !== 'NO_ELIGIBLE_OBSERVED_RUNS') {
+          return false;
+        }
+        const rejected = (err.details?.rejectedRuns as Array<{ runId: string }>) ?? [];
+        return rejected.length === 6;
+      },
+    );
+    assert.equal(existsSync(failOutDir), false, '통과 run이 0건이면 출력 디렉터리/파일을 생성하지 않아야 합니다.');
+
+    // 14-2) 주력 장기 3종목(100일) + 단기 신규상장 1종목(15일) + 품질 실패/미완료 2종목 혼합 DB
+    const mixedDbPath = path.join(workTmpDir, 'mixed.sqlite');
+    const mixedDb = new DatabaseSync(mixedDbPath);
+    try {
+      mixedDb.exec(`
+        CREATE TABLE daily_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id, date));
+        CREATE TABLE market_instruments (code TEXT PRIMARY KEY, exchange TEXT NOT NULL, body TEXT NOT NULL);
+      `);
+      const insInst = mixedDb.prepare('INSERT INTO market_instruments VALUES (?, ?, ?)');
+      const insRun = mixedDb.prepare('INSERT INTO daily_runs VALUES (?, ?)');
+      const insBar = mixedDb.prepare('INSERT INTO daily_bars VALUES (?, ?, ?)');
+      const dates100 = buildWeekdayYmds('2024-09-02', 100);
+      const datesShort15 = dates100.slice(-15);
+
+      const specs = [
+        { id: 'run-005930', code: '005930', kind: 'stock', dates: dates100, coverageComplete: true, qualityState: 'passed' },
+        { id: 'run-000660', code: '000660', kind: 'stock', dates: dates100, coverageComplete: true, qualityState: 'passed' },
+        { id: 'run-069500', code: '069500', kind: 'etf', dates: dates100, coverageComplete: true, qualityState: 'passed' },
+        { id: 'run-450000', code: '450000', kind: 'stock', dates: datesShort15, coverageComplete: true, qualityState: 'passed' },
+        { id: 'run-035420', code: '035420', kind: 'stock', dates: dates100, coverageComplete: true, qualityState: 'failed' },
+        { id: 'run-051910', code: '051910', kind: 'stock', dates: dates100, coverageComplete: false, qualityState: 'passed' },
+      ];
+      for (const s of specs) {
+        insInst.run(s.code, 'KOSPI', JSON.stringify({ code: s.code, name: `종목-${s.code}`, kind: s.kind }));
+        insRun.run(
+          s.id,
+          JSON.stringify({
+            id: s.id,
+            code: s.code,
+            adjustment: 'adjusted',
+            to: s.dates[s.dates.length - 1],
+            coverageComplete: s.coverageComplete,
+            nextDate: null,
+            status: { complete: true, error: null },
+            quality: { state: s.qualityState },
+          }),
+        );
+        for (let i = 0; i < s.dates.length; i += 1) {
+          const px = 50_000 + i * 50;
+          insBar.run(
+            s.id,
+            s.dates[i],
+            JSON.stringify({ date: s.dates[i], open: px, high: px + 300, low: px - 300, close: px + 100, volume: 500_000 }),
+          );
+        }
+      }
+    } finally {
+      mixedDb.close();
+    }
+
+    const mixedOutDir = path.join(workTmpDir, 'mixed-out');
+    const mixedSummary = exportObservedFromSqlite({ dbPath: mixedDbPath, outDir: mixedOutDir });
+    assert.deepEqual(mixedSummary.exportedCodes, ['000660', '005930', '069500']);
+    assert.equal(mixedSummary.tradingDays, 100, '단기 종목 1건으로 인해 주력 100일 교집합이 절단되면 안 됩니다.');
+    assert.deepEqual(mixedSummary.skippedShortCodes, ['450000']);
+    assert.deepEqual(mixedSummary.skippedCodes, ['450000']);
+    assert.deepEqual(
+      mixedSummary.rejectedRuns.map((r) => r.code).sort(),
+      ['035420', '051910'],
+    );
+    assert.ok(/^[0-9a-f]{64}$/.test(mixedSummary.datasetSha));
+
+    // 14-3) CLI --codes 필터 지원 및 잘못된 코드 거부
+    const filteredOutDir = path.join(workTmpDir, 'filtered-out');
+    const cliFiltered = spawnSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        EXPORT_SCRIPT_PATH,
+        '--mode',
+        'observed-export',
+        '--db',
+        mixedDbPath,
+        '--out-dir',
+        filteredOutDir,
+        '--codes',
+        '005930,069500',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 15_000 },
+    );
+    assert.equal(cliFiltered.status, 0, `--codes 필터 실행 실패: ${cliFiltered.stderr}`);
+    const filteredSummary = JSON.parse(cliFiltered.stdout.trim());
+    assert.deepEqual(filteredSummary.exportedCodes, ['005930', '069500']);
+    assert.equal(filteredSummary.tradingDays, 100);
+    assert.deepEqual(filteredSummary.skippedShortCodes, []);
+    assert.deepEqual(filteredSummary.rejectedRuns, []);
+
+    const cliBadCodes = spawnSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        EXPORT_SCRIPT_PATH,
+        '--mode',
+        'observed-export',
+        '--db',
+        mixedDbPath,
+        '--out-dir',
+        path.join(workTmpDir, 'bad-codes-out'),
+        '--codes',
+        'BAD-CODE',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 15_000 },
+    );
+    assert.notEqual(cliBadCodes.status, 0);
+    assert.ok(cliBadCodes.stderr.includes('INVALID_CODES_FILTER'));
+  } finally {
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('15. [Astra M5] 실제 decideKeepOrRevert 런타임 판정(KEEP/HOLDOUT_REGRESSION/INSUFFICIENT_IMPROVEMENT) 및 rsi-ledger/2 원장 전이를 검증한다', async () => {
+  const { loadVerifiedHoldoutUniverse, scoreGenomeOnUniverse } = await loadScorerModule();
+  const { buildCandidatePatchProposal } = await loadProposeModule();
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-rsi-ledger-v2-'));
+  const sealedHoldoutDir = path.join(workTmpDir, 'sealed-holdout');
+
+  try {
+    exportSyntheticHoldout({ outDir: sealedHoldoutDir });
+    const trainU = createTrainBenchmarkUniverse();
+    const holdoutU = loadVerifiedHoldoutUniverse(sealedHoldoutDir);
+
+    const { contract } = parseAndValidateProgramMdStandalone(readFileSync(PROGRAM_MD_PATH, 'utf8'));
+    const baseUtf8 = readFileSync(CANDIDATE_PATH, 'utf8');
+    const baseSha = sha256Hex(baseUtf8);
+    const baseGenome = JSON.parse(baseUtf8) as StrategyGenomeV1;
+
+    // propose.mjs에서 실제 3연속 제안 추출:
+    // prop1(risk-vol-target-15), prop2(sizing-vol-target-18), prop3(sizing-atr-risk-120)
+    const proposals: Array<{ hypothesis: string; genome: StrategyGenomeV1 }> = [];
+    const propHistory: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 3; i += 1) {
+      const p = buildCandidatePatchProposal({
+        v: 1,
+        iteration: i + 1,
+        baselineTrainScore: 54.158,
+        lowestComponents: [{ id: 'tailRiskQuality', normalizedScore: 0.45, weight: 0.2 }],
+        history: propHistory,
+        files: [{ path: 'rsi/candidate.json', sha256: baseSha, utf8: baseUtf8 }],
+      });
+      assert.equal(p.kind, 'patch');
+      proposals.push({ hypothesis: p.hypothesis!, genome: JSON.parse(p.edits![0].utf8) });
+      propHistory.push({ hypothesis: p.hypothesis });
+    }
+
+    const tsMomGenome = JSON.parse(readFileSync(path.join(SEEDS_DIR, 'seed-ts-momentum.json'), 'utf8')) as StrategyGenomeV1;
+    const rsi2Genome = JSON.parse(readFileSync(path.join(SEEDS_DIR, 'seed-rsi2.json'), 'utf8')) as StrategyGenomeV1;
+
+    const scorePair = (g: StrategyGenomeV1) => ({
+      train: scoreGenomeOnUniverse(g, trainU, 'train', { envCumulativeTrials: undefined }),
+      holdout: scoreGenomeOnUniverse(g, holdoutU, 'holdout', { envCumulativeTrials: undefined }),
+    });
+
+    const baseScores = scorePair(baseGenome);
+    const prop1Scores = scorePair(proposals[0].genome);
+    const prop2Scores = scorePair(proposals[1].genome);
+    const prop3Scores = scorePair(proposals[2].genome);
+    const overfitScores = scorePair(tsMomGenome);
+    const degradedScores = scorePair(rsi2Genome);
+
+    // 로컬 gon-orca-bots 실모듈(rsi-climber.mjs, rsi-program.mjs) 동적 로드
+    const climberPath = resolveGonOrcaBotsModule('rsi-climber.mjs');
+    const programModPath = resolveGonOrcaBotsModule('rsi-program.mjs');
+    const realClimber = climberPath ? await import(pathToFileURL(climberPath).href) : null;
+    const realProgram = programModPath ? await import(pathToFileURL(programModPath).href) : null;
+
+    const evalVerdict = (ctx: Parameters<typeof decideKeepOrRevertContract>[0]) => {
+      const standalone = decideKeepOrRevertContract(ctx);
+      if (realClimber?.decideKeepOrRevert) {
+        const real = realClimber.decideKeepOrRevert(ctx);
+        assert.equal(real.action, standalone.action, '실모듈 decideKeepOrRevert action 불일치');
+        assert.equal(real.reasonCode, standalone.reasonCode, '실모듈 decideKeepOrRevert reasonCode 불일치');
+        assert.equal(real.trainDelta, standalone.trainDelta);
+        assert.equal(real.holdoutDelta, standalone.holdoutDelta);
+        return real;
+      }
+      return standalone;
+    };
+
+    const runId = 'run-test-20261202-001';
+    const programSha = sha256Hex(readFileSync(PROGRAM_MD_PATH, 'utf8'));
+    const lineageId = realProgram?.computeLineageId
+      ? realProgram.computeLineageId(contract.project, programSha)
+      : `lin-${sha256Hex(`${contract.project}:${programSha}`).slice(0, 12)}`;
+    const nodeIdFor = (iter: number) =>
+      realProgram?.computeNodeId
+        ? realProgram.computeNodeId(runId, iter)
+        : `node-${sha256Hex(`${runId}:${iter}`).slice(0, 16)}`;
+
+    const startSha = sha256Hex('commit-start').slice(0, 40);
+    const keepSha1 = sha256Hex('commit-keep-1').slice(0, 40);
+    const keepSha2 = sha256Hex('commit-keep-2').slice(0, 40);
+
+    const ledgerPath = path.join(workTmpDir, 'ledger.jsonl');
+    const records: Array<Record<string, any>> = [];
+    const appendRec = (rec: Record<string, any>) => {
+      records.push(rec);
+      if (realProgram?.appendLedgerV2Record) {
+        realProgram.appendLedgerV2Record(ledgerPath, rec);
+      } else {
+        writeFileSync(ledgerPath, `${records.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
+      }
+    };
+
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'run_start',
+      runId,
+      lineageId,
+      project: contract.project,
+      startSha,
+      baseline: {
+        train: baseScores.train.totalScore,
+        deterministic: baseScores.train.deterministicScore,
+        holdout: baseScores.holdout.totalScore,
+        holdoutPassed: baseScores.holdout.hardGatesPassed,
+        metricVector: baseScores.train.metricVector,
+      },
+    });
+
+    let curParentNodeId: string | null = null;
+    let curParentSha = startSha;
+    let curTrain = baseScores.train;
+    let curHoldout = baseScores.holdout;
+    const initialHoldoutScore = baseScores.holdout.totalScore;
+
+    // Iteration 1: KEEP (prop1: Train 상승 + Holdout 비회귀)
+    const v1 = evalVerdict({
+      hardGatesPassed: prop1Scores.train.hardGatesPassed && prop1Scores.holdout.hardGatesPassed,
+      baselineTrainScore: curTrain.totalScore,
+      candidateTrainScore: prop1Scores.train.totalScore,
+      baselineDeterministicScore: curTrain.deterministicScore,
+      candidateDeterministicScore: prop1Scores.train.deterministicScore,
+      baselineHoldoutScore: curHoldout.totalScore,
+      candidateHoldoutScore: prop1Scores.holdout.totalScore,
+      initialHoldoutScore,
+      minImprovement: contract.budget.minImprovement,
+      holdoutTolerance: contract.budget.holdoutTolerance,
+      cumulativeHoldoutTolerance: contract.budget.cumulativeHoldoutTolerance,
+      requireHoldout: true,
+      requireDeterministicGain: contract.evaluation.requireDeterministicGain,
+    });
+    assert.equal(v1.action, 'KEEP');
+    assert.equal(v1.reasonCode, 'SCORE_IMPROVED_AND_VERIFIED');
+    const node1 = nodeIdFor(1);
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'PREPARE',
+      runId,
+      lineageId,
+      iteration: 1,
+      nodeId: node1,
+      parentNodeId: curParentNodeId,
+      parentSha: curParentSha,
+      expectedCommit: keepSha1,
+    });
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'iteration',
+      runId,
+      lineageId,
+      iteration: 1,
+      nodeId: node1,
+      parentNodeId: curParentNodeId,
+      parentSha: curParentSha,
+      candidateSha: keepSha1,
+      resultSha: keepSha1,
+      hypothesis: proposals[0].hypothesis,
+      changedFiles: ['rsi/candidate.json'],
+      action: v1.action,
+      reasonCode: v1.reasonCode,
+    });
+    curParentNodeId = node1;
+    curParentSha = keepSha1;
+    curTrain = prop1Scores.train;
+    curHoldout = prop1Scores.holdout;
+
+    // Iteration 2: KEEP (prop2: 추가 Train 상승 + Holdout 비회귀)
+    const v2 = evalVerdict({
+      hardGatesPassed: prop2Scores.train.hardGatesPassed && prop2Scores.holdout.hardGatesPassed,
+      baselineTrainScore: curTrain.totalScore,
+      candidateTrainScore: prop2Scores.train.totalScore,
+      baselineDeterministicScore: curTrain.deterministicScore,
+      candidateDeterministicScore: prop2Scores.train.deterministicScore,
+      baselineHoldoutScore: curHoldout.totalScore,
+      candidateHoldoutScore: prop2Scores.holdout.totalScore,
+      initialHoldoutScore,
+      minImprovement: contract.budget.minImprovement,
+      holdoutTolerance: contract.budget.holdoutTolerance,
+      cumulativeHoldoutTolerance: contract.budget.cumulativeHoldoutTolerance,
+      requireHoldout: true,
+      requireDeterministicGain: contract.evaluation.requireDeterministicGain,
+    });
+    assert.equal(v2.action, 'KEEP');
+    assert.equal(v2.reasonCode, 'SCORE_IMPROVED_AND_VERIFIED');
+    const node2 = nodeIdFor(2);
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'PREPARE',
+      runId,
+      lineageId,
+      iteration: 2,
+      nodeId: node2,
+      parentNodeId: curParentNodeId,
+      parentSha: curParentSha,
+      expectedCommit: keepSha2,
+    });
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'iteration',
+      runId,
+      lineageId,
+      iteration: 2,
+      nodeId: node2,
+      parentNodeId: curParentNodeId,
+      parentSha: curParentSha,
+      candidateSha: keepSha2,
+      resultSha: keepSha2,
+      hypothesis: proposals[1].hypothesis,
+      changedFiles: ['rsi/candidate.json'],
+      action: v2.action,
+      reasonCode: v2.reasonCode,
+    });
+    curParentNodeId = node2;
+    curParentSha = keepSha2;
+    curTrain = prop2Scores.train;
+    curHoldout = prop2Scores.holdout;
+
+    // Iteration 3: REVERT (HOLDOUT_REGRESSION — seed-ts-momentum은 Train 크게 상승하나 Holdout 하락)
+    const v3 = evalVerdict({
+      hardGatesPassed: overfitScores.train.hardGatesPassed && overfitScores.holdout.hardGatesPassed,
+      baselineTrainScore: curTrain.totalScore,
+      candidateTrainScore: overfitScores.train.totalScore,
+      baselineDeterministicScore: curTrain.deterministicScore,
+      candidateDeterministicScore: overfitScores.train.deterministicScore,
+      baselineHoldoutScore: curHoldout.totalScore,
+      candidateHoldoutScore: overfitScores.holdout.totalScore,
+      initialHoldoutScore,
+      minImprovement: contract.budget.minImprovement,
+      holdoutTolerance: contract.budget.holdoutTolerance,
+      cumulativeHoldoutTolerance: contract.budget.cumulativeHoldoutTolerance,
+      requireHoldout: true,
+      requireDeterministicGain: contract.evaluation.requireDeterministicGain,
+    });
+    assert.equal(v3.action, 'REVERT');
+    assert.equal(v3.reasonCode, 'HOLDOUT_REGRESSION');
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'iteration',
+      runId,
+      lineageId,
+      iteration: 3,
+      nodeId: nodeIdFor(3),
+      parentNodeId: curParentNodeId,
+      parentSha: curParentSha,
+      candidateSha: null,
+      resultSha: curParentSha,
+      hypothesis: '과적합 시계열 모멘텀 전환 [h:seed-ts-momentum]',
+      changedFiles: ['rsi/candidate.json'],
+      action: v3.action,
+      reasonCode: v3.reasonCode,
+    });
+
+    // Iteration 4: REVERT (INSUFFICIENT_IMPROVEMENT — prop3은 prop2 대비 Train 소폭 상승(+0.031 < 0.25))
+    const v4 = evalVerdict({
+      hardGatesPassed: prop3Scores.train.hardGatesPassed,
+      baselineTrainScore: curTrain.totalScore,
+      candidateTrainScore: prop3Scores.train.totalScore,
+      baselineDeterministicScore: curTrain.deterministicScore,
+      candidateDeterministicScore: prop3Scores.train.deterministicScore,
+      baselineHoldoutScore: curHoldout.totalScore,
+      candidateHoldoutScore: prop3Scores.holdout.totalScore,
+      initialHoldoutScore,
+      minImprovement: contract.budget.minImprovement,
+      holdoutTolerance: contract.budget.holdoutTolerance,
+      cumulativeHoldoutTolerance: contract.budget.cumulativeHoldoutTolerance,
+      requireHoldout: true,
+      requireDeterministicGain: contract.evaluation.requireDeterministicGain,
+    });
+    assert.equal(v4.action, 'REVERT');
+    assert.equal(v4.reasonCode, 'INSUFFICIENT_IMPROVEMENT');
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'iteration',
+      runId,
+      lineageId,
+      iteration: 4,
+      nodeId: nodeIdFor(4),
+      parentNodeId: curParentNodeId,
+      parentSha: curParentSha,
+      candidateSha: null,
+      resultSha: curParentSha,
+      hypothesis: proposals[2].hypothesis,
+      changedFiles: ['rsi/candidate.json'],
+      action: v4.action,
+      reasonCode: v4.reasonCode,
+    });
+
+    // Iteration 5: REVERT (NO_DETERMINISTIC_GAIN — seed-rsi2 열화 후보)
+    const v5 = evalVerdict({
+      hardGatesPassed: degradedScores.train.hardGatesPassed,
+      baselineTrainScore: curTrain.totalScore,
+      candidateTrainScore: degradedScores.train.totalScore,
+      baselineDeterministicScore: curTrain.deterministicScore,
+      candidateDeterministicScore: degradedScores.train.deterministicScore,
+      baselineHoldoutScore: curHoldout.totalScore,
+      candidateHoldoutScore: degradedScores.holdout.totalScore,
+      initialHoldoutScore,
+      minImprovement: contract.budget.minImprovement,
+      holdoutTolerance: contract.budget.holdoutTolerance,
+      cumulativeHoldoutTolerance: contract.budget.cumulativeHoldoutTolerance,
+      requireHoldout: true,
+      requireDeterministicGain: contract.evaluation.requireDeterministicGain,
+    });
+    assert.equal(v5.action, 'REVERT');
+    assert.equal(v5.reasonCode, 'NO_DETERMINISTIC_GAIN');
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'iteration',
+      runId,
+      lineageId,
+      iteration: 5,
+      nodeId: nodeIdFor(5),
+      parentNodeId: curParentNodeId,
+      parentSha: curParentSha,
+      candidateSha: null,
+      resultSha: curParentSha,
+      hypothesis: '열화 RSI(2) 전환 [h:seed-rsi2]',
+      changedFiles: ['rsi/candidate.json'],
+      action: v5.action,
+      reasonCode: v5.reasonCode,
+    });
+
+    appendRec({
+      schema: 'rsi-ledger/2',
+      type: 'run_end',
+      runId,
+      lineageId,
+      stopReason: 'COMPLETED',
+      finalHeadSha: curParentSha,
+      keptCount: 2,
+      revertedCount: 3,
+      errorCount: 0,
+    });
+
+    // 원장 전이 검증: parentNodeId·candidateSha 연쇄 확인
+    const iterRecs = records.filter((r) => r.type === 'iteration');
+    assert.equal(iterRecs[0].parentNodeId, null);
+    assert.equal(iterRecs[0].candidateSha, keepSha1);
+    assert.equal(iterRecs[1].parentNodeId, node1);
+    assert.equal(iterRecs[1].candidateSha, keepSha2);
+    assert.equal(iterRecs[2].parentNodeId, node2);
+    assert.equal(iterRecs[2].candidateSha, null);
+    assert.equal(iterRecs[2].reasonCode, 'HOLDOUT_REGRESSION');
+    assert.equal(iterRecs[3].parentNodeId, node2);
+    assert.equal(iterRecs[3].candidateSha, null);
+    assert.equal(iterRecs[3].reasonCode, 'INSUFFICIENT_IMPROVEMENT');
+    assert.equal(iterRecs[4].parentNodeId, node2);
+    assert.equal(iterRecs[4].candidateSha, null);
+    assert.equal(iterRecs[4].reasonCode, 'NO_DETERMINISTIC_GAIN');
+
+    assert.equal(validateLedgerV2Standalone(records).valid, true);
+    if (realProgram?.readRsiLedger && realProgram?.validateLedgerTransitions) {
+      const parsedReal = realProgram.readRsiLedger(ledgerPath);
+      const transReal = realProgram.validateLedgerTransitions(parsedReal);
+      assert.equal(transReal.valid, true, `gon-orca-bots 원장 검증 실패: ${transReal.reason ?? ''}`);
+      assert.equal(transReal.lastConfirmedSha, keepSha2);
+    }
+
+    // 반례: PREPARE가 누락된 위조 KEEP 원장은 거부되어야 함
+    const forgedRecords = records.filter((r) => r.type !== 'PREPARE');
+    assert.equal(validateLedgerV2Standalone(forgedRecords).valid, false);
+    if (realProgram?.validateLedgerTransitions) {
+      const forgedCheck = realProgram.validateLedgerTransitions({
+        records: forgedRecords,
+        corruptLines: 0,
+        middleCorruptLines: 0,
+        trailingPartialLine: false,
+      });
+      assert.equal(forgedCheck.valid, false);
+    }
+  } finally {
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('16. [Carbon m4 + m5] collectRelativeImportGraphAst는 비리터럴 동적 import(expr)를 차단하고 propose.mjs는 전략 패밀리 전환 시 진화된 sizing을 보존한다', async () => {
+  const { buildCandidatePatchProposal } = await loadProposeModule();
+  // 16-1) 비리터럴 동적 import(expr) AST 차단 반례 회귀 테스트
+  const workTmpDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-ast-dyn-import-'));
+  try {
+    const dynIdentFile = path.join(workTmpDir, 'dyn-ident.mjs');
+    writeFileSync(dynIdentFile, 'export async function load(p) { return import(p); }\n', 'utf8');
+    assert.throws(
+      () => collectRelativeImportGraphAst([dynIdentFile]),
+      /비리터럴 동적 import/,
+      '식별자 기반 동적 import(p)는 assert.fail로 차단되어야 합니다.',
+    );
+
+    const dynTemplateFile = path.join(workTmpDir, 'dyn-template.mjs');
+    writeFileSync(dynTemplateFile, 'export async function load(x) { return import(`./mod-${x}.mjs`); }\n', 'utf8');
+    assert.throws(
+      () => collectRelativeImportGraphAst([dynTemplateFile]),
+      /비리터럴 동적 import/,
+      '템플릿 리터럴 기반 동적 import도 assert.fail로 차단되어야 합니다.',
+    );
+
+    // 정적 리터럴 동적 import('./dep.mjs')는 정상 수집
+    const depFile = path.join(workTmpDir, 'dep.mjs');
+    const staticDynFile = path.join(workTmpDir, 'static-dyn.mjs');
+    writeFileSync(depFile, 'export const ok = true;\n', 'utf8');
+    writeFileSync(staticDynFile, "export async function load() { return import('./dep.mjs'); }\n", 'utf8');
+    const collected = collectRelativeImportGraphAst([staticDynFile]);
+    assert.equal(collected.has(path.resolve(depFile)), true);
+  } finally {
+    rmSync(workTmpDir, { recursive: true, force: true });
+  }
+
+  // 16-2) propose.mjs seedFamilyMutations 진화 sizing 보존 회귀 테스트
+  const baseGenome = JSON.parse(readFileSync(CANDIDATE_PATH, 'utf8')) as StrategyGenomeV1;
+  const evolvedSizing = {
+    kind: 'atr_risk' as const,
+    atrPeriod: 14,
+    riskPerTradeBps: 120,
+    atrStopMultiple: 2.5,
+    maxAllocationPct: 85,
+  };
+  const evolvedDraft: Omit<StrategyGenomeV1, 'id'> = {
+    ...baseGenome,
+    sizing: evolvedSizing,
+    risk: {
+      unconstrained: false,
+      rules: [
+        {
+          kind: 'vol_target',
+          params: { volLookback: 20, targetAnnualVolPct: 15, maxScale: 1 },
+          provenance: { origin: 'induced', failureClusterId: 'TAIL' },
+        },
+      ],
+    },
+  };
+  const evolvedGenome: StrategyGenomeV1 = {
+    ...evolvedDraft,
+    id: computeGenomeId(evolvedDraft),
+  };
+  assert.equal(validateStrategyGenome(evolvedGenome).ok, true);
+
+  const evolvedUtf8 = `${JSON.stringify(evolvedGenome, null, 2)}\n`;
+  const evolvedSha = sha256Hex(evolvedUtf8);
+
+  // sizing·param 가설을 이미 시도한 이력을 주입해 seed-ts-momentum 및 seed-ibs 전환을 강제 유도
+  const triedHistory = [
+    { hypothesis: 'skip [h:sizing-vol-target-18]' },
+    { hypothesis: 'skip [h:sizing-atr-risk-120]' },
+    { hypothesis: 'skip [h:sizing-fixed-fraction-75]' },
+    { hypothesis: 'skip [h:param-ma-8-35]' },
+    { hypothesis: 'skip [h:param-ma-12-50]' },
+    { hypothesis: 'skip [h:param-ma-sma-10-40]' },
+  ];
+
+  const propTsMom = buildCandidatePatchProposal({
+    v: 1,
+    iteration: 7,
+    baselineTrainScore: 55,
+    lowestComponents: [{ id: 'dsrQuality', normalizedScore: 0.3, weight: 0.25 }],
+    history: triedHistory,
+    files: [{ path: 'rsi/candidate.json', sha256: evolvedSha, utf8: evolvedUtf8 }],
+  });
+  assert.equal(propTsMom.kind, 'patch');
+  assert.ok(propTsMom.hypothesis?.includes('[h:seed-ts-momentum]'));
+  const mutatedTsMom = JSON.parse(propTsMom.edits![0].utf8) as StrategyGenomeV1;
+  assert.equal(mutatedTsMom.signal.kind, 'ts_momentum');
+  assert.deepEqual(
+    mutatedTsMom.sizing,
+    evolvedSizing,
+    '이미 진화된 sizing(atr_risk)은 전략 패밀리 전환 시 seed.sizing(vol_target)으로 덮어쓰지 않고 보존되어야 합니다.',
+  );
+  assert.deepEqual(mutatedTsMom.risk, evolvedGenome.risk, '이미 유도된 적응형 리스크 가드레일도 보존되어야 합니다.');
+
+  // 반대로 sizing.kind === 'all_in'인 경우에는 seed.sizing을 그대로 채택
+  const allInDraft: Omit<StrategyGenomeV1, 'id'> = {
+    ...evolvedDraft,
+    sizing: { kind: 'all_in', maxAllocationPct: 100 },
+  };
+  const allInGenome: StrategyGenomeV1 = { ...allInDraft, id: computeGenomeId(allInDraft) };
+  const allInUtf8 = `${JSON.stringify(allInGenome, null, 2)}\n`;
+  const propFromAllIn = buildCandidatePatchProposal({
+    v: 1,
+    iteration: 7,
+    baselineTrainScore: 55,
+    lowestComponents: [{ id: 'dsrQuality', normalizedScore: 0.3, weight: 0.25 }],
+    history: triedHistory,
+    files: [{ path: 'rsi/candidate.json', sha256: sha256Hex(allInUtf8), utf8: allInUtf8 }],
+  });
+  assert.equal(propFromAllIn.kind, 'patch');
+  const mutatedFromAllIn = JSON.parse(propFromAllIn.edits![0].utf8) as StrategyGenomeV1;
+  assert.equal(mutatedFromAllIn.sizing.kind, 'vol_target', 'all_in 출발 시에는 시드 기본 sizing을 채택해야 합니다.');
 });

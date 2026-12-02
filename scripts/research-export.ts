@@ -6,24 +6,26 @@
  * `npm run typecheck`를 동시에 만족한다.
  *
  * 핵심 보안·위생 불변식:
- * 1. `--out-dir`이 Git 저장소·워크트리 내부(기존 경로·미생성 하위 경로·심볼릭 링크 우회 포함)이면
- *    즉시 `FORBIDDEN_REPO_OUTPUT_DIR` 오류로 거부한다.
+ * 1. `--out-dir`이 Git 저장소·워크트리·bare Git 저장소·`.git` 관리 디렉터리 내부
+ *    (기존 경로·미생성 하위 경로·dangling symlink 및 순환 링크 경유 포함)이면
+ *    즉시 `FORBIDDEN_REPO_OUTPUT_DIR` 또는 `FORBIDDEN_SYMLINK_OUTPUT_DIR` 오류로 거부한다.
  * 2. 출력 디렉터리는 `0700`, 생성된 데이터·매니페스트 파일은 `0400` 읽기 전용 권한으로 생성하며,
- *    기존 봉인 파일이 있으면 `--force` 명시 없이는 덮어쓰기를 거부(`OUTPUT_ALREADY_EXISTS`)한다.
+ *    기존 봉인 파일이 있으면 `--force` 명시 없이는 덮어쓰기를 거부(`OUTPUT_ALREADY_EXISTS`)하고,
+ *    `--force` 교체 시에도 기존 파일의 권한을 절대 `0600`으로 풀지 않고 임시 파일(`0400`)→POSIX `renameSync`로만 교체한다.
  * 3. `observed-export` 모드는 `node:sqlite` `DatabaseSync(..., { readOnly: true })` 전용으로
- *    `daily_runs`/`daily_bars`만 읽기 전용 조회하며 원본 원장을 절대 수정하지 않는다.
+ *    `daily_runs`/`daily_bars`만 읽기 전용 조회하며 품질 실패·부분 수집 run을 `rejectedRuns[]`로 배제하고
+ *    단기 종목의 교집합 절단을 방지(`skippedShortCodes[]`)하며 `--codes` 필터를 지원한다.
  */
 
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
-  existsSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
-  rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -48,18 +50,38 @@ export const PROMOTION_REQUIRED_TRAIN_DAYS = 630;
 export const PROMOTION_REQUIRED_HOLDOUT_DAYS = 126;
 export const RESEARCH_MIN_TRADING_DAYS = 252;
 
+/** 단기 종목 교집합 절단 방지 기본 중첩 일수 비율 (정족수 기준 시계열의 80%). */
+export const DEFAULT_MIN_OVERLAP_RATIO = 0.8;
+
+const MAX_SYMLINK_DEPTH = 40;
+const INSTRUMENT_CODE_RE = /^[0-9A-Z]{6}$/;
+
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = realpathSync(path.resolve(path.dirname(__filename), '..'));
 
 /** 표준 오류 코드를 포함하는 내보내기 예외. */
 export class ResearchExportError extends Error {
   readonly code: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, details?: Record<string, unknown>) {
     super(message);
     this.name = 'ResearchExportError';
     this.code = code;
+    if (details !== undefined) {
+      this.details = details;
+    }
   }
+}
+
+/** 품질 실패 또는 부분 수집으로 배제된 `daily_runs` 요약. */
+export interface RejectedDailyRun {
+  runId: string;
+  code: string;
+  adjustment: 'adjusted' | 'raw';
+  qualityState: string | null;
+  coverageComplete: boolean | null;
+  reasons: string[];
 }
 
 /** 외부 봉인 매니페스트 계약. */
@@ -68,7 +90,7 @@ export interface SealedBenchmarkManifest {
   mode: 'synthetic-holdout' | 'observed-export';
   datasetKind: DatasetKind;
   datasetId: string;
-  datasetSha: string | null;
+  datasetSha: string;
   fileName: string;
   sha256: string;
   byteLength: number;
@@ -80,6 +102,8 @@ export interface SealedBenchmarkManifest {
   benchmarkCode: string | null;
   createdAt: string;
   sampleSufficiency?: ObservedSampleSufficiency;
+  skippedShortCodes?: string[];
+  rejectedRunCount?: number;
 }
 
 /** PromotionGuard 기준 표본 충분성 진단 요약. */
@@ -119,12 +143,14 @@ export interface ObservedExportSummary {
   dataPath: string;
   manifestPath: string;
   datasetKind: 'observed_daily_adjusted' | 'observed_daily_raw';
-  datasetSha: string | null;
+  datasetSha: string;
   sha256: string;
   assetCount: number;
   tradingDays: number;
   exportedCodes: string[];
   skippedCodes: string[];
+  skippedShortCodes: string[];
+  rejectedRuns: RejectedDailyRun[];
   sampleSufficiency: ObservedSampleSufficiency;
 }
 
@@ -135,6 +161,12 @@ interface RawDailyRunRow {
   to?: string;
   startedAt?: string;
   coverageComplete?: boolean;
+  nextDate?: string | null;
+  status?: {
+    phase?: string;
+    complete?: boolean;
+    error?: string | null;
+  };
   quality?: { state?: string };
 }
 
@@ -164,34 +196,138 @@ function isSameOrInside(targetPath: string, parentDir: string): boolean {
 }
 
 /**
- * 아직 생성되지 않은 하위 경로까지 포함해, 존재하는 가장 가까운 조상의 `realpathSync` 기준으로
- * 실제 물리 경로를 해석한다.
+ * `lstatSync(p, { throwIfNoEntry: false })`와 `readlinkSync` 재귀 해석(순환 링크 감지 포함)으로
+ * 아직 생성되지 않은 하위 경로 및 깨진 심볼릭 링크(dangling symlink)까지 실제 물리 대상 경로로 해석한다.
  */
 export function resolvePathAllowingNonExistent(targetPath: string): string {
   const abs = path.resolve(targetPath);
-  const trailing: string[] = [];
-  let cursor = abs;
+  const root = path.parse(abs).root;
+  const queue = abs.slice(root.length).split(path.sep).filter(Boolean);
 
-  while (!existsSync(cursor)) {
-    const parent = path.dirname(cursor);
-    if (parent === cursor) break;
-    trailing.unshift(path.basename(cursor));
-    cursor = parent;
+  let current = root;
+  let symlinkHops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      current = path.dirname(current);
+      continue;
+    }
+
+    const candidate = path.join(current, seg);
+    let lst;
+    try {
+      lst = lstatSync(candidate, { throwIfNoEntry: false });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOTDIR') {
+        throw new ResearchExportError(
+          'INVALID_OUTPUT_DIR',
+          `출력 경로의 상위 구성 요소가 디렉터리가 아닙니다: ${candidate}`,
+        );
+      }
+      throw err;
+    }
+
+    if (!lst) {
+      current = candidate;
+      continue;
+    }
+
+    if (lst.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > MAX_SYMLINK_DEPTH) {
+        throw new ResearchExportError(
+          'FORBIDDEN_SYMLINK_OUTPUT_DIR',
+          `보안 차단: 순환 심볼릭 링크가 감지되었습니다: ${candidate}`,
+        );
+      }
+      const linkTarget = readlinkSync(candidate);
+      const resolvedTarget = path.isAbsolute(linkTarget)
+        ? linkTarget
+        : path.resolve(current, linkTarget);
+      const targetRoot = path.parse(resolvedTarget).root;
+      const targetSegs = resolvedTarget.slice(targetRoot.length).split(path.sep).filter(Boolean);
+      current = targetRoot;
+      queue.unshift(...targetSegs);
+      continue;
+    }
+
+    if (queue.length > 0 && !lst.isDirectory()) {
+      throw new ResearchExportError(
+        'INVALID_OUTPUT_DIR',
+        `출력 경로의 상위 구성 요소가 디렉터리가 아닙니다: ${candidate}`,
+      );
+    }
+
+    current = candidate;
   }
 
-  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
-  return trailing.length > 0 ? path.join(realBase, ...trailing) : realBase;
+  return current;
 }
 
 /**
- * 지정된 경로 및 모든 조상 디렉터리에 `.git` 엔트리(일반 저장소 디렉터리 또는 링크 워크트리 파일)가
- * 존재하는지 탐색한다.
+ * 경로의 구성 요소 중 타깃이 존재하지 않는 깨진 심볼릭 링크(dangling symlink)가 있는지 검사한다.
+ */
+function findDanglingSymlinkInPath(absLogicalPath: string): string | null {
+  const root = path.parse(absLogicalPath).root;
+  const segs = absLogicalPath.slice(root.length).split(path.sep).filter(Boolean);
+  let cursor = root;
+  for (const seg of segs) {
+    cursor = path.join(cursor, seg);
+    const lst = lstatSync(cursor, { throwIfNoEntry: false });
+    if (!lst) return null;
+    if (lst.isSymbolicLink()) {
+      const resolved = resolvePathAllowingNonExistent(cursor);
+      const targetStat = lstatSync(resolved, { throwIfNoEntry: false });
+      if (!targetStat) {
+        return cursor;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 디렉터리가 bare Git 저장소(`HEAD` 파일 + `objects/` + `refs/` + `config` 파일) 또는
+ * `.git` 관리 디렉터리(워크트리 gitdir 포함)인지 판별한다.
+ */
+function isBareOrGitAdminDirectory(dirPath: string): boolean {
+  const dirStat = lstatSync(dirPath, { throwIfNoEntry: false });
+  if (!dirStat || !dirStat.isDirectory()) {
+    return false;
+  }
+  if (path.basename(dirPath) === '.git') {
+    return true;
+  }
+  const headStat = lstatSync(path.join(dirPath, 'HEAD'), { throwIfNoEntry: false });
+  if (!headStat || !headStat.isFile()) {
+    return false;
+  }
+  const objectsStat = lstatSync(path.join(dirPath, 'objects'), { throwIfNoEntry: false });
+  const refsStat = lstatSync(path.join(dirPath, 'refs'), { throwIfNoEntry: false });
+  const configStat = lstatSync(path.join(dirPath, 'config'), { throwIfNoEntry: false });
+  if (objectsStat?.isDirectory() && refsStat?.isDirectory() && configStat?.isFile()) {
+    return true;
+  }
+  const commonDirStat = lstatSync(path.join(dirPath, 'commondir'), { throwIfNoEntry: false });
+  const gitDirStat = lstatSync(path.join(dirPath, 'gitdir'), { throwIfNoEntry: false });
+  return Boolean(commonDirStat?.isFile() && gitDirStat?.isFile());
+}
+
+/**
+ * 지정된 경로 및 모든 조상 디렉터리에서 `.git` 엔트리(일반 저장소/링크 워크트리),
+ * bare Git 저장소, `.git` 관리 디렉터리 내부 여부를 탐색한다.
  */
 function findNearestGitContainer(startPath: string): string | null {
   let cursor = startPath;
   while (true) {
     const dotGit = path.join(cursor, '.git');
-    if (existsSync(dotGit)) {
+    if (lstatSync(dotGit, { throwIfNoEntry: false }) !== undefined) {
+      return cursor;
+    }
+    if (isBareOrGitAdminDirectory(cursor)) {
       return cursor;
     }
     const parent = path.dirname(cursor);
@@ -203,8 +339,9 @@ function findNearestGitContainer(startPath: string): string | null {
 }
 
 /**
- * 출력 디렉터리가 Git 저장소/워크트리 내부(또는 그 하위 경로·심볼릭 링크 경유)가 아님을 강제 검증한다.
- * 저장소 내부 경로는 즉시 `FORBIDDEN_REPO_OUTPUT_DIR` 오류로 거부한다.
+ * 출력 디렉터리가 Git 저장소/워크트리/bare 저장소/`.git` 내부(또는 그 하위 경로·심볼릭/dangling 링크 경유)가
+ * 아님을 강제 검증한다. 저장소 내부 경로는 즉시 `FORBIDDEN_REPO_OUTPUT_DIR`,
+ * 심볼릭/깨진 링크 자체는 `FORBIDDEN_SYMLINK_OUTPUT_DIR` 오류로 거부한다.
  */
 export function assertOutsideGitRepository(rawOutDir: string): string {
   if (typeof rawOutDir !== 'string' || !rawOutDir.trim()) {
@@ -237,15 +374,23 @@ export function assertOutsideGitRepository(rawOutDir: string): string {
     );
   }
 
-  if (existsSync(absLogical)) {
-    const lst = lstatSync(absLogical);
-    if (lst.isSymbolicLink()) {
+  const danglingLink = findDanglingSymlinkInPath(absLogical);
+  if (danglingLink !== null) {
+    throw new ResearchExportError(
+      'FORBIDDEN_SYMLINK_OUTPUT_DIR',
+      `보안 차단: 깨진 심볼릭 링크(dangling symlink) 출력 경로는 허용되지 않습니다: ${danglingLink}`,
+    );
+  }
+
+  const logicalStat = lstatSync(absLogical, { throwIfNoEntry: false });
+  if (logicalStat) {
+    if (logicalStat.isSymbolicLink()) {
       throw new ResearchExportError(
         'FORBIDDEN_SYMLINK_OUTPUT_DIR',
         `보안 차단: 심볼릭 링크 출력 디렉터리는 허용되지 않습니다: ${absLogical}`,
       );
     }
-    if (!lst.isDirectory()) {
+    if (!logicalStat.isDirectory()) {
       throw new ResearchExportError(
         'INVALID_OUTPUT_DIR',
         `출력 경로가 디렉터리가 아닙니다: ${absLogical}`,
@@ -265,41 +410,63 @@ function ensureSealedOutputDir(outDirAbs: string): void {
 }
 
 /**
- * 봉인 파일(`0400`)을 원자적으로 작성한다.
- * 이미 파일이 존재하면 `force === true`일 때만 기존 정규 파일의 권한을 잠시 해제해 교체하고,
- * 기본값(`force === false`)에서는 `OUTPUT_ALREADY_EXISTS`로 덮어쓰기를 거부한다.
+ * 봉인 출력 대상 파일의 기존 상태를 `lstatSync(..., { throwIfNoEntry: false })`로 사전 검증한다.
  */
-function writeSealedReadOnlyFile(filePath: string, content: string, force: boolean): number {
-  const dir = path.dirname(filePath);
-  if (existsSync(filePath)) {
-    const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink() || !lst.isFile()) {
-      throw new ResearchExportError(
-        'FORBIDDEN_TARGET_FILE',
-        `기존 대상 경로가 일반 정규 파일이 아닙니다: ${filePath}`,
-      );
-    }
-    if (!force) {
-      throw new ResearchExportError(
-        'OUTPUT_ALREADY_EXISTS',
-        `봉인 출력 파일이 이미 존재합니다('${filePath}'). 덮어쓰려면 --force를 명시하세요.`,
-      );
-    }
-    chmodSync(filePath, 0o600);
+function assertSealedTargetPathReady(filePath: string, force: boolean): void {
+  const existingStat = lstatSync(filePath, { throwIfNoEntry: false });
+  if (!existingStat) return;
+  if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+    throw new ResearchExportError(
+      'FORBIDDEN_TARGET_FILE',
+      `기존 대상 경로가 일반 정규 파일이 아닙니다: ${filePath}`,
+    );
   }
+  if (!force) {
+    throw new ResearchExportError(
+      'OUTPUT_ALREADY_EXISTS',
+      `봉인 출력 파일이 이미 존재합니다('${filePath}'). 덮어쓰려면 --force를 명시하세요.`,
+    );
+  }
+}
 
+/** `writeSealedReadOnlyFile` 파일 시스템 연산 주입 인터페이스(테스트 전용). */
+export interface SealedWriteFsOps {
+  writeFile?: typeof writeFileSync;
+  rename?: typeof renameSync;
+}
+
+/**
+ * 봉인 파일(`0400`)을 원자적으로 작성한다.
+ * - 기존 파일의 퍼미션(`0400`)은 절대 `0600`으로 완화하지 않는다.
+ * - 같은 디렉터리에 배타적(`wx`) 임시 파일 작성 → `0400` 권한 설정 → POSIX `renameSync` 원자적 교체만 수행한다.
+ * - 임시 파일 작성 또는 교체 실패 시 임시 파일만 `unlinkSync`로 정리하고 기존 봉인 파일은 온전히 보존한다.
+ */
+export function writeSealedReadOnlyFile(
+  filePath: string,
+  content: string,
+  force: boolean,
+  ops: SealedWriteFsOps = {},
+): number {
+  assertSealedTargetPathReady(filePath, force);
+
+  const dir = path.dirname(filePath);
   const buf = Buffer.from(content, 'utf8');
-  const tmpPath = path.join(dir, `.tmp-sealed-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const tmpPath = path.join(
+    dir,
+    `.tmp-sealed-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const writeFn = ops.writeFile ?? writeFileSync;
+  const renameFn = ops.rename ?? renameSync;
+
   try {
-    writeFileSync(tmpPath, buf, { mode: 0o400 });
+    writeFn(tmpPath, buf, { mode: 0o400, flag: 'wx' });
     chmodSync(tmpPath, 0o400);
-    renameSync(tmpPath, filePath);
-    chmodSync(filePath, 0o400);
+    renameFn(tmpPath, filePath);
   } catch (err) {
     try {
-      if (existsSync(tmpPath)) {
-        chmodSync(tmpPath, 0o600);
-        rmSync(tmpPath, { force: true });
+      const tmpStat = lstatSync(tmpPath, { throwIfNoEntry: false });
+      if (tmpStat) {
+        unlinkSync(tmpPath);
       }
     } catch {
       // 임시 파일 정리 실패 무시
@@ -325,12 +492,8 @@ export function exportSyntheticHoldout(options: {
   const dataPath = path.join(safeOutDir, HOLDOUT_BENCHMARK_FILE);
   const manifestPath = path.join(safeOutDir, SEALED_MANIFEST_FILE);
 
-  if (!force && (existsSync(dataPath) || existsSync(manifestPath))) {
-    throw new ResearchExportError(
-      'OUTPUT_ALREADY_EXISTS',
-      `외부 봉인 디렉터리('${safeOutDir}')에 기존 파일이 존재합니다. 재실행하려면 --force를 지정하세요.`,
-    );
-  }
+  assertSealedTargetPathReady(dataPath, force);
+  assertSealedTargetPathReady(manifestPath, force);
 
   const universe = createHoldoutBenchmarkUniverse(seed);
   const datasetSha = computeUniverseDatasetSha(universe);
@@ -408,33 +571,114 @@ export function evaluateObservedSampleSufficiency(
   };
 }
 
-function qualityRank(state?: string): number {
-  if (state === 'passed') return 2;
-  if (state === 'unverified') return 1;
-  return 0;
+/**
+ * `--codes` 필터 입력(쉼표 구분 문자열 또는 문자열 배열)을 정규화·검증한다.
+ */
+export function parseCodesFilter(raw?: string | readonly string[]): string[] | null {
+  if (raw === undefined) return null;
+  const items = Array.isArray(raw)
+    ? raw.flatMap((v) => String(v).split(','))
+    : String(raw).split(',');
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const code = item.trim().toUpperCase();
+    if (!code) continue;
+    if (!INSTRUMENT_CODE_RE.test(code)) {
+      throw new ResearchExportError(
+        'INVALID_CODES_FILTER',
+        `--codes에 유효하지 않은 6자리 종목 코드가 포함되어 있습니다: '${item.trim()}'`,
+      );
+    }
+    if (!seen.has(code)) {
+      seen.add(code);
+      normalized.push(code);
+    }
+  }
+  if (normalized.length === 0) {
+    throw new ResearchExportError(
+      'INVALID_CODES_FILTER',
+      '--codes 옵션이 비어 있습니다. 쉼표로 구분된 6자리 종목 코드를 지정하세요.',
+    );
+  }
+  return normalized;
+}
+
+/**
+ * `daily_runs` 행이 품질 통과(`quality.state === 'passed'`) 및 완전 수집 상태인지 엄격 검증한다.
+ */
+function inspectRunEligibility(run: RawDailyRunRow): string[] {
+  const reasons: string[] = [];
+  if (run.quality?.state !== 'passed') {
+    reasons.push(`quality_state:${String(run.quality?.state ?? 'missing')}`);
+  }
+  if (run.coverageComplete !== true) {
+    reasons.push('coverage_incomplete');
+  }
+  if (run.nextDate !== undefined && run.nextDate !== null) {
+    reasons.push('partial_next_date_pending');
+  }
+  if (run.status !== undefined) {
+    if (run.status.complete === false) {
+      reasons.push('status_incomplete');
+    }
+    if (typeof run.status.error === 'string' && run.status.error.trim().length > 0) {
+      reasons.push('status_error');
+    } else if (run.status.error && typeof run.status.error !== 'string') {
+      reasons.push('status_error');
+    }
+    if (
+      typeof run.status.phase === 'string' &&
+      ['loading', 'error', 'cancelled', 'failed'].includes(run.status.phase.toLowerCase())
+    ) {
+      reasons.push(`status_phase:${run.status.phase}`);
+    }
+  }
+  return reasons;
 }
 
 /**
  * 모드 2: `workspace.sqlite`에서 `DatabaseSync(..., { readOnly: true })`로만 `daily_runs`/`daily_bars`를
  * 읽어 외부 봉인 디렉터리로 내보내고, `manifest.json` SHA-256과 표본 충분성 진단을 생성한다.
+ * - `quality.state !== 'passed'`이거나 부분 수집/미완료 상태인 run은 유일 후보라도 절대 포함하지 않고
+ *   `rejectedRuns[]`로 격리하며, 통과 run이 0건이면 `NO_ELIGIBLE_OBSERVED_RUNS` 오류로 실패한다.
+ * - 정족수(상위 중앙값) 기준 시계열 대비 중첩 일수가 `minOverlapRatio`(기본 0.8) 미만인 단기 종목은
+ *   `skippedShortCodes[]`로 분리해 주력 장기 종목 교집합 급감을 방지한다.
  */
 export function exportObservedFromSqlite(options: {
   dbPath: string;
   outDir: string;
   adjustment?: 'adjusted' | 'raw';
+  codes?: string | readonly string[];
+  minOverlapRatio?: number;
   force?: boolean;
 }): ObservedExportSummary {
   const safeOutDir = assertOutsideGitRepository(options.outDir);
   const force = Boolean(options.force);
+  const codesList = parseCodesFilter(options.codes);
+  const codesFilter = codesList ? new Set(codesList) : null;
+
+  const minOverlapRatio = options.minOverlapRatio ?? DEFAULT_MIN_OVERLAP_RATIO;
+  if (
+    typeof minOverlapRatio !== 'number' ||
+    !Number.isFinite(minOverlapRatio) ||
+    minOverlapRatio <= 0 ||
+    minOverlapRatio > 1
+  ) {
+    throw new ResearchExportError(
+      'INVALID_MIN_OVERLAP_RATIO',
+      `minOverlapRatio는 (0, 1] 범위의 유한 숫자여야 합니다(actual=${String(minOverlapRatio)}).`,
+    );
+  }
 
   if (typeof options.dbPath !== 'string' || !options.dbPath.trim()) {
     throw new ResearchExportError('MISSING_DB_PATH', '--db <workspace.sqlite> 경로가 필수입니다.');
   }
   const absDbPath = path.resolve(options.dbPath.trim());
-  if (!existsSync(absDbPath)) {
+  const dbStat = lstatSync(absDbPath, { throwIfNoEntry: false });
+  if (!dbStat) {
     throw new ResearchExportError('DB_NOT_FOUND', `SQLite 원장 파일을 찾을 수 없습니다: ${absDbPath}`);
   }
-  const dbStat = lstatSync(absDbPath);
   if (dbStat.isSymbolicLink() || !dbStat.isFile()) {
     throw new ResearchExportError(
       'DB_NOT_REGULAR_FILE',
@@ -444,12 +688,8 @@ export function exportObservedFromSqlite(options: {
 
   const dataPath = path.join(safeOutDir, OBSERVED_BENCHMARK_FILE);
   const manifestPath = path.join(safeOutDir, SEALED_MANIFEST_FILE);
-  if (!force && (existsSync(dataPath) || existsSync(manifestPath))) {
-    throw new ResearchExportError(
-      'OUTPUT_ALREADY_EXISTS',
-      `외부 봉인 디렉터리('${safeOutDir}')에 기존 파일이 존재합니다. 재실행하려면 --force를 지정하세요.`,
-    );
-  }
+  assertSealedTargetPathReady(dataPath, force);
+  assertSealedTargetPathReady(manifestPath, force);
 
   const db = new DatabaseSync(absDbPath, { readOnly: true });
   try {
@@ -474,7 +714,7 @@ export function exportObservedFromSqlite(options: {
         try {
           const parsed = JSON.parse(String(row.body)) as RawMasterInstrumentRow;
           if (parsed && typeof parsed.code === 'string') {
-            masterMap.set(parsed.code, parsed);
+            masterMap.set(parsed.code.toUpperCase(), parsed);
           }
         } catch {
           // 개별 손상 행 무시
@@ -491,28 +731,45 @@ export function exportObservedFromSqlite(options: {
       try {
         const parsed = JSON.parse(String(row.body)) as RawDailyRunRow;
         if (parsed && typeof parsed.id === 'string' && typeof parsed.code === 'string') {
-          runs.push(parsed);
+          runs.push({ ...parsed, code: parsed.code.toUpperCase() });
         }
       } catch {
         // 개별 손상 행 무시
       }
     }
 
-    const hasAdjusted = runs.some((r) => r.adjustment === 'adjusted');
+    const scopedRuns = codesFilter ? runs.filter((r) => codesFilter.has(r.code)) : runs;
+    const hasPassedAdjusted = scopedRuns.some(
+      (r) => r.adjustment === 'adjusted' && inspectRunEligibility(r).length === 0,
+    );
+    const hasAnyAdjusted = scopedRuns.some((r) => r.adjustment === 'adjusted');
     const selectedAdjustment: 'adjusted' | 'raw' =
-      options.adjustment ?? (hasAdjusted ? 'adjusted' : 'raw');
+      options.adjustment ?? (hasPassedAdjusted || hasAnyAdjusted ? 'adjusted' : 'raw');
     const datasetKind: 'observed_daily_adjusted' | 'observed_daily_raw' =
       selectedAdjustment === 'adjusted' ? 'observed_daily_adjusted' : 'observed_daily_raw';
 
-    const matchingRuns = runs.filter((r) => r.adjustment === selectedAdjustment);
+    const matchingRuns = scopedRuns.filter((r) => r.adjustment === selectedAdjustment);
     const barStmt = db.prepare('SELECT date, body FROM daily_bars WHERE run_id = ? ORDER BY date ASC');
 
-    // 종목별 가장 품질 높고 최신이며 봉 데이터가 존재하는 실행 1건 선택
+    // 품질 통과 + 완전 수집 run만 후보로 수용하고, 미통과·부분 수집 run은 rejectedRuns[]로 격리
+    const rejectedRuns: RejectedDailyRun[] = [];
     const bestRunByCode = new Map<string, { run: RawDailyRunRow; bars: Bar[] }>();
-    for (const run of matchingRuns) {
-      const rawBars = barStmt.all(run.id) as Array<{ date: unknown; body: unknown }>;
-      if (rawBars.length === 0) continue;
 
+    for (const run of matchingRuns) {
+      const rejectReasons = inspectRunEligibility(run);
+      if (rejectReasons.length > 0) {
+        rejectedRuns.push({
+          runId: run.id,
+          code: run.code,
+          adjustment: run.adjustment,
+          qualityState: typeof run.quality?.state === 'string' ? run.quality.state : null,
+          coverageComplete: typeof run.coverageComplete === 'boolean' ? run.coverageComplete : null,
+          reasons: rejectReasons,
+        });
+        continue;
+      }
+
+      const rawBars = barStmt.all(run.id) as Array<{ date: unknown; body: unknown }>;
       const parsedBars: Bar[] = [];
       const seenDates = new Set<string>();
       for (const br of rawBars) {
@@ -547,7 +804,19 @@ export function exportObservedFromSqlite(options: {
           // 손상 봉 무시
         }
       }
-      if (parsedBars.length === 0) continue;
+
+      if (parsedBars.length === 0) {
+        rejectedRuns.push({
+          runId: run.id,
+          code: run.code,
+          adjustment: run.adjustment,
+          qualityState: run.quality?.state ?? null,
+          coverageComplete: run.coverageComplete ?? null,
+          reasons: ['no_valid_bars'],
+        });
+        continue;
+      }
+
       parsedBars.sort((a, b) => a.date.localeCompare(b.date));
 
       const existing = bestRunByCode.get(run.code);
@@ -556,60 +825,61 @@ export function exportObservedFromSqlite(options: {
         continue;
       }
 
-      const prevQ = qualityRank(existing.run.quality?.state);
-      const nextQ = qualityRank(run.quality?.state);
       const isBetter =
-        nextQ > prevQ ||
-        (nextQ === prevQ && parsedBars.length > existing.bars.length) ||
-        (nextQ === prevQ &&
-          parsedBars.length === existing.bars.length &&
-          String(run.to ?? '') > String(existing.run.to ?? ''));
+        parsedBars.length > existing.bars.length ||
+        (parsedBars.length === existing.bars.length &&
+          String(run.to ?? '') > String(existing.run.to ?? '')) ||
+        (parsedBars.length === existing.bars.length &&
+          String(run.to ?? '') === String(existing.run.to ?? '') &&
+          String(run.startedAt ?? '') > String(existing.run.startedAt ?? ''));
       if (isBetter) {
         bestRunByCode.set(run.code, { run, bars: parsedBars });
       }
     }
 
-    const sortedCodes = [...bestRunByCode.keys()].sort();
-    const skippedCodes: string[] = [];
+    if (bestRunByCode.size === 0) {
+      throw new ResearchExportError(
+        'NO_ELIGIBLE_OBSERVED_RUNS',
+        `품질 통과(quality.state === 'passed') 및 완전 수집된 daily_runs 후보가 0건입니다(배제 ${rejectedRuns.length}건, adjustment=${selectedAdjustment}).`,
+        { rejectedRuns, adjustment: selectedAdjustment, requestedCodes: codesList },
+      );
+    }
 
-    // 공통 거래일 교집합 정렬 (종목 간 날짜 축이 어긋나면 가장 긴 봉 시계열을 기준으로 교집합 유지)
-    let commonDates: string[] = [];
-    let includedCodes: string[] = [];
+    // 정족수(상위 중앙값) 기준 시계열 대비 중첩 일수가 기준 미만인 단기 종목은 skippedShortCodes[]로 분리
+    const byLenDesc = [...bestRunByCode.keys()].sort((a, b) => {
+      const diff = bestRunByCode.get(b)!.bars.length - bestRunByCode.get(a)!.bars.length;
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
 
-    if (sortedCodes.length > 0) {
-      let intersection = new Set<string>(bestRunByCode.get(sortedCodes[0])!.bars.map((b) => b.date));
-      for (let i = 1; i < sortedCodes.length; i += 1) {
-        const codeDates = new Set<string>(bestRunByCode.get(sortedCodes[i])!.bars.map((b) => b.date));
-        intersection = new Set([...intersection].filter((d) => codeDates.has(d)));
-      }
+    const quorumIdx = Math.floor((byLenDesc.length - 1) / 2);
+    const quorumLen = bestRunByCode.get(byLenDesc[quorumIdx])!.bars.length;
+    const minRequiredOverlapDays = Math.max(1, Math.ceil(quorumLen * minOverlapRatio));
 
-      if (intersection.size > 0) {
-        commonDates = [...intersection].sort();
-        includedCodes = sortedCodes;
+    const anchorCode = byLenDesc[0];
+    let commonDateSet = new Set<string>(bestRunByCode.get(anchorCode)!.bars.map((b) => b.date));
+    const includedCodes: string[] = [anchorCode];
+    const skippedShortCodes: string[] = [];
+    const skippedDisjointCodes: string[] = [];
+
+    for (let i = 1; i < byLenDesc.length; i += 1) {
+      const code = byLenDesc[i];
+      const cDates = new Set<string>(bestRunByCode.get(code)!.bars.map((b) => b.date));
+      const overlap = [...commonDateSet].filter((d) => cDates.has(d));
+      if (overlap.length === 0) {
+        skippedDisjointCodes.push(code);
+      } else if (overlap.length < minRequiredOverlapDays) {
+        skippedShortCodes.push(code);
       } else {
-        // 교집합이 비면 가장 긴 시계열 종목을 기준으로 교집합 > 0인 종목만 편입
-        const byLenDesc = [...sortedCodes].sort(
-          (a, b) => bestRunByCode.get(b)!.bars.length - bestRunByCode.get(a)!.bars.length,
-        );
-        const anchorCode = byLenDesc[0];
-        let anchorDates = new Set<string>(bestRunByCode.get(anchorCode)!.bars.map((b) => b.date));
-        includedCodes = [anchorCode];
-        for (let i = 1; i < byLenDesc.length; i += 1) {
-          const code = byLenDesc[i];
-          const cDates = new Set<string>(bestRunByCode.get(code)!.bars.map((b) => b.date));
-          const overlap = [...anchorDates].filter((d) => cDates.has(d));
-          if (overlap.length > 0) {
-            anchorDates = new Set(overlap);
-            includedCodes.push(code);
-          } else {
-            skippedCodes.push(code);
-          }
-        }
-        includedCodes.sort();
-        skippedCodes.sort();
-        commonDates = [...anchorDates].sort();
+        commonDateSet = new Set(overlap);
+        includedCodes.push(code);
       }
     }
+
+    includedCodes.sort();
+    skippedShortCodes.sort();
+    skippedDisjointCodes.sort();
+    const skippedCodes = [...new Set([...skippedShortCodes, ...skippedDisjointCodes])].sort();
+    const commonDates = [...commonDateSet].sort();
 
     const dateSet = new Set(commonDates);
     const assets: AssetSeries[] = includedCodes.map((code) => {
@@ -634,13 +904,8 @@ export function exportObservedFromSqlite(options: {
       ...(benchmarkCode ? { benchmarkCode } : {}),
     };
 
-    const datasetSha =
-      assets.length > 0 && commonDates.length > 0
-        ? computeUniverseDatasetSha(draftUniverse)
-        : null;
-    const finalUniverse: UniverseSeries = datasetSha
-      ? { ...draftUniverse, datasetSha }
-      : draftUniverse;
+    const datasetSha = computeUniverseDatasetSha(draftUniverse);
+    const finalUniverse: UniverseSeries = { ...draftUniverse, datasetSha };
 
     const sampleSufficiency = evaluateObservedSampleSufficiency(commonDates.length, datasetKind);
     const serialized = `${JSON.stringify(finalUniverse, null, 2)}\n`;
@@ -666,6 +931,8 @@ export function exportObservedFromSqlite(options: {
       benchmarkCode: benchmarkCode ?? null,
       createdAt: new Date().toISOString(),
       sampleSufficiency,
+      skippedShortCodes,
+      rejectedRunCount: rejectedRuns.length,
     };
 
     writeSealedReadOnlyFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, force);
@@ -684,6 +951,8 @@ export function exportObservedFromSqlite(options: {
       tradingDays: commonDates.length,
       exportedCodes: includedCodes,
       skippedCodes,
+      skippedShortCodes,
+      rejectedRuns,
       sampleSufficiency,
     };
   } finally {
@@ -707,7 +976,7 @@ export function runCli(argv: readonly string[] = process.argv.slice(2)): number 
       [
         '사용법:',
         '  node --no-warnings scripts/research-export.ts --mode synthetic-holdout --out-dir <외부절대경로> [--seed <시드>] [--force]',
-        '  node --no-warnings scripts/research-export.ts --mode observed-export --db <workspace.sqlite> --out-dir <외부절대경로> [--adjustment adjusted|raw] [--force]',
+        '  node --no-warnings scripts/research-export.ts --mode observed-export --db <workspace.sqlite> --out-dir <외부절대경로> [--adjustment adjusted|raw] [--codes 005930,000660] [--force]',
       ].join('\n'),
     );
     return 0;
@@ -735,6 +1004,8 @@ export function runCli(argv: readonly string[] = process.argv.slice(2)): number 
     if (mode === 'observed-export') {
       const dbPath = getOpt(argv, '--db');
       const rawAdj = getOpt(argv, '--adjustment');
+      const hasCodesFlag = argv.includes('--codes');
+      const rawCodes = hasCodesFlag ? (getOpt(argv, '--codes') ?? '') : undefined;
       if (rawAdj !== undefined && rawAdj !== 'adjusted' && rawAdj !== 'raw') {
         throw new ResearchExportError(
           'INVALID_ADJUSTMENT',
@@ -745,6 +1016,7 @@ export function runCli(argv: readonly string[] = process.argv.slice(2)): number 
         dbPath: dbPath ?? '',
         outDir,
         adjustment: rawAdj,
+        codes: rawCodes,
         force,
       });
       console.log(JSON.stringify(summary, null, 2));
@@ -758,7 +1030,15 @@ export function runCli(argv: readonly string[] = process.argv.slice(2)): number 
   } catch (err) {
     const code = err instanceof ResearchExportError ? err.code : 'RESEARCH_EXPORT_FAILED';
     const message = err instanceof Error ? err.message : String(err);
-    console.error(JSON.stringify({ ok: false, code, error: message }));
+    const details = err instanceof ResearchExportError ? err.details : undefined;
+    console.error(
+      JSON.stringify({
+        ok: false,
+        code,
+        error: message,
+        ...(details !== undefined ? { details } : {}),
+      }),
+    );
     return 2;
   }
 }
