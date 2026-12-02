@@ -413,6 +413,23 @@ export function isAbortError(err: unknown): boolean {
   return false;
 }
 
+/**
+ * 연구 라운드 폴링 오류가 자동 재시도 가능한 일시 오류인지 판별한다.
+ * - `AbortError` 및 `408`(Request Timeout)·`429`(Too Many Requests)를 제외한 `4xx`(예: `404 RUN_NOT_FOUND`)는 영구 오류(`false`).
+ * - 네트워크 오류(`status === 0` 또는 비-`ResearchApiError`), `408`, `429`, `5xx`(`status >= 500`)는 재시도 가능(`true`).
+ */
+export function isRetryableResearchPollError(err: unknown): boolean {
+  if (isAbortError(err)) return false;
+  if (err instanceof ResearchApiError) {
+    if (err.status === 0) return true;
+    if (err.status === 408 || err.status === 429) return true;
+    if (err.status >= 500) return true;
+    if (err.status >= 400 && err.status < 500) return false;
+    return true;
+  }
+  return true;
+}
+
 /** 연구 API 공통 fetch 래퍼. */
 async function researchRequest<T>(
   path: string,

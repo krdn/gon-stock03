@@ -15,6 +15,7 @@ import {
   fetchResearchRunDetail,
   fetchResearchRunEvents,
   isAbortError,
+  isRetryableResearchPollError,
   pauseResearchRun,
   resumeResearchRun,
   startResearchRun,
@@ -72,11 +73,33 @@ function isRunTerminal(state: ResearchRunRecord['state']): boolean {
   return state === 'completed' || state === 'cancelled' || state === 'failed';
 }
 
-/** 스냅샷 조회 결과 판별 유니온(중단·만료 vs 일시 오류 vs 정상). */
+/** 스냅샷 조회 결과 판별 유니온(정상 vs 일시 오류 vs 영구 4xx 오류 vs 중단·만료). */
 type RunSnapshotResult =
   | { kind: 'ok'; state: ResearchRunRecord['state'] }
   | { kind: 'transient_error'; message: string }
+  | { kind: 'permanent_error'; message: string }
   | { kind: 'aborted_or_stale' };
+
+/** 미확정 시작 요청 재시도용 고정 페이로드. */
+interface PendingStartPayload {
+  datasetId: ResearchDatasetId;
+  seed: string;
+  mode: ResearchRunMode;
+  budgetPreset: ResearchBudgetPreset;
+  parentGenomeId?: string;
+}
+
+/** 미확정 시작 요청 멱등성 인텐트. */
+interface PendingStartIntent {
+  idempotencyKey: string;
+  payload: PendingStartPayload;
+}
+
+/** 폴링 오류 상태(자동 재시도 가능 일시 오류 vs 영구 4xx 중지 오류). */
+interface PollErrorState {
+  message: string;
+  retryable: boolean;
+}
 
 /** 요청별 고유 idempotencyKey를 생성한다. */
 function createRunIdempotencyKey(prefix: 'ui-run' | 'ui-branch' = 'ui-run'): string {
@@ -122,30 +145,12 @@ export function EvolutionTab({
   const [submitting, setSubmitting] = useState(false);
   const [controlBusy, setControlBusy] = useState<'pause' | 'resume' | 'cancel' | 'branch' | null>(null);
   const [feedback, setFeedback] = useState('');
-  const [pollError, setPollError] = useState('');
-
-  // 부모 게놈 기본값: 하드코딩 해시 없이 게놈 목록의 unconstrained 루트 시드에서 동적 선택
-  useEffect(() => {
-    if (!parentGenomeId && genomes.length > 0) {
-      const unconstrainedSeed =
-        genomes.find(
-          g =>
-            g.unconstrained &&
-            g.parentGenomeId === null &&
-            g.genome.provenance?.origin === 'seed_catalog' &&
-            g.genome.signal.kind === 'ma_crossover',
-        ) ??
-        genomes.find(g => g.unconstrained && g.parentGenomeId === null) ??
-        genomes.find(g => g.unconstrained) ??
-        genomes[0];
-      setParentGenomeId(unconstrainedSeed.genomeId);
-    }
-  }, [genomes, parentGenomeId]);
+  const [pollError, setPollError] = useState<PollErrorState | null>(null);
 
   // 선택된 run이 없으면 가장 최근 run을 자동 복원(새로고침 시 동일 run/결과 유지)
   const effectiveRunId = selectedRunId ?? runs[0]?.id ?? null;
 
-  // 최신 선택 run ID·선택 세대·제어 연산 ID·미확정 멱등키·상태 전이 추적용 ref
+  // 최신 선택 run ID·선택 세대·제어 연산 ID·미확정 멱등키·상태 전이·영구 폴링 중단 추적용 ref
   const selectedRunIdRef = useRef<string | null>(effectiveRunId);
   const selectionGenRef = useRef(0);
   if (selectedRunIdRef.current !== effectiveRunId) {
@@ -153,17 +158,44 @@ export function EvolutionTab({
     selectionGenRef.current += 1;
   }
   const activeControlOpIdRef = useRef(0);
-  const pendingStartIntentRef = useRef<{ signature: string; idempotencyKey: string } | null>(null);
+  const userTouchedParentRef = useRef(false);
+  const pendingStartIntentRef = useRef<PendingStartIntent | null>(null);
   const pendingBranchIntentRef = useRef<{
     signature: string;
     idempotencyKey: string;
     branchSeed: string;
   } | null>(null);
+  const permanentPollErrorRunIdsRef = useRef<Set<string>>(new Set());
   const onDataMutatedRef = useRef(onDataMutated);
   onDataMutatedRef.current = onDataMutated;
   const prevRunStateByIdRef = useRef<Map<string, ResearchRunRecord['state']>>(new Map());
   const notifiedTerminalRunIdsRef = useRef<Set<string>>(new Set());
   const manualRefreshAbortRef = useRef<AbortController | null>(null);
+
+  // 부모 게놈 기본값: 하드코딩 해시 없이 게놈 목록의 unconstrained 루트 시드에서 동적 선택
+  // 단, 미확정 시작 인텐트가 살아 있거나 사용자가 직접 선택을 바꾼 뒤에는 지연 도착한 genomes가 parentGenomeId/payload를 덮어쓰지 못하게 차단
+  useEffect(() => {
+    if (
+      pendingStartIntentRef.current !== null ||
+      userTouchedParentRef.current ||
+      parentGenomeId ||
+      genomes.length === 0
+    ) {
+      return;
+    }
+    const unconstrainedSeed =
+      genomes.find(
+        g =>
+          g.unconstrained &&
+          g.parentGenomeId === null &&
+          g.genome.provenance?.origin === 'seed_catalog' &&
+          g.genome.signal.kind === 'ma_crossover',
+      ) ??
+      genomes.find(g => g.unconstrained && g.parentGenomeId === null) ??
+      genomes.find(g => g.unconstrained) ??
+      genomes[0];
+    setParentGenomeId(unconstrainedSeed.genomeId);
+  }, [genomes, parentGenomeId]);
 
   const loadRunSnapshot = useCallback(
     async (
@@ -196,7 +228,8 @@ export function EvolutionTab({
         const prevState = prevRunStateByIdRef.current.get(requestedRunId);
         prevRunStateByIdRef.current.set(requestedRunId, detail.run.state);
 
-        setPollError('');
+        permanentPollErrorRunIdsRef.current.delete(requestedRunId);
+        setPollError(null);
         setActiveRun(detail.run);
         setTrials(detail.trials);
         if (resetEvents) {
@@ -234,25 +267,38 @@ export function EvolutionTab({
         ) {
           return { kind: 'aborted_or_stale' };
         }
-        const message = err instanceof Error ? err.message : '라운드 상세를 일시적으로 불러오지 못했습니다.';
-        setPollError(message);
+        const retryable = isRetryableResearchPollError(err);
+        const message =
+          err instanceof Error
+            ? err.message
+            : retryable
+              ? '라운드 상세를 일시적으로 불러오지 못했습니다.'
+              : '라운드 정보를 찾을 수 없거나 조회할 수 없습니다.';
+        if (!retryable) {
+          permanentPollErrorRunIdsRef.current.add(requestedRunId);
+          setPollError({ message, retryable: false });
+          return { kind: 'permanent_error', message };
+        }
+        setPollError({ message, retryable: true });
         return { kind: 'transient_error', message };
       }
     },
     [],
   );
 
-  // 선택 라운드 변경 시 즉시 이벤트·시퀀스·일시오류·제어잠금 초기화 후 AbortController로 초기 스냅샷 1회 조회
+  // 선택 라운드 변경 시 즉시 이벤트·시퀀스·오류·제어잠금 초기화 후 AbortController로 초기 스냅샷 1회 조회
   useEffect(() => {
     setEvents([]);
-    setPollError('');
+    setPollError(null);
     setControlBusy(null);
+    activeControlOpIdRef.current += 1;
     lastSeqRef.current = 0;
     if (!effectiveRunId) {
       setActiveRun(null);
       setTrials([]);
       return;
     }
+    permanentPollErrorRunIdsRef.current.delete(effectiveRunId);
     setActiveRun(prev => (prev?.id === effectiveRunId ? prev : null));
     setTrials(prev => (prev.length > 0 && prev[0]?.runId === effectiveRunId ? prev : []));
 
@@ -263,21 +309,45 @@ export function EvolutionTab({
     };
   }, [effectiveRunId, loadRunSnapshot]);
 
-  // 활성(queued/running) 라운드에 한해 직렬 setTimeout 체인으로 폴링(일시 5xx/네트워크 오류 시 600ms 후 자동 재시도·복구)
+  // 활성(queued/running) 라운드에 한해 직렬 setTimeout 체인으로 폴링
+  // - 일시 오류(5xx/408/429/네트워크): 600ms 후 자동 재시도·복구
+  // - 영구 4xx 오류(예: 404 RUN_NOT_FOUND): 즉시 폴링 중지(추가 요청 0건) 및 알림 배너 유지
   const listedRunState = effectiveRunId ? (runs.find(r => r.id === effectiveRunId)?.state ?? null) : null;
   const activeRunState =
     activeRun && activeRun.id === effectiveRunId ? activeRun.state : listedRunState;
+  const pollStoppedPermanent = Boolean(pollError && !pollError.retryable);
 
   useEffect(() => {
-    if (!effectiveRunId || !activeRunState || !isRunActive(activeRunState)) return;
+    if (
+      !effectiveRunId ||
+      !activeRunState ||
+      !isRunActive(activeRunState) ||
+      pollStoppedPermanent ||
+      permanentPollErrorRunIdsRef.current.has(effectiveRunId)
+    ) {
+      return;
+    }
     let cancelled = false;
     let timerId: number | null = null;
     const controller = new AbortController();
 
     const pollOnce = async () => {
-      if (cancelled || controller.signal.aborted) return;
+      if (
+        cancelled ||
+        controller.signal.aborted ||
+        permanentPollErrorRunIdsRef.current.has(effectiveRunId)
+      ) {
+        return;
+      }
       const result = await loadRunSnapshot(effectiveRunId, false, controller.signal);
-      if (cancelled || controller.signal.aborted || result.kind === 'aborted_or_stale') return;
+      if (
+        cancelled ||
+        controller.signal.aborted ||
+        result.kind === 'aborted_or_stale' ||
+        result.kind === 'permanent_error'
+      ) {
+        return;
+      }
       if (result.kind === 'ok') {
         if (isRunActive(result.state)) {
           timerId = window.setTimeout(() => {
@@ -286,9 +356,13 @@ export function EvolutionTab({
         }
         return;
       }
-      // 일시 5xx/네트워크 오류: 선택된 활성 라운드가 유지되는 동안 자동 복구 재시도 예약
+      // 일시 5xx/408/429/네트워크 오류: 선택된 활성 라운드가 유지되는 동안 자동 복구 재시도 예약
       const lastKnown = prevRunStateByIdRef.current.get(effectiveRunId) ?? activeRunState;
-      if (selectedRunIdRef.current === effectiveRunId && !isRunTerminal(lastKnown)) {
+      if (
+        selectedRunIdRef.current === effectiveRunId &&
+        !isRunTerminal(lastKnown) &&
+        !permanentPollErrorRunIdsRef.current.has(effectiveRunId)
+      ) {
         timerId = window.setTimeout(() => {
           void pollOnce();
         }, 600);
@@ -304,7 +378,7 @@ export function EvolutionTab({
       if (timerId !== null) window.clearTimeout(timerId);
       controller.abort();
     };
-  }, [effectiveRunId, activeRunState, loadRunSnapshot]);
+  }, [effectiveRunId, activeRunState, pollStoppedPermanent, loadRunSnapshot]);
 
   // 언마운트 시 수동 새로고침 요청 취소
   useEffect(() => {
@@ -313,36 +387,41 @@ export function EvolutionTab({
     };
   }, []);
 
-  /** 원클릭 진화 라운드 시작 (`POST /api/research/runs`) — 실패·응답 유실 재시도 시 동일 멱등키 재사용. */
+  /** 원클릭 진화 라운드 시작 (`POST /api/research/runs`) — 실패·응답 유실 재시도 시 동일 멱등키·동일 페이로드 재사용. */
   async function handleStartRun() {
-    const cleanSeed = seedInput.trim();
-    if (!/^[A-Za-z0-9._:-]{1,80}$/.test(cleanSeed)) {
-      setFeedback('시드는 영문·숫자·._:- 조합 1~80자로 입력하세요 (예: 42).');
-      return;
-    }
-    const signature = `${datasetId}|${mode}|${budgetPreset}|${cleanSeed}|${parentGenomeId}`;
+    let payload: PendingStartPayload;
     let idempotencyKey: string;
-    if (pendingStartIntentRef.current?.signature === signature) {
+    if (pendingStartIntentRef.current !== null) {
+      payload = pendingStartIntentRef.current.payload;
       idempotencyKey = pendingStartIntentRef.current.idempotencyKey;
     } else {
-      idempotencyKey = createRunIdempotencyKey('ui-run');
-      pendingStartIntentRef.current = { signature, idempotencyKey };
-    }
-
-    setSubmitting(true);
-    setFeedback('');
-    setPollError('');
-    try {
-      const res = await startResearchRun({
+      const cleanSeed = seedInput.trim();
+      if (!/^[A-Za-z0-9._:-]{1,80}$/.test(cleanSeed)) {
+        setFeedback('시드는 영문·숫자·._:- 조합 1~80자로 입력하세요 (예: 42).');
+        return;
+      }
+      payload = {
         datasetId,
         seed: cleanSeed,
         mode,
         budgetPreset,
         parentGenomeId: parentGenomeId || undefined,
+      };
+      idempotencyKey = createRunIdempotencyKey('ui-run');
+      pendingStartIntentRef.current = { idempotencyKey, payload };
+    }
+
+    setSubmitting(true);
+    setFeedback('');
+    setPollError(null);
+    try {
+      const res = await startResearchRun({
+        ...payload,
         idempotencyKey,
       });
-      // 성공 응답을 확인한 경우에만 미확정 멱등키를 폐기한다
+      // 성공 응답을 확인한 경우에만 미확정 멱등키·페이로드 인텐트를 폐기한다
       pendingStartIntentRef.current = null;
+      permanentPollErrorRunIdsRef.current.delete(res.run.id);
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       if (isRunTerminal(res.run.state)) {
         notifiedTerminalRunIdsRef.current.add(res.run.id);
@@ -610,13 +689,15 @@ export function EvolutionTab({
     }
   }
 
-  /** 스테핑 스톤에서 자식 분기 라운드 시작 (`POST /api/research/runs/:id/branch`) — 실패·응답 유실 재시도 시 동일 멱등키·시드 재사용. */
+  /** 스테핑 스톤에서 자식 분기 라운드 시작 (`POST /api/research/runs/:id/branch`) — 실패·응답 유실 재시도 시 동일 멱등키·시드 재사용 및 지연 응답 시 타 라운드 선택 보호. */
   async function handleBranchFromSteppingStone() {
     const targetRunId = (activeRun?.id === effectiveRunId ? activeRun?.id : effectiveRunId) ?? runs[0]?.id;
     if (!targetRunId || !selectedNodeId) {
       setFeedback('분기 기준 라운드와 스테핑 스톤 노드를 먼저 선택하세요.');
       return;
     }
+    const capturedGen = selectionGenRef.current;
+    const capturedSelectedRunId = selectedRunIdRef.current;
     const baseSeed = seedInput.trim().slice(0, 48) || '42';
     const branchSignature = `${targetRunId}|${selectedNodeId}|${datasetId}|${mode}|quick|${baseSeed}`;
     let idempotencyKey: string;
@@ -634,7 +715,7 @@ export function EvolutionTab({
     const opId = ++activeControlOpIdRef.current;
     setControlBusy('branch');
     setFeedback('');
-    setPollError('');
+    setPollError(null);
     try {
       const res = await branchResearchRun(targetRunId, {
         genomeId: selectedNodeId,
@@ -646,21 +727,38 @@ export function EvolutionTab({
       });
       // 성공 응답을 확인한 경우에만 미확정 분기 멱등키를 폐기한다
       pendingBranchIntentRef.current = null;
+      permanentPollErrorRunIdsRef.current.delete(res.run.id);
       prevRunStateByIdRef.current.set(res.run.id, res.run.state);
       if (isRunTerminal(res.run.state)) {
         notifiedTerminalRunIdsRef.current.add(res.run.id);
       }
+      // 분기 대기 중 사용자가 다른 라운드(run B)로 전환했다면 현재 선택·URL·activeRun·피드백을 덮어쓰지 않고 목록만 안전 동기화한다
+      if (
+        selectionGenRef.current !== capturedGen ||
+        selectedRunIdRef.current !== capturedSelectedRunId
+      ) {
+        void onDataMutatedRef.current();
+        return;
+      }
       selectedRunIdRef.current = res.run.id;
       selectionGenRef.current += 1;
+      const switchedGen = selectionGenRef.current;
       setActiveRun(res.run);
       setTrials([]);
       setEvents([]);
       lastSeqRef.current = 0;
       onSelectRunId(res.run.id);
       await onDataMutatedRef.current();
-      setFeedback(`스테핑 스톤 ${shortHash(selectedNodeId, 10)}에서 자식 분기 라운드(${shortHash(res.run.id, 12)})를 시작했습니다.`);
+      if (selectedRunIdRef.current === res.run.id && selectionGenRef.current === switchedGen) {
+        setFeedback(`스테핑 스톤 ${shortHash(selectedNodeId, 10)}에서 자식 분기 라운드(${shortHash(res.run.id, 12)})를 시작했습니다.`);
+      }
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : '스테핑 스톤 분기에 실패했습니다.');
+      if (
+        selectionGenRef.current === capturedGen &&
+        selectedRunIdRef.current === capturedSelectedRunId
+      ) {
+        setFeedback(err instanceof Error ? err.message : '스테핑 스톤 분기에 실패했습니다.');
+      }
     } finally {
       if (opId === activeControlOpIdRef.current) {
         setControlBusy(null);
@@ -765,7 +863,10 @@ export function EvolutionTab({
             <select
               aria-label="연구 데이터셋"
               value={datasetId}
-              onChange={e => setDatasetId(e.target.value as ResearchDatasetId)}
+              onChange={e => {
+                pendingStartIntentRef.current = null;
+                setDatasetId(e.target.value as ResearchDatasetId);
+              }}
             >
               {datasets.length > 0 ? (
                 datasets.map(ds => (
@@ -786,7 +887,10 @@ export function EvolutionTab({
             <select
               aria-label="탐색 모드"
               value={mode}
-              onChange={e => setMode(e.target.value as ResearchRunMode)}
+              onChange={e => {
+                pendingStartIntentRef.current = null;
+                setMode(e.target.value as ResearchRunMode);
+              }}
             >
               {(Object.keys(RUN_MODE_LABELS) as ResearchRunMode[]).map(k => (
                 <option key={k} value={k}>
@@ -800,7 +904,10 @@ export function EvolutionTab({
             <select
               aria-label="예산 프리셋"
               value={budgetPreset}
-              onChange={e => setBudgetPreset(e.target.value as ResearchBudgetPreset)}
+              onChange={e => {
+                pendingStartIntentRef.current = null;
+                setBudgetPreset(e.target.value as ResearchBudgetPreset);
+              }}
             >
               {(Object.keys(BUDGET_LABELS) as ResearchBudgetPreset[]).map(k => (
                 <option key={k} value={k}>
@@ -815,7 +922,10 @@ export function EvolutionTab({
               aria-label="결정론 시드"
               type="text"
               value={seedInput}
-              onChange={e => setSeedInput(e.target.value)}
+              onChange={e => {
+                pendingStartIntentRef.current = null;
+                setSeedInput(e.target.value);
+              }}
               placeholder="42"
             />
           </label>
@@ -824,8 +934,13 @@ export function EvolutionTab({
             <select
               aria-label="부모 게놈"
               value={parentGenomeId}
-              onChange={e => setParentGenomeId(e.target.value)}
+              onChange={e => {
+                pendingStartIntentRef.current = null;
+                userTouchedParentRef.current = true;
+                setParentGenomeId(e.target.value);
+              }}
             >
+              <option value="">자동 선택 (기본 시드)</option>
               {genomes.map(g => (
                 <option key={g.genomeId} value={g.genomeId}>
                   {shortHash(g.genomeId, 10)} · {g.genome.signal.kind}
@@ -892,8 +1007,9 @@ export function EvolutionTab({
         {pollError && (
           <div className="sv2-status-note warn sv2-error-row" role="alert" data-testid="evolution-poll-error">
             <span>
-              라운드 상태 조회 일시 오류: {pollError}
-              {activeRunState && isRunActive(activeRunState) ? ' (자동 재시도 중...)' : ''}
+              {pollError.retryable
+                ? `라운드 상태 조회 일시 오류: ${pollError.message}${activeRunState && isRunActive(activeRunState) ? ' (자동 재시도 중...)' : ''}`
+                : `라운드 상태 조회 영구 오류(자동 폴링 중지됨): ${pollError.message}`}
             </span>
             {effectiveRunId && (
               <button
@@ -906,7 +1022,7 @@ export function EvolutionTab({
                   void loadRunSnapshot(effectiveRunId, false, controller.signal);
                 }}
               >
-                지금 재시도
+                {pollError.retryable ? '지금 재시도' : '수동 다시 조회'}
               </button>
             )}
           </div>

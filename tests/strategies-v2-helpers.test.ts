@@ -26,7 +26,12 @@ import {
   parseStudioTabFromSearch,
   sanitizeFiniteLooItems,
 } from '../src/components/research/research-helpers.ts';
-import { isAbortError, type ResearchGenomeRecord } from '../src/components/research/research-api.ts';
+import {
+  ResearchApiError,
+  isAbortError,
+  isRetryableResearchPollError,
+  type ResearchGenomeRecord,
+} from '../src/components/research/research-api.ts';
 
 function makeValidatedGenome(draft: Omit<StrategyGenomeV1, 'id'>): StrategyGenomeV1 {
   const full: StrategyGenomeV1 = { ...draft, id: computeGenomeId(draft) };
@@ -373,4 +378,27 @@ test('describeDatasetBadge는 INSUFFICIENT_FOR_PROMOTION과 INSUFFICIENT_DATA를
   assert.equal(isAbortError(domAbort), true);
   assert.equal(isAbortError(errAbort), true);
   assert.equal(isAbortError(new Error('network failed')), false);
+});
+
+test('isRetryableResearchPollError는 일시 오류(네트워크·408·429·5xx)와 영구 4xx(404 등)·AbortError를 정확히 구분한다', () => {
+  // 재시도 가능 (일시 오류)
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(0, 'NETWORK_ERROR', '네트워크 오류')), true);
+  assert.equal(isRetryableResearchPollError(new TypeError('Failed to fetch')), true);
+  assert.equal(isRetryableResearchPollError(new Error('socket hang up')), true);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(408, 'HTTP_408', 'Request Timeout')), true);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(429, 'RATE_LIMITED', 'Too Many Requests')), true);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(500, 'INTERNAL', '서버 내부 오류')), true);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(502, 'BAD_GATEWAY', 'Bad Gateway')), true);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(503, 'UNAVAILABLE', '일시 점검 중')), true);
+
+  // 즉시 폴링 중지 (영구 4xx 및 AbortError)
+  assert.equal(isRetryableResearchPollError(new DOMException('aborted', 'AbortError')), false);
+  assert.equal(isRetryableResearchPollError(Object.assign(new Error('aborted'), { name: 'AbortError' })), false);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(400, 'BAD_REQUEST', '잘못된 요청')), false);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(401, 'UNAUTHORIZED', '인증 필요')), false);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(403, 'FORBIDDEN', '접근 거부')), false);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(404, 'RUN_NOT_FOUND', '라운드 없음')), false);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(409, 'CONFLICT', '상태 충돌')), false);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(410, 'GONE', '삭제된 리소스')), false);
+  assert.equal(isRetryableResearchPollError(new ResearchApiError(422, 'UNPROCESSABLE', '처리 불가')), false);
 });

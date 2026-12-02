@@ -812,3 +812,189 @@ test('시나리오 11 (R2 회귀): 시작 멱등키 재사용(중복 생성 0) �
     await fixture.dispose();
   }
 });
+
+test('시나리오 12 (R3 회귀): 지연 genomes 도착 시 미확정 시작 멱등키·페이로드 고정 · 지연 branch 응답 run B 선택/URL 보호 · 404 영구 오류 시 폴링 즉시 중지', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture({ iterationDelayMs: 260 });
+  let releaseGenomes: () => void = () => {};
+  let releaseDelayedBranch: () => void = () => {};
+  let active404RunId = '';
+  try {
+    // 1. genomes가 지연 도착하기 전에 시작 클릭 + 응답 유실 → genomes 지연 도착 후 재클릭해도 동일 idempotencyKey·parentGenomeId 유지(중복 생성 0)
+    let genomesReleased = false;
+    const delayedGenomesGate = new Promise<void>(resolve => {
+      releaseGenomes = () => {
+        genomesReleased = true;
+        resolve();
+      };
+    });
+
+    await page.route('**/api/research/overview', async route => {
+      if (!genomesReleased) {
+        const resp = await route.fetch();
+        const json = (await resp.json()) as Record<string, unknown>;
+        await route.fulfill({
+          response: resp,
+          contentType: 'application/json',
+          body: JSON.stringify({ ...json, topGenomes: [] }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.route('**/api/research/genomes**', async route => {
+      if (!genomesReleased) {
+        await delayedGenomesGate;
+      }
+      await route.continue();
+    });
+
+    const seenStartPosts: Array<{ idempotencyKey?: string; parentGenomeId?: string }> = [];
+    let simulatedStartLoss = false;
+    await page.route('**/api/research/runs', async route => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      const rawBody = route.request().postData() ?? '{}';
+      const parsed = JSON.parse(rawBody) as { idempotencyKey?: string; parentGenomeId?: string };
+      seenStartPosts.push({ idempotencyKey: parsed.idempotencyKey, parentGenomeId: parsed.parentGenomeId });
+
+      if (!simulatedStartLoss) {
+        simulatedStartLoss = true;
+        await fetch(route.request().url(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: rawBody,
+        });
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+    const parentSelect = page.getByLabel('부모 게놈');
+    await expect(parentSelect).toHaveValue('');
+
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('r3-late-genome-12');
+    const startBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await startBtn.click();
+    await expect(page.getByText(/네트워크 요청 실패/)).toBeVisible({ timeout: 10_000 });
+    expect(seenStartPosts.length).toBe(1);
+    expect(seenStartPosts[0].idempotencyKey).toBeTruthy();
+    expect(seenStartPosts[0].parentGenomeId).toBeUndefined();
+
+    // 미확정 시작 인텐트가 살아 있는 상태에서 genomes 지연 도착 → 부모 게놈 자동 덮어쓰기 차단 검증
+    releaseGenomes();
+    await expect
+      .poll(async () => parentSelect.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThan(1);
+    await expect(parentSelect).toHaveValue('');
+
+    // 입력 변경 없이 재클릭 → 최초 요청과 동일한 idempotencyKey 및 parentGenomeId(undefined) 재사용
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await page.unroute('**/api/research/runs');
+    await page.unroute('**/api/research/genomes**');
+    await page.unroute('**/api/research/overview');
+
+    expect(seenStartPosts.length).toBe(2);
+    expect(seenStartPosts[1].idempotencyKey).toBe(seenStartPosts[0].idempotencyKey);
+    expect(seenStartPosts[1].parentGenomeId).toBeUndefined();
+    const runsAfterLateGenome = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=20`)).json()) as {
+      runs: Array<{ id: string }>;
+    };
+    expect(runsAfterLateGenome.runs.length, '지연 genomes 도착 후 재시도에서 중복 run이 생성됨').toBe(1);
+    const runBId = runsAfterLateGenome.runs[0].id;
+
+    // 2. run A에서 스테핑 스톤 분기 대기 중 run B로 전환 → 지연 branch 응답 도착 시 run B 선택·URL·activeRun 유지 검증
+    await page.getByLabel('결정론 시드').fill('r3-branch-src-a');
+    await startBtn.click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(runBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    const runAId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(runAId).not.toBe(runBId);
+
+    const delayedBranchGate = new Promise<void>(resolve => {
+      releaseDelayedBranch = resolve;
+    });
+    let branchIntercepted = false;
+    await page.route('**/api/research/runs/*/branch', async route => {
+      branchIntercepted = true;
+      await delayedBranchGate;
+      await route.continue();
+    });
+
+    const branchBtn = page.getByRole('button', { name: '스테핑 스톤에서 분기', exact: true });
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect.poll(() => branchIntercepted, { timeout: 5_000 }).toBe(true);
+
+    // 분기 응답 대기 중 run B로 전환
+    const runSelector = page.getByLabel('조회할 진화 라운드');
+    await runSelector.selectOption(runBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId, { timeout: 10_000 });
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+
+    // 지연 branch 응답 해제 → 새 자식 run은 목록에 반영되되 현재 화면의 run B·URL은 절대 덮어쓰이지 않아야 함
+    releaseDelayedBranch();
+    await expect
+      .poll(async () => runSelector.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(3);
+    await page.waitForTimeout(450);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId);
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+    await page.unroute('**/api/research/runs/*/branch');
+
+    // 3. 활성 라운드 폴링 중 404 RUN_NOT_FOUND 영구 오류 발생 시 즉시 폴링 중지(추가 요청 0건) 및 alert 배너 표시 검증
+    await page.getByLabel('예산 프리셋').selectOption('deep');
+    await page.getByLabel('결정론 시드').fill('r3-perm-404-stop');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+    active404RunId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(active404RunId).toMatch(/^run-/);
+
+    let perm404GetCount = 0;
+    await page.route(`**/api/research/runs/${active404RunId}`, async route => {
+      if (route.request().method() === 'GET') {
+        perm404GetCount += 1;
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'RUN_NOT_FOUND', error: '존재하지 않는 라운드입니다.' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const pollAlert = page.getByTestId('evolution-poll-error');
+    await expect(pollAlert).toBeVisible({ timeout: 10_000 });
+    await expect(pollAlert).toHaveAttribute('role', 'alert');
+    await expect(pollAlert).toContainText('자동 폴링 중지됨');
+    await expect(pollAlert).toContainText('존재하지 않는 라운드입니다.');
+
+    const countAtStop = perm404GetCount;
+    expect(countAtStop).toBeGreaterThanOrEqual(1);
+    await page.waitForTimeout(1500);
+    expect(perm404GetCount, '404 RUN_NOT_FOUND 영구 오류 이후에도 폴링 재요청이 계속 발생함').toBe(countAtStop);
+    await page.unroute(`**/api/research/runs/${active404RunId}`);
+  } finally {
+    releaseGenomes();
+    releaseDelayedBranch();
+    if (active404RunId) {
+      await fetch(`${fixture.baseUrl}/api/research/runs/${encodeURIComponent(active404RunId)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: '{}',
+      }).catch(() => {});
+    }
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
