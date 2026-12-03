@@ -78,7 +78,7 @@ export const paperAutopilotPolicySchema = z.strictObject({
   maxPositionAmount: intRange(10_000, 100_000_000).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxPositionAmount),
   maxPositions: intRange(1, 10).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxPositions),
   dailyLossLimit: intRange(1_000, 100_000_000).default(DEFAULT_PAPER_AUTOPILOT_POLICY.dailyLossLimit),
-  minCashReservePct: z.number().min(5).max(80).default(DEFAULT_PAPER_AUTOPILOT_POLICY.minCashReservePct),
+  minCashReservePct: z.number().min(15).max(80).default(DEFAULT_PAPER_AUTOPILOT_POLICY.minCashReservePct),
   maxSpreadBps: intRange(5, 300).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxSpreadBps),
   maxSlippageTicks: intRange(0, 5).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxSlippageTicks),
   stopLossPct: z.number().min(0.5).max(30).default(DEFAULT_PAPER_AUTOPILOT_POLICY.stopLossPct),
@@ -99,7 +99,7 @@ export const paperAutopilotPolicyPatchSchema = z.strictObject({
   maxPositionAmount: intRange(10_000, 100_000_000).optional(),
   maxPositions: intRange(1, 10).optional(),
   dailyLossLimit: intRange(1_000, 100_000_000).optional(),
-  minCashReservePct: z.number().min(5).max(80).optional(),
+  minCashReservePct: z.number().min(15).max(80).optional(),
   maxSpreadBps: intRange(5, 300).optional(),
   maxSlippageTicks: intRange(0, 5).optional(),
   stopLossPct: z.number().min(0.5).max(30).optional(),
@@ -283,7 +283,7 @@ export const paperAutopilotSnapshotSchema = z.strictObject({
     maxOrderAmount: z.int().positive(),
     maxPositionAmount: z.int().positive(),
     dailyLossLimit: z.int().positive(),
-    minCashReservePct: z.number().min(5).max(80),
+    minCashReservePct: z.number().min(15).max(80),
     maxPositions: z.int().min(1).max(10),
     ledgerOrderCount: z.int().nonnegative(),
     ledgerBuyAllowed: z.boolean(),
@@ -319,6 +319,12 @@ export const AUTOPILOT_LEDGER_BUY_CAP = 950;
 export const AUTOPILOT_LEDGER_HARD_CAP = 1_000;
 export const MAX_AUTOPILOT_WS_SUBSCRIPTIONS = 18;
 export const MAX_AUTOPILOT_EVENTS = 200;
+export const AUTOPILOT_REJECT_BACKOFF_MS = [30_000, 120_000, 300_000] as const;
+export const AUTOPILOT_LOCAL_UNSENT_BACKOFF_MS = 10_000;
+export const AUTOPILOT_MAX_REJECTS_PER_INTENT = 3;
+export const AUTOPILOT_DAILY_ATTEMPT_CAP = 40;
+export const AUTOPILOT_PROTECTIVE_EXIT_DAILY_CAP = AUTOPILOT_LEDGER_HARD_CAP - AUTOPILOT_LEDGER_BUY_CAP;
+export const AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT = 15;
 
 /**
  * 2023년 이후 통합 KRX 호가단위(코스피·코스닥 공통 주식 / 국내 상장 ETF)를 계산한다.

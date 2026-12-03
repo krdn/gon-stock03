@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { atr } from '../../shared/indicators.ts';
 import { checkCalendarFreshness, isKrxTradingDay } from '../../shared/krx-calendar.ts';
-import type { ConnectionState, KisQuote } from '../../shared/model.ts';
+import type { BrokerOrder, ConnectionState, KisQuote } from '../../shared/model.ts';
 import {
   AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LEDGER_HARD_CAP,
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   paperAutopilotArmInputSchema,
   paperAutopilotDisarmInputSchema,
   paperAutopilotPolicyUpdateInputSchema,
@@ -21,7 +23,7 @@ import {
   type PaperAutopilotWsMode,
 } from '../../shared/paper-autopilot.ts';
 import { afterCloseBuffer, krxHours, type ExchangeNotice } from '../../shared/trading-policy.ts';
-import { APPROVAL_COOLDOWN_MS, type KisClient } from '../kis.ts';
+import { APPROVAL_COOLDOWN_MS, KisNotSent, type KisClient } from '../kis.ts';
 import type { MarketDataSync } from '../market-sync.ts';
 import { seoulDay } from '../morning.ts';
 import { AUTOPILOT_SUBMIT_CAPABILITY, type AutopilotSubmitContext, type PaperBroker } from '../paper.ts';
@@ -159,6 +161,10 @@ export class PaperAutopilot {
 
   private armed = false;
   private armedAt: string | null = null;
+  private armGeneration = 0;
+  private armInFlight: Promise<PaperAutopilotSnapshot> | null = null;
+  private activeDay: string | null = null;
+  private dayPreOpenVerifiedFor: string | null = null;
   private phase: PaperAutopilotPhase;
   private wsMode: PaperAutopilotWsMode = 'idle';
   private haltReason: PaperAutopilotHaltReason = null;
@@ -166,10 +172,13 @@ export class PaperAutopilot {
   private lastDefensePollMs = -Infinity;
   private nextWsReconnectAtMs = -Infinity;
   private wsReconnectAttempts = 0;
+  private supervisorFailureCount = 0;
+  private nextSupervisorRetryAtMs = -Infinity;
   private supervisorTimer?: ReturnType<typeof setInterval>;
   private supervisorRunning = false;
   private inFlightSignalKeys = new Set<string>();
   private shadowRecordedKeys = new Set<string>();
+  private blockedAlertCooldownUntil = new Map<string, number>();
 
   constructor(options: PaperAutopilotOptions) {
     this.store = options.store;
@@ -187,11 +196,14 @@ export class PaperAutopilot {
     // 네트워크/타이머 자동 시작 없음(100% Inert 초기화)
     this.paper.setAutopilotBalanceObserver((connection) => this.handleBalanceObserved(connection));
     this.realtime.setAutopilotHooks({
+      isArmed: () => this.isArmed(),
       onTick: (tick) => {
-        void this.handleWsTick(tick);
+        void this.handleWsTick(tick).catch((err) => {
+          this.handleSupervisorError(err, '실시간 틱 처리 예외');
+        });
       },
       onReady: () => {
-        if (!this.armed) return;
+        if (!this.armed || this.realtime.socketOwner() !== 'autopilot') return;
         this.wsMode = 'live_ws';
         this.phase = 'live_ws';
         this.wsReconnectAttempts = 0;
@@ -199,9 +211,12 @@ export class PaperAutopilot {
       },
       onNotice: () => {
         if (!this.armed) return;
+        const expectedGen = this.armGeneration;
         void this.queue
           .enqueue(1, async () => {
+            if (!this.armed || expectedGen !== this.armGeneration) return;
             const refreshed = await this.paper.refresh(true);
+            if (!this.armed || expectedGen !== this.armGeneration) return;
             this.syncPositionsFromConnection(refreshed.connection, seoulDay(this.now()));
           })
           .catch(() => {
@@ -220,7 +235,7 @@ export class PaperAutopilot {
   }
 
   isArmed(): boolean {
-    return this.armed;
+    return this.armed || this.armInFlight !== null;
   }
 
   private accountKey(): string {
@@ -257,6 +272,24 @@ export class PaperAutopilot {
     } catch {
       // 이벤트 기록 실패로 보호 동작이 중단되지 않도록 격리
     }
+  }
+
+  private recordThrottledOrderBlocked(params: {
+    level: 'warning' | 'error';
+    day: string;
+    code: string;
+    intent: PaperAutopilotOrderIntent;
+    reasonKey: string;
+    title: string;
+    detail: string;
+    cooldownMs?: number;
+  }) {
+    const nowMs = this.now();
+    const throttleKey = `${params.day}:${params.code}:${params.intent}:${params.reasonKey}`;
+    const until = this.blockedAlertCooldownUntil.get(throttleKey) ?? -Infinity;
+    if (nowMs < until) return;
+    this.blockedAlertCooldownUntil.set(throttleKey, nowMs + (params.cooldownMs ?? 60_000));
+    this.recordEvent(params.level, 'order_blocked', params.title, params.detail, params.code);
   }
 
   private isWithinRegularSession(dayIso: string, atMs: number): boolean {
@@ -296,10 +329,14 @@ export class PaperAutopilot {
   }
 
   private haltInternal(reason: Exclude<PaperAutopilotHaltReason, null>, detail: string): void {
-    const wasArmed = this.armed;
+    const wasArmed = this.armed || this.armInFlight !== null;
     const prevReason = this.haltReason;
+    ++this.armGeneration;
+    this.armInFlight = null;
     this.armed = false;
     this.armedAt = null;
+    this.activeDay = null;
+    this.dayPreOpenVerifiedFor = null;
     this.phase = 'halted';
     this.wsMode = 'idle';
     this.haltReason = reason;
@@ -322,6 +359,15 @@ export class PaperAutopilot {
     this.haltInternal('risk_halted', '전역 긴급정지 요청으로 자율 운용과 실시간 세션을 즉시 해제했습니다.');
   }
 
+  private handleSupervisorError(err: unknown, context = '수퍼바이저 루프 예외'): void {
+    const nowMs = this.now();
+    const backoffMs = Math.min(300_000, 5_000 * 2 ** Math.min(5, this.supervisorFailureCount));
+    this.supervisorFailureCount += 1;
+    this.nextSupervisorRetryAtMs = nowMs + backoffMs;
+    const detail = err instanceof Error ? err.message : '알 수 없는 비동기 오류';
+    this.recordEvent('warning', 'ws_mode', context, `${detail} · ${Math.round(backoffMs / 1_000)}초 백오프 후 재시도합니다.`);
+  }
+
   private stopSupervisorTimer(): void {
     if (this.supervisorTimer) {
       clearInterval(this.supervisorTimer);
@@ -332,14 +378,25 @@ export class PaperAutopilot {
   private startSupervisorTimer(): void {
     this.stopSupervisorTimer();
     this.supervisorTimer = setInterval(() => {
-      void this.runSupervisorTick();
+      try {
+        void this.runSupervisorTick().catch((err) => {
+          this.handleSupervisorError(err);
+        });
+      } catch (err) {
+        this.handleSupervisorError(err);
+      }
     }, 2_000);
     this.supervisorTimer.unref();
   }
 
   close(): void {
+    ++this.armGeneration;
+    this.armInFlight = null;
     this.stopSupervisorTimer();
     this.armed = false;
+    this.armedAt = null;
+    this.activeDay = null;
+    this.dayPreOpenVerifiedFor = null;
     this.wsMode = 'idle';
     this.realtime.stopAutopilot();
   }
@@ -353,13 +410,16 @@ export class PaperAutopilot {
     const day = seoulDay(nowMs);
     const cfg = this.store.autopilotConfig();
     const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
+    const storedCandidate = this.resolveStoredBaselineCandidate(account, day);
+    const allowSeedHere = this.armed && this.activeDay === day;
     const latch = this.store.observeAutopilotLossLatch(
       account,
       day,
       connection.balance.totalEquity,
       effectiveDailyLoss,
       new Date(nowMs).toISOString(),
-      this.armed,
+      allowSeedHere,
+      storedCandidate ?? undefined,
     );
     if (latch?.newlyLocked) {
       this.recordEvent(
@@ -471,15 +531,11 @@ export class PaperAutopilot {
       if (atrValue === null) {
         const bars = barsByCode.get(row.code);
         if (bars && bars.length >= cfg.policy.atrPeriod) {
-          // SignalBook 외 보유 종목도 저장 일봉이 있으면 ATR 산출
-          let trSum = 0;
-          const slice = bars.slice(-cfg.policy.atrPeriod);
-          for (let i = 0; i < slice.length; i++) {
-            const b = slice[i];
-            const prevClose = i === 0 ? b.close : slice[i - 1].close;
-            trSum += Math.max(b.high, prevClose) - Math.min(b.low, prevClose);
+          // SignalBook 외 보유 종목도 저장 일봉이 있으면 Wilder ATR로 일원화하여 산출
+          const computedAtr = atr(bars, cfg.policy.atrPeriod);
+          if (Number.isFinite(computedAtr) && computedAtr > 0) {
+            atrValue = computedAtr;
           }
-          atrValue = trSum / slice.length;
         }
       }
       nextPositions.push(
@@ -504,13 +560,146 @@ export class PaperAutopilot {
   }
 
   /**
+   * `refresh(true)` 호출 전후에 DB에 저장된 당일 장전 기준(`morning_reports.equity` · `paper_baseline`) 또는
+   * 직전 거래일 마감 자산(`autopilot_daily_close.closingEquity`) 후보를 조회한다.
+   */
+  private resolveStoredBaselineCandidate(account: string, day: string): number | null {
+    const dayCompact = day.replaceAll('-', '');
+    const morningReport = this.store.morning(account, day);
+    const morningEquity =
+      morningReport?.equity !== null &&
+      morningReport?.equity !== undefined &&
+      Number.isFinite(morningReport.equity) &&
+      morningReport.equity > 0
+        ? morningReport.equity
+        : null;
+    const paperBase = this.store.paperBaselineValue(dayCompact);
+    const validPaperBase =
+      paperBase !== null && Number.isFinite(paperBase) && paperBase > 0 ? paperBase : null;
+
+    if (morningEquity !== null && validPaperBase !== null) {
+      return Math.max(morningEquity, validPaperBase);
+    }
+    if (morningEquity !== null) {
+      return morningEquity;
+    }
+    if (validPaperBase !== null) {
+      return validPaperBase;
+    }
+
+    const priorClose = this.store.latestPriorAutopilotDailyClose(account, day);
+    if (
+      priorClose?.closingEquity !== null &&
+      priorClose?.closingEquity !== undefined &&
+      Number.isFinite(priorClose.closingEquity) &&
+      priorClose.closingEquity > 0
+    ) {
+      return priorClose.closingEquity;
+    }
+    return null;
+  }
+
+  /**
+   * 장중 최초 무장 또는 신규 거래일 전환 시 오전 기발생 손실이 은폐되지 않도록 보수적 개장 기준자산(`baseline_equity`)과
+   * 기준자산 검증 여부(`baselineUnverified`)를 산출한다.
+   */
+  private resolveConservativeBaselineEquity(params: {
+    account: string;
+    day: string;
+    connection: ConnectionState;
+    brokerOrders: readonly BrokerOrder[];
+    midSession: boolean;
+    preRefreshCandidate: number | null;
+    priorLatchBeforeRefresh: { baselineEquity: number; locked: boolean; updatedAt: string } | null;
+  }): { candidateBaseline: number; unverified: boolean; unverifiedReason: string | null } {
+    const {
+      account,
+      day,
+      connection,
+      brokerOrders,
+      midSession,
+      preRefreshCandidate,
+      priorLatchBeforeRefresh,
+    } = params;
+    const currentEquity = connection.balance?.totalEquity ?? 0;
+    const dayCompact = day.replaceAll('-', '');
+
+    const postRefreshCandidate = this.resolveStoredBaselineCandidate(account, day);
+    const storedCandidate = Math.max(preRefreshCandidate ?? 0, postRefreshCandidate ?? 0);
+
+    if (storedCandidate > 0) {
+      return {
+        candidateBaseline: midSession ? storedCandidate : Math.max(currentEquity, storedCandidate),
+        unverified: false,
+        unverifiedReason: null,
+      };
+    }
+
+    if (!midSession) {
+      return {
+        candidateBaseline: currentEquity,
+        unverified: false,
+        unverifiedReason: null,
+      };
+    }
+
+    const priorBaselineState = this.store.autopilotBaselineState(account, day);
+    if (
+      priorBaselineState?.preOpenVerified ||
+      (priorLatchBeforeRefresh !== null && !priorBaselineState?.unverified)
+    ) {
+      return {
+        candidateBaseline: priorLatchBeforeRefresh ? priorLatchBeforeRefresh.baselineEquity : currentEquity,
+        unverified: false,
+        unverifiedReason: null,
+      };
+    }
+
+    const barsByCode = loadConfirmedPriorBars(this.store, dayCompact);
+    let morningLossEstimate = 0;
+    for (const pos of connection.balance?.positions ?? []) {
+      if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code)) continue;
+      const prevClose = barsByCode.get(pos.code)?.at(-1)?.close;
+      const curPrice = pos.price ?? (pos.average > 0 ? pos.average : undefined);
+      if (
+        prevClose !== undefined &&
+        Number.isFinite(prevClose) &&
+        prevClose > 0 &&
+        curPrice !== undefined &&
+        Number.isFinite(curPrice) &&
+        curPrice > 0
+      ) {
+        morningLossEstimate += Math.floor(pos.qty) * Math.max(0, prevClose - curPrice);
+      }
+    }
+    const estimatedOpening = currentEquity + morningLossEstimate;
+
+    const hasTodayFilledSell = brokerOrders.some(
+      (o) => o.date === dayCompact && o.side === 'sell' && o.filled > 0,
+    );
+    if (priorBaselineState?.unverified || hasTodayFilledSell) {
+      return {
+        candidateBaseline: estimatedOpening,
+        unverified: true,
+        unverifiedReason:
+          'baselineUnverified: 개장·전일 마감 기준자산 자료 없이 당일 기체결 매도 내역이 존재하여 오전 실현손실을 역산할 수 없으므로 신규 매수를 보류하고 보호매도만 수행합니다.',
+      };
+    }
+
+    return {
+      candidateBaseline: estimatedOpening,
+      unverified: false,
+      unverifiedReason: null,
+    };
+  }
+
+  /**
    * 읽기 전용 스냅샷(`GET /api/autopilot` · `GET /api/state` 선택 필드).
-   * 외부 KIS 네트워크 호출을 절대 수행하지 않는다.
+   * 외부 KIS 네트워크 호출, DB 쓰기, 소켓 `detach` 등 어떠한 상태 변이 부작용도 수행하지 않는다.
    */
   snapshot(): PaperAutopilotSnapshot {
     const nowMs = this.now();
     const day = seoulDay(nowMs);
-    this.checkRuntimeSafetyGuards(day);
 
     const cal = checkCalendarFreshness(day);
     const cfg = this.store.autopilotConfig();
@@ -521,8 +710,15 @@ export class PaperAutopilot {
     const effectiveMaxOrder = Math.min(cfg.policy.maxOrderAmount, state.risk.maxOrder);
     const effectiveMaxPosition = Math.min(cfg.policy.maxPositionAmount, state.risk.maxPosition);
     const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, state.risk.dailyLoss);
+    const effectiveMinCashReservePct = Math.max(
+      AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+      cfg.policy.minCashReservePct,
+    );
 
     const latchRow = account !== 'unconfigured' ? this.store.autopilotLossLatch(account, day) : null;
+    const baselineState =
+      account !== 'unconfigured' ? this.store.autopilotBaselineState(account, day) : null;
+    const baselineUnverified = baselineState?.unverified === true;
     const currentEquity = this.kis.connection().balance?.totalEquity ?? null;
     const baselineEquity = latchRow?.baselineEquity ?? null;
     const drawdown =
@@ -534,22 +730,45 @@ export class PaperAutopilot {
     const events = account !== 'unconfigured' ? this.store.autopilotEvents(account) : [];
     const rtStatus = this.realtime.status();
 
+    let projectedArmed = this.armed;
+    let projectedHaltReason: PaperAutopilotHaltReason = this.haltReason;
     let phase: PaperAutopilotPhase = this.phase;
+
     if (this.dedicatedRun) {
+      projectedArmed = false;
       phase = 'restricted_disabled';
-    } else if (!this.armed && phase !== 'halted' && phase !== 'post_close_done') {
+    } else if (state.risk.halted) {
+      projectedArmed = false;
+      phase = 'halted';
+      projectedHaltReason = 'risk_halted';
+    } else if (!cal.fresh && (this.armed || projectedHaltReason === 'calendar_stale')) {
+      projectedArmed = false;
+      phase = 'halted';
+      projectedHaltReason = 'calendar_stale';
+    } else if (this.armed && orders.some((o) => o.status === 'unknown')) {
+      projectedArmed = false;
+      phase = 'halted';
+      projectedHaltReason = 'unknown_order';
+    } else if (!projectedArmed && phase !== 'halted' && phase !== 'post_close_done' && phase !== 'arming') {
       phase = 'disarmed';
     }
 
-    const message = this.buildStatusMessage(phase, latchRow?.locked === true, cal.warning);
+    const projectedWsMode: PaperAutopilotWsMode = projectedArmed ? this.wsMode : 'idle';
+    const message = this.buildStatusMessage(
+      phase,
+      latchRow?.locked === true,
+      baselineUnverified,
+      cal.warning,
+      projectedHaltReason,
+    );
 
     return paperAutopilotSnapshotSchema.parse({
       revision: cfg.revision,
-      armed: this.armed,
-      armedAt: this.armed ? this.armedAt : null,
+      armed: projectedArmed,
+      armedAt: projectedArmed ? this.armedAt : null,
       phase,
-      wsMode: this.armed ? this.wsMode : 'idle',
-      haltReason: this.haltReason,
+      wsMode: projectedWsMode,
+      haltReason: projectedHaltReason,
       day,
       calendarFresh: cal.fresh,
       calendarWarning: cal.warning,
@@ -558,10 +777,14 @@ export class PaperAutopilot {
         maxOrderAmount: effectiveMaxOrder,
         maxPositionAmount: effectiveMaxPosition,
         dailyLossLimit: effectiveDailyLoss,
-        minCashReservePct: cfg.policy.minCashReservePct,
+        minCashReservePct: effectiveMinCashReservePct,
         maxPositions: cfg.policy.maxPositions,
         ledgerOrderCount,
-        ledgerBuyAllowed: ledgerOrderCount < AUTOPILOT_LEDGER_BUY_CAP && !(latchRow?.locked ?? false) && !state.risk.halted,
+        ledgerBuyAllowed:
+          ledgerOrderCount < AUTOPILOT_LEDGER_BUY_CAP &&
+          !(latchRow?.locked ?? false) &&
+          !baselineUnverified &&
+          !state.risk.halted,
         ledgerProtectiveExitSlotsRemaining: Math.max(0, AUTOPILOT_LEDGER_HARD_CAP - ledgerOrderCount),
       },
       lossLatch: {
@@ -592,21 +815,25 @@ export class PaperAutopilot {
   private buildStatusMessage(
     phase: PaperAutopilotPhase,
     lossLocked: boolean,
+    baselineUnverified: boolean,
     calendarWarning: string | null,
+    haltReasonOverride: PaperAutopilotHaltReason = this.haltReason,
   ): string {
     switch (phase) {
       case 'restricted_disabled':
         return '전용 실행 모드(1회 승인·단일 전략 계약)에서는 자율 모의매매가 비활성화됩니다.';
       case 'halted':
-        return `안전 정지 상태(${this.haltReason ?? 'halted'}) · 원장과 위험 설정을 확인한 뒤 수동 복구하세요.`;
+        return `안전 정지 상태(${haltReasonOverride ?? 'halted'}) · 원장과 위험 설정을 확인한 뒤 수동 복구하세요.`;
       case 'pre_open_ready':
         return '당일 SignalBook 확정 완료 · 정규장 개장 시각 대기 중입니다.';
       case 'live_ws':
         return lossLocked
           ? '실시간 감시 중 · 일일 손실 래치 잠금으로 신규 매수는 닫히고 보유 포지션 보호매도만 수행합니다.'
-          : calendarWarning
-            ? `실시간 자율 감시 중 · ${calendarWarning}`
-            : '실시간 WebSocket 시세 기반 자율 모의매매 감시 중입니다.';
+          : baselineUnverified
+            ? '실시간 감시 중 · 개장 기준자산 미검증(baselineUnverified)으로 신규 매수를 보류하고 보유 포지션 보호매도만 수행합니다.'
+            : calendarWarning
+              ? `실시간 자율 감시 중 · ${calendarWarning}`
+              : '실시간 WebSocket 시세 기반 자율 모의매매 감시 중입니다.';
       case 'defense_only_rest':
         return 'DEFENSE_ONLY 방어 모드 · 신규 매수를 중단하고 보유 포지션 손절·추적손절 REST 감시만 수행합니다.';
       case 'post_close_done':
@@ -616,6 +843,86 @@ export class PaperAutopilot {
       default:
         return '비활성(Disarmed) 대기 상태 · 명시적 가동 전에는 주문을 전송하지 않습니다.';
     }
+  }
+
+  /**
+   * 정책 변경(`maxPositionAmount`, `maxOrderAmount`, `minCashReservePct`, `maxPositions` 등) 시
+   * 이미 생성된 당일 `SignalBook`의 종목별 `exposureRoom`·`allocatedBudget` 상한을 새 정책 한도 이내로 즉시 재클램핑한다.
+   */
+  private reclampSignalBookForPolicy(
+    account: string,
+    day: string,
+    policy: PaperAutopilotPolicy,
+    nowIso: string,
+  ): void {
+    const existing = this.store.autopilotSignalBook(account, day);
+    if (!existing) return;
+    const stateRisk = this.store.read().risk;
+    const effectiveMaxOrder = Math.min(policy.maxOrderAmount, stateRisk.maxOrder);
+    const effectiveMaxPosition = Math.min(policy.maxPositionAmount, stateRisk.maxPosition);
+    const effectiveMinCashReservePct = Math.max(
+      AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+      policy.minCashReservePct,
+    );
+    const macroScale = existing.book.cautiousMacro ? 0.5 : 1;
+    const macroScaledMaxOrder = Math.floor(effectiveMaxOrder * macroScale);
+
+    const heldPositions = this.store.autopilotPositions(account);
+    const heldValByCode = new Map<string, number>();
+    for (const pos of heldPositions) {
+      if (pos.qty <= 0) continue;
+      const refPrice = pos.currentPrice ?? pos.averagePrice;
+      heldValByCode.set(pos.code, Math.max(0, Math.floor(pos.qty * refPrice)));
+    }
+
+    const connBalance = this.kis.connection().balance;
+    let remainingPool =
+      connBalance !== undefined
+        ? Math.floor(
+            Math.max(
+              0,
+              connBalance.cash - Math.ceil(connBalance.totalEquity * (effectiveMinCashReservePct / 100)),
+            ) * macroScale,
+          )
+        : Infinity;
+    let openSlots = Math.max(0, policy.maxPositions - heldPositions.filter((p) => p.qty > 0).length);
+
+    const nextCandidates = existing.book.candidates.map((cand) => {
+      const heldVal = heldValByCode.get(cand.code) ?? 0;
+      const posRoom = Math.max(0, Math.floor(effectiveMaxPosition - heldVal));
+      const nextExposureRoom = cand.vetoed ? 0 : Math.min(cand.exposureRoom, effectiveMaxPosition, posRoom);
+      let nextAllocatedBudget = 0;
+      if (
+        !cand.vetoed &&
+        cand.votes.totalScore >= 1 &&
+        nextExposureRoom > 0 &&
+        (cand.heldQty > 0 || openSlots > 0)
+      ) {
+        nextAllocatedBudget = Math.max(
+          0,
+          Math.min(cand.allocatedBudget, nextExposureRoom, macroScaledMaxOrder, remainingPool),
+        );
+        if (nextAllocatedBudget > 0) {
+          if (Number.isFinite(remainingPool)) {
+            remainingPool = Math.max(0, remainingPool - nextAllocatedBudget);
+          }
+          if (cand.heldQty === 0) {
+            openSlots = Math.max(0, openSlots - 1);
+          }
+        }
+      }
+      return {
+        ...cand,
+        exposureRoom: nextExposureRoom,
+        allocatedBudget: nextAllocatedBudget,
+      };
+    });
+
+    const nextBook: PaperAutopilotSignalBook = {
+      ...existing.book,
+      candidates: nextCandidates,
+    };
+    this.store.saveAutopilotSignalBook(account, day, existing.inputsHash, nextBook, nowIso);
   }
 
   /**
@@ -633,10 +940,11 @@ export class PaperAutopilot {
     try {
       const updated = this.store.updateAutopilotPolicy(parsed.expectedRevision, parsed.policy);
       if (this.kis.configured()) {
+        const account = this.accountKey();
         const day = seoulDay(this.now());
-        const existingPositions = this.store.autopilotPositions(this.accountKey());
+        const nowIso = new Date(this.now()).toISOString();
+        const existingPositions = this.store.autopilotPositions(account);
         if (existingPositions.length > 0) {
-          const nowIso = new Date(this.now()).toISOString();
           const refreshedPositions = existingPositions.map((pos) =>
             this.computePositionState({
               code: pos.code,
@@ -653,8 +961,9 @@ export class PaperAutopilot {
               nowIso,
             }),
           );
-          this.store.replaceAutopilotPositions(this.accountKey(), refreshedPositions);
+          this.store.replaceAutopilotPositions(account, refreshedPositions);
         }
+        this.reclampSignalBookForPolicy(account, day, updated.policy, nowIso);
       }
       this.recordEvent(
         'info',
@@ -677,205 +986,347 @@ export class PaperAutopilot {
   }
 
   /**
-   * `POST /api/autopilot/arm`: 사전 안전 검증 → 초기 `paper.refresh(true)` → 기준자산 확정 → `SignalBook` 생성 → 세션 가동.
+   * `POST /api/autopilot/arm`:
+   * 단일 실행 뮤텍스(`armInFlight`) · 무장 세대(`armGeneration`) · 소켓 소유권 선점(`reserveAutopilot`) 하에
+   * 초기 `paper.refresh(true)` → 보수적 개장 기준자산 확정 → `SignalBook` 생성 → 세션 가동을 수행한다.
    */
-  async arm(rawInput: unknown = {}): Promise<PaperAutopilotSnapshot> {
-    if (this.dedicatedRun) {
-      throw new AutopilotHttpError(
-        409,
-        'RESTRICTED_MODE',
-        '전용 실행 모드에서는 자율 모의매매를 가동할 수 없습니다.',
-      );
-    }
-    const parsed = paperAutopilotArmInputSchema.parse(rawInput ?? {});
-    const cfg = this.store.autopilotConfig();
-    if (parsed.expectedRevision !== undefined && parsed.expectedRevision !== cfg.revision) {
-      throw new AutopilotHttpError(
-        409,
-        'REVISION_CONFLICT',
-        '자율 운용 정책 리비전이 변경되었습니다. 최신 상태를 확인한 뒤 다시 가동하세요.',
-        { currentRevision: cfg.revision },
-      );
-    }
-
-    const nowMs = this.now();
-    const day = seoulDay(nowMs);
-    const dayCompact = day.replaceAll('-', '');
-
-    if (this.store.read().risk.halted) {
-      this.haltInternal('risk_halted', '전역 긴급정지 상태에서 가동 요청이 차단되었습니다.');
-      throw new AutopilotHttpError(409, 'RISK_HALTED', '긴급정지 상태에서는 자율 모의매매를 가동할 수 없습니다.');
-    }
-
-    const cal = checkCalendarFreshness(day);
-    if (!cal.fresh) {
-      this.haltInternal(
-        'calendar_stale',
-        cal.warning ?? 'KRX 거래일 달력 스냅샷 미검증 연도입니다.',
-      );
-      throw new AutopilotHttpError(
-        409,
-        'CALENDAR_STALE',
-        cal.warning ?? 'KRX 거래일 달력 스냅샷이 만료되어 자율 운용을 가동할 수 없습니다.',
-      );
-    }
-
-    if (!this.kis.configured()) {
-      throw new AutopilotHttpError(400, 'KIS_UNCONFIGURED', 'KIS 모의 계좌 설정이 필요합니다.');
-    }
-
-    const account = this.accountKey();
-    const activeKisStrategy = this.store.read().strategies.some((s) => s.environment === 'kis-paper' && s.active);
-    const morningReport = this.store.morning(account, day);
-    const morningActiveToday =
-      this.realtime.morningRun().armed ||
-      (morningReport?.approvedAt !== null &&
-        morningReport?.approvedAt !== undefined &&
-        !afterCloseBuffer(dayCompact, nowMs, this.notice));
-    const foreignSocketOwner =
-      this.realtime.socketOwner() !== null && this.realtime.socketOwner() !== 'autopilot';
-
-    if (activeKisStrategy || morningActiveToday || foreignSocketOwner) {
-      throw new AutopilotHttpError(
-        409,
-        'MODE_CONFLICT',
-        '장전 승인 포트폴리오·활성 KIS 전략 또는 수동 실시간 구독이 실행 중입니다. 먼저 정지한 뒤 자율 운용을 가동하세요.',
-      );
-    }
-
-    if (this.store.paperOrders().some((o) => o.status === 'unknown' || o.status === 'sending')) {
-      this.haltInternal('unknown_order', '미해결(unknown/sending) 주문이 존재하여 자율 운용 가동을 차단했습니다.');
-      throw new AutopilotHttpError(
-        409,
-        'UNKNOWN_ORDER',
-        '응답 불명 또는 전송 중 주문을 먼저 대조·복구하세요.',
-      );
-    }
-
-    if (this.armed) {
-      return this.snapshot();
-    }
-
-    this.phase = 'arming';
-    let refreshed: Awaited<ReturnType<PaperBroker['refresh']>>;
+  arm(rawInput: unknown = {}): Promise<PaperAutopilotSnapshot> {
     try {
-      refreshed = await this.queue.enqueue(1, () => this.paper.refresh(true));
-    } catch (err) {
-      this.phase = 'halted';
-      this.haltReason = 'reconcile_failed';
-      this.recordEvent(
-        'error',
-        'halted',
-        '초기 계좌·주문 대조 실패',
-        err instanceof Error ? err.message : 'KIS 잔고·주문 대조에 실패했습니다.',
-      );
-      throw new AutopilotHttpError(
-        503,
-        'RECONCILE_FAILED',
-        '초기 KIS 모의 계좌·주문 대조를 완료하지 못했습니다.',
-      );
-    }
-
-    if (this.store.read().risk.halted) {
-      this.haltInternal('risk_halted', '초기 대조 중 전역 긴급정지가 감지되었습니다.');
-      throw new AutopilotHttpError(409, 'RISK_HALTED', '긴급정지 상태에서는 자율 모의매매를 가동할 수 없습니다.');
-    }
-    if (refreshed.orders.some((o) => o.status === 'unknown' || o.status === 'sending')) {
-      this.haltInternal('unknown_order', '초기 대조에서 응답 불명 주문이 확인되었습니다.');
-      throw new AutopilotHttpError(409, 'UNKNOWN_ORDER', '응답 불명 주문을 먼저 복구하세요.');
-    }
-
-    const latestCfg = this.store.autopilotConfig();
-    const effectiveDailyLoss = Math.min(latestCfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
-    const totalEquity = refreshed.connection.balance?.totalEquity ?? 0;
-    const armIso = new Date(this.now()).toISOString();
-
-    const latch = this.store.observeAutopilotLossLatch(
-      account,
-      day,
-      totalEquity,
-      effectiveDailyLoss,
-      armIso,
-      true,
-    );
-
-    const hours = krxHours(day, this.notice);
-    const promoted = latestCfg.policy.useStudioCandidates
-      ? (this.readPromotedStudioCandidates?.() ?? [])
-      : [];
-
-    const existingBook = this.store.autopilotSignalBook(account, day);
-    const freshBook = await buildAutopilotSignalBook({
-      store: this.store,
-      kis: this.kis,
-      account,
-      day,
-      nowMs: this.now(),
-      openTime: hours.open,
-      policy: latestCfg.policy,
-      connection: refreshed.connection,
-      promotedStudioCandidates: promoted,
-    });
-    const bookToUse =
-      existingBook && existingBook.inputsHash === freshBook.inputsHash
-        ? existingBook.book
-        : freshBook;
-    if (!existingBook || existingBook.inputsHash !== freshBook.inputsHash) {
-      this.store.saveAutopilotSignalBook(account, day, freshBook.inputsHash, freshBook, armIso);
-    }
-
-    this.syncPositionsFromConnection(refreshed.connection, day);
-
-    this.armed = true;
-    this.armedAt = armIso;
-    this.haltReason = null;
-    this.store.setAutopilotArmedState(true, armIso);
-    this.recordEvent(
-      'info',
-      'armed',
-      '자율 모의매매 가동',
-      `모드 ${latestCfg.policy.executionMode} · 구독후보 ${bookToUse.subscribedCodes.length}종목${latch?.locked ? ' · 손실래치 잠금(보호매도 전용)' : ''}`,
-    );
-    this.recordEvent(
-      'info',
-      'signal_book',
-      '당일 SignalBook 확정',
-      `입력해시 ${bookToUse.inputsHash.slice(0, 12)} · 후보 ${bookToUse.candidates.length}종목 · 스튜디오반영 ${bookToUse.studioCandidatesUsed}건`,
-    );
-
-    const currentNow = this.now();
-    if (afterCloseBuffer(dayCompact, currentNow, this.notice)) {
-      if (latestCfg.policy.autoPostClose) {
-        await this.runPostCloseIfDue(day);
+      if (this.dedicatedRun) {
+        throw new AutopilotHttpError(
+          409,
+          'RESTRICTED_MODE',
+          '전용 실행 모드에서는 자율 모의매매를 가동할 수 없습니다.',
+        );
       }
-      this.phase = 'post_close_done';
-      this.wsMode = 'idle';
-    } else if (!isKrxTradingDay(day) || currentNow < Date.parse(`${day}T${hours.open}:00+09:00`)) {
-      this.phase = 'pre_open_ready';
-      this.wsMode = 'idle';
-    } else if (this.isWithinRegularSession(day, currentNow)) {
-      await this.tryEstablishWsOrFallback(day, bookToUse.subscribedCodes);
-    } else {
-      // 15:30 직후 ~ 폐장+10분 버퍼 대기 구간
-      this.phase = 'defense_only_rest';
-      this.wsMode = 'defense_only_rest';
-    }
+      const parsed = paperAutopilotArmInputSchema.parse(rawInput ?? {});
+      const cfg = this.store.autopilotConfig();
+      if (parsed.expectedRevision !== undefined && parsed.expectedRevision !== cfg.revision) {
+        throw new AutopilotHttpError(
+          409,
+          'REVISION_CONFLICT',
+          '자율 운용 정책 리비전이 변경되었습니다. 최신 상태를 확인한 뒤 다시 가동하세요.',
+          { currentRevision: cfg.revision },
+        );
+      }
 
-    this.startSupervisorTimer();
+      if (this.armed) {
+        return Promise.resolve(this.snapshot());
+      }
+      if (this.armInFlight !== null) {
+        return this.armInFlight;
+      }
+
+      const nowMs = this.now();
+      const day = seoulDay(nowMs);
+      const dayCompact = day.replaceAll('-', '');
+
+      if (this.store.read().risk.halted) {
+        this.haltInternal('risk_halted', '전역 긴급정지 상태에서 가동 요청이 차단되었습니다.');
+        throw new AutopilotHttpError(409, 'RISK_HALTED', '긴급정지 상태에서는 자율 모의매매를 가동할 수 없습니다.');
+      }
+
+      const cal = checkCalendarFreshness(day);
+      if (!cal.fresh) {
+        this.haltInternal(
+          'calendar_stale',
+          cal.warning ?? 'KRX 거래일 달력 스냅샷 미검증 연도입니다.',
+        );
+        throw new AutopilotHttpError(
+          409,
+          'CALENDAR_STALE',
+          cal.warning ?? 'KRX 거래일 달력 스냅샷이 만료되어 자율 운용을 가동할 수 없습니다.',
+        );
+      }
+
+      if (!this.kis.configured()) {
+        throw new AutopilotHttpError(400, 'KIS_UNCONFIGURED', 'KIS 모의 계좌 설정이 필요합니다.');
+      }
+
+      const account = this.accountKey();
+      const activeKisStrategy = this.store.read().strategies.some((s) => s.environment === 'kis-paper' && s.active);
+      const morningReport = this.store.morning(account, day);
+      const morningActiveToday =
+        this.realtime.morningRun().armed ||
+        (morningReport?.approvedAt !== null &&
+          morningReport?.approvedAt !== undefined &&
+          !afterCloseBuffer(dayCompact, nowMs, this.notice));
+      const foreignSocketOwner =
+        this.realtime.socketOwner() !== null && this.realtime.socketOwner() !== 'autopilot';
+
+      if (activeKisStrategy || morningActiveToday || foreignSocketOwner) {
+        throw new AutopilotHttpError(
+          409,
+          'MODE_CONFLICT',
+          '장전 승인 포트폴리오·활성 KIS 전략 또는 수동 실시간 구독이 실행 중입니다. 먼저 정지한 뒤 자율 운용을 가동하세요.',
+        );
+      }
+
+      if (this.store.paperOrders().some((o) => o.status === 'unknown' || o.status === 'sending')) {
+        this.haltInternal('unknown_order', '미해결(unknown/sending) 주문이 존재하여 자율 운용 가동을 차단했습니다.');
+        throw new AutopilotHttpError(
+          409,
+          'UNKNOWN_ORDER',
+          '응답 불명 또는 전송 중 주문을 먼저 대조·복구하세요.',
+        );
+      }
+
+      const nextGen = this.armGeneration + 1;
+      try {
+        this.realtime.reserveAutopilot(nextGen);
+      } catch {
+        throw new AutopilotHttpError(
+          409,
+          'MODE_CONFLICT',
+          '기존 실시간 수신 세션이 활성화되어 있어 자율 운용을 시작할 수 없습니다.',
+        );
+      }
+
+      const myGen = ++this.armGeneration;
+      this.phase = 'arming';
+
+      const runPromise = this.performArmSequence(myGen, account, day, dayCompact).finally(() => {
+        if (this.armInFlight === runPromise) {
+          this.armInFlight = null;
+        }
+      });
+      this.armInFlight = runPromise;
+      return runPromise;
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
+
+  private isArmGenCancelled(myGen: number): boolean {
+    return myGen !== this.armGeneration;
+  }
+
+  private abortCancelledArmIfNeeded(myGen: number): PaperAutopilotSnapshot | null {
+    if (!this.isArmGenCancelled(myGen)) return null;
+    this.realtime.stopAutopilot(myGen);
+    if (!this.armed && this.armInFlight === null) {
+      this.stopSupervisorTimer();
+    }
     return this.snapshot();
   }
 
+  private async performArmSequence(
+    myGen: number,
+    account: string,
+    day: string,
+    dayCompact: string,
+  ): Promise<PaperAutopilotSnapshot> {
+    try {
+      const preRefreshBaseline = this.resolveStoredBaselineCandidate(account, day);
+      const priorLatchBeforeRefresh = this.store.autopilotLossLatch(account, day);
+
+      let refreshed: Awaited<ReturnType<PaperBroker['refresh']>>;
+      try {
+        refreshed = await this.queue.enqueue(1, () => this.paper.refresh(true));
+      } catch (err) {
+        const cancelledSnap = this.abortCancelledArmIfNeeded(myGen);
+        if (cancelledSnap) return cancelledSnap;
+        this.realtime.stopAutopilot(myGen);
+        this.phase = 'halted';
+        this.haltReason = 'reconcile_failed';
+        this.recordEvent(
+          'error',
+          'halted',
+          '초기 계좌·주문 대조 실패',
+          err instanceof Error ? err.message : 'KIS 잔고·주문 대조에 실패했습니다.',
+        );
+        throw new AutopilotHttpError(
+          503,
+          'RECONCILE_FAILED',
+          '초기 KIS 모의 계좌·주문 대조를 완료하지 못했습니다.',
+        );
+      }
+
+      const afterRefreshCancelled = this.abortCancelledArmIfNeeded(myGen);
+      if (afterRefreshCancelled) return afterRefreshCancelled;
+
+      if (this.store.read().risk.halted) {
+        this.haltInternal('risk_halted', '초기 대조 중 전역 긴급정지가 감지되었습니다.');
+        throw new AutopilotHttpError(409, 'RISK_HALTED', '긴급정지 상태에서는 자율 모의매매를 가동할 수 없습니다.');
+      }
+      if (refreshed.orders.some((o) => o.status === 'unknown' || o.status === 'sending')) {
+        this.haltInternal('unknown_order', '초기 대조에서 응답 불명 주문이 확인되었습니다.');
+        throw new AutopilotHttpError(409, 'UNKNOWN_ORDER', '응답 불명 주문을 먼저 복구하세요.');
+      }
+
+      const armNowMs = this.now();
+      const hours = krxHours(day, this.notice);
+      const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
+      const midSession = isKrxTradingDay(day) && Number.isFinite(sessionOpenMs) && armNowMs >= sessionOpenMs;
+
+      const latestCfg = this.store.autopilotConfig();
+      const effectiveDailyLoss = Math.min(latestCfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
+      const totalEquity = refreshed.connection.balance?.totalEquity ?? 0;
+      const armIso = new Date(armNowMs).toISOString();
+
+      const resolvedBase = this.resolveConservativeBaselineEquity({
+        account,
+        day,
+        connection: refreshed.connection,
+        brokerOrders: refreshed.brokerOrders,
+        midSession,
+        preRefreshCandidate: preRefreshBaseline,
+        priorLatchBeforeRefresh,
+      });
+      this.store.saveAutopilotBaselineState(account, day, {
+        unverified: resolvedBase.unverified,
+        preOpenVerified: !isKrxTradingDay(day) || armNowMs <= sessionOpenMs,
+        reason: resolvedBase.unverifiedReason,
+        updatedAt: armIso,
+      });
+
+      const latch = this.store.seedOrRaiseAutopilotBaseline({
+        account,
+        day,
+        currentEquity: totalEquity,
+        candidateBaselineEquity: resolvedBase.candidateBaseline,
+        dailyLossLimit: effectiveDailyLoss,
+        nowIso: armIso,
+      });
+      if (latch.newlyLocked) {
+        this.recordEvent(
+          'warning',
+          'loss_latched',
+          '장중 오전 누적 손실 한도 감지 · 영속 래치 잠금',
+          `보수적 개장 기준자산(${Math.round(latch.baselineEquity).toLocaleString('ko-KR')}원) 대비 당일 평가손실이 한도(${effectiveDailyLoss.toLocaleString('ko-KR')}원) 이상이어서 신규 매수를 즉시 차단하고 보호매도만 수행합니다.`,
+        );
+      }
+      if (resolvedBase.unverified && resolvedBase.unverifiedReason) {
+        this.recordThrottledOrderBlocked({
+          level: 'warning',
+          day,
+          code: '069500',
+          intent: 'entry',
+          reasonKey: 'BASELINE_UNVERIFIED',
+          title: '개장 기준자산 미검증 신규 매수 보류 (baselineUnverified)',
+          detail: resolvedBase.unverifiedReason,
+          cooldownMs: 300_000,
+        });
+      }
+
+      const promoted = latestCfg.policy.useStudioCandidates
+        ? (this.readPromotedStudioCandidates?.() ?? [])
+        : [];
+
+      const existingBook = this.store.autopilotSignalBook(account, day);
+      const freshBook = await buildAutopilotSignalBook({
+        store: this.store,
+        kis: this.kis,
+        account,
+        day,
+        nowMs: this.now(),
+        openTime: hours.open,
+        policy: latestCfg.policy,
+        connection: refreshed.connection,
+        promotedStudioCandidates: promoted,
+      });
+
+      const afterBookCancelled = this.abortCancelledArmIfNeeded(myGen);
+      if (afterBookCancelled) return afterBookCancelled;
+
+      const bookToUse =
+        existingBook && existingBook.inputsHash === freshBook.inputsHash
+          ? existingBook.book
+          : freshBook;
+      if (!existingBook || existingBook.inputsHash !== freshBook.inputsHash) {
+        this.store.saveAutopilotSignalBook(account, day, freshBook.inputsHash, freshBook, armIso);
+      }
+
+      this.syncPositionsFromConnection(refreshed.connection, day);
+
+      this.armed = true;
+      this.armedAt = armIso;
+      this.activeDay = day;
+      if (!isKrxTradingDay(day) || armNowMs <= sessionOpenMs) {
+        this.dayPreOpenVerifiedFor = day;
+      }
+      this.haltReason = null;
+      this.supervisorFailureCount = 0;
+      this.nextSupervisorRetryAtMs = -Infinity;
+      this.store.setAutopilotArmedState(true, armIso);
+      this.recordEvent(
+        'info',
+        'armed',
+        '자율 모의매매 가동',
+        `모드 ${latestCfg.policy.executionMode} · 구독후보 ${bookToUse.subscribedCodes.length}종목${latch.locked ? ' · 손실래치 잠금(보호매도 전용)' : resolvedBase.unverified ? ' · baselineUnverified(보호매도 전용)' : ''}`,
+      );
+      this.recordEvent(
+        'info',
+        'signal_book',
+        '당일 SignalBook 확정',
+        `입력해시 ${bookToUse.inputsHash.slice(0, 12)} · 후보 ${bookToUse.candidates.length}종목 · 스튜디오반영 ${bookToUse.studioCandidatesUsed}건`,
+      );
+
+      const currentNow = this.now();
+      if (afterCloseBuffer(dayCompact, currentNow, this.notice)) {
+        this.realtime.stopAutopilot(myGen);
+        if (latestCfg.policy.autoPostClose) {
+          await this.runPostCloseIfDue(day);
+        }
+        const afterCloseCancelled = this.abortCancelledArmIfNeeded(myGen);
+        if (afterCloseCancelled) return afterCloseCancelled;
+        this.phase = 'post_close_done';
+        this.wsMode = 'idle';
+      } else if (!isKrxTradingDay(day) || currentNow < sessionOpenMs) {
+        this.realtime.reserveAutopilot(myGen);
+        this.phase = 'pre_open_ready';
+        this.wsMode = 'idle';
+      } else if (this.isWithinRegularSession(day, currentNow)) {
+        await this.tryEstablishWsOrFallback(day, bookToUse.subscribedCodes, myGen);
+        const afterWsCancelled = this.abortCancelledArmIfNeeded(myGen);
+        if (afterWsCancelled) return afterWsCancelled;
+      } else {
+        // 15:30 직후 ~ 폐장+10분 버퍼 대기 구간
+        this.realtime.reserveAutopilot(myGen);
+        this.phase = 'defense_only_rest';
+        this.wsMode = 'defense_only_rest';
+      }
+
+      if (!this.armed || this.isArmGenCancelled(myGen)) {
+        return this.abortCancelledArmIfNeeded(myGen) ?? this.snapshot();
+      }
+      this.startSupervisorTimer();
+      return this.snapshot();
+    } catch (err) {
+      this.realtime.stopAutopilot(myGen);
+      if (myGen === this.armGeneration && this.phase !== 'halted') {
+        this.stopSupervisorTimer();
+        this.armed = false;
+        this.armedAt = null;
+        this.activeDay = null;
+        this.dayPreOpenVerifiedFor = null;
+        this.wsMode = 'idle';
+        this.phase = this.dedicatedRun ? 'restricted_disabled' : 'disarmed';
+        try {
+          this.store.setAutopilotArmedState(false, null);
+        } catch {
+          // ignore cleanup storage error
+        }
+      }
+      throw err;
+    }
+  }
+
   /**
-   * `POST /api/autopilot/disarm`: 즉시 무장 해제 및 Autopilot 소유 실시간 소켓·타이머 정리.
+   * `POST /api/autopilot/disarm`: 즉시 무장 세대 무효화·무장 해제 및 Autopilot 소유 실시간 소켓·타이머 정리.
    */
   disarm(rawInput: unknown = {}): PaperAutopilotSnapshot {
     const parsed =
       typeof rawInput === 'string'
         ? { reason: rawInput }
         : paperAutopilotDisarmInputSchema.parse(rawInput ?? {});
-    const wasArmed = this.armed;
+    const wasActive = this.armed || this.armInFlight !== null || this.phase === 'arming';
+    ++this.armGeneration;
+    this.armInFlight = null;
     this.armed = false;
     this.armedAt = null;
+    this.activeDay = null;
+    this.dayPreOpenVerifiedFor = null;
     this.wsMode = 'idle';
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
@@ -884,7 +1335,7 @@ export class PaperAutopilot {
     this.realtime.stopAutopilot();
     this.queue.clearPendingLowerThan(1);
     this.store.setAutopilotArmedState(false, null);
-    if (wasArmed) {
+    if (wasActive) {
       this.recordEvent(
         'info',
         'disarmed',
@@ -917,7 +1368,12 @@ export class PaperAutopilot {
     }
   }
 
-  private async tryEstablishWsOrFallback(day: string, codes: string[]): Promise<void> {
+  private async tryEstablishWsOrFallback(
+    day: string,
+    codes: string[],
+    expectedGen = this.armGeneration,
+  ): Promise<void> {
+    if (!this.armed || expectedGen !== this.armGeneration) return;
     const htsId = this.realtime.configuredHtsId();
     if (!htsId || codes.length === 0) {
       this.enterDefenseOnly(
@@ -934,21 +1390,31 @@ export class PaperAutopilot {
       if (!approvalKey || rtSessionDate !== day || this.wsReconnectAttempts > 0) {
         approvalKey = await this.kis.issueApprovalKey({ now: this.now });
       }
+      if (!this.armed || expectedGen !== this.armGeneration) return;
+
       const hours = krxHours(day, this.notice);
-      this.realtime.setSession({
-        approvalKey,
-        htsId,
-        session: {
-          date: day,
-          open: hours.open,
-          close: hours.close,
-          verified: true,
+      this.realtime.setSession(
+        {
+          approvalKey,
+          htsId,
+          session: {
+            date: day,
+            open: hours.open,
+            close: hours.close,
+            verified: true,
+          },
         },
-      });
+        'autopilot',
+        expectedGen,
+      );
       this.wsMode = 'connecting';
-      this.realtime.startAutopilot(codes);
+      this.realtime.startAutopilot(codes, expectedGen);
       // 동기 모의 소켓이 즉시 open + ACK를 완료한 경우 autoReconcile 종료까지 짧게 합류
       await Promise.resolve();
+      if (!this.armed || expectedGen !== this.armGeneration) {
+        this.realtime.stopAutopilot(expectedGen);
+        return;
+      }
       if (this.realtime.status().phase === 'ready' && this.realtime.socketOwner() === 'autopilot') {
         this.wsMode = 'live_ws';
         this.phase = 'live_ws';
@@ -957,6 +1423,7 @@ export class PaperAutopilot {
         this.phase = 'arming';
       }
     } catch (err) {
+      if (!this.armed || expectedGen !== this.armGeneration) return;
       this.enterDefenseOnly(
         err instanceof Error ? err.message : 'WebSocket 접속키 발급 또는 연결 실패',
       );
@@ -964,18 +1431,187 @@ export class PaperAutopilot {
   }
 
   /**
-   * 수퍼바이저 주기 점검(캘린더 만료 감시 · 개장 전환 · `DEFENSE_ONLY` 폴링 · WS 재연결 · 장후 마감).
+   * 장후 마감(`post_close_done`) 이후 새 KRX 거래일(D+1) 진입 시 자동으로 계좌 대조·기준자산·`SignalBook`·이월 포지션 승계를 초기화한다.
+   */
+  private async rolloverToNewTradingDay(day: string, expectedGen: number): Promise<void> {
+    if (!this.armed || expectedGen !== this.armGeneration) return;
+    const account = this.accountKey();
+    if (account === 'unconfigured') return;
+
+    const preRefreshBaseline = this.resolveStoredBaselineCandidate(account, day);
+    const priorLatchBeforeRefresh = this.store.autopilotLossLatch(account, day);
+
+    if (this.realtime.socketOwner() === 'autopilot') {
+      this.realtime.stopAutopilot(expectedGen);
+    }
+    this.realtime.reserveAutopilot(expectedGen);
+    this.wsReconnectAttempts = 0;
+    this.nextWsReconnectAtMs = -Infinity;
+    this.lastDefensePollMs = -Infinity;
+    this.inFlightSignalKeys.clear();
+    this.shadowRecordedKeys.clear();
+    this.blockedAlertCooldownUntil.clear();
+
+    const refreshed = await this.queue.enqueue(1, () => this.paper.refresh(true));
+    if (!this.armed || expectedGen !== this.armGeneration) return;
+
+    this.checkRuntimeSafetyGuards(day);
+    if (!this.armed) return;
+    if (refreshed.orders.some((o) => o.status === 'unknown' || o.status === 'sending')) {
+      this.haltInternal('unknown_order', '익일 거래일 전환 대조에서 미해결 주문이 감지되어 자율 운용을 정지했습니다.');
+      return;
+    }
+
+    const rollNowMs = this.now();
+    const hours = krxHours(day, this.notice);
+    const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
+    const midSession = Number.isFinite(sessionOpenMs) && rollNowMs >= sessionOpenMs;
+    const nowIso = new Date(rollNowMs).toISOString();
+
+    const cfg = this.store.autopilotConfig();
+    const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
+    const totalEquity = refreshed.connection.balance?.totalEquity ?? 0;
+
+    const resolvedBase = this.resolveConservativeBaselineEquity({
+      account,
+      day,
+      connection: refreshed.connection,
+      brokerOrders: refreshed.brokerOrders,
+      midSession,
+      preRefreshCandidate: preRefreshBaseline,
+      priorLatchBeforeRefresh,
+    });
+    this.store.saveAutopilotBaselineState(account, day, {
+      unverified: resolvedBase.unverified,
+      preOpenVerified: !midSession,
+      reason: resolvedBase.unverifiedReason,
+      updatedAt: nowIso,
+    });
+
+    const latch = this.store.seedOrRaiseAutopilotBaseline({
+      account,
+      day,
+      currentEquity: totalEquity,
+      candidateBaselineEquity: resolvedBase.candidateBaseline,
+      dailyLossLimit: effectiveDailyLoss,
+      nowIso,
+    });
+    if (latch.newlyLocked) {
+      this.recordEvent(
+        'warning',
+        'loss_latched',
+        `익일(${day}) 전환 시 일일 손실 래치 잠금`,
+        '전일 마감 기준자산 대비 기발생 손실이 한도 이상이어서 신규 매수를 차단하고 보호매도만 유지합니다.',
+      );
+    }
+
+    const promoted = cfg.policy.useStudioCandidates
+      ? (this.readPromotedStudioCandidates?.() ?? [])
+      : [];
+    const freshBook = await buildAutopilotSignalBook({
+      store: this.store,
+      kis: this.kis,
+      account,
+      day,
+      nowMs: this.now(),
+      openTime: hours.open,
+      policy: cfg.policy,
+      connection: refreshed.connection,
+      promotedStudioCandidates: promoted,
+    });
+    if (!this.armed || expectedGen !== this.armGeneration) return;
+
+    this.store.saveAutopilotSignalBook(account, day, freshBook.inputsHash, freshBook, nowIso);
+    this.syncPositionsFromConnection(refreshed.connection, day);
+
+    this.activeDay = day;
+    if (!midSession) {
+      this.dayPreOpenVerifiedFor = day;
+    }
+    this.recordEvent(
+      'info',
+      'signal_book',
+      `익일(${day}) 거래일 자동 전환 및 SignalBook 확정`,
+      `이월 포지션 및 신규 후보 ${freshBook.candidates.length}종목 · 구독 ${freshBook.subscribedCodes.length}종목`,
+    );
+
+    const dayCompact = day.replaceAll('-', '');
+    const currentNow = this.now();
+    if (afterCloseBuffer(dayCompact, currentNow, this.notice)) {
+      this.realtime.stopAutopilot(expectedGen);
+      if (cfg.policy.autoPostClose) {
+        await this.runPostCloseIfDue(day);
+      }
+      this.phase = 'post_close_done';
+      this.wsMode = 'idle';
+    } else if (currentNow < sessionOpenMs) {
+      this.realtime.reserveAutopilot(expectedGen);
+      this.phase = 'pre_open_ready';
+      this.wsMode = 'idle';
+    } else if (this.isWithinRegularSession(day, currentNow)) {
+      await this.tryEstablishWsOrFallback(day, freshBook.subscribedCodes, expectedGen);
+    } else {
+      this.realtime.reserveAutopilot(expectedGen);
+      this.phase = 'defense_only_rest';
+      this.wsMode = 'defense_only_rest';
+    }
+  }
+
+  private unsubscribedHeldPositions(account: string): PaperAutopilotPositionState[] {
+    const subscribed = new Set(this.realtime.autopilotSubscribedCodes());
+    return this.store
+      .autopilotPositions(account)
+      .filter((p) => p.qty > 0 && !subscribed.has(p.code));
+  }
+
+  /**
+   * 수퍼바이저 주기 점검(캘린더 만료 감시 · 익일 D+1 자동 전환 · 개장 전환 · `DEFENSE_ONLY`/초과 보유분 폴링 · WS 재연결 · 장후 마감).
    */
   async runSupervisorTick(): Promise<void> {
     if (this.supervisorRunning || !this.armed) return;
     this.supervisorRunning = true;
+    const expectedGen = this.armGeneration;
     try {
       const nowMs = this.now();
       const day = seoulDay(nowMs);
       const dayCompact = day.replaceAll('-', '');
 
       this.checkRuntimeSafetyGuards(day);
-      if (!this.armed) return;
+      if (!this.armed || expectedGen !== this.armGeneration) return;
+
+      if (nowMs < this.nextSupervisorRetryAtMs) {
+        return;
+      }
+
+      // 익일(D+1) 새 KRX 거래일 감지 시 post_close_done 등에서 자동 재개 (00:00~07:59 KST 야간 점검 중에는 네트워크 호출 대기)
+      if (this.activeDay !== null && day > this.activeDay) {
+        if (!isKrxTradingDay(day)) {
+          if (this.realtime.socketOwner() === 'autopilot') {
+            this.realtime.stopAutopilot(expectedGen);
+          }
+          this.activeDay = day;
+          this.wsMode = 'idle';
+          this.supervisorFailureCount = 0;
+          this.nextSupervisorRetryAtMs = -Infinity;
+          return;
+        }
+        const rolloverReadyMs = Date.parse(`${day}T08:00:00+09:00`);
+        if (Number.isFinite(rolloverReadyMs) && nowMs < rolloverReadyMs) {
+          if (this.realtime.autopilotSubscribedCodes().length > 0) {
+            this.realtime.stopAutopilot(expectedGen);
+          }
+          this.realtime.reserveAutopilot(expectedGen);
+          this.wsMode = 'idle';
+          this.phase = 'pre_open_ready';
+          this.supervisorFailureCount = 0;
+          this.nextSupervisorRetryAtMs = -Infinity;
+          return;
+        }
+        await this.rolloverToNewTradingDay(day, expectedGen);
+        if (!this.armed || expectedGen !== this.armGeneration) return;
+      } else if (this.activeDay === null) {
+        this.activeDay = day;
+      }
 
       const cfg = this.store.autopilotConfig();
 
@@ -986,12 +1622,17 @@ export class PaperAutopilot {
         if (cfg.policy.autoPostClose) {
           await this.runPostCloseIfDue(day);
         }
+        if (!this.armed || expectedGen !== this.armGeneration) return;
         this.wsMode = 'idle';
         this.phase = 'post_close_done';
+        this.supervisorFailureCount = 0;
+        this.nextSupervisorRetryAtMs = -Infinity;
         return;
       }
 
       if (!this.isWithinRegularSession(day, nowMs)) {
+        this.supervisorFailureCount = 0;
+        this.nextSupervisorRetryAtMs = -Infinity;
         return;
       }
 
@@ -1000,54 +1641,85 @@ export class PaperAutopilot {
       const codes = book?.subscribedCodes ?? [];
 
       if (this.phase === 'pre_open_ready') {
-        await this.tryEstablishWsOrFallback(day, codes);
-        return;
+        await this.tryEstablishWsOrFallback(day, codes, expectedGen);
+        if (!this.armed || expectedGen !== this.armGeneration) return;
+        if ((this.wsMode as PaperAutopilotWsMode) !== 'defense_only_rest') {
+          this.supervisorFailureCount = 0;
+          this.nextSupervisorRetryAtMs = -Infinity;
+          return;
+        }
       }
 
       if (this.wsMode === 'defense_only_rest') {
         const htsId = this.realtime.configuredHtsId();
         if (htsId && codes.length > 0 && nowMs >= this.nextWsReconnectAtMs && !this.queue.hasHighPriorityPendingOrActive()) {
-          await this.tryEstablishWsOrFallback(day, codes);
-          if ((this.wsMode as PaperAutopilotWsMode) === 'live_ws') return;
+          await this.tryEstablishWsOrFallback(day, codes, expectedGen);
+          if (!this.armed || expectedGen !== this.armGeneration) return;
+          if ((this.wsMode as PaperAutopilotWsMode) === 'live_ws') {
+            this.supervisorFailureCount = 0;
+            this.nextSupervisorRetryAtMs = -Infinity;
+            return;
+          }
         }
         const heldCount = this.store.autopilotPositions(account).length;
         const minIntervalMs = Math.max(heldCount * 2_500, 6_000);
-        if (nowMs - this.lastDefensePollMs >= minIntervalMs) {
+        if (this.now() - this.lastDefensePollMs >= minIntervalMs) {
           await this.runDefensePollOnce();
         }
+      } else if (this.wsMode === 'live_ws') {
+        // WS 18종목 구독 상한 초과 보유분에 대한 저빈도 직렬 REST 방어 감시 병행
+        const overflowPositions = this.unsubscribedHeldPositions(account);
+        if (overflowPositions.length > 0 && !this.queue.hasHighPriorityPendingOrActive()) {
+          const overflowIntervalMs = Math.max(overflowPositions.length * 3_000, 10_000);
+          if (this.now() - this.lastDefensePollMs >= overflowIntervalMs) {
+            await this.runDefensePollOnce({ onlyUnsubscribed: true });
+          }
+        }
       }
+      this.supervisorFailureCount = 0;
+      this.nextSupervisorRetryAtMs = -Infinity;
+    } catch (err) {
+      this.handleSupervisorError(err);
     } finally {
       this.supervisorRunning = false;
     }
   }
 
   /**
-   * `DEFENSE_ONLY` REST 방어 감시 1회 실행:
+   * `DEFENSE_ONLY` 또는 WS 18종목 초과 보유분 REST 방어 감시 1회 실행:
    * - 주문/대조 작업이 진행 중이면 즉시 양보한다.
-   * - 주기적 `paper.refresh(true)`로 체결·잔고를 대조하고, 보유 종목을 손절 근접 순으로 직렬 조회해 보호매도를 수행한다.
+   * - 첫 손절 대상 종목이 미체결·청구·거부 쿨다운 등으로 스킵되면 조기 종료하지 않고 다음 보유 종목을 계속 평가하며,
+   *   실제 보호매도 주문이 큐에 삽입된 경우에만 이번 폴링 턴을 종료한다.
    */
-  async runDefensePollOnce(): Promise<void> {
+  async runDefensePollOnce(options?: { onlyUnsubscribed?: boolean }): Promise<void> {
     if (!this.armed) return;
     const nowMs = this.now();
     const day = seoulDay(nowMs);
     this.checkRuntimeSafetyGuards(day);
     if (!this.armed) return;
+    if (!this.isWithinRegularSession(day, nowMs)) return;
     if (this.queue.hasHighPriorityPendingOrActive()) return;
 
+    const expectedGen = this.armGeneration;
     await this.queue.enqueue(3, async () => {
-      if (!this.armed || this.queue.hasHighPriorityPendingOrActive()) return;
+      if (!this.armed || expectedGen !== this.armGeneration || this.queue.hasHighPriorityPendingOrActive()) return;
+      if (!this.isWithinRegularSession(day, this.now())) return;
       this.lastDefensePollMs = this.now();
       this.lastDefensePollAt = new Date(this.lastDefensePollMs).toISOString();
 
       const refreshed = await this.paper.refresh(true);
       this.checkRuntimeSafetyGuards(day);
-      if (!this.armed) return;
+      if (!this.armed || expectedGen !== this.armGeneration) return;
 
-      const positions = this.syncPositionsFromConnection(refreshed.connection, day);
-      if (positions.length === 0) return;
+      const allPositions = this.syncPositionsFromConnection(refreshed.connection, day);
+      const subscribedSet = new Set(this.realtime.autopilotSubscribedCodes());
+      const targetPositions = options?.onlyUnsubscribed
+        ? allPositions.filter((p) => !subscribedSet.has(p.code))
+        : allPositions;
+      if (targetPositions.length === 0) return;
 
       // 손절 근접 순(distanceToStopPct 오름차순) 정렬
-      const sorted = [...positions].sort(
+      const sorted = [...targetPositions].sort(
         (a, b) => (a.distanceToStopPct ?? Infinity) - (b.distanceToStopPct ?? Infinity) || a.code.localeCompare(b.code),
       );
 
@@ -1055,7 +1727,13 @@ export class PaperAutopilot {
       const account = this.accountKey();
 
       for (const pos of sorted) {
-        if (!this.armed || this.store.read().risk.halted || this.queue.hasHighPriorityPendingOrActive()) {
+        if (
+          !this.armed ||
+          expectedGen !== this.armGeneration ||
+          this.store.read().risk.halted ||
+          !this.isWithinRegularSession(day, this.now()) ||
+          this.queue.hasHighPriorityPendingOrActive()
+        ) {
           break;
         }
         let quote: KisQuote;
@@ -1082,8 +1760,10 @@ export class PaperAutopilot {
         this.store.saveAutopilotPosition(account, updated);
 
         if (quote.price <= updated.effectiveStopPrice && updated.sellableQty > 0) {
-          void this.enqueueExitOrder(updated, 'protective_exit', quote);
-          break;
+          const dispatched = this.tryEnqueueExitOrder(updated, 'protective_exit', quote, refreshed.brokerOrders);
+          if (dispatched) {
+            break;
+          }
         }
       }
     });
@@ -1168,9 +1848,15 @@ export class PaperAutopilot {
 
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked) return;
+    if (this.store.isAutopilotBaselineUnverified(account, day)) return;
     const localOrders = this.store.paperOrders();
     if (localOrders.length >= AUTOPILOT_LEDGER_BUY_CAP) return;
     if (localOrders.some((o) => o.code === tick.code && ['sending', 'accepted', 'partial', 'unknown'].includes(o.status))) {
+      return;
+    }
+
+    const orderGuard = this.store.checkAutopilotOrderGuard(account, day, tick.code, 'entry', nowMs);
+    if (!orderGuard.ok) {
       return;
     }
 
@@ -1185,11 +1871,13 @@ export class PaperAutopilot {
       return;
     }
 
+    const expectedGen = this.armGeneration;
     this.inFlightSignalKeys.add(signalKey);
     void this.queue
       .enqueue(2, async () => {
         try {
-          await this.executeEntrySignal(day, account, cand.code, signalKey);
+          if (!this.armed || expectedGen !== this.armGeneration) return;
+          await this.executeEntrySignal(day, account, cand.code, signalKey, expectedGen);
         } finally {
           this.inFlightSignalKeys.delete(signalKey);
         }
@@ -1204,16 +1892,30 @@ export class PaperAutopilot {
     account: string,
     code: string,
     signalKey: string,
+    expectedGen: number,
   ): Promise<void> {
-    if (!this.armed || this.store.read().risk.halted || this.wsMode !== 'live_ws') return;
+    if (!this.armed || expectedGen !== this.armGeneration || this.store.read().risk.halted || this.wsMode !== 'live_ws') return;
     if (this.store.hasAutopilotClaim(signalKey)) return;
 
     const liveTick = this.realtime.autopilotTick(code);
-    if (!liveTick || !this.isWithinRegularSession(day, this.now())) return;
+    if (!liveTick || !this.isWithinRegularSession(day, this.now()) || seoulDay(this.now()) !== day) return;
 
     const cfg = this.store.autopilotConfig();
+    const plannedRevision = cfg.revision;
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked) return;
+    if (this.store.isAutopilotBaselineUnverified(account, day)) {
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: 'BASELINE_UNVERIFIED',
+        title: `개장 기준자산 미검증 매수 보류 (${code})`,
+        detail: 'baselineUnverified 상태여서 신규 매수를 보류하고 보호매도만 유지합니다.',
+      });
+      return;
+    }
 
     const book = this.store.autopilotSignalBook(account, day)?.book ?? null;
     const cand = book?.candidates.find((c) => c.code === code);
@@ -1230,6 +1932,12 @@ export class PaperAutopilot {
           code,
         );
       }
+      return;
+    }
+
+    const guard = this.store.checkAutopilotOrderGuard(account, day, code, 'entry', this.now());
+    if (!guard.ok) {
+      this.recordEvent('warning', 'order_blocked', `재발주 보호 쿨다운·상한 차단 (${code})`, guard.reason, code);
       return;
     }
 
@@ -1258,6 +1966,8 @@ export class PaperAutopilot {
       return;
     }
 
+    if (!this.armed || expectedGen !== this.armGeneration) return;
+
     const conn = this.kis.connection();
     const balance = conn.balance;
     if (!balance) return;
@@ -1269,22 +1979,35 @@ export class PaperAutopilot {
     const heldQty = balance.positions.find((p) => p.code === code)?.qty ?? 0;
     const baselineEquity = latch?.baselineEquity ?? balance.totalEquity;
 
+    const claimsByReq = this.store.autopilotClaimsByRequestId(account);
+    const knownMarketBuyReserves = new Map<string, number>();
     const openLocalBrokerOrders = localOrders
       .filter((o) => ['accepted', 'partial', 'sending'].includes(o.status) && o.remaining > 0)
-      .map((o) => ({
-        brokerId: o.brokerId ?? '1',
-        date: o.tradeDate,
-        code: o.code,
-        name: o.code,
-        side: o.side,
-        qty: o.qty,
-        price: o.price,
-        filled: o.filled,
-        remaining: o.remaining,
-        cancelled: false,
-        organization: o.organization ?? '1',
-        ...(o.orderType ? { orderType: o.orderType } : {}),
-      }));
+      .map((o) => {
+        const syntheticBrokerKey = o.brokerId ?? `req:${o.requestId}`;
+        const claim = claimsByReq.get(o.requestId);
+        if (claim && claim.reservedAmount > 0) {
+          const proportionalReserve = Math.ceil(
+            claim.reservedAmount * (o.remaining / Math.max(1, o.qty)),
+          );
+          knownMarketBuyReserves.set(syntheticBrokerKey.replace(/^0+(?=\d)/, ''), proportionalReserve);
+          knownMarketBuyReserves.set(syntheticBrokerKey, proportionalReserve);
+        }
+        return {
+          brokerId: syntheticBrokerKey,
+          date: o.tradeDate,
+          code: o.code,
+          name: o.code,
+          side: o.side,
+          qty: o.qty,
+          price: o.price,
+          filled: o.filled,
+          remaining: o.remaining,
+          cancelled: false,
+          organization: o.organization ?? '1',
+          ...(o.orderType ? { orderType: o.orderType } : {}),
+        };
+      });
 
     const plan = await planAutopilotBuyOrder({
       code,
@@ -1301,6 +2024,7 @@ export class PaperAutopilot {
       brokerOrders: openLocalBrokerOrders,
       candidateBudget: cand.allocatedBudget,
       exposureRoom: cand.exposureRoom,
+      knownMarketBuyReserves,
       fetchBuyingPower: (c, p) => this.kis.buyingPower(c, p),
     });
 
@@ -1317,8 +2041,14 @@ export class PaperAutopilot {
       intent: 'entry',
       assetKind: cand.kind,
       policy: cfg.policy,
+      expectedPolicyRevision: plannedRevision,
+      exchangeNotice: this.notice,
       bestAsk1: plan.bestAsk1,
       exposureRoom: cand.exposureRoom,
+      entryTriggerPrice: cand.entryTriggerPrice,
+      breakoutOnly: cand.breakoutOnly,
+      candidateLastClose: cand.lastClose,
+      stopPrice: cand.stopPrice,
       onRiskHalted: () => this.onRiskHalt(),
       onUnknownOrder: () => this.haltInternal('unknown_order', '신규 매수 처리 중 응답 불명 주문이 발생했습니다.'),
       onLossLatched: () =>
@@ -1329,12 +2059,32 @@ export class PaperAutopilot {
       const submitted = await this.paper.submit(
         plan.order,
         (waitMs = 0) => {
-          if (!this.armed || this.store.read().risk.halted || this.wsMode !== 'live_ws') {
-            throw new Error('실시간 자율 운용 상태가 해제되었거나 방어 모드로 전환되었습니다.');
+          if (
+            !this.armed ||
+            expectedGen !== this.armGeneration ||
+            this.store.read().risk.halted ||
+            this.wsMode !== 'live_ws'
+          ) {
+            throw new KisNotSent('실시간 자율 운용 상태가 해제되었거나 방어 모드로 전환되었습니다.');
+          }
+          const checkNow = this.now();
+          if (!this.isWithinRegularSession(day, checkNow) || seoulDay(checkNow) !== day) {
+            throw new KisNotSent('KRX 정규장 개장 시간창 밖이어서 신규 매수를 미전송 종결합니다.');
+          }
+          const latestCfg = this.store.autopilotConfig();
+          if (latestCfg.policy.executionMode !== 'live_paper' || latestCfg.revision !== plannedRevision) {
+            throw new KisNotSent('주문 준비 중 정책 리비전 변경 또는 shadow 전환으로 신규 매수를 미전송 종결합니다.');
           }
           const latestTick = this.realtime.autopilotTick(code);
-          if (!latestTick || this.now() - latestTick.time + waitMs > 5_000) {
-            throw new Error('실시간 WS 시세가 만료되어 신규 매수를 보류합니다.');
+          if (!latestTick || checkNow - latestTick.time + waitMs > 5_000) {
+            throw new KisNotSent('실시간 WS 시세가 만료되어 신규 매수를 보류합니다.');
+          }
+          const tickStillTriggered = cand.breakoutOnly
+            ? latestTick.price > cand.entryTriggerPrice ||
+              (cand.lastClose >= cand.entryTriggerPrice && latestTick.price >= cand.entryTriggerPrice)
+            : latestTick.price >= cand.entryTriggerPrice && latestTick.price > cand.stopPrice;
+          if (!tickStillTriggered) {
+            throw new KisNotSent('실시간 가격이 진입·돌파 기준선 아래로 이탈하여 신규 매수를 미전송 종결합니다.');
           }
         },
         undefined,
@@ -1357,13 +2107,18 @@ export class PaperAutopilot {
     }
   }
 
-  private enqueueExitOrder(
+  private tryEnqueueExitOrder(
     pos: PaperAutopilotPositionState,
     intent: Exclude<PaperAutopilotOrderIntent, 'entry'>,
     prefetchedQuote?: KisQuote,
-  ): Promise<void> {
+    knownBrokerOrders?: readonly BrokerOrder[],
+  ): boolean {
+    const nowMs = this.now();
     const account = this.accountKey();
-    const day = seoulDay(this.now());
+    const day = seoulDay(nowMs);
+    if (!this.armed || !this.isWithinRegularSession(day, nowMs)) {
+      return false;
+    }
     const signalBucket = `${intent}:rem:${pos.sellableQty}`;
     const signalKey = computeAutopilotSignalKey({
       account,
@@ -1373,19 +2128,77 @@ export class PaperAutopilot {
       signalBucket,
     });
     if (this.inFlightSignalKeys.has(signalKey) || this.store.hasAutopilotClaim(signalKey)) {
-      return Promise.resolve();
+      return false;
     }
     const localOrders = this.store.paperOrders();
-    if (localOrders.some((o) => o.code === pos.code && ['sending', 'accepted', 'partial', 'unknown'].includes(o.status))) {
-      return Promise.resolve();
+    if (
+      localOrders.some(
+        (o) => o.code === pos.code && ['sending', 'accepted', 'partial', 'unknown'].includes(o.status),
+      )
+    ) {
+      return false;
+    }
+    if (
+      knownBrokerOrders?.some((o) => o.code === pos.code && o.remaining > 0 && !o.cancelled)
+    ) {
+      return false;
+    }
+    const guard = this.store.checkAutopilotOrderGuard(account, day, pos.code, intent, nowMs);
+    if (!guard.ok) {
+      if (intent === 'protective_exit') {
+        const isHardCap =
+          guard.reasonCode === 'MAX_REJECTS_REACHED' || guard.reasonCode === 'DAILY_ATTEMPT_CAP';
+        this.recordThrottledOrderBlocked({
+          level: isHardCap ? 'error' : 'warning',
+          day,
+          code: pos.code,
+          intent,
+          reasonKey: guard.reasonCode,
+          title: isHardCap
+            ? `보호청산 상한 차단 (${pos.code})`
+            : `보호청산 쿨다운 대기 (${pos.code})`,
+          detail: guard.reason,
+          cooldownMs: isHardCap ? 300_000 : 60_000,
+        });
+      }
+      return false;
+    }
+    if (intent === 'protective_exit' && prefetchedQuote) {
+      const cfg = this.store.autopilotConfig();
+      if (cfg.policy.executionMode === 'live_paper') {
+        const prePlan = planAutopilotSellOrder({
+          code: pos.code,
+          kind: pos.kind,
+          intent,
+          policy: cfg.policy,
+          risk: this.store.read().risk,
+          quote: prefetchedQuote,
+          nowMs,
+          sellableQty: pos.sellableQty,
+        });
+        if (!prePlan.ok) {
+          this.recordThrottledOrderBlocked({
+            level: 'warning',
+            day,
+            code: pos.code,
+            intent,
+            reasonKey: prePlan.reasonCode,
+            title: `보호매도 보류 (${pos.code})`,
+            detail: prePlan.reason,
+          });
+          return false;
+        }
+      }
     }
 
+    const expectedGen = this.armGeneration;
     const priority: QueuePriority = intent === 'protective_exit' ? 1 : 2;
     this.inFlightSignalKeys.add(signalKey);
-    return this.queue
+    void this.queue
       .enqueue(priority, async () => {
         try {
-          await this.executeExitSignal(day, account, pos.code, intent, signalKey, prefetchedQuote);
+          if (!this.armed || expectedGen !== this.armGeneration) return;
+          await this.executeExitSignal(day, account, pos.code, intent, signalKey, expectedGen, prefetchedQuote);
         } finally {
           this.inFlightSignalKeys.delete(signalKey);
         }
@@ -1393,6 +2206,16 @@ export class PaperAutopilot {
       .catch(() => {
         this.inFlightSignalKeys.delete(signalKey);
       });
+    return true;
+  }
+
+  private enqueueExitOrder(
+    pos: PaperAutopilotPositionState,
+    intent: Exclude<PaperAutopilotOrderIntent, 'entry'>,
+    prefetchedQuote?: KisQuote,
+  ): Promise<void> {
+    this.tryEnqueueExitOrder(pos, intent, prefetchedQuote);
+    return Promise.resolve();
   }
 
   private async executeExitSignal(
@@ -1401,9 +2224,11 @@ export class PaperAutopilot {
     code: string,
     intent: Exclude<PaperAutopilotOrderIntent, 'entry'>,
     signalKey: string,
+    expectedGen: number,
     prefetchedQuote?: KisQuote,
   ): Promise<void> {
-    if (!this.armed || this.store.read().risk.halted) return;
+    if (!this.armed || expectedGen !== this.armGeneration || this.store.read().risk.halted) return;
+    if (!this.isWithinRegularSession(day, this.now()) || seoulDay(this.now()) !== day) return;
     if (this.store.hasAutopilotClaim(signalKey)) return;
 
     const currentPos = this.store.autopilotPositions(account).find((p) => p.code === code);
@@ -1415,6 +2240,7 @@ export class PaperAutopilot {
     }
 
     const cfg = this.store.autopilotConfig();
+    const plannedRevision = cfg.revision;
     if (cfg.policy.executionMode === 'shadow') {
       if (!this.shadowRecordedKeys.has(signalKey)) {
         this.shadowRecordedKeys.add(signalKey);
@@ -1429,10 +2255,27 @@ export class PaperAutopilot {
       return;
     }
 
+    const guard = this.store.checkAutopilotOrderGuard(account, day, code, intent, this.now());
+    if (!guard.ok) {
+      const isProtectiveHardCap =
+        intent === 'protective_exit' &&
+        (guard.reasonCode === 'MAX_REJECTS_REACHED' || guard.reasonCode === 'DAILY_ATTEMPT_CAP');
+      this.recordEvent(
+        isProtectiveHardCap ? 'error' : 'warning',
+        'order_blocked',
+        isProtectiveHardCap ? `보호청산 상한 차단 (${code})` : `재발주 보호 쿨다운·상한 차단 (${code})`,
+        guard.reason,
+        code,
+      );
+      return;
+    }
+
     try {
       const quote = prefetchedQuote ?? (await this.kis.quote(code, 'identified'));
       const orderbook =
         intent === 'protective_exit' ? undefined : await this.kis.orderbook(code, true);
+      if (!this.armed || expectedGen !== this.armGeneration) return;
+
       const plan = planAutopilotSellOrder({
         code,
         kind: currentPos.kind,
@@ -1458,6 +2301,8 @@ export class PaperAutopilot {
         intent,
         assetKind: currentPos.kind,
         policy: cfg.policy,
+        expectedPolicyRevision: plannedRevision,
+        exchangeNotice: this.notice,
         onRiskHalted: () => this.onRiskHalt(),
         onUnknownOrder: () => this.haltInternal('unknown_order', '매도 처리 중 응답 불명 주문이 발생했습니다.'),
         onLossLatched: () =>
@@ -1467,11 +2312,19 @@ export class PaperAutopilot {
       const submitted = await this.paper.submit(
         plan.order,
         () => {
-          if (!this.armed || this.store.read().risk.halted) {
-            throw new Error('자율 운용 해제 또는 긴급정지로 매도 전송을 중단했습니다.');
+          if (!this.armed || expectedGen !== this.armGeneration || this.store.read().risk.halted) {
+            throw new KisNotSent('자율 운용 해제 또는 긴급정지로 매도 전송을 중단했습니다.');
+          }
+          const checkNow = this.now();
+          if (!this.isWithinRegularSession(day, checkNow) || seoulDay(checkNow) !== day) {
+            throw new KisNotSent('KRX 정규장 개장 시간창 밖이어서 매도 주문을 미전송 종결합니다.');
+          }
+          const latestCfg = this.store.autopilotConfig();
+          if (latestCfg.policy.executionMode !== 'live_paper' || latestCfg.revision !== plannedRevision) {
+            throw new KisNotSent('주문 준비 중 정책 리비전 변경 또는 shadow 전환으로 매도를 미전송 종결합니다.');
           }
           if (intent !== 'protective_exit' && this.wsMode !== 'live_ws') {
-            throw new Error('방어 모드 전환으로 일반 지정가 청산을 중단했습니다.');
+            throw new KisNotSent('방어 모드 전환으로 일반 지정가 청산을 중단했습니다.');
           }
         },
         undefined,
@@ -1482,7 +2335,18 @@ export class PaperAutopilot {
       if (submitted.status === 'accepted') {
         this.recordEvent('info', 'order_submitted', `자율 매도 접수 (${code})`, plan.reason, code);
       } else {
-        this.recordEvent('warning', 'order_blocked', `자율 매도 미접수 (${code})`, submitted.message, code);
+        const postGuard =
+          intent === 'protective_exit'
+            ? this.store.checkAutopilotOrderGuard(account, day, code, intent, this.now())
+            : { ok: true as const };
+        const protectiveExhausted = !postGuard.ok && postGuard.reasonCode === 'MAX_REJECTS_REACHED';
+        this.recordEvent(
+          protectiveExhausted ? 'error' : 'warning',
+          'order_blocked',
+          protectiveExhausted ? `보호청산 거부 상한 도달 (${code})` : `자율 매도 미접수 (${code})`,
+          protectiveExhausted && !postGuard.ok ? `${submitted.message} · ${postGuard.reason}` : submitted.message,
+          code,
+        );
       }
     } catch (err) {
       this.recordEvent(
@@ -1496,7 +2360,7 @@ export class PaperAutopilot {
   }
 
   /**
-   * 장후 자동 마감·포지션 이월·시세 동기화·매매일지 기록(`>= 폐장 + 10분 afterCloseBuffer`, 당일 1회 멱등).
+   * 장후 자동 마감·포지션 이월·시세 동기화·매매일지 기록(`>= 폐장 + 10분 afterCloseBuffer`, 단일 트랜잭션 멱등).
    */
   async runPostCloseIfDue(dayOverride?: string): Promise<PaperAutopilotDailyClose | null> {
     const nowMs = this.now();
@@ -1540,9 +2404,12 @@ export class PaperAutopilot {
       const hours = krxHours(day, this.notice);
       const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
       const latch = this.store.autopilotLossLatch(account, day);
+      const baselineState = this.store.autopilotBaselineState(account, day);
       const preOpenVerified =
-        this.armedAt !== null &&
-        Date.parse(this.armedAt) <= sessionOpenMs &&
+        !baselineState?.unverified &&
+        (baselineState?.preOpenVerified === true ||
+          this.dayPreOpenVerifiedFor === day ||
+          (this.armedAt !== null && Date.parse(this.armedAt) <= sessionOpenMs)) &&
         latch !== null &&
         balance !== undefined;
 
@@ -1559,7 +2426,9 @@ export class PaperAutopilot {
       const completeness: 'complete' | 'partial' = preOpenVerified ? 'complete' : 'partial';
       const completenessNote =
         completeness === 'partial'
-          ? '장 시작 이후 중도 가동되었거나 개장 전 기준잔고가 없어 가동 시점 이후 부분 기준(partial)으로 집계했습니다.'
+          ? baselineState?.unverified
+            ? '개장·전일 마감 기준자산 자료 없이 당일 기체결 매도 내역이 존재(baselineUnverified)하여 부분 기준(partial)으로 집계했습니다.'
+            : '장 시작 이후 중도 가동되었거나 개장 전 기준잔고가 없어 가동 시점 이후 부분 기준(partial)으로 집계했습니다.'
           : null;
 
       const claimedIds = new Set(this.store.autopilotDayClaimedRequestIds(account, day));
@@ -1600,47 +2469,35 @@ export class PaperAutopilot {
       const rawSummaryText = `[자율 모의매매 장후 마감 · ${day} · ${completeness === 'complete' ? '전체' : '부분(partial)'}] 당일 주문 ${todayAutopilotOrders.length}건(매수체결 ${filledBuyCount}건 · 매도체결 ${filledSellCount}건), 평가손익 ${pnlText}, 익일 이월 포지션 ${carriedList.length}종목.`;
       const safeJournalText = this.sanitizeText(rawSummaryText, rawBrokerIds);
 
-      let journalId: string | null = null;
-      this.store.update((state) => {
-        if (state.journal.length < 2_000) {
-          const jId = randomUUID();
-          state.journal.unshift({
-            id: jId,
-            date: completedIso,
-            code: journalCode,
-            text: safeJournalText,
-          });
-          journalId = jId;
-        }
+      const saved = this.store.saveAutopilotDailyCloseWithJournal({
+        account,
+        day,
+        closeWithoutJournal: {
+          day,
+          completedAt: completedIso,
+          completeness,
+          completenessNote,
+          baselineEquity,
+          closingEquity,
+          closingCash,
+          pnlAmount,
+          pnlPct,
+          ordersCount: todayAutopilotOrders.length,
+          filledBuyCount,
+          filledSellCount,
+          carriedPositions: carriedList,
+          syncTriggered,
+          syncStatus,
+        },
+        journalCode,
+        journalText: safeJournalText,
+        createdAt: completedIso,
       });
 
-      const closeRecord: PaperAutopilotDailyClose = {
-        day,
-        completedAt: completedIso,
-        completeness,
-        completenessNote,
-        baselineEquity,
-        closingEquity,
-        closingCash,
-        pnlAmount,
-        pnlPct,
-        ordersCount: todayAutopilotOrders.length,
-        filledBuyCount,
-        filledSellCount,
-        carriedPositions: carriedList,
-        syncTriggered,
-        syncStatus,
-        journalId,
-      };
-
-      const inserted = this.store.saveAutopilotDailyClose(account, day, closeRecord, completedIso);
-      if (!inserted) {
-        // 경합 시 먼저 기록된 당일 마감 레코드를 반환(완전 멱등)
-        return this.store.autopilotDailyClose(account, day);
+      if (saved.inserted) {
+        this.recordEvent('info', 'daily_close', '장후 자동 마감 및 이월 완료', safeJournalText);
       }
-
-      this.recordEvent('info', 'daily_close', '장후 자동 마감 및 이월 완료', safeJournalText);
-      return closeRecord;
+      return saved.record;
     });
   }
 
