@@ -857,12 +857,16 @@ export function loadObservedDailyDataset(
       const allRunsQualityPassed = includedCodes.every(
         (code) => bestBarsByCode.get(code)!.qualityRank === 2,
       );
-      const sufficiencyStatus: ResearchDatasetSummary['sufficiencyStatus'] =
-        tradingDays >= MIN_PROMOTION_TRADING_DAYS
-          ? 'SUFFICIENT_FOR_PROMOTION'
-          : tradingDays >= MIN_RESEARCH_TRADING_DAYS
-            ? 'INSUFFICIENT_FOR_PROMOTION'
-            : 'INSUFFICIENT_DATA';
+      const promotable =
+        datasetKind === 'observed_daily_adjusted' &&
+        tradingDays >= MIN_PROMOTION_TRADING_DAYS &&
+        allRunsQualityPassed &&
+        assets.length >= MIN_PROMOTION_ASSET_COUNT;
+      const sufficiencyStatus: ResearchDatasetSummary['sufficiencyStatus'] = promotable
+        ? 'SUFFICIENT_FOR_PROMOTION'
+        : tradingDays >= MIN_RESEARCH_TRADING_DAYS
+          ? 'INSUFFICIENT_FOR_PROMOTION'
+          : 'INSUFFICIENT_DATA';
 
       return {
         summary: {
@@ -870,11 +874,7 @@ export function loadObservedDailyDataset(
           label: '로컬 관측 일봉 데이터셋 (읽기 전용)',
           datasetKind,
           available: true,
-          promotable:
-            datasetKind === 'observed_daily_adjusted' &&
-            tradingDays >= MIN_PROMOTION_TRADING_DAYS &&
-            allRunsQualityPassed &&
-            assets.length >= MIN_PROMOTION_ASSET_COUNT,
+          promotable,
           tradingDays,
           assetCount: assets.length,
           codes: includedCodes,

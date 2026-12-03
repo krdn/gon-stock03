@@ -14,10 +14,14 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -30,12 +34,14 @@ import type { DailyPrice, DailyRun } from '../shared/market-data.ts';
 import {
   ADJUSTED_SYNC_DRY_RUN_NOTE,
   ADJUSTED_SYNC_PROMOTION_NOTICE,
+  DEFAULT_KIS_LOCK_PATH,
   SYNC_ADJUSTED_DAILY_HELP_TEXT,
   SyncDailyCliError,
   assertAllowedDailyEndpoint,
   assertSafeLockPath,
   buildDeterministicUuid,
   checkMidnightSafety,
+  computeKernelSocketHash,
   isJsonMimeContentType,
   isNearKstMidnight,
   parseAndNormalizeCodes,
@@ -1719,6 +1725,300 @@ test('[R3 Astra Major 2 + Carbon Minor 1] MIME essence 엄격 검사 · --dry-ru
     assert.equal(stringFalseRes.promotionReady, false);
     assert.equal(stringFalseRes.observedAfter?.promotable, false);
     assert.equal(stringFalseRes.exitCode, 1);
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[R4 M-1] 0바이트 OS flock 모사 파일(mtime 20초 과거) 및 비-JSON 외부 락 파일은 절대 rename/unlink되지 않고 원본 inode·크기가 100% 보존된다', async () => {
+  assert.equal(DEFAULT_KIS_LOCK_PATH, '/tmp/gon-stock03-kis-sync.lock');
+  assert.match(SYNC_ADJUSTED_DAILY_HELP_TEXT, /flock -n \/tmp\/gon-stock03-kis\.lock/);
+
+  let httpCalls = 0;
+  const server = createServer((_req, res) => {
+    httpCalls += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ active: null, runs: [] }));
+  });
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-r4-flock-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const flockFile = path.join(tmp, '.local', 'external-flock.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+
+    // 1) 0바이트 flock 파일 + mtime 20초 과거 설정
+    writeFileSync(flockFile, '', 'utf8');
+    const past = new Date(Date.now() - 20_000);
+    utimesSync(flockFile, past, past);
+    const beforeZeroStat = lstatSync(flockFile);
+    assert.equal(beforeZeroStat.size, 0);
+
+    const opts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--kis-lock',
+        flockFile,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const zeroReport = await runSyncAdjustedDaily(opts);
+    assert.equal(zeroReport.status, 'SKIPPED_LOCK_HELD');
+    assert.equal(zeroReport.errorCode, 'FOREIGN_LOCK_FILE');
+    assert.equal(httpCalls, 0);
+    const afterZeroStat = lstatSync(flockFile);
+    assert.equal(afterZeroStat.ino, beforeZeroStat.ino, '0바이트 flock 파일 inode가 절대 교체되어서는 안 됩니다.');
+    assert.equal(afterZeroStat.size, 0, '0바이트 flock 파일 크기가 1바이트도 변경되어서는 안 됩니다.');
+
+    // 2) 비-JSON 외부 텍스트 락 파일(mtime 20초 과거)도 동일하게 원본 inode·내용 100% 보존
+    const textLockFile = path.join(tmp, '.local', 'foreign-text.lock');
+    writeFileSync(textLockFile, 'external-worker-lock\n', 'utf8');
+    utimesSync(textLockFile, past, past);
+    const beforeTextStat = lstatSync(textLockFile);
+
+    const textReport = await runSyncAdjustedDaily({ ...opts, kisLockPath: textLockFile });
+    assert.equal(textReport.status, 'SKIPPED_LOCK_HELD');
+    assert.equal(textReport.errorCode, 'FOREIGN_LOCK_FILE');
+    assert.equal(httpCalls, 0);
+    const afterTextStat = lstatSync(textLockFile);
+    assert.equal(afterTextStat.ino, beforeTextStat.ino);
+    assert.equal(readFileSync(textLockFile, 'utf8'), 'external-worker-lock\n');
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[R4 M-2] 심볼릭 링크 cwd 경유 락 경로와 실경로가 동일한 realpathSync 정규화 경로 및 커널 추상 소켓 SHA-256 해시를 산출한다', () => {
+  const base = mkdtempSync(path.join(tmpdir(), 'sync-daily-r4-realpath-'));
+  try {
+    const realCwd = path.join(base, 'real-workspace');
+    const symCwd = path.join(base, 'sym-workspace');
+    mkdirSync(path.join(realCwd, '.local'), { recursive: true });
+    symlinkSync(realCwd, symCwd);
+
+    // 기존 디렉터리 존재 시
+    const resolvedFromReal = assertSafeLockPath(
+      '.local/research-autopilot.lock',
+      realCwd,
+      '--autopilot-lock-path',
+      false,
+    );
+    const resolvedFromSym = assertSafeLockPath(
+      '.local/research-autopilot.lock',
+      symCwd,
+      '--autopilot-lock-path',
+      false,
+    );
+    const expectedRealPath = path.join(realpathSync(realCwd), '.local', 'research-autopilot.lock');
+    assert.equal(resolvedFromReal, expectedRealPath);
+    assert.equal(resolvedFromSym, expectedRealPath);
+    assert.equal(
+      computeKernelSocketHash(resolvedFromSym),
+      computeKernelSocketHash(resolvedFromReal),
+    );
+
+    // 미생성 하위 디렉터리(.local/nested/k.lock)에서도 동일한 실경로·소켓 해시 보장
+    const nestedFromReal = assertSafeLockPath(
+      '.local/nested/kis-sync.lock',
+      realCwd,
+      '--kis-lock-path',
+      true,
+    );
+    const nestedFromSym = assertSafeLockPath(
+      '.local/nested/kis-sync.lock',
+      symCwd,
+      '--kis-lock-path',
+      true,
+    );
+    assert.equal(nestedFromSym, nestedFromReal);
+    assert.equal(
+      computeKernelSocketHash(nestedFromSym),
+      computeKernelSocketHash(nestedFromReal),
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('[R4 m-3] 커널 소켓 미바인딩 상태에서 expiresAt이 만료된 유효 JSON .lock(살아있는 process.pid 포함)은 안전 회수되어 실행되고, 미만료 락은 보존 스킵된다', async () => {
+  const expectedDates = krxHistoricalTradingDates(TEST_FROM, TEST_TO);
+  const runs = new Map<string, DailyRun>();
+  const barsByRun = new Map<string, DailyPrice[]>();
+
+  const server = createServer(async (req, res) => {
+    const urlPath = req.url ?? '/';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.end(JSON.stringify({ active: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      const completed = [...runs.values()].filter((r) => r.coverageComplete && r.quality.state === 'passed');
+      const count = new Set(completed.map((r) => r.code)).size;
+      res.end(
+        JSON.stringify({
+          datasets: [
+            {
+              id: 'observed-daily-local',
+              datasetKind: count > 0 ? 'observed_daily_adjusted' : 'observed_daily_raw',
+              available: count > 0,
+              promotable: count >= 5,
+              tradingDays: count > 0 ? expectedDates.length : 0,
+              assetCount: count,
+              datasetSha: count > 0 ? 'sha-ttl' : null,
+              sufficiencyStatus: count >= 5 ? 'SUFFICIENT_FOR_PROMOTION' : 'INSUFFICIENT_DATA',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const run: DailyRun = {
+        id,
+        code: String(body.code),
+        from: String(body.from),
+        to: String(body.to),
+        adjustment: 'adjusted',
+        calendar: body.calendar as DailyRun['calendar'],
+        source: 'kis-rest',
+        exchange: 'KRX',
+        endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+        startedAt: AFTER_CLOSE_NOW.toISOString(),
+        captureDate: '20261203',
+        nextDate: String(body.from),
+        coverageComplete: false,
+        status: {
+          environment: 'kis-paper',
+          source: 'kis-rest',
+          phase: 'partial',
+          complete: false,
+          staleAfterMs: 86_400_000,
+          observedAt: AFTER_CLOSE_NOW.toISOString(),
+          lastSuccessAt: null,
+          error: null,
+          pages: 0,
+        },
+        quality: {
+          state: 'pending',
+          missingDates: [],
+          unexpectedDates: [],
+          candidateMissingDates: [],
+          duplicates: 0,
+          emptyWindows: [],
+        },
+      };
+      runs.set(id, run);
+      res.end(JSON.stringify({ run }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily/step') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const prev = runs.get(id)!;
+      barsByRun.set(
+        id,
+        expectedDates.map((date) => ({
+          date,
+          open: 50000,
+          high: 50500,
+          low: 49500,
+          close: 50200,
+          volume: 10000,
+        })),
+      );
+      const next: DailyRun = {
+        ...prev,
+        nextDate: null,
+        coverageComplete: true,
+        status: { ...prev.status, phase: 'ready', complete: true, pages: 1 },
+        quality: { ...prev.quality, state: 'passed' },
+      };
+      runs.set(id, next);
+      res.end(JSON.stringify({ run: next }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      const id = urlPath.slice('/api/data/daily/'.length);
+      res.end(JSON.stringify({ run: runs.get(id), bars: barsByRun.get(id) ?? [] }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-r4-ttl-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const kisLock = path.join(tmp, '.local', 'kis-sync.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+    const opts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+
+    // 1) 미만료(expiresAt 미래) + 생존 PID -> 회수하지 않고 SKIPPED_LOCK_HELD
+    writeFileSync(
+      kisLock,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'active-live-token',
+        owner: 'sync-adjusted-daily',
+        startedAt: new Date(AFTER_CLOSE_NOW.getTime() - 60_000).toISOString(),
+        expiresAt: new Date(AFTER_CLOSE_NOW.getTime() + 600_000).toISOString(),
+      }),
+      'utf8',
+    );
+    const activeReport = await runSyncAdjustedDaily(opts);
+    assert.equal(activeReport.status, 'SKIPPED_LOCK_HELD');
+    assert.equal(activeReport.errorCode, null);
+
+    // 2) 만료(expiresAt 과거) + 생존 PID(PID 재사용 시나리오) -> 스테일 회수 후 정상 COMPLETED(0)
+    writeFileSync(
+      kisLock,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'expired-stale-token',
+        owner: 'sync-adjusted-daily',
+        startedAt: new Date(AFTER_CLOSE_NOW.getTime() - 7_200_000).toISOString(),
+        expiresAt: new Date(AFTER_CLOSE_NOW.getTime() - 600_000).toISOString(),
+      }),
+      'utf8',
+    );
+    const recoveredReport = await runSyncAdjustedDaily(opts);
+    assert.equal(recoveredReport.status, 'COMPLETED');
+    assert.equal(recoveredReport.promotionReady, true);
+    assert.equal(recoveredReport.exitCode, 0);
+    assert.equal(existsSync(kisLock), false);
+    assert.equal(existsSync(autoLock), false);
   } finally {
     await closeServer(server);
     rmSync(tmp, { recursive: true, force: true });

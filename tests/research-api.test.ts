@@ -4774,18 +4774,19 @@ test('[PR-A] datasets.ts promotable 가드: adjusted 760일+5종목 전부 passe
 
   const seedAdjustedWorkspace = (
     dbPath: string,
-    specs: readonly { code: string; qualityState: 'passed' | 'unverified' }[],
+    specs: readonly { code: string; qualityState: 'passed' | 'unverified'; adjustment?: 'adjusted' | 'raw' }[],
   ) => {
     const store = new Store(dbPath);
     try {
       for (const spec of specs) {
-        const runId = `promotable-guard-${spec.code}-${spec.qualityState}`;
+        const adj = spec.adjustment ?? 'adjusted';
+        const runId = `promotable-guard-${spec.code}-${adj}-${spec.qualityState}`;
         const run: DailyRun = {
           id: runId,
           code: spec.code,
           from: dates[0]!,
           to: dates[dates.length - 1]!,
-          adjustment: 'adjusted',
+          adjustment: adj,
           source: 'kis-rest',
           exchange: 'KRX',
           endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
@@ -4823,7 +4824,7 @@ test('[PR-A] datasets.ts promotable 가드: adjusted 760일+5종목 전부 passe
             close: base + 100,
             volume: 100_000,
             code: spec.code,
-            adjustment: 'adjusted',
+            adjustment: adj,
             source: 'kis-rest',
             collectedAt: '2026-12-03T07:05:00.000Z',
           };
@@ -4837,7 +4838,7 @@ test('[PR-A] datasets.ts promotable 가드: adjusted 760일+5종목 전부 passe
 
   const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-promotable-guard-'));
   try {
-    // 1) adjusted 760거래일 + 5종목 + 전부 quality.state === 'passed' -> promotable: true
+    // 1) adjusted 760거래일 + 5종목 + 전부 quality.state === 'passed' -> promotable: true & SUFFICIENT_FOR_PROMOTION
     const allPassedPath = join(tmpDir, 'ws-all-passed.sqlite');
     seedAdjustedWorkspace(
       allPassedPath,
@@ -4849,8 +4850,9 @@ test('[PR-A] datasets.ts promotable 가드: adjusted 760일+5종목 전부 passe
     assert.equal(allPassed.summary.tradingDays, 760);
     assert.equal(allPassed.summary.assetCount, 5);
     assert.equal(allPassed.summary.promotable, true);
+    assert.equal(allPassed.summary.sufficiencyStatus, 'SUFFICIENT_FOR_PROMOTION');
 
-    // 2) adjusted 760거래일 + 5종목 중 1종목 unverified -> promotable: false
+    // 2) adjusted 760거래일 + 5종목 중 1종목 unverified -> promotable: false & sufficiencyStatus !== 'SUFFICIENT_FOR_PROMOTION'
     const oneUnverifiedPath = join(tmpDir, 'ws-one-unverified.sqlite');
     seedAdjustedWorkspace(
       oneUnverifiedPath,
@@ -4865,8 +4867,9 @@ test('[PR-A] datasets.ts promotable 가드: adjusted 760일+5종목 전부 passe
     assert.equal(oneUnverified.summary.tradingDays, 760);
     assert.equal(oneUnverified.summary.assetCount, 5);
     assert.equal(oneUnverified.summary.promotable, false);
+    assert.equal(oneUnverified.summary.sufficiencyStatus, 'INSUFFICIENT_FOR_PROMOTION');
 
-    // 3) adjusted 760거래일 + 1종목(passed) -> promotable: false (중간 수집 1종목 승격 오판 차단)
+    // 3) adjusted 760거래일 + 1종목(passed) -> promotable: false & sufficiencyStatus !== 'SUFFICIENT_FOR_PROMOTION'
     const singleAssetPath = join(tmpDir, 'ws-single-asset.sqlite');
     seedAdjustedWorkspace(singleAssetPath, [{ code: '069500', qualityState: 'passed' }]);
     clearObservedDatasetCache();
@@ -4875,6 +4878,21 @@ test('[PR-A] datasets.ts promotable 가드: adjusted 760일+5종목 전부 passe
     assert.equal(singleAsset.summary.tradingDays, 760);
     assert.equal(singleAsset.summary.assetCount, 1);
     assert.equal(singleAsset.summary.promotable, false);
+    assert.equal(singleAsset.summary.sufficiencyStatus, 'INSUFFICIENT_FOR_PROMOTION');
+
+    // 4) raw 760거래일 + 5종목(passed) -> promotable: false & sufficiencyStatus !== 'SUFFICIENT_FOR_PROMOTION'
+    const rawFivePath = join(tmpDir, 'ws-raw-five.sqlite');
+    seedAdjustedWorkspace(
+      rawFivePath,
+      fiveCodes.map((code) => ({ code, qualityState: 'passed', adjustment: 'raw' })),
+    );
+    clearObservedDatasetCache();
+    const rawFive = loadObservedDailyDataset(rawFivePath, { bypassCache: true });
+    assert.equal(rawFive.summary.datasetKind, 'observed_daily_raw');
+    assert.equal(rawFive.summary.tradingDays, 760);
+    assert.equal(rawFive.summary.assetCount, 5);
+    assert.equal(rawFive.summary.promotable, false);
+    assert.equal(rawFive.summary.sufficiencyStatus, 'INSUFFICIENT_FOR_PROMOTION');
   } finally {
     clearObservedDatasetCache();
     rmSync(tmpDir, { recursive: true, force: true });

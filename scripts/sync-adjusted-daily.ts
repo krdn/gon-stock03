@@ -55,8 +55,7 @@ const MAX_STEP_DELAY_MS = 60_000;
 const DEFAULT_MAX_STEPS_PER_SYMBOL = 60;
 const MAX_STEPS_UPPER_BOUND = 500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
-const DEFAULT_KIS_LOCK_PATH = '/tmp/gon-stock03-kis.lock';
-const STALE_CORRUPT_LOCK_GRACE_MS = 5_000;
+export const DEFAULT_KIS_LOCK_PATH = '/tmp/gon-stock03-kis-sync.lock';
 const LOCK_TTL_MS = 3_600_000;
 const NORMAL_CLOSE_BUFFER_MINUTES = 15 * 60 + 45; // 15:45 KST
 const MIDNIGHT_GUARD_MINUTES = 23 * 60 + 55; // 23:55 KST
@@ -96,6 +95,7 @@ export const SYNC_ADJUSTED_DAILY_HELP_TEXT = [
   '사용법:',
   '  node --no-warnings scripts/sync-adjusted-daily.ts [옵션]',
   '  npx tsx scripts/sync-adjusted-daily.ts [옵션]',
+  '  flock -n /tmp/gon-stock03-kis.lock npx tsx scripts/sync-adjusted-daily.ts [옵션]  # 표준 OS flock 래핑 운영 패턴',
   '',
   '옵션:',
   `  --base-url <url>                  로컬 백엔드 URL (기본: ${DEFAULT_BASE_URL}, 루프백 http: 포트 ${DEFAULT_BACKEND_PORT}~65535만 허용)`,
@@ -103,7 +103,7 @@ export const SYNC_ADJUSTED_DAILY_HELP_TEXT = [
   `  --years <4..5>                    --from 미지정 시 수집 연수 (기본: ${DEFAULT_YEARS}, 표준 4~5년 / --allow-short 시 1~5년; 3년은 ~730거래일로 --allow-short 필요)`,
   '  --from <YYYYMMDD>                 수집 시작일 (선택, 2022~2026 커버 범위)',
   '  --to <YYYYMMDD>                   수집 종료일 (선택, 기본: 15:45 KST 이전 직전 거래일 / 이후 당일 또는 최근 거래일)',
-  `  --kis-lock-path <path>            KIS 직렬화 락 경로 (기본: ${DEFAULT_KIS_LOCK_PATH}, .lock 전용)`,
+  `  --kis-lock-path <path>            내부 KIS 동기화 락 경로 (기본: ${DEFAULT_KIS_LOCK_PATH}, OS flock 파일과 분리된 .lock 전용)`,
   '  --autopilot-lock-path <path>      연구 자동화 상호 배제 락 경로 (기본: <cwd>/.local/research-autopilot.lock, .lock 전용)',
   `  --step-delay-ms <ms>              페이지 스텝 간 지연 ms (기본: ${DEFAULT_STEP_DELAY_MS}, 0 허용)`,
   `  --max-steps-per-symbol <n>        종목당 최대 스텝 상한 (기본: ${DEFAULT_MAX_STEPS_PER_SYMBOL})`,
@@ -657,7 +657,27 @@ export function assertSafeLockPath(
     if (code !== 'ENOENT') throw err;
   }
 
-  return resolved;
+  // 부모 디렉터리를 realpathSync로 정규화해 심볼릭 링크 cwd/상위 경로에서도 동일한 커널 소켓 해시를 보장한다.
+  const parentDir = path.dirname(resolved);
+  let realParentDir: string;
+  if (existsSync(parentDir)) {
+    realParentDir = realpathSync(parentDir);
+  } else {
+    let existingAnc = parentDir;
+    while (!existsSync(existingAnc) && path.dirname(existingAnc) !== existingAnc) {
+      existingAnc = path.dirname(existingAnc);
+    }
+    const realAnc = existsSync(existingAnc) ? realpathSync(existingAnc) : existingAnc;
+    realParentDir = path.resolve(realAnc, path.relative(existingAnc, parentDir));
+  }
+  if (realParentDir !== expectedRealBase && !isPathInsideDir(realParentDir, expectedRealBase)) {
+    throw new SyncDailyCliError(
+      'FORBIDDEN_SYMLINK_PATH',
+      `${label} 실제 상위 경로가 허용된 락 격리 디렉터리 외부를 가리킵니다: ${realParentDir}`,
+    );
+  }
+
+  return path.join(realParentDir, baseName);
 }
 
 /** 종목 CSV를 검증·정규화하고 기준 종목 `069500`을 항상 맨 앞에 배치한다. */
@@ -797,7 +817,7 @@ export function parseSyncDailyArgs(
       toExplicit = val;
       continue;
     }
-    if (arg === '--kis-lock-path') {
+    if (arg === '--kis-lock-path' || arg === '--kis-lock') {
       kisLockPathRaw = takeValue(arg, i);
       i += 1;
       continue;
@@ -938,6 +958,59 @@ interface LockFilePayload {
   expiresAt: string;
 }
 
+interface ParsedOwnedLockPayload {
+  pid: number;
+  token: string;
+  startedAt: string;
+  expiresAt: string;
+}
+
+/**
+ * 본 스크립트(`sync-adjusted-daily`) 또는 상호 배제 대상(`research-autopilot`)이 작성한
+ * 유효 JSON 락 스키마인지 엄격 검증한다.
+ * - 0바이트 OS `flock(2)` 파일, 비-JSON 텍스트, 타 프로세스 JSON 파일은 절대 소유 락으로 간주하지 않는다.
+ */
+function parseOwnedLockFilePayload(raw: string): ParsedOwnedLockPayload | null {
+  if (raw.trim().length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.pid !== 'number' || !Number.isInteger(obj.pid) || obj.pid <= 0) {
+    return null;
+  }
+  if (typeof obj.token !== 'string' || obj.token.trim().length === 0) {
+    return null;
+  }
+  if (typeof obj.startedAt !== 'string' || !Number.isFinite(Date.parse(obj.startedAt))) {
+    return null;
+  }
+  if (typeof obj.expiresAt !== 'string' || !Number.isFinite(Date.parse(obj.expiresAt))) {
+    return null;
+  }
+  const isSyncOwned = obj.owner === 'sync-adjusted-daily';
+  const isAutopilotOwned =
+    typeof obj.weekKey === 'string' &&
+    obj.weekKey.length > 0 &&
+    typeof obj.timeoutMs === 'number' &&
+    Number.isFinite(obj.timeoutMs);
+  if (!isSyncOwned && !isAutopilotOwned) {
+    return null;
+  }
+  return {
+    pid: obj.pid,
+    token: obj.token,
+    startedAt: obj.startedAt,
+    expiresAt: obj.expiresAt,
+  };
+}
+
 interface AcquiredLockHandle {
   lockPath: string;
   token: string;
@@ -946,18 +1019,23 @@ interface AcquiredLockHandle {
 
 type LockAcquireResult =
   | { acquired: true; handle: AcquiredLockHandle }
-  | { acquired: false; reason: string };
+  | { acquired: false; reason: string; code?: 'FOREIGN_LOCK_FILE' | 'LOCK_HELD' };
+
+/** 정규화된 락 경로로부터 커널 추상 소켓 식별 해시(32자리 SHA-256 hex)를 계산한다. */
+export function computeKernelSocketHash(normalizedLockPath: string): string {
+  return createHash('sha256').update(normalizedLockPath).digest('hex').slice(0, 32);
+}
 
 /**
  * Linux 추상 Unix 도메인 소켓(비-Linux는 `.sock` 로컬 소켓) 커널 뮤텍스를 획득한다.
- * - 숫자 TCP 포트를 일절 사용하지 않으며 문자열 소켓 경로에만 `listen(socketPath)`한다.
+ * - 숫자 TCP 포트를 일절 사용하지 않으며 문자열 소켓 경로에만 `listen(UNIX_SOCKET_PATH)`한다.
  * - `socketPrefix`를 `gon-stock03-research-autopilot`으로 맞추어 `scripts/research-autopilot.ts`와 OS 커널 수준 상호 배제를 공유한다.
  */
 async function acquireKernelSocketMutex(
   resolvedLockPath: string,
   socketPrefix: string,
 ): Promise<{ close: () => Promise<void> } | null> {
-  const hash = createHash('sha256').update(resolvedLockPath).digest('hex').slice(0, 32);
+  const hash = computeKernelSocketHash(resolvedLockPath);
   const isLinux = process.platform === 'linux';
   const UNIX_SOCKET_PATH = isLinux ? `\0${socketPrefix}-${hash}` : `${resolvedLockPath}.sock`;
 
@@ -993,10 +1071,13 @@ async function acquireKernelSocketMutex(
 
 /**
  * 커널 소켓 뮤텍스로 직렬화된 로컬 `.lock` 파일 획득·stale 회수를 수행한다.
+ * - 외부 0바이트 `flock(2)` 파일 또는 비-JSON/타 스키마 락 파일은 절대 `rename`·`unlink`하지 않고 즉시 보존 후 스킵한다(`FOREIGN_LOCK_FILE`).
+ * - 유효한 소유 JSON 락 파일은 커널 소켓이 비어 있고 (`!isPidAlive(pid)` 또는 `expiresAt <= nowMs`)일 때만 스테일 회수한다.
  */
 async function acquireKernelFileLock(
   lockPath: string,
   socketPrefix: string,
+  nowMs = Date.now(),
 ): Promise<LockAcquireResult> {
   const lockDir = path.dirname(lockPath);
   await mkdir(lockDir, { recursive: true });
@@ -1005,6 +1086,7 @@ async function acquireKernelFileLock(
   if (!kernelMutex) {
     return {
       acquired: false,
+      code: 'LOCK_HELD',
       reason: `커널 락(${lockPath})을 다른 활성 실행 인스턴스가 점유 중이므로 즉시 스킵합니다.`,
     };
   }
@@ -1023,36 +1105,25 @@ async function acquireKernelFileLock(
         );
       }
 
-      let liveHolderPid: number | null = null;
-      let corruptWithinGrace = false;
-      try {
-        const raw = await readFile(lockPath, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
-        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-          if (isPidAlive(parsed.pid)) {
-            liveHolderPid = parsed.pid;
-          }
-        } else if (Date.now() - existingStat.mtimeMs <= STALE_CORRUPT_LOCK_GRACE_MS) {
-          corruptWithinGrace = true;
-        }
-      } catch {
-        if (Date.now() - existingStat.mtimeMs <= STALE_CORRUPT_LOCK_GRACE_MS) {
-          corruptWithinGrace = true;
-        }
-      }
-
-      if (liveHolderPid !== null) {
+      const raw = await readFile(lockPath, 'utf8');
+      const owned = parseOwnedLockFilePayload(raw);
+      if (owned === null) {
         await kernelMutex.close();
         return {
           acquired: false,
-          reason: `로컬 락(${lockPath})이 생존 PID ${liveHolderPid}에 의해 점유 중이므로 스킵합니다.`,
+          code: 'FOREIGN_LOCK_FILE',
+          reason: `외부 또는 비-JSON 락 파일(${lockPath})이 존재하므로 원본 inode·내용을 보존하고 덮어쓰기 없이 즉시 중단합니다(OS flock 파일은 전용 내부 락 경로와 분리하세요).`,
         };
       }
-      if (corruptWithinGrace) {
+
+      const expiresMs = Date.parse(owned.expiresAt);
+      const isExpired = Number.isFinite(expiresMs) && expiresMs <= nowMs;
+      if (!isExpired && isPidAlive(owned.pid)) {
         await kernelMutex.close();
         return {
           acquired: false,
-          reason: `로컬 락(${lockPath}) 기록이 최근 갱신 중이므로 스킵합니다.`,
+          code: 'LOCK_HELD',
+          reason: `로컬 락(${lockPath})이 생존 PID ${owned.pid}(만료: ${owned.expiresAt})에 의해 점유 중이므로 스킵합니다.`,
         };
       }
     } catch (err) {
@@ -1061,7 +1132,6 @@ async function acquireKernelFileLock(
       if (code !== 'ENOENT') throw err;
     }
 
-    const nowMs = Date.now();
     const payload: LockFilePayload = {
       pid: process.pid,
       token,
@@ -1606,11 +1676,14 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
   }
 
   // 3) 2중 커널 소켓 뮤텍스 락 고정 순서 획득 (kisLockPath -> autopilotLockPath)
-  const kisLockRes = await acquireKernelFileLock(kisLockPath, 'gon-stock03-kis-lock');
+  const lockNowMs = nowFn().getTime();
+  const kisLockRes = await acquireKernelFileLock(kisLockPath, 'gon-stock03-kis-lock', lockNowMs);
   if (!kisLockRes.acquired) {
     return buildReport({
       status: 'SKIPPED_LOCK_HELD',
-      detail: `KIS 직렬화 락 점유 중으로 수집을 스킵합니다: ${kisLockRes.reason}`,
+      detail: `KIS 직렬화 락 점유/외부 락 감지로 수집을 스킵합니다: ${kisLockRes.reason}`,
+      errorCode: kisLockRes.code === 'FOREIGN_LOCK_FILE' ? 'FOREIGN_LOCK_FILE' : null,
+      errorMessage: kisLockRes.code === 'FOREIGN_LOCK_FILE' ? kisLockRes.reason : null,
       exitCode: EX_OK,
     });
   }
@@ -1621,11 +1694,14 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     const autopilotLockRes = await acquireKernelFileLock(
       autopilotLockPath,
       'gon-stock03-research-autopilot',
+      lockNowMs,
     );
     if (!autopilotLockRes.acquired) {
       return buildReport({
         status: 'SKIPPED_LOCK_HELD',
-        detail: `연구 자동화 상호 배제 락 점유 중으로 수집을 스킵합니다: ${autopilotLockRes.reason}`,
+        detail: `연구 자동화 상호 배제 락 점유/외부 락 감지로 수집을 스킵합니다: ${autopilotLockRes.reason}`,
+        errorCode: autopilotLockRes.code === 'FOREIGN_LOCK_FILE' ? 'FOREIGN_LOCK_FILE' : null,
+        errorMessage: autopilotLockRes.code === 'FOREIGN_LOCK_FILE' ? autopilotLockRes.reason : null,
         exitCode: EX_OK,
       });
     }
