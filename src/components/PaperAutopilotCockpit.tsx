@@ -30,6 +30,7 @@ import {
   AUTOPILOT_SOCKET_OWNER_LABELS,
   AUTOPILOT_SOURCE_LABELS,
   AUTOPILOT_WS_MODE_META,
+  DISARM_UNVERIFIED_MESSAGE,
   arePoliciesEqual,
   buildPolicyUpdatePayload,
   classifyCandidateStatus,
@@ -44,6 +45,7 @@ import {
   mergeUserChangesOntoLatestPolicy,
   policyToFormDraft,
   readAutopilotSnapshot,
+  verifyDisarmResponse,
   type CockpitTone,
   type PolicyFormDraft,
 } from './paper-autopilot-helpers';
@@ -72,6 +74,24 @@ interface PaperAutopilotCockpitProps {
 }
 
 const MAX_VISIBLE_EVENTS = 20;
+const DISARM_TIMEOUT_MS = 10_000;
+
+/** React 상태 커밋(1프레임 또는 최대 50ms)까지 대기해 최신 ref 동기화 결과를 읽는다. */
+function waitForRenderCommit(): Promise<void> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 50);
+    window.requestAnimationFrame(() => {
+      window.clearTimeout(timer);
+      finish();
+    });
+  });
+}
 
 /**
  * `/paper` 상단에 배치되는 자율 모의매매 통합 관제판(`PaperAutopilotCockpit`).
@@ -97,7 +117,19 @@ export function PaperAutopilotCockpit({
   const [feedback, setFeedback] = useState<CockpitActionFeedback | null>(null);
 
   const [filledDefaultsWhileArmed, setFilledDefaultsWhileArmed] = useState(false);
-  const [armedLiveConfirmed, setArmedLiveConfirmed] = useState(false);
+  const [liveModeConfirmed, setLiveModeConfirmed] = useState(false);
+
+  const availableRef = useRef(available);
+  availableRef.current = available;
+  const autopilotRef = useRef(autopilot);
+  autopilotRef.current = autopilot;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const tabRefs = useRef<Record<CockpitTabId, HTMLButtonElement | null>>({
     candidates: null,
@@ -134,23 +166,22 @@ export function PaperAutopilotCockpit({
         draft: policyToFormDraft(autopilot.policy),
       });
       setFilledDefaultsWhileArmed(false);
-      setArmedLiveConfirmed(false);
+      setLiveModeConfirmed(false);
     }
   }, [autopilot, editor.baseRevision, editor.basePolicy, isDirty, savingPolicy]);
 
-  // 가동 직후 성공 피드백 문구가 이후 강제정지(halted)나 비가동(!armed) 전환 뒤에도 잔류하지 않도록 정리한다.
+  // 가동('arm') 직후 성공 피드백만 이후 강제정지(halted)나 비가동(!armed) 전환 시 정리한다(정지 중 정책 저장 피드백은 보존).
   useEffect(() => {
     if (!autopilot || !feedback || feedback.kind !== 'ok') return;
-    if (autopilot.phase === 'halted' || (feedback.action === 'arm' && !autopilot.armed)) {
+    if (feedback.action === 'arm' && (autopilot.phase === 'halted' || !autopilot.armed)) {
       setFeedback(null);
     }
   }, [autopilot, feedback]);
 
-  // 가동 해제되면 가동 중 실전전환 확인 상태를 초기화한다.
+  // 가동 해제되면 가동 중 기본값 채우기 플래그만 초기화한다(shadow→live_paper 확인 체크는 비가동에서도 유지).
   useEffect(() => {
     if (!autopilot?.armed) {
       setFilledDefaultsWhileArmed(false);
-      setArmedLiveConfirmed(false);
     }
   }, [autopilot?.armed]);
 
@@ -287,10 +318,13 @@ export function PaperAutopilotCockpit({
   const hasRevisionConflict =
     isDirty && editor.baseRevision !== null && editor.basePolicy !== null && editor.baseRevision !== autopilot.revision;
 
+  // 다중 탭 경합 방어: 비가동 여부를 불문하고 shadow → live_paper 전환 저장은 항상 명시적 확인 체크를 요구한다.
   const switchingShadowToLive =
-    autopilot.armed && autopilot.policy.executionMode === 'shadow' && editor.draft.executionMode === 'live_paper';
-  const requiresArmedLiveConfirm =
-    switchingShadowToLive || (autopilot.armed && filledDefaultsWhileArmed && editor.draft.executionMode === 'live_paper');
+    (autopilot.policy.executionMode === 'shadow' || editor.basePolicy?.executionMode === 'shadow')
+    && editor.draft.executionMode === 'live_paper';
+  const requiresLiveModeConfirm =
+    switchingShadowToLive
+    || (autopilot.armed && filledDefaultsWhileArmed && editor.draft.executionMode === 'live_paper');
 
   const policyInputsDisabled = isRestricted || savingPolicy;
   const policyErrors = policyEvaluation?.errors ?? {};
@@ -304,7 +338,7 @@ export function PaperAutopilotCockpit({
     || hasRevisionConflict
     || (policyEvaluation?.changedCount ?? 0) === 0
     || Boolean(policyEvaluation?.hasErrors)
-    || (requiresArmedLiveConfirm && !armedLiveConfirmed);
+    || (requiresLiveModeConfirm && !liveModeConfirmed);
 
   function updateDraftField<K extends keyof PolicyFormDraft>(key: K, value: PolicyFormDraft[K]) {
     setEditor(prev => ({
@@ -315,7 +349,7 @@ export function PaperAutopilotCockpit({
       },
     }));
     if (key === 'executionMode' && value !== 'live_paper') {
-      setArmedLiveConfirmed(false);
+      setLiveModeConfirmed(false);
     }
   }
 
@@ -327,7 +361,7 @@ export function PaperAutopilotCockpit({
       basePolicy: autopilot.policy,
       draft: merged,
     });
-    setArmedLiveConfirmed(false);
+    setLiveModeConfirmed(false);
   }
 
   function handleOverwriteWithLatest() {
@@ -338,7 +372,7 @@ export function PaperAutopilotCockpit({
       draft: policyToFormDraft(autopilot.policy),
     });
     setFilledDefaultsWhileArmed(false);
-    setArmedLiveConfirmed(false);
+    setLiveModeConfirmed(false);
   }
 
   function handleFillDefaults() {
@@ -347,9 +381,9 @@ export function PaperAutopilotCockpit({
       ...prev,
       draft: defaultPolicyFormDraft(),
     }));
+    setLiveModeConfirmed(false);
     if (autopilot.armed) {
       setFilledDefaultsWhileArmed(true);
-      setArmedLiveConfirmed(false);
     }
   }
 
@@ -379,50 +413,62 @@ export function PaperAutopilotCockpit({
 
   /**
    * 즉시 해제(`POST /api/autopilot/disarm`)는 앱 전역 `busy`와 독립적으로 즉시 실행된다.
-   * 전용 `disarmingRef` 락으로 중복 클릭만 차단하고, 응답 후 워크벤치 상태를 즉시 재동기화한다.
+   * 10초 타임아웃, JSON Content-Type·스키마(`armed === false`), 상태 재동기화 성공을 모두 확인한 뒤에만
+   * 해제 성공 안내를 표시하며, 영문 런타임 오류 원문은 절대 노출하지 않는다.
    */
   async function handleDisarm() {
     if (!autopilot || !available || disarmingRef.current) return;
     disarmingRef.current = true;
     setDisarming(true);
     setFeedback(null);
+    let synced = false;
     try {
       const response = await fetch('/api/autopilot/disarm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
         body: JSON.stringify({ reason: '사용자 수동 즉시 해제' }),
+        signal: AbortSignal.timeout(DISARM_TIMEOUT_MS),
       });
-      const parsed: unknown = await response.json().catch(() => null);
-      const record =
-        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? (parsed as { message?: unknown; error?: unknown })
-          : null;
-      if (!response.ok) {
-        const message =
-          typeof record?.error === 'string' && record.error.trim().length > 0
-            ? record.error
-            : '자율 모의매매 즉시 해제 요청을 처리하지 못했습니다.';
-        throw new Error(message);
+      const verified = await verifyDisarmResponse(response);
+      if (!verified.ok) {
+        await refresh().catch(() => undefined);
+        synced = true;
+        if (mountedRef.current) {
+          setFeedback({
+            kind: 'danger',
+            action: 'disarm',
+            text: DISARM_UNVERIFIED_MESSAGE,
+          });
+        }
+        return;
       }
       await refresh();
-      setFeedback({
-        kind: 'ok',
-        action: 'disarm',
-        text:
-          typeof record?.message === 'string' && record.message.trim().length > 0
-            ? record.message
-            : '자율 모의매매를 즉시 해제했습니다.',
-      });
-    } catch (error) {
-      await refresh().catch(() => undefined);
-      setFeedback({
-        kind: 'danger',
-        action: 'disarm',
-        text: formatAutopilotActionError(error, '자율 모의매매 해제 요청을 처리하지 못했습니다.'),
-      });
+      synced = true;
+      await waitForRenderCommit();
+      const resyncVerified = availableRef.current && autopilotRef.current?.armed === false;
+      if (mountedRef.current) {
+        setFeedback(
+          resyncVerified
+            ? { kind: 'ok', action: 'disarm', text: verified.message }
+            : { kind: 'danger', action: 'disarm', text: DISARM_UNVERIFIED_MESSAGE },
+        );
+      }
+    } catch {
+      if (!synced) {
+        await refresh().catch(() => undefined);
+      }
+      if (mountedRef.current) {
+        setFeedback({
+          kind: 'danger',
+          action: 'disarm',
+          text: DISARM_UNVERIFIED_MESSAGE,
+        });
+      }
     } finally {
       disarmingRef.current = false;
-      setDisarming(false);
+      if (mountedRef.current) {
+        setDisarming(false);
+      }
     }
   }
 
@@ -459,7 +505,7 @@ export function PaperAutopilotCockpit({
         }));
       }
       setFilledDefaultsWhileArmed(false);
-      setArmedLiveConfirmed(false);
+      setLiveModeConfirmed(false);
       setFeedback({
         kind: 'ok',
         action: 'policy',
@@ -700,16 +746,11 @@ export function PaperAutopilotCockpit({
           )}
 
           {showHaltBanner && (
-            <div
-              className="ap-banner tone-danger"
-              role="status"
-              aria-live="polite"
-              data-testid="autopilot-halt-banner"
-            >
+            <div className="ap-banner tone-danger" data-testid="autopilot-halt-banner">
               <div className="ap-banner-body">
                 <ShieldAlert size={16} aria-hidden="true" />
                 <div className="ap-banner-text">
-                  <strong>
+                  <strong role="status" aria-live="polite">
                     직전 강제 정지 이력 ({haltGuide ? haltGuide.title : '안전 정지 상태'})
                   </strong>
                   <p>
@@ -730,17 +771,14 @@ export function PaperAutopilotCockpit({
           )}
 
           {showDefenseBanner && (
-            <div
-              className="ap-banner tone-warn"
-              role="status"
-              aria-live="polite"
-              data-testid="autopilot-defense-banner"
-            >
+            <div className="ap-banner tone-warn" data-testid="autopilot-defense-banner">
               <div className="ap-banner-body">
                 <AlertTriangle size={16} aria-hidden="true" />
                 <div className="ap-banner-text">
-                  <strong>방어 전용 모드(REST 폴백) — 신규 매수는 중단하고 보유 종목 손절·추적손절 방어만 수행 중입니다.</strong>
-                  <p>
+                  <strong role="status" aria-live="polite">
+                    방어 전용 모드(REST 폴백) — 신규 매수는 중단하고 보유 종목 손절·추적손절 방어만 수행 중입니다.
+                  </strong>
+                  <p data-testid="autopilot-defense-poll-meta">
                     {autopilot.session.lastDefensePollAt
                       ? `최근 방어 REST 점검 ${formatIsoKst(autopilot.session.lastDefensePollAt)}`
                       : '실시간 WebSocket 복구 전까지 보유 포지션 보호 청산 감시만 유지합니다.'}
@@ -751,17 +789,14 @@ export function PaperAutopilotCockpit({
           )}
 
           {showLossLatchBanner && (
-            <div
-              className="ap-banner tone-danger"
-              role="status"
-              aria-live="polite"
-              data-testid="autopilot-loss-latch-banner"
-            >
+            <div className="ap-banner tone-danger" data-testid="autopilot-loss-latch-banner">
               <div className="ap-banner-body">
                 <ShieldAlert size={16} aria-hidden="true" />
                 <div className="ap-banner-text">
-                  <strong>당일 일일 손실 한도 도달 — 오늘 신규 매수는 잠겼으며 보유 종목 보호 청산만 허용됩니다.</strong>
-                  <p>
+                  <strong role="status" aria-live="polite">
+                    당일 일일 손실 한도 도달 — 오늘 신규 매수는 잠겼으며 보유 종목 보호 청산만 허용됩니다.
+                  </strong>
+                  <p data-testid="autopilot-loss-latch-meta">
                     기준자산{' '}
                     {autopilot.lossLatch.baselineEquity !== null
                       ? `${won(autopilot.lossLatch.baselineEquity)}원`
@@ -779,16 +814,13 @@ export function PaperAutopilotCockpit({
           )}
 
           {showCalendarWarning && (
-            <div
-              className="ap-banner tone-warn"
-              role="status"
-              aria-live="polite"
-              data-testid="autopilot-calendar-banner"
-            >
+            <div className="ap-banner tone-warn" data-testid="autopilot-calendar-banner">
               <div className="ap-banner-body">
                 <AlertTriangle size={15} aria-hidden="true" />
                 <div className="ap-banner-text">
-                  <strong>KRX 거래일 달력 경고</strong>
+                  <strong role="status" aria-live="polite">
+                    KRX 거래일 달력 경고
+                  </strong>
                   <p>{autopilot.calendarWarning}</p>
                 </div>
               </div>
@@ -1556,21 +1588,23 @@ export function PaperAutopilotCockpit({
             </label>
           </div>
 
-          {requiresArmedLiveConfirm && (
+          {requiresLiveModeConfirm && (
             <div className="ap-armed-confirm-box" role="status" data-testid="autopilot-armed-live-confirm">
-              <strong>가동 중 실전형 모의 주문(live_paper) 모드 적용 주의</strong>
+              <strong>실전형 모의 주문(live_paper) 모드 전환·적용 주의</strong>
               <p>
-                현재 자율 모의매매가 가동 중입니다. 저장하면 즉시 KIS 모의 계좌로 실제 모의 주문이 전송될 수 있습니다.
+                {autopilot.armed
+                  ? '현재 자율 모의매매가 가동 중입니다. 저장하면 즉시 KIS 모의 계좌로 실제 모의 주문이 전송될 수 있습니다.'
+                  : 'Shadow 관찰 모드에서 실전형 모의 주문(live_paper) 모드로 전환합니다. 다른 탭에서 가동 중이거나 향후 가동 시 KIS 모의 계좌로 실제 모의 주문이 전송됩니다.'}
               </p>
-              <label className="ap-check-field" htmlFor={`${idPrefix}-armedLiveConfirm`}>
+              <label className="ap-check-field" htmlFor={`${idPrefix}-liveModeConfirm`}>
                 <input
-                  id={`${idPrefix}-armedLiveConfirm`}
+                  id={`${idPrefix}-liveModeConfirm`}
                   type="checkbox"
                   disabled={savingPolicy}
-                  checked={armedLiveConfirmed}
-                  onChange={e => setArmedLiveConfirmed(e.target.checked)}
+                  checked={liveModeConfirmed}
+                  onChange={e => setLiveModeConfirmed(e.target.checked)}
                 />
-                <span>가동 중 실제 모의 주문 전송 모드(live_paper)로 전환·적용됨을 확인했습니다</span>
+                <span>실제 모의 주문 전송 모드(live_paper)로 전환·적용됨을 확인했습니다</span>
               </label>
             </div>
           )}

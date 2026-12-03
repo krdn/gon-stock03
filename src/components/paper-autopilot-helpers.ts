@@ -2,6 +2,7 @@ import {
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   paperAutopilotPolicyPatchSchema,
   paperAutopilotPolicyUpdateInputSchema,
+  paperAutopilotSnapshotSchema,
   type PaperAutopilotCandidate,
   type PaperAutopilotEventKind,
   type PaperAutopilotHaltReason,
@@ -192,7 +193,7 @@ export function evaluateArmBlocks(params: {
     });
   }
 
-  const unresolvedTotal = Math.max(paperRisk?.unresolvedCount ?? 0, localUnresolvedCount);
+  const unresolvedTotal = paperRisk !== undefined ? paperRisk.unresolvedCount : localUnresolvedCount;
   if (unresolvedTotal > 0) {
     blocks.push({
       id: 'unresolved-orders',
@@ -227,10 +228,11 @@ export function evaluateArmBlocks(params: {
   if (autopilot.session.socketOwner === 'morning') {
     blocks.push({
       id: 'socket-morning',
-      reason: '장전 승인 포트폴리오가 실시간 세션을 점유 중입니다. 먼저 정지한 뒤 가동하세요.',
-      actionLabel: '장전 포트폴리오 제어로 이동',
-      actionHref: '/portfolio?environment=kis-paper',
-      isHashLink: false,
+      reason:
+        '장전 승인 포트폴리오가 실시간 세션을 점유 중입니다. 당일 승인된 장전 운용 계획이 있는 경우 실시간 수신을 정지하거나 장 마감 이후 가동할 수 있습니다.',
+      actionLabel: '실시간 대조로 이동',
+      actionHref: '#paper-realtime',
+      isHashLink: true,
     });
   } else if (autopilot.session.socketOwner === 'manual') {
     blocks.push({
@@ -308,6 +310,9 @@ export function describeSizingStageStatus(
   if (!autopilot.effectiveLimits.ledgerBuyAllowed || riskHalted || autopilot.lossLatch.locked) {
     return { badgeLabel: '매수 잠금', tone: 'warn' };
   }
+  if (autopilot.phase === 'post_close_done') {
+    return { badgeLabel: '당일 장마감', tone: 'neutral' };
+  }
   if (!autopilot.armed) {
     return { badgeLabel: '매수 대기 (비가동)', tone: 'neutral' };
   }
@@ -332,9 +337,21 @@ export interface DefenseMonitorSummary {
 
 /**
  * 실제 가동·모드 상태에 따라 보유 포지션 방어 감시가 활성인지 비활성인지 정직하게 기술한다.
+ * 백엔드는 장후 마감 후에도 익일 개장 감시를 위해 `armed === true`와 `phase === 'post_close_done'`을 유지하므로
+ * `post_close_done` 분기를 `!armed`보다 먼저 판정한다.
  */
 export function describeDefenseMonitorStatus(autopilot: PaperAutopilotSnapshot): DefenseMonitorSummary {
   const count = autopilot.positions.length;
+
+  if (autopilot.phase === 'post_close_done') {
+    return {
+      badgeLabel: '장마감',
+      statusLine: autopilot.armed
+        ? `보유 ${count}종목 · 당일 장후 마감 완료 (장외 감시 비활성 · 익일 개장 대기)`
+        : `보유 ${count}종목 · 당일 장후 마감 완료 (감시 비활성 · 비가동)`,
+      tone: 'ok',
+    };
+  }
 
   if (!autopilot.armed) {
     if (autopilot.phase === 'halted') {
@@ -342,13 +359,6 @@ export function describeDefenseMonitorStatus(autopilot: PaperAutopilotSnapshot):
         badgeLabel: '감시 비활성',
         statusLine: `보유 ${count}종목 · 감시 비활성(강제정지)`,
         tone: 'danger',
-      };
-    }
-    if (autopilot.phase === 'post_close_done') {
-      return {
-        badgeLabel: '장마감',
-        statusLine: `보유 ${count}종목 · 감시 비활성(장마감)`,
-        tone: 'ok',
       };
     }
     return {
@@ -654,9 +664,47 @@ export function buildPolicyUpdatePayload(
   return checked.success ? checked.data : null;
 }
 
-/** 오류 메시지에서 리비전 충돌 여부를 판별해 사용자 안내 문구를 정제한다. */
+/** 독립 `disarm` 요청의 응답 미확인·비정상·재동기화 실패 시 고정 한국어 경고 문구. */
+export const DISARM_UNVERIFIED_MESSAGE =
+  '해제 응답을 확인하지 못했습니다. 상태를 새로고침해 실제 해제 여부를 확인하고 필요 시 다시 눌러 주세요.';
+
+/**
+ * 독립 `POST /api/autopilot/disarm` HTTP 응답의 JSON 헤더, 스키마 및 `armed === false` 여부를 엄격히 검증한다.
+ */
+export async function verifyDisarmResponse(
+  response: Response,
+): Promise<{ ok: true; message: string } | { ok: false; message: string }> {
+  const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+  if (!response.ok || !contentType.includes('application/json')) {
+    return { ok: false, message: DISARM_UNVERIFIED_MESSAGE };
+  }
+  let parsedBody: unknown;
+  try {
+    parsedBody = await response.json();
+  } catch {
+    return { ok: false, message: DISARM_UNVERIFIED_MESSAGE };
+  }
+  if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+    return { ok: false, message: DISARM_UNVERIFIED_MESSAGE };
+  }
+  const record = parsedBody as { autopilot?: unknown; message?: unknown };
+  const snapshotResult = paperAutopilotSnapshotSchema.safeParse(record.autopilot);
+  if (!snapshotResult.success || snapshotResult.data.armed !== false) {
+    return { ok: false, message: DISARM_UNVERIFIED_MESSAGE };
+  }
+  const message =
+    typeof record.message === 'string' && /[가-힣]/.test(record.message)
+      ? record.message.trim()
+      : '자율 모의매매를 즉시 해제했습니다.';
+  return { ok: true, message };
+}
+
+/** 오류 메시지에서 리비전 충돌 여부를 판별하고 영문 런타임 원문 노출을 차단해 한국어 안내 문구를 반환한다. */
 export function formatAutopilotActionError(error: unknown, fallback: string): string {
-  const raw = error instanceof Error && error.message.trim().length > 0 ? error.message.trim() : fallback;
+  const raw = error instanceof Error && error.message.trim().length > 0 ? error.message.trim() : '';
+  if (!raw || !/[가-힣]/.test(raw)) {
+    return fallback;
+  }
   if (/리비전|충돌|REVISION_CONFLICT/i.test(raw)) {
     return `${raw} 최신 상태로 새로고침했으니 변경 내용을 확인한 뒤 다시 시도하세요.`;
   }

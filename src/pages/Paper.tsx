@@ -366,7 +366,7 @@ function PaperForm() {
     const controller = new AbortController();
     void loadLedger(controller.signal);
     return () => controller.abort();
-  }, [available, realtime?.reconciledAt]);
+  }, [available, realtime?.reconciledAt, paperRisk?.unresolvedCount]);
 
   const confirmation = pending ?? draft;
   const checkedCode = pending?.code ?? (confirmed ? confirmation?.code : null) ?? code;
@@ -706,11 +706,8 @@ function PaperForm() {
   }
 
   function jumpToUnresolvedFromCockpit() {
-    if (recoverable) {
-      jumpToUnresolved();
-      return;
-    }
-    jumpToSection('paper-ledger');
+    void loadLedger();
+    jumpToUnresolved();
   }
 
   function handleQuickNavClick(event: React.MouseEvent<HTMLAnchorElement>, id: string) {

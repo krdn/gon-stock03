@@ -309,7 +309,7 @@ async function mockPaperRoutes(
   await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: getLedgerOrders() } }));
 }
 
-test('가동·해제·정책 CAS(빈값 되돌리기·미저장 가동차단·저장중 잠금·자동동기화·충돌병합·가동중 실전전환 확인)를 검증한다', async ({
+test('가동·해제·정책 CAS(빈값 되돌리기·저장중 잠금·자동동기화·HTTP 409 충돌병합·비가동 shadow→live_paper 확인)를 검증한다', async ({
   page,
 }) => {
   let currentAutopilot = buildAutopilot({ revision: 1, armed: false, phase: 'disarmed', wsMode: 'idle' });
@@ -319,6 +319,7 @@ test('가동·해제·정책 CAS(빈값 되돌리기·미저장 가동차단·�
 
   let releasePolicySave: (() => void) | null = null;
   let holdNextPolicySave = false;
+  let conflictNextPolicySave = false;
 
   await mockPaperRoutes(page, () => ({ ...snapshot(), autopilot: currentAutopilot }));
 
@@ -361,6 +362,22 @@ test('가동·해제·정책 CAS(빈값 되돌리기·미저장 가동차단·�
       holdNextPolicySave = false;
       await new Promise<void>(resolve => {
         releasePolicySave = resolve;
+      });
+    }
+    if (conflictNextPolicySave) {
+      conflictNextPolicySave = false;
+      currentAutopilot = buildAutopilot({
+        ...currentAutopilot,
+        revision: currentAutopilot.revision + 1,
+        policy: { ...currentAutopilot.policy, maxOrderAmount: 2_000_000 },
+      });
+      return route.fulfill({
+        status: 409,
+        json: {
+          code: 'REVISION_CONFLICT',
+          error: '정책 리비전이 변경되었습니다.',
+          currentRevision: currentAutopilot.revision,
+        },
       });
     }
     currentAutopilot = buildAutopilot({
@@ -464,14 +481,12 @@ test('가동·해제·정책 CAS(빈값 되돌리기·미저장 가동차단·�
   await expect(maxPosInput).toHaveValue('7', { timeout: 6000 });
   await expect(policyDetails.getByTestId('autopilot-policy-conflict')).toHaveCount(0);
 
-  // 5) 편집 중(isDirty) 외부 revision 증가 시: 입력값 보존 + 저장 잠금 + "내 변경 항목만 최신 정책 위에 적용" 병합 저장
+  // 5) 편집 중 실제 서버 HTTP 409 충돌 응답 → 최신 상태 재조회 → 충돌 병합 배너 노출 → 병합 후 새 revision 저장
   await maxPosInput.fill('6');
-  currentAutopilot = buildAutopilot({
-    ...currentAutopilot,
-    revision: 4,
-    policy: { ...currentAutopilot.policy, maxOrderAmount: 2_000_000, maxPositions: 7 },
-  });
-  await expect(policyDetails.getByTestId('autopilot-policy-conflict')).toBeVisible({ timeout: 6000 });
+  conflictNextPolicySave = true;
+  await saveBtn.click();
+  await expect(cockpit.getByRole('alert').filter({ hasText: '정책 리비전이 변경되었습니다.' })).toBeVisible();
+  await expect(policyDetails.getByTestId('autopilot-policy-conflict')).toBeVisible();
   await expect(maxPosInput).toHaveValue('6');
   await expect(saveBtn).toBeDisabled();
 
@@ -482,23 +497,29 @@ test('가동·해제·정책 CAS(빈값 되돌리기·미저장 가동차단·�
   await expect(saveBtn).toBeEnabled();
 
   await saveBtn.click();
-  await expect.poll(() => policyPayloads.length).toBe(2);
-  expect(policyPayloads[1]).toEqual({ expectedRevision: 4, policy: { maxPositions: 6 } });
+  await expect.poll(() => policyPayloads.length).toBe(3);
+  expect(policyPayloads[1]).toEqual({ expectedRevision: 3, policy: { maxPositions: 6 } });
+  expect(policyPayloads[2]).toEqual({ expectedRevision: 4, policy: { maxPositions: 6 } });
   await expect(policyDetails.locator('summary')).toContainText('리비전 r5');
 
-  // 6) 가동 중 shadow → live_paper 전환 시 실전 전환 확인 체크박스 필수 검증
-  await armBtn.click();
-  await expect(cockpit.getByRole('button', { name: '자율 모의매매 즉시 해제', exact: true })).toBeVisible();
+  // 6) 비가동(armed: false) 상태에서도 shadow → live_paper 전환(및 기본값 채우기) 시 확인 체크박스 필수 검증
+  await expect(cockpit.getByRole('button', { name: '자율 모의매매 가동', exact: true })).toBeVisible();
   await policyDetails.getByLabel('실행 모드').selectOption('live_paper');
-  const armedConfirm = policyDetails.getByTestId('autopilot-armed-live-confirm');
-  await expect(armedConfirm).toBeVisible();
+  const liveConfirm = policyDetails.getByTestId('autopilot-armed-live-confirm');
+  await expect(liveConfirm).toBeVisible();
   await expect(saveBtn).toBeDisabled();
 
-  await armedConfirm.getByRole('checkbox').check();
+  // 기본값 채우기를 통한 shadow → live_paper 전환도 동일하게 확인 체크를 요구
+  await resetBtn.click();
+  await policyDetails.getByRole('button', { name: '기본값 채우기', exact: true }).click();
+  await expect(liveConfirm).toBeVisible();
+  await expect(saveBtn).toBeDisabled();
+
+  await liveConfirm.getByRole('checkbox').check();
   await expect(saveBtn).toBeEnabled();
   await saveBtn.click();
-  await expect.poll(() => policyPayloads.length).toBe(3);
-  expect(policyPayloads[2]).toEqual({ expectedRevision: 5, policy: { executionMode: 'live_paper' } });
+  await expect.poll(() => policyPayloads.length).toBe(4);
+  expect(policyPayloads[3]).toMatchObject({ expectedRevision: 5, policy: { executionMode: 'live_paper' } });
 });
 
 test('전역 busy(지연 시세 조회 진행 중)에서도 자율 모의매매 즉시 해제가 즉시 작동하고 중복 클릭은 1회로 억제된다', async ({
@@ -573,6 +594,61 @@ test('전역 busy(지연 시세 조회 진행 중)에서도 자율 모의매매 
 
   releaseMarket();
   await expect(marketBtn).toBeEnabled();
+});
+
+test('독립 disarm 응답이 HTML 200·네트워크 실패·재동기화 실패일 때 거짓 성공과 영문 원문 노출을 차단한다', async ({
+  page,
+}) => {
+  const UNVERIFIED_MSG =
+    '해제 응답을 확인하지 못했습니다. 상태를 새로고침해 실제 해제 여부를 확인하고 필요 시 다시 눌러 주세요.';
+  let currentAutopilot = buildRichLiveAutopilot();
+  let disarmMode: 'html200' | 'network_fail' | 'resync_fail' = 'html200';
+  let failStateRefresh = false;
+
+  await page.route('**/api/state', route =>
+    failStateRefresh
+      ? route.fulfill({ status: 503, body: 'unavailable' })
+      : route.fulfill({ json: { ...snapshot(), autopilot: currentAutopilot } }),
+  );
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [] } }));
+  await page.route('**/api/autopilot/disarm', route => {
+    if (disarmMode === 'html200') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: '<!doctype html><html><body>SPA fallback</body></html>',
+      });
+    }
+    if (disarmMode === 'network_fail') {
+      return route.abort('failed');
+    }
+    failStateRefresh = true;
+    const disarmed = buildAutopilot({ ...currentAutopilot, armed: false, armedAt: null, phase: 'disarmed', wsMode: 'idle' });
+    return route.fulfill({ json: { autopilot: disarmed, message: '자율 모의매매를 즉시 해제했습니다.' } });
+  });
+
+  await page.goto('/paper');
+  const cockpit = page.locator('#paper-autopilot');
+  const disarmBtn = cockpit.getByRole('button', { name: '자율 모의매매 즉시 해제', exact: true });
+
+  // 1) HTTP 200 HTML 폴백 응답 → 거짓 성공 금지 + 한국어 미확인 경고 + 버튼 재활성화
+  await disarmBtn.click();
+  await expect(cockpit.getByRole('alert')).toContainText(UNVERIFIED_MSG);
+  await expect(cockpit).not.toContainText('자율 모의매매를 즉시 해제했습니다.');
+  await expect(disarmBtn).toBeEnabled();
+
+  // 2) 네트워크 실패(TypeError: Failed to fetch) → 영문 원문 비노출 + 한국어 미확인 경고
+  disarmMode = 'network_fail';
+  await disarmBtn.click();
+  await expect(cockpit.getByRole('alert')).toContainText(UNVERIFIED_MSG);
+  await expect(page.locator('body')).not.toContainText('Failed to fetch');
+  await expect(disarmBtn).toBeEnabled();
+
+  // 3) JSON 200이지만 후속 /api/state 재동기화 실패 → 거짓 성공 금지 + 한국어 미확인 경고
+  disarmMode = 'resync_fail';
+  await disarmBtn.click();
+  await expect(cockpit.getByRole('alert')).toContainText(UNVERIFIED_MSG);
+  await expect(cockpit).not.toContainText('자율 모의매매를 즉시 해제했습니다.');
 });
 
 test('live_ws 5단계 파이프라인(슬롯 임박·정직 상태)·기회 큐 4상태 배지·시세 미수신·키보드 탭을 검증한다', async ({
@@ -658,9 +734,23 @@ test('live_ws 5단계 파이프라인(슬롯 임박·정직 상태)·기회 큐 
   await expect(stages.nth(2)).toHaveClass(/tone-danger/);
   await expect(stages.nth(2)).toContainText('원장 슬롯 임박');
   await expect(stages.nth(4)).toContainText('보유 3종목 · 감시 비활성(비가동)');
+
+  // 가동 중(armed: true) + phase === 'post_close_done' → 장외 감시 비활성·익일 개장 대기 정직 표시
+  currentAutopilot = buildRichLiveAutopilot({
+    armed: true,
+    phase: 'post_close_done',
+    wsMode: 'idle',
+  });
+  await page.reload();
+  await expect(stages.nth(2)).toContainText('당일 장마감');
+  await expect(stages.nth(4)).toContainText('보유 3종목 · 당일 장후 마감 완료 (장외 감시 비활성 · 익일 개장 대기)');
+  await cockpit.getByRole('tab', { name: /자율 방어 포지션/ }).click();
+  await expect(cockpit.getByRole('tabpanel', { name: /자율 방어 포지션/ })).toContainText(
+    '당일 장후 마감 완료 (장외 감시 비활성 · 익일 개장 대기)',
+  );
 });
 
-test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점프·/portfolio 소켓 링크·스테일 배너 정리를 검증한다', async ({
+test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending/unknown 점프·#paper-realtime·라이브리전 정숙화를 검증한다', async ({
   page,
 }) => {
   const unknownLedgerOrder = {
@@ -675,6 +765,20 @@ test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점
     filled: 0,
     remaining: 2,
     message: '응답 불명',
+  };
+  const unknownWithBrokerOrder = {
+    requestId: '33333333-3333-4333-8333-333333333333',
+    code: '005930',
+    side: 'buy',
+    qty: 1,
+    price: 71_000,
+    createdAt: '2026-12-03T01:02:00Z',
+    tradeDate: '20261203',
+    status: 'unknown',
+    brokerId: '9876',
+    filled: 0,
+    remaining: 1,
+    message: '주문번호 확인됨 · 대조 필요',
   };
   const filledLedgerOrder = {
     requestId: '22222222-2222-4222-8222-222222222222',
@@ -692,6 +796,7 @@ test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점
   };
 
   let ledgerOrders: unknown[] = [];
+  let ledgerFetchCount = 0;
   let currentState: StateSnapshot = {
     ...snapshot(),
     autopilot: buildAutopilot({
@@ -721,7 +826,11 @@ test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점
   };
 
   const armCalls: unknown[] = [];
-  await mockPaperRoutes(page, () => currentState, () => ledgerOrders);
+  await page.route('**/api/state', route => route.fulfill({ json: currentState }));
+  await page.route('**/api/kis/ledger', route => {
+    ledgerFetchCount++;
+    return route.fulfill({ json: { orders: ledgerOrders } });
+  });
   await page.route('**/api/autopilot/arm', route => {
     armCalls.push(route.request().postDataJSON());
     currentState = {
@@ -737,16 +846,35 @@ test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점
     };
     return route.fulfill({ json: { autopilot: currentState.autopilot, message: '자율 모의매매 감시를 가동했습니다.' } });
   });
+  await page.route('**/api/autopilot/policy', route => {
+    const body = route.request().postDataJSON() as { policy: Partial<PaperAutopilotSnapshot['policy']> };
+    currentState = {
+      ...currentState,
+      autopilot: buildAutopilot({
+        ...currentState.autopilot!,
+        revision: currentState.autopilot!.revision + 1,
+        policy: { ...currentState.autopilot!.policy, ...body.policy },
+      }),
+    };
+    return route.fulfill({ json: { autopilot: currentState.autopilot, message: '자율 모의매매 정책을 저장했습니다.' } });
+  });
 
   await page.goto('/paper');
   const cockpit = page.locator('#paper-autopilot');
 
-  // 1) 상시 안전 배너들은 폴링 소음 방지를 위해 role="status" 사용
-  await expect(cockpit.getByTestId('autopilot-defense-banner')).toHaveAttribute('role', 'status');
-  await expect(cockpit.getByTestId('autopilot-loss-latch-banner')).toHaveAttribute('role', 'status');
-  await expect(cockpit.getByTestId('autopilot-calendar-banner')).toHaveAttribute('role', 'status');
+  // 1) 동적 폴링 시각/손실액은 라이브 리전 바깥에 배치되고, 정적 헤드라인만 role="status"를 가짐
+  await expect(cockpit.getByTestId('autopilot-defense-banner').locator('strong')).toHaveAttribute('role', 'status');
+  await expect(cockpit.getByTestId('autopilot-loss-latch-banner').locator('strong')).toHaveAttribute('role', 'status');
+  const dynamicInsideLive = await cockpit.evaluate(root => {
+    const nodes = [
+      root.querySelector('[data-testid="autopilot-defense-poll-meta"]'),
+      root.querySelector('[data-testid="autopilot-loss-latch-meta"]'),
+    ];
+    return nodes.some(el => Boolean(el?.closest('[role="status"], [role="alert"], [aria-live]')));
+  });
+  expect(dynamicInsideLive).toBe(false);
 
-  // 2) halted(risk_halted): 긴급정지 ON → 차단 / 긴급정지 OFF(원인 해소) → 이력 배너 유지 + 재가동 버튼 활성!
+  // 2) halted(risk_halted): 긴급정지 ON → 차단 / 긴급정지 OFF → 재가동 허용 + 정지 중 정책 저장 피드백 보존
   const riskHaltedState = snapshot();
   riskHaltedState.risk = { ...riskHaltedState.risk, halted: true };
   currentState = {
@@ -757,27 +885,33 @@ test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점
   await expect(cockpit.getByTestId('autopilot-halt-banner')).toContainText('직전 강제 정지 이력 (전역 긴급정지)');
   await expect(cockpit.getByRole('button', { name: '자율 모의매매 가동', exact: true })).toBeDisabled();
 
-  // 긴급정지 해제됨(risk.halted = false), 스냅샷에는 직전 haltReason/halted가 남아 있음 → 재가동 가능!
+  // 정지 상태에서 정책 저장 시 완료 피드백이 증발하지 않고 유지됨
+  const policyDetails = cockpit.locator('details.ap-policy-details');
+  await policyDetails.locator('summary').click();
+  await policyDetails.getByLabel('최대 동시 보유 종목 수').fill('4');
+  await policyDetails.getByRole('button', { name: '정책 저장', exact: true }).click();
+  await expect(cockpit.getByText('자율 모의매매 정책을 저장했습니다.')).toBeVisible();
+
+  // 긴급정지 해제됨(risk.halted = false), 직전 haltReason/halted가 남아도 재가동 가능!
   currentState = {
     ...snapshot(),
-    autopilot: buildAutopilot({ armed: false, phase: 'halted', haltReason: 'risk_halted' }),
+    autopilot: buildAutopilot({ revision: 2, armed: false, phase: 'halted', haltReason: 'risk_halted' }),
   };
   await page.reload();
-  await expect(cockpit.getByTestId('autopilot-halt-banner')).toBeVisible();
   const armBtn = cockpit.getByRole('button', { name: '자율 모의매매 가동', exact: true });
   await expect(armBtn).toBeEnabled();
   await armBtn.click();
-  await expect.poll(() => armCalls).toEqual([{ expectedRevision: 1 }]);
+  await expect.poll(() => armCalls).toEqual([{ expectedRevision: 2 }]);
   await expect(cockpit.getByText('자율 모의매매 감시를 가동했습니다.')).toBeVisible();
 
-  // 가동 직후 성공 피드백 문구는 이후 halted 전환 시 즉시 정리됨
+  // 가동('arm') 성공 피드백은 이후 halted 전환 시 즉시 정리됨
   currentState = {
     ...snapshot(),
-    autopilot: buildAutopilot({ armed: false, phase: 'halted', haltReason: 'reconcile_failed' }),
+    autopilot: buildAutopilot({ revision: 2, armed: false, phase: 'halted', haltReason: 'reconcile_failed' }),
   };
   await expect(cockpit.getByText('자율 모의매매 감시를 가동했습니다.')).toHaveCount(0, { timeout: 6000 });
 
-  // 3) unknown_order + 미확정 주문 존재 시: 가동 차단 + #paper-ledger 링크로 필터 자동 초기화 및 복구 버튼 포커스
+  // 3) unknown_order + brokerId 없는 unknown: #paper-ledger 링크 클릭 → 원장 재조회 + 필터 초기화 + 불명 복구 조회 포커스
   ledgerOrders = [unknownLedgerOrder, filledLedgerOrder];
   const unresolvedState = snapshot();
   unresolvedState.paperRisk = { day: '20261203', baselineEquity: 10_000_000, unresolvedCount: 1, orders: null };
@@ -790,23 +924,34 @@ test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점
   const haltLink = cockpit.getByTestId('autopilot-halt-banner').locator('a');
   await expect(haltLink).toHaveAttribute('href', '#paper-ledger');
 
-  // 원장 필터로 unknown 주문을 숨긴 뒤 관제판 복구 링크 클릭 → 필터 초기화 + 불명 복구 조회 포커스
   await page.getByRole('group', { name: '앱 주문 원장 상태 필터' }).getByRole('button', { name: '완료(체결·취소)' }).click();
   await expect(page.locator('.paper-orders tbody tr')).toHaveCount(1);
+  const fetchesBeforeJump = ledgerFetchCount;
   await haltLink.click();
+  await expect.poll(() => ledgerFetchCount).toBeGreaterThan(fetchesBeforeJump);
   await expect(page.locator('.paper-orders tbody tr')).toHaveCount(2);
   await expect(page.getByRole('button', { name: '불명 복구 조회', exact: true })).toBeFocused();
 
-  // 불명 주문 해소 후(unresolvedCount: 0, 원장 정상)에는 halted 이력이 남아도 재가동 활성!
+  // 4) brokerId가 있는 unknown 주문(sending 포함) 점프: 계좌·주문 조회 버튼 포커스
+  ledgerOrders = [unknownWithBrokerOrder, filledLedgerOrder];
+  await page.reload();
+  await expect(armBtn).toBeDisabled();
+  await cockpit.getByTestId('autopilot-halt-banner').locator('a').click();
+  await expect(page.getByRole('button', { name: '계좌·주문 조회' })).toBeFocused();
+
+  // 5) paperRisk.unresolvedCount가 0으로 바뀌면 스테일 로컬 원장이 있어도 가동 해제 + loadLedger 자동 재조회
+  const fetchesBeforeClear = ledgerFetchCount;
+  const resolvedState = snapshot();
+  resolvedState.paperRisk = { day: '20261203', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null };
   ledgerOrders = [filledLedgerOrder];
   currentState = {
-    ...snapshot(),
+    ...resolvedState,
     autopilot: buildAutopilot({ armed: false, phase: 'halted', haltReason: 'unknown_order' }),
   };
-  await page.reload();
-  await expect(armBtn).toBeEnabled();
+  await expect(armBtn).toBeEnabled({ timeout: 6000 });
+  await expect.poll(() => ledgerFetchCount).toBeGreaterThan(fetchesBeforeClear);
 
-  // 4) socketOwner: 'morning' → /portfolio?environment=kis-paper + restricted + 자격증명 미설정 + calendarFresh: false
+  // 6) socketOwner: 'morning' → #paper-realtime 안내 및 링크 검증
   currentState = {
     ...snapshot(),
     autopilot: buildAutopilot({
@@ -828,7 +973,8 @@ test('강제 정지 이력 해소 후 재가동·#paper-ledger 불명 복구 점
   await page.reload();
   await expect(armBtn).toBeDisabled();
   const blockBox = cockpit.getByRole('note', { name: '자율 모의매매 가동 차단 사유' });
-  await expect(blockBox.locator('a[href="/portfolio?environment=kis-paper"]')).toBeVisible();
+  await expect(blockBox).toContainText('당일 승인된 장전 운용 계획이 있는 경우 실시간 수신을 정지하거나 장 마감 이후 가동할 수 있습니다.');
+  await expect(blockBox.locator('a[href="#paper-realtime"]')).toBeVisible();
   await expect(blockBox.locator('a[href="/settings/trading"]')).toBeVisible();
   await expect(blockBox.locator('a[href="/settings"]')).toBeVisible();
   await expect(blockBox.locator('a[href="/data"]')).toBeVisible();
@@ -926,7 +1072,36 @@ test('데스크톱(1440×900)과 모바일(390×844)에서 가로 오버플로 0
     }
   }
 
-  // 모바일에서 차단 사유 인라인 링크 및 충돌 병합 버튼도 >= 44px + 오버플로 0px 확인
+  // 모바일에서 실제 HTTP 409 충돌 병합 배너 버튼(>= 44px) 및 차단 사유 인라인 링크(>= 44px) + 오버플로 0px 실측
+  await page.route('**/api/autopilot/policy', route => {
+    currentAutopilot = buildRichLiveAutopilot({
+      ...currentAutopilot,
+      revision: currentAutopilot.revision + 1,
+      policy: { ...currentAutopilot.policy, maxOrderAmount: 1_800_000 },
+    });
+    return route.fulfill({
+      status: 409,
+      json: { code: 'REVISION_CONFLICT', error: '정책 리비전이 변경되었습니다.', currentRevision: currentAutopilot.revision },
+    });
+  });
+
+  const mobileCockpit = page.locator('#paper-autopilot');
+  const mobilePolicy = mobileCockpit.locator('details.ap-policy-details');
+  await mobilePolicy.getByLabel('최대 동시 보유 종목 수').fill('4');
+  await mobilePolicy.getByRole('button', { name: '정책 저장', exact: true }).click();
+  const conflictBanner = mobilePolicy.getByTestId('autopilot-policy-conflict');
+  await expect(conflictBanner).toBeVisible();
+
+  const conflictBtnViolations = await conflictBanner.evaluate(root => {
+    const nodes = [...root.querySelectorAll<HTMLElement>('button')];
+    return nodes
+      .map(el => ({ text: (el.textContent ?? '').trim(), rect: el.getBoundingClientRect() }))
+      .filter(({ rect }) => rect.height < 44 || rect.width < 44)
+      .map(({ text, rect }) => `${text}=${Math.round(rect.width)}x${Math.round(rect.height)}`);
+  });
+  expect(conflictBtnViolations).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+
   currentAutopilot = buildAutopilot({
     armed: false,
     phase: 'restricted_disabled',
