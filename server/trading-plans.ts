@@ -24,7 +24,7 @@ import {
   type TradingTerms,
   type TradingSettingsData,
 } from '../shared/trading-plan.ts';
-import { needsSessionNotice } from '../shared/krx-calendar.ts';
+import { isValidSessionNoticeForDay, needsSessionNotice } from '../shared/krx-calendar.ts';
 import { approvalBinding, sessionBounds } from '../shared/trading-policy.ts';
 import type { MasterInstrument, MasterState } from '../shared/market-data.ts';
 import { DEFAULT_PAPER_MAX_QTY } from '../shared/contracts.ts';
@@ -252,6 +252,44 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
     const stem = planStem(kind, runId),
       ledgerPath = join(folder, stem + '.sqlite');
     const accountFingerprint = kis.accountFingerprint();
+    const envNotice = safeConfiguredExchangeNotice();
+    const pinnedOnceNotice =
+      terms.kind === 'once'
+        ? isValidSessionNoticeForDay(terms.date, terms.policy?.exchangeNotice)
+          ? terms.policy?.exchangeNotice
+          : isValidSessionNoticeForDay(terms.date, envNotice)
+            ? envNotice
+            : undefined
+        : undefined;
+    const pinnedStrategyNotice =
+      terms.kind === 'strategy' && terms.policy
+        ? terms.policy.exchangeNotice ??
+          (envNotice &&
+          (() => {
+            const w = sessionBounds(envNotice.date, terms.policy.session, envNotice);
+            return Boolean(
+              w &&
+                Math.max(Date.parse(terms.startsAt), w.start) <
+                  Math.min(Date.parse(terms.endsAt), w.end),
+            );
+          })()
+            ? envNotice
+            : undefined)
+        : undefined;
+    const pinnedOncePolicy =
+      terms.kind === 'once' && terms.policy
+        ? {
+            ...terms.policy,
+            ...(pinnedOnceNotice ? { exchangeNotice: pinnedOnceNotice } : {}),
+          }
+        : undefined;
+    const pinnedStrategyPolicy =
+      terms.kind === 'strategy' && terms.policy
+        ? {
+            ...terms.policy,
+            ...(pinnedStrategyNotice ? { exchangeNotice: pinnedStrategyNotice } : {}),
+          }
+        : undefined;
     const config =
       terms.kind === 'once'
         ? preparedApprovalSchema.parse({
@@ -260,7 +298,8 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
             ledgerPath,
             accountFingerprint,
             code: terms.code,
-            ...(terms.policy && { policy: terms.policy, assetKind: instrumentKind }),
+            ...(pinnedOncePolicy && { policy: pinnedOncePolicy, assetKind: instrumentKind }),
+            ...(pinnedOnceNotice && { exchangeNotice: pinnedOnceNotice }),
             maxQty: terms.maxQty,
             maxAmount: terms.maxAmount,
             ...(terms.orderType === 'market' && { orderType: 'market' }),
@@ -269,6 +308,7 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
           })
         : strategyContractSchema.parse({
             ...termsWithoutKind(terms),
+            ...(pinnedStrategyPolicy && { policy: pinnedStrategyPolicy }),
             contractId: runId,
             ledgerPath,
             accountFingerprint,
@@ -279,6 +319,10 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
             ...(draft.rule && { rule: draft.rule }),
             ...(draft.overlay && { overlay: draft.overlay }),
           });
+    const pinnedTerms: TradingTerms =
+      terms.kind === 'once'
+        ? { ...terms, ...(pinnedOncePolicy && { policy: pinnedOncePolicy }) }
+        : { ...terms, ...(pinnedStrategyPolicy && { policy: pinnedStrategyPolicy }) };
     const contents =
       JSON.stringify({ version: 1, draftId: draft.id, sourceLedger: realpathSync(store.path), config }) + '\n';
     if (existsSync(folder)) {
@@ -323,7 +367,7 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
         if (existsSync(staging)) rmSync(staging, { recursive: true, force: true });
       }
     }
-    return { ...old, draft: { ...draft, runId, fixed: true } };
+    return { ...old, draft: { ...draft, terms: pinnedTerms, runId, fixed: true } };
   });
 }
 function termsWithoutKind({ kind, ...rest }: Extract<TradingTerms, { kind: 'strategy' }>) {

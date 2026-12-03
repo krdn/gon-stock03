@@ -153,11 +153,23 @@ export function validOncePolicy(
   );
 }
 
+export function sameExchangeNotice(a?: ExchangeNotice, b?: ExchangeNotice): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.date === b.date &&
+    a.open === b.open &&
+    a.close === b.close &&
+    a.source === b.source
+  );
+}
+
 export function approvalBinding(a: {
   ledgerPath?: string;
   accountFingerprint?: string;
   cancelProbe?: true;
   policy?: OncePolicy;
+  exchangeNotice?: ExchangeNotice;
   assetKind?: 'stock' | 'etf';
   lowerLimitPrice?: number;
   krxSession?: { date: string; open: string; close: string };
@@ -165,6 +177,17 @@ export function approvalBinding(a: {
   if (!a.ledgerPath) return null;
   const parts: unknown[] = [a.ledgerPath, a.accountFingerprint, !!a.cancelProbe];
   if (a.policy) parts.push('settings-v2', a.assetKind, oncePolicy.parse(a.policy));
+  const pinnedNotice = a.exchangeNotice ?? a.policy?.exchangeNotice;
+  if (pinnedNotice) {
+    const validPinned = exchangeNotice.parse(pinnedNotice);
+    parts.push(
+      'exchange-notice-v1',
+      validPinned.date,
+      validPinned.open,
+      validPinned.close,
+      validPinned.source,
+    );
+  }
   if (a.lowerLimitPrice !== undefined) {
     if (!a.krxSession) throw new Error('하한가 후보의 KRX 세션이 필요합니다.');
     parts.push('lower-limit-v1', a.lowerLimitPrice, a.krxSession.date, a.krxSession.open, a.krxSession.close);

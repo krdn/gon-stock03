@@ -5,10 +5,10 @@ import { KisClient, koreaDate } from '../server/kis.ts';
 import { paperOrderInput, orderInput, paperLedgerSchema } from '../shared/contracts.ts';
 import { PaperBroker, paperApprovalSchema } from '../server/paper.ts';
 import { onceTerms, type TradingTerms } from '../shared/trading-plan.ts';
-import { defaultOncePolicy } from '../shared/trading-policy.ts';
+import { approvalBinding, defaultOncePolicy } from '../shared/trading-policy.ts';
 import { activeTerms, fixTradingDraft, readPreparedRun, saveTradingDraft } from '../server/trading-plans.ts';
 import { Store } from '../server/store.ts';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1784,6 +1784,176 @@ test('R4: 실시간 대조 미설정 상태에서 미공지 특수일(2027-01-04
       }
     }
   } finally {
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
+});
+
+test('R5: 2027-11-18 10:00~15:30 KRX_EXCHANGE_NOTICE로 고정한 미소비 1회 승인은 10:00~16:30으로 재시작 후 15:45 submit 시 모의 POST 0건·paper_orders 0건으로 거부되고 동일 공지 10:30에는 통과한다', async (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  const dir = mkdtempSync(join(tmpdir(), 'r5-pinned-notice-'));
+  try {
+    const date = '2027-11-18';
+    const notice1530 = {
+      date,
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat-1530.htm',
+    };
+    const notice1630 = {
+      date,
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat-1630.htm',
+    };
+
+    // 1) KRX_EXCHANGE_NOTICE = 10:00~15:30 상태에서 1회 승인 고정 (policy.session은 09:00~16:30으로 넓게 열어 두어 고정 공지 구속력을 검증)
+    t.mock.timers.enable({ apis: ['Date'], now: new Date(`${date}T09:30:00+09:00`) });
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(notice1530);
+
+    const sourcePath = join(dir, 'source.sqlite');
+    const f = fixture('success', 0, undefined, sourcePath);
+    Object.assign(f.response, {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      quoteFields: { stck_shrn_iscd: '005930', sltr_yn: 'N' },
+    });
+
+    const terms: Extract<TradingTerms, { kind: 'once' }> = {
+      kind: 'once',
+      date,
+      code: '005930',
+      orderType: 'limit',
+      maxQty: 1,
+      maxAmount: 150_000,
+      allowExistingHolding: false,
+      cancelProbe: false,
+      policy: {
+        ...defaultOncePolicy(date),
+        exchangeNotice: undefined,
+        session: { open: '09:00', close: '16:30' },
+      },
+    };
+    const draft = saveTradingDraft(f.store, { expectedId: null, terms }).draft;
+    const pinned = fixTradingDraft(f.store, f.client, { kind: 'once', expectedId: draft.id }).draft;
+    const manifestPath = join(
+      dir,
+      'trading-runs',
+      `approval-${draft.id}`,
+      `approval-${pinned.runId}.json`,
+    );
+
+    const prepared = readPreparedRun(manifestPath, 'once');
+    assert.ok('requestId' in prepared.config && 'policy' in prepared.config && prepared.config.policy);
+    assert.deepEqual(prepared.config.policy.exchangeNotice, notice1530);
+    assert.deepEqual(prepared.config.exchangeNotice, notice1530);
+    const bindingStr = approvalBinding(prepared.config)!;
+    assert.ok(bindingStr.includes('exchange-notice-v1'));
+    assert.ok(bindingStr.includes('15:30'));
+    assert.ok(bindingStr.includes(notice1530.source));
+
+    // 매니페스트의 고정 공지를 16:30으로 위변조하면 원장 바인딩 해시 불일치로 즉시 거부됨
+    const originalManifestBytes = readFileSync(manifestPath, 'utf8');
+    try {
+      const tampered = JSON.parse(originalManifestBytes);
+      tampered.config.policy.exchangeNotice = notice1630;
+      tampered.config.exchangeNotice = notice1630;
+      writeFileSync(manifestPath, JSON.stringify(tampered) + '\n', { mode: 0o600 });
+      assert.throws(() => readPreparedRun(manifestPath, 'once'), /고정 시 준비한 승인 원장이 아닙니다/);
+    } finally {
+      writeFileSync(manifestPath, originalManifestBytes, { mode: 0o600 });
+    }
+
+    // 2) 미소비 동일 승인 파일로 KRX_EXCHANGE_NOTICE를 10:00~16:30으로 바꿔 서버/실행기 재시작
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(notice1630);
+    const restarted = readPreparedRun(manifestPath, 'once');
+    assert.ok('requestId' in restarted.config);
+    const runStore1 = new Store(restarted.path);
+    const srv1630 = await startTestServer(
+      runStore1,
+      f.client,
+      restarted.config,
+      undefined,
+      undefined,
+      restarted.checkInstrument,
+    );
+    const orderPayload = {
+      requestId: restarted.config.requestId,
+      code: '005930',
+      side: 'buy' as const,
+      qty: 1,
+      price: 70_000,
+    };
+    try {
+      // 3) 15:45 KST에 실제 submit(HTTP /api/kis/order 및 PaperBroker.submit) 호출 시 모의 POST 0건 · paper_orders 0건으로 거부!
+      t.mock.timers.setTime(new Date(`${date}T15:45:00+09:00`).getTime());
+      const res1545 = await fetch(`${srv1630.url}/api/kis/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: JSON.stringify(orderPayload),
+      });
+      assert.equal(res1545.status, 400);
+      assert.equal(f.count(), 0);
+      assert.equal(f.requests.length, 0);
+      assert.equal(runStore1.paperOrders().length, 0);
+
+      // 동일 충돌 환경 공지(16:30) 상태에서는 10:30에도 새 승인 없이 실행되지 않고 거부!
+      t.mock.timers.setTime(new Date(`${date}T10:30:00+09:00`).getTime());
+      const resConflict1030 = await fetch(`${srv1630.url}/api/kis/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: JSON.stringify(orderPayload),
+      });
+      assert.equal(resConflict1030.status, 400);
+      assert.equal(f.count(), 0);
+      assert.equal(runStore1.paperOrders().length, 0);
+
+      // 환경변수를 제거해도 승인 자체에 고정된 15:30 마감으로 인해 15:45에는 모의 POST 0건 · paper_orders 0건 거부!
+      delete process.env.KRX_EXCHANGE_NOTICE;
+      t.mock.timers.setTime(new Date(`${date}T15:45:00+09:00`).getTime());
+      const brokerNoEnv = new PaperBroker(runStore1, f.client, restarted.config, undefined, restarted.checkInstrument);
+      await assert.rejects(brokerNoEnv.submit(orderPayload), /시간창 밖/);
+      assert.equal(f.count(), 0);
+      assert.equal(runStore1.paperOrders().length, 0);
+    } finally {
+      await srv1630.close();
+      runStore1.close();
+    }
+
+    // 4) 반대로 고정 당시와 동일한 10:00~15:30 공지로 재시작해 10:30 KST에 실행하면 정상 accepted 통과!
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(notice1530);
+    t.mock.timers.setTime(new Date(`${date}T10:30:00+09:00`).getTime());
+    const runStore2 = new Store(restarted.path);
+    const srv1530 = await startTestServer(
+      runStore2,
+      f.client,
+      restarted.config,
+      undefined,
+      undefined,
+      restarted.checkInstrument,
+    );
+    try {
+      const resOk = await fetch(`${srv1530.url}/api/kis/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: JSON.stringify(orderPayload),
+      });
+      assert.equal(resOk.status, 200);
+      const okBody = await resOk.json();
+      assert.equal(okBody.order.status, 'accepted');
+      assert.equal(f.count(), 1);
+      assert.equal(runStore2.paperOrders().length, 1);
+      assert.equal(runStore2.paperOrders()[0].status, 'accepted');
+    } finally {
+      await srv1530.close();
+      runStore2.close();
+      f.store.close();
+    }
+  } finally {
+    t.mock.timers.reset();
+    rmSync(dir, { recursive: true, force: true });
     if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
     else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
   }

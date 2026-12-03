@@ -12,14 +12,26 @@ import {
 import {
   hasConfirmedKrxSession,
   isCalendarSnapshotFresh,
+  isoDay,
+  krxSessionNotice,
   needsSessionNotice,
   resolveConfirmedKrxHours,
+  resolveSessionNotice,
 } from '../shared/krx-calendar.ts';
 import { seoulDay } from './morning.ts';
-import { oncePolicy, sessionBounds, validOncePolicy, type ExchangeNotice, type OncePolicy } from '../shared/trading-policy.ts';
+import {
+  exchangeNotice,
+  oncePolicy,
+  sameExchangeNotice,
+  sessionBounds,
+  validOncePolicy,
+  type ExchangeNotice,
+  type OncePolicy,
+} from '../shared/trading-policy.ts';
 import { DEFAULT_PAPER_MAX_QTY, MAX_ORDER_QTY, paperRecoveryInput, samePaperIntent, type PaperOrderInput, type PaperRecoveryInput } from '../shared/contracts.ts';
 import type { PaperOrder, BrokerOrder, PaperEvidence, ConnectionState, PaperRiskSnapshot, KisOrderbook, KisQuote } from '../shared/model.ts';
 import {
+  configuredExchangeNotice,
   KisClient,
   KisFailure,
   KisRejected,
@@ -34,14 +46,22 @@ import { assertStrategyTerms, strategyContractSchema, type StrategyContract } fr
 import type { Strategy } from '../shared/model.ts';
 import { z } from 'zod';
 
-export const paperApprovalSchema = z.object({ date: z.iso.date(), requestId: z.uuid(), ledgerPath: z.string().min(1).optional(), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(), cancelProbe: z.literal(true).optional(), code: z.enum(['069500', '005930']).optional(), maxQty: z.int().positive().max(MAX_ORDER_QTY).optional(), maxAmount: z.number().int().positive().max(300000).optional(), orderType: z.literal('market').optional(), allowExistingHolding: z.literal(true).optional() }).strict().refine(v => Boolean(v.ledgerPath) === Boolean(v.accountFingerprint), '한정 실행의 전용 원장과 계좌 바인딩이 필요합니다.').refine(value => value.orderType !== 'market' || (value.code === '005930' && !value.cancelProbe && (value.maxQty ?? 1) === 1), '시장가는 삼성전자 매수1회·API 취소 없음 승인만 지원합니다.').refine(value => value.orderType === 'market' || (value.maxAmount ?? 100000) <= 200000, '지정가 승인 상한은 20만원입니다.');
+export const paperApprovalSchema = z.object({ date: z.iso.date(), requestId: z.uuid(), ledgerPath: z.string().min(1).optional(), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(), cancelProbe: z.literal(true).optional(), code: z.enum(['069500', '005930']).optional(), maxQty: z.int().positive().max(MAX_ORDER_QTY).optional(), maxAmount: z.number().int().positive().max(300000).optional(), orderType: z.literal('market').optional(), allowExistingHolding: z.literal(true).optional(), exchangeNotice: exchangeNotice.optional() }).strict().refine(v => Boolean(v.ledgerPath) === Boolean(v.accountFingerprint), '한정 실행의 전용 원장과 계좌 바인딩이 필요합니다.').refine(v => !v.exchangeNotice || v.exchangeNotice.date === v.date, '고정 공지 날짜가 승인 거래일과 다릅니다.').refine(value => value.orderType !== 'market' || (value.code === '005930' && !value.cancelProbe && (value.maxQty ?? 1) === 1), '시장가는 삼성전자 매수1회·API 취소 없음 승인만 지원합니다.').refine(value => value.orderType === 'market' || (value.maxAmount ?? 100000) <= 200000, '지정가 승인 상한은 20만원입니다.');
 const configuredApproval = z.object({ ...paperApprovalSchema.shape,
   ledgerPath: z.string().min(1), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/), code: z.string().regex(/^\d{6}$/),
   maxQty: z.int().positive().max(MAX_ORDER_QTY), maxAmount: z.int().positive().max(100000000),
   assetKind: z.enum(['stock', 'etf']), policy: oncePolicy,
-}).strict().refine(a => a.ledgerPath !== ':memory:' && (!a.policy.exchangeNotice || a.policy.exchangeNotice.date === a.date) && !!sessionBounds(a.date, a.policy.session, resolveEffectiveExchangeNotice(a.date, { policyNotice: a.policy.exchangeNotice })) &&
-  validOncePolicy(a.policy, a.orderType ?? 'limit', a.code, a.maxAmount, !!a.cancelProbe),
-  '고정한 주문 정책·거래일·잔량 취소 범위를 확인하세요.');
+}).strict().refine(a => {
+  const pinnedNotice = a.policy.exchangeNotice ?? a.exchangeNotice;
+  return (
+    a.ledgerPath !== ':memory:' &&
+    (!a.exchangeNotice || a.exchangeNotice.date === a.date) &&
+    (!a.policy.exchangeNotice || a.policy.exchangeNotice.date === a.date) &&
+    (!a.exchangeNotice || !a.policy.exchangeNotice || sameExchangeNotice(a.exchangeNotice, a.policy.exchangeNotice)) &&
+    !!sessionBounds(a.date, a.policy.session, pinnedNotice) &&
+    validOncePolicy(a.policy, a.orderType ?? 'limit', a.code, a.maxAmount, !!a.cancelProbe)
+  );
+}, '고정한 주문 정책·거래일·잔량 취소 범위를 확인하세요.');
 export const preparedApprovalSchema = z.union([paperApprovalSchema, configuredApproval]);
 export type PaperApproval = Omit<z.infer<typeof paperApprovalSchema>, 'code'> &
   { code?: string; policy?: OncePolicy; assetKind?: 'stock' | 'etf' };
@@ -151,7 +171,61 @@ export class PaperBroker {
   setRealtimeGuard(guard: (code: string) => () => void) { this.realtimeGuard = guard; }
   setAutopilotBalanceObserver(observer?: (connection: ConnectionState) => void) { this.autopilotBalanceObserver = observer; }
   setEnvExchangeNotice(notice?: ExchangeNotice) { this.envNotice = notice; }
+  private pinnedApprovalNotice(): ExchangeNotice | undefined {
+    if (!this.approval) return undefined;
+    return this.approval.policy?.exchangeNotice ?? this.approval.exchangeNotice;
+  }
+  private currentRuntimeEnvNotice(): ExchangeNotice | undefined {
+    if (process.env.KRX_EXCHANGE_NOTICE !== undefined) {
+      return configuredExchangeNotice();
+    }
+    return this.envNotice;
+  }
+  private assertApprovalNoticeConsistent() {
+    if (!this.approval) return;
+    let runtimeEnvNotice: ExchangeNotice | undefined;
+    try {
+      runtimeEnvNotice = this.currentRuntimeEnvNotice();
+    } catch {
+      throw new KisNotSent('현재 실행 환경의 KRX_EXCHANGE_NOTICE 설정이 유효하지 않아 승인 주문을 차단했습니다.');
+    }
+    const pinned = this.pinnedApprovalNotice();
+    if (runtimeEnvNotice) {
+      if (pinned) {
+        if (!sameExchangeNotice(pinned, runtimeEnvNotice)) {
+          throw new KisNotSent(
+            '승인 고정 당시 특별 개장일 공지와 현재 실행 환경의 공지가 일치하지 않습니다. 새 승인을 고정하세요.',
+          );
+        }
+      } else if (runtimeEnvNotice.date === this.approval.date) {
+        const builtin = krxSessionNotice(this.approval.date);
+        if (!builtin || !sameExchangeNotice(builtin, runtimeEnvNotice)) {
+          throw new KisNotSent(
+            '승인 고정 당시 없던 특별 개장일 공지가 실행 환경에 설정되어 주문을 차단했습니다. 새 승인을 고정하세요.',
+          );
+        }
+      }
+    }
+  }
+  private assertContractNoticeConsistent() {
+    if (!this.contract) return;
+    let runtimeEnvNotice: ExchangeNotice | undefined;
+    try {
+      runtimeEnvNotice = this.currentRuntimeEnvNotice();
+    } catch {
+      throw new KisNotSent('현재 실행 환경의 KRX_EXCHANGE_NOTICE 설정이 유효하지 않아 전략 주문을 차단했습니다.');
+    }
+    const pinned = this.contract.policy?.exchangeNotice;
+    if (runtimeEnvNotice && pinned && !sameExchangeNotice(pinned, runtimeEnvNotice)) {
+      throw new KisNotSent(
+        '전략 계약 고정 당시 특별 개장일 공지와 현재 실행 환경의 공지가 일치하지 않습니다. 새 계약을 고정하세요.',
+      );
+    }
+  }
   effectiveNoticeFor(day: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
+    if (this.approval && isoDay(day) === this.approval.date) {
+      return resolveSessionNotice(day, explicit, this.pinnedApprovalNotice());
+    }
     return resolveEffectiveExchangeNotice(day, {
       explicit,
       policyNotice: this.timingPolicy?.exchangeNotice,
@@ -202,7 +276,7 @@ export class PaperBroker {
   contractExpired() { return this.contract !== undefined && Date.now() >= Date.parse(this.contract.endsAt); }
   approvalStatus() {
     if (!this.approval) return { active: false };
-    const { ledgerPath, accountFingerprint, ...publicTerms } = this.approval;
+    const { ledgerPath, accountFingerprint, exchangeNotice: _pinnedNotice, ...publicTerms } = this.approval;
     return { active: true, ...publicTerms };
   }
   riskSnapshot(): PaperRiskSnapshot {
@@ -213,17 +287,18 @@ export class PaperBroker {
   get timingPolicy() { return this.contract?.policy ?? this.approval?.policy; }
   private checkWindow() {
     if (!this.approval) return;
+    this.assertApprovalNoticeConsistent();
     const { date, krxSession, policy } = this.approval;
-    const effectiveNotice = this.effectiveNoticeFor(date);
+    const pinnedNotice = this.pinnedApprovalNotice() ?? krxSessionNotice(date);
     if (policy) {
-      const bounds = sessionBounds(date, policy.session, effectiveNotice), now = Date.now();
+      const bounds = sessionBounds(date, policy.session, pinnedNotice), now = Date.now();
       if (!bounds || now < bounds.start || now >= bounds.end) throw new KisNotSent('고정한 KRX 실행 시간창 밖입니다.');
       return;
     }
-    if (needsSessionNotice(date) && !krxSession && !effectiveNotice) {
+    if (needsSessionNotice(date) && !krxSession && !pinnedNotice) {
       throw new KisNotSent('특별 개장일 공식 정규장 공지 확인이 필요합니다.');
     }
-    const appliedSession = krxSession ?? effectiveNotice;
+    const appliedSession = krxSession ?? pinnedNotice;
     const open = appliedSession && appliedSession.open > '09:00' ? appliedSession.open : '09:00';
     const close = appliedSession && appliedSession.close < '15:30' ? appliedSession.close : '15:30';
     const now = Date.now();
@@ -552,6 +627,7 @@ export class PaperBroker {
           if (strategy) throw new KisNotSent(this.approval ? '전략은 1회 승인 범위 밖입니다.' : '저장 전략 전송에 별도 계약이 필요합니다.');
           return;
         }
+        this.assertContractNoticeConsistent();
         const c = this.contract;
         if (!strategy || strategy.id !== c.strategyId || strategy.revision !== c.revision
           || strategy.signal !== input.side || input.code !== c.code || input.qty !== c.qty
