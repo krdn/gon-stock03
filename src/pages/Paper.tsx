@@ -1,4 +1,5 @@
 import './paper.css';
+import { PaperAutopilotCockpit } from '../components/PaperAutopilotCockpit';
 import { PaperCancellationPanel } from '../components/PaperCancellation';
 import { PaperHelpPanel } from '../components/PaperHelpPanel';
 import { RealtimeStatus } from '../components/RealtimeStatus';
@@ -82,6 +83,7 @@ type SettingsInput = { code: string; side: 'buy' | 'sell'; qty: string; price: s
 const inputPrefix = 'paper-settings-input:';
 
 const PAPER_QUICK_NAV = [
+  ['paper-autopilot', '자율 모의매매'],
   ['paper-entry', '종목·주문'],
   ['paper-broker', '계좌·당일 대조'],
   ['paper-ledger', '앱 주문 원장'],
@@ -364,7 +366,7 @@ function PaperForm() {
     const controller = new AbortController();
     void loadLedger(controller.signal);
     return () => controller.abort();
-  }, [available, realtime?.reconciledAt]);
+  }, [available, realtime?.reconciledAt, paperRisk?.unresolvedCount]);
 
   const confirmation = pending ?? draft;
   const checkedCode = pending?.code ?? (confirmed ? confirmation?.code : null) ?? code;
@@ -692,8 +694,7 @@ function PaperForm() {
     helpToggleRef.current?.focus();
   }
 
-  function handleQuickNavClick(event: React.MouseEvent<HTMLAnchorElement>, id: string) {
-    event.preventDefault();
+  function jumpToSection(id: string) {
     if (id === 'paper-backup' && backupDetailsRef.current) {
       backupDetailsRef.current.open = true;
     }
@@ -702,6 +703,26 @@ function PaperForm() {
       target.scrollIntoView({ behavior: 'auto', block: 'start' });
       target.focus({ preventScroll: true });
     }
+  }
+
+  const [cockpitJumpNonce, setCockpitJumpNonce] = useState(0);
+
+  async function jumpToUnresolvedFromCockpit() {
+    await loadLedger();
+    setCockpitJumpNonce(count => count + 1);
+  }
+
+  useEffect(() => {
+    if (cockpitJumpNonce === 0) return;
+    const frame = window.requestAnimationFrame(() => {
+      jumpToUnresolved();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [cockpitJumpNonce]);
+
+  function handleQuickNavClick(event: React.MouseEvent<HTMLAnchorElement>, id: string) {
+    event.preventDefault();
+    jumpToSection(id);
   }
 
   // 실시간 신선도 판정 (RealtimeStatus.tsx 계약과 100% 일치)
@@ -1097,6 +1118,12 @@ function PaperForm() {
           </p>
         </article>
       </section>
+
+      <PaperAutopilotCockpit
+        onJumpToSection={jumpToSection}
+        onJumpToUnresolved={jumpToUnresolvedFromCockpit}
+        unresolvedOrderCount={unresolvedCount}
+      />
 
       <div id="paper-entry" className="paper-entry paper-anchor" tabIndex={-1}>
         <Panel title="KIS 종목 조회" action={<Badge>REST · 수동 갱신</Badge>}>

@@ -48,6 +48,7 @@ export interface Workbench {
   setDemoOrderFeedback: (feedback: DemoOrderFeedback | null) => void;
   clearOrdersToast: () => void;
   refresh: () => Promise<void>;
+  syncStateAfterAction?: () => Promise<'ok' | 'restarted' | 'failed'>;
 }
 
 export const WorkbenchContext = createContext<Workbench | null>(null);
