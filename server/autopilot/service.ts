@@ -700,6 +700,7 @@ export class PaperAutopilot {
       (v): v is number => v !== null && Number.isFinite(v) && v > 0,
     );
     const verifiedOpeningCandidate = validVerified.length > 0 ? Math.max(...validVerified) : null;
+    const existingLatch = this.store.autopilotLossLatch(account, day) ?? priorLatchBeforeRefresh;
     const priorBaselineState =
       this.store.autopilotBaselineState(account, day) ?? priorBaselineStateBeforeRefresh;
 
@@ -740,6 +741,7 @@ export class PaperAutopilot {
     }
     const estimatedOpening = Math.max(
       currentEquity + morningLossEstimate,
+      existingLatch?.baselineEquity ?? 0,
       priorLatchBeforeRefresh?.baselineEquity ?? 0,
     );
 
@@ -752,19 +754,21 @@ export class PaperAutopilot {
         (o.filled > 0 || o.status === 'filled' || o.status === 'partial'),
     );
     const hasTodayExecutedTrade = hasTodayBrokerFill || hasTodayLocalFill;
-    const lacksPreOpenVerification = priorBaselineState?.preOpenVerified !== true;
+    const hasUnverifiedStandaloneLatch = existingLatch !== null && priorBaselineState === null;
 
     if (
       priorBaselineState?.unverified === true ||
       hasTodayExecutedTrade ||
-      (priorLatchBeforeRefresh !== null && lacksPreOpenVerification && hasTodayExecutedTrade)
+      hasUnverifiedStandaloneLatch
     ) {
       return {
         candidateBaseline: estimatedOpening,
         unverified: true,
         preOpenVerified: false,
         unverifiedReason:
-          'baselineUnverified: 검증된 개장·직전 거래일 마감 기준자산 자료 없이 당일 기체결 주문 내역이 존재하여 오전 손익을 역산할 수 없으므로 신규 매수를 보류하고 보호매도만 수행합니다.',
+          hasUnverifiedStandaloneLatch && !hasTodayExecutedTrade
+            ? 'baselineUnverified: 검증된 개장·직전 거래일 마감 기준자산 및 기준선 상태(autopilot_baseline_state) 없이 단독 손실 래치만 존재하여 오전 손익을 입증할 수 없으므로 신규 매수를 보류하고 보호매도만 수행합니다.'
+            : 'baselineUnverified: 검증된 개장·직전 거래일 마감 기준자산 자료 없이 당일 기체결 주문 내역이 존재하여 오전 손익을 역산할 수 없으므로 신규 매수를 보류하고 보호매도만 수행합니다.',
       };
     }
 
@@ -801,7 +805,24 @@ export class PaperAutopilot {
     const latchRow = account !== 'unconfigured' ? this.store.autopilotLossLatch(account, day) : null;
     const baselineState =
       account !== 'unconfigured' ? this.store.autopilotBaselineState(account, day) : null;
-    const baselineUnverified = baselineState?.unverified === true;
+    const hours = krxHours(day, this.notice);
+    const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
+    const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
+    const openCutoffMs =
+      Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs)
+        ? Math.min(nineAmMs, sessionOpenMs)
+        : nineAmMs;
+    const isIntradayOrLater =
+      account !== 'unconfigured' &&
+      isKrxTradingDay(day) &&
+      Number.isFinite(openCutoffMs) &&
+      nowMs >= openCutoffMs;
+    const standaloneLatchUnverified =
+      isIntradayOrLater &&
+      latchRow !== null &&
+      baselineState === null &&
+      this.resolveVerifiedOpeningBaseline(account, day) === null;
+    const baselineUnverified = baselineState?.unverified === true || standaloneLatchUnverified;
     const currentEquity = this.kis.connection().balance?.totalEquity ?? null;
     const baselineEquity = latchRow?.baselineEquity ?? null;
     const drawdown =
