@@ -2,15 +2,20 @@ import type { MorningCandidate, MorningReport } from '../shared/morning.ts';
 import {
   AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LEDGER_HARD_CAP,
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   krxTickSize,
+  stepDownKrxTicks,
+  stepUpKrxTicks,
   type PaperAutopilotOrderIntent,
   type PaperAutopilotPolicy,
 } from '../shared/paper-autopilot.ts';
+import { isKrxTradingDay } from '../shared/krx-calendar.ts';
 import { seoulDay } from './morning.ts';
-import { oncePolicy, sessionBounds, validOncePolicy, type OncePolicy } from '../shared/trading-policy.ts';
+import { krxHours, oncePolicy, sessionBounds, validOncePolicy, type ExchangeNotice, type OncePolicy } from '../shared/trading-policy.ts';
 import { DEFAULT_PAPER_MAX_QTY, MAX_ORDER_QTY, paperRecoveryInput, samePaperIntent, type PaperOrderInput, type PaperRecoveryInput } from '../shared/contracts.ts';
-import type { PaperOrder, BrokerOrder, PaperEvidence, ConnectionState, PaperRiskSnapshot, KisQuote } from '../shared/model.ts';
-import { KisClient, KisRejected, KisNotSent, koreaDate } from './kis.ts';
+import type { PaperOrder, BrokerOrder, PaperEvidence, ConnectionState, PaperRiskSnapshot, KisOrderbook, KisQuote } from '../shared/model.ts';
+import { KisClient, KisFailure, KisRejected, KisNotSent, koreaDate } from './kis.ts';
+import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
 import { Store } from './store.ts';
 import { halt } from './engine.ts';
 import { assertStrategyTerms, strategyContractSchema, type StrategyContract } from './strategy-contract.ts';
@@ -114,8 +119,14 @@ export interface AutopilotSubmitContext {
   readonly intent: PaperAutopilotOrderIntent;
   readonly assetKind: 'stock' | 'etf';
   readonly policy: PaperAutopilotPolicy;
+  readonly expectedPolicyRevision: number;
+  readonly exchangeNotice?: ExchangeNotice;
   readonly bestAsk1?: number;
   readonly exposureRoom?: number;
+  readonly entryTriggerPrice?: number;
+  readonly breakoutOnly?: boolean;
+  readonly candidateLastClose?: number;
+  readonly stopPrice?: number;
   readonly onRiskHalted?: () => void;
   readonly onUnknownOrder?: () => void;
   readonly onLossLatched?: () => void;
@@ -363,7 +374,26 @@ export class PaperBroker {
         throw new KisNotSent('재조회 현재가 주문은 계약과 동일한 매수 단가 상한을 명시해야 합니다.');
       const market = 'orderType' in input && input.orderType === 'market';
       if (this.contract && (!strategy || market !== (this.strategyOrderType === 'market'))) throw new KisNotSent('고정한 주문 방식의 전략 계약 주문만 허용됩니다.');
-      const checkAutopilotPre = () => {
+      const isAutopilotRegularSessionOpen = (ctx: AutopilotSubmitContext): boolean => {
+        const nowMs = this.kis.currentTimeMs();
+        if (seoulDay(nowMs) !== ctx.day || !isKrxTradingDay(ctx.day)) return false;
+        const hours = krxHours(ctx.day, ctx.exchangeNotice ?? this.timingPolicy?.exchangeNotice);
+        const startMs = Date.parse(`${ctx.day}T${hours.open}:00+09:00`);
+        const endMs = Date.parse(`${ctx.day}T${hours.close}:00+09:00`);
+        return Number.isFinite(startMs) && Number.isFinite(endMs) && nowMs >= startMs && nowMs < endMs;
+      };
+      const runSignalCheck = (minimumWaitMs?: number) => {
+        if (!checkSignal) return;
+        try {
+          checkSignal(minimumWaitMs);
+        } catch (err) {
+          if (autopilot && !(err instanceof KisFailure)) {
+            throw new KisNotSent(err instanceof Error ? err.message : '자율 운용 신호 검증 중단');
+          }
+          throw err;
+        }
+      };
+      const checkAutopilotPre = (stage: 'pre' | 'reserve' | 'dispatch' = 'pre') => {
         if (!autopilot) return;
         if (autopilot.capability !== AUTOPILOT_SUBMIT_CAPABILITY) {
           throw new KisNotSent('자율 모의매매 내부 권한 검증에 실패했습니다.');
@@ -377,6 +407,31 @@ export class PaperBroker {
         if (this.store.read().risk.halted) {
           autopilot.onRiskHalted?.();
           throw new KisNotSent('신규 주문 정지 상태입니다.');
+        }
+        if (!isAutopilotRegularSessionOpen(autopilot)) {
+          throw new KisNotSent('KRX 정규장 개장 시간창 밖이어서 자율 주문을 미전송 종결합니다.');
+        }
+        const latestAutopilotCfg = this.store.autopilotConfig();
+        if (
+          autopilot.policy.executionMode !== 'live_paper' ||
+          latestAutopilotCfg.policy.executionMode !== 'live_paper'
+        ) {
+          throw new KisNotSent('자율 모의매매가 shadow 모드로 전환되어 주문을 미전송 종결합니다.');
+        }
+        if (latestAutopilotCfg.revision !== autopilot.expectedPolicyRevision) {
+          throw new KisNotSent('주문 준비 중 자율 운용 정책 리비전이 변경되어 주문을 미전송 종결합니다.');
+        }
+        if (stage !== 'dispatch') {
+          const guard = this.store.checkAutopilotOrderGuard(
+            autopilot.account,
+            autopilot.day,
+            input.code,
+            autopilot.intent,
+            this.kis.currentTimeMs(),
+          );
+          if (!guard.ok) {
+            throw new KisNotSent(guard.reason);
+          }
         }
         if (input.side === 'buy' && autopilot.intent !== 'entry') {
           throw new KisNotSent('자율 모의매매 매수 의도 계약이 일치하지 않습니다.');
@@ -397,7 +452,7 @@ export class PaperBroker {
           throw new KisNotSent('지정가 주문 단가를 확인하세요.');
         }
       };
-      checkAutopilotPre();
+      checkAutopilotPre('pre');
       const existing = this.store.paperOrders().find(o => o.requestId === input.requestId);
       if (existing) {
         if (existing.strategy?.id !== strategy?.id || existing.strategy?.revision !== strategy?.revision
@@ -448,8 +503,8 @@ export class PaperBroker {
       };
       if (!autopilot && market && !this.contract && (this.approval?.orderType !== 'market' || strategy)) throw new Error('시장가 1회 승인이 없습니다.');
       if (!autopilot && this.store.realtimeRequired() && !this.realtimeGuard) throw new KisNotSent('실시간 대조 안전장치 없이 신규 주문을 실행할 수 없습니다.');
-      checkSignal?.();
-      const checkRealtime = morning || autopilot ? checkSignal : this.realtimeGuard?.(input.code);
+      runSignalCheck();
+      const checkRealtime = morning || autopilot ? runSignalCheck : this.realtimeGuard?.(input.code);
       checkContract();
       if (this.contract && !market) this.store.checkStrategyAmount(this.contract, input.price * input.qty);
       const quoteMs = (this.timingPolicy?.quoteSeconds ?? 5) * 1000;
@@ -475,7 +530,7 @@ export class PaperBroker {
         autopilot.onRiskHalted?.();
         throw new KisNotSent('신규 주문 정지 상태입니다.');
       }
-      checkSignal?.();
+      runSignalCheck();
       if (this.store.paperOrders().some(o => o.status === 'unknown')) {
         autopilot?.onUnknownOrder?.();
         throw new Error('계좌 대조 중 응답 불명 주문이 확인되었습니다.');
@@ -488,8 +543,8 @@ export class PaperBroker {
         if (ceiling === undefined && input.side === 'buy' && balance.cash - input.price < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 현금 여유가 부족합니다.');
       }
       const quoteStarted = performance.now(), quoteStartedAt = Date.now();
-      const quote = await this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true);
-      checkSignal?.();
+      let quote = await this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true);
+      runSignalCheck();
       const quoteReceived = performance.now();
       if (ceiling !== undefined) {
         if (quote.price > ceiling) throw new KisNotSent(`재조회 현재가 ${quote.price}원이 승인 단가 상한 ${ceiling}원을 초과했습니다.`);
@@ -502,13 +557,17 @@ export class PaperBroker {
       const risk = this.store.read().risk;
       if (risk.halted) {
         autopilot?.onRiskHalted?.();
+        if (autopilot) throw new KisNotSent('신규 주문 정지 상태입니다.');
         throw new Error('신규 주문 정지 상태입니다.');
       }
-      const valuationPrice = market ? quote.upper : input.price;
+      let valuationPrice = market ? quote.upper : input.price;
       const effectiveMarketCap = autopilot
         ? Math.min(autopilot.policy.maxOrderAmount, risk.maxOrder)
         : (this.contract?.maxOrderAmount ?? this.approval?.maxAmount ?? 100000);
-      if (market && (!Number.isSafeInteger(valuationPrice) || valuationPrice < quote.price || valuationPrice <= 0 || valuationPrice * input.qty > effectiveMarketCap)) throw new Error('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+      if (market && (!Number.isSafeInteger(valuationPrice) || valuationPrice < quote.price || valuationPrice <= 0 || valuationPrice * input.qty > effectiveMarketCap)) {
+        if (autopilot) throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+        throw new Error('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+      }
       const value = balance.totalEquity;
       const baseline = this.store.paperBaseline(koreaDate(), value);
       if (morning) {
@@ -588,19 +647,32 @@ export class PaperBroker {
       if (!morning && !autopilot && baseline - value >= risk.dailyLoss) throw new Error('KIS 모의 계좌 손실 한도에 도달했습니다.');
       if (this.contract?.policy && (quote.liquidation !== false || quote.lower <= 0 || quote.price < quote.lower || quote.price > quote.upper)) throw new Error('전략 시세 범위·정리매매 상태를 확인하세요.');
       if (policy && market && (quote.liquidation !== false || !Number.isSafeInteger(quote.price) || quote.lower <= 0 || quote.lower > quote.price)) throw new Error('시장가 시세·정리매매 상태를 확인하세요.');
-      if (quote.stopped) throw new Error('거래정지 종목은 주문할 수 없습니다.');
-      if (!market && (input.price < quote.lower || input.price > quote.upper)) throw new Error('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
-      const amount = valuationPrice * input.qty;
+      if (quote.stopped) {
+        if (autopilot) throw new KisNotSent('거래정지 종목은 주문할 수 없습니다.');
+        throw new Error('거래정지 종목은 주문할 수 없습니다.');
+      }
+      if (!market && (input.price < quote.lower || input.price > quote.upper)) {
+        if (autopilot) throw new KisNotSent('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
+        throw new Error('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
+      }
+      let amount = valuationPrice * input.qty;
       const effectiveMaxOrder = autopilot ? Math.min(autopilot.policy.maxOrderAmount, risk.maxOrder) : risk.maxOrder;
       if (this.approval && input.side === 'buy' && balance.cash - amount < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 현금 여유가 부족합니다.');
-      if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) throw new Error('1회 주문 한도를 초과했습니다.');
+      if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) {
+        if (autopilot) throw new KisNotSent('1회 주문 한도를 초과했습니다.');
+        throw new Error('1회 주문 한도를 초과했습니다.');
+      }
       if (market && this.contract) this.store.checkStrategyAmount(this.contract, amount);
       const holding = balance.positions.find(p => p.code === input.code);
+      let freshAutopilotBook: KisOrderbook | undefined;
       if (input.side === 'buy') {
         if ((policy?.allowPending || this.contract?.policy) && brokerOrders.some(o => o.code === input.code && o.side === 'buy' && o.remaining > 0 && (o.price <= 0 || o.cancelled))) throw new Error('기존 미체결 매수의 예약 금액을 확정할 수 없습니다.');
         const pending = brokerOrders.filter(o => o.code === input.code && o.side === 'buy' && !o.cancelled).reduce((a, o) => a + o.remaining * (o.price > 0 ? o.price : valuationPrice), 0);
         const effectiveMaxPosition = autopilot ? Math.min(autopilot.policy.maxPositionAmount, risk.maxPosition) : risk.maxPosition;
-        if ((holding?.qty ?? 0) * quote.price + pending + amount > effectiveMaxPosition) throw new Error('KIS 종목별 투자 한도를 초과했습니다.');
+        if ((holding?.qty ?? 0) * quote.price + pending + amount > effectiveMaxPosition) {
+          if (autopilot) throw new KisNotSent('KIS 종목별 투자 한도를 초과했습니다.');
+          throw new Error('KIS 종목별 투자 한도를 초과했습니다.');
+        }
         if (autopilot) {
           if (autopilot.exposureRoom !== undefined && amount > autopilot.exposureRoom) {
             throw new KisNotSent('업종·기초자산 합산 노출 한도를 초과하여 신규 매수를 보류합니다.');
@@ -614,39 +686,139 @@ export class PaperBroker {
           }
           const latchRow = this.store.autopilotLossLatch(autopilot.account, autopilot.day);
           const refBaseline = latchRow?.baselineEquity ?? value;
-          const totalOpenBuyReserve = brokerOrders
-            .filter((o) => o.side === 'buy' && o.remaining > 0 && !o.cancelled)
-            .reduce((sum, o) => sum + o.remaining * (o.price > 0 ? o.price : valuationPrice), 0);
-          const minCashReserve = Math.ceil(refBaseline * (autopilot.policy.minCashReservePct / 100));
+          const allLocalOrders = this.store.paperOrders();
+          const claimsByReq = this.store.autopilotClaimsByRequestId(autopilot.account);
+          let totalOpenBuyReserve = 0;
+          for (const o of brokerOrders) {
+            if (o.side !== 'buy' || o.remaining <= 0 || o.cancelled) continue;
+            if (o.price > 0) {
+              totalOpenBuyReserve += o.remaining * o.price;
+            } else {
+              const matchedLocal = allLocalOrders.find(
+                (loc) =>
+                  loc.brokerId !== undefined &&
+                  sameId(loc.brokerId, o.brokerId) &&
+                  (!loc.organization || sameId(loc.organization, o.organization)) &&
+                  matches(loc, o),
+              );
+              const claim = matchedLocal ? claimsByReq.get(matchedLocal.requestId) : undefined;
+              if (!matchedLocal || !claim || !Number.isFinite(claim.reservedAmount) || claim.reservedAmount <= 0) {
+                throw new KisNotSent(
+                  '예약 금액을 확정할 수 없는 외부 미체결 시장가 매수 주문이 존재하여 신규 매수를 안전 보류합니다.',
+                );
+              }
+              totalOpenBuyReserve += Math.ceil(
+                claim.reservedAmount * (o.remaining / Math.max(1, matchedLocal.qty)),
+              );
+            }
+          }
+          const effectiveMinCashReservePct = Math.max(
+            AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+            autopilot.policy.minCashReservePct,
+          );
+          const minCashReserve = Math.ceil(refBaseline * (effectiveMinCashReservePct / 100));
           if (balance.cash - totalOpenBuyReserve - amount < minCashReserve) {
             throw new KisNotSent('최소 예비현금 비율을 유지하기 위해 신규 매수를 보류합니다.');
           }
         }
         const power = await this.kis.buyingPower(input.code, market ? (autopilot ? quote.upper : quote.price) : input.price);
         if (this.approval && power.cash - amount < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 미수 없는 현금 여유가 부족합니다.');
-        if (input.qty > power.qty || amount > power.cash) throw new Error('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
+        if (input.qty > power.qty || amount > power.cash) {
+          if (autopilot) throw new KisNotSent('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
+          throw new Error('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
+        }
       } else {
         const reserved = brokerOrders.filter(o => o.code === input.code && o.side === 'sell' && !o.cancelled).reduce((a, o) => a + o.remaining, 0);
         const sellableCap = holding?.sellable !== undefined ? Math.min(holding.sellable, (holding.qty ?? 0) - reserved) : (holding?.qty ?? 0) - reserved;
-        if (((this.contract || policy) && input.qty > (holding?.sellable ?? 0)) || (autopilot && input.qty > sellableCap) || input.qty > (holding?.qty ?? 0) - reserved) throw new Error('KIS 매도 가능 보유 수량이 부족합니다.');
+        if (((this.contract || policy) && input.qty > (holding?.sellable ?? 0)) || (autopilot && input.qty > sellableCap) || input.qty > (holding?.qty ?? 0) - reserved) {
+          if (autopilot) throw new KisNotSent('KIS 매도 가능 보유 수량이 부족합니다.');
+          throw new Error('KIS 매도 가능 보유 수량이 부족합니다.');
+        }
+      }
+      if (autopilot && (input.side === 'buy' || !market)) {
+        checkAutopilotPre('pre');
+        runSignalCheck();
+        if (this.kis.currentTimeMs() - Date.parse(quote.receivedAt) > MAX_ORDERBOOK_AGE_MS) {
+          quote = await this.kis.quote(input.code, 'identified');
+        }
+        freshAutopilotBook = await this.kis.orderbook(input.code, true);
+        const freshBookCheck = validateOrderbookForExecution({
+          orderbook: freshAutopilotBook,
+          quote,
+          kind: autopilot.assetKind,
+          policy: autopilot.policy,
+          nowMs: this.kis.currentTimeMs(),
+          side: input.side,
+        });
+        if (!freshBookCheck.ok) {
+          throw new KisNotSent(freshBookCheck.reason);
+        }
+        valuationPrice = market ? quote.upper : input.price;
+        amount = valuationPrice * input.qty;
+        if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) {
+          throw new KisNotSent('재검증된 1회 주문 한도를 초과하여 자율 주문을 보류합니다.');
+        }
+        if (input.side === 'buy') {
+          if (!market) {
+            const maxSlip = stepUpKrxTicks(
+              freshBookCheck.ask1.price,
+              autopilot.policy.maxSlippageTicks,
+              autopilot.assetKind,
+            );
+            const upperCap = quote.upper - quote.tickSize - 1;
+            const maxAllowed = Math.min(maxSlip, upperCap);
+            const coverDepth = freshAutopilotBook.asks
+              .filter((l) => l.price <= input.price && l.qty > 0)
+              .reduce((s, l) => s + l.qty, 0);
+            if (
+              input.price > maxAllowed ||
+              freshBookCheck.ask1.price > input.price ||
+              coverDepth < input.qty
+            ) {
+              throw new KisNotSent(
+                '전송 직전 매도 호가가 허용 슬리피지 밖으로 이동했거나 호가 깊이가 부족하여 신규 매수를 보류합니다.',
+              );
+            }
+          }
+        } else if (!market) {
+          const minSlip = stepDownKrxTicks(
+            freshBookCheck.bid1.price,
+            autopilot.policy.maxSlippageTicks,
+            autopilot.assetKind,
+          );
+          const minAllowed = Math.max(quote.lower, minSlip);
+          const coverBidDepth = freshAutopilotBook.bids
+            .filter((l) => l.price >= input.price && l.qty > 0)
+            .reduce((s, l) => s + l.qty, 0);
+          if (
+            input.price < minAllowed ||
+            freshBookCheck.bid1.price < input.price ||
+            coverBidDepth < input.qty
+          ) {
+            throw new KisNotSent(
+              '전송 직전 매수 호가가 허용 슬리피지 밖으로 이동했거나 호가 깊이가 부족하여 지정가 매도를 보류합니다.',
+            );
+          }
+        }
       }
       const latestRisk = this.store.read().risk;
       if (latestRisk.halted || JSON.stringify(risk) !== JSON.stringify(latestRisk)) {
         if (latestRisk.halted) autopilot?.onRiskHalted?.();
+        if (autopilot) throw new KisNotSent('검증 중 위험 설정이 바뀌어 주문을 미전송 종결합니다.');
         throw new Error('검증 중 위험 설정이 바뀌었습니다. 다시 확인하세요.');
       }
       const local: PaperOrder = { ...input, ...(ceiling !== undefined && {priceCeiling:ceiling}), ...(strategy ? { strategy } : {}), createdAt: new Date(autopilot ? this.kis.currentTimeMs() : Date.now()).toISOString(), tradeDate: autopilot ? this.kis.currentKstDate() : koreaDate(), status: 'sending', filled: 0, remaining: input.qty, message: 'KIS 모의 전송 중' };
-      if (!this.contract) checkSignal?.(this.kis.minimumRequestWaitMs());
+      if (!this.contract) runSignalCheck(this.kis.minimumRequestWaitMs());
       if (this.approval && !claimed) {
         this.checkWindow();
         this.store.claimPaperRun();
         claimed = true;
       }
       this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
-        checkMorning();checkSignal?.(this.kis.minimumRequestWaitMs());this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
+        checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs());this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
       } : autopilot ? () => {
-        checkAutopilotPre();
-        checkSignal?.(this.kis.minimumRequestWaitMs());
+        checkAutopilotPre('reserve');
+        runSignalCheck(this.kis.minimumRequestWaitMs());
         const latestOrders = this.store.paperOrders();
         if (latestOrders.some(o => o.requestId === local.requestId || ['unknown', 'sending'].includes(o.status))) {
           throw new KisNotSent('중복 또는 미해결 주문이 존재하여 자율 예약을 차단했습니다.');
@@ -667,6 +839,11 @@ export class PaperBroker {
           }
         }
         try {
+          this.store.incrementAutopilotDailyAttempt(autopilot.account, autopilot.day, local.createdAt);
+        } catch (err) {
+          throw new KisNotSent(err instanceof Error ? err.message : '일일 자율 발주 상한 초과');
+        }
+        try {
           this.store.reserveAutopilotClaim({
             signalKey: autopilot.signalKey,
             requestId: local.requestId,
@@ -682,16 +859,18 @@ export class PaperBroker {
           throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 중복 요청입니다.');
         }
       } : this.contract && (() => {
-        checkSignal?.(this.kis.minimumRequestWaitMs());
+        runSignalCheck(this.kis.minimumRequestWaitMs());
         checkRealtime?.();
         checkContract();
       }), amount);
       this.riskOrders = null;
       let definitelyUnsent=false;
+      let rejectedByBroker=false;
+      let rateLimitTriggered=false;
       try {
         const beforeDispatch = () => {
           try { this.checkInstrument?.(); } catch (err) { throw new KisNotSent((err as Error).message); }
-          checkAutopilotPre();
+          checkAutopilotPre('dispatch');
           checkMorning();
           checkManualQuantity();
           const currentRisk = this.store.read().risk;
@@ -699,10 +878,16 @@ export class PaperBroker {
             if (currentRisk.halted) autopilot?.onRiskHalted?.();
             throw new KisNotSent('전송 직전 위험 설정 변경으로 주문을 보내지 않았습니다.');
           }
-          checkSignal?.();
+          runSignalCheck();
           checkRealtime?.();
           checkContract();
           this.checkWindow();
+          if (autopilot && freshAutopilotBook) {
+            const bookAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(freshAutopilotBook.observedAt);
+            if (!Number.isFinite(bookAgeAtDispatch) || bookAgeAtDispatch < -500 || bookAgeAtDispatch > MAX_ORDERBOOK_AGE_MS) {
+              throw new KisNotSent('전송 직전 호가창 유효기간(2초)이 만료되어 자율 주문을 미전송 종결합니다.');
+            }
+          }
           if ((this.approval || this.contract?.policy) && (performance.now() - quoteReceived > quoteMs || Date.now() - Date.parse(quote.receivedAt) > quoteMs || Date.now() < Date.parse(quote.receivedAt))) throw new KisNotSent(`승인된 시세의 ${quoteMs / 1000}초 유효기간이 지났습니다.`);
         };
         const receipt = await this.kis.submit(input, checkRequestWindow => {
@@ -715,6 +900,8 @@ export class PaperBroker {
         Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
       } catch (error) {
         definitelyUnsent=error instanceof KisNotSent || error instanceof KisRejected;
+        rejectedByBroker=error instanceof KisRejected;
+        rateLimitTriggered=error instanceof KisFailure && error.kind === 'rate-limit';
         if((morning || autopilot) && error instanceof KisNotSent) local.notSent=true;
         local.status = error instanceof KisRejected || error instanceof KisNotSent ? 'rejected' : 'unknown';
         local.message = error instanceof Error ? error.message : '주문 응답 불명';
@@ -723,8 +910,28 @@ export class PaperBroker {
         }
       }
       this.store.savePaper(local, { actor: 'system', action: 'response', before: 'sending' }, undefined, morning && definitelyUnsent ? ()=>this.store.releaseUnsentMorning(local.requestId,morning.account,local.tradeDate.replace(/^(....)(..)(..)$/, '$1-$2-$3'),morning.report,local.code) : autopilot ? () => {
-        if (definitelyUnsent) this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
-        else this.store.updateAutopilotClaimStatus(local.requestId, local.status);
+        if (definitelyUnsent) {
+          if (rejectedByBroker) {
+            this.store.recordAutopilotOrderRejection({
+              account: autopilot.account,
+              day: autopilot.day,
+              code: local.code,
+              intent: autopilot.intent,
+              isRateLimit: rateLimitTriggered,
+              reason: local.message,
+              nowMs: this.kis.currentTimeMs(),
+            });
+          } else if (rateLimitTriggered) {
+            this.store.recordAutopilotRateLimitCooldown(
+              autopilot.account,
+              autopilot.day,
+              this.kis.currentTimeMs(),
+            );
+          }
+          this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
+        } else {
+          this.store.updateAutopilotClaimStatus(local.requestId, local.status);
+        }
       } : undefined);
       return local;
       } finally {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { PaperOrderInput } from '../../shared/contracts.ts';
 import type { BrokerOrder, KisOrderbook, KisQuote, Risk } from '../../shared/model.ts';
 import {
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   krxTickSize,
   stepDownKrxTicks,
   stepUpKrxTicks,
@@ -201,6 +202,8 @@ export interface BuyPlanningParams {
   brokerOrders: readonly BrokerOrder[];
   candidateBudget: number;
   exposureRoom: number;
+  /** 로컬 autopilot_claims 등에서 확인된 미체결 시장가 매수 주문의 잔여 예약 금액 매핑 (키: 정규화된 brokerId 또는 requestId). */
+  knownMarketBuyReserves?: ReadonlyMap<string, number>;
   fetchBuyingPower: (code: string, unitPrice: number) => Promise<{ qty: number; cash: number }>;
 }
 
@@ -248,6 +251,23 @@ export async function planAutopilotBuyOrder(
     return { ok: false, reasonCode: 'MAX_POSITIONS_REACHED', reason: '동시 보유 종목 수 한도에 도달했습니다.' };
   }
 
+  if (
+    !Number.isFinite(candidateBudget) ||
+    candidateBudget <= 0 ||
+    !Number.isFinite(exposureRoom) ||
+    exposureRoom <= 0 ||
+    !Number.isFinite(baselineEquity) ||
+    baselineEquity < 0 ||
+    !Number.isFinite(balanceCash) ||
+    balanceCash <= 0
+  ) {
+    return {
+      ok: false,
+      reasonCode: 'INSUFFICIENT_BUDGET_OR_RESERVE',
+      reason: '배정된 후보 예산 또는 가용 노출·현금 한도가 0원 이하이거나 유효하지 않아 신규 매수를 보류합니다.',
+    };
+  }
+
   const check = validateOrderbookForExecution({
     orderbook,
     quote,
@@ -260,16 +280,41 @@ export async function planAutopilotBuyOrder(
     return { ok: false, reasonCode: check.reasonCode, reason: check.reason };
   }
 
+  const normalizeBrokerKey = (rawId: string) => rawId.replace(/^0+(?=\d)/, '');
   const effectiveMaxOrder = Math.min(policy.maxOrderAmount, risk.maxOrder);
   const effectiveMaxPosition = Math.min(policy.maxPositionAmount, risk.maxPosition);
-  const pendingSymbolBuy = brokerOrders
-    .filter((o) => o.code === code && o.side === 'buy' && o.remaining > 0 && !o.cancelled)
-    .reduce((sum, o) => sum + o.remaining * (o.price > 0 ? o.price : quote.upper), 0);
-  const totalOpenBuyReserve = brokerOrders
-    .filter((o) => o.side === 'buy' && o.remaining > 0 && !o.cancelled)
-    .reduce((sum, o) => sum + o.remaining * (o.price > 0 ? o.price : quote.upper), 0);
 
-  const minCashReserve = Math.ceil(baselineEquity * (policy.minCashReservePct / 100));
+  let pendingSymbolBuy = 0;
+  let totalOpenBuyReserve = 0;
+  for (const o of brokerOrders) {
+    if (o.side !== 'buy' || o.remaining <= 0 || o.cancelled) continue;
+    let orderReserve = 0;
+    if (o.price > 0) {
+      orderReserve = o.remaining * o.price;
+    } else {
+      const knownReserve =
+        params.knownMarketBuyReserves?.get(normalizeBrokerKey(o.brokerId)) ??
+        params.knownMarketBuyReserves?.get(o.brokerId);
+      if (knownReserve === undefined || !Number.isFinite(knownReserve) || knownReserve <= 0) {
+        return {
+          ok: false,
+          reasonCode: 'UNVALUED_OPEN_MARKET_BUY',
+          reason: '예약 금액을 확정할 수 없는 외부 미체결 시장가 매수 주문이 존재하여 신규 매수를 안전 보류합니다.',
+        };
+      }
+      orderReserve = Math.ceil(knownReserve);
+    }
+    totalOpenBuyReserve += orderReserve;
+    if (o.code === code) {
+      pendingSymbolBuy += orderReserve;
+    }
+  }
+
+  const effectiveMinCashReservePct = Math.max(
+    AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+    policy.minCashReservePct,
+  );
+  const minCashReserve = Math.ceil(baselineEquity * (effectiveMinCashReservePct / 100));
   const cashAfterReserve = Math.max(0, balanceCash - totalOpenBuyReserve - minCashReserve);
   const conservativeHoldingVal = heldQty * Math.max(quote.price, check.ask1.price);
   const positionRoom = Math.max(0, effectiveMaxPosition - conservativeHoldingVal - pendingSymbolBuy);
@@ -279,9 +324,9 @@ export async function planAutopilotBuyOrder(
     positionRoom,
     exposureRoom,
     cashAfterReserve,
-    candidateBudget > 0 ? candidateBudget : effectiveMaxOrder,
+    candidateBudget,
   );
-  if (rawBudget <= 0) {
+  if (!Number.isFinite(rawBudget) || rawBudget <= 0) {
     return {
       ok: false,
       reasonCode: 'INSUFFICIENT_BUDGET_OR_RESERVE',

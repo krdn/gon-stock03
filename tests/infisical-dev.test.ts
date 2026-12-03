@@ -289,13 +289,21 @@ test('scripts/dev.ts uses machine auth file without invoking CLI and handles mac
           return { status: null, error: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }) };
         }
         if (path === '/kis') {
-          return { status: mode === 'cli-fail' ? 1 : 0, stdout: JSON.stringify(kis) };
+          assert.deepEqual(args, ['secrets-manager', 'secrets', 'get', 'KIS_APP_KEY', 'KIS_APP_SECRET',
+            'KIS_CANO', 'KIS_ACNT_PRDT_CD', 'KIS_HTS_ID', '--env', 'dev', '--path', '/kis', '-o', 'json', '--silent']);
+          const kisPayload = mode === 'cli-kis-hts'
+            ? [...kis, { secretKey: 'KIS_HTS_ID', secretValue: 'fixture-cli-hts' }]
+            : [...kis, { secretKey: 'KIS_HTS_ID', secretValue: '*not found*' }];
+          return { status: mode === 'cli-fail' ? 1 : 0, stdout: JSON.stringify(kisPayload) };
         }
-        assert.deepEqual(args, ['secrets-manager', 'secrets', 'get', 'OPENDART_API_KEY',
+        assert.deepEqual(args, ['secrets-manager', 'secrets', 'get', 'OPENDART_API_KEY', 'KIS_HTS_ID',
           '--projectId', 'custom-project', '--env', 'dev', '--path', '/custom', '-o', 'json', '--silent']);
         assert.deepEqual(options, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 });
-        const record = mode === 'cli-missing' ? { ...dart, secretValue: '*not found*' } : dart;
-        return { status: 0, stdout: mode === 'cli-json' ? 'fixture-invalid' : JSON.stringify([record]) };
+        const dartRecord = mode === 'cli-missing' ? { ...dart, secretValue: '*not found*' } : dart;
+        const htsRecord = mode === 'cli-ok'
+          ? { secretKey: 'KIS_HTS_ID', secretValue: 'fixture-stock-hts' }
+          : { secretKey: 'KIS_HTS_ID', secretValue: '*not found*' };
+        return { status: 0, stdout: mode === 'cli-json' ? 'fixture-invalid' : JSON.stringify([dartRecord, htsRecord]) };
       };
       globalThis.fetch = async input => {
         const url = new URL(input);
@@ -320,6 +328,9 @@ test('scripts/dev.ts uses machine auth file without invoking CLI and handles mac
           assert.equal(env.KIS_APP_SECRET, 'fixture-secret');
           assert.equal(env.KIS_CANO, '12345678');
           assert.equal(env.KIS_ACNT_PRDT_CD, '01');
+          if (process.env.EXPECT_HTS !== undefined) {
+            assert.equal(env.KIS_HTS_ID, process.env.EXPECT_HTS || undefined);
+          }
         } else {
           assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_')));
         }
@@ -363,13 +374,14 @@ test('scripts/dev.ts uses machine auth file without invoking CLI and handles mac
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stderr, '');
     }
-    for (const mode of ['cli-ok', 'cli-json', 'cli-missing', 'cli-fail']) {
+    for (const mode of ['cli-ok', 'cli-kis-hts', 'cli-json', 'cli-missing', 'cli-fail']) {
       const failed = mode === 'cli-fail';
       const result = runDev({ MODE: mode, INFISICAL_AUTH_FILE: '',
         INFISICAL_STOCK_PROJECT_ID: ' custom-project ', INFISICAL_STOCK_PATH: ' /custom ',
         EXPECT_CLI_COUNT: failed ? '1' : '2', EXPECT_INJECTED: failed ? '0' : '1',
         EXPECT_PATHS: JSON.stringify(failed ? ['/kis'] : ['/kis', '/custom']),
-        EXPECT_DART: mode === 'cli-ok' ? 'fixture-dart' : undefined,
+        EXPECT_DART: mode === 'cli-ok' || mode === 'cli-kis-hts' ? 'fixture-dart' : undefined,
+        EXPECT_HTS: mode === 'cli-kis-hts' ? 'fixture-cli-hts' : mode === 'cli-ok' ? 'fixture-stock-hts' : '',
       });
       assert.equal(result.status, 0, result.stderr);
       if (!failed) assert.equal(result.stderr, '');

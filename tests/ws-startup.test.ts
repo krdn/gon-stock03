@@ -18,11 +18,12 @@ const vault = ['fixture-app','fixture-secret','12345678','01'];
 cp.spawnSync = (command, args, options) => {
   lookups++;
   assert.equal(command, 'infisical');
-  assert.deepEqual(args, ['secrets-manager','secrets','get', ...keys,'--env','dev','--path','/kis','-o','json','--silent']);
+  assert.deepEqual(args, ['secrets-manager','secrets','get', ...keys, 'KIS_HTS_ID', '--env','dev','--path','/kis','-o','json','--silent']);
   assert.deepEqual(options.stdio, ['ignore','pipe','ignore']);
   const mode = process.env.LOOKUP_FIXTURE;
   assert.ok(mode, 'unexpected Infisical lookup');
   const records = keys.map((secretKey, i) => ({ secretKey, secretValue: vault[i] }));
+  records.push({ secretKey: 'KIS_HTS_ID', secretValue: process.env.VAULT_HTS_ID ?? 'fixture-hts' });
   records.push({ secretKey: 'KIS_STRATEGY_CONTRACT', secretValue: 'unexpected-contract' });
   if (mode === 'partial') records.splice(3, 1);
   if (mode === 'nul') records[0].secretValue += String.fromCharCode(0);
@@ -158,18 +159,20 @@ for (const overrides of [{ KIS_HTS_ID: ' ' }, { KIS_WS_SESSION: '' }]) {
   });
 }
 
-test('--realtime 실행 시 loadDevCredentials를 먼저 호출해 Infisical 자격증명으로 접속키를 발급한다', () => {
+test('--realtime 실행 시 loadDevCredentials를 먼저 호출해 Infisical CLI 자격증명과 KIS_HTS_ID로 접속키를 발급한다', () => {
   const result = run('success', {
     LOOKUP_FIXTURE: 'success',
+    VAULT_HTS_ID: 'fixture-cli-hts',
     OPENDART_API_KEY: 'fixture-shell',
     KIS_APP_KEY: '',
     KIS_APP_SECRET: '',
     KIS_CANO: '',
     KIS_ACNT_PRDT_CD: '',
+    KIS_HTS_ID: '',
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /AUTH_REQUEST/);
   assert.match(result.stdout, /CHILD dev:server/);
   assert.match(result.stdout, /CHILD dev:web/);
-  assert.doesNotMatch(result.stdout + result.stderr, /fixture-approval|fixture-secret|stale-approval/);
+  assert.doesNotMatch(result.stdout + result.stderr, /fixture-approval|fixture-secret|stale-approval|fixture-cli-hts/);
 });

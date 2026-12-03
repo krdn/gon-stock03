@@ -51,7 +51,7 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv) {
 
   console.info('Infisical에서 KIS 모의 계좌 설정을 불러오는 중입니다.');
   const cliArgs = [
-    'secrets-manager', 'secrets', 'get', ...kisVariables, '--env', 'dev', '--path', '/kis', '-o', 'json', '--silent',
+    'secrets-manager', 'secrets', 'get', ...kisVariables, 'KIS_HTS_ID', '--env', 'dev', '--path', '/kis', '-o', 'json', '--silent',
   ];
   let result = spawnSync('infisical', cliArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
   const isTimeout = (res: typeof result) => (res.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
@@ -72,13 +72,13 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv) {
   if (result.status === 0) {
     try {
       const records = z.array(secretRecordSchema).parse(JSON.parse(result.stdout));
-      const applied = applyKisRecords(env, records);
+      const applied = applyKisRecords(env, records.filter(record => !optionalVariables.some(k => k === record.secretKey) || record.secretValue !== '*not found*'));
       if (applied.ok) {
-        if (primarySucceeded && !env.OPENDART_API_KEY?.trim()) {
+        if (primarySucceeded && optionalVariables.some(key => !env[key]?.trim())) {
           const target = resolveStockTarget(env);
           try {
             const stock = spawnSync('infisical', [
-              'secrets-manager', 'secrets', 'get', 'OPENDART_API_KEY', '--projectId', target.projectId,
+              'secrets-manager', 'secrets', 'get', ...optionalVariables, '--projectId', target.projectId,
               '--env', 'dev', '--path', target.secretPath, '-o', 'json', '--silent',
             ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
             if (stock.status === 0 && stock.stdout) {

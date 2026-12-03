@@ -4,6 +4,7 @@ import { addDays, type MasterInstrument, type StoredBar } from '../../shared/mar
 import type { ConnectionState } from '../../shared/model.ts';
 import { matchCandidateCodesInText, type MorningItem, type MorningReport } from '../../shared/morning.ts';
 import {
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   MAX_AUTOPILOT_WS_SUBSCRIPTIONS,
   type PaperAutopilotCandidate,
   type PaperAutopilotPolicy,
@@ -631,7 +632,11 @@ export async function buildAutopilotSignalBook(
 
   const totalEquity = connection.balance?.totalEquity ?? 0;
   const availableCash = connection.balance?.cash ?? 0;
-  const minCashReserve = Math.ceil(totalEquity * (policy.minCashReservePct / 100));
+  const effectiveMinCashReservePct = Math.max(
+    AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+    policy.minCashReservePct,
+  );
+  const minCashReserve = Math.ceil(totalEquity * (effectiveMinCashReservePct / 100));
   const deployablePool = Math.floor(
     Math.max(0, availableCash - minCashReserve) * (cautiousMacro ? 0.5 : 1),
   );
@@ -730,7 +735,7 @@ export async function buildAutopilotSignalBook(
       maxOrderAmount: policy.maxOrderAmount,
       maxPositionAmount: policy.maxPositionAmount,
       maxPositions: policy.maxPositions,
-      minCashReservePct: policy.minCashReservePct,
+      minCashReservePct: effectiveMinCashReservePct,
       stopLossPct: policy.stopLossPct,
       takeProfitPct: policy.takeProfitPct,
       useChandelierTrail: policy.useChandelierTrail,

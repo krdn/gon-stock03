@@ -1,6 +1,10 @@
 import type { SyncRun } from '../shared/market-data.ts';
 import type { MorningReport } from '../shared/morning.ts';
 import {
+  AUTOPILOT_DAILY_ATTEMPT_CAP,
+  AUTOPILOT_MAX_REJECTS_PER_INTENT,
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+  AUTOPILOT_REJECT_BACKOFF_MS,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   MAX_AUTOPILOT_EVENTS,
   paperAutopilotDailyCloseSchema,
@@ -119,7 +123,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, baseline_equity REAL NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_events (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS autopilot_events_account_created ON autopilot_events(account, created_at DESC);
-      CREATE TABLE IF NOT EXISTS autopilot_daily_close (account TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));`);
+      CREATE TABLE IF NOT EXISTS autopilot_daily_close (account TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));
+      CREATE TABLE IF NOT EXISTS autopilot_reject_guard (account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, intent TEXT NOT NULL, reject_count INTEGER NOT NULL DEFAULT 0, cooldown_until_ms INTEGER NOT NULL DEFAULT 0, last_reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(account, day, code, intent));
+      CREATE TABLE IF NOT EXISTS autopilot_daily_quota (account TEXT NOT NULL, day TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, rate_limit_until_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));`);
     this.db.prepare('INSERT OR IGNORE INTO workspace VALUES (1, 1, ?)').run(JSON.stringify(initialState()));
     const row = this.db.prepare('SELECT schema_version FROM workspace WHERE id=1').get();
     if (row?.schema_version !== 1) throw new Error('지원하지 않는 저장 형식입니다. 원본 DB를 보존하세요.');
@@ -734,6 +740,9 @@ export class Store {
         }
       }
       this.db.prepare('INSERT INTO paper_orders (request_id,body) VALUES (?,?) ON CONFLICT(request_id) DO UPDATE SET body=excluded.body').run(order.requestId, JSON.stringify(order));
+      if (audit?.action === 'reconcile' || audit?.action === 'recovery-confirm') {
+        this.updateAutopilotClaimStatus(order.requestId, order.status);
+      }
       if(audit?.action==='response') checkReservation?.();
       if (audit) this.appendPaperAudit({ ...audit, requestId: order.requestId, after: order.status });
       this.db.exec('COMMIT');
@@ -779,7 +788,17 @@ export class Store {
       armed?: unknown;
       armedAt?: unknown;
     };
-    const policy = paperAutopilotPolicySchema.parse(parsed.policy ?? {});
+    const rawPolicyObj =
+      parsed.policy && typeof parsed.policy === 'object' && !Array.isArray(parsed.policy)
+        ? (parsed.policy as Record<string, unknown>)
+        : {};
+    const normalizedPolicyInput =
+      typeof rawPolicyObj.minCashReservePct === 'number' &&
+      Number.isFinite(rawPolicyObj.minCashReservePct) &&
+      rawPolicyObj.minCashReservePct < AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT
+        ? { ...rawPolicyObj, minCashReservePct: AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT }
+        : rawPolicyObj;
+    const policy = paperAutopilotPolicySchema.parse(normalizedPolicyInput);
     return {
       revision: Number(row.revision),
       policy,
@@ -922,6 +941,189 @@ export class Store {
       .all(account, day)
       .map((r) => String(r.request_id));
   }
+  autopilotClaimsByRequestId(
+    account: string,
+  ): Map<string, { reservedAmount: number; status: string; code: string; side: string }> {
+    const rows = this.db
+      .prepare('SELECT request_id, reserved_amount, status, code, side FROM autopilot_claims WHERE account=?')
+      .all(account);
+    const out = new Map<string, { reservedAmount: number; status: string; code: string; side: string }>();
+    for (const row of rows) {
+      out.set(String(row.request_id), {
+        reservedAmount: Number(row.reserved_amount),
+        status: String(row.status),
+        code: String(row.code),
+        side: String(row.side),
+      });
+    }
+    return out;
+  }
+  checkAutopilotOrderGuard(
+    account: string,
+    day: string,
+    code: string,
+    intent: PaperAutopilotOrderIntent,
+    nowMs: number,
+  ):
+    | { ok: true }
+    | {
+        ok: false;
+        reasonCode: 'RATE_LIMIT_COOLDOWN' | 'DAILY_ATTEMPT_CAP' | 'MAX_REJECTS_REACHED' | 'REJECT_COOLDOWN';
+        reason: string;
+      } {
+    const quotaRow = this.db
+      .prepare('SELECT attempt_count, rate_limit_until_ms FROM autopilot_daily_quota WHERE account=? AND day=?')
+      .get(account, day);
+    if (quotaRow) {
+      const rateLimitUntil = Number(quotaRow.rate_limit_until_ms ?? 0);
+      if (nowMs < rateLimitUntil) {
+        const remainSec = Math.max(1, Math.ceil((rateLimitUntil - nowMs) / 1_000));
+        return {
+          ok: false,
+          reasonCode: 'RATE_LIMIT_COOLDOWN',
+          reason: `KIS 호출 제한 공용 쿨다운(${remainSec}초 남음) 동안 자율 재발주를 보류합니다.`,
+        };
+      }
+      const attempts = Number(quotaRow.attempt_count ?? 0);
+      if (attempts >= AUTOPILOT_DAILY_ATTEMPT_CAP) {
+        return {
+          ok: false,
+          reasonCode: 'DAILY_ATTEMPT_CAP',
+          reason: `당일 자율 발주 시도 상한(${AUTOPILOT_DAILY_ATTEMPT_CAP}회)에 도달하여 원장 보호를 위해 추가 발주를 차단합니다.`,
+        };
+      }
+    }
+    const rejectRow = this.db
+      .prepare(
+        'SELECT reject_count, cooldown_until_ms FROM autopilot_reject_guard WHERE account=? AND day=? AND code=? AND intent=?',
+      )
+      .get(account, day, code, intent);
+    if (rejectRow) {
+      const rejectCount = Number(rejectRow.reject_count ?? 0);
+      const cooldownUntil = Number(rejectRow.cooldown_until_ms ?? 0);
+      if (rejectCount >= AUTOPILOT_MAX_REJECTS_PER_INTENT) {
+        return {
+          ok: false,
+          reasonCode: 'MAX_REJECTS_REACHED',
+          reason: `당일 동일 종목·의도(${code}/${intent}) 거부 상한(${AUTOPILOT_MAX_REJECTS_PER_INTENT}회) 도달로 자동 재발주를 차단했습니다.`,
+        };
+      }
+      if (nowMs < cooldownUntil) {
+        const remainSec = Math.max(1, Math.ceil((cooldownUntil - nowMs) / 1_000));
+        return {
+          ok: false,
+          reasonCode: 'REJECT_COOLDOWN',
+          reason: `직전 주문 거부 백오프 쿨다운(${remainSec}초 남음 · 누적 ${rejectCount}회) 동안 자동 재발주를 보류합니다.`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+  incrementAutopilotDailyAttempt(account: string, day: string, nowIso: string): number {
+    // savePaper('sending')의 BEGIN IMMEDIATE 트랜잭션 내부에서 호출된다.
+    const existing = this.db
+      .prepare('SELECT attempt_count FROM autopilot_daily_quota WHERE account=? AND day=?')
+      .get(account, day);
+    const prev = existing ? Number(existing.attempt_count) : 0;
+    if (prev >= AUTOPILOT_DAILY_ATTEMPT_CAP) {
+      throw new Error(`당일 자율 발주 시도 상한(${AUTOPILOT_DAILY_ATTEMPT_CAP}회)에 도달했습니다.`);
+    }
+    const next = prev + 1;
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_daily_quota (account, day, attempt_count, rate_limit_until_ms, updated_at)
+         VALUES (?, ?, ?, 0, ?)
+         ON CONFLICT(account, day) DO UPDATE SET attempt_count=excluded.attempt_count, updated_at=excluded.updated_at`,
+      )
+      .run(account, day, next, nowIso);
+    return next;
+  }
+  recordAutopilotOrderRejection(params: {
+    account: string;
+    day: string;
+    code: string;
+    intent: PaperAutopilotOrderIntent;
+    isRateLimit: boolean;
+    reason: string;
+    nowMs: number;
+  }): { rejectCount: number; cooldownUntilMs: number } {
+    // savePaper('response')의 BEGIN IMMEDIATE 트랜잭션 내부 또는 단독으로 호출 가능하다.
+    const nowIso = new Date(params.nowMs).toISOString();
+    const existing = this.db
+      .prepare(
+        'SELECT reject_count, cooldown_until_ms FROM autopilot_reject_guard WHERE account=? AND day=? AND code=? AND intent=?',
+      )
+      .get(params.account, params.day, params.code, params.intent);
+    const nextCount = (existing ? Number(existing.reject_count) : 0) + 1;
+    const backoffIdx = Math.min(nextCount - 1, AUTOPILOT_REJECT_BACKOFF_MS.length - 1);
+    const backoffMs = AUTOPILOT_REJECT_BACKOFF_MS[backoffIdx];
+    const nextCooldown = Math.max(
+      existing ? Number(existing.cooldown_until_ms) : 0,
+      params.nowMs + backoffMs,
+    );
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_reject_guard
+         (account, day, code, intent, reject_count, cooldown_until_ms, last_reason, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, day, code, intent) DO UPDATE SET
+           reject_count=excluded.reject_count,
+           cooldown_until_ms=excluded.cooldown_until_ms,
+           last_reason=excluded.last_reason,
+           updated_at=excluded.updated_at`,
+      )
+      .run(
+        params.account,
+        params.day,
+        params.code,
+        params.intent,
+        nextCount,
+        nextCooldown,
+        params.reason.slice(0, 300),
+        nowIso,
+      );
+    if (params.isRateLimit) {
+      this.recordAutopilotRateLimitCooldownInCurrentContext(params.account, params.day, params.nowMs, backoffMs);
+    }
+    return { rejectCount: nextCount, cooldownUntilMs: nextCooldown };
+  }
+  private recordAutopilotRateLimitCooldownInCurrentContext(
+    account: string,
+    day: string,
+    nowMs: number,
+    durationMs: number,
+  ) {
+    const nowIso = new Date(nowMs).toISOString();
+    const existingQuota = this.db
+      .prepare('SELECT rate_limit_until_ms FROM autopilot_daily_quota WHERE account=? AND day=?')
+      .get(account, day);
+    const nextUntil = Math.max(
+      existingQuota ? Number(existingQuota.rate_limit_until_ms) : 0,
+      nowMs + durationMs,
+    );
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_daily_quota (account, day, attempt_count, rate_limit_until_ms, updated_at)
+         VALUES (?, ?, 0, ?, ?)
+         ON CONFLICT(account, day) DO UPDATE SET rate_limit_until_ms=excluded.rate_limit_until_ms, updated_at=excluded.updated_at`,
+      )
+      .run(account, day, nextUntil, nowIso);
+  }
+  recordAutopilotRateLimitCooldown(
+    account: string,
+    day: string,
+    nowMs: number,
+    durationMs: number = AUTOPILOT_REJECT_BACKOFF_MS[0],
+  ) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.recordAutopilotRateLimitCooldownInCurrentContext(account, day, nowMs, durationMs);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   autopilotLossLatch(
     account: string,
     day: string,
@@ -943,6 +1145,7 @@ export class Store {
     dailyLossLimit: number,
     nowIso: string,
     initIfMissing = false,
+    initialBaselineEquity?: number,
   ): { baselineEquity: number; locked: boolean; newlyLocked: boolean } | null {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -952,12 +1155,18 @@ export class Store {
           this.db.exec('COMMIT');
           return null;
         }
+        const seedBaseline =
+          initialBaselineEquity !== undefined &&
+          Number.isFinite(initialBaselineEquity) &&
+          initialBaselineEquity > 0
+            ? initialBaselineEquity
+            : currentEquity;
         this.db
           .prepare(
             'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, 0, ?)',
           )
-          .run(account, day, currentEquity, nowIso);
-        existing = { baselineEquity: currentEquity, locked: false, updatedAt: nowIso };
+          .run(account, day, seedBaseline, nowIso);
+        existing = { baselineEquity: seedBaseline, locked: false, updatedAt: nowIso };
       }
       const breached = existing.baselineEquity - currentEquity >= dailyLossLimit;
       const nextLocked = existing.locked || breached;
@@ -1042,12 +1251,62 @@ export class Store {
       .get(account, day);
     return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
   }
+  latestPriorAutopilotDailyClose(account: string, beforeDay: string): PaperAutopilotDailyClose | null {
+    const row = this.db
+      .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day<? ORDER BY day DESC LIMIT 1')
+      .get(account, beforeDay);
+    return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
+  }
   saveAutopilotDailyClose(account: string, day: string, close: PaperAutopilotDailyClose, createdAt: string): boolean {
     const validated = paperAutopilotDailyCloseSchema.parse(close);
     const res = this.db
       .prepare('INSERT OR IGNORE INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
       .run(account, day, JSON.stringify(validated), createdAt);
     return res.changes === 1;
+  }
+  saveAutopilotDailyCloseWithJournal(params: {
+    account: string;
+    day: string;
+    closeWithoutJournal: Omit<PaperAutopilotDailyClose, 'journalId'>;
+    journalCode: string;
+    journalText: string;
+    createdAt: string;
+  }): { inserted: boolean; record: PaperAutopilotDailyClose } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.autopilotDailyClose(params.account, params.day);
+      if (existing) {
+        this.db.exec('COMMIT');
+        return { inserted: false, record: existing };
+      }
+      const state = this.read();
+      const deterministicJournalId = `autopilot-close:${params.account.slice(0, 12)}:${params.day}`;
+      const existingJournal = state.journal.find((j) => j.id === deterministicJournalId);
+      let journalId: string | null = existingJournal ? existingJournal.id : null;
+      if (!existingJournal && state.journal.length < 2_000) {
+        state.journal.unshift({
+          id: deterministicJournalId,
+          date: params.createdAt,
+          code: params.journalCode,
+          text: params.journalText,
+        });
+        state.revision += 1;
+        this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+        journalId = deterministicJournalId;
+      }
+      const validated = paperAutopilotDailyCloseSchema.parse({
+        ...params.closeWithoutJournal,
+        journalId,
+      });
+      this.db
+        .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+        .run(params.account, params.day, JSON.stringify(validated), params.createdAt);
+      this.db.exec('COMMIT');
+      return { inserted: true, record: validated };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
   read(): State {
     const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
