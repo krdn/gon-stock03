@@ -329,6 +329,8 @@ export interface ResearchStoreOptions {
   leaseOwner?: string;
   queuedOrphanGraceMs?: number;
   now?: () => number;
+  /** 테스트 계측 전용: 격리 검증을 통과해 오픈된 `DatabaseSync`에 `setAuthorizer` 등을 설정하는 훅. */
+  configureDatabase?: (db: DatabaseSync) => void;
 }
 
 export interface CreateRunRequest {
@@ -1434,6 +1436,143 @@ export function readCorporateActionSnapshotReadOnly(
     roDb.close();
   }
 }
+const CORPORATE_ACTION_APPEND_ONLY_TRIGGERS: ReadonlyArray<{
+  readonly name: string;
+  readonly tableName: 'corporate_action_ledger_versions' | 'corporate_action_events';
+  readonly createSql: string;
+}> = [
+  {
+    name: 'trg_corporate_action_ledger_versions_no_replace',
+    tableName: 'corporate_action_ledger_versions',
+    createSql: `CREATE TRIGGER trg_corporate_action_ledger_versions_no_replace
+      BEFORE INSERT ON corporate_action_ledger_versions
+      WHEN EXISTS (
+        SELECT 1 FROM corporate_action_ledger_versions
+        WHERE version = NEW.version
+           OR rowid = NEW.rowid
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
+      END`,
+  },
+  {
+    name: 'trg_corporate_action_ledger_versions_no_update',
+    tableName: 'corporate_action_ledger_versions',
+    createSql: `CREATE TRIGGER trg_corporate_action_ledger_versions_no_update
+      BEFORE UPDATE ON corporate_action_ledger_versions
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
+      END`,
+  },
+  {
+    name: 'trg_corporate_action_ledger_versions_no_delete',
+    tableName: 'corporate_action_ledger_versions',
+    createSql: `CREATE TRIGGER trg_corporate_action_ledger_versions_no_delete
+      BEFORE DELETE ON corporate_action_ledger_versions
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
+      END`,
+  },
+  {
+    name: 'trg_corporate_action_events_no_replace',
+    tableName: 'corporate_action_events',
+    createSql: `CREATE TRIGGER trg_corporate_action_events_no_replace
+      BEFORE INSERT ON corporate_action_events
+      WHEN EXISTS (
+        SELECT 1 FROM corporate_action_events
+        WHERE rowid = NEW.rowid
+           OR event_id = NEW.event_id
+           OR (
+             code = NEW.code
+             AND ex_date = NEW.ex_date
+             AND event_type = NEW.event_type
+             AND source_doc_sha256 = NEW.source_doc_sha256
+           )
+           OR (
+             NEW.supersedes_event_id IS NOT NULL
+             AND supersedes_event_id = NEW.supersedes_event_id
+           )
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_events is append-only');
+      END`,
+  },
+  {
+    name: 'trg_corporate_action_events_no_update',
+    tableName: 'corporate_action_events',
+    createSql: `CREATE TRIGGER trg_corporate_action_events_no_update
+      BEFORE UPDATE ON corporate_action_events
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_events is append-only');
+      END`,
+  },
+  {
+    name: 'trg_corporate_action_events_no_delete',
+    tableName: 'corporate_action_events',
+    createSql: `CREATE TRIGGER trg_corporate_action_events_no_delete
+      BEFORE DELETE ON corporate_action_events
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_events is append-only');
+      END`,
+  },
+];
+
+function normalizeSqliteTriggerDefinition(sql: string): string {
+  return sql
+    .trim()
+    .replace(/;\s*$/, '')
+    .replace(/^CREATE\s+TRIGGER\s+IF\s+NOT\s+EXISTS\s+/i, 'CREATE TRIGGER ')
+    .replace(/\s+/g, ' ');
+}
+
+/**
+ * 기업행위 원장 append-only 트리거 6종의 `sqlite_master.sql`을 대조하여:
+ * 1) 이미 원하는 정의와 일치하면 불필요한 `DROP TRIGGER` / `CREATE TRIGGER` DDL을 0건으로 건너뛰고,
+ * 2) 부재하거나 구버전 정의와 다를 때만 `BEGIN IMMEDIATE ... COMMIT` (실패 시 `ROLLBACK`) 원자 트랜잭션 안에서 교체한다.
+ */
+export function ensureCorporateActionAppendOnlyTriggers(db: DatabaseSync): {
+  reconciledCount: number;
+} {
+  const existingRows = db
+    .prepare(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events')",
+    )
+    .all() as Array<{ name: unknown; sql: unknown }>;
+
+  const existingNormalizedByName = new Map<string, string>();
+  for (const row of existingRows) {
+    if (typeof row.name === 'string' && typeof row.sql === 'string') {
+      existingNormalizedByName.set(row.name, normalizeSqliteTriggerDefinition(row.sql));
+    }
+  }
+
+  const staleOrMissing = CORPORATE_ACTION_APPEND_ONLY_TRIGGERS.filter(
+    (spec) =>
+      existingNormalizedByName.get(spec.name) !== normalizeSqliteTriggerDefinition(spec.createSql),
+  );
+
+  if (staleOrMissing.length === 0) {
+    return { reconciledCount: 0 };
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const spec of staleOrMissing) {
+      db.exec(`DROP TRIGGER IF EXISTS ${spec.name}`);
+      db.exec(spec.createSql);
+    }
+    db.exec('COMMIT');
+    return { reconciledCount: staleOrMissing.length };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // 롤백 실패 무시
+    }
+    throw err;
+  }
+}
+
 /**
  * 연구 전용 SQLite 원장(`ResearchStore`).
  */
@@ -1480,6 +1619,7 @@ export class ResearchStore {
 
     this.db = new DatabaseSync(this.researchDbPath);
     try {
+      options.configureDatabase?.(this.db);
       this.initSchema();
       this.loadFrozenSeedsIdempotent(options.seedsDir ?? DEFAULT_SEEDS_DIR);
       this.recoverInterruptedRunsOnBoot();
@@ -1628,30 +1768,6 @@ export class ResearchStore {
         created_at TEXT NOT NULL
       );
 
-      DROP TRIGGER IF EXISTS trg_corporate_action_ledger_versions_no_replace;
-      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_ledger_versions_no_replace
-      BEFORE INSERT ON corporate_action_ledger_versions
-      WHEN EXISTS (
-        SELECT 1 FROM corporate_action_ledger_versions
-        WHERE version = NEW.version
-           OR rowid = NEW.rowid
-      )
-      BEGIN
-        SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_ledger_versions_no_update
-      BEFORE UPDATE ON corporate_action_ledger_versions
-      BEGIN
-        SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_ledger_versions_no_delete
-      BEFORE DELETE ON corporate_action_ledger_versions
-      BEGIN
-        SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
-      END;
-
       CREATE TABLE IF NOT EXISTS corporate_action_events (
         event_id TEXT PRIMARY KEY,
         code TEXT NOT NULL CHECK (code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'),
@@ -1706,41 +1822,9 @@ export class ResearchStore {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_corporate_action_events_supersedes_unique
       ON corporate_action_events(supersedes_event_id)
       WHERE supersedes_event_id IS NOT NULL;
-
-      DROP TRIGGER IF EXISTS trg_corporate_action_events_no_replace;
-      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_events_no_replace
-      BEFORE INSERT ON corporate_action_events
-      WHEN EXISTS (
-        SELECT 1 FROM corporate_action_events
-        WHERE rowid = NEW.rowid
-           OR event_id = NEW.event_id
-           OR (
-             code = NEW.code
-             AND ex_date = NEW.ex_date
-             AND event_type = NEW.event_type
-             AND source_doc_sha256 = NEW.source_doc_sha256
-           )
-           OR (
-             NEW.supersedes_event_id IS NOT NULL
-             AND supersedes_event_id = NEW.supersedes_event_id
-           )
-      )
-      BEGIN
-        SELECT RAISE(ABORT, 'corporate_action_events is append-only');
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_events_no_update
-      BEFORE UPDATE ON corporate_action_events
-      BEGIN
-        SELECT RAISE(ABORT, 'corporate_action_events is append-only');
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_events_no_delete
-      BEFORE DELETE ON corporate_action_events
-      BEGIN
-        SELECT RAISE(ABORT, 'corporate_action_events is append-only');
-      END;
     `);
+
+    ensureCorporateActionAppendOnlyTriggers(this.db);
 
     const ensureColumn = (table: string, column: string, definition: string) => {
       const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: unknown }>;

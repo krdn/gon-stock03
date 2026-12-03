@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, constants as sqliteConstants } from 'node:sqlite';
 import { test } from 'node:test';
 import { isKrxHistoricalTradingDay } from '../shared/krx-calendar.ts';
 import {
@@ -34,6 +34,7 @@ import {
 } from '../scripts/import-corporate-actions.ts';
 import {
   ResearchStore,
+  ensureCorporateActionAppendOnlyTriggers,
   readCorporateActionSnapshotReadOnly,
 } from '../server/research/research-store.ts';
 import {
@@ -1472,6 +1473,160 @@ test('11. [R3 최종 회귀 #1·#2·#3] BEFORE INSERT 암묵 rowid 충돌 차단
       );
     } finally {
       reopened.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('12. [R4 최종 마감 회귀] 최신 트리거 일치 시 DROP/CREATE DDL 0건 생략 및 setAuthorizer CREATE TRIGGER 거부 시 ROLLBACK으로 기존 트리거 100% 보존 검증', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-ca-r4-trigger-atomic-'));
+  const resPath = join(tmpDir, 'research-r4.sqlite');
+  const wsPath = join(tmpDir, 'workspace-r4.sqlite');
+  const { SQLITE_OK, SQLITE_DENY, SQLITE_CREATE_TRIGGER, SQLITE_DROP_TRIGGER } = sqliteConstants;
+
+  try {
+    // 1) 초기 ResearchStore 생성 및 이벤트 1건 임포트
+    const initStore = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
+    try {
+      initStore.importCorporateActions({
+        coverage: { symbols: [{ code: '005930', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+        events: [
+          {
+            eventId: 'ev-r4-1',
+            code: '005930',
+            eventType: 'split',
+            announceDate: '2024-04-01',
+            exDate: '2024-05-02',
+            ratioNum: 1,
+            ratioDen: 10,
+            sourceKind: 'dart',
+            sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001',
+            sourceDocSha256: SHA_A,
+          },
+        ],
+      });
+    } finally {
+      initStore.close();
+    }
+
+    // 2) 이미 최신 트리거 6종이 설치된 DB를 재오픈할 때: DROP TRIGGER / CREATE TRIGGER를 모두 DENY로 막아도
+    //    DROP TRIGGER 0회 · CREATE TRIGGER 0회로 정상 기동됨을 단언!
+    let reopenDropCount = 0;
+    let reopenCreateCount = 0;
+    const noopReopenStore = new ResearchStore({
+      researchDbPath: resPath,
+      workspaceDbPath: wsPath,
+      configureDatabase: (db) => {
+        db.setAuthorizer((actionCode) => {
+          if (actionCode === SQLITE_DROP_TRIGGER) {
+            reopenDropCount += 1;
+            return SQLITE_DENY;
+          }
+          if (actionCode === SQLITE_CREATE_TRIGGER) {
+            reopenCreateCount += 1;
+            return SQLITE_DENY;
+          }
+          return SQLITE_OK;
+        });
+      },
+    });
+    try {
+      assert.equal(reopenDropCount, 0, '최신 트리거가 이미 일치하면 DROP TRIGGER가 0회여야 합니다.');
+      assert.equal(reopenCreateCount, 0, '최신 트리거가 이미 일치하면 CREATE TRIGGER가 0회여야 합니다.');
+      assert.equal(noopReopenStore.countCorporateActionEvents(), 1);
+    } finally {
+      noopReopenStore.close();
+    }
+
+    // 3) 구버전 트리거가 있는 상태를 구성한 뒤 setAuthorizer로 CREATE TRIGGER를 거부시켰을 때,
+    //    BEGIN IMMEDIATE 트랜잭션이 ROLLBACK되어 기존 트리거가 단 1개도 유실되지 않고 100% 보존됨을 검증!
+    const seedLegacyDb = new DatabaseSync(resPath);
+    let triggersBeforeFailedUpgrade: Array<{ name: string; sql: string }> = [];
+    try {
+      seedLegacyDb.exec('DROP TRIGGER trg_corporate_action_events_no_replace');
+      seedLegacyDb.exec(`
+        CREATE TRIGGER trg_corporate_action_events_no_replace
+        BEFORE INSERT ON corporate_action_events
+        WHEN EXISTS (SELECT 1 FROM corporate_action_events WHERE event_id = NEW.event_id)
+        BEGIN
+          SELECT RAISE(ABORT, 'corporate_action_events is append-only');
+        END
+      `);
+      triggersBeforeFailedUpgrade = seedLegacyDb
+        .prepare(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events') ORDER BY name ASC",
+        )
+        .all() as Array<{ name: string; sql: string }>;
+      assert.equal(triggersBeforeFailedUpgrade.length, 6);
+    } finally {
+      seedLegacyDb.close();
+    }
+
+    let failedDropAttempts = 0;
+    let failedCreateAttempts = 0;
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: resPath,
+          workspaceDbPath: wsPath,
+          configureDatabase: (db) => {
+            db.setAuthorizer((actionCode) => {
+              if (actionCode === SQLITE_DROP_TRIGGER) {
+                failedDropAttempts += 1;
+                return SQLITE_OK;
+              }
+              if (actionCode === SQLITE_CREATE_TRIGGER) {
+                failedCreateAttempts += 1;
+                return SQLITE_DENY;
+              }
+              return SQLITE_OK;
+            });
+          },
+        }),
+      /not authorized/i,
+    );
+    assert.equal(failedDropAttempts, 1, '구버전 트리거 교체 트랜잭션에서 DROP이 시도되어야 합니다.');
+    assert.equal(failedCreateAttempts, 1, '직후 CREATE TRIGGER 거부가 발생해야 합니다.');
+
+    // ROLLBACK 이후 별도 외부 연결로 확인: 기존 6개 트리거 정의가 바이트 단위로 100% 무손상 보존되며 보호 동작 유지!
+    const verifyRollbackDb = new DatabaseSync(resPath);
+    try {
+      verifyRollbackDb.exec('PRAGMA recursive_triggers = OFF');
+      const triggersAfterRollback = verifyRollbackDb
+        .prepare(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events') ORDER BY name ASC",
+        )
+        .all() as Array<{ name: string; sql: string }>;
+      assert.deepEqual(
+        triggersAfterRollback,
+        triggersBeforeFailedUpgrade,
+        'CREATE TRIGGER 실패 시 ROLLBACK으로 기존 트리거 6종이 100% 보존되어야 합니다.',
+      );
+
+      assert.throws(
+        () => {
+          verifyRollbackDb
+            .prepare(
+              `INSERT OR REPLACE INTO corporate_action_events (
+                event_id, code, event_type, announce_date, ex_date,
+                ratio_num, ratio_den, ex_base_price, prev_close_ref, cash_amount,
+                source_kind, source_url, source_doc_sha256, rule_version,
+                supersedes_event_id, ledger_version, recorded_at
+              ) VALUES ('ev-r4-1', '005930', 'split', '2024-04-01', '2024-05-02', 1, 999, NULL, NULL, NULL, 'dart', 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001', ?, 'krx-ca-asof-v1', NULL, 1, '2024-05-02T00:00:00Z')`,
+            )
+            .run(SHA_A);
+        },
+        /corporate_action_events is append-only/,
+      );
+
+      // 직접 헬퍼 재호출(정상 권한) 시 구버전 트리거 1개만 원자 교체(reconciledCount === 1)되고 두 번째 호출은 0건 생략
+      const firstReconcile = ensureCorporateActionAppendOnlyTriggers(verifyRollbackDb);
+      assert.equal(firstReconcile.reconciledCount, 1);
+      const secondReconcile = ensureCorporateActionAppendOnlyTriggers(verifyRollbackDb);
+      assert.equal(secondReconcile.reconciledCount, 0);
+    } finally {
+      verifyRollbackDb.close();
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
