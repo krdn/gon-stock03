@@ -386,6 +386,146 @@ export interface ResearchSectionErrors {
   arenas: string;
   candidates: string;
   rsiRuns: string;
+  autopilotStatus: string;
+  paperFeedback: string;
+}
+
+/** 정기 자동화 리포트 실행 상태 코드. */
+export type AutopilotReportStatus =
+  | 'IN_PROGRESS'
+  | 'COMPLETED'
+  | 'DRY_RUN_OK'
+  | 'SKIPPED_SERVER_UNAVAILABLE'
+  | 'SKIPPED_LOCK_HELD'
+  | 'SKIPPED_ACTIVE_RUN_EXISTS'
+  | 'SKIPPED_RISK_HALTED'
+  | 'SKIPPED_OBSERVED_INSUFFICIENT'
+  | 'SKIPPED_TRIAL_BUDGET_EXCEEDED'
+  | 'SKIPPED_CONCURRENCY_LIMIT'
+  | 'ARENA_CANCELLED'
+  | 'ARENA_INCOMPLETE_STEP_LIMIT'
+  | 'TIMEOUT_LEFT_RUNNING'
+  | 'FAILED_CHECKPOINT_READ'
+  | 'FAILED';
+
+/** 정기 자동화 리포트 리더 상태. */
+export type AutopilotStatusState = 'ok' | 'missing' | 'stale' | 'error';
+
+/** 정기 자동화 리포트 허용 필드 DTO (`GET /api/research/autopilot-status`). */
+export interface AutopilotStatusReportDto {
+  schemaVersion: 'research-autopilot-report/1';
+  weekKey: string;
+  generatedAt: string;
+  status: AutopilotReportStatus;
+  detail: string;
+  errorCode: string | null;
+  datasetId: ResearchDatasetId | null;
+  datasetReason: string;
+  budget: 'quick' | 'standard';
+  dryRun: boolean;
+  exitCode: number;
+  observedReadiness: {
+    tradingDays: number;
+    requiredForResearch: number;
+    requiredForPromotion: number;
+  } | null;
+  actualTrialsDelta: number | null;
+  nCumulativeBefore: number | null;
+  nCumulativeAfter: number | null;
+  step2SkippedReason: string | null;
+  runIds: {
+    evolution: string | null;
+    guardrailInduction: string | null;
+  };
+  arenaId: string | null;
+  arenaReused: boolean;
+  finalLedgerHash: string | null;
+  championSummary: {
+    evolutionGenomeId: string | null;
+    guardrailGenomeId: string | null;
+    arenaWinnerGenomeId: string | null;
+    arenaWinnerScore: number | null;
+  };
+  candidateRegistered: {
+    id: string;
+    genomeId: string;
+    eligible: boolean;
+    primaryReason: string | null;
+    reused: boolean;
+  } | null;
+  notes: string[];
+}
+
+/** `GET /api/research/autopilot-status` 응답 DTO. */
+export interface AutopilotStatusResponse {
+  state: AutopilotStatusState;
+  staleAfterDays: number;
+  checkedAt: string;
+  ageHours: number | null;
+  reason: string | null;
+  report: AutopilotStatusReportDto | null;
+}
+
+/** `/paper` 자율 모의매매 체결 피드백 응답 상태. */
+export type PaperFeedbackState = 'ok' | 'empty' | 'missing' | 'error';
+
+/** 최근 일별 마감 세션 요약 DTO. */
+export interface PaperFeedbackSessionDto {
+  day: string;
+  completeness: 'complete' | 'partial';
+  closingEquity: number | null;
+  pnlAmount: number | null;
+  pnlPct: number | null;
+  ordersCount: number;
+  filledBuyCount: number;
+  filledSellCount: number;
+}
+
+/** `/paper` 체결 피드백 집계 요약 DTO (`GET /api/research/paper-feedback`). */
+export interface PaperFeedbackSummaryDto {
+  claimsCount: number;
+  matchedOrdersCount: number;
+  filledOrdersCount: number;
+  partialOrOpenOrdersCount: number;
+  rejectedOrCancelledOrdersCount: number;
+  totalRequestedQty: number;
+  totalFilledQty: number;
+  qtyFillRate: number | null;
+  closeOrdersCount: number;
+  closeFilledBuyCount: number;
+  closeFilledSellCount: number;
+  closeOrderFillRate: number | null;
+  unverifiedReconcileDays: number;
+  avgLimitDeviationBps: number | null;
+  limitDeviationSampleCount: number;
+  fillAmountCoverageRate: number | null;
+  realizedSlippageBps: null;
+  slippageStatus: 'UNAVAILABLE_NO_DECISION_REF_PRICE';
+  bGroupFrictionComparisonBps: null;
+  daysObserved: number;
+  completeDays: number;
+  partialDays: number;
+  observedDailyPnlSum: number | null;
+  latestClosingEquity: number | null;
+  observedPeakToTroughDrawdownPct: number | null;
+  sampleFirstDay: string | null;
+  sampleLastDay: string | null;
+  isCashFlowAdjusted: false;
+  currentPositionsCount: number;
+  lossLatchTriggeredDays: number;
+  studioBridgedCandidatesCount: number;
+  studioBridgedReflectionsCount: number;
+  studioEvidenceSymbolsCount: number;
+  recentEventCountsByType: Record<string, number>;
+  eventsTruncatedLimit: number;
+}
+
+/** `GET /api/research/paper-feedback` 응답 DTO. */
+export interface PaperFeedbackResponse {
+  state: PaperFeedbackState;
+  accountCount: number;
+  summary: PaperFeedbackSummaryDto | null;
+  recentSessions: PaperFeedbackSessionDto[];
 }
 
 /** 연구 API 구조화 예외. */
@@ -769,4 +909,14 @@ export async function fetchResearchCandidates(
 export async function fetchLocalRsiRuns(signal?: AbortSignal): Promise<ExternalRsiRunEntry[]> {
   const res = await researchRequest<{ runs: ExternalRsiRunEntry[] }>('/rsi-runs', { signal });
   return res.runs ?? [];
+}
+
+/** 정기 자동화 최신 리포트 상태를 온디맨드로 조회한다 (`GET /api/research/autopilot-status`). */
+export function fetchAutopilotStatus(signal?: AbortSignal): Promise<AutopilotStatusResponse> {
+  return researchRequest<AutopilotStatusResponse>('/autopilot-status', { signal });
+}
+
+/** `/paper` 자율 모의매매 체결 피드백을 온디맨드로 조회한다 (`GET /api/research/paper-feedback`). */
+export function fetchPaperFeedback(signal?: AbortSignal): Promise<PaperFeedbackResponse> {
+  return researchRequest<PaperFeedbackResponse>('/paper-feedback', { signal });
 }

@@ -8,7 +8,9 @@ import type { ReactNode } from 'react';
 import { ArrowRight, RefreshCw, ShieldAlert, ShieldCheck, Sparkles } from 'lucide-react';
 import { Badge, Panel } from '../ui';
 import type {
+  AutopilotStatusResponse,
   ExternalRsiRunEntry,
+  PaperFeedbackResponse,
   ResearchArenaSessionRecord,
   ResearchDatasetSummary,
   ResearchOverviewResponse,
@@ -32,10 +34,15 @@ export interface OverviewTabProps {
   datasets: ResearchDatasetSummary[];
   rsiRuns: ExternalRsiRunEntry[];
   arenaSessions?: ResearchArenaSessionRecord[];
+  autopilotStatus?: AutopilotStatusResponse | null;
+  paperFeedback?: PaperFeedbackResponse | null;
+  feedbackLoading?: boolean;
+  feedbackLoaded?: boolean;
   loading: boolean;
   sectionErrors: ResearchSectionErrors;
   isRiskHalted: boolean;
   onRefresh: () => void;
+  onLoadLiveFeedback?: () => void;
   onSelectTab: (tab: StudioTabId, opts?: { genomeId?: string; runId?: string; focusTab?: boolean }) => void;
   operationsSlot?: ReactNode;
 }
@@ -46,10 +53,15 @@ export function OverviewTab({
   datasets,
   rsiRuns,
   arenaSessions,
+  autopilotStatus,
+  paperFeedback,
+  feedbackLoading,
+  feedbackLoaded,
   loading,
   sectionErrors,
   isRiskHalted,
   onRefresh,
+  onLoadLiveFeedback,
   onSelectTab,
   operationsSlot,
 }: OverviewTabProps) {
@@ -67,9 +79,14 @@ export function OverviewTab({
           datasets={effectiveDatasets}
           rsiRuns={rsiRuns}
           arenaSessions={arenaSessions}
+          autopilotStatus={autopilotStatus}
+          paperFeedback={paperFeedback}
+          feedbackLoading={feedbackLoading}
+          feedbackLoaded={feedbackLoaded}
           loading={loading}
           sectionErrors={sectionErrors}
           isRiskHalted={isRiskHalted}
+          onLoadLiveFeedback={onLoadLiveFeedback}
           onSelectTab={onSelectTab}
         />
 

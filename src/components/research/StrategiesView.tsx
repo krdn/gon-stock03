@@ -35,14 +35,18 @@ import { OverviewTab } from './OverviewTab';
 import { PlaybookMiniBar } from './PlaybookGuideSection';
 import {
   fetchArenaSessions,
+  fetchAutopilotStatus,
   fetchLocalRsiRuns,
+  fetchPaperFeedback,
   fetchResearchCandidates,
   fetchResearchDatasets,
   fetchResearchGenomes,
   fetchResearchOverview,
   fetchResearchRuns,
   isAbortError,
+  type AutopilotStatusResponse,
   type ExternalRsiRunEntry,
+  type PaperFeedbackResponse,
   type ResearchArenaSessionRecord,
   type ResearchCandidateRecord,
   type ResearchDatasetSummary,
@@ -60,6 +64,8 @@ const EMPTY_SECTION_ERRORS: ResearchSectionErrors = {
   arenas: '',
   candidates: '',
   rsiRuns: '',
+  autopilotStatus: '',
+  paperFeedback: '',
 };
 
 /** 실패 사유 객체를 사용자 안내 문자열로 정규화한다. */
@@ -106,6 +112,10 @@ export function Strategies() {
   const [candidates, setCandidates] = useState<ResearchCandidateRecord[]>([]);
   const [candidatesLoading, setCandidatesLoading] = useState(false);
   const [candidatesLoaded, setCandidatesLoaded] = useState(false);
+  const [autopilotStatus, setAutopilotStatus] = useState<AutopilotStatusResponse | null>(null);
+  const [paperFeedback, setPaperFeedback] = useState<PaperFeedbackResponse | null>(null);
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [feedbackLoaded, setFeedbackLoaded] = useState(false);
   const [researchLoading, setResearchLoading] = useState(false);
   const [researchSettledCount, setResearchSettledCount] = useState(0);
   const [sectionErrors, setSectionErrors] = useState<ResearchSectionErrors>(EMPTY_SECTION_ERRORS);
@@ -119,10 +129,14 @@ export function Strategies() {
     arenas: 0,
     candidates: 0,
     rsiRuns: 0,
+    autopilotStatus: 0,
+    paperFeedback: 0,
   });
   const coreGenerationRef = useRef(0);
+  const feedbackGenerationRef = useRef(0);
   const coreAbortRef = useRef<AbortController | null>(null);
   const detailedAbortRef = useRef<AbortController | null>(null);
+  const feedbackAbortRef = useRef<AbortController | null>(null);
 
   const [selectedRunId, setSelectedRunId] = useState<string | null>(urlRunId);
   const [selectedGenomeId, setSelectedGenomeId] = useState<string | null>(null);
@@ -295,6 +309,70 @@ export function Strategies() {
     if (Object.keys(nextErrors).length > 0) {
       setSectionErrors(prev => ({ ...prev, ...nextErrors }));
     }
+  }, []);
+
+  /** 정기 자동화 리포트와 `/paper` 체결 피드백을 온디맨드로 독립 조회한다(초기 3-GET 불변 보장). */
+  const loadLiveFeedback = useCallback(async () => {
+    feedbackAbortRef.current?.abort();
+    const controller = new AbortController();
+    feedbackAbortRef.current = controller;
+    const fbGen = ++feedbackGenerationRef.current;
+
+    const autoSeq = ++collectionSeqRef.current.autopilotStatus;
+    const pfSeq = ++collectionSeqRef.current.paperFeedback;
+
+    setFeedbackLoading(true);
+    const [autoRes, pfRes] = await Promise.allSettled([
+      fetchAutopilotStatus(controller.signal),
+      fetchPaperFeedback(controller.signal),
+    ]);
+    if (controller.signal.aborted) {
+      if (fbGen === feedbackGenerationRef.current) {
+        setFeedbackLoading(false);
+      }
+      return;
+    }
+
+    const nextErrors: Partial<ResearchSectionErrors> = {};
+
+    if (autoSeq === collectionSeqRef.current.autopilotStatus) {
+      if (autoRes.status === 'fulfilled') {
+        setAutopilotStatus(autoRes.value);
+        nextErrors.autopilotStatus = '';
+      } else if (!isAbortError(autoRes.reason)) {
+        nextErrors.autopilotStatus = formatFetchFailure(
+          autoRes.reason,
+          '정기 자동화 리포트 상태를 불러오지 못했습니다.',
+        );
+      }
+    }
+
+    if (pfSeq === collectionSeqRef.current.paperFeedback) {
+      if (pfRes.status === 'fulfilled') {
+        setPaperFeedback(pfRes.value);
+        nextErrors.paperFeedback = '';
+      } else if (!isAbortError(pfRes.reason)) {
+        nextErrors.paperFeedback = formatFetchFailure(
+          pfRes.reason,
+          '/paper 모의 체결 피드백을 불러오지 못했습니다.',
+        );
+      }
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setSectionErrors(prev => ({ ...prev, ...nextErrors }));
+    }
+    if (fbGen === feedbackGenerationRef.current) {
+      setFeedbackLoading(false);
+      setFeedbackLoaded(true);
+    }
+  }, []);
+
+  // 언마운트 시 진행 중인 온디맨드 피드백 조회 취소
+  useEffect(() => {
+    return () => {
+      feedbackAbortRef.current?.abort();
+    };
   }, []);
 
   // 마운트 및 전역 긴급정지 상태 전환 시 연구 개요 동기화
@@ -552,10 +630,15 @@ export function Strategies() {
                 datasets={datasets}
                 rsiRuns={rsiRuns}
                 arenaSessions={arenaSessions}
+                autopilotStatus={autopilotStatus}
+                paperFeedback={paperFeedback}
+                feedbackLoading={feedbackLoading}
+                feedbackLoaded={feedbackLoaded}
                 loading={researchLoading}
                 sectionErrors={sectionErrors}
                 isRiskHalted={isRiskHalted}
                 onRefresh={handleRefreshCore}
+                onLoadLiveFeedback={loadLiveFeedback}
                 onSelectTab={selectTab}
                 operationsSlot={operationsWorkbench}
               />

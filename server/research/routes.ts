@@ -19,10 +19,12 @@ import type {
   StrategyGenomeV1,
 } from '../../shared/quant/types.ts';
 import { ArenaEngine } from './arena-engine.ts';
+import { readAutopilotStatus } from './autopilot-status-reader.ts';
 import {
   listResearchDatasetSummaries,
   loadSyntheticBenchmarkDataset,
 } from './datasets.ts';
+import { readPaperFeedback } from './paper-feedback-reader.ts';
 import { evaluateAndCreateCandidate } from './promotion.ts';
 import { ResearchRunner } from './research-runner.ts';
 import { ResearchStore, assertIsolatedResearchDbPath } from './research-store.ts';
@@ -484,6 +486,45 @@ export function createResearchMount(
           return;
         }
 
+        const prefix = '/api/research';
+        const subPath = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : pathname;
+        const segments = subPath.split('/').filter((s) => s.length > 0);
+
+        // 0-a. GET /api/research/autopilot-status (ensureService 이전 처리 — research.sqlite 미생성 보장)
+        if (segments.length === 1 && segments[0] === 'autopilot-status') {
+          if (closing) {
+            throw new ResearchHttpError(503, 'SERVICE_CLOSING', '서버가 종료 중입니다.');
+          }
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const status = readAutopilotStatus({
+            workspaceDbPath: getWorkspaceDbPath(),
+            nowMs: mergedOptions.now?.(),
+          });
+          sendJson(res, 200, status);
+          return;
+        }
+
+        // 0-b. GET /api/research/paper-feedback (ensureService 이전 처리 — research.sqlite 미생성 보장)
+        if (segments.length === 1 && segments[0] === 'paper-feedback') {
+          if (closing) {
+            throw new ResearchHttpError(503, 'SERVICE_CLOSING', '서버가 종료 중입니다.');
+          }
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const feedback = readPaperFeedback({
+            workspaceDbPath: getWorkspaceDbPath(),
+          });
+          sendJson(res, 200, feedback);
+          return;
+        }
+
         if (method === 'POST') {
           if (req.headers['x-workbench'] !== 'local') {
             sendJson(res, 403, { error: '워크스페이스 요청 검증에 실패했습니다.' });
@@ -500,9 +541,6 @@ export function createResearchMount(
         }
 
         const svc = ensureService();
-        const prefix = '/api/research';
-        const subPath = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : pathname;
-        const segments = subPath.split('/').filter((s) => s.length > 0);
 
         // 1. GET /api/research/overview
         if (segments.length === 1 && segments[0] === 'overview') {

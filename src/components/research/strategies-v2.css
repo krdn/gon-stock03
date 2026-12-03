@@ -1887,6 +1887,124 @@ details[open] > .sv2-pb-summary::after {
   max-width: 100%;
 }
 
+/* 정기 자동화 & /paper 모의 체결 피드백 카드 */
+.sv2-pb-refresh-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-pb-feedback-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-pb-feedback-card,
+.sv2-pb-sync-block {
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid #dce6ea;
+  background: #fafcfd;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-pb-feedback-card > *,
+.sv2-pb-sync-block > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-pb-feedback-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.sv2-pb-feedback-head h4 {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--navy);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sv2-pb-feedback-dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.sv2-pb-feedback-dl > div {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid #e4ecef;
+  background: #ffffff;
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sv2-pb-feedback-dl dt {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.sv2-pb-feedback-dl dd {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--navy);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sv2-pb-notes-list {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: #31434f;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sv2-pb-footnote {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sv2-pb-empty-feedback {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+}
+
 /* 나머지 6개 탭: 콤팩트 1줄 리본 */
 .sv2-playbook-mini-bar {
   display: flex;
@@ -1933,17 +2051,25 @@ details[open] > .sv2-pb-summary::after {
   .sv2-pb-live-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .sv2-pb-feedback-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 768px) {
   .sv2-pb-stages,
   .sv2-pb-manual-grid,
-  .sv2-pb-live-metrics {
+  .sv2-pb-live-metrics,
+  .sv2-pb-feedback-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .sv2-pb-btn,
   .sv2-pb-mini-btn {
     width: 100%;
+  }
+
+  .sv2-pb-empty-feedback {
+    justify-items: stretch;
   }
 }

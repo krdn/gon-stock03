@@ -1295,3 +1295,228 @@ test('시나리오 14: 개요 최상단 Playbook 가이드(7탭 ARIA 무결·신
     await fixture.dispose();
   }
 });
+
+test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(초기 3-GET 불변) · 정상 렌더링 · 오류 격리 · 320px/390px 펼침 오버플로 0px 및 버튼 >= 44px', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    let autopilotCalls = 0;
+    let paperFeedbackCalls = 0;
+    let failAutopilot = false;
+
+    const sampleAutopilotPayload = {
+      state: 'ok',
+      staleAfterDays: 10,
+      checkedAt: '2026-12-03T12:00:00.000Z',
+      ageHours: 6,
+      reason: null,
+      report: {
+        schemaVersion: 'research-autopilot-report/1',
+        weekKey: '2026-W49',
+        generatedAt: '2026-12-03T06:00:00.000Z',
+        status: 'COMPLETED',
+        detail: '주간 자동화 정상 완료',
+        errorCode: null,
+        datasetId: 'observed-daily-local',
+        datasetReason: '관측 일봉 300일 충족',
+        budget: 'quick',
+        dryRun: false,
+        exitCode: 0,
+        observedReadiness: {
+          tradingDays: 300,
+          requiredForResearch: 252,
+          requiredForPromotion: 756,
+        },
+        actualTrialsDelta: 12,
+        nCumulativeBefore: 40,
+        nCumulativeAfter: 52,
+        step2SkippedReason: null,
+        runIds: {
+          evolution: 'run-auto-evo-49',
+          guardrailInduction: 'run-auto-ind-49',
+        },
+        arenaId: 'arena-auto-49',
+        arenaReused: false,
+        finalLedgerHash: 'deadbeef12345678',
+        championSummary: {
+          evolutionGenomeId: '1'.repeat(64),
+          guardrailGenomeId: '2'.repeat(64),
+          arenaWinnerGenomeId: 'abcdef1234567890'.repeat(4),
+          arenaWinnerScore: 89.12,
+        },
+        candidateRegistered: null,
+        notes: ['실데이터 300일 기준 연구 라운드 완료'],
+      },
+    };
+
+    const samplePaperFeedbackPayload = {
+      state: 'ok',
+      accountCount: 1,
+      summary: {
+        claimsCount: 5,
+        matchedOrdersCount: 5,
+        filledOrdersCount: 4,
+        partialOrOpenOrdersCount: 1,
+        rejectedOrCancelledOrdersCount: 0,
+        totalRequestedQty: 20,
+        totalFilledQty: 18,
+        qtyFillRate: 0.9,
+        closeOrdersCount: 5,
+        closeFilledBuyCount: 2,
+        closeFilledSellCount: 2,
+        closeOrderFillRate: 0.8,
+        unverifiedReconcileDays: 1,
+        avgLimitDeviationBps: 12.5,
+        limitDeviationSampleCount: 3,
+        fillAmountCoverageRate: 0.75,
+        realizedSlippageBps: null,
+        slippageStatus: 'UNAVAILABLE_NO_DECISION_REF_PRICE',
+        bGroupFrictionComparisonBps: null,
+        daysObserved: 3,
+        completeDays: 2,
+        partialDays: 1,
+        observedDailyPnlSum: 320_000,
+        latestClosingEquity: 10_320_000,
+        observedPeakToTroughDrawdownPct: 1.85,
+        sampleFirstDay: '2026-12-01',
+        sampleLastDay: '2026-12-03',
+        isCashFlowAdjusted: false,
+        currentPositionsCount: 2,
+        lossLatchTriggeredDays: 0,
+        studioBridgedCandidatesCount: 2,
+        studioBridgedReflectionsCount: 3,
+        studioEvidenceSymbolsCount: 2,
+        recentEventCountsByType: { order_submitted: 4, daily_close: 3 },
+        eventsTruncatedLimit: 200,
+      },
+      recentSessions: [
+        {
+          day: '2026-12-03',
+          completeness: 'complete',
+          closingEquity: 10_320_000,
+          pnlAmount: 180_000,
+          pnlPct: 1.78,
+          ordersCount: 2,
+          filledBuyCount: 1,
+          filledSellCount: 1,
+        },
+      ],
+    };
+
+    await page.route('**/api/research/autopilot-status', async route => {
+      autopilotCalls += 1;
+      if (failAutopilot) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'AUTOPILOT_READ_FAIL', error: '리포트 일시 조회 장애' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(sampleAutopilotPayload),
+      });
+    });
+
+    await page.route('**/api/research/paper-feedback', async route => {
+      paperFeedbackCalls += 1;
+      if (failAutopilot) {
+        // 오류 격리 검증: autopilot-status가 503 실패해도 paper-feedback은 독립적으로 empty 정상 렌더링
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ state: 'empty', accountCount: 0, summary: null, recentSessions: [] }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(samplePaperFeedbackPayload),
+      });
+    });
+
+    // 1. 초기 로드 시 autopilot-status / paper-feedback 호출 0건 (기존 3-GET 유지)
+    await page.goto(`${fixture.baseUrl}/strategies`);
+    await waitWorkbenchReady(page);
+    await page.waitForTimeout(300);
+    expect(autopilotCalls, '초기 개요 로드에서 autopilot-status가 자동 호출되었습니다').toBe(0);
+    expect(paperFeedbackCalls, '초기 개요 로드에서 paper-feedback이 자동 호출되었습니다').toBe(0);
+    await expect(page.getByRole('tab')).toHaveCount(7);
+
+    // 2. 자동화·피드백 <details> 펼침 시 최초 1회 온디맨드 조회 및 렌더링 검증
+    const feedbackDetails = page.getByTestId('playbook-live-feedback-details');
+    await feedbackDetails.locator('summary').click();
+
+    await expect.poll(() => autopilotCalls, { timeout: 5_000 }).toBe(1);
+    await expect.poll(() => paperFeedbackCalls, { timeout: 5_000 }).toBe(1);
+
+    const autopilotCard = page.getByTestId('playbook-autopilot-report-card');
+    await expect(autopilotCard).toContainText('정상');
+    await expect(autopilotCard).toContainText('2026-W49');
+    await expect(autopilotCard).toContainText('300 / 252 연구 · 756 승격');
+    await expect(autopilotCard).toContainText('--report-path');
+
+    const paperCard = page.getByTestId('playbook-paper-feedback-card');
+    await expect(paperCard).toContainText('완전 2일 / 부분 1일');
+    await expect(paperCard).toContainText('+12.50 bps (표본 3건)');
+    await expect(paperCard).toContainText('입출금 미조정');
+    await expect(page.getByTestId('playbook-slippage-honest-notice')).toContainText(
+      '신호 기준가 대비 슬리피지·B군 마찰 비교: 미측정(원천 결정가 미기록)',
+    );
+
+    const syncCard = page.getByTestId('playbook-adjusted-sync-card');
+    await expect(syncCard).toContainText('scripts/sync-adjusted-daily.ts --dry-run');
+    await expect(syncCard).toContainText('scripts/sync-adjusted-daily.ts --years 4');
+    await expect(syncCard).toContainText('주문 0건');
+
+    // 3. 오류 격리: autopilot-status 503 실패 시 오류 알림 표시 + paper-feedback 빈 상태 및 /paper 링크 정상 렌더링
+    failAutopilot = true;
+    await page.getByTestId('playbook-refresh-live-feedback').click();
+    await expect(page.getByTestId('playbook-autopilot-status-error')).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByTestId('playbook-autopilot-status-error')).toContainText('리포트 일시 조회 장애');
+    await expect(page.getByTestId('playbook-paper-feedback-empty')).toContainText(
+      '/paper 자율 모의매매 체결 기록 없음',
+    );
+    await expect(page.getByTestId('playbook-go-paper-link')).toHaveAttribute('href', '/paper');
+
+    // 4. 390×844 및 320×568 모바일 뷰포트 펼침 상태 가로 오버플로 0px + 버튼 >= 44px 검증
+    failAutopilot = false;
+    for (const vp of [
+      { label: '390x844', width: 390, height: 844 },
+      { label: '320x568', width: 320, height: 568 },
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.goto(`${fixture.baseUrl}/strategies`);
+      await waitWorkbenchReady(page);
+      await page.getByTestId('playbook-live-feedback-details').locator('summary').click();
+      await expect(page.getByTestId('playbook-slippage-honest-notice')).toBeVisible({ timeout: 5_000 });
+      await expect(page.getByRole('tab')).toHaveCount(7);
+
+      for (const testId of [
+        'playbook-refresh-live-feedback',
+        'playbook-copy-sync-adjusted-dry-run',
+        'playbook-copy-sync-adjusted-4y',
+      ]) {
+        const box = await page.getByTestId(testId).boundingBox();
+        expect(box, `모바일(${vp.label}) 피드백/수집 버튼 박스 누락: ${testId}`).not.toBeNull();
+        expect(box!.height, `모바일(${vp.label}) 버튼 높이 < 44px: ${testId}`).toBeGreaterThanOrEqual(44);
+      }
+
+      const ovf = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(
+        ovf.scrollWidth,
+        `모바일(${vp.label}) 피드백 펼침 상태 가로 오버플로 발생: scrollWidth=${ovf.scrollWidth} > clientWidth=${ovf.clientWidth}`,
+      ).toBeLessThanOrEqual(ovf.clientWidth);
+    }
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
