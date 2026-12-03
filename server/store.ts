@@ -1450,11 +1450,17 @@ export class Store {
   }
   /**
    * 개장 후 매수 허용의 유일 근거인 3대 검증 기준자산 출처(유효 양수 `> 0`)만 조회하여 최댓값을 반환한다(없으면 `null`).
+   * - 일단 `(account, day)`에 `autopilot_baseline_state.unverified === 1`이 영속 기록되면 당일 내 지연 보고서 등 어떠한 후보가 추가되어도 무조건 `null`(완전 Sticky)을 반환한다.
    * - 출처 A: 당일 `[00:00:00.000+09:00, 09:00:00.000+09:00)` 생성이 입증된 `morning_reports.equity`
    * - 출처 B: `(account, day)`의 `autopilot_baseline_state.pre_open_verified === 1`(`!unverified`)인 `autopilot_loss_latch.baseline_equity`
    * - 출처 C: `day === previousKrxTradingDay(day)`(직전 KRX 1영업일, 달력 신선)이고 `completeness === 'complete'`인 `autopilot_daily_close.closing_equity`
    */
   verifiedOpeningBaselineEquity(account: string, day: string): number | null {
+    const baselineState = this.autopilotBaselineState(account, day);
+    if (baselineState?.unverified === true) {
+      return null;
+    }
+
     const candidates: number[] = [];
 
     const preOpenMorningEquity = this.verifiedPreOpenMorningEquity(account, day);
@@ -1466,7 +1472,6 @@ export class Store {
       candidates.push(preOpenMorningEquity);
     }
 
-    const baselineState = this.autopilotBaselineState(account, day);
     const latch = this.autopilotLossLatch(account, day);
     if (
       baselineState?.preOpenVerified === true &&
@@ -1506,16 +1511,24 @@ export class Store {
       const existing = this.autopilotBaselineState(account, day);
       const nextUnverified = Boolean(existing?.unverified || state.unverified);
       const nextPreOpen = nextUnverified ? false : Boolean(existing?.preOpenVerified || state.preOpenVerified);
-      const nextReason = nextUnverified ? (state.reason ?? existing?.reason ?? null) : null;
+      const nextReason = nextUnverified
+        ? existing?.unverified
+          ? (existing.reason ?? state.reason ?? null)
+          : (state.reason ?? existing?.reason ?? null)
+        : null;
       this.db
         .prepare(
           `INSERT INTO autopilot_baseline_state (account, day, unverified, pre_open_verified, reason, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(account, day) DO UPDATE SET
-             unverified=excluded.unverified,
-             pre_open_verified=excluded.pre_open_verified,
-             reason=excluded.reason,
-             updated_at=excluded.updated_at`,
+             unverified = CASE WHEN autopilot_baseline_state.unverified = 1 THEN 1 ELSE excluded.unverified END,
+             pre_open_verified = CASE WHEN autopilot_baseline_state.unverified = 1 OR excluded.unverified = 1 THEN 0 ELSE excluded.pre_open_verified END,
+             reason = CASE
+               WHEN autopilot_baseline_state.unverified = 1 THEN COALESCE(autopilot_baseline_state.reason, excluded.reason)
+               WHEN excluded.unverified = 1 THEN COALESCE(excluded.reason, autopilot_baseline_state.reason)
+               ELSE NULL
+             END,
+             updated_at = excluded.updated_at`,
         )
         .run(account, day, nextUnverified ? 1 : 0, nextPreOpen ? 1 : 0, nextReason, state.updatedAt);
     });

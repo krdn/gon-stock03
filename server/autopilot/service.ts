@@ -293,6 +293,59 @@ export class PaperAutopilot {
     this.recordEvent(params.level, 'order_blocked', params.title, params.detail, params.code);
   }
 
+  private openCutoffMs(dayIso: string): number {
+    const hours = krxHours(dayIso, this.notice);
+    const sessionOpenMs = Date.parse(`${dayIso}T${hours.open}:00+09:00`);
+    const nineAmMs = Date.parse(`${dayIso}T09:00:00+09:00`);
+    return Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs)
+      ? Math.min(nineAmMs, sessionOpenMs)
+      : nineAmMs;
+  }
+
+  private isPostOpenCutoff(dayIso: string, atMs: number): boolean {
+    if (!isKrxTradingDay(dayIso)) return false;
+    const cutoffMs = this.openCutoffMs(dayIso);
+    return Number.isFinite(cutoffMs) && atMs >= cutoffMs;
+  }
+
+  /**
+   * 무장 상태에서 개장 경계(`>= 09:00 KST`)에 진입·체류 중일 때 검증된 개장 기준자산이 부재하면
+   * `autopilot_baseline_state` 행을 절대 `null` 또는 `(0, 0)`으로 방치하지 않고 즉시 `unverified = 1`(sticky)로 영속화한다.
+   */
+  private ensurePostOpenBaselineStatePersisted(
+    account: string,
+    dayIso: string,
+    atMs: number,
+    reasonOverride?: string | null,
+  ): boolean {
+    if (account === 'unconfigured' || !this.isPostOpenCutoff(dayIso, atMs)) {
+      return false;
+    }
+    const existing = this.store.autopilotBaselineState(account, dayIso);
+    if (existing?.unverified === true) {
+      if (this.dayPreOpenVerifiedFor === dayIso) {
+        this.dayPreOpenVerifiedFor = null;
+      }
+      return true;
+    }
+    if (this.resolveVerifiedOpeningBaseline(account, dayIso) !== null) {
+      return false;
+    }
+    if (this.dayPreOpenVerifiedFor === dayIso) {
+      this.dayPreOpenVerifiedFor = null;
+    }
+    const reason =
+      reasonOverride ??
+      'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.';
+    this.store.saveAutopilotBaselineState(account, dayIso, {
+      unverified: true,
+      preOpenVerified: false,
+      reason,
+      updatedAt: new Date(atMs).toISOString(),
+    });
+    return true;
+  }
+
   private isWithinRegularSession(dayIso: string, atMs: number): boolean {
     if (!isKrxTradingDay(dayIso)) return false;
     const hours = krxHours(dayIso, this.notice);
@@ -430,14 +483,7 @@ export class PaperAutopilot {
     const nowIso = new Date(nowMs).toISOString();
     const cfg = this.store.autopilotConfig();
     const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
-    const hours = krxHours(day, this.notice);
-    const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
-    const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
-    const openCutoffMs =
-      Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs)
-        ? Math.min(nineAmMs, sessionOpenMs)
-        : nineAmMs;
-    const isPreOpen = !isKrxTradingDay(day) || (Number.isFinite(openCutoffMs) && nowMs < openCutoffMs);
+    const isPreOpen = !this.isPostOpenCutoff(day, nowMs);
 
     if (isPreOpen && connection.balance.totalEquity > 0 && !this.store.autopilotBaselineState(account, day)?.unverified) {
       const verifiedCandidate = this.resolveVerifiedOpeningBaseline(account, day);
@@ -467,6 +513,9 @@ export class PaperAutopilot {
       return;
     }
 
+    if (this.armed && this.activeDay === day) {
+      this.ensurePostOpenBaselineStatePersisted(account, day, nowMs);
+    }
     const verifiedCandidate = this.resolveVerifiedOpeningBaseline(account, day);
     const allowSeedHere = this.armed && this.activeDay === day;
     const latch = this.store.observeAutopilotLossLatch(
@@ -571,6 +620,9 @@ export class PaperAutopilot {
     const account = this.accountKey();
     if (account === 'unconfigured' || !connection.balance) {
       return this.store.autopilotPositions(account);
+    }
+    if (this.armed) {
+      this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
     }
     const cfg = this.store.autopilotConfig();
     const existingByCode = new Map(this.store.autopilotPositions(account).map((p) => [p.code, p]));
@@ -1024,6 +1076,9 @@ export class PaperAutopilot {
         const account = this.accountKey();
         const day = seoulDay(this.now());
         const nowIso = new Date(this.now()).toISOString();
+        if (this.armed) {
+          this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
+        }
         const existingPositions = this.store.autopilotPositions(account);
         if (existingPositions.length > 0) {
           const refreshedPositions = existingPositions.map((pos) =>
@@ -1239,17 +1294,14 @@ export class PaperAutopilot {
       const armNowMs = this.now();
       const hours = krxHours(day, this.notice);
       const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
-      const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
-      const isPreOpen =
-        !isKrxTradingDay(day) ||
-        (Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs) && armNowMs < Math.min(nineAmMs, sessionOpenMs));
+      const isPreOpen = !this.isPostOpenCutoff(day, armNowMs);
 
       const latestCfg = this.store.autopilotConfig();
       const effectiveDailyLoss = Math.min(latestCfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
       const totalEquity = refreshed.connection.balance?.totalEquity ?? 0;
       const armIso = new Date(armNowMs).toISOString();
 
-      const resolvedBase = this.resolveConservativeBaselineEquity({
+      let resolvedBase = this.resolveConservativeBaselineEquity({
         account,
         day,
         connection: refreshed.connection,
@@ -1269,7 +1321,7 @@ export class PaperAutopilot {
         });
       }
 
-      const latch = this.store.seedOrRaiseAutopilotBaseline({
+      let latch = this.store.seedOrRaiseAutopilotBaseline({
         account,
         day,
         currentEquity: totalEquity,
@@ -1328,11 +1380,75 @@ export class PaperAutopilot {
 
       this.syncPositionsFromConnection(refreshed.connection, day);
 
+      // 초기 기준자산 평가 당시에는 < 09:00 KST였으나 비동기 SignalBook 생성 등을 거치며 >= 09:00 KST 개장 경계를 넘은 경우 즉시 재평가·영속화
+      const postBookNowMs = this.now();
+      if (this.isPostOpenCutoff(day, postBookNowMs)) {
+        const postBookIso = new Date(postBookNowMs).toISOString();
+        if (isPreOpen) {
+          resolvedBase = this.resolveConservativeBaselineEquity({
+            account,
+            day,
+            connection: refreshed.connection,
+            localOrders: refreshed.orders,
+            brokerOrders: refreshed.brokerOrders,
+            isPreOpen: false,
+            preRefreshVerified,
+            priorLatchBeforeRefresh,
+            priorBaselineStateBeforeRefresh,
+          });
+          if (resolvedBase.unverified) {
+            this.store.saveAutopilotBaselineState(account, day, {
+              unverified: true,
+              preOpenVerified: false,
+              reason: resolvedBase.unverifiedReason,
+              updatedAt: postBookIso,
+            });
+            if (resolvedBase.unverifiedReason) {
+              this.recordThrottledOrderBlocked({
+                level: 'warning',
+                day,
+                code: '',
+                intent: 'entry',
+                reasonKey: 'BASELINE_UNVERIFIED',
+                title: '개장 기준자산 미검증 신규 매수 보류 (baselineUnverified)',
+                detail: resolvedBase.unverifiedReason,
+                cooldownMs: 300_000,
+              });
+            }
+          }
+          const postBookLatch = this.store.seedOrRaiseAutopilotBaseline({
+            account,
+            day,
+            currentEquity: totalEquity,
+            candidateBaselineEquity: resolvedBase.candidateBaseline,
+            dailyLossLimit: effectiveDailyLoss,
+            nowIso: postBookIso,
+          });
+          if (postBookLatch.newlyLocked) {
+            this.recordEvent(
+              'warning',
+              'loss_latched',
+              '장중 오전 누적 손실 한도 감지 · 영속 래치 잠금',
+              `보수적 개장 기준자산(${Math.round(postBookLatch.baselineEquity).toLocaleString('ko-KR')}원) 대비 당일 평가손실이 한도(${effectiveDailyLoss.toLocaleString('ko-KR')}원) 이상이어서 신규 매수를 즉시 차단하고 보호매도만 수행합니다.`,
+            );
+          }
+          latch = postBookLatch;
+        }
+        this.ensurePostOpenBaselineStatePersisted(
+          account,
+          day,
+          postBookNowMs,
+          resolvedBase.unverifiedReason,
+        );
+      }
+
       this.armed = true;
       this.armedAt = armIso;
       this.activeDay = day;
-      if (resolvedBase.preOpenVerified) {
+      if (resolvedBase.preOpenVerified && !resolvedBase.unverified) {
         this.dayPreOpenVerifiedFor = day;
+      } else if (this.dayPreOpenVerifiedFor === day) {
+        this.dayPreOpenVerifiedFor = null;
       }
       this.haltReason = null;
       this.supervisorFailureCount = 0;
@@ -1352,6 +1468,14 @@ export class PaperAutopilot {
       );
 
       const currentNow = this.now();
+      if (this.isPostOpenCutoff(day, currentNow)) {
+        this.ensurePostOpenBaselineStatePersisted(
+          account,
+          day,
+          currentNow,
+          resolvedBase.unverifiedReason,
+        );
+      }
       if (afterCloseBuffer(dayCompact, currentNow, this.notice)) {
         this.realtime.stopAutopilot(myGen);
         if (latestCfg.policy.autoPostClose) {
@@ -1378,6 +1502,17 @@ export class PaperAutopilot {
 
       if (!this.armed || this.isArmGenCancelled(myGen)) {
         return this.abortCancelledArmIfNeeded(myGen) ?? this.snapshot();
+      }
+      const settledNowMs = this.now();
+      this.ensurePostOpenBaselineStatePersisted(
+        account,
+        day,
+        settledNowMs,
+        resolvedBase.unverifiedReason,
+      );
+      const settledDay = seoulDay(settledNowMs);
+      if (settledDay !== day) {
+        this.ensurePostOpenBaselineStatePersisted(account, settledDay, settledNowMs);
       }
       this.startSupervisorTimer();
       return this.snapshot();
@@ -1409,6 +1544,14 @@ export class PaperAutopilot {
       typeof rawInput === 'string'
         ? { reason: rawInput }
         : paperAutopilotDisarmInputSchema.parse(rawInput ?? {});
+    if (this.armed) {
+      const disarmNowMs = this.now();
+      this.ensurePostOpenBaselineStatePersisted(
+        this.accountKey(),
+        seoulDay(disarmNowMs),
+        disarmNowMs,
+      );
+    }
     const wasActive = this.armed || this.armInFlight !== null || this.phase === 'arming';
     ++this.armGeneration;
     this.armInFlight = null;
@@ -1555,17 +1698,14 @@ export class PaperAutopilot {
     const rollNowMs = this.now();
     const hours = krxHours(day, this.notice);
     const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
-    const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
-    const isPreOpen =
-      !isKrxTradingDay(day) ||
-      (Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs) && rollNowMs < Math.min(nineAmMs, sessionOpenMs));
+    const isPreOpen = !this.isPostOpenCutoff(day, rollNowMs);
     const nowIso = new Date(rollNowMs).toISOString();
 
     const cfg = this.store.autopilotConfig();
     const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
     const totalEquity = refreshed.connection.balance?.totalEquity ?? 0;
 
-    const resolvedBase = this.resolveConservativeBaselineEquity({
+    let resolvedBase = this.resolveConservativeBaselineEquity({
       account,
       day,
       connection: refreshed.connection,
@@ -1633,9 +1773,71 @@ export class PaperAutopilot {
     this.store.saveAutopilotSignalBook(account, day, freshBook.inputsHash, freshBook, nowIso);
     this.syncPositionsFromConnection(refreshed.connection, day);
 
+    const postRollBookNowMs = this.now();
+    if (this.isPostOpenCutoff(day, postRollBookNowMs)) {
+      const postRollBookIso = new Date(postRollBookNowMs).toISOString();
+      if (isPreOpen) {
+        resolvedBase = this.resolveConservativeBaselineEquity({
+          account,
+          day,
+          connection: refreshed.connection,
+          localOrders: refreshed.orders,
+          brokerOrders: refreshed.brokerOrders,
+          isPreOpen: false,
+          preRefreshVerified,
+          priorLatchBeforeRefresh,
+          priorBaselineStateBeforeRefresh,
+        });
+        if (resolvedBase.unverified) {
+          this.store.saveAutopilotBaselineState(account, day, {
+            unverified: true,
+            preOpenVerified: false,
+            reason: resolvedBase.unverifiedReason,
+            updatedAt: postRollBookIso,
+          });
+          if (resolvedBase.unverifiedReason) {
+            this.recordThrottledOrderBlocked({
+              level: 'warning',
+              day,
+              code: '',
+              intent: 'entry',
+              reasonKey: 'BASELINE_UNVERIFIED',
+              title: '개장 기준자산 미검증 신규 매수 보류 (baselineUnverified)',
+              detail: resolvedBase.unverifiedReason,
+              cooldownMs: 300_000,
+            });
+          }
+        }
+        const postBookLatch = this.store.seedOrRaiseAutopilotBaseline({
+          account,
+          day,
+          currentEquity: totalEquity,
+          candidateBaselineEquity: resolvedBase.candidateBaseline,
+          dailyLossLimit: effectiveDailyLoss,
+          nowIso: postRollBookIso,
+        });
+        if (postBookLatch.newlyLocked) {
+          this.recordEvent(
+            'warning',
+            'loss_latched',
+            `익일(${day}) 전환 시 일일 손실 래치 잠금`,
+            '전일 마감 기준자산 대비 기발생 손실이 한도 이상이어서 신규 매수를 차단하고 보호매도만 유지합니다.',
+          );
+        }
+      }
+      this.ensurePostOpenBaselineStatePersisted(
+        account,
+        day,
+        postRollBookNowMs,
+        resolvedBase.unverifiedReason,
+      );
+    }
+
     this.activeDay = day;
-    if (resolvedBase.preOpenVerified) {
+    if (resolvedBase.preOpenVerified && !resolvedBase.unverified) {
       this.dayPreOpenVerifiedFor = day;
+    } else if (this.dayPreOpenVerifiedFor === day) {
+      this.dayPreOpenVerifiedFor = null;
     }
     this.recordEvent(
       'info',
@@ -1646,6 +1848,14 @@ export class PaperAutopilot {
 
     const dayCompact = day.replaceAll('-', '');
     const currentNow = this.now();
+    if (this.isPostOpenCutoff(day, currentNow)) {
+      this.ensurePostOpenBaselineStatePersisted(
+        account,
+        day,
+        currentNow,
+        resolvedBase.unverifiedReason,
+      );
+    }
     if (afterCloseBuffer(dayCompact, currentNow, this.notice)) {
       this.realtime.stopAutopilot(expectedGen);
       if (cfg.policy.autoPostClose) {
@@ -1663,6 +1873,14 @@ export class PaperAutopilot {
       this.realtime.reserveAutopilot(expectedGen);
       this.phase = 'defense_only_rest';
       this.wsMode = 'defense_only_rest';
+    }
+    if (this.armed && expectedGen === this.armGeneration) {
+      this.ensurePostOpenBaselineStatePersisted(
+        account,
+        day,
+        this.now(),
+        resolvedBase.unverifiedReason,
+      );
     }
   }
 
@@ -1683,7 +1901,6 @@ export class PaperAutopilot {
     try {
       const nowMs = this.now();
       const day = seoulDay(nowMs);
-      const dayCompact = day.replaceAll('-', '');
 
       this.checkRuntimeSafetyGuards(day);
       if (!this.armed || expectedGen !== this.armGeneration) return;
@@ -1723,13 +1940,18 @@ export class PaperAutopilot {
       }
 
       const cfg = this.store.autopilotConfig();
+      const postRollNowMs = this.now();
+      const postRollDay = seoulDay(postRollNowMs);
+      const postRollDayCompact = postRollDay.replaceAll('-', '');
+      const account = this.accountKey();
+      this.ensurePostOpenBaselineStatePersisted(account, postRollDay, postRollNowMs);
 
-      if (afterCloseBuffer(dayCompact, nowMs, this.notice)) {
+      if (afterCloseBuffer(postRollDayCompact, postRollNowMs, this.notice)) {
         if (this.realtime.socketOwner() === 'autopilot') {
           this.realtime.stopAutopilot();
         }
         if (cfg.policy.autoPostClose) {
-          await this.runPostCloseIfDue(day);
+          await this.runPostCloseIfDue(postRollDay);
         }
         if (!this.armed || expectedGen !== this.armGeneration) return;
         this.wsMode = 'idle';
@@ -1739,27 +1961,18 @@ export class PaperAutopilot {
         return;
       }
 
-      if (!this.isWithinRegularSession(day, nowMs)) {
+      if (!this.isWithinRegularSession(postRollDay, postRollNowMs)) {
         this.supervisorFailureCount = 0;
         this.nextSupervisorRetryAtMs = -Infinity;
         return;
       }
 
-      const account = this.accountKey();
-      const book = this.store.autopilotSignalBook(account, day)?.book ?? null;
+      const book = this.store.autopilotSignalBook(account, postRollDay)?.book ?? null;
       const codes = book?.subscribedCodes ?? [];
 
       if (this.phase === 'pre_open_ready') {
-        if (this.resolveVerifiedOpeningBaseline(account, day) === null) {
-          this.store.saveAutopilotBaselineState(account, day, {
-            unverified: true,
-            preOpenVerified: false,
-            reason:
-              'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.',
-            updatedAt: new Date(nowMs).toISOString(),
-          });
-        }
-        await this.tryEstablishWsOrFallback(day, codes, expectedGen);
+        this.ensurePostOpenBaselineStatePersisted(account, postRollDay, this.now());
+        await this.tryEstablishWsOrFallback(postRollDay, codes, expectedGen);
         if (!this.armed || expectedGen !== this.armGeneration) return;
         if ((this.wsMode as PaperAutopilotWsMode) !== 'defense_only_rest') {
           this.supervisorFailureCount = 0;
@@ -1770,8 +1983,8 @@ export class PaperAutopilot {
 
       if (this.wsMode === 'defense_only_rest') {
         const htsId = this.realtime.configuredHtsId();
-        if (htsId && codes.length > 0 && nowMs >= this.nextWsReconnectAtMs && !this.queue.hasHighPriorityPendingOrActive()) {
-          await this.tryEstablishWsOrFallback(day, codes, expectedGen);
+        if (htsId && codes.length > 0 && postRollNowMs >= this.nextWsReconnectAtMs && !this.queue.hasHighPriorityPendingOrActive()) {
+          await this.tryEstablishWsOrFallback(postRollDay, codes, expectedGen);
           if (!this.armed || expectedGen !== this.armGeneration) return;
           if ((this.wsMode as PaperAutopilotWsMode) === 'live_ws') {
             this.supervisorFailureCount = 0;
@@ -1822,6 +2035,7 @@ export class PaperAutopilot {
     await this.queue.enqueue(3, async () => {
       if (!this.armed || expectedGen !== this.armGeneration || this.queue.hasHighPriorityPendingOrActive()) return;
       if (!this.isWithinRegularSession(day, this.now())) return;
+      this.ensurePostOpenBaselineStatePersisted(this.accountKey(), day, this.now());
       this.lastDefensePollMs = this.now();
       this.lastDefensePollAt = new Date(this.lastDefensePollMs).toISOString();
 
@@ -1896,6 +2110,7 @@ export class PaperAutopilot {
 
     const account = this.accountKey();
     if (account === 'unconfigured') return;
+    this.ensurePostOpenBaselineStatePersisted(account, day, nowMs);
     const cfg = this.store.autopilotConfig();
 
     const freshWs =
@@ -2020,6 +2235,7 @@ export class PaperAutopilot {
 
     const cfg = this.store.autopilotConfig();
     const plannedRevision = cfg.revision;
+    this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked) return;
     if (this.store.isAutopilotBaselineUnverified(account, day)) {
@@ -2541,6 +2757,9 @@ export class PaperAutopilot {
       const doubleCheck = this.store.autopilotDailyClose(account, day);
       if (doubleCheck) return doubleCheck;
 
+      if (this.armed) {
+        this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
+      }
       const refreshed = await this.paper.refresh(true);
       const balance = refreshed.connection.balance;
       const positions = this.syncPositionsFromConnection(refreshed.connection, day);
