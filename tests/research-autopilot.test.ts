@@ -1209,3 +1209,453 @@ test('[R2 Astra M1+M3+M4 · Opus m2~m5] 커널 뮤텍스 3동시 stale 경합 �
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('[R3 Astra M4-a/M4-b 회귀 1] SERVER_UNAVAILABLE · ACTIVE_RUN_EXISTS · RISK_HALTED 조기 스킵 후에도 campaignCheckpoints(arenaId·registeredCandidates)가 영구 보존되고 정상 재개 시 기존 Arena 재개 및 후보 중복 POST 0건이다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-m4a-'));
+  const serverState = {
+    activeRuns: 1,
+    riskHalted: false,
+    arenaState: 'paused' as 'paused' | 'completed',
+    arenaStartCalls: 0,
+    arenaStepCalls: 0,
+    candidatePostCalls: 0,
+  };
+
+  const genomes = [
+    { genomeId: 'g-1', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.9 } },
+    { genomeId: 'g-2', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.5 } },
+  ];
+
+  const mockServer = createServer((req, res) => {
+    const url = req.url ?? '/';
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+
+    if (req.method === 'GET' && url === '/api/research/overview') {
+      send(200, {
+        counts: { genomes: 2, seeds: 2, runs: 1, activeRuns: serverState.activeRuns, completedRuns: 1, trialsCumulative: 5, arenaSessions: 1, candidates: 0 },
+        nCumulative: 5,
+        riskHalted: serverState.riskHalted,
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+        ],
+        recentRuns: [],
+        topGenomes: genomes,
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/datasets') {
+      send(200, {
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+        ],
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/runs') {
+      send(200, {
+        replayed: true,
+        run: {
+          id: 'run-m4a-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-1', championScore: 0.9, championDeterministicHash: 'h1' },
+          summary: { status: 'ok', championGenomeId: 'g-1', championHash: 'h1', championScore: 0.9, championHoldoutScore: 0.8, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/runs/run-m4a-s1') {
+      send(200, {
+        run: {
+          id: 'run-m4a-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-1', championScore: 0.9, championDeterministicHash: 'h1' },
+          summary: { status: 'ok', championGenomeId: 'g-1', championHash: 'h1', championScore: 0.9, championHoldoutScore: 0.8, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/genomes/g-1') {
+      send(200, { genome: genomes[0] });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/genomes')) {
+      send(200, { genomes });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/ablation/')) {
+      send(200, { genomeId: 'g-1', ablation: {}, guardrailEvidence: [] });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/arena/arena-ckpt-keep') {
+      send(200, {
+        arena: {
+          id: 'arena-ckpt-keep',
+          datasetId: 'synthetic-regime-benchmark',
+          state: serverState.arenaState,
+          revision: 2,
+          tapeCursor: serverState.arenaState === 'completed' ? 500 : 120,
+          totalBars: 500,
+          finalLedgerHash: serverState.arenaState === 'completed' ? 'd'.repeat(64) : null,
+          genomeIds: ['g-1', 'g-2'],
+          standings: [{ rank: 1, genomeId: 'g-1', totalScore: 0.91, totalReturnPct: 22, maxDrawdown: 0.04, sharpe: 1.7 }],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:02:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/arena-ckpt-keep/step') {
+      serverState.arenaStepCalls += 1;
+      serverState.arenaState = 'completed';
+      send(200, {
+        arena: {
+          id: 'arena-ckpt-keep',
+          datasetId: 'synthetic-regime-benchmark',
+          state: 'completed',
+          revision: 3,
+          tapeCursor: 500,
+          totalBars: 500,
+          finalLedgerHash: 'd'.repeat(64),
+          genomeIds: ['g-1', 'g-2'],
+          standings: [{ rank: 1, genomeId: 'g-1', totalScore: 0.91, totalReturnPct: 22, maxDrawdown: 0.04, sharpe: 1.7 }],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:03:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/start') {
+      serverState.arenaStartCalls += 1;
+      send(500, { code: 'UNEXPECTED_ARENA_START', error: '기존 체크포인트 아레나를 버리고 새로 시작해서는 안 됩니다.' });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/candidates')) {
+      send(200, { candidates: [] });
+      return;
+    }
+    if (req.method === 'POST' && url.includes('/candidates')) {
+      serverState.candidatePostCalls += 1;
+      send(500, { code: 'UNEXPECTED_DUPLICATE_CAND', error: '체크포인트 후보 중복 POST 금지' });
+      return;
+    }
+    send(404, { code: 'NOT_FOUND', error: `unexpected ${req.method} ${url}` });
+  });
+
+  // 닫힌 임시 포트를 하나 확보해 SERVER_UNAVAILABLE 테스트에 사용
+  const deadSrv = createServer();
+  const deadPort = await listenEphemeral(deadSrv);
+  await closeServer(deadSrv);
+
+  const livePort = await listenEphemeral(mockServer);
+  const ckptKey = '2026-W49::synthetic-regime-benchmark';
+  try {
+    const reportRel = '.local/m4a-preserve.json';
+    const reportAbs = path.join(tmp, reportRel);
+    mkdirSync(path.dirname(reportAbs), { recursive: true });
+    writeFileSync(
+      reportAbs,
+      JSON.stringify({
+        weekKey: '2026-W49',
+        datasetId: 'synthetic-regime-benchmark',
+        arenaId: 'arena-ckpt-keep',
+        arenaGenomeIds: ['g-1', 'g-2'],
+        registeredCandidates: [
+          { runId: 'run-m4a-s1', genomeId: 'g-1', candidateId: 'cand-ckpt-999', eligible: false, primaryReason: 'SYNTHETIC_NOT_PROMOTABLE' },
+        ],
+      }),
+      'utf8',
+    );
+
+    const makeOpts = (port: number) =>
+      parseAutopilotArgs(
+        [
+          '--dataset',
+          'synthetic-regime-benchmark',
+          '--budget',
+          'quick',
+          '--max-trials',
+          '10',
+          '--week-key',
+          '2026-W49',
+          '--register-candidates',
+          '--report-path',
+          reportRel,
+          '--base-url',
+          `http://127.0.0.1:${port}`,
+        ],
+        { cwd: tmp },
+      );
+
+    const assertCheckpointPreservedOnDisk = (stepLabel: string) => {
+      const disk = JSON.parse(readFileSync(reportAbs, 'utf8')) as {
+        campaignCheckpoints?: Record<string, { arenaId: string | null; registeredCandidates: Array<{ candidateId: string }> }>;
+      };
+      const entry = disk.campaignCheckpoints?.[ckptKey];
+      assert.ok(entry, `${stepLabel}: campaignCheckpoints['${ckptKey}']가 소실되었습니다.`);
+      assert.equal(entry.arenaId, 'arena-ckpt-keep', `${stepLabel}: arenaId가 소실되었습니다.`);
+      assert.equal(entry.registeredCandidates[0]?.candidateId, 'cand-ckpt-999', `${stepLabel}: registeredCandidates가 소실되었습니다.`);
+    };
+
+    // ① SERVER_UNAVAILABLE 조기 반환 후 보존 검증
+    const rUnavail = await runResearchAutopilot(makeOpts(deadPort));
+    assert.equal(rUnavail.status, 'SKIPPED_SERVER_UNAVAILABLE');
+    assert.equal(rUnavail.exitCode, 75);
+    assertCheckpointPreservedOnDisk('SERVER_UNAVAILABLE');
+
+    // ② ACTIVE_RUN_EXISTS 조기 반환 후 보존 검증
+    serverState.activeRuns = 1;
+    serverState.riskHalted = false;
+    const rActive = await runResearchAutopilot(makeOpts(livePort));
+    assert.equal(rActive.status, 'SKIPPED_ACTIVE_RUN_EXISTS');
+    assertCheckpointPreservedOnDisk('ACTIVE_RUN_EXISTS');
+
+    // ③ RISK_HALTED 조기 반환 후 보존 검증
+    serverState.activeRuns = 0;
+    serverState.riskHalted = true;
+    const rHalt = await runResearchAutopilot(makeOpts(livePort));
+    assert.equal(rHalt.status, 'SKIPPED_RISK_HALTED');
+    assertCheckpointPreservedOnDisk('RISK_HALTED');
+
+    // ④ 정상 재개 실행 → 기존 arena-ckpt-keep 재개·완료 + 새 arena/start 0건 + 후보 중복 POST 0건
+    serverState.activeRuns = 0;
+    serverState.riskHalted = false;
+    const rResumed = await runResearchAutopilot(makeOpts(livePort));
+    assert.equal(rResumed.status, 'COMPLETED', `재개 실패: ${rResumed.detail}`);
+    assert.equal(rResumed.arenaId, 'arena-ckpt-keep');
+    assert.equal(rResumed.arenaReused, true);
+    assert.equal(serverState.arenaStartCalls, 0);
+    assert.equal(serverState.arenaStepCalls, 1);
+    assert.equal(serverState.candidatePostCalls, 0);
+    assert.equal(rResumed.candidateRegistered?.id, 'cand-ckpt-999');
+    assert.equal(rResumed.candidateRegistered?.reused, true);
+  } finally {
+    await closeServer(mockServer);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[R3 Astra M4-b 회귀 2] 상위 게놈 목록 변동으로 참가자 조합이 달라져도 체크포인트 Arena(paused/completed)를 고정 채택해 POST /arena/start 0건으로 재개·재사용한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-m4b-'));
+  const state = {
+    arenaState: 'paused' as 'paused' | 'completed',
+    arenaStartCalls: 0,
+    arenaStepCalls: 0,
+  };
+
+  // 서버 카탈로그가 기존 체크포인트 게놈(['g-old-a', 'g-old-b'])과 완전히 다른 신규 상위 게놈으로 변경된 상황
+  const driftedGenomes = [
+    { genomeId: 'g-new-x', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.99 } },
+    { genomeId: 'g-new-y', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.95 } },
+    { genomeId: 'g-new-z', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.92 } },
+  ];
+
+  const mockServer = createServer((req, res) => {
+    const url = req.url ?? '/';
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+
+    if (req.method === 'GET' && url === '/api/research/overview') {
+      send(200, {
+        counts: { genomes: 3, seeds: 2, runs: 1, activeRuns: 0, completedRuns: 1, trialsCumulative: 5, arenaSessions: 1, candidates: 0 },
+        nCumulative: 5,
+        riskHalted: false,
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+        ],
+        recentRuns: [],
+        topGenomes: driftedGenomes,
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/datasets') {
+      send(200, {
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+        ],
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/runs') {
+      send(200, {
+        replayed: true,
+        run: {
+          id: 'run-m4b-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-new-x', championScore: 0.99, championDeterministicHash: 'hx' },
+          summary: { status: 'ok', championGenomeId: 'g-new-x', championHash: 'hx', championScore: 0.99, championHoldoutScore: 0.9, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/runs/run-m4b-s1') {
+      send(200, {
+        run: {
+          id: 'run-m4b-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-new-x', championScore: 0.99, championDeterministicHash: 'hx' },
+          summary: { status: 'ok', championGenomeId: 'g-new-x', championHash: 'hx', championScore: 0.99, championHoldoutScore: 0.9, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/genomes/g-new-x') {
+      send(200, { genome: driftedGenomes[0] });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/genomes')) {
+      send(200, { genomes: driftedGenomes });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/ablation/')) {
+      send(200, { genomeId: 'g-new-x', ablation: {}, guardrailEvidence: [] });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/arena/arena-pinned-1') {
+      send(200, {
+        arena: {
+          id: 'arena-pinned-1',
+          datasetId: 'synthetic-regime-benchmark',
+          state: state.arenaState,
+          revision: state.arenaState === 'completed' ? 3 : 2,
+          tapeCursor: state.arenaState === 'completed' ? 500 : 200,
+          totalBars: 500,
+          finalLedgerHash: state.arenaState === 'completed' ? 'e'.repeat(64) : null,
+          genomeIds: ['g-old-a', 'g-old-b'], // 현재 driftedGenomes와 완전히 다름!
+          standings: [{ rank: 1, genomeId: 'g-old-a', totalScore: 0.88, totalReturnPct: 19, maxDrawdown: 0.05, sharpe: 1.4 }],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:02:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/arena-pinned-1/step') {
+      state.arenaStepCalls += 1;
+      state.arenaState = 'completed';
+      send(200, {
+        arena: {
+          id: 'arena-pinned-1',
+          datasetId: 'synthetic-regime-benchmark',
+          state: 'completed',
+          revision: 3,
+          tapeCursor: 500,
+          totalBars: 500,
+          finalLedgerHash: 'e'.repeat(64),
+          genomeIds: ['g-old-a', 'g-old-b'],
+          standings: [{ rank: 1, genomeId: 'g-old-a', totalScore: 0.88, totalReturnPct: 19, maxDrawdown: 0.05, sharpe: 1.4 }],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:03:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/start') {
+      state.arenaStartCalls += 1;
+      send(500, { code: 'UNEXPECTED_START', error: '참가자 변동으로 체크포인트 Arena를 버려서는 안 됩니다.' });
+      return;
+    }
+    send(404, { code: 'NOT_FOUND', error: `unexpected ${req.method} ${url}` });
+  });
+
+  const port = await listenEphemeral(mockServer);
+  try {
+    const reportRel = '.local/m4b-pinned.json';
+    const reportAbs = path.join(tmp, reportRel);
+    mkdirSync(path.dirname(reportAbs), { recursive: true });
+    writeFileSync(
+      reportAbs,
+      JSON.stringify({
+        campaignCheckpoints: {
+          '2026-W49::synthetic-regime-benchmark': {
+            weekKey: '2026-W49',
+            datasetId: 'synthetic-regime-benchmark',
+            arenaId: 'arena-pinned-1',
+            arenaGenomeIds: ['g-old-a', 'g-old-b'],
+            runIds: { evolution: 'run-m4b-s1', guardrailInduction: null },
+            registeredCandidates: [],
+            updatedAt: '2026-12-03T01:00:00.000Z',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const opts = parseAutopilotArgs(
+      [
+        '--dataset',
+        'synthetic-regime-benchmark',
+        '--budget',
+        'quick',
+        '--max-trials',
+        '10',
+        '--week-key',
+        '2026-W49',
+        '--report-path',
+        reportRel,
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+      ],
+      { cwd: tmp },
+    );
+
+    // 1. paused 상태 체크포인트 Arena → 참가자 목록이 완전히 달라져도 새 arena/start 0건으로 재개·완료
+    const first = await runResearchAutopilot(opts);
+    assert.equal(first.status, 'COMPLETED', `재개 실패: ${first.detail}`);
+    assert.equal(first.arenaId, 'arena-pinned-1');
+    assert.deepEqual(first.arenaGenomeIds, ['g-old-a', 'g-old-b']);
+    assert.equal(first.arenaReused, true);
+    assert.equal(state.arenaStartCalls, 0);
+    assert.equal(state.arenaStepCalls, 1);
+
+    // 2. completed 상태 체크포인트 Arena 재실행 → 참가자 목록이 달라도 새 arena/start 0건 · step 0건으로 즉시 재사용
+    const second = await runResearchAutopilot(opts);
+    assert.equal(second.status, 'COMPLETED', `재사용 실패: ${second.detail}`);
+    assert.equal(second.arenaId, 'arena-pinned-1');
+    assert.equal(second.arenaReused, true);
+    assert.equal(state.arenaStartCalls, 0);
+    assert.equal(state.arenaStepCalls, 1);
+  } finally {
+    await closeServer(mockServer);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

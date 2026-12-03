@@ -226,6 +226,19 @@ export interface RegisteredCandidateCheckpoint {
   primaryReason: string | null;
 }
 
+export interface CampaignCheckpointRecord {
+  weekKey: string;
+  datasetId: ResolvedResearchDatasetId;
+  arenaId: string | null;
+  arenaGenomeIds: string[];
+  runIds: {
+    evolution: string | null;
+    guardrailInduction: string | null;
+  };
+  registeredCandidates: RegisteredCandidateCheckpoint[];
+  updatedAt: string;
+}
+
 export interface AutopilotReport {
   schemaVersion: 'research-autopilot-report/1';
   weekKey: string;
@@ -261,6 +274,7 @@ export interface AutopilotReport {
   };
   ablationCheckedGenomeIds: string[];
   arenaId: string | null;
+  arenaGenomeIds: string[];
   arenaReused: boolean;
   finalLedgerHash: string | null;
   championSummary: {
@@ -277,6 +291,7 @@ export interface AutopilotReport {
     reused: boolean;
   } | null;
   registeredCandidates: RegisteredCandidateCheckpoint[];
+  campaignCheckpoints: Record<string, CampaignCheckpointRecord>;
   exitCode: number;
 }
 
@@ -1001,6 +1016,112 @@ async function readPreviousReport(reportPath: string): Promise<Partial<Autopilot
   }
 }
 
+function makeCampaignKey(weekKey: string, datasetId: ResolvedResearchDatasetId): string {
+  return `${weekKey}::${datasetId}`;
+}
+
+function isResolvedDatasetId(value: unknown): value is ResolvedResearchDatasetId {
+  return value === 'synthetic-regime-benchmark' || value === 'observed-daily-local';
+}
+
+function sanitizeRegisteredCandidates(raw: unknown): RegisteredCandidateCheckpoint[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RegisteredCandidateCheckpoint[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<RegisteredCandidateCheckpoint>;
+    if (typeof rec.runId !== 'string' || typeof rec.genomeId !== 'string' || typeof rec.candidateId !== 'string') {
+      continue;
+    }
+    const key = `${rec.runId}::${rec.genomeId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      runId: rec.runId,
+      genomeId: rec.genomeId,
+      candidateId: rec.candidateId,
+      eligible: Boolean(rec.eligible),
+      primaryReason: typeof rec.primaryReason === 'string' ? rec.primaryReason : null,
+    });
+  }
+  return out;
+}
+
+function mergeRegisteredCandidates(
+  existing: readonly RegisteredCandidateCheckpoint[],
+  incoming: readonly RegisteredCandidateCheckpoint[],
+): RegisteredCandidateCheckpoint[] {
+  return sanitizeRegisteredCandidates([...existing, ...incoming]);
+}
+
+/**
+ * 기존 리포트에서 `campaignCheckpoints` 맵을 추출하고, 구버전 단일 최상위 필드도 자동 승격 병합한다.
+ */
+function extractCampaignCheckpoints(
+  prevReport: Partial<AutopilotReport> | null,
+): Record<string, CampaignCheckpointRecord> {
+  const map: Record<string, CampaignCheckpointRecord> = {};
+  if (!prevReport) return map;
+
+  if (prevReport.campaignCheckpoints && typeof prevReport.campaignCheckpoints === 'object') {
+    for (const [key, rawEntry] of Object.entries(prevReport.campaignCheckpoints)) {
+      if (!rawEntry || typeof rawEntry !== 'object') continue;
+      const entry = rawEntry as Partial<CampaignCheckpointRecord>;
+      if (typeof entry.weekKey !== 'string' || !isResolvedDatasetId(entry.datasetId)) continue;
+      const normalizedKey = makeCampaignKey(entry.weekKey, entry.datasetId);
+      const targetKey = key === normalizedKey ? key : normalizedKey;
+      map[targetKey] = {
+        weekKey: entry.weekKey,
+        datasetId: entry.datasetId,
+        arenaId: typeof entry.arenaId === 'string' && SAFE_ID_RE.test(entry.arenaId) ? entry.arenaId : null,
+        arenaGenomeIds: Array.isArray(entry.arenaGenomeIds)
+          ? entry.arenaGenomeIds.filter((g): g is string => typeof g === 'string' && g.length > 0)
+          : [],
+        runIds: {
+          evolution: typeof entry.runIds?.evolution === 'string' ? entry.runIds.evolution : null,
+          guardrailInduction:
+            typeof entry.runIds?.guardrailInduction === 'string' ? entry.runIds.guardrailInduction : null,
+        },
+        registeredCandidates: sanitizeRegisteredCandidates(entry.registeredCandidates),
+        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date().toISOString(),
+      };
+    }
+  }
+
+  // 구버전 단일 최상위 필드(weekKey/datasetId/arenaId/registeredCandidates) 자동 승격
+  if (typeof prevReport.weekKey === 'string' && isResolvedDatasetId(prevReport.datasetId)) {
+    const legacyKey = makeCampaignKey(prevReport.weekKey, prevReport.datasetId);
+    const legacyArenaId =
+      typeof prevReport.arenaId === 'string' && SAFE_ID_RE.test(prevReport.arenaId) ? prevReport.arenaId : null;
+    const legacyArenaGenomes = Array.isArray(prevReport.arenaGenomeIds)
+      ? prevReport.arenaGenomeIds.filter((g): g is string => typeof g === 'string' && g.length > 0)
+      : [];
+    const legacyCands = sanitizeRegisteredCandidates(prevReport.registeredCandidates);
+    const legacyEvo = typeof prevReport.runIds?.evolution === 'string' ? prevReport.runIds.evolution : null;
+    const legacyGi =
+      typeof prevReport.runIds?.guardrailInduction === 'string' ? prevReport.runIds.guardrailInduction : null;
+
+    if (legacyArenaId || legacyCands.length > 0 || legacyEvo || legacyGi) {
+      const cur = map[legacyKey];
+      map[legacyKey] = {
+        weekKey: prevReport.weekKey,
+        datasetId: prevReport.datasetId,
+        arenaId: cur?.arenaId ?? legacyArenaId,
+        arenaGenomeIds: cur && cur.arenaGenomeIds.length > 0 ? cur.arenaGenomeIds : legacyArenaGenomes,
+        runIds: {
+          evolution: cur?.runIds.evolution ?? legacyEvo,
+          guardrailInduction: cur?.runIds.guardrailInduction ?? legacyGi,
+        },
+        registeredCandidates: mergeRegisteredCandidates(cur?.registeredCandidates ?? [], legacyCands),
+        updatedAt: cur?.updatedAt ?? (typeof prevReport.generatedAt === 'string' ? prevReport.generatedAt : new Date().toISOString()),
+      };
+    }
+  }
+
+  return map;
+}
+
 function isConnectionFailure(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { code?: string; name?: string; message?: string; cause?: { code?: string } };
@@ -1165,6 +1286,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   };
   const ablationCheckedGenomeIds: string[] = [];
   let trackedArenaId: string | null = null;
+  let trackedArenaGenomeIds: string[] = [];
   let trackedArenaReused = false;
   let trackedFinalLedgerHash: string | null = null;
   let step1ChampionId: string | null = null;
@@ -1173,6 +1295,49 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   let arenaWinnerScore: number | null = null;
   let candidateRegistered: AutopilotReport['candidateRegistered'] = null;
   let trackedRegisteredCandidates: RegisteredCandidateCheckpoint[] = [];
+  let persistedCampaignCheckpoints: Record<string, CampaignCheckpointRecord> = {};
+
+  const getCurrentCampaignKey = (): string | null =>
+    selectedDatasetId ? makeCampaignKey(opts.weekKey, selectedDatasetId) : null;
+
+  const getActiveCampaignCheckpoint = (): CampaignCheckpointRecord | null => {
+    const key = getCurrentCampaignKey();
+    return key ? (persistedCampaignCheckpoints[key] ?? null) : null;
+  };
+
+  const buildMergedCampaignCheckpoints = (): Record<string, CampaignCheckpointRecord> => {
+    const out: Record<string, CampaignCheckpointRecord> = {};
+    for (const [k, v] of Object.entries(persistedCampaignCheckpoints)) {
+      out[k] = {
+        ...v,
+        arenaGenomeIds: [...v.arenaGenomeIds],
+        runIds: { ...v.runIds },
+        registeredCandidates: [...v.registeredCandidates],
+      };
+    }
+    const key = getCurrentCampaignKey();
+    if (key && selectedDatasetId) {
+      const existing = out[key];
+      const mergedArenaId = trackedArenaId ?? existing?.arenaId ?? null;
+      const mergedArenaGenomes =
+        trackedArenaGenomeIds.length > 0 ? [...trackedArenaGenomeIds] : [...(existing?.arenaGenomeIds ?? [])];
+      const mergedEvo = runIds.evolution ?? existing?.runIds.evolution ?? null;
+      const mergedGi = runIds.guardrailInduction ?? existing?.runIds.guardrailInduction ?? null;
+      const mergedCands = mergeRegisteredCandidates(existing?.registeredCandidates ?? [], trackedRegisteredCandidates);
+      if (mergedArenaId || mergedEvo || mergedGi || mergedCands.length > 0 || existing) {
+        out[key] = {
+          weekKey: opts.weekKey,
+          datasetId: selectedDatasetId,
+          arenaId: mergedArenaId,
+          arenaGenomeIds: mergedArenaGenomes,
+          runIds: { evolution: mergedEvo, guardrailInduction: mergedGi },
+          registeredCandidates: mergedCands,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }
+    return out;
+  };
 
   const buildReport = (
     overrides: Partial<AutopilotReport> & { status: AutopilotStatus; detail: string; exitCode: number },
@@ -1197,6 +1362,15 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       opts.dryRun && !overrides.detail.includes(DRY_RUN_READ_ONLY_NOTE)
         ? `${overrides.detail} · ${DRY_RUN_READ_ONLY_NOTE}`
         : overrides.detail;
+
+    const mergedCheckpoints = buildMergedCampaignCheckpoints();
+    const activeCkpt = getCurrentCampaignKey() ? mergedCheckpoints[getCurrentCampaignKey()!] ?? null : null;
+    const effectiveArenaId = trackedArenaId ?? activeCkpt?.arenaId ?? null;
+    const effectiveArenaGenomes =
+      trackedArenaGenomeIds.length > 0 ? [...trackedArenaGenomeIds] : [...(activeCkpt?.arenaGenomeIds ?? [])];
+    const effectiveRegCands = activeCkpt
+      ? [...activeCkpt.registeredCandidates]
+      : [...trackedRegisteredCandidates];
 
     return {
       schemaVersion: 'research-autopilot-report/1',
@@ -1223,7 +1397,8 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       observedReadiness,
       runIds: { ...runIds },
       ablationCheckedGenomeIds: [...ablationCheckedGenomeIds],
-      arenaId: trackedArenaId,
+      arenaId: effectiveArenaId,
+      arenaGenomeIds: effectiveArenaGenomes,
       arenaReused: trackedArenaReused,
       finalLedgerHash: trackedFinalLedgerHash,
       championSummary: {
@@ -1233,8 +1408,10 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
         arenaWinnerScore,
       },
       candidateRegistered,
-      registeredCandidates: [...trackedRegisteredCandidates],
+      registeredCandidates: effectiveRegCands,
       ...overrides,
+      // 어떠한 조기 반환·스킵·오류에서도 campaignCheckpoints는 절대 소실되지 않도록 강제 보존
+      campaignCheckpoints: mergedCheckpoints,
       // dryRun에서는 항상 reportWritten=false, detail·notes 투명 고지 강제
       ...(opts.dryRun ? { reportWritten: false, detail, notes } : {}),
     };
@@ -1244,6 +1421,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
     if (!opts.dryRun) {
       const persisted: AutopilotReport = { ...report, reportWritten: true };
       await writeReportAtomically(reportPath, persisted);
+      persistedCampaignCheckpoints = persisted.campaignCheckpoints;
       return persisted;
     }
     return { ...report, reportWritten: false };
@@ -1262,6 +1440,9 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       });
     }
     lockHandle = acquired.handle;
+    // 락 획득 직후(모든 네트워크 호출 및 조기 반환 이전) 기존 체크포인트 맵을 가장 먼저 로드해 영구 보존
+    const initialPrevReport = await readPreviousReport(reportPath);
+    persistedCampaignCheckpoints = extractCampaignCheckpoints(initialPrevReport);
   }
 
   try {
@@ -1400,16 +1581,10 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       );
     }
 
-    // 이전 같은 주차 리포트에서 체크포인트(arenaId · registeredCandidates) 사전 로드
-    const prevReport = await readPreviousReport(reportPath);
-    if (prevReport?.weekKey === opts.weekKey && Array.isArray(prevReport.registeredCandidates)) {
-      trackedRegisteredCandidates = prevReport.registeredCandidates.filter(
-        (c): c is RegisteredCandidateCheckpoint =>
-          Boolean(c) &&
-          typeof c.runId === 'string' &&
-          typeof c.genomeId === 'string' &&
-          typeof c.candidateId === 'string',
-      );
+    // 현재 (weekKey, datasetId) 캠페인의 기존 체크포인트 후보 이력 로드
+    const initialCampaignCkpt = getActiveCampaignCheckpoint();
+    if (initialCampaignCkpt) {
+      trackedRegisteredCandidates = [...initialCampaignCkpt.registeredCandidates];
     }
 
     const datasetSlug = selectedDatasetId === 'synthetic-regime-benchmark' ? 'synth' : 'obs';
@@ -1523,7 +1698,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
             genomeId: step1ChampionId,
             seed: `autopilot-${opts.weekKey}-gi`,
             mode: 'guardrail_induction',
-            budgetPreset: selectedDatasetId ? opts.budget : opts.budget,
+            budgetPreset: opts.budget,
             datasetId: selectedDatasetId,
             idempotencyKey: `autopilot-${opts.weekKey}-${datasetSlug}-s2-gi-${opts.budget}`,
           },
@@ -1601,22 +1776,24 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
 
     let currentArena: ResearchArenaDto | null = null;
 
-    // 8-a. 이전 체크포인트에 같은 (weekKey, datasetId)의 arenaId가 있으면 목록 50건 한도 대신 GET /arena/:id로 직접 조회
-    if (
-      prevReport?.weekKey === opts.weekKey &&
-      prevReport.datasetId === selectedDatasetId &&
-      typeof prevReport.arenaId === 'string' &&
-      SAFE_ID_RE.test(prevReport.arenaId)
-    ) {
+    // 8-a. 동일 (weekKey, datasetId) 캠페인 체크포인트 arenaId가 있으면 참가자 목록 변동과 무관하게 직접 GET /arena/:id로 고정 채택
+    const activeCkptForArena = getActiveCampaignCheckpoint();
+    if (activeCkptForArena?.arenaId && SAFE_ID_RE.test(activeCkptForArena.arenaId)) {
       try {
-        const safePrevArenaId = assertSafePathSegment(prevReport.arenaId, 'arenaId');
+        const safePrevArenaId = assertSafePathSegment(activeCkptForArena.arenaId, 'arenaId');
         const directRes = await callApi<{ arena: ResearchArenaDto }>(
           'GET',
           `/api/research/arena/${safePrevArenaId}`,
         );
         const directArena = directRes.data.arena;
-        if (directArena && isSameCombo(directArena) && (directArena.state === 'completed' || isResumableState(directArena))) {
+        if (
+          directArena &&
+          directArena.datasetId === selectedDatasetId &&
+          (directArena.state === 'completed' || isResumableState(directArena))
+        ) {
           currentArena = directArena;
+          trackedArenaId = directArena.id;
+          trackedArenaGenomeIds = [...directArena.genomeIds];
           trackedArenaReused = true;
         }
       } catch (err) {
@@ -1626,7 +1803,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       }
     }
 
-    // 8-b. 체크포인트 미일치 시 원장 목록에서 오직 'completed'인 동일 주차·동일 조합 세션만 재사용 (수동 paused/running/ready 침범 금지)
+    // 8-b. 체크포인트가 없거나 cancelled/halted/404일 때만 원장 목록에서 'completed' 동일 주차·동일 조합 재사용 (수동 paused/running/ready 침범 금지)
     if (!currentArena) {
       const arenasRes = await callApi<{ sessions: ResearchArenaDto[] }>('GET', '/api/research/arena?limit=50');
       const existingSessions = arenasRes.data.sessions ?? [];
@@ -1635,6 +1812,8 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       );
       if (sameWeekCompleted) {
         currentArena = sameWeekCompleted;
+        trackedArenaId = sameWeekCompleted.id;
+        trackedArenaGenomeIds = [...sameWeekCompleted.genomeIds];
         trackedArenaReused = true;
       }
     }
@@ -1660,19 +1839,19 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       });
       currentArena = started.data.arena;
       trackedArenaId = currentArena.id;
+      trackedArenaGenomeIds = [...currentArena.genomeIds];
       trackedArenaReused = false;
 
       // arena/start 직후 IN_PROGRESS 체크포인트 리포트 즉시 저장
-      await writeReportAtomically(
-        reportPath,
-        buildReport({
-          status: 'IN_PROGRESS',
-          reportWritten: true,
-          detail: `Shadow Arena(${currentArena.id}) 실행 중 체크포인트 기록`,
-          nCumulativeAfter: preArenaOv.data.nCumulative,
-          exitCode: 0,
-        }),
-      );
+      const ckptReport = buildReport({
+        status: 'IN_PROGRESS',
+        reportWritten: true,
+        detail: `Shadow Arena(${currentArena.id}) 실행 중 체크포인트 기록`,
+        nCumulativeAfter: preArenaOv.data.nCumulative,
+        exitCode: 0,
+      });
+      await writeReportAtomically(reportPath, ckptReport);
+      persistedCampaignCheckpoints = ckptReport.campaignCheckpoints;
     }
 
     if (currentArena) {
