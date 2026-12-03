@@ -2,7 +2,9 @@ import { z } from 'zod';
 
 import {
   isoDay,
+  isOfficialKrxNoticeUrl,
   needsSessionNotice,
+  OFFICIAL_KRX_NOTICE_HOST_PATTERN,
   resolveConfirmedKrxHours,
   resolveSessionNotice,
 } from './krx-calendar.ts';
@@ -16,10 +18,12 @@ const seconds = z.int().min(1).max(600);
 export const exchangeNotice = sessionWindow
   .safeExtend({
     date: z.iso.date(),
-    source: z.url({
-      protocol: /^https$/,
-      hostname: /^(?:(?:kind|global|www)\.krx\.co\.kr|securities\.koreainvestment\.com)$/,
-    }),
+    source: z
+      .url({
+        protocol: /^https$/,
+        hostname: OFFICIAL_KRX_NOTICE_HOST_PATTERN,
+      })
+      .refine(isOfficialKrxNoticeUrl, '공식 KRX·한국투자증권 HTTPS 공지 URL만 허용됩니다.'),
   })
   .refine(
     (s) => s.date !== '2026-11-19' || (s.open === '10:00' && s.close === '16:30'),

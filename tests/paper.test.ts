@@ -1721,3 +1721,70 @@ test('a matched but unchanged order gets a durable check time; a missing row can
     assert.deepEqual(f.store.displayPaperOrders()[0], filled);
   } finally { f.store.close(); }
 });
+
+test('R4: 실시간 대조 미설정 상태에서 미공지 특수일(2027-01-04 · 2027-11-18) 09:05 일반 수동 주문은 KIS POST 0건·paper_orders 추가 0건으로 차단되고 유효 공지 주입 후 10:05 제출은 통과한다', async (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  try {
+    for (const spec of [
+      {
+        date: '2027-01-04',
+        open: '10:00',
+        close: '15:30',
+        source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+      },
+      {
+        date: '2027-11-18',
+        open: '10:00',
+        close: '16:30',
+        source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+      },
+    ]) {
+      delete process.env.KRX_EXCHANGE_NOTICE;
+      t.mock.timers.enable({ apis: ['Date'], now: new Date(`${spec.date}T09:05:00+09:00`) });
+      const f = fixture('success');
+      const srv = await startTestServer(f.store, f.client);
+      try {
+        assert.equal(f.store.realtimeRequired(), false);
+
+        // 1) 미공지 특수일 09:05 직접 submit 및 HTTP /api/kis/order 모두 KIS POST 0건 · paper_orders 0건 차단
+        await assert.rejects(f.broker.submit(input()), /특별 개장일 공식 정규장 공지 확인/);
+        const unconfHttpRes = await fetch(`${srv.url}/api/kis/order`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: JSON.stringify(input()),
+        });
+        assert.equal(unconfHttpRes.status, 400);
+        assert.equal(f.count(), 0);
+        assert.equal(f.requests.length, 0);
+        assert.equal(f.store.paperOrders().length, 0);
+
+        // 2) 유효 공지 주입 후에도 개장 전(09:05 < 10:00)에는 차단 유지(KIS POST 0건 · paper_orders 0건)
+        process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(spec);
+        await assert.rejects(f.broker.submit(input()), /시간창 밖/);
+        assert.equal(f.count(), 0);
+        assert.equal(f.store.paperOrders().length, 0);
+
+        // 3) 유효 공지 주입 후 10:05 KST 제출은 정상 통과(accepted 1건, KIS POST 1건)
+        t.mock.timers.setTime(new Date(`${spec.date}T10:05:00+09:00`).getTime());
+        const okRes = await fetch(`${srv.url}/api/kis/order`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: JSON.stringify(input()),
+        });
+        assert.equal(okRes.status, 200);
+        const okBody = await okRes.json();
+        assert.equal(okBody.order.status, 'accepted');
+        assert.equal(f.count(), 1);
+        assert.equal(f.store.paperOrders().length, 1);
+        assert.equal(f.store.paperOrders()[0].status, 'accepted');
+      } finally {
+        await srv.close();
+        f.store.close();
+        t.mock.timers.reset();
+      }
+    }
+  } finally {
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
+});

@@ -49,7 +49,7 @@ export class MarketDataSync {
     this.persistFinished();
     if (this.active) return { code: 202, body: { ...this.active, scopeNotice, deduplicated: true } };
     const reasonCode =
-      targetDate === today && !afterCloseBuffer(today, Date.now(), this.market.notice)
+      targetDate === today && !afterCloseBuffer(today, Date.now(), this.market.noticeFor(today))
         ? 'BEFORE_CLOSE_BUFFER'
         : this.kis.connection().configured === false
           ? 'KIS_UNCONFIGURED'

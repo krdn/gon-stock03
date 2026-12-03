@@ -156,6 +156,27 @@ export function checkCalendarFreshness(day: string): CalendarFreshnessStatus {
 
 export const krxSessionNotice = (day: string) => sessions.find((s) => s.date === isoDay(day));
 
+/** KRX 특별 개장·정규장 공지 출처로 허용되는 공식 도메인 정규식. */
+export const OFFICIAL_KRX_NOTICE_HOST_PATTERN =
+  /^(?:(?:kind|global|www)\.krx\.co\.kr|securities\.koreainvestment\.com)$/;
+
+/**
+ * KRX 특별 개장일 공지 출처 URL이 공식 HTTPS 도메인 규약(`kind.krx.co.kr`, `global.krx.co.kr`,
+ * `www.krx.co.kr`, `securities.koreainvestment.com`, 자격증명 미포함)을 만족하는지 검증한다.
+ */
+export function isOfficialKrxNoticeUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  return OFFICIAL_KRX_NOTICE_HOST_PATTERN.test(parsed.hostname);
+}
+
 /**
  * 지정 일자(`YYYYMMDD` 또는 `YYYY-MM-DD`)에 대해 전달된 `ExchangeNotice`가 날짜·시각(`HH:MM`, `open < close`)·공식 HTTPS 출처 및
  * 2026-11-19 불변식을 만족하는지 검증한다.
@@ -170,7 +191,7 @@ export function isValidSessionNoticeForDay(
   if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(notice.open)) return false;
   if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(notice.close)) return false;
   if (!(notice.open < notice.close)) return false;
-  if (typeof notice.source !== 'string' || !notice.source.startsWith('https://')) return false;
+  if (!isOfficialKrxNoticeUrl(notice.source)) return false;
   if (parsed.iso === '2026-11-19' && (notice.open !== '10:00' || notice.close !== '16:30')) {
     return false;
   }

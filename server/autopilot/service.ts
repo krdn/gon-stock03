@@ -4,7 +4,6 @@ import {
   checkCalendarFreshness,
   isKrxTradingDay,
   resolveConfirmedKrxHours,
-  resolveSessionNotice,
 } from '../../shared/krx-calendar.ts';
 import type { BrokerOrder, ConnectionState, KisQuote, PaperOrder } from '../../shared/model.ts';
 import {
@@ -29,7 +28,12 @@ import {
   type PaperAutopilotWsMode,
 } from '../../shared/paper-autopilot.ts';
 import { afterCloseBuffer, type ExchangeNotice } from '../../shared/trading-policy.ts';
-import { APPROVAL_COOLDOWN_MS, KisNotSent, type KisClient } from '../kis.ts';
+import {
+  APPROVAL_COOLDOWN_MS,
+  KisNotSent,
+  resolveEffectiveExchangeNotice,
+  type KisClient,
+} from '../kis.ts';
 import type { MarketDataSync } from '../market-sync.ts';
 import { seoulDay } from '../morning.ts';
 import { AUTOPILOT_SUBMIT_CAPABILITY, type AutopilotSubmitContext, type PaperBroker } from '../paper.ts';
@@ -469,19 +473,18 @@ export class PaperAutopilot {
   }
 
   private effectiveNoticeFor(dayIso: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
-    return resolveSessionNotice(
-      dayIso,
+    return resolveEffectiveExchangeNotice(dayIso, {
       explicit,
-      this.paper.timingPolicy?.exchangeNotice,
-      this.notice,
-    );
+      policyNotice: this.paper.timingPolicy?.exchangeNotice,
+      envNotice: this.notice,
+    });
   }
 
   private openCutoffMs(dayIso: string): number {
-    const hours = resolveConfirmedKrxHours(dayIso, this.effectiveNoticeFor(dayIso));
-    if (!hours) return Number.POSITIVE_INFINITY;
-    const sessionOpenMs = Date.parse(`${dayIso}T${hours.open}:00+09:00`);
     const nineAmMs = Date.parse(`${dayIso}T09:00:00+09:00`);
+    const hours = resolveConfirmedKrxHours(dayIso, this.effectiveNoticeFor(dayIso));
+    if (!hours) return nineAmMs;
+    const sessionOpenMs = Date.parse(`${dayIso}T${hours.open}:00+09:00`);
     return Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs)
       ? Math.min(nineAmMs, sessionOpenMs)
       : nineAmMs;
@@ -1305,13 +1308,8 @@ export class PaperAutopilot {
       }
     }
 
-    const confirmedHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
-    const openCutoffMs = this.openCutoffMs(day);
     const isIntradayOrLater =
-      account !== 'unconfigured' &&
-      Boolean(confirmedHours) &&
-      Number.isFinite(openCutoffMs) &&
-      nowMs >= openCutoffMs;
+      account !== 'unconfigured' && this.isPostOpenCutoff(day, nowMs);
     const inMemoryUnverified =
       account !== 'unconfigured' &&
       (this.inMemoryUnverifiedKeys.has(memKey) || this.pendingPostOpenRecheck.has(memKey));

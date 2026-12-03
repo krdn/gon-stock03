@@ -4,8 +4,55 @@ import type { ConnectionState, ConnectionFailure, KisQuote, KisBar, KisOrderbook
 import { authenticationStatus, disconnectedConnection, freshness, QUOTE_REFRESH_MS } from '../shared/status.ts';
 import { dailyInput, INTRADAY_REFRESH_MS, MARKET_REFRESH_MS, marketDate, ORDERBOOK_REFRESH_MS, type DailyInput, type DailyPrice } from '../shared/market-data.ts';
 import { codeSchema } from '../shared/contracts.ts';
-import { isoDay } from '../shared/krx-calendar.ts';
+import { isoDay, resolveSessionNotice } from '../shared/krx-calendar.ts';
 import { exchangeNotice, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
+
+/**
+ * 환경변수 `KRX_EXCHANGE_NOTICE`를 파싱·검증해 반환한다(미설정 시 `undefined`, 형식·도메인 불일치 시 예외).
+ */
+export function configuredExchangeNotice(): ExchangeNotice | undefined {
+  const raw = process.env.KRX_EXCHANGE_NOTICE;
+  if (raw === undefined) return undefined;
+  try {
+    return exchangeNotice.parse(JSON.parse(raw));
+  } catch {
+    throw Error('KRX_EXCHANGE_NOTICE의 날짜·세션 시각·공식 출처를 확인하세요.');
+  }
+}
+
+/**
+ * 스키마 검증·런타임 조회에서 예외 전파 없이 유효한 `KRX_EXCHANGE_NOTICE`만 안전하게 반환한다.
+ */
+export function safeConfiguredExchangeNotice(): ExchangeNotice | undefined {
+  const raw = process.env.KRX_EXCHANGE_NOTICE;
+  if (!raw) return undefined;
+  try {
+    const parsed = exchangeNotice.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 서버 전 경로(`MarketData` · `Realtime` · `PaperBroker` · `PaperAutopilot` · `trading-plans`)가 공유하는
+ * 단일 공지 우선순위 해결기(`explicit > UI timingPolicy.exchangeNotice > KRX_EXCHANGE_NOTICE > 내장 sessions`).
+ */
+export function resolveEffectiveExchangeNotice(
+  day: string,
+  options: {
+    explicit?: ExchangeNotice;
+    policyNotice?: ExchangeNotice;
+    envNotice?: ExchangeNotice;
+  } = {},
+): ExchangeNotice | undefined {
+  return resolveSessionNotice(
+    day,
+    options.explicit,
+    options.policyNotice,
+    options.envNotice ?? safeConfiguredExchangeNotice(),
+  );
+}
 
 const BASE = 'https://openapivts.koreainvestment.com:29443';
 export const PAPER_KIS_REST_ORIGIN = BASE;
@@ -410,17 +457,11 @@ export class KisClient {
       ...(expectedPrice !== undefined ? { expectedPrice } : {}),
     };
   }
-  private resolveNotice(explicit?: ExchangeNotice): ExchangeNotice | undefined {
-    if (explicit) return explicit;
-    if (this.exchangeNotice) return this.exchangeNotice;
-    const raw = process.env.KRX_EXCHANGE_NOTICE;
-    if (!raw) return undefined;
-    try {
-      const parsed = exchangeNotice.safeParse(JSON.parse(raw));
-      return parsed.success ? parsed.data : undefined;
-    } catch {
-      return undefined;
-    }
+  private resolveNotice(day: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
+    return resolveEffectiveExchangeNotice(day, {
+      explicit,
+      policyNotice: this.exchangeNotice,
+    });
   }
   /**
    * KIS 당일 체결 분봉을 읽기 전용으로 조회한다 (15초 TTL · 동시 요청 합류 · 최대 100종목 · 미래 시각 클램프).
@@ -428,7 +469,7 @@ export class KisClient {
   async intraday(code: string, notice?: ExchangeNotice): Promise<KisIntraday> {
     const validCode = codeSchema.parse(code);
     const sessionDate = koreaDate();
-    const closeHour = krxHours(isoDay(sessionDate), this.resolveNotice(notice)).close.replace(':', '') + '00';
+    const closeHour = krxHours(isoDay(sessionDate), this.resolveNotice(sessionDate, notice)).close.replace(':', '') + '00';
     const cached = this.intradayCache.get(validCode);
     if (
       cached &&
@@ -455,7 +496,7 @@ export class KisClient {
   }
   private async loadIntraday(code: string, notice?: ExchangeNotice): Promise<KisIntraday> {
     const sessionDate = koreaDate();
-    const session = krxHours(isoDay(sessionDate), this.resolveNotice(notice));
+    const session = krxHours(isoDay(sessionDate), this.resolveNotice(sessionDate, notice));
     const closeHour = session.close.replace(':', '') + '00';
     const currentHour = koreaTime();
     const clampedHour = currentHour < closeHour ? currentHour : closeHour;

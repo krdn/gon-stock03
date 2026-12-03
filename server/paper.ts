@@ -10,15 +10,23 @@ import {
   type PaperAutopilotPolicy,
 } from '../shared/paper-autopilot.ts';
 import {
+  hasConfirmedKrxSession,
+  isCalendarSnapshotFresh,
   needsSessionNotice,
   resolveConfirmedKrxHours,
-  resolveSessionNotice,
 } from '../shared/krx-calendar.ts';
 import { seoulDay } from './morning.ts';
 import { oncePolicy, sessionBounds, validOncePolicy, type ExchangeNotice, type OncePolicy } from '../shared/trading-policy.ts';
 import { DEFAULT_PAPER_MAX_QTY, MAX_ORDER_QTY, paperRecoveryInput, samePaperIntent, type PaperOrderInput, type PaperRecoveryInput } from '../shared/contracts.ts';
 import type { PaperOrder, BrokerOrder, PaperEvidence, ConnectionState, PaperRiskSnapshot, KisOrderbook, KisQuote } from '../shared/model.ts';
-import { KisClient, KisFailure, KisRejected, KisNotSent, koreaDate } from './kis.ts';
+import {
+  KisClient,
+  KisFailure,
+  KisRejected,
+  KisNotSent,
+  koreaDate,
+  resolveEffectiveExchangeNotice,
+} from './kis.ts';
 import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
 import { Store } from './store.ts';
 import { halt } from './engine.ts';
@@ -31,7 +39,7 @@ const configuredApproval = z.object({ ...paperApprovalSchema.shape,
   ledgerPath: z.string().min(1), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/), code: z.string().regex(/^\d{6}$/),
   maxQty: z.int().positive().max(MAX_ORDER_QTY), maxAmount: z.int().positive().max(100000000),
   assetKind: z.enum(['stock', 'etf']), policy: oncePolicy,
-}).strict().refine(a => a.ledgerPath !== ':memory:' && (!a.policy.exchangeNotice || a.policy.exchangeNotice.date === a.date) && !!sessionBounds(a.date, a.policy.session, a.policy.exchangeNotice) &&
+}).strict().refine(a => a.ledgerPath !== ':memory:' && (!a.policy.exchangeNotice || a.policy.exchangeNotice.date === a.date) && !!sessionBounds(a.date, a.policy.session, resolveEffectiveExchangeNotice(a.date, { policyNotice: a.policy.exchangeNotice })) &&
   validOncePolicy(a.policy, a.orderType ?? 'limit', a.code, a.maxAmount, !!a.cancelProbe),
   '고정한 주문 정책·거래일·잔량 취소 범위를 확인하세요.');
 export const preparedApprovalSchema = z.union([paperApprovalSchema, configuredApproval]);
@@ -144,7 +152,11 @@ export class PaperBroker {
   setAutopilotBalanceObserver(observer?: (connection: ConnectionState) => void) { this.autopilotBalanceObserver = observer; }
   setEnvExchangeNotice(notice?: ExchangeNotice) { this.envNotice = notice; }
   effectiveNoticeFor(day: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
-    return resolveSessionNotice(day, explicit, this.timingPolicy?.exchangeNotice, this.envNotice);
+    return resolveEffectiveExchangeNotice(day, {
+      explicit,
+      policyNotice: this.timingPolicy?.exchangeNotice,
+      envNotice: this.envNotice,
+    });
   }
   morningAccount() { return !this.approval && !this.contract && this.kis.configured() ? this.kis.accountFingerprint() : null; }
   private restoredApproval = false;
@@ -216,6 +228,29 @@ export class PaperBroker {
     const close = appliedSession && appliedSession.close < '15:30' ? appliedSession.close : '15:30';
     const now = Date.now();
     if (now < Date.parse(`${date}T${open}:00+09:00`) || now >= Date.parse(`${date}T${close}:00+09:00`)) throw new KisNotSent('승인된 수동 실행 시간창 밖입니다.');
+  }
+  /**
+   * 일반 수동 주문(`!approval && !contract`) 경로에서도 캘린더 신선도 및 공지 필수 특수일(`2027-01-04`, `2027-11-18` 등)의
+   * 확정 세션(`hasConfirmedKrxSession` · `resolveConfirmedKrxHours`)을 Fail-Closed로 검증한다.
+   */
+  private checkManualSessionNotice() {
+    if (this.approval || this.contract) return;
+    const nowMs = this.kis.currentTimeMs();
+    const dayIso = seoulDay(nowMs);
+    if (!isCalendarSnapshotFresh(dayIso)) {
+      throw new KisNotSent('KRX 거래일 달력 스냅샷 유효기간이 만료되어 수동 주문을 차단했습니다.');
+    }
+    if (!needsSessionNotice(dayIso)) return;
+    const effectiveNotice = this.effectiveNoticeFor(dayIso);
+    const hours = resolveConfirmedKrxHours(dayIso, effectiveNotice);
+    if (!hours || !hasConfirmedKrxSession(dayIso, effectiveNotice)) {
+      throw new KisNotSent('특별 개장일 공식 정규장 공지 확인이 필요합니다.');
+    }
+    const startMs = Date.parse(`${dayIso}T${hours.open}:00+09:00`);
+    const endMs = Date.parse(`${dayIso}T${hours.close}:00+09:00`);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || nowMs < startMs || nowMs >= endMs) {
+      throw new KisNotSent(`특별 개장일(${dayIso}) 공식 정규장(${hours.open}~${hours.close}) 시간창 밖입니다.`);
+    }
   }
   private enqueue<T>(run: () => Promise<T>): Promise<T> {
     const job = this.queue.catch(() => {}).then(run); this.queue = job; return job;
@@ -531,6 +566,7 @@ export class PaperBroker {
       runSignalCheck();
       const checkRealtime = morning || autopilot ? runSignalCheck : this.realtimeGuard?.(input.code);
       checkContract();
+      if (!autopilot && !morning) this.checkManualSessionNotice();
       if (this.contract && !market) this.store.checkStrategyAmount(this.contract, input.price * input.qty);
       const quoteMs = (this.timingPolicy?.quoteSeconds ?? 5) * 1000;
       let claimed = false;
@@ -934,6 +970,7 @@ export class PaperBroker {
           runSignalCheck();
           checkRealtime?.();
           checkContract();
+          if (!autopilot && !morning) this.checkManualSessionNotice();
           this.checkWindow();
           if (autopilot && freshAutopilotBook) {
             const bookAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(freshAutopilotBook.observedAt);

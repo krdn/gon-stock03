@@ -18,11 +18,14 @@ import {
   checkCalendarFreshness,
   getKrxHolidaysForYear,
   hasConfirmedKrxSession,
+  hasValidSessionNotice,
   historicalCalendarSource,
   isCalendarSnapshotFresh,
   isHistoricalCalendarYearCovered,
   isKrxHistoricalTradingDay,
   isKrxTradingDay,
+  isOfficialKrxNoticeUrl,
+  isValidSessionNoticeForDay,
   krxHistoricalTradingDates,
   krxSessionNotice,
   krxTradingDates,
@@ -35,6 +38,7 @@ import { initialState } from '../shared/fixtures.ts';
 import {
   afterCloseBuffer,
   defaultOncePolicy,
+  exchangeNotice,
   krxHours,
   sessionBounds,
   type ExchangeNotice,
@@ -521,5 +525,68 @@ test('2026~2027 운영 신선도, 만료 임박 경고(30일), 2028 전 경로 F
     for (const item of representativeByYear) {
       (KRX_HISTORICAL_HOLIDAYS_BY_YEAR[item.year] as Set<string>).add(item.mmdd);
     }
+  }
+});
+
+test('R4: 공식 KRX·한국투자증권 공지 URL 검증이 hasValidSessionNotice와 exchangeNotice 입력 스키마에서 100% 일관 적용된다', () => {
+  const rejectedUrls = [
+    'https://evil.example/notice',
+    'http://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+    'https://user:pass@kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+    'https://kind.krx.co.kr.evil.example/notice',
+    'not-a-url',
+    '',
+  ];
+  const allowedUrls = [
+    'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+    'https://global.krx.co.kr/contents/GLB/05/0501/0501110000/GLB0501110000.jsp',
+    'https://www.krx.co.kr/main/main.jsp',
+    'https://securities.koreainvestment.com/main/Main.jsp',
+  ];
+
+  const csatBars = ['20271117', '20271118', '20271119'].map((date) => ({ date, volume: 100 }));
+
+  for (const url of rejectedUrls) {
+    const candidate = {
+      date: '2027-11-18',
+      open: '10:00',
+      close: '16:30',
+      source: url,
+    };
+    assert.equal(isOfficialKrxNoticeUrl(url), false, `비공식 URL 거부 필요: ${url}`);
+    assert.equal(isValidSessionNoticeForDay('2027-11-18', candidate), false);
+    assert.equal(
+      hasValidSessionNotice('2027-11-18', () => candidate),
+      false,
+    );
+    assert.equal(exchangeNotice.safeParse(candidate).success, false);
+    assert.equal(
+      verifyCalendar('20271117', '20271119', csatBars, (day) =>
+        day === '2027-11-18' ? candidate : krxSessionNotice(day),
+      ).verified,
+      false,
+    );
+  }
+
+  for (const url of allowedUrls) {
+    const candidate = {
+      date: '2027-11-18',
+      open: '10:00',
+      close: '16:30',
+      source: url,
+    };
+    assert.equal(isOfficialKrxNoticeUrl(url), true, `공식 URL 허용 필요: ${url}`);
+    assert.equal(isValidSessionNoticeForDay('2027-11-18', candidate), true);
+    assert.equal(
+      hasValidSessionNotice('2027-11-18', () => candidate),
+      true,
+    );
+    assert.equal(exchangeNotice.safeParse(candidate).success, true);
+    assert.equal(
+      verifyCalendar('20271117', '20271119', csatBars, (day) =>
+        day === '2027-11-18' ? candidate : krxSessionNotice(day),
+      ).verified,
+      true,
+    );
   }
 });

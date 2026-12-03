@@ -45,6 +45,7 @@ import {
   assertPaperKisWsEndpoint,
   type SocketFactory,
 } from '../server/realtime.ts';
+import { defaultOncePolicy } from '../shared/trading-policy.ts';
 import { ResearchStore } from '../server/research/research-store.ts';
 import { Store, previousKrxTradingDay } from '../server/store.ts';
 import type { StrategyContract } from '../server/strategy-contract.ts';
@@ -6994,5 +6995,189 @@ test('R3: server/http.ts makeServer에서 KRX_EXCHANGE_NOTICE 환경변수만으
     else process.env.KIS_WS_APPROVAL_KEY = prevWsKey;
     if (prevHtsId === undefined) delete process.env.KIS_HTS_ID;
     else process.env.KIS_HTS_ID = prevHtsId;
+  }
+});
+
+test('R4: UI timingPolicy.exchangeNotice(15:30)와 환경변수 KRX_EXCHANGE_NOTICE(16:30) 공존 시 MarketData·Realtime·PaperBroker·PaperAutopilot 전 경로가 동일하게 15:30을 선택한다', async (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  const dir = mkdtempSync(join(tmpdir(), 'r4-notice-precedence-'));
+  try {
+    const day = '2027-01-04';
+    const uiNotice = {
+      date: day,
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open-1530.htm',
+    };
+    const envNotice = {
+      date: day,
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open-1630.htm',
+    };
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(envNotice);
+
+    // 15:45 KST: 15:30 폐장 + 10분 버퍼는 지났으나 16:30 폐장 전인 시각
+    const at1545 = Date.parse(`${day}T15:45:00+09:00`);
+
+    const h = createMockAutopilotHarness({
+      t,
+      initialNow: at1545,
+      sessionDate: day,
+    });
+    const runDbPath = join(dir, 'approval.sqlite');
+    const runStore = new Store(runDbPath);
+    try {
+      const approval: PaperApproval = {
+        date: day,
+        requestId: randomUUID(),
+        ledgerPath: runDbPath,
+        accountFingerprint: h.kis.accountFingerprint(),
+        code: '005930',
+        maxQty: 1,
+        maxAmount: 150_000,
+        assetKind: 'stock',
+        policy: {
+          ...defaultOncePolicy(day),
+          exchangeNotice: uiNotice,
+          session: { open: '10:00', close: '15:30' },
+        },
+      };
+      runStore.configurePaperRun(approval);
+      const paper = new PaperBroker(runStore, h.kis, approval);
+      const market = new MarketData(
+        runStore,
+        h.kis,
+        fetch,
+        () => false,
+        () => paper.timingPolicy?.exchangeNotice,
+      );
+      paper.setEnvExchangeNotice(market.envNotice);
+      const realtime = new Realtime(
+        runStore,
+        paper,
+        {
+          approvalKey: SECRET_CANARIES.approvalKey,
+          htsId: SECRET_CANARIES.htsId,
+          session: { date: day, open: '10:00', close: '16:30', verified: true },
+        },
+        h.connect,
+        h.now,
+        undefined,
+        market.envNotice,
+      );
+      const sync = new MarketDataSync(runStore, h.kis, market, () => false);
+      const autopilot = new PaperAutopilot({
+        store: runStore,
+        kis: h.kis,
+        paper,
+        realtime,
+        sync,
+        dedicatedRun: false,
+        now: h.now,
+        notice: market.envNotice,
+      });
+
+      try {
+        // 4개 전 경로 모두 UI timingPolicy.exchangeNotice(15:30)를 선택해야 함
+        assert.equal(paper.effectiveNoticeFor(day)?.close, '15:30');
+        assert.equal(market.noticeFor(day)?.close, '15:30');
+        assert.equal(market.notice?.close, '15:30');
+        assert.equal(realtime.sessionOpen(), false, '15:45 KST에는 UI 15:30 마감 기준으로 Realtime이 닫혀야 합니다.');
+        assert.equal(
+          autopilot.isWithinRegularSession(day, at1545),
+          false,
+          '15:45 KST에는 UI 15:30 마감 기준으로 Autopilot 정규장도 닫혀야 합니다.',
+        );
+
+        // 15:45 KST에 MarketData 당일 수집 시작 및 Autopilot 장후 마감 모두 15:30(+10분=15:40) 기준으로 허용!
+        const dailyRun = market.start({
+          id: randomUUID(),
+          code: '005930',
+          from: '20270104',
+          to: '20270104',
+          adjustment: 'raw',
+        });
+        assert.equal(dailyRun.to, '20270104');
+        const closeSummary = await autopilot.runPostCloseIfDue(day);
+        assert.ok(closeSummary, '15:45 KST에 UI 15:30 마감 기준으로 Autopilot 장후 마감이 실행되어야 합니다.');
+        assert.equal(closeSummary.day, day);
+      } finally {
+        autopilot.close();
+        realtime.stop(true);
+      }
+    } finally {
+      runStore.close();
+      h.cleanup();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
+});
+
+test('R4: 미공지 2027-01-04 10:30 KST에 잔고 관측 시 openCutoffMs가 09:00 KST로 적용되어 isPreOpen === false(pre_open_verified = 0 유지)로 판정된다', async (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  delete process.env.KRX_EXCHANGE_NOTICE;
+
+  const at1030 = Date.parse('2027-01-04T10:30:00+09:00');
+  const h = createMockAutopilotHarness({
+    t,
+    initialNow: at1030,
+    sessionDate: '2027-01-04',
+  });
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261231');
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(
+    h.store,
+    paper,
+    {
+      approvalKey: SECRET_CANARIES.approvalKey,
+      htsId: SECRET_CANARIES.htsId,
+      session: { date: '2027-01-04', open: '09:00', close: '15:30', verified: true },
+    },
+    h.connect,
+    h.now,
+  );
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    const acct = h.kis.accountFingerprint();
+    // 1) 미공지 2027-01-04 10:30 KST 잔고 관측 시 pre_open_verified = 1이 기록되지 않아야 함
+    await paper.refresh(true);
+    assert.notEqual(
+      h.store.autopilotBaselineState(acct, '2027-01-04')?.preOpenVerified,
+      true,
+      '미공지 거래일 10:30 KST 잔고 관측이 개장 전 검증(pre_open_verified=1)으로 저장되면 안 됩니다.',
+    );
+
+    // 2) 10:30 KST에 가동(arm) 시에도 개장 전 기준자산 부재로 unverified = true, preOpenVerified = false 유지
+    const snap = await autopilot.arm({});
+    const persisted = h.store.autopilotBaselineState(acct, '2027-01-04');
+    assert.ok(persisted);
+    assert.equal(persisted.preOpenVerified, false);
+    assert.equal(persisted.unverified, true);
+    assert.equal(h.store.isAutopilotBaselineUnverified(acct, '2027-01-04'), true);
+    assert.equal(snap.effectiveLimits.ledgerBuyAllowed, false);
+    assert.equal(snap.phase, 'pre_open_ready');
+  } finally {
+    autopilot.close();
+    realtime.stop(true);
+    h.cleanup();
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
   }
 });

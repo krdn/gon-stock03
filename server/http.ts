@@ -14,7 +14,6 @@ import {
 } from '../shared/morning.ts';
 import { researchDecision } from './morning-replay.ts';
 import { isKstWeekend } from '../shared/trading-policy.ts';
-import { resolveSessionNotice } from '../shared/krx-calendar.ts';
 import { closeMorning, morningCloseWarning } from './morning-close.ts';
 import { applyExposure } from './morning-exposure.ts';
 import { MorningScan } from './morning-scan.ts';
@@ -72,14 +71,20 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     if (isResearchSecurityError(err)) throw err;
     research = createDegradedResearchMount(err);
   }
-  const market: MarketData = new MarketData(store, kis, fetch, (): boolean => sync.running);
-  paper.setEnvExchangeNotice(market.notice);
+  const market: MarketData = new MarketData(
+    store,
+    kis,
+    fetch,
+    (): boolean => sync.running,
+    () => paper.timingPolicy?.exchangeNotice,
+  );
+  paper.setEnvExchangeNotice(market.envNotice);
   const morningNow = realtimeOptions?.now ?? (() => Date.now());
   const startupDay = seoulDay(morningNow());
   const startupNotice =
-    resolveSessionNotice(startupDay, paper.timingPolicy?.exchangeNotice, market.notice) ??
+    market.noticeFor(startupDay) ??
     paper.timingPolicy?.exchangeNotice ??
-    market.notice;
+    market.envNotice;
   const realtime = new Realtime(
     store,
     paper,
@@ -87,7 +92,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     realtimeOptions?.connect,
     realtimeOptions?.now,
     undefined,
-    market.notice,
+    market.envNotice,
   );
   const account = () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured');
   const scan = new MorningScan(store, kis, market);
@@ -180,7 +185,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     sync,
     dedicatedRun: Boolean(approval || contract),
     now: realtimeOptions?.now,
-    notice: market.notice,
+    notice: market.envNotice,
     readPromotedStudioCandidates,
   });
   let generating = false;

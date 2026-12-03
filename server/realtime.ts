@@ -3,7 +3,6 @@ import {
   isCalendarSnapshotFresh,
   isKrxTradingDay,
   resolveConfirmedKrxHours,
-  resolveSessionNotice,
   verifyCalendar,
 } from '../shared/krx-calendar.ts';
 import { addDays, type DailyPrice } from '../shared/market-data.ts';
@@ -16,7 +15,7 @@ import WebSocket from 'ws';
 import { z } from 'zod';
 import { isSqliteBusyError, Store } from './store.ts';
 import { PaperBroker } from './paper.ts';
-import { KisNotSent } from './kis.ts';
+import { KisNotSent, resolveEffectiveExchangeNotice } from './kis.ts';
 import { record, signal } from './engine.ts';
 import type { PaperOrder, Strategy, StrategyEvaluation } from '../shared/model.ts';
 import type { RealtimeStatus } from '../shared/realtime.ts';
@@ -426,7 +425,10 @@ export class Realtime {
     this.envNotice = notice;
   }
   private effectiveNoticeFor(day: string): ExchangeNotice | undefined {
-    return resolveSessionNotice(day, this.paper.timingPolicy?.exchangeNotice, this.envNotice);
+    return resolveEffectiveExchangeNotice(day, {
+      policyNotice: this.paper.timingPolicy?.exchangeNotice,
+      envNotice: this.envNotice,
+    });
   }
   socketOwner(): RealtimeSocketOwner {
     return this.owner;
