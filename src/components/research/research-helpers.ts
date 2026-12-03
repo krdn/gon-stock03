@@ -228,10 +228,13 @@ export const RAW_EXECUTION_DIAGNOSTIC_LABELS: Readonly<
   Record<RawExecutionDiagnosticCode, string>
 > = {
   LEDGER_MISSING: '독립 기업행위(corporate_action_factors) 원장 미구축 또는 거부 상태',
-  COVERAGE_INCOMPLETE: '기업행위 원장 종목·기간 커버리지 불완전',
+  LEDGER_UNVERIFIED: "기업행위 원장 버전 미검증('draft' 등 교차검증 미통과 차단)",
+  LEDGER_INTEGRITY_ERROR: '기업행위 원장 물리 격리·이벤트 체인·해시(events_sha256) 무결성 위반',
+  COVERAGE_INCOMPLETE: '기업행위 원장 종목·기간([tradeDate, asOf]) 커버리지 불완전',
   FACTOR_MISMATCH: '원주가×독립 조정계수 대 수정주가 정합성(0.1%) 불일치',
   EX_DATE_BASE_UNRESOLVED: '권리락·분할 기준일(ex_date) 가격제한 기준가 유도 불가',
-  UNIT_MIXED: '조정계수(factor ≠ 1) 구간 수량·가격 단위 혼용 차단(이중 시리즈 미도입)',
+  UNIT_MIXED: '비단위 조정계수(ratioNum !== ratioDen) 구간 수량·가격 단위 혼용 차단',
+  PRICE_BOUNDS_OR_TICK_VIOLATION: '원주가 시가·실체결가의 KRX 호가단위·일중 고저·±30% 가격제한 위반',
   RAW_BAR_MISSING: '실행일 또는 전일 원주가(observed_daily_raw) 일봉 원천 부재',
   BROKER_EXECUTION_MISSING: '검증된 브로커 실체결(주문·체결번호·실체결가·일시·매도세) 원천 부재',
   VERIFIED_OK: '독립 기업행위 원장·원주가·브로커 실체결 3중 대조 검증 통과',
@@ -785,7 +788,7 @@ export function buildLineageTree(
       const sa = a.trainScore ?? -Infinity;
       const sb = b.trainScore ?? -Infinity;
       if (sb !== sa) return sb - sa;
-      return a.genomeId.localeCompare(b.genomeId);
+      return a.genomeId < b.genomeId ? -1 : a.genomeId > b.genomeId ? 1 : 0;
     });
     for (const item of list) sortNodes(item.children);
   };

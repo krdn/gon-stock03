@@ -41,13 +41,16 @@ export const CORPORATE_ACTION_LEDGER_STATUSES = ['draft', 'verified', 'rejected'
 
 export type CorporateActionLedgerStatus = (typeof CORPORATE_ACTION_LEDGER_STATUSES)[number];
 
-/** 원주가·기업행위·브로커 실체결 대조 구조화 진단 사유 코드 8종. */
+/** 원주가·기업행위·브로커 실체결 대조 구조화 진단 사유 코드 11종. */
 export const RAW_EXECUTION_DIAGNOSTIC_CODES = [
   'LEDGER_MISSING',
+  'LEDGER_UNVERIFIED',
+  'LEDGER_INTEGRITY_ERROR',
   'COVERAGE_INCOMPLETE',
   'FACTOR_MISMATCH',
   'EX_DATE_BASE_UNRESOLVED',
   'UNIT_MIXED',
+  'PRICE_BOUNDS_OR_TICK_VIOLATION',
   'RAW_BAR_MISSING',
   'BROKER_EXECUTION_MISSING',
   'VERIFIED_OK',
@@ -64,7 +67,55 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const YMD_DATE_RE = /^\d{8}$/;
 const SHA256_LOWER_HEX_RE = /^[0-9a-f]{64}$/;
 const SAFE_EVENT_ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
+const SAFE_RULE_VERSION_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const FORBIDDEN_EVENT_ID_CHARS_RE = /(\.\.|[/\\]|^[a-zA-Z]+:\/\/|[;$`|&<>()\r\n\0\s])/;
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const PUBLIC_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;
+const RESERVED_OR_LOCAL_TLDS: ReadonlySet<string> = new Set([
+  'localhost',
+  'local',
+  'internal',
+  'invalid',
+  'test',
+  'example',
+  'home',
+  'lan',
+]);
+
+/** 2022~2026 공식 KRX 평일 휴장일(MMDD) 무의존성 스냅샷 (`shared/krx-calendar.ts`와 1:1 패리티 검증). */
+const CORPORATE_ACTION_KRX_MIN_YEAR = 2022;
+const CORPORATE_ACTION_KRX_MAX_YEAR = 2026;
+const CORPORATE_ACTION_KRX_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySet<string>>> =
+  Object.freeze({
+    2022: new Set(
+      '0131 0201 0202 0301 0309 0505 0601 0606 0815 0909 0912 1003 1010 1230'.split(' '),
+    ),
+    2023: new Set(
+      '0123 0124 0301 0501 0505 0529 0606 0815 0928 0929 1002 1003 1009 1225 1229'.split(' '),
+    ),
+    2024: new Set(
+      '0101 0209 0212 0301 0410 0501 0506 0515 0606 0815 0916 0917 0918 1001 1003 1009 1225 1231'.split(
+        ' ',
+      ),
+    ),
+    2025: new Set(
+      '0101 0127 0128 0129 0130 0303 0501 0505 0506 0603 0606 0815 1003 1006 1007 1008 1009 1225 1231'.split(
+        ' ',
+      ),
+    ),
+    2026: new Set(
+      '0101 0216 0217 0218 0302 0501 0505 0525 0603 0717 0817 0924 0925 1005 1009 1225 1231'.split(
+        ' ',
+      ),
+    ),
+  });
+
+/**
+ * 호스트 로캘(`localeCompare`)과 무관한 UTF-16 코드유닛 결정론 문자열 비교기.
+ */
+export function compareAsciiLex(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 /** 비밀값·토큰·계좌번호 패턴 정규식(에러 메시지에 원문 에코 금지). */
 const SECRET_OR_ACCOUNT_QUERY_RE =
@@ -179,10 +230,10 @@ export interface DerivedAdjustmentFactorResult {
   tradeDate: string;
   asOf: string;
   factor: number;
-  /** 기약분수 분자 10진 문자열 (`JSON.stringify` 안전 직렬화 보장). */
-  ratioNum: string;
-  /** 기약분수 분모 10진 문자열 (`JSON.stringify` 안전 직렬화 보장). */
-  ratioDen: string;
+  /** 정확 기약분수 분자 (`gcd` 기약화 완료 양의 `bigint`). */
+  ratioNum: bigint;
+  /** 정확 기약분수 분모 (`gcd` 기약화 완료 양의 `bigint`). */
+  ratioDen: bigint;
   appliedEventIds: string[];
   ignoredCashDividendEventIds: string[];
 }
@@ -342,6 +393,50 @@ export function assertStrictIsoCalendarDate(raw: unknown, fieldName: string): st
   return raw;
 }
 
+function gregorianDayOfWeek(year: number, month: number, day: number): number {
+  // Sakamoto 알고리즘: 0 = 일요일, 1 = 월요일, ..., 6 = 토요일
+  const offsets = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+  const y = month < 3 ? year - 1 : year;
+  return (y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400) + offsets[month - 1]! + day) % 7;
+}
+
+/**
+ * 기업행위 `exDate`가 유효한 평일이자(2022~2026 커버 연도일 경우) 공식 KRX 개장 거래일인지 판정한다.
+ */
+export function checkCorporateActionKrxTradingDay(rawDate: string): {
+  valid: boolean;
+  reason?: 'INVALID_DATE' | 'WEEKEND' | 'KRX_HOLIDAY';
+} {
+  let iso: string;
+  try {
+    iso = normalizeToIsoDate(rawDate, 'exDate');
+  } catch {
+    return { valid: false, reason: 'INVALID_DATE' };
+  }
+  const year = Number(iso.slice(0, 4));
+  const month = Number(iso.slice(5, 7));
+  const day = Number(iso.slice(8, 10));
+  const dow = gregorianDayOfWeek(year, month, day);
+  if (dow === 0 || dow === 6) {
+    return { valid: false, reason: 'WEEKEND' };
+  }
+  if (year >= CORPORATE_ACTION_KRX_MIN_YEAR && year <= CORPORATE_ACTION_KRX_MAX_YEAR) {
+    const mmdd = `${iso.slice(5, 7)}${iso.slice(8, 10)}`;
+    const holidays = CORPORATE_ACTION_KRX_HOLIDAYS_BY_YEAR[year];
+    if (holidays?.has(mmdd)) {
+      return { valid: false, reason: 'KRX_HOLIDAY' };
+    }
+  }
+  return { valid: true };
+}
+
+/**
+ * 지정 일자가 기업행위 `exDate`로 허용되는 KRX 평일 거래일인지 불리언으로 반환한다.
+ */
+export function isCorporateActionKrxTradingDay(rawDate: string): boolean {
+  return checkCorporateActionKrxTradingDay(rawDate).valid;
+}
+
 /**
  * 6자리 숫자 종목코드(`005930` 등)를 검증한다.
  */
@@ -414,13 +509,51 @@ export function validateCorporateActionSourceUrl(raw: unknown, fieldName = 'sour
   const host = parsed.hostname.toLowerCase();
   if (
     host.length === 0 ||
-    host === 'localhost' ||
-    host.endsWith('.local') ||
+    host.length > 253 ||
+    host.startsWith('.') ||
+    host.endsWith('.') ||
+    host.includes('..') ||
     host.startsWith('[') ||
-    /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
-    !host.includes('.')
+    host.endsWith(']') ||
+    host.includes(':')
   ) {
     throw new Error(`${fieldName} 호스트는 유효한 공개 도메인이어야 합니다.`);
+  }
+  const labels = host.split('.');
+  if (labels.length < 2 || labels.some((label) => !DOMAIN_LABEL_RE.test(label))) {
+    throw new Error(`${fieldName} 호스트는 유효한 공개 도메인이어야 합니다.`);
+  }
+  const tld = labels[labels.length - 1]!;
+  if (
+    /^\d+$/.test(tld) ||
+    !PUBLIC_TLD_RE.test(tld) ||
+    host === 'localhost' ||
+    RESERVED_OR_LOCAL_TLDS.has(tld)
+  ) {
+    throw new Error(`${fieldName} 호스트는 유효한 공개 도메인이어야 합니다.`);
+  }
+  return raw;
+}
+
+/**
+ * `ruleVersion` 필드를 엄격 검증한다(`typeof === 'string'`, 안전 식별자 문자셋, 비밀값 패턴 차단).
+ */
+export function validateCorporateActionRuleVersion(
+  raw: unknown,
+  fieldName = 'ruleVersion',
+): string {
+  if (typeof raw !== 'string') {
+    throw new Error(`${fieldName} 필드는 문자열이어야 합니다.`);
+  }
+  if (
+    raw.length === 0 ||
+    raw.length > 64 ||
+    raw !== raw.trim() ||
+    !SAFE_RULE_VERSION_RE.test(raw) ||
+    FORBIDDEN_EVENT_ID_CHARS_RE.test(raw) ||
+    containsForbiddenSecretPattern(raw)
+  ) {
+    throw new Error(`${fieldName} 형식이 올바르지 않거나 금지된 패턴이 포함되어 있습니다.`);
   }
   return raw;
 }
@@ -501,19 +634,13 @@ export function validateCorporateActionEvent(
   if (typeof event.sourceDocSha256 !== 'string' || !SHA256_LOWER_HEX_RE.test(event.sourceDocSha256)) {
     throw new Error('sourceDocSha256은 64자리 소문자 16진수 SHA-256 해시여야 합니다.');
   }
-  if (
-    typeof event.ruleVersion !== 'string' ||
-    event.ruleVersion.trim().length === 0 ||
-    event.ruleVersion !== event.ruleVersion.trim() ||
-    event.ruleVersion.length > 64
-  ) {
-    throw new Error('ruleVersion은 비어 있지 않은 문자열이어야 합니다.');
-  }
+  validateCorporateActionRuleVersion(event.ruleVersion, 'ruleVersion');
   if (event.supersedesEventId !== undefined && event.supersedesEventId !== null) {
     if (
       typeof event.supersedesEventId !== 'string' ||
       !SAFE_EVENT_ID_RE.test(event.supersedesEventId) ||
-      FORBIDDEN_EVENT_ID_CHARS_RE.test(event.supersedesEventId)
+      FORBIDDEN_EVENT_ID_CHARS_RE.test(event.supersedesEventId) ||
+      containsForbiddenSecretPattern(event.supersedesEventId)
     ) {
       throw new Error('supersedesEventId 형식이 올바르지 않습니다.');
     }
@@ -537,7 +664,8 @@ export function gcdBigInt(a: bigint, b: bigint): bigint {
   return x === 0n ? 1n : x;
 }
 
-const SAFE_DOUBLE_BOUND = 10n ** 290n;
+const MAX_EXACT_MANTISSA_BIGINT = 9_007_199_254_740_991n;
+const FRACTION_MANTISSA_BITS = 120;
 
 function bitLengthPositiveBigInt(v: bigint): number {
   return v.toString(2).length;
@@ -545,6 +673,9 @@ function bitLengthPositiveBigInt(v: bigint): number {
 
 /**
  * 기약 `BigInt` 양수 분수(`num / den`)를 오버플로 없이 IEEE-754 유한 양수 `number`로 변환한다.
+ * - `num`, `den`이 `Number.MAX_SAFE_INTEGER`를 초과하거나 지수 차(`numBits - denBits`)가 크더라도
+ *   실제 비율이 IEEE-754 유한 양수 범위 `(0, Number.MAX_VALUE]` 내에 있으면 지수 분리 정규화로 정밀 변환한다.
+ * - 실제 IEEE-754 오버플로(`Infinity`) 또는 언더플로(`0`)인 경우에만 예외를 발생시킨다.
  */
 export function positiveBigIntFractionToNumber(num: bigint, den: bigint): number {
   if (num <= 0n || den <= 0n) {
@@ -552,25 +683,51 @@ export function positiveBigIntFractionToNumber(num: bigint, den: bigint): number
   }
   if (num === den) return 1;
 
-  let scaledNum = num;
-  let scaledDen = den;
-  if (scaledNum >= SAFE_DOUBLE_BOUND || scaledDen >= SAFE_DOUBLE_BOUND) {
-    const maxBits = Math.max(bitLengthPositiveBigInt(scaledNum), bitLengthPositiveBigInt(scaledDen));
-    const shift = BigInt(Math.max(0, maxBits - 512));
-    if (shift > 0n) {
-      scaledNum >>= shift;
-      scaledDen >>= shift;
-      if (scaledNum <= 0n || scaledDen <= 0n) {
-        throw new Error('조정계수 분수 스케일 변환 결과가 표현 범위를 벗어났습니다.');
-      }
+  if (num <= MAX_EXACT_MANTISSA_BIGINT && den <= MAX_EXACT_MANTISSA_BIGINT) {
+    const direct = Number(num) / Number(den);
+    if (!Number.isFinite(direct) || direct <= 0) {
+      throw new Error(`유효하지 않은 조정계수 산출값(${String(direct)})입니다.`);
     }
+    return direct;
   }
 
-  const ratio = Number(scaledNum) / Number(scaledDen);
-  if (!Number.isFinite(ratio) || ratio <= 0) {
-    throw new Error(`유효하지 않은 조정계수 산출값(${String(ratio)})입니다.`);
+  const numBits = bitLengthPositiveBigInt(num);
+  const denBits = bitLengthPositiveBigInt(den);
+  const exp2 = numBits - denBits;
+
+  // IEEE-754 binary64 유한 양수 지수 경계: [2^-1074, (2 - 2^-52) * 2^1023]
+  if (exp2 > 1024) {
+    throw new Error('조정계수 분수 산출값이 IEEE-754 최대 유한 범위를 초과했습니다(오버플로).');
   }
-  return ratio;
+  if (exp2 < -1076) {
+    throw new Error('조정계수 분수 산출값이 IEEE-754 최소 양수 범위 미만입니다(언더플로).');
+  }
+
+  const shift = FRACTION_MANTISSA_BITS - exp2;
+  const scaledNum = shift >= 0 ? num << BigInt(shift) : num;
+  const scaledDen = shift < 0 ? den << BigInt(-shift) : den;
+
+  const q = scaledNum / scaledDen;
+  const rem = scaledNum % scaledDen;
+  const qWithSticky = (q << 1n) | (rem !== 0n ? 1n : 0n);
+
+  let value = Number(qWithSticky) * 2 ** -(FRACTION_MANTISSA_BITS + 1);
+  let remExp = exp2;
+  while (remExp > 0) {
+    const step = Math.min(512, remExp);
+    value *= 2 ** step;
+    remExp -= step;
+  }
+  while (remExp < 0) {
+    const step = Math.max(-512, remExp);
+    value *= 2 ** step;
+    remExp -= step;
+  }
+
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`유효하지 않은 조정계수 산출값(${String(value)})입니다.`);
+  }
+  return value;
 }
 
 function compareEventsDeterministic(
@@ -578,9 +735,9 @@ function compareEventsDeterministic(
   b: CorporateActionEventRecord,
 ): number {
   return (
-    a.code.localeCompare(b.code) ||
-    a.exDate.localeCompare(b.exDate) ||
-    a.eventId.localeCompare(b.eventId)
+    compareAsciiLex(a.code, b.code) ||
+    compareAsciiLex(a.exDate, b.exDate) ||
+    compareAsciiLex(a.eventId, b.eventId)
   );
 }
 
@@ -629,6 +786,11 @@ export function resolveActiveCorporateActionEvents(
     if (target.code !== ev.code) {
       throw new Error(
         `이벤트('${ev.eventId}', code=${ev.code})가 다른 종목('${target.code}') 이벤트를 대체할 수 없습니다.`,
+      );
+    }
+    if (compareAsciiLex(ev.announceDate, target.announceDate) < 0) {
+      throw new Error(
+        `정정 이벤트('${ev.eventId}', announceDate=${ev.announceDate})는 선행 이벤트('${target.eventId}', announceDate=${target.announceDate})보다 이른 공시일을 가질 수 없습니다.`,
       );
     }
     const priorSuperseder = supersededByTarget.get(supId);
@@ -762,8 +924,8 @@ export function deriveAsOfAdjustmentFactor(
     tradeDate: tradeDateIso,
     asOf: asOfIso,
     factor,
-    ratioNum: accNum.toString(10),
-    ratioDen: accDen.toString(10),
+    ratioNum: accNum,
+    ratioDen: accDen,
     appliedEventIds,
     ignoredCashDividendEventIds,
   };
@@ -1016,25 +1178,31 @@ export function computeExDateBasePrice(
 }
 
 /**
- * 종목과 거래일이 원장 커버리지(`symbols`)에 완전히 포함되는지 판정한다.
+ * 종목과 `[tradeDate, asOf]` 전체 평가 창이 원장 커버리지(`symbols`)에 완전히 포함되는지 판정한다.
+ * - `toDate < asOf`인 경우 `(toDate, asOf]` 구간에 미큐레이션 기업행위가 누락될 수 있으므로 즉시 `false`를 반환한다.
  */
 export function isCorporateActionCoverageSatisfied(
   coverage: CorporateActionLedgerCoverage | null | undefined,
   code: string,
   tradeDate: string,
+  asOf: string = tradeDate,
 ): boolean {
   if (!coverage || !Array.isArray(coverage.symbols)) return false;
   const cleanCode = assertCorporateActionSymbolCode(code, 'code');
   const tradeDateIso = normalizeToIsoDate(tradeDate, 'tradeDate');
+  const asOfIso = normalizeToIsoDate(asOf, 'asOf');
+  if (compareAsciiLex(tradeDateIso, asOfIso) > 0) {
+    return false;
+  }
   for (const item of coverage.symbols) {
     if (
       item &&
       item.code === cleanCode &&
       isValidIsoCalendarDate(item.fromDate) &&
       isValidIsoCalendarDate(item.toDate) &&
-      item.fromDate <= item.toDate &&
-      item.fromDate <= tradeDateIso &&
-      tradeDateIso <= item.toDate
+      compareAsciiLex(item.fromDate, item.toDate) <= 0 &&
+      compareAsciiLex(item.fromDate, tradeDateIso) <= 0 &&
+      compareAsciiLex(asOfIso, item.toDate) <= 0
     ) {
       return true;
     }
@@ -1072,7 +1240,7 @@ export function crossCheckCorporateActionFactors(
   let totalCheckedDays = 0;
   let totalMismatchDays = 0;
 
-  const sortedSymbols = [...input.symbols].sort((a, b) => a.code.localeCompare(b.code));
+  const sortedSymbols = [...input.symbols].sort((a, b) => compareAsciiLex(a.code, b.code));
   for (const sym of sortedSymbols) {
     const code = assertCorporateActionSymbolCode(sym.code, 'symbols[].code');
     if (!Array.isArray(sym.observations)) {
@@ -1085,6 +1253,11 @@ export function crossCheckCorporateActionFactors(
           throw new Error(`종목(${code}) observations[${idx}]가 유효한 객체가 아닙니다.`);
         }
         const dateIso = normalizeToIsoDate(obs.date, `observations[${idx}].date`);
+        if (compareAsciiLex(dateIso, asOfIso) > 0) {
+          throw new Error(
+            `종목(${code}) 관측일(${dateIso})은 기준 시점 asOf(${asOfIso}) 이전이거나 같아야 합니다.`,
+          );
+        }
         if (
           typeof obs.rawClose !== 'number' ||
           !Number.isFinite(obs.rawClose) ||
@@ -1107,7 +1280,7 @@ export function crossCheckCorporateActionFactors(
         (
           a: { dateIso: string; rawClose: number; adjustedClose: number },
           b: { dateIso: string; rawClose: number; adjustedClose: number },
-        ) => a.dateIso.localeCompare(b.dateIso),
+        ) => compareAsciiLex(a.dateIso, b.dateIso),
       );
 
     const seenDates = new Set<string>();

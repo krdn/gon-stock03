@@ -9,29 +9,18 @@
  */
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
   isHistoricalCalendarYearCovered,
   isKrxHistoricalTradingDay,
 } from '../shared/krx-calendar.ts';
-import {
-  computeCorporateActionEventsSha256,
-  crossCheckCorporateActionFactors,
-  type CorporateActionCrossCheckReport,
-  type CorporateActionEventRecord,
-  type CorporateActionEventType,
-  type CorporateActionLedgerCoverage,
-  type CorporateActionLedgerStatus,
-  type CorporateActionSourceKind,
-  type CorporateActionSymbolCoverage,
-} from '../shared/quant/corporate-actions.ts';
+import type { CorporateActionLedgerStatus } from '../shared/quant/corporate-actions.ts';
 import {
   ResearchStore,
   assertIsolatedResearchDbPath,
+  evaluateCorporateActionImportAgainstSnapshot,
   parseStrictCorporateActionImportPayload,
-  type CorporateActionImportResult,
-  type CorporateActionLedgerVersionRecord,
+  readCorporateActionSnapshotReadOnly,
   type ParsedCorporateActionImportRequest,
 } from '../server/research/research-store.ts';
 import { ResearchHttpError } from '../server/research/types.ts';
@@ -60,9 +49,9 @@ export const IMPORT_CORPORATE_ACTIONS_HELP_TEXT = [
   '  npx tsx scripts/import-corporate-actions.ts --file <json-path> [옵션]',
   '',
   '옵션:',
-  '  --file <path>          임포트할 로컬 JSON 파일 경로 (.json 정규 파일, 심링크 금지, 최대 2MiB)',
-  '  --db <path>            대상 격리 연구 DB 경로 (기본: <cwd>/.local/research.sqlite)',
-  '  --workspace-db <path>  물리 격리 대조용 운영 DB 경로 (기본: <cwd>/.local/workspace.sqlite, 읽기·쓰기 미수행)',
+  '  --file <path>          임포트할 로컬 JSON 파일 경로 (<cwd> 하위 .json 정규 파일, 심링크 금지, 최대 2MiB)',
+  '  --db <path>            대상 격리 연구 DB 경로 (<cwd>/.local 하위 전용, 기본: <cwd>/.local/research.sqlite)',
+  '  --workspace-db <path>  물리 격리 대조용 운영 DB 경로 (<cwd>/.local 하위 전용, 기본: <cwd>/.local/workspace.sqlite)',
   '  --dry-run              스키마·KRX 거래일·해시·URL·멱등/충돌·교차검증만 수행 (디스크 쓰기 0건)',
   '  --json                 기계 판독 JSON 결과 출력',
   '  -h, --help             이 도움말을 출력하고 종료 (파일·DB 접근 0건)',
@@ -78,6 +67,15 @@ export type ImportCorporateActionsStatus =
   | 'IDEMPOTENT_NOOP'
   | 'DRY_RUN_OK';
 
+export interface ImportCorporateActionsBoundaryOptions {
+  /** 기준 작업 디렉터리(미지정 시 `process.cwd()`). */
+  cwd?: string;
+  /** 테스트 DI 전용: `--file` 허용 루트 디렉터리 목록(미지정 시 `realpathSync(cwd)` 단독). */
+  allowedInputRoots?: readonly string[];
+  /** 테스트 DI 전용: `--db` 및 `--workspace-db` 허용 루트 디렉터리 목록(미지정 시 `realpathSync(cwd)/.local` 단독). */
+  allowedDbRoots?: readonly string[];
+}
+
 export interface ImportCorporateActionsCliOptions {
   help: boolean;
   filePath: string;
@@ -85,6 +83,8 @@ export interface ImportCorporateActionsCliOptions {
   workspaceDbPath: string;
   dryRun: boolean;
   json: boolean;
+  allowedInputRoots?: readonly string[];
+  allowedDbRoots?: readonly string[];
 }
 
 export interface ImportCorporateActionsCliReport {
@@ -119,7 +119,65 @@ export class ImportCorporateActionsCliError extends Error {
   }
 }
 
-function assertSafeLocalJsonFilePath(rawFile: string, cwd: string): string {
+function resolveExistingAncestorRealpath(absPath: string): string {
+  const trailing: string[] = [];
+  let cursor = absPath;
+  while (true) {
+    if (existsSync(cursor)) {
+      const realBase = realpathSync(cursor);
+      return trailing.length > 0 ? path.join(realBase, ...trailing.reverse()) : realBase;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return absPath;
+    }
+    trailing.push(path.basename(cursor));
+    cursor = parent;
+  }
+}
+
+function isStrictSubpathOfRoot(candidatePath: string, rootDir: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  return rel.length > 0 && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function isInsideAnyAllowedRoot(candidatePath: string, allowedRoots: readonly string[]): boolean {
+  return allowedRoots.some((root) => isStrictSubpathOfRoot(candidatePath, root));
+}
+
+function resolveAllowedRoots(
+  cwd: string,
+  boundary?: ImportCorporateActionsBoundaryOptions,
+): { realCwd: string; inputRoots: string[]; dbRoots: string[] } {
+  let realCwd: string;
+  try {
+    realCwd = realpathSync(cwd);
+  } catch {
+    throw new ImportCorporateActionsCliError(
+      'INVALID_CWD',
+      `작업 디렉터리(cwd)를 해석할 수 없습니다: ${cwd}`,
+      EX_USAGE,
+    );
+  }
+
+  const inputRoots =
+    boundary?.allowedInputRoots && boundary.allowedInputRoots.length > 0
+      ? boundary.allowedInputRoots.map((r) => resolveExistingAncestorRealpath(path.resolve(r)))
+      : [realCwd];
+
+  const dbRoots =
+    boundary?.allowedDbRoots && boundary.allowedDbRoots.length > 0
+      ? boundary.allowedDbRoots.map((r) => resolveExistingAncestorRealpath(path.resolve(r)))
+      : [path.join(realCwd, '.local')];
+
+  return { realCwd, inputRoots, dbRoots };
+}
+
+function assertSafeLocalJsonFilePath(
+  rawFile: string,
+  realCwd: string,
+  inputRoots: readonly string[],
+): string {
   const trimmed = rawFile.trim();
   if (trimmed.length === 0 || trimmed !== rawFile || trimmed.includes('\0')) {
     throw new ImportCorporateActionsCliError(
@@ -128,7 +186,18 @@ function assertSafeLocalJsonFilePath(rawFile: string, cwd: string): string {
       EX_USAGE,
     );
   }
-  const absPath = path.resolve(cwd, trimmed);
+  const absPath = path.resolve(realCwd, trimmed);
+  const canonicalAncestorPath = resolveExistingAncestorRealpath(absPath);
+  if (
+    !isInsideAnyAllowedRoot(absPath, inputRoots) ||
+    !isInsideAnyAllowedRoot(canonicalAncestorPath, inputRoots)
+  ) {
+    throw new ImportCorporateActionsCliError(
+      'FORBIDDEN_FILE_PATH',
+      '--file 경로는 현재 작업 디렉터리(cwd) 하위 정규 .json 파일이어야 합니다.',
+      EX_USAGE,
+    );
+  }
   const lower = absPath.toLowerCase();
   if (!lower.endsWith('.json')) {
     throw new ImportCorporateActionsCliError(
@@ -137,20 +206,27 @@ function assertSafeLocalJsonFilePath(rawFile: string, cwd: string): string {
       EX_USAGE,
     );
   }
-  const segments = absPath.split(path.sep).map((s) => s.toLowerCase());
-  for (const token of FORBIDDEN_INPUT_FILE_TOKENS) {
-    if (segments.some((seg) => seg === token || seg.endsWith(token))) {
-      throw new ImportCorporateActionsCliError(
-        'FORBIDDEN_FILE_PATH',
-        `--file 경로에 금지된 파일/디렉터리 토큰('${token}')이 포함되어 있습니다.`,
-        EX_USAGE,
-      );
+  for (const checkTarget of [absPath, canonicalAncestorPath]) {
+    const segments = checkTarget.split(path.sep).map((s) => s.toLowerCase());
+    for (const token of FORBIDDEN_INPUT_FILE_TOKENS) {
+      if (segments.some((seg) => seg === token || seg.endsWith(token))) {
+        throw new ImportCorporateActionsCliError(
+          'FORBIDDEN_FILE_PATH',
+          `--file 경로에 금지된 파일/디렉터리 토큰('${token}')이 포함되어 있습니다.`,
+          EX_USAGE,
+        );
+      }
     }
   }
   return absPath;
 }
 
-function assertSafeCliDbPath(rawDbPath: string, flagName: string, cwd: string): string {
+function assertSafeCliDbPath(
+  rawDbPath: string,
+  flagName: string,
+  realCwd: string,
+  dbRoots: readonly string[],
+): string {
   const trimmed = rawDbPath.trim();
   if (
     trimmed.length === 0 ||
@@ -164,7 +240,27 @@ function assertSafeCliDbPath(rawDbPath: string, flagName: string, cwd: string): 
       EX_USAGE,
     );
   }
-  return path.resolve(cwd, trimmed);
+  const absPath = path.resolve(realCwd, trimmed);
+  const canonicalAncestorPath = resolveExistingAncestorRealpath(absPath);
+  if (
+    !isInsideAnyAllowedRoot(absPath, dbRoots) ||
+    !isInsideAnyAllowedRoot(canonicalAncestorPath, dbRoots)
+  ) {
+    throw new ImportCorporateActionsCliError(
+      'FORBIDDEN_DB_PATH',
+      `${flagName} 경로는 격리 연구 디렉터리(<cwd>/.local) 하위만 허용됩니다.`,
+      EX_USAGE,
+    );
+  }
+  const lst = lstatSync(absPath, { throwIfNoEntry: false });
+  if (lst && (lst.isSymbolicLink() || !lst.isFile())) {
+    throw new ImportCorporateActionsCliError(
+      'FORBIDDEN_DB_PATH',
+      `${flagName} 대상은 심볼릭 링크나 디렉터리일 수 없습니다.`,
+      EX_USAGE,
+    );
+  }
+  return absPath;
 }
 
 /**
@@ -173,6 +269,7 @@ function assertSafeCliDbPath(rawDbPath: string, flagName: string, cwd: string): 
 export function parseImportCorporateActionsArgs(
   argv: readonly string[],
   cwd = process.cwd(),
+  boundary?: ImportCorporateActionsBoundaryOptions,
 ): ImportCorporateActionsCliOptions {
   for (const arg of argv) {
     if (arg === '-h' || arg === '--help') {
@@ -258,16 +355,19 @@ export function parseImportCorporateActionsArgs(
     );
   }
 
-  const filePath = assertSafeLocalJsonFilePath(rawFile, cwd);
+  const { realCwd, inputRoots, dbRoots } = resolveAllowedRoots(cwd, boundary);
+  const filePath = assertSafeLocalJsonFilePath(rawFile, realCwd, inputRoots);
   const researchDbPath = assertSafeCliDbPath(
     rawResearchDb ?? '.local/research.sqlite',
     '--db',
-    cwd,
+    realCwd,
+    dbRoots,
   );
   const workspaceDbPath = assertSafeCliDbPath(
     rawWorkspaceDb ?? '.local/workspace.sqlite',
     '--workspace-db',
-    cwd,
+    realCwd,
+    dbRoots,
   );
 
   if (path.basename(researchDbPath).toLowerCase().startsWith('workspace.sqlite')) {
@@ -295,10 +395,15 @@ export function parseImportCorporateActionsArgs(
     workspaceDbPath,
     dryRun,
     json,
+    allowedInputRoots: inputRoots,
+    allowedDbRoots: dbRoots,
   };
 }
 
-function readAndParseLocalImportJson(filePath: string): unknown {
+function readAndParseLocalImportJson(
+  filePath: string,
+  allowedInputRoots?: readonly string[],
+): unknown {
   const lst = lstatSync(filePath, { throwIfNoEntry: false });
   if (!lst) {
     throw new ImportCorporateActionsCliError(
@@ -314,6 +419,27 @@ function readAndParseLocalImportJson(filePath: string): unknown {
       EX_USAGE,
     );
   }
+  let realFilePath: string;
+  try {
+    realFilePath = realpathSync(filePath);
+  } catch {
+    throw new ImportCorporateActionsCliError(
+      'INVALID_FILE_PATH',
+      '입력 --file의 실제 경로를 해석하지 못했습니다.',
+      EX_USAGE,
+    );
+  }
+  if (
+    allowedInputRoots &&
+    allowedInputRoots.length > 0 &&
+    !isInsideAnyAllowedRoot(realFilePath, allowedInputRoots)
+  ) {
+    throw new ImportCorporateActionsCliError(
+      'FORBIDDEN_FILE_PATH',
+      '입력 --file이 허용된 작업 디렉터리 경계를 벗어났습니다(심볼릭 링크 탈출 차단).',
+      EX_USAGE,
+    );
+  }
   if (lst.size <= 0 || lst.size > MAX_IMPORT_JSON_FILE_BYTES) {
     throw new ImportCorporateActionsCliError(
       'INVALID_FILE_SIZE',
@@ -324,7 +450,7 @@ function readAndParseLocalImportJson(filePath: string): unknown {
 
   let rawText: string;
   try {
-    rawText = readFileSync(filePath, 'utf8');
+    rawText = readFileSync(realFilePath, 'utf8');
   } catch {
     throw new ImportCorporateActionsCliError(
       'FILE_READ_ERROR',
@@ -370,223 +496,47 @@ function assertKrxTradingExDates(parsed: ParsedCorporateActionImportRequest): vo
   }
 }
 
-function evaluateOfflineDryRunWithoutMutation(
-  researchDbPath: string,
-  parsed: ParsedCorporateActionImportRequest,
-): CorporateActionImportResult {
-  let existingEvents: CorporateActionEventRecord[] = [];
-  let latestVersion: CorporateActionLedgerVersionRecord | null = null;
-
-  if (existsSync(researchDbPath)) {
-    const lst = lstatSync(researchDbPath, { throwIfNoEntry: false });
-    if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
-      throw new ImportCorporateActionsCliError(
-        'INVALID_DB_PATH',
-        '--db 경로가 유효한 정규 파일이 아닙니다.',
-        EX_USAGE,
-      );
-    }
-    const walExists = existsSync(`${researchDbPath}-wal`);
-    const shmExists = existsSync(`${researchDbPath}-shm`);
-    const journalExists = existsSync(`${researchDbPath}-journal`);
-    const sidecarFree = !walExists && !shmExists && !journalExists;
-    const openTarget = sidecarFree
-      ? `${pathToFileURL(researchDbPath).href}?immutable=1`
-      : researchDbPath;
-
-    const roDb = new DatabaseSync(openTarget, { readOnly: true });
-    try {
-      const tableRows = roDb
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .all() as Array<{ name: unknown }>;
-      const tables = new Set(tableRows.map((r) => String(r.name)));
-
-      if (tables.has('corporate_action_ledger_versions')) {
-        const verRow = roDb
-          .prepare('SELECT * FROM corporate_action_ledger_versions ORDER BY version DESC LIMIT 1')
-          .get() as Record<string, unknown> | undefined;
-        if (verRow) {
-          const cov =
-            typeof verRow.coverage_json === 'string' && verRow.coverage_json.length > 0
-              ? (JSON.parse(verRow.coverage_json) as CorporateActionLedgerCoverage)
-              : { symbols: [] };
-          const cc =
-            typeof verRow.cross_check_report_json === 'string' &&
-            verRow.cross_check_report_json.length > 0
-              ? (JSON.parse(verRow.cross_check_report_json) as CorporateActionCrossCheckReport)
-              : null;
-          latestVersion = {
-            version: Number(verRow.version),
-            eventsSha256: String(verRow.events_sha256),
-            ruleVersion: String(verRow.rule_version),
-            coverage: cov,
-            status: String(verRow.status) as CorporateActionLedgerStatus,
-            crossCheckReport: cc,
-            verifiedAt: verRow.verified_at === null ? null : String(verRow.verified_at),
-            createdAt: String(verRow.created_at),
-          };
-        }
-      }
-
-      if (tables.has('corporate_action_events')) {
-        const evRows = roDb
-          .prepare('SELECT * FROM corporate_action_events ORDER BY ledger_version ASC, rowid ASC')
-          .all() as Array<Record<string, unknown>>;
-        existingEvents = evRows.map((row) => ({
-          eventId: String(row.event_id),
-          code: String(row.code),
-          eventType: String(row.event_type) as CorporateActionEventType,
-          announceDate: String(row.announce_date),
-          exDate: String(row.ex_date),
-          ratioNum: Number(row.ratio_num),
-          ratioDen: Number(row.ratio_den),
-          exBasePrice: row.ex_base_price === null ? null : Number(row.ex_base_price),
-          prevCloseRef: row.prev_close_ref === null ? null : Number(row.prev_close_ref),
-          cashAmount: row.cash_amount === null ? null : Number(row.cash_amount),
-          sourceKind: String(row.source_kind) as CorporateActionSourceKind,
-          sourceUrl: String(row.source_url),
-          sourceDocSha256: String(row.source_doc_sha256),
-          ruleVersion: String(row.rule_version),
-          supersedesEventId:
-            row.supersedes_event_id === null ? null : String(row.supersedes_event_id),
-          ledgerVersion: Number(row.ledger_version),
-          recordedAt: String(row.recorded_at),
-        }));
-      }
-    } finally {
-      roDb.close();
-    }
-  }
-
-  const byNaturalKey = new Map<string, CorporateActionEventRecord>();
-  const byEventId = new Map<string, CorporateActionEventRecord>();
-  for (const ex of existingEvents) {
-    byNaturalKey.set(`${ex.code}::${ex.exDate}::${ex.eventType}::${ex.sourceDocSha256}`, ex);
-    byEventId.set(ex.eventId, ex);
-  }
-
-  const newEvents: CorporateActionEventRecord[] = [];
-  let skippedCount = 0;
-
-  for (const incoming of parsed.events) {
-    const cand = incoming.record;
-    const natKey = `${cand.code}::${cand.exDate}::${cand.eventType}::${cand.sourceDocSha256}`;
-    const existingByNat = byNaturalKey.get(natKey);
-    if (existingByNat) {
-      const sameSemantics =
-        (!incoming.hasExplicitEventId || existingByNat.eventId === cand.eventId) &&
-        existingByNat.code === cand.code &&
-        existingByNat.eventType === cand.eventType &&
-        existingByNat.announceDate === cand.announceDate &&
-        existingByNat.exDate === cand.exDate &&
-        existingByNat.ratioNum === cand.ratioNum &&
-        existingByNat.ratioDen === cand.ratioDen &&
-        (existingByNat.exBasePrice ?? null) === (cand.exBasePrice ?? null) &&
-        (existingByNat.prevCloseRef ?? null) === (cand.prevCloseRef ?? null) &&
-        (existingByNat.cashAmount ?? null) === (cand.cashAmount ?? null) &&
-        existingByNat.sourceKind === cand.sourceKind &&
-        existingByNat.sourceUrl === cand.sourceUrl &&
-        existingByNat.sourceDocSha256 === cand.sourceDocSha256 &&
-        existingByNat.ruleVersion === cand.ruleVersion &&
-        (existingByNat.supersedesEventId ?? null) === (cand.supersedesEventId ?? null);
-      if (!sameSemantics) {
-        throw new ImportCorporateActionsCliError(
-          'CORPORATE_ACTION_CONFLICT',
-          `동일 멱등 키(${cand.code}, ${cand.exDate}, ${cand.eventType})에 대해 기존 원장 레코드와 필드가 충돌합니다.`,
-          EX_FAIL,
-        );
-      }
-      skippedCount += 1;
-      continue;
-    }
-
-    if (byEventId.has(cand.eventId)) {
-      throw new ImportCorporateActionsCliError(
-        'CORPORATE_ACTION_CONFLICT',
-        `동일 eventId('${cand.eventId}')가 상이한 멱등 키로 이미 원장에 기록되어 있습니다.`,
-        EX_FAIL,
-      );
-    }
-    newEvents.push(cand);
-    byNaturalKey.set(natKey, cand);
-    byEventId.set(cand.eventId, cand);
-  }
-
-  const combined = [...existingEvents, ...newEvents];
-  let digest: { canonical: string; sha256: string; activeCount: number };
-  try {
-    digest = computeCorporateActionEventsSha256(combined, { enforceAnnounceLeExDate: true });
-  } catch (err) {
-    throw new ImportCorporateActionsCliError(
-      'INVALID_CORPORATE_ACTION_CHAIN',
-      err instanceof Error ? err.message : '기업행위 이벤트 체인 검증에 실패했습니다.',
-      EX_USAGE,
-    );
-  }
-
-  const covMap = new Map<string, CorporateActionSymbolCoverage>();
-  for (const prior of latestVersion?.coverage.symbols ?? []) {
-    covMap.set(prior.code, { ...prior });
-  }
-  for (const nextSym of parsed.coverage?.symbols ?? []) {
-    covMap.set(nextSym.code, { ...nextSym });
-  }
-  const mergedCoverage: CorporateActionLedgerCoverage = {
-    symbols: [...covMap.values()].sort((a, b) => a.code.localeCompare(b.code)),
-  };
-
-  let crossCheckReport: CorporateActionCrossCheckReport | null = null;
-  if (parsed.crossCheck) {
-    crossCheckReport = crossCheckCorporateActionFactors({
-      events: combined,
-      asOf: parsed.crossCheck.asOf,
-      symbols: parsed.crossCheck.symbols,
-      tolerance: parsed.crossCheck.tolerance,
-    });
-    if (!crossCheckReport.passed && parsed.status === 'verified') {
-      throw new ImportCorporateActionsCliError(
-        'CORPORATE_ACTION_CROSS_CHECK_FAILED',
-        `교차검증 불일치(${crossCheckReport.totalMismatchDays}거래일)가 존재하여 verified 상태를 부여할 수 없습니다.`,
-        EX_FAIL,
-      );
-    }
-  }
-
-  const resolvedStatus: CorporateActionLedgerStatus =
-    parsed.status ??
-    (crossCheckReport !== null
-      ? crossCheckReport.passed
-        ? 'verified'
-        : 'draft'
-      : latestVersion && newEvents.length === 0
-        ? latestVersion.status
-        : 'draft');
-
-  return {
-    dryRun: true,
-    replayed: false,
-    insertedCount: newEvents.length,
-    skippedCount,
-    activeEventCount: digest.activeCount,
-    totalEventCount: combined.length,
-    eventsSha256: digest.sha256,
-    ruleVersion: parsed.ruleVersion,
-    status: resolvedStatus,
-    coverage: mergedCoverage,
-    crossCheckReport,
-    ledgerVersion: latestVersion,
-  };
-}
-
 /**
  * 파싱된 옵션으로 기업행위 오프라인 검증·임포트를 실행한다.
  */
 export function runImportCorporateActions(
   options: ImportCorporateActionsCliOptions,
+  boundary?: ImportCorporateActionsBoundaryOptions,
 ): ImportCorporateActionsCliReport {
-  assertIsolatedResearchDbPath(options.researchDbPath, options.workspaceDbPath);
+  const effectiveRoots = resolveAllowedRoots(boundary?.cwd ?? process.cwd(), {
+    allowedInputRoots: boundary?.allowedInputRoots ?? options.allowedInputRoots,
+    allowedDbRoots: boundary?.allowedDbRoots ?? options.allowedDbRoots,
+  });
 
-  const rawPayload = readAndParseLocalImportJson(options.filePath);
+  const absResDb = assertSafeCliDbPath(
+    options.researchDbPath,
+    '--db',
+    effectiveRoots.realCwd,
+    effectiveRoots.dbRoots,
+  );
+  const absWsDb = assertSafeCliDbPath(
+    options.workspaceDbPath,
+    '--workspace-db',
+    effectiveRoots.realCwd,
+    effectiveRoots.dbRoots,
+  );
+
+  try {
+    assertIsolatedResearchDbPath(absResDb, absWsDb);
+  } catch (err) {
+    throw new ImportCorporateActionsCliError(
+      'FORBIDDEN_SHARED_WORKSPACE_DB',
+      err instanceof Error ? err.message : '연구 DB 물리 격리 검증에 실패했습니다.',
+      EX_USAGE,
+    );
+  }
+
+  const checkedFile = assertSafeLocalJsonFilePath(
+    options.filePath,
+    effectiveRoots.realCwd,
+    effectiveRoots.inputRoots,
+  );
+  const rawPayload = readAndParseLocalImportJson(checkedFile, effectiveRoots.inputRoots);
 
   let parsed: ParsedCorporateActionImportRequest;
   try {
@@ -601,30 +551,52 @@ export function runImportCorporateActions(
   assertKrxTradingExDates(parsed);
 
   if (options.dryRun) {
-    const dryRes = evaluateOfflineDryRunWithoutMutation(options.researchDbPath, parsed);
-    return {
-      ok: true,
-      status: 'DRY_RUN_OK',
-      exitCode: EX_OK,
-      dryRun: true,
-      replayed: dryRes.replayed,
-      researchDbPath: options.researchDbPath,
-      insertedCount: dryRes.insertedCount,
-      skippedCount: dryRes.skippedCount,
-      activeEventCount: dryRes.activeEventCount,
-      totalEventCount: dryRes.totalEventCount,
-      eventsSha256: dryRes.eventsSha256,
-      ruleVersion: dryRes.ruleVersion,
-      ledgerStatus: dryRes.status,
-      ledgerVersion: dryRes.ledgerVersion ? dryRes.ledgerVersion.version : null,
-      coverageSymbolCount: dryRes.coverage.symbols.length,
-      crossCheckPassed: dryRes.crossCheckReport ? dryRes.crossCheckReport.passed : null,
-    };
+    try {
+      const snapshot = readCorporateActionSnapshotReadOnly(absResDb, absWsDb);
+      const evaluated = evaluateCorporateActionImportAgainstSnapshot(parsed, snapshot);
+      const effectiveVer = evaluated.replayed ? snapshot.latestVersion : null;
+      return {
+        ok: true,
+        status: 'DRY_RUN_OK',
+        exitCode: EX_OK,
+        dryRun: true,
+        replayed: evaluated.replayed,
+        researchDbPath: absResDb,
+        insertedCount: evaluated.replayed ? 0 : evaluated.newEventsToInsert.length,
+        skippedCount: evaluated.skippedCount,
+        activeEventCount: evaluated.activeEventCount,
+        totalEventCount: evaluated.combinedEvents.length,
+        eventsSha256: evaluated.replayed && snapshot.latestVersion
+          ? snapshot.latestVersion.eventsSha256
+          : evaluated.eventsSha256,
+        ruleVersion: evaluated.replayed && snapshot.latestVersion
+          ? snapshot.latestVersion.ruleVersion
+          : evaluated.ruleVersion,
+        ledgerStatus: evaluated.replayed && snapshot.latestVersion
+          ? snapshot.latestVersion.status
+          : evaluated.resolvedStatus,
+        ledgerVersion: effectiveVer ? effectiveVer.version : snapshot.latestVersion?.version ?? null,
+        coverageSymbolCount: (
+          evaluated.replayed && snapshot.latestVersion
+            ? snapshot.latestVersion.coverage
+            : evaluated.mergedCoverage
+        ).symbols.length,
+        crossCheckPassed: evaluated.replayed && snapshot.latestVersion
+          ? (snapshot.latestVersion.crossCheckReport?.passed ?? null)
+          : (evaluated.crossCheckReport?.passed ?? null),
+      };
+    } catch (err) {
+      if (err instanceof ResearchHttpError) {
+        const exitCode = err.status >= 409 ? EX_FAIL : EX_USAGE;
+        throw new ImportCorporateActionsCliError(err.code, err.message, exitCode);
+      }
+      throw err;
+    }
   }
 
   const store = new ResearchStore({
-    researchDbPath: options.researchDbPath,
-    workspaceDbPath: options.workspaceDbPath,
+    researchDbPath: absResDb,
+    workspaceDbPath: absWsDb,
   });
 
   try {
@@ -638,7 +610,7 @@ export function runImportCorporateActions(
       exitCode: EX_OK,
       dryRun: false,
       replayed: persisted.replayed,
-      researchDbPath: options.researchDbPath,
+      researchDbPath: absResDb,
       insertedCount: persisted.insertedCount,
       skippedCount: persisted.skippedCount,
       activeEventCount: persisted.activeEventCount,

@@ -19,19 +19,23 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  CORPORATE_ACTION_CROSS_CHECK_REL_TOL,
   CORPORATE_ACTION_RULE_VERSION,
   assertCorporateActionSymbolCode,
   assertStrictIsoCalendarDate,
+  checkCorporateActionKrxTradingDay,
+  compareAsciiLex,
   computeCorporateActionEventsSha256,
-  containsForbiddenSecretPattern,
   crossCheckCorporateActionFactors,
   deriveDeterministicCorporateActionEventId,
   isCorporateActionLedgerStatus,
+  isValidIsoCalendarDate,
   normalizeToIsoDate,
   resolveActiveCorporateActionEvents,
   validateCorporateActionEvent,
+  validateCorporateActionRuleVersion,
   validateCorporateActionSourceUrl,
   type CorporateActionCrossCheckReport,
   type CorporateActionEventRecord,
@@ -60,8 +64,8 @@ import {
   ALLOWED_PROMOTION_STAGES,
   BUDGET_PRESET_ITERATIONS,
   ResearchHttpError,
-  assertAllowedObjectKeys,
   assertSafeIdentifier,
+  canonicalJsonSha256,
   isPlainObject,
   type ArenaEventEntry,
   type ArenaSessionState,
@@ -459,6 +463,21 @@ const ALLOWED_CROSS_CHECK_OBS_KEYS: ReadonlySet<string> = new Set([
 const MAX_IMPORT_EVENTS_PER_BATCH = 500;
 const MAX_CROSS_CHECK_OBSERVATIONS_PER_SYMBOL = 5_000;
 
+function assertAllowedCorporateActionKeys(
+  obj: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string>,
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) {
+      throw new ResearchHttpError(
+        400,
+        'UNKNOWN_FIELD',
+        '허용되지 않은 필드가 포함되어 있습니다.',
+      );
+    }
+  }
+}
+
 function pickDualKey(
   obj: Record<string, unknown>,
   camelKey: string,
@@ -489,21 +508,16 @@ export function parseStrictCorporateActionImportPayload(
   if (!isPlainObject(rawPayload)) {
     throw new ResearchHttpError(400, 'INVALID_JSON_OBJECT', `${context}는 JSON 객체여야 합니다.`);
   }
-  assertAllowedObjectKeys(rawPayload, ALLOWED_CORPORATE_ACTION_PAYLOAD_KEYS, context);
+  assertAllowedCorporateActionKeys(rawPayload, ALLOWED_CORPORATE_ACTION_PAYLOAD_KEYS);
 
   const ruleVerDual = pickDualKey(rawPayload, 'ruleVersion', 'rule_version', context);
   let topRuleVersion = CORPORATE_ACTION_RULE_VERSION;
   if (ruleVerDual.present && ruleVerDual.value !== undefined) {
-    if (
-      typeof ruleVerDual.value !== 'string' ||
-      ruleVerDual.value.trim().length === 0 ||
-      ruleVerDual.value !== ruleVerDual.value.trim() ||
-      ruleVerDual.value.length > 64 ||
-      containsForbiddenSecretPattern(ruleVerDual.value)
-    ) {
+    try {
+      topRuleVersion = validateCorporateActionRuleVersion(ruleVerDual.value, 'ruleVersion');
+    } catch {
       throw new ResearchHttpError(400, 'INVALID_INPUT', 'ruleVersion 형식이 올바르지 않습니다.');
     }
-    topRuleVersion = ruleVerDual.value;
   }
 
   let status: CorporateActionLedgerStatus | undefined;
@@ -541,7 +555,7 @@ export function parseStrictCorporateActionImportPayload(
     if (!isPlainObject(item)) {
       throw new ResearchHttpError(400, 'INVALID_INPUT', `${itemCtx}는 JSON 객체여야 합니다.`);
     }
-    assertAllowedObjectKeys(item, ALLOWED_CORPORATE_ACTION_EVENT_KEYS, itemCtx);
+    assertAllowedCorporateActionKeys(item, ALLOWED_CORPORATE_ACTION_EVENT_KEYS);
 
     let code: string;
     try {
@@ -600,12 +614,39 @@ export function parseStrictCorporateActionImportPayload(
         err instanceof Error ? err.message : '유효하지 않은 날짜입니다.',
       );
     }
-    if (announceDate > exDate) {
+    if (compareAsciiLex(announceDate, exDate) > 0) {
       throw new ResearchHttpError(
         400,
         'INVALID_CORPORATE_ACTION_DATE_ORDER',
         `${itemCtx}: announceDate(${announceDate})는 exDate(${exDate}) 이전이거나 같아야 합니다.`,
       );
+    }
+
+    const tradingCheck = checkCorporateActionKrxTradingDay(exDate);
+    if (!tradingCheck.valid) {
+      throw new ResearchHttpError(
+        400,
+        'INVALID_EX_DATE_TRADING_DAY',
+        tradingCheck.reason === 'WEEKEND'
+          ? `${itemCtx} (${code} ${exDate}): exDate는 주말일 수 없습니다.`
+          : `${itemCtx} (${code} ${exDate}): 공식 KRX 거래일 스냅샷 기준 휴장일입니다.`,
+      );
+    }
+
+    let eventRuleVersion = topRuleVersion;
+    if (evRuleVerDual.present && evRuleVerDual.value !== undefined) {
+      try {
+        eventRuleVersion = validateCorporateActionRuleVersion(
+          evRuleVerDual.value,
+          `${itemCtx}.ruleVersion`,
+        );
+      } catch {
+        throw new ResearchHttpError(
+          400,
+          'INVALID_INPUT',
+          `${itemCtx}.ruleVersion 형식이 올바르지 않습니다.`,
+        );
+      }
     }
 
     const eventType = eventTypeDual.value as CorporateActionEventType;
@@ -648,10 +689,7 @@ export function parseStrictCorporateActionImportPayload(
       sourceKind: sourceKindDual.value as CorporateActionSourceKind,
       sourceUrl: validatedSourceUrl,
       sourceDocSha256: sourceShaDual.value,
-      ruleVersion:
-        evRuleVerDual.present && evRuleVerDual.value !== undefined
-          ? String(evRuleVerDual.value)
-          : topRuleVersion,
+      ruleVersion: eventRuleVersion,
       supersedesEventId,
     };
 
@@ -673,7 +711,7 @@ export function parseStrictCorporateActionImportPayload(
     if (!isPlainObject(rawPayload.coverage)) {
       throw new ResearchHttpError(400, 'INVALID_COVERAGE', 'coverage 필드는 JSON 객체여야 합니다.');
     }
-    assertAllowedObjectKeys(rawPayload.coverage, ALLOWED_COVERAGE_ROOT_KEYS, `${context}.coverage`);
+    assertAllowedCorporateActionKeys(rawPayload.coverage, ALLOWED_COVERAGE_ROOT_KEYS);
     const rawSyms = rawPayload.coverage.symbols;
     if (!Array.isArray(rawSyms)) {
       throw new ResearchHttpError(
@@ -690,7 +728,7 @@ export function parseStrictCorporateActionImportPayload(
       if (!isPlainObject(s)) {
         throw new ResearchHttpError(400, 'INVALID_COVERAGE', `${sCtx}는 JSON 객체여야 합니다.`);
       }
-      assertAllowedObjectKeys(s, ALLOWED_COVERAGE_SYMBOL_KEYS, sCtx);
+      assertAllowedCorporateActionKeys(s, ALLOWED_COVERAGE_SYMBOL_KEYS);
       let symCode: string;
       let fromDate: string;
       let toDate: string;
@@ -707,7 +745,7 @@ export function parseStrictCorporateActionImportPayload(
           err instanceof Error ? err.message : '유효하지 않은 커버리지 항목입니다.',
         );
       }
-      if (fromDate > toDate) {
+      if (compareAsciiLex(fromDate, toDate) > 0) {
         throw new ResearchHttpError(
           400,
           'INVALID_COVERAGE',
@@ -724,7 +762,7 @@ export function parseStrictCorporateActionImportPayload(
       seenCovCodes.add(symCode);
       symbols.push({ code: symCode, fromDate, toDate });
     }
-    symbols.sort((a, b) => a.code.localeCompare(b.code));
+    symbols.sort((a, b) => compareAsciiLex(a.code, b.code));
     parsedCoverage = { symbols };
   }
 
@@ -736,17 +774,16 @@ export function parseStrictCorporateActionImportPayload(
     if (!isPlainObject(rawCc)) {
       throw new ResearchHttpError(400, 'INVALID_CROSS_CHECK', `${ccCtx}는 JSON 객체여야 합니다.`);
     }
-    assertAllowedObjectKeys(rawCc, ALLOWED_CROSS_CHECK_KEYS, ccCtx);
+    assertAllowedCorporateActionKeys(rawCc, ALLOWED_CROSS_CHECK_KEYS);
     const asOfDual = pickDualKey(rawCc, 'asOf', 'as_of', ccCtx);
+    if (typeof asOfDual.value !== 'string') {
+      throw new ResearchHttpError(400, 'INVALID_CROSS_CHECK', `${ccCtx}.asOf는 문자열이어야 합니다.`);
+    }
     let asOfIso: string;
     try {
-      asOfIso = normalizeToIsoDate(String(asOfDual.value ?? ''), `${ccCtx}.asOf`);
-    } catch (err) {
-      throw new ResearchHttpError(
-        400,
-        'INVALID_CROSS_CHECK',
-        err instanceof Error ? err.message : '유효하지 않은 crossCheck.asOf입니다.',
-      );
+      asOfIso = normalizeToIsoDate(asOfDual.value, `${ccCtx}.asOf`);
+    } catch {
+      throw new ResearchHttpError(400, 'INVALID_CROSS_CHECK', '유효하지 않은 crossCheck.asOf입니다.');
     }
 
     let tolerance: number | undefined;
@@ -780,7 +817,7 @@ export function parseStrictCorporateActionImportPayload(
       if (!isPlainObject(sym)) {
         throw new ResearchHttpError(400, 'INVALID_CROSS_CHECK', `${symCtx}는 객체여야 합니다.`);
       }
-      assertAllowedObjectKeys(sym, ALLOWED_CROSS_CHECK_SYMBOL_KEYS, symCtx);
+      assertAllowedCorporateActionKeys(sym, ALLOWED_CROSS_CHECK_SYMBOL_KEYS);
       let symCode: string;
       try {
         symCode = assertCorporateActionSymbolCode(sym.code, `${symCtx}.code`);
@@ -807,17 +844,23 @@ export function parseStrictCorporateActionImportPayload(
         if (!isPlainObject(obsItem)) {
           throw new ResearchHttpError(400, 'INVALID_CROSS_CHECK', `${obsCtx}는 객체여야 합니다.`);
         }
-        assertAllowedObjectKeys(obsItem, ALLOWED_CROSS_CHECK_OBS_KEYS, obsCtx);
+        assertAllowedCorporateActionKeys(obsItem, ALLOWED_CROSS_CHECK_OBS_KEYS);
         const rawCloseDual = pickDualKey(obsItem, 'rawClose', 'raw_close', obsCtx);
         const adjCloseDual = pickDualKey(obsItem, 'adjustedClose', 'adjusted_close', obsCtx);
+        if (typeof obsItem.date !== 'string') {
+          throw new ResearchHttpError(400, 'INVALID_CROSS_CHECK', `${obsCtx}.date는 문자열이어야 합니다.`);
+        }
         let obsDate: string;
         try {
-          obsDate = normalizeToIsoDate(String(obsItem.date ?? ''), `${obsCtx}.date`);
-        } catch (err) {
+          obsDate = normalizeToIsoDate(obsItem.date, `${obsCtx}.date`);
+        } catch {
+          throw new ResearchHttpError(400, 'INVALID_CROSS_CHECK', '유효하지 않은 관측 날짜입니다.');
+        }
+        if (compareAsciiLex(obsDate, asOfIso) > 0) {
           throw new ResearchHttpError(
             400,
             'INVALID_CROSS_CHECK',
-            err instanceof Error ? err.message : '유효하지 않은 관측 날짜입니다.',
+            `${obsCtx}.date(${obsDate})는 crossCheck.asOf(${asOfIso}) 이전이거나 같아야 합니다.`,
           );
         }
         if (
@@ -891,6 +934,506 @@ function areCorporateActionSemanticsEqual(
   );
 }
 
+function mapCorporateActionEventRowStatic(row: Record<string, unknown>): CorporateActionEventRecord {
+  return {
+    eventId: String(row.event_id),
+    code: String(row.code),
+    eventType: String(row.event_type) as CorporateActionEventType,
+    announceDate: String(row.announce_date),
+    exDate: String(row.ex_date),
+    ratioNum: Number(row.ratio_num),
+    ratioDen: Number(row.ratio_den),
+    exBasePrice: row.ex_base_price === null ? null : Number(row.ex_base_price),
+    prevCloseRef: row.prev_close_ref === null ? null : Number(row.prev_close_ref),
+    cashAmount: row.cash_amount === null ? null : Number(row.cash_amount),
+    sourceKind: String(row.source_kind) as CorporateActionSourceKind,
+    sourceUrl: String(row.source_url),
+    sourceDocSha256: String(row.source_doc_sha256),
+    ruleVersion: String(row.rule_version),
+    supersedesEventId: row.supersedes_event_id === null ? null : String(row.supersedes_event_id),
+    ledgerVersion: Number(row.ledger_version),
+    recordedAt: String(row.recorded_at),
+  };
+}
+
+function parseStrictStoredLedgerCoverageJson(raw: unknown): CorporateActionLedgerCoverage {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_INTEGRITY_ERROR',
+      '원장 버전의 coverage_json이 비어 있거나 손상되었습니다.',
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_INTEGRITY_ERROR',
+      '원장 버전의 coverage_json 파싱에 실패했습니다.',
+    );
+  }
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.symbols)) {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_INTEGRITY_ERROR',
+      '원장 버전의 coverage_json 구조가 유효하지 않습니다.',
+    );
+  }
+  const symbols: CorporateActionSymbolCoverage[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed.symbols) {
+    if (
+      !isPlainObject(item) ||
+      typeof item.code !== 'string' ||
+      !/^\d{6}$/.test(item.code) ||
+      typeof item.fromDate !== 'string' ||
+      !isValidIsoCalendarDate(item.fromDate) ||
+      typeof item.toDate !== 'string' ||
+      !isValidIsoCalendarDate(item.toDate) ||
+      compareAsciiLex(item.fromDate, item.toDate) > 0 ||
+      seen.has(item.code)
+    ) {
+      throw new ResearchHttpError(
+        409,
+        'LEDGER_INTEGRITY_ERROR',
+        '원장 버전의 coverage_json 항목이 손상되었습니다.',
+      );
+    }
+    seen.add(item.code);
+    symbols.push({ code: item.code, fromDate: item.fromDate, toDate: item.toDate });
+  }
+  symbols.sort((a, b) => compareAsciiLex(a.code, b.code));
+  return { symbols };
+}
+
+function parseStrictStoredCrossCheckReportJson(raw: unknown): CorporateActionCrossCheckReport | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_INTEGRITY_ERROR',
+      '원장 버전의 cross_check_report_json 타입이 유효하지 않습니다.',
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_INTEGRITY_ERROR',
+      '원장 버전의 cross_check_report_json 파싱에 실패했습니다.',
+    );
+  }
+  if (
+    !isPlainObject(parsed) ||
+    typeof parsed.asOf !== 'string' ||
+    !isValidIsoCalendarDate(parsed.asOf) ||
+    typeof parsed.tolerance !== 'number' ||
+    !Number.isFinite(parsed.tolerance) ||
+    typeof parsed.passed !== 'boolean' ||
+    typeof parsed.totalCheckedDays !== 'number' ||
+    typeof parsed.totalMismatchDays !== 'number' ||
+    !Array.isArray(parsed.symbolSummaries) ||
+    !Array.isArray(parsed.mismatchCandidates)
+  ) {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_INTEGRITY_ERROR',
+      '원장 버전의 cross_check_report_json 스키마가 손상되었습니다.',
+    );
+  }
+  return parsed as unknown as CorporateActionCrossCheckReport;
+}
+
+function verifyAndBuildLedgerVersionRecord(
+  row: Record<string, unknown>,
+  eventsUpToVersion: readonly CorporateActionEventRecord[],
+): CorporateActionLedgerVersionRecord {
+  const version = Number(row.version);
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new ResearchHttpError(409, 'LEDGER_INTEGRITY_ERROR', '유효하지 않은 원장 버전 번호입니다.');
+  }
+  const statusRaw = row.status;
+  if (!isCorporateActionLedgerStatus(statusRaw)) {
+    throw new ResearchHttpError(409, 'LEDGER_INTEGRITY_ERROR', '유효하지 않은 원장 상태 값입니다.');
+  }
+  const storedSha = typeof row.events_sha256 === 'string' ? row.events_sha256 : '';
+  if (!/^[0-9a-f]{64}$/.test(storedSha)) {
+    throw new ResearchHttpError(409, 'LEDGER_HASH_MISMATCH', '저장된 events_sha256 형식이 손상되었습니다.');
+  }
+  let ruleVersion: string;
+  try {
+    ruleVersion = validateCorporateActionRuleVersion(row.rule_version, 'rule_version');
+  } catch {
+    throw new ResearchHttpError(409, 'LEDGER_INTEGRITY_ERROR', '저장된 rule_version 형식이 손상되었습니다.');
+  }
+  const coverage = parseStrictStoredLedgerCoverageJson(row.coverage_json);
+  const crossCheckReport = parseStrictStoredCrossCheckReportJson(row.cross_check_report_json);
+
+  let recomputed: { sha256: string };
+  try {
+    recomputed = computeCorporateActionEventsSha256(eventsUpToVersion, {
+      enforceAnnounceLeExDate: true,
+    });
+  } catch (err) {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_INTEGRITY_ERROR',
+      `원장 이벤트 무결성 검증에 실패했습니다: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (recomputed.sha256 !== storedSha) {
+    throw new ResearchHttpError(
+      409,
+      'LEDGER_HASH_MISMATCH',
+      `원장 버전(${version})의 저장된 events_sha256(${storedSha})이 활성 이벤트 재계산 해시(${recomputed.sha256})와 불일치합니다.`,
+    );
+  }
+
+  return {
+    version,
+    eventsSha256: storedSha,
+    ruleVersion,
+    coverage,
+    status: statusRaw,
+    crossCheckReport,
+    verifiedAt: row.verified_at === null ? null : String(row.verified_at),
+    createdAt: String(row.created_at),
+  };
+}
+
+/**
+ * `status: 'verified'` 승격에 필요한 5대 필수 요건을 전수 검사한다.
+ */
+export function checkVerifiedLedgerEligibility(
+  crossCheckReport: CorporateActionCrossCheckReport | null,
+  coverage: CorporateActionLedgerCoverage,
+  events: readonly CorporateActionEventRecord[],
+): { ok: true } | { ok: false; reason: string } {
+  if (!crossCheckReport) {
+    return {
+      ok: false,
+      reason: "KIS raw/adjusted 교차검증 리포트(crossCheck) 없이는 'verified' 상태로 등록할 수 없습니다.",
+    };
+  }
+  if (
+    !Number.isFinite(crossCheckReport.tolerance) ||
+    crossCheckReport.tolerance <= 0 ||
+    crossCheckReport.tolerance > CORPORATE_ACTION_CROSS_CHECK_REL_TOL
+  ) {
+    return {
+      ok: false,
+      reason: `'verified' 상태는 상대 허용오차 (0, ${CORPORATE_ACTION_CROSS_CHECK_REL_TOL}] 이하의 엄격 교차검증만 허용됩니다.`,
+    };
+  }
+  if (
+    !Number.isSafeInteger(crossCheckReport.totalCheckedDays) ||
+    crossCheckReport.totalCheckedDays <= 0 ||
+    crossCheckReport.totalMismatchDays !== 0 ||
+    !crossCheckReport.passed ||
+    crossCheckReport.mismatchCandidates.length > 0
+  ) {
+    return {
+      ok: false,
+      reason: "'verified' 상태는 최소 1거래일 이상 관측되고 불일치가 0건이어야 합니다.",
+    };
+  }
+  if (!isValidIsoCalendarDate(crossCheckReport.asOf)) {
+    return {
+      ok: false,
+      reason: '교차검증 리포트의 asOf 기준일이 유효하지 않습니다.',
+    };
+  }
+
+  const verifiedSymbols = new Set<string>();
+  for (const sym of crossCheckReport.symbolSummaries) {
+    if (
+      sym &&
+      typeof sym.code === 'string' &&
+      sym.checkedDays > 0 &&
+      sym.mismatchDays === 0 &&
+      sym.passed === true
+    ) {
+      verifiedSymbols.add(sym.code);
+    }
+  }
+  if (verifiedSymbols.size === 0) {
+    return {
+      ok: false,
+      reason: '교차검증을 통과한 종목이 0개입니다.',
+    };
+  }
+
+  for (const covSym of coverage.symbols) {
+    if (!verifiedSymbols.has(covSym.code)) {
+      return {
+        ok: false,
+        reason: `커버리지 대상 종목('${covSym.code}')에 대한 유효한 교차검증 통과 기록이 누락되었습니다.`,
+      };
+    }
+  }
+  for (const ev of events) {
+    if (!verifiedSymbols.has(ev.code)) {
+      return {
+        ok: false,
+        reason: `기업행위 이벤트 종목('${ev.code}')에 대한 유효한 교차검증 통과 기록이 누락되었습니다.`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+/** 저장소 및 오프라인 CLI `--dry-run`이 100% 공유하는 순수 임포트 평가 결과. */
+export interface EvaluatedCorporateActionImport {
+  replayed: boolean;
+  newEventsToInsert: CorporateActionEventRecord[];
+  combinedEvents: CorporateActionEventRecord[];
+  skippedCount: number;
+  activeEventCount: number;
+  eventsSha256: string;
+  ruleVersion: string;
+  resolvedStatus: CorporateActionLedgerStatus;
+  mergedCoverage: CorporateActionLedgerCoverage;
+  crossCheckReport: CorporateActionCrossCheckReport | null;
+}
+
+/**
+ * 기존 원장 스냅샷(`existingEvents`, `latestVersion`) 대비 신규 임포트 요청의 충돌·체인·교차검증·상태·멱등 여부를 평가한다.
+ */
+export function evaluateCorporateActionImportAgainstSnapshot(
+  parsed: ParsedCorporateActionImportRequest,
+  snapshot: {
+    existingEvents: readonly CorporateActionEventRecord[];
+    latestVersion: CorporateActionLedgerVersionRecord | null;
+  },
+): EvaluatedCorporateActionImport {
+  const { existingEvents, latestVersion } = snapshot;
+  const byNaturalKey = new Map<string, CorporateActionEventRecord>();
+  const byEventId = new Map<string, CorporateActionEventRecord>();
+  for (const ex of existingEvents) {
+    const natKey = `${ex.code}::${ex.exDate}::${ex.eventType}::${ex.sourceDocSha256}`;
+    byNaturalKey.set(natKey, ex);
+    byEventId.set(ex.eventId, ex);
+  }
+
+  const newEventsToInsert: CorporateActionEventRecord[] = [];
+  let skippedCount = 0;
+
+  for (const incoming of parsed.events) {
+    const cand = incoming.record;
+    const natKey = `${cand.code}::${cand.exDate}::${cand.eventType}::${cand.sourceDocSha256}`;
+    const existingByNat = byNaturalKey.get(natKey);
+    if (existingByNat) {
+      if (!areCorporateActionSemanticsEqual(existingByNat, cand, incoming.hasExplicitEventId)) {
+        throw new ResearchHttpError(
+          409,
+          'CORPORATE_ACTION_CONFLICT',
+          `동일 멱등 키(${cand.code}, ${cand.exDate}, ${cand.eventType}, ${cand.sourceDocSha256.slice(0, 12)}…)에 대해 기존 원장 레코드와 필드가 충돌합니다.`,
+          {
+            symbolCode: cand.code,
+            exDate: cand.exDate,
+            eventType: cand.eventType,
+            existingEventId: existingByNat.eventId,
+          },
+        );
+      }
+      skippedCount += 1;
+      continue;
+    }
+
+    const existingById = byEventId.get(cand.eventId);
+    if (existingById) {
+      throw new ResearchHttpError(
+        409,
+        'CORPORATE_ACTION_CONFLICT',
+        `동일 eventId('${cand.eventId}')가 상이한 멱등 키로 이미 원장에 기록되어 있습니다.`,
+        { eventId: cand.eventId },
+      );
+    }
+
+    newEventsToInsert.push(cand);
+    byNaturalKey.set(natKey, cand);
+    byEventId.set(cand.eventId, cand);
+  }
+
+  const combinedEvents = [...existingEvents, ...newEventsToInsert];
+
+  let eventsDigest: { canonical: string; sha256: string; activeCount: number };
+  try {
+    eventsDigest = computeCorporateActionEventsSha256(combinedEvents, {
+      enforceAnnounceLeExDate: true,
+    });
+  } catch (err) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_CORPORATE_ACTION_CHAIN',
+      err instanceof Error ? err.message : '기업행위 이벤트 체인 검증에 실패했습니다.',
+    );
+  }
+
+  const coverageMap = new Map<string, CorporateActionSymbolCoverage>();
+  for (const prior of latestVersion?.coverage.symbols ?? []) {
+    coverageMap.set(prior.code, { ...prior });
+  }
+  if (parsed.coverage) {
+    for (const nextSym of parsed.coverage.symbols) {
+      coverageMap.set(nextSym.code, { ...nextSym });
+    }
+  }
+  const mergedCoverage: CorporateActionLedgerCoverage = {
+    symbols: [...coverageMap.values()].sort((a, b) => compareAsciiLex(a.code, b.code)),
+  };
+
+  let crossCheckReport: CorporateActionCrossCheckReport | null = null;
+  if (parsed.crossCheck) {
+    try {
+      crossCheckReport = crossCheckCorporateActionFactors({
+        events: combinedEvents,
+        asOf: parsed.crossCheck.asOf,
+        symbols: parsed.crossCheck.symbols,
+        tolerance: parsed.crossCheck.tolerance,
+      });
+    } catch (err) {
+      throw new ResearchHttpError(
+        400,
+        'INVALID_CROSS_CHECK',
+        err instanceof Error ? err.message : '교차검증 수행 중 오류가 발생했습니다.',
+      );
+    }
+    if (!crossCheckReport.passed && crossCheckReport.totalMismatchDays > 0 && parsed.status === 'verified') {
+      throw new ResearchHttpError(
+        422,
+        'CORPORATE_ACTION_CROSS_CHECK_FAILED',
+        `KIS raw/adjusted 교차검증 불일치(${crossCheckReport.totalMismatchDays}거래일)가 존재하여 'verified' 상태로 등록할 수 없습니다.`,
+        {
+          totalMismatchDays: crossCheckReport.totalMismatchDays,
+          crossCheckReport: crossCheckReport as unknown as Record<string, unknown>,
+        },
+      );
+    }
+  }
+
+  const verifiedEligibility = checkVerifiedLedgerEligibility(
+    crossCheckReport,
+    mergedCoverage,
+    combinedEvents,
+  );
+  if (parsed.status === 'verified' && !verifiedEligibility.ok) {
+    throw new ResearchHttpError(400, 'INVALID_VERIFIED_STATUS', verifiedEligibility.reason);
+  }
+
+  // 직전 verified 상태를 절대 암묵 상속하지 않고 현재 임포트의 5대 조건 충족 여부만으로 결정
+  const resolvedStatus: CorporateActionLedgerStatus =
+    parsed.status ?? (verifiedEligibility.ok ? 'verified' : 'draft');
+
+  const isIdempotentReplay =
+    newEventsToInsert.length === 0 &&
+    latestVersion !== null &&
+    latestVersion.eventsSha256 === eventsDigest.sha256 &&
+    latestVersion.ruleVersion === parsed.ruleVersion &&
+    latestVersion.status === resolvedStatus &&
+    canonicalJsonSha256(latestVersion.coverage).sha256 ===
+      canonicalJsonSha256(mergedCoverage).sha256 &&
+    canonicalJsonSha256(latestVersion.crossCheckReport).sha256 ===
+      canonicalJsonSha256(crossCheckReport).sha256;
+
+  return {
+    replayed: isIdempotentReplay,
+    newEventsToInsert,
+    combinedEvents,
+    skippedCount,
+    activeEventCount: eventsDigest.activeCount,
+    eventsSha256: eventsDigest.sha256,
+    ruleVersion: parsed.ruleVersion,
+    resolvedStatus,
+    mergedCoverage,
+    crossCheckReport,
+  };
+}
+
+/**
+ * 디스크 파일 생성·쓰기 없이 격리 연구 DB의 기업행위 원장 최신 스냅샷을 읽기 전용으로 로드하고 해시 무결성을 검증한다.
+ */
+export function readCorporateActionSnapshotReadOnly(
+  researchDbPath: string,
+  workspaceDbPath: string,
+): {
+  existingEvents: CorporateActionEventRecord[];
+  latestVersion: CorporateActionLedgerVersionRecord | null;
+} {
+  assertIsolatedResearchDbPath(researchDbPath, workspaceDbPath);
+  const absPath = path.resolve(researchDbPath.trim());
+  if (!existsSync(absPath)) {
+    return { existingEvents: [], latestVersion: null };
+  }
+  const lst = lstatSync(absPath, { throwIfNoEntry: false });
+  if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
+    throw new ResearchHttpError(400, 'INVALID_DB_PATH', '유효한 정규 연구 DB 파일이 아닙니다.');
+  }
+  for (const suffix of ['-wal', '-shm', '-journal'] as const) {
+    const sLst = lstatSync(`${absPath}${suffix}`, { throwIfNoEntry: false });
+    if (sLst && (sLst.isSymbolicLink() || !sLst.isFile())) {
+      throw new ResearchHttpError(
+        400,
+        'INVALID_DB_PATH',
+        '연구 DB 사이드카 파일이 심볼릭 링크이거나 비정상입니다.',
+      );
+    }
+  }
+
+  const sidecarFree =
+    !existsSync(`${absPath}-wal`) &&
+    !existsSync(`${absPath}-shm`) &&
+    !existsSync(`${absPath}-journal`);
+  const openTarget = sidecarFree ? `${pathToFileURL(absPath).href}?immutable=1` : absPath;
+
+  const roDb = new DatabaseSync(openTarget, { readOnly: true });
+  try {
+    const tableRows = roDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: unknown }>;
+    const tables = new Set(tableRows.map((r) => String(r.name)));
+    if (
+      !tables.has('corporate_action_ledger_versions') ||
+      !tables.has('corporate_action_events')
+    ) {
+      return { existingEvents: [], latestVersion: null };
+    }
+
+    const evRows = roDb
+      .prepare('SELECT * FROM corporate_action_events ORDER BY ledger_version ASC, rowid ASC')
+      .all() as Array<Record<string, unknown>>;
+    const existingEvents = evRows.map(mapCorporateActionEventRowStatic);
+
+    const verRow = roDb
+      .prepare('SELECT * FROM corporate_action_ledger_versions ORDER BY version DESC LIMIT 1')
+      .get() as Record<string, unknown> | undefined;
+    if (!verRow) {
+      if (existingEvents.length > 0) {
+        throw new ResearchHttpError(
+          409,
+          'LEDGER_INTEGRITY_ERROR',
+          '원장 버전 레코드 없이 고아 기업행위 이벤트가 존재합니다.',
+        );
+      }
+      return { existingEvents: [], latestVersion: null };
+    }
+
+    const latestVersionNum = Number(verRow.version);
+    const eventsUpToLatest = existingEvents.filter(
+      (ev) => (ev.ledgerVersion ?? 0) <= latestVersionNum,
+    );
+    const latestVersion = verifyAndBuildLedgerVersionRecord(verRow, eventsUpToLatest);
+    return { existingEvents, latestVersion };
+  } finally {
+    roDb.close();
+  }
+}
 /**
  * 연구 전용 SQLite 원장(`ResearchStore`).
  */
@@ -952,6 +1495,7 @@ export class ResearchStore {
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
+      PRAGMA recursive_triggers = ON;
 
       CREATE TABLE IF NOT EXISTS research_runs (
         id TEXT PRIMARY KEY,
@@ -1084,6 +1628,15 @@ export class ResearchStore {
         created_at TEXT NOT NULL
       );
 
+      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_ledger_versions_no_replace
+      BEFORE INSERT ON corporate_action_ledger_versions
+      WHEN NEW.version IS NOT NULL AND EXISTS (
+        SELECT 1 FROM corporate_action_ledger_versions WHERE version = NEW.version
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
+      END;
+
       CREATE TRIGGER IF NOT EXISTS trg_corporate_action_ledger_versions_no_update
       BEFORE UPDATE ON corporate_action_ledger_versions
       BEGIN
@@ -1151,6 +1704,26 @@ export class ResearchStore {
       ON corporate_action_events(supersedes_event_id)
       WHERE supersedes_event_id IS NOT NULL;
 
+      CREATE TRIGGER IF NOT EXISTS trg_corporate_action_events_no_replace
+      BEFORE INSERT ON corporate_action_events
+      WHEN EXISTS (
+        SELECT 1 FROM corporate_action_events
+        WHERE event_id = NEW.event_id
+           OR (
+             code = NEW.code
+             AND ex_date = NEW.ex_date
+             AND event_type = NEW.event_type
+             AND source_doc_sha256 = NEW.source_doc_sha256
+           )
+           OR (
+             NEW.supersedes_event_id IS NOT NULL
+             AND supersedes_event_id = NEW.supersedes_event_id
+           )
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'corporate_action_events is append-only');
+      END;
+
       CREATE TRIGGER IF NOT EXISTS trg_corporate_action_events_no_update
       BEFORE UPDATE ON corporate_action_events
       BEGIN
@@ -1191,7 +1764,7 @@ export class ResearchStore {
     try {
       files = readdirSync(seedsDir)
         .filter((f) => f.endsWith('.json'))
-        .sort();
+        .sort(compareAsciiLex);
     } catch (err) {
       throw new ResearchHttpError(
         503,
@@ -3018,77 +3591,62 @@ export class ResearchStore {
   }
 
   private mapCorporateActionEventRow(row: Record<string, unknown>): CorporateActionEventRecord {
-    return {
-      eventId: String(row.event_id),
-      code: String(row.code),
-      eventType: String(row.event_type) as CorporateActionEventType,
-      announceDate: String(row.announce_date),
-      exDate: String(row.ex_date),
-      ratioNum: Number(row.ratio_num),
-      ratioDen: Number(row.ratio_den),
-      exBasePrice: row.ex_base_price === null ? null : Number(row.ex_base_price),
-      prevCloseRef: row.prev_close_ref === null ? null : Number(row.prev_close_ref),
-      cashAmount: row.cash_amount === null ? null : Number(row.cash_amount),
-      sourceKind: String(row.source_kind) as CorporateActionSourceKind,
-      sourceUrl: String(row.source_url),
-      sourceDocSha256: String(row.source_doc_sha256),
-      ruleVersion: String(row.rule_version),
-      supersedesEventId:
-        row.supersedes_event_id === null ? null : String(row.supersedes_event_id),
-      ledgerVersion: Number(row.ledger_version),
-      recordedAt: String(row.recorded_at),
-    };
+    return mapCorporateActionEventRowStatic(row);
   }
 
-  private mapCorporateActionLedgerVersionRow(
+  private mapAndVerifyCorporateActionLedgerVersionRow(
     row: Record<string, unknown>,
   ): CorporateActionLedgerVersionRecord {
-    const parsedCov = parseJsonOrNull<CorporateActionLedgerCoverage>(row.coverage_json);
-    return {
-      version: Number(row.version),
-      eventsSha256: String(row.events_sha256),
-      ruleVersion: String(row.rule_version),
-      coverage:
-        parsedCov && Array.isArray(parsedCov.symbols) ? parsedCov : { symbols: [] },
-      status: String(row.status) as CorporateActionLedgerStatus,
-      crossCheckReport: parseJsonOrNull<CorporateActionCrossCheckReport>(
-        row.cross_check_report_json,
-      ),
-      verifiedAt: row.verified_at === null ? null : String(row.verified_at),
-      createdAt: String(row.created_at),
-    };
+    const versionNum = Number(row.version);
+    const evRows = this.db
+      .prepare(
+        'SELECT * FROM corporate_action_events WHERE ledger_version <= ? ORDER BY ledger_version ASC, rowid ASC',
+      )
+      .all(versionNum) as Array<Record<string, unknown>>;
+    const eventsUpToVersion = evRows.map((r) => this.mapCorporateActionEventRow(r));
+    return verifyAndBuildLedgerVersionRecord(row, eventsUpToVersion);
   }
 
   /**
-   * 최신 기업행위 원장 버전 레코드를 반환한다(미구축 시 `null`).
+   * 최신 기업행위 원장 버전 레코드를 반환한다(미구축 시 `null`, 변조 감지 시 `LEDGER_HASH_MISMATCH` throw).
    */
   getLatestCorporateActionLedgerVersion(): CorporateActionLedgerVersionRecord | null {
     const row = this.db
       .prepare('SELECT * FROM corporate_action_ledger_versions ORDER BY version DESC LIMIT 1')
       .get() as Record<string, unknown> | undefined;
-    return row ? this.mapCorporateActionLedgerVersionRow(row) : null;
+    if (!row) {
+      if (this.countCorporateActionEvents() > 0) {
+        throw new ResearchHttpError(
+          409,
+          'LEDGER_INTEGRITY_ERROR',
+          '원장 버전 레코드 없이 고아 기업행위 이벤트가 존재합니다.',
+        );
+      }
+      return null;
+    }
+    return this.mapAndVerifyCorporateActionLedgerVersionRow(row);
   }
 
   /**
-   * 지정 번호의 기업행위 원장 버전을 반환한다.
+   * 지정 번호의 기업행위 원장 버전을 반환한다(변조 감지 시 `LEDGER_HASH_MISMATCH` throw).
    */
   getCorporateActionLedgerVersion(version: number): CorporateActionLedgerVersionRecord | null {
     if (!Number.isSafeInteger(version) || version < 1) return null;
     const row = this.db
       .prepare('SELECT * FROM corporate_action_ledger_versions WHERE version = ?')
       .get(version) as Record<string, unknown> | undefined;
-    return row ? this.mapCorporateActionLedgerVersionRow(row) : null;
+    return row ? this.mapAndVerifyCorporateActionLedgerVersionRow(row) : null;
   }
 
   /**
-   * 최근 기업행위 원장 버전 목록을 최신순으로 조회한다.
+   * 최근 기업행위 원장 버전 목록을 최신순으로 조회한다(변조 감지 시 `LEDGER_HASH_MISMATCH` throw).
    */
   listCorporateActionLedgerVersions(limit = 50): CorporateActionLedgerVersionRecord[] {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
       .prepare('SELECT * FROM corporate_action_ledger_versions ORDER BY version DESC LIMIT ?')
       .all(safeLimit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapCorporateActionLedgerVersionRow(r));
+    return rows.map((r) => this.mapAndVerifyCorporateActionLedgerVersionRow(r));
   }
 
   /**
@@ -3140,7 +3698,14 @@ export class ResearchStore {
       )
       .all(...args) as Array<Record<string, unknown>>;
 
-    const mapped = rows.map((r) => this.mapCorporateActionEventRow(r));
+    const mapped = rows
+      .map((r) => this.mapCorporateActionEventRow(r))
+      .sort(
+        (a, b) =>
+          compareAsciiLex(a.code, b.code) ||
+          compareAsciiLex(a.exDate, b.exDate) ||
+          compareAsciiLex(a.eventId, b.eventId),
+      );
     const resolved =
       options.activeOnly || options.asOf !== undefined
         ? resolveActiveCorporateActionEvents(mapped, {
@@ -3184,152 +3749,27 @@ export class ResearchStore {
     const nowIso = new Date(this.nowFn()).toISOString();
 
     const evaluateAndPersist = (): CorporateActionImportResult => {
+      const latestVersion = this.getLatestCorporateActionLedgerVersion();
       const existingRows = this.db
         .prepare(
           'SELECT * FROM corporate_action_events ORDER BY ledger_version ASC, rowid ASC',
         )
         .all() as Array<Record<string, unknown>>;
       const existingEvents = existingRows.map((r) => this.mapCorporateActionEventRow(r));
-      const latestVersion = this.getLatestCorporateActionLedgerVersion();
 
-      const byNaturalKey = new Map<string, CorporateActionEventRecord>();
-      const byEventId = new Map<string, CorporateActionEventRecord>();
-      for (const ex of existingEvents) {
-        const natKey = `${ex.code}::${ex.exDate}::${ex.eventType}::${ex.sourceDocSha256}`;
-        byNaturalKey.set(natKey, ex);
-        byEventId.set(ex.eventId, ex);
-      }
+      const evaluated = evaluateCorporateActionImportAgainstSnapshot(parsed, {
+        existingEvents,
+        latestVersion,
+      });
 
-      const newEventsToInsert: CorporateActionEventRecord[] = [];
-      let skippedCount = 0;
-
-      for (const incoming of parsed.events) {
-        const cand = incoming.record;
-        const natKey = `${cand.code}::${cand.exDate}::${cand.eventType}::${cand.sourceDocSha256}`;
-        const existingByNat = byNaturalKey.get(natKey);
-        if (existingByNat) {
-          if (
-            !areCorporateActionSemanticsEqual(
-              existingByNat,
-              cand,
-              incoming.hasExplicitEventId,
-            )
-          ) {
-            throw new ResearchHttpError(
-              409,
-              'CORPORATE_ACTION_CONFLICT',
-              `동일 멱등 키(${cand.code}, ${cand.exDate}, ${cand.eventType}, ${cand.sourceDocSha256.slice(0, 12)}…)에 대해 기존 원장 레코드와 필드가 충돌합니다.`,
-              {
-                symbolCode: cand.code,
-                exDate: cand.exDate,
-                eventType: cand.eventType,
-                existingEventId: existingByNat.eventId,
-              },
-            );
-          }
-          skippedCount += 1;
-          continue;
-        }
-
-        const existingById = byEventId.get(cand.eventId);
-        if (existingById) {
-          throw new ResearchHttpError(
-            409,
-            'CORPORATE_ACTION_CONFLICT',
-            `동일 eventId('${cand.eventId}')가 상이한 멱등 키로 이미 원장에 기록되어 있습니다.`,
-            { eventId: cand.eventId },
-          );
-        }
-
-        newEventsToInsert.push(cand);
-        byNaturalKey.set(natKey, cand);
-        byEventId.set(cand.eventId, cand);
-      }
-
-      const combinedEvents = [...existingEvents, ...newEventsToInsert];
-
-      let eventsDigest: { canonical: string; sha256: string; activeCount: number };
-      try {
-        eventsDigest = computeCorporateActionEventsSha256(combinedEvents, {
-          enforceAnnounceLeExDate: true,
-        });
-      } catch (err) {
-        throw new ResearchHttpError(
-          400,
-          'INVALID_CORPORATE_ACTION_CHAIN',
-          err instanceof Error ? err.message : '기업행위 이벤트 체인 검증에 실패했습니다.',
-        );
-      }
-
-      const coverageMap = new Map<string, CorporateActionSymbolCoverage>();
-      for (const prior of latestVersion?.coverage.symbols ?? []) {
-        coverageMap.set(prior.code, { ...prior });
-      }
-      if (parsed.coverage) {
-        for (const nextSym of parsed.coverage.symbols) {
-          coverageMap.set(nextSym.code, { ...nextSym });
-        }
-      }
-      const mergedCoverage: CorporateActionLedgerCoverage = {
-        symbols: [...coverageMap.values()].sort((a, b) => a.code.localeCompare(b.code)),
-      };
-
-      let crossCheckReport: CorporateActionCrossCheckReport | null = null;
-      if (parsed.crossCheck) {
-        try {
-          crossCheckReport = crossCheckCorporateActionFactors({
-            events: combinedEvents,
-            asOf: parsed.crossCheck.asOf,
-            symbols: parsed.crossCheck.symbols,
-            tolerance: parsed.crossCheck.tolerance,
-          });
-        } catch (err) {
-          throw new ResearchHttpError(
-            400,
-            'INVALID_CROSS_CHECK',
-            err instanceof Error ? err.message : '교차검증 수행 중 오류가 발생했습니다.',
-          );
-        }
-        if (!crossCheckReport.passed && parsed.status === 'verified') {
-          throw new ResearchHttpError(
-            422,
-            'CORPORATE_ACTION_CROSS_CHECK_FAILED',
-            `KIS raw/adjusted 교차검증 불일치(${crossCheckReport.totalMismatchDays}거래일)가 존재하여 'verified' 상태로 등록할 수 없습니다.`,
-            {
-              totalMismatchDays: crossCheckReport.totalMismatchDays,
-              crossCheckReport: crossCheckReport as unknown as Record<string, unknown>,
-            },
-          );
-        }
-      }
-
-      const resolvedStatus: CorporateActionLedgerStatus =
-        parsed.status ??
-        (crossCheckReport !== null
-          ? crossCheckReport.passed
-            ? 'verified'
-            : 'draft'
-          : latestVersion && newEventsToInsert.length === 0
-            ? latestVersion.status
-            : 'draft');
-
-      const isPureIdempotentReplay =
-        newEventsToInsert.length === 0 &&
-        latestVersion !== null &&
-        crossCheckReport === null &&
-        latestVersion.eventsSha256 === eventsDigest.sha256 &&
-        latestVersion.ruleVersion === parsed.ruleVersion &&
-        latestVersion.status === resolvedStatus &&
-        JSON.stringify(latestVersion.coverage) === JSON.stringify(mergedCoverage);
-
-      if (isPureIdempotentReplay) {
+      if (evaluated.replayed && latestVersion !== null) {
         return {
           dryRun,
           replayed: true,
           insertedCount: 0,
-          skippedCount,
-          activeEventCount: eventsDigest.activeCount,
-          totalEventCount: combinedEvents.length,
+          skippedCount: evaluated.skippedCount,
+          activeEventCount: evaluated.activeEventCount,
+          totalEventCount: evaluated.combinedEvents.length,
           eventsSha256: latestVersion.eventsSha256,
           ruleVersion: latestVersion.ruleVersion,
           status: latestVersion.status,
@@ -3343,20 +3783,20 @@ export class ResearchStore {
         return {
           dryRun: true,
           replayed: false,
-          insertedCount: newEventsToInsert.length,
-          skippedCount,
-          activeEventCount: eventsDigest.activeCount,
-          totalEventCount: combinedEvents.length,
-          eventsSha256: eventsDigest.sha256,
-          ruleVersion: parsed.ruleVersion,
-          status: resolvedStatus,
-          coverage: mergedCoverage,
-          crossCheckReport,
+          insertedCount: evaluated.newEventsToInsert.length,
+          skippedCount: evaluated.skippedCount,
+          activeEventCount: evaluated.activeEventCount,
+          totalEventCount: evaluated.combinedEvents.length,
+          eventsSha256: evaluated.eventsSha256,
+          ruleVersion: evaluated.ruleVersion,
+          status: evaluated.resolvedStatus,
+          coverage: evaluated.mergedCoverage,
+          crossCheckReport: evaluated.crossCheckReport,
           ledgerVersion: null,
         };
       }
 
-      const verifiedAt = resolvedStatus === 'verified' ? nowIso : null;
+      const verifiedAt = evaluated.resolvedStatus === 'verified' ? nowIso : null;
       const verRes = this.db
         .prepare(
           `INSERT INTO corporate_action_ledger_versions (
@@ -3365,11 +3805,11 @@ export class ResearchStore {
           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
-          eventsDigest.sha256,
-          parsed.ruleVersion,
-          JSON.stringify(mergedCoverage),
-          resolvedStatus,
-          crossCheckReport ? JSON.stringify(crossCheckReport) : null,
+          evaluated.eventsSha256,
+          evaluated.ruleVersion,
+          JSON.stringify(evaluated.mergedCoverage),
+          evaluated.resolvedStatus,
+          evaluated.crossCheckReport ? JSON.stringify(evaluated.crossCheckReport) : null,
           verifiedAt,
           nowIso,
         );
@@ -3384,7 +3824,7 @@ export class ResearchStore {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
-      for (const ev of newEventsToInsert) {
+      for (const ev of evaluated.newEventsToInsert) {
         insEventStmt.run(
           ev.eventId,
           ev.code,
@@ -3410,10 +3850,10 @@ export class ResearchStore {
       return {
         dryRun: false,
         replayed: false,
-        insertedCount: newEventsToInsert.length,
-        skippedCount,
-        activeEventCount: eventsDigest.activeCount,
-        totalEventCount: combinedEvents.length,
+        insertedCount: evaluated.newEventsToInsert.length,
+        skippedCount: evaluated.skippedCount,
+        activeEventCount: evaluated.activeEventCount,
+        totalEventCount: evaluated.combinedEvents.length,
         eventsSha256: persistedVersion.eventsSha256,
         ruleVersion: persistedVersion.ruleVersion,
         status: persistedVersion.status,

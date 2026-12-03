@@ -75,6 +75,7 @@ import {
 import { buildResearchWfoConfig } from '../server/research/types.ts';
 import { Store } from '../server/store.ts';
 import { comparePairedReturnSeries } from '../shared/quant/bootstrap.ts';
+import { isCorporateActionKrxTradingDay } from '../shared/quant/corporate-actions.ts';
 import {
   DEFAULT_FRICTION_CONFIG,
   calcSellTax,
@@ -3464,6 +3465,8 @@ test('[3차 마감 M4] tax 컬럼/필드만 있는 paper_orders(브로커 체결
 
   // 1) 독립 기업행위 원장(.local/research.sqlite)은 완비하되, paper_orders에는 tax 컬럼/필드만 있고 브로커 체결번호·실체결가·실체결일시 증빙이 부재한 상태 구성
   const toIsoYmd = (ymd: string) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
+  const lastBar = loaded.universe.assets[0]!.bars[loaded.universe.assets[0]!.bars.length - 1]!;
+  const lastDateIso = toIsoYmd(lastBar.date);
   const seedCaStore = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
   try {
     seedCaStore.importCorporateActions({
@@ -3473,11 +3476,22 @@ test('[3차 마감 M4] tax 컬럼/필드만 있는 paper_orders(브로커 체결
           {
             code: '005930',
             fromDate: toIsoYmd(loaded.universe.dates[0]!),
-            toDate: toIsoYmd(loaded.universe.dates[loaded.universe.dates.length - 1]!),
+            toDate: lastDateIso,
           },
         ],
       },
       events: [],
+      crossCheck: {
+        asOf: lastDateIso,
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: lastDateIso, rawClose: lastBar.close, adjustedClose: lastBar.close },
+            ],
+          },
+        ],
+      },
     });
   } finally {
     seedCaStore.close();
@@ -4302,6 +4316,8 @@ test('[4차 마감 M4-1] 시가(73,900원)와 실체결가(74,000원)가 다른 
   assert.equal(calcSellTax(74_000 * 1_426, false), 211_048);
 
   const toIsoM41 = (ymd: string) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
+  const lastBarM41 = loaded.universe.assets[0]!.bars[loaded.universe.assets[0]!.bars.length - 1]!;
+  const lastIsoM41 = toIsoM41(lastBarM41.date);
   const caStoreM41 = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
   try {
     caStoreM41.importCorporateActions({
@@ -4311,11 +4327,22 @@ test('[4차 마감 M4-1] 시가(73,900원)와 실체결가(74,000원)가 다른 
           {
             code: '005930',
             fromDate: toIsoM41(loaded.universe.dates[0]!),
-            toDate: toIsoM41(loaded.universe.dates[loaded.universe.dates.length - 1]!),
+            toDate: lastIsoM41,
           },
         ],
       },
       events: [],
+      crossCheck: {
+        asOf: lastIsoM41,
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: lastIsoM41, rawClose: lastBarM41.close, adjustedClose: lastBarM41.close },
+            ],
+          },
+        ],
+      },
     });
   } finally {
     caStoreM41.close();
@@ -4490,6 +4517,8 @@ test('[4차 마감 M4-2] 시가(73,900원)와 실체결가(74,000원)가 다른 
   assert.equal(calcSellTax(74_000 * 1_426, false), 211_048);
 
   const toIsoM42 = (ymd: string) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
+  const lastBarM42 = loaded.universe.assets[0]!.bars[loaded.universe.assets[0]!.bars.length - 1]!;
+  const lastIsoM42 = toIsoM42(lastBarM42.date);
   const caStoreM42 = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
   try {
     caStoreM42.importCorporateActions({
@@ -4499,11 +4528,22 @@ test('[4차 마감 M4-2] 시가(73,900원)와 실체결가(74,000원)가 다른 
           {
             code: '005930',
             fromDate: toIsoM42(loaded.universe.dates[0]!),
-            toDate: toIsoM42(loaded.universe.dates[loaded.universe.dates.length - 1]!),
+            toDate: lastIsoM42,
           },
         ],
       },
       events: [],
+      crossCheck: {
+        asOf: lastIsoM42,
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: lastIsoM42, rawClose: lastBarM42.close, adjustedClose: lastBarM42.close },
+            ],
+          },
+        ],
+      },
     });
   } finally {
     caStoreM42.close();
@@ -4660,6 +4700,8 @@ test('[5차 마감 M4-3] 저가(75,000원)·고가(73,000원) 역전 봉에서 �
   assert.equal(calcSellTax(74_000 * 1_426, false), 211_048);
 
   const toIsoM43 = (ymd: string) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
+  const lastBarM43 = loaded.universe.assets[0]!.bars[loaded.universe.assets[0]!.bars.length - 1]!;
+  const lastIsoM43 = toIsoM43(lastBarM43.date);
   const caStoreM43 = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
   try {
     caStoreM43.importCorporateActions({
@@ -4669,11 +4711,22 @@ test('[5차 마감 M4-3] 저가(75,000원)·고가(73,000원) 역전 봉에서 �
           {
             code: '005930',
             fromDate: toIsoM43(loaded.universe.dates[0]!),
-            toDate: toIsoM43(loaded.universe.dates[loaded.universe.dates.length - 1]!),
+            toDate: lastIsoM43,
           },
         ],
       },
       events: [],
+      crossCheck: {
+        asOf: lastIsoM43,
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: lastIsoM43, rawClose: lastBarM43.close, adjustedClose: lastBarM43.close },
+            ],
+          },
+        ],
+      },
     });
   } finally {
     caStoreM43.close();
@@ -5205,7 +5258,10 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
   //    단일 거래일(splitTrade.date)을 1:2 액면분할 ex_date로 설정하고, 직전 거래일 원주가 종가를 2배로 세팅했을 때
   //    원본 prevRawClose 대비는 -50%로 ±30%를 벗어나지만 computeExDateBasePrice 단일 보정으로 통과하고
   //    originalPrevRawClose · effectiveBasePrice · basePriceSource='ex_date_adjusted'가 정확히 병기됨을 검증
-  const splitTrade = evalTrades[2]!;
+  const splitTrade = evalTrades.find(
+    (tr, idx) => idx >= 2 && isCorporateActionKrxTradingDay(toIso(tr.date)),
+  )!;
+  assert.ok(splitTrade);
   const splitBarIdx = loaded.universe.dates.indexOf(splitTrade.date);
   assert.ok(splitBarIdx > 1);
   const prevDateYmd = loaded.universe.dates[splitBarIdx - 1]!;
@@ -5277,6 +5333,8 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
     exWsDb.close();
   }
 
+  const lastUnivBar = loaded.universe.assets[0]!.bars[loaded.universe.assets[0]!.bars.length - 1]!;
+  const lastUnivIso = toIso(lastUnivBar.date);
   const exCaStore = new ResearchStore({
     researchDbPath: exDateResPath,
     workspaceDbPath: exDateWsPath,
@@ -5289,7 +5347,7 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
           {
             code: '005930',
             fromDate: toIso(loaded.universe.dates[0]!),
-            toDate: toIso(loaded.universe.dates[loaded.universe.dates.length - 1]!),
+            toDate: lastUnivIso,
           },
         ],
       },
@@ -5306,6 +5364,17 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
           sourceDocSha256: '7777777777777777777777777777777777777777777777777777777777777777',
         },
       ],
+      crossCheck: {
+        asOf: lastUnivIso,
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: lastUnivIso, rawClose: lastUnivBar.close, adjustedClose: lastUnivBar.close },
+            ],
+          },
+        ],
+      },
     });
 
     const exBasis = deriveServerRawExecutionBasis(exDateWsPath, loaded.universe, [splitTrade], {
@@ -5403,7 +5472,7 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
   });
 
   try {
-    // v1 원장 등록 (이벤트 0건, 커버리지 완비 -> 브로커 체결 원천 부재 BROKER_EXECUTION_MISSING 정직 진단)
+    // v1 원장 등록 (이벤트 0건, 커버리지 + 유효 교차검증 완비 -> 브로커 체결 원천 부재 BROKER_EXECUTION_MISSING 정직 진단)
     const v1Res = await srv.post('/api/research/corporate-actions', {
       status: 'verified',
       coverage: {
@@ -5411,11 +5480,22 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
           {
             code: '005930',
             fromDate: toIso(loaded.universe.dates[0]!),
-            toDate: toIso(loaded.universe.dates[loaded.universe.dates.length - 1]!),
+            toDate: lastUnivIso,
           },
         ],
       },
       events: [],
+      crossCheck: {
+        asOf: lastUnivIso,
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: lastUnivIso, rawClose: lastUnivBar.close, adjustedClose: lastUnivBar.close },
+            ],
+          },
+        ],
+      },
     });
     assert.equal(v1Res.status, 200);
     const v1Body = (await v1Res.json()) as Record<string, any>;
@@ -5470,7 +5550,7 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
     const shaV2 = v2Body.eventsSha256 as string;
     assert.notEqual(shaV2, shaV1);
 
-    // v2 시점 신규 후보 C2 생성: ledgerVersion=2, eventsSha256=shaV2, FACTOR_MISMATCH + UNIT_MIXED 동시 감지 Fail-Closed
+    // v2 시점 신규 후보 C2 생성: 교차검증 없이 등록된 v2(draft)이므로 LEDGER_UNVERIFIED + FACTOR_MISMATCH + UNIT_MIXED 동시 감지 Fail-Closed
     const cand2Res = await srv.post(`/api/research/runs/${runId}/candidates`, {
       genomeId: activeGenome.id,
     });
@@ -5479,7 +5559,9 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
     assert.equal(cand2.eligible, false);
     assert.equal(cand2.evidence.corporateActionLedger.ledgerVersion, 2);
     assert.equal(cand2.evidence.corporateActionLedger.eventsSha256, shaV2);
-    assert.equal(cand2.evidence.rawExecutionDiagnostics.status, 'FACTOR_MISMATCH');
+    assert.equal(cand2.evidence.rawExecutionDiagnostics.status, 'LEDGER_UNVERIFIED');
+    assert.ok(cand2.evidence.rawExecutionDiagnostics.reasonCodes.includes('LEDGER_UNVERIFIED'));
+    assert.ok(cand2.evidence.rawExecutionDiagnostics.reasonCodes.includes('FACTOR_MISMATCH'));
     assert.ok(cand2.evidence.rawExecutionDiagnostics.reasonCodes.includes('UNIT_MIXED'));
     assert.notEqual(cand2.artifactHash, cand1Hash);
 
@@ -5499,6 +5581,365 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
     assert.equal(persistedCand1.artifactHash, cand1Hash, '기존 후보 artifactHash는 원장 갱신 후에도 불변이어야 합니다.');
     assert.equal(persistedCand1.evidence.corporateActionLedger.ledgerVersion, 1);
     assert.equal(persistedCand1.evidence.corporateActionLedger.eventsSha256, shaV1);
+  } finally {
+    await srv.close();
+    opMem.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[#333 PR A-1 R2 통합 회귀] BigInt 정확 단위비교(1e-14 UNIT_MIXED) · [tradeDate,asOf] 커버리지 · draft 원장 차단 · 독립 adjustedFillPrice · PRICE_BOUNDS_OR_TICK_VIOLATION/LEDGER_INTEGRITY_ERROR · API MIME/비반사/휴장일 하드닝', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-ca-r2-api-datasets-'));
+  const wsPath = join(tmpDir, 'ws-r2.sqlite');
+  const resPath = join(tmpDir, 'res-r2.sqlite');
+  const toIso = (ymd: string) => `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
+
+  seedObservedDailyDatabase(wsPath, 800, 'adjusted');
+  seedObservedDailyDatabase(wsPath, 800, 'raw');
+  clearObservedDatasetCache();
+
+  const loaded = loadObservedDailyDataset(wsPath, { bypassCache: true });
+  assert.ok(loaded.universe);
+  const bars = loaded.universe.assets[0]!.bars;
+  const firstIso = toIso(bars[0]!.date);
+  const lastBar = bars[bars.length - 1]!;
+  const lastIso = toIso(lastBar.date);
+
+  const sampleBarIdx = 260;
+  const sampleBar = bars[sampleBarIdx]!;
+  const sampleTrade = {
+    date: sampleBar.date,
+    code: '005930',
+    side: 'buy' as const,
+    qty: 10,
+    bar: sampleBarIdx,
+  };
+
+  // 브로커 실체결 완비 시드(fillPrice = sampleBar.open + 100, 일중 범위 및 호가단위 정합)
+  const fillPrice = sampleBar.open + 100;
+  const setupWs = new DatabaseSync(wsPath);
+  try {
+    setupWs.exec(`
+      CREATE TABLE broker_executions (
+        execution_id TEXT PRIMARY KEY,
+        broker_order_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        date TEXT NOT NULL,
+        code TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty INTEGER NOT NULL,
+        filled_qty INTEGER NOT NULL,
+        remaining_qty INTEGER NOT NULL,
+        filled_price REAL NOT NULL,
+        filled_at TEXT NOT NULL,
+        reported_sell_tax REAL NOT NULL
+      );
+    `);
+    setupWs
+      .prepare(
+        `INSERT INTO broker_executions (
+          execution_id, broker_order_id, status, date, code, side,
+          qty, filled_qty, remaining_qty, filled_price, filled_at, reported_sell_tax
+        ) VALUES ('EXEC-R2-1', 'ORD-R2-1', 'filled', ?, '005930', 'buy', 10, 10, 0, ?, ?, 0)`,
+      )
+      .run(sampleBar.date, fillPrice, `${toIso(sampleBar.date)}T09:01:00+09:00`);
+  } finally {
+    setupWs.close();
+  }
+
+  const opMem = new Store(':memory:');
+  const srv = await startResearchHttpServer(opMem, {
+    researchDbPath: resPath,
+    workspaceDbPath: wsPath,
+    getWorkspaceDbPath: () => wsPath,
+    getRiskHalted: () => false,
+  });
+
+  try {
+    // 1) [Astra m2] Content-Type MIME essence 엄격 검증: application/jsonp 400 거부, application/json; charset=utf-8 허용
+    const badMimeRes = await fetch(`${srv.baseUrl}/api/research/corporate-actions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/jsonp; charset=utf-8',
+        'X-Workbench': 'local',
+      },
+      body: JSON.stringify({ status: 'draft', events: [] }),
+    });
+    assert.equal(badMimeRes.status, 400);
+    assert.equal(((await badMimeRes.json()) as Record<string, any>).code, 'INVALID_CONTENT_TYPE');
+
+    // 2) [Astra m2 + Opus m1/m2/m6] 미지 필드명·미허용 쿼리명 비반사, ruleVersion 비문자열 거부, 주말·KRX 휴장일 exDate 거부, localhost.·[::1] 거부
+    const unknownKeyRes = await srv.post('/api/research/corporate-actions', {
+      events: [],
+      topSecretFieldEchoProbe991: true,
+    });
+    assert.equal(unknownKeyRes.status, 400);
+    const unknownKeyText = await unknownKeyRes.text();
+    assert.equal(unknownKeyText.includes('topSecretFieldEchoProbe991'), false);
+    assert.equal(JSON.parse(unknownKeyText).error, '허용되지 않은 필드가 포함되어 있습니다.');
+
+    const unknownQueryRes = await srv.get('/api/research/corporate-actions?secretQueryProbe777=1');
+    assert.equal(unknownQueryRes.status, 400);
+    const unknownQueryText = await unknownQueryRes.text();
+    assert.equal(unknownQueryText.includes('secretQueryProbe777'), false);
+
+    const objRuleVerRes = await srv.post('/api/research/corporate-actions', {
+      events: [
+        {
+          code: '005930',
+          eventType: 'split',
+          announceDate: '2024-04-01',
+          exDate: '2024-05-02',
+          ratioNum: 1,
+          ratioDen: 2,
+          ruleVersion: { bad: true },
+          sourceKind: 'dart',
+          sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001',
+          sourceDocSha256: '1212121212121212121212121212121212121212121212121212121212121212',
+        },
+      ],
+    });
+    assert.equal(objRuleVerRes.status, 400);
+    assert.equal(((await objRuleVerRes.json()) as Record<string, any>).code, 'INVALID_INPUT');
+
+    for (const badExDate of ['2025-05-10', '2025-06-03', '2025-10-03']) {
+      const holidayPost = await srv.post('/api/research/corporate-actions', {
+        events: [
+          {
+            code: '005930',
+            eventType: 'split',
+            announceDate: '2025-04-01',
+            exDate: badExDate,
+            ratioNum: 1,
+            ratioDen: 2,
+            sourceKind: 'dart',
+            sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250401000001',
+            sourceDocSha256: '3434343434343434343434343434343434343434343434343434343434343434',
+          },
+        ],
+      });
+      assert.equal(holidayPost.status, 400, `주말/휴장일 exDate 거부 누락: ${badExDate}`);
+      assert.equal(
+        ((await holidayPost.json()) as Record<string, any>).code,
+        'INVALID_EX_DATE_TRADING_DAY',
+      );
+    }
+
+    for (const badLoopbackUrl of ['https://localhost./main.do', 'https://[::1]/main.do']) {
+      const loopbackPost = await srv.post('/api/research/corporate-actions', {
+        events: [
+          {
+            code: '005930',
+            eventType: 'split',
+            announceDate: '2024-04-01',
+            exDate: '2024-05-02',
+            ratioNum: 1,
+            ratioDen: 2,
+            sourceKind: 'dart',
+            sourceUrl: badLoopbackUrl,
+            sourceDocSha256: '5656565656565656565656565656565656565656565656565656565656565656',
+          },
+        ],
+      });
+      assert.equal(loopbackPost.status, 400);
+      assert.equal(((await loopbackPost.json()) as Record<string, any>).code, 'INVALID_SOURCE_URL');
+    }
+
+    // 3) [Astra M3 + Opus M1] draft 원장은 모든 원주가·브로커 체결이 정합이어도 LEDGER_UNVERIFIED로 Fail-Closed 차단
+    const draftPost = await srv.post('/api/research/corporate-actions', {
+      status: 'draft',
+      coverage: { symbols: [{ code: '005930', fromDate: firstIso, toDate: lastIso }] },
+      events: [],
+    });
+    assert.equal(draftPost.status, 200);
+    const draftBasis = deriveServerRawExecutionBasis(wsPath, loaded.universe, [sampleTrade], {
+      researchDbPath: resPath,
+    });
+    assert.equal(draftBasis.evidence, null);
+    assert.equal(draftBasis.rawExecutionDiagnostics.status, 'LEDGER_UNVERIFIED');
+
+    // 4) [Astra M2 + Opus M2] toDate < asOf 인 verified 원장은 COVERAGE_INCOMPLETE로 Fail-Closed 차단
+    const shortEndBar = bars[sampleBarIdx + 10]!;
+    const shortEndIso = toIso(shortEndBar.date);
+    const shortCovPayload = {
+      status: 'verified' as const,
+      coverage: { symbols: [{ code: '005930', fromDate: firstIso, toDate: shortEndIso }] },
+      events: [],
+      crossCheck: {
+        asOf: shortEndIso,
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: shortEndIso, rawClose: shortEndBar.close, adjustedClose: shortEndBar.close },
+            ],
+          },
+        ],
+      },
+    };
+    const shortVerPost = await srv.post('/api/research/corporate-actions', shortCovPayload);
+    assert.equal(shortVerPost.status, 200);
+    const shortVerNum = ((await shortVerPost.json()) as Record<string, any>).ledgerVersion.version as number;
+
+    // [Astra M6] crossCheck 포함 동일 verified 페이로드 재전송 시 새 버전 생성 없이 replayed=true
+    const shortReplayPost = await srv.post('/api/research/corporate-actions', shortCovPayload);
+    assert.equal(shortReplayPost.status, 200);
+    const shortReplayBody = (await shortReplayPost.json()) as Record<string, any>;
+    assert.equal(shortReplayBody.replayed, true);
+    assert.equal(shortReplayBody.ledgerVersion.version, shortVerNum);
+
+    const incompleteCovBasis = deriveServerRawExecutionBasis(
+      wsPath,
+      loaded.universe,
+      [sampleTrade],
+      { researchDbPath: resPath, asOf: lastIso },
+    );
+    assert.equal(incompleteCovBasis.evidence, null);
+    assert.equal(incompleteCovBasis.rawExecutionDiagnostics.status, 'COVERAGE_INCOMPLETE');
+
+    // 5) [Opus m4] 전체 커버리지 verified 승격 후: 수정주가 시가에 허용오차(0.1%) 이내 미세 차이(+20원)가 있어도
+    //    adjustedPrice가 시세 비율 역산이 아닌 독립 fillPrice * derivedFactor(=== fillPrice)로 정확히 계산됨을 검증!
+    const fullVerPost = await srv.post('/api/research/corporate-actions', {
+      status: 'verified',
+      coverage: { symbols: [{ code: '005930', fromDate: firstIso, toDate: lastIso }] },
+      events: [],
+      crossCheck: {
+        asOf: lastIso,
+        symbols: [
+          {
+            code: '005930',
+            observations: [{ date: lastIso, rawClose: lastBar.close, adjustedClose: lastBar.close }],
+          },
+        ],
+      },
+    });
+    assert.equal(fullVerPost.status, 200);
+
+    const tweakedUniverse = {
+      ...loaded.universe,
+      assets: loaded.universe.assets.map((asset) => ({
+        ...asset,
+        bars: asset.bars.map((b) =>
+          b.date === sampleBar.date ? { ...b, open: b.open + 20 } : b,
+        ),
+      })),
+    };
+    const okBasis = deriveServerRawExecutionBasis(wsPath, tweakedUniverse, [sampleTrade], {
+      researchDbPath: resPath,
+    });
+    assert.equal(okBasis.rawExecutionDiagnostics.status, 'VERIFIED_OK');
+    assert.ok(okBasis.evidence);
+    assert.equal(
+      okBasis.evidence.samples[0]!.adjustedPrice,
+      fillPrice,
+      'adjustedPrice는 시세 비율((barAdjustedOpen * fillPrice) / barRawOpen)이 아니라 독립 계수(fillPrice * derivedFactor)여야 합니다.',
+    );
+
+    // 6) [Astra B1] (10_000_001/10_000_000) * (9_999_999/10_000_000) = 1 - 1e-14 비단위 기약분수 -> UNIT_MIXED Fail-Closed 차단!
+    const futureKrxDays = bars
+      .slice(sampleBarIdx + 5, sampleBarIdx + 30)
+      .map((b) => toIso(b.date))
+      .filter((iso) => isCorporateActionKrxTradingDay(iso));
+    assert.ok(futureKrxDays.length >= 3);
+    const microAnn = futureKrxDays[0]!;
+    const microEx1 = futureKrxDays[1]!;
+    const microEx2 = futureKrxDays[2]!;
+
+    const microPost = await srv.post('/api/research/corporate-actions', {
+      status: 'verified',
+      coverage: { symbols: [{ code: '005930', fromDate: firstIso, toDate: lastIso }] },
+      events: [
+        {
+          code: '005930',
+          eventType: 'split',
+          announceDate: microAnn,
+          exDate: microEx1,
+          ratioNum: 10_000_001,
+          ratioDen: 10_000_000,
+          sourceKind: 'dart',
+          sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260101000001',
+          sourceDocSha256: 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
+        },
+        {
+          code: '005930',
+          eventType: 'reverse_split',
+          announceDate: microAnn,
+          exDate: microEx2,
+          ratioNum: 9_999_999,
+          ratioDen: 10_000_000,
+          sourceKind: 'dart',
+          sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260101000002',
+          sourceDocSha256: 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2',
+        },
+      ],
+      crossCheck: {
+        asOf: lastIso,
+        symbols: [
+          {
+            code: '005930',
+            observations: [{ date: lastIso, rawClose: lastBar.close, adjustedClose: lastBar.close }],
+          },
+        ],
+      },
+    });
+    assert.equal(microPost.status, 200);
+
+    const microBasis = deriveServerRawExecutionBasis(wsPath, loaded.universe, [sampleTrade], {
+      researchDbPath: resPath,
+    });
+    assert.equal(microBasis.evidence, null);
+    assert.equal(
+      microBasis.rawExecutionDiagnostics.status,
+      'UNIT_MIXED',
+      '1 - 1e-14 미세 비단위 기약분수도 예외 없이 UNIT_MIXED로 차단되어야 합니다.',
+    );
+
+    // 7) [Opus m5] 호가단위 위반 체결가 주입 시 PRICE_BOUNDS_OR_TICK_VIOLATION, 공유 DB 경로 전달 시 throw 없이 LEDGER_INTEGRITY_ERROR 반환
+    const tickResPath = join(tmpDir, 'res-tick-check.sqlite');
+    const tickStore = new ResearchStore({ researchDbPath: tickResPath, workspaceDbPath: wsPath });
+    try {
+      tickStore.importCorporateActions({
+        status: 'verified',
+        coverage: { symbols: [{ code: '005930', fromDate: firstIso, toDate: lastIso }] },
+        events: [],
+        crossCheck: {
+          asOf: lastIso,
+          symbols: [
+            {
+              code: '005930',
+              observations: [{ date: lastIso, rawClose: lastBar.close, adjustedClose: lastBar.close }],
+            },
+          ],
+        },
+      });
+    } finally {
+      tickStore.close();
+    }
+
+    const tickWsDb = new DatabaseSync(wsPath);
+    try {
+      // 70,000원대 주식 호가단위(100원) 미정렬 체결가(sampleBar.open + 13) 주입
+      tickWsDb
+        .prepare('UPDATE broker_executions SET filled_price = ? WHERE execution_id = ?')
+        .run(sampleBar.open + 13, 'EXEC-R2-1');
+    } finally {
+      tickWsDb.close();
+    }
+
+    const tickViolationBasis = deriveServerRawExecutionBasis(wsPath, loaded.universe, [sampleTrade], {
+      researchDbPath: tickResPath,
+    });
+    assert.equal(tickViolationBasis.evidence, null);
+    assert.equal(tickViolationBasis.rawExecutionDiagnostics.status, 'PRICE_BOUNDS_OR_TICK_VIOLATION');
+
+    const sharedDbViolationBasis = deriveServerRawExecutionBasis(
+      wsPath,
+      loaded.universe,
+      [sampleTrade],
+      { researchDbPath: wsPath },
+    );
+    assert.equal(sharedDbViolationBasis.evidence, null);
+    assert.equal(sharedDbViolationBasis.rawExecutionDiagnostics.status, 'LEDGER_INTEGRITY_ERROR');
   } finally {
     await srv.close();
     opMem.close();

@@ -3,14 +3,16 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { isKrxHistoricalTradingDay } from '../shared/krx-calendar.ts';
 import {
   CORPORATE_ACTION_RULE_VERSION,
   RAW_EXECUTION_DIAGNOSTIC_CODES,
+  compareAsciiLex,
   computeAsOfAdjustmentFactor,
   computeCorporateActionEventsSha256,
   computeExDateBasePrice,
@@ -18,13 +20,22 @@ import {
   deriveAsOfAdjustmentFactor,
   gcdBigInt,
   isCorporateActionCoverageSatisfied,
+  isCorporateActionKrxTradingDay,
   positiveBigIntFractionToNumber,
   resolveActiveCorporateActionEvents,
+  validateCorporateActionRuleVersion,
   validateCorporateActionSourceUrl,
   type CorporateActionEventRecord,
   type CorporateActionPriceObservation,
 } from '../shared/quant/index.ts';
-import { ResearchStore } from '../server/research/research-store.ts';
+import {
+  parseImportCorporateActionsArgs,
+  runImportCorporateActions,
+} from '../scripts/import-corporate-actions.ts';
+import {
+  ResearchStore,
+  readCorporateActionSnapshotReadOnly,
+} from '../server/research/research-store.ts';
 import {
   RAW_EXECUTION_DIAGNOSTIC_LABELS,
   formatRawExecutionDiagnosticLabel,
@@ -77,8 +88,8 @@ test('1. ex_date - 1 / ex_date / ex_date + 1 경계 및 전 이벤트 유형(spl
     asOf: '2024-05-10',
   });
   assert.equal(beforeEx.factor, 0.02);
-  assert.equal(beforeEx.ratioNum, '1');
-  assert.equal(beforeEx.ratioDen, '50');
+  assert.equal(beforeEx.ratioNum, 1n);
+  assert.equal(beforeEx.ratioDen, 50n);
   assert.deepEqual(beforeEx.appliedEventIds, ['ev-split-50']);
 
   // YYYYMMDD 입력도 동일하게 정규화 처리
@@ -92,8 +103,8 @@ test('1. ex_date - 1 / ex_date / ex_date + 1 경계 및 전 이벤트 유형(spl
     asOf: '2024-05-10',
   });
   assert.equal(onEx.factor, 1);
-  assert.equal(onEx.ratioNum, '1');
-  assert.equal(onEx.ratioDen, '1');
+  assert.equal(onEx.ratioNum, 1n);
+  assert.equal(onEx.ratioDen, 1n);
   assert.deepEqual(onEx.appliedEventIds, []);
 
   // ex_date + 1 (2024-05-03): tradeDate > exDate -> factor === 1
@@ -206,8 +217,8 @@ test('2. 동일일 복수 이벤트 결정론 BigInt 기약분수 누적 및 거
   });
 
   assert.equal(forward.factor, 0.25);
-  assert.equal(forward.ratioNum, '1');
-  assert.equal(forward.ratioDen, '4');
+  assert.equal(forward.ratioNum, 1n);
+  assert.equal(forward.ratioDen, 4n);
   assert.deepEqual(forward.appliedEventIds, ['ev-same-a', 'ev-same-b']);
   assert.deepEqual(forward, reversed);
 
@@ -644,10 +655,12 @@ test('7. sourceUrl 보안 검증기 및 프론트엔드 구조화 진단 사유 
   assert.equal(formatRawExecutionDiagnosticLabel('UNKNOWN_CODE'), '원주가 실행 대조 상태 미확인');
 });
 
-test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, 멱등 재실행, 필드 충돌 거부, 비-https·주말/휴장일·DB별칭 거부', () => {
+test('8. scripts/import-corporate-actions.ts CLI: --help, cwd/.local 경로 경계, --dry-run 무쓰기·멱등, 필드 충돌 거부, 비-https·주말/휴장일·DB별칭 거부', () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'gon-import-ca-cli-'));
-  const resDb = join(tmpDir, 'isolated-research.sqlite');
-  const wsDb = join(tmpDir, 'workspace.sqlite');
+  const localDir = join(tmpDir, '.local');
+  mkdirSync(localDir, { recursive: true });
+  const resDb = join(localDir, 'isolated-research.sqlite');
+  const wsDb = join(localDir, 'workspace.sqlite');
   const validJsonPath = join(tmpDir, 'valid-ca.json');
   const conflictJsonPath = join(tmpDir, 'conflict-ca.json');
   const badUrlJsonPath = join(tmpDir, 'bad-url-ca.json');
@@ -668,6 +681,7 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
     assert.match(helpTsx, /--dry-run/);
 
     const validPayload = {
+      status: 'verified' as const,
       coverage: {
         symbols: [{ code: '005930', fromDate: '2022-01-03', toDate: '2026-11-30' }],
       },
@@ -684,6 +698,18 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
           sourceDocSha256: SHA_A,
         },
       ],
+      crossCheck: {
+        asOf: '2024-05-10',
+        symbols: [
+          {
+            code: '005930',
+            observations: [
+              { date: '2024-04-30', rawClose: 2_650_000, adjustedClose: 53_000 },
+              { date: '2024-05-02', rawClose: 53_000, adjustedClose: 53_000 },
+            ],
+          },
+        ],
+      },
     };
     writeFileSync(validJsonPath, JSON.stringify(validPayload, null, 2), 'utf8');
 
@@ -694,57 +720,82 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
         '--no-warnings',
         IMPORT_CLI_PATH,
         '--file',
-        validJsonPath,
+        'valid-ca.json',
         '--db',
-        resDb,
+        '.local/isolated-research.sqlite',
         '--workspace-db',
-        wsDb,
+        '.local/workspace.sqlite',
         '--dry-run',
         '--json',
       ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
+      { cwd: tmpDir, encoding: 'utf8' },
     );
     const dryReport = JSON.parse(dryOut) as Record<string, unknown>;
     assert.equal(dryReport.status, 'DRY_RUN_OK');
+    assert.equal(dryReport.replayed, false);
     assert.equal(dryReport.insertedCount, 1);
+    assert.equal(dryReport.ledgerStatus, 'verified');
     assert.equal(existsSync(resDb), false, '--dry-run은 연구 DB 파일을 디스크에 생성해서는 안 됩니다.');
 
-    // 3) 본 임포트 실행 -> IMPORTED (ledgerVersion = 1)
+    // 3) 본 임포트 실행 -> IMPORTED (ledgerVersion = 1, verified)
     const impOut1 = execFileSync(
       process.execPath,
       [
         '--no-warnings',
         IMPORT_CLI_PATH,
         '--file',
-        validJsonPath,
+        'valid-ca.json',
         '--db',
-        resDb,
+        '.local/isolated-research.sqlite',
         '--workspace-db',
-        wsDb,
+        '.local/workspace.sqlite',
         '--json',
       ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
+      { cwd: tmpDir, encoding: 'utf8' },
     );
     const impReport1 = JSON.parse(impOut1) as Record<string, unknown>;
     assert.equal(impReport1.status, 'IMPORTED');
     assert.equal(impReport1.ledgerVersion, 1);
+    assert.equal(impReport1.ledgerStatus, 'verified');
     assert.equal(impReport1.insertedCount, 1);
 
-    // 4) 동일 파일 멱등 재실행 -> IDEMPOTENT_NOOP (exit 0, replayed=true, ledgerVersion 불변 1)
+    // 4) crossCheck 포함 동일 파일 멱등 재실행 & --dry-run 재실행 -> replayed=true, 버전 미증가(1 고정)
+    const dryReplayOut = execFileSync(
+      process.execPath,
+      [
+        '--no-warnings',
+        IMPORT_CLI_PATH,
+        '--file',
+        'valid-ca.json',
+        '--db',
+        '.local/isolated-research.sqlite',
+        '--workspace-db',
+        '.local/workspace.sqlite',
+        '--dry-run',
+        '--json',
+      ],
+      { cwd: tmpDir, encoding: 'utf8' },
+    );
+    const dryReplayReport = JSON.parse(dryReplayOut) as Record<string, unknown>;
+    assert.equal(dryReplayReport.status, 'DRY_RUN_OK');
+    assert.equal(dryReplayReport.replayed, true);
+    assert.equal(dryReplayReport.ledgerVersion, 1);
+    assert.equal(dryReplayReport.insertedCount, 0);
+
     const impOut2 = execFileSync(
       process.execPath,
       [
         '--no-warnings',
         IMPORT_CLI_PATH,
         '--file',
-        validJsonPath,
+        'valid-ca.json',
         '--db',
-        resDb,
+        '.local/isolated-research.sqlite',
         '--workspace-db',
-        wsDb,
+        '.local/workspace.sqlite',
         '--json',
       ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
+      { cwd: tmpDir, encoding: 'utf8' },
     );
     const impReport2 = JSON.parse(impOut2) as Record<string, unknown>;
     assert.equal(impReport2.status, 'IDEMPOTENT_NOOP');
@@ -768,14 +819,14 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
         '--no-warnings',
         IMPORT_CLI_PATH,
         '--file',
-        conflictJsonPath,
+        'conflict-ca.json',
         '--db',
-        resDb,
+        '.local/isolated-research.sqlite',
         '--workspace-db',
-        wsDb,
+        '.local/workspace.sqlite',
         '--json',
       ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
+      { cwd: tmpDir, encoding: 'utf8' },
     );
     assert.equal(conflictRun.status, 1);
     const conflictJson = JSON.parse(conflictRun.stdout) as Record<string, unknown>;
@@ -801,14 +852,14 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
         '--no-warnings',
         IMPORT_CLI_PATH,
         '--file',
-        badUrlJsonPath,
+        'bad-url-ca.json',
         '--db',
-        resDb,
+        '.local/isolated-research.sqlite',
         '--workspace-db',
-        wsDb,
+        '.local/workspace.sqlite',
         '--json',
       ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
+      { cwd: tmpDir, encoding: 'utf8' },
     );
     assert.equal(badUrlRun.status, 2);
     assert.equal((JSON.parse(badUrlRun.stdout) as Record<string, unknown>).code, 'INVALID_SOURCE_URL');
@@ -834,14 +885,14 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
         '--no-warnings',
         IMPORT_CLI_PATH,
         '--file',
-        holidayJsonPath,
+        'holiday-ca.json',
         '--db',
-        resDb,
+        '.local/isolated-research.sqlite',
         '--workspace-db',
-        wsDb,
+        '.local/workspace.sqlite',
         '--json',
       ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
+      { cwd: tmpDir, encoding: 'utf8' },
     );
     assert.equal(holidayRun.status, 2);
     assert.equal(
@@ -849,9 +900,9 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
       'INVALID_EX_DATE_TRADING_DAY',
     );
 
-    // 8) --db가 --workspace-db와 심볼릭 링크로 충돌 시 exit 2 (FORBIDDEN_SHARED_WORKSPACE_DB) 거부
+    // 8) --db가 --workspace-db와 심볼릭 링크로 충돌 시 exit 2 거부
     writeFileSync(wsDb, '', 'utf8');
-    const symDb = join(tmpDir, 'sym-research.sqlite');
+    const symDb = join(localDir, 'sym-research.sqlite');
     symlinkSync(wsDb, symDb);
     const aliasRun = spawnSync(
       process.execPath,
@@ -859,21 +910,420 @@ test('8. scripts/import-corporate-actions.ts CLI: --help, --dry-run 무쓰기, �
         '--no-warnings',
         IMPORT_CLI_PATH,
         '--file',
-        validJsonPath,
+        'valid-ca.json',
         '--db',
-        symDb,
+        '.local/sym-research.sqlite',
         '--workspace-db',
-        wsDb,
+        '.local/workspace.sqlite',
         '--json',
       ],
-      { cwd: REPO_ROOT, encoding: 'utf8' },
+      { cwd: tmpDir, encoding: 'utf8' },
     );
     assert.equal(aliasRun.status, 2);
-    assert.equal(
-      (JSON.parse(aliasRun.stdout) as Record<string, unknown>).code,
-      'FORBIDDEN_SHARED_WORKSPACE_DB',
+    assert.ok(
+      ['FORBIDDEN_DB_PATH', 'FORBIDDEN_SHARED_WORKSPACE_DB'].includes(
+        String((JSON.parse(aliasRun.stdout) as Record<string, unknown>).code),
+      ),
     );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('9. [R2 회귀 #1·#5·#6·#9·#10] BigInt 정확 기약분수(1e-14 오차 불허)·지수 분리 변환·UTF-16 코드유닛 정렬·정정 공시 시간역행 차단·KRX 휴장일 패리티 검증', () => {
+  // 1) [Astra B1] (10_000_001/10_000_000) * (9_999_999/10_000_000) = 1 - 1e-14 -> ratioNum !== ratioDen
+  const microUp = makeEvent({
+    eventId: 'ev-micro-1',
+    announceDate: '2024-04-01',
+    exDate: '2024-05-02',
+    ratioNum: 10_000_001,
+    ratioDen: 10_000_000,
+    sourceDocSha256: SHA_A,
+  });
+  const microDown = makeEvent({
+    eventId: 'ev-micro-2',
+    announceDate: '2024-04-01',
+    exDate: '2024-05-03',
+    ratioNum: 9_999_999,
+    ratioDen: 10_000_000,
+    sourceDocSha256: SHA_B,
+  });
+  const microDerived = deriveAsOfAdjustmentFactor({
+    events: [microUp, microDown],
+    code: '005930',
+    tradeDate: '2024-04-30',
+    asOf: '2024-05-10',
+  });
+  assert.ok(Math.abs(microDerived.factor - 1) < 1e-12, '부동소수로는 1e-12 이내이지만');
+  assert.notEqual(microDerived.ratioNum, microDerived.ratioDen, '기약분수 BigInt는 정확히 상이해야 합니다.');
+  assert.equal(microDerived.ratioNum, 99_999_999_999_999n);
+  assert.equal(microDerived.ratioDen, 100_000_000_000_000n);
+
+  // 2) [Astra m1] 지수 차가 큰 유한 분수(1e300, 1e-300) 및 MAX_SAFE_INTEGER 초과 분수 변환 + 실제 오버플로/언더플로 거부
+  const big1e300 = positiveBigIntFractionToNumber(10n ** 300n, 1n);
+  assert.ok(Number.isFinite(big1e300) && Math.abs(big1e300 - 1e300) / 1e300 < 1e-14);
+  const tiny1em300 = positiveBigIntFractionToNumber(1n, 10n ** 300n);
+  assert.ok(Number.isFinite(tiny1em300) && tiny1em300 > 0 && Math.abs(tiny1em300 - 1e-300) / 1e-300 < 1e-14);
+  const aboveSafe = positiveBigIntFractionToNumber(9_007_199_254_740_993n, 3_002_399_751_580_331n);
+  assert.equal(aboveSafe, 3);
+  assert.throws(() => positiveBigIntFractionToNumber(10n ** 400n, 1n), /오버플로|유효하지 않은/);
+  assert.throws(() => positiveBigIntFractionToNumber(1n, 10n ** 400n), /언더플로|유효하지 않은/);
+
+  // 3) [Opus M3] 호스트 로캘 무관 UTF-16 코드유닛 정렬('ca-B' < 'ca-a' < 'caa-1' < 'cz-1') 및 해시 결정성
+  assert.equal(compareAsciiLex('ca-B', 'ca-a'), -1);
+  assert.equal(compareAsciiLex('caa-1', 'cz-1'), -1);
+  const localeSensitiveEvents = [
+    makeEvent({ eventId: 'cz-1', exDate: '2024-05-02', ratioNum: 1, ratioDen: 2, sourceDocSha256: SHA_D }),
+    makeEvent({ eventId: 'ca-a', exDate: '2024-05-02', ratioNum: 1, ratioDen: 3, sourceDocSha256: SHA_B }),
+    makeEvent({ eventId: 'caa-1', exDate: '2024-05-02', ratioNum: 1, ratioDen: 5, sourceDocSha256: SHA_C }),
+    makeEvent({ eventId: 'ca-B', exDate: '2024-05-02', ratioNum: 1, ratioDen: 7, sourceDocSha256: SHA_A }),
+  ];
+  const lexDerived = deriveAsOfAdjustmentFactor({
+    events: localeSensitiveEvents,
+    code: '005930',
+    tradeDate: '2024-04-30',
+    asOf: '2024-05-10',
+  });
+  assert.deepEqual(lexDerived.appliedEventIds, ['ca-B', 'ca-a', 'caa-1', 'cz-1']);
+  const shaForward = computeCorporateActionEventsSha256(localeSensitiveEvents).sha256;
+  const shaReverse = computeCorporateActionEventsSha256([...localeSensitiveEvents].reverse()).sha256;
+  assert.equal(shaForward, shaReverse);
+
+  // 4) [Astra M4] 정정 공시의 announceDate가 선행 이벤트보다 이르면 즉시 거부
+  const origEv = makeEvent({
+    eventId: 'ev-orig-time',
+    announceDate: '2025-04-10',
+    exDate: '2025-04-21',
+    ratioNum: 1,
+    ratioDen: 2,
+    sourceDocSha256: SHA_A,
+  });
+  const retroEv = makeEvent({
+    eventId: 'ev-retro-supersede',
+    announceDate: '2025-04-05',
+    exDate: '2025-04-21',
+    ratioNum: 1,
+    ratioDen: 5,
+    sourceDocSha256: SHA_B,
+    supersedesEventId: 'ev-orig-time',
+  });
+  assert.throws(
+    () => resolveActiveCorporateActionEvents([origEv, retroEv], { asOf: '2025-04-08' }),
+    /이른 공시일/,
+  );
+
+  // 5) [Opus m1/m2/m6] sourceUrl 끝점(localhost.)·IPv6([::1])·서브로컬 차단, ruleVersion 비문자열 차단, 2022~2026 전 일자(1,826일) KRX 거래일 패리티
+  for (const blockedUrl of [
+    'https://localhost./main.do',
+    'https://sub.localhost/main.do',
+    'https://dart.fss.or.kr./main.do',
+    'https://[::1]/main.do',
+    'https://127.1/main.do',
+    'https://0x7f.1/main.do',
+    'https://host.local/main.do',
+  ]) {
+    assert.throws(() => validateCorporateActionSourceUrl(blockedUrl), `차단 누락 URL: ${blockedUrl}`);
+  }
+  assert.throws(() => validateCorporateActionRuleVersion({}), /문자열/);
+  assert.throws(() => validateCorporateActionRuleVersion('[object Object]'), /형식/);
+  assert.throws(() => validateCorporateActionRuleVersion('v1?appsecret=leak'), /형식/);
+
+  const cursor = new Date('2022-01-01T00:00:00Z');
+  let checkedDays = 0;
+  while (cursor.getUTCFullYear() <= 2026) {
+    const iso = cursor.toISOString().slice(0, 10);
+    assert.equal(
+      isCorporateActionKrxTradingDay(iso),
+      isKrxHistoricalTradingDay(iso),
+      `KRX 휴장일 패리티 불일치: ${iso}`,
+    );
+    checkedDays += 1;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  assert.equal(checkedDays, 1826);
+});
+
+test('10. [R2 회귀 #2·#3·#4·#7·#8] INSERT OR REPLACE 완전 차단 · 해시 변조 로더 탐지 · [tradeDate,asOf] 커버리지 · verified 5대 요건 & 비상속 · CLI 경계 차단 검증', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-ca-r2-invariants-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'gon-ca-r2-outside-'));
+  const localDir = join(tmpDir, '.local');
+  mkdirSync(localDir, { recursive: true });
+  const resPath = join(localDir, 'research.sqlite');
+  const wsPath = join(localDir, 'workspace.sqlite');
+
+  try {
+    // 1) [Astra M2 + Opus M2] isCorporateActionCoverageSatisfied가 [tradeDate, asOf] 전체 포괄 강제
+    const partialCov = {
+      symbols: [{ code: '005930', fromDate: '2022-01-03', toDate: '2025-06-30' }],
+    };
+    assert.equal(isCorporateActionCoverageSatisfied(partialCov, '005930', '2025-06-10', '2025-06-30'), true);
+    assert.equal(
+      isCorporateActionCoverageSatisfied(partialCov, '005930', '2025-06-10', '2025-07-01'),
+      false,
+      'toDate < asOf이면 (toDate, asOf] 미큐레이션 위험으로 반드시 false여야 합니다.',
+    );
+
+    const store = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
+    try {
+      // 2) [Astra M3 + Opus M1] verified 5대 조건 위반 전면 거부
+      // (2-a) 무대조 verified 거부
+      assert.throws(
+        () =>
+          store.importCorporateActions({
+            status: 'verified',
+            coverage: { symbols: [{ code: '005930', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+            events: [],
+          }),
+        (err: any) => err?.status === 400 && err?.code === 'INVALID_VERIFIED_STATUS',
+      );
+
+      // (2-b) 5%(0.05) 완화 허용오차 verified 거부
+      assert.throws(
+        () =>
+          store.importCorporateActions({
+            status: 'verified',
+            coverage: { symbols: [{ code: '005930', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+            events: [],
+            crossCheck: {
+              asOf: '2024-12-30',
+              tolerance: 0.05,
+              symbols: [
+                {
+                  code: '005930',
+                  observations: [{ date: '2024-12-26', rawClose: 55_000, adjustedClose: 55_000 }],
+                },
+              ],
+            },
+          }),
+        (err: any) => err?.status === 400 && err?.code === 'INVALID_VERIFIED_STATUS',
+      );
+
+      // (2-c) 관측일 date > asOf 거부
+      assert.throws(
+        () =>
+          store.importCorporateActions({
+            status: 'verified',
+            coverage: { symbols: [{ code: '005930', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+            events: [],
+            crossCheck: {
+              asOf: '2024-12-20',
+              symbols: [
+                {
+                  code: '005930',
+                  observations: [{ date: '2024-12-26', rawClose: 55_000, adjustedClose: 55_000 }],
+                },
+              ],
+            },
+          }),
+        (err: any) => err?.status === 400 && err?.code === 'INVALID_CROSS_CHECK',
+      );
+
+      // 정상 5대 요건 충족 시 verified 버전 1 생성
+      const v1 = store.importCorporateActions({
+        status: 'verified',
+        coverage: { symbols: [{ code: '005930', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+        events: [
+          {
+            eventId: 'ev-r2-1',
+            code: '005930',
+            eventType: 'split',
+            announceDate: '2024-04-01',
+            exDate: '2024-05-02',
+            ratioNum: 1,
+            ratioDen: 10,
+            sourceKind: 'dart',
+            sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001',
+            sourceDocSha256: SHA_A,
+          },
+        ],
+        crossCheck: {
+          asOf: '2024-12-30',
+          tolerance: 1e-3,
+          symbols: [
+            {
+              code: '005930',
+              observations: [
+                { date: '2024-04-30', rawClose: 700_000, adjustedClose: 70_000 },
+                { date: '2024-05-02', rawClose: 70_000, adjustedClose: 70_000 },
+              ],
+            },
+          ],
+        },
+      });
+      assert.equal(v1.status, 'verified');
+      assert.equal(v1.ledgerVersion?.version, 1);
+
+      // (2-d) 새 종목(000660) 커버리지 확장 시 교차검증이 없으면 직전 verified를 상속하지 않고 draft로 강등 기록
+      assert.throws(
+        () =>
+          store.importCorporateActions({
+            status: 'verified',
+            coverage: { symbols: [{ code: '000660', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+            events: [],
+          }),
+        (err: any) => err?.status === 400 && err?.code === 'INVALID_VERIFIED_STATUS',
+      );
+      const v2Expanded = store.importCorporateActions({
+        coverage: { symbols: [{ code: '000660', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+        events: [],
+      });
+      assert.equal(v2Expanded.ledgerVersion?.version, 2);
+      assert.equal(v2Expanded.status, 'draft', '새 종목 커버리지 추가 시 직전 verified를 절대 상속해서는 안 됩니다.');
+
+      // 3) [Astra M1 + Opus M4] 외부 SQLite 연결(recursive_triggers=OFF 기본)에서 INSERT OR REPLACE 시도 -> BEFORE INSERT 트리거 즉시 차단!
+      const extDb = new DatabaseSync(resPath);
+      try {
+        assert.throws(
+          () => {
+            extDb
+              .prepare(
+                `INSERT OR REPLACE INTO corporate_action_events (
+                  event_id, code, event_type, announce_date, ex_date,
+                  ratio_num, ratio_den, ex_base_price, prev_close_ref, cash_amount,
+                  source_kind, source_url, source_doc_sha256, rule_version,
+                  supersedes_event_id, ledger_version, recorded_at
+                ) VALUES ('ev-r2-1', '005930', 'split', '2024-04-01', '2024-05-02', 1, 999, NULL, NULL, NULL, 'dart', 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001', ?, 'krx-ca-asof-v1', NULL, 1, '2024-05-02T00:00:00Z')`,
+              )
+              .run(SHA_A);
+          },
+          /corporate_action_events is append-only/,
+        );
+        assert.throws(
+          () => {
+            extDb
+              .prepare(
+                `INSERT OR REPLACE INTO corporate_action_events (
+                  event_id, code, event_type, announce_date, ex_date,
+                  ratio_num, ratio_den, ex_base_price, prev_close_ref, cash_amount,
+                  source_kind, source_url, source_doc_sha256, rule_version,
+                  supersedes_event_id, ledger_version, recorded_at
+                ) VALUES ('ev-r2-dup-nat', '005930', 'split', '2024-04-01', '2024-05-02', 1, 999, NULL, NULL, NULL, 'dart', 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001', ?, 'krx-ca-asof-v1', NULL, 1, '2024-05-02T00:00:00Z')`,
+              )
+              .run(SHA_A);
+          },
+          /corporate_action_events is append-only/,
+        );
+        assert.throws(
+          () => {
+            extDb
+              .prepare(
+                `INSERT OR REPLACE INTO corporate_action_ledger_versions (
+                  version, events_sha256, rule_version, coverage_json, status,
+                  cross_check_report_json, verified_at, created_at
+                ) VALUES (2, ?, 'krx-ca-asof-v1', '{"symbols":[]}', 'verified', NULL, '2024-05-02T00:00:00Z', '2024-05-02T00:00:00Z')`,
+              )
+              .run(SHA_B);
+          },
+          /corporate_action_ledger_versions is append-only/,
+        );
+      } finally {
+        extDb.close();
+      }
+    } finally {
+      store.close();
+    }
+
+    // 4) [Opus M4 + m3] 트리거 외부 변조(해시 불일치 및 손상된 coverage_json) 시 로더가 즉시 LEDGER_HASH_MISMATCH / LEDGER_INTEGRITY_ERROR 탐지
+    const tamperedHashDbPath = join(localDir, 'tampered-hash.sqlite');
+    const thStore = new ResearchStore({ researchDbPath: tamperedHashDbPath, workspaceDbPath: wsPath });
+    thStore.close();
+    const rawTamper = new DatabaseSync(tamperedHashDbPath);
+    try {
+      rawTamper
+        .prepare(
+          `INSERT INTO corporate_action_ledger_versions (
+            events_sha256, rule_version, coverage_json, status,
+            cross_check_report_json, verified_at, created_at
+          ) VALUES (?, 'krx-ca-asof-v1', '{"symbols":[]}', 'draft', NULL, NULL, '2025-01-01T00:00:00Z')`,
+        )
+        .run('f'.repeat(64));
+    } finally {
+      rawTamper.close();
+    }
+    const reopenTampered = new ResearchStore({
+      researchDbPath: tamperedHashDbPath,
+      workspaceDbPath: wsPath,
+    });
+    try {
+      assert.throws(
+        () => reopenTampered.getLatestCorporateActionLedgerVersion(),
+        (err: any) => err?.code === 'LEDGER_HASH_MISMATCH',
+      );
+      assert.throws(
+        () => readCorporateActionSnapshotReadOnly(tamperedHashDbPath, wsPath),
+        (err: any) => err?.code === 'LEDGER_HASH_MISMATCH',
+      );
+    } finally {
+      reopenTampered.close();
+    }
+
+    const corruptedCovDbPath = join(localDir, 'corrupted-cov.sqlite');
+    const ccStore = new ResearchStore({ researchDbPath: corruptedCovDbPath, workspaceDbPath: wsPath });
+    ccStore.close();
+    const rawCorrupt = new DatabaseSync(corruptedCovDbPath);
+    try {
+      const emptySha = computeCorporateActionEventsSha256([]).sha256;
+      rawCorrupt
+        .prepare(
+          `INSERT INTO corporate_action_ledger_versions (
+            events_sha256, rule_version, coverage_json, status,
+            cross_check_report_json, verified_at, created_at
+          ) VALUES (?, 'krx-ca-asof-v1', '{broken-json', 'draft', NULL, NULL, '2025-01-01T00:00:00Z')`,
+        )
+        .run(emptySha);
+    } finally {
+      rawCorrupt.close();
+    }
+    assert.throws(
+      () => readCorporateActionSnapshotReadOnly(corruptedCovDbPath, wsPath),
+      (err: any) => err?.code === 'LEDGER_INTEGRITY_ERROR',
+    );
+
+    // 5) [Astra M5] 명시 DI 없을 때 CLI 저장소/작업디렉터리 밖 경로(/etc/passwd, ../outside.json, /tmp/outside.sqlite) 전면 거부
+    const outsideJson = join(outsideDir, 'outside.json');
+    writeFileSync(outsideJson, '{"events":[]}', 'utf8');
+    const symEscapeJson = join(tmpDir, 'sym-escape.json');
+    symlinkSync(outsideJson, symEscapeJson);
+
+    assert.throws(
+      () => parseImportCorporateActionsArgs(['--file', '/etc/passwd'], tmpDir),
+      (err: any) => err?.code === 'FORBIDDEN_FILE_PATH' && err?.exitCode === 2,
+    );
+    assert.throws(
+      () => parseImportCorporateActionsArgs(['--file', '../outside.json'], tmpDir),
+      (err: any) => err?.code === 'FORBIDDEN_FILE_PATH' && err?.exitCode === 2,
+    );
+    const localJson = join(tmpDir, 'inside.json');
+    writeFileSync(localJson, '{"status":"rejected","events":[]}', 'utf8');
+    assert.throws(
+      () =>
+        parseImportCorporateActionsArgs(
+          ['--file', 'inside.json', '--db', join(outsideDir, 'outside.sqlite')],
+          tmpDir,
+        ),
+      (err: any) => err?.code === 'FORBIDDEN_DB_PATH' && err?.exitCode === 2,
+    );
+    assert.throws(
+      () =>
+        parseImportCorporateActionsArgs(
+          ['--file', 'inside.json', '--db', 'not-in-dot-local.sqlite'],
+          tmpDir,
+        ),
+      (err: any) => err?.code === 'FORBIDDEN_DB_PATH' && err?.exitCode === 2,
+    );
+
+    // 심볼릭 링크 파일 탈출 거부
+    const parsedSym = parseImportCorporateActionsArgs(['--file', 'sym-escape.json'], tmpDir, {
+      allowedInputRoots: [tmpDir, outsideDir],
+    });
+    assert.throws(
+      () => runImportCorporateActions(parsedSym, { cwd: tmpDir, allowedInputRoots: [tmpDir] }),
+      (err: any) =>
+        (err?.code === 'INVALID_FILE_TYPE' || err?.code === 'FORBIDDEN_FILE_PATH') &&
+        err?.exitCode === 2,
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
   }
 });

@@ -20,17 +20,22 @@ import { pathToFileURL } from 'node:url';
 import { createTrainBenchmarkUniverse } from '../../shared/quant/benchmark-data.ts';
 import {
   CORPORATE_ACTION_RULE_VERSION,
+  compareAsciiLex,
+  computeCorporateActionEventsSha256,
   computeExDateBasePrice,
   deriveAsOfAdjustmentFactor,
   isCorporateActionCoverageSatisfied,
+  isCorporateActionLedgerStatus,
+  isValidIsoCalendarDate,
   normalizeToIsoDate,
+  validateCorporateActionRuleVersion,
   type CorporateActionCrossCheckReport,
   type CorporateActionEventRecord,
   type CorporateActionEventType,
   type CorporateActionLedgerCoverage,
   type CorporateActionLedgerPin,
-  type CorporateActionLedgerStatus,
   type CorporateActionSourceKind,
+  type CorporateActionSymbolCoverage,
   type RawExecutionBasePriceAuditEntry,
   type RawExecutionDiagnosticCode,
   type RawExecutionDiagnostics,
@@ -56,12 +61,14 @@ import type {
 } from '../../shared/quant/types.ts';
 import {
   assertIsolatedResearchDbPath,
+  checkVerifiedLedgerEligibility,
   type CorporateActionLedgerVersionRecord,
   type ResearchStore,
 } from './research-store.ts';
 import {
   ALLOWED_RESEARCH_DATASET_IDS,
   ResearchHttpError,
+  isPlainObject,
   type ResearchDatasetId,
 } from './types.ts';
 
@@ -770,7 +777,7 @@ export function loadObservedDailyDataset(
             if (valid) parsedBars.push(valid);
           }
           if (parsedBars.length === 0) continue;
-          parsedBars.sort((a, b) => a.date.localeCompare(b.date));
+          parsedBars.sort((a, b) => compareAsciiLex(a.date, b.date));
 
           const qualityRank = run.quality?.state === 'passed' ? 2 : 1;
           const toStr = String(run.to ?? parsedBars[parsedBars.length - 1]?.date ?? '');
@@ -808,7 +815,7 @@ export function loadObservedDailyDataset(
         }
         for (const [code, bucket] of grouped.entries()) {
           if (bucket.bars.length > 0) {
-            bucket.bars.sort((a, b) => a.date.localeCompare(b.date));
+            bucket.bars.sort((a, b) => compareAsciiLex(a.date, b.date));
             bestBarsByCode.set(code, {
               bars: bucket.bars,
               qualityRank: 1,
@@ -824,7 +831,7 @@ export function loadObservedDailyDataset(
 
       const sortedCodes = [...bestBarsByCode.keys()].sort((a, b) => {
         const diff = bestBarsByCode.get(b)!.bars.length - bestBarsByCode.get(a)!.bars.length;
-        return diff !== 0 ? diff : a.localeCompare(b);
+        return diff !== 0 ? diff : compareAsciiLex(a, b);
       });
 
       const quorumIdx = Math.floor((sortedCodes.length - 1) / 2);
@@ -1237,26 +1244,35 @@ export interface DerivedRawExecutionBasis {
 }
 
 const DIAGNOSTIC_PRIORITY_ORDER: readonly Exclude<RawExecutionDiagnosticCode, 'VERIFIED_OK'>[] = [
+  'LEDGER_INTEGRITY_ERROR',
   'LEDGER_MISSING',
+  'LEDGER_UNVERIFIED',
   'COVERAGE_INCOMPLETE',
   'EX_DATE_BASE_UNRESOLVED',
   'FACTOR_MISMATCH',
   'UNIT_MIXED',
+  'PRICE_BOUNDS_OR_TICK_VIOLATION',
   'RAW_BAR_MISSING',
   'BROKER_EXECUTION_MISSING',
 ];
 
 const DIAGNOSTIC_SUMMARY_MESSAGES: Readonly<Record<RawExecutionDiagnosticCode, string>> = {
+  LEDGER_INTEGRITY_ERROR:
+    '격리 연구 원장(.local/research.sqlite)의 물리 격리·이벤트 체인·메타데이터 또는 events_sha256 무결성 검증에 실패했습니다.',
   LEDGER_MISSING:
     '격리 연구 원장(.local/research.sqlite)에 유효한 기업행위 원장 버전이 존재하지 않거나 거부 상태입니다.',
+  LEDGER_UNVERIFIED:
+    "기업행위 원장 버전이 교차검증('verified')을 통과하지 않은 상태('draft' 등)이므로 원주가 대조 승격을 차단합니다.",
   COVERAGE_INCOMPLETE:
-    '기업행위 원장의 종목·기간 커버리지(coverage_json)가 평가 구간 거래일을 모두 포괄하지 못했습니다.',
+    '기업행위 원장의 종목·기간 커버리지(coverage_json)가 평가 구간 [tradeDate, asOf] 전체를 포괄하지 못했습니다.',
   EX_DATE_BASE_UNRESOLVED:
     '권리락·액면분할 기준일(ex_date)의 가격제한 판정 기준가를 결정론으로 유도하지 못했습니다.',
   FACTOR_MISMATCH:
     '원주가와 독립 기업행위 조정계수의 곱이 관측 수정주가와 허용 오차(0.1%)를 초과해 불일치합니다.',
   UNIT_MIXED:
-    '평가 구간에 조정계수(factor !== 1) 거래가 포함되어 이중 시리즈 시뮬레이터 도입 전까지 단위 혼용이 차단됩니다.',
+    '평가 구간에 비단위 조정계수(ratioNum !== ratioDen) 거래가 포함되어 이중 시리즈 시뮬레이터 도입 전까지 단위 혼용이 차단됩니다.',
+  PRICE_BOUNDS_OR_TICK_VIOLATION:
+    '원주가 시가 또는 브로커 실체결가가 KRX 호가단위·일중 고저 범위·기준가 ±30% 가격제한폭을 위반했습니다.',
   RAW_BAR_MISSING:
     '평가 구간 거래일 또는 직전 거래일의 원주가(observed_daily_raw) 일봉 원천이 부재하거나 손상되었습니다.',
   BROKER_EXECUTION_MISSING:
@@ -1300,25 +1316,98 @@ function openReadOnlySqliteNoCreate(rawPath: string): DatabaseSync | null {
   }
 }
 
+function parseStrictReadOnlyCoverageJson(raw: unknown): CorporateActionLedgerCoverage {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new Error('coverage_json이 비어 있거나 문자열이 아닙니다.');
+  }
+  const parsed = JSON.parse(raw) as unknown;
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.symbols)) {
+    throw new Error('coverage_json.symbols 배열이 누락되었습니다.');
+  }
+  const symbols: CorporateActionSymbolCoverage[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed.symbols) {
+    if (
+      !isPlainObject(item) ||
+      typeof item.code !== 'string' ||
+      !/^\d{6}$/.test(item.code) ||
+      typeof item.fromDate !== 'string' ||
+      !isValidIsoCalendarDate(item.fromDate) ||
+      typeof item.toDate !== 'string' ||
+      !isValidIsoCalendarDate(item.toDate) ||
+      compareAsciiLex(item.fromDate, item.toDate) > 0 ||
+      seen.has(item.code)
+    ) {
+      throw new Error('coverage_json 항목이 손상되었습니다.');
+    }
+    seen.add(item.code);
+    symbols.push({ code: item.code, fromDate: item.fromDate, toDate: item.toDate });
+  }
+  symbols.sort((a, b) => compareAsciiLex(a.code, b.code));
+  return { symbols };
+}
+
+function parseStrictReadOnlyCrossCheckJson(raw: unknown): CorporateActionCrossCheckReport | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string' || raw.length === 0) {
+    throw new Error('cross_check_report_json이 유효한 문자열이 아닙니다.');
+  }
+  const parsed = JSON.parse(raw) as unknown;
+  if (
+    !isPlainObject(parsed) ||
+    typeof parsed.asOf !== 'string' ||
+    !isValidIsoCalendarDate(parsed.asOf) ||
+    typeof parsed.tolerance !== 'number' ||
+    !Number.isFinite(parsed.tolerance) ||
+    typeof parsed.passed !== 'boolean' ||
+    typeof parsed.totalCheckedDays !== 'number' ||
+    typeof parsed.totalMismatchDays !== 'number' ||
+    !Array.isArray(parsed.symbolSummaries) ||
+    !Array.isArray(parsed.mismatchCandidates)
+  ) {
+    throw new Error('cross_check_report_json 스키마가 손상되었습니다.');
+  }
+  return parsed as unknown as CorporateActionCrossCheckReport;
+}
+
 function loadIsolatedCorporateActionSnapshot(
   workspaceDbPath: string,
   options: DeriveRawExecutionOptions,
 ): {
   version: CorporateActionLedgerVersionRecord | null;
   events: CorporateActionEventRecord[];
+  integrityError: string | null;
 } {
   if (options.store) {
-    const ver =
-      options.ledgerVersion !== undefined
-        ? options.store.getCorporateActionLedgerVersion(options.ledgerVersion)
-        : options.store.getLatestCorporateActionLedgerVersion();
-    if (!ver) {
-      return { version: null, events: [] };
+    try {
+      const ver =
+        options.ledgerVersion !== undefined
+          ? options.store.getCorporateActionLedgerVersion(options.ledgerVersion)
+          : options.store.getLatestCorporateActionLedgerVersion();
+      if (!ver) {
+        return { version: null, events: [], integrityError: null };
+      }
+      const events = options.store.listCorporateActionEvents({
+        maxLedgerVersion: ver.version,
+      });
+      const digest = computeCorporateActionEventsSha256(events, {
+        enforceAnnounceLeExDate: true,
+      });
+      if (digest.sha256 !== ver.eventsSha256) {
+        return {
+          version: ver,
+          events: [],
+          integrityError: `원장 버전(${ver.version}) events_sha256 불일치가 감지되었습니다.`,
+        };
+      }
+      return { version: ver, events, integrityError: null };
+    } catch (err) {
+      return {
+        version: null,
+        events: [],
+        integrityError: err instanceof Error ? err.message : String(err),
+      };
     }
-    const events = options.store.listCorporateActionEvents({
-      maxLedgerVersion: ver.version,
-    });
-    return { version: ver, events };
   }
 
   const trimmedWs = typeof workspaceDbPath === 'string' ? workspaceDbPath.trim() : '';
@@ -1331,16 +1420,24 @@ function loadIsolatedCorporateActionSnapshot(
         : '';
 
   if (candidateResPath.length === 0 || candidateResPath === ':memory:') {
-    return { version: null, events: [] };
+    return { version: null, events: [], integrityError: null };
   }
 
   if (trimmedWs.length > 0) {
-    assertIsolatedResearchDbPath(candidateResPath, trimmedWs);
+    try {
+      assertIsolatedResearchDbPath(candidateResPath, trimmedWs);
+    } catch (err) {
+      return {
+        version: null,
+        events: [],
+        integrityError: err instanceof Error ? err.message : '연구 DB 물리 격리 검증에 실패했습니다.',
+      };
+    }
   }
 
   const resDb = openReadOnlySqliteNoCreate(candidateResPath);
   if (!resDb) {
-    return { version: null, events: [] };
+    return { version: null, events: [], integrityError: null };
   }
 
   try {
@@ -1352,7 +1449,7 @@ function loadIsolatedCorporateActionSnapshot(
       !tableNames.has('corporate_action_ledger_versions') ||
       !tableNames.has('corporate_action_events')
     ) {
-      return { version: null, events: [] };
+      return { version: null, events: [], integrityError: null };
     }
 
     const verRow = (
@@ -1368,41 +1465,50 @@ function loadIsolatedCorporateActionSnapshot(
     ) as Record<string, unknown> | undefined;
 
     if (!verRow) {
-      return { version: null, events: [] };
+      const orphanCnt = Number(
+        (
+          resDb.prepare('SELECT COUNT(*) AS cnt FROM corporate_action_events').get() as {
+            cnt: unknown;
+          }
+        ).cnt ?? 0,
+      );
+      if (orphanCnt > 0 && options.ledgerVersion === undefined) {
+        return {
+          version: null,
+          events: [],
+          integrityError: '원장 버전 레코드 없이 고아 기업행위 이벤트가 존재합니다.',
+        };
+      }
+      return { version: null, events: [], integrityError: null };
     }
 
-    let parsedCoverage: CorporateActionLedgerCoverage = { symbols: [] };
-    if (typeof verRow.coverage_json === 'string' && verRow.coverage_json.length > 0) {
-      try {
-        const rawCov = JSON.parse(verRow.coverage_json) as CorporateActionLedgerCoverage;
-        if (rawCov && Array.isArray(rawCov.symbols)) {
-          parsedCoverage = rawCov;
-        }
-      } catch {
-        parsedCoverage = { symbols: [] };
-      }
+    const versionNum = Number(verRow.version);
+    const storedSha = typeof verRow.events_sha256 === 'string' ? verRow.events_sha256 : '';
+    if (!Number.isSafeInteger(versionNum) || versionNum < 1 || !/^[0-9a-f]{64}$/.test(storedSha)) {
+      return {
+        version: null,
+        events: [],
+        integrityError: '원장 버전 번호 또는 events_sha256 형식이 손상되었습니다.',
+      };
+    }
+    if (!isCorporateActionLedgerStatus(verRow.status)) {
+      return {
+        version: null,
+        events: [],
+        integrityError: '원장 버전 status 값이 유효하지 않습니다.',
+      };
     }
 
-    let parsedReport: CorporateActionCrossCheckReport | null = null;
-    if (
-      typeof verRow.cross_check_report_json === 'string' &&
-      verRow.cross_check_report_json.length > 0
-    ) {
-      try {
-        parsedReport = JSON.parse(
-          verRow.cross_check_report_json,
-        ) as CorporateActionCrossCheckReport;
-      } catch {
-        parsedReport = null;
-      }
-    }
+    const ruleVersion = validateCorporateActionRuleVersion(verRow.rule_version, 'rule_version');
+    const parsedCoverage = parseStrictReadOnlyCoverageJson(verRow.coverage_json);
+    const parsedReport = parseStrictReadOnlyCrossCheckJson(verRow.cross_check_report_json);
 
     const versionRecord: CorporateActionLedgerVersionRecord = {
-      version: Number(verRow.version),
-      eventsSha256: String(verRow.events_sha256),
-      ruleVersion: String(verRow.rule_version),
+      version: versionNum,
+      eventsSha256: storedSha,
+      ruleVersion,
       coverage: parsedCoverage,
-      status: String(verRow.status) as CorporateActionLedgerStatus,
+      status: verRow.status,
       crossCheckReport: parsedReport,
       verifiedAt: verRow.verified_at === null ? null : String(verRow.verified_at),
       createdAt: String(verRow.created_at),
@@ -1414,28 +1520,52 @@ function loadIsolatedCorporateActionSnapshot(
       )
       .all(versionRecord.version) as Array<Record<string, unknown>>;
 
-    const events: CorporateActionEventRecord[] = eventRows.map((row) => ({
-      eventId: String(row.event_id),
-      code: String(row.code),
-      eventType: String(row.event_type) as CorporateActionEventType,
-      announceDate: String(row.announce_date),
-      exDate: String(row.ex_date),
-      ratioNum: Number(row.ratio_num),
-      ratioDen: Number(row.ratio_den),
-      exBasePrice: row.ex_base_price === null ? null : Number(row.ex_base_price),
-      prevCloseRef: row.prev_close_ref === null ? null : Number(row.prev_close_ref),
-      cashAmount: row.cash_amount === null ? null : Number(row.cash_amount),
-      sourceKind: String(row.source_kind) as CorporateActionSourceKind,
-      sourceUrl: String(row.source_url),
-      sourceDocSha256: String(row.source_doc_sha256),
-      ruleVersion: String(row.rule_version),
-      supersedesEventId:
-        row.supersedes_event_id === null ? null : String(row.supersedes_event_id),
-      ledgerVersion: Number(row.ledger_version),
-      recordedAt: String(row.recorded_at),
-    }));
+    const events: CorporateActionEventRecord[] = eventRows
+      .map((row) => ({
+        eventId: String(row.event_id),
+        code: String(row.code),
+        eventType: String(row.event_type) as CorporateActionEventType,
+        announceDate: String(row.announce_date),
+        exDate: String(row.ex_date),
+        ratioNum: Number(row.ratio_num),
+        ratioDen: Number(row.ratio_den),
+        exBasePrice: row.ex_base_price === null ? null : Number(row.ex_base_price),
+        prevCloseRef: row.prev_close_ref === null ? null : Number(row.prev_close_ref),
+        cashAmount: row.cash_amount === null ? null : Number(row.cash_amount),
+        sourceKind: String(row.source_kind) as CorporateActionSourceKind,
+        sourceUrl: String(row.source_url),
+        sourceDocSha256: String(row.source_doc_sha256),
+        ruleVersion: String(row.rule_version),
+        supersedesEventId:
+          row.supersedes_event_id === null ? null : String(row.supersedes_event_id),
+        ledgerVersion: Number(row.ledger_version),
+        recordedAt: String(row.recorded_at),
+      }))
+      .sort(
+        (a, b) =>
+          compareAsciiLex(a.code, b.code) ||
+          compareAsciiLex(a.exDate, b.exDate) ||
+          compareAsciiLex(a.eventId, b.eventId),
+      );
 
-    return { version: versionRecord, events };
+    const recomputed = computeCorporateActionEventsSha256(events, {
+      enforceAnnounceLeExDate: true,
+    });
+    if (recomputed.sha256 !== versionRecord.eventsSha256) {
+      return {
+        version: versionRecord,
+        events: [],
+        integrityError: `원장 버전(${versionRecord.version})의 저장된 events_sha256(${versionRecord.eventsSha256})이 활성 이벤트 재계산 해시(${recomputed.sha256})와 일치하지 않습니다.`,
+      };
+    }
+
+    return { version: versionRecord, events, integrityError: null };
+  } catch (err) {
+    return {
+      version: null,
+      events: [],
+      integrityError: err instanceof Error ? err.message : String(err),
+    };
   } finally {
     resDb.close();
   }
@@ -1534,9 +1664,26 @@ export function deriveServerRawExecutionBasis(
     };
   };
 
-  const ledgerUsable = ledgerVer !== null && ledgerVer.status !== 'rejected';
-  if (!ledgerUsable) {
+  let ledgerInspectable = false;
+  if (ledgerSnapshot.integrityError !== null) {
+    reasonSet.add('LEDGER_INTEGRITY_ERROR');
+    if (evalTrades.length > 0) {
+      recordSampleFailure(evalTrades[0]!, 'LEDGER_INTEGRITY_ERROR', ledgerSnapshot.integrityError);
+    }
+  } else if (ledgerVer === null || ledgerVer.status === 'rejected') {
     reasonSet.add('LEDGER_MISSING');
+  } else {
+    ledgerInspectable = true;
+    const verifiedCheck =
+      ledgerVer.status === 'verified'
+        ? checkVerifiedLedgerEligibility(ledgerVer.crossCheckReport, ledgerVer.coverage, ledgerEvents)
+        : { ok: false as const, reason: `원장 상태가 '${ledgerVer.status}'이므로 'verified' 요건을 충족하지 않았습니다.` };
+    if (!verifiedCheck.ok) {
+      reasonSet.add('LEDGER_UNVERIFIED');
+      if (evalTrades.length > 0) {
+        recordSampleFailure(evalTrades[0]!, 'LEDGER_UNVERIFIED', verifiedCheck.reason);
+      }
+    }
   }
 
   if (universe.datasetKind !== 'observed_daily_adjusted') {
@@ -1548,13 +1695,21 @@ export function deriveServerRawExecutionBasis(
     return buildFailedBasis(0);
   }
 
-  // 원장 커버리지 및 as-of 조정계수 선행 검증(원장 존재 시 모든 평가 체결에 대해 누락·단위혼용 즉시 탐지)
-  const derivedFactorByCodeDate = new Map<string, number>();
-  if (ledgerUsable && ledgerVer) {
+  // 원장 커버리지([tradeDate, asOf] 전체) 및 as-of 기약분수 조정계수 선행 검증
+  const derivedByCodeDate = new Map<
+    string,
+    { factor: number; ratioNum: bigint; ratioDen: bigint }
+  >();
+  if (ledgerInspectable && ledgerVer) {
     for (const tr of evalTrades) {
       let covered = false;
       try {
-        covered = isCorporateActionCoverageSatisfied(ledgerVer.coverage, tr.code, tr.date);
+        covered = isCorporateActionCoverageSatisfied(
+          ledgerVer.coverage,
+          tr.code,
+          tr.date,
+          resolvedAsOf,
+        );
       } catch {
         covered = false;
       }
@@ -1562,43 +1717,48 @@ export function deriveServerRawExecutionBasis(
         recordSampleFailure(
           tr,
           'COVERAGE_INCOMPLETE',
-          `종목(${tr.code}) 거래일(${tr.date})이 기업행위 원장 커버리지에 포함되지 않았습니다.`,
+          `종목(${tr.code}) 평가 구간([${tr.date}, ${resolvedAsOf}])이 기업행위 원장 커버리지에 완전히 포함되지 않았습니다.`,
         );
         continue;
       }
 
       const key = `${tr.code}::${tr.date}`;
-      let derivedFactor = derivedFactorByCodeDate.get(key);
-      if (derivedFactor === undefined) {
+      let derived = derivedByCodeDate.get(key);
+      if (derived === undefined) {
         try {
-          derivedFactor = deriveAsOfAdjustmentFactor({
+          const calc = deriveAsOfAdjustmentFactor({
             events: ledgerEvents,
             code: tr.code,
             tradeDate: tr.date,
             asOf: resolvedAsOf,
             enforceAnnounceLeExDate: true,
-          }).factor;
-          derivedFactorByCodeDate.set(key, derivedFactor);
+          });
+          derived = {
+            factor: calc.factor,
+            ratioNum: calc.ratioNum,
+            ratioDen: calc.ratioDen,
+          };
+          derivedByCodeDate.set(key, derived);
         } catch (err) {
           recordSampleFailure(
             tr,
-            'FACTOR_MISMATCH',
-            `조정계수 도출 실패: ${err instanceof Error ? err.message : String(err)}`,
+            'LEDGER_INTEGRITY_ERROR',
+            `기업행위 원장 무결성 또는 조정계수 도출 오류: ${err instanceof Error ? err.message : String(err)}`,
           );
           continue;
         }
       }
 
-      if (!Number.isFinite(derivedFactor) || derivedFactor <= 0) {
+      if (!Number.isFinite(derived.factor) || derived.factor <= 0) {
         recordSampleFailure(tr, 'FACTOR_MISMATCH', '비정상 조정계수가 산출되었습니다.');
         continue;
       }
 
-      if (Math.abs(derivedFactor - 1) > 1e-12) {
+      if (derived.ratioNum !== derived.ratioDen) {
         recordSampleFailure(
           tr,
           'UNIT_MIXED',
-          `종목(${tr.code}) 거래일(${tr.date})의 as-of 조정계수(${derivedFactor})가 1이 아니므로 수량·가격 단위 혼용을 차단합니다.`,
+          `종목(${tr.code}) 거래일(${tr.date})의 as-of 기약분수 조정계수(${derived.ratioNum.toString(10)}/${derived.ratioDen.toString(10)}, factor=${derived.factor})가 정확히 1/1이 아니므로 수량·가격 단위 혼용을 차단합니다.`,
         );
       }
     }
@@ -1657,7 +1817,7 @@ export function deriveServerRawExecutionBasis(
           if (validBar) parsedEntries.push(validBar);
         }
         if (parsedEntries.length === 0) continue;
-        parsedEntries.sort((a, b) => a.date.localeCompare(b.date));
+        parsedEntries.sort((a, b) => compareAsciiLex(a.date, b.date));
 
         const qualityRank = run.quality?.state === 'passed' ? 2 : 1;
         const toStr = String(
@@ -1824,14 +1984,15 @@ export function deriveServerRawExecutionBasis(
         continue;
       }
 
-      if (!ledgerUsable || !ledgerVer) {
+      if (!ledgerInspectable || !ledgerVer) {
         continue;
       }
 
-      const derivedFactor = derivedFactorByCodeDate.get(`${tr.code}::${tr.date}`);
-      if (derivedFactor === undefined) {
+      const derived = derivedByCodeDate.get(`${tr.code}::${tr.date}`);
+      if (derived === undefined) {
         continue;
       }
+      const derivedFactor = derived.factor;
 
       // 단일 지점 ex_date 기준가 보정(이중 보정 없이 effectiveBasePrice 1회 산출)
       const basePriceRes = computeExDateBasePrice({
@@ -1883,14 +2044,14 @@ export function deriveServerRawExecutionBasis(
       if (!barOpenTickAligned || !barOpenWithinPriceLimit) {
         recordSampleFailure(
           tr,
-          'RAW_BAR_MISSING',
+          'PRICE_BOUNDS_OR_TICK_VIOLATION',
           `종목(${tr.code}) ${tr.date}: 원주시가(${barRawOpen})가 호가단위 또는 기준가(${effectiveBasePrice}) ±30% 제한을 위반했습니다.`,
         );
         continue;
       }
 
-      // factor !== 1 표본은 이중 시리즈 시뮬레이터 도입 전까지 Fail-Closed 차단
-      if (Math.abs(derivedFactor - 1) > 1e-12) {
+      // 비단위 기약분수(ratioNum !== ratioDen) 표본은 이중 시리즈 시뮬레이터 도입 전까지 Fail-Closed 차단
+      if (derived.ratioNum !== derived.ratioDen) {
         continue;
       }
 
@@ -1908,36 +2069,43 @@ export function deriveServerRawExecutionBasis(
         continue;
       }
 
+      let sawPriceOrTickViolation = false;
       const matchIdx = execQueue.findIndex((exec) => {
         const fillPrice = exec.filledPrice;
         if (!Number.isFinite(fillPrice) || fillPrice <= 0) {
           return false;
         }
+        const taxValid =
+          Number.isSafeInteger(exec.reportedSellTax) &&
+          exec.reportedSellTax >= 0 &&
+          (tr.side === 'buy' || assetInfo.isEtf
+            ? exec.reportedSellTax === 0
+            : exec.reportedSellTax === calcSellTax(fillPrice * tr.qty, false));
+
         const fillTickAligned =
           Math.abs(fillPrice - roundToKrxTick(fillPrice, assetInfo.isEtf, 'nearest')) <= 1e-9;
         const fillWithinDailyRange = rawLow <= fillPrice && fillPrice <= rawHigh;
         const fillWithinPriceLimit =
           isWithinKrxPriceLimitBand(effectiveBasePrice, fillPrice) &&
           !isPriceLimitBlocked(effectiveBasePrice, fillPrice, tr.side);
+
         if (!fillTickAligned || !fillWithinDailyRange || !fillWithinPriceLimit) {
+          if (taxValid) {
+            sawPriceOrTickViolation = true;
+          }
           return false;
         }
 
-        if (!Number.isSafeInteger(exec.reportedSellTax) || exec.reportedSellTax < 0) {
-          return false;
-        }
-        if (tr.side === 'buy' || assetInfo.isEtf) {
-          return exec.reportedSellTax === 0;
-        }
-        const expectedFillTax = calcSellTax(fillPrice * tr.qty, false);
-        return exec.reportedSellTax === expectedFillTax;
+        return taxValid;
       });
 
       if (matchIdx < 0) {
         recordSampleFailure(
           tr,
-          'BROKER_EXECUTION_MISSING',
-          `종목(${tr.code}) ${tr.date}: 브로커 체결 레코드가 일중 고저·호가단위·기준가(${effectiveBasePrice}) ±30% 또는 매도세 정합성을 위반했습니다.`,
+          sawPriceOrTickViolation ? 'PRICE_BOUNDS_OR_TICK_VIOLATION' : 'BROKER_EXECUTION_MISSING',
+          sawPriceOrTickViolation
+            ? `종목(${tr.code}) ${tr.date}: 브로커 실체결가가 일중 고저·호가단위 또는 기준가(${effectiveBasePrice}) ±30% 제한을 위반했습니다.`
+            : `종목(${tr.code}) ${tr.date}: 브로커 체결 레코드가 부재하거나 매도세 정합성을 위반했습니다.`,
         );
         continue;
       }
@@ -1946,20 +2114,13 @@ export function deriveServerRawExecutionBasis(
       const fillPrice = matchedExec!.filledPrice;
       const reportedSellTax = matchedExec!.reportedSellTax;
 
-      const adjustedFillPrice = (barAdjustedOpen * fillPrice) / barRawOpen;
-      const fillAdjRelErr =
-        Math.abs(fillPrice * derivedFactor - adjustedFillPrice) /
-        Math.max(1, adjustedFillPrice);
-      if (
-        !Number.isFinite(adjustedFillPrice) ||
-        adjustedFillPrice <= 0 ||
-        !Number.isFinite(fillAdjRelErr) ||
-        fillAdjRelErr > 1e-3
-      ) {
+      // 시세 비율(barAdjustedOpen / barRawOpen) 동어반복 없이 독립 조정계수로 직접 산출
+      const adjustedFillPrice = fillPrice * derivedFactor;
+      if (!Number.isFinite(adjustedFillPrice) || adjustedFillPrice <= 0) {
         recordSampleFailure(
           tr,
           'FACTOR_MISMATCH',
-          `종목(${tr.code}) ${tr.date}: 실체결가(${fillPrice})×계수(${derivedFactor}) 대 수정체결가(${adjustedFillPrice}) 불일치.`,
+          `종목(${tr.code}) ${tr.date}: 실체결가(${fillPrice})×독립계수(${derivedFactor}) 산출값(${String(adjustedFillPrice)})이 비유한·비양수입니다.`,
         );
         continue;
       }

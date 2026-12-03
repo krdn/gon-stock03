@@ -7,11 +7,11 @@
 장기 수정주가(`observed_daily_adjusted`) 기반 연구 결과를 `PromotionGuard`로 승격 심사할 때, 과거 원주가(`observed_daily_raw`)와 수정주가 사이의 정합성을 동어반복 없이 검증하기 위해 **독립 공시 기반 기업행위 원장**을 운영한다.
 
 1. **원장 물리 격리**: `corporate_action_events` 및 `corporate_action_ledger_versions`는 `assertIsolatedResearchDbPath`로 격리가 검증된 `.local/research.sqlite`에만 저장한다. 운영 `workspace.sqlite`는 읽기 전용 일봉·브로커 체결 대조에만 사용한다.
-2. **Append-Only 불변성**: 두 원장 테이블 모두 SQLite `BEFORE UPDATE` / `BEFORE DELETE` 트리거로 제자리 수정·삭제가 차단된다. 공시 정정·취소는 반드시 선행 `event_id`를 가리키는 `supersedes_event_id` 신규 이벤트 추가로만 기록한다.
-3. **순환 유도 0건**: KIS 시세 비율(`adjusted / raw`)로 조정계수를 역산하는 행위를 엄격히 금지한다. 1차 원천은 DART·KRX KIND·KSD 공시이며, KIS `raw`/`adjusted` 가격 비율은 오직 읽기 전용 교차검증(`1e-3` 상대오차)에만 사용한다.
-4. **Look-Ahead 차단 및 `BigInt` 기약분수 누적**: `announce_date <= asOf`이고 `asOf` 기준 대체되지 않은 이벤트 중 `tradeDate < ex_date <= asOf` 구간의 가격 조정 이벤트만 `(ex_date, event_id)` 결정론 순서로 `BigInt` 분자·분모(`gcd` 기약분수화) 누적한다. 현금배당(`cash_dividend`)은 `factor = 1`로 분리한다.
+2. **Append-Only 불변성 및 해시 재검증**: 두 원장 테이블 모두 SQLite `BEFORE INSERT`(중복·`INSERT OR REPLACE` 차단) · `BEFORE UPDATE` · `BEFORE DELETE` 트리거(`PRAGMA recursive_triggers = ON`)로 제자리 덮어쓰기·수정·삭제가 차단된다. 원장 로드 시마다 활성 이벤트로 `events_sha256`을 재계산 대조하며, 공시 정정·취소는 반드시 선행 `event_id`보다 같거나 늦은 `announce_date`를 가진 `supersedes_event_id` 신규 이벤트 추가로만 기록한다.
+3. **순환 유도 0건**: KIS 시세 비율(`adjusted / raw`)로 조정계수나 수정체결가를 역산하는 행위를 엄격히 금지한다(`adjustedFillPrice = fillPrice * derivedFactor`). 1차 원천은 DART·KRX KIND·KSD 공시이며, KIS `raw`/`adjusted` 가격 비율은 오직 읽기 전용 교차검증(`1e-3` 상대오차)에만 사용한다.
+4. **Look-Ahead 차단 · UTF-16 코드유닛 정렬 · `BigInt` 기약분수 누적**: `announce_date <= asOf`이고 `asOf` 기준 대체되지 않은 이벤트 중 `tradeDate < ex_date <= asOf` 구간의 가격 조정 이벤트만 로캘 무관 UTF-16 코드유닛 `(code, ex_date, event_id)` 순서로 `BigInt` 분자·분모(`gcd` 기약분수화) 누적한다. 현금배당(`cash_dividend`)은 `factor = 1`(`1n / 1n`)로 분리한다.
 5. **권리락·분할 당일(`ex_date`) 기준가 단일 보정**: `ex_date === tradeDate` 당일 상하한가(±30%) 기준가는 `ex_base_price` 우선, 미지정 시 `prevRawClose × (ratio_num / ratio_den)`의 KRX 호가단위 반올림으로 단일 지점에서만 보정하고 `originalPrevRawClose`, `effectiveBasePrice`, `basePriceSource`를 증거·진단에 병기한다.
-6. **`factor !== 1` 단위 혼용 Fail-Closed 및 후보 불변성**: 이중 시리즈 시뮬레이터 도입(후속 PR A-3) 전까지 `factor !== 1` 표본은 `UNIT_MIXED`(`MISSING_RAW_EXECUTION_BASIS`)로 Fail-Closed하며, 각 후보의 `evidence` 및 `artifactHash`에 `{ ledgerVersion, eventsSha256, ruleVersion, asOf }`를 고정한다. 이미 저장된 후보는 소급 재평가하지 않는다.
+6. **엄격 `verified` 승격 · `[tradeDate, asOf]` 커버리지 · `ratioNum !== ratioDen` Fail-Closed**: `status: 'verified'`는 유효 교차검증 실행·`0 < tolerance <= 1e-3`·관측치 1일 이상 및 불일치 0건·전 관측일 `<= asOf`·커버리지 및 이벤트 전 종목 포괄의 5대 조건을 모두 충족할 때만 부여된다(직전 `verified` 암묵 상속 없음, `draft` 원장은 `LEDGER_UNVERIFIED` 차단). 커버리지는 `fromDate <= tradeDate <= asOf <= toDate` 전체를 포괄해야 하며, 기약분수 `ratioNum !== ratioDen` 표본은 부동소수 오차 허용 없이 `UNIT_MIXED`(`MISSING_RAW_EXECUTION_BASIS`)로 Fail-Closed한다.
 
 ---
 
@@ -135,11 +135,14 @@ node --no-warnings scripts/import-corporate-actions.ts \
 
 | 진단 코드 (`status` / `reasonCodes`) | 의미 | 조치 방법 |
 | --- | --- | --- |
+| `LEDGER_INTEGRITY_ERROR` | 연구 DB 물리 격리 위반, 메타 JSON 손상, 정정 체인 오류 또는 `events_sha256` 해시 불일치 | `.local/research.sqlite` 무결성 점검 및 정규 임포트 재구축 |
 | `LEDGER_MISSING` | `.local/research.sqlite`에 활성 기업행위 원장 버전이 없거나 `rejected` 상태 | 공시 큐레이션 JSON을 작성해 `import-corporate-actions.ts`로 임포트 |
-| `COVERAGE_INCOMPLETE` | 평가 종목 또는 거래일이 원장 `coverage.symbols` 범위를 벗어남 | 대상 종목·전 기간 공시 전수 확인 후 `coverage` 범위 갱신 임포트 |
+| `LEDGER_UNVERIFIED` | 원장 버전이 5대 교차검증 요건을 통과한 `verified` 상태가 아님(`draft` 등) | 대상 전 종목 KIS `raw`/`adjusted` 관측치(`<= asOf`, `tolerance <= 1e-3`) 교차검증 통과 후 `verified` 등록 |
+| `COVERAGE_INCOMPLETE` | 평가 종목의 `[tradeDate, asOf]` 구간이 원장 `coverage.symbols` `[fromDate, toDate]` 범위를 벗어남 | `asOf` 기준일까지 전 기간 공시 확인 후 `coverage` 범위 갱신 임포트 |
 | `EX_DATE_BASE_UNRESOLVED` | 권리락·분할 당일 기준가 유도 불가(`prevCloseRef` 불일치, 비정렬 `exBasePrice` 등) | KIND 확정 기준가(`exBasePrice`) 및 전일 종가 정합성 확인 후 정정 이벤트 등록 |
 | `FACTOR_MISMATCH` | `raw × factor`와 `adjusted` 간 상대오차가 `0.1%`(`1e-3`) 초과 | 누락·오입력 기업행위 공시 조사 및 원장 보완 |
-| `UNIT_MIXED` | 평가 구간에 `factor !== 1` 거래 포함 (이중 시리즈 시뮬레이터 도입 전 Fail-Closed) | PR A-3(결정 게이트 `D-A`) 이중 시리즈/원주가 재생 도입 전까지 정상 차단 상태 |
-| `RAW_BAR_MISSING` | 운영 `workspace.sqlite`에 해당 종목·거래일의 `observed_daily_raw` 일봉 부재 | 후속 PR A-2 원주가 일봉 동반 수집 완료 후 재검증 |
+| `UNIT_MIXED` | 평가 구간에 기약분수 `ratioNum !== ratioDen` 거래 포함 (이중 시리즈 시뮬레이터 도입 전 Fail-Closed) | PR A-3(결정 게이트 `D-A`) 이중 시리즈/원주가 재생 도입 전까지 정상 차단 상태 |
+| `PRICE_BOUNDS_OR_TICK_VIOLATION` | 원주가 시가 또는 실체결가가 KRX 호가단위·일중 고저·기준가 ±30% 가격제한폭을 위반 | 원주가 일봉 및 브로커 체결가의 기준가·호가 정합성 점검 |
+| `RAW_BAR_MISSING` | 운영 `workspace.sqlite`에 해당 종목·거래일의 `observed_daily_raw` 일봉 부재 또는 손상 | 후속 PR A-2 원주가 일봉 동반 수집 완료 후 재검증 |
 | `BROKER_EXECUTION_MISSING` | 평가 구간 `(date, code, side, qty)` 4-튜플에 대응하는 브로커 실체결·매도세 증빙 부재 | 현재 가드 계약상 시뮬레이션 거래와 실계좌 모의 체결 간 구조적 차이(결정 게이트 `D-A` 참조) |
-| `VERIFIED_OK` | 기업행위 원장(`as-of`)·원주가 일봉·브로커 실체결 3중 대조 전부 통과 | 원주가 실행 근거 요건 충족 |
+| `VERIFIED_OK` | 기업행위 원장(`verified` · `as-of`)·원주가 일봉·브로커 실체결 3중 대조 전부 통과 | 원주가 실행 근거 요건 충족 |

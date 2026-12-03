@@ -169,14 +169,14 @@ function parseStrictQuery(
       throw new ResearchHttpError(
         400,
         'UNKNOWN_QUERY_PARAM',
-        `허용되지 않은 쿼리 파라미터입니다('${key}').`,
+        '허용되지 않은 쿼리 파라미터가 포함되어 있습니다.',
       );
     }
     if (seenKeys.has(key) || parsed.searchParams.getAll(key).length > 1) {
       throw new ResearchHttpError(
         400,
         'DUPLICATE_QUERY_PARAM',
-        `중복된 쿼리 파라미터입니다('${key}').`,
+        '중복된 쿼리 파라미터가 포함되어 있습니다.',
       );
     }
     seenKeys.add(key);
@@ -535,8 +535,11 @@ export function createResearchMount(
             sendJson(res, 403, { error: '워크스페이스 요청 검증에 실패했습니다.' });
             return;
           }
-          const ct = req.headers['content-type'] ?? '';
-          if (!ct.toLowerCase().startsWith('application/json')) {
+          const rawCt = Array.isArray(req.headers['content-type'])
+            ? req.headers['content-type'].join(',')
+            : (req.headers['content-type'] ?? '');
+          const mimeEssence = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+          if (mimeEssence !== 'application/json') {
             throw new ResearchHttpError(
               400,
               'INVALID_CONTENT_TYPE',
@@ -1049,11 +1052,11 @@ export function createResearchMount(
             if (rawAsOf !== null) {
               try {
                 asOf = normalizeToIsoDate(rawAsOf, 'asOf');
-              } catch (err) {
+              } catch {
                 throw new ResearchHttpError(
                   400,
                   'INVALID_CORPORATE_ACTION_DATE',
-                  err instanceof Error ? err.message : '유효하지 않은 기준일(asOf)입니다.',
+                  '유효하지 않은 기준일(asOf)입니다.',
                 );
               }
             }
