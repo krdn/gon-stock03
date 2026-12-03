@@ -5,6 +5,7 @@
  * - 기존 E2E 전역 텍스트 매칭과 충돌할 수 있는 내부 사유 코드 원문은 정적 문구에 포함하지 않는다.
  */
 import type {
+  AutopilotStatusState,
   ExternalRsiRunEntry,
   ResearchArenaSessionRecord,
   ResearchDatasetId,
@@ -298,6 +299,38 @@ export const AUTOPILOT_CLI_PRESETS: readonly AutopilotCliPreset[] = [
       '주의: 전역 누적 시행 수(nCumulative)가 증가해 실데이터 DSR 기준이 엄격해지므로 실습 목적에만 절제 실행하세요.',
   },
 ] as const;
+
+/** 정기 자동화 리포트 상태(`ok`/`missing`/`stale`/`error`) 표시 배지 정보. */
+export function describeAutopilotStatusState(state: AutopilotStatusState): {
+  label: string;
+  tone: 'teal' | 'amber' | 'neutral';
+} {
+  if (state === 'ok') return { label: '정상', tone: 'teal' };
+  if (state === 'stale') return { label: '오래됨 (>10일)', tone: 'amber' };
+  if (state === 'error') return { label: '오류', tone: 'amber' };
+  return { label: '미실행', tone: 'neutral' };
+}
+
+/** 0~1 비율을 퍼센트 문자열로 포맷한다. */
+export function formatFeedbackRatioPct(ratio: number | null | undefined, digits = 1): string {
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return '—';
+  return `${(ratio * 100).toFixed(digits)}%`;
+}
+
+/** bps 수치를 부호 포함 문자열로 포맷한다. */
+export function formatFeedbackBps(bps: number | null | undefined): string {
+  if (typeof bps !== 'number' || !Number.isFinite(bps)) return '—';
+  const sign = bps > 0 ? '+' : '';
+  return `${sign}${bps.toFixed(2)} bps`;
+}
+
+/** 원화 금액을 읽기 쉬운 문자열로 포맷한다. */
+export function formatFeedbackWon(amount: number | null | undefined, signed = false): string {
+  if (typeof amount !== 'number' || !Number.isFinite(amount)) return '—';
+  const rounded = Math.round(amount);
+  const sign = signed && rounded > 0 ? '+' : '';
+  return `${sign}${rounded.toLocaleString('ko-KR')}원`;
+}
 
 /** `overview.recentRuns`(최신 10건) 중 `autopilot-` 접두사 최신 정기 자동화 실행을 감지한다. */
 export function detectLatestAutopilotRun(

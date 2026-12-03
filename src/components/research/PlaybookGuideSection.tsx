@@ -4,8 +4,10 @@
  * - `PlaybookMiniBar`: 나머지 6개 탭에서 탭 바 아래 1줄 리본으로 표시되어 개요 가이드로 즉시 복귀할 수 있게 한다.
  * - 내부에 `role="tab"`/`role="tabpanel"`을 절대 사용하지 않으며, 직접 `fetch`도 0건이다.
  */
-import { useId, useState } from 'react';
+import { useId, useRef, useState, type SyntheticEvent } from 'react';
+import { Link } from 'react-router-dom';
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   CalendarClock,
@@ -14,25 +16,34 @@ import {
   Circle,
   Clock,
   Copy,
+  Database,
   ListChecks,
+  RefreshCw,
   Terminal,
   Trophy,
 } from 'lucide-react';
 import { Badge } from '../ui';
 import type {
+  AutopilotStatusResponse,
   ExternalRsiRunEntry,
+  PaperFeedbackResponse,
   ResearchArenaSessionRecord,
   ResearchDatasetSummary,
   ResearchOverviewResponse,
   ResearchSectionErrors,
 } from './research-api';
-import type { StudioTabId } from './research-helpers';
+import { fmtNum, shortHash, type StudioTabId } from './research-helpers';
 import {
   AUTOPILOT_CLI_PRESETS,
   AUTOPILOT_SCHEDULE_INFO,
   CAMPAIGN_BENCHMARK_SNAPSHOT,
   MANUAL_PLAYBOOK_STEPS,
   computePlaybookLiveProgress,
+  describeAutopilotStatusState,
+  formatCompactKstTimestamp,
+  formatFeedbackBps,
+  formatFeedbackRatioPct,
+  formatFeedbackWon,
   type PlaybookStageStatus,
 } from './playbook-guide';
 
@@ -42,9 +53,14 @@ export interface PlaybookGuideSectionProps {
   datasets: ResearchDatasetSummary[];
   rsiRuns: ExternalRsiRunEntry[];
   arenaSessions?: ResearchArenaSessionRecord[];
+  autopilotStatus?: AutopilotStatusResponse | null;
+  paperFeedback?: PaperFeedbackResponse | null;
+  feedbackLoading?: boolean;
+  feedbackLoaded?: boolean;
   loading: boolean;
   sectionErrors: ResearchSectionErrors;
   isRiskHalted: boolean;
+  onLoadLiveFeedback?: () => void;
   onSelectTab: (tab: StudioTabId, opts?: { genomeId?: string; runId?: string; focusTab?: boolean }) => void;
 }
 
@@ -79,16 +95,34 @@ export function PlaybookGuideSection({
   datasets,
   rsiRuns,
   arenaSessions,
+  autopilotStatus = null,
+  paperFeedback = null,
+  feedbackLoading = false,
+  feedbackLoaded = false,
   loading,
   sectionErrors,
   isRiskHalted,
+  onLoadLiveFeedback,
   onSelectTab,
 }: PlaybookGuideSectionProps) {
   const headingId = useId();
   const [copiedPresetId, setCopiedPresetId] = useState<string | null>(null);
   const [copyFallbackMessage, setCopyFallbackMessage] = useState<string>('');
+  const feedbackAutoRequestedRef = useRef(false);
 
   const progress = computePlaybookLiveProgress({ overview, datasets, rsiRuns, arenaSessions });
+
+  function handleLiveFeedbackToggle(e: SyntheticEvent<HTMLDetailsElement>) {
+    if (
+      e.currentTarget.open &&
+      !feedbackLoaded &&
+      !feedbackLoading &&
+      !feedbackAutoRequestedRef.current
+    ) {
+      feedbackAutoRequestedRef.current = true;
+      onLoadLiveFeedback?.();
+    }
+  }
 
   async function handleCopyCommand(presetId: string, command: string) {
     setCopyFallbackMessage('');
@@ -379,6 +413,386 @@ export function PlaybookGuideSection({
                 </article>
               );
             })}
+          </div>
+        </div>
+      </details>
+
+      {/* 섹션 D: 정기 자동화 & /paper 모의 체결 피드백 (최초 펼침 시 온디맨드 조회 — 초기 3-GET 불변 보장) */}
+      <details
+        className="sv2-pb-collapsible"
+        data-testid="playbook-live-feedback-details"
+        onToggle={handleLiveFeedbackToggle}
+      >
+        <summary className="sv2-pb-summary sv2-pb-collapsible-summary">
+          <span className="sv2-pb-summary-label">
+            <Activity size={15} className="sv2-icon-teal" aria-hidden="true" />
+            <strong>정기 자동화 &amp; /paper 모의 체결 피드백</strong>
+          </span>
+          <span className="sv2-muted">
+            {feedbackLoaded
+              ? '온디맨드 조회 완료 · 주간 자동화 리포트 · 모의 체결 지표'
+              : '펼치면 최신 주간 자동화 리포트와 /paper 체결 피드백을 조회합니다'}
+          </span>
+        </summary>
+
+        <div className="sv2-pb-collapsible-body">
+          <div className="sv2-pb-refresh-row">
+            <span className="sv2-muted">
+              읽기 전용 온디맨드 조회 (`research.sqlite` 미생성 · 주문 경로 0건)
+            </span>
+            <button
+              type="button"
+              className="button secondary sv2-pb-btn"
+              data-testid="playbook-refresh-live-feedback"
+              disabled={feedbackLoading}
+              onClick={() => onLoadLiveFeedback?.()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {feedbackLoading ? '실시간 상태 조회 중' : '실시간 상태 새로고침'}
+            </button>
+          </div>
+
+          <div className="sv2-pb-feedback-grid">
+            {/* 카드 1: 주간 자동화 최신 리포트 */}
+            <article
+              className="sv2-pb-feedback-card"
+              data-testid="playbook-autopilot-report-card"
+            >
+              <div className="sv2-pb-feedback-head">
+                <h4>주간 자동화 최신 리포트</h4>
+                {autopilotStatus && (
+                  <span data-testid="playbook-autopilot-state-badge">
+                    <Badge tone={describeAutopilotStatusState(autopilotStatus.state).tone}>
+                      {describeAutopilotStatusState(autopilotStatus.state).label}
+                    </Badge>
+                  </span>
+                )}
+              </div>
+
+              {sectionErrors.autopilotStatus ? (
+                <div
+                  className="sv2-status-note warn sv2-error-row"
+                  role="alert"
+                  data-testid="playbook-autopilot-status-error"
+                >
+                  <span>주간 자동화 리포트 조회 실패: {sectionErrors.autopilotStatus}</span>
+                  <button
+                    type="button"
+                    className="button secondary sv2-pb-btn"
+                    onClick={() => onLoadLiveFeedback?.()}
+                    disabled={feedbackLoading}
+                  >
+                    다시 시도
+                  </button>
+                </div>
+              ) : feedbackLoading && !autopilotStatus ? (
+                <p className="sv2-muted" role="status">
+                  주간 자동화 최신 리포트를 확인하고 있습니다.
+                </p>
+              ) : autopilotStatus?.report ? (
+                <>
+                  <dl className="sv2-pb-feedback-dl">
+                    <div>
+                      <dt>실행 주차 · 시각</dt>
+                      <dd>
+                        <code>{autopilotStatus.report.weekKey}</code> ·{' '}
+                        {formatCompactKstTimestamp(autopilotStatus.report.generatedAt)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>자동화 결과 · 예산</dt>
+                      <dd>
+                        <code>{autopilotStatus.report.status}</code> · {autopilotStatus.report.budget}
+                        {autopilotStatus.report.dryRun ? ' (사전 점검)' : ''}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>관측 일봉 준비도</dt>
+                      <dd className="number">
+                        {autopilotStatus.report.observedReadiness
+                          ? `${autopilotStatus.report.observedReadiness.tradingDays} / ${autopilotStatus.report.observedReadiness.requiredForResearch} 연구 · ${autopilotStatus.report.observedReadiness.requiredForPromotion} 승격`
+                          : '미기록'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>시행 증가 · 누적 시행</dt>
+                      <dd className="number">
+                        {autopilotStatus.report.actualTrialsDelta !== null
+                          ? `+${autopilotStatus.report.actualTrialsDelta}회`
+                          : '—'}{' '}
+                        ({autopilotStatus.report.nCumulativeBefore ?? '—'} →{' '}
+                        {autopilotStatus.report.nCumulativeAfter ?? '—'})
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>아레나 우승 전략</dt>
+                      <dd>
+                        {autopilotStatus.report.championSummary.arenaWinnerGenomeId ? (
+                          <>
+                            <code>
+                              {shortHash(autopilotStatus.report.championSummary.arenaWinnerGenomeId, 12)}
+                            </code>
+                            {autopilotStatus.report.championSummary.arenaWinnerScore !== null
+                              ? ` (${fmtNum(autopilotStatus.report.championSummary.arenaWinnerScore, 2)}점)`
+                              : ''}
+                          </>
+                        ) : (
+                          '없음'
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                  {autopilotStatus.report.summaryMessage && (
+                    <p
+                      className="sv2-status-note info sv2-pb-summary-msg"
+                      data-testid="playbook-autopilot-summary-msg"
+                    >
+                      {autopilotStatus.report.summaryMessage}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="sv2-muted" data-testid="playbook-autopilot-empty-msg">
+                  {autopilotStatus?.state === 'error'
+                    ? `리포트 파일을 검증하지 못했습니다 (${autopilotStatus.reason ?? 'INVALID_REPORT'}).`
+                    : '기본 리포트 경로에서 주간 자동화 실행 기록이 아직 감지되지 않았습니다.'}
+                </p>
+              )}
+
+              <p className="sv2-pb-footnote">
+                안내: <code>--report-path</code>로 커스텀 경로를 지정하거나 <code>STOCK_DB</code>로 기본 <code>.local</code>과 다른 DB 경로를 사용하는 경우 기본 경로 리포트가 자동 감지되지 않을 수 있습니다.
+              </p>
+            </article>
+
+            {/* 카드 2: 실전 모의 체결 피드백 */}
+            <article
+              className="sv2-pb-feedback-card"
+              data-testid="playbook-paper-feedback-card"
+            >
+              <div className="sv2-pb-feedback-head">
+                <h4>실전 모의 체결 피드백 (/paper)</h4>
+                {paperFeedback && (
+                  <Badge
+                    tone={
+                      paperFeedback.state === 'ok'
+                        ? 'teal'
+                        : paperFeedback.state === 'error'
+                          ? 'amber'
+                          : 'neutral'
+                    }
+                  >
+                    {paperFeedback.state === 'ok'
+                      ? `계정 ${paperFeedback.accountCount}개 중 최신 기준`
+                      : paperFeedback.state === 'error'
+                        ? '조회 오류'
+                        : '체결 기록 없음'}
+                  </Badge>
+                )}
+              </div>
+
+              {sectionErrors.paperFeedback ? (
+                <div
+                  className="sv2-status-note warn sv2-error-row"
+                  role="alert"
+                  data-testid="playbook-paper-feedback-error"
+                >
+                  <span>/paper 체결 피드백 조회 실패: {sectionErrors.paperFeedback}</span>
+                  <button
+                    type="button"
+                    className="button secondary sv2-pb-btn"
+                    onClick={() => onLoadLiveFeedback?.()}
+                    disabled={feedbackLoading}
+                  >
+                    다시 시도
+                  </button>
+                </div>
+              ) : feedbackLoading && !paperFeedback ? (
+                <p className="sv2-muted" role="status">
+                  /paper 자율 모의매매 체결 기록을 집계하고 있습니다.
+                </p>
+              ) : paperFeedback?.state === 'error' ? (
+                <div
+                  className="sv2-status-note warn sv2-error-row"
+                  role="alert"
+                  data-testid="playbook-paper-feedback-state-error"
+                >
+                  <span>
+                    /paper 원장을 안전하게 읽지 못했습니다 (사유:{' '}
+                    <code>{paperFeedback.reason ?? 'DB_READ_ERROR'}</code>).
+                  </span>
+                  <button
+                    type="button"
+                    className="button secondary sv2-pb-btn"
+                    onClick={() => onLoadLiveFeedback?.()}
+                    disabled={feedbackLoading}
+                  >
+                    다시 시도
+                  </button>
+                </div>
+              ) : paperFeedback?.state === 'ok' && paperFeedback.summary ? (
+                <>
+                  <dl className="sv2-pb-feedback-dl">
+                    <div>
+                      <dt>관측일 (완전 / 부분)</dt>
+                      <dd className="number">
+                        완전 {paperFeedback.summary.completeDays}일 / 부분{' '}
+                        {paperFeedback.summary.partialDays}일 (총 {paperFeedback.summary.daysObserved}일)
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>주문 체결률</dt>
+                      <dd className="number">
+                        {paperFeedback.summary.filledOrdersCount} /{' '}
+                        {paperFeedback.summary.matchedOrdersCount}건 (수량{' '}
+                        {formatFeedbackRatioPct(paperFeedback.summary.qtyFillRate, 1)})
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>지정가 대비 괴리 (bps · paper_audit 유일 일치)</dt>
+                      <dd className="number">
+                        {paperFeedback.summary.avgLimitDeviationBps !== null
+                          ? `${formatFeedbackBps(paperFeedback.summary.avgLimitDeviationBps)} (표본 ${paperFeedback.summary.limitDeviationSampleCount}건)`
+                          : '측정 표본 없음'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>완전일 관측 손익 · 종가 낙폭</dt>
+                      <dd className="number">
+                        {formatFeedbackWon(paperFeedback.summary.observedDailyPnlSum, true)} · 낙폭{' '}
+                        {paperFeedback.summary.observedPeakToTroughDrawdownPct !== null
+                          ? `${paperFeedback.summary.observedPeakToTroughDrawdownPct.toFixed(2)}%`
+                          : '—'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>손실잠금 일수 · 보유 포지션</dt>
+                      <dd className="number">
+                        잠금 {paperFeedback.summary.lossLatchTriggeredDays}일 · 보유{' '}
+                        {paperFeedback.summary.currentPositionsCount}종목
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>스튜디오 후보 브리지</dt>
+                      <dd className="number">
+                        후보 {paperFeedback.summary.studioBridgedCandidatesCount}건 · 근거 종목{' '}
+                        {paperFeedback.summary.studioEvidenceSymbolsCount}개
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <p className="sv2-pb-footnote">
+                    완전 마감일 종가 기반 집계 (입출금 미조정 · isCashFlowAdjusted: false)
+                  </p>
+
+                  <div
+                    className="sv2-status-note info"
+                    data-testid="playbook-slippage-honest-notice"
+                  >
+                    신호 기준가 대비 슬리피지·B군 마찰 비교: 미측정(원천 결정가 미기록)
+                  </div>
+
+                  {paperFeedback.recentSessions.length > 0 && (
+                    <div className="sv2-table-scroll">
+                      <table className="sv2-table sv2-pb-bench-table" data-testid="playbook-paper-sessions-table">
+                        <caption>
+                          최근 {paperFeedback.recentSessions.length}일 /paper 마감 요약 (최대 14일 집계)
+                        </caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">일자</th>
+                            <th scope="col">완전성</th>
+                            <th scope="col" className="number">주문/체결</th>
+                            <th scope="col" className="number">관측 손익</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {paperFeedback.recentSessions.map(sess => (
+                            <tr key={sess.day}>
+                              <td><code>{sess.day}</code></td>
+                              <td>{sess.completeness === 'complete' ? '완전' : '부분'}</td>
+                              <td className="number">
+                                {sess.ordersCount}건 ({sess.filledBuyCount + sess.filledSellCount}체결)
+                              </td>
+                              <td className="number">
+                                {sess.completeness === 'complete' ? (
+                                  formatFeedbackWon(sess.pnlAmount, true)
+                                ) : (
+                                  <>
+                                    {formatFeedbackWon(sess.pnlAmount, true)}{' '}
+                                    <span className="sv2-pb-partial-tag">(부분·집계 제외)</span>
+                                  </>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="sv2-pb-empty-feedback" data-testid="playbook-paper-feedback-empty">
+                  <p className="sv2-muted">
+                    /paper 자율 모의매매 체결 기록 없음 — 평일 장중 /paper shadow 무주문 리허설 실행 후 자동 집계됩니다
+                  </p>
+                  <Link
+                    to="/paper"
+                    className="button secondary sv2-pb-btn"
+                    data-testid="playbook-go-paper-link"
+                  >
+                    /paper 모의매매로 이동
+                    <ArrowRight size={14} aria-hidden="true" />
+                  </Link>
+                </div>
+              )}
+            </article>
+          </div>
+
+          {/* 카드 3: 현재 저장소 기준 정기 자동화 사전 점검 CLI 안내 (scripts/research-autopilot.ts) */}
+          <div className="sv2-pb-sync-block" data-testid="playbook-autopilot-check-card">
+            <div className="sv2-pb-feedback-head">
+              <h4>
+                <Database size={14} className="sv2-icon-teal" aria-hidden="true" />
+                정기 자동화 사전 점검 · 주간 실행 CLI 안내 (Plane R + Plane A 전용 · 주문 0건)
+              </h4>
+              <Badge tone="teal">주문 0건 · 쓰기 경계 준수</Badge>
+            </div>
+            <p className="sv2-muted">
+              실측 일봉 252일(연구)·756일(승격) 충족 여부와 주간 자동화 준비 상태를 아래 CLI로 즉시 점검하거나 실행할 수 있습니다.
+            </p>
+            {copyFallbackMessage && (
+              <div className="sv2-status-note info" role="status">
+                {copyFallbackMessage}
+              </div>
+            )}
+            <div className="sv2-pb-cli-list">
+              {AUTOPILOT_CLI_PRESETS.slice(0, 2).map(preset => {
+                const livePresetId = `live-${preset.id}`;
+                const copied = copiedPresetId === livePresetId;
+                return (
+                  <article key={livePresetId} className="sv2-pb-cli-card">
+                    <div className="sv2-pb-cli-head">
+                      <div>
+                        <strong>{preset.title}</strong>
+                        <p className="sv2-muted">{preset.description}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="button secondary sv2-pb-btn"
+                        data-testid={`playbook-copy-${livePresetId}`}
+                        onClick={() => void handleCopyCommand(livePresetId, preset.command)}
+                      >
+                        {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                        {copied ? '복사됨' : '명령 복사'}
+                      </button>
+                    </div>
+                    <div className="sv2-code-scroll">
+                      <pre className="sv2-pb-cli-code"><code>{preset.command}</code></pre>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
           </div>
         </div>
       </details>
