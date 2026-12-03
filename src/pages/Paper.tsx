@@ -705,10 +705,20 @@ function PaperForm() {
     }
   }
 
-  function jumpToUnresolvedFromCockpit() {
-    void loadLedger();
-    jumpToUnresolved();
+  const [cockpitJumpNonce, setCockpitJumpNonce] = useState(0);
+
+  async function jumpToUnresolvedFromCockpit() {
+    await loadLedger();
+    setCockpitJumpNonce(count => count + 1);
   }
+
+  useEffect(() => {
+    if (cockpitJumpNonce === 0) return;
+    const frame = window.requestAnimationFrame(() => {
+      jumpToUnresolved();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [cockpitJumpNonce]);
 
   function handleQuickNavClick(event: React.MouseEvent<HTMLAnchorElement>, id: string) {
     event.preventDefault();

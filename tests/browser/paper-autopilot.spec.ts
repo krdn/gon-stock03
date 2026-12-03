@@ -375,7 +375,7 @@ test('가동·해제·정책 CAS(빈값 되돌리기·저장중 잠금·자동�
         status: 409,
         json: {
           code: 'REVISION_CONFLICT',
-          error: '정책 리비전이 변경되었습니다.',
+          error: '다른 요청에서 자율 운용 정책이 변경되었습니다. 최신 리비전을 확인하세요.',
           currentRevision: currentAutopilot.revision,
         },
       });
@@ -432,8 +432,18 @@ test('가동·해제·정책 CAS(빈값 되돌리기·저장중 잠금·자동�
   await expect(resetBtn).toBeEnabled();
   await expect(saveBtn).toBeDisabled();
 
+  // 최신 백엔드(PR #327) minCashReservePct 하한(15%) 정합 검증: 14 입력 시 범위 오류 + 저장 잠금
+  const cashReserveInput = policyDetails.getByLabel('최소 현금 예비율 (%)');
+  await expect(cashReserveInput).toHaveAttribute('min', '15');
+  await expect(policyDetails).toContainText('허용 범위 15~80%');
+  await cashReserveInput.fill('14');
+  await expect(policyDetails.getByRole('alert').filter({ hasText: '최소 현금 예비율 범위는 15~80%입니다.' })).toBeVisible();
+  await expect(cashReserveInput).toHaveAttribute('aria-invalid', 'true');
+  await expect(saveBtn).toBeDisabled();
+
   await resetBtn.click();
   await expect(maxPosInput).toHaveValue('5');
+  await expect(cashReserveInput).toHaveValue('15');
   await expect(resetBtn).toBeDisabled();
   await expect(armBtn).toBeEnabled();
 
@@ -485,7 +495,9 @@ test('가동·해제·정책 CAS(빈값 되돌리기·저장중 잠금·자동�
   await maxPosInput.fill('6');
   conflictNextPolicySave = true;
   await saveBtn.click();
-  await expect(cockpit.getByRole('alert').filter({ hasText: '정책 리비전이 변경되었습니다.' })).toBeVisible();
+  await expect(
+    cockpit.getByRole('alert').filter({ hasText: '다른 요청에서 자율 운용 정책이 변경되었습니다. 최신 리비전을 확인하세요.' }),
+  ).toBeVisible();
   await expect(policyDetails.getByTestId('autopilot-policy-conflict')).toBeVisible();
   await expect(maxPosInput).toHaveValue('6');
   await expect(saveBtn).toBeDisabled();
@@ -596,14 +608,15 @@ test('전역 busy(지연 시세 조회 진행 중)에서도 자율 모의매매 
   await expect(marketBtn).toBeEnabled();
 });
 
-test('독립 disarm 응답이 HTML 200·네트워크 실패·재동기화 실패일 때 거짓 성공과 영문 원문 노출을 차단한다', async ({
+test('독립 disarm 응답이 HTML 200·네트워크/타임아웃 실패·선행 폴링 후 재조회 503일 때 거짓 성공과 영문 원문을 차단한다', async ({
   page,
 }) => {
   const UNVERIFIED_MSG =
     '해제 응답을 확인하지 못했습니다. 상태를 새로고침해 실제 해제 여부를 확인하고 필요 시 다시 눌러 주세요.';
   let currentAutopilot = buildRichLiveAutopilot();
-  let disarmMode: 'html200' | 'network_fail' | 'resync_fail' = 'html200';
+  let disarmMode: 'html200' | 'network_fail' | 'timedout' | 'poll_then_resync_fail' = 'html200';
   let failStateRefresh = false;
+  let releaseDelayedDisarm: (() => void) | null = null;
 
   await page.route('**/api/state', route =>
     failStateRefresh
@@ -611,7 +624,7 @@ test('독립 disarm 응답이 HTML 200·네트워크 실패·재동기화 실패
       : route.fulfill({ json: { ...snapshot(), autopilot: currentAutopilot } }),
   );
   await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [] } }));
-  await page.route('**/api/autopilot/disarm', route => {
+  await page.route('**/api/autopilot/disarm', async route => {
     if (disarmMode === 'html200') {
       return route.fulfill({
         status: 200,
@@ -622,7 +635,12 @@ test('독립 disarm 응답이 HTML 200·네트워크 실패·재동기화 실패
     if (disarmMode === 'network_fail') {
       return route.abort('failed');
     }
-    failStateRefresh = true;
+    if (disarmMode === 'timedout') {
+      return route.abort('timedout');
+    }
+    await new Promise<void>(resolve => {
+      releaseDelayedDisarm = resolve;
+    });
     const disarmed = buildAutopilot({ ...currentAutopilot, armed: false, armedAt: null, phase: 'disarmed', wsMode: 'idle' });
     return route.fulfill({ json: { autopilot: disarmed, message: '자율 모의매매를 즉시 해제했습니다.' } });
   });
@@ -644,9 +662,24 @@ test('독립 disarm 응답이 HTML 200·네트워크 실패·재동기화 실패
   await expect(page.locator('body')).not.toContainText('Failed to fetch');
   await expect(disarmBtn).toBeEnabled();
 
-  // 3) JSON 200이지만 후속 /api/state 재동기화 실패 → 거짓 성공 금지 + 한국어 미확인 경고
-  disarmMode = 'resync_fail';
+  // 3) 타임아웃/지연 중단 에러 복구 → 한국어 미확인 경고 + 버튼 재활성화
+  disarmMode = 'timedout';
   await disarmBtn.click();
+  await expect(cockpit.getByRole('alert')).toContainText(UNVERIFIED_MSG);
+  await expect(disarmBtn).toBeEnabled();
+
+  // 4) 별도 3초 폴링이 먼저 armed: false를 반영했더라도 해제 직후 syncStateAfterAction 재조회가 503 실패하면 거짓 성공 금지
+  disarmMode = 'poll_then_resync_fail';
+  await disarmBtn.click();
+  await expect(cockpit.getByRole('button', { name: '해제 처리 중…' })).toBeDisabled();
+
+  // disarm 요청이 응답하기 전에 별도 폴링이 armed: false 상태를 먼저 반영
+  currentAutopilot = buildAutopilot({ ...currentAutopilot, armed: false, armedAt: null, phase: 'disarmed', wsMode: 'idle' });
+  await expect(cockpit.getByTestId('autopilot-phase-badge')).toHaveText('대기', { timeout: 6000 });
+
+  // 이제 disarm 직후 호출될 syncStateAfterAction의 /api/state 요청만 503 실패하도록 전환 후 disarm 200 응답 방출
+  failStateRefresh = true;
+  releaseDelayedDisarm!();
   await expect(cockpit.getByRole('alert')).toContainText(UNVERIFIED_MSG);
   await expect(cockpit).not.toContainText('자율 모의매매를 즉시 해제했습니다.');
 });
@@ -750,7 +783,7 @@ test('live_ws 5단계 파이프라인(슬롯 임박·정직 상태)·기회 큐 
   );
 });
 
-test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending/unknown 점프·#paper-realtime·라이브리전 정숙화를 검증한다', async ({
+test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending/unknown 점프·장전소켓 안내·라이브리전 정숙화를 검증한다', async ({
   page,
 }) => {
   const unknownLedgerOrder = {
@@ -779,6 +812,19 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
     filled: 0,
     remaining: 1,
     message: '주문번호 확인됨 · 대조 필요',
+  };
+  const sendingLedgerOrder = {
+    requestId: '44444444-4444-4444-8444-444444444444',
+    code: '005930',
+    side: 'buy',
+    qty: 1,
+    price: 72_000,
+    createdAt: '2026-12-03T01:03:00Z',
+    tradeDate: '20261203',
+    status: 'sending',
+    filled: 0,
+    remaining: 1,
+    message: 'KIS 모의 전송 중',
   };
   const filledLedgerOrder = {
     requestId: '22222222-2222-4222-8222-222222222222',
@@ -862,9 +908,12 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
   await page.goto('/paper');
   const cockpit = page.locator('#paper-autopilot');
 
-  // 1) 동적 폴링 시각/손실액은 라이브 리전 바깥에 배치되고, 정적 헤드라인만 role="status"를 가짐
+  // 1) 동적 폴링 시각/손실액은 라이브 리전 바깥에 배치되고, 정적 헤드라인 및 달력 경고 문구는 role="status"를 가짐
   await expect(cockpit.getByTestId('autopilot-defense-banner').locator('strong')).toHaveAttribute('role', 'status');
   await expect(cockpit.getByTestId('autopilot-loss-latch-banner').locator('strong')).toHaveAttribute('role', 'status');
+  await expect(cockpit.getByTestId('autopilot-calendar-banner').locator('[role="status"]')).toContainText(
+    'KRX 거래일 달력이 15일 후 만료됩니다.',
+  );
   const dynamicInsideLive = await cockpit.evaluate(root => {
     const nodes = [
       root.querySelector('[data-testid="autopilot-defense-poll-meta"]'),
@@ -874,7 +923,7 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
   });
   expect(dynamicInsideLive).toBe(false);
 
-  // 2) halted(risk_halted): 긴급정지 ON → 차단 / 긴급정지 OFF → 재가동 허용 + 정지 중 정책 저장 피드백 보존
+  // 2) halted(risk_halted): 긴급정지 ON → 차단 + /risk 링크 / 긴급정지 OFF → 재가동 허용 + 정지 중 정책 저장 피드백 보존
   const riskHaltedState = snapshot();
   riskHaltedState.risk = { ...riskHaltedState.risk, halted: true };
   currentState = {
@@ -883,6 +932,8 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
   };
   await page.reload();
   await expect(cockpit.getByTestId('autopilot-halt-banner')).toContainText('직전 강제 정지 이력 (전역 긴급정지)');
+  await expect(cockpit.getByTestId('autopilot-halt-banner').locator('a[href="/risk"]')).toBeVisible();
+  await expect(cockpit.getByRole('note', { name: '자율 모의매매 가동 차단 사유' }).locator('a[href="/risk"]')).toBeVisible();
   await expect(cockpit.getByRole('button', { name: '자율 모의매매 가동', exact: true })).toBeDisabled();
 
   // 정지 상태에서 정책 저장 시 완료 피드백이 증발하지 않고 유지됨
@@ -904,15 +955,16 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
   await expect.poll(() => armCalls).toEqual([{ expectedRevision: 2 }]);
   await expect(cockpit.getByText('자율 모의매매 감시를 가동했습니다.')).toBeVisible();
 
-  // 가동('arm') 성공 피드백은 이후 halted 전환 시 즉시 정리됨
+  // 가동('arm') 성공 피드백은 이후 halted(reconcile_failed) 전환 시 즉시 정리되고 #paper-broker 링크가 노출됨
   currentState = {
     ...snapshot(),
     autopilot: buildAutopilot({ revision: 2, armed: false, phase: 'halted', haltReason: 'reconcile_failed' }),
   };
   await expect(cockpit.getByText('자율 모의매매 감시를 가동했습니다.')).toHaveCount(0, { timeout: 6000 });
+  await expect(cockpit.getByTestId('autopilot-halt-banner').locator('a[href="#paper-broker"]')).toBeVisible();
 
-  // 3) unknown_order + brokerId 없는 unknown: #paper-ledger 링크 클릭 → 원장 재조회 + 필터 초기화 + 불명 복구 조회 포커스
-  ledgerOrders = [unknownLedgerOrder, filledLedgerOrder];
+  // 3) unknown_order + brokerId 없는 unknown: 클릭 시 await loadLedger() 완료 후 새로 읽힌 행 기준으로 불명 복구 조회 포커스
+  ledgerOrders = [filledLedgerOrder];
   const unresolvedState = snapshot();
   unresolvedState.paperRisk = { day: '20261203', baselineEquity: 10_000_000, unresolvedCount: 1, orders: null };
   currentState = {
@@ -925,15 +977,22 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
   await expect(haltLink).toHaveAttribute('href', '#paper-ledger');
 
   await page.getByRole('group', { name: '앱 주문 원장 상태 필터' }).getByRole('button', { name: '완료(체결·취소)' }).click();
-  await expect(page.locator('.paper-orders tbody tr')).toHaveCount(1);
+  // 클릭 시점의 loadLedger 재조회 결과에 비로소 unknown 주문이 포함되도록 설정 → await loadLedger() 순서 검증
+  ledgerOrders = [unknownLedgerOrder, filledLedgerOrder];
   const fetchesBeforeJump = ledgerFetchCount;
   await haltLink.click();
   await expect.poll(() => ledgerFetchCount).toBeGreaterThan(fetchesBeforeJump);
   await expect(page.locator('.paper-orders tbody tr')).toHaveCount(2);
   await expect(page.getByRole('button', { name: '불명 복구 조회', exact: true })).toBeFocused();
 
-  // 4) brokerId가 있는 unknown 주문(sending 포함) 점프: 계좌·주문 조회 버튼 포커스
+  // 4) brokerId가 있는 unknown 주문 및 실제 status: 'sending' 주문 점프: 계좌·주문 조회 버튼 포커스
   ledgerOrders = [unknownWithBrokerOrder, filledLedgerOrder];
+  await page.reload();
+  await expect(armBtn).toBeDisabled();
+  await cockpit.getByTestId('autopilot-halt-banner').locator('a').click();
+  await expect(page.getByRole('button', { name: '계좌·주문 조회' })).toBeFocused();
+
+  ledgerOrders = [sendingLedgerOrder, filledLedgerOrder];
   await page.reload();
   await expect(armBtn).toBeDisabled();
   await cockpit.getByTestId('autopilot-halt-banner').locator('a').click();
@@ -951,7 +1010,7 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
   await expect(armBtn).toBeEnabled({ timeout: 6000 });
   await expect.poll(() => ledgerFetchCount).toBeGreaterThan(fetchesBeforeClear);
 
-  // 6) socketOwner: 'morning' → #paper-realtime 안내 및 링크 검증
+  // 6) socketOwner: 'morning'(보호 감시 정지 유도 제거 + /portfolio?environment=kis-paper) + restricted_disabled 차단 문구 검증
   currentState = {
     ...snapshot(),
     autopilot: buildAutopilot({
@@ -973,8 +1032,12 @@ test('강제 정지 해소 재가동·정지 중 정책피드백 보존·sending
   await page.reload();
   await expect(armBtn).toBeDisabled();
   const blockBox = cockpit.getByRole('note', { name: '자율 모의매매 가동 차단 사유' });
-  await expect(blockBox).toContainText('당일 승인된 장전 운용 계획이 있는 경우 실시간 수신을 정지하거나 장 마감 이후 가동할 수 있습니다.');
-  await expect(blockBox.locator('a[href="#paper-realtime"]')).toBeVisible();
+  await expect(blockBox).toContainText('전용 실행 모드(1회 승인·단일 전략 계약)에서는 자율 모의매매를 가동할 수 없습니다.');
+  await expect(blockBox).toContainText(
+    '장전·이월 운용이 실시간 소켓을 사용 중입니다. 당일 승인된 장전 계획이 있으면 수신을 정지해도 장 마감(폐장 + 10분) 전에는 가동할 수 없으니 기존 보호 감시를 유지하고 장 마감 이후 가동하세요.',
+  );
+  await expect(blockBox.locator('a[href="/portfolio?environment=kis-paper"]')).toContainText('장전 운용 계획 확인');
+  await expect(blockBox.locator('a[href="#paper-realtime"]')).toHaveCount(0);
   await expect(blockBox.locator('a[href="/settings/trading"]')).toBeVisible();
   await expect(blockBox.locator('a[href="/settings"]')).toBeVisible();
   await expect(blockBox.locator('a[href="/data"]')).toBeVisible();
@@ -1081,7 +1144,11 @@ test('데스크톱(1440×900)과 모바일(390×844)에서 가로 오버플로 0
     });
     return route.fulfill({
       status: 409,
-      json: { code: 'REVISION_CONFLICT', error: '정책 리비전이 변경되었습니다.', currentRevision: currentAutopilot.revision },
+      json: {
+        code: 'REVISION_CONFLICT',
+        error: '다른 요청에서 자율 운용 정책이 변경되었습니다. 최신 리비전을 확인하세요.',
+        currentRevision: currentAutopilot.revision,
+      },
     });
   });
 

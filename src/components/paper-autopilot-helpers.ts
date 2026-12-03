@@ -1,4 +1,5 @@
 import {
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   paperAutopilotPolicyPatchSchema,
   paperAutopilotPolicyUpdateInputSchema,
@@ -229,10 +230,10 @@ export function evaluateArmBlocks(params: {
     blocks.push({
       id: 'socket-morning',
       reason:
-        '장전 승인 포트폴리오가 실시간 세션을 점유 중입니다. 당일 승인된 장전 운용 계획이 있는 경우 실시간 수신을 정지하거나 장 마감 이후 가동할 수 있습니다.',
-      actionLabel: '실시간 대조로 이동',
-      actionHref: '#paper-realtime',
-      isHashLink: true,
+        '장전·이월 운용이 실시간 소켓을 사용 중입니다. 당일 승인된 장전 계획이 있으면 수신을 정지해도 장 마감(폐장 + 10분) 전에는 가동할 수 없으니 기존 보호 감시를 유지하고 장 마감 이후 가동하세요. (승인 계획 없는 단순 관찰·이월 감시만 정지 후 가동 가능하며, 정지 시 해당 감시도 중단됩니다.)',
+      actionLabel: '장전 운용 계획 확인',
+      actionHref: '/portfolio?environment=kis-paper',
+      isHashLink: false,
     });
   } else if (autopilot.session.socketOwner === 'manual') {
     blocks.push({
@@ -560,7 +561,13 @@ export const POLICY_NUMERIC_RULES: Record<NumericPolicyKey, NumericRule> = {
   maxPositionAmount: { label: '종목당 최대 금액', min: 10_000, max: 100_000_000, integer: true, unit: '원' },
   maxPositions: { label: '최대 동시 보유 종목 수', min: 1, max: 10, integer: true, unit: '종목' },
   dailyLossLimit: { label: '일일 손실 한도', min: 1_000, max: 100_000_000, integer: true, unit: '원' },
-  minCashReservePct: { label: '최소 현금 예비율', min: 5, max: 80, integer: false, unit: '%' },
+  minCashReservePct: {
+    label: '최소 현금 예비율',
+    min: AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+    max: 80,
+    integer: false,
+    unit: '%',
+  },
   maxSpreadBps: { label: '최대 허용 스프레드', min: 5, max: 300, integer: true, unit: 'bps' },
   maxSlippageTicks: { label: '최대 허용 슬리피지', min: 0, max: 5, integer: true, unit: '호가' },
   stopLossPct: { label: '손절률', min: 0.5, max: 30, integer: false, unit: '%' },

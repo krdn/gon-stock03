@@ -17,6 +17,7 @@ import {
 import { won } from '../../shared/model';
 import {
   AUTOPILOT_LEDGER_HARD_CAP,
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   MAX_AUTOPILOT_WS_SUBSCRIPTIONS,
   type PaperAutopilotPolicy,
   type PaperAutopilotSnapshot,
@@ -67,31 +68,14 @@ interface PolicyEditorState {
 interface PaperAutopilotCockpitProps {
   /** 해시 링크(`#paper-ledger`, `#paper-broker`, `#paper-realtime` 등) 클릭 시 동일 페이지 섹션으로 이동하는 콜백. */
   onJumpToSection?: (sectionId: string) => void;
-  /** 응답 불명·미확정 주문 복구 링크 클릭 시 원장 필터 초기화 및 복구 버튼 포커스로 이동하는 콜백. */
-  onJumpToUnresolved?: () => void;
+  /** 응답 불명·미확정 주문 복구 링크 클릭 시 원장 재조회 후 필터 초기화·복구 버튼 포커스로 이동하는 콜백. */
+  onJumpToUnresolved?: () => void | Promise<void>;
   /** 로컬 원장에서 현재 관측된 미확정(`sending`/`unknown`) 주문 건수. */
   unresolvedOrderCount?: number;
 }
 
 const MAX_VISIBLE_EVENTS = 20;
 const DISARM_TIMEOUT_MS = 10_000;
-
-/** React 상태 커밋(1프레임 또는 최대 50ms)까지 대기해 최신 ref 동기화 결과를 읽는다. */
-function waitForRenderCommit(): Promise<void> {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      resolve();
-    };
-    const timer = window.setTimeout(finish, 50);
-    window.requestAnimationFrame(() => {
-      window.clearTimeout(timer);
-      finish();
-    });
-  });
-}
 
 /**
  * `/paper` 상단에 배치되는 자율 모의매매 통합 관제판(`PaperAutopilotCockpit`).
@@ -105,7 +89,7 @@ export function PaperAutopilotCockpit({
   onJumpToUnresolved,
   unresolvedOrderCount = 0,
 }: PaperAutopilotCockpitProps) {
-  const { state, act, busy, available, paperRisk, refresh } = useWorkbench();
+  const { state, act, busy, available, paperRisk, refresh, syncStateAfterAction } = useWorkbench();
   const autopilot = readAutopilotSnapshot(state);
 
   const idPrefix = useId();
@@ -115,14 +99,11 @@ export function PaperAutopilotCockpit({
   const [disarming, setDisarming] = useState(false);
   const disarmingRef = useRef(false);
   const [feedback, setFeedback] = useState<CockpitActionFeedback | null>(null);
+  const [pendingDisarmSuccess, setPendingDisarmSuccess] = useState<{ message: string } | null>(null);
 
   const [filledDefaultsWhileArmed, setFilledDefaultsWhileArmed] = useState(false);
   const [liveModeConfirmed, setLiveModeConfirmed] = useState(false);
 
-  const availableRef = useRef(available);
-  availableRef.current = available;
-  const autopilotRef = useRef(autopilot);
-  autopilotRef.current = autopilot;
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -184,6 +165,17 @@ export function PaperAutopilotCockpit({
       setFilledDefaultsWhileArmed(false);
     }
   }, [autopilot?.armed]);
+
+  // syncStateAfterAction()이 'ok'로 커밋된 직후 최신 스냅샷의 armed === false를 직접 확인해 해제 성공 여부를 확정한다.
+  useEffect(() => {
+    if (!pendingDisarmSuccess) return;
+    setPendingDisarmSuccess(null);
+    setFeedback(
+      available && autopilot?.armed === false
+        ? { kind: 'ok', action: 'disarm', text: pendingDisarmSuccess.message }
+        : { kind: 'danger', action: 'disarm', text: DISARM_UNVERIFIED_MESSAGE },
+    );
+  }, [pendingDisarmSuccess, available, autopilot?.armed]);
 
   function handleHashLinkClick(
     event: MouseEvent<HTMLAnchorElement>,
@@ -413,15 +405,21 @@ export function PaperAutopilotCockpit({
 
   /**
    * 즉시 해제(`POST /api/autopilot/disarm`)는 앱 전역 `busy`와 독립적으로 즉시 실행된다.
-   * 10초 타임아웃, JSON Content-Type·스키마(`armed === false`), 상태 재동기화 성공을 모두 확인한 뒤에만
-   * 해제 성공 안내를 표시하며, 영문 런타임 오류 원문은 절대 노출하지 않는다.
+   * 10초 타임아웃, JSON Content-Type·스키마(`armed === false`), `syncStateAfterAction() === 'ok'` 및
+   * 커밋된 최신 스냅샷의 `armed === false`를 모두 직접 검증한 뒤에만 해제 성공 문구를 표시한다.
    */
   async function handleDisarm() {
     if (!autopilot || !available || disarmingRef.current) return;
     disarmingRef.current = true;
     setDisarming(true);
     setFeedback(null);
+    setPendingDisarmSuccess(null);
     let synced = false;
+    const syncAfterDisarm = async (): Promise<'ok' | 'restarted' | 'failed'> => {
+      if (syncStateAfterAction) return await syncStateAfterAction();
+      await refresh().catch(() => undefined);
+      return 'failed';
+    };
     try {
       const response = await fetch('/api/autopilot/disarm', {
         method: 'POST',
@@ -431,7 +429,7 @@ export function PaperAutopilotCockpit({
       });
       const verified = await verifyDisarmResponse(response);
       if (!verified.ok) {
-        await refresh().catch(() => undefined);
+        await syncAfterDisarm();
         synced = true;
         if (mountedRef.current) {
           setFeedback({
@@ -442,20 +440,21 @@ export function PaperAutopilotCockpit({
         }
         return;
       }
-      await refresh();
+      const syncOutcome = await syncAfterDisarm();
       synced = true;
-      await waitForRenderCommit();
-      const resyncVerified = availableRef.current && autopilotRef.current?.armed === false;
-      if (mountedRef.current) {
-        setFeedback(
-          resyncVerified
-            ? { kind: 'ok', action: 'disarm', text: verified.message }
-            : { kind: 'danger', action: 'disarm', text: DISARM_UNVERIFIED_MESSAGE },
-        );
+      if (!mountedRef.current) return;
+      if (syncOutcome === 'ok') {
+        setPendingDisarmSuccess({ message: verified.message });
+      } else {
+        setFeedback({
+          kind: 'danger',
+          action: 'disarm',
+          text: DISARM_UNVERIFIED_MESSAGE,
+        });
       }
     } catch {
       if (!synced) {
-        await refresh().catch(() => undefined);
+        await syncAfterDisarm().catch(() => undefined);
       }
       if (mountedRef.current) {
         setFeedback({
@@ -598,10 +597,10 @@ export function PaperAutopilotCockpit({
       key: 'minCashReservePct',
       label: '최소 현금 예비율 (%)',
       inputMode: 'decimal',
-      min: 5,
+      min: AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
       max: 80,
       step: 0.5,
-      hint: '허용 범위 5~80%',
+      hint: `허용 범위 ${AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT}~80%`,
     },
     {
       key: 'maxSpreadBps',
@@ -817,10 +816,8 @@ export function PaperAutopilotCockpit({
             <div className="ap-banner tone-warn" data-testid="autopilot-calendar-banner">
               <div className="ap-banner-body">
                 <AlertTriangle size={15} aria-hidden="true" />
-                <div className="ap-banner-text">
-                  <strong role="status" aria-live="polite">
-                    KRX 거래일 달력 경고
-                  </strong>
+                <div className="ap-banner-text" role="status" aria-live="polite">
+                  <strong>KRX 거래일 달력 경고</strong>
                   <p>{autopilot.calendarWarning}</p>
                 </div>
               </div>
