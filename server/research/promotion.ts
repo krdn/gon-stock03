@@ -23,7 +23,7 @@ import type {
   StrategyGenomeV1,
 } from '../../shared/quant/types.ts';
 import {
-  deriveServerRawExecutionEvidence,
+  deriveServerRawExecutionBasis,
   loadResearchDatasetById,
 } from './datasets.ts';
 import type { ResearchStore } from './research-store.ts';
@@ -313,11 +313,12 @@ export function evaluateAndCreateCandidate(
     }));
   const { sha256: evalTradesSha256 } = canonicalJsonSha256(evalTrades);
 
-  const rawExecutionEvidence = deriveServerRawExecutionEvidence(
-    workspaceDbPath,
-    universe,
-    evalTrades,
-  );
+  const rawBasis = deriveServerRawExecutionBasis(workspaceDbPath, universe, evalTrades, {
+    store: options.store,
+  });
+  const rawExecutionEvidence = rawBasis.evidence;
+  const rawExecutionDiagnostics = rawBasis.rawExecutionDiagnostics;
+  const corporateActionLedger = rawBasis.corporateActionLedger;
 
   const guardInput: PromotionGuardInput = {
     datasetKind,
@@ -370,7 +371,9 @@ export function evaluateAndCreateCandidate(
     dsrCumulative: verdict.dsrCumulative,
     oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
     stress2xExpectedReturnPct: stats2x.totalReturnPct,
+    corporateActionLedger,
     rawExecutionEvidence,
+    rawExecutionDiagnostics,
     rawExecutionVerification: verdict.rawExecutionVerification,
     legacyCompatibility: legacyProjection.compatible
       ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }
@@ -388,6 +391,8 @@ export function evaluateAndCreateCandidate(
     genomeId: immutableGenome.id,
     datasetSha: expectedDatasetSha,
     evalTradesSha256,
+    corporateActionLedger,
+    rawExecutionDiagnostics,
     eligible: verdict.eligible,
     recommendedStage: verdict.recommendedStage,
     primaryReason: verdict.primaryReason,

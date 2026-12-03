@@ -107,6 +107,7 @@
       "rsi/seeds/seed-zscore.json",
       "shared/quant/benchmark-data.ts",
       "shared/quant/bootstrap.ts",
+      "shared/quant/corporate-actions.ts",
       "shared/quant/friction.ts",
       "shared/quant/genome.ts",
       "shared/quant/guardrail-induction.ts",

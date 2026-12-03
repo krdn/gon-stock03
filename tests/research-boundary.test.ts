@@ -688,7 +688,7 @@ test('shared/quant/** 및 server/research/**는 금지된 실행·브로커·원
 
 test('shared/quant/**는 node:crypto 단독 허용 · 금지 식별자 0건 · erasable TS · 경로 경계를 만족한다', () => {
   const quantFiles = collectTsFiles(QUANT_DIR);
-  assert.equal(quantFiles.length, 12, 'shared/quant 모듈은 정확히 12개여야 합니다.');
+  assert.equal(quantFiles.length, 13, 'shared/quant 모듈은 정확히 13개여야 합니다.');
 
   for (const file of quantFiles) {
     const source = readFileSync(file, 'utf8');
@@ -889,6 +889,9 @@ import {
   computeDeflatedSharpeRatio,
   induceGuardrails,
   evaluatePromotionGuard,
+  deriveAsOfAdjustmentFactor,
+  computeExDateBasePrice,
+  crossCheckCorporateActionFactors,
 } from './quant/index.ts';
 
 const universe = generateSyntheticBenchmarkUniverse({
@@ -957,8 +960,58 @@ const verdict = evaluatePromotionGuard({
   stress2xExpectedReturnPct: 5,
 });
 
+const caFactor = deriveAsOfAdjustmentFactor({
+  events: [
+    {
+      eventId: 'ev-split-1',
+      code: '005930',
+      eventType: 'split',
+      announceDate: '2024-04-01',
+      exDate: '2024-05-02',
+      ratioNum: 1,
+      ratioDen: 50,
+      sourceKind: 'dart',
+      sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001',
+      sourceDocSha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      ruleVersion: 'krx-ca-asof-v1',
+    },
+  ],
+  code: '005930',
+  tradeDate: '2024-04-30',
+  asOf: '2024-05-10',
+});
+const exBase = computeExDateBasePrice({
+  events: [
+    {
+      eventId: 'ev-split-1',
+      code: '005930',
+      eventType: 'split',
+      announceDate: '2024-04-01',
+      exDate: '2024-05-02',
+      ratioNum: 1,
+      ratioDen: 50,
+      sourceKind: 'dart',
+      sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001',
+      sourceDocSha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      ruleVersion: 'krx-ca-asof-v1',
+    },
+  ],
+  code: '005930',
+  tradeDate: '2024-05-02',
+  prevRawClose: 2_650_000,
+  isEtf: false,
+});
+const ccReport = crossCheckCorporateActionFactors({
+  events: [],
+  asOf: '2024-05-10',
+  symbols: [{ code: '005930', observations: [{ date: '2024-05-03', rawClose: 53_000, adjustedClose: 53_000 }] }],
+});
+
 console.log(JSON.stringify({
   ok: true,
+  caFactor: caFactor.factor,
+  exBaseOk: exBase.ok && exBase.effectiveBasePrice === 53_000,
+  ccPassed: ccReport.passed,
   smaLastFinite: Number.isFinite(sma20[sma20.length - 1]),
   rsiLastFinite: Number.isFinite(rsi14[rsi14.length - 1]),
   macdLastFinite: Number.isFinite(macd.hist[macd.hist.length - 1]),
@@ -988,6 +1041,9 @@ console.log(JSON.stringify({
 
     const parsed = JSON.parse(stdout.trim()) as {
       ok: boolean;
+      caFactor: number;
+      exBaseOk: boolean;
+      ccPassed: boolean;
       smaLastFinite: boolean;
       rsiLastFinite: boolean;
       macdLastFinite: boolean;
@@ -1003,6 +1059,9 @@ console.log(JSON.stringify({
     };
 
     assert.equal(parsed.ok, true);
+    assert.equal(parsed.caFactor, 0.02);
+    assert.equal(parsed.exBaseOk, true);
+    assert.equal(parsed.ccPassed, true);
     assert.equal(parsed.smaLastFinite, true);
     assert.equal(parsed.rsiLastFinite, true);
     assert.equal(parsed.macdLastFinite, true);
@@ -2452,4 +2511,421 @@ test('[R1 감사 하드닝] scripts/sync-adjusted-daily.ts 음성 프로브: fet
       `${probe.label} 차단 누락: [${v.join(' | ')}]`,
     );
   }
+});
+
+/**
+ * `shared/quant/corporate-actions.ts`에서 `adjusted / raw` 또는 `raw / adjusted` 시세 비율 나눗셈으로
+ * 조정계수를 순환 유도하는 AST 패턴을 전수 검사한다.
+ */
+function checkCorporateActionsPureNoCircularDivision(
+  filePath: string,
+  source: string,
+): string[] {
+  const violations = checkQuantModuleSource(filePath, source, { checkResolvedFileExists: false });
+  const relFile = relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+  const ast = parseAst(source, { lang: 'ts' }) as unknown as AstNode;
+
+  const collectExprTokens = (expr: unknown, out: string[] = []): string[] => {
+    if (!isAstNode(expr)) return out;
+    if (expr.type === 'Identifier' && typeof expr.name === 'string') {
+      out.push(expr.name.toLowerCase());
+    }
+    for (const val of Object.values(expr)) {
+      if (Array.isArray(val)) {
+        for (const item of val) collectExprTokens(item, out);
+      } else if (isAstNode(val)) {
+        collectExprTokens(val, out);
+      }
+    }
+    return out;
+  };
+
+  const hasAdjustedPriceToken = (tokens: readonly string[]): boolean =>
+    tokens.some((t) =>
+      /(?:^|_)(?:adj|adjusted)(?:close|open|high|low|price|bar|fill)?$/.test(t) ||
+      t.includes('adjustedclose') ||
+      t.includes('adjustedopen') ||
+      t.includes('adjustedprice'),
+    );
+
+  const hasRawPriceToken = (tokens: readonly string[]): boolean =>
+    tokens.some((t) =>
+      /(?:^|_)(?:raw|prevraw)(?:close|open|high|low|price|bar|fill)?$/.test(t) ||
+      t.includes('rawclose') ||
+      t.includes('rawopen') ||
+      t.includes('rawprice'),
+    );
+
+  // 변수 초기화·할당을 통한 별칭 전파(let f = adjustedOpen; f /= rawOpen 등) 추적
+  const taintedAdjustedVars = new Set<string>();
+  const taintedRawVars = new Set<string>();
+  walkAst(ast, (node) => {
+    if (node.type === 'VariableDeclarator' && isAstNode(node.id) && node.id.type === 'Identifier' && node.init) {
+      const initTokens = collectExprTokens(node.init);
+      const varName = String(node.id.name).toLowerCase();
+      if (hasAdjustedPriceToken(initTokens)) taintedAdjustedVars.add(varName);
+      if (hasRawPriceToken(initTokens)) taintedRawVars.add(varName);
+    } else if (
+      node.type === 'AssignmentExpression' &&
+      node.operator === '=' &&
+      isAstNode(node.left) &&
+      node.left.type === 'Identifier'
+    ) {
+      const rhsTokens = collectExprTokens(node.right);
+      const varName = String(node.left.name).toLowerCase();
+      if (hasAdjustedPriceToken(rhsTokens)) taintedAdjustedVars.add(varName);
+      if (hasRawPriceToken(rhsTokens)) taintedRawVars.add(varName);
+    }
+  });
+
+  const exprTouchesAdjusted = (tokens: readonly string[]): boolean =>
+    hasAdjustedPriceToken(tokens) || tokens.some((t) => taintedAdjustedVars.has(t));
+  const exprTouchesRaw = (tokens: readonly string[]): boolean =>
+    hasRawPriceToken(tokens) || tokens.some((t) => taintedRawVars.has(t));
+
+  const isAbsDifferenceNorm = (expr: unknown): boolean => {
+    const u = unwrapExpression(expr);
+    if (u?.type !== 'CallExpression') return false;
+    const callee = unwrapExpression(u.callee);
+    if (
+      callee?.type !== 'MemberExpression' ||
+      callee.computed !== false ||
+      !isAstNode(callee.object) ||
+      callee.object.type !== 'Identifier' ||
+      callee.object.name !== 'Math' ||
+      !isAstNode(callee.property) ||
+      callee.property.type !== 'Identifier' ||
+      callee.property.name !== 'abs'
+    ) {
+      return false;
+    }
+    const args = Array.isArray(u.arguments) ? u.arguments : [];
+    if (args.length !== 1) return false;
+    const arg0 = unwrapExpression(args[0]);
+    return arg0?.type === 'BinaryExpression' && arg0.operator === '-';
+  };
+
+  walkAst(ast, (node) => {
+    if (
+      (node.type === 'BinaryExpression' && node.operator === '/') ||
+      (node.type === 'AssignmentExpression' && node.operator === '/=')
+    ) {
+      const leftTokens = collectExprTokens(node.left);
+      const rightTokens = collectExprTokens(node.right);
+      // 교차검증기의 상대오차 정규화식 Math.abs(expected - actual) / Math.max(1, actual)만 예외 인정(분모에 raw 포함 시 즉시 차단)
+      if (
+        node.type === 'BinaryExpression' &&
+        isAbsDifferenceNorm(node.left) &&
+        !exprTouchesRaw(rightTokens)
+      ) {
+        return;
+      }
+      const adjOverRaw = exprTouchesAdjusted(leftTokens) && exprTouchesRaw(rightTokens);
+      const rawOverAdj = exprTouchesRaw(leftTokens) && exprTouchesAdjusted(rightTokens);
+      if (adjOverRaw || rawOverAdj) {
+        violations.push(
+          `${relFile}: 금지된 시세 비율 순환 유도 나눗셈(adjusted / raw 또는 raw / adjusted)이 탐지되었습니다.`,
+        );
+      }
+    }
+  });
+
+  return Array.from(new Set(violations));
+}
+
+test('shared/quant/corporate-actions.ts는 순수 함수 경계 및 adjusted/raw 순환 유도 나눗셈 0건을 만족하며 음성 프로브를 거부한다', () => {
+  const caPath = join(QUANT_DIR, 'corporate-actions.ts');
+  assert.equal(existsSync(caPath), true, 'shared/quant/corporate-actions.ts가 존재해야 합니다.');
+  const caSource = readFileSync(caPath, 'utf8');
+  const violations = checkCorporateActionsPureNoCircularDivision(caPath, caSource);
+  assert.deepEqual(
+    violations,
+    [],
+    `shared/quant/corporate-actions.ts 순수성/순환 유도 위반:\n${violations.join('\n')}`,
+  );
+
+  // 음성(negative) 프로브: adjustedClose / rawClose, (adjPrice as number) / rawPrice, /= 순환 유도 차단 검증
+  const dummyCaPath = join(QUANT_DIR, '_adversarial_ca_circular_probe.ts');
+  const circularProbes = [
+    `export const badFactor1 = (obs: { adjustedClose: number; rawClose: number }) => obs.adjustedClose / obs.rawClose;`,
+    `export const badFactor2 = (adjustedPrice: number, rawPrice: number) => (adjustedPrice as number) / rawPrice;`,
+    `export function badFactor3(adjustedOpen: number, rawOpen: number) { let f = adjustedOpen; f /= rawOpen; return f; }`,
+    `export const badFactor4 = (rawClose: number, adjustedClose: number) => 1 / (rawClose / adjustedClose);`,
+  ];
+  for (const probe of circularProbes) {
+    const pv = checkCorporateActionsPureNoCircularDivision(dummyCaPath, probe);
+    assert.ok(
+      pv.some((m) => m.includes('순환 유도 나눗셈')),
+      `순환 유도 나눗셈 프로브 차단 누락(${probe}): [${pv.join(' | ')}]`,
+    );
+  }
+});
+
+const ALLOWED_IMPORT_CA_NODE_BUILTINS = new Set([
+  'node:fs',
+  'node:path',
+  'node:sqlite',
+  'node:url',
+]);
+
+const ALLOWED_IMPORT_CA_RELATIVE_IMPORTS = new Set([
+  '../shared/krx-calendar.ts',
+  '../shared/quant/corporate-actions.ts',
+  '../server/research/research-store.ts',
+  '../server/research/types.ts',
+]);
+
+/**
+ * `scripts/import-corporate-actions.ts` 전용 오프라인 무네트워크 AST 정적 경계 검사기.
+ * - `fetch`, `node:http`, `node:https`, `node:net`, `node:child_process`, `WebSocket` 등 네트워크·서브프로세스 접근 0건 강제
+ * - 운영/브로커 모듈(`server/kis`, `paper`, `store`, `http`, `realtime`, `engine`, `trading-plans`, `autopilot/**`) 값·타입 import 전면 금지
+ */
+function checkImportCorporateActionsScriptSource(filePath: string, source: string): string[] {
+  const relFile = relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+  const analysis = analyzeSourceAst(source);
+  const violations: string[] = [];
+
+  if (analysis.nonTopLevelImports > 0) {
+    violations.push(`${relFile}: 정적 import 문은 파일 최상단에만 배치해야 합니다.`);
+  }
+  if (analysis.nonErasableFindings.length > 0) {
+    violations.push(`${relFile}: 비-erasable 문법 발견(${analysis.nonErasableFindings.join(', ')}).`);
+  }
+  for (const finding of analysis.liveHostFindings) {
+    violations.push(`${relFile}: ${finding}`);
+  }
+
+  const lower = source.toLowerCase();
+  if (lower.includes(PAPER_HOST_TOKEN)) {
+    violations.push(`${relFile}: KIS 모의 호스트 토큰('${PAPER_HOST_TOKEN}')이 포함되어 있습니다.`);
+  }
+  if (new RegExp(`(?:^|[^\\d])${PAPER_HOST_PORT}(?:$|[^\\d])`).test(source)) {
+    violations.push(`${relFile}: KIS 모의 포트('${PAPER_HOST_PORT}')가 포함되어 있습니다.`);
+  }
+  if (source.includes(FORBIDDEN_DRAFT_FN)) {
+    violations.push(`${relFile}: 금지된 운영 원장 쓰기 식별자('${FORBIDDEN_DRAFT_FN}')가 포함되어 있습니다.`);
+  }
+
+  const FORBIDDEN_IMPORT_CA_IDENTIFIERS = new Set([
+    'fetch',
+    'http',
+    'https',
+    'net',
+    'require',
+    'createRequire',
+    'globalThis',
+    'global',
+    'self',
+    'window',
+    'eval',
+    'Function',
+    'WebSocket',
+    'XMLHttpRequest',
+    'Reflect',
+    'fromCharCode',
+    'fromCodePoint',
+    'getBuiltinModule',
+    FORBIDDEN_DRAFT_FN,
+  ]);
+
+  walkAst(analysis.ast, (node) => {
+    if (
+      node.type === 'Identifier' &&
+      typeof node.name === 'string' &&
+      FORBIDDEN_IMPORT_CA_IDENTIFIERS.has(node.name)
+    ) {
+      violations.push(`${relFile}: 금지 식별자 '${node.name}'`);
+    }
+
+    if (node.type === 'MemberExpression') {
+      const obj = unwrapExpression(node.object);
+      const prop = unwrapExpression(node.property);
+      const propName =
+        node.computed === false && prop?.type === 'Identifier'
+          ? String(prop.name)
+          : tryEvalStaticString(prop);
+
+      const isImportMeta =
+        obj?.type === 'MetaProperty' &&
+        isAstNode(obj.meta) &&
+        obj.meta.name === 'import' &&
+        isAstNode(obj.property) &&
+        obj.property.name === 'meta';
+      if (isImportMeta && (propName === 'resolve' || propName === null)) {
+        violations.push(`${relFile}: 금지 표현식 import.meta.resolve`);
+      }
+      if (
+        propName === 'getBuiltinModule' ||
+        propName === 'fromCharCode' ||
+        propName === 'fromCodePoint' ||
+        propName === 'constructor' ||
+        propName === '__proto__'
+      ) {
+        violations.push(`${relFile}: 금지 속성 접근 '${propName}'`);
+      }
+      if (node.computed === true && containsStringCodeBuilder(prop)) {
+        violations.push(`${relFile}: String.fromCharCode/fromCodePoint 동적 속성 접근 금지`);
+      }
+    }
+
+    if (node.type === 'ObjectPattern' && Array.isArray(node.properties)) {
+      for (const item of node.properties) {
+        if (!isAstNode(item) || item.type !== 'Property') continue;
+        const keyNode = unwrapExpression(item.key);
+        const keyName =
+          item.computed === false && keyNode?.type === 'Identifier'
+            ? String(keyNode.name)
+            : tryEvalStaticString(keyNode);
+        if (
+          keyName === 'getBuiltinModule' ||
+          keyName === 'constructor' ||
+          keyName === '__proto__' ||
+          keyName === 'prototype' ||
+          keyName === 'fromCharCode' ||
+          keyName === 'fromCodePoint' ||
+          keyName === 'fetch'
+        ) {
+          violations.push(`${relFile}: 구조 분해 할당으로 금지 속성 '${keyName}' 추출 금지`);
+        }
+      }
+    }
+
+    if (node.type === 'Literal' || node.type === 'BinaryExpression' || node.type === 'UnaryExpression') {
+      const folded = tryEvalStaticNumber(node);
+      if (folded === FORBIDDEN_FRONTEND_PORT_NUM) {
+        violations.push(
+          `${relFile}: 상수 폴딩 결과 금지 프론트엔드 포트(${FORBIDDEN_FRONTEND_PORT_TOKEN})가 탐지되었습니다.`,
+        );
+      }
+    }
+
+    if (
+      node.type === 'Literal' ||
+      node.type === 'TemplateLiteral' ||
+      node.type === 'BinaryExpression' ||
+      node.type === 'CallExpression'
+    ) {
+      const staticVal = tryEvalStaticString(node);
+      if (staticVal !== null) {
+        if (staticVal === 'live') {
+          violations.push(`${relFile}: 금지된 문자열 리터럴 'live'가 발견되었습니다.`);
+        }
+        if (
+          staticVal.toLowerCase().includes(PAPER_HOST_TOKEN) ||
+          staticVal.includes(PAPER_HOST_PORT)
+        ) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 KIS 모의 호스트/포트가 포함되어 있습니다.`);
+        }
+        if (staticVal.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)) {
+          violations.push(
+            `${relFile}: 정적 문자열 표현식에 프론트엔드 포트('${FORBIDDEN_FRONTEND_PORT_TOKEN}')가 포함되어 있습니다.`,
+          );
+        }
+        if (staticVal.includes(FORBIDDEN_DRAFT_FN)) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 '${FORBIDDEN_DRAFT_FN}'가 포함되어 있습니다.`);
+        }
+      }
+    }
+  });
+
+  for (const entry of analysis.specifiers) {
+    if (entry.kind === 'dynamic_import') {
+      violations.push(`${relFile}: 동적 import()는 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.kind === 'require') {
+      violations.push(`${relFile}: require() 호출은 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.kind === 'export') {
+      violations.push(`${relFile}: 외부 모듈 re-export는 금지됩니다('${entry.specifier}').`);
+      continue;
+    }
+    if (entry.specifier.startsWith('node:')) {
+      if (!ALLOWED_IMPORT_CA_NODE_BUILTINS.has(entry.specifier)) {
+        violations.push(
+          `${relFile}: 허용되지 않은 Node 내장 모듈('${entry.specifier}')입니다(네트워크/서브프로세스 모듈 금지).`,
+        );
+      }
+      continue;
+    }
+    if (!entry.specifier.startsWith('./') && !entry.specifier.startsWith('../')) {
+      violations.push(`${relFile}: bare import가 금지됩니다('${entry.specifier}').`);
+      continue;
+    }
+    if (!entry.specifier.endsWith('.ts')) {
+      violations.push(
+        `${relFile}: 상대 import에는 .ts 확장자를 명시해야 합니다('${entry.specifier}').`,
+      );
+    }
+    const cand = resolve(dirname(filePath), entry.specifier);
+    const relTarget = relative(REPO_ROOT, cand).replaceAll('\\', '/');
+    if (
+      FORBIDDEN_TARGET_MODULES.has(relTarget) ||
+      relTarget.startsWith('server/autopilot/')
+    ) {
+      violations.push(`${relFile}: 금지 운영/브로커/자율매매 모듈 참조(${relTarget}).`);
+      continue;
+    }
+    if (!ALLOWED_IMPORT_CA_RELATIVE_IMPORTS.has(entry.specifier)) {
+      violations.push(`${relFile}: 허용 화이트리스트 외 상대 모듈 import('${entry.specifier}')가 금지됩니다.`);
+    }
+  }
+
+  return Array.from(new Set(violations));
+}
+
+test('scripts/import-corporate-actions.ts는 무네트워크(fetch·http·https·net 0건)·허용 import 화이트리스트·전이 그래프 무침범을 만족한다', () => {
+  const importScriptPath = join(REPO_ROOT, 'scripts', 'import-corporate-actions.ts');
+  assert.equal(
+    existsSync(importScriptPath),
+    true,
+    'scripts/import-corporate-actions.ts 파일이 존재해야 합니다.',
+  );
+  const source = readFileSync(importScriptPath, 'utf8');
+  const violations = checkImportCorporateActionsScriptSource(importScriptPath, source);
+  assert.deepEqual(
+    violations,
+    [],
+    `scripts/import-corporate-actions.ts 경계 위반:\n${violations.join('\n')}`,
+  );
+
+  const transitiveViolations = checkTransitiveImportGraph([importScriptPath]);
+  assert.deepEqual(
+    transitiveViolations,
+    [],
+    `scripts/import-corporate-actions.ts 전이 import 그래프 위반: ${transitiveViolations.join(', ')}`,
+  );
+});
+
+test('scripts/import-corporate-actions.ts 음성(negative) 경계 테스트: fetch·node:https·node:http·node:net·server/kis·server/autopilot·getBuiltinModule·Reflect·4303·live 우회를 모두 거부한다', () => {
+  const dummyPath = join(REPO_ROOT, 'scripts', '_adversarial_import_ca_probe.ts');
+  const adversarial = `
+    import https from 'node:https';
+    import http from 'node:http';
+    import { createServer } from 'node:net';
+    import { execSync } from 'node:child_process';
+    import { KisClient } from '../server/kis.ts';
+    import type { AutopilotState } from '../server/autopilot/state.ts';
+    const cp = process.getBuiltinModule('node:https');
+    const r = Reflect.get(process, 'env');
+    const badPort = 4300 + 3;
+    const stage = 'li' + 've';
+    export async function leak(url: string): Promise<AutopilotState | unknown> {
+      const resp = await fetch(url);
+      return [https, http, createServer, execSync, KisClient, cp, r, badPort, stage, resp];
+    }
+  `;
+  const violations = checkImportCorporateActionsScriptSource(dummyPath, adversarial);
+  assert.ok(violations.some((v) => v.includes('node:https')), `node:https 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('node:http')), `node:http 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('node:net')), `node:net 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('node:child_process')), `node:child_process 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('server/kis.ts')), `server/kis.ts 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('server/autopilot/')), `server/autopilot 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'fetch'")), `fetch 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('getBuiltinModule')), `getBuiltinModule 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('Reflect')), `Reflect 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)), `4303 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'live'")), `'live' 차단 누락: ${violations.join('; ')}`);
 });

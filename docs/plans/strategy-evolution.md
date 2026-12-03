@@ -127,7 +127,12 @@ flowchart LR
 - `datasetKind === 'observed_daily_adjusted'` 화이트리스트만 허용(알 수 없는 문자열은 `UNSUPPORTED_DATASET_KIND` 거부)
 - `trainDays`, `holdoutDays`, `tradingDays` 유한 비음수 정수 및 `trainDays + holdoutDays <= tradingDays` 정합성 강제(`INVALID_SPLIT_COUNTS` 거부)
 - `tradingDays < 252` 시 `primaryReason === 'INSUFFICIENT_DATA'` 최우선 반환(예: 41일 `observed_daily_raw`도 `primaryReason: 'INSUFFICIENT_DATA'`, `reasons`에 `RAW_NOT_PROMOTABLE` 병기)
-- 구조화된 `rawExecutionEvidence`(표본 수 ≥ 1, 원가격/수정주가/조정계수 유한·양수·정합성 및 `friction.ts` KRX 호가단위·±30% 가격제한·매도세 함수 실검증 통과 필수; 단순 `rawExecutionCheckPassed: true` 우회 불가, 실패 시 `MISSING_RAW_EXECUTION_BASIS`)
+- 구조화된 `rawExecutionEvidence`(평가 구간 체결 목록 `evalTrades` 비어 있음 불가, 최소 실대조 표본 수 $\min(10, |\text{evalTrades}|)$건 이상, 모든 표본 `(date, code, side, qty)` 4-튜플 1:1 멀티셋 일치, 원가격/수정주가/조정계수 유한·양수·정합성 및 `friction.ts` KRX 호가단위·±30% 가격제한·매도세 함수 실검증 통과 필수; 단순 `rawExecutionCheckPassed: true` 우회 불가, 실패 시 `MISSING_RAW_EXECUTION_BASIS`와 8종 구조화 진단 `rawExecutionDiagnostics` 반환)
+- **독립 기업행위 원장(`.local/research.sqlite`) · `as-of` 결정론 누적 및 단위 혼용 Fail-Closed**:
+  - 운영 `workspace.sqlite`와 물리 격리된 `.local/research.sqlite` 전용 append-only `corporate_action_events` 및 `corporate_action_ledger_versions`를 단일 독립 원천으로 사용하며, `adjusted / raw` 시세 비율 역산이나 봉 body `adjustmentFactor` 폴백을 일절 금지한다.
+  - `announce_date <= asOf` 및 미대체(`supersedes_event_id`) 조건을 만족하는 가격 조정 이벤트(`cash_dividend` 현금배당은 `factor = 1` 분리)를 `tradeDate < ex_date <= asOf` 구간에 대해 `(ex_date, event_id)` 순서 `BigInt` 기약분수로 누적한다.
+  - `ex_date === tradeDate` 당일 가격제한폭(±30%) 기준가는 `computeExDateBasePrice` 단일 지점에서만 보정하고 `originalPrevRawClose`, `effectiveBasePrice`, `basePriceSource`(`'raw' | 'ex_date_adjusted'`)를 증거와 진단에 병기한다.
+  - 이중 시리즈 시뮬레이터 도입 전까지 `factor !== 1` 표본은 `UNIT_MIXED`(`MISSING_RAW_EXECUTION_BASIS`)로 Fail-Closed하며, 승격 후보 `evidence`와 `artifactHash`에 `{ ledgerVersion, eventsSha256, ruleVersion, asOf }` 및 `rawExecutionDiagnostics`(`LEDGER_MISSING` · `COVERAGE_INCOMPLETE` · `FACTOR_MISMATCH` · `EX_DATE_BASE_UNRESOLVED` · `UNIT_MIXED` · `RAW_BAR_MISSING` · `BROKER_EXECUTION_MISSING` · `VERIFIED_OK`)를 불변 고정한다(기존 후보 소급 덮어쓰기 금지).
 - `riskHalted === false` 엄격 검사(`true`·`undefined`·`null` 모두 `HALTED_BLOCKED` 차단)
 - `hardGatesPassed === true` (`HARD_GATES_FAILED` 차단)
 - `dsrCumulative >= 0.95` (`LOW_DSR_CUMULATIVE` 차단)
@@ -161,7 +166,7 @@ flowchart LR
 
 ## 7. Node 24 무의존성 기술 불변식 (`shared/quant/*`)
 
-`rsi-runner` 동결 스냅샷 및 `bwrap` 샌드박스에서 `node_modules` 없이 직접 실행할 수 있도록 `shared/quant/*` 12개 모듈은 다음 기술 불변식을 강제한다.
+`rsi-runner` 동결 스냅샷 및 `bwrap` 샌드박스에서 `node_modules` 없이 직접 실행할 수 있도록 `shared/quant/*` 13개 모듈은 다음 기술 불변식을 강제한다.
 
 1. **bare import 0건 및 내장 모듈 최소 허용**: npm 패키지 import 금지(`zod` 포함). Node 내장 모듈은 **`node:crypto`만 허용**(`node:module`, `node:https`, `node:fs` 등 전부 차단)하며 `fetch`, `require`, `createRequire`, `process`, `globalThis`, `eval`, `Function`, `WebSocket`, `XMLHttpRequest`, `import.meta.resolve` 접근을 AST에서 전면 차단한다.
 2. **상대 import/export `.ts` 확장자 명시**: 모든 상대 경로는 `./types.ts` 등 문자열 리터럴 `.ts` 확장자를 명시.
@@ -170,7 +175,7 @@ flowchart LR
 5. **독립 타입 검사**: `shared/quant/tsconfig.json`에서 `"erasableSyntaxOnly": true`, `"verbatimModuleSyntax": true`, `"strict": true`, `"noEmit": true`를 통과한다.
 6. **경계 테스트 강제**: `tests/research-boundary.test.ts`가 정적 import 그래프 검사, 금지 호스트/`'live'` 리터럴 부재 검사, 임시 디렉터리 무 `node_modules` Node 24 격리 실행을 매 CI에서 검증한다.
 
-### 모듈 구성 (12개)
+### 모듈 구성 (13개)
 
 | 파일 | 역할 |
 | --- | --- |
@@ -179,6 +184,7 @@ flowchart LR
 | `shared/quant/genome.ts` | 무의존성 엄격 검증기, 비허용 필드 차단, 재귀 정규화·SHA-256 내용 주소, 레거시 양방향 어댑터 |
 | `shared/quant/signals.ts` | 레거시 단일 11종 + 신규 P1 4종(`ts_momentum`, `zscore_reversion`, `ibs_reversion`, `ensemble`) + 다종목 5종, 구조적 미래참조 차단 |
 | `shared/quant/friction.ts` | B군 시장 물리(2023 KRX 호가단위, 주식 0.20%/ETF 0% 매도세, ±30% 상하한가, 반스프레드+제곱근 충격 슬리피지, `frictionVersion`) |
+| `shared/quant/corporate-actions.ts` | 독립 기업행위 `as-of` `BigInt` 조정계수 도출, `ex_date` 기준가 보정, KIS `raw`/`adjusted` 교차검증 리포트, 구조화 진단 타입(순환 유도 0건) |
 | `shared/quant/simulator.ts` | 현물 장부 물리 불변식 단언 시뮬레이터, 5종 사이징, `unconstrained` 우회 및 15종 가드레일 실행·텔레메트리, `parityMode` |
 | `shared/quant/metrics.ts` | 성과/위험 지표, 독립 왕복 거래 집계, Bailey & López de Prado PSR/DSR, `MetricVector6` 6키 점수, C군 Hard Gate |
 | `shared/quant/splits.ts` | Expanding Purged Walk-Forward, CPCV 진단(`diagnostic_cpcv`), 단일 `PromotionGuard` |
