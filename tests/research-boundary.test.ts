@@ -1731,3 +1731,365 @@ test('scripts/research-autopilot.ts 음성(negative) 우회 테스트: 비허용
   assert.ok(violations.some((v) => v.includes(FORBIDDEN_DRAFT_FN)), `saveTradingDraft 차단 누락: ${violations.join('; ')}`);
   assert.ok(violations.some((v) => v.includes('동적 import')), `동적 import 차단 누락: ${violations.join('; ')}`);
 });
+
+/** scripts/sync-adjusted-daily.ts에서 허용하는 상대 유틸 import 화이트리스트(순수 공유 모듈만 허용, server/* 전면 금지). */
+const ALLOWED_SYNC_DAILY_RELATIVE_IMPORTS = new Set([
+  '../shared/krx-calendar.ts',
+  '../shared/market-data.ts',
+]);
+
+/**
+ * `scripts/sync-adjusted-daily.ts` 전용 AST 정적 경계 검사기.
+ * - 허용 Node 내장 모듈(`node:fs`, `node:fs/promises`, `node:path`, `node:url`, `node:crypto`, `node:net` 단일 `createServer`) 및
+ *   순수 공유 유틸(`../shared/krx-calendar.ts`, `../shared/market-data.ts`) 외 전면 차단 (`server/*` 값·금지 타입 참조 0건)
+ * - 금지 식별자/표현식(`server/kis`, 주문/매매 경로, `4303` 및 산술 상수 폴딩, `'live'`, `saveTradingDraft`,
+ *   KIS 실전/모의 호스트·포트, `getBuiltinModule`, `Reflect.{get,apply,construct}`, `http/https.request`, 숫자 TCP `listen`) 전면 차단
+ * - `fetch(...)` 직접 호출은 오직 단일 검증 헬퍼 `dailyApiRequest` 내부 1곳에서만 허용
+ */
+function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): string[] {
+  const relFile = relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+  const analysis = analyzeSourceAst(source);
+  const violations: string[] = [];
+
+  if (analysis.nonTopLevelImports > 0) {
+    violations.push(`${relFile}: 정적 import 문은 파일 최상단에만 배치해야 합니다.`);
+  }
+  if (analysis.nonErasableFindings.length > 0) {
+    violations.push(`${relFile}: 비-erasable 문법 발견(${analysis.nonErasableFindings.join(', ')}).`);
+  }
+  for (const finding of analysis.liveHostFindings) {
+    violations.push(`${relFile}: ${finding}`);
+  }
+
+  const lower = source.toLowerCase();
+  if (lower.includes(PAPER_HOST_TOKEN)) {
+    violations.push(`${relFile}: KIS 모의 호스트 토큰('${PAPER_HOST_TOKEN}')이 포함되어 있습니다.`);
+  }
+  if (new RegExp(`(?:^|[^\\d])${PAPER_HOST_PORT}(?:$|[^\\d])`).test(source)) {
+    violations.push(`${relFile}: KIS 모의 포트('${PAPER_HOST_PORT}')가 포함되어 있습니다.`);
+  }
+  if (new RegExp(`(?:^|[^\\d])${FORBIDDEN_FRONTEND_PORT_TOKEN}(?:$|[^\\d])`).test(source)) {
+    violations.push(`${relFile}: 프론트엔드 포트 리터럴('${FORBIDDEN_FRONTEND_PORT_TOKEN}')이 포함되어 있습니다.`);
+  }
+  if (source.includes(FORBIDDEN_DRAFT_FN)) {
+    violations.push(`${relFile}: 금지 식별자('${FORBIDDEN_DRAFT_FN}')가 포함되어 있습니다.`);
+  }
+
+  const FORBIDDEN_SYNC_DAILY_IDENTIFIERS = new Set([
+    'require',
+    'createRequire',
+    'eval',
+    'Function',
+    'WebSocket',
+    'XMLHttpRequest',
+    'globalThis',
+    'global',
+    'window',
+    'self',
+    FORBIDDEN_DRAFT_FN,
+  ]);
+
+  const isAllowedSyncApiPath = (candidate: string): boolean => {
+    const clean = candidate.split('?')[0] ?? candidate;
+    return (
+      clean === '/api/data/' ||
+      clean === '/api/data/sync' ||
+      clean === '/api/data/daily' ||
+      clean === '/api/data/daily/' ||
+      clean === '/api/data/daily/step' ||
+      /^\/api\/data\/daily\/[0-9a-f-]{1,64}$/i.test(clean) ||
+      clean === '/api/research/datasets'
+    );
+  };
+
+  const checkSyncApiString = (val: string, label: string) => {
+    const normalized = val.replace(/\/{2,}/g, '/');
+    const matches = normalized.match(/\/api\/[A-Za-z0-9_./:-]*/g);
+    if (matches) {
+      for (const m of matches) {
+        if (!isAllowedSyncApiPath(m)) {
+          violations.push(`${relFile}: ${label}에 허용 화이트리스트 외 API 경로('${m}')가 포함되어 있습니다.`);
+        }
+      }
+    }
+    if (/^\/api(?:\/|$)/.test(normalized) && !isAllowedSyncApiPath(normalized)) {
+      violations.push(`${relFile}: ${label}에 비허용 API 경로 조합('${normalized}')이 포함되어 있습니다.`);
+    }
+  };
+
+  let fetchCallsInsideHelper = 0;
+  let fetchCallsOutsideHelper = 0;
+
+  const walkWithScope = (node: unknown, inDailyApiRequestFn: boolean): void => {
+    if (!isAstNode(node)) return;
+
+    let nextInHelper = inDailyApiRequestFn;
+    if (
+      (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression') &&
+      isAstNode(node.id) &&
+      node.id.name === 'dailyApiRequest'
+    ) {
+      nextInHelper = true;
+    } else if (
+      node.type === 'MethodDefinition' &&
+      isAstNode(node.key) &&
+      node.key.name === 'dailyApiRequest'
+    ) {
+      nextInHelper = true;
+    }
+
+    if (
+      node.type === 'Identifier' &&
+      typeof node.name === 'string' &&
+      FORBIDDEN_SYNC_DAILY_IDENTIFIERS.has(node.name)
+    ) {
+      violations.push(`${relFile}: 금지 식별자 '${node.name}'`);
+    }
+
+    if (node.type === 'MemberExpression') {
+      const obj = unwrapExpression(node.object);
+      const prop = unwrapExpression(node.property);
+      const propName =
+        node.computed === false && prop?.type === 'Identifier'
+          ? String(prop.name)
+          : tryEvalStaticString(prop);
+
+      if (propName === 'getBuiltinModule') {
+        violations.push(`${relFile}: 금지 속성 접근 'getBuiltinModule'(수신자 별칭 포함)이 탐지되었습니다.`);
+      }
+      if (
+        obj?.type === 'Identifier' &&
+        obj.name === 'Reflect' &&
+        (propName === 'get' || propName === 'apply' || propName === 'construct' || propName === null)
+      ) {
+        violations.push(`${relFile}: 금지 호출 'Reflect.${propName ?? '[dynamic]'}'이 탐지되었습니다.`);
+      }
+      if (
+        obj?.type === 'Identifier' &&
+        (obj.name === 'http' || obj.name === 'https') &&
+        propName === 'request'
+      ) {
+        violations.push(`${relFile}: 금지 네트워크 호출 '${obj.name}.request'가 탐지되었습니다.`);
+      }
+      if (propName === 'constructor' || propName === '__proto__') {
+        violations.push(`${relFile}: 금지 멤버 접근 '${propName}'`);
+      }
+      if (node.computed === true && containsStringCodeBuilder(prop)) {
+        violations.push(`${relFile}: String.fromCharCode/fromCodePoint 동적 속성 접근 금지`);
+      }
+    }
+
+    if (node.type === 'ObjectPattern' && Array.isArray(node.properties)) {
+      for (const item of node.properties) {
+        if (!isAstNode(item) || item.type !== 'Property') continue;
+        const keyNode = unwrapExpression(item.key);
+        const keyName =
+          item.computed === false && keyNode?.type === 'Identifier'
+            ? String(keyNode.name)
+            : tryEvalStaticString(keyNode);
+        if (keyName === 'getBuiltinModule') {
+          violations.push(`${relFile}: 구조 분해 할당으로 금지 속성 'getBuiltinModule' 추출 금지`);
+        }
+      }
+    }
+
+    if (node.type === 'ImportDeclaration') {
+      const src = node.source as AstNode | undefined;
+      if (src?.value === 'node:net') {
+        const specs = Array.isArray(node.specifiers) ? (node.specifiers as AstNode[]) : [];
+        const validNetOnly =
+          specs.length === 1 &&
+          specs[0].type === 'ImportSpecifier' &&
+          isAstNode(specs[0].imported) &&
+          specs[0].imported.name === 'createServer';
+        if (!validNetOnly) {
+          violations.push(
+            `${relFile}: 'node:net'은 오직 'import { createServer } from "node:net"' 단일 명명 import만 허용됩니다.`,
+          );
+        }
+      }
+    }
+
+    if (node.type === 'CallExpression') {
+      const callee = unwrapExpression(node.callee);
+      if (callee?.type === 'Identifier' && callee.name === 'fetch') {
+        if (nextInHelper) {
+          fetchCallsInsideHelper += 1;
+        } else {
+          fetchCallsOutsideHelper += 1;
+          violations.push(`${relFile}: 검증된 단일 헬퍼(dailyApiRequest) 외부의 직접 fetch() 호출은 금지됩니다.`);
+        }
+      }
+      if (callee?.type === 'MemberExpression') {
+        const prop = unwrapExpression(callee.property);
+        const propName =
+          callee.computed === false && prop?.type === 'Identifier'
+            ? String(prop.name)
+            : tryEvalStaticString(prop);
+        if (propName === 'listen') {
+          const args = Array.isArray(node.arguments) ? node.arguments : [];
+          const firstArg = unwrapExpression(args[0]);
+          const foldedPort = tryEvalStaticNumber(firstArg);
+          if (foldedPort !== null) {
+            violations.push(`${relFile}: listen(${foldedPort}) 숫자 TCP 포트 바인딩은 금지됩니다(로컬 소켓 경로만 허용).`);
+          } else if (firstArg?.type === 'ObjectExpression' && Array.isArray(firstArg.properties)) {
+            for (const p of firstArg.properties as AstNode[]) {
+              if (p.type !== 'Property') continue;
+              const k = unwrapExpression(p.key);
+              const kName = k?.type === 'Identifier' ? String(k.name) : tryEvalStaticString(k);
+              if (kName === 'port' || kName === 'host') {
+                violations.push(`${relFile}: listen({ ${kName} }) TCP 옵션 바인딩은 금지됩니다.`);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (node.type === 'Literal' || node.type === 'BinaryExpression' || node.type === 'UnaryExpression') {
+      const folded = tryEvalStaticNumber(node);
+      if (folded === FORBIDDEN_FRONTEND_PORT_NUM) {
+        violations.push(`${relFile}: 상수 폴딩 결과 금지 프론트엔드 포트(${FORBIDDEN_FRONTEND_PORT_TOKEN})가 탐지되었습니다.`);
+      }
+    }
+
+    if (
+      node.type === 'Literal' ||
+      node.type === 'TemplateLiteral' ||
+      node.type === 'BinaryExpression' ||
+      node.type === 'CallExpression'
+    ) {
+      const staticVal = tryEvalStaticString(node);
+      if (staticVal !== null) {
+        if (staticVal === 'live') {
+          violations.push(`${relFile}: 금지된 문자열 리터럴 'live'가 발견되었습니다.`);
+        }
+        if (
+          staticVal.toLowerCase().includes(PAPER_HOST_TOKEN) ||
+          staticVal.includes(PAPER_HOST_PORT)
+        ) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 KIS 모의 호스트/포트가 포함되어 있습니다.`);
+        }
+        if (staticVal.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 프론트엔드 포트('${FORBIDDEN_FRONTEND_PORT_TOKEN}')가 포함되어 있습니다.`);
+        }
+        if (staticVal.includes(FORBIDDEN_DRAFT_FN)) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 '${FORBIDDEN_DRAFT_FN}'가 포함되어 있습니다.`);
+        }
+        checkSyncApiString(staticVal, node.type);
+      }
+    }
+
+    if (node.type === 'TemplateLiteral' && Array.isArray(node.quasis)) {
+      for (const q of node.quasis as AstNode[]) {
+        const valObj = q.value as Record<string, unknown> | undefined;
+        const cooked = String(valObj?.cooked ?? valObj?.raw ?? '');
+        checkSyncApiString(cooked, 'TemplateElement');
+      }
+    }
+
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const item of value) walkWithScope(item, nextInHelper);
+      } else if (isAstNode(value)) {
+        walkWithScope(value, nextInHelper);
+      }
+    }
+  };
+
+  walkWithScope(analysis.ast, false);
+
+  if (fetchCallsInsideHelper > 1) {
+    violations.push(`${relFile}: dailyApiRequest 내부 fetch() 호출은 최대 1곳만 허용됩니다(현재 ${fetchCallsInsideHelper}곳).`);
+  }
+  if (fetchCallsOutsideHelper > 0) {
+    violations.push(`${relFile}: dailyApiRequest 외부 직접 fetch() 호출 ${fetchCallsOutsideHelper}건 감지.`);
+  }
+
+  for (const entry of analysis.specifiers) {
+    if (entry.kind === 'dynamic_import') {
+      violations.push(`${relFile}: 동적 import()는 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.kind === 'require') {
+      violations.push(`${relFile}: require() 호출은 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.isTypeOnly) {
+      if (entry.specifier.startsWith('.')) {
+        const cand = resolve(dirname(filePath), entry.specifier);
+        const relTarget = relative(REPO_ROOT, cand).replaceAll('\\', '/');
+        if (relTarget.startsWith('server/') || FORBIDDEN_TARGET_MODULES.has(relTarget)) {
+          violations.push(`${relFile}: server/* 금지 모듈 타입 참조(${relTarget}).`);
+        }
+      }
+      continue;
+    }
+    if (entry.specifier.startsWith('node:')) {
+      if (!ALLOWED_AUTOPILOT_NODE_BUILTINS.has(entry.specifier)) {
+        violations.push(`${relFile}: 허용되지 않은 Node 내장 모듈('${entry.specifier}')입니다.`);
+      }
+      continue;
+    }
+    if (ALLOWED_SYNC_DAILY_RELATIVE_IMPORTS.has(entry.specifier)) {
+      continue;
+    }
+    violations.push(`${relFile}: 허용 목록 외 값 import가 금지됩니다('${entry.specifier}').`);
+  }
+
+  return Array.from(new Set(violations));
+}
+
+test('scripts/sync-adjusted-daily.ts는 허용 import 화이트리스트·단일 dailyApiRequest fetch·주문/매매/4303/live/server/* 값 import 0건을 만족한다', () => {
+  const syncScriptPath = join(REPO_ROOT, 'scripts', 'sync-adjusted-daily.ts');
+  assert.equal(existsSync(syncScriptPath), true, 'scripts/sync-adjusted-daily.ts 파일이 존재해야 합니다.');
+  const source = readFileSync(syncScriptPath, 'utf8');
+  const violations = checkSyncAdjustedDailyScriptSource(syncScriptPath, source);
+  assert.deepEqual(
+    violations,
+    [],
+    `scripts/sync-adjusted-daily.ts 경계 위반:\n${violations.join('\n')}`,
+  );
+});
+
+test('scripts/sync-adjusted-daily.ts 음성(negative) 우회 테스트: server/kis · 주문/매매 경로 · 4303 상수폴딩 · live · getBuiltinModule · Reflect · 헬퍼 외부 fetch · 숫자 TCP listen을 모두 거부한다', () => {
+  const dummyPath = join(REPO_ROOT, 'scripts', '_adversarial_sync_daily_probe.ts');
+  const adversarial = `
+    import { execSync } from 'node:child_process';
+    import net from 'node:net';
+    import { KisClient } from '../server/kis.ts';
+    import { MarketData } from '../server/market-data.ts';
+    const p = process;
+    const cp = p.getBuiltinModule('node:child_process');
+    const refEnv = Reflect.get(process, 'env');
+    const foldedPort = 4304 - 1;
+    const orderApi = ['/api', 'orders'].join('/');
+    const kisApi = '/api/kis/order';
+    const autopilotApi = '/api/autopilot/arm';
+    const settingsApi = '/api/trading-settings/draft';
+    const stage = 'li' + 've';
+    const draft = '${FORBIDDEN_DRAFT_FN}';
+    export async function attack() {
+      const srv = net.createServer();
+      srv.listen(4304);
+      const direct = await fetch('http://127.0.0.1:4304/api/data/sync');
+      return [execSync, net, KisClient, MarketData, cp, refEnv, foldedPort, orderApi, kisApi, autopilotApi, settingsApi, stage, draft, srv, direct];
+    }
+  `;
+  const violations = checkSyncAdjustedDailyScriptSource(dummyPath, adversarial);
+  assert.ok(violations.some((v) => v.includes('node:child_process')), `node:child_process 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'node:net'") && v.includes('createServer')), `node:net 비허용 import 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('../server/kis.ts')), `server/kis 값 import 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('../server/market-data.ts')), `server/market-data 값 import 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('getBuiltinModule')), `getBuiltinModule 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('Reflect.get')), `Reflect.get 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('상수 폴딩') && v.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)), `4303 상수 폴딩 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('/api/orders')), `/api/orders 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('/api/kis/order')), `/api/kis/order 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('/api/autopilot/arm')), `/api/autopilot/arm 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('/api/trading-settings/draft')), `/api/trading-settings/draft 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'live'")), `'live' 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes(FORBIDDEN_DRAFT_FN)), `saveTradingDraft 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('listen(4304)')), `숫자 TCP listen 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('dailyApiRequest') && v.includes('fetch')), `헬퍼 외부 fetch 차단 누락: ${violations.join('; ')}`);
+});

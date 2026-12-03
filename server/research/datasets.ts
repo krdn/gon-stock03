@@ -45,9 +45,10 @@ import {
 /** 합성 벤치마크 기본 고정 시드(결정론 재현성 보장). */
 export const SYNTHETIC_BENCHMARK_SEED = 'krx-synth-train-v1';
 
-/** 연구 최소 요구 거래일 및 승격 최소 요구 거래일. */
+/** 연구 최소 요구 거래일, 승격 최소 요구 거래일 및 승격 최소 종목 수. */
 export const MIN_RESEARCH_TRADING_DAYS = 252;
 export const MIN_PROMOTION_TRADING_DAYS = 756;
+export const MIN_PROMOTION_ASSET_COUNT = 5;
 
 const DEFAULT_MIN_OVERLAP_RATIO = 0.8;
 
@@ -853,6 +854,9 @@ export function loadObservedDailyDataset(
       const universe: UniverseSeries = { ...draftUniverse, datasetSha };
 
       const tradingDays = commonDates.length;
+      const allRunsQualityPassed = includedCodes.every(
+        (code) => bestBarsByCode.get(code)!.qualityRank === 2,
+      );
       const sufficiencyStatus: ResearchDatasetSummary['sufficiencyStatus'] =
         tradingDays >= MIN_PROMOTION_TRADING_DAYS
           ? 'SUFFICIENT_FOR_PROMOTION'
@@ -867,7 +871,10 @@ export function loadObservedDailyDataset(
           datasetKind,
           available: true,
           promotable:
-            datasetKind === 'observed_daily_adjusted' && tradingDays >= MIN_PROMOTION_TRADING_DAYS,
+            datasetKind === 'observed_daily_adjusted' &&
+            tradingDays >= MIN_PROMOTION_TRADING_DAYS &&
+            allRunsQualityPassed &&
+            assets.length >= MIN_PROMOTION_ASSET_COUNT,
           tradingDays,
           assetCount: assets.length,
           codes: includedCodes,
