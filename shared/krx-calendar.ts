@@ -134,7 +134,7 @@ export const KRX_HISTORICAL_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySe
         ' ',
       ),
     ),
-    2026: holidays,
+    2026: new Set(holidays),
   });
 
 interface ParsedCalendarDay {

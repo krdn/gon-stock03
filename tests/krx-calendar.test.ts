@@ -171,4 +171,13 @@ test('기존 2026 전용 isCalendarSnapshotFresh / isKrxTradingDay / checkCalend
   assert.equal(checkCalendarFreshness('20250604').fresh, false);
   assert.equal(checkCalendarFreshness('20260604').fresh, true);
   assert.equal(checkCalendarFreshness('20270104').fresh, false);
+
+  // [Carbon Minor 2] 2026 과거 스냅샷 Set이 내부 holidays와 참조를 공유하지 않는 방어적 복제임을 검증
+  const mutable2026 = KRX_HISTORICAL_HOLIDAYS_BY_YEAR[2026] as Set<string>;
+  mutable2026.add('0604');
+  try {
+    assert.equal(isKrxTradingDay('20260604'), true, '외부 2026 Set 변이가 기존 isKrxTradingDay 내부 holidays를 오염시켜서는 안 됩니다.');
+  } finally {
+    mutable2026.delete('0604');
+  }
 });

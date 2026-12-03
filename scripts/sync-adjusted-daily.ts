@@ -44,7 +44,8 @@ export const DEFAULT_SYNC_CODES = [
 ] as const;
 
 const DEFAULT_YEARS = 4;
-const MIN_YEARS = 3;
+const MIN_STANDARD_YEARS = 4;
+const MIN_SHORT_YEARS = 1;
 const MAX_YEARS = 5;
 const MAX_DAILY_RANGE_DAYS = 3660;
 const MIN_PROMOTION_TRADING_DAYS = 756;
@@ -86,7 +87,7 @@ export const ADJUSTED_SYNC_PROMOTION_NOTICE =
 
 /** `--dry-run` 읽기 전용 안내 문구. */
 export const ADJUSTED_SYNC_DRY_RUN_NOTE =
-  '쓰기 POST 요청 0건 (수집 계획·기대 거래일 산출 및 GET /api/data/sync · GET /api/research/datasets 조회 전용)';
+  '--dry-run: GET /api/research/datasets 읽기 전용 조회만 수행 (서버·클라이언트 쓰기 0건)';
 
 /** CLI `--help` / `-h` 사용법 안내 문구. */
 export const SYNC_ADJUSTED_DAILY_HELP_TEXT = [
@@ -99,30 +100,32 @@ export const SYNC_ADJUSTED_DAILY_HELP_TEXT = [
   '옵션:',
   `  --base-url <url>                  로컬 백엔드 URL (기본: ${DEFAULT_BASE_URL}, 루프백 http: 포트 ${DEFAULT_BACKEND_PORT}~65535만 허용)`,
   `  --codes <csv>                     수집 종목 6자리 영숫자 CSV (기본: ${DEFAULT_SYNC_CODES.join(',')}, 069500 항상 선행)`,
-  `  --years <3..5>                    --from 미지정 시 수집 연수 (기본: ${DEFAULT_YEARS}, 2022년 이후·최대 3660일 제한 준수)`,
+  `  --years <4..5>                    --from 미지정 시 수집 연수 (기본: ${DEFAULT_YEARS}, 표준 4~5년 / --allow-short 시 1~5년; 3년은 ~730거래일로 --allow-short 필요)`,
   '  --from <YYYYMMDD>                 수집 시작일 (선택, 2022~2026 커버 범위)',
   '  --to <YYYYMMDD>                   수집 종료일 (선택, 기본: 15:45 KST 이전 직전 거래일 / 이후 당일 또는 최근 거래일)',
   `  --kis-lock-path <path>            KIS 직렬화 락 경로 (기본: ${DEFAULT_KIS_LOCK_PATH}, .lock 전용)`,
   '  --autopilot-lock-path <path>      연구 자동화 상호 배제 락 경로 (기본: <cwd>/.local/research-autopilot.lock, .lock 전용)',
   `  --step-delay-ms <ms>              페이지 스텝 간 지연 ms (기본: ${DEFAULT_STEP_DELAY_MS}, 0 허용)`,
   `  --max-steps-per-symbol <n>        종목당 최대 스텝 상한 (기본: ${DEFAULT_MAX_STEPS_PER_SYMBOL})`,
-  '  --allow-short                     756거래일 미만 구간 수집 허용 (테스트·부분 검증용)',
+  '  --allow-short                     756거래일 미만 구간 및 --years 1..3 허용 (테스트·부분 검증용, COMPLETED_PARTIAL_SCOPE 반환)',
   `  --dry-run                         ${ADJUSTED_SYNC_DRY_RUN_NOTE}`,
   '  --json                            기계 판독 JSON 리포트 출력',
   '  -h, --help                        이 도움말을 출력하고 종료 (네트워크·파일 접근 0건)',
   '',
   '종료 코드:',
-  '  0   정상 완료(COMPLETED), DRY_RUN_OK, 자정 가드 스킵(SKIPPED_NEAR_MIDNIGHT), 락 점유 스킵(SKIPPED_LOCK_HELD), 도움말',
-  '  1   일부 종목 실패(PARTIAL), 기준 종목 캘린더 불일치 중단(FAILED_REFERENCE_CALENDAR_MISMATCH) 또는 실행 오류',
+  '  0   정상 완료(COMPLETED), 부분·단기 완료(COMPLETED_PARTIAL_SCOPE), DRY_RUN_OK, 락 점유 스킵(SKIPPED_LOCK_HELD), 도움말',
+  '  1   일부 종목 실패 또는 승격 기준 미달(PARTIAL), 기준 종목 캘린더 불일치 중단(FAILED_REFERENCE_CALENDAR_MISMATCH) 또는 실행 오류',
   '  2   CLI 옵션·보안 경계·캘린더 기간 검증 실패',
-  '  75  장후 동기화 실행 중(SKIPPED_SYNC_RUNNING) 또는 로컬 백엔드 미기동(SKIPPED_SERVER_UNAVAILABLE)',
+  '  75  자정 경계 중단(SKIPPED_NEAR_MIDNIGHT / ABORTED_MIDNIGHT_ROLLOVER), 장후 동기화 충돌(SKIPPED_SYNC_RUNNING), 백엔드 미기동(SKIPPED_SERVER_UNAVAILABLE)',
 ].join('\n');
 
 export type SyncDailyStatus =
   | 'COMPLETED'
+  | 'COMPLETED_PARTIAL_SCOPE'
   | 'PARTIAL'
   | 'DRY_RUN_OK'
   | 'SKIPPED_NEAR_MIDNIGHT'
+  | 'ABORTED_MIDNIGHT_ROLLOVER'
   | 'SKIPPED_LOCK_HELD'
   | 'SKIPPED_SYNC_RUNNING'
   | 'SKIPPED_SERVER_UNAVAILABLE'
@@ -190,6 +193,7 @@ export interface SyncDailyReport {
   generatedAt: string;
   baseUrl: string;
   status: SyncDailyStatus;
+  promotionReady: boolean;
   detail: string;
   promotionNotice: string;
   dryRun: boolean;
@@ -242,6 +246,23 @@ class DailyApiClientError extends Error {
   }
 }
 
+/** 자정 경계·롤오버 감지 시 전체 수집 루프를 즉시 중단하기 위한 내부 제어 예외. */
+class AbortSyncLoopError extends Error {
+  readonly status: 'SKIPPED_NEAR_MIDNIGHT' | 'ABORTED_MIDNIGHT_ROLLOVER';
+  readonly exitCode: number;
+
+  constructor(
+    status: 'SKIPPED_NEAR_MIDNIGHT' | 'ABORTED_MIDNIGHT_ROLLOVER',
+    message: string,
+    exitCode = EX_TEMPFAIL,
+  ) {
+    super(message);
+    this.name = 'AbortSyncLoopError';
+    this.status = status;
+    this.exitCode = exitCode;
+  }
+}
+
 interface KstClockParts {
   ymd: string;
   year: number;
@@ -285,6 +306,42 @@ export function getKstClockParts(date: Date = new Date()): KstClockParts {
 /** 서울 시각이 23:55 KST 이상(자정 경계 captureDate 롤오버 위험 구간)인지 반환한다. */
 export function isNearKstMidnight(date: Date = new Date()): boolean {
   return getKstClockParts(date).totalMinutes >= MIDNIGHT_GUARD_MINUTES;
+}
+
+export type MidnightSafetyCheckResult =
+  | { ok: true }
+  | {
+      ok: false;
+      status: 'ABORTED_MIDNIGHT_ROLLOVER' | 'SKIPPED_NEAR_MIDNIGHT';
+      exitCode: number;
+      reason: string;
+    };
+
+/**
+ * 실행 진입·매 종목 시작 POST·매 step POST 직전 KST 자정 경계(23:55) 및 captureDate 롤오버를 검사한다.
+ */
+export function checkMidnightSafety(
+  nowFn: () => Date,
+  runCaptureDate: string,
+): MidnightSafetyCheckResult {
+  const current = getKstClockParts(nowFn());
+  if (current.ymd !== runCaptureDate) {
+    return {
+      ok: false,
+      status: 'ABORTED_MIDNIGHT_ROLLOVER',
+      exitCode: EX_TEMPFAIL,
+      reason: `서울 날짜가 수집 기준일(${runCaptureDate})에서 ${current.ymd}로 변경되어 captureDate 롤오버 방지를 위해 즉시 중단합니다(종료 코드 ${EX_TEMPFAIL}).`,
+    };
+  }
+  if (current.hour === 23 && current.minute >= 55) {
+    return {
+      ok: false,
+      status: 'SKIPPED_NEAR_MIDNIGHT',
+      exitCode: EX_TEMPFAIL,
+      reason: `서울 시각이 ${String(current.hour).padStart(2, '0')}:${String(current.minute).padStart(2, '0')} KST(23:55 KST 이상)이므로 captureDate 롤오버 방지를 위해 즉시 중단합니다(종료 코드 ${EX_TEMPFAIL}).`,
+    };
+  }
+  return { ok: true };
 }
 
 /** `YYYYMMDD` 문자열이 실제 유효한 달력 날짜인지 엄격 검사한다. */
@@ -707,11 +764,17 @@ export function parseSyncDailyArgs(
       const val = takeValue(arg, i);
       i += 1;
       if (!/^\d+$/.test(val)) {
-        throw new SyncDailyCliError('INVALID_YEARS', `--years는 ${MIN_YEARS}~${MAX_YEARS} 사이의 정수여야 합니다: ${val}`);
+        throw new SyncDailyCliError(
+          'INVALID_YEARS',
+          `--years는 정수여야 합니다(표준 ${MIN_STANDARD_YEARS}~${MAX_YEARS}, --allow-short 시 ${MIN_SHORT_YEARS}~${MAX_YEARS}): ${val}`,
+        );
       }
       const parsed = Number(val);
-      if (!Number.isInteger(parsed) || parsed < MIN_YEARS || parsed > MAX_YEARS) {
-        throw new SyncDailyCliError('INVALID_YEARS', `--years는 ${MIN_YEARS}~${MAX_YEARS} 사이의 정수여야 합니다: ${val}`);
+      if (!Number.isInteger(parsed) || parsed < MIN_SHORT_YEARS || parsed > MAX_YEARS) {
+        throw new SyncDailyCliError(
+          'INVALID_YEARS',
+          `--years는 ${MIN_SHORT_YEARS}~${MAX_YEARS} 사이의 정수여야 합니다: ${val}`,
+        );
       }
       years = parsed;
       continue;
@@ -771,6 +834,13 @@ export function parseSyncDailyArgs(
       continue;
     }
     throw new SyncDailyCliError('UNKNOWN_ARG', `지원하지 않는 CLI 옵션입니다: ${arg}`);
+  }
+
+  if (!allowShort && years < MIN_STANDARD_YEARS) {
+    throw new SyncDailyCliError(
+      'INVALID_YEARS',
+      `표준 모드에서 --years는 ${MIN_STANDARD_YEARS}~${MAX_YEARS}만 허용됩니다(입력: ${years}; 3년 이하는 756거래일 미만이므로 --allow-short가 필요합니다).`,
+    );
   }
 
   const baseUrl = validateLoopbackDailyBaseUrl(baseUrlRaw);
@@ -889,7 +959,7 @@ async function acquireKernelSocketMutex(
 ): Promise<{ close: () => Promise<void> } | null> {
   const hash = createHash('sha256').update(resolvedLockPath).digest('hex').slice(0, 32);
   const isLinux = process.platform === 'linux';
-  const socketPath = isLinux ? `\0${socketPrefix}-${hash}` : `${resolvedLockPath}.sock`;
+  const UNIX_SOCKET_PATH = isLinux ? `\0${socketPrefix}-${hash}` : `${resolvedLockPath}.sock`;
 
   return await new Promise<{ close: () => Promise<void> } | null>((resolvePromise, rejectPromise) => {
     const srv = createServer();
@@ -905,7 +975,7 @@ async function acquireKernelSocketMutex(
     };
 
     srv.once('error', onError);
-    srv.listen(socketPath, () => {
+    srv.listen(UNIX_SOCKET_PATH, () => {
       srv.removeListener('error', onError);
       resolvePromise({
         async close() {
@@ -913,7 +983,7 @@ async function acquireKernelSocketMutex(
             srv.close(() => done());
           });
           if (!isLinux) {
-            await unlink(socketPath).catch(() => {});
+            await unlink(UNIX_SOCKET_PATH).catch(() => {});
           }
         },
       });
@@ -1109,28 +1179,65 @@ async function dailyApiRequest<T>(
     );
   }
 
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    parsed = (await response.json()) as Record<string, unknown>;
-  } catch {
-    parsed = null;
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  const isJsonContentType = contentType.includes('application/json');
+
+  let parsedRaw: unknown = null;
+  let jsonParseOk = false;
+  if (isJsonContentType) {
+    try {
+      parsedRaw = await response.json();
+      jsonParseOk = true;
+    } catch {
+      parsedRaw = null;
+      jsonParseOk = false;
+    }
   }
+
+  const parsedObject =
+    jsonParseOk && parsedRaw !== null && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)
+      ? (parsedRaw as Record<string, unknown>)
+      : null;
 
   if (!response.ok) {
     const code =
-      parsed && typeof parsed.reasonCode === 'string'
-        ? parsed.reasonCode
-        : parsed && typeof parsed.code === 'string'
-          ? parsed.code
+      parsedObject && typeof parsedObject.reasonCode === 'string'
+        ? parsedObject.reasonCode
+        : parsedObject && typeof parsedObject.code === 'string'
+          ? parsedObject.code
           : `HTTP_${response.status}`;
     const message =
-      parsed && typeof parsed.error === 'string'
-        ? parsed.error
+      parsedObject && typeof parsedObject.error === 'string'
+        ? parsedObject.error
         : `로컬 API 오류 (HTTP ${response.status})`;
     throw new DailyApiClientError(response.status, code, message, false);
   }
 
-  return { status: response.status, data: parsed as T };
+  if (!isJsonContentType) {
+    throw new DailyApiClientError(
+      response.status,
+      'INVALID_CONTENT_TYPE',
+      `로컬 API가 JSON이 아닌 응답을 반환했습니다(content-type: ${contentType || '없음'}).`,
+      false,
+    );
+  }
+
+  if (!parsedObject) {
+    throw new DailyApiClientError(
+      response.status,
+      'INVALID_JSON_RESPONSE',
+      '로컬 API가 유효한 JSON 객체를 반환하지 않았습니다.',
+      false,
+    );
+  }
+
+  return { status: response.status, data: parsedObject as T };
+}
+
+function isSyncConflictApiError(err: unknown): err is DailyApiClientError {
+  if (!(err instanceof DailyApiClientError)) return false;
+  if (err.status !== 409) return false;
+  return err.code === 'COLLECTION_ACTIVE' || /장후\s*시세|동기화/.test(err.message);
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -1202,8 +1309,18 @@ async function collectSingleSymbol(
     expectedDates: string[];
     stepDelayMs: number;
     maxStepsPerSymbol: number;
+    nowFn: () => Date;
+    runCaptureDate: string;
   },
 ): Promise<CollectSingleSymbolOutcome> {
+  const assertMidnightSafe = () => {
+    const check = checkMidnightSafety(params.nowFn, params.runCaptureDate);
+    if (!check.ok) {
+      throw new AbortSyncLoopError(check.status, check.reason, check.exitCode);
+    }
+  };
+
+  assertMidnightSafe();
   const startRes = await callApi<DailyRunResponse>('POST', '/api/data/daily', {
     id: params.runId,
     code: params.code,
@@ -1231,6 +1348,7 @@ async function collectSingleSymbol(
     if (stepCount > 0 && params.stepDelayMs > 0) {
       await sleepMs(params.stepDelayMs);
     }
+    assertMidnightSafe();
     stepCount += 1;
     const stepRes = await callApi<DailyRunResponse>('POST', '/api/data/daily/step', {
       id: params.runId,
@@ -1284,6 +1402,7 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
   }
 
   const nowFn = opts.now ?? (() => new Date());
+  const runCaptureDate = getKstClockParts(nowFn()).ymd;
   const reqTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const notes: string[] = [];
   if (opts.allowShort && opts.expectedDates.length < MIN_PROMOTION_TRADING_DAYS) {
@@ -1302,6 +1421,7 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     status: SyncDailyStatus;
     detail: string;
     exitCode: number;
+    promotionReady?: boolean;
     errorCode?: string | null;
     errorMessage?: string | null;
   }): SyncDailyReport => ({
@@ -1309,12 +1429,13 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     generatedAt: nowFn().toISOString(),
     baseUrl,
     status: patch.status,
+    promotionReady: patch.promotionReady ?? false,
     detail: patch.detail,
     promotionNotice: ADJUSTED_SYNC_PROMOTION_NOTICE,
     dryRun: opts.dryRun,
     from: opts.from,
     to: opts.to,
-    captureDate: opts.captureDate,
+    captureDate: runCaptureDate,
     years: opts.years,
     calendarSource,
     calendarVersion: KRX_HISTORICAL_CALENDAR_VERSION,
@@ -1337,26 +1458,26 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     dailyApiRequest<T>(baseUrl, method, apiPath, { body, requestTimeoutMs: reqTimeoutMs });
 
   // 1) KST 자정 경계 가드(23:55 KST 이상이면 쓰기 없이 즉시 종료, --dry-run 제외)
-  if (!opts.dryRun && isNearKstMidnight(nowFn())) {
-    return buildReport({
-      status: 'SKIPPED_NEAR_MIDNIGHT',
-      detail:
-        '서울 시각이 23:55 KST 이상이므로 captureDate 자정 롤오버 방지를 위해 쓰기 없이 즉시 종료합니다.',
-      exitCode: EX_OK,
-    });
+  if (!opts.dryRun) {
+    const initialMidnight = checkMidnightSafety(nowFn, runCaptureDate);
+    if (!initialMidnight.ok) {
+      return buildReport({
+        status: initialMidnight.status,
+        detail: initialMidnight.reason,
+        exitCode: initialMidnight.exitCode,
+      });
+    }
   }
 
-  // 2) --dry-run 경로: 읽기 GET 조회 2건만 수행하고 쓰기 POST 0건으로 종료
+  // 2) --dry-run 경로: 순수 readOnly GET /api/research/datasets만 조회 (서버·클라이언트 쓰기 0건)
   if (opts.dryRun) {
     notes.push(ADJUSTED_SYNC_DRY_RUN_NOTE);
     try {
-      const syncRes = await callApi<SyncInventoryResponse>('GET', '/api/data/sync');
-      syncRunning = isSyncInventoryRunning(syncRes.data);
       const dsRes = await callApi<DatasetsResponse>('GET', '/api/research/datasets');
       observedBefore = extractObservedDataset(dsRes.data);
       return buildReport({
         status: 'DRY_RUN_OK',
-        detail: `드라이런 확인 완료: 대상 ${codes.length}종목 (${opts.from}~${opts.to}, 기대 ${opts.expectedDates.length}거래일, syncRunning=${String(syncRunning)}). ${ADJUSTED_SYNC_DRY_RUN_NOTE}`,
+        detail: `드라이런 확인 완료: 대상 ${codes.length}종목 (${opts.from}~${opts.to}, 기대 ${opts.expectedDates.length}거래일). ${ADJUSTED_SYNC_DRY_RUN_NOTE}`,
         exitCode: EX_OK,
       });
     } catch (err) {
@@ -1429,7 +1550,7 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
       opts.from,
       opts.to,
       'adjusted',
-      opts.captureDate,
+      runCaptureDate,
     );
     const refOutcome = await collectSingleSymbol(callApi, {
       code: refCode,
@@ -1439,6 +1560,8 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
       expectedDates: opts.expectedDates,
       stepDelayMs: opts.stepDelayMs,
       maxStepsPerSymbol: opts.maxStepsPerSymbol,
+      nowFn,
+      runCaptureDate,
     });
 
     if (refOutcome.error || !refOutcome.run || !refOutcome.run.coverageComplete) {
@@ -1518,29 +1641,13 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
 
     // 6) 2단계: 나머지 종목 순차 수집
     for (const code of codes.slice(1)) {
-      if (isNearKstMidnight(nowFn())) {
-        notes.push(
-          `서울 시각이 23:55 KST 경계에 도달해 ${code}부터 남은 종목 수집을 안전 중단했습니다.`,
+      const midnightCheck = checkMidnightSafety(nowFn, runCaptureDate);
+      if (!midnightCheck.ok) {
+        throw new AbortSyncLoopError(
+          midnightCheck.status,
+          midnightCheck.reason,
+          midnightCheck.exitCode,
         );
-        symbols.push({
-          code,
-          runId: buildDeterministicUuid(
-            'sync-adjusted-daily',
-            code,
-            opts.from,
-            opts.to,
-            'adjusted',
-            opts.captureDate,
-          ),
-          isReference: false,
-          status: 'failed',
-          qualityState: 'pending',
-          coverageComplete: false,
-          barsCount: 0,
-          pages: 0,
-          error: 'SKIPPED_NEAR_MIDNIGHT',
-        });
-        continue;
       }
 
       const runId = buildDeterministicUuid(
@@ -1549,7 +1656,7 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
         opts.from,
         opts.to,
         'adjusted',
-        opts.captureDate,
+        runCaptureDate,
       );
       try {
         const outcome = await collectSingleSymbol(callApi, {
@@ -1560,6 +1667,8 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
           expectedDates: opts.expectedDates,
           stepDelayMs: opts.stepDelayMs,
           maxStepsPerSymbol: opts.maxStepsPerSymbol,
+          nowFn,
+          runCaptureDate,
         });
         const qState = outcome.run?.quality?.state ?? 'failed';
         const passed =
@@ -1580,6 +1689,14 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
             (passed ? null : `수집 품질 상태가 passed가 아닙니다(현재: ${qState}).`),
         });
       } catch (err) {
+        // 자정 롤오버/근접 중단, 409 장후 동기화 충돌, 연결 단절은 즉시 전체 루프를 중단한다.
+        if (
+          err instanceof AbortSyncLoopError ||
+          isSyncConflictApiError(err) ||
+          (err instanceof DailyApiClientError && err.isConnectionError)
+        ) {
+          throw err;
+        }
         const errMsg = err instanceof Error ? err.message : String(err);
         symbols.push({
           code,
@@ -1602,18 +1719,48 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     const allSymbolsPassed =
       symbols.length === codes.length &&
       symbols.every((s) => s.status === 'passed' && s.qualityState === 'passed');
-    const observedReady =
-      observedAfter !== null &&
-      observedAfter.datasetKind === 'observed_daily_adjusted' &&
-      observedAfter.tradingDays >= MIN_PROMOTION_TRADING_DAYS &&
-      observedAfter.assetCount >= MIN_PROMOTION_ASSET_COUNT;
+    const isStandardPromotionScope =
+      !opts.allowShort && codes.length >= MIN_PROMOTION_ASSET_COUNT;
 
-    if (allSymbolsPassed && observedAfter !== null && observedReady) {
+    if (isStandardPromotionScope) {
+      const observedPromotionReady =
+        observedAfter !== null &&
+        observedAfter.datasetKind === 'observed_daily_adjusted' &&
+        observedAfter.tradingDays >= MIN_PROMOTION_TRADING_DAYS &&
+        observedAfter.assetCount >= MIN_PROMOTION_ASSET_COUNT &&
+        observedAfter.promotable === true;
+
+      if (allSymbolsPassed && observedAfter !== null && observedPromotionReady) {
+        return buildReport({
+          status: 'COMPLETED',
+          promotionReady: true,
+          detail:
+            `장기 수정주가 수집 완료: ${symbols.length}/${codes.length}종목 passed, ` +
+            `observed-daily-local=${observedAfter.datasetKind} (${observedAfter.tradingDays}거래일 × ${observedAfter.assetCount}종목, promotable=true).`,
+          exitCode: EX_OK,
+        });
+      }
+
+      const passedCount = symbols.filter((s) => s.status === 'passed').length;
       return buildReport({
-        status: 'COMPLETED',
+        status: 'PARTIAL',
+        promotionReady: false,
         detail:
-          `장기 수정주가 수집 완료: ${symbols.length}/${codes.length}종목 passed, ` +
-          `observed-daily-local=${observedAfter.datasetKind} (${observedAfter.tradingDays}거래일 × ${observedAfter.assetCount}종목, promotable=${String(observedAfter.promotable)}).`,
+          `장기 수정주가 부분 완료/승격 준비 기준 미충족: ${passedCount}/${codes.length}종목 passed, ` +
+          `observed-daily-local=${observedAfter ? `${observedAfter.datasetKind}(${observedAfter.tradingDays}일/${observedAfter.assetCount}종목/promotable=${String(observedAfter.promotable)})` : '없음'}.`,
+        exitCode: EX_FAIL,
+      });
+    }
+
+    const observedAdjustedReady =
+      observedAfter !== null && observedAfter.datasetKind === 'observed_daily_adjusted';
+    if (allSymbolsPassed && observedAfter !== null && observedAdjustedReady) {
+      return buildReport({
+        status: 'COMPLETED_PARTIAL_SCOPE',
+        promotionReady: false,
+        detail:
+          `부분/단기 범위 수정주가 수집 완료: ${symbols.length}/${codes.length}종목 passed, ` +
+          `observed-daily-local=${observedAfter.datasetKind} (${observedAfter.tradingDays}거래일 × ${observedAfter.assetCount}종목, promotionReady=false).`,
         exitCode: EX_OK,
       });
     }
@@ -1621,12 +1768,32 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     const passedCount = symbols.filter((s) => s.status === 'passed').length;
     return buildReport({
       status: 'PARTIAL',
+      promotionReady: false,
       detail:
-        `장기 수정주가 부분 완료/기준 미충족: ${passedCount}/${codes.length}종목 passed, ` +
+        `부분/단기 범위 수정주가 수집 일부 실패: ${passedCount}/${codes.length}종목 passed, ` +
         `observed-daily-local=${observedAfter ? `${observedAfter.datasetKind}(${observedAfter.tradingDays}일/${observedAfter.assetCount}종목)` : '없음'}.`,
       exitCode: EX_FAIL,
     });
   } catch (err) {
+    if (err instanceof AbortSyncLoopError) {
+      return buildReport({
+        status: err.status,
+        detail: err.message,
+        errorCode: err.status,
+        errorMessage: err.message,
+        exitCode: err.exitCode,
+      });
+    }
+    if (isSyncConflictApiError(err)) {
+      syncRunning = true;
+      return buildReport({
+        status: 'SKIPPED_SYNC_RUNNING',
+        detail: `수집 도중 장후 시세 동기화 충돌(${err.code})이 감지되어 나머지 종목 호출 없이 즉시 중단합니다(종료 코드 ${EX_TEMPFAIL}): ${err.message}`,
+        errorCode: err.code,
+        errorMessage: err.message,
+        exitCode: EX_TEMPFAIL,
+      });
+    }
     if (err instanceof DailyApiClientError && err.isConnectionError) {
       return buildReport({
         status: 'SKIPPED_SERVER_UNAVAILABLE',
