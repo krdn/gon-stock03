@@ -8,7 +8,7 @@ import { krxHours, sessionBounds, type ExchangeNotice } from '../shared/trading-
 import { createDecipheriv, createHash, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { z } from 'zod';
-import { Store } from './store.ts';
+import { isSqliteBusyError, Store } from './store.ts';
 import { PaperBroker } from './paper.ts';
 import { KisNotSent } from './kis.ts';
 import { record, signal } from './engine.ts';
@@ -551,7 +551,15 @@ export class Realtime {
     this.quoteTime = 0;
     this.invalidate('자율 운용 실시간 수신 정지 · REST 대조 필요');
     this.state.phase = 'stopped';
-    if (wasStarted) this.event('KIS 실시간 수신 정지', this.state.message);
+    if (wasStarted) {
+      try {
+        this.store.withBusyTimeoutCap(50, () => {
+          this.event('KIS 실시간 수신 정지', this.state.message);
+        });
+      } catch {
+        // SQLite 잠금 경합 중에도 소켓 분리 및 소유권 해제는 예외 없이 완료한다.
+      }
+    }
   }
   autopilotTick(code: string): AutopilotRealtimeTick | null {
     if (
@@ -623,7 +631,13 @@ export class Realtime {
   status(): RealtimeStatus {
     const age = this.now() - this.quoteTime;
     const fresh = !this.stopped && this.quoteTime > 0 && age >= 0 && age <= (this.paper.timingPolicy?.quoteSeconds ?? 5) * 1000 && this.sessionOpen();
-    const ordersAllowed = this.state.phase === 'ready' && fresh && this.reconciledRevision === this.revision && !this.store.read().risk.halted;
+    let riskHalted = true;
+    try {
+      riskHalted = this.store.read().risk.halted;
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+    }
+    const ordersAllowed = this.state.phase === 'ready' && fresh && this.reconciledRevision === this.revision && !riskHalted;
     return { ...this.state, quoteSeconds:this.paper.timingPolicy?.quoteSeconds ?? 5, required: this.required, fresh, ordersAllowed, message: this.state.phase === 'ready' && !ordersAllowed ? '신규 주문 차단 · 시세 지연/장외 또는 긴급정지를 확인하세요.' : this.state.message };
   }
   private event(title: string, message: string, level: 'info' | 'warning' = 'warning') {
@@ -724,6 +738,25 @@ export class Realtime {
     this.owner = null;
     this.autopilotOwnerGen = null;
     this.quoteTime = 0; this.invalidate('실시간 중단 · REST 대조 필요 · 자동 거래 재개 없음'); this.state.phase = 'stopped';
+    if (force) {
+      try {
+        this.store.withBusyTimeoutCap(50, () => {
+          this.pauseStrategies();
+        });
+      } catch {
+        // 강제 정지 중 저장소 잠금이 발생하더라도 소켓·소유권 해제는 유지한다.
+      }
+      if (wasStarted) {
+        try {
+          this.store.withBusyTimeoutCap(50, () => {
+            this.event('KIS 실시간 수신 정지', this.state.message);
+          });
+        } catch {
+          // 강제 정지 중 이벤트 기록 실패는 격리한다.
+        }
+      }
+      return;
+    }
     this.pauseStrategies();
     if (wasStarted) this.event('KIS 실시간 수신 정지', this.state.message);
   }

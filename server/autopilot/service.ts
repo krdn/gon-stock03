@@ -6,6 +6,7 @@ import {
   AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LEDGER_HARD_CAP,
   AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+  DEFAULT_PAPER_AUTOPILOT_POLICY,
   paperAutopilotArmInputSchema,
   paperAutopilotDisarmInputSchema,
   paperAutopilotPolicyUpdateInputSchema,
@@ -28,7 +29,7 @@ import type { MarketDataSync } from '../market-sync.ts';
 import { seoulDay } from '../morning.ts';
 import { AUTOPILOT_SUBMIT_CAPABILITY, type AutopilotSubmitContext, type PaperBroker } from '../paper.ts';
 import type { AutopilotRealtimeTick, Realtime } from '../realtime.ts';
-import type { Store } from '../store.ts';
+import { isSqliteBusyError, type Store } from '../store.ts';
 import {
   computeAutopilotSignalKey,
   planAutopilotBuyOrder,
@@ -179,6 +180,21 @@ export class PaperAutopilot {
   private inFlightSignalKeys = new Set<string>();
   private shadowRecordedKeys = new Set<string>();
   private blockedAlertCooldownUntil = new Map<string, number>();
+  private inMemoryUnverifiedKeys = new Set<string>();
+  private pendingBaselinePersist = new Map<
+    string,
+    { account: string; day: string; reason: string; updatedAt: string }
+  >();
+  private pendingPostOpenRecheck = new Map<
+    string,
+    { account: string; day: string; atMs: number; reasonOverride?: string | null }
+  >();
+  private pendingArmedStatePersist: { armed: boolean; armedAt: string | null } | null = null;
+  private pendingEvents: Array<{ account: string; event: PaperAutopilotEvent }> = [];
+  private lastKnownConfig: { revision: number; policy: PaperAutopilotPolicy } = {
+    revision: 1,
+    policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
+  };
 
   constructor(options: PaperAutopilotOptions) {
     this.store = options.store;
@@ -267,11 +283,100 @@ export class PaperAutopilot {
       title: this.sanitizeText(title).slice(0, 160),
       detail: this.sanitizeText(detail).slice(0, 600),
     };
+    const account = this.accountKey();
     try {
-      this.store.appendAutopilotEvent(this.accountKey(), event);
-    } catch {
-      // 이벤트 기록 실패로 보호 동작이 중단되지 않도록 격리
+      this.store.appendAutopilotEvent(account, event);
+    } catch (err) {
+      if (isSqliteBusyError(err)) {
+        if (this.pendingEvents.length >= 32) {
+          this.pendingEvents.shift();
+        }
+        this.pendingEvents.push({ account, event });
+      }
+      // 이벤트 기록 실패로 보호·정지 동작이 중단되지 않도록 격리
     }
+  }
+
+  /**
+   * 직전 정지·감시 경로에서 `SQLITE_BUSY` 잠금 경합으로 보류된 DB 영속화 작업이 남아 있으면
+   * 잠금이 해제된 다음 틱·호출에서 순서대로 완료한다. 여전히 잠금 중이면 예외 없이 보류 상태를 유지한다.
+   */
+  private tryFlushPendingPersistence(): void {
+    if (
+      this.pendingBaselinePersist.size === 0 &&
+      this.pendingPostOpenRecheck.size === 0 &&
+      this.pendingArmedStatePersist === null &&
+      this.pendingEvents.length === 0
+    ) {
+      return;
+    }
+    this.store.withBusyTimeoutCap(50, () => {
+      for (const [key, recheck] of [...this.pendingPostOpenRecheck.entries()]) {
+        try {
+          const existing = this.store.autopilotBaselineState(recheck.account, recheck.day);
+          if (existing?.unverified === true) {
+            this.inMemoryUnverifiedKeys.add(key);
+            this.pendingPostOpenRecheck.delete(key);
+            continue;
+          }
+          if (
+            !this.inMemoryUnverifiedKeys.has(key) &&
+            this.resolveVerifiedOpeningBaseline(recheck.account, recheck.day) !== null
+          ) {
+            this.pendingPostOpenRecheck.delete(key);
+            continue;
+          }
+          const reason =
+            recheck.reasonOverride ??
+            'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.';
+          const updatedAt = new Date(recheck.atMs).toISOString();
+          this.inMemoryUnverifiedKeys.add(key);
+          this.pendingBaselinePersist.set(key, {
+            account: recheck.account,
+            day: recheck.day,
+            reason,
+            updatedAt,
+          });
+          this.pendingPostOpenRecheck.delete(key);
+        } catch {
+          return;
+        }
+      }
+
+      for (const [key, item] of [...this.pendingBaselinePersist.entries()]) {
+        try {
+          this.store.saveAutopilotBaselineState(item.account, item.day, {
+            unverified: true,
+            preOpenVerified: false,
+            reason: item.reason,
+            updatedAt: item.updatedAt,
+          });
+          this.pendingBaselinePersist.delete(key);
+        } catch {
+          return;
+        }
+      }
+
+      if (this.pendingArmedStatePersist !== null) {
+        try {
+          const target = this.pendingArmedStatePersist;
+          this.store.setAutopilotArmedState(target.armed, target.armedAt);
+          this.pendingArmedStatePersist = null;
+        } catch {
+          return;
+        }
+      }
+
+      while (this.pendingEvents.length > 0) {
+        const head = this.pendingEvents[0];
+        try {
+          this.store.appendAutopilotEvent(head.account, head.event);
+          this.pendingEvents.shift();
+        } catch {
+          return;
+        }
+      }
+    });
   }
 
   private recordThrottledOrderBlocked(params: {
@@ -308,41 +413,132 @@ export class PaperAutopilot {
     return Number.isFinite(cutoffMs) && atMs >= cutoffMs;
   }
 
+  private persistUnverifiedBaselineState(
+    account: string,
+    dayIso: string,
+    atMs: number,
+    reasonOverride?: string | null,
+    useShortBusyTimeout = false,
+  ): void {
+    if (account === 'unconfigured') return;
+    const key = `${account}:${dayIso}`;
+    if (this.dayPreOpenVerifiedFor === dayIso) {
+      this.dayPreOpenVerifiedFor = null;
+    }
+    const priorPending = this.pendingBaselinePersist.get(key);
+    const reason =
+      reasonOverride ??
+      priorPending?.reason ??
+      'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.';
+    const updatedAt = new Date(atMs).toISOString();
+    this.inMemoryUnverifiedKeys.add(key);
+    this.pendingBaselinePersist.set(key, {
+      account,
+      day: dayIso,
+      reason,
+      updatedAt,
+    });
+    const writeFn = () => {
+      this.store.saveAutopilotBaselineState(account, dayIso, {
+        unverified: true,
+        preOpenVerified: false,
+        reason,
+        updatedAt,
+      });
+    };
+    try {
+      if (useShortBusyTimeout) {
+        this.store.withBusyTimeoutCap(50, writeFn);
+      } else {
+        writeFn();
+      }
+      this.pendingBaselinePersist.delete(key);
+    } catch (err) {
+      if (!isSqliteBusyError(err)) {
+        throw err;
+      }
+      // SQLITE_BUSY 시 메모리(inMemoryUnverifiedKeys + pendingBaselinePersist)에 Sticky 유지, 잠금 해제 후 다음 틱·호출에서 영속화 완료
+    }
+  }
+
+  private isBaselineUnverifiedForDay(
+    account: string,
+    dayIso: string,
+    atMs = this.now(),
+  ): boolean {
+    this.tryFlushPendingPersistence();
+    const key = `${account}:${dayIso}`;
+    if (this.inMemoryUnverifiedKeys.has(key) || this.pendingPostOpenRecheck.has(key)) {
+      return true;
+    }
+    try {
+      if (this.store.isAutopilotBaselineUnverified(account, dayIso)) {
+        if (this.isPostOpenCutoff(dayIso, atMs)) {
+          this.inMemoryUnverifiedKeys.add(key);
+        }
+        return true;
+      }
+      return false;
+    } catch (err) {
+      if (isSqliteBusyError(err)) {
+        return true;
+      }
+      throw err;
+    }
+  }
+
   /**
    * 무장 상태에서 개장 경계(`>= 09:00 KST`)에 진입·체류 중일 때 검증된 개장 기준자산이 부재하면
    * `autopilot_baseline_state` 행을 절대 `null` 또는 `(0, 0)`으로 방치하지 않고 즉시 `unverified = 1`(sticky)로 영속화한다.
+   * `SQLITE_BUSY` 발생 시 메모리상 미검증 상태를 즉시 강제하고 잠금 해제 후 영속화를 완료한다.
    */
   private ensurePostOpenBaselineStatePersisted(
     account: string,
     dayIso: string,
     atMs: number,
     reasonOverride?: string | null,
+    options?: { shortBusyTimeout?: boolean },
   ): boolean {
     if (account === 'unconfigured' || !this.isPostOpenCutoff(dayIso, atMs)) {
       return false;
     }
-    const existing = this.store.autopilotBaselineState(account, dayIso);
-    if (existing?.unverified === true) {
-      if (this.dayPreOpenVerifiedFor === dayIso) {
-        this.dayPreOpenVerifiedFor = null;
+    const key = `${account}:${dayIso}`;
+    const shortTimeout = options?.shortBusyTimeout === true;
+    try {
+      const existing = this.store.autopilotBaselineState(account, dayIso);
+      if (existing?.unverified === true) {
+        this.inMemoryUnverifiedKeys.add(key);
+        this.pendingBaselinePersist.delete(key);
+        this.pendingPostOpenRecheck.delete(key);
+        if (this.dayPreOpenVerifiedFor === dayIso) {
+          this.dayPreOpenVerifiedFor = null;
+        }
+        return true;
       }
-      return true;
+      if (
+        !this.inMemoryUnverifiedKeys.has(key) &&
+        this.resolveVerifiedOpeningBaseline(account, dayIso) !== null
+      ) {
+        this.pendingPostOpenRecheck.delete(key);
+        return false;
+      }
+    } catch (err) {
+      if (!isSqliteBusyError(err)) {
+        throw err;
+      }
+      if (this.inMemoryUnverifiedKeys.has(key)) {
+        return true;
+      }
+      this.pendingPostOpenRecheck.set(key, {
+        account,
+        day: dayIso,
+        atMs,
+        reasonOverride,
+      });
+      return this.dayPreOpenVerifiedFor !== dayIso;
     }
-    if (this.resolveVerifiedOpeningBaseline(account, dayIso) !== null) {
-      return false;
-    }
-    if (this.dayPreOpenVerifiedFor === dayIso) {
-      this.dayPreOpenVerifiedFor = null;
-    }
-    const reason =
-      reasonOverride ??
-      'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.';
-    this.store.saveAutopilotBaselineState(account, dayIso, {
-      unverified: true,
-      preOpenVerified: false,
-      reason,
-      updatedAt: new Date(atMs).toISOString(),
-    });
+    this.pendingPostOpenRecheck.delete(key);
+    this.persistUnverifiedBaselineState(account, dayIso, atMs, reasonOverride, shortTimeout);
     return true;
   }
 
@@ -360,7 +556,13 @@ export class PaperAutopilot {
       this.phase = 'restricted_disabled';
       return;
     }
-    if (this.store.read().risk.halted) {
+    let riskHalted = false;
+    try {
+      riskHalted = this.store.read().risk.halted;
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+    }
+    if (riskHalted) {
       if (this.armed || this.haltReason !== 'risk_halted') {
         this.haltInternal('risk_halted', '전역 긴급정지(risk.halted)가 활성화되어 자율 모의매매를 즉시 정지했습니다.');
       }
@@ -374,23 +576,27 @@ export class PaperAutopilot {
       );
       return;
     }
-    if (
-      this.armed &&
-      this.store.paperOrders().some((o) => o.status === 'unknown')
-    ) {
+    let hasUnknownOrder = false;
+    if (this.armed) {
+      try {
+        hasUnknownOrder = this.store.paperOrders().some((o) => o.status === 'unknown');
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+      }
+    }
+    if (hasUnknownOrder) {
       this.haltInternal('unknown_order', '응답 불명(unknown) 주문이 감지되어 수동 복구 전까지 자율 운용을 정지했습니다.');
     }
   }
 
   private haltInternal(reason: Exclude<PaperAutopilotHaltReason, null>, detail: string): void {
-    let persistedArmed = false;
-    try {
-      persistedArmed = this.store.autopilotConfig().armed;
-    } catch {
-      // ignore storage read error during emergency halt
-    }
-    const wasArmed = this.armed || this.armInFlight !== null || persistedArmed;
+    const haltNowMs = this.now();
+    const haltDay = seoulDay(haltNowMs);
+    const wasArmedInMemory = this.armed || this.armInFlight !== null || this.phase === 'arming';
+    const priorActiveDay = this.activeDay;
     const prevReason = this.haltReason;
+
+    // 1) 어떠한 DB 읽기·쓰기보다 먼저 최우선으로 세대 증가 · 메모리 정지 전환 · 타이머/큐 정리 · 실시간 소켓 소유권 해제
     ++this.armGeneration;
     this.armInFlight = null;
     this.armed = false;
@@ -401,15 +607,52 @@ export class PaperAutopilot {
     this.wsMode = 'idle';
     this.haltReason = reason;
     this.stopSupervisorTimer();
-    this.realtime.stopAutopilot();
     if (reason === 'risk_halted') {
       this.queue.clearPendingLowerThan(1);
     }
     try {
-      this.store.setAutopilotArmedState(false, null);
+      this.realtime.stopAutopilot();
     } catch {
-      // ignore storage error during emergency halt
+      // 실시간 소켓 해제 후 부수 이벤트 오류는 정지 흐름을 방해하지 않도록 격리
     }
+
+    // 2) 선행 정리 완료 후 DB 영속화를 개별 try/catch로 수행
+    if (wasArmedInMemory) {
+      try {
+        const account = this.accountKey();
+        if (priorActiveDay && priorActiveDay !== haltDay) {
+          this.ensurePostOpenBaselineStatePersisted(account, priorActiveDay, haltNowMs, undefined, {
+            shortBusyTimeout: true,
+          });
+        }
+        this.ensurePostOpenBaselineStatePersisted(account, haltDay, haltNowMs, undefined, {
+          shortBusyTimeout: true,
+        });
+      } catch {
+        // 긴급 정지 중 개장 경계 영속화 실패는 보류 큐로 유지하고 정지를 중단하지 않음
+      }
+    }
+
+    let persistedArmed = false;
+    if (!wasArmedInMemory) {
+      try {
+        persistedArmed = this.store.autopilotConfig().armed;
+      } catch {
+        persistedArmed = false;
+      }
+    }
+    const wasArmed = wasArmedInMemory || persistedArmed;
+
+    this.pendingArmedStatePersist = { armed: false, armedAt: null };
+    try {
+      this.store.withBusyTimeoutCap(50, () => {
+        this.store.setAutopilotArmedState(false, null);
+      });
+      this.pendingArmedStatePersist = null;
+    } catch {
+      // ignore storage error during emergency halt; pendingArmedStatePersist retains unarmed state
+    }
+
     const title = `자율 운용 강제 정지 (${reason})`;
     let hasRecentSameHaltEvent = false;
     try {
@@ -423,7 +666,13 @@ export class PaperAutopilot {
       hasRecentSameHaltEvent = false;
     }
     if (wasArmed || prevReason !== reason || !hasRecentSameHaltEvent) {
-      this.recordEvent('error', 'halted', title, detail);
+      try {
+        this.store.withBusyTimeoutCap(50, () => {
+          this.recordEvent('error', 'halted', title, detail);
+        });
+      } catch {
+        // ignore event persistence error during emergency halt
+      }
     }
   }
 
@@ -462,6 +711,11 @@ export class PaperAutopilot {
   }
 
   close(): void {
+    const closeNowMs = this.now();
+    const closeDay = seoulDay(closeNowMs);
+    const wasActive = this.armed || this.armInFlight !== null || this.phase === 'arming';
+    const priorActiveDay = this.activeDay;
+
     ++this.armGeneration;
     this.armInFlight = null;
     this.stopSupervisorTimer();
@@ -470,7 +724,30 @@ export class PaperAutopilot {
     this.activeDay = null;
     this.dayPreOpenVerifiedFor = null;
     this.wsMode = 'idle';
-    this.realtime.stopAutopilot();
+    if (!this.dedicatedRun && this.phase !== 'halted') {
+      this.phase = 'disarmed';
+    }
+    try {
+      this.realtime.stopAutopilot();
+    } catch {
+      // ignore stopAutopilot secondary error during close
+    }
+
+    if (wasActive) {
+      try {
+        const account = this.accountKey();
+        if (priorActiveDay && priorActiveDay !== closeDay) {
+          this.ensurePostOpenBaselineStatePersisted(account, priorActiveDay, closeNowMs, undefined, {
+            shortBusyTimeout: true,
+          });
+        }
+        this.ensurePostOpenBaselineStatePersisted(account, closeDay, closeNowMs, undefined, {
+          shortBusyTimeout: true,
+        });
+      } catch {
+        // 종료 시 이미 닫혔거나 잠긴 DB 오류는 무시
+      }
+    }
   }
 
   private handleBalanceObserved(connection: ConnectionState): void {
@@ -478,31 +755,66 @@ export class PaperAutopilot {
     if (!account || !connection.balance || !connection.status.complete || connection.status.phase !== 'ready') {
       return;
     }
+    this.tryFlushPendingPersistence();
     const nowMs = this.now();
     const day = seoulDay(nowMs);
     const nowIso = new Date(nowMs).toISOString();
-    const cfg = this.store.autopilotConfig();
-    const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
-    const isPreOpen = !this.isPostOpenCutoff(day, nowMs);
+    try {
+      const cfg = this.store.autopilotConfig();
+      const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
+      const isPreOpen = !this.isPostOpenCutoff(day, nowMs);
+      const memKey = `${account}:${day}`;
 
-    if (isPreOpen && connection.balance.totalEquity > 0 && !this.store.autopilotBaselineState(account, day)?.unverified) {
-      const verifiedCandidate = this.resolveVerifiedOpeningBaseline(account, day);
-      const candidateBaseline = Math.max(connection.balance.totalEquity, verifiedCandidate ?? 0);
-      this.store.saveAutopilotBaselineState(account, day, {
-        unverified: false,
-        preOpenVerified: true,
-        reason: null,
-        updatedAt: nowIso,
-      });
-      const latch = this.store.seedOrRaiseAutopilotBaseline({
+      if (
+        isPreOpen &&
+        connection.balance.totalEquity > 0 &&
+        !this.inMemoryUnverifiedKeys.has(memKey) &&
+        !this.store.autopilotBaselineState(account, day)?.unverified
+      ) {
+        const verifiedCandidate = this.resolveVerifiedOpeningBaseline(account, day);
+        const candidateBaseline = Math.max(connection.balance.totalEquity, verifiedCandidate ?? 0);
+        this.store.saveAutopilotBaselineState(account, day, {
+          unverified: false,
+          preOpenVerified: true,
+          reason: null,
+          updatedAt: nowIso,
+        });
+        const latch = this.store.seedOrRaiseAutopilotBaseline({
+          account,
+          day,
+          currentEquity: connection.balance.totalEquity,
+          candidateBaselineEquity: candidateBaseline,
+          dailyLossLimit: effectiveDailyLoss,
+          nowIso,
+        });
+        if (latch.newlyLocked) {
+          this.recordEvent(
+            'warning',
+            'loss_latched',
+            '일일 손실 한도 영속 래치 잠금',
+            `당일 누적 평가손실이 한도(${effectiveDailyLoss.toLocaleString('ko-KR')}원) 이상에 도달하여 신규 매수를 차단하고 보유 포지션 보호매도만 유지합니다.`,
+          );
+        }
+        return;
+      }
+
+      if (this.armed && this.activeDay === day) {
+        this.ensurePostOpenBaselineStatePersisted(account, day, nowMs);
+      }
+      const verifiedCandidate = this.inMemoryUnverifiedKeys.has(memKey)
+        ? null
+        : this.resolveVerifiedOpeningBaseline(account, day);
+      const allowSeedHere = this.armed && this.activeDay === day;
+      const latch = this.store.observeAutopilotLossLatch(
         account,
         day,
-        currentEquity: connection.balance.totalEquity,
-        candidateBaselineEquity: candidateBaseline,
-        dailyLossLimit: effectiveDailyLoss,
+        connection.balance.totalEquity,
+        effectiveDailyLoss,
         nowIso,
-      });
-      if (latch.newlyLocked) {
+        allowSeedHere,
+        verifiedCandidate ?? undefined,
+      );
+      if (latch?.newlyLocked) {
         this.recordEvent(
           'warning',
           'loss_latched',
@@ -510,30 +822,10 @@ export class PaperAutopilot {
           `당일 누적 평가손실이 한도(${effectiveDailyLoss.toLocaleString('ko-KR')}원) 이상에 도달하여 신규 매수를 차단하고 보유 포지션 보호매도만 유지합니다.`,
         );
       }
-      return;
-    }
-
-    if (this.armed && this.activeDay === day) {
-      this.ensurePostOpenBaselineStatePersisted(account, day, nowMs);
-    }
-    const verifiedCandidate = this.resolveVerifiedOpeningBaseline(account, day);
-    const allowSeedHere = this.armed && this.activeDay === day;
-    const latch = this.store.observeAutopilotLossLatch(
-      account,
-      day,
-      connection.balance.totalEquity,
-      effectiveDailyLoss,
-      nowIso,
-      allowSeedHere,
-      verifiedCandidate ?? undefined,
-    );
-    if (latch?.newlyLocked) {
-      this.recordEvent(
-        'warning',
-        'loss_latched',
-        '일일 손실 한도 영속 래치 잠금',
-        `당일 누적 평가손실이 한도(${effectiveDailyLoss.toLocaleString('ko-KR')}원) 이상에 도달하여 신규 매수를 차단하고 보유 포지션 보호매도만 유지합니다.`,
-      );
+    } catch (err) {
+      if (!isSqliteBusyError(err)) {
+        throw err;
+      }
     }
   }
 
@@ -720,14 +1012,28 @@ export class PaperAutopilot {
     const currentEquity = connection.balance?.totalEquity ?? 0;
     const dayCompact = day.replaceAll('-', '');
 
-    const postRefreshVerified = this.resolveVerifiedOpeningBaseline(account, day);
-    const validVerified = [preRefreshVerified, postRefreshVerified].filter(
-      (v): v is number => v !== null && Number.isFinite(v) && v > 0,
-    );
+    const memUnverified = this.inMemoryUnverifiedKeys.has(`${account}:${day}`);
+    const postRefreshVerified = memUnverified ? null : this.resolveVerifiedOpeningBaseline(account, day);
+    const validVerified = memUnverified
+      ? []
+      : [preRefreshVerified, postRefreshVerified].filter(
+          (v): v is number => v !== null && Number.isFinite(v) && v > 0,
+        );
     const verifiedOpeningCandidate = validVerified.length > 0 ? Math.max(...validVerified) : null;
     const existingLatch = this.store.autopilotLossLatch(account, day) ?? priorLatchBeforeRefresh;
-    const priorBaselineState =
+    const rawPriorBaselineState =
       this.store.autopilotBaselineState(account, day) ?? priorBaselineStateBeforeRefresh;
+    const priorBaselineState = memUnverified
+      ? {
+          unverified: true,
+          preOpenVerified: false,
+          reason:
+            rawPriorBaselineState?.reason ??
+            this.pendingBaselinePersist.get(`${account}:${day}`)?.reason ??
+            null,
+          updatedAt: rawPriorBaselineState?.updatedAt ?? new Date(this.now()).toISOString(),
+        }
+      : rawPriorBaselineState;
     const hasValidPreOpenState =
       priorBaselineState?.preOpenVerified === true &&
       !priorBaselineState.unverified &&
@@ -814,29 +1120,84 @@ export class PaperAutopilot {
 
   /**
    * 읽기 전용 스냅샷(`GET /api/autopilot` · `GET /api/state` 선택 필드).
-   * 외부 KIS 네트워크 호출, DB 쓰기, 소켓 `detach` 등 어떠한 상태 변이 부작용도 수행하지 않는다.
+   * 외부 KIS 네트워크 호출, 소켓 `detach`, 신규 이벤트 생성 등 상태 변이 부작용을 수행하지 않으며,
+   * 이전 정지·감시 경로에서 `SQLITE_BUSY`로 보류된 영속화가 있을 때만 안전하게 완료하고 잠금 중에도 예외 없이 스냅샷을 반환한다.
    */
-  snapshot(): PaperAutopilotSnapshot {
+  snapshot(options?: { skipPendingFlush?: boolean }): PaperAutopilotSnapshot {
+    if (!options?.skipPendingFlush) {
+      this.tryFlushPendingPersistence();
+    }
     const nowMs = this.now();
     const day = seoulDay(nowMs);
-
     const cal = checkCalendarFreshness(day);
-    const cfg = this.store.autopilotConfig();
-    const state = this.store.read();
     const account = this.accountKey();
-    const orders = this.store.paperOrders();
+    const memKey = `${account}:${day}`;
+
+    let cfg: { revision: number; policy: PaperAutopilotPolicy; armed: boolean; armedAt: string | null };
+    try {
+      cfg = this.store.autopilotConfig();
+      this.lastKnownConfig = { revision: cfg.revision, policy: cfg.policy };
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+      cfg = {
+        revision: this.lastKnownConfig.revision,
+        policy: this.lastKnownConfig.policy,
+        armed: this.armed,
+        armedAt: this.armedAt,
+      };
+    }
+
+    let riskState = {
+      maxOrder: cfg.policy.maxOrderAmount,
+      maxPosition: cfg.policy.maxPositionAmount,
+      dailyLoss: cfg.policy.dailyLossLimit,
+      halted: false,
+    };
+    let readBusy = false;
+    try {
+      riskState = this.store.read().risk;
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+      readBusy = true;
+    }
+
+    let orders: PaperOrder[] = [];
+    try {
+      orders = this.store.paperOrders();
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+      readBusy = true;
+    }
+
     const ledgerOrderCount = orders.length;
-    const effectiveMaxOrder = Math.min(cfg.policy.maxOrderAmount, state.risk.maxOrder);
-    const effectiveMaxPosition = Math.min(cfg.policy.maxPositionAmount, state.risk.maxPosition);
-    const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, state.risk.dailyLoss);
+    const effectiveMaxOrder = Math.min(cfg.policy.maxOrderAmount, riskState.maxOrder);
+    const effectiveMaxPosition = Math.min(cfg.policy.maxPositionAmount, riskState.maxPosition);
+    const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, riskState.dailyLoss);
     const effectiveMinCashReservePct = Math.max(
       AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
       cfg.policy.minCashReservePct,
     );
 
-    const latchRow = account !== 'unconfigured' ? this.store.autopilotLossLatch(account, day) : null;
-    const baselineState =
-      account !== 'unconfigured' ? this.store.autopilotBaselineState(account, day) : null;
+    let latchRow: ReturnType<Store['autopilotLossLatch']> = null;
+    let baselineState: ReturnType<Store['autopilotBaselineState']> = null;
+    if (account !== 'unconfigured') {
+      try {
+        latchRow = this.store.autopilotLossLatch(account, day);
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+        readBusy = true;
+      }
+      try {
+        baselineState = this.store.autopilotBaselineState(account, day);
+        if (baselineState?.unverified === true) {
+          this.inMemoryUnverifiedKeys.add(memKey);
+        }
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+        readBusy = true;
+      }
+    }
+
     const hours = krxHours(day, this.notice);
     const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
     const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
@@ -849,18 +1210,58 @@ export class PaperAutopilot {
       isKrxTradingDay(day) &&
       Number.isFinite(openCutoffMs) &&
       nowMs >= openCutoffMs;
-    const intradayMissingVerifiedBaseline =
-      isIntradayOrLater && this.resolveVerifiedOpeningBaseline(account, day) === null;
-    const baselineUnverified = baselineState?.unverified === true || intradayMissingVerifiedBaseline;
+    const inMemoryUnverified =
+      account !== 'unconfigured' &&
+      (this.inMemoryUnverifiedKeys.has(memKey) || this.pendingPostOpenRecheck.has(memKey));
+    let intradayMissingVerifiedBaseline = false;
+    if (isIntradayOrLater) {
+      if (inMemoryUnverified) {
+        intradayMissingVerifiedBaseline = true;
+      } else {
+        try {
+          intradayMissingVerifiedBaseline = this.resolveVerifiedOpeningBaseline(account, day) === null;
+        } catch (err) {
+          if (!isSqliteBusyError(err)) throw err;
+          intradayMissingVerifiedBaseline = true;
+        }
+      }
+    }
+    const baselineUnverified =
+      inMemoryUnverified ||
+      baselineState?.unverified === true ||
+      intradayMissingVerifiedBaseline ||
+      readBusy;
     const currentEquity = this.kis.connection().balance?.totalEquity ?? null;
     const baselineEquity = latchRow?.baselineEquity ?? null;
     const drawdown =
       baselineEquity !== null && currentEquity !== null ? baselineEquity - currentEquity : null;
 
-    const signalBook = account !== 'unconfigured' ? (this.store.autopilotSignalBook(account, day)?.book ?? null) : null;
-    const positions = account !== 'unconfigured' ? this.store.autopilotPositions(account) : [];
-    const dailyClose = account !== 'unconfigured' ? this.store.autopilotDailyClose(account, day) : null;
-    const events = account !== 'unconfigured' ? this.store.autopilotEvents(account) : [];
+    let signalBook: PaperAutopilotSignalBook | null = null;
+    let positions: PaperAutopilotPositionState[] = [];
+    let dailyClose: PaperAutopilotDailyClose | null = null;
+    let events: PaperAutopilotEvent[] = [];
+    if (account !== 'unconfigured') {
+      try {
+        signalBook = this.store.autopilotSignalBook(account, day)?.book ?? null;
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+      }
+      try {
+        positions = this.store.autopilotPositions(account);
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+      }
+      try {
+        dailyClose = this.store.autopilotDailyClose(account, day);
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+      }
+      try {
+        events = this.store.autopilotEvents(account);
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+      }
+    }
     const rtStatus = this.realtime.status();
 
     let projectedArmed = this.armed;
@@ -870,7 +1271,7 @@ export class PaperAutopilot {
     if (this.dedicatedRun) {
       projectedArmed = false;
       phase = 'restricted_disabled';
-    } else if (state.risk.halted) {
+    } else if (riskState.halted) {
       projectedArmed = false;
       phase = 'halted';
       projectedHaltReason = 'risk_halted';
@@ -917,7 +1318,8 @@ export class PaperAutopilot {
           ledgerOrderCount < AUTOPILOT_LEDGER_BUY_CAP &&
           !(latchRow?.locked ?? false) &&
           !baselineUnverified &&
-          !state.risk.halted,
+          !riskState.halted &&
+          !readBusy,
         ledgerProtectiveExitSlotsRemaining: Math.max(0, AUTOPILOT_LEDGER_HARD_CAP - ledgerOrderCount),
       },
       lossLatch: {
@@ -1071,7 +1473,9 @@ export class PaperAutopilot {
     }
     const parsed = paperAutopilotPolicyUpdateInputSchema.parse(rawInput);
     try {
+      this.tryFlushPendingPersistence();
       const updated = this.store.updateAutopilotPolicy(parsed.expectedRevision, parsed.policy);
+      this.lastKnownConfig = { revision: updated.revision, policy: updated.policy };
       if (this.kis.configured()) {
         const account = this.accountKey();
         const day = seoulDay(this.now());
@@ -1136,7 +1540,9 @@ export class PaperAutopilot {
         );
       }
       const parsed = paperAutopilotArmInputSchema.parse(rawInput ?? {});
+      this.tryFlushPendingPersistence();
       const cfg = this.store.autopilotConfig();
+      this.lastKnownConfig = { revision: cfg.revision, policy: cfg.policy };
       if (parsed.expectedRevision !== undefined && parsed.expectedRevision !== cfg.revision) {
         throw new AutopilotHttpError(
           409,
@@ -1239,7 +1645,11 @@ export class PaperAutopilot {
 
   private abortCancelledArmIfNeeded(myGen: number): PaperAutopilotSnapshot | null {
     if (!this.isArmGenCancelled(myGen)) return null;
-    this.realtime.stopAutopilot(myGen);
+    try {
+      this.realtime.stopAutopilot(myGen);
+    } catch {
+      // ignore secondary stop error during cancelled arm cleanup
+    }
     if (!this.armed && this.armInFlight === null) {
       this.stopSupervisorTimer();
     }
@@ -1253,7 +1663,10 @@ export class PaperAutopilot {
     dayCompact: string,
   ): Promise<PaperAutopilotSnapshot> {
     try {
-      const preRefreshVerified = this.resolveVerifiedOpeningBaseline(account, day);
+      this.tryFlushPendingPersistence();
+      const preRefreshVerified = this.inMemoryUnverifiedKeys.has(`${account}:${day}`)
+        ? null
+        : this.resolveVerifiedOpeningBaseline(account, day);
       const priorLatchBeforeRefresh = this.store.autopilotLossLatch(account, day);
       const priorBaselineStateBeforeRefresh = this.store.autopilotBaselineState(account, day);
 
@@ -1312,11 +1725,18 @@ export class PaperAutopilot {
         priorLatchBeforeRefresh,
         priorBaselineStateBeforeRefresh,
       });
-      if (resolvedBase.preOpenVerified || resolvedBase.unverified) {
+      if (resolvedBase.unverified) {
+        this.persistUnverifiedBaselineState(
+          account,
+          day,
+          armNowMs,
+          resolvedBase.unverifiedReason,
+        );
+      } else if (resolvedBase.preOpenVerified) {
         this.store.saveAutopilotBaselineState(account, day, {
-          unverified: resolvedBase.unverified,
-          preOpenVerified: resolvedBase.preOpenVerified,
-          reason: resolvedBase.unverifiedReason,
+          unverified: false,
+          preOpenVerified: true,
+          reason: null,
           updatedAt: armIso,
         });
       }
@@ -1397,12 +1817,12 @@ export class PaperAutopilot {
             priorBaselineStateBeforeRefresh,
           });
           if (resolvedBase.unverified) {
-            this.store.saveAutopilotBaselineState(account, day, {
-              unverified: true,
-              preOpenVerified: false,
-              reason: resolvedBase.unverifiedReason,
-              updatedAt: postBookIso,
-            });
+            this.persistUnverifiedBaselineState(
+              account,
+              day,
+              postBookNowMs,
+              resolvedBase.unverifiedReason,
+            );
             if (resolvedBase.unverifiedReason) {
               this.recordThrottledOrderBlocked({
                 level: 'warning',
@@ -1453,7 +1873,9 @@ export class PaperAutopilot {
       this.haltReason = null;
       this.supervisorFailureCount = 0;
       this.nextSupervisorRetryAtMs = -Infinity;
+      this.pendingArmedStatePersist = null;
       this.store.setAutopilotArmedState(true, armIso);
+      this.lastKnownConfig = { revision: latestCfg.revision, policy: latestCfg.policy };
       this.recordEvent(
         'info',
         'armed',
@@ -1517,7 +1939,11 @@ export class PaperAutopilot {
       this.startSupervisorTimer();
       return this.snapshot();
     } catch (err) {
-      this.realtime.stopAutopilot(myGen);
+      try {
+        this.realtime.stopAutopilot(myGen);
+      } catch {
+        // ignore stopAutopilot secondary error
+      }
       if (myGen === this.armGeneration && this.phase !== 'halted') {
         this.stopSupervisorTimer();
         this.armed = false;
@@ -1526,10 +1952,14 @@ export class PaperAutopilot {
         this.dayPreOpenVerifiedFor = null;
         this.wsMode = 'idle';
         this.phase = this.dedicatedRun ? 'restricted_disabled' : 'disarmed';
+        this.pendingArmedStatePersist = { armed: false, armedAt: null };
         try {
-          this.store.setAutopilotArmedState(false, null);
+          this.store.withBusyTimeoutCap(50, () => {
+            this.store.setAutopilotArmedState(false, null);
+          });
+          this.pendingArmedStatePersist = null;
         } catch {
-          // ignore cleanup storage error
+          // ignore cleanup storage error; pendingArmedStatePersist retains unarmed state
         }
       }
       throw err;
@@ -1538,21 +1968,21 @@ export class PaperAutopilot {
 
   /**
    * `POST /api/autopilot/disarm`: 즉시 무장 세대 무효화·무장 해제 및 Autopilot 소유 실시간 소켓·타이머 정리.
+   * 어떠한 DB 읽기·쓰기보다 메모리·타이머·소켓 해제를 최우선으로 실행 완료하고,
+   * 뒤이은 DB 영속화는 개별 `try/catch`로 격리하여 `SQLITE_BUSY` 잠금 경합 중에도 정상 해제 스냅샷을 반환한다.
    */
   disarm(rawInput: unknown = {}): PaperAutopilotSnapshot {
     const parsed =
       typeof rawInput === 'string'
         ? { reason: rawInput }
         : paperAutopilotDisarmInputSchema.parse(rawInput ?? {});
-    if (this.armed) {
-      const disarmNowMs = this.now();
-      this.ensurePostOpenBaselineStatePersisted(
-        this.accountKey(),
-        seoulDay(disarmNowMs),
-        disarmNowMs,
-      );
-    }
+    const disarmNowMs = this.now();
+    const disarmDay = seoulDay(disarmNowMs);
+    const wasArmed = this.armed;
+    const priorActiveDay = this.activeDay;
     const wasActive = this.armed || this.armInFlight !== null || this.phase === 'arming';
+
+    // 1) 어떠한 DB 읽기·쓰기보다 먼저 최우선으로 세대 증가 · 메모리 해제 · 타이머/큐 정리 · 실시간 소켓 소유권 해제
     ++this.armGeneration;
     this.armInFlight = null;
     this.armed = false;
@@ -1564,18 +1994,67 @@ export class PaperAutopilot {
       this.phase = 'disarmed';
     }
     this.stopSupervisorTimer();
-    this.realtime.stopAutopilot();
     this.queue.clearPendingLowerThan(1);
-    this.store.setAutopilotArmedState(false, null);
-    if (wasActive) {
-      this.recordEvent(
-        'info',
-        'disarmed',
-        '자율 모의매매 해제',
-        parsed.reason ?? '사용자 요청으로 자율 운용과 실시간 구독을 해제했습니다.',
-      );
+    try {
+      this.realtime.stopAutopilot();
+    } catch {
+      // 실시간 소켓 해제 이후 부수 작업 오류는 무장 해제를 방해하지 않도록 격리
     }
-    return this.snapshot();
+
+    // 2) 선행 정리 완료 후 DB 영속화를 개별 try/catch로 수행
+    let hitBusy = false;
+    if (wasArmed || wasActive) {
+      try {
+        const account = this.accountKey();
+        if (priorActiveDay && priorActiveDay !== disarmDay) {
+          this.ensurePostOpenBaselineStatePersisted(account, priorActiveDay, disarmNowMs, undefined, {
+            shortBusyTimeout: true,
+          });
+        }
+        this.ensurePostOpenBaselineStatePersisted(account, disarmDay, disarmNowMs, undefined, {
+          shortBusyTimeout: true,
+        });
+        if (
+          this.pendingBaselinePersist.has(`${account}:${disarmDay}`) ||
+          this.pendingPostOpenRecheck.has(`${account}:${disarmDay}`)
+        ) {
+          hitBusy = true;
+        }
+      } catch {
+        hitBusy = true;
+      }
+    }
+
+    this.pendingArmedStatePersist = { armed: false, armedAt: null };
+    try {
+      this.store.withBusyTimeoutCap(50, () => {
+        this.store.setAutopilotArmedState(false, null);
+      });
+      this.pendingArmedStatePersist = null;
+    } catch {
+      hitBusy = true;
+    }
+
+    if (wasActive) {
+      const pendingBeforeEvent = this.pendingEvents.length;
+      try {
+        this.store.withBusyTimeoutCap(50, () => {
+          this.recordEvent(
+            'info',
+            'disarmed',
+            '자율 모의매매 해제',
+            parsed.reason ?? '사용자 요청으로 자율 운용과 실시간 구독을 해제했습니다.',
+          );
+        });
+        if (this.pendingEvents.length > pendingBeforeEvent) {
+          hitBusy = true;
+        }
+      } catch {
+        hitBusy = true;
+      }
+    }
+
+    return this.snapshot({ skipPendingFlush: hitBusy });
   }
 
   private enterDefenseOnly(reason: string): void {
@@ -1670,7 +2149,10 @@ export class PaperAutopilot {
     const account = this.accountKey();
     if (account === 'unconfigured') return;
 
-    const preRefreshVerified = this.resolveVerifiedOpeningBaseline(account, day);
+    this.tryFlushPendingPersistence();
+    const preRefreshVerified = this.inMemoryUnverifiedKeys.has(`${account}:${day}`)
+      ? null
+      : this.resolveVerifiedOpeningBaseline(account, day);
     const priorLatchBeforeRefresh = this.store.autopilotLossLatch(account, day);
     const priorBaselineStateBeforeRefresh = this.store.autopilotBaselineState(account, day);
 
@@ -1716,11 +2198,18 @@ export class PaperAutopilot {
       priorLatchBeforeRefresh,
       priorBaselineStateBeforeRefresh,
     });
-    if (resolvedBase.preOpenVerified || resolvedBase.unverified) {
+    if (resolvedBase.unverified) {
+      this.persistUnverifiedBaselineState(
+        account,
+        day,
+        rollNowMs,
+        resolvedBase.unverifiedReason,
+      );
+    } else if (resolvedBase.preOpenVerified) {
       this.store.saveAutopilotBaselineState(account, day, {
-        unverified: resolvedBase.unverified,
-        preOpenVerified: resolvedBase.preOpenVerified,
-        reason: resolvedBase.unverifiedReason,
+        unverified: false,
+        preOpenVerified: true,
+        reason: null,
         updatedAt: nowIso,
       });
     }
@@ -1789,12 +2278,12 @@ export class PaperAutopilot {
           priorBaselineStateBeforeRefresh,
         });
         if (resolvedBase.unverified) {
-          this.store.saveAutopilotBaselineState(account, day, {
-            unverified: true,
-            preOpenVerified: false,
-            reason: resolvedBase.unverifiedReason,
-            updatedAt: postRollBookIso,
-          });
+          this.persistUnverifiedBaselineState(
+            account,
+            day,
+            postRollBookNowMs,
+            resolvedBase.unverifiedReason,
+          );
           if (resolvedBase.unverifiedReason) {
             this.recordThrottledOrderBlocked({
               level: 'warning',
@@ -1895,12 +2384,20 @@ export class PaperAutopilot {
    * 수퍼바이저 주기 점검(캘린더 만료 감시 · 익일 D+1 자동 전환 · 개장 전환 · `DEFENSE_ONLY`/초과 보유분 폴링 · WS 재연결 · 장후 마감).
    */
   async runSupervisorTick(): Promise<void> {
-    if (this.supervisorRunning || !this.armed) return;
+    if (this.supervisorRunning) return;
+    if (!this.armed) {
+      this.tryFlushPendingPersistence();
+      return;
+    }
     this.supervisorRunning = true;
     const expectedGen = this.armGeneration;
     try {
+      this.tryFlushPendingPersistence();
       const nowMs = this.now();
       const day = seoulDay(nowMs);
+      this.ensurePostOpenBaselineStatePersisted(this.accountKey(), day, nowMs, undefined, {
+        shortBusyTimeout: true,
+      });
 
       this.checkRuntimeSafetyGuards(day);
       if (!this.armed || expectedGen !== this.armGeneration) return;
@@ -1944,7 +2441,9 @@ export class PaperAutopilot {
       const postRollDay = seoulDay(postRollNowMs);
       const postRollDayCompact = postRollDay.replaceAll('-', '');
       const account = this.accountKey();
-      this.ensurePostOpenBaselineStatePersisted(account, postRollDay, postRollNowMs);
+      this.ensurePostOpenBaselineStatePersisted(account, postRollDay, postRollNowMs, undefined, {
+        shortBusyTimeout: true,
+      });
 
       if (afterCloseBuffer(postRollDayCompact, postRollNowMs, this.notice)) {
         if (this.realtime.socketOwner() === 'autopilot') {
@@ -1971,7 +2470,9 @@ export class PaperAutopilot {
       const codes = book?.subscribedCodes ?? [];
 
       if (this.phase === 'pre_open_ready') {
-        this.ensurePostOpenBaselineStatePersisted(account, postRollDay, this.now());
+        this.ensurePostOpenBaselineStatePersisted(account, postRollDay, this.now(), undefined, {
+          shortBusyTimeout: true,
+        });
         await this.tryEstablishWsOrFallback(postRollDay, codes, expectedGen);
         if (!this.armed || expectedGen !== this.armGeneration) return;
         if ((this.wsMode as PaperAutopilotWsMode) !== 'defense_only_rest') {
@@ -2010,6 +2511,9 @@ export class PaperAutopilot {
       this.supervisorFailureCount = 0;
       this.nextSupervisorRetryAtMs = -Infinity;
     } catch (err) {
+      if (isSqliteBusyError(err)) {
+        return;
+      }
       this.handleSupervisorError(err);
     } finally {
       this.supervisorRunning = false;
@@ -2181,7 +2685,7 @@ export class PaperAutopilot {
 
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked) return;
-    if (this.store.isAutopilotBaselineUnverified(account, day)) return;
+    if (this.isBaselineUnverifiedForDay(account, day, nowMs)) return;
     const localOrders = this.store.paperOrders();
     if (localOrders.length >= AUTOPILOT_LEDGER_BUY_CAP) return;
     if (localOrders.some((o) => o.code === tick.code && ['sending', 'accepted', 'partial', 'unknown'].includes(o.status))) {
@@ -2238,7 +2742,7 @@ export class PaperAutopilot {
     this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked) return;
-    if (this.store.isAutopilotBaselineUnverified(account, day)) {
+    if (this.isBaselineUnverifiedForDay(account, day, this.now())) {
       this.recordThrottledOrderBlocked({
         level: 'warning',
         day,
@@ -2787,8 +3291,10 @@ export class PaperAutopilot {
       const preOpenCutoffMs = Math.min(nineAmMs, sessionOpenMs);
       const latch = this.store.autopilotLossLatch(account, day);
       const baselineState = this.store.autopilotBaselineState(account, day);
+      const unverifiedSticky =
+        this.inMemoryUnverifiedKeys.has(`${account}:${day}`) || baselineState?.unverified === true;
       const preOpenVerified =
-        !baselineState?.unverified &&
+        !unverifiedSticky &&
         (baselineState?.preOpenVerified === true ||
           this.dayPreOpenVerifiedFor === day ||
           (this.armedAt !== null && Date.parse(this.armedAt) < preOpenCutoffMs)) &&
@@ -2810,8 +3316,9 @@ export class PaperAutopilot {
       const completeness: 'complete' | 'partial' = preOpenVerified ? 'complete' : 'partial';
       const completenessNote =
         completeness === 'partial'
-          ? baselineState?.unverified
-            ? (baselineState.reason ??
+          ? unverifiedSticky
+            ? (baselineState?.reason ??
+              this.pendingBaselinePersist.get(`${account}:${day}`)?.reason ??
               '검증된 개장·직전 거래일 마감 기준자산 자료가 부재(baselineUnverified)하여 부분 기준(partial)으로 집계했습니다.')
             : '장 시작 이후 중도 가동되었거나 개장 전 기준잔고가 없어 가동 시점 이후 부분 기준(partial)으로 집계했습니다.'
           : null;

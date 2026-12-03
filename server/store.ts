@@ -38,6 +38,25 @@ import { record } from './engine.ts';
 import { assertStrategyIdentity, type StrategyContract } from './strategy-contract.ts';
 
 /**
+ * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED` / `database is locked`) 예외 여부를 판별한다.
+ */
+export function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const maybe = err as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof maybe.errcode === 'number') {
+    const baseCode = maybe.errcode & 0xff;
+    if (baseCode === 5 || baseCode === 6) return true;
+  }
+  const text = `${typeof maybe.errstr === 'string' ? maybe.errstr : ''} ${typeof maybe.message === 'string' ? maybe.message : ''}`.toLowerCase();
+  return (
+    text.includes('database is locked') ||
+    text.includes('database table is locked') ||
+    text.includes('sqlite_busy') ||
+    text.includes('sqlite_locked')
+  );
+}
+
+/**
  * KRX 개장일 캘린더 기준으로 `currentDay`(`YYYY-MM-DD` 또는 `YYYYMMDD`)의 정확히 직전 1영업일(`YYYY-MM-DD`)을 반환한다.
  * 기준일 또는 탐색 중 지나는 과거 날짜의 KRX 달력 스냅샷이 미검증(stale)이면 보수적으로 `null`을 반환한다.
  */
@@ -1669,6 +1688,48 @@ export class Store {
       const state = this.read(); const result = fn(state); state.revision += 1;
       this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state)); this.db.exec('COMMIT'); return result;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  /**
+   * 현재 SQLite 연결의 `PRAGMA busy_timeout`(밀리초)을 설정한다.
+   */
+  setBusyTimeout(timeoutMs: number): void {
+    const safeMs = Math.max(0, Math.min(60_000, Math.trunc(timeoutMs)));
+    this.db.exec(`PRAGMA busy_timeout = ${safeMs}`);
+  }
+  /**
+   * 정지·보류 플러시 등 이벤트 루프를 길게 블로킹하면 안 되는 경로에서
+   * 일시적으로 `busy_timeout` 상한을 낮춰 실행한 뒤 원래 설정값을 복원한다.
+   */
+  withBusyTimeoutCap<T>(maxTimeoutMs: number, fn: () => T): T {
+    if (this.db.isTransaction) {
+      return fn();
+    }
+    const cappedMs = Math.max(0, Math.min(60_000, Math.trunc(maxTimeoutMs)));
+    let prevTimeout = 5_000;
+    let changed = false;
+    try {
+      const row = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: unknown } | undefined;
+      if (typeof row?.timeout === 'number' && Number.isFinite(row.timeout)) {
+        prevTimeout = Math.max(0, Math.trunc(row.timeout));
+      }
+      if (prevTimeout > cappedMs) {
+        this.db.exec(`PRAGMA busy_timeout = ${cappedMs}`);
+        changed = true;
+      }
+    } catch {
+      changed = false;
+    }
+    try {
+      return fn();
+    } finally {
+      if (changed) {
+        try {
+          this.db.exec(`PRAGMA busy_timeout = ${prevTimeout}`);
+        } catch {
+          // 연결이 이미 닫힌 경우 복원 오류는 무시한다.
+        }
+      }
+    }
   }
   close() { this.db.close(); }
 }
