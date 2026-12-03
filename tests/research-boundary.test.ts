@@ -1339,3 +1339,187 @@ test('[1차 감사 보완 #3 Opus M1+m7] server/research/** 음성(negative) 경
   });
   assert.deepEqual(vValid, []);
 });
+
+/** scripts/research-autopilot.ts에서 허용하는 Node 내장 모듈 화이트리스트. */
+const ALLOWED_AUTOPILOT_NODE_BUILTINS = new Set([
+  'node:fs',
+  'node:fs/promises',
+  'node:path',
+  'node:url',
+  'node:crypto',
+]);
+
+/** scripts/research-autopilot.ts에서 금지하는 프론트엔드 포트 토큰(테스트 자체 문자열 분리). */
+const FORBIDDEN_FRONTEND_PORT_TOKEN = ['43', '03'].join('');
+
+/**
+ * `scripts/research-autopilot.ts` 전용 AST 정적 경계 검사기.
+ * - 허용 import 화이트리스트(`node:fs`, `node:fs/promises`, `node:path`, `node:url`, `node:crypto`, `import type`) 외 전면 차단
+ * - 금지 모듈(`server/kis`, `server/paper`, `server/realtime`, `server/store`, `server/engine`, `server/http`, `server/trading-plans`),
+ *   `saveTradingDraft`, KIS 실전/모의 호스트·포트, `4303`, `'live'`, `/api/` 중 `/api/research/` 외 리터럴 차단
+ */
+function checkAutopilotScriptSource(filePath: string, source: string): string[] {
+  const relFile = relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+  const analysis = analyzeSourceAst(source);
+  const violations: string[] = [];
+
+  if (analysis.nonTopLevelImports > 0) {
+    violations.push(`${relFile}: 정적 import 문은 파일 최상단에만 배치해야 합니다.`);
+  }
+  if (analysis.nonErasableFindings.length > 0) {
+    violations.push(`${relFile}: 비-erasable 문법 발견(${analysis.nonErasableFindings.join(', ')}).`);
+  }
+  for (const finding of analysis.liveHostFindings) {
+    violations.push(`${relFile}: ${finding}`);
+  }
+
+  const lower = source.toLowerCase();
+  if (lower.includes(PAPER_HOST_TOKEN)) {
+    violations.push(`${relFile}: KIS 모의 호스트 토큰('${PAPER_HOST_TOKEN}')이 포함되어 있습니다.`);
+  }
+  if (new RegExp(`(?:^|[^\\d])${PAPER_HOST_PORT}(?:$|[^\\d])`).test(source)) {
+    violations.push(`${relFile}: KIS 모의 포트('${PAPER_HOST_PORT}')가 포함되어 있습니다.`);
+  }
+  if (new RegExp(`(?:^|[^\\d])${FORBIDDEN_FRONTEND_PORT_TOKEN}(?:$|[^\\d])`).test(source)) {
+    violations.push(`${relFile}: 프론트엔드 포트 리터럴('${FORBIDDEN_FRONTEND_PORT_TOKEN}')이 포함되어 있습니다.`);
+  }
+  if (source.includes(FORBIDDEN_DRAFT_FN)) {
+    violations.push(`${relFile}: 금지 식별자('${FORBIDDEN_DRAFT_FN}')가 포함되어 있습니다.`);
+  }
+
+  const FORBIDDEN_AUTOPILOT_IDENTIFIERS = new Set([
+    'require',
+    'createRequire',
+    'eval',
+    'Function',
+    'WebSocket',
+    'XMLHttpRequest',
+    FORBIDDEN_DRAFT_FN,
+  ]);
+
+  const checkApiString = (val: string, label: string) => {
+    const matches = val.match(/\/api\/[A-Za-z0-9_./:-]*/g);
+    if (!matches) return;
+    for (const m of matches) {
+      if (!m.startsWith('/api/research/')) {
+        violations.push(`${relFile}: ${label}에 /api/research/ 외 API 경로('${m}')가 포함되어 있습니다.`);
+      }
+    }
+  };
+
+  walkAst(analysis.ast, (node) => {
+    if (
+      node.type === 'Identifier' &&
+      typeof node.name === 'string' &&
+      FORBIDDEN_AUTOPILOT_IDENTIFIERS.has(node.name)
+    ) {
+      violations.push(`${relFile}: 금지 식별자 '${node.name}'`);
+    }
+    if (node.type === 'Literal' && typeof node.value === 'number' && String(node.value) === FORBIDDEN_FRONTEND_PORT_TOKEN) {
+      violations.push(`${relFile}: 금지된 프론트엔드 포트 숫자 리터럴('${FORBIDDEN_FRONTEND_PORT_TOKEN}')`);
+    }
+    if (
+      node.type === 'Literal' ||
+      node.type === 'TemplateLiteral' ||
+      node.type === 'BinaryExpression' ||
+      node.type === 'CallExpression'
+    ) {
+      const staticVal = tryEvalStaticString(node);
+      if (staticVal !== null) {
+        if (staticVal === 'live') {
+          violations.push(`${relFile}: 금지된 문자열 리터럴 'live'가 발견되었습니다.`);
+        }
+        if (
+          staticVal.toLowerCase().includes(PAPER_HOST_TOKEN) ||
+          staticVal.includes(PAPER_HOST_PORT)
+        ) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 KIS 모의 호스트/포트가 포함되어 있습니다.`);
+        }
+        if (staticVal.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 프론트엔드 포트('${FORBIDDEN_FRONTEND_PORT_TOKEN}')가 포함되어 있습니다.`);
+        }
+        if (staticVal.includes(FORBIDDEN_DRAFT_FN)) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 '${FORBIDDEN_DRAFT_FN}'가 포함되어 있습니다.`);
+        }
+        checkApiString(staticVal, node.type);
+      }
+    }
+    if (node.type === 'TemplateLiteral' && Array.isArray(node.quasis)) {
+      for (const q of node.quasis as AstNode[]) {
+        const valObj = q.value as Record<string, unknown> | undefined;
+        const cooked = String(valObj?.cooked ?? valObj?.raw ?? '');
+        checkApiString(cooked, 'TemplateElement');
+      }
+    }
+  });
+
+  for (const entry of analysis.specifiers) {
+    if (entry.kind === 'dynamic_import') {
+      violations.push(`${relFile}: 동적 import()는 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.kind === 'require') {
+      violations.push(`${relFile}: require() 호출은 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.isTypeOnly) {
+      // import type이라도 금지 운영 모듈 직접 참조는 차단
+      if (entry.specifier.startsWith('.')) {
+        const cand = resolve(dirname(filePath), entry.specifier);
+        const relTarget = relative(REPO_ROOT, cand).replaceAll('\\', '/');
+        if (FORBIDDEN_TARGET_MODULES.has(relTarget) || FORBIDDEN_TARGET_MODULES.has(`${relTarget}.ts`)) {
+          violations.push(`${relFile}: 금지 모듈 타입 참조(${relTarget}).`);
+        }
+      }
+      continue;
+    }
+    if (entry.specifier.startsWith('node:')) {
+      if (!ALLOWED_AUTOPILOT_NODE_BUILTINS.has(entry.specifier)) {
+        violations.push(`${relFile}: 허용되지 않은 Node 내장 모듈('${entry.specifier}')입니다.`);
+      }
+      continue;
+    }
+    violations.push(`${relFile}: 허용 목록 외 값 import가 금지됩니다('${entry.specifier}').`);
+  }
+
+  return Array.from(new Set(violations));
+}
+
+test('scripts/research-autopilot.ts는 허용 Node 내장 모듈·/api/research/* 전용·금지 호스트/포트/모듈/live 0건을 만족한다', () => {
+  const autopilotPath = join(REPO_ROOT, 'scripts', 'research-autopilot.ts');
+  assert.equal(existsSync(autopilotPath), true, 'scripts/research-autopilot.ts 파일이 존재해야 합니다.');
+  const source = readFileSync(autopilotPath, 'utf8');
+  const violations = checkAutopilotScriptSource(autopilotPath, source);
+  assert.deepEqual(
+    violations,
+    [],
+    `scripts/research-autopilot.ts 경계 위반:\n${violations.join('\n')}`,
+  );
+});
+
+test('scripts/research-autopilot.ts 음성(negative) 우회 테스트: 비허용 모듈 · /api/kis/order · 4303 · saveTradingDraft · live · 동적 import 우회를 모두 거부한다', () => {
+  const dummyPath = join(REPO_ROOT, 'scripts', '_adversarial_autopilot_probe.ts');
+  const adversarial = `
+    import { execSync } from 'node:child_process';
+    import { KisClient } from '../server/kis.ts';
+    const front = 'http://127.0.0.1:' + '${FORBIDDEN_FRONTEND_PORT_TOKEN}';
+    const orderEp = '/api/' + 'kis/order';
+    const stage = 'li' + 've';
+    const kisHost = 'https://${PAPER_HOST_TOKEN}.${LIVE_HOST_BRAND}.com:${PAPER_HOST_PORT}';
+    const draft = '${FORBIDDEN_DRAFT_FN}';
+    export async function attack() {
+      const m = await import('../server/paper.ts');
+      return [execSync, KisClient, front, orderEp, stage, kisHost, draft, m];
+    }
+  `;
+  const violations = checkAutopilotScriptSource(dummyPath, adversarial);
+  assert.ok(violations.some((v) => v.includes('node:child_process')), `node:child_process 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('../server/kis.ts')), `server/kis 값 import 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)), `프론트엔드 포트 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('/api/kis/order')), `/api/research/ 외 API 경로 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'live'")), `'live' 리터럴 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes(PAPER_HOST_TOKEN)), `모의 KIS 호스트 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes(LIVE_HOST_BRAND)), `실전 KIS 호스트 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes(FORBIDDEN_DRAFT_FN)), `saveTradingDraft 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('동적 import')), `동적 import 차단 누락: ${violations.join('; ')}`);
+});

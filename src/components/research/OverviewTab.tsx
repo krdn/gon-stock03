@@ -23,6 +23,7 @@ import {
   shortHash,
   type StudioTabId,
 } from './research-helpers';
+import { PlaybookGuideSection } from './PlaybookGuideSection';
 
 /** 개요 탭 속성. */
 export interface OverviewTabProps {
@@ -33,7 +34,7 @@ export interface OverviewTabProps {
   sectionErrors: ResearchSectionErrors;
   isRiskHalted: boolean;
   onRefresh: () => void;
-  onSelectTab: (tab: StudioTabId, opts?: { genomeId?: string; runId?: string }) => void;
+  onSelectTab: (tab: StudioTabId, opts?: { genomeId?: string; runId?: string; focusTab?: boolean }) => void;
   operationsSlot?: ReactNode;
 }
 
@@ -57,6 +58,17 @@ export function OverviewTab({
   return (
     <div className="sv2-stack">
       <div className="sv2-stack sv2-research-scope">
+        {/* 전용 작업 진행과정·수동 재현 가이드·정기 자동화 영역 (개요 최상단 첫 <section>) */}
+        <PlaybookGuideSection
+          overview={overview}
+          datasets={effectiveDatasets}
+          rsiRuns={rsiRuns}
+          loading={loading}
+          sectionErrors={sectionErrors}
+          isRiskHalted={isRiskHalted}
+          onSelectTab={onSelectTab}
+        />
+
         {/* 상단 진단 제어 및 전역 긴급정지 상태 카드 */}
         <div className="sv2-overview-top-grid">
         <Panel

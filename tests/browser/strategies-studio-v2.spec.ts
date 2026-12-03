@@ -1187,3 +1187,111 @@ test('시나리오 13 (R4 회귀): 언마운트된 인스턴스의 지연 branch
     await fixture.dispose();
   }
 });
+
+test('시나리오 14: 개요 최상단 Playbook 가이드(7탭 ARIA 무결·신규 fetch 0건) · 원클릭 탭 이동 · 미니 바 개요 복귀 · 320px/390px 펼침 오버플로 0px 및 버튼 >= 44px', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    const overviewRequests: string[] = [];
+    const reqCollector = (req: Request) => {
+      const url = new URL(req.url());
+      if (url.pathname.startsWith('/api/research/')) {
+        overviewRequests.push(`${req.method()} ${url.pathname}`);
+      }
+    };
+    page.on('request', reqCollector);
+
+    await page.goto(`${fixture.baseUrl}/strategies`);
+    await waitWorkbenchReady(page);
+    await page.waitForTimeout(250);
+    page.off('request', reqCollector);
+
+    // 1. 7탭 ARIA 무결성 보존 + Playbook 가이드 최상단 렌더링 + 추가 네트워크 fetch 0건(기존 개요 3종 외 호출 없음)
+    await expect(page.getByRole('tab')).toHaveCount(7);
+    const guide = page.getByTestId('playbook-guide');
+    await expect(guide).toBeVisible();
+    await expect(guide.locator('[role="tab"], [role="tabpanel"]')).toHaveCount(0);
+    await expect(page.getByTestId('playbook-stages-list').locator('li')).toHaveCount(5);
+    await expect(page.getByTestId('playbook-observed-readiness')).toContainText('252일');
+    await expect(page.getByTestId('playbook-mini-bar')).toHaveCount(0);
+
+    const allowedOverviewPaths = new Set([
+      'GET /api/research/overview',
+      'GET /api/research/datasets',
+      'GET /api/research/rsi-runs',
+    ]);
+    for (const r of overviewRequests) {
+      expect(allowedOverviewPaths.has(r), `개요 탭에서 예상 외 연구 API 호출 감지: ${r}`).toBe(true);
+    }
+
+    // 2. 수동 가이드 1단계 원클릭 탭 이동 → 진화 랩 전환 + URL 동기화 + 미니 바 노출 → "작업 과정·수동 가이드 보기"로 개요 복귀
+    await page.getByTestId('playbook-jump-evolution').click();
+    await expect(page).toHaveURL(/tab=evolution/);
+    const miniBar = page.getByTestId('playbook-mini-bar');
+    await expect(miniBar).toBeVisible();
+    await miniBar.getByRole('button', { name: /작업 과정·수동 가이드 보기/ }).click();
+    await expect(page).toHaveURL(/tab=overview/);
+    await expect(guide).toBeVisible();
+    await expect(page.getByTestId('playbook-mini-bar')).toHaveCount(0);
+
+    // 3. 390×844 및 320×568 모바일 뷰포트에서 Playbook 펼침 상태(성과 대조표·정기 자동화 CLI 포함) 가로 오버플로 0px + 주요 버튼 >= 44px
+    for (const vp of [
+      { label: '390x844', width: 390, height: 844 },
+      { label: '320x568', width: 320, height: 568 },
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.goto(`${fixture.baseUrl}/strategies`);
+      await waitWorkbenchReady(page);
+
+      const benchDetails = page.getByTestId('playbook-benchmark-details');
+      const autopilotDetails = page.getByTestId('playbook-autopilot-details');
+      await benchDetails.locator('summary').click();
+      await autopilotDetails.locator('summary').click();
+      await expect(page.getByTestId('playbook-benchmark-disclaimer')).toBeVisible();
+      await expect(page.getByTestId('playbook-copy-dry-run')).toBeVisible();
+
+      // 주요 버튼 높이 >= 44px 확인
+      for (const testId of [
+        'playbook-jump-evolution',
+        'playbook-jump-genomes',
+        'playbook-jump-guardrails',
+        'playbook-jump-validation',
+        'playbook-jump-arena',
+        'playbook-copy-dry-run',
+      ]) {
+        const box = await page.getByTestId(testId).boundingBox();
+        expect(box, `모바일(${vp.label}) Playbook 버튼 박스 누락: ${testId}`).not.toBeNull();
+        expect(box!.height, `모바일(${vp.label}) Playbook 버튼 높이 < 44px: ${testId}`).toBeGreaterThanOrEqual(44);
+      }
+
+      const ovf = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(
+        ovf.scrollWidth,
+        `모바일(${vp.label}) Playbook 펼침 상태에서 가로 오버플로 발생: scrollWidth=${ovf.scrollWidth} > clientWidth=${ovf.clientWidth}`,
+      ).toBeLessThanOrEqual(ovf.clientWidth);
+
+      // 진화 랩 탭의 미니 바도 320px/390px에서 오버플로 0px + 버튼 >= 44px 확인
+      await page.getByTestId('playbook-jump-evolution').click();
+      const miniBtn = page.getByTestId('playbook-mini-bar').getByRole('button', { name: /작업 과정·수동 가이드 보기/ });
+      await expect(miniBtn).toBeVisible();
+      const miniBox = await miniBtn.boundingBox();
+      expect(miniBox, `모바일(${vp.label}) 미니 바 버튼 박스 누락`).not.toBeNull();
+      expect(miniBox!.height, `모바일(${vp.label}) 미니 바 버튼 높이 < 44px`).toBeGreaterThanOrEqual(44);
+
+      const miniOvf = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(
+        miniOvf.scrollWidth,
+        `모바일(${vp.label}) 미니 바 가로 오버플로 발생: scrollWidth=${miniOvf.scrollWidth} > clientWidth=${miniOvf.clientWidth}`,
+      ).toBeLessThanOrEqual(miniOvf.clientWidth);
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});

@@ -1,0 +1,409 @@
+/**
+ * 전략 스튜디오 전용 작업 진행과정·수동 재현 가이드·정기 자동화 UI 컴포넌트.
+ * - `PlaybookGuideSection`: 개요 탭(`OverviewTab`) 최상단 첫 `<section>`에 배치된다.
+ * - `PlaybookMiniBar`: 나머지 6개 탭에서 탭 바 아래 1줄 리본으로 표시되어 개요 가이드로 즉시 복귀할 수 있게 한다.
+ * - 내부에 `role="tab"`/`role="tabpanel"`을 절대 사용하지 않으며, 직접 `fetch`도 0건이다.
+ */
+import { useId, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CalendarClock,
+  Check,
+  CheckCircle2,
+  Circle,
+  Clock,
+  Copy,
+  ListChecks,
+  Terminal,
+  Trophy,
+} from 'lucide-react';
+import { Badge } from '../ui';
+import type {
+  ExternalRsiRunEntry,
+  ResearchDatasetSummary,
+  ResearchOverviewResponse,
+  ResearchSectionErrors,
+} from './research-api';
+import type { StudioTabId } from './research-helpers';
+import {
+  AUTOPILOT_CLI_PRESETS,
+  AUTOPILOT_SCHEDULE_INFO,
+  CAMPAIGN_BENCHMARK_SNAPSHOT,
+  MANUAL_PLAYBOOK_STEPS,
+  computePlaybookLiveProgress,
+  type PlaybookStageStatus,
+} from './playbook-guide';
+
+/** `PlaybookGuideSection` 속성. */
+export interface PlaybookGuideSectionProps {
+  overview: ResearchOverviewResponse | null;
+  datasets: ResearchDatasetSummary[];
+  rsiRuns: ExternalRsiRunEntry[];
+  loading: boolean;
+  sectionErrors: ResearchSectionErrors;
+  isRiskHalted: boolean;
+  onSelectTab: (tab: StudioTabId, opts?: { genomeId?: string; runId?: string; focusTab?: boolean }) => void;
+}
+
+/** `PlaybookMiniBar` 속성. */
+export interface PlaybookMiniBarProps {
+  overview: ResearchOverviewResponse | null;
+  datasets: ResearchDatasetSummary[];
+  rsiRuns: ExternalRsiRunEntry[];
+  onOpenOverviewGuide: () => void;
+}
+
+function stageTone(status: PlaybookStageStatus): 'teal' | 'amber' | 'neutral' {
+  if (status === 'done') return 'teal';
+  if (status === 'in_progress') return 'amber';
+  return 'neutral';
+}
+
+function renderStageIcon(status: PlaybookStageStatus) {
+  if (status === 'done') {
+    return <CheckCircle2 size={16} className="sv2-icon-teal" aria-hidden="true" />;
+  }
+  if (status === 'in_progress') {
+    return <Clock size={16} className="sv2-pb-icon-amber" aria-hidden="true" />;
+  }
+  return <Circle size={16} className="sv2-pb-icon-muted" aria-hidden="true" />;
+}
+
+/** 개요 탭 최상단 전용 작업 진행과정·수동 재현 가이드·정기 자동화 섹션. */
+export function PlaybookGuideSection({
+  overview,
+  datasets,
+  rsiRuns,
+  loading,
+  sectionErrors,
+  isRiskHalted,
+  onSelectTab,
+}: PlaybookGuideSectionProps) {
+  const headingId = useId();
+  const [copiedPresetId, setCopiedPresetId] = useState<string | null>(null);
+  const [copyFallbackMessage, setCopyFallbackMessage] = useState<string>('');
+
+  const progress = computePlaybookLiveProgress({ overview, datasets, rsiRuns });
+
+  async function handleCopyCommand(presetId: string, command: string) {
+    setCopyFallbackMessage('');
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(command);
+        setCopiedPresetId(presetId);
+        window.setTimeout(() => {
+          setCopiedPresetId(prev => (prev === presetId ? null : prev));
+        }, 2500);
+        return;
+      }
+      throw new Error('CLIPBOARD_UNAVAILABLE');
+    } catch {
+      setCopiedPresetId(null);
+      setCopyFallbackMessage(`자동 복사가 제한된 환경입니다. 아래 명령을 직접 선택해 복사하세요: ${command}`);
+    }
+  }
+
+  return (
+    <section
+      className="panel sv2-playbook-guide"
+      data-testid="playbook-guide"
+      aria-labelledby={headingId}
+    >
+      <header className="sv2-pb-header">
+        <div className="sv2-pb-title-group">
+          <span className="eyebrow">PLAYBOOK · PROGRESS · REPRODUCIBILITY · AUTOPILOT</span>
+          <h2 id={headingId}>작업 진행과정 · 수동 재현 가이드 · 정기 자동화</h2>
+          <p className="sv2-muted">{progress.summaryLine}</p>
+        </div>
+        <div className="sv2-chip-row">
+          <span data-testid="playbook-progress-badge">
+            <Badge tone={progress.completedCount === 5 ? 'teal' : 'neutral'}>
+              {progress.completedCount} / {progress.totalCount} 단계 완료
+            </Badge>
+          </span>
+          <Badge tone={isRiskHalted ? 'amber' : 'teal'}>
+            {isRiskHalted ? '긴급정지 · 오프라인 연구만 허용' : '주간 자동화 토 09:00 KST'}
+          </Badge>
+        </div>
+      </header>
+
+      {/* 섹션 A: 실시간 5단계 작업 진행과정 + 원장 지표 + 자동화 실행 감지 */}
+      <div className="sv2-pb-block" aria-label="실시간 5단계 작업 진행과정">
+        <div className="sv2-pb-block-head">
+          <h3>
+            <ListChecks size={15} aria-hidden="true" />
+            실시간 작업 진행과정 (5단계 라이브 진도)
+          </h3>
+          {loading && <span className="sv2-muted">원장 동기화 중</span>}
+        </div>
+
+        <ol className="sv2-pb-stages" data-testid="playbook-stages-list">
+          {progress.stages.map(stage => (
+            <li key={stage.id} className={`sv2-pb-stage-card status-${stage.status}`} data-stage-step={stage.step}>
+              <div className="sv2-pb-stage-top">
+                <span className="sv2-pb-stage-title">
+                  {renderStageIcon(stage.status)}
+                  <strong>{stage.title}</strong>
+                </span>
+                <Badge tone={stageTone(stage.status)}>{stage.statusLabel}</Badge>
+              </div>
+              <p className="sv2-muted">{stage.evidence}</p>
+            </li>
+          ))}
+        </ol>
+
+        <dl className="sv2-pb-live-metrics" aria-label="현재 로컬 연구 원장 집계">
+          <div>
+            <dt>완료 라운드</dt>
+            <dd className="number">{overview ? progress.metrics.completedRuns.toLocaleString() : '—'}</dd>
+          </div>
+          <div>
+            <dt>누적 시행 (nCumulative)</dt>
+            <dd className="number">{overview ? progress.metrics.trialsCumulative.toLocaleString() : '—'}</dd>
+          </div>
+          <div>
+            <dt>아레나 세션</dt>
+            <dd className="number">{overview ? progress.metrics.arenaSessions.toLocaleString() : '—'}</dd>
+          </div>
+          <div>
+            <dt>후보 진단</dt>
+            <dd className="number">{overview ? progress.metrics.candidates.toLocaleString() : '—'}</dd>
+          </div>
+          <div>
+            <dt>bwrap RSI 등반</dt>
+            <dd className="number">{sectionErrors.rsiRuns ? '조회 실패' : progress.metrics.rsiRunsCount.toLocaleString()}</dd>
+          </div>
+        </dl>
+
+        <div className="sv2-pb-autopilot-status" data-testid="playbook-autopilot-detection">
+          <CalendarClock size={15} className="sv2-icon-teal" aria-hidden="true" />
+          <div className="sv2-pb-autopilot-status-text">
+            <strong>최근 정기 자동화 감지</strong>
+            <p className="sv2-muted">{progress.latestAutopilot.summaryText}</p>
+          </div>
+          {progress.latestAutopilot.detected && progress.latestAutopilot.runId && (
+            <button
+              type="button"
+              className="button secondary sv2-pb-btn"
+              onClick={() =>
+                onSelectTab('evolution', {
+                  runId: progress.latestAutopilot.runId ?? undefined,
+                  focusTab: true,
+                })
+              }
+            >
+              자동화 라운드 보기
+              <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <div
+          className={`sv2-status-note ${progress.observedReadiness.tone === 'warn' ? 'warn' : 'info'}`}
+          data-testid="playbook-observed-readiness"
+          role="status"
+        >
+          <AlertTriangle size={16} aria-hidden="true" className="sv2-pb-note-icon" />
+          <span>{progress.observedReadiness.message}</span>
+        </div>
+      </div>
+
+      {/* 섹션 C 핵심: 소유자 수동 재현 5단계 액션 카드 (기본 노출 + 상세 조작/기준 접기·펼치기) */}
+      <div className="sv2-pb-block" aria-label="소유자 수동 재현 5단계 따라하기">
+        <div className="sv2-pb-block-head">
+          <h3>소유자 수동 재현 5단계 따라하기</h3>
+          <span className="sv2-muted">각 단계 버튼으로 해당 탭에 즉시 이동해 동일 절차를 재현할 수 있습니다.</span>
+        </div>
+
+        <ol className="sv2-pb-manual-grid" data-testid="playbook-manual-steps">
+          {MANUAL_PLAYBOOK_STEPS.map(item => (
+            <li key={item.step} className="sv2-pb-manual-card">
+              <div className="sv2-pb-manual-head">
+                <strong>{item.title}</strong>
+                <p className="sv2-muted">{item.goal}</p>
+              </div>
+              <details className="sv2-pb-step-details">
+                <summary className="sv2-pb-summary">입력값·합격/중단 기준 펼치기</summary>
+                <ul className="sv2-pb-action-list">
+                  {item.uiActions.map((act, idx) => (
+                    <li key={idx}>{act}</li>
+                  ))}
+                </ul>
+                <p className="sv2-pb-criteria">{item.passStopCriteria}</p>
+              </details>
+              <button
+                type="button"
+                className="button secondary sv2-pb-btn"
+                data-testid={`playbook-jump-${item.targetTab}`}
+                onClick={() => onSelectTab(item.targetTab, { focusTab: true })}
+              >
+                {item.actionLabel}
+                <ArrowRight size={14} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ol>
+      </div>
+
+      {/* 섹션 B: 실전 기준 캠페인 성과 대조표 (접기/펼치기) */}
+      <details className="sv2-pb-collapsible" data-testid="playbook-benchmark-details">
+        <summary className="sv2-pb-summary sv2-pb-collapsible-summary">
+          <span className="sv2-pb-summary-label">
+            <Trophy size={15} className="sv2-icon-teal" aria-hidden="true" />
+            <strong>실전 기준 캠페인 성과 대조표 (2026-12-03 실측 스냅샷)</strong>
+          </span>
+          <span className="sv2-muted">Arena 1위 89.01 (+31.31p) · 외부 미노출 1위 50.09</span>
+        </summary>
+
+        <div className="sv2-pb-collapsible-body">
+          <p className="sv2-status-note info" data-testid="playbook-benchmark-disclaimer">
+            {CAMPAIGN_BENCHMARK_SNAPSHOT.disclaimer}
+          </p>
+
+          <div className="sv2-table-scroll">
+            <table className="sv2-table sv2-pb-bench-table">
+              <caption>2026-12-03 합성 벤치마크 기준선 대비 상위 전략 5종 실측 대조표</caption>
+              <thead>
+                <tr>
+                  <th scope="col">구분</th>
+                  <th scope="col">전략 · 게놈</th>
+                  <th scope="col" className="number">Arena 점수</th>
+                  <th scope="col" className="number">수익률</th>
+                  <th scope="col" className="number">Sharpe</th>
+                  <th scope="col" className="number">MDD</th>
+                  <th scope="col">외부 미노출 HO</th>
+                </tr>
+              </thead>
+              <tbody>
+                {CAMPAIGN_BENCHMARK_SNAPSHOT.rows.map(row => (
+                  <tr key={row.id}>
+                    <td><strong>{row.rankLabel}</strong></td>
+                    <td>
+                      <div>{row.strategyLabel}</div>
+                      <small className="sv2-muted">
+                        <code>{row.genomeShortId}</code>
+                        {row.note ? ` · ${row.note}` : ''}
+                      </small>
+                    </td>
+                    <td className="number"><strong>{row.arenaScore}</strong></td>
+                    <td className="number">{row.totalReturn}</td>
+                    <td className="number">{row.sharpe}</td>
+                    <td className="number">{row.maxDrawdown}</td>
+                    <td>{row.externalHoldout}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="sv2-pb-lessons">
+            <h4>핵심 실증 교훈 3줄</h4>
+            <ol>
+              {CAMPAIGN_BENCHMARK_SNAPSHOT.lessons.map((lesson, idx) => (
+                <li key={idx}>{lesson}</li>
+              ))}
+            </ol>
+          </div>
+        </div>
+      </details>
+
+      {/* 섹션 C-2: 정기 자동화 스케줄 및 수동 CLI 실행 3종 (접기/펼치기) */}
+      <details className="sv2-pb-collapsible" data-testid="playbook-autopilot-details">
+        <summary className="sv2-pb-summary sv2-pb-collapsible-summary">
+          <span className="sv2-pb-summary-label">
+            <Terminal size={15} className="sv2-icon-teal" aria-hidden="true" />
+            <strong>정기 자동화 ({AUTOPILOT_SCHEDULE_INFO.botName}) · 수동 CLI 3종</strong>
+          </span>
+          <span className="sv2-muted">{AUTOPILOT_SCHEDULE_INFO.scheduleLabel} · {AUTOPILOT_SCHEDULE_INFO.planesLabel}</span>
+        </summary>
+
+        <div className="sv2-pb-collapsible-body">
+          <div className="sv2-pb-schedule-card">
+            <div className="sv2-chip-row">
+              <Badge tone="teal">{AUTOPILOT_SCHEDULE_INFO.botName}</Badge>
+              <Badge tone="neutral">{AUTOPILOT_SCHEDULE_INFO.scheduleLabel}</Badge>
+              <Badge tone="neutral">{AUTOPILOT_SCHEDULE_INFO.planesLabel}</Badge>
+            </div>
+            <ul className="sv2-pb-action-list">
+              {AUTOPILOT_SCHEDULE_INFO.safetyRules.map((rule, idx) => (
+                <li key={idx}>{rule}</li>
+              ))}
+            </ul>
+          </div>
+
+          {copyFallbackMessage && (
+            <div className="sv2-status-note info" role="status" data-testid="playbook-copy-fallback">
+              {copyFallbackMessage}
+            </div>
+          )}
+
+          <div className="sv2-pb-cli-list">
+            {AUTOPILOT_CLI_PRESETS.map(preset => {
+              const copied = copiedPresetId === preset.id;
+              return (
+                <article key={preset.id} className="sv2-pb-cli-card">
+                  <div className="sv2-pb-cli-head">
+                    <div>
+                      <strong>{preset.title}</strong>
+                      <p className="sv2-muted">{preset.description}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="button secondary sv2-pb-btn"
+                      data-testid={`playbook-copy-${preset.id}`}
+                      onClick={() => void handleCopyCommand(preset.id, preset.command)}
+                    >
+                      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                      {copied ? '복사됨' : '명령 복사'}
+                    </button>
+                  </div>
+                  <div className="sv2-code-scroll">
+                    <pre className="sv2-pb-cli-code"><code>{preset.command}</code></pre>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      </details>
+    </section>
+  );
+}
+
+/** 나머지 6개 탭 상단(탭 바 아래)에 표시되는 콤팩트 1줄 작업 진행과정 리본. */
+export function PlaybookMiniBar({
+  overview,
+  datasets,
+  rsiRuns,
+  onOpenOverviewGuide,
+}: PlaybookMiniBarProps) {
+  const progress = computePlaybookLiveProgress({ overview, datasets, rsiRuns });
+
+  return (
+    <div
+      className="sv2-playbook-mini-bar sv2-research-scope"
+      data-testid="playbook-mini-bar"
+      role="region"
+      aria-label="작업 진행과정 요약 리본"
+    >
+      <div className="sv2-pb-mini-summary">
+        <Badge tone={progress.completedCount === 5 ? 'teal' : 'neutral'}>
+          진도 {progress.completedCount}/{progress.totalCount}
+        </Badge>
+        <span className="sv2-pb-mini-text">{progress.summaryLine}</span>
+        {!progress.observedReadiness.readyForResearch && (
+          <Badge tone="amber">관측 일봉 {progress.observedReadiness.tradingDays}/252일</Badge>
+        )}
+      </div>
+      <button
+        type="button"
+        className="button secondary sv2-pb-mini-btn"
+        onClick={onOpenOverviewGuide}
+      >
+        작업 과정·수동 가이드 보기
+        <ArrowRight size={14} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
