@@ -2024,3 +2024,99 @@ test('[R4 m-3] 커널 소켓 미바인딩 상태에서 expiresAt이 만료된 �
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('[R5 Astra R4 M-2] 심볼릭 링크 cwd에서 parseSyncDailyArgs + runSyncAdjustedDaily(--dry-run) end-to-end 실행 시 자가 거절 없이 DRY_RUN_OK(GET 1건)로 성공하고 realCwd와 동일한 락 경로·소켓 해시를 유지한다', async () => {
+  const seenRequests: string[] = [];
+  const server = createServer((req, res) => {
+    seenRequests.push(`${req.method} ${req.url}`);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/api/research/datasets') {
+      res.end(
+        JSON.stringify({
+          datasets: [
+            {
+              id: 'observed-daily-local',
+              datasetKind: 'observed_daily_adjusted',
+              available: true,
+              promotable: true,
+              tradingDays: 950,
+              assetCount: 5,
+              datasetSha: 'sha-sym-cwd',
+              sufficiencyStatus: 'SUFFICIENT_FOR_PROMOTION',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const base = mkdtempSync(path.join(tmpdir(), 'sync-daily-r5-symcwd-'));
+  const outside = mkdtempSync(path.join(tmpdir(), 'sync-daily-r5-outside-'));
+  try {
+    const realCwd = path.join(base, 'real-repo');
+    const symlinkCwd = path.join(base, 'symlink-repo');
+    mkdirSync(path.join(realCwd, '.local'), { recursive: true });
+    symlinkSync(realCwd, symlinkCwd);
+
+    const commonArgs = [
+      '--base-url',
+      `http://127.0.0.1:${port}`,
+      '--from',
+      TEST_FROM,
+      '--to',
+      TEST_TO,
+      '--codes',
+      FIVE_CODES,
+      '--dry-run',
+    ];
+
+    // 1) 심볼릭 링크 cwd end-to-end (--dry-run) -> FORBIDDEN_LOCK_PATH 없이 DRY_RUN_OK + GET /api/research/datasets 1회
+    const symOpts = parseSyncDailyArgs(commonArgs, { cwd: symlinkCwd, now: AFTER_CLOSE_NOW });
+    assert.equal(symOpts.cwd, path.resolve(symlinkCwd));
+    const symReport = await runSyncAdjustedDaily(symOpts);
+    assert.equal(symReport.status, 'DRY_RUN_OK');
+    assert.equal(symReport.exitCode, 0);
+    assert.deepEqual(seenRequests, ['GET /api/research/datasets']);
+
+    // 2) 실경로 realCwd 실행과 정규화 락 경로 및 커널 추상 소켓 SHA-256 해시 100% 일치
+    const realOpts = parseSyncDailyArgs(commonArgs, { cwd: realCwd, now: AFTER_CLOSE_NOW });
+    const realReport = await runSyncAdjustedDaily(realOpts);
+    assert.equal(realReport.status, 'DRY_RUN_OK');
+    assert.equal(realReport.exitCode, 0);
+    assert.equal(symOpts.autopilotLockPath, realOpts.autopilotLockPath);
+    assert.equal(symOpts.kisLockPath, realOpts.kisLockPath);
+    assert.equal(
+      computeKernelSocketHash(symOpts.autopilotLockPath),
+      computeKernelSocketHash(realOpts.autopilotLockPath),
+    );
+    assert.equal(
+      computeKernelSocketHash(symOpts.kisLockPath),
+      computeKernelSocketHash(realOpts.kisLockPath),
+    );
+
+    // 3) 심볼릭 cwd에서도 경계 밖 탈출(../outside.lock) 및 .local 내부 외부 심볼릭 디렉터리는 여전히 엄격 차단
+    assert.throws(
+      () => assertSafeLockPath('../outside.lock', symlinkCwd, '--autopilot-lock-path', false),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'FORBIDDEN_LOCK_PATH',
+    );
+    const escapeLink = path.join(realCwd, '.local', 'escape-dir');
+    symlinkSync(outside, escapeLink);
+    assert.throws(
+      () =>
+        assertSafeLockPath(
+          '.local/escape-dir/hijack.lock',
+          symlinkCwd,
+          '--autopilot-lock-path',
+          false,
+        ),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'FORBIDDEN_SYMLINK_PATH',
+    );
+  } finally {
+    await closeServer(server);
+    rmSync(base, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});

@@ -561,11 +561,18 @@ export function assertSafeLockPath(
   }
 
   const allowedLocalDir = path.resolve(cwd, '.local');
+  const resolvedRealCwd = existsSync(cwd) ? realpathSync(cwd) : path.resolve(cwd);
+  const allowedRealLocalDir = path.resolve(resolvedRealCwd, '.local');
   const allowedTmpDir = path.resolve('/tmp');
+  const allowedRealTmpDir = existsSync(allowedTmpDir) ? realpathSync(allowedTmpDir) : allowedTmpDir;
   const resolved = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
 
-  const inLocal = isPathInsideDir(resolved, allowedLocalDir);
-  const inTmp = allowTmpDir && isPathInsideDir(resolved, allowedTmpDir);
+  const inLocalAlias = isPathInsideDir(resolved, allowedLocalDir);
+  const inLocalReal = isPathInsideDir(resolved, allowedRealLocalDir);
+  const inTmpAlias = allowTmpDir && isPathInsideDir(resolved, allowedTmpDir);
+  const inTmpReal = allowTmpDir && isPathInsideDir(resolved, allowedRealTmpDir);
+  const inLocal = inLocalAlias || inLocalReal;
+  const inTmp = inTmpAlias || inTmpReal;
   if (!inLocal && !inTmp) {
     const allowedDesc = allowTmpDir
       ? `${allowedTmpDir} 또는 ${allowedLocalDir}`
@@ -576,7 +583,13 @@ export function assertSafeLockPath(
     );
   }
 
-  const containmentBase = inLocal ? allowedLocalDir : allowedTmpDir;
+  const containmentBase = inLocalAlias
+    ? allowedLocalDir
+    : inLocalReal
+      ? allowedRealLocalDir
+      : inTmpAlias
+        ? allowedTmpDir
+        : allowedRealTmpDir;
   const relInsideBase = path.relative(containmentBase, resolved);
   for (const seg of relInsideBase.split(path.sep)) {
     const low = seg.toLowerCase();
@@ -598,11 +611,11 @@ export function assertSafeLockPath(
     );
   }
 
-  const expectedRealBase = existsSync(containmentBase)
-    ? realpathSync(containmentBase)
-    : inLocal
-      ? path.resolve(existsSync(cwd) ? realpathSync(cwd) : path.resolve(cwd), '.local')
-      : containmentBase;
+  const expectedRealBase = inLocal
+    ? existsSync(allowedRealLocalDir)
+      ? realpathSync(allowedRealLocalDir)
+      : allowedRealLocalDir
+    : allowedRealTmpDir;
 
   let cur = path.dirname(resolved);
   const chain: string[] = [];
@@ -615,13 +628,16 @@ export function assertSafeLockPath(
   for (const dirCandidate of chain.reverse()) {
     if (existsSync(dirCandidate)) {
       const st = lstatSync(dirCandidate);
-      if (st.isSymbolicLink() && path.resolve(dirCandidate) !== allowedTmpDir) {
+      const isAllowedTmpCandidate =
+        path.resolve(dirCandidate) === allowedTmpDir ||
+        path.resolve(dirCandidate) === allowedRealTmpDir;
+      if (st.isSymbolicLink() && !isAllowedTmpCandidate) {
         throw new SyncDailyCliError(
           'FORBIDDEN_SYMLINK_PATH',
           `${label} 상위 경로에 심볼릭 링크는 허용되지 않습니다: ${dirCandidate}`,
         );
       }
-      if (!st.isDirectory() && !(st.isSymbolicLink() && path.resolve(dirCandidate) === allowedTmpDir)) {
+      if (!st.isDirectory() && !(st.isSymbolicLink() && isAllowedTmpCandidate)) {
         throw new SyncDailyCliError(
           'FORBIDDEN_FILE_TYPE',
           `${label} 상위 경로가 디렉터리가 아닙니다: ${dirCandidate}`,
