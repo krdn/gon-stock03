@@ -6,17 +6,18 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** 기본 로컬 연구 백엔드 포트(프론트엔드 포트는 연구 포트 - 1로 별도 차단). */
+/** 기본 로컬 연구 백엔드 포트(이 포트 미만은 프론트엔드 포트 포함 전부 차단). */
 const DEFAULT_RESEARCH_PORT = 4304;
-const BLOCKED_FRONTEND_PORT = DEFAULT_RESEARCH_PORT - 1;
 const DEFAULT_BASE_URL = `http://127.0.0.1:${DEFAULT_RESEARCH_PORT}`;
 const DEFAULT_TIMEOUT_MS = 2_700_000;
 const MIN_RESEARCH_TRADING_DAYS = 252;
 const MIN_PROMOTION_TRADING_DAYS = 756;
+const STALE_CORRUPT_LOCK_GRACE_MS = 5_000;
+const ARENA_STEP_SAFETY_LIMIT = 50;
 const EX_TEMPFAIL = 75;
 const EX_USAGE = 2;
 const EX_TIMEOUT = 124;
@@ -26,14 +27,52 @@ const ALLOWED_BUDGETS = ['quick', 'standard'] as const;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const WEEK_KEY_RE = /^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])$/;
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
+const SAFE_LOCK_BASENAME_RE = /^[A-Za-z0-9._-]+\.lock$/;
+const SAFE_REPORT_BASENAME_RE = /^[A-Za-z0-9._-]+\.json$/;
+const FORBIDDEN_PATH_TOKENS = ['.sqlite', '.sqlite-wal', '.sqlite-shm', '.sqlite-journal', '.db', '.env', '.git'] as const;
 
-/** 예산 프리셋별 기본 최대 시행 상한 및 최악 예상 시행 수(1단계 진화 + 2단계 가드레일 유도). */
-export const AUTOPILOT_BUDGET_LIMITS: Readonly<
-  Record<AutopilotBudget, { defaultMaxTrials: number; worstCaseTrials: number }>
-> = {
-  quick: { defaultMaxTrials: 35, worstCaseTrials: 30 },
-  standard: { defaultMaxTrials: 60, worstCaseTrials: 45 },
+const BUDGET_ITERATIONS: Readonly<Record<AutopilotBudget, number>> = {
+  quick: 4,
+  standard: 8,
 };
+
+/** 예산 프리셋별 기본 최대 시행 상한(보수적 최악 상한 수용). */
+export const AUTOPILOT_BUDGET_LIMITS: Readonly<
+  Record<AutopilotBudget, { defaultMaxTrials: number; evoWorstCase: number; inductionWorstCaseMax: number }>
+> = {
+  quick: { defaultMaxTrials: 65, evoWorstCase: 5, inductionWorstCaseMax: 57 },
+  standard: { defaultMaxTrials: 110, evoWorstCase: 9, inductionWorstCaseMax: 97 },
+};
+
+/** CLI `--help` / `-h` 사용법 안내 문구. */
+export const AUTOPILOT_HELP_TEXT = [
+  '전략 스튜디오 정기 자동화 오케스트레이터 CLI (Plane R + Plane A 전용)',
+  '',
+  '사용법:',
+  '  node --no-warnings scripts/research-autopilot.ts [옵션]',
+  '  npx tsx scripts/research-autopilot.ts [옵션]',
+  '',
+  '옵션:',
+  '  --dataset <auto|synthetic-regime-benchmark|observed-daily-local>  대상 데이터셋 (기본: auto)',
+  '  --budget <quick|standard>                                         탐색 예산 프리셋 (기본: quick, deep 금지)',
+  '  --max-trials <양의정수>                                           허용 최대 누적 시행 증가 상한 (기본: quick=65, standard=110)',
+  `  --base-url <url>                                                  로컬 연구 백엔드 URL (기본: ${DEFAULT_BASE_URL}, 루프백 http: 포트 ${DEFAULT_RESEARCH_PORT}~65535만 허용)`,
+  '  --week-key <YYYY-Www>                                             주간 멱등 키 (기본: KST 현재 ISO 주차)',
+  '  --report-path <path>                                              리포트 JSON 저장 경로 (.local/*.json 전용)',
+  '  --lock-path <path>                                                로컬 파일 락 경로 (.local/*.lock 전용)',
+  `  --timeout-ms <ms>                                                 전체 실행 제한 시간 (기본: ${DEFAULT_TIMEOUT_MS}ms = 45분)`,
+  '  --dry-run                                                         클라이언트 쓰기·Ablation 요청 0건 (GET /overview·GET /datasets 조회 전용; 서버 overview가 만료 고아 lease를 자체 정리할 수 있음)',
+  '  --register-candidates                                             완료 후 승격 후보 등록 opt-in (기본: 비활성)',
+  '  --json                                                            기계 판독 JSON 리포트 출력',
+  '  -h, --help                                                        이 도움말을 출력하고 종료 (네트워크·파일 접근 0건)',
+  '',
+  '종료 코드:',
+  '  0    정상 완료 또는 의도된 Fail-Closed 스킵 (표본 부족/락 점유/활성 라운드/긴급정지/예산 사전 차단/도움말)',
+  '  1    실행 단계 오류 또는 Arena 비정상 종료 (원자 실패 리포트 기록)',
+  '  2    CLI 옵션·보안 경계 검증 실패 또는 명시적 observed 표본 부족',
+  '  75   연구 백엔드 미기동 (EX_TEMPFAIL, 자동 기동 금지)',
+  '  124  제한 시간 초과 (TIMEOUT_LEFT_RUNNING, 실행 중 라운드 강제 취소 금지)',
+].join('\n');
 
 export type AutopilotDatasetOption = (typeof ALLOWED_DATASETS)[number];
 export type ResolvedResearchDatasetId = 'synthetic-regime-benchmark' | 'observed-daily-local';
@@ -49,10 +88,13 @@ export type AutopilotStatus =
   | 'SKIPPED_OBSERVED_INSUFFICIENT'
   | 'SKIPPED_TRIAL_BUDGET_EXCEEDED'
   | 'SKIPPED_CONCURRENCY_LIMIT'
+  | 'ARENA_CANCELLED'
+  | 'ARENA_INCOMPLETE_STEP_LIMIT'
   | 'TIMEOUT_LEFT_RUNNING'
   | 'FAILED';
 
 export interface AutopilotCliOptions {
+  help: boolean;
   dataset: AutopilotDatasetOption;
   budget: AutopilotBudget;
   maxTrials: number;
@@ -114,6 +156,12 @@ export interface ResearchGenomeDto {
   genomeId: string;
   family: string;
   unconstrained: boolean;
+  genome?: {
+    risk?: {
+      unconstrained?: boolean;
+      rules?: unknown[];
+    };
+  };
   latestMetrics?: { totalScore?: number } | null;
 }
 
@@ -156,6 +204,14 @@ export interface ResearchArenaDto {
   updatedAt: string;
 }
 
+export interface ResearchCandidateDto {
+  id: string;
+  runId: string;
+  genomeId: string;
+  eligible: boolean;
+  primaryReason: string | null;
+}
+
 export interface AutopilotReport {
   schemaVersion: 'research-autopilot-report/1';
   weekKey: string;
@@ -166,10 +222,16 @@ export interface AutopilotReport {
   datasetReason: string;
   budget: AutopilotBudget;
   maxTrials: number;
+  plannedEvoWorstCase: number;
+  plannedInductionWorstCase: number | null;
   plannedWorstCaseTrials: number;
+  actualTrialsDelta: number | null;
+  step2SkippedReason: string | null;
   dryRun: boolean;
   status: AutopilotStatus;
   detail: string;
+  errorCode: string | null;
+  errorMessage: string | null;
   nCumulativeBefore: number | null;
   nCumulativeAfter: number | null;
   observedReadiness: {
@@ -196,6 +258,7 @@ export interface AutopilotReport {
     genomeId: string;
     eligible: boolean;
     primaryReason: string | null;
+    reused: boolean;
   } | null;
   exitCode: number;
 }
@@ -228,6 +291,33 @@ class ResearchClientError extends Error {
   }
 }
 
+/**
+ * 1단계(`evolution`) 최악 예상 시행 수의 수학적 보수 상한을 반환한다.
+ * - `iter = 0` 기준선 1건 + `BUDGET_PRESET_ITERATIONS[budget]` 회(quick=4 → 5, standard=8 → 9).
+ */
+export function estimateWorstCaseEvolutionTrials(budget: AutopilotBudget): number {
+  return 1 + BUDGET_ITERATIONS[budget];
+}
+
+/**
+ * 2단계(`guardrail_induction`) 최악 예상 시행 수의 수학적 보수 상한을 반환한다.
+ * - `server/research/research-worker.ts` 기준:
+ *   - `iter = 0`: 기준선 1건
+ *   - `iter = 1`: `1(U팔) + (k>0 ? 1 : 0)(시드 규칙) + 3(induceScreenCap) + LOO(S1) + 1(생존자)`
+ *     (`k = min(6, parentRuleCount)`, `S1 = k >= 4 ? k : min(4, k + 3)`, `LOO(S) = S <= 1 ? 0 : S*(S+1)/2 - 1`)
+ *   - `iter = 2..N`: 각 최대 10건 (`k=0, S=3`)
+ * - 결과: `quick` → `k=0: 41`, `k=6: 57` / `standard` → `k=0: 81`, `k=6: 97`.
+ */
+export function estimateWorstCaseInductionTrials(budget: AutopilotBudget, parentRuleCount: number): number {
+  const iters = BUDGET_ITERATIONS[budget];
+  const k = Math.min(6, Math.max(0, Number.isFinite(parentRuleCount) ? Math.floor(parentRuleCount) : 6));
+  const s1 = k >= 4 ? k : Math.min(4, k + 3);
+  const loo1 = s1 <= 1 ? 0 : (s1 * (s1 + 1)) / 2 - 1;
+  const iter1Max = 1 + (k > 0 ? 1 : 0) + 3 + loo1 + 1;
+  const subsequentIterMax = 10;
+  return 1 + iter1Max + Math.max(0, iters - 1) * subsequentIterMax;
+}
+
 /** 지정 시각(기본 현재)을 `Asia/Seoul` KST 기준 ISO 8601 주차(`YYYY-Www`)로 계산한다. */
 export function computeKstIsoWeekKey(date: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -251,9 +341,9 @@ export function computeKstIsoWeekKey(date: Date = new Date()): string {
 }
 
 /**
- * 연구 서버 기본 URL을 SSRF·비루프백·프론트엔드 포트 접근으로부터 엄격 검증한다.
+ * 연구 서버 기본 URL을 SSRF·비루프백·프론트엔드 및 하위 포트 접근으로부터 엄격 검증한다.
  * - `http:` 프로토콜과 루프백 호스트(`127.0.0.1`, `localhost`, `::1`)만 허용한다.
- * - 명시 포트(`1024..65535`)가 필요하며 프론트엔드 개발 포트(연구 포트 - 1)는 즉시 거부한다.
+ * - 명시 포트 범위는 기본 연구 백엔드 포트(`4304`)~`65535`로 제한해 프론트엔드 포트 및 하위 포트를 차단한다.
  */
 export function validateLoopbackResearchBaseUrl(rawUrl: string): string {
   let parsed: URL;
@@ -281,17 +371,14 @@ export function validateLoopbackResearchBaseUrl(rawUrl: string): string {
   if (!parsed.port || !/^\d+$/.test(parsed.port)) {
     throw new AutopilotCliError(
       'INVALID_PORT',
-      `--base-url에는 명시적 루프백 포트(기본 ${DEFAULT_RESEARCH_PORT})가 필요합니다.`,
+      `--base-url에는 명시적 루프백 포트(${DEFAULT_RESEARCH_PORT}~65535)가 필요합니다.`,
     );
   }
   const port = Number(parsed.port);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    throw new AutopilotCliError('INVALID_PORT', `허용 포트 범위(1024~65535)를 벗어났습니다: ${port}`);
-  }
-  if (port === BLOCKED_FRONTEND_PORT) {
+  if (!Number.isInteger(port) || port < DEFAULT_RESEARCH_PORT || port > 65535) {
     throw new AutopilotCliError(
-      'FORBIDDEN_FRONTEND_PORT',
-      `프론트엔드 포트는 연구 자동화 대상으로 금지됩니다(연구 백엔드 포트 ${DEFAULT_RESEARCH_PORT}만 사용하세요).`,
+      'FORBIDDEN_PORT',
+      `프론트엔드 포트를 포함한 하위 포트는 금지됩니다(허용 연구 포트 범위: ${DEFAULT_RESEARCH_PORT}~65535, 입력: ${port}).`,
     );
   }
   if ((parsed.pathname !== '' && parsed.pathname !== '/') || parsed.search !== '' || parsed.hash !== '') {
@@ -314,11 +401,13 @@ const ALLOWED_ENDPOINT_RULES: readonly EndpointRule[] = [
   { method: 'GET', pattern: /^\/api\/research\/overview$/ },
   { method: 'GET', pattern: /^\/api\/research\/datasets$/ },
   { method: 'GET', pattern: /^\/api\/research\/genomes$/, allowLimitQuery: true },
+  { method: 'GET', pattern: /^\/api\/research\/genomes\/[A-Za-z0-9._:-]{1,120}$/ },
   { method: 'GET', pattern: /^\/api\/research\/runs$/, allowLimitQuery: true },
   { method: 'POST', pattern: /^\/api\/research\/runs$/ },
   { method: 'GET', pattern: /^\/api\/research\/runs\/[A-Za-z0-9._:-]{1,120}$/ },
   { method: 'POST', pattern: /^\/api\/research\/runs\/[A-Za-z0-9._:-]{1,120}\/branch$/ },
   { method: 'POST', pattern: /^\/api\/research\/runs\/[A-Za-z0-9._:-]{1,120}\/candidates$/ },
+  { method: 'GET', pattern: /^\/api\/research\/candidates$/, allowLimitQuery: true },
   { method: 'GET', pattern: /^\/api\/research\/arena$/, allowLimitQuery: true },
   { method: 'POST', pattern: /^\/api\/research\/arena\/start$/ },
   { method: 'GET', pattern: /^\/api\/research\/arena\/[A-Za-z0-9._:-]{1,120}$/ },
@@ -377,10 +466,18 @@ function isPathInsideDir(targetPath: string, baseDir: string): boolean {
 }
 
 /**
- * 리포트·락 파일 경로가 `<cwd>/.local/` 내부에 엄격 격리되어 있으며
- * 심볼릭 링크 탈출 및 Git 추적 경로 오염이 없음을 검증한다.
+ * 리포트(`.json`)·락(`.lock`) 파일 경로가 `<cwd>/.local/` 내부에 격리되어 있으며
+ * SQLite 원장·`.env`·`.git`·심볼릭 링크·비정규 파일(디렉터리/FIFO 등)을 침범하지 않음을 검증한다.
  */
-export function assertContainedLocalPath(rawPath: string, cwd: string, label: string): string {
+export function assertContainedLocalPath(
+  rawPath: string,
+  cwd: string,
+  label: string,
+  kind: 'lock' | 'report' = label.includes('lock') ? 'lock' : 'report',
+): string {
+  if (!rawPath || rawPath.includes('\0')) {
+    throw new AutopilotCliError('FORBIDDEN_FILE_PATH', `${label} 경로가 유효하지 않습니다.`);
+  }
   const allowedLocalDir = path.resolve(cwd, '.local');
   const resolved = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
 
@@ -391,7 +488,35 @@ export function assertContainedLocalPath(rawPath: string, cwd: string, label: st
     );
   }
 
-  // 기존 디렉터리 또는 파일의 심볼릭 링크 탈출 검증
+  const relInsideLocal = path.relative(allowedLocalDir, resolved);
+  const segments = relInsideLocal.split(path.sep);
+  for (const seg of segments) {
+    const low = seg.toLowerCase();
+    for (const forbidden of FORBIDDEN_PATH_TOKENS) {
+      if (low === forbidden || low.includes(forbidden)) {
+        throw new AutopilotCliError(
+          'FORBIDDEN_PROTECTED_PATH',
+          `${label} 경로에 보호 대상 파일/확장자('${forbidden}')는 절대 사용할 수 없습니다: ${rawPath}`,
+        );
+      }
+    }
+  }
+
+  const baseName = path.basename(resolved);
+  if (kind === 'lock' && !SAFE_LOCK_BASENAME_RE.test(baseName)) {
+    throw new AutopilotCliError(
+      'INVALID_LOCK_FILENAME',
+      `${label} 파일명은 반드시 .lock 확장자의 안전한 파일명이어야 합니다(입력: ${baseName}).`,
+    );
+  }
+  if (kind === 'report' && !SAFE_REPORT_BASENAME_RE.test(baseName)) {
+    throw new AutopilotCliError(
+      'INVALID_REPORT_FILENAME',
+      `${label} 파일명은 반드시 .json 확장자의 안전한 파일명이어야 합니다(입력: ${baseName}).`,
+    );
+  }
+
+  // 기존 상위 디렉터리 및 대상 파일의 심볼릭 링크·비정규 파일 검사
   const resolvedCwd = existsSync(cwd) ? realpathSync(cwd) : path.resolve(cwd);
   const expectedRealLocal = path.resolve(resolvedCwd, '.local');
 
@@ -412,6 +537,12 @@ export function assertContainedLocalPath(rawPath: string, cwd: string, label: st
           `${label} 상위 경로에 심볼릭 링크는 허용되지 않습니다: ${dirCandidate}`,
         );
       }
+      if (!st.isDirectory()) {
+        throw new AutopilotCliError(
+          'FORBIDDEN_FILE_TYPE',
+          `${label} 상위 경로가 디렉터리가 아닙니다: ${dirCandidate}`,
+        );
+      }
       const realDir = realpathSync(dirCandidate);
       if (realDir !== expectedRealLocal && !isPathInsideDir(realDir, expectedRealLocal)) {
         throw new AutopilotCliError(
@@ -422,7 +553,7 @@ export function assertContainedLocalPath(rawPath: string, cwd: string, label: st
     }
   }
 
-  if (existsSync(resolved)) {
+  try {
     const st = lstatSync(resolved);
     if (st.isSymbolicLink()) {
       throw new AutopilotCliError(
@@ -430,6 +561,16 @@ export function assertContainedLocalPath(rawPath: string, cwd: string, label: st
         `${label} 대상 파일은 심볼릭 링크일 수 없습니다: ${resolved}`,
       );
     }
+    if (!st.isFile()) {
+      throw new AutopilotCliError(
+        'FORBIDDEN_FILE_TYPE',
+        `${label} 대상은 일반 파일이어야 합니다(디렉터리/FIFO/소켓 금지): ${resolved}`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof AutopilotCliError) throw err;
+    const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
+    if (code !== 'ENOENT') throw err;
   }
 
   return resolved;
@@ -441,13 +582,35 @@ export function parseAutopilotArgs(
   options: { cwd?: string; now?: Date } = {},
 ): AutopilotCliOptions {
   const cwd = path.resolve(options.cwd ?? process.cwd());
+  const defaultReportPath = path.join(cwd, '.local', 'research-autopilot-latest.json');
+  const defaultLockPath = path.join(cwd, '.local', 'research-autopilot.lock');
+
+  // -h / --help는 네트워크·파일 접근 없이 즉시 반환
+  if (argv.includes('--help') || argv.includes('-h')) {
+    return {
+      help: true,
+      dataset: 'auto',
+      budget: 'quick',
+      maxTrials: AUTOPILOT_BUDGET_LIMITS.quick.defaultMaxTrials,
+      baseUrl: DEFAULT_BASE_URL,
+      weekKey: computeKstIsoWeekKey(options.now ?? new Date()),
+      reportPath: defaultReportPath,
+      lockPath: defaultLockPath,
+      timeoutMs: DEFAULT_TIMEOUT_MS,
+      dryRun: false,
+      registerCandidates: false,
+      json: argv.includes('--json'),
+      cwd,
+    };
+  }
+
   let dataset: AutopilotDatasetOption = 'auto';
   let budget: AutopilotBudget = 'quick';
   let maxTrialsExplicit: number | null = null;
   let baseUrlRaw = DEFAULT_BASE_URL;
   let weekKey = computeKstIsoWeekKey(options.now ?? new Date());
-  let reportPathRaw = path.join(cwd, '.local', 'research-autopilot-latest.json');
-  let lockPathRaw = path.join(cwd, '.local', 'research-autopilot.lock');
+  let reportPathRaw = defaultReportPath;
+  let lockPathRaw = defaultLockPath;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let dryRun = false;
   let registerCandidates = false;
@@ -559,11 +722,26 @@ export function parseAutopilotArgs(
   }
 
   const baseUrl = validateLoopbackResearchBaseUrl(baseUrlRaw);
-  const reportPath = assertContainedLocalPath(reportPathRaw, cwd, '--report-path');
-  const lockPath = assertContainedLocalPath(lockPathRaw, cwd, '--lock-path');
+  const preResolvedReport = path.isAbsolute(reportPathRaw) ? path.resolve(reportPathRaw) : path.resolve(cwd, reportPathRaw);
+  const preResolvedLock = path.isAbsolute(lockPathRaw) ? path.resolve(lockPathRaw) : path.resolve(cwd, lockPathRaw);
+  if (preResolvedReport === preResolvedLock) {
+    throw new AutopilotCliError(
+      'SAME_LOCK_AND_REPORT_PATH',
+      '--lock-path와 --report-path는 서로 다른 파일 경로여야 합니다.',
+    );
+  }
+  const reportPath = assertContainedLocalPath(reportPathRaw, cwd, '--report-path', 'report');
+  const lockPath = assertContainedLocalPath(lockPathRaw, cwd, '--lock-path', 'lock');
+  if (reportPath === lockPath) {
+    throw new AutopilotCliError(
+      'SAME_LOCK_AND_REPORT_PATH',
+      '--lock-path와 --report-path는 서로 다른 파일 경로여야 합니다.',
+    );
+  }
   const maxTrials = maxTrialsExplicit ?? AUTOPILOT_BUDGET_LIMITS[budget].defaultMaxTrials;
 
   return {
+    help: false,
     dataset,
     budget,
     maxTrials,
@@ -595,6 +773,7 @@ interface LockFilePayload {
   pid: number;
   token: string;
   startedAt: string;
+  expiresAt: string;
   weekKey: string;
   timeoutMs: number;
 }
@@ -605,77 +784,154 @@ interface AcquiredLockHandle {
   release: () => Promise<void>;
 }
 
-async function tryWriteLockExclusive(lockPath: string, payload: LockFilePayload): Promise<boolean> {
-  try {
-    const handle = await open(lockPath, 'wx', 0o600);
-    try {
-      await handle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    return true;
-  } catch (err) {
-    const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
-    if (code === 'EEXIST') return false;
-    throw err;
-  }
-}
-
+/**
+ * 선기입 임시파일(`wx` + `fsync`) + POSIX 원자 `link(tmp, lockPath)`로 빈 파일 창 없이 락을 획득한다.
+ * - 생존 PID(`process.kill(pid, 0)` 성공 또는 `EPERM`)가 보유한 락은 만료 시각과 무관하게 절대 회수하지 않는다.
+ * - 죽은 PID(`ESRCH`) 또는 유예(5초) 경과 손상 파일만 `rename(lockPath, staleClaimPath)`으로 선형화 회수한다.
+ */
 async function acquireLocalFileLock(
   lockPath: string,
   weekKey: string,
   timeoutMs: number,
 ): Promise<AcquiredLockHandle | null> {
-  await mkdir(path.dirname(lockPath), { recursive: true });
+  const lockDir = path.dirname(lockPath);
+  await mkdir(lockDir, { recursive: true });
+
   const token = randomUUID();
+  const nowMs = Date.now();
   const payload: LockFilePayload = {
     pid: process.pid,
     token,
-    startedAt: new Date().toISOString(),
+    startedAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + timeoutMs).toISOString(),
     weekKey,
     timeoutMs,
   };
 
-  if (!(await tryWriteLockExclusive(lockPath, payload))) {
-    // 기존 락이 살아 있는 프로세스인지, stale PID 또는 타임아웃 초과인지 검사
-    let shouldReclaim = false;
-    try {
-      const raw = await readFile(lockPath, 'utf8');
-      const existing = JSON.parse(raw) as Partial<LockFilePayload>;
-      const existingPid = typeof existing.pid === 'number' ? existing.pid : -1;
-      const startedMs = typeof existing.startedAt === 'string' ? Date.parse(existing.startedAt) : Number.NaN;
-      const lockMaxAge = Math.max(
-        typeof existing.timeoutMs === 'number' && Number.isFinite(existing.timeoutMs)
-          ? existing.timeoutMs
-          : timeoutMs,
-        timeoutMs,
-      ) + 60_000;
-      const expired = Number.isFinite(startedMs) && Date.now() - startedMs > lockMaxAge;
-      const alive = isPidAlive(existingPid);
-      if (!alive || expired) {
-        shouldReclaim = true;
-      }
-    } catch {
-      // 손상된 락 파일은 안전 회수 대상
-      shouldReclaim = true;
-    }
-
-    if (!shouldReclaim) {
-      return null;
-    }
-
-    await unlink(lockPath).catch(() => {});
-    if (!(await tryWriteLockExclusive(lockPath, payload))) {
-      return null;
-    }
+  const tmpPath = path.join(lockDir, `.research-autopilot-lock-${process.pid}-${token}.tmp`);
+  const handle = await open(tmpPath, 'wx', 0o600);
+  try {
+    await handle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
   }
 
+  let acquiredIno = 0;
+  try {
+    const tmpStat = await lstat(tmpPath);
+    acquiredIno = tmpStat.ino;
+
+    const tryAtomicLink = async (): Promise<boolean> => {
+      try {
+        await link(tmpPath, lockPath);
+        return true;
+      } catch (err) {
+        const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
+        if (code === 'EEXIST') return false;
+        throw err;
+      }
+    };
+
+    if (!(await tryAtomicLink())) {
+      // 기존 락 검사: 심볼릭 링크/비정규 파일이면 즉시 차단, 생존 PID면 만료 여부와 무관하게 절대 회수 금지
+      let existingStat;
+      try {
+        existingStat = await lstat(lockPath);
+      } catch (err) {
+        const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
+        if (code === 'ENOENT') {
+          if (await tryAtomicLink()) {
+            return buildLockHandle(lockPath, token, acquiredIno);
+          }
+          return null;
+        }
+        throw err;
+      }
+
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        throw new AutopilotCliError(
+          'FORBIDDEN_LOCK_TARGET',
+          `락 경로가 일반 파일이 아니거나 심볼릭 링크입니다: ${lockPath}`,
+        );
+      }
+
+      let reclaimable = false;
+      try {
+        const raw = await readFile(lockPath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
+        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          if (isPidAlive(parsed.pid)) {
+            // 살아 있는 프로세스가 소유한 락은 만료 시각과 무관하게 절대 회수하지 않음
+            return null;
+          }
+          reclaimable = true;
+        } else {
+          // pid 필드가 누락된 손상 파일은 5초 유예 경과 시에만 회수 허용
+          reclaimable = Date.now() - existingStat.mtimeMs > STALE_CORRUPT_LOCK_GRACE_MS;
+        }
+      } catch {
+        reclaimable = Date.now() - existingStat.mtimeMs > STALE_CORRUPT_LOCK_GRACE_MS;
+      }
+
+      if (!reclaimable) {
+        return null;
+      }
+
+      // 선형화된 stale 회수: rename으로 단일 회수자가 소유권을 원자 이전 후 재검증하여 삭제
+      const staleClaimPath = path.join(lockDir, `.research-autopilot-stale-${process.pid}-${randomUUID()}.tmp`);
+      try {
+        await rename(lockPath, staleClaimPath);
+      } catch (err) {
+        const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
+        if (code === 'ENOENT') {
+          if (await tryAtomicLink()) {
+            return buildLockHandle(lockPath, token, acquiredIno);
+          }
+          return null;
+        }
+        throw err;
+      }
+
+      try {
+        const claimedRaw = await readFile(staleClaimPath, 'utf8');
+        const claimed = JSON.parse(claimedRaw) as Partial<LockFilePayload>;
+        if (
+          typeof claimed.pid === 'number' &&
+          Number.isInteger(claimed.pid) &&
+          claimed.pid > 0 &&
+          isPidAlive(claimed.pid)
+        ) {
+          // 경쟁으로 살아있는 프로세스 락을 옮겼다면 즉시 복원 후 스킵
+          await link(staleClaimPath, lockPath).catch(() => {});
+          await unlink(staleClaimPath).catch(() => {});
+          return null;
+        }
+      } catch {
+        // 손상된 stale 파일 확정
+      }
+
+      await unlink(staleClaimPath).catch(() => {});
+      if (!(await tryAtomicLink())) {
+        return null;
+      }
+    }
+
+    return buildLockHandle(lockPath, token, acquiredIno);
+  } finally {
+    await unlink(tmpPath).catch(() => {});
+  }
+}
+
+function buildLockHandle(lockPath: string, token: string, acquiredIno: number): AcquiredLockHandle {
   return {
     lockPath,
     token,
     async release() {
       try {
+        const st = await lstat(lockPath);
+        if (st.isSymbolicLink() || !st.isFile()) return;
+        if (acquiredIno > 0 && st.ino !== acquiredIno) return;
         const raw = await readFile(lockPath, 'utf8');
         const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
         if (parsed.token === token && parsed.pid === process.pid) {
@@ -736,81 +992,77 @@ function isConnectionFailure(err: unknown): boolean {
   return /ECONNREFUSED|fetch failed|connect ECONN/i.test(msg);
 }
 
-/** 화이트리스트 검증과 타임아웃·리다이렉트 차단을 적용한 연구 API 클라이언트. */
-class ResearchAutopilotClient {
-  private readonly baseUrl: string;
-  private readonly requestTimeoutMs: number;
+/**
+ * 연구 자동화 전용 단일 검증 HTTP 호출 함수(파일 전체에서 유일한 `fetch` 호출 지점).
+ * - 루프백 `baseUrl`, `/api/research/*` 화이트리스트, `redirect: 'error'`, 타임아웃, POST 헤더를 강제한다.
+ */
+async function researchRequest<T>(
+  baseUrl: string,
+  method: 'GET' | 'POST',
+  pathWithQuery: string,
+  options: { body?: Record<string, unknown>; requestTimeoutMs?: number } = {},
+): Promise<{ status: number; data: T }> {
+  const safeBaseUrl = validateLoopbackResearchBaseUrl(baseUrl);
+  const safePath = assertAllowedResearchEndpoint(method, pathWithQuery);
+  const fullUrl = `${safeBaseUrl}${safePath}`;
+  const requestTimeoutMs = Math.max(1_000, options.requestTimeoutMs ?? 30_000);
+  const headers: Record<string, string> = {};
+  let encodedBody: string | undefined;
 
-  constructor(baseUrl: string, requestTimeoutMs = 30_000) {
-    this.baseUrl = validateLoopbackResearchBaseUrl(baseUrl);
-    this.requestTimeoutMs = Math.max(1_000, requestTimeoutMs);
+  if (method === 'POST') {
+    headers['X-Workbench'] = 'local';
+    headers['Content-Type'] = 'application/json';
+    encodedBody = JSON.stringify(options.body ?? {});
   }
 
-  async request<T>(
-    method: 'GET' | 'POST',
-    pathWithQuery: string,
-    body?: Record<string, unknown>,
-  ): Promise<{ status: number; data: T }> {
-    const safePath = assertAllowedResearchEndpoint(method, pathWithQuery);
-    const fullUrl = `${this.baseUrl}${safePath}`;
-    const headers: Record<string, string> = {};
-    let encodedBody: string | undefined;
-
-    if (method === 'POST') {
-      headers['X-Workbench'] = 'local';
-      headers['Content-Type'] = 'application/json';
-      encodedBody = JSON.stringify(body ?? {});
-    }
-
-    let response: Response;
-    try {
-      response = await fetch(fullUrl, {
-        method,
-        headers,
-        body: encodedBody,
-        redirect: 'error',
-        signal: AbortSignal.timeout(this.requestTimeoutMs),
-      });
-    } catch (err) {
-      if (isConnectionFailure(err)) {
-        throw new ResearchClientError(
-          0,
-          'SERVER_UNAVAILABLE',
-          `연구 서버(${this.baseUrl})에 연결할 수 없습니다.`,
-          true,
-        );
-      }
+  let response: Response;
+  try {
+    response = await fetch(fullUrl, {
+      method,
+      headers,
+      body: encodedBody,
+      redirect: 'error',
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    });
+  } catch (err) {
+    if (isConnectionFailure(err)) {
       throw new ResearchClientError(
         0,
-        'REQUEST_FAILED',
-        err instanceof Error ? err.message : '연구 요청 실행 중 오류가 발생했습니다.',
-        false,
+        'SERVER_UNAVAILABLE',
+        `연구 서버(${safeBaseUrl})에 연결할 수 없습니다.`,
+        true,
       );
     }
-
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      parsed = (await response.json()) as Record<string, unknown>;
-    } catch {
-      parsed = null;
-    }
-
-    if (!response.ok) {
-      const code =
-        parsed && typeof parsed.code === 'string'
-          ? parsed.code
-          : parsed && typeof parsed.errorCode === 'string'
-            ? parsed.errorCode
-            : `HTTP_${response.status}`;
-      const message =
-        parsed && typeof parsed.error === 'string'
-          ? parsed.error
-          : `연구 API 오류 (HTTP ${response.status})`;
-      throw new ResearchClientError(response.status, code, message, false);
-    }
-
-    return { status: response.status, data: parsed as T };
+    throw new ResearchClientError(
+      0,
+      'REQUEST_FAILED',
+      err instanceof Error ? err.message : '연구 요청 실행 중 오류가 발생했습니다.',
+      false,
+    );
   }
+
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = (await response.json()) as Record<string, unknown>;
+  } catch {
+    parsed = null;
+  }
+
+  if (!response.ok) {
+    const code =
+      parsed && typeof parsed.code === 'string'
+        ? parsed.code
+        : parsed && typeof parsed.errorCode === 'string'
+          ? parsed.errorCode
+          : `HTTP_${response.status}`;
+    const message =
+      parsed && typeof parsed.error === 'string'
+        ? parsed.error
+        : `연구 API 오류 (HTTP ${response.status})`;
+    throw new ResearchClientError(response.status, code, message, false);
+  }
+
+  return { status: response.status, data: parsed as T };
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -856,42 +1108,95 @@ function selectArenaParticipants(
  */
 export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<AutopilotReport> {
   const baseUrl = validateLoopbackResearchBaseUrl(opts.baseUrl);
-  const reportPath = assertContainedLocalPath(opts.reportPath, opts.cwd, '--report-path');
-  const lockPath = assertContainedLocalPath(opts.lockPath, opts.cwd, '--lock-path');
-  const plannedWorstCaseTrials = AUTOPILOT_BUDGET_LIMITS[opts.budget].worstCaseTrials;
-  const pollIntervalMs = Math.max(50, opts.pollIntervalMs ?? 500);
-  const deadlineAt = Date.now() + opts.timeoutMs;
-  const client = new ResearchAutopilotClient(baseUrl, opts.requestTimeoutMs ?? Math.min(30_000, opts.timeoutMs));
+  const reportPath = assertContainedLocalPath(opts.reportPath, opts.cwd, '--report-path', 'report');
+  const lockPath = assertContainedLocalPath(opts.lockPath, opts.cwd, '--lock-path', 'lock');
+  if (reportPath === lockPath) {
+    throw new AutopilotCliError(
+      'SAME_LOCK_AND_REPORT_PATH',
+      '--lock-path와 --report-path는 서로 다른 파일 경로여야 합니다.',
+    );
+  }
 
-  const baseReport = (partial: Partial<AutopilotReport> & { status: AutopilotStatus; detail: string; exitCode: number }): AutopilotReport => ({
-    schemaVersion: 'research-autopilot-report/1',
-    weekKey: opts.weekKey,
-    generatedAt: new Date().toISOString(),
-    baseUrl,
-    datasetRequested: opts.dataset,
-    datasetId: null,
-    datasetReason: '',
-    budget: opts.budget,
-    maxTrials: opts.maxTrials,
-    plannedWorstCaseTrials,
-    dryRun: opts.dryRun,
-    nCumulativeBefore: null,
-    nCumulativeAfter: null,
-    observedReadiness: null,
-    runIds: { evolution: null, guardrailInduction: null },
-    ablationCheckedGenomeIds: [],
-    arenaId: null,
-    arenaReused: false,
-    finalLedgerHash: null,
-    championSummary: {
-      evolutionGenomeId: null,
-      guardrailGenomeId: null,
-      arenaWinnerGenomeId: null,
-      arenaWinnerScore: null,
-    },
-    candidateRegistered: null,
-    ...partial,
-  });
+  const plannedEvoWorstCase = estimateWorstCaseEvolutionTrials(opts.budget);
+  const defaultInductionMax = estimateWorstCaseInductionTrials(opts.budget, 6);
+  const pollIntervalMs = Math.max(50, opts.pollIntervalMs ?? 500);
+  const reqTimeoutMs = opts.requestTimeoutMs ?? Math.min(30_000, opts.timeoutMs);
+  const deadlineAt = Date.now() + opts.timeoutMs;
+
+  const callApi = <T>(method: 'GET' | 'POST', apiPath: string, body?: Record<string, unknown>) =>
+    researchRequest<T>(baseUrl, method, apiPath, { body, requestTimeoutMs: reqTimeoutMs });
+
+  // 실행 중 단계별 상태를 보존해 중간 오류·체크포인트에도 정확한 원자 리포트를 생성
+  let selectedDatasetId: ResolvedResearchDatasetId | null = null;
+  let datasetReason = '';
+  let nCumulativeBefore: number | null = null;
+  let observedReadiness: AutopilotReport['observedReadiness'] = null;
+  let plannedInductionWorstCase: number | null = defaultInductionMax;
+  let step2SkippedReason: string | null = null;
+  const runIds: { evolution: string | null; guardrailInduction: string | null } = {
+    evolution: null,
+    guardrailInduction: null,
+  };
+  const ablationCheckedGenomeIds: string[] = [];
+  let trackedArenaId: string | null = null;
+  let trackedArenaReused = false;
+  let trackedFinalLedgerHash: string | null = null;
+  let step1ChampionId: string | null = null;
+  let step2ChampionId: string | null = null;
+  let arenaWinnerGenomeId: string | null = null;
+  let arenaWinnerScore: number | null = null;
+  let candidateRegistered: AutopilotReport['candidateRegistered'] = null;
+
+  const buildReport = (
+    overrides: Partial<AutopilotReport> & { status: AutopilotStatus; detail: string; exitCode: number },
+  ): AutopilotReport => {
+    const nAfter = overrides.nCumulativeAfter !== undefined ? overrides.nCumulativeAfter : null;
+    const nBefore = overrides.nCumulativeBefore !== undefined ? overrides.nCumulativeBefore : nCumulativeBefore;
+    const actualTrialsDelta =
+      nBefore !== null && nAfter !== null ? Math.max(0, nAfter - nBefore) : null;
+    const effectiveInduction =
+      overrides.plannedInductionWorstCase !== undefined
+        ? overrides.plannedInductionWorstCase
+        : plannedInductionWorstCase;
+    const plannedWorstCaseTrials =
+      plannedEvoWorstCase + (step2SkippedReason ? 0 : (effectiveInduction ?? 0));
+
+    return {
+      schemaVersion: 'research-autopilot-report/1',
+      weekKey: opts.weekKey,
+      generatedAt: new Date().toISOString(),
+      baseUrl,
+      datasetRequested: opts.dataset,
+      datasetId: selectedDatasetId,
+      datasetReason,
+      budget: opts.budget,
+      maxTrials: opts.maxTrials,
+      plannedEvoWorstCase,
+      plannedInductionWorstCase: effectiveInduction,
+      plannedWorstCaseTrials,
+      actualTrialsDelta,
+      step2SkippedReason,
+      dryRun: opts.dryRun,
+      errorCode: null,
+      errorMessage: null,
+      nCumulativeBefore: nBefore,
+      nCumulativeAfter: nAfter,
+      observedReadiness,
+      runIds: { ...runIds },
+      ablationCheckedGenomeIds: [...ablationCheckedGenomeIds],
+      arenaId: trackedArenaId,
+      arenaReused: trackedArenaReused,
+      finalLedgerHash: trackedFinalLedgerHash,
+      championSummary: {
+        evolutionGenomeId: step1ChampionId,
+        guardrailGenomeId: step2ChampionId,
+        arenaWinnerGenomeId,
+        arenaWinnerScore,
+      },
+      candidateRegistered,
+      ...overrides,
+    };
+  };
 
   const finalize = async (report: AutopilotReport): Promise<AutopilotReport> => {
     if (!opts.dryRun) {
@@ -904,8 +1209,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   if (!opts.dryRun) {
     lockHandle = await acquireLocalFileLock(lockPath, opts.weekKey, opts.timeoutMs);
     if (!lockHandle) {
-      // 락 충돌 시 기존 리포트를 덮어쓰지 않고 즉시 종료
-      return baseReport({
+      return buildReport({
         status: 'SKIPPED_LOCK_HELD',
         detail: `로컬 자동화 락(${lockPath})을 다른 활성 프로세스가 점유 중이므로 즉시 스킵합니다.`,
         exitCode: 0,
@@ -914,22 +1218,24 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   }
 
   try {
-    // 1. 사전 읽기 전용 점검: GET /api/research/overview + GET /api/research/datasets
+    // 1. 사전 조회: GET /api/research/overview + GET /api/research/datasets
     let overview: ResearchOverviewDto;
     let datasets: ResearchDatasetDto[];
     try {
       const [ovRes, dsRes] = await Promise.all([
-        client.request<ResearchOverviewDto>('GET', '/api/research/overview'),
-        client.request<{ datasets: ResearchDatasetDto[] }>('GET', '/api/research/datasets'),
+        callApi<ResearchOverviewDto>('GET', '/api/research/overview'),
+        callApi<{ datasets: ResearchDatasetDto[] }>('GET', '/api/research/datasets'),
       ]);
       overview = ovRes.data;
       datasets = Array.isArray(dsRes.data?.datasets) ? dsRes.data.datasets : overview.datasets ?? [];
     } catch (err) {
       if (err instanceof ResearchClientError && err.isConnectionError) {
         return await finalize(
-          baseReport({
+          buildReport({
             status: 'SKIPPED_SERVER_UNAVAILABLE',
             detail: `연구 백엔드(${baseUrl})가 응답하지 않아 자동 기동 없이 Fail-Closed 종료합니다.`,
+            errorCode: 'SERVER_UNAVAILABLE',
+            errorMessage: err.message,
             exitCode: EX_TEMPFAIL,
           }),
         );
@@ -937,99 +1243,88 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       throw err;
     }
 
-    const nCumulativeBefore =
+    nCumulativeBefore =
       typeof overview.nCumulative === 'number'
         ? overview.nCumulative
         : overview.counts?.trialsCumulative ?? 0;
 
     const observedDs = datasets.find(d => d.id === 'observed-daily-local');
-    const observedTradingDays = observedDs && Number.isFinite(observedDs.tradingDays)
-      ? Math.max(0, Math.floor(observedDs.tradingDays))
-      : 0;
-    const observedReadiness = {
+    const observedTradingDays =
+      observedDs && Number.isFinite(observedDs.tradingDays)
+        ? Math.max(0, Math.floor(observedDs.tradingDays))
+        : 0;
+    observedReadiness = {
       tradingDays: observedTradingDays,
       requiredForResearch: MIN_RESEARCH_TRADING_DAYS as 252,
       requiredForPromotion: MIN_PROMOTION_TRADING_DAYS as 756,
     };
 
     // 2. DSR 보호 데이터셋 정책 판정
-    let selectedDatasetId: ResolvedResearchDatasetId;
-    let datasetReason: string;
-
     if (opts.dataset === 'auto') {
       if (observedTradingDays >= MIN_RESEARCH_TRADING_DAYS) {
         selectedDatasetId = 'observed-daily-local';
         datasetReason = 'AUTO_SELECTED_OBSERVED_SUFFICIENT';
       } else {
+        selectedDatasetId = 'observed-daily-local';
+        datasetReason = 'OBSERVED_INSUFFICIENT_TRADING_DAYS_NO_SYNTHETIC_FALLBACK';
         return await finalize(
-          baseReport({
-            datasetId: 'observed-daily-local',
-            datasetReason: 'OBSERVED_INSUFFICIENT_TRADING_DAYS_NO_SYNTHETIC_FALLBACK',
+          buildReport({
             status: 'SKIPPED_OBSERVED_INSUFFICIENT',
             detail: `관측 일봉 ${observedTradingDays}일 < 연구 최소 ${MIN_RESEARCH_TRADING_DAYS}일 — DSR 보호를 위해 합성 폴백 없이 진단 리포트만 저장합니다.`,
-            nCumulativeBefore,
             nCumulativeAfter: nCumulativeBefore,
-            observedReadiness,
             exitCode: 0,
           }),
         );
       }
     } else if (opts.dataset === 'observed-daily-local') {
+      selectedDatasetId = 'observed-daily-local';
       if (observedTradingDays < MIN_RESEARCH_TRADING_DAYS) {
+        datasetReason = 'EXPLICIT_OBSERVED_INSUFFICIENT_TRADING_DAYS';
         return await finalize(
-          baseReport({
-            datasetId: 'observed-daily-local',
-            datasetReason: 'EXPLICIT_OBSERVED_INSUFFICIENT_TRADING_DAYS',
+          buildReport({
             status: 'SKIPPED_OBSERVED_INSUFFICIENT',
             detail: `명시된 observed-daily-local 표본이 ${observedTradingDays}일로 최소 기준(${MIN_RESEARCH_TRADING_DAYS}일) 미만입니다.`,
-            nCumulativeBefore,
             nCumulativeAfter: nCumulativeBefore,
-            observedReadiness,
             exitCode: EX_USAGE,
           }),
         );
       }
-      selectedDatasetId = 'observed-daily-local';
       datasetReason = 'EXPLICIT_OBSERVED_DAILY_LOCAL';
     } else {
       selectedDatasetId = 'synthetic-regime-benchmark';
       datasetReason = 'EXPLICIT_SYNTHETIC_BENCHMARK';
     }
 
-    // 3. --dry-run 모드: 쓰기 및 /ablation 호출 0건으로 사전 점검 종료
+    // 3. --dry-run 모드: 클라이언트 POST 쓰기·Ablation 요청 0건 (서버 overview의 자체 lease 정리는 투명 명시)
     if (opts.dryRun) {
-      const reasons: string[] = [];
-      if ((overview.counts?.activeRuns ?? 0) > 0) reasons.push(`활성 수동 라운드 ${overview.counts.activeRuns}건`);
-      if (overview.riskHalted) reasons.push('전역 긴급정지 활성');
-      if (plannedWorstCaseTrials > opts.maxTrials) {
-        reasons.push(`예상 최악 시행(${plannedWorstCaseTrials}) > 상한(${opts.maxTrials})`);
+      const notes: string[] = [];
+      if ((overview.counts?.activeRuns ?? 0) > 0) notes.push(`활성 수동 라운드 ${overview.counts.activeRuns}건`);
+      if (overview.riskHalted) notes.push('전역 긴급정지 활성');
+      if (plannedEvoWorstCase > opts.maxTrials) {
+        notes.push(`1단계 최악 시행(${plannedEvoWorstCase}) > 상한(${opts.maxTrials})`);
+      } else if (plannedEvoWorstCase + defaultInductionMax > opts.maxTrials) {
+        notes.push(`2단계 가드레일 유도는 실측 잔여 예산에 따라 생략될 수 있음(상한 ${opts.maxTrials})`);
       }
-      return baseReport({
-        datasetId: selectedDatasetId,
-        datasetReason,
+      const transparencyNote =
+        '클라이언트 쓰기·Ablation 요청 0건 (GET /overview·GET /datasets 조회 전용; 서버 overview가 만료 고아 lease를 자체 정리할 수 있음)';
+      return buildReport({
         status: 'DRY_RUN_OK',
         detail:
-          reasons.length > 0
-            ? `드라이런 완료(실제 실행 시 스킵 사유: ${reasons.join(', ')})`
-            : `드라이런 통과 — ${selectedDatasetId} · budget=${opts.budget} · 최악 예상 시행 ${plannedWorstCaseTrials}/${opts.maxTrials}`,
-        nCumulativeBefore,
+          notes.length > 0
+            ? `${transparencyNote} · 사전 진단: ${notes.join(', ')}`
+            : `${transparencyNote} · 대상=${selectedDatasetId}, budget=${opts.budget}, 1단계 상한=${plannedEvoWorstCase}, 2단계 최대 상한=${defaultInductionMax}, --max-trials=${opts.maxTrials}`,
         nCumulativeAfter: nCumulativeBefore,
-        observedReadiness,
         exitCode: 0,
       });
     }
 
-    // 4. 활성 수동 실행·전역 긴급정지·최악 시행 예산 사전 차단
+    // 4. 활성 수동 실행 · 전역 긴급정지 · 1단계 사전 시행 예산 차단
     if ((overview.counts?.activeRuns ?? 0) > 0) {
       return await finalize(
-        baseReport({
-          datasetId: selectedDatasetId,
-          datasetReason,
+        buildReport({
           status: 'SKIPPED_ACTIVE_RUN_EXISTS',
           detail: `진행 중인 연구 라운드(${overview.counts.activeRuns}건)가 있어 수동 작업 보호를 위해 스킵합니다.`,
-          nCumulativeBefore,
           nCumulativeAfter: nCumulativeBefore,
-          observedReadiness,
           exitCode: 0,
         }),
       );
@@ -1037,44 +1332,32 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
 
     if (overview.riskHalted === true) {
       return await finalize(
-        baseReport({
-          datasetId: selectedDatasetId,
-          datasetReason,
+        buildReport({
           status: 'SKIPPED_RISK_HALTED',
           detail: '전역 긴급정지(Fail-Closed)가 활성 상태이므로 자동화 파이프라인을 스킵합니다.',
-          nCumulativeBefore,
           nCumulativeAfter: nCumulativeBefore,
-          observedReadiness,
           exitCode: 0,
         }),
       );
     }
 
-    if (plannedWorstCaseTrials > opts.maxTrials) {
+    if (plannedEvoWorstCase > opts.maxTrials) {
       return await finalize(
-        baseReport({
-          datasetId: selectedDatasetId,
-          datasetReason,
+        buildReport({
           status: 'SKIPPED_TRIAL_BUDGET_EXCEEDED',
-          detail: `최악 예상 시행 수(${plannedWorstCaseTrials})가 허용 상한 --max-trials(${opts.maxTrials})를 초과해 쓰기 호출 없이 사전 차단했습니다.`,
-          nCumulativeBefore,
+          detail: `1단계 진화 최악 예상 시행 수(${plannedEvoWorstCase})가 허용 상한 --max-trials(${opts.maxTrials})를 초과해 쓰기 호출 0건으로 사전 차단했습니다.`,
           nCumulativeAfter: nCumulativeBefore,
-          observedReadiness,
           exitCode: 0,
         }),
       );
     }
 
     const datasetSlug = selectedDatasetId === 'synthetic-regime-benchmark' ? 'synth' : 'obs';
-    const runIds: { evolution: string | null; guardrailInduction: string | null } = {
-      evolution: null,
-      guardrailInduction: null,
-    };
 
     const pollRunToTerminal = async (runId: string): Promise<ResearchRunDto | null> => {
       const safeRunId = assertSafePathSegment(runId, 'runId');
       while (Date.now() < deadlineAt) {
-        const detail = await client.request<{ run: ResearchRunDto }>('GET', `/api/research/runs/${safeRunId}`);
+        const detail = await callApi<{ run: ResearchRunDto }>('GET', `/api/research/runs/${safeRunId}`);
         const run = detail.data.run;
         if (run.state === 'completed' || run.state === 'failed' || run.state === 'cancelled' || run.state === 'paused') {
           return run;
@@ -1089,7 +1372,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
     // 5. Step 1 — 무제한 진화 라운드 (주간 멱등키)
     let step1Run: ResearchRunDto;
     try {
-      const s1Start = await client.request<{ run: ResearchRunDto; replayed: boolean }>('POST', '/api/research/runs', {
+      const s1Start = await callApi<{ run: ResearchRunDto; replayed: boolean }>('POST', '/api/research/runs', {
         datasetId: selectedDatasetId,
         seed: `autopilot-${opts.weekKey}-evo`,
         mode: 'evolution',
@@ -1100,15 +1383,10 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       const settled = await pollRunToTerminal(s1Start.data.run.id);
       if (!settled) {
         return await finalize(
-          baseReport({
-            datasetId: selectedDatasetId,
-            datasetReason,
+          buildReport({
             status: 'TIMEOUT_LEFT_RUNNING',
             detail: `1단계 진화 라운드(${runIds.evolution})가 제한 시간을 초과해 강제 취소 없이 실행 상태를 유지한 채 종료합니다.`,
-            nCumulativeBefore,
             nCumulativeAfter: null,
-            observedReadiness,
-            runIds,
             exitCode: EX_TIMEOUT,
           }),
         );
@@ -1117,15 +1395,10 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
     } catch (err) {
       if (err instanceof ResearchClientError && err.status === 429) {
         return await finalize(
-          baseReport({
-            datasetId: selectedDatasetId,
-            datasetReason,
+          buildReport({
             status: 'SKIPPED_CONCURRENCY_LIMIT',
             detail: `1단계 진화 시작 시 동시 실행 상한(429 ${err.code})으로 스킵합니다.`,
-            nCumulativeBefore,
             nCumulativeAfter: nCumulativeBefore,
-            observedReadiness,
-            runIds,
             exitCode: 0,
           }),
         );
@@ -1135,385 +1408,415 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
 
     if (step1Run.state !== 'completed') {
       return await finalize(
-        baseReport({
-          datasetId: selectedDatasetId,
-          datasetReason,
+        buildReport({
           status: 'FAILED',
           detail: `1단계 진화 라운드(${step1Run.id})가 완료되지 못했습니다(state=${step1Run.state}).`,
-          nCumulativeBefore,
+          errorCode: step1Run.errorCode ?? `RUN_${step1Run.state.toUpperCase()}`,
+          errorMessage: `1단계 라운드 비정상 종료(${step1Run.state})`,
           nCumulativeAfter: step1Run.summary?.nCumulative ?? null,
-          observedReadiness,
-          runIds,
           exitCode: 1,
         }),
       );
     }
 
-    const step1ChampionId = step1Run.summary?.championGenomeId || step1Run.progress.championGenomeId;
+    step1ChampionId = step1Run.summary?.championGenomeId || step1Run.progress.championGenomeId;
 
-    // 6. Step 2 — 실패 기반 가드레일 유도 분기 (주간 멱등키)
-    let step2Run: ResearchRunDto;
-    try {
-      const safeRun1Id = assertSafePathSegment(step1Run.id, 'runId');
-      const s2Start = await client.request<{ run: ResearchRunDto; replayed: boolean }>(
-        'POST',
-        `/api/research/runs/${safeRun1Id}/branch`,
-        {
-          genomeId: step1ChampionId,
-          seed: `autopilot-${opts.weekKey}-gi`,
-          mode: 'guardrail_induction',
-          budgetPreset: opts.budget,
-          datasetId: selectedDatasetId,
-          idempotencyKey: `autopilot-${opts.weekKey}-${datasetSlug}-s2-gi-${opts.budget}`,
-        },
-      );
-      runIds.guardrailInduction = s2Start.data.run.id;
-      const settled = await pollRunToTerminal(s2Start.data.run.id);
-      if (!settled) {
-        return await finalize(
-          baseReport({
-            datasetId: selectedDatasetId,
-            datasetReason,
-            status: 'TIMEOUT_LEFT_RUNNING',
-            detail: `2단계 가드레일 유도 라운드(${runIds.guardrailInduction})가 제한 시간을 초과해 강제 취소 없이 유지한 채 종료합니다.`,
-            nCumulativeBefore,
-            nCumulativeAfter: null,
-            observedReadiness,
-            runIds,
-            championSummary: {
-              evolutionGenomeId: step1ChampionId,
-              guardrailGenomeId: null,
-              arenaWinnerGenomeId: null,
-              arenaWinnerScore: null,
-            },
-            exitCode: EX_TIMEOUT,
-          }),
+    // 6. 단계 간(Inter-stage) 실측 잔여 시행 예산 검증 후 Step 2 실행 여부 결정
+    const afterStep1Ov = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
+    const afterStep1NCumulative =
+      typeof afterStep1Ov.data.nCumulative === 'number'
+        ? afterStep1Ov.data.nCumulative
+        : afterStep1Ov.data.counts?.trialsCumulative ?? nCumulativeBefore;
+    const usedAfterStep1 = Math.max(0, afterStep1NCumulative - nCumulativeBefore);
+
+    let parentRuleCount = 6;
+    if (step1ChampionId) {
+      try {
+        const safeChampId = assertSafePathSegment(step1ChampionId, 'genomeId');
+        const champDetail = await callApi<{ genome: ResearchGenomeDto }>(
+          'GET',
+          `/api/research/genomes/${safeChampId}`,
         );
+        const rec = champDetail.data.genome;
+        if (rec.unconstrained || rec.genome?.risk?.unconstrained) {
+          parentRuleCount = 0;
+        } else if (Array.isArray(rec.genome?.risk?.rules)) {
+          parentRuleCount = rec.genome.risk.rules.length;
+        }
+      } catch {
+        // 조회 실패 시 보수적 최악 규칙 수(6) 유지
+        parentRuleCount = 6;
       }
-      step2Run = settled;
-    } catch (err) {
-      if (err instanceof ResearchClientError && err.status === 429) {
-        return await finalize(
-          baseReport({
-            datasetId: selectedDatasetId,
-            datasetReason,
-            status: 'SKIPPED_CONCURRENCY_LIMIT',
-            detail: `2단계 분기 시작 시 동시 실행 상한(429 ${err.code})으로 스킵합니다.`,
-            nCumulativeBefore,
-            nCumulativeAfter: step1Run.summary?.nCumulative ?? null,
-            observedReadiness,
-            runIds,
-            championSummary: {
-              evolutionGenomeId: step1ChampionId,
-              guardrailGenomeId: null,
-              arenaWinnerGenomeId: null,
-              arenaWinnerScore: null,
-            },
-            exitCode: 0,
-          }),
-        );
-      }
-      throw err;
     }
 
-    if (step2Run.state !== 'completed') {
-      return await finalize(
-        baseReport({
-          datasetId: selectedDatasetId,
-          datasetReason,
-          status: 'FAILED',
-          detail: `2단계 가드레일 유도 라운드(${step2Run.id})가 완료되지 못했습니다(state=${step2Run.state}).`,
-          nCumulativeBefore,
-          nCumulativeAfter: step2Run.summary?.nCumulative ?? null,
-          observedReadiness,
-          runIds,
-          championSummary: {
-            evolutionGenomeId: step1ChampionId,
-            guardrailGenomeId: null,
-            arenaWinnerGenomeId: null,
-            arenaWinnerScore: null,
+    plannedInductionWorstCase = estimateWorstCaseInductionTrials(opts.budget, parentRuleCount);
+    let step2Run: ResearchRunDto | null = null;
+
+    if (usedAfterStep1 + plannedInductionWorstCase > opts.maxTrials) {
+      step2SkippedReason = 'TRIAL_BUDGET_REMAINING_INSUFFICIENT';
+    } else {
+      try {
+        const safeRun1Id = assertSafePathSegment(step1Run.id, 'runId');
+        const s2Start = await callApi<{ run: ResearchRunDto; replayed: boolean }>(
+          'POST',
+          `/api/research/runs/${safeRun1Id}/branch`,
+          {
+            genomeId: step1ChampionId,
+            seed: `autopilot-${opts.weekKey}-gi`,
+            mode: 'guardrail_induction',
+            budgetPreset: opts.budget,
+            datasetId: selectedDatasetId,
+            idempotencyKey: `autopilot-${opts.weekKey}-${datasetSlug}-s2-gi-${opts.budget}`,
           },
-          exitCode: 1,
-        }),
-      );
+        );
+        runIds.guardrailInduction = s2Start.data.run.id;
+        const settled = await pollRunToTerminal(s2Start.data.run.id);
+        if (!settled) {
+          return await finalize(
+            buildReport({
+              status: 'TIMEOUT_LEFT_RUNNING',
+              detail: `2단계 가드레일 유도 라운드(${runIds.guardrailInduction})가 제한 시간을 초과해 강제 취소 없이 유지한 채 종료합니다.`,
+              nCumulativeAfter: null,
+              exitCode: EX_TIMEOUT,
+            }),
+          );
+        }
+        step2Run = settled;
+      } catch (err) {
+        if (err instanceof ResearchClientError && err.status === 429) {
+          return await finalize(
+            buildReport({
+              status: 'SKIPPED_CONCURRENCY_LIMIT',
+              detail: `2단계 분기 시작 시 동시 실행 상한(429 ${err.code})으로 스킵합니다.`,
+              nCumulativeAfter: afterStep1NCumulative,
+              exitCode: 0,
+            }),
+          );
+        }
+        throw err;
+      }
+
+      if (step2Run.state !== 'completed') {
+        return await finalize(
+          buildReport({
+            status: 'FAILED',
+            detail: `2단계 가드레일 유도 라운드(${step2Run.id})가 완료되지 못했습니다(state=${step2Run.state}).`,
+            errorCode: step2Run.errorCode ?? `RUN_${step2Run.state.toUpperCase()}`,
+            errorMessage: `2단계 라운드 비정상 종료(${step2Run.state})`,
+            nCumulativeAfter: step2Run.summary?.nCumulative ?? null,
+            exitCode: 1,
+          }),
+        );
+      }
+
+      step2ChampionId = step2Run.summary?.championGenomeId || step2Run.progress.championGenomeId;
     }
 
-    const step2ChampionId = step2Run.summary?.championGenomeId || step2Run.progress.championGenomeId;
+    const finalChampionId = step2ChampionId ?? step1ChampionId;
+    const finalSourceRunId = step2Run ? step2Run.id : step1Run.id;
 
     // 7. Step 3 — 챔피언 U/H/E Paired Ablation 점검
-    const ablationTargets = Array.from(new Set([step1ChampionId, step2ChampionId].filter(Boolean)));
-    const ablationCheckedGenomeIds: string[] = [];
+    const ablationTargets = Array.from(new Set([step1ChampionId, step2ChampionId].filter((v): v is string => Boolean(v))));
     for (const gid of ablationTargets) {
       try {
         const safeGid = assertSafePathSegment(gid, 'genomeId');
-        await client.request<Record<string, unknown>>('GET', `/api/research/ablation/${safeGid}`);
+        await callApi<Record<string, unknown>>('GET', `/api/research/ablation/${safeGid}`);
         ablationCheckedGenomeIds.push(gid);
       } catch (err) {
-        // 유니버스 불일치(422) 등 단일 게놈 진단 실패는 기록 후 계속 진행
         if (!(err instanceof ResearchClientError && err.status === 422)) {
           throw err;
         }
       }
     }
 
-    // 8. Step 4 — DEMO Shadow Arena (주간 동일 조합 중복 방지 + 실행 직전 긴급정지 재확인)
+    // 8. Step 4 — DEMO Shadow Arena (체크포인트·미완료 재개·완료 재사용·엄격 상태 판정)
     const [genomesRes, arenasRes, prevReport] = await Promise.all([
-      client.request<{ genomes: ResearchGenomeDto[] }>('GET', '/api/research/genomes?limit=50'),
-      client.request<{ sessions: ResearchArenaDto[] }>('GET', '/api/research/arena?limit=50'),
+      callApi<{ genomes: ResearchGenomeDto[] }>('GET', '/api/research/genomes?limit=50'),
+      callApi<{ sessions: ResearchArenaDto[] }>('GET', '/api/research/arena?limit=50'),
       readPreviousReport(reportPath),
     ]);
 
-    const participants = selectArenaParticipants(
-      [step2ChampionId, step1ChampionId],
-      genomesRes.data.genomes ?? [],
-      6,
-    );
+    const preferredArenaIds = [step2ChampionId, step1ChampionId].filter((v): v is string => Boolean(v));
+    const participants = selectArenaParticipants(preferredArenaIds, genomesRes.data.genomes ?? [], 6);
     const participantSig = sortedGenomeSignature(participants);
     const existingSessions = arenasRes.data.sessions ?? [];
 
-    let arenaSession: ResearchArenaDto | null = null;
-    let arenaReused = false;
+    const isSameCombo = (s: ResearchArenaDto) =>
+      s.datasetId === selectedDatasetId && sortedGenomeSignature(s.genomeIds) === participantSig;
+    const isResumableState = (s: ResearchArenaDto) =>
+      s.state === 'ready' || s.state === 'running' || s.state === 'paused';
 
-    // 기존 리포트에 이번 주차 완료 아레나가 기록되어 있고 원장에도 동일 조합이 존재하면 재사용
+    let currentArena: ResearchArenaDto | null = null;
+
+    // 8-a. 기존 리포트 체크포인트의 동일 주차 Arena 대조(완료 또는 미완료 재개 대상)
     if (prevReport?.weekKey === opts.weekKey && typeof prevReport.arenaId === 'string') {
       const matchedPrev = existingSessions.find(
-        s =>
-          s.id === prevReport.arenaId &&
-          s.state === 'completed' &&
-          s.datasetId === selectedDatasetId &&
-          sortedGenomeSignature(s.genomeIds) === participantSig,
+        s => s.id === prevReport.arenaId && isSameCombo(s) && (s.state === 'completed' || isResumableState(s)),
       );
       if (matchedPrev) {
-        arenaSession = matchedPrev;
-        arenaReused = true;
+        currentArena = matchedPrev;
+        trackedArenaReused = true;
       }
     }
 
-    // 리포트가 없더라도 이번 주차(KST ISO 주차 일치)에 동일 데이터셋·동일 게놈 조합 완료 세션이 있으면 재사용
-    if (!arenaSession) {
-      const matchedWeek = existingSessions.find(
-        s =>
-          s.state === 'completed' &&
-          s.datasetId === selectedDatasetId &&
-          sortedGenomeSignature(s.genomeIds) === participantSig &&
-          computeKstIsoWeekKey(new Date(s.createdAt)) === opts.weekKey,
+    // 8-b. 원장 목록에서 동일 주차 완료 세션 우선, 없으면 미완료 재개 가능 세션 대조
+    if (!currentArena) {
+      const sameWeekCompleted = existingSessions.find(
+        s => s.state === 'completed' && isSameCombo(s) && computeKstIsoWeekKey(new Date(s.createdAt)) === opts.weekKey,
       );
-      if (matchedWeek) {
-        arenaSession = matchedWeek;
-        arenaReused = true;
+      if (sameWeekCompleted) {
+        currentArena = sameWeekCompleted;
+        trackedArenaReused = true;
+      } else {
+        const sameWeekResumable = existingSessions.find(
+          s => isResumableState(s) && isSameCombo(s) && computeKstIsoWeekKey(new Date(s.createdAt)) === opts.weekKey,
+        );
+        if (sameWeekResumable) {
+          currentArena = sameWeekResumable;
+          trackedArenaReused = true;
+        }
       }
     }
 
-    if (!arenaSession && participants.length >= 2) {
-      // 아레나 시작 직전 전역 긴급정지 재확인
-      const preArenaOv = await client.request<ResearchOverviewDto>('GET', '/api/research/overview');
+    // 8-c. 신규 Arena 생성이 필요한 경우
+    if (!currentArena && participants.length >= 2) {
+      const preArenaOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
       if (preArenaOv.data.riskHalted === true) {
         return await finalize(
-          baseReport({
-            datasetId: selectedDatasetId,
-            datasetReason,
+          buildReport({
             status: 'SKIPPED_RISK_HALTED',
             detail: 'Shadow Arena 시작 직전 전역 긴급정지가 감지되어 아레나·후보 단계를 즉시 중단했습니다.',
-            nCumulativeBefore,
             nCumulativeAfter: preArenaOv.data.nCumulative,
-            observedReadiness,
-            runIds,
-            ablationCheckedGenomeIds,
-            championSummary: {
-              evolutionGenomeId: step1ChampionId,
-              guardrailGenomeId: step2ChampionId,
-              arenaWinnerGenomeId: null,
-              arenaWinnerScore: null,
-            },
             exitCode: 0,
           }),
         );
       }
 
-      const started = await client.request<{ arena: ResearchArenaDto }>('POST', '/api/research/arena/start', {
+      const started = await callApi<{ arena: ResearchArenaDto }>('POST', '/api/research/arena/start', {
         genomeIds: participants,
         datasetId: selectedDatasetId,
         speedMode: 'batch',
       });
-      let currentArena: ResearchArenaDto = started.data.arena;
-      arenaSession = currentArena;
+      currentArena = started.data.arena;
+      trackedArenaId = currentArena.id;
+      trackedArenaReused = false;
 
+      // arena/start 직후 체크포인트 리포트 즉시 저장(중단 후 재실행 시 동일 arenaId 재개 보장)
+      await writeReportAtomically(
+        reportPath,
+        buildReport({
+          status: 'TIMEOUT_LEFT_RUNNING',
+          detail: `Shadow Arena(${currentArena.id}) 시작 체크포인트 기록`,
+          nCumulativeAfter: preArenaOv.data.nCumulative,
+          exitCode: 0,
+        }),
+      );
+    }
+
+    if (currentArena) {
+      let activeArena: ResearchArenaDto = currentArena;
+      trackedArenaId = activeArena.id;
       let stepSafetyGuard = 0;
+
       while (
-        currentArena.state !== 'completed' &&
-        currentArena.state !== 'halted' &&
-        currentArena.state !== 'cancelled' &&
-        stepSafetyGuard < 50
+        activeArena.state !== 'completed' &&
+        activeArena.state !== 'halted' &&
+        activeArena.state !== 'cancelled' &&
+        stepSafetyGuard < ARENA_STEP_SAFETY_LIMIT
       ) {
         stepSafetyGuard += 1;
         if (Date.now() >= deadlineAt) {
           return await finalize(
-            baseReport({
-              datasetId: selectedDatasetId,
-              datasetReason,
+            buildReport({
               status: 'TIMEOUT_LEFT_RUNNING',
-              detail: `Shadow Arena(${currentArena.id}) 스텝 중 제한 시간을 초과했습니다.`,
-              nCumulativeBefore,
+              detail: `Shadow Arena(${activeArena.id}) 스텝 중 제한 시간을 초과했습니다.`,
               nCumulativeAfter: null,
-              observedReadiness,
-              runIds,
-              ablationCheckedGenomeIds,
-              arenaId: currentArena.id,
-              arenaReused: false,
-              championSummary: {
-                evolutionGenomeId: step1ChampionId,
-                guardrailGenomeId: step2ChampionId,
-                arenaWinnerGenomeId: null,
-                arenaWinnerScore: null,
-              },
               exitCode: EX_TIMEOUT,
             }),
           );
         }
 
-        // 스텝 직전 전역 긴급정지 재확인
-        const preStepOv = await client.request<ResearchOverviewDto>('GET', '/api/research/overview');
+        const preStepOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
         if (preStepOv.data.riskHalted === true) {
           return await finalize(
-            baseReport({
-              datasetId: selectedDatasetId,
-              datasetReason,
+            buildReport({
               status: 'SKIPPED_RISK_HALTED',
               detail: 'Shadow Arena 스텝 직전 전역 긴급정지가 감지되어 즉시 중단했습니다.',
-              nCumulativeBefore,
               nCumulativeAfter: preStepOv.data.nCumulative,
-              observedReadiness,
-              runIds,
-              ablationCheckedGenomeIds,
-              arenaId: currentArena.id,
-              arenaReused: false,
-              championSummary: {
-                evolutionGenomeId: step1ChampionId,
-                guardrailGenomeId: step2ChampionId,
-                arenaWinnerGenomeId: null,
-                arenaWinnerScore: null,
-              },
               exitCode: 0,
             }),
           );
         }
 
-        const safeArenaId = assertSafePathSegment(currentArena.id, 'arenaId');
+        const safeArenaId = assertSafePathSegment(activeArena.id, 'arenaId');
         try {
-          const stepped = await client.request<{ arena: ResearchArenaDto }>(
+          const stepped = await callApi<{ arena: ResearchArenaDto }>(
             'POST',
             `/api/research/arena/${safeArenaId}/step`,
-            { expectedRevision: currentArena.revision },
+            { expectedRevision: activeArena.revision },
           );
-          currentArena = stepped.data.arena;
-          arenaSession = currentArena;
+          activeArena = stepped.data.arena;
         } catch (err) {
-          if (err instanceof ResearchClientError && err.status === 409) {
-            const refreshed = await client.request<{ arena: ResearchArenaDto }>(
-              'GET',
-              `/api/research/arena/${safeArenaId}`,
-            );
-            currentArena = refreshed.data.arena;
-            arenaSession = currentArena;
-            if (currentArena.state === 'completed' || currentArena.state === 'halted' || currentArena.state === 'cancelled') {
+          // 오직 409 REVISION_CONFLICT인 경우에만 마감·riskHalted 재확인 후 1회 재시도
+          if (err instanceof ResearchClientError && err.status === 409 && err.code === 'REVISION_CONFLICT') {
+            if (Date.now() >= deadlineAt) {
+              return await finalize(
+                buildReport({
+                  status: 'TIMEOUT_LEFT_RUNNING',
+                  detail: `Shadow Arena(${activeArena.id}) 409 재시도 전 제한 시간을 초과했습니다.`,
+                  nCumulativeAfter: null,
+                  exitCode: EX_TIMEOUT,
+                }),
+              );
+            }
+            const retryOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
+            if (retryOv.data.riskHalted === true) {
+              return await finalize(
+                buildReport({
+                  status: 'SKIPPED_RISK_HALTED',
+                  detail: 'Shadow Arena 409 재시도 직전 전역 긴급정지가 감지되어 중단했습니다.',
+                  nCumulativeAfter: retryOv.data.nCumulative,
+                  exitCode: 0,
+                }),
+              );
+            }
+            const refreshed = await callApi<{ arena: ResearchArenaDto }>('GET', `/api/research/arena/${safeArenaId}`);
+            activeArena = refreshed.data.arena;
+            if (
+              activeArena.state === 'completed' ||
+              activeArena.state === 'halted' ||
+              activeArena.state === 'cancelled'
+            ) {
               break;
             }
-            const retried = await client.request<{ arena: ResearchArenaDto }>(
+            const retried = await callApi<{ arena: ResearchArenaDto }>(
               'POST',
               `/api/research/arena/${safeArenaId}/step`,
-              { expectedRevision: currentArena.revision },
+              { expectedRevision: activeArena.revision },
             );
-            currentArena = retried.data.arena;
-            arenaSession = currentArena;
+            activeArena = retried.data.arena;
           } else {
             throw err;
           }
         }
       }
 
-      if (currentArena.state === 'halted') {
-        const postHaltOv = await client.request<ResearchOverviewDto>('GET', '/api/research/overview');
+      trackedFinalLedgerHash = activeArena.finalLedgerHash;
+      arenaWinnerGenomeId = activeArena.standings[0]?.genomeId ?? null;
+      arenaWinnerScore = activeArena.standings[0]?.totalScore ?? null;
+
+      // 엄격한 완료 판정: completed 외 상태는 절대 COMPLETED 또는 후보 등록으로 진행하지 않음
+      if (activeArena.state === 'halted') {
+        const postHaltOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
         return await finalize(
-          baseReport({
-            datasetId: selectedDatasetId,
-            datasetReason,
+          buildReport({
             status: 'SKIPPED_RISK_HALTED',
-            detail: `Shadow Arena(${currentArena.id})가 전역 긴급정지로 중단되었습니다.`,
-            nCumulativeBefore,
+            detail: `Shadow Arena(${activeArena.id})가 전역 긴급정지로 중단되었습니다.`,
             nCumulativeAfter: postHaltOv.data.nCumulative,
-            observedReadiness,
-            runIds,
-            ablationCheckedGenomeIds,
-            arenaId: currentArena.id,
-            arenaReused: false,
-            finalLedgerHash: currentArena.finalLedgerHash,
-            championSummary: {
-              evolutionGenomeId: step1ChampionId,
-              guardrailGenomeId: step2ChampionId,
-              arenaWinnerGenomeId: currentArena.standings[0]?.genomeId ?? null,
-              arenaWinnerScore: currentArena.standings[0]?.totalScore ?? null,
-            },
             exitCode: 0,
+          }),
+        );
+      }
+
+      if (activeArena.state === 'cancelled') {
+        const postCancelOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
+        return await finalize(
+          buildReport({
+            status: 'ARENA_CANCELLED',
+            detail: `Shadow Arena(${activeArena.id})가 취소(cancelled) 상태로 종료되어 완료 및 후보 등록을 중단합니다.`,
+            errorCode: 'ARENA_CANCELLED',
+            errorMessage: 'Arena 세션이 취소되었습니다.',
+            nCumulativeAfter: postCancelOv.data.nCumulative,
+            exitCode: 1,
+          }),
+        );
+      }
+
+      if (activeArena.state !== 'completed') {
+        const postLimitOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
+        return await finalize(
+          buildReport({
+            status: 'ARENA_INCOMPLETE_STEP_LIMIT',
+            detail: `Shadow Arena(${activeArena.id})가 안전 상한(${ARENA_STEP_SAFETY_LIMIT}스텝) 내에 완료되지 못했습니다(state=${activeArena.state}).`,
+            errorCode: 'ARENA_INCOMPLETE_STEP_LIMIT',
+            errorMessage: `Arena 미완료(state=${activeArena.state})`,
+            nCumulativeAfter: postLimitOv.data.nCumulative,
+            exitCode: 1,
           }),
         );
       }
     }
 
-    // 9. Step 5 — 승격 후보 등록 진단 (--register-candidates opt-in 시에만 수행)
-    let candidateRegistered: AutopilotReport['candidateRegistered'] = null;
-    if (opts.registerCandidates) {
-      const preCandOv = await client.request<ResearchOverviewDto>('GET', '/api/research/overview');
+    // 9. Step 5 — 승격 후보 등록 진단 (--register-candidates opt-in 시에만, 기존 중복 조회 후 POST)
+    if (opts.registerCandidates && finalChampionId) {
+      const preCandOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
       if (preCandOv.data.riskHalted !== true) {
-        const safeRun2Id = assertSafePathSegment(step2Run.id, 'runId');
-        const candRes = await client.request<{
-          candidate: {
-            id: string;
-            genomeId: string;
-            eligible: boolean;
-            primaryReason: string | null;
+        const existingCands = await callApi<{ candidates: ResearchCandidateDto[] }>(
+          'GET',
+          '/api/research/candidates?limit=100',
+        );
+        const matchedCand = (existingCands.data.candidates ?? []).find(
+          c => c.runId === finalSourceRunId && c.genomeId === finalChampionId,
+        );
+        if (matchedCand) {
+          candidateRegistered = {
+            id: matchedCand.id,
+            genomeId: matchedCand.genomeId,
+            eligible: matchedCand.eligible,
+            primaryReason: matchedCand.primaryReason ?? null,
+            reused: true,
           };
-        }>('POST', `/api/research/runs/${safeRun2Id}/candidates`, {
-          genomeId: step2ChampionId,
-        });
-        candidateRegistered = {
-          id: candRes.data.candidate.id,
-          genomeId: candRes.data.candidate.genomeId,
-          eligible: candRes.data.candidate.eligible,
-          primaryReason: candRes.data.candidate.primaryReason ?? null,
-        };
+        } else {
+          const safeTargetRunId = assertSafePathSegment(finalSourceRunId, 'runId');
+          const candRes = await callApi<{ candidate: ResearchCandidateDto }>(
+            'POST',
+            `/api/research/runs/${safeTargetRunId}/candidates`,
+            { genomeId: finalChampionId },
+          );
+          candidateRegistered = {
+            id: candRes.data.candidate.id,
+            genomeId: candRes.data.candidate.genomeId,
+            eligible: candRes.data.candidate.eligible,
+            primaryReason: candRes.data.candidate.primaryReason ?? null,
+            reused: false,
+          };
+        }
       }
     }
 
-    const finalOv = await client.request<ResearchOverviewDto>('GET', '/api/research/overview');
+    const finalOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
     const nCumulativeAfter =
       typeof finalOv.data.nCumulative === 'number'
         ? finalOv.data.nCumulative
         : finalOv.data.counts?.trialsCumulative ?? nCumulativeBefore;
 
-    const topStanding = arenaSession?.standings?.[0] ?? null;
+    const step2Note = step2SkippedReason ? ` · 2단계 생략(${step2SkippedReason})` : '';
 
     return await finalize(
-      baseReport({
-        datasetId: selectedDatasetId,
-        datasetReason,
+      buildReport({
         status: 'COMPLETED',
-        detail: `주간 연구 자동화 완료 (${opts.weekKey} · ${selectedDatasetId} · arena=${arenaSession?.id ?? 'none'}${arenaReused ? ' 재사용' : ''})`,
-        nCumulativeBefore,
+        detail: `주간 연구 자동화 완료 (${opts.weekKey} · ${selectedDatasetId} · arena=${trackedArenaId ?? 'none'}${trackedArenaReused ? ' 재사용' : ''}${step2Note})`,
         nCumulativeAfter,
-        observedReadiness,
-        runIds,
-        ablationCheckedGenomeIds,
-        arenaId: arenaSession?.id ?? null,
-        arenaReused,
-        finalLedgerHash: arenaSession?.finalLedgerHash ?? null,
-        championSummary: {
-          evolutionGenomeId: step1ChampionId,
-          guardrailGenomeId: step2ChampionId,
-          arenaWinnerGenomeId: topStanding?.genomeId ?? null,
-          arenaWinnerScore: topStanding?.totalScore ?? null,
-        },
-        candidateRegistered,
         exitCode: 0,
+      }),
+    );
+  } catch (err) {
+    // 단계 실행 중 어떤 오류가 발생하더라도 원자 실패 리포트를 기록하고 종료코드 1 반환
+    const errCode =
+      err instanceof ResearchClientError
+        ? err.code
+        : err instanceof AutopilotCliError
+          ? err.code
+          : 'AUTOPILOT_RUNTIME_ERROR';
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return await finalize(
+      buildReport({
+        status: 'FAILED',
+        detail: `연구 자동화 실행 중 오류(${errCode})가 발생해 실패 리포트를 기록하고 종료합니다: ${errMsg}`,
+        errorCode: errCode,
+        errorMessage: errMsg,
+        nCumulativeAfter: null,
+        exitCode: 1,
       }),
     );
   } finally {
@@ -1527,14 +1830,19 @@ async function runCliMain(argv: readonly string[]): Promise<void> {
   const wantsJson = argv.includes('--json');
   try {
     const opts = parseAutopilotArgs(argv);
+    if (opts.help) {
+      process.stdout.write(`${AUTOPILOT_HELP_TEXT}\n`);
+      process.exitCode = 0;
+      return;
+    }
     const report = await runResearchAutopilot(opts);
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     } else {
       process.stdout.write(
         `[research-autopilot] status=${report.status} week=${report.weekKey} dataset=${report.datasetId ?? 'none'} ` +
-          `nCumulative=${report.nCumulativeBefore ?? '-'}->${report.nCumulativeAfter ?? '-'} arena=${report.arenaId ?? 'none'} ` +
-          `exit=${report.exitCode}\n${report.detail}\n`,
+          `nCumulative=${report.nCumulativeBefore ?? '-'}->${report.nCumulativeAfter ?? '-'} ` +
+          `delta=${report.actualTrialsDelta ?? '-'} arena=${report.arenaId ?? 'none'} exit=${report.exitCode}\n${report.detail}\n`,
       );
     }
     process.exitCode = report.exitCode;

@@ -105,6 +105,7 @@ export interface AutopilotCliPreset {
   title: string;
   description: string;
   command: string;
+  warning?: string;
 }
 
 const REQUIRED_RESEARCH_DAYS = 252 as const;
@@ -262,8 +263,9 @@ export const MANUAL_PLAYBOOK_STEPS: readonly ManualPlaybookStep[] = [
 /** 정기 자동화 스케줄 및 안전 정책 상수. */
 export const AUTOPILOT_SCHEDULE_INFO = {
   botName: 'bot:orca-optimizer',
-  scheduleLabel: '매주 토요일 오전 09:00 (KST)',
+  scheduleLabel: '권장 주간 자동화 구성 (매주 토요일 09:00 KST · bot:orca-optimizer)',
   planesLabel: 'Plane R + Plane A 전용',
+  registrationNote: '실제 호스트 스케줄러 등록·활성 상태는 Orca 자동화 목록에서 별도 확인하세요.',
   safetyRules: [
     '4304 서버 미기동·활성 수동 실행 존재·전역 긴급정지 활성 시 즉시 자동 스킵 (Fail-Closed)',
     '실측 일봉이 252일 미만일 때 합성 데이터로 자동 폴백하지 않고 헬스·진단 리포트만 저장해 DSR 보호',
@@ -275,8 +277,9 @@ export const AUTOPILOT_SCHEDULE_INFO = {
 export const AUTOPILOT_CLI_PRESETS: readonly AutopilotCliPreset[] = [
   {
     id: 'dry-run',
-    title: '1. 사전 점검 (읽기 전용)',
-    description: '쓰기·Ablation 호출 없이 개요와 데이터셋 일수, 긴급정지, 예산 통과 여부만 점검합니다.',
+    title: '1. 사전 점검 (클라이언트 쓰기·Ablation 0건)',
+    description:
+      '클라이언트 쓰기·Ablation 요청 0건 (GET /overview·GET /datasets 조회 전용; 서버 overview가 만료 고아 lease를 자체 정리할 수 있음)으로 데이터셋 일수·긴급정지·예산 통과 여부를 점검합니다.',
     command: 'npx tsx scripts/research-autopilot.ts --dry-run',
   },
   {
@@ -290,10 +293,12 @@ export const AUTOPILOT_CLI_PRESETS: readonly AutopilotCliPreset[] = [
     title: '3. 합성 벤치마크 수동 실습',
     description: '연구 전용 합성 벤치마크로 진화 → 가드레일 유도 → Ablation → 배치 Arena 전 과정을 재현합니다.',
     command: 'npx tsx scripts/research-autopilot.ts --dataset synthetic-regime-benchmark --budget quick',
+    warning:
+      '주의: 전역 누적 시행 수(nCumulative)가 증가해 실데이터 DSR 기준이 엄격해지므로 실습 목적에만 절제 실행하세요.',
   },
 ] as const;
 
-/** `overview.recentRuns` 중 `autopilot-` 접두사 최신 정기 자동화 실행을 감지한다. */
+/** `overview.recentRuns`(최신 10건) 중 `autopilot-` 접두사 최신 정기 자동화 실행을 감지한다. */
 export function detectLatestAutopilotRun(
   recentRuns: readonly ResearchRunRecord[] | undefined | null,
 ): AutopilotRunDetection {
@@ -305,7 +310,8 @@ export function detectLatestAutopilotRun(
       state: null,
       updatedAt: null,
       datasetId: null,
-      summaryText: '아직 정기 자동화 실행 기록 없음 — 토요일 09:00 KST 예정 또는 수동 CLI 실행 가능',
+      summaryText:
+        '최근 10건 실행 목록 내 자동화 이력 없음 — 권장 주간 자동화(토요일 09:00 KST) 또는 수동 CLI 실행 가능',
     };
   }
 
@@ -329,7 +335,8 @@ export function detectLatestAutopilotRun(
       state: null,
       updatedAt: null,
       datasetId: null,
-      summaryText: '아직 정기 자동화 실행 기록 없음 — 토요일 09:00 KST 예정 또는 수동 CLI 실행 가능',
+      summaryText:
+        '최근 10건 실행 목록 내 자동화 이력 없음 — 권장 주간 자동화(토요일 09:00 KST) 또는 수동 CLI 실행 가능',
     };
   }
 
@@ -436,6 +443,7 @@ export function computePlaybookLiveProgress(input: {
     input.datasets && input.datasets.length > 0 ? input.datasets : (overview?.datasets ?? []);
   const rsiList = Array.isArray(input.rsiRuns) ? input.rsiRuns : [];
   const topGenomes = overview?.topGenomes ?? [];
+  const recentRuns = overview?.recentRuns ?? [];
 
   const completedRuns = counts?.completedRuns ?? 0;
   const activeRuns = counts?.activeRuns ?? 0;
@@ -446,30 +454,57 @@ export function computePlaybookLiveProgress(input: {
   const seeds = counts?.seeds ?? 0;
   const rsiRunsCount = rsiList.length;
 
-  const hasGuardedGenome = topGenomes.some(g => !g.unconstrained);
-
-  const stage1Done = completedRuns >= 1 || genomes > seeds;
+  // 1단계: 무제한 탐색·진화 완료 라운드 존재 여부
+  const stage1Done = completedRuns >= 1;
   const stage1Status: PlaybookStageStatus = stage1Done ? 'done' : activeRuns > 0 ? 'in_progress' : 'pending';
 
-  const stage2Done = completedRuns >= 2 || hasGuardedGenome;
+  // 2단계: guardrail_induction 완료 라운드 또는 실제 가드레일 규칙 보유 게놈 존재 (completedRuns >= 2 단순 카운트 금지)
+  const hasCompletedInductionRun = recentRuns.some(
+    r => r.mode === 'guardrail_induction' && r.state === 'completed',
+  );
+  const hasActiveInductionRun = recentRuns.some(
+    r => r.mode === 'guardrail_induction' && (r.state === 'running' || r.state === 'queued'),
+  );
+  const hasGuardedGenome = topGenomes.some(
+    g => !g.unconstrained && Array.isArray(g.genome?.risk?.rules) && g.genome.risk.rules.length > 0,
+  );
+  const stage2Done = hasCompletedInductionRun || hasGuardedGenome;
   const stage2Status: PlaybookStageStatus = stage2Done
     ? 'done'
-    : stage1Done && activeRuns > 0
+    : hasActiveInductionRun
       ? 'in_progress'
       : 'pending';
 
-  const stage3Done = trialsCumulative >= 10 && completedRuns >= 1;
+  // 3단계: ablation 완료 라운드 또는 ablation 리포트 보유 게놈 존재 (trialsCumulative >= 10만으로 완료 단정 금지)
+  const hasCompletedAblationRun = recentRuns.some(
+    r => r.mode === 'ablation' && r.state === 'completed',
+  );
+  const hasGenomeWithAblation = topGenomes.some(g => g.ablation !== null);
+  const stage3Done = hasCompletedAblationRun || hasGenomeWithAblation;
   const stage3Status: PlaybookStageStatus = stage3Done
     ? 'done'
     : trialsCumulative > 0 || completedRuns >= 1
       ? 'in_progress'
       : 'pending';
 
+  // 4단계: DEMO Shadow Arena 토너먼트 세션 존재
   const stage4Done = arenaSessions >= 1;
   const stage4Status: PlaybookStageStatus = stage4Done ? 'done' : 'pending';
 
-  const stage5Done = candidates >= 1 || rsiRunsCount >= 1;
-  const stage5Status: PlaybookStageStatus = stage5Done ? 'done' : 'pending';
+  // 5단계: 승격 후보 진단과 외부 bwrap RSI를 개별 서브 증거로 분리 판정 (둘 다 충족 시 완료, 하나만 충족 시 진행 중)
+  const hasCandidates = candidates >= 1;
+  const hasRsiRuns = rsiRunsCount >= 1;
+  const stage5Status: PlaybookStageStatus =
+    hasCandidates && hasRsiRuns ? 'done' : hasCandidates || hasRsiRuns ? 'in_progress' : 'pending';
+
+  const stage5Evidence =
+    hasCandidates && hasRsiRuns
+      ? `후보 진단 ${candidates}건 완료 · bwrap RSI ${rsiRunsCount}건 완료`
+      : hasCandidates
+        ? `후보 진단 ${candidates}건 완료 · bwrap RSI 미실행`
+        : hasRsiRuns
+          ? `후보 진단 미실행 · bwrap RSI ${rsiRunsCount}건 완료`
+          : '후보 진단 0건 · bwrap RSI 0건';
 
   const stages: PlaybookStageSummary[] = [
     {
@@ -494,12 +529,14 @@ export function computePlaybookLiveProgress(input: {
       status: stage2Status,
       statusLabel: statusToLabel(stage2Status),
       evidence: stage2Done
-        ? hasGuardedGenome
-          ? `가드레일 적용 게놈 확인 · 완료 라운드 ${completedRuns}건`
-          : `완료 라운드 ${completedRuns}건 확보`
+        ? hasCompletedInductionRun && hasGuardedGenome
+          ? '가드레일 유도 완료 · 규칙 보유 게놈 확인'
+          : hasCompletedInductionRun
+            ? '가드레일 유도 라운드 완료 확인'
+            : '가드레일 규칙 보유 게놈 확인'
         : stage2Status === 'in_progress'
           ? '가드레일 유도 라운드 실행 중'
-          : '2회차 유도 분기 또는 가드레일 게놈 대기',
+          : '가드레일 유도 라운드 및 규칙 게놈 미확인',
       targetTab: 'genomes',
     },
     {
@@ -510,8 +547,10 @@ export function computePlaybookLiveProgress(input: {
       status: stage3Status,
       statusLabel: statusToLabel(stage3Status),
       evidence: stage3Done
-        ? `누적 시행 ${trialsCumulative}회 · 완료 라운드 ${completedRuns}건`
-        : `누적 시행 ${trialsCumulative}/10회 · 완료 라운드 ${completedRuns}건`,
+        ? `Ablation 리포트 확인 · 누적 시행 ${trialsCumulative}회`
+        : stage3Status === 'in_progress'
+          ? `누적 시행 ${trialsCumulative}회 · Ablation 검증 리포트 미생성`
+          : '누적 시행 0회 · Ablation 검증 대기',
       targetTab: 'guardrails',
     },
     {
@@ -531,9 +570,7 @@ export function computePlaybookLiveProgress(input: {
       shortTitle: '승격·RSI 검증',
       status: stage5Status,
       statusLabel: statusToLabel(stage5Status),
-      evidence: stage5Done
-        ? `후보 진단 ${candidates}건 · bwrap RSI ${rsiRunsCount}건`
-        : '후보 진단 및 외부 RSI 기록 대기',
+      evidence: stage5Evidence,
       targetTab: 'arena',
     },
   ];

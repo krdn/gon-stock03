@@ -452,11 +452,44 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
   assert.equal(emptyProgress.completedCount, 0);
   assert.equal(emptyProgress.totalCount, 5);
   assert.equal(emptyProgress.latestAutopilot.detected, false);
-  assert.match(emptyProgress.latestAutopilot.summaryText, /아직 정기 자동화 실행 기록 없음/);
+  assert.match(emptyProgress.latestAutopilot.summaryText, /최근 10건 실행 목록 내 자동화 이력 없음/);
   assert.equal(emptyProgress.observedReadiness.readyForResearch, false);
   assert.match(emptyProgress.observedReadiness.message, /84일.*252일.*756일/);
 
-  // 2. 전 5단계 완료 + autopilot- 최신 실행 감지
+  // 1-b. [Major 5 회귀] completedRuns=2, trials=10, arena=1, candidates=1, rsiRuns=0 만으로 5/5 과대 표시되지 않아야 함
+  const inflatedFixtureOverview: ResearchOverviewResponse = {
+    counts: {
+      genomes: 8,
+      seeds: 5,
+      runs: 2,
+      activeRuns: 0,
+      completedRuns: 2,
+      trialsCumulative: 10,
+      arenaSessions: 1,
+      candidates: 1,
+    },
+    nCumulative: 10,
+    riskHalted: false,
+    promotionStageCeiling: 'paper_probation',
+    allowedStages: ['research', 'arena', 'candidate', 'paper_probation'],
+    datasets: sampleDatasets,
+    recentRuns: [],
+    topGenomes: [],
+  };
+  const guardedProgress = computePlaybookLiveProgress({
+    overview: inflatedFixtureOverview,
+    datasets: sampleDatasets,
+    rsiRuns: [],
+  });
+  assert.notEqual(guardedProgress.completedCount, 5, '유도 라운드·Ablation·bwrap RSI 없이 5/5 완료로 과대 표시되어서는 안 됩니다.');
+  assert.equal(guardedProgress.stages[0].status, 'done'); // 1단계 완료
+  assert.equal(guardedProgress.stages[1].status, 'pending'); // 2단계 미완료 (completedRuns=2만으로 완료 금지)
+  assert.equal(guardedProgress.stages[2].status, 'in_progress'); // 3단계 진행 중 (Ablation 미확인)
+  assert.equal(guardedProgress.stages[3].status, 'done'); // 4단계 완료
+  assert.equal(guardedProgress.stages[4].status, 'in_progress'); // 5단계 진행 중 (후보만 완료, bwrap RSI 미실행)
+  assert.match(guardedProgress.stages[4].evidence, /후보 진단 1건 완료 · bwrap RSI 미실행/);
+
+  // 2. 전 5단계 완료(유도 라운드 + Ablation 라운드 + 아레나 + 후보 + bwrap RSI 모두 충족) + autopilot- 최신 실행 감지
   const autopilotRun: ResearchRunRecord = {
     id: 'run-auto-2026w49',
     idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
@@ -470,7 +503,7 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
     datasetKind: 'synthetic_regime_benchmark',
     datasetSha: '8e693055',
     seed: 'autopilot-2026-W49-evo',
-    mode: 'evolution',
+    mode: 'guardrail_induction',
     budgetPreset: 'quick',
     parentGenomeId: null,
     config: {},
@@ -490,6 +523,14 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
     updatedAt: '2026-12-03T00:15:00.000Z',
   };
 
+  const ablationRun: ResearchRunRecord = {
+    ...autopilotRun,
+    id: 'run-ablation-1',
+    idempotencyKey: null,
+    mode: 'ablation',
+    updatedAt: '2026-12-03T00:10:00.000Z',
+  };
+
   const fullOverview: ResearchOverviewResponse = {
     counts: {
       genomes: 12,
@@ -506,7 +547,7 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
     promotionStageCeiling: 'paper_probation',
     allowedStages: ['research', 'arena', 'candidate', 'paper_probation'],
     datasets: sampleDatasets,
-    recentRuns: [autopilotRun],
+    recentRuns: [autopilotRun, ablationRun],
     topGenomes: [],
   };
 
@@ -545,7 +586,7 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
   assert.equal(fullObs.readyForPromotion, true);
   assert.equal(fullObs.tone, 'teal');
 
-  // 4. 기준 캠페인 스냅샷 메타데이터·5행 대조표·수동 5단계·CLI 3종 및 E2E 전역 텍스트 충돌 방지 검증
+  // 4. 기준 캠페인 스냅샷 메타데이터·5행 대조표·수동 5단계·CLI 3종(합성 DSR 경고 포함) 및 E2E 전역 텍스트 충돌 방지 검증
   assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.measuredAt, '2026-12-03');
   assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.arenaId, 'arena-e0357593');
   assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.ledgerShort, '3694d37f38cd');
@@ -557,6 +598,8 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
     ['evolution', 'genomes', 'guardrails', 'validation', 'arena'],
   );
   assert.equal(AUTOPILOT_CLI_PRESETS.length, 3);
+  const synthPreset = AUTOPILOT_CLI_PRESETS.find(p => p.id === 'synthetic-quick');
+  assert.match(synthPreset?.warning ?? '', /nCumulative.*DSR/);
 
   // 기존 E2E 전역 텍스트 매칭 충돌 내부 코드 부재 확인
   const serializedStatic = JSON.stringify({

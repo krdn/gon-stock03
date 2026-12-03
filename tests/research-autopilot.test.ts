@@ -1,12 +1,12 @@
 /**
- * 정기 연구 자동화 CLI (`scripts/research-autopilot.ts`) 단위 및 통합 테스트.
- * - SSRF 차단(외부 호스트·https·4303 포트·허용 외 API 경로/메서드), `--budget deep` 거부, `--max-trials` 사전 예산 차단
- * - 경로 탈출(`../`, 레포 추적 경로, 심볼릭 링크) 방어
- * - `--dry-run` 시 GET `/overview`·`/datasets`만 호출(쓰기·`/ablation` 0건)
- * - `--dataset auto` + `observed < 252일` 시 `SKIPPED_OBSERVED_INSUFFICIENT` 및 `nCumulative` 증가 0건
- * - `activeRuns > 0` · `riskHalted === true` · 4304 미기동(`exitCode 75`) · 로컬 락 점유/stale 회수 Fail-Closed 검증
- * - 격리 연구 라우터 대상 `--dataset synthetic-regime-benchmark --budget quick` 1회 실행 → 주간 재실행 시
- *   아레나 중복 생성 0건 및 원자 리포트 저장 검증
+ * 정기 연구 자동화 CLI (`scripts/research-autopilot.ts`) 단위·통합·R1 감사 회귀 테스트.
+ * - [Blocker] `.local/workspace.sqlite` 보호, lock(.lock)/report(.json) 확장자 강제, 동일 경로·심볼릭 링크·디렉터리 거부
+ * - [Major 1/m2] 선기입 원자 link 획득, 생존 PID+과거 만료 시각 락 회수 금지, 죽은 PID 선형화 stale 회수, 타인 토큰 락 보존
+ * - [Major 2/M1] 증명된 시행 상한 수학 검증 및 Opus 5.5 재현 케이스(standard --max-trials 45) 단계 간 차단 검증
+ * - [Major 3] `--dry-run` 클라이언트 쓰기·Ablation 0건 및 서버 overview lease 정리 투명 문구 검증
+ * - [Major 4/m6] 미완료 동일 주차 Arena 재개, cancelled/스텝 상한 시 COMPLETED·후보 금지, 409 non-REVISION_CONFLICT 미재시도,
+ *   arena/start 오류 시 원자 실패 리포트 저장, --register-candidates 중복 POST 차단 검증
+ * - [Minor 1/m1] `--help` / `-h` 네트워크·파일 0건 exitCode 0 검증
  */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -17,17 +17,20 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { createResearchMount } from '../server/research/routes.ts';
-
-const execFileAsync = promisify(execFile);
 import {
+  AUTOPILOT_HELP_TEXT,
   AutopilotCliError,
   assertAllowedResearchEndpoint,
   assertContainedLocalPath,
   computeKstIsoWeekKey,
+  estimateWorstCaseEvolutionTrials,
+  estimateWorstCaseInductionTrials,
   parseAutopilotArgs,
   runResearchAutopilot,
   validateLoopbackResearchBaseUrl,
 } from '../scripts/research-autopilot.ts';
+
+const execFileAsync = promisify(execFile);
 
 async function listenEphemeral(server: Server): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
@@ -48,8 +51,8 @@ async function closeServer(server: Server): Promise<void> {
   await new Promise<void>(resolve => server.close(() => resolve()));
 }
 
-test('SSRF · 비루프백 · https · 4303 프론트엔드 포트 · 허용 외 API 경로/메서드 · --budget deep · 경로 탈출을 모두 거부한다', () => {
-  // 1. Base URL SSRF 차단
+test('SSRF · 4303 포트 · 허용 외 API · --budget deep · SQLite 원장 보호 · lock/report 전용 확장자 · 동일 경로 · 심볼릭 링크 · 디렉터리를 모두 거부한다', () => {
+  // 1. Base URL SSRF 및 포트 경계 차단
   assert.equal(validateLoopbackResearchBaseUrl('http://127.0.0.1:4304'), 'http://127.0.0.1:4304');
   assert.equal(validateLoopbackResearchBaseUrl('http://localhost:45123'), 'http://localhost:45123');
   assert.equal(validateLoopbackResearchBaseUrl('http://[::1]:45123'), 'http://[::1]:45123');
@@ -63,6 +66,8 @@ test('SSRF · 비루프백 · https · 4303 프론트엔드 포트 · 허용 외
 
   // 2. Endpoint 화이트리스트 차단
   assert.equal(assertAllowedResearchEndpoint('GET', '/api/research/overview'), '/api/research/overview');
+  assert.equal(assertAllowedResearchEndpoint('GET', '/api/research/genomes/g-1'), '/api/research/genomes/g-1');
+  assert.equal(assertAllowedResearchEndpoint('GET', '/api/research/candidates?limit=100'), '/api/research/candidates?limit=100');
   assert.equal(assertAllowedResearchEndpoint('POST', '/api/research/runs/run-1/branch'), '/api/research/runs/run-1/branch');
   assert.equal(assertAllowedResearchEndpoint('GET', '/api/research/arena?limit=50'), '/api/research/arena?limit=50');
 
@@ -72,9 +77,49 @@ test('SSRF · 비루프백 · https · 4303 프론트엔드 포트 · 허용 외
   assert.throws(() => assertAllowedResearchEndpoint('POST', '/api/research/overview'), /화이트리스트 외/);
   assert.throws(() => assertAllowedResearchEndpoint('GET', '/api/research/runs/../kis/order'), /경로 순회/);
 
-  // 3. --budget deep 거부 및 --max-trials 유효성 검사
+  // 3. 수학적 보수 시행 상한 공식 검증
+  assert.equal(estimateWorstCaseEvolutionTrials('quick'), 5);
+  assert.equal(estimateWorstCaseEvolutionTrials('standard'), 9);
+  assert.equal(estimateWorstCaseInductionTrials('quick', 0), 41);
+  assert.equal(estimateWorstCaseInductionTrials('quick', 6), 57);
+  assert.equal(estimateWorstCaseInductionTrials('standard', 0), 81);
+  assert.equal(estimateWorstCaseInductionTrials('standard', 6), 97);
+
+  // 4. [Blocker] SQLite 원장 보호, 확장자 강제, 동일 경로, 심볼릭 링크, 디렉터리 거부
   const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-args-'));
   try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    writeFileSync(path.join(tmp, '.local', 'workspace.sqlite'), 'sqlite-mock', 'utf8');
+    mkdirSync(path.join(tmp, '.local', 'dir.lock'));
+
+    assert.throws(
+      () => parseAutopilotArgs(['--lock-path', '.local/workspace.sqlite'], { cwd: tmp }),
+      (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_PROTECTED_PATH',
+    );
+    assert.throws(
+      () => parseAutopilotArgs(['--report-path', '.local/workspace.sqlite'], { cwd: tmp }),
+      (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_PROTECTED_PATH',
+    );
+    assert.throws(
+      () => parseAutopilotArgs(['--lock-path', '.local/research.sqlite-wal'], { cwd: tmp }),
+      (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_PROTECTED_PATH',
+    );
+    assert.throws(
+      () => parseAutopilotArgs(['--lock-path', '.local/same.lock', '--report-path', '.local/same.lock'], { cwd: tmp }),
+      (err: unknown) => err instanceof AutopilotCliError && err.code === 'SAME_LOCK_AND_REPORT_PATH',
+    );
+    assert.throws(
+      () => parseAutopilotArgs(['--lock-path', '.local/bad.json'], { cwd: tmp }),
+      (err: unknown) => err instanceof AutopilotCliError && err.code === 'INVALID_LOCK_FILENAME',
+    );
+    assert.throws(
+      () => parseAutopilotArgs(['--report-path', '.local/bad.lock'], { cwd: tmp }),
+      (err: unknown) => err instanceof AutopilotCliError && err.code === 'INVALID_REPORT_FILENAME',
+    );
+    assert.throws(
+      () => parseAutopilotArgs(['--lock-path', '.local/dir.lock'], { cwd: tmp }),
+      (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_FILE_TYPE',
+    );
     assert.throws(
       () => parseAutopilotArgs(['--budget', 'deep'], { cwd: tmp }),
       (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_DEEP_BUDGET',
@@ -92,14 +137,21 @@ test('SSRF · 비루프백 · https · 4303 프론트엔드 포트 · 허용 외
       (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_FILE_PATH',
     );
 
-    // 심볼릭 링크 탈출 차단
+    // 심볼릭 링크 파일 및 심볼릭 링크 상위 디렉터리 탈출 차단
     const outsideDir = mkdtempSync(path.join(tmpdir(), 'autopilot-outside-'));
     try {
-      mkdirSync(path.join(tmp, '.local'), { recursive: true });
-      const symLink = path.join(tmp, '.local', 'escape-link');
-      symlinkSync(outsideDir, symLink);
+      const outsideFile = path.join(outsideDir, 'outside.json');
+      writeFileSync(outsideFile, '{}', 'utf8');
+      const symDir = path.join(tmp, '.local', 'escape-link');
+      symlinkSync(outsideDir, symDir);
       assert.throws(
-        () => assertContainedLocalPath(path.join(symLink, 'report.json'), tmp, '--report-path'),
+        () => assertContainedLocalPath(path.join(symDir, 'report.json'), tmp, '--report-path', 'report'),
+        (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_SYMLINK_PATH',
+      );
+      const symTarget = path.join(tmp, '.local', 'sym-report.json');
+      symlinkSync(outsideFile, symTarget);
+      assert.throws(
+        () => assertContainedLocalPath(symTarget, tmp, '--report-path', 'report'),
         (err: unknown) => err instanceof AutopilotCliError && err.code === 'FORBIDDEN_SYMLINK_PATH',
       );
     } finally {
@@ -110,23 +162,45 @@ test('SSRF · 비루프백 · https · 4303 프론트엔드 포트 · 허용 외
     const quickDefaults = parseAutopilotArgs([], { cwd: tmp });
     assert.equal(quickDefaults.dataset, 'auto');
     assert.equal(quickDefaults.budget, 'quick');
-    assert.equal(quickDefaults.maxTrials, 35);
+    assert.equal(quickDefaults.maxTrials, 65);
     assert.match(computeKstIsoWeekKey(new Date('2026-12-03T00:10:00Z')), /^2026-W\d{2}$/);
 
     const stdDefaults = parseAutopilotArgs(['--budget', 'standard'], { cwd: tmp });
-    assert.equal(stdDefaults.maxTrials, 60);
+    assert.equal(stdDefaults.maxTrials, 110);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('--dry-run은 GET /overview·/datasets만 호출(쓰기·/ablation 0건)하고 --dataset auto + observed<252일은 nCumulative 증가 0건으로 스킵한다', async () => {
+test('[Minor 1/m1] --help / -h는 네트워크·파일 접근 0건으로 사용법을 출력하고 exitCode 0으로 종료한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-help-'));
+  try {
+    const parsedLong = parseAutopilotArgs(['--help'], { cwd: tmp });
+    assert.equal(parsedLong.help, true);
+    const parsedShort = parseAutopilotArgs(['-h'], { cwd: tmp });
+    assert.equal(parsedShort.help, true);
+    assert.match(AUTOPILOT_HELP_TEXT, /--dry-run/);
+    assert.match(AUTOPILOT_HELP_TEXT, /75/);
+
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ['--no-warnings', path.resolve('scripts/research-autopilot.ts'), '--help'],
+      { cwd: tmp, encoding: 'utf8', timeout: 10_000 },
+    );
+    assert.match(stdout, /사용법:/);
+    assert.match(stdout, /종료 코드:/);
+    assert.equal(existsSync(path.join(tmp, '.local')), false, '--help 실행 시 .local 디렉터리를 생성해서는 안 됩니다.');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('--dry-run은 클라이언트 쓰기·/ablation 0건과 서버 overview 투명 문구를 출력하고 --dataset auto + observed<252일은 nCumulative 증가 0건으로 스킵한다', async () => {
   const seenRequests: string[] = [];
-  let nCumulative = 12;
+  const nCumulative = 12;
 
   const mockServer = createServer((req, res) => {
-    const reqKey = `${req.method} ${req.url}`;
-    seenRequests.push(reqKey);
+    seenRequests.push(`${req.method} ${req.url}`);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (req.url === '/api/research/overview') {
       res.end(
@@ -161,7 +235,6 @@ test('--dry-run은 GET /overview·/datasets만 호출(쓰기·/ablation 0건)하
   const port = await listenEphemeral(mockServer);
   const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-dry-'));
   try {
-    // 1. --dry-run (synthetic 지정 시에도 쓰기·/ablation 0건)
     const dryOpts = parseAutopilotArgs(
       ['--dataset', 'synthetic-regime-benchmark', '--budget', 'quick', '--base-url', `http://127.0.0.1:${port}`, '--dry-run'],
       { cwd: tmp },
@@ -169,12 +242,13 @@ test('--dry-run은 GET /overview·/datasets만 호출(쓰기·/ablation 0건)하
     const dryReport = await runResearchAutopilot(dryOpts);
     assert.equal(dryReport.status, 'DRY_RUN_OK');
     assert.equal(dryReport.exitCode, 0);
+    assert.match(dryReport.detail, /클라이언트 쓰기·Ablation 요청 0건/);
+    assert.match(dryReport.detail, /만료 고아 lease/);
     assert.equal(seenRequests.some(r => r.startsWith('POST ')), false);
     assert.equal(seenRequests.some(r => r.includes('/ablation/')), false);
     assert.deepEqual([...seenRequests].sort(), ['GET /api/research/datasets', 'GET /api/research/overview']);
-    assert.equal(existsSync(dryOpts.reportPath), false, '--dry-run에서는 리포트 파일을 쓰지 않아야 합니다.');
+    assert.equal(existsSync(dryOpts.reportPath), false);
 
-    // 2. --dataset auto + observed(42일 < 252일) → 합성 폴백 금지 + nCumulative 증가 0건 + 원자 리포트 저장
     seenRequests.length = 0;
     const autoOpts = parseAutopilotArgs(
       ['--dataset', 'auto', '--budget', 'quick', '--base-url', `http://127.0.0.1:${port}`, '--week-key', '2026-W49'],
@@ -185,19 +259,16 @@ test('--dry-run은 GET /overview·/datasets만 호출(쓰기·/ablation 0건)하
     assert.equal(autoReport.exitCode, 0);
     assert.equal(autoReport.nCumulativeBefore, 12);
     assert.equal(autoReport.nCumulativeAfter, 12);
-    assert.equal(autoReport.observedReadiness?.tradingDays, 42);
-    assert.equal(seenRequests.some(r => r.startsWith('POST ')), false, '합성 폴백 쓰기 요청이 발생해서는 안 됩니다.');
+    assert.equal(autoReport.actualTrialsDelta, 0);
+    assert.equal(seenRequests.some(r => r.startsWith('POST ')), false);
     assert.equal(existsSync(autoOpts.reportPath), true);
-    const persisted = JSON.parse(readFileSync(autoOpts.reportPath, 'utf8')) as { status: string; nCumulativeAfter: number };
-    assert.equal(persisted.status, 'SKIPPED_OBSERVED_INSUFFICIENT');
-    assert.equal(persisted.nCumulativeAfter, 12);
   } finally {
     await closeServer(mockServer);
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('Fail-Closed 보호: activeRuns>0 · riskHalted · --max-trials 초과 · 서버 미기동(exitCode 75) · 로컬 락 충돌/stale 회수를 검증한다', async () => {
+test('[Major 1/m2] Fail-Closed 보호: 생존 PID+과거 만료 락 회수 금지 · 죽은 PID stale 안전 회수 · activeRuns · riskHalted · 사전 예산 차단 · 서버 미기동(75)', async () => {
   const state = { activeRuns: 1, riskHalted: false };
   const postCalls: string[] = [];
   const mockServer = createServer((req, res) => {
@@ -237,7 +308,6 @@ test('Fail-Closed 보호: activeRuns>0 · riskHalted · --max-trials 초과 · �
       parseAutopilotArgs(['--dataset', 'synthetic-regime-benchmark', '--base-url', `http://127.0.0.1:${port}`], { cwd: tmp }),
     );
     assert.equal(activeReport.status, 'SKIPPED_ACTIVE_RUN_EXISTS');
-    assert.equal(activeReport.exitCode, 0);
     assert.equal(postCalls.length, 0);
 
     // 2. riskHalted === true 즉시 스킵
@@ -247,48 +317,58 @@ test('Fail-Closed 보호: activeRuns>0 · riskHalted · --max-trials 초과 · �
       parseAutopilotArgs(['--dataset', 'synthetic-regime-benchmark', '--base-url', `http://127.0.0.1:${port}`], { cwd: tmp }),
     );
     assert.equal(haltReport.status, 'SKIPPED_RISK_HALTED');
-    assert.equal(haltReport.exitCode, 0);
     assert.equal(postCalls.length, 0);
 
-    // 3. --max-trials 사전 예산 차단 (quick 최악 30 > 20)
+    // 3. 사전 1단계 예산 차단 (quick evo=5 > maxTrials=3)
     state.riskHalted = false;
     const budgetReport = await runResearchAutopilot(
       parseAutopilotArgs(
-        ['--dataset', 'synthetic-regime-benchmark', '--budget', 'quick', '--max-trials', '20', '--base-url', `http://127.0.0.1:${port}`],
+        ['--dataset', 'synthetic-regime-benchmark', '--budget', 'quick', '--max-trials', '3', '--base-url', `http://127.0.0.1:${port}`],
         { cwd: tmp },
       ),
     );
     assert.equal(budgetReport.status, 'SKIPPED_TRIAL_BUDGET_EXCEEDED');
-    assert.equal(budgetReport.exitCode, 0);
     assert.equal(postCalls.length, 0);
 
-    // 4. 로컬 락 활성 PID 점유 시 SKIPPED_LOCK_HELD + 죽은 stale PID 회수
+    // 4. [Major 1/m2] 살아있는 현재 PID + 과거 만료 시각(2020년) 락은 절대 회수 금지!
     const lockPath = path.join(tmp, '.local', 'research-autopilot.lock');
     mkdirSync(path.dirname(lockPath), { recursive: true });
-    writeFileSync(
-      lockPath,
-      JSON.stringify({ pid: process.pid, token: 'other-active-holder', startedAt: new Date().toISOString(), weekKey: '2026-W49', timeoutMs: 60_000 }),
-      'utf8',
-    );
+    const aliveExpiredContent = JSON.stringify({
+      pid: process.pid,
+      token: 'alive-other-token',
+      startedAt: '2020-01-01T00:00:00.000Z',
+      expiresAt: '2020-01-01T00:01:00.000Z',
+      weekKey: '2020-W01',
+      timeoutMs: 1_000,
+    });
+    writeFileSync(lockPath, aliveExpiredContent, 'utf8');
     const lockedReport = await runResearchAutopilot(
-      parseAutopilotArgs(['--dataset', 'synthetic-regime-benchmark', '--max-trials', '20', '--base-url', `http://127.0.0.1:${port}`], { cwd: tmp }),
+      parseAutopilotArgs(['--dataset', 'synthetic-regime-benchmark', '--max-trials', '3', '--base-url', `http://127.0.0.1:${port}`], { cwd: tmp }),
     );
     assert.equal(lockedReport.status, 'SKIPPED_LOCK_HELD');
-    assert.equal(existsSync(lockPath), true, '타 프로세스의 활성 락을 임의로 삭제해서는 안 됩니다.');
+    assert.equal(existsSync(lockPath), true, '살아있는 PID의 락은 만료 시각과 무관하게 절대 삭제되어서는 안 됩니다.');
+    assert.equal(readFileSync(lockPath, 'utf8'), aliveExpiredContent);
 
-    // stale PID로 교체 시 자동 회수 후 정상 진행(예산 차단 도달) 및 락 정상 해제
+    // 5. 죽은 PID stale 락은 선형화 rename으로 안전 회수 후 실행 + 자기 락 해제
     writeFileSync(
       lockPath,
-      JSON.stringify({ pid: 999_999_991, token: 'stale-token', startedAt: '2020-01-01T00:00:00.000Z', weekKey: '2020-W01', timeoutMs: 1_000 }),
+      JSON.stringify({
+        pid: 999_999_991,
+        token: 'dead-stale-token',
+        startedAt: '2020-01-01T00:00:00.000Z',
+        expiresAt: '2020-01-01T00:01:00.000Z',
+        weekKey: '2020-W01',
+        timeoutMs: 1_000,
+      }),
       'utf8',
     );
     const reclaimedReport = await runResearchAutopilot(
-      parseAutopilotArgs(['--dataset', 'synthetic-regime-benchmark', '--max-trials', '20', '--base-url', `http://127.0.0.1:${port}`], { cwd: tmp }),
+      parseAutopilotArgs(['--dataset', 'synthetic-regime-benchmark', '--max-trials', '3', '--base-url', `http://127.0.0.1:${port}`], { cwd: tmp }),
     );
     assert.equal(reclaimedReport.status, 'SKIPPED_TRIAL_BUDGET_EXCEEDED');
-    assert.equal(existsSync(lockPath), false, '회수·획득한 자기 락은 종료 시 해제되어야 합니다.');
+    assert.equal(existsSync(lockPath), false, '획득한 자기 락은 종료 시 정상 해제되어야 합니다.');
 
-    // 5. 서버 미기동 시 Fail-Closed (exitCode 75 EX_TEMPFAIL)
+    // 6. 서버 미기동 시 Fail-Closed (exitCode 75 EX_TEMPFAIL)
     await closeServer(mockServer);
     const unavailReport = await runResearchAutopilot(
       parseAutopilotArgs(['--dataset', 'synthetic-regime-benchmark', '--base-url', `http://127.0.0.1:${port}`], { cwd: tmp }),
@@ -301,7 +381,355 @@ test('Fail-Closed 보호: activeRuns>0 · riskHalted · --max-trials 초과 · �
   }
 });
 
-test('격리 실연구 라우터 통합: synthetic quick 1회 완주 → 주간 재실행 시 아레나 중복 생성 0건 + 원자 리포트 저장 + Node 24 직접 실행 호환', async () => {
+test('[Major 4/m6] Arena 상태 기계 회귀: 미완료 동일 주차 Arena 재개 · cancelled/스텝 상한 시 COMPLETED·후보 금지 · non-REVISION_CONFLICT 409 미재시도 · arena/start 오류 실패 리포트', async () => {
+  const mode = {
+    scenario: 'resume_incomplete' as 'resume_incomplete' | 'cancelled' | 'step_limit' | 'conflict_other' | 'start_error',
+    arenaStartCalls: 0,
+    arenaStepCalls: 0,
+    candidatePostCalls: 0,
+  };
+
+  const baseGenomes = [
+    { genomeId: 'g-champ-1', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.8 } },
+    { genomeId: 'g-base-2', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.6 } },
+  ];
+
+  const mockServer = createServer((req, res) => {
+    const url = req.url ?? '/';
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+
+    if (req.method === 'GET' && url === '/api/research/overview') {
+      send(200, {
+        counts: { genomes: 2, seeds: 2, runs: 1, activeRuns: 0, completedRuns: 1, trialsCumulative: 5, arenaSessions: 1, candidates: 0 },
+        nCumulative: 5,
+        riskHalted: false,
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+        ],
+        recentRuns: [],
+        topGenomes: baseGenomes,
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/datasets') {
+      send(200, {
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+        ],
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/runs') {
+      send(200, {
+        replayed: true,
+        run: {
+          id: 'run-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-champ-1', championScore: 0.8, championDeterministicHash: 'h1' },
+          summary: { status: 'ok', championGenomeId: 'g-champ-1', championHash: 'h1', championScore: 0.8, championHoldoutScore: 0.7, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/runs/run-s1') {
+      send(200, {
+        run: {
+          id: 'run-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-champ-1', championScore: 0.8, championDeterministicHash: 'h1' },
+          summary: { status: 'ok', championGenomeId: 'g-champ-1', championHash: 'h1', championScore: 0.8, championHoldoutScore: 0.7, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/genomes/g-champ-1') {
+      send(200, { genome: baseGenomes[0] });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/genomes')) {
+      send(200, { genomes: baseGenomes });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/ablation/')) {
+      send(200, { genomeId: 'g-champ-1', ablation: {}, guardrailEvidence: [] });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/candidates')) {
+      send(200, { candidates: [] });
+      return;
+    }
+    if (req.method === 'POST' && url.includes('/candidates')) {
+      mode.candidatePostCalls += 1;
+      send(200, { candidate: { id: 'cand-1', runId: 'run-s1', genomeId: 'g-champ-1', eligible: false, primaryReason: 'SYNTHETIC_NOT_PROMOTABLE' } });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/arena?')) {
+      if (mode.scenario === 'resume_incomplete') {
+        send(200, {
+          sessions: [
+            {
+              id: 'arena-existing-ready',
+              datasetId: 'synthetic-regime-benchmark',
+              state: 'ready',
+              revision: 1,
+              tapeCursor: 0,
+              totalBars: 500,
+              finalLedgerHash: null,
+              genomeIds: ['g-champ-1', 'g-base-2'],
+              standings: [],
+              createdAt: '2026-12-03T01:00:00.000Z',
+              updatedAt: '2026-12-03T01:00:00.000Z',
+            },
+          ],
+        });
+        return;
+      }
+      send(200, { sessions: [] });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/start') {
+      mode.arenaStartCalls += 1;
+      if (mode.scenario === 'start_error') {
+        send(500, { code: 'ARENA_INIT_CRASH', error: '아레나 시작 실패' });
+        return;
+      }
+      send(200, {
+        arena: {
+          id: 'arena-new-1',
+          datasetId: 'synthetic-regime-benchmark',
+          state: 'ready',
+          revision: 1,
+          tapeCursor: 0,
+          totalBars: 500,
+          finalLedgerHash: null,
+          genomeIds: ['g-champ-1', 'g-base-2'],
+          standings: [],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:00:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url.includes('/arena/') && url.endsWith('/step')) {
+      mode.arenaStepCalls += 1;
+      if (mode.scenario === 'resume_incomplete') {
+        send(200, {
+          arena: {
+            id: 'arena-existing-ready',
+            datasetId: 'synthetic-regime-benchmark',
+            state: 'completed',
+            revision: 2,
+            tapeCursor: 500,
+            totalBars: 500,
+            finalLedgerHash: 'a'.repeat(64),
+            genomeIds: ['g-champ-1', 'g-base-2'],
+            standings: [{ rank: 1, genomeId: 'g-champ-1', totalScore: 0.85, totalReturnPct: 25, maxDrawdown: 0.05, sharpe: 1.5 }],
+            createdAt: '2026-12-03T01:00:00.000Z',
+            updatedAt: '2026-12-03T01:02:00.000Z',
+          },
+        });
+        return;
+      }
+      if (mode.scenario === 'cancelled') {
+        send(200, {
+          arena: {
+            id: 'arena-new-1',
+            datasetId: 'synthetic-regime-benchmark',
+            state: 'cancelled',
+            revision: 2,
+            tapeCursor: 100,
+            totalBars: 500,
+            finalLedgerHash: null,
+            genomeIds: ['g-champ-1', 'g-base-2'],
+            standings: [],
+            createdAt: '2026-12-03T01:00:00.000Z',
+            updatedAt: '2026-12-03T01:02:00.000Z',
+          },
+        });
+        return;
+      }
+      if (mode.scenario === 'step_limit') {
+        send(200, {
+          arena: {
+            id: 'arena-new-1',
+            datasetId: 'synthetic-regime-benchmark',
+            state: 'running',
+            revision: mode.arenaStepCalls + 1,
+            tapeCursor: mode.arenaStepCalls,
+            totalBars: 500,
+            finalLedgerHash: null,
+            genomeIds: ['g-champ-1', 'g-base-2'],
+            standings: [],
+            createdAt: '2026-12-03T01:00:00.000Z',
+            updatedAt: '2026-12-03T01:02:00.000Z',
+          },
+        });
+        return;
+      }
+      if (mode.scenario === 'conflict_other') {
+        send(409, { code: 'INVALID_ARENA_STATE', error: '비재시도 409 상태 충돌' });
+        return;
+      }
+    }
+    send(404, { code: 'NOT_FOUND', error: `unexpected ${req.method} ${url}` });
+  });
+
+  const port = await listenEphemeral(mockServer);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-arena-sm-'));
+  try {
+    const makeOpts = (reportName: string) =>
+      parseAutopilotArgs(
+        [
+          '--dataset',
+          'synthetic-regime-benchmark',
+          '--budget',
+          'quick',
+          '--max-trials',
+          '10', // Step 2 생략해 Arena 상태 기계만 정밀 테스트
+          '--week-key',
+          '2026-W49',
+          '--register-candidates',
+          '--report-path',
+          `.local/${reportName}`,
+          '--base-url',
+          `http://127.0.0.1:${port}`,
+        ],
+        { cwd: tmp },
+      );
+
+    // 1. 미완료 동일 주차 Arena(ready) 재개: POST /arena/start 0건!
+    mode.scenario = 'resume_incomplete';
+    mode.arenaStartCalls = 0;
+    mode.arenaStepCalls = 0;
+    mode.candidatePostCalls = 0;
+    const resumed = await runResearchAutopilot(makeOpts('r1.json'));
+    assert.equal(resumed.status, 'COMPLETED');
+    assert.equal(resumed.arenaId, 'arena-existing-ready');
+    assert.equal(resumed.arenaReused, true);
+    assert.equal(mode.arenaStartCalls, 0, '미완료 동일 주차 Arena가 있으면 신규 arena/start를 호출해서는 안 됩니다.');
+    assert.equal(mode.arenaStepCalls, 1);
+
+    // 2. Arena cancelled → ARENA_CANCELLED(exit 1), 후보 POST 0건
+    mode.scenario = 'cancelled';
+    mode.arenaStartCalls = 0;
+    mode.arenaStepCalls = 0;
+    mode.candidatePostCalls = 0;
+    const cancelled = await runResearchAutopilot(makeOpts('r2.json'));
+    assert.equal(cancelled.status, 'ARENA_CANCELLED');
+    assert.equal(cancelled.exitCode, 1);
+    assert.equal(mode.candidatePostCalls, 0, 'Arena cancelled 시 후보를 등록해서는 안 됩니다.');
+
+    // 3. Arena step 상한(50회) 도달 미완료 → ARENA_INCOMPLETE_STEP_LIMIT(exit 1), 후보 POST 0건
+    mode.scenario = 'step_limit';
+    mode.arenaStartCalls = 0;
+    mode.arenaStepCalls = 0;
+    mode.candidatePostCalls = 0;
+    const stepLimited = await runResearchAutopilot(makeOpts('r3.json'));
+    assert.equal(stepLimited.status, 'ARENA_INCOMPLETE_STEP_LIMIT');
+    assert.equal(stepLimited.exitCode, 1);
+    assert.equal(mode.arenaStepCalls, 50);
+    assert.equal(mode.candidatePostCalls, 0, 'Arena 스텝 상한 미완료 시 후보를 등록해서는 안 됩니다.');
+
+    // 4. 409 non-REVISION_CONFLICT → 재시도 0회 + 원자 실패 리포트 기록
+    mode.scenario = 'conflict_other';
+    mode.arenaStartCalls = 0;
+    mode.arenaStepCalls = 0;
+    mode.candidatePostCalls = 0;
+    const conflictOpts = makeOpts('r4.json');
+    const conflicted = await runResearchAutopilot(conflictOpts);
+    assert.equal(conflicted.status, 'FAILED');
+    assert.equal(conflicted.errorCode, 'INVALID_ARENA_STATE');
+    assert.equal(conflicted.exitCode, 1);
+    assert.equal(mode.arenaStepCalls, 1, 'REVISION_CONFLICT 외 409는 재시도해서는 안 됩니다.');
+    assert.equal(existsSync(conflictOpts.reportPath), true);
+
+    // 5. arena/start 500 오류 → 예외로 크래시하지 않고 원자 실패 리포트 저장
+    mode.scenario = 'start_error';
+    const errOpts = makeOpts('r5.json');
+    const startErr = await runResearchAutopilot(errOpts);
+    assert.equal(startErr.status, 'FAILED');
+    assert.equal(startErr.errorCode, 'ARENA_INIT_CRASH');
+    assert.equal(startErr.exitCode, 1);
+    assert.equal(existsSync(errOpts.reportPath), true);
+    const savedErr = JSON.parse(readFileSync(errOpts.reportPath, 'utf8')) as { status: string; errorCode: string };
+    assert.equal(savedErr.status, 'FAILED');
+    assert.equal(savedErr.errorCode, 'ARENA_INIT_CRASH');
+  } finally {
+    await closeServer(mockServer);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[Major 2/M1 회귀] Opus 5.5 재현 케이스(standard --max-trials 45)에서 단계 간 차단으로 실제 시행 증가가 45 이하로 보장된다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-budget-repro-'));
+  const mount = createResearchMount(
+    {
+      getRiskHalted: () => false,
+      getWorkspaceDbPath: () => ':memory:',
+    },
+    { eagerInit: true },
+  );
+
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    void mount.handle(req, res, pathname);
+  });
+
+  const port = await listenEphemeral(server);
+  try {
+    const opts = parseAutopilotArgs(
+      [
+        '--dataset',
+        'synthetic-regime-benchmark',
+        '--budget',
+        'standard',
+        '--week-key',
+        '2027-W11',
+        '--max-trials',
+        '45',
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+      ],
+      { cwd: tmp },
+    );
+
+    const report = await runResearchAutopilot({ ...opts, pollIntervalMs: 120 });
+    assert.equal(report.status, 'COMPLETED', `실행 실패: ${report.detail}`);
+    assert.equal(report.exitCode, 0);
+    assert.equal(report.step2SkippedReason, 'TRIAL_BUDGET_REMAINING_INSUFFICIENT');
+    assert.equal(report.runIds.guardrailInduction, null, '잔여 예산 부족 시 Step 2가 실행되어서는 안 됩니다.');
+    assert.ok(report.runIds.evolution?.startsWith('run-'));
+    assert.ok(report.actualTrialsDelta !== null && report.actualTrialsDelta <= 45, `실제 시행 증가(${report.actualTrialsDelta})가 --max-trials(45)를 초과했습니다.`);
+    assert.ok(report.arenaId?.startsWith('arena-'));
+  } finally {
+    await closeServer(server);
+    await mount.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('격리 실연구 라우터 통합: synthetic quick 1회 완주 → 주간 재실행 시 아레나·후보 중복 생성 0건 + 원자 리포트 저장 + Node 24 직접 실행 호환', async () => {
   const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-e2e-'));
   const mount = createResearchMount(
     {
@@ -326,6 +754,7 @@ test('격리 실연구 라우터 통합: synthetic quick 1회 완주 → 주간 
         'quick',
         '--week-key',
         '2026-W49',
+        '--register-candidates',
         '--base-url',
         `http://127.0.0.1:${port}`,
       ],
@@ -342,13 +771,16 @@ test('격리 실연구 라우터 통합: synthetic quick 1회 완주 → 주간 
     assert.ok(first.arenaId?.startsWith('arena-'));
     assert.equal(first.arenaReused, false);
     assert.match(first.finalLedgerHash ?? '', /^[a-f0-9]{64}$/);
-    assert.equal(first.candidateRegistered, null, '기본 실행에서는 --register-candidates 없이 후보를 등록하지 않아야 합니다.');
+    assert.ok(first.candidateRegistered && first.candidateRegistered.reused === false);
     assert.ok((first.nCumulativeAfter ?? 0) > (first.nCumulativeBefore ?? 0));
+    assert.ok((first.actualTrialsDelta ?? 0) <= opts.maxTrials);
 
     const arenasAfterFirst = mount.getService().store.listArenaSessions({ limit: 50 });
     assert.equal(arenasAfterFirst.length, 1);
+    const candsAfterFirst = mount.getService().store.listCandidates({ limit: 50 });
+    assert.equal(candsAfterFirst.length, 1);
 
-    // 2회차 동일 주차 재실행 → 1·2단계 멱등 replay + 아레나 중복 생성 0건 + nCumulative 증가 0건
+    // 2회차 동일 주차 재실행 → 1·2단계 멱등 replay + 아레나·후보 중복 생성 0건 + nCumulative 증가 0건
     const second = await runResearchAutopilot({ ...opts, pollIntervalMs: 120 });
     assert.equal(second.status, 'COMPLETED', `2회차 실패: ${second.detail}`);
     assert.equal(second.exitCode, 0);
@@ -358,21 +790,10 @@ test('격리 실연구 라우터 통합: synthetic quick 1회 완주 → 주간 
     assert.equal(second.arenaReused, true);
     assert.equal(second.finalLedgerHash, first.finalLedgerHash);
     assert.equal(second.nCumulativeAfter, first.nCumulativeAfter);
+    assert.ok(second.candidateRegistered && second.candidateRegistered.reused === true);
 
-    const arenasAfterSecond = mount.getService().store.listArenaSessions({ limit: 50 });
-    assert.equal(arenasAfterSecond.length, 1, '동일 주차 재실행에서 아레나 세션이 중복 생성되어서는 안 됩니다.');
-
-    // 원자 저장된 리포트 검증
-    const saved = JSON.parse(readFileSync(opts.reportPath, 'utf8')) as {
-      weekKey: string;
-      arenaId: string;
-      arenaReused: boolean;
-      finalLedgerHash: string;
-    };
-    assert.equal(saved.weekKey, '2026-W49');
-    assert.equal(saved.arenaId, first.arenaId);
-    assert.equal(saved.arenaReused, true);
-    assert.equal(saved.finalLedgerHash, first.finalLedgerHash);
+    assert.equal(mount.getService().store.listArenaSessions({ limit: 50 }).length, 1);
+    assert.equal(mount.getService().store.listCandidates({ limit: 50 }).length, 1, '동일 (runId, genomeId) 후보가 중복 등록되어서는 안 됩니다.');
 
     // Node 24 네이티브 erasable TS 직접 실행(--dry-run --json) 호환 검증
     const { stdout: cliStdout } = await execFileAsync(

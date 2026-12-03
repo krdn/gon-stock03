@@ -123,7 +123,7 @@ export function PlaybookGuideSection({
             </Badge>
           </span>
           <Badge tone={isRiskHalted ? 'amber' : 'teal'}>
-            {isRiskHalted ? '긴급정지 · 오프라인 연구만 허용' : '주간 자동화 토 09:00 KST'}
+            {isRiskHalted ? '긴급정지 · 오프라인 연구만 허용' : '권장 주간 구성 토 09:00 KST'}
           </Badge>
         </div>
       </header>
@@ -179,7 +179,7 @@ export function PlaybookGuideSection({
         <div className="sv2-pb-autopilot-status" data-testid="playbook-autopilot-detection">
           <CalendarClock size={15} className="sv2-icon-teal" aria-hidden="true" />
           <div className="sv2-pb-autopilot-status-text">
-            <strong>최근 정기 자동화 감지</strong>
+            <strong>최근 정기 자동화 감지 (최근 10건 기준)</strong>
             <p className="sv2-muted">{progress.latestAutopilot.summaryText}</p>
           </div>
           {progress.latestAutopilot.detected && progress.latestAutopilot.runId && (
@@ -325,6 +325,9 @@ export function PlaybookGuideSection({
               <Badge tone="neutral">{AUTOPILOT_SCHEDULE_INFO.scheduleLabel}</Badge>
               <Badge tone="neutral">{AUTOPILOT_SCHEDULE_INFO.planesLabel}</Badge>
             </div>
+            <p className="sv2-muted" data-testid="playbook-schedule-registration-note">
+              {AUTOPILOT_SCHEDULE_INFO.registrationNote}
+            </p>
             <ul className="sv2-pb-action-list">
               {AUTOPILOT_SCHEDULE_INFO.safetyRules.map((rule, idx) => (
                 <li key={idx}>{rule}</li>
@@ -361,6 +364,14 @@ export function PlaybookGuideSection({
                   <div className="sv2-code-scroll">
                     <pre className="sv2-pb-cli-code"><code>{preset.command}</code></pre>
                   </div>
+                  {preset.warning && (
+                    <p
+                      className="sv2-status-note warn"
+                      data-testid={`playbook-cli-warning-${preset.id}`}
+                    >
+                      {preset.warning}
+                    </p>
+                  )}
                 </article>
               );
             })}
