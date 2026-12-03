@@ -1327,3 +1327,153 @@ test('10. [R2 회귀 #2·#3·#4·#7·#8] INSERT OR REPLACE 완전 차단 · 해�
     rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+test('11. [R3 최종 회귀 #1·#2·#3] BEFORE INSERT 암묵 rowid 충돌 차단 · superseded 선행 이벤트 포함 전체 원장 해시 검증 · IEEE-754 서브노멀(Number.MIN_VALUE) 최근접 짝수 반올림 검증', () => {
+  // 1) [Astra R2 m1] 서브노멀 및 극단 분수 IEEE-754 최근접 짝수 반올림 정밀 검증
+  assert.equal(
+    positiveBigIntFractionToNumber(2n ** 53n + 1n, 2n ** 1128n),
+    Number.MIN_VALUE,
+    '(2^53 + 1) / 2^1128 > 0.5 * Number.MIN_VALUE는 정확히 Number.MIN_VALUE로 반올림되어야 합니다.',
+  );
+  assert.throws(
+    () => positiveBigIntFractionToNumber(1n, 2n ** 1075n),
+    /언더플로/,
+    '1 / 2^1075(정확히 0.5 * Number.MIN_VALUE)는 최근접 짝수 반올림 0이므로 언더플로 거부되어야 합니다.',
+  );
+  assert.equal(
+    positiveBigIntFractionToNumber(3n, 2n ** 1075n),
+    2 * Number.MIN_VALUE,
+    '3 / 2^1075(1.5 * Number.MIN_VALUE)는 최근접 짝수 반올림으로 2 * Number.MIN_VALUE여야 합니다.',
+  );
+  assert.equal(positiveBigIntFractionToNumber(10n ** 400n + 1n, 10n ** 399n), 10);
+  assert.equal(positiveBigIntFractionToNumber(1n, 10n ** 320n), 1e-320);
+  assert.throws(() => positiveBigIntFractionToNumber(10n ** 309n, 1n), /오버플로/);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-ca-r3-final-'));
+  const resPath = join(tmpDir, 'research-r3.sqlite');
+  const wsPath = join(tmpDir, 'workspace-r3.sqlite');
+  const SHA_NEW = '9999999999999999999999999999999999999999999999999999999999999999';
+
+  try {
+    const store = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
+    try {
+      // 원공시(ratioDen=2) + 정정 공시(supersedesEventId='ev-r3-orig', ratioDen=5) 등록
+      store.importCorporateActions({
+        coverage: { symbols: [{ code: '005930', fromDate: '2024-01-02', toDate: '2024-12-30' }] },
+        events: [
+          {
+            eventId: 'ev-r3-orig',
+            code: '005930',
+            eventType: 'split',
+            announceDate: '2024-04-01',
+            exDate: '2024-05-02',
+            ratioNum: 1,
+            ratioDen: 2,
+            sourceKind: 'dart',
+            sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240401000001',
+            sourceDocSha256: SHA_A,
+          },
+        ],
+      });
+      const v2 = store.importCorporateActions({
+        events: [
+          {
+            eventId: 'ev-r3-corr',
+            code: '005930',
+            eventType: 'split',
+            announceDate: '2024-04-10',
+            exDate: '2024-05-02',
+            ratioNum: 1,
+            ratioDen: 5,
+            sourceKind: 'dart',
+            sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240410000002',
+            sourceDocSha256: SHA_B,
+            supersedesEventId: 'ev-r3-orig',
+          },
+        ],
+      });
+      assert.equal(v2.ledgerVersion?.version, 2);
+      assert.equal(v2.activeEventCount, 1);
+      assert.equal(v2.totalEventCount, 2);
+    } finally {
+      store.close();
+    }
+
+    // 2) [Astra R2 M1] 외부 SQLite 접속(PRAGMA recursive_triggers = OFF)에서 기존 rowid + 신규 event_id/sha로 INSERT OR REPLACE 시도 -> BEFORE INSERT 트리거 즉시 차단 및 원본 행 무손상 보존!
+    const extDb = new DatabaseSync(resPath);
+    try {
+      extDb.exec('PRAGMA recursive_triggers = OFF');
+      const origRow = extDb
+        .prepare("SELECT rowid, event_id, ratio_den FROM corporate_action_events WHERE event_id = 'ev-r3-orig'")
+        .get() as { rowid: number; event_id: string; ratio_den: number };
+      assert.equal(origRow.ratio_den, 2);
+
+      assert.throws(
+        () => {
+          extDb
+            .prepare(
+              `INSERT OR REPLACE INTO corporate_action_events (
+                rowid, event_id, code, event_type, announce_date, ex_date,
+                ratio_num, ratio_den, ex_base_price, prev_close_ref, cash_amount,
+                source_kind, source_url, source_doc_sha256, rule_version,
+                supersedes_event_id, ledger_version, recorded_at
+              ) VALUES (?, 'ev-r3-brand-new', '000660', 'split', '2024-06-03', '2024-06-20', 1, 99, NULL, NULL, NULL, 'dart', 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20240603000099', ?, 'krx-ca-asof-v1', NULL, 2, '2024-06-03T00:00:00Z')`,
+            )
+            .run(origRow.rowid, SHA_NEW);
+        },
+        /corporate_action_events is append-only/,
+      );
+
+      const preservedRow = extDb
+        .prepare('SELECT rowid, event_id, ratio_den FROM corporate_action_events WHERE rowid = ?')
+        .get(origRow.rowid) as { rowid: number; event_id: string; ratio_den: number };
+      assert.equal(preservedRow.event_id, 'ev-r3-orig');
+      assert.equal(preservedRow.ratio_den, 2);
+
+      assert.throws(
+        () => {
+          extDb
+            .prepare(
+              `INSERT OR REPLACE INTO corporate_action_ledger_versions (
+                rowid, events_sha256, rule_version, coverage_json, status,
+                cross_check_report_json, verified_at, created_at
+              ) VALUES (1, ?, 'krx-ca-asof-v1', '{"symbols":[]}', 'verified', NULL, '2024-06-03T00:00:00Z', '2024-06-03T00:00:00Z')`,
+            )
+            .run(SHA_NEW);
+        },
+        /corporate_action_ledger_versions is append-only/,
+      );
+
+      // 3) [Astra R2 M2] 트리거 DROP 후 정정으로 가려진 선행 이벤트(ev-r3-orig)의 ratio_den(2 -> 3)을 변조하면
+      //    events_sha256 전체 append-only 해시 대조가 즉시 LEDGER_HASH_MISMATCH를 발생시켜 과거 as-of 위변조를 차단한다!
+      extDb.exec('DROP TRIGGER trg_corporate_action_events_no_update');
+      const updRes = extDb
+        .prepare("UPDATE corporate_action_events SET ratio_den = 3 WHERE event_id = 'ev-r3-orig'")
+        .run();
+      assert.equal(updRes.changes, 1);
+    } finally {
+      extDb.close();
+    }
+
+    assert.throws(
+      () => readCorporateActionSnapshotReadOnly(resPath, wsPath),
+      (err: any) => err?.code === 'LEDGER_HASH_MISMATCH',
+    );
+
+    const reopened = new ResearchStore({ researchDbPath: resPath, workspaceDbPath: wsPath });
+    try {
+      assert.throws(
+        () => reopened.getLatestCorporateActionLedgerVersion(),
+        (err: any) => err?.code === 'LEDGER_HASH_MISMATCH',
+      );
+      assert.throws(
+        () => reopened.getCorporateActionLedgerVersion(2),
+        (err: any) => err?.code === 'LEDGER_HASH_MISMATCH',
+      );
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

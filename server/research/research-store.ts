@@ -1090,7 +1090,7 @@ function verifyAndBuildLedgerVersionRecord(
     throw new ResearchHttpError(
       409,
       'LEDGER_HASH_MISMATCH',
-      `원장 버전(${version})의 저장된 events_sha256(${storedSha})이 활성 이벤트 재계산 해시(${recomputed.sha256})와 불일치합니다.`,
+      `원장 버전(${version})의 저장된 events_sha256(${storedSha})이 전체 append-only 이벤트 재계산 해시(${recomputed.sha256})와 불일치합니다.`,
     );
   }
 
@@ -1628,10 +1628,13 @@ export class ResearchStore {
         created_at TEXT NOT NULL
       );
 
+      DROP TRIGGER IF EXISTS trg_corporate_action_ledger_versions_no_replace;
       CREATE TRIGGER IF NOT EXISTS trg_corporate_action_ledger_versions_no_replace
       BEFORE INSERT ON corporate_action_ledger_versions
-      WHEN NEW.version IS NOT NULL AND EXISTS (
-        SELECT 1 FROM corporate_action_ledger_versions WHERE version = NEW.version
+      WHEN EXISTS (
+        SELECT 1 FROM corporate_action_ledger_versions
+        WHERE version = NEW.version
+           OR rowid = NEW.rowid
       )
       BEGIN
         SELECT RAISE(ABORT, 'corporate_action_ledger_versions is append-only');
@@ -1704,11 +1707,13 @@ export class ResearchStore {
       ON corporate_action_events(supersedes_event_id)
       WHERE supersedes_event_id IS NOT NULL;
 
+      DROP TRIGGER IF EXISTS trg_corporate_action_events_no_replace;
       CREATE TRIGGER IF NOT EXISTS trg_corporate_action_events_no_replace
       BEFORE INSERT ON corporate_action_events
       WHEN EXISTS (
         SELECT 1 FROM corporate_action_events
-        WHERE event_id = NEW.event_id
+        WHERE rowid = NEW.rowid
+           OR event_id = NEW.event_id
            OR (
              code = NEW.code
              AND ex_date = NEW.ex_date

@@ -665,17 +665,29 @@ export function gcdBigInt(a: bigint, b: bigint): bigint {
 }
 
 const MAX_EXACT_MANTISSA_BIGINT = 9_007_199_254_740_991n;
-const FRACTION_MANTISSA_BITS = 120;
+const NORMAL_MANTISSA_TOP_BOUND = 1n << 53n;
 
 function bitLengthPositiveBigInt(v: bigint): number {
   return v.toString(2).length;
 }
 
 /**
- * 기약 `BigInt` 양수 분수(`num / den`)를 오버플로 없이 IEEE-754 유한 양수 `number`로 변환한다.
- * - `num`, `den`이 `Number.MAX_SAFE_INTEGER`를 초과하거나 지수 차(`numBits - denBits`)가 크더라도
- *   실제 비율이 IEEE-754 유한 양수 범위 `(0, Number.MAX_VALUE]` 내에 있으면 지수 분리 정규화로 정밀 변환한다.
- * - 실제 IEEE-754 오버플로(`Infinity`) 또는 언더플로(`0`)인 경우에만 예외를 발생시킨다.
+ * 양수/음이 아닌 `BigInt` 나눗셈(`n / d`)을 IEEE-754 최근접 짝수 반올림(round-half-to-even)으로 정확히 계산한다.
+ */
+function roundBigIntDivNearestEven(n: bigint, d: bigint): bigint {
+  const q = n / d;
+  const r = n % d;
+  const twiceR = r << 1n;
+  if (twiceR > d) return q + 1n;
+  if (twiceR < d) return q;
+  return (q & 1n) === 1n ? q + 1n : q;
+}
+
+/**
+ * 기약 `BigInt` 양수 분수(`num / den`)를 이중 반올림 없이 IEEE-754 binary64 최근접 짝수 반올림 유한 양수 `number`로 변환한다.
+ * - 정규화 구간(`[-1022, 1023]`)은 53비트 가수에 대해 정확히 1회 최근접 짝수 반올림한다.
+ * - 서브노멀 구간(`[-1075, -1023]`)은 `(num << 1074n) / den`을 최근접 짝수 반올림하여 `Number(ulps) * Number.MIN_VALUE`로 정확 변환한다.
+ * - 실제 IEEE-754 오버플로(`Infinity`) 또는 언더플로(`ulps === 0n`, 즉 `0`)인 경우에만 예외를 발생시킨다.
  */
 export function positiveBigIntFractionToNumber(num: bigint, den: bigint): number {
   if (num <= 0n || den <= 0n) {
@@ -693,26 +705,49 @@ export function positiveBigIntFractionToNumber(num: bigint, den: bigint): number
 
   const numBits = bitLengthPositiveBigInt(num);
   const denBits = bitLengthPositiveBigInt(den);
-  const exp2 = numBits - denBits;
+  let exp2 = numBits - denBits;
+  if (exp2 >= 0) {
+    if (num < den << BigInt(exp2)) {
+      exp2 -= 1;
+    }
+  } else if (num << BigInt(-exp2) < den) {
+    exp2 -= 1;
+  }
 
-  // IEEE-754 binary64 유한 양수 지수 경계: [2^-1074, (2 - 2^-52) * 2^1023]
-  if (exp2 > 1024) {
+  // 정확히 2^exp2 <= num / den < 2^(exp2 + 1)
+  if (exp2 >= 1024) {
     throw new Error('조정계수 분수 산출값이 IEEE-754 최대 유한 범위를 초과했습니다(오버플로).');
   }
-  if (exp2 < -1076) {
+  if (exp2 < -1075) {
     throw new Error('조정계수 분수 산출값이 IEEE-754 최소 양수 범위 미만입니다(언더플로).');
   }
 
-  const shift = FRACTION_MANTISSA_BITS - exp2;
-  const scaledNum = shift >= 0 ? num << BigInt(shift) : num;
-  const scaledDen = shift < 0 ? den << BigInt(-shift) : den;
+  // 서브노멀 구간 (num / den < 2^-1022): 최소 양자 단위 2^-1074(Number.MIN_VALUE) 기준 단일 반올림
+  if (exp2 < -1022) {
+    const ulps = roundBigIntDivNearestEven(num << 1074n, den);
+    if (ulps <= 0n) {
+      throw new Error('조정계수 분수 산출값이 IEEE-754 최소 양수 범위 미만입니다(언더플로).');
+    }
+    const subnormalVal = Number(ulps) * Number.MIN_VALUE;
+    if (!Number.isFinite(subnormalVal) || subnormalVal <= 0) {
+      throw new Error(`유효하지 않은 조정계수 산출값(${String(subnormalVal)})입니다.`);
+    }
+    return subnormalVal;
+  }
 
-  const q = scaledNum / scaledDen;
-  const rem = scaledNum % scaledDen;
-  const qWithSticky = (q << 1n) | (rem !== 0n ? 1n : 0n);
+  // 정규화 구간 (-1022 <= exp2 <= 1023): 53비트 유효숫자 단일 최근접 짝수 반올림
+  const shift = 52 - exp2;
+  const sig =
+    shift >= 0
+      ? roundBigIntDivNearestEven(num << BigInt(shift), den)
+      : roundBigIntDivNearestEven(num, den << BigInt(-shift));
 
-  let value = Number(qWithSticky) * 2 ** -(FRACTION_MANTISSA_BITS + 1);
-  let remExp = exp2;
+  if (exp2 === 1023 && sig >= NORMAL_MANTISSA_TOP_BOUND) {
+    throw new Error('조정계수 분수 산출값이 IEEE-754 최대 유한 범위를 초과했습니다(오버플로).');
+  }
+
+  let value = Number(sig);
+  let remExp = exp2 - 52;
   while (remExp > 0) {
     const step = Math.min(512, remExp);
     value *= 2 ** step;
@@ -834,8 +869,10 @@ export function resolveActiveCorporateActionEvents(
 }
 
 /**
- * 활성(미대체) 기업행위 이벤트 집합을 `(code, exDate, eventId)` 결정론 정렬 후
- * 정규 JSON 문자열과 64자리 소문자 SHA-256 해시(`events_sha256`)로 계산한다.
+ * 원장의 전체 append-only 기업행위 이벤트 집합(활성 + `supersedesEventId`로 가려진 선행 이벤트 전부 포함)에 대해
+ * 체인 무결성을 검증한 뒤 UTF-16 코드유닛 `(code, exDate, eventId)` 결정론 순서로 정렬해
+ * 정규 JSON 문자열과 64자리 소문자 SHA-256 해시(`events_sha256`)를 계산한다.
+ * - 정정으로 대체된 과거 선행 이벤트의 필드 변조까지 과거 `as-of` 무결성 보호를 위해 100% 해시에 고정한다.
  */
 export function computeCorporateActionEventsSha256(
   events: readonly CorporateActionEventRecord[],
@@ -845,12 +882,20 @@ export function computeCorporateActionEventsSha256(
   sha256: string;
   activeCount: number;
 } {
+  const asOfIso =
+    options.asOf !== undefined ? normalizeToIsoDate(options.asOf, 'asOf') : undefined;
   const active = resolveActiveCorporateActionEvents(events, {
-    asOf: options.asOf,
+    asOf: asOfIso,
     enforceAnnounceLeExDate: options.enforceAnnounceLeExDate ?? true,
   });
 
-  const normalizedPayload = active.map((ev) => ({
+  const allAppendOnlyEvents = (
+    asOfIso !== undefined
+      ? events.filter((ev) => compareAsciiLex(ev.announceDate, asOfIso) <= 0)
+      : [...events]
+  ).sort(compareEventsDeterministic);
+
+  const normalizedPayload = allAppendOnlyEvents.map((ev) => ({
     announceDate: ev.announceDate,
     cashAmount: ev.cashAmount ?? null,
     code: ev.code,

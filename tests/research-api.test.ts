@@ -5940,6 +5940,93 @@ test('[#333 PR A-1 R2 통합 회귀] BigInt 정확 단위비교(1e-14 UNIT_MIXED
     );
     assert.equal(sharedDbViolationBasis.evidence, null);
     assert.equal(sharedDbViolationBasis.rawExecutionDiagnostics.status, 'LEDGER_INTEGRITY_ERROR');
+
+    // 8) [Astra R2 M2] 정정(supersedesEventId)으로 가려진 선행 이벤트의 ratio_den을 2 -> 3으로 변조하면
+    //    datasets.ts의 store/file 양쪽 로더가 전체 append-only events_sha256 불일치를 감지해 LEDGER_INTEGRITY_ERROR로 Fail-Closed 차단!
+    const supResPath = join(tmpDir, 'res-superseded-tamper.sqlite');
+    const supAnn = futureKrxDays[0]!;
+    const supCorrAnn = futureKrxDays[1]!;
+    const supEx = futureKrxDays[2]!;
+    const supStore = new ResearchStore({ researchDbPath: supResPath, workspaceDbPath: wsPath });
+    try {
+      supStore.importCorporateActions({
+        coverage: { symbols: [{ code: '005930', fromDate: firstIso, toDate: lastIso }] },
+        events: [
+          {
+            eventId: 'ev-sup-orig-api',
+            code: '005930',
+            eventType: 'split',
+            announceDate: supAnn,
+            exDate: supEx,
+            ratioNum: 1,
+            ratioDen: 2,
+            sourceKind: 'dart',
+            sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260201000001',
+            sourceDocSha256: 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3',
+          },
+        ],
+      });
+      supStore.importCorporateActions({
+        status: 'verified',
+        coverage: { symbols: [{ code: '005930', fromDate: firstIso, toDate: lastIso }] },
+        events: [
+          {
+            eventId: 'ev-sup-cancel-api',
+            code: '005930',
+            eventType: 'split',
+            announceDate: supCorrAnn,
+            exDate: supEx,
+            ratioNum: 1,
+            ratioDen: 1,
+            sourceKind: 'dart',
+            sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260205000002',
+            sourceDocSha256: 'd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4',
+            supersedesEventId: 'ev-sup-orig-api',
+          },
+        ],
+        crossCheck: {
+          asOf: lastIso,
+          symbols: [
+            {
+              code: '005930',
+              observations: [{ date: lastIso, rawClose: lastBar.close, adjustedClose: lastBar.close }],
+            },
+          ],
+        },
+      });
+    } finally {
+      supStore.close();
+    }
+
+    const tamperSupDb = new DatabaseSync(supResPath);
+    try {
+      tamperSupDb.exec('DROP TRIGGER trg_corporate_action_events_no_update');
+      tamperSupDb
+        .prepare("UPDATE corporate_action_events SET ratio_den = 3 WHERE event_id = 'ev-sup-orig-api'")
+        .run();
+    } finally {
+      tamperSupDb.close();
+    }
+
+    const supFileTamperBasis = deriveServerRawExecutionBasis(wsPath, loaded.universe, [sampleTrade], {
+      researchDbPath: supResPath,
+    });
+    assert.equal(supFileTamperBasis.evidence, null);
+    assert.equal(supFileTamperBasis.rawExecutionDiagnostics.status, 'LEDGER_INTEGRITY_ERROR');
+
+    const reopenSupStore = new ResearchStore({ researchDbPath: supResPath, workspaceDbPath: wsPath });
+    try {
+      const supStoreTamperBasis = deriveServerRawExecutionBasis(
+        wsPath,
+        loaded.universe,
+        [sampleTrade],
+        { store: reopenSupStore },
+      );
+      assert.equal(supStoreTamperBasis.evidence, null);
+      assert.equal(supStoreTamperBasis.rawExecutionDiagnostics.status, 'LEDGER_INTEGRITY_ERROR');
+    } finally {
+      reopenSupStore.close();
+    }
   } finally {
     await srv.close();
     opMem.close();

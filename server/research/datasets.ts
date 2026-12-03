@@ -1555,7 +1555,7 @@ function loadIsolatedCorporateActionSnapshot(
       return {
         version: versionRecord,
         events: [],
-        integrityError: `원장 버전(${versionRecord.version})의 저장된 events_sha256(${versionRecord.eventsSha256})이 활성 이벤트 재계산 해시(${recomputed.sha256})와 일치하지 않습니다.`,
+        integrityError: `원장 버전(${versionRecord.version})의 저장된 events_sha256(${versionRecord.eventsSha256})이 전체 append-only 이벤트 재계산 해시(${recomputed.sha256})와 일치하지 않습니다.`,
       };
     }
 
