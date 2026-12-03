@@ -1659,3 +1659,73 @@ test('[R3 Astra M4-b 회귀 2] 상위 게놈 목록 변동으로 참가자 조�
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('[R4 Astra 회귀] 기존 리포트 손상 JSON 또는 비-ENOENT 읽기 오류(EIO/EACCES) 시 원본 파일 무훼손 · FAILED_CHECKPOINT_READ · reportWritten=false · exitCode=1 · 락 정상 해제를 검증한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-r4-ckpt-read-'));
+  let serverHitCount = 0;
+  const mockServer = createServer((_req, res) => {
+    serverHitCount += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(mockServer);
+  try {
+    const reportRel = '.local/corrupt-report.json';
+    const reportAbs = path.join(tmp, reportRel);
+    const lockRel = '.local/r4-read.lock';
+    const lockAbs = path.join(tmp, lockRel);
+    mkdirSync(path.dirname(reportAbs), { recursive: true });
+
+    // ① 손상된 JSON(파싱 오류) → 원본 1바이트도 덮어쓰지 않음 + FAILED_CHECKPOINT_READ + 락 해제 + 네트워크 호출 0건
+    const corruptRaw = '{ "campaignCheckpoints": { "broken": [';
+    writeFileSync(reportAbs, corruptRaw, 'utf8');
+
+    const baseOpts = parseAutopilotArgs(
+      [
+        '--dataset',
+        'synthetic-regime-benchmark',
+        '--budget',
+        'quick',
+        '--report-path',
+        reportRel,
+        '--lock-path',
+        lockRel,
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+      ],
+      { cwd: tmp },
+    );
+
+    const corruptRes = await runResearchAutopilot(baseOpts);
+    assert.equal(corruptRes.status, 'FAILED_CHECKPOINT_READ');
+    assert.equal(corruptRes.reportWritten, false);
+    assert.equal(corruptRes.exitCode, 1);
+    assert.equal(corruptRes.errorCode, 'CHECKPOINT_JSON_PARSE_ERROR');
+    assert.equal(readFileSync(reportAbs, 'utf8'), corruptRaw, '손상된 원본 리포트가 1바이트라도 덮어쓰여서는 안 됩니다.');
+    assert.equal(existsSync(lockAbs), false, 'FAILED_CHECKPOINT_READ 이후에도 락은 정상 해제되어야 합니다.');
+    assert.equal(serverHitCount, 0, '체크포인트 읽기 실패 시 연구 서버에 요청을 보내서는 안 됩니다.');
+
+    // ② 비-ENOENT 파일 읽기 오류(EIO 주입) → 동일하게 원본 무훼손 + FAILED_CHECKPOINT_READ + reportWritten=false + exitCode=1 + 락 해제
+    const validRaw = JSON.stringify({ weekKey: '2026-W49', datasetId: 'synthetic-regime-benchmark', arenaId: 'arena-intact' });
+    writeFileSync(reportAbs, validRaw, 'utf8');
+
+    const eioRes = await runResearchAutopilot({
+      ...baseOpts,
+      readReportFile: async () => {
+        const err = Object.assign(new Error('simulated I/O error'), { code: 'EIO' });
+        throw err;
+      },
+    });
+    assert.equal(eioRes.status, 'FAILED_CHECKPOINT_READ');
+    assert.equal(eioRes.reportWritten, false);
+    assert.equal(eioRes.exitCode, 1);
+    assert.equal(eioRes.errorCode, 'EIO');
+    assert.equal(readFileSync(reportAbs, 'utf8'), validRaw, 'EIO 읽기 실패 시 기존 리포트가 덮어쓰여서는 안 됩니다.');
+    assert.equal(existsSync(lockAbs), false, 'EIO 실패 이후에도 락은 정상 해제되어야 합니다.');
+    assert.equal(serverHitCount, 0);
+  } finally {
+    await closeServer(mockServer);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

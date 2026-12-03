@@ -97,6 +97,7 @@ export type AutopilotStatus =
   | 'ARENA_CANCELLED'
   | 'ARENA_INCOMPLETE_STEP_LIMIT'
   | 'TIMEOUT_LEFT_RUNNING'
+  | 'FAILED_CHECKPOINT_READ'
   | 'FAILED';
 
 export interface AutopilotCliOptions {
@@ -115,6 +116,7 @@ export interface AutopilotCliOptions {
   cwd: string;
   pollIntervalMs?: number;
   requestTimeoutMs?: number;
+  readReportFile?: (filePath: string) => Promise<string>;
 }
 
 export interface ResearchDatasetDto {
@@ -1006,14 +1008,68 @@ async function writeReportAtomically(reportPath: string, report: AutopilotReport
   }
 }
 
-async function readPreviousReport(reportPath: string): Promise<Partial<AutopilotReport> | null> {
+type PreviousReportReadResult =
+  | { ok: true; report: Partial<AutopilotReport> | null }
+  | { ok: false; code: string; message: string };
+
+/**
+ * 기존 체크포인트 리포트 파일을 읽고 검증한다.
+ * - 오직 `ENOENT`(파일 미존재)만 신규 빈 체크포인트(`report: null`)로 허용한다.
+ * - 그 외 파일 읽기 오류(`EIO`, `EACCES` 등) 또는 JSON 파싱/객체 스키마 오류는 실패를 반환해 원본 덮어쓰기를 원천 차단한다.
+ */
+async function readPreviousReport(
+  reportPath: string,
+  reader: (filePath: string) => Promise<string> = p => readFile(p, 'utf8'),
+): Promise<PreviousReportReadResult> {
+  let raw: string;
   try {
-    const raw = await readFile(reportPath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<AutopilotReport>;
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
+    raw = await reader(reportPath);
+  } catch (err) {
+    const code = err && typeof err === 'object' ? (err as { code?: string }).code : undefined;
+    if (code === 'ENOENT') {
+      return { ok: true, report: null };
+    }
+    return {
+      ok: false,
+      code: typeof code === 'string' && code.length > 0 ? code : 'CHECKPOINT_READ_ERROR',
+      message: err instanceof Error ? err.message : String(err),
+    };
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'CHECKPOINT_JSON_PARSE_ERROR',
+      message: err instanceof Error ? err.message : '기존 리포트 JSON 파싱 실패',
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      code: 'CHECKPOINT_INVALID_SCHEMA',
+      message: '기존 체크포인트 리포트 최상위 구조가 JSON 객체가 아닙니다.',
+    };
+  }
+
+  const record = parsed as Partial<AutopilotReport>;
+  if (
+    record.campaignCheckpoints !== undefined &&
+    (record.campaignCheckpoints === null ||
+      typeof record.campaignCheckpoints !== 'object' ||
+      Array.isArray(record.campaignCheckpoints))
+  ) {
+    return {
+      ok: false,
+      code: 'CHECKPOINT_INVALID_SCHEMA',
+      message: '기존 체크포인트 리포트의 campaignCheckpoints 필드가 올바른 객체가 아닙니다.',
+    };
+  }
+
+  return { ok: true, report: record };
 }
 
 function makeCampaignKey(weekKey: string, datasetId: ResolvedResearchDatasetId): string {
@@ -1440,12 +1496,26 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       });
     }
     lockHandle = acquired.handle;
-    // 락 획득 직후(모든 네트워크 호출 및 조기 반환 이전) 기존 체크포인트 맵을 가장 먼저 로드해 영구 보존
-    const initialPrevReport = await readPreviousReport(reportPath);
-    persistedCampaignCheckpoints = extractCampaignCheckpoints(initialPrevReport);
   }
 
   try {
+    // 락 획득 직후(모든 네트워크 호출 및 조기 반환 이전) 기존 체크포인트 로드:
+    // ENOENT 외 읽기/파싱/스키마 오류 시 기존 리포트를 1바이트도 덮어쓰지 않고 락 해제 후 즉시 실패 종료
+    if (!opts.dryRun) {
+      const prevRead = await readPreviousReport(reportPath, opts.readReportFile);
+      if (!prevRead.ok) {
+        return buildReport({
+          status: 'FAILED_CHECKPOINT_READ',
+          reportWritten: false,
+          errorCode: prevRead.code,
+          errorMessage: prevRead.message,
+          detail: `기존 체크포인트 리포트 읽기/파싱 실패(${prevRead.code})로 원본 파일을 덮어쓰지 않고 중단합니다: ${prevRead.message}`,
+          exitCode: 1,
+        });
+      }
+      persistedCampaignCheckpoints = extractCampaignCheckpoints(prevRead.report);
+    }
+
     // 1. 사전 조회: GET /api/research/overview + GET /api/research/datasets
     let overview: ResearchOverviewDto;
     let datasets: ResearchDatasetDto[];
