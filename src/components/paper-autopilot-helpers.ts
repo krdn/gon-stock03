@@ -11,7 +11,7 @@ import {
   type PaperAutopilotWsMode,
   type VoteValue,
 } from '../../shared/paper-autopilot';
-import type { State, StateSnapshot } from '../../shared/model';
+import type { PaperRiskSnapshot, State, StateSnapshot } from '../../shared/model';
 
 /** 관제판 시각 톤 구분. */
 export type CockpitTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
@@ -67,30 +67,32 @@ export const AUTOPILOT_SOCKET_OWNER_LABELS: Record<'manual' | 'morning' | 'autop
   autopilot: '자율 모의매매',
 };
 
-/** 강제 정지 사유(`haltReason`)별 상세 안내 및 복구 링크 정보. */
+/** 강제 정지 이력(`haltReason`)별 상세 안내 및 복구 링크 정보. */
 export interface HaltGuidance {
   title: string;
   description: string;
   actionLabel: string;
   actionHref: string;
   isHashLink: boolean;
+  isUnresolvedJump?: boolean;
 }
 
-/** 강제 정지 사유별 한국어 원인 및 복구 행동 매핑. */
+/** 강제 정지 이력별 한국어 원인 및 복구 이동 링크 매핑. */
 export const AUTOPILOT_HALT_GUIDANCE: Record<Exclude<PaperAutopilotHaltReason, null>, HaltGuidance> = {
   risk_halted: {
-    title: '전역 긴급정지 활성',
-    description: '전역 긴급정지가 켜져 자율 모의매매가 정지되었습니다. 위험 관리에서 긴급정지를 해제한 뒤 다시 가동하세요.',
+    title: '전역 긴급정지',
+    description: '전역 긴급정지로 자율 모의매매가 정지되었습니다. 긴급정지를 해제한 뒤 다시 가동할 수 있습니다.',
     actionLabel: '위험 관리(/risk)로 이동',
     actionHref: '/risk',
     isHashLink: false,
   },
   unknown_order: {
     title: '응답 불명·미확정 주문 감지',
-    description: '원장에 응답 불명 또는 전송 중 주문이 존재해 자율 모의매매가 정지되었습니다. 미확정 주문을 대조·복구한 뒤 다시 가동하세요.',
-    actionLabel: '불명 주문·잔량 복구로 이동',
-    actionHref: '#paper-cancel',
+    description: '원장의 응답 불명 또는 전송 중 주문으로 자율 모의매매가 정지되었습니다. 원장에서 미확정 주문을 대조·복구한 뒤 다시 가동하세요.',
+    actionLabel: '불명 주문 복구로 이동',
+    actionHref: '#paper-ledger',
     isHashLink: true,
+    isUnresolvedJump: true,
   },
   calendar_stale: {
     title: 'KRX 거래일 달력 스냅샷 만료',
@@ -101,27 +103,28 @@ export const AUTOPILOT_HALT_GUIDANCE: Record<Exclude<PaperAutopilotHaltReason, n
   },
   reconcile_failed: {
     title: '계좌·주문 대조 실패',
-    description: '초기 KIS 모의 계좌·주문 대조를 완료하지 못해 자율 모의매매가 정지되었습니다. 계좌·당일 주문을 대조한 뒤 다시 시도하세요.',
+    description: '초기 KIS 모의 계좌·주문 대조를 완료하지 못해 정지되었습니다. 계좌·당일 주문을 확인한 뒤 다시 가동할 수 있습니다.',
     actionLabel: '계좌·당일 대조로 이동',
     actionHref: '#paper-broker',
     isHashLink: true,
   },
   auth_failed: {
     title: 'KIS 모의 인증 실패',
-    description: 'KIS 모의 API 인증이 실패해 자율 모의매매가 정지되었습니다. 연결·설정에서 자격증명과 토큰 상태를 점검하세요.',
+    description: 'KIS 모의 API 인증이 실패해 정지되었습니다. 연결·설정에서 자격증명과 토큰 상태를 점검한 뒤 다시 가동할 수 있습니다.',
     actionLabel: '연결·설정으로 이동',
     actionHref: '/settings',
     isHashLink: false,
   },
 };
 
-/** 가동 차단 사유 1건의 표현 모델. */
+/** 현재 시점의 유효 가동 차단 사유 1건의 표현 모델. */
 export interface ArmBlockItem {
   id: string;
   reason: string;
   actionLabel?: string;
   actionHref?: string;
   isHashLink?: boolean;
+  isUnresolvedJump?: boolean;
 }
 
 /**
@@ -139,15 +142,27 @@ export function readAutopilotSnapshot(state: State): PaperAutopilotSnapshot | un
 }
 
 /**
- * 자율 모의매매 가동(`POST /api/autopilot/arm`)을 차단하는 사전 조건을 수집한다.
- * 백엔드 `PaperAutopilot.arm()` 차단 규칙과 정합되도록 모든 사유와 복구 링크를 반환한다.
+ * 자율 모의매매 가동(`POST /api/autopilot/arm`)을 차단하는 **현재 시점의 유효 조건**만 수집한다.
+ *
+ * 백엔드에서 직전 `haltReason`·`phase === 'halted'`는 재가동(`arm()`) 성공 시에만 초기화되므로,
+ * 과거 정지 이력만으로 가동 버튼을 영구 잠그지 않고 현재 해소 여부(긴급정지·미확정 주문·달력·자격증명·소켓·전용모드·미저장 초안)로 판정한다.
  */
 export function evaluateArmBlocks(params: {
   available: boolean;
   state: State;
   autopilot: PaperAutopilotSnapshot;
+  paperRisk?: PaperRiskSnapshot;
+  localUnresolvedCount?: number;
+  hasUnsavedPolicyDraft?: boolean;
 }): ArmBlockItem[] {
-  const { available, state, autopilot } = params;
+  const {
+    available,
+    state,
+    autopilot,
+    paperRisk,
+    localUnresolvedCount = 0,
+    hasUnsavedPolicyDraft = false,
+  } = params;
   const blocks: ArmBlockItem[] = [];
 
   if (!available) {
@@ -177,13 +192,15 @@ export function evaluateArmBlocks(params: {
     });
   }
 
-  if (!autopilot.session.hasKisCredentials) {
+  const unresolvedTotal = Math.max(paperRisk?.unresolvedCount ?? 0, localUnresolvedCount);
+  if (unresolvedTotal > 0) {
     blocks.push({
-      id: 'no-credentials',
-      reason: 'KIS 모의 계좌 자격증명이 설정되지 않아 가동할 수 없습니다.',
-      actionLabel: '연결·설정으로 이동',
-      actionHref: '/settings',
-      isHashLink: false,
+      id: 'unresolved-orders',
+      reason: `미확정(응답 불명·전송 중) 주문 ${unresolvedTotal}건이 남아 있어 가동할 수 없습니다. 원장에서 먼저 복구·대조하세요.`,
+      actionLabel: '불명 주문 복구로 이동',
+      actionHref: '#paper-ledger',
+      isHashLink: true,
+      isUnresolvedJump: true,
     });
   }
 
@@ -197,12 +214,22 @@ export function evaluateArmBlocks(params: {
     });
   }
 
+  if (!autopilot.session.hasKisCredentials) {
+    blocks.push({
+      id: 'no-credentials',
+      reason: 'KIS 모의 계좌 자격증명이 설정되지 않아 가동할 수 없습니다.',
+      actionLabel: '연결·설정으로 이동',
+      actionHref: '/settings',
+      isHashLink: false,
+    });
+  }
+
   if (autopilot.session.socketOwner === 'morning') {
     blocks.push({
       id: 'socket-morning',
       reason: '장전 승인 포트폴리오가 실시간 세션을 점유 중입니다. 먼저 정지한 뒤 가동하세요.',
-      actionLabel: '대시보드에서 확인',
-      actionHref: '/dashboard',
+      actionLabel: '장전 포트폴리오 제어로 이동',
+      actionHref: '/portfolio?environment=kis-paper',
       isHashLink: false,
     });
   } else if (autopilot.session.socketOwner === 'manual') {
@@ -226,32 +253,140 @@ export function evaluateArmBlocks(params: {
     });
   }
 
-  if (autopilot.phase === 'halted' || autopilot.haltReason !== null) {
-    if (autopilot.haltReason === 'risk_halted' && state.risk.halted) {
-      // 이미 risk-halted 사유를 추가했으므로 중복 문구를 생략한다.
-    } else if (autopilot.haltReason === 'calendar_stale' && !autopilot.calendarFresh) {
-      // 이미 calendar-stale 사유를 추가했으므로 중복 문구를 생략한다.
-    } else if (autopilot.haltReason) {
-      const guide = AUTOPILOT_HALT_GUIDANCE[autopilot.haltReason];
-      blocks.push({
-        id: `halt-${autopilot.haltReason}`,
-        reason: `${guide.title} · ${guide.description}`,
-        actionLabel: guide.actionLabel,
-        actionHref: guide.actionHref,
-        isHashLink: guide.isHashLink,
-      });
-    } else {
-      blocks.push({
-        id: 'phase-halted',
-        reason: '안전 정지 상태입니다. 원장과 위험 설정을 확인한 뒤 복구하세요.',
-        actionLabel: '위험 관리(/risk)로 이동',
-        actionHref: '/risk',
-        isHashLink: false,
-      });
-    }
+  if (hasUnsavedPolicyDraft) {
+    blocks.push({
+      id: 'unsaved-policy',
+      reason: '편집 중인 정책을 먼저 저장하거나 되돌린 뒤 가동하세요.',
+    });
   }
 
   return blocks;
+}
+
+/** `SignalBook` 기회 큐 후보의 서버 진입 조건 기준 4상태 판정 결과. */
+export interface CandidateStatusBadge {
+  kind: 'vetoed' | 'low_score' | 'no_budget' | 'eligible';
+  label: string;
+  tone: CockpitTone;
+}
+
+/**
+ * 후보 종목의 상태를 서버 실제 진입 조건(`!vetoed && votes.totalScore >= 1 && allocatedBudget > 0`)과
+ * 100% 일치시켜 4상태(`거부됨` / `점수 미달` / `예산 미배정` / `진입 후보`)로 분류한다.
+ */
+export function classifyCandidateStatus(cand: PaperAutopilotCandidate): CandidateStatusBadge {
+  if (cand.vetoed) {
+    return { kind: 'vetoed', label: '거부됨', tone: 'danger' };
+  }
+  if (cand.votes.totalScore < 1) {
+    return { kind: 'low_score', label: '점수 미달', tone: 'neutral' };
+  }
+  if (cand.allocatedBudget <= 0) {
+    return { kind: 'no_budget', label: '예산 미배정', tone: 'warn' };
+  }
+  return { kind: 'eligible', label: '진입 후보', tone: 'ok' };
+}
+
+/** ③단계 파이프라인(다중 전략·사이징) 상태 요약. */
+export interface SizingStageStatus {
+  badgeLabel: string;
+  tone: CockpitTone;
+}
+
+/**
+ * ③단계 파이프라인의 톤과 매수 상태 배지를 실제 운용 상태에 맞게 판정한다.
+ * 원장 보호매도 슬롯 임박(`<= 25`) 위험을 `!ledgerBuyAllowed`보다 우선 평가하며,
+ * 비가동·Shadow·방어전용 상태에서는 `"매수 허용"`으로 오표시하지 않는다.
+ */
+export function describeSizingStageStatus(
+  autopilot: PaperAutopilotSnapshot,
+  riskHalted: boolean,
+): SizingStageStatus {
+  if (autopilot.effectiveLimits.ledgerProtectiveExitSlotsRemaining <= 25) {
+    return { badgeLabel: '원장 슬롯 임박', tone: 'danger' };
+  }
+  if (!autopilot.effectiveLimits.ledgerBuyAllowed || riskHalted || autopilot.lossLatch.locked) {
+    return { badgeLabel: '매수 잠금', tone: 'warn' };
+  }
+  if (!autopilot.armed) {
+    return { badgeLabel: '매수 대기 (비가동)', tone: 'neutral' };
+  }
+  if (autopilot.policy.executionMode === 'shadow') {
+    return { badgeLabel: 'Shadow 관찰', tone: 'info' };
+  }
+  if (autopilot.wsMode === 'defense_only_rest' || autopilot.phase === 'defense_only_rest') {
+    return { badgeLabel: '매수 중단 (방어전용)', tone: 'warn' };
+  }
+  if (autopilot.wsMode === 'live_ws' && autopilot.phase === 'live_ws') {
+    return { badgeLabel: '신규 매수 활성', tone: 'ok' };
+  }
+  return { badgeLabel: '매수 대기', tone: 'info' };
+}
+
+/** ⑤단계 파이프라인 및 포지션 탭의 포지션 방어 감시 상태 요약. */
+export interface DefenseMonitorSummary {
+  badgeLabel: string;
+  statusLine: string;
+  tone: CockpitTone;
+}
+
+/**
+ * 실제 가동·모드 상태에 따라 보유 포지션 방어 감시가 활성인지 비활성인지 정직하게 기술한다.
+ */
+export function describeDefenseMonitorStatus(autopilot: PaperAutopilotSnapshot): DefenseMonitorSummary {
+  const count = autopilot.positions.length;
+
+  if (!autopilot.armed) {
+    if (autopilot.phase === 'halted') {
+      return {
+        badgeLabel: '감시 비활성',
+        statusLine: `보유 ${count}종목 · 감시 비활성(강제정지)`,
+        tone: 'danger',
+      };
+    }
+    if (autopilot.phase === 'post_close_done') {
+      return {
+        badgeLabel: '장마감',
+        statusLine: `보유 ${count}종목 · 감시 비활성(장마감)`,
+        tone: 'ok',
+      };
+    }
+    return {
+      badgeLabel: '감시 비활성',
+      statusLine: `보유 ${count}종목 · 감시 비활성(비가동)`,
+      tone: 'neutral',
+    };
+  }
+
+  if (autopilot.policy.executionMode === 'shadow') {
+    return {
+      badgeLabel: 'Shadow 관찰',
+      statusLine: `Shadow 관찰 중 (실제 주문 미전송 · 보유 ${count}종목)`,
+      tone: 'info',
+    };
+  }
+
+  if (autopilot.wsMode === 'defense_only_rest' || autopilot.phase === 'defense_only_rest') {
+    return {
+      badgeLabel: 'REST 방어',
+      statusLine: `방어 전용 REST 감시 중 (보유 ${count}종목)`,
+      tone: autopilot.lossLatch.locked ? 'danger' : 'warn',
+    };
+  }
+
+  if (autopilot.wsMode === 'live_ws' || autopilot.phase === 'live_ws') {
+    return {
+      badgeLabel: autopilot.lossLatch.locked ? '손실 잠금' : 'WS 방어',
+      statusLine: `실시간 WS 방어 중 (보유 ${count}종목)`,
+      tone: autopilot.lossLatch.locked ? 'danger' : 'ok',
+    };
+  }
+
+  return {
+    badgeLabel: '연결 대기',
+    statusLine: `보유 ${count}종목 · 개장·연결 대기 중`,
+    tone: 'info',
+  };
 }
 
 /** 5대 전략 투표 값을 `+1` / `0` / `-1` 텍스트와 톤으로 포맷한다. */
@@ -289,6 +424,25 @@ export interface PolicyFormDraft {
   autoPostClose: boolean;
 }
 
+const POLICY_DRAFT_KEYS: (keyof PolicyFormDraft)[] = [
+  'executionMode',
+  'buyOrderMode',
+  'maxOrderAmount',
+  'maxPositionAmount',
+  'maxPositions',
+  'dailyLossLimit',
+  'minCashReservePct',
+  'maxSpreadBps',
+  'maxSlippageTicks',
+  'stopLossPct',
+  'takeProfitPct',
+  'useChandelierTrail',
+  'atrPeriod',
+  'atrMultiplier',
+  'useStudioCandidates',
+  'autoPostClose',
+];
+
 /** 서버 `PaperAutopilotPolicy` 객체를 폼 편집 초안으로 변환한다. */
 export function policyToFormDraft(policy: PaperAutopilotPolicy): PolicyFormDraft {
   return {
@@ -314,6 +468,59 @@ export function policyToFormDraft(policy: PaperAutopilotPolicy): PolicyFormDraft
 /** 소유자 확정 기본 정책 초안을 생성한다. */
 export function defaultPolicyFormDraft(): PolicyFormDraft {
   return policyToFormDraft({ ...DEFAULT_PAPER_AUTOPILOT_POLICY });
+}
+
+/** 두 `PaperAutopilotPolicy` 객체가 모든 필드에서 동일한지 비교한다. */
+export function arePoliciesEqual(a: PaperAutopilotPolicy | null, b: PaperAutopilotPolicy | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const draftA = policyToFormDraft(a);
+  const draftB = policyToFormDraft(b);
+  return POLICY_DRAFT_KEYS.every(key => draftA[key] === draftB[key]);
+}
+
+/**
+ * 기준 정책(`basePolicy`) 대비 원시 초안(`draft`)에 단 1개라도 편집 흔적(빈 문자열·오류 입력 포함)이 있는지 판정한다.
+ */
+export function isPolicyDraftRawDirty(
+  draft: PolicyFormDraft,
+  basePolicy: PaperAutopilotPolicy,
+): boolean {
+  const baseDraft = policyToFormDraft(basePolicy);
+  return POLICY_DRAFT_KEYS.some(key => draft[key] !== baseDraft[key]);
+}
+
+/**
+ * CAS 충돌 해소용 병합 헬퍼: 기준 정책(`basePolicy`) 대비 사용자가 수정한 필드만 추출해
+ * 최신 서버 정책(`latestPolicy`) 초안 위에 덮어쓴다.
+ */
+export function mergeUserChangesOntoLatestPolicy(
+  draft: PolicyFormDraft,
+  basePolicy: PaperAutopilotPolicy,
+  latestPolicy: PaperAutopilotPolicy,
+): PolicyFormDraft {
+  const baseDraft = policyToFormDraft(basePolicy);
+  const latestDraft = policyToFormDraft(latestPolicy);
+  const merged: PolicyFormDraft = { ...latestDraft };
+
+  if (draft.executionMode !== baseDraft.executionMode) merged.executionMode = draft.executionMode;
+  if (draft.buyOrderMode !== baseDraft.buyOrderMode) merged.buyOrderMode = draft.buyOrderMode;
+  if (draft.maxOrderAmount !== baseDraft.maxOrderAmount) merged.maxOrderAmount = draft.maxOrderAmount;
+  if (draft.maxPositionAmount !== baseDraft.maxPositionAmount) merged.maxPositionAmount = draft.maxPositionAmount;
+  if (draft.maxPositions !== baseDraft.maxPositions) merged.maxPositions = draft.maxPositions;
+  if (draft.dailyLossLimit !== baseDraft.dailyLossLimit) merged.dailyLossLimit = draft.dailyLossLimit;
+  if (draft.minCashReservePct !== baseDraft.minCashReservePct) merged.minCashReservePct = draft.minCashReservePct;
+  if (draft.maxSpreadBps !== baseDraft.maxSpreadBps) merged.maxSpreadBps = draft.maxSpreadBps;
+  if (draft.maxSlippageTicks !== baseDraft.maxSlippageTicks) merged.maxSlippageTicks = draft.maxSlippageTicks;
+  if (draft.stopLossPct !== baseDraft.stopLossPct) merged.stopLossPct = draft.stopLossPct;
+  if (draft.takeProfitPct !== baseDraft.takeProfitPct) merged.takeProfitPct = draft.takeProfitPct;
+  if (draft.useChandelierTrail !== baseDraft.useChandelierTrail) merged.useChandelierTrail = draft.useChandelierTrail;
+  if (draft.atrPeriod !== baseDraft.atrPeriod) merged.atrPeriod = draft.atrPeriod;
+  if (draft.atrMultiplier !== baseDraft.atrMultiplier) merged.atrMultiplier = draft.atrMultiplier;
+  if (draft.useStudioCandidates !== baseDraft.useStudioCandidates) merged.useStudioCandidates = draft.useStudioCandidates;
+  if (draft.autoPostClose !== baseDraft.autoPostClose) merged.autoPostClose = draft.autoPostClose;
+
+  return merged;
 }
 
 type NumericPolicyKey =
@@ -356,13 +563,14 @@ export const POLICY_NUMERIC_RULES: Record<NumericPolicyKey, NumericRule> = {
 export interface PolicyDraftEvaluation {
   errors: Partial<Record<keyof PolicyFormDraft, string>>;
   hasErrors: boolean;
+  isRawDirty: boolean;
   patch: Partial<PaperAutopilotPolicy>;
   changedCount: number;
 }
 
 /**
  * 정책 편집 폼 초안을 `shared/paper-autopilot.ts` 제약에 맞춰 검증하고,
- * 현재 저장된 `basePolicy` 대비 실제 변경된 필드(`patch`)만 추출한다.
+ * 기준 정책(`basePolicy`) 대비 원시 변경 여부(`isRawDirty`)와 실제 유효 변경분(`patch`)을 계산한다.
  */
 export function evaluatePolicyDraft(
   draft: PolicyFormDraft,
@@ -370,6 +578,7 @@ export function evaluatePolicyDraft(
 ): PolicyDraftEvaluation {
   const errors: Partial<Record<keyof PolicyFormDraft, string>> = {};
   const parsedValues: Partial<PaperAutopilotPolicy> = {};
+  const isRawDirty = isPolicyDraftRawDirty(draft, basePolicy);
 
   if (draft.executionMode !== basePolicy.executionMode) {
     parsedValues.executionMode = draft.executionMode;
@@ -413,7 +622,6 @@ export function evaluatePolicyDraft(
     }
   }
 
-  // 종목당 최대 금액이 1회 최대 주문금액보다 작지 않도록 논리 경고는 허용하되, 스키마 자체 검증으로 최종 방어한다.
   const hasErrors = Object.keys(errors).length > 0;
   let patch: Partial<PaperAutopilotPolicy> = {};
   if (!hasErrors && Object.keys(parsedValues).length > 0) {
@@ -426,6 +634,7 @@ export function evaluatePolicyDraft(
   return {
     errors,
     hasErrors,
+    isRawDirty,
     patch,
     changedCount: Object.keys(patch).length,
   };

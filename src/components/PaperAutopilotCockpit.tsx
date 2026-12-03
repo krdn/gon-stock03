@@ -18,6 +18,7 @@ import { won } from '../../shared/model';
 import {
   AUTOPILOT_LEDGER_HARD_CAP,
   MAX_AUTOPILOT_WS_SUBSCRIPTIONS,
+  type PaperAutopilotPolicy,
   type PaperAutopilotSnapshot,
 } from '../../shared/paper-autopilot';
 import { useWorkbench } from '../context';
@@ -29,13 +30,18 @@ import {
   AUTOPILOT_SOCKET_OWNER_LABELS,
   AUTOPILOT_SOURCE_LABELS,
   AUTOPILOT_WS_MODE_META,
+  arePoliciesEqual,
   buildPolicyUpdatePayload,
+  classifyCandidateStatus,
   defaultPolicyFormDraft,
+  describeDefenseMonitorStatus,
+  describeSizingStageStatus,
   evaluateArmBlocks,
   evaluatePolicyDraft,
   formatAutopilotActionError,
   formatVoteChip,
   getStopDistanceTone,
+  mergeUserChangesOntoLatestPolicy,
   policyToFormDraft,
   readAutopilotSnapshot,
   type CockpitTone,
@@ -46,12 +52,23 @@ type CockpitTabId = 'candidates' | 'positions' | 'logs';
 
 interface CockpitActionFeedback {
   kind: 'ok' | 'danger';
+  action: 'arm' | 'disarm' | 'policy';
   text: string;
 }
 
+interface PolicyEditorState {
+  baseRevision: number | null;
+  basePolicy: PaperAutopilotPolicy | null;
+  draft: PolicyFormDraft;
+}
+
 interface PaperAutopilotCockpitProps {
-  /** 해시 링크(`#paper-cancel` 등) 클릭 시 동일 페이지 섹션으로 스크롤·포커스 이동시키는 콜백. */
+  /** 해시 링크(`#paper-ledger`, `#paper-broker`, `#paper-realtime` 등) 클릭 시 동일 페이지 섹션으로 이동하는 콜백. */
   onJumpToSection?: (sectionId: string) => void;
+  /** 응답 불명·미확정 주문 복구 링크 클릭 시 원장 필터 초기화 및 복구 버튼 포커스로 이동하는 콜백. */
+  onJumpToUnresolved?: () => void;
+  /** 로컬 원장에서 현재 관측된 미확정(`sending`/`unknown`) 주문 건수. */
+  unresolvedOrderCount?: number;
 }
 
 const MAX_VISIBLE_EVENTS = 20;
@@ -63,14 +80,24 @@ const MAX_VISIBLE_EVENTS = 20;
  * - `state.autopilot`이 없는 구 스냅샷 환경에서도 오류 없이 비활성 요약을 표시한다.
  * - 기기 시계를 직접 호출하지 않고 서버 ISO 시각만 KST로 포맷한다.
  */
-export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpitProps) {
-  const { state, act, busy, available } = useWorkbench();
+export function PaperAutopilotCockpit({
+  onJumpToSection,
+  onJumpToUnresolved,
+  unresolvedOrderCount = 0,
+}: PaperAutopilotCockpitProps) {
+  const { state, act, busy, available, paperRisk, refresh } = useWorkbench();
   const autopilot = readAutopilotSnapshot(state);
 
   const idPrefix = useId();
   const [activeTab, setActiveTab] = useState<CockpitTabId>('candidates');
-  const [pendingAction, setPendingAction] = useState<'arm' | 'disarm' | 'policy' | null>(null);
+  const [arming, setArming] = useState(false);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [disarming, setDisarming] = useState(false);
+  const disarmingRef = useRef(false);
   const [feedback, setFeedback] = useState<CockpitActionFeedback | null>(null);
+
+  const [filledDefaultsWhileArmed, setFilledDefaultsWhileArmed] = useState(false);
+  const [armedLiveConfirmed, setArmedLiveConfirmed] = useState(false);
 
   const tabRefs = useRef<Record<CockpitTabId, HTMLButtonElement | null>>({
     candidates: null,
@@ -78,40 +105,83 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
     logs: null,
   });
 
-  const [draft, setDraft] = useState<PolicyFormDraft>(() =>
-    autopilot ? policyToFormDraft(autopilot.policy) : defaultPolicyFormDraft(),
-  );
-  const [draftRevision, setDraftRevision] = useState<number | null>(() => autopilot?.revision ?? null);
+  const [editor, setEditor] = useState<PolicyEditorState>(() => ({
+    baseRevision: autopilot?.revision ?? null,
+    basePolicy: autopilot ? autopilot.policy : null,
+    draft: autopilot ? policyToFormDraft(autopilot.policy) : defaultPolicyFormDraft(),
+  }));
 
+  const effectiveBasePolicy = editor.basePolicy ?? autopilot?.policy ?? null;
   const policyEvaluation = useMemo(() => {
-    if (!autopilot) return null;
-    return evaluatePolicyDraft(draft, autopilot.policy);
-  }, [autopilot, draft]);
+    if (!effectiveBasePolicy) return null;
+    return evaluatePolicyDraft(editor.draft, effectiveBasePolicy);
+  }, [editor.draft, effectiveBasePolicy]);
 
-  const isDirty = (policyEvaluation?.changedCount ?? 0) > 0;
+  const isDirty = policyEvaluation?.isRawDirty ?? false;
 
-  // 서버 정책이 새로 로드되거나 편집 중이 아닐 때 최신 리비전에 초안을 자동 동기화한다.
+  // 미편집(!isDirty) 및 미저장중(!savingPolicy) 상태에서 서버 리비전·정책이 바뀌면 즉시 자동 동기화한다(가짜 충돌 배너 0건).
   useEffect(() => {
-    if (!autopilot) return;
-    if (draftRevision === null || (!isDirty && draftRevision !== autopilot.revision)) {
-      setDraft(policyToFormDraft(autopilot.policy));
-      setDraftRevision(autopilot.revision);
-    }
-  }, [autopilot, draftRevision, isDirty]);
+    if (!autopilot || savingPolicy) return;
+    const needsInitialSync = editor.baseRevision === null || editor.basePolicy === null;
+    const serverChangedWhileClean =
+      !isDirty
+      && (editor.baseRevision !== autopilot.revision || !arePoliciesEqual(editor.basePolicy, autopilot.policy));
 
-  function handleHashLinkClick(event: MouseEvent<HTMLAnchorElement>, href: string) {
+    if (needsInitialSync || serverChangedWhileClean) {
+      setEditor({
+        baseRevision: autopilot.revision,
+        basePolicy: autopilot.policy,
+        draft: policyToFormDraft(autopilot.policy),
+      });
+      setFilledDefaultsWhileArmed(false);
+      setArmedLiveConfirmed(false);
+    }
+  }, [autopilot, editor.baseRevision, editor.basePolicy, isDirty, savingPolicy]);
+
+  // 가동 직후 성공 피드백 문구가 이후 강제정지(halted)나 비가동(!armed) 전환 뒤에도 잔류하지 않도록 정리한다.
+  useEffect(() => {
+    if (!autopilot || !feedback || feedback.kind !== 'ok') return;
+    if (autopilot.phase === 'halted' || (feedback.action === 'arm' && !autopilot.armed)) {
+      setFeedback(null);
+    }
+  }, [autopilot, feedback]);
+
+  // 가동 해제되면 가동 중 실전전환 확인 상태를 초기화한다.
+  useEffect(() => {
+    if (!autopilot?.armed) {
+      setFilledDefaultsWhileArmed(false);
+      setArmedLiveConfirmed(false);
+    }
+  }, [autopilot?.armed]);
+
+  function handleHashLinkClick(
+    event: MouseEvent<HTMLAnchorElement>,
+    href: string,
+    isUnresolvedJump?: boolean,
+  ) {
+    if (isUnresolvedJump && onJumpToUnresolved) {
+      event.preventDefault();
+      onJumpToUnresolved();
+      return;
+    }
     if (!href.startsWith('#') || !onJumpToSection) return;
     event.preventDefault();
     onJumpToSection(href.slice(1));
   }
 
-  function renderRecoveryLink(label: string, href: string, isHashLink: boolean, className: string) {
+  function renderRecoveryLink(
+    label: string,
+    href: string,
+    isHashLink: boolean,
+    className: string,
+    isUnresolvedJump?: boolean,
+  ) {
     if (isHashLink) {
       return (
         <a
           href={href}
           className={className}
-          onClick={event => handleHashLinkClick(event, href)}
+          onClick={event => handleHashLinkClick(event, href, isUnresolvedJump)}
         >
           {label}
           <ArrowUpRight size={13} aria-hidden="true" />
@@ -158,10 +228,18 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
 
   const phaseMeta = AUTOPILOT_PHASE_META[autopilot.phase];
   const wsMeta = AUTOPILOT_WS_MODE_META[autopilot.wsMode];
-  const armBlocks = evaluateArmBlocks({ available, state, autopilot });
+  const armBlocks = evaluateArmBlocks({
+    available,
+    state,
+    autopilot,
+    paperRisk,
+    localUnresolvedCount: unresolvedOrderCount,
+    hasUnsavedPolicyDraft: isDirty,
+  });
   const isRestricted = autopilot.phase === 'restricted_disabled';
-  const armDisabled = armBlocks.length > 0 || !available || busy || pendingAction !== null;
-  const disarmDisabled = !available || busy || pendingAction !== null;
+  const armDisabled = armBlocks.length > 0 || !available || busy || arming || savingPolicy || disarming;
+  // 즉시 해제는 앱 전역 busy로 차단하지 않고 전용 disarming 락으로만 중복 클릭을 방지한다.
+  const disarmDisabled = !available || disarming;
 
   const haltGuide = autopilot.haltReason ? AUTOPILOT_HALT_GUIDANCE[autopilot.haltReason] : null;
   const showHaltBanner = autopilot.haltReason !== null || autopilot.phase === 'halted';
@@ -190,11 +268,8 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
         ? 'warn'
         : 'ok';
 
-  const sizingTone: CockpitTone = !autopilot.effectiveLimits.ledgerBuyAllowed
-    ? 'warn'
-    : autopilot.effectiveLimits.ledgerProtectiveExitSlotsRemaining <= 25
-      ? 'danger'
-      : 'ok';
+  const sizingStatus = describeSizingStageStatus(autopilot, state.risk.halted);
+  const defenseStatus = describeDefenseMonitorStatus(autopilot);
 
   const executionTone: CockpitTone =
     autopilot.wsMode === 'live_ws'
@@ -205,23 +280,82 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           ? 'info'
           : 'neutral';
 
-  const defenseTone: CockpitTone = autopilot.lossLatch.locked
-    ? 'danger'
-    : dailyClose
-      ? dailyClose.completeness === 'complete'
-        ? 'ok'
-        : 'warn'
-      : positions.length > 0
-        ? 'info'
-        : 'neutral';
-
   const dailyPnlFormatted = formatSignedWon(
     autopilot.lossLatch.drawdown !== null ? -autopilot.lossLatch.drawdown : null,
   );
 
+  const hasRevisionConflict =
+    isDirty && editor.baseRevision !== null && editor.basePolicy !== null && editor.baseRevision !== autopilot.revision;
+
+  const switchingShadowToLive =
+    autopilot.armed && autopilot.policy.executionMode === 'shadow' && editor.draft.executionMode === 'live_paper';
+  const requiresArmedLiveConfirm =
+    switchingShadowToLive || (autopilot.armed && filledDefaultsWhileArmed && editor.draft.executionMode === 'live_paper');
+
+  const policyInputsDisabled = isRestricted || savingPolicy;
+  const policyErrors = policyEvaluation?.errors ?? {};
+  const savePolicyDisabled =
+    !available
+    || busy
+    || arming
+    || savingPolicy
+    || disarming
+    || isRestricted
+    || hasRevisionConflict
+    || (policyEvaluation?.changedCount ?? 0) === 0
+    || Boolean(policyEvaluation?.hasErrors)
+    || (requiresArmedLiveConfirm && !armedLiveConfirmed);
+
+  function updateDraftField<K extends keyof PolicyFormDraft>(key: K, value: PolicyFormDraft[K]) {
+    setEditor(prev => ({
+      ...prev,
+      draft: {
+        ...prev.draft,
+        [key]: value,
+      },
+    }));
+    if (key === 'executionMode' && value !== 'live_paper') {
+      setArmedLiveConfirmed(false);
+    }
+  }
+
+  function handleApplyMyChangesOntoLatest() {
+    if (!autopilot || !editor.basePolicy) return;
+    const merged = mergeUserChangesOntoLatestPolicy(editor.draft, editor.basePolicy, autopilot.policy);
+    setEditor({
+      baseRevision: autopilot.revision,
+      basePolicy: autopilot.policy,
+      draft: merged,
+    });
+    setArmedLiveConfirmed(false);
+  }
+
+  function handleOverwriteWithLatest() {
+    if (!autopilot) return;
+    setEditor({
+      baseRevision: autopilot.revision,
+      basePolicy: autopilot.policy,
+      draft: policyToFormDraft(autopilot.policy),
+    });
+    setFilledDefaultsWhileArmed(false);
+    setArmedLiveConfirmed(false);
+  }
+
+  function handleFillDefaults() {
+    if (!autopilot || policyInputsDisabled) return;
+    setEditor(prev => ({
+      ...prev,
+      draft: defaultPolicyFormDraft(),
+    }));
+    if (autopilot.armed) {
+      setFilledDefaultsWhileArmed(true);
+      setArmedLiveConfirmed(false);
+    }
+  }
+
   async function handleArm() {
     if (!autopilot || armDisabled) return;
-    setPendingAction('arm');
+    setArming(true);
     setFeedback(null);
     try {
       const result = await act<{ autopilot?: PaperAutopilotSnapshot; message?: string }>('autopilot/arm', {
@@ -229,74 +363,116 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
       });
       setFeedback({
         kind: 'ok',
+        action: 'arm',
         text: result?.message ?? '자율 모의매매 감시를 가동했습니다.',
       });
     } catch (error) {
       setFeedback({
         kind: 'danger',
+        action: 'arm',
         text: formatAutopilotActionError(error, '자율 모의매매 가동 요청을 처리하지 못했습니다.'),
       });
     } finally {
-      setPendingAction(null);
+      setArming(false);
     }
   }
 
+  /**
+   * 즉시 해제(`POST /api/autopilot/disarm`)는 앱 전역 `busy`와 독립적으로 즉시 실행된다.
+   * 전용 `disarmingRef` 락으로 중복 클릭만 차단하고, 응답 후 워크벤치 상태를 즉시 재동기화한다.
+   */
   async function handleDisarm() {
-    if (!autopilot || disarmDisabled) return;
-    setPendingAction('disarm');
+    if (!autopilot || !available || disarmingRef.current) return;
+    disarmingRef.current = true;
+    setDisarming(true);
     setFeedback(null);
     try {
-      const result = await act<{ autopilot?: PaperAutopilotSnapshot; message?: string }>('autopilot/disarm', {
-        reason: '사용자 UI 즉시 해제 요청',
+      const response = await fetch('/api/autopilot/disarm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: JSON.stringify({ reason: '사용자 수동 즉시 해제' }),
       });
+      const parsed: unknown = await response.json().catch(() => null);
+      const record =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as { message?: unknown; error?: unknown })
+          : null;
+      if (!response.ok) {
+        const message =
+          typeof record?.error === 'string' && record.error.trim().length > 0
+            ? record.error
+            : '자율 모의매매 즉시 해제 요청을 처리하지 못했습니다.';
+        throw new Error(message);
+      }
+      await refresh();
       setFeedback({
         kind: 'ok',
-        text: result?.message ?? '자율 모의매매를 즉시 해제했습니다.',
+        action: 'disarm',
+        text:
+          typeof record?.message === 'string' && record.message.trim().length > 0
+            ? record.message
+            : '자율 모의매매를 즉시 해제했습니다.',
       });
     } catch (error) {
+      await refresh().catch(() => undefined);
       setFeedback({
         kind: 'danger',
+        action: 'disarm',
         text: formatAutopilotActionError(error, '자율 모의매매 해제 요청을 처리하지 못했습니다.'),
       });
     } finally {
-      setPendingAction(null);
+      disarmingRef.current = false;
+      setDisarming(false);
     }
   }
 
   async function handlePolicySubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!autopilot || !policyEvaluation || isRestricted || !available || busy || pendingAction !== null) return;
-    if (policyEvaluation.hasErrors || policyEvaluation.changedCount === 0) return;
+    if (!autopilot || !policyEvaluation || savePolicyDisabled) return;
 
-    const expectedRevision = draftRevision ?? autopilot.revision;
+    const expectedRevision = editor.baseRevision ?? autopilot.revision;
     const payload = buildPolicyUpdatePayload(expectedRevision, policyEvaluation.patch);
     if (!payload) {
       setFeedback({
         kind: 'danger',
+        action: 'policy',
         text: '정책 입력값이 허용 범위를 벗어났습니다. 표시된 오류 항목을 수정하세요.',
       });
       return;
     }
 
-    setPendingAction('policy');
+    setSavingPolicy(true);
     setFeedback(null);
     try {
       const result = await act<{ autopilot?: PaperAutopilotSnapshot; message?: string }>('autopilot/policy', payload);
       if (result?.autopilot) {
-        setDraft(policyToFormDraft(result.autopilot.policy));
-        setDraftRevision(result.autopilot.revision);
+        setEditor({
+          baseRevision: result.autopilot.revision,
+          basePolicy: result.autopilot.policy,
+          draft: policyToFormDraft(result.autopilot.policy),
+        });
+      } else {
+        setEditor(prev => ({
+          ...prev,
+          baseRevision: null,
+          basePolicy: null,
+        }));
       }
+      setFilledDefaultsWhileArmed(false);
+      setArmedLiveConfirmed(false);
       setFeedback({
         kind: 'ok',
+        action: 'policy',
         text: result?.message ?? '자율 모의매매 정책을 저장했습니다.',
       });
     } catch (error) {
       setFeedback({
         kind: 'danger',
+        action: 'policy',
         text: formatAutopilotActionError(error, '자율 모의매매 정책을 저장하지 못했습니다.'),
       });
     } finally {
-      setPendingAction(null);
+      setSavingPolicy(false);
     }
   }
 
@@ -316,15 +492,126 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
     }
   }
 
-  const revisionDrift = draftRevision !== null && draftRevision !== autopilot.revision && isDirty;
-  const policyErrors = policyEvaluation?.errors ?? {};
-  const savePolicyDisabled =
-    !available
-    || busy
-    || pendingAction !== null
-    || isRestricted
-    || !isDirty
-    || Boolean(policyEvaluation?.hasErrors);
+  const numericFieldMeta: {
+    key:
+      | 'maxOrderAmount'
+      | 'maxPositionAmount'
+      | 'maxPositions'
+      | 'dailyLossLimit'
+      | 'minCashReservePct'
+      | 'maxSpreadBps'
+      | 'maxSlippageTicks'
+      | 'stopLossPct'
+      | 'takeProfitPct'
+      | 'atrPeriod'
+      | 'atrMultiplier';
+    label: string;
+    inputMode: 'numeric' | 'decimal';
+    min: number;
+    max: number;
+    step: number;
+    hint: string;
+  }[] = [
+    {
+      key: 'maxOrderAmount',
+      label: '1회 최대 주문금액 (원)',
+      inputMode: 'numeric',
+      min: 10_000,
+      max: 100_000_000,
+      step: 10_000,
+      hint: `적용 한도 ${won(autopilot.effectiveLimits.maxOrderAmount)}원 (위험 설정과 최솟값)`,
+    },
+    {
+      key: 'maxPositionAmount',
+      label: '종목당 최대 금액 (원)',
+      inputMode: 'numeric',
+      min: 10_000,
+      max: 100_000_000,
+      step: 10_000,
+      hint: `적용 한도 ${won(autopilot.effectiveLimits.maxPositionAmount)}원`,
+    },
+    {
+      key: 'maxPositions',
+      label: '최대 동시 보유 종목 수',
+      inputMode: 'numeric',
+      min: 1,
+      max: 10,
+      step: 1,
+      hint: '허용 범위 1~10종목',
+    },
+    {
+      key: 'dailyLossLimit',
+      label: '일일 손실 한도 (원)',
+      inputMode: 'numeric',
+      min: 1_000,
+      max: 100_000_000,
+      step: 1_000,
+      hint: `적용 한도 ${won(autopilot.effectiveLimits.dailyLossLimit)}원`,
+    },
+    {
+      key: 'minCashReservePct',
+      label: '최소 현금 예비율 (%)',
+      inputMode: 'decimal',
+      min: 5,
+      max: 80,
+      step: 0.5,
+      hint: '허용 범위 5~80%',
+    },
+    {
+      key: 'maxSpreadBps',
+      label: '최대 허용 스프레드 (bps)',
+      inputMode: 'numeric',
+      min: 5,
+      max: 300,
+      step: 5,
+      hint: '허용 범위 5~300bps',
+    },
+    {
+      key: 'maxSlippageTicks',
+      label: '최대 허용 슬리피지 (호가)',
+      inputMode: 'numeric',
+      min: 0,
+      max: 5,
+      step: 1,
+      hint: '허용 범위 0~5호가',
+    },
+    {
+      key: 'stopLossPct',
+      label: '손절률 (%)',
+      inputMode: 'decimal',
+      min: 0.5,
+      max: 30,
+      step: 0.1,
+      hint: '허용 범위 0.5~30%',
+    },
+    {
+      key: 'takeProfitPct',
+      label: '익절률 (%)',
+      inputMode: 'decimal',
+      min: 1,
+      max: 100,
+      step: 0.1,
+      hint: '허용 범위 1~100%',
+    },
+    {
+      key: 'atrPeriod',
+      label: 'ATR 기간 (일)',
+      inputMode: 'numeric',
+      min: 7,
+      max: 30,
+      step: 1,
+      hint: '허용 범위 7~30일',
+    },
+    {
+      key: 'atrMultiplier',
+      label: 'ATR 배수',
+      inputMode: 'decimal',
+      min: 1.5,
+      max: 5,
+      step: 0.1,
+      hint: '허용 범위 1.5~5배',
+    },
+  ];
 
   return (
     <section
@@ -367,7 +654,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
               onClick={() => void handleDisarm()}
             >
               <PowerOff size={16} aria-hidden="true" />
-              {pendingAction === 'disarm' ? '해제 처리 중…' : '자율 모의매매 즉시 해제'}
+              {disarming ? '해제 처리 중…' : '자율 모의매매 즉시 해제'}
             </button>
           ) : (
             <button
@@ -377,7 +664,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
               onClick={() => void handleArm()}
             >
               <Power size={16} aria-hidden="true" />
-              {pendingAction === 'arm' ? '가동 준비 중…' : '자율 모의매매 가동'}
+              {arming ? '가동 준비 중…' : '자율 모의매매 가동'}
             </button>
           )}
           <span className="ap-master-hint">
@@ -390,7 +677,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
         </div>
       </header>
 
-      {/* 액션 피드백 & 조건부 안전 배너 */}
+      {/* 액션 피드백 & 상시 상태 배너 (폴링 갱신 배너는 role="status" polite로 스크린리더 소음 방지) */}
       {(feedback || showHaltBanner || showDefenseBanner || showLossLatchBanner || showCalendarWarning) && (
         <div className="ap-banners">
           {feedback && (
@@ -413,17 +700,22 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           )}
 
           {showHaltBanner && (
-            <div className="ap-banner tone-danger" role="alert" data-testid="autopilot-halt-banner">
+            <div
+              className="ap-banner tone-danger"
+              role="status"
+              aria-live="polite"
+              data-testid="autopilot-halt-banner"
+            >
               <div className="ap-banner-body">
                 <ShieldAlert size={16} aria-hidden="true" />
                 <div className="ap-banner-text">
                   <strong>
-                    강제 정지 ({haltGuide ? haltGuide.title : '안전 정지 상태'})
+                    직전 강제 정지 이력 ({haltGuide ? haltGuide.title : '안전 정지 상태'})
                   </strong>
                   <p>
                     {haltGuide
                       ? haltGuide.description
-                      : '안전 정지 상태입니다. 원장과 위험 설정을 확인한 뒤 수동 복구하세요.'}
+                      : '직전 실행에서 안전 정지가 발생했습니다. 원인이 해소되었으면 다시 가동할 수 있습니다.'}
                   </p>
                 </div>
               </div>
@@ -432,12 +724,18 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
                 haltGuide ? haltGuide.actionHref : '/risk',
                 haltGuide ? haltGuide.isHashLink : false,
                 'ap-banner-link',
+                haltGuide?.isUnresolvedJump,
               )}
             </div>
           )}
 
           {showDefenseBanner && (
-            <div className="ap-banner tone-warn" role="alert" data-testid="autopilot-defense-banner">
+            <div
+              className="ap-banner tone-warn"
+              role="status"
+              aria-live="polite"
+              data-testid="autopilot-defense-banner"
+            >
               <div className="ap-banner-body">
                 <AlertTriangle size={16} aria-hidden="true" />
                 <div className="ap-banner-text">
@@ -453,7 +751,12 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           )}
 
           {showLossLatchBanner && (
-            <div className="ap-banner tone-danger" role="alert" data-testid="autopilot-loss-latch-banner">
+            <div
+              className="ap-banner tone-danger"
+              role="status"
+              aria-live="polite"
+              data-testid="autopilot-loss-latch-banner"
+            >
               <div className="ap-banner-body">
                 <ShieldAlert size={16} aria-hidden="true" />
                 <div className="ap-banner-text">
@@ -476,7 +779,12 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           )}
 
           {showCalendarWarning && (
-            <div className="ap-banner tone-warn" role="status" data-testid="autopilot-calendar-banner">
+            <div
+              className="ap-banner tone-warn"
+              role="status"
+              aria-live="polite"
+              data-testid="autopilot-calendar-banner"
+            >
               <div className="ap-banner-body">
                 <AlertTriangle size={15} aria-hidden="true" />
                 <div className="ap-banner-text">
@@ -490,7 +798,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
         </div>
       )}
 
-      {/* 비가동 상태에서 가동 차단 사유 안내 */}
+      {/* 비가동 상태에서 현재 시점 유효 가동 차단 사유 안내 */}
       {!autopilot.armed && armBlocks.length > 0 && (
         <div className="ap-block-box" role="note" aria-label="자율 모의매매 가동 차단 사유">
           <div className="ap-block-box-head">
@@ -502,7 +810,13 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
               <li key={block.id}>
                 <span>{block.reason}</span>
                 {block.actionLabel && block.actionHref &&
-                  renderRecoveryLink(block.actionLabel, block.actionHref, Boolean(block.isHashLink), 'ap-block-inline-link')}
+                  renderRecoveryLink(
+                    block.actionLabel,
+                    block.actionHref,
+                    Boolean(block.isHashLink),
+                    'ap-block-inline-link',
+                    block.isUnresolvedJump,
+                  )}
               </li>
             ))}
           </ul>
@@ -566,12 +880,10 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           </ul>
         </li>
 
-        <li className={`ap-stage tone-${sizingTone}`}>
+        <li className={`ap-stage tone-${sizingStatus.tone}`}>
           <div className="ap-stage-head">
             <span className="ap-stage-title">③ 다중 전략·사이징</span>
-            <span className={`ap-pill tone-${sizingTone}`}>
-              {autopilot.effectiveLimits.ledgerBuyAllowed ? '매수 허용' : '매수 잠금'}
-            </span>
+            <span className={`ap-pill tone-${sizingStatus.tone}`}>{sizingStatus.badgeLabel}</span>
           </div>
           <strong className="ap-stage-main">
             1회 {won(autopilot.effectiveLimits.maxOrderAmount)}원
@@ -608,17 +920,15 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           </ul>
         </li>
 
-        <li className={`ap-stage tone-${defenseTone}`}>
+        <li className={`ap-stage tone-${defenseStatus.tone}`}>
           <div className="ap-stage-head">
             <span className="ap-stage-title">⑤ 포지션 방어·장후 마감</span>
-            <span className={`ap-pill tone-${defenseTone}`}>
-              {autopilot.lossLatch.locked ? '손실 잠금' : dailyClose ? '마감됨' : `방어 ${positions.length}`}
-            </span>
+            <span className={`ap-pill tone-${defenseStatus.tone}`}>{defenseStatus.badgeLabel}</span>
           </div>
           <strong className="ap-stage-main">
             {autopilot.lossLatch.drawdown !== null
               ? `당일 ${dailyPnlFormatted.text}`
-              : `방어 ${positions.length}종목`}
+              : `보유 ${positions.length}종목`}
           </strong>
           <ul className="ap-stage-lines">
             <li>
@@ -627,7 +937,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
                 ? `${won(autopilot.lossLatch.baselineEquity)}원`
                 : '미확정'}
             </li>
-            <li>보유 방어: {positions.length}종목 감시</li>
+            <li>{defenseStatus.statusLine}</li>
             <li>
               장후 마감:{' '}
               {dailyClose
@@ -680,6 +990,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           role="tabpanel"
           aria-labelledby={`${idPrefix}-tab-candidates`}
           className="ap-tabpanel"
+          tabIndex={0}
           hidden={activeTab !== 'candidates'}
         >
           {autopilot.signalBook === null ? (
@@ -731,6 +1042,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
                     </thead>
                     <tbody>
                       {candidates.map(cand => {
+                        const statusBadge = classifyCandidateStatus(cand);
                         const voteItems = [
                           { label: '추세', ...formatVoteChip(cand.votes.trend) },
                           { label: '스퀴즈', ...formatVoteChip(cand.votes.squeeze) },
@@ -809,15 +1121,17 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
 
                             <td data-label="판정 · 사유">
                               <div className="ap-cell-stack">
-                                <span className={`ap-pill ${cand.vetoed ? 'tone-danger' : 'tone-ok'}`}>
-                                  {cand.vetoed ? '거부됨' : '진입 후보'}
-                                </span>
+                                <span className={`ap-pill tone-${statusBadge.tone}`}>{statusBadge.label}</span>
                                 {cand.vetoed && cand.vetoReasons.length > 0 ? (
                                   <ul className="ap-reason-list veto">
                                     {cand.vetoReasons.map(reason => (
                                       <li key={reason}>{reason}</li>
                                     ))}
                                   </ul>
+                                ) : statusBadge.kind === 'low_score' ? (
+                                  <span className="ap-price-sub">합산 점수 1점 미만 관망</span>
+                                ) : statusBadge.kind === 'no_budget' ? (
+                                  <span className="ap-price-sub">종목·동시보유 한도 또는 예산 여력 소진</span>
                                 ) : cand.reasons.length > 0 ? (
                                   <ul className="ap-reason-list">
                                     {cand.reasons.map(reason => (
@@ -844,100 +1158,108 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           role="tabpanel"
           aria-labelledby={`${idPrefix}-tab-positions`}
           className="ap-tabpanel"
+          tabIndex={0}
           hidden={activeTab !== 'positions'}
         >
           {positions.length === 0 ? (
             <div className="ap-empty-box" role="status">
-              <strong>자율 방어 중인 포지션 없음</strong>
+              <strong>자율 방어 대상 포지션 없음</strong>
               <span>보유 종목이 대조되면 고정 손절선과 샹들리에 ATR 추적손절선 중 높은 유효 방어선을 표시합니다.</span>
             </div>
           ) : (
-            <div className="ap-table-wrap">
-              <table className="ap-table" aria-label="자율 방어 포지션 목록">
-                <thead>
-                  <tr>
-                    <th scope="col">종목 · 이월</th>
-                    <th scope="col">보유 / 매도가능</th>
-                    <th scope="col">평균 · 현재 · 최고가</th>
-                    <th scope="col">유효 손절선 (고정 vs 추적)</th>
-                    <th scope="col">손절 거리 · 익절 목표</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {positions.map(pos => {
-                    const chandelierActive =
-                      pos.chandelierStopPrice !== null && pos.chandelierStopPrice >= pos.stopLossPrice;
-                    const distTone = getStopDistanceTone(pos.distanceToStopPct);
-                    return (
-                      <tr key={pos.code}>
-                        <td data-label="종목 · 이월">
-                          <div className="ap-cell-stack">
-                            <div className="ap-stock-title">
-                              <span>{pos.name}</span>
-                              <span className="ap-code-text">{pos.code}</span>
+            <>
+              <div className="ap-subbar" role="status">
+                <span>방어 감시 상태: {defenseStatus.statusLine}</span>
+              </div>
+              <div className="ap-table-wrap">
+                <table className="ap-table" aria-label="자율 방어 포지션 목록">
+                  <thead>
+                    <tr>
+                      <th scope="col">종목 · 이월</th>
+                      <th scope="col">보유 / 매도가능</th>
+                      <th scope="col">평균 · 현재 · 최고가</th>
+                      <th scope="col">유효 손절선 (고정 vs 추적)</th>
+                      <th scope="col">손절 거리 · 익절 목표</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {positions.map(pos => {
+                      const chandelierActive =
+                        pos.chandelierStopPrice !== null && pos.chandelierStopPrice >= pos.stopLossPrice;
+                      const hasCurrentPrice = pos.currentPrice !== null;
+                      const distTone = hasCurrentPrice ? getStopDistanceTone(pos.distanceToStopPct) : 'neutral';
+                      return (
+                        <tr key={pos.code}>
+                          <td data-label="종목 · 이월">
+                            <div className="ap-cell-stack">
+                              <div className="ap-stock-title">
+                                <span>{pos.name}</span>
+                                <span className="ap-code-text">{pos.code}</span>
+                              </div>
+                              <div className="ap-chip-row">
+                                <span className={`ap-pill ${pos.carriedOver ? 'tone-warn' : 'tone-neutral'}`}>
+                                  {pos.carriedOver ? '이월 보유' : '당일 진입'}
+                                </span>
+                                <span className="ap-price-sub">진입일 {pos.entryDay}</span>
+                              </div>
                             </div>
-                            <div className="ap-chip-row">
-                              <span className={`ap-pill ${pos.carriedOver ? 'tone-warn' : 'tone-neutral'}`}>
-                                {pos.carriedOver ? '이월 보유' : '당일 진입'}
+                          </td>
+
+                          <td data-label="보유 / 매도가능">
+                            <div className="ap-cell-stack">
+                              <span className="ap-price-line">{pos.qty.toLocaleString('ko-KR')}주</span>
+                              <span className="ap-price-sub">
+                                매도가능 {pos.sellableQty.toLocaleString('ko-KR')}주
                               </span>
-                              <span className="ap-price-sub">진입일 {pos.entryDay}</span>
                             </div>
-                          </div>
-                        </td>
+                          </td>
 
-                        <td data-label="보유 / 매도가능">
-                          <div className="ap-cell-stack">
-                            <span className="ap-price-line">{pos.qty.toLocaleString('ko-KR')}주</span>
-                            <span className="ap-price-sub">
-                              매도가능 {pos.sellableQty.toLocaleString('ko-KR')}주
-                            </span>
-                          </div>
-                        </td>
+                          <td data-label="평균 · 현재 · 최고가">
+                            <div className="ap-cell-stack">
+                              <span className="ap-price-line">
+                                현재 {pos.currentPrice !== null ? `${won(pos.currentPrice)}원` : '시세 미수신'}
+                              </span>
+                              <span className="ap-price-sub">
+                                평균 {won(pos.averagePrice)}원 · 최고 {won(pos.highestPrice)}원
+                              </span>
+                              <span className="ap-price-sub">갱신 {formatIsoTimeKst(pos.updatedAt)}</span>
+                            </div>
+                          </td>
 
-                        <td data-label="평균 · 현재 · 최고가">
-                          <div className="ap-cell-stack">
-                            <span className="ap-price-line">
-                              현재 {pos.currentPrice !== null ? `${won(pos.currentPrice)}원` : '미수신'}
-                            </span>
-                            <span className="ap-price-sub">
-                              평균 {won(pos.averagePrice)}원 · 최고 {won(pos.highestPrice)}원
-                            </span>
-                            <span className="ap-price-sub">갱신 {formatIsoTimeKst(pos.updatedAt)}</span>
-                          </div>
-                        </td>
+                          <td data-label="유효 손절선">
+                            <div className="ap-cell-stack">
+                              <span className="ap-stop-highlight">유효 손절 {won(pos.effectiveStopPrice)}원</span>
+                              <span className={`ap-pill ${chandelierActive ? 'tone-info' : 'tone-neutral'}`}>
+                                {chandelierActive ? '샹들리에 ATR 추적손절' : '고정 손절선'}
+                              </span>
+                              <span className="ap-price-sub">
+                                고정 {won(pos.stopLossPrice)}원
+                                {pos.chandelierStopPrice !== null
+                                  ? ` · 추적 ${won(pos.chandelierStopPrice)}원`
+                                  : ' · 추적 미적용'}
+                              </span>
+                            </div>
+                          </td>
 
-                        <td data-label="유효 손절선">
-                          <div className="ap-cell-stack">
-                            <span className="ap-stop-highlight">유효 손절 {won(pos.effectiveStopPrice)}원</span>
-                            <span className={`ap-pill ${chandelierActive ? 'tone-info' : 'tone-neutral'}`}>
-                              {chandelierActive ? '샹들리에 ATR 추적손절' : '고정 손절선'}
-                            </span>
-                            <span className="ap-price-sub">
-                              고정 {won(pos.stopLossPrice)}원
-                              {pos.chandelierStopPrice !== null
-                                ? ` · 추적 ${won(pos.chandelierStopPrice)}원`
-                                : ' · 추적 미적용'}
-                            </span>
-                          </div>
-                        </td>
-
-                        <td data-label="손절 거리 · 익절">
-                          <div className="ap-cell-stack">
-                            <span className={`ap-pill tone-${distTone}`}>
-                              손절까지{' '}
-                              {pos.distanceToStopPct !== null
-                                ? `${pos.distanceToStopPct >= 0 ? '+' : ''}${pos.distanceToStopPct.toFixed(2)}%`
-                                : '계산 불가'}
-                            </span>
-                            <span className="ap-price-line">익절 목표 {won(pos.takeProfitPrice)}원</span>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                          <td data-label="손절 거리 · 익절">
+                            <div className="ap-cell-stack">
+                              <span className={`ap-pill tone-${distTone}`}>
+                                {!hasCurrentPrice
+                                  ? '시세 미수신'
+                                  : pos.distanceToStopPct !== null
+                                    ? `손절까지 ${pos.distanceToStopPct >= 0 ? '+' : ''}${pos.distanceToStopPct.toFixed(2)}%`
+                                    : '계산 불가'}
+                              </span>
+                              <span className="ap-price-line">익절 목표 {won(pos.takeProfitPrice)}원</span>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
 
@@ -947,6 +1269,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           role="tabpanel"
           aria-labelledby={`${idPrefix}-tab-logs`}
           className="ap-tabpanel"
+          tabIndex={0}
           hidden={activeTab !== 'logs'}
         >
           {dailyClose ? (
@@ -987,7 +1310,7 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
                   <dt>매매일지 · 시세 동기화</dt>
                   <dd>
                     {dailyClose.journalId ? (
-                      <Link className="text-link" to="/journal">
+                      <Link className="text-link ap-journal-link" to="/journal">
                         일지 기록됨 ({dailyClose.journalId}) ↗
                       </Link>
                     ) : (
@@ -1059,14 +1382,18 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
         </div>
       </div>
 
-      {/* 4. 기본 접힘 운용 정책 설정 폼 (CAS expectedRevision) */}
+      {/* 4. 기본 접힘 운용 정책 설정 폼 (CAS expectedRevision + 충돌 병합 + 저장 중 잠금) */}
       <details className="ap-policy-details">
         <summary className="ap-policy-summary">
           <span className="ap-policy-summary-left">
             <SlidersHorizontal size={15} aria-hidden="true" />
             <span>운용 정책 설정</span>
             <span className="ap-pill tone-neutral">리비전 r{autopilot.revision}</span>
-            {isDirty && <span className="ap-pill tone-info">변경 {policyEvaluation?.changedCount ?? 0}건</span>}
+            {isDirty && (
+              <span className="ap-pill tone-info">
+                {policyEvaluation?.hasErrors ? '편집 중 (오류 확인)' : `변경 ${policyEvaluation?.changedCount ?? 0}건`}
+              </span>
+            )}
           </span>
           <span className="ap-policy-summary-right">
             <span>
@@ -1079,7 +1406,12 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
           </span>
         </summary>
 
-        <form className="ap-policy-form" onSubmit={event => void handlePolicySubmit(event)} noValidate>
+        <form
+          className="ap-policy-form"
+          aria-busy={savingPolicy}
+          onSubmit={event => void handlePolicySubmit(event)}
+          noValidate
+        >
           {isRestricted && (
             <div className="ap-banner tone-warn" role="status">
               <div className="ap-banner-body">
@@ -1091,325 +1423,102 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
             </div>
           )}
 
-          {revisionDrift && (
-            <div className="ap-banner tone-warn" role="status">
+          {hasRevisionConflict && (
+            <div className="ap-banner tone-warn" role="status" data-testid="autopilot-policy-conflict">
               <div className="ap-banner-body">
                 <AlertTriangle size={14} aria-hidden="true" />
                 <div className="ap-banner-text">
+                  <strong>서버 정책 리비전 충돌 (편집 기준 r{editor.baseRevision} → 최신 r{autopilot.revision})</strong>
                   <p>
-                    편집 중 서버 정책이 리비전 r{autopilot.revision}(으)로 갱신되었습니다. 최신값을 불러오거나 변경
-                    내용을 검토한 뒤 저장하세요.
+                    편집 중 서버 정책이 갱신되었습니다. 충돌 해결 전까지 저장이 잠깁니다. 내 변경 항목만 최신 정책 위에
+                    병합하거나 서버 최신값으로 덮어쓰세요.
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                className="button secondary small-button"
-                onClick={() => {
-                  setDraft(policyToFormDraft(autopilot.policy));
-                  setDraftRevision(autopilot.revision);
-                }}
-              >
-                최신 정책 불러오기
-              </button>
+              <div className="ap-conflict-actions">
+                <button
+                  type="button"
+                  className="button primary small-button"
+                  disabled={savingPolicy}
+                  onClick={handleApplyMyChangesOntoLatest}
+                >
+                  내 변경 항목만 최신 정책 위에 적용
+                </button>
+                <button
+                  type="button"
+                  className="button secondary small-button"
+                  disabled={savingPolicy}
+                  onClick={handleOverwriteWithLatest}
+                >
+                  서버 최신값으로 덮어쓰기
+                </button>
+              </div>
             </div>
           )}
 
           <div className="ap-policy-grid">
-            <label className="ap-field" htmlFor={`${idPrefix}-executionMode`}>
-              실행 모드
+            <div className="ap-field">
+              <label htmlFor={`${idPrefix}-executionMode`}>실행 모드</label>
               <select
                 id={`${idPrefix}-executionMode`}
-                value={draft.executionMode}
-                disabled={isRestricted}
+                value={editor.draft.executionMode}
+                disabled={policyInputsDisabled}
                 onChange={e =>
-                  setDraft(prev => ({
-                    ...prev,
-                    executionMode: e.target.value as PolicyFormDraft['executionMode'],
-                  }))
+                  updateDraftField('executionMode', e.target.value as PolicyFormDraft['executionMode'])
                 }
               >
                 <option value="live_paper">실전형 모의 주문 (KIS 모의 전송)</option>
                 <option value="shadow">Shadow 관찰 (가상 신호·감사 기록 전용)</option>
               </select>
-            </label>
+            </div>
 
-            <label className="ap-field" htmlFor={`${idPrefix}-buyOrderMode`}>
-              매수 방식
+            <div className="ap-field">
+              <label htmlFor={`${idPrefix}-buyOrderMode`}>매수 방식</label>
               <select
                 id={`${idPrefix}-buyOrderMode`}
-                value={draft.buyOrderMode}
-                disabled={isRestricted}
+                value={editor.draft.buyOrderMode}
+                disabled={policyInputsDisabled}
                 onChange={e =>
-                  setDraft(prev => ({
-                    ...prev,
-                    buyOrderMode: e.target.value as PolicyFormDraft['buyOrderMode'],
-                  }))
+                  updateDraftField('buyOrderMode', e.target.value as PolicyFormDraft['buyOrderMode'])
                 }
               >
                 <option value="marketable_limit">호가 깊이 확인 즉시체결 지정가</option>
                 <option value="market">시장가</option>
               </select>
-            </label>
+            </div>
 
-            <label className="ap-field" htmlFor={`${idPrefix}-maxOrderAmount`}>
-              1회 최대 주문금액 (원)
-              <input
-                id={`${idPrefix}-maxOrderAmount`}
-                type="number"
-                inputMode="numeric"
-                min={10_000}
-                max={100_000_000}
-                step={10_000}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.maxOrderAmount)}
-                value={draft.maxOrderAmount}
-                onChange={e => setDraft(prev => ({ ...prev, maxOrderAmount: e.target.value }))}
-              />
-              {policyErrors.maxOrderAmount ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.maxOrderAmount}
-                </span>
-              ) : (
-                <span className="ap-field-hint">
-                  적용 한도 {won(autopilot.effectiveLimits.maxOrderAmount)}원 (위험 설정과 최솟값)
-                </span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-maxPositionAmount`}>
-              종목당 최대 금액 (원)
-              <input
-                id={`${idPrefix}-maxPositionAmount`}
-                type="number"
-                inputMode="numeric"
-                min={10_000}
-                max={100_000_000}
-                step={10_000}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.maxPositionAmount)}
-                value={draft.maxPositionAmount}
-                onChange={e => setDraft(prev => ({ ...prev, maxPositionAmount: e.target.value }))}
-              />
-              {policyErrors.maxPositionAmount ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.maxPositionAmount}
-                </span>
-              ) : (
-                <span className="ap-field-hint">
-                  적용 한도 {won(autopilot.effectiveLimits.maxPositionAmount)}원
-                </span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-maxPositions`}>
-              최대 동시 보유 종목 수
-              <input
-                id={`${idPrefix}-maxPositions`}
-                type="number"
-                inputMode="numeric"
-                min={1}
-                max={10}
-                step={1}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.maxPositions)}
-                value={draft.maxPositions}
-                onChange={e => setDraft(prev => ({ ...prev, maxPositions: e.target.value }))}
-              />
-              {policyErrors.maxPositions ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.maxPositions}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 1~10종목</span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-dailyLossLimit`}>
-              일일 손실 한도 (원)
-              <input
-                id={`${idPrefix}-dailyLossLimit`}
-                type="number"
-                inputMode="numeric"
-                min={1_000}
-                max={100_000_000}
-                step={10_000}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.dailyLossLimit)}
-                value={draft.dailyLossLimit}
-                onChange={e => setDraft(prev => ({ ...prev, dailyLossLimit: e.target.value }))}
-              />
-              {policyErrors.dailyLossLimit ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.dailyLossLimit}
-                </span>
-              ) : (
-                <span className="ap-field-hint">
-                  적용 한도 {won(autopilot.effectiveLimits.dailyLossLimit)}원
-                </span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-minCashReservePct`}>
-              최소 현금 예비율 (%)
-              <input
-                id={`${idPrefix}-minCashReservePct`}
-                type="number"
-                inputMode="decimal"
-                min={5}
-                max={80}
-                step={0.5}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.minCashReservePct)}
-                value={draft.minCashReservePct}
-                onChange={e => setDraft(prev => ({ ...prev, minCashReservePct: e.target.value }))}
-              />
-              {policyErrors.minCashReservePct ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.minCashReservePct}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 5~80%</span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-maxSpreadBps`}>
-              최대 허용 스프레드 (bps)
-              <input
-                id={`${idPrefix}-maxSpreadBps`}
-                type="number"
-                inputMode="numeric"
-                min={5}
-                max={300}
-                step={5}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.maxSpreadBps)}
-                value={draft.maxSpreadBps}
-                onChange={e => setDraft(prev => ({ ...prev, maxSpreadBps: e.target.value }))}
-              />
-              {policyErrors.maxSpreadBps ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.maxSpreadBps}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 5~300bps</span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-maxSlippageTicks`}>
-              최대 허용 슬리피지 (호가)
-              <input
-                id={`${idPrefix}-maxSlippageTicks`}
-                type="number"
-                inputMode="numeric"
-                min={0}
-                max={5}
-                step={1}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.maxSlippageTicks)}
-                value={draft.maxSlippageTicks}
-                onChange={e => setDraft(prev => ({ ...prev, maxSlippageTicks: e.target.value }))}
-              />
-              {policyErrors.maxSlippageTicks ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.maxSlippageTicks}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 0~5호가</span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-stopLossPct`}>
-              손절률 (%)
-              <input
-                id={`${idPrefix}-stopLossPct`}
-                type="number"
-                inputMode="decimal"
-                min={0.5}
-                max={30}
-                step={0.1}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.stopLossPct)}
-                value={draft.stopLossPct}
-                onChange={e => setDraft(prev => ({ ...prev, stopLossPct: e.target.value }))}
-              />
-              {policyErrors.stopLossPct ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.stopLossPct}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 0.5~30%</span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-takeProfitPct`}>
-              익절률 (%)
-              <input
-                id={`${idPrefix}-takeProfitPct`}
-                type="number"
-                inputMode="decimal"
-                min={1}
-                max={100}
-                step={0.1}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.takeProfitPct)}
-                value={draft.takeProfitPct}
-                onChange={e => setDraft(prev => ({ ...prev, takeProfitPct: e.target.value }))}
-              />
-              {policyErrors.takeProfitPct ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.takeProfitPct}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 1~100%</span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-atrPeriod`}>
-              ATR 기간 (일)
-              <input
-                id={`${idPrefix}-atrPeriod`}
-                type="number"
-                inputMode="numeric"
-                min={7}
-                max={30}
-                step={1}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.atrPeriod)}
-                value={draft.atrPeriod}
-                onChange={e => setDraft(prev => ({ ...prev, atrPeriod: e.target.value }))}
-              />
-              {policyErrors.atrPeriod ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.atrPeriod}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 7~30일</span>
-              )}
-            </label>
-
-            <label className="ap-field" htmlFor={`${idPrefix}-atrMultiplier`}>
-              ATR 배수
-              <input
-                id={`${idPrefix}-atrMultiplier`}
-                type="number"
-                inputMode="decimal"
-                min={1.5}
-                max={5}
-                step={0.1}
-                disabled={isRestricted}
-                aria-invalid={Boolean(policyErrors.atrMultiplier)}
-                value={draft.atrMultiplier}
-                onChange={e => setDraft(prev => ({ ...prev, atrMultiplier: e.target.value }))}
-              />
-              {policyErrors.atrMultiplier ? (
-                <span className="ap-field-error" role="alert">
-                  {policyErrors.atrMultiplier}
-                </span>
-              ) : (
-                <span className="ap-field-hint">허용 범위 1.5~5배</span>
-              )}
-            </label>
+            {numericFieldMeta.map(field => {
+              const inputId = `${idPrefix}-${field.key}`;
+              const descId = `${idPrefix}-${field.key}-desc`;
+              const errorText = policyErrors[field.key];
+              return (
+                <div key={field.key} className="ap-field">
+                  <label htmlFor={inputId}>{field.label}</label>
+                  <input
+                    id={inputId}
+                    type="number"
+                    inputMode={field.inputMode}
+                    min={field.min}
+                    max={field.max}
+                    step={field.step}
+                    disabled={policyInputsDisabled}
+                    aria-invalid={Boolean(errorText)}
+                    aria-describedby={descId}
+                    value={editor.draft[field.key]}
+                    onChange={e => updateDraftField(field.key, e.target.value)}
+                  />
+                  {errorText ? (
+                    <span id={descId} className="ap-field-error" role="alert">
+                      {errorText}
+                    </span>
+                  ) : (
+                    <span id={descId} className="ap-field-hint">
+                      {field.hint}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           <div className="ap-checks-grid">
@@ -1417,9 +1526,9 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
               <input
                 id={`${idPrefix}-useChandelierTrail`}
                 type="checkbox"
-                disabled={isRestricted}
-                checked={draft.useChandelierTrail}
-                onChange={e => setDraft(prev => ({ ...prev, useChandelierTrail: e.target.checked }))}
+                disabled={policyInputsDisabled}
+                checked={editor.draft.useChandelierTrail}
+                onChange={e => updateDraftField('useChandelierTrail', e.target.checked)}
               />
               <span>샹들리에 ATR 추적손절 사용</span>
             </label>
@@ -1428,9 +1537,9 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
               <input
                 id={`${idPrefix}-useStudioCandidates`}
                 type="checkbox"
-                disabled={isRestricted}
-                checked={draft.useStudioCandidates}
-                onChange={e => setDraft(prev => ({ ...prev, useStudioCandidates: e.target.checked }))}
+                disabled={policyInputsDisabled}
+                checked={editor.draft.useStudioCandidates}
+                onChange={e => updateDraftField('useStudioCandidates', e.target.checked)}
               />
               <span>전략 스튜디오 후보 연동</span>
             </label>
@@ -1439,43 +1548,59 @@ export function PaperAutopilotCockpit({ onJumpToSection }: PaperAutopilotCockpit
               <input
                 id={`${idPrefix}-autoPostClose`}
                 type="checkbox"
-                disabled={isRestricted}
-                checked={draft.autoPostClose}
-                onChange={e => setDraft(prev => ({ ...prev, autoPostClose: e.target.checked }))}
+                disabled={policyInputsDisabled}
+                checked={editor.draft.autoPostClose}
+                onChange={e => updateDraftField('autoPostClose', e.target.checked)}
               />
               <span>장후 자동 마감·이월·일지 기록</span>
             </label>
           </div>
 
+          {requiresArmedLiveConfirm && (
+            <div className="ap-armed-confirm-box" role="status" data-testid="autopilot-armed-live-confirm">
+              <strong>가동 중 실전형 모의 주문(live_paper) 모드 적용 주의</strong>
+              <p>
+                현재 자율 모의매매가 가동 중입니다. 저장하면 즉시 KIS 모의 계좌로 실제 모의 주문이 전송될 수 있습니다.
+              </p>
+              <label className="ap-check-field" htmlFor={`${idPrefix}-armedLiveConfirm`}>
+                <input
+                  id={`${idPrefix}-armedLiveConfirm`}
+                  type="checkbox"
+                  disabled={savingPolicy}
+                  checked={armedLiveConfirmed}
+                  onChange={e => setArmedLiveConfirmed(e.target.checked)}
+                />
+                <span>가동 중 실제 모의 주문 전송 모드(live_paper)로 전환·적용됨을 확인했습니다</span>
+              </label>
+            </div>
+          )}
+
           <div className="ap-policy-footer">
             <span className="ap-price-sub">
-              저장 시 CAS 리비전(r{draftRevision ?? autopilot.revision}) 검증이 적용되며, 전역 위험 한도와 더 보수적인
-              값이 최종 반영됩니다.
+              저장 시 CAS 리비전(r{editor.baseRevision ?? autopilot.revision}) 검증이 적용되며, 전역 위험 한도와 더
+              보수적인 값이 최종 반영됩니다.
             </span>
             <div className="ap-policy-actions">
               <button
                 type="button"
                 className="button secondary"
-                disabled={isRestricted || pendingAction !== null}
-                onClick={() => setDraft(defaultPolicyFormDraft())}
+                disabled={policyInputsDisabled}
+                onClick={handleFillDefaults}
               >
                 기본값 채우기
               </button>
               <button
                 type="button"
                 className="button secondary"
-                disabled={!isDirty || pendingAction !== null}
-                onClick={() => {
-                  setDraft(policyToFormDraft(autopilot.policy));
-                  setDraftRevision(autopilot.revision);
-                }}
+                disabled={!isDirty || savingPolicy}
+                onClick={handleOverwriteWithLatest}
               >
                 <RotateCcw size={14} aria-hidden="true" />
                 변경 되돌리기
               </button>
               <button type="submit" className="button primary" disabled={savePolicyDisabled}>
                 <Save size={14} aria-hidden="true" />
-                {pendingAction === 'policy' ? '정책 저장 중…' : '정책 저장'}
+                {savingPolicy ? '정책 저장 중…' : '정책 저장'}
               </button>
             </div>
           </div>

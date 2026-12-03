@@ -705,6 +705,14 @@ function PaperForm() {
     }
   }
 
+  function jumpToUnresolvedFromCockpit() {
+    if (recoverable) {
+      jumpToUnresolved();
+      return;
+    }
+    jumpToSection('paper-ledger');
+  }
+
   function handleQuickNavClick(event: React.MouseEvent<HTMLAnchorElement>, id: string) {
     event.preventDefault();
     jumpToSection(id);
@@ -1104,7 +1112,11 @@ function PaperForm() {
         </article>
       </section>
 
-      <PaperAutopilotCockpit onJumpToSection={jumpToSection} />
+      <PaperAutopilotCockpit
+        onJumpToSection={jumpToSection}
+        onJumpToUnresolved={jumpToUnresolvedFromCockpit}
+        unresolvedOrderCount={unresolvedCount}
+      />
 
       <div id="paper-entry" className="paper-entry paper-anchor" tabIndex={-1}>
         <Panel title="KIS 종목 조회" action={<Badge>REST · 수동 갱신</Badge>}>

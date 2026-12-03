@@ -411,6 +411,12 @@
   gap: 10px;
 }
 
+.ap-tabpanel:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
 .ap-tabpanel[hidden] {
   display: none;
 }
@@ -806,9 +812,46 @@
   flex-direction: column;
   gap: 5px;
   margin: 0;
+}
+
+.ap-field > label {
   font-size: 11px;
   font-weight: 600;
   color: #425965;
+}
+
+.ap-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+
+.ap-cockpit .ap-conflict-actions .button {
+  min-height: 36px;
+}
+
+.ap-armed-confirm-box {
+  display: grid;
+  gap: 8px;
+  padding: 11px 13px;
+  border: 1px solid #e5b7bc;
+  border-left: 3px solid #a9353c;
+  border-radius: 7px;
+  background: #fff7f8;
+  color: #7d1f28;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ap-armed-confirm-box strong {
+  font-size: 12px;
+}
+
+.ap-journal-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .ap-field input,
@@ -919,6 +962,7 @@
   .ap-cockpit .button.ap-master-btn {
     width: 100%;
     min-height: 44px;
+    min-width: 44px;
   }
   .ap-master-hint {
     text-align: left;
@@ -927,11 +971,36 @@
     flex: 1 1 auto;
     justify-content: center;
     min-height: 44px;
+    min-width: 44px;
   }
   .ap-banner-link {
     min-height: 44px;
+    min-width: 44px;
     width: 100%;
     justify-content: center;
+  }
+  .ap-block-inline-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 8px 12px;
+    margin: 6px 0 2px;
+    border: 1px solid #c5ddd6;
+    border-radius: 6px;
+    background: #fff;
+    text-decoration: none;
+  }
+  .ap-cockpit .ap-conflict-actions .button {
+    flex: 1 1 180px;
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .ap-journal-link {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 6px 8px;
   }
   .ap-policy-actions {
     width: 100%;
@@ -939,6 +1008,7 @@
   .ap-cockpit .ap-policy-actions .button {
     flex: 1 1 130px;
     min-height: 44px;
+    min-width: 44px;
   }
   .ap-field input,
   .ap-field select {
