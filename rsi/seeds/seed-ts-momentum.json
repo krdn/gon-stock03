@@ -1,0 +1,50 @@
+{
+  "schemaVersion": "strategy-genome/1",
+  "id": "5a431f19887e7d96a39d7ba2db8725f91fdb000d19372c059901ae68ed03bdf5",
+  "parentId": null,
+  "family": "p1_alpha",
+  "signal": {
+    "kind": "ts_momentum",
+    "lookbackDays": 60,
+    "skipDays": 5,
+    "volLookback": 20,
+    "targetAnnualVolPct": 18,
+    "threshold": 0
+  },
+  "universe": {
+    "codes": [
+      "900001",
+      "900002",
+      "900003",
+      "900004",
+      "900005",
+      "900006",
+      "900007",
+      "900008",
+      "900009"
+    ]
+  },
+  "execution": {
+    "timing": "next_open"
+  },
+  "sizing": {
+    "kind": "vol_target",
+    "volLookback": 20,
+    "targetAnnualVolPct": 18,
+    "maxAllocationPct": 90
+  },
+  "risk": {
+    "unconstrained": true,
+    "rules": []
+  },
+  "parents": [],
+  "provenance": {
+    "origin": "seed_catalog",
+    "notes": "시계열 모멘텀(60일, 5일 스킵) 변동성 스케일링 공개 합성 시드",
+    "tags": [
+      "seed",
+      "ts-momentum",
+      "p1-alpha"
+    ]
+  }
+}

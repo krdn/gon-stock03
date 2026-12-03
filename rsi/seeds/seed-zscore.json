@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "strategy-genome/1",
+  "id": "50e5516319849266b449ebeae8b469952b04fa3cf244d58e71f670efa7af4a2a",
+  "parentId": null,
+  "family": "p1_alpha",
+  "signal": {
+    "kind": "zscore_reversion",
+    "lookback": 20,
+    "entryZ": 1.5,
+    "exitZ": 0.2,
+    "trendMaPeriod": 80,
+    "stopZ": 3.5
+  },
+  "universe": {
+    "codes": [
+      "900001",
+      "900002",
+      "900003",
+      "900004",
+      "900005",
+      "900006",
+      "900007",
+      "900008",
+      "900009"
+    ]
+  },
+  "execution": {
+    "timing": "next_open"
+  },
+  "sizing": {
+    "kind": "fixed_fraction",
+    "fraction": 0.75
+  },
+  "risk": {
+    "unconstrained": true,
+    "rules": []
+  },
+  "parents": [],
+  "provenance": {
+    "origin": "seed_catalog",
+    "notes": "Z-Score 평균회귀(20일, 추세필터 80일) 공개 합성 시드",
+    "tags": [
+      "seed",
+      "zscore",
+      "p1-alpha"
+    ]
+  }
+}

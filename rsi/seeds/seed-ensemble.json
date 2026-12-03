@@ -1,0 +1,94 @@
+{
+  "schemaVersion": "strategy-genome/1",
+  "id": "3a304dd8365a4012dd2363487eed09bf99deb8306aa1eef8a2a27e686b012aa1",
+  "parentId": null,
+  "family": "ensemble",
+  "signal": {
+    "kind": "ensemble",
+    "threshold": 0.35,
+    "members": [
+      {
+        "id": "donchian",
+        "weight": 0.4,
+        "signal": {
+          "kind": "donchian_breakout",
+          "entryLookback": 20,
+          "exitLookback": 10,
+          "volumeMultiplier": 1
+        }
+      },
+      {
+        "id": "ts_momentum",
+        "weight": 0.35,
+        "signal": {
+          "kind": "ts_momentum",
+          "lookbackDays": 60,
+          "skipDays": 5,
+          "volLookback": 20,
+          "targetAnnualVolPct": 18,
+          "threshold": 0
+        }
+      },
+      {
+        "id": "zscore",
+        "weight": 0.25,
+        "signal": {
+          "kind": "zscore_reversion",
+          "lookback": 20,
+          "entryZ": 1.5,
+          "exitZ": 0.2,
+          "trendMaPeriod": 80,
+          "stopZ": 3.5
+        }
+      }
+    ],
+    "regimeWeighting": {
+      "enabled": true,
+      "trendMaPeriod": 60,
+      "volLookback": 20,
+      "volThresholdAnnualPct": 35,
+      "quadrantMultipliers": {
+        "bullLowVol": 1.1,
+        "bullHighVol": 0.8,
+        "bearLowVol": 0.5,
+        "bearHighVol": 0.25
+      }
+    }
+  },
+  "universe": {
+    "codes": [
+      "900001",
+      "900002",
+      "900003",
+      "900004",
+      "900005",
+      "900006",
+      "900007",
+      "900008",
+      "900009"
+    ]
+  },
+  "execution": {
+    "timing": "next_open"
+  },
+  "sizing": {
+    "kind": "vol_target",
+    "volLookback": 20,
+    "targetAnnualVolPct": 18,
+    "maxAllocationPct": 90
+  },
+  "risk": {
+    "unconstrained": true,
+    "rules": []
+  },
+  "parents": [],
+  "provenance": {
+    "origin": "seed_catalog",
+    "notes": "추세(돈치안·TS모멘텀) + 평균회귀(Z-Score) 레짐 가중 앙상블 공개 합성 시드",
+    "tags": [
+      "seed",
+      "ensemble",
+      "regime-weighted"
+    ]
+  }
+}
