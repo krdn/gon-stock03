@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { stateSnapshotSchema } from '../shared/contracts.ts';
 import { atr } from '../shared/indicators.ts';
 import { checkCalendarFreshness } from '../shared/krx-calendar.ts';
@@ -270,7 +270,24 @@ function seedVerifiedPreOpenMorningBaseline(
   });
 }
 
+const DEFAULT_AUTOPILOT_TEST_NOW_MS = Date.parse('2026-12-03T10:00:00+09:00');
+const mockedDateTimers = new WeakSet<TestContext['mock']['timers']>();
+
+/**
+ * 테스트 가상 시계와 전역 Date/Date.now()를 항상 동기화한다.
+ * setTimeout/setInterval은 건드리지 않고 apis: ['Date']만 고정한다.
+ */
+function syncTestDateClock(t: TestContext, nowMs: number) {
+  if (!mockedDateTimers.has(t.mock.timers)) {
+    t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+    mockedDateTimers.add(t.mock.timers);
+  } else {
+    t.mock.timers.setTime(nowMs);
+  }
+}
+
 interface MockKisEnvironmentOptions {
+  t: TestContext;
   dbPath?: string;
   initialNow?: number;
   htsId?: string;
@@ -281,9 +298,10 @@ interface MockKisEnvironmentOptions {
   researchDbPath?: string;
 }
 
-function createMockAutopilotHarness(opts: MockKisEnvironmentOptions = {}) {
+function createMockAutopilotHarness(opts: MockKisEnvironmentOptions) {
+  let nowMs = opts.initialNow ?? DEFAULT_AUTOPILOT_TEST_NOW_MS;
+  syncTestDateClock(opts.t, nowMs);
   const store = new Store(opts.dbPath ?? ':memory:', opts.contract ? { contract: opts.contract } : undefined);
-  let nowMs = opts.initialNow ?? Date.parse('2026-12-03T10:00:00+09:00');
   const sockets: FakeAutopilotSocket[] = [];
   const restCalls: Array<{ path: string; method: string; tr: string | null; body?: Record<string, unknown> }> = [];
   const submittedOrders: Array<{ tr: string | null; body: Record<string, string> }> = [];
@@ -558,9 +576,11 @@ function createMockAutopilotHarness(opts: MockKisEnvironmentOptions = {}) {
     now: () => nowMs,
     setNow: (nextMs: number) => {
       nowMs = nextMs;
+      syncTestDateClock(opts.t, nowMs);
     },
     advanceMs: (deltaMs: number) => {
       nowMs += deltaMs;
+      syncTestDateClock(opts.t, nowMs);
     },
     startHttpServer: async () => {
       const server = makeServer(
@@ -609,7 +629,8 @@ function createMockAutopilotHarness(opts: MockKisEnvironmentOptions = {}) {
 // 1. 모의(VTS) 도메인 및 실전 TR 하드 가드 검증
 // ============================================================================
 
-test('VTS 하드 가드: 실전 REST 호스트·실전 TR(TTTC*)·실전 WS 포트(21000) 주입 시 즉시 예외를 던진다', async () => {
+test('VTS 하드 가드: 실전 REST 호스트·실전 TR(TTTC*)·실전 WS 포트(21000) 주입 시 즉시 예외를 던진다', async (t) => {
+  syncTestDateClock(t, DEFAULT_AUTOPILOT_TEST_NOW_MS);
   // 공식 모의 REST 및 명시적 로컬 루프백만 허용
   assert.equal(
     assertPaperKisRestEndpoint('https://openapivts.koreainvestment.com:29443'),
@@ -669,12 +690,12 @@ test('VTS 하드 가드: 실전 REST 호스트·실전 TR(TTTC*)·실전 WS 포�
 // 2. 기본 비활성(Inert) · 재시작 복구 · 첨가형 SQLite 스키마 · 전용 실행 모드 409
 // ============================================================================
 
-test('기동 직후 및 재시작 시 기본 비활성(Inert · KIS 호출 0건 · WS 0건), 첨가형 7개 테이블(schema_version=1), 전용 모드 409 격리', async () => {
+test('기동 직후 및 재시작 시 기본 비활성(Inert · KIS 호출 0건 · WS 0건), 첨가형 7개 테이블(schema_version=1), 전용 모드 409 격리', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-inert-restart-'));
   const dbPath = join(dir, 'workspace.sqlite');
 
   try {
-    const h1 = createMockAutopilotHarness({ dbPath });
+    const h1 = createMockAutopilotHarness({ t, dbPath });
     seedMasterAndBars(h1.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
     const srv1 = await h1.startHttpServer();
     try {
@@ -743,7 +764,7 @@ test('기동 직후 및 재시작 시 기본 비활성(Inert · KIS 호출 0건 
     }
 
     // 서버 재시작 시 armed=false 자동 복구 및 자동 주문/연결 0건 보장
-    const h2 = createMockAutopilotHarness({ dbPath });
+    const h2 = createMockAutopilotHarness({ t, dbPath });
     const srv2 = await h2.startHttpServer();
     try {
       assert.equal(h2.restCalls.length, 0);
@@ -761,6 +782,7 @@ test('기동 직후 및 재시작 시 기본 비활성(Inert · KIS 호출 0건 
     // 전용 실행 모드(1회 approval 설정) 시 restricted_disabled 및 arm/policy 409 반환
     const approvalDbPath = join(dir, 'once-approval.sqlite');
     const hDedicated = createMockAutopilotHarness({
+      t,
       dbPath: approvalDbPath,
       approval: {
         date: '2026-12-03',
@@ -799,8 +821,8 @@ test('기동 직후 및 재시작 시 기본 비활성(Inert · KIS 호출 0건 
 // 3. KisClient.issueApprovalKey · orderbook(fresh) · Realtime 세션 갱신 및 상호배제
 // ============================================================================
 
-test('issueApprovalKey(60초 쿨다운·일일 20회 상한·메모리 전용), orderbook(fresh=true), setSession 및 모드 상호배제(409)', async () => {
-  const h = createMockAutopilotHarness({ htsId: SECRET_CANARIES.htsId });
+test('issueApprovalKey(60초 쿨다운·일일 20회 상한·메모리 전용), orderbook(fresh=true), setSession 및 모드 상호배제(409)', async (t) => {
+  const h = createMockAutopilotHarness({ t, htsId: SECRET_CANARIES.htsId });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
 
   try {
@@ -889,8 +911,9 @@ test('issueApprovalKey(60초 쿨다운·일일 20회 상한·메모리 전용), 
 // 4. 호가창 6대 거부 조건 · 깊이 확인 지정가 · 15% 예비현금 · 종목/동시보유 한도
 // ============================================================================
 
-test('ExecutionPlanner: 호가창 6대 이상 징후에서 주문 0건 보류 및 누적 호가 깊이·예비현금(15%)·한도 정밀 산출', async () => {
+test('ExecutionPlanner: 호가창 6대 이상 징후에서 주문 0건 보류 및 누적 호가 깊이·예비현금(15%)·한도 정밀 산출', async (t) => {
   const nowMs = Date.parse('2026-12-03T10:05:00+09:00');
+  syncTestDateClock(t, nowMs);
   const validQuote = {
     code: '005930',
     price: 70_000,
@@ -1112,7 +1135,8 @@ test('ExecutionPlanner: 호가창 6대 이상 징후에서 주문 0건 보류 �
 // 5. SignalBook: 스튜디오 승격 브리지 · 위험 공시/미확인 ETF veto · 거시 50% 축소 · 09:00 이후 중도가동 · 18슬롯 보유 우선
 // ============================================================================
 
-test('SignalBook: 스튜디오 승격 게놈 투표·위험 공시/미확인 ETF 거부·거시 주의 50% 축소·09:00 이후 중도 가동·18슬롯 보유 최우선', async () => {
+test('SignalBook: 스튜디오 승격 게놈 투표·위험 공시/미확인 ETF 거부·거시 주의 50% 축소·09:00 이후 중도 가동·18슬롯 보유 최우선', async (t) => {
+  syncTestDateClock(t, Date.parse('2026-12-03T10:30:00+09:00'));
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-signal-book-'));
   const wsDbPath = join(dir, 'workspace.sqlite');
   const researchDbPath = join(dir, 'research.sqlite');
@@ -1160,6 +1184,7 @@ test('SignalBook: 스튜디오 승격 게놈 투표·위험 공시/미확인 ETF
     rStore.close();
 
     const h = createMockAutopilotHarness({
+      t,
       dbPath: wsDbPath,
       researchDbPath,
       initialNow: Date.parse('2026-12-03T10:30:00+09:00'), // 09:00 이후 중도 가동
@@ -1288,8 +1313,9 @@ test('SignalBook: 스튜디오 승격 게놈 투표·위험 공시/미확인 ETF
 // 6. 일일 손실 한도(299,999원 vs 300,000원) 영속 래치 + 보호매도 비대칭 허용 + risk.halted 전면 차단
 // ============================================================================
 
-test('일일 손실 한도(299,999원 허용 vs 300,000원 영속 잠금): 반등·재가동 후에도 매수 차단 유지 + 손절 보호매도는 정상 체결 + risk.halted 시 매수·매도 전면 차단', async () => {
+test('일일 손실 한도(299,999원 허용 vs 300,000원 영속 잠금): 반등·재가동 후에도 매수 차단 유지 + 손절 보호매도는 정상 체결 + risk.halted 시 매수·매도 전면 차단', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T09:10:00+09:00'),
   });
   seedMasterAndBars(h.store, [
@@ -1399,8 +1425,9 @@ test('일일 손실 한도(299,999원 허용 vs 300,000원 영속 잠금): 반�
 // 7. 보호매도 분할 청산(Tranche Sell) 및 원장 950건 매수 차단 / 950..999건 보호매도 허용
 // ============================================================================
 
-test('보호매도 금액 > maxOrder 시 분할 청산(Tranche Sell) 및 원장 950건 매수 차단 · 950..999건 보호매도 전용 예비 슬롯 동작', async () => {
+test('보호매도 금액 > maxOrder 시 분할 청산(Tranche Sell) 및 원장 950건 매수 차단 · 950..999건 보호매도 전용 예비 슬롯 동작', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:15:00+09:00'),
     htsId: '', // DEFENSE_ONLY 모드로 결정론적 보호매도 점검
   });
@@ -1515,8 +1542,9 @@ test('보호매도 금액 > maxOrder 시 분할 청산(Tranche Sell) 및 원장 
 // 8. 동일 신호 원자 예약 멱등성 · unknown 주문 정지 · WS 단절→DEFENSE_ONLY→WS 자동 복구 · 2027 캘린더 만료 · 장후 마감·이월·마스킹
 // ============================================================================
 
-test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 · unknown 정지 · WS 단절 후 재연결 복구 · 2027 calendar_stale · 장후 마감/일지 마스킹 멱등', async () => {
+test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 · unknown 정지 · WS 단절 후 재연결 복구 · 2027 calendar_stale · 장후 마감/일지 마스킹 멱등', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:20:00+09:00'),
   });
   seedMasterAndBars(h.store, [
@@ -1689,6 +1717,7 @@ test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 �
     // 8) 2027년 미검증 KRX 달력 연도 진입 시 무음 정지 대신 즉시 calendar_stale 정지
     assert.equal(checkCalendarFreshness('2027-01-04').fresh, false);
     const h2027 = createMockAutopilotHarness({
+      t,
       initialNow: Date.parse('2027-01-04T09:05:00+09:00'),
       sessionDate: '2027-01-04',
     });
@@ -1717,8 +1746,9 @@ test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 �
 // 9. Shadow 모드(주문 전송 0건 · 가상 신호 이벤트 기록) 및 Chandelier ATR 추적손절 검증
 // ============================================================================
 
-test('Shadow 모드는 주문 POST 없이 가상 신호만 기록하며, live_paper에서 Chandelier ATR 추적손절선이 상승 후 이탈 시 보호매도를 집행한다', async () => {
+test('Shadow 모드는 주문 POST 없이 가상 신호만 기록하며, live_paper에서 Chandelier ATR 추적손절선이 상승 후 이탈 시 보호매도를 집행한다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
@@ -1812,8 +1842,9 @@ test('Shadow 모드는 주문 POST 없이 가상 신호만 기록하며, live_pa
 // 10. DEFENSE_ONLY 손절 근접 순 직렬 조회 · 보수적 주기(>= max(N*2.5s, 6s)) · 주문 진행 중 양보
 // ============================================================================
 
-test('DEFENSE_ONLY 방어 루프는 보유 종목을 손절 근접 순으로 직렬 조회하며 보수적 주기와 주문 중 양보 불변식을 지킨다', async () => {
+test('DEFENSE_ONLY 방어 루프는 보유 종목을 손절 근접 순으로 직렬 조회하며 보수적 주기와 주문 중 양보 불변식을 지킨다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T11:00:00+09:00'),
     htsId: '', // KIS_HTS_ID 미주입 → 자동 DEFENSE_ONLY 진입
   });
@@ -1893,8 +1924,9 @@ test('DEFENSE_ONLY 방어 루프는 보유 종목을 손절 근접 순으로 직
 // 11. CAS 리비전 충돌(409) · 개장 전 pre_open_ready → 09:00 개장 전환 · complete 마감 · 익절 지정가 & 시장가 매수 옵션 · 원장 origin='autopilot'
 // ============================================================================
 
-test('정책 CAS 충돌(409) · 장전 pre_open_ready→개장 자동 연결→complete 마감 · 익절 bids 지정가 · 시장가 매수 옵션 · 원장 origin=autopilot 검증', async () => {
+test('정책 CAS 충돌(409) · 장전 pre_open_ready→개장 자동 연결→complete 마감 · 익절 bids 지정가 · 시장가 매수 옵션 · 원장 origin=autopilot 검증', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T08:40:00+09:00'), // 장 시작 전 가동
   });
   seedMasterAndBars(h.store, [
@@ -2039,8 +2071,9 @@ test('정책 CAS 충돌(409) · 장전 pre_open_ready→개장 자동 연결→c
 // 12. ExecutionPlanner 보호매도 지정가 폴백 및 autopilot_events 200건 상한 절삭 검증
 // ============================================================================
 
-test('planAutopilotSellOrder 극단 단가 폴백 및 autopilot_events 최대 200건 상한 절삭 보장', () => {
+test('planAutopilotSellOrder 극단 단가 폴백 및 autopilot_events 최대 200건 상한 절삭 보장', (t) => {
   const nowMs = Date.parse('2026-12-03T12:00:00+09:00');
+  syncTestDateClock(t, nowMs);
   // 1주 상한가(1,300,000원)가 1회 한도(1,000,000원)를 초과하더라도 전역 한도를 넓히지 않고 현재가(1,000,000원) 1주 지정가로 안전 폴백
   const extremeSell = planAutopilotSellOrder({
     code: '005930',
@@ -2096,8 +2129,9 @@ test('planAutopilotSellOrder 극단 단가 폴백 및 autopilot_events 최대 20
 // 13. [R2 시나리오 1: B1] arm() 지연 중 disarm() 세대 무효화 및 동시 호출 단일 뮤텍스
 // ============================================================================
 
-test('R2-1 (B1): arm() 지연 중 disarm() 호출 시 최종 상태가 armed=false로 유지되고 소켓·타이머가 살아나지 않는다', async () => {
+test('R2-1 (B1): arm() 지연 중 disarm() 호출 시 최종 상태가 armed=false로 유지되고 소켓·타이머가 살아나지 않는다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:00:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
@@ -2165,8 +2199,9 @@ test('R2-1 (B1): arm() 지연 중 disarm() 호출 시 최종 상태가 armed=fal
 // 14. [R2 시나리오 6: Opus M-4 & m-6] pre_open_ready 소켓 소유권 선점 및 장전 스케줄러(armMorning)·setSession 경합 차단
 // ============================================================================
 
-test('R2-6 (Opus M-4): pre_open_ready 상태에서 소켓 소유권을 선점해 장전 스케줄러(armMorning)·checkPrepareMorning·setSession 경합을 차단한다', async () => {
+test('R2-6 (Opus M-4): pre_open_ready 상태에서 소켓 소유권을 선점해 장전 스케줄러(armMorning)·checkPrepareMorning·setSession 경합을 차단한다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T08:40:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
@@ -2265,8 +2300,9 @@ test('R2-6 (Opus M-4): pre_open_ready 상태에서 소켓 소유권을 선점해
 // 15. [R2 시나리오 2 & 3 & Astra M3] 구매력 조회 중 shadow/정책 변경 차단(B2) 및 전송 직전 만료 KisNotSent·수동 비동결(Opus M-2/Astra M5)
 // ============================================================================
 
-test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 shadow·정책 변경 시 POST 0건·청구 해제, 전송 직전 해제 시 rejected(notSent:true)로 수동 주문 비동결, 15:30 이후 보호매도 차단', async () => {
+test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 shadow·정책 변경 시 POST 0건·청구 해제, 전송 직전 해제 시 rejected(notSent:true)로 수동 주문 비동결, 15:30 이후 보호매도 차단', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:10:00+09:00'),
   });
   seedMasterAndBars(h.store, [
@@ -2500,8 +2536,9 @@ test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 sh
 // 15. [R2-4: Opus M-1] 반복 KisRejected 지수 백오프(30s→120s→300s)·3회 상한 차단·rate-limit 공용 쿨다운·일일 40회 상한
 // ============================================================================
 
-test('R2 Opus M-1: 반복 KisRejected 발생 시 백오프(30초→120초)·종목별 3회 상한·rate-limit 공용 쿨다운·일일 40회 상한으로 원장 폭주를 차단한다', async () => {
+test('R2 Opus M-1: 반복 KisRejected 발생 시 백오프(30초→120초)·종목별 3회 상한·rate-limit 공용 쿨다운·일일 40회 상한으로 원장 폭주를 차단한다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T09:20:00+09:00'),
   });
   seedMasterAndBars(h.store, [
@@ -2618,8 +2655,9 @@ test('R2 Opus M-1: 반복 KisRejected 발생 시 백오프(30초→120초)·종�
 // 16. [R2-5: Opus M-3 / Astra M9 + Minor 1 & 2] D일 post_close_done → D+1 개장 자동 전환 및 이월 포지션 손절 집행
 // ============================================================================
 
-test('R2 Opus M-3 / Astra M9 & Minor 1-2: D일 장후 마감(post_close_done) 이후 무장 유지 상태로 D+1 거래일 전환 시 자동 재개되고 이월 포지션 최고가·손절이 정상 집행된다', async () => {
+test('R2 Opus M-3 / Astra M9 & Minor 1-2: D일 장후 마감(post_close_done) 이후 무장 유지 상태로 D+1 거래일 전환 시 자동 재개되고 이월 포지션 최고가·손절이 정상 집행된다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T09:05:00+09:00'),
   });
   seedMasterAndBars(
@@ -2760,8 +2798,9 @@ test('R2 Opus M-3 / Astra M9 & Minor 1-2: D일 장후 마감(post_close_done) �
 // 17. [R2-7: Astra M6 & Astra M4 & orca-optimizer] DEFENSE_ONLY 기아 해소 및 타 종목 미체결 시장가 예약금·15% 하한
 // ============================================================================
 
-test('R2 Astra M6 & M4 & orca-optimizer: DEFENSE_ONLY 첫 종목 스킵 시 두 번째 보유 종목 손절을 즉시 집행하며, 타 종목 미체결 시장가 매수 예약금과 15% 예비현금 하한을 정밀 반영한다', async () => {
+test('R2 Astra M6 & M4 & orca-optimizer: DEFENSE_ONLY 첫 종목 스킵 시 두 번째 보유 종목 손절을 즉시 집행하며, 타 종목 미체결 시장가 매수 예약금과 15% 예비현금 하한을 정밀 반영한다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T11:10:00+09:00'),
     htsId: '', // DEFENSE_ONLY
   });
@@ -2955,9 +2994,10 @@ test('R2 Astra M6 & M4 & orca-optimizer: DEFENSE_ONLY 첫 종목 스킵 시 두 
 // 18. [R2 종합] 전송 직전 신선호가/돌파이탈 차단(Astra M1-M2) · 18종목 초과 REST 감시(Astra M7) · 장중 오전손실 은폐방지(Astra M10) · 수퍼바이저 예외방어(Astra M8) · 스냅샷 무부작용(n-2)/읽기전용 연구브리지(m-1)/전략정지 예외보존(n-3)/Wilder ATR
 // ============================================================================
 
-test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보유 초과분 REST 방어 · 장중 최초 무장 오전 손실 복원 · 타이머 예외 격리 · snapshot 무부작용 · 읽기전용 연구DB · Wilder ATR', async () => {
+test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보유 초과분 REST 방어 · 장중 최초 무장 오전 손실 복원 · 타이머 예외 격리 · snapshot 무부작용 · 읽기전용 연구DB · Wilder ATR', async (t) => {
   // (A) 장중(10:30) 당일 최초 무장 시 오전 기발생 손실(prevClose 대비 평가손실 350,000원) 은폐 방지 검증 (Astra M10)
   const hLoss = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
     htsId: '',
   });
@@ -3059,6 +3099,7 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
   // (B) WS 18종목 구독 상한 초과 보유분(19번째 보유 종목) live_ws 중 저빈도 REST 방어 감시 (Astra M7 / Opus m-3)
   //     + 전송 직전 호가 슬리피지 이탈 차단 (Astra M1/M2) + snapshot() 무부작용 (Opus n-2) + 전략 정지 예외 보존 (Opus n-3) + 수퍼바이저 예외 격리 (Astra M8)
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:00:00+09:00'),
   });
   const nineteenSymbols = Array.from({ length: 19 }, (_, idx) => ({
@@ -3243,8 +3284,9 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
 // 19. [R3-1: Opus MJ-1 & MN-3] KisNotSent('rate-limit') 중첩 트랜잭션 무충돌 및 로컬 KisNotSent 10초 백오프
 // ============================================================================
 
-test('R3-1 (Opus MJ-1 & MN-3): KisNotSent(rate-limit) 발생 시 중첩 트랜잭션 에러 없이 rejected(notSent:true)로 저장·청구해제·쿨다운 기록되며, 로컬 KisNotSent 중단 시 10초 백오프로 쿼터 연소를 막는다', async () => {
+test('R3-1 (Opus MJ-1 & MN-3): KisNotSent(rate-limit) 발생 시 중첩 트랜잭션 에러 없이 rejected(notSent:true)로 저장·청구해제·쿨다운 기록되며, 로컬 KisNotSent 중단 시 10초 백오프로 쿼터 연소를 막는다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:15:00+09:00'),
   });
   seedMasterAndBars(h.store, [
@@ -3391,8 +3433,9 @@ test('R3-1 (Opus MJ-1 & MN-3): KisNotSent(rate-limit) 발생 시 중첩 트랜�
 // 20. [R3-2: Opus MJ-2 / Astra Major 3 / Opus MN-6] 일반 40회 소진 후 보호청산 별도 쿼터 발주 및 3회 거부 시 order_blocked 경보
 // ============================================================================
 
-test('R3-2 (Opus MJ-2 / Astra Major 3 / Opus MN-6): 일반 시도 40회 소진 후에도 보유 종목 최초 손절(protective_exit)이 정상 발주되며, 보호매도 3회 거부 시 order_blocked 경보가 중복 억제와 함께 기록된다', async () => {
+test('R3-2 (Opus MJ-2 / Astra Major 3 / Opus MN-6): 일반 시도 40회 소진 후에도 보유 종목 최초 손절(protective_exit)이 정상 발주되며, 보호매도 3회 거부 시 order_blocked 경보가 중복 억제와 함께 기록된다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T11:20:00+09:00'),
     htsId: '', // DEFENSE_ONLY 모드로 결정론적 보호매도 점검
   });
@@ -3534,9 +3577,10 @@ test('R3-2 (Opus MJ-2 / Astra Major 3 / Opus MN-6): 일반 시도 40회 소진 �
 // 21. [R3-3: Astra Blocker 1 + paper.ts:871] D+1 기준자산 선행 INSERT 은폐 차단 · baselineUnverified · beforeDispatch 래치 차단
 // ============================================================================
 
-test('R3-3 (Astra Blocker 1 + paper.ts:871): D일 1,000만원 마감 후 D+1 10:30 950만원 재개 시 baseline=1,000만원·drawdown=50만원·locked=true 잠금, 기체결 매도 존재 시 baselineUnverified 매수 보류, 전송 직전 래치 잠금 시 매수 POST 0건', async () => {
+test('R3-3 (Astra Blocker 1 + paper.ts:871): D일 1,000만원 마감 후 D+1 10:30 950만원 재개 시 baseline=1,000만원·drawdown=50만원·locked=true 잠금, 기체결 매도 존재 시 baselineUnverified 매수 보류, 전송 직전 래치 잠금 시 매수 POST 0건', async (t) => {
   // (1) D일 장후 마감(10,000,000원) → D+1 10:30 재개 시 현재 자산 9,500,000원 (심지어 refresh 전후 observer가 먼저 돌아도!)
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T08:50:00+09:00'),
   });
   seedMasterAndBars(
@@ -3600,6 +3644,7 @@ test('R3-3 (Astra Blocker 1 + paper.ts:871): D일 1,000만원 마감 후 D+1 10:
 
     // (2) beforeDispatch 손실 래치 재검증: savePaper('sending') 통과 직후 ~ 실제 전송 직전 사이에 손실 래치가 잠기면 매수 POST 0건!
     const hRace = createMockAutopilotHarness({
+      t,
       initialNow: Date.parse('2026-12-03T10:00:00+09:00'),
     });
     seedMasterAndBars(hRace.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
@@ -3680,6 +3725,7 @@ test('R3-3 (Astra Blocker 1 + paper.ts:871): D일 1,000만원 마감 후 D+1 10:
 
     // (3) 최초 장중 가동 시 개장/전일 마감 자료 부재 + 당일 기체결 매도 존재 시 baselineUnverified 매수 보류 · 보호매도 허용 · partial 마감
     const hUnverified = createMockAutopilotHarness({
+      t,
       initialNow: Date.parse('2026-12-03T11:00:00+09:00'),
     });
     seedMasterAndBars(
@@ -3773,7 +3819,8 @@ test('R3-3 (Astra Blocker 1 + paper.ts:871): D일 1,000만원 마감 후 D+1 10:
 // 22. [R3-4: Astra Major 2] 구 DB(minCashReservePct < 15 · shadow · armed:true) 재개방 시 정책 100% 보존
 // ============================================================================
 
-test('R3-4 (Astra Major 2): 구 DB(executionMode=shadow, minCashReservePct=10, maxOrderAmount=10000, armed=true) 재개방 시 live_paper 기본값으로 덮어쓰지 않고 정책을 유실 없이 보존한다', () => {
+test('R3-4 (Astra Major 2): 구 DB(executionMode=shadow, minCashReservePct=10, maxOrderAmount=10000, armed=true) 재개방 시 live_paper 기본값으로 덮어쓰지 않고 정책을 유실 없이 보존한다', (t) => {
+  syncTestDateClock(t, DEFAULT_AUTOPILOT_TEST_NOW_MS);
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-legacy-policy-'));
   const dbPath = join(dir, 'legacy.sqlite');
 
@@ -3829,8 +3876,9 @@ test('R3-4 (Astra Major 2): 구 DB(executionMode=shadow, minCashReservePct=10, m
 // 23. [R3-5: Astra 세대별 소켓 정리 + Opus MN-4 + Opus MN-5] arm A 취소 후 arm B 소켓 보존 · 비예상 예외 복구 · 00:00~07:59 야간 대기
 // ============================================================================
 
-test('R3-5 (Astra Gen & Opus MN-4·MN-5): arm A 중 disarm 직후 arm B 시작 시 늦은 A 종료가 B의 소켓 예약을 지우지 않으며, 비예상 예외 시 disarmed 복구 및 00:00~07:59 야간 KIS 조회 대기를 보장한다', async () => {
+test('R3-5 (Astra Gen & Opus MN-4·MN-5): arm A 중 disarm 직후 arm B 시작 시 늦은 A 종료가 B의 소켓 예약을 지우지 않으며, 비예상 예외 시 disarmed 복구 및 00:00~07:59 야간 KIS 조회 대기를 보장한다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:00:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
@@ -3959,8 +4007,9 @@ test('R3-5 (Astra Gen & Opus MN-4·MN-5): arm A 중 disarm 직후 arm B 시작 �
 // 24. [R3-6: Opus MN-1 & MN-2] 계좌 전체 기보유 종목(수동·장전 포함) 보호청산 및 비-autopilot 미체결 시장가 매수 상한가 평가
 // ============================================================================
 
-test('R3-6 (Opus MN-1 & MN-2): 자율 모의매매 청구 이력이 없는 수동·장전 기보유 종목도 보호청산 대상이 되며, 비-autopilot 경로에서도 미체결 시장가 매수 예약금을 상한가로 보수 평가한다', async () => {
+test('R3-6 (Opus MN-1 & MN-2): 자율 모의매매 청구 이력이 없는 수동·장전 기보유 종목도 보호청산 대상이 되며, 비-autopilot 경로에서도 미체결 시장가 매수 예약금을 상한가로 보수 평가한다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:40:00+09:00'),
   });
   seedMasterAndBars(
@@ -4027,6 +4076,7 @@ test('R3-6 (Opus MN-1 & MN-2): 자율 모의매매 청구 이력이 없는 수�
     realtime.stop(true);
 
     const hManual = createMockAutopilotHarness({
+      t,
       initialNow: Date.parse('2026-12-03T11:00:00+09:00'),
     });
     const manualPaper = new PaperBroker(hManual.store, hManual.kis);
@@ -4095,12 +4145,13 @@ test('R3-6 (Opus MN-1 & MN-2): 자율 모의매매 청구 이력이 없는 수�
 // 25. [R4-1: Astra R3 Blocker 1 사례 1 + Opus Nit N-6] 보호매도(paper_baseline 생성) 후 재무장·재시작 시에도 Sticky baselineUnverified 유지
 // ============================================================================
 
-test('R4-1 (Astra Blocker 1 사례 1 + Opus N-6): baselineUnverified 계좌가 보호매도 실행(paper_baseline 장중 기록) 후 disarm->arm 재무장 및 프로세스 재시작을 거쳐도 baselineUnverified=true·ledgerBuyAllowed=false가 유지되고 매수 POST가 0건이다', async () => {
+test('R4-1 (Astra Blocker 1 사례 1 + Opus N-6): baselineUnverified 계좌가 보호매도 실행(paper_baseline 장중 기록) 후 disarm->arm 재무장 및 프로세스 재시작을 거쳐도 baselineUnverified=true·ledgerBuyAllowed=false가 유지되고 매수 POST가 0건이다', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-r4-sticky-unverified-'));
   const dbPath = join(dir, 'sticky.sqlite');
 
   try {
     const h1 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T11:00:00+09:00'),
     });
@@ -4220,6 +4271,7 @@ test('R4-1 (Astra Blocker 1 사례 1 + Opus N-6): baselineUnverified 계좌가 �
 
     // 3) 동일 SQLite 파일로 프로세스 재시작 모사 후 재무장 시에도 baselineUnverified=true · 매수 POST 0건 유지!
     const h2 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T11:10:00+09:00'),
     });
@@ -4280,8 +4332,9 @@ test('R4-1 (Astra Blocker 1 사례 1 + Opus N-6): baselineUnverified 계좌가 �
 // 26. [R4-2: Astra R3 Blocker 1 사례 2] 구 R2 형태(autopilot_loss_latch만 존재 · autopilot_baseline_state 부재 + 당일 기체결) 방어
 // ============================================================================
 
-test('R4-2 (Astra Blocker 1 사례 2): autopilot_loss_latch 행만 있고 autopilot_baseline_state 행이 없는 구 R2 상태에서 당일 기체결(매수·매도)이 존재하면 장중 무장 시 baselineUnverified=true로 전환되어 매수 POST가 0건이다', async () => {
+test('R4-2 (Astra Blocker 1 사례 2): autopilot_loss_latch 행만 있고 autopilot_baseline_state 행이 없는 구 R2 상태에서 당일 기체결(매수·매도)이 존재하면 장중 무장 시 baselineUnverified=true로 전환되어 매수 POST가 0건이다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T11:15:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
@@ -4365,7 +4418,7 @@ test('R4-2 (Astra Blocker 1 사례 2): autopilot_loss_latch 행만 있고 autopi
 // 27. [R4-3: Astra R3 Blocker 1 사례 3] 비연속 과거 마감(2026-11-20) 기각 및 직전 1영업일(previousKrxTradingDay) 연속성 강제
 // ============================================================================
 
-test('R4-3 (Astra Blocker 1 사례 3): 비연속 과거 마감(2026-11-20 complete 마감만 존재, 직전 영업일 2026-12-02 마감 부재) + 2026-12-03 장중 기체결 시 오래된 마감을 기각하고 baselineUnverified=true로 매수 POST가 0건이다', async () => {
+test('R4-3 (Astra Blocker 1 사례 3): 비연속 과거 마감(2026-11-20 complete 마감만 존재, 직전 영업일 2026-12-02 마감 부재) + 2026-12-03 장중 기체결 시 오래된 마감을 기각하고 baselineUnverified=true로 매수 POST가 0건이다', async (t) => {
   assert.equal(previousKrxTradingDay('2026-12-03'), '2026-12-02');
   assert.equal(previousKrxTradingDay('2026-12-07'), '2026-12-04');
   assert.equal(
@@ -4375,6 +4428,7 @@ test('R4-3 (Astra Blocker 1 사례 3): 비연속 과거 마감(2026-11-20 comple
   );
 
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T11:20:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
@@ -4475,8 +4529,9 @@ test('R4-3 (Astra Blocker 1 사례 3): 비연속 과거 마감(2026-11-20 comple
 // 28. [R4-4: Opus m-R3-1 사례] 직전 영업일 complete 마감(1,000만원) > 당일 09:05 시가 갭하락 수동 주문 paper_baseline(960만원) → 11:00 무장 시 즉시 손실 래치 잠금
 // ============================================================================
 
-test('R4-4 (Opus m-R3-1): 직전 영업일(2026-12-02) complete 마감 1,000만원 존재 시 2026-12-03 09:05 갭하락(960만원) 수동 주문으로 paper_baseline=960만원이 찍혀도 11:00 첫 무장 시 baseline=1,000만원·drawdown=40만원으로 lossLatch.locked=true가 즉시 발동한다', async () => {
+test('R4-4 (Opus m-R3-1): 직전 영업일(2026-12-02) complete 마감 1,000만원 존재 시 2026-12-03 09:05 갭하락(960만원) 수동 주문으로 paper_baseline=960만원이 찍혀도 11:00 첫 무장 시 baseline=1,000만원·drawdown=40만원으로 lossLatch.locked=true가 즉시 발동한다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T09:05:00+09:00'),
   });
   seedMasterAndBars(
@@ -4596,9 +4651,10 @@ test('R4-4 (Opus m-R3-1): 직전 영업일(2026-12-02) complete 마감 1,000만�
 // 29. [R4-5: Opus m-R3-2 + Nit N-7 사례] 미체결 지정가 매도 잔량 대기 시 보호손절 스킵 경보(60초 억제) 및 savePaper('sending') 내부 haltInternal 트랜잭션 정합성
 // ============================================================================
 
-test('R4-5 (Opus m-R3-2 + N-7): 미체결 지정가 매도 잔량이 있는 종목에 보호손절 조건 도달 시 중복 발주는 막되 60초 억제된 order_blocked(warning) 경보 1건이 기록되며, savePaper 트랜잭션 내부 onRiskHalted 호출도 중첩 트랜잭션 예외 없이 영속 저장된다', async () => {
+test('R4-5 (Opus m-R3-2 + N-7): 미체결 지정가 매도 잔량이 있는 종목에 보호손절 조건 도달 시 중복 발주는 막되 60초 억제된 order_blocked(warning) 경보 1건이 기록되며, savePaper 트랜잭션 내부 onRiskHalted 호출도 중첩 트랜잭션 예외 없이 영속 저장된다', async (t) => {
   // (A) 미체결 지정가 매도 잔량(accepted / remaining > 0) 대기 중 보호손절 도달 시 경보 기록 및 60초 스팸 억제
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T08:50:00+09:00'),
   });
   seedMasterAndBars(
@@ -4694,6 +4750,7 @@ test('R4-5 (Opus m-R3-2 + N-7): 미체결 지정가 매도 잔량이 있는 종�
   // (B) Nit N-7: savePaper('sending') 트랜잭션 내부(checkAutopilotPre('reserve'))에서 risk.halted 감지 시
   //     중첩 BEGIN IMMEDIATE 예외로 삼켜지지 않고 autopilot_config.armed=false 및 halted 이벤트가 영속 저장됨
   const hTx = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T08:50:00+09:00'),
   });
   seedMasterAndBars(hTx.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
@@ -4770,8 +4827,9 @@ test('R4-5 (Opus m-R3-2 + N-7): 미체결 지정가 매도 잔량이 있는 종�
 // 30. [R5-1: Astra R4 Blocker 1] 당일 체결 0건인 구 R2 단독 래치 계좌 장중 무장 및 재무장 차단
 // ============================================================================
 
-test('R5-1 (Astra R4 Blocker 1): 당일 로컬·브로커 체결이 0건이고 검증 개장 자산 후보가 없는 계좌에 구 R2 단독 래치(autopilot_loss_latch만 존재, autopilot_baseline_state 부재)만 주입한 뒤 2026-12-03 10:30 KST 무장 및 재무장 시 baselineUnverified=true·ledgerBuyAllowed=false가 영속 유지되고 모의 매수 POST가 0건이다', async () => {
+test('R5-1 (Astra R4 Blocker 1): 당일 로컬·브로커 체결이 0건이고 검증 개장 자산 후보가 없는 계좌에 구 R2 단독 래치(autopilot_loss_latch만 존재, autopilot_baseline_state 부재)만 주입한 뒤 2026-12-03 10:30 KST 무장 및 재무장 시 baselineUnverified=true·ledgerBuyAllowed=false가 영속 유지되고 모의 매수 POST가 0건이다', async (t) => {
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
@@ -4875,7 +4933,8 @@ test('R5-1 (Astra R4 Blocker 1): 당일 로컬·브로커 체결이 0건이고 �
 // 31. [R5-2: Astra R4 Major 1] morning_reports 당일 00:00 KST 이전 과거 createdAt 기각
 // ============================================================================
 
-test('R5-2 (Astra R4 Major 1): 당일 체결이 있는 계좌에 day=2026-12-03이나 createdAt=2026-11-20T08:20:00+09:00(과거 시각)인 morning_reports 행을 주입하면 이를 기각하고 2026-12-03 10:30 KST 무장 시 baselineUnverified=true·ledgerBuyAllowed=false로 모의 매수 POST가 0건이다', async () => {
+test('R5-2 (Astra R4 Major 1): 당일 체결이 있는 계좌에 day=2026-12-03이나 createdAt=2026-11-20T08:20:00+09:00(과거 시각)인 morning_reports 행을 주입하면 이를 기각하고 2026-12-03 10:30 KST 무장 시 baselineUnverified=true·ledgerBuyAllowed=false로 모의 매수 POST가 0건이다', async (t) => {
+  syncTestDateClock(t, Date.parse('2026-12-03T10:30:00+09:00'));
   const makeReport = (id: string, day: string, createdAt: string, equity: number) => ({
     id,
     day,
@@ -4924,6 +4983,7 @@ test('R5-2 (Astra R4 Major 1): 당일 체결이 있는 계좌에 day=2026-12-03�
 
   // 2) E2E 통합 시나리오: day='2026-12-03', createdAt='2026-11-20T08:20:00+09:00' 과거 보고서 주입 + 당일 체결 존재
   const h = createMockAutopilotHarness({
+    t,
     initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
   });
   seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
@@ -5003,12 +5063,13 @@ test('R5-2 (Astra R4 Major 1): 당일 체결이 있는 계좌에 day=2026-12-03�
 // 32. [R6-1: Astra R5 Blocker 1] (pre_open_verified=0, unverified=0) + 래치 보유 무체결 계좌 차단 및 보호매도 허용
 // ============================================================================
 
-test('R6-1 (Astra R5 Blocker 1): 당일 체결 0건·검증 후보 부재 계좌에 autopilot_loss_latch 행과 autopilot_baseline_state(pre_open_verified=0, unverified=0) 행을 함께 주입한 뒤 10:30 KST 무장·재무장·DB 재시작 전 구간에서 baselineUnverified=true·ledgerBuyAllowed=false·매수 POST 0건이며 보유 종목 보호매도는 정상 허용된다', async () => {
+test('R6-1 (Astra R5 Blocker 1): 당일 체결 0건·검증 후보 부재 계좌에 autopilot_loss_latch 행과 autopilot_baseline_state(pre_open_verified=0, unverified=0) 행을 함께 주입한 뒤 10:30 KST 무장·재무장·DB 재시작 전 구간에서 baselineUnverified=true·ledgerBuyAllowed=false·매수 POST 0건이며 보유 종목 보호매도는 정상 허용된다', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-r6-zero-zero-latch-'));
   const dbPath = join(dir, 'r6-1.sqlite');
 
   try {
     const h1 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
     });
@@ -5143,6 +5204,7 @@ test('R6-1 (Astra R5 Blocker 1): 당일 체결 0건·검증 후보 부재 계좌
 
     // 3) 동일 SQLite 파일로 새 서비스 인스턴스(DB 재시작) 생성 후 무장 및 틱 유입 시에도 일관 차단 확인
     const h2 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T10:40:00+09:00'),
     });
@@ -5204,12 +5266,13 @@ test('R6-1 (Astra R5 Blocker 1): 당일 체결 0건·검증 후보 부재 계좌
 // 33. [R6-2: 단일 Fail-Closed 불변식] 검증 후보 없는 첫 장중 무장 -> 재무장 · DB 재시작 일관 차단
 // ============================================================================
 
-test('R6-2 (단일 Fail-Closed 불변식): 아무 DB 행도 없는 무체결 계좌가 검증 후보 없이 10:30 KST에 최초 무장 -> disarm -> arm 재무장 -> DB 재시작 후 무장 전 구간에서 (0, 0) 누수 없이 baselineUnverified=true·ledgerBuyAllowed=false·모의 매수 POST 0건을 유지한다', async () => {
+test('R6-2 (단일 Fail-Closed 불변식): 아무 DB 행도 없는 무체결 계좌가 검증 후보 없이 10:30 KST에 최초 무장 -> disarm -> arm 재무장 -> DB 재시작 후 무장 전 구간에서 (0, 0) 누수 없이 baselineUnverified=true·ledgerBuyAllowed=false·모의 매수 POST 0건을 유지한다', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-r6-empty-intraday-'));
   const dbPath = join(dir, 'r6-2.sqlite');
 
   try {
     const h1 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
     });
@@ -5293,6 +5356,7 @@ test('R6-2 (단일 Fail-Closed 불변식): 아무 DB 행도 없는 무체결 계
 
     // 3) DB 재시작 후 재무장 구간
     const h2 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T10:40:00+09:00'),
     });
@@ -5353,7 +5417,7 @@ test('R6-2 (단일 Fail-Closed 불변식): 아무 DB 행도 없는 무체결 계
 // 34. [R7-1: Astra R6 Major 1] 08:59:59.999 -> 09:00:00.010 개장 경계 걸침 무장 + 지연 보고서 · 재시작 완전 Sticky 검증
 // ============================================================================
 
-test('R7-1 (Astra R6 Major 1): 잔고 0원·3대 출처 부재 계좌에서 08:59:59.999 KST arm() 시작 후 SignalBook 생성 중 09:00:00.010 KST 진입 시 즉시 unverified=1이 영속화되고, 이후 당일 08:30 KST morning_reports 지연 삽입·supervisor tick·재무장·DB 재시작 후에도 unverified=1·baselineUnverified=true·ledgerBuyAllowed=false·모의 매수 POST 0건을 유지한다', async () => {
+test('R7-1 (Astra R6 Major 1): 잔고 0원·3대 출처 부재 계좌에서 08:59:59.999 KST arm() 시작 후 SignalBook 생성 중 09:00:00.010 KST 진입 시 즉시 unverified=1이 영속화되고, 이후 당일 08:30 KST morning_reports 지연 삽입·supervisor tick·재무장·DB 재시작 후에도 unverified=1·baselineUnverified=true·ledgerBuyAllowed=false·모의 매수 POST 0건을 유지한다', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-r7-open-boundary-'));
   const dbPath = join(dir, 'r7-1.sqlite');
   const supDbPath = join(dir, 'r7-1-sup.sqlite');
@@ -5382,6 +5446,7 @@ test('R7-1 (Astra R6 Major 1): 잔고 0원·3대 출처 부재 계좌에서 08:5
 
   try {
     const h1 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T08:59:59.999+09:00'),
     });
@@ -5524,6 +5589,7 @@ test('R7-1 (Astra R6 Major 1): 잔고 0원·3대 출처 부재 계좌에서 08:5
 
     // ②-c: 동일 SQLite 파일로 새 서비스 인스턴스(프로세스/DB 재시작) 기동 + 무장 + 매수 신호 틱 유입 시에도 완전 Sticky 차단
     const h2 = createMockAutopilotHarness({
+      t,
       dbPath,
       initialNow: Date.parse('2026-12-03T09:05:00.000+09:00'),
     });
@@ -5589,6 +5655,7 @@ test('R7-1 (Astra R6 Major 1): 잔고 0원·3대 출처 부재 계좌에서 08:5
 
     // ③ supervisor 틱 방어: 무장 상태에서 >= 09:00 KST 진입·감시 중 autopilot_baseline_state가 null이고 검증 후보가 없으면 즉시 unverified=1 영속화
     const hSup = createMockAutopilotHarness({
+      t,
       dbPath: supDbPath,
       initialNow: Date.parse('2026-12-03T10:15:00.000+09:00'),
     });
@@ -5651,7 +5718,7 @@ test('R7-1 (Astra R6 Major 1): 잔고 0원·3대 출처 부재 계좌에서 08:5
 // 35. [R8-1: Astra R7 Major 1] 별도 SQLite 연결 BEGIN IMMEDIATE 잠금 보유 중 09:00:00.010 KST disarm() 경합 검증
 // ============================================================================
 
-test('R8-1 (Astra R7 Major 1): 잔고 0원·출처 부재 계좌를 장전 무장한 뒤 09:00:00.010 KST에서 별도 DatabaseSync 연결이 BEGIN IMMEDIATE 잠금을 쥔 채 disarm()을 호출해도 즉시 armed=false·socketOwner=null로 완료되고, ROLLBACK/COMMIT 해제 후 틱 재점유·주문 0건 및 재무장 시 baselineUnverified=true·매수 POST 0건 불변식을 유지한다', async () => {
+test('R8-1 (Astra R7 Major 1): 잔고 0원·출처 부재 계좌를 장전 무장한 뒤 09:00:00.010 KST에서 별도 DatabaseSync 연결이 BEGIN IMMEDIATE 잠금을 쥔 채 disarm()을 호출해도 즉시 armed=false·socketOwner=null로 완료되고, ROLLBACK/COMMIT 해제 후 틱 재점유·주문 0건 및 재무장 시 baselineUnverified=true·매수 POST 0건 불변식을 유지한다', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-r8-disarm-sqlite-busy-'));
   const dbPathRollback = join(dir, 'r8-1-rollback.sqlite');
   const dbPathCommit = join(dir, 'r8-1-commit.sqlite');
@@ -5683,6 +5750,7 @@ test('R8-1 (Astra R7 Major 1): 잔고 0원·출처 부재 계좌를 장전 무�
     // (A) ROLLBACK 잠금 해제 경로: 장전(< 09:00 KST) 무장 -> 09:00:00.010 KST 잠금 중 disarm() -> ROLLBACK -> 수퍼바이저 틱 & 재무장 검증
     // ------------------------------------------------------------------------
     const hA = createMockAutopilotHarness({
+      t,
       dbPath: dbPathRollback,
       initialNow: Date.parse('2026-12-03T08:59:30.000+09:00'),
     });
@@ -5806,6 +5874,7 @@ test('R8-1 (Astra R7 Major 1): 잔고 0원·출처 부재 계좌를 장전 무�
     // (B) COMMIT 잠금 해제 + supervisor 틱 잠금 내성 + live_ws 활성 소켓 잠금 중 disarm() + DB 재시작 검증
     // ------------------------------------------------------------------------
     const hB = createMockAutopilotHarness({
+      t,
       dbPath: dbPathCommit,
       initialNow: Date.parse('2026-12-03T08:59:45.000+09:00'),
     });
@@ -5940,6 +6009,7 @@ test('R8-1 (Astra R7 Major 1): 잔고 0원·출처 부재 계좌를 장전 무�
 
     // DB 재시작 후에도 unverified=1 · baselineUnverified=true · 매수 POST 0건 영구 유지
     const hRestart = createMockAutopilotHarness({
+      t,
       dbPath: dbPathCommit,
       initialNow: Date.parse('2026-12-03T09:05:00.000+09:00'),
     });
@@ -5988,7 +6058,7 @@ test('R8-1 (Astra R7 Major 1): 잔고 0원·출처 부재 계좌를 장전 무�
 // 36. [R9-1: Astra R8 Major 1] 잠금 중 disarm() -> COMMIT 직후 조회·틱 없이 즉시 close() 동기 플러시 및 비차단 재시도 타이머 검증
 // ============================================================================
 
-test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQLite 연결 BEGIN IMMEDIATE 잠금 중 disarm() 후 지연 08:30 morning_reports 주입·COMMIT 직후 조회·틱 없이 즉시 close()를 호출해도 unverified=1이 동기 영속화되고, 새 인스턴스 재시작·재무장 시 baselineUnverified=true·ledgerBuyAllowed=false·매수 POST 0건이 유지된다', async () => {
+test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQLite 연결 BEGIN IMMEDIATE 잠금 중 disarm() 후 지연 08:30 morning_reports 주입·COMMIT 직후 조회·틱 없이 즉시 close()를 호출해도 unverified=1이 동기 영속화되고, 새 인스턴스 재시작·재무장 시 baselineUnverified=true·ledgerBuyAllowed=false·매수 POST 0건이 유지된다', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autopilot-r9-close-flush-'));
   const dbPathImmediateClose = join(dir, 'r9-1-immediate-close.sqlite');
   const dbPathRetryTimer = join(dir, 'r9-1-retry-timer.sqlite');
@@ -6038,6 +6108,7 @@ test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQL
     // (A) 핵심 R9-1 시나리오: 잠금 중 disarm() -> 지연 08:30 보고서 주입 및 COMMIT -> 조회/틱 일절 없이 즉시 동기 close() -> 새 인스턴스 재시작·재무장
     // ------------------------------------------------------------------------
     const h1 = createMockAutopilotHarness({
+      t,
       dbPath: dbPathImmediateClose,
       initialNow: Date.parse('2026-12-03T08:59:30.000+09:00'),
     });
@@ -6144,6 +6215,7 @@ test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQL
 
     // ② 같은 DB 파일로 새 서비스 인스턴스를 열어 재무장(arm()) 및 매수 신호 틱 유입 검증
     const hRestart = createMockAutopilotHarness({
+      t,
       dbPath: dbPathImmediateClose,
       initialNow: Date.parse('2026-12-03T09:03:00.000+09:00'),
     });
@@ -6218,6 +6290,7 @@ test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQL
     // (B) 짧은 비차단 재시도 타이머(60ms, unref) 보조 검증: close()/조회/틱 없이도 잠금 해제 후 자동 플러시 완료
     // ------------------------------------------------------------------------
     const hTimer = createMockAutopilotHarness({
+      t,
       dbPath: dbPathRetryTimer,
       initialNow: Date.parse('2026-12-03T08:59:40.000+09:00'),
     });
