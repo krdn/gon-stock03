@@ -18,11 +18,20 @@ const vault = ['fixture-app','fixture-secret','12345678','01'];
 cp.spawnSync = (command, args, options) => {
   lookups++;
   assert.equal(command, 'infisical');
-  assert.deepEqual(args, ['secrets-manager','secrets','get', ...keys,'--env','dev','--path','/kis','-o','json','--silent']);
   assert.deepEqual(options.stdio, ['ignore','pipe','ignore']);
   const mode = process.env.LOOKUP_FIXTURE;
   assert.ok(mode, 'unexpected Infisical lookup');
+  const pathArg = args[args.indexOf('--path') + 1];
+  if (pathArg === '/stock') {
+    assert.deepEqual(args.slice(0, 5), ['secrets-manager','secrets','get','OPENDART_API_KEY','KIS_HTS_ID']);
+    assert.deepEqual(args.slice(-6), ['--env','dev','--path','/stock','-o','json','--silent']);
+    if (mode === 'missing-cli') return { status: null, error: new Error('private-response') };
+    if (mode === 'denied') return { status: 1, stderr: 'private-response' };
+    return { status: 0, stdout: JSON.stringify([{ secretKey: 'KIS_HTS_ID', secretValue: process.env.VAULT_HTS_ID ?? 'fixture-hts' }]) };
+  }
+  assert.deepEqual(args, ['secrets-manager','secrets','get', ...keys, 'KIS_HTS_ID', '--env','dev','--path','/kis','-o','json','--silent']);
   const records = keys.map((secretKey, i) => ({ secretKey, secretValue: vault[i] }));
+  records.push({ secretKey: 'KIS_HTS_ID', secretValue: process.env.VAULT_HTS_ID ?? 'fixture-hts' });
   records.push({ secretKey: 'KIS_STRATEGY_CONTRACT', secretValue: 'unexpected-contract' });
   if (mode === 'partial') records.splice(3, 1);
   if (mode === 'nul') records[0].secretValue += String.fromCharCode(0);
@@ -63,9 +72,16 @@ cp.spawn = (command, args, options) => {
   } else {
     assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_') && !key.startsWith('INFISICAL_') && !key.startsWith('OPENDART_')));
   }
-  assert.equal(lookups, process.env.LOOKUP_FIXTURE ? 1 : 0);
-  if (process.env.CASE === 'default') assert.equal(requests, 0);
-  else {
+  const expectedLookups = process.env.EXPECT_LOOKUPS
+    ? Number(process.env.EXPECT_LOOKUPS)
+    : process.env.LOOKUP_FIXTURE
+      ? 1
+      : 0;
+  assert.equal(lookups, expectedLookups);
+  if (process.env.CASE === 'default' || process.env.EXPECT_SKIP_WS === '1') {
+    assert.equal(requests, 0);
+    assert.equal(env.KIS_WS_APPROVAL_KEY, undefined);
+  } else {
     assert.equal(requests, 1);
     assert.equal(env.KIS_WS_APPROVAL_KEY, args[1] === 'dev:server' ? 'fixture-approval' : undefined);
   }
@@ -132,7 +148,8 @@ for (const mode of ['http', 'json', 'network', 'timeout', 'empty']) {
 }
 
 for (const overrides of [
-  { KIS_APP_KEY: '' }, { KIS_APP_SECRET: '' }, { KIS_HTS_ID: ' ' }, { KIS_WS_SESSION: '' },
+  { KIS_APP_KEY: '', LOOKUP_FIXTURE: 'denied' },
+  { KIS_APP_SECRET: '', LOOKUP_FIXTURE: 'denied' },
   { KIS_WS_SESSION: 'private-invalid-json' },
   { KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":false}' },
 ]) {
@@ -140,6 +157,55 @@ for (const overrides of [
     const result = run('invalid', overrides);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /WebSocket 준비 실패/);
-    assert.doesNotMatch(result.stdout + result.stderr, /AUTH_REQUEST|CHILD|private-invalid-json|fixture-secret/);
+    assert.doesNotMatch(result.stdout + result.stderr, /AUTH_REQUEST|CHILD|private-invalid-json|fixture-secret|private-response/);
   });
 }
+
+for (const overrides of [
+  { KIS_HTS_ID: ' ', LOOKUP_FIXTURE: 'denied', EXPECT_LOOKUPS: '2' },
+  { KIS_WS_SESSION: '' },
+]) {
+  test(`--realtime에서 ${Object.keys(overrides)[0]} 미주입 시 exit(1) 대신 경고 후 로컬 서버를 기동하고 잔존 접속키를 제거한다`, () => {
+    const result = run('skip-ws', { ...overrides, EXPECT_SKIP_WS: '1' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /초기 WebSocket 접속키 발급을 건너뜁니다/);
+    assert.match(result.stdout, /CHILD dev:server/);
+    assert.match(result.stdout, /CHILD dev:web/);
+    assert.doesNotMatch(result.stdout + result.stderr, /AUTH_REQUEST|stale-approval|fixture-secret/);
+  });
+}
+
+test('Astra m-5: 필수 4개 KIS 키가 이미 환경에 존재하더라도 --realtime이고 KIS_HTS_ID가 비어 있으면 선택 비밀 조회로 KIS_HTS_ID를 채워 접속키를 발급한다', () => {
+  const result = run('success', {
+    LOOKUP_FIXTURE: 'success',
+    VAULT_HTS_ID: 'fixture-optional-hts',
+    KIS_APP_KEY: 'fixture-app',
+    KIS_APP_SECRET: 'fixture-secret',
+    KIS_CANO: '12345678',
+    KIS_ACNT_PRDT_CD: '01',
+    KIS_HTS_ID: '',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /AUTH_REQUEST/);
+  assert.match(result.stdout, /CHILD dev:server/);
+  assert.match(result.stdout, /CHILD dev:web/);
+  assert.doesNotMatch(result.stdout + result.stderr, /fixture-approval|fixture-secret|stale-approval|fixture-optional-hts/);
+});
+
+test('--realtime 실행 시 loadDevCredentials를 먼저 호출해 Infisical CLI 자격증명과 KIS_HTS_ID로 접속키를 발급한다', () => {
+  const result = run('success', {
+    LOOKUP_FIXTURE: 'success',
+    VAULT_HTS_ID: 'fixture-cli-hts',
+    OPENDART_API_KEY: 'fixture-shell',
+    KIS_APP_KEY: '',
+    KIS_APP_SECRET: '',
+    KIS_CANO: '',
+    KIS_ACNT_PRDT_CD: '',
+    KIS_HTS_ID: '',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /AUTH_REQUEST/);
+  assert.match(result.stdout, /CHILD dev:server/);
+  assert.match(result.stdout, /CHILD dev:web/);
+  assert.doesNotMatch(result.stdout + result.stderr, /fixture-approval|fixture-secret|stale-approval|fixture-cli-hts/);
+});

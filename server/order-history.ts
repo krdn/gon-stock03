@@ -70,7 +70,7 @@ export interface EnrichedPaperOrder extends PaperOrder {
 
 function hasTableColumns(
   db: DatabaseSync,
-  table: 'paper_order_checks' | 'paper_audit' | 'morning_claim' | 'morning_signals',
+  table: 'paper_order_checks' | 'paper_audit' | 'morning_claim' | 'morning_signals' | 'autopilot_claims',
   columns: readonly string[],
 ): boolean {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) {
@@ -110,11 +110,26 @@ function loadMorningState(db: DatabaseSync): { ids: Set<string>; complete: boole
   return { ids, complete };
 }
 
+function loadAutopilotClaimIds(db: DatabaseSync): Set<string> {
+  const ids = new Set<string>();
+  if (!hasTableColumns(db, 'autopilot_claims', ['request_id'])) return ids;
+  try {
+    for (const row of db.prepare('SELECT request_id FROM autopilot_claims WHERE request_id IS NOT NULL').all()) {
+      if (typeof row.request_id === 'string' && row.request_id.length > 0) ids.add(row.request_id);
+    }
+  } catch {
+    // 손상 시 수동 오판 없이 안전 무시
+  }
+  return ids;
+}
+
 function resolveOrigin(
   order: Pick<PaperOrder, 'strategy' | 'requestId'>,
   morning: { ids: Set<string>; complete: boolean },
+  autopilotIds: Set<string>,
 ): OrderOrigin | undefined {
   if (order.strategy) return 'strategy';
+  if (typeof order.requestId === 'string' && autopilotIds.has(order.requestId)) return 'autopilot';
   if (typeof order.requestId === 'string' && morning.ids.has(order.requestId)) return 'morning';
   if (morning.complete) return 'manual';
   return undefined;
@@ -146,6 +161,7 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
     ? db.prepare('SELECT body FROM paper_audit WHERE request_id = ? ORDER BY rowid DESC')
     : undefined;
   const morning = loadMorningState(db);
+  const autopilotIds = loadAutopilotClaimIds(db);
 
   return rows.map(row => {
     const rawParsed: unknown = JSON.parse(String(row.body));
@@ -316,7 +332,7 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
     }
 
     const at = Math.max(checkedMs, legacyMs);
-    const origin = resolveOrigin(sanitizedOrder, morning);
+    const origin = resolveOrigin(sanitizedOrder, morning, autopilotIds);
     return {
       ...sanitizedOrder,
       ...(Number.isFinite(at) ? { lastMatchedAt: new Date(at).toISOString() } : {}),

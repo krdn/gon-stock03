@@ -1,5 +1,6 @@
 import { isPortfolioRule, portfolioRuleSchema } from './portfolio-rules.ts';
 import { strategyRuleSchema, exitOverlaySchema } from './strategy-rules.ts';
+import { paperAutopilotSnapshotSchema } from './paper-autopilot.ts';
 import { z } from 'zod';
 import type { KisIntraday, KisOrderbook, Market, PaperOrder, StateSnapshot } from './model.ts';
 import { masterCodeSchema, marketDate } from './market-data.ts';
@@ -130,7 +131,7 @@ export const paperCancellationSchema = z.object({
 export type PaperCancellation = z.infer<typeof paperCancellationSchema>;
 
 export const paperOrderStatusSchema = z.enum(['sending', 'accepted', 'unknown', 'rejected', 'partial', 'filled', 'cancelled']);
-export const orderOriginSchema = z.enum(['manual', 'strategy', 'morning']);
+export const orderOriginSchema = z.enum(['manual', 'strategy', 'morning', 'autopilot']);
 export type OrderOrigin = z.infer<typeof orderOriginSchema>;
 
 export const paperLedgerSchema = z.object({ minimumRun: paperRunViewSchema.optional(), orders: z.array(z.object({
@@ -234,4 +235,5 @@ export const stateSnapshotSchema = z.object({
   status: dataStatusSchema.extend({ environment: z.literal('demo'), source: z.literal('synthetic') }), connection: connectionSchema,
   realtime: z.object({ quoteSeconds: z.int().positive().max(600).optional(), phase: z.enum(['stopped', 'connecting', 'reconciling', 'ready', 'disconnected', 'error']), required: z.boolean(), ordersAllowed: z.boolean(), message: z.string(), code: codeSchema.nullable(), lastQuoteAt: z.iso.datetime().nullable(), lastNoticeAt: z.iso.datetime().nullable(), reconciledAt: z.iso.datetime().nullable(), price: z.number().positive().nullable(), fresh: z.boolean() }).optional(),
   paperRisk: z.object({ day: z.string().regex(/^\d{8}$/), baselineEquity: z.number().nonnegative().nullable(), unresolvedCount: z.number().int().nonnegative(), orders: z.object({ observedAt: z.iso.datetime(), rows: z.array(z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), price: z.number().nonnegative(), remaining: z.number().int().nonnegative(), cancelled: z.boolean() })) }).nullable() }).optional(),
+  autopilot: paperAutopilotSnapshotSchema.optional(),
 }) satisfies z.ZodType<StateSnapshot>;

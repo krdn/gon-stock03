@@ -1,0 +1,616 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { PaperOrderInput } from '../../shared/contracts.ts';
+import type { BrokerOrder, KisOrderbook, KisQuote, Risk } from '../../shared/model.ts';
+import {
+  AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+  krxTickSize,
+  stepDownKrxTicks,
+  stepUpKrxTicks,
+  type PaperAutopilotOrderIntent,
+  type PaperAutopilotPolicy,
+} from '../../shared/paper-autopilot.ts';
+
+export const MAX_ORDERBOOK_AGE_MS = 2_000;
+
+/**
+ * 고정 구분자(`\x1f`)로 결합한 결정론적 `signal_key` 해시를 생성한다.
+ */
+export function computeAutopilotSignalKey(parts: {
+  account: string;
+  day: string;
+  code: string;
+  intent: PaperAutopilotOrderIntent;
+  signalBucket: string;
+}): string {
+  const raw = [
+    parts.account,
+    parts.day,
+    parts.code,
+    parts.intent,
+    parts.signalBucket,
+  ].join('\x1f');
+  return createHash('sha256').update(raw).digest('hex');
+}
+
+export type OrderbookValidationResult =
+  | {
+      ok: true;
+      ask1: { level: number; price: number; qty: number };
+      bid1: { level: number; price: number; qty: number };
+      spreadBps: number;
+    }
+  | {
+      ok: false;
+      reasonCode:
+        | 'QUOTE_STALE_OR_INVALID'
+        | 'TRADING_HALTED'
+        | 'LIQUIDATION'
+        | 'TICK_UNIT_MISMATCH'
+        | 'ORDERBOOK_STALE'
+        | 'MISSING_LEVEL1'
+        | 'ZERO_LIQUIDITY'
+        | 'NON_MONOTONIC_BOOK'
+        | 'SPREAD_TOO_WIDE'
+        | 'NEAR_UPPER_LIMIT';
+      reason: string;
+    };
+
+/**
+ * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(2초 이내), 양방향 1호가 존재·양수 잔량,
+ * 단조성, KRX 호가단위 정합성, 스프레드(`<= maxSpreadBps`), 상한가 근접 여부를 검증한다.
+ */
+export function validateOrderbookForExecution(params: {
+  orderbook: KisOrderbook;
+  quote: KisQuote;
+  kind: 'stock' | 'etf';
+  policy: PaperAutopilotPolicy;
+  nowMs: number;
+  side: 'buy' | 'sell';
+}): OrderbookValidationResult {
+  const { orderbook, quote, kind, policy, nowMs, side } = params;
+
+  if (quote.stopped) {
+    return { ok: false, reasonCode: 'TRADING_HALTED', reason: '거래정지 종목은 자율 주문을 보류합니다.' };
+  }
+  if (quote.liquidation !== false) {
+    return { ok: false, reasonCode: 'LIQUIDATION', reason: '정리매매 또는 상태 미확인 종목은 자율 주문을 보류합니다.' };
+  }
+  if (
+    !Number.isSafeInteger(quote.price) ||
+    !Number.isSafeInteger(quote.lower) ||
+    !Number.isSafeInteger(quote.upper) ||
+    quote.lower <= 0 ||
+    quote.price < quote.lower ||
+    quote.price > quote.upper
+  ) {
+    return { ok: false, reasonCode: 'QUOTE_STALE_OR_INVALID', reason: '현재가 상하한 범위를 확인할 수 없습니다.' };
+  }
+
+  const expectedQuoteTick = krxTickSize(quote.price, kind);
+  if (
+    !Number.isSafeInteger(quote.tickSize) ||
+    quote.tickSize <= 0 ||
+    quote.tickSize !== expectedQuoteTick ||
+    quote.price % expectedQuoteTick !== 0
+  ) {
+    return {
+      ok: false,
+      reasonCode: 'TICK_UNIT_MISMATCH',
+      reason: `현재가(${quote.price}원) 또는 호가단위(${quote.tickSize}원)가 KRX 호가단위(${expectedQuoteTick}원)와 일치하지 않습니다.`,
+    };
+  }
+
+  const quoteAgeMs = nowMs - Date.parse(quote.receivedAt);
+  if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500 || quoteAgeMs > MAX_ORDERBOOK_AGE_MS) {
+    return { ok: false, reasonCode: 'QUOTE_STALE_OR_INVALID', reason: '현재가 수신 시각이 2초 유효기간을 초과했습니다.' };
+  }
+
+  const bookAgeMs = nowMs - Date.parse(orderbook.observedAt);
+  if (
+    orderbook.code !== quote.code ||
+    !Number.isFinite(bookAgeMs) ||
+    bookAgeMs < -500 ||
+    bookAgeMs > MAX_ORDERBOOK_AGE_MS
+  ) {
+    return { ok: false, reasonCode: 'ORDERBOOK_STALE', reason: '호가창 수신 시각이 2초 유효기간을 초과했습니다.' };
+  }
+
+  if (orderbook.asks.length === 0 || orderbook.bids.length === 0) {
+    return { ok: false, reasonCode: 'MISSING_LEVEL1', reason: '양방향 호가창이 비어 있어 주문을 보류합니다.' };
+  }
+
+  const ask1 = orderbook.asks[0];
+  const bid1 = orderbook.bids[0];
+  if (ask1.level !== 1 || bid1.level !== 1) {
+    return { ok: false, reasonCode: 'MISSING_LEVEL1', reason: '실제 1호가(level=1) 매도·매수 호가가 누락되었습니다.' };
+  }
+  if (ask1.price <= 0 || bid1.price <= 0 || ask1.qty <= 0 || bid1.qty <= 0) {
+    return { ok: false, reasonCode: 'ZERO_LIQUIDITY', reason: '1호가 매도·매수 잔량이 0주 이하입니다.' };
+  }
+  if (bid1.price >= ask1.price) {
+    return { ok: false, reasonCode: 'NON_MONOTONIC_BOOK', reason: '매수1호가가 매도1호가 이상으로 교차되어 주문을 보류합니다.' };
+  }
+
+  for (let i = 0; i < orderbook.asks.length; i++) {
+    const row = orderbook.asks[i];
+    const tick = krxTickSize(row.price, kind);
+    if (
+      !Number.isSafeInteger(row.price) ||
+      !Number.isSafeInteger(row.qty) ||
+      row.qty < 0 ||
+      row.price < quote.lower ||
+      row.price > quote.upper ||
+      row.price % tick !== 0
+    ) {
+      return { ok: false, reasonCode: 'TICK_UNIT_MISMATCH', reason: '매도 호가 단계의 가격 범위 또는 호가단위가 유효하지 않습니다.' };
+    }
+    if (i > 0 && (row.level <= orderbook.asks[i - 1].level || row.price <= orderbook.asks[i - 1].price)) {
+      return { ok: false, reasonCode: 'NON_MONOTONIC_BOOK', reason: '매도 호가 단계의 단조 증가 불변식이 깨졌습니다.' };
+    }
+  }
+
+  for (let i = 0; i < orderbook.bids.length; i++) {
+    const row = orderbook.bids[i];
+    const tick = krxTickSize(row.price, kind);
+    if (
+      !Number.isSafeInteger(row.price) ||
+      !Number.isSafeInteger(row.qty) ||
+      row.qty < 0 ||
+      row.price < quote.lower ||
+      row.price > quote.upper ||
+      row.price % tick !== 0
+    ) {
+      return { ok: false, reasonCode: 'TICK_UNIT_MISMATCH', reason: '매수 호가 단계의 가격 범위 또는 호가단위가 유효하지 않습니다.' };
+    }
+    if (i > 0 && (row.level <= orderbook.bids[i - 1].level || row.price >= orderbook.bids[i - 1].price)) {
+      return { ok: false, reasonCode: 'NON_MONOTONIC_BOOK', reason: '매수 호가 단계의 단조 감소 불변식이 깨졌습니다.' };
+    }
+  }
+
+  if ((ask1.price - bid1.price) * 10_000 > policy.maxSpreadBps * bid1.price) {
+    return {
+      ok: false,
+      reasonCode: 'SPREAD_TOO_WIDE',
+      reason: `매수·매도 스프레드가 허용 상한(${policy.maxSpreadBps}bps)을 초과하여 주문을 보류합니다.`,
+    };
+  }
+
+  if (side === 'buy' && ask1.price >= quote.upper - quote.tickSize) {
+    return {
+      ok: false,
+      reasonCode: 'NEAR_UPPER_LIMIT',
+      reason: '매도1호가가 상한가 근접 구간에 진입하여 신규 매수를 보류합니다.',
+    };
+  }
+
+  const spreadBps = ((ask1.price - bid1.price) * 10_000) / bid1.price;
+  return { ok: true, ask1, bid1, spreadBps };
+}
+
+export interface BuyPlanningParams {
+  code: string;
+  kind: 'stock' | 'etf';
+  policy: PaperAutopilotPolicy;
+  risk: Risk;
+  quote: KisQuote;
+  orderbook: KisOrderbook;
+  nowMs: number;
+  baselineEquity: number;
+  balanceCash: number;
+  heldQty: number;
+  activePositionCodes: ReadonlySet<string>;
+  brokerOrders: readonly BrokerOrder[];
+  candidateBudget: number;
+  exposureRoom: number;
+  /** 로컬 autopilot_claims 등에서 확인된 미체결 시장가 매수 주문의 잔여 예약 금액 매핑 (키: 정규화된 brokerId 또는 requestId). */
+  knownMarketBuyReserves?: ReadonlyMap<string, number>;
+  fetchBuyingPower: (code: string, unitPrice: number) => Promise<{ qty: number; cash: number }>;
+}
+
+export type PlannedExecutionResult =
+  | {
+      ok: true;
+      order: PaperOrderInput;
+      valuationPrice: number;
+      bestAsk1?: number;
+      tranche: boolean;
+      remainingAfterOrder: number;
+      reason: string;
+    }
+  | {
+      ok: false;
+      reasonCode: string;
+      reason: string;
+    };
+
+/**
+ * 호가 깊이 확인 즉시체결 지정가(`marketable_limit`) 또는 시장가(`market`) 신규 매수 주문을 계획한다.
+ */
+export async function planAutopilotBuyOrder(
+  params: BuyPlanningParams,
+): Promise<PlannedExecutionResult> {
+  const {
+    code,
+    kind,
+    policy,
+    risk,
+    quote,
+    orderbook,
+    nowMs,
+    baselineEquity,
+    balanceCash,
+    heldQty,
+    activePositionCodes,
+    brokerOrders,
+    candidateBudget,
+    exposureRoom,
+    fetchBuyingPower,
+  } = params;
+
+  if (!activePositionCodes.has(code) && activePositionCodes.size >= policy.maxPositions) {
+    return { ok: false, reasonCode: 'MAX_POSITIONS_REACHED', reason: '동시 보유 종목 수 한도에 도달했습니다.' };
+  }
+
+  if (
+    !Number.isFinite(candidateBudget) ||
+    candidateBudget <= 0 ||
+    !Number.isFinite(exposureRoom) ||
+    exposureRoom <= 0 ||
+    !Number.isFinite(baselineEquity) ||
+    baselineEquity < 0 ||
+    !Number.isFinite(balanceCash) ||
+    balanceCash <= 0
+  ) {
+    return {
+      ok: false,
+      reasonCode: 'INSUFFICIENT_BUDGET_OR_RESERVE',
+      reason: '배정된 후보 예산 또는 가용 노출·현금 한도가 0원 이하이거나 유효하지 않아 신규 매수를 보류합니다.',
+    };
+  }
+
+  const check = validateOrderbookForExecution({
+    orderbook,
+    quote,
+    kind,
+    policy,
+    nowMs,
+    side: 'buy',
+  });
+  if (!check.ok) {
+    return { ok: false, reasonCode: check.reasonCode, reason: check.reason };
+  }
+
+  const normalizeBrokerKey = (rawId: string) => rawId.replace(/^0+(?=\d)/, '');
+  const effectiveMaxOrder = Math.min(policy.maxOrderAmount, risk.maxOrder);
+  const effectiveMaxPosition = Math.min(policy.maxPositionAmount, risk.maxPosition);
+
+  let pendingSymbolBuy = 0;
+  let totalOpenBuyReserve = 0;
+  for (const o of brokerOrders) {
+    if (o.side !== 'buy' || o.remaining <= 0 || o.cancelled) continue;
+    let orderReserve = 0;
+    if (o.price > 0) {
+      orderReserve = o.remaining * o.price;
+    } else {
+      const knownReserve =
+        params.knownMarketBuyReserves?.get(normalizeBrokerKey(o.brokerId)) ??
+        params.knownMarketBuyReserves?.get(o.brokerId);
+      if (knownReserve === undefined || !Number.isFinite(knownReserve) || knownReserve <= 0) {
+        return {
+          ok: false,
+          reasonCode: 'UNVALUED_OPEN_MARKET_BUY',
+          reason: '예약 금액을 확정할 수 없는 외부 미체결 시장가 매수 주문이 존재하여 신규 매수를 안전 보류합니다.',
+        };
+      }
+      orderReserve = Math.ceil(knownReserve);
+    }
+    totalOpenBuyReserve += orderReserve;
+    if (o.code === code) {
+      pendingSymbolBuy += orderReserve;
+    }
+  }
+
+  const effectiveMinCashReservePct = Math.max(
+    AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+    policy.minCashReservePct,
+  );
+  const minCashReserve = Math.ceil(baselineEquity * (effectiveMinCashReservePct / 100));
+  const cashAfterReserve = Math.max(0, balanceCash - totalOpenBuyReserve - minCashReserve);
+  const conservativeHoldingVal = heldQty * Math.max(quote.price, check.ask1.price);
+  const positionRoom = Math.max(0, effectiveMaxPosition - conservativeHoldingVal - pendingSymbolBuy);
+
+  const rawBudget = Math.min(
+    effectiveMaxOrder,
+    positionRoom,
+    exposureRoom,
+    cashAfterReserve,
+    candidateBudget,
+  );
+  if (!Number.isFinite(rawBudget) || rawBudget <= 0) {
+    return {
+      ok: false,
+      reasonCode: 'INSUFFICIENT_BUDGET_OR_RESERVE',
+      reason: '예비현금(minCashReservePct)·종목 한도·노출 한도 반영 후 가용 매수 예산이 부족합니다.',
+    };
+  }
+
+  if (policy.buyOrderMode === 'market') {
+    const valuationPrice = quote.upper;
+    const rawQty = Math.floor(rawBudget / valuationPrice);
+    if (rawQty < 1) {
+      return {
+        ok: false,
+        reasonCode: 'INSUFFICIENT_BUDGET_FOR_UPPER',
+        reason: '시장가 상한가 기준 예산 내 주문 가능 수량이 1주 미만입니다.',
+      };
+    }
+    const power = await fetchBuyingPower(code, valuationPrice);
+    const finalQty = Math.min(rawQty, power.qty, Math.floor(power.cash / valuationPrice));
+    if (finalQty < 1) {
+      return {
+        ok: false,
+        reasonCode: 'INSUFFICIENT_BUYING_POWER',
+        reason: '미수 없는 주문 가능 수량·현금이 부족합니다.',
+      };
+    }
+    return {
+      ok: true,
+      order: {
+        code,
+        side: 'buy',
+        qty: finalQty,
+        price: 0,
+        orderType: 'market',
+        requestId: randomUUID(),
+      },
+      valuationPrice,
+      bestAsk1: check.ask1.price,
+      tranche: false,
+      remainingAfterOrder: 0,
+      reason: `시장가 매수 계획(${finalQty}주 · 상한가 평가 ${valuationPrice}원)`,
+    };
+  }
+
+  // marketable_limit: asks 누적 깊이 탐색 (ask1 + maxSlippageTicks * tick 이하 & 상한가 직전 미만)
+  const maxSlippagePrice = stepUpKrxTicks(check.ask1.price, policy.maxSlippageTicks, kind);
+  const upperCap = quote.upper - quote.tickSize - 1;
+  const maxAllowedPrice = Math.min(maxSlippagePrice, upperCap);
+  const eligibleAsks = orderbook.asks.filter((l) => l.price <= maxAllowedPrice && l.qty > 0);
+  if (eligibleAsks.length === 0) {
+    return {
+      ok: false,
+      reasonCode: 'NO_ELIGIBLE_ASK_DEPTH',
+      reason: '허용 슬리피지·상한가 안전 여유 이내 유효 매도 호가가 없습니다.',
+    };
+  }
+
+  let cumQty = 0;
+  let chosenQty = 0;
+  let chosenPrice = eligibleAsks[0].price;
+
+  for (const level of eligibleAsks) {
+    const affordableAtLevel = Math.floor(rawBudget / level.price);
+    if (affordableAtLevel <= cumQty) {
+      break;
+    }
+    const nextCum = cumQty + level.qty;
+    chosenPrice = level.price;
+    chosenQty = Math.min(nextCum, affordableAtLevel);
+    cumQty = nextCum;
+    if (cumQty >= affordableAtLevel) {
+      break;
+    }
+  }
+
+  if (chosenQty < 1) {
+    return {
+      ok: false,
+      reasonCode: 'INSUFFICIENT_BUDGET_FOR_1_SHARE',
+      reason: '가용 예산으로 매도1호가 1주를 매수할 수 없습니다.',
+    };
+  }
+
+  const power = await fetchBuyingPower(code, chosenPrice);
+  const cappedQty = Math.min(chosenQty, power.qty, Math.floor(power.cash / chosenPrice));
+  if (cappedQty < 1) {
+    return {
+      ok: false,
+      reasonCode: 'INSUFFICIENT_BUYING_POWER',
+      reason: '미수 없는 매수 가능 수량·현금이 부족합니다.',
+    };
+  }
+
+  // 수량이 축소된 경우 해당 수량을 덮는 최소 매도 호가 단계로 가격을 재정렬
+  let coverCum = 0;
+  let finalPrice = chosenPrice;
+  for (const level of eligibleAsks) {
+    coverCum += level.qty;
+    if (coverCum >= cappedQty) {
+      finalPrice = level.price;
+      break;
+    }
+  }
+
+  const expectedTick = krxTickSize(finalPrice, kind);
+  if (finalPrice % expectedTick !== 0) {
+    return {
+      ok: false,
+      reasonCode: 'TICK_UNIT_MISMATCH',
+      reason: '산출된 매수 지정가가 KRX 호가단위와 일치하지 않습니다.',
+    };
+  }
+
+  return {
+    ok: true,
+    order: {
+      code,
+      side: 'buy',
+      qty: cappedQty,
+      price: finalPrice,
+      requestId: randomUUID(),
+    },
+    valuationPrice: finalPrice,
+    bestAsk1: check.ask1.price,
+    tranche: false,
+    remainingAfterOrder: 0,
+    reason: `즉시체결 지정가 매수(${cappedQty}주 @ ${finalPrice}원 · 1호가 ${check.ask1.price}원)`,
+  };
+}
+
+export interface SellPlanningParams {
+  code: string;
+  kind: 'stock' | 'etf';
+  intent: Exclude<PaperAutopilotOrderIntent, 'entry'>;
+  policy: PaperAutopilotPolicy;
+  risk: Risk;
+  quote: KisQuote;
+  orderbook?: KisOrderbook;
+  nowMs: number;
+  sellableQty: number;
+}
+
+/**
+ * 보호 매도(`protective_exit` — 시장가 기본 + 1회 한도 초과 시 분할 청산) 및
+ * 익절·일반 규칙 매도(`take_profit_exit` / `rule_exit` — 매수호가 깊이 확인 즉시체결 지정가 + 분할 청산)를 계획한다.
+ */
+export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecutionResult {
+  const { code, kind, intent, policy, risk, quote, orderbook, nowMs, sellableQty } = params;
+
+  if (!Number.isSafeInteger(sellableQty) || sellableQty < 1) {
+    return { ok: false, reasonCode: 'NO_SELLABLE_SHARES', reason: '매도 가능한 보유 수량이 없습니다.' };
+  }
+  if (quote.stopped) {
+    return { ok: false, reasonCode: 'TRADING_HALTED', reason: '거래정지 종목은 매도할 수 없습니다.' };
+  }
+  if (quote.liquidation !== false) {
+    return { ok: false, reasonCode: 'LIQUIDATION', reason: '정리매매 또는 상태 미확인 종목은 자율 매도를 보류합니다.' };
+  }
+  if (
+    !Number.isSafeInteger(quote.price) ||
+    !Number.isSafeInteger(quote.lower) ||
+    !Number.isSafeInteger(quote.upper) ||
+    quote.lower <= 0 ||
+    quote.price < quote.lower ||
+    quote.price > quote.upper
+  ) {
+    return { ok: false, reasonCode: 'QUOTE_STALE_OR_INVALID', reason: '현재가 상하한 범위를 확인할 수 없습니다.' };
+  }
+
+  const effectiveMaxOrder = Math.min(policy.maxOrderAmount, risk.maxOrder);
+
+  // 1) 보호 매도(손절 · ATR 추적손절): 시장가(orderType: 'market', price: 0) 기본 + 한도 초과 시 분할 청산(Tranche Sell)
+  if (intent === 'protective_exit') {
+    const valuationPrice = quote.upper;
+    if (valuationPrice <= effectiveMaxOrder) {
+      const trancheQty = Math.min(sellableQty, Math.max(1, Math.floor(effectiveMaxOrder / valuationPrice)));
+      const tranche = trancheQty < sellableQty;
+      return {
+        ok: true,
+        order: {
+          code,
+          side: 'sell',
+          qty: trancheQty,
+          price: 0,
+          orderType: 'market',
+          requestId: randomUUID(),
+        },
+        valuationPrice,
+        tranche,
+        remainingAfterOrder: sellableQty - trancheQty,
+        reason: tranche
+          ? `보호매도 시장가 분할 청산(${trancheQty}/${sellableQty}주 · 상한가 평가 ${valuationPrice}원 · 1회 한도 ${effectiveMaxOrder}원 준수)`
+          : `보호매도 시장가 전량 청산(${trancheQty}주 · 상한가 평가 ${valuationPrice}원)`,
+      };
+    }
+
+    // 1주 상한가 평가액이 effectiveMaxOrder를 초과하는 극단 케이스에서도 전역 한도를 넓히지 않고 현재가/매수1호가 기준 1주 지정가가 한도 이내면 허용
+    const fallbackPrice = quote.price;
+    const tick = krxTickSize(fallbackPrice, kind);
+    if (fallbackPrice <= effectiveMaxOrder && fallbackPrice % tick === 0) {
+      return {
+        ok: true,
+        order: {
+          code,
+          side: 'sell',
+          qty: 1,
+          price: fallbackPrice,
+          requestId: randomUUID(),
+        },
+        valuationPrice: fallbackPrice,
+        tranche: sellableQty > 1,
+        remainingAfterOrder: sellableQty - 1,
+        reason: `보호매도 지정가 1주 분할 청산(${fallbackPrice}원 · 상한가 1회 한도 초과 폴백)`,
+      };
+    }
+
+    return {
+      ok: false,
+      reasonCode: 'SINGLE_SHARE_EXCEEDS_MAX_ORDER',
+      reason: '1주 평가금액이 1회 주문 한도를 초과하여 전역 한도 확장 없이 보호매도를 보류합니다.',
+    };
+  }
+
+  // 2) 익절 · 일반 규칙 청산: bids 깊이 확인 즉시체결 지정가 + 1회 한도 초과 시 분할 청산
+  if (!orderbook) {
+    return { ok: false, reasonCode: 'ORDERBOOK_REQUIRED', reason: '지정가 청산에는 실시간 호가창이 필요합니다.' };
+  }
+  const check = validateOrderbookForExecution({
+    orderbook,
+    quote,
+    kind,
+    policy,
+    nowMs,
+    side: 'sell',
+  });
+  if (!check.ok) {
+    return { ok: false, reasonCode: check.reasonCode, reason: check.reason };
+  }
+
+  const minSlippagePrice = stepDownKrxTicks(check.bid1.price, policy.maxSlippageTicks, kind);
+  const minAllowedBidPrice = Math.max(quote.lower, minSlippagePrice);
+  const eligibleBids = orderbook.bids.filter((l) => l.price >= minAllowedBidPrice && l.qty > 0);
+  if (eligibleBids.length === 0) {
+    return {
+      ok: false,
+      reasonCode: 'NO_ELIGIBLE_BID_DEPTH',
+      reason: '허용 슬리피지 이내 유효 매수 호가가 없습니다.',
+    };
+  }
+
+  const displayedBidQty = eligibleBids.reduce((sum, l) => sum + l.qty, 0);
+  const maxByOrderCap = Math.floor(effectiveMaxOrder / check.bid1.price);
+  if (maxByOrderCap < 1) {
+    return {
+      ok: false,
+      reasonCode: 'SINGLE_SHARE_EXCEEDS_MAX_ORDER',
+      reason: '매수1호가 1주 금액이 1회 주문 한도를 초과합니다.',
+    };
+  }
+
+  const targetQty = Math.min(sellableQty, displayedBidQty, maxByOrderCap);
+  let cumQty = 0;
+  let limitPrice = eligibleBids[0].price;
+  for (const level of eligibleBids) {
+    cumQty += level.qty;
+    limitPrice = level.price;
+    if (cumQty >= targetQty) break;
+  }
+
+  const tranche = targetQty < sellableQty;
+  return {
+    ok: true,
+    order: {
+      code,
+      side: 'sell',
+      qty: targetQty,
+      price: limitPrice,
+      requestId: randomUUID(),
+    },
+    valuationPrice: limitPrice,
+    tranche,
+    remainingAfterOrder: sellableQty - targetQty,
+    reason: tranche
+      ? `즉시체결 지정가 분할 매도(${targetQty}/${sellableQty}주 @ ${limitPrice}원)`
+      : `즉시체결 지정가 전량 매도(${targetQty}주 @ ${limitPrice}원)`,
+  };
+}

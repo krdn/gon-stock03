@@ -10,8 +10,14 @@ import type { MarketData } from './market-data.ts';
 
 export class MarketDataSync {
   private active: SyncRun | null = null;
+  private activeJob: Promise<void> | null = null;
   get running() {
     return this.active !== null;
+  }
+  async waitForIdle(): Promise<void> {
+    if (this.activeJob) {
+      await this.activeJob.catch(() => {});
+    }
   }
   constructor(
     private store: Store,
@@ -81,7 +87,7 @@ export class MarketDataSync {
     this.store.saveSync(run);
     if (reasonCode) return { code: 200, body: { ...run, scopeNotice } };
     this.active = run;
-    void Promise.resolve()
+    const job = Promise.resolve()
       .then(() => this.collect(run, includeMaster))
       .catch(() => {
         run.status = run.succeededSymbols ? 'partial' : 'failed';
@@ -90,8 +96,10 @@ export class MarketDataSync {
       .finally(() => {
         run.finishedAt = new Date().toISOString();
         this.persistFinished();
+        if (this.activeJob === job) this.activeJob = null;
       })
       .catch(() => console.error('동기화 종료 상태를 저장하지 못했습니다.'));
+    this.activeJob = job;
     return { code: 202, body: { ...run, scopeNotice, deduplicated: false } };
   }
   private symbols(run: SyncRun) {

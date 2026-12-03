@@ -289,13 +289,21 @@ test('scripts/dev.ts uses machine auth file without invoking CLI and handles mac
           return { status: null, error: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }) };
         }
         if (path === '/kis') {
-          return { status: mode === 'cli-fail' ? 1 : 0, stdout: JSON.stringify(kis) };
+          assert.deepEqual(args, ['secrets-manager', 'secrets', 'get', 'KIS_APP_KEY', 'KIS_APP_SECRET',
+            'KIS_CANO', 'KIS_ACNT_PRDT_CD', 'KIS_HTS_ID', '--env', 'dev', '--path', '/kis', '-o', 'json', '--silent']);
+          const kisPayload = mode === 'cli-kis-hts'
+            ? [...kis, { secretKey: 'KIS_HTS_ID', secretValue: 'fixture-cli-hts' }]
+            : [...kis, { secretKey: 'KIS_HTS_ID', secretValue: '*not found*' }];
+          return { status: mode === 'cli-fail' ? 1 : 0, stdout: JSON.stringify(kisPayload) };
         }
-        assert.deepEqual(args, ['secrets-manager', 'secrets', 'get', 'OPENDART_API_KEY',
+        assert.deepEqual(args, ['secrets-manager', 'secrets', 'get', 'OPENDART_API_KEY', 'KIS_HTS_ID',
           '--projectId', 'custom-project', '--env', 'dev', '--path', '/custom', '-o', 'json', '--silent']);
         assert.deepEqual(options, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 });
-        const record = mode === 'cli-missing' ? { ...dart, secretValue: '*not found*' } : dart;
-        return { status: 0, stdout: mode === 'cli-json' ? 'fixture-invalid' : JSON.stringify([record]) };
+        const dartRecord = mode === 'cli-missing' ? { ...dart, secretValue: '*not found*' } : dart;
+        const htsRecord = mode === 'cli-ok'
+          ? { secretKey: 'KIS_HTS_ID', secretValue: 'fixture-stock-hts' }
+          : { secretKey: 'KIS_HTS_ID', secretValue: '*not found*' };
+        return { status: 0, stdout: mode === 'cli-json' ? 'fixture-invalid' : JSON.stringify([dartRecord, htsRecord]) };
       };
       globalThis.fetch = async input => {
         const url = new URL(input);
@@ -320,6 +328,9 @@ test('scripts/dev.ts uses machine auth file without invoking CLI and handles mac
           assert.equal(env.KIS_APP_SECRET, 'fixture-secret');
           assert.equal(env.KIS_CANO, '12345678');
           assert.equal(env.KIS_ACNT_PRDT_CD, '01');
+          if (process.env.EXPECT_HTS !== undefined) {
+            assert.equal(env.KIS_HTS_ID, process.env.EXPECT_HTS || undefined);
+          }
         } else {
           assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_')));
         }
@@ -363,13 +374,14 @@ test('scripts/dev.ts uses machine auth file without invoking CLI and handles mac
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stderr, '');
     }
-    for (const mode of ['cli-ok', 'cli-json', 'cli-missing', 'cli-fail']) {
+    for (const mode of ['cli-ok', 'cli-kis-hts', 'cli-json', 'cli-missing', 'cli-fail']) {
       const failed = mode === 'cli-fail';
       const result = runDev({ MODE: mode, INFISICAL_AUTH_FILE: '',
         INFISICAL_STOCK_PROJECT_ID: ' custom-project ', INFISICAL_STOCK_PATH: ' /custom ',
         EXPECT_CLI_COUNT: failed ? '1' : '2', EXPECT_INJECTED: failed ? '0' : '1',
         EXPECT_PATHS: JSON.stringify(failed ? ['/kis'] : ['/kis', '/custom']),
-        EXPECT_DART: mode === 'cli-ok' ? 'fixture-dart' : undefined,
+        EXPECT_DART: mode === 'cli-ok' || mode === 'cli-kis-hts' ? 'fixture-dart' : undefined,
+        EXPECT_HTS: mode === 'cli-kis-hts' ? 'fixture-cli-hts' : mode === 'cli-ok' ? 'fixture-stock-hts' : '',
       });
       assert.equal(result.status, 0, result.stderr);
       if (!failed) assert.equal(result.stderr, '');
@@ -453,4 +465,351 @@ test('application CI scans the checkout and recent history before npm ci', () =>
     'npx --yes @infisical/cli@0.45.14 scan --no-git --redact --silent',
     'npx --yes @infisical/cli@0.45.14 scan --log-opts="-n 20" --redact --silent',
   ]);
+});
+
+test('optionalVariables에 KIS_HTS_ID가 포함되어 /kis·/stock 비밀 조회 시 안전 주입되고 프론트 webEnv에서는 차단된다', () => {
+  const hts = { secretKey: 'KIS_HTS_ID', secretValue: 'fixture-hts-user' };
+  for (const invalidValue of ['', ' ', ' lead', 'trail ', 'hts\nid', 'hts\0id', '*not found*']) {
+    const badEnv: NodeJS.ProcessEnv = {};
+    applyOptionalRecords(badEnv, [{ ...hts, secretValue: invalidValue }]);
+    assert.equal(badEnv.KIS_HTS_ID, undefined);
+  }
+
+  const envFromKis: NodeJS.ProcessEnv = {};
+  assert.equal(applyKisRecords(envFromKis, [...fullSecrets, hts]).ok, true);
+  assert.equal(envFromKis.KIS_HTS_ID, 'fixture-hts-user');
+
+  // 기존 환경변수가 이미 있으면 덮어쓰지 않음
+  applyOptionalRecords(envFromKis, [{ ...hts, secretValue: 'other-hts-user' }]);
+  assert.equal(envFromKis.KIS_HTS_ID, 'fixture-hts-user');
+
+  // scripts/dev.ts --realtime 실행 시 Universal Auth로 KIS_HTS_ID까지 먼저 불러온 뒤 KIS_WS_SESSION 부재 시 경고 후 서버 기동 및 webEnv KIS_HTS_ID 유입 차단 검증
+  const dir = mkdtempSync(join(tmpdir(), 'gon-dev-hts-realtime-'));
+  try {
+    const secretsDir = join(dir, '.secrets');
+    mkdirSync(secretsDir, { mode: 0o700 });
+    const authFile = join(secretsDir, 'infisical-dev.json');
+    writeFileSync(
+      authFile,
+      JSON.stringify({
+        clientId: 'fixture-client-id',
+        clientSecret: 'fixture-client-secret',
+        projectId: 'fixture-project-id',
+      }),
+      { mode: 0o600 },
+    );
+    const preload = join(dir, 'preload-hts.mjs');
+    writeFileSync(
+      preload,
+      `
+      import assert from 'node:assert/strict';
+      import cp from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { EventEmitter } from 'node:events';
+
+      const kisWithHts = ${JSON.stringify([...fullSecrets, hts, { secretKey: 'OPENDART_API_KEY', secretValue: 'fixture-dart' }])};
+      let approvalCalls = 0;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/login')) return Response.json({ accessToken: 'fixture-token' });
+        if (url.pathname.endsWith('/oauth2/Approval')) {
+          approvalCalls++;
+          const parsed = JSON.parse(String(init?.body ?? '{}'));
+          assert.equal(parsed.appkey, 'fixture-app');
+          assert.equal(parsed.secretkey, 'fixture-secret');
+          return Response.json({ approval_key: 'fixture-ws-approval-key' });
+        }
+        return Response.json({ secrets: kisWithHts });
+      };
+      cp.spawn = (command, args, options) => {
+        const env = options?.env ?? {};
+        if (args[1] === 'dev:server') {
+          assert.equal(env.KIS_HTS_ID, 'fixture-hts-user');
+          assert.equal(env.KIS_APP_KEY, 'fixture-app');
+          if (process.env.EXPECT_APPROVAL === '1') {
+            assert.equal(approvalCalls, 1);
+            assert.equal(env.KIS_WS_APPROVAL_KEY, 'fixture-ws-approval-key');
+          } else {
+            assert.equal(approvalCalls, 0);
+            assert.equal(env.KIS_WS_APPROVAL_KEY, undefined);
+          }
+        } else {
+          assert.equal(env.KIS_HTS_ID, undefined);
+          assert.ok(Object.keys(env).every(k => !k.startsWith('KIS_')));
+        }
+        console.log('CHILD ' + args[1]);
+        const child = new EventEmitter();
+        child.kill = () => true;
+        process.nextTick(() => child.emit('exit', 0));
+        return child;
+      };
+      syncBuiltinESMExports();
+      `,
+    );
+
+    const withSession = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', '--import', pathToFileURL(preload).href, 'scripts/dev.ts', '--realtime'],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          INFISICAL_AUTH_FILE: authFile,
+          EXPECT_APPROVAL: '1',
+          KIS_WS_SESSION: '{"date":"2026-12-03","open":"09:00","close":"15:30","verified":true}',
+        },
+      },
+    );
+    assert.equal(withSession.status, 0, withSession.stderr);
+    assert.match(withSession.stdout, /CHILD dev:server/);
+    assert.match(withSession.stdout, /CHILD dev:web/);
+    assert.doesNotMatch(withSession.stdout + withSession.stderr, /fixture-hts-user|fixture-ws-approval-key|fixture-secret/);
+
+    const withoutSession = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', '--import', pathToFileURL(preload).href, 'scripts/dev.ts', '--realtime'],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          INFISICAL_AUTH_FILE: authFile,
+          EXPECT_APPROVAL: '0',
+          KIS_WS_SESSION: '',
+        },
+      },
+    );
+    assert.equal(withoutSession.status, 0, withoutSession.stderr);
+    assert.match(withoutSession.stderr, /초기 WebSocket 접속키 발급을 건너뜁니다/);
+    assert.match(withoutSession.stdout, /CHILD dev:server/);
+    assert.match(withoutSession.stdout, /CHILD dev:web/);
+    assert.doesNotMatch(withoutSession.stdout + withoutSession.stderr, /fixture-hts-user|fixture-secret/);
+
+    // Astra m-5 (Universal Auth): 필수 4개 KIS 키가 이미 환경에 있고 /kis에는 KIS_HTS_ID가 없으나 /stock에 있을 때 --realtime 선택 조회로 채움
+    const preloadStockFallback = join(dir, 'preload-hts-stock-fallback.mjs');
+    writeFileSync(
+      preloadStockFallback,
+      `
+      import assert from 'node:assert/strict';
+      import cp from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { EventEmitter } from 'node:events';
+
+      const kisOnly = ${JSON.stringify(fullSecrets)};
+      const stockHts = [{ secretKey: 'KIS_HTS_ID', secretValue: 'fixture-stock-only-hts' }];
+      const queriedPaths = [];
+      let approvalCalls = 0;
+      globalThis.fetch = async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/login')) return Response.json({ accessToken: 'fixture-token' });
+        if (url.pathname.endsWith('/oauth2/Approval')) {
+          approvalCalls++;
+          return Response.json({ approval_key: 'fixture-ws-approval-key-2' });
+        }
+        const secretPath = url.searchParams.get('secretPath');
+        queriedPaths.push(secretPath);
+        if (secretPath === '/kis') return Response.json({ secrets: kisOnly });
+        return Response.json({ secrets: stockHts });
+      };
+      cp.spawn = (command, args, options) => {
+        const env = options?.env ?? {};
+        assert.deepEqual(queriedPaths, ['/kis', '/stock']);
+        if (args[1] === 'dev:server') {
+          assert.equal(env.KIS_HTS_ID, 'fixture-stock-only-hts');
+          assert.equal(approvalCalls, 1);
+          assert.equal(env.KIS_WS_APPROVAL_KEY, 'fixture-ws-approval-key-2');
+        } else {
+          assert.equal(env.KIS_HTS_ID, undefined);
+        }
+        console.log('CHILD ' + args[1]);
+        const child = new EventEmitter();
+        child.kill = () => true;
+        process.nextTick(() => child.emit('exit', 0));
+        return child;
+      };
+      syncBuiltinESMExports();
+      `,
+    );
+
+    const presetKisRealtime = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', '--import', pathToFileURL(preloadStockFallback).href, 'scripts/dev.ts', '--realtime'],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          INFISICAL_AUTH_FILE: authFile,
+          KIS_APP_KEY: 'fixture-app',
+          KIS_APP_SECRET: 'fixture-secret',
+          KIS_CANO: '12345678',
+          KIS_ACNT_PRDT_CD: '01',
+          KIS_HTS_ID: '',
+          KIS_WS_SESSION: '{"date":"2026-12-03","open":"09:00","close":"15:30","verified":true}',
+        },
+      },
+    );
+    assert.equal(presetKisRealtime.status, 0, presetKisRealtime.stderr);
+    assert.match(presetKisRealtime.stdout, /CHILD dev:server/);
+    assert.doesNotMatch(
+      presetKisRealtime.stdout + presetKisRealtime.stderr,
+      /fixture-stock-only-hts|fixture-ws-approval-key-2|fixture-secret/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R4 (Astra Minor 1): --realtime에서 기본 /kis 선택 조회가 실패(error/non-zero)하더라도 /stock 선택 조회가 독립 실행되어 KIS_HTS_ID가 정상 주입된다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gon-dev-hts-independent-stock-'));
+  try {
+    const secretsDir = join(dir, '.secrets');
+    mkdirSync(secretsDir, { mode: 0o700 });
+    const authFile = join(secretsDir, 'infisical-dev.json');
+    writeFileSync(
+      authFile,
+      JSON.stringify({
+        clientId: 'fixture-client-id',
+        clientSecret: 'fixture-client-secret',
+        projectId: 'fixture-project-id',
+      }),
+      { mode: 0o600 },
+    );
+
+    const preload = join(dir, 'preload-independent-stock.mjs');
+    writeFileSync(
+      preload,
+      `
+      import assert from 'node:assert/strict';
+      import cp from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { EventEmitter } from 'node:events';
+
+      const stockHts = [{ secretKey: 'KIS_HTS_ID', secretValue: 'fixture-independent-stock-hts' }];
+      const queriedPaths = [];
+      let approvalCalls = 0;
+
+      cp.spawnSync = (command, args) => {
+        assert.equal(command, 'infisical');
+        const secretPath = args[args.indexOf('--path') + 1];
+        queriedPaths.push('cli:' + secretPath);
+        if (secretPath === '/kis') {
+          if (process.env.KIS_FAIL_MODE === 'cli-error') {
+            return { status: null, stdout: '', stderr: 'private-kis-error', error: new Error('private-kis-spawn-err') };
+          }
+          return { status: 1, stdout: '', stderr: 'private-kis-denied' };
+        }
+        return { status: 0, stdout: JSON.stringify(stockHts), stderr: '' };
+      };
+
+      globalThis.fetch = async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/login')) return Response.json({ accessToken: 'fixture-token' });
+        if (url.pathname.endsWith('/oauth2/Approval')) {
+          approvalCalls++;
+          return Response.json({ approval_key: 'fixture-ws-approval-r4' });
+        }
+        const secretPath = url.searchParams.get('secretPath');
+        queriedPaths.push('http:' + secretPath);
+        if (secretPath === '/kis') {
+          if (process.env.KIS_FAIL_MODE === 'http-throw') {
+            throw new Error('private-kis-network-error');
+          }
+          return new Response('private-kis-forbidden', { status: 403 });
+        }
+        return Response.json({ secrets: stockHts });
+      };
+
+      cp.spawn = (command, args, options) => {
+        const env = options?.env ?? {};
+        const expectedPrefix = process.env.EXPECT_PREFIX;
+        assert.deepEqual(queriedPaths, [expectedPrefix + ':/kis', expectedPrefix + ':/stock']);
+        if (args[1] === 'dev:server') {
+          assert.equal(env.KIS_HTS_ID, 'fixture-independent-stock-hts');
+          assert.equal(approvalCalls, 1);
+          assert.equal(env.KIS_WS_APPROVAL_KEY, 'fixture-ws-approval-r4');
+        } else {
+          assert.equal(env.KIS_HTS_ID, undefined);
+          assert.equal(env.KIS_WS_APPROVAL_KEY, undefined);
+        }
+        console.log('CHILD ' + args[1]);
+        const child = new EventEmitter();
+        child.kill = () => true;
+        process.nextTick(() => child.emit('exit', 0));
+        return child;
+      };
+      syncBuiltinESMExports();
+      `,
+    );
+
+    const commonKisEnv = {
+      PATH: process.env.PATH,
+      HOME: dir,
+      KIS_APP_KEY: 'fixture-app',
+      KIS_APP_SECRET: 'fixture-secret',
+      KIS_CANO: '12345678',
+      KIS_ACNT_PRDT_CD: '01',
+      KIS_HTS_ID: '',
+      KIS_WS_SESSION: '{"date":"2026-12-03","open":"09:00","close":"15:30","verified":true}',
+    };
+
+    // 1) Universal Auth 경로: /kis가 403 또는 throw로 실패해도 /stock 독립 조회로 KIS_HTS_ID 주입
+    for (const failMode of ['http-403', 'http-throw']) {
+      const resHttp = spawnSync(
+        process.execPath,
+        ['--import', 'tsx', '--import', pathToFileURL(preload).href, 'scripts/dev.ts', '--realtime'],
+        {
+          encoding: 'utf8',
+          timeout: 10_000,
+          env: {
+            ...commonKisEnv,
+            INFISICAL_AUTH_FILE: authFile,
+            KIS_FAIL_MODE: failMode,
+            EXPECT_PREFIX: 'http',
+          },
+        },
+      );
+      assert.equal(resHttp.status, 0, resHttp.stderr);
+      assert.match(resHttp.stdout, /CHILD dev:server/);
+      assert.match(resHttp.stdout, /CHILD dev:web/);
+      assert.doesNotMatch(
+        resHttp.stdout + resHttp.stderr,
+        /fixture-independent-stock-hts|fixture-ws-approval-r4|private-kis|fixture-secret/,
+      );
+    }
+
+    // 2) Infisical CLI 경로: /kis CLI가 non-zero(status=1) 또는 error를 반환해도 /stock CLI가 독립 실행되어 KIS_HTS_ID 주입
+    for (const failMode of ['cli-nonzero', 'cli-error']) {
+      const resCli = spawnSync(
+        process.execPath,
+        ['--import', 'tsx', '--import', pathToFileURL(preload).href, 'scripts/dev.ts', '--realtime'],
+        {
+          encoding: 'utf8',
+          timeout: 10_000,
+          env: {
+            ...commonKisEnv,
+            INFISICAL_AUTH_FILE: '',
+            INFISICAL_CLIENT_ID: undefined,
+            INFISICAL_CLIENT_SECRET: undefined,
+            INFISICAL_PROJECT_ID: undefined,
+            KIS_FAIL_MODE: failMode,
+            EXPECT_PREFIX: 'cli',
+          },
+        },
+      );
+      assert.equal(resCli.status, 0, resCli.stderr);
+      assert.match(resCli.stdout, /CHILD dev:server/);
+      assert.match(resCli.stdout, /CHILD dev:web/);
+      assert.doesNotMatch(
+        resCli.stdout + resCli.stderr,
+        /fixture-independent-stock-hts|fixture-ws-approval-r4|private-kis|fixture-secret/,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -20,6 +20,47 @@ const sessions: ExchangeNotice[] = [
 ];
 export const isoDay = (day: string) => day.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
 export const isCalendarSnapshotFresh = (year: number) => year === 2026;
+export const CALENDAR_VERIFIED_THROUGH = '2026-12-31';
+export const CALENDAR_WARNING_DAYS = 30;
+
+export interface CalendarFreshnessStatus {
+  fresh: boolean;
+  daysRemaining: number;
+  warning: string | null;
+}
+
+/**
+ * 기준일(`YYYYMMDD` 또는 `YYYY-MM-DD`)에 대해 KRX 거래일 달력 스냅샷의 신선도와 연말 만료 임박 경고를 판정한다.
+ * - 미검증 연도(`!isCalendarSnapshotFresh(year)`)이면 `fresh: false`를 반환한다.
+ * - 만료일(`2026-12-31`)까지 `30일` 이내이면 `fresh: true`와 함께 `warning` 문구를 반환한다.
+ */
+export function checkCalendarFreshness(day: string): CalendarFreshnessStatus {
+  const iso = isoDay(day);
+  const year = Number(iso.slice(0, 4));
+  const dayMs = Date.parse(`${iso}T00:00:00Z`);
+  if (!Number.isInteger(year) || !Number.isFinite(dayMs) || !isCalendarSnapshotFresh(year)) {
+    return {
+      fresh: false,
+      daysRemaining: -1,
+      warning: `KRX 거래일 달력 스냅샷(${CALENDAR_VERIFIED_THROUGH} 기준)이 ${Number.isInteger(year) ? year : '해당'}년 거래일을 검증하지 못했습니다. 달력 갱신 전까지 자율 운용을 정지합니다.`,
+    };
+  }
+  const expiryMs = Date.parse(`${CALENDAR_VERIFIED_THROUGH}T00:00:00Z`);
+  const daysRemaining = Math.floor((expiryMs - dayMs) / 86_400_000);
+  if (daysRemaining <= CALENDAR_WARNING_DAYS) {
+    return {
+      fresh: true,
+      daysRemaining,
+      warning: `KRX 거래일 달력 스냅샷 만료(${CALENDAR_VERIFIED_THROUGH})가 ${Math.max(0, daysRemaining)}일 남았습니다. 연말 전 차기 연도 휴장일 스냅샷을 갱신하세요.`,
+    };
+  }
+  return {
+    fresh: true,
+    daysRemaining,
+    warning: null,
+  };
+}
+
 export const krxSessionNotice = (day: string) => sessions.find((s) => s.date === isoDay(day));
 export function isKrxTradingDay(day: string) {
   const iso = isoDay(day),
