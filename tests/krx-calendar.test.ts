@@ -1,5 +1,5 @@
 /**
- * 2022~2027 공식 KRX 연도별 휴장일 스냅샷, 2026→2027 연도 경계 및 2028 Fail-Closed 단위 테스트.
+ * 2022~2027 공식 KRX 연도별 휴장일 스냅샷, 2027 미발행 공지 특수일(2027-01-04 · 2027-11-18) Fail-Closed 및 2028 전환 단위 테스트.
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -29,7 +29,7 @@ import {
   verifyCalendar,
   verifyHistoricalCalendar,
 } from '../shared/krx-calendar.ts';
-import { krxHours } from '../shared/trading-policy.ts';
+import { afterCloseBuffer, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
 
 test('2022~2027 연도별 거래일 수(246/245/244/242/244/245), 주말 휴장 오기 0건 및 결정론 SHA-256 정합성을 만족한다', () => {
   assert.equal(KRX_HISTORICAL_MIN_YEAR, 2022);
@@ -91,7 +91,7 @@ test('2022~2027 연도별 거래일 수(246/245/244/242/244/245), 주말 휴장 
   assert.equal(KRX_HISTORICAL_CALENDAR_SHA256, computedSha);
 });
 
-test('2027년 공식 평일 휴장일 16일 전수 차단, 2026 휴장일 비오염, 평일 정상 개장일 및 수능일 비하드코딩을 검증한다', () => {
+test('2027년 공식 평일 휴장일 16일 전수 차단, 2026 휴장일 비오염 및 평일 개장일 판정이 정확하다', () => {
   const official2027Holidays = [
     '20270101', // 신정
     '20270208', // 설날 연휴
@@ -120,9 +120,9 @@ test('2027년 공식 평일 휴장일 16일 전수 차단, 2026 휴장일 비오
     assert.equal(isKrxHistoricalTradingDay(iso), false, `${iso}는 다년 휴장일이어야 합니다.`);
   }
 
-  // 2027년 평일 정상 개장일 및 2026년 전용 휴장일(0216·0217·0218·0525·0603·0924) 비오염 확인
+  // 2027년 평일 개장일 및 2026년 전용 휴장일(0216·0217·0218·0525·0603·0924) 비오염 확인
   const open2027Days = [
-    '20270104', // 첫 거래일
+    '20270104', // 첫 거래일(공지 필수 특수일)
     '20270216', // 2026년 설 연휴였으나 2027년은 화요일 정상 영업일
     '20270217', // 2026년 설날이었으나 2027년은 수요일 정상 영업일
     '20270218', // 2026년 설 연휴였으나 2027년은 목요일 정상 영업일
@@ -130,49 +130,104 @@ test('2027년 공식 평일 휴장일 16일 전수 차단, 2026 휴장일 비오
     '20270525', // 2026년 부처님오신날 대체공휴일이었으나 2027년은 화요일 정상 영업일
     '20270603', // 2026년 지방선거일이었으나 2027년은 목요일 정상 영업일
     '20270924', // 2026년 추석 연휴였으나 2027년은 금요일 정상 영업일
-    '20271118', // 수능 미확정: 평일 정상 거래일로 유지(하드코딩 금지)
+    '20271118', // 교육부 확정 2028학년도 수능일(거래일이나 공지 필수 특수일)
     '20271230', // 마지막 거래일
   ];
   for (const ymd of open2027Days) {
     const iso = `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
-    assert.equal(isKrxTradingDay(ymd), true, `${ymd}는 2027년 정상 거래일이어야 합니다.`);
-    assert.equal(isKrxTradingDay(iso), true, `${iso}는 2027년 정상 거래일이어야 합니다.`);
+    assert.equal(isKrxTradingDay(ymd), true, `${ymd}는 2027년 거래일이어야 합니다.`);
+    assert.equal(isKrxTradingDay(iso), true, `${iso}는 2027년 거래일이어야 합니다.`);
     assert.equal(isKrxHistoricalTradingDay(ymd), true);
   }
-
-  // 수능일(2027-11-18) 비하드코딩 원칙 검증
-  assert.equal(needsSessionNotice('2027-11-18'), false);
-  assert.equal(krxSessionNotice('2027-11-18'), undefined);
-  assert.deepEqual(krxHours('2027-11-18'), { open: '09:00', close: '15:30' });
 });
 
-test('2026→2027 연도 경계 verifyCalendar 거래일·특별장(2027-01-04 10:00~15:30) 공지 필수 조건을 검증한다', () => {
-  // 특별장 세션 확인 (2026 보존 + 2027-01-04 추가)
+test('2027-01-04(연초 개장일) 및 2027-11-18(교육부 확정 수능일)은 공지 미주입 시 Fail-Closed 차단되고 KRX 공지 주입 시 해당 시각으로 통과한다', () => {
+  // 1) 기존 확정된 2026 특별장은 내장 sessions에 보존
   assert.equal(needsSessionNotice('2026-01-02'), true);
   assert.equal(needsSessionNotice('2026-11-19'), true);
-  assert.equal(needsSessionNotice('2027-01-04'), true);
-  assert.equal(needsSessionNotice('20270104'), true);
+  assert.ok(krxSessionNotice('2026-01-02'));
+  assert.ok(krxSessionNotice('2026-11-19'));
   assert.deepEqual(krxHours('20260102'), { open: '10:00', close: '15:30' });
   assert.deepEqual(krxHours('20261119'), { open: '10:00', close: '16:30' });
-  assert.deepEqual(krxHours('20270104'), { open: '10:00', close: '15:30' });
-  assert.deepEqual(krxHours('2027-01-04'), { open: '10:00', close: '15:30' });
 
+  // 2) 2027-01-04 및 2027-11-18은 requiredNotices에 등록되지만 미발행 KRX 시간 공지는 기본 sessions에 넣지 않음
+  assert.equal(needsSessionNotice('2027-01-04'), true);
+  assert.equal(needsSessionNotice('20270104'), true);
+  assert.equal(needsSessionNotice('2027-11-18'), true);
+  assert.equal(needsSessionNotice('20271118'), true);
+  assert.equal(krxSessionNotice('2027-01-04'), undefined);
+  assert.equal(krxSessionNotice('20270104'), undefined);
+  assert.equal(krxSessionNotice('2027-11-18'), undefined);
+  assert.equal(krxSessionNotice('20271118'), undefined);
+
+  // 3) 연도 경계(20261228 ~ 20270105): 공지 미주입 시 5거래일 목록은 산출되나 verified === false (Fail-Closed)
   const expectedBoundaryDates = ['20261228', '20261229', '20261230', '20270104', '20270105'];
   assert.deepEqual(krxTradingDates('20261228', '20270105'), expectedBoundaryDates);
 
   const boundaryBars = expectedBoundaryDates.map((date) => ({ date, volume: 1_000 }));
-  const verifiedBoundary = verifyCalendar('20261228', '20270105', boundaryBars);
+  const unconfirmedBoundary = verifyCalendar('20261228', '20270105', boundaryBars);
+  assert.equal(unconfirmedBoundary.verified, false);
+  assert.deepEqual(unconfirmedBoundary.dates, expectedBoundaryDates);
+  assert.deepEqual(unconfirmedBoundary.mismatch, []);
+
+  // 2027-01-04 공지 미주입 시 15:40 및 18:00 장후 마감 완료 판정(afterCloseBuffer)도 Fail-Closed 차단
+  assert.equal(afterCloseBuffer('20270104', Date.parse('2027-01-04T15:40:00+09:00')), false);
+  assert.equal(afterCloseBuffer('2027-01-04', Date.parse('2027-01-04T18:00:00+09:00')), false);
+
+  // 2027-01-04 KRX 공식 공지(10:00~15:30) 주입 시 verifyCalendar === true 및 15:40 장후 버퍼 통과
+  const jan4Notice: ExchangeNotice = {
+    date: '2027-01-04',
+    open: '10:00',
+    close: '15:30',
+    source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+  };
+  const verifiedBoundary = verifyCalendar('20261228', '20270105', boundaryBars, (day) =>
+    day === '2027-01-04' ? jan4Notice : krxSessionNotice(day),
+  );
   assert.equal(verifiedBoundary.verified, true);
   assert.deepEqual(verifiedBoundary.dates, expectedBoundaryDates);
   assert.deepEqual(verifiedBoundary.mismatch, []);
-
-  // 2027-01-04 특별 개장 공지가 누락되면 Fail-Closed(verified: false)
-  const missingJan4Notice = verifyCalendar('20261228', '20270105', boundaryBars, (day) =>
-    day === '2027-01-04' ? undefined : krxSessionNotice(day),
+  assert.deepEqual(krxHours('2027-01-04', jan4Notice), { open: '10:00', close: '15:30' });
+  assert.equal(
+    afterCloseBuffer('20270104', Date.parse('2027-01-04T15:39:59+09:00'), jan4Notice),
+    false,
   );
-  assert.equal(missingJan4Notice.verified, false);
-  assert.deepEqual(missingJan4Notice.dates, expectedBoundaryDates);
-  assert.deepEqual(missingJan4Notice.mismatch, []);
+  assert.equal(
+    afterCloseBuffer('20270104', Date.parse('2027-01-04T15:40:00+09:00'), jan4Notice),
+    true,
+  );
+
+  // 4) 2027-11-18(2028학년도 수능일): 공지 미주입 시 verifyCalendar === false 및 15:40 장후 완료 거짓 통과 차단
+  const csatBars = [{ date: '20271118', volume: 1_000 }];
+  assert.equal(verifyCalendar('20271118', '20271118', csatBars).verified, false);
+  assert.equal(afterCloseBuffer('20271118', Date.parse('2027-11-18T15:40:00+09:00')), false);
+  assert.equal(afterCloseBuffer('2027-11-18', Date.parse('2027-11-18T18:00:00+09:00')), false);
+
+  // 2027-11-18 KRX 공식 공지(10:00~16:30) 주입 시 verifyCalendar === true 및 16:40(16:30+10분) 기준 판정
+  const csatNotice: ExchangeNotice = {
+    date: '2027-11-18',
+    open: '10:00',
+    close: '16:30',
+    source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+  };
+  const verifiedCsat = verifyCalendar('20271118', '20271118', csatBars, (day) =>
+    day === '2027-11-18' ? csatNotice : krxSessionNotice(day),
+  );
+  assert.equal(verifiedCsat.verified, true);
+  assert.deepEqual(krxHours('2027-11-18', csatNotice), { open: '10:00', close: '16:30' });
+  assert.equal(
+    afterCloseBuffer('20271118', Date.parse('2027-11-18T15:40:00+09:00'), csatNotice),
+    false,
+    '수능일 10:00~16:30 공지 주입 시 15:40 장후 완료는 반드시 거부되어야 합니다.',
+  );
+  assert.equal(
+    afterCloseBuffer('20271118', Date.parse('2027-11-18T16:39:59+09:00'), csatNotice),
+    false,
+  );
+  assert.equal(
+    afterCloseBuffer('20271118', Date.parse('2027-11-18T16:40:00+09:00'), csatNotice),
+    true,
+  );
 });
 
 test('2022~2025 주요 임시공휴일·선거일 휴장 및 인접 거래일 판정이 정확하다', () => {

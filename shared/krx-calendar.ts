@@ -42,8 +42,14 @@ const INTERNAL_KRX_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySet<string>
 });
 
 // Keep the required dates even when the exchange notice itself is unavailable.
-// 2027년 수능일(2028학년도 수능)은 교육부 시행기본계획 미확정이므로 하드코딩하지 않고 확정 전 KRX_EXCHANGE_NOTICE를 활용한다.
-const requiredNotices: readonly string[] = Object.freeze(['2026-01-02', '2026-11-19', '2027-01-04']);
+// - 2027-01-04(연초 개장일) 및 2027-11-18(교육부 2025-06-01 확정 2028학년도 수능일)은 KRX 공식 시간 변경 공지가
+//   아직 발행되지 않았으므로 requiredNotices에만 등록하고 기본 sessions에는 포함하지 않는다(공지 미주입 시 Fail-Closed).
+const requiredNotices: readonly string[] = Object.freeze([
+  '2026-01-02',
+  '2026-11-19',
+  '2027-01-04',
+  '2027-11-18',
+]);
 export const isoDay = (day: string) => day.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
 export const needsSessionNotice = (iso: string) => requiredNotices.includes(isoDay(iso));
 
@@ -55,7 +61,6 @@ const sessions: readonly ExchangeNotice[] = Object.freeze([
     close: '16:30',
     source: 'https://kind.krx.co.kr/external/2026/11/05/000141/20261105000216/99303.htm',
   }),
-  Object.freeze({ date: '2027-01-04', open: '10:00', close: '15:30', source: calendarSource }),
 ]);
 
 interface ParsedCalendarDay {
@@ -183,6 +188,22 @@ export function krxTradingDates(from: string, to: string): string[] {
   return dates;
 }
 
+function hasValidSessionNotice(
+  day: string,
+  notice: (day: string) => ExchangeNotice | undefined,
+): boolean {
+  const resolved = notice(day);
+  return Boolean(
+    resolved &&
+      resolved.date === day &&
+      /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(resolved.open) &&
+      /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(resolved.close) &&
+      resolved.open < resolved.close &&
+      typeof resolved.source === 'string' &&
+      resolved.source.startsWith('https://'),
+  );
+}
+
 export function verifyCalendar(
   from: string,
   to: string,
@@ -202,7 +223,7 @@ export function verifyCalendar(
     expected.size > 0 &&
     Boolean(start && end && areAllOperationalYearsFresh(start.year, end.year)) &&
     requiredNotices.every(
-      (day) => !start || !end || day < start.iso || day > end.iso || notice(day)?.date === day,
+      (day) => !start || !end || day < start.iso || day > end.iso || hasValidSessionNotice(day, notice),
     ) &&
     mismatch.length === 0;
   return { dates: [...expected], mismatch, verified };

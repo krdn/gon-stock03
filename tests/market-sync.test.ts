@@ -33,12 +33,41 @@ test('reference volume, missing special notice, snapshot expiry and 2026→2027 
     ['20261119'],
   );
 
-  // 2026-12-28 ~ 2027-01-05 연도 경계: 2026-12-31 연말휴장일 및 2027-01-01 신정 제외, 2027-01-04 특별 개장 공지 필수
+  // 2026-12-28 ~ 2027-01-05 연도 경계: 2026-12-31 연말휴장일 및 2027-01-01 신정 제외, 2027-01-04 공지 미주입 시 Fail-Closed
   const boundaryDates = krxTradingDates('20261228', '20270105');
   assert.deepEqual(boundaryDates, ['20261228', '20261229', '20261230', '20270104', '20270105']);
   const boundaryBars = boundaryDates.map((date) => ({ date, volume: 1 }));
-  assert.equal(verifyCalendar('20261228', '20270105', boundaryBars).verified, true);
-  assert.equal(verifyCalendar('20261228', '20270105', boundaryBars, () => undefined).verified, false);
+  assert.equal(verifyCalendar('20261228', '20270105', boundaryBars).verified, false);
+  const jan4Notice = {
+    date: '2027-01-04',
+    open: '10:00',
+    close: '15:30',
+    source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+  };
+  assert.equal(
+    verifyCalendar('20261228', '20270105', boundaryBars, (day) =>
+      day === '2027-01-04' ? jan4Notice : krxSessionNotice(day),
+    ).verified,
+    true,
+  );
+
+  // 2027-11-18(2028학년도 수능일): 공지 미주입 시 Fail-Closed, KRX 공지 주입 시 verified === true
+  const csatDates = krxTradingDates('20271117', '20271119');
+  assert.deepEqual(csatDates, ['20271117', '20271118', '20271119']);
+  const csatBars = csatDates.map((date) => ({ date, volume: 1 }));
+  assert.equal(verifyCalendar('20271117', '20271119', csatBars).verified, false);
+  const csatNotice = {
+    date: '2027-11-18',
+    open: '10:00',
+    close: '16:30',
+    source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+  };
+  assert.equal(
+    verifyCalendar('20271117', '20271119', csatBars, (day) =>
+      day === '2027-11-18' ? csatNotice : krxSessionNotice(day),
+    ).verified,
+    true,
+  );
 
   // 2028년 범위 진입 시 Fail-Closed
   assert.equal(verifyCalendar('20271228', '20280105', boundaryBars).verified, false);
@@ -295,7 +324,29 @@ test('2026-12-28 ~ 2027-01-05 year-boundary sync verifies candidate trading days
     seedCandidateReport('2026-12-28', '000660');
     seedCandidateReport('2026-12-24', '035420');
 
-    // 1) 기본 공지(2026-11-19 및 2027-01-04 모두 포함)에서 연도 경계 동기화 passed
+    // 1) 공지 미주입 상태에서 2027-01-04 15:45 KST 당일 동기화는 BEFORE_CLOSE_BUFFER로 스킵되고,
+    //    익일(2027-01-05) 동기화도 2027-01-04 공지 부재로 Fail-Closed(calendarVerified=false, unverified)
+    t.mock.timers.setTime(new Date('2027-01-04T15:45:00+09:00').getTime());
+    const unconfirmedJan4 = sync.start({ targetDate: '20270104', includeMaster: false, limit: 1 });
+    assert.equal(unconfirmedJan4.code, 200);
+    assert.equal(unconfirmedJan4.body.reasonCode, 'BEFORE_CLOSE_BUFFER');
+
+    t.mock.timers.setTime(new Date('2027-01-06T10:00:00+09:00').getTime());
+    assert.equal(sync.start({ targetDate: '20270105', includeMaster: false, limit: 1 }).code, 202);
+    await sync.waitForIdle();
+    assert.equal(sync.inventory(1).latest!.calendarVerified, false);
+    assert.equal(store.dailyRuns(1)[0].quality.state, 'unverified');
+
+    // 2) 2027-01-04 KRX 공식 공지(10:00~15:30) 주입 시 연도 경계(2026-12-28 후보 포함) 동기화 passed
+    const jan4Notice = {
+      date: '2027-01-04',
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+    };
+    const jan4Mock = t.mock.method(market, 'noticeFor', (day: string) =>
+      day === '2027-01-04' ? jan4Notice : krxSessionNotice(day),
+    );
     assert.equal(sync.start({ targetDate: '20270105', includeMaster: false, limit: 3 }).code, 202);
     await sync.waitForIdle();
     const boundaryRun = sync.inventory(1).latest!;
@@ -303,20 +354,38 @@ test('2026-12-28 ~ 2027-01-05 year-boundary sync verifies candidate trading days
     assert.equal(boundaryRun.calendarVerified, true);
     assert.equal(boundaryRun.summary.tier1, 3); // 069500, 229200, 000660 (2026-12-28 후보 포함, 035420 제외)
     assert.deepEqual(boundaryRun.summary.omitted, []);
-    const boundaryDaily = store.dailyRuns(3);
-    assert.ok(boundaryDaily.every((r) => r.quality.state === 'passed'));
+    assert.ok(store.dailyRuns(3).every((r) => r.quality.state === 'passed'));
+    jan4Mock.mock.restore();
 
-    // 2) 2027-01-04 특별 개장 공지만 누락시켜도 Fail-Closed(calendarVerified=false, unverified)
-    const noticeMock = t.mock.method(market, 'noticeFor', (day: string) =>
-      day === '2027-01-04' ? undefined : krxSessionNotice(day),
-    );
-    assert.equal(sync.start({ targetDate: '20270105', includeMaster: false, limit: 1 }).code, 202);
+    // 3) 2027-11-18(2028학년도 수능일): 공지 미주입 시 15:45 당일 동기화 차단 및 익일 unverified,
+    //    10:00~16:30 공지 주입 시 익일 동기화 passed
+    t.mock.timers.setTime(new Date('2027-11-18T15:45:00+09:00').getTime());
+    const unconfirmedCsat = sync.start({ targetDate: '20271118', includeMaster: false, limit: 1 });
+    assert.equal(unconfirmedCsat.code, 200);
+    assert.equal(unconfirmedCsat.body.reasonCode, 'BEFORE_CLOSE_BUFFER');
+
+    t.mock.timers.setTime(new Date('2027-11-19T10:00:00+09:00').getTime());
+    assert.equal(sync.start({ targetDate: '20271118', includeMaster: false, limit: 1 }).code, 202);
     await sync.waitForIdle();
     assert.equal(sync.inventory(1).latest!.calendarVerified, false);
     assert.equal(store.dailyRuns(1)[0].quality.state, 'unverified');
-    noticeMock.mock.restore();
 
-    // 3) 2028년 진입 시 스냅샷 만료로 Fail-Closed(calendarVerified=false, unverified)
+    const csatNotice = {
+      date: '2027-11-18',
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+    };
+    const csatMock = t.mock.method(market, 'noticeFor', (day: string) =>
+      day === '2027-11-18' ? csatNotice : krxSessionNotice(day),
+    );
+    assert.equal(sync.start({ targetDate: '20271118', includeMaster: false, limit: 1 }).code, 202);
+    await sync.waitForIdle();
+    assert.equal(sync.inventory(1).latest!.calendarVerified, true);
+    assert.equal(store.dailyRuns(1)[0].quality.state, 'passed');
+    csatMock.mock.restore();
+
+    // 4) 2028년 진입 시 스냅샷 만료로 Fail-Closed(calendarVerified=false, unverified)
     t.mock.timers.setTime(new Date('2028-01-06T10:00:00+09:00').getTime());
     assert.equal(sync.start({ targetDate: '20280105', includeMaster: false, limit: 1 }).code, 202);
     await sync.waitForIdle();

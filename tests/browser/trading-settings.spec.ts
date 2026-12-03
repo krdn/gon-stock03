@@ -543,6 +543,10 @@ test('매매 설정 4탭 WAI-ARIA 도움말의 키보드 로빙·Escape 포커�
     await expect(region.locator('[role="tabpanel"]').nth(0)).toBeHidden();
     await expect(region.locator('[role="tabpanel"]').nth(1)).toBeVisible();
 
+    await page.keyboard.press('ArrowRight');
+    await expect(tabs.nth(2)).toBeFocused();
+    await expect(region).toContainText('내장 공휴일 스냅샷은 2026~2027년 기준');
+
     await page.keyboard.press('End');
     await expect(tabs.nth(3)).toBeFocused();
     await expect(tabs.nth(3)).toHaveAttribute('aria-selected', 'true');
@@ -795,15 +799,19 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await page.getByLabel('실행일 (KST)').fill('2027-03-01');
   await expect(preflight).toContainText('2027년 KRX 휴장일(공휴일)');
 
-  // 과거일 + 특별 개장일(2026-11-19 10:00~16:30) 및 2027 첫 개장일 특별 개장일(2027-01-04 10:00~15:30)
+  // 과거일 + 확정 특별 개장일(2026-11-19 10:00~16:30) 및 2027 미발행 공지 특수일(2027-01-04 · 2027-11-18) 공지 확인 유도
   await page.getByLabel('실행일 (KST)').fill('2026-11-19');
   await expect(preflight).toContainText('특별 개장일(2026-11-19)');
   await expect(preflight).toContainText('10:00~16:30 KST');
   await expect(preflight).toContainText('과거 실행일 경고');
 
   await page.getByLabel('실행일 (KST)').fill('2027-01-04');
-  await expect(preflight).toContainText('특별 개장일(2027-01-04)');
-  await expect(preflight).toContainText('10:00~15:30 KST');
+  await expect(preflight).toContainText('특별 개장일(2027-01-04) — 공식 정규장 공지를 확인해 입력하세요.');
+  await expect(preflight).toContainText('특별 개장일(2027-01-04) 공식 정규장 공지 미입력');
+
+  await page.getByLabel('실행일 (KST)').fill('2027-11-18');
+  await expect(preflight).toContainText('특별 개장일(2027-11-18) — 공식 정규장 공지를 확인해 입력하세요.');
+  await expect(preflight).toContainText('특별 개장일(2027-11-18) 공식 정규장 공지 미입력');
 
   // 2027년 정규 거래일(2027-05-10 월)
   await page.getByLabel('실행일 (KST)').fill('2027-05-10');
@@ -818,7 +826,11 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await expect(page).toHaveURL(/\/settings\/trading\/once\/2$/);
   await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
   await expect(page.locator('p.muted', { hasText: '2026~2027년 KRX 스냅샷' })).toBeVisible();
-  await expect(page.locator('p.muted', { hasText: '2027년 1월 4일(10:00~15:30)' })).toBeVisible();
+  await expect(
+    page.locator('p.muted', {
+      hasText: '2027년 연초 개장일(2027-01-04)과 수능일(2027-11-18)은 KRX 공식 시간 공지를 확인해',
+    }),
+  ).toBeVisible();
   await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
 
   // 2단계: 공통 한도 Math.min 실효 상한 + validOncePolicy 세부 위반(limitPrice > maxAmount) + 안전 프리셋 & 기본값 복원
@@ -1394,13 +1406,16 @@ test('불가능 날짜(2026-02-30) RangeError 방어·serverNow 상한 가드·�
   await page.getByLabel('종료 (KST)').fill('2026-09-25T15:00');
   await expect(preflight).toContainText('모두 2026년 KRX 공휴일입니다');
 
-  // 2026→2027 연도 경계 연휴(2026-12-31 연말휴장일 + 2027-01-01 신정)만 걸치는 기간 vs 2027-01-04 특별 개장일 포함 기간
+  // 2026→2027 연도 경계 연휴(2026-12-31 + 2027-01-01), 미공지 특수일(2027-01-04) 경고 및 확정 거래일(2027-01-05) 교집합
   await page.getByLabel('시작 (KST)').fill('2026-12-31T09:00');
   await page.getByLabel('종료 (KST)').fill('2027-01-01T15:00');
   await expect(preflight).toContainText('모두 2026~2027년 KRX 공휴일입니다');
 
   await page.getByLabel('종료 (KST)').fill('2027-01-04T15:00');
-  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2027-01-04 10:00~15:00 KST · 연휴·공휴일 이후 거래일 포함)');
+  await expect(preflight).toContainText('특별 개장일(2027-01-04) 공식 정규장 공지 미입력');
+
+  await page.getByLabel('종료 (KST)').fill('2027-01-05T15:00');
+  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2027-01-05 09:00~15:00 KST · 연휴·공휴일 이후 거래일 포함)');
 
   expect(pageErrors).toEqual([]);
 });

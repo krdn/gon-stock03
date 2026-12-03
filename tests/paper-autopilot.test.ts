@@ -6363,10 +6363,10 @@ test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQL
 });
 
 // ============================================================================
-// 2026→2027 연도 경계 무중단 이월 전환(2026-12-30 마감 → 2027-01-04 특별 개장 10:00~15:30) 및 2028 Fail-Closed
+// 2026→2027 연도 경계 이월 전환(미공지 특수일 장후 마감 Fail-Closed · 공지 주입 시 통과 · 2028 calendar_stale)
 // ============================================================================
 
-test('2026-12-30 마감 후 2027-01-04 첫 거래일(10:00~15:30 특별 개장) 기준자산 승계·정상 가동·2027-12-01 경고·2028-01-03 calendar_stale 정지를 검증한다', async (t) => {
+test('2026-12-30 마감 후 2027-01-04 기준자산 승계, 미공지 특수일(2027-01-04·2027-11-18) 15:40 장후 마감 차단, 공지 주입 시 통과 및 2028-01-03 calendar_stale 정지를 검증한다', async (t) => {
   const h = createMockAutopilotHarness({
     t,
     initialNow: Date.parse('2027-01-04T10:05:00+09:00'),
@@ -6408,6 +6408,28 @@ test('2026-12-30 마감 후 2027-01-04 첫 거래일(10:00~15:30 특별 개장) 
   const realtime = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
   const market = new MarketData(h.store, h.kis, fetch, () => false);
   const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+
+  // 1) 공지 미주입 PaperAutopilot은 2027-01-04 및 2027-11-18 15:45 KST에도 거짓 장후 마감을 수행하지 않음(null 반환)
+  const autopilotNoNotice = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+  try {
+    h.setNow(Date.parse('2027-01-04T15:45:00+09:00'));
+    assert.equal(await autopilotNoNotice.runPostCloseIfDue('2027-01-04'), null);
+    h.setNow(Date.parse('2027-11-18T15:45:00+09:00'));
+    assert.equal(await autopilotNoNotice.runPostCloseIfDue('2027-11-18'), null);
+  } finally {
+    autopilotNoNotice.close();
+  }
+
+  // 2) 2027-01-04 KRX 공식 공지(10:00~15:30) 주입 시 가동·장후 마감·2027-12-01 경고·2028-01-03 정지 검증
+  h.setNow(Date.parse('2027-01-04T10:05:00+09:00'));
   const autopilot = new PaperAutopilot({
     store: h.store,
     kis: h.kis,
@@ -6416,6 +6438,12 @@ test('2026-12-30 마감 후 2027-01-04 첫 거래일(10:00~15:30 특별 개장) 
     sync,
     dedicatedRun: false,
     now: h.now,
+    notice: {
+      date: '2027-01-04',
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+    },
   });
 
   try {

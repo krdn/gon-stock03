@@ -439,6 +439,11 @@ export function evaluateOncePreflight(
   const rawBounds = validDate ? sessionBounds(terms.date, policy.session, policy.exchangeNotice) : null;
   const bounds =
     rawBounds && Number.isFinite(rawBounds.start) && Number.isFinite(rawBounds.end) ? rawBounds : null;
+  const unconfirmedSpecialDay =
+    validDate &&
+    needsSessionNotice(terms.date) &&
+    policy.exchangeNotice?.date !== terms.date &&
+    !krxSessionNotice(terms.date);
   if (!validDate) {
     items.push({
       id: 'once-session',
@@ -454,6 +459,13 @@ export function evaluateOncePreflight(
       label: 'KRX 교집합 시간창',
       severity: 'block',
       detail: `실효 교집합 시간창 없음 — 설정(${policy.session.open}~${policy.session.close})과 공식 정규장(${official.open}~${official.close} KST)이 겹치지 않거나 주말입니다.`,
+    });
+  } else if (unconfirmedSpecialDay) {
+    items.push({
+      id: 'once-session',
+      label: 'KRX 교집합 시간창',
+      severity: 'warn',
+      detail: `특별 개장일(${terms.date}) 공식 정규장 공지 미입력 — KRX 시간 공지를 직접 입력하기 전까지 평시 09:00~15:30 KST를 확정 시간창으로 간주하지 않습니다.`,
     });
   } else {
     const effOpen = kstFromMs(bounds.start).slice(11, 16);
@@ -747,6 +759,7 @@ export function evaluateStrategyPreflight(
 
       type OverlapSlot = { date: string; start: number; end: number };
       let firstTradingDayOverlap: OverlapSlot | null = null;
+      let firstUnconfirmedNoticeOverlap: OverlapSlot | null = null;
       let firstUnknownOverlap: OverlapSlot | null = null;
       let firstHolidayOverlap: OverlapSlot | null = null;
       const holidayYears = new Set<number>();
@@ -763,8 +776,16 @@ export function evaluateStrategyPreflight(
           if (!isCalendarSnapshotFresh(matchedYear)) {
             if (!firstUnknownOverlap) firstUnknownOverlap = slot;
           } else if (isKrxTradingDay(date)) {
-            firstTradingDayOverlap = slot;
-            break;
+            const missingSpecialNotice =
+              needsSessionNotice(date) &&
+              policy.exchangeNotice?.date !== date &&
+              !krxSessionNotice(date);
+            if (missingSpecialNotice) {
+              if (!firstUnconfirmedNoticeOverlap) firstUnconfirmedNoticeOverlap = slot;
+            } else {
+              firstTradingDayOverlap = slot;
+              break;
+            }
           } else {
             holidayYears.add(matchedYear);
             if (!firstHolidayOverlap) {
@@ -776,7 +797,10 @@ export function evaluateStrategyPreflight(
 
       if (firstTradingDayOverlap) {
         const slot = `${firstTradingDayOverlap.date} ${kstFromMs(firstTradingDayOverlap.start).slice(11, 16)}~${kstFromMs(firstTradingDayOverlap.end).slice(11, 16)} KST`;
-        const specialNotice = krxSessionNotice(firstTradingDayOverlap.date);
+        const specialNotice =
+          policy.exchangeNotice?.date === firstTradingDayOverlap.date
+            ? policy.exchangeNotice
+            : krxSessionNotice(firstTradingDayOverlap.date);
         const extraNote = firstHolidayOverlap
           ? ' · 연휴·공휴일 이후 거래일 포함'
           : specialNotice
@@ -787,6 +811,13 @@ export function evaluateStrategyPreflight(
           label: '계약 기간 · KRX 교집합 세션',
           severity: 'ok',
           detail: `기간 ${durationText} · 향후 평일 KRX 교집합 확인 (${slot}${extraNote})`,
+        });
+      } else if (firstUnconfirmedNoticeOverlap) {
+        items.push({
+          id: 'strategy-window',
+          label: '계약 기간 · KRX 교집합 세션',
+          severity: 'warn',
+          detail: `기간 ${durationText} · 특별 개장일(${firstUnconfirmedNoticeOverlap.date}) 공식 정규장 공지 미입력 — KRX 공지 시각을 확인해 직접 입력하세요.`,
         });
       } else if (firstUnknownOverlap) {
         const slot = `${firstUnknownOverlap.date} ${kstFromMs(firstUnknownOverlap.start).slice(11, 16)}~${kstFromMs(firstUnknownOverlap.end).slice(11, 16)} KST`;
