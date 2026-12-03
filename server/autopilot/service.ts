@@ -176,6 +176,8 @@ export class PaperAutopilot {
   private supervisorFailureCount = 0;
   private nextSupervisorRetryAtMs = -Infinity;
   private supervisorTimer?: ReturnType<typeof setInterval>;
+  private pendingPersistenceTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
   private supervisorRunning = false;
   private inFlightSignalKeys = new Set<string>();
   private shadowRecordedKeys = new Set<string>();
@@ -292,91 +294,150 @@ export class PaperAutopilot {
           this.pendingEvents.shift();
         }
         this.pendingEvents.push({ account, event });
+        this.schedulePendingPersistenceFlush();
       }
       // 이벤트 기록 실패로 보호·정지 동작이 중단되지 않도록 격리
     }
   }
 
-  /**
-   * 직전 정지·감시 경로에서 `SQLITE_BUSY` 잠금 경합으로 보류된 DB 영속화 작업이 남아 있으면
-   * 잠금이 해제된 다음 틱·호출에서 순서대로 완료한다. 여전히 잠금 중이면 예외 없이 보류 상태를 유지한다.
-   */
-  private tryFlushPendingPersistence(): void {
-    if (
-      this.pendingBaselinePersist.size === 0 &&
-      this.pendingPostOpenRecheck.size === 0 &&
-      this.pendingArmedStatePersist === null &&
-      this.pendingEvents.length === 0
-    ) {
+  private hasPendingPersistence(): boolean {
+    return (
+      this.pendingBaselinePersist.size > 0 ||
+      this.pendingPostOpenRecheck.size > 0 ||
+      this.pendingArmedStatePersist !== null ||
+      this.pendingEvents.length > 0
+    );
+  }
+
+  private stopPendingPersistenceTimer(): void {
+    if (this.pendingPersistenceTimer !== undefined) {
+      clearTimeout(this.pendingPersistenceTimer);
+      this.pendingPersistenceTimer = undefined;
+    }
+  }
+
+  private schedulePendingPersistenceFlush(): void {
+    if (this.closed || !this.hasPendingPersistence()) {
+      this.stopPendingPersistenceTimer();
       return;
     }
-    this.store.withBusyTimeoutCap(50, () => {
-      for (const [key, recheck] of [...this.pendingPostOpenRecheck.entries()]) {
-        try {
-          const existing = this.store.autopilotBaselineState(recheck.account, recheck.day);
-          if (existing?.unverified === true) {
+    if (this.pendingPersistenceTimer !== undefined) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingPersistenceTimer = undefined;
+      if (this.closed) {
+        return;
+      }
+      this.tryFlushPendingPersistence();
+    }, 60);
+    timer.unref?.();
+    this.pendingPersistenceTimer = timer;
+  }
+
+  /**
+   * 직전 정지·감시 경로에서 `SQLITE_BUSY` 잠금 경합으로 보류된 DB 영속화 작업이 남아 있으면
+   * 잠금이 해제된 재시도 타이머·다음 틱·조회 또는 `close()` 종료 시점에 순서대로 완료한다.
+   * 여전히 잠금 중이면 예외 없이 보류 상태를 유지한다.
+   */
+  private tryFlushPendingPersistence(options?: { stopOnBusy?: boolean }): void {
+    if (!this.hasPendingPersistence()) {
+      this.stopPendingPersistenceTimer();
+      return;
+    }
+    const stopOnBusy = options?.stopOnBusy ?? true;
+    let hitBusy = false;
+    try {
+      this.store.withBusyTimeoutCap(50, () => {
+        for (const [key, recheck] of [...this.pendingPostOpenRecheck.entries()]) {
+          try {
+            const existing = this.store.autopilotBaselineState(recheck.account, recheck.day);
+            if (existing?.unverified === true) {
+              this.inMemoryUnverifiedKeys.add(key);
+              this.pendingPostOpenRecheck.delete(key);
+              continue;
+            }
+            if (
+              !this.inMemoryUnverifiedKeys.has(key) &&
+              this.resolveVerifiedOpeningBaseline(recheck.account, recheck.day) !== null
+            ) {
+              this.pendingPostOpenRecheck.delete(key);
+              continue;
+            }
+            const reason =
+              recheck.reasonOverride ??
+              'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.';
+            const updatedAt = new Date(recheck.atMs).toISOString();
             this.inMemoryUnverifiedKeys.add(key);
+            this.pendingBaselinePersist.set(key, {
+              account: recheck.account,
+              day: recheck.day,
+              reason,
+              updatedAt,
+            });
             this.pendingPostOpenRecheck.delete(key);
-            continue;
+          } catch (err) {
+            if (isSqliteBusyError(err)) {
+              hitBusy = true;
+              if (stopOnBusy) return;
+            }
           }
-          if (
-            !this.inMemoryUnverifiedKeys.has(key) &&
-            this.resolveVerifiedOpeningBaseline(recheck.account, recheck.day) !== null
-          ) {
-            this.pendingPostOpenRecheck.delete(key);
-            continue;
+        }
+
+        for (const [key, item] of [...this.pendingBaselinePersist.entries()]) {
+          try {
+            this.store.saveAutopilotBaselineState(item.account, item.day, {
+              unverified: true,
+              preOpenVerified: false,
+              reason: item.reason,
+              updatedAt: item.updatedAt,
+            });
+            this.pendingBaselinePersist.delete(key);
+          } catch (err) {
+            if (isSqliteBusyError(err)) {
+              hitBusy = true;
+              if (stopOnBusy) return;
+            }
           }
-          const reason =
-            recheck.reasonOverride ??
-            'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.';
-          const updatedAt = new Date(recheck.atMs).toISOString();
-          this.inMemoryUnverifiedKeys.add(key);
-          this.pendingBaselinePersist.set(key, {
-            account: recheck.account,
-            day: recheck.day,
-            reason,
-            updatedAt,
-          });
-          this.pendingPostOpenRecheck.delete(key);
-        } catch {
-          return;
         }
-      }
 
-      for (const [key, item] of [...this.pendingBaselinePersist.entries()]) {
-        try {
-          this.store.saveAutopilotBaselineState(item.account, item.day, {
-            unverified: true,
-            preOpenVerified: false,
-            reason: item.reason,
-            updatedAt: item.updatedAt,
-          });
-          this.pendingBaselinePersist.delete(key);
-        } catch {
-          return;
+        if (this.pendingArmedStatePersist !== null) {
+          try {
+            const target = this.pendingArmedStatePersist;
+            this.store.setAutopilotArmedState(target.armed, target.armedAt);
+            this.pendingArmedStatePersist = null;
+          } catch (err) {
+            if (isSqliteBusyError(err)) {
+              hitBusy = true;
+              if (stopOnBusy) return;
+            }
+          }
         }
-      }
 
-      if (this.pendingArmedStatePersist !== null) {
-        try {
-          const target = this.pendingArmedStatePersist;
-          this.store.setAutopilotArmedState(target.armed, target.armedAt);
-          this.pendingArmedStatePersist = null;
-        } catch {
-          return;
+        while (this.pendingEvents.length > 0) {
+          const head = this.pendingEvents[0];
+          try {
+            this.store.appendAutopilotEvent(head.account, head.event);
+            this.pendingEvents.shift();
+          } catch (err) {
+            if (isSqliteBusyError(err)) {
+              hitBusy = true;
+            }
+            break;
+          }
         }
+      });
+    } catch (err) {
+      if (isSqliteBusyError(err)) {
+        hitBusy = true;
       }
-
-      while (this.pendingEvents.length > 0) {
-        const head = this.pendingEvents[0];
-        try {
-          this.store.appendAutopilotEvent(head.account, head.event);
-          this.pendingEvents.shift();
-        } catch {
-          return;
-        }
+    } finally {
+      if (!this.hasPendingPersistence() || this.closed) {
+        this.stopPendingPersistenceTimer();
+      } else if (hitBusy) {
+        this.schedulePendingPersistenceFlush();
       }
-    });
+    }
   }
 
   private recordThrottledOrderBlocked(params: {
@@ -457,7 +518,8 @@ export class PaperAutopilot {
       if (!isSqliteBusyError(err)) {
         throw err;
       }
-      // SQLITE_BUSY 시 메모리(inMemoryUnverifiedKeys + pendingBaselinePersist)에 Sticky 유지, 잠금 해제 후 다음 틱·호출에서 영속화 완료
+      // SQLITE_BUSY 시 메모리(inMemoryUnverifiedKeys + pendingBaselinePersist)에 Sticky 유지, 잠금 해제 후 재시도 타이머·호출·종료에서 영속화 완료
+      this.schedulePendingPersistenceFlush();
     }
   }
 
@@ -527,6 +589,9 @@ export class PaperAutopilot {
         throw err;
       }
       if (this.inMemoryUnverifiedKeys.has(key)) {
+        if (this.hasPendingPersistence()) {
+          this.schedulePendingPersistenceFlush();
+        }
         return true;
       }
       this.pendingPostOpenRecheck.set(key, {
@@ -535,6 +600,7 @@ export class PaperAutopilot {
         atMs,
         reasonOverride,
       });
+      this.schedulePendingPersistenceFlush();
       return this.dayPreOpenVerifiedFor !== dayIso;
     }
     this.pendingPostOpenRecheck.delete(key);
@@ -651,6 +717,7 @@ export class PaperAutopilot {
       this.pendingArmedStatePersist = null;
     } catch {
       // ignore storage error during emergency halt; pendingArmedStatePersist retains unarmed state
+      this.schedulePendingPersistenceFlush();
     }
 
     const title = `자율 운용 강제 정지 (${reason})`;
@@ -673,6 +740,9 @@ export class PaperAutopilot {
       } catch {
         // ignore event persistence error during emergency halt
       }
+    }
+    if (this.hasPendingPersistence()) {
+      this.schedulePendingPersistenceFlush();
     }
   }
 
@@ -716,9 +786,11 @@ export class PaperAutopilot {
     const wasActive = this.armed || this.armInFlight !== null || this.phase === 'arming';
     const priorActiveDay = this.activeDay;
 
+    this.closed = true;
     ++this.armGeneration;
     this.armInFlight = null;
     this.stopSupervisorTimer();
+    this.stopPendingPersistenceTimer();
     this.armed = false;
     this.armedAt = null;
     this.activeDay = null;
@@ -733,20 +805,36 @@ export class PaperAutopilot {
       // ignore stopAutopilot secondary error during close
     }
 
-    if (wasActive) {
-      try {
+    try {
+      if (wasActive) {
         const account = this.accountKey();
         if (priorActiveDay && priorActiveDay !== closeDay) {
-          this.ensurePostOpenBaselineStatePersisted(account, priorActiveDay, closeNowMs, undefined, {
+          try {
+            this.ensurePostOpenBaselineStatePersisted(account, priorActiveDay, closeNowMs, undefined, {
+              shortBusyTimeout: true,
+            });
+          } catch {
+            // 종료 시 이미 닫혔거나 잠긴 DB 오류는 무시
+          }
+        }
+        try {
+          this.ensurePostOpenBaselineStatePersisted(account, closeDay, closeNowMs, undefined, {
             shortBusyTimeout: true,
           });
+        } catch {
+          // 종료 시 이미 닫혔거나 잠긴 DB 오류는 무시
         }
-        this.ensurePostOpenBaselineStatePersisted(account, closeDay, closeNowMs, undefined, {
-          shortBusyTimeout: true,
-        });
-      } catch {
-        // 종료 시 이미 닫혔거나 잠긴 DB 오류는 무시
       }
+
+      if (this.hasPendingPersistence()) {
+        try {
+          this.tryFlushPendingPersistence({ stopOnBusy: false });
+        } catch {
+          // 종료 시 보류 쓰기 플러시 오류는 전파하지 않음
+        }
+      }
+    } finally {
+      this.stopPendingPersistenceTimer();
     }
   }
 
@@ -1540,6 +1628,7 @@ export class PaperAutopilot {
         );
       }
       const parsed = paperAutopilotArmInputSchema.parse(rawInput ?? {});
+      this.closed = false;
       this.tryFlushPendingPersistence();
       const cfg = this.store.autopilotConfig();
       this.lastKnownConfig = { revision: cfg.revision, policy: cfg.policy };
@@ -1875,6 +1964,9 @@ export class PaperAutopilot {
       this.nextSupervisorRetryAtMs = -Infinity;
       this.pendingArmedStatePersist = null;
       this.store.setAutopilotArmedState(true, armIso);
+      if (!this.hasPendingPersistence()) {
+        this.stopPendingPersistenceTimer();
+      }
       this.lastKnownConfig = { revision: latestCfg.revision, policy: latestCfg.policy };
       this.recordEvent(
         'info',
@@ -1960,6 +2052,7 @@ export class PaperAutopilot {
           this.pendingArmedStatePersist = null;
         } catch {
           // ignore cleanup storage error; pendingArmedStatePersist retains unarmed state
+          this.schedulePendingPersistenceFlush();
         }
       }
       throw err;
@@ -2033,6 +2126,7 @@ export class PaperAutopilot {
       this.pendingArmedStatePersist = null;
     } catch {
       hitBusy = true;
+      this.schedulePendingPersistenceFlush();
     }
 
     if (wasActive) {
@@ -2052,6 +2146,10 @@ export class PaperAutopilot {
       } catch {
         hitBusy = true;
       }
+    }
+
+    if (this.hasPendingPersistence()) {
+      this.schedulePendingPersistenceFlush();
     }
 
     return this.snapshot({ skipPendingFlush: hitBusy });
