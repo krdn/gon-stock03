@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyCalendar, krxTradingDates } from '../shared/krx-calendar.ts';
+import { verifyCalendar, krxSessionNotice, krxTradingDates } from '../shared/krx-calendar.ts';
 
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ import { startTestServer } from './test-server.ts';
 import { defaultOncePolicy } from '../shared/trading-policy.ts';
 import { saveTradingDraft, fixTradingDraft, readPreparedRun } from '../server/trading-plans.ts';
 
-test('reference volume, missing special notice and snapshot expiry fail closed', () => {
+test('reference volume, missing special notice, snapshot expiry and 2026→2027 year boundary fail closed', () => {
   const dates = krxTradingDates('20261118', '20261120');
   const bars = dates.map((date) => ({ date, volume: 1 }));
   assert.equal(verifyCalendar('20261118', '20261120', bars).verified, true);
@@ -32,6 +32,16 @@ test('reference volume, missing special notice and snapshot expiry fail closed',
     ).mismatch,
     ['20261119'],
   );
+
+  // 2026-12-28 ~ 2027-01-05 연도 경계: 2026-12-31 연말휴장일 및 2027-01-01 신정 제외, 2027-01-04 특별 개장 공지 필수
+  const boundaryDates = krxTradingDates('20261228', '20270105');
+  assert.deepEqual(boundaryDates, ['20261228', '20261229', '20261230', '20270104', '20270105']);
+  const boundaryBars = boundaryDates.map((date) => ({ date, volume: 1 }));
+  assert.equal(verifyCalendar('20261228', '20270105', boundaryBars).verified, true);
+  assert.equal(verifyCalendar('20261228', '20270105', boundaryBars, () => undefined).verified, false);
+
+  // 2028년 범위 진입 시 Fail-Closed
+  assert.equal(verifyCalendar('20271228', '20280105', boundaryBars).verified, false);
 });
 
 const creds = { key: 'test-key', secret: 'test-secret', account: '00000000', product: '01' };
@@ -207,6 +217,111 @@ test('expired calendar and absent special notice persist unverified raw bars onl
       assert.ok(store.dailyBars(daily.id).length);
       assert.equal(store.morningRecentBars(daily.from, daily.to, '2100-01-01').size, 0);
     }
+  } finally {
+    store.close();
+  }
+});
+
+test('2026-12-28 ~ 2027-01-05 year-boundary sync verifies candidate trading days, requires 2027-01-04 notice and fails closed in 2028', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-01-06T10:00:00+09:00') });
+  const store = new Store(':memory:');
+  const client = new KisClient(creds, async () => {
+    throw Error('unexpected network');
+  });
+  const market = new MarketData(store, client);
+  const sync = new MarketDataSync(store, client, market, () => false);
+  t.mock.method(client, 'dailyPage', async (_input: unknown, from: string, to: string) => {
+    const trading = krxTradingDates(from, to);
+    const dates = trading.length > 0 ? trading : [to];
+    return dates.map((date) => ({ date, open: 1, high: 1, low: 1, close: 1, volume: 1 }));
+  });
+  try {
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'fixture',
+        collectedAt: new Date().toISOString(),
+        sha256: 'a'.repeat(64),
+        rows: ['069500', '229200', '000660', '035420'].map((code) => ({
+          code,
+          exchange: 'KOSPI',
+          kind: ['069500', '229200'].includes(code) ? 'etf' : 'stock',
+          isin: 'KR7000000000',
+          name: code,
+          group: ['069500', '229200'].includes(code) ? 'EF' : 'ST',
+          tradingHalted: false,
+          liquidation: false,
+        })),
+      },
+    ]);
+
+    const acct = client.accountFingerprint();
+    // 2027-01-05 기준 최근 5영업일은 ['2027-01-05','2027-01-04','2026-12-30','2026-12-29','2026-12-28']
+    // -> 2026-12-28 후보(000660)는 tier1에 포함되고, 6번째 이전 거래일인 2026-12-24 후보(035420)는 제외됨
+    const seedCandidateReport = (day: string, code: string) =>
+      store.saveMorning(acct, {
+        id: randomUUID(),
+        day,
+        createdAt: `${day}T08:20:00+09:00`,
+        cutoff: `${day}T08:20:00+09:00`,
+        cash: 1_000_000,
+        equity: 1_000_000,
+        holdings: [],
+        conclusion: 'fixture',
+        exposureComplete: true,
+        universe: 1,
+        evaluated: 1,
+        watch: [],
+        candidates: [
+          {
+            code,
+            name: code,
+            held: 0,
+            closes: [100, 100],
+            asOf: day.replaceAll('-', ''),
+            reference: 100,
+            exit: 95,
+            limit: 100_000,
+            relativeVolume: 1,
+          },
+        ],
+        retainedCash: 1_000_000,
+        dailyLoss: 100_000,
+        indicators: [],
+        news: [],
+        gaps: [],
+        approvedAt: null,
+      });
+    seedCandidateReport('2026-12-28', '000660');
+    seedCandidateReport('2026-12-24', '035420');
+
+    // 1) 기본 공지(2026-11-19 및 2027-01-04 모두 포함)에서 연도 경계 동기화 passed
+    assert.equal(sync.start({ targetDate: '20270105', includeMaster: false, limit: 3 }).code, 202);
+    await sync.waitForIdle();
+    const boundaryRun = sync.inventory(1).latest!;
+    assert.equal(boundaryRun.status, 'succeeded');
+    assert.equal(boundaryRun.calendarVerified, true);
+    assert.equal(boundaryRun.summary.tier1, 3); // 069500, 229200, 000660 (2026-12-28 후보 포함, 035420 제외)
+    assert.deepEqual(boundaryRun.summary.omitted, []);
+    const boundaryDaily = store.dailyRuns(3);
+    assert.ok(boundaryDaily.every((r) => r.quality.state === 'passed'));
+
+    // 2) 2027-01-04 특별 개장 공지만 누락시켜도 Fail-Closed(calendarVerified=false, unverified)
+    const noticeMock = t.mock.method(market, 'noticeFor', (day: string) =>
+      day === '2027-01-04' ? undefined : krxSessionNotice(day),
+    );
+    assert.equal(sync.start({ targetDate: '20270105', includeMaster: false, limit: 1 }).code, 202);
+    await sync.waitForIdle();
+    assert.equal(sync.inventory(1).latest!.calendarVerified, false);
+    assert.equal(store.dailyRuns(1)[0].quality.state, 'unverified');
+    noticeMock.mock.restore();
+
+    // 3) 2028년 진입 시 스냅샷 만료로 Fail-Closed(calendarVerified=false, unverified)
+    t.mock.timers.setTime(new Date('2028-01-06T10:00:00+09:00').getTime());
+    assert.equal(sync.start({ targetDate: '20280105', includeMaster: false, limit: 1 }).code, 202);
+    await sync.waitForIdle();
+    assert.equal(sync.inventory(1).latest!.calendarVerified, false);
+    assert.equal(store.dailyRuns(1)[0].quality.state, 'unverified');
   } finally {
     store.close();
   }

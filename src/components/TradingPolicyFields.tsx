@@ -1,5 +1,6 @@
 import { useId } from 'react';
 import { Link } from 'react-router-dom';
+import { KRX_OPERATIONAL_YEARS } from '../../shared/krx-calendar';
 import type { TradingTerms } from '../../shared/trading-plan';
 import {
   krxHours,
@@ -9,6 +10,8 @@ import {
   type StrategyPolicy,
 } from '../../shared/trading-policy';
 import { kstDateFromMs } from '../pages/trading-settings-helpers';
+
+const OPERATIONAL_YEARS_LABEL = `${KRX_OPERATIONAL_YEARS[0]}~${KRX_OPERATIONAL_YEARS[KRX_OPERATIONAL_YEARS.length - 1]}년`;
 
 /** 정수 입력용 공용 필드(선택적 인라인 실무 설명을 `<label>` 바깥 `aria-describedby`로 연결한다). */
 export function NumberField({
@@ -221,8 +224,9 @@ export function TradingPolicyFields({
         ))}
       </div>
       <p className="muted">
-        거래일을 확인하고 입력하세요. 설정 구간과 KRX 정규장이 겹치는 시간에만 주문합니다. 2026년 11월 19일 주식
-        정규장은 10:00~16:30입니다.
+        거래일({OPERATIONAL_YEARS_LABEL} KRX 스냅샷)을 확인하고 입력하세요. 설정 구간과 KRX 정규장이 겹치는 시간에만
+        주문합니다. 2026년 11월 19일(10:00~16:30)과 2027년 1월 4일(10:00~15:30) 주식 정규장은 특별 개장 시각이
+        적용됩니다.
       </p>
       <NumberField
         label="종목 마스터 유효기간 (일)"

@@ -1,5 +1,6 @@
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import {
+  KRX_OPERATIONAL_YEARS,
   isCalendarSnapshotFresh,
   isKrxTradingDay,
   krxSessionNotice,
@@ -34,6 +35,9 @@ export const MAX_VALID_SERVER_NOW_MS = 8.64e15 - KST_OFFSET_MS;
 
 /** 전략 기간 교집합 탐색 시 순회할 최대 일수(장기 연휴를 포함해 후속 거래일 탐지). */
 const MAX_STRATEGY_SCAN_DAYS = 31;
+
+/** 운영 활성 KRX 거래일 달력 연도 범위 표시 문구(`2026~2027년`). */
+const OPERATIONAL_YEARS_LABEL = `${KRX_OPERATIONAL_YEARS[0]}~${KRX_OPERATIONAL_YEARS[KRX_OPERATIONAL_YEARS.length - 1]}년`;
 
 /**
  * `useWorkbench().serverNow`에서 유효한 양수 유한 epoch ms만 추출한다.
@@ -401,14 +405,14 @@ export function evaluateOncePreflight(
       id: 'once-calendar',
       label: '실행일 · KRX 달력',
       severity: 'unknown',
-      detail: `달력 스냅샷 미확인(2026년 외 — 휴장일 직접 확인 필요 · ${terms.date})`,
+      detail: `달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외 — 휴장일 직접 확인 필요 · ${terms.date})`,
     });
   } else if (!isKrxTradingDay(terms.date)) {
     items.push({
       id: 'once-calendar',
       label: '실행일 · KRX 달력',
       severity: 'warn',
-      detail: `${terms.date}은 2026년 KRX 휴장일(공휴일)입니다. 정규장이 열리지 않습니다.`,
+      detail: `${terms.date}은 ${year}년 KRX 휴장일(공휴일)입니다. 정규장이 열리지 않습니다.`,
     });
   } else if (needsSessionNotice(terms.date)) {
     const known = krxSessionNotice(terms.date);
@@ -426,7 +430,7 @@ export function evaluateOncePreflight(
       id: 'once-calendar',
       label: '실행일 · KRX 달력',
       severity: 'ok',
-      detail: `2026년 KRX 정규 거래일 (${terms.date} · 정규장 09:00~15:30 KST)`,
+      detail: `${year}년 KRX 정규 거래일 (${terms.date} · 정규장 09:00~15:30 KST)`,
     });
   }
 
@@ -745,6 +749,7 @@ export function evaluateStrategyPreflight(
       let firstTradingDayOverlap: OverlapSlot | null = null;
       let firstUnknownOverlap: OverlapSlot | null = null;
       let firstHolidayOverlap: OverlapSlot | null = null;
+      const holidayYears = new Set<number>();
 
       for (const date of sortedDates) {
         if (!isValidCalendarDate(date)) continue;
@@ -760,8 +765,11 @@ export function evaluateStrategyPreflight(
           } else if (isKrxTradingDay(date)) {
             firstTradingDayOverlap = slot;
             break;
-          } else if (!firstHolidayOverlap) {
-            firstHolidayOverlap = slot;
+          } else {
+            holidayYears.add(matchedYear);
+            if (!firstHolidayOverlap) {
+              firstHolidayOverlap = slot;
+            }
           }
         }
       }
@@ -786,14 +794,16 @@ export function evaluateStrategyPreflight(
           id: 'strategy-window',
           label: '계약 기간 · KRX 교집합 세션',
           severity: 'unknown',
-          detail: `기간 ${durationText} · 교집합 ${slot} · 달력 스냅샷 미확인(2026년 외 — 휴장일 직접 확인 필요)`,
+          detail: `기간 ${durationText} · 교집합 ${slot} · 달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외 — 휴장일 직접 확인 필요)`,
         });
       } else if (firstHolidayOverlap) {
+        const holidayYearLabel =
+          holidayYears.size === 1 ? `${[...holidayYears][0]}년` : OPERATIONAL_YEARS_LABEL;
         items.push({
           id: 'strategy-window',
           label: '계약 기간 · KRX 교집합 세션',
           severity: 'warn',
-          detail: `기간 ${durationText} · 탐색 구간 내 교집합 일자(${firstHolidayOverlap.date} 등)가 모두 2026년 KRX 공휴일입니다. 실제 거래일을 확인하세요.`,
+          detail: `기간 ${durationText} · 탐색 구간 내 교집합 일자(${firstHolidayOverlap.date} 등)가 모두 ${holidayYearLabel} KRX 공휴일입니다. 실제 거래일을 확인하세요.`,
         });
       } else {
         items.push({

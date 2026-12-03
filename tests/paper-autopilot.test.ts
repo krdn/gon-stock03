@@ -1539,10 +1539,10 @@ test('보호매도 금액 > maxOrder 시 분할 청산(Tranche Sell) 및 원장 
 });
 
 // ============================================================================
-// 8. 동일 신호 원자 예약 멱등성 · unknown 주문 정지 · WS 단절→DEFENSE_ONLY→WS 자동 복구 · 2027 캘린더 만료 · 장후 마감·이월·마스킹
+// 8. 동일 신호 원자 예약 멱등성 · unknown 주문 정지 · WS 단절→DEFENSE_ONLY→WS 자동 복구 · 2028 캘린더 만료 · 장후 마감·이월·마스킹
 // ============================================================================
 
-test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 · unknown 정지 · WS 단절 후 재연결 복구 · 2027 calendar_stale · 장후 마감/일지 마스킹 멱등', async (t) => {
+test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 · unknown 정지 · WS 단절 후 재연결 복구 · 2028 calendar_stale · 장후 마감/일지 마스킹 멱등', async (t) => {
   const h = createMockAutopilotHarness({
     t,
     initialNow: Date.parse('2026-12-03T10:20:00+09:00'),
@@ -1570,10 +1570,16 @@ test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 �
   });
 
   try {
-    // 1) 2026-12-03 만료 임박(30일 이내) calendarWarning 노출 확인
+    // 1) 2026-12-03 만료 경고 없음 확인 및 2027-12-03 만료 임박(30일 이내) calendarWarning 노출 확인
     const preSnap = autopilot.snapshot();
     assert.equal(preSnap.calendarFresh, true);
-    assert.ok(preSnap.calendarWarning && preSnap.calendarWarning.includes('2026-12-31'));
+    assert.equal(preSnap.calendarWarning, null);
+
+    h.setNow(Date.parse('2027-12-03T10:20:00+09:00'));
+    const warnSnap2027 = autopilot.snapshot();
+    assert.equal(warnSnap2027.calendarFresh, true);
+    assert.ok(warnSnap2027.calendarWarning && warnSnap2027.calendarWarning.includes('2027-12-31'));
+    h.setNow(Date.parse('2026-12-03T10:20:00+09:00'));
 
     // 2) Arm 및 WS 연결
     await autopilot.arm({});
@@ -1714,27 +1720,27 @@ test('동일 신호 중복 틱 1회 멱등 집행 · KisRejected 청구 해제 �
     assert.equal(unknownSnap.phase, 'halted');
     assert.equal(unknownSnap.haltReason, 'unknown_order');
 
-    // 8) 2027년 미검증 KRX 달력 연도 진입 시 무음 정지 대신 즉시 calendar_stale 정지
-    assert.equal(checkCalendarFreshness('2027-01-04').fresh, false);
-    const h2027 = createMockAutopilotHarness({
+    // 8) 2028년 미검증 KRX 달력 연도 진입 시 무음 정지 대신 즉시 calendar_stale 정지
+    assert.equal(checkCalendarFreshness('2028-01-03').fresh, false);
+    const h2028 = createMockAutopilotHarness({
       t,
-      initialNow: Date.parse('2027-01-04T09:05:00+09:00'),
-      sessionDate: '2027-01-04',
+      initialNow: Date.parse('2028-01-03T09:05:00+09:00'),
+      sessionDate: '2028-01-03',
     });
     try {
-      const srv2027 = await h2027.startHttpServer();
+      const srv2028 = await h2028.startHttpServer();
       try {
-        const res2027 = await srv2027.postJson('/api/autopilot/arm', {});
-        assert.equal(res2027.status, 409);
-        assert.equal(res2027.body.code, 'CALENDAR_STALE');
-        const snap2027 = (await srv2027.getJson('/api/autopilot')).body;
-        assert.equal(snap2027.phase, 'halted');
-        assert.equal(snap2027.haltReason, 'calendar_stale');
+        const res2028 = await srv2028.postJson('/api/autopilot/arm', {});
+        assert.equal(res2028.status, 409);
+        assert.equal(res2028.body.code, 'CALENDAR_STALE');
+        const snap2028 = (await srv2028.getJson('/api/autopilot')).body;
+        assert.equal(snap2028.phase, 'halted');
+        assert.equal(snap2028.haltReason, 'calendar_stale');
       } finally {
-        await srv2027.closeServer();
+        await srv2028.closeServer();
       }
     } finally {
-      h2027.cleanup();
+      h2028.cleanup();
     }
   } finally {
     autopilot.close();
@@ -3175,9 +3181,9 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
     assert.throws(() => realtime.setStrategyActive('non-existent-strategy', false), /KIS 전략을 찾지 못했습니다/);
     assert.equal(realtime.socketOwner(), 'autopilot');
 
-    // Opus n-2: snapshot() 호출만으로는 2027년 시각에서도 소켓 detach나 DB 쓰기(이벤트 추가) 부작용이 발생하지 않음
+    // Opus n-2: snapshot() 호출만으로는 2028년 시각에서도 소켓 detach나 DB 쓰기(이벤트 추가) 부작용이 발생하지 않음
     const eventsCountBefore = h.store.autopilotEvents(h.kis.accountFingerprint()).length;
-    h.setNow(Date.parse('2027-01-05T10:00:00+09:00'));
+    h.setNow(Date.parse('2028-01-04T10:00:00+09:00'));
     const pureProjectedSnap = autopilot.snapshot();
     assert.equal(pureProjectedSnap.armed, false);
     assert.equal(pureProjectedSnap.phase, 'halted');
@@ -4424,7 +4430,17 @@ test('R4-3 (Astra Blocker 1 사례 3): 비연속 과거 마감(2026-11-20 comple
   assert.equal(
     previousKrxTradingDay('2026-01-02'),
     null,
-    '2025년 KRX 달력이 스냅샷 미검증(stale)이므로 2026년 첫 영업일의 직전 거래일은 보수적으로 null이어야 한다',
+    '2025년 KRX 달력이 운영 스냅샷 미검증(stale)이므로 2026년 첫 영업일의 직전 거래일은 보수적으로 null이어야 한다',
+  );
+  assert.equal(
+    previousKrxTradingDay('2027-01-04'),
+    '2026-12-30',
+    '2027년 첫 거래일(2027-01-04)은 2027-01-01 신정과 2026-12-31 연말휴장일을 건너뛰고 2026-12-30을 직전 거래일로 반환해야 한다',
+  );
+  assert.equal(
+    previousKrxTradingDay('2028-01-03'),
+    null,
+    '2028년은 미검증 연도이므로 직전 거래일은 Fail-Closed(null)여야 한다',
   );
 
   const h = createMockAutopilotHarness({
@@ -6343,5 +6359,96 @@ test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQL
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 2026→2027 연도 경계 무중단 이월 전환(2026-12-30 마감 → 2027-01-04 특별 개장 10:00~15:30) 및 2028 Fail-Closed
+// ============================================================================
+
+test('2026-12-30 마감 후 2027-01-04 첫 거래일(10:00~15:30 특별 개장) 기준자산 승계·정상 가동·2027-12-01 경고·2028-01-03 calendar_stale 정지를 검증한다', async (t) => {
+  const h = createMockAutopilotHarness({
+    t,
+    initialNow: Date.parse('2027-01-04T10:05:00+09:00'),
+    sessionDate: '2027-01-04',
+  });
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261231');
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const acct = h.kis.accountFingerprint();
+  // 2026년 마지막 거래일(2026-12-30) complete 마감 기록 시드
+  h.store.saveAutopilotDailyClose(
+    acct,
+    '2026-12-30',
+    {
+      day: '2026-12-30',
+      completedAt: '2026-12-30T06:45:00.000Z',
+      completeness: 'complete',
+      completenessNote: null,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_250_000,
+      closingCash: 10_250_000,
+      pnlAmount: 250_000,
+      pnlPct: 2.5,
+      ordersCount: 0,
+      filledBuyCount: 0,
+      filledSellCount: 0,
+      carriedPositions: [],
+      syncTriggered: false,
+      syncStatus: null,
+      journalId: null,
+    },
+    '2026-12-30T06:45:00.000Z',
+  );
+
+  assert.equal(previousKrxTradingDay('2027-01-04'), '2026-12-30');
+  assert.equal(h.store.verifiedOpeningBaselineEquity(acct, '2027-01-04'), 10_250_000);
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    await autopilot.arm({});
+    const ws = h.sockets.at(-1)!;
+    ws.emit('open');
+    ws.acknowledgeAll(autopilot.snapshot().signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const liveSnap = autopilot.snapshot();
+    assert.equal(liveSnap.armed, true);
+    assert.equal(liveSnap.phase, 'live_ws');
+    assert.equal(liveSnap.calendarFresh, true);
+    assert.equal(liveSnap.calendarWarning, null);
+
+    // 2027-12-01 (만료 정확히 30일 전) 경고 노출 확인
+    h.setNow(Date.parse('2027-12-01T10:00:00+09:00'));
+    const decWarnSnap = autopilot.snapshot();
+    assert.equal(decWarnSnap.calendarFresh, true);
+    assert.ok(decWarnSnap.calendarWarning?.includes('2027-12-31'));
+    assert.ok(decWarnSnap.calendarWarning?.includes('30일'));
+
+    // 가동 중 2028-01-03 진입 시 수퍼바이저 틱이 즉시 calendar_stale로 정지시킴
+    h.setNow(Date.parse('2028-01-03T09:05:00+09:00'));
+    await autopilot.runSupervisorTick();
+    const halted2028 = autopilot.snapshot();
+    assert.equal(halted2028.armed, false);
+    assert.equal(halted2028.phase, 'halted');
+    assert.equal(halted2028.haltReason, 'calendar_stale');
+    assert.equal(halted2028.calendarFresh, false);
+  } finally {
+    autopilot.close();
+    realtime.stop(true);
+    h.cleanup();
   }
 });

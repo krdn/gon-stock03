@@ -775,7 +775,7 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
     return route.abort();
   });
 
-  // 1) once: 주말 / 2026 공휴일 / 과거일 / 특별 개장일 / 2099 달력 스냅샷 미확인 비차단
+  // 1) once: 주말 / 2026·2027 공휴일 / 특별 개장일 / 정규 거래일 / 2028·2099 달력 스냅샷 미확인 비차단
   await page.goto('/settings/trading/once/1');
   const preflight = page.getByRole('region', { name: '실시간 사전 점검' });
 
@@ -789,21 +789,37 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await expect(preflight).toContainText('KST 주말입니다');
   await expect(preflight).toContainText('실효 교집합 시간창 없음');
 
-  // 2026 공휴일(2026-12-25 성탄절)
+  // 2026 공휴일(2026-12-25 성탄절) 및 2027 공휴일(2027-03-01 삼일절)
   await page.getByLabel('실행일 (KST)').fill('2026-12-25');
   await expect(preflight).toContainText('2026년 KRX 휴장일(공휴일)');
+  await page.getByLabel('실행일 (KST)').fill('2027-03-01');
+  await expect(preflight).toContainText('2027년 KRX 휴장일(공휴일)');
 
-  // 과거일(2026-11-18) + 특별 개장일(2026-11-19)
+  // 과거일 + 특별 개장일(2026-11-19 10:00~16:30) 및 2027 첫 개장일 특별 개장일(2027-01-04 10:00~15:30)
   await page.getByLabel('실행일 (KST)').fill('2026-11-19');
   await expect(preflight).toContainText('특별 개장일(2026-11-19)');
   await expect(preflight).toContainText('10:00~16:30 KST');
   await expect(preflight).toContainText('과거 실행일 경고');
 
-  // 2099-01-05: 달력 스냅샷 미확인(2026년 외) 정직 표기 + 비차단으로 2단계 진행 가능
+  await page.getByLabel('실행일 (KST)').fill('2027-01-04');
+  await expect(preflight).toContainText('특별 개장일(2027-01-04)');
+  await expect(preflight).toContainText('10:00~15:30 KST');
+
+  // 2027년 정규 거래일(2027-05-10 월)
+  await page.getByLabel('실행일 (KST)').fill('2027-05-10');
+  await expect(preflight).toContainText('2027년 KRX 정규 거래일 (2027-05-10');
+
+  // 2028-01-03 및 2099-01-05: 달력 스냅샷 미확인(2026~2027년 외) 정직 표기 + 비차단으로 2단계 진행 가능
+  await page.getByLabel('실행일 (KST)').fill('2028-01-03');
+  await expect(preflight).toContainText('달력 스냅샷 미확인(2026~2027년 외 — 휴장일 직접 확인 필요');
   await page.getByLabel('실행일 (KST)').fill('2099-01-05');
-  await expect(preflight).toContainText('달력 스냅샷 미확인(2026년 외 — 휴장일 직접 확인 필요');
+  await expect(preflight).toContainText('달력 스냅샷 미확인(2026~2027년 외 — 휴장일 직접 확인 필요');
   await page.getByRole('button', { name: '한도·조건으로' }).click();
   await expect(page).toHaveURL(/\/settings\/trading\/once\/2$/);
+  await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
+  await expect(page.locator('p.muted', { hasText: '2026~2027년 KRX 스냅샷' })).toBeVisible();
+  await expect(page.locator('p.muted', { hasText: '2027년 1월 4일(10:00~15:30)' })).toBeVisible();
+  await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
 
   // 2단계: 공통 한도 Math.min 실효 상한 + validOncePolicy 세부 위반(limitPrice > maxAmount) + 안전 프리셋 & 기본값 복원
   await page.getByLabel('승인 최대 수량 (주)').fill('5');
@@ -838,6 +854,11 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await page.getByLabel('시작 (KST)').fill('2026-12-05T09:00');
   await page.getByLabel('종료 (KST)').fill('2026-12-06T15:00');
   await expect(preflight).toContainText('향후 평일 KRX 교집합 세션이 없습니다');
+
+  // 2028년 범위 밖 기간 -> 달력 스냅샷 미확인(2026~2027년 외) 표시
+  await page.getByLabel('시작 (KST)').fill('2028-01-03T09:00');
+  await page.getByLabel('종료 (KST)').fill('2028-01-03T15:00');
+  await expect(preflight).toContainText('달력 스냅샷 미확인(2026~2027년 외 — 휴장일 직접 확인 필요)');
 
   await page.getByLabel('시작 (KST)').fill('2026-12-07T09:00');
   await page.getByLabel('종료 (KST)').fill('2026-12-07T15:00');
@@ -1372,6 +1393,14 @@ test('불가능 날짜(2026-02-30) RangeError 방어·serverNow 상한 가드·�
   // 연휴 공휴일(2026-09-24~25)에만 걸치는 기간 -> 공휴일 주의 표시
   await page.getByLabel('종료 (KST)').fill('2026-09-25T15:00');
   await expect(preflight).toContainText('모두 2026년 KRX 공휴일입니다');
+
+  // 2026→2027 연도 경계 연휴(2026-12-31 연말휴장일 + 2027-01-01 신정)만 걸치는 기간 vs 2027-01-04 특별 개장일 포함 기간
+  await page.getByLabel('시작 (KST)').fill('2026-12-31T09:00');
+  await page.getByLabel('종료 (KST)').fill('2027-01-01T15:00');
+  await expect(preflight).toContainText('모두 2026~2027년 KRX 공휴일입니다');
+
+  await page.getByLabel('종료 (KST)').fill('2027-01-04T15:00');
+  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2027-01-04 10:00~15:00 KST · 연휴·공휴일 이후 거래일 포함)');
 
   expect(pageErrors).toEqual([]);
 });
