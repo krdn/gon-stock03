@@ -1874,6 +1874,39 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
     return false;
   };
 
+  const collectPatternBindingNames = (pattern: unknown, out: string[] = []): string[] => {
+    const u = unwrapExpression(pattern);
+    if (!u) return out;
+    if (u.type === 'Identifier' && typeof u.name === 'string') {
+      out.push(u.name);
+      return out;
+    }
+    if (u.type === 'AssignmentPattern') {
+      return collectPatternBindingNames(u.left, out);
+    }
+    if (u.type === 'RestElement') {
+      return collectPatternBindingNames(u.argument, out);
+    }
+    if (u.type === 'TSParameterProperty') {
+      return collectPatternBindingNames(u.parameter, out);
+    }
+    if (u.type === 'ArrayPattern' && Array.isArray(u.elements)) {
+      for (const el of u.elements) collectPatternBindingNames(el, out);
+      return out;
+    }
+    if (u.type === 'ObjectPattern' && Array.isArray(u.properties)) {
+      for (const prop of u.properties as AstNode[]) {
+        if (prop.type === 'RestElement') {
+          collectPatternBindingNames(prop.argument, out);
+        } else if (prop.type === 'Property') {
+          collectPatternBindingNames(prop.value, out);
+        }
+      }
+      return out;
+    }
+    return out;
+  };
+
   let validUnixSocketPathConstCount = 0;
   let invalidUnixSocketPathConstCount = 0;
   walkAst(analysis.ast, (n) => {
@@ -1894,12 +1927,56 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
             invalidUnixSocketPathConstCount += 1;
             violations.push(`${relFile}: UNIX_SOCKET_PATH는 로컬 Unix 소켓 경로(\0 또는 .sock) const로만 선언할 수 있습니다.`);
           }
+        } else if (collectPatternBindingNames(decl.id).includes('UNIX_SOCKET_PATH')) {
+          invalidUnixSocketPathConstCount += 1;
+          violations.push(`${relFile}: 구조 분해 바인딩으로 UNIX_SOCKET_PATH를 섀도잉할 수 없습니다.`);
         }
       }
     }
+    if (
+      n.type === 'FunctionDeclaration' ||
+      n.type === 'FunctionExpression' ||
+      n.type === 'ArrowFunctionExpression'
+    ) {
+      if (isAstNode(n.id) && n.id.type === 'Identifier' && n.id.name === 'UNIX_SOCKET_PATH') {
+        invalidUnixSocketPathConstCount += 1;
+        violations.push(`${relFile}: 함수 선언으로 UNIX_SOCKET_PATH를 섀도잉할 수 없습니다.`);
+      }
+      if (Array.isArray(n.params)) {
+        for (const param of n.params) {
+          if (collectPatternBindingNames(param).includes('UNIX_SOCKET_PATH')) {
+            invalidUnixSocketPathConstCount += 1;
+            violations.push(`${relFile}: 함수 매개변수로 UNIX_SOCKET_PATH를 섀도잉할 수 없습니다.`);
+          }
+        }
+      }
+    }
+    if (n.type === 'CatchClause' && collectPatternBindingNames(n.param).includes('UNIX_SOCKET_PATH')) {
+      invalidUnixSocketPathConstCount += 1;
+      violations.push(`${relFile}: catch 매개변수로 UNIX_SOCKET_PATH를 섀도잉할 수 없습니다.`);
+    }
+    if (
+      (n.type === 'ClassDeclaration' || n.type === 'ClassExpression') &&
+      isAstNode(n.id) &&
+      n.id.type === 'Identifier' &&
+      n.id.name === 'UNIX_SOCKET_PATH'
+    ) {
+      invalidUnixSocketPathConstCount += 1;
+      violations.push(`${relFile}: 클래스 선언으로 UNIX_SOCKET_PATH를 섀도잉할 수 없습니다.`);
+    }
+    if (
+      n.type === 'AssignmentExpression' &&
+      collectPatternBindingNames(n.left).includes('UNIX_SOCKET_PATH')
+    ) {
+      invalidUnixSocketPathConstCount += 1;
+      violations.push(`${relFile}: UNIX_SOCKET_PATH 재할당은 금지됩니다.`);
+    }
   });
+  if (validUnixSocketPathConstCount > 1) {
+    violations.push(`${relFile}: UNIX_SOCKET_PATH 상수 선언은 파일 전체에서 최대 1개만 허용됩니다.`);
+  }
   const hasVerifiedUnixSocketPathConst =
-    validUnixSocketPathConstCount > 0 && invalidUnixSocketPathConstCount === 0;
+    validUnixSocketPathConstCount === 1 && invalidUnixSocketPathConstCount === 0;
 
   let fetchCallsInsideHelper = 0;
   let fetchInvalidReferences = 0;
@@ -1955,6 +2032,15 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
       if (propName === 'getBuiltinModule') {
         violations.push(`${relFile}: 금지 속성 접근 'getBuiltinModule'(수신자 별칭 포함)이 탐지되었습니다.`);
       }
+      if (propName === 'listen') {
+        const isDirectNonComputedCall =
+          parent?.type === 'CallExpression' && parent.callee === node && node.computed === false;
+        if (!isDirectNonComputedCall) {
+          violations.push(
+            `${relFile}: listen 멤버 별칭 추출·간접 참조·계산된 속성 접근(server['listen'])은 금지됩니다.`,
+          );
+        }
+      }
       if (propName === 'fromCharCode' || propName === 'fromCodePoint') {
         violations.push(`${relFile}: 금지 속성 접근 '${propName}'이 탐지되었습니다.`);
       }
@@ -1983,6 +2069,7 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
             : tryEvalStaticString(keyNode);
         if (
           keyName === 'getBuiltinModule' ||
+          keyName === 'listen' ||
           keyName === 'constructor' ||
           keyName === '__proto__' ||
           keyName === 'prototype' ||
@@ -2092,6 +2179,7 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
         }
         if (
           staticVal === 'getBuiltinModule' ||
+          staticVal === 'listen' ||
           staticVal === 'fromCharCode' ||
           staticVal === 'fromCodePoint'
         ) {
@@ -2318,6 +2406,42 @@ test('[R1 감사 하드닝] scripts/sync-adjusted-daily.ts 음성 프로브: fet
       label: '동적 /api/data/${seg} 템플릿 경로 조합',
       code: `export const buildUrl = (seg: string) => \`/api/data/\${seg}\`;`,
       match: /동적 \/api\/ 템플릿/,
+    },
+    {
+      label: 'const fn = server.listen 별칭 추출 후 호출',
+      code: `import { createServer } from 'node:net'; export function f(portVar: any) { const server = createServer(); const fn = server.listen; fn(portVar); }`,
+      match: /listen 멤버 별칭 추출/,
+    },
+    {
+      label: "const fn = server['listen'] 계산된 별칭 추출 후 호출",
+      code: `import { createServer } from 'node:net'; export function f(portVar: any) { const server = createServer(); const fn = server['listen']; fn(portVar); }`,
+      match: /listen 멤버 별칭 추출|금지된 속성\/호출 문자열 'listen'/,
+    },
+    {
+      label: "server['listen'](portVar) 계산된 속성 직접 호출",
+      code: `import { createServer } from 'node:net'; export function f(portVar: any) { const server = createServer(); server['listen'](portVar); }`,
+      match: /listen 멤버 별칭 추출|UNIX_SOCKET_PATH/,
+    },
+    {
+      label: 'const { listen } = server 구조분해 추출',
+      code: `import { createServer } from 'node:net'; export function f(portVar: any) { const server = createServer(); const { listen } = server; listen(portVar); }`,
+      match: /구조 분해 할당으로 금지 속성 'listen'/,
+    },
+    {
+      label: '유효 UNIX_SOCKET_PATH 공존 + 함수 매개변수 UNIX_SOCKET_PATH 섀도잉',
+      code: `import { createServer } from 'node:net';
+        const UNIX_SOCKET_PATH = '\\0gon-stock03-valid';
+        export function f(UNIX_SOCKET_PATH: any) { const server = createServer(); server.listen(UNIX_SOCKET_PATH); }
+        export const keep = UNIX_SOCKET_PATH;`,
+      match: /함수 매개변수로 UNIX_SOCKET_PATH를 섀도잉/,
+    },
+    {
+      label: '유효 UNIX_SOCKET_PATH 공존 + 구조분해 const { UNIX_SOCKET_PATH } = obj 섀도잉',
+      code: `import { createServer } from 'node:net';
+        const UNIX_SOCKET_PATH = '\\0gon-stock03-valid';
+        export function f(obj: any) { const { UNIX_SOCKET_PATH } = obj; const server = createServer(); server.listen(UNIX_SOCKET_PATH); }
+        export const keep = UNIX_SOCKET_PATH;`,
+      match: /구조 분해 바인딩으로 UNIX_SOCKET_PATH를 섀도잉/,
     },
   ];
 

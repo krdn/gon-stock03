@@ -14,6 +14,7 @@ import {
   KRX_HISTORICAL_MIN_YEAR,
   calendarSource,
   checkCalendarFreshness,
+  getKrxHolidaysForYear,
   historicalCalendarSource,
   isCalendarSnapshotFresh,
   isHistoricalCalendarYearCovered,
@@ -172,12 +173,46 @@ test('기존 2026 전용 isCalendarSnapshotFresh / isKrxTradingDay / checkCalend
   assert.equal(checkCalendarFreshness('20260604').fresh, true);
   assert.equal(checkCalendarFreshness('20270104').fresh, false);
 
-  // [Carbon Minor 2] 2026 과거 스냅샷 Set이 내부 holidays와 참조를 공유하지 않는 방어적 복제임을 검증
+  // [R3 Astra Major 3 + Carbon Minor 2] 2022~2026 공개 export Set 변이(delete/add)가 내부 휴장일 판정에 0건 영향임을 검증
+  const representativeByYear: ReadonlyArray<{ year: number; mmdd: string; ymd: string }> = [
+    { year: 2022, mmdd: '0309', ymd: '20220309' },
+    { year: 2023, mmdd: '1002', ymd: '20231002' },
+    { year: 2024, mmdd: '0410', ymd: '20240410' },
+    { year: 2025, mmdd: '0603', ymd: '20250603' },
+    { year: 2026, mmdd: '0603', ymd: '20260603' },
+  ];
   const mutable2026 = KRX_HISTORICAL_HOLIDAYS_BY_YEAR[2026] as Set<string>;
   mutable2026.add('0604');
+  for (const item of representativeByYear) {
+    (KRX_HISTORICAL_HOLIDAYS_BY_YEAR[item.year] as Set<string>).delete(item.mmdd);
+  }
   try {
-    assert.equal(isKrxTradingDay('20260604'), true, '외부 2026 Set 변이가 기존 isKrxTradingDay 내부 holidays를 오염시켜서는 안 됩니다.');
+    assert.equal(
+      isKrxTradingDay('20260604'),
+      true,
+      '외부 2026 Set 변이가 기존 isKrxTradingDay 내부 holidays를 오염시켜서는 안 됩니다.',
+    );
+    assert.equal(
+      isKrxHistoricalTradingDay('20260604'),
+      true,
+      '외부 2026 Set 변이가 내부 다년 달력 판정을 오염시켜서는 안 됩니다.',
+    );
+    for (const item of representativeByYear) {
+      assert.equal(
+        isKrxHistoricalTradingDay(item.ymd),
+        false,
+        `${item.year}년 공개 Set에서 ${item.mmdd}를 삭제해도 내부 판정은 여전히 휴장일(false)이어야 합니다.`,
+      );
+      assert.equal(
+        getKrxHolidaysForYear(item.year).has(item.mmdd),
+        true,
+        `getKrxHolidaysForYear(${item.year})는 내부 비공개 저장소의 복제본을 반환해야 합니다.`,
+      );
+    }
   } finally {
     mutable2026.delete('0604');
+    for (const item of representativeByYear) {
+      (KRX_HISTORICAL_HOLIDAYS_BY_YEAR[item.year] as Set<string>).add(item.mmdd);
+    }
   }
 });

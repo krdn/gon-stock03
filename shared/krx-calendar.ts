@@ -109,33 +109,52 @@ export const KRX_HISTORICAL_CALENDAR_SHA256 =
   'fdfad022a90d56398fdde3688a14bf1d6c509bb263be41033fd58f0da4166106';
 
 /**
- * 2022~2026 연도별 공식 KRX 평일 휴장일(MMDD) 스냅샷.
+ * 모듈 비공개 2022~2026 공식 KRX 평일 휴장일(MMDD) 내부 저장소.
+ * - 외부로 export된 `KRX_HISTORICAL_HOLIDAYS_BY_YEAR`의 Set이 강제 캐스팅으로 변이되어도
+ *   내부 거래일·휴장일 판정은 절대 영향받지 않도록 연도별 독립 Set으로 완전 격리한다.
+ */
+const INTERNAL_KRX_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySet<string>>> = Object.freeze({
+  2022: new Set(
+    '0131 0201 0202 0301 0309 0505 0601 0606 0815 0909 0912 1003 1010 1230'.split(' '),
+  ),
+  2023: new Set(
+    '0123 0124 0301 0501 0505 0529 0606 0815 0928 0929 1002 1003 1009 1225 1229'.split(' '),
+  ),
+  2024: new Set(
+    '0101 0209 0212 0301 0410 0501 0506 0515 0606 0815 0916 0917 0918 1001 1003 1009 1225 1231'.split(
+      ' ',
+    ),
+  ),
+  2025: new Set(
+    '0101 0127 0128 0129 0130 0303 0501 0505 0506 0603 0606 0815 1003 1006 1007 1008 1009 1225 1231'.split(
+      ' ',
+    ),
+  ),
+  2026: new Set(holidays),
+});
+
+/**
+ * 2022~2026 연도별 공식 KRX 평일 휴장일(MMDD) 스냅샷(내부 저장소와 분리된 방어적 복제본).
  * - 2022(14일, 246거래일): 설연휴, 3·1절, 20대 대선(0309), 어린이날, 8회 지선(0601), 현충일, 광복절, 추석연휴, 개천절, 한글날 대체공휴일(1010), 연말휴장일(1230)
  * - 2023(15일, 245거래일): 설연휴, 3·1절, 근로자의날, 어린이날, 부처님오신날 대체공휴일(0529), 현충일, 광복절, 추석연휴, 임시공휴일(1002), 개천절, 한글날, 성탄절, 연말휴장일(1229)
  * - 2024(18일, 244거래일): 신정, 설연휴, 3·1절, 22대 총선(0410), 근로자의날, 어린이날 대체공휴일(0506), 부처님오신날(0515), 현충일, 광복절, 추석연휴, 국군의날 임시공휴일(1001), 개천절, 한글날, 성탄절, 연말휴장일(1231)
  * - 2025(19일, 242거래일): 신정, 임시공휴일(0127), 설연휴, 3·1절 대체공휴일(0303), 근로자의날, 어린이날, 부처님오신날 대체공휴일(0506), 21대 대선(0603), 현충일, 광복절, 개천절, 추석연휴·대체공휴일(1006~1008), 한글날, 성탄절, 연말휴장일(1231)
- * - 2026(17일, 244거래일): 기존 2026 스냅샷(`holidays`) 재사용
+ * - 2026(17일, 244거래일): 기존 2026 스냅샷(`holidays`)과 분리된 독립 복제 Set
  */
 export const KRX_HISTORICAL_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySet<string>>> =
   Object.freeze({
-    2022: new Set(
-      '0131 0201 0202 0301 0309 0505 0601 0606 0815 0909 0912 1003 1010 1230'.split(' '),
-    ),
-    2023: new Set(
-      '0123 0124 0301 0501 0505 0529 0606 0815 0928 0929 1002 1003 1009 1225 1229'.split(' '),
-    ),
-    2024: new Set(
-      '0101 0209 0212 0301 0410 0501 0506 0515 0606 0815 0916 0917 0918 1001 1003 1009 1225 1231'.split(
-        ' ',
-      ),
-    ),
-    2025: new Set(
-      '0101 0127 0128 0129 0130 0303 0501 0505 0506 0603 0606 0815 1003 1006 1007 1008 1009 1225 1231'.split(
-        ' ',
-      ),
-    ),
-    2026: new Set(holidays),
+    2022: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2022]),
+    2023: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2023]),
+    2024: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2024]),
+    2025: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2025]),
+    2026: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2026]),
   });
+
+/** 지정 연도의 KRX 평일 휴장일(MMDD) 복제 Set을 반환한다(내부 저장소 불변성 보존). */
+export function getKrxHolidaysForYear(year: number): ReadonlySet<string> {
+  const internal = INTERNAL_KRX_HOLIDAYS_BY_YEAR[year];
+  return internal ? new Set(internal) : new Set();
+}
 
 interface ParsedCalendarDay {
   iso: string;
@@ -178,7 +197,7 @@ export function isKrxHistoricalTradingDay(day: string): boolean {
   if (!parsed) return false;
   if (!isHistoricalCalendarYearCovered(parsed.year)) return false;
   if (parsed.weekday < 1 || parsed.weekday > 5) return false;
-  const yearHolidays = KRX_HISTORICAL_HOLIDAYS_BY_YEAR[parsed.year];
+  const yearHolidays = INTERNAL_KRX_HOLIDAYS_BY_YEAR[parsed.year];
   return Boolean(yearHolidays && !yearHolidays.has(parsed.mmdd));
 }
 

@@ -1112,27 +1112,63 @@ async function acquireKernelFileLock(
   }
 }
 
+const CONNECTION_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENOTFOUND',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_CLOSED',
+  'ERR_STREAM_PREMATURE_CLOSE',
+]);
+
 function isConnectionFailure(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { code?: string; name?: string; message?: string; cause?: { code?: string } };
-  const code = e.code ?? e.cause?.code ?? '';
-  if (
-    code === 'ECONNREFUSED' ||
-    code === 'ECONNRESET' ||
-    code === 'EHOSTUNREACH' ||
-    code === 'ENOTFOUND' ||
-    code === 'UND_ERR_CONNECT_TIMEOUT' ||
-    code === 'UND_ERR_SOCKET'
-  ) {
-    return true;
+  let cursor: unknown = err;
+  for (let depth = 0; depth < 4 && cursor && typeof cursor === 'object'; depth += 1) {
+    const e = cursor as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+    if (typeof e.code === 'string' && CONNECTION_ERROR_CODES.has(e.code)) {
+      return true;
+    }
+    if (e.name === 'AbortError' || e.name === 'TimeoutError') {
+      return true;
+    }
+    const msg = typeof e.message === 'string' ? e.message : '';
+    if (
+      /ECONNREFUSED|ECONNRESET|EPIPE|ETIMEDOUT|fetch failed|connect ECONN|terminated|premature close|socket hang up|other side closed/i.test(
+        msg,
+      )
+    ) {
+      return true;
+    }
+    cursor = e.cause;
   }
-  const msg = String(e.message ?? '');
-  return /ECONNREFUSED|fetch failed|connect ECONN/i.test(msg);
+  return false;
+}
+
+/**
+ * `Content-Type` 헤더의 첫 세미콜론(`;`) 앞 MIME essence만 추출해 JSON MIME 여부를 엄격 검사한다.
+ * - `application/json` 또는 `*+json` 구조화 접미사만 허용하며 `text/plain; profile=application/json` 등을 거부한다.
+ */
+export function isJsonMimeContentType(headerValue: string | null | undefined): boolean {
+  if (typeof headerValue !== 'string') return false;
+  const semiIdx = headerValue.indexOf(';');
+  const essence = (semiIdx === -1 ? headerValue : headerValue.slice(0, semiIdx))
+    .trim()
+    .toLowerCase();
+  if (essence === 'application/json') return true;
+  return /^[a-z0-9!#$&^_.-]+\/[a-z0-9!#$&^_.-]+\+json$/.test(essence);
 }
 
 /**
  * 장기 수정주가 수집 전용 단일 검증 HTTP 클라이언트 함수(파일 전체에서 유일한 `fetch` 호출 지점).
  * - 루프백 `baseUrl`, 허용 화이트리스트 경로, `redirect: 'error'`, 타임아웃, POST CSRF 헤더를 강제한다.
+ * - 응답 본문 수신(`response.text()`)과 `JSON.parse()`를 엄격 분리해 본문 스트림 단절(`ECONNRESET` 등)을 연결 오류로 분류한다.
  */
 async function dailyApiRequest<T>(
   baseUrl: string,
@@ -1179,14 +1215,34 @@ async function dailyApiRequest<T>(
     );
   }
 
-  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-  const isJsonContentType = contentType.includes('application/json');
+  const rawContentType = response.headers.get('content-type') ?? '';
+  const isJsonContentType = isJsonMimeContentType(rawContentType);
+
+  let rawBodyText: string;
+  try {
+    rawBodyText = await response.text();
+  } catch (err) {
+    if (isConnectionFailure(err) || err instanceof TypeError) {
+      throw new DailyApiClientError(
+        0,
+        'SERVER_UNAVAILABLE',
+        `로컬 백엔드(${safeBaseUrl}) 응답 본문 수신 중 연결이 단절되었습니다.`,
+        true,
+      );
+    }
+    throw new DailyApiClientError(
+      0,
+      'BODY_READ_FAILED',
+      err instanceof Error ? err.message : '로컬 백엔드 응답 본문을 읽지 못했습니다.',
+      true,
+    );
+  }
 
   let parsedRaw: unknown = null;
   let jsonParseOk = false;
   if (isJsonContentType) {
     try {
-      parsedRaw = await response.json();
+      parsedRaw = JSON.parse(rawBodyText);
       jsonParseOk = true;
     } catch {
       parsedRaw = null;
@@ -1217,7 +1273,7 @@ async function dailyApiRequest<T>(
     throw new DailyApiClientError(
       response.status,
       'INVALID_CONTENT_TYPE',
-      `로컬 API가 JSON이 아닌 응답을 반환했습니다(content-type: ${contentType || '없음'}).`,
+      `로컬 API가 JSON이 아닌 응답을 반환했습니다(content-type: ${rawContentType || '없음'}).`,
       false,
     );
   }
@@ -1265,19 +1321,66 @@ interface DailyDetailResponse {
   bars: DailyPrice[];
 }
 
-function extractObservedDataset(payload: DatasetsResponse | null | undefined): ObservedDatasetSnapshot | null {
-  if (!payload || !Array.isArray(payload.datasets)) return null;
-  const found = payload.datasets.find((d) => d && d.id === 'observed-daily-local');
+/**
+ * `GET /api/research/datasets` 응답 스키마를 엄격 검증하고 `observed-daily-local` 항목을 추출한다.
+ * - `datasets` 배열 부재(예: `{}`) 또는 배열 항목의 `id` 문자열 누락 시 즉시 `INVALID_DATASETS_SCHEMA` 오류를 발생시킨다.
+ * - `promotable` 및 `available`은 반드시 엄격 불리언(`=== true`)으로만 판정한다(`"false"` 문자열 진리값 오판 차단).
+ */
+function parseAndExtractObservedDataset(payload: unknown): ObservedDatasetSnapshot | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new DailyApiClientError(
+      200,
+      'INVALID_DATASETS_SCHEMA',
+      'GET /api/research/datasets 응답이 유효한 JSON 객체가 아닙니다.',
+      false,
+    );
+  }
+  const datasets = (payload as { datasets?: unknown }).datasets;
+  if (!Array.isArray(datasets)) {
+    throw new DailyApiClientError(
+      200,
+      'INVALID_DATASETS_SCHEMA',
+      'GET /api/research/datasets 응답에 datasets 배열이 누락되었습니다.',
+      false,
+    );
+  }
+  for (const item of datasets) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      Array.isArray(item) ||
+      typeof (item as { id?: unknown }).id !== 'string' ||
+      (item as { id: string }).id.trim().length === 0
+    ) {
+      throw new DailyApiClientError(
+        200,
+        'INVALID_DATASETS_SCHEMA',
+        'GET /api/research/datasets 배열 항목에 유효한 문자열 id가 누락되었습니다.',
+        false,
+      );
+    }
+  }
+  const found = (datasets as Array<Record<string, unknown>>).find(
+    (d) => d.id === 'observed-daily-local',
+  );
   if (!found) return null;
+  const tradingDays =
+    typeof found.tradingDays === 'number' && Number.isFinite(found.tradingDays)
+      ? found.tradingDays
+      : 0;
+  const assetCount =
+    typeof found.assetCount === 'number' && Number.isFinite(found.assetCount)
+      ? found.assetCount
+      : 0;
   return {
-    id: found.id,
-    datasetKind: String(found.datasetKind ?? ''),
-    available: Boolean(found.available),
-    promotable: Boolean(found.promotable),
-    tradingDays: Number(found.tradingDays ?? 0),
-    assetCount: Number(found.assetCount ?? 0),
+    id: String(found.id),
+    datasetKind: typeof found.datasetKind === 'string' ? found.datasetKind : '',
+    available: found.available === true,
+    promotable: found.promotable === true,
+    tradingDays,
+    assetCount,
     datasetSha: typeof found.datasetSha === 'string' ? found.datasetSha : null,
-    sufficiencyStatus: String(found.sufficiencyStatus ?? ''),
+    sufficiencyStatus: typeof found.sufficiencyStatus === 'string' ? found.sufficiencyStatus : '',
   };
 }
 
@@ -1474,7 +1577,7 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     notes.push(ADJUSTED_SYNC_DRY_RUN_NOTE);
     try {
       const dsRes = await callApi<DatasetsResponse>('GET', '/api/research/datasets');
-      observedBefore = extractObservedDataset(dsRes.data);
+      observedBefore = parseAndExtractObservedDataset(dsRes.data);
       return buildReport({
         status: 'DRY_RUN_OK',
         detail: `드라이런 확인 완료: 대상 ${codes.length}종목 (${opts.from}~${opts.to}, 기대 ${opts.expectedDates.length}거래일). ${ADJUSTED_SYNC_DRY_RUN_NOTE}`,
@@ -1540,7 +1643,7 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     }
 
     const dsBeforeRes = await callApi<DatasetsResponse>('GET', '/api/research/datasets');
-    observedBefore = extractObservedDataset(dsBeforeRes.data);
+    observedBefore = parseAndExtractObservedDataset(dsBeforeRes.data);
 
     // 5) 1단계: 기준 종목(069500) 수집 및 양방향 과거 캘린더 선검증 (Fail-Closed)
     const refCode = codes[0]!;
@@ -1714,7 +1817,7 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
 
     // 7) 수집 완료 후 observed-daily-local 데이터셋 재조회 및 완료 판정
     const dsAfterRes = await callApi<DatasetsResponse>('GET', '/api/research/datasets');
-    observedAfter = extractObservedDataset(dsAfterRes.data);
+    observedAfter = parseAndExtractObservedDataset(dsAfterRes.data);
 
     const allSymbolsPassed =
       symbols.length === codes.length &&

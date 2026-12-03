@@ -36,6 +36,7 @@ import {
   assertSafeLockPath,
   buildDeterministicUuid,
   checkMidnightSafety,
+  isJsonMimeContentType,
   isNearKstMidnight,
   parseAndNormalizeCodes,
   parseSyncDailyArgs,
@@ -1372,6 +1373,354 @@ test('[R1 Carbon Major 2 + Astra Minor 2 + Astra Minor 1] --years 3 제한 · pr
       await closeServer(server);
     }
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[R3 Astra Major 1] 2번째 종목 step이 HTTP 200 헤더 전송 후 본문 읽기에서 ECONNRESET 단절 시 후속 종목 POST 0건 · exitCode 75 · 두 락 해제를 보장한다', async () => {
+  const expectedDates = krxHistoricalTradingDates(TEST_FROM, TEST_TO);
+  const startedCodes: string[] = [];
+  const runs = new Map<string, DailyRun>();
+  const barsByRun = new Map<string, DailyPrice[]>();
+
+  const server = createServer(async (req, res) => {
+    const urlPath = req.url ?? '/';
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ active: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ datasets: [] }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const code = String(body.code);
+      startedCodes.push(code);
+      const run: DailyRun = {
+        id,
+        code,
+        from: String(body.from),
+        to: String(body.to),
+        adjustment: 'adjusted',
+        calendar: body.calendar as DailyRun['calendar'],
+        source: 'kis-rest',
+        exchange: 'KRX',
+        endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+        startedAt: AFTER_CLOSE_NOW.toISOString(),
+        captureDate: '20261203',
+        nextDate: String(body.from),
+        coverageComplete: false,
+        status: {
+          environment: 'kis-paper',
+          source: 'kis-rest',
+          phase: 'partial',
+          complete: false,
+          staleAfterMs: 86_400_000,
+          observedAt: AFTER_CLOSE_NOW.toISOString(),
+          lastSuccessAt: null,
+          error: null,
+          pages: 0,
+        },
+        quality: {
+          state: 'pending',
+          missingDates: [],
+          unexpectedDates: [],
+          candidateMissingDates: [],
+          duplicates: 0,
+          emptyWindows: [],
+        },
+      };
+      runs.set(id, run);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ run }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily/step') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const prev = runs.get(id)!;
+      if (prev.code === '229200') {
+        // HTTP 200 JSON 헤더 및 일부 본문 전송 후 소켓 RST(ECONNRESET)로 스트림 단절 재현
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': '512',
+        });
+        res.write('{"run":{"id":"truncated');
+        res.socket?.resetAndDestroy();
+        return;
+      }
+      barsByRun.set(
+        id,
+        expectedDates.map((date) => ({
+          date,
+          open: 50000,
+          high: 50500,
+          low: 49500,
+          close: 50200,
+          volume: 10000,
+        })),
+      );
+      const next: DailyRun = {
+        ...prev,
+        nextDate: null,
+        coverageComplete: true,
+        status: { ...prev.status, phase: 'ready', complete: true, pages: 1 },
+        quality: { ...prev.quality, state: 'passed' },
+      };
+      runs.set(id, next);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ run: next }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      const id = urlPath.slice('/api/data/daily/'.length);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ run: runs.get(id), bars: barsByRun.get(id) ?? [] }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-r3-econnreset-'));
+  const kisLock = path.join(tmp, '.local', 'kis.lock');
+  const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+  try {
+    const opts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const report = await runSyncAdjustedDaily(opts);
+    assert.equal(report.status, 'SKIPPED_SERVER_UNAVAILABLE');
+    assert.equal(report.exitCode, 75);
+    assert.deepEqual(
+      startedCodes,
+      ['069500', '229200'],
+      '2번째 종목 본문 스트림 ECONNRESET 후 3~5번째 종목 POST는 0건이어야 합니다.',
+    );
+    assert.equal(existsSync(autoLock), false, 'autopilotLock은 해제되어야 합니다.');
+    assert.equal(existsSync(kisLock), false, 'kisLock은 해제되어야 합니다.');
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[R3 Astra Major 2 + Carbon Minor 1] MIME essence 엄격 검사 · --dry-run 200 {} 스키마 거부 · observed.promotable="false" 문자열 비승격(PARTIAL 1)을 검증한다', async () => {
+  // 1) MIME essence 단위 검증
+  assert.equal(isJsonMimeContentType('application/json'), true);
+  assert.equal(isJsonMimeContentType('application/json; charset=utf-8'), true);
+  assert.equal(isJsonMimeContentType('application/problem+json; charset=utf-8'), true);
+  assert.equal(isJsonMimeContentType('text/plain; charset=utf-8; hint=application/json'), false);
+  assert.equal(isJsonMimeContentType('text/plain; profile=application/json'), false);
+  assert.equal(isJsonMimeContentType('text/html; charset=utf-8'), false);
+  assert.equal(isJsonMimeContentType(''), false);
+
+  const expectedDates = krxHistoricalTradingDates(TEST_FROM, TEST_TO);
+  const runs = new Map<string, DailyRun>();
+  const barsByRun = new Map<string, DailyPrice[]>();
+  let datasetScenario: 'spoofedMime' | 'emptyObj' | 'stringFalsePromotable' = 'spoofedMime';
+
+  const server = createServer(async (req, res) => {
+    const urlPath = req.url ?? '/';
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ active: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      if (datasetScenario === 'spoofedMime') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8; hint=application/json' });
+        res.end(JSON.stringify({ datasets: [] }));
+        return;
+      }
+      if (datasetScenario === 'emptyObj') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          datasets: [
+            {
+              id: 'observed-daily-local',
+              datasetKind: 'observed_daily_adjusted',
+              available: true,
+              promotable: 'false',
+              tradingDays: expectedDates.length,
+              assetCount: 5,
+              datasetSha: 'sha-string-false',
+              sufficiencyStatus: 'SUFFICIENT_FOR_PROMOTION',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const run: DailyRun = {
+        id,
+        code: String(body.code),
+        from: String(body.from),
+        to: String(body.to),
+        adjustment: 'adjusted',
+        calendar: body.calendar as DailyRun['calendar'],
+        source: 'kis-rest',
+        exchange: 'KRX',
+        endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+        startedAt: AFTER_CLOSE_NOW.toISOString(),
+        captureDate: '20261203',
+        nextDate: String(body.from),
+        coverageComplete: false,
+        status: {
+          environment: 'kis-paper',
+          source: 'kis-rest',
+          phase: 'partial',
+          complete: false,
+          staleAfterMs: 86_400_000,
+          observedAt: AFTER_CLOSE_NOW.toISOString(),
+          lastSuccessAt: null,
+          error: null,
+          pages: 0,
+        },
+        quality: {
+          state: 'pending',
+          missingDates: [],
+          unexpectedDates: [],
+          candidateMissingDates: [],
+          duplicates: 0,
+          emptyWindows: [],
+        },
+      };
+      runs.set(id, run);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ run }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily/step') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const prev = runs.get(id)!;
+      barsByRun.set(
+        id,
+        expectedDates.map((date) => ({
+          date,
+          open: 50000,
+          high: 50500,
+          low: 49500,
+          close: 50200,
+          volume: 10000,
+        })),
+      );
+      const next: DailyRun = {
+        ...prev,
+        nextDate: null,
+        coverageComplete: true,
+        status: { ...prev.status, phase: 'ready', complete: true, pages: 1 },
+        quality: { ...prev.quality, state: 'passed' },
+      };
+      runs.set(id, next);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ run: next }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      const id = urlPath.slice('/api/data/daily/'.length);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ run: runs.get(id), bars: barsByRun.get(id) ?? [] }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-r3-mime-schema-'));
+  try {
+    const dryOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--dry-run',
+        '--kis-lock-path',
+        path.join(tmp, '.local', 'kis.lock'),
+        '--autopilot-lock-path',
+        path.join(tmp, '.local', 'autopilot.lock'),
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+
+    // 2) text/plain; charset=utf-8; hint=application/json 거부
+    datasetScenario = 'spoofedMime';
+    const spoofedRes = await runSyncAdjustedDaily(dryOpts);
+    assert.equal(spoofedRes.status, 'FAILED');
+    assert.equal(spoofedRes.errorCode, 'INVALID_CONTENT_TYPE');
+    assert.equal(spoofedRes.exitCode, 1);
+
+    // 3) --dry-run 200 application/json {} 스키마 미달 거부 (DRY_RUN_OK 오인 차단)
+    datasetScenario = 'emptyObj';
+    const emptyRes = await runSyncAdjustedDaily(dryOpts);
+    assert.equal(emptyRes.status, 'FAILED');
+    assert.equal(emptyRes.errorCode, 'INVALID_DATASETS_SCHEMA');
+    assert.equal(emptyRes.exitCode, 1);
+
+    // 4) observed.promotable = "false" (문자열) -> COMPLETED(0)이 아닌 PARTIAL(1), promotionReady === false
+    datasetScenario = 'stringFalsePromotable';
+    const stdOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        path.join(tmp, '.local', 'kis.lock'),
+        '--autopilot-lock-path',
+        path.join(tmp, '.local', 'autopilot.lock'),
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const stringFalseRes = await runSyncAdjustedDaily(stdOpts);
+    assert.equal(stringFalseRes.status, 'PARTIAL');
+    assert.equal(stringFalseRes.promotionReady, false);
+    assert.equal(stringFalseRes.observedAfter?.promotable, false);
+    assert.equal(stringFalseRes.exitCode, 1);
+  } finally {
+    await closeServer(server);
     rmSync(tmp, { recursive: true, force: true });
   }
 });
