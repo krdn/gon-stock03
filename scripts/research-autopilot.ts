@@ -2,11 +2,12 @@
  * 전략 스튜디오 정기 자동화 오케스트레이터 CLI (`scripts/research-autopilot.ts`).
  * - Plane R(오프라인 연구) + Plane A(DEMO Shadow Arena) 전용이며 실거래·KIS 주문 경로를 일절 호출하지 않는다.
  * - Node 24 네이티브 erasable TypeScript 및 `npx tsx` 양쪽 실행을 지원한다.
- * - 허용 Node 내장 모듈: `node:crypto`, `node:fs`, `node:fs/promises`, `node:path`, `node:url`.
+ * - 허용 Node 내장 모듈: `node:crypto`, `node:fs`, `node:fs/promises`, `node:net`(`createServer` 로컬 소켓 뮤텍스 전용), `node:path`, `node:url`.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,6 +31,10 @@ const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
 const SAFE_LOCK_BASENAME_RE = /^[A-Za-z0-9._-]+\.lock$/;
 const SAFE_REPORT_BASENAME_RE = /^[A-Za-z0-9._-]+\.json$/;
 const FORBIDDEN_PATH_TOKENS = ['.sqlite', '.sqlite-wal', '.sqlite-shm', '.sqlite-journal', '.db', '.env', '.git'] as const;
+
+/** 모든 `--dry-run` 반환 경로에서 일관되게 사용하는 투명 고지 문구. */
+export const DRY_RUN_READ_ONLY_NOTE =
+  '클라이언트 쓰기·Ablation 요청 0건 (GET /overview·GET /datasets 조회 전용; 서버 overview가 만료 고아 lease를 자체 정리할 수 있으며, --dry-run에서는 리포트 파일을 디스크에 기록하지 않습니다)';
 
 const BUDGET_ITERATIONS: Readonly<Record<AutopilotBudget, number>> = {
   quick: 4,
@@ -61,7 +66,7 @@ export const AUTOPILOT_HELP_TEXT = [
   '  --report-path <path>                                              리포트 JSON 저장 경로 (.local/*.json 전용)',
   '  --lock-path <path>                                                로컬 파일 락 경로 (.local/*.lock 전용)',
   `  --timeout-ms <ms>                                                 전체 실행 제한 시간 (기본: ${DEFAULT_TIMEOUT_MS}ms = 45분)`,
-  '  --dry-run                                                         클라이언트 쓰기·Ablation 요청 0건 (GET /overview·GET /datasets 조회 전용; 서버 overview가 만료 고아 lease를 자체 정리할 수 있음)',
+  `  --dry-run                                                         ${DRY_RUN_READ_ONLY_NOTE}`,
   '  --register-candidates                                             완료 후 승격 후보 등록 opt-in (기본: 비활성)',
   '  --json                                                            기계 판독 JSON 리포트 출력',
   '  -h, --help                                                        이 도움말을 출력하고 종료 (네트워크·파일 접근 0건)',
@@ -79,6 +84,7 @@ export type ResolvedResearchDatasetId = 'synthetic-regime-benchmark' | 'observed
 export type AutopilotBudget = (typeof ALLOWED_BUDGETS)[number];
 
 export type AutopilotStatus =
+  | 'IN_PROGRESS'
   | 'COMPLETED'
   | 'DRY_RUN_OK'
   | 'SKIPPED_SERVER_UNAVAILABLE'
@@ -212,6 +218,14 @@ export interface ResearchCandidateDto {
   primaryReason: string | null;
 }
 
+export interface RegisteredCandidateCheckpoint {
+  runId: string;
+  genomeId: string;
+  candidateId: string;
+  eligible: boolean;
+  primaryReason: string | null;
+}
+
 export interface AutopilotReport {
   schemaVersion: 'research-autopilot-report/1';
   weekKey: string;
@@ -228,6 +242,8 @@ export interface AutopilotReport {
   actualTrialsDelta: number | null;
   step2SkippedReason: string | null;
   dryRun: boolean;
+  reportWritten: boolean;
+  notes: string[];
   status: AutopilotStatus;
   detail: string;
   errorCode: string | null;
@@ -260,6 +276,7 @@ export interface AutopilotReport {
     primaryReason: string | null;
     reused: boolean;
   } | null;
+  registeredCandidates: RegisteredCandidateCheckpoint[];
   exitCode: number;
 }
 
@@ -301,12 +318,7 @@ export function estimateWorstCaseEvolutionTrials(budget: AutopilotBudget): numbe
 
 /**
  * 2단계(`guardrail_induction`) 최악 예상 시행 수의 수학적 보수 상한을 반환한다.
- * - `server/research/research-worker.ts` 기준:
- *   - `iter = 0`: 기준선 1건
- *   - `iter = 1`: `1(U팔) + (k>0 ? 1 : 0)(시드 규칙) + 3(induceScreenCap) + LOO(S1) + 1(생존자)`
- *     (`k = min(6, parentRuleCount)`, `S1 = k >= 4 ? k : min(4, k + 3)`, `LOO(S) = S <= 1 ? 0 : S*(S+1)/2 - 1`)
- *   - `iter = 2..N`: 각 최대 10건 (`k=0, S=3`)
- * - 결과: `quick` → `k=0: 41`, `k=6: 57` / `standard` → `k=0: 81`, `k=6: 97`.
+ * - `quick` → `k=0: 41`, `k=6: 57` / `standard` → `k=0: 81`, `k=6: 97`.
  */
 export function estimateWorstCaseInductionTrials(budget: AutopilotBudget, parentRuleCount: number): number {
   const iters = BUDGET_ITERATIONS[budget];
@@ -516,7 +528,6 @@ export function assertContainedLocalPath(
     );
   }
 
-  // 기존 상위 디렉터리 및 대상 파일의 심볼릭 링크·비정규 파일 검사
   const resolvedCwd = existsSync(cwd) ? realpathSync(cwd) : path.resolve(cwd);
   const expectedRealLocal = path.resolve(resolvedCwd, '.local');
 
@@ -585,7 +596,6 @@ export function parseAutopilotArgs(
   const defaultReportPath = path.join(cwd, '.local', 'research-autopilot-latest.json');
   const defaultLockPath = path.join(cwd, '.local', 'research-autopilot.lock');
 
-  // -h / --help는 네트워크·파일 접근 없이 즉시 반환
   if (argv.includes('--help') || argv.includes('-h')) {
     return {
       help: true,
@@ -784,71 +794,83 @@ interface AcquiredLockHandle {
   release: () => Promise<void>;
 }
 
+type LockAcquireResult =
+  | { acquired: true; handle: AcquiredLockHandle }
+  | { acquired: false; reason: string };
+
 /**
- * 선기입 임시파일(`wx` + `fsync`) + POSIX 원자 `link(tmp, lockPath)`로 빈 파일 창 없이 락을 획득한다.
- * - 생존 PID(`process.kill(pid, 0)` 성공 또는 `EPERM`)가 보유한 락은 만료 시각과 무관하게 절대 회수하지 않는다.
- * - 죽은 PID(`ESRCH`) 또는 유예(5초) 경과 손상 파일만 `rename(lockPath, staleClaimPath)`으로 선형화 회수한다.
+ * Linux 추상 Unix 도메인 소켓(비-Linux는 `.sock` 로컬 소켓) 커널 뮤텍스를 획득한다.
+ * - 숫자 TCP 포트를 일절 사용하지 않으며 문자열 소켓 경로에만 `listen(socketPath)`한다.
+ * - 동일 `resolvedLockPath` 동시 경쟁 시 OS 커널이 정확히 1개 프로세스만 허용하고 나머지는 `EADDRINUSE`를 반환한다.
+ */
+async function acquireKernelSocketMutex(resolvedLockPath: string): Promise<{ close: () => Promise<void> } | null> {
+  const hash = createHash('sha256').update(resolvedLockPath).digest('hex').slice(0, 32);
+  const isLinux = process.platform === 'linux';
+  const socketPath = isLinux
+    ? `\0gon-stock03-research-autopilot-${hash}`
+    : `${resolvedLockPath}.sock`;
+
+  return await new Promise<{ close: () => Promise<void> } | null>((resolvePromise, rejectPromise) => {
+    const srv = createServer();
+    srv.unref();
+
+    const onError = (err: NodeJS.ErrnoException) => {
+      srv.removeAllListeners();
+      if (err.code === 'EADDRINUSE') {
+        resolvePromise(null);
+        return;
+      }
+      rejectPromise(err);
+    };
+
+    srv.once('error', onError);
+    srv.listen(socketPath, () => {
+      srv.removeListener('error', onError);
+      resolvePromise({
+        async close() {
+          await new Promise<void>(done => {
+            srv.close(() => done());
+          });
+          if (!isLinux) {
+            await unlink(socketPath).catch(() => {});
+          }
+        },
+      });
+    });
+  });
+}
+
+/**
+ * 커널 OS 소켓 뮤텍스로 100% 직렬화된 락 획득·stale 회수를 수행한다.
+ * 1. 커널 소켓 뮤텍스를 먼저 획득한다(`EADDRINUSE` 시 디스크 `.lock` 파일에 손대지 않고 즉시 `SKIPPED_LOCK_HELD`).
+ * 2. 단독 보유 상태에서 기존 `.lock` 파일의 생존 PID 여부를 확인한다(생존 PID면 절대 회수하지 않고 수동 정리 안내와 함께 즉시 스킵).
+ * 3. 없거나 죽은 PID/유예 경과 손상 파일이면 단독 보유 상태에서 임시파일(`wx`+`fsync`) → `rename`으로 새 `.lock`을 게시한다.
+ * 4. `release()`는 커널 뮤텍스 보유 상태에서 자기 `ino`/`token`/`pid` 일치 `.lock`을 삭제한 뒤 커널 뮤텍스를 닫는다.
  */
 async function acquireLocalFileLock(
   lockPath: string,
   weekKey: string,
   timeoutMs: number,
-): Promise<AcquiredLockHandle | null> {
+): Promise<LockAcquireResult> {
   const lockDir = path.dirname(lockPath);
   await mkdir(lockDir, { recursive: true });
 
-  const token = randomUUID();
-  const nowMs = Date.now();
-  const payload: LockFilePayload = {
-    pid: process.pid,
-    token,
-    startedAt: new Date(nowMs).toISOString(),
-    expiresAt: new Date(nowMs + timeoutMs).toISOString(),
-    weekKey,
-    timeoutMs,
-  };
-
-  const tmpPath = path.join(lockDir, `.research-autopilot-lock-${process.pid}-${token}.tmp`);
-  const handle = await open(tmpPath, 'wx', 0o600);
-  try {
-    await handle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    await handle.sync();
-  } finally {
-    await handle.close();
+  const kernelMutex = await acquireKernelSocketMutex(lockPath);
+  if (!kernelMutex) {
+    return {
+      acquired: false,
+      reason: `로컬 자동화 커널 락(${lockPath})을 다른 활성 실행 인스턴스가 점유 중이므로 즉시 스킵합니다.`,
+    };
   }
 
   let acquiredIno = 0;
+  const token = randomUUID();
+  const tmpPath = path.join(lockDir, `.research-autopilot-lock-${process.pid}-${token}.tmp`);
+
   try {
-    const tmpStat = await lstat(tmpPath);
-    acquiredIno = tmpStat.ino;
-
-    const tryAtomicLink = async (): Promise<boolean> => {
-      try {
-        await link(tmpPath, lockPath);
-        return true;
-      } catch (err) {
-        const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
-        if (code === 'EEXIST') return false;
-        throw err;
-      }
-    };
-
-    if (!(await tryAtomicLink())) {
-      // 기존 락 검사: 심볼릭 링크/비정규 파일이면 즉시 차단, 생존 PID면 만료 여부와 무관하게 절대 회수 금지
-      let existingStat;
-      try {
-        existingStat = await lstat(lockPath);
-      } catch (err) {
-        const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
-        if (code === 'ENOENT') {
-          if (await tryAtomicLink()) {
-            return buildLockHandle(lockPath, token, acquiredIno);
-          }
-          return null;
-        }
-        throw err;
-      }
-
+    // 커널 뮤텍스 단독 보유 상태에서 디스크 .lock 점검
+    try {
+      const existingStat = await lstat(lockPath);
       if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
         throw new AutopilotCliError(
           'FORBIDDEN_LOCK_TARGET',
@@ -856,92 +878,97 @@ async function acquireLocalFileLock(
         );
       }
 
-      let reclaimable = false;
+      let liveHolderPid: number | null = null;
+      let corruptWithinGrace = false;
       try {
         const raw = await readFile(lockPath, 'utf8');
         const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
         if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
           if (isPidAlive(parsed.pid)) {
-            // 살아 있는 프로세스가 소유한 락은 만료 시각과 무관하게 절대 회수하지 않음
-            return null;
+            liveHolderPid = parsed.pid;
           }
-          reclaimable = true;
-        } else {
-          // pid 필드가 누락된 손상 파일은 5초 유예 경과 시에만 회수 허용
-          reclaimable = Date.now() - existingStat.mtimeMs > STALE_CORRUPT_LOCK_GRACE_MS;
+        } else if (Date.now() - existingStat.mtimeMs <= STALE_CORRUPT_LOCK_GRACE_MS) {
+          corruptWithinGrace = true;
         }
       } catch {
-        reclaimable = Date.now() - existingStat.mtimeMs > STALE_CORRUPT_LOCK_GRACE_MS;
-      }
-
-      if (!reclaimable) {
-        return null;
-      }
-
-      // 선형화된 stale 회수: rename으로 단일 회수자가 소유권을 원자 이전 후 재검증하여 삭제
-      const staleClaimPath = path.join(lockDir, `.research-autopilot-stale-${process.pid}-${randomUUID()}.tmp`);
-      try {
-        await rename(lockPath, staleClaimPath);
-      } catch (err) {
-        const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
-        if (code === 'ENOENT') {
-          if (await tryAtomicLink()) {
-            return buildLockHandle(lockPath, token, acquiredIno);
-          }
-          return null;
+        if (Date.now() - existingStat.mtimeMs <= STALE_CORRUPT_LOCK_GRACE_MS) {
+          corruptWithinGrace = true;
         }
-        throw err;
       }
 
-      try {
-        const claimedRaw = await readFile(staleClaimPath, 'utf8');
-        const claimed = JSON.parse(claimedRaw) as Partial<LockFilePayload>;
-        if (
-          typeof claimed.pid === 'number' &&
-          Number.isInteger(claimed.pid) &&
-          claimed.pid > 0 &&
-          isPidAlive(claimed.pid)
-        ) {
-          // 경쟁으로 살아있는 프로세스 락을 옮겼다면 즉시 복원 후 스킵
-          await link(staleClaimPath, lockPath).catch(() => {});
-          await unlink(staleClaimPath).catch(() => {});
-          return null;
-        }
-      } catch {
-        // 손상된 stale 파일 확정
+      if (liveHolderPid !== null) {
+        await kernelMutex.close();
+        return {
+          acquired: false,
+          reason:
+            `로컬 자동화 락(${lockPath})이 생존 PID ${liveHolderPid}에 의해 점유 중이므로 스킵합니다 ` +
+            `(비정상 종료 후 PID 재사용으로 오탐된 경우 프로세스를 확인한 뒤 ${lockPath} 파일을 수동 정리하세요).`,
+        };
       }
-
-      await unlink(staleClaimPath).catch(() => {});
-      if (!(await tryAtomicLink())) {
-        return null;
+      if (corruptWithinGrace) {
+        await kernelMutex.close();
+        return {
+          acquired: false,
+          reason: `로컬 자동화 락(${lockPath}) 기록이 최근 갱신 중이므로 스킵합니다.`,
+        };
       }
+    } catch (err) {
+      if (err instanceof AutopilotCliError) throw err;
+      const code = err && typeof err === 'object' ? (err as { code?: string }).code : '';
+      if (code !== 'ENOENT') throw err;
     }
 
-    return buildLockHandle(lockPath, token, acquiredIno);
-  } finally {
-    await unlink(tmpPath).catch(() => {});
-  }
-}
+    // 단독 보유 상태에서 완전한 JSON 임시파일 선기입·fsync 후 원자 rename 게시
+    const nowMs = Date.now();
+    const payload: LockFilePayload = {
+      pid: process.pid,
+      token,
+      startedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + timeoutMs).toISOString(),
+      weekKey,
+      timeoutMs,
+    };
 
-function buildLockHandle(lockPath: string, token: string, acquiredIno: number): AcquiredLockHandle {
-  return {
-    lockPath,
-    token,
-    async release() {
-      try {
-        const st = await lstat(lockPath);
-        if (st.isSymbolicLink() || !st.isFile()) return;
-        if (acquiredIno > 0 && st.ino !== acquiredIno) return;
-        const raw = await readFile(lockPath, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
-        if (parsed.token === token && parsed.pid === process.pid) {
-          await unlink(lockPath).catch(() => {});
-        }
-      } catch {
-        // 이미 삭제되었거나 읽기 불가한 경우 무시
-      }
-    },
-  };
+    const handle = await open(tmpPath, 'wx', 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+
+    const tmpStat = await lstat(tmpPath);
+    acquiredIno = tmpStat.ino;
+    await rename(tmpPath, lockPath);
+
+    return {
+      acquired: true,
+      handle: {
+        lockPath,
+        token,
+        async release() {
+          try {
+            const st = await lstat(lockPath);
+            if (!st.isSymbolicLink() && st.isFile() && (acquiredIno === 0 || st.ino === acquiredIno)) {
+              const raw = await readFile(lockPath, 'utf8');
+              const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
+              if (parsed.token === token && parsed.pid === process.pid) {
+                await unlink(lockPath).catch(() => {});
+              }
+            }
+          } catch {
+            // 이미 삭제되었거나 읽기 불가한 경우 무시
+          } finally {
+            await kernelMutex.close();
+          }
+        },
+      },
+    };
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    await kernelMutex.close();
+    throw err;
+  }
 }
 
 /** 임시파일 작성 + fsync + rename으로 리포트를 원자적으로 저장한다. */
@@ -1126,7 +1153,6 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   const callApi = <T>(method: 'GET' | 'POST', apiPath: string, body?: Record<string, unknown>) =>
     researchRequest<T>(baseUrl, method, apiPath, { body, requestTimeoutMs: reqTimeoutMs });
 
-  // 실행 중 단계별 상태를 보존해 중간 오류·체크포인트에도 정확한 원자 리포트를 생성
   let selectedDatasetId: ResolvedResearchDatasetId | null = null;
   let datasetReason = '';
   let nCumulativeBefore: number | null = null;
@@ -1146,6 +1172,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   let arenaWinnerGenomeId: string | null = null;
   let arenaWinnerScore: number | null = null;
   let candidateRegistered: AutopilotReport['candidateRegistered'] = null;
+  let trackedRegisteredCandidates: RegisteredCandidateCheckpoint[] = [];
 
   const buildReport = (
     overrides: Partial<AutopilotReport> & { status: AutopilotStatus; detail: string; exitCode: number },
@@ -1160,6 +1187,16 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
         : plannedInductionWorstCase;
     const plannedWorstCaseTrials =
       plannedEvoWorstCase + (step2SkippedReason ? 0 : (effectiveInduction ?? 0));
+
+    const extraNotes = Array.isArray(overrides.notes) ? overrides.notes : [];
+    const notes = opts.dryRun
+      ? Array.from(new Set([DRY_RUN_READ_ONLY_NOTE, ...extraNotes]))
+      : [...extraNotes];
+
+    const detail =
+      opts.dryRun && !overrides.detail.includes(DRY_RUN_READ_ONLY_NOTE)
+        ? `${overrides.detail} · ${DRY_RUN_READ_ONLY_NOTE}`
+        : overrides.detail;
 
     return {
       schemaVersion: 'research-autopilot-report/1',
@@ -1177,6 +1214,8 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       actualTrialsDelta,
       step2SkippedReason,
       dryRun: opts.dryRun,
+      reportWritten: false,
+      notes,
       errorCode: null,
       errorMessage: null,
       nCumulativeBefore: nBefore,
@@ -1194,27 +1233,35 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
         arenaWinnerScore,
       },
       candidateRegistered,
+      registeredCandidates: [...trackedRegisteredCandidates],
       ...overrides,
+      // dryRun에서는 항상 reportWritten=false, detail·notes 투명 고지 강제
+      ...(opts.dryRun ? { reportWritten: false, detail, notes } : {}),
     };
   };
 
   const finalize = async (report: AutopilotReport): Promise<AutopilotReport> => {
     if (!opts.dryRun) {
-      await writeReportAtomically(reportPath, report);
+      const persisted: AutopilotReport = { ...report, reportWritten: true };
+      await writeReportAtomically(reportPath, persisted);
+      return persisted;
     }
-    return report;
+    return { ...report, reportWritten: false };
   };
 
   let lockHandle: AcquiredLockHandle | null = null;
   if (!opts.dryRun) {
-    lockHandle = await acquireLocalFileLock(lockPath, opts.weekKey, opts.timeoutMs);
-    if (!lockHandle) {
+    const acquired = await acquireLocalFileLock(lockPath, opts.weekKey, opts.timeoutMs);
+    if (!acquired.acquired) {
       return buildReport({
         status: 'SKIPPED_LOCK_HELD',
-        detail: `로컬 자동화 락(${lockPath})을 다른 활성 프로세스가 점유 중이므로 즉시 스킵합니다.`,
+        detail: acquired.reason,
+        notes: [acquired.reason],
+        reportWritten: false,
         exitCode: 0,
       });
     }
+    lockHandle = acquired.handle;
   }
 
   try {
@@ -1261,16 +1308,18 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
 
     // 2. DSR 보호 데이터셋 정책 판정
     if (opts.dataset === 'auto') {
+      selectedDatasetId = 'observed-daily-local';
       if (observedTradingDays >= MIN_RESEARCH_TRADING_DAYS) {
-        selectedDatasetId = 'observed-daily-local';
         datasetReason = 'AUTO_SELECTED_OBSERVED_SUFFICIENT';
       } else {
-        selectedDatasetId = 'observed-daily-local';
         datasetReason = 'OBSERVED_INSUFFICIENT_TRADING_DAYS_NO_SYNTHETIC_FALLBACK';
+        const baseDetail = opts.dryRun
+          ? `관측 일봉 ${observedTradingDays}일 < 연구 최소 ${MIN_RESEARCH_TRADING_DAYS}일 — DSR 보호 대상(합성 폴백 금지)`
+          : `관측 일봉 ${observedTradingDays}일 < 연구 최소 ${MIN_RESEARCH_TRADING_DAYS}일 — DSR 보호를 위해 합성 폴백 없이 진단 리포트만 저장합니다.`;
         return await finalize(
           buildReport({
             status: 'SKIPPED_OBSERVED_INSUFFICIENT',
-            detail: `관측 일봉 ${observedTradingDays}일 < 연구 최소 ${MIN_RESEARCH_TRADING_DAYS}일 — DSR 보호를 위해 합성 폴백 없이 진단 리포트만 저장합니다.`,
+            detail: baseDetail,
             nCumulativeAfter: nCumulativeBefore,
             exitCode: 0,
           }),
@@ -1295,24 +1344,23 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       datasetReason = 'EXPLICIT_SYNTHETIC_BENCHMARK';
     }
 
-    // 3. --dry-run 모드: 클라이언트 POST 쓰기·Ablation 요청 0건 (서버 overview의 자체 lease 정리는 투명 명시)
+    // 3. --dry-run 모드: 모든 진단 사유를 일관된 투명 고지(DRY_RUN_READ_ONLY_NOTE)와 함께 반환(디스크 미기록)
     if (opts.dryRun) {
-      const notes: string[] = [];
-      if ((overview.counts?.activeRuns ?? 0) > 0) notes.push(`활성 수동 라운드 ${overview.counts.activeRuns}건`);
-      if (overview.riskHalted) notes.push('전역 긴급정지 활성');
+      const diagNotes: string[] = [];
+      if ((overview.counts?.activeRuns ?? 0) > 0) diagNotes.push(`활성 수동 라운드 ${overview.counts.activeRuns}건`);
+      if (overview.riskHalted) diagNotes.push('전역 긴급정지 활성');
       if (plannedEvoWorstCase > opts.maxTrials) {
-        notes.push(`1단계 최악 시행(${plannedEvoWorstCase}) > 상한(${opts.maxTrials})`);
+        diagNotes.push(`1단계 최악 시행(${plannedEvoWorstCase}) > 상한(${opts.maxTrials})`);
       } else if (plannedEvoWorstCase + defaultInductionMax > opts.maxTrials) {
-        notes.push(`2단계 가드레일 유도는 실측 잔여 예산에 따라 생략될 수 있음(상한 ${opts.maxTrials})`);
+        diagNotes.push(`2단계 가드레일 유도는 실측 잔여 예산에 따라 생략될 수 있음(상한 ${opts.maxTrials})`);
       }
-      const transparencyNote =
-        '클라이언트 쓰기·Ablation 요청 0건 (GET /overview·GET /datasets 조회 전용; 서버 overview가 만료 고아 lease를 자체 정리할 수 있음)';
       return buildReport({
         status: 'DRY_RUN_OK',
+        notes: diagNotes,
         detail:
-          notes.length > 0
-            ? `${transparencyNote} · 사전 진단: ${notes.join(', ')}`
-            : `${transparencyNote} · 대상=${selectedDatasetId}, budget=${opts.budget}, 1단계 상한=${plannedEvoWorstCase}, 2단계 최대 상한=${defaultInductionMax}, --max-trials=${opts.maxTrials}`,
+          diagNotes.length > 0
+            ? `${DRY_RUN_READ_ONLY_NOTE} · 사전 진단: ${diagNotes.join(', ')}`
+            : `${DRY_RUN_READ_ONLY_NOTE} · 대상=${selectedDatasetId}, budget=${opts.budget}, 1단계 상한=${plannedEvoWorstCase}, 2단계 최대 상한=${defaultInductionMax}, --max-trials=${opts.maxTrials}`,
         nCumulativeAfter: nCumulativeBefore,
         exitCode: 0,
       });
@@ -1349,6 +1397,18 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
           nCumulativeAfter: nCumulativeBefore,
           exitCode: 0,
         }),
+      );
+    }
+
+    // 이전 같은 주차 리포트에서 체크포인트(arenaId · registeredCandidates) 사전 로드
+    const prevReport = await readPreviousReport(reportPath);
+    if (prevReport?.weekKey === opts.weekKey && Array.isArray(prevReport.registeredCandidates)) {
+      trackedRegisteredCandidates = prevReport.registeredCandidates.filter(
+        (c): c is RegisteredCandidateCheckpoint =>
+          Boolean(c) &&
+          typeof c.runId === 'string' &&
+          typeof c.genomeId === 'string' &&
+          typeof c.candidateId === 'string',
       );
     }
 
@@ -1444,7 +1504,6 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
           parentRuleCount = rec.genome.risk.rules.length;
         }
       } catch {
-        // 조회 실패 시 보수적 최악 규칙 수(6) 유지
         parentRuleCount = 6;
       }
     }
@@ -1464,7 +1523,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
             genomeId: step1ChampionId,
             seed: `autopilot-${opts.weekKey}-gi`,
             mode: 'guardrail_induction',
-            budgetPreset: opts.budget,
+            budgetPreset: selectedDatasetId ? opts.budget : opts.budget,
             datasetId: selectedDatasetId,
             idempotencyKey: `autopilot-${opts.weekKey}-${datasetSlug}-s2-gi-${opts.budget}`,
           },
@@ -1529,17 +1588,11 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       }
     }
 
-    // 8. Step 4 — DEMO Shadow Arena (체크포인트·미완료 재개·완료 재사용·엄격 상태 판정)
-    const [genomesRes, arenasRes, prevReport] = await Promise.all([
-      callApi<{ genomes: ResearchGenomeDto[] }>('GET', '/api/research/genomes?limit=50'),
-      callApi<{ sessions: ResearchArenaDto[] }>('GET', '/api/research/arena?limit=50'),
-      readPreviousReport(reportPath),
-    ]);
-
+    // 8. Step 4 — DEMO Shadow Arena (체크포인트 직접 GET · 수동 paused 비침범 · IN_PROGRESS 체크포인트)
+    const genomesRes = await callApi<{ genomes: ResearchGenomeDto[] }>('GET', '/api/research/genomes?limit=50');
     const preferredArenaIds = [step2ChampionId, step1ChampionId].filter((v): v is string => Boolean(v));
     const participants = selectArenaParticipants(preferredArenaIds, genomesRes.data.genomes ?? [], 6);
     const participantSig = sortedGenomeSignature(participants);
-    const existingSessions = arenasRes.data.sessions ?? [];
 
     const isSameCombo = (s: ResearchArenaDto) =>
       s.datasetId === selectedDatasetId && sortedGenomeSignature(s.genomeIds) === participantSig;
@@ -1548,37 +1601,45 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
 
     let currentArena: ResearchArenaDto | null = null;
 
-    // 8-a. 기존 리포트 체크포인트의 동일 주차 Arena 대조(완료 또는 미완료 재개 대상)
-    if (prevReport?.weekKey === opts.weekKey && typeof prevReport.arenaId === 'string') {
-      const matchedPrev = existingSessions.find(
-        s => s.id === prevReport.arenaId && isSameCombo(s) && (s.state === 'completed' || isResumableState(s)),
-      );
-      if (matchedPrev) {
-        currentArena = matchedPrev;
-        trackedArenaReused = true;
+    // 8-a. 이전 체크포인트에 같은 (weekKey, datasetId)의 arenaId가 있으면 목록 50건 한도 대신 GET /arena/:id로 직접 조회
+    if (
+      prevReport?.weekKey === opts.weekKey &&
+      prevReport.datasetId === selectedDatasetId &&
+      typeof prevReport.arenaId === 'string' &&
+      SAFE_ID_RE.test(prevReport.arenaId)
+    ) {
+      try {
+        const safePrevArenaId = assertSafePathSegment(prevReport.arenaId, 'arenaId');
+        const directRes = await callApi<{ arena: ResearchArenaDto }>(
+          'GET',
+          `/api/research/arena/${safePrevArenaId}`,
+        );
+        const directArena = directRes.data.arena;
+        if (directArena && isSameCombo(directArena) && (directArena.state === 'completed' || isResumableState(directArena))) {
+          currentArena = directArena;
+          trackedArenaReused = true;
+        }
+      } catch (err) {
+        if (!(err instanceof ResearchClientError && err.status === 404)) {
+          throw err;
+        }
       }
     }
 
-    // 8-b. 원장 목록에서 동일 주차 완료 세션 우선, 없으면 미완료 재개 가능 세션 대조
+    // 8-b. 체크포인트 미일치 시 원장 목록에서 오직 'completed'인 동일 주차·동일 조합 세션만 재사용 (수동 paused/running/ready 침범 금지)
     if (!currentArena) {
+      const arenasRes = await callApi<{ sessions: ResearchArenaDto[] }>('GET', '/api/research/arena?limit=50');
+      const existingSessions = arenasRes.data.sessions ?? [];
       const sameWeekCompleted = existingSessions.find(
         s => s.state === 'completed' && isSameCombo(s) && computeKstIsoWeekKey(new Date(s.createdAt)) === opts.weekKey,
       );
       if (sameWeekCompleted) {
         currentArena = sameWeekCompleted;
         trackedArenaReused = true;
-      } else {
-        const sameWeekResumable = existingSessions.find(
-          s => isResumableState(s) && isSameCombo(s) && computeKstIsoWeekKey(new Date(s.createdAt)) === opts.weekKey,
-        );
-        if (sameWeekResumable) {
-          currentArena = sameWeekResumable;
-          trackedArenaReused = true;
-        }
       }
     }
 
-    // 8-c. 신규 Arena 생성이 필요한 경우
+    // 8-c. 신규 Arena 생성
     if (!currentArena && participants.length >= 2) {
       const preArenaOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
       if (preArenaOv.data.riskHalted === true) {
@@ -1601,12 +1662,13 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       trackedArenaId = currentArena.id;
       trackedArenaReused = false;
 
-      // arena/start 직후 체크포인트 리포트 즉시 저장(중단 후 재실행 시 동일 arenaId 재개 보장)
+      // arena/start 직후 IN_PROGRESS 체크포인트 리포트 즉시 저장
       await writeReportAtomically(
         reportPath,
         buildReport({
-          status: 'TIMEOUT_LEFT_RUNNING',
-          detail: `Shadow Arena(${currentArena.id}) 시작 체크포인트 기록`,
+          status: 'IN_PROGRESS',
+          reportWritten: true,
+          detail: `Shadow Arena(${currentArena.id}) 실행 중 체크포인트 기록`,
           nCumulativeAfter: preArenaOv.data.nCumulative,
           exitCode: 0,
         }),
@@ -1657,7 +1719,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
           );
           activeArena = stepped.data.arena;
         } catch (err) {
-          // 오직 409 REVISION_CONFLICT인 경우에만 마감·riskHalted 재확인 후 1회 재시도
+          // 오직 409 REVISION_CONFLICT인 경우에만 GET 2종(overview·arena) 후 재시도 POST 직전에 마감 재확인
           if (err instanceof ResearchClientError && err.status === 409 && err.code === 'REVISION_CONFLICT') {
             if (Date.now() >= deadlineAt) {
               return await finalize(
@@ -1689,6 +1751,17 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
             ) {
               break;
             }
+            // 두 GET 조회 완료 직후, 재시도 POST 직전 기한 재검사
+            if (Date.now() >= deadlineAt) {
+              return await finalize(
+                buildReport({
+                  status: 'TIMEOUT_LEFT_RUNNING',
+                  detail: `Shadow Arena(${activeArena.id}) 409 재조회 직후 제한 시간을 초과해 재시도 POST 없이 종료합니다.`,
+                  nCumulativeAfter: null,
+                  exitCode: EX_TIMEOUT,
+                }),
+              );
+            }
             const retried = await callApi<{ arena: ResearchArenaDto }>(
               'POST',
               `/api/research/arena/${safeArenaId}/step`,
@@ -1705,7 +1778,6 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       arenaWinnerGenomeId = activeArena.standings[0]?.genomeId ?? null;
       arenaWinnerScore = activeArena.standings[0]?.totalScore ?? null;
 
-      // 엄격한 완료 판정: completed 외 상태는 절대 COMPLETED 또는 후보 등록으로 진행하지 않음
       if (activeArena.state === 'halted') {
         const postHaltOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
         return await finalize(
@@ -1747,39 +1819,67 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       }
     }
 
-    // 9. Step 5 — 승격 후보 등록 진단 (--register-candidates opt-in 시에만, 기존 중복 조회 후 POST)
+    // 9. Step 5 — 승격 후보 등록 진단 (체크포인트 registeredCandidates + GET /candidates 양쪽 대조로 100건 초과 중복 차단)
     if (opts.registerCandidates && finalChampionId) {
       const preCandOv = await callApi<ResearchOverviewDto>('GET', '/api/research/overview');
       if (preCandOv.data.riskHalted !== true) {
-        const existingCands = await callApi<{ candidates: ResearchCandidateDto[] }>(
-          'GET',
-          '/api/research/candidates?limit=100',
-        );
-        const matchedCand = (existingCands.data.candidates ?? []).find(
+        const matchedCheckpoint = trackedRegisteredCandidates.find(
           c => c.runId === finalSourceRunId && c.genomeId === finalChampionId,
         );
-        if (matchedCand) {
+        if (matchedCheckpoint) {
           candidateRegistered = {
-            id: matchedCand.id,
-            genomeId: matchedCand.genomeId,
-            eligible: matchedCand.eligible,
-            primaryReason: matchedCand.primaryReason ?? null,
+            id: matchedCheckpoint.candidateId,
+            genomeId: matchedCheckpoint.genomeId,
+            eligible: matchedCheckpoint.eligible,
+            primaryReason: matchedCheckpoint.primaryReason,
             reused: true,
           };
         } else {
-          const safeTargetRunId = assertSafePathSegment(finalSourceRunId, 'runId');
-          const candRes = await callApi<{ candidate: ResearchCandidateDto }>(
-            'POST',
-            `/api/research/runs/${safeTargetRunId}/candidates`,
-            { genomeId: finalChampionId },
+          const existingCands = await callApi<{ candidates: ResearchCandidateDto[] }>(
+            'GET',
+            '/api/research/candidates?limit=100',
           );
-          candidateRegistered = {
-            id: candRes.data.candidate.id,
-            genomeId: candRes.data.candidate.genomeId,
-            eligible: candRes.data.candidate.eligible,
-            primaryReason: candRes.data.candidate.primaryReason ?? null,
-            reused: false,
-          };
+          const matchedApi = (existingCands.data.candidates ?? []).find(
+            c => c.runId === finalSourceRunId && c.genomeId === finalChampionId,
+          );
+          if (matchedApi) {
+            candidateRegistered = {
+              id: matchedApi.id,
+              genomeId: matchedApi.genomeId,
+              eligible: matchedApi.eligible,
+              primaryReason: matchedApi.primaryReason ?? null,
+              reused: true,
+            };
+            trackedRegisteredCandidates.push({
+              runId: finalSourceRunId,
+              genomeId: matchedApi.genomeId,
+              candidateId: matchedApi.id,
+              eligible: matchedApi.eligible,
+              primaryReason: matchedApi.primaryReason ?? null,
+            });
+          } else {
+            const safeTargetRunId = assertSafePathSegment(finalSourceRunId, 'runId');
+            const candRes = await callApi<{ candidate: ResearchCandidateDto }>(
+              'POST',
+              `/api/research/runs/${safeTargetRunId}/candidates`,
+              { genomeId: finalChampionId },
+            );
+            const created = candRes.data.candidate;
+            candidateRegistered = {
+              id: created.id,
+              genomeId: created.genomeId,
+              eligible: created.eligible,
+              primaryReason: created.primaryReason ?? null,
+              reused: false,
+            };
+            trackedRegisteredCandidates.push({
+              runId: finalSourceRunId,
+              genomeId: created.genomeId,
+              candidateId: created.id,
+              eligible: created.eligible,
+              primaryReason: created.primaryReason ?? null,
+            });
+          }
         }
       }
     }
@@ -1801,7 +1901,6 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       }),
     );
   } catch (err) {
-    // 단계 실행 중 어떤 오류가 발생하더라도 원자 실패 리포트를 기록하고 종료코드 1 반환
     const errCode =
       err instanceof ResearchClientError
         ? err.code
@@ -1842,7 +1941,7 @@ async function runCliMain(argv: readonly string[]): Promise<void> {
       process.stdout.write(
         `[research-autopilot] status=${report.status} week=${report.weekKey} dataset=${report.datasetId ?? 'none'} ` +
           `nCumulative=${report.nCumulativeBefore ?? '-'}->${report.nCumulativeAfter ?? '-'} ` +
-          `delta=${report.actualTrialsDelta ?? '-'} arena=${report.arenaId ?? 'none'} exit=${report.exitCode}\n${report.detail}\n`,
+          `delta=${report.actualTrialsDelta ?? '-'} arena=${report.arenaId ?? 'none'} reportWritten=${report.reportWritten} exit=${report.exitCode}\n${report.detail}\n`,
       );
     }
     process.exitCode = report.exitCode;

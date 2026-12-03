@@ -6,6 +6,7 @@
  */
 import type {
   ExternalRsiRunEntry,
+  ResearchArenaSessionRecord,
   ResearchDatasetId,
   ResearchDatasetSummary,
   ResearchOverviewResponse,
@@ -429,36 +430,49 @@ function statusToLabel(status: PlaybookStageStatus): '완료' | '진행 중' | '
 }
 
 /**
- * `overview`·`datasets`·`rsiRuns`만으로 5단계 라이브 작업 진행과정, 최근 자동화 실행,
+ * `overview`·`datasets`·`rsiRuns`·`arenaSessions`만으로 5단계 라이브 작업 진행과정, 최근 자동화 실행,
  * 관측 일봉 준비도를 실시간 계산한다(추가 네트워크 요청 0건).
  */
 export function computePlaybookLiveProgress(input: {
   overview: ResearchOverviewResponse | null;
   datasets?: readonly ResearchDatasetSummary[];
   rsiRuns?: readonly ExternalRsiRunEntry[];
+  arenaSessions?: readonly ResearchArenaSessionRecord[];
 }): PlaybookLiveProgress {
   const { overview } = input;
   const counts = overview?.counts;
   const effectiveDatasets =
     input.datasets && input.datasets.length > 0 ? input.datasets : (overview?.datasets ?? []);
   const rsiList = Array.isArray(input.rsiRuns) ? input.rsiRuns : [];
+  const loadedArenas = Array.isArray(input.arenaSessions) ? input.arenaSessions : [];
   const topGenomes = overview?.topGenomes ?? [];
   const recentRuns = overview?.recentRuns ?? [];
 
   const completedRuns = counts?.completedRuns ?? 0;
   const activeRuns = counts?.activeRuns ?? 0;
   const trialsCumulative = counts?.trialsCumulative ?? overview?.nCumulative ?? 0;
-  const arenaSessions = counts?.arenaSessions ?? 0;
+  const arenaSessionsCount = counts?.arenaSessions ?? 0;
   const candidates = counts?.candidates ?? 0;
   const genomes = counts?.genomes ?? 0;
   const seeds = counts?.seeds ?? 0;
+  const verifiedRsiCount = rsiList.filter(r => r.verified === true).length;
   const rsiRunsCount = rsiList.length;
 
-  // 1단계: 무제한 탐색·진화 완료 라운드 존재 여부
-  const stage1Done = completedRuns >= 1;
-  const stage1Status: PlaybookStageStatus = stage1Done ? 'done' : activeRuns > 0 ? 'in_progress' : 'pending';
+  // 1단계: recentRuns 중 mode === 'evolution' && state === 'completed' 존재 시에만 완료 (ablation 완료만 있으면 미완료)
+  const hasCompletedEvolutionRun = recentRuns.some(
+    r => r.mode === 'evolution' && r.state === 'completed',
+  );
+  const hasActiveEvolutionRun = recentRuns.some(
+    r => r.mode === 'evolution' && (r.state === 'running' || r.state === 'queued'),
+  );
+  const stage1Done = hasCompletedEvolutionRun;
+  const stage1Status: PlaybookStageStatus = stage1Done
+    ? 'done'
+    : hasActiveEvolutionRun || activeRuns > 0 || completedRuns >= 1
+      ? 'in_progress'
+      : 'pending';
 
-  // 2단계: guardrail_induction 완료 라운드 또는 실제 가드레일 규칙 보유 게놈 존재 (completedRuns >= 2 단순 카운트 금지)
+  // 2단계: guardrail_induction 완료 라운드 또는 실제 가드레일 규칙 보유 게놈 존재
   const hasCompletedInductionRun = recentRuns.some(
     r => r.mode === 'guardrail_induction' && r.state === 'completed',
   );
@@ -475,7 +489,7 @@ export function computePlaybookLiveProgress(input: {
       ? 'in_progress'
       : 'pending';
 
-  // 3단계: ablation 완료 라운드 또는 ablation 리포트 보유 게놈 존재 (trialsCumulative >= 10만으로 완료 단정 금지)
+  // 3단계: ablation 완료 라운드 또는 ablation 리포트 보유 게놈 존재
   const hasCompletedAblationRun = recentRuns.some(
     r => r.mode === 'ablation' && r.state === 'completed',
   );
@@ -487,24 +501,40 @@ export function computePlaybookLiveProgress(input: {
       ? 'in_progress'
       : 'pending';
 
-  // 4단계: DEMO Shadow Arena 토너먼트 세션 존재
-  const stage4Done = arenaSessions >= 1;
-  const stage4Status: PlaybookStageStatus = stage4Done ? 'done' : 'pending';
+  // 4단계: 실제 완료(state === 'completed') Arena 세션 확인 시에만 완료 (미로드/미완료 세션만으로 완료 단정 금지)
+  const completedArenaCount = loadedArenas.filter(s => s.state === 'completed').length;
+  const stage4Done = completedArenaCount >= 1;
+  const stage4Status: PlaybookStageStatus = stage4Done
+    ? 'done'
+    : loadedArenas.length > 0 || arenaSessionsCount >= 1
+      ? 'in_progress'
+      : 'pending';
+  const stage4Evidence = stage4Done
+    ? `완료 아레나 세션 ${completedArenaCount}건 확인`
+    : loadedArenas.length > 0
+      ? `아레나 세션 ${loadedArenas.length}건 존재 · 완료 세션 0건`
+      : arenaSessionsCount >= 1
+        ? `세션 ${arenaSessionsCount}건 기록됨 — 아레나 탭에서 완료 상태 확인`
+        : '아레나 세션 실행 대기';
 
-  // 5단계: 승격 후보 진단과 외부 bwrap RSI를 개별 서브 증거로 분리 판정 (둘 다 충족 시 완료, 하나만 충족 시 진행 중)
+  // 5단계: 승격 후보 진단과 검증 통과(verified === true) bwrap RSI를 개별 서브 증거로 분리 판정
   const hasCandidates = candidates >= 1;
-  const hasRsiRuns = rsiRunsCount >= 1;
+  const hasVerifiedRsi = verifiedRsiCount >= 1;
   const stage5Status: PlaybookStageStatus =
-    hasCandidates && hasRsiRuns ? 'done' : hasCandidates || hasRsiRuns ? 'in_progress' : 'pending';
+    hasCandidates && hasVerifiedRsi ? 'done' : hasCandidates || hasVerifiedRsi ? 'in_progress' : 'pending';
 
   const stage5Evidence =
-    hasCandidates && hasRsiRuns
-      ? `후보 진단 ${candidates}건 완료 · bwrap RSI ${rsiRunsCount}건 완료`
+    hasCandidates && hasVerifiedRsi
+      ? `후보 진단 ${candidates}건 완료 · 검증 통과 bwrap RSI ${verifiedRsiCount}건`
       : hasCandidates
-        ? `후보 진단 ${candidates}건 완료 · bwrap RSI 미실행`
-        : hasRsiRuns
-          ? `후보 진단 미실행 · bwrap RSI ${rsiRunsCount}건 완료`
-          : '후보 진단 0건 · bwrap RSI 0건';
+        ? rsiRunsCount > 0
+          ? `후보 진단 ${candidates}건 완료 · bwrap RSI 검증 통과 0/${rsiRunsCount}건`
+          : `후보 진단 ${candidates}건 완료 · bwrap RSI 미실행`
+        : hasVerifiedRsi
+          ? `후보 진단 미실행 · 검증 통과 bwrap RSI ${verifiedRsiCount}건`
+          : rsiRunsCount > 0
+            ? `후보 진단 0건 · bwrap RSI 검증 통과 0/${rsiRunsCount}건`
+            : '후보 진단 0건 · bwrap RSI 0건';
 
   const stages: PlaybookStageSummary[] = [
     {
@@ -515,10 +545,12 @@ export function computePlaybookLiveProgress(input: {
       status: stage1Status,
       statusLabel: statusToLabel(stage1Status),
       evidence: stage1Done
-        ? `완료 라운드 ${completedRuns}건 · 게놈 ${genomes}종(시드 ${seeds}종)`
+        ? `진화 완료 확인 · 전체 완료 라운드 ${completedRuns}건 · 게놈 ${genomes}종(시드 ${seeds}종)`
         : activeRuns > 0
           ? `진행 중 라운드 ${activeRuns}건`
-          : '완료 라운드 없음',
+          : completedRuns >= 1
+            ? `완료 라운드 ${completedRuns}건(최근 10건 내 무제한 진화 완료 미확인)`
+            : '완료 라운드 없음',
       targetTab: 'evolution',
     },
     {
@@ -560,7 +592,7 @@ export function computePlaybookLiveProgress(input: {
       shortTitle: 'Shadow Arena',
       status: stage4Status,
       statusLabel: statusToLabel(stage4Status),
-      evidence: stage4Done ? `아레나 세션 ${arenaSessions}건 기록` : '아레나 세션 실행 대기',
+      evidence: stage4Evidence,
       targetTab: 'arena',
     },
     {
@@ -594,7 +626,7 @@ export function computePlaybookLiveProgress(input: {
       completedRuns,
       activeRuns,
       trialsCumulative,
-      arenaSessions,
+      arenaSessions: arenaSessionsCount,
       candidates,
       rsiRunsCount,
       genomes,

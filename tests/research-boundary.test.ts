@@ -1340,13 +1340,14 @@ test('[1차 감사 보완 #3 Opus M1+m7] server/research/** 음성(negative) 경
   assert.deepEqual(vValid, []);
 });
 
-/** scripts/research-autopilot.ts에서 허용하는 Node 내장 모듈 화이트리스트. */
+/** scripts/research-autopilot.ts에서 허용하는 Node 내장 모듈 화이트리스트(`node:net`은 명명 `createServer` 단일 import만 별도 허용). */
 const ALLOWED_AUTOPILOT_NODE_BUILTINS = new Set([
   'node:fs',
   'node:fs/promises',
   'node:path',
   'node:url',
   'node:crypto',
+  'node:net',
 ]);
 
 /** scripts/research-autopilot.ts에서 금지하는 프론트엔드 포트 토큰(테스트 자체 문자열 분리). */
@@ -1476,7 +1477,7 @@ function checkAutopilotScriptSource(filePath: string, source: string): string[] 
       violations.push(`${relFile}: 금지 식별자 '${node.name}'`);
     }
 
-    // process.getBuiltinModule / http.request / https.request / .constructor / fromCharCode 차단
+    // 수신자 별칭 무관 getBuiltinModule / Reflect.{get,apply,construct} / http.request / https.request / .constructor / fromCharCode 차단
     if (node.type === 'MemberExpression') {
       const obj = unwrapExpression(node.object);
       const prop = unwrapExpression(node.property);
@@ -1485,8 +1486,15 @@ function checkAutopilotScriptSource(filePath: string, source: string): string[] 
           ? String(prop.name)
           : tryEvalStaticString(prop);
 
-      if (obj?.type === 'Identifier' && obj.name === 'process' && propName === 'getBuiltinModule') {
-        violations.push(`${relFile}: 금지 호출 'process.getBuiltinModule'이 탐지되었습니다.`);
+      if (propName === 'getBuiltinModule') {
+        violations.push(`${relFile}: 금지 속성 접근 'getBuiltinModule'(수신자 별칭 포함)이 탐지되었습니다.`);
+      }
+      if (
+        obj?.type === 'Identifier' &&
+        obj.name === 'Reflect' &&
+        (propName === 'get' || propName === 'apply' || propName === 'construct' || propName === null)
+      ) {
+        violations.push(`${relFile}: 금지 호출 'Reflect.${propName ?? '[dynamic]'}'이 탐지되었습니다.`);
       }
       if (
         obj?.type === 'Identifier' &&
@@ -1503,7 +1511,40 @@ function checkAutopilotScriptSource(filePath: string, source: string): string[] 
       }
     }
 
-    // fetch(...) 직접 호출 위치 강제: 오직 researchRequest 내부 1회만 허용
+    // 구조 분해 할당을 통한 getBuiltinModule 추출 차단
+    if (node.type === 'ObjectPattern' && Array.isArray(node.properties)) {
+      for (const item of node.properties) {
+        if (!isAstNode(item) || item.type !== 'Property') continue;
+        const keyNode = unwrapExpression(item.key);
+        const keyName =
+          item.computed === false && keyNode?.type === 'Identifier'
+            ? String(keyNode.name)
+            : tryEvalStaticString(keyNode);
+        if (keyName === 'getBuiltinModule') {
+          violations.push(`${relFile}: 구조 분해 할당으로 금지 속성 'getBuiltinModule' 추출 금지`);
+        }
+      }
+    }
+
+    // node:net은 오직 명명 createServer 단일 import만 허용 (default/namespace/connect/createConnection/Socket 차단)
+    if (node.type === 'ImportDeclaration') {
+      const src = node.source as AstNode | undefined;
+      if (src?.value === 'node:net') {
+        const specs = Array.isArray(node.specifiers) ? (node.specifiers as AstNode[]) : [];
+        const validNetOnly =
+          specs.length === 1 &&
+          specs[0].type === 'ImportSpecifier' &&
+          isAstNode(specs[0].imported) &&
+          specs[0].imported.name === 'createServer';
+        if (!validNetOnly) {
+          violations.push(
+            `${relFile}: 'node:net'은 오직 'import { createServer } from "node:net"' 단일 명명 import만 허용됩니다.`,
+          );
+        }
+      }
+    }
+
+    // fetch(...) 직접 호출 위치 강제(researchRequest 내부 1회) 및 listen(...) 숫자 TCP 포트 차단
     if (node.type === 'CallExpression') {
       const callee = unwrapExpression(node.callee);
       if (callee?.type === 'Identifier' && callee.name === 'fetch') {
@@ -1512,6 +1553,30 @@ function checkAutopilotScriptSource(filePath: string, source: string): string[] 
         } else {
           fetchCallsOutsideHelper += 1;
           violations.push(`${relFile}: 검증된 단일 헬퍼(researchRequest) 외부의 직접 fetch() 호출은 금지됩니다.`);
+        }
+      }
+      if (callee?.type === 'MemberExpression') {
+        const prop = unwrapExpression(callee.property);
+        const propName =
+          callee.computed === false && prop?.type === 'Identifier'
+            ? String(prop.name)
+            : tryEvalStaticString(prop);
+        if (propName === 'listen') {
+          const args = Array.isArray(node.arguments) ? node.arguments : [];
+          const firstArg = unwrapExpression(args[0]);
+          const foldedPort = tryEvalStaticNumber(firstArg);
+          if (foldedPort !== null) {
+            violations.push(`${relFile}: listen(${foldedPort}) 숫자 TCP 포트 바인딩은 금지됩니다(로컬 소켓 경로만 허용).`);
+          } else if (firstArg?.type === 'ObjectExpression' && Array.isArray(firstArg.properties)) {
+            for (const p of firstArg.properties as AstNode[]) {
+              if (p.type !== 'Property') continue;
+              const k = unwrapExpression(p.key);
+              const kName = k?.type === 'Identifier' ? String(k.name) : tryEvalStaticString(k);
+              if (kName === 'port' || kName === 'host') {
+                violations.push(`${relFile}: listen({ ${kName} }) TCP 옵션 바인딩은 금지됩니다.`);
+              }
+            }
+          }
         }
       }
     }
@@ -1620,12 +1685,17 @@ test('scripts/research-autopilot.ts는 허용 Node 내장 모듈·/api/research/
   );
 });
 
-test('scripts/research-autopilot.ts 음성(negative) 우회 테스트: 비허용 모듈 · process.getBuiltinModule · 4304-1 상수폴딩 · join(/api/orders) · 헬퍼 외부 fetch · globalThis · saveTradingDraft · live를 모두 거부한다', () => {
+test('scripts/research-autopilot.ts 음성(negative) 우회 테스트: 비허용 모듈 · 별칭 getBuiltinModule · Reflect · node:net 비허용 import/TCP listen · 4304-1 상수폴딩 · join(/api/orders) · 헬퍼 외부 fetch · globalThis · saveTradingDraft · live를 모두 거부한다', () => {
   const dummyPath = join(REPO_ROOT, 'scripts', '_adversarial_autopilot_probe.ts');
   const adversarial = `
     import { execSync } from 'node:child_process';
+    import net from 'node:net';
+    import { connect } from 'node:net';
     import { KisClient } from '../server/kis.ts';
-    const cp = process.getBuiltinModule('node:child_process');
+    const p = process;
+    const cp = p.getBuiltinModule('node:child_process');
+    const refEnv = Reflect.get(process, 'env');
+    const refFn = Reflect.apply(Object.keys, null, [{}]);
     const foldedPort = 4304 - 1;
     const joinedOrder1 = ['/api', 'orders'].join('/');
     const joinedOrder2 = ['/', 'api', 'orders'].join('/');
@@ -1635,15 +1705,21 @@ test('scripts/research-autopilot.ts 음성(negative) 우회 테스트: 비허용
     const kisHost = 'https://${PAPER_HOST_TOKEN}.${LIVE_HOST_BRAND}.com:${PAPER_HOST_PORT}';
     const draft = '${FORBIDDEN_DRAFT_FN}';
     export async function attack() {
+      const tcpSrv = net.createServer();
+      tcpSrv.listen(4304);
       const direct = await fetch('http://127.0.0.1:4304/api/research/overview');
       const m = await import('../server/paper.ts');
-      return [execSync, KisClient, cp, foldedPort, joinedOrder1, joinedOrder2, dynGlobal, dynFn, stage, kisHost, draft, direct, m];
+      return [execSync, net, connect, KisClient, cp, refEnv, refFn, foldedPort, joinedOrder1, joinedOrder2, dynGlobal, dynFn, stage, kisHost, draft, tcpSrv, direct, m];
     }
   `;
   const violations = checkAutopilotScriptSource(dummyPath, adversarial);
   assert.ok(violations.some((v) => v.includes('node:child_process')), `node:child_process 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'node:net'") && v.includes('createServer')), `node:net 비허용 import 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('listen(4304)')), `숫자 TCP 포트 listen 차단 누락: ${violations.join('; ')}`);
   assert.ok(violations.some((v) => v.includes('../server/kis.ts')), `server/kis 값 import 차단 누락: ${violations.join('; ')}`);
-  assert.ok(violations.some((v) => v.includes('process.getBuiltinModule')), `process.getBuiltinModule 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('getBuiltinModule')), `별칭 p.getBuiltinModule 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('Reflect.get')), `Reflect.get 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('Reflect.apply')), `Reflect.apply 차단 누락: ${violations.join('; ')}`);
   assert.ok(violations.some((v) => v.includes('상수 폴딩') && v.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)), `4304 - 1 상수 폴딩 차단 누락: ${violations.join('; ')}`);
   assert.ok(violations.some((v) => v.includes('/api/orders')), `join('/api/orders') 우회 차단 누락: ${violations.join('; ')}`);
   assert.ok(violations.some((v) => v.includes('researchRequest') && v.includes('fetch')), `헬퍼 외부 직접 fetch 차단 누락: ${violations.join('; ')}`);

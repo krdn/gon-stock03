@@ -529,6 +529,7 @@ export function Strategies() {
           overview={overview}
           datasets={datasets}
           rsiRuns={rsiRuns}
+          arenaSessions={arenaSessions}
           onOpenOverviewGuide={() => selectTab('overview', { focusTab: true })}
         />
       )}
@@ -550,6 +551,7 @@ export function Strategies() {
                 overview={overview}
                 datasets={datasets}
                 rsiRuns={rsiRuns}
+                arenaSessions={arenaSessions}
                 loading={researchLoading}
                 sectionErrors={sectionErrors}
                 isRiskHalted={isRiskHalted}

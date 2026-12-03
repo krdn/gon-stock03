@@ -484,27 +484,25 @@ test('[Major 4/m6] Arena 상태 기계 회귀: 미완료 동일 주차 Arena 재
       send(200, { candidate: { id: 'cand-1', runId: 'run-s1', genomeId: 'g-champ-1', eligible: false, primaryReason: 'SYNTHETIC_NOT_PROMOTABLE' } });
       return;
     }
+    if (req.method === 'GET' && url === '/api/research/arena/arena-existing-ready') {
+      send(200, {
+        arena: {
+          id: 'arena-existing-ready',
+          datasetId: 'synthetic-regime-benchmark',
+          state: 'ready',
+          revision: 1,
+          tapeCursor: 0,
+          totalBars: 500,
+          finalLedgerHash: null,
+          genomeIds: ['g-champ-1', 'g-base-2'],
+          standings: [],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:00:00.000Z',
+        },
+      });
+      return;
+    }
     if (req.method === 'GET' && url.startsWith('/api/research/arena?')) {
-      if (mode.scenario === 'resume_incomplete') {
-        send(200, {
-          sessions: [
-            {
-              id: 'arena-existing-ready',
-              datasetId: 'synthetic-regime-benchmark',
-              state: 'ready',
-              revision: 1,
-              tapeCursor: 0,
-              totalBars: 500,
-              finalLedgerHash: null,
-              genomeIds: ['g-champ-1', 'g-base-2'],
-              standings: [],
-              createdAt: '2026-12-03T01:00:00.000Z',
-              updatedAt: '2026-12-03T01:00:00.000Z',
-            },
-          ],
-        });
-        return;
-      }
       send(200, { sessions: [] });
       return;
     }
@@ -618,16 +616,28 @@ test('[Major 4/m6] Arena 상태 기계 회귀: 미완료 동일 주차 Arena 재
         { cwd: tmp },
       );
 
-    // 1. 미완료 동일 주차 Arena(ready) 재개: POST /arena/start 0건!
+    // 1. 체크포인트 미완료 동일 주차 Arena(ready) 직접 GET /arena/:id 재개: POST /arena/start 0건!
     mode.scenario = 'resume_incomplete';
     mode.arenaStartCalls = 0;
     mode.arenaStepCalls = 0;
     mode.candidatePostCalls = 0;
-    const resumed = await runResearchAutopilot(makeOpts('r1.json'));
+    const r1Opts = makeOpts('r1.json');
+    mkdirSync(path.dirname(r1Opts.reportPath), { recursive: true });
+    writeFileSync(
+      r1Opts.reportPath,
+      JSON.stringify({
+        weekKey: '2026-W49',
+        datasetId: 'synthetic-regime-benchmark',
+        arenaId: 'arena-existing-ready',
+        status: 'IN_PROGRESS',
+      }),
+      'utf8',
+    );
+    const resumed = await runResearchAutopilot(r1Opts);
     assert.equal(resumed.status, 'COMPLETED');
     assert.equal(resumed.arenaId, 'arena-existing-ready');
     assert.equal(resumed.arenaReused, true);
-    assert.equal(mode.arenaStartCalls, 0, '미완료 동일 주차 Arena가 있으면 신규 arena/start를 호출해서는 안 됩니다.');
+    assert.equal(mode.arenaStartCalls, 0, '체크포인트 미완료 Arena가 있으면 신규 arena/start를 호출해서는 안 됩니다.');
     assert.equal(mode.arenaStepCalls, 1);
 
     // 2. Arena cancelled → ARENA_CANCELLED(exit 1), 후보 POST 0건
@@ -817,6 +827,385 @@ test('격리 실연구 라우터 통합: synthetic quick 1회 완주 → 주간 
   } finally {
     await closeServer(server);
     await mount.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[R2 Astra M1+M3+M4 · Opus m2~m5] 커널 뮤텍스 3동시 stale 경합 직렬화 · --dry-run 관측 0일 투명 미저장 · 수동 paused 비침범 · 409 POST 직전 기한 차단 · 100건 밖 후보 체크포인트 중복 차단', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'autopilot-r2-'));
+  const observedDaysRef = { days: 0 };
+  const delayOverviewMsRef = { ms: 0 };
+  const scenarioRef = {
+    mode: 'concurrency' as 'concurrency' | 'manual_paused' | 'retry_409_timeout' | 'cand_checkpoint',
+    arenaStartCalls: 0,
+    manualPausedStepped: false,
+    retryStepPostCount: 0,
+    candidatePostCalls: 0,
+  };
+
+  const genomes = [
+    { genomeId: 'g-1', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.9 } },
+    { genomeId: 'g-2', family: 'single_rule', unconstrained: true, genome: { risk: { unconstrained: true, rules: [] } }, latestMetrics: { totalScore: 0.5 } },
+  ];
+
+  const mockServer = createServer(async (req, res) => {
+    const url = req.url ?? '/';
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+
+    if (req.method === 'GET' && url === '/api/research/overview') {
+      if (delayOverviewMsRef.ms > 0) {
+        await new Promise(r => setTimeout(r, delayOverviewMsRef.ms));
+      }
+      send(200, {
+        counts: { genomes: 2, seeds: 2, runs: 1, activeRuns: 0, completedRuns: 1, trialsCumulative: 5, arenaSessions: 1, candidates: 0 },
+        nCumulative: 5,
+        riskHalted: false,
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+          { id: 'observed-daily-local', label: 'Obs', datasetKind: 'observed_daily_adjusted', available: observedDaysRef.days > 0, promotable: false, tradingDays: observedDaysRef.days, assetCount: 4, datasetSha: null, sufficiencyStatus: 'INSUFFICIENT_DATA' },
+        ],
+        recentRuns: [],
+        topGenomes: genomes,
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/datasets') {
+      send(200, {
+        datasets: [
+          { id: 'synthetic-regime-benchmark', label: 'Synth', datasetKind: 'synthetic_regime_benchmark', available: true, promotable: false, tradingDays: 500, assetCount: 6, datasetSha: 'abc', sufficiencyStatus: 'SYNTHETIC_BENCHMARK' },
+          { id: 'observed-daily-local', label: 'Obs', datasetKind: 'observed_daily_adjusted', available: observedDaysRef.days > 0, promotable: false, tradingDays: observedDaysRef.days, assetCount: 4, datasetSha: null, sufficiencyStatus: 'INSUFFICIENT_DATA' },
+        ],
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/runs') {
+      send(200, {
+        replayed: true,
+        run: {
+          id: 'run-r2-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-1', championScore: 0.9, championDeterministicHash: 'h1' },
+          summary: { status: 'ok', championGenomeId: 'g-1', championHash: 'h1', championScore: 0.9, championHoldoutScore: 0.8, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/runs/run-r2-s1') {
+      send(200, {
+        run: {
+          id: 'run-r2-s1',
+          idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+          state: 'completed',
+          revision: 2,
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 's1',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          progress: { completedIterations: 4, totalIterations: 4, championGenomeId: 'g-1', championScore: 0.9, championDeterministicHash: 'h1' },
+          summary: { status: 'ok', championGenomeId: 'g-1', championHash: 'h1', championScore: 0.9, championHoldoutScore: 0.8, nCumulative: 5 },
+          errorCode: null,
+          createdAt: '2026-12-03T00:00:00.000Z',
+          updatedAt: '2026-12-03T00:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/genomes/g-1') {
+      send(200, { genome: genomes[0] });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/genomes')) {
+      send(200, { genomes });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/ablation/')) {
+      send(200, { genomeId: 'g-1', ablation: {}, guardrailEvidence: [] });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/candidates')) {
+      // 100건 밖 시뮬레이션: 목록은 비어있지만 체크포인트 registeredCandidates가 중복을 막아야 함
+      send(200, { candidates: [] });
+      return;
+    }
+    if (req.method === 'POST' && url.includes('/candidates')) {
+      scenarioRef.candidatePostCalls += 1;
+      send(200, { candidate: { id: 'cand-new', runId: 'run-r2-s1', genomeId: 'g-1', eligible: false, primaryReason: 'SYNTHETIC_NOT_PROMOTABLE' } });
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/research/arena?')) {
+      if (scenarioRef.mode === 'manual_paused') {
+        send(200, {
+          sessions: [
+            {
+              id: 'arena-manual-paused',
+              datasetId: 'synthetic-regime-benchmark',
+              state: 'paused',
+              revision: 2,
+              tapeCursor: 120,
+              totalBars: 500,
+              finalLedgerHash: null,
+              genomeIds: ['g-1', 'g-2'],
+              standings: [],
+              createdAt: '2026-12-03T01:00:00.000Z',
+              updatedAt: '2026-12-03T01:00:00.000Z',
+            },
+          ],
+        });
+        return;
+      }
+      if (scenarioRef.mode === 'cand_checkpoint') {
+        send(200, {
+          sessions: [
+            {
+              id: 'arena-done-1',
+              datasetId: 'synthetic-regime-benchmark',
+              state: 'completed',
+              revision: 2,
+              tapeCursor: 500,
+              totalBars: 500,
+              finalLedgerHash: 'b'.repeat(64),
+              genomeIds: ['g-1', 'g-2'],
+              standings: [{ rank: 1, genomeId: 'g-1', totalScore: 0.9, totalReturnPct: 20, maxDrawdown: 0.04, sharpe: 1.6 }],
+              createdAt: '2026-12-03T01:00:00.000Z',
+              updatedAt: '2026-12-03T01:02:00.000Z',
+            },
+          ],
+        });
+        return;
+      }
+      send(200, { sessions: [] });
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/arena/arena-409') {
+      // 두 번째 GET 완료 시점에 전체 timeout(500ms)을 확실히 초과하도록 지연 (단일 요청 타임아웃 1000ms 미만)
+      await new Promise(r => setTimeout(r, 560));
+      send(200, {
+        arena: {
+          id: 'arena-409',
+          datasetId: 'synthetic-regime-benchmark',
+          state: 'ready',
+          revision: 2,
+          tapeCursor: 0,
+          totalBars: 500,
+          finalLedgerHash: null,
+          genomeIds: ['g-1', 'g-2'],
+          standings: [],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:01:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/start') {
+      scenarioRef.arenaStartCalls += 1;
+      const arenaId = scenarioRef.mode === 'retry_409_timeout' ? 'arena-409' : 'arena-auto-new';
+      send(200, {
+        arena: {
+          id: arenaId,
+          datasetId: 'synthetic-regime-benchmark',
+          state: 'ready',
+          revision: 1,
+          tapeCursor: 0,
+          totalBars: 500,
+          finalLedgerHash: null,
+          genomeIds: ['g-1', 'g-2'],
+          standings: [],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:00:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/arena-manual-paused/step') {
+      scenarioRef.manualPausedStepped = true;
+      send(500, { code: 'SHOULD_NOT_HIJACK_MANUAL', error: '수동 paused 아레나 침범 금지' });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/arena-auto-new/step') {
+      send(200, {
+        arena: {
+          id: 'arena-auto-new',
+          datasetId: 'synthetic-regime-benchmark',
+          state: 'completed',
+          revision: 2,
+          tapeCursor: 500,
+          totalBars: 500,
+          finalLedgerHash: 'c'.repeat(64),
+          genomeIds: ['g-1', 'g-2'],
+          standings: [{ rank: 1, genomeId: 'g-1', totalScore: 0.9, totalReturnPct: 20, maxDrawdown: 0.04, sharpe: 1.6 }],
+          createdAt: '2026-12-03T01:00:00.000Z',
+          updatedAt: '2026-12-03T01:02:00.000Z',
+        },
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/arena/arena-409/step') {
+      scenarioRef.retryStepPostCount += 1;
+      send(409, { code: 'REVISION_CONFLICT', error: 'revision 충돌' });
+      return;
+    }
+    send(404, { code: 'NOT_FOUND', error: `unexpected ${req.method} ${url}` });
+  });
+
+  const port = await listenEphemeral(mockServer);
+  try {
+    // 1. [Astra M3] --dry-run + 관측 0일 → reportWritten=false, 디스크 파일 미생성, 투명 고지 포함, "저장합니다" 문구 금지
+    observedDaysRef.days = 0;
+    const dryZeroOpts = parseAutopilotArgs(
+      ['--dataset', 'auto', '--dry-run', '--report-path', '.local/dry-zero.json', '--base-url', `http://127.0.0.1:${port}`],
+      { cwd: tmp },
+    );
+    const dryZero = await runResearchAutopilot(dryZeroOpts);
+    assert.equal(dryZero.status, 'SKIPPED_OBSERVED_INSUFFICIENT');
+    assert.equal(dryZero.reportWritten, false);
+    assert.equal(existsSync(dryZeroOpts.reportPath), false, '--dry-run에서는 리포트 파일이 생성되어서는 안 됩니다.');
+    assert.ok(dryZero.notes.some(n => n.includes('만료 고아 lease') && n.includes('기록하지 않습니다')));
+    assert.equal(dryZero.detail.includes('저장합니다'), false, '--dry-run 미저장 시 저장 문구를 출력해서는 안 됩니다.');
+
+    // 2. [Astra M1] stale(죽은 PID) .lock 파일 존재 상태에서 3개 동시 호출 → 정확히 1건 획득·성공, 2건 SKIPPED_LOCK_HELD
+    delayOverviewMsRef.ms = 120;
+    const lockPath = path.join(tmp, '.local', 'race-test.lock');
+    mkdirSync(path.dirname(lockPath), { recursive: true });
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999_999_992, token: 'dead-stale', startedAt: '2020-01-01T00:00:00.000Z', expiresAt: '2020-01-01T00:01:00.000Z', weekKey: '2020-W01', timeoutMs: 1_000 }),
+      'utf8',
+    );
+    const makeRaceOpts = (idx: number) =>
+      parseAutopilotArgs(
+        [
+          '--dataset',
+          'synthetic-regime-benchmark',
+          '--max-trials',
+          '3', // 락 획득 직후 사전 예산 차단으로 깔끔 종료
+          '--lock-path',
+          '.local/race-test.lock',
+          '--report-path',
+          `.local/race-${idx}.json`,
+          '--base-url',
+          `http://127.0.0.1:${port}`,
+        ],
+        { cwd: tmp },
+      );
+    const raceResults = await Promise.all([
+      runResearchAutopilot(makeRaceOpts(1)),
+      runResearchAutopilot(makeRaceOpts(2)),
+      runResearchAutopilot(makeRaceOpts(3)),
+    ]);
+    delayOverviewMsRef.ms = 0;
+    const winners = raceResults.filter(r => r.status === 'SKIPPED_TRIAL_BUDGET_EXCEEDED');
+    const lockHeld = raceResults.filter(r => r.status === 'SKIPPED_LOCK_HELD');
+    assert.equal(winners.length, 1, `3개 동시 stale 경합에서 정확히 1건만 락을 획득해야 합니다(결과: ${raceResults.map(r => r.status).join(', ')})`);
+    assert.equal(lockHeld.length, 2, '나머지 2건은 모두 SKIPPED_LOCK_HELD여야 합니다.');
+    assert.equal(existsSync(lockPath), false, '승자 종료 후 락 파일이 깔끔히 해제되어야 합니다.');
+
+    // 3. [Opus m2] 수동 paused Arena(체크포인트 미등록)를 가로채지 않고 자체 신규 Arena 실행
+    scenarioRef.mode = 'manual_paused';
+    scenarioRef.arenaStartCalls = 0;
+    scenarioRef.manualPausedStepped = false;
+    const manualRes = await runResearchAutopilot(
+      parseAutopilotArgs(
+        [
+          '--dataset',
+          'synthetic-regime-benchmark',
+          '--budget',
+          'quick',
+          '--max-trials',
+          '10',
+          '--week-key',
+          '2026-W49',
+          '--report-path',
+          '.local/manual-paused.json',
+          '--base-url',
+          `http://127.0.0.1:${port}`,
+        ],
+        { cwd: tmp },
+      ),
+    );
+    assert.equal(manualRes.status, 'COMPLETED');
+    assert.equal(manualRes.arenaId, 'arena-auto-new');
+    assert.equal(scenarioRef.manualPausedStepped, false, '체크포인트에 없는 수동 paused Arena를 절대 step해서는 안 됩니다.');
+    assert.equal(scenarioRef.arenaStartCalls, 1);
+
+    // 4. [Astra M4] 409 REVISION_CONFLICT 후 2개 GET 완료 시점에 마감 초과 시 재시도 POST 0건 + TIMEOUT_LEFT_RUNNING
+    scenarioRef.mode = 'retry_409_timeout';
+    scenarioRef.retryStepPostCount = 0;
+    const timeout409Res = await runResearchAutopilot(
+      parseAutopilotArgs(
+        [
+          '--dataset',
+          'synthetic-regime-benchmark',
+          '--budget',
+          'quick',
+          '--max-trials',
+          '10',
+          '--week-key',
+          '2026-W49',
+          '--timeout-ms',
+          '500',
+          '--report-path',
+          '.local/retry-409-timeout.json',
+          '--base-url',
+          `http://127.0.0.1:${port}`,
+        ],
+        { cwd: tmp },
+      ),
+    );
+    assert.equal(timeout409Res.status, 'TIMEOUT_LEFT_RUNNING');
+    assert.equal(timeout409Res.exitCode, 124);
+    assert.equal(scenarioRef.retryStepPostCount, 1, '409 재조회 직후 마감 초과 시 재시도 POST가 발생해서는 안 됩니다.');
+
+    // 5. [Astra M4] 체크포인트 registeredCandidates로 100건 밖 후보 중복 POST 차단
+    scenarioRef.mode = 'cand_checkpoint';
+    scenarioRef.candidatePostCalls = 0;
+    const candCkptOpts = parseAutopilotArgs(
+      [
+        '--dataset',
+        'synthetic-regime-benchmark',
+        '--budget',
+        'quick',
+        '--max-trials',
+        '10',
+        '--week-key',
+        '2026-W49',
+        '--register-candidates',
+        '--report-path',
+        '.local/cand-ckpt.json',
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+      ],
+      { cwd: tmp },
+    );
+    writeFileSync(
+      candCkptOpts.reportPath,
+      JSON.stringify({
+        weekKey: '2026-W49',
+        datasetId: 'synthetic-regime-benchmark',
+        registeredCandidates: [
+          { runId: 'run-r2-s1', genomeId: 'g-1', candidateId: 'cand-prev-101', eligible: false, primaryReason: 'SYNTHETIC_NOT_PROMOTABLE' },
+        ],
+      }),
+      'utf8',
+    );
+    const candCkptRes = await runResearchAutopilot(candCkptOpts);
+    assert.equal(candCkptRes.status, 'COMPLETED');
+    assert.equal(scenarioRef.candidatePostCalls, 0, '체크포인트에 이미 등록된 (runId, genomeId) 후보를 중복 POST해서는 안 됩니다.');
+    assert.equal(candCkptRes.candidateRegistered?.id, 'cand-prev-101');
+    assert.equal(candCkptRes.candidateRegistered?.reused, true);
+  } finally {
+    await closeServer(mockServer);
     rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -21,6 +21,7 @@ import {
 import { Badge } from '../ui';
 import type {
   ExternalRsiRunEntry,
+  ResearchArenaSessionRecord,
   ResearchDatasetSummary,
   ResearchOverviewResponse,
   ResearchSectionErrors,
@@ -40,6 +41,7 @@ export interface PlaybookGuideSectionProps {
   overview: ResearchOverviewResponse | null;
   datasets: ResearchDatasetSummary[];
   rsiRuns: ExternalRsiRunEntry[];
+  arenaSessions?: ResearchArenaSessionRecord[];
   loading: boolean;
   sectionErrors: ResearchSectionErrors;
   isRiskHalted: boolean;
@@ -51,6 +53,7 @@ export interface PlaybookMiniBarProps {
   overview: ResearchOverviewResponse | null;
   datasets: ResearchDatasetSummary[];
   rsiRuns: ExternalRsiRunEntry[];
+  arenaSessions?: ResearchArenaSessionRecord[];
   onOpenOverviewGuide: () => void;
 }
 
@@ -75,6 +78,7 @@ export function PlaybookGuideSection({
   overview,
   datasets,
   rsiRuns,
+  arenaSessions,
   loading,
   sectionErrors,
   isRiskHalted,
@@ -84,7 +88,7 @@ export function PlaybookGuideSection({
   const [copiedPresetId, setCopiedPresetId] = useState<string | null>(null);
   const [copyFallbackMessage, setCopyFallbackMessage] = useState<string>('');
 
-  const progress = computePlaybookLiveProgress({ overview, datasets, rsiRuns });
+  const progress = computePlaybookLiveProgress({ overview, datasets, rsiRuns, arenaSessions });
 
   async function handleCopyCommand(presetId: string, command: string) {
     setCopyFallbackMessage('');
@@ -387,9 +391,10 @@ export function PlaybookMiniBar({
   overview,
   datasets,
   rsiRuns,
+  arenaSessions,
   onOpenOverviewGuide,
 }: PlaybookMiniBarProps) {
-  const progress = computePlaybookLiveProgress({ overview, datasets, rsiRuns });
+  const progress = computePlaybookLiveProgress({ overview, datasets, rsiRuns, arenaSessions });
 
   return (
     <div

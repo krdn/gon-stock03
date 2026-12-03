@@ -9,6 +9,7 @@ import { ArrowRight, RefreshCw, ShieldAlert, ShieldCheck, Sparkles } from 'lucid
 import { Badge, Panel } from '../ui';
 import type {
   ExternalRsiRunEntry,
+  ResearchArenaSessionRecord,
   ResearchDatasetSummary,
   ResearchOverviewResponse,
   ResearchSectionErrors,
@@ -30,6 +31,7 @@ export interface OverviewTabProps {
   overview: ResearchOverviewResponse | null;
   datasets: ResearchDatasetSummary[];
   rsiRuns: ExternalRsiRunEntry[];
+  arenaSessions?: ResearchArenaSessionRecord[];
   loading: boolean;
   sectionErrors: ResearchSectionErrors;
   isRiskHalted: boolean;
@@ -43,6 +45,7 @@ export function OverviewTab({
   overview,
   datasets,
   rsiRuns,
+  arenaSessions,
   loading,
   sectionErrors,
   isRiskHalted,
@@ -63,6 +66,7 @@ export function OverviewTab({
           overview={overview}
           datasets={effectiveDatasets}
           rsiRuns={rsiRuns}
+          arenaSessions={arenaSessions}
           loading={loading}
           sectionErrors={sectionErrors}
           isRiskHalted={isRiskHalted}

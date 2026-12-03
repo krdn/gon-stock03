@@ -31,6 +31,7 @@ import {
   isAbortError,
   isRetryableResearchPollError,
   type ExternalRsiRunEntry,
+  type ResearchArenaSessionRecord,
   type ResearchDatasetSummary,
   type ResearchGenomeRecord,
   type ResearchOverviewResponse,
@@ -456,7 +457,40 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
   assert.equal(emptyProgress.observedReadiness.readyForResearch, false);
   assert.match(emptyProgress.observedReadiness.message, /84일.*252일.*756일/);
 
-  // 1-b. [Major 5 회귀] completedRuns=2, trials=10, arena=1, candidates=1, rsiRuns=0 만으로 5/5 과대 표시되지 않아야 함
+  // 1-b. [Major 5 + R2 Astra M5 회귀] ablation만 완료·미완료/미로드 Arena·미검증 RSI만으로 완료 과대 표시 금지
+  const ablationOnlyRun: ResearchRunRecord = {
+    id: 'run-ablation-only',
+    idempotencyKey: null,
+    requestHash: 'hash0',
+    state: 'completed',
+    revision: 2,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    fencingToken: 1,
+    datasetId: 'synthetic-regime-benchmark',
+    datasetKind: 'synthetic_regime_benchmark',
+    datasetSha: '8e693055',
+    seed: 'abl-1',
+    mode: 'ablation',
+    budgetPreset: 'quick',
+    parentGenomeId: null,
+    config: {},
+    progress: {
+      completedIterations: 1,
+      totalIterations: 1,
+      currentGenomeId: 'g1',
+      championGenomeId: 'g1',
+      championScore: 0.6,
+      championDeterministicHash: 'h0',
+      lastTrialId: 't0',
+    },
+    checkpoint: null,
+    summary: null,
+    errorCode: null,
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:05:00.000Z',
+  };
+
   const inflatedFixtureOverview: ResearchOverviewResponse = {
     counts: {
       genomes: 8,
@@ -473,23 +507,78 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
     promotionStageCeiling: 'paper_probation',
     allowedStages: ['research', 'arena', 'candidate', 'paper_probation'],
     datasets: sampleDatasets,
-    recentRuns: [],
+    recentRuns: [ablationOnlyRun],
     topGenomes: [],
   };
-  const guardedProgress = computePlaybookLiveProgress({
+
+  const unverifiedRsi: ExternalRsiRunEntry = {
+    runId: 'rsi-failed',
+    status: 'failed',
+    lineageId: null,
+    baselineTrainScore: 0.5,
+    bestTrainScore: 0.4,
+    baselineHoldoutScore: 0.4,
+    bestHoldoutScore: 0.3,
+    keptCount: 0,
+    revertedCount: 2,
+    errorCount: 1,
+    verified: false,
+    createdAt: '2026-12-03T00:00:00.000Z',
+    metricDeltas: {},
+    steps: [],
+  };
+
+  const pausedArenaOnly: ResearchArenaSessionRecord = {
+    id: 'arena-paused-1',
+    datasetId: 'synthetic-regime-benchmark',
+    datasetKind: 'synthetic_regime_benchmark',
+    datasetSha: '8e693055',
+    speedMode: 'batch',
+    state: 'paused',
+    revision: 2,
+    tapeCursor: 100,
+    totalBars: 500,
+    haltedAtSeq: null,
+    finalLedgerHash: null,
+    genomeIds: ['g1', 'g2'],
+    standings: [],
+    telemetry: {},
+    events: [],
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:05:00.000Z',
+  };
+
+  // 미로드 arenaSessions=[] + counts.arenaSessions=1 + ablation 완료만 + 미검증 RSI
+  const guardedUnloaded = computePlaybookLiveProgress({
+    overview: inflatedFixtureOverview,
+    datasets: sampleDatasets,
+    rsiRuns: [unverifiedRsi],
+    arenaSessions: [],
+  });
+  assert.notEqual(guardedUnloaded.stages[0].status, 'done', 'ablation 완료만 있을 때 1단계 진화 완료로 표시되어서는 안 됩니다.');
+  assert.equal(guardedUnloaded.stages[1].status, 'pending');
+  assert.equal(guardedUnloaded.stages[3].status, 'in_progress', 'arenaSessions 미로드 상태에서 counts.arenaSessions=1만으로 4단계 완료 단정 금지');
+  assert.match(guardedUnloaded.stages[3].evidence, /아레나 탭에서 완료 상태 확인/);
+  assert.equal(guardedUnloaded.stages[4].status, 'in_progress', 'verified:false RSI와 후보 1건으로 5단계 완료로 표시되어서는 안 됩니다.');
+
+  // 미완료(paused) Arena만 로드된 경우에도 4단계 완료 금지
+  const guardedPausedArena = computePlaybookLiveProgress({
     overview: inflatedFixtureOverview,
     datasets: sampleDatasets,
     rsiRuns: [],
+    arenaSessions: [pausedArenaOnly],
   });
-  assert.notEqual(guardedProgress.completedCount, 5, '유도 라운드·Ablation·bwrap RSI 없이 5/5 완료로 과대 표시되어서는 안 됩니다.');
-  assert.equal(guardedProgress.stages[0].status, 'done'); // 1단계 완료
-  assert.equal(guardedProgress.stages[1].status, 'pending'); // 2단계 미완료 (completedRuns=2만으로 완료 금지)
-  assert.equal(guardedProgress.stages[2].status, 'in_progress'); // 3단계 진행 중 (Ablation 미확인)
-  assert.equal(guardedProgress.stages[3].status, 'done'); // 4단계 완료
-  assert.equal(guardedProgress.stages[4].status, 'in_progress'); // 5단계 진행 중 (후보만 완료, bwrap RSI 미실행)
-  assert.match(guardedProgress.stages[4].evidence, /후보 진단 1건 완료 · bwrap RSI 미실행/);
+  assert.equal(guardedPausedArena.stages[3].status, 'in_progress');
+  assert.match(guardedPausedArena.stages[3].evidence, /완료 세션 0건/);
 
-  // 2. 전 5단계 완료(유도 라운드 + Ablation 라운드 + 아레나 + 후보 + bwrap RSI 모두 충족) + autopilot- 최신 실행 감지
+  // 2. 전 5단계 완료(진화 + 유도 + Ablation + 완료 Arena + 후보 + verified bwrap RSI 모두 충족) + autopilot- 최신 실행 감지
+  const evolutionRun: ResearchRunRecord = {
+    ...ablationOnlyRun,
+    id: 'run-evo-1',
+    mode: 'evolution',
+    updatedAt: '2026-12-03T00:08:00.000Z',
+  };
+
   const autopilotRun: ResearchRunRecord = {
     id: 'run-auto-2026w49',
     idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
@@ -537,7 +626,7 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
       seeds: 5,
       runs: 3,
       activeRuns: 0,
-      completedRuns: 2,
+      completedRuns: 3,
       trialsCumulative: 24,
       arenaSessions: 1,
       candidates: 1,
@@ -547,8 +636,16 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
     promotionStageCeiling: 'paper_probation',
     allowedStages: ['research', 'arena', 'candidate', 'paper_probation'],
     datasets: sampleDatasets,
-    recentRuns: [autopilotRun, ablationRun],
+    recentRuns: [autopilotRun, ablationRun, evolutionRun],
     topGenomes: [],
+  };
+
+  const completedArena: ResearchArenaSessionRecord = {
+    ...pausedArenaOnly,
+    id: 'arena-completed-1',
+    state: 'completed',
+    tapeCursor: 500,
+    finalLedgerHash: 'a'.repeat(64),
   };
 
   const rsiSample: ExternalRsiRunEntry[] = [
@@ -570,7 +667,12 @@ test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감�
     },
   ];
 
-  const fullProgress = computePlaybookLiveProgress({ overview: fullOverview, datasets: sampleDatasets, rsiRuns: rsiSample });
+  const fullProgress = computePlaybookLiveProgress({
+    overview: fullOverview,
+    datasets: sampleDatasets,
+    rsiRuns: rsiSample,
+    arenaSessions: [completedArena],
+  });
   assert.equal(fullProgress.completedCount, 5);
   assert.equal(fullProgress.stages.every(s => s.status === 'done'), true);
   assert.equal(fullProgress.latestAutopilot.detected, true);
