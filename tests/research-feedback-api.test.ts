@@ -1275,3 +1275,187 @@ test("[R3 Major 2] paper-feedback-reader: 비계정 센티널 키 'unconfigured'
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('[R4 Blocker 1] paper-feedback-reader: 사후 역순 샌드위치(-wal → -shm → main + 100B 헤더)가 체크포인트·종료(사이드카 소멸 + main 갱신) 경합 시 오래된 immutable 스냅샷 200 승인을 100% 차단한다', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-paper-feedback-r4-b1-'));
+
+  const seedInitialDay = (dbPath: string, account: string) => {
+    const db = new DatabaseSync(dbPath);
+    createAutopilotTables(db);
+    db.prepare(
+      'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+    ).run(
+      account,
+      '2026-12-01',
+      JSON.stringify({
+        day: '2026-12-01',
+        completeness: 'complete',
+        closingEquity: 10_000_000,
+        pnlAmount: 100_000,
+        pnlPct: 1.0,
+        ordersCount: 1,
+        filledBuyCount: 1,
+        filledSellCount: 0,
+      }),
+      '2026-12-01T07:00:00.000Z',
+    );
+    db.close();
+  };
+
+  const commitCheckpointAndClose = (dbPath: string, account: string, day: string, equity: number) => {
+    const writer = new DatabaseSync(dbPath);
+    writer.exec('PRAGMA journal_mode = WAL;');
+    writer
+      .prepare(
+        'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(
+        account,
+        day,
+        JSON.stringify({
+          day,
+          completeness: 'complete',
+          closingEquity: equity,
+          pnlAmount: equity - 10_000_000,
+          pnlPct: ((equity - 10_000_000) / 10_000_000) * 100,
+          ordersCount: 1,
+          filledBuyCount: 1,
+          filledSellCount: 0,
+        }),
+        `${day}T07:00:00.000Z`,
+      );
+    writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    writer.close();
+  };
+
+  try {
+    // 1) 사후 지문 계측의 -wal/-shm 확인 직후 · main 확인 직전(onAfterAfterSidecarProbe)에
+    //    writer가 WAL 커밋 + 체크포인트 + close()(사이드카 소멸 + main 100B 헤더 갱신)를 완료 → 1차 폐기 후 2차 재시도로 최신 2일 반환!
+    const dbPath1 = join(tmpDir, 'r4-retry-ok.sqlite');
+    seedInitialDay(dbPath1, 'REAL_R4_ACC1');
+    let injectedOnce = false;
+
+    const res1 = readPaperFeedback({
+      workspaceDbPath: dbPath1,
+      onAfterAfterSidecarProbe(attempt, mode) {
+        if (attempt === 1 && mode === 'sidecar_free' && !injectedOnce) {
+          injectedOnce = true;
+          commitCheckpointAndClose(dbPath1, 'REAL_R4_ACC1', '2026-12-02', 10_300_000);
+        }
+      },
+    });
+    assert.equal(injectedOnce, true);
+    assert.equal(res1.state, 'ok');
+    assert.equal(res1.summary?.daysObserved, 2, '오래된 1일 스냅샷을 200으로 승인하지 않고 재시도해 최신 2일 결과를 반환해야 합니다.');
+    assert.equal(existsSync(`${dbPath1}-wal`), false);
+    assert.equal(existsSync(`${dbPath1}-shm`), false);
+
+    // 2) 1차·2차 사후 계측 모두에서 체크포인트·종료 경합이 지속되면 오래된 200 대신 state:'error'(DB_SNAPSHOT_CHANGED) 반환
+    const dbPath2 = join(tmpDir, 'r4-persistent-churn.sqlite');
+    seedInitialDay(dbPath2, 'REAL_R4_ACC2');
+
+    const res2 = readPaperFeedback({
+      workspaceDbPath: dbPath2,
+      onAfterAfterSidecarProbe(attempt, mode) {
+        if (mode === 'sidecar_free') {
+          commitCheckpointAndClose(
+            dbPath2,
+            'REAL_R4_ACC2',
+            `2026-12-0${attempt + 1}`,
+            10_000_000 + attempt * 100_000,
+          );
+        }
+      },
+    });
+    assert.equal(res2.state, 'error');
+    assert.equal(res2.reason, 'DB_SNAPSHOT_CHANGED');
+    assert.equal(res2.summary, null);
+    assert.equal(existsSync(`${dbPath2}-wal`), false);
+    assert.equal(existsSync(`${dbPath2}-shm`), false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("[R4 Major 1] paper-feedback-reader: 비정상 autopilot_claims.side('unrecognized')와 정상 paper_orders.body.side='buy' 조합을 표본 및 커버리지에서 엄격 배제한다", () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-paper-feedback-r4-m1-'));
+  const dbPath = join(tmpDir, 'workspace.sqlite');
+
+  try {
+    const db = new DatabaseSync(dbPath);
+    createAutopilotTables(db);
+
+    db.prepare(
+      'INSERT INTO autopilot_claims (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'sig-bad-claim-side',
+      'req-bad-claim-side',
+      'REAL_CLAIM_SIDE_ACC',
+      '2026-12-04',
+      '005930',
+      'unrecognized',
+      'entry',
+      500_000,
+      'filled',
+      '2026-12-04T01:00:00.000Z',
+    );
+    db.prepare('INSERT INTO paper_orders (request_id, body) VALUES (?, ?)').run(
+      'req-bad-claim-side',
+      JSON.stringify({
+        requestId: 'req-bad-claim-side',
+        code: '005930',
+        side: 'buy',
+        qty: 10,
+        price: 50_000,
+        filled: 10,
+        remaining: 0,
+        status: 'filled',
+        tradeDate: '20261204',
+        brokerId: '00003001',
+        organization: '91252',
+      }),
+    );
+    db.prepare('INSERT INTO paper_audit (id, request_id, body) VALUES (?, ?, ?)').run(
+      'aud-bad-claim-side',
+      'req-bad-claim-side',
+      JSON.stringify({
+        id: 'aud-bad-claim-side',
+        requestId: 'req-bad-claim-side',
+        at: '2026-12-04T01:05:00.000Z',
+        actor: 'system',
+        action: 'reconcile',
+        before: 'accepted',
+        after: 'filled',
+        evidence: {
+          observedAt: '2026-12-04T01:05:00.000Z',
+          tradeDate: '20261204',
+          orders: [
+            {
+              brokerId: '3001',
+              organization: '91252',
+              date: '20261204',
+              code: '005930',
+              side: 'buy',
+              qty: 10,
+              price: 50_000,
+              filled: 10,
+              remaining: 0,
+              fillAmount: 501_000,
+            },
+          ],
+          balance: { cash: 5_000_000, totalEquity: 10_000_000, positions: [] },
+        },
+      }),
+    );
+    db.close();
+
+    const res = readPaperFeedback({ workspaceDbPath: dbPath });
+    assert.equal(res.state, 'ok');
+    assert.equal(res.summary?.filledOrdersCount, 1);
+    assert.equal(res.summary?.limitDeviationSampleCount, 0);
+    assert.equal(res.summary?.avgLimitDeviationBps, null);
+    assert.equal(res.summary?.fillAmountCoverageRate, 0);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -33,6 +33,7 @@ export const PAPER_FEEDBACK_RECENT_SESSIONS_LIMIT = 14 as const;
 export const PAPER_FEEDBACK_EVENTS_LIMIT = 200 as const;
 export const PAPER_FEEDBACK_SLIPPAGE_STATUS = 'UNAVAILABLE_NO_DECISION_REF_PRICE' as const;
 
+const MAIN_HEADER_BYTES = 100; // SQLite DB 헤더 앞 100B (file change counter 24..28B, version-valid-for 92..96B 포함)
 const WAL_HEADER_BYTES = 32;
 const SHM_HEADER_BYTES = 136;
 const MAX_SNAPSHOT_DB_BYTES = 64 * 1024 * 1024; // 64 MiB
@@ -141,6 +142,8 @@ export interface ReadPaperFeedbackOptions {
   onAfterBeforeProbe?: (attempt: number, mode: DbSnapshotMode) => void;
   /** 테스트 전용 결정론 경합 재현 훅: 읽기/복사 완료 후 사후 지문 계측 직전 실행 */
   onBeforeAfterFingerprint?: (attempt: number, mode: DbSnapshotMode) => void;
+  /** 테스트 전용 결정론 경합 재현 훅: 사후 지문 계측 중 -wal/-shm 확인 직후·main 확인 직전 실행 */
+  onAfterAfterSidecarProbe?: (attempt: number, mode: DbSnapshotMode) => void;
 }
 
 interface FileFingerprint {
@@ -273,10 +276,18 @@ function readBoundedHeaderHex(
   }
 }
 
-/**
- * `main`, `-wal`, `-shm`, `-journal`의 메타데이터와 WAL/SHM 헤더 바이트를 결합한 스냅샷 지문을 계측한다.
- */
-function captureDbFingerprint(absDbPath: string): FingerprintCaptureResult {
+type MainFingerprintCaptureResult =
+  | { kind: 'ok'; main: FileFingerprint }
+  | { kind: 'missing'; reason: string }
+  | { kind: 'error'; reason: string }
+  | { kind: 'transient_race' };
+
+type SidecarFingerprintCaptureResult =
+  | { kind: 'ok'; mode: DbSnapshotMode; wal: FileFingerprint | null; shm: FileFingerprint | null }
+  | { kind: 'error'; reason: string }
+  | { kind: 'transient_race' };
+
+function captureMainFingerprint(absDbPath: string): MainFingerprintCaptureResult {
   const mainSt = safeLstatRaw(absDbPath);
   if (mainSt.kind === 'error') {
     return { kind: 'error', reason: 'DB_STAT_FAILED' };
@@ -288,6 +299,25 @@ function captureDbFingerprint(absDbPath: string): FingerprintCaptureResult {
     return { kind: 'error', reason: 'UNSAFE_DB_FILE' };
   }
 
+  // SQLite DB 헤더 앞 100B(file change counter 24..28B, version-valid-for 92..96B 포함)를 읽어 지문에 포함
+  const mainHeader = readBoundedHeaderHex(absDbPath, mainSt.dev, mainSt.ino, MAIN_HEADER_BYTES);
+  if (mainHeader.kind === 'transient_race') return { kind: 'transient_race' };
+  if (mainHeader.kind === 'error') return { kind: 'error', reason: 'DB_STAT_FAILED' };
+
+  return {
+    kind: 'ok',
+    main: {
+      dev: mainSt.dev,
+      ino: mainSt.ino,
+      size: mainSt.size,
+      mtimeNs: mainSt.mtimeNs,
+      ctimeNs: mainSt.ctimeNs,
+      headerHex: mainHeader.hex,
+    },
+  };
+}
+
+function captureSidecarFingerprints(absDbPath: string): SidecarFingerprintCaptureResult {
   const walPath = `${absDbPath}-wal`;
   const shmPath = `${absDbPath}-shm`;
   const journalPath = `${absDbPath}-journal`;
@@ -315,21 +345,8 @@ function captureDbFingerprint(absDbPath: string): FingerprintCaptureResult {
     return { kind: 'error', reason: 'INCOMPLETE_WAL_SIDECAR' };
   }
 
-  const mainFp: FileFingerprint = {
-    dev: mainSt.dev,
-    ino: mainSt.ino,
-    size: mainSt.size,
-    mtimeNs: mainSt.mtimeNs,
-    ctimeNs: mainSt.ctimeNs,
-    headerHex: '',
-  };
-
   if (walSt.kind !== 'present' || shmSt.kind !== 'present') {
-    return {
-      kind: 'ok',
-      mode: 'sidecar_free',
-      fingerprint: { main: mainFp, wal: null, shm: null },
-    };
+    return { kind: 'ok', mode: 'sidecar_free', wal: null, shm: null };
   }
 
   // 활성 WAL+SHM 완비: WAL 앞 32B 및 SHM 앞 136B 헤더를 읽어 지문에 포함(프레임 재사용 쓰기도 탐지)
@@ -344,24 +361,71 @@ function captureDbFingerprint(absDbPath: string): FingerprintCaptureResult {
   return {
     kind: 'ok',
     mode: 'active_wal_shm',
+    wal: {
+      dev: walSt.dev,
+      ino: walSt.ino,
+      size: walSt.size,
+      mtimeNs: walSt.mtimeNs,
+      ctimeNs: walSt.ctimeNs,
+      headerHex: walHeader.hex,
+    },
+    shm: {
+      dev: shmSt.dev,
+      ino: shmSt.ino,
+      size: shmSt.size,
+      mtimeNs: shmSt.mtimeNs,
+      ctimeNs: shmSt.ctimeNs,
+      headerHex: shmHeader.hex,
+    },
+  };
+}
+
+/**
+ * `main`(+SQLite 100B 헤더), `-wal`(+32B 헤더), `-shm`(+136B 헤더), `-journal`의 스냅샷 지문을 계측한다.
+ * - `order === 'before'`: `main` → `-wal` → `-shm` 순서
+ * - `order === 'after'`: `-wal` → `-shm` → `main` 역순 샌드위치로 체크포인트+종료 경합을 100% 탐지한다.
+ */
+function captureDbFingerprint(
+  absDbPath: string,
+  options: {
+    order: 'before' | 'after';
+    onAfterSidecarProbeForTest?: () => void;
+  },
+): FingerprintCaptureResult {
+  if (options.order === 'before') {
+    const mainRes = captureMainFingerprint(absDbPath);
+    if (mainRes.kind !== 'ok') return mainRes;
+
+    const sidecarRes = captureSidecarFingerprints(absDbPath);
+    if (sidecarRes.kind !== 'ok') return sidecarRes;
+
+    return {
+      kind: 'ok',
+      mode: sidecarRes.mode,
+      fingerprint: {
+        main: mainRes.main,
+        wal: sidecarRes.wal,
+        shm: sidecarRes.shm,
+      },
+    };
+  }
+
+  // order === 'after': 반드시 -wal → -shm → main 역순 계측
+  const sidecarRes = captureSidecarFingerprints(absDbPath);
+  if (sidecarRes.kind !== 'ok') return sidecarRes;
+
+  options.onAfterSidecarProbeForTest?.();
+
+  const mainRes = captureMainFingerprint(absDbPath);
+  if (mainRes.kind !== 'ok') return mainRes;
+
+  return {
+    kind: 'ok',
+    mode: sidecarRes.mode,
     fingerprint: {
-      main: mainFp,
-      wal: {
-        dev: walSt.dev,
-        ino: walSt.ino,
-        size: walSt.size,
-        mtimeNs: walSt.mtimeNs,
-        ctimeNs: walSt.ctimeNs,
-        headerHex: walHeader.hex,
-      },
-      shm: {
-        dev: shmSt.dev,
-        ino: shmSt.ino,
-        size: shmSt.size,
-        mtimeNs: shmSt.mtimeNs,
-        ctimeNs: shmSt.ctimeNs,
-        headerHex: shmHeader.hex,
-      },
+      main: mainRes.main,
+      wal: sidecarRes.wal,
+      shm: sidecarRes.shm,
     },
   };
 }
@@ -891,14 +955,15 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
               ? row.claim_status
               : '';
 
-        // 엄격 side 검증: paper_orders.body.side가 'buy'|'sell'이 아니거나 claim.side와 불일치하면 절대 보충하지 않음!
+        // 엄격 side 검증: paper_orders.body.side와 autopilot_claims.side가 모두 'buy'|'sell'이고 일치할 때만 허용
         const strictOrderSide: 'buy' | 'sell' | null =
           order.side === 'buy' || order.side === 'sell' ? order.side : null;
         const strictClaimSide: 'buy' | 'sell' | null =
           row.side === 'buy' || row.side === 'sell' ? row.side : null;
         const validConsistentSide: 'buy' | 'sell' | null =
           strictOrderSide !== null &&
-          (strictClaimSide === null || strictOrderSide === strictClaimSide)
+          strictClaimSide !== null &&
+          strictOrderSide === strictClaimSide
             ? strictOrderSide
             : null;
 
@@ -1238,7 +1303,7 @@ export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedb
   const absDbPath = path.resolve(rawWsPath);
 
   for (let attempt = 1; attempt <= MAX_SNAPSHOT_ATTEMPTS; attempt += 1) {
-    const before = captureDbFingerprint(absDbPath);
+    const before = captureDbFingerprint(absDbPath, { order: 'before' });
     if (before.kind === 'missing') {
       return makeMissingResponse(before.reason);
     }
@@ -1252,7 +1317,7 @@ export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedb
 
     options.onAfterBeforeProbe?.(attempt, before.mode);
 
-    // 분기 A: 완전 무사이드카 DB → ?immutable=1 + readOnly로 읽고 사후 지문 일치 확인
+    // 분기 A: 완전 무사이드카 DB → ?immutable=1 + readOnly로 읽고 사후 역순 지문(-wal → -shm → main) 일치 확인
     if (before.mode === 'sidecar_free') {
       let result: PaperFeedbackResponse;
       try {
@@ -1260,7 +1325,7 @@ export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedb
         const db = new DatabaseSync(immutableUri, { readOnly: true });
         result = readPaperFeedbackFromHandle(db);
       } catch {
-        const recheck = captureDbFingerprint(absDbPath);
+        const recheck = captureDbFingerprint(absDbPath, { order: 'after' });
         if (
           attempt < MAX_SNAPSHOT_ATTEMPTS &&
           (recheck.kind === 'transient_race' ||
@@ -1277,7 +1342,11 @@ export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedb
       }
 
       options.onBeforeAfterFingerprint?.(attempt, 'sidecar_free');
-      const after = captureDbFingerprint(absDbPath);
+      const after = captureDbFingerprint(absDbPath, {
+        order: 'after',
+        onAfterSidecarProbeForTest: () =>
+          options.onAfterAfterSidecarProbe?.(attempt, 'sidecar_free'),
+      });
       if (
         after.kind === 'ok' &&
         after.mode === 'sidecar_free' &&
@@ -1285,7 +1354,7 @@ export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedb
       ) {
         return result;
       }
-      // 읽기 도중 writer가 WAL 생성·커밋 → 오래된 스냅샷 폐기 후 1회 재시도
+      // 읽기 도중 writer가 WAL 생성·커밋·체크포인트 → 오래된 스냅샷 폐기 후 1회 재시도
       if (attempt < MAX_SNAPSHOT_ATTEMPTS) {
         continue;
       }
@@ -1351,7 +1420,11 @@ export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedb
 
       if (!shouldRetry) {
         options.onBeforeAfterFingerprint?.(attempt, 'active_wal_shm');
-        const after = captureDbFingerprint(absDbPath);
+        const after = captureDbFingerprint(absDbPath, {
+          order: 'after',
+          onAfterSidecarProbeForTest: () =>
+            options.onAfterAfterSidecarProbe?.(attempt, 'active_wal_shm'),
+        });
         if (
           after.kind !== 'ok' ||
           after.mode !== 'active_wal_shm' ||
