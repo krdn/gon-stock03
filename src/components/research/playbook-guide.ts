@@ -300,24 +300,6 @@ export const AUTOPILOT_CLI_PRESETS: readonly AutopilotCliPreset[] = [
   },
 ] as const;
 
-/** 장기 수정주가 일봉 수집 CLI 프리셋 (KIS 읽기 전용 시세 조회 · 주문 0건). */
-export const ADJUSTED_DAILY_SYNC_CLI_PRESETS: readonly AutopilotCliPreset[] = [
-  {
-    id: 'sync-adjusted-dry-run',
-    title: '1. 수집 대상 사전 점검 (쓰기 0건 · dry-run)',
-    description:
-      'KIS 읽기 전용 시세 조회 전 대상 종목·기간·달력 신선도를 점검합니다. 주문 경로는 전혀 호출하지 않습니다(주문 0건).',
-    command: 'npx tsx scripts/sync-adjusted-daily.ts --dry-run',
-  },
-  {
-    id: 'sync-adjusted-4y',
-    title: '2. 4년 장기 수정주가 일봉 수집 (연구 252일 · 승격 756일 표본 확보)',
-    description:
-      'KIS 읽기 전용 시세 조회로 최근 4년 수정주가 일봉을 로컬 DB에 적재합니다. 주문 경로 미접근(주문 0건)을 보장합니다.',
-    command: 'npx tsx scripts/sync-adjusted-daily.ts --years 4',
-  },
-] as const;
-
 /** 정기 자동화 리포트 상태(`ok`/`missing`/`stale`/`error`) 표시 배지 정보. */
 export function describeAutopilotStatusState(state: AutopilotStatusState): {
   label: string;

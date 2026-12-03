@@ -417,10 +417,10 @@ export interface AutopilotStatusReportDto {
   weekKey: string;
   generatedAt: string;
   status: AutopilotReportStatus;
-  detail: string;
+  summaryMessage: string;
   errorCode: string | null;
   datasetId: ResearchDatasetId | null;
-  datasetReason: string;
+  datasetReason: string | null;
   budget: 'quick' | 'standard';
   dryRun: boolean;
   exitCode: number;
@@ -453,7 +453,6 @@ export interface AutopilotStatusReportDto {
     primaryReason: string | null;
     reused: boolean;
   } | null;
-  notes: string[];
 }
 
 /** `GET /api/research/autopilot-status` 응답 DTO. */
@@ -523,6 +522,7 @@ export interface PaperFeedbackSummaryDto {
 /** `GET /api/research/paper-feedback` 응답 DTO. */
 export interface PaperFeedbackResponse {
   state: PaperFeedbackState;
+  reason: string | null;
   accountCount: number;
   summary: PaperFeedbackSummaryDto | null;
   recentSessions: PaperFeedbackSessionDto[];

@@ -2005,6 +2005,24 @@ details[open] > .sv2-pb-summary::after {
   justify-items: start;
 }
 
+.sv2-pb-summary-msg {
+  margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sv2-pb-partial-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  color: #8a5614;
+  background: #fff4df;
+  border: 1px solid #ebd1a0;
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
 /* 나머지 6개 탭: 콤팩트 1줄 리본 */
 .sv2-playbook-mini-bar {
   display: flex;

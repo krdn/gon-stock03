@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,6 +19,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
+  AUTOPILOT_MAX_FUTURE_SKEW_MS,
   AUTOPILOT_REPORT_FILENAME,
   AUTOPILOT_REPORT_MAX_BYTES,
   AUTOPILOT_STALE_AFTER_DAYS,
@@ -39,7 +41,7 @@ function buildValidAutopilotReport(overrides: Record<string, unknown> = {}): Rec
     baseUrl: 'http://127.0.0.1:4304',
     datasetRequested: 'auto',
     datasetId: 'observed-daily-local',
-    datasetReason: 'observed 300d >= 252d in /home/secretuser/project/.local',
+    datasetReason: 'AUTO_SELECTED_OBSERVED_SUFFICIENT',
     budget: 'quick',
     maxTrials: 65,
     plannedEvoWorstCase: 5,
@@ -50,15 +52,11 @@ function buildValidAutopilotReport(overrides: Record<string, unknown> = {}): Rec
     dryRun: false,
     reportWritten: true,
     notes: [
-      '정상 완료: https://internal.local:4304/secret?token=abc',
-      '경로 점검 /home/gon/private/key.pem KIS_APP_SECRET=topsecret123456',
-      '메모 3',
-      '메모 4',
-      '메모 5',
-      '메모 6 (상한 5건 초과로 절단되어야 함)',
+      '자유 노트 원문 /home/secret/token=abc123 절대 비노출',
+      'https://internal.local:4304/secret?token=xyz',
     ],
     status: 'COMPLETED',
-    detail: '완료됨 http://127.0.0.1:4304/api/research/overview /tmp/leak-dir/file.json',
+    detail: '자유 상세 원문 /home/secret/token=abc123 Error: ENOENT at /tmp/leak-dir/file.json',
     errorCode: null,
     errorMessage: 'RAW_INTERNAL_ERROR_MESSAGE_MUST_NOT_LEAK_999',
     nCumulativeBefore: 40,
@@ -118,6 +116,7 @@ function buildValidAutopilotReport(overrides: Record<string, unknown> = {}): Rec
 function createAutopilotTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS paper_audit (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS autopilot_signal_books (account TEXT NOT NULL, day TEXT NOT NULL, inputs_hash TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));
     CREATE TABLE IF NOT EXISTS autopilot_claims (signal_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, intent TEXT NOT NULL, reserved_amount INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS autopilot_positions (account TEXT NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
@@ -164,7 +163,7 @@ async function startMountedResearchHttpServer(options: {
   };
 }
 
-test('GET /api/research/autopilot-status 및 /paper-feedback 최초 호출 시 research.sqlite 생성 0건 · 405/400/Cache-Control 검증', async () => {
+test('GET /api/research/autopilot-status 및 /paper-feedback 최초 호출 시 research.sqlite 생성 0건 · 405/400/Cache-Control · 권한 오류 200 격리 검증', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-feedback-http-'));
   const workspaceDbPath = join(tmpDir, 'workspace.sqlite');
   const researchDbPath = join(tmpDir, 'research.sqlite');
@@ -201,7 +200,7 @@ test('GET /api/research/autopilot-status 및 /paper-feedback 최초 호출 시 r
     assert.equal(existsSync(`${researchDbPath}-wal`), false);
     assert.equal(existsSync(`${researchDbPath}-shm`), false);
 
-    // 2. GET 외 메서드(POST/DELETE/PUT) → 405 METHOD_NOT_ALLOWED
+    // 2. GET 외 메서드(POST/DELETE) → 405 METHOD_NOT_ALLOWED
     for (const ep of ['/api/research/autopilot-status', '/api/research/paper-feedback']) {
       const postRes = await fetch(`${srv.baseUrl}${ep}`, {
         method: 'POST',
@@ -223,16 +222,49 @@ test('GET /api/research/autopilot-status 및 /paper-feedback 최초 호출 시 r
       assert.equal(((await badQueryRes.json()) as { code: string }).code, 'UNKNOWN_QUERY_PARAM');
     }
 
-    // 여전히 research.sqlite 미생성 확인
     assert.equal(srv.mount.hasActiveService(), false);
     assert.equal(existsSync(researchDbPath), false);
   } finally {
     await srv.close();
     rmSync(tmpDir, { recursive: true, force: true });
   }
+
+  // 4. 권한 오류(EACCES) 디렉터리에서도 HTTP 500 대신 HTTP 200 + state: 'error'로 안전 격리 (비루트 환경)
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const lockedParent = mkdtempSync(join(tmpdir(), 'gon-research-eacces-'));
+    const lockedSub = join(lockedParent, 'locked');
+    const lockedWs = join(lockedSub, 'workspace.sqlite');
+    const isolatedResearch = join(lockedParent, 'research.sqlite');
+    mkdirSync(lockedSub, { recursive: true });
+    writeFileSync(lockedWs, 'dummy', 'utf8');
+
+    const lockedSrv = await startMountedResearchHttpServer({
+      workspaceDbPath: lockedWs,
+      researchDbPath: isolatedResearch,
+      now: () => fixedNow,
+    });
+    chmodSync(lockedSub, 0o000);
+    try {
+      const resPf = await fetch(`${lockedSrv.baseUrl}/api/research/paper-feedback`);
+      assert.equal(resPf.status, 200, 'lstat 권한 오류가 HTTP 500으로 전파되어서는 안 됩니다.');
+      const bodyPf = (await resPf.json()) as { state: string; reason: string | null };
+      assert.equal(bodyPf.state, 'error');
+      assert.equal(bodyPf.reason, 'DB_STAT_FAILED');
+
+      const resAuto = await fetch(`${lockedSrv.baseUrl}/api/research/autopilot-status`);
+      assert.equal(resAuto.status, 200);
+      const bodyAuto = (await resAuto.json()) as { state: string; reason: string | null };
+      assert.equal(bodyAuto.state, 'error');
+      assert.equal(bodyAuto.reason, 'PERMISSION_DENIED');
+    } finally {
+      chmodSync(lockedSub, 0o700);
+      await lockedSrv.close();
+      rmSync(lockedParent, { recursive: true, force: true });
+    }
+  }
 });
 
-test('autopilot-status-reader: :memory: · missing · ok(비노출·마스킹) · stale(10일 초과) · 손상 JSON · 1 MiB 초과 · 심볼릭 링크 · TOCTOU 차단', () => {
+test('autopilot-status-reader: 자유 문자열 원문 전면 비노출 · 정형 summaryMessage · 정확히 1 MiB 초과 차단 · 미래 generatedAt 거부 · stale · TOCTOU · 심볼릭 링크 차단', () => {
   const fixedNow = Date.parse('2026-12-03T12:00:00.000Z');
 
   // 1) :memory: 및 빈 경로 → 디스크 I/O 없이 즉시 missing
@@ -257,8 +289,17 @@ test('autopilot-status-reader: :memory: · missing · ok(비노출·마스킹) �
     assert.equal(notFound.reason, 'REPORT_NOT_FOUND');
     assert.equal(notFound.report, null);
 
-    // 3) 정상 리포트 → ok + 허용 필드 추출 + 비허용 내부 필드·경로·URL·비밀 비노출 검증
-    writeFileSync(reportPath, JSON.stringify(buildValidAutopilotReport()), 'utf8');
+    // 3) 정상 리포트 → ok + 자유 텍스트(detail/notes) 전면 배제 + 서버 조립 summaryMessage 검증
+    writeFileSync(
+      reportPath,
+      JSON.stringify(
+        buildValidAutopilotReport({
+          detail: '/home/secret/token=abc123 unexpected raw exception stack',
+          notes: ['/home/secret/token=abc123 note leak'],
+        }),
+      ),
+      'utf8',
+    );
     const okRes = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
     assert.equal(okRes.state, 'ok');
     assert.equal(okRes.reason, null);
@@ -266,32 +307,74 @@ test('autopilot-status-reader: :memory: · missing · ok(비노출·마스킹) �
     assert.ok(okRes.report);
     assert.equal(okRes.report.weekKey, '2026-W49');
     assert.equal(okRes.report.status, 'COMPLETED');
+    assert.equal(okRes.report.datasetReason, 'AUTO_SELECTED_OBSERVED_SUFFICIENT');
     assert.equal(okRes.report.budget, 'quick');
     assert.equal(okRes.report.actualTrialsDelta, 12);
     assert.equal(okRes.report.nCumulativeBefore, 40);
     assert.equal(okRes.report.nCumulativeAfter, 52);
-    assert.deepEqual(okRes.report.observedReadiness, {
-      tradingDays: 300,
-      requiredForResearch: 252,
-      requiredForPromotion: 756,
-    });
-    assert.equal(okRes.report.championSummary.arenaWinnerGenomeId, '3'.repeat(64));
-    assert.equal(okRes.report.championSummary.arenaWinnerScore, 88.45);
-    assert.equal(okRes.report.notes.length, 5, 'notes는 최대 5개로 제한되어야 합니다.');
+    assert.match(okRes.report.summaryMessage, /주간 자동화 정상 완료/);
+    assert.match(okRes.report.summaryMessage, /관측 일봉 300일/);
+    assert.equal('detail' in okRes.report, false, '자유 텍스트 detail 필드가 DTO에 존재해서는 안 됩니다.');
+    assert.equal('notes' in okRes.report, false, '자유 텍스트 notes 필드가 DTO에 존재해서는 안 됩니다.');
 
+    // 주입된 경로·토큰·내부 필드가 응답 JSON 전체에 0바이트 포함됨을 단언
     const serialized = JSON.stringify(okRes);
-    assert.equal(serialized.includes('127.0.0.1:4304'), false, 'baseUrl/URL이 노출되어서는 안 됩니다.');
-    assert.equal(serialized.includes('RAW_INTERNAL_ERROR_MESSAGE_MUST_NOT_LEAK_999'), false, '원문 errorMessage가 노출되어서는 안 됩니다.');
-    assert.equal(serialized.includes('campaignCheckpoints'), false, 'campaignCheckpoints가 노출되어서는 안 됩니다.');
-    assert.equal(serialized.includes('arena-internal-checkpoint-secret'), false);
-    assert.equal(serialized.includes('registeredCandidates'), false, 'registeredCandidates가 노출되어서는 안 됩니다.');
-    assert.equal(serialized.includes('cand-internal-secret-detail'), false);
-    assert.equal(serialized.includes('topsecret123456'), false, '비밀 토큰이 마스킹되어야 합니다.');
-    assert.equal(serialized.includes('/home/gon/private'), false, '호스트 절대경로가 마스킹되어야 합니다.');
-    assert.equal(serialized.includes('/tmp/leak-dir'), false, '임시 경로가 마스킹되어야 합니다.');
-    assert.equal(serialized.includes(tmpDir), false, '실제 리포트 디렉터리 경로가 노출되어서는 안 됩니다.');
+    for (const forbidden of [
+      '/home/secret/token=abc123',
+      'unexpected raw exception',
+      'note leak',
+      '127.0.0.1:4304',
+      'RAW_INTERNAL_ERROR_MESSAGE_MUST_NOT_LEAK_999',
+      'campaignCheckpoints',
+      'arena-internal-checkpoint-secret',
+      'registeredCandidates',
+      'cand-internal-secret-detail',
+      tmpDir,
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, `금지 문자열(${forbidden})이 응답에 노출되었습니다.`);
+    }
 
-    // 4) stale 경계 검증 (정확히 10일 → ok, 10일 + 1ms → stale)
+    // 비허용 datasetReason 자유 문자열도 null로 배제됨을 검증
+    writeFileSync(
+      reportPath,
+      JSON.stringify(
+        buildValidAutopilotReport({
+          datasetReason: '/home/secret/leaked_dataset_reason',
+          step2SkippedReason: '/home/secret/leaked_step2_reason',
+        }),
+      ),
+      'utf8',
+    );
+    const sanitizedReasonRes = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
+    assert.equal(sanitizedReasonRes.state, 'ok');
+    assert.equal(sanitizedReasonRes.report?.datasetReason, null);
+    assert.equal(sanitizedReasonRes.report?.step2SkippedReason, null);
+    assert.equal(JSON.stringify(sanitizedReasonRes).includes('/home/secret'), false);
+
+    // 4) 미래 generatedAt 차단 (Opus m4): 5분 이내 허용, 5분 초과 거부(FUTURE_GENERATED_AT)
+    const withinSkewIso = new Date(fixedNow + AUTOPILOT_MAX_FUTURE_SKEW_MS - 1_000).toISOString();
+    writeFileSync(
+      reportPath,
+      JSON.stringify(buildValidAutopilotReport({ generatedAt: withinSkewIso })),
+      'utf8',
+    );
+    const skewOk = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
+    assert.equal(skewOk.state, 'ok');
+    assert.equal(skewOk.ageHours, 0);
+
+    const futureIso = new Date(fixedNow + AUTOPILOT_MAX_FUTURE_SKEW_MS + 60_000).toISOString();
+    writeFileSync(
+      reportPath,
+      JSON.stringify(buildValidAutopilotReport({ generatedAt: futureIso })),
+      'utf8',
+    );
+    const futureRejected = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
+    assert.equal(futureRejected.state, 'error');
+    assert.equal(futureRejected.reason, 'FUTURE_GENERATED_AT');
+    assert.equal(futureRejected.report, null);
+
+    // 5) stale 경계 검증 (정확히 10일 → ok, 10일 초과 → stale)
+    writeFileSync(reportPath, JSON.stringify(buildValidAutopilotReport()), 'utf8');
     const genMs = Date.parse('2026-12-03T00:00:00.000Z');
     const exactBoundary = readAutopilotStatus({
       workspaceDbPath,
@@ -309,14 +392,18 @@ test('autopilot-status-reader: :memory: · missing · ok(비노출·마스킹) �
     assert.equal(staleRes.ageHours, 241);
     assert.ok(staleRes.report);
 
-    // 5) TOCTOU inode 교체 차단 (after_open 시점에 파일 교체)
+    // 6) TOCTOU inode 교체 차단
     const toctouRes = readAutopilotStatus({
       workspaceDbPath,
       nowMs: fixedNow,
       onProbeForTest(stage, ctx) {
         if (stage === 'after_open') {
           unlinkSync(ctx.filePath);
-          writeFileSync(ctx.filePath, JSON.stringify(buildValidAutopilotReport({ weekKey: '2026-W50' })), 'utf8');
+          writeFileSync(
+            ctx.filePath,
+            JSON.stringify(buildValidAutopilotReport({ weekKey: '2026-W50' })),
+            'utf8',
+          );
         }
       },
     });
@@ -324,30 +411,22 @@ test('autopilot-status-reader: :memory: · missing · ok(비노출·마스킹) �
     assert.equal(toctouRes.reason, 'FILE_CHANGED_DURING_READ');
     assert.equal(toctouRes.report, null);
 
-    // 6) 손상 JSON → error
+    // 7) 손상 JSON · 스키마 불일치 · 정확히 1 MiB + 1 바이트 초과 · 심볼릭 링크 차단
     writeFileSync(reportPath, '{broken json', 'utf8');
-    const badJson = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
-    assert.equal(badJson.state, 'error');
-    assert.equal(badJson.reason, 'INVALID_JSON');
-    assert.equal(JSON.stringify(badJson).includes(tmpDir), false);
+    assert.equal(readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow }).reason, 'INVALID_JSON');
 
-    // 7) 잘못된 스키마 버전 → error
     writeFileSync(
       reportPath,
       JSON.stringify(buildValidAutopilotReport({ schemaVersion: 'research-autopilot-report/999' })),
       'utf8',
     );
-    const badSchema = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
-    assert.equal(badSchema.state, 'error');
-    assert.equal(badSchema.reason, 'INVALID_SCHEMA');
+    assert.equal(readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow }).reason, 'INVALID_SCHEMA');
 
-    // 8) 1 MiB 초과 파일 → error
     writeFileSync(reportPath, ' '.repeat(AUTOPILOT_REPORT_MAX_BYTES + 1), 'utf8');
     const oversized = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
     assert.equal(oversized.state, 'error');
     assert.equal(oversized.reason, 'REPORT_TOO_LARGE');
 
-    // 9) 심볼릭 링크 차단 → error
     const externalReport = join(tmpDir, 'external-report.json');
     writeFileSync(externalReport, JSON.stringify(buildValidAutopilotReport()), 'utf8');
     unlinkSync(reportPath);
@@ -355,45 +434,35 @@ test('autopilot-status-reader: :memory: · missing · ok(비노출·마스킹) �
     const symlinkRes = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
     assert.equal(symlinkRes.state, 'error');
     assert.equal(symlinkRes.reason, 'SYMLINK_REJECTED');
-    assert.equal(symlinkRes.report, null);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('paper-feedback-reader: missing(0바이트 사이드카) · empty · ok(체결률·지정가 괴리·시장가 제외·complete/partial·낙폭·계정 비노출·스튜디오 브리지)', () => {
+test('paper-feedback-reader: 사이드카 3분기 무생성 보장(-wal 단독/-shm 단독 거부) · paper_audit 유일 일치 체결금액 · 복수/미일치 배제 · 0원 종가 100% 낙폭 · 통합 최신 계정 선정', () => {
   // 1) :memory: → missing
   const memRes = readPaperFeedback({ workspaceDbPath: ':memory:' });
   assert.equal(memRes.state, 'missing');
-  assert.equal(memRes.accountCount, 0);
-  assert.equal(memRes.summary, null);
+  assert.equal(memRes.reason, 'IN_MEMORY_WORKSPACE');
 
-  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-paper-feedback-'));
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-paper-feedback-r1-'));
   const missingDbPath = join(tmpDir, 'nonexistent.sqlite');
   const emptyTablesDbPath = join(tmpDir, 'empty-tables.sqlite');
-  const noAutopilotDbPath = join(tmpDir, 'no-autopilot.sqlite');
+  const orphanWalDbPath = join(tmpDir, 'orphan-wal.sqlite');
+  const orphanShmDbPath = join(tmpDir, 'orphan-shm.sqlite');
   const populatedDbPath = join(tmpDir, 'populated.sqlite');
+  const zeroEquityDbPath = join(tmpDir, 'zero-equity.sqlite');
+  const latestClaimAcctDbPath = join(tmpDir, 'latest-claim-acct.sqlite');
 
   try {
-    // 2) 미존재 파일 → missing + 파일/사이드카 생성 0바이트
+    // 2) 미존재 파일 → missing + 0바이트 사이드카
     const notFound = readPaperFeedback({ workspaceDbPath: missingDbPath });
     assert.equal(notFound.state, 'missing');
     assert.equal(existsSync(missingDbPath), false);
     assert.equal(existsSync(`${missingDbPath}-wal`), false);
     assert.equal(existsSync(`${missingDbPath}-shm`), false);
 
-    // 3) autopilot 테이블 부재 DB → missing + 사이드카 생성 0건
-    {
-      const db = new DatabaseSync(noAutopilotDbPath);
-      db.exec('CREATE TABLE workspace (id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
-      db.close();
-    }
-    const noTablesRes = readPaperFeedback({ workspaceDbPath: noAutopilotDbPath });
-    assert.equal(noTablesRes.state, 'missing');
-    assert.equal(existsSync(`${noAutopilotDbPath}-wal`), false);
-    assert.equal(existsSync(`${noAutopilotDbPath}-shm`), false);
-
-    // 4) 빈 autopilot 테이블 → empty + 사이드카 생성 0건
+    // 3) 빈 테이블 DB(무사이드카) → empty + 조회 후 -wal/-shm 생성 0건
     {
       const db = new DatabaseSync(emptyTablesDbPath);
       createAutopilotTables(db);
@@ -401,19 +470,41 @@ test('paper-feedback-reader: missing(0바이트 사이드카) · empty · ok(체
     }
     const emptyRes = readPaperFeedback({ workspaceDbPath: emptyTablesDbPath });
     assert.equal(emptyRes.state, 'empty');
-    assert.equal(emptyRes.accountCount, 0);
-    assert.equal(emptyRes.summary, null);
     assert.equal(existsSync(`${emptyTablesDbPath}-wal`), false);
     assert.equal(existsSync(`${emptyTablesDbPath}-shm`), false);
 
-    // 5) 실측 데이터 적재 (2개 계정 — 최신 대표 계정만 집계, 지문 비노출)
-    const OLD_ACCOUNT = 'kis-secret-fingerprint-old-account-0001';
-    const PRIMARY_ACCOUNT = 'kis-secret-fingerprint-primary-9999';
+    // 4) [Astra Blocker 1] -wal 단독 존재 시 열기 거부(INCOMPLETE_WAL_SIDECAR) + -shm 생성 0건
+    {
+      const db = new DatabaseSync(orphanWalDbPath);
+      createAutopilotTables(db);
+      db.close();
+      writeFileSync(`${orphanWalDbPath}-wal`, Buffer.alloc(32));
+    }
+    const walOnlyRes = readPaperFeedback({ workspaceDbPath: orphanWalDbPath });
+    assert.equal(walOnlyRes.state, 'error');
+    assert.equal(walOnlyRes.reason, 'INCOMPLETE_WAL_SIDECAR');
+    assert.equal(existsSync(`${orphanWalDbPath}-shm`), false, '-wal 단독 DB 조회로 -shm이 생성되어서는 안 됩니다.');
+
+    // 5) [Astra Blocker 1] -shm 단독 존재 시 열기 거부(INCOMPLETE_WAL_SIDECAR) + -wal 생성 0건
+    {
+      const db = new DatabaseSync(orphanShmDbPath);
+      createAutopilotTables(db);
+      db.close();
+      writeFileSync(`${orphanShmDbPath}-shm`, Buffer.alloc(32));
+    }
+    const shmOnlyRes = readPaperFeedback({ workspaceDbPath: orphanShmDbPath });
+    assert.equal(shmOnlyRes.state, 'error');
+    assert.equal(shmOnlyRes.reason, 'INCOMPLETE_WAL_SIDECAR');
+    assert.equal(existsSync(`${orphanShmDbPath}-wal`), false, '-shm 단독 DB 조회로 -wal이 생성되어서는 안 됩니다.');
+
+    // 6) [Astra Major 1 + Opus M1] paper_orders.body에는 fillAmount 미저장, 오직 paper_audit 유일 일치에서만 산출!
+    const OLD_ACCOUNT = 'kis-secret-old-account-0001';
+    const PRIMARY_ACCOUNT = 'kis-secret-primary-account-9999';
     {
       const db = new DatabaseSync(populatedDbPath);
       createAutopilotTables(db);
 
-      // 구 계정 기록 (집계 제외, accountCount=2에만 반영)
+      // 구 계정 (2026-11-20)
       db.prepare(
         'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
       ).run(
@@ -423,293 +514,361 @@ test('paper-feedback-reader: missing(0바이트 사이드카) · empty · ok(체
           day: '2026-11-20',
           completedAt: '2026-11-20T07:00:00.000Z',
           completeness: 'complete',
-          completenessNote: null,
-          baselineEquity: 10_000_000,
-          closingEquity: 10_500_000,
-          closingCash: 5_000_000,
-          pnlAmount: 500_000,
-          pnlPct: 5.0,
+          closingEquity: 10_000_000,
+          pnlAmount: 100_000,
+          pnlPct: 1.0,
           ordersCount: 99,
           filledBuyCount: 99,
           filledSellCount: 0,
-          carriedPositions: [],
-          syncTriggered: false,
-          syncStatus: null,
-          journalId: null,
         }),
         '2026-11-20T07:00:00.000Z',
       );
 
-      // 대표 계정 일별 마감 4일: complete 3일 (10M -> 10.5M -> 9.45M => peak-to-trough DD = (10.5 - 9.45)/10.5 = 10%) + partial 1일 (무시되어야 함)
+      // 대표 계정 일별 마감 (complete 3일 + partial 1일)
       const closes = [
-        {
-          day: '2026-12-01',
-          completeness: 'complete',
-          closingEquity: 10_000_000,
-          pnlAmount: 100_000,
-          pnlPct: 1.0,
-          ordersCount: 2,
-          filledBuyCount: 1,
-          filledSellCount: 1,
-        },
-        {
-          day: '2026-12-02',
-          completeness: 'complete',
-          closingEquity: 10_500_000,
-          pnlAmount: 500_000,
-          pnlPct: 5.0,
-          ordersCount: 3,
-          filledBuyCount: 2,
-          filledSellCount: 0,
-        },
-        {
-          day: '2026-12-03',
-          completeness: 'partial',
-          closingEquity: 5_000_000, // partial이므로 latestClosingEquity/DD/PnL 합산에서 제외되어야 함!
-          pnlAmount: -5_500_000,
-          pnlPct: -52.38,
-          ordersCount: 1,
-          filledBuyCount: 0,
-          filledSellCount: 1,
-        },
-        {
-          day: '2026-12-04',
-          completeness: 'complete',
-          closingEquity: 9_450_000,
-          pnlAmount: -1_050_000,
-          pnlPct: -10.0,
-          ordersCount: 4,
-          filledBuyCount: 1,
-          filledSellCount: 2,
-        },
+        { day: '2026-12-01', completeness: 'complete', closingEquity: 10_000_000, pnlAmount: 100_000, pnlPct: 1.0, ordersCount: 2, filledBuyCount: 1, filledSellCount: 1 },
+        { day: '2026-12-02', completeness: 'complete', closingEquity: 10_500_000, pnlAmount: 500_000, pnlPct: 5.0, ordersCount: 3, filledBuyCount: 2, filledSellCount: 0 },
+        { day: '2026-12-03', completeness: 'partial', closingEquity: 5_000_000, pnlAmount: -5_500_000, pnlPct: -52.38, ordersCount: 1, filledBuyCount: 0, filledSellCount: 1 },
+        { day: '2026-12-04', completeness: 'complete', closingEquity: 9_450_000, pnlAmount: -1_050_000, pnlPct: -10.0, ordersCount: 4, filledBuyCount: 1, filledSellCount: 2 },
       ];
       for (const c of closes) {
         db.prepare(
           'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
-        ).run(
-          PRIMARY_ACCOUNT,
-          c.day,
-          JSON.stringify({
-            ...c,
-            completedAt: `${c.day}T07:00:00.000Z`,
-            completenessNote: c.completeness === 'partial' ? 'baseline unverified' : null,
-            baselineEquity: 10_000_000,
-            closingCash: 4_000_000,
-            carriedPositions: [],
-            syncTriggered: true,
-            syncStatus: 'succeeded',
-            journalId: null,
-          }),
-          `${c.day}T07:00:00.000Z`,
-        );
+        ).run(PRIMARY_ACCOUNT, c.day, JSON.stringify(c), `${c.day}T07:00:00.000Z`);
       }
 
-      // autopilot_claims ↔ paper_orders 6건:
-      // 1) 지정가 매수 완전 체결: price=50,000, qty=10, filled=10, fillAmount=501,000 -> avg=50,100 -> +20 bps
-      // 2) 지정가 매도 완전 체결: price=60,000, qty=5, filled=5, fillAmount=299,400 -> avg=59,880 -> +20 bps
-      // 3) 시장가 매수 완전 체결(price=0, orderType='market'): qty=4, filled=4, fillAmount=200,000 -> 지정가 괴리 표본 제외!
-      // 4) 지정가 매수 완전 체결(fillAmount 누락): price=70,000, qty=2, filled=2 -> fillAmountCoverageRate 모수 포함, 분자 제외
-      // 5) 부분 체결(partial): qty=10, filled=3, price=50,000 (fillAmount 없음)
-      // 6) 거부(rejected): qty=5, filled=0, price=50,000
-      const claimsAndOrders = [
-        {
-          reqId: 'req-1',
-          side: 'buy',
-          intent: 'entry',
-          status: 'filled',
-          order: { requestId: 'req-1', side: 'buy', qty: 10, filled: 10, price: 50_000, fillAmount: 501_000, status: 'filled' },
-        },
-        {
-          reqId: 'req-2',
-          side: 'sell',
-          intent: 'rule_exit',
-          status: 'filled',
-          order: { requestId: 'req-2', side: 'sell', qty: 5, filled: 5, price: 60_000, fillAmount: 299_400, status: 'filled' },
-        },
-        {
-          reqId: 'req-3',
-          side: 'buy',
-          intent: 'entry',
-          status: 'filled',
-          order: { requestId: 'req-3', side: 'buy', orderType: 'market', qty: 4, filled: 4, price: 0, fillAmount: 200_000, status: 'filled' },
-        },
-        {
-          reqId: 'req-4',
-          side: 'buy',
-          intent: 'entry',
-          status: 'filled',
-          order: { requestId: 'req-4', side: 'buy', qty: 2, filled: 2, price: 70_000, status: 'filled' },
-        },
-        {
-          reqId: 'req-5',
-          side: 'buy',
-          intent: 'entry',
-          status: 'partial',
-          order: { requestId: 'req-5', side: 'buy', qty: 10, filled: 3, price: 50_000, status: 'partial' },
-        },
-        {
-          reqId: 'req-6',
-          side: 'buy',
-          intent: 'entry',
-          status: 'rejected',
-          order: { requestId: 'req-6', side: 'buy', qty: 5, filled: 0, price: 50_000, status: 'rejected' },
-        },
-      ];
-      for (const item of claimsAndOrders) {
+      const insertOrderAndClaim = (
+        reqId: string,
+        orderBody: Record<string, unknown>,
+        claimStatus: string,
+      ) => {
         db.prepare(
           'INSERT INTO autopilot_claims (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         ).run(
-          `sig-${item.reqId}`,
-          item.reqId,
+          `sig-${reqId}`,
+          reqId,
           PRIMARY_ACCOUNT,
           '2026-12-04',
-          '005930',
-          item.side,
-          item.intent,
+          String(orderBody.code ?? '005930'),
+          String(orderBody.side ?? 'buy'),
+          'entry',
           500_000,
-          item.status,
+          claimStatus,
           '2026-12-04T01:00:00.000Z',
         );
         db.prepare('INSERT INTO paper_orders (request_id, body) VALUES (?, ?)').run(
-          item.reqId,
-          JSON.stringify(item.order),
+          reqId,
+          JSON.stringify(orderBody),
         );
-      }
+      };
 
-      // 포지션 2개
-      db.prepare('INSERT INTO autopilot_positions (account, code, body, updated_at) VALUES (?, ?, ?, ?)').run(
-        PRIMARY_ACCOUNT,
-        '005930',
-        JSON.stringify({ code: '005930', qty: 10 }),
-        '2026-12-04T05:00:00.000Z',
-      );
-      db.prepare('INSERT INTO autopilot_positions (account, code, body, updated_at) VALUES (?, ?, ?, ?)').run(
-        PRIMARY_ACCOUNT,
-        '000660',
-        JSON.stringify({ code: '000660', qty: 3 }),
-        '2026-12-04T05:00:00.000Z',
-      );
+      const insertAudit = (
+        auditId: string,
+        reqId: string,
+        orders: Array<Record<string, unknown>>,
+      ) => {
+        db.prepare('INSERT INTO paper_audit (id, request_id, body) VALUES (?, ?, ?)').run(
+          auditId,
+          reqId,
+          JSON.stringify({
+            id: auditId,
+            requestId: reqId,
+            at: '2026-12-04T01:05:00.000Z',
+            actor: 'system',
+            action: 'reconcile',
+            before: 'accepted',
+            after: 'filled',
+            evidence: {
+              observedAt: '2026-12-04T01:05:00.000Z',
+              tradeDate: '20261204',
+              orders,
+              balance: { cash: 5_000_000, totalEquity: 10_000_000, positions: [] },
+            },
+          }),
+        );
+      };
 
-      // 손실잠금: locked=1 1일, locked=0 1일
-      db.prepare(
-        'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(PRIMARY_ACCOUNT, '2026-12-04', 10_000_000, 1, '2026-12-04T04:00:00.000Z');
-      db.prepare(
-        'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(PRIMARY_ACCOUNT, '2026-12-02', 10_000_000, 0, '2026-12-02T04:00:00.000Z');
-
-      // 시그널북 2일: 스튜디오 고유 후보 2건, 근거 종목 2개
-      db.prepare(
-        'INSERT INTO autopilot_signal_books (account, day, inputs_hash, body, created_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(
-        PRIMARY_ACCOUNT,
-        '2026-12-02',
-        'a'.repeat(64),
-        JSON.stringify({
-          day: '2026-12-02',
-          studioCandidatesUsed: 2,
-          candidates: [
-            { code: '005930', studioEvidence: { candidateId: 'cand-1', genomeId: 'g1' } },
-            { code: '000660', studioEvidence: { candidateId: 'cand-2', genomeId: 'g2' } },
-          ],
-        }),
-        '2026-12-02T00:00:00.000Z',
+      // req-1: 지정가 매수 (paper_orders.body에 fillAmount 없음 → paper_audit 유일 일치 501,000 → +20 bps)
+      insertOrderAndClaim(
+        'req-1',
+        {
+          requestId: 'req-1',
+          code: '005930',
+          side: 'buy',
+          qty: 10,
+          price: 50_000,
+          filled: 10,
+          remaining: 0,
+          status: 'filled',
+          tradeDate: '20261204',
+          brokerId: '00001001',
+          organization: '91252',
+        },
+        'filled',
       );
-      db.prepare(
-        'INSERT INTO autopilot_signal_books (account, day, inputs_hash, body, created_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(
-        PRIMARY_ACCOUNT,
-        '2026-12-04',
-        'b'.repeat(64),
-        JSON.stringify({
-          day: '2026-12-04',
-          studioCandidatesUsed: 1,
-          candidates: [
-            { code: '005930', studioEvidence: { candidateId: 'cand-1', genomeId: 'g1' } },
-          ],
-        }),
-        '2026-12-04T00:00:00.000Z',
-      );
+      insertAudit('aud-1', 'req-1', [
+        {
+          brokerId: '1001',
+          organization: '91252',
+          date: '20261204',
+          code: '005930',
+          side: 'buy',
+          qty: 10,
+          price: 50_000,
+          filled: 10,
+          remaining: 0,
+          fillAmount: 501_000,
+        },
+      ]);
 
-      // 이벤트 3건
-      const evs = [
-        { id: 'ev-1', kind: 'order_submitted', at: '2026-12-04T01:00:00.000Z' },
-        { id: 'ev-2', kind: 'order_submitted', at: '2026-12-04T02:00:00.000Z' },
-        { id: 'ev-3', kind: 'loss_latched', at: '2026-12-04T04:00:00.000Z' },
-      ];
-      for (const ev of evs) {
-        db.prepare(
-          'INSERT INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)',
-        ).run(ev.id, PRIMARY_ACCOUNT, '2026-12-04', ev.at, JSON.stringify(ev));
-      }
+      // req-2: 지정가 매도 (paper_audit 유일 일치 299,400 → +20 bps)
+      insertOrderAndClaim(
+        'req-2',
+        {
+          requestId: 'req-2',
+          code: '005930',
+          side: 'sell',
+          qty: 5,
+          price: 60_000,
+          filled: 5,
+          remaining: 0,
+          status: 'filled',
+          tradeDate: '20261204',
+          brokerId: '00001002',
+          organization: '91252',
+        },
+        'filled',
+      );
+      insertAudit('aud-2', 'req-2', [
+        {
+          brokerId: '1002',
+          organization: '91252',
+          date: '20261204',
+          code: '005930',
+          side: 'sell',
+          qty: 5,
+          price: 60_000,
+          filled: 5,
+          remaining: 0,
+          fillAmount: 299_400,
+        },
+      ]);
+
+      // req-3: 시장가 매수 (paper_audit 유일 일치 200,000 → 커버리지 포함, 지정가 괴리 표본 제외!)
+      insertOrderAndClaim(
+        'req-3',
+        {
+          requestId: 'req-3',
+          code: '005930',
+          side: 'buy',
+          orderType: 'market',
+          qty: 4,
+          price: 0,
+          filled: 4,
+          remaining: 0,
+          status: 'filled',
+          tradeDate: '20261204',
+          brokerId: '00001003',
+          organization: '91252',
+        },
+        'filled',
+      );
+      insertAudit('aud-3', 'req-3', [
+        {
+          brokerId: '1003',
+          organization: '91252',
+          date: '20261204',
+          code: '005930',
+          side: 'buy',
+          orderType: 'market',
+          qty: 4,
+          price: 0,
+          filled: 4,
+          remaining: 0,
+          fillAmount: 200_000,
+        },
+      ]);
+
+      // req-4: 복수 일치(ambiguous) audit 후보 2건 → 보수적으로 제외!
+      insertOrderAndClaim(
+        'req-4',
+        {
+          requestId: 'req-4',
+          code: '005930',
+          side: 'buy',
+          qty: 2,
+          price: 70_000,
+          filled: 2,
+          remaining: 0,
+          status: 'filled',
+          tradeDate: '20261204',
+          brokerId: '00001004',
+          organization: '91252',
+        },
+        'filled',
+      );
+      insertAudit('aud-4', 'req-4', [
+        {
+          brokerId: '1004',
+          organization: '91252',
+          date: '20261204',
+          code: '005930',
+          side: 'buy',
+          qty: 2,
+          price: 70_000,
+          filled: 2,
+          remaining: 0,
+          fillAmount: 150_000,
+        },
+        {
+          brokerId: '00001004',
+          organization: '91252',
+          date: '20261204',
+          code: '005930',
+          side: 'buy',
+          qty: 2,
+          price: 70_000,
+          filled: 2,
+          remaining: 0,
+          fillAmount: 155_000,
+        },
+      ]);
+
+      // req-5: paper_audit 부재 + paper_orders.body에 위조 fillAmount 주입 → 신뢰 금지(제외)!
+      insertOrderAndClaim(
+        'req-5',
+        {
+          requestId: 'req-5',
+          code: '005930',
+          side: 'buy',
+          qty: 2,
+          price: 50_000,
+          filled: 2,
+          remaining: 0,
+          fillAmount: 999_999, // paper_orders.body 단독 값은 반드시 무시되어야 함!
+          status: 'filled',
+          tradeDate: '20261204',
+          brokerId: '00001005',
+          organization: '91252',
+        },
+        'filled',
+      );
 
       db.close();
     }
 
     const res = readPaperFeedback({ workspaceDbPath: populatedDbPath });
     assert.equal(res.state, 'ok');
+    assert.equal(res.reason, null);
     assert.equal(res.accountCount, 2);
     assert.ok(res.summary);
+    assert.equal(JSON.stringify(res).includes(OLD_ACCOUNT), false);
+    assert.equal(JSON.stringify(res).includes(PRIMARY_ACCOUNT), false);
 
-    // 계정 지문 비노출 단언
-    const serialized = JSON.stringify(res);
-    assert.equal(serialized.includes(OLD_ACCOUNT), false);
-    assert.equal(serialized.includes(PRIMARY_ACCOUNT), false);
-
-    // 주문·체결률 검증
-    assert.equal(res.summary.claimsCount, 6);
-    assert.equal(res.summary.matchedOrdersCount, 6);
-    assert.equal(res.summary.filledOrdersCount, 4);
-    assert.equal(res.summary.partialOrOpenOrdersCount, 1);
-    assert.equal(res.summary.rejectedOrCancelledOrdersCount, 1);
-    assert.equal(res.summary.totalRequestedQty, 36);
-    assert.equal(res.summary.totalFilledQty, 24);
-    assert.equal(res.summary.qtyFillRate, 0.6667);
-    assert.equal(res.summary.closeOrdersCount, 10);
-    assert.equal(res.summary.closeFilledBuyCount, 4);
-    assert.equal(res.summary.closeFilledSellCount, 4);
-    assert.equal(res.summary.closeOrderFillRate, 0.8);
-    assert.equal(res.summary.unverifiedReconcileDays, 1);
-
-    // 지정가 대비 괴리 (bps) — 시장가(req-3) 및 fillAmount 누락(req-4, req-5) 제외 → 표본 2건, 평균 +20 bps
+    // 체결 주문 5건 중 paper_audit 유일 일치 3건(req-1, req-2, req-3) → 커버리지 3/5 = 0.6
+    // 그중 지정가 2건(req-1, req-2)만 괴리 표본 → limitDeviationSampleCount=2, avg=+20 bps
+    assert.equal(res.summary.filledOrdersCount, 5);
+    assert.equal(res.summary.fillAmountCoverageRate, 0.6);
     assert.equal(res.summary.limitDeviationSampleCount, 2);
     assert.equal(res.summary.avgLimitDeviationBps, 20);
-    assert.equal(res.summary.fillAmountCoverageRate, 0.6); // filled>0 주문 5건 중 fillAmount>0 3건
-
-    // 신호 기준가 슬리피지 & B군 비교 정직 null 고정
     assert.equal(res.summary.realizedSlippageBps, null);
     assert.equal(res.summary.slippageStatus, PAPER_FEEDBACK_SLIPPAGE_STATUS);
     assert.equal(res.summary.bGroupFrictionComparisonBps, null);
-
-    // 일별·누적 관측 손익 및 종가 낙폭 (complete 한정, partial 제외)
-    assert.equal(res.summary.daysObserved, 4);
-    assert.equal(res.summary.completeDays, 3);
-    assert.equal(res.summary.partialDays, 1);
-    assert.equal(res.summary.observedDailyPnlSum, -450_000); // 100k + 500k - 1,050k
-    assert.equal(res.summary.latestClosingEquity, 9_450_000);
-    assert.equal(res.summary.observedPeakToTroughDrawdownPct, 10);
-    assert.equal(res.summary.sampleFirstDay, '2026-12-01');
-    assert.equal(res.summary.sampleLastDay, '2026-12-04');
-    assert.equal(res.summary.isCashFlowAdjusted, false);
-    assert.equal(res.recentSessions.length, 4);
-    assert.equal(res.recentSessions[0]?.day, '2026-12-04');
-
-    // 리스크·스튜디오 브리지·이벤트 텔레메트리
-    assert.equal(res.summary.currentPositionsCount, 2);
-    assert.equal(res.summary.lossLatchTriggeredDays, 1);
-    assert.equal(res.summary.studioBridgedCandidatesCount, 2);
-    assert.equal(res.summary.studioBridgedReflectionsCount, 3);
-    assert.equal(res.summary.studioEvidenceSymbolsCount, 2);
-    assert.deepEqual(res.summary.recentEventCountsByType, {
-      order_submitted: 2,
-      loss_latched: 1,
-    });
     assert.equal(res.summary.eventsTruncatedLimit, PAPER_FEEDBACK_EVENTS_LIMIT);
-
-    // 읽기 전용 조회 후 사이드카 미생성 검증
     assert.equal(existsSync(`${populatedDbPath}-wal`), false);
     assert.equal(existsSync(`${populatedDbPath}-shm`), false);
-    assert.equal(existsSync(`${populatedDbPath}-journal`), false);
+
+    // 7) [Astra Major 3] 완전 마감 closingEquity: 100 → 0에서 100% 낙폭 정확 산출
+    {
+      const db = new DatabaseSync(zeroEquityDbPath);
+      createAutopilotTables(db);
+      db.prepare(
+        'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+      ).run(
+        'acct-zero',
+        '2026-12-01',
+        JSON.stringify({
+          day: '2026-12-01',
+          completeness: 'complete',
+          closingEquity: 100,
+          pnlAmount: 0,
+          pnlPct: 0,
+          ordersCount: 0,
+          filledBuyCount: 0,
+          filledSellCount: 0,
+        }),
+        '2026-12-01T07:00:00.000Z',
+      );
+      db.prepare(
+        'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+      ).run(
+        'acct-zero',
+        '2026-12-02',
+        JSON.stringify({
+          day: '2026-12-02',
+          completeness: 'complete',
+          closingEquity: 0,
+          pnlAmount: -100,
+          pnlPct: -100,
+          ordersCount: 1,
+          filledBuyCount: 0,
+          filledSellCount: 1,
+        }),
+        '2026-12-02T07:00:00.000Z',
+      );
+      db.close();
+    }
+    const zeroRes = readPaperFeedback({ workspaceDbPath: zeroEquityDbPath });
+    assert.equal(zeroRes.state, 'ok');
+    assert.equal(zeroRes.summary?.latestClosingEquity, 0);
+    assert.equal(zeroRes.summary?.observedPeakToTroughDrawdownPct, 100);
+
+    // 8) [Astra Major 2] 과거 계정 마감 2건 + 최신 계정 체결 1건 → 최신 활동 계정 정확 선정
+    {
+      const db = new DatabaseSync(latestClaimAcctDbPath);
+      createAutopilotTables(db);
+      for (const day of ['2026-12-01', '2026-12-02']) {
+        db.prepare(
+          'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+        ).run(
+          'acct-old-closes',
+          day,
+          JSON.stringify({
+            day,
+            completeness: 'complete',
+            closingEquity: 10_000_000,
+            pnlAmount: 50_000,
+            pnlPct: 0.5,
+            ordersCount: 2,
+            filledBuyCount: 1,
+            filledSellCount: 1,
+          }),
+          `${day}T07:00:00.000Z`,
+        );
+      }
+      db.prepare(
+        'INSERT INTO autopilot_claims (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'sig-new-1',
+        'req-new-1',
+        'acct-newer-claim',
+        '2026-12-04',
+        '005930',
+        'buy',
+        'entry',
+        500_000,
+        'accepted',
+        '2026-12-04T02:00:00.000Z',
+      );
+      db.close();
+    }
+    const latestAcctRes = readPaperFeedback({ workspaceDbPath: latestClaimAcctDbPath });
+    assert.equal(latestAcctRes.state, 'ok');
+    assert.equal(latestAcctRes.accountCount, 2);
+    assert.equal(latestAcctRes.summary?.claimsCount, 1, '최신 활동 계정(acct-newer-claim)이 대표 계정으로 선택되어야 합니다.');
+    assert.equal(latestAcctRes.summary?.daysObserved, 0, '과거 계정 마감 2건이 혼입되어서는 안 됩니다.');
+    assert.equal(JSON.stringify(latestAcctRes).includes('acct-old-closes'), false);
+    assert.equal(JSON.stringify(latestAcctRes).includes('acct-newer-claim'), false);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

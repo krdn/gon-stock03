@@ -1296,14 +1296,14 @@ test('시나리오 14: 개요 최상단 Playbook 가이드(7탭 ARIA 무결·신
   }
 });
 
-test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(초기 3-GET 불변) · 정상 렌더링 · 오류 격리 · 320px/390px 펼침 오버플로 0px 및 버튼 >= 44px', async ({
+test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(초기 3-GET 불변) · 정상 렌더링 · HTTP 200 state=error 및 503 오류 격리 · 320px/390px 펼침 오버플로 0px 및 버튼 >= 44px', async ({
   page,
 }) => {
   const fixture = await mountIsolatedResearchFixture();
   try {
     let autopilotCalls = 0;
     let paperFeedbackCalls = 0;
-    let failAutopilot = false;
+    let feedbackMode: 'ok' | 'http503_and_empty' | 'paper_state_error' = 'ok';
 
     const sampleAutopilotPayload = {
       state: 'ok',
@@ -1316,10 +1316,10 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
         weekKey: '2026-W49',
         generatedAt: '2026-12-03T06:00:00.000Z',
         status: 'COMPLETED',
-        detail: '주간 자동화 정상 완료',
+        summaryMessage: '주간 자동화 정상 완료 · 실측 일봉 252일 이상 자동 선택 · 관측 일봉 300일 (연구 252일 · 승격 756일)',
         errorCode: null,
         datasetId: 'observed-daily-local',
-        datasetReason: '관측 일봉 300일 충족',
+        datasetReason: 'AUTO_SELECTED_OBSERVED_SUFFICIENT',
         budget: 'quick',
         dryRun: false,
         exitCode: 0,
@@ -1346,12 +1346,12 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
           arenaWinnerScore: 89.12,
         },
         candidateRegistered: null,
-        notes: ['실데이터 300일 기준 연구 라운드 완료'],
       },
     };
 
     const samplePaperFeedbackPayload = {
       state: 'ok',
+      reason: null,
       accountCount: 1,
       summary: {
         claimsCount: 5,
@@ -1401,12 +1401,22 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
           filledBuyCount: 1,
           filledSellCount: 1,
         },
+        {
+          day: '2026-12-02',
+          completeness: 'partial',
+          closingEquity: 10_140_000,
+          pnlAmount: -50_000,
+          pnlPct: -0.49,
+          ordersCount: 1,
+          filledBuyCount: 1,
+          filledSellCount: 0,
+        },
       ],
     };
 
     await page.route('**/api/research/autopilot-status', async route => {
       autopilotCalls += 1;
-      if (failAutopilot) {
+      if (feedbackMode === 'http503_and_empty') {
         await route.fulfill({
           status: 503,
           contentType: 'application/json',
@@ -1423,12 +1433,25 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
 
     await page.route('**/api/research/paper-feedback', async route => {
       paperFeedbackCalls += 1;
-      if (failAutopilot) {
-        // 오류 격리 검증: autopilot-status가 503 실패해도 paper-feedback은 독립적으로 empty 정상 렌더링
+      if (feedbackMode === 'http503_and_empty') {
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ state: 'empty', accountCount: 0, summary: null, recentSessions: [] }),
+          body: JSON.stringify({ state: 'empty', reason: null, accountCount: 0, summary: null, recentSessions: [] }),
+        });
+        return;
+      }
+      if (feedbackMode === 'paper_state_error') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            state: 'error',
+            reason: 'INCOMPLETE_WAL_SIDECAR',
+            accountCount: 0,
+            summary: null,
+            recentSessions: [],
+          }),
         });
         return;
       }
@@ -1458,6 +1481,7 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
     await expect(autopilotCard).toContainText('정상');
     await expect(autopilotCard).toContainText('2026-W49');
     await expect(autopilotCard).toContainText('300 / 252 연구 · 756 승격');
+    await expect(page.getByTestId('playbook-autopilot-summary-msg')).toContainText('주간 자동화 정상 완료');
     await expect(autopilotCard).toContainText('--report-path');
 
     const paperCard = page.getByTestId('playbook-paper-feedback-card');
@@ -1467,14 +1491,16 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
     await expect(page.getByTestId('playbook-slippage-honest-notice')).toContainText(
       '신호 기준가 대비 슬리피지·B군 마찰 비교: 미측정(원천 결정가 미기록)',
     );
+    const sessionsTable = page.getByTestId('playbook-paper-sessions-table');
+    await expect(sessionsTable).toContainText('최근 2일 /paper 마감 요약 (최대 14일 집계)');
+    await expect(sessionsTable).toContainText('(부분·집계 제외)');
 
-    const syncCard = page.getByTestId('playbook-adjusted-sync-card');
-    await expect(syncCard).toContainText('scripts/sync-adjusted-daily.ts --dry-run');
-    await expect(syncCard).toContainText('scripts/sync-adjusted-daily.ts --years 4');
-    await expect(syncCard).toContainText('주문 0건');
+    const checkCard = page.getByTestId('playbook-autopilot-check-card');
+    await expect(checkCard).toContainText('scripts/research-autopilot.ts --dry-run');
+    await expect(checkCard).not.toContainText('sync-adjusted-daily.ts');
 
-    // 3. 오류 격리: autopilot-status 503 실패 시 오류 알림 표시 + paper-feedback 빈 상태 및 /paper 링크 정상 렌더링
-    failAutopilot = true;
+    // 3-a. 오류 격리: autopilot-status 503 실패 시 오류 알림 표시 + paper-feedback 빈 상태 및 /paper 링크 정상 렌더링
+    feedbackMode = 'http503_and_empty';
     await page.getByTestId('playbook-refresh-live-feedback').click();
     await expect(page.getByTestId('playbook-autopilot-status-error')).toBeVisible({ timeout: 5_000 });
     await expect(page.getByTestId('playbook-autopilot-status-error')).toContainText('리포트 일시 조회 장애');
@@ -1483,8 +1509,17 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
     );
     await expect(page.getByTestId('playbook-go-paper-link')).toHaveAttribute('href', '/paper');
 
+    // 3-b. HTTP 200 paperFeedback.state === 'error' → "체결 기록 없음"이 아닌 오류 경고 배너 분리 표시 검증
+    feedbackMode = 'paper_state_error';
+    await page.getByTestId('playbook-refresh-live-feedback').click();
+    const stateErr = page.getByTestId('playbook-paper-feedback-state-error');
+    await expect(stateErr).toBeVisible({ timeout: 5_000 });
+    await expect(stateErr).toHaveAttribute('role', 'alert');
+    await expect(stateErr).toContainText('INCOMPLETE_WAL_SIDECAR');
+    await expect(page.getByTestId('playbook-paper-feedback-empty')).toHaveCount(0);
+
     // 4. 390×844 및 320×568 모바일 뷰포트 펼침 상태 가로 오버플로 0px + 버튼 >= 44px 검증
-    failAutopilot = false;
+    feedbackMode = 'ok';
     for (const vp of [
       { label: '390x844', width: 390, height: 844 },
       { label: '320x568', width: 320, height: 568 },
@@ -1498,11 +1533,11 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
 
       for (const testId of [
         'playbook-refresh-live-feedback',
-        'playbook-copy-sync-adjusted-dry-run',
-        'playbook-copy-sync-adjusted-4y',
+        'playbook-copy-live-dry-run',
+        'playbook-copy-live-weekly-auto',
       ]) {
         const box = await page.getByTestId(testId).boundingBox();
-        expect(box, `모바일(${vp.label}) 피드백/수집 버튼 박스 누락: ${testId}`).not.toBeNull();
+        expect(box, `모바일(${vp.label}) 피드백/점검 버튼 박스 누락: ${testId}`).not.toBeNull();
         expect(box!.height, `모바일(${vp.label}) 버튼 높이 < 44px: ${testId}`).toBeGreaterThanOrEqual(44);
       }
 

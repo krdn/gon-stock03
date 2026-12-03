@@ -1,11 +1,14 @@
 /**
  * 정기 자동화 최신 리포트(`.local/research-autopilot-latest.json`) 읽기 전용 하드닝 리더(`server/research/autopilot-status-reader.ts`).
- * - 고정 경로 `path.join(path.dirname(workspaceDbPath), 'research-autopilot-latest.json')`만 조회한다.
+ * - 기준 경로는 주입된 `workspaceDbPath`(`store.path`)와 동일한 디렉터리의 `research-autopilot-latest.json`이다.
+ *   (`STOCK_DB` 환경변수로 기본 `.local/workspace.sqlite` 외 커스텀 경로를 사용하는 경우 해당 디렉터리 기준 파일만 조회한다.)
  * - `:memory:` 또는 빈 워크스페이스 경로에서는 디스크 I/O 0건으로 즉시 `state: 'missing'`을 반환한다.
- * - `lstatSync` 선차단 → `openSync(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` → `fstatSync(fd)` → `readSync(fd)` → 닫기 전/후 `(dev, ino)` 재대조
- *   단일 fd 하드닝 읽기와 1 MiB 바이트 상한을 강제한다.
- * - `scripts/research-autopilot.ts`를 import하지 않고 독립 엄격 스키마(`research-autopilot-report/1`) 및 허용 필드 DTO만 추출한다.
- * - `baseUrl`, 원문 `errorMessage`, `campaignCheckpoints`, `registeredCandidates`, 로컬 절대경로·스택은 절대 노출하지 않는다.
+ * - `lstatSync` 선차단 → `openSync(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` → `fstatSync(fd)` → `readSync(fd)`(정확히 1 MiB+1 상한) →
+ *   닫기 전/후 `(dev, ino)` 재대조 단일 fd 하드닝 읽기를 강제한다.
+ * - `scripts/research-autopilot.ts`를 import하지 않고 독립 엄격 스키마(`research-autopilot-report/1`)를 검증하며,
+ *   원문 자유 문자열(`detail`, `notes`, `errorMessage`, `baseUrl`, `campaignCheckpoints`, `registeredCandidates`)은 일절 노출하지 않고
+ *   화이트리스트 코드로부터 서버가 직접 조립한 정형 요약(`summaryMessage`)만 반환한다.
+ * - `generatedAt`이 현재 시각 대비 5분 초과 미래 시각이면 `state: 'error'`(`FUTURE_GENERATED_AT`)로 거부한다.
  */
 import {
   closeSync,
@@ -17,23 +20,19 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'node:path';
-import { redactSecretsAndHostPaths } from './rsi-runs-reader.ts';
 
 export const AUTOPILOT_REPORT_SCHEMA_VERSION = 'research-autopilot-report/1' as const;
 export const AUTOPILOT_REPORT_FILENAME = 'research-autopilot-latest.json' as const;
 export const AUTOPILOT_REPORT_MAX_BYTES = 1_048_576; // 1 MiB
 export const AUTOPILOT_STALE_AFTER_DAYS = 10 as const;
 export const AUTOPILOT_STALE_AFTER_MS = AUTOPILOT_STALE_AFTER_DAYS * 86_400_000; // 864,000,000ms
+export const AUTOPILOT_MAX_FUTURE_SKEW_MS = 5 * 60_000; // 5분 초과 미래 시각 차단
 
-const MAX_DETAIL_CHARS = 300;
-const MAX_REASON_CHARS = 240;
-const MAX_NOTE_ITEMS = 5;
-const MAX_NOTE_CHARS = 240;
 const READ_CHUNK_BYTES = 65_536;
 
 const WEEK_KEY_RE = /^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])$/;
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
-const SAFE_CODE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+const SAFE_UPPER_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 const SAFE_HEX_HASH_RE = /^[A-Fa-f0-9]{8,128}$/;
 const SAFE_ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -55,14 +54,30 @@ const ALLOWED_AUTOPILOT_STATUSES = [
   'FAILED',
 ] as const;
 
+const ALLOWED_DATASET_REASONS = [
+  'AUTO_SELECTED_OBSERVED_SUFFICIENT',
+  'OBSERVED_INSUFFICIENT_TRADING_DAYS_NO_SYNTHETIC_FALLBACK',
+  'EXPLICIT_OBSERVED_INSUFFICIENT_TRADING_DAYS',
+  'EXPLICIT_OBSERVED_DAILY_LOCAL',
+  'EXPLICIT_SYNTHETIC_BENCHMARK',
+] as const;
+
+const ALLOWED_STEP2_SKIPPED_REASONS = [
+  'TRIAL_BUDGET_REMAINING_INSUFFICIENT',
+] as const;
+
 const ALLOWED_STATUS_SET: ReadonlySet<string> = new Set(ALLOWED_AUTOPILOT_STATUSES);
 const ALLOWED_DATASET_IDS: ReadonlySet<string> = new Set([
   'synthetic-regime-benchmark',
   'observed-daily-local',
 ]);
 const ALLOWED_BUDGETS: ReadonlySet<string> = new Set(['quick', 'standard']);
+const ALLOWED_DATASET_REASON_SET: ReadonlySet<string> = new Set(ALLOWED_DATASET_REASONS);
+const ALLOWED_STEP2_SKIPPED_SET: ReadonlySet<string> = new Set(ALLOWED_STEP2_SKIPPED_REASONS);
 
 export type AutopilotReportStatus = (typeof ALLOWED_AUTOPILOT_STATUSES)[number];
+export type AutopilotDatasetReason = (typeof ALLOWED_DATASET_REASONS)[number];
+export type AutopilotStep2SkippedReason = (typeof ALLOWED_STEP2_SKIPPED_REASONS)[number];
 export type AutopilotStatusState = 'ok' | 'missing' | 'stale' | 'error';
 export type AutopilotReadProbeStage = 'before_open' | 'after_open' | 'after_read' | 'after_close';
 
@@ -71,15 +86,45 @@ export interface AutopilotReadProbeContext {
   filePath: string;
 }
 
+const STATUS_SUMMARY_LABELS: Readonly<Record<AutopilotReportStatus, string>> = {
+  IN_PROGRESS: '주간 자동화 실행 진행 중',
+  COMPLETED: '주간 자동화 정상 완료',
+  DRY_RUN_OK: '사전 점검(dry-run) 정상 통과',
+  SKIPPED_SERVER_UNAVAILABLE: '연구 서버 미기동으로 자동 스킵',
+  SKIPPED_LOCK_HELD: '기존 실행 락 점유로 자동 스킵',
+  SKIPPED_ACTIVE_RUN_EXISTS: '진행 중인 라운드 존재로 자동 스킵',
+  SKIPPED_RISK_HALTED: '전역 긴급정지 활성으로 자동 스킵',
+  SKIPPED_OBSERVED_INSUFFICIENT: '관측 일봉 표본 부족으로 진단만 기록(DSR 보호)',
+  SKIPPED_TRIAL_BUDGET_EXCEEDED: '시행 예산 상한 초과로 사전 차단',
+  SKIPPED_CONCURRENCY_LIMIT: '동시 실행 상한 도달로 자동 스킵',
+  ARENA_CANCELLED: 'Shadow Arena 중단됨',
+  ARENA_INCOMPLETE_STEP_LIMIT: 'Shadow Arena 단계 상한 미완료',
+  TIMEOUT_LEFT_RUNNING: '제한 시간 초과(실행 중 라운드 유지)',
+  FAILED_CHECKPOINT_READ: '체크포인트 읽기 실패',
+  FAILED: '자동화 실행 단계 오류',
+};
+
+const DATASET_REASON_SUMMARY_LABELS: Readonly<Record<AutopilotDatasetReason, string>> = {
+  AUTO_SELECTED_OBSERVED_SUFFICIENT: '실측 일봉 252일 이상 자동 선택',
+  OBSERVED_INSUFFICIENT_TRADING_DAYS_NO_SYNTHETIC_FALLBACK: '실측 일봉 부족(합성 폴백 미사용)',
+  EXPLICIT_OBSERVED_INSUFFICIENT_TRADING_DAYS: '지정 실측 일봉 표본 부족',
+  EXPLICIT_OBSERVED_DAILY_LOCAL: '실측 일봉 명시 지정',
+  EXPLICIT_SYNTHETIC_BENCHMARK: '합성 벤치마크 명시 지정',
+};
+
+const STEP2_SKIPPED_SUMMARY_LABELS: Readonly<Record<AutopilotStep2SkippedReason, string>> = {
+  TRIAL_BUDGET_REMAINING_INSUFFICIENT: '잔여 시행 예산 부족으로 2단계 가드레일 유도 생략',
+};
+
 export interface AutopilotStatusReportDto {
   schemaVersion: typeof AUTOPILOT_REPORT_SCHEMA_VERSION;
   weekKey: string;
   generatedAt: string;
   status: AutopilotReportStatus;
-  detail: string;
+  summaryMessage: string;
   errorCode: string | null;
   datasetId: 'synthetic-regime-benchmark' | 'observed-daily-local' | null;
-  datasetReason: string;
+  datasetReason: AutopilotDatasetReason | null;
   budget: 'quick' | 'standard';
   dryRun: boolean;
   exitCode: number;
@@ -91,7 +136,7 @@ export interface AutopilotStatusReportDto {
   actualTrialsDelta: number | null;
   nCumulativeBefore: number | null;
   nCumulativeAfter: number | null;
-  step2SkippedReason: string | null;
+  step2SkippedReason: AutopilotStep2SkippedReason | null;
   runIds: {
     evolution: string | null;
     guardrailInduction: string | null;
@@ -112,7 +157,6 @@ export interface AutopilotStatusReportDto {
     primaryReason: string | null;
     reused: boolean;
   } | null;
-  notes: string[];
 }
 
 export interface AutopilotStatusResponse {
@@ -139,22 +183,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function sanitizeDisplayText(
-  raw: string,
-  maxChars: number,
-  extraSensitiveDirs: readonly string[] = [],
-): string {
-  let out = redactSecretsAndHostPaths(raw, extraSensitiveDirs);
-  // HTTP/HTTPS/WS/FILE URL 마스킹(내부 주소·포트·쿼리 비노출)
-  out = out.replace(/\b(?:https?|wss?|file):\/\/[^\s"'`<>)\]}]+/gi, '<redacted-url>');
-  // 남은 제어 문자 제거 및 공백 정리
-  out = out.replace(/[\0-\x08\x0B\x0C\x0E-\x1F\x7F]+/g, ' ').trim();
-  if (out.length > maxChars) {
-    return `${out.slice(0, Math.max(1, maxChars - 1))}…`;
-  }
-  return out;
-}
-
 function toSafeIdOrNull(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -164,10 +192,10 @@ function toSafeIdOrNull(value: unknown): string | null {
   return trimmed;
 }
 
-function toSafeCodeOrNull(value: unknown): string | null {
+function toSafeUpperCodeOrNull(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  if (!SAFE_CODE_TOKEN_RE.test(trimmed) || trimmed.includes('..')) {
+  if (!SAFE_UPPER_CODE_RE.test(trimmed)) {
     return null;
   }
   return trimmed;
@@ -243,15 +271,51 @@ function getErrnoCode(err: unknown): string {
   return '';
 }
 
+/**
+ * 화이트리스트 코드만 사용해 안전한 정형 한국어 요약 문장을 서버가 직접 조립한다.
+ * 파일 원문의 자유 텍스트(`detail`, `notes`, `errorMessage`)는 단 1바이트도 참조하지 않는다.
+ */
+function buildStructuredSummaryMessage(input: {
+  status: AutopilotReportStatus;
+  datasetReason: AutopilotDatasetReason | null;
+  errorCode: string | null;
+  step2SkippedReason: AutopilotStep2SkippedReason | null;
+  dryRun: boolean;
+  observedReadiness: {
+    tradingDays: number;
+    requiredForResearch: number;
+    requiredForPromotion: number;
+  } | null;
+}): string {
+  const parts: string[] = [STATUS_SUMMARY_LABELS[input.status]];
+  if (input.dryRun && input.status !== 'DRY_RUN_OK') {
+    parts.push('사전 점검 모드');
+  }
+  if (input.datasetReason) {
+    parts.push(DATASET_REASON_SUMMARY_LABELS[input.datasetReason]);
+  }
+  if (input.observedReadiness) {
+    parts.push(
+      `관측 일봉 ${input.observedReadiness.tradingDays}일 (연구 ${input.observedReadiness.requiredForResearch}일 · 승격 ${input.observedReadiness.requiredForPromotion}일)`,
+    );
+  }
+  if (input.step2SkippedReason) {
+    parts.push(STEP2_SKIPPED_SUMMARY_LABELS[input.step2SkippedReason]);
+  }
+  if (input.errorCode) {
+    parts.push(`코드 ${input.errorCode}`);
+  }
+  return parts.join(' · ');
+}
+
 interface HardenedFileReadResult {
   kind: 'ok' | 'missing' | 'error';
   reason: string | null;
   content: string | null;
-  sensitiveDirs: string[];
 }
 
 /**
- * 단일 fd 하드닝 절차로 자동화 리포트 JSON을 최대 1 MiB 한도 내에서 읽는다.
+ * 단일 fd 하드닝 절차로 자동화 리포트 JSON을 정확히 1 MiB 한도 내에서 읽는다.
  */
 function readHardenedAutopilotReportFile(
   workspaceDbPath: string,
@@ -259,7 +323,6 @@ function readHardenedAutopilotReportFile(
 ): HardenedFileReadResult {
   const absWorkspace = path.resolve(workspaceDbPath);
   const absParentDir = path.dirname(absWorkspace);
-  const sensitiveDirs = [absParentDir];
 
   let parentStat;
   try {
@@ -270,14 +333,13 @@ function readHardenedAutopilotReportFile(
       kind: 'error',
       reason: code === 'EACCES' || code === 'EPERM' ? 'PERMISSION_DENIED' : 'PARENT_STAT_FAILED',
       content: null,
-      sensitiveDirs,
     };
   }
   if (!parentStat) {
-    return { kind: 'missing', reason: 'REPORT_NOT_FOUND', content: null, sensitiveDirs };
+    return { kind: 'missing', reason: 'REPORT_NOT_FOUND', content: null };
   }
   if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
-    return { kind: 'error', reason: 'UNSAFE_PARENT_DIR', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'UNSAFE_PARENT_DIR', content: null };
   }
   const parentIdentity: InodeIdentity = { dev: parentStat.dev, ino: parentStat.ino };
 
@@ -285,18 +347,15 @@ function readHardenedAutopilotReportFile(
   try {
     realParentDir = realpathSync(absParentDir);
   } catch {
-    return { kind: 'error', reason: 'UNSAFE_PARENT_DIR', content: null, sensitiveDirs };
-  }
-  if (realParentDir !== absParentDir) {
-    sensitiveDirs.push(realParentDir);
+    return { kind: 'error', reason: 'UNSAFE_PARENT_DIR', content: null };
   }
   if (!verifyParentLineage(absParentDir, realParentDir, parentIdentity)) {
-    return { kind: 'error', reason: 'UNSAFE_PARENT_DIR', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'UNSAFE_PARENT_DIR', content: null };
   }
 
   const filePath = path.join(realParentDir, AUTOPILOT_REPORT_FILENAME);
   if (path.dirname(filePath) !== realParentDir) {
-    return { kind: 'error', reason: 'UNSAFE_REPORT_PATH', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'UNSAFE_REPORT_PATH', content: null };
   }
   const probeCtx: AutopilotReadProbeContext = { parentDir: realParentDir, filePath };
 
@@ -310,24 +369,23 @@ function readHardenedAutopilotReportFile(
       kind: 'error',
       reason: code === 'EACCES' || code === 'EPERM' ? 'PERMISSION_DENIED' : 'STAT_FAILED',
       content: null,
-      sensitiveDirs,
     };
   }
 
   if (!preStat) {
     if (!verifyParentLineage(absParentDir, realParentDir, parentIdentity)) {
-      return { kind: 'error', reason: 'PARENT_DIR_CHANGED', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'PARENT_DIR_CHANGED', content: null };
     }
-    return { kind: 'missing', reason: 'REPORT_NOT_FOUND', content: null, sensitiveDirs };
+    return { kind: 'missing', reason: 'REPORT_NOT_FOUND', content: null };
   }
   if (preStat.isSymbolicLink()) {
-    return { kind: 'error', reason: 'SYMLINK_REJECTED', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'SYMLINK_REJECTED', content: null };
   }
   if (!preStat.isFile()) {
-    return { kind: 'error', reason: 'NON_REGULAR_FILE', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'NON_REGULAR_FILE', content: null };
   }
   if (preStat.size < 0n || preStat.size > BigInt(AUTOPILOT_REPORT_MAX_BYTES)) {
-    return { kind: 'error', reason: 'REPORT_TOO_LARGE', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'REPORT_TOO_LARGE', content: null };
   }
 
   const fileIdentity: InodeIdentity = { dev: preStat.dev, ino: preStat.ino };
@@ -345,15 +403,15 @@ function readHardenedAutopilotReportFile(
   } catch (err) {
     const code = getErrnoCode(err);
     if (code === 'ENOENT' && verifyParentLineage(absParentDir, realParentDir, parentIdentity)) {
-      return { kind: 'missing', reason: 'REPORT_NOT_FOUND', content: null, sensitiveDirs };
+      return { kind: 'missing', reason: 'REPORT_NOT_FOUND', content: null };
     }
     if (code === 'ELOOP') {
-      return { kind: 'error', reason: 'SYMLINK_REJECTED', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'SYMLINK_REJECTED', content: null };
     }
     if (code === 'EACCES' || code === 'EPERM') {
-      return { kind: 'error', reason: 'PERMISSION_DENIED', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'PERMISSION_DENIED', content: null };
     }
-    return { kind: 'error', reason: 'OPEN_FAILED', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'OPEN_FAILED', content: null };
   }
 
   let closed = false;
@@ -373,15 +431,15 @@ function readHardenedAutopilotReportFile(
     const fdStat = fstatSync(fd, { bigint: true });
     if (!fdStat.isFile()) {
       closeFdOnce();
-      return { kind: 'error', reason: 'NON_REGULAR_FILE', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'NON_REGULAR_FILE', content: null };
     }
     if (fdStat.size < 0n || fdStat.size > BigInt(AUTOPILOT_REPORT_MAX_BYTES)) {
       closeFdOnce();
-      return { kind: 'error', reason: 'REPORT_TOO_LARGE', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'REPORT_TOO_LARGE', content: null };
     }
     if (fdStat.dev !== fileIdentity.dev || fdStat.ino !== fileIdentity.ino) {
       closeFdOnce();
-      return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null };
     }
 
     onProbeForTest?.('after_open', probeCtx);
@@ -391,22 +449,24 @@ function readHardenedAutopilotReportFile(
       !verifyFilePathInode(filePath, fileIdentity)
     ) {
       closeFdOnce();
-      return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null };
     }
 
-    // ④ readSync로 EOF까지 읽고 1 MiB 초과 시 즉시 차단
+    // ④ readSync 남은 바이트를 정확히 MAX_BYTES + 1 - totalRead로 제한해 1 MiB + 1바이트 초과 읽기 원천 차단
+    const maxReadableBytes = AUTOPILOT_REPORT_MAX_BYTES + 1;
     const chunks: Buffer[] = [];
     let totalRead = 0;
     const scratch = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-    while (true) {
-      const n = readSync(fd, scratch, 0, scratch.length, totalRead);
+    while (totalRead < maxReadableBytes) {
+      const toRead = Math.min(READ_CHUNK_BYTES, maxReadableBytes - totalRead);
+      const n = readSync(fd, scratch, 0, toRead, totalRead);
       if (n <= 0) break;
       totalRead += n;
       if (totalRead > AUTOPILOT_REPORT_MAX_BYTES) {
         scratch.fill(0);
         for (const c of chunks) c.fill(0);
         closeFdOnce();
-        return { kind: 'error', reason: 'REPORT_TOO_LARGE', content: null, sensitiveDirs };
+        return { kind: 'error', reason: 'REPORT_TOO_LARGE', content: null };
       }
       chunks.push(Buffer.from(scratch.subarray(0, n)));
     }
@@ -424,13 +484,13 @@ function readHardenedAutopilotReportFile(
     ) {
       for (const c of chunks) c.fill(0);
       closeFdOnce();
-      return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null, sensitiveDirs };
+      return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null };
     }
 
     rawText = totalRead === 0 ? '' : Buffer.concat(chunks, totalRead).toString('utf8');
   } catch {
     closeFdOnce();
-    return { kind: 'error', reason: 'READ_FAILED', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'READ_FAILED', content: null };
   } finally {
     closeFdOnce();
   }
@@ -441,19 +501,18 @@ function readHardenedAutopilotReportFile(
     !verifyParentLineage(absParentDir, realParentDir, parentIdentity) ||
     !verifyFilePathInode(filePath, fileIdentity)
   ) {
-    return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null, sensitiveDirs };
+    return { kind: 'error', reason: 'FILE_CHANGED_DURING_READ', content: null };
   }
 
-  return { kind: 'ok', reason: null, content: rawText, sensitiveDirs };
+  return { kind: 'ok', reason: null, content: rawText };
 }
 
 /**
- * 독립 엄격 스키마(`research-autopilot-report/1`)를 검증하고 허용 필드만 추출한다.
- * `baseUrl`, `errorMessage`, `campaignCheckpoints`, `registeredCandidates` 등 내부 필드는 절대 복사하지 않는다.
+ * 독립 엄격 스키마(`research-autopilot-report/1`)를 검증하고 구조화된 화이트리스트 필드만 추출한다.
+ * `detail`, `notes`, `baseUrl`, `errorMessage`, `campaignCheckpoints`, `registeredCandidates` 등 자유/내부 필드는 절대 복사하지 않는다.
  */
 function parseAndValidateAutopilotReport(
   raw: Record<string, unknown>,
-  sensitiveDirs: readonly string[],
 ): { report: AutopilotStatusReportDto; generatedAtMs: number } | null {
   if (raw.schemaVersion !== AUTOPILOT_REPORT_SCHEMA_VERSION) {
     return null;
@@ -502,19 +561,20 @@ function parseAndValidateAutopilotReport(
     datasetId = raw.datasetId as 'synthetic-regime-benchmark' | 'observed-daily-local';
   }
 
-  const detail =
-    typeof raw.detail === 'string'
-      ? sanitizeDisplayText(raw.detail, MAX_DETAIL_CHARS, sensitiveDirs)
-      : '';
-  const datasetReason =
-    typeof raw.datasetReason === 'string'
-      ? sanitizeDisplayText(raw.datasetReason, MAX_REASON_CHARS, sensitiveDirs)
-      : '';
-  const errorCode = toSafeCodeOrNull(raw.errorCode);
-  const step2SkippedReason =
-    typeof raw.step2SkippedReason === 'string' && raw.step2SkippedReason.trim().length > 0
-      ? sanitizeDisplayText(raw.step2SkippedReason, MAX_REASON_CHARS, sensitiveDirs)
-      : null;
+  const datasetReasonRaw = typeof raw.datasetReason === 'string' ? raw.datasetReason.trim() : '';
+  const datasetReason: AutopilotDatasetReason | null = ALLOWED_DATASET_REASON_SET.has(datasetReasonRaw)
+    ? (datasetReasonRaw as AutopilotDatasetReason)
+    : null;
+
+  const errorCode = toSafeUpperCodeOrNull(raw.errorCode);
+
+  const step2Raw =
+    typeof raw.step2SkippedReason === 'string' ? raw.step2SkippedReason.trim() : '';
+  const step2SkippedReason: AutopilotStep2SkippedReason | null = ALLOWED_STEP2_SKIPPED_SET.has(
+    step2Raw,
+  )
+    ? (step2Raw as AutopilotStep2SkippedReason)
+    : null;
 
   let observedReadiness: AutopilotStatusReportDto['observedReadiness'] = null;
   if (raw.observedReadiness !== null && raw.observedReadiness !== undefined) {
@@ -564,23 +624,23 @@ function parseAndValidateAutopilotReport(
         id: candId,
         genomeId: candGenomeId,
         eligible: raw.candidateRegistered.eligible,
-        primaryReason: toSafeCodeOrNull(raw.candidateRegistered.primaryReason),
-        reused: typeof raw.candidateRegistered.reused === 'boolean' ? raw.candidateRegistered.reused : false,
+        primaryReason: toSafeUpperCodeOrNull(raw.candidateRegistered.primaryReason),
+        reused:
+          typeof raw.candidateRegistered.reused === 'boolean'
+            ? raw.candidateRegistered.reused
+            : false,
       };
     }
   }
 
-  const notes: string[] = [];
-  if (Array.isArray(raw.notes)) {
-    for (const item of raw.notes) {
-      if (notes.length >= MAX_NOTE_ITEMS) break;
-      if (typeof item !== 'string') continue;
-      const cleaned = sanitizeDisplayText(item, MAX_NOTE_CHARS, sensitiveDirs);
-      if (cleaned.length > 0) {
-        notes.push(cleaned);
-      }
-    }
-  }
+  const summaryMessage = buildStructuredSummaryMessage({
+    status,
+    datasetReason,
+    errorCode,
+    step2SkippedReason,
+    dryRun: raw.dryRun,
+    observedReadiness,
+  });
 
   return {
     generatedAtMs,
@@ -589,7 +649,7 @@ function parseAndValidateAutopilotReport(
       weekKey,
       generatedAt,
       status,
-      detail,
+      summaryMessage,
       errorCode,
       datasetId,
       datasetReason,
@@ -607,13 +667,13 @@ function parseAndValidateAutopilotReport(
       finalLedgerHash,
       championSummary,
       candidateRegistered,
-      notes,
     },
   };
 }
 
 /**
- * 워크스페이스 DB 경로와 동일 디렉터리의 `research-autopilot-latest.json`을 읽기 전용으로 조회한다.
+ * 워크스페이스 DB(`store.path`) 디렉터리의 `research-autopilot-latest.json`을 읽기 전용으로 조회한다.
+ * (`STOCK_DB` 커스텀 경로를 사용하면 기본 `.local/research-autopilot-latest.json`이 아닌 해당 DB 디렉터리를 조회한다.)
  */
 export function readAutopilotStatus(options: ReadAutopilotStatusOptions): AutopilotStatusResponse {
   const nowMs =
@@ -681,7 +741,7 @@ export function readAutopilotStatus(options: ReadAutopilotStatusOptions): Autopi
     };
   }
 
-  const validated = parseAndValidateAutopilotReport(parsedJson, fileRes.sensitiveDirs);
+  const validated = parseAndValidateAutopilotReport(parsedJson);
   if (!validated) {
     return {
       state: 'error',
@@ -689,6 +749,18 @@ export function readAutopilotStatus(options: ReadAutopilotStatusOptions): Autopi
       checkedAt,
       ageHours: null,
       reason: 'INVALID_SCHEMA',
+      report: null,
+    };
+  }
+
+  // 현재 시각 대비 5분 초과 미래 generatedAt 차단 (시계 조작·오염 방지)
+  if (validated.generatedAtMs > nowMs + AUTOPILOT_MAX_FUTURE_SKEW_MS) {
+    return {
+      state: 'error',
+      staleAfterDays: AUTOPILOT_STALE_AFTER_DAYS,
+      checkedAt,
+      ageHours: null,
+      reason: 'FUTURE_GENERATED_AT',
       report: null,
     };
   }

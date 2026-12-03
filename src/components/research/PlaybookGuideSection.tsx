@@ -34,7 +34,6 @@ import type {
 } from './research-api';
 import { fmtNum, shortHash, type StudioTabId } from './research-helpers';
 import {
-  ADJUSTED_DAILY_SYNC_CLI_PRESETS,
   AUTOPILOT_CLI_PRESETS,
   AUTOPILOT_SCHEDULE_INFO,
   CAMPAIGN_BENCHMARK_SNAPSHOT,
@@ -543,12 +542,13 @@ export function PlaybookGuideSection({
                       </dd>
                     </div>
                   </dl>
-                  {autopilotStatus.report.notes.length > 0 && (
-                    <ul className="sv2-pb-notes-list">
-                      {autopilotStatus.report.notes.map((note, idx) => (
-                        <li key={idx}>{note}</li>
-                      ))}
-                    </ul>
+                  {autopilotStatus.report.summaryMessage && (
+                    <p
+                      className="sv2-status-note info sv2-pb-summary-msg"
+                      data-testid="playbook-autopilot-summary-msg"
+                    >
+                      {autopilotStatus.report.summaryMessage}
+                    </p>
                   )}
                 </>
               ) : (
@@ -560,7 +560,7 @@ export function PlaybookGuideSection({
               )}
 
               <p className="sv2-pb-footnote">
-                안내: <code>--report-path</code>로 커스텀 경로를 지정해 실행한 리포트는 기본 경로에서 자동 감지되지 않습니다.
+                안내: <code>--report-path</code>로 커스텀 경로를 지정하거나 <code>STOCK_DB</code>로 기본 <code>.local</code>과 다른 DB 경로를 사용하는 경우 기본 경로 리포트가 자동 감지되지 않을 수 있습니다.
               </p>
             </article>
 
@@ -572,10 +572,20 @@ export function PlaybookGuideSection({
               <div className="sv2-pb-feedback-head">
                 <h4>실전 모의 체결 피드백 (/paper)</h4>
                 {paperFeedback && (
-                  <Badge tone={paperFeedback.state === 'ok' ? 'teal' : 'neutral'}>
+                  <Badge
+                    tone={
+                      paperFeedback.state === 'ok'
+                        ? 'teal'
+                        : paperFeedback.state === 'error'
+                          ? 'amber'
+                          : 'neutral'
+                    }
+                  >
                     {paperFeedback.state === 'ok'
                       ? `계정 ${paperFeedback.accountCount}개 중 최신 기준`
-                      : '체결 기록 없음'}
+                      : paperFeedback.state === 'error'
+                        ? '조회 오류'
+                        : '체결 기록 없음'}
                   </Badge>
                 )}
               </div>
@@ -600,6 +610,25 @@ export function PlaybookGuideSection({
                 <p className="sv2-muted" role="status">
                   /paper 자율 모의매매 체결 기록을 집계하고 있습니다.
                 </p>
+              ) : paperFeedback?.state === 'error' ? (
+                <div
+                  className="sv2-status-note warn sv2-error-row"
+                  role="alert"
+                  data-testid="playbook-paper-feedback-state-error"
+                >
+                  <span>
+                    /paper 원장을 안전하게 읽지 못했습니다 (사유:{' '}
+                    <code>{paperFeedback.reason ?? 'DB_READ_ERROR'}</code>).
+                  </span>
+                  <button
+                    type="button"
+                    className="button secondary sv2-pb-btn"
+                    onClick={() => onLoadLiveFeedback?.()}
+                    disabled={feedbackLoading}
+                  >
+                    다시 시도
+                  </button>
+                </div>
               ) : paperFeedback?.state === 'ok' && paperFeedback.summary ? (
                 <>
                   <dl className="sv2-pb-feedback-dl">
@@ -619,7 +648,7 @@ export function PlaybookGuideSection({
                       </dd>
                     </div>
                     <div>
-                      <dt>지정가 대비 괴리 (bps)</dt>
+                      <dt>지정가 대비 괴리 (bps · paper_audit 유일 일치)</dt>
                       <dd className="number">
                         {paperFeedback.summary.avgLimitDeviationBps !== null
                           ? `${formatFeedbackBps(paperFeedback.summary.avgLimitDeviationBps)} (표본 ${paperFeedback.summary.limitDeviationSampleCount}건)`
@@ -664,8 +693,10 @@ export function PlaybookGuideSection({
 
                   {paperFeedback.recentSessions.length > 0 && (
                     <div className="sv2-table-scroll">
-                      <table className="sv2-table sv2-pb-bench-table">
-                        <caption>최근 /paper 일별 마감 요약 (최대 14일)</caption>
+                      <table className="sv2-table sv2-pb-bench-table" data-testid="playbook-paper-sessions-table">
+                        <caption>
+                          최근 {paperFeedback.recentSessions.length}일 /paper 마감 요약 (최대 14일 집계)
+                        </caption>
                         <thead>
                           <tr>
                             <th scope="col">일자</th>
@@ -675,14 +706,23 @@ export function PlaybookGuideSection({
                           </tr>
                         </thead>
                         <tbody>
-                          {paperFeedback.recentSessions.slice(0, 5).map(sess => (
+                          {paperFeedback.recentSessions.map(sess => (
                             <tr key={sess.day}>
                               <td><code>{sess.day}</code></td>
                               <td>{sess.completeness === 'complete' ? '완전' : '부분'}</td>
                               <td className="number">
                                 {sess.ordersCount}건 ({sess.filledBuyCount + sess.filledSellCount}체결)
                               </td>
-                              <td className="number">{formatFeedbackWon(sess.pnlAmount, true)}</td>
+                              <td className="number">
+                                {sess.completeness === 'complete' ? (
+                                  formatFeedbackWon(sess.pnlAmount, true)
+                                ) : (
+                                  <>
+                                    {formatFeedbackWon(sess.pnlAmount, true)}{' '}
+                                    <span className="sv2-pb-partial-tag">(부분·집계 제외)</span>
+                                  </>
+                                )}
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -708,17 +748,17 @@ export function PlaybookGuideSection({
             </article>
           </div>
 
-          {/* 카드 3: 장기 수정주가 일봉 수집 CLI 안내 */}
-          <div className="sv2-pb-sync-block" data-testid="playbook-adjusted-sync-card">
+          {/* 카드 3: 현재 저장소 기준 정기 자동화 사전 점검 CLI 안내 (scripts/research-autopilot.ts) */}
+          <div className="sv2-pb-sync-block" data-testid="playbook-autopilot-check-card">
             <div className="sv2-pb-feedback-head">
               <h4>
                 <Database size={14} className="sv2-icon-teal" aria-hidden="true" />
-                장기 수정주가 일봉 수집 CLI 안내 (KIS 읽기 전용 시세 조회 · 주문 0건)
+                정기 자동화 사전 점검 · 주간 실행 CLI 안내 (Plane R + Plane A 전용 · 주문 0건)
               </h4>
-              <Badge tone="teal">읽기 전용 · 주문 0건</Badge>
+              <Badge tone="teal">주문 0건 · 쓰기 경계 준수</Badge>
             </div>
             <p className="sv2-muted">
-              실데이터 연구(252일)와 승격 심사(756일) 표본을 확보하려면 아래 읽기 전용 일봉 수집 CLI를 실행하세요. KIS 시세 조회만 수행하며 주문·계좌 변경은 전혀 실행하지 않습니다.
+              실측 일봉 252일(연구)·756일(승격) 충족 여부와 주간 자동화 준비 상태를 아래 CLI로 즉시 점검하거나 실행할 수 있습니다.
             </p>
             {copyFallbackMessage && (
               <div className="sv2-status-note info" role="status">
@@ -726,10 +766,11 @@ export function PlaybookGuideSection({
               </div>
             )}
             <div className="sv2-pb-cli-list">
-              {ADJUSTED_DAILY_SYNC_CLI_PRESETS.map(preset => {
-                const copied = copiedPresetId === preset.id;
+              {AUTOPILOT_CLI_PRESETS.slice(0, 2).map(preset => {
+                const livePresetId = `live-${preset.id}`;
+                const copied = copiedPresetId === livePresetId;
                 return (
-                  <article key={preset.id} className="sv2-pb-cli-card">
+                  <article key={livePresetId} className="sv2-pb-cli-card">
                     <div className="sv2-pb-cli-head">
                       <div>
                         <strong>{preset.title}</strong>
@@ -738,8 +779,8 @@ export function PlaybookGuideSection({
                       <button
                         type="button"
                         className="button secondary sv2-pb-btn"
-                        data-testid={`playbook-copy-${preset.id}`}
-                        onClick={() => void handleCopyCommand(preset.id, preset.command)}
+                        data-testid={`playbook-copy-${livePresetId}`}
+                        onClick={() => void handleCopyCommand(livePresetId, preset.command)}
                       >
                         {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                         {copied ? '복사됨' : '명령 복사'}
