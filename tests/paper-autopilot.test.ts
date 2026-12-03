@@ -5983,3 +5983,292 @@ test('R8-1 (Astra R7 Major 1): 잔고 0원·출처 부재 계좌를 장전 무�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// 36. [R9-1: Astra R8 Major 1] 잠금 중 disarm() -> COMMIT 직후 조회·틱 없이 즉시 close() 동기 플러시 및 비차단 재시도 타이머 검증
+// ============================================================================
+
+test('R9-1 (Astra R8 Major 1): 08:59 -> 09:00:00.010 KST 경계에서 별도 SQLite 연결 BEGIN IMMEDIATE 잠금 중 disarm() 후 지연 08:30 morning_reports 주입·COMMIT 직후 조회·틱 없이 즉시 close()를 호출해도 unverified=1이 동기 영속화되고, 새 인스턴스 재시작·재무장 시 baselineUnverified=true·ledgerBuyAllowed=false·매수 POST 0건이 유지된다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-r9-close-flush-'));
+  const dbPathImmediateClose = join(dir, 'r9-1-immediate-close.sqlite');
+  const dbPathRetryTimer = join(dir, 'r9-1-retry-timer.sqlite');
+
+  const readRawState = (
+    sqlitePath: string,
+    account: string,
+    day: string,
+  ): {
+    baseline: { unverified: number; preOpenVerified: number } | null;
+    armed: boolean | null;
+    disarmedEvents: number;
+  } => {
+    const raw = new DatabaseSync(sqlitePath, { readOnly: true });
+    try {
+      const bRow = raw
+        .prepare(
+          'SELECT unverified, pre_open_verified FROM autopilot_baseline_state WHERE account=? AND day=?',
+        )
+        .get(account, day);
+      const cRow = raw.prepare('SELECT body FROM autopilot_config WHERE id=1').get();
+      const parsedCfg = cRow?.body ? (JSON.parse(String(cRow.body)) as { armed?: boolean }) : null;
+      const eRows = raw
+        .prepare('SELECT body FROM autopilot_events WHERE account=?')
+        .all(account);
+      const disarmedEvents = eRows.filter((r) => {
+        const ev = JSON.parse(String(r.body)) as { kind?: string };
+        return ev.kind === 'disarmed';
+      }).length;
+      return {
+        baseline: bRow
+          ? {
+              unverified: Number(bRow.unverified),
+              preOpenVerified: Number(bRow.preOpenVerified ?? bRow.pre_open_verified),
+            }
+          : null,
+        armed: parsedCfg?.armed ?? null,
+        disarmedEvents,
+      };
+    } finally {
+      raw.close();
+    }
+  };
+
+  try {
+    // ------------------------------------------------------------------------
+    // (A) 핵심 R9-1 시나리오: 잠금 중 disarm() -> 지연 08:30 보고서 주입 및 COMMIT -> 조회/틱 일절 없이 즉시 동기 close() -> 새 인스턴스 재시작·재무장
+    // ------------------------------------------------------------------------
+    const h1 = createMockAutopilotHarness({
+      dbPath: dbPathImmediateClose,
+      initialNow: Date.parse('2026-12-03T08:59:30.000+09:00'),
+    });
+    h1.store.setBusyTimeout(15);
+    seedMasterAndBars(h1.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
+    h1.mockState.cash = 0;
+    h1.mockState.totalEquity = 0;
+    h1.mockState.positions = [];
+    h1.mockState.brokerOrders = [];
+    h1.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+    const acct1 = h1.kis.accountFingerprint();
+    assert.equal(h1.store.autopilotBaselineState(acct1, '2026-12-03'), null);
+    assert.equal(h1.store.verifiedOpeningBaselineEquity(acct1, '2026-12-03'), null);
+
+    const paper1 = new PaperBroker(h1.store, h1.kis);
+    const rt1 = new Realtime(h1.store, paper1, h1.rtConfig, h1.connect, h1.now);
+    const mkt1 = new MarketData(h1.store, h1.kis, fetch, () => false);
+    const sync1 = new MarketDataSync(h1.store, h1.kis, mkt1, () => false);
+    const ap1 = new PaperAutopilot({
+      store: h1.store,
+      kis: h1.kis,
+      paper: paper1,
+      realtime: rt1,
+      sync: sync1,
+      dedicatedRun: false,
+      now: h1.now,
+    });
+
+    const lockConn1 = new DatabaseSync(dbPathImmediateClose);
+    lockConn1.exec('PRAGMA busy_timeout = 15;');
+
+    let closed1 = false;
+    try {
+      const preOpenSnap = await ap1.arm({});
+      assert.equal(preOpenSnap.armed, true);
+      assert.equal(preOpenSnap.phase, 'pre_open_ready');
+      assert.equal(rt1.socketOwner(), 'autopilot');
+      assert.equal(h1.store.autopilotBaselineState(acct1, '2026-12-03'), null);
+
+      // 09:00:00.010 KST 경계 진입 + 별도 SQLite 연결이 BEGIN IMMEDIATE 잠금 획득
+      h1.setNow(Date.parse('2026-12-03T09:00:00.010+09:00'));
+      lockConn1.exec('BEGIN IMMEDIATE');
+
+      // 잠금 보유 상태에서 disarm() 호출 -> already disarmed(wasActive === false) 상태 진입 및 보류 큐 적재
+      const disarmedWhileLocked = ap1.disarm({ reason: 'R9-1 잠금 중 해제 직후 close 검증' });
+      assert.equal(disarmedWhileLocked.armed, false);
+      assert.equal(disarmedWhileLocked.phase, 'disarmed');
+      assert.equal(rt1.socketOwner(), null);
+
+      // 별도 연결에서 당일 08:30 KST 유효 morning_reports 주입 후 COMMIT(잠금 해제)
+      const delayedReport = {
+        id: 'r9-delayed-morning-2026-12-03',
+        day: '2026-12-03',
+        createdAt: '2026-12-03T08:30:00.000+09:00',
+        cutoff: '2026-12-03T08:30:00.000+09:00',
+        cash: 10_000_000,
+        equity: 10_000_000,
+        holdings: [],
+        conclusion: 'R9-1 잠금 트랜잭션 지연 보고서',
+        exposureComplete: true,
+        universe: 1,
+        evaluated: 1,
+        watch: [],
+        candidates: [],
+        retainedCash: 10_000_000,
+        dailyLoss: 300_000,
+        indicators: [],
+        news: [],
+        gaps: [],
+        approvalBlocked: false,
+        approvalBlockReasons: [],
+        approvedAt: null,
+      };
+      lockConn1
+        .prepare('INSERT INTO morning_reports (id, account, day, body) VALUES (?, ?, ?, ?)')
+        .run(delayedReport.id, acct1, '2026-12-03', JSON.stringify(delayedReport));
+      lockConn1.exec('COMMIT');
+
+      // 중간에 status()/snapshot() 조회나 runSupervisorTick() 진행을 일절 하지 않고 즉시 동기 close() 호출!
+      ap1.close();
+      closed1 = true;
+
+      // ① close() 직후 DB autopilot_baseline_state에 unverified === 1(및 armed=0, disarmed 이벤트)이 동기 영속화되었음을 단언
+      const persistedAfterClose = readRawState(dbPathImmediateClose, acct1, '2026-12-03');
+      assert.deepEqual(
+        persistedAfterClose.baseline,
+        { unverified: 1, preOpenVerified: 0 },
+        'already disarmed 상태에서 close() 호출 시에도 보류된 unverified=1 상태가 즉시 동기 영속화되어야 한다',
+      );
+      assert.equal(persistedAfterClose.armed, false);
+      assert.equal(persistedAfterClose.disarmedEvents, 1);
+    } finally {
+      if (lockConn1.isTransaction) {
+        lockConn1.exec('ROLLBACK');
+      }
+      lockConn1.close();
+      if (!closed1) {
+        ap1.close();
+      }
+      rt1.stop(true);
+      h1.cleanup();
+    }
+
+    // ② 같은 DB 파일로 새 서비스 인스턴스를 열어 재무장(arm()) 및 매수 신호 틱 유입 검증
+    const hRestart = createMockAutopilotHarness({
+      dbPath: dbPathImmediateClose,
+      initialNow: Date.parse('2026-12-03T09:03:00.000+09:00'),
+    });
+    hRestart.mockState.cash = 10_000_000;
+    hRestart.mockState.totalEquity = 10_000_000;
+    hRestart.mockState.positions = [];
+    hRestart.mockState.brokerOrders = [];
+    hRestart.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+    const acctRestart = hRestart.kis.accountFingerprint();
+    const paperRestart = new PaperBroker(hRestart.store, hRestart.kis);
+    const rtRestart = new Realtime(hRestart.store, paperRestart, hRestart.rtConfig, hRestart.connect, hRestart.now);
+    const mktRestart = new MarketData(hRestart.store, hRestart.kis, fetch, () => false);
+    const syncRestart = new MarketDataSync(hRestart.store, hRestart.kis, mktRestart, () => false);
+    const apRestart = new PaperAutopilot({
+      store: hRestart.store,
+      kis: hRestart.kis,
+      paper: paperRestart,
+      realtime: rtRestart,
+      sync: syncRestart,
+      dedicatedRun: false,
+      now: hRestart.now,
+    });
+
+    try {
+      assert.equal(hRestart.store.autopilotBaselineState(acctRestart, '2026-12-03')?.unverified, true);
+      assert.equal(hRestart.store.isAutopilotBaselineUnverified(acctRestart, '2026-12-03'), true);
+
+      const restartArmSnap = await apRestart.arm({});
+      assert.equal(
+        hRestart.store.isAutopilotBaselineUnverified(acctRestart, '2026-12-03'),
+        true,
+        '재시작 후 arm()에서도 baselineUnverified === true가 유지되어야 한다',
+      );
+      assert.equal(
+        restartArmSnap.effectiveLimits.ledgerBuyAllowed,
+        false,
+        '재시작 후 arm()에서도 ledgerBuyAllowed === false여야 한다',
+      );
+      assert.equal(
+        restartArmSnap.events.some((e) => e.kind === 'armed' && e.detail.includes('baselineUnverified')),
+        true,
+      );
+
+      const wsRestart = hRestart.sockets.at(-1)!;
+      wsRestart.emit('open');
+      wsRestart.acknowledgeAll(restartArmSnap.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+      await new Promise((r) => setTimeout(r, 30));
+      const liveSnap = apRestart.snapshot();
+      assert.equal(liveSnap.phase, 'live_ws');
+      assert.match(liveSnap.message, /baselineUnverified/);
+      assert.equal(liveSnap.effectiveLimits.ledgerBuyAllowed, false);
+
+      hRestart.setNow(Date.parse('2026-12-03T09:03:02.000+09:00'));
+      wsRestart.frame(buildWsPriceFrame('005930', 75_000, 30, '090302', '20261203'));
+      await new Promise((r) => setTimeout(r, 50));
+      await apRestart.flushQueue();
+
+      assert.equal(
+        hRestart.submittedOrders.filter((o) => o.tr === 'VTTC0012U').length,
+        0,
+        '모의 매수(VTTC0012U) POST는 0건이어야 한다',
+      );
+      assert.equal(hRestart.submittedOrders.length, 0);
+    } finally {
+      apRestart.close();
+      rtRestart.stop(true);
+      hRestart.cleanup();
+    }
+
+    // ------------------------------------------------------------------------
+    // (B) 짧은 비차단 재시도 타이머(60ms, unref) 보조 검증: close()/조회/틱 없이도 잠금 해제 후 자동 플러시 완료
+    // ------------------------------------------------------------------------
+    const hTimer = createMockAutopilotHarness({
+      dbPath: dbPathRetryTimer,
+      initialNow: Date.parse('2026-12-03T08:59:40.000+09:00'),
+    });
+    hTimer.store.setBusyTimeout(15);
+    seedMasterAndBars(hTimer.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
+    hTimer.mockState.cash = 0;
+    hTimer.mockState.totalEquity = 0;
+    hTimer.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+    const acctTimer = hTimer.kis.accountFingerprint();
+    const paperTimer = new PaperBroker(hTimer.store, hTimer.kis);
+    const rtTimer = new Realtime(hTimer.store, paperTimer, hTimer.rtConfig, hTimer.connect, hTimer.now);
+    const mktTimer = new MarketData(hTimer.store, hTimer.kis, fetch, () => false);
+    const syncTimer = new MarketDataSync(hTimer.store, hTimer.kis, mktTimer, () => false);
+    const apTimer = new PaperAutopilot({
+      store: hTimer.store,
+      kis: hTimer.kis,
+      paper: paperTimer,
+      realtime: rtTimer,
+      sync: syncTimer,
+      dedicatedRun: false,
+      now: hTimer.now,
+    });
+
+    const lockConnTimer = new DatabaseSync(dbPathRetryTimer);
+    lockConnTimer.exec('PRAGMA busy_timeout = 15;');
+
+    try {
+      await apTimer.arm({});
+      hTimer.setNow(Date.parse('2026-12-03T09:00:00.010+09:00'));
+      lockConnTimer.exec('BEGIN IMMEDIATE');
+      apTimer.disarm({ reason: 'R9-1 비차단 재시도 타이머 검증' });
+      assert.equal(readRawState(dbPathRetryTimer, acctTimer, '2026-12-03').baseline, null);
+      lockConnTimer.exec('COMMIT');
+
+      // snapshot()/runSupervisorTick()/close() 호출 없이 재시도 타이머만 대기
+      await new Promise((r) => setTimeout(r, 120));
+      const persistedByTimer = readRawState(dbPathRetryTimer, acctTimer, '2026-12-03');
+      assert.deepEqual(persistedByTimer.baseline, { unverified: 1, preOpenVerified: 0 });
+      assert.equal(persistedByTimer.armed, false);
+      assert.equal(persistedByTimer.disarmedEvents, 1);
+    } finally {
+      if (lockConnTimer.isTransaction) {
+        lockConnTimer.exec('ROLLBACK');
+      }
+      lockConnTimer.close();
+      apTimer.close();
+      rtTimer.stop(true);
+      hTimer.cleanup();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
