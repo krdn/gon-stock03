@@ -1448,8 +1448,54 @@ export class Store {
       updatedAt: String(row.updated_at),
     };
   }
+  /**
+   * 개장 후 매수 허용의 유일 근거인 3대 검증 기준자산 출처(유효 양수 `> 0`)만 조회하여 최댓값을 반환한다(없으면 `null`).
+   * - 출처 A: 당일 `[00:00:00.000+09:00, 09:00:00.000+09:00)` 생성이 입증된 `morning_reports.equity`
+   * - 출처 B: `(account, day)`의 `autopilot_baseline_state.pre_open_verified === 1`(`!unverified`)인 `autopilot_loss_latch.baseline_equity`
+   * - 출처 C: `day === previousKrxTradingDay(day)`(직전 KRX 1영업일, 달력 신선)이고 `completeness === 'complete'`인 `autopilot_daily_close.closing_equity`
+   */
+  verifiedOpeningBaselineEquity(account: string, day: string): number | null {
+    const candidates: number[] = [];
+
+    const preOpenMorningEquity = this.verifiedPreOpenMorningEquity(account, day);
+    if (
+      preOpenMorningEquity !== null &&
+      Number.isFinite(preOpenMorningEquity) &&
+      preOpenMorningEquity > 0
+    ) {
+      candidates.push(preOpenMorningEquity);
+    }
+
+    const baselineState = this.autopilotBaselineState(account, day);
+    const latch = this.autopilotLossLatch(account, day);
+    if (
+      baselineState?.preOpenVerified === true &&
+      !baselineState.unverified &&
+      latch !== null &&
+      Number.isFinite(latch.baselineEquity) &&
+      latch.baselineEquity > 0
+    ) {
+      candidates.push(latch.baselineEquity);
+    }
+
+    const priorClose = this.latestPriorAutopilotDailyClose(account, day);
+    if (
+      priorClose !== null &&
+      priorClose.completeness === 'complete' &&
+      priorClose.closingEquity !== null &&
+      priorClose.closingEquity !== undefined &&
+      Number.isFinite(priorClose.closingEquity) &&
+      priorClose.closingEquity > 0
+    ) {
+      candidates.push(priorClose.closingEquity);
+    }
+
+    return candidates.length > 0 ? Math.max(...candidates) : null;
+  }
   isAutopilotBaselineUnverified(account: string, day: string): boolean {
-    return this.autopilotBaselineState(account, day)?.unverified === true;
+    const state = this.autopilotBaselineState(account, day);
+    if (state?.unverified === true) return true;
+    return this.verifiedOpeningBaselineEquity(account, day) === null;
   }
   saveAutopilotBaselineState(
     account: string,
@@ -1458,8 +1504,8 @@ export class Store {
   ) {
     this.runInImmediateTx(() => {
       const existing = this.autopilotBaselineState(account, day);
-      const nextPreOpen = Boolean(existing?.preOpenVerified || state.preOpenVerified);
-      const nextUnverified = nextPreOpen ? false : Boolean(existing?.unverified || state.unverified);
+      const nextUnverified = Boolean(existing?.unverified || state.unverified);
+      const nextPreOpen = nextUnverified ? false : Boolean(existing?.preOpenVerified || state.preOpenVerified);
       const nextReason = nextUnverified ? (state.reason ?? existing?.reason ?? null) : null;
       this.db
         .prepare(

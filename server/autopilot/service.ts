@@ -430,10 +430,16 @@ export class PaperAutopilot {
     const nowIso = new Date(nowMs).toISOString();
     const cfg = this.store.autopilotConfig();
     const effectiveDailyLoss = Math.min(cfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
+    const hours = krxHours(day, this.notice);
+    const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
     const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
-    const isPreOpen = !isKrxTradingDay(day) || (Number.isFinite(nineAmMs) && nowMs < nineAmMs);
+    const openCutoffMs =
+      Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs)
+        ? Math.min(nineAmMs, sessionOpenMs)
+        : nineAmMs;
+    const isPreOpen = !isKrxTradingDay(day) || (Number.isFinite(openCutoffMs) && nowMs < openCutoffMs);
 
-    if (isPreOpen && connection.balance.totalEquity > 0) {
+    if (isPreOpen && connection.balance.totalEquity > 0 && !this.store.autopilotBaselineState(account, day)?.unverified) {
       const verifiedCandidate = this.resolveVerifiedOpeningBaseline(account, day);
       const candidateBaseline = Math.max(connection.balance.totalEquity, verifiedCandidate ?? 0);
       this.store.saveAutopilotBaselineState(account, day, {
@@ -611,54 +617,21 @@ export class PaperAutopilot {
   }
 
   /**
-   * 검증된 개장 기준자산 후보만 조회하여 양수(`> 0`)들의 `Math.max`를 반환한다(유효 후보가 없으면 `null`).
+   * 검증된 개장 기준자산 3대 출처(유효 양수 `> 0`)만 조회하여 최댓값을 반환한다(유효 후보가 없으면 `null`).
    * - `paper_baseline`은 장전·장중 첫 주문 시점이 구분되지 않으므로 검증 후보에서 완전히 배제한다.
-   * - 후보 A: 당일 `09:00:00 KST` 이전(장전)에 생성된 것이 타임스탬프로 입증된 `morning_reports.equity`
-   * - 후보 B: `autopilot_baseline_state.pre_open_verified === 1`인 당일 `autopilot_loss_latch.baseline_equity`
-   * - 후보 C: KRX 캘린더 기준 정확히 직전 1영업일(`previousKrxTradingDay`)이고 `completeness === 'complete'`인 `closing_equity`
+   * - 출처 A: 당일 `[00:00:00.000+09:00, 09:00:00.000+09:00)` 생성이 입증된 `morning_reports.equity`
+   * - 출처 B: `(account, day)`의 `autopilot_baseline_state.pre_open_verified === 1`(`!unverified`)인 기준자산
+   * - 출처 C: KRX 캘린더 기준 정확히 직전 1영업일(`previousKrxTradingDay`, 달력 신선)이고 `completeness === 'complete'`인 `closing_equity`
    */
   private resolveVerifiedOpeningBaseline(account: string, day: string): number | null {
-    const candidates: number[] = [];
-
-    const preOpenMorningEquity = this.store.verifiedPreOpenMorningEquity(account, day);
-    if (
-      preOpenMorningEquity !== null &&
-      Number.isFinite(preOpenMorningEquity) &&
-      preOpenMorningEquity > 0
-    ) {
-      candidates.push(preOpenMorningEquity);
-    }
-
-    const baselineState = this.store.autopilotBaselineState(account, day);
-    const latch = this.store.autopilotLossLatch(account, day);
-    if (
-      baselineState?.preOpenVerified === true &&
-      !baselineState.unverified &&
-      latch !== null &&
-      Number.isFinite(latch.baselineEquity) &&
-      latch.baselineEquity > 0
-    ) {
-      candidates.push(latch.baselineEquity);
-    }
-
-    const priorClose = this.store.latestPriorAutopilotDailyClose(account, day);
-    if (
-      priorClose !== null &&
-      priorClose.completeness === 'complete' &&
-      priorClose.closingEquity !== null &&
-      priorClose.closingEquity !== undefined &&
-      Number.isFinite(priorClose.closingEquity) &&
-      priorClose.closingEquity > 0
-    ) {
-      candidates.push(priorClose.closingEquity);
-    }
-
-    return candidates.length > 0 ? Math.max(...candidates) : null;
+    return this.store.verifiedOpeningBaselineEquity(account, day);
   }
 
   /**
-   * 장중 최초 무장 또는 신규 거래일 전환 시 오전 기발생 손실이 은폐되지 않도록 보수적 개장 기준자산(`baseline_equity`)과
-   * 기준자산 검증 여부(`baselineUnverified` · `preOpenVerified`)를 산출한다.
+   * 단일 Fail-Closed 불변식에 따라 보수적 개장 기준자산(`baseline_equity`)과 검증 상태(`unverified` · `preOpenVerified`)를 산출한다.
+   * - 개장 전(`< 09:00 KST`): 정상 양수 잔고가 관측되면 `preOpenVerified = true, unverified = false`를 반환한다.
+   * - 개장 후(`>= 09:00 KST`): 3대 검증 출처 중 하나라도 유효(`> 0`)하고 기존 상태가 `unverified`가 아닐 때만 `unverified = false`이며,
+   *   3대 출처가 모두 부재하면 래치·기존 `(0, 0)` 행·체결 유무와 무관하게 무조건 `unverified = true`(sticky)를 반환한다.
    */
   private resolveConservativeBaselineEquity(params: {
     account: string;
@@ -703,21 +676,40 @@ export class PaperAutopilot {
     const existingLatch = this.store.autopilotLossLatch(account, day) ?? priorLatchBeforeRefresh;
     const priorBaselineState =
       this.store.autopilotBaselineState(account, day) ?? priorBaselineStateBeforeRefresh;
+    const hasValidPreOpenState =
+      priorBaselineState?.preOpenVerified === true &&
+      !priorBaselineState.unverified &&
+      ((existingLatch !== null &&
+        Number.isFinite(existingLatch.baselineEquity) &&
+        existingLatch.baselineEquity > 0) ||
+        verifiedOpeningCandidate !== null);
 
-    if (isPreOpen) {
+    if (isPreOpen && !priorBaselineState?.unverified) {
+      const preOpenCandidate = Math.max(
+        Number.isFinite(currentEquity) ? currentEquity : 0,
+        verifiedOpeningCandidate ?? 0,
+      );
+      if (preOpenCandidate > 0) {
+        return {
+          candidateBaseline: preOpenCandidate,
+          unverified: false,
+          preOpenVerified: true,
+          unverifiedReason: null,
+        };
+      }
       return {
-        candidateBaseline: Math.max(currentEquity, verifiedOpeningCandidate ?? 0),
+        candidateBaseline: 0,
         unverified: false,
-        preOpenVerified: true,
+        preOpenVerified: false,
         unverifiedReason: null,
       };
     }
 
-    if (verifiedOpeningCandidate !== null) {
+    if (verifiedOpeningCandidate !== null && !priorBaselineState?.unverified) {
       return {
         candidateBaseline: verifiedOpeningCandidate,
         unverified: false,
-        preOpenVerified: Boolean(priorBaselineState?.preOpenVerified),
+        preOpenVerified: hasValidPreOpenState,
         unverifiedReason: null,
       };
     }
@@ -741,6 +733,7 @@ export class PaperAutopilot {
     }
     const estimatedOpening = Math.max(
       currentEquity + morningLossEstimate,
+      verifiedOpeningCandidate ?? 0,
       existingLatch?.baselineEquity ?? 0,
       priorLatchBeforeRefresh?.baselineEquity ?? 0,
     );
@@ -754,29 +747,16 @@ export class PaperAutopilot {
         (o.filled > 0 || o.status === 'filled' || o.status === 'partial'),
     );
     const hasTodayExecutedTrade = hasTodayBrokerFill || hasTodayLocalFill;
-    const hasUnverifiedStandaloneLatch = existingLatch !== null && priorBaselineState === null;
 
-    if (
-      priorBaselineState?.unverified === true ||
-      hasTodayExecutedTrade ||
-      hasUnverifiedStandaloneLatch
-    ) {
-      return {
-        candidateBaseline: estimatedOpening,
-        unverified: true,
-        preOpenVerified: false,
-        unverifiedReason:
-          hasUnverifiedStandaloneLatch && !hasTodayExecutedTrade
-            ? 'baselineUnverified: 검증된 개장·직전 거래일 마감 기준자산 및 기준선 상태(autopilot_baseline_state) 없이 단독 손실 래치만 존재하여 오전 손익을 입증할 수 없으므로 신규 매수를 보류하고 보호매도만 수행합니다.'
-            : 'baselineUnverified: 검증된 개장·직전 거래일 마감 기준자산 자료 없이 당일 기체결 주문 내역이 존재하여 오전 손익을 역산할 수 없으므로 신규 매수를 보류하고 보호매도만 수행합니다.',
-      };
-    }
-
+    // 개장 후 3대 검증 출처(A/B/C) 모두 부재(verifiedOpeningCandidate === null && !hasValidPreOpenState) 또는 기존 unverified sticky 상태:
+    // 당일 체결 유무·래치 유무·(0, 0) 행 유무와 무관하게 무조건 unverified=1(sticky) 반환
     return {
       candidateBaseline: estimatedOpening,
-      unverified: false,
+      unverified: true,
       preOpenVerified: false,
-      unverifiedReason: null,
+      unverifiedReason: hasTodayExecutedTrade
+        ? 'baselineUnverified: 검증된 개장·직전 거래일 마감 기준자산 자료 없이 당일 기체결 주문 내역이 존재하여 오전 손익을 역산할 수 없으므로 신규 매수를 보류하고 보호매도만 수행합니다.'
+        : 'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.',
     };
   }
 
@@ -817,12 +797,9 @@ export class PaperAutopilot {
       isKrxTradingDay(day) &&
       Number.isFinite(openCutoffMs) &&
       nowMs >= openCutoffMs;
-    const standaloneLatchUnverified =
-      isIntradayOrLater &&
-      latchRow !== null &&
-      baselineState === null &&
-      this.resolveVerifiedOpeningBaseline(account, day) === null;
-    const baselineUnverified = baselineState?.unverified === true || standaloneLatchUnverified;
+    const intradayMissingVerifiedBaseline =
+      isIntradayOrLater && this.resolveVerifiedOpeningBaseline(account, day) === null;
+    const baselineUnverified = baselineState?.unverified === true || intradayMissingVerifiedBaseline;
     const currentEquity = this.kis.connection().balance?.totalEquity ?? null;
     const baselineEquity = latchRow?.baselineEquity ?? null;
     const drawdown =
@@ -1283,12 +1260,14 @@ export class PaperAutopilot {
         priorLatchBeforeRefresh,
         priorBaselineStateBeforeRefresh,
       });
-      this.store.saveAutopilotBaselineState(account, day, {
-        unverified: resolvedBase.unverified,
-        preOpenVerified: resolvedBase.preOpenVerified,
-        reason: resolvedBase.unverifiedReason,
-        updatedAt: armIso,
-      });
+      if (resolvedBase.preOpenVerified || resolvedBase.unverified) {
+        this.store.saveAutopilotBaselineState(account, day, {
+          unverified: resolvedBase.unverified,
+          preOpenVerified: resolvedBase.preOpenVerified,
+          reason: resolvedBase.unverifiedReason,
+          updatedAt: armIso,
+        });
+      }
 
       const latch = this.store.seedOrRaiseAutopilotBaseline({
         account,
@@ -1597,12 +1576,14 @@ export class PaperAutopilot {
       priorLatchBeforeRefresh,
       priorBaselineStateBeforeRefresh,
     });
-    this.store.saveAutopilotBaselineState(account, day, {
-      unverified: resolvedBase.unverified,
-      preOpenVerified: resolvedBase.preOpenVerified,
-      reason: resolvedBase.unverifiedReason,
-      updatedAt: nowIso,
-    });
+    if (resolvedBase.preOpenVerified || resolvedBase.unverified) {
+      this.store.saveAutopilotBaselineState(account, day, {
+        unverified: resolvedBase.unverified,
+        preOpenVerified: resolvedBase.preOpenVerified,
+        reason: resolvedBase.unverifiedReason,
+        updatedAt: nowIso,
+      });
+    }
 
     const latch = this.store.seedOrRaiseAutopilotBaseline({
       account,
@@ -1769,6 +1750,15 @@ export class PaperAutopilot {
       const codes = book?.subscribedCodes ?? [];
 
       if (this.phase === 'pre_open_ready') {
+        if (this.resolveVerifiedOpeningBaseline(account, day) === null) {
+          this.store.saveAutopilotBaselineState(account, day, {
+            unverified: true,
+            preOpenVerified: false,
+            reason:
+              'baselineUnverified: 개장 전 관측 잔고·장전 보고서·직전 거래일 완전 마감 등 검증된 개장 기준자산이 부재하여 단일 Fail-Closed 불변식에 따라 신규 매수를 보류하고 보호매도만 수행합니다.',
+            updatedAt: new Date(nowMs).toISOString(),
+          });
+        }
         await this.tryEstablishWsOrFallback(day, codes, expectedGen);
         if (!this.armed || expectedGen !== this.armGeneration) return;
         if ((this.wsMode as PaperAutopilotWsMode) !== 'defense_only_rest') {
@@ -2584,6 +2574,8 @@ export class PaperAutopilot {
           this.dayPreOpenVerifiedFor === day ||
           (this.armedAt !== null && Date.parse(this.armedAt) < preOpenCutoffMs)) &&
         latch !== null &&
+        Number.isFinite(latch.baselineEquity) &&
+        latch.baselineEquity > 0 &&
         balance !== undefined;
 
       const baselineEquity = latch?.baselineEquity ?? null;
@@ -2600,7 +2592,8 @@ export class PaperAutopilot {
       const completenessNote =
         completeness === 'partial'
           ? baselineState?.unverified
-            ? '검증된 개장·직전 거래일 마감 기준자산 자료 없이 당일 기체결 주문 내역이 존재(baselineUnverified)하여 부분 기준(partial)으로 집계했습니다.'
+            ? (baselineState.reason ??
+              '검증된 개장·직전 거래일 마감 기준자산 자료가 부재(baselineUnverified)하여 부분 기준(partial)으로 집계했습니다.')
             : '장 시작 이후 중도 가동되었거나 개장 전 기준잔고가 없어 가동 시점 이후 부분 기준(partial)으로 집계했습니다.'
           : null;
 
