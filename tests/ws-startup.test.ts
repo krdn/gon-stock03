@@ -64,8 +64,10 @@ cp.spawn = (command, args, options) => {
     assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_') && !key.startsWith('INFISICAL_') && !key.startsWith('OPENDART_')));
   }
   assert.equal(lookups, process.env.LOOKUP_FIXTURE ? 1 : 0);
-  if (process.env.CASE === 'default') assert.equal(requests, 0);
-  else {
+  if (process.env.CASE === 'default' || process.env.EXPECT_SKIP_WS === '1') {
+    assert.equal(requests, 0);
+    assert.equal(env.KIS_WS_APPROVAL_KEY, undefined);
+  } else {
     assert.equal(requests, 1);
     assert.equal(env.KIS_WS_APPROVAL_KEY, args[1] === 'dev:server' ? 'fixture-approval' : undefined);
   }
@@ -132,7 +134,8 @@ for (const mode of ['http', 'json', 'network', 'timeout', 'empty']) {
 }
 
 for (const overrides of [
-  { KIS_APP_KEY: '' }, { KIS_APP_SECRET: '' }, { KIS_HTS_ID: ' ' }, { KIS_WS_SESSION: '' },
+  { KIS_APP_KEY: '', LOOKUP_FIXTURE: 'denied' },
+  { KIS_APP_SECRET: '', LOOKUP_FIXTURE: 'denied' },
   { KIS_WS_SESSION: 'private-invalid-json' },
   { KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":false}' },
 ]) {
@@ -140,6 +143,33 @@ for (const overrides of [
     const result = run('invalid', overrides);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /WebSocket 준비 실패/);
-    assert.doesNotMatch(result.stdout + result.stderr, /AUTH_REQUEST|CHILD|private-invalid-json|fixture-secret/);
+    assert.doesNotMatch(result.stdout + result.stderr, /AUTH_REQUEST|CHILD|private-invalid-json|fixture-secret|private-response/);
   });
 }
+
+for (const overrides of [{ KIS_HTS_ID: ' ' }, { KIS_WS_SESSION: '' }]) {
+  test(`--realtime에서 ${Object.keys(overrides)[0]} 미주입 시 exit(1) 대신 경고 후 로컬 서버를 기동하고 잔존 접속키를 제거한다`, () => {
+    const result = run('skip-ws', { ...overrides, EXPECT_SKIP_WS: '1' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /초기 WebSocket 접속키 발급을 건너뜁니다/);
+    assert.match(result.stdout, /CHILD dev:server/);
+    assert.match(result.stdout, /CHILD dev:web/);
+    assert.doesNotMatch(result.stdout + result.stderr, /AUTH_REQUEST|stale-approval|fixture-secret/);
+  });
+}
+
+test('--realtime 실행 시 loadDevCredentials를 먼저 호출해 Infisical 자격증명으로 접속키를 발급한다', () => {
+  const result = run('success', {
+    LOOKUP_FIXTURE: 'success',
+    OPENDART_API_KEY: 'fixture-shell',
+    KIS_APP_KEY: '',
+    KIS_APP_SECRET: '',
+    KIS_CANO: '',
+    KIS_ACNT_PRDT_CD: '',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /AUTH_REQUEST/);
+  assert.match(result.stdout, /CHILD dev:server/);
+  assert.match(result.stdout, /CHILD dev:web/);
+  assert.doesNotMatch(result.stdout + result.stderr, /fixture-approval|fixture-secret|stale-approval/);
+});

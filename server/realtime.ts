@@ -16,13 +16,62 @@ import type { PaperOrder, Strategy, StrategyEvaluation } from '../shared/model.t
 import type { RealtimeStatus } from '../shared/realtime.ts';
 import { configuredPaperOrderInput, orderInput, type PaperOrderInput, type OrderInput } from '../shared/contracts.ts';
 
-const URL = 'ws://ops.koreainvestment.com:31000/tryitout';
+const DEFAULT_WS_URL = 'ws://ops.koreainvestment.com:31000/tryitout';
 const PRICE = 'H0STCNT0', NOTICE = 'H0STCNI9';
 const sessionSchema = z.object({ date: z.iso.date(), open: z.string().regex(/^\d{2}:\d{2}$/), close: z.string().regex(/^\d{2}:\d{2}$/), verified: z.literal(true) }).strict();
 export type RealtimeConfig = { approvalKey: string; htsId: string; session: z.infer<typeof sessionSchema> };
+export type RealtimeSocketOwner = 'manual' | 'morning' | 'autopilot' | null;
+export interface AutopilotRealtimeTick {
+  code: string;
+  price: number;
+  volume: number;
+  time: number;
+  event: string;
+  stopped: boolean;
+  generation: number;
+  revision: number;
+  reconciledRevision: number;
+}
+export interface AutopilotRealtimeHooks {
+  onTick?: (tick: AutopilotRealtimeTick) => void;
+  onReady?: () => void;
+  onNotice?: () => void;
+  onDisconnected?: (reason: string) => void;
+  onReconcileFailed?: () => void;
+}
 type Socket = Pick<WebSocket, 'on' | 'send' | 'pong' | 'terminate'>;
 export type SocketFactory = (url: string) => Socket;
-const socketFactory: SocketFactory = url => new WebSocket(url, { followRedirects: false, handshakeTimeout: 10000, maxPayload: 65536, perMessageDeflate: false });
+
+/**
+ * KIS WebSocket 엔드포인트가 공식 모의투자 WS(`ws://ops.koreainvestment.com:31000/tryitout`) 또는
+ * 테스트용 로컬 루프백(`ws://127.0.0.1:*`·`ws://localhost:*`)인지 검증하고 실전 WS 호스트를 차단한다.
+ */
+export function assertPaperKisWsEndpoint(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('유효하지 않은 KIS WebSocket URL입니다.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('KIS WebSocket URL에 자격증명을 포함할 수 없습니다.');
+  }
+  const isOfficialPaper =
+    parsed.protocol === 'ws:' &&
+    parsed.hostname === 'ops.koreainvestment.com' &&
+    parsed.port === '31000' &&
+    parsed.pathname === '/tryitout';
+  const isLoopbackTest =
+    parsed.protocol === 'ws:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+    parsed.port !== '';
+  if (!isOfficialPaper && !isLoopbackTest) {
+    throw new Error('실전 KIS WebSocket 호스트 또는 비허용 WS 포트는 모의 전용 시스템에서 사용할 수 없습니다.');
+  }
+  return parsed.toString();
+}
+
+const socketFactory: SocketFactory = url => new WebSocket(assertPaperKisWsEndpoint(url), { followRedirects: false, handshakeTimeout: 10000, maxPayload: 65536, perMessageDeflate: false });
 const initial = (): RealtimeStatus => ({ phase: 'stopped', required: false, ordersAllowed: false, message: '실시간 미연결 · 자동 시작 없음', code: null, lastQuoteAt: null, lastNoticeAt: null, reconciledAt: null, price: null, fresh: false });
 
 // Reconciliation evidence carries cumulative execution amount. A limit or market
@@ -106,17 +155,26 @@ export class Realtime {
   private exitRetryAfter=new Map<string,number>();
   private deferredExitRevision = new Map<string, number>();
   private morningCodes = new Set<string>();
+  private autopilotCodes = new Set<string>();
+  private autopilotHooks?: AutopilotRealtimeHooks;
+  private owner: RealtimeSocketOwner = null;
   private symbolAcks = new Set<string>();
   private ticks = new Map<string, { time: number; volume: number; price: number; stopped: boolean }>();
   private opening?: ReturnType<typeof setTimeout>;
   private autoReconciling = false;
   private autoReconcile() {
-    if (!this.morningArmed || !this.morningCodes.size || this.autoReconciling || this.acknowledgements.size !== 2)
+    const isMorning = this.morningArmed && this.morningCodes.size > 0;
+    const isAutopilot = this.owner === 'autopilot' && this.autopilotCodes.size > 0;
+    if ((!isMorning && !isAutopilot) || this.autoReconciling || this.acknowledgements.size !== 2)
       return;
     this.autoReconciling = true;
     void this.reconcile()
+      .then(() => {
+        if (this.owner === 'autopilot') this.autopilotHooks?.onReady?.();
+      })
       .catch(() => {
-        this.morningArmed = false;
+        if (isMorning) this.morningArmed = false;
+        if (this.owner === 'autopilot') this.autopilotHooks?.onReconcileFailed?.();
       })
       .finally(() => {
         this.autoReconciling = false;
@@ -137,6 +195,8 @@ export class Realtime {
     return tick.price;
   }
   checkPrepareMorning(report: MorningReport): { ok: true; codes: string[] } | { ok: false; reason: string } {
+    if (this.owner === 'autopilot')
+      return { ok: false, reason: '자율 모의매매가 실시간 세션을 사용 중입니다. 먼저 자율 운용을 해제하세요.' };
     if (!this.config?.approvalKey.trim() || !this.config.htsId.trim() || !this.canApproveMorning(report.day))
       return { ok: false, reason: '당일 실시간 구독 설정이 필요합니다.' };
     const account = this.paper.morningAccount();
@@ -155,6 +215,7 @@ export class Realtime {
     return check.codes;
   }
   canMonitorCarry(day: string, codes?: string[]) {
+    if (this.owner === 'autopilot') return false;
     const active = Boolean(this.socket || this.retry);
     return (
       this.canApproveMorning(day) &&
@@ -166,10 +227,12 @@ export class Realtime {
     );
   }
   armMorning(codes: string[], buyId: string | null = null) {
+    if (this.owner === 'autopilot') throw new Error('자율 모의매매가 실시간 세션을 사용 중입니다. 먼저 자율 운용을 해제하세요.');
     this.refreshMorningTerms();
     this.morningBuyId = buyId;
     this.morningArmed = true;
     if (!codes.length) return;
+    this.owner = 'morning';
     if (this.socket) {
       if (this.state.phase !== 'ready') this.autoReconcile();
       return;
@@ -341,9 +404,117 @@ export class Realtime {
   private attempts = 0;
   private lastFrame = 0;
   private required: boolean;
-  constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now) {
+  private readonly wsUrl: string;
+  constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now, wsUrl = DEFAULT_WS_URL) {
+    this.wsUrl = assertPaperKisWsEndpoint(wsUrl);
     this.required = store.realtimeRequired();
     paper.setRealtimeGuard(code => this.orderGuard(code));
+  }
+  socketOwner(): RealtimeSocketOwner {
+    return this.owner;
+  }
+  configuredHtsId(): string {
+    return (this.config?.htsId || process.env.KIS_HTS_ID || '').trim();
+  }
+  configuredApprovalKey(): string {
+    return (this.config?.approvalKey || '').trim();
+  }
+  setAutopilotHooks(hooks?: AutopilotRealtimeHooks) {
+    this.autopilotHooks = hooks;
+  }
+  /**
+   * 실시간 세션과 접속키를 교체한다.
+   * 호출 즉시 `generation` 증가·기존 소켓 분리·신규 구독 ACK 및 REST `reconcile()` 완료 전까지 주문을 차단한다.
+   */
+  setSession(nextConfig: RealtimeConfig) {
+    const session = sessionSchema.parse(nextConfig.session);
+    const approvalKey = nextConfig.approvalKey.trim();
+    const htsId = nextConfig.htsId.trim();
+    if (!approvalKey || !htsId) {
+      throw new Error('실시간 세션 갱신에는 유효한 접속키와 HTS ID가 필요합니다.');
+    }
+    this.detach();
+    this.ticks.clear();
+    this.symbolAcks.clear();
+    this.acknowledgements.clear();
+    this.quoteTime = 0;
+    this.volume = -1;
+    this.stopped = false;
+    this.history = [];
+    this.seen.clear();
+    this.config = { approvalKey, htsId, session };
+    this.invalidate('세션 갱신 · 신규 구독 확인과 REST 대조 전 주문 차단');
+  }
+  startAutopilot(codes: string[]) {
+    if (this.owner && this.owner !== 'autopilot') {
+      throw new Error('기존 실시간 수신 세션을 먼저 정지한 뒤 자율 운용을 시작하세요.');
+    }
+    if (this.morningArmed) {
+      throw new Error('장전 포트폴리오 운용이 활성화되어 있어 자율 운용 소켓을 열 수 없습니다.');
+    }
+    if (this.store.read().strategies.some(s => s.environment === 'kis-paper' && s.active)) {
+      throw new Error('활성 KIS 전략이 있어 자율 운용 소켓을 열 수 없습니다.');
+    }
+    const unique = [...new Set(codes)];
+    if (!unique.length || unique.length > 18 || unique.some(c => !/^\d{6}$/.test(c))) {
+      throw new Error('자율 운용 실시간 구독 종목 범위(1~18종목)를 확인하세요.');
+    }
+    if (!this.config?.approvalKey.trim() || !this.config.htsId.trim() || !this.sessionOpen()) {
+      throw new Error('실시간 시작에는 서버 비밀주입과 당일 개장·거래시간 확인이 필요합니다.');
+    }
+    if (this.store.read().risk.halted) {
+      throw new Error('긴급정지 상태에서는 실시간 수신을 시작할 수 없습니다.');
+    }
+    this.detach();
+    this.morningCodes.clear();
+    this.autopilotCodes = new Set(unique);
+    this.owner = 'autopilot';
+    this.state = { ...initial(), code: unique[0] };
+    this.attempts = 0;
+    this.history = [];
+    this.consumed = 0;
+    this.open();
+  }
+  stopAutopilot() {
+    if (this.owner !== 'autopilot' && !this.autopilotCodes.size) return;
+    const wasStarted = Boolean(this.socket || this.retry);
+    this.detach();
+    this.autopilotCodes.clear();
+    this.owner = null;
+    this.quoteTime = 0;
+    this.invalidate('자율 운용 실시간 수신 정지 · REST 대조 필요');
+    this.state.phase = 'stopped';
+    if (wasStarted) this.event('KIS 실시간 수신 정지', this.state.message);
+  }
+  autopilotTick(code: string): AutopilotRealtimeTick | null {
+    if (
+      this.owner !== 'autopilot' ||
+      !this.autopilotCodes.has(code) ||
+      this.state.phase !== 'ready' ||
+      this.revision !== this.reconciledRevision ||
+      !this.sessionOpen() ||
+      this.store.read().risk.halted
+    ) {
+      return null;
+    }
+    const tick = this.ticks.get(code);
+    if (!tick || tick.stopped) return null;
+    const age = this.now() - tick.time;
+    if (age < 0 || age > 5_000) return null;
+    return {
+      code,
+      price: tick.price,
+      volume: tick.volume,
+      time: tick.time,
+      event: `${this.config!.session.date.replaceAll('-', '')}:${tick.volume}`,
+      stopped: false,
+      generation: this.generation,
+      revision: this.revision,
+      reconciledRevision: this.reconciledRevision,
+    };
+  }
+  autopilotSubscribedCodes(): string[] {
+    return this.owner === 'autopilot' ? [...this.autopilotCodes] : [];
   }
   private orderGuard(code: string) {
     const generation = this.generation, revision = this.revision, quoteTime = this.quoteTime;
@@ -358,12 +529,12 @@ export class Realtime {
     };
     check(); return check;
   }
-  static configuration(notice?: ExchangeNotice): RealtimeConfig | undefined {
-    const setting = process.env.KIS_WS_SESSION;
+  static configuration(notice?: ExchangeNotice, env: NodeJS.ProcessEnv = process.env): RealtimeConfig | undefined {
+    const setting = env.KIS_WS_SESSION;
     if (!setting && !notice) return undefined;
     try {
       const session = sessionSchema.parse(setting ? JSON.parse(setting) : {date:notice!.date, open:notice!.open, close:notice!.close, verified:true});
-      return {approvalKey:process.env.KIS_WS_APPROVAL_KEY ?? '', htsId:process.env.KIS_HTS_ID ?? '', session};
+      return {approvalKey:env.KIS_WS_APPROVAL_KEY ?? '', htsId:env.KIS_HTS_ID ?? '', session};
     }
     catch { return undefined; }
   }
@@ -396,10 +567,13 @@ export class Realtime {
     this.state.phase = 'reconciling'; this.state.message = message;
   }
   start(code: string, portfolio=false) {
+    if (this.owner === 'autopilot') throw new Error('자율 모의매매가 실시간 세션을 사용 중입니다. 먼저 자율 운용을 해제하세요.');
     if (!/^\d{6}$/.test(code) || !this.config?.approvalKey.trim() || !this.config.htsId.trim() || !this.sessionOpen()) throw new Error('실시간 시작에는 서버 비밀주입과 당일 개장·거래시간 확인이 필요합니다.');
     if (this.socket) throw new Error('실시간 수신이 이미 시작되었습니다.');
     if (this.store.read().risk.halted) throw new Error('긴급정지 상태에서는 실시간 수신을 시작할 수 없습니다.');
     if(!portfolio) {this.morningCodes.clear();this.morningArmed=false;clearTimeout(this.opening);}
+    this.autopilotCodes.clear();
+    this.owner = portfolio ? 'morning' : 'manual';
     clearTimeout(this.retry); this.retry = undefined;
     this.store.requireRealtime(); this.required = true;
     this.state = { ...initial(), code }; this.attempts = 0; this.history = []; this.consumed = 0;
@@ -407,7 +581,7 @@ export class Realtime {
 
   }
   private open() {
-    if (!this.sessionOpen() || this.store.read().risk.halted) { this.stop(); return; }
+    if (!this.sessionOpen() || this.store.read().risk.halted) { this.stop(true); return; }
     const generation = ++this.generation;
     this.ticks.clear();this.symbolAcks.clear();
     this.acknowledgements.clear(); this.key = undefined; this.iv = undefined;
@@ -415,12 +589,21 @@ export class Realtime {
     this.invalidate('구독 확인과 REST 대조 전 신규 주문 차단'); this.state.phase = 'connecting';
     this.lastFrame = this.now();
     let socket: Socket;
-    try { socket = this.connect(URL); this.socket = socket; }
+    try {
+      const safeWsUrl = assertPaperKisWsEndpoint(this.wsUrl);
+      socket = this.connect(safeWsUrl);
+      this.socket = socket;
+    }
     catch { this.failed(generation); return; }
+    const targetSymbols = this.autopilotCodes.size
+      ? [...this.autopilotCodes]
+      : this.morningCodes.size
+        ? [...this.morningCodes]
+        : [this.state.code!];
     socket.on('open', () => {
       if (generation !== this.generation) return;
       try {
-        for (const [tr_id, tr_key] of [...[...(this.morningCodes.size?this.morningCodes:[this.state.code!])].map(code=>[PRICE,code]), [NOTICE, this.config!.htsId]]) socket.send(JSON.stringify({ header: { approval_key: this.config!.approvalKey, custtype: 'P', tr_type: '1', 'content-type': 'utf-8' }, body: { input: { tr_id, tr_key } } }));
+        for (const [tr_id, tr_key] of [...targetSymbols.map(code=>[PRICE,code]), [NOTICE, this.config!.htsId]]) socket.send(JSON.stringify({ header: { approval_key: this.config!.approvalKey, custtype: 'P', tr_type: '1', 'content-type': 'utf-8' }, body: { input: { tr_id, tr_key } } }));
       } catch { this.failed(generation); }
     });
     socket.on('message', (data, binary) => {
@@ -431,7 +614,7 @@ export class Realtime {
     socket.on('error', () => this.failed(generation));
     socket.on('close', () => this.failed(generation));
     this.watchdog = setInterval(() => {
-      if (!this.sessionOpen() || this.store.read().risk.halted) this.stop();
+      if (!this.sessionOpen() || this.store.read().risk.halted) this.stop(true);
       else if (this.now() - this.lastFrame > (this.paper.timingPolicy?.silenceSeconds ?? 45) * 1000 || this.now() < this.lastFrame) this.failed(generation, '실시간 수신 시간 초과 · REST 대조 필요');
       else if (this.paper.contractExpired() || (this.state.phase === 'ready' && !this.status().fresh)) this.pauseStrategies();
     }, 1000);
@@ -447,17 +630,31 @@ export class Realtime {
   }
   private failed(generation: number, message = '실시간 연결끊김 · REST 대조 필요') {
     if (generation !== this.generation) return;
+    const wasAutopilot = this.owner === 'autopilot';
     this.detach(); this.invalidate(message); this.state.phase = 'disconnected';
     this.pauseStrategies();
     this.event('KIS 실시간 수신 중단', message);
+    if (wasAutopilot) {
+      this.autopilotHooks?.onDisconnected?.(message);
+      return;
+    }
     if (this.attempts < (this.paper.timingPolicy?.reconnects ?? 3) && this.sessionOpen() && !this.store.read().risk.halted) {
       this.retry = setTimeout(() => { this.retry = undefined; this.open(); }, Math.min(60000, 1000 * 2 ** this.attempts++));
       this.retry.unref();
+    } else {
+      this.owner = null;
     }
   }
-  stop() {
+  stop(force = false) {
+    if (!force && this.owner === 'autopilot') {
+      throw new Error('자율 모의매매가 사용 중인 실시간 수신은 자율 운용 해제로 정지하세요.');
+    }
     const wasStarted = Boolean(this.socket || this.retry);
-    this.detach(); this.quoteTime = 0; this.invalidate('실시간 중단 · REST 대조 필요 · 자동 거래 재개 없음'); this.state.phase = 'stopped';
+    this.detach();
+    this.autopilotCodes.clear();
+    this.morningCodes.clear();
+    this.owner = null;
+    this.quoteTime = 0; this.invalidate('실시간 중단 · REST 대조 필요 · 자동 거래 재개 없음'); this.state.phase = 'stopped';
     this.pauseStrategies();
     if (wasStarted) this.event('KIS 실시간 수신 정지', this.state.message);
   }
@@ -468,13 +665,21 @@ export class Realtime {
       const message = JSON.parse(raw);
       const tr = message.header?.tr_id;
       if (tr === 'PINGPONG') { if (Buffer.byteLength(raw) > 125) throw new Error(); this.socket!.pong(raw); return; }
-      if (String(message.body?.msg1 ?? '').startsWith('UNSUB') || ![PRICE, NOTICE].includes(tr) || message.body?.rt_cd !== '0' || (tr===PRICE ? !(this.morningCodes.size?this.morningCodes.has(message.header?.tr_key):this.state.code===message.header?.tr_key) : message.header?.tr_key!==this.config!.htsId)) throw new Error();
+      const validPriceSymbol = this.autopilotCodes.size
+        ? this.autopilotCodes.has(message.header?.tr_key)
+        : this.morningCodes.size
+          ? this.morningCodes.has(message.header?.tr_key)
+          : this.state.code === message.header?.tr_key;
+      const expectedSymbolAcks = this.autopilotCodes.size
+        ? this.autopilotCodes.size
+        : Math.max(1, this.morningCodes.size);
+      if (String(message.body?.msg1 ?? '').startsWith('UNSUB') || ![PRICE, NOTICE].includes(tr) || message.body?.rt_cd !== '0' || (tr===PRICE ? !validPriceSymbol : message.header?.tr_key!==this.config!.htsId)) throw new Error();
       if (this.acknowledgements.has(tr)) throw new Error();
       if(tr===PRICE) {
         const code=String(message.header.tr_key);
         if(this.symbolAcks.has(code)) throw new Error();
         this.symbolAcks.add(code);
-        if(this.symbolAcks.size<Math.max(1,this.morningCodes.size)) return;
+        if(this.symbolAcks.size<expectedSymbolAcks) return;
       }
       if (tr === NOTICE) {
         const key = message.body.output?.key, iv = message.body.output?.iv;
@@ -507,7 +712,9 @@ export class Realtime {
         if (this.seen.size >= 1000) this.seen.delete(this.seen.values().next().value!);
         this.seen.add(fingerprint); this.state.lastNoticeAt = new Date(this.now()).toISOString();
         this.invalidate('체결통보 수신 · 수량 확정은 REST 대조 필요');
-        this.event('KIS 체결통보 수신', '접수·체결 통보를 수신했습니다. 원장 수량은 REST 대조로 확인하세요.', 'info');this.autoReconcile();
+        this.event('KIS 체결통보 수신', '접수·체결 통보를 수신했습니다. 원장 수량은 REST 대조로 확인하세요.', 'info');
+        if (this.owner === 'autopilot') this.autopilotHooks?.onNotice?.();
+        this.autoReconcile();
       }
     }
   }
@@ -524,6 +731,29 @@ export class Realtime {
     const before=this.ticks.get(row[0]);
     if(before && (time<before.time || volume<before.volume || (volume===before.volume && row[35]!=='Y'))) return;
     this.ticks.set(row[0],{time,volume,price,stopped:row[35]==='Y'});
+    if (this.owner === 'autopilot' && this.autopilotCodes.has(row[0])) {
+      if (row[0] === this.state.code) {
+        this.quoteTime = time;
+        this.volume = volume;
+        this.stopped = row[35] === 'Y';
+        if (!this.stopped) {
+          this.state.price = price;
+          this.state.lastQuoteAt = new Date(time).toISOString();
+        }
+      }
+      this.autopilotHooks?.onTick?.({
+        code: row[0],
+        price,
+        volume,
+        time,
+        event: `${row[33]}:${volume}`,
+        stopped: row[35] === 'Y',
+        generation: this.generation,
+        revision: this.revision,
+        reconciledRevision: this.reconciledRevision,
+      });
+      return;
+    }
     if(this.morningCodes.size && !before?.stopped && row[35]!=='Y') void this.evaluateMorning(row[0],row[33]+':'+volume,price,before?.price??Infinity).catch(()=>{this.morningArmed=false;});
     if(row[0]!==this.state.code) return;
     if (row[35] === 'Y') { this.quoteTime = time; this.volume = volume; this.stopped = true; return; }
@@ -558,6 +788,9 @@ export class Realtime {
     if (code !== this.state.code || !this.status().ordersAllowed) throw new KisNotSent('실시간 구독·시세·거래시간·REST 대조를 확인하기 전 신규 주문을 차단합니다.');
   }
   setStrategyActive(id: string, active: boolean) {
+    if (active && this.owner === 'autopilot') {
+      throw new Error('자율 모의매매가 가동 중일 때는 개별 KIS 전략을 시작할 수 없습니다.');
+    }
     try { this.store.update(state => {
       const strategy = state.strategies.find(s => s.id === id && s.environment === 'kis-paper');
       if (!strategy) throw new Error('KIS 전략을 찾지 못했습니다.');

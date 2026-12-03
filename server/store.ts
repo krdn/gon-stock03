@@ -1,5 +1,20 @@
 import type { SyncRun } from '../shared/market-data.ts';
 import type { MorningReport } from '../shared/morning.ts';
+import {
+  DEFAULT_PAPER_AUTOPILOT_POLICY,
+  MAX_AUTOPILOT_EVENTS,
+  paperAutopilotDailyCloseSchema,
+  paperAutopilotEventSchema,
+  paperAutopilotPolicySchema,
+  paperAutopilotPositionStateSchema,
+  paperAutopilotSignalBookSchema,
+  type PaperAutopilotDailyClose,
+  type PaperAutopilotEvent,
+  type PaperAutopilotOrderIntent,
+  type PaperAutopilotPolicy,
+  type PaperAutopilotPositionState,
+  type PaperAutopilotSignalBook,
+} from '../shared/paper-autopilot.ts';
 import { approvalBinding, type OncePolicy } from '../shared/trading-policy.ts';
 import type { PaperKrxSession } from './paper.ts';
 import type { PlanKind, PlanRecord } from '../shared/trading-plan.ts';
@@ -97,17 +112,51 @@ export class Store {
       CREATE INDEX IF NOT EXISTS experiment_input_run ON backtest_experiments(body->>'$.snapshot.input.runId');
       CREATE INDEX IF NOT EXISTS experiment_collection_run ON backtest_experiments(body->>'$.snapshot.collection.id');`);
     this.db.exec('CREATE TABLE IF NOT EXISTS market_removed (code TEXT PRIMARY KEY, body TEXT NOT NULL);');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS autopilot_config (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS autopilot_signal_books (account TEXT NOT NULL, day TEXT NOT NULL, inputs_hash TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));
+      CREATE TABLE IF NOT EXISTS autopilot_claims (signal_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, intent TEXT NOT NULL, reserved_amount INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS autopilot_positions (account TEXT NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
+      CREATE TABLE IF NOT EXISTS autopilot_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, baseline_equity REAL NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
+      CREATE TABLE IF NOT EXISTS autopilot_events (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS autopilot_events_account_created ON autopilot_events(account, created_at DESC);
+      CREATE TABLE IF NOT EXISTS autopilot_daily_close (account TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));`);
     this.db.prepare('INSERT OR IGNORE INTO workspace VALUES (1, 1, ?)').run(JSON.stringify(initialState()));
     const row = this.db.prepare('SELECT schema_version FROM workspace WHERE id=1').get();
     if (row?.schema_version !== 1) throw new Error('지원하지 않는 저장 형식입니다. 원본 DB를 보존하세요.');
+    let autopilotWasArmed = false;
+    const rawAutopilotCfg = this.db.prepare('SELECT revision, body FROM autopilot_config WHERE id=1').get();
+    if (rawAutopilotCfg?.body) {
+      try {
+        const parsedCfg = JSON.parse(String(rawAutopilotCfg.body)) as { policy?: unknown; armed?: unknown };
+        if (parsedCfg.armed === true) {
+          autopilotWasArmed = true;
+          const safePolicy = paperAutopilotPolicySchema.safeParse(parsedCfg.policy);
+          this.db
+            .prepare('UPDATE autopilot_config SET body=? WHERE id=1')
+            .run(
+              JSON.stringify({
+                policy: safePolicy.success ? safePolicy.data : { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
+                armed: false,
+                armedAt: null,
+              }),
+            );
+        }
+      } catch {
+        this.db
+          .prepare('UPDATE autopilot_config SET body=? WHERE id=1')
+          .run(JSON.stringify({ policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY }, armed: false, armedAt: null }));
+      }
+    }
     this.update(state => {
       state.playing = false;
       const active = state.strategies.filter(s => s.active);
       active.forEach(s => { s.active = false; s.run = (s.run ?? 0) + 1; });
       for (const strategy of state.strategies) for (const evaluation of strategy.evaluations ?? []) if (evaluation.status === 'sending') { evaluation.status = 'unknown'; evaluation.reason = '평가 중 서버 재시작 · 주문 원장 대조 필요 · 자동 재전송 없음'; }
       if (active.length) record(state, '서버 재시작으로 전략 정지', '주문과 잔고를 확인한 뒤 개별 재개하세요.', 'warning');
+      if (autopilotWasArmed) record(state, '서버 재시작으로 자율 모의매매 해제', '계좌와 주문을 대조한 뒤 명시적으로 다시 가동하세요.', 'warning', { environment: 'kis-paper', target: 'paper' });
     });
     for (const order of this.paperOrders()) if (order.status === 'sending') this.savePaper({ ...order, status: 'unknown', message: '전송 중 서버가 재시작되었습니다. KIS 계좌 대조가 필요합니다.' }, { actor: 'system', action: 'restart', before: 'sending' });
+    this.db.exec("UPDATE autopilot_claims SET status='unknown' WHERE status='sending'");
     this.db.exec("UPDATE morning_signals SET outcome=COALESCE((SELECT json_extract(body,'$.status') FROM paper_orders WHERE request_id=morning_signals.request),'서버 중단 · 원장 재확인') WHERE outcome='검사 중'");
     for (const run of this.dailyRuns()) if (run.status.phase === 'loading') this.saveDaily({ ...run, status: { ...run.status, phase: 'partial', complete: false, error: '수집 중 서버가 재시작되었습니다. 마지막 저장 구간부터 재개하세요.' } });
     this.saveMasterStates(this.masterData().sources.filter(state => state.phase === 'loading').map(state => ({ ...state, phase: 'error', error: '마스터 수집 중 서버가 재시작되었습니다. 다시 수집하세요.' })));
@@ -714,6 +763,291 @@ export class Store {
   paperBaselineValue(day: string) {
     const row = this.db.prepare('SELECT equity FROM paper_baseline WHERE day=?').get(day);
     return row ? Number(row.equity) : null;
+  }
+  autopilotConfig(): { revision: number; policy: PaperAutopilotPolicy; armed: boolean; armedAt: string | null } {
+    const row = this.db.prepare('SELECT revision, body FROM autopilot_config WHERE id=1').get();
+    if (!row) {
+      return {
+        revision: 1,
+        policy: paperAutopilotPolicySchema.parse({}),
+        armed: false,
+        armedAt: null,
+      };
+    }
+    const parsed = JSON.parse(String(row.body)) as {
+      policy?: unknown;
+      armed?: unknown;
+      armedAt?: unknown;
+    };
+    const policy = paperAutopilotPolicySchema.parse(parsed.policy ?? {});
+    return {
+      revision: Number(row.revision),
+      policy,
+      armed: parsed.armed === true,
+      armedAt: typeof parsed.armedAt === 'string' ? parsed.armedAt : null,
+    };
+  }
+  updateAutopilotPolicy(
+    expectedRevision: number,
+    patch: Partial<PaperAutopilotPolicy>,
+  ): { revision: number; policy: PaperAutopilotPolicy } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.autopilotConfig();
+      if (current.revision !== expectedRevision) {
+        const err = new Error('다른 요청에서 자율 운용 정책이 변경되었습니다. 최신 리비전을 확인하세요.') as Error & {
+          status?: number;
+          reasonCode?: string;
+          currentRevision?: number;
+        };
+        err.status = 409;
+        err.reasonCode = 'REVISION_CONFLICT';
+        err.currentRevision = current.revision;
+        throw err;
+      }
+      const nextPolicy = paperAutopilotPolicySchema.parse({ ...current.policy, ...patch });
+      const nextRevision = current.revision + 1;
+      const body = JSON.stringify({
+        policy: nextPolicy,
+        armed: current.armed,
+        armedAt: current.armedAt,
+      });
+      this.db
+        .prepare(
+          'INSERT INTO autopilot_config (id, revision, body) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, body=excluded.body',
+        )
+        .run(nextRevision, body);
+      this.db.exec('COMMIT');
+      return { revision: nextRevision, policy: nextPolicy };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  setAutopilotArmedState(armed: boolean, armedAt: string | null) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.autopilotConfig();
+      const body = JSON.stringify({
+        policy: current.policy,
+        armed,
+        armedAt: armed ? armedAt : null,
+      });
+      this.db
+        .prepare(
+          'INSERT INTO autopilot_config (id, revision, body) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
+        )
+        .run(current.revision, body);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  saveAutopilotSignalBook(
+    account: string,
+    day: string,
+    inputsHash: string,
+    book: PaperAutopilotSignalBook,
+    createdAt: string,
+  ) {
+    const validated = paperAutopilotSignalBookSchema.parse(book);
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_signal_books (account, day, inputs_hash, body, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(account, day) DO UPDATE SET inputs_hash=excluded.inputs_hash, body=excluded.body, created_at=excluded.created_at`,
+      )
+      .run(account, day, inputsHash, JSON.stringify(validated), createdAt);
+  }
+  autopilotSignalBook(
+    account: string,
+    day: string,
+  ): { inputsHash: string; book: PaperAutopilotSignalBook; createdAt: string } | null {
+    const row = this.db
+      .prepare('SELECT inputs_hash, body, created_at FROM autopilot_signal_books WHERE account=? AND day=?')
+      .get(account, day);
+    if (!row) return null;
+    return {
+      inputsHash: String(row.inputs_hash),
+      book: paperAutopilotSignalBookSchema.parse(JSON.parse(String(row.body))),
+      createdAt: String(row.created_at),
+    };
+  }
+  reserveAutopilotClaim(claim: {
+    signalKey: string;
+    requestId: string;
+    account: string;
+    day: string;
+    code: string;
+    side: 'buy' | 'sell';
+    intent: PaperAutopilotOrderIntent;
+    reservedAmount: number;
+    createdAt: string;
+  }) {
+    // 반드시 savePaper의 BEGIN IMMEDIATE 트랜잭션 내부에서 호출된다.
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_claims
+         (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sending', ?)`,
+      )
+      .run(
+        claim.signalKey,
+        claim.requestId,
+        claim.account,
+        claim.day,
+        claim.code,
+        claim.side,
+        claim.intent,
+        claim.reservedAmount,
+        claim.createdAt,
+      );
+  }
+  hasAutopilotClaim(signalKey: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM autopilot_claims WHERE signal_key=?').get(signalKey));
+  }
+  updateAutopilotClaimStatus(requestId: string, status: string) {
+    this.db.prepare('UPDATE autopilot_claims SET status=? WHERE request_id=?').run(status, requestId);
+  }
+  releaseUnsentAutopilotClaim(requestId: string, signalKey: string) {
+    // 확정 미전송(KisNotSent / KisRejected) 응답 트랜잭션 내부에서만 청구를 해제한다.
+    this.db
+      .prepare('DELETE FROM autopilot_claims WHERE request_id=? AND signal_key=?')
+      .run(requestId, signalKey);
+  }
+  autopilotDayClaimedRequestIds(account: string, day: string): string[] {
+    return this.db
+      .prepare('SELECT request_id FROM autopilot_claims WHERE account=? AND day=? ORDER BY rowid')
+      .all(account, day)
+      .map((r) => String(r.request_id));
+  }
+  autopilotLossLatch(
+    account: string,
+    day: string,
+  ): { baselineEquity: number; locked: boolean; updatedAt: string } | null {
+    const row = this.db
+      .prepare('SELECT baseline_equity, locked, updated_at FROM autopilot_loss_latch WHERE account=? AND day=?')
+      .get(account, day);
+    if (!row) return null;
+    return {
+      baselineEquity: Number(row.baseline_equity),
+      locked: Number(row.locked) === 1,
+      updatedAt: String(row.updated_at),
+    };
+  }
+  observeAutopilotLossLatch(
+    account: string,
+    day: string,
+    currentEquity: number,
+    dailyLossLimit: number,
+    nowIso: string,
+    initIfMissing = false,
+  ): { baselineEquity: number; locked: boolean; newlyLocked: boolean } | null {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let existing = this.autopilotLossLatch(account, day);
+      if (!existing) {
+        if (!initIfMissing) {
+          this.db.exec('COMMIT');
+          return null;
+        }
+        this.db
+          .prepare(
+            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, 0, ?)',
+          )
+          .run(account, day, currentEquity, nowIso);
+        existing = { baselineEquity: currentEquity, locked: false, updatedAt: nowIso };
+      }
+      const breached = existing.baselineEquity - currentEquity >= dailyLossLimit;
+      const nextLocked = existing.locked || breached;
+      const newlyLocked = !existing.locked && nextLocked;
+      if (newlyLocked) {
+        this.db
+          .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=?')
+          .run(nowIso, account, day);
+      }
+      this.db.exec('COMMIT');
+      return { baselineEquity: existing.baselineEquity, locked: nextLocked, newlyLocked };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  autopilotPositions(account: string): PaperAutopilotPositionState[] {
+    return this.db
+      .prepare('SELECT body FROM autopilot_positions WHERE account=? ORDER BY code')
+      .all(account)
+      .map((row) => paperAutopilotPositionStateSchema.parse(JSON.parse(String(row.body))));
+  }
+  saveAutopilotPosition(account: string, position: PaperAutopilotPositionState) {
+    const validated = paperAutopilotPositionStateSchema.parse(position);
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_positions (account, code, body, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(account, code) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at`,
+      )
+      .run(account, validated.code, JSON.stringify(validated), validated.updatedAt);
+  }
+  replaceAutopilotPositions(account: string, positions: PaperAutopilotPositionState[]) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const keep = new Set(positions.map((p) => p.code));
+      for (const existing of this.autopilotPositions(account)) {
+        if (!keep.has(existing.code)) {
+          this.db.prepare('DELETE FROM autopilot_positions WHERE account=? AND code=?').run(account, existing.code);
+        }
+      }
+      for (const pos of positions) {
+        this.saveAutopilotPosition(account, pos);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  appendAutopilotEvent(account: string, event: PaperAutopilotEvent) {
+    const validated = paperAutopilotEventSchema.parse(event);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare('INSERT OR REPLACE INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)')
+        .run(validated.id, account, validated.day, validated.at, JSON.stringify(validated));
+      this.db
+        .prepare(
+          `DELETE FROM autopilot_events
+           WHERE account=? AND id NOT IN (
+             SELECT id FROM autopilot_events WHERE account=? ORDER BY created_at DESC, rowid DESC LIMIT ?
+           )`,
+        )
+        .run(account, account, MAX_AUTOPILOT_EVENTS);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  autopilotEvents(account: string, limit = MAX_AUTOPILOT_EVENTS): PaperAutopilotEvent[] {
+    const capped = Math.max(1, Math.min(MAX_AUTOPILOT_EVENTS, limit));
+    return this.db
+      .prepare('SELECT body FROM autopilot_events WHERE account=? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(account, capped)
+      .map((row) => paperAutopilotEventSchema.parse(JSON.parse(String(row.body))));
+  }
+  autopilotDailyClose(account: string, day: string): PaperAutopilotDailyClose | null {
+    const row = this.db
+      .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
+      .get(account, day);
+    return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
+  }
+  saveAutopilotDailyClose(account: string, day: string, close: PaperAutopilotDailyClose, createdAt: string): boolean {
+    const validated = paperAutopilotDailyCloseSchema.parse(close);
+    const res = this.db
+      .prepare('INSERT OR IGNORE INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+      .run(account, day, JSON.stringify(validated), createdAt);
+    return res.changes === 1;
   }
   read(): State {
     const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();

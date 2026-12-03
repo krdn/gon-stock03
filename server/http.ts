@@ -22,6 +22,7 @@ import { collectNews,collectIndicators } from './morning-news.ts';
 import { fixTradingDraft, saveTradingDraft, tradingSettings } from './trading-plans.ts';
 import type { StrategyContract } from './strategy-contract.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -40,6 +41,8 @@ import { attachInstrumentNames, orderHistory, projectAuditTimeline } from './ord
 import { MarketData } from './market-data.ts';
 import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
 import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
+import { AutopilotHttpError, PaperAutopilot } from './autopilot/service.ts';
+import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
 
 async function body(req: IncomingMessage, limit = 16384) {
   const chunks: Buffer[] = []; let size = 0;
@@ -72,6 +75,62 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
   const scan = new MorningScan(store, kis, market);
   const sync = new MarketDataSync(store,kis,market,()=>scan.state.running);
   const morningNow = realtimeOptions?.now ?? (() => Date.now());
+  const readPromotedStudioCandidates = (): PromotedStudioCandidateInput[] => {
+    try {
+      const candidateResearchPath = researchOptions?.researchDbPath
+        ? (researchOptions.researchDbPath === ':memory:' ? ':memory:' : resolve(researchOptions.researchDbPath))
+        : store.path === ':memory:'
+          ? null
+          : resolve(researchOptions?.projectRoot ?? process.cwd(), '.local/research.sqlite');
+      const canOpen =
+        research.hasActiveService() ||
+        (candidateResearchPath !== null &&
+          candidateResearchPath !== ':memory:' &&
+          existsSync(candidateResearchPath));
+      if (!canOpen) return [];
+      const svc = research.getService();
+      const rows = svc.store.listCandidates({ eligible: true, limit: 50 });
+      const out: PromotedStudioCandidateInput[] = [];
+      for (const row of rows) {
+        const genomeRec = svc.store.getGenome(row.genomeId);
+        if (!genomeRec) continue;
+        const effectiveStage =
+          genomeRec.stage === 'paper_probation' || row.recommendedStage === 'paper_probation'
+            ? 'paper_probation'
+            : genomeRec.stage === 'candidate' || row.recommendedStage === 'candidate'
+              ? 'candidate'
+              : null;
+        if (!effectiveStage) continue;
+        const runRec = svc.store.getRun(row.runId);
+        const datasetSha =
+          runRec?.datasetSha ??
+          (typeof row.evidence?.datasetSha === 'string' ? row.evidence.datasetSha : null);
+        out.push({
+          candidateId: row.id,
+          genomeId: row.genomeId,
+          stage: effectiveStage,
+          eligible: row.eligible,
+          artifactHash: row.artifactHash,
+          datasetSha,
+          genome: genomeRec.genome,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  };
+  const autopilot = new PaperAutopilot({
+    store,
+    kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: Boolean(approval || contract),
+    now: realtimeOptions?.now,
+    notice: paper.timingPolicy?.exchangeNotice,
+    readPromotedStudioCandidates,
+  });
   let generating = false;
   async function resolveCarryPrevious(day: string) {
     if (!store.pendingCarry(account()) || !realtime.canApproveMorning(day)) return null;
@@ -216,6 +275,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       if (!prepare.ok) addReason(prepare.reason);
     }
     if (store.read().risk.halted) addReason('긴급정지가 켜져 있어 당일 승인을 차단했습니다.');
+    if (autopilot.isArmed()) addReason('자율 모의매매가 가동 중입니다. 먼저 자율 운용을 해제하세요.');
     return { allowed: reasons.length === 0, reasons };
   }
   const instanceId = randomUUID();
@@ -232,8 +292,11 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
       if (path === '/api/state' && req.method === 'GET') {
         const now = new Date().toISOString();
-        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), realtime: realtime.status() };
+        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), realtime: realtime.status(), autopilot: autopilot.snapshot() };
         json(res, 200, snapshot); return;
+      }
+      if (path === '/api/autopilot' && req.method === 'GET') {
+        json(res, 200, autopilot.snapshot()); return;
       }
       if (path === '/api/morning' && req.method === 'GET') {
         const now = morningNow();
@@ -342,6 +405,41 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         if (eventId.success) eventRequestId = eventId.data;
         if ((approval || contract) && (path === '/api/risk' || path === '/api/kis/quantity-setting')) {
           json(res,409,{error:'전용 실행의 고정 한도입니다. 일반 앱에서 다음 실행을 준비하세요.'}); return;
+        }
+        if (path === '/api/autopilot/policy') {
+          const snapshot = autopilot.updatePolicy(input);
+          json(res, 200, { autopilot: snapshot, message: '자율 모의매매 정책을 저장했습니다.' });
+          return;
+        }
+        if (path === '/api/autopilot/arm') {
+          const snapshot = await autopilot.arm(input);
+          json(res, 200, { autopilot: snapshot, message: '자율 모의매매 감시를 가동했습니다.' });
+          return;
+        }
+        if (path === '/api/autopilot/disarm') {
+          const snapshot = autopilot.disarm(input);
+          json(res, 200, { autopilot: snapshot, message: '자율 모의매매를 즉시 해제했습니다.' });
+          return;
+        }
+        if (path === '/api/morning/carry/start' && autopilot.isArmed()) {
+          json(res, 409, { code: 'MODE_CONFLICT', error: '자율 모의매매가 가동 중입니다. 먼저 자율 운용을 해제하세요.' });
+          return;
+        }
+        if (path === '/api/morning/approve' && autopilot.isArmed()) {
+          json(res, 409, { code: 'MODE_CONFLICT', error: '자율 모의매매가 가동 중입니다. 먼저 자율 운용을 해제하세요.' });
+          return;
+        }
+        if (path === '/api/kis/realtime/start' && autopilot.isArmed()) {
+          json(res, 409, { code: 'MODE_CONFLICT', error: '자율 모의매매가 실시간 세션을 사용 중입니다. 먼저 자율 운용을 해제하세요.' });
+          return;
+        }
+        if (path === '/api/kis/realtime/stop' && autopilot.isArmed()) {
+          json(res, 409, { code: 'MODE_CONFLICT', error: '자율 모의매매가 사용 중인 실시간 수신은 자율 운용 해제로 정지하세요.' });
+          return;
+        }
+        if (path === '/api/kis/strategies/run' && autopilot.isArmed() && (input as { active?: unknown })?.active === true) {
+          json(res, 409, { code: 'MODE_CONFLICT', error: '자율 모의매매가 가동 중일 때는 개별 KIS 전략을 시작할 수 없습니다.' });
+          return;
         }
         if (path === '/api/morning/carry') {
           const { id } = idInput.parse(input);
@@ -509,7 +607,10 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
           if (!instrument) throw new Error('지원하지 않는 종목입니다.');
           json(res, 200, { result: 'rule' in config ? backtestRules(instrument.history.map(close => ({close})), instrument.history, config, 'demo') : backtest(instrument.history, config), message: '합성 데이터 백테스트를 계산했습니다.' }); return;
         }
-        if (path === '/api/risk/halt' && haltInput.parse(input).halted) realtime.stop();
+        if (path === '/api/risk/halt' && haltInput.parse(input).halted) {
+          realtime.stop(true);
+          autopilot.onRiskHalt();
+        }
         const result = store.update(state => {
           switch (path) {
             case '/api/orders': {
@@ -595,6 +696,18 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       const type = ({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' } as Record<string, string>)[extname(file)] ?? 'application/octet-stream';
       res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' }); res.end(req.method === 'HEAD' ? undefined : bytes);
     } catch (error) {
+      if (error instanceof AutopilotHttpError) {
+        json(res, error.status, {
+          code: error.reasonCode,
+          error: error.message,
+          ...(error.extra ?? {}),
+        });
+        return;
+      }
+      if (path.startsWith('/api/autopilot') && error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR') {
+        json(res, 500, { error: storageErrorMessage });
+        return;
+      }
       if (path === '/api/data/sync' && error instanceof Error && 'code' in error && !(error instanceof ZodError)) {
         json(res,503,{error:'동기화 저장소를 확인하세요.'}); return;
       }
@@ -742,7 +855,8 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
   server.on('close', () => {
     clearInterval(scheduler);
     scan.close();
-    realtime.stop();
+    autopilot.close();
+    realtime.stop(true);
     void research.close();
   });
   if (ports.includes(0)) {

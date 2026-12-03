@@ -1,0 +1,361 @@
+import { z } from 'zod';
+import { marketDate } from './market-data.ts';
+
+const stockCodeSchema = z.string().regex(/^\d{6}$/);
+const isoDaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const intRange = (min: number, max: number) => z.number().int().min(min).max(max);
+
+/** 자율 모의매매(`Paper Autopilot`) 실행 모드 (`live_paper`: KIS 모의 주문 전송, `shadow`: 가상 신호·감사 기록 전용). */
+export const paperAutopilotExecutionModeSchema = z.enum(['live_paper', 'shadow']);
+export type PaperAutopilotExecutionMode = z.infer<typeof paperAutopilotExecutionModeSchema>;
+
+/** 자율 모의매매 신규 매수 주문 방식 (`marketable_limit`: 호가 깊이 확인 즉시체결 지정가, `market`: 시장가). */
+export const paperAutopilotBuyOrderModeSchema = z.enum(['marketable_limit', 'market']);
+export type PaperAutopilotBuyOrderMode = z.infer<typeof paperAutopilotBuyOrderModeSchema>;
+
+/** 자율 모의매매 운용 단계. */
+export const paperAutopilotPhaseSchema = z.enum([
+  'disarmed',
+  'restricted_disabled',
+  'arming',
+  'pre_open_ready',
+  'live_ws',
+  'defense_only_rest',
+  'post_close_done',
+  'halted',
+]);
+export type PaperAutopilotPhase = z.infer<typeof paperAutopilotPhaseSchema>;
+
+/** 자율 모의매매 실시간/방어 연결 모드. */
+export const paperAutopilotWsModeSchema = z.enum([
+  'idle',
+  'connecting',
+  'live_ws',
+  'defense_only_rest',
+]);
+export type PaperAutopilotWsMode = z.infer<typeof paperAutopilotWsModeSchema>;
+
+/** 자율 모의매매 강제 정지 사유 코드. */
+export const paperAutopilotHaltReasonSchema = z
+  .enum(['risk_halted', 'unknown_order', 'calendar_stale', 'reconcile_failed', 'auth_failed'])
+  .nullable();
+export type PaperAutopilotHaltReason = z.infer<typeof paperAutopilotHaltReasonSchema>;
+
+/** 자율 모의매매 주문 의도 구분자. */
+export const paperAutopilotOrderIntentSchema = z.enum([
+  'entry',
+  'rule_exit',
+  'take_profit_exit',
+  'protective_exit',
+]);
+export type PaperAutopilotOrderIntent = z.infer<typeof paperAutopilotOrderIntentSchema>;
+
+/** 소유자 확정 기본 자율 모의매매 정책. */
+export const DEFAULT_PAPER_AUTOPILOT_POLICY = {
+  executionMode: 'live_paper',
+  buyOrderMode: 'marketable_limit',
+  maxOrderAmount: 1_000_000,
+  maxPositionAmount: 2_500_000,
+  maxPositions: 5,
+  dailyLossLimit: 300_000,
+  minCashReservePct: 15,
+  maxSpreadBps: 50,
+  maxSlippageTicks: 2,
+  stopLossPct: 3.5,
+  takeProfitPct: 8.0,
+  useChandelierTrail: true,
+  atrPeriod: 14,
+  atrMultiplier: 2.5,
+  useStudioCandidates: true,
+  autoPostClose: true,
+} as const;
+
+/** 자율 모의매매 운용 정책 스키마. */
+export const paperAutopilotPolicySchema = z.strictObject({
+  executionMode: paperAutopilotExecutionModeSchema.default(DEFAULT_PAPER_AUTOPILOT_POLICY.executionMode),
+  buyOrderMode: paperAutopilotBuyOrderModeSchema.default(DEFAULT_PAPER_AUTOPILOT_POLICY.buyOrderMode),
+  maxOrderAmount: intRange(10_000, 100_000_000).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxOrderAmount),
+  maxPositionAmount: intRange(10_000, 100_000_000).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxPositionAmount),
+  maxPositions: intRange(1, 10).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxPositions),
+  dailyLossLimit: intRange(1_000, 100_000_000).default(DEFAULT_PAPER_AUTOPILOT_POLICY.dailyLossLimit),
+  minCashReservePct: z.number().min(5).max(80).default(DEFAULT_PAPER_AUTOPILOT_POLICY.minCashReservePct),
+  maxSpreadBps: intRange(5, 300).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxSpreadBps),
+  maxSlippageTicks: intRange(0, 5).default(DEFAULT_PAPER_AUTOPILOT_POLICY.maxSlippageTicks),
+  stopLossPct: z.number().min(0.5).max(30).default(DEFAULT_PAPER_AUTOPILOT_POLICY.stopLossPct),
+  takeProfitPct: z.number().min(1).max(100).default(DEFAULT_PAPER_AUTOPILOT_POLICY.takeProfitPct),
+  useChandelierTrail: z.boolean().default(DEFAULT_PAPER_AUTOPILOT_POLICY.useChandelierTrail),
+  atrPeriod: intRange(7, 30).default(DEFAULT_PAPER_AUTOPILOT_POLICY.atrPeriod),
+  atrMultiplier: z.number().min(1.5).max(5).default(DEFAULT_PAPER_AUTOPILOT_POLICY.atrMultiplier),
+  useStudioCandidates: z.boolean().default(DEFAULT_PAPER_AUTOPILOT_POLICY.useStudioCandidates),
+  autoPostClose: z.boolean().default(DEFAULT_PAPER_AUTOPILOT_POLICY.autoPostClose),
+});
+export type PaperAutopilotPolicy = z.infer<typeof paperAutopilotPolicySchema>;
+
+/** `POST /api/autopilot/policy` CAS 변경 입력 스키마. */
+export const paperAutopilotPolicyPatchSchema = z.strictObject({
+  executionMode: paperAutopilotExecutionModeSchema.optional(),
+  buyOrderMode: paperAutopilotBuyOrderModeSchema.optional(),
+  maxOrderAmount: intRange(10_000, 100_000_000).optional(),
+  maxPositionAmount: intRange(10_000, 100_000_000).optional(),
+  maxPositions: intRange(1, 10).optional(),
+  dailyLossLimit: intRange(1_000, 100_000_000).optional(),
+  minCashReservePct: z.number().min(5).max(80).optional(),
+  maxSpreadBps: intRange(5, 300).optional(),
+  maxSlippageTicks: intRange(0, 5).optional(),
+  stopLossPct: z.number().min(0.5).max(30).optional(),
+  takeProfitPct: z.number().min(1).max(100).optional(),
+  useChandelierTrail: z.boolean().optional(),
+  atrPeriod: intRange(7, 30).optional(),
+  atrMultiplier: z.number().min(1.5).max(5).optional(),
+  useStudioCandidates: z.boolean().optional(),
+  autoPostClose: z.boolean().optional(),
+});
+
+export const paperAutopilotPolicyUpdateInputSchema = z
+  .strictObject({
+    expectedRevision: z.int().nonnegative(),
+    policy: paperAutopilotPolicyPatchSchema,
+  })
+  .refine((v) => Object.keys(v.policy).length > 0, '변경할 정책 항목을 1개 이상 지정하세요.');
+export type PaperAutopilotPolicyUpdateInput = z.infer<typeof paperAutopilotPolicyUpdateInputSchema>;
+
+/** `POST /api/autopilot/arm` 및 `POST /api/autopilot/disarm` 입력 스키마. */
+export const paperAutopilotArmInputSchema = z
+  .strictObject({
+    expectedRevision: z.int().nonnegative().optional(),
+  })
+  .default({});
+export const paperAutopilotDisarmInputSchema = z
+  .strictObject({
+    reason: z.string().trim().min(1).max(200).optional(),
+  })
+  .default({});
+
+const voteValueSchema = z.union([z.literal(-1), z.literal(0), z.literal(1)]);
+export type VoteValue = z.infer<typeof voteValueSchema>;
+
+export const paperAutopilotVotesSchema = z.strictObject({
+  trend: voteValueSchema,
+  squeeze: voteValueSchema,
+  meanReversion: voteValueSchema,
+  breakout: voteValueSchema,
+  studio: voteValueSchema,
+  totalScore: z.int().min(-5).max(5),
+});
+export type PaperAutopilotVotes = z.infer<typeof paperAutopilotVotesSchema>;
+
+export const paperAutopilotStudioEvidenceSchema = z.strictObject({
+  candidateId: z.string().min(1).max(120),
+  genomeId: z.string().min(1).max(120),
+  stage: z.enum(['candidate', 'paper_probation']),
+  artifactHash: z.string().min(1).max(128),
+  datasetSha: z.string().min(1).max(128).nullable(),
+});
+export type PaperAutopilotStudioEvidence = z.infer<typeof paperAutopilotStudioEvidenceSchema>;
+
+export const paperAutopilotCandidateSchema = z.strictObject({
+  code: stockCodeSchema,
+  name: z.string().min(1).max(100),
+  kind: z.enum(['stock', 'etf']),
+  sector: z.string().max(100).optional(),
+  heldQty: z.int().nonnegative(),
+  asOfDate: marketDate,
+  lastClose: z.number().positive(),
+  entryTriggerPrice: z.number().positive(),
+  breakoutOnly: z.boolean(),
+  stopPrice: z.number().nonnegative(),
+  takeProfitPrice: z.number().positive(),
+  chandelierStop: z.number().nullable(),
+  atrValue: z.number().nonnegative().nullable(),
+  relativeVolume: z.number().nonnegative(),
+  votes: paperAutopilotVotesSchema,
+  studioEvidence: paperAutopilotStudioEvidenceSchema.nullable(),
+  vetoed: z.boolean(),
+  vetoReasons: z.array(z.string()),
+  allocatedBudget: z.int().nonnegative(),
+  exposureRoom: z.int().nonnegative(),
+  subscribed: z.boolean(),
+  sources: z.array(z.enum(['holding', 'morning', 'studio', 'watchlist', 'liquidity'])),
+  reasons: z.array(z.string()),
+});
+export type PaperAutopilotCandidate = z.infer<typeof paperAutopilotCandidateSchema>;
+
+export const paperAutopilotSignalBookSchema = z.strictObject({
+  day: isoDaySchema,
+  inputsHash: z.string().regex(/^[0-9a-f]{64}$/),
+  generatedAt: z.iso.datetime(),
+  midSession: z.boolean(),
+  cautiousMacro: z.boolean(),
+  studioCandidatesUsed: z.int().nonnegative(),
+  subscribedCodes: z.array(stockCodeSchema).max(18),
+  candidates: z.array(paperAutopilotCandidateSchema),
+  warnings: z.array(z.string()),
+});
+export type PaperAutopilotSignalBook = z.infer<typeof paperAutopilotSignalBookSchema>;
+
+export const paperAutopilotPositionStateSchema = z.strictObject({
+  code: stockCodeSchema,
+  name: z.string().min(1).max(100),
+  kind: z.enum(['stock', 'etf']),
+  qty: z.int().positive(),
+  sellableQty: z.int().nonnegative(),
+  averagePrice: z.number().nonnegative(),
+  currentPrice: z.number().positive().nullable(),
+  highestPrice: z.number().positive(),
+  atrValue: z.number().nonnegative().nullable(),
+  stopLossPrice: z.number().nonnegative(),
+  chandelierStopPrice: z.number().nullable(),
+  effectiveStopPrice: z.number().nonnegative(),
+  takeProfitPrice: z.number().positive(),
+  distanceToStopPct: z.number().nullable(),
+  entryDay: isoDaySchema,
+  carriedOver: z.boolean(),
+  updatedAt: z.iso.datetime(),
+});
+export type PaperAutopilotPositionState = z.infer<typeof paperAutopilotPositionStateSchema>;
+
+export const paperAutopilotEventKindSchema = z.enum([
+  'armed',
+  'disarmed',
+  'policy_updated',
+  'signal_book',
+  'order_submitted',
+  'order_blocked',
+  'shadow_signal',
+  'loss_latched',
+  'ws_mode',
+  'halted',
+  'daily_close',
+]);
+export type PaperAutopilotEventKind = z.infer<typeof paperAutopilotEventKindSchema>;
+
+export const paperAutopilotEventSchema = z.strictObject({
+  id: z.string().min(1).max(80),
+  at: z.iso.datetime(),
+  day: isoDaySchema,
+  level: z.enum(['info', 'warning', 'error']),
+  kind: paperAutopilotEventKindSchema,
+  code: stockCodeSchema.optional(),
+  title: z.string().min(1).max(160),
+  detail: z.string().max(600),
+});
+export type PaperAutopilotEvent = z.infer<typeof paperAutopilotEventSchema>;
+
+export const paperAutopilotDailyCloseSchema = z.strictObject({
+  day: isoDaySchema,
+  completedAt: z.iso.datetime(),
+  completeness: z.enum(['complete', 'partial']),
+  completenessNote: z.string().nullable(),
+  baselineEquity: z.number().nonnegative().nullable(),
+  closingEquity: z.number().nonnegative().nullable(),
+  closingCash: z.number().nonnegative().nullable(),
+  pnlAmount: z.number().nullable(),
+  pnlPct: z.number().nullable(),
+  ordersCount: z.int().nonnegative(),
+  filledBuyCount: z.int().nonnegative(),
+  filledSellCount: z.int().nonnegative(),
+  carriedPositions: z.array(
+    z.strictObject({
+      code: stockCodeSchema,
+      qty: z.int().positive(),
+      highestPrice: z.number().positive(),
+      effectiveStopPrice: z.number().nonnegative(),
+    }),
+  ),
+  syncTriggered: z.boolean(),
+  syncStatus: z.string().nullable(),
+  journalId: z.string().nullable(),
+});
+export type PaperAutopilotDailyClose = z.infer<typeof paperAutopilotDailyCloseSchema>;
+
+export const paperAutopilotSnapshotSchema = z.strictObject({
+  revision: z.int().positive(),
+  armed: z.boolean(),
+  armedAt: z.iso.datetime().nullable(),
+  phase: paperAutopilotPhaseSchema,
+  wsMode: paperAutopilotWsModeSchema,
+  haltReason: paperAutopilotHaltReasonSchema,
+  day: isoDaySchema,
+  calendarFresh: z.boolean(),
+  calendarWarning: z.string().nullable(),
+  policy: paperAutopilotPolicySchema,
+  effectiveLimits: z.strictObject({
+    maxOrderAmount: z.int().positive(),
+    maxPositionAmount: z.int().positive(),
+    dailyLossLimit: z.int().positive(),
+    minCashReservePct: z.number().min(5).max(80),
+    maxPositions: z.int().min(1).max(10),
+    ledgerOrderCount: z.int().nonnegative(),
+    ledgerBuyAllowed: z.boolean(),
+    ledgerProtectiveExitSlotsRemaining: z.int().nonnegative(),
+  }),
+  lossLatch: z.strictObject({
+    day: isoDaySchema,
+    baselineEquity: z.number().nonnegative().nullable(),
+    currentEquity: z.number().nonnegative().nullable(),
+    drawdown: z.number().nullable(),
+    dailyLossLimit: z.int().positive(),
+    locked: z.boolean(),
+  }),
+  session: z.strictObject({
+    hasKisCredentials: z.boolean(),
+    hasHtsId: z.boolean(),
+    wsOwned: z.boolean(),
+    socketOwner: z.enum(['manual', 'morning', 'autopilot']).nullable(),
+    subscribedCodes: z.array(stockCodeSchema).max(18),
+    reconciledAt: z.iso.datetime().nullable(),
+    lastDefensePollAt: z.iso.datetime().nullable(),
+  }),
+  signalBook: paperAutopilotSignalBookSchema.nullable(),
+  positions: z.array(paperAutopilotPositionStateSchema),
+  dailyClose: paperAutopilotDailyCloseSchema.nullable(),
+  events: z.array(paperAutopilotEventSchema).max(200),
+  message: z.string(),
+});
+export type PaperAutopilotSnapshot = z.infer<typeof paperAutopilotSnapshotSchema>;
+
+/** 원장 전체 용량(1,000건) 및 보호매도 전용 예비 슬롯 경계(950건). */
+export const AUTOPILOT_LEDGER_BUY_CAP = 950;
+export const AUTOPILOT_LEDGER_HARD_CAP = 1_000;
+export const MAX_AUTOPILOT_WS_SUBSCRIPTIONS = 18;
+export const MAX_AUTOPILOT_EVENTS = 200;
+
+/**
+ * 2023년 이후 통합 KRX 호가단위(코스피·코스닥 공통 주식 / 국내 상장 ETF)를 계산한다.
+ */
+export function krxTickSize(price: number, kind: 'stock' | 'etf' = 'stock'): number {
+  if (kind === 'etf') {
+    return price < 2_000 ? 1 : 5;
+  }
+  if (price < 2_000) return 1;
+  if (price < 5_000) return 5;
+  if (price < 20_000) return 10;
+  if (price < 50_000) return 50;
+  if (price < 200_000) return 100;
+  if (price < 500_000) return 500;
+  return 1_000;
+}
+
+/**
+ * 기준 가격에서 KRX 호가단위 경계를 따라 `ticks` 틱만큼 상향 이동한 가격을 반환한다.
+ */
+export function stepUpKrxTicks(price: number, ticks: number, kind: 'stock' | 'etf' = 'stock'): number {
+  let current = price;
+  for (let i = 0; i < ticks; i++) {
+    current += krxTickSize(current, kind);
+  }
+  return current;
+}
+
+/**
+ * 기준 가격에서 KRX 호가단위 경계를 따라 `ticks` 틱만큼 하향 이동한 가격을 반환한다.
+ */
+export function stepDownKrxTicks(price: number, ticks: number, kind: 'stock' | 'etf' = 'stock'): number {
+  let current = price;
+  for (let i = 0; i < ticks; i++) {
+    if (current <= 1) break;
+    const step = krxTickSize(current - 1, kind);
+    current = Math.max(1, current - step);
+  }
+  return current;
+}
