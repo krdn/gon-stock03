@@ -1,18 +1,30 @@
 /**
  * `/paper` 자율 모의매매 원장 → `/strategies` 읽기 전용 체결 피드백 리더(`server/research/paper-feedback-reader.ts`).
- * - 엄격 사이드카 3분기 정책으로 SQLite 사이드카(`-wal`/`-shm`/`-journal`) 무단 생성을 0바이트 원천 차단한다:
- *   1) 완전 무사이드카(`-wal`, `-shm`, `-journal` 전무): 오직 `?immutable=1` + `{ readOnly: true }`로만 연다.
- *      실패 시 사이드카 재조회 결과 WAL+SHM 둘 다 새로 생긴 경우에만 `{ readOnly: true }` 1회 재시도, 그 외 `DB_UNAVAILABLE_WITHOUT_SIDECARS`.
- *   2) 활성 WAL+SHM 완비(`-wal`+`-shm` 모두 존재, `-journal` 부재): `{ readOnly: true }`로 연다.
- *   3) 불완전 사이드카(`-wal` 단독, `-shm` 단독, `-journal` 존재): 열기 거부(`INCOMPLETE_WAL_SIDECAR`).
- * - 모든 파일·사이드카 `lstatSync`를 `try/catch`로 감싸 `EACCES`/`EIO`가 HTTP 500으로 전파되지 않도록 격리한다.
- * - `account` 컬럼(KIS 계좌 지문)은 절대 응답에 노출하지 않으며, 모든 autopilot 테이블의 최신 활동 시각을 통합 비교해
- *   가장 최근 활동한 대표 1개 계정 기준으로 집계하고 `accountCount`만 반환한다.
- * - 체결금액(`fillAmount`)은 운영 쓰기 경로(`server/paper.ts` + `server/order-history.ts`)와 동일하게 오직 `paper_audit` 테이블의
- *   유일 일치(unambiguous) 대조 근거에서만 추출하며, `paper_orders.body.fillAmount`는 신뢰하지 않는다.
- * - 원천 결정가(신호 시점 기준가)가 없는 슬리피지·B군 마찰 비교는 추정하지 않고 정직하게 `null`로 고정한다.
+ * - SQLite 사이드카(`-wal`/`-shm`/`-journal`) 0바이트 무생성 및 스냅샷 일관성 원자화:
+ *   1) 전후 지문(`DbSnapshotFingerprint`: `main`/`-wal`/`-shm` lstat + WAL 앞 32B 헤더 + SHM 앞 136B 헤더)을 계측한다.
+ *   2) 분기 A(완전 무사이드카): `?immutable=1` + `{ readOnly: true }`로 읽고 사후 지문을 대조한다.
+ *      읽기 중 WAL 생성·변경이 감지되면 오래된 스냅샷을 폐기하고 최대 1회 재시도(불일치 지속 시 `DB_SNAPSHOT_CHANGED`).
+ *   3) 분기 B(WAL+SHM 모두 존재): `liveDir` 경로를 `DatabaseSync`에 절대 전달하지 않고, 크기 상한(각 64 MiB) 검증 후
+ *      `O_RDONLY | O_NOFOLLOW`로 `main`과 `-wal` 바이트만 private `0700` 임시 디렉터리에 복사하고 사후 지문 일치 확인 뒤
+ *      임시 디렉터리 내부에서 SQLite 읽기 트랜잭션으로 집계 후 `finally`에서 임시 디렉터리를 삭제한다.
+ *   4) 불완전 사이드카(`-wal` 단독, `-shm` 단독, `-journal` 존재)·심볼릭 링크·권한 오류는 SQLite 미오픈 상태로 안전 `error` 반환.
+ * - 비계정 센티널 키(`'unconfigured'`, 공백)는 `accountCount`, 대표 계정 선정, 전 테이블 집계에서 일관되게 배제한다.
+ * - `paper_orders.body.side`가 `'buy' | 'sell'`이 아니거나 `claim.side`와 불일치하면 `claim.side`로 보충하지 않고
+ *   `paper_audit` 매칭 및 지정가 괴리 표본에서 제외한다.
+ * - 체결금액(`fillAmount`)은 오직 `paper_audit` 유일 일치(unambiguous) 대조 근거에서만 추출한다.
  */
-import { lstatSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -20,6 +32,13 @@ import { pathToFileURL } from 'node:url';
 export const PAPER_FEEDBACK_RECENT_SESSIONS_LIMIT = 14 as const;
 export const PAPER_FEEDBACK_EVENTS_LIMIT = 200 as const;
 export const PAPER_FEEDBACK_SLIPPAGE_STATUS = 'UNAVAILABLE_NO_DECISION_REF_PRICE' as const;
+
+const WAL_HEADER_BYTES = 32;
+const SHM_HEADER_BYTES = 136;
+const MAX_SNAPSHOT_DB_BYTES = 64 * 1024 * 1024; // 64 MiB
+const MAX_SNAPSHOT_WAL_BYTES = 64 * 1024 * 1024; // 64 MiB
+const SNAPSHOT_COPY_CHUNK_BYTES = 262_144; // 256 KiB
+const MAX_SNAPSHOT_ATTEMPTS = 2;
 
 const SAFE_EVENT_KIND_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -114,22 +133,321 @@ export interface PaperFeedbackResponse {
   recentSessions: PaperFeedbackSessionDto[];
 }
 
+export type DbSnapshotMode = 'sidecar_free' | 'active_wal_shm';
+
 export interface ReadPaperFeedbackOptions {
   workspaceDbPath: string;
+  /** 테스트 전용 결정론 경합 재현 훅: 사전 지문 계측 직후 실행 */
+  onAfterBeforeProbe?: (attempt: number, mode: DbSnapshotMode) => void;
+  /** 테스트 전용 결정론 경합 재현 훅: 읽기/복사 완료 후 사후 지문 계측 직전 실행 */
+  onBeforeAfterFingerprint?: (attempt: number, mode: DbSnapshotMode) => void;
 }
 
-type FileStatProbe =
+interface FileFingerprint {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  headerHex: string;
+}
+
+interface DbSnapshotFingerprint {
+  main: FileFingerprint;
+  wal: FileFingerprint | null;
+  shm: FileFingerprint | null;
+}
+
+type RawStatResult =
   | { kind: 'missing' }
-  | { kind: 'present'; isFile: boolean; isSymlink: boolean }
+  | {
+      kind: 'present';
+      isFile: boolean;
+      isSymlink: boolean;
+      dev: bigint;
+      ino: bigint;
+      size: bigint;
+      mtimeNs: bigint;
+      ctimeNs: bigint;
+    }
   | { kind: 'error' };
 
-function safeLstatProbe(filePath: string): FileStatProbe {
+type FingerprintCaptureResult =
+  | { kind: 'ok'; mode: DbSnapshotMode; fingerprint: DbSnapshotFingerprint }
+  | { kind: 'missing'; reason: string }
+  | { kind: 'error'; reason: string }
+  | { kind: 'transient_race' };
+
+type CopySnapshotFileResult =
+  | { kind: 'ok' }
+  | { kind: 'vanished' }
+  | { kind: 'inode_mismatch' }
+  | { kind: 'too_large' }
+  | { kind: 'error' };
+
+/**
+ * 원장 `account` 컬럼이 실제 유효 계좌 지문 키인지 판별한다.
+ * - 빈 문자열·공백·`'unconfigured'`(대소문자 무시) 센티널은 비계정 키로 일관되게 배제한다.
+ */
+export function isValidLedgerAccountKey(account: unknown): account is string {
+  if (typeof account !== 'string') return false;
+  const trimmed = account.trim();
+  if (trimmed.length === 0) return false;
+  return trimmed.toLowerCase() !== 'unconfigured';
+}
+
+function getErrnoCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+  }
+  return '';
+}
+
+function safeLstatRaw(filePath: string): RawStatResult {
   try {
     const st = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
     if (!st) return { kind: 'missing' };
-    return { kind: 'present', isFile: st.isFile(), isSymlink: st.isSymbolicLink() };
+    return {
+      kind: 'present',
+      isFile: st.isFile(),
+      isSymlink: st.isSymbolicLink(),
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+    };
   } catch {
     return { kind: 'error' };
+  }
+}
+
+/**
+ * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 단일 fd로 파일 앞부분 헤더 바이트(`WAL 32B` / `SHM 136B`)를 읽는다.
+ */
+function readBoundedHeaderHex(
+  filePath: string,
+  expectedDev: bigint,
+  expectedIno: bigint,
+  maxBytes: number,
+): { kind: 'ok'; hex: string } | { kind: 'transient_race' } | { kind: 'error' } {
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
+
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT') return { kind: 'transient_race' };
+    return { kind: 'error' };
+  }
+
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) return { kind: 'error' };
+    if (st.dev !== expectedDev || st.ino !== expectedIno) {
+      return { kind: 'transient_race' };
+    }
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let offset = 0;
+    while (offset < maxBytes) {
+      const n = readSync(fd, buf, offset, maxBytes - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { kind: 'ok', hex: buf.subarray(0, offset).toString('hex') };
+  } catch (err) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT') return { kind: 'transient_race' };
+    return { kind: 'error' };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // 닫기 예외 무시
+    }
+  }
+}
+
+/**
+ * `main`, `-wal`, `-shm`, `-journal`의 메타데이터와 WAL/SHM 헤더 바이트를 결합한 스냅샷 지문을 계측한다.
+ */
+function captureDbFingerprint(absDbPath: string): FingerprintCaptureResult {
+  const mainSt = safeLstatRaw(absDbPath);
+  if (mainSt.kind === 'error') {
+    return { kind: 'error', reason: 'DB_STAT_FAILED' };
+  }
+  if (mainSt.kind === 'missing') {
+    return { kind: 'missing', reason: 'DB_NOT_FOUND' };
+  }
+  if (mainSt.isSymlink || !mainSt.isFile) {
+    return { kind: 'error', reason: 'UNSAFE_DB_FILE' };
+  }
+
+  const walPath = `${absDbPath}-wal`;
+  const shmPath = `${absDbPath}-shm`;
+  const journalPath = `${absDbPath}-journal`;
+
+  const walSt = safeLstatRaw(walPath);
+  const shmSt = safeLstatRaw(shmPath);
+  const journalSt = safeLstatRaw(journalPath);
+
+  if (walSt.kind === 'error' || shmSt.kind === 'error' || journalSt.kind === 'error') {
+    return { kind: 'error', reason: 'DB_STAT_FAILED' };
+  }
+  if (
+    (walSt.kind === 'present' && (walSt.isSymlink || !walSt.isFile)) ||
+    (shmSt.kind === 'present' && (shmSt.isSymlink || !shmSt.isFile)) ||
+    (journalSt.kind === 'present' && (journalSt.isSymlink || !journalSt.isFile))
+  ) {
+    return { kind: 'error', reason: 'UNSAFE_SIDECAR_FILE' };
+  }
+
+  const hasWal = walSt.kind === 'present';
+  const hasShm = shmSt.kind === 'present';
+  const hasJournal = journalSt.kind === 'present';
+
+  if (hasJournal || hasWal !== hasShm) {
+    return { kind: 'error', reason: 'INCOMPLETE_WAL_SIDECAR' };
+  }
+
+  const mainFp: FileFingerprint = {
+    dev: mainSt.dev,
+    ino: mainSt.ino,
+    size: mainSt.size,
+    mtimeNs: mainSt.mtimeNs,
+    ctimeNs: mainSt.ctimeNs,
+    headerHex: '',
+  };
+
+  if (walSt.kind !== 'present' || shmSt.kind !== 'present') {
+    return {
+      kind: 'ok',
+      mode: 'sidecar_free',
+      fingerprint: { main: mainFp, wal: null, shm: null },
+    };
+  }
+
+  // 활성 WAL+SHM 완비: WAL 앞 32B 및 SHM 앞 136B 헤더를 읽어 지문에 포함(프레임 재사용 쓰기도 탐지)
+  const walHeader = readBoundedHeaderHex(walPath, walSt.dev, walSt.ino, WAL_HEADER_BYTES);
+  if (walHeader.kind === 'transient_race') return { kind: 'transient_race' };
+  if (walHeader.kind === 'error') return { kind: 'error', reason: 'DB_STAT_FAILED' };
+
+  const shmHeader = readBoundedHeaderHex(shmPath, shmSt.dev, shmSt.ino, SHM_HEADER_BYTES);
+  if (shmHeader.kind === 'transient_race') return { kind: 'transient_race' };
+  if (shmHeader.kind === 'error') return { kind: 'error', reason: 'DB_STAT_FAILED' };
+
+  return {
+    kind: 'ok',
+    mode: 'active_wal_shm',
+    fingerprint: {
+      main: mainFp,
+      wal: {
+        dev: walSt.dev,
+        ino: walSt.ino,
+        size: walSt.size,
+        mtimeNs: walSt.mtimeNs,
+        ctimeNs: walSt.ctimeNs,
+        headerHex: walHeader.hex,
+      },
+      shm: {
+        dev: shmSt.dev,
+        ino: shmSt.ino,
+        size: shmSt.size,
+        mtimeNs: shmSt.mtimeNs,
+        ctimeNs: shmSt.ctimeNs,
+        headerHex: shmHeader.hex,
+      },
+    },
+  };
+}
+
+function isSameFileFingerprint(a: FileFingerprint | null, b: FileFingerprint | null): boolean {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs &&
+    a.headerHex === b.headerHex
+  );
+}
+
+function isSameDbFingerprint(a: DbSnapshotFingerprint, b: DbSnapshotFingerprint): boolean {
+  return (
+    isSameFileFingerprint(a.main, b.main) &&
+    isSameFileFingerprint(a.wal, b.wal) &&
+    isSameFileFingerprint(a.shm, b.shm)
+  );
+}
+
+/**
+ * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` fd로 `srcPath`를 크기 상한 내에서 읽어 private 임시 경로 `dstPath`에 복사한다.
+ */
+function copyFileBoundedNoFollow(
+  srcPath: string,
+  dstPath: string,
+  expected: FileFingerprint,
+  maxBytes: number,
+): CopySnapshotFileResult {
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
+
+  let fd: number;
+  try {
+    fd = openSync(srcPath, flags);
+  } catch (err) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT') return { kind: 'vanished' };
+    return { kind: 'error' };
+  }
+
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) return { kind: 'error' };
+    if (st.dev !== expected.dev || st.ino !== expected.ino) {
+      return { kind: 'inode_mismatch' };
+    }
+    if (st.size < 0n || st.size > BigInt(maxBytes)) {
+      return { kind: 'too_large' };
+    }
+
+    const maxReadable = maxBytes + 1;
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    const scratch = Buffer.allocUnsafe(SNAPSHOT_COPY_CHUNK_BYTES);
+    while (totalRead < maxReadable) {
+      const toRead = Math.min(SNAPSHOT_COPY_CHUNK_BYTES, maxReadable - totalRead);
+      const n = readSync(fd, scratch, 0, toRead, totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+      if (totalRead > maxBytes) {
+        return { kind: 'too_large' };
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+
+    const combined = totalRead === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, totalRead);
+    writeFileSync(dstPath, combined, { mode: 0o600 });
+    return { kind: 'ok' };
+  } catch (err) {
+    const code = getErrnoCode(err);
+    if (code === 'ENOENT') return { kind: 'vanished' };
+    return { kind: 'error' };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // 닫기 예외 무시
+    }
   }
 }
 
@@ -268,8 +586,8 @@ function parseActivityTimestampMs(ts: unknown, day: unknown): number {
 }
 
 /**
- * 존재하는 모든 autopilot 테이블의 계정별 최신 활동 시각을 통합 비교해
- * 가장 최근 활동한 대표 1개 계정과 전체 고유 계정 수를 산출한다.
+ * 존재하는 모든 autopilot 테이블에서 비계정 센티널(`'unconfigured'` 등)을 배제한 뒤
+ * 계정별 최신 활동 시각을 통합 비교해 가장 최근 활동한 대표 1개 계정과 유효 고유 계정 수를 산출한다.
  */
 function collectAccountStats(
   db: DatabaseSync,
@@ -278,7 +596,7 @@ function collectAccountStats(
   const accountActivity = new Map<string, { latestMs: number; latestDay: string }>();
 
   const recordActivity = (accountRaw: unknown, tsRaw: unknown, dayRaw: unknown): void => {
-    if (typeof accountRaw !== 'string' || accountRaw.length === 0) return;
+    if (!isValidLedgerAccountKey(accountRaw)) return;
     const ms = parseActivityTimestampMs(tsRaw, dayRaw);
     const dayStr = typeof dayRaw === 'string' && ISO_DAY_RE.test(dayRaw) ? dayRaw : '';
     const prev = accountActivity.get(accountRaw);
@@ -356,7 +674,7 @@ function collectAccountStats(
 /**
  * `server/order-history.ts:195-331`과 동일한 유일 일치(unambiguous) 규칙으로
  * `paper_audit` 대조 근거에서 체결금액(`fillAmount`)을 추출한다.
- * - 복수 일치, 손상 필드, 미일치, `paper_orders.body.fillAmount` 단독 값은 모두 배제한다.
+ * - `order.side` 누락/손상, `claim.side` 불일치, 복수 일치, 미일치, `paper_orders.body.fillAmount` 단독 값은 모두 배제한다.
  */
 function extractUniqueAuditFillAmount(
   selectAuditsStmt: ReturnType<DatabaseSync['prepare']> | null,
@@ -572,12 +890,17 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
             : typeof row.claim_status === 'string'
               ? row.claim_status
               : '';
-        const side =
-          order.side === 'buy' || order.side === 'sell'
-            ? order.side
-            : row.side === 'buy' || row.side === 'sell'
-              ? row.side
-              : null;
+
+        // 엄격 side 검증: paper_orders.body.side가 'buy'|'sell'이 아니거나 claim.side와 불일치하면 절대 보충하지 않음!
+        const strictOrderSide: 'buy' | 'sell' | null =
+          order.side === 'buy' || order.side === 'sell' ? order.side : null;
+        const strictClaimSide: 'buy' | 'sell' | null =
+          row.side === 'buy' || row.side === 'sell' ? row.side : null;
+        const validConsistentSide: 'buy' | 'sell' | null =
+          strictOrderSide !== null &&
+          (strictClaimSide === null || strictOrderSide === strictClaimSide)
+            ? strictOrderSide
+            : null;
 
         totalRequestedQty += qty;
         totalFilledQty += filled;
@@ -598,9 +921,9 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
 
         if (filled > 0) {
           filledWithPositiveQtyCount += 1;
-          // 운영 쓰기 경로와 동일하게 paper_audit 유일 일치 대조 근거에서만 fillAmount 추출 (paper_orders.body.fillAmount 미신뢰)
+          // 운영 쓰기 경로와 동일하게 paper_audit 유일 일치 대조 근거에서만 fillAmount 추출
           const auditFillAmount =
-            requestId.length > 0
+            requestId.length > 0 && validConsistentSide !== null
               ? extractUniqueAuditFillAmount(
                   selectAuditsStmt,
                   requestId,
@@ -608,23 +931,18 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
                   qty,
                   filled,
                   orderPrice,
-                  side,
+                  validConsistentSide,
                 )
               : null;
 
-          if (auditFillAmount !== null && auditFillAmount > 0) {
+          if (auditFillAmount !== null && auditFillAmount > 0 && validConsistentSide !== null) {
             filledWithFillAmountCount += 1;
             // 시장가(price === 0 또는 orderType === 'market')는 지정가 괴리 표본에서 제외
-            if (
-              orderPrice !== null &&
-              orderPrice > 0 &&
-              order.orderType !== 'market' &&
-              side !== null
-            ) {
+            if (orderPrice !== null && orderPrice > 0 && order.orderType !== 'market') {
               const avgFillPrice = auditFillAmount / filled;
               if (Number.isFinite(avgFillPrice) && avgFillPrice > 0) {
                 const deviationBps =
-                  side === 'buy'
+                  validConsistentSide === 'buy'
                     ? ((avgFillPrice - orderPrice) / orderPrice) * 10_000
                     : ((orderPrice - avgFillPrice) / orderPrice) * 10_000;
                 if (Number.isFinite(deviationBps)) {
@@ -907,44 +1225,9 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
   }
 }
 
-type SidecarClassification =
-  | { mode: 'sidecar_free' }
-  | { mode: 'active_wal_shm' }
-  | { mode: 'incomplete' }
-  | { mode: 'stat_error' }
-  | { mode: 'unsafe_sidecar' };
-
-function classifyDbSidecars(absDbPath: string): SidecarClassification {
-  const wal = safeLstatProbe(`${absDbPath}-wal`);
-  const shm = safeLstatProbe(`${absDbPath}-shm`);
-  const journal = safeLstatProbe(`${absDbPath}-journal`);
-
-  if (wal.kind === 'error' || shm.kind === 'error' || journal.kind === 'error') {
-    return { mode: 'stat_error' };
-  }
-  if (
-    (wal.kind === 'present' && (wal.isSymlink || !wal.isFile)) ||
-    (shm.kind === 'present' && (shm.isSymlink || !shm.isFile)) ||
-    (journal.kind === 'present' && (journal.isSymlink || !journal.isFile))
-  ) {
-    return { mode: 'unsafe_sidecar' };
-  }
-
-  const hasWal = wal.kind === 'present';
-  const hasShm = shm.kind === 'present';
-  const hasJournal = journal.kind === 'present';
-
-  if (!hasWal && !hasShm && !hasJournal) {
-    return { mode: 'sidecar_free' };
-  }
-  if (hasWal && hasShm && !hasJournal) {
-    return { mode: 'active_wal_shm' };
-  }
-  return { mode: 'incomplete' };
-}
-
 /**
- * `workspace.sqlite`에서 `/paper` 자율 모의매매 체결·마감 피드백을 사이드카 무생성 읽기 전용으로 집계해 반환한다.
+ * `workspace.sqlite`에서 `/paper` 자율 모의매매 체결·마감 피드백을
+ * 사이드카 0바이트 무생성 + 스냅샷 전후 지문 대조로 안전하게 집계해 반환한다.
  */
 export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedbackResponse {
   const rawWsPath = typeof options.workspaceDbPath === 'string' ? options.workspaceDbPath.trim() : '';
@@ -953,60 +1236,151 @@ export function readPaperFeedback(options: ReadPaperFeedbackOptions): PaperFeedb
   }
 
   const absDbPath = path.resolve(rawWsPath);
-  const mainProbe = safeLstatProbe(absDbPath);
-  if (mainProbe.kind === 'error') {
-    return makeErrorResponse('DB_STAT_FAILED');
-  }
-  if (mainProbe.kind === 'missing') {
-    return makeMissingResponse('DB_NOT_FOUND');
-  }
-  if (mainProbe.isSymlink || !mainProbe.isFile) {
-    return makeErrorResponse('UNSAFE_DB_FILE');
-  }
 
-  const sidecars = classifyDbSidecars(absDbPath);
-  if (sidecars.mode === 'stat_error') {
-    return makeErrorResponse('DB_STAT_FAILED');
-  }
-  if (sidecars.mode === 'unsafe_sidecar') {
-    return makeErrorResponse('UNSAFE_SIDECAR_FILE');
-  }
-  if (sidecars.mode === 'incomplete') {
-    return makeErrorResponse('INCOMPLETE_WAL_SIDECAR');
-  }
+  for (let attempt = 1; attempt <= MAX_SNAPSHOT_ATTEMPTS; attempt += 1) {
+    const before = captureDbFingerprint(absDbPath);
+    if (before.kind === 'missing') {
+      return makeMissingResponse(before.reason);
+    }
+    if (before.kind === 'error') {
+      return makeErrorResponse(before.reason);
+    }
+    if (before.kind === 'transient_race') {
+      if (attempt < MAX_SNAPSHOT_ATTEMPTS) continue;
+      return makeErrorResponse('DB_SNAPSHOT_CHANGED');
+    }
 
-  if (sidecars.mode === 'sidecar_free') {
-    // 완전 무사이드카 DB: 오직 ?immutable=1 + readOnly로만 열어 0바이트 사이드카 생성을 강제 차단
+    options.onAfterBeforeProbe?.(attempt, before.mode);
+
+    // 분기 A: 완전 무사이드카 DB → ?immutable=1 + readOnly로 읽고 사후 지문 일치 확인
+    if (before.mode === 'sidecar_free') {
+      let result: PaperFeedbackResponse;
+      try {
+        const immutableUri = `${pathToFileURL(absDbPath).href}?immutable=1`;
+        const db = new DatabaseSync(immutableUri, { readOnly: true });
+        result = readPaperFeedbackFromHandle(db);
+      } catch {
+        const recheck = captureDbFingerprint(absDbPath);
+        if (
+          attempt < MAX_SNAPSHOT_ATTEMPTS &&
+          (recheck.kind === 'transient_race' ||
+            (recheck.kind === 'ok' &&
+              (recheck.mode !== 'sidecar_free' ||
+                !isSameDbFingerprint(before.fingerprint, recheck.fingerprint))))
+        ) {
+          continue;
+        }
+        if (recheck.kind === 'error') {
+          return makeErrorResponse(recheck.reason);
+        }
+        return makeErrorResponse('DB_SNAPSHOT_CHANGED');
+      }
+
+      options.onBeforeAfterFingerprint?.(attempt, 'sidecar_free');
+      const after = captureDbFingerprint(absDbPath);
+      if (
+        after.kind === 'ok' &&
+        after.mode === 'sidecar_free' &&
+        isSameDbFingerprint(before.fingerprint, after.fingerprint)
+      ) {
+        return result;
+      }
+      // 읽기 도중 writer가 WAL 생성·커밋 → 오래된 스냅샷 폐기 후 1회 재시도
+      if (attempt < MAX_SNAPSHOT_ATTEMPTS) {
+        continue;
+      }
+      return makeErrorResponse('DB_SNAPSHOT_CHANGED');
+    }
+
+    // 분기 B: WAL+SHM 완비 활성 DB → liveDir에 SQLite를 직접 열지 않고 private 임시 디렉터리에 격리 복사 후 조회
+    const walFp = before.fingerprint.wal;
+    if (!walFp) {
+      return makeErrorResponse('INCOMPLETE_WAL_SIDECAR');
+    }
+    if (
+      before.fingerprint.main.size > BigInt(MAX_SNAPSHOT_DB_BYTES) ||
+      walFp.size > BigInt(MAX_SNAPSHOT_WAL_BYTES)
+    ) {
+      return makeErrorResponse('DB_SNAPSHOT_TOO_LARGE');
+    }
+
+    let snapDir: string;
     try {
-      const immutableUri = `${pathToFileURL(absDbPath).href}?immutable=1`;
-      const db = new DatabaseSync(immutableUri, { readOnly: true });
-      return readPaperFeedbackFromHandle(db);
+      snapDir = mkdtempSync(path.join(tmpdir(), 'gon-stock03-paper-fb-'));
     } catch {
-      // 실패 시 무단 readOnly 폴백 금지! 사이드카 재조회 결과 WAL+SHM 둘 다 새로 생긴 경우에만 1회 재시도
-      const recheck = classifyDbSidecars(absDbPath);
-      if (recheck.mode === 'active_wal_shm') {
-        try {
-          const retryDb = new DatabaseSync(absDbPath, { readOnly: true });
-          return readPaperFeedbackFromHandle(retryDb);
-        } catch {
-          return makeErrorResponse('DB_READ_FAILED');
+      return makeErrorResponse('DB_SNAPSHOT_TMP_FAILED');
+    }
+
+    let shouldRetry = false;
+    try {
+      const snapDbPath = path.join(snapDir, 'snapshot.sqlite');
+      const snapWalPath = `${snapDbPath}-wal`;
+
+      const mainCopy = copyFileBoundedNoFollow(
+        absDbPath,
+        snapDbPath,
+        before.fingerprint.main,
+        MAX_SNAPSHOT_DB_BYTES,
+      );
+      if (mainCopy.kind === 'too_large') {
+        return makeErrorResponse('DB_SNAPSHOT_TOO_LARGE');
+      }
+      if (mainCopy.kind === 'vanished' || mainCopy.kind === 'inode_mismatch') {
+        shouldRetry = true;
+      } else if (mainCopy.kind !== 'ok') {
+        return makeErrorResponse('DB_SNAPSHOT_COPY_FAILED');
+      }
+
+      if (!shouldRetry) {
+        const walCopy = copyFileBoundedNoFollow(
+          `${absDbPath}-wal`,
+          snapWalPath,
+          walFp,
+          MAX_SNAPSHOT_WAL_BYTES,
+        );
+        if (walCopy.kind === 'too_large') {
+          return makeErrorResponse('DB_SNAPSHOT_TOO_LARGE');
+        }
+        if (walCopy.kind === 'vanished' || walCopy.kind === 'inode_mismatch') {
+          // 마지막 writer가 정상 종료해 -wal이 사라진 경합 → 임시 디렉터리 정리 후 분기 A(?immutable=1)로 재시도
+          shouldRetry = true;
+        } else if (walCopy.kind !== 'ok') {
+          return makeErrorResponse('DB_SNAPSHOT_COPY_FAILED');
         }
       }
-      if (recheck.mode === 'stat_error') {
-        return makeErrorResponse('DB_STAT_FAILED');
+
+      if (!shouldRetry) {
+        options.onBeforeAfterFingerprint?.(attempt, 'active_wal_shm');
+        const after = captureDbFingerprint(absDbPath);
+        if (
+          after.kind !== 'ok' ||
+          after.mode !== 'active_wal_shm' ||
+          !isSameDbFingerprint(before.fingerprint, after.fingerprint)
+        ) {
+          shouldRetry = true;
+        } else {
+          // before === after 완전 일치: 임시 디렉터리의 격리 스냅샷을 열어 읽기 전용 쿼리 수행 (-shm은 임시 디렉터리 내부에서만 생성)
+          try {
+            const snapDb = new DatabaseSync(snapDbPath);
+            return readPaperFeedbackFromHandle(snapDb);
+          } catch {
+            return makeErrorResponse('DB_READ_FAILED');
+          }
+        }
       }
-      if (recheck.mode === 'incomplete') {
-        return makeErrorResponse('INCOMPLETE_WAL_SIDECAR');
+    } finally {
+      try {
+        rmSync(snapDir, { recursive: true, force: true });
+      } catch {
+        // 임시 디렉터리 정리 예외 무시
       }
-      return makeErrorResponse('DB_UNAVAILABLE_WITHOUT_SIDECARS');
     }
+
+    if (shouldRetry && attempt < MAX_SNAPSHOT_ATTEMPTS) {
+      continue;
+    }
+    return makeErrorResponse('DB_SNAPSHOT_CHANGED');
   }
 
-  // active_wal_shm: WAL+SHM 둘 다 완비된 활성 DB만 표준 readOnly 열기 허용
-  try {
-    const db = new DatabaseSync(absDbPath, { readOnly: true });
-    return readPaperFeedbackFromHandle(db);
-  } catch {
-    return makeErrorResponse('DB_READ_FAILED');
-  }
+  return makeErrorResponse('DB_SNAPSHOT_CHANGED');
 }

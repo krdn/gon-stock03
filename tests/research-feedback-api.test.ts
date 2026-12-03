@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -869,6 +870,407 @@ test('paper-feedback-reader: 사이드카 3분기 무생성 보장(-wal 단독/-
     assert.equal(latestAcctRes.summary?.daysObserved, 0, '과거 계정 마감 2건이 혼입되어서는 안 됩니다.');
     assert.equal(JSON.stringify(latestAcctRes).includes('acct-old-closes'), false);
     assert.equal(JSON.stringify(latestAcctRes).includes('acct-newer-claim'), false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[R3 Blocker 1] paper-feedback-reader: 활성 WAL 미체크포인트 격리 읽기 · writer 종료 경합 0사이드카 재시도 · immutable 중 WAL 커밋 오래된 스냅샷 폐기/차단', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-paper-feedback-r3-b1-'));
+  try {
+    // ① 활성 WAL writer가 wal_autocheckpoint=0으로 미체크포인트 행을 기록한 상태에서 격리 스냅샷 읽기 성공 + liveDir 추가 파일 0건
+    const liveDir1 = join(tmpDir, 'live1');
+    mkdirSync(liveDir1, { recursive: true });
+    const dbPath1 = join(liveDir1, 'workspace.sqlite');
+    const writer1 = new DatabaseSync(dbPath1);
+    writer1.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    createAutopilotTables(writer1);
+    writer1.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+
+    // 미체크포인트 행을 WAL에만 기록
+    writer1
+      .prepare(
+        'INSERT INTO autopilot_claims (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('sig-wal-1', 'req-wal-1', 'REAL_WAL_ACC', '2026-12-04', '005930', 'buy', 'entry', 500_000, 'accepted', '2026-12-04T01:00:00.000Z');
+    writer1
+      .prepare(
+        'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(
+        'REAL_WAL_ACC',
+        '2026-12-04',
+        JSON.stringify({
+          day: '2026-12-04',
+          completeness: 'complete',
+          closingEquity: 10_000_000,
+          pnlAmount: 120_000,
+          pnlPct: 1.2,
+          ordersCount: 1,
+          filledBuyCount: 1,
+          filledSellCount: 0,
+        }),
+        '2026-12-04T07:00:00.000Z',
+      );
+
+    try {
+      assert.equal(existsSync(`${dbPath1}-wal`), true);
+      assert.equal(existsSync(`${dbPath1}-shm`), true);
+      const filesBefore = readdirSync(liveDir1).sort();
+
+      const res1 = readPaperFeedback({ workspaceDbPath: dbPath1 });
+      assert.equal(res1.state, 'ok');
+      assert.equal(res1.accountCount, 1);
+      assert.equal(res1.summary?.claimsCount, 1, 'WAL 미체크포인트 claim이 격리 스냅샷에서 읽혀야 합니다.');
+      assert.equal(res1.summary?.daysObserved, 1, 'WAL 미체크포인트 daily_close가 격리 스냅샷에서 읽혀야 합니다.');
+      assert.deepEqual(readdirSync(liveDir1).sort(), filesBefore, 'liveDir에 추가 파일이 생성되어서는 안 됩니다.');
+    } finally {
+      writer1.close();
+    }
+
+    // ② 사이드카 확인 직후 writer 정상 종료(WAL/SHM 소멸) 경합 → liveDir에 -wal/-shm 0건 생성 + 분기 A 재시도 정상 성공
+    const liveDir2 = join(tmpDir, 'live2');
+    mkdirSync(liveDir2, { recursive: true });
+    const dbPath2 = join(liveDir2, 'workspace.sqlite');
+    const writer2 = new DatabaseSync(dbPath2);
+    writer2.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    createAutopilotTables(writer2);
+    writer2
+      .prepare(
+        'INSERT INTO autopilot_claims (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('sig-race-close', 'req-race-close', 'REAL_RACE_ACC', '2026-12-04', '005930', 'buy', 'entry', 300_000, 'filled', '2026-12-04T02:00:00.000Z');
+
+    let writer2Closed = false;
+    const seenModes2: string[] = [];
+    try {
+      const res2 = readPaperFeedback({
+        workspaceDbPath: dbPath2,
+        onAfterBeforeProbe(attempt, mode) {
+          seenModes2.push(`${attempt}:${mode}`);
+          if (attempt === 1 && mode === 'active_wal_shm' && !writer2Closed) {
+            writer2Closed = true;
+            writer2.close();
+          }
+        },
+      });
+      assert.equal(res2.state, 'ok');
+      assert.equal(res2.summary?.claimsCount, 1);
+      assert.deepEqual(seenModes2, ['1:active_wal_shm', '2:sidecar_free']);
+      assert.equal(existsSync(`${dbPath2}-wal`), false, 'writer 종료 경합 후 liveDir에 -wal이 재생성되어서는 안 됩니다.');
+      assert.equal(existsSync(`${dbPath2}-shm`), false, 'writer 종료 경합 후 liveDir에 -shm이 재생성되어서는 안 됩니다.');
+    } finally {
+      if (!writer2Closed) writer2.close();
+    }
+
+    // ③-a ?immutable=1 읽기 직후 writer가 WAL을 생성·커밋한 경합 → 오래된 스냅샷(1일) 폐기 후 재시도하여 최신 스냅샷(2일) 반환
+    const liveDir3 = join(tmpDir, 'live3');
+    mkdirSync(liveDir3, { recursive: true });
+    const dbPath3 = join(liveDir3, 'workspace.sqlite');
+    {
+      const initDb = new DatabaseSync(dbPath3);
+      createAutopilotTables(initDb);
+      initDb
+        .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+        .run(
+          'REAL_IMMUT_ACC',
+          '2026-12-01',
+          JSON.stringify({ day: '2026-12-01', completeness: 'complete', closingEquity: 10_000_000, pnlAmount: 100_000, pnlPct: 1.0, ordersCount: 1, filledBuyCount: 1, filledSellCount: 0 }),
+          '2026-12-01T07:00:00.000Z',
+        );
+      initDb.close();
+    }
+
+    const writer3Holder: { db: DatabaseSync | null } = { db: null };
+    try {
+      const res3 = readPaperFeedback({
+        workspaceDbPath: dbPath3,
+        onBeforeAfterFingerprint(attempt, mode) {
+          if (attempt === 1 && mode === 'sidecar_free' && !writer3Holder.db) {
+            const w = new DatabaseSync(dbPath3);
+            writer3Holder.db = w;
+            w.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+            w.prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+              .run(
+                'REAL_IMMUT_ACC',
+                '2026-12-02',
+                JSON.stringify({ day: '2026-12-02', completeness: 'complete', closingEquity: 10_200_000, pnlAmount: 200_000, pnlPct: 2.0, ordersCount: 1, filledBuyCount: 1, filledSellCount: 0 }),
+                '2026-12-02T07:00:00.000Z',
+              );
+          }
+        },
+      });
+      assert.equal(res3.state, 'ok');
+      assert.equal(res3.summary?.daysObserved, 2, '오래된 immutable 1일 스냅샷 대신 최신 2일 스냅샷을 반환해야 합니다.');
+    } finally {
+      writer3Holder.db?.close();
+    }
+
+    // ③-b 재시도 중에도 쓰기가 지속되면 오래된 스냅샷 200 대신 state:'error'(DB_SNAPSHOT_CHANGED) 반환
+    const liveDir4 = join(tmpDir, 'live4');
+    mkdirSync(liveDir4, { recursive: true });
+    const dbPath4 = join(liveDir4, 'workspace.sqlite');
+    {
+      const initDb = new DatabaseSync(dbPath4);
+      createAutopilotTables(initDb);
+      initDb
+        .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+        .run(
+          'REAL_CHURN_ACC',
+          '2026-12-01',
+          JSON.stringify({ day: '2026-12-01', completeness: 'complete', closingEquity: 10_000_000, pnlAmount: 0, pnlPct: 0, ordersCount: 0, filledBuyCount: 0, filledSellCount: 0 }),
+          '2026-12-01T07:00:00.000Z',
+        );
+      initDb.close();
+    }
+    const churnHolder: { db: DatabaseSync | null } = { db: null };
+    try {
+      const res4 = readPaperFeedback({
+        workspaceDbPath: dbPath4,
+        onBeforeAfterFingerprint(attempt) {
+          if (!churnHolder.db) {
+            const w = new DatabaseSync(dbPath4);
+            churnHolder.db = w;
+            w.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+          }
+          churnHolder.db
+            .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+            .run(
+              'REAL_CHURN_ACC',
+              `2026-12-0${attempt + 1}`,
+              JSON.stringify({ day: `2026-12-0${attempt + 1}`, completeness: 'complete', closingEquity: 10_000_000 + attempt * 10_000, pnlAmount: 10_000, pnlPct: 0.1, ordersCount: 0, filledBuyCount: 0, filledSellCount: 0 }),
+              `2026-12-0${attempt + 1}T07:00:00.000Z`,
+            );
+        },
+      });
+      assert.equal(res4.state, 'error');
+      assert.equal(res4.reason, 'DB_SNAPSHOT_CHANGED');
+      assert.equal(res4.summary, null);
+    } finally {
+      churnHolder.db?.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[R3 Blocker 2] autopilot-status-reader: 정규식 통과 비화이트리스트 합성 코드(errorCode·datasetReason·step2SkippedReason·primaryReason) 원문 전면 차단 및 UNKNOWN_ERROR_CODE 정규화', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-autopilot-r3-b2-'));
+  const workspaceDbPath = join(tmpDir, 'workspace.sqlite');
+  const reportPath = join(tmpDir, AUTOPILOT_REPORT_FILENAME);
+  const fixedNow = Date.parse('2026-12-03T12:00:00.000Z');
+  const SYNTHETIC_LEAK = 'SYNTHETIC_LEAK_TOKEN_XYZ_999';
+
+  try {
+    writeFileSync(
+      reportPath,
+      JSON.stringify(
+        buildValidAutopilotReport({
+          status: 'FAILED',
+          errorCode: SYNTHETIC_LEAK,
+          datasetReason: SYNTHETIC_LEAK,
+          step2SkippedReason: SYNTHETIC_LEAK,
+          candidateRegistered: {
+            id: 'cand-r3',
+            genomeId: '3'.repeat(64),
+            eligible: false,
+            primaryReason: SYNTHETIC_LEAK,
+            reused: false,
+          },
+          exitCode: 1,
+        }),
+      ),
+      'utf8',
+    );
+
+    const res = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
+    assert.equal(res.state, 'ok');
+    assert.ok(res.report);
+    assert.equal(res.report.errorCode, 'UNKNOWN_ERROR_CODE');
+    assert.equal(res.report.datasetReason, null);
+    assert.equal(res.report.step2SkippedReason, null);
+    assert.equal(res.report.candidateRegistered?.primaryReason, null);
+    assert.match(res.report.summaryMessage, /미분류 오류 코드/);
+    assert.equal(
+      JSON.stringify(res).includes(SYNTHETIC_LEAK),
+      false,
+      '화이트리스트에 없는 합성 코드가 DTO 또는 summaryMessage에 노출되어서는 안 됩니다.',
+    );
+
+    // 반대로 화이트리스트에 등재된 공식 코드는 정확히 유지됨을 대조 검증
+    writeFileSync(
+      reportPath,
+      JSON.stringify(
+        buildValidAutopilotReport({
+          status: 'FAILED',
+          errorCode: 'HTTP_503',
+          exitCode: 1,
+        }),
+      ),
+      'utf8',
+    );
+    const officialRes = readAutopilotStatus({ workspaceDbPath, nowMs: fixedNow });
+    assert.equal(officialRes.state, 'ok');
+    assert.equal(officialRes.report?.errorCode, 'HTTP_503');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('[R3 Major 1] paper-feedback-reader: 손상된 paper_orders.body 누락/비정상/불일치 side를 claim.side로 보충하지 않고 괴리 표본 및 커버리지에서 제외한다', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-paper-feedback-r3-m1-'));
+  const dbPath = join(tmpDir, 'workspace.sqlite');
+
+  try {
+    const db = new DatabaseSync(dbPath);
+    createAutopilotTables(db);
+
+    const badOrders: Array<{ reqId: string; brokerId: string; orderSide: unknown }> = [
+      { reqId: 'req-missing-side', brokerId: '00002001', orderSide: undefined },
+      { reqId: 'req-invalid-side', brokerId: '00002002', orderSide: 'invalid' },
+      { reqId: 'req-mismatch-side', brokerId: '00002003', orderSide: 'sell' },
+    ];
+
+    for (const item of badOrders) {
+      db.prepare(
+        'INSERT INTO autopilot_claims (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        `sig-${item.reqId}`,
+        item.reqId,
+        'REAL_SIDE_ACC',
+        '2026-12-04',
+        '005930',
+        'buy',
+        'entry',
+        500_000,
+        'filled',
+        '2026-12-04T01:00:00.000Z',
+      );
+      const bodyObj: Record<string, unknown> = {
+        requestId: item.reqId,
+        code: '005930',
+        qty: 10,
+        price: 50_000,
+        filled: 10,
+        remaining: 0,
+        status: 'filled',
+        tradeDate: '20261204',
+        brokerId: item.brokerId,
+        organization: '91252',
+      };
+      if (item.orderSide !== undefined) {
+        bodyObj.side = item.orderSide;
+      }
+      db.prepare('INSERT INTO paper_orders (request_id, body) VALUES (?, ?)').run(
+        item.reqId,
+        JSON.stringify(bodyObj),
+      );
+      db.prepare('INSERT INTO paper_audit (id, request_id, body) VALUES (?, ?, ?)').run(
+        `aud-${item.reqId}`,
+        item.reqId,
+        JSON.stringify({
+          id: `aud-${item.reqId}`,
+          requestId: item.reqId,
+          at: '2026-12-04T01:05:00.000Z',
+          actor: 'system',
+          action: 'reconcile',
+          before: 'accepted',
+          after: 'filled',
+          evidence: {
+            observedAt: '2026-12-04T01:05:00.000Z',
+            tradeDate: '20261204',
+            orders: [
+              {
+                brokerId: item.brokerId,
+                organization: '91252',
+                date: '20261204',
+                code: '005930',
+                side: 'buy',
+                qty: 10,
+                price: 50_000,
+                filled: 10,
+                remaining: 0,
+                fillAmount: 501_000,
+              },
+            ],
+            balance: { cash: 5_000_000, totalEquity: 10_000_000, positions: [] },
+          },
+        }),
+      );
+    }
+    db.close();
+
+    const res = readPaperFeedback({ workspaceDbPath: dbPath });
+    assert.equal(res.state, 'ok');
+    assert.equal(res.summary?.filledOrdersCount, 3);
+    assert.equal(res.summary?.limitDeviationSampleCount, 0);
+    assert.equal(res.summary?.avgLimitDeviationBps, null);
+    assert.equal(res.summary?.fillAmountCoverageRate, 0);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("[R3 Major 2] paper-feedback-reader: 비계정 센티널 키 'unconfigured' 배제 — 최신 unconfigured 이벤트가 유효 계정을 밀어내지 않으며 단독 존재 시 empty 반환", () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-paper-feedback-r3-m2-'));
+  const mixedDbPath = join(tmpDir, 'mixed.sqlite');
+  const unconfiguredOnlyDbPath = join(tmpDir, 'unconfigured-only.sqlite');
+
+  try {
+    // 1) 유효 계정 REAL_ACC_01(체결 1건 + 100→0 낙폭) + 더 최신 타임스탬프의 unconfigured 이벤트
+    {
+      const db = new DatabaseSync(mixedDbPath);
+      createAutopilotTables(db);
+      db.prepare(
+        'INSERT INTO autopilot_claims (signal_key, request_id, account, day, code, side, intent, reserved_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run('sig-real-1', 'req-real-1', 'REAL_ACC_01', '2026-12-02', '005930', 'buy', 'entry', 500_000, 'filled', '2026-12-02T01:00:00.000Z');
+      db.prepare(
+        'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+      ).run(
+        'REAL_ACC_01',
+        '2026-12-01',
+        JSON.stringify({ day: '2026-12-01', completeness: 'complete', closingEquity: 100, pnlAmount: 0, pnlPct: 0, ordersCount: 0, filledBuyCount: 0, filledSellCount: 0 }),
+        '2026-12-01T07:00:00.000Z',
+      );
+      db.prepare(
+        'INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)',
+      ).run(
+        'REAL_ACC_01',
+        '2026-12-02',
+        JSON.stringify({ day: '2026-12-02', completeness: 'complete', closingEquity: 0, pnlAmount: -100, pnlPct: -100, ordersCount: 1, filledBuyCount: 0, filledSellCount: 1 }),
+        '2026-12-02T07:00:00.000Z',
+      );
+      // 더 최신 시각의 'unconfigured' / 'UNCONFIGURED' / 공백 센티널 이벤트
+      db.prepare(
+        'INSERT INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)',
+      ).run('ev-unconf-1', 'unconfigured', '2026-12-04', '2026-12-04T09:00:00.000Z', JSON.stringify({ id: 'ev-unconf-1', kind: 'disarmed' }));
+      db.prepare(
+        'INSERT INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)',
+      ).run('ev-unconf-2', 'UNCONFIGURED', '2026-12-04', '2026-12-04T09:01:00.000Z', JSON.stringify({ id: 'ev-unconf-2', kind: 'disarmed' }));
+      db.close();
+    }
+
+    const mixedRes = readPaperFeedback({ workspaceDbPath: mixedDbPath });
+    assert.equal(mixedRes.state, 'ok');
+    assert.equal(mixedRes.accountCount, 1, "'unconfigured' 센티널은 accountCount에 포함되지 않아야 합니다.");
+    assert.equal(mixedRes.summary?.claimsCount, 1);
+    assert.equal(mixedRes.summary?.observedPeakToTroughDrawdownPct, 100);
+    assert.equal(JSON.stringify(mixedRes).includes('REAL_ACC_01'), false);
+
+    // 2) 'unconfigured' 이벤트만 존재하는 원장 → state === 'empty', accountCount === 0
+    {
+      const db = new DatabaseSync(unconfiguredOnlyDbPath);
+      createAutopilotTables(db);
+      db.prepare(
+        'INSERT INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)',
+      ).run('ev-only-unconf', 'unconfigured', '2026-12-04', '2026-12-04T09:00:00.000Z', JSON.stringify({ id: 'ev-only-unconf', kind: 'disarmed' }));
+      db.close();
+    }
+
+    const onlyUnconfRes = readPaperFeedback({ workspaceDbPath: unconfiguredOnlyDbPath });
+    assert.equal(onlyUnconfRes.state, 'empty');
+    assert.equal(onlyUnconfRes.accountCount, 0);
+    assert.equal(onlyUnconfRes.summary, null);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

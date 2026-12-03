@@ -6,8 +6,10 @@
  * - `lstatSync` 선차단 → `openSync(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` → `fstatSync(fd)` → `readSync(fd)`(정확히 1 MiB+1 상한) →
  *   닫기 전/후 `(dev, ino)` 재대조 단일 fd 하드닝 읽기를 강제한다.
  * - `scripts/research-autopilot.ts`를 import하지 않고 독립 엄격 스키마(`research-autopilot-report/1`)를 검증하며,
- *   원문 자유 문자열(`detail`, `notes`, `errorMessage`, `baseUrl`, `campaignCheckpoints`, `registeredCandidates`)은 일절 노출하지 않고
- *   화이트리스트 코드로부터 서버가 직접 조립한 정형 요약(`summaryMessage`)만 반환한다.
+ *   `status`, `errorCode`, `datasetReason`, `step2SkippedReason`, `candidateRegistered.primaryReason`을 모두
+ *   닫힌 화이트리스트 집합(`ReadonlySet<string>`)으로 제한한다(임의 정규식 통과 금지).
+ * - 화이트리스트에 없는 `errorCode`는 원문을 절대 통과시키지 않고 고정 센티널 `'UNKNOWN_ERROR_CODE'`로 치환하며,
+ *   `summaryMessage` 역시 고정 한국어 템플릿만 조합해 임의 JSON 문자열 보간 0건을 보장한다.
  * - `generatedAt`이 현재 시각 대비 5분 초과 미래 시각이면 `state: 'error'`(`FUTURE_GENERATED_AT`)로 거부한다.
  */
 import {
@@ -27,16 +29,16 @@ export const AUTOPILOT_REPORT_MAX_BYTES = 1_048_576; // 1 MiB
 export const AUTOPILOT_STALE_AFTER_DAYS = 10 as const;
 export const AUTOPILOT_STALE_AFTER_MS = AUTOPILOT_STALE_AFTER_DAYS * 86_400_000; // 864,000,000ms
 export const AUTOPILOT_MAX_FUTURE_SKEW_MS = 5 * 60_000; // 5분 초과 미래 시각 차단
+export const UNKNOWN_AUTOPILOT_ERROR_CODE = 'UNKNOWN_ERROR_CODE' as const;
 
 const READ_CHUNK_BYTES = 65_536;
 
 const WEEK_KEY_RE = /^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])$/;
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
-const SAFE_UPPER_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 const SAFE_HEX_HASH_RE = /^[A-Fa-f0-9]{8,128}$/;
 const SAFE_ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 
-const ALLOWED_AUTOPILOT_STATUSES = [
+export const ALLOWED_AUTOPILOT_STATUSES = [
   'IN_PROGRESS',
   'COMPLETED',
   'DRY_RUN_OK',
@@ -54,7 +56,7 @@ const ALLOWED_AUTOPILOT_STATUSES = [
   'FAILED',
 ] as const;
 
-const ALLOWED_DATASET_REASONS = [
+export const ALLOWED_DATASET_REASONS = [
   'AUTO_SELECTED_OBSERVED_SUFFICIENT',
   'OBSERVED_INSUFFICIENT_TRADING_DAYS_NO_SYNTHETIC_FALLBACK',
   'EXPLICIT_OBSERVED_INSUFFICIENT_TRADING_DAYS',
@@ -62,8 +64,129 @@ const ALLOWED_DATASET_REASONS = [
   'EXPLICIT_SYNTHETIC_BENCHMARK',
 ] as const;
 
-const ALLOWED_STEP2_SKIPPED_REASONS = [
+export const ALLOWED_STEP2_SKIPPED_REASONS = [
   'TRIAL_BUDGET_REMAINING_INSUFFICIENT',
+] as const;
+
+export const ALLOWED_PROMOTION_REJECTION_CODES = [
+  'SYNTHETIC_NOT_PROMOTABLE',
+  'RAW_NOT_PROMOTABLE',
+  'DEMO_FIXTURE_NOT_PROMOTABLE',
+  'UNSUPPORTED_DATASET_KIND',
+  'INVALID_SPLIT_COUNTS',
+  'INVALID_THRESHOLD',
+  'INVALID_METRIC_RANGE',
+  'INVALID_TRIAL_COUNTS',
+  'INSUFFICIENT_DATA',
+  'INSUFFICIENT_FOR_PROMOTION',
+  'MISSING_RAW_EXECUTION_BASIS',
+  'HALTED_BLOCKED',
+  'LOW_DSR_CUMULATIVE',
+  'LOW_OOS_POSITIVE_FOLD_RATIO',
+  'MIN_ROUND_TRIPS',
+  'MIN_TRADE_DAYS',
+  'MIN_EXPOSURE',
+  'FAILED_2X_COST_STRESS',
+  'HARD_GATES_FAILED',
+] as const;
+
+/**
+ * `scripts/research-autopilot.ts` 및 `/api/research/*`에서 실제로 생성 가능한 오류 코드 닫힌 집합.
+ * 목록 외 임의 문자열은 정규식 일치 여부와 무관하게 `'UNKNOWN_ERROR_CODE'`로 정규화한다.
+ */
+export const ALLOWED_AUTOPILOT_ERROR_CODES = [
+  // scripts/research-autopilot.ts 런타임 · 체크포인트 · 락 · CLI 코드
+  'SERVER_UNAVAILABLE',
+  'REQUEST_FAILED',
+  'AUTOPILOT_RUNTIME_ERROR',
+  'AUTOPILOT_ERROR',
+  'AUTOPILOT_LOCK_HELD',
+  'ARENA_CANCELLED',
+  'ARENA_INCOMPLETE_STEP_LIMIT',
+  'RUN_FAILED',
+  'RUN_CANCELLED',
+  'RUN_PAUSED',
+  'RUN_QUEUED',
+  'RUN_RUNNING',
+  'CHECKPOINT_READ_ERROR',
+  'CHECKPOINT_INVALID_JSON',
+  'CHECKPOINT_INVALID_SCHEMA',
+  'CHECKPOINT_SYMLINK_REJECTED',
+  'INVALID_BASE_URL',
+  'FORBIDDEN_PROTOCOL',
+  'FORBIDDEN_CREDENTIALS',
+  'FORBIDDEN_HOST',
+  'INVALID_PORT',
+  'FORBIDDEN_PORT',
+  'INVALID_BASE_URL_PATH',
+  'FORBIDDEN_ENDPOINT',
+  'FORBIDDEN_QUERY',
+  'INVALID_IDENTIFIER',
+  'FORBIDDEN_FILE_PATH',
+  'FORBIDDEN_PROTECTED_PATH',
+  'INVALID_LOCK_FILENAME',
+  'INVALID_REPORT_FILENAME',
+  'FORBIDDEN_SYMLINK_PATH',
+  'FORBIDDEN_FILE_TYPE',
+  'SAME_LOCK_AND_REPORT_PATH',
+  'MISSING_ARG_VALUE',
+  'INVALID_DATASET',
+  'FORBIDDEN_DEEP_BUDGET',
+  'INVALID_BUDGET',
+  'INVALID_MAX_TRIALS',
+  'INVALID_WEEK_KEY',
+  'INVALID_TIMEOUT',
+  'UNKNOWN_ARG',
+  'EXPLICIT_OBSERVED_INSUFFICIENT_TRADING_DAYS',
+  // server/research/* 공식 HTTP 오류 코드
+  'CONCURRENCY_LIMIT_EXCEEDED',
+  'REVISION_CONFLICT',
+  'IDEMPOTENCY_HASH_MISMATCH',
+  'RISK_HALTED',
+  'HALTED_BLOCKED',
+  'RESEARCH_SERVICE_UNAVAILABLE',
+  'SERVICE_CLOSING',
+  'SERVICE_DISPOSED',
+  'RESEARCH_INTERNAL_ERROR',
+  'RESEARCH_ROUTE_NOT_FOUND',
+  'DATASET_UNIVERSE_MISMATCH',
+  'INVALID_DATASET_ID',
+  'RUN_NOT_FOUND',
+  'GENOME_NOT_FOUND',
+  'ARENA_NOT_FOUND',
+  'METHOD_NOT_ALLOWED',
+  'INVALID_INPUT',
+  'INVALID_JSON',
+  'INVALID_QUERY',
+  'UNKNOWN_QUERY_PARAM',
+  'DUPLICATE_QUERY_PARAM',
+  'TIMEOUT',
+  'WORKER_TIMEOUT',
+  'WORKER_CRASHED',
+  'INTERRUPTED_REQUIRES_VERIFY',
+  // Node POSIX 체크포인트 파일 errno 코드
+  'ENOENT',
+  'EACCES',
+  'EPERM',
+  'EIO',
+  'EISDIR',
+  // scripts/research-autopilot.ts HTTP_${status} 폴백 코드
+  'HTTP_400',
+  'HTTP_401',
+  'HTTP_403',
+  'HTTP_404',
+  'HTTP_405',
+  'HTTP_408',
+  'HTTP_409',
+  'HTTP_410',
+  'HTTP_422',
+  'HTTP_429',
+  'HTTP_500',
+  'HTTP_502',
+  'HTTP_503',
+  'HTTP_504',
+  // 미분류 센티널
+  UNKNOWN_AUTOPILOT_ERROR_CODE,
 ] as const;
 
 const ALLOWED_STATUS_SET: ReadonlySet<string> = new Set(ALLOWED_AUTOPILOT_STATUSES);
@@ -74,10 +197,16 @@ const ALLOWED_DATASET_IDS: ReadonlySet<string> = new Set([
 const ALLOWED_BUDGETS: ReadonlySet<string> = new Set(['quick', 'standard']);
 const ALLOWED_DATASET_REASON_SET: ReadonlySet<string> = new Set(ALLOWED_DATASET_REASONS);
 const ALLOWED_STEP2_SKIPPED_SET: ReadonlySet<string> = new Set(ALLOWED_STEP2_SKIPPED_REASONS);
+const ALLOWED_ERROR_CODE_SET: ReadonlySet<string> = new Set(ALLOWED_AUTOPILOT_ERROR_CODES);
+const ALLOWED_PROMOTION_REJECTION_SET: ReadonlySet<string> = new Set(
+  ALLOWED_PROMOTION_REJECTION_CODES,
+);
 
 export type AutopilotReportStatus = (typeof ALLOWED_AUTOPILOT_STATUSES)[number];
 export type AutopilotDatasetReason = (typeof ALLOWED_DATASET_REASONS)[number];
 export type AutopilotStep2SkippedReason = (typeof ALLOWED_STEP2_SKIPPED_REASONS)[number];
+export type AutopilotErrorCode = (typeof ALLOWED_AUTOPILOT_ERROR_CODES)[number];
+export type AutopilotPromotionReason = (typeof ALLOWED_PROMOTION_REJECTION_CODES)[number];
 export type AutopilotStatusState = 'ok' | 'missing' | 'stale' | 'error';
 export type AutopilotReadProbeStage = 'before_open' | 'after_open' | 'after_read' | 'after_close';
 
@@ -122,7 +251,7 @@ export interface AutopilotStatusReportDto {
   generatedAt: string;
   status: AutopilotReportStatus;
   summaryMessage: string;
-  errorCode: string | null;
+  errorCode: AutopilotErrorCode | null;
   datasetId: 'synthetic-regime-benchmark' | 'observed-daily-local' | null;
   datasetReason: AutopilotDatasetReason | null;
   budget: 'quick' | 'standard';
@@ -154,7 +283,7 @@ export interface AutopilotStatusReportDto {
     id: string;
     genomeId: string;
     eligible: boolean;
-    primaryReason: string | null;
+    primaryReason: AutopilotPromotionReason | null;
     reused: boolean;
   } | null;
 }
@@ -192,15 +321,6 @@ function toSafeIdOrNull(value: unknown): string | null {
   return trimmed;
 }
 
-function toSafeUpperCodeOrNull(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!SAFE_UPPER_CODE_RE.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
-}
-
 function toSafeHashOrNull(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -208,6 +328,32 @@ function toSafeHashOrNull(value: unknown): string | null {
     return null;
   }
   return trimmed;
+}
+
+/**
+ * `errorCode`를 닫힌 화이트리스트 집합(`ALLOWED_ERROR_CODE_SET`)으로 엄격 정규화한다.
+ * - `null`/`undefined`/빈 문자열 → `null`
+ * - 화이트리스트 일치 → 해당 코드 반환
+ * - 화이트리스트 미포함 임의 값(정규식 통과 문자열 포함) → `'UNKNOWN_ERROR_CODE'`
+ */
+function normalizeAllowlistedErrorCode(value: unknown): AutopilotErrorCode | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') return UNKNOWN_AUTOPILOT_ERROR_CODE;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (ALLOWED_ERROR_CODE_SET.has(trimmed)) {
+    return trimmed as AutopilotErrorCode;
+  }
+  return UNKNOWN_AUTOPILOT_ERROR_CODE;
+}
+
+function normalizeAllowlistedPromotionReason(value: unknown): AutopilotPromotionReason | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (ALLOWED_PROMOTION_REJECTION_SET.has(trimmed)) {
+    return trimmed as AutopilotPromotionReason;
+  }
+  return null;
 }
 
 function toFiniteNumberOrNull(value: unknown): number | null {
@@ -272,13 +418,13 @@ function getErrnoCode(err: unknown): string {
 }
 
 /**
- * 화이트리스트 코드만 사용해 안전한 정형 한국어 요약 문장을 서버가 직접 조립한다.
- * 파일 원문의 자유 텍스트(`detail`, `notes`, `errorMessage`)는 단 1바이트도 참조하지 않는다.
+ * 닫힌 화이트리스트 코드에 매핑된 고정 한국어 템플릿만 조합해 안전한 요약 문장을 조립한다.
+ * 리포트 JSON의 임의 문자열은 단 1바이트도 보간하지 않는다.
  */
 function buildStructuredSummaryMessage(input: {
   status: AutopilotReportStatus;
   datasetReason: AutopilotDatasetReason | null;
-  errorCode: string | null;
+  errorCode: AutopilotErrorCode | null;
   step2SkippedReason: AutopilotStep2SkippedReason | null;
   dryRun: boolean;
   observedReadiness: {
@@ -303,7 +449,11 @@ function buildStructuredSummaryMessage(input: {
     parts.push(STEP2_SKIPPED_SUMMARY_LABELS[input.step2SkippedReason]);
   }
   if (input.errorCode) {
-    parts.push(`코드 ${input.errorCode}`);
+    parts.push(
+      input.errorCode === UNKNOWN_AUTOPILOT_ERROR_CODE
+        ? '미분류 오류 코드'
+        : `오류 코드 ${input.errorCode}`,
+    );
   }
   return parts.join(' · ');
 }
@@ -508,8 +658,7 @@ function readHardenedAutopilotReportFile(
 }
 
 /**
- * 독립 엄격 스키마(`research-autopilot-report/1`)를 검증하고 구조화된 화이트리스트 필드만 추출한다.
- * `detail`, `notes`, `baseUrl`, `errorMessage`, `campaignCheckpoints`, `registeredCandidates` 등 자유/내부 필드는 절대 복사하지 않는다.
+ * 독립 엄격 스키마(`research-autopilot-report/1`)를 검증하고 닫힌 화이트리스트 필드만 추출한다.
  */
 function parseAndValidateAutopilotReport(
   raw: Record<string, unknown>,
@@ -562,11 +711,13 @@ function parseAndValidateAutopilotReport(
   }
 
   const datasetReasonRaw = typeof raw.datasetReason === 'string' ? raw.datasetReason.trim() : '';
-  const datasetReason: AutopilotDatasetReason | null = ALLOWED_DATASET_REASON_SET.has(datasetReasonRaw)
+  const datasetReason: AutopilotDatasetReason | null = ALLOWED_DATASET_REASON_SET.has(
+    datasetReasonRaw,
+  )
     ? (datasetReasonRaw as AutopilotDatasetReason)
     : null;
 
-  const errorCode = toSafeUpperCodeOrNull(raw.errorCode);
+  const errorCode = normalizeAllowlistedErrorCode(raw.errorCode);
 
   const step2Raw =
     typeof raw.step2SkippedReason === 'string' ? raw.step2SkippedReason.trim() : '';
@@ -624,7 +775,7 @@ function parseAndValidateAutopilotReport(
         id: candId,
         genomeId: candGenomeId,
         eligible: raw.candidateRegistered.eligible,
-        primaryReason: toSafeUpperCodeOrNull(raw.candidateRegistered.primaryReason),
+        primaryReason: normalizeAllowlistedPromotionReason(raw.candidateRegistered.primaryReason),
         reused:
           typeof raw.candidateRegistered.reused === 'boolean'
             ? raw.candidateRegistered.reused
