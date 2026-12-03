@@ -1484,3 +1484,466 @@
     padding: 12px;
   }
 }
+
+/* ============================================================================
+ * 전용 작업 진행과정 · 수동 재현 가이드 · 정기 자동화 영역 (PlaybookGuideSection / PlaybookMiniBar)
+ * ============================================================================ */
+
+.sv2-playbook-guide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  border-color: #cde0db;
+  background: linear-gradient(180deg, #f8fcfb 0%, #ffffff 36%);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-playbook-guide > *,
+.sv2-pb-block,
+.sv2-pb-block > *,
+.sv2-pb-stages > *,
+.sv2-pb-live-metrics > *,
+.sv2-pb-manual-grid > *,
+.sv2-pb-manual-card,
+.sv2-pb-manual-card > *,
+.sv2-pb-collapsible,
+.sv2-pb-collapsible-body,
+.sv2-pb-cli-card,
+.sv2-pb-cli-card > *,
+.sv2-playbook-mini-bar,
+.sv2-playbook-mini-bar > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sv2-pb-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.sv2-pb-title-group {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sv2-pb-title-group h2 {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--navy);
+  line-height: 1.35;
+}
+
+.sv2-pb-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.sv2-pb-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.sv2-pb-block-head h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.sv2-pb-stages {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sv2-pb-stage-card {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid #e1e9ed;
+  background: #ffffff;
+}
+
+.sv2-pb-stage-card.status-done {
+  border-color: #b7dbd1;
+  background: #eff8f5;
+}
+
+.sv2-pb-stage-card.status-in_progress {
+  border-color: #ebd1a0;
+  background: #fffaf0;
+}
+
+.sv2-pb-stage-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sv2-pb-stage-title {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sv2-pb-stage-title strong {
+  font-size: 12px;
+  color: var(--navy);
+  line-height: 1.4;
+}
+
+.sv2-pb-icon-amber {
+  color: #9c6216;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.sv2-pb-icon-muted {
+  color: #8b9aa4;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.sv2-pb-note-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.sv2-pb-live-metrics {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sv2-pb-live-metrics > div {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid #e4ecef;
+  background: #ffffff;
+  display: grid;
+  gap: 3px;
+}
+
+.sv2-pb-live-metrics dt {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.sv2-pb-live-metrics dd {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.sv2-pb-autopilot-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #dfe8ec;
+  background: #ffffff;
+}
+
+.sv2-pb-autopilot-status-text {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.sv2-pb-autopilot-status-text strong {
+  font-size: 12px;
+  color: var(--navy);
+}
+
+.sv2-pb-manual-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sv2-pb-manual-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid #e1e9ed;
+  background: #ffffff;
+}
+
+.sv2-pb-manual-head {
+  display: grid;
+  gap: 4px;
+}
+
+.sv2-pb-manual-head strong {
+  font-size: 13px;
+  color: var(--navy);
+  line-height: 1.4;
+}
+
+.sv2-pb-step-details {
+  border-top: 1px solid #ebf0f3;
+  padding-top: 8px;
+}
+
+.sv2-pb-summary {
+  cursor: pointer;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--teal);
+  list-style: none;
+}
+
+.sv2-pb-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sv2-pb-summary::after {
+  content: '▾';
+  font-size: 12px;
+  color: var(--muted);
+  margin-left: auto;
+}
+
+details[open] > .sv2-pb-summary::after {
+  content: '▴';
+}
+
+.sv2-pb-action-list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: #31434f;
+  line-height: 1.5;
+}
+
+.sv2-pb-criteria {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f5f9f8;
+  border: 1px solid #dce9e5;
+  font-size: 11px;
+  color: #214a44;
+  line-height: 1.5;
+}
+
+.sv2-pb-btn,
+.sv2-pb-mini-btn {
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.sv2-pb-collapsible {
+  border: 1px solid #dce6ea;
+  border-radius: 9px;
+  background: #ffffff;
+  padding: 4px 12px;
+}
+
+.sv2-pb-collapsible-summary {
+  padding: 4px 0;
+  color: var(--navy);
+}
+
+.sv2-pb-summary-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sv2-pb-collapsible-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px 0 12px;
+  border-top: 1px solid #ebf0f3;
+}
+
+.sv2-pb-bench-table td,
+.sv2-pb-bench-table th {
+  font-size: 12px;
+}
+
+.sv2-pb-lessons {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f7fafb;
+  border: 1px solid #e3ecef;
+  display: grid;
+  gap: 6px;
+}
+
+.sv2-pb-lessons h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.sv2-pb-lessons ol {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: #31434f;
+  line-height: 1.5;
+}
+
+.sv2-pb-schedule-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f7faf9;
+  border: 1px solid #d9e8e4;
+  display: grid;
+  gap: 8px;
+}
+
+.sv2-pb-cli-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.sv2-pb-cli-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #e1e9ed;
+  background: #fafcfd;
+  display: grid;
+  gap: 8px;
+}
+
+.sv2-pb-cli-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.sv2-pb-cli-head strong {
+  font-size: 13px;
+  color: var(--navy);
+}
+
+.sv2-pb-cli-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: #f1f6f8;
+  border: 1px solid #dde6ea;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+/* 나머지 6개 탭: 콤팩트 1줄 리본 */
+.sv2-playbook-mini-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid #cfe3dd;
+  background: #f3faf8;
+}
+
+.sv2-pb-mini-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.sv2-pb-mini-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--navy);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 1180px) {
+  .sv2-pb-stages,
+  .sv2-pb-manual-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .sv2-pb-live-metrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .sv2-pb-stages,
+  .sv2-pb-manual-grid,
+  .sv2-pb-live-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 768px) {
+  .sv2-pb-stages,
+  .sv2-pb-manual-grid,
+  .sv2-pb-live-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sv2-pb-btn,
+  .sv2-pb-mini-btn {
+    width: 100%;
+  }
+}

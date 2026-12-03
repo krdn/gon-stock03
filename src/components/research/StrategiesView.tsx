@@ -32,6 +32,7 @@ import { EvolutionTab } from './EvolutionTab';
 import { GenomesTab } from './GenomesTab';
 import { GuardrailsTab } from './GuardrailsTab';
 import { OverviewTab } from './OverviewTab';
+import { PlaybookMiniBar } from './PlaybookGuideSection';
 import {
   fetchArenaSessions,
   fetchLocalRsiRuns,
@@ -342,7 +343,7 @@ export function Strategies() {
   }
 
   /** 탭 전환 + URL 쿼리(`?tab=`) 동기화(기존 `?environment=` 무손실 유지). */
-  function selectTab(nextTab: StudioTabId, opts?: { genomeId?: string; runId?: string }) {
+  function selectTab(nextTab: StudioTabId, opts?: { genomeId?: string; runId?: string; focusTab?: boolean }) {
     if (opts?.genomeId) setSelectedGenomeId(opts.genomeId);
     if (opts?.runId) setSelectedRunId(opts.runId);
     const nextRun =
@@ -352,6 +353,20 @@ export function Strategies() {
       run: nextRun,
     });
     setParams(nextParams);
+    if (opts?.focusTab) {
+      const targetIdx = STUDIO_TABS.findIndex(t => t.id === nextTab);
+      window.requestAnimationFrame(() => {
+        if (targetIdx >= 0) {
+          tabRefs.current[targetIdx]?.focus();
+        }
+        if (nextTab === 'overview') {
+          const guideEl = document.querySelector('[data-testid="playbook-guide"]');
+          if (guideEl && typeof guideEl.scrollIntoView === 'function') {
+            guideEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
+          }
+        }
+      });
+    }
   }
 
   function handleSelectRunId(runId: string | null) {
@@ -508,6 +523,17 @@ export function Strategies() {
         </div>
       </div>
 
+      {/* 나머지 6개 탭: 작업 진행과정·수동 가이드 콤팩트 1줄 리본 */}
+      {activeTab !== 'overview' && (
+        <PlaybookMiniBar
+          overview={overview}
+          datasets={datasets}
+          rsiRuns={rsiRuns}
+          arenaSessions={arenaSessions}
+          onOpenOverviewGuide={() => selectTab('overview', { focusTab: true })}
+        />
+      )}
+
       {/* 7개 탭패널 (모든 aria-controls 대상이 DOM에 상시 존재하며 비활성 6개는 hidden) */}
       {STUDIO_TABS.map(tab => {
         const isCurrent = activeTab === tab.id;
@@ -525,6 +551,7 @@ export function Strategies() {
                 overview={overview}
                 datasets={datasets}
                 rsiRuns={rsiRuns}
+                arenaSessions={arenaSessions}
                 loading={researchLoading}
                 sectionErrors={sectionErrors}
                 isRiskHalted={isRiskHalted}

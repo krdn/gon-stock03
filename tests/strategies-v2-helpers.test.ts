@@ -30,8 +30,21 @@ import {
   ResearchApiError,
   isAbortError,
   isRetryableResearchPollError,
+  type ExternalRsiRunEntry,
+  type ResearchArenaSessionRecord,
+  type ResearchDatasetSummary,
   type ResearchGenomeRecord,
+  type ResearchOverviewResponse,
+  type ResearchRunRecord,
 } from '../src/components/research/research-api.ts';
+import {
+  AUTOPILOT_CLI_PRESETS,
+  CAMPAIGN_BENCHMARK_SNAPSHOT,
+  MANUAL_PLAYBOOK_STEPS,
+  computePlaybookLiveProgress,
+  detectLatestAutopilotRun,
+  evaluateObservedReadiness,
+} from '../src/components/research/playbook-guide.ts';
 
 function makeValidatedGenome(draft: Omit<StrategyGenomeV1, 'id'>): StrategyGenomeV1 {
   const full: StrategyGenomeV1 = { ...draft, id: computeGenomeId(draft) };
@@ -401,4 +414,306 @@ test('isRetryableResearchPollError는 일시 오류(네트워크·408·429·5xx)
   assert.equal(isRetryableResearchPollError(new ResearchApiError(409, 'CONFLICT', '상태 충돌')), false);
   assert.equal(isRetryableResearchPollError(new ResearchApiError(410, 'GONE', '삭제된 리소스')), false);
   assert.equal(isRetryableResearchPollError(new ResearchApiError(422, 'UNPROCESSABLE', '처리 불가')), false);
+});
+
+test('playbook-guide 헬퍼는 5단계 라이브 진도·autopilot- 실행 감지·observed 일수 경고·기준 스냅샷 무결성을 정확히 계산한다', () => {
+  const sampleDatasets: ResearchDatasetSummary[] = [
+    {
+      id: 'synthetic-regime-benchmark',
+      label: '합성 벤치마크',
+      datasetKind: 'synthetic_regime_benchmark',
+      available: true,
+      promotable: false,
+      tradingDays: 500,
+      assetCount: 6,
+      codes: ['900001'],
+      firstDate: '20220103',
+      lastDate: '20231228',
+      datasetSha: '8e693055abcd',
+      sufficiencyStatus: 'SYNTHETIC_BENCHMARK',
+    },
+    {
+      id: 'observed-daily-local',
+      label: '관측 일봉',
+      datasetKind: 'observed_daily_adjusted',
+      available: true,
+      promotable: false,
+      tradingDays: 84,
+      assetCount: 3,
+      codes: ['005930'],
+      firstDate: '20260701',
+      lastDate: '20261130',
+      datasetSha: 'obs1234',
+      sufficiencyStatus: 'INSUFFICIENT_DATA',
+    },
+  ];
+
+  // 1. 초기 상태(overview=null)
+  const emptyProgress = computePlaybookLiveProgress({ overview: null, datasets: sampleDatasets, rsiRuns: [] });
+  assert.equal(emptyProgress.completedCount, 0);
+  assert.equal(emptyProgress.totalCount, 5);
+  assert.equal(emptyProgress.latestAutopilot.detected, false);
+  assert.match(emptyProgress.latestAutopilot.summaryText, /최근 10건 실행 목록 내 자동화 이력 없음/);
+  assert.equal(emptyProgress.observedReadiness.readyForResearch, false);
+  assert.match(emptyProgress.observedReadiness.message, /84일.*252일.*756일/);
+
+  // 1-b. [Major 5 + R2 Astra M5 회귀] ablation만 완료·미완료/미로드 Arena·미검증 RSI만으로 완료 과대 표시 금지
+  const ablationOnlyRun: ResearchRunRecord = {
+    id: 'run-ablation-only',
+    idempotencyKey: null,
+    requestHash: 'hash0',
+    state: 'completed',
+    revision: 2,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    fencingToken: 1,
+    datasetId: 'synthetic-regime-benchmark',
+    datasetKind: 'synthetic_regime_benchmark',
+    datasetSha: '8e693055',
+    seed: 'abl-1',
+    mode: 'ablation',
+    budgetPreset: 'quick',
+    parentGenomeId: null,
+    config: {},
+    progress: {
+      completedIterations: 1,
+      totalIterations: 1,
+      currentGenomeId: 'g1',
+      championGenomeId: 'g1',
+      championScore: 0.6,
+      championDeterministicHash: 'h0',
+      lastTrialId: 't0',
+    },
+    checkpoint: null,
+    summary: null,
+    errorCode: null,
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:05:00.000Z',
+  };
+
+  const inflatedFixtureOverview: ResearchOverviewResponse = {
+    counts: {
+      genomes: 8,
+      seeds: 5,
+      runs: 2,
+      activeRuns: 0,
+      completedRuns: 2,
+      trialsCumulative: 10,
+      arenaSessions: 1,
+      candidates: 1,
+    },
+    nCumulative: 10,
+    riskHalted: false,
+    promotionStageCeiling: 'paper_probation',
+    allowedStages: ['research', 'arena', 'candidate', 'paper_probation'],
+    datasets: sampleDatasets,
+    recentRuns: [ablationOnlyRun],
+    topGenomes: [],
+  };
+
+  const unverifiedRsi: ExternalRsiRunEntry = {
+    runId: 'rsi-failed',
+    status: 'failed',
+    lineageId: null,
+    baselineTrainScore: 0.5,
+    bestTrainScore: 0.4,
+    baselineHoldoutScore: 0.4,
+    bestHoldoutScore: 0.3,
+    keptCount: 0,
+    revertedCount: 2,
+    errorCount: 1,
+    verified: false,
+    createdAt: '2026-12-03T00:00:00.000Z',
+    metricDeltas: {},
+    steps: [],
+  };
+
+  const pausedArenaOnly: ResearchArenaSessionRecord = {
+    id: 'arena-paused-1',
+    datasetId: 'synthetic-regime-benchmark',
+    datasetKind: 'synthetic_regime_benchmark',
+    datasetSha: '8e693055',
+    speedMode: 'batch',
+    state: 'paused',
+    revision: 2,
+    tapeCursor: 100,
+    totalBars: 500,
+    haltedAtSeq: null,
+    finalLedgerHash: null,
+    genomeIds: ['g1', 'g2'],
+    standings: [],
+    telemetry: {},
+    events: [],
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:05:00.000Z',
+  };
+
+  // 미로드 arenaSessions=[] + counts.arenaSessions=1 + ablation 완료만 + 미검증 RSI
+  const guardedUnloaded = computePlaybookLiveProgress({
+    overview: inflatedFixtureOverview,
+    datasets: sampleDatasets,
+    rsiRuns: [unverifiedRsi],
+    arenaSessions: [],
+  });
+  assert.notEqual(guardedUnloaded.stages[0].status, 'done', 'ablation 완료만 있을 때 1단계 진화 완료로 표시되어서는 안 됩니다.');
+  assert.equal(guardedUnloaded.stages[1].status, 'pending');
+  assert.equal(guardedUnloaded.stages[3].status, 'in_progress', 'arenaSessions 미로드 상태에서 counts.arenaSessions=1만으로 4단계 완료 단정 금지');
+  assert.match(guardedUnloaded.stages[3].evidence, /아레나 탭에서 완료 상태 확인/);
+  assert.equal(guardedUnloaded.stages[4].status, 'in_progress', 'verified:false RSI와 후보 1건으로 5단계 완료로 표시되어서는 안 됩니다.');
+
+  // 미완료(paused) Arena만 로드된 경우에도 4단계 완료 금지
+  const guardedPausedArena = computePlaybookLiveProgress({
+    overview: inflatedFixtureOverview,
+    datasets: sampleDatasets,
+    rsiRuns: [],
+    arenaSessions: [pausedArenaOnly],
+  });
+  assert.equal(guardedPausedArena.stages[3].status, 'in_progress');
+  assert.match(guardedPausedArena.stages[3].evidence, /완료 세션 0건/);
+
+  // 2. 전 5단계 완료(진화 + 유도 + Ablation + 완료 Arena + 후보 + verified bwrap RSI 모두 충족) + autopilot- 최신 실행 감지
+  const evolutionRun: ResearchRunRecord = {
+    ...ablationOnlyRun,
+    id: 'run-evo-1',
+    mode: 'evolution',
+    updatedAt: '2026-12-03T00:08:00.000Z',
+  };
+
+  const autopilotRun: ResearchRunRecord = {
+    id: 'run-auto-2026w49',
+    idempotencyKey: 'autopilot-2026-W49-synth-s1-evo-quick',
+    requestHash: 'hash1',
+    state: 'completed',
+    revision: 3,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    fencingToken: 1,
+    datasetId: 'synthetic-regime-benchmark',
+    datasetKind: 'synthetic_regime_benchmark',
+    datasetSha: '8e693055',
+    seed: 'autopilot-2026-W49-evo',
+    mode: 'guardrail_induction',
+    budgetPreset: 'quick',
+    parentGenomeId: null,
+    config: {},
+    progress: {
+      completedIterations: 4,
+      totalIterations: 4,
+      currentGenomeId: 'g1',
+      championGenomeId: 'g1',
+      championScore: 0.72,
+      championDeterministicHash: 'h1',
+      lastTrialId: 't1',
+    },
+    checkpoint: null,
+    summary: null,
+    errorCode: null,
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:15:00.000Z',
+  };
+
+  const ablationRun: ResearchRunRecord = {
+    ...autopilotRun,
+    id: 'run-ablation-1',
+    idempotencyKey: null,
+    mode: 'ablation',
+    updatedAt: '2026-12-03T00:10:00.000Z',
+  };
+
+  const fullOverview: ResearchOverviewResponse = {
+    counts: {
+      genomes: 12,
+      seeds: 5,
+      runs: 3,
+      activeRuns: 0,
+      completedRuns: 3,
+      trialsCumulative: 24,
+      arenaSessions: 1,
+      candidates: 1,
+    },
+    nCumulative: 24,
+    riskHalted: false,
+    promotionStageCeiling: 'paper_probation',
+    allowedStages: ['research', 'arena', 'candidate', 'paper_probation'],
+    datasets: sampleDatasets,
+    recentRuns: [autopilotRun, ablationRun, evolutionRun],
+    topGenomes: [],
+  };
+
+  const completedArena: ResearchArenaSessionRecord = {
+    ...pausedArenaOnly,
+    id: 'arena-completed-1',
+    state: 'completed',
+    tapeCursor: 500,
+    finalLedgerHash: 'a'.repeat(64),
+  };
+
+  const rsiSample: ExternalRsiRunEntry[] = [
+    {
+      runId: 'rsi-1',
+      status: 'completed',
+      lineageId: null,
+      baselineTrainScore: 0.5,
+      bestTrainScore: 0.7,
+      baselineHoldoutScore: 0.45,
+      bestHoldoutScore: 0.5,
+      keptCount: 3,
+      revertedCount: 2,
+      errorCount: 0,
+      verified: true,
+      createdAt: '2026-12-03T00:00:00.000Z',
+      metricDeltas: {},
+      steps: [],
+    },
+  ];
+
+  const fullProgress = computePlaybookLiveProgress({
+    overview: fullOverview,
+    datasets: sampleDatasets,
+    rsiRuns: rsiSample,
+    arenaSessions: [completedArena],
+  });
+  assert.equal(fullProgress.completedCount, 5);
+  assert.equal(fullProgress.stages.every(s => s.status === 'done'), true);
+  assert.equal(fullProgress.latestAutopilot.detected, true);
+  assert.equal(fullProgress.latestAutopilot.runId, 'run-auto-2026w49');
+  assert.equal(detectLatestAutopilotRun([]).detected, false);
+
+  // 3. observed 252일·756일 경계 전환 검증
+  const midObs = evaluateObservedReadiness([{ ...sampleDatasets[1], tradingDays: 300 }]);
+  assert.equal(midObs.readyForResearch, true);
+  assert.equal(midObs.readyForPromotion, false);
+  const fullObs = evaluateObservedReadiness([{ ...sampleDatasets[1], tradingDays: 760 }]);
+  assert.equal(fullObs.readyForResearch, true);
+  assert.equal(fullObs.readyForPromotion, true);
+  assert.equal(fullObs.tone, 'teal');
+
+  // 4. 기준 캠페인 스냅샷 메타데이터·5행 대조표·수동 5단계·CLI 3종(합성 DSR 경고 포함) 및 E2E 전역 텍스트 충돌 방지 검증
+  assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.measuredAt, '2026-12-03');
+  assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.arenaId, 'arena-e0357593');
+  assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.ledgerShort, '3694d37f38cd');
+  assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.rows.length, 5);
+  assert.equal(CAMPAIGN_BENCHMARK_SNAPSHOT.lessons.length, 3);
+  assert.equal(MANUAL_PLAYBOOK_STEPS.length, 5);
+  assert.deepEqual(
+    MANUAL_PLAYBOOK_STEPS.map(s => s.targetTab),
+    ['evolution', 'genomes', 'guardrails', 'validation', 'arena'],
+  );
+  assert.equal(AUTOPILOT_CLI_PRESETS.length, 3);
+  const synthPreset = AUTOPILOT_CLI_PRESETS.find(p => p.id === 'synthetic-quick');
+  assert.match(synthPreset?.warning ?? '', /nCumulative.*DSR/);
+
+  // 기존 E2E 전역 텍스트 매칭 충돌 내부 코드 부재 확인
+  const serializedStatic = JSON.stringify({
+    CAMPAIGN_BENCHMARK_SNAPSHOT,
+    MANUAL_PLAYBOOK_STEPS,
+    AUTOPILOT_CLI_PRESETS,
+  });
+  for (const forbiddenCode of ['research_only', 'SYNTHETIC_NOT_PROMOTABLE', 'INSUFFICIENT_DATA']) {
+    assert.equal(
+      serializedStatic.includes(forbiddenCode),
+      false,
+      `정적 가이드 문구에 기존 E2E 충돌 코드(${forbiddenCode})가 포함되어서는 안 됩니다.`,
+    );
+  }
 });
