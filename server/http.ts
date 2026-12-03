@@ -14,6 +14,7 @@ import {
 } from '../shared/morning.ts';
 import { researchDecision } from './morning-replay.ts';
 import { isKstWeekend } from '../shared/trading-policy.ts';
+import { resolveSessionNotice } from '../shared/krx-calendar.ts';
 import { closeMorning, morningCloseWarning } from './morning-close.ts';
 import { applyExposure } from './morning-exposure.ts';
 import { MorningScan } from './morning-scan.ts';
@@ -71,12 +72,26 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     if (isResearchSecurityError(err)) throw err;
     research = createDegradedResearchMount(err);
   }
-  const realtime = new Realtime(store, paper, realtimeOptions?.config ?? Realtime.configuration(paper.timingPolicy?.exchangeNotice), realtimeOptions?.connect, realtimeOptions?.now);
   const market: MarketData = new MarketData(store, kis, fetch, (): boolean => sync.running);
+  paper.setEnvExchangeNotice(market.notice);
+  const morningNow = realtimeOptions?.now ?? (() => Date.now());
+  const startupDay = seoulDay(morningNow());
+  const startupNotice =
+    resolveSessionNotice(startupDay, paper.timingPolicy?.exchangeNotice, market.notice) ??
+    paper.timingPolicy?.exchangeNotice ??
+    market.notice;
+  const realtime = new Realtime(
+    store,
+    paper,
+    realtimeOptions?.config ?? Realtime.configuration(startupNotice),
+    realtimeOptions?.connect,
+    realtimeOptions?.now,
+    undefined,
+    market.notice,
+  );
   const account = () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured');
   const scan = new MorningScan(store, kis, market);
   const sync = new MarketDataSync(store,kis,market,()=>scan.state.running);
-  const morningNow = realtimeOptions?.now ?? (() => Date.now());
   const readPromotedStudioCandidates = (): PromotedStudioCandidateInput[] => {
     try {
       let targetResearchPath: string | null = null;
@@ -165,7 +180,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     sync,
     dedicatedRun: Boolean(approval || contract),
     now: realtimeOptions?.now,
-    notice: paper.timingPolicy?.exchangeNotice,
+    notice: market.notice,
     readPromotedStudioCandidates,
   });
   let generating = false;

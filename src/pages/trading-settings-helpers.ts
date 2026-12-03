@@ -1,10 +1,12 @@
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import {
   KRX_OPERATIONAL_YEARS,
+  hasConfirmedKrxSession,
   isCalendarSnapshotFresh,
   isKrxTradingDay,
   krxSessionNotice,
   needsSessionNotice,
+  resolveSessionNotice,
 } from '../../shared/krx-calendar';
 import { won, type State, type Strategy } from '../../shared/model';
 import { isPortfolioRule } from '../../shared/portfolio-rules';
@@ -415,8 +417,7 @@ export function evaluateOncePreflight(
       detail: `${terms.date}은 ${year}년 KRX 휴장일(공휴일)입니다. 정규장이 열리지 않습니다.`,
     });
   } else if (needsSessionNotice(terms.date)) {
-    const known = krxSessionNotice(terms.date);
-    const applied = policy.exchangeNotice?.date === terms.date ? policy.exchangeNotice : known;
+    const applied = resolveSessionNotice(terms.date, policy.exchangeNotice);
     items.push({
       id: 'once-calendar',
       label: '실행일 · 특별 개장일',
@@ -434,16 +435,19 @@ export function evaluateOncePreflight(
     });
   }
 
-  // 2) 실효 KRX 시간창 교집합 (`sessionBounds`)
-  const official = validDate ? krxHours(terms.date, policy.exchangeNotice) : { open: '09:00', close: '15:30' };
-  const rawBounds = validDate ? sessionBounds(terms.date, policy.session, policy.exchangeNotice) : null;
-  const bounds =
-    rawBounds && Number.isFinite(rawBounds.start) && Number.isFinite(rawBounds.end) ? rawBounds : null;
+  // 2) 실효 KRX 시간창 교집합 (`sessionBounds`) — 미공지 필수 특수일(`!hasConfirmedKrxSession`) 판정을 교집합 계산보다 선행 배치
   const unconfirmedSpecialDay =
     validDate &&
-    needsSessionNotice(terms.date) &&
-    policy.exchangeNotice?.date !== terms.date &&
-    !krxSessionNotice(terms.date);
+    isCalendarSnapshotFresh(year) &&
+    isKrxTradingDay(terms.date) &&
+    !hasConfirmedKrxSession(terms.date, policy.exchangeNotice);
+  const official = validDate ? krxHours(terms.date, policy.exchangeNotice) : { open: '09:00', close: '15:30' };
+  const rawBounds =
+    validDate && !unconfirmedSpecialDay
+      ? sessionBounds(terms.date, policy.session, policy.exchangeNotice)
+      : null;
+  const bounds =
+    rawBounds && Number.isFinite(rawBounds.start) && Number.isFinite(rawBounds.end) ? rawBounds : null;
   if (!validDate) {
     items.push({
       id: 'once-session',
@@ -453,19 +457,19 @@ export function evaluateOncePreflight(
         ? `유효하지 않은 날짜(${terms.date})로 실효 KRX 시간창을 계산할 수 없습니다.`
         : '실행일을 입력하면 KRX 교집합 시간창을 계산합니다.',
     });
+  } else if (unconfirmedSpecialDay) {
+    items.push({
+      id: 'once-session',
+      label: 'KRX 교집합 시간창',
+      severity: 'block',
+      detail: `특별 개장일(${terms.date}) 공식 정규장 공지 미입력(Fail-Closed) — KRX 특별장 개장·폐장 시각을 입력하기 전까지 시간창 교집합을 확정할 수 없습니다.`,
+    });
   } else if (!bounds) {
     items.push({
       id: 'once-session',
       label: 'KRX 교집합 시간창',
       severity: 'block',
       detail: `실효 교집합 시간창 없음 — 설정(${policy.session.open}~${policy.session.close})과 공식 정규장(${official.open}~${official.close} KST)이 겹치지 않거나 주말입니다.`,
-    });
-  } else if (unconfirmedSpecialDay) {
-    items.push({
-      id: 'once-session',
-      label: 'KRX 교집합 시간창',
-      severity: 'warn',
-      detail: `특별 개장일(${terms.date}) 공식 정규장 공지 미입력 — KRX 시간 공지를 직접 입력하기 전까지 평시 09:00~15:30 KST를 확정 시간창으로 간주하지 않습니다.`,
     });
   } else {
     const effOpen = kstFromMs(bounds.start).slice(11, 16);
@@ -765,27 +769,38 @@ export function evaluateStrategyPreflight(
       const holidayYears = new Set<number>();
 
       for (const date of sortedDates) {
-        if (!isValidCalendarDate(date)) continue;
+        if (!isValidCalendarDate(date) || isKstWeekend(date)) continue;
+        const matchedYear = Number(date.slice(0, 4));
+        if (
+          isCalendarSnapshotFresh(matchedYear) &&
+          isKrxTradingDay(date) &&
+          !hasConfirmedKrxSession(date, policy.exchangeNotice)
+        ) {
+          const dayWinStart = Date.parse(`${date}T${policy.session.open}:00+09:00`);
+          const dayWinEnd = Date.parse(`${date}T${policy.session.close}:00+09:00`);
+          const overlapStart = Math.max(begin, dayWinStart);
+          const overlapEnd = Math.min(endMs, dayWinEnd);
+          if (
+            Number.isFinite(overlapStart) &&
+            Number.isFinite(overlapEnd) &&
+            overlapStart < overlapEnd &&
+            !firstUnconfirmedNoticeOverlap
+          ) {
+            firstUnconfirmedNoticeOverlap = { date, start: overlapStart, end: overlapEnd };
+          }
+          continue;
+        }
         const bounds = sessionBounds(date, policy.session, policy.exchangeNotice);
         if (!bounds || !Number.isFinite(bounds.start) || !Number.isFinite(bounds.end)) continue;
         const overlapStart = Math.max(begin, bounds.start);
         const overlapEnd = Math.min(endMs, bounds.end);
         if (overlapStart < overlapEnd) {
           const slot: OverlapSlot = { date, start: overlapStart, end: overlapEnd };
-          const matchedYear = Number(date.slice(0, 4));
           if (!isCalendarSnapshotFresh(matchedYear)) {
             if (!firstUnknownOverlap) firstUnknownOverlap = slot;
           } else if (isKrxTradingDay(date)) {
-            const missingSpecialNotice =
-              needsSessionNotice(date) &&
-              policy.exchangeNotice?.date !== date &&
-              !krxSessionNotice(date);
-            if (missingSpecialNotice) {
-              if (!firstUnconfirmedNoticeOverlap) firstUnconfirmedNoticeOverlap = slot;
-            } else {
-              firstTradingDayOverlap = slot;
-              break;
-            }
+            firstTradingDayOverlap = slot;
+            break;
           } else {
             holidayYears.add(matchedYear);
             if (!firstHolidayOverlap) {
@@ -797,10 +812,10 @@ export function evaluateStrategyPreflight(
 
       if (firstTradingDayOverlap) {
         const slot = `${firstTradingDayOverlap.date} ${kstFromMs(firstTradingDayOverlap.start).slice(11, 16)}~${kstFromMs(firstTradingDayOverlap.end).slice(11, 16)} KST`;
-        const specialNotice =
-          policy.exchangeNotice?.date === firstTradingDayOverlap.date
-            ? policy.exchangeNotice
-            : krxSessionNotice(firstTradingDayOverlap.date);
+        const specialNotice = resolveSessionNotice(
+          firstTradingDayOverlap.date,
+          policy.exchangeNotice,
+        );
         const extraNote = firstHolidayOverlap
           ? ' · 연휴·공휴일 이후 거래일 포함'
           : specialNotice

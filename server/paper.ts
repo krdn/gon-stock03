@@ -9,9 +9,13 @@ import {
   type PaperAutopilotOrderIntent,
   type PaperAutopilotPolicy,
 } from '../shared/paper-autopilot.ts';
-import { isKrxTradingDay } from '../shared/krx-calendar.ts';
+import {
+  needsSessionNotice,
+  resolveConfirmedKrxHours,
+  resolveSessionNotice,
+} from '../shared/krx-calendar.ts';
 import { seoulDay } from './morning.ts';
-import { krxHours, oncePolicy, sessionBounds, validOncePolicy, type ExchangeNotice, type OncePolicy } from '../shared/trading-policy.ts';
+import { oncePolicy, sessionBounds, validOncePolicy, type ExchangeNotice, type OncePolicy } from '../shared/trading-policy.ts';
 import { DEFAULT_PAPER_MAX_QTY, MAX_ORDER_QTY, paperRecoveryInput, samePaperIntent, type PaperOrderInput, type PaperRecoveryInput } from '../shared/contracts.ts';
 import type { PaperOrder, BrokerOrder, PaperEvidence, ConnectionState, PaperRiskSnapshot, KisOrderbook, KisQuote } from '../shared/model.ts';
 import { KisClient, KisFailure, KisRejected, KisNotSent, koreaDate } from './kis.ts';
@@ -135,13 +139,19 @@ export interface AutopilotSubmitContext {
 export class PaperBroker {
   private realtimeGuard?: (code: string) => () => void;
   private autopilotBalanceObserver?: (connection: ConnectionState) => void;
+  private envNotice?: ExchangeNotice;
   setRealtimeGuard(guard: (code: string) => () => void) { this.realtimeGuard = guard; }
   setAutopilotBalanceObserver(observer?: (connection: ConnectionState) => void) { this.autopilotBalanceObserver = observer; }
+  setEnvExchangeNotice(notice?: ExchangeNotice) { this.envNotice = notice; }
+  effectiveNoticeFor(day: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
+    return resolveSessionNotice(day, explicit, this.timingPolicy?.exchangeNotice, this.envNotice);
+  }
   morningAccount() { return !this.approval && !this.contract && this.kis.configured() ? this.kis.accountFingerprint() : null; }
   private restoredApproval = false;
   private queue: Promise<unknown> = Promise.resolve();
   private riskOrders: (NonNullable<PaperRiskSnapshot['orders']> & { day: string }) | null = null;
-  constructor(private store: Store, private kis: KisClient, private approval?: PaperApproval & { lowerLimitPrice?: number; krxSession?: PaperKrxSession }, private contract?: StrategyContract, private checkInstrument?: () => void) {
+  constructor(private store: Store, private kis: KisClient, private approval?: PaperApproval & { lowerLimitPrice?: number; krxSession?: PaperKrxSession }, private contract?: StrategyContract, private checkInstrument?: () => void, envNotice?: ExchangeNotice) {
+    this.envNotice = envNotice;
     if (contract) {
       this.contract = strategyContractSchema.parse(contract);
       if (approval || store.path !== contract.ledgerPath || kis.accountFingerprint() !== contract.accountFingerprint) throw new Error('전략 계약의 승인·원장·계좌 설정이 다릅니다.');
@@ -192,13 +202,18 @@ export class PaperBroker {
   private checkWindow() {
     if (!this.approval) return;
     const { date, krxSession, policy } = this.approval;
+    const effectiveNotice = this.effectiveNoticeFor(date);
     if (policy) {
-      const bounds = sessionBounds(date, policy.session, policy.exchangeNotice), now = Date.now();
+      const bounds = sessionBounds(date, policy.session, effectiveNotice), now = Date.now();
       if (!bounds || now < bounds.start || now >= bounds.end) throw new KisNotSent('고정한 KRX 실행 시간창 밖입니다.');
       return;
     }
-    const open = krxSession && krxSession.open > '09:00' ? krxSession.open : '09:00';
-    const close = krxSession && krxSession.close < '15:30' ? krxSession.close : '15:30';
+    if (needsSessionNotice(date) && !krxSession && !effectiveNotice) {
+      throw new KisNotSent('특별 개장일 공식 정규장 공지 확인이 필요합니다.');
+    }
+    const appliedSession = krxSession ?? effectiveNotice;
+    const open = appliedSession && appliedSession.open > '09:00' ? appliedSession.open : '09:00';
+    const close = appliedSession && appliedSession.close < '15:30' ? appliedSession.close : '15:30';
     const now = Date.now();
     if (now < Date.parse(`${date}T${open}:00+09:00`) || now >= Date.parse(`${date}T${close}:00+09:00`)) throw new KisNotSent('승인된 수동 실행 시간창 밖입니다.');
   }
@@ -282,7 +297,9 @@ export class PaperBroker {
   }
   private probeExpiry(order: PaperOrder) {
     const approval = this.approval!;
-    const close = approval.policy ? sessionBounds(approval.date, approval.policy.session, approval.policy.exchangeNotice)?.end ?? 0 : Date.parse(approval.date + 'T15:30:00+09:00');
+    const close = approval.policy
+      ? sessionBounds(approval.date, approval.policy.session, this.effectiveNoticeFor(approval.date))?.end ?? 0
+      : Date.parse(approval.date + 'T15:30:00+09:00');
     return Math.min(Date.parse(order.createdAt) + (approval.policy?.observationSeconds ?? 120) * 1000, close);
   }
   private checkProbeWindow(order: PaperOrder) {
@@ -376,8 +393,12 @@ export class PaperBroker {
       if (this.contract && (!strategy || market !== (this.strategyOrderType === 'market'))) throw new KisNotSent('고정한 주문 방식의 전략 계약 주문만 허용됩니다.');
       const isAutopilotRegularSessionOpen = (ctx: AutopilotSubmitContext): boolean => {
         const nowMs = this.kis.currentTimeMs();
-        if (seoulDay(nowMs) !== ctx.day || !isKrxTradingDay(ctx.day)) return false;
-        const hours = krxHours(ctx.day, ctx.exchangeNotice ?? this.timingPolicy?.exchangeNotice);
+        if (seoulDay(nowMs) !== ctx.day) return false;
+        const hours = resolveConfirmedKrxHours(
+          ctx.day,
+          this.effectiveNoticeFor(ctx.day, ctx.exchangeNotice),
+        );
+        if (!hours) return false;
         const startMs = Date.parse(`${ctx.day}T${hours.open}:00+09:00`);
         const endMs = Date.parse(`${ctx.day}T${hours.close}:00+09:00`);
         return Number.isFinite(startMs) && Number.isFinite(endMs) && nowMs >= startMs && nowMs < endMs;

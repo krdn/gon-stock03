@@ -1,10 +1,16 @@
 import { eligibleDailyRun } from './strategy-contract.ts';
-import { isCalendarSnapshotFresh, isKrxTradingDay, verifyCalendar } from '../shared/krx-calendar.ts';
+import {
+  isCalendarSnapshotFresh,
+  isKrxTradingDay,
+  resolveConfirmedKrxHours,
+  resolveSessionNotice,
+  verifyCalendar,
+} from '../shared/krx-calendar.ts';
 import { addDays, type DailyPrice } from '../shared/market-data.ts';
 import { atr } from '../shared/indicators.ts';
 import { assertRealtimeRule, evaluateClose, isBasicRealtimeSma, normalizeRule, warmup, type ExitOverlay, type Holding } from '../shared/strategy-rules.ts';
 import type { MorningReport } from '../shared/morning.ts';
-import { krxHours, sessionBounds, type ExchangeNotice } from '../shared/trading-policy.ts';
+import { sessionBounds, type ExchangeNotice } from '../shared/trading-policy.ts';
 import { createDecipheriv, createHash, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { z } from 'zod';
@@ -411,10 +417,16 @@ export class Realtime {
   private lastFrame = 0;
   private required: boolean;
   private readonly wsUrl: string;
-  constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now, wsUrl = DEFAULT_WS_URL) {
+  constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now, wsUrl = DEFAULT_WS_URL, private envNotice?: ExchangeNotice) {
     this.wsUrl = assertPaperKisWsEndpoint(wsUrl);
     this.required = store.realtimeRequired();
     paper.setRealtimeGuard(code => this.orderGuard(code));
+  }
+  setEnvExchangeNotice(notice?: ExchangeNotice) {
+    this.envNotice = notice;
+  }
+  private effectiveNoticeFor(day: string): ExchangeNotice | undefined {
+    return resolveSessionNotice(day, this.paper.timingPolicy?.exchangeNotice, this.envNotice);
   }
   socketOwner(): RealtimeSocketOwner {
     return this.owner;
@@ -613,20 +625,22 @@ export class Realtime {
     }
     catch { return undefined; }
   }
-  private sessionOpen() {
+  sessionOpen() {
     if (!this.config) return false;
     const parsed = sessionSchema.safeParse(this.config.session);
     if (!parsed.success) return false;
     const { date, open, close } = parsed.data;
+    const effectiveNotice = this.effectiveNoticeFor(date);
+    const official = resolveConfirmedKrxHours(date, effectiveNotice);
+    if (!official) return false;
     const begin = Date.parse(`${date}T${open}:00+09:00`), end = Date.parse(`${date}T${close}:00+09:00`);
-    const day = new Date(`${date}T12:00:00+09:00`).getUTCDay();
     const policy = this.paper.timingPolicy;
     if (policy) {
-      const official = krxHours(date, policy.exchangeNotice), bounds = sessionBounds(date, policy.session, policy.exchangeNotice);
+      const bounds = sessionBounds(date, policy.session, effectiveNotice);
       return !!bounds && open >= official.open && close <= official.close && begin < end &&
         this.now() >= Math.max(begin, bounds.start) && this.now() < Math.min(end, bounds.end);
     }
-    return day !== 0 && day !== 6 && open >= '09:00' && close <= '15:30' && begin < end && this.now() >= begin && this.now() < end;
+    return open >= official.open && close <= official.close && begin < end && this.now() >= begin && this.now() < end;
   }
   status(): RealtimeStatus {
     const age = this.now() - this.quoteTime;
@@ -826,7 +840,7 @@ export class Realtime {
     const time = Date.parse(`${date}T${row[1].slice(0, 2)}:${row[1].slice(2, 4)}:${row[1].slice(4)}+09:00`);
     const price = Number(row[2]), volume = Number(row[13]), age = this.now() - time;
     if (!Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(volume) || !Number.isFinite(time)) throw new Error();
-    const configured = this.paper.timingPolicy && sessionBounds(date, this.paper.timingPolicy.session, this.paper.timingPolicy.exchangeNotice);
+    const configured = this.paper.timingPolicy && sessionBounds(date, this.paper.timingPolicy.session, this.effectiveNoticeFor(date));
     if (configured && (time < configured.start || time >= configured.end)) return;
     if (time < Date.parse(`${this.config!.session.date}T${this.config!.session.open}:00+09:00`)) return;
     if (!this.sessionOpen() || date !== this.config!.session.date || age < 0 || age > (this.paper.timingPolicy?.quoteSeconds ?? 5) * 1000) return;
@@ -935,7 +949,7 @@ export class Realtime {
     const first = bars[0].date, last = bars.at(-1)!.date;
     const unverified = { signal: 'hold' as const, reason: '직전 거래일 확정 일봉 미확인' };
     if (!isKrxTradingDay(day) || !isCalendarSnapshotFresh(Number(first.slice(0,4)))) return unverified;
-    const calendar = verifyCalendar(first, addDays(day, -1), bars);
+    const calendar = verifyCalendar(first, addDays(day, -1), bars, d => this.effectiveNoticeFor(d));
     if (!calendar.verified || calendar.dates.length !== bars.length || last !== calendar.dates.at(-1)) return unverified;
     if (orders.some(o => o.status !== 'rejected' && o.strategy?.id === strategy.id && o.strategy.revision === revision
       && o.strategy.signalBarDate === last))

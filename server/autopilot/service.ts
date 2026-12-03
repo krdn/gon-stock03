@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { atr } from '../../shared/indicators.ts';
-import { checkCalendarFreshness, isKrxTradingDay } from '../../shared/krx-calendar.ts';
+import {
+  checkCalendarFreshness,
+  isKrxTradingDay,
+  resolveConfirmedKrxHours,
+  resolveSessionNotice,
+} from '../../shared/krx-calendar.ts';
 import type { BrokerOrder, ConnectionState, KisQuote, PaperOrder } from '../../shared/model.ts';
 import {
   AUTOPILOT_LEDGER_BUY_CAP,
@@ -23,7 +28,7 @@ import {
   type PaperAutopilotSnapshot,
   type PaperAutopilotWsMode,
 } from '../../shared/paper-autopilot.ts';
-import { afterCloseBuffer, krxHours, type ExchangeNotice } from '../../shared/trading-policy.ts';
+import { afterCloseBuffer, type ExchangeNotice } from '../../shared/trading-policy.ts';
 import { APPROVAL_COOLDOWN_MS, KisNotSent, type KisClient } from '../kis.ts';
 import type { MarketDataSync } from '../market-sync.ts';
 import { seoulDay } from '../morning.ts';
@@ -208,6 +213,10 @@ export class PaperAutopilot {
     this.now = options.now ?? Date.now;
     this.notice = options.notice;
     this.readPromotedStudioCandidates = options.readPromotedStudioCandidates;
+    if (this.notice) {
+      this.paper.setEnvExchangeNotice(this.notice);
+      this.realtime.setEnvExchangeNotice(this.notice);
+    }
 
     this.phase = this.dedicatedRun ? 'restricted_disabled' : 'disarmed';
 
@@ -459,8 +468,18 @@ export class PaperAutopilot {
     this.recordEvent(params.level, 'order_blocked', params.title, params.detail, params.code);
   }
 
+  private effectiveNoticeFor(dayIso: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
+    return resolveSessionNotice(
+      dayIso,
+      explicit,
+      this.paper.timingPolicy?.exchangeNotice,
+      this.notice,
+    );
+  }
+
   private openCutoffMs(dayIso: string): number {
-    const hours = krxHours(dayIso, this.notice);
+    const hours = resolveConfirmedKrxHours(dayIso, this.effectiveNoticeFor(dayIso));
+    if (!hours) return Number.POSITIVE_INFINITY;
     const sessionOpenMs = Date.parse(`${dayIso}T${hours.open}:00+09:00`);
     const nineAmMs = Date.parse(`${dayIso}T09:00:00+09:00`);
     return Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs)
@@ -608,9 +627,9 @@ export class PaperAutopilot {
     return true;
   }
 
-  private isWithinRegularSession(dayIso: string, atMs: number): boolean {
-    if (!isKrxTradingDay(dayIso)) return false;
-    const hours = krxHours(dayIso, this.notice);
+  isWithinRegularSession(dayIso: string, atMs: number): boolean {
+    const hours = resolveConfirmedKrxHours(dayIso, this.effectiveNoticeFor(dayIso));
+    if (!hours) return false;
     const startMs = Date.parse(`${dayIso}T${hours.open}:00+09:00`);
     const endMs = Date.parse(`${dayIso}T${hours.close}:00+09:00`);
     return Number.isFinite(startMs) && Number.isFinite(endMs) && atMs >= startMs && atMs < endMs;
@@ -1286,16 +1305,11 @@ export class PaperAutopilot {
       }
     }
 
-    const hours = krxHours(day, this.notice);
-    const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
-    const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
-    const openCutoffMs =
-      Number.isFinite(nineAmMs) && Number.isFinite(sessionOpenMs)
-        ? Math.min(nineAmMs, sessionOpenMs)
-        : nineAmMs;
+    const confirmedHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
+    const openCutoffMs = this.openCutoffMs(day);
     const isIntradayOrLater =
       account !== 'unconfigured' &&
-      isKrxTradingDay(day) &&
+      Boolean(confirmedHours) &&
       Number.isFinite(openCutoffMs) &&
       nowMs >= openCutoffMs;
     const inMemoryUnverified =
@@ -1681,7 +1695,7 @@ export class PaperAutopilot {
         this.realtime.morningRun().armed ||
         (morningReport?.approvedAt !== null &&
           morningReport?.approvedAt !== undefined &&
-          !afterCloseBuffer(dayCompact, nowMs, this.notice));
+          !afterCloseBuffer(dayCompact, nowMs, this.effectiveNoticeFor(day)));
       const foreignSocketOwner =
         this.realtime.socketOwner() !== null && this.realtime.socketOwner() !== 'autopilot';
 
@@ -1794,8 +1808,10 @@ export class PaperAutopilot {
       }
 
       const armNowMs = this.now();
-      const hours = krxHours(day, this.notice);
-      const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
+      const confirmedArmHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
+      const sessionOpenMs = confirmedArmHours
+        ? Date.parse(`${day}T${confirmedArmHours.open}:00+09:00`)
+        : Number.POSITIVE_INFINITY;
       const isPreOpen = !this.isPostOpenCutoff(day, armNowMs);
 
       const latestCfg = this.store.autopilotConfig();
@@ -1870,7 +1886,7 @@ export class PaperAutopilot {
         account,
         day,
         nowMs: this.now(),
-        openTime: hours.open,
+        openTime: confirmedArmHours?.open ?? '09:00',
         policy: latestCfg.policy,
         connection: refreshed.connection,
         promotedStudioCandidates: promoted,
@@ -1990,7 +2006,7 @@ export class PaperAutopilot {
           resolvedBase.unverifiedReason,
         );
       }
-      if (afterCloseBuffer(dayCompact, currentNow, this.notice)) {
+      if (afterCloseBuffer(dayCompact, currentNow, this.effectiveNoticeFor(day))) {
         this.realtime.stopAutopilot(myGen);
         if (latestCfg.policy.autoPostClose) {
           await this.runPostCloseIfDue(day);
@@ -1999,7 +2015,7 @@ export class PaperAutopilot {
         if (afterCloseCancelled) return afterCloseCancelled;
         this.phase = 'post_close_done';
         this.wsMode = 'idle';
-      } else if (!isKrxTradingDay(day) || currentNow < sessionOpenMs) {
+      } else if (!confirmedArmHours || currentNow < sessionOpenMs) {
         this.realtime.reserveAutopilot(myGen);
         this.phase = 'pre_open_ready';
         this.wsMode = 'idle';
@@ -2201,15 +2217,16 @@ export class PaperAutopilot {
       }
       if (!this.armed || expectedGen !== this.armGeneration) return;
 
-      const hours = krxHours(day, this.notice);
+      const confirmedWsHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
+      if (!confirmedWsHours) return;
       this.realtime.setSession(
         {
           approvalKey,
           htsId,
           session: {
             date: day,
-            open: hours.open,
-            close: hours.close,
+            open: confirmedWsHours.open,
+            close: confirmedWsHours.close,
             verified: true,
           },
         },
@@ -2276,8 +2293,10 @@ export class PaperAutopilot {
     }
 
     const rollNowMs = this.now();
-    const hours = krxHours(day, this.notice);
-    const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
+    const confirmedRollHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
+    const sessionOpenMs = confirmedRollHours
+      ? Date.parse(`${day}T${confirmedRollHours.open}:00+09:00`)
+      : Number.POSITIVE_INFINITY;
     const isPreOpen = !this.isPostOpenCutoff(day, rollNowMs);
     const nowIso = new Date(rollNowMs).toISOString();
 
@@ -2350,7 +2369,7 @@ export class PaperAutopilot {
       account,
       day,
       nowMs: this.now(),
-      openTime: hours.open,
+      openTime: confirmedRollHours?.open ?? '09:00',
       policy: cfg.policy,
       connection: refreshed.connection,
       promotedStudioCandidates: promoted,
@@ -2443,14 +2462,14 @@ export class PaperAutopilot {
         resolvedBase.unverifiedReason,
       );
     }
-    if (afterCloseBuffer(dayCompact, currentNow, this.notice)) {
+    if (afterCloseBuffer(dayCompact, currentNow, this.effectiveNoticeFor(day))) {
       this.realtime.stopAutopilot(expectedGen);
       if (cfg.policy.autoPostClose) {
         await this.runPostCloseIfDue(day);
       }
       this.phase = 'post_close_done';
       this.wsMode = 'idle';
-    } else if (currentNow < sessionOpenMs) {
+    } else if (!confirmedRollHours || currentNow < sessionOpenMs) {
       this.realtime.reserveAutopilot(expectedGen);
       this.phase = 'pre_open_ready';
       this.wsMode = 'idle';
@@ -2543,7 +2562,7 @@ export class PaperAutopilot {
         shortBusyTimeout: true,
       });
 
-      if (afterCloseBuffer(postRollDayCompact, postRollNowMs, this.notice)) {
+      if (afterCloseBuffer(postRollDayCompact, postRollNowMs, this.effectiveNoticeFor(postRollDay))) {
         if (this.realtime.socketOwner() === 'autopilot') {
           this.realtime.stopAutopilot();
         }
@@ -2978,7 +2997,7 @@ export class PaperAutopilot {
       assetKind: cand.kind,
       policy: cfg.policy,
       expectedPolicyRevision: plannedRevision,
-      exchangeNotice: this.notice,
+      exchangeNotice: this.effectiveNoticeFor(day),
       bestAsk1: plan.bestAsk1,
       exposureRoom: cand.exposureRoom,
       entryTriggerPrice: cand.entryTriggerPrice,
@@ -3281,7 +3300,7 @@ export class PaperAutopilot {
         assetKind: currentPos.kind,
         policy: cfg.policy,
         expectedPolicyRevision: plannedRevision,
-        exchangeNotice: this.notice,
+        exchangeNotice: this.effectiveNoticeFor(day),
         onRiskHalted: () => this.onRiskHalt(),
         onUnknownOrder: () => this.haltInternal('unknown_order', '매도 처리 중 응답 불명 주문이 발생했습니다.'),
         onLossLatched: () =>
@@ -3351,13 +3370,17 @@ export class PaperAutopilot {
     const existing = this.store.autopilotDailyClose(account, day);
     if (existing) return existing;
 
-    if (!afterCloseBuffer(dayCompact, nowMs, this.notice)) {
+    const effectiveCloseNotice = this.effectiveNoticeFor(day);
+    if (!afterCloseBuffer(dayCompact, nowMs, effectiveCloseNotice)) {
       return null;
     }
 
     return this.queue.enqueue(3, async () => {
       const doubleCheck = this.store.autopilotDailyClose(account, day);
       if (doubleCheck) return doubleCheck;
+
+      const confirmedCloseHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
+      if (!confirmedCloseHours) return null;
 
       if (this.armed) {
         this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
@@ -3383,8 +3406,7 @@ export class PaperAutopilot {
         });
       }
 
-      const hours = krxHours(day, this.notice);
-      const sessionOpenMs = Date.parse(`${day}T${hours.open}:00+09:00`);
+      const sessionOpenMs = Date.parse(`${day}T${confirmedCloseHours.open}:00+09:00`);
       const nineAmMs = Date.parse(`${day}T09:00:00+09:00`);
       const preOpenCutoffMs = Math.min(nineAmMs, sessionOpenMs);
       const latch = this.store.autopilotLossLatch(account, day);

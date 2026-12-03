@@ -811,7 +811,17 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
 
   await page.getByLabel('실행일 (KST)').fill('2027-11-18');
   await expect(preflight).toContainText('특별 개장일(2027-11-18) — 공식 정규장 공지를 확인해 입력하세요.');
-  await expect(preflight).toContainText('특별 개장일(2027-11-18) 공식 정규장 공지 미입력');
+  await expect(preflight).toContainText('특별 개장일(2027-11-18) 공식 정규장 공지 미입력(Fail-Closed)');
+  // [R3 Astra Minor 1] 공지 없는 2027-11-18에서 15:45~16:15 입력 시에도 09:00~15:30 공식 정규장 단정 없이 공지 미입력(Fail-Closed) 선행 유지
+  await page.getByRole('button', { name: '한도·조건으로' }).click();
+  await expect(page).toHaveURL(/\/settings\/trading\/once\/2$/);
+  await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
+  await page.getByLabel('실행 개시 시각 (KST)').fill('15:45');
+  await page.getByLabel('실행 마감 시각 (KST)').fill('16:15');
+  await expect(preflight).toContainText('특별 개장일(2027-11-18) 공식 정규장 공지 미입력(Fail-Closed)');
+  await expect(preflight).not.toContainText('09:00~15:30 KST');
+  await page.getByRole('button', { name: '정책 기본값 복원' }).click();
+  await page.goto('/settings/trading/once/1');
 
   // 2027년 정규 거래일(2027-05-10 월)
   await page.getByLabel('실행일 (KST)').fill('2027-05-10');

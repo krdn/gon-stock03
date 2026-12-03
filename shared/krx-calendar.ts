@@ -156,6 +156,75 @@ export function checkCalendarFreshness(day: string): CalendarFreshnessStatus {
 
 export const krxSessionNotice = (day: string) => sessions.find((s) => s.date === isoDay(day));
 
+/**
+ * 지정 일자(`YYYYMMDD` 또는 `YYYY-MM-DD`)에 대해 전달된 `ExchangeNotice`가 날짜·시각(`HH:MM`, `open < close`)·공식 HTTPS 출처 및
+ * 2026-11-19 불변식을 만족하는지 검증한다.
+ */
+export function isValidSessionNoticeForDay(
+  day: string,
+  notice?: ExchangeNotice,
+): notice is ExchangeNotice {
+  const parsed = parseValidCalendarDay(day);
+  if (!parsed || !notice) return false;
+  if (notice.date !== parsed.iso) return false;
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(notice.open)) return false;
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(notice.close)) return false;
+  if (!(notice.open < notice.close)) return false;
+  if (typeof notice.source !== 'string' || !notice.source.startsWith('https://')) return false;
+  if (parsed.iso === '2026-11-19' && (notice.open !== '10:00' || notice.close !== '16:30')) {
+    return false;
+  }
+  return true;
+}
+
+export function hasValidSessionNotice(
+  day: string,
+  notice: (day: string) => ExchangeNotice | undefined,
+): boolean {
+  const parsed = parseValidCalendarDay(day);
+  if (!parsed) return false;
+  return isValidSessionNoticeForDay(parsed.iso, notice(parsed.iso));
+}
+
+/**
+ * 우선순위 후보(`explicit` → `timingPolicy.exchangeNotice` → `KRX_EXCHANGE_NOTICE` 환경변수 등) 중
+ * 해당 일자에 유효한 첫 공지를 반환하고, 없으면 내장 확정 `sessions`를 조회한다.
+ */
+export function resolveSessionNotice(
+  day: string,
+  ...candidates: (ExchangeNotice | undefined)[]
+): ExchangeNotice | undefined {
+  const parsed = parseValidCalendarDay(day);
+  if (!parsed) return undefined;
+  for (const candidate of candidates) {
+    if (isValidSessionNoticeForDay(parsed.iso, candidate)) {
+      return candidate;
+    }
+  }
+  const builtin = krxSessionNotice(parsed.iso);
+  return isValidSessionNoticeForDay(parsed.iso, builtin) ? builtin : undefined;
+}
+
+/**
+ * 지정 일자의 확정된 KRX 정규장 개장·폐장 시각(`{ open, close }`)을 반환한다.
+ * - KRX 거래일이 아니거나(`!isKrxTradingDay`), 공지 필수 특수일(`requiredNotices`: `2027-01-04`, `2027-11-18` 등)인데
+ *   내장 확정 `sessions`와 유효 외부 `notice`가 모두 없으면 Fail-Closed로 `null`을 반환한다.
+ */
+export function resolveConfirmedKrxHours(
+  day: string,
+  notice?: ExchangeNotice,
+): { open: string; close: string } | null {
+  if (!isKrxTradingDay(day)) return null;
+  const resolved = resolveSessionNotice(day, notice);
+  if (needsSessionNotice(day) && !resolved) return null;
+  return resolved ? { open: resolved.open, close: resolved.close } : { open: '09:00', close: '15:30' };
+}
+
+/** 지정 일자가 거래일이며(필수 특수일인 경우 유효 공지까지 포함해) 정규장 세션 시각이 확정되었는지 반환한다. */
+export function hasConfirmedKrxSession(day: string, notice?: ExchangeNotice): boolean {
+  return resolveConfirmedKrxHours(day, notice) !== null;
+}
+
 export function isKrxTradingDay(day: string): boolean {
   const parsed = parseValidCalendarDay(day);
   if (!parsed) return false;
@@ -186,22 +255,6 @@ export function krxTradingDates(from: string, to: string): string[] {
     if (isKrxTradingDay(day)) dates.push(day);
   }
   return dates;
-}
-
-function hasValidSessionNotice(
-  day: string,
-  notice: (day: string) => ExchangeNotice | undefined,
-): boolean {
-  const resolved = notice(day);
-  return Boolean(
-    resolved &&
-      resolved.date === day &&
-      /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(resolved.open) &&
-      /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(resolved.close) &&
-      resolved.open < resolved.close &&
-      typeof resolved.source === 'string' &&
-      resolved.source.startsWith('https://'),
-  );
 }
 
 export function verifyCalendar(

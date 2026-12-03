@@ -1,6 +1,11 @@
 import { z } from 'zod';
 
-import { isoDay, isKrxTradingDay, krxSessionNotice, needsSessionNotice } from './krx-calendar.ts';
+import {
+  isoDay,
+  needsSessionNotice,
+  resolveConfirmedKrxHours,
+  resolveSessionNotice,
+} from './krx-calendar.ts';
 
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, '시각은 HH:MM으로 입력하세요.');
 export const sessionWindow = z
@@ -62,27 +67,31 @@ export type OncePolicy = z.infer<typeof oncePolicy>;
 export type StrategyPolicy = z.infer<typeof strategyPolicy>;
 
 // Normal session unless an exchange notice specifies a different session for that date.
-// The operator still confirms that the selected date is a trading day.
+// Display/default helper; operational runtime gates must use resolveConfirmedKrxHours / sessionBounds / afterCloseBuffer.
 export function krxHours(date: string, notice?: ExchangeNotice) {
-  const session = notice?.date === date ? notice : krxSessionNotice(date);
+  const session = resolveSessionNotice(date, notice);
   return session ? { open: session.open, close: session.close } : { open: '09:00', close: '15:30' };
 }
 export function afterCloseBuffer(day: string, now: number, notice?: ExchangeNotice) {
-  const iso = isoDay(day);
-  if (needsSessionNotice(iso) && notice?.date !== iso && !krxSessionNotice(iso)) return false;
-  return isKrxTradingDay(iso) && now >= Date.parse(iso + 'T' + krxHours(iso, notice).close + ':00+09:00') + 600000;
+  const confirmed = resolveConfirmedKrxHours(day, notice);
+  if (!confirmed) return false;
+  const iso = isoDay(day.trim());
+  return now >= Date.parse(iso + 'T' + confirmed.close + ':00+09:00') + 600000;
 }
-// 1단계에서는 KST 주말만 차단하며 평일 공휴일은 차단하지 않는다.
+// 1단계에서는 KST 주말만 차단하며 평일 공휴일은 차단하지 않는다(단, 공지 미확정 필수 특수일은 Fail-Closed).
 export function isKstWeekend(date: string) {
   const day = new Date(date + 'T12:00:00+09:00').getUTCDay();
   return day === 0 || day === 6;
 }
 export function sessionBounds(date: string, window: { open: string; close: string }, notice?: ExchangeNotice) {
-  const official = krxHours(date, notice);
+  const iso = isoDay(date.trim());
+  if (isKstWeekend(iso)) return null;
+  if (needsSessionNotice(iso) && !resolveSessionNotice(iso, notice)) return null;
+  const official = krxHours(iso, notice);
   const open = window.open > official.open ? window.open : official.open;
   const close = window.close < official.close ? window.close : official.close;
-  if (isKstWeekend(date) || open >= close) return null;
-  return { start: Date.parse(date + 'T' + open + ':00+09:00'), end: Date.parse(date + 'T' + close + ':00+09:00') };
+  if (open >= close) return null;
+  return { start: Date.parse(iso + 'T' + open + ':00+09:00'), end: Date.parse(iso + 'T' + close + ':00+09:00') };
 }
 export function defaultOncePolicy(date: string): OncePolicy {
   return {

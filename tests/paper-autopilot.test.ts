@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { stateSnapshotSchema } from '../shared/contracts.ts';
 import { atr } from '../shared/indicators.ts';
-import { checkCalendarFreshness } from '../shared/krx-calendar.ts';
+import { checkCalendarFreshness, krxTradingDates } from '../shared/krx-calendar.ts';
 import type { StoredBar } from '../shared/market-data.ts';
 import {
   AUTOPILOT_DAILY_ATTEMPT_CAP,
@@ -6478,5 +6478,521 @@ test('2026-12-30 마감 후 2027-01-04 기준자산 승계, 미공지 특수일(
     autopilot.close();
     realtime.stop(true);
     h.cleanup();
+  }
+});
+
+// ============================================================================
+// [R3] 미공지 특수일(2027-01-04·2027-11-18) 장중/주문/Realtime Fail-Closed 및 server/http.ts KRX_EXCHANGE_NOTICE 4경로 결선 검증
+// ============================================================================
+
+test('R3: 미공지 2027-01-04·2027-11-18에서 Realtime.sessionOpen·Autopilot.isWithinRegularSession·PaperBroker.submit이 전부 차단되고, 공지 주입 시 10:00 이후만 열리며 Realtime 확정 일봉 룩백이 통과한다', async (t) => {
+  const h = createMockAutopilotHarness({
+    t,
+    initialNow: Date.parse('2027-01-04T09:05:00+09:00'),
+    sessionDate: '2027-01-04',
+  });
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261231');
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const paperNoNotice = new PaperBroker(h.store, h.kis);
+  const rtNoNotice = new Realtime(
+    h.store,
+    paperNoNotice,
+    {
+      approvalKey: SECRET_CANARIES.approvalKey,
+      htsId: SECRET_CANARIES.htsId,
+      session: { date: '2027-01-04', open: '09:00', close: '15:30', verified: true },
+    },
+    h.connect,
+    h.now,
+  );
+  const marketNoNotice = new MarketData(h.store, h.kis, fetch, () => false);
+  const syncNoNotice = new MarketDataSync(h.store, h.kis, marketNoNotice, () => false);
+  const apNoNotice = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper: paperNoNotice,
+    realtime: rtNoNotice,
+    sync: syncNoNotice,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    // 1) 미공지 2027-01-04 09:05 및 10:05, 미공지 2027-11-18 09:05 모두 Fail-Closed(false)
+    assert.equal(rtNoNotice.sessionOpen(), false);
+    assert.equal(
+      apNoNotice.isWithinRegularSession('2027-01-04', Date.parse('2027-01-04T09:05:00+09:00')),
+      false,
+    );
+    assert.equal(
+      apNoNotice.isWithinRegularSession('2027-01-04', Date.parse('2027-01-04T10:05:00+09:00')),
+      false,
+    );
+    assert.equal(
+      apNoNotice.isWithinRegularSession('2027-11-18', Date.parse('2027-11-18T09:05:00+09:00')),
+      false,
+    );
+
+    rtNoNotice.setSession(
+      {
+        approvalKey: SECRET_CANARIES.approvalKey,
+        htsId: SECRET_CANARIES.htsId,
+        session: { date: '2027-11-18', open: '09:00', close: '15:30', verified: true },
+      },
+      'manual',
+    );
+    h.setNow(Date.parse('2027-11-18T09:05:00+09:00'));
+    assert.equal(rtNoNotice.sessionOpen(), false);
+
+    // 2) 미공지 2027-01-04 09:05 및 10:05에 PaperBroker.submit(자율운용 컨텍스트) 호출 시 KisNotSent 차단 및 브로커 POST 0건
+    for (const ts of ['2027-01-04T09:05:00+09:00', '2027-01-04T10:05:00+09:00']) {
+      h.setNow(Date.parse(ts));
+      await assert.rejects(
+        paperNoNotice.submit(
+          {
+            requestId: randomUUID(),
+            code: '005930',
+            side: 'buy',
+            qty: 1,
+            price: 70_000,
+          },
+          undefined,
+          undefined,
+          undefined,
+          {
+            capability: AUTOPILOT_SUBMIT_CAPABILITY,
+            account: h.kis.accountFingerprint(),
+            day: '2027-01-04',
+            signalKey: `test-sig-${ts}`,
+            intent: 'entry',
+            assetKind: 'stock',
+            policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
+            expectedPolicyRevision: h.store.autopilotConfig().revision,
+          },
+        ),
+        (err: unknown) => err instanceof KisNotSent,
+      );
+    }
+    assert.equal(h.submittedOrders.length, 0);
+
+    // 3) 2027-01-04(10:00~15:30) 및 2027-11-18(10:00~16:30) 공지 주입 시 09:05 false, 10:05 true 검증
+    const jan4Notice = {
+      date: '2027-01-04',
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+    };
+    paperNoNotice.setEnvExchangeNotice(jan4Notice);
+    const rtWithJan4 = new Realtime(
+      h.store,
+      paperNoNotice,
+      {
+        approvalKey: SECRET_CANARIES.approvalKey,
+        htsId: SECRET_CANARIES.htsId,
+        session: { date: '2027-01-04', open: '10:00', close: '15:30', verified: true },
+      },
+      h.connect,
+      h.now,
+      undefined,
+      jan4Notice,
+    );
+    h.setNow(Date.parse('2027-01-04T09:05:00+09:00'));
+    assert.equal(rtWithJan4.sessionOpen(), false);
+    h.setNow(Date.parse('2027-01-04T10:05:00+09:00'));
+    assert.equal(rtWithJan4.sessionOpen(), true);
+    rtWithJan4.stop(true);
+
+    const csatNotice = {
+      date: '2027-11-18',
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+    };
+    paperNoNotice.setEnvExchangeNotice(csatNotice);
+    const rtWithCsat = new Realtime(
+      h.store,
+      paperNoNotice,
+      {
+        approvalKey: SECRET_CANARIES.approvalKey,
+        htsId: SECRET_CANARIES.htsId,
+        session: { date: '2027-11-18', open: '10:00', close: '16:30', verified: true },
+      },
+      h.connect,
+      h.now,
+      undefined,
+      csatNotice,
+    );
+    h.setNow(Date.parse('2027-11-18T09:05:00+09:00'));
+    assert.equal(rtWithCsat.sessionOpen(), false);
+    h.setNow(Date.parse('2027-11-18T10:05:00+09:00'));
+    assert.equal(rtWithCsat.sessionOpen(), true);
+    h.setNow(Date.parse('2027-11-18T16:05:00+09:00'));
+    assert.equal(rtWithCsat.sessionOpen(), true);
+    rtWithCsat.stop(true);
+
+    // 4) 2027-01-05 확정 일봉 전략 룩백(20261228 ~ 20270104):
+    //    2027-01-04 공지 미주입 시 '직전 거래일 확정 일봉 미확인' hold, 공지 주입 시 verifyCalendar 통과 및 매수 집행
+    const contractDir = mkdtempSync(join(tmpdir(), 'r3-rt-lookback-'));
+    try {
+      const contractDbPath = join(contractDir, 'strategy.sqlite');
+      const cStore = new Store(contractDbPath);
+      try {
+        const stratId = 'strat-daily-2027';
+        const emaRule = { kind: 'ma_crossover' as const, maType: 'ema' as const, fast: 2, slow: 3 };
+        cStore.update((s) => {
+          s.strategies.push({
+            id: stratId,
+            name: 'EMA 2/3 Daily',
+            environment: 'kis-paper',
+            code: '005930',
+            qty: 1,
+            revision: 1,
+            fast: 2,
+            slow: 3,
+            rule: emaRule,
+            active: false,
+            lastSignal: 'hold',
+            lastTick: -1,
+          });
+        });
+        const lookbackDates = ['20261228', '20261229', '20261230', '20270104'];
+        const lookbackCloses = [10_000, 10_000, 9_500, 11_000];
+        const runId = randomUUID();
+        cStore.saveDaily(
+          {
+            id: runId,
+            code: '005930',
+            from: '20261228',
+            to: '20270104',
+            adjustment: 'raw',
+            triggerSource: 'post_close_sync',
+            syncRunId: randomUUID(),
+            source: 'kis-rest',
+            exchange: 'KRX',
+            endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+            startedAt: '2027-01-04T07:00:00.000Z',
+            captureDate: '20270104',
+            nextDate: null,
+            coverageComplete: true,
+            status: {
+              environment: 'kis-paper',
+              source: 'kis-rest',
+              phase: 'ready',
+              observedAt: '2027-01-04T07:00:00.000Z',
+              lastSuccessAt: '2027-01-04T07:00:00.000Z',
+              staleAfterMs: 86_400_000,
+              error: null,
+              complete: true,
+              pages: 1,
+            },
+            quality: {
+              state: 'passed',
+              missingDates: [],
+              unexpectedDates: [],
+              candidateMissingDates: [],
+              duplicates: 0,
+              emptyWindows: [],
+            },
+          },
+          lookbackDates.map((d, idx) => ({
+            code: '005930',
+            date: d,
+            open: lookbackCloses[idx]!,
+            high: lookbackCloses[idx]!,
+            low: lookbackCloses[idx]!,
+            close: lookbackCloses[idx]!,
+            volume: 1_000,
+            adjustment: 'raw',
+            source: 'kis-rest',
+            collectedAt: '2027-01-04T07:00:00.000Z',
+          })),
+        );
+
+        const contract: StrategyContract = {
+          contractId: randomUUID(),
+          ledgerPath: contractDbPath,
+          accountFingerprint: h.kis.accountFingerprint(),
+          strategyId: stratId,
+          revision: 1,
+          code: '005930',
+          qty: 1,
+          fast: 2,
+          slow: 3,
+          rule: emaRule,
+          startsAt: '2027-01-05T09:00:00+09:00',
+          endsAt: '2027-01-05T15:30:00+09:00',
+          maxOrderAmount: 200_000,
+          maxTotalAmount: 400_000,
+          maxAttempts: 2,
+          sellPolicy: 'deny',
+        };
+
+        h.setNow(Date.parse('2027-01-05T10:05:02+09:00'));
+        const cPaper = new PaperBroker(cStore, h.kis, undefined, contract);
+        const rtUnconfirmed = new Realtime(
+          cStore,
+          cPaper,
+          {
+            approvalKey: SECRET_CANARIES.approvalKey,
+            htsId: SECRET_CANARIES.htsId,
+            session: { date: '2027-01-05', open: '09:00', close: '15:30', verified: true },
+          },
+          h.connect,
+          h.now,
+        );
+        rtUnconfirmed.start('005930');
+        const wsUnconf = h.sockets.at(-1)!;
+        wsUnconf.emit('open');
+        wsUnconf.acknowledgeAll(['005930'], SECRET_CANARIES.htsId);
+        wsUnconf.frame(buildWsPriceFrame('005930', 70_000, 5, '100500', '20270105'));
+        await rtUnconfirmed.reconcile();
+        rtUnconfirmed.setStrategyActive(stratId, true);
+        wsUnconf.frame(buildWsPriceFrame('005930', 70_000, 10, '100501', '20270105'));
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(
+          cStore.read().strategies.find((s) => s.id === stratId)?.evaluations?.[0]?.reason,
+          '직전 거래일 확정 일봉 미확인',
+        );
+        assert.equal(h.submittedOrders.length, 0);
+        rtUnconfirmed.stop(true);
+
+        // 이제 2027-01-04 공지를 주입한 Realtime에서는 동일 룩백이 통과되어 확정 일봉 매수 주문 전송
+        h.setNow(Date.parse('2027-01-05T10:05:03+09:00'));
+        cPaper.setEnvExchangeNotice(jan4Notice);
+        const rtConfirmed = new Realtime(
+          cStore,
+          cPaper,
+          {
+            approvalKey: SECRET_CANARIES.approvalKey,
+            htsId: SECRET_CANARIES.htsId,
+            session: { date: '2027-01-05', open: '09:00', close: '15:30', verified: true },
+          },
+          h.connect,
+          h.now,
+          undefined,
+          jan4Notice,
+        );
+        rtConfirmed.start('005930');
+        const wsConf = h.sockets.at(-1)!;
+        wsConf.emit('open');
+        wsConf.acknowledgeAll(['005930'], SECRET_CANARIES.htsId);
+        wsConf.frame(buildWsPriceFrame('005930', 70_000, 15, '100501', '20270105'));
+        await rtConfirmed.reconcile();
+        rtConfirmed.setStrategyActive(stratId, true);
+        wsConf.frame(buildWsPriceFrame('005930', 70_000, 20, '100502', '20270105'));
+        for (let i = 0; i < 40 && h.submittedOrders.length === 0; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.equal(h.submittedOrders.length, 1);
+        assert.equal(cStore.paperOrders()[0]?.strategy?.signalBarDate, '20270104');
+        rtConfirmed.stop(true);
+      } finally {
+        cStore.close();
+      }
+    } finally {
+      rmSync(contractDir, { recursive: true, force: true });
+    }
+  } finally {
+    apNoNotice.close();
+    rtNoNotice.stop(true);
+    h.cleanup();
+  }
+});
+
+test('R3: server/http.ts makeServer에서 KRX_EXCHANGE_NOTICE 환경변수만으로 MarketData·Realtime·PaperAutopilot(18:00 장후 마감)이 일관 통과하고 미주입 시 모두 Fail-Closed 차단된다', async (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  const prevWsSession = process.env.KIS_WS_SESSION;
+  const prevWsKey = process.env.KIS_WS_APPROVAL_KEY;
+  const prevHtsId = process.env.KIS_HTS_ID;
+
+  try {
+    // 1) KRX_EXCHANGE_NOTICE 미주입 시: 2027-11-18 09:05 Realtime 차단 · 18:00 MarketData 및 Autopilot 장후 마감 차단
+    delete process.env.KRX_EXCHANGE_NOTICE;
+    process.env.KIS_WS_APPROVAL_KEY = SECRET_CANARIES.approvalKey;
+    process.env.KIS_HTS_ID = SECRET_CANARIES.htsId;
+    process.env.KIS_WS_SESSION = JSON.stringify({
+      date: '2027-11-18',
+      open: '09:00',
+      close: '15:30',
+      verified: true,
+    });
+
+    const hUnconf = createMockAutopilotHarness({
+      t,
+      initialNow: Date.parse('2027-11-18T09:05:00+09:00'),
+      sessionDate: '2027-11-18',
+    });
+    seedMasterAndBars(hUnconf.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20271118');
+    const srvUnconf = makeServer(hUnconf.store, hUnconf.kis, [0], undefined, {
+      connect: hUnconf.connect,
+      now: hUnconf.now,
+    });
+    await new Promise<void>((resolve) => srvUnconf.listen(0, '127.0.0.1', resolve));
+    const portUnconf = (srvUnconf.address() as AddressInfo).port;
+    const baseUnconf = `http://127.0.0.1:${portUnconf}`;
+    const localHeaders = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+
+    try {
+      const rtStartRes = await fetch(`${baseUnconf}/api/kis/realtime/start`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ code: '005930' }),
+      });
+      assert.equal(rtStartRes.status, 400);
+
+      hUnconf.setNow(Date.parse('2027-11-18T18:00:00+09:00'));
+      const dailyStartUnconf = await fetch(`${baseUnconf}/api/data/daily`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({
+          id: randomUUID(),
+          code: '069500',
+          from: '20271118',
+          to: '20271118',
+          adjustment: 'raw',
+        }),
+      });
+      assert.equal(dailyStartUnconf.status, 400);
+
+      const armUnconf = await fetch(`${baseUnconf}/api/autopilot/arm`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: '{}',
+      });
+      assert.equal(armUnconf.status, 200);
+      const armUnconfSnap = (await armUnconf.json()).autopilot;
+      assert.equal(armUnconfSnap.dailyClose, null, '미공지 수능일 18:00에는 장후 마감이 실행되면 안 됩니다.');
+      assert.notEqual(armUnconfSnap.phase, 'post_close_done');
+    } finally {
+      await fetch(`${baseUnconf}/api/autopilot/disarm`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: '{}',
+      }).catch(() => {});
+      await new Promise<void>((resolve) => srvUnconf.close(() => resolve()));
+      hUnconf.cleanup();
+    }
+
+    // 2) KRX_EXCHANGE_NOTICE 환경변수만으로(KIS_WS_SESSION 미설정, timingPolicy 미설정) 3개 경로 일관 통과 검증
+    delete process.env.KIS_WS_SESSION;
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify({
+      date: '2027-11-18',
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+    });
+
+    const hConf = createMockAutopilotHarness({
+      t,
+      initialNow: Date.parse('2027-11-18T09:05:00+09:00'),
+      sessionDate: '2027-11-18',
+    });
+    seedMasterAndBars(hConf.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20271118');
+    t.mock.method(hConf.kis, 'dailyPage', async () => [
+      { date: '20271118', open: 100, high: 100, low: 100, close: 100, volume: 500 },
+    ]);
+
+    const srvConf = makeServer(hConf.store, hConf.kis, [0], undefined, {
+      connect: hConf.connect,
+      now: hConf.now,
+    });
+    await new Promise<void>((resolve) => srvConf.listen(0, '127.0.0.1', resolve));
+    const portConf = (srvConf.address() as AddressInfo).port;
+    const baseConf = `http://127.0.0.1:${portConf}`;
+
+    try {
+      // 09:05 KST: 10:00 개장 전이므로 Realtime 시작 거부
+      const rtBefore10 = await fetch(`${baseConf}/api/kis/realtime/start`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ code: '005930' }),
+      });
+      assert.equal(rtBefore10.status, 400);
+
+      // 10:05 KST: KRX_EXCHANGE_NOTICE(10:00~16:30)로 Realtime 시작 성공 후 정지
+      hConf.setNow(Date.parse('2027-11-18T10:05:00+09:00'));
+      const rtAt1005 = await fetch(`${baseConf}/api/kis/realtime/start`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ code: '005930' }),
+      });
+      assert.equal(rtAt1005.status, 200);
+      await fetch(`${baseConf}/api/kis/realtime/stop`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: '{}',
+      });
+
+      // 15:45 KST: 16:30 폐장 전이므로 MarketData 당일 수집 차단
+      hConf.setNow(Date.parse('2027-11-18T15:45:00+09:00'));
+      const dailyAt1545 = await fetch(`${baseConf}/api/data/daily`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({
+          id: randomUUID(),
+          code: '069500',
+          from: '20271118',
+          to: '20271118',
+          adjustment: 'raw',
+        }),
+      });
+      assert.equal(dailyAt1545.status, 400);
+
+      // 18:00 KST(>= 16:40): MarketData 당일 수집 passed + PaperAutopilot 장후 마감(post_close_done, dailyClose 생성) 일관 통과!
+      hConf.setNow(Date.parse('2027-11-18T18:00:00+09:00'));
+      const dailyId = randomUUID();
+      const dailyAt1800 = await fetch(`${baseConf}/api/data/daily`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({
+          id: dailyId,
+          code: '069500',
+          from: '20271118',
+          to: '20271118',
+          adjustment: 'raw',
+          calendar: {
+            source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+            dates: krxTradingDates('20271118', '20271118'),
+          },
+        }),
+      });
+      assert.equal(dailyAt1800.status, 200);
+      const stepRes = await fetch(`${baseConf}/api/data/daily/step`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ id: dailyId }),
+      });
+      assert.equal(stepRes.status, 200);
+      assert.equal((await stepRes.json()).run.quality.state, 'passed');
+
+      const armAt1800 = await fetch(`${baseConf}/api/autopilot/arm`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: '{}',
+      });
+      assert.equal(armAt1800.status, 200);
+      const armAt1800Snap = (await armAt1800.json()).autopilot;
+      assert.equal(armAt1800Snap.phase, 'post_close_done');
+      assert.ok(armAt1800Snap.dailyClose);
+      assert.equal(armAt1800Snap.dailyClose.day, '2027-11-18');
+    } finally {
+      await fetch(`${baseConf}/api/autopilot/disarm`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: '{}',
+      }).catch(() => {});
+      await new Promise<void>((resolve) => srvConf.close(() => resolve()));
+      hConf.cleanup();
+    }
+  } finally {
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+    if (prevWsSession === undefined) delete process.env.KIS_WS_SESSION;
+    else process.env.KIS_WS_SESSION = prevWsSession;
+    if (prevWsKey === undefined) delete process.env.KIS_WS_APPROVAL_KEY;
+    else process.env.KIS_WS_APPROVAL_KEY = prevWsKey;
+    if (prevHtsId === undefined) delete process.env.KIS_HTS_ID;
+    else process.env.KIS_HTS_ID = prevHtsId;
   }
 });

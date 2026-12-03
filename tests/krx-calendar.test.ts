@@ -17,6 +17,7 @@ import {
   calendarSource,
   checkCalendarFreshness,
   getKrxHolidaysForYear,
+  hasConfirmedKrxSession,
   historicalCalendarSource,
   isCalendarSnapshotFresh,
   isHistoricalCalendarYearCovered,
@@ -26,10 +27,19 @@ import {
   krxSessionNotice,
   krxTradingDates,
   needsSessionNotice,
+  resolveConfirmedKrxHours,
   verifyCalendar,
   verifyHistoricalCalendar,
 } from '../shared/krx-calendar.ts';
-import { afterCloseBuffer, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
+import { initialState } from '../shared/fixtures.ts';
+import {
+  afterCloseBuffer,
+  defaultOncePolicy,
+  krxHours,
+  sessionBounds,
+  type ExchangeNotice,
+} from '../shared/trading-policy.ts';
+import { evaluateOncePreflight } from '../src/pages/trading-settings-helpers.ts';
 
 test('2022~2027 연도별 거래일 수(246/245/244/242/244/245), 주말 휴장 오기 0건 및 결정론 SHA-256 정합성을 만족한다', () => {
   assert.equal(KRX_HISTORICAL_MIN_YEAR, 2022);
@@ -159,6 +169,13 @@ test('2027-01-04(연초 개장일) 및 2027-11-18(교육부 확정 수능일)은
   assert.equal(krxSessionNotice('20270104'), undefined);
   assert.equal(krxSessionNotice('2027-11-18'), undefined);
   assert.equal(krxSessionNotice('20271118'), undefined);
+  assert.equal(hasConfirmedKrxSession('2027-01-04'), false);
+  assert.equal(hasConfirmedKrxSession('2027-11-18'), false);
+  assert.equal(resolveConfirmedKrxHours('2027-01-04'), null);
+  assert.equal(resolveConfirmedKrxHours('2027-11-18'), null);
+  assert.equal(sessionBounds('2027-01-04', { open: '09:00', close: '15:30' }), null);
+  assert.equal(sessionBounds('2027-11-18', { open: '09:00', close: '15:30' }), null);
+  assert.equal(sessionBounds('2027-11-18', { open: '15:45', close: '16:15' }), null);
 
   // 3) 연도 경계(20261228 ~ 20270105): 공지 미주입 시 5거래일 목록은 산출되나 verified === false (Fail-Closed)
   const expectedBoundaryDates = ['20261228', '20261229', '20261230', '20270104', '20270105'];
@@ -214,6 +231,12 @@ test('2027-01-04(연초 개장일) 및 2027-11-18(교육부 확정 수능일)은
     day === '2027-11-18' ? csatNotice : krxSessionNotice(day),
   );
   assert.equal(verifiedCsat.verified, true);
+  assert.equal(hasConfirmedKrxSession('2027-11-18', csatNotice), true);
+  assert.deepEqual(resolveConfirmedKrxHours('2027-11-18', csatNotice), {
+    open: '10:00',
+    close: '16:30',
+  });
+  assert.ok(sessionBounds('2027-11-18', { open: '15:45', close: '16:15' }, csatNotice));
   assert.deepEqual(krxHours('2027-11-18', csatNotice), { open: '10:00', close: '16:30' });
   assert.equal(
     afterCloseBuffer('20271118', Date.parse('2027-11-18T15:40:00+09:00'), csatNotice),
@@ -228,6 +251,59 @@ test('2027-01-04(연초 개장일) 및 2027-11-18(교육부 확정 수능일)은
     afterCloseBuffer('20271118', Date.parse('2027-11-18T16:40:00+09:00'), csatNotice),
     true,
   );
+
+  // 5) [R3 Astra Minor 1] 매매설정 Pre-flight에서 미공지 2027-11-18 + 15:45~16:15 입력 시
+  //    평시 09:00~15:30 공식 정규장 단정 없이 공지 미확인(Fail-Closed) 판정이 선행됨을 검증
+  const basePolicy = defaultOncePolicy('2027-11-18');
+  const unconfirmedPreflight = evaluateOncePreflight(
+    {
+      kind: 'once',
+      date: '2027-11-18',
+      code: '005930',
+      orderType: 'limit',
+      maxQty: 1,
+      maxAmount: 100_000,
+      allowExistingHolding: false,
+      cancelProbe: false,
+      policy: {
+        ...basePolicy,
+        session: { open: '15:45', close: '16:15' },
+        exchangeNotice: undefined,
+      },
+    },
+    initialState(),
+    true,
+    Date.parse('2027-11-10T10:00:00+09:00'),
+  );
+  const unconfirmedSessionItem = unconfirmedPreflight.items.find((i) => i.id === 'once-session')!;
+  assert.equal(unconfirmedSessionItem.severity, 'block');
+  assert.match(unconfirmedSessionItem.detail, /공식 정규장 공지 미입력\(Fail-Closed\)/);
+  assert.doesNotMatch(unconfirmedSessionItem.detail, /09:00~15:30/);
+
+  const confirmedPreflight = evaluateOncePreflight(
+    {
+      kind: 'once',
+      date: '2027-11-18',
+      code: '005930',
+      orderType: 'limit',
+      maxQty: 1,
+      maxAmount: 100_000,
+      allowExistingHolding: false,
+      cancelProbe: false,
+      policy: {
+        ...basePolicy,
+        session: { open: '15:45', close: '16:15' },
+        exchangeNotice: csatNotice,
+      },
+    },
+    initialState(),
+    true,
+    Date.parse('2027-11-10T10:00:00+09:00'),
+  );
+  const confirmedSessionItem = confirmedPreflight.items.find((i) => i.id === 'once-session')!;
+  assert.equal(confirmedSessionItem.severity, 'ok');
+  assert.match(confirmedSessionItem.detail, /실효 15:45~16:15 KST/);
+  assert.match(confirmedSessionItem.detail, /공식 10:00~16:30 KST/);
 });
 
 test('2022~2025 주요 임시공휴일·선거일 휴장 및 인접 거래일 판정이 정확하다', () => {
