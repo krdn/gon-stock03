@@ -5,7 +5,8 @@ import { KisClient, koreaDate } from '../server/kis.ts';
 import { paperOrderInput, orderInput, paperLedgerSchema } from '../shared/contracts.ts';
 import { PaperBroker, paperApprovalSchema } from '../server/paper.ts';
 import { onceTerms, type TradingTerms } from '../shared/trading-plan.ts';
-import { approvalBinding, defaultOncePolicy } from '../shared/trading-policy.ts';
+import { approvalBinding, defaultOncePolicy, defaultStrategyPolicy, oncePolicy } from '../shared/trading-policy.ts';
+import type { StrategyContract } from '../server/strategy-contract.ts';
 import { activeTerms, fixTradingDraft, readPreparedRun, saveTradingDraft } from '../server/trading-plans.ts';
 import { Store } from '../server/store.ts';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -1848,9 +1849,9 @@ test('R5: 2027-11-18 10:00~15:30 KRX_EXCHANGE_NOTICE로 고정한 미소비 1회
     const prepared = readPreparedRun(manifestPath, 'once');
     assert.ok('requestId' in prepared.config && 'policy' in prepared.config && prepared.config.policy);
     assert.deepEqual(prepared.config.policy.exchangeNotice, notice1530);
-    assert.deepEqual(prepared.config.exchangeNotice, notice1530);
+    assert.equal(prepared.config.exchangeNoticeOrigin, 'env');
     const bindingStr = approvalBinding(prepared.config)!;
-    assert.ok(bindingStr.includes('exchange-notice-v1'));
+    assert.ok(!bindingStr.includes('exchange-notice-v1'));
     assert.ok(bindingStr.includes('15:30'));
     assert.ok(bindingStr.includes(notice1530.source));
 
@@ -1859,7 +1860,6 @@ test('R5: 2027-11-18 10:00~15:30 KRX_EXCHANGE_NOTICE로 고정한 미소비 1회
     try {
       const tampered = JSON.parse(originalManifestBytes);
       tampered.config.policy.exchangeNotice = notice1630;
-      tampered.config.exchangeNotice = notice1630;
       writeFileSync(manifestPath, JSON.stringify(tampered) + '\n', { mode: 0o600 });
       assert.throws(() => readPreparedRun(manifestPath, 'once'), /고정 시 준비한 승인 원장이 아닙니다/);
     } finally {
@@ -1950,6 +1950,420 @@ test('R5: 2027-11-18 10:00~15:30 KRX_EXCHANGE_NOTICE로 고정한 미소비 1회
       await srv1530.close();
       runStore2.close();
       f.store.close();
+    }
+  } finally {
+    t.mock.timers.reset();
+    rmSync(dir, { recursive: true, force: true });
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
+});
+
+test('R6: (1) 공지 미고정 전략 계약의 런타임 KRX_EXCHANGE_NOTICE 폴백 금지, (2) 레거시 approvalBinding 100% 호환, (3) UI 우선 공지 공존 처리, (4) 타 일자 전략 환경 공지 비과차단을 검증한다', async (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  const dir = mkdtempSync(join(tmpdir(), 'r6-final-binding-'));
+  try {
+    const csatDate = '2027-11-18';
+    const jan4Date = '2027-01-04';
+    const csatNotice1530 = {
+      date: csatDate,
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat-1530.htm',
+    };
+    const csatNotice1630 = {
+      date: csatDate,
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat-1630.htm',
+    };
+    const jan4Notice = {
+      date: jan4Date,
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+    };
+
+    // ------------------------------------------------------------------------
+    // [1. Blocker 1] 공지 없이 고정한 전략 계약에 추후 KRX_EXCHANGE_NOTICE(2027-11-18 10:00~16:30)를 추가해 재시작해도
+    //                2027-11-18 15:45 PaperBroker.submit이 모의 POST 0건·paper_orders 0건으로 거부됨!
+    // ------------------------------------------------------------------------
+    delete process.env.KRX_EXCHANGE_NOTICE;
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-11-17T09:30:00+09:00') });
+
+    const stratSourcePath = join(dir, 'strat-source.sqlite');
+    const fStrat = fixture('success', 0, undefined, stratSourcePath);
+    Object.assign(fStrat.response, {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      quoteFields: { stck_shrn_iscd: '005930', sltr_yn: 'N' },
+    });
+    const seedFreshMaster = (targetStore: Store) => {
+      targetStore.saveMasters([
+        {
+          exchange: 'KOSPI',
+          source: 'fixture',
+          collectedAt: new Date().toISOString(),
+          sha256: 'a'.repeat(64),
+          rows: [
+            {
+              code: '005930',
+              name: '삼성전자',
+              isin: 'KR7005930003',
+              kind: 'stock',
+              exchange: 'KOSPI',
+              group: 'ST',
+              tradingHalted: false,
+              liquidation: false,
+            },
+          ],
+        },
+      ]);
+    };
+    seedFreshMaster(fStrat.store);
+    fStrat.store.update((s) => {
+      s.strategies.push({
+        id: 'r6-strat',
+        name: 'R6 Strategy',
+        environment: 'kis-paper',
+        code: '005930',
+        qty: 1,
+        revision: 1,
+        fast: 2,
+        slow: 3,
+        active: false,
+        lastSignal: 'hold',
+        lastTick: -1,
+      });
+    });
+
+    const unpinnedStratTerms: TradingTerms = {
+      kind: 'strategy',
+      strategyId: 'r6-strat',
+      revision: 1,
+      startsAt: '2027-11-17T09:00:00+09:00',
+      endsAt: '2027-11-19T17:00:00+09:00',
+      maxOrderAmount: 150_000,
+      maxTotalAmount: 300_000,
+      maxAttempts: 2,
+      sellPolicy: 'account',
+      policy: {
+        ...defaultStrategyPolicy(),
+        masterDays: 7,
+        exchangeNotice: undefined,
+        session: { open: '00:00', close: '23:59' },
+      },
+    };
+    const stratDraft = saveTradingDraft(fStrat.store, { expectedId: null, terms: unpinnedStratTerms }).draft;
+    const stratPin = fixTradingDraft(fStrat.store, fStrat.client, { kind: 'strategy', expectedId: stratDraft.id }).draft;
+    const stratManifest = join(
+      dir,
+      'trading-runs',
+      `strategy-${stratDraft.id}`,
+      `strategy-${stratPin.runId}.json`,
+    );
+    const preparedStrat = readPreparedRun(stratManifest, 'strategy');
+    const stratContract = preparedStrat.config as StrategyContract;
+    assert.equal(stratContract.policy?.exchangeNotice, undefined);
+    assert.equal(stratContract.exchangeNoticeOrigin, undefined);
+
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(csatNotice1630);
+    const stratRunStore = new Store(preparedStrat.path, { contract: stratContract });
+    try {
+      stratRunStore.requireRealtime();
+      stratRunStore.update((s) => {
+        s.strategies[0]!.active = true;
+      });
+      const stratBroker = new PaperBroker(
+        stratRunStore,
+        fStrat.client,
+        undefined,
+        stratContract,
+        preparedStrat.checkInstrument,
+        csatNotice1630,
+      );
+      stratBroker.setRealtimeGuard(() => () => {});
+
+      t.mock.timers.setTime(new Date('2027-11-18T15:45:00+09:00').getTime());
+      await assert.rejects(
+        stratBroker.submit(
+          { requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_000 },
+          () => {},
+          { id: 'r6-strat', revision: 1, event: '20271118:1', signal: 'buy' },
+        ),
+        /정규장 세션 공지/,
+      );
+      assert.equal(fStrat.count(), 0);
+      assert.equal(fStrat.requests.length, 0);
+      assert.equal(stratRunStore.paperOrders().length, 0);
+    } finally {
+      stratRunStore.close();
+    }
+
+    // ------------------------------------------------------------------------
+    // [2. Major 1 + Opus Minor 2] 업그레이드 전 레거시 approvalBinding(접미사 없음·exchangeNoticeOrigin 없음) 호환 검증
+    // ------------------------------------------------------------------------
+    delete process.env.KRX_EXCHANGE_NOTICE;
+    t.mock.timers.setTime(new Date('2026-11-19T12:15:00+09:00').getTime());
+    seedFreshMaster(fStrat.store);
+    const legacyNotice = {
+      date: '2026-11-19',
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2026/11/05/000141/20261105000216/99303.htm',
+    };
+    const legacyDraft = saveTradingDraft(fStrat.store, {
+      expectedId: null,
+      terms: {
+        kind: 'once',
+        date: '2026-11-19',
+        code: '005930',
+        orderType: 'limit',
+        maxQty: 1,
+        maxAmount: 150_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: {
+          ...defaultOncePolicy('2026-11-19'),
+          exchangeNotice: legacyNotice,
+        },
+      },
+    }).draft;
+    const legacyPinned = fixTradingDraft(fStrat.store, fStrat.client, { kind: 'once', expectedId: legacyDraft.id }).draft;
+    const legacyManifestPath = join(
+      dir,
+      'trading-runs',
+      `approval-${legacyDraft.id}`,
+      `approval-${legacyPinned.runId}.json`,
+    );
+    const rawBundle = JSON.parse(readFileSync(legacyManifestPath, 'utf8'));
+    delete rawBundle.config.exchangeNoticeOrigin;
+    writeFileSync(legacyManifestPath, JSON.stringify(rawBundle) + '\n', { mode: 0o600 });
+
+    const exactPreUpgradeBinding = JSON.stringify([
+      rawBundle.config.ledgerPath,
+      rawBundle.config.accountFingerprint,
+      false,
+      'settings-v2',
+      'stock',
+      oncePolicy.parse(rawBundle.config.policy),
+    ]);
+    assert.equal(approvalBinding(rawBundle.config), exactPreUpgradeBinding);
+
+    const reopenedLegacy = readPreparedRun(legacyManifestPath, 'once');
+    assert.ok('requestId' in reopenedLegacy.config);
+    const legacyRunStore = new Store(reopenedLegacy.path);
+    try {
+      const legacyBroker = new PaperBroker(
+        legacyRunStore,
+        fStrat.client,
+        reopenedLegacy.config,
+        undefined,
+        reopenedLegacy.checkInstrument,
+      );
+      const legacyOrder = await legacyBroker.submit({
+        requestId: reopenedLegacy.config.requestId,
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(legacyOrder.status, 'accepted');
+    } finally {
+      legacyRunStore.close();
+    }
+
+    // ------------------------------------------------------------------------
+    // [3. Major 2] UI 15:30 공지와 환경변수 16:30 공지가 공존할 때 UI 15:30으로 고정한 승인이
+    //              10:30 정상 제출은 통과하고 15:45 제출은 차단됨!
+    // ------------------------------------------------------------------------
+    const uiCoexistSourcePath = join(dir, 'ui-coexist-source.sqlite');
+    const fUi = fixture('success', 0, undefined, uiCoexistSourcePath);
+    Object.assign(fUi.response, {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      quoteFields: { stck_shrn_iscd: '005930', sltr_yn: 'N' },
+    });
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(csatNotice1630);
+    t.mock.timers.setTime(new Date(`${csatDate}T09:30:00+09:00`).getTime());
+    seedFreshMaster(fUi.store);
+
+    const uiBlockDraft = saveTradingDraft(fUi.store, {
+      expectedId: null,
+      terms: {
+        kind: 'once',
+        date: csatDate,
+        code: '005930',
+        orderType: 'limit',
+        maxQty: 1,
+        maxAmount: 150_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: {
+          ...defaultOncePolicy(csatDate),
+          exchangeNotice: csatNotice1530,
+          session: { open: '09:00', close: '16:30' },
+        },
+      },
+    }).draft;
+    const uiBlockPin = fixTradingDraft(fUi.store, fUi.client, { kind: 'once', expectedId: uiBlockDraft.id }).draft;
+    const uiBlockManifest = join(
+      dir,
+      'trading-runs',
+      `approval-${uiBlockDraft.id}`,
+      `approval-${uiBlockPin.runId}.json`,
+    );
+    const uiBlockPrepared = readPreparedRun(uiBlockManifest, 'once');
+    assert.ok('requestId' in uiBlockPrepared.config && 'policy' in uiBlockPrepared.config && uiBlockPrepared.config.policy);
+    assert.equal(uiBlockPrepared.config.exchangeNoticeOrigin, 'policy');
+    assert.deepEqual(uiBlockPrepared.config.policy.exchangeNotice, csatNotice1530);
+
+    const uiBlockStore = new Store(uiBlockPrepared.path);
+    const srvUiBlock = await startTestServer(
+      uiBlockStore,
+      fUi.client,
+      uiBlockPrepared.config,
+      undefined,
+      undefined,
+      uiBlockPrepared.checkInstrument,
+    );
+    try {
+      t.mock.timers.setTime(new Date(`${csatDate}T15:45:00+09:00`).getTime());
+      const resUi1545 = await fetch(`${srvUiBlock.url}/api/kis/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: JSON.stringify({
+          requestId: uiBlockPrepared.config.requestId,
+          code: '005930',
+          side: 'buy',
+          qty: 1,
+          price: 70_000,
+        }),
+      });
+      assert.equal(resUi1545.status, 400);
+      assert.equal(fUi.count(), 0);
+      assert.equal(uiBlockStore.paperOrders().length, 0);
+
+      t.mock.timers.setTime(new Date(`${csatDate}T10:30:00+09:00`).getTime());
+      const resUi1030 = await fetch(`${srvUiBlock.url}/api/kis/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: JSON.stringify({
+          requestId: uiBlockPrepared.config.requestId,
+          code: '005930',
+          side: 'buy',
+          qty: 1,
+          price: 70_000,
+        }),
+      });
+      assert.equal(resUi1030.status, 200);
+      assert.equal((await resUi1030.json()).order.status, 'accepted');
+      assert.equal(fUi.count(), 1);
+      assert.equal(uiBlockStore.paperOrders().length, 1);
+    } finally {
+      await srvUiBlock.close();
+      uiBlockStore.close();
+      fUi.store.close();
+    }
+
+    // ------------------------------------------------------------------------
+    // [4. Opus Minor 1] 2027-01-04 공지로 고정한 전략 계약이 2027-11-18 환경변수 설정 하에서도
+    //                   일반 평일(2027-01-06 10:30) 주문을 과차단하지 않음!
+    // ------------------------------------------------------------------------
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(jan4Notice);
+    t.mock.timers.setTime(new Date('2027-01-04T09:15:00+09:00').getTime());
+
+    const janSourcePath = join(dir, 'jan-strat-source.sqlite');
+    const fJan = fixture('success', 0, undefined, janSourcePath);
+    Object.assign(fJan.response, {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      quoteFields: { stck_shrn_iscd: '005930', sltr_yn: 'N' },
+    });
+    seedFreshMaster(fJan.store);
+    fJan.store.update((s) => {
+      s.strategies.push({
+        id: 'jan-strat',
+        name: 'Jan Strategy',
+        environment: 'kis-paper',
+        code: '005930',
+        qty: 1,
+        revision: 1,
+        fast: 2,
+        slow: 3,
+        active: false,
+        lastSignal: 'hold',
+        lastTick: -1,
+      });
+    });
+
+    const janDraft = saveTradingDraft(fJan.store, {
+      expectedId: null,
+      terms: {
+        kind: 'strategy',
+        strategyId: 'jan-strat',
+        revision: 1,
+        startsAt: '2027-01-04T09:00:00+09:00',
+        endsAt: '2027-11-30T17:00:00+09:00',
+        maxOrderAmount: 150_000,
+        maxTotalAmount: 300_000,
+        maxAttempts: 3,
+        sellPolicy: 'account',
+        policy: {
+          ...defaultStrategyPolicy(),
+          masterDays: 7,
+          exchangeNotice: undefined,
+          session: { open: '00:00', close: '23:59' },
+        },
+      },
+    }).draft;
+    const janPin = fixTradingDraft(fJan.store, fJan.client, { kind: 'strategy', expectedId: janDraft.id }).draft;
+    const janManifest = join(
+      dir,
+      'trading-runs',
+      `strategy-${janDraft.id}`,
+      `strategy-${janPin.runId}.json`,
+    );
+    const janPrepared = readPreparedRun(janManifest, 'strategy');
+    const janContract = janPrepared.config as StrategyContract;
+    assert.deepEqual(janContract.policy?.exchangeNotice, jan4Notice);
+    assert.equal(janContract.exchangeNoticeOrigin, 'env');
+
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(csatNotice1630);
+    const janRunStore = new Store(janPrepared.path, { contract: janContract });
+    try {
+      janRunStore.requireRealtime();
+      janRunStore.update((s) => {
+        s.strategies[0]!.active = true;
+      });
+      const janBroker = new PaperBroker(
+        janRunStore,
+        fJan.client,
+        undefined,
+        janContract,
+        janPrepared.checkInstrument,
+        csatNotice1630,
+      );
+      janBroker.setRealtimeGuard(() => () => {});
+
+      t.mock.timers.setTime(new Date('2027-01-06T10:30:00+09:00').getTime());
+      const weekdayOrder = await janBroker.submit(
+        { requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_000 },
+        () => {},
+        { id: 'jan-strat', revision: 1, event: '20270106:1', signal: 'buy' },
+      );
+      assert.equal(weekdayOrder.status, 'accepted');
+      assert.equal(fJan.count(), 1);
+    } finally {
+      janRunStore.close();
+      fJan.store.close();
+      fStrat.store.close();
     }
   } finally {
     t.mock.timers.reset();

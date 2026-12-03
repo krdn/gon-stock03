@@ -1,5 +1,6 @@
 import { eligibleDailyRun } from './strategy-contract.ts';
 import {
+  isoDay,
   isCalendarSnapshotFresh,
   isKrxTradingDay,
   resolveConfirmedKrxHours,
@@ -419,12 +420,26 @@ export class Realtime {
   constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now, wsUrl = DEFAULT_WS_URL, private envNotice?: ExchangeNotice) {
     this.wsUrl = assertPaperKisWsEndpoint(wsUrl);
     this.required = store.realtimeRequired();
-    paper.setRealtimeGuard(code => this.orderGuard(code));
+    paper.setRealtimeGuard(code => this.orderGuard(code), () => this.now());
   }
   setEnvExchangeNotice(notice?: ExchangeNotice) {
     this.envNotice = notice;
   }
   private effectiveNoticeFor(day: string): ExchangeNotice | undefined {
+    if (this.paper.isDedicatedRun()) {
+      return this.paper.effectiveNoticeFor(day);
+    }
+    return resolveEffectiveExchangeNotice(day, {
+      policyNotice: this.paper.timingPolicy?.exchangeNotice,
+      envNotice: this.envNotice,
+    });
+  }
+  private historicalNoticeFor(day: string, activeSessionDay: string): ExchangeNotice | undefined {
+    if (this.paper.isDedicatedRun()) {
+      if (this.paper.timingPolicy || isoDay(day) >= isoDay(activeSessionDay)) {
+        return this.paper.effectiveNoticeFor(day);
+      }
+    }
     return resolveEffectiveExchangeNotice(day, {
       policyNotice: this.paper.timingPolicy?.exchangeNotice,
       envNotice: this.envNotice,
@@ -951,7 +966,7 @@ export class Realtime {
     const first = bars[0].date, last = bars.at(-1)!.date;
     const unverified = { signal: 'hold' as const, reason: '직전 거래일 확정 일봉 미확인' };
     if (!isKrxTradingDay(day) || !isCalendarSnapshotFresh(Number(first.slice(0,4)))) return unverified;
-    const calendar = verifyCalendar(first, addDays(day, -1), bars, d => this.effectiveNoticeFor(d));
+    const calendar = verifyCalendar(first, addDays(day, -1), bars, d => this.historicalNoticeFor(d, day));
     if (!calendar.verified || calendar.dates.length !== bars.length || last !== calendar.dates.at(-1)) return unverified;
     if (orders.some(o => o.status !== 'rejected' && o.strategy?.id === strategy.id && o.strategy.revision === revision
       && o.strategy.signalBarDate === last))

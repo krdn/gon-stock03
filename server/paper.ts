@@ -26,6 +26,7 @@ import {
   sessionBounds,
   validOncePolicy,
   type ExchangeNotice,
+  type ExchangeNoticeOrigin,
   type OncePolicy,
 } from '../shared/trading-policy.ts';
 import { DEFAULT_PAPER_MAX_QTY, MAX_ORDER_QTY, paperRecoveryInput, samePaperIntent, type PaperOrderInput, type PaperRecoveryInput } from '../shared/contracts.ts';
@@ -51,10 +52,12 @@ const configuredApproval = z.object({ ...paperApprovalSchema.shape,
   ledgerPath: z.string().min(1), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/), code: z.string().regex(/^\d{6}$/),
   maxQty: z.int().positive().max(MAX_ORDER_QTY), maxAmount: z.int().positive().max(100000000),
   assetKind: z.enum(['stock', 'etf']), policy: oncePolicy,
+  exchangeNoticeOrigin: z.enum(['policy', 'env']).optional(),
 }).strict().refine(a => {
   const pinnedNotice = a.policy.exchangeNotice ?? a.exchangeNotice;
   return (
     a.ledgerPath !== ':memory:' &&
+    (!a.exchangeNoticeOrigin || Boolean(pinnedNotice)) &&
     (!a.exchangeNotice || a.exchangeNotice.date === a.date) &&
     (!a.policy.exchangeNotice || a.policy.exchangeNotice.date === a.date) &&
     (!a.exchangeNotice || !a.policy.exchangeNotice || sameExchangeNotice(a.exchangeNotice, a.policy.exchangeNotice)) &&
@@ -64,7 +67,7 @@ const configuredApproval = z.object({ ...paperApprovalSchema.shape,
 }, '고정한 주문 정책·거래일·잔량 취소 범위를 확인하세요.');
 export const preparedApprovalSchema = z.union([paperApprovalSchema, configuredApproval]);
 export type PaperApproval = Omit<z.infer<typeof paperApprovalSchema>, 'code'> &
-  { code?: string; policy?: OncePolicy; assetKind?: 'stock' | 'etf' };
+  { code?: string; policy?: OncePolicy; assetKind?: 'stock' | 'etf'; exchangeNoticeOrigin?: ExchangeNoticeOrigin };
 
 // Only the isolated broker probe supplies this contract. File, JSON and draft entry points use the legacy schema.
 const sessionTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
@@ -166,14 +169,26 @@ export interface AutopilotSubmitContext {
 
 export class PaperBroker {
   private realtimeGuard?: (code: string) => () => void;
+  private realtimeNow?: () => number;
   private autopilotBalanceObserver?: (connection: ConnectionState) => void;
   private envNotice?: ExchangeNotice;
-  setRealtimeGuard(guard: (code: string) => () => void) { this.realtimeGuard = guard; }
+  setRealtimeGuard(guard: (code: string) => () => void, now?: () => number) {
+    this.realtimeGuard = guard;
+    this.realtimeNow = now;
+  }
   setAutopilotBalanceObserver(observer?: (connection: ConnectionState) => void) { this.autopilotBalanceObserver = observer; }
   setEnvExchangeNotice(notice?: ExchangeNotice) { this.envNotice = notice; }
+  isDedicatedRun(): boolean {
+    return Boolean(this.approval || this.contract);
+  }
   private pinnedApprovalNotice(): ExchangeNotice | undefined {
     if (!this.approval) return undefined;
     return this.approval.policy?.exchangeNotice ?? this.approval.exchangeNotice;
+  }
+  pinnedRunNotice(): ExchangeNotice | undefined {
+    if (this.approval) return this.pinnedApprovalNotice();
+    if (this.contract) return this.contract.policy?.exchangeNotice;
+    return undefined;
   }
   private currentRuntimeEnvNotice(): ExchangeNotice | undefined {
     if (process.env.KRX_EXCHANGE_NOTICE !== undefined) {
@@ -183,48 +198,61 @@ export class PaperBroker {
   }
   private assertApprovalNoticeConsistent() {
     if (!this.approval) return;
+    const pinned = this.pinnedApprovalNotice();
+    const origin: ExchangeNoticeOrigin | undefined = pinned
+      ? (this.approval.exchangeNoticeOrigin ?? 'policy')
+      : undefined;
+    if (origin === 'policy') {
+      return;
+    }
     let runtimeEnvNotice: ExchangeNotice | undefined;
     try {
       runtimeEnvNotice = this.currentRuntimeEnvNotice();
     } catch {
       throw new KisNotSent('현재 실행 환경의 KRX_EXCHANGE_NOTICE 설정이 유효하지 않아 승인 주문을 차단했습니다.');
     }
-    const pinned = this.pinnedApprovalNotice();
-    if (runtimeEnvNotice) {
-      if (pinned) {
-        if (!sameExchangeNotice(pinned, runtimeEnvNotice)) {
-          throw new KisNotSent(
-            '승인 고정 당시 특별 개장일 공지와 현재 실행 환경의 공지가 일치하지 않습니다. 새 승인을 고정하세요.',
-          );
-        }
-      } else if (runtimeEnvNotice.date === this.approval.date) {
-        const builtin = krxSessionNotice(this.approval.date);
-        if (!builtin || !sameExchangeNotice(builtin, runtimeEnvNotice)) {
-          throw new KisNotSent(
-            '승인 고정 당시 없던 특별 개장일 공지가 실행 환경에 설정되어 주문을 차단했습니다. 새 승인을 고정하세요.',
-          );
-        }
+    if (!runtimeEnvNotice) return;
+    if (origin === 'env' && pinned) {
+      if (runtimeEnvNotice.date === pinned.date && !sameExchangeNotice(pinned, runtimeEnvNotice)) {
+        throw new KisNotSent(
+          '승인 고정 당시 특별 개장일 공지와 현재 실행 환경의 공지가 일치하지 않습니다. 새 승인을 고정하세요.',
+        );
+      }
+      return;
+    }
+    if (runtimeEnvNotice.date === this.approval.date) {
+      const builtin = krxSessionNotice(this.approval.date);
+      if (!builtin || !sameExchangeNotice(builtin, runtimeEnvNotice)) {
+        throw new KisNotSent(
+          '승인 고정 당시 없던 특별 개장일 공지가 실행 환경에 설정되어 주문을 차단했습니다. 새 승인을 고정하세요.',
+        );
       }
     }
   }
   private assertContractNoticeConsistent() {
     if (!this.contract) return;
+    const pinned = this.contract.policy?.exchangeNotice;
+    const origin: ExchangeNoticeOrigin | undefined = pinned
+      ? (this.contract.exchangeNoticeOrigin ?? 'policy')
+      : undefined;
+    if (origin !== 'env' || !pinned) {
+      return;
+    }
     let runtimeEnvNotice: ExchangeNotice | undefined;
     try {
       runtimeEnvNotice = this.currentRuntimeEnvNotice();
     } catch {
       throw new KisNotSent('현재 실행 환경의 KRX_EXCHANGE_NOTICE 설정이 유효하지 않아 전략 주문을 차단했습니다.');
     }
-    const pinned = this.contract.policy?.exchangeNotice;
-    if (runtimeEnvNotice && pinned && !sameExchangeNotice(pinned, runtimeEnvNotice)) {
+    if (runtimeEnvNotice && runtimeEnvNotice.date === pinned.date && !sameExchangeNotice(pinned, runtimeEnvNotice)) {
       throw new KisNotSent(
         '전략 계약 고정 당시 특별 개장일 공지와 현재 실행 환경의 공지가 일치하지 않습니다. 새 계약을 고정하세요.',
       );
     }
   }
   effectiveNoticeFor(day: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
-    if (this.approval && isoDay(day) === this.approval.date) {
-      return resolveSessionNotice(day, explicit, this.pinnedApprovalNotice());
+    if (this.isDedicatedRun()) {
+      return resolveSessionNotice(day, explicit, this.pinnedRunNotice());
     }
     return resolveEffectiveExchangeNotice(day, {
       explicit,
@@ -276,7 +304,13 @@ export class PaperBroker {
   contractExpired() { return this.contract !== undefined && Date.now() >= Date.parse(this.contract.endsAt); }
   approvalStatus() {
     if (!this.approval) return { active: false };
-    const { ledgerPath, accountFingerprint, exchangeNotice: _pinnedNotice, ...publicTerms } = this.approval;
+    const {
+      ledgerPath,
+      accountFingerprint,
+      exchangeNotice: _pinnedNotice,
+      exchangeNoticeOrigin: _noticeOrigin,
+      ...publicTerms
+    } = this.approval;
     return { active: true, ...publicTerms };
   }
   riskSnapshot(): PaperRiskSnapshot {
@@ -636,6 +670,25 @@ export class PaperBroker {
         if (!saved?.active || !checkSignal || !this.realtimeGuard || !this.store.realtimeRequired()) throw new KisNotSent('실행 중인 승인 전략과 실시간 대조가 필요합니다.');
         try { assertStrategyTerms(c, saved); }
         catch (error) { throw new KisNotSent((error as Error).message); }
+        const evalNowMs = this.realtimeNow ? this.realtimeNow() : this.kis.currentTimeMs();
+        const dayIso = seoulDay(evalNowMs);
+        const pinnedNotice = c.policy?.exchangeNotice;
+        const confirmedHours = resolveConfirmedKrxHours(dayIso, pinnedNotice);
+        if (!confirmedHours) {
+          throw new KisNotSent('고정한 전략 계약에 확인된 당일 KRX 정규장 세션 공지가 없어 주문을 차단했습니다.');
+        }
+        if (c.policy) {
+          const bounds = sessionBounds(dayIso, c.policy.session, pinnedNotice);
+          if (!bounds || evalNowMs < bounds.start || evalNowMs >= bounds.end) {
+            throw new KisNotSent('고정한 전략 계약의 KRX 실행 시간창 밖입니다.');
+          }
+        } else {
+          const startMs = Date.parse(`${dayIso}T${confirmedHours.open}:00+09:00`);
+          const endMs = Date.parse(`${dayIso}T${confirmedHours.close}:00+09:00`);
+          if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || evalNowMs < startMs || evalNowMs >= endMs) {
+            throw new KisNotSent('전략 계약의 KRX 정규장 실행 시간창 밖입니다.');
+          }
+        }
       };
       if (!autopilot && market && !this.contract && (this.approval?.orderType !== 'market' || strategy)) throw new Error('시장가 1회 승인이 없습니다.');
       if (!autopilot && this.store.realtimeRequired() && !this.realtimeGuard) throw new KisNotSent('실시간 대조 안전장치 없이 신규 주문을 실행할 수 없습니다.');

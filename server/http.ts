@@ -81,10 +81,9 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
   paper.setEnvExchangeNotice(market.envNotice);
   const morningNow = realtimeOptions?.now ?? (() => Date.now());
   const startupDay = seoulDay(morningNow());
-  const startupNotice =
-    market.noticeFor(startupDay) ??
-    paper.timingPolicy?.exchangeNotice ??
-    market.envNotice;
+  const startupNotice = paper.isDedicatedRun()
+    ? (paper.effectiveNoticeFor(startupDay) ?? paper.pinnedRunNotice())
+    : (market.noticeFor(startupDay) ?? paper.timingPolicy?.exchangeNotice ?? market.envNotice);
   const realtime = new Realtime(
     store,
     paper,

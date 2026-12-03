@@ -14,7 +14,8 @@ export const strategyContractSchema = z.object({
   startsAt: instant, endsAt: instant,
   maxOrderAmount: positive, maxAttempts: positive, maxTotalAmount: positive,
   sellPolicy: z.enum(['deny', 'account', 'contract']), policy: strategyPolicy.optional(),
-}).strict().refine(c => (c.sellPolicy !== 'contract' || !!c.policy) && c.fast < c.slow && (c.rule?.kind !== 'ma_crossover' || (c.fast === c.rule.fast && c.slow === c.rule.slow)) && c.maxOrderAmount <= c.maxTotalAmount && Date.parse(c.startsAt) < Date.parse(c.endsAt), '전략 계약의 기간·한도를 확인하세요.').superRefine((c, ctx) => {
+  exchangeNoticeOrigin: z.enum(['policy', 'env']).optional(),
+}).strict().refine(c => (!c.exchangeNoticeOrigin || Boolean(c.policy?.exchangeNotice)) && (c.sellPolicy !== 'contract' || !!c.policy) && c.fast < c.slow && (c.rule?.kind !== 'ma_crossover' || (c.fast === c.rule.fast && c.slow === c.rule.slow)) && c.maxOrderAmount <= c.maxTotalAmount && Date.parse(c.startsAt) < Date.parse(c.endsAt), '전략 계약의 기간·한도를 확인하세요.').superRefine((c, ctx) => {
   try { assertRealtimeRule(c.rule, c.overlay, c.slow); }
   catch (error) { ctx.addIssue({ code: 'custom', message: (error as Error).message }); }
 });
