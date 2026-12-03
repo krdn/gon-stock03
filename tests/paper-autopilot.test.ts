@@ -14,6 +14,7 @@ import type { StoredBar } from '../shared/market-data.ts';
 import {
   AUTOPILOT_DAILY_ATTEMPT_CAP,
   AUTOPILOT_MAX_REJECTS_PER_INTENT,
+  AUTOPILOT_PROTECTIVE_EXIT_DAILY_CAP,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   krxTickSize,
   paperAutopilotPolicyPatchSchema,
@@ -38,7 +39,7 @@ import {
 } from '../server/kis.ts';
 import { MarketData } from '../server/market-data.ts';
 import { MarketDataSync } from '../server/market-sync.ts';
-import { PaperBroker, type PaperApproval } from '../server/paper.ts';
+import { PaperBroker, AUTOPILOT_SUBMIT_CAPABILITY, type PaperApproval } from '../server/paper.ts';
 import {
   Realtime,
   assertPaperKisWsEndpoint,
@@ -3145,6 +3146,856 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
     assert.equal(h.submittedOrders.length, ordersBeforeSlipBlock, '구매력 조회 중 돌파선 아래로 이탈하면 매수가 차단되어야 한다');
   } finally {
     autopilot.close();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 19. [R3-1: Opus MJ-1 & MN-3] KisNotSent('rate-limit') 중첩 트랜잭션 무충돌 및 로컬 KisNotSent 10초 백오프
+// ============================================================================
+
+test('R3-1 (Opus MJ-1 & MN-3): KisNotSent(rate-limit) 발생 시 중첩 트랜잭션 에러 없이 rejected(notSent:true)로 저장·청구해제·쿨다운 기록되며, 로컬 KisNotSent 중단 시 10초 백오프로 쿼터 연소를 막는다', async () => {
+  const h = createMockAutopilotHarness({
+    initialNow: Date.parse('2026-12-03T10:15:00+09:00'),
+  });
+  seedMasterAndBars(h.store, [
+    { code: '005930', name: '삼성전자', sector: '반도체' },
+    { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+  ]);
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+  h.mockState.quotes.set('000660', { price: 100_000, upper: 130_000, lower: 70_000, tickSize: 100 });
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
+  const account = h.kis.accountFingerprint();
+  const signalKeyRl = computeAutopilotSignalKey({
+    account,
+    day: '2026-12-03',
+    code: '005930',
+    intent: 'entry',
+    signalBucket: 'entry:r3-mj1',
+  });
+
+  try {
+    // 1) Opus MJ-1: savePaper('sending') 이후 kis.submit 내부(pending >= 30 등)에서 KisNotSent('rate-limit')가 발생할 때
+    //    savePaper('response') 콜백 내부가 중첩 BEGIN IMMEDIATE 에러로 롤백되지 않고 rejected(notSent: true) 저장 + sending 고착 0건 + 쿨다운 기록!
+    const origKisSubmit = h.kis.submit.bind(h.kis);
+    let throwRateLimitNotSent = true;
+    h.kis.submit = (async (input, beforeSend) => {
+      if (throwRateLimitNotSent) {
+        throwRateLimitNotSent = false;
+        beforeSend?.(() => {});
+        throw new KisNotSent('KIS 요청 대기가 많습니다. 잠시 후 다시 확인하세요.', 'rate-limit');
+      }
+      return origKisSubmit(input, beforeSend);
+    }) as typeof h.kis.submit;
+
+    const rlOrder = await paper.submit(
+      {
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+        requestId: randomUUID(),
+      },
+      () => {},
+      undefined,
+      undefined,
+      {
+        capability: AUTOPILOT_SUBMIT_CAPABILITY,
+        account,
+        day: '2026-12-03',
+        signalKey: signalKeyRl,
+        intent: 'entry',
+        assetKind: 'stock',
+        policy: h.store.autopilotConfig().policy,
+        expectedPolicyRevision: h.store.autopilotConfig().revision,
+      },
+    );
+
+    assert.equal(rlOrder.status, 'rejected', '중첩 트랜잭션 예외 없이 rejected로 종결되어야 한다');
+    assert.equal(rlOrder.notSent, true);
+    const savedOrders = h.store.paperOrders();
+    assert.equal(savedOrders.length, 1);
+    assert.equal(savedOrders[0].status, 'rejected');
+    assert.equal(
+      savedOrders.some((o) => o.status === 'sending'),
+      false,
+      'sending 영구 고착 주문이 0건이어야 한다',
+    );
+    assert.equal(h.store.hasAutopilotClaim(signalKeyRl), false, '미전송 주문의 청구가 해제되어야 한다');
+
+    const guardAfterRl = h.store.checkAutopilotOrderGuard(
+      account,
+      '2026-12-03',
+      '000660',
+      'entry',
+      h.now() + 5_000,
+    );
+    assert.equal(guardAfterRl.ok, false, '공용 rate-limit 쿨다운이 기록되어야 한다');
+    if (!guardAfterRl.ok) {
+      assert.equal(guardAfterRl.reasonCode, 'RATE_LIMIT_COOLDOWN');
+    }
+
+    // 2) Opus MN-3: 공용 rate-limit 쿨다운(30초) 경과 후, savePaper('sending') 이후 beforeDispatch 시점에
+    //    로컬 호가 만료(KisNotSent, 비-rate-limit)가 발생하면 reject_count는 올리지 않되 10초 백오프가 적용되어 쿼터 연소를 방지!
+    h.advanceMs(35_000);
+    const signalKeyLocalAbort = computeAutopilotSignalKey({
+      account,
+      day: '2026-12-03',
+      code: '000660',
+      intent: 'entry',
+      signalBucket: 'entry:r3-mn3',
+    });
+    let expireBeforeDispatchOnce = true;
+    h.kis.submit = (async (input, beforeSend) => {
+      if (expireBeforeDispatchOnce) {
+        expireBeforeDispatchOnce = false;
+        h.advanceMs(2_500); // 신선 호가창 2초 만료 유발 -> beforeDispatch에서 로컬 KisNotSent 발생!
+      }
+      return origKisSubmit(input, beforeSend);
+    }) as typeof h.kis.submit;
+
+    const expiredOrder = await paper.submit(
+      {
+        code: '000660',
+        side: 'buy',
+        qty: 1,
+        price: 100_000,
+        requestId: randomUUID(),
+      },
+      () => {},
+      undefined,
+      undefined,
+      {
+        capability: AUTOPILOT_SUBMIT_CAPABILITY,
+        account,
+        day: '2026-12-03',
+        signalKey: signalKeyLocalAbort,
+        intent: 'entry',
+        assetKind: 'stock',
+        policy: h.store.autopilotConfig().policy,
+        expectedPolicyRevision: h.store.autopilotConfig().revision,
+      },
+    );
+    assert.equal(expiredOrder.status, 'rejected');
+    assert.equal(expiredOrder.notSent, true);
+
+    // 직후(+2초) 동일 종목·의도는 10초 로컬 백오프(REJECT_COOLDOWN)에 의해 원장 진입 전에 차단됨
+    const guardAt2s = h.store.checkAutopilotOrderGuard(account, '2026-12-03', '000660', 'entry', h.now() + 2_000);
+    assert.equal(guardAt2s.ok, false);
+    if (!guardAt2s.ok) {
+      assert.equal(guardAt2s.reasonCode, 'REJECT_COOLDOWN');
+    }
+
+    // +11초 경과 후에는 백오프가 풀려 정상 가드 통과(reject_count 미증가 확인)
+    const guardAt11s = h.store.checkAutopilotOrderGuard(account, '2026-12-03', '000660', 'entry', h.now() + 11_000);
+    assert.equal(guardAt11s.ok, true);
+  } finally {
+    realtime.stop(true);
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 20. [R3-2: Opus MJ-2 / Astra Major 3 / Opus MN-6] 일반 40회 소진 후 보호청산 별도 쿼터 발주 및 3회 거부 시 order_blocked 경보
+// ============================================================================
+
+test('R3-2 (Opus MJ-2 / Astra Major 3 / Opus MN-6): 일반 시도 40회 소진 후에도 보유 종목 최초 손절(protective_exit)이 정상 발주되며, 보호매도 3회 거부 시 order_blocked 경보가 중복 억제와 함께 기록된다', async () => {
+  const h = createMockAutopilotHarness({
+    initialNow: Date.parse('2026-12-03T11:20:00+09:00'),
+    htsId: '', // DEFENSE_ONLY 모드로 결정론적 보호매도 점검
+  });
+  seedMasterAndBars(h.store, [
+    { code: '005930', name: '삼성전자', sector: '반도체' },
+    { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    { code: '035420', name: 'NAVER', sector: '인터넷' },
+  ]);
+
+  h.mockState.positions = [
+    { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '3', ord_psbl_qty: '3', pchs_avg_pric: '100000', prpr: '95000' },
+    { pdno: '035420', prdt_name: 'NAVER', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '94000' },
+  ];
+  h.mockState.quotes.set('000660', { price: 95_000, upper: 130_000, lower: 70_000, tickSize: 100 });
+  h.mockState.quotes.set('035420', { price: 94_000, upper: 130_000, lower: 70_000, tickSize: 100 });
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(h.store, paper, { ...h.rtConfig, htsId: '' }, h.connect, h.now);
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    autopilot.updatePolicy({
+      expectedRevision: 1,
+      policy: { useChandelierTrail: false, stopLossPct: 3.5 },
+    });
+    const acct = h.kis.accountFingerprint();
+
+    // 1) 일반 일일 발주 시도 40회(AUTOPILOT_DAILY_ATTEMPT_CAP) 전량 소진!
+    const nowIso = new Date(h.now()).toISOString();
+    for (let i = 0; i < AUTOPILOT_DAILY_ATTEMPT_CAP; i++) {
+      h.store.incrementAutopilotDailyAttempt(acct, '2026-12-03', nowIso, 'entry');
+    }
+    assert.equal(AUTOPILOT_PROTECTIVE_EXIT_DAILY_CAP, 50);
+    assert.equal(h.store.checkAutopilotOrderGuard(acct, '2026-12-03', '005930', 'entry', h.now()).ok, false);
+    assert.equal(h.store.checkAutopilotOrderGuard(acct, '2026-12-03', '000660', 'take_profit_exit', h.now()).ok, false);
+    assert.equal(
+      h.store.checkAutopilotOrderGuard(acct, '2026-12-03', '000660', 'protective_exit', h.now()).ok,
+      true,
+      '일반 40회 소진 후에도 protective_exit 전용 50회 쿼터는 열려 있어야 한다',
+    );
+
+    // 2) 035420은 브로커 거부 3회 상한을 유도하고, 000660은 정상 체결되도록 설정
+    h.mockState.orderBehavior = 'custom';
+    h.mockState.customOrderHandler = (rawBody) => {
+      if (rawBody.PDNO === '035420') {
+        return Response.json({ rt_cd: '1', msg_cd: 'APBK0918' });
+      }
+      const odno = `770000${h.submittedOrders.length}`.slice(-8);
+      h.mockState.brokerOrders.push({
+        odno,
+        ord_dt: '20261203',
+        pdno: rawBody.PDNO,
+        prdt_name: rawBody.PDNO,
+        sll_buy_dvsn_cd: '01',
+        ord_qty: rawBody.ORD_QTY,
+        ord_unpr: rawBody.ORD_UNPR,
+        ord_dvsn_cd: rawBody.ORD_DVSN,
+        tot_ccld_qty: rawBody.ORD_QTY,
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      });
+      return Response.json({ rt_cd: '0', output: { ODNO: odno, KRX_FWDG_ORD_ORGNO: '01234' } });
+    };
+
+    await autopilot.arm({});
+
+    // 035420이 손절선(-6%)에 더 깊어 먼저 시도되어 3회 연속 브로커 거부 도달 시나리오
+    await autopilot.runDefensePollOnce();
+    await autopilot.flushQueue();
+    h.advanceMs(35_000);
+    await autopilot.runDefensePollOnce();
+    await autopilot.flushQueue();
+    h.advanceMs(125_000);
+    await autopilot.runDefensePollOnce();
+    await autopilot.flushQueue();
+
+    assert.equal(
+      h.submittedOrders.filter((o) => o.body.PDNO === '035420').length,
+      AUTOPILOT_MAX_REJECTS_PER_INTENT,
+    );
+
+    // 4차 방어 폴링: 035420은 3회 거부 상한(MAX_REJECTS_REACHED)으로 스킵되며 error 레벨 order_blocked 경보가 기록되고,
+    // 같은 턴에서 다음 보유 종목 000660의 최초 손절(protective_exit) 시장가 매도가 일반 40회 소진 상태에서도 정상 전송됨!
+    h.advanceMs(10_000);
+    await autopilot.runDefensePollOnce();
+    await autopilot.flushQueue();
+
+    const hynixSells = h.submittedOrders.filter((o) => o.body.PDNO === '000660' && o.tr === 'VTTC0011U');
+    assert.equal(hynixSells.length, 1, '일반 시도 40회 소진 후에도 다른 보유 종목의 손절 매도가 정상 전송되어야 한다');
+    assert.equal(hynixSells[0].body.ORD_DVSN, '01');
+    assert.equal(hynixSells[0].body.ORD_QTY, '3');
+
+    // 035420에 대한 보호청산 차단 error 이벤트 확인 및 연속 폴링 시 중복 억제(쿨다운 내 폭주 없음) 확인
+    h.mockState.positions = [
+      { pdno: '035420', prdt_name: 'NAVER', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '94000' },
+    ];
+    const blockedErrorsBeforeRepeat = autopilot
+      .snapshot()
+      .events.filter((e) => e.kind === 'order_blocked' && e.code === '035420' && e.level === 'error');
+    assert.ok(
+      blockedErrorsBeforeRepeat.length >= 1,
+      '보호매도 3회 거부 시 error 레벨의 order_blocked 경보 이벤트가 기록되어야 한다',
+    );
+
+    // 쿨다운(5분) 이내 연속 폴링 2회 수행 시 스킵 경보가 무한 증식하지 않고 억제됨
+    h.advanceMs(8_000);
+    await autopilot.runDefensePollOnce();
+    await autopilot.flushQueue();
+    h.advanceMs(8_000);
+    await autopilot.runDefensePollOnce();
+    await autopilot.flushQueue();
+
+    const blockedErrorsAfterRepeat = autopilot
+      .snapshot()
+      .events.filter((e) => e.kind === 'order_blocked' && e.code === '035420' && e.level === 'error');
+    assert.equal(
+      blockedErrorsAfterRepeat.length,
+      blockedErrorsBeforeRepeat.length,
+      '동일 사유 보호매도 차단 경보는 쿨다운 동안 중복 기록이 억제되어야 한다',
+    );
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 21. [R3-3: Astra Blocker 1 + paper.ts:871] D+1 기준자산 선행 INSERT 은폐 차단 · baselineUnverified · beforeDispatch 래치 차단
+// ============================================================================
+
+test('R3-3 (Astra Blocker 1 + paper.ts:871): D일 1,000만원 마감 후 D+1 10:30 950만원 재개 시 baseline=1,000만원·drawdown=50만원·locked=true 잠금, 기체결 매도 존재 시 baselineUnverified 매수 보류, 전송 직전 래치 잠금 시 매수 POST 0건', async () => {
+  // (1) D일 장후 마감(10,000,000원) → D+1 10:30 재개 시 현재 자산 9,500,000원 (심지어 refresh 전후 observer가 먼저 돌아도!)
+  const h = createMockAutopilotHarness({
+    initialNow: Date.parse('2026-12-03T08:50:00+09:00'),
+  });
+  seedMasterAndBars(
+    h.store,
+    [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ],
+    '20261203',
+  );
+  h.mockState.cash = 10_000_000;
+  h.mockState.totalEquity = 10_000_000;
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    // D일 개장 전 가동 → 15:45 장후 마감 (closingEquity = 10,000,000원)
+    await autopilot.arm({});
+    h.setNow(Date.parse('2026-12-03T15:45:00+09:00'));
+    await autopilot.runSupervisorTick();
+    await autopilot.flushQueue();
+    assert.equal(autopilot.snapshot().dailyClose?.closingEquity, 10_000_000);
+
+    // D+1(2026-12-04) 10:30 장중 시점에 현재 순자산이 9,500,000원으로 하락!
+    // 심지어 rollover 전에 외부 refresh나 낮은 초기값이 먼저 관찰되더라도 seedOrRaiseAutopilotBaseline이 10,000,000원으로 상향 확정해야 함!
+    seedMasterAndBars(
+      h.store,
+      [
+        { code: '005930', name: '삼성전자', sector: '반도체' },
+        { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+      ],
+      '20261204',
+    );
+    h.mockState.cash = 9_500_000;
+    h.mockState.totalEquity = 9_500_000;
+    h.setNow(Date.parse('2026-12-04T10:30:00+09:00'));
+
+    // 무장 유지 상태에서 rolloverToNewTradingDay 실행
+    await autopilot.runSupervisorTick();
+    await autopilot.flushQueue();
+
+    const d2Snap = autopilot.snapshot();
+    assert.equal(d2Snap.day, '2026-12-04');
+    assert.equal(d2Snap.lossLatch.baselineEquity, 10_000_000);
+    assert.equal(d2Snap.lossLatch.currentEquity, 9_500_000);
+    assert.equal(d2Snap.lossLatch.drawdown, 500_000);
+    assert.equal(d2Snap.lossLatch.locked, true, '전일 마감 대비 -50만원 하락 시 즉시 손실 래치가 잠겨야 한다');
+    assert.equal(d2Snap.effectiveLimits.ledgerBuyAllowed, false);
+
+    // (2) beforeDispatch 손실 래치 재검증: savePaper('sending') 통과 직후 ~ 실제 전송 직전 사이에 손실 래치가 잠기면 매수 POST 0건!
+    const hRace = createMockAutopilotHarness({
+      initialNow: Date.parse('2026-12-03T10:00:00+09:00'),
+    });
+    seedMasterAndBars(hRace.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
+    hRace.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+    const spacedKis = new KisClient(
+      {
+        key: SECRET_CANARIES.appKey,
+        secret: SECRET_CANARIES.appSecret,
+        account: SECRET_CANARIES.cano,
+        product: SECRET_CANARIES.product,
+      },
+      hRace.kis['transport'],
+      35,
+      undefined,
+      hRace.now,
+    );
+    const racePaper = new PaperBroker(hRace.store, spacedKis);
+    const raceRt = new Realtime(hRace.store, racePaper, hRace.rtConfig, hRace.connect, hRace.now);
+    const raceMkt = new MarketData(hRace.store, spacedKis, fetch, () => false);
+    const raceSync = new MarketDataSync(hRace.store, spacedKis, raceMkt, () => false);
+    const raceAp = new PaperAutopilot({
+      store: hRace.store,
+      kis: spacedKis,
+      paper: racePaper,
+      realtime: raceRt,
+      sync: raceSync,
+      dedicatedRun: false,
+      now: hRace.now,
+    });
+
+    try {
+      await raceAp.arm({});
+      const wsRace = hRace.sockets.at(-1)!;
+      wsRace.emit('open');
+      wsRace.acknowledgeAll(raceAp.snapshot().signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+      await new Promise((r) => setTimeout(r, 80));
+
+      // 2차 신선 호가 조회 직후 10ms 뒤(savePaper('sending') 완료 후 35ms 전송 대기 도중!) 손실 래치를 locked=true로 잠금!
+      let bookCount = 0;
+      const raceAcct = spacedKis.accountFingerprint();
+      hRace.mockState.onBeforePath = (pathname) => {
+        if (pathname.endsWith('/inquire-asking-price-exp-ccn')) {
+          bookCount += 1;
+          if (bookCount === 2) {
+            setTimeout(() => {
+              hRace.store.observeAutopilotLossLatch(
+                raceAcct,
+                '2026-12-03',
+                9_500_000,
+                300_000,
+                new Date(hRace.now()).toISOString(),
+                true,
+                10_000_000,
+              );
+            }, 10);
+          }
+        }
+      };
+
+      hRace.setNow(Date.parse('2026-12-03T10:00:02+09:00'));
+      wsRace.frame(buildWsPriceFrame('005930', 72_000, 10, '100001', '20261203'));
+      await new Promise((r) => setTimeout(r, 240));
+      await raceAp.flushQueue();
+      hRace.mockState.onBeforePath = undefined;
+
+      assert.equal(hRace.submittedOrders.length, 0, '예약 후 전송 직전 손실 래치 잠금 시 매수 POST는 0건이어야 한다');
+      const raceOrders = hRace.store.paperOrders();
+      assert.equal(raceOrders.length, 1);
+      assert.equal(raceOrders[0].status, 'rejected');
+      assert.equal(raceOrders[0].notSent, true);
+    } finally {
+      raceAp.close();
+      raceRt.stop(true);
+      hRace.cleanup();
+    }
+
+    // (3) 최초 장중 가동 시 개장/전일 마감 자료 부재 + 당일 기체결 매도 존재 시 baselineUnverified 매수 보류 · 보호매도 허용 · partial 마감
+    const hUnverified = createMockAutopilotHarness({
+      initialNow: Date.parse('2026-12-03T11:00:00+09:00'),
+    });
+    seedMasterAndBars(
+      hUnverified.store,
+      [
+        { code: '005930', name: '삼성전자', sector: '반도체' },
+        { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+      ],
+      '20261203',
+    );
+    hUnverified.mockState.positions = [
+      { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+    ];
+    // 당일 오전에 이미 외부에서 매도 체결된 내역 존재 (개장/전일 마감 자료 없음)
+    hUnverified.mockState.brokerOrders = [
+      {
+        odno: '00055555',
+        ord_dt: '20261203',
+        pdno: '035420',
+        prdt_name: 'NAVER',
+        sll_buy_dvsn_cd: '01', // sell
+        ord_qty: '5',
+        ord_unpr: '180000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '5',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    hUnverified.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    hUnverified.mockState.quotes.set('000660', { price: 95_000, upper: 130_000, lower: 70_000, tickSize: 100 });
+
+    const uPaper = new PaperBroker(hUnverified.store, hUnverified.kis);
+    const uRt = new Realtime(hUnverified.store, uPaper, hUnverified.rtConfig, hUnverified.connect, hUnverified.now);
+    const uMkt = new MarketData(hUnverified.store, hUnverified.kis, fetch, () => false);
+    const uSync = new MarketDataSync(hUnverified.store, hUnverified.kis, uMkt, () => false);
+    const uAp = new PaperAutopilot({
+      store: hUnverified.store,
+      kis: hUnverified.kis,
+      paper: uPaper,
+      realtime: uRt,
+      sync: uSync,
+      dedicatedRun: false,
+      now: hUnverified.now,
+    });
+
+    try {
+      uAp.updatePolicy({ expectedRevision: 1, policy: { useChandelierTrail: false, stopLossPct: 3.5 } });
+      await uAp.arm({});
+      const wsU = hUnverified.sockets.at(-1)!;
+      wsU.emit('open');
+      wsU.acknowledgeAll(uAp.snapshot().signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const uSnap = uAp.snapshot();
+      assert.equal(uSnap.effectiveLimits.ledgerBuyAllowed, false);
+      assert.match(uSnap.message, /baselineUnverified/);
+
+      // 신규 매수 돌파 틱은 baselineUnverified로 보류(매수 POST 0건)
+      hUnverified.setNow(Date.parse('2026-12-03T11:00:02+09:00'));
+      wsU.frame(buildWsPriceFrame('005930', 74_000, 10, '110001', '20261203'));
+      await new Promise((r) => setTimeout(r, 40));
+      await uAp.flushQueue();
+      assert.equal(hUnverified.submittedOrders.filter((o) => o.tr === 'VTTC0012U').length, 0);
+
+      // 반면 보유 포지션(000660) 손절 보호매도는 정상 수행!
+      hUnverified.setNow(Date.parse('2026-12-03T11:00:03+09:00'));
+      wsU.frame(buildWsPriceFrame('000660', 95_000, 20, '110002', '20261203'));
+      await new Promise((r) => setTimeout(r, 40));
+      await uAp.flushQueue();
+      assert.equal(hUnverified.submittedOrders.filter((o) => o.tr === 'VTTC0011U').length, 1);
+
+      // 장후 마감은 partial로 기록
+      hUnverified.setNow(Date.parse('2026-12-03T15:45:00+09:00'));
+      await uAp.runSupervisorTick();
+      await uAp.flushQueue();
+      assert.equal(uAp.snapshot().dailyClose?.completeness, 'partial');
+    } finally {
+      uAp.close();
+      uRt.stop(true);
+      hUnverified.cleanup();
+    }
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 22. [R3-4: Astra Major 2] 구 DB(minCashReservePct < 15 · shadow · armed:true) 재개방 시 정책 100% 보존
+// ============================================================================
+
+test('R3-4 (Astra Major 2): 구 DB(executionMode=shadow, minCashReservePct=10, maxOrderAmount=10000, armed=true) 재개방 시 live_paper 기본값으로 덮어쓰지 않고 정책을 유실 없이 보존한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-legacy-policy-'));
+  const dbPath = join(dir, 'legacy.sqlite');
+
+  try {
+    const store1 = new Store(dbPath);
+    store1.close();
+
+    // 스키마 상향 이전 구 버전 정책(minCashReservePct: 10, executionMode: 'shadow', maxOrderAmount: 10_000, armed: true) 주입
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb
+        .prepare(
+          'INSERT OR REPLACE INTO autopilot_config (id, revision, body) VALUES (1, 7, ?)',
+        )
+        .run(
+          JSON.stringify({
+            armed: true,
+            armedAt: '2026-12-02T09:05:00.000Z',
+            policy: {
+              ...DEFAULT_PAPER_AUTOPILOT_POLICY,
+              executionMode: 'shadow',
+              minCashReservePct: 10,
+              maxOrderAmount: 10_000,
+              maxPositionAmount: 50_000,
+              maxPositions: 2,
+            },
+          }),
+        );
+    } finally {
+      rawDb.close();
+    }
+
+    const reopened = new Store(dbPath);
+    try {
+      const cfg = reopened.autopilotConfig();
+      assert.equal(cfg.revision, 7);
+      assert.equal(cfg.armed, false, '재시작 시 armed는 반드시 false로 해제되어야 한다');
+      assert.equal(cfg.armedAt, null);
+      assert.equal(cfg.policy.executionMode, 'shadow', 'shadow 모드가 live_paper로 초기화되면 절대 안 된다');
+      assert.equal(cfg.policy.maxOrderAmount, 10_000);
+      assert.equal(cfg.policy.maxPositionAmount, 50_000);
+      assert.equal(cfg.policy.maxPositions, 2);
+      assert.equal(cfg.policy.minCashReservePct, 15, 'minCashReservePct만 하한(15%)으로 안전 클램핑되어야 한다');
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 23. [R3-5: Astra 세대별 소켓 정리 + Opus MN-4 + Opus MN-5] arm A 취소 후 arm B 소켓 보존 · 비예상 예외 복구 · 00:00~07:59 야간 대기
+// ============================================================================
+
+test('R3-5 (Astra Gen & Opus MN-4·MN-5): arm A 중 disarm 직후 arm B 시작 시 늦은 A 종료가 B의 소켓 예약을 지우지 않으며, 비예상 예외 시 disarmed 복구 및 00:00~07:59 야간 KIS 조회 대기를 보장한다', async () => {
+  const h = createMockAutopilotHarness({
+    initialNow: Date.parse('2026-12-03T10:00:00+09:00'),
+  });
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
+
+  let throwInStudioHook = false;
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+    readPromotedStudioCandidates: () => {
+      if (throwInStudioHook) {
+        throw new Error('simulated unexpected studio hook crash');
+      }
+      return [];
+    },
+  });
+
+  try {
+    // 1) Opus MN-4: reserveAutopilot() 이후 performArmSequence 도중 비예상 예외 발생 시 소켓 예약 해제 및 phase='disarmed' 복구
+    throwInStudioHook = true;
+    await assert.rejects(() => autopilot.arm({}), /simulated unexpected studio hook crash/);
+    throwInStudioHook = false;
+    assert.equal(realtime.socketOwner(), null, '비예상 예외 시 자기 세대 소켓 예약이 즉시 해제되어야 한다');
+    assert.equal(autopilot.snapshot().phase, 'disarmed');
+    assert.equal(autopilot.isArmed(), false);
+
+    // 2) Astra 세대별 소켓 정리: arm A 진행 중 -> disarm -> 즉시 arm B 시작 -> 늦게 깨어난 A의 취소 정리가 B의 owner='autopilot'을 지우지 않음!
+    let releaseFirstBalance!: () => void;
+    const firstBalanceGate = new Promise<void>((resolve) => {
+      releaseFirstBalance = resolve;
+    });
+    let releaseSecondBalance!: () => void;
+    const secondBalanceGate = new Promise<void>((resolve) => {
+      releaseSecondBalance = resolve;
+    });
+    let balanceCallIdx = 0;
+    h.mockState.onBeforePath = async (pathname) => {
+      if (pathname.endsWith('/inquire-balance')) {
+        balanceCallIdx += 1;
+        if (balanceCallIdx === 1) {
+          await firstBalanceGate;
+        } else if (balanceCallIdx === 2) {
+          await secondBalanceGate;
+        }
+      }
+    };
+
+    const armAPromise = autopilot.arm({});
+    assert.equal(realtime.socketOwner(), 'autopilot');
+
+    // A 취소(disarm) 직후 B 재무장 시작!
+    autopilot.disarm({ reason: 'A 취소 후 즉시 B 재시작' });
+    assert.equal(realtime.socketOwner(), null);
+
+    const armBPromise = autopilot.arm({});
+    assert.equal(realtime.socketOwner(), 'autopilot', 'B가 즉시 소켓 소유권을 선점해야 한다');
+
+    // 이제 A의 지연된 balance 응답을 먼저 풀어 A가 abortCancelledArmIfNeeded를 실행하게 함(B는 아직 secondBalanceGate에서 대기 중!)
+    releaseFirstBalance();
+    const snapFromCancelledA = await armAPromise;
+    void snapFromCancelledA;
+
+    assert.equal(
+      realtime.socketOwner(),
+      'autopilot',
+      '늦게 종료된 구 세대 A가 진행 중인 새 세대 B의 owner=autopilot 예약을 지우면 안 된다',
+    );
+
+    // B의 balance 응답을 풀면 B가 정상적으로 WS 연결 및 가동을 완료해야 함!
+    h.mockState.onBeforePath = undefined;
+    releaseSecondBalance();
+    const snapB = await armBPromise;
+    assert.equal(snapB.armed, true);
+    assert.equal(realtime.socketOwner(), 'autopilot');
+    const wsB = h.sockets.at(-1)!;
+    wsB.emit('open');
+    wsB.acknowledgeAll(snapB.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(autopilot.snapshot().phase, 'live_ws');
+
+    // 3) Opus MN-5: D일 장후 마감(15:45) 이후 자정~07:59 KST 야간 점검 시간대에는 KIS refresh를 호출하지 않고 pre_open_ready 대기 유지, 08:00 KST 이후 전환!
+    h.setNow(Date.parse('2026-12-03T15:45:00+09:00'));
+    await autopilot.runSupervisorTick();
+    await autopilot.flushQueue();
+    assert.equal(autopilot.snapshot().phase, 'post_close_done');
+
+    seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261204');
+    const restCountBeforeMidnight = h.restCalls.length;
+
+    // 00:15 KST 및 07:59:59 KST 수퍼바이저 점검 → KIS 네트워크 호출 0건 & pre_open_ready 대기
+    h.setNow(Date.parse('2026-12-04T00:15:00+09:00'));
+    await autopilot.runSupervisorTick();
+    await autopilot.flushQueue();
+    assert.equal(autopilot.snapshot().phase, 'pre_open_ready');
+    assert.equal(realtime.socketOwner(), 'autopilot');
+    assert.equal(h.restCalls.length, restCountBeforeMidnight, '자정 직후 야간 시간대에 KIS refresh 호출이 발생하면 안 된다');
+
+    h.setNow(Date.parse('2026-12-04T07:59:59+09:00'));
+    await autopilot.runSupervisorTick();
+    await autopilot.flushQueue();
+    assert.equal(h.restCalls.length, restCountBeforeMidnight, '08:00 KST 이전에는 KIS refresh 호출이 0건이어야 한다');
+
+    // 08:00:01 KST 도달 → 비로소 D+1 rolloverToNewTradingDay 네트워크 초기화 수행!
+    h.setNow(Date.parse('2026-12-04T08:00:01+09:00'));
+    await autopilot.runSupervisorTick();
+    await autopilot.flushQueue();
+    assert.ok(h.restCalls.length > restCountBeforeMidnight, '08:00 KST 이후 D+1 거래일 전환 KIS 대조가 수행되어야 한다');
+    assert.equal(autopilot.snapshot().signalBook?.day, '2026-12-04');
+    assert.equal(autopilot.snapshot().phase, 'pre_open_ready');
+  } finally {
+    autopilot.close();
+    realtime.stop(true);
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 24. [R3-6: Opus MN-1 & MN-2] 계좌 전체 기보유 종목(수동·장전 포함) 보호청산 및 비-autopilot 미체결 시장가 매수 상한가 평가
+// ============================================================================
+
+test('R3-6 (Opus MN-1 & MN-2): 자율 모의매매 청구 이력이 없는 수동·장전 기보유 종목도 보호청산 대상이 되며, 비-autopilot 경로에서도 미체결 시장가 매수 예약금을 상한가로 보수 평가한다', async () => {
+  const h = createMockAutopilotHarness({
+    initialNow: Date.parse('2026-12-03T10:40:00+09:00'),
+  });
+  seedMasterAndBars(
+    h.store,
+    [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '005380', name: '현대차', sector: '자동차', barsMode: 'flat' },
+    ],
+    '20261203',
+  );
+
+  // 1) Opus MN-1: autopilot_claims 이력이 전혀 없는 수동·장전 기보유 종목(005380 4주, 평균가 50,000원)
+  h.mockState.positions = [
+    { pdno: '005380', prdt_name: '현대차', hldg_qty: '4', ord_psbl_qty: '4', pchs_avg_pric: '50000', prpr: '50000' },
+  ];
+  h.mockState.quotes.set('005380', { price: 50_000, upper: 65_000, lower: 35_000, tickSize: 50 });
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    autopilot.updatePolicy({
+      expectedRevision: 1,
+      policy: { useChandelierTrail: false, stopLossPct: 3.5 }, // 005380 손절선 = 48,250원
+    });
+    assert.equal(h.store.autopilotClaimsByRequestId(h.kis.accountFingerprint()).size, 0);
+
+    const armed = await autopilot.arm({});
+    assert.equal(armed.positions.some((p) => p.code === '005380'), true, '기보유 종목이 보호 대상 포지션에 편입되어야 한다');
+    assert.equal(armed.signalBook?.subscribedCodes.includes('005380'), true, '기보유 종목이 WS 구독 대상에 포함되어야 한다');
+
+    const ws = h.sockets.at(-1)!;
+    ws.emit('open');
+    ws.acknowledgeAll(armed.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 수동 기보유 종목 005380이 손절선(48,250원) 이하인 47,500원으로 급락 시 protective_exit 시장가 매도 집행!
+    h.mockState.quotes.set('005380', { price: 47_500, upper: 65_000, lower: 35_000, tickSize: 50 });
+    h.setNow(Date.parse('2026-12-03T10:40:02+09:00'));
+    ws.frame(buildWsPriceFrame('005380', 47_500, 15, '104001', '20261203'));
+    await new Promise((r) => setTimeout(r, 40));
+    await autopilot.flushQueue();
+
+    assert.equal(h.submittedOrders.length, 1);
+    assert.equal(h.submittedOrders[0].tr, 'VTTC0011U');
+    assert.equal(h.submittedOrders[0].body.PDNO, '005380');
+    assert.equal(h.submittedOrders[0].body.ORD_DVSN, '01');
+    assert.equal(h.submittedOrders[0].body.ORD_QTY, '4');
+
+    // 2) Opus MN-2: 비-autopilot 경로(수동 주문)에서 동일 종목 미체결 시장가 매수(price = 0) 예약금을 상한가로 보수 평가해 종목 한도 초과 차단!
+    autopilot.disarm({});
+    realtime.stop(true);
+
+    const hManual = createMockAutopilotHarness({
+      initialNow: Date.parse('2026-12-03T11:00:00+09:00'),
+    });
+    const manualPaper = new PaperBroker(hManual.store, hManual.kis);
+    try {
+      // risk.maxPosition을 1,000,000원으로 설정
+      hManual.store.update((state) => {
+        state.risk.maxPosition = 1_000_000;
+        state.risk.maxOrder = 1_000_000;
+      });
+      // 005930 현재가 70,000원, 상한가 91,000원
+      hManual.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+      // 브로커에 이미 005930 미체결 시장가 매수 10주(ord_unpr = '0', rmn_qty = '10')가 존재!
+      // 상한가(91,000원) 보수 평가 시 미체결 예약금 = 10 * 91,000 = 910,000원!
+      hManual.mockState.brokerOrders = [
+        {
+          odno: '00077777',
+          ord_dt: '20261203',
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          sll_buy_dvsn_cd: '02', // buy
+          ord_qty: '10',
+          ord_unpr: '0',
+          ord_dvsn_cd: '01', // market
+          tot_ccld_qty: '0',
+          rmn_qty: '10',
+          cncl_yn: 'N',
+          ord_gno_brno: '01234',
+        },
+      ];
+
+      // 만약 미체결 시장가(price=0)를 0원으로 잘못 평가하면 2주 지정가 매수(140,000원 <= 1,000,000원)가 통과하겠지만,
+      // 상한가(910,000원)로 보수 평가하므로 910,000 + 140,000 = 1,050,000 > 1,000,000 → 정확히 종목별 투자 한도 초과로 차단!
+      await assert.rejects(
+        () =>
+          manualPaper.submit({
+            code: '005930',
+            side: 'buy',
+            qty: 2,
+            price: 70_000,
+            requestId: randomUUID(),
+          }),
+        /종목별 투자 한도를 초과했습니다/,
+      );
+      assert.equal(hManual.submittedOrders.length, 0);
+
+      // 반면 잔여 여유(90,000원) 이내인 1주(70,000원 -> 910,000 + 70,000 = 980,000 <= 1,000,000)는 정상 접수!
+      const manualAllowed = await manualPaper.submit({
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+        requestId: randomUUID(),
+      });
+      assert.equal(manualAllowed.status, 'accepted');
+    } finally {
+      hManual.cleanup();
+    }
+  } finally {
+    autopilot.close();
+    realtime.stop(true);
     h.cleanup();
   }
 });

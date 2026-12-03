@@ -159,6 +159,7 @@ export class Realtime {
   private autopilotCodes = new Set<string>();
   private autopilotHooks?: AutopilotRealtimeHooks;
   private owner: RealtimeSocketOwner = null;
+  private autopilotOwnerGen: number | null = null;
   private symbolAcks = new Set<string>();
   private ticks = new Map<string, { time: number; volume: number; price: number; stopped: boolean }>();
   private opening?: ReturnType<typeof setTimeout>;
@@ -237,6 +238,7 @@ export class Realtime {
     this.morningArmed = true;
     if (!codes.length) return;
     this.owner = 'morning';
+    this.autopilotOwnerGen = null;
     if (this.socket) {
       if (this.state.phase !== 'ready') this.autoReconcile();
       return;
@@ -429,7 +431,7 @@ export class Realtime {
   /**
    * 개장 전(`pre_open_ready`) 및 가동 준비(`arming`) 단계부터 실시간 소켓 소유권을 `'autopilot'`으로 선점(예약)한다.
    */
-  reserveAutopilot() {
+  reserveAutopilot(ownerGen?: number) {
     if ((this.owner && this.owner !== 'autopilot') || ((this.socket || this.retry) && this.owner !== 'autopilot')) {
       throw new Error('기존 실시간 수신 세션을 먼저 정지한 뒤 자율 운용을 시작하세요.');
     }
@@ -440,15 +442,30 @@ export class Realtime {
       throw new Error('활성 KIS 전략이 있어 자율 운용 세션을 예약할 수 없습니다.');
     }
     this.owner = 'autopilot';
+    if (ownerGen !== undefined) {
+      this.autopilotOwnerGen = ownerGen;
+    }
   }
   /**
    * 실시간 세션과 접속키를 교체한다.
    * `detach()` 호출 이전에 먼저 `owner`·장전 운용·전략 충돌을 검증하고,
    * 호출 즉시 `generation` 증가·기존 소켓 분리·신규 구독 ACK 및 REST `reconcile()` 완료 전까지 주문을 차단한다.
    */
-  setSession(nextConfig: RealtimeConfig, expectedOwner: Exclude<RealtimeSocketOwner, null> = 'autopilot') {
+  setSession(
+    nextConfig: RealtimeConfig,
+    expectedOwner: Exclude<RealtimeSocketOwner, null> = 'autopilot',
+    expectedOwnerGen?: number,
+  ) {
     if ((this.owner && this.owner !== expectedOwner) || ((this.socket || this.retry) && this.owner !== expectedOwner)) {
       throw new Error('기존 실시간 수신 세션을 먼저 정지한 뒤 세션을 갱신하세요.');
+    }
+    if (
+      expectedOwner === 'autopilot' &&
+      expectedOwnerGen !== undefined &&
+      this.autopilotOwnerGen !== null &&
+      this.autopilotOwnerGen !== expectedOwnerGen
+    ) {
+      throw new Error('취소된 이전 무장 세대는 실시간 세션을 갱신할 수 없습니다.');
     }
     if (expectedOwner === 'autopilot' && this.morningArmed) {
       throw new Error('장전 포트폴리오 운용이 활성화되어 있어 자율 운용 세션을 갱신할 수 없습니다.');
@@ -474,9 +491,16 @@ export class Realtime {
     this.config = { approvalKey, htsId, session };
     this.invalidate('세션 갱신 · 신규 구독 확인과 REST 대조 전 주문 차단');
   }
-  startAutopilot(codes: string[]) {
+  startAutopilot(codes: string[], ownerGen?: number) {
     if ((this.owner && this.owner !== 'autopilot') || ((this.socket || this.retry) && this.owner !== 'autopilot')) {
       throw new Error('기존 실시간 수신 세션을 먼저 정지한 뒤 자율 운용을 시작하세요.');
+    }
+    if (
+      ownerGen !== undefined &&
+      this.autopilotOwnerGen !== null &&
+      this.autopilotOwnerGen !== ownerGen
+    ) {
+      throw new Error('취소된 이전 무장 세대는 실시간 소켓을 시작할 수 없습니다.');
     }
     if (this.morningArmed) {
       throw new Error('장전 포트폴리오 운용이 활성화되어 있어 자율 운용 소켓을 열 수 없습니다.');
@@ -498,18 +522,32 @@ export class Realtime {
     this.morningCodes.clear();
     this.autopilotCodes = new Set(unique);
     this.owner = 'autopilot';
+    if (ownerGen !== undefined) {
+      this.autopilotOwnerGen = ownerGen;
+    }
     this.state = { ...initial(), code: unique[0] };
     this.attempts = 0;
     this.history = [];
     this.consumed = 0;
     this.open();
   }
-  stopAutopilot() {
-    if (this.owner !== 'autopilot' && !this.autopilotCodes.size) return;
+  stopAutopilot(expectedOwnerGen?: number) {
+    if (
+      expectedOwnerGen !== undefined &&
+      this.autopilotOwnerGen !== null &&
+      this.autopilotOwnerGen !== expectedOwnerGen
+    ) {
+      return;
+    }
+    if (this.owner !== 'autopilot' && !this.autopilotCodes.size) {
+      this.autopilotOwnerGen = null;
+      return;
+    }
     const wasStarted = Boolean(this.socket || this.retry);
     this.detach();
     this.autopilotCodes.clear();
     this.owner = null;
+    this.autopilotOwnerGen = null;
     this.quoteTime = 0;
     this.invalidate('자율 운용 실시간 수신 정지 · REST 대조 필요');
     this.state.phase = 'stopped';
@@ -603,6 +641,7 @@ export class Realtime {
     if(!portfolio) {this.morningCodes.clear();this.morningArmed=false;clearTimeout(this.opening);}
     this.autopilotCodes.clear();
     this.owner = portfolio ? 'morning' : 'manual';
+    this.autopilotOwnerGen = null;
     clearTimeout(this.retry); this.retry = undefined;
     this.store.requireRealtime(); this.required = true;
     this.state = { ...initial(), code }; this.attempts = 0; this.history = []; this.consumed = 0;
@@ -683,6 +722,7 @@ export class Realtime {
     this.autopilotCodes.clear();
     this.morningCodes.clear();
     this.owner = null;
+    this.autopilotOwnerGen = null;
     this.quoteTime = 0; this.invalidate('실시간 중단 · REST 대조 필요 · 자동 거래 재개 없음'); this.state.phase = 'stopped';
     this.pauseStrategies();
     if (wasStarted) this.event('KIS 실시간 수신 정지', this.state.message);

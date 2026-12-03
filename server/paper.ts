@@ -643,6 +643,9 @@ export class PaperBroker {
         if (input.side === 'buy' && latch.locked) {
           throw new KisNotSent('일일 손실 한도 영속 래치가 작동하여 신규 매수를 차단했습니다.');
         }
+        if (input.side === 'buy' && this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
+          throw new KisNotSent('개장 기준자산 미검증(baselineUnverified) 상태여서 신규 매수를 보류합니다.');
+        }
       }
       if (!morning && !autopilot && baseline - value >= risk.dailyLoss) throw new Error('KIS 모의 계좌 손실 한도에 도달했습니다.');
       if (this.contract?.policy && (quote.liquidation !== false || quote.lower <= 0 || quote.price < quote.lower || quote.price > quote.upper)) throw new Error('전략 시세 범위·정리매매 상태를 확인하세요.');
@@ -667,7 +670,8 @@ export class PaperBroker {
       let freshAutopilotBook: KisOrderbook | undefined;
       if (input.side === 'buy') {
         if ((policy?.allowPending || this.contract?.policy) && brokerOrders.some(o => o.code === input.code && o.side === 'buy' && o.remaining > 0 && (o.price <= 0 || o.cancelled))) throw new Error('기존 미체결 매수의 예약 금액을 확정할 수 없습니다.');
-        const pending = brokerOrders.filter(o => o.code === input.code && o.side === 'buy' && !o.cancelled).reduce((a, o) => a + o.remaining * (o.price > 0 ? o.price : valuationPrice), 0);
+        const pendingMarketPrice = Math.max(quote.upper, valuationPrice);
+        const pending = brokerOrders.filter(o => o.code === input.code && o.side === 'buy' && !o.cancelled).reduce((a, o) => a + o.remaining * (o.price > 0 ? o.price : pendingMarketPrice), 0);
         const effectiveMaxPosition = autopilot ? Math.min(autopilot.policy.maxPositionAmount, risk.maxPosition) : risk.maxPosition;
         if ((holding?.qty ?? 0) * quote.price + pending + amount > effectiveMaxPosition) {
           if (autopilot) throw new KisNotSent('KIS 종목별 투자 한도를 초과했습니다.');
@@ -837,9 +841,17 @@ export class PaperBroker {
           if (latch?.locked) {
             throw new KisNotSent('일일 손실 한도 영속 래치가 작동하여 신규 매수를 차단했습니다.');
           }
+          if (this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
+            throw new KisNotSent('개장 기준자산 미검증(baselineUnverified) 상태여서 신규 매수를 보류합니다.');
+          }
         }
         try {
-          this.store.incrementAutopilotDailyAttempt(autopilot.account, autopilot.day, local.createdAt);
+          this.store.incrementAutopilotDailyAttempt(
+            autopilot.account,
+            autopilot.day,
+            local.createdAt,
+            autopilot.intent,
+          );
         } catch (err) {
           throw new KisNotSent(err instanceof Error ? err.message : '일일 자율 발주 상한 초과');
         }
@@ -871,6 +883,15 @@ export class PaperBroker {
         const beforeDispatch = () => {
           try { this.checkInstrument?.(); } catch (err) { throw new KisNotSent((err as Error).message); }
           checkAutopilotPre('dispatch');
+          if (autopilot && input.side === 'buy') {
+            const latestLatch = this.store.autopilotLossLatch(autopilot.account, autopilot.day);
+            if (latestLatch?.locked) {
+              throw new KisNotSent('전송 직전 일일 손실 한도 영속 래치 잠금이 감지되어 신규 매수를 미전송 종결합니다.');
+            }
+            if (this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
+              throw new KisNotSent('전송 직전 개장 기준자산 미검증(baselineUnverified) 상태여서 신규 매수를 미전송 종결합니다.');
+            }
+          }
           checkMorning();
           checkManualQuantity();
           const currentRisk = this.store.read().risk;
@@ -911,22 +932,33 @@ export class PaperBroker {
       }
       this.store.savePaper(local, { actor: 'system', action: 'response', before: 'sending' }, undefined, morning && definitelyUnsent ? ()=>this.store.releaseUnsentMorning(local.requestId,morning.account,local.tradeDate.replace(/^(....)(..)(..)$/, '$1-$2-$3'),morning.report,local.code) : autopilot ? () => {
         if (definitelyUnsent) {
+          const responseNowMs = this.kis.currentTimeMs();
           if (rejectedByBroker) {
-            this.store.recordAutopilotOrderRejection({
+            this.store.recordAutopilotOrderRejectionInTx({
               account: autopilot.account,
               day: autopilot.day,
               code: local.code,
               intent: autopilot.intent,
               isRateLimit: rateLimitTriggered,
               reason: local.message,
-              nowMs: this.kis.currentTimeMs(),
+              nowMs: responseNowMs,
             });
-          } else if (rateLimitTriggered) {
-            this.store.recordAutopilotRateLimitCooldown(
-              autopilot.account,
-              autopilot.day,
-              this.kis.currentTimeMs(),
-            );
+          } else {
+            if (rateLimitTriggered) {
+              this.store.recordAutopilotRateLimitCooldownInTx(
+                autopilot.account,
+                autopilot.day,
+                responseNowMs,
+              );
+            }
+            this.store.recordAutopilotLocalUnsentBackoffInTx({
+              account: autopilot.account,
+              day: autopilot.day,
+              code: local.code,
+              intent: autopilot.intent,
+              reason: local.message,
+              nowMs: responseNowMs,
+            });
           }
           this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
         } else {
