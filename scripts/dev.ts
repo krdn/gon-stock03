@@ -30,12 +30,20 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
   const machineAuth = readMachineAuthConfig(env);
   if (hasAllKis && needsRealtimeHts) {
     if (machineAuth.kind === 'ok') {
-      const primary = await fetchKisSecretsViaUniversalAuth(machineAuth.config);
-      if (primary.ok) {
-        applyOptionalRecords(env, primary.records);
-        if (!env.KIS_HTS_ID?.trim()) {
+      try {
+        const primary = await fetchKisSecretsViaUniversalAuth(machineAuth.config);
+        if (primary.ok) {
+          applyOptionalRecords(env, primary.records);
+        }
+      } catch {
+        /* Optional /kis lookup failure must not block independent /stock lookup or leak secrets. */
+      }
+      if (!env.KIS_HTS_ID?.trim()) {
+        try {
           const stock = await fetchKisSecretsViaUniversalAuth(machineAuth.config, fetch, resolveStockTarget(env));
           if (stock.ok) applyOptionalRecords(env, stock.records);
+        } catch {
+          /* Optional /stock lookup failure falls back to non-WS local startup warning below. */
         }
       }
       return;
@@ -50,19 +58,21 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
       if (primaryCli.status === 0 && primaryCli.stdout) {
         const records = z.array(secretRecordSchema).parse(JSON.parse(primaryCli.stdout));
         applyOptionalRecords(env, records.filter(record => record.secretValue !== '*not found*'));
-        if (!env.KIS_HTS_ID?.trim()) {
-          const target = resolveStockTarget(env);
-          const stock = spawnSync('infisical', [
-            'secrets-manager', 'secrets', 'get', ...optionalVariables, '--projectId', target.projectId,
-            '--env', 'dev', '--path', target.secretPath, '-o', 'json', '--silent',
-          ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
-          if (stock.status === 0 && stock.stdout) {
-            const stockRecords = z.array(secretRecordSchema).parse(JSON.parse(stock.stdout));
-            applyOptionalRecords(env, stockRecords.filter(record => record.secretValue !== '*not found*'));
-          }
-        }
       }
-    } catch { /* Optional KIS_HTS_ID lookup failure falls back to non-WS local startup warning below. */ }
+    } catch { /* Optional /kis lookup failure must not block independent /stock lookup or leak secrets. */ }
+    if (!env.KIS_HTS_ID?.trim()) {
+      try {
+        const target = resolveStockTarget(env);
+        const stock = spawnSync('infisical', [
+          'secrets-manager', 'secrets', 'get', ...optionalVariables, '--projectId', target.projectId,
+          '--env', 'dev', '--path', target.secretPath, '-o', 'json', '--silent',
+        ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+        if (stock.status === 0 && stock.stdout) {
+          const stockRecords = z.array(secretRecordSchema).parse(JSON.parse(stock.stdout));
+          applyOptionalRecords(env, stockRecords.filter(record => record.secretValue !== '*not found*'));
+        }
+      } catch { /* Optional KIS_HTS_ID lookup failure falls back to non-WS local startup warning below. */ }
+    }
     return;
   }
   if (machineAuth.kind === 'error') {

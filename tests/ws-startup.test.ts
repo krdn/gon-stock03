@@ -18,10 +18,18 @@ const vault = ['fixture-app','fixture-secret','12345678','01'];
 cp.spawnSync = (command, args, options) => {
   lookups++;
   assert.equal(command, 'infisical');
-  assert.deepEqual(args, ['secrets-manager','secrets','get', ...keys, 'KIS_HTS_ID', '--env','dev','--path','/kis','-o','json','--silent']);
   assert.deepEqual(options.stdio, ['ignore','pipe','ignore']);
   const mode = process.env.LOOKUP_FIXTURE;
   assert.ok(mode, 'unexpected Infisical lookup');
+  const pathArg = args[args.indexOf('--path') + 1];
+  if (pathArg === '/stock') {
+    assert.deepEqual(args.slice(0, 5), ['secrets-manager','secrets','get','OPENDART_API_KEY','KIS_HTS_ID']);
+    assert.deepEqual(args.slice(-6), ['--env','dev','--path','/stock','-o','json','--silent']);
+    if (mode === 'missing-cli') return { status: null, error: new Error('private-response') };
+    if (mode === 'denied') return { status: 1, stderr: 'private-response' };
+    return { status: 0, stdout: JSON.stringify([{ secretKey: 'KIS_HTS_ID', secretValue: process.env.VAULT_HTS_ID ?? 'fixture-hts' }]) };
+  }
+  assert.deepEqual(args, ['secrets-manager','secrets','get', ...keys, 'KIS_HTS_ID', '--env','dev','--path','/kis','-o','json','--silent']);
   const records = keys.map((secretKey, i) => ({ secretKey, secretValue: vault[i] }));
   records.push({ secretKey: 'KIS_HTS_ID', secretValue: process.env.VAULT_HTS_ID ?? 'fixture-hts' });
   records.push({ secretKey: 'KIS_STRATEGY_CONTRACT', secretValue: 'unexpected-contract' });
@@ -64,7 +72,12 @@ cp.spawn = (command, args, options) => {
   } else {
     assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_') && !key.startsWith('INFISICAL_') && !key.startsWith('OPENDART_')));
   }
-  assert.equal(lookups, process.env.LOOKUP_FIXTURE ? 1 : 0);
+  const expectedLookups = process.env.EXPECT_LOOKUPS
+    ? Number(process.env.EXPECT_LOOKUPS)
+    : process.env.LOOKUP_FIXTURE
+      ? 1
+      : 0;
+  assert.equal(lookups, expectedLookups);
   if (process.env.CASE === 'default' || process.env.EXPECT_SKIP_WS === '1') {
     assert.equal(requests, 0);
     assert.equal(env.KIS_WS_APPROVAL_KEY, undefined);
@@ -149,7 +162,7 @@ for (const overrides of [
 }
 
 for (const overrides of [
-  { KIS_HTS_ID: ' ', LOOKUP_FIXTURE: 'denied' },
+  { KIS_HTS_ID: ' ', LOOKUP_FIXTURE: 'denied', EXPECT_LOOKUPS: '2' },
   { KIS_WS_SESSION: '' },
 ]) {
   test(`--realtime에서 ${Object.keys(overrides)[0]} 미주입 시 exit(1) 대신 경고 후 로컬 서버를 기동하고 잔존 접속키를 제거한다`, () => {

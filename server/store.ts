@@ -1,5 +1,6 @@
-import type { SyncRun } from '../shared/market-data.ts';
-import type { MorningReport } from '../shared/morning.ts';
+import { addDays, type DailyRun, type MasterInstrument, type MasterSnapshot, type MasterState, type RemovedInstrument, type StoredBar, type SyncRun } from '../shared/market-data.ts';
+import { checkCalendarFreshness, isKrxTradingDay, isoDay } from '../shared/krx-calendar.ts';
+import { AFTER_OPEN_BLOCK_REASON, type MorningReport } from '../shared/morning.ts';
 import {
   AUTOPILOT_DAILY_ATTEMPT_CAP,
   AUTOPILOT_LOCAL_UNSENT_BACKOFF_MS,
@@ -33,9 +34,31 @@ import type { State, PaperOrder, PaperAudit } from '../shared/model.ts';
 import type { Experiment } from '../shared/backtest.ts';
 import { paperEvent, presentEvent } from './events.ts';
 import { record } from './engine.ts';
-import type { DailyRun, MasterInstrument, MasterSnapshot, MasterState, RemovedInstrument, StoredBar } from '../shared/market-data.ts';
 
 import { assertStrategyIdentity, type StrategyContract } from './strategy-contract.ts';
+
+/**
+ * KRX 개장일 캘린더 기준으로 `currentDay`(`YYYY-MM-DD` 또는 `YYYYMMDD`)의 정확히 직전 1영업일(`YYYY-MM-DD`)을 반환한다.
+ * 기준일 또는 탐색 중 지나는 과거 날짜의 KRX 달력 스냅샷이 미검증(stale)이면 보수적으로 `null`을 반환한다.
+ */
+export function previousKrxTradingDay(currentDay: string): string | null {
+  const iso = isoDay(currentDay);
+  if (!checkCalendarFreshness(iso).fresh) {
+    return null;
+  }
+  let cursorCompact = iso.replaceAll('-', '');
+  for (let step = 0; step < 30; step++) {
+    cursorCompact = addDays(cursorCompact, -1);
+    const candidateIso = isoDay(cursorCompact);
+    if (!checkCalendarFreshness(candidateIso).fresh) {
+      return null;
+    }
+    if (isKrxTradingDay(candidateIso)) {
+      return candidateIso;
+    }
+  }
+  return null;
+}
 
 export class Store {
   private db: DatabaseSync;
@@ -212,6 +235,41 @@ export class Store {
       )
       .get(account, day);
     return row ? { ...JSON.parse(String(row.body)), approvedAt: row.approved } : null;
+  }
+  /**
+   * 당일(`day`) `09:00:00 KST` 이전(장전)에 생성된 것이 타임스탬프(`createdAt`)로 입증된
+   * `morning_reports` 행들의 유효 평가자산(`equity > 0`) 중 최댓값을 반환한다.
+   */
+  verifiedPreOpenMorningEquity(account: string, day: string): number | null {
+    const preOpenCutoffMs = Date.parse(`${day}T09:00:00+09:00`);
+    if (!Number.isFinite(preOpenCutoffMs)) return null;
+    const rows = this.db
+      .prepare('SELECT body FROM morning_reports WHERE account=? AND day=? ORDER BY rowid DESC')
+      .all(account, day);
+    let best: number | null = null;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.body)) as Partial<MorningReport>;
+        if (parsed.day !== day || typeof parsed.createdAt !== 'string') continue;
+        const createdMs = Date.parse(parsed.createdAt);
+        if (!Number.isFinite(createdMs) || createdMs >= preOpenCutoffMs) continue;
+        if (
+          Array.isArray(parsed.approvalBlockReasons) &&
+          parsed.approvalBlockReasons.includes(AFTER_OPEN_BLOCK_REASON)
+        ) {
+          continue;
+        }
+        if (Array.isArray(parsed.gaps) && parsed.gaps.includes(AFTER_OPEN_BLOCK_REASON)) {
+          continue;
+        }
+        if (typeof parsed.equity === 'number' && Number.isFinite(parsed.equity) && parsed.equity > 0) {
+          best = best === null ? parsed.equity : Math.max(best, parsed.equity);
+        }
+      } catch {
+        continue;
+      }
+    }
+    return best;
   }
   morningOrders(account:string,day:string):PaperOrder[]{
     return this.db.prepare(`SELECT p.body FROM morning_claim c JOIN paper_orders p ON p.request_id=c.request
@@ -888,25 +946,27 @@ export class Store {
       throw error;
     }
   }
+  setAutopilotArmedStateInTx(armed: boolean, armedAt: string | null) {
+    const current = this.autopilotConfig();
+    const body = JSON.stringify({
+      policy: current.policy,
+      armed,
+      armedAt: armed ? armedAt : null,
+    });
+    this.db
+      .prepare(
+        'INSERT INTO autopilot_config (id, revision, body) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
+      )
+      .run(current.revision, body);
+  }
   setAutopilotArmedState(armed: boolean, armedAt: string | null) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const current = this.autopilotConfig();
-      const body = JSON.stringify({
-        policy: current.policy,
-        armed,
-        armedAt: armed ? armedAt : null,
-      });
-      this.db
-        .prepare(
-          'INSERT INTO autopilot_config (id, revision, body) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
-        )
-        .run(current.revision, body);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
+    if (this.db.isTransaction) {
+      this.setAutopilotArmedStateInTx(armed, armedAt);
+      return;
     }
+    this.runInImmediateTx(() => {
+      this.setAutopilotArmedStateInTx(armed, armedAt);
+    });
   }
   saveAutopilotSignalBook(
     account: string,
@@ -1388,8 +1448,8 @@ export class Store {
     this.runInImmediateTx(() => {
       const existing = this.autopilotBaselineState(account, day);
       const nextPreOpen = Boolean(existing?.preOpenVerified || state.preOpenVerified);
-      const nextUnverified = nextPreOpen ? false : state.unverified;
-      const nextReason = nextUnverified ? state.reason : null;
+      const nextUnverified = nextPreOpen ? false : Boolean(existing?.unverified || state.unverified);
+      const nextReason = nextUnverified ? (state.reason ?? existing?.reason ?? null) : null;
       this.db
         .prepare(
           `INSERT INTO autopilot_baseline_state (account, day, unverified, pre_open_verified, reason, updated_at)
@@ -1420,8 +1480,7 @@ export class Store {
       .run(account, validated.code, JSON.stringify(validated), validated.updatedAt);
   }
   replaceAutopilotPositions(account: string, positions: PaperAutopilotPositionState[]) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.runInImmediateTx(() => {
       const keep = new Set(positions.map((p) => p.code));
       for (const existing of this.autopilotPositions(account)) {
         if (!keep.has(existing.code)) {
@@ -1431,32 +1490,30 @@ export class Store {
       for (const pos of positions) {
         this.saveAutopilotPosition(account, pos);
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
+  }
+  appendAutopilotEventInTx(account: string, event: PaperAutopilotEvent) {
+    const validated = paperAutopilotEventSchema.parse(event);
+    this.db
+      .prepare('INSERT OR REPLACE INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)')
+      .run(validated.id, account, validated.day, validated.at, JSON.stringify(validated));
+    this.db
+      .prepare(
+        `DELETE FROM autopilot_events
+         WHERE account=? AND id NOT IN (
+           SELECT id FROM autopilot_events WHERE account=? ORDER BY created_at DESC, rowid DESC LIMIT ?
+         )`,
+      )
+      .run(account, account, MAX_AUTOPILOT_EVENTS);
   }
   appendAutopilotEvent(account: string, event: PaperAutopilotEvent) {
-    const validated = paperAutopilotEventSchema.parse(event);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db
-        .prepare('INSERT OR REPLACE INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)')
-        .run(validated.id, account, validated.day, validated.at, JSON.stringify(validated));
-      this.db
-        .prepare(
-          `DELETE FROM autopilot_events
-           WHERE account=? AND id NOT IN (
-             SELECT id FROM autopilot_events WHERE account=? ORDER BY created_at DESC, rowid DESC LIMIT ?
-           )`,
-        )
-        .run(account, account, MAX_AUTOPILOT_EVENTS);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
+    if (this.db.isTransaction) {
+      this.appendAutopilotEventInTx(account, event);
+      return;
     }
+    this.runInImmediateTx(() => {
+      this.appendAutopilotEventInTx(account, event);
+    });
   }
   autopilotEvents(account: string, limit = MAX_AUTOPILOT_EVENTS): PaperAutopilotEvent[] {
     const capped = Math.max(1, Math.min(MAX_AUTOPILOT_EVENTS, limit));
@@ -1471,11 +1528,15 @@ export class Store {
       .get(account, day);
     return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
   }
-  latestPriorAutopilotDailyClose(account: string, beforeDay: string): PaperAutopilotDailyClose | null {
+  latestPriorAutopilotDailyClose(account: string, currentDay: string): PaperAutopilotDailyClose | null {
+    const prevTradingDay = previousKrxTradingDay(currentDay);
+    if (!prevTradingDay) return null;
     const row = this.db
-      .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day<? ORDER BY day DESC LIMIT 1')
-      .get(account, beforeDay);
-    return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
+      .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
+      .get(account, prevTradingDay);
+    if (!row) return null;
+    const parsed = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+    return parsed.completeness === 'complete' ? parsed : null;
   }
   saveAutopilotDailyClose(account: string, day: string, close: PaperAutopilotDailyClose, createdAt: string): boolean {
     const validated = paperAutopilotDailyCloseSchema.parse(close);

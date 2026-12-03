@@ -393,6 +393,7 @@ export class PaperBroker {
           throw err;
         }
       };
+      let riskHaltedDuringReserve = false;
       const checkAutopilotPre = (stage: 'pre' | 'reserve' | 'dispatch' = 'pre') => {
         if (!autopilot) return;
         if (autopilot.capability !== AUTOPILOT_SUBMIT_CAPABILITY) {
@@ -405,6 +406,9 @@ export class PaperBroker {
           throw new KisNotSent('자율 모의매매 신호 검증 콜백이 필요합니다.');
         }
         if (this.store.read().risk.halted) {
+          if (stage === 'reserve') {
+            riskHaltedDuringReserve = true;
+          }
           autopilot.onRiskHalted?.();
           throw new KisNotSent('신규 주문 정지 상태입니다.');
         }
@@ -818,63 +822,70 @@ export class PaperBroker {
         this.store.claimPaperRun();
         claimed = true;
       }
-      this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
-        checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs());this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
-      } : autopilot ? () => {
-        checkAutopilotPre('reserve');
-        runSignalCheck(this.kis.minimumRequestWaitMs());
-        const latestOrders = this.store.paperOrders();
-        if (latestOrders.some(o => o.requestId === local.requestId || ['unknown', 'sending'].includes(o.status))) {
-          throw new KisNotSent('중복 또는 미해결 주문이 존재하여 자율 예약을 차단했습니다.');
-        }
-        if (latestOrders.length >= AUTOPILOT_LEDGER_HARD_CAP) {
-          throw new KisNotSent('KIS 주문 기록 한도에 도달했습니다.');
-        }
-        if (latestOrders.length >= AUTOPILOT_LEDGER_BUY_CAP && !(local.side === 'sell' && autopilot.intent === 'protective_exit')) {
-          throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
-        }
-        if (latestOrders.some(o => o.code === local.code && ['accepted', 'partial'].includes(o.status))) {
-          throw new KisNotSent('동일 종목 미체결 주문이 남아 있어 자율 예약을 차단했습니다.');
-        }
-        if (local.side === 'buy') {
-          const latch = this.store.autopilotLossLatch(autopilot.account, autopilot.day);
-          if (latch?.locked) {
-            throw new KisNotSent('일일 손실 한도 영속 래치가 작동하여 신규 매수를 차단했습니다.');
+      try {
+        this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
+          checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs());this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
+        } : autopilot ? () => {
+          checkAutopilotPre('reserve');
+          runSignalCheck(this.kis.minimumRequestWaitMs());
+          const latestOrders = this.store.paperOrders();
+          if (latestOrders.some(o => o.requestId === local.requestId || ['unknown', 'sending'].includes(o.status))) {
+            throw new KisNotSent('중복 또는 미해결 주문이 존재하여 자율 예약을 차단했습니다.');
           }
-          if (this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
-            throw new KisNotSent('개장 기준자산 미검증(baselineUnverified) 상태여서 신규 매수를 보류합니다.');
+          if (latestOrders.length >= AUTOPILOT_LEDGER_HARD_CAP) {
+            throw new KisNotSent('KIS 주문 기록 한도에 도달했습니다.');
           }
+          if (latestOrders.length >= AUTOPILOT_LEDGER_BUY_CAP && !(local.side === 'sell' && autopilot.intent === 'protective_exit')) {
+            throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
+          }
+          if (latestOrders.some(o => o.code === local.code && ['accepted', 'partial'].includes(o.status))) {
+            throw new KisNotSent('동일 종목 미체결 주문이 남아 있어 자율 예약을 차단했습니다.');
+          }
+          if (local.side === 'buy') {
+            const latch = this.store.autopilotLossLatch(autopilot.account, autopilot.day);
+            if (latch?.locked) {
+              throw new KisNotSent('일일 손실 한도 영속 래치가 작동하여 신규 매수를 차단했습니다.');
+            }
+            if (this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
+              throw new KisNotSent('개장 기준자산 미검증(baselineUnverified) 상태여서 신규 매수를 보류합니다.');
+            }
+          }
+          try {
+            this.store.incrementAutopilotDailyAttempt(
+              autopilot.account,
+              autopilot.day,
+              local.createdAt,
+              autopilot.intent,
+            );
+          } catch (err) {
+            throw new KisNotSent(err instanceof Error ? err.message : '일일 자율 발주 상한 초과');
+          }
+          try {
+            this.store.reserveAutopilotClaim({
+              signalKey: autopilot.signalKey,
+              requestId: local.requestId,
+              account: autopilot.account,
+              day: autopilot.day,
+              code: local.code,
+              side: local.side,
+              intent: autopilot.intent,
+              reservedAmount: amount,
+              createdAt: local.createdAt,
+            });
+          } catch {
+            throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 중복 요청입니다.');
+          }
+        } : this.contract && (() => {
+          runSignalCheck(this.kis.minimumRequestWaitMs());
+          checkRealtime?.();
+          checkContract();
+        }), amount);
+      } catch (err) {
+        if (riskHaltedDuringReserve) {
+          autopilot?.onRiskHalted?.();
         }
-        try {
-          this.store.incrementAutopilotDailyAttempt(
-            autopilot.account,
-            autopilot.day,
-            local.createdAt,
-            autopilot.intent,
-          );
-        } catch (err) {
-          throw new KisNotSent(err instanceof Error ? err.message : '일일 자율 발주 상한 초과');
-        }
-        try {
-          this.store.reserveAutopilotClaim({
-            signalKey: autopilot.signalKey,
-            requestId: local.requestId,
-            account: autopilot.account,
-            day: autopilot.day,
-            code: local.code,
-            side: local.side,
-            intent: autopilot.intent,
-            reservedAmount: amount,
-            createdAt: local.createdAt,
-          });
-        } catch {
-          throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 중복 요청입니다.');
-        }
-      } : this.contract && (() => {
-        runSignalCheck(this.kis.minimumRequestWaitMs());
-        checkRealtime?.();
-        checkContract();
-      }), amount);
+        throw err;
+      }
       this.riskOrders = null;
       let definitelyUnsent=false;
       let rejectedByBroker=false;
