@@ -1,0 +1,1189 @@
+/**
+ * 전략 스튜디오 v2 (`/strategies`) 7탭 UI/UX 및 실제 `/api/research/*` 연동 E2E 검증 9대 시나리오.
+ * - `page.route` 가로채기 없이 격리 실백엔드 서버의 동적 루프백 동일 origin(`http://127.0.0.1:<port>`)으로 직접 검증한다.
+ * - 전 9개 시나리오 공통 네트워크 감시에서 `/api/kis/order`, `/api/kis/strategies/run`, `POST /api/trading-settings/draft`
+ *   호출 0건을 단언한다.
+ * - 전역 긴급정지 등 상태 변경 테스트는 격리 서버에서 수행하고 `finally`에서 원복·종료한다.
+ */
+import { expect, test, type Page, type Request } from '@playwright/test';
+import { listenFixtureServer } from './e2e-port';
+
+/** 전 시나리오 공통 금지 요청 수집기. */
+let forbiddenRequests: string[] = [];
+let activePageRequestListener: ((req: Request) => void) | null = null;
+
+test.beforeEach(({ page }) => {
+  forbiddenRequests = [];
+  activePageRequestListener = req => {
+    const pathname = new URL(req.url()).pathname;
+    if (
+      pathname === '/api/kis/order' ||
+      pathname === '/api/kis/strategies/run' ||
+      (req.method() === 'POST' && pathname === '/api/trading-settings/draft')
+    ) {
+      forbiddenRequests.push(`${req.method()} ${pathname}`);
+    }
+  };
+  page.on('request', activePageRequestListener);
+});
+
+test.afterEach(({ page }) => {
+  if (activePageRequestListener) {
+    page.off('request', activePageRequestListener);
+    activePageRequestListener = null;
+  }
+  expect(
+    forbiddenRequests,
+    `금지된 주문·전략실행·계약초안 API 요청이 감지되었습니다: ${forbiddenRequests.join(', ')}`,
+  ).toEqual([]);
+});
+
+/** 워크스페이스 초기 연결 안정화 대기(데스크톱·모바일 공통). */
+async function waitWorkbenchReady(page: Page) {
+  await expect(page.getByRole('group', { name: '로컬 상태', exact: true })).toContainText('정상');
+}
+
+/**
+ * 격리 메모리 서버를 동적 루프백 포트(`127.0.0.1:0`)로 기동해 동일 origin 앱+API를 직접 제공한다.
+ * - `page.route` 프록시/모킹 없이 실제 정적 `dist/`와 `/api/research/*`에 직접 연결한다.
+ */
+async function mountIsolatedResearchFixture(researchOptions?: { iterationDelayMs?: number }) {
+  const { Store } = await import('../../server/store.ts');
+  const { makeServer } = await import('../../server/http.ts');
+  const { KisClient } = await import('../../server/kis.ts');
+
+  const store = new Store(':memory:');
+  const server = makeServer(
+    store,
+    new KisClient({ key: '', secret: '', account: '', product: '' }),
+    [0],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    researchOptions,
+  );
+  const actualPort = await listenFixtureServer(server);
+  const baseUrl = `http://127.0.0.1:${actualPort}`;
+
+  return {
+    port: actualPort,
+    baseUrl,
+    async dispose() {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      store.close();
+    },
+  };
+}
+
+test('시나리오 1: 7탭 WAI-ARIA roving tabindex, URL ?tab= 동기화(?environment= 보존), 게놈 빌더 저장·Diff, 검증 랩 렌더링', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?environment=kis-paper`);
+    await waitWorkbenchReady(page);
+
+    const tablist = page.getByRole('tablist', { name: '전략 스튜디오 영역' });
+    const tabs = tablist.getByRole('tab');
+    await expect(tabs).toHaveCount(7);
+    await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
+    await expect(tabs.nth(0)).toHaveAttribute('tabindex', '0');
+    await expect(tabs.nth(1)).toHaveAttribute('tabindex', '-1');
+
+    // 키보드 ArrowRight / End / Home roving tabindex 및 ?environment= 보존 확인
+    await tabs.nth(0).focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(tabs.nth(1)).toBeFocused();
+    await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+    await expect(page).toHaveURL(/tab=evolution.*environment=kis-paper$/);
+
+    await page.keyboard.press('End');
+    await expect(tabs.nth(6)).toBeFocused();
+    await expect(page).toHaveURL(/tab=operations.*environment=kis-paper$/);
+
+    await page.keyboard.press('Home');
+    await expect(tabs.nth(0)).toBeFocused();
+    await expect(page).toHaveURL(/tab=overview.*environment=kis-paper$/);
+
+    // 게놈 빌더 탭: P1 알파 + 적응형 가드레일 추가 후 저장 및 Diff 비교
+    await tabs.nth(2).click();
+    await expect(page).toHaveURL(/tab=genomes/);
+    await page.getByLabel('게놈 패밀리').selectOption('p1_alpha');
+    await page.getByLabel('게놈 신호 유형').selectOption('ts_momentum');
+    await page.getByLabel('포지션 사이징').selectOption('atr_risk');
+    await page.getByLabel('추가할 적응형 가드레일').selectOption('drawdown_throttle');
+    await page.getByRole('button', { name: '가드레일 추가', exact: true }).click();
+    await page.getByLabel('게놈 메모').fill('E2E 시나리오1 P1 가드레일 게놈');
+    await page.getByRole('button', { name: '게놈 저장', exact: true }).click();
+    await expect(page.getByText(/게놈 저장 완료:/)).toBeVisible();
+    await expect(page.getByText('research_only').first()).toBeVisible();
+
+    // 검증 랩 탭 확인
+    await tabs.nth(4).click();
+    await expect(page).toHaveURL(/tab=validation/);
+    await expect(page.getByText('진단 전용', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('client-bootstrap-disclaimer')).toContainText(
+      '클라이언트 재표본 분포 (참고용 — 공식 승격 CI는 서버 Ablation 기준)',
+    );
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 2: 고정 seed 진화 라운드 완료 → 완료 후 무재조회(1.5초 ≤ 1회) · 결정론 일치 · 새로고침 복원', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+
+    // 1회차 고정 시드 실행
+    await page.getByLabel('연구 데이터셋').selectOption('synthetic-regime-benchmark');
+    await page.getByLabel('탐색 모드').selectOption('evolution');
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('20261203');
+    const selectedParent = await page.getByLabel('부모 게놈').inputValue();
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+
+    const statusBox = page.getByTestId('evolution-run-status');
+    await expect(statusBox).toContainText('완료', { timeout: 30_000 });
+    const firstRunId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    const firstChampId = (await page.getByTestId('champion-genome-id').textContent())?.trim() ?? '';
+    const firstChampHash = (await page.getByTestId('champion-hash').textContent())?.trim() ?? '';
+    expect(firstRunId).toMatch(/^run-/);
+    expect(firstChampId).toMatch(/^[a-f0-9]{64}$/);
+    expect(firstChampHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // B1 회귀 단언: 완료 후 1.5초 대기 동안 GET /api/research/runs/:id 및 /api/research/overview 추가 호출 각 <= 1회
+    await page.waitForTimeout(250);
+    let postRunDetailGets = 0;
+    let postOverviewGets = 0;
+    const idleWatcher = (req: Request) => {
+      if (req.method() !== 'GET') return;
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === `/api/research/runs/${firstRunId}`) postRunDetailGets += 1;
+      if (pathname === '/api/research/overview') postOverviewGets += 1;
+    };
+    page.on('request', idleWatcher);
+    await page.waitForTimeout(1500);
+    page.off('request', idleWatcher);
+    expect(postRunDetailGets, '완료 후 GET /api/research/runs/:id 무한 재조회 발생').toBeLessThanOrEqual(1);
+    expect(postOverviewGets, '완료 후 GET /api/research/overview 무한 재조회 발생').toBeLessThanOrEqual(1);
+
+    // 페이지 새로고침 후 동일 run 및 챔피언 결과 유지 검증
+    await page.reload();
+    await waitWorkbenchReady(page);
+    await expect(page.getByTestId('active-run-id')).toHaveText(firstRunId);
+    await expect(page.getByTestId('champion-genome-id')).toHaveText(firstChampId);
+    await expect(page.getByTestId('champion-hash')).toHaveText(firstChampHash);
+    await expect(statusBox).toContainText('완료');
+
+    // 검증 랩에서 실측 WFO · CPCV(진단 전용) · PSR/DSR · 부트스트랩 히스토그램 SVG · 비용 스트레스 확인
+    await page.getByRole('tab', { name: '검증 랩', exact: true }).click();
+    await expect(page.getByText('Purged Expanding Walk-Forward 폴드별 OOS 성과표')).toBeVisible();
+    await expect(page.getByText('진단 전용', { exact: true })).toBeVisible();
+    await expect(page.getByText('×0.5 (완화 차단)')).toBeVisible();
+    await expect(page.getByText('×3 (3배 극한 스트레스)')).toBeVisible();
+    await expect(page.getByRole('img', { name: /블록 부트스트랩/ })).toBeVisible();
+
+    // 동일 시드·동일 부모 게놈 2회차 실행 → 챔피언 게놈 해시 100% 결정론 일치 검증
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    await page.getByLabel('부모 게놈').selectOption(selectedParent);
+    await page.getByLabel('결정론 시드').fill('20261203');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(firstRunId, { timeout: 10_000 });
+    await expect(statusBox).toContainText('완료', { timeout: 30_000 });
+    const secondChampHash = (await page.getByTestId('champion-hash').textContent())?.trim() ?? '';
+    expect(secondChampHash).toBe(firstChampHash);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 3: 진화 라운드 일시정지(pause) · 재개(resume) · 중단(cancel) 및 중단 후 부분 결과 보존', async ({
+  page,
+}) => {
+  // 결정론 워커 지연(350ms/iter)으로 pause → resume → cancel 전이를 100% 안정 검증
+  const fixture = await mountIsolatedResearchFixture({ iterationDelayMs: 350 });
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+
+    await page.getByLabel('예산 프리셋').selectOption('deep');
+    await page.getByLabel('결정론 시드').fill('pause-resume-cancel-77');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+
+    const statusBox = page.getByTestId('evolution-run-status');
+    await expect(statusBox).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+
+    // 일시정지
+    const pauseBtn = page.getByRole('button', { name: '일시정지', exact: true });
+    await expect(pauseBtn).toBeEnabled({ timeout: 10_000 });
+    await pauseBtn.click();
+    await expect(statusBox).toContainText('일시정지', { timeout: 10_000 });
+
+    // 재개
+    const resumeBtn = page.getByRole('button', { name: '재개', exact: true });
+    await expect(resumeBtn).toBeEnabled();
+    await resumeBtn.click();
+    await expect(statusBox).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+
+    // 중단 및 부분 결과 보존 확인
+    const cancelBtn = page.getByRole('button', { name: '라운드 중단', exact: true });
+    await expect(cancelBtn).toBeEnabled();
+    await cancelBtn.click();
+    await expect(statusBox).toContainText('중단됨 (부분 보존)', { timeout: 10_000 });
+    await expect(page.getByTestId('cancelled-partial-notice')).toBeVisible();
+    const preservedChamp = (await page.getByTestId('champion-genome-id').textContent())?.trim() ?? '';
+    expect(preservedChamp).toMatch(/^[a-f0-9]{64}$/);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 4: 계통수(role=tree) 키보드 탐색 및 스테핑 스톤 분기(branch) → 자식 노드 표시', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+
+    // 기준 라운드 1회 완료
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('lineage-root-11');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+
+    // role="tree" 키보드 탐색(ArrowDown / ArrowUp / Enter)
+    const tree = page.getByRole('tree', { name: '전략 계통수' });
+    const items = tree.getByRole('treeitem');
+    const countBefore = await items.count();
+    expect(countBefore).toBeGreaterThanOrEqual(2);
+
+    await items.first().focus();
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(items.nth(1)).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(items.nth(1)).toHaveAttribute('aria-selected', 'true');
+
+    // 선택 노드에서 스테핑 스톤 분기 실행
+    const prevRunId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    await page.getByRole('button', { name: '스테핑 스톤에서 분기', exact: true }).click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(prevRunId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+
+    // 계통수에 자식 노드(aria-level >= 2) 표시 확인
+    const childNodes = tree.locator('[role="treeitem"][data-depth="2"], [role="treeitem"][data-depth="3"]');
+    await expect(childNodes.first()).toBeVisible({ timeout: 10_000 });
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 5: 가드레일 Ablation 탭 U/H/E 3행 비교표 · 95% CI · 인라인 SVG 자산곡선 · 발견 근거 표시', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
+    await waitWorkbenchReady(page);
+
+    const table = page.getByTestId('ablation-3arm-table');
+    await expect(table).toBeVisible({ timeout: 20_000 });
+    await expect(table.locator('tbody tr[data-arm-row="U"]')).toHaveCount(1);
+    await expect(table.locator('tbody tr[data-arm-row="H"]')).toHaveCount(1);
+    await expect(table.locator('tbody tr[data-arm-row="E"]')).toHaveCount(1);
+
+    // 95% CI 테이블 확인
+    const ciTable = page.getByTestId('ablation-ci-table');
+    await expect(ciTable).toBeVisible();
+    await expect(ciTable).toContainText('E − U');
+    await expect(ciTable).toContainText('E − H');
+
+    // 인라인 SVG 3팔 자산곡선 겹침 차트 + LOO 기여도 막대 SVG 확인
+    const eqSvg = page.getByRole('img', { name: /3팔 누적 수익률 겹침 차트/ });
+    await expect(eqSvg).toBeVisible();
+    await expect(eqSvg.locator('polyline[data-arm="U"]')).toHaveCount(1);
+    await expect(eqSvg.locator('polyline[data-arm="H"]')).toHaveCount(1);
+    await expect(eqSvg.locator('polyline[data-arm="E"]')).toHaveCount(1);
+
+    await expect(page.getByRole('img', { name: /LOO 기여도/ })).toBeVisible();
+    await expect(page.getByTestId('guardrail-evidence-panel')).toBeVisible();
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 6: DEMO Shadow Arena 토너먼트 + 후보 승격 판정 사유 코드·명시적 판정 텍스트 + KIS 주문 API 0건 단언', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    // 1. 완료 라운드 1회 생성
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('arena-promo-99');
+    await page.getByRole('button', { name: '진화 라운드 시작', exact: true }).click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+
+    // 2. 아레나·승격 탭 이동 → Shadow Arena 실행
+    await page.getByRole('tab', { name: '아레나·승격', exact: true }).click();
+    await page.getByLabel('Arena 배속 모드').selectOption('batch');
+    await page.getByRole('button', { name: '아레나 시작', exact: true }).click();
+
+    await expect(page.getByTestId('arena-leaderboard-section')).toBeVisible({ timeout: 20_000 });
+    const finalHash = (await page.getByTestId('arena-final-hash').textContent())?.trim() ?? '';
+    expect(finalHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // 3. 승격 후보 판정 실행 → 합성 데이터셋 거부 사유 코드 및 명시적 통과/미충족 텍스트 확인
+    await page.getByRole('button', { name: '승격 후보 판정 실행', exact: true }).click();
+    const candList = page.getByTestId('candidates-list');
+    await expect(candList).toBeVisible({ timeout: 20_000 });
+    await expect(candList).toContainText(/SYNTHETIC_NOT_PROMOTABLE|INSUFFICIENT_DATA/);
+    await expect(candList).toContainText('미충족');
+    await expect(candList).toContainText('통과');
+
+    // /settings/trading 이동 링크 존재 확인 (주문 버튼 0건, 금지 API 0건은 afterEach에서 공통 단언)
+    await expect(page.getByRole('link', { name: /\/settings\/trading/ }).first()).toHaveAttribute(
+      'href',
+      '/settings/trading',
+    );
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 7: 전역 긴급정지(POST /api/risk/halt) ON → Arena·승격 비활성·배너 표시, 오프라인 연구 허용 (종료 시 복구)', async ({
+  page,
+  request,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  await request.post(`${fixture.baseUrl}/api/risk/halt`, {
+    headers: { 'X-Workbench': 'local', 'Content-Type': 'application/json' },
+    data: { halted: true },
+  });
+
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=arena`);
+    await waitWorkbenchReady(page);
+
+    // 전역 긴급정지 경고 배너 확인
+    const banner = page.getByTestId('global-halt-banner');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('전역 긴급정지 활성 중 — 오프라인 연구만 허용, 아레나·승격·주문 차단됨');
+
+    // Arena 시작 및 승격 후보 판정 버튼 비활성화 확인
+    await expect(page.getByRole('button', { name: '아레나 시작', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '승격 후보 판정 실행', exact: true })).toBeDisabled();
+    await expect(page.getByTestId('arena-halt-block')).toBeVisible();
+    await expect(page.getByTestId('promotion-halt-block')).toBeVisible();
+
+    // 오프라인 연구(진화 랩)는 허용 및 안내 문구 확인
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    await expect(page.getByText(/전역 긴급정지 활성 중에도 오프라인 연구\(Plane R\) 진화 라운드는 허용됩니다/)).toBeVisible();
+    const startRunBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await expect(startRunBtn).toBeEnabled();
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('halted-offline-ok-1');
+    await startRunBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+  } finally {
+    await request
+      .post(`${fixture.baseUrl}/api/risk/halt`, {
+        headers: { 'X-Workbench': 'local', 'Content-Type': 'application/json' },
+        data: { halted: false },
+      })
+      .catch(() => {});
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 8: Live 단계 영구 잠금(aria-disabled=true · 클릭 무효과 0요청), Candidate 0건 빈 상태, 표본 부족 정직 배지', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies`);
+    await waitWorkbenchReady(page);
+
+    // 4평면 Plane L 영구 잠금 및 클릭 무효과(요청 0건 + URL·속성 불변) 검증
+    const planeL = page.getByTestId('plane-l-locked');
+    await expect(planeL).toHaveAttribute('aria-disabled', 'true');
+    await expect(planeL).toContainText('영구 잠금');
+    await expect(planeL).toContainText('코드 경로 부재');
+
+    await page.waitForTimeout(200);
+    const planeLUrlBefore = page.url();
+    const planeLClickRequests: string[] = [];
+    const planeLWatcher = (req: Request) => {
+      const pathname = new URL(req.url()).pathname;
+      if (!(req.method() === 'GET' && pathname === '/api/state')) {
+        planeLClickRequests.push(`${req.method()} ${pathname}`);
+      }
+    };
+    page.on('request', planeLWatcher);
+    await planeL.click({ force: true });
+    await page.waitForTimeout(300);
+    page.off('request', planeLWatcher);
+    expect(planeLClickRequests, 'Plane L 클릭 시 네트워크 요청이 발생했습니다').toEqual([]);
+    expect(page.url()).toBe(planeLUrlBefore);
+    await expect(planeL).toHaveAttribute('aria-disabled', 'true');
+
+    // 데이터 표본 부족 정직 배지 및 합성 데이터셋 승격 불가 배지 확인
+    const obsDataset = page.locator('[data-dataset-id="observed-daily-local"]');
+    await expect(obsDataset).toContainText('표본 부족 · 승격 불가 (INSUFFICIENT_DATA)');
+    const synthDataset = page.locator('[data-dataset-id="synthetic-regime-benchmark"]');
+    await expect(synthDataset).toContainText('연구·RSI 실증 전용 (승격 영구 불가)');
+
+    // 아레나·승격 탭: Live 스테퍼 영구 잠금 클릭 무효과 및 Candidate 0건 빈 상태 확인
+    await page.getByRole('tab', { name: '아레나·승격', exact: true }).click();
+    const liveStage = page.getByTestId('live-stage-locked');
+    await expect(liveStage).toHaveAttribute('aria-disabled', 'true');
+    await expect(liveStage).toContainText('영구 잠금');
+    await expect(page.getByTestId('candidates-empty-state')).toContainText('승격 후보 0건');
+
+    await page.waitForTimeout(200);
+    const liveUrlBefore = page.url();
+    const liveClickRequests: string[] = [];
+    const liveWatcher = (req: Request) => {
+      const pathname = new URL(req.url()).pathname;
+      if (!(req.method() === 'GET' && pathname === '/api/state')) {
+        liveClickRequests.push(`${req.method()} ${pathname}`);
+      }
+    };
+    page.on('request', liveWatcher);
+    await liveStage.click({ force: true });
+    await page.waitForTimeout(300);
+    page.off('request', liveWatcher);
+    expect(liveClickRequests, 'Live 스테퍼 클릭 시 네트워크 요청이 발생했습니다').toEqual([]);
+    expect(page.url()).toBe(liveUrlBefore);
+    await expect(liveStage).toHaveAttribute('aria-disabled', 'true');
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 9: 390×844 및 320×568 모바일 뷰포트 전 7탭(긴 영문 사유 코드 포함) 가로 오버플로 0 · 터치 타깃 >= 44px · SVG 실표시 글자 >= 11px 검증', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  try {
+    // 실데이터(완료 라운드 + Shadow Arena 리더보드 + 거부 사유 코드 포함 승격 후보) 사전 적재
+    const postHeaders = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+    const startedRun = (await (
+      await fetch(`${fixture.baseUrl}/api/research/runs`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({
+          datasetId: 'synthetic-regime-benchmark',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+          seed: 'mobile-ovf-320',
+        }),
+      })
+    ).json()) as { run: { id: string } };
+    let completedRunId = '';
+    for (let i = 0; i < 60; i++) {
+      const detail = (await (
+        await fetch(`${fixture.baseUrl}/api/research/runs/${startedRun.run.id}`)
+      ).json()) as { run: { id: string; state: string } };
+      if (detail.run.state === 'completed') {
+        completedRunId = detail.run.id;
+        break;
+      }
+      await page.waitForTimeout(250);
+    }
+    expect(completedRunId).toBeTruthy();
+
+    const genomesRes = (await (
+      await fetch(`${fixture.baseUrl}/api/research/genomes?limit=10`)
+    ).json()) as { genomes: Array<{ genomeId: string }> };
+    const arenaStart = (await (
+      await fetch(`${fixture.baseUrl}/api/research/arena/start`, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({
+          genomeIds: genomesRes.genomes.slice(0, 2).map(g => g.genomeId),
+          datasetId: 'synthetic-regime-benchmark',
+          speedMode: 'batch',
+        }),
+      })
+    ).json()) as { arena: { id: string; revision: number } };
+    await fetch(`${fixture.baseUrl}/api/research/arena/${arenaStart.arena.id}/step`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({ expectedRevision: arenaStart.arena.revision }),
+    });
+    await fetch(`${fixture.baseUrl}/api/research/runs/${completedRunId}/candidates`, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify({}),
+    });
+
+    const tabNames = ['개요', '진화 랩', '게놈 빌더', '가드레일 Ablation', '검증 랩', '아레나·승격', '운영 전략'];
+
+    for (const vp of [
+      { label: '390x844', width: 390, height: 844 },
+      { label: '320x568', width: 320, height: 568 },
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.goto(`${fixture.baseUrl}/strategies`);
+      await waitWorkbenchReady(page);
+
+      for (const name of tabNames) {
+        const tabBtn = page.getByRole('tab', { name, exact: true });
+        const box = await tabBtn.boundingBox();
+        expect(box, `모바일(${vp.label}) 탭 버튼 박스 누락: ${name}`).not.toBeNull();
+        expect(box!.height, `모바일(${vp.label}) 탭 터치 타깃 높이 < 44px: ${name}`).toBeGreaterThanOrEqual(44);
+
+        await tabBtn.click();
+        if (name === '아레나·승격') {
+          await expect(page.getByTestId('candidates-list')).toBeVisible({ timeout: 10_000 });
+          await expect(page.getByTestId('candidates-list')).toContainText(/SYNTHETIC_NOT_PROMOTABLE|INSUFFICIENT_DATA/);
+          // 호환 계약 DTO <details>를 펼친 상태에서도 가로 오버플로 0px 확인
+          const dtoSummary = page.locator('[data-testid="candidates-list"] details summary').first();
+          if (await dtoSummary.isVisible()) {
+            await dtoSummary.click();
+          }
+        }
+        if (name === '가드레일 Ablation') {
+          await expect(page.getByTestId('ablation-3arm-table')).toBeVisible({ timeout: 20_000 });
+        }
+
+        const metrics = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          innerWidth: window.innerWidth,
+        }));
+        expect(
+          metrics.scrollWidth,
+          `모바일(${vp.label}) 가로 오버플로 발생 (${name} 탭): scrollWidth=${metrics.scrollWidth} > clientWidth=${metrics.clientWidth}`,
+        ).toBeLessThanOrEqual(metrics.clientWidth);
+      }
+
+      if (vp.width === 390) {
+        // 주요 액션 버튼 터치 타깃 >= 44px 확인 (진화 랩)
+        await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+        for (const btnName of ['진화 라운드 시작', '일시정지', '재개', '라운드 중단']) {
+          const box = await page.getByRole('button', { name: btnName, exact: true }).boundingBox();
+          expect(box, `버튼 박스 누락: ${btnName}`).not.toBeNull();
+          expect(box!.height, `버튼 터치 타깃 높이 < 44px: ${btnName}`).toBeGreaterThanOrEqual(44);
+        }
+
+        // 가드레일 Ablation 탭 SVG 내부 모든 <text> 실표시 크기 >= 11px 검증
+        await page.getByRole('tab', { name: '가드레일 Ablation', exact: true }).click();
+        await expect(page.getByTestId('ablation-3arm-table')).toBeVisible({ timeout: 20_000 });
+        const minSvgEffectiveFont = await page.evaluate(() => {
+          const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+          if (!panel) return 0;
+          const svgs = Array.from(panel.querySelectorAll('svg.sv2-svg'));
+          let minEffective = Infinity;
+          for (const svg of svgs) {
+            const vb = svg.getAttribute('viewBox')?.trim().split(/\s+/).map(Number);
+            const svgRect = svg.getBoundingClientRect();
+            const scale = vb && vb.length === 4 && vb[2] > 0 ? svgRect.width / vb[2] : 1;
+            for (const txt of Array.from(svg.querySelectorAll('text'))) {
+              if (!(txt.textContent || '').trim()) continue;
+              const fs = parseFloat(getComputedStyle(txt).fontSize) || Number(txt.getAttribute('font-size')) || 0;
+              const eff = fs * scale;
+              if (eff < minEffective) minEffective = eff;
+            }
+          }
+          return Number.isFinite(minEffective) ? minEffective : 0;
+        });
+        expect(minSvgEffectiveFont, '390px 모바일 SVG 실표시 글자 크기 < 11px').toBeGreaterThanOrEqual(11);
+      }
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 10 (R2 회귀): 후보 최초 로딩 중 0건 조기 미노출 및 개요·상세 RSI 공유 세대 역전 차단', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseCandidates: () => void = () => {};
+  let releaseSlowOverviewRsi: () => void = () => {};
+  try {
+    // 1. 후보 최초 응답 보류 중에는 로딩 안내만 표시하고 "승격 후보 0건"을 조기 표시하지 않음
+    let candidatesReleased = false;
+    let heldCandCount = 0;
+    const candidatesGate = new Promise<void>(resolve => {
+      releaseCandidates = () => {
+        candidatesReleased = true;
+        resolve();
+      };
+    });
+    await page.route('**/api/research/candidates**', async route => {
+      if (!candidatesReleased) {
+        heldCandCount += 1;
+        await candidatesGate;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=arena`);
+    await waitWorkbenchReady(page);
+    await expect.poll(() => heldCandCount, { timeout: 5_000 }).toBeGreaterThanOrEqual(1);
+    await expect(page.getByTestId('candidates-loading-state')).toBeVisible();
+    await expect(page.getByTestId('candidates-empty-state')).toHaveCount(0);
+
+    releaseCandidates();
+    await expect(page.getByTestId('candidates-empty-state')).toBeVisible({ timeout: 10_000 });
+    await page.unroute('**/api/research/candidates**');
+
+    // 2. 개요 RSI(늦은 200 성공)가 최신 상세 RSI(503 오류 배너)를 덮어쓰지 못함을 검증
+    await page.goto(`${fixture.baseUrl}/strategies`);
+    await waitWorkbenchReady(page);
+    await expect(page.getByRole('button', { name: '연구 상태 새로고침', exact: true })).toBeEnabled();
+
+    const slowOverviewRsiGate = new Promise<void>(resolve => {
+      releaseSlowOverviewRsi = resolve;
+    });
+    let rsiCallCount = 0;
+    await page.route('**/api/research/rsi-runs', async route => {
+      rsiCallCount += 1;
+      if (rsiCallCount === 1) {
+        await slowOverviewRsiGate;
+        await route.continue();
+        return;
+      }
+      if (rsiCallCount === 2) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'RSI_TEMP_UNAVAILABLE', error: 'RSI 저장소 일시 점검 중' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    // 개요 새로고침으로 1번째 RSI 요청을 보류시킨 뒤 진화 랩 진입 → 2번째 상세 RSI(503) 유발
+    await page.getByRole('button', { name: '연구 상태 새로고침', exact: true }).click();
+    await expect.poll(() => rsiCallCount, { timeout: 5_000 }).toBe(1);
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    const rsiAlert = page.getByTestId('evolution-rsi-error');
+    await expect(rsiAlert).toBeVisible({ timeout: 10_000 });
+    await expect(rsiAlert).toContainText('RSI 저장소 일시 점검 중');
+
+    // 보류된 1번째(개요) RSI 200 응답을 뒤늦게 해제해도 최신 503 오류 배너가 유지되어야 함
+    releaseSlowOverviewRsi();
+    await page.waitForTimeout(350);
+    await expect(rsiAlert).toBeVisible();
+    await page.unroute('**/api/research/rsi-runs');
+  } finally {
+    releaseCandidates();
+    releaseSlowOverviewRsi();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 11 (R2 회귀): 시작 멱등키 재사용(중복 생성 0) · 활성 폴링 503 후 자동 복구 · 지연 제어 응답 run B 보호', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture({ iterationDelayMs: 260 });
+  let releaseDelayedPause: () => void = () => {};
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+
+    // 1. 첫 POST /api/research/runs를 실서버에 전달해 생성되게 둔 뒤 브라우저 응답만 유실(abort) → 재클릭 시 동일 idempotencyKey 재사용 검증
+    const seenStartKeys: string[] = [];
+    let simulatedLoss = false;
+    await page.route('**/api/research/runs', async route => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      const rawBody = route.request().postData() ?? '{}';
+      const parsed = JSON.parse(rawBody) as { idempotencyKey?: string };
+      if (parsed.idempotencyKey) seenStartKeys.push(parsed.idempotencyKey);
+
+      if (!simulatedLoss) {
+        simulatedLoss = true;
+        // 실서버에는 정상 전달해 run 1건을 생성한 뒤 클라이언트 응답만 유실 시뮬레이션
+        await fetch(route.request().url(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: rawBody,
+        });
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('idem-recover-88');
+    const startBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await startBtn.click();
+    await expect(page.getByText(/네트워크 요청 실패/)).toBeVisible({ timeout: 10_000 });
+
+    // 동일 입력 재클릭 → 보관된 동일 idempotencyKey 재사용으로 중복 run 없이 동일 run 복원
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await page.unroute('**/api/research/runs');
+
+    expect(seenStartKeys.length).toBe(2);
+    expect(seenStartKeys[0]).toBeTruthy();
+    expect(seenStartKeys[1]).toBe(seenStartKeys[0]);
+    const runsAfterIdem = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=20`)).json()) as {
+      runs: Array<{ id: string }>;
+    };
+    expect(runsAfterIdem.runs.length, '멱등키 재사용 실패로 중복 run이 생성됨').toBe(1);
+    const completedRunBId = runsAfterIdem.runs[0].id;
+
+    // 2. 활성 폴링 중 1회 503 일시 오류 발생 후 자동 복구 및 완료 도달 검증
+    let injectedTransient503 = false;
+    await page.route('**/api/research/runs/*', async route => {
+      const url = new URL(route.request().url());
+      if (
+        route.request().method() === 'GET' &&
+        /^\/api\/research\/runs\/run-[^/]+$/.test(url.pathname) &&
+        !url.pathname.endsWith(completedRunBId) &&
+        !injectedTransient503
+      ) {
+        injectedTransient503 = true;
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'TRANSIENT_503', error: '일시적 조회 장애' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.getByLabel('결정론 시드').fill('poll-recover-99');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-poll-error')).toBeVisible({ timeout: 10_000 });
+    // 자동 재시도로 일시 오류 배너가 해소되고 최종 완료까지 도달해야 함
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await expect(page.getByTestId('evolution-poll-error')).toHaveCount(0);
+    await page.unroute('**/api/research/runs/*');
+
+    // 3. 지연된 run A pause 응답이 완료된 run B를 덮어쓰지 않고 재개 버튼을 활성화하지 않음 검증
+    const delayedPauseGate = new Promise<void>(resolve => {
+      releaseDelayedPause = resolve;
+    });
+    let pauseIntercepted = false;
+    await page.route('**/api/research/runs/*/pause', async route => {
+      pauseIntercepted = true;
+      await delayedPauseGate;
+      await route.continue();
+    });
+
+    await page.getByLabel('예산 프리셋').selectOption('deep');
+    await page.getByLabel('결정론 시드').fill('race-run-a-77');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+
+    const pauseBtn = page.getByRole('button', { name: '일시정지', exact: true });
+    await expect(pauseBtn).toBeEnabled({ timeout: 10_000 });
+    await pauseBtn.click();
+    await expect.poll(() => pauseIntercepted, { timeout: 5_000 }).toBe(true);
+
+    // run A pause 응답 대기 중 완료된 run B로 전환
+    await page.getByLabel('조회할 진화 라운드').selectOption(completedRunBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(completedRunBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료');
+    const resumeBtn = page.getByRole('button', { name: '재개', exact: true });
+    await expect(resumeBtn).toBeDisabled();
+
+    // 지연된 run A pause 응답 해제 → run B의 activeRun 및 재개 비활성 상태가 절대 덮어쓰이지 않아야 함
+    releaseDelayedPause();
+    await page.waitForTimeout(500);
+    await expect(page.getByTestId('active-run-id')).toHaveText(completedRunBId);
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료');
+    await expect(resumeBtn).toBeDisabled();
+    await page.unroute('**/api/research/runs/*/pause');
+  } finally {
+    releaseDelayedPause();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 12 (R3 회귀): 지연 genomes 도착 시 미확정 시작 멱등키·페이로드 고정 · 지연 branch 응답 run B 선택/URL 보호 · 404 영구 오류 시 폴링 즉시 중지', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture({ iterationDelayMs: 260 });
+  let releaseGenomes: () => void = () => {};
+  let releaseDelayedBranch: () => void = () => {};
+  let active404RunId = '';
+  try {
+    // 1. genomes가 지연 도착하기 전에 시작 클릭 + 응답 유실 → genomes 지연 도착 후 재클릭해도 동일 idempotencyKey·parentGenomeId 유지(중복 생성 0)
+    let genomesReleased = false;
+    const delayedGenomesGate = new Promise<void>(resolve => {
+      releaseGenomes = () => {
+        genomesReleased = true;
+        resolve();
+      };
+    });
+
+    await page.route('**/api/research/overview', async route => {
+      if (!genomesReleased) {
+        const resp = await route.fetch();
+        const json = (await resp.json()) as Record<string, unknown>;
+        await route.fulfill({
+          response: resp,
+          contentType: 'application/json',
+          body: JSON.stringify({ ...json, topGenomes: [] }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.route('**/api/research/genomes**', async route => {
+      if (!genomesReleased) {
+        await delayedGenomesGate;
+      }
+      await route.continue();
+    });
+
+    const seenStartPosts: Array<{ idempotencyKey?: string; parentGenomeId?: string }> = [];
+    let simulatedStartLoss = false;
+    await page.route('**/api/research/runs', async route => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      const rawBody = route.request().postData() ?? '{}';
+      const parsed = JSON.parse(rawBody) as { idempotencyKey?: string; parentGenomeId?: string };
+      seenStartPosts.push({ idempotencyKey: parsed.idempotencyKey, parentGenomeId: parsed.parentGenomeId });
+
+      if (!simulatedStartLoss) {
+        simulatedStartLoss = true;
+        await fetch(route.request().url(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: rawBody,
+        });
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+    const parentSelect = page.getByLabel('부모 게놈');
+    await expect(parentSelect).toHaveValue('');
+
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+    await page.getByLabel('결정론 시드').fill('r3-late-genome-12');
+    const startBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await startBtn.click();
+    await expect(page.getByText(/네트워크 요청 실패/)).toBeVisible({ timeout: 10_000 });
+    expect(seenStartPosts.length).toBe(1);
+    expect(seenStartPosts[0].idempotencyKey).toBeTruthy();
+    expect(seenStartPosts[0].parentGenomeId).toBeUndefined();
+
+    // 미확정 시작 인텐트가 살아 있는 상태에서 genomes 지연 도착 → 부모 게놈 자동 덮어쓰기 차단 검증
+    releaseGenomes();
+    await expect
+      .poll(async () => parentSelect.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThan(1);
+    await expect(parentSelect).toHaveValue('');
+
+    // 입력 변경 없이 재클릭 → 최초 요청과 동일한 idempotencyKey 및 parentGenomeId(undefined) 재사용
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await page.unroute('**/api/research/runs');
+    await page.unroute('**/api/research/genomes**');
+    await page.unroute('**/api/research/overview');
+
+    expect(seenStartPosts.length).toBe(2);
+    expect(seenStartPosts[1].idempotencyKey).toBe(seenStartPosts[0].idempotencyKey);
+    expect(seenStartPosts[1].parentGenomeId).toBeUndefined();
+    const runsAfterLateGenome = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=20`)).json()) as {
+      runs: Array<{ id: string }>;
+    };
+    expect(runsAfterLateGenome.runs.length, '지연 genomes 도착 후 재시도에서 중복 run이 생성됨').toBe(1);
+    const runBId = runsAfterLateGenome.runs[0].id;
+
+    // 2. run A에서 스테핑 스톤 분기 대기 중 run B로 전환 → 지연 branch 응답 도착 시 run B 선택·URL·activeRun 유지 검증
+    await page.getByLabel('결정론 시드').fill('r3-branch-src-a');
+    await startBtn.click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(runBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    const runAId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(runAId).not.toBe(runBId);
+
+    const delayedBranchGate = new Promise<void>(resolve => {
+      releaseDelayedBranch = resolve;
+    });
+    let branchIntercepted = false;
+    await page.route('**/api/research/runs/*/branch', async route => {
+      branchIntercepted = true;
+      await delayedBranchGate;
+      await route.continue();
+    });
+
+    const branchBtn = page.getByRole('button', { name: '스테핑 스톤에서 분기', exact: true });
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect.poll(() => branchIntercepted, { timeout: 5_000 }).toBe(true);
+
+    // 분기 응답 대기 중 run B로 전환
+    const runSelector = page.getByLabel('조회할 진화 라운드');
+    await runSelector.selectOption(runBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId, { timeout: 10_000 });
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+
+    // 지연 branch 응답 해제 → 새 자식 run은 목록에 반영되되 현재 화면의 run B·URL은 절대 덮어쓰이지 않아야 함
+    releaseDelayedBranch();
+    await expect
+      .poll(async () => runSelector.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(3);
+    await page.waitForTimeout(450);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId);
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+    await page.unroute('**/api/research/runs/*/branch');
+
+    // 3. 활성 라운드 폴링 중 404 RUN_NOT_FOUND 영구 오류 발생 시 즉시 폴링 중지(추가 요청 0건) 및 alert 배너 표시 검증
+    await page.getByLabel('예산 프리셋').selectOption('deep');
+    await page.getByLabel('결정론 시드').fill('r3-perm-404-stop');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText(/실행 중|대기 중/, { timeout: 10_000 });
+    active404RunId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(active404RunId).toMatch(/^run-/);
+
+    let perm404GetCount = 0;
+    await page.route(`**/api/research/runs/${active404RunId}`, async route => {
+      if (route.request().method() === 'GET') {
+        perm404GetCount += 1;
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: 'RUN_NOT_FOUND', error: '존재하지 않는 라운드입니다.' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const pollAlert = page.getByTestId('evolution-poll-error');
+    await expect(pollAlert).toBeVisible({ timeout: 10_000 });
+    await expect(pollAlert).toHaveAttribute('role', 'alert');
+    await expect(pollAlert).toContainText('자동 폴링 중지됨');
+    await expect(pollAlert).toContainText('존재하지 않는 라운드입니다.');
+
+    const countAtStop = perm404GetCount;
+    expect(countAtStop).toBeGreaterThanOrEqual(1);
+    await page.waitForTimeout(1500);
+    expect(perm404GetCount, '404 RUN_NOT_FOUND 영구 오류 이후에도 폴링 재요청이 계속 발생함').toBe(countAtStop);
+    await page.unroute(`**/api/research/runs/${active404RunId}`);
+  } finally {
+    releaseGenomes();
+    releaseDelayedBranch();
+    if (active404RunId) {
+      await fetch(`${fixture.baseUrl}/api/research/runs/${encodeURIComponent(active404RunId)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: '{}',
+      }).catch(() => {});
+    }
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 13 (R4 회귀): 언마운트된 인스턴스의 지연 branch 응답 차단 및 지연 A 응답 도착 시 후속 B 분기 멱등키 보존(중복 생성 0)', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseBranchPart1: () => void = () => {};
+  let releaseBranchPart2A: () => void = () => {};
+  try {
+    await page.goto(`${fixture.baseUrl}/strategies?tab=evolution`);
+    await waitWorkbenchReady(page);
+
+    const startBtn = page.getByRole('button', { name: '진화 라운드 시작', exact: true });
+    await page.getByLabel('예산 프리셋').selectOption('quick');
+
+    // 기준 라운드 B, A 2건 완료
+    await page.getByLabel('결정론 시드').fill('r4-run-b-01');
+    await startBtn.click();
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    const runBId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(runBId).toMatch(/^run-/);
+
+    await page.getByLabel('결정론 시드').fill('r4-run-a-02');
+    await startBtn.click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(runBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    const runAId = (await page.getByTestId('active-run-id').textContent())?.trim() ?? '';
+    expect(runAId).not.toBe(runBId);
+
+    // 1. [Major 1] A 분기 보류 → 개요 탭 전환(언마운트) → 진화 랩 재진입 → B 선택 → 지연 A 분기 응답 도착 후에도 B·URL 유지 검증
+    const part1Gate = new Promise<void>(resolve => {
+      releaseBranchPart1 = resolve;
+    });
+    let part1Intercepted = false;
+    await page.route(`**/api/research/runs/${runAId}/branch`, async route => {
+      part1Intercepted = true;
+      const resp = await route.fetch();
+      await part1Gate;
+      await route.fulfill({ response: resp });
+    });
+
+    const branchBtn = page.getByRole('button', { name: '스테핑 스톤에서 분기', exact: true });
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect.poll(() => part1Intercepted, { timeout: 5_000 }).toBe(true);
+
+    // 개요 탭 전환으로 EvolutionTab 언마운트 후 진화 랩 재진입(신규 인스턴스 마운트)
+    await page.getByRole('tab', { name: '개요', exact: true }).click();
+    await expect(page).toHaveURL(/tab=overview/);
+    await expect(page.getByTestId('active-run-id')).toHaveCount(0);
+
+    await page.getByRole('tab', { name: '진화 랩', exact: true }).click();
+    await expect(page).toHaveURL(/tab=evolution/);
+
+    const runSelector = page.getByLabel('조회할 진화 라운드');
+    await runSelector.selectOption(runBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId, { timeout: 10_000 });
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+
+    // 언마운트된 이전 인스턴스의 지연 A 분기 응답 해제 → 새 인스턴스의 선택창·URL(run B)은 절대 덮어쓰이지 않아야 함
+    releaseBranchPart1();
+    await expect
+      .poll(async () => runSelector.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(3);
+    await page.waitForTimeout(450);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId);
+    await expect(runSelector).toHaveValue(runBId);
+    await expect(page).toHaveURL(new RegExp(`run=${runBId}`));
+    await page.unroute(`**/api/research/runs/${runAId}/branch`);
+
+    // Part 1 자식 라운드가 서버에서 완료될 때까지 대기(maxConcurrentRuns=1 준수)
+    await expect
+      .poll(
+        async () => {
+          const data = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+            runs: Array<{ state: string }>;
+          };
+          return data.runs.filter(r => r.state === 'queued' || r.state === 'running').length;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(0);
+
+    // 2. [Major 2] 동일 탭에서 A 분기 보류(keyA) → B 분기 응답 유실(keyB) → 지연 A 정상 응답(202) 도착 → B 재클릭 시 keyB 그대로 재사용(중복 생성 0)
+    const runsBeforePart2 = ((await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+      runs: Array<{ id: string }>;
+    }).runs.length;
+
+    await runSelector.selectOption(runAId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runAId, { timeout: 10_000 });
+
+    const part2AGate = new Promise<void>(resolve => {
+      releaseBranchPart2A = resolve;
+    });
+    let part2AIntercepted = false;
+    let part2AStatus = 0;
+    let seenKeyA = '';
+    await page.route(`**/api/research/runs/${runAId}/branch`, async route => {
+      const parsed = JSON.parse(route.request().postData() ?? '{}') as { idempotencyKey?: string };
+      seenKeyA = parsed.idempotencyKey ?? '';
+      // 실서버에 먼저 전달해 202 정상 생성을 확보하고, 브라우저로의 응답 전달만 보류한다
+      const resp = await route.fetch();
+      part2AStatus = resp.status();
+      part2AIntercepted = true;
+      await part2AGate;
+      await route.fulfill({ response: resp });
+    });
+
+    const seenRunBBranchPosts: Array<{ idempotencyKey?: string; seed?: string }> = [];
+    let simulatedRunBLoss = false;
+    let runBFirstServerStatus = 0;
+    await page.route(`**/api/research/runs/${runBId}/branch`, async route => {
+      const rawBody = route.request().postData() ?? '{}';
+      const parsed = JSON.parse(rawBody) as { idempotencyKey?: string; seed?: string };
+      seenRunBBranchPosts.push({ idempotencyKey: parsed.idempotencyKey, seed: parsed.seed });
+
+      if (!simulatedRunBLoss) {
+        simulatedRunBLoss = true;
+        const serverResp = await fetch(route.request().url(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+          body: rawBody,
+        });
+        runBFirstServerStatus = serverResp.status;
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    });
+
+    // A 분기 보류 시작(keyA, 실서버 202 확보 및 완료 후 B 분기 진행으로 maxConcurrentRuns=1 충족)
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect.poll(() => part2AIntercepted, { timeout: 5_000 }).toBe(true);
+    expect(seenKeyA).toBeTruthy();
+    expect(part2AStatus).toBe(202);
+    await expect
+      .poll(
+        async () => {
+          const data = (await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+            runs: Array<{ state: string }>;
+          };
+          return data.runs.filter(r => r.state === 'queued' || r.state === 'running').length;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(0);
+
+    // 동일 탭에서 B로 전환해 분기 시도(keyB) → 서버 202 생성 후 브라우저 응답 유실
+    await runSelector.selectOption(runBId);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId, { timeout: 10_000 });
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect(page.getByText(/네트워크 요청 실패/)).toBeVisible({ timeout: 10_000 });
+    expect(runBFirstServerStatus).toBe(202);
+    expect(seenRunBBranchPosts.length).toBe(1);
+    expect(seenRunBBranchPosts[0].idempotencyKey).toBeTruthy();
+    expect(seenRunBBranchPosts[0].idempotencyKey).not.toBe(seenKeyA);
+
+    // 지연된 A 분기 정상 응답(202, keyA) 도착 → B의 pendingBranchIntentRef(keyB)를 삭제하지 않아야 함
+    releaseBranchPart2A();
+    await expect
+      .poll(async () => runSelector.locator('option').count(), { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(runsBeforePart2 + 2);
+    await page.waitForTimeout(300);
+    await expect(page.getByTestId('active-run-id')).toHaveText(runBId);
+
+    // B 분기 재클릭 → 보존된 keyB·동일 seed 재사용으로 중복 자식 run 없이 기존 자식 run 복원
+    await expect(branchBtn).toBeEnabled({ timeout: 10_000 });
+    await branchBtn.click();
+    await expect(page.getByTestId('active-run-id')).not.toHaveText(runBId, { timeout: 10_000 });
+    await expect(page.getByTestId('evolution-run-status')).toContainText('완료', { timeout: 30_000 });
+    await page.unroute(`**/api/research/runs/${runAId}/branch`);
+    await page.unroute(`**/api/research/runs/${runBId}/branch`);
+
+    expect(seenRunBBranchPosts.length).toBe(2);
+    expect(seenRunBBranchPosts[1].idempotencyKey).toBe(seenRunBBranchPosts[0].idempotencyKey);
+    expect(seenRunBBranchPosts[1].seed).toBe(seenRunBBranchPosts[0].seed);
+
+    const runsAfterPart2 = ((await (await fetch(`${fixture.baseUrl}/api/research/runs?limit=30`)).json()) as {
+      runs: Array<{ id: string }>;
+    }).runs.length;
+    expect(runsAfterPart2, '지연 A 분기 응답이 B의 멱등키를 삭제해 중복 분기 run이 생성됨').toBe(runsBeforePart2 + 2);
+  } finally {
+    releaseBranchPart1();
+    releaseBranchPart2A();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});

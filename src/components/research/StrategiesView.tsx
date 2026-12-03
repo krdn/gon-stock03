@@ -1,6 +1,21 @@
-import { useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+/**
+ * 전략 스튜디오(`/strategies`) v2 7탭 통합 컨테이너 및 기존 운영 전략 워크벤치.
+ * - URL `?tab=overview|evolution|genomes|guardrails|validation|arena|operations`와 기존 `?environment=`를 무손실 동기화한다.
+ * - 탭 바 WAI-ARIA roving tabindex (`ArrowLeft`/`ArrowRight`/`Home`/`End`)를 준수한다.
+ * - 기존 DEMO/KIS 운영 전략 목록·편집·DEMO 봉 재생(`StrategyStudio`)을 100% 하위 호환으로 보존한다.
+ */
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type Dispatch,
+  type KeyboardEvent,
+  type SetStateAction,
+} from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { BookOpen, Plus } from 'lucide-react';
+import { BookOpen, Lock, Plus, ShieldAlert } from 'lucide-react';
 import { useWorkbench } from '../../context';
 import {
   defaultEditorDraft,
@@ -12,24 +27,108 @@ import {
   type StrategyEditorDraft,
   type StrategyEnvironment,
 } from '../../pages/research-rule-form';
+import { ArenaTab } from './ArenaTab';
+import { EvolutionTab } from './EvolutionTab';
+import { GenomesTab } from './GenomesTab';
+import { GuardrailsTab } from './GuardrailsTab';
+import { OverviewTab } from './OverviewTab';
+import {
+  fetchArenaSessions,
+  fetchLocalRsiRuns,
+  fetchResearchCandidates,
+  fetchResearchDatasets,
+  fetchResearchGenomes,
+  fetchResearchOverview,
+  fetchResearchRuns,
+  isAbortError,
+  type ExternalRsiRunEntry,
+  type ResearchArenaSessionRecord,
+  type ResearchCandidateRecord,
+  type ResearchDatasetSummary,
+  type ResearchGenomeRecord,
+  type ResearchOverviewResponse,
+  type ResearchRunRecord,
+  type ResearchSectionErrors,
+} from './research-api';
+
+const EMPTY_SECTION_ERRORS: ResearchSectionErrors = {
+  overview: '',
+  datasets: '',
+  genomes: '',
+  runs: '',
+  arenas: '',
+  candidates: '',
+  rsiRuns: '',
+};
+
+/** 실패 사유 객체를 사용자 안내 문자열로 정규화한다. */
+function formatFetchFailure(reason: unknown, fallback: string): string {
+  return reason instanceof Error && reason.message ? reason.message : fallback;
+}
+import {
+  STUDIO_TABS,
+  buildStudioSearchParams,
+  parseStudioTabFromSearch,
+  type StudioTabId,
+} from './research-helpers';
 import { ResearchHelpPanel } from './ResearchHelpPanel';
 import { StrategyCard } from './StrategyCard';
 import { StrategyEditor } from './StrategyEditor';
+import { ValidationTab } from './ValidationTab';
 
-/** 전략 스튜디오 최상위 페이지 (`/strategies`). */
+/** 전략 스튜디오 v2 최상위 페이지 (`/strategies`). */
 export function Strategies() {
   const [params, setParams] = useSearchParams();
-  const { busy, available } = useWorkbench();
-  const environment = params.get('environment') === 'kis-paper' ? 'kis-paper' : 'demo';
+  const { state, busy, available } = useWorkbench();
+  const environment: StrategyEnvironment = params.get('environment') === 'kis-paper' ? 'kis-paper' : 'demo';
+  const activeTab: StudioTabId = parseStudioTabFromSearch(params);
+  const urlRunId = params.get('run');
   const location = useLocation();
   const routerDraft = parseTransferDraft((location.state as { backtestDraft?: unknown } | null)?.backtestDraft);
+
   const [editorDraft, setEditorDraft] = useState<StrategyEditorDraft>(() =>
     routerDraft ? editorDraftFromTransfer(routerDraft) : defaultEditorDraft(),
   );
   const [helpOpen, setHelpOpen] = useState(false);
   const helpPanelId = useId();
   const helpToggleRef = useRef<HTMLButtonElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const consumedDraftKey = useRef(routerDraft ? location.key : '');
+
+  // 연구 백엔드 상태 (`/api/research/*`)
+  const [overview, setOverview] = useState<ResearchOverviewResponse | null>(null);
+  const [datasets, setDatasets] = useState<ResearchDatasetSummary[]>([]);
+  const [genomes, setGenomes] = useState<ResearchGenomeRecord[]>([]);
+  const [runs, setRuns] = useState<ResearchRunRecord[]>([]);
+  const [rsiRuns, setRsiRuns] = useState<ExternalRsiRunEntry[]>([]);
+  const [arenaSessions, setArenaSessions] = useState<ResearchArenaSessionRecord[]>([]);
+  const [candidates, setCandidates] = useState<ResearchCandidateRecord[]>([]);
+  const [candidatesLoading, setCandidatesLoading] = useState(false);
+  const [candidatesLoaded, setCandidatesLoaded] = useState(false);
+  const [researchLoading, setResearchLoading] = useState(false);
+  const [researchSettledCount, setResearchSettledCount] = useState(0);
+  const [sectionErrors, setSectionErrors] = useState<ResearchSectionErrors>(EMPTY_SECTION_ERRORS);
+
+  // 개요·상세 조회가 공유하는 컬렉션별 단일 단조 세대 카운터 + AbortController (역전 덮어쓰기 원천 차단)
+  const collectionSeqRef = useRef<Record<keyof ResearchSectionErrors, number>>({
+    overview: 0,
+    datasets: 0,
+    genomes: 0,
+    runs: 0,
+    arenas: 0,
+    candidates: 0,
+    rsiRuns: 0,
+  });
+  const coreGenerationRef = useRef(0);
+  const coreAbortRef = useRef<AbortController | null>(null);
+  const detailedAbortRef = useRef<AbortController | null>(null);
+
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(urlRunId);
+  const [selectedGenomeId, setSelectedGenomeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (urlRunId) setSelectedRunId(urlRunId);
+  }, [urlRunId]);
 
   useEffect(() => {
     if (!routerDraft || consumedDraftKey.current === location.key) return;
@@ -37,13 +136,253 @@ export function Strategies() {
     setEditorDraft(editorDraftFromTransfer(routerDraft));
   }, [routerDraft, location.key]);
 
+  /** 개요·데이터셋·RSI 기록을 컬렉션 공용 세대 카운터 및 AbortController와 함께 조회한다. */
+  const loadCoreResearch = useCallback(async () => {
+    coreAbortRef.current?.abort();
+    const controller = new AbortController();
+    coreAbortRef.current = controller;
+    const coreGen = ++coreGenerationRef.current;
+
+    const ovSeq = ++collectionSeqRef.current.overview;
+    const dsSeq = ++collectionSeqRef.current.datasets;
+    const rsiSeq = ++collectionSeqRef.current.rsiRuns;
+
+    setResearchLoading(true);
+    const [ovRes, dsRes, rsiRes] = await Promise.allSettled([
+      fetchResearchOverview(controller.signal),
+      fetchResearchDatasets(controller.signal),
+      fetchLocalRsiRuns(controller.signal),
+    ]);
+    if (controller.signal.aborted) return;
+
+    const nextErrors: Partial<ResearchSectionErrors> = {};
+
+    if (ovSeq === collectionSeqRef.current.overview) {
+      if (ovRes.status === 'fulfilled') {
+        setOverview(ovRes.value);
+        nextErrors.overview = '';
+        setRuns(prev => (prev.length === 0 ? ovRes.value.recentRuns : prev));
+        setGenomes(prev => (prev.length === 0 ? ovRes.value.topGenomes : prev));
+      } else if (!isAbortError(ovRes.reason)) {
+        nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
+      }
+    }
+
+    if (dsSeq === collectionSeqRef.current.datasets) {
+      if (dsRes.status === 'fulfilled') {
+        setDatasets(dsRes.value);
+        nextErrors.datasets = '';
+      } else if (!isAbortError(dsRes.reason)) {
+        if (ovRes.status === 'fulfilled') {
+          setDatasets(prev => (prev.length === 0 ? (ovRes.value.datasets ?? prev) : prev));
+        }
+        nextErrors.datasets = formatFetchFailure(dsRes.reason, '데이터셋 표본 진단을 불러오지 못했습니다.');
+      }
+    }
+
+    if (rsiSeq === collectionSeqRef.current.rsiRuns) {
+      if (rsiRes.status === 'fulfilled') {
+        setRsiRuns(rsiRes.value);
+        nextErrors.rsiRuns = '';
+      } else if (!isAbortError(rsiRes.reason)) {
+        nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
+      }
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setSectionErrors(prev => ({ ...prev, ...nextErrors }));
+    }
+    if (coreGen === coreGenerationRef.current) {
+      setResearchLoading(false);
+      setResearchSettledCount(c => c + 1);
+    }
+  }, []);
+
+  /** 진화·게놈·Ablation·검증·아레나 전용 상세 컬렉션을 컬렉션 공용 세대 카운터 및 AbortController와 함께 최신화한다. */
+  const loadDetailedResearch = useCallback(async () => {
+    detailedAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailedAbortRef.current = controller;
+
+    const ovSeq = ++collectionSeqRef.current.overview;
+    const dsSeq = ++collectionSeqRef.current.datasets;
+    const gSeq = ++collectionSeqRef.current.genomes;
+    const rSeq = ++collectionSeqRef.current.runs;
+    const aSeq = ++collectionSeqRef.current.arenas;
+    const cSeq = ++collectionSeqRef.current.candidates;
+    const rsiSeq = ++collectionSeqRef.current.rsiRuns;
+
+    setCandidatesLoading(true);
+    const [ovRes, gRes, rRes, aRes, cRes, rsiRes] = await Promise.allSettled([
+      fetchResearchOverview(controller.signal),
+      fetchResearchGenomes({ limit: 200 }, controller.signal),
+      fetchResearchRuns({ limit: 50 }, controller.signal),
+      fetchArenaSessions({ limit: 30 }, controller.signal),
+      fetchResearchCandidates({ limit: 50 }, controller.signal),
+      fetchLocalRsiRuns(controller.signal),
+    ]);
+    if (controller.signal.aborted) {
+      if (cSeq === collectionSeqRef.current.candidates) {
+        setCandidatesLoading(false);
+      }
+      return;
+    }
+
+    const nextErrors: Partial<ResearchSectionErrors> = {};
+
+    if (ovSeq === collectionSeqRef.current.overview) {
+      if (ovRes.status === 'fulfilled') {
+        setOverview(ovRes.value);
+        nextErrors.overview = '';
+      } else if (!isAbortError(ovRes.reason)) {
+        nextErrors.overview = formatFetchFailure(ovRes.reason, '연구 개요를 불러오지 못했습니다.');
+      }
+    }
+
+    if (dsSeq === collectionSeqRef.current.datasets && ovRes.status === 'fulfilled') {
+      setDatasets(ovRes.value.datasets);
+      nextErrors.datasets = '';
+    }
+
+    if (gSeq === collectionSeqRef.current.genomes) {
+      if (gRes.status === 'fulfilled') {
+        setGenomes(gRes.value);
+        nextErrors.genomes = '';
+      } else if (!isAbortError(gRes.reason)) {
+        nextErrors.genomes = formatFetchFailure(gRes.reason, '게놈 카탈로그를 불러오지 못했습니다.');
+      }
+    }
+
+    if (rSeq === collectionSeqRef.current.runs) {
+      if (rRes.status === 'fulfilled') {
+        setRuns(rRes.value);
+        nextErrors.runs = '';
+      } else if (!isAbortError(rRes.reason)) {
+        nextErrors.runs = formatFetchFailure(rRes.reason, '연구 라운드 목록을 불러오지 못했습니다.');
+      }
+    }
+
+    if (aSeq === collectionSeqRef.current.arenas) {
+      if (aRes.status === 'fulfilled') {
+        setArenaSessions(aRes.value);
+        nextErrors.arenas = '';
+      } else if (!isAbortError(aRes.reason)) {
+        nextErrors.arenas = formatFetchFailure(aRes.reason, 'Shadow Arena 세션을 불러오지 못했습니다.');
+      }
+    }
+
+    if (cSeq === collectionSeqRef.current.candidates) {
+      setCandidatesLoading(false);
+      if (cRes.status === 'fulfilled') {
+        setCandidates(cRes.value);
+        setCandidatesLoaded(true);
+        nextErrors.candidates = '';
+      } else if (!isAbortError(cRes.reason)) {
+        nextErrors.candidates = formatFetchFailure(cRes.reason, '승격 후보(Candidate) 목록을 불러오지 못했습니다.');
+      }
+    }
+
+    if (rsiSeq === collectionSeqRef.current.rsiRuns) {
+      if (rsiRes.status === 'fulfilled') {
+        setRsiRuns(rsiRes.value);
+        nextErrors.rsiRuns = '';
+      } else if (!isAbortError(rsiRes.reason)) {
+        nextErrors.rsiRuns = formatFetchFailure(rsiRes.reason, '로컬 bwrap RSI 기록을 불러오지 못했습니다.');
+      }
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setSectionErrors(prev => ({ ...prev, ...nextErrors }));
+    }
+  }, []);
+
+  // 마운트 및 전역 긴급정지 상태 전환 시 연구 개요 동기화
+  useEffect(() => {
+    void loadCoreResearch();
+    return () => {
+      coreAbortRef.current?.abort();
+    };
+  }, [loadCoreResearch, state.risk.halted]);
+
+  // 연구 전용 탭 진입 시 전체 카탈로그·라운드·아레나·후보 데이터 동기화
+  useEffect(() => {
+    if (activeTab === 'overview' || activeTab === 'operations') return;
+    void loadDetailedResearch();
+    return () => {
+      detailedAbortRef.current?.abort();
+    };
+  }, [activeTab, loadDetailedResearch]);
+
+  /** 참조가 고정된 연구 상태 갱신 콜백(하위 탭 effect 무한 재조회 방지). */
+  const handleDataMutated = useCallback(async () => {
+    await loadDetailedResearch();
+  }, [loadDetailedResearch]);
+
+  const handleRefreshCore = useCallback(() => {
+    void loadCoreResearch();
+  }, [loadCoreResearch]);
+
+  const handleRefreshDetailed = useCallback(() => {
+    void loadDetailedResearch();
+  }, [loadDetailedResearch]);
+
+  const handleGenomeSaved = useCallback(
+    async (saved: ResearchGenomeRecord) => {
+      setSelectedGenomeId(saved.genomeId);
+      await loadDetailedResearch();
+    },
+    [loadDetailedResearch],
+  );
+
+  const isRiskHalted = Boolean(state.risk.halted || overview?.riskHalted);
+
   function closeHelp() {
     setHelpOpen(false);
     helpToggleRef.current?.focus();
   }
 
-  return (
-    <section className="strategy-studio" aria-label="전략 작업">
+  /** 탭 전환 + URL 쿼리(`?tab=`) 동기화(기존 `?environment=` 무손실 유지). */
+  function selectTab(nextTab: StudioTabId, opts?: { genomeId?: string; runId?: string }) {
+    if (opts?.genomeId) setSelectedGenomeId(opts.genomeId);
+    if (opts?.runId) setSelectedRunId(opts.runId);
+    const nextRun =
+      nextTab === 'evolution' ? (opts?.runId ?? selectedRunId ?? null) : null;
+    const nextParams = buildStudioSearchParams(params, {
+      tab: nextTab,
+      run: nextRun,
+    });
+    setParams(nextParams);
+  }
+
+  function handleSelectRunId(runId: string | null) {
+    setSelectedRunId(runId);
+    if (activeTab === 'evolution') {
+      const nextParams = buildStudioSearchParams(params, { tab: 'evolution', run: runId });
+      setParams(nextParams, { replace: true });
+    }
+  }
+
+  /** WAI-ARIA roving tabindex 키보드 탭 전환(`ArrowLeft`/`ArrowRight`/`Home`/`End`). */
+  function handleTabKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const total = STUDIO_TABS.length;
+    let nextIndex = -1;
+    if (e.key === 'ArrowRight') nextIndex = (index + 1) % total;
+    else if (e.key === 'ArrowLeft') nextIndex = (index - 1 + total) % total;
+    else if (e.key === 'Home') nextIndex = 0;
+    else if (e.key === 'End') nextIndex = total - 1;
+    if (nextIndex === -1) return;
+
+    e.preventDefault();
+    const target = STUDIO_TABS[nextIndex];
+    selectTab(target.id);
+    window.requestAnimationFrame(() => {
+      tabRefs.current[nextIndex]?.focus();
+    });
+  }
+
+  /** 기존 DEMO/KIS 운영 전략 제어 바 + `StrategyStudio` 묶음(overview·operations 공유). */
+  const operationsWorkbench = (
+    <div className="sv2-operations-wrap">
       <div className="studio-tools">
         <label className="field">
           전략 환경
@@ -51,8 +390,9 @@ export function Strategies() {
             value={environment}
             disabled={!available || busy}
             onChange={e => {
-              const next = new URLSearchParams(params);
-              next.set('environment', e.target.value);
+              const next = buildStudioSearchParams(params, {
+                environment: e.target.value as StrategyEnvironment,
+              });
               setEditorDraft(prev => ({ ...prev, attempted: false, formError: '' }));
               setParams(next);
             }}
@@ -62,42 +402,234 @@ export function Strategies() {
           </select>
         </label>
         <div className="studio-tools-actions">
-          <button
-            ref={helpToggleRef}
-            type="button"
-            className={'button ' + (helpOpen ? 'primary' : 'secondary')}
-            aria-expanded={helpOpen}
-            aria-controls={helpOpen ? helpPanelId : undefined}
-            onClick={() => setHelpOpen(open => !open)}
-          >
-            <BookOpen size={15} aria-hidden="true" />
-            사용방법 도움말
-          </button>
           <Link className="button secondary" to={{ search: location.search, hash: '#strategy-editor' }}>
             <Plus size={15} />새 전략 만들기
           </Link>
         </div>
       </div>
-      {helpOpen && <ResearchHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
       <StrategyStudio
         key={environment}
         environment={environment}
         editorDraft={editorDraft}
         setEditorDraft={setEditorDraft}
+        layoutSyncToken={researchSettledCount}
       />
+    </div>
+  );
+
+  return (
+    <section className="strategy-studio sv2-root" aria-label="전략 작업">
+      {/* v2 상단 헤더 · 전역 긴급정지 배너 · 4평면 상태 필 */}
+      <header className="sv2-header-card sv2-research-scope">
+        <div className="sv2-header-top">
+          <div className="sv2-header-title">
+            <span className="eyebrow">STRATEGY STUDIO V2 · AUTONOMOUS EVOLUTION</span>
+            <h2>RSI 무인 등반 · 자율 전략·적응형 가드레일 전략 스튜디오</h2>
+            <p>
+              Plane R 무제한 탐색에서 실패 부검으로 가드레일을 유도하고, U/H/E Paired Ablation과 Shadow Arena를 거쳐 승격 적격성을 검증합니다.
+            </p>
+          </div>
+          <div className="sv2-header-actions">
+            <button
+              ref={helpToggleRef}
+              type="button"
+              className={'button ' + (helpOpen ? 'primary' : 'secondary')}
+              aria-expanded={helpOpen}
+              aria-controls={helpOpen ? helpPanelId : undefined}
+              onClick={() => setHelpOpen(open => !open)}
+            >
+              <BookOpen size={15} aria-hidden="true" />
+              사용방법 도움말
+            </button>
+          </div>
+        </div>
+
+        {isRiskHalted && (
+          <div className="sv2-halt-banner" role="status" data-testid="global-halt-banner">
+            <ShieldAlert size={18} aria-hidden="true" />
+            <span>전역 긴급정지 활성 중 — 오프라인 연구만 허용, 아레나·승격·주문 차단됨</span>
+          </div>
+        )}
+
+        <div className="sv2-planes" role="group" aria-label="4평면 격리 실행 상태">
+          <div className="sv2-plane-pill plane-r">
+            <strong>Plane R · Research Sandbox</strong>
+            <span>무제한 탐색 · 돈 0 · 오프라인 연구 상시 허용</span>
+          </div>
+          <div className="sv2-plane-pill plane-a">
+            <strong>Plane A · DEMO Shadow Arena</strong>
+            <span>{isRiskHalted ? '긴급정지로 아레나 일시 차단' : '최대 6전략 동일 테이프 토너먼트'}</span>
+          </div>
+          <div className="sv2-plane-pill plane-p">
+            <strong>Plane P · KIS Paper Probation</strong>
+            <span>소유자 Arm 필수 · /settings/trading 별도 계약</span>
+          </div>
+          <div
+            className="sv2-plane-pill plane-l"
+            aria-disabled="true"
+            data-testid="plane-l-locked"
+          >
+            <strong>
+              <Lock size={13} aria-hidden="true" />
+              Plane L · Live 🔒
+            </strong>
+            <span>영구 잠금 — 실거래 주문 코드 경로 부재</span>
+          </div>
+        </div>
+      </header>
+
+      {helpOpen && <ResearchHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
+
+      {/* 7개 탭 내비게이션 바 (WAI-ARIA roving tabindex) */}
+      <div className="sv2-tablist-wrap sv2-research-scope">
+        <div className="sv2-tablist" role="tablist" aria-label="전략 스튜디오 영역">
+          {STUDIO_TABS.map((tab, idx) => {
+            const selected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={el => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                id={`sv2-tab-${tab.id}`}
+                aria-selected={selected}
+                aria-controls={`sv2-panel-${tab.id}`}
+                tabIndex={selected ? 0 : -1}
+                className={`sv2-tab ${selected ? 'active' : ''}`}
+                onClick={() => selectTab(tab.id)}
+                onKeyDown={e => handleTabKeyDown(e, idx)}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* 7개 탭패널 (모든 aria-controls 대상이 DOM에 상시 존재하며 비활성 6개는 hidden) */}
+      {STUDIO_TABS.map(tab => {
+        const isCurrent = activeTab === tab.id;
+        return (
+          <div
+            key={tab.id}
+            id={`sv2-panel-${tab.id}`}
+            role="tabpanel"
+            aria-labelledby={`sv2-tab-${tab.id}`}
+            hidden={!isCurrent}
+            className="sv2-tabpanel"
+          >
+            {isCurrent && tab.id === 'overview' && (
+              <OverviewTab
+                overview={overview}
+                datasets={datasets}
+                rsiRuns={rsiRuns}
+                loading={researchLoading}
+                sectionErrors={sectionErrors}
+                isRiskHalted={isRiskHalted}
+                onRefresh={handleRefreshCore}
+                onSelectTab={selectTab}
+                operationsSlot={operationsWorkbench}
+              />
+            )}
+
+            {isCurrent && tab.id === 'evolution' && (
+              <div className="sv2-research-scope">
+                <EvolutionTab
+                  datasets={datasets}
+                  genomes={genomes}
+                  runs={runs}
+                  rsiRuns={rsiRuns}
+                  runsError={sectionErrors.runs}
+                  genomesError={sectionErrors.genomes}
+                  rsiError={sectionErrors.rsiRuns}
+                  onRetryCollections={handleRefreshDetailed}
+                  selectedRunId={selectedRunId}
+                  isRiskHalted={isRiskHalted}
+                  onSelectRunId={handleSelectRunId}
+                  onDataMutated={handleDataMutated}
+                  onOpenGenomeInTab={(target, genomeId) => selectTab(target, { genomeId })}
+                />
+              </div>
+            )}
+
+            {isCurrent && tab.id === 'genomes' && (
+              <div className="sv2-research-scope">
+                <GenomesTab
+                  genomes={genomes}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  onGenomeSaved={handleGenomeSaved}
+                  onInspectGenome={(target, genomeId) => selectTab(target, { genomeId })}
+                />
+              </div>
+            )}
+
+            {isCurrent && tab.id === 'guardrails' && (
+              <div className="sv2-research-scope">
+                <GuardrailsTab
+                  genomes={genomes}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  selectedGenomeId={selectedGenomeId}
+                  onSelectGenomeId={setSelectedGenomeId}
+                />
+              </div>
+            )}
+
+            {isCurrent && tab.id === 'validation' && (
+              <div className="sv2-research-scope">
+                <ValidationTab
+                  genomes={genomes}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  selectedGenomeId={selectedGenomeId}
+                  onSelectGenomeId={setSelectedGenomeId}
+                />
+              </div>
+            )}
+
+            {isCurrent && tab.id === 'arena' && (
+              <div className="sv2-research-scope">
+                <ArenaTab
+                  datasets={datasets}
+                  genomes={genomes}
+                  runs={runs}
+                  arenaSessions={arenaSessions}
+                  candidates={candidates}
+                  candidatesLoading={candidatesLoading}
+                  candidatesLoaded={candidatesLoaded}
+                  arenasError={sectionErrors.arenas}
+                  candidatesError={sectionErrors.candidates}
+                  runsError={sectionErrors.runs}
+                  genomesError={sectionErrors.genomes}
+                  onRetryCollections={handleRefreshDetailed}
+                  isRiskHalted={isRiskHalted}
+                  onDataMutated={handleDataMutated}
+                />
+              </div>
+            )}
+
+            {isCurrent && tab.id === 'operations' && operationsWorkbench}
+          </div>
+        );
+      })}
     </section>
   );
 }
 
-/** 환경별 저장 전략 목록·최근 평가·DEMO 재생과 전략 에디터를 조합하는 스튜디오 본문. */
+/** 환경별 저장 전략 목록·최근 평가·DEMO 재생과 전략 에디터를 조합하는 스튜디오 본문 (100% 하위 호환 보존). */
 export function StrategyStudio({
   environment,
   editorDraft,
   setEditorDraft,
+  layoutSyncToken = 0,
 }: {
   environment: StrategyEnvironment;
   editorDraft: StrategyEditorDraft;
   setEditorDraft: Dispatch<SetStateAction<StrategyEditorDraft>>;
+  layoutSyncToken?: number;
 }) {
   const kis = environment === 'kis-paper';
   const { state, act, busy, available, server, status } = useWorkbench();
@@ -142,6 +674,15 @@ export function StrategyStudio({
     target?.focus({ preventScroll: true });
     target?.scrollIntoView({ block: 'start' });
   }, [targetId, targetExists, key]);
+  // 상단 비동기 연구 개요 카드 로드 완료 후 포커스된 해시 대상이 뷰포트 밖으로 밀리지 않도록 위치 재보정
+  useEffect(() => {
+    if (!targetExists || layoutSyncToken === 0) return;
+    const target = document.getElementById(targetId);
+    if (!target) return;
+    if (document.activeElement === target || document.activeElement === document.body) {
+      target.scrollIntoView({ block: 'start' });
+    }
+  }, [layoutSyncToken, targetExists, targetId]);
   return (
     <div className="studio-grid">
       <div className="studio-results">
