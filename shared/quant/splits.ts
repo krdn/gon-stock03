@@ -1,0 +1,863 @@
+/**
+ * 시간축 검증 분할(Expanding Purged Walk-Forward · CPCV 진단) 및
+ * 단일 승격 가드(PromotionGuard) 모듈.
+ *
+ * - 모든 분할은 전 종목 동일 거래일 경계를 공유하며, purgeBars/embargoBars를 요청보다 조용히 축소하지 않는다.
+ * - Walk-Forward는 stepBars >= testBars를 강제하여 동일 날짜 OOS 수익 중복 집계를 원천 차단하고,
+ *   선택적 fitGenome(trainSlice, fold) 훅을 지원한다.
+ * - CPCV는 나머지 날짜 유실 없이 균등 분할하고, 모든 테스트 블록과 인접한 학습 경계 양측에
+ *   정확한 purge+embargo 마스크를 적용한다.
+ * - PromotionGuard는 완전 Fail-Closed로 observed_daily_adjusted 화이트리스트, split 정합성,
+ *   구조화된 rawExecutionEvidence(friction.ts 연동), riskHalted === false 및 primaryReason 우선순위를 강제한다.
+ */
+import { MIN_RAW_EXECUTION_SAMPLES, verifyRawExecutionEvidence } from './friction.ts';
+import { computeDeflatedSharpeRatio, computeDrawdownAndCvar } from './metrics.ts';
+import { genomeWarmup } from './signals.ts';
+import { simulateStrategy } from './simulator.ts';
+import type {
+  CpcvDiagnosticReport,
+  CpcvPathDetail,
+  ExecutionTradeRef,
+  FrictionConfig,
+  PromotionGuardInput,
+  PromotionRejectionCode,
+  PromotionVerdict,
+  StrategyGenomeV1,
+  UniverseSeries,
+  WalkForwardFold,
+  WalkForwardFoldResult,
+  WalkForwardReport,
+} from './types.ts';
+
+/** Expanding Purged Walk-Forward 구성 옵션. */
+export interface WalkForwardConfig {
+  minTrainBars: number;
+  testBars: number;
+  /** 폴드 전진 간격(동일 날짜 OOS 중복 집계 방지를 위해 testBars 이상 필수). */
+  stepBars?: number;
+  purgeBars: number;
+  embargoBars: number;
+  /** 봉인 Holdout 구간 길이(마지막 holdoutBars는 Walk-Forward에서 완전 제외). */
+  holdoutBars?: number;
+}
+
+/** Walk-Forward 실행 시뮬레이션 옵션. */
+export interface WalkForwardSimParams {
+  initialCapital: number;
+  friction?: Partial<FrictionConfig>;
+  /** 선택적 폴드별 학습 훅(순수 학습 슬라이스 [trainStart, trainEnd)만 전달). */
+  fitGenome?: (trainSlice: UniverseSeries, fold: WalkForwardFold) => StrategyGenomeV1;
+}
+
+/**
+ * 전 종목 공통 거래일 배열을 기준으로 Expanding Purged Walk-Forward 폴드 경계를 생성한다.
+ * - stepBars < testBars는 OOS 날짜 중복 집계를 막기 위해 즉시 오류를 던진다.
+ * - purgeBars / embargoBars가 요청보다 축소되는 경계 부족 폴드는 절대 생성하지 않고 거부(스킵)한다.
+ */
+export function buildExpandingPurgedWalkForward(
+  dates: readonly string[],
+  config: WalkForwardConfig,
+): { folds: WalkForwardFold[]; holdoutStart: number; holdoutEnd: number } {
+  const totalBars = dates.length;
+  const holdoutBars = config.holdoutBars ?? 0;
+  const minTrain = config.minTrainBars;
+  const testBars = config.testBars;
+  const stepBars = config.stepBars ?? testBars;
+  const purgeBars = config.purgeBars;
+  const embargoBars = config.embargoBars;
+
+  if (!Number.isInteger(minTrain) || minTrain < 1) {
+    throw new Error(`Walk-Forward 오류: minTrainBars는 1 이상의 정수여야 합니다(${String(minTrain)}).`);
+  }
+  if (!Number.isInteger(testBars) || testBars < 1) {
+    throw new Error(`Walk-Forward 오류: testBars는 1 이상의 정수여야 합니다(${String(testBars)}).`);
+  }
+  if (!Number.isInteger(stepBars) || stepBars < testBars) {
+    throw new Error(
+      `Walk-Forward 오류: stepBars(${String(stepBars)})는 OOS 중복 집계를 막기 위해 testBars(${testBars}) 이상의 정수여야 합니다.`,
+    );
+  }
+  if (!Number.isInteger(purgeBars) || purgeBars < 0) {
+    throw new Error(`Walk-Forward 오류: purgeBars는 0 이상의 정수여야 합니다(${String(purgeBars)}).`);
+  }
+  if (!Number.isInteger(embargoBars) || embargoBars < 0) {
+    throw new Error(`Walk-Forward 오류: embargoBars는 0 이상의 정수여야 합니다(${String(embargoBars)}).`);
+  }
+  if (!Number.isInteger(holdoutBars) || holdoutBars < 0 || holdoutBars > totalBars) {
+    throw new Error(
+      `Walk-Forward 오류: holdoutBars(${String(holdoutBars)})는 0..${totalBars} 범위의 정수여야 합니다.`,
+    );
+  }
+
+  for (let i = 1; i < totalBars; i++) {
+    if (!(dates[i] > dates[i - 1])) {
+      throw new Error(
+        `Walk-Forward 오류: 날짜 배열이 엄격 오름차순·유일하지 않습니다(idx=${i}, prev=${dates[i - 1]}, curr=${dates[i]}).`,
+      );
+    }
+  }
+
+  const inSampleEnd = totalBars - holdoutBars;
+  const folds: WalkForwardFold[] = [];
+  let rawTrainEnd = minTrain;
+  let foldIndex = 0;
+
+  while (rawTrainEnd + embargoBars + testBars <= inSampleEnd) {
+    const trainStart = 0;
+    const trainEnd = rawTrainEnd - purgeBars;
+    const purgeStart = trainEnd;
+    const purgeEnd = rawTrainEnd;
+    const embargoStart = rawTrainEnd;
+    const embargoEnd = rawTrainEnd + embargoBars;
+    const testStart = embargoEnd;
+    const testEnd = testStart + testBars;
+
+    // purgeBars/embargoBars/testBars 중 어느 하나라도 요청보다 축소되면 폴드를 생성하지 않음
+    if (
+      trainEnd > trainStart &&
+      purgeEnd - purgeStart === purgeBars &&
+      embargoEnd - embargoStart === embargoBars &&
+      testEnd - testStart === testBars &&
+      testEnd <= inSampleEnd
+    ) {
+      folds.push({
+        foldIndex,
+        trainStart,
+        trainEnd,
+        purgeStart,
+        purgeEnd,
+        embargoStart,
+        embargoEnd,
+        testStart,
+        testEnd,
+        trainStartDate: dates[trainStart],
+        trainEndDate: dates[trainEnd - 1],
+        testStartDate: dates[testStart],
+        testEndDate: dates[testEnd - 1],
+      });
+      foldIndex += 1;
+    }
+    rawTrainEnd += stepBars;
+  }
+
+  return {
+    folds,
+    holdoutStart: inSampleEnd,
+    holdoutEnd: totalBars,
+  };
+}
+
+/**
+ * 유니버스 시계열을 전 종목 동일 거래일 인덱스 범위 [start, end)로 안전하게 절단한다.
+ * 부분 절단 시 부모 유니버스의 datasetSha는 제거하여 하위 슬라이스의 해시 오용을 방지한다.
+ */
+export function sliceUniverseByIndex(
+  universe: UniverseSeries,
+  start: number,
+  end: number,
+): UniverseSeries {
+  const s = Math.max(0, Math.floor(start));
+  const e = Math.min(universe.dates.length, Math.floor(end));
+  const isFullRange = s === 0 && e === universe.dates.length;
+  const { datasetSha, ...rest } = universe;
+  return {
+    ...rest,
+    ...(isFullRange && datasetSha !== undefined ? { datasetSha } : {}),
+    dates: universe.dates.slice(s, e),
+    assets: universe.assets.map((asset) => ({
+      ...asset,
+      bars: asset.bars.slice(s, e),
+    })),
+  };
+}
+
+/**
+ * Expanding Purged Walk-Forward의 각 OOS 폴드에서 전략을 평가하고 폴드별·집계 OOS 성과를 반환한다.
+ * - optional fitGenome(trainSlice, fold) 훅이 제공되면 순수 학습 구간([trainStart, trainEnd))만 전달한다.
+ * - 각 폴드 시뮬레이션은 OOS 종료 시점까지만 절단한 데이터에서 최소 워밍업만 선행 실행하고,
+ *   성과·거래는 순수 OOS 창 [testStart, testEnd)에서만 날짜 중복 없이 단일 집계한다.
+ */
+export function runWalkForwardEvaluation(
+  universe: UniverseSeries,
+  genome: StrategyGenomeV1,
+  wfConfig: WalkForwardConfig,
+  simParams: WalkForwardSimParams,
+): WalkForwardReport {
+  const { folds, holdoutStart, holdoutEnd } = buildExpandingPurgedWalkForward(universe.dates, wfConfig);
+  const foldResults: WalkForwardFoldResult[] = [];
+  const combinedOosDates: string[] = [];
+  const combinedOosReturns: number[] = [];
+  const seenOosDates = new Set<string>();
+
+  for (const fold of folds) {
+    const foldGenome = simParams.fitGenome
+      ? simParams.fitGenome(sliceUniverseByIndex(universe, fold.trainStart, fold.trainEnd), fold)
+      : genome;
+    const warmup = genomeWarmup(foldGenome);
+    // OOS 시작점 이전에 워밍업을 수용할 과거 봉이 부족하면 해당 폴드를 거부
+    if (fold.testStart < warmup) continue;
+
+    const prefixStart = Math.max(0, fold.testStart - warmup - 1);
+    const foldSlice = sliceUniverseByIndex(universe, prefixStart, fold.testEnd);
+    const localEvalStart = fold.testStart - prefixStart;
+    if (foldSlice.dates.length <= warmup || localEvalStart < warmup) continue;
+
+    const sim = simulateStrategy(foldSlice, foldGenome, {
+      initialCapital: simParams.initialCapital,
+      friction: simParams.friction,
+      evalStartIndex: localEvalStart,
+    });
+
+    const stats = computeDrawdownAndCvar(sim.dailyReturns);
+    const dsrOut = computeDeflatedSharpeRatio({ dailyReturns: sim.dailyReturns, numTrials: 1 });
+    const oosTrades = sim.trades.filter((tr) => tr.bar >= localEvalStart).length;
+
+    for (let idx = 0; idx < sim.evalDates.length; idx++) {
+      const d = sim.evalDates[idx];
+      if (seenOosDates.has(d)) {
+        throw new Error(`Walk-Forward OOS 중복 날짜 집계 감지(${d}).`);
+      }
+      seenOosDates.add(d);
+      combinedOosDates.push(d);
+      combinedOosReturns.push(sim.dailyReturns[idx]);
+    }
+
+    foldResults.push({
+      fold,
+      oosReturnPct: stats.totalReturnPct,
+      oosSharpe: dsrOut.annualizedSharpe,
+      oosMaxDrawdown: stats.maxDrawdown,
+      oosCvar95: stats.cvar95,
+      oosTrades,
+      positive: stats.totalReturnPct > 0,
+      dailyDates: [...sim.evalDates],
+      dailyReturns: [...sim.dailyReturns],
+    });
+  }
+
+  const positiveCount = foldResults.filter((f) => f.positive).length;
+  const oosPositiveFoldRatio = foldResults.length > 0 ? positiveCount / foldResults.length : 0;
+  const returns = foldResults.map((f) => f.oosReturnPct);
+  const meanOosReturnPct =
+    returns.length > 0 ? returns.reduce((s, v) => s + v, 0) / returns.length : 0;
+  const sorted = [...returns].sort((a, b) => a - b);
+  const medianOosReturnPct =
+    sorted.length === 0
+      ? 0
+      : sorted.length % 2 === 1
+        ? sorted[Math.floor(sorted.length / 2)]
+        : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+
+  return {
+    folds: foldResults,
+    holdoutStart,
+    holdoutEnd,
+    oosPositiveFoldRatio,
+    meanOosReturnPct,
+    medianOosReturnPct,
+    combinedOosDates,
+    combinedOosReturns,
+  };
+}
+
+/**
+ * 조합 생성기 C(n, k) (CPCV 진단 분할용).
+ */
+function combinations(n: number, k: number): number[][] {
+  const out: number[][] = [];
+  const current: number[] = [];
+  const dfs = (start: number) => {
+    if (current.length === k) {
+      out.push([...current]);
+      return;
+    }
+    for (let i = start; i <= n - (k - current.length); i++) {
+      current.push(i);
+      dfs(i + 1);
+      current.pop();
+    }
+  };
+  dfs(0);
+  return out;
+}
+
+/**
+ * CPCV(Combinatorial Purged Cross-Validation) 진단 전용 분할 평가 함수.
+ * - 나머지 날짜 유실 없이 전체 [0, n)을 nGroups개 균등 구간으로 분할한다.
+ * - 각 경로에서 연속 테스트 스팬의 좌측 인접 학습 경계에 purgeBars, 우측 인접 학습 경계에 embargoBars 마스크를
+ *   요청 길이 그대로 정확 적용하며, 경계 용량 부족 시 축소 대신 INSUFFICIENT_DATA로 거부한다.
+ * - 반환 객체에 kind: 'diagnostic_cpcv'와 오해 없는 명칭 negativeOosPathRatio를 기록한다.
+ */
+export function runCpcvDiagnostic(
+  dailyReturns: readonly number[],
+  options: { nGroups?: number; kTestGroups?: number; purgeBars?: number; embargoBars?: number } = {},
+): CpcvDiagnosticReport {
+  if (dailyReturns.some((r) => !Number.isFinite(r))) {
+    throw new Error('CPCV 입력 오류: dailyReturns에 비유한(NaN/Infinity) 값이 포함되어 있습니다.');
+  }
+  const nGroups = options.nGroups ?? 6;
+  const kTestGroups = options.kTestGroups ?? 2;
+  const purgeBars = options.purgeBars ?? 5;
+  const embargoBars = options.embargoBars ?? 5;
+
+  if (!Number.isInteger(nGroups) || nGroups < 4 || nGroups > 10) {
+    throw new Error(`CPCV 입력 오류: nGroups는 4~10 정수여야 합니다(${String(nGroups)}).`);
+  }
+  if (!Number.isInteger(kTestGroups) || kTestGroups < 1 || kTestGroups > nGroups - 2) {
+    throw new Error(`CPCV 입력 오류: kTestGroups는 1..${nGroups - 2} 정수여야 합니다(${String(kTestGroups)}).`);
+  }
+  if (!Number.isInteger(purgeBars) || purgeBars < 0) {
+    throw new Error(`CPCV 입력 오류: purgeBars는 0 이상의 정수여야 합니다(${String(purgeBars)}).`);
+  }
+  if (!Number.isInteger(embargoBars) || embargoBars < 0) {
+    throw new Error(`CPCV 입력 오류: embargoBars는 0 이상의 정수여야 합니다(${String(embargoBars)}).`);
+  }
+
+  const n = dailyReturns.length;
+  // 나머지 날짜 유실 0: floor(g * n / nGroups) .. floor((g + 1) * n / nGroups) 균등 분할
+  const groupBounds: { start: number; end: number }[] = [];
+  for (let g = 0; g < nGroups; g++) {
+    const start = Math.floor((g * n) / nGroups);
+    const end = Math.floor(((g + 1) * n) / nGroups);
+    groupBounds.push({ start, end });
+  }
+
+  const minGroupSize = groupBounds.reduce((min, b) => Math.min(min, b.end - b.start), Number.POSITIVE_INFINITY);
+  // 인접 양측 테스트 블록 사이에 끼인 학습 블록도 purgeBars + embargoBars를 축소 없이 수용하고 최소 1봉 이상 남도록 강제
+  const minRequiredGroupSize = Math.max(3, purgeBars + embargoBars + 1);
+  if (n < nGroups * minRequiredGroupSize || minGroupSize < minRequiredGroupSize) {
+    return {
+      kind: 'diagnostic_cpcv',
+      status: 'INSUFFICIENT_DATA',
+      nGroups,
+      kTestGroups,
+      totalPaths: 0,
+      purgeBars,
+      embargoBars,
+      totalSamples: n,
+      groupBounds,
+      meanOosSharpe: 0,
+      meanTrainSharpe: 0,
+      negativeOosPathRatio: 1,
+      pathSharpes: [],
+      pathDetails: [],
+    };
+  }
+
+  const combos = combinations(nGroups, kTestGroups);
+  const pathSharpes: number[] = [];
+  const trainSharpes: number[] = [];
+  const pathDetails: CpcvPathDetail[] = [];
+
+  for (const testGroups of combos) {
+    const isTest = new Uint8Array(n);
+    for (const g of testGroups) {
+      const { start, end } = groupBounds[g];
+      for (let i = start; i < end; i++) isTest[i] = 1;
+    }
+
+    // 연속된 테스트 그룹을 병합해 실제 테스트-학습 경계 스팬만 추출
+    const spans: { start: number; end: number }[] = [];
+    for (const g of testGroups) {
+      const b = groupBounds[g];
+      if (spans.length > 0 && spans[spans.length - 1].end === b.start) {
+        spans[spans.length - 1].end = b.end;
+      } else {
+        spans.push({ start: b.start, end: b.end });
+      }
+    }
+
+    const isPurged = new Uint8Array(n);
+    const isEmbargoed = new Uint8Array(n);
+    let boundaryValid = true;
+
+    for (const span of spans) {
+      // 좌측 인접 학습 경계: [span.start - purgeBars, span.start) 정확히 purgeBars개 제거
+      if (span.start > 0 && purgeBars > 0) {
+        if (span.start - purgeBars < 0) {
+          boundaryValid = false;
+          break;
+        }
+        for (let i = span.start - purgeBars; i < span.start; i++) {
+          if (isTest[i] === 1 || isEmbargoed[i] === 1) {
+            boundaryValid = false;
+            break;
+          }
+          isPurged[i] = 1;
+        }
+      }
+      if (!boundaryValid) break;
+
+      // 우측 인접 학습 경계: [span.end, span.end + embargoBars) 정확히 embargoBars개 제거
+      if (span.end < n && embargoBars > 0) {
+        if (span.end + embargoBars > n) {
+          boundaryValid = false;
+          break;
+        }
+        for (let i = span.end; i < span.end + embargoBars; i++) {
+          if (isTest[i] === 1 || isPurged[i] === 1) {
+            boundaryValid = false;
+            break;
+          }
+          isEmbargoed[i] = 1;
+        }
+      }
+      if (!boundaryValid) break;
+    }
+
+    if (!boundaryValid) {
+      return {
+        kind: 'diagnostic_cpcv',
+        status: 'INSUFFICIENT_DATA',
+        nGroups,
+        kTestGroups,
+        totalPaths: 0,
+        purgeBars,
+        embargoBars,
+        totalSamples: n,
+        groupBounds,
+        meanOosSharpe: 0,
+        meanTrainSharpe: 0,
+        negativeOosPathRatio: 1,
+        pathSharpes: [],
+        pathDetails: [],
+      };
+    }
+
+    const oosSlice: number[] = [];
+    const trainSlice: number[] = [];
+    let purgedCount = 0;
+    let embargoedCount = 0;
+    for (let i = 0; i < n; i++) {
+      if (isTest[i] === 1) {
+        oosSlice.push(dailyReturns[i]);
+      } else if (isPurged[i] === 1) {
+        purgedCount += 1;
+      } else if (isEmbargoed[i] === 1) {
+        embargoedCount += 1;
+      } else {
+        trainSlice.push(dailyReturns[i]);
+      }
+    }
+
+    if (oosSlice.length < 3 || trainSlice.length < 3) {
+      return {
+        kind: 'diagnostic_cpcv',
+        status: 'INSUFFICIENT_DATA',
+        nGroups,
+        kTestGroups,
+        totalPaths: 0,
+        purgeBars,
+        embargoBars,
+        totalSamples: n,
+        groupBounds,
+        meanOosSharpe: 0,
+        meanTrainSharpe: 0,
+        negativeOosPathRatio: 1,
+        pathSharpes: [],
+        pathDetails: [],
+      };
+    }
+
+    const oosDsr = computeDeflatedSharpeRatio({ dailyReturns: oosSlice, numTrials: 1 });
+    const trainDsr = computeDeflatedSharpeRatio({ dailyReturns: trainSlice, numTrials: 1 });
+    pathSharpes.push(oosDsr.annualizedSharpe);
+    trainSharpes.push(trainDsr.annualizedSharpe);
+    pathDetails.push({
+      testGroups: [...testGroups],
+      trainCount: trainSlice.length,
+      oosCount: oosSlice.length,
+      purgedCount,
+      embargoedCount,
+      trainSharpe: trainDsr.annualizedSharpe,
+      oosSharpe: oosDsr.annualizedSharpe,
+    });
+  }
+
+  const meanOosSharpe =
+    pathSharpes.length > 0 ? pathSharpes.reduce((s, v) => s + v, 0) / pathSharpes.length : 0;
+  const meanTrainSharpe =
+    trainSharpes.length > 0 ? trainSharpes.reduce((s, v) => s + v, 0) / trainSharpes.length : 0;
+  const negativeCount = pathSharpes.filter((s) => s <= 0).length;
+  const negativeOosPathRatio = pathSharpes.length > 0 ? negativeCount / pathSharpes.length : 1;
+
+  return {
+    kind: 'diagnostic_cpcv',
+    status: 'ok',
+    nGroups,
+    kTestGroups,
+    totalPaths: pathSharpes.length,
+    purgeBars,
+    embargoBars,
+    totalSamples: n,
+    groupBounds,
+    meanOosSharpe,
+    meanTrainSharpe,
+    negativeOosPathRatio,
+    pathSharpes,
+    pathDetails,
+  };
+}
+
+/** PromotionGuard 활동성 하향 불가 기본 하한 상수. */
+export const DEFAULT_PROMO_MIN_ROUND_TRIPS = 10;
+export const DEFAULT_PROMO_MIN_TRADE_DAYS = 10;
+export const DEFAULT_PROMO_MIN_EXPOSURE = 0.05;
+
+/** 평가 구간 체결 원장 재생 검증 결과. */
+interface PromotionEvalLedgerReplayResult {
+  valid: boolean;
+  totalTradeCount: number;
+  distinctTradeDays: number;
+  recomputedRoundTrips: number;
+}
+
+/**
+ * PromotionGuard용 평가 구간 체결 원장(evalTrades)을 initialPositions에서 시작해 순서대로 재생한다.
+ * - 각 체결의 date/code/side/qty(양의 안전 정수) 및 선택적 bar(비음수 안전 정수) 유효성과
+ *   원장 전체의 date·bar 비감소 순서를 검증한다.
+ * - initialPositions가 제공되면 평범한 레코드 객체이며 모든 보유 수량이 비음수 안전 정수인지 검증한다.
+ * - metrics.ts의 countIndependentRoundTrips와 동일한 규칙으로, 평가창 내에서 보유 수량이
+ *   0 → >0 → 0으로 완전 진입·청산된 에피소드만 1회 독립 왕복으로 재계산한다.
+ * - initialPositions[code] > 0으로 평가창 시작 시 이미 보유 중이던 포지션의 잔량 청산은
+ *   신규 독립 왕복으로 세지 않으며, 재생 중 매도 수량이 현재 보유 수량을 초과(음수 보유)하면 즉시 무효 처리한다.
+ */
+function replayPromotionEvalLedger(
+  evalTrades: readonly ExecutionTradeRef[] | undefined,
+  initialPositions: Readonly<Record<string, number>> | undefined,
+): PromotionEvalLedgerReplayResult {
+  const invalid: PromotionEvalLedgerReplayResult = {
+    valid: false,
+    totalTradeCount: 0,
+    distinctTradeDays: 0,
+    recomputedRoundTrips: 0,
+  };
+
+  const positions = new Map<string, { holdingQty: number; openedInEval: boolean }>();
+  if (initialPositions !== undefined) {
+    if (
+      initialPositions === null ||
+      typeof initialPositions !== 'object' ||
+      Array.isArray(initialPositions)
+    ) {
+      return invalid;
+    }
+    const proto = Object.getPrototypeOf(initialPositions);
+    if (proto !== Object.prototype && proto !== null) {
+      return invalid;
+    }
+    for (const [code, qty] of Object.entries(initialPositions)) {
+      if (
+        typeof code !== 'string' ||
+        code.length === 0 ||
+        code !== code.trim() ||
+        typeof qty !== 'number' ||
+        !Number.isSafeInteger(qty) ||
+        qty < 0
+      ) {
+        return invalid;
+      }
+      positions.set(code, { holdingQty: qty, openedInEval: false });
+    }
+  }
+
+  if (!Array.isArray(evalTrades) || evalTrades.length === 0) {
+    return invalid;
+  }
+
+  const distinctDates = new Set<string>();
+  let prevDate: string | null = null;
+  let prevBar: number | null = null;
+  let recomputedRoundTrips = 0;
+
+  for (const tr of evalTrades) {
+    if (
+      !tr ||
+      typeof tr !== 'object' ||
+      typeof tr.date !== 'string' ||
+      tr.date.length === 0 ||
+      tr.date !== tr.date.trim() ||
+      typeof tr.code !== 'string' ||
+      tr.code.length === 0 ||
+      tr.code !== tr.code.trim() ||
+      (tr.side !== 'buy' && tr.side !== 'sell') ||
+      typeof tr.qty !== 'number' ||
+      !Number.isSafeInteger(tr.qty) ||
+      tr.qty <= 0
+    ) {
+      return invalid;
+    }
+
+    if (prevDate !== null && tr.date < prevDate) {
+      return invalid;
+    }
+    prevDate = tr.date;
+
+    if (tr.bar !== undefined) {
+      if (typeof tr.bar !== 'number' || !Number.isSafeInteger(tr.bar) || tr.bar < 0) {
+        return invalid;
+      }
+      if (prevBar !== null && tr.bar < prevBar) {
+        return invalid;
+      }
+      prevBar = tr.bar;
+    }
+
+    distinctDates.add(tr.date);
+
+    let state = positions.get(tr.code);
+    if (!state) {
+      state = { holdingQty: 0, openedInEval: false };
+      positions.set(tr.code, state);
+    }
+
+    if (tr.side === 'buy') {
+      const prevQty = state.holdingQty;
+      const nextQty = prevQty + tr.qty;
+      if (!Number.isSafeInteger(nextQty)) {
+        return invalid;
+      }
+      if (prevQty === 0 && nextQty > 0) {
+        state.openedInEval = true;
+      }
+      state.holdingQty = nextQty;
+    } else {
+      // 보유 수량 초과 매도(음수 보유) 원장은 즉시 거부
+      if (tr.qty > state.holdingQty) {
+        return invalid;
+      }
+      const nextQty = state.holdingQty - tr.qty;
+      state.holdingQty = nextQty;
+      if (nextQty === 0) {
+        if (state.openedInEval) {
+          recomputedRoundTrips += 1;
+        }
+        state.openedInEval = false;
+      }
+    }
+  }
+
+  return {
+    valid: true,
+    totalTradeCount: evalTrades.length,
+    distinctTradeDays: distinctDates.size,
+    recomputedRoundTrips,
+  };
+}
+
+/**
+ * 단일 승격 가드(PromotionGuard) — 완전 Fail-Closed:
+ * - tradingDays < 252 시 INSUFFICIENT_DATA를 최우선 primaryReason으로 배치한다.
+ * - trainDays/holdoutDays/tradingDays 정수·비음수·합계 정합성(INVALID_SPLIT_COUNTS)을 강제한다.
+ * - nBudget/nCumulative 정수·순서 정합성(nBudget >= 1 && nCumulative >= nBudget, INVALID_TRIAL_COUNTS)을 강제한다.
+ * - 비율/확률(dsrCumulative, dsrBudget, oosPositiveFoldRatio, timeWeightedExposure)은 [0, 1] 유한 실수,
+ *   카운트(independentRoundTrips, distinctTradeDays)는 유한 음이 아닌 정수로 강제한다(INVALID_METRIC_RANGE).
+ * - 활동 하한(minRoundTrips, minTradeDays, minExposure)은 NaN/비유한/음수 시 INVALID_THRESHOLD 거부,
+ *   기본 하한 미만 하향 시도는 Math.max로 차단(상향만 허용)한다.
+ * - datasetKind는 정확히 'observed_daily_adjusted'만 허용하며 알 수 없는 문자열 포함 전부 거부한다.
+ * - evalTrades 원장(qty·initialPositions·date/bar 비감소 순서·비음수 보유)을 순서대로 재생하여
+ *   countIndependentRoundTrips와 동일한 0 → >0 → 0 독립 왕복 횟수를 직접 재계산·대조하고,
+ *   rawExecutionEvidence를 friction.ts(최소 표본·evalTrades 실대조·KRX 호가·±30% 가격제한·매도세·조정계수)로
+ *   실제 검증해 분할체결 부풀리기·단순 boolean·1건 자기신고 위조 우회를 모두 차단한다.
+ * - riskHalted !== false(true, undefined, null)를 모두 HALTED_BLOCKED로 거부한다.
+ */
+export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVerdict {
+  const reasons: PromotionRejectionCode[] = [];
+  const pushReason = (code: PromotionRejectionCode) => {
+    if (!reasons.includes(code)) reasons.push(code);
+  };
+
+  // 1. 최우선 거래일 충분성 및 분할 일수 정합성 검증(tradingDays < 252 => primaryReason: INSUFFICIENT_DATA)
+  const tradingDaysValid = Number.isInteger(input.tradingDays) && input.tradingDays >= 0;
+  const trainDaysValid = Number.isInteger(input.trainDays) && input.trainDays >= 0;
+  const holdoutDaysValid = Number.isInteger(input.holdoutDays) && input.holdoutDays >= 0;
+  const splitCountsValid =
+    tradingDaysValid &&
+    trainDaysValid &&
+    holdoutDaysValid &&
+    input.trainDays + input.holdoutDays <= input.tradingDays;
+
+  if (!Number.isFinite(input.tradingDays) || input.tradingDays < 252) {
+    pushReason('INSUFFICIENT_DATA');
+  }
+  if (!splitCountsValid) {
+    pushReason('INVALID_SPLIT_COUNTS');
+  }
+
+  // 2. 데이터셋 등급 엄격 화이트리스트 판정('observed_daily_adjusted'만 허용)
+  if (input.datasetKind !== 'observed_daily_adjusted') {
+    if (input.datasetKind === 'synthetic_regime_benchmark') {
+      pushReason('SYNTHETIC_NOT_PROMOTABLE');
+    } else if (input.datasetKind === 'observed_daily_raw') {
+      pushReason('RAW_NOT_PROMOTABLE');
+    } else if (input.datasetKind === 'demo_sine_fixture') {
+      pushReason('DEMO_FIXTURE_NOT_PROMOTABLE');
+    } else {
+      pushReason('UNSUPPORTED_DATASET_KIND');
+    }
+  }
+
+  // 3. 승격 최소 표본(>= 756, train >= 630, holdout >= 126)
+  if (
+    splitCountsValid &&
+    input.tradingDays >= 252 &&
+    (input.tradingDays < 756 || input.trainDays < 630 || input.holdoutDays < 126)
+  ) {
+    pushReason('INSUFFICIENT_FOR_PROMOTION');
+  }
+
+  // 4. 시행 횟수(nBudget, nCumulative) 정수 및 순서 정합성(1 <= nBudget <= nCumulative)
+  const trialCountsValid =
+    typeof input.nBudget === 'number' &&
+    Number.isInteger(input.nBudget) &&
+    input.nBudget >= 1 &&
+    typeof input.nCumulative === 'number' &&
+    Number.isInteger(input.nCumulative) &&
+    input.nCumulative >= input.nBudget;
+  if (!trialCountsValid) {
+    pushReason('INVALID_TRIAL_COUNTS');
+  }
+
+  // 5. 비율/확률 [0, 1] 범위 및 활동 카운트 음이 아닌 정수 범위 검증
+  const isUnitRatio = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+  const isNonNegInt = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+  const dsrCumInRange = isUnitRatio(input.dsrCumulative);
+  const dsrBudgetInRange = isUnitRatio(input.dsrBudget);
+  const oosRatioInRange = isUnitRatio(input.oosPositiveFoldRatio);
+  const exposureInRange = isUnitRatio(input.timeWeightedExposure);
+  const roundTripsValid = isNonNegInt(input.independentRoundTrips);
+  const tradeDaysValid = isNonNegInt(input.distinctTradeDays);
+
+  if (
+    !dsrCumInRange ||
+    !dsrBudgetInRange ||
+    !oosRatioInRange ||
+    !exposureInRange ||
+    !roundTripsValid ||
+    !tradeDaysValid
+  ) {
+    pushReason('INVALID_METRIC_RANGE');
+  }
+
+  // 6. 활동 하한 검증: NaN/비유한/음수 즉시 INVALID_THRESHOLD, 기본 하한 미만 하향은 Math.max로 차단(상향만 허용)
+  const resolveIntFloor = (raw: number | undefined, defaultFloor: number): number => {
+    if (raw === undefined) return defaultFloor;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      pushReason('INVALID_THRESHOLD');
+      return defaultFloor;
+    }
+    return Math.max(defaultFloor, raw);
+  };
+  const resolveRatioFloor = (raw: number | undefined, defaultFloor: number): number => {
+    if (raw === undefined) return defaultFloor;
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+      pushReason('INVALID_THRESHOLD');
+      return defaultFloor;
+    }
+    return Math.max(defaultFloor, raw);
+  };
+
+  const minRoundTrips = resolveIntFloor(input.minRoundTrips, DEFAULT_PROMO_MIN_ROUND_TRIPS);
+  const minTradeDays = resolveIntFloor(input.minTradeDays, DEFAULT_PROMO_MIN_TRADE_DAYS);
+  const minExposure = resolveRatioFloor(input.minExposure, DEFAULT_PROMO_MIN_EXPOSURE);
+
+  // 7. evalTrades 원장 순서 재생(qty·initialPositions·독립 왕복 실재계산) + 자기신고 대조 + 원가격/KRX 물리 검증
+  const rawExecutionVerification = verifyRawExecutionEvidence(input.rawExecutionEvidence, {
+    evalTradeCount: input.evalTradeCount,
+    evalTrades: input.evalTrades,
+  });
+
+  const ledgerReplay = replayPromotionEvalLedger(input.evalTrades, input.initialPositions);
+  const evalTradesUsable = ledgerReplay.valid;
+  const evalTotalTradeCount = ledgerReplay.totalTradeCount;
+  const evalDistinctTradeDays = ledgerReplay.distinctTradeDays;
+  const recomputedRoundTrips = ledgerReplay.recomputedRoundTrips;
+  const minMatchedSamples = Math.min(MIN_RAW_EXECUTION_SAMPLES, evalTotalTradeCount);
+
+  if (
+    !evalTradesUsable ||
+    !rawExecutionVerification.passed ||
+    rawExecutionVerification.matchedEvalTradeCount < minMatchedSamples ||
+    rawExecutionVerification.matchedEvalTradeCount < 1 ||
+    input.rawExecutionCheckPassed === false
+  ) {
+    pushReason('MISSING_RAW_EXECUTION_BASIS');
+  }
+
+  if (evalTradesUsable) {
+    if (input.evalTradeCount !== undefined && input.evalTradeCount !== evalTotalTradeCount) {
+      pushReason('MISSING_RAW_EXECUTION_BASIS');
+    }
+    if (roundTripsValid && recomputedRoundTrips !== input.independentRoundTrips) {
+      pushReason('MISSING_RAW_EXECUTION_BASIS');
+    }
+    if (tradeDaysValid && evalDistinctTradeDays < input.distinctTradeDays) {
+      pushReason('MISSING_RAW_EXECUTION_BASIS');
+    }
+  }
+
+  // 8. 긴급정지(riskHalted !== false 모두 거부) 및 C군 Hard Gate
+  if (input.riskHalted !== false) {
+    pushReason('HALTED_BLOCKED');
+  }
+  if (input.hardGatesPassed !== true) {
+    pushReason('HARD_GATES_FAILED');
+  }
+
+  // 9. 누적 시행 횟수 기반 DSR 및 OOS 폴드 안정성 검증
+  if (!dsrCumInRange || input.dsrCumulative < 0.95) {
+    pushReason('LOW_DSR_CUMULATIVE');
+  }
+  if (!oosRatioInRange || input.oosPositiveFoldRatio < 0.6) {
+    pushReason('LOW_OOS_POSITIVE_FOLD_RATIO');
+  }
+
+  // 10. 최소 활동성(자기신고 및 evalTrades 원장 재생 실측치 동시 충족) 및 비용×2 스트레스 검증
+  if (
+    !roundTripsValid ||
+    input.independentRoundTrips < minRoundTrips ||
+    (evalTradesUsable && recomputedRoundTrips < minRoundTrips)
+  ) {
+    pushReason('MIN_ROUND_TRIPS');
+  }
+  if (
+    !tradeDaysValid ||
+    input.distinctTradeDays < minTradeDays ||
+    (evalTradesUsable && evalDistinctTradeDays < minTradeDays)
+  ) {
+    pushReason('MIN_TRADE_DAYS');
+  }
+  if (!exposureInRange || input.timeWeightedExposure < minExposure) {
+    pushReason('MIN_EXPOSURE');
+  }
+  if (!Number.isFinite(input.stress2xExpectedReturnPct) || input.stress2xExpectedReturnPct <= 0) {
+    pushReason('FAILED_2X_COST_STRESS');
+  }
+
+  const eligible = reasons.length === 0;
+  const safeNBudget =
+    typeof input.nBudget === 'number' && Number.isInteger(input.nBudget) && input.nBudget >= 1
+      ? input.nBudget
+      : 1;
+  const safeNCum =
+    typeof input.nCumulative === 'number' &&
+    Number.isInteger(input.nCumulative) &&
+    input.nCumulative >= safeNBudget
+      ? input.nCumulative
+      : safeNBudget;
+
+  return {
+    eligible,
+    recommendedStage: eligible ? 'paper_probation' : 'research',
+    reasons,
+    primaryReason: reasons[0] ?? null,
+    nBudget: safeNBudget,
+    nCumulative: safeNCum,
+    dsrBudget: input.dsrBudget,
+    dsrCumulative: input.dsrCumulative,
+    rawExecutionVerification,
+  };
+}
