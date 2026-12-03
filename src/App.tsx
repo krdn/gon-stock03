@@ -161,25 +161,32 @@ export default function App() {
     refreshTracker.current.inFlight.set(sequence, run);
     return run;
   }, [invalidate]);
-  /** 변경 요청 직후 상태 재조회가 후속 폴링/복귀 요청에 추월되어 ignored 된 경우, 추월한 최신 관측의 실제 성공 여부를 반환한다. */
+  /** 변경 요청 직후 상태 재조회가 후속 폴링/복귀 요청에 추월되어 ignored 되거나 조기 실패했을 때, 이미 진행 중인 최신 관측의 실제 성공 여부를 반환한다. */
   const syncStateAfterAction = useCallback(async (): Promise<'ok' | 'restarted' | 'failed'> => {
     const minSeq = requests.current.issued + 1;
     const outcome = await refreshState();
-    if (outcome !== 'ignored') return outcome;
+    if (outcome === 'ok' || outcome === 'restarted') return outcome;
 
+    let lastWaitedSeq = minSeq;
+    // 연쇄 추월·폴링 중첩 시 무한 대기를 막기 위해 후속 inFlight 대기는 최대 3회로 제한한다.
     for (let attempt = 0; attempt < 3; attempt++) {
       let latestPendingSeq = -1;
       let latestPending: Promise<'ok' | 'restarted' | 'failed' | 'ignored'> | null = null;
       for (const [seq, promise] of refreshTracker.current.inFlight.entries()) {
-        if (seq >= minSeq && seq > refreshTracker.current.appliedSeq && seq > latestPendingSeq) {
+        if (seq > lastWaitedSeq && seq > refreshTracker.current.appliedSeq && seq > latestPendingSeq) {
           latestPendingSeq = seq;
           latestPending = promise;
         }
       }
       if (!latestPending) break;
-      await latestPending;
+      lastWaitedSeq = latestPendingSeq;
+      const latestOutcome = await latestPending;
+      if ((latestOutcome === 'ok' || latestOutcome === 'restarted') && refreshTracker.current.appliedSeq === latestPendingSeq) {
+        break;
+      }
     }
 
+    // 루프 종료(조기 break 또는 최대 3회 후속 대기 완료) 시 minSeq 이후 마지막 적용 결과를 반환하고, 적용 기록이 없으면 fail-closed로 'failed'를 반환한다.
     if (refreshTracker.current.appliedSeq >= minSeq && refreshTracker.current.appliedOutcome !== null) {
       return refreshTracker.current.appliedOutcome;
     }
