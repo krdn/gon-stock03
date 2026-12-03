@@ -39,6 +39,7 @@ import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts
 import { attachInstrumentNames, orderHistory, projectAuditTimeline } from './order-history.ts';
 import { MarketData } from './market-data.ts';
 import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
+import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
 
 async function body(req: IncomingMessage, limit = 16384) {
   const chunks: Buffer[] = []; let size = 0;
@@ -48,8 +49,23 @@ async function body(req: IncomingMessage, limit = 16384) {
 function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(data));
 }
-export function makeServer(store: Store, kis = KisClient.fromEnvironment(), ports = [4303, 4304], approval?: PaperApproval, realtimeOptions?: { config?: RealtimeConfig; connect?: SocketFactory; now?: () => number }, contract?: StrategyContract, checkInstrument?: () => void) {
+export function makeServer(store: Store, kis = KisClient.fromEnvironment(), ports = [4303, 4304], approval?: PaperApproval, realtimeOptions?: { config?: RealtimeConfig; connect?: SocketFactory; now?: () => number }, contract?: StrategyContract, checkInstrument?: () => void, researchOptions?: ResearchMountOptions) {
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
+  let research: ResearchMountHandle;
+  try {
+    research = createResearchMount(
+      { getRiskHalted: () => store.read().risk.halted, getWorkspaceDbPath: () => store.path },
+      {
+        rsiDir: process.env.GON_ORCA_RSI_DIR,
+        nodeEnv: process.env.NODE_ENV,
+        projectRoot: process.cwd(),
+        ...researchOptions,
+      },
+    );
+  } catch (err) {
+    if (isResearchSecurityError(err)) throw err;
+    research = createDegradedResearchMount(err);
+  }
   const realtime = new Realtime(store, paper, realtimeOptions?.config ?? Realtime.configuration(paper.timingPolicy?.exchangeNotice), realtimeOptions?.connect, realtimeOptions?.now);
   const market: MarketData = new MarketData(store, kis, fetch, (): boolean => sync.running);
   const account = () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured');
@@ -211,6 +227,9 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     let eventRequestId: string | undefined;
     try {
+      if (path === '/api/research' || path.startsWith('/api/research/')) {
+        await research.handle(req, res, path); return;
+      }
       if (path === '/api/state' && req.method === 'GET') {
         const now = new Date().toISOString();
         const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), realtime: realtime.status() };
@@ -706,10 +725,17 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
   });
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
-    rawClose(callback);
-    server.closeIdleConnections?.();
-    for (const [socket, active] of sockets) {
-      if (active <= 0) socket.destroy();
+    const finalizeClose = () => {
+      rawClose(callback);
+      server.closeIdleConnections?.();
+      for (const [socket, active] of sockets) {
+        if (active <= 0) socket.destroy();
+      }
+    };
+    if (research.hasActiveService()) {
+      void research.close().finally(finalizeClose);
+    } else {
+      finalizeClose();
     }
     return server;
   }) as typeof server.close;
@@ -717,6 +743,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     clearInterval(scheduler);
     scan.close();
     realtime.stop();
+    void research.close();
   });
   if (ports.includes(0)) {
     server.once('listening', () => {

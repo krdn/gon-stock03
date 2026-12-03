@@ -1,0 +1,1003 @@
+/**
+ * 전략 연구 백엔드 HTTP 라우터 및 서비스 마운트(`server/research/routes.ts`).
+ * - `/api/research/*` 전 엔드포인트의 query, path parameter, JSON body를 엄격 검증한다.
+ * - 경로 순회(`../`), 파일시스템 경로, URL 스킴, 쉘 메타문자, 비허용 enum/범위 외 수치를 즉시 `400 Bad Request`로 거절한다.
+ * - 운영 모듈(`server/kis`, `server/paper`, `server/realtime`, `server/store`, `server/engine`, `server/http`)을
+ *   일절 import하지 않고 오직 읽기 전용 콜백(`getRiskHalted`, `getWorkspaceDbPath`)만 주입받는다.
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
+import type { WorkerOptions } from 'node:worker_threads';
+import { runPairedAblation } from '../../shared/quant/bootstrap.ts';
+import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
+import { DEFAULT_MANUAL_PRESET_RISK } from '../../shared/quant/guardrail-induction.ts';
+import { genomeWarmup, isPortfolioSignal } from '../../shared/quant/signals.ts';
+import { sliceUniverseByIndex } from '../../shared/quant/splits.ts';
+import type {
+  PromotionStage,
+  StrategyFamily,
+  StrategyGenomeV1,
+} from '../../shared/quant/types.ts';
+import { ArenaEngine } from './arena-engine.ts';
+import {
+  listResearchDatasetSummaries,
+  loadSyntheticBenchmarkDataset,
+} from './datasets.ts';
+import { evaluateAndCreateCandidate } from './promotion.ts';
+import { ResearchRunner } from './research-runner.ts';
+import { ResearchStore, assertIsolatedResearchDbPath } from './research-store.ts';
+import { readLocalRsiRuns } from './rsi-runs-reader.ts';
+import {
+  ALLOWED_PROMOTION_STAGES,
+  ARENA_SESSION_STATES,
+  RESEARCH_RUN_STATES,
+  ResearchHttpError,
+  assertAllowedObjectKeys,
+  assertSafeIdentifier,
+  isPlainObject,
+  isResearchSecurityError,
+  isRiskHaltedFailClosed,
+  type ArenaSessionState,
+  type ResearchRunState,
+} from './types.ts';
+
+export { isResearchSecurityError };
+
+const MAX_JSON_BODY_BYTES = 65_536;
+const ALLOWED_FAMILIES: ReadonlySet<string> = new Set([
+  'single_rule',
+  'portfolio_allocation',
+  'p1_alpha',
+  'ensemble',
+]);
+
+const RAW_URI_FORBIDDEN_RE = /(\.\.|\\|%2e%2e|%2f|%5c|%00|[\0\r\n;$`|<>\s])/i;
+
+export interface ResearchMountOptions {
+  researchDbPath?: string;
+  workspaceDbPath?: string;
+  getWorkspaceDbPath?: () => string;
+  getRiskHalted?: (barIndex?: number) => unknown;
+  maxConcurrentRuns?: number;
+  runTimeoutMs?: number;
+  leaseMs?: number;
+  sweepIntervalMs?: number;
+  queuedOrphanGraceMs?: number;
+  now?: () => number;
+  iterationDelayMs?: number;
+  rsiDir?: string;
+  seedsDir?: string;
+  nodeEnv?: string;
+  projectRoot?: string;
+  leaseOwner?: string;
+  resolveWorkerUrl?: () => URL;
+  onWorkerSpawned?: (info: { runId: string; options: WorkerOptions }) => void;
+  eagerInit?: boolean;
+}
+
+export interface ResearchServiceInstance {
+  readonly store: ResearchStore;
+  readonly runner: ResearchRunner;
+  readonly arena: ArenaEngine;
+  close(): Promise<void>;
+}
+
+export interface ResearchMountHandle {
+  handle(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void>;
+  hasActiveService(): boolean;
+  close(): Promise<void>;
+  getService(): ResearchServiceInstance;
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function readStrictJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new ResearchHttpError(
+        400,
+        'PAYLOAD_TOO_LARGE',
+        `요청 본문 크기 상한(${maxBytes} bytes)을 초과했습니다.`,
+      );
+    }
+    chunks.push(buf);
+  }
+
+  const rawText = Buffer.concat(chunks).toString('utf8').trim();
+  if (rawText.length === 0) {
+    return {};
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new ResearchHttpError(400, 'INVALID_JSON', '올바른 JSON 형식의 본문이 필요합니다.');
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_JSON_OBJECT',
+      '요청 본문은 JSON 객체여야 합니다.',
+    );
+  }
+  return parsed;
+}
+
+function parseStrictQuery(
+  rawUrl: string,
+  allowedKeys: ReadonlySet<string>,
+): URLSearchParams {
+  const parsed = new URL(rawUrl, 'http://127.0.0.1');
+  const rawSearch = parsed.search.startsWith('?') ? parsed.search.slice(1) : '';
+  if (rawSearch.length === 0) {
+    return parsed.searchParams;
+  }
+
+  const segments = rawSearch.split('&');
+  for (const seg of segments) {
+    if (seg.length === 0) {
+      throw new ResearchHttpError(400, 'INVALID_QUERY', '빈 쿼리 세그먼트는 허용되지 않습니다.');
+    }
+  }
+
+  const seenKeys = new Set<string>();
+  for (const key of parsed.searchParams.keys()) {
+    if (!allowedKeys.has(key)) {
+      throw new ResearchHttpError(
+        400,
+        'UNKNOWN_QUERY_PARAM',
+        `허용되지 않은 쿼리 파라미터입니다('${key}').`,
+      );
+    }
+    if (seenKeys.has(key) || parsed.searchParams.getAll(key).length > 1) {
+      throw new ResearchHttpError(
+        400,
+        'DUPLICATE_QUERY_PARAM',
+        `중복된 쿼리 파라미터입니다('${key}').`,
+      );
+    }
+    seenKeys.add(key);
+  }
+  return parsed.searchParams;
+}
+
+function parseOptionalIntParam(
+  raw: string | null,
+  name: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (raw === null) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_QUERY_NUMBER',
+      `${name} 파라미터는 ${min}~${max} 범위의 정수여야 합니다.`,
+    );
+  }
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_QUERY_NUMBER',
+      `${name} 파라미터 범위를 벗어났습니다(${min}~${max}).`,
+    );
+  }
+  return num;
+}
+
+function parseOptionalExpectedRevision(body: Record<string, unknown>): number | undefined {
+  if (body.expectedRevision === undefined) return undefined;
+  if (
+    typeof body.expectedRevision !== 'number' ||
+    !Number.isSafeInteger(body.expectedRevision) ||
+    body.expectedRevision < 1
+  ) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_EXPECTED_REVISION',
+      'expectedRevision은 1 이상의 정수여야 합니다.',
+    );
+  }
+  return body.expectedRevision;
+}
+
+function collectRequiredGenomeCodes(genome: StrategyGenomeV1): string[] {
+  const codes = new Set<string>();
+  for (const c of genome.universe.codes) {
+    codes.add(c);
+  }
+  if (typeof genome.universe.safeAsset === 'string' && genome.universe.safeAsset.length > 0) {
+    codes.add(genome.universe.safeAsset);
+  }
+  if (isPortfolioSignal(genome.signal)) {
+    for (const c of genome.signal.assets) {
+      codes.add(c);
+    }
+    if (typeof genome.signal.safeAsset === 'string' && genome.signal.safeAsset.length > 0) {
+      codes.add(genome.signal.safeAsset);
+    }
+  }
+  return [...codes];
+}
+
+/**
+ * 독립 실행 및 테스트 주입이 가능한 연구 서비스 인스턴스를 생성한다.
+ */
+export function createResearchService(options: ResearchMountOptions): ResearchServiceInstance {
+  const defaultWsFallback = options.projectRoot
+    ? path.resolve(options.projectRoot, '.local/workspace.sqlite')
+    : path.resolve('.local/workspace.sqlite');
+  const getWorkspaceDbPath =
+    options.getWorkspaceDbPath ??
+    (() => options.workspaceDbPath ?? defaultWsFallback);
+  const getRiskHalted = options.getRiskHalted ?? (() => true);
+
+  const workspaceDbPath = getWorkspaceDbPath();
+  const explicitResearchPath = options.researchDbPath;
+  const usingDefaultInMemory =
+    explicitResearchPath === undefined && workspaceDbPath.trim() === ':memory:';
+
+  const resolvedResearchDbPath =
+    explicitResearchPath !== undefined
+      ? explicitResearchPath
+      : usingDefaultInMemory
+        ? ':memory:'
+        : path.join(path.dirname(path.resolve(workspaceDbPath)), 'research.sqlite');
+
+  const store = new ResearchStore({
+    researchDbPath: resolvedResearchDbPath,
+    workspaceDbPath,
+    seedsDir: options.seedsDir,
+    maxConcurrentRuns: options.maxConcurrentRuns,
+    allowDistinctInMemory: usingDefaultInMemory,
+    leaseOwner: options.leaseOwner,
+    queuedOrphanGraceMs: options.queuedOrphanGraceMs,
+    now: options.now,
+  });
+
+  const runner = new ResearchRunner({
+    store,
+    getWorkspaceDbPath,
+    nodeEnv: options.nodeEnv,
+    runTimeoutMs: options.runTimeoutMs,
+    leaseMs: options.leaseMs,
+    sweepIntervalMs: options.sweepIntervalMs,
+    iterationDelayMs: options.iterationDelayMs,
+    resolveWorkerUrl: options.resolveWorkerUrl,
+    onWorkerSpawned: options.onWorkerSpawned,
+  });
+
+  const arena = new ArenaEngine({
+    store,
+    getRiskHalted,
+    getWorkspaceDbPath,
+  });
+
+  let closePromise: Promise<void> | null = null;
+
+  return {
+    store,
+    runner,
+    arena,
+    close(): Promise<void> {
+      if (!closePromise) {
+        closePromise = (async () => {
+          await runner.dispose();
+          arena.dispose();
+          store.close();
+        })();
+      }
+      return closePromise;
+    },
+  };
+}
+
+/**
+ * 비보안 연구 초기화 오류가 발생했을 때 운영 서버 부팅을 막지 않고
+ * `/api/research/*` 요청에만 `503 RESEARCH_SERVICE_UNAVAILABLE`을 응답하는 격하 핸들러를 생성한다.
+ */
+export function createDegradedResearchMount(cause: unknown): ResearchMountHandle {
+  const detailMsg =
+    cause instanceof Error && cause.message.length > 0
+      ? cause.message
+      : '연구 서브시스템을 초기화하지 못했습니다.';
+
+  const unavailableError = () =>
+    new ResearchHttpError(
+      503,
+      'RESEARCH_SERVICE_UNAVAILABLE',
+      `연구 서비스가 일시적으로 비활성화되었습니다: ${detailMsg}`,
+    );
+
+  return {
+    hasActiveService(): boolean {
+      return false;
+    },
+    getService(): ResearchServiceInstance {
+      throw unavailableError();
+    },
+    async close(): Promise<void> {
+      // 비활성 상태 종료 무동작
+    },
+    async handle(_req: IncomingMessage, res: ServerResponse, _pathname: string): Promise<void> {
+      const err = unavailableError();
+      sendJson(res, err.status, {
+        code: err.code,
+        error: err.message,
+      });
+    },
+  };
+}
+
+/**
+ * `server/http.ts`에 최소 접촉으로 장착되는 `/api/research/*` 라우트 핸들러를 생성한다.
+ * - `FORBIDDEN_SHARED_WORKSPACE_DB` 등 보안 격리 위반은 부팅 즉시 예외를 throw해 서버 기동을 차단한다.
+ * - 시드 손상 등 비보안 초기화 오류는 운영 서버 부팅을 막지 않고 `/api/research/*`만 503으로 격하한다.
+ */
+export function createResearchMount(
+  baseCallbacks: {
+    getRiskHalted: (barIndex?: number) => unknown;
+    getWorkspaceDbPath: () => string;
+  },
+  customOptions?: ResearchMountOptions,
+): ResearchMountHandle {
+  const mergedOptions: ResearchMountOptions = {
+    getRiskHalted: baseCallbacks.getRiskHalted,
+    getWorkspaceDbPath: baseCallbacks.getWorkspaceDbPath,
+    ...customOptions,
+  };
+
+  const getWorkspaceDbPath = mergedOptions.getWorkspaceDbPath!;
+  const getRiskHalted = mergedOptions.getRiskHalted!;
+
+  // 부팅 시점 물리 DB 격리 보안 가드 선실행 (위반 시 무조건 부팅 차단)
+  const wsPath = getWorkspaceDbPath();
+  const explicitResearchPath = mergedOptions.researchDbPath;
+  const usingDefaultInMemory =
+    explicitResearchPath === undefined && wsPath.trim() === ':memory:';
+  const resolvedResearchDbPath =
+    explicitResearchPath !== undefined
+      ? explicitResearchPath
+      : usingDefaultInMemory
+        ? ':memory:'
+        : path.join(path.dirname(path.resolve(wsPath)), 'research.sqlite');
+
+  assertIsolatedResearchDbPath(resolvedResearchDbPath, wsPath, {
+    allowDistinctInMemory: usingDefaultInMemory,
+  });
+
+  let service: ResearchServiceInstance | null = null;
+  let initFailure: unknown = null;
+  let closing = false;
+
+  const ensureService = (): ResearchServiceInstance => {
+    if (closing) {
+      throw new ResearchHttpError(503, 'SERVICE_CLOSING', '서버가 종료 중입니다.');
+    }
+    if (service) {
+      return service;
+    }
+    if (initFailure !== null) {
+      const msg =
+        initFailure instanceof Error
+          ? initFailure.message
+          : '연구 서비스 초기화에 실패했습니다.';
+      throw new ResearchHttpError(
+        503,
+        'RESEARCH_SERVICE_UNAVAILABLE',
+        `연구 서비스가 비활성화 상태입니다: ${msg}`,
+      );
+    }
+    try {
+      service = createResearchService(mergedOptions);
+      return service;
+    } catch (err) {
+      if (isResearchSecurityError(err)) {
+        throw err;
+      }
+      initFailure = err;
+      const msg = err instanceof Error ? err.message : '연구 서비스 초기화에 실패했습니다.';
+      throw new ResearchHttpError(
+        503,
+        'RESEARCH_SERVICE_UNAVAILABLE',
+        `연구 서비스가 비활성화 상태입니다: ${msg}`,
+      );
+    }
+  };
+
+  // eagerInit === true가 명시된 경우에만 부팅 즉시 오픈하고, 기본 경로에서는 첫 /api/research/* 요청까지 DB 생성을 지연한다.
+  if (mergedOptions.eagerInit === true) {
+    try {
+      service = createResearchService(mergedOptions);
+    } catch (err) {
+      if (isResearchSecurityError(err)) {
+        throw err;
+      }
+      initFailure = err;
+      service = null;
+    }
+  }
+
+  return {
+    hasActiveService(): boolean {
+      return service !== null;
+    },
+
+    getService(): ResearchServiceInstance {
+      return ensureService();
+    },
+
+    async close(): Promise<void> {
+      closing = true;
+      if (service) {
+        const active = service;
+        service = null;
+        await active.close();
+      }
+    },
+
+    async handle(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+      try {
+        const rawUrl = req.url ?? pathname;
+        if (RAW_URI_FORBIDDEN_RE.test(rawUrl) || pathname.includes('&')) {
+          throw new ResearchHttpError(
+            400,
+            'INVALID_REQUEST_URI',
+            '요청 경로 또는 쿼리에 금지된 문자가 포함되어 있습니다.',
+          );
+        }
+
+        let decodedUrl: string;
+        try {
+          decodedUrl = decodeURIComponent(rawUrl);
+        } catch {
+          throw new ResearchHttpError(400, 'INVALID_URI_ENCODING', '잘못된 URL 인코딩입니다.');
+        }
+        if (decodedUrl.includes('..') || decodedUrl.includes('\\') || decodedUrl.includes('\0')) {
+          throw new ResearchHttpError(
+            400,
+            'INVALID_REQUEST_URI',
+            '경로 순회 패턴이 감지되었습니다.',
+          );
+        }
+
+        const method = req.method ?? 'GET';
+        if (method !== 'GET' && method !== 'POST') {
+          sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: '허용하지 않는 HTTP 메서드입니다.' });
+          return;
+        }
+
+        if (method === 'POST') {
+          if (req.headers['x-workbench'] !== 'local') {
+            sendJson(res, 403, { error: '워크스페이스 요청 검증에 실패했습니다.' });
+            return;
+          }
+          const ct = req.headers['content-type'] ?? '';
+          if (!ct.toLowerCase().startsWith('application/json')) {
+            throw new ResearchHttpError(
+              400,
+              'INVALID_CONTENT_TYPE',
+              'Content-Type: application/json 헤더가 필요합니다.',
+            );
+          }
+        }
+
+        const svc = ensureService();
+        const prefix = '/api/research';
+        const subPath = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : pathname;
+        const segments = subPath.split('/').filter((s) => s.length > 0);
+
+        // 1. GET /api/research/overview
+        if (segments.length === 1 && segments[0] === 'overview') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const counts = svc.store.getOverviewCounts();
+          const datasets = listResearchDatasetSummaries(getWorkspaceDbPath());
+          const recentRuns = svc.store.listRuns({ limit: 10 });
+          const topGenomes = svc.store.listGenomes({ limit: 10 });
+          sendJson(res, 200, {
+            counts,
+            nCumulative: counts.trialsCumulative,
+            riskHalted: isRiskHaltedFailClosed(getRiskHalted),
+            promotionStageCeiling: 'paper_probation',
+            allowedStages: ALLOWED_PROMOTION_STAGES,
+            datasets,
+            recentRuns,
+            topGenomes,
+          });
+          return;
+        }
+
+        // 2. GET /api/research/datasets
+        if (segments.length === 1 && segments[0] === 'datasets') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          sendJson(res, 200, {
+            datasets: listResearchDatasetSummaries(getWorkspaceDbPath()),
+          });
+          return;
+        }
+
+        // 3. GET / POST /api/research/runs
+        if (segments.length === 1 && segments[0] === 'runs') {
+          if (method === 'GET') {
+            const q = parseStrictQuery(rawUrl, new Set(['limit', 'state']));
+            const limit = parseOptionalIntParam(q.get('limit'), 'limit', 1, 200);
+            const rawState = q.get('state');
+            let state: ResearchRunState | undefined;
+            if (rawState !== null) {
+              if (!(RESEARCH_RUN_STATES as readonly string[]).includes(rawState)) {
+                throw new ResearchHttpError(400, 'INVALID_RUN_STATE', '유효하지 않은 state 필터입니다.');
+              }
+              state = rawState as ResearchRunState;
+            }
+            sendJson(res, 200, {
+              runs: svc.store.listRuns({ limit, state }),
+            });
+            return;
+          }
+
+          parseStrictQuery(rawUrl, new Set());
+          const body = await readStrictJsonBody(req);
+          assertAllowedObjectKeys(
+            body,
+            new Set([
+              'datasetId',
+              'seed',
+              'mode',
+              'budgetPreset',
+              'parentGenomeId',
+              'idempotencyKey',
+            ]),
+            'POST /api/research/runs',
+          );
+          const result = svc.runner.startRun(body);
+          sendJson(res, result.replayed ? 200 : 202, result);
+          return;
+        }
+
+        // 4. GET /api/research/runs/:id
+        if (segments.length === 2 && segments[0] === 'runs') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const runId = assertSafeIdentifier(segments[1], 'runId', 80);
+          const run = svc.store.getRunOrThrow(runId);
+          const trials = svc.store.listTrialsForRun(runId);
+          sendJson(res, 200, { run, trials });
+          return;
+        }
+
+        // 5. /api/research/runs/:id/<subAction>
+        if (segments.length === 3 && segments[0] === 'runs') {
+          const runId = assertSafeIdentifier(segments[1], 'runId', 80);
+          const sub = segments[2];
+
+          if (sub === 'events') {
+            if (method !== 'GET') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+              return;
+            }
+            const q = parseStrictQuery(rawUrl, new Set(['after']));
+            const after = parseOptionalIntParam(q.get('after'), 'after', 0, 1_000_000) ?? 0;
+            const resEvents = svc.store.listRunEventsAfter(runId, after);
+            sendJson(res, 200, {
+              runId: resEvents.run.id,
+              state: resEvents.run.state,
+              revision: resEvents.run.revision,
+              lastSeq: resEvents.lastSeq,
+              events: resEvents.events,
+            });
+            return;
+          }
+
+          if (sub === 'pause') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(body, new Set(['expectedRevision']), 'POST /runs/:id/pause');
+            const expectedRevision = parseOptionalExpectedRevision(body);
+            const run = await svc.runner.pauseRun(runId, expectedRevision);
+            sendJson(res, 200, { run });
+            return;
+          }
+
+          if (sub === 'resume') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(body, new Set(['expectedRevision']), 'POST /runs/:id/resume');
+            const expectedRevision = parseOptionalExpectedRevision(body);
+            const run = svc.runner.resumeRun(runId, expectedRevision);
+            sendJson(res, 200, { run });
+            return;
+          }
+
+          if (sub === 'cancel') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(body, new Set(['expectedRevision']), 'POST /runs/:id/cancel');
+            const expectedRevision = parseOptionalExpectedRevision(body);
+            const cancelled = await svc.runner.cancelRun(runId, expectedRevision);
+            sendJson(res, 200, cancelled);
+            return;
+          }
+
+          if (sub === 'branch') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(
+              body,
+              new Set([
+                'genomeId',
+                'parentGenomeId',
+                'seed',
+                'mode',
+                'budgetPreset',
+                'datasetId',
+                'idempotencyKey',
+              ]),
+              'POST /runs/:id/branch',
+            );
+            const branched = svc.runner.branchFromRun(runId, body);
+            sendJson(res, branched.replayed ? 200 : 202, branched);
+            return;
+          }
+
+          if (sub === 'candidates') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(
+              body,
+              new Set(['genomeId']),
+              'POST /runs/:id/candidates',
+            );
+            const candidate = evaluateAndCreateCandidate({
+              store: svc.store,
+              getRiskHalted,
+              getWorkspaceDbPath,
+              runId,
+              genomeId: body.genomeId,
+            });
+            sendJson(res, 200, { candidate });
+            return;
+          }
+        }
+
+        // 6. GET / POST /api/research/genomes
+        if (segments.length === 1 && segments[0] === 'genomes') {
+          if (method === 'GET') {
+            const q = parseStrictQuery(
+              rawUrl,
+              new Set(['stage', 'lineageId', 'family', 'limit']),
+            );
+            const limit = parseOptionalIntParam(q.get('limit'), 'limit', 1, 200);
+            const rawStage = q.get('stage');
+            let stage: PromotionStage | undefined;
+            if (rawStage !== null) {
+              if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(rawStage)) {
+                throw new ResearchHttpError(
+                  400,
+                  'INVALID_STAGE',
+                  '허용되지 않는 stage 필터입니다.',
+                );
+              }
+              stage = rawStage as PromotionStage;
+            }
+            const rawLineage = q.get('lineageId');
+            const lineageId =
+              rawLineage !== null ? assertSafeIdentifier(rawLineage, 'lineageId', 80) : undefined;
+            const rawFamily = q.get('family');
+            let family: StrategyFamily | undefined;
+            if (rawFamily !== null) {
+              if (!ALLOWED_FAMILIES.has(rawFamily)) {
+                throw new ResearchHttpError(400, 'INVALID_FAMILY', '허용되지 않는 family 필터입니다.');
+              }
+              family = rawFamily as StrategyFamily;
+            }
+            sendJson(res, 200, {
+              genomes: svc.store.listGenomes({ stage, lineageId, family, limit }),
+            });
+            return;
+          }
+
+          parseStrictQuery(rawUrl, new Set());
+          const body = await readStrictJsonBody(req);
+          assertAllowedObjectKeys(
+            body,
+            new Set(['genome', 'parentGenomeId', 'lineageId']),
+            'POST /api/research/genomes',
+          );
+          if (!isPlainObject(body.genome)) {
+            throw new ResearchHttpError(400, 'INVALID_GENOME', 'genome 필드가 필요합니다.');
+          }
+          const parentGenomeId =
+            body.parentGenomeId === undefined || body.parentGenomeId === null
+              ? undefined
+              : assertSafeIdentifier(body.parentGenomeId, 'parentGenomeId', 80);
+          const lineageId =
+            body.lineageId === undefined
+              ? undefined
+              : assertSafeIdentifier(body.lineageId, 'lineageId', 80);
+
+          const saved = svc.store.saveGenome({
+            rawGenome: body.genome,
+            parentGenomeId,
+            lineageId,
+          });
+          sendJson(res, 200, { genome: saved });
+          return;
+        }
+
+        // 7. GET /api/research/genomes/:id
+        if (segments.length === 2 && segments[0] === 'genomes') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const genomeId = assertSafeIdentifier(segments[1], 'genomeId', 80);
+          const genome = svc.store.getGenomeOrThrow(genomeId);
+          const children = svc.store.listChildGenomes(genomeId);
+          sendJson(res, 200, { genome, children });
+          return;
+        }
+
+        // 8. GET /api/research/ablation/:genomeId
+        if (segments.length === 2 && segments[0] === 'ablation') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const genomeId = assertSafeIdentifier(segments[1], 'genomeId', 80);
+          const rec = svc.store.getGenomeOrThrow(genomeId);
+
+          let ablation = rec.ablation;
+          if (!ablation) {
+            const synth = loadSyntheticBenchmarkDataset().universe!;
+            const availCodes = new Set(synth.assets.map((a) => a.code));
+            const requiredCodes = collectRequiredGenomeCodes(rec.genome);
+            const missingCodes = requiredCodes.filter((c) => !availCodes.has(c));
+            if (missingCodes.length > 0) {
+              throw new ResearchHttpError(
+                422,
+                'DATASET_UNIVERSE_MISMATCH',
+                `미채점 게놈(${genomeId})의 대상 종목(${missingCodes.join(', ')})이 기본 합성 벤치마크 유니버스에 포함되어 있지 않습니다.`,
+                {
+                  errorCode: 'DATASET_UNIVERSE_MISMATCH',
+                  genomeId,
+                  missingCodes,
+                },
+              );
+            }
+
+            const totalBars = synth.dates.length;
+            const holdoutBars = Math.max(25, Math.floor(totalBars * 0.2));
+            const holdoutStart = totalBars - holdoutBars;
+            const warmup = Math.max(
+              genomeWarmup(rec.genome),
+              genomeWarmup({ ...rec.genome, risk: DEFAULT_MANUAL_PRESET_RISK }),
+            );
+            const prefix = Math.max(0, holdoutStart - warmup - 1);
+            const slice = sliceUniverseByIndex(synth, prefix, totalBars);
+            const nCum = Math.max(1, svc.store.countCumulativeTrials());
+            ablation = runPairedAblation({
+              universe: slice,
+              baseGenome: rec.genome,
+              manualPresetRisk: DEFAULT_MANUAL_PRESET_RISK,
+              evolvedRisk: rec.genome.risk,
+              initialCapital: 100_000_000,
+              friction: DEFAULT_FRICTION_CONFIG,
+              seed: `ablation-view::${genomeId}`,
+              bootstrapB: 50,
+              nBudget: 1,
+              nCumulative: nCum,
+              evalStartIndex: holdoutStart - prefix,
+            });
+            svc.store.saveGenomeAblation(genomeId, ablation);
+          }
+
+          sendJson(res, 200, {
+            genomeId: rec.genomeId,
+            ablation,
+            guardrailEvidence: rec.guardrailEvidence ?? [],
+          });
+          return;
+        }
+
+        // 9. GET /api/research/arena
+        if (segments.length === 1 && segments[0] === 'arena') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          const q = parseStrictQuery(rawUrl, new Set(['limit', 'state']));
+          const limit = parseOptionalIntParam(q.get('limit'), 'limit', 1, 100);
+          const rawState = q.get('state');
+          let state: ArenaSessionState | undefined;
+          if (rawState !== null) {
+            if (!(ARENA_SESSION_STATES as readonly string[]).includes(rawState)) {
+              throw new ResearchHttpError(400, 'INVALID_ARENA_STATE', '유효하지 않은 state 필터입니다.');
+            }
+            state = rawState as ArenaSessionState;
+          }
+          sendJson(res, 200, {
+            sessions: svc.store.listArenaSessions({ limit, state }),
+          });
+          return;
+        }
+
+        // 10. POST /api/research/arena/start & GET /api/research/arena/:id
+        if (segments.length === 2 && segments[0] === 'arena') {
+          if (segments[1] === 'start') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(
+              body,
+              new Set(['genomeIds', 'datasetId', 'speedMode', 'haltAtBarIndex']),
+              'POST /api/research/arena/start',
+            );
+            const arena = svc.arena.startArena(body);
+            sendJson(res, 200, { arena });
+            return;
+          }
+
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const arenaId = assertSafeIdentifier(segments[1], 'arenaId', 80);
+          const arena = svc.store.getArenaSessionOrThrow(arenaId);
+          sendJson(res, 200, { arena });
+          return;
+        }
+
+        // 11. POST /api/research/arena/:id/step & POST /api/research/arena/:id/cancel
+        if (segments.length === 3 && segments[0] === 'arena') {
+          const arenaId = assertSafeIdentifier(segments[1], 'arenaId', 80);
+          const sub = segments[2];
+
+          if (sub === 'step') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(
+              body,
+              new Set(['bars', 'expectedRevision', 'haltAtBarIndex']),
+              'POST /api/research/arena/:id/step',
+            );
+            const arena = svc.arena.stepArena(arenaId, body);
+            sendJson(res, 200, { arena });
+            return;
+          }
+
+          if (sub === 'cancel') {
+            if (method !== 'POST') {
+              sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'POST 요청만 허용됩니다.' });
+              return;
+            }
+            parseStrictQuery(rawUrl, new Set());
+            const body = await readStrictJsonBody(req);
+            assertAllowedObjectKeys(
+              body,
+              new Set(['expectedRevision']),
+              'POST /api/research/arena/:id/cancel',
+            );
+            const expectedRevision = parseOptionalExpectedRevision(body);
+            const cancelled = svc.arena.cancelArena(arenaId, expectedRevision);
+            sendJson(res, 200, cancelled);
+            return;
+          }
+        }
+
+        // 12. GET /api/research/candidates
+        if (segments.length === 1 && segments[0] === 'candidates') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          const q = parseStrictQuery(rawUrl, new Set(['limit', 'eligible']));
+          const limit = parseOptionalIntParam(q.get('limit'), 'limit', 1, 100);
+          const rawEligible = q.get('eligible');
+          let eligible: boolean | undefined;
+          if (rawEligible !== null) {
+            if (rawEligible !== 'true' && rawEligible !== 'false') {
+              throw new ResearchHttpError(
+                400,
+                'INVALID_QUERY',
+                "eligible 파라미터는 'true' 또는 'false'여야 합니다.",
+              );
+            }
+            eligible = rawEligible === 'true';
+          }
+          sendJson(res, 200, {
+            candidates: svc.store.listCandidates({ limit, eligible }),
+          });
+          return;
+        }
+
+        // 13. GET /api/research/rsi-runs
+        if (segments.length === 1 && segments[0] === 'rsi-runs') {
+          if (method !== 'GET') {
+            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const runs = readLocalRsiRuns({ rsiDir: mergedOptions.rsiDir });
+          sendJson(res, 200, { runs });
+          return;
+        }
+
+        sendJson(res, 404, {
+          code: 'RESEARCH_ROUTE_NOT_FOUND',
+          error: '지원하지 않는 연구 API 경로입니다.',
+        });
+      } catch (err) {
+        if (err instanceof ResearchHttpError) {
+          sendJson(res, err.status, {
+            code: err.code,
+            error: err.message,
+            ...(err.details ?? {}),
+          });
+          return;
+        }
+        sendJson(res, 500, {
+          code: 'RESEARCH_INTERNAL_ERROR',
+          error: '연구 요청 처리 중 내부 오류가 발생했습니다.',
+        });
+      }
+    },
+  };
+}
