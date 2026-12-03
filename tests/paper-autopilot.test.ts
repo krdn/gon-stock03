@@ -4724,3 +4724,236 @@ test('R4-5 (Opus m-R3-2 + N-7): 미체결 지정가 매도 잔량이 있는 종�
     hTx.cleanup();
   }
 });
+
+// ============================================================================
+// 30. [R5-1: Astra R4 Blocker 1] 당일 체결 0건인 구 R2 단독 래치 계좌 장중 무장 및 재무장 차단
+// ============================================================================
+
+test('R5-1 (Astra R4 Blocker 1): 당일 로컬·브로커 체결이 0건이고 검증 개장 자산 후보가 없는 계좌에 구 R2 단독 래치(autopilot_loss_latch만 존재, autopilot_baseline_state 부재)만 주입한 뒤 2026-12-03 10:30 KST 무장 및 재무장 시 baselineUnverified=true·ledgerBuyAllowed=false가 영속 유지되고 모의 매수 POST가 0건이다', async () => {
+  const h = createMockAutopilotHarness({
+    initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
+  });
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+  h.mockState.brokerOrders = [];
+
+  const acct = h.kis.accountFingerprint();
+  assert.equal(h.store.paperOrders().length, 0);
+  assert.equal(h.store.verifiedPreOpenMorningEquity(acct, '2026-12-03'), null);
+  assert.equal(h.store.latestPriorAutopilotDailyClose(acct, '2026-12-03'), null);
+
+  // 구 R2 단독 래치 모사: autopilot_loss_latch 행만 존재하고 autopilot_baseline_state 행은 부재
+  h.store.observeAutopilotLossLatch(
+    acct,
+    '2026-12-03',
+    9_900_000,
+    300_000,
+    '2026-12-03T01:20:00.000Z',
+    true,
+    9_900_000,
+  );
+  assert.notEqual(h.store.autopilotLossLatch(acct, '2026-12-03'), null);
+  assert.equal(h.store.autopilotBaselineState(acct, '2026-12-03'), null);
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const rt = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
+  const mkt = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, mkt, () => false);
+  const ap = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime: rt,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    // 무장 전 읽기 전용 스냅샷에서도 단독 래치 미검증으로 매수 차단 투영 확인
+    assert.equal(ap.snapshot().effectiveLimits.ledgerBuyAllowed, false);
+
+    // 1) 10:30 KST 최초 무장 -> 당일 체결 0건이어도 unverified=1(sticky) 저장 및 매수 차단
+    const snap1 = await ap.arm({});
+    assert.equal(h.store.autopilotBaselineState(acct, '2026-12-03')?.unverified, true);
+    assert.equal(h.store.isAutopilotBaselineUnverified(acct, '2026-12-03'), true);
+    assert.equal(snap1.effectiveLimits.ledgerBuyAllowed, false);
+
+    const ws1 = h.sockets.at(-1)!;
+    ws1.emit('open');
+    ws1.acknowledgeAll(snap1.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ap.snapshot().phase, 'live_ws');
+    assert.match(ap.snapshot().message, /baselineUnverified/);
+
+    h.setNow(Date.parse('2026-12-03T10:30:02+09:00'));
+    ws1.frame(buildWsPriceFrame('005930', 74_000, 15, '103001', '20261203'));
+    await new Promise((r) => setTimeout(r, 50));
+    await ap.flushQueue();
+
+    assert.equal(
+      h.submittedOrders.filter((o) => o.tr === 'VTTC0012U').length,
+      0,
+      '구 R2 단독 래치 계좌는 당일 체결이 0건이어도 매수 POST가 0건이어야 한다',
+    );
+    assert.equal(h.submittedOrders.length, 0);
+
+    // 2) disarm -> arm 재무장 후에도 sticky unverified=1 및 매수 POST 0건 유지 확인
+    ap.disarm({ reason: '구 R2 단독 래치 재무장 검증' });
+    h.setNow(Date.parse('2026-12-03T10:35:00+09:00'));
+    const snap2 = await ap.arm({});
+    assert.equal(h.store.autopilotBaselineState(acct, '2026-12-03')?.unverified, true);
+    assert.equal(h.store.isAutopilotBaselineUnverified(acct, '2026-12-03'), true);
+    assert.equal(snap2.effectiveLimits.ledgerBuyAllowed, false);
+
+    const ws2 = h.sockets.at(-1)!;
+    ws2.emit('open');
+    ws2.acknowledgeAll(snap2.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(ap.snapshot().message, /baselineUnverified/);
+
+    h.setNow(Date.parse('2026-12-03T10:35:02+09:00'));
+    ws2.frame(buildWsPriceFrame('005930', 74_500, 20, '103501', '20261203'));
+    await new Promise((r) => setTimeout(r, 50));
+    await ap.flushQueue();
+
+    assert.equal(
+      h.submittedOrders.filter((o) => o.tr === 'VTTC0012U').length,
+      0,
+      '재무장 후에도 baselineUnverified가 sticky 유지되어 매수 POST가 0건이어야 한다',
+    );
+    assert.equal(h.submittedOrders.length, 0);
+  } finally {
+    ap.close();
+    rt.stop(true);
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 31. [R5-2: Astra R4 Major 1] morning_reports 당일 00:00 KST 이전 과거 createdAt 기각
+// ============================================================================
+
+test('R5-2 (Astra R4 Major 1): 당일 체결이 있는 계좌에 day=2026-12-03이나 createdAt=2026-11-20T08:20:00+09:00(과거 시각)인 morning_reports 행을 주입하면 이를 기각하고 2026-12-03 10:30 KST 무장 시 baselineUnverified=true·ledgerBuyAllowed=false로 모의 매수 POST가 0건이다', async () => {
+  const makeReport = (id: string, day: string, createdAt: string, equity: number) => ({
+    id,
+    day,
+    createdAt,
+    cutoff: createdAt,
+    cash: equity,
+    equity,
+    holdings: [],
+    conclusion: '검증 경계 테스트 보고서',
+    exposureComplete: true,
+    universe: 1,
+    evaluated: 1,
+    watch: [],
+    candidates: [],
+    retainedCash: equity,
+    dailyLoss: 300_000,
+    indicators: [],
+    news: [],
+    gaps: [],
+    approvalBlocked: false,
+    approvalBlockReasons: [],
+    approvedAt: null,
+  });
+
+  // 1) KST 구간 [day 00:00:00.000 +09:00, day 09:00:00.000 +09:00) 경계 단위 단언
+  const boundaryStore = new Store(':memory:');
+  try {
+    boundaryStore.saveMorning('acct-b', makeReport('r-prev-ms', '2026-12-03', '2026-12-02T23:59:59.999+09:00', 11_000_000));
+    boundaryStore.saveMorning('acct-b', makeReport('r-open-exact', '2026-12-03', '2026-12-03T09:00:00.000+09:00', 11_200_000));
+    boundaryStore.saveMorning('acct-b', makeReport('r-bad-ts', '2026-12-03', 'not-a-timestamp', 11_500_000));
+    assert.equal(
+      boundaryStore.verifiedPreOpenMorningEquity('acct-b', '2026-12-03'),
+      null,
+      '당일 00:00 KST 미만·09:00 KST 이상·파싱 불능 createdAt은 모두 기각되어야 한다',
+    );
+
+    boundaryStore.saveMorning('acct-b', makeReport('r-start-exact', '2026-12-03', '2026-12-03T00:00:00.000+09:00', 10_300_000));
+    assert.equal(
+      boundaryStore.verifiedPreOpenMorningEquity('acct-b', '2026-12-03'),
+      10_300_000,
+      '정확히 당일 00:00:00.000 KST 생성 보고서는 유효 후보로 인정되어야 한다',
+    );
+  } finally {
+    boundaryStore.close();
+  }
+
+  // 2) E2E 통합 시나리오: day='2026-12-03', createdAt='2026-11-20T08:20:00+09:00' 과거 보고서 주입 + 당일 체결 존재
+  const h = createMockAutopilotHarness({
+    initialNow: Date.parse('2026-12-03T10:30:00+09:00'),
+  });
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261203');
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const acct = h.kis.accountFingerprint();
+  h.store.saveMorning(acct, makeReport('morning-stale-created-at', '2026-12-03', '2026-11-20T08:20:00+09:00', 10_500_000));
+  assert.equal(
+    h.store.verifiedPreOpenMorningEquity(acct, '2026-12-03'),
+    null,
+    '과거 날짜(2026-11-20)에 생성된 morning_reports는 day=2026-12-03이어도 즉시 기각되어야 한다',
+  );
+
+  h.mockState.brokerOrders = [
+    {
+      odno: '00085002',
+      ord_dt: '20261203',
+      pdno: '035420',
+      prdt_name: 'NAVER',
+      sll_buy_dvsn_cd: '01',
+      ord_qty: '2',
+      ord_unpr: '182000',
+      ord_dvsn_cd: '00',
+      tot_ccld_qty: '2',
+      rmn_qty: '0',
+      cncl_yn: 'N',
+      ord_gno_brno: '01234',
+    },
+  ];
+
+  const paper = new PaperBroker(h.store, h.kis);
+  const rt = new Realtime(h.store, paper, h.rtConfig, h.connect, h.now);
+  const mkt = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, mkt, () => false);
+  const ap = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime: rt,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    const snap = await ap.arm({});
+    assert.equal(h.store.autopilotBaselineState(acct, '2026-12-03')?.unverified, true);
+    assert.equal(h.store.isAutopilotBaselineUnverified(acct, '2026-12-03'), true);
+    assert.equal(snap.effectiveLimits.ledgerBuyAllowed, false);
+
+    const ws = h.sockets.at(-1)!;
+    ws.emit('open');
+    ws.acknowledgeAll(snap.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ap.snapshot().phase, 'live_ws');
+    assert.match(ap.snapshot().message, /baselineUnverified/);
+
+    h.setNow(Date.parse('2026-12-03T10:30:02+09:00'));
+    ws.frame(buildWsPriceFrame('005930', 74_000, 15, '103001', '20261203'));
+    await new Promise((r) => setTimeout(r, 50));
+    await ap.flushQueue();
+
+    assert.equal(
+      h.submittedOrders.filter((o) => o.tr === 'VTTC0012U').length,
+      0,
+      '과거 createdAt 보고서가 기각되어 baselineUnverified로 모의 매수 POST가 0건이어야 한다',
+    );
+    assert.equal(h.submittedOrders.length, 0);
+  } finally {
+    ap.close();
+    rt.stop(true);
+    h.cleanup();
+  }
+});

@@ -237,12 +237,20 @@ export class Store {
     return row ? { ...JSON.parse(String(row.body)), approvedAt: row.approved } : null;
   }
   /**
-   * 당일(`day`) `09:00:00 KST` 이전(장전)에 생성된 것이 타임스탬프(`createdAt`)로 입증된
-   * `morning_reports` 행들의 유효 평가자산(`equity > 0`) 중 최댓값을 반환한다.
+   * 당일(`day`) KST 구간 `[day 00:00:00.000 +09:00, day 09:00:00.000 +09:00)` 안(장전)에
+   * 생성된 것이 타임스탬프(`createdAt`)로 입증된 `morning_reports` 행들의 유효 평가자산(`equity > 0`) 중 최댓값을 반환한다.
    */
   verifiedPreOpenMorningEquity(account: string, day: string): number | null {
-    const preOpenCutoffMs = Date.parse(`${day}T09:00:00+09:00`);
-    if (!Number.isFinite(preOpenCutoffMs)) return null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+    const dayStartKstMs = Date.parse(`${day}T00:00:00.000+09:00`);
+    const dayOpenKstMs = Date.parse(`${day}T09:00:00.000+09:00`);
+    if (
+      !Number.isFinite(dayStartKstMs) ||
+      !Number.isFinite(dayOpenKstMs) ||
+      new Date(dayStartKstMs + 9 * 3_600_000).toISOString().slice(0, 10) !== day
+    ) {
+      return null;
+    }
     const rows = this.db
       .prepare('SELECT body FROM morning_reports WHERE account=? AND day=? ORDER BY rowid DESC')
       .all(account, day);
@@ -251,8 +259,11 @@ export class Store {
       try {
         const parsed = JSON.parse(String(row.body)) as Partial<MorningReport>;
         if (parsed.day !== day || typeof parsed.createdAt !== 'string') continue;
-        const createdMs = Date.parse(parsed.createdAt);
-        if (!Number.isFinite(createdMs) || createdMs >= preOpenCutoffMs) continue;
+        if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(parsed.createdAt.trim())) continue;
+        const tsMs = Date.parse(parsed.createdAt);
+        if (!Number.isFinite(tsMs) || tsMs < dayStartKstMs || tsMs >= dayOpenKstMs) continue;
+        const tsKstDay = new Date(tsMs + 9 * 3_600_000).toISOString().slice(0, 10);
+        if (tsKstDay !== day) continue;
         if (
           Array.isArray(parsed.approvalBlockReasons) &&
           parsed.approvalBlockReasons.includes(AFTER_OPEN_BLOCK_REASON)
