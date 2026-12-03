@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { KisClient, koreaDate } from '../server/kis.ts';
 import { paperOrderInput, orderInput, paperLedgerSchema } from '../shared/contracts.ts';
-import { PaperBroker, paperApprovalSchema } from '../server/paper.ts';
+import { PaperBroker, paperApprovalSchema, preparedApprovalSchema, type PaperApproval } from '../server/paper.ts';
 import { onceTerms, type TradingTerms } from '../shared/trading-plan.ts';
 import { approvalBinding, defaultOncePolicy, defaultStrategyPolicy, oncePolicy } from '../shared/trading-policy.ts';
-import type { StrategyContract } from '../server/strategy-contract.ts';
+import { strategyContractSchema, type StrategyContract } from '../server/strategy-contract.ts';
 import { activeTerms, fixTradingDraft, readPreparedRun, saveTradingDraft } from '../server/trading-plans.ts';
 import { Store } from '../server/store.ts';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -2364,6 +2364,370 @@ test('R6: (1) 공지 미고정 전략 계약의 런타임 KRX_EXCHANGE_NOTICE �
       janRunStore.close();
       fJan.store.close();
       fStrat.store.close();
+    }
+  } finally {
+    t.mock.timers.reset();
+    rmSync(dir, { recursive: true, force: true });
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
+});
+
+test('R7: (1) env 고정 승인의 exchangeNoticeOrigin 변조/삭제 시 approvalBinding 불일치 차단, (2) 일반 평일 승인의 최상위 exchangeNotice 주입 차단, (3) 레거시/UI 승인의 origin/main 바이트 동일 바인딩을 검증한다', async (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  const dir = mkdtempSync(join(tmpdir(), 'r7-clincher-'));
+  try {
+    const csatDate = '2027-11-18';
+    const normalDate = '2027-11-17';
+    const csat1530 = {
+      date: csatDate,
+      open: '10:00',
+      close: '15:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat-1530.htm',
+    };
+    const csat1630 = {
+      date: csatDate,
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat-1630.htm',
+    };
+    const normalFake1630 = {
+      date: normalDate,
+      open: '10:00',
+      close: '16:30',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/fake-normal-1630.htm',
+    };
+
+    const seedFreshMaster = (targetStore: Store) => {
+      targetStore.saveMasters([
+        {
+          exchange: 'KOSPI',
+          source: 'fixture',
+          collectedAt: new Date().toISOString(),
+          sha256: 'a'.repeat(64),
+          rows: [
+            {
+              code: '005930',
+              name: '삼성전자',
+              isin: 'KR7005930003',
+              kind: 'stock',
+              exchange: 'KOSPI',
+              group: 'ST',
+              tradingHalted: false,
+              liquidation: false,
+            },
+          ],
+        },
+      ]);
+    };
+
+    // ------------------------------------------------------------------------
+    // [1] env 2027-11-18 10:00~15:30으로 고정한 승인에서 exchangeNoticeOrigin을 'env' → 'policy' 변조 또는 삭제한 뒤
+    //     env 10:00~16:30 하에서 10:30 실행/재개 시 approvalBinding 불일치로 차단(모의 POST 0건 · paper_orders 0건)
+    // ------------------------------------------------------------------------
+    t.mock.timers.enable({ apis: ['Date'], now: new Date(`${csatDate}T09:20:00+09:00`) });
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(csat1530);
+
+    const fEnv = fixture('success', 0, undefined, join(dir, 'env-source.sqlite'));
+    Object.assign(fEnv.response, {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      quoteFields: { stck_shrn_iscd: '005930', sltr_yn: 'N' },
+    });
+    seedFreshMaster(fEnv.store);
+
+    const envDraft = saveTradingDraft(fEnv.store, {
+      expectedId: null,
+      terms: {
+        kind: 'once',
+        date: csatDate,
+        code: '005930',
+        orderType: 'limit',
+        maxQty: 1,
+        maxAmount: 150_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: {
+          ...defaultOncePolicy(csatDate),
+          exchangeNotice: undefined,
+          session: { open: '09:00', close: '16:30' },
+        },
+      },
+    }).draft;
+    const envPinned = fixTradingDraft(fEnv.store, fEnv.client, { kind: 'once', expectedId: envDraft.id }).draft;
+    const envManifest = join(
+      dir,
+      'trading-runs',
+      `approval-${envDraft.id}`,
+      `approval-${envPinned.runId}.json`,
+    );
+
+    const envPrepared = readPreparedRun(envManifest, 'once');
+    assert.ok('requestId' in envPrepared.config && 'policy' in envPrepared.config && envPrepared.config.policy);
+    assert.equal(envPrepared.config.exchangeNoticeOrigin, 'env');
+    assert.ok(approvalBinding(envPrepared.config)!.includes('"exchangeNoticeOrigin":"env"'));
+
+    // env를 10:00~16:30으로 바꾸고 10:30 KST로 이동한 뒤, exchangeNoticeOrigin을 'policy'로 변조하거나 삭제해 시도
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(csat1630);
+    t.mock.timers.setTime(new Date(`${csatDate}T10:30:00+09:00`).getTime());
+
+    const origEnvBytes = readFileSync(envManifest, 'utf8');
+    for (const mutatedOrigin of ['policy', undefined] as const) {
+      try {
+        const parsed = JSON.parse(origEnvBytes);
+        if (mutatedOrigin === undefined) delete parsed.config.exchangeNoticeOrigin;
+        else parsed.config.exchangeNoticeOrigin = mutatedOrigin;
+        writeFileSync(envManifest, JSON.stringify(parsed) + '\n', { mode: 0o600 });
+
+        // (a) readPreparedRun 단계에서 원장 바인딩 불일치로 즉시 차단
+        assert.throws(() => readPreparedRun(envManifest, 'once'), /고정 시 준비한 승인 원장이 아닙니다/);
+
+        // (b) readPreparedRun을 우회해 직접 PaperBroker에 변조된 config를 전달해도 configurePaperRun 바인딩 대조에서 차단
+        const directStore = new Store(envPrepared.path);
+        try {
+          assert.throws(
+            () => new PaperBroker(directStore, fEnv.client, parsed.config as PaperApproval),
+            /저장된 1회 승인과 실행 설정이 다릅니다/,
+          );
+          assert.equal(fEnv.count(), 0);
+          assert.equal(directStore.paperOrders().length, 0);
+        } finally {
+          directStore.close();
+        }
+      } finally {
+        writeFileSync(envManifest, origEnvBytes, { mode: 0o600 });
+      }
+    }
+
+    // policy.exchangeNotice가 없는데 exchangeNoticeOrigin이 지정된 비정상 조합도 스키마 및 바인딩에서 거부
+    assert.equal(
+      preparedApprovalSchema.safeParse({
+        ...envPrepared.config,
+        policy: { ...envPrepared.config.policy, exchangeNotice: undefined },
+        exchangeNoticeOrigin: 'policy',
+      }).success,
+      false,
+    );
+    assert.equal(
+      strategyContractSchema.safeParse({
+        contractId: randomUUID(),
+        ledgerPath: join(dir, 'invalid-strat.sqlite'),
+        accountFingerprint: fEnv.client.accountFingerprint(),
+        strategyId: 's',
+        revision: 1,
+        code: '005930',
+        fast: 2,
+        slow: 3,
+        qty: 1,
+        startsAt: '2027-11-17T09:00:00+09:00',
+        endsAt: '2027-11-17T15:00:00+09:00',
+        maxOrderAmount: 100_000,
+        maxAttempts: 1,
+        maxTotalAmount: 100_000,
+        sellPolicy: 'account',
+        policy: { ...defaultStrategyPolicy(), exchangeNotice: undefined },
+        exchangeNoticeOrigin: 'env',
+      }).success,
+      false,
+    );
+    assert.throws(
+      () =>
+        approvalBinding({
+          ledgerPath: join(dir, 'invalid.sqlite'),
+          accountFingerprint: fEnv.client.accountFingerprint(),
+          assetKind: 'stock',
+          policy: { ...defaultOncePolicy(normalDate), exchangeNotice: undefined },
+          exchangeNoticeOrigin: 'env',
+        }),
+      /특별 개장일 공지 없이 출처를 지정할 수 없습니다/,
+    );
+    fEnv.store.close();
+
+    // ------------------------------------------------------------------------
+    // [2] 공지 없이 고정한 일반 평일(2027-11-17) 승인에 최상위 exchangeNotice: 10:00~16:30을 주입해도
+    //     스키마에서 거부되며 15:45 실제 submit은 모의 POST 0건 · paper_orders 0건으로 차단됨!
+    // ------------------------------------------------------------------------
+    delete process.env.KRX_EXCHANGE_NOTICE;
+    t.mock.timers.setTime(new Date(`${normalDate}T09:30:00+09:00`).getTime());
+
+    const fNorm = fixture('success', 0, undefined, join(dir, 'norm-source.sqlite'));
+    Object.assign(fNorm.response, {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      quoteFields: { stck_shrn_iscd: '005930', sltr_yn: 'N' },
+    });
+    seedFreshMaster(fNorm.store);
+
+    const normDraft = saveTradingDraft(fNorm.store, {
+      expectedId: null,
+      terms: {
+        kind: 'once',
+        date: normalDate,
+        code: '005930',
+        orderType: 'limit',
+        maxQty: 1,
+        maxAmount: 150_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: {
+          ...defaultOncePolicy(normalDate),
+          exchangeNotice: undefined,
+          session: { open: '09:00', close: '23:59' },
+        },
+      },
+    }).draft;
+    const normPinned = fixTradingDraft(fNorm.store, fNorm.client, { kind: 'once', expectedId: normDraft.id }).draft;
+    const normManifest = join(
+      dir,
+      'trading-runs',
+      `approval-${normDraft.id}`,
+      `approval-${normPinned.runId}.json`,
+    );
+    const normPrepared = readPreparedRun(normManifest, 'once');
+    assert.ok('requestId' in normPrepared.config);
+
+    // 레거시 paperApprovalSchema와 configuredApproval 모두 최상위 exchangeNotice 주입을 엄격 거부(.strict())
+    assert.equal(
+      paperApprovalSchema.safeParse({
+        date: normalDate,
+        requestId: randomUUID(),
+        code: '005930',
+        exchangeNotice: normalFake1630,
+      }).success,
+      false,
+    );
+    assert.equal(
+      preparedApprovalSchema.safeParse({
+        ...normPrepared.config,
+        exchangeNotice: normalFake1630,
+      }).success,
+      false,
+    );
+
+    const normRunStore = new Store(normPrepared.path);
+    try {
+      assert.throws(
+        () =>
+          new PaperBroker(normRunStore, fNorm.client, {
+            ...normPrepared.config,
+            exchangeNotice: normalFake1630,
+          } as unknown as PaperApproval),
+      );
+
+      // 정상 평일 승인 설정으로 15:45 KST에 실제 submit 호출 시 평시 정규장(15:30 마감) 밖이므로 모의 POST 0건 · paper_orders 0건 차단
+      t.mock.timers.setTime(new Date(`${normalDate}T15:45:00+09:00`).getTime());
+      const normBroker = new PaperBroker(
+        normRunStore,
+        fNorm.client,
+        normPrepared.config,
+        undefined,
+        normPrepared.checkInstrument,
+      );
+      await assert.rejects(
+        normBroker.submit({
+          requestId: normPrepared.config.requestId,
+          code: '005930',
+          side: 'buy',
+          qty: 1,
+          price: 70_000,
+        }),
+        /시간창 밖/,
+      );
+      assert.equal(fNorm.count(), 0);
+      assert.equal(fNorm.requests.length, 0);
+      assert.equal(normRunStore.paperOrders().length, 0);
+    } finally {
+      normRunStore.close();
+      fNorm.store.close();
+    }
+
+    // ------------------------------------------------------------------------
+    // [3] 레거시 policy.exchangeNotice 승인(exchangeNoticeOrigin 없음) 및 UI('policy') 승인의 approvalBinding이
+    //     origin/main과 바이트 단위로 100% 동일하며 재개·주문이 정상 통과함!
+    // ------------------------------------------------------------------------
+    t.mock.timers.setTime(new Date(`${csatDate}T10:30:00+09:00`).getTime());
+    const fLeg = fixture('success', 0, undefined, join(dir, 'leg-source.sqlite'));
+    Object.assign(fLeg.response, {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      quoteFields: { stck_shrn_iscd: '005930', sltr_yn: 'N' },
+    });
+    seedFreshMaster(fLeg.store);
+
+    const uiDraft = saveTradingDraft(fLeg.store, {
+      expectedId: null,
+      terms: {
+        kind: 'once',
+        date: csatDate,
+        code: '005930',
+        orderType: 'limit',
+        maxQty: 1,
+        maxAmount: 150_000,
+        allowExistingHolding: false,
+        cancelProbe: false,
+        policy: {
+          ...defaultOncePolicy(csatDate),
+          exchangeNotice: csat1630,
+          session: { open: '10:00', close: '16:30' },
+        },
+      },
+    }).draft;
+    const uiPinned = fixTradingDraft(fLeg.store, fLeg.client, { kind: 'once', expectedId: uiDraft.id }).draft;
+    const uiManifest = join(
+      dir,
+      'trading-runs',
+      `approval-${uiDraft.id}`,
+      `approval-${uiPinned.runId}.json`,
+    );
+    const uiPrepared = readPreparedRun(uiManifest, 'once');
+    assert.ok('requestId' in uiPrepared.config && 'policy' in uiPrepared.config && uiPrepared.config.policy);
+    assert.equal(uiPrepared.config.exchangeNoticeOrigin, 'policy');
+
+    const originMainBinding = JSON.stringify([
+      uiPrepared.config.ledgerPath,
+      uiPrepared.config.accountFingerprint,
+      false,
+      'settings-v2',
+      'stock',
+      oncePolicy.parse(uiPrepared.config.policy),
+    ]);
+    assert.equal(approvalBinding(uiPrepared.config), originMainBinding);
+
+    // exchangeNoticeOrigin 필드가 없는 업그레이드 전 레거시 매니페스트로 변환해도 바이트 단위 바인딩 100% 일치 및 재개 통과
+    const legJson = JSON.parse(readFileSync(uiManifest, 'utf8'));
+    delete legJson.config.exchangeNoticeOrigin;
+    writeFileSync(uiManifest, JSON.stringify(legJson) + '\n', { mode: 0o600 });
+    assert.equal(approvalBinding(legJson.config), originMainBinding);
+
+    const legReopened = readPreparedRun(uiManifest, 'once');
+    assert.ok('requestId' in legReopened.config);
+    const legRunStore = new Store(legReopened.path);
+    try {
+      const legBroker = new PaperBroker(
+        legRunStore,
+        fLeg.client,
+        legReopened.config,
+        undefined,
+        legReopened.checkInstrument,
+      );
+      const legOrder = await legBroker.submit({
+        requestId: legReopened.config.requestId,
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(legOrder.status, 'accepted');
+      assert.equal(fLeg.count(), 1);
+    } finally {
+      legRunStore.close();
+      fLeg.store.close();
     }
   } finally {
     t.mock.timers.reset();

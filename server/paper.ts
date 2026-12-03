@@ -12,7 +12,6 @@ import {
 import {
   hasConfirmedKrxSession,
   isCalendarSnapshotFresh,
-  isoDay,
   krxSessionNotice,
   needsSessionNotice,
   resolveConfirmedKrxHours,
@@ -20,7 +19,6 @@ import {
 } from '../shared/krx-calendar.ts';
 import { seoulDay } from './morning.ts';
 import {
-  exchangeNotice,
   oncePolicy,
   sameExchangeNotice,
   sessionBounds,
@@ -47,20 +45,18 @@ import { assertStrategyTerms, strategyContractSchema, type StrategyContract } fr
 import type { Strategy } from '../shared/model.ts';
 import { z } from 'zod';
 
-export const paperApprovalSchema = z.object({ date: z.iso.date(), requestId: z.uuid(), ledgerPath: z.string().min(1).optional(), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(), cancelProbe: z.literal(true).optional(), code: z.enum(['069500', '005930']).optional(), maxQty: z.int().positive().max(MAX_ORDER_QTY).optional(), maxAmount: z.number().int().positive().max(300000).optional(), orderType: z.literal('market').optional(), allowExistingHolding: z.literal(true).optional(), exchangeNotice: exchangeNotice.optional() }).strict().refine(v => Boolean(v.ledgerPath) === Boolean(v.accountFingerprint), '한정 실행의 전용 원장과 계좌 바인딩이 필요합니다.').refine(v => !v.exchangeNotice || v.exchangeNotice.date === v.date, '고정 공지 날짜가 승인 거래일과 다릅니다.').refine(value => value.orderType !== 'market' || (value.code === '005930' && !value.cancelProbe && (value.maxQty ?? 1) === 1), '시장가는 삼성전자 매수1회·API 취소 없음 승인만 지원합니다.').refine(value => value.orderType === 'market' || (value.maxAmount ?? 100000) <= 200000, '지정가 승인 상한은 20만원입니다.');
+export const paperApprovalSchema = z.object({ date: z.iso.date(), requestId: z.uuid(), ledgerPath: z.string().min(1).optional(), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(), cancelProbe: z.literal(true).optional(), code: z.enum(['069500', '005930']).optional(), maxQty: z.int().positive().max(MAX_ORDER_QTY).optional(), maxAmount: z.number().int().positive().max(300000).optional(), orderType: z.literal('market').optional(), allowExistingHolding: z.literal(true).optional() }).strict().refine(v => Boolean(v.ledgerPath) === Boolean(v.accountFingerprint), '한정 실행의 전용 원장과 계좌 바인딩이 필요합니다.').refine(value => value.orderType !== 'market' || (value.code === '005930' && !value.cancelProbe && (value.maxQty ?? 1) === 1), '시장가는 삼성전자 매수1회·API 취소 없음 승인만 지원합니다.').refine(value => value.orderType === 'market' || (value.maxAmount ?? 100000) <= 200000, '지정가 승인 상한은 20만원입니다.');
 const configuredApproval = z.object({ ...paperApprovalSchema.shape,
   ledgerPath: z.string().min(1), accountFingerprint: z.string().regex(/^[0-9a-f]{64}$/), code: z.string().regex(/^\d{6}$/),
   maxQty: z.int().positive().max(MAX_ORDER_QTY), maxAmount: z.int().positive().max(100000000),
   assetKind: z.enum(['stock', 'etf']), policy: oncePolicy,
   exchangeNoticeOrigin: z.enum(['policy', 'env']).optional(),
 }).strict().refine(a => {
-  const pinnedNotice = a.policy.exchangeNotice ?? a.exchangeNotice;
+  const pinnedNotice = a.policy.exchangeNotice;
   return (
     a.ledgerPath !== ':memory:' &&
     (!a.exchangeNoticeOrigin || Boolean(pinnedNotice)) &&
-    (!a.exchangeNotice || a.exchangeNotice.date === a.date) &&
-    (!a.policy.exchangeNotice || a.policy.exchangeNotice.date === a.date) &&
-    (!a.exchangeNotice || !a.policy.exchangeNotice || sameExchangeNotice(a.exchangeNotice, a.policy.exchangeNotice)) &&
+    (!pinnedNotice || pinnedNotice.date === a.date) &&
     !!sessionBounds(a.date, a.policy.session, pinnedNotice) &&
     validOncePolicy(a.policy, a.orderType ?? 'limit', a.code, a.maxAmount, !!a.cancelProbe)
   );
@@ -182,8 +178,7 @@ export class PaperBroker {
     return Boolean(this.approval || this.contract);
   }
   private pinnedApprovalNotice(): ExchangeNotice | undefined {
-    if (!this.approval) return undefined;
-    return this.approval.policy?.exchangeNotice ?? this.approval.exchangeNotice;
+    return this.approval?.policy?.exchangeNotice;
   }
   pinnedRunNotice(): ExchangeNotice | undefined {
     if (this.approval) return this.pinnedApprovalNotice();
@@ -307,7 +302,6 @@ export class PaperBroker {
     const {
       ledgerPath,
       accountFingerprint,
-      exchangeNotice: _pinnedNotice,
       exchangeNoticeOrigin: _noticeOrigin,
       ...publicTerms
     } = this.approval;

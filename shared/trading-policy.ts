@@ -171,13 +171,22 @@ export function approvalBinding(a: {
   accountFingerprint?: string;
   cancelProbe?: true;
   policy?: OncePolicy;
+  exchangeNoticeOrigin?: ExchangeNoticeOrigin;
   assetKind?: 'stock' | 'etf';
   lowerLimitPrice?: number;
   krxSession?: { date: string; open: string; close: string };
 }) {
   if (!a.ledgerPath) return null;
+  if (a.exchangeNoticeOrigin && !a.policy?.exchangeNotice) {
+    throw new Error('고정된 특별 개장일 공지 없이 출처를 지정할 수 없습니다.');
+  }
   const parts: unknown[] = [a.ledgerPath, a.accountFingerprint, !!a.cancelProbe];
-  if (a.policy) parts.push('settings-v2', a.assetKind, oncePolicy.parse(a.policy));
+  if (a.policy) {
+    parts.push('settings-v2', a.assetKind, oncePolicy.parse(a.policy));
+    if (a.exchangeNoticeOrigin === 'env') {
+      parts.push({ exchangeNoticeOrigin: 'env' });
+    }
+  }
   if (a.lowerLimitPrice !== undefined) {
     if (!a.krxSession) throw new Error('하한가 후보의 KRX 세션이 필요합니다.');
     parts.push('lower-limit-v1', a.lowerLimitPrice, a.krxSession.date, a.krxSession.open, a.krxSession.close);

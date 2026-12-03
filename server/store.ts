@@ -22,7 +22,7 @@ import {
   type PaperAutopilotPositionState,
   type PaperAutopilotSignalBook,
 } from '../shared/paper-autopilot.ts';
-import { approvalBinding, type ExchangeNotice, type ExchangeNoticeOrigin, type OncePolicy } from '../shared/trading-policy.ts';
+import { approvalBinding, type ExchangeNoticeOrigin, type OncePolicy } from '../shared/trading-policy.ts';
 import type { PaperKrxSession } from './paper.ts';
 import type { PlanKind, PlanRecord } from '../shared/trading-plan.ts';
 import { DatabaseSync } from 'node:sqlite';
@@ -774,7 +774,7 @@ export class Store {
     if (!Number.isSafeInteger(amount) || amount <= 0 || amount > contract.maxOrderAmount
       || used.attempts >= contract.maxAttempts || amount > contract.maxTotalAmount - used.amount) throw new Error('전략 계약의 횟수 또는 주문대금 한도를 초과했습니다.');
   }
-  configurePaperRun(approval: { policy?: OncePolicy; exchangeNotice?: ExchangeNotice; exchangeNoticeOrigin?: ExchangeNoticeOrigin; assetKind?: 'stock' | 'etf'; lowerLimitPrice?: number; krxSession?: PaperKrxSession; ledgerPath?: string; accountFingerprint?: string; cancelProbe?: true; date: string; requestId: string; code?: string; maxQty?: number; maxAmount?: number; allowExistingHolding?: true; orderType?: 'market' }, existingOnly = false) {
+  configurePaperRun(approval: { policy?: OncePolicy; exchangeNoticeOrigin?: ExchangeNoticeOrigin; assetKind?: 'stock' | 'etf'; lowerLimitPrice?: number; krxSession?: PaperKrxSession; ledgerPath?: string; accountFingerprint?: string; cancelProbe?: true; date: string; requestId: string; code?: string; maxQty?: number; maxAmount?: number; allowExistingHolding?: true; orderType?: 'market' }, existingOnly = false) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (existingOnly && (!this.hasPaperRun() || !this.db.prepare('SELECT 1 FROM paper_run WHERE id=1').get())) {
