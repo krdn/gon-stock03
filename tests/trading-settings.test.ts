@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
-import { PaperBroker, type PaperApproval } from '../server/paper.ts';
+import { PaperBroker, preparedApprovalSchema, type PaperApproval } from '../server/paper.ts';
+import { defaultOncePolicy } from '../shared/trading-policy.ts';
 import { makeServer } from '../server/http.ts';
 import { orderHistory } from '../server/order-history.ts';
 import { activeTerms, fixTradingDraft, readPreparedRun, saveTradingDraft } from '../server/trading-plans.ts';
@@ -393,4 +394,98 @@ test('기본 SMA의 생략·비활성 필터와 빈 오버레이는 같은 레�
     assert.equal(strategyContractSchema.safeParse({...config,rule:STRATEGY_CATALOG.volatility_breakout.presets.basic}).success,false);
     assert.equal(strategyContractSchema.safeParse({...config,overlay:{volatilityParity:{volLookback:10,targetAnnualVolPct:20,maxAllocationPct:100}}}).success,false);
   } finally { f.close(); }
+});
+
+test('R4: KRX_EXCHANGE_NOTICE 환경변수만 설정된 상태에서 특수일(2027-01-04 · 2027-11-18) 설정형 1회 승인 검증이 통과하고 미설정 시 Fail-Closed 거부된다', (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  try {
+    for (const spec of [
+      {
+        date: '2027-01-04',
+        open: '10:00',
+        close: '15:30',
+        source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
+      },
+      {
+        date: '2027-11-18',
+        open: '10:00',
+        close: '16:30',
+        source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+      },
+    ]) {
+      t.mock.timers.enable({ apis: ['Date'], now: new Date(`${spec.date}T09:10:00+09:00`) });
+      const f = fixture();
+      try {
+        // policy.exchangeNotice를 비워둔 설정형 1회 승인 초안
+        const terms: TradingTerms = {
+          kind: 'once',
+          date: spec.date,
+          code: '005930',
+          orderType: 'limit',
+          maxQty: 1,
+          maxAmount: 150_000,
+          cancelProbe: false,
+          allowExistingHolding: true,
+          policy: {
+            ...defaultOncePolicy(spec.date),
+            exchangeNotice: undefined,
+            session: { open: '09:00', close: '15:30' },
+          },
+        };
+        const saved = saveTradingDraft(f.store, { expectedId: null, terms });
+
+        // 1) KRX_EXCHANGE_NOTICE 미설정 시 fixTradingDraft 및 preparedApprovalSchema 모두 Fail-Closed 거부
+        delete process.env.KRX_EXCHANGE_NOTICE;
+        assert.throws(
+          () => fixTradingDraft(f.store, f.kis, { kind: 'once', expectedId: saved.draft.id }),
+          /남은 KRX 실행 시간창/,
+        );
+        assert.equal(
+          preparedApprovalSchema.safeParse({
+            date: spec.date,
+            requestId: randomUUID(),
+            ledgerPath: join(f.dir, 'dummy.sqlite'),
+            accountFingerprint: f.kis.accountFingerprint(),
+            code: '005930',
+            maxQty: 1,
+            maxAmount: 150_000,
+            assetKind: 'stock',
+            policy: terms.policy,
+          }).success,
+          false,
+        );
+
+        // 2) KRX_EXCHANGE_NOTICE 환경변수만 설정된 상태에서는 fixTradingDraft · readPreparedRun · PaperBroker 생성이 모두 통과
+        process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(spec);
+        const fixed = fixTradingDraft(f.store, f.kis, { kind: 'once', expectedId: saved.draft.id });
+        assert.equal(fixed.draft.fixed, true);
+        const manifest = join(
+          f.dir,
+          'trading-runs',
+          `approval-${saved.draft.id}`,
+          `approval-${fixed.draft.runId}.json`,
+        );
+        const prepared = readPreparedRun(manifest, 'once');
+        const runStore = new Store(prepared.path);
+        try {
+          const broker = new PaperBroker(
+            runStore,
+            f.kis,
+            prepared.config as PaperApproval,
+            undefined,
+            prepared.checkInstrument,
+          );
+          assert.equal(broker.approvalStatus().active, true);
+        } finally {
+          runStore.close();
+        }
+      } finally {
+        t.mock.timers.reset();
+        f.close();
+      }
+    }
+  } finally {
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
 });
