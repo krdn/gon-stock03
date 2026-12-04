@@ -1574,72 +1574,117 @@ export class Store {
     brokerOrders?: readonly BrokerOrder[],
   ): {
     sellFills: Record<string, number>;
+    sellDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+        orgNo: string | null;
+        brokerIdNorm: string | null;
+        brokerNum: number | null;
+        createdAtMs: number | null;
+      }
+    >;
     apBuyFills: Record<string, number>;
+    apBuyDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+        brokerNum: number | null;
+        createdAtMs: number | null;
+      }
+    >;
     unsealedBuyFilledTotal: number;
     sellsAfterUnsealedBuyTotal: number;
   } {
     const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
     const sellFills: Record<string, number> = {};
-    const sellMeta = new Map<string, { date: string; brokerNum: number | null; createdAtMs: number | null }>();
+    const sellDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+        orgNo: string | null;
+        brokerIdNorm: string | null;
+        brokerNum: number | null;
+        createdAtMs: number | null;
+      }
+    > = {};
 
     const allLocal = this.paperOrdersAll();
     const localByReq = new Map<string, PaperOrder>();
-    // 로컬 원장 주문과 브로커 행의 동일 주문 매핑(tradeDate::orgNo::brokerId -> requestId)
+    // 로컬 원장 주문과 브로커 행의 동일 주문 매핑(tradeDate:orgNo:brokerId -> requestId)
     const localSellReqByComposite = new Map<string, string>();
     const unorgLocalSellsByDateBroker = new Map<string, string[]>();
 
     for (const o of allLocal) {
       localByReq.set(o.requestId, o);
       if (o.code !== code || o.side !== 'sell') continue;
-      if (o.brokerId) {
-        if (o.organization && o.organization.trim().length > 0) {
-          const comp = `${o.tradeDate}::${normId(o.organization)}::${normId(o.brokerId)}`;
+      const orgNorm = o.organization && o.organization.trim().length > 0 ? normId(o.organization) : null;
+      const brkNorm = o.brokerId && o.brokerId.trim().length > 0 ? normId(o.brokerId) : null;
+      if (brkNorm) {
+        if (orgNorm) {
+          const comp = `${o.tradeDate}:${orgNorm}:${brkNorm}`;
           if (!localSellReqByComposite.has(comp)) {
             localSellReqByComposite.set(comp, o.requestId);
           }
         } else {
-          const fb = `${o.tradeDate}::${normId(o.brokerId)}`;
+          const fb = `${o.tradeDate}:${brkNorm}`;
           const arr = unorgLocalSellsByDateBroker.get(fb) ?? [];
           arr.push(o.requestId);
           unorgLocalSellsByDateBroker.set(fb, arr);
         }
       }
       if (o.filled <= 0) continue;
-      const key = `req:${o.requestId}`;
-      sellFills[key] = Math.max(sellFills[key] ?? 0, o.filled);
+      const key = `r:${o.requestId}`;
+      const nextQty = Math.max(sellFills[key] ?? 0, o.filled);
+      sellFills[key] = nextQty;
       const createdMs = Date.parse(o.createdAt);
-      const bNum = o.brokerId && /^\d+$/.test(normId(o.brokerId)) ? Number(normId(o.brokerId)) : null;
-      sellMeta.set(key, {
+      const bNum = brkNorm && /^\d+$/.test(brkNorm) ? Number(brkNorm) : null;
+      sellDetails[key] = {
+        qty: nextQty,
         date: o.tradeDate,
+        orgNo: orgNorm,
+        brokerIdNorm: brkNorm,
         brokerNum: bNum,
         createdAtMs: Number.isFinite(createdMs) ? createdMs : null,
-      });
+      };
     }
 
     if (brokerOrders) {
       const brokerSellCountByDateBroker = new Map<string, number>();
       for (const r of brokerOrders) {
         if (r.quantityInconsistent || r.code !== code || r.side !== 'sell' || r.filled <= 0) continue;
-        const fb = `${r.date}::${normId(r.brokerId)}`;
+        const fb = `${r.date}:${normId(r.brokerId)}`;
         brokerSellCountByDateBroker.set(fb, (brokerSellCountByDateBroker.get(fb) ?? 0) + 1);
       }
       for (const r of brokerOrders) {
         if (r.quantityInconsistent || r.code !== code || r.side !== 'sell' || r.filled <= 0) continue;
-        const composite = `${r.date}::${normId(r.organization)}::${normId(r.brokerId)}`;
+        const orgNorm = normId(r.organization);
+        const brkNorm = normId(r.brokerId);
+        const composite = `${r.date}:${orgNorm}:${brkNorm}`;
         let linkedReq = localSellReqByComposite.get(composite);
         if (!linkedReq) {
-          const fb = `${r.date}::${normId(r.brokerId)}`;
+          const fb = `${r.date}:${brkNorm}`;
           const cands = unorgLocalSellsByDateBroker.get(fb);
           if (cands && cands.length === 1 && (brokerSellCountByDateBroker.get(fb) ?? 0) === 1) {
             linkedReq = cands[0];
           }
         }
-        const key = linkedReq ? `req:${linkedReq}` : `brk:${composite}`;
-        sellFills[key] = Math.max(sellFills[key] ?? 0, r.filled);
-        if (!sellMeta.has(key)) {
-          const bNum = /^\d+$/.test(normId(r.brokerId)) ? Number(normId(r.brokerId)) : null;
-          sellMeta.set(key, { date: r.date, brokerNum: bNum, createdAtMs: null });
-        }
+        const key = linkedReq ? `r:${linkedReq}` : `b:${composite}`;
+        const nextQty = Math.max(sellFills[key] ?? 0, r.filled);
+        sellFills[key] = nextQty;
+        const prevDetail = sellDetails[key];
+        const bNum = /^\d+$/.test(brkNorm) ? Number(brkNorm) : null;
+        sellDetails[key] = {
+          qty: nextQty,
+          date: prevDetail?.date ?? r.date,
+          orgNo: prevDetail?.orgNo ?? orgNorm,
+          brokerIdNorm: prevDetail?.brokerIdNorm ?? brkNorm,
+          brokerNum: prevDetail?.brokerNum ?? bNum,
+          createdAtMs: prevDetail?.createdAtMs ?? null,
+        };
       }
     }
 
@@ -1664,28 +1709,38 @@ export class Store {
     if (brokerOrders) {
       for (const r of brokerOrders) {
         if (r.quantityInconsistent || r.code !== code || r.side !== 'buy' || r.filled <= 0) continue;
-        const comp = `${r.date}::${normId(r.organization)}::${normId(r.brokerId)}`;
+        const comp = `${r.date}:${normId(r.organization)}:${normId(r.brokerId)}`;
         brokerBuyByComposite.set(comp, Math.max(brokerBuyByComposite.get(comp) ?? 0, r.filled));
-        const fb = `${r.date}::${normId(r.brokerId)}`;
+        const fb = `${r.date}:${normId(r.brokerId)}`;
         brokerBuyUniqueByDateBroker.set(fb, brokerBuyUniqueByDateBroker.has(fb) ? null : r.filled);
       }
     }
 
     const apBuyFills: Record<string, number> = {};
+    const apBuyDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+        brokerNum: number | null;
+        createdAtMs: number | null;
+      }
+    > = {};
     let unsealedBuyFilledTotal = 0;
     let earliestBuyDate: string | null = null;
     let earliestBuyBrokerNum: number | null = null;
     let earliestBuyCreatedMs: number | null = null;
 
     for (const claim of unsealedBuyClaims) {
-      const localOrder = localByReq.get(String(claim.request_id));
+      const reqId = String(claim.request_id);
+      const localOrder = localByReq.get(reqId);
       let filled = localOrder?.filled ?? 0;
       if (localOrder?.brokerId) {
         if (localOrder.organization && localOrder.organization.trim().length > 0) {
-          const comp = `${localOrder.tradeDate}::${normId(localOrder.organization)}::${normId(localOrder.brokerId)}`;
+          const comp = `${localOrder.tradeDate}:${normId(localOrder.organization)}:${normId(localOrder.brokerId)}`;
           filled = Math.max(filled, brokerBuyByComposite.get(comp) ?? 0);
         } else {
-          const fb = `${localOrder.tradeDate}::${normId(localOrder.brokerId)}`;
+          const fb = `${localOrder.tradeDate}:${normId(localOrder.brokerId)}`;
           const uniq = brokerBuyUniqueByDateBroker.get(fb);
           if (typeof uniq === 'number') {
             filled = Math.max(filled, uniq);
@@ -1693,7 +1748,7 @@ export class Store {
         }
       }
       if (filled > 0) {
-        apBuyFills[String(claim.request_id)] = filled;
+        apBuyFills[reqId] = filled;
         unsealedBuyFilledTotal += filled;
         const bDate = localOrder?.tradeDate ?? String(claim.day).replaceAll('-', '');
         const bNum =
@@ -1701,28 +1756,33 @@ export class Store {
             ? Number(normId(localOrder.brokerId))
             : null;
         const cMs = Date.parse(localOrder?.createdAt ?? String(claim.created_at));
+        const validCreatedMs = Number.isFinite(cMs) ? cMs : null;
+        apBuyDetails[reqId] = {
+          qty: filled,
+          date: bDate,
+          brokerNum: bNum,
+          createdAtMs: validCreatedMs,
+        };
         if (earliestBuyDate === null || bDate < earliestBuyDate) {
           earliestBuyDate = bDate;
           earliestBuyBrokerNum = bNum;
-          earliestBuyCreatedMs = Number.isFinite(cMs) ? cMs : null;
+          earliestBuyCreatedMs = validCreatedMs;
         }
       }
     }
 
     let sellsAfterUnsealedBuyTotal = 0;
     if (earliestBuyDate !== null) {
-      for (const [key, qty] of Object.entries(sellFills)) {
-        const meta = sellMeta.get(key);
-        if (!meta) continue;
-        if (meta.date > earliestBuyDate) {
-          sellsAfterUnsealedBuyTotal += qty;
-        } else if (meta.date === earliestBuyDate) {
-          if (meta.brokerNum !== null && earliestBuyBrokerNum !== null) {
-            if (meta.brokerNum > earliestBuyBrokerNum) sellsAfterUnsealedBuyTotal += qty;
-          } else if (meta.createdAtMs !== null && earliestBuyCreatedMs !== null) {
-            if (meta.createdAtMs >= earliestBuyCreatedMs) sellsAfterUnsealedBuyTotal += qty;
+      for (const detail of Object.values(sellDetails)) {
+        if (detail.date > earliestBuyDate) {
+          sellsAfterUnsealedBuyTotal += detail.qty;
+        } else if (detail.date === earliestBuyDate) {
+          if (detail.createdAtMs !== null && earliestBuyCreatedMs !== null) {
+            if (detail.createdAtMs >= earliestBuyCreatedMs) sellsAfterUnsealedBuyTotal += detail.qty;
+          } else if (detail.brokerNum !== null && earliestBuyBrokerNum !== null) {
+            if (detail.brokerNum > earliestBuyBrokerNum) sellsAfterUnsealedBuyTotal += detail.qty;
           } else {
-            sellsAfterUnsealedBuyTotal += qty;
+            sellsAfterUnsealedBuyTotal += detail.qty;
           }
         }
       }
@@ -1730,10 +1790,182 @@ export class Store {
 
     return {
       sellFills,
+      sellDetails,
       apBuyFills,
+      apBuyDetails,
       unsealedBuyFilledTotal,
       sellsAfterUnsealedBuyTotal,
     };
+  }
+  /**
+   * 신 매도 체결키(`b:날짜:orgNo:번호` · `r:requestId`), R5 키(`brk:...` · `req:...`),
+   * 그리고 R4 이전 레거시 키(`b:날짜:번호`)를 모두 대조하여 이미 차감 반영된 매도 수량을 제외한
+   * 순증가 매도 체결 이벤트 목록을 산출한다(레거시 키 중복 차감 원천 차단).
+   */
+  resolveIncrementalSellEvents(
+    sellDetails: Readonly<
+      Record<
+        string,
+        {
+          qty: number;
+          date: string;
+          orgNo: string | null;
+          brokerIdNorm: string | null;
+          brokerNum: number | null;
+          createdAtMs: number | null;
+        }
+      >
+    >,
+    priorSellFills: Readonly<Record<string, number>>,
+  ): Array<{ qty: number; date: string; createdAtMs: number | null }> {
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const priorByReq = new Map<string, number>();
+    const priorByComposite = new Map<string, number>();
+    const legacyBrokerCredits = new Map<string, number>();
+
+    for (const [rawKey, rawVal] of Object.entries(priorSellFills)) {
+      const val = Number(rawVal);
+      if (!Number.isFinite(val) || val <= 0) continue;
+      if (rawKey.startsWith('r:')) {
+        const reqId = rawKey.slice(2);
+        priorByReq.set(reqId, Math.max(priorByReq.get(reqId) ?? 0, val));
+      } else if (rawKey.startsWith('req:')) {
+        const reqId = rawKey.slice(4);
+        priorByReq.set(reqId, Math.max(priorByReq.get(reqId) ?? 0, val));
+      } else if (rawKey.startsWith('brk:')) {
+        const parts = rawKey.slice(4).split('::');
+        if (parts.length === 3) {
+          const comp = `${parts[0]}:${normId(parts[1]!)}:${normId(parts[2]!)}`;
+          priorByComposite.set(comp, Math.max(priorByComposite.get(comp) ?? 0, val));
+        }
+      } else if (rawKey.startsWith('b:')) {
+        const parts = rawKey.split(':');
+        if (parts.length === 4) {
+          const comp = `${parts[1]}:${normId(parts[2]!)}:${normId(parts[3]!)}`;
+          priorByComposite.set(comp, Math.max(priorByComposite.get(comp) ?? 0, val));
+        } else if (parts.length === 3) {
+          // 레거시 포맷 키 b:YYYYMMDD:000123 (선행 0 정규화하여 크레딧 풀 적립)
+          const lk = `${parts[1]}:${normId(parts[2]!)}`;
+          legacyBrokerCredits.set(lk, (legacyBrokerCredits.get(lk) ?? 0) + val);
+        }
+      }
+    }
+
+    const out: Array<{ qty: number; date: string; createdAtMs: number | null }> = [];
+    for (const [key, detail] of Object.entries(sellDetails)) {
+      let exact = 0;
+      if (key.startsWith('r:')) {
+        const reqId = key.slice(2);
+        exact = priorByReq.get(reqId) ?? 0;
+        if (detail.orgNo && detail.brokerIdNorm) {
+          exact = Math.max(
+            exact,
+            priorByComposite.get(`${detail.date}:${detail.orgNo}:${detail.brokerIdNorm}`) ?? 0,
+          );
+        }
+      } else if (detail.orgNo !== null && detail.brokerIdNorm !== null) {
+        exact = priorByComposite.get(`${detail.date}:${detail.orgNo}:${detail.brokerIdNorm}`) ?? 0;
+      }
+
+      const unexplained = Math.max(0, detail.qty - exact);
+      let usedLegacy = 0;
+      if (unexplained > 0 && detail.brokerIdNorm !== null) {
+        const lk = `${detail.date}:${detail.brokerIdNorm}`;
+        const avail = legacyBrokerCredits.get(lk) ?? 0;
+        if (avail > 0) {
+          usedLegacy = Math.min(unexplained, avail);
+          legacyBrokerCredits.set(lk, avail - usedLegacy);
+        }
+      }
+      const delta = Math.max(0, detail.qty - (exact + usedLegacy));
+      if (delta > 0) {
+        out.push({
+          qty: delta,
+          date: detail.date,
+          createdAtMs: detail.createdAtMs,
+        });
+      }
+    }
+    return out;
+  }
+  /**
+   * 기준 스냅샷(`baselineSellFills`) 이후 새로 확인된 매도 체결 수량 합계를 반환한다.
+   */
+  computeIncrementalSellFilledQty(
+    account: string,
+    code: string,
+    baselineSellFills: Readonly<Record<string, number>>,
+    brokerOrders?: readonly BrokerOrder[],
+  ): number {
+    const snap = this.computeSymbolOrderFillSnapshot(account, code, brokerOrders);
+    return this.resolveIncrementalSellEvents(snap.sellDetails, baselineSellFills).reduce(
+      (sum, ev) => sum + ev.qty,
+      0,
+    );
+  }
+  /**
+   * 관측 사이의 신규 자체 매수 체결(`+newBuy`)과 신규 매도 체결(`-newSell`)을
+   * 거래일·타임스탬프 시간순(동일 윈도우/시각 미상 매도는 자체 매수 합산 후 차감)으로 적용하여
+   * `0 <= managedQty <= heldQty` 불변식을 만족하는 최신 관리 수량을 산출한다.
+   */
+  computeNextAutopilotManagedQty(params: {
+    heldQty: number;
+    baseManagedQty: number;
+    priorSellFills?: Readonly<Record<string, number>>;
+    priorApBuyFills?: Readonly<Record<string, number>>;
+    fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>;
+  }): { nextManagedQty: number; hasNewApBuy: boolean } {
+    const { heldQty, baseManagedQty, priorSellFills = {}, priorApBuyFills = {}, fillSnap } = params;
+    const events: Array<{
+      kind: 'ap_buy' | 'sell';
+      qty: number;
+      date: string;
+      effectiveTimeMs: number;
+    }> = [];
+    let hasNewApBuy = false;
+
+    for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
+      const prev = Number(priorApBuyFills[reqId] ?? 0);
+      const delta = Math.max(0, detail.qty - (Number.isFinite(prev) ? prev : 0));
+      if (delta > 0) {
+        hasNewApBuy = true;
+        events.push({
+          kind: 'ap_buy',
+          qty: delta,
+          date: detail.date,
+          effectiveTimeMs: detail.createdAtMs ?? 0,
+        });
+      }
+    }
+
+    const sellEvents = this.resolveIncrementalSellEvents(fillSnap.sellDetails, priorSellFills);
+    for (const s of sellEvents) {
+      events.push({
+        kind: 'sell',
+        qty: s.qty,
+        date: s.date,
+        // 시각 타임스탬프가 없는 브로커 매도는 당일 자체 매수 합산 직후 차감(prior + newBuy - newSell)
+        effectiveTimeMs: s.createdAtMs ?? Number.MAX_SAFE_INTEGER,
+      });
+    }
+
+    events.sort((a, b) => {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      if (a.effectiveTimeMs !== b.effectiveTimeMs) return a.effectiveTimeMs - b.effectiveTimeMs;
+      if (a.kind !== b.kind) return a.kind === 'ap_buy' ? -1 : 1;
+      return 0;
+    });
+
+    let cur = Math.max(0, Math.floor(baseManagedQty));
+    for (const ev of events) {
+      if (ev.kind === 'ap_buy') {
+        cur += ev.qty;
+      } else {
+        cur = Math.max(0, cur - ev.qty);
+      }
+    }
+    const clamped = Math.max(0, Math.min(Math.max(0, Math.floor(heldQty)), cur));
+    return { nextManagedQty: clamped, hasNewApBuy };
   }
   /**
    * 마지막 전량 청산 이후 현재까지 열린 자율 모의매매 신규 진입(`side='buy'`, `status != 'rejected'`) 이력이 있는지 확인한다.
@@ -2551,18 +2783,13 @@ export class Store {
             : pos.managedQty !== undefined
               ? pos.managedQty
               : pos.qty;
-          let deltaSellFilled = 0;
-          for (const [k, v] of Object.entries(snap.sellFills)) {
-            deltaSellFilled += Math.max(0, v - (tracking?.sellFills[k] ?? 0));
-          }
-          let deltaApBuyFilled = 0;
-          for (const [reqId, v] of Object.entries(snap.apBuyFills)) {
-            deltaApBuyFilled += Math.max(0, v - (tracking?.apBuyFills[reqId] ?? 0));
-          }
-          const survivingManagedQty = Math.min(
+          const { nextManagedQty: survivingManagedQty } = this.computeNextAutopilotManagedQty({
             heldQty,
-            Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled,
-          );
+            baseManagedQty,
+            priorSellFills: tracking?.sellFills,
+            priorApBuyFills: tracking?.apBuyFills,
+            fillSnap: snap,
+          });
           if (survivingManagedQty <= 0) {
             this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
             this.saveAutopilotPosition(account, {

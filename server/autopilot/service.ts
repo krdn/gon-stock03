@@ -1146,34 +1146,33 @@ export class PaperAutopilot {
             ? tracking.managedQty
             : (prior.managedQty ?? prior.qty)
           : 0;
-        let deltaSellFilled = 0;
-        for (const [k, v] of Object.entries(fillSnap.sellFills)) {
-          deltaSellFilled += Math.max(0, v - (tracking?.sellFills[k] ?? 0));
-        }
-        let deltaApBuyFilled = 0;
-        for (const [reqId, v] of Object.entries(fillSnap.apBuyFills)) {
-          deltaApBuyFilled += Math.max(0, v - (tracking?.apBuyFills[reqId] ?? 0));
-        }
+        const { nextManagedQty: computedManagedQty, hasNewApBuy } =
+          this.store.computeNextAutopilotManagedQty({
+            heldQty,
+            baseManagedQty,
+            priorSellFills: tracking?.sellFills,
+            priorApBuyFills: tracking?.apBuyFills,
+            fillSnap,
+          });
 
         if (explicitlyAdopted) {
           managedByAutopilot = heldQty > 0;
           nextManagedQty = heldQty;
         } else if (baseManagedQty > 0) {
-          const survivingManagedQty = Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled;
-          if (survivingManagedQty > 0) {
-            nextManagedQty = Math.min(heldQty, survivingManagedQty);
-            managedByAutopilot = nextManagedQty > 0;
+          if (computedManagedQty > 0) {
+            nextManagedQty = computedManagedQty;
+            managedByAutopilot = true;
           } else {
-            // 관측 사이에 기존 Autopilot 보유분이 전량 매도 체결되고 자체 매수 체결이 0건인 상태에서 외부 재매수된 경우
+            // 관측 사이에 기존 관리분(+신규 자체매수분)이 전량 매도 소진된 상태에서 외부 보유만 남은 경우
             this.store.sealLiquidatedAutopilotSymbol(account, row.code, nowIso);
             prior = undefined;
             managedByAutopilot = false;
             nextManagedQty = 0;
           }
-        } else if (deltaApBuyFilled > 0) {
-          // 기존 외부 비관리 보유 위에 Autopilot 자체 매수 체결(filled > 0)이 추가된 경우 그 체결 수량만 관리 대상으로 인정
-          nextManagedQty = Math.min(heldQty, deltaApBuyFilled);
-          managedByAutopilot = nextManagedQty > 0;
+        } else if (hasNewApBuy && computedManagedQty > 0) {
+          // 기존 외부 비관리 보유 위에 Autopilot 자체 매수 체결(filled > 0) 후 매도 차감 뒤에도 순수량이 남은 경우만 관리 대상으로 인정
+          nextManagedQty = computedManagedQty;
+          managedByAutopilot = true;
         } else {
           managedByAutopilot = false;
           nextManagedQty = 0;
@@ -3369,7 +3368,10 @@ export class PaperAutopilot {
       localOrders.some(
         (o) => o.code === pos.code && ['sending', 'accepted', 'partial', 'unknown'].includes(o.status),
       ) ||
-      knownBrokerOrders?.some((o) => o.code === pos.code && o.remaining > 0 && !o.cancelled)
+      knownBrokerOrders?.some(
+        (o) => o.code === pos.code && ((o.remaining > 0 && !o.cancelled) || o.quantityInconsistent === true),
+      ) ||
+      (intent !== 'protective_exit' && knownBrokerOrders?.some((o) => o.quantityInconsistent === true))
     ) {
       return false;
     }
@@ -3547,6 +3549,9 @@ export class PaperAutopilot {
         return;
       }
 
+      const baselineSellFills =
+        this.store.autopilotPositionTracking(account, code)?.sellFills ??
+        this.store.computeSymbolOrderFillSnapshot(account, code).sellFills;
       const context: AutopilotSubmitContext = {
         capability: AUTOPILOT_SUBMIT_CAPABILITY,
         account,
@@ -3556,6 +3561,8 @@ export class PaperAutopilot {
         assetKind: currentPos.kind,
         policy: cfg.policy,
         expectedPolicyRevision: plannedRevision,
+        managedSellCap: currentExitQtyCap,
+        baselineSellFills,
         exchangeNotice: this.effectiveNoticeFor(day),
         onRiskHalted: () => this.onRiskHalt(),
         onUnknownOrder: () => this.haltInternal('unknown_order', '매도 처리 중 응답 불명 주문이 발생했습니다.'),
