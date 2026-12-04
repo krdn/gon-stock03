@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1826,10 +1827,10 @@ test('[P0-3 Phase 0] AccountLeaseManager는 살아 있는 타 프로세스 점�
       assert.equal(reclaimed.pid, 41_002);
       assert.equal(reclaimed.instanceId, 'inst-2');
 
-      // 정상 종료(close) 시 디스크 lease 파일 즉시 해제
+      // 정상 종료(close) 시 SQLite lease 레코드 즉시 해제
       lease2.close();
       assert.equal(lease2.inspect(fp), null);
-      assert.equal(existsSync(join(sharedLeaseDir, `${fp}.lease.json`)), false);
+      assert.equal(existsSync(join(sharedLeaseDir, 'account-leases.sqlite')), true);
     } finally {
       lease1.close();
       lease2.close();
@@ -1878,18 +1879,15 @@ test('[P0-3 Phase 0] AccountLeaseManager는 살아 있는 타 프로세스 점�
       // 외부 인스턴스가 정상 종료(release)하면 즉시 가동 및 주문 가능!
       foreignHolder.close();
 
-      // 죽은 PID(999,999,991)가 남긴 stale lease 파일 직접 기록 → arm 시 자동 회수 검증!
-      writeFileSync(
-        join(sharedLeaseDir, `${acct}.lease.json`),
-        JSON.stringify({
-          accountFingerprint: acct,
-          pid: 999_999_991,
-          instanceId: 'crashed-old-server',
-          startedAt: '2026-12-03T00:00:00.000Z',
-          heartbeatAt: '2026-12-03T00:01:00.000Z',
-        }),
-        'utf8',
-      );
+      // 죽은 PID(999,999,991)가 남긴 stale lease 레코드 직접 기록 → arm 시 자동 회수 검증!
+      h.store.accountLease.seedRawLeaseRecord({
+        accountFingerprint: acct,
+        pid: 999_999_991,
+        instanceId: 'crashed-old-server',
+        processStartTime: null,
+        startedAt: '2026-12-03T00:00:00.000Z',
+        heartbeatAt: '2026-12-03T00:01:00.000Z',
+      });
 
       // 3) 기존 보유분 2종목(000660, 035420) 중 000660만 명시 인수(adoptExistingHoldings: ['000660'])하고 035420은 미선택 보호!
       h.mockState.positions = [
@@ -1970,7 +1968,7 @@ test('[P0-3 Phase 0] AccountLeaseManager는 살아 있는 타 프로세스 점�
       foreignHolder.close();
       await srv.closeServer();
       // 서버 종료(close) 시 계좌 Lease가 안전 해제되었는지 확인
-      assert.equal(existsSync(join(sharedLeaseDir, `${acct}.lease.json`)), false);
+      assert.equal(h.store.accountLease.inspect(acct), null);
       h.cleanup();
     }
   } finally {
@@ -2184,18 +2182,14 @@ test('[R2-M1·M2·m2·Nit] 프로덕션 기본 leaseDir는 호스트 전역 경�
       assert.equal(reclaimedByTtl.instanceId, mgrB.instanceId);
 
       // [M2-(b)] 동일 PID(process.pid)이지만 activeLeaseInstances에 미등록된(이전 죽은 인스턴스/컨테이너 재기동) 레코드는 신선한 하트비트여도 즉시 회수!
-      writeFileSync(
-        join(globalLeaseDir, `${fp}.lease.json`),
-        JSON.stringify({
-          accountFingerprint: fp,
-          pid: process.pid,
-          instanceId: 'dead-unregistered-same-pid-instance',
-          processStartTime: mgrA.processStartTime,
-          startedAt: new Date(clockMs).toISOString(),
-          heartbeatAt: new Date(clockMs).toISOString(),
-        }),
-        'utf8',
-      );
+      mgrA.seedRawLeaseRecord({
+        accountFingerprint: fp,
+        pid: process.pid,
+        instanceId: 'dead-unregistered-same-pid-instance',
+        processStartTime: mgrA.processStartTime,
+        startedAt: new Date(clockMs).toISOString(),
+        heartbeatAt: new Date(clockMs).toISOString(),
+      });
       assert.equal(activeLeaseInstances.has('dead-unregistered-same-pid-instance'), false);
       const reclaimedSamePidDeadInst = mgrA.acquire(fp);
       assert.equal(reclaimedSamePidDeadInst.instanceId, mgrA.instanceId);
@@ -2213,32 +2207,24 @@ test('[R2-M1·M2·m2·Nit] 프로덕션 기본 leaseDir는 호스트 전역 경�
         now: () => clockMs,
       });
       try {
-        writeFileSync(
-          join(globalLeaseDir, `${fp}.lease.json`),
-          JSON.stringify({
-            accountFingerprint: fp,
-            pid: 55_888,
-            instanceId: 'old-boot-holder',
-            processStartTime: '22222222', // 현재 PID 55888의 시작시각(99999999)과 불일치 → PID 재사용!
-            startedAt: new Date(clockMs).toISOString(),
-            heartbeatAt: new Date(clockMs).toISOString(),
-          }),
-          'utf8',
-        );
+        mgrPidReuse.seedRawLeaseRecord({
+          accountFingerprint: fp,
+          pid: 55_888,
+          instanceId: 'old-boot-holder',
+          processStartTime: '22222222', // 현재 PID 55888의 시작시각(99999999)과 불일치 → PID 재사용!
+          startedAt: new Date(clockMs).toISOString(),
+          heartbeatAt: new Date(clockMs).toISOString(),
+        });
         const reclaimedPidReuse = mgrPidReuse.acquire(fp);
         assert.equal(reclaimedPidReuse.instanceId, 'pid-reuse-checker');
       } finally {
         mgrPidReuse.close();
       }
 
-      // [m2] Stale .lease.lock 파일이 남아있을 때 (ino, mtimeNs) 대조 및 원자적 rename->unlink로 안전 회수!
-      writeFileSync(
-        join(globalLeaseDir, `${fp}.lease.lock`),
-        JSON.stringify({ pid: 999_999_992, at: clockMs - 60_000, token: 'stale-lock-tok' }),
-        'utf8',
-      );
-      const afterStaleLock = mgrA.acquire(fp);
-      assert.equal(afterStaleLock.instanceId, mgrA.instanceId);
+      // account-leases.sqlite 단일 SQLite 원자적 잠금으로 커스텀 .lease.lock 파일 없이 동작 확인!
+      const afterSqlAcquire = mgrA.acquire(fp);
+      assert.equal(afterSqlAcquire.instanceId, mgrA.instanceId);
+      assert.equal(existsSync(join(globalLeaseDir, 'account-leases.sqlite')), true);
       assert.equal(existsSync(join(globalLeaseDir, `${fp}.lease.lock`)), false);
     } finally {
       mgrA.close();
@@ -2606,5 +2592,795 @@ test('[R2-m1·m3] reconcile_contradiction 경보는 서버 재시작 후에도 �
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 11. [R3-B1] 전량 청산 완료 후 외부 수동 재매수를 과거 매수 claim만으로 자동 손절 인수하지 않도록 보호
+// ============================================================================
+
+test('[R3-B1] Autopilot 매수 포지션은 청산 전 disarm -> 재 arm 시 managedByAutopilot=true가 유지되나(Case A), 전량 청산(보유 0 동기화) 완료 후 사용자가 외부/수동 재매수한 동일 종목은 기본값 재 arm 시 managedByAutopilot=false로 보호된다(Case B)', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T09:30:00+09:00'),
+  });
+  const acct = h.kis.accountFingerprint();
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
+  seedPreOpenBaseline(h.store, acct, '2026-12-03', 10_000_000);
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const srv = await h.startHttpServer();
+  try {
+    await srv.postJson('/api/autopilot/policy', {
+      expectedRevision: 1,
+      policy: { useChandelierTrail: false, stopLossPct: 3.5 },
+    });
+
+    // 1) 최초 arm 및 Autopilot 005930 신규 매수 체결
+    const arm1 = await srv.postJson('/api/autopilot/arm', {});
+    assert.equal(arm1.status, 200);
+    const ws1 = h.sockets.at(-1)!;
+    ws1.emit('open');
+    ws1.acknowledgeAll(arm1.body.autopilot.signalBook.subscribedCodes, CANARY.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    h.mockState.quotes.set('005930', { price: 74_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.setNow(Date.parse('2026-12-03T09:30:03+09:00'));
+    ws1.frame(buildWsPriceFrame('005930', 74_000, 30, '093002', '20261203'));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(h.submittedOrders.filter((o) => o.body.PDNO === '005930' && o.tr === 'VTTC0012U').length, 1);
+
+    const buyRow = h.mockState.brokerOrders.find((r) => r.pdno === '005930')!;
+    buyRow.tot_ccld_qty = buyRow.ord_qty;
+    buyRow.rmn_qty = '0';
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: buyRow.ord_qty,
+        ord_psbl_qty: buyRow.ord_qty,
+        pchs_avg_pric: '74000',
+        prpr: '74000',
+      },
+    ];
+    await srv.postJson('/api/kis/orders', {});
+
+    // [Case A] 청산되지 않은 상태에서 disarm -> 기본값(adoptExistingHoldings: []) 재 arm -> managedByAutopilot=true 유지 및 손절 정상 발주!
+    await srv.postJson('/api/autopilot/disarm', {});
+    h.setNow(Date.parse('2026-12-03T09:40:00+09:00'));
+    const armCaseA = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: [] });
+    assert.equal(armCaseA.status, 200);
+    const posCaseA = armCaseA.body.autopilot.positions.find((p: { code: string }) => p.code === '005930');
+    assert.equal(posCaseA?.managedByAutopilot, true, 'Case A: 미청산 기존 관리 포지션은 기본값 재가동 시 true로 보존되어야 한다');
+
+    const ws2 = h.sockets.at(-1)!;
+    ws2.emit('open');
+    ws2.acknowledgeAll(armCaseA.body.autopilot.signalBook.subscribedCodes, CANARY.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 가격 급락(70,000원 < 손절선 71,410원) 시 보호매도 발주 및 전량 청산 체결(계좌 보유 0 동기화)!
+    h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.setNow(Date.parse('2026-12-03T09:40:04+09:00'));
+    ws2.frame(buildWsPriceFrame('005930', 70_000, 25, '094003', '20261203'));
+    await new Promise((r) => setTimeout(r, 70));
+    const caseASells = h.submittedOrders.filter((o) => o.body.PDNO === '005930' && o.tr === 'VTTC0011U');
+    assert.equal(caseASells.length, 1, 'Case A: 관리 포지션은 손절 보호매도가 집행되어야 한다');
+
+    const sellRow = h.mockState.brokerOrders.find((r) => r.pdno === '005930' && r.sll_buy_dvsn_cd === '01')!;
+    sellRow.tot_ccld_qty = sellRow.ord_qty;
+    sellRow.rmn_qty = '0';
+    h.mockState.positions = []; // 전량 청산 완료 (보유 수량 0)!
+    await srv.postJson('/api/kis/orders', {});
+    assert.equal(h.store.autopilotPositions(acct).length, 0, '전량 청산 완료 시 autopilot_positions에서 제거되어야 한다');
+
+    // [Case B] disarm -> 사용자가 외부/수동으로 동일 종목(005930) 신규 매수 보유 -> 기본값(adoptExistingHoldings: [])으로 재 arm!
+    await srv.postJson('/api/autopilot/disarm', {});
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '5',
+        ord_psbl_qty: '5',
+        pchs_avg_pric: '72000',
+        prpr: '72000',
+      },
+    ];
+    h.mockState.quotes.set('005930', { price: 72_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.setNow(Date.parse('2026-12-03T10:10:00+09:00'));
+
+    const armCaseB = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: [] });
+    assert.equal(armCaseB.status, 200);
+    const posCaseB = armCaseB.body.autopilot.positions.find((p: { code: string }) => p.code === '005930');
+    assert.equal(
+      posCaseB?.managedByAutopilot,
+      false,
+      'Case B: 전량 청산 완료 후 외부에서 새로 매수한 동일 종목은 과거 매수 claim이 있어도 managedByAutopilot=false여야 한다',
+    );
+
+    const ws3 = h.sockets.at(-1)!;
+    ws3.emit('open');
+    ws3.acknowledgeAll(armCaseB.body.autopilot.signalBook.subscribedCodes, CANARY.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 손절선(69,480원) 아래인 65,000원으로 급락해도 자동 손절 매도가 절대 발주되면 안 됨!
+    const sellsBeforeDrop = h.submittedOrders.filter((o) => o.body.PDNO === '005930' && o.tr === 'VTTC0011U').length;
+    h.mockState.quotes.set('005930', { price: 65_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.setNow(Date.parse('2026-12-03T10:10:05+09:00'));
+    ws3.frame(buildWsPriceFrame('005930', 65_000, 40, '101004', '20261203'));
+    await new Promise((r) => setTimeout(r, 70));
+    const sellsAfterDrop = h.submittedOrders.filter((o) => o.body.PDNO === '005930' && o.tr === 'VTTC0011U').length;
+    assert.equal(
+      sellsAfterDrop,
+      sellsBeforeDrop,
+      'Case B: 전량 청산 후 외부 수동 재매수 종목은 가격 급락 시에도 자동 손절에서 완전히 보호되어야 한다',
+    );
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 12. [R3-B2 & M1] recovery/confirm 수동 종결 4조건 엄격화 및 부분체결(filled/fillAmount) 보존
+// ============================================================================
+
+test('[R3-B2·M1] recovery/confirm 수동 종결은 (a) numberlessUnknown 우회 거부, (b) 브로커 행 부재 거부, (c) remaining>0 거부, (d) 취소/거부 근거 모순 거부, (e) 부분체결(filled=1, fillAmount=70000) 보존을 모두 보장한다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T10:20:00+09:00'),
+  });
+  const srv = await h.startHttpServer();
+  try {
+    // (a) brokerId 없는 numberlessUnknown 주문은 resolution 지정 수동 종결을 원천 거부해야 함!
+    const numberlessId = randomUUID();
+    h.store.savePaper({
+      requestId: numberlessId,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: '2026-12-03T01:00:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      filled: 0,
+      remaining: 2,
+      message: '응답 불명(주문번호 미수신)',
+    });
+    h.mockState.brokerOrders = [];
+    const inspNumberless = await srv.postJson('/api/kis/recovery/inspect', { id: numberlessId });
+    assert.equal(inspNumberless.status, 200);
+    assert.equal(inspNumberless.body.manualResolutionRequired, false);
+
+    const bypassNumberless = await srv.postJson('/api/kis/recovery/confirm', {
+      id: numberlessId,
+      evidenceId: inspNumberless.body.evidenceId,
+      brokerId: '99901',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'cancelled',
+      reason: '수동 우회 시도',
+    });
+    assert.equal(bypassNumberless.status, 400);
+    assert.match(bypassNumberless.body.error, /주문번호\(brokerId\)가 없는/);
+    assert.equal(h.store.findPaperOrder(numberlessId)?.status, 'unknown');
+
+    // (b) brokerId 존재 + 브로커 행 부재(dailyOrders=[]) 시 manualResolutionRequired=false 및 confirm 거부!
+    const missingBrokerRowId = randomUUID();
+    h.store.savePaper({
+      requestId: missingBrokerRowId,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: '2026-12-03T01:01:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '88801',
+      organization: '01234',
+      filled: 0,
+      remaining: 2,
+      message: '브로커 행 부재 불명',
+    });
+    h.mockState.brokerOrders = [];
+    const inspMissing = await srv.postJson('/api/kis/recovery/inspect', { id: missingBrokerRowId });
+    assert.equal(inspMissing.status, 200);
+    assert.equal(inspMissing.body.manualResolutionRequired, false);
+    assert.equal(inspMissing.body.candidates.length, 0);
+
+    const confirmMissing = await srv.postJson('/api/kis/recovery/confirm', {
+      id: missingBrokerRowId,
+      evidenceId: inspMissing.body.evidenceId,
+      brokerId: '88801',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'cancelled',
+      reason: '브로커 행 부재 상태에서 강제 종결 시도',
+    });
+    assert.equal(confirmMissing.status, 400);
+    assert.equal(h.store.findPaperOrder(missingBrokerRowId)?.status, 'unknown');
+
+    // (c) brokerId 존재 + remaining > 0 상태에서 수동 종결 거부!
+    const openRemainingId = randomUUID();
+    h.store.savePaper({
+      requestId: openRemainingId,
+      code: '005930',
+      side: 'buy',
+      qty: 3,
+      price: 70_000,
+      createdAt: '2026-12-03T01:02:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '88802',
+      organization: '01234',
+      filled: 1,
+      remaining: 2,
+      message: '미체결 잔량 존재 불명',
+    });
+    h.mockState.brokerOrders = [
+      {
+        odno: '88802',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '3',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '2',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    const inspRem = await srv.postJson('/api/kis/recovery/inspect', { id: openRemainingId });
+    assert.equal(inspRem.status, 200);
+    assert.equal(inspRem.body.manualResolutionRequired, false);
+
+    const confirmRem = await srv.postJson('/api/kis/recovery/confirm', {
+      id: openRemainingId,
+      evidenceId: inspRem.body.evidenceId,
+      brokerId: '88802',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'cancelled',
+      reason: '잔량 양수인데 수동 종결 시도',
+    });
+    assert.equal(confirmRem.status, 400);
+    assert.equal(h.store.findPaperOrder(openRemainingId)?.status, 'unknown');
+
+    // (d) 확정 취소 근거(confirmedCancelQty=2, rejectedQty=0)가 있는 행에 반대 상태(rejected) 요청 시 거부,
+    //     확정 거부 근거(rejectedQty=2, confirmedCancelQty=0)가 있는 행에 반대 상태(cancelled) 요청 시 거부!
+    const contradictCancelId = randomUUID();
+    h.store.savePaper({
+      requestId: contradictCancelId,
+      code: '005930',
+      side: 'buy',
+      qty: 3,
+      price: 70_000,
+      createdAt: '2026-12-03T01:03:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '88803',
+      organization: '01234',
+      filled: 0,
+      remaining: 3,
+      message: '취소 근거 보유 불명',
+    });
+    h.mockState.brokerOrders = [
+      {
+        odno: '88803',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '3',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '0',
+        cncl_yn: 'Y',
+        cncl_cfrm_qty: '2',
+        rjct_qty: '0',
+        ord_gno_brno: '01234',
+      },
+    ];
+    const inspCancelEv = await srv.postJson('/api/kis/recovery/inspect', { id: contradictCancelId });
+    assert.equal(inspCancelEv.status, 200);
+    assert.equal(inspCancelEv.body.manualResolutionRequired, false);
+
+    const wrongRejected = await srv.postJson('/api/kis/recovery/confirm', {
+      id: contradictCancelId,
+      evidenceId: inspCancelEv.body.evidenceId,
+      brokerId: '88803',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'rejected',
+      reason: '취소 근거를 무시하고 거부로 종결 시도',
+    });
+    assert.equal(wrongRejected.status, 400);
+    assert.match(wrongRejected.body.error, /취소 확인 근거/);
+
+    h.mockState.brokerOrders = [
+      {
+        odno: '88803',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '3',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        cncl_cfrm_qty: '0',
+        rjct_qty: '2',
+        ord_gno_brno: '01234',
+      },
+    ];
+    const inspRejEv = await srv.postJson('/api/kis/recovery/inspect', { id: contradictCancelId });
+    const wrongCancelled = await srv.postJson('/api/kis/recovery/confirm', {
+      id: contradictCancelId,
+      evidenceId: inspRejEv.body.evidenceId,
+      brokerId: '88803',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'cancelled',
+      reason: '거부 근거를 무시하고 취소로 종결 시도',
+    });
+    assert.equal(wrongCancelled.status, 400);
+    assert.match(wrongCancelled.body.error, /거부 수량 근거/);
+
+    // (e) 부분체결(filled=1, fillAmount=70000, remaining=0, 취소·거부 증거 미비) 주문의
+    //     선행 refresh 없이도 inspect 응답과 confirm 저장 결과 모두 filled=1, fillAmount=70000을 온전히 보존!
+    const partialUnkId = randomUUID();
+    h.store.savePaper({
+      requestId: partialUnkId,
+      code: '005930',
+      side: 'buy',
+      qty: 4,
+      price: 70_000,
+      createdAt: '2026-12-03T01:04:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '88805',
+      organization: '01234',
+      filled: 0, // 아직 로컬에는 부분체결 반영 전
+      remaining: 4,
+      message: '취소 검증 후 불명 전환',
+    });
+    h.mockState.brokerOrders = [
+      {
+        odno: '88805',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '4',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+
+    const inspPartial = await srv.postJson('/api/kis/recovery/inspect', { id: partialUnkId });
+    assert.equal(inspPartial.status, 200);
+    assert.equal(inspPartial.body.manualResolutionRequired, true);
+    assert.equal(inspPartial.body.order.filled, 1, 'inspect 응답의 order에도 최신 부분체결 수량(1)이 보존되어야 한다');
+    assert.equal(inspPartial.body.order.fillAmount, 70_000, 'inspect 응답의 order에도 최신 체결총액(70000)이 보존되어야 한다');
+    assert.equal(inspPartial.body.order.remaining, 0);
+    assert.equal(inspPartial.body.candidates[0].filled, 1);
+    assert.equal(inspPartial.body.candidates[0].fillAmount, 70_000);
+
+    const confirmPartial = await srv.postJson('/api/kis/recovery/confirm', {
+      id: partialUnkId,
+      evidenceId: inspPartial.body.evidenceId,
+      brokerId: '88805',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'cancelled',
+      reason: 'KIS 모의 앱에서 1주(70,000원) 체결 및 잔량 3주 취소 확정 확인',
+    });
+    assert.equal(confirmPartial.status, 200);
+    assert.equal(confirmPartial.body.order.status, 'cancelled');
+    assert.equal(confirmPartial.body.order.filled, 1);
+    assert.equal(confirmPartial.body.order.fillAmount, 70_000);
+    assert.equal(confirmPartial.body.order.remaining, 0);
+    assert.equal(confirmPartial.body.order.confirmedCancelQty, 3);
+
+    const savedPartial = h.store.findPaperOrder(partialUnkId)!;
+    assert.equal(savedPartial.status, 'cancelled');
+    assert.equal(savedPartial.filled, 1);
+    assert.equal(savedPartial.fillAmount, 70_000);
+    assert.equal(savedPartial.remaining, 0);
+    assert.equal(savedPartial.confirmedCancelQty, 3);
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 13. [R3-M2] KIS 주문 수량 합계 초과·불일치 모순 시 필드 삭제/오분류 금지 (Fail-Closed unknown)
+// ============================================================================
+
+test('[R3-M2] KIS 응답에서 체결+취소+거부+잔량 합계가 주문 수량을 초과하거나 불일치하면 필드를 undefined로 뭉개지 않고 quantityInconsistent=true 및 unknown으로 Fail-Closed 유지한다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T10:40:00+09:00'),
+  });
+  const paper = new PaperBroker(h.store, h.kis);
+  try {
+    const cases: Array<{
+      label: string;
+      qty: number;
+      rowOverride: Partial<(typeof h.mockState.brokerOrders)[number]>;
+    }> = [
+      {
+        label: 'cncl_cfrm_qty 초과 + cncl_yn=Y (cancelled 오분류 차단)',
+        qty: 5,
+        rowOverride: {
+          ord_qty: '5',
+          tot_ccld_qty: '2',
+          tot_ccld_amt: '140000',
+          rmn_qty: '0',
+          cncl_yn: 'Y',
+          cncl_cfrm_qty: '4', // 2 + 4 = 6 > 5!
+        },
+      },
+      {
+        label: 'cncl_cfrm_qty + rjct_qty 합산 초과 (cancelled/rejected 오분류 차단)',
+        qty: 5,
+        rowOverride: {
+          ord_qty: '5',
+          tot_ccld_qty: '2',
+          tot_ccld_amt: '140000',
+          rmn_qty: '0',
+          cncl_yn: 'N',
+          cncl_cfrm_qty: '3',
+          rjct_qty: '3', // 2 + 3 + 3 = 8 > 5!
+        },
+      },
+      {
+        label: '전량 체결(5주) + rjct_qty=1 초과 (filled 오분류 차단)',
+        qty: 5,
+        rowOverride: {
+          ord_qty: '5',
+          tot_ccld_qty: '5',
+          tot_ccld_amt: '350000',
+          rmn_qty: '0',
+          cncl_yn: 'N',
+          rjct_qty: '1', // 5 + 1 = 6 > 5!
+        },
+      },
+      {
+        label: '잔량 0 부분체결에서 cncl_cfrm_qty 과소 불일치(1+1 != 5)',
+        qty: 5,
+        rowOverride: {
+          ord_qty: '5',
+          tot_ccld_qty: '1',
+          tot_ccld_amt: '70000',
+          rmn_qty: '0',
+          cncl_yn: 'Y',
+          cncl_cfrm_qty: '1', // 1 + 1 = 2 != 5!
+        },
+      },
+    ];
+
+    for (let idx = 0; idx < cases.length; idx++) {
+      const c = cases[idx]!;
+      const reqId = randomUUID();
+      const odno = String(77001 + idx);
+      h.store.savePaper({
+        requestId: reqId,
+        code: '005930',
+        side: 'buy',
+        qty: c.qty,
+        price: 70_000,
+        createdAt: '2026-12-03T01:10:00.000Z',
+        tradeDate: '20261203',
+        status: 'accepted',
+        brokerId: odno,
+        organization: '01234',
+        filled: 0,
+        remaining: c.qty,
+        message: '접수',
+      });
+      h.mockState.brokerOrders = [
+        {
+          odno,
+          ord_dt: '20261203',
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          sll_buy_dvsn_cd: '02',
+          ord_qty: String(c.qty),
+          ord_unpr: '70000',
+          ord_dvsn_cd: '00',
+          tot_ccld_qty: '0',
+          rmn_qty: '0',
+          cncl_yn: 'N',
+          ord_gno_brno: '01234',
+          ...c.rowOverride,
+        },
+      ];
+
+      const refreshed = await paper.refresh(true);
+      const parsedBrokerRow = refreshed.brokerOrders.find((r) => r.brokerId === odno)!;
+      assert.equal(parsedBrokerRow.quantityInconsistent, true, `${c.label}: quantityInconsistent=true여야 한다`);
+      if (c.rowOverride.cncl_cfrm_qty !== undefined) {
+        assert.equal(
+          parsedBrokerRow.confirmedCancelQty,
+          Number(c.rowOverride.cncl_cfrm_qty),
+          `${c.label}: confirmedCancelQty 원시값이 undefined로 삭제되면 안 된다`,
+        );
+      }
+      if (c.rowOverride.rjct_qty !== undefined) {
+        assert.equal(
+          parsedBrokerRow.rejectedQty,
+          Number(c.rowOverride.rjct_qty),
+          `${c.label}: rejectedQty 원시값이 undefined로 삭제되면 안 된다`,
+        );
+      }
+
+      const saved = h.store.findPaperOrder(reqId)!;
+      assert.equal(saved.status, 'unknown', `${c.label}: cancelled/rejected/filled로 오분류되지 않고 unknown이어야 한다`);
+      assert.match(saved.message, /수량 합계 불일치·모순/);
+      // 다음 케이스를 위해 종결 전 정리
+      h.store['db'].prepare('DELETE FROM paper_orders WHERE request_id = ?').run(reqId);
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 14. [R3-M3 & M4] os.tmpdir() 운영 DB 호스트 전역 Lease 통합 및 account-leases.sqlite BEGIN IMMEDIATE 원자성
+// ============================================================================
+
+test('[R3-M3·M4] 비-테스트 운영 환경(NODE_ENV!==test)에서는 os.tmpdir() 하위 서로 다른 두 DB 경로도 기본 규칙만으로 동일한 호스트 전역 account-leases.sqlite에 수렴해 다중 프로세스 동시 획득 시 정확히 1개만 성공하고 나머지는 409 충돌로 차단된다', async (t) => {
+  void t;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'phase0a-r3-sqlite-lease-'));
+  const fakeXdgState = join(tmpDir, 'host-xdg-state');
+  const tmpProdDbA = join(tmpdir(), `prod-tmp-db-a-${randomUUID()}.sqlite`);
+  const tmpProdDbB = join(tmpdir(), `prod-tmp-db-b-${randomUUID()}.sqlite`);
+  const prodEnv: NodeJS.ProcessEnv = {
+    XDG_STATE_HOME: fakeXdgState,
+    HOME: join(tmpDir, 'host-home'),
+  };
+
+  try {
+    // (a) os.tmpdir() 하위 DB 경로라도 비-테스트 러너 환경에서는 호스트 전역 경로로 동일 수렴!
+    const resolvedTmpA = resolveDefaultAccountLeaseDir(tmpProdDbA, prodEnv);
+    const resolvedTmpB = resolveDefaultAccountLeaseDir(tmpProdDbB, prodEnv);
+    const expectedGlobalDir = join(fakeXdgState, 'gon-stock03', 'account-leases');
+    assert.equal(resolvedTmpA.leaseDir, expectedGlobalDir);
+    assert.equal(resolvedTmpB.leaseDir, expectedGlobalDir);
+
+    const fp = createHash('sha256').update('r3-tmpdir-global-lease').digest('hex');
+    let clockMs = Date.parse('2026-12-03T11:00:00.000Z');
+
+    // leaseDir 명시 주입 없이 기본 규칙(env=prodEnv)만으로 생성한 두 AccountLeaseManager가 동일 account-leases.sqlite에서 충돌!
+    const mgrA = new AccountLeaseManager(tmpProdDbA, {
+      env: prodEnv,
+      heartbeatIntervalMs: 1_000,
+      now: () => clockMs,
+    });
+    const mgrB = new AccountLeaseManager(tmpProdDbB, {
+      env: prodEnv,
+      heartbeatIntervalMs: 1_000,
+      now: () => clockMs,
+    });
+
+    try {
+      assert.equal(mgrA.leaseDbPath, join(expectedGlobalDir, 'account-leases.sqlite'));
+      assert.equal(mgrB.leaseDbPath, mgrA.leaseDbPath);
+
+      const recA = mgrA.acquire(fp);
+      assert.equal(recA.instanceId, mgrA.instanceId);
+
+      // (b) BEGIN IMMEDIATE SQLite 원자적 잠금 충돌(409) 검증
+      assert.throws(
+        () => mgrB.acquire(fp),
+        (err: unknown) =>
+          err instanceof AccountLeaseConflictError &&
+          err.status === 409 &&
+          err.reasonCode === 'ACCOUNT_LEASE_CONFLICT',
+      );
+
+      // 하트비트 TTL 초과(> 3,000ms) 시 BEGIN IMMEDIATE 단일 트랜잭션으로 stale 원자 회수!
+      clockMs += 3_500;
+      const recB = mgrB.acquire(fp);
+      assert.equal(recB.instanceId, mgrB.instanceId);
+      assert.equal(mgrA.inspect(fp)?.instanceId, mgrB.instanceId);
+    } finally {
+      mgrA.close();
+      mgrB.close();
+    }
+
+    assert.equal(mgrB.inspect(fp), null, 'close() 후 SQLite 테이블에서 점유 행이 삭제되어야 한다');
+    assert.throws(() => mgrB.acquire(fp), /이미 종료\(close\)된 AccountLeaseManager/);
+
+    // (c) 실제 비-테스트 자식 OS 프로세스 2개가 /tmp 하위 서로 다른 DB 경로로 동시에 acquire 경합 시
+    //     커널 SQLite BEGIN IMMEDIATE 잠금으로 정확히 1개만 성공하고 1개는 409로 차단됨을 검증!
+    const workerScript = [
+      "import { AccountLeaseManager, AccountLeaseConflictError } from './server/account-lease.ts';",
+      'const mgr = new AccountLeaseManager(process.env.TARGET_DB);',
+      'try {',
+      '  mgr.acquire(process.env.TARGET_FP);',
+      "  process.stdout.write('ACQUIRED\\n');",
+      '  await new Promise(r => setTimeout(r, 250));',
+      '} catch (err) {',
+      '  if (err instanceof AccountLeaseConflictError && err.status === 409) {',
+      "    process.stdout.write('CONFLICT_409\\n');",
+      '  } else {',
+      '    throw err;',
+      '  }',
+      '} finally {',
+      '  mgr.close();',
+      '}',
+    ].join('\n');
+
+    const runProdWorker = (targetDb: string) =>
+      new Promise<string>((resolveOut, rejectOut) => {
+        const cleanEnv: NodeJS.ProcessEnv = {
+          PATH: process.env.PATH,
+          XDG_STATE_HOME: fakeXdgState,
+          HOME: join(tmpDir, 'host-home'),
+          TARGET_DB: targetDb,
+          TARGET_FP: fp,
+        };
+        const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', workerScript], {
+          cwd: process.cwd(),
+          env: cleanEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => {
+          stdout += String(d);
+        });
+        child.stderr.on('data', (d) => {
+          stderr += String(d);
+        });
+        child.on('error', rejectOut);
+        child.on('close', (code) => {
+          if (code !== 0) {
+            rejectOut(new Error(`child failed (${code}): ${stderr}`));
+          } else {
+            resolveOut(stdout.trim());
+          }
+        });
+      });
+
+    const raceOutputs = await Promise.all([runProdWorker(tmpProdDbA), runProdWorker(tmpProdDbB)]);
+    assert.deepEqual(
+      raceOutputs.sort(),
+      ['ACQUIRED', 'CONFLICT_409'],
+      '실제 별도 OS 프로세스 2개가 /tmp 하위 서로 다른 DB로 동시 경합할 때 정확히 1개만 ACQUIRED, 1개는 CONFLICT_409여야 한다',
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 15. [R3-m1 & m3] 모순 서명·감사·이벤트 단일 트랜잭션 원자성 및 중첩 SAVEPOINT 롤백 시 회전 경보 생존
+// ============================================================================
+
+test('[R3-m1·m3] reconcile_contradiction 감사 실패 시 서명만 선커밋되지 않고 함께 롤백되어 재시도 시 정상 기록되며, 바깥 트랜잭션이 ROLLBACK되어도 rotateSettledPaperOrders 회전 예외 경보가 유실되지 않는다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T11:15:00+09:00'),
+  });
+  const paper = new PaperBroker(h.store, h.kis);
+  try {
+    // 1) [m1] paper_audit INSERT 실패 시 paper_contradiction_guard 서명도 함께 롤백되어 영구 누락이 없어야 함!
+    const reqId = randomUUID();
+    const sub = await paper.submit({
+      requestId: reqId,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+    });
+    const odno = sub.brokerId!;
+    h.mockState.brokerOrders = [
+      {
+        odno,
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '140000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    assert.equal((await paper.refresh(true)).orders[0]!.status, 'filled');
+
+    // 사후 모순 응답 설정 + paper_audit 강제 실패 트리거 설치
+    h.mockState.brokerOrders[0].tot_ccld_qty = '1';
+    h.mockState.brokerOrders[0].cncl_yn = 'Y';
+    h.mockState.brokerOrders[0].cncl_cfrm_qty = '1';
+    h.store['db'].exec(
+      "CREATE TRIGGER fail_contradiction_audit BEFORE INSERT ON paper_audit BEGIN SELECT RAISE(FAIL, 'audit write failure'); END;",
+    );
+
+    await assert.rejects(() => paper.refresh(true), /audit write failure/);
+    const guardDuringFailure = h.store['db']
+      .prepare('SELECT signature FROM paper_contradiction_guard WHERE request_id = ?')
+      .get(reqId);
+    assert.equal(
+      guardDuringFailure,
+      undefined,
+      '감사 기록 실패 시 paper_contradiction_guard 서명만 선커밋되어 남으면 안 된다',
+    );
+
+    // 트리거 제거 후 동일 모순 응답으로 재조회 → 인메모리 및 DB 모두 막히지 않고 정상 1회 기록!
+    h.store['db'].exec('DROP TRIGGER fail_contradiction_audit;');
+    await paper.refresh(true);
+    assert.equal(
+      h.store.paperAudit(reqId).filter((a) => a.action === 'reconcile_contradiction').length,
+      1,
+      '직전 롤백 후 재시도에서 reconcile_contradiction 감사 기록이 누락 없이 생성되어야 한다',
+    );
+    assert.equal(
+      h.store.read().events.some((e) => e.title === '종결 주문 사후 대조 모순 감지'),
+      true,
+    );
+
+    // 2) [m3] 바깥 트랜잭션(BEGIN IMMEDIATE) 내부에서 rotateSettledPaperOrders 실패 후 바깥 트랜잭션이 ROLLBACK되어도 경보 생존!
+    const dupId = 'nested-tx-dup-archive-id';
+    const dupBody = JSON.stringify({
+      requestId: dupId,
+      code: '069500',
+      side: 'buy',
+      qty: 1,
+      price: 35_000,
+      createdAt: '2026-12-01T01:00:00.000Z',
+      tradeDate: '20261201',
+      status: 'rejected',
+      filled: 0,
+      remaining: 1,
+      notSent: true,
+      message: '전일 거절',
+    });
+    h.store['db'].prepare('INSERT INTO paper_orders (request_id, body) VALUES (?, ?)').run(dupId, dupBody);
+    h.store['db']
+      .prepare('INSERT INTO paper_orders_archive (request_id, body, archived_at) VALUES (?, ?, ?)')
+      .run(dupId, dupBody, '2026-12-02T00:00:00.000Z');
+
+    h.store['db'].exec('BEGIN IMMEDIATE');
+    try {
+      const rotatedInNested = h.store.rotateSettledPaperOrders('20261203');
+      assert.equal(rotatedInNested, 0);
+      throw new Error('force outer rollback');
+    } catch {
+      h.store['db'].exec('ROLLBACK');
+    }
+
+    // 바깥 트랜잭션이 통째로 ROLLBACK된 직후에도 회전 예외 경보가 워크스페이스 이벤트에 살아 있어야 함!
+    const warningEvents = h.store
+      .read()
+      .events.filter((e) => e.title === '주문 원장 아카이브 회전 예외 격리');
+    assert.equal(
+      warningEvents.length,
+      1,
+      '중첩 트랜잭션 내부 회전 실패 후 바깥 트랜잭션이 롤백되어도 경보 이벤트가 유실되지 않아야 한다',
+    );
+  } finally {
+    h.cleanup();
   }
 });

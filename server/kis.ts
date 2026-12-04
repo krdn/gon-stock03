@@ -1037,15 +1037,44 @@ export class KisClient {
       for (const o of parsed.data.output1) {
         if (![o.ord_qty, o.ord_unpr, o.tot_ccld_qty, o.rmn_qty].every(Number.isSafeInteger) || o.ord_qty <= 0 || o.tot_ccld_qty + o.rmn_qty > o.ord_qty) throw new Error('KIS 주문 조회 수량 계약이 일치하지 않습니다.');
         if (rows.some(row => row.date === o.ord_dt && row.organization.replace(/^0+(?=\d)/, '') === o.ord_gno_brno.replace(/^0+(?=\d)/, '') && row.brokerId.replace(/^0+(?=\d)/, '') === o.odno.replace(/^0+(?=\d)/, ''))) throw new Error('KIS 주문 조회에 중복 주문번호가 있습니다.');
-        const validFillAmount = o.tot_ccld_amt !== undefined && o.tot_ccld_amt > 0 && o.tot_ccld_qty > 0 ? o.tot_ccld_amt : undefined;
-        const validConfirmedCancelQty = o.cncl_cfrm_qty !== undefined && o.tot_ccld_qty + o.cncl_cfrm_qty + o.rmn_qty <= o.ord_qty ? o.cncl_cfrm_qty : undefined;
-        const validRejectedQty =
-          o.rjct_qty !== undefined &&
-          o.rjct_qty > 0 &&
-          o.tot_ccld_qty + (validConfirmedCancelQty ?? 0) + o.rjct_qty + o.rmn_qty <= o.ord_qty
-            ? o.rjct_qty
+        const cancelQty = o.cncl_cfrm_qty;
+        const rejQty = o.rjct_qty;
+        const sumWithExtras = o.tot_ccld_qty + (cancelQty ?? 0) + (rejQty ?? 0) + o.rmn_qty;
+        const settledPartialMismatch =
+          o.rmn_qty === 0 &&
+          o.tot_ccld_qty < o.ord_qty &&
+          ((o.cncl_yn === 'Y' && cancelQty !== undefined && sumWithExtras !== o.ord_qty) ||
+            (((cancelQty ?? 0) > 0 || (rejQty ?? 0) > 0) && sumWithExtras !== o.ord_qty));
+        const zeroFillWithAmount =
+          o.tot_ccld_qty === 0 && o.tot_ccld_amt !== undefined && o.tot_ccld_amt > 0;
+        const quantityInconsistent =
+          sumWithExtras > o.ord_qty || settledPartialMismatch || zeroFillWithAmount;
+        const validFillAmount =
+          o.tot_ccld_amt !== undefined && o.tot_ccld_amt > 0 && o.tot_ccld_qty > 0
+            ? o.tot_ccld_amt
             : undefined;
-        rows.push({ ...(validFillAmount !== undefined && { fillAmount: validFillAmount }), ...(validRejectedQty !== undefined && { rejectedQty: validRejectedQty }), ...(o.ord_dvsn_cd === '01' ? { orderType: 'market' as const } : {}), brokerId: o.odno, date: o.ord_dt, code: o.pdno, name: o.prdt_name, side: o.sll_buy_dvsn_cd === '02' ? 'buy' : 'sell', qty: o.ord_qty, price: o.ord_unpr, filled: o.tot_ccld_qty, remaining: o.rmn_qty, cancelled: o.cncl_yn === 'Y', confirmedCancelQty: validConfirmedCancelQty, organization: o.ord_gno_brno });
+        rows.push({
+          ...(validFillAmount !== undefined ? { fillAmount: validFillAmount } : {}),
+          ...(rejQty !== undefined && rejQty > 0
+            ? { rejectedQty: rejQty }
+            : rejQty === 0
+              ? { rejectedQty: 0 }
+              : {}),
+          ...(quantityInconsistent ? { quantityInconsistent: true } : {}),
+          ...(o.ord_dvsn_cd === '01' ? { orderType: 'market' as const } : {}),
+          brokerId: o.odno,
+          date: o.ord_dt,
+          code: o.pdno,
+          name: o.prdt_name,
+          side: o.sll_buy_dvsn_cd === '02' ? 'buy' : 'sell',
+          qty: o.ord_qty,
+          price: o.ord_unpr,
+          filled: o.tot_ccld_qty,
+          remaining: o.rmn_qty,
+          cancelled: quantityInconsistent ? false : o.cncl_yn === 'Y',
+          confirmedCancelQty: cancelQty,
+          organization: o.ord_gno_brno,
+        });
       }
       if (!['M', 'F'].includes(response.headers.get('tr_cont') ?? '')) return rows;
       fk = parsed.data.ctx_area_fk100?.trim() ?? ''; nk = parsed.data.ctx_area_nk100?.trim() ?? '';

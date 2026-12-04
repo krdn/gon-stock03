@@ -90,6 +90,9 @@ export function previousKrxTradingDay(currentDay: string): string | null {
 export class Store {
   private db: DatabaseSync;
   readonly accountLease: AccountLeaseManager;
+  private closed = false;
+  private pendingRotationWarnings: string[] = [];
+  private flushingRotationWarnings = false;
   private checkStrategyStartup(contract?: StrategyContract) {
     const has = (name: string) => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
     const pinned = has('strategy_contract') && this.db.prepare('SELECT body FROM strategy_contract WHERE id=1').get()?.body;
@@ -176,6 +179,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_signal_books (account TEXT NOT NULL, day TEXT NOT NULL, inputs_hash TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_claims (signal_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, intent TEXT NOT NULL, reserved_amount INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS autopilot_positions (account TEXT NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
+      CREATE TABLE IF NOT EXISTS autopilot_position_closures (account TEXT NOT NULL, code TEXT NOT NULL, closed_after_claim_rowid INTEGER NOT NULL DEFAULT 0, closed_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, baseline_equity REAL NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_events (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS autopilot_events_account_created ON autopilot_events(account, created_at DESC);
@@ -981,11 +985,43 @@ export class Store {
       return this.runInImmediateTx(executeRotationBody);
     } catch (err) {
       const errDetail = err instanceof Error ? err.message.slice(0, 160) : '알 수 없는 원장 회전 오류';
-      if (!this.db.isTransaction) {
-        try {
-          this.update(state => {
-            const title = '주문 원장 아카이브 회전 예외 격리';
-            if (!state.events.slice(0, 5).some(e => e.title === title && e.detail.includes(errDetail))) {
+      this.enqueueRotationWarning(errDetail);
+      return 0;
+    }
+  }
+  private enqueueRotationWarning(errDetail: string): void {
+    if (!this.pendingRotationWarnings.includes(errDetail)) {
+      this.pendingRotationWarnings.push(errDetail);
+    }
+    if (!this.closed && !this.db.isTransaction) {
+      this.flushPendingRotationWarnings();
+      return;
+    }
+    queueMicrotask(() => {
+      this.flushPendingRotationWarnings();
+    });
+  }
+  private flushPendingRotationWarnings(): void {
+    if (
+      this.closed ||
+      this.flushingRotationWarnings ||
+      this.pendingRotationWarnings.length === 0 ||
+      this.db.isTransaction
+    ) {
+      return;
+    }
+    this.flushingRotationWarnings = true;
+    const details = this.pendingRotationWarnings.splice(0, this.pendingRotationWarnings.length);
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
+        if (row?.body) {
+          const state = JSON.parse(String(row.body)) as State;
+          let mutated = false;
+          const title = '주문 원장 아카이브 회전 예외 격리';
+          for (const errDetail of details) {
+            if (!state.events.slice(0, 10).some(e => e.title === title && e.detail.includes(errDetail))) {
               state.events.unshift({
                 id: randomUUID(),
                 time: new Date().toISOString(),
@@ -996,14 +1032,23 @@ export class Store {
                 environment: 'kis-paper',
                 target: 'orders',
               });
-              if (state.events.length > 200) state.events.length = 200;
+              mutated = true;
             }
-          });
-        } catch {
-          // 경보 기록 실패도 주문/보호매도 진행을 막지 않음
+          }
+          if (mutated) {
+            if (state.events.length > 200) state.events.length = 200;
+            state.revision += 1;
+            this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+          }
         }
+        this.db.exec('COMMIT');
+      } catch {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
       }
-      return 0;
+    } catch {
+      // 경보 기록 실패도 주문/보호매도 진행을 막지 않음
+    } finally {
+      this.flushingRotationWarnings = false;
     }
   }
   hasPaperRun() { return Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='paper_run'").get()); }
@@ -1129,6 +1174,7 @@ export class Store {
       if (audit) this.appendPaperAudit({ ...audit, requestId: order.requestId, after: order.status });
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    finally { this.flushPendingRotationWarnings(); }
   }
   appendPaperAudit(audit: Omit<PaperAudit, 'id' | 'at'>): PaperAudit {
     const entry = { ...audit, id: randomUUID(), at: new Date().toISOString() };
@@ -1138,6 +1184,40 @@ export class Store {
    * 종결 주문에 대한 사후 브로커 응답 모순(`reconcile_contradiction`) 서명을 영속 저장하고,
    * 서버 재시작 이후에도 동일 요청·동일 모순 서명에 대한 경보·감사 중복 폭주를 차단한다.
    */
+  /**
+   * 종결 주문에 대한 사후 브로커 응답 모순(`reconcile_contradiction`) 서명 저장과
+   * `paper_audit` 감사 기록 및 워크스페이스 경보 이벤트 저장을 단일 SQLite 트랜잭션으로 원자 실행한다.
+   */
+  recordPaperContradictionAtomic(params: {
+    requestId: string;
+    signature: string;
+    observedAt: string;
+    audit: Omit<PaperAudit, 'id' | 'at'>;
+    mutateState: (state: State) => void;
+  }): boolean {
+    return this.runInImmediateTx(() => {
+      const existing = this.db
+        .prepare('SELECT signature FROM paper_contradiction_guard WHERE request_id=?')
+        .get(params.requestId) as { signature?: unknown } | undefined;
+      if (existing && String(existing.signature) === params.signature) {
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO paper_contradiction_guard (request_id, signature, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(request_id) DO UPDATE SET signature=excluded.signature, updated_at=excluded.updated_at`,
+        )
+        .run(params.requestId, params.signature, params.observedAt);
+      this.appendPaperAudit(params.audit);
+      const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
+      const state = JSON.parse(String(row!.body)) as State;
+      params.mutateState(state);
+      state.revision += 1;
+      this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+      return true;
+    });
+  }
   recordContradictionSignatureIfChanged(requestId: string, signature: string, nowIso: string): boolean {
     const apply = () => {
       const existing = this.db
@@ -1159,6 +1239,7 @@ export class Store {
   }
   paperAudit(requestId: string): PaperAudit[] { return this.db.prepare('SELECT body FROM paper_audit WHERE request_id=? ORDER BY rowid').all(requestId).map(row => JSON.parse(row.body as string) as PaperAudit); }
   events() {
+    this.flushPendingRotationWarnings();
     const read = new Set(this.db.prepare('SELECT id FROM paper_event_read').all().map(row => row.id));
     const audits = this.db.prepare('SELECT body FROM paper_audit ORDER BY rowid DESC LIMIT 1000').all().map(row => {
       const audit = JSON.parse(row.body as string) as PaperAudit;
@@ -1227,6 +1308,8 @@ export class Store {
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
+    } finally {
+      this.flushPendingRotationWarnings();
     }
   }
   autopilotConfig(): { revision: number; policy: PaperAutopilotPolicy; armed: boolean; armedAt: string | null } {
@@ -1395,25 +1478,44 @@ export class Store {
       .run(requestId, signalKey);
     return res.changes === 1;
   }
+  private markAutopilotPositionClosedInTx(account: string, code: string, closedAt: string): void {
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM autopilot_claims WHERE account=? AND code=?')
+      .get(account, code) as { max_rowid?: unknown } | undefined;
+    const maxRowId = Number(maxRow?.max_rowid ?? 0);
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_position_closures (account, code, closed_after_claim_rowid, closed_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(account, code) DO UPDATE SET
+           closed_after_claim_rowid = MAX(autopilot_position_closures.closed_after_claim_rowid, excluded.closed_after_claim_rowid),
+           closed_at = excluded.closed_at`,
+      )
+      .run(account, code, maxRowId, closedAt);
+  }
   /**
-   * 자율 모의매매가 특정 종목에 대해 신규 진입(`side='buy'`, `status != 'rejected'`)을 집행한 이력이 있는지 확인한다.
+   * 마지막 전량 청산 이후 현재까지 열린 자율 모의매매 신규 진입(`side='buy'`, `status != 'rejected'`) 이력이 있는지 확인한다.
    */
   hasAutopilotEntryForSymbol(account: string, code: string, sinceIso?: string | null): boolean {
+    const closureRow = this.db
+      .prepare('SELECT closed_after_claim_rowid FROM autopilot_position_closures WHERE account=? AND code=?')
+      .get(account, code) as { closed_after_claim_rowid?: unknown } | undefined;
+    const minRowId = Number(closureRow?.closed_after_claim_rowid ?? 0);
     if (sinceIso) {
       return Boolean(
         this.db
           .prepare(
-            "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND created_at>=? LIMIT 1",
+            "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? AND created_at>=? LIMIT 1",
           )
-          .get(account, code, sinceIso),
+          .get(account, code, minRowId, sinceIso),
       );
     }
     return Boolean(
       this.db
         .prepare(
-          "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' LIMIT 1",
+          "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? LIMIT 1",
         )
-        .get(account, code),
+        .get(account, code, minRowId),
     );
   }
   autopilotDayClaimedRequestIds(account: string, day: string): string[] {
@@ -2107,16 +2209,48 @@ export class Store {
       )
       .run(account, validated.code, JSON.stringify(validated), validated.updatedAt);
   }
-  replaceAutopilotPositions(account: string, positions: PaperAutopilotPositionState[]) {
+  replaceAutopilotPositions(
+    account: string,
+    positions: PaperAutopilotPositionState[],
+    options?: { sealUnheldHistoricalClaims?: boolean },
+  ) {
+    const nowIso = new Date().toISOString();
     this.runInImmediateTx(() => {
       const keep = new Set(positions.map((p) => p.code));
       for (const existing of this.autopilotPositions(account)) {
         if (!keep.has(existing.code)) {
           this.db.prepare('DELETE FROM autopilot_positions WHERE account=? AND code=?').run(account, existing.code);
+          this.markAutopilotPositionClosedInTx(account, existing.code, nowIso);
+        }
+      }
+      if (options?.sealUnheldHistoricalClaims) {
+        const claimCodes = this.db
+          .prepare("SELECT DISTINCT code FROM autopilot_claims WHERE account=? AND side='buy'")
+          .all(account)
+          .map((r) => String(r.code));
+        for (const claimCode of claimCodes) {
+          if (!keep.has(claimCode)) {
+            this.markAutopilotPositionClosedInTx(account, claimCode, nowIso);
+          }
         }
       }
       for (const pos of positions) {
         this.saveAutopilotPosition(account, pos);
+      }
+    });
+  }
+  /**
+   * 비가동(disarmed) 상태에서도 계좌 잔고 대조 시 보유 수량이 0이 된 과거 포지션을 즉시 닫아
+   * 이후 외부 수동 재매수가 과거 관리 상태로 오인되는 것을 차단한다.
+   */
+  pruneClosedAutopilotPositions(account: string, activeHeldCodes: ReadonlySet<string>, nowIso: string): void {
+    const existing = this.autopilotPositions(account);
+    const toRemove = existing.filter((p) => !activeHeldCodes.has(p.code));
+    if (toRemove.length === 0) return;
+    this.runInImmediateTx(() => {
+      for (const closedPos of toRemove) {
+        this.db.prepare('DELETE FROM autopilot_positions WHERE account=? AND code=?').run(account, closedPos.code);
+        this.markAutopilotPositionClosedInTx(account, closedPos.code, nowIso);
       }
     });
   }
@@ -2218,15 +2352,27 @@ export class Store {
     }
   }
   read(): State {
+    this.flushPendingRotationWarnings();
     const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
     return JSON.parse(row!.body as string) as State;
   }
   update<T>(fn: (state: State) => T): T {
+    this.flushPendingRotationWarnings();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const state = this.read(); const result = fn(state); state.revision += 1;
-      this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state)); this.db.exec('COMMIT'); return result;
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
+      const state = JSON.parse(row!.body as string) as State;
+      const result = fn(state);
+      state.revision += 1;
+      this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      this.flushPendingRotationWarnings();
+    }
   }
   /**
    * 현재 SQLite 연결의 `PRAGMA busy_timeout`(밀리초)을 설정한다.
@@ -2271,6 +2417,7 @@ export class Store {
     }
   }
   close() {
+    this.closed = true;
     this.accountLease.close();
     this.db.close();
   }

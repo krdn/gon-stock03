@@ -934,6 +934,11 @@ export class PaperAutopilot {
         }
         if (this.armed && this.activeDay === day) {
           this.syncPositionsFromConnection(connection, day);
+        } else {
+          const heldCodes = new Set(
+            connection.balance.positions.filter((p) => p.qty > 0 && /^\d{6}$/.test(p.code)).map((p) => p.code),
+          );
+          this.store.pruneClosedAutopilotPositions(account, heldCodes, nowIso);
         }
         return;
       }
@@ -964,6 +969,11 @@ export class PaperAutopilot {
       }
       if (this.armed && this.activeDay === day) {
         this.syncPositionsFromConnection(connection, day);
+      } else {
+        const heldCodes = new Set(
+          connection.balance.positions.filter((p) => p.qty > 0 && /^\d{6}$/.test(p.code)).map((p) => p.code),
+        );
+        this.store.pruneClosedAutopilotPositions(account, heldCodes, nowIso);
       }
     } catch (err) {
       if (!isSqliteBusyError(err)) {
@@ -1076,12 +1086,11 @@ export class PaperAutopilot {
     for (const row of connection.balance.positions) {
       if (row.qty <= 0 || !/^\d{6}$/.test(row.code)) continue;
       const prior = existingByCode.get(row.code);
-      const alreadyManaged =
-        prior?.managedByAutopilot === true ||
-        this.store.hasAutopilotEntryForSymbol(account, row.code);
       let managedByAutopilot: boolean;
       if (options?.isInitialArm) {
-        managedByAutopilot = alreadyManaged || Boolean(options.adoptSet?.has(row.code));
+        // R3 Blocker 1: 초기·재가동 시 자동 유지는 현재 청산되지 않고 이어진 기존 관리 포지션(prior?.managedByAutopilot === true)만으로 엄격 제한
+        managedByAutopilot =
+          prior?.managedByAutopilot === true || Boolean(options.adoptSet?.has(row.code));
       } else if (prior !== undefined) {
         managedByAutopilot = prior.managedByAutopilot;
       } else {
@@ -1117,7 +1126,9 @@ export class PaperAutopilot {
         }),
       );
     }
-    this.store.replaceAutopilotPositions(account, nextPositions);
+    this.store.replaceAutopilotPositions(account, nextPositions, {
+      sealUnheldHistoricalClaims: Boolean(options?.isInitialArm),
+    });
     return nextPositions;
   }
 

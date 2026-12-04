@@ -532,8 +532,12 @@ function PaperForm() {
     if (!recovery || !recoveryConfirmed || submitting.current || busy || !available) {
       return;
     }
-    const isManualResolution = Boolean(recovery.manualResolutionRequired && recovery.order.brokerId);
-    if (!isManualResolution && recovery.candidates.length !== 1) {
+    const isManualResolution = Boolean(
+      recovery.manualResolutionRequired &&
+        recovery.order.brokerId &&
+        recovery.candidates.length === 1,
+    );
+    if (recovery.candidates.length !== 1) {
       return;
     }
     if (isManualResolution && recoveryReason.trim().length < 2) {
@@ -2188,7 +2192,7 @@ function PaperForm() {
               {c.qty}주 × {c.orderType === 'market' ? '시장가' : `${won(c.price)}원`} · 체결 {c.filled} / 잔량 {c.remaining}
             </p>
           ))}
-          {recovery.manualResolutionRequired && recovery.order.brokerId ? (
+          {recovery.manualResolutionRequired && recovery.order.brokerId && recovery.candidates.length === 1 ? (
             <div className="paper-manual-recovery-fields">
               <p role="status">
                 {recovery.message ?? '잔량 0·취소 근거 미비 불명 주문입니다. KIS 앱 대조 결과를 입력해 확정하세요.'}
@@ -2250,13 +2254,13 @@ function PaperForm() {
               !available ||
               busy ||
               !recoveryConfirmed ||
-              (recovery.manualResolutionRequired && recovery.order.brokerId
+              (recovery.manualResolutionRequired && recovery.order.brokerId && recovery.candidates.length === 1
                 ? recoveryReason.trim().length < 2 || !/^\d{1,5}$/.test(recovery.candidates[0]?.organization ?? recovery.order.organization ?? recoveryOrgInput.trim())
                 : recovery.candidates.length !== 1)
             }
             onClick={() => void recover()}
           >
-            {recovery.manualResolutionRequired && recovery.order.brokerId ? '수동 대조 종결 확정' : '선택 주문 연결'}
+            {recovery.manualResolutionRequired && recovery.order.brokerId && recovery.candidates.length === 1 ? '수동 대조 종결 확정' : '선택 주문 연결'}
           </button>
         </section>
       )}
