@@ -1982,36 +1982,34 @@ export class Store {
 
     const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
 
-    const provenSellSettledOnOrBeforePrior = (reqId: string, order: PaperOrder): boolean => {
-      if (!Number.isFinite(priorMs)) return false;
+    const provenSellBaselineQty = (reqId: string, order: PaperOrder): number => {
+      if (!Number.isFinite(priorMs)) return 0;
       const inlineUpdated = (order as { updatedAt?: unknown }).updatedAt;
       if (typeof inlineUpdated === 'string') {
         const inlineUpdatedMs = Date.parse(inlineUpdated);
-        if (!Number.isFinite(inlineUpdatedMs) || inlineUpdatedMs > priorMs) return false;
+        if (!Number.isFinite(inlineUpdatedMs) || inlineUpdatedMs > priorMs) return 0;
       }
       const metaIso = metaUpdatedByReq.get(reqId);
       if (metaIso !== undefined) {
         const metaMs = Date.parse(metaIso);
-        if (!Number.isFinite(metaMs) || metaMs > priorMs) return false;
+        if (!Number.isFinite(metaMs) || metaMs > priorMs) return 0;
       }
 
-      // 주의: paper_order_checks.observed_at은 partial(부분체결) 상태의 단순 조회 시에도 기록되어
-      // 종결 상태나 체결 수량을 전혀 입증하지 못하므로 절대 종결 증거로 사용하지 않는다.
-      const quantitativeSettledTimestamps: number[] = [];
+      // 주의: paper_order_checks.observed_at 및 수량(reconciledFilled) 없는 단순 reconciledAt은
+      // 부분체결 시점 기록과 구분되지 않아 종결 체결 수량을 입증하지 못하므로 절대 기준량 근거로 쓰지 않는다.
+      let provenQty = 0;
 
       const inlineReconciled = (order as { reconciledAt?: unknown }).reconciledAt;
       const inlineReconciledFilled = (order as { reconciledFilled?: unknown }).reconciledFilled;
       if (typeof inlineReconciled === 'string') {
         const recMs = Date.parse(inlineReconciled);
-        if (!Number.isFinite(recMs) || recMs > priorMs) return false;
-        const qtyProvenByMeta =
-          inlineReconciledFilled !== undefined
-            ? typeof inlineReconciledFilled === 'number' &&
-              Number.isSafeInteger(inlineReconciledFilled) &&
-              inlineReconciledFilled >= order.filled
-            : order.status === 'filled' && order.filled === order.qty && order.remaining === 0;
-        if (qtyProvenByMeta) {
-          quantitativeSettledTimestamps.push(recMs);
+        if (!Number.isFinite(recMs) || recMs > priorMs) return 0;
+        if (
+          typeof inlineReconciledFilled === 'number' &&
+          Number.isSafeInteger(inlineReconciledFilled) &&
+          inlineReconciledFilled > 0
+        ) {
+          provenQty = Math.max(provenQty, Math.min(order.filled, inlineReconciledFilled));
         }
       }
 
@@ -2026,7 +2024,7 @@ export class Store {
           const evMs = a.evidence?.observedAt ? Date.parse(a.evidence.observedAt) : NaN;
           const atMs = Date.parse(a.at);
           if ((Number.isFinite(evMs) && evMs > priorMs) || (Number.isFinite(atMs) && atMs > priorMs)) {
-            return false;
+            return 0;
           }
           if (
             (a.action === 'reconcile' || a.action === 'recovery-confirm') &&
@@ -2034,8 +2032,7 @@ export class Store {
           ) {
             const proofMs = Number.isFinite(evMs) ? evMs : atMs;
             const evOrders = a.evidence?.orders;
-            let qtyProvenByAudit = false;
-            if (Array.isArray(evOrders) && order.brokerId) {
+            if (Number.isFinite(proofMs) && proofMs <= priorMs && Array.isArray(evOrders) && order.brokerId) {
               const ordOrgNorm =
                 order.organization && order.organization.trim().length > 0
                   ? normId(order.organization)
@@ -2049,25 +2046,17 @@ export class Store {
               if (
                 matchedEvRows.length === 1 &&
                 !matchedEvRows[0]!.quantityInconsistent &&
-                matchedEvRows[0]!.filled >= order.filled
+                Number.isSafeInteger(matchedEvRows[0]!.filled) &&
+                matchedEvRows[0]!.filled > 0
               ) {
-                qtyProvenByAudit = true;
+                provenQty = Math.max(provenQty, Math.min(order.filled, matchedEvRows[0]!.filled));
               }
-            } else if (!evOrders && a.after === 'filled' && order.filled === order.qty) {
-              qtyProvenByAudit = true;
-            }
-            if (qtyProvenByAudit && Number.isFinite(proofMs)) {
-              quantitativeSettledTimestamps.push(proofMs);
             }
           }
         }
       }
 
-      // 오직 prior.updatedAt 이전 타임스탬프와 함께 종결 상태 + 체결수량(>= order.filled)이 양적으로 입증된 경우만 인정
-      return (
-        quantitativeSettledTimestamps.length > 0 &&
-        Math.max(...quantitativeSettledTimestamps) <= priorMs
-      );
+      return provenQty;
     };
 
     for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
@@ -2098,10 +2087,12 @@ export class Store {
         if (
           createdOnOrBeforePrior &&
           localOrder.filled > 0 &&
-          detail.qty <= localOrder.filled &&
-          provenSellSettledOnOrBeforePrior(reqId, localOrder)
+          detail.qty <= localOrder.filled
         ) {
-          sellFills[key] = localOrder.filled;
+          const provenBaseline = provenSellBaselineQty(reqId, localOrder);
+          if (provenBaseline > 0) {
+            sellFills[key] = provenBaseline;
+          }
         }
       } else if (priorObsCompact !== null && detail.date < priorObsCompact) {
         sellFills[key] = detail.qty;

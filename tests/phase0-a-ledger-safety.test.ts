@@ -8741,3 +8741,148 @@ test('[R13-M1] 로컬 주문에 organization이 없고 브로커 스냅샷에 �
     h.cleanup();
   }
 });
+
+// ============================================================================
+// 47. [R14-B1] reconciledFilled 수량이 없는 단순 reconciledAt 구형 매도의 기준량 0 Fail-Closed 차감
+// ============================================================================
+
+test('[R14-B1] 추적 행 없는 구형 원장(관리 1주)에서 reconciledAt <= prior.updatedAt은 본문에 존재하나 reconciledFilled 수량이 없고 종결 감사가 없는 구형 매도(filled=2/2) + 외부 재매수 1주 시, 수량 없는 reconciledAt을 전량 체결로 오인하지 않고 managedQty=0·보호매도 한도 0주로 차감한다', async (t) => {
+  const t0Ms = Date.parse('2026-12-03T09:05:00+09:00');
+  const t1Ms = Date.parse('2026-12-03T09:10:00+09:00');
+  const t2Ms = Date.parse('2026-12-03T09:20:00+09:00');
+  syncClock(t, t1Ms);
+
+  const h = createPhase0Harness({
+    t,
+    initialNow: t1Ms,
+  });
+  const acct = h.kis.accountFingerprint();
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
+  seedPreOpenBaseline(h.store, acct, '2026-12-03', 10_000_000);
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const srv = await h.startHttpServer();
+  try {
+    await srv.postJson('/api/autopilot/policy', {
+      expectedRevision: 1,
+      policy: { useChandelierTrail: false, stopLossPct: 3.5, maxOrderAmount: 500_000 },
+    });
+
+    // 구형 원장 시뮬레이션:
+    // - autopilot_positions에 관리 1주(prior.updatedAt = T1), 추적 행(autopilot_position_tracking) 없음!
+    // - 매도 주문 본문에 reconciledAt = T0(<= T1)는 있으나 reconciledFilled 수량 필드가 없고 종결 감사도 없는 filled=2/2 구형 매도!
+    const sellReqId = 'r14-b1-unquantified-reconciled-at-sell';
+    h.store['db']
+      .prepare('INSERT INTO paper_orders (request_id, body) VALUES (?, ?)')
+      .run(
+        sellReqId,
+        JSON.stringify({
+          requestId: sellReqId,
+          code: '005930',
+          side: 'sell',
+          qty: 2,
+          price: 70_000,
+          createdAt: '2026-12-03T00:02:00.000Z',
+          reconciledAt: new Date(t0Ms).toISOString(), // <= prior.updatedAt(T1), 단 reconciledFilled 없음!
+          tradeDate: '20261203',
+          status: 'filled',
+          brokerId: '99951',
+          organization: '01234',
+          filled: 2,
+          remaining: 0,
+          fillAmount: 140_000,
+          message: '부분체결 시점 reconciledAt만 남고 이후 2/2로 덮인 구형 매도',
+        }),
+      );
+    h.store.saveAutopilotPosition(acct, {
+      code: '005930',
+      name: '삼성전자',
+      kind: 'stock',
+      qty: 1,
+      sellableQty: 1,
+      averagePrice: 70_000,
+      currentPrice: 70_000,
+      highestPrice: 70_000,
+      atrValue: 700,
+      stopLossPrice: 67_550,
+      chandelierStopPrice: null,
+      effectiveStopPrice: 67_550,
+      takeProfitPrice: 75_600,
+      distanceToStopPct: 3.62,
+      entryDay: '2026-12-03',
+      carriedOver: false,
+      managedByAutopilot: true,
+      managedQty: 1,
+      updatedAt: new Date(t1Ms).toISOString(),
+    });
+    assert.equal(h.store.autopilotPositionTracking(acct, '005930'), null);
+
+    // T2(09:20 KST): 매도 2주 체결 + 외부 수동 재매수 1주(계좌 잔고 1주) 후 가동(arm)
+    syncClock(t, t2Ms);
+    h.setNow(t2Ms);
+    h.mockState.brokerOrders = [
+      {
+        odno: '99951',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '140000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+      {
+        odno: '99952',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02', // 외부 수동 재매수 1주
+        ord_qty: '1',
+        ord_unpr: '70500',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70500',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    h.mockState.positions = [
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '70500', prpr: '70500' },
+    ];
+
+    const armRes = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: [] });
+    assert.equal(armRes.status, 200);
+    const pos = armRes.body.autopilot.positions.find((p: { code: string }) => p.code === '005930');
+    assert.equal(
+      pos?.managedQty,
+      0,
+      'reconciledFilled 수량 없는 단순 reconciledAt 단독으로는 과거 기준량을 인정하면 안 되며 managedQty===0이어야 한다',
+    );
+    assert.equal(pos?.managedByAutopilot, false);
+
+    // 손절가 이하 WS 틱 유입 시 보호매도 한도 0주(발주 0건) 검증!
+    const ws = h.sockets.at(-1)!;
+    ws.emit('open');
+    ws.acknowledgeAll(armRes.body.autopilot.signalBook.subscribedCodes, CANARY.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const tickMs = Date.parse('2026-12-03T09:20:06+09:00');
+    syncClock(t, tickMs);
+    h.setNow(tickMs);
+    h.mockState.quotes.set('005930', { price: 65_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    ws.frame(buildWsPriceFrame('005930', 65_000, 60, '092005', '20261203'));
+    await new Promise((r) => setTimeout(r, 80));
+
+    const sellSubmissions = h.submittedOrders.filter((o) => o.tr === 'VTTC0011U');
+    assert.equal(sellSubmissions.length, 0, '외부 재매수 1주에 대해 보호매도 발주가 0건이어야 한다');
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
