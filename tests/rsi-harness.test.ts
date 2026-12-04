@@ -615,7 +615,7 @@ test('1. rsi/program.md는 rsi-program/1 단일 JSON 펜스·허용/금지 키·
   }
 });
 
-test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs·eval-pins.json 및 shared/quant/*.ts의 AST 전체 상대 import 폐포·package.json·시드 전수(총 24건)를 누락 없이 포함한다', async () => {
+test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs·eval-pins.json 및 shared/quant/*.ts의 AST 전체 상대 import 폐포·package.json·시드 전수(총 25건)를 누락 없이 포함한다', async () => {
   const scorerMod = await loadScorerModule();
   const raw = readFileSync(PROGRAM_MD_PATH, 'utf8');
   const { contract } = parseAndValidateProgramMdStandalone(raw);
@@ -623,7 +623,7 @@ test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs·eval-pins.json 및 share
   const frozenSet = new Set(frozenList);
 
   assert.equal(frozenSet.size, frozenList.length, 'frozen.repoPaths에 중복 항목이 없어야 합니다.');
-  assert.equal(frozenList.length, 24, `frozen.repoPaths는 정확히 24건이어야 합니다(현재 ${frozenList.length}건).`);
+  assert.equal(frozenList.length, 25, `frozen.repoPaths는 정확히 25건이어야 합니다(현재 ${frozenList.length}건).`);
   assert.ok(frozenSet.has('package.json'), 'package.json이 frozen.repoPaths에 포함되어야 합니다.');
   assert.ok(
     frozenSet.has('rsi/eval/eval-pins.json'),
@@ -661,7 +661,7 @@ test('2. program.md frozen.repoPaths는 rsi/eval/*.mjs·eval-pins.json 및 share
     .filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'))
     .map((f) => path.join(QUANT_DIR, f))
     .sort();
-  assert.equal(quantFiles.length, 12, 'shared/quant/에는 정확히 12개의 .ts 모듈이 존재해야 합니다.');
+  assert.equal(quantFiles.length, 13, 'shared/quant/에는 정확히 13개의 .ts 모듈이 존재해야 합니다.');
 
   const seedFiles = readdirSync(SEEDS_DIR)
     .filter((f) => f.endsWith('.json'))

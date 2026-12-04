@@ -9,6 +9,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { WorkerOptions } from 'node:worker_threads';
 import { runPairedAblation } from '../../shared/quant/bootstrap.ts';
+import {
+  CORPORATE_ACTION_RULE_VERSION,
+  assertCorporateActionSymbolCode,
+  normalizeToIsoDate,
+} from '../../shared/quant/corporate-actions.ts';
 import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import { DEFAULT_MANUAL_PRESET_RISK } from '../../shared/quant/guardrail-induction.ts';
 import { genomeWarmup, isPortfolioSignal } from '../../shared/quant/signals.ts';
@@ -164,14 +169,14 @@ function parseStrictQuery(
       throw new ResearchHttpError(
         400,
         'UNKNOWN_QUERY_PARAM',
-        `허용되지 않은 쿼리 파라미터입니다('${key}').`,
+        '허용되지 않은 쿼리 파라미터가 포함되어 있습니다.',
       );
     }
     if (seenKeys.has(key) || parsed.searchParams.getAll(key).length > 1) {
       throw new ResearchHttpError(
         400,
         'DUPLICATE_QUERY_PARAM',
-        `중복된 쿼리 파라미터입니다('${key}').`,
+        '중복된 쿼리 파라미터가 포함되어 있습니다.',
       );
     }
     seenKeys.add(key);
@@ -530,8 +535,11 @@ export function createResearchMount(
             sendJson(res, 403, { error: '워크스페이스 요청 검증에 실패했습니다.' });
             return;
           }
-          const ct = req.headers['content-type'] ?? '';
-          if (!ct.toLowerCase().startsWith('application/json')) {
+          const rawCt = Array.isArray(req.headers['content-type'])
+            ? req.headers['content-type'].join(',')
+            : (req.headers['content-type'] ?? '');
+          const mimeEssence = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+          if (mimeEssence !== 'application/json') {
             throw new ResearchHttpError(
               400,
               'INVALID_CONTENT_TYPE',
@@ -1015,6 +1023,118 @@ export function createResearchMount(
           parseStrictQuery(rawUrl, new Set());
           const runs = readLocalRsiRuns({ rsiDir: mergedOptions.rsiDir });
           sendJson(res, 200, { runs });
+          return;
+        }
+
+        // 14. GET / POST /api/research/corporate-actions
+        if (segments.length === 1 && segments[0] === 'corporate-actions') {
+          if (method === 'GET') {
+            const q = parseStrictQuery(
+              rawUrl,
+              new Set(['code', 'asOf', 'version', 'limit', 'activeOnly']),
+            );
+            const rawCode = q.get('code');
+            let code: string | undefined;
+            if (rawCode !== null) {
+              try {
+                code = assertCorporateActionSymbolCode(rawCode, 'code');
+              } catch (err) {
+                throw new ResearchHttpError(
+                  400,
+                  'INVALID_CORPORATE_ACTION_CODE',
+                  err instanceof Error ? err.message : '유효하지 않은 종목코드입니다.',
+                );
+              }
+            }
+
+            const rawAsOf = q.get('asOf');
+            let asOf: string | undefined;
+            if (rawAsOf !== null) {
+              try {
+                asOf = normalizeToIsoDate(rawAsOf, 'asOf');
+              } catch {
+                throw new ResearchHttpError(
+                  400,
+                  'INVALID_CORPORATE_ACTION_DATE',
+                  '유효하지 않은 기준일(asOf)입니다.',
+                );
+              }
+            }
+
+            const version = parseOptionalIntParam(q.get('version'), 'version', 1, 1_000_000);
+            const limit = parseOptionalIntParam(q.get('limit'), 'limit', 1, 1_000);
+            const rawActiveOnly = q.get('activeOnly');
+            let activeOnly: boolean | undefined;
+            if (rawActiveOnly !== null) {
+              if (rawActiveOnly !== 'true' && rawActiveOnly !== 'false') {
+                throw new ResearchHttpError(
+                  400,
+                  'INVALID_QUERY',
+                  "activeOnly 파라미터는 'true' 또는 'false'여야 합니다.",
+                );
+              }
+              activeOnly = rawActiveOnly === 'true';
+            }
+
+            const latestVersion = svc.store.getLatestCorporateActionLedgerVersion();
+            let selectedVersion = latestVersion;
+            if (version !== undefined) {
+              selectedVersion = svc.store.getCorporateActionLedgerVersion(version);
+              if (!selectedVersion) {
+                throw new ResearchHttpError(
+                  404,
+                  'CORPORATE_ACTION_VERSION_NOT_FOUND',
+                  `기업행위 원장 버전(${version})을 찾을 수 없습니다.`,
+                );
+              }
+            }
+
+            const events =
+              selectedVersion !== null
+                ? svc.store.listCorporateActionEvents({
+                    code,
+                    maxLedgerVersion: selectedVersion.version,
+                    asOf,
+                    activeOnly,
+                    limit,
+                  })
+                : [];
+            const activeEventCount =
+              selectedVersion !== null
+                ? svc.store.listCorporateActionEvents({
+                    code,
+                    maxLedgerVersion: selectedVersion.version,
+                    asOf,
+                    activeOnly: true,
+                  }).length
+                : 0;
+
+            sendJson(res, 200, {
+              ruleVersion: selectedVersion?.ruleVersion ?? CORPORATE_ACTION_RULE_VERSION,
+              latestVersion,
+              selectedVersion,
+              coverage: selectedVersion?.coverage ?? { symbols: [] },
+              crossCheckReport: selectedVersion?.crossCheckReport ?? null,
+              events,
+              activeEventCount,
+              totalEventCount: svc.store.countCorporateActionEvents(),
+            });
+            return;
+          }
+
+          const q = parseStrictQuery(rawUrl, new Set(['dryRun']));
+          const rawDryRun = q.get('dryRun');
+          if (rawDryRun !== null && rawDryRun !== 'true' && rawDryRun !== 'false') {
+            throw new ResearchHttpError(
+              400,
+              'INVALID_QUERY',
+              "dryRun 파라미터는 'true' 또는 'false'여야 합니다.",
+            );
+          }
+          const dryRun = rawDryRun === 'true';
+          const body = await readStrictJsonBody(req);
+          const imported = svc.store.importCorporateActions(body, { dryRun });
+          sendJson(res, 200, imported);
           return;
         }
 
