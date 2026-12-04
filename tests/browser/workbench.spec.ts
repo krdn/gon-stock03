@@ -429,4 +429,54 @@ test('mobile and tablet viewports keep /risk emergency stop shortcut visible and
   await page.locator('.title-actions').getByRole('link', { name: '긴급정지 관리', exact: true }).click();
   await expect(page).toHaveURL(/\/risk$/);
   await expect(page.getByRole('heading', { name: '위험관리.', exact: true })).toBeVisible();
+
+  // 데스크톱(1280x800) 회귀 검증: '화면 설계' 풀 라벨 및 '긴급정지 관리' 지름길이 모두 정상 노출된다.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/dashboard');
+  const desktopDesign = page.locator('.title-actions a.design-shortcut');
+  const desktopRisk = page.locator('.title-actions a.risk-shortcut');
+  await expect(desktopDesign).toBeVisible();
+  await expect(desktopDesign).toContainText('화면 설계');
+  const desktopDesignBox = await desktopDesign.boundingBox();
+  expect(desktopDesignBox).not.toBeNull();
+  expect(desktopDesignBox!.width).toBeGreaterThan(70);
+  await expect(desktopRisk).toBeVisible();
+  await expect(desktopRisk).toContainText('긴급정지 관리');
+  await expect(desktopRisk).toHaveAttribute('href', '/risk');
+
+  // halted: true 상태에서도 모바일(320x740 · 390x844) /risk 지름길('신규 주문 정지 중', danger)이 >=44px·오버플로 0px·클릭 가능으로 유지된다.
+  const haltedState = snapshot();
+  haltedState.risk.halted = true;
+  await page.unroute('**/api/state');
+  await page.route('**/api/state', (route) => route.fulfill({ json: haltedState }));
+
+  for (const vp of [
+    { width: 320, height: 740 },
+    { width: 390, height: 844 },
+  ] as const) {
+    await page.setViewportSize(vp);
+    for (const routePath of ['/dashboard', '/trade?mode=demo', '/settings']) {
+      await page.goto(routePath);
+      const haltedShortcut = page.locator('.title-actions a.risk-shortcut');
+      await expect(haltedShortcut, `halted ${routePath} @ ${vp.width}px`).toBeVisible();
+      await expect(haltedShortcut).toHaveClass(/\bdanger\b/);
+      await expect(haltedShortcut).toContainText('신규 주문 정지 중');
+      await expect(haltedShortcut).toHaveAttribute('href', '/risk');
+
+      const box = await haltedShortcut.boundingBox();
+      expect(box, `halted ${routePath} @ ${vp.width}px boundingBox`).not.toBeNull();
+      expect(box!.height, `halted ${routePath} @ ${vp.width}px >=44px`).toBeGreaterThanOrEqual(44);
+
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+        `halted ${routePath} @ ${vp.width}px horizontal overflow`,
+      ).toBe(true);
+    }
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/trade?mode=demo');
+  await page.locator('.title-actions').getByRole('link', { name: '신규 주문 정지 중', exact: true }).click();
+  await expect(page).toHaveURL(/\/risk$/);
+  await expect(page.getByRole('heading', { name: '위험관리.', exact: true })).toBeVisible();
 });

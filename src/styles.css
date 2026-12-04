@@ -227,12 +227,14 @@
   .order-system-status { margin-bottom: 6px; }
 }
 
-/* 헤더 비상 긴급정지(/risk) 지름길 최우선 노출 및 모바일·태블릿(<=1000px) 44px 터치 타깃 보장 */
+/* 헤더 비상 긴급정지(/risk) 지름길 최우선 노출 및 모바일·태블릿(<=1000px) 44px 터치 타깃 + 390px 세로 높이 보존 */
 .page-title > div:first-child { min-width: 0; }
 .title-actions { flex-wrap: wrap; align-items: center; }
 .title-actions .risk-shortcut { flex-shrink: 0; }
 .title-actions .button.quiet.risk-shortcut { border: 1px solid #d4dde2; color: #3d4e58; }
 @media (max-width: 1000px) {
+  .page-title > div:first-child { flex: 1 1 0; min-width: 0; }
+  .title-actions { flex-shrink: 0; gap: 6px; }
   .title-actions .risk-shortcut {
     display: inline-flex;
     min-height: 44px;
@@ -241,9 +243,10 @@
   }
   .title-actions .design-shortcut {
     position: relative;
+    width: 44px;
     min-width: 44px;
     min-height: 44px;
-    padding: 0 10px;
+    padding: 0;
     gap: 0;
     flex-shrink: 0;
   }
@@ -258,17 +261,37 @@
   }
 }
 @media (max-width: 700px) {
-  .page-title { flex-wrap: wrap; }
-  .title-actions { max-width: 100%; }
+  main { padding: 14px 16px 18px; }
+  .page-title {
+    margin-bottom: 12px;
+    gap: 8px;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+  .page-title:has(.title-actions > :nth-child(3)) { flex-wrap: wrap; }
+  .page-title h1 { font-size: 24px; line-height: 1.3; }
+  .page-title p { margin-top: 3px; line-height: 1.35; }
+  .title-actions {
+    flex-wrap: nowrap;
+    max-width: 100%;
+    gap: 6px;
+  }
+  .page-title:has(.title-actions > :nth-child(3)) .title-actions { flex-wrap: wrap; }
   .title-actions .button.risk-shortcut {
     min-height: 44px;
-    padding: 10px 12px;
+    padding: 0 10px;
+    gap: 5px;
     font-size: 11px;
   }
   .title-actions .button.design-shortcut {
+    width: 44px;
     min-width: 44px;
     min-height: 44px;
     padding: 0;
     gap: 0;
   }
+}
+@media (max-width: 360px) {
+  .page-title { flex-wrap: wrap; }
+  .title-actions { flex-wrap: wrap; }
 }

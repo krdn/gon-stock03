@@ -406,15 +406,15 @@ export function evaluateOncePreflight(
     items.push({
       id: 'once-calendar',
       label: '실행일 · KRX 달력',
-      severity: 'unknown',
-      detail: `달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외 — 휴장일 직접 확인 필요 · ${terms.date})`,
+      severity: 'block',
+      detail: `달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외 — 휴장일 직접 확인 필요 · ${terms.date}) · 스냅샷 갱신 전까지 고정 차단(Fail-Closed)`,
     });
   } else if (!isKrxTradingDay(terms.date)) {
     items.push({
       id: 'once-calendar',
       label: '실행일 · KRX 달력',
-      severity: 'warn',
-      detail: `${terms.date}은 ${year}년 KRX 휴장일(공휴일)입니다. 정규장이 열리지 않습니다.`,
+      severity: 'block',
+      detail: `${terms.date}은 ${year}년 KRX 휴장일(공휴일)입니다. 정규장이 열리지 않아 고정이 차단됩니다(Fail-Closed).`,
     });
   } else if (needsSessionNotice(terms.date)) {
     const applied = resolveSessionNotice(terms.date, policy.exchangeNotice);
@@ -479,8 +479,8 @@ export function evaluateOncePreflight(
     items.push({
       id: 'once-session',
       label: 'KRX 교집합 시간창',
-      severity: 'unknown',
-      detail: `달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외) — ${terms.date}의 KRX 휴장일·정규장 여부를 확정할 수 없어 정책 고정 시 Fail-Closed 차단됩니다.`,
+      severity: 'block',
+      detail: `달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외 · Fail-Closed 차단) — ${terms.date}의 KRX 휴장일·정규장 여부를 확정할 수 없어 실행 시간창이 차단됩니다.`,
     });
   } else if (!bounds) {
     items.push({
@@ -861,16 +861,16 @@ export function evaluateStrategyPreflight(
         items.push({
           id: 'strategy-window',
           label: '계약 기간 · KRX 교집합 세션',
-          severity: 'warn',
-          detail: `기간 ${durationText} · 특별 개장일(${firstUnconfirmedNoticeOverlap.date}) 공식 정규장 공지 미입력 — KRX 공지 시각을 확인해 직접 입력하세요.`,
+          severity: 'block',
+          detail: `기간 ${durationText} · 특별 개장일(${firstUnconfirmedNoticeOverlap.date}) 공식 정규장 공지 미입력으로 유효 KRX 시간창이 없어 고정이 차단됩니다(Fail-Closed) — KRX 공지 시각을 확인해 직접 입력하세요.`,
         });
       } else if (firstUnknownOverlap) {
         const slot = `${firstUnknownOverlap.date} ${kstFromMs(firstUnknownOverlap.start).slice(11, 16)}~${kstFromMs(firstUnknownOverlap.end).slice(11, 16)} KST`;
         items.push({
           id: 'strategy-window',
           label: '계약 기간 · KRX 교집합 세션',
-          severity: 'unknown',
-          detail: `기간 ${durationText} · 교집합 ${slot} · 달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외 — 휴장일 직접 확인 필요)`,
+          severity: 'block',
+          detail: `기간 ${durationText} · 교집합 ${slot} · 달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외 — 휴장일 직접 확인 필요) · 유효 KRX 시간창이 없어 고정이 차단됩니다(Fail-Closed).`,
         });
       } else if (firstHolidayOverlap) {
         const holidayYearLabel =
@@ -878,8 +878,8 @@ export function evaluateStrategyPreflight(
         items.push({
           id: 'strategy-window',
           label: '계약 기간 · KRX 교집합 세션',
-          severity: 'warn',
-          detail: `기간 ${durationText} · 탐색 구간 내 교집합 일자(${firstHolidayOverlap.date} 등)가 모두 ${holidayYearLabel} KRX 공휴일입니다. 실제 거래일을 확인하세요.`,
+          severity: 'block',
+          detail: `기간 ${durationText} · 탐색 구간 내 교집합 일자(${firstHolidayOverlap.date} 등)가 모두 ${holidayYearLabel} KRX 공휴일입니다. 유효 KRX 시간창이 없어 고정이 차단됩니다(Fail-Closed). 실제 거래일을 확인하세요.`,
         });
       } else {
         items.push({

@@ -90,7 +90,8 @@ const MAX_CONTRACT_WINDOW_SCAN_DAYS = 31;
 
 /**
  * 1회 승인(`once`) 또는 전략 계약(`strategy`)의 실행 기간이 미래의 유효한 KRX 정규장 시간창과 겹치는지 검증한다.
- * - 정책 포함(`terms.policy`) 경로는 `resolveConfirmedKrxHours` 및 `sessionBounds`로 평일 KRX 휴장일·주말·미공지 특수일·미검증 연도를 Fail-Closed 차단한다.
+ * - 정책 포함(`terms.policy`) 및 비정책(레거시) 경로 모두 `isCalendarSnapshotFresh`·`isKrxTradingDay`·`resolveConfirmedKrxHours`·`sessionBounds`로
+ *   평일 KRX 휴장일·주말·미공지 특수일·미검증 연도(2028+ 포함)를 Fail-Closed 차단한다.
  * - 전략 계약은 단일 하드코딩 날짜 대신 `KRX_REQUIRED_SESSION_NOTICE_DATES`, 정책/환경 공지일, 연속 탐색 구간(`MAX_CONTRACT_WINDOW_SCAN_DAYS`)을 일관 검증한다.
  */
 function validWindow(terms: TradingTerms) {
@@ -106,8 +107,8 @@ function validWindow(terms: TradingTerms) {
     if (needsSessionNotice(terms.date) && !krxSessionNotice(terms.date)) {
       throw new Error('특별 개장일은 주문 정책(2단계)과 공식 정규장 공지를 함께 고정하세요.');
     }
-    if (isCalendarSnapshotFresh(terms.date) && !isKrxTradingDay(terms.date)) {
-      throw new Error('평일 15:30 KST 이전의 유효한 실행일을 선택하세요.');
+    if (!isCalendarSnapshotFresh(terms.date) || !isKrxTradingDay(terms.date)) {
+      throw new Error('KRX 거래일 달력 스냅샷 범위 내 평일 15:30 KST 이전의 유효한 실행일을 선택하세요.');
     }
     const day = new Date(terms.date + 'T12:00:00+09:00').getUTCDay();
     if (
@@ -160,7 +161,7 @@ function validWindow(terms: TradingTerms) {
   }
   for (let offset = 0; offset < MAX_CONTRACT_WINDOW_SCAN_DAYS; offset++) {
     const candidate = new Date(dayNoon + offset * 86400000 + 9 * 3600000).toISOString().slice(0, 10);
-    if (isCalendarSnapshotFresh(candidate) && !isKrxTradingDay(candidate)) {
+    if (!isCalendarSnapshotFresh(candidate) || !isKrxTradingDay(candidate)) {
       if (candidate >= endDay) break;
       continue;
     }
@@ -171,8 +172,7 @@ function validWindow(terms: TradingTerms) {
     const builtin = krxSessionNotice(candidate);
     const start = Date.parse(`${candidate}T${builtin?.open ?? '09:00'}:00+09:00`);
     const finish = Date.parse(`${candidate}T${builtin?.close ?? '15:30'}:00+09:00`);
-    const weekday = new Date(`${candidate}T12:00:00+09:00`).getUTCDay();
-    if (weekday > 0 && weekday < 6 && Math.max(begin, start) < Math.min(end, finish)) return;
+    if (Math.max(begin, start) < Math.min(end, finish)) return;
     if (candidate >= endDay) break;
   }
   throw new Error('계약 기간에 남은 평일 거래시간(09:00~15:30 KST)이 없습니다.');
