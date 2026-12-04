@@ -1914,6 +1914,88 @@ export class Store {
     );
   }
   /**
+   * 추적 테이블(`autopilot_position_tracking`)이 도입되기 전 저장된 구형 원장 포지션(`prior` 존재 · `tracking === null`)을
+   * 최초 마이그레이션 대조할 때, `priorUpdatedAt` 시점까지 이미 로컬 원장에 반영되어 있던 과거 자체 매수·매도 체결 키들을
+   * 사전 반영 완료(baseline)로 산출하여 `prior.managedQty`에 이미 포함된 수량의 중복 가산·차감을 차단한다.
+   */
+  resolveLegacyMigrationBaseline(
+    account: string,
+    code: string,
+    priorUpdatedAt: string,
+    fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>,
+  ): { sellFills: Record<string, number>; apBuyFills: Record<string, number> } {
+    const apBuyFills: Record<string, number> = {};
+    const sellFills: Record<string, number> = {};
+    const priorMs = Date.parse(priorUpdatedAt);
+    const priorObsCompact = Number.isFinite(priorMs)
+      ? new Date(priorMs + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '')
+      : null;
+
+    const localByReq = new Map<string, PaperOrder>();
+    for (const o of this.paperOrdersAll()) {
+      localByReq.set(o.requestId, o);
+    }
+
+    const claimCreatedByReq = new Map<string, string>();
+    const claimRows = this.db
+      .prepare(
+        "SELECT request_id, created_at FROM autopilot_claims WHERE account=? AND code=? AND side='buy'",
+      )
+      .all(account, code) as Array<{ request_id: string; created_at: string }>;
+    for (const c of claimRows) {
+      claimCreatedByReq.set(String(c.request_id), String(c.created_at));
+    }
+
+    const transitionedFromZeroAfterPrior = (reqId: string): boolean => {
+      if (!Number.isFinite(priorMs)) return false;
+      return this.paperAudit(reqId).some((a) => {
+        if (a.action !== 'reconcile' && a.action !== 'recovery-confirm') return false;
+        const aMs = Date.parse(a.at);
+        return (
+          Number.isFinite(aMs) &&
+          aMs > priorMs &&
+          (a.before === 'sending' || a.before === 'accepted' || a.before === 'unknown')
+        );
+      });
+    };
+
+    for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
+      const localOrder = localByReq.get(reqId);
+      const createdIso = localOrder?.createdAt ?? claimCreatedByReq.get(reqId);
+      const createdMs = createdIso ? Date.parse(createdIso) : NaN;
+      const existedByPrior =
+        !Number.isFinite(priorMs) || !Number.isFinite(createdMs) || createdMs <= priorMs;
+      if (existedByPrior && !transitionedFromZeroAfterPrior(reqId)) {
+        const baselineQty =
+          localOrder && localOrder.filled > 0 ? Math.min(detail.qty, localOrder.filled) : detail.qty;
+        if (baselineQty > 0) {
+          apBuyFills[reqId] = baselineQty;
+        }
+      }
+    }
+
+    for (const [key, detail] of Object.entries(fillSnap.sellDetails)) {
+      if (key.startsWith('r:')) {
+        const reqId = key.slice(2);
+        const localOrder = localByReq.get(reqId);
+        const createdMs = localOrder ? Date.parse(localOrder.createdAt) : NaN;
+        const existedByPrior =
+          !Number.isFinite(priorMs) || !Number.isFinite(createdMs) || createdMs <= priorMs;
+        if (existedByPrior && !transitionedFromZeroAfterPrior(reqId)) {
+          const baselineQty =
+            localOrder && localOrder.filled > 0 ? Math.min(detail.qty, localOrder.filled) : detail.qty;
+          if (baselineQty > 0) {
+            sellFills[key] = baselineQty;
+          }
+        }
+      } else if (priorObsCompact !== null && detail.date < priorObsCompact) {
+        sellFills[key] = detail.qty;
+      }
+    }
+
+    return { sellFills, apBuyFills };
+  }
+  /**
    * 관측 사이의 신규 자체 매수 체결(`+newBuy`)과 신규 매도 체결(`-newSell`)을 적용하여
    * `0 <= managedQty <= heldQty` 불변식을 만족하는 최신 관리 수량을 산출한다.
    * - 서로 다른 거래일(`dateA < dateB`) 간에는 거래일 순(전일 체결 완결 → 익일 체결)으로 시뮬레이션한다.
@@ -1926,15 +2008,29 @@ export class Store {
     baseManagedQty: number;
     priorSellFills?: Readonly<Record<string, number>>;
     priorApBuyFills?: Readonly<Record<string, number>>;
+    account?: string;
+    code?: string;
+    legacyPriorUpdatedAt?: string;
     fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>;
   }): { nextManagedQty: number; hasNewApBuy: boolean } {
     const {
       heldQty,
       baseManagedQty,
-      priorSellFills = {},
-      priorApBuyFills = {},
+      account,
+      code,
+      legacyPriorUpdatedAt,
       fillSnap,
     } = params;
+    const legacyBaseline =
+      params.priorSellFills === undefined &&
+      params.priorApBuyFills === undefined &&
+      account !== undefined &&
+      code !== undefined &&
+      legacyPriorUpdatedAt !== undefined
+        ? this.resolveLegacyMigrationBaseline(account, code, legacyPriorUpdatedAt, fillSnap)
+        : null;
+    const priorSellFills = params.priorSellFills ?? legacyBaseline?.sellFills ?? {};
+    const priorApBuyFills = params.priorApBuyFills ?? legacyBaseline?.apBuyFills ?? {};
     const safeHeldQty = Math.max(0, Math.floor(heldQty));
     const safeBaseManaged = Math.max(0, Math.floor(baseManagedQty));
 
@@ -2804,7 +2900,6 @@ export class Store {
     const nowIso = new Date().toISOString();
     this.runInImmediateTx(() => {
       const priorList = this.autopilotPositions(account);
-      const priorByCode = new Map(priorList.map((p) => [p.code, p]));
       const keep = new Set(positions.map((p) => p.code));
       for (const existing of priorList) {
         if (!keep.has(existing.code)) {
@@ -2826,23 +2921,12 @@ export class Store {
         }
       }
       for (const pos of positions) {
-        const priorPos = priorByCode.get(pos.code);
         const preserveCheckpoint =
           Boolean(options?.preserveAllTracking) ||
           Boolean(options?.preserveFrozenTrackingCodes?.has(pos.code)) ||
           !options?.trackingByCode;
         if (preserveCheckpoint) {
-          // 정책 수정 등 비-관측 경로 또는 손상 범위 조회 동결 시 기존 체크포인트를 절대 삭제·덮어쓰기하지 않고 불변 보존
-          if (priorPos?.managedByAutopilot && !this.autopilotPositionTracking(account, pos.code)) {
-            const fallbackManaged = priorPos.managedQty ?? priorPos.qty;
-            this.db
-              .prepare(
-                `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
-                 VALUES (?, ?, ?, '{}', '{}', ?)
-                 ON CONFLICT(account, code) DO NOTHING`,
-              )
-              .run(account, pos.code, Math.max(0, Math.trunc(fallbackManaged)), priorPos.updatedAt);
-          }
+          // 정책 수정 등 비-관측 경로에서는 빈 체결 기준 행을 새로 시드하지 않고, 기존 추적 행이 있을 때만 그 동결·체크포인트 메타를 불변 보존한다.
           this.saveAutopilotPosition(account, pos);
           continue;
         }
@@ -2938,13 +3022,26 @@ export class Store {
             if (!tracking) {
               const fallbackManaged = pos.managedQty ?? pos.qty;
               const lastIso = `${lastObsCompact.slice(0, 4)}-${lastObsCompact.slice(4, 6)}-${lastObsCompact.slice(6, 8)}T06:00:00.000Z`;
+              const legacyBase = this.resolveLegacyMigrationBaseline(
+                account,
+                pos.code,
+                pos.updatedAt,
+                this.computeSymbolOrderFillSnapshot(account, pos.code, brokerOrders),
+              );
               this.db
                 .prepare(
                   `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
-                   VALUES (?, ?, ?, '{}', '{}', ?)
+                   VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(account, code) DO NOTHING`,
                 )
-                .run(account, pos.code, Math.max(0, Math.trunc(fallbackManaged)), lastIso);
+                .run(
+                  account,
+                  pos.code,
+                  Math.max(0, Math.trunc(fallbackManaged)),
+                  JSON.stringify(legacyBase.sellFills),
+                  JSON.stringify(legacyBase.apBuyFills),
+                  lastIso,
+                );
             }
             this.saveAutopilotPosition(account, {
               ...pos,
@@ -2970,6 +3067,9 @@ export class Store {
           baseManagedQty,
           priorSellFills: tracking?.sellFills,
           priorApBuyFills: tracking?.apBuyFills,
+          account,
+          code: pos.code,
+          legacyPriorUpdatedAt: tracking ? undefined : pos.updatedAt,
           fillSnap: snap,
         });
         if (survivingManagedQty <= 0) {

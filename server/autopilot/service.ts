@@ -1200,6 +1200,9 @@ export class PaperAutopilot {
               baseManagedQty,
               priorSellFills: tracking?.sellFills,
               priorApBuyFills: tracking?.apBuyFills,
+              account,
+              code: row.code,
+              legacyPriorUpdatedAt: tracking ? undefined : prior?.updatedAt,
               fillSnap,
             });
 
@@ -1843,7 +1846,7 @@ export class PaperAutopilot {
               atrValue: pos.atrValue,
               policy: updated.policy,
               day,
-              nowIso,
+              nowIso: pos.updatedAt,
               managedByAutopilot: pos.managedByAutopilot,
               managedQty: pos.managedQty,
             }),

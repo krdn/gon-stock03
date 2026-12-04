@@ -185,7 +185,11 @@ export function mergeBrokerOrderSnapshots(
 
   const combineTwo = (earlier: BrokerOrder, later: BrokerOrder): BrokerOrder => {
     const headerConflict =
-      earlier.qty !== later.qty || earlier.side !== later.side || earlier.code !== later.code;
+      earlier.qty !== later.qty ||
+      earlier.price !== later.price ||
+      earlier.side !== later.side ||
+      earlier.code !== later.code ||
+      (earlier.orderType ?? 'limit') !== (later.orderType ?? 'limit');
     const eitherInconsistent =
       headerConflict ||
       earlier.quantityInconsistent === true ||
@@ -396,6 +400,7 @@ function mergeBrokerObservationBaseline(
 ): PaperOrder {
   const { fillAmount: _oldFa, confirmedCancelQty: _oldCc, rejectedQty: _oldRj, ...base } = local;
   const merged: PaperOrder = { ...base };
+  const cleanPriorRow = priorRow && !priorRow.quantityInconsistent ? priorRow : undefined;
   const targetFilled =
     !liveRow.quantityInconsistent &&
     liveRow.filled >= local.filled &&
@@ -406,21 +411,38 @@ function mergeBrokerObservationBaseline(
   merged.filled = targetFilled;
   merged.remaining = targetRemaining;
 
-  const nextFillAmount = resolveConsistentFillAmount(targetFilled, liveRow, priorRow, local);
+  if (liveRow.quantityInconsistent) {
+    const localSum =
+      local.filled + local.remaining + (local.confirmedCancelQty ?? 0) + (local.rejectedQty ?? 0);
+    if (local.fillAmount !== undefined && local.filled > 0) {
+      merged.fillAmount = local.fillAmount;
+    }
+    if (localSum <= local.qty) {
+      if (local.confirmedCancelQty !== undefined) {
+        merged.confirmedCancelQty = local.confirmedCancelQty;
+      }
+      if (local.rejectedQty !== undefined) {
+        merged.rejectedQty = local.rejectedQty;
+      }
+    }
+    return merged;
+  }
+
+  const nextFillAmount = resolveConsistentFillAmount(targetFilled, liveRow, cleanPriorRow, local);
   if (nextFillAmount !== undefined) {
     merged.fillAmount = nextFillAmount;
   }
 
   if (
-    priorRow !== undefined &&
+    cleanPriorRow !== undefined &&
     liveRow.confirmedCancelQty === undefined &&
-    liveRow.filled === priorRow.filled &&
-    liveRow.remaining === priorRow.remaining &&
-    typeof priorRow.confirmedCancelQty === 'number' &&
-    Number.isSafeInteger(priorRow.confirmedCancelQty) &&
-    priorRow.confirmedCancelQty >= 0
+    liveRow.filled === cleanPriorRow.filled &&
+    liveRow.remaining === cleanPriorRow.remaining &&
+    typeof cleanPriorRow.confirmedCancelQty === 'number' &&
+    Number.isSafeInteger(cleanPriorRow.confirmedCancelQty) &&
+    cleanPriorRow.confirmedCancelQty >= 0
   ) {
-    merged.confirmedCancelQty = priorRow.confirmedCancelQty;
+    merged.confirmedCancelQty = cleanPriorRow.confirmedCancelQty;
   } else if (
     liveRow.filled === local.filled &&
     liveRow.remaining === local.remaining &&
@@ -430,21 +452,36 @@ function mergeBrokerObservationBaseline(
   }
 
   if (
-    priorRow !== undefined &&
+    cleanPriorRow !== undefined &&
     liveRow.rejectedQty === undefined &&
-    liveRow.filled === priorRow.filled &&
-    liveRow.remaining === priorRow.remaining &&
-    typeof priorRow.rejectedQty === 'number' &&
-    Number.isSafeInteger(priorRow.rejectedQty) &&
-    priorRow.rejectedQty >= 0
+    liveRow.filled === cleanPriorRow.filled &&
+    liveRow.remaining === cleanPriorRow.remaining &&
+    typeof cleanPriorRow.rejectedQty === 'number' &&
+    Number.isSafeInteger(cleanPriorRow.rejectedQty) &&
+    cleanPriorRow.rejectedQty >= 0
   ) {
-    merged.rejectedQty = priorRow.rejectedQty;
+    merged.rejectedQty = cleanPriorRow.rejectedQty;
   } else if (
     liveRow.filled === local.filled &&
     liveRow.remaining === local.remaining &&
     local.rejectedQty !== undefined
   ) {
     merged.rejectedQty = local.rejectedQty;
+  }
+
+  const mergedSum =
+    merged.filled +
+    merged.remaining +
+    (merged.confirmedCancelQty ?? 0) +
+    (merged.rejectedQty ?? 0);
+  const settledDispositionMismatch =
+    merged.remaining === 0 &&
+    merged.filled < merged.qty &&
+    (merged.confirmedCancelQty !== undefined || merged.rejectedQty !== undefined) &&
+    mergedSum !== merged.qty;
+  if (mergedSum > merged.qty || settledDispositionMismatch) {
+    delete merged.confirmedCancelQty;
+    delete merged.rejectedQty;
   }
 
   return merged;
@@ -481,32 +518,25 @@ const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => {
         : undefined;
 
   if (row.quantityInconsistent) {
-    const safeQtyPair =
-      row.filled >= local.filled &&
-      row.filled <= local.qty &&
-      row.remaining >= 0 &&
-      row.filled + row.remaining <= local.qty;
-    const safeFilled = safeQtyPair ? row.filled : local.filled;
-    const safeRemaining = safeQtyPair ? row.remaining : local.remaining;
+    const localConsistent =
+      local.filled +
+        local.remaining +
+        (local.confirmedCancelQty ?? 0) +
+        (local.rejectedQty ?? 0) <=
+      local.qty;
     const { fillAmount: _prevFa, confirmedCancelQty: _prevCc, rejectedQty: _prevRj, ...base } = local;
     return {
       ...base,
       brokerId: row.brokerId,
       organization: row.organization,
-      filled: safeFilled,
-      remaining: safeRemaining,
-      ...(safeQtyPair && validFillAmount !== undefined
-        ? { fillAmount: validFillAmount }
-        : safeFilled > 0 && safeFilled === local.filled && local.fillAmount !== undefined
-          ? { fillAmount: local.fillAmount }
-          : {}),
-      ...(typeof row.confirmedCancelQty === 'number' &&
-      Number.isSafeInteger(row.confirmedCancelQty) &&
-      row.confirmedCancelQty >= 0
-        ? { confirmedCancelQty: row.confirmedCancelQty }
+      filled: local.filled,
+      remaining: local.remaining,
+      ...(local.filled > 0 && local.fillAmount !== undefined ? { fillAmount: local.fillAmount } : {}),
+      ...(localConsistent && local.confirmedCancelQty !== undefined
+        ? { confirmedCancelQty: local.confirmedCancelQty }
         : {}),
-      ...(typeof row.rejectedQty === 'number' && Number.isSafeInteger(row.rejectedQty) && row.rejectedQty >= 0
-        ? { rejectedQty: row.rejectedQty }
+      ...(localConsistent && local.rejectedQty !== undefined
+        ? { rejectedQty: local.rejectedQty }
         : {}),
       status: 'unknown',
       message: `KIS 주문 수량 합계 불일치·모순(주문 ${local.qty}주 / 체결 ${row.filled} · 취소확인 ${row.confirmedCancelQty ?? '-'} · 거부 ${row.rejectedQty ?? '-'} · 잔량 ${row.remaining})이 감지되어 자동 종결을 차단하고 불명(unknown)을 유지합니다.`,
@@ -1432,18 +1462,28 @@ export class PaperBroker {
         inspectedRow,
         order,
       );
-      const rawCancelQty =
+      const candidateCancelQty =
         liveRow.confirmedCancelQty !== undefined
           ? liveRow.confirmedCancelQty
           : liveRow.filled === seededManualOrder.filled && liveRow.remaining === seededManualOrder.remaining
             ? seededManualOrder.confirmedCancelQty
             : undefined;
-      const rawRejectQty =
+      const candidateRejectQty =
         liveRow.rejectedQty !== undefined
           ? liveRow.rejectedQty
           : liveRow.filled === seededManualOrder.filled && liveRow.remaining === seededManualOrder.remaining
             ? seededManualOrder.rejectedQty
             : undefined;
+      const candidateSum =
+        finalFilled +
+        liveRow.remaining +
+        (candidateCancelQty ?? 0) +
+        (candidateRejectQty ?? 0);
+      const fallbackConservesQty =
+        (candidateCancelQty !== undefined || candidateRejectQty !== undefined) &&
+        candidateSum === order.qty;
+      const rawCancelQty = fallbackConservesQty ? candidateCancelQty : liveRow.confirmedCancelQty;
+      const rawRejectQty = fallbackConservesQty ? candidateRejectQty : liveRow.rejectedQty;
       const hasAnyBrokerDispositionField = rawCancelQty !== undefined || rawRejectQty !== undefined;
 
       const {
@@ -1474,6 +1514,14 @@ export class PaperBroker {
         status: input.resolution,
         message: `운영자 브로커 대조 확정(${input.resolution === 'cancelled' ? '취소' : '거부'}): ${input.reason}`,
       };
+      const finalTotalQty =
+        next.filled +
+        next.remaining +
+        (next.confirmedCancelQty ?? 0) +
+        (next.rejectedQty ?? 0);
+      if (finalTotalQty !== next.qty) {
+        throw new Error('수동 종결 주문의 수량 보존식(체결+잔량+취소+거부=주문수량)이 일치하지 않아 저장을 차단합니다.');
+      }
       this.store.savePaper(next, {
         actor: 'local-user',
         action: 'recovery-confirm',
