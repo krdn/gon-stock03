@@ -489,6 +489,49 @@ function mergeBrokerObservationBaseline(
   return merged;
 }
 
+export interface UniqueBrokerRowLookup {
+  row: BrokerOrder | undefined;
+  ambiguous: boolean;
+  invalidMatch: boolean;
+}
+
+/**
+ * `inspectRecovery`와 `confirmRecovery`가 단일 진실 소스로 공유하는 브로커 행 유일 식별 순수 함수.
+ * - `local.organization`이 이미 저장된 경우에만 `brokerId && organization`으로 식별하고,
+ *   `local.organization`이 없으면 오직 `brokerId`만으로 매칭하여 동일 `brokerId`가 타 조직(예: 12·13)에
+ *   2건 이상 공존할 때 요청 파라미터(`organization`)로 모호성을 우회하는 것을 원천 차단한다.
+ */
+export function findUniqueManualResolutionBrokerRow(
+  local: PaperOrder,
+  brokerRows: readonly BrokerOrder[],
+): UniqueBrokerRowLookup {
+  if (!local.brokerId) {
+    return { row: undefined, ambiguous: false, invalidMatch: false };
+  }
+  const hasLocalOrg = Boolean(local.organization && local.organization.trim().length > 0);
+  const matchedById = brokerRows.filter(
+    row =>
+      sameId(row.brokerId, local.brokerId!) &&
+      (!hasLocalOrg || sameId(row.organization, local.organization!)),
+  );
+  if (matchedById.length === 0) {
+    return { row: undefined, ambiguous: false, invalidMatch: false };
+  }
+  if (matchedById.length > 1) {
+    return { row: undefined, ambiguous: true, invalidMatch: false };
+  }
+  const candidate = matchedById[0]!;
+  if (
+    !matches(local, candidate) ||
+    Boolean(candidate.quantityInconsistent) ||
+    candidate.filled < local.filled ||
+    (candidate.cancelled && candidate.remaining > 0)
+  ) {
+    return { row: undefined, ambiguous: false, invalidMatch: true };
+  }
+  return { row: candidate, ambiguous: false, invalidMatch: false };
+}
+
 export interface ManualResolutionEligibility {
   eligible: boolean;
   allowedOutcomes: ('cancelled' | 'rejected')[];
@@ -1376,19 +1419,7 @@ export class PaperBroker {
           message: '주문번호·거래일·종목·방향·수량·가격을 확인하세요. 조회에 없다는 이유로 불명을 해제하지 않습니다.',
         };
       }
-      const byBrokerId = rows.filter(
-        row =>
-          sameId(row.brokerId, order.brokerId!) &&
-          (!order.organization || sameId(row.organization, order.organization)),
-      );
-      const exactRow =
-        byBrokerId.length === 1 &&
-        matches(order, byBrokerId[0]) &&
-        !byBrokerId[0].quantityInconsistent &&
-        byBrokerId[0].filled >= order.filled &&
-        !(byBrokerId[0].cancelled && byBrokerId[0].remaining > 0)
-          ? byBrokerId[0]
-          : undefined;
+      const { row: exactRow } = findUniqueManualResolutionBrokerRow(order, rows);
       const previewReconciled = exactRow ? reconciled(order, exactRow) : undefined;
       const autoResolvable = previewReconciled !== undefined && previewReconciled.status !== 'unknown';
       const manualElig = evaluateManualResolutionEligibility(order, exactRow);
@@ -1475,32 +1506,28 @@ export class PaperBroker {
       const rows = await this.kis.dailyOrders(order.tradeDate);
       const observation = evidence(order.tradeDate, rows, connection);
 
-      const inspectedById = inspected.evidence.orders.filter(
-        r => sameId(r.brokerId, input.brokerId) && sameId(r.organization, input.organization),
-      );
-      const liveById = rows.filter(
-        r => sameId(r.brokerId, input.brokerId) && sameId(r.organization, input.organization),
-      );
+      // inspectRecovery와 동일한 단일 후보 식별 함수(findUniqueManualResolutionBrokerRow)로 유일성 검증
+      const inspectedLookup = findUniqueManualResolutionBrokerRow(order, inspected.evidence.orders);
+      const liveLookup = findUniqueManualResolutionBrokerRow(order, rows);
       if (
-        inspectedById.length > 1 ||
-        liveById.length > 1 ||
-        inspectedById.some(r => !matches(order, r) || Boolean(r.quantityInconsistent)) ||
-        liveById.some(r => !matches(order, r) || Boolean(r.quantityInconsistent))
+        inspectedLookup.ambiguous ||
+        liveLookup.ambiguous ||
+        inspectedLookup.invalidMatch ||
+        liveLookup.invalidMatch
       ) {
         throw new Error('브로커 주문번호 대조 결과가 유일하지 않거나 주문 속성·수량이 모순됩니다. 불명을 유지합니다.');
       }
 
-      const inspectedRow = inspectedById[0];
-      const liveRow = liveById[0];
-      // ② 최신 브로커 조회(dailyOrders) 및 inspect 스냅샷에 해당 brokerId 행이 실제로 존재해야 함
+      const inspectedRow = inspectedLookup.row;
+      const liveRow = liveLookup.row;
+      // ② 최신 브로커 조회(dailyOrders) 및 inspect 스냅샷에 유일한 해당 brokerId 행이 실제로 존재해야 함
       if (!liveRow || !inspectedRow) {
         throw new Error('최신 브로커 조회에서 해당 주문번호 행이 확인되지 않아 복구 또는 수동 종결할 수 없습니다. 불명을 유지합니다.');
       }
       if (
-        liveRow.filled < order.filled ||
-        liveRow.filled < inspectedRow.filled ||
-        (liveRow.cancelled && liveRow.remaining > 0) ||
-        (inspectedRow.cancelled && inspectedRow.remaining > 0)
+        !sameId(inspectedRow.organization, input.organization) ||
+        !sameId(liveRow.organization, input.organization) ||
+        liveRow.filled < inspectedRow.filled
       ) {
         throw new Error('최신 조회가 복구 근거 또는 기존 체결수량과 모순됩니다. 불명을 유지합니다.');
       }

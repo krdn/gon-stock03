@@ -35,6 +35,7 @@ import {
   PaperBroker,
   AUTOPILOT_SUBMIT_CAPABILITY,
   evaluateManualResolutionEligibility,
+  findUniqueManualResolutionBrokerRow,
   mergeBrokerOrderSnapshots,
 } from '../server/paper.ts';
 import {
@@ -8394,6 +8395,347 @@ test('[R12-M1] 주문 5·체결 1·취소 2·거부 2·cncl_yn=Y 혼재 행 및 
     });
     assert.equal(cancelOnRejectOnly.status, 400);
     assert.match(String(cancelOnRejectOnly.body.error ?? ''), /거부 수량 근거/);
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 45. [R13-B1] paper_order_checks.observed_at을 구형 매도 종결 수량 증거에서 완전 배제
+// ============================================================================
+
+test('[R13-B1] 추적 행 없는 구형 원장(관리 1주)에서 partial(1/2) 시점에 paper_order_checks.observed_at <= prior.updatedAt이 기록된 뒤 종결 시각·감사 없이 filled=2/2로 저장된 구형 매도 + 외부 재매수 1주 시, observed_at을 종결 증거로 오인하지 않고 managedQty=0·보호매도 한도 0주로 차감한다', async (t) => {
+  const t0Ms = Date.parse('2026-12-03T09:05:00+09:00');
+  const t1Ms = Date.parse('2026-12-03T09:10:00+09:00');
+  const t2Ms = Date.parse('2026-12-03T09:20:00+09:00');
+  syncClock(t, t0Ms);
+
+  const h = createPhase0Harness({
+    t,
+    initialNow: t0Ms,
+  });
+  const acct = h.kis.accountFingerprint();
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
+  seedPreOpenBaseline(h.store, acct, '2026-12-03', 10_000_000);
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const srv = await h.startHttpServer();
+  try {
+    await srv.postJson('/api/autopilot/policy', {
+      expectedRevision: 1,
+      policy: { useChandelierTrail: false, stopLossPct: 3.5, maxOrderAmount: 500_000 },
+    });
+
+    // 1) T0(09:05 KST <= T1)에 매도 2주 주문이 partial(1/2 체결) 상태로 정상 refresh되어
+    //    paper_order_checks.observed_at = T0(<= T1) 및 partial 감사가 실제로 남은 상태를 재현!
+    const sellReqId = 'r13-b1-partial-checked-sell';
+    h.store.savePaper({
+      requestId: sellReqId,
+      code: '005930',
+      side: 'sell',
+      qty: 2,
+      price: 70_000,
+      createdAt: '2026-12-03T00:03:00.000Z',
+      tradeDate: '20261203',
+      status: 'accepted',
+      brokerId: '99901',
+      organization: '01234',
+      filled: 0,
+      remaining: 2,
+      message: '매도 접수',
+    });
+    h.mockState.positions = [
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '70000', prpr: '70000' },
+    ];
+    h.mockState.brokerOrders = [
+      {
+        odno: '99901',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '1', // T0 당시에는 1/2 partial!
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    await srv.postJson('/api/kis/orders', {});
+    assert.equal(h.store.findPaperOrder(sellReqId)?.status, 'partial');
+
+    const chkRow = h.store['db']
+      .prepare('SELECT observed_at FROM paper_order_checks WHERE request_id = ?')
+      .get(sellReqId) as { observed_at?: string } | undefined;
+    assert.equal(Boolean(chkRow?.observed_at), true, 'partial 조회 시 paper_order_checks.observed_at이 기록되어 있어야 한다');
+    assert.equal(Date.parse(chkRow!.observed_at!) <= t1Ms, true);
+
+    // 2) T1(09:10 KST) 기준 구형 원장 상태 시뮬레이션:
+    //    - autopilot_positions에 관리 1주(prior.updatedAt = T1), autopilot_position_tracking 없음!
+    //    - 매도 주문 본문만 종결 시각·감사 없이 status='filled', filled=2/2로 저장된 구형 원장 상태(paper_order_meta도 없음)!
+    syncClock(t, t1Ms);
+    h.setNow(t1Ms);
+    h.store['db'].exec('DELETE FROM autopilot_position_tracking');
+    h.store['db'].exec('DELETE FROM paper_order_meta');
+    h.store['db']
+      .prepare('UPDATE paper_orders SET body = ? WHERE request_id = ?')
+      .run(
+        JSON.stringify({
+          requestId: sellReqId,
+          code: '005930',
+          side: 'sell',
+          qty: 2,
+          price: 70_000,
+          createdAt: '2026-12-03T00:03:00.000Z',
+          tradeDate: '20261203',
+          status: 'filled',
+          brokerId: '99901',
+          organization: '01234',
+          filled: 2,
+          remaining: 0,
+          fillAmount: 140_000,
+          message: '종결 시각·감사 없이 2/2로 기록된 구형 매도',
+        }),
+        sellReqId,
+      );
+    h.store.saveAutopilotPosition(acct, {
+      code: '005930',
+      name: '삼성전자',
+      kind: 'stock',
+      qty: 1,
+      sellableQty: 1,
+      averagePrice: 70_000,
+      currentPrice: 70_000,
+      highestPrice: 70_000,
+      atrValue: 700,
+      stopLossPrice: 67_550,
+      chandelierStopPrice: null,
+      effectiveStopPrice: 67_550,
+      takeProfitPrice: 75_600,
+      distanceToStopPct: 3.62,
+      entryDay: '2026-12-03',
+      carriedOver: false,
+      managedByAutopilot: true,
+      managedQty: 1,
+      updatedAt: new Date(t1Ms).toISOString(),
+    });
+    assert.equal(h.store.autopilotPositionTracking(acct, '005930'), null);
+
+    // 3) T2(09:20 KST): 매도 2주 전량 체결 + 외부 재매수 1주(계좌 잔고 1주) 후 가동(arm)
+    syncClock(t, t2Ms);
+    h.setNow(t2Ms);
+    h.mockState.brokerOrders = [
+      {
+        odno: '99901',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '140000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+      {
+        odno: '99902',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02', // 외부 수동 재매수 1주
+        ord_qty: '1',
+        ord_unpr: '70500',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70500',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    h.mockState.positions = [
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '70500', prpr: '70500' },
+    ];
+
+    const armRes = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: [] });
+    assert.equal(armRes.status, 200);
+    const pos = armRes.body.autopilot.positions.find((p: { code: string }) => p.code === '005930');
+    assert.equal(
+      pos?.managedQty,
+      0,
+      'paper_order_checks.observed_at <= prior.updatedAt이 남아 있어도 종결 수량(2/2) 입증이 없으면 기준량 0으로 차감해 managedQty===0이어야 한다',
+    );
+    assert.equal(pos?.managedByAutopilot, false);
+
+    // 4) 손절가 이하 WS 틱 유입 시 보호매도 한도 0주(발주 0건) 검증!
+    const ws = h.sockets.at(-1)!;
+    ws.emit('open');
+    ws.acknowledgeAll(armRes.body.autopilot.signalBook.subscribedCodes, CANARY.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const tickMs = Date.parse('2026-12-03T09:20:06+09:00');
+    syncClock(t, tickMs);
+    h.setNow(tickMs);
+    h.mockState.quotes.set('005930', { price: 65_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    ws.frame(buildWsPriceFrame('005930', 65_000, 60, '092005', '20261203'));
+    await new Promise((r) => setTimeout(r, 80));
+
+    const sellSubmissions = h.submittedOrders.filter((o) => o.tr === 'VTTC0011U');
+    assert.equal(sellSubmissions.length, 0, '외부 재매수 1주에 대해 보호매도 발주가 0건이어야 한다');
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 46. [R13-M1] recovery/inspect · recovery/confirm 후보 유일성 단일 함수(findUniqueManualResolutionBrokerRow) 통합
+// ============================================================================
+
+test('[R13-M1] 로컬 주문에 organization이 없고 브로커 스냅샷에 동일 brokerId(000123)의 조직 12·13 두 행이 공존할 때, recovery/inspect는 후보 0건·불가를 반환하고 recovery/confirm에 organization=12를 지정해도 모호성을 우회하지 못하며 동일하게 거부된다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T12:00:00+09:00'),
+  });
+  const srv = await h.startHttpServer();
+  try {
+    const reqNoOrg = randomUUID();
+    const reqWithOrg12 = randomUUID();
+
+    // 1) 로컬 주문에 organization이 없는 불명 주문(brokerId='000123')만 존재하는 상태
+    h.store.savePaper({
+      requestId: reqNoOrg,
+      code: '005930',
+      side: 'buy',
+      qty: 5,
+      price: 70_000,
+      createdAt: '2026-12-03T02:50:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '000123',
+      // organization 미지정!
+      filled: 0,
+      remaining: 5,
+      message: '조직번호 미저장 응답 불명 주문',
+    });
+
+    // 브로커 스냅샷에 동일 brokerId('000123')로 조직 '00012'와 '00013' 2행 공존!
+    h.mockState.brokerOrders = [
+      {
+        odno: '000123',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '5',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        rjct_qty: '4',
+        ord_gno_brno: '00012',
+      },
+      {
+        odno: '000123',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '5',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        cncl_cfrm_qty: '4',
+        ord_gno_brno: '00013',
+      },
+    ];
+
+    // 순수 공용 함수 직접 검증
+    const parsedRows = await h.kis.dailyOrders('20261203');
+    const lookupNoOrg = findUniqueManualResolutionBrokerRow(
+      h.store.findPaperOrder(reqNoOrg)!,
+      parsedRows,
+    );
+    assert.deepEqual(lookupNoOrg, {
+      row: undefined,
+      ambiguous: true,
+      invalidMatch: false,
+    });
+
+    // (a) organization 없는 주문: inspect가 후보 0건 · manualResolutionRequired=false · allowedOutcomes=[] 반환!
+    const inspNoOrg = await srv.postJson('/api/kis/recovery/inspect', { id: reqNoOrg });
+    assert.equal(inspNoOrg.status, 200);
+    assert.deepEqual(inspNoOrg.body.candidates, []);
+    assert.equal(inspNoOrg.body.manualResolutionRequired, false);
+    assert.deepEqual(inspNoOrg.body.allowedOutcomes, []);
+
+    // (b) confirm 요청에 임의 organization('00012' 또는 '12')을 넘겨도 수동·자동 모두 모호성을 우회하지 못하고 거부(400)!
+    const confBypassManual = await srv.postJson('/api/kis/recovery/confirm', {
+      id: reqNoOrg,
+      evidenceId: inspNoOrg.body.evidenceId,
+      brokerId: '000123',
+      organization: '00012',
+      confirmed: true,
+      resolution: 'rejected',
+      reason: '조직 12 임의 지정 우회 시도',
+    });
+    assert.equal(confBypassManual.status, 400);
+    assert.match(String(confBypassManual.body.error ?? ''), /유일하지 않거나/);
+    assert.equal(h.store.findPaperOrder(reqNoOrg)?.status, 'unknown');
+
+    const confBypassAuto = await srv.postJson('/api/kis/recovery/confirm', {
+      id: reqNoOrg,
+      evidenceId: inspNoOrg.body.evidenceId,
+      brokerId: '000123',
+      organization: '12',
+      confirmed: true,
+    });
+    assert.equal(confBypassAuto.status, 400);
+    assert.equal(h.store.findPaperOrder(reqNoOrg)?.status, 'unknown');
+
+    // (c) 반면 로컬 주문에 이미 organization='00012'가 저장된 경우에는 유일하게 00012 행을 식별해 정상 종결!
+    h.store['db'].prepare('DELETE FROM paper_orders WHERE request_id = ?').run(reqNoOrg);
+    h.store.savePaper({
+      requestId: reqWithOrg12,
+      code: '005930',
+      side: 'buy',
+      qty: 5,
+      price: 70_000,
+      createdAt: '2026-12-03T02:51:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '000123',
+      organization: '00012',
+      filled: 0,
+      remaining: 5,
+      message: '조직번호 00012 저장 불명 주문',
+    });
+    const inspWithOrg = await srv.postJson('/api/kis/recovery/inspect', { id: reqWithOrg12 });
+    assert.equal(inspWithOrg.status, 200);
+    assert.equal(inspWithOrg.body.candidates.length, 1);
+    assert.deepEqual(inspWithOrg.body.allowedOutcomes, ['rejected']);
+
+    const confWithOrg = await srv.postJson('/api/kis/recovery/confirm', {
+      id: reqWithOrg12,
+      evidenceId: inspWithOrg.body.evidenceId,
+      brokerId: '000123',
+      organization: '00012',
+      confirmed: true,
+      resolution: 'rejected',
+      reason: '저장된 조직번호 00012 기준 유일 대조 확인',
+    });
+    assert.equal(confWithOrg.status, 200);
+    assert.equal(h.store.findPaperOrder(reqWithOrg12)?.status, 'rejected');
   } finally {
     await srv.closeServer();
     h.cleanup();

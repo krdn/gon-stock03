@@ -1980,13 +1980,7 @@ export class Store {
       metaUpdatedByReq.set(String(m.request_id), String(m.updated_at));
     }
 
-    const checkObservedByReq = new Map<string, string>();
-    const checkRows = this.db
-      .prepare('SELECT request_id, observed_at FROM paper_order_checks')
-      .all() as Array<{ request_id: string; observed_at: string }>;
-    for (const chk of checkRows) {
-      checkObservedByReq.set(String(chk.request_id), String(chk.observed_at));
-    }
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
 
     const provenSellSettledOnOrBeforePrior = (reqId: string, order: PaperOrder): boolean => {
       if (!Number.isFinite(priorMs)) return false;
@@ -2001,19 +1995,24 @@ export class Store {
         if (!Number.isFinite(metaMs) || metaMs > priorMs) return false;
       }
 
-      const explicitSettledTimestamps: number[] = [];
+      // 주의: paper_order_checks.observed_at은 partial(부분체결) 상태의 단순 조회 시에도 기록되어
+      // 종결 상태나 체결 수량을 전혀 입증하지 못하므로 절대 종결 증거로 사용하지 않는다.
+      const quantitativeSettledTimestamps: number[] = [];
+
       const inlineReconciled = (order as { reconciledAt?: unknown }).reconciledAt;
+      const inlineReconciledFilled = (order as { reconciledFilled?: unknown }).reconciledFilled;
       if (typeof inlineReconciled === 'string') {
         const recMs = Date.parse(inlineReconciled);
         if (!Number.isFinite(recMs) || recMs > priorMs) return false;
-        explicitSettledTimestamps.push(recMs);
-      }
-
-      const checkIso = checkObservedByReq.get(reqId);
-      if (checkIso !== undefined) {
-        const checkMs = Date.parse(checkIso);
-        if (!Number.isFinite(checkMs) || checkMs > priorMs) return false;
-        explicitSettledTimestamps.push(checkMs);
+        const qtyProvenByMeta =
+          inlineReconciledFilled !== undefined
+            ? typeof inlineReconciledFilled === 'number' &&
+              Number.isSafeInteger(inlineReconciledFilled) &&
+              inlineReconciledFilled >= order.filled
+            : order.status === 'filled' && order.filled === order.qty && order.remaining === 0;
+        if (qtyProvenByMeta) {
+          quantitativeSettledTimestamps.push(recMs);
+        }
       }
 
       const audits = this.paperAudit(reqId);
@@ -2034,17 +2033,40 @@ export class Store {
             SETTLED_PAPER_STATUSES.has(a.after)
           ) {
             const proofMs = Number.isFinite(evMs) ? evMs : atMs;
-            if (Number.isFinite(proofMs)) {
-              explicitSettledTimestamps.push(proofMs);
+            const evOrders = a.evidence?.orders;
+            let qtyProvenByAudit = false;
+            if (Array.isArray(evOrders) && order.brokerId) {
+              const ordOrgNorm =
+                order.organization && order.organization.trim().length > 0
+                  ? normId(order.organization)
+                  : null;
+              const ordBrkNorm = normId(order.brokerId);
+              const matchedEvRows = evOrders.filter(
+                (r) =>
+                  normId(r.brokerId) === ordBrkNorm &&
+                  (ordOrgNorm === null || normId(r.organization) === ordOrgNorm),
+              );
+              if (
+                matchedEvRows.length === 1 &&
+                !matchedEvRows[0]!.quantityInconsistent &&
+                matchedEvRows[0]!.filled >= order.filled
+              ) {
+                qtyProvenByAudit = true;
+              }
+            } else if (!evOrders && a.after === 'filled' && order.filled === order.qty) {
+              qtyProvenByAudit = true;
+            }
+            if (qtyProvenByAudit && Number.isFinite(proofMs)) {
+              quantitativeSettledTimestamps.push(proofMs);
             }
           }
         }
       }
 
-      // 단순 createdAt 폴백 금지: 명시적 종결·대조 타임스탬프가 존재하고 모두 <= prior.updatedAt일 때만 과거 반영 완료로 인정
+      // 오직 prior.updatedAt 이전 타임스탬프와 함께 종결 상태 + 체결수량(>= order.filled)이 양적으로 입증된 경우만 인정
       return (
-        explicitSettledTimestamps.length > 0 &&
-        Math.max(...explicitSettledTimestamps) <= priorMs
+        quantitativeSettledTimestamps.length > 0 &&
+        Math.max(...quantitativeSettledTimestamps) <= priorMs
       );
     };
 
