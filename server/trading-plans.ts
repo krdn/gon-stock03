@@ -24,7 +24,15 @@ import {
   type TradingTerms,
   type TradingSettingsData,
 } from '../shared/trading-plan.ts';
-import { isValidSessionNoticeForDay, krxSessionNotice, needsSessionNotice } from '../shared/krx-calendar.ts';
+import {
+  KRX_REQUIRED_SESSION_NOTICE_DATES,
+  isCalendarSnapshotFresh,
+  isKrxTradingDay,
+  isValidSessionNoticeForDay,
+  krxSessionNotice,
+  needsSessionNotice,
+  resolveConfirmedKrxHours,
+} from '../shared/krx-calendar.ts';
 import { approvalBinding, sessionBounds, type ExchangeNoticeOrigin } from '../shared/trading-policy.ts';
 import type { MasterInstrument, MasterState } from '../shared/market-data.ts';
 import { DEFAULT_PAPER_MAX_QTY } from '../shared/contracts.ts';
@@ -77,6 +85,14 @@ function assetKind(
     );
   return row.kind;
 }
+/** 전략 계약 기간의 유효 KRX 세션 탐색 시 순회할 최대 일수(설·추석 장기 연휴와 미공지 특수일을 건너뛰기 위함). */
+const MAX_CONTRACT_WINDOW_SCAN_DAYS = 31;
+
+/**
+ * 1회 승인(`once`) 또는 전략 계약(`strategy`)의 실행 기간이 미래의 유효한 KRX 정규장 시간창과 겹치는지 검증한다.
+ * - 정책 포함(`terms.policy`) 경로는 `resolveConfirmedKrxHours` 및 `sessionBounds`로 평일 KRX 휴장일·주말·미공지 특수일·미검증 연도를 Fail-Closed 차단한다.
+ * - 전략 계약은 단일 하드코딩 날짜 대신 `KRX_REQUIRED_SESSION_NOTICE_DATES`, 정책/환경 공지일, 연속 탐색 구간(`MAX_CONTRACT_WINDOW_SCAN_DAYS`)을 일관 검증한다.
+ */
 function validWindow(terms: TradingTerms) {
   if (terms.kind === 'once') {
     if (terms.policy) {
@@ -90,6 +106,9 @@ function validWindow(terms: TradingTerms) {
     if (needsSessionNotice(terms.date) && !krxSessionNotice(terms.date)) {
       throw new Error('특별 개장일은 주문 정책(2단계)과 공식 정규장 공지를 함께 고정하세요.');
     }
+    if (isCalendarSnapshotFresh(terms.date) && !isKrxTradingDay(terms.date)) {
+      throw new Error('평일 15:30 KST 이전의 유효한 실행일을 선택하세요.');
+    }
     const day = new Date(terms.date + 'T12:00:00+09:00').getUTCDay();
     if (
       terms.date.replaceAll('-', '') < koreaDate() ||
@@ -100,34 +119,61 @@ function validWindow(terms: TradingTerms) {
       throw new Error('평일 15:30 KST 이전의 유효한 실행일을 선택하세요.');
     return;
   }
-  // There must be a future weekday session overlapping the contract. The live session gate still applies.
-  const begin = Math.max(Date.now(), Date.parse(terms.startsAt)),
-    end = Date.parse(terms.endsAt);
-  const day = new Date(begin + 9 * 3600000).toISOString().slice(0, 10);
-  const open = Date.parse(day + 'T09:00:00+09:00');
-  if (terms.policy) {
-    // Four consecutive dates cover normal weekday sessions. A dated notice can be much later.
-    const envNotice = safeConfiguredExchangeNotice();
-    const dates = new Set(
-      ['2026-11-19', terms.policy.exchangeNotice?.date, envNotice?.date].filter(
-        (d): d is string => !!d,
-      ),
+  // 계약 기간 내에 향후 유효 KRX 정규장 세션이 1회 이상 겹쳐야 한다(실행 시점 라이브 세션 게이트는 별도 적용).
+  const begin = Math.max(Date.now(), Date.parse(terms.startsAt));
+  const end = Date.parse(terms.endsAt);
+  if (!Number.isFinite(begin) || !Number.isFinite(end) || begin >= end) {
+    throw new Error(
+      terms.policy
+        ? '전략 계약 기간과 설정한 KRX 시간창이 겹치지 않습니다.'
+        : '계약 기간에 남은 평일 거래시간(09:00~15:30 KST)이 없습니다.',
     );
-    for (let offset = 0; offset < 4; offset++) dates.add(new Date(open + offset * 86400000).toISOString().slice(0, 10));
+  }
+  const beginDay = new Date(begin + 9 * 3600000).toISOString().slice(0, 10);
+  const endDay = new Date(end + 9 * 3600000).toISOString().slice(0, 10);
+  const dayNoon = Date.parse(beginDay + 'T12:00:00+09:00');
+  if (terms.policy) {
+    const envNotice = safeConfiguredExchangeNotice();
+    const dates = new Set<string>();
+    // 계약 기간에 포함되는 모든 필수 특수 개장일(2026-01-02, 2026-11-19, 2027-01-04, 2027-11-18 등)과 정책·환경 공지일을 후보에 포함한다.
+    for (const specialDate of KRX_REQUIRED_SESSION_NOTICE_DATES) {
+      if (specialDate >= beginDay && specialDate <= endDay) dates.add(specialDate);
+    }
+    if (terms.policy.exchangeNotice?.date) dates.add(terms.policy.exchangeNotice.date);
+    if (envNotice?.date) dates.add(envNotice.date);
+    for (let offset = 0; offset < MAX_CONTRACT_WINDOW_SCAN_DAYS; offset++) {
+      const candidate = new Date(dayNoon + offset * 86400000 + 9 * 3600000).toISOString().slice(0, 10);
+      dates.add(candidate);
+      if (candidate >= endDay) break;
+    }
     for (const date of dates) {
       const effectiveNotice = resolveEffectiveExchangeNotice(date, {
         policyNotice: terms.policy.exchangeNotice,
         envNotice,
       });
+      if (needsSessionNotice(date) && !effectiveNotice) continue;
+      if (!resolveConfirmedKrxHours(date, effectiveNotice)) continue;
       const window = sessionBounds(date, terms.policy.session, effectiveNotice);
       if (window && Math.max(begin, window.start) < Math.min(end, window.end)) return;
     }
     throw new Error('전략 계약 기간과 설정한 KRX 시간창이 겹치지 않습니다.');
   }
-  for (let offset = 0; offset < 4; offset++) {
-    const start = open + offset * 86400000;
-    const weekday = new Date(start).getUTCDay();
-    if (weekday > 0 && weekday < 6 && Math.max(begin, start) < Math.min(end, start + 6.5 * 3600000)) return;
+  for (let offset = 0; offset < MAX_CONTRACT_WINDOW_SCAN_DAYS; offset++) {
+    const candidate = new Date(dayNoon + offset * 86400000 + 9 * 3600000).toISOString().slice(0, 10);
+    if (isCalendarSnapshotFresh(candidate) && !isKrxTradingDay(candidate)) {
+      if (candidate >= endDay) break;
+      continue;
+    }
+    if (needsSessionNotice(candidate) && !krxSessionNotice(candidate)) {
+      if (candidate >= endDay) break;
+      continue;
+    }
+    const builtin = krxSessionNotice(candidate);
+    const start = Date.parse(`${candidate}T${builtin?.open ?? '09:00'}:00+09:00`);
+    const finish = Date.parse(`${candidate}T${builtin?.close ?? '15:30'}:00+09:00`);
+    const weekday = new Date(`${candidate}T12:00:00+09:00`).getUTCDay();
+    if (weekday > 0 && weekday < 6 && Math.max(begin, start) < Math.min(end, finish)) return;
+    if (candidate >= endDay) break;
   }
   throw new Error('계약 기간에 남은 평일 거래시간(09:00~15:30 KST)이 없습니다.');
 }

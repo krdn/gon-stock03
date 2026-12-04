@@ -120,7 +120,8 @@ test('실제 매매설정 화면이 하한가 2주와 지연 전략을 각각 �
     const base = 'http://127.0.0.1:' + port + '/settings/trading';
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(base + '/once');
-    await page.getByLabel('실행일 (KST)').fill('2099-01-05');
+    // sessionBounds가 2026~2027 공식 KRX 거래일만 허용하므로 확정 운영 거래일(2027-12-30)을 사용한다.
+    await page.getByLabel('실행일 (KST)').fill('2027-12-30');
     await page.getByRole('button', { name: '한도·조건으로' }).click();
     await page.getByRole('button', { name: '11월 19일 하한가 2주 예시 불러오기' }).click();
     await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
@@ -147,8 +148,8 @@ test('실제 매매설정 화면이 하한가 2주와 지연 전략을 각각 �
     await page.getByLabel('전략 이름').fill('격리 교차 신호');
     await page.getByRole('button', { name: '정지 상태로 저장하고 선택' }).click();
     await expect(page.getByLabel('저장 KIS 전략').locator('option:checked')).toHaveText('격리 교차 신호 · 005930');
-    await page.getByLabel('시작 (KST)').fill('2099-01-05T09:00');
-    await page.getByLabel('종료 (KST)').fill('2099-01-05T11:00');
+    await page.getByLabel('시작 (KST)').fill('2027-12-30T09:00');
+    await page.getByLabel('종료 (KST)').fill('2027-12-30T11:00');
     await page.getByRole('button', { name: '한도·조건으로' }).click();
     await page.getByRole('button', { name: '지연 재현용 시세·신호 15초 적용' }).click();
     await page.getByLabel('매도 범위').selectOption('contract');
@@ -466,8 +467,9 @@ test('실제 매매설정 화면이 확정 일봉 다중 전략(MACD+샹들리�
     await expect(page.getByRole('main')).toContainText('MACD 히스토그램 (12/26/9) · 샹들리에 ATR(14)×3');
     await expect(page.getByRole('main')).toContainText(notice);
     await expect(page.getByRole('main')).not.toContainText('5/20 교차');
-    await page.getByLabel('시작 (KST)').fill('2099-01-05T09:00');
-    await page.getByLabel('종료 (KST)').fill('2099-01-05T11:00');
+    // sessionBounds가 2026~2027 공식 KRX 거래일만 허용하므로 확정 운영 거래일(2027-12-30)을 사용한다.
+    await page.getByLabel('시작 (KST)').fill('2027-12-30T09:00');
+    await page.getByLabel('종료 (KST)').fill('2027-12-30T11:00');
     await page.getByRole('button', { name: '한도·조건으로', exact: true }).click();
     await expect(page.getByRole('main')).toContainText('MACD 히스토그램 (12/26/9) · 샹들리에 ATR(14)×3');
     await page.getByRole('button', { name: '초안 저장 및 검토', exact: true }).click();

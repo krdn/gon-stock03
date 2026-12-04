@@ -379,3 +379,54 @@ test('backtest empty storage and list failures never fall back to synthetic data
   await expect(page.getByText('저장된 KIS 일봉이 없습니다', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '저장 일봉 실험 실행', exact: true })).toBeDisabled();
 });
+
+test('mobile and tablet viewports keep /risk emergency stop shortcut visible and clickable (>=44px) even when halted is false', async ({
+  page,
+}) => {
+  const normalState = snapshot();
+  normalState.risk.halted = false;
+  await page.route('**/api/state', (route) => route.fulfill({ json: normalState }));
+
+  const viewports = [
+    { width: 320, height: 740 },
+    { width: 390, height: 844 },
+    { width: 768, height: 1024 },
+    { width: 1000, height: 800 },
+  ] as const;
+
+  for (const vp of viewports) {
+    await page.setViewportSize(vp);
+    for (const routePath of ['/dashboard', '/trade?mode=demo', '/paper', '/settings']) {
+      await page.goto(routePath);
+      const riskShortcut = page.locator('.title-actions a.risk-shortcut');
+      await expect(riskShortcut, `${routePath} @ ${vp.width}px`).toBeVisible();
+      await expect(riskShortcut).toHaveAttribute('href', '/risk');
+      await expect(riskShortcut).toContainText('긴급정지 관리');
+
+      const riskBox = await riskShortcut.boundingBox();
+      expect(riskBox, `${routePath} @ ${vp.width}px boundingBox`).not.toBeNull();
+      expect(riskBox!.height, `${routePath} @ ${vp.width}px >=44px touch target`).toBeGreaterThanOrEqual(44);
+
+      // 개발자용 '화면 설계' 링크는 <=1000px에서 아이콘 중심 컴팩트 타깃으로 축소되되 접근성 이름은 유지한다.
+      const designShortcut = page.locator('.title-actions a.design-shortcut');
+      await expect(designShortcut).toBeVisible();
+      await expect(designShortcut).toHaveAccessibleName('화면 설계');
+      const designBox = await designShortcut.boundingBox();
+      expect(designBox).not.toBeNull();
+      expect(designBox!.width, `${routePath} @ ${vp.width}px compact design icon`).toBeLessThanOrEqual(52);
+      expect(designBox!.height).toBeGreaterThanOrEqual(44);
+
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+        `${routePath} @ ${vp.width}px horizontal overflow`,
+      ).toBe(true);
+    }
+  }
+
+  // 모바일(390x844) 정상 상태(halted: false)에서 헤더 긴급정지 지름길 클릭 시 /risk로 즉시 이동한다.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/trade?mode=demo');
+  await page.locator('.title-actions').getByRole('link', { name: '긴급정지 관리', exact: true }).click();
+  await expect(page).toHaveURL(/\/risk$/);
+  await expect(page.getByRole('heading', { name: '위험관리.', exact: true })).toBeVisible();
+});

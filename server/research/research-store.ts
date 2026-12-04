@@ -631,7 +631,9 @@ export function parseStrictCorporateActionImportPayload(
         'INVALID_EX_DATE_TRADING_DAY',
         tradingCheck.reason === 'WEEKEND'
           ? `${itemCtx} (${code} ${exDate}): exDate는 주말일 수 없습니다.`
-          : `${itemCtx} (${code} ${exDate}): 공식 KRX 거래일 스냅샷 기준 휴장일입니다.`,
+          : tradingCheck.reason === 'UNCOVERED_YEAR'
+            ? `${itemCtx} (${code} ${exDate}): 공식 KRX 거래일 스냅샷 범위(2022~2027) 밖의 미검증 연도입니다.`
+            : `${itemCtx} (${code} ${exDate}): 공식 KRX 거래일 스냅샷 기준 휴장일입니다.`,
       );
     }
 

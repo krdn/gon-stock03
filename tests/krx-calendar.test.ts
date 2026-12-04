@@ -590,3 +590,66 @@ test('R4: 공식 KRX·한국투자증권 공지 URL 검증이 hasValidSessionNot
     );
   }
 });
+
+test('Phase 0-B P1-6: sessionBounds는 2026~2027 평일 KRX 휴장일·미공지 특수일·미검증 연도를 모두 Fail-Closed(null) 차단한다', () => {
+  const fullDay = { open: '09:00', close: '15:30' };
+
+  // 2026·2027 공식 평일 KRX 휴장일(설·추석·대체공휴일·연말휴장일) 전수 차단 검증
+  for (const year of [2026, 2027] as const) {
+    const holidays = getKrxHolidaysForYear(year);
+    assert.ok(holidays.size > 0);
+    for (const mmdd of holidays) {
+      const iso = `${year}-${mmdd.slice(0, 2)}-${mmdd.slice(2, 4)}`;
+      const ymd = `${year}${mmdd}`;
+      assert.equal(
+        sessionBounds(iso, fullDay),
+        null,
+        `평일 KRX 휴장일(${iso})에서 sessionBounds는 반드시 null(Fail-Closed)이어야 합니다.`,
+      );
+      assert.equal(
+        sessionBounds(ymd, fullDay),
+        null,
+        `평일 KRX 휴장일(${ymd})에서 sessionBounds는 반드시 null(Fail-Closed)이어야 합니다.`,
+      );
+    }
+  }
+
+  // 주말, 미검증 연도(2025 이하 · 2028 이상 · 2099), 비정상 날짜 차단 검증
+  for (const blockedDay of [
+    '2026-11-28', // 토요일
+    '2026-11-29', // 일요일
+    '2025-06-04', // 운영 범위 이전(2025)
+    '2028-01-03', // 미검증 연도(2028)
+    '2099-01-05', // 미검증 미래 연도(2099)
+    '2027-02-29', // 존재하지 않는 달력일
+  ]) {
+    assert.equal(
+      sessionBounds(blockedDay, fullDay),
+      null,
+      `${blockedDay}에서 sessionBounds는 반드시 null(Fail-Closed)이어야 합니다.`,
+    );
+  }
+
+  // 정상 거래일(2026-11-16, 2027-05-10) 및 확정 특수 개장일(2026-01-02, 2026-11-19)은 정상 교집합 반환
+  const regular2027 = sessionBounds('2027-05-10', { open: '09:30', close: '15:00' });
+  assert.deepEqual(regular2027, {
+    start: Date.parse('2027-05-10T09:30:00+09:00'),
+    end: Date.parse('2027-05-10T15:00:00+09:00'),
+  });
+
+  const jan2Special = sessionBounds('2026-01-02', { open: '09:00', close: '15:30' });
+  assert.deepEqual(jan2Special, {
+    start: Date.parse('2026-01-02T10:00:00+09:00'),
+    end: Date.parse('2026-01-02T15:30:00+09:00'),
+  });
+  assert.equal(sessionBounds('2026-01-02', { open: '09:00', close: '09:55' }), null);
+
+  // 평일 휴장일에 외부 공지가 강제 주입되더라도 거래일이 아니므로 Fail-Closed 유지
+  const holidayNotice: ExchangeNotice = {
+    date: '2027-02-08',
+    open: '10:00',
+    close: '15:30',
+    source: 'https://kind.krx.co.kr/external/2027/02/01/invalid-holiday.htm',
+  };
+  assert.equal(sessionBounds('2027-02-08', fullDay, holidayNotice), null);
+});

@@ -11,7 +11,12 @@ import { test } from 'node:test';
 import { isKrxHistoricalTradingDay } from '../shared/krx-calendar.ts';
 import {
   CORPORATE_ACTION_RULE_VERSION,
+  KRX_HOLIDAYS_COVERED_YEARS,
+  KRX_HOLIDAYS_MAX_YEAR,
+  KRX_HOLIDAYS_MIN_YEAR,
+  KRX_HOLIDAY_MMDD_BY_YEAR,
   RAW_EXECUTION_DIAGNOSTIC_CODES,
+  checkCorporateActionKrxTradingDay,
   compareAsciiLex,
   computeAsOfAdjustmentFactor,
   computeCorporateActionEventsSha256,
@@ -1031,7 +1036,7 @@ test('9. [R2 회귀 #1·#5·#6·#9·#10] BigInt 정확 기약분수(1e-14 오차
 
   const cursor = new Date('2022-01-01T00:00:00Z');
   let checkedDays = 0;
-  while (cursor.getUTCFullYear() <= 2026) {
+  while (cursor.getUTCFullYear() <= 2027) {
     const iso = cursor.toISOString().slice(0, 10);
     assert.equal(
       isCorporateActionKrxTradingDay(iso),
@@ -1041,7 +1046,7 @@ test('9. [R2 회귀 #1·#5·#6·#9·#10] BigInt 정확 기약분수(1e-14 오차
     checkedDays += 1;
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
-  assert.equal(checkedDays, 1826);
+  assert.equal(checkedDays, 2191);
 });
 
 test('10. [R2 회귀 #2·#3·#4·#7·#8] INSERT OR REPLACE 완전 차단 · 해시 변조 로더 탐지 · [tradeDate,asOf] 커버리지 · verified 5대 요건 & 비상속 · CLI 경계 차단 검증', () => {
@@ -1627,6 +1632,103 @@ test('12. [R4 최종 마감 회귀] 최신 트리거 일치 시 DROP/CREATE DDL 
       assert.equal(secondReconcile.reconciledCount, 0);
     } finally {
       verifyRollbackDb.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('13. [Phase 0-B P1-6] 단일 원천 KRX 휴장일(2022~2027) 정합화: 2027 평일 공휴일·연말휴장일 거부 및 2028년 이후 Fail-Closed 검증', () => {
+  assert.equal(KRX_HOLIDAYS_MIN_YEAR, 2022);
+  assert.equal(KRX_HOLIDAYS_MAX_YEAR, 2027);
+  assert.deepEqual([...KRX_HOLIDAYS_COVERED_YEARS], [2022, 2023, 2024, 2025, 2026, 2027]);
+  assert.equal(Object.isFrozen(KRX_HOLIDAY_MMDD_BY_YEAR), true);
+  assert.equal(Object.isFrozen(KRX_HOLIDAY_MMDD_BY_YEAR[2027]), true);
+
+  // 2027년 공식 KRX 평일 공휴일·대체공휴일·연말휴장일 거부 확인
+  for (const holiday2027 of [
+    '2027-01-01', // 신정
+    '2027-02-08', // 설날 연휴
+    '2027-02-09', // 설날 대체공휴일
+    '2027-03-01', // 삼일절
+    '2027-05-03', // 노동절 대체공휴일
+    '2027-05-05', // 어린이날
+    '2027-05-13', // 부처님오신날
+    '2027-07-19', // 제헌절 대체공휴일
+    '2027-08-16', // 광복절 대체공휴일
+    '2027-09-14', // 추석 연휴
+    '2027-09-15', // 추석
+    '2027-09-16', // 추석 연휴
+    '2027-10-04', // 개천절 대체공휴일
+    '2027-10-11', // 한글날 대체공휴일
+    '2027-12-27', // 기독탄신일 대체공휴일
+    '2027-12-31', // KRX 연말휴장일
+  ]) {
+    assert.deepEqual(
+      checkCorporateActionKrxTradingDay(holiday2027),
+      { valid: false, reason: 'KRX_HOLIDAY' },
+      `${holiday2027}은 2027년 KRX 휴장일로 거부되어야 합니다.`,
+    );
+    assert.equal(isCorporateActionKrxTradingDay(holiday2027), false);
+  }
+
+  // 2027년 정상 거래일(2026년 휴장일이었던 02-16 포함)은 허용
+  for (const trading2027 of ['2027-01-04', '2027-02-16', '2027-05-10', '2027-12-30']) {
+    assert.deepEqual(checkCorporateActionKrxTradingDay(trading2027), { valid: true });
+    assert.equal(isCorporateActionKrxTradingDay(trading2027), true);
+  }
+
+  // 2028년 이후 및 2022년 미만 미검증 연도는 Fail-Closed(UNCOVERED_YEAR) 거부
+  for (const uncoveredDay of ['2028-01-03', '2028-05-02', '2021-12-30']) {
+    assert.deepEqual(
+      checkCorporateActionKrxTradingDay(uncoveredDay),
+      { valid: false, reason: 'UNCOVERED_YEAR' },
+      `${uncoveredDay}는 미검증 연도로 Fail-Closed 거부되어야 합니다.`,
+    );
+    assert.equal(isCorporateActionKrxTradingDay(uncoveredDay), false);
+  }
+
+  // ResearchStore 임포트 경로에서도 2027년 휴장일 및 2028년 미검증 연도 exDate 즉시 거부
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-ca-2027-ssot-'));
+  try {
+    const localDir = join(tmpDir, '.local');
+    mkdirSync(localDir, { recursive: true });
+    const store = new ResearchStore({
+      researchDbPath: join(localDir, 'research.sqlite'),
+      workspaceDbPath: join(localDir, 'workspace.sqlite'),
+    });
+    try {
+      for (const [announceDate, badExDate] of [
+        ['2026-12-15', '2027-01-01'],
+        ['2027-01-20', '2027-02-08'],
+        ['2027-12-10', '2027-12-31'],
+        ['2027-12-20', '2028-01-03'],
+      ] as const) {
+        assert.throws(
+          () =>
+            store.importCorporateActions({
+              coverage: { symbols: [{ code: '005930', fromDate: '2026-01-02', toDate: '2028-01-31' }] },
+              events: [
+                {
+                  eventId: `ev-bad-${badExDate}`,
+                  code: '005930',
+                  eventType: 'split',
+                  announceDate,
+                  exDate: badExDate,
+                  ratioNum: 1,
+                  ratioDen: 2,
+                  sourceKind: 'dart',
+                  sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20270101000001',
+                  sourceDocSha256: SHA_A,
+                },
+              ],
+            }),
+          (err: any) => err?.status === 400 && err?.code === 'INVALID_EX_DATE_TRADING_DAY',
+          `${badExDate} exDate는 INVALID_EX_DATE_TRADING_DAY로 거부되어야 합니다.`,
+        );
+      }
+    } finally {
+      store.close();
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });

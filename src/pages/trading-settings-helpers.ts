@@ -435,7 +435,11 @@ export function evaluateOncePreflight(
     });
   }
 
-  // 2) 실효 KRX 시간창 교집합 (`sessionBounds`) — 미공지 필수 특수일(`!hasConfirmedKrxSession`) 판정을 교집합 계산보다 선행 배치
+  // 2) 실효 KRX 시간창 교집합 (`sessionBounds`) — 미공지 특수일·평일 공휴일·미확인 연도를 정확히 구분해 안내한다.
+  const isWeekendDay = validDate && isKstWeekend(terms.date);
+  const isUncoveredCalendarYear = validDate && !isWeekendDay && !isCalendarSnapshotFresh(year);
+  const isWeekdayHoliday =
+    validDate && !isWeekendDay && isCalendarSnapshotFresh(year) && !isKrxTradingDay(terms.date);
   const unconfirmedSpecialDay =
     validDate &&
     isCalendarSnapshotFresh(year) &&
@@ -463,6 +467,20 @@ export function evaluateOncePreflight(
       label: 'KRX 교집합 시간창',
       severity: 'block',
       detail: `특별 개장일(${terms.date}) 공식 정규장 공지 미입력(Fail-Closed) — KRX 특별장 개장·폐장 시각을 입력하기 전까지 시간창 교집합을 확정할 수 없습니다.`,
+    });
+  } else if (isWeekdayHoliday) {
+    items.push({
+      id: 'once-session',
+      label: 'KRX 교집합 시간창',
+      severity: 'block',
+      detail: `${terms.date}은 ${year}년 KRX 휴장일(공휴일)입니다. 정규장이 열리지 않아 실행 시간창이 차단됩니다(Fail-Closed).`,
+    });
+  } else if (isUncoveredCalendarYear) {
+    items.push({
+      id: 'once-session',
+      label: 'KRX 교집합 시간창',
+      severity: 'unknown',
+      detail: `달력 스냅샷 미확인(${OPERATIONAL_YEARS_LABEL} 외) — ${terms.date}의 KRX 휴장일·정규장 여부를 확정할 수 없어 정책 고정 시 Fail-Closed 차단됩니다.`,
     });
   } else if (!bounds) {
     items.push({
@@ -768,14 +786,36 @@ export function evaluateStrategyPreflight(
       let firstHolidayOverlap: OverlapSlot | null = null;
       const holidayYears = new Set<number>();
 
+      const calcDisplayOverlap = (d: string): OverlapSlot | null => {
+        const officialHours = krxHours(d, policy.exchangeNotice);
+        const effOpen = policy.session.open > officialHours.open ? policy.session.open : officialHours.open;
+        const effClose = policy.session.close < officialHours.close ? policy.session.close : officialHours.close;
+        if (effOpen >= effClose) return null;
+        const start = Date.parse(`${d}T${effOpen}:00+09:00`);
+        const end = Date.parse(`${d}T${effClose}:00+09:00`);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+        const overlapStart = Math.max(begin, start);
+        const overlapEnd = Math.min(endMs, end);
+        return overlapStart < overlapEnd ? { date: d, start: overlapStart, end: overlapEnd } : null;
+      };
+
       for (const date of sortedDates) {
         if (!isValidCalendarDate(date) || isKstWeekend(date)) continue;
         const matchedYear = Number(date.slice(0, 4));
-        if (
-          isCalendarSnapshotFresh(matchedYear) &&
-          isKrxTradingDay(date) &&
-          !hasConfirmedKrxSession(date, policy.exchangeNotice)
-        ) {
+        if (!isCalendarSnapshotFresh(matchedYear)) {
+          const slot = calcDisplayOverlap(date);
+          if (slot && !firstUnknownOverlap) firstUnknownOverlap = slot;
+          continue;
+        }
+        if (!isKrxTradingDay(date)) {
+          const slot = calcDisplayOverlap(date);
+          if (slot) {
+            holidayYears.add(matchedYear);
+            if (!firstHolidayOverlap) firstHolidayOverlap = slot;
+          }
+          continue;
+        }
+        if (!hasConfirmedKrxSession(date, policy.exchangeNotice)) {
           const dayWinStart = Date.parse(`${date}T${policy.session.open}:00+09:00`);
           const dayWinEnd = Date.parse(`${date}T${policy.session.close}:00+09:00`);
           const overlapStart = Math.max(begin, dayWinStart);
@@ -795,18 +835,8 @@ export function evaluateStrategyPreflight(
         const overlapStart = Math.max(begin, bounds.start);
         const overlapEnd = Math.min(endMs, bounds.end);
         if (overlapStart < overlapEnd) {
-          const slot: OverlapSlot = { date, start: overlapStart, end: overlapEnd };
-          if (!isCalendarSnapshotFresh(matchedYear)) {
-            if (!firstUnknownOverlap) firstUnknownOverlap = slot;
-          } else if (isKrxTradingDay(date)) {
-            firstTradingDayOverlap = slot;
-            break;
-          } else {
-            holidayYears.add(matchedYear);
-            if (!firstHolidayOverlap) {
-              firstHolidayOverlap = slot;
-            }
-          }
+          firstTradingDayOverlap = { date, start: overlapStart, end: overlapEnd };
+          break;
         }
       }
 

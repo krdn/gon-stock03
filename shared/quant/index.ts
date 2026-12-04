@@ -13,4 +13,5 @@ export * from './splits.ts';
 export * from './bootstrap.ts';
 export * from './guardrail-induction.ts';
 export * from './benchmark-data.ts';
+export * from './krx-holidays-data.ts';
 export * from './corporate-actions.ts';

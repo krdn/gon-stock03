@@ -4,17 +4,16 @@
  * - 운영/브로커 모듈(`server/kis.ts`, `paper.ts`, `store.ts`, `http.ts`, `realtime.ts`, `engine.ts`, `trading-plans.ts`, `autopilot/**`) import 0건.
  * - `assertIsolatedResearchDbPath`를 선실행하여 운영 `workspace.sqlite`(본체·심링크·하드링크·사이드카) 충돌을 즉시 차단한다.
  * - `source_url`은 오직 `https://` 공개 도메인 메타데이터만 허용(자격증명·비표준 포트·비밀값·계좌번호 차단, 원격 요청 미실행).
- * - `ex_date`는 평일 여부 및 2022~2026 커버 연도 내 공식 KRX 거래일(`isKrxHistoricalTradingDay`)을 엄격 검증한다.
+ * - `ex_date`는 단일 원천 KRX 휴장일 스냅샷(`checkCorporateActionKrxTradingDay`, 2022~2027 · 2028+ Fail-Closed)으로 엄격 검증한다.
  * - Node 24 `node --no-warnings` 네이티브 erasable TypeScript 및 `npx tsx` 양쪽 실행을 지원한다.
  */
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  isHistoricalCalendarYearCovered,
-  isKrxHistoricalTradingDay,
-} from '../shared/krx-calendar.ts';
-import type { CorporateActionLedgerStatus } from '../shared/quant/corporate-actions.ts';
+  checkCorporateActionKrxTradingDay,
+  type CorporateActionLedgerStatus,
+} from '../shared/quant/corporate-actions.ts';
 import {
   ResearchStore,
   assertIsolatedResearchDbPath,
@@ -471,25 +470,21 @@ function readAndParseLocalImportJson(
 }
 
 /**
- * `exDate`가 주말이 아닌지 및 2022~2026 커버 연도일 경우 공식 KRX 거래일인지 검증한다.
+ * `exDate`가 공식 KRX 휴장일 단일 원천(`2022~2027`, 미검증 연도 Fail-Closed) 기준 개장 거래일인지 검증한다.
  */
 function assertKrxTradingExDates(parsed: ParsedCorporateActionImportRequest): void {
   for (let i = 0; i < parsed.events.length; i++) {
     const ev = parsed.events[i]!.record;
     const exDate = ev.exDate;
-    const year = Number(exDate.slice(0, 4));
-    const weekday = new Date(`${exDate}T00:00:00Z`).getUTCDay();
-    if (weekday === 0 || weekday === 6) {
+    const tradingCheck = checkCorporateActionKrxTradingDay(exDate);
+    if (!tradingCheck.valid) {
       throw new ImportCorporateActionsCliError(
         'INVALID_EX_DATE_TRADING_DAY',
-        `events[${i}] (${ev.code} ${exDate}): exDate는 주말일 수 없습니다.`,
-        EX_USAGE,
-      );
-    }
-    if (isHistoricalCalendarYearCovered(year) && !isKrxHistoricalTradingDay(exDate)) {
-      throw new ImportCorporateActionsCliError(
-        'INVALID_EX_DATE_TRADING_DAY',
-        `events[${i}] (${ev.code} ${exDate}): 공식 KRX 거래일 스냅샷 기준 휴장일입니다.`,
+        tradingCheck.reason === 'WEEKEND'
+          ? `events[${i}] (${ev.code} ${exDate}): exDate는 주말일 수 없습니다.`
+          : tradingCheck.reason === 'UNCOVERED_YEAR'
+            ? `events[${i}] (${ev.code} ${exDate}): 공식 KRX 거래일 스냅샷 범위(2022~2027) 밖의 미검증 연도입니다.`
+            : `events[${i}] (${ev.code} ${exDate}): 공식 KRX 거래일 스냅샷 기준 휴장일입니다.`,
         EX_USAGE,
       );
     }
