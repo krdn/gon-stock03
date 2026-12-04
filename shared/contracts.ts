@@ -177,6 +177,7 @@ export const paperAuditActionSchema = z.enum([
   'sending',
   'response',
   'reconcile',
+  'reconcile_contradiction',
   'restart',
   'recovery-inspect',
   'recovery-confirm',

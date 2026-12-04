@@ -89,7 +89,7 @@ export function PaperAutopilotCockpit({
   onJumpToUnresolved,
   unresolvedOrderCount = 0,
 }: PaperAutopilotCockpitProps) {
-  const { state, act, busy, available, paperRisk, refresh, syncStateAfterAction } = useWorkbench();
+  const { state, connection, act, busy, available, paperRisk, refresh, syncStateAfterAction } = useWorkbench();
   const autopilot = readAutopilotSnapshot(state);
 
   const idPrefix = useId();
@@ -103,6 +103,24 @@ export function PaperAutopilotCockpit({
 
   const [filledDefaultsWhileArmed, setFilledDefaultsWhileArmed] = useState(false);
   const [liveModeConfirmed, setLiveModeConfirmed] = useState(false);
+  const [adoptedHoldingCodes, setAdoptedHoldingCodes] = useState<string[]>([]);
+
+  const existingHoldings = useMemo(() => {
+    const seen = new Map<string, { code: string; name: string; qty: number }>();
+    for (const p of connection.balance?.positions ?? []) {
+      if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
+        seen.set(p.code, { code: p.code, name: p.name || p.code, qty: Math.floor(p.qty) });
+      }
+    }
+    if (seen.size === 0 && autopilot) {
+      for (const p of autopilot.positions) {
+        if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
+          seen.set(p.code, { code: p.code, name: p.name || p.code, qty: p.qty });
+        }
+      }
+    }
+    return [...seen.values()];
+  }, [connection.balance?.positions, autopilot]);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -159,9 +177,11 @@ export function PaperAutopilotCockpit({
     }
   }, [autopilot, feedback]);
 
-  // 가동 해제되면 가동 중 기본값 채우기 플래그만 초기화한다(shadow→live_paper 확인 체크는 비가동에서도 유지).
+  // 가동 전환 시 인수 선택 체크리스트 초기화, 해제 시 가동 중 기본값 채우기 플래그 초기화
   useEffect(() => {
-    if (!autopilot?.armed) {
+    if (autopilot?.armed) {
+      setAdoptedHoldingCodes([]);
+    } else {
       setFilledDefaultsWhileArmed(false);
     }
   }, [autopilot?.armed]);
@@ -369,9 +389,12 @@ export function PaperAutopilotCockpit({
 
   function handleFillDefaults() {
     if (!autopilot || policyInputsDisabled) return;
+    const defaults = defaultPolicyFormDraft();
     setEditor(prev => ({
       ...prev,
-      draft: defaultPolicyFormDraft(),
+      draft: autopilot.armed
+        ? { ...defaults, executionMode: autopilot.policy.executionMode }
+        : defaults,
     }));
     setLiveModeConfirmed(false);
     if (autopilot.armed) {
@@ -379,13 +402,26 @@ export function PaperAutopilotCockpit({
     }
   }
 
+  function toggleAdoptedHolding(code: string, checked: boolean) {
+    setAdoptedHoldingCodes(prev => {
+      if (checked) {
+        return prev.includes(code) ? prev : [...prev, code];
+      }
+      return prev.filter(item => item !== code);
+    });
+  }
+
   async function handleArm() {
     if (!autopilot || armDisabled) return;
     setArming(true);
     setFeedback(null);
     try {
+      const validAdopted = existingHoldings
+        .map(item => item.code)
+        .filter(code => adoptedHoldingCodes.includes(code));
       const result = await act<{ autopilot?: PaperAutopilotSnapshot; message?: string }>('autopilot/arm', {
         expectedRevision: autopilot.revision,
+        ...(existingHoldings.length > 0 ? { adoptExistingHoldings: validAdopted } : {}),
       });
       setFeedback({
         kind: 'ok',
@@ -678,8 +714,11 @@ export function PaperAutopilotCockpit({
             <span className={`ap-pill tone-${wsMeta.tone}`} data-testid="autopilot-wsmode-badge">
               연결 · {wsMeta.label}
             </span>
-            <span className={`ap-pill ${autopilot.policy.executionMode === 'shadow' ? 'tone-info' : 'tone-neutral'}`}>
-              {autopilot.policy.executionMode === 'shadow' ? 'Shadow 관찰' : '실전형 모의'}
+            <span
+              className={`ap-pill ${autopilot.policy.executionMode === 'shadow' ? 'tone-info' : 'tone-warn'}`}
+              data-testid="autopilot-execution-mode-badge"
+            >
+              {autopilot.policy.executionMode === 'shadow' ? 'Shadow 관찰' : 'KIS 모의 자동발주'}
             </span>
           </div>
           <p className="ap-status-message">{autopilot.message}</p>
@@ -827,6 +866,44 @@ export function PaperAutopilotCockpit({
         </div>
       )}
 
+      {/* 비가동 상태에서 기존 보유 종목이 있을 때 명시적 인수 선택 체크리스트 (기본 미선택 = 자동 손절 제외 보호) */}
+      {!autopilot.armed && existingHoldings.length > 0 && (
+        <div
+          className="ap-adopt-box"
+          role="group"
+          aria-label="기존 보유 종목 자율 방어 인수 선택"
+          data-testid="autopilot-adopt-holdings-box"
+        >
+          <div className="ap-adopt-head">
+            <ShieldAlert size={14} aria-hidden="true" />
+            <strong>기존 계좌 보유 종목({existingHoldings.length}종목) 자율 손절·청산 편입 선택</strong>
+          </div>
+          <p className="ap-adopt-desc">
+            체크하지 않은 기존 보유 종목은 비관리 보호 상태로 유지되어 자율 모의매매가 자동 손절·청산하지 않습니다. 자율 방어를 맡길 종목만 직접 선택하세요.
+          </p>
+          <div className="ap-checks-grid">
+            {existingHoldings.map(item => {
+              const checkId = `${idPrefix}-adopt-${item.code}`;
+              const checked = adoptedHoldingCodes.includes(item.code);
+              return (
+                <label key={item.code} className="ap-check-field" htmlFor={checkId}>
+                  <input
+                    id={checkId}
+                    type="checkbox"
+                    disabled={arming || savingPolicy || disarming || isRestricted}
+                    checked={checked}
+                    onChange={e => toggleAdoptedHolding(item.code, e.target.checked)}
+                  />
+                  <span>
+                    {item.name} ({item.code}) · {item.qty.toLocaleString('ko-KR')}주 자율 손절 편입
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* 비가동 상태에서 현재 시점 유효 가동 차단 사유 안내 */}
       {!autopilot.armed && armBlocks.length > 0 && (
         <div className="ap-block-box" role="note" aria-label="자율 모의매매 가동 차단 사유">
@@ -945,7 +1022,7 @@ export function PaperAutopilotCockpit({
             <li>
               WS 구독: {autopilot.session.subscribedCodes.length} / {MAX_AUTOPILOT_WS_SUBSCRIPTIONS}종목
             </li>
-            <li>실행 모드: {autopilot.policy.executionMode === 'shadow' ? 'Shadow 관찰' : '실전형 모의'}</li>
+            <li>실행 모드: {autopilot.policy.executionMode === 'shadow' ? 'Shadow 관찰' : 'KIS 모의 자동발주'}</li>
           </ul>
         </li>
 
@@ -1229,6 +1306,9 @@ export function PaperAutopilotCockpit({
                                 <span className={`ap-pill ${pos.carriedOver ? 'tone-warn' : 'tone-neutral'}`}>
                                   {pos.carriedOver ? '이월 보유' : '당일 진입'}
                                 </span>
+                                {!pos.managedByAutopilot && (
+                                  <span className="ap-pill tone-neutral">비관리 보호 (자동손절 제외)</span>
+                                )}
                                 <span className="ap-price-sub">진입일 {pos.entryDay}</span>
                               </div>
                             </div>
@@ -1257,16 +1337,25 @@ export function PaperAutopilotCockpit({
 
                           <td data-label="유효 손절선">
                             <div className="ap-cell-stack">
-                              <span className="ap-stop-highlight">유효 손절 {won(pos.effectiveStopPrice)}원</span>
-                              <span className={`ap-pill ${chandelierActive ? 'tone-info' : 'tone-neutral'}`}>
-                                {chandelierActive ? '샹들리에 ATR 추적손절' : '고정 손절선'}
-                              </span>
-                              <span className="ap-price-sub">
-                                고정 {won(pos.stopLossPrice)}원
-                                {pos.chandelierStopPrice !== null
-                                  ? ` · 추적 ${won(pos.chandelierStopPrice)}원`
-                                  : ' · 추적 미적용'}
-                              </span>
+                              {pos.managedByAutopilot ? (
+                                <>
+                                  <span className="ap-stop-highlight">유효 손절 {won(pos.effectiveStopPrice)}원</span>
+                                  <span className={`ap-pill ${chandelierActive ? 'tone-info' : 'tone-neutral'}`}>
+                                    {chandelierActive ? '샹들리에 ATR 추적손절' : '고정 손절선'}
+                                  </span>
+                                  <span className="ap-price-sub">
+                                    고정 {won(pos.stopLossPrice)}원
+                                    {pos.chandelierStopPrice !== null
+                                      ? ` · 추적 ${won(pos.chandelierStopPrice)}원`
+                                      : ' · 추적 미적용'}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="ap-pill tone-neutral">자동 손절·청산 제외</span>
+                                  <span className="ap-price-sub">가동 시 미인수 보호 포지션</span>
+                                </>
+                              )}
                             </div>
                           </td>
 
@@ -1426,7 +1515,7 @@ export function PaperAutopilotCockpit({
           </span>
           <span className="ap-policy-summary-right">
             <span>
-              {autopilot.policy.executionMode === 'shadow' ? 'Shadow' : '실전형'} ·{' '}
+              {autopilot.policy.executionMode === 'shadow' ? 'Shadow' : 'KIS 모의 자동발주'} ·{' '}
               {autopilot.policy.buyOrderMode === 'marketable_limit' ? '즉시체결 지정가' : '시장가'} · 1회{' '}
               {won(autopilot.policy.maxOrderAmount)}원 · 손절 {autopilot.policy.stopLossPct}% / 익절{' '}
               {autopilot.policy.takeProfitPct}%
@@ -1491,14 +1580,20 @@ export function PaperAutopilotCockpit({
               <select
                 id={`${idPrefix}-executionMode`}
                 value={editor.draft.executionMode}
-                disabled={policyInputsDisabled}
+                disabled={policyInputsDisabled || autopilot.armed}
+                aria-describedby={autopilot.armed ? `${idPrefix}-executionMode-desc` : undefined}
                 onChange={e =>
                   updateDraftField('executionMode', e.target.value as PolicyFormDraft['executionMode'])
                 }
               >
-                <option value="live_paper">실전형 모의 주문 (KIS 모의 전송)</option>
+                <option value="live_paper">KIS 모의 자동발주 (KIS 모의 전송)</option>
                 <option value="shadow">Shadow 관찰 (가상 신호·감사 기록 전용)</option>
               </select>
+              {autopilot.armed && (
+                <span id={`${idPrefix}-executionMode-desc`} className="ap-field-hint" data-testid="autopilot-mode-locked-hint">
+                  가동 중에는 실행 모드를 변경할 수 없습니다. 해제 후 모드를 변경하고 재가동하세요.
+                </span>
+              )}
             </div>
 
             <div className="ap-field">
@@ -1587,11 +1682,11 @@ export function PaperAutopilotCockpit({
 
           {requiresLiveModeConfirm && (
             <div className="ap-armed-confirm-box" role="status" data-testid="autopilot-armed-live-confirm">
-              <strong>실전형 모의 주문(live_paper) 모드 전환·적용 주의</strong>
+              <strong>KIS 모의 자동발주(live_paper) 모드 전환·적용 주의</strong>
               <p>
                 {autopilot.armed
                   ? '현재 자율 모의매매가 가동 중입니다. 저장하면 즉시 KIS 모의 계좌로 실제 모의 주문이 전송될 수 있습니다.'
-                  : 'Shadow 관찰 모드에서 실전형 모의 주문(live_paper) 모드로 전환합니다. 다른 탭에서 가동 중이거나 향후 가동 시 KIS 모의 계좌로 실제 모의 주문이 전송됩니다.'}
+                  : 'Shadow 관찰 모드에서 KIS 모의 자동발주(live_paper) 모드로 전환합니다. 다른 탭에서 가동 중이거나 향후 가동 시 KIS 모의 계좌로 실제 모의 주문이 전송됩니다.'}
               </p>
               <label className="ap-check-field" htmlFor={`${idPrefix}-liveModeConfirm`}>
                 <input

@@ -239,6 +239,34 @@
   background: rgba(16, 29, 41, 0.05);
 }
 
+/* 기존 보유분 자율 손절 편입 체크리스트 박스 */
+.ap-adopt-box {
+  display: grid;
+  gap: 8px;
+  padding: 11px 13px;
+  border: 1px solid #d7e4e8;
+  border-left: 3px solid var(--teal);
+  border-radius: 7px;
+  background: #f7fbfa;
+  color: #1f3944;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ap-adopt-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #162a34;
+}
+
+.ap-adopt-desc {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 /* 가동 차단 사유 박스 */
 .ap-block-box {
   padding: 11px 13px;

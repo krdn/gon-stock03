@@ -1350,7 +1350,9 @@ test('일일 손실 한도(299,999원 허용 vs 300,000원 영속 잠금): 반�
     });
     assert.equal(polRes.status, 200);
 
-    const armRes = await srv.postJson('/api/autopilot/arm', {});
+    const armRes = await srv.postJson('/api/autopilot/arm', {
+      adoptExistingHoldings: ['000660'],
+    });
     assert.equal(armRes.status, 200);
     assert.equal(armRes.body.autopilot.lossLatch.baselineEquity, 10_000_000);
     assert.equal(armRes.body.autopilot.lossLatch.locked, false);
@@ -1375,7 +1377,9 @@ test('일일 손실 한도(299,999원 허용 vs 300,000원 영속 잠금): 반�
     // 3) 평가자산이 10,300,000원으로 반등하고 disarm → re-arm 하더라도 당일 locked=true 영속 유지 & 매수 0건!
     h.mockState.totalEquity = 10_300_000;
     await srv.postJson('/api/autopilot/disarm', {});
-    const reArm = await srv.postJson('/api/autopilot/arm', {});
+    const reArm = await srv.postJson('/api/autopilot/arm', {
+      adoptExistingHoldings: ['000660'],
+    });
     assert.equal(reArm.status, 200);
     assert.equal(reArm.body.autopilot.lossLatch.locked, true);
 
@@ -1493,7 +1497,7 @@ test('보호매도 금액 > maxOrder 시 분할 청산(Tranche Sell) 및 원장 
       expectedRevision: 1,
       policy: { useChandelierTrail: false, stopLossPct: 3.5 }, // 손절선 77,200원
     });
-    const armedSnap = await autopilot.arm({});
+    const armedSnap = await autopilot.arm({ adoptExistingHoldings: ['000660'] });
     assert.equal(armedSnap.effectiveLimits.ledgerOrderCount, 950);
     assert.equal(armedSnap.effectiveLimits.ledgerBuyAllowed, false);
     assert.equal(armedSnap.effectiveLimits.ledgerProtectiveExitSlotsRemaining, 50);
@@ -1792,7 +1796,7 @@ test('Shadow 모드는 주문 POST 없이 가상 신호만 기록하며, live_pa
       expectedRevision: 1,
       policy: { executionMode: 'shadow', useChandelierTrail: true, atrPeriod: 14, atrMultiplier: 2.0 },
     });
-    await autopilot.arm({});
+    await autopilot.arm({ adoptExistingHoldings: ['005930'] });
     const ws = h.sockets.at(-1)!;
     ws.emit('open');
     ws.acknowledgeAll(autopilot.snapshot().signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
@@ -1816,12 +1820,18 @@ test('Shadow 모드는 주문 POST 없이 가상 신호만 기록하며, live_pa
         posAfterPeak.chandelierStopPrice > posAfterPeak.stopLossPrice,
     );
 
-    // 2) live_paper 전환 후 진입가(70,000원) 위이지만 Chandelier 추적손절선 아래 가격으로 급락 시 보호매도 즉시 집행!
+    // 2) 가동 해제 후 live_paper 전환·재가동 시 진입가(70,000원) 위이지만 Chandelier 추적손절선 아래 가격으로 급락하면 보호매도 즉시 집행!
+    autopilot.disarm({ reason: 'live_paper 전환을 위한 해제' });
     const snapBeforeSwitch = autopilot.snapshot();
     autopilot.updatePolicy({
       expectedRevision: snapBeforeSwitch.revision,
       policy: { executionMode: 'live_paper' },
     });
+    const rearmedLive = await autopilot.arm({ adoptExistingHoldings: ['005930'] });
+    const wsLive = h.sockets.at(-1)!;
+    wsLive.emit('open');
+    wsLive.acknowledgeAll(rearmedLive.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
     const trailTriggerPrice = Math.floor((posAfterPeak.effectiveStopPrice - 300) / 100) * 100;
     assert.ok(trailTriggerPrice > posAfterPeak.stopLossPrice, 'must trigger above fixed stop loss via chandelier trail');
     h.mockState.quotes.set('005930', {
@@ -1832,7 +1842,7 @@ test('Shadow 모드는 주문 POST 없이 가상 신호만 기록하며, live_pa
     });
 
     h.setNow(Date.parse('2026-12-03T10:30:03+09:00'));
-    ws.frame(buildWsPriceFrame('005930', trailTriggerPrice, 15, '103002', '20261203'));
+    wsLive.frame(buildWsPriceFrame('005930', trailTriggerPrice, 15, '103002', '20261203'));
     await new Promise((r) => setTimeout(r, 50));
     await autopilot.flushQueue();
 
@@ -1902,7 +1912,7 @@ test('DEFENSE_ONLY 방어 루프는 보유 종목을 손절 근접 순으로 직
       expectedRevision: 1,
       policy: { useChandelierTrail: false, stopLossPct: 3.5 },
     });
-    await autopilot.arm({});
+    await autopilot.arm({ adoptExistingHoldings: ['005930', '000660', '035420'] });
     assert.equal(autopilot.snapshot().wsMode, 'defense_only_rest');
 
     // 1차 supervisor tick → 손절선(96,500원)에 가장 가까운 000660을 최우선 조회하고 즉시 보호매도 발주 후 나머지 저우선 조회 양보!
@@ -2861,7 +2871,7 @@ test('R2 Astra M6 & M4 & orca-optimizer: DEFENSE_ONLY 첫 종목 스킵 시 두 
       expectedRevision: 1,
       policy: { useChandelierTrail: false, stopLossPct: 3.5 },
     });
-    await autopilot.arm({});
+    await autopilot.arm({ adoptExistingHoldings: ['000660', '035420'] });
     await autopilot.runDefensePollOnce();
     await autopilot.flushQueue();
 
@@ -3169,7 +3179,7 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
       expectedRevision: 1,
       policy: { useChandelierTrail: false, stopLossPct: 3.5, maxPositions: 10 },
     });
-    await autopilot.arm({});
+    await autopilot.arm({ adoptExistingHoldings: nineteenSymbols.map((s) => s.code) });
     const ws = h.sockets.at(-1)!;
     ws.emit('open');
     const subCodes = autopilot.snapshot().signalBook!.subscribedCodes;
@@ -3518,7 +3528,7 @@ test('R3-2 (Opus MJ-2 / Astra Major 3 / Opus MN-6): 일반 시도 40회 소진 �
       return Response.json({ rt_cd: '0', output: { ODNO: odno, KRX_FWDG_ORD_ORGNO: '01234' } });
     };
 
-    await autopilot.arm({});
+    await autopilot.arm({ adoptExistingHoldings: ['000660', '035420'] });
 
     // 035420이 손절선(-6%)에 더 깊어 먼저 시도되어 3회 연속 브로커 거부 도달 시나리오
     await autopilot.runDefensePollOnce();
@@ -3782,7 +3792,7 @@ test('R3-3 (Astra Blocker 1 + paper.ts:871): D일 1,000만원 마감 후 D+1 10:
 
     try {
       uAp.updatePolicy({ expectedRevision: 1, policy: { useChandelierTrail: false, stopLossPct: 3.5 } });
-      await uAp.arm({});
+      await uAp.arm({ adoptExistingHoldings: ['000660'] });
       const wsU = hUnverified.sockets.at(-1)!;
       wsU.emit('open');
       wsU.acknowledgeAll(uAp.snapshot().signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
@@ -4056,8 +4066,23 @@ test('R3-6 (Opus MN-1 & MN-2): 자율 모의매매 청구 이력이 없는 수�
     });
     assert.equal(h.store.autopilotClaimsByRequestId(h.kis.accountFingerprint()).size, 0);
 
-    const armed = await autopilot.arm({});
-    assert.equal(armed.positions.some((p) => p.code === '005380'), true, '기보유 종목이 보호 대상 포지션에 편입되어야 한다');
+    const unAdopted = await autopilot.arm({});
+    assert.equal(unAdopted.positions.find((p) => p.code === '005380')?.managedByAutopilot, false, '기본 arm({})에서는 미인수 기보유 종목이 비관리 보호 상태여야 한다');
+    const wsProtected = h.sockets.at(-1)!;
+    wsProtected.emit('open');
+    wsProtected.acknowledgeAll(unAdopted.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+    h.mockState.quotes.set('005380', { price: 47_500, upper: 65_000, lower: 35_000, tickSize: 50 });
+    h.setNow(Date.parse('2026-12-03T10:40:01+09:00'));
+    wsProtected.frame(buildWsPriceFrame('005380', 47_500, 10, '104000', '20261203'));
+    await new Promise((r) => setTimeout(r, 40));
+    await autopilot.flushQueue();
+    assert.equal(h.submittedOrders.length, 0, '미인수 기보유 종목은 자동 손절되어서는 안 된다');
+
+    autopilot.disarm({ reason: '기보유 종목 명시 인수 재가동' });
+    h.mockState.quotes.set('005380', { price: 50_000, upper: 65_000, lower: 35_000, tickSize: 50 });
+    const armed = await autopilot.arm({ adoptExistingHoldings: ['005380'] });
+    assert.equal(armed.positions.find((p) => p.code === '005380')?.managedByAutopilot, true, '명시 인수한 기보유 종목이 보호 대상 포지션에 편입되어야 한다');
     assert.equal(armed.signalBook?.subscribedCodes.includes('005380'), true, '기보유 종목이 WS 구독 대상에 포함되어야 한다');
 
     const ws = h.sockets.at(-1)!;
@@ -4065,7 +4090,7 @@ test('R3-6 (Opus MN-1 & MN-2): 자율 모의매매 청구 이력이 없는 수�
     ws.acknowledgeAll(armed.signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
     await new Promise((r) => setTimeout(r, 30));
 
-    // 수동 기보유 종목 005380이 손절선(48,250원) 이하인 47,500원으로 급락 시 protective_exit 시장가 매도 집행!
+    // 명시 인수한 수동 기보유 종목 005380이 손절선(48,250원) 이하인 47,500원으로 급락 시 protective_exit 시장가 매도 집행!
     h.mockState.quotes.set('005380', { price: 47_500, upper: 65_000, lower: 35_000, tickSize: 50 });
     h.setNow(Date.parse('2026-12-03T10:40:02+09:00'));
     ws.frame(buildWsPriceFrame('005380', 47_500, 15, '104001', '20261203'));
@@ -4212,7 +4237,7 @@ test('R4-1 (Astra Blocker 1 사례 1 + Opus N-6): baselineUnverified 계좌가 �
 
     try {
       ap1.updatePolicy({ expectedRevision: 1, policy: { useChandelierTrail: false, stopLossPct: 3.5 } });
-      await ap1.arm({});
+      await ap1.arm({ adoptExistingHoldings: ['000660'] });
       const ws1 = h1.sockets.at(-1)!;
       ws1.emit('open');
       ws1.acknowledgeAll(ap1.snapshot().signalBook!.subscribedCodes, SECRET_CANARIES.htsId);
@@ -4704,7 +4729,7 @@ test('R4-5 (Opus m-R3-2 + N-7): 미체결 지정가 매도 잔량이 있는 종�
 
   try {
     ap.updatePolicy({ expectedRevision: 1, policy: { useChandelierTrail: false, stopLossPct: 3.5 } });
-    await ap.arm({});
+    await ap.arm({ adoptExistingHoldings: ['000660'] });
 
     // 장중 10:00: 수동 지정가 매도 3주 접수(accepted, remaining=3, 미체결 상태 유지)
     h.setNow(Date.parse('2026-12-03T10:00:00+09:00'));
@@ -5158,7 +5183,7 @@ test('R6-1 (Astra R5 Blocker 1): 당일 체결 0건·검증 후보 부재 계좌
       assert.equal(ap1.snapshot().effectiveLimits.ledgerBuyAllowed, false);
 
       // 1) 10:30 KST 최초 무장 -> (0, 0) 행이 unverified=1(sticky)로 격상 저장되며 매수 차단
-      const snap1 = await ap1.arm({});
+      const snap1 = await ap1.arm({ adoptExistingHoldings: ['000660'] });
       assert.equal(h1.store.autopilotBaselineState(acct1, '2026-12-03')?.unverified, true);
       assert.equal(h1.store.autopilotBaselineState(acct1, '2026-12-03')?.preOpenVerified, false);
       assert.equal(h1.store.isAutopilotBaselineUnverified(acct1, '2026-12-03'), true);

@@ -70,7 +70,13 @@ export interface EnrichedPaperOrder extends PaperOrder {
 
 function hasTableColumns(
   db: DatabaseSync,
-  table: 'paper_order_checks' | 'paper_audit' | 'morning_claim' | 'morning_signals' | 'autopilot_claims',
+  table:
+    | 'paper_orders_archive'
+    | 'paper_order_checks'
+    | 'paper_audit'
+    | 'morning_claim'
+    | 'morning_signals'
+    | 'autopilot_claims',
   columns: readonly string[],
 ): boolean {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) {
@@ -152,8 +158,20 @@ function peekNormalizedBrokerId(value: unknown): string | undefined {
  */
 export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
   const hasChecks = hasTableColumns(db, 'paper_order_checks', ['request_id', 'observed_at']);
+  const hasArchive = hasTableColumns(db, 'paper_orders_archive', ['seq', 'request_id', 'body']);
   const recorded = hasChecks ? '(SELECT observed_at FROM paper_order_checks WHERE request_id=o.request_id)' : 'NULL';
-  const rows = db.prepare(`SELECT o.body, ${recorded} AS checked FROM paper_orders o ORDER BY o.rowid DESC`).all();
+  const rows = hasArchive
+    ? db
+        .prepare(
+          `SELECT o.body, ${recorded} AS checked FROM (
+             SELECT request_id, body, 1 AS active, rowid AS ord FROM paper_orders
+             UNION ALL
+             SELECT request_id, body, 0 AS active, seq AS ord FROM paper_orders_archive
+           ) o
+           ORDER BY o.active DESC, o.ord DESC`,
+        )
+        .all()
+    : db.prepare(`SELECT o.body, ${recorded} AS checked FROM paper_orders o ORDER BY o.rowid DESC`).all();
   if (rows.length === 0) return [];
 
   const hasAudit = hasTableColumns(db, 'paper_audit', ['request_id', 'body']);

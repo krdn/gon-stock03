@@ -233,6 +233,7 @@ function buildRichLiveAutopilot(overrides: Partial<PaperAutopilotSnapshot> = {})
         distanceToStopPct: 2.04,
         entryDay: '2026-12-02',
         carriedOver: true,
+        managedByAutopilot: true,
         updatedAt: FIXED_ISO,
       },
       {
@@ -252,6 +253,7 @@ function buildRichLiveAutopilot(overrides: Partial<PaperAutopilotSnapshot> = {})
         distanceToStopPct: 4.56,
         entryDay: FIXED_DAY,
         carriedOver: false,
+        managedByAutopilot: true,
         updatedAt: FIXED_ISO,
       },
       {
@@ -271,6 +273,7 @@ function buildRichLiveAutopilot(overrides: Partial<PaperAutopilotSnapshot> = {})
         distanceToStopPct: 3.33,
         entryDay: FIXED_DAY,
         carriedOver: false,
+        managedByAutopilot: true,
         updatedAt: FIXED_ISO,
       },
     ],
@@ -1203,4 +1206,161 @@ test('데스크톱(1440×900)과 모바일(390×844)에서 가로 오버플로 0
   expect(blockLinkViolations).toEqual([]);
 
   expect(errors).toEqual([]);
+});
+
+test('Phase 0-A 안전 UI: KIS 모의 자동발주(warn) 표기 · 가동 중 실행 모드 잠금 안내 · 기존 보유 종목 명시 인수 체크리스트(기본 미체크 보호) 및 모바일 44px 터치 타깃을 검증한다', async ({
+  page,
+}) => {
+  let currentAutopilot = buildAutopilot({
+    revision: 1,
+    armed: false,
+    phase: 'disarmed',
+    wsMode: 'idle',
+    policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+  });
+  const baseSnap = snapshot();
+  const stateWithExistingHoldings = (): StateSnapshot => ({
+    ...baseSnap,
+    connection: {
+      ...baseSnap.connection,
+      configured: true,
+      balance: {
+        cash: 8_000_000,
+        totalEquity: 10_000_000,
+        positions: [
+          { code: '000660', name: 'SK하이닉스', qty: 3, sellable: 3, average: 180_000, price: 182_000 },
+          { code: '035420', name: 'NAVER', qty: 4, sellable: 4, average: 210_000, price: 208_000 },
+        ],
+      },
+    },
+    autopilot: currentAutopilot,
+  });
+
+  const armPayloads: unknown[] = [];
+  await mockPaperRoutes(page, stateWithExistingHoldings);
+  await page.route('**/api/autopilot/arm', route => {
+    const body = route.request().postDataJSON() as {
+      expectedRevision?: number;
+      adoptExistingHoldings?: string[];
+    };
+    armPayloads.push(body);
+    const adopted = new Set(body.adoptExistingHoldings ?? []);
+    currentAutopilot = buildRichLiveAutopilot({
+      revision: 1,
+      policy: { ...currentAutopilot.policy },
+      positions: [
+        {
+          code: '000660',
+          name: 'SK하이닉스',
+          kind: 'stock',
+          qty: 3,
+          sellableQty: 3,
+          averagePrice: 180_000,
+          currentPrice: 182_000,
+          highestPrice: 182_000,
+          atrValue: 3_000,
+          stopLossPrice: 173_700,
+          chandelierStopPrice: 174_500,
+          effectiveStopPrice: 174_500,
+          takeProfitPrice: 194_400,
+          distanceToStopPct: 4.3,
+          entryDay: FIXED_DAY,
+          carriedOver: false,
+          managedByAutopilot: adopted.has('000660'),
+          updatedAt: FIXED_ISO,
+        },
+        {
+          code: '035420',
+          name: 'NAVER',
+          kind: 'stock',
+          qty: 4,
+          sellableQty: 4,
+          averagePrice: 210_000,
+          currentPrice: 208_000,
+          highestPrice: 210_000,
+          atrValue: 3_500,
+          stopLossPrice: 202_650,
+          chandelierStopPrice: 201_250,
+          effectiveStopPrice: 202_650,
+          takeProfitPrice: 226_800,
+          distanceToStopPct: 2.64,
+          entryDay: FIXED_DAY,
+          carriedOver: false,
+          managedByAutopilot: adopted.has('035420'),
+          updatedAt: FIXED_ISO,
+        },
+      ],
+    });
+    return route.fulfill({ json: { autopilot: currentAutopilot, message: '자율 모의매매 감시를 가동했습니다.' } });
+  });
+  await page.route('**/api/autopilot/disarm', route => {
+    currentAutopilot = buildAutopilot({
+      revision: 1,
+      armed: false,
+      phase: 'disarmed',
+      wsMode: 'idle',
+      policy: { ...currentAutopilot.policy },
+    });
+    return route.fulfill({ json: { autopilot: currentAutopilot, message: '자율 모의매매를 즉시 해제했습니다.' } });
+  });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/paper');
+  const cockpit = page.locator('#paper-autopilot');
+
+  // 1) live_paper 표기가 "KIS 모의 자동발주"(warn 톤)로 명확히 표시되고 "실전형" 모호 표현이 없음을 확인
+  const modePill = cockpit.getByTestId('autopilot-execution-mode-badge');
+  await expect(modePill).toHaveText('KIS 모의 자동발주');
+  await expect(modePill).toHaveClass(/tone-warn/);
+  await expect(cockpit).not.toContainText('실전형');
+
+  // 2) 기존 보유 종목 2개 존재 시 arm 전 체크리스트가 노출되며 기본 미체크 상태임 + 모바일 44px 터치 타깃 & 가로 오버플로 0px
+  const adoptBox = cockpit.getByTestId('autopilot-adopt-holdings-box');
+  await expect(adoptBox).toBeVisible();
+  const hynixCheck = adoptBox.getByRole('checkbox', { name: /SK하이닉스 \(000660\)/ });
+  const naverCheck = adoptBox.getByRole('checkbox', { name: /NAVER \(035420\)/ });
+  await expect(hynixCheck).not.toBeChecked();
+  await expect(naverCheck).not.toBeChecked();
+
+  const adoptTargetViolations = await adoptBox.evaluate(root => {
+    const labels = [...root.querySelectorAll<HTMLElement>('label.ap-check-field')];
+    return labels
+      .map(el => ({ text: (el.textContent ?? '').trim().slice(0, 20), rect: el.getBoundingClientRect() }))
+      .filter(({ rect }) => rect.height < 44 || rect.width < 44);
+  });
+  expect(adoptTargetViolations).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+
+  // 기본 미체크 상태로 가동 클릭 → adoptExistingHoldings: [] 전송!
+  await cockpit.getByRole('button', { name: '자율 모의매매 가동', exact: true }).click();
+  await expect.poll(() => armPayloads).toEqual([
+    { expectedRevision: 1, adoptExistingHoldings: [] },
+  ]);
+
+  // 3) 가동 중(armed: true)에는 실행 모드 select가 비활성화되고 이유 안내 문구(autopilot-mode-locked-hint)가 노출됨
+  const policyDetails = cockpit.locator('details.ap-policy-details');
+  await policyDetails.locator('summary').click();
+  await expect(policyDetails.getByLabel('실행 모드')).toBeDisabled();
+  await expect(policyDetails.getByTestId('autopilot-mode-locked-hint')).toContainText(
+    '가동 중에는 실행 모드를 변경할 수 없습니다. 해제 후 모드를 변경하고 재가동하세요.',
+  );
+
+  // 포지션 탭에서 미인수 보유 종목에 '비관리 보호' 배지 노출 확인
+  await cockpit.getByRole('tab', { name: /자율 방어 포지션/ }).click();
+  const posPanel = cockpit.getByRole('tabpanel', { name: /자율 방어 포지션/ });
+  await expect(posPanel.getByRole('row').filter({ hasText: 'SK하이닉스' })).toContainText('비관리 보호');
+  await expect(posPanel.getByRole('row').filter({ hasText: 'NAVER' })).toContainText('비관리 보호');
+
+  // 4) 해제 후 SK하이닉스(000660)만 체크하여 재가동 → adoptExistingHoldings: ['000660'] 전송 및 SK하이닉스만 관리 전환!
+  await cockpit.getByRole('button', { name: '자율 모의매매 즉시 해제', exact: true }).click();
+  await expect(adoptBox).toBeVisible();
+  await adoptBox.getByRole('checkbox', { name: /SK하이닉스 \(000660\)/ }).check();
+  await cockpit.getByRole('button', { name: '자율 모의매매 가동', exact: true }).click();
+  await expect.poll(() => armPayloads.length).toBe(2);
+  expect(armPayloads[1]).toEqual({
+    expectedRevision: 1,
+    adoptExistingHoldings: ['000660'],
+  });
+  await expect(posPanel.getByRole('row').filter({ hasText: 'SK하이닉스' })).not.toContainText('비관리 보호');
+  await expect(posPanel.getByRole('row').filter({ hasText: 'NAVER' })).toContainText('비관리 보호');
 });

@@ -358,10 +358,13 @@ test('paper order retries and concurrent duplicate requests send once and persis
 test('paper loss guard uses broker total equity rather than unsettled cash', async () => {
   const f = fixture('success'); try {
     f.store.paperBaseline(koreaDate(), 10000000);
-    f.response.totalEquity = '9600000';
-    await assert.rejects(f.broker.submit(input()), /손실/); assert.equal(f.count(), 0);
     f.response.cash = '9000000'; f.response.totalEquity = '10000000';
-    assert.equal((await f.broker.submit(input())).status, 'accepted');
+    assert.equal((await f.broker.submit(input())).status, 'accepted'); assert.equal(f.count(), 1);
+    f.response.rows = [{ odno: '001', ord_dt: koreaDate(), pdno: '005930', prdt_name: '삼성전자', sll_buy_dvsn_cd: '02', ord_qty: '1', ord_unpr: '70000', tot_ccld_qty: '1', rmn_qty: '0', cncl_yn: 'N', ord_gno_brno: '12345' }];
+    f.response.totalEquity = '9600000';
+    await assert.rejects(f.broker.submit(input()), /손실/); assert.equal(f.count(), 1);
+    f.response.totalEquity = '10000000';
+    await assert.rejects(f.broker.submit(input()), /손실/); assert.equal(f.count(), 1);
   } finally { f.store.close(); }
 });
 test('paper reconciliation matches numeric broker IDs and closes partial fills with no remainder', async () => {
@@ -370,6 +373,8 @@ test('paper reconciliation matches numeric broker IDs and closes partial fills w
     f.response.rows = [{ odno: '0000000001', ord_dt: koreaDate(), pdno: '005930', prdt_name: '삼성전자', sll_buy_dvsn_cd: '02', ord_qty: '3', ord_unpr: '70000', tot_ccld_qty: '1', rmn_qty: '2', cncl_yn: 'N', ord_gno_brno: '12345' }];
     assert.equal((await f.broker.refresh()).orders[0].status, 'partial');
     f.response.rows[0].rmn_qty = '0';
+    assert.equal((await f.broker.refresh()).orders[0].status, 'unknown');
+    f.response.rows[0].cncl_yn = 'Y';
     const final = (await f.broker.refresh()).orders[0];
     assert.equal(final.status, 'cancelled'); assert.equal(final.filled, 1); assert.equal(final.remaining, 0);
     f.response.rows = []; assert.equal((await f.broker.refresh()).orders[0].status, 'cancelled');

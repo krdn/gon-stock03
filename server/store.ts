@@ -3,6 +3,7 @@ import { checkCalendarFreshness, isKrxTradingDay, isoDay } from '../shared/krx-c
 import { AFTER_OPEN_BLOCK_REASON, type MorningReport } from '../shared/morning.ts';
 import {
   AUTOPILOT_DAILY_ATTEMPT_CAP,
+  AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LOCAL_UNSENT_BACKOFF_MS,
   AUTOPILOT_MAX_REJECTS_PER_INTENT,
   AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
@@ -36,6 +37,13 @@ import { paperEvent, presentEvent } from './events.ts';
 import { record } from './engine.ts';
 
 import { assertStrategyIdentity, type StrategyContract } from './strategy-contract.ts';
+import { AccountLeaseManager, type AccountLeaseOptions } from './account-lease.ts';
+import { koreaDate } from './kis.ts';
+
+/** `paper_orders` 활성 테이블 회전 발동 임계치 및 목표 잔여 건수. */
+const PAPER_ORDERS_ROTATION_THRESHOLD = AUTOPILOT_LEDGER_BUY_CAP - 50; // 900
+const PAPER_ORDERS_ROTATION_TARGET = AUTOPILOT_LEDGER_BUY_CAP - 150; // 800
+const SETTLED_PAPER_STATUSES = new Set<PaperOrder['status']>(['filled', 'cancelled', 'rejected']);
 
 /**
  * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED` / `database is locked`) 예외 여부를 판별한다.
@@ -81,6 +89,7 @@ export function previousKrxTradingDay(currentDay: string): string | null {
 
 export class Store {
   private db: DatabaseSync;
+  readonly accountLease: AccountLeaseManager;
   private checkStrategyStartup(contract?: StrategyContract) {
     const has = (name: string) => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
     const pinned = has('strategy_contract') && this.db.prepare('SELECT body FROM strategy_contract WHERE id=1').get()?.body;
@@ -93,7 +102,7 @@ export class Store {
       assertStrategyIdentity(contract, strategy);
     }
   }
-  constructor(readonly path: string, startup?: { contract?: StrategyContract }) {
+  constructor(readonly path: string, startup?: { contract?: StrategyContract; leaseOptions?: AccountLeaseOptions }) {
     if (path !== ':memory:') for (const suffix of ['', '-wal', '-shm']) {
       let fd: number;
       try {
@@ -112,7 +121,9 @@ export class Store {
     try { if (startup) this.checkStrategyStartup(startup.contract); }
     catch (error) { this.db.close(); throw error; }
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL, body TEXT NOT NULL);');
-    this.db.exec('CREATE TABLE IF NOT EXISTS paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS paper_baseline (day TEXT PRIMARY KEY, equity REAL NOT NULL);');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS paper_orders_archive (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE, body TEXT NOT NULL, archived_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS paper_baseline (day TEXT PRIMARY KEY, equity REAL NOT NULL);`);
     this.db.exec('CREATE TABLE IF NOT EXISTS trading_plans (kind TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS trading_pins (run_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL);');
     this.db.exec('CREATE TABLE IF NOT EXISTS strategy_contract (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS strategy_claim (request_id TEXT PRIMARY KEY, event TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL CHECK(amount>0), dispatched INTEGER NOT NULL DEFAULT 0);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_order_checks (request_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL)');
@@ -171,7 +182,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_reject_guard (account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, intent TEXT NOT NULL, reject_count INTEGER NOT NULL DEFAULT 0, cooldown_until_ms INTEGER NOT NULL DEFAULT 0, last_reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(account, day, code, intent));
       CREATE TABLE IF NOT EXISTS autopilot_daily_quota (account TEXT NOT NULL, day TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, rate_limit_until_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_protective_quota (account TEXT NOT NULL, day TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
+      CREATE TABLE IF NOT EXISTS autopilot_quota_refunds (request_id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, intent TEXT NOT NULL, refunded_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS account_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), source TEXT NOT NULL, baseline_equity REAL, observed_equity REAL, loss_limit REAL, locked_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_baseline_state (account TEXT NOT NULL, day TEXT NOT NULL, unverified INTEGER NOT NULL DEFAULT 0 CHECK(unverified IN (0,1)), pre_open_verified INTEGER NOT NULL DEFAULT 0 CHECK(pre_open_verified IN (0,1)), reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));`);
+    this.accountLease = new AccountLeaseManager(path, startup?.leaseOptions);
     this.db.prepare('INSERT OR IGNORE INTO workspace VALUES (1, 1, ?)').run(JSON.stringify(initialState()));
     const row = this.db.prepare('SELECT schema_version FROM workspace WHERE id=1').get();
     if (row?.schema_version !== 1) throw new Error('지원하지 않는 저장 형식입니다. 원본 DB를 보존하세요.');
@@ -209,7 +223,12 @@ export class Store {
     });
     for (const order of this.paperOrders()) if (order.status === 'sending') this.savePaper({ ...order, status: 'unknown', message: '전송 중 서버가 재시작되었습니다. KIS 계좌 대조가 필요합니다.' }, { actor: 'system', action: 'restart', before: 'sending' });
     this.db.exec("UPDATE autopilot_claims SET status='unknown' WHERE status='sending'");
-    this.db.exec("UPDATE morning_signals SET outcome=COALESCE((SELECT json_extract(body,'$.status') FROM paper_orders WHERE request_id=morning_signals.request),'서버 중단 · 원장 재확인') WHERE outcome='검사 중'");
+    this.db.exec(`UPDATE morning_signals SET outcome=COALESCE(
+      (SELECT json_extract(body,'$.status') FROM paper_orders WHERE request_id=morning_signals.request),
+      (SELECT json_extract(body,'$.status') FROM paper_orders_archive WHERE request_id=morning_signals.request),
+      '서버 중단 · 원장 재확인'
+    ) WHERE outcome='검사 중'`);
+    this.rotateSettledPaperOrders(koreaDate());
     for (const run of this.dailyRuns()) if (run.status.phase === 'loading') this.saveDaily({ ...run, status: { ...run.status, phase: 'partial', complete: false, error: '수집 중 서버가 재시작되었습니다. 마지막 저장 구간부터 재개하세요.' } });
     this.saveMasterStates(this.masterData().sources.filter(state => state.phase === 'loading').map(state => ({ ...state, phase: 'error', error: '마스터 수집 중 서버가 재시작되었습니다. 다시 수집하세요.' })));
     this.db.prepare(`UPDATE market_sync_runs SET status=CASE WHEN succeeded_symbols>0 OR master_refreshed=1 THEN 'partial' ELSE 'interrupted' END,
@@ -302,7 +321,8 @@ export class Store {
     return best;
   }
   morningOrders(account:string,day:string):PaperOrder[]{
-    return this.db.prepare(`SELECT p.body FROM morning_claim c JOIN paper_orders p ON p.request_id=c.request
+    return this.db.prepare(`SELECT p.body FROM morning_claim c
+      JOIN (SELECT request_id, body FROM paper_orders UNION ALL SELECT request_id, body FROM paper_orders_archive) p ON p.request_id=c.request
       JOIN morning_reports r ON r.id=c.report WHERE r.account=? AND json_extract(p.body,'$.tradeDate')=?`)
       .all(account,day.replaceAll('-','')).map(row=>JSON.parse(String(row.body)) as PaperOrder);
   }
@@ -374,7 +394,8 @@ export class Store {
     if (
       !stored?.approvedAt ||
       stored.id !== report.id ||
-      this.paperOrders().some((o) => o.requestId === order.requestId || ['sending', 'unknown'].includes(o.status))
+      this.hasPaperOrder(order.requestId) ||
+      this.paperOrders().some((o) => ['sending', 'unknown'].includes(o.status))
     )
       throw new Error('보고서 승인 또는 이전 주문 대조 필요');
     const terms =
@@ -520,8 +541,11 @@ export class Store {
       .all(report);
   }
   morningStopped(account: string, day: string, reached = false) {
-    if (reached) this.db.prepare('INSERT OR IGNORE INTO morning_stops VALUES (?,?)').run(account, day);
-    return !!this.db.prepare('SELECT 1 FROM morning_stops WHERE account=? AND day=?').get(account, day);
+    const normalizedDay = isoDay(day);
+    if (reached) {
+      this.latchAccountLoss({ account, day: normalizedDay, source: 'morning' });
+    }
+    return this.isAccountLossLatched(account, normalizedDay);
   }
   saveMorningScanSymbol(code: string, toDate: string, calendarHash: string, status: 'passed' | 'incomplete', bars: StoredBar[]) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -726,6 +750,196 @@ export class Store {
       { kind: PlanKind; draftId: string; runId: string }[];
   }
   paperOrders(): PaperOrder[] { return this.db.prepare('SELECT body FROM paper_orders ORDER BY rowid DESC').all().map(row => JSON.parse(row.body as string) as PaperOrder); }
+  /**
+   * 아카이브 테이블(`paper_orders_archive`)에 회전된 종결 주문 목록을 최신순으로 반환한다.
+   */
+  archivedPaperOrders(): PaperOrder[] {
+    return this.db
+      .prepare('SELECT body FROM paper_orders_archive ORDER BY seq DESC')
+      .all()
+      .map((row) => JSON.parse(String(row.body)) as PaperOrder);
+  }
+  /**
+   * 활성 원장(`paper_orders`)과 회전 아카이브(`paper_orders_archive`)를 통합(UNION ALL)하여 최신순으로 반환한다.
+   */
+  paperOrdersAll(): PaperOrder[] {
+    return this.db
+      .prepare(
+        `SELECT body FROM (
+           SELECT body, 1 AS active, rowid AS ord FROM paper_orders
+           UNION ALL
+           SELECT body, 0 AS active, seq AS ord FROM paper_orders_archive
+         )
+         ORDER BY active DESC, ord DESC`,
+      )
+      .all()
+      .map((row) => JSON.parse(String(row.body)) as PaperOrder);
+  }
+  /**
+   * 활성 원장 또는 아카이브 원장에서 `requestId`로 단건 주문을 조회한다.
+   */
+  findPaperOrder(requestId: string): PaperOrder | undefined {
+    const active = this.db.prepare('SELECT body FROM paper_orders WHERE request_id=?').get(requestId);
+    if (active) return JSON.parse(String(active.body)) as PaperOrder;
+    const archived = this.db.prepare('SELECT body FROM paper_orders_archive WHERE request_id=?').get(requestId);
+    if (archived) return JSON.parse(String(archived.body)) as PaperOrder;
+    return undefined;
+  }
+  /**
+   * 활성 원장(`paper_orders`) 또는 아카이브(`paper_orders_archive`)에 `requestId`가 이미 존재하는지 확인한다.
+   */
+  hasPaperOrder(requestId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM paper_orders WHERE request_id=?
+           UNION ALL
+           SELECT 1 FROM paper_orders_archive WHERE request_id=?
+           LIMIT 1`,
+        )
+        .get(requestId, requestId),
+    );
+  }
+  /**
+   * 미전송(`notSent === true`) 로컬 사전 차단 행을 제외한 활성 원장 용량 집계 건수를 반환한다.
+   */
+  paperOrdersCapacityCount(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE COALESCE(json_extract(body, '$.notSent'), 0) != 1")
+      .get() as { n?: unknown } | undefined;
+    return Number(row?.n ?? 0);
+  }
+  /**
+   * 종결(`filled`/`cancelled`/`rejected`)이면서 대조 완료된 이전 거래일 행(또는 용량 임계치 근접 시 오래된 종결 행)만
+   * 원자적 트랜잭션으로 `paper_orders_archive`로 회전한다.
+   * 미결(`sending`/`unknown`/`accepted`/`partial`) 행 및 대조 미완료 체결/취소 행은 절대 회전하지 않는다.
+   */
+  rotateSettledPaperOrders(currentTradeDate = koreaDate()): number {
+    if (this.hasPaperRun()) return 0;
+    const todayCompact = currentTradeDate.replaceAll('-', '');
+    return this.runInImmediateTx(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT o.rowid AS rid, o.request_id AS requestId, o.body AS body,
+             EXISTS (SELECT 1 FROM paper_order_checks c WHERE c.request_id = o.request_id) AS hasCheck,
+             EXISTS (
+               SELECT 1 FROM paper_audit a
+               WHERE a.request_id = o.request_id
+                 AND json_extract(a.body, '$.action') IN ('reconcile', 'recovery-confirm')
+             ) AS hasReconcileAudit
+           FROM paper_orders o
+           ORDER BY o.rowid ASC`,
+        )
+        .all() as Array<{
+        rid: unknown;
+        requestId: unknown;
+        body: unknown;
+        hasCheck: unknown;
+        hasReconcileAudit: unknown;
+      }>;
+
+      if (rows.length === 0) return 0;
+
+      interface CandidateRow {
+        requestId: string;
+        body: string;
+        tradeDate: string;
+        notSent: boolean;
+        eligible: boolean;
+      }
+
+      const parsedRows: CandidateRow[] = [];
+      let totalRows = 0;
+      let activeCapacityCount = 0;
+
+      for (const raw of rows) {
+        totalRows += 1;
+        const requestId = String(raw.requestId);
+        const bodyStr = String(raw.body);
+        let parsed: PaperOrder;
+        try {
+          parsed = JSON.parse(bodyStr) as PaperOrder;
+        } catch {
+          continue;
+        }
+        const notSent = parsed.notSent === true;
+        if (!notSent) {
+          activeCapacityCount += 1;
+        }
+        if (!SETTLED_PAPER_STATUSES.has(parsed.status)) {
+          // sending / unknown / accepted / partial 미결 주문은 어떠한 경우에도 회전 금지
+          continue;
+        }
+        const hasBrokerId = typeof parsed.brokerId === 'string' && parsed.brokerId.trim().length > 0;
+        const reconciled = hasBrokerId
+          ? Number(raw.hasCheck) === 1 || Number(raw.hasReconcileAudit) === 1
+          : parsed.status === 'rejected';
+        if (!reconciled) {
+          continue;
+        }
+        parsedRows.push({
+          requestId,
+          body: bodyStr,
+          tradeDate: String(parsed.tradeDate ?? ''),
+          notSent,
+          eligible: true,
+        });
+      }
+
+      if (parsedRows.length === 0) return 0;
+
+      const toArchive: CandidateRow[] = [];
+      const sameDayRemaining: CandidateRow[] = [];
+
+      // 1) 이전 거래일(tradeDate < todayCompact)의 대조 완료 종결 행 회전
+      for (const cand of parsedRows) {
+        if (cand.eligible && /^\d{8}$/.test(cand.tradeDate) && cand.tradeDate < todayCompact) {
+          toArchive.push(cand);
+          totalRows -= 1;
+          if (!cand.notSent) {
+            activeCapacityCount -= 1;
+          }
+        } else {
+          sameDayRemaining.push(cand);
+        }
+      }
+
+      // 2) 용량 임계치 근접 시 오래된 대조 완료 종결 행(당일 포함)을 목표치 이하까지 추가 회전
+      if (
+        activeCapacityCount >= PAPER_ORDERS_ROTATION_THRESHOLD ||
+        totalRows >= PAPER_ORDERS_ROTATION_THRESHOLD
+      ) {
+        for (const cand of sameDayRemaining) {
+          if (
+            activeCapacityCount <= PAPER_ORDERS_ROTATION_TARGET &&
+            totalRows <= PAPER_ORDERS_ROTATION_TARGET
+          ) {
+            break;
+          }
+          toArchive.push(cand);
+          totalRows -= 1;
+          if (!cand.notSent) {
+            activeCapacityCount -= 1;
+          }
+        }
+      }
+
+      if (toArchive.length === 0) return 0;
+
+      const archivedAt = new Date().toISOString();
+      const insertArchive = this.db.prepare(
+        'INSERT INTO paper_orders_archive (request_id, body, archived_at) VALUES (?, ?, ?)',
+      );
+      const deleteActive = this.db.prepare('DELETE FROM paper_orders WHERE request_id = ?');
+
+      for (const item of toArchive) {
+        insertArchive.run(item.requestId, item.body, archivedAt);
+        deleteActive.run(item.requestId);
+      }
+
+      return toArchive.length;
+    });
+  }
   hasPaperRun() { return Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='paper_run'").get()); }
   strategyContract() {
     return this.db.prepare('SELECT body FROM strategy_contract WHERE id=1').get()?.body;
@@ -756,7 +970,11 @@ export class Store {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   strategyAvailableShares(code: string) {
-    const rows = this.db.prepare('SELECT p.body FROM paper_orders p JOIN strategy_claim c ON c.request_id=p.request_id WHERE c.dispatched=1').all();
+    const rows = this.db.prepare(`SELECT p.body FROM (
+        SELECT request_id, body FROM paper_orders
+        UNION ALL
+        SELECT request_id, body FROM paper_orders_archive
+      ) p JOIN strategy_claim c ON c.request_id=p.request_id WHERE c.dispatched=1`).all();
     let shares = 0;
     for (const row of rows) {
       const order: PaperOrder = JSON.parse(String(row.body));
@@ -817,6 +1035,9 @@ export class Store {
   savePaper(order: PaperOrder, audit?: Omit<PaperAudit, 'id' | 'at' | 'requestId' | 'after'>, contract?: StrategyContract, checkReservation?: () => void, marketAmount?: number) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (this.db.prepare('SELECT 1 FROM paper_orders_archive WHERE request_id=?').get(order.requestId)) {
+        throw new Error('이미 아카이브된 주문 요청 ID는 수정하거나 재전송할 수 없습니다.');
+      }
       if (audit?.action === 'sending') {
         const bound = this.strategyContract();
         if (bound !== (contract && JSON.stringify(contract))) throw new Error('원장에 고정된 전략 계약과 전송 설정이 다릅니다.');
@@ -827,7 +1048,7 @@ export class Store {
           this.checkStrategyAmount(contract, amount);
           if (contract.sellPolicy === 'contract' && order.side === 'sell' && order.qty > this.strategyAvailableShares(order.code))
             throw new Error('이 전략 계약의 확인된 매수 잔량이 부족합니다.');
-          if (this.paperOrders().some(o => o.requestId === order.requestId || o.status === 'sending' || o.status === 'unknown')) throw new Error('중복 또는 대조되지 않은 전략 주문입니다.');
+          if (this.hasPaperOrder(order.requestId) || this.paperOrders().some(o => o.status === 'sending' || o.status === 'unknown')) throw new Error('중복 또는 대조되지 않은 전략 주문입니다.');
           this.db.prepare('INSERT INTO strategy_claim(request_id,event,amount) VALUES (?,?,?)').run(order.requestId, order.strategy.event, amount);
         }
       }
@@ -835,7 +1056,10 @@ export class Store {
       if (audit?.action === 'reconcile' || audit?.action === 'recovery-confirm') {
         this.updateAutopilotClaimStatus(order.requestId, order.status);
       }
-      if(audit?.action==='response') checkReservation?.();
+      if (audit?.action === 'response') {
+        checkReservation?.();
+        this.db.prepare('UPDATE paper_orders SET body=? WHERE request_id=?').run(JSON.stringify(order), order.requestId);
+      }
       if (audit) this.appendPaperAudit({ ...audit, requestId: order.requestId, after: order.status });
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -946,6 +1170,17 @@ export class Store {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.autopilotConfig();
+      if (current.armed && patch.executionMode !== undefined && patch.executionMode !== current.policy.executionMode) {
+        const err = new Error('자율 모의매매 가동 중에는 실행 모드를 변경할 수 없습니다. 해제 후 모드를 변경하고 재가동하세요.') as Error & {
+          status?: number;
+          reasonCode?: string;
+          currentRevision?: number;
+        };
+        err.status = 409;
+        err.reasonCode = 'EXECUTION_MODE_LOCKED';
+        err.currentRevision = current.revision;
+        throw err;
+      }
       if (current.revision !== expectedRevision) {
         const err = new Error('다른 요청에서 자율 운용 정책이 변경되었습니다. 최신 리비전을 확인하세요.') as Error & {
           status?: number;
@@ -1064,11 +1299,33 @@ export class Store {
   updateAutopilotClaimStatus(requestId: string, status: string) {
     this.db.prepare('UPDATE autopilot_claims SET status=? WHERE request_id=?').run(status, requestId);
   }
-  releaseUnsentAutopilotClaim(requestId: string, signalKey: string) {
+  releaseUnsentAutopilotClaim(requestId: string, signalKey: string): boolean {
     // 확정 미전송(KisNotSent / KisRejected) 응답 트랜잭션 내부에서만 청구를 해제한다.
-    this.db
+    const res = this.db
       .prepare('DELETE FROM autopilot_claims WHERE request_id=? AND signal_key=?')
       .run(requestId, signalKey);
+    return res.changes === 1;
+  }
+  /**
+   * 자율 모의매매가 특정 종목에 대해 신규 진입(`side='buy'`, `status != 'rejected'`)을 집행한 이력이 있는지 확인한다.
+   */
+  hasAutopilotEntryForSymbol(account: string, code: string, sinceIso?: string | null): boolean {
+    if (sinceIso) {
+      return Boolean(
+        this.db
+          .prepare(
+            "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND created_at>=? LIMIT 1",
+          )
+          .get(account, code, sinceIso),
+      );
+    }
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' LIMIT 1",
+        )
+        .get(account, code),
+    );
   }
   autopilotDayClaimedRequestIds(account: string, day: string): string[] {
     return this.db
@@ -1213,6 +1470,65 @@ export class Store {
       .run(account, day, next, nowIso);
     return next;
   }
+  /**
+   * 계좌·거래일별 일반 또는 보호청산(`protective_exit`) 일일 발주 시도 누적 횟수를 반환한다.
+   */
+  autopilotDailyAttemptCount(
+    account: string,
+    day: string,
+    intent: PaperAutopilotOrderIntent = 'entry',
+  ): number {
+    if (intent === 'protective_exit') {
+      const prot = this.db
+        .prepare('SELECT attempt_count FROM autopilot_protective_quota WHERE account=? AND day=?')
+        .get(account, day);
+      return prot ? Number(prot.attempt_count ?? 0) : 0;
+    }
+    const row = this.db
+      .prepare('SELECT attempt_count FROM autopilot_daily_quota WHERE account=? AND day=?')
+      .get(account, day);
+    return row ? Number(row.attempt_count ?? 0) : 0;
+  }
+  /**
+   * 명백한 pre-send(`KisNotSent`) 미전송 중단 시 동일 SQLite 트랜잭션 안에서
+   * `requestId`당 최대 1회만 해당 버킷(`autopilot_daily_quota` 또는 `autopilot_protective_quota`)의
+   * `attempt_count = MAX(0, attempt_count - 1)` 보상 감소를 수행한다.
+   */
+  refundAutopilotDailyAttemptInTx(params: {
+    requestId: string;
+    account: string;
+    day: string;
+    intent: PaperAutopilotOrderIntent;
+    nowIso: string;
+  }): boolean {
+    const guard = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO autopilot_quota_refunds (request_id, account, day, intent, refunded_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(params.requestId, params.account, params.day, params.intent, params.nowIso);
+    if (guard.changes !== 1) {
+      return false;
+    }
+    if (params.intent === 'protective_exit') {
+      this.db
+        .prepare(
+          `UPDATE autopilot_protective_quota
+           SET attempt_count = MAX(0, attempt_count - 1), updated_at = ?
+           WHERE account = ? AND day = ?`,
+        )
+        .run(params.nowIso, params.account, params.day);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE autopilot_daily_quota
+           SET attempt_count = MAX(0, attempt_count - 1), updated_at = ?
+           WHERE account = ? AND day = ?`,
+        )
+        .run(params.nowIso, params.account, params.day);
+    }
+    return true;
+  }
   recordAutopilotOrderRejectionInTx(params: {
     account: string;
     day: string;
@@ -1354,17 +1670,106 @@ export class Store {
       this.recordAutopilotRateLimitCooldownInTx(account, day, nowMs, durationMs);
     });
   }
+  /**
+   * 단일 계좌·거래일(`account_loss_latch` + `morning_stops` + `autopilot_loss_latch`) 기준으로
+   * 일일 손실 한도 도달 래치가 잠겨 있는지 통합 판정한다.
+   */
+  isAccountLossLatched(account: string, day: string): boolean {
+    const normalizedDay = isoDay(day);
+    const unified = this.db
+      .prepare('SELECT locked FROM account_loss_latch WHERE account=? AND day=?')
+      .get(account, normalizedDay);
+    if (unified && Number(unified.locked) === 1) {
+      return true;
+    }
+    if (this.db.prepare('SELECT 1 FROM morning_stops WHERE account=? AND day=?').get(account, normalizedDay)) {
+      return true;
+    }
+    const ap = this.db
+      .prepare('SELECT locked FROM autopilot_loss_latch WHERE account=? AND day=?')
+      .get(account, normalizedDay);
+    return Boolean(ap && Number(ap.locked) === 1);
+  }
+  private latchAccountLossInTx(params: {
+    account: string;
+    day: string;
+    source: 'manual' | 'morning' | 'autopilot' | 'strategy';
+    baselineEquity?: number;
+    observedEquity?: number;
+    lossLimit?: number;
+    nowIso?: string;
+  }): { newlyLocked: boolean } {
+    const normalizedDay = isoDay(params.day);
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const wasLocked = this.isAccountLossLatched(params.account, normalizedDay);
+    this.db
+      .prepare(
+        `INSERT INTO account_loss_latch
+         (account, day, locked, source, baseline_equity, observed_equity, loss_limit, locked_at)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, day) DO UPDATE SET
+           locked = 1,
+           baseline_equity = COALESCE(account_loss_latch.baseline_equity, excluded.baseline_equity),
+           observed_equity = COALESCE(excluded.observed_equity, account_loss_latch.observed_equity),
+           loss_limit = COALESCE(excluded.loss_limit, account_loss_latch.loss_limit)`,
+      )
+      .run(
+        params.account,
+        normalizedDay,
+        params.source,
+        params.baselineEquity ?? null,
+        params.observedEquity ?? null,
+        params.lossLimit ?? null,
+        nowIso,
+      );
+    this.db.prepare('INSERT OR IGNORE INTO morning_stops VALUES (?, ?)').run(params.account, normalizedDay);
+    this.db
+      .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=? AND locked=0')
+      .run(nowIso, params.account, normalizedDay);
+    return { newlyLocked: !wasLocked };
+  }
+  /**
+   * 수동·장전·자율·전략 어느 경로에서든 일일 손실 한도에 도달하면
+   * 단일 계좌·거래일 손실 래치(`account_loss_latch`)를 즉시 영속 잠금하고 타 경로 상태와 동기화한다.
+   */
+  latchAccountLoss(params: {
+    account: string;
+    day: string;
+    source: 'manual' | 'morning' | 'autopilot' | 'strategy';
+    baselineEquity?: number;
+    observedEquity?: number;
+    lossLimit?: number;
+    nowIso?: string;
+  }): { newlyLocked: boolean } {
+    if (this.db.isTransaction) {
+      return this.latchAccountLossInTx(params);
+    }
+    return this.runInImmediateTx(() => this.latchAccountLossInTx(params));
+  }
   autopilotLossLatch(
     account: string,
     day: string,
   ): { baselineEquity: number; locked: boolean; updatedAt: string } | null {
+    const normalizedDay = isoDay(day);
     const row = this.db
       .prepare('SELECT baseline_equity, locked, updated_at FROM autopilot_loss_latch WHERE account=? AND day=?')
-      .get(account, day);
-    if (!row) return null;
+      .get(account, normalizedDay);
+    if (!row) {
+      const unified = this.db
+        .prepare('SELECT baseline_equity, locked, locked_at FROM account_loss_latch WHERE account=? AND day=?')
+        .get(account, normalizedDay);
+      if (unified && Number(unified.locked) === 1 && typeof unified.baseline_equity === 'number' && unified.baseline_equity > 0) {
+        return {
+          baselineEquity: Number(unified.baseline_equity),
+          locked: true,
+          updatedAt: String(unified.locked_at),
+        };
+      }
+      return null;
+    }
     return {
       baselineEquity: Number(row.baseline_equity),
-      locked: Number(row.locked) === 1,
+      locked: Number(row.locked) === 1 || this.isAccountLossLatched(account, normalizedDay),
       updatedAt: String(row.updated_at),
     };
   }
@@ -1378,7 +1783,18 @@ export class Store {
     initialBaselineEquity?: number,
   ): { baselineEquity: number; locked: boolean; newlyLocked: boolean } | null {
     return this.runInImmediateTx(() => {
-      let existing = this.autopilotLossLatch(account, day);
+      const normalizedDay = isoDay(day);
+      const alreadyUnifiedLocked = this.isAccountLossLatched(account, normalizedDay);
+      const rawRow = this.db
+        .prepare('SELECT baseline_equity, locked, updated_at FROM autopilot_loss_latch WHERE account=? AND day=?')
+        .get(account, normalizedDay);
+      let existing = rawRow
+        ? {
+            baselineEquity: Number(rawRow.baseline_equity),
+            locked: Number(rawRow.locked) === 1 || alreadyUnifiedLocked,
+            updatedAt: String(rawRow.updated_at),
+          }
+        : null;
       if (!existing) {
         if (!initIfMissing) {
           return null;
@@ -1391,10 +1807,14 @@ export class Store {
             : currentEquity;
         this.db
           .prepare(
-            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, 0, ?)',
+            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, ?, ?)',
           )
-          .run(account, day, seedBaseline, nowIso);
-        existing = { baselineEquity: seedBaseline, locked: false, updatedAt: nowIso };
+          .run(account, normalizedDay, seedBaseline, alreadyUnifiedLocked ? 1 : 0, nowIso);
+        existing = { baselineEquity: seedBaseline, locked: alreadyUnifiedLocked, updatedAt: nowIso };
+      } else if (alreadyUnifiedLocked && Number(rawRow?.locked ?? 0) === 0) {
+        this.db
+          .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=?')
+          .run(nowIso, account, normalizedDay);
       }
       const breached = existing.baselineEquity - currentEquity >= dailyLossLimit;
       const nextLocked = existing.locked || breached;
@@ -1402,7 +1822,18 @@ export class Store {
       if (newlyLocked) {
         this.db
           .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=?')
-          .run(nowIso, account, day);
+          .run(nowIso, account, normalizedDay);
+      }
+      if (nextLocked) {
+        this.latchAccountLossInTx({
+          account,
+          day: normalizedDay,
+          source: 'autopilot',
+          baselineEquity: existing.baselineEquity,
+          observedEquity: currentEquity,
+          lossLimit: dailyLossLimit,
+          nowIso,
+        });
       }
       return { baselineEquity: existing.baselineEquity, locked: nextLocked, newlyLocked };
     });
@@ -1416,27 +1847,32 @@ export class Store {
     nowIso: string;
   }): { baselineEquity: number; locked: boolean; newlyLocked: boolean } {
     return this.runInImmediateTx(() => {
+      const normalizedDay = isoDay(params.day);
       const validCandidate =
         Number.isFinite(params.candidateBaselineEquity) && params.candidateBaselineEquity > 0
           ? params.candidateBaselineEquity
           : params.currentEquity;
-      const existing = this.autopilotLossLatch(params.account, params.day);
+      const alreadyUnifiedLocked = this.isAccountLossLatched(params.account, normalizedDay);
+      const rawRow = this.db
+        .prepare('SELECT baseline_equity, locked, updated_at FROM autopilot_loss_latch WHERE account=? AND day=?')
+        .get(params.account, normalizedDay);
       let nextBaseline: number;
-      let prevLocked = false;
-      if (!existing) {
+      let prevLocked = alreadyUnifiedLocked;
+      if (!rawRow) {
         nextBaseline = validCandidate;
         this.db
           .prepare(
-            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, 0, ?)',
+            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, ?, ?)',
           )
-          .run(params.account, params.day, nextBaseline, params.nowIso);
+          .run(params.account, normalizedDay, nextBaseline, alreadyUnifiedLocked ? 1 : 0, params.nowIso);
       } else {
-        prevLocked = existing.locked;
-        nextBaseline = Math.max(existing.baselineEquity, validCandidate);
-        if (nextBaseline > existing.baselineEquity) {
+        prevLocked = Number(rawRow.locked) === 1 || alreadyUnifiedLocked;
+        const prevBaseline = Number(rawRow.baseline_equity);
+        nextBaseline = Math.max(prevBaseline, validCandidate);
+        if (nextBaseline > prevBaseline || (alreadyUnifiedLocked && Number(rawRow.locked) === 0)) {
           this.db
-            .prepare('UPDATE autopilot_loss_latch SET baseline_equity=?, updated_at=? WHERE account=? AND day=?')
-            .run(nextBaseline, params.nowIso, params.account, params.day);
+            .prepare('UPDATE autopilot_loss_latch SET baseline_equity=?, locked=?, updated_at=? WHERE account=? AND day=?')
+            .run(nextBaseline, prevLocked ? 1 : 0, params.nowIso, params.account, normalizedDay);
         }
       }
       const breached = nextBaseline - params.currentEquity >= params.dailyLossLimit;
@@ -1445,7 +1881,18 @@ export class Store {
       if (newlyLocked) {
         this.db
           .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=?')
-          .run(params.nowIso, params.account, params.day);
+          .run(params.nowIso, params.account, normalizedDay);
+      }
+      if (nextLocked) {
+        this.latchAccountLossInTx({
+          account: params.account,
+          day: normalizedDay,
+          source: 'autopilot',
+          baselineEquity: nextBaseline,
+          observedEquity: params.currentEquity,
+          lossLimit: params.dailyLossLimit,
+          nowIso: params.nowIso,
+        });
       }
       return { baselineEquity: nextBaseline, locked: nextLocked, newlyLocked };
     });
@@ -1491,15 +1938,18 @@ export class Store {
       candidates.push(preOpenMorningEquity);
     }
 
-    const latch = this.autopilotLossLatch(account, day);
+    const latchRow = this.db
+      .prepare('SELECT baseline_equity FROM autopilot_loss_latch WHERE account=? AND day=?')
+      .get(account, isoDay(day));
+    const latchBaseline = latchRow ? Number(latchRow.baseline_equity) : null;
     if (
       baselineState?.preOpenVerified === true &&
       !baselineState.unverified &&
-      latch !== null &&
-      Number.isFinite(latch.baselineEquity) &&
-      latch.baselineEquity > 0
+      latchBaseline !== null &&
+      Number.isFinite(latchBaseline) &&
+      latchBaseline > 0
     ) {
-      candidates.push(latch.baselineEquity);
+      candidates.push(latchBaseline);
     }
 
     const priorClose = this.latestPriorAutopilotDailyClose(account, day);
@@ -1731,5 +2181,8 @@ export class Store {
       }
     }
   }
-  close() { this.db.close(); }
+  close() {
+    this.accountLease.close();
+    this.db.close();
+  }
 }

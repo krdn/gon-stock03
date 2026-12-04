@@ -40,7 +40,7 @@ import {
 } from './kis.ts';
 import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
 import { Store } from './store.ts';
-import { halt } from './engine.ts';
+import { halt, record } from './engine.ts';
 import { assertStrategyTerms, strategyContractSchema, type StrategyContract } from './strategy-contract.ts';
 import type { Strategy } from '../shared/model.ts';
 import { z } from 'zod';
@@ -126,16 +126,89 @@ export const paperCapabilities = {
 const normalizeId = (id: string) => id.replace(/^0+(?=\d)/, '');
 const sameId = (a: string, b: string) => normalizeId(a) === normalizeId(b);
 const matches = (local: PaperOrder, row: BrokerOrder) => row.date === local.tradeDate && row.code === local.code && row.side === local.side && row.qty === local.qty && row.price === local.price && (local.orderType ?? 'limit') === (row.orderType ?? 'limit');
+
+/**
+ * `filled < qty && remaining === 0`인 브로커 주문 행에 대해
+ * 명시적인 취소 확인 증거(`confirmedCancelQty` 수량 보존식 또는 확정 취소 플래그 `row.cancelled === true`)가 있는지 검증한다.
+ */
+export function hasConfirmedCancellation(qty: number, row: BrokerOrder): boolean {
+  if (row.remaining !== 0 || row.filled >= qty) return false;
+  if (row.confirmedCancelQty !== undefined) {
+    return (
+      Number.isSafeInteger(row.confirmedCancelQty) &&
+      row.confirmedCancelQty > 0 &&
+      row.filled + row.confirmedCancelQty + row.remaining === qty
+    );
+  }
+  return row.cancelled === true;
+}
+
 function recoveryCandidates(local: PaperOrder, rows: BrokerOrder[]) {
   const candidates = rows.filter(row => matches(local, row));
   if (candidates.length === 1) {
     const [row] = candidates;
-    if (row.filled < local.filled || (row.cancelled && row.remaining > 0)) return [];
+    if (
+      row.filled < local.filled ||
+      (row.cancelled && row.remaining > 0) ||
+      (row.filled < local.qty && row.remaining === 0 && !hasConfirmedCancellation(local.qty, row))
+    ) {
+      return [];
+    }
   }
   return candidates;
 }
-const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => ({ ...local, brokerId: row.brokerId, organization: row.organization, filled: row.filled, remaining: row.remaining,
-  status: row.filled === local.qty ? 'filled' : row.remaining === 0 ? 'cancelled' : row.filled > 0 ? 'partial' : 'accepted', message: 'KIS 주문 조회와 대조했습니다.' });
+
+const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => {
+  const validFillAmount =
+    row.filled > 0 &&
+    typeof row.fillAmount === 'number' &&
+    Number.isSafeInteger(row.fillAmount) &&
+    row.fillAmount > 0
+      ? row.fillAmount
+      : row.filled > 0 && row.filled === local.filled && local.fillAmount !== undefined
+        ? local.fillAmount
+        : undefined;
+  const validConfirmedCancelQty =
+    typeof row.confirmedCancelQty === 'number' &&
+    Number.isSafeInteger(row.confirmedCancelQty) &&
+    row.confirmedCancelQty >= 0 &&
+    row.filled + row.confirmedCancelQty + row.remaining === local.qty
+      ? row.confirmedCancelQty
+      : local.confirmedCancelQty !== undefined &&
+          row.filled + local.confirmedCancelQty + row.remaining === local.qty
+        ? local.confirmedCancelQty
+        : undefined;
+
+  let status: PaperOrder['status'];
+  let message = 'KIS 주문 조회와 대조했습니다.';
+  if (row.filled === local.qty) {
+    status = 'filled';
+  } else if (row.remaining === 0) {
+    if (hasConfirmedCancellation(local.qty, row)) {
+      status = 'cancelled';
+    } else {
+      status = 'unknown';
+      message = 'KIS 잔량이 0이나 취소 확인 근거가 없어 재대조 대기(불명) 상태를 유지합니다.';
+    }
+  } else if (row.filled > 0) {
+    status = 'partial';
+  } else {
+    status = 'accepted';
+  }
+
+  const { fillAmount: _prevFa, confirmedCancelQty: _prevCc, ...base } = local;
+  return {
+    ...base,
+    brokerId: row.brokerId,
+    organization: row.organization,
+    filled: row.filled,
+    remaining: row.remaining,
+    ...(validFillAmount !== undefined ? { fillAmount: validFillAmount } : {}),
+    ...(validConfirmedCancelQty !== undefined ? { confirmedCancelQty: validConfirmedCancelQty } : {}),
+    status,
+    message,
+  };
+};
 const evidence = (tradeDate: string, orders: BrokerOrder[], connection: ConnectionState): PaperEvidence => ({ observedAt: new Date().toISOString(), tradeDate, orders,
   balance: { cash: connection.balance!.cash, totalEquity: connection.balance!.totalEquity, positions: connection.balance!.positions.map(({ code, qty }) => ({ code, qty })) } });
 
@@ -193,12 +266,17 @@ export class PaperBroker {
   private realtimeGuard?: (code: string) => () => void;
   private realtimeNow?: () => number;
   private autopilotBalanceObserver?: (connection: ConnectionState) => void;
+  private autopilotContradictionObserver?: (local: PaperOrder, row: BrokerOrder) => void;
+  private lastContradictionByRequest = new Map<string, string>();
   private envNotice?: ExchangeNotice;
   setRealtimeGuard(guard: (code: string) => () => void, now?: () => number) {
     this.realtimeGuard = guard;
     this.realtimeNow = now;
   }
   setAutopilotBalanceObserver(observer?: (connection: ConnectionState) => void) { this.autopilotBalanceObserver = observer; }
+  setAutopilotContradictionObserver(observer?: (local: PaperOrder, row: BrokerOrder) => void) {
+    this.autopilotContradictionObserver = observer;
+  }
   setEnvExchangeNotice(notice?: ExchangeNotice) { this.envNotice = notice; }
   isDedicatedRun(): boolean {
     return Boolean(this.approval || this.contract);
@@ -299,7 +377,7 @@ export class PaperBroker {
     if (approval?.ledgerPath && (approval.ledgerPath !== store.path || approval.accountFingerprint !== kis.accountFingerprint())) throw new Error('승인된 전용 원장·계좌가 아닙니다.');
     if (this.approval && store.configurePaperRun(this.approval, this.approval.lowerLimitPrice !== undefined || !!this.approval.policy)) {
       this.restoredApproval = true;
-      const order = this.approval.policy && store.paperOrders().find(o => o.requestId === this.approval!.requestId);
+      const order = this.approval.policy && store.findPaperOrder(this.approval.requestId);
       const elapsed = order ? Date.now() - Date.parse(order.createdAt) : -1;
       const remaining = elapsed >= 0 ? this.approval.policy!.observationSeconds * 1000 - elapsed : 0;
       kis.limitRequestsFor(Math.max(0, remaining));
@@ -390,8 +468,11 @@ export class PaperBroker {
     const day = this.kis.currentKstDate();
     const connection = await this.kis.balance(freshBalance); const orders = await this.kis.dailyOrders(day);
     const byDay = new Map([[day, { rows: orders, observedAt: new Date().toISOString() }]]);
-    const localOrders = this.store.paperOrders().filter(local => local.brokerId);
+    const activeById = new Set(this.store.paperOrders().map(o => o.requestId));
     const settled = (local: PaperOrder) => ['filled', 'cancelled', 'rejected'].includes(local.status);
+    const localOrders = this.store
+      .paperOrdersAll()
+      .filter(local => local.brokerId && (activeById.has(local.requestId) || local.tradeDate === day));
     for (const local of localOrders) {
       if (!settled(local) && !byDay.has(local.tradeDate)) {
         const rows = await this.kis.dailyOrders(local.tradeDate);
@@ -403,21 +484,107 @@ export class PaperBroker {
       const observation = byDay.get(local.tradeDate);
       if (!observation) continue;
       const { rows, observedAt } = observation;
-      const found = rows.filter(row => sameId(row.brokerId, local.brokerId!) && (!local.organization || sameId(row.organization, local.organization)) && matches(local, row));
+      const byBrokerId = rows.filter(
+        row =>
+          sameId(row.brokerId, local.brokerId!) &&
+          (!local.organization || sameId(row.organization, local.organization)),
+      );
+      const found = byBrokerId.filter(row => matches(local, row));
       const row = found.length === 1 ? found[0] : undefined;
-      const matched = row && row.filled >= local.filled && !(row.cancelled && row.remaining > 0);
-      const next: PaperOrder = matched ? reconciled(local, row) : { ...local, status: 'unknown', message: '저장한 주문과 KIS 조회가 일치하지 않습니다. 추가 주문을 차단합니다.' };
-      const changed = next.status !== local.status || next.filled !== local.filled || next.remaining !== local.remaining;
-      if (changed && !settled(local)) {
+      const matched = Boolean(row && row.filled >= local.filled && !(row.cancelled && row.remaining > 0));
+      const next: PaperOrder = matched && row
+        ? reconciled(local, row)
+        : { ...local, status: 'unknown', message: '저장한 주문과 KIS 조회가 일치하지 않습니다. 추가 주문을 차단합니다.' };
+      const statusOrQtyChanged =
+        next.status !== local.status || next.filled !== local.filled || next.remaining !== local.remaining;
+      const changed =
+        statusOrQtyChanged ||
+        next.fillAmount !== local.fillAmount ||
+        next.confirmedCancelQty !== local.confirmedCancelQty;
+      if (settled(local)) {
+        const fillAmountContradicted =
+          matched &&
+          local.fillAmount !== undefined &&
+          next.fillAmount !== undefined &&
+          next.fillAmount !== local.fillAmount;
+        if ((byBrokerId.length > 0 && (!matched || statusOrQtyChanged)) || fillAmountContradicted) {
+          const contradictionSignature = JSON.stringify(
+            byBrokerId.map(r => [
+              r.qty,
+              r.price,
+              r.filled,
+              r.remaining,
+              r.cancelled,
+              r.confirmedCancelQty ?? null,
+              r.fillAmount ?? null,
+            ]),
+          );
+          if (this.lastContradictionByRequest.get(local.requestId) !== contradictionSignature) {
+            this.lastContradictionByRequest.set(local.requestId, contradictionSignature);
+            this.store.appendPaperAudit({
+              requestId: local.requestId,
+              actor: 'system',
+              action: 'reconcile_contradiction',
+              before: local.status,
+              after: local.status,
+              evidence: { ...evidence(local.tradeDate, rows, connection), observedAt },
+            });
+            this.store.update((state) => {
+              record(
+                state,
+                '종결 주문 사후 대조 모순 감지',
+                `종결(${local.status})된 주문(${local.code}, 요청 ${local.requestId.slice(0, 8)})에 대해 브로커 사후 응답 수량·상태 모순이 감지되어 로컬 종결 상태를 보존했습니다.`,
+                'error',
+              );
+            });
+            if (byBrokerId[0]) {
+              this.autopilotContradictionObserver?.(local, byBrokerId[0]);
+            }
+          }
+        } else if (
+          matched &&
+          !statusOrQtyChanged &&
+          activeById.has(local.requestId) &&
+          (next.fillAmount !== local.fillAmount || next.confirmedCancelQty !== local.confirmedCancelQty)
+        ) {
+          this.store.savePaper(next);
+        }
+        if (matched && !statusOrQtyChanged && next.status !== 'unknown') {
+          checks.push({ id: local.requestId, at: observedAt });
+        }
+        continue;
+      }
+      if (changed) {
         this.store.savePaper(next, { actor: 'system', action: 'reconcile', before: local.status, evidence: { ...evidence(local.tradeDate, rows, connection), observedAt } });
       }
-      if (matched && (!settled(local) || !changed)) checks.push({ id: local.requestId, at: observedAt });
+      if (matched && next.status !== 'unknown') checks.push({ id: local.requestId, at: observedAt });
     }
+    this.observeManualLoss(connection);
     this.observeMorningLoss(connection);
     this.observeAutopilotLoss(connection);
     this.store.recordOrderChecks(checks);
     this.riskOrders = { day, observedAt: new Date().toISOString(), rows: orders.map(({ code, side, price, remaining, cancelled }) => ({ code, side, price, remaining, cancelled })) };
     return { connection, brokerOrders: orders, orders: this.store.paperOrders() };
+  }
+  observeManualLoss(connection: ConnectionState) {
+    if (!this.kis.configured() || !connection.balance || !connection.status.complete || connection.status.phase !== 'ready') {
+      return;
+    }
+    const dayCompact = this.kis.currentKstDate();
+    const baseline = this.store.paperBaselineValue(dayCompact);
+    if (baseline === null || !Number.isFinite(baseline)) return;
+    const dailyLoss = this.store.read().risk.dailyLoss;
+    if (baseline - connection.balance.totalEquity >= dailyLoss) {
+      const dayIso = `${dayCompact.slice(0, 4)}-${dayCompact.slice(4, 6)}-${dayCompact.slice(6, 8)}`;
+      this.store.latchAccountLoss({
+        account: this.kis.accountFingerprint(),
+        day: dayIso,
+        source: this.contract ? 'strategy' : 'manual',
+        baselineEquity: baseline,
+        observedEquity: connection.balance.totalEquity,
+        lossLimit: dailyLoss,
+      });
+    }
   }
   observeMorningLoss(connection: ConnectionState) {
     const account = this.morningAccount();
@@ -426,7 +593,9 @@ export class PaperBroker {
     const day = seoulDay(Date.now()),
       report = this.store.morning(account, day);
     if (
-      report?.equity &&
+      report?.approvedAt &&
+      report.day === day &&
+      report.equity &&
       report.equity - connection.balance.totalEquity >=
         Math.min(report.dailyLoss, this.store.read().risk.dailyLoss)
     )
@@ -521,7 +690,7 @@ export class PaperBroker {
       const prior = audit.find(row => row.action === 'recovery-confirm' && row.recovery?.evidenceId === input.evidenceId);
       if (prior) {
         if (!sameId(prior.recovery!.brokerId, input.brokerId) || !sameId(prior.recovery!.organization, input.organization)) throw new Error('동일 복구 근거의 주문번호·조직번호가 다릅니다.');
-        return this.store.paperOrders().find(order => order.requestId === input.id)!;
+        return this.store.findPaperOrder(input.id)!;
       }
       const order = this.numberlessUnknown(input.id);
       const inspected = audit.find(row => row.id === input.evidenceId && row.action === 'recovery-inspect');
@@ -533,7 +702,7 @@ export class PaperBroker {
       const candidates = recoveryCandidates(order, rows);
       const row = candidates.length === 1 ? candidates[0] : undefined;
       if (!row || !sameId(row.brokerId, input.brokerId) || !sameId(row.organization, input.organization) || row.filled < selected[0].filled) throw new Error('최신 조회가 복구 근거와 일치하지 않습니다. 불명을 유지합니다.');
-      if (this.store.paperOrders().some(other => other.requestId !== input.id && other.tradeDate === row.date && other.brokerId && sameId(other.brokerId, row.brokerId) && (!other.organization || sameId(other.organization, row.organization)))) throw new Error('이미 다른 로컬 주문에 연결된 주문번호입니다.');
+      if (this.store.paperOrdersAll().some(other => other.requestId !== input.id && other.tradeDate === row.date && other.brokerId && sameId(other.brokerId, row.brokerId) && (!other.organization || sameId(other.organization, row.organization)))) throw new Error('이미 다른 로컬 주문에 연결된 주문번호입니다.');
       const observation = evidence(order.tradeDate, rows, connection);
       const next = reconciled(order, row);
       this.store.savePaper(next, { actor: 'local-user', action: 'recovery-confirm', before: 'unknown', evidence: observation, recovery: { evidenceId: input.evidenceId, brokerId: row.brokerId, organization: row.organization } });
@@ -642,13 +811,17 @@ export class PaperBroker {
         }
       };
       checkAutopilotPre('pre');
-      const existing = this.store.paperOrders().find(o => o.requestId === input.requestId);
+      const existing = this.store.findPaperOrder(input.requestId);
       if (existing) {
         if (existing.strategy?.id !== strategy?.id || existing.strategy?.revision !== strategy?.revision
           || existing.strategy?.event !== strategy?.event || existing.strategy?.signal !== strategy?.signal) throw new Error('동일 요청 ID의 전략 출처가 다릅니다.');
         if (!samePaperIntent(existing, request)) throw new Error('동일 요청 ID의 주문 내용이 다릅니다.');
         return existing;
       }
+      const leaseGuard = this.kis.configured()
+        ? this.store.accountLease.acquireTransient(this.kis.accountFingerprint())
+        : null;
+      try {
       if (autopilot && this.store.hasAutopilotClaim(autopilot.signalKey)) {
         throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 집행되었습니다.');
       }
@@ -725,13 +898,18 @@ export class PaperBroker {
         if (policy?.consumeAt !== 'validated') { this.store.claimPaperRun(); claimed = true; }
       }
       try {
+      this.store.rotateSettledPaperOrders(autopilot ? this.kis.currentKstDate() : koreaDate());
       const preOrders = this.store.paperOrders();
       if (preOrders.some(o => ['unknown', 'sending'].includes(o.status))) {
         autopilot?.onUnknownOrder?.();
         throw new Error('응답 불명 주문이 있습니다. KIS 계좌 대조 전 추가 주문을 차단합니다.');
       }
-      if (preOrders.length >= AUTOPILOT_LEDGER_HARD_CAP) throw new Error('KIS 주문 기록 한도에 도달했습니다.');
-      if (autopilot && preOrders.length >= AUTOPILOT_LEDGER_BUY_CAP && !(input.side === 'sell' && autopilot.intent === 'protective_exit')) {
+      const isProtectiveExit = Boolean(autopilot && input.side === 'sell' && autopilot.intent === 'protective_exit');
+      const preCapacityCount = preOrders.filter(o => !o.notSent).length;
+      if (!isProtectiveExit && preCapacityCount >= AUTOPILOT_LEDGER_HARD_CAP) {
+        throw new Error('KIS 주문 기록 한도에 도달했습니다.');
+      }
+      if (autopilot && !isProtectiveExit && preCapacityCount >= AUTOPILOT_LEDGER_BUY_CAP) {
         throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
       }
       if (this.approval && this.store.read().risk.halted) throw new Error('신규 주문 정지 상태입니다.');
@@ -779,7 +957,20 @@ export class PaperBroker {
         throw new Error('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
       }
       const value = balance.totalEquity;
-      const baseline = this.store.paperBaseline(koreaDate(), value);
+      const todayCompact = autopilot ? this.kis.currentKstDate() : koreaDate();
+      const todayIso = autopilot ? autopilot.day : seoulDay(Date.now());
+      const latchAccount = this.kis.configured() ? this.kis.accountFingerprint() : 'default';
+      const baseline = this.store.paperBaseline(todayCompact, value);
+      if (!morning && !autopilot && baseline - value >= risk.dailyLoss) {
+        this.store.latchAccountLoss({
+          account: latchAccount,
+          day: todayIso,
+          source: this.contract ? 'strategy' : 'manual',
+          baselineEquity: baseline,
+          observedEquity: value,
+          lossLimit: risk.dailyLoss,
+        });
+      }
       if (morning) {
         if (
           quote.liquidation !== false ||
@@ -850,14 +1041,16 @@ export class PaperBroker {
           true,
         )!;
         if (latch.newlyLocked) autopilot.onLossLatched?.();
-        if (input.side === 'buy' && latch.locked) {
+        if (input.side === 'buy' && (latch.locked || this.store.isAccountLossLatched(autopilot.account, autopilot.day))) {
           throw new KisNotSent('일일 손실 한도 영속 래치가 작동하여 신규 매수를 차단했습니다.');
         }
         if (input.side === 'buy' && this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
           throw new KisNotSent('개장 기준자산 미검증(baselineUnverified) 상태여서 신규 매수를 보류합니다.');
         }
       }
-      if (!morning && !autopilot && baseline - value >= risk.dailyLoss) throw new Error('KIS 모의 계좌 손실 한도에 도달했습니다.');
+      if (!morning && !autopilot && input.side === 'buy' && this.store.isAccountLossLatched(latchAccount, todayIso)) {
+        throw new Error('KIS 모의 계좌 손실 한도에 도달했습니다.');
+      }
       if (this.contract?.policy && (quote.liquidation !== false || quote.lower <= 0 || quote.price < quote.lower || quote.price > quote.upper)) throw new Error('전략 시세 범위·정리매매 상태를 확인하세요.');
       if (policy && market && (quote.liquidation !== false || !Number.isSafeInteger(quote.price) || quote.lower <= 0 || quote.lower > quote.price)) throw new Error('시장가 시세·정리매매 상태를 확인하세요.');
       if (quote.stopped) {
@@ -944,7 +1137,7 @@ export class PaperBroker {
       } else {
         const reserved = brokerOrders.filter(o => o.code === input.code && o.side === 'sell' && !o.cancelled).reduce((a, o) => a + o.remaining, 0);
         const sellableCap = holding?.sellable !== undefined ? Math.min(holding.sellable, (holding.qty ?? 0) - reserved) : (holding?.qty ?? 0) - reserved;
-        if (((this.contract || policy) && input.qty > (holding?.sellable ?? 0)) || (autopilot && input.qty > sellableCap) || input.qty > (holding?.qty ?? 0) - reserved) {
+        if (((this.contract || policy) && input.qty > (holding?.sellable ?? 0)) || input.qty > sellableCap) {
           if (autopilot) throw new KisNotSent('KIS 매도 가능 보유 수량이 부족합니다.');
           throw new Error('KIS 매도 가능 보유 수량이 부족합니다.');
         }
@@ -1034,14 +1227,17 @@ export class PaperBroker {
         } : autopilot ? () => {
           checkAutopilotPre('reserve');
           runSignalCheck(this.kis.minimumRequestWaitMs());
+          this.store.rotateSettledPaperOrders(local.tradeDate);
           const latestOrders = this.store.paperOrders();
-          if (latestOrders.some(o => o.requestId === local.requestId || ['unknown', 'sending'].includes(o.status))) {
+          if (this.store.hasPaperOrder(local.requestId) || latestOrders.some(o => ['unknown', 'sending'].includes(o.status))) {
             throw new KisNotSent('중복 또는 미해결 주문이 존재하여 자율 예약을 차단했습니다.');
           }
-          if (latestOrders.length >= AUTOPILOT_LEDGER_HARD_CAP) {
+          const isProtectiveExitReserve = local.side === 'sell' && autopilot.intent === 'protective_exit';
+          const latestCapacityCount = latestOrders.filter(o => !o.notSent).length;
+          if (!isProtectiveExitReserve && latestCapacityCount >= AUTOPILOT_LEDGER_HARD_CAP) {
             throw new KisNotSent('KIS 주문 기록 한도에 도달했습니다.');
           }
-          if (latestOrders.length >= AUTOPILOT_LEDGER_BUY_CAP && !(local.side === 'sell' && autopilot.intent === 'protective_exit')) {
+          if (!isProtectiveExitReserve && latestCapacityCount >= AUTOPILOT_LEDGER_BUY_CAP) {
             throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
           }
           if (latestOrders.some(o => o.code === local.code && ['accepted', 'partial'].includes(o.status))) {
@@ -1049,7 +1245,7 @@ export class PaperBroker {
           }
           if (local.side === 'buy') {
             const latch = this.store.autopilotLossLatch(autopilot.account, autopilot.day);
-            if (latch?.locked) {
+            if (latch?.locked || this.store.isAccountLossLatched(autopilot.account, autopilot.day)) {
               throw new KisNotSent('일일 손실 한도 영속 래치가 작동하여 신규 매수를 차단했습니다.');
             }
             if (this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
@@ -1093,6 +1289,7 @@ export class PaperBroker {
         throw err;
       }
       this.riskOrders = null;
+      let unsentPreSend=false;
       let definitelyUnsent=false;
       let rejectedByBroker=false;
       let rateLimitTriggered=false;
@@ -1102,7 +1299,7 @@ export class PaperBroker {
           checkAutopilotPre('dispatch');
           if (autopilot && input.side === 'buy') {
             const latestLatch = this.store.autopilotLossLatch(autopilot.account, autopilot.day);
-            if (latestLatch?.locked) {
+            if (latestLatch?.locked || this.store.isAccountLossLatched(autopilot.account, autopilot.day)) {
               throw new KisNotSent('전송 직전 일일 손실 한도 영속 래치 잠금이 감지되어 신규 매수를 미전송 종결합니다.');
             }
             if (this.store.isAutopilotBaselineUnverified(autopilot.account, autopilot.day)) {
@@ -1138,11 +1335,12 @@ export class PaperBroker {
         });
         Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
       } catch (error) {
-        definitelyUnsent=error instanceof KisNotSent || error instanceof KisRejected;
+        unsentPreSend=error instanceof KisNotSent;
+        definitelyUnsent=unsentPreSend || error instanceof KisRejected;
         rejectedByBroker=error instanceof KisRejected;
         rateLimitTriggered=error instanceof KisFailure && error.kind === 'rate-limit';
-        if((morning || autopilot) && error instanceof KisNotSent) local.notSent=true;
-        local.status = error instanceof KisRejected || error instanceof KisNotSent ? 'rejected' : 'unknown';
+        if(unsentPreSend) local.notSent=true;
+        local.status = error instanceof KisRejected || unsentPreSend ? 'rejected' : 'unknown';
         local.message = error instanceof Error ? error.message : '주문 응답 불명';
         if (autopilot && local.status === 'unknown') {
           autopilot.onUnknownOrder?.();
@@ -1151,6 +1349,7 @@ export class PaperBroker {
       this.store.savePaper(local, { actor: 'system', action: 'response', before: 'sending' }, undefined, morning && definitelyUnsent ? ()=>this.store.releaseUnsentMorning(local.requestId,morning.account,local.tradeDate.replace(/^(....)(..)(..)$/, '$1-$2-$3'),morning.report,local.code) : autopilot ? () => {
         if (definitelyUnsent) {
           const responseNowMs = this.kis.currentTimeMs();
+          const responseNowIso = new Date(responseNowMs).toISOString();
           if (rejectedByBroker) {
             this.store.recordAutopilotOrderRejectionInTx({
               account: autopilot.account,
@@ -1161,6 +1360,7 @@ export class PaperBroker {
               reason: local.message,
               nowMs: responseNowMs,
             });
+            this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
           } else {
             if (rateLimitTriggered) {
               this.store.recordAutopilotRateLimitCooldownInTx(
@@ -1177,8 +1377,20 @@ export class PaperBroker {
               reason: local.message,
               nowMs: responseNowMs,
             });
+            const released = this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
+            if (released && unsentPreSend) {
+              const refunded = this.store.refundAutopilotDailyAttemptInTx({
+                requestId: local.requestId,
+                account: autopilot.account,
+                day: autopilot.day,
+                intent: autopilot.intent,
+                nowIso: responseNowIso,
+              });
+              if (refunded) {
+                local.quotaRefunded = true;
+              }
+            }
           }
-          this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
         } else {
           this.store.updateAutopilotClaimStatus(local.requestId, local.status);
         }
@@ -1189,6 +1401,9 @@ export class PaperBroker {
           this.kis.limitRequestsFor((policy?.observationSeconds ?? 120) * 1000);
           this.store.update(state => halt(state, true));
         }
+      }
+      } finally {
+        leaseGuard?.release();
       }
     });
   }
