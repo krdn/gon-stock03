@@ -39,7 +39,7 @@ import {
   resolveEffectiveExchangeNotice,
 } from './kis.ts';
 import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
-import { Store } from './store.ts';
+import { Store, type AutopilotRangeReconcileMeta } from './store.ts';
 import { halt, record } from './engine.ts';
 import { assertStrategyTerms, strategyContractSchema, type StrategyContract } from './strategy-contract.ts';
 import type { Strategy } from '../shared/model.ts';
@@ -167,6 +167,100 @@ export function hasConfirmedRejection(qty: number, row: BrokerOrder): boolean {
   // 취소 수량과 거부 수량이 동시에 양수(>0)로 혼재된 행은 자동 단일 분류하지 않고 운영자 확인 대상으로 유지
   if (cancelPart > 0) return false;
   return row.filled + cancelPart + row.rejectedQty + row.remaining === qty;
+}
+
+/**
+ * 당일 선행 조회(`earlierRows`)와 후속 범위 조회(`laterRows`)의 브로커 주문 스냅샷을 병합한다.
+ * - 동일 주문 복합키(`date:orgNo:brokerId`) 충돌 시 더 진행된 체결 상태(`filled` 증가 또는 동일 `filled`에서 `remaining` 감소)를 우선 채택하며,
+ *   체결 진행도가 동일할 때는 나중에 호출된 최신 응답(`later`) 및 풍부한 메타 필드(`fillAmount`·`orderTime`·`confirmedCancelQty`·`rejectedQty`)를 우선 보존한다.
+ * - 어느 한쪽이라도 `quantityInconsistent === true`가 감지된 행은 불일치를 숨기지 않고 항상 `quantityInconsistent: true, cancelled: false`로 보존한다.
+ */
+export function mergeBrokerOrderSnapshots(
+  earlierRows: readonly BrokerOrder[],
+  laterRows: readonly BrokerOrder[],
+): BrokerOrder[] {
+  const merged = new Map<string, BrokerOrder>();
+  const keyOf = (r: BrokerOrder) =>
+    `${r.date}:${normalizeId(r.organization)}:${normalizeId(r.brokerId)}`;
+
+  const combineTwo = (earlier: BrokerOrder, later: BrokerOrder): BrokerOrder => {
+    const eitherInconsistent =
+      earlier.quantityInconsistent === true || later.quantityInconsistent === true;
+    if (eitherInconsistent) {
+      const clean =
+        later.quantityInconsistent !== true
+          ? later
+          : earlier.quantityInconsistent !== true
+            ? earlier
+            : later;
+      return {
+        ...clean,
+        quantityInconsistent: true,
+        cancelled: false,
+      };
+    }
+
+    const laterProgressed =
+      later.filled > earlier.filled ||
+      (later.filled === earlier.filled && later.remaining < earlier.remaining);
+    const earlierProgressed =
+      earlier.filled > later.filled ||
+      (earlier.filled === later.filled && earlier.remaining < later.remaining);
+    const primary = laterProgressed ? later : earlierProgressed ? earlier : later;
+    const secondary = primary === later ? earlier : later;
+    const sameFillRem =
+      primary.filled === secondary.filled && primary.remaining === secondary.remaining;
+
+    const fillAmount =
+      primary.fillAmount !== undefined
+        ? primary.fillAmount
+        : secondary.filled === primary.filled
+          ? secondary.fillAmount
+          : undefined;
+    const confirmedCancelQty =
+      primary.confirmedCancelQty !== undefined
+        ? primary.confirmedCancelQty
+        : sameFillRem
+          ? secondary.confirmedCancelQty
+          : undefined;
+    const rejectedQty =
+      primary.rejectedQty !== undefined
+        ? primary.rejectedQty
+        : sameFillRem
+          ? secondary.rejectedQty
+          : undefined;
+    const orderTime = primary.orderTime ?? secondary.orderTime;
+    const cancelled = primary.cancelled || (sameFillRem && secondary.cancelled);
+
+    const {
+      fillAmount: _fa,
+      confirmedCancelQty: _cc,
+      rejectedQty: _rj,
+      orderTime: _ot,
+      ...base
+    } = primary;
+
+    return {
+      ...base,
+      cancelled,
+      ...(fillAmount !== undefined ? { fillAmount } : {}),
+      ...(confirmedCancelQty !== undefined ? { confirmedCancelQty } : {}),
+      ...(rejectedQty !== undefined ? { rejectedQty } : {}),
+      ...(orderTime !== undefined ? { orderTime } : {}),
+    };
+  };
+
+  for (const r of earlierRows) {
+    const k = keyOf(r);
+    const prev = merged.get(k);
+    merged.set(k, prev ? combineTwo(prev, r) : r);
+  }
+  for (const r of laterRows) {
+    const k = keyOf(r);
+    const prev = merged.get(k);
+    merged.set(k, prev ? combineTwo(prev, r) : r);
+  }
+  return [...merged.values()];
 }
 
 /**
@@ -479,6 +573,7 @@ export class PaperBroker {
   private autopilotBalanceObserver?: (
     connection: ConnectionState,
     brokerOrders?: readonly BrokerOrder[],
+    rangeMeta?: AutopilotRangeReconcileMeta,
   ) => void;
   private autopilotContradictionObserver?: (local: PaperOrder, row: BrokerOrder) => void;
   private lastContradictionByRequest = new Map<string, string>();
@@ -489,7 +584,11 @@ export class PaperBroker {
     this.realtimeNow = now;
   }
   setAutopilotBalanceObserver(
-    observer?: (connection: ConnectionState, brokerOrders?: readonly BrokerOrder[]) => void,
+    observer?: (
+      connection: ConnectionState,
+      brokerOrders?: readonly BrokerOrder[],
+      rangeMeta?: AutopilotRangeReconcileMeta,
+    ) => void,
   ) {
     this.autopilotBalanceObserver = observer;
   }
@@ -705,7 +804,47 @@ export class PaperBroker {
   private async refreshInsideQueue(freshBalance = false) {
     this.riskOrders = null;
     const day = this.kis.currentKstDate();
-    const connection = await this.kis.balance(freshBalance); const orders = await this.kis.dailyOrders(day);
+    const connection = await this.kis.balance(freshBalance);
+    const initialTodayOrders = await this.kis.dailyOrders(day);
+    let orders: BrokerOrder[] = initialTodayOrders;
+    let autopilotBrokerOrders: BrokerOrder[] = initialTodayOrders;
+    let autopilotRangeMeta: AutopilotRangeReconcileMeta = {
+      todayCompact: day,
+      coveredFromCompact: day,
+      rangeQueryFailed: false,
+      hasInconsistentHistoricalRows: initialTodayOrders.some(o => o.quantityInconsistent === true),
+    };
+    const apAccount = this.morningAccount();
+    if (apAccount) {
+      const obsPlan = this.store.earliestManagedObservationPlan(apAccount, day, 14);
+      if (obsPlan.queryFromCompact && obsPlan.queryFromCompact < day) {
+        try {
+          const rangeOrders = await this.kis.dailyOrders(obsPlan.queryFromCompact, day);
+          autopilotBrokerOrders = mergeBrokerOrderSnapshots(initialTodayOrders, rangeOrders);
+          orders = mergeBrokerOrderSnapshots(
+            initialTodayOrders,
+            rangeOrders.filter(r => r.date === day),
+          );
+          autopilotRangeMeta = {
+            todayCompact: day,
+            coveredFromCompact: obsPlan.queryFromCompact,
+            rangeQueryFailed: false,
+            hasInconsistentHistoricalRows: autopilotBrokerOrders.some(
+              r => r.quantityInconsistent === true,
+            ),
+          };
+        } catch {
+          autopilotRangeMeta = {
+            todayCompact: day,
+            coveredFromCompact: day,
+            rangeQueryFailed: true,
+            hasInconsistentHistoricalRows: initialTodayOrders.some(
+              o => o.quantityInconsistent === true,
+            ),
+          };
+        }
+      }
+    }
     const byDay = new Map([[day, { rows: orders, observedAt: new Date().toISOString() }]]);
     const activeById = new Set(this.store.paperOrders().map(o => o.requestId));
     const settled = (local: PaperOrder) => ['filled', 'cancelled', 'rejected'].includes(local.status);
@@ -816,7 +955,6 @@ export class PaperBroker {
           );
           if (matchesManualResolution) {
             if (
-              activeById.has(local.requestId) &&
               local.filled > 0 &&
               local.fillAmount === undefined &&
               row &&
@@ -824,8 +962,8 @@ export class PaperBroker {
               Number.isSafeInteger(row.fillAmount) &&
               row.fillAmount > 0
             ) {
-              // 수량·종결 상태·서명은 100% 불변 유지하면서 최초 도착한 동일 체결수량 fillAmount만 보강 저장
-              this.store.savePaper({ ...local, fillAmount: row.fillAmount });
+              // 활성 원장(paper_orders) 및 회전 아카이브(paper_orders_archive) 모두 원수량·종결 상태·서명을 100% 불변 유지하면서 최초 도착한 동일 체결수량 fillAmount만 안전 보강 저장
+              this.store.backfillSettledPaperOrderFillAmount(local.requestId, row.fillAmount);
             }
             checks.push({ id: local.requestId, at: observedAt });
             continue;
@@ -866,21 +1004,7 @@ export class PaperBroker {
     }
     this.observeManualLoss(connection);
     this.observeMorningLoss(connection);
-    let autopilotBrokerOrders: BrokerOrder[] = orders;
-    const apAccount = this.morningAccount();
-    if (apAccount) {
-      const fromCompact = this.store.earliestManagedObservationDateCompact(apAccount, day, 14);
-      if (fromCompact && fromCompact < day) {
-        const rangeOrders = await this.kis.dailyOrders(fromCompact, day);
-        const mergedByComposite = new Map<string, BrokerOrder>();
-        for (const r of [...rangeOrders, ...orders]) {
-          const k = `${r.date}:${normalizeId(r.organization)}:${normalizeId(r.brokerId)}`;
-          mergedByComposite.set(k, r);
-        }
-        autopilotBrokerOrders = [...mergedByComposite.values()];
-      }
-    }
-    this.observeAutopilotLoss(connection, autopilotBrokerOrders);
+    this.observeAutopilotLoss(connection, autopilotBrokerOrders, autopilotRangeMeta);
     this.store.recordOrderChecks(checks);
     const inconsistentBrokerOrders = orders
       .filter(o => o.quantityInconsistent === true)
@@ -923,7 +1047,13 @@ export class PaperBroker {
       rows: orders.map(({ code, side, price, remaining, cancelled }) => ({ code, side, price, remaining, cancelled })),
       ...(inconsistentBrokerOrders.length > 0 ? { inconsistentBrokerOrders } : {}),
     };
-    return { connection, brokerOrders: orders, autopilotBrokerOrders, orders: this.store.paperOrders() };
+    return {
+      connection,
+      brokerOrders: orders,
+      autopilotBrokerOrders,
+      autopilotRangeMeta,
+      orders: this.store.paperOrders(),
+    };
   }
   observeManualLoss(connection: ConnectionState) {
     if (!this.kis.configured() || !connection.balance || !connection.status.complete || connection.status.phase !== 'ready') {
@@ -960,9 +1090,13 @@ export class PaperBroker {
     )
       this.store.morningStopped(account, day, true);
   }
-  observeAutopilotLoss(connection: ConnectionState, brokerOrders?: readonly BrokerOrder[]) {
+  observeAutopilotLoss(
+    connection: ConnectionState,
+    brokerOrders?: readonly BrokerOrder[],
+    rangeMeta?: AutopilotRangeReconcileMeta,
+  ) {
     if (this.autopilotBalanceObserver) {
-      this.autopilotBalanceObserver(connection, brokerOrders);
+      this.autopilotBalanceObserver(connection, brokerOrders, rangeMeta);
       return;
     }
     const account = this.morningAccount();

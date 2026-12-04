@@ -43,6 +43,13 @@ import { koreaDate } from './kis.ts';
 /** `paper_orders` 활성 테이블 회전 발동 임계치 및 목표 잔여 건수. */
 const PAPER_ORDERS_ROTATION_THRESHOLD = AUTOPILOT_LEDGER_BUY_CAP - 50; // 900
 const PAPER_ORDERS_ROTATION_TARGET = AUTOPILOT_LEDGER_BUY_CAP - 150; // 800
+
+export interface AutopilotRangeReconcileMeta {
+  readonly todayCompact: string;
+  readonly coveredFromCompact: string;
+  readonly rangeQueryFailed: boolean;
+  readonly hasInconsistentHistoricalRows: boolean;
+}
 const SETTLED_PAPER_STATUSES = new Set<PaperOrder['status']>(['filled', 'cancelled', 'rejected']);
 
 /**
@@ -1180,6 +1187,46 @@ export class Store {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     finally { this.flushPendingRotationWarnings(); }
   }
+  /**
+   * 활성 원장(`paper_orders`) 또는 회전 아카이브(`paper_orders_archive`)에 저장된 종결 주문에 대해,
+   * 기존 `fillAmount === undefined`이고 `filled > 0`일 때 원수량·종결 상태·서명을 100% 불변 유지하면서
+   * 최초 확인된 양수 안전정수 `fillAmount`만 원자적으로 1회 보강 저장한다.
+   */
+  backfillSettledPaperOrderFillAmount(requestId: string, fillAmount: number): boolean {
+    if (!Number.isSafeInteger(fillAmount) || fillAmount <= 0) return false;
+    return this.runInImmediateTx(() => {
+      const activeRow = this.db
+        .prepare('SELECT body FROM paper_orders WHERE request_id=?')
+        .get(requestId) as { body?: unknown } | undefined;
+      if (activeRow?.body) {
+        const parsed = JSON.parse(String(activeRow.body)) as PaperOrder;
+        if (parsed.fillAmount !== undefined || parsed.filled <= 0 || !SETTLED_PAPER_STATUSES.has(parsed.status)) {
+          return false;
+        }
+        const updated: PaperOrder = { ...parsed, fillAmount };
+        this.db
+          .prepare('UPDATE paper_orders SET body=? WHERE request_id=?')
+          .run(JSON.stringify(updated), requestId);
+        return true;
+      }
+
+      const archivedRow = this.db
+        .prepare('SELECT body FROM paper_orders_archive WHERE request_id=?')
+        .get(requestId) as { body?: unknown } | undefined;
+      if (archivedRow?.body) {
+        const parsed = JSON.parse(String(archivedRow.body)) as PaperOrder;
+        if (parsed.fillAmount !== undefined || parsed.filled <= 0 || !SETTLED_PAPER_STATUSES.has(parsed.status)) {
+          return false;
+        }
+        const updated: PaperOrder = { ...parsed, fillAmount };
+        this.db
+          .prepare('UPDATE paper_orders_archive SET body=? WHERE request_id=?')
+          .run(JSON.stringify(updated), requestId);
+        return true;
+      }
+      return false;
+    });
+  }
   appendPaperAudit(audit: Omit<PaperAudit, 'id' | 'at'>): PaperAudit {
     const entry = { ...audit, id: randomUUID(), at: new Date().toISOString() };
     this.db.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(entry.id, entry.requestId, JSON.stringify(entry)); return entry;
@@ -1927,9 +1974,12 @@ export class Store {
     );
   }
   /**
-   * 관측 사이의 신규 자체 매수 체결(`+newBuy`)과 신규 매도 체결(`-newSell`)을
-   * 시각(`createdAtMs` / `ord_tmd`) 및 수량 보존식에 따라 정합 적용하여
+   * 관측 사이의 신규 자체 매수 체결(`+newBuy`)과 신규 매도 체결(`-newSell`)을 적용하여
    * `0 <= managedQty <= heldQty` 불변식을 만족하는 최신 관리 수량을 산출한다.
+   * - 시각(`createdAtMs` / `ord_tmd`)이 있는 매도·매수 이벤트는 정확한 시간순으로 적용한다.
+   * - 시각이 누락된 브로커 매도가 존재하여 매수 전 적용(`managedIfSellBefore`)과 매수 후 적용(`managedIfSellAfter`)이
+   *   서로 다를 때(순서 모호성)는 외부 보유분 오인수·오손절을 원천 차단하기 위해 Fail-Closed 보수적 하한
+   *   `Math.min(managedIfSellBefore, managedIfSellAfter)`를 채택한다.
    */
   computeNextAutopilotManagedQty(params: {
     heldQty: number;
@@ -1941,7 +1991,6 @@ export class Store {
   }): { nextManagedQty: number; hasNewApBuy: boolean } {
     const {
       heldQty,
-      priorAccountQty,
       baseManagedQty,
       priorSellFills = {},
       priorApBuyFills = {},
@@ -1949,39 +1998,30 @@ export class Store {
     } = params;
     const safeHeldQty = Math.max(0, Math.floor(heldQty));
     const safeBaseManaged = Math.max(0, Math.floor(baseManagedQty));
-    let curAccountEst = Math.max(
-      safeBaseManaged,
-      Math.floor(priorAccountQty !== undefined ? priorAccountQty : safeBaseManaged),
-    );
 
     const byDate = new Map<
       string,
       {
         timedEvents: Array<{ kind: 'ap_buy' | 'sell'; qty: number; timeMs: number }>;
         untimedSellQty: number;
-        dayApBuyTotal: number;
-        dayTimedSellTotal: number;
       }
     >();
     const ensureDayBucket = (d: string) => {
       let bucket = byDate.get(d);
       if (!bucket) {
-        bucket = { timedEvents: [], untimedSellQty: 0, dayApBuyTotal: 0, dayTimedSellTotal: 0 };
+        bucket = { timedEvents: [], untimedSellQty: 0 };
         byDate.set(d, bucket);
       }
       return bucket;
     };
 
     let hasNewApBuy = false;
-    let totalNewApBuy = 0;
     for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
       const prev = Number(priorApBuyFills[reqId] ?? 0);
       const delta = Math.max(0, detail.qty - (Number.isFinite(prev) ? prev : 0));
       if (delta > 0) {
         hasNewApBuy = true;
-        totalNewApBuy += delta;
         const b = ensureDayBucket(detail.date);
-        b.dayApBuyTotal += delta;
         b.timedEvents.push({
           kind: 'ap_buy',
           qty: delta,
@@ -1991,12 +2031,9 @@ export class Store {
     }
 
     const sellEvents = this.resolveIncrementalSellEvents(fillSnap.sellDetails, priorSellFills);
-    let totalNewSell = 0;
     for (const s of sellEvents) {
-      totalNewSell += s.qty;
       const b = ensureDayBucket(s.date);
       if (s.createdAtMs !== null) {
-        b.dayTimedSellTotal += s.qty;
         b.timedEvents.push({
           kind: 'sell',
           qty: s.qty,
@@ -2007,62 +2044,86 @@ export class Store {
       }
     }
 
-    const sortedDates = [...byDate.keys()].sort();
-    let curManaged = safeBaseManaged;
-    let remainingApBuy = totalNewApBuy;
-    let remainingSell = totalNewSell;
-
-    for (const d of sortedDates) {
-      const b = byDate.get(d)!;
-      const dayTotalSell = b.dayTimedSellTotal + b.untimedSellQty;
-      const dayEvents = [...b.timedEvents];
-
-      if (b.untimedSellQty > 0) {
-        // 수량 보존 판정:
-        // 1) curAccountEst < dayTotalSell -> 기존 잔고만으로는 매도 불가(당일 매수 이후 매도임이 수학적 증명)
-        // 2) safeHeldQty > curAccountEst + remainingApBuy - remainingSell -> 외부 재매수 발생 증명
-        const applyAfterApBuy =
-          curAccountEst < dayTotalSell ||
-          safeHeldQty > curAccountEst + remainingApBuy - remainingSell;
-        dayEvents.push({
-          kind: 'sell',
-          qty: b.untimedSellQty,
-          timeMs: applyAfterApBuy ? Number.MAX_SAFE_INTEGER : -1,
-        });
-      }
-
-      dayEvents.sort((a, x) => {
+    const simulateDayEvents = (
+      startManaged: number,
+      events: Array<{ kind: 'ap_buy' | 'sell'; qty: number; timeMs: number }>,
+    ): number => {
+      const sorted = [...events].sort((a, x) => {
         if (a.timeMs !== x.timeMs) return a.timeMs - x.timeMs;
         if (a.kind !== x.kind) return a.kind === 'ap_buy' ? -1 : 1;
         return 0;
       });
-
-      for (const ev of dayEvents) {
+      let m = startManaged;
+      for (const ev of sorted) {
         if (ev.kind === 'ap_buy') {
-          curManaged += ev.qty;
+          m += ev.qty;
         } else {
-          curManaged = Math.max(0, curManaged - ev.qty);
+          m = Math.max(0, m - ev.qty);
         }
       }
+      return m;
+    };
 
-      curAccountEst = Math.max(0, curAccountEst + b.dayApBuyTotal - dayTotalSell);
-      remainingApBuy -= b.dayApBuyTotal;
-      remainingSell -= dayTotalSell;
+    const sortedDates = [...byDate.keys()].sort();
+    let curManaged = safeBaseManaged;
+
+    for (const d of sortedDates) {
+      const b = byDate.get(d)!;
+      if (b.untimedSellQty <= 0) {
+        curManaged = simulateDayEvents(curManaged, b.timedEvents);
+      } else {
+        const managedIfSellBefore = simulateDayEvents(curManaged, [
+          ...b.timedEvents,
+          { kind: 'sell', qty: b.untimedSellQty, timeMs: -1 },
+        ]);
+        const managedIfSellAfter = simulateDayEvents(curManaged, [
+          ...b.timedEvents,
+          { kind: 'sell', qty: b.untimedSellQty, timeMs: Number.MAX_SAFE_INTEGER },
+        ]);
+        // 시각 누락 매도 순서 모호성 발생 시 Fail-Closed 보수적 하한 선택
+        curManaged = Math.min(managedIfSellBefore, managedIfSellAfter);
+      }
     }
 
     const clamped = Math.max(0, Math.min(safeHeldQty, curManaged));
     return { nextManagedQty: clamped, hasNewApBuy };
   }
   /**
-   * 이월·유지 중인 `managedByAutopilot === true` 포지션의 직전 관측 KST 날짜(`YYYYMMDD`) 중
-   * 당일(`todayCompact`)보다 이전인 가장 이른 날짜를 반환한다(최대 최근 `maxLookbackDays`일 윈도우 클램프, 없으면 `null`).
+   * 개별 포지션의 마지막 검증 완료 체결 대조일(`YYYYMMDD`, KST)을 반환한다.
+   * `tracking` 행이 있으면 오직 검증된 대조 시점에만 갱신되는 `tracking.updatedAt`을 기준으로 삼는다.
    */
-  earliestManagedObservationDateCompact(
+  lastVerifiedPositionObsDateCompact(
+    pos: Pick<PaperAutopilotPositionState, 'updatedAt' | 'entryDay'>,
+    tracking: { updatedAt: string } | null,
+  ): string | null {
+    const isoToKstCompact = (iso?: string | null): string | null => {
+      if (!iso) return null;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return null;
+      return new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+    };
+    if (tracking) {
+      return isoToKstCompact(tracking.updatedAt);
+    }
+    const posComp = isoToKstCompact(pos.updatedAt);
+    const entryComp = pos.entryDay.replaceAll('-', '');
+    if (posComp && /^\d{8}$/.test(entryComp)) {
+      return posComp < entryComp ? posComp : entryComp;
+    }
+    return posComp ?? (/^\d{8}$/.test(entryComp) ? entryComp : null);
+  }
+  /**
+   * 이월·유지 중인 관리 포지션 및 손상 범위 조회로 동결된 추적 행(`autopilot_position_tracking`)의
+   * 가장 이른 직전 관측일(`earliestRawCompact`)과 최대 조회 창(`maxLookbackDays`) 클램프 시작일(`queryFromCompact`)을 반환한다.
+   */
+  earliestManagedObservationPlan(
     account: string,
     todayCompact: string,
     maxLookbackDays = 14,
-  ): string | null {
-    if (!/^\d{8}$/.test(todayCompact)) return null;
+  ): { earliestRawCompact: string | null; queryFromCompact: string | null } {
+    if (!/^\d{8}$/.test(todayCompact)) {
+      return { earliestRawCompact: null, queryFromCompact: null };
+    }
     const isoToKstCompact = (iso?: string | null): string | null => {
       if (!iso) return null;
       const ms = Date.parse(iso);
@@ -2077,18 +2138,23 @@ export class Store {
     };
 
     for (const pos of this.autopilotPositions(account)) {
-      if (!pos.managedByAutopilot) continue;
       const tracking = this.autopilotPositionTracking(account, pos.code);
-      if (tracking) {
-        consider(isoToKstCompact(tracking.updatedAt));
-        consider(isoToKstCompact(pos.updatedAt));
-      } else {
-        consider(isoToKstCompact(pos.updatedAt));
-        consider(pos.entryDay.replaceAll('-', ''));
+      if (!pos.managedByAutopilot && !(tracking && tracking.managedQty > 0)) continue;
+      consider(this.lastVerifiedPositionObsDateCompact(pos, tracking));
+    }
+
+    const rawTrackingRows = this.db
+      .prepare('SELECT managed_qty, updated_at FROM autopilot_position_tracking WHERE account=?')
+      .all(account) as Array<{ managed_qty?: unknown; updated_at?: unknown }>;
+    for (const tr of rawTrackingRows) {
+      if (Number(tr.managed_qty ?? 0) > 0 && typeof tr.updated_at === 'string') {
+        consider(isoToKstCompact(tr.updated_at));
       }
     }
 
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) {
+      return { earliestRawCompact: null, queryFromCompact: null };
+    }
     candidates.sort();
     const earliest = candidates[0]!;
     const todayUtcMs = Date.parse(
@@ -2098,7 +2164,17 @@ export class Store {
       .toISOString()
       .slice(0, 10)
       .replaceAll('-', '');
-    return earliest < minAllowedCompact ? minAllowedCompact : earliest;
+    return {
+      earliestRawCompact: earliest,
+      queryFromCompact: earliest < minAllowedCompact ? minAllowedCompact : earliest,
+    };
+  }
+  earliestManagedObservationDateCompact(
+    account: string,
+    todayCompact: string,
+    maxLookbackDays = 14,
+  ): string | null {
+    return this.earliestManagedObservationPlan(account, todayCompact, maxLookbackDays).queryFromCompact;
   }
   /**
    * 마지막 전량 청산 이후 현재까지 열린 자율 모의매매 신규 진입(`side='buy'`, `status != 'rejected'`) 이력이 있는지 확인한다.
@@ -2821,6 +2897,7 @@ export class Store {
     positions: PaperAutopilotPositionState[],
     options?: {
       sealUnheldHistoricalClaims?: boolean;
+      preserveFrozenTrackingCodes?: ReadonlySet<string>;
       trackingByCode?: ReadonlyMap<
         string,
         {
@@ -2853,6 +2930,10 @@ export class Store {
       }
       for (const pos of positions) {
         this.saveAutopilotPosition(account, pos);
+        if (options?.preserveFrozenTrackingCodes?.has(pos.code)) {
+          // 범위 조회 손상·미완결 시 기존 autopilot_position_tracking(및 lastObservedDate 체크포인트)을 불변 보존
+          continue;
+        }
         if (options?.trackingByCode?.has(pos.code)) {
           const tr = options.trackingByCode.get(pos.code)!;
           this.db
@@ -2882,15 +2963,18 @@ export class Store {
     });
   }
   /**
-   * 비가동(disarmed) 상태에서 계좌 잔고·당일 주문 대조 시
-   * 보유 0이 된 포지션을 제거하고, 관측 사이에 전량 매도 체결 후 외부 수동 재매수된 포지션의 `managedByAutopilot`을 즉시 해제한다.
+   * 비가동(disarmed) 상태에서 계좌 잔고·당일/구간 주문 대조 시
+   * 보유 0이 된 포지션을 제거하고, 관측 공백 초과·범위 손상·전량 매도 후 외부 재매수 포지션을 Fail-Closed 처리한다.
    */
   reconcileDisarmedAutopilotPositions(
     account: string,
     heldPositions: readonly { code: string; qty: number }[],
     nowIso: string,
     brokerOrders?: readonly BrokerOrder[],
-  ): void {
+    rangeMeta?: AutopilotRangeReconcileMeta,
+  ): { gapReleasedCodes: string[]; frozenIncompleteCodes: string[] } {
+    const gapReleasedCodes: string[] = [];
+    const frozenIncompleteCodes: string[] = [];
     const activeHeld = new Map<string, number>();
     for (const p of heldPositions) {
       if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
@@ -2898,7 +2982,16 @@ export class Store {
       }
     }
     const existing = this.autopilotPositions(account);
-    if (existing.length === 0) return;
+    if (existing.length === 0) {
+      return { gapReleasedCodes, frozenIncompleteCodes };
+    }
+
+    const nowMs = Date.parse(nowIso);
+    const todayCompact =
+      rangeMeta?.todayCompact ??
+      (Number.isFinite(nowMs)
+        ? new Date(nowMs + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '')
+        : koreaDate());
 
     this.runInImmediateTx(() => {
       for (const pos of existing) {
@@ -2908,23 +3001,18 @@ export class Store {
           this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
           continue;
         }
-        if (pos.managedByAutopilot) {
-          const tracking = this.autopilotPositionTracking(account, pos.code);
-          const snap = this.computeSymbolOrderFillSnapshot(account, pos.code, brokerOrders);
-          const baseManagedQty = tracking
-            ? tracking.managedQty
-            : pos.managedQty !== undefined
-              ? pos.managedQty
-              : pos.qty;
-          const { nextManagedQty: survivingManagedQty } = this.computeNextAutopilotManagedQty({
-            heldQty,
-            priorAccountQty: pos.qty,
-            baseManagedQty,
-            priorSellFills: tracking?.sellFills,
-            priorApBuyFills: tracking?.apBuyFills,
-            fillSnap: snap,
-          });
-          if (survivingManagedQty <= 0) {
+        const tracking = this.autopilotPositionTracking(account, pos.code);
+        const hasPendingOrActiveManaged =
+          pos.managedByAutopilot || (tracking !== null && tracking.managedQty > 0);
+        if (!hasPendingOrActiveManaged) {
+          continue;
+        }
+
+        const lastObsCompact = this.lastVerifiedPositionObsDateCompact(pos, tracking);
+        if (lastObsCompact !== null && lastObsCompact < todayCompact) {
+          const coveredFrom = rangeMeta?.coveredFromCompact ?? todayCompact;
+          if (rangeMeta?.rangeQueryFailed || lastObsCompact < coveredFrom) {
+            // 결함 A: 조회 창 초과 미조회 공백 또는 범위 조회 실패 시 Fail-Closed 안전 해제
             this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
             this.saveAutopilotPosition(account, {
               ...pos,
@@ -2933,36 +3021,97 @@ export class Store {
               managedByAutopilot: false,
               updatedAt: nowIso,
             });
-          } else {
+            gapReleasedCodes.push(pos.code);
+            continue;
+          }
+          if (rangeMeta?.hasInconsistentHistoricalRows) {
+            // 결함 B: 범위 조회에 손상(quantityInconsistent) 행이 포함되면 tracking(lastObservedDate)은 전진시키지 않고 포지션만 Fail-Closed 일시 해제
+            if (!tracking) {
+              const fallbackManaged = pos.managedQty ?? pos.qty;
+              const lastIso = `${lastObsCompact.slice(0, 4)}-${lastObsCompact.slice(4, 6)}-${lastObsCompact.slice(6, 8)}T06:00:00.000Z`;
+              this.db
+                .prepare(
+                  `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+                   VALUES (?, ?, ?, '{}', '{}', ?)
+                   ON CONFLICT(account, code) DO NOTHING`,
+                )
+                .run(account, pos.code, Math.max(0, Math.trunc(fallbackManaged)), lastIso);
+            }
             this.saveAutopilotPosition(account, {
               ...pos,
               qty: heldQty,
-              managedQty: survivingManagedQty,
-              managedByAutopilot: true,
+              managedQty: 0,
+              managedByAutopilot: false,
               updatedAt: nowIso,
             });
-            this.db
-              .prepare(
-                `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(account, code) DO UPDATE SET
-                   managed_qty = excluded.managed_qty,
-                   sell_fills_json = excluded.sell_fills_json,
-                   ap_buy_fills_json = excluded.ap_buy_fills_json,
-                   updated_at = excluded.updated_at`,
-              )
-              .run(
-                account,
-                pos.code,
-                survivingManagedQty,
-                JSON.stringify(snap.sellFills),
-                JSON.stringify(snap.apBuyFills),
-                nowIso,
-              );
+            frozenIncompleteCodes.push(pos.code);
+            continue;
           }
+        }
+
+        const snap = this.computeSymbolOrderFillSnapshot(account, pos.code, brokerOrders);
+        const baseManagedQty = tracking
+          ? tracking.managedQty
+          : pos.managedQty !== undefined
+            ? pos.managedQty
+            : pos.qty;
+        const { nextManagedQty: survivingManagedQty } = this.computeNextAutopilotManagedQty({
+          heldQty,
+          priorAccountQty: pos.qty,
+          baseManagedQty,
+          priorSellFills: tracking?.sellFills,
+          priorApBuyFills: tracking?.apBuyFills,
+          fillSnap: snap,
+        });
+        if (survivingManagedQty <= 0) {
+          this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
+          this.saveAutopilotPosition(account, {
+            ...pos,
+            qty: heldQty,
+            managedQty: 0,
+            managedByAutopilot: false,
+            updatedAt: nowIso,
+          });
+        } else {
+          this.saveAutopilotPosition(account, {
+            ...pos,
+            qty: heldQty,
+            managedQty: survivingManagedQty,
+            managedByAutopilot: true,
+            updatedAt: nowIso,
+          });
+          this.db
+            .prepare(
+              `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(account, code) DO UPDATE SET
+                 managed_qty = excluded.managed_qty,
+                 sell_fills_json = excluded.sell_fills_json,
+                 ap_buy_fills_json = excluded.ap_buy_fills_json,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              account,
+              pos.code,
+              survivingManagedQty,
+              JSON.stringify(snap.sellFills),
+              JSON.stringify(snap.apBuyFills),
+              nowIso,
+            );
         }
       }
     });
+    if (gapReleasedCodes.length > 0) {
+      this.update((state) =>
+        record(
+          state,
+          '이월 포지션 관측 공백 안전 해제',
+          `직전 관측일 이후 브로커 체결 조회 공백이 확인된 종목(${gapReleasedCodes.join(', ')})을 Fail-Closed 원칙에 따라 자동 손절 관리에서 해제했습니다. 계속 관리하려면 재가동 시 명시 재인수하세요.`,
+          'warning',
+        ),
+      );
+    }
+    return { gapReleasedCodes, frozenIncompleteCodes };
   }
   /**
    * 비가동(disarmed) 상태에서도 계좌 잔고 대조 시 보유 수량이 0이 된 과거 포지션을 즉시 닫아
