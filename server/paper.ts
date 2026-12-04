@@ -474,10 +474,12 @@ function mergeBrokerObservationBaseline(
     merged.remaining +
     (merged.confirmedCancelQty ?? 0) +
     (merged.rejectedQty ?? 0);
+  const hasPositiveMergedDisposition =
+    (merged.confirmedCancelQty ?? 0) > 0 || (merged.rejectedQty ?? 0) > 0;
   const settledDispositionMismatch =
     merged.remaining === 0 &&
     merged.filled < merged.qty &&
-    (merged.confirmedCancelQty !== undefined || merged.rejectedQty !== undefined) &&
+    hasPositiveMergedDisposition &&
     mergedSum !== merged.qty;
   if (mergedSum > merged.qty || settledDispositionMismatch) {
     delete merged.confirmedCancelQty;
@@ -485,6 +487,28 @@ function mergeBrokerObservationBaseline(
   }
 
   return merged;
+}
+
+/**
+ * `inspectRecovery`와 `confirmRecovery`가 공통으로 사용하는
+ * 잔량 0 미완결 브로커 행의 수동 종결(`cancelled` / `rejected`) 대상 적합성 판정 함수.
+ */
+function canManuallyResolveZeroRemainderRow(order: PaperOrder, row: BrokerOrder): boolean {
+  if (
+    row.quantityInconsistent ||
+    !matches(order, row) ||
+    row.filled < order.filled ||
+    row.remaining !== 0 ||
+    row.filled >= order.qty ||
+    row.cancelled
+  ) {
+    return false;
+  }
+  const sum = row.filled + row.remaining + (row.confirmedCancelQty ?? 0) + (row.rejectedQty ?? 0);
+  if (sum > order.qty) return false;
+  const hasPositiveDisposition = (row.confirmedCancelQty ?? 0) > 0 || (row.rejectedQty ?? 0) > 0;
+  if (hasPositiveDisposition && sum !== order.qty) return false;
+  return true;
 }
 
 function recoveryCandidates(local: PaperOrder, rows: BrokerOrder[]) {
@@ -1294,8 +1318,7 @@ export class PaperBroker {
       const manualResolutionAllowed =
         exactRow !== undefined &&
         !autoResolvable &&
-        exactRow.remaining === 0 &&
-        exactRow.filled < order.qty;
+        canManuallyResolveZeroRemainderRow(order, exactRow);
       const previewOrder: PaperOrder =
         previewReconciled !== undefined
           ? {
@@ -1462,6 +1485,11 @@ export class PaperBroker {
         inspectedRow,
         order,
       );
+      const brokerSuppliesDisposition =
+        liveRow.confirmedCancelQty !== undefined ||
+        liveRow.rejectedQty !== undefined ||
+        inspectedRow.confirmedCancelQty !== undefined ||
+        inspectedRow.rejectedQty !== undefined;
       const candidateCancelQty =
         liveRow.confirmedCancelQty !== undefined
           ? liveRow.confirmedCancelQty
@@ -1479,11 +1507,22 @@ export class PaperBroker {
         liveRow.remaining +
         (candidateCancelQty ?? 0) +
         (candidateRejectQty ?? 0);
-      const fallbackConservesQty =
-        (candidateCancelQty !== undefined || candidateRejectQty !== undefined) &&
-        candidateSum === order.qty;
-      const rawCancelQty = fallbackConservesQty ? candidateCancelQty : liveRow.confirmedCancelQty;
-      const rawRejectQty = fallbackConservesQty ? candidateRejectQty : liveRow.rejectedQty;
+      const hasPositiveCandidateDisposition =
+        (candidateCancelQty ?? 0) > 0 || (candidateRejectQty ?? 0) > 0;
+      const localOnlyContradictsResolution =
+        !brokerSuppliesDisposition &&
+        ((input.resolution === 'rejected' &&
+          (candidateCancelQty ?? 0) > 0 &&
+          (candidateRejectQty ?? 0) === 0) ||
+          (input.resolution === 'cancelled' &&
+            (candidateRejectQty ?? 0) > 0 &&
+            (candidateCancelQty ?? 0) === 0));
+      const candidateDispositionValid =
+        !localOnlyContradictsResolution &&
+        candidateSum <= order.qty &&
+        (!hasPositiveCandidateDisposition || candidateSum === order.qty);
+      const rawCancelQty = candidateDispositionValid ? candidateCancelQty : liveRow.confirmedCancelQty;
+      const rawRejectQty = candidateDispositionValid ? candidateRejectQty : liveRow.rejectedQty;
       const hasAnyBrokerDispositionField = rawCancelQty !== undefined || rawRejectQty !== undefined;
 
       const {
@@ -1514,13 +1553,18 @@ export class PaperBroker {
         status: input.resolution,
         message: `운영자 브로커 대조 확정(${input.resolution === 'cancelled' ? '취소' : '거부'}): ${input.reason}`,
       };
+      const finalPositiveDisposition =
+        (next.confirmedCancelQty ?? 0) > 0 || (next.rejectedQty ?? 0) > 0;
       const finalTotalQty =
         next.filled +
         next.remaining +
         (next.confirmedCancelQty ?? 0) +
         (next.rejectedQty ?? 0);
-      if (finalTotalQty !== next.qty) {
-        throw new Error('수동 종결 주문의 수량 보존식(체결+잔량+취소+거부=주문수량)이 일치하지 않아 저장을 차단합니다.');
+      if (
+        finalTotalQty > next.qty ||
+        (finalPositiveDisposition && finalTotalQty !== next.qty)
+      ) {
+        throw new Error('수동 종결 주문의 수량 보존식(체결+잔량+취소+거부<=주문수량)을 위반하여 저장을 차단합니다.');
       }
       this.store.savePaper(next, {
         actor: 'local-user',

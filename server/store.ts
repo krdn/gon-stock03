@@ -137,6 +137,7 @@ export class Store {
     this.db.exec('CREATE TABLE IF NOT EXISTS trading_plans (kind TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS trading_pins (run_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL);');
     this.db.exec('CREATE TABLE IF NOT EXISTS strategy_contract (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS strategy_claim (request_id TEXT PRIMARY KEY, event TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL CHECK(amount>0), dispatched INTEGER NOT NULL DEFAULT 0);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_order_checks (request_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL)');
+    this.db.exec('CREATE TABLE IF NOT EXISTS paper_order_meta (request_id TEXT PRIMARY KEY, updated_at TEXT NOT NULL)');
     this.db.exec('CREATE TABLE IF NOT EXISTS realtime_guard (id INTEGER PRIMARY KEY CHECK(id=1));');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_event_read (id TEXT PRIMARY KEY);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_audit (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS paper_audit_request ON paper_audit(request_id);');
@@ -1174,7 +1175,30 @@ export class Store {
           this.db.prepare('INSERT INTO strategy_claim(request_id,event,amount) VALUES (?,?,?)').run(order.requestId, order.strategy.event, amount);
         }
       }
+      const priorPaperRow = this.db
+        .prepare('SELECT body FROM paper_orders WHERE request_id=?')
+        .get(order.requestId) as { body?: unknown } | undefined;
+      let metaUpdatedAt: string | undefined;
+      if (!priorPaperRow?.body) {
+        metaUpdatedAt = audit ? (audit.evidence?.observedAt ?? new Date().toISOString()) : order.createdAt;
+      } else {
+        const prevParsed = JSON.parse(String(priorPaperRow.body)) as PaperOrder;
+        const stateProgressed =
+          prevParsed.status !== order.status ||
+          prevParsed.filled !== order.filled ||
+          prevParsed.remaining !== order.remaining;
+        if (stateProgressed || audit) {
+          metaUpdatedAt = audit?.evidence?.observedAt ?? new Date().toISOString();
+        }
+      }
       this.db.prepare('INSERT INTO paper_orders (request_id,body) VALUES (?,?) ON CONFLICT(request_id) DO UPDATE SET body=excluded.body').run(order.requestId, JSON.stringify(order));
+      if (metaUpdatedAt !== undefined) {
+        this.db
+          .prepare(
+            'INSERT INTO paper_order_meta (request_id, updated_at) VALUES (?, ?) ON CONFLICT(request_id) DO UPDATE SET updated_at=excluded.updated_at',
+          )
+          .run(order.requestId, metaUpdatedAt);
+      }
       if (audit?.action === 'reconcile' || audit?.action === 'recovery-confirm') {
         this.updateAutopilotClaimStatus(order.requestId, order.status);
       }
@@ -1946,16 +1970,51 @@ export class Store {
       claimCreatedByReq.set(String(c.request_id), String(c.created_at));
     }
 
+    const metaUpdatedByReq = new Map<string, string>();
+    const metaRows = this.db
+      .prepare('SELECT request_id, updated_at FROM paper_order_meta')
+      .all() as Array<{ request_id: string; updated_at: string }>;
+    for (const m of metaRows) {
+      metaUpdatedByReq.set(String(m.request_id), String(m.updated_at));
+    }
+
     const transitionedFromZeroAfterPrior = (reqId: string): boolean => {
       if (!Number.isFinite(priorMs)) return false;
       return this.paperAudit(reqId).some((a) => {
         if (a.action !== 'reconcile' && a.action !== 'recovery-confirm') return false;
-        const aMs = Date.parse(a.at);
+        const aMs = Date.parse(a.evidence?.observedAt ?? a.at);
         return (
           Number.isFinite(aMs) &&
           aMs > priorMs &&
           (a.before === 'sending' || a.before === 'accepted' || a.before === 'unknown')
         );
+      });
+    };
+
+    const progressedOrSettledAfterPrior = (reqId: string, order: PaperOrder): boolean => {
+      if (!Number.isFinite(priorMs)) return false;
+      const inlineUpdated = (order as { updatedAt?: unknown }).updatedAt;
+      if (typeof inlineUpdated === 'string') {
+        const inlineMs = Date.parse(inlineUpdated);
+        if (Number.isFinite(inlineMs) && inlineMs > priorMs) return true;
+      }
+      const metaIso = metaUpdatedByReq.get(reqId);
+      if (metaIso) {
+        const metaMs = Date.parse(metaIso);
+        if (Number.isFinite(metaMs) && metaMs > priorMs) return true;
+      }
+      return this.paperAudit(reqId).some((a) => {
+        if (
+          a.action !== 'reconcile' &&
+          a.action !== 'recovery-confirm' &&
+          a.action !== 'response' &&
+          a.action !== 'cancel-response'
+        ) {
+          return false;
+        }
+        const aMs = Date.parse(a.evidence?.observedAt ?? a.at);
+        const atMs = Date.parse(a.at);
+        return (Number.isFinite(aMs) && aMs > priorMs) || (Number.isFinite(atMs) && atMs > priorMs);
       });
     };
 
@@ -1978,14 +2037,20 @@ export class Store {
       if (key.startsWith('r:')) {
         const reqId = key.slice(2);
         const localOrder = localByReq.get(reqId);
-        const createdMs = localOrder ? Date.parse(localOrder.createdAt) : NaN;
-        const existedByPrior =
-          !Number.isFinite(priorMs) || !Number.isFinite(createdMs) || createdMs <= priorMs;
-        if (existedByPrior && !transitionedFromZeroAfterPrior(reqId)) {
-          const baselineQty =
-            localOrder && localOrder.filled > 0 ? Math.min(detail.qty, localOrder.filled) : detail.qty;
-          if (baselineQty > 0) {
-            sellFills[key] = baselineQty;
+        if (!localOrder || !SETTLED_PAPER_STATUSES.has(localOrder.status)) {
+          // prior 시점에 미결(partial 등)이거나 로컬 종결 상태가 아닌 매도 주문은 Fail-Closed로 기준량 0 처리
+          continue;
+        }
+        const createdMs = Date.parse(localOrder.createdAt);
+        const createdOnOrBeforePrior =
+          !Number.isFinite(priorMs) || (Number.isFinite(createdMs) && createdMs <= priorMs);
+        if (
+          createdOnOrBeforePrior &&
+          detail.qty <= localOrder.filled &&
+          !progressedOrSettledAfterPrior(reqId, localOrder)
+        ) {
+          if (localOrder.filled > 0) {
+            sellFills[key] = localOrder.filled;
           }
         }
       } else if (priorObsCompact !== null && detail.date < priorObsCompact) {
