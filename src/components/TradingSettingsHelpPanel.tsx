@@ -1,6 +1,9 @@
 import { useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { X } from 'lucide-react';
+import { KRX_OPERATIONAL_YEARS } from '../../shared/krx-calendar';
+
+const OPERATIONAL_YEARS_LABEL = `${KRX_OPERATIONAL_YEARS[0]}~${KRX_OPERATIONAL_YEARS[KRX_OPERATIONAL_YEARS.length - 1]}년`;
 
 /** 매매 설정 사용방법 도움말 탭 식별자. */
 export type TradingSettingsHelpTabId = 'start' | 'scopes' | 'policy' | 'security';
@@ -206,9 +209,10 @@ export function TradingSettingsHelpPanel({
           <article className="ts-help-card">
             <h4>KRX 정규장 교집합 · 달력 스냅샷</h4>
             <p>
-              실제 주문 가능 시간은 설정한 실행 시간창과 KRX 공식 정규장(평상시 09:00~15:30, 수능일 등 특별 공지 시
-              해당 공지 시간)의 <strong>교집합</strong>입니다. 내장 공휴일 스냅샷은 2026년 기준이며, 그 외 연도는
-              차단하지 않고 <strong>달력 스냅샷 미확인</strong>으로 표기하므로 휴장일을 직접 확인하세요.
+              실제 주문 가능 시간은 설정한 실행 시간창과 KRX 공식 정규장(평상시 09:00~15:30, 연초 개장일·수능일 등 특별
+              공지 시 해당 공지 시간)의 <strong>교집합</strong>입니다. 내장 공휴일 스냅샷은 {OPERATIONAL_YEARS_LABEL}{' '}
+              기준이며, 그 외 연도는 차단하지 않고 <strong>달력 스냅샷 미확인</strong>으로 표기하므로 휴장일을 직접
+              확인하세요.
             </p>
           </article>
           <article className="ts-help-card">

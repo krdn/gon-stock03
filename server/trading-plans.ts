@@ -24,14 +24,20 @@ import {
   type TradingTerms,
   type TradingSettingsData,
 } from '../shared/trading-plan.ts';
-import { approvalBinding, sessionBounds } from '../shared/trading-policy.ts';
+import { isValidSessionNoticeForDay, krxSessionNotice, needsSessionNotice } from '../shared/krx-calendar.ts';
+import { approvalBinding, sessionBounds, type ExchangeNoticeOrigin } from '../shared/trading-policy.ts';
 import type { MasterInstrument, MasterState } from '../shared/market-data.ts';
 import { DEFAULT_PAPER_MAX_QTY } from '../shared/contracts.ts';
 import type { State } from '../shared/model.ts';
 import { Store } from './store.ts';
 import { preparedApprovalSchema, type PaperApproval } from './paper.ts';
 import { eligibleDailyRun, sameStrategyConditions, assertStrategyIdentity, strategyContractSchema, type StrategyContract } from './strategy-contract.ts';
-import { koreaDate, type KisClient } from './kis.ts';
+import {
+  koreaDate,
+  resolveEffectiveExchangeNotice,
+  safeConfiguredExchangeNotice,
+  type KisClient,
+} from './kis.ts';
 
 const kindSchema = z.enum(['once', 'strategy']);
 const saveInput = z.object({ expectedId: z.uuid().nullable(), terms: tradingTerms }).strict();
@@ -74,9 +80,15 @@ function assetKind(
 function validWindow(terms: TradingTerms) {
   if (terms.kind === 'once') {
     if (terms.policy) {
-      const window = sessionBounds(terms.date, terms.policy.session, terms.policy.exchangeNotice);
+      const effectiveNotice = resolveEffectiveExchangeNotice(terms.date, {
+        policyNotice: terms.policy.exchangeNotice,
+      });
+      const window = sessionBounds(terms.date, terms.policy.session, effectiveNotice);
       if (!window || Date.now() >= window.end) throw new Error('남은 KRX 실행 시간창을 확인하세요.');
       return;
+    }
+    if (needsSessionNotice(terms.date) && !krxSessionNotice(terms.date)) {
+      throw new Error('특별 개장일은 주문 정책(2단계)과 공식 정규장 공지를 함께 고정하세요.');
     }
     const day = new Date(terms.date + 'T12:00:00+09:00').getUTCDay();
     if (
@@ -95,10 +107,19 @@ function validWindow(terms: TradingTerms) {
   const open = Date.parse(day + 'T09:00:00+09:00');
   if (terms.policy) {
     // Four consecutive dates cover normal weekday sessions. A dated notice can be much later.
-    const dates = new Set(['2026-11-19', terms.policy.exchangeNotice?.date].filter((d): d is string => !!d));
+    const envNotice = safeConfiguredExchangeNotice();
+    const dates = new Set(
+      ['2026-11-19', terms.policy.exchangeNotice?.date, envNotice?.date].filter(
+        (d): d is string => !!d,
+      ),
+    );
     for (let offset = 0; offset < 4; offset++) dates.add(new Date(open + offset * 86400000).toISOString().slice(0, 10));
     for (const date of dates) {
-      const window = sessionBounds(date, terms.policy.session, terms.policy.exchangeNotice);
+      const effectiveNotice = resolveEffectiveExchangeNotice(date, {
+        policyNotice: terms.policy.exchangeNotice,
+        envNotice,
+      });
+      const window = sessionBounds(date, terms.policy.session, effectiveNotice);
       if (window && Math.max(begin, window.start) < Math.min(end, window.end)) return;
     }
     throw new Error('전략 계약 기간과 설정한 KRX 시간창이 겹치지 않습니다.');
@@ -231,6 +252,53 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
     const stem = planStem(kind, runId),
       ledgerPath = join(folder, stem + '.sqlite');
     const accountFingerprint = kis.accountFingerprint();
+    const envNotice = safeConfiguredExchangeNotice();
+    let pinnedOnceNotice = undefined;
+    let onceNoticeOrigin: ExchangeNoticeOrigin | undefined;
+    if (terms.kind === 'once' && terms.policy) {
+      if (isValidSessionNoticeForDay(terms.date, terms.policy.exchangeNotice)) {
+        pinnedOnceNotice = terms.policy.exchangeNotice;
+        onceNoticeOrigin = 'policy';
+      } else if (isValidSessionNoticeForDay(terms.date, envNotice)) {
+        pinnedOnceNotice = envNotice;
+        onceNoticeOrigin = 'env';
+      }
+    }
+    let pinnedStrategyNotice = undefined;
+    let strategyNoticeOrigin: ExchangeNoticeOrigin | undefined;
+    if (terms.kind === 'strategy' && terms.policy) {
+      if (terms.policy.exchangeNotice) {
+        pinnedStrategyNotice = terms.policy.exchangeNotice;
+        strategyNoticeOrigin = 'policy';
+      } else if (
+        envNotice &&
+        (() => {
+          const w = sessionBounds(envNotice.date, terms.policy.session, envNotice);
+          return Boolean(
+            w &&
+              Math.max(Date.parse(terms.startsAt), w.start) <
+                Math.min(Date.parse(terms.endsAt), w.end),
+          );
+        })()
+      ) {
+        pinnedStrategyNotice = envNotice;
+        strategyNoticeOrigin = 'env';
+      }
+    }
+    const pinnedOncePolicy =
+      terms.kind === 'once' && terms.policy
+        ? {
+            ...terms.policy,
+            ...(pinnedOnceNotice ? { exchangeNotice: pinnedOnceNotice } : {}),
+          }
+        : undefined;
+    const pinnedStrategyPolicy =
+      terms.kind === 'strategy' && terms.policy
+        ? {
+            ...terms.policy,
+            ...(pinnedStrategyNotice ? { exchangeNotice: pinnedStrategyNotice } : {}),
+          }
+        : undefined;
     const config =
       terms.kind === 'once'
         ? preparedApprovalSchema.parse({
@@ -239,7 +307,8 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
             ledgerPath,
             accountFingerprint,
             code: terms.code,
-            ...(terms.policy && { policy: terms.policy, assetKind: instrumentKind }),
+            ...(pinnedOncePolicy && { policy: pinnedOncePolicy, assetKind: instrumentKind }),
+            ...(onceNoticeOrigin && { exchangeNoticeOrigin: onceNoticeOrigin }),
             maxQty: terms.maxQty,
             maxAmount: terms.maxAmount,
             ...(terms.orderType === 'market' && { orderType: 'market' }),
@@ -248,6 +317,8 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
           })
         : strategyContractSchema.parse({
             ...termsWithoutKind(terms),
+            ...(pinnedStrategyPolicy && { policy: pinnedStrategyPolicy }),
+            ...(strategyNoticeOrigin && { exchangeNoticeOrigin: strategyNoticeOrigin }),
             contractId: runId,
             ledgerPath,
             accountFingerprint,
@@ -258,6 +329,10 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
             ...(draft.rule && { rule: draft.rule }),
             ...(draft.overlay && { overlay: draft.overlay }),
           });
+    const pinnedTerms: TradingTerms =
+      terms.kind === 'once'
+        ? { ...terms, ...(pinnedOncePolicy && { policy: pinnedOncePolicy }) }
+        : { ...terms, ...(pinnedStrategyPolicy && { policy: pinnedStrategyPolicy }) };
     const contents =
       JSON.stringify({ version: 1, draftId: draft.id, sourceLedger: realpathSync(store.path), config }) + '\n';
     if (existsSync(folder)) {
@@ -302,7 +377,7 @@ export function fixTradingDraft(store: Store, kis: KisClient, raw: unknown) {
         if (existsSync(staging)) rmSync(staging, { recursive: true, force: true });
       }
     }
-    return { ...old, draft: { ...draft, runId, fixed: true } };
+    return { ...old, draft: { ...draft, terms: pinnedTerms, runId, fixed: true } };
   });
 }
 function termsWithoutKind({ kind, ...rest }: Extract<TradingTerms, { kind: 'strategy' }>) {

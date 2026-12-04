@@ -1,5 +1,5 @@
-import { krxSessionNotice } from '../shared/krx-calendar.ts';
-import { afterCloseBuffer, exchangeNotice } from '../shared/trading-policy.ts';
+import { isoDay } from '../shared/krx-calendar.ts';
+import { afterCloseBuffer, exchangeNotice, type ExchangeNotice } from '../shared/trading-policy.ts';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
@@ -8,8 +8,16 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { dailyInput, addDays, masterUrl, type DailyInput, type DailyPrice, type DailyRun, type Exchange, type MasterSnapshot } from '../shared/market-data.ts';
 import { emptyStatus } from '../shared/status.ts';
-import { KisClient, KisDataError, koreaDate } from './kis.ts';
+import {
+  configuredExchangeNotice,
+  KisClient,
+  KisDataError,
+  koreaDate,
+  resolveEffectiveExchangeNotice,
+} from './kis.ts';
 import { Store } from './store.ts';
+
+export { configuredExchangeNotice } from './kis.ts';
 
 const endpoint = '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice';
 const unzip = promisify(execFile);
@@ -73,20 +81,45 @@ function quality(run: DailyRun, dates: string[]): DailyRun['quality'] {
   return { ...run.quality, state: 'unverified', candidateMissingDates };
 }
 
-function configuredExchangeNotice() {
-  const raw = process.env.KRX_EXCHANGE_NOTICE;
-  if (raw === undefined) return undefined;
-  try { return exchangeNotice.parse(JSON.parse(raw)); }
-  catch { throw Error('KRX_EXCHANGE_NOTICE의 날짜·세션 시각·공식 출처를 확인하세요.'); }
-}
-
 export class MarketData {
   private stepping = false;
   private refreshing?: Promise<ReturnType<Store['masterData']>>;
-  constructor(private store: Store, private kis: KisClient, private transport: typeof fetch = fetch, private syncRunning = () => false) {}
-  readonly notice = configuredExchangeNotice();
-  noticeFor(day: string) {
-    return this.notice?.date === day ? this.notice : krxSessionNotice(day);
+  readonly envNotice = configuredExchangeNotice();
+  constructor(
+    private store: Store,
+    private kis: KisClient,
+    private transport: typeof fetch = fetch,
+    private syncRunning = () => false,
+    private policyNotice: () => ExchangeNotice | undefined = () => undefined,
+  ) {}
+  setPolicyNoticeProvider(provider: () => ExchangeNotice | undefined) {
+    this.policyNotice = provider;
+  }
+  private storedStrategyNotice(): ExchangeNotice | undefined {
+    const raw = this.store.strategyContract();
+    if (typeof raw !== 'string' || raw.length === 0) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as { policy?: { exchangeNotice?: unknown } };
+      const check = exchangeNotice.safeParse(parsed?.policy?.exchangeNotice);
+      return check.success ? check.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  private currentPolicyNotice(): ExchangeNotice | undefined {
+    return this.policyNotice() ?? this.storedStrategyNotice();
+  }
+  get notice(): ExchangeNotice | undefined {
+    const today = isoDay(koreaDate());
+    const policy = this.currentPolicyNotice();
+    return this.noticeFor(today) ?? policy ?? this.envNotice;
+  }
+  noticeFor(day: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
+    return resolveEffectiveExchangeNotice(day, {
+      explicit,
+      policyNotice: this.currentPolicyNotice(),
+      envNotice: this.envNotice,
+    });
   }
   get busy() { return this.stepping || !!this.refreshing; }
   async syncMastersAtomic(syncId?:string) {
@@ -117,7 +150,7 @@ export class MarketData {
   start(input: unknown, sync?: { triggerSource: 'post_close_sync' | 'manual_sync'; syncRunId: string }) {
     const config = dailyInput.parse(input);
     const today = koreaDate();
-    if (config.to > today || (config.to === today && !afterCloseBuffer(today,Date.now(),this.notice))) throw new Error('일봉 수집 종료일은 서울 기준 오늘 마감 허용 시각 이후에만 수집할 수 있습니다.');
+    if (config.to > today || (config.to === today && !afterCloseBuffer(today, Date.now(), this.noticeFor(today)))) throw new Error('일봉 수집 종료일은 서울 기준 오늘 마감 허용 시각 이후에만 수집할 수 있습니다.');
     if (config.calendar) config.calendar.dates.sort();
     const previous = this.store.dailyRun(config.id);
     if (previous) {

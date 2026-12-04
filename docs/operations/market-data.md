@@ -62,3 +62,33 @@ HTTP 200은 상태 응답의 전달이다. 수집 실패도 `run.status.error` �
 다운로드 URL은 고정하고 TLS 검증을 유지한다. 다운로드 8MiB, 압축 해제 16MiB, 각 15초를 제한한다. ZIP에서 지정한 파일만 stdout으로 읽고, 외부 경로로 압축을 풀지 않는다. 두 시장의 수집 시작 상태를 원자 저장한 뒤, 두 파일의 전체 파싱과 코드 중복 검증 후 전체 목록을 한 트랜잭션으로 교체한다. KOSDAQ→KOSPI 이전 종목도 한 번만 보존한다. 한 파일 실패·중복 충돌·재시작 중단 시 이전 성공 자료 전체를 보존하며 상태는 error다. refresh를 다시 호출하면 두 시장을 재수집한다.
 
 각 시장에 다운로드 출처·수집시각·압축 해제 원문 SHA-256을 저장한다. 파일 자체의 공식 기준 거래일은 확인하지 못했으므로 수집시각을 기준 거래일로 바꾸지 않는다. 최신 파일은 현재 목록이며 상장폐지 이력·과거 구성종목 복원이 아니다. 마스터 상태의 성공 시각과 일봉의 거래일을 구분한다.
+
+## KRX 거래일 달력 스냅샷 운영 및 연간 갱신
+
+`shared/krx-calendar.ts`는 연도 무관 MMDD 상수를 사용하지 않고 연도별 단일 비공개 원천(`INTERNAL_KRX_HOLIDAYS_BY_YEAR`)으로 휴장일을 관리한다.
+
+- **운영 활성 창(`KRX_OPERATIONAL_YEARS`)**: `[2026, 2027]` (`CALENDAR_VERIFIED_THROUGH = '2027-12-31'`).
+  - 연초 직전 영업일 조회(`previousKrxTradingDay`), 실시간 확정 일봉 룩백(`server/realtime.ts`), 장후 30일 동기화 창(`server/market-sync.ts`)이 연도 경계(`2026→2027`)에서 끊기지 않도록 직전 연도(`2026`)와 당해 연도(`2027`)를 함께 유지한다.
+  - 만료 30일 전(`2027-12-01 KST`)부터 `checkCalendarFreshness` 경고가 노출되며, 미검증 연도(`2028-01-01 KST` 이후) 진입 즉시 자율 모의매매(`409 CALENDAR_STALE`·`calendar_stale` 정지), 일반 수동 모의 주문(`checkManualSessionNotice`), 전략 실행, 일봉 달력 검증이 전 경로 Fail-Closed로 차단된다.
+- **다년 과거 검증 범위(`KRX_HISTORICAL_COVERED_YEARS`)**: `2022~2027` (`krx-historical-holidays-2022-2027-v1`, 연도별 거래일 수 `246 / 245 / 244 / 242 / 244 / 245`).
+- **2027년 공식 근거**: 우주항공청 공고 제2026-0078호 「2027년 월력요항」(평일 공휴일·대체공휴일 15일: `01-01` 신정, `02-08~09` 설 연휴·대체공휴일, `03-01` 삼일절, `05-03` 노동절 대체공휴일, `05-05` 어린이날, `05-13` 부처님오신날, `07-19` 제헌절 대체공휴일, `08-16` 광복절 대체공휴일, `09-14~16` 추석 연휴, `10-04` 개천절 대체공휴일, `10-11` 한글날 대체공휴일, `12-27` 기독탄신일 대체공휴일) + KRX 연말 휴장일(`2027-12-31` 금) → 평일 261일 중 16일 휴장, 총 **245거래일** (첫 거래일 `2027-01-04`, 마지막 거래일 `2027-12-30`).
+- **공지 필수 특수일(`requiredNotices`)과 미발행 세션 공지 Fail-Closed 경계**:
+  - `2027-01-04`(KRX 연초 개장일)와 `2027-11-18`(교육부 `2025-06-01` 발표 「2028학년도 대학수학능력시험 기본계획」(`boardSeq=103512`)으로 확정된 수능 시험일)은 `requiredNotices`에 정식 등록되어 있으나, **KRX의 공식 매매거래시간 변경 공지**(연초 통상 `10:00~15:30`, 수능일 통상 `10:00~16:30`)가 아직 발행되지 않았으므로 기본 `sessions`에는 확정 시간을 넣지 않는다.
+  - 따라서 KRX 공식 공지가 코드(`sessions`)에 반영되거나 외부 공지로 주입되기 전까지 두 날짜는 `hasConfirmedKrxSession === false`, `resolveConfirmedKrxHours === null`, `sessionBounds === null`, `verifyCalendar === false`, `afterCloseBuffer === false`로 장중·주문·실시간·장후 전 경로에서 Fail-Closed 차단된다.
+- **`KRX_EXCHANGE_NOTICE`의 전 운영 경로 일관 전달과 한계**:
+  - `KRX_EXCHANGE_NOTICE` 환경변수(`{"date":"YYYY-MM-DD","open":"HH:MM","close":"HH:MM","source":"https://..."}`, KRX·한국투자증권 공식 도메인)는 `server/http.ts` 부팅 시 `MarketData`, `Realtime`, `PaperBroker`, `PaperAutopilot` 4개 운영 경로 모두에 일관되게 주입된다(우선순위: 해당 일자에 유효한 명시 매매설정 `timingPolicy.exchangeNotice` → `KRX_EXCHANGE_NOTICE` 환경변수 → 내장 확정 `sessions`).
+  - 단, `KRX_EXCHANGE_NOTICE` 및 매매 설정 화면의 특별 개장일 공지 입력은 **기존 거래일(`isKrxTradingDay === true`)의 개장·폐장 시각 조정(특별장 세션 공지) 전용**이다.
+  - `KRX_EXCHANGE_NOTICE`를 주입해도 `isKrxTradingDay`는 `true`로 유지되므로 **임시공휴일·선거 등 장 전체 임시 휴장을 대체할 수 없다**. 임시 휴장이 지정되면 반드시 `shared/krx-calendar.ts`의 연도별 휴장일 스냅샷(`INTERNAL_KRX_HOLIDAYS_BY_YEAR`)과 SHA-256을 코드 수정·배포해야 한다.
+
+### 매년 11월 차년도 달력 갱신 절차
+
+1. 매년 11월(`CALENDAR_WARNING_DAYS = 30` 경고 진입 전) 우주항공청 차년도 월력요항과 교육부 확정 수능일 등 정부 공식 일정을 확인해 차년도 평일 휴장일(주말 제외 4자리 `MMDD`)과 공지 필수일(`requiredNotices`: 연초 첫 거래일, 확정 수능일 등)을 선정한다.
+2. `shared/krx-calendar.ts`의 `INTERNAL_KRX_HOLIDAYS_BY_YEAR`, `KRX_HISTORICAL_HOLIDAYS_BY_YEAR`, `KRX_OPERATIONAL_YEARS`(직전 연도 + 차년도), `CALENDAR_VERIFIED_THROUGH`, `KRX_HISTORICAL_MAX_YEAR`, `KRX_HISTORICAL_COVERED_YEARS`, `KRX_HISTORICAL_CALENDAR_VERSION`, `KRX_HISTORICAL_CALENDAR_SHA256`, `requiredNotices`를 갱신한다. KRX 공식 매매거래시간 변경 공지가 아직 발행되지 않은 날짜는 기본 `sessions`에 넣지 않고 공지 발행 후 반영한다.
+3. 연도 경계(`12월 말 ~ 1월 초`), 미공지 특수일 Fail-Closed 및 공지 주입 통과, 만료 임박 경고, 차차년도 Fail-Closed 단위·브라우저 테스트를 이전·보강하고 `npm test` 및 Playwright E2E 통과를 확인한다.
+
+### 시기별 공식 공고 대조·반영 체크리스트
+
+- [ ] **2026년 12월 (2027년 개장 전 필수)**: KRX 공식 「2027년 증권·파생상품시장 휴장일」 및 「2027년 연초 개장일(`2027-01-04`) 매매거래시간 변경 공지」 발행 즉시 `INTERNAL_KRX_HOLIDAYS_BY_YEAR[2027]` 16일·연말 휴장일(`2027-12-31`)을 재확인하고 확정된 `2027-01-04` 세션을 `shared/krx-calendar.ts`의 `sessions`에 반영 (코드 배포 전 당일 운용 시 `KRX_EXCHANGE_NOTICE` 환경변수 주입 필수)
+- [ ] **2027년 10월 말~11월 초 (수능 전 필수)**: 교육부 `2025-06-01` 확정 2028학년도 수능 시험일(`2027-11-18` 목)에 대한 **KRX 매매거래시간 변경 공지**(통상 `10:00~16:30`) 발행 시 확정 세션을 `shared/krx-calendar.ts`의 `sessions`에 반영 (코드 배포 전 운용 시 `KRX_EXCHANGE_NOTICE` 환경변수 주입 필수)
+- [ ] **연중 수시 (임시공휴일·선거일)**: 정부 지정 임시공휴일 또는 재보궐·전국 선거일 등 장 전체 휴장 발생 시 `KRX_EXCHANGE_NOTICE`가 아닌 `shared/krx-calendar.ts` 휴장일 스냅샷 및 SHA-256을 즉시 코드 갱신·배포
+- [ ] **2027년 11월 말 (차년도 전환 전)**: `2027-12-01 KST` 만료 경고 진입 전 2028년 월력요항·KRX 휴장일 스냅샷 추가 및 `2029-01-01` Fail-Closed 경계 전환
