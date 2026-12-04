@@ -1599,6 +1599,18 @@ export class Store {
     sellsAfterUnsealedBuyTotal: number;
   } {
     const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const parseKstOrderTimeMs = (dateCompact: string, hms?: string): number | null => {
+      if (
+        !/^\d{8}$/.test(dateCompact) ||
+        typeof hms !== 'string' ||
+        !/^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$/.test(hms)
+      ) {
+        return null;
+      }
+      const iso = `${dateCompact.slice(0, 4)}-${dateCompact.slice(4, 6)}-${dateCompact.slice(6, 8)}T${hms.slice(0, 2)}:${hms.slice(2, 4)}:${hms.slice(4, 6)}+09:00`;
+      const ms = Date.parse(iso);
+      return Number.isFinite(ms) ? ms : null;
+    };
     const sellFills: Record<string, number> = {};
     const sellDetails: Record<
       string,
@@ -1677,13 +1689,14 @@ export class Store {
         sellFills[key] = nextQty;
         const prevDetail = sellDetails[key];
         const bNum = /^\d+$/.test(brkNorm) ? Number(brkNorm) : null;
+        const brokerTimeMs = parseKstOrderTimeMs(r.date, r.orderTime);
         sellDetails[key] = {
           qty: nextQty,
           date: prevDetail?.date ?? r.date,
           orgNo: prevDetail?.orgNo ?? orgNorm,
           brokerIdNorm: prevDetail?.brokerIdNorm ?? brkNorm,
           brokerNum: prevDetail?.brokerNum ?? bNum,
-          createdAtMs: prevDetail?.createdAtMs ?? null,
+          createdAtMs: prevDetail?.createdAtMs ?? brokerTimeMs,
         };
       }
     }
@@ -1705,12 +1718,17 @@ export class Store {
     }>;
 
     const brokerBuyByComposite = new Map<string, number>();
+    const brokerBuyTimeByComposite = new Map<string, number>();
     const brokerBuyUniqueByDateBroker = new Map<string, number | null>();
     if (brokerOrders) {
       for (const r of brokerOrders) {
         if (r.quantityInconsistent || r.code !== code || r.side !== 'buy' || r.filled <= 0) continue;
         const comp = `${r.date}:${normId(r.organization)}:${normId(r.brokerId)}`;
         brokerBuyByComposite.set(comp, Math.max(brokerBuyByComposite.get(comp) ?? 0, r.filled));
+        const bTime = parseKstOrderTimeMs(r.date, r.orderTime);
+        if (bTime !== null) {
+          brokerBuyTimeByComposite.set(comp, bTime);
+        }
         const fb = `${r.date}:${normId(r.brokerId)}`;
         brokerBuyUniqueByDateBroker.set(fb, brokerBuyUniqueByDateBroker.has(fb) ? null : r.filled);
       }
@@ -1756,7 +1774,12 @@ export class Store {
             ? Number(normId(localOrder.brokerId))
             : null;
         const cMs = Date.parse(localOrder?.createdAt ?? String(claim.created_at));
-        const validCreatedMs = Number.isFinite(cMs) ? cMs : null;
+        const brokerCompKey =
+          localOrder?.brokerId && localOrder.organization && localOrder.organization.trim().length > 0
+            ? `${localOrder.tradeDate}:${normId(localOrder.organization)}:${normId(localOrder.brokerId)}`
+            : null;
+        const brokerMatchedTimeMs = brokerCompKey ? (brokerBuyTimeByComposite.get(brokerCompKey) ?? null) : null;
+        const validCreatedMs = brokerMatchedTimeMs ?? (Number.isFinite(cMs) ? cMs : null);
         apBuyDetails[reqId] = {
           qty: filled,
           date: bDate,
@@ -1905,67 +1928,177 @@ export class Store {
   }
   /**
    * 관측 사이의 신규 자체 매수 체결(`+newBuy`)과 신규 매도 체결(`-newSell`)을
-   * 거래일·타임스탬프 시간순(동일 윈도우/시각 미상 매도는 자체 매수 합산 후 차감)으로 적용하여
+   * 시각(`createdAtMs` / `ord_tmd`) 및 수량 보존식에 따라 정합 적용하여
    * `0 <= managedQty <= heldQty` 불변식을 만족하는 최신 관리 수량을 산출한다.
    */
   computeNextAutopilotManagedQty(params: {
     heldQty: number;
+    priorAccountQty?: number;
     baseManagedQty: number;
     priorSellFills?: Readonly<Record<string, number>>;
     priorApBuyFills?: Readonly<Record<string, number>>;
     fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>;
   }): { nextManagedQty: number; hasNewApBuy: boolean } {
-    const { heldQty, baseManagedQty, priorSellFills = {}, priorApBuyFills = {}, fillSnap } = params;
-    const events: Array<{
-      kind: 'ap_buy' | 'sell';
-      qty: number;
-      date: string;
-      effectiveTimeMs: number;
-    }> = [];
-    let hasNewApBuy = false;
+    const {
+      heldQty,
+      priorAccountQty,
+      baseManagedQty,
+      priorSellFills = {},
+      priorApBuyFills = {},
+      fillSnap,
+    } = params;
+    const safeHeldQty = Math.max(0, Math.floor(heldQty));
+    const safeBaseManaged = Math.max(0, Math.floor(baseManagedQty));
+    let curAccountEst = Math.max(
+      safeBaseManaged,
+      Math.floor(priorAccountQty !== undefined ? priorAccountQty : safeBaseManaged),
+    );
 
+    const byDate = new Map<
+      string,
+      {
+        timedEvents: Array<{ kind: 'ap_buy' | 'sell'; qty: number; timeMs: number }>;
+        untimedSellQty: number;
+        dayApBuyTotal: number;
+        dayTimedSellTotal: number;
+      }
+    >();
+    const ensureDayBucket = (d: string) => {
+      let bucket = byDate.get(d);
+      if (!bucket) {
+        bucket = { timedEvents: [], untimedSellQty: 0, dayApBuyTotal: 0, dayTimedSellTotal: 0 };
+        byDate.set(d, bucket);
+      }
+      return bucket;
+    };
+
+    let hasNewApBuy = false;
+    let totalNewApBuy = 0;
     for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
       const prev = Number(priorApBuyFills[reqId] ?? 0);
       const delta = Math.max(0, detail.qty - (Number.isFinite(prev) ? prev : 0));
       if (delta > 0) {
         hasNewApBuy = true;
-        events.push({
+        totalNewApBuy += delta;
+        const b = ensureDayBucket(detail.date);
+        b.dayApBuyTotal += delta;
+        b.timedEvents.push({
           kind: 'ap_buy',
           qty: delta,
-          date: detail.date,
-          effectiveTimeMs: detail.createdAtMs ?? 0,
+          timeMs: detail.createdAtMs ?? 0,
         });
       }
     }
 
     const sellEvents = this.resolveIncrementalSellEvents(fillSnap.sellDetails, priorSellFills);
+    let totalNewSell = 0;
     for (const s of sellEvents) {
-      events.push({
-        kind: 'sell',
-        qty: s.qty,
-        date: s.date,
-        // 시각 타임스탬프가 없는 브로커 매도는 당일 자체 매수 합산 직후 차감(prior + newBuy - newSell)
-        effectiveTimeMs: s.createdAtMs ?? Number.MAX_SAFE_INTEGER,
-      });
-    }
-
-    events.sort((a, b) => {
-      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
-      if (a.effectiveTimeMs !== b.effectiveTimeMs) return a.effectiveTimeMs - b.effectiveTimeMs;
-      if (a.kind !== b.kind) return a.kind === 'ap_buy' ? -1 : 1;
-      return 0;
-    });
-
-    let cur = Math.max(0, Math.floor(baseManagedQty));
-    for (const ev of events) {
-      if (ev.kind === 'ap_buy') {
-        cur += ev.qty;
+      totalNewSell += s.qty;
+      const b = ensureDayBucket(s.date);
+      if (s.createdAtMs !== null) {
+        b.dayTimedSellTotal += s.qty;
+        b.timedEvents.push({
+          kind: 'sell',
+          qty: s.qty,
+          timeMs: s.createdAtMs,
+        });
       } else {
-        cur = Math.max(0, cur - ev.qty);
+        b.untimedSellQty += s.qty;
       }
     }
-    const clamped = Math.max(0, Math.min(Math.max(0, Math.floor(heldQty)), cur));
+
+    const sortedDates = [...byDate.keys()].sort();
+    let curManaged = safeBaseManaged;
+    let remainingApBuy = totalNewApBuy;
+    let remainingSell = totalNewSell;
+
+    for (const d of sortedDates) {
+      const b = byDate.get(d)!;
+      const dayTotalSell = b.dayTimedSellTotal + b.untimedSellQty;
+      const dayEvents = [...b.timedEvents];
+
+      if (b.untimedSellQty > 0) {
+        // 수량 보존 판정:
+        // 1) curAccountEst < dayTotalSell -> 기존 잔고만으로는 매도 불가(당일 매수 이후 매도임이 수학적 증명)
+        // 2) safeHeldQty > curAccountEst + remainingApBuy - remainingSell -> 외부 재매수 발생 증명
+        const applyAfterApBuy =
+          curAccountEst < dayTotalSell ||
+          safeHeldQty > curAccountEst + remainingApBuy - remainingSell;
+        dayEvents.push({
+          kind: 'sell',
+          qty: b.untimedSellQty,
+          timeMs: applyAfterApBuy ? Number.MAX_SAFE_INTEGER : -1,
+        });
+      }
+
+      dayEvents.sort((a, x) => {
+        if (a.timeMs !== x.timeMs) return a.timeMs - x.timeMs;
+        if (a.kind !== x.kind) return a.kind === 'ap_buy' ? -1 : 1;
+        return 0;
+      });
+
+      for (const ev of dayEvents) {
+        if (ev.kind === 'ap_buy') {
+          curManaged += ev.qty;
+        } else {
+          curManaged = Math.max(0, curManaged - ev.qty);
+        }
+      }
+
+      curAccountEst = Math.max(0, curAccountEst + b.dayApBuyTotal - dayTotalSell);
+      remainingApBuy -= b.dayApBuyTotal;
+      remainingSell -= dayTotalSell;
+    }
+
+    const clamped = Math.max(0, Math.min(safeHeldQty, curManaged));
     return { nextManagedQty: clamped, hasNewApBuy };
+  }
+  /**
+   * 이월·유지 중인 `managedByAutopilot === true` 포지션의 직전 관측 KST 날짜(`YYYYMMDD`) 중
+   * 당일(`todayCompact`)보다 이전인 가장 이른 날짜를 반환한다(최대 최근 `maxLookbackDays`일 윈도우 클램프, 없으면 `null`).
+   */
+  earliestManagedObservationDateCompact(
+    account: string,
+    todayCompact: string,
+    maxLookbackDays = 14,
+  ): string | null {
+    if (!/^\d{8}$/.test(todayCompact)) return null;
+    const isoToKstCompact = (iso?: string | null): string | null => {
+      if (!iso) return null;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return null;
+      return new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+    };
+    const candidates: string[] = [];
+    const consider = (cand: string | null) => {
+      if (cand && /^\d{8}$/.test(cand) && cand < todayCompact) {
+        candidates.push(cand);
+      }
+    };
+
+    for (const pos of this.autopilotPositions(account)) {
+      if (!pos.managedByAutopilot) continue;
+      const tracking = this.autopilotPositionTracking(account, pos.code);
+      if (tracking) {
+        consider(isoToKstCompact(tracking.updatedAt));
+        consider(isoToKstCompact(pos.updatedAt));
+      } else {
+        consider(isoToKstCompact(pos.updatedAt));
+        consider(pos.entryDay.replaceAll('-', ''));
+      }
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort();
+    const earliest = candidates[0]!;
+    const todayUtcMs = Date.parse(
+      `${todayCompact.slice(0, 4)}-${todayCompact.slice(4, 6)}-${todayCompact.slice(6, 8)}T00:00:00Z`,
+    );
+    const minAllowedCompact = new Date(todayUtcMs - Math.max(1, maxLookbackDays) * 86_400_000)
+      .toISOString()
+      .slice(0, 10)
+      .replaceAll('-', '');
+    return earliest < minAllowedCompact ? minAllowedCompact : earliest;
   }
   /**
    * 마지막 전량 청산 이후 현재까지 열린 자율 모의매매 신규 진입(`side='buy'`, `status != 'rejected'`) 이력이 있는지 확인한다.
@@ -2785,6 +2918,7 @@ export class Store {
               : pos.qty;
           const { nextManagedQty: survivingManagedQty } = this.computeNextAutopilotManagedQty({
             heldQty,
+            priorAccountQty: pos.qty,
             baseManagedQty,
             priorSellFills: tracking?.sellFills,
             priorApBuyFills: tracking?.apBuyFills,

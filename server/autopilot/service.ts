@@ -1149,6 +1149,7 @@ export class PaperAutopilot {
         const { nextManagedQty: computedManagedQty, hasNewApBuy } =
           this.store.computeNextAutopilotManagedQty({
             heldQty,
+            priorAccountQty: prior.qty,
             baseManagedQty,
             priorSellFills: tracking?.sellFills,
             priorApBuyFills: tracking?.apBuyFills,
@@ -2112,7 +2113,7 @@ export class PaperAutopilot {
       this.syncPositionsFromConnection(refreshed.connection, day, {
         isInitialArm: true,
         adoptSet,
-        brokerOrders: refreshed.brokerOrders,
+        brokerOrders: refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
       });
 
       // 초기 기준자산 평가 당시에는 < 09:00 KST였으나 비동기 SignalBook 생성 등을 거치며 >= 09:00 KST 개장 경계를 넘은 경우 즉시 재평가·영속화
@@ -2894,7 +2895,7 @@ export class PaperAutopilot {
       if (!this.armed || expectedGen !== this.armGeneration) return;
 
       const allPositions = this.syncPositionsFromConnection(refreshed.connection, day, {
-        brokerOrders: refreshed.brokerOrders,
+        brokerOrders: refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
       });
       const managedPositions = allPositions.filter((p) => p.managedByAutopilot);
       const subscribedSet = new Set(this.realtime.autopilotSubscribedCodes());
@@ -3651,7 +3652,7 @@ export class PaperAutopilot {
       const refreshed = await this.paper.refresh(true);
       const balance = refreshed.connection.balance;
       const positions = this.syncPositionsFromConnection(refreshed.connection, day, {
-        brokerOrders: refreshed.brokerOrders,
+        brokerOrders: refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
       });
 
       // 익일 이월(carriedOver: true) 상태로 최고가·손절선 영속 보존 (비관리 보유분은 managedByAutopilot=false 유지 및 자동 이월 요약 제외)

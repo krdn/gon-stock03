@@ -244,6 +244,35 @@ export const connectionSchema = z.object({
   failure: connectionFailureSchema.nullable(),
   balance: z.object({ cash: z.number().nonnegative(), totalEquity: z.number().nonnegative(), positions: z.array(z.object({ code: z.string(), name: z.string(), qty: z.number().nonnegative(), sellable: z.number().int().nonnegative().optional(), average: z.number().nonnegative(), price: z.number().positive().nullable() })) }).optional(),
 });
+export const inconsistentBrokerOrderSummarySchema = z.object({
+  brokerId: z.string().min(1),
+  organization: z.string().min(1),
+  code: codeSchema,
+  side: z.enum(['buy', 'sell']),
+});
+export const paperRiskSnapshotSchema = z.object({
+  day: z.string().regex(/^\d{8}$/),
+  baselineEquity: z.number().nonnegative().nullable(),
+  unresolvedCount: z.number().int().nonnegative(),
+  inconsistentBrokerOrderCount: z.number().int().nonnegative().optional(),
+  inconsistentBrokerOrders: z.array(inconsistentBrokerOrderSummarySchema).optional(),
+  warning: z.string().nullable().optional(),
+  orders: z
+    .object({
+      observedAt: z.iso.datetime(),
+      rows: z.array(
+        z.object({
+          code: codeSchema,
+          side: z.enum(['buy', 'sell']),
+          price: z.number().nonnegative(),
+          remaining: z.number().int().nonnegative(),
+          cancelled: z.boolean(),
+        }),
+      ),
+      inconsistentBrokerOrders: z.array(inconsistentBrokerOrderSummarySchema).optional(),
+    })
+    .nullable(),
+});
 export const stateSnapshotSchema = z.object({
   cash: z.number(), startingEquity: z.number(),
   instruments: z.array(z.object({ code: codeSchema, name: z.string(), market: z.enum(['KOSPI', 'KOSDAQ', 'ETF']), sector: z.string(), price: z.number(), change: z.number(), volume: z.number(), history: z.array(z.number()) })),
@@ -258,6 +287,6 @@ export const stateSnapshotSchema = z.object({
   tick: z.number(), playing: z.boolean(), revision: z.number().int().nonnegative(), updatedAt: z.string(), instanceId: z.string().min(1), startedAt: z.iso.datetime(),
   status: dataStatusSchema.extend({ environment: z.literal('demo'), source: z.literal('synthetic') }), connection: connectionSchema,
   realtime: z.object({ quoteSeconds: z.int().positive().max(600).optional(), phase: z.enum(['stopped', 'connecting', 'reconciling', 'ready', 'disconnected', 'error']), required: z.boolean(), ordersAllowed: z.boolean(), message: z.string(), code: codeSchema.nullable(), lastQuoteAt: z.iso.datetime().nullable(), lastNoticeAt: z.iso.datetime().nullable(), reconciledAt: z.iso.datetime().nullable(), price: z.number().positive().nullable(), fresh: z.boolean() }).optional(),
-  paperRisk: z.object({ day: z.string().regex(/^\d{8}$/), baselineEquity: z.number().nonnegative().nullable(), unresolvedCount: z.number().int().nonnegative(), orders: z.object({ observedAt: z.iso.datetime(), rows: z.array(z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), price: z.number().nonnegative(), remaining: z.number().int().nonnegative(), cancelled: z.boolean() })) }).nullable() }).optional(),
+  paperRisk: paperRiskSnapshotSchema.optional(),
   autopilot: paperAutopilotSnapshotSchema.optional(),
 }) satisfies z.ZodType<StateSnapshot>;

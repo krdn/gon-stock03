@@ -1027,11 +1027,15 @@ export class KisClient {
     if (!parsed.success) throw new Error('KIS 미수 없는 주문 가능 수량을 확인하지 못했습니다.');
     return { qty: parsed.data.output.nrcvb_buy_qty, cash: Math.min(parsed.data.output.nrcvb_buy_amt, parsed.data.output.ord_psbl_cash) };
   }
-  async dailyOrders(date = koreaDate()): Promise<BrokerOrder[]> {
+  async dailyOrders(date = koreaDate(), endDate = date): Promise<BrokerOrder[]> {
     marketDate.parse(date);
+    marketDate.parse(endDate);
+    if (date > endDate) {
+      throw new Error('KIS 주문 조회 시작일이 종료일보다 늦습니다.');
+    }
     let fk = '', nk = ''; const seen = new Set<string>(); const rows: BrokerOrder[] = [];
     for (let page = 0; page < 50; page++) {
-      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: date, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '');
+      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: endDate, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '');
       const parseOptionalNonNegSafeInt = (
         raw: unknown,
       ): { provided: boolean; valid: boolean; value?: number } => {
@@ -1087,6 +1091,7 @@ export class KisClient {
             z.object({
               odno: brokerId,
               ord_dt: marketDate,
+              ord_tmd: z.unknown().optional(),
               pdno: z.string().regex(/^\d{6}$/),
               prdt_name: z.string(),
               sll_buy_dvsn_cd: z.enum(['01', '02']),
@@ -1163,11 +1168,16 @@ export class KisClient {
           !malformedRequiredField && rawFillAmt !== undefined && rawFillAmt > 0 && safeFilled > 0
             ? rawFillAmt
             : undefined;
+        const validOrderTime =
+          typeof o.ord_tmd === 'string' && /^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$/.test(o.ord_tmd.trim())
+            ? o.ord_tmd.trim()
+            : undefined;
         rows.push({
           ...(validFillAmount !== undefined ? { fillAmount: validFillAmount } : {}),
           ...(rejQty !== undefined ? { rejectedQty: rejQty } : {}),
           ...(quantityInconsistent ? { quantityInconsistent: true } : {}),
           ...(o.ord_dvsn_cd === '01' ? { orderType: 'market' as const } : {}),
+          ...(validOrderTime !== undefined ? { orderTime: validOrderTime } : {}),
           brokerId: o.odno,
           date: o.ord_dt,
           code: o.pdno,

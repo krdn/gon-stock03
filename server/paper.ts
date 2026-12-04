@@ -786,11 +786,11 @@ export class PaperBroker {
           }
         };
 
-        const fillAmountContradicted =
-          matched &&
+        const fillAmountContradicted = Boolean(
           local.fillAmount !== undefined &&
-          next.fillAmount !== undefined &&
-          next.fillAmount !== local.fillAmount;
+            ((row?.fillAmount !== undefined && row.fillAmount !== local.fillAmount) ||
+              (matched && next.fillAmount !== undefined && next.fillAmount !== local.fillAmount)),
+        );
         const cancelQtyContradicted =
           matched &&
           local.confirmedCancelQty !== undefined &&
@@ -815,10 +815,22 @@ export class PaperBroker {
               !rejectQtyContradicted,
           );
           if (matchesManualResolution) {
+            if (
+              activeById.has(local.requestId) &&
+              local.filled > 0 &&
+              local.fillAmount === undefined &&
+              row &&
+              typeof row.fillAmount === 'number' &&
+              Number.isSafeInteger(row.fillAmount) &&
+              row.fillAmount > 0
+            ) {
+              // 수량·종결 상태·서명은 100% 불변 유지하면서 최초 도착한 동일 체결수량 fillAmount만 보강 저장
+              this.store.savePaper({ ...local, fillAmount: row.fillAmount });
+            }
             checks.push({ id: local.requestId, at: observedAt });
             continue;
           }
-          // 수동 확정 종결 주문은 서명·수량 변화 시 절대 덮어쓰지 않고 사후 대조 모순 경보를 기록한다.
+          // 수동 확정 종결 주문은 서명·수량 변화 또는 fillAmount 불일치 시 절대 덮어쓰지 않고 사후 대조 모순 경보를 기록한다.
           if (byBrokerId.length > 0) {
             recordSettledContradiction();
           }
@@ -854,7 +866,21 @@ export class PaperBroker {
     }
     this.observeManualLoss(connection);
     this.observeMorningLoss(connection);
-    this.observeAutopilotLoss(connection, orders);
+    let autopilotBrokerOrders: BrokerOrder[] = orders;
+    const apAccount = this.morningAccount();
+    if (apAccount) {
+      const fromCompact = this.store.earliestManagedObservationDateCompact(apAccount, day, 14);
+      if (fromCompact && fromCompact < day) {
+        const rangeOrders = await this.kis.dailyOrders(fromCompact, day);
+        const mergedByComposite = new Map<string, BrokerOrder>();
+        for (const r of [...rangeOrders, ...orders]) {
+          const k = `${r.date}:${normalizeId(r.organization)}:${normalizeId(r.brokerId)}`;
+          mergedByComposite.set(k, r);
+        }
+        autopilotBrokerOrders = [...mergedByComposite.values()];
+      }
+    }
+    this.observeAutopilotLoss(connection, autopilotBrokerOrders);
     this.store.recordOrderChecks(checks);
     const inconsistentBrokerOrders = orders
       .filter(o => o.quantityInconsistent === true)
@@ -897,7 +923,7 @@ export class PaperBroker {
       rows: orders.map(({ code, side, price, remaining, cancelled }) => ({ code, side, price, remaining, cancelled })),
       ...(inconsistentBrokerOrders.length > 0 ? { inconsistentBrokerOrders } : {}),
     };
-    return { connection, brokerOrders: orders, orders: this.store.paperOrders() };
+    return { connection, brokerOrders: orders, autopilotBrokerOrders, orders: this.store.paperOrders() };
   }
   observeManualLoss(connection: ConnectionState) {
     if (!this.kis.configured() || !connection.balance || !connection.status.complete || connection.status.phase !== 'ready') {
