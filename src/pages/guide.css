@@ -1,7 +1,8 @@
-/* 상단바 전용 '사용 가이드' 링크 (데스크톱·모바일 공통 가시) */
-.topbar-guide-link {
+/* 상단바 전용 '사용 가이드' 링크 (.guide-* 스코프 유지, 전역 .topbar/.badge 침범 금지) */
+.guide-nav-link {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   min-height: 36px;
   padding: 0 11px;
@@ -16,54 +17,41 @@
   transition: background .15s, border-color .15s, color .15s;
 }
 
-.topbar-guide-link:hover {
+.guide-nav-link:hover {
   background: #e2f3ec;
   border-color: #9ecac0;
 }
 
-.topbar-guide-link.active {
+.guide-nav-link.active {
   background: var(--teal);
   border-color: var(--teal);
   color: #fff;
 }
 
 @media (max-width: 700px) {
-  .topbar {
-    gap: 6px;
-  }
-  .topbar .breadcrumb {
-    min-width: 0;
-    overflow: hidden;
-  }
-  .topbar .breadcrumb strong {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .topbar .top-actions {
-    gap: 6px;
-    min-width: 0;
-    flex-shrink: 0;
-  }
-  .topbar .top-actions > .badge {
-    max-width: 118px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .topbar-guide-link {
+  /* 모바일에서는 타 화면 환경 배지 가독성을 온전히 보존하고 아이콘 중심 44px 타깃으로 축소한다 */
+  .guide-nav-link {
+    width: 44px;
+    min-width: 44px;
     min-height: 44px;
-    padding: 0 9px;
-    font-size: 10px;
-    gap: 4px;
+    padding: 0;
+    gap: 0;
+  }
+  .guide-nav-link-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
   }
 }
 
 @media (max-width: 360px) {
-  .topbar .top-actions > .badge {
-    max-width: 82px;
-  }
-  .topbar-guide-link {
-    padding: 0 7px;
+  .guide-nav-link {
+    width: 34px;
+    min-width: 34px;
+    min-height: 44px;
   }
 }
 
@@ -1058,7 +1046,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .topbar-guide-link,
+  .guide-nav-link,
   .guide-jump-link,
   .guide-step-btn {
     transition: none;

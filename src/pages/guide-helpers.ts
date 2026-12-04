@@ -634,7 +634,8 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
   const { state, status, connection, paperRisk, realtime, available, serverNow } = ctx;
   const trustworthy = isStateTrustworthy(available, status);
   const autopilot = trustworthy ? readAutopilotSnapshot(state) : undefined;
-  const unresolvedCount = paperRisk?.unresolvedCount ?? 0;
+  const hasPaperRisk = paperRisk !== undefined;
+  const unresolvedCount = paperRisk?.unresolvedCount ?? null;
   const manualMaxQty = state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY;
   const activeDemoStrategies = state.strategies.filter(
     (s) => (s.environment ?? 'demo') === 'demo' && s.active,
@@ -877,18 +878,75 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
     ? autopilot.policy.executionMode === 'live_paper'
       ? 'LIVE_PAPER'
       : 'SHADOW'
-    : '미제공';
+    : '미확인';
+  const autopilotDanger = Boolean(
+    autopilot &&
+      (autopilot.phase === 'halted' ||
+        !autopilot.calendarFresh ||
+        autopilot.lossLatch.locked ||
+        (state.risk.halted && autopilot.armed)),
+  );
+  const autopilotWarn = Boolean(
+    autopilot &&
+      !autopilotDanger &&
+      (autopilot.phase === 'restricted_disabled' ||
+        autopilot.wsMode === 'defense_only_rest' ||
+        !autopilot.effectiveLimits.ledgerBuyAllowed ||
+        Boolean(autopilot.calendarWarning)),
+  );
   const autopilotBadgeTone: GuideTone = !autopilot
     ? 'neutral'
-    : autopilot.phase === 'halted'
+    : autopilotDanger
       ? 'danger'
-      : autopilot.phase === 'restricted_disabled' || autopilot.wsMode === 'defense_only_rest'
+      : autopilotWarn
         ? 'warn'
         : autopilot.armed
           ? autopilot.policy.executionMode === 'live_paper'
             ? 'ok'
             : 'info'
           : 'neutral';
+  const autopilotBadgeText = !autopilot
+    ? '미확인'
+    : autopilot.phase === 'halted'
+      ? '강제 정지'
+      : !autopilot.calendarFresh
+        ? '달력 만료'
+        : autopilot.lossLatch.locked
+          ? '손실 래치 잠금'
+          : state.risk.halted && autopilot.armed
+            ? '긴급정지 차단'
+            : autopilot.phase === 'restricted_disabled'
+              ? '전용실행 비활성'
+              : autopilot.wsMode === 'defense_only_rest'
+                ? '방어 전용 REST'
+                : !autopilot.effectiveLimits.ledgerBuyAllowed
+                  ? '신규 매수 보류'
+                  : autopilot.calendarWarning
+                    ? '달력 만료 임박'
+                    : autopilot.armed
+                      ? autopilotWsMeta!.label
+                      : '비활성(Disarmed)';
+  const step4BadgeLabel = !autopilot
+    ? '미확인'
+    : autopilot.phase === 'halted'
+      ? '강제 정지'
+      : !autopilot.calendarFresh
+        ? '달력 만료'
+        : autopilot.lossLatch.locked
+          ? '손실 래치 잠금'
+          : state.risk.halted && autopilot.armed
+            ? '긴급정지 차단'
+            : autopilot.phase === 'restricted_disabled'
+              ? '전용실행 잠금'
+              : autopilot.wsMode === 'defense_only_rest'
+                ? '방어 전용 REST'
+                : !autopilot.effectiveLimits.ledgerBuyAllowed
+                  ? '신규 매수 보류'
+                  : autopilot.calendarWarning
+                    ? '달력 주의'
+                    : autopilot.armed
+                      ? `${autopilotModeLabel} 가동`
+                      : `${autopilotModeLabel} 대기`;
 
   const effectiveMaxOrder = autopilot ? autopilot.effectiveLimits.maxOrderAmount : state.risk.maxOrder;
   const isOrderLimitClamped = Boolean(autopilot && state.risk.maxOrder < autopilot.policy.maxOrderAmount);
@@ -931,28 +989,26 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
     {
       id: 'unresolved',
       label: '미해결(불명) 주문',
-      value: `${unresolvedCount}건`,
-      badgeText: unresolvedCount > 0 ? '복구 필요' : '없음',
+      value: unresolvedCount === null ? '미확인' : `${unresolvedCount}건`,
+      badgeText: unresolvedCount === null ? '미확인' : unresolvedCount > 0 ? '복구 필요' : '없음',
       detail:
-        unresolvedCount > 0
-          ? 'unknown/sending 주문 복구 전까지 신규 KIS 주문과 긴급정지 해제가 차단됩니다.'
-          : '응답 불명 또는 전송 중 주문이 없습니다.',
-      tone: unresolvedCount > 0 ? 'danger' : 'ok',
+        unresolvedCount === null
+          ? '서버 응답에 paperRisk 스냅샷이 없어 미해결 주문 건수를 확정할 수 없습니다.'
+          : unresolvedCount > 0
+            ? 'unknown/sending 주문 복구 전까지 신규 KIS 주문과 긴급정지 해제가 차단됩니다.'
+            : '응답 불명 또는 전송 중 주문이 없습니다.',
+      tone: unresolvedCount === null ? 'neutral' : unresolvedCount > 0 ? 'danger' : 'ok',
       to: '/paper',
       actionLabel: '원장 대조',
     },
     {
       id: 'autopilot',
       label: '자율 모의매매',
-      value: autopilot ? `${autopilotPhaseMeta!.label} · ${autopilotModeLabel}` : '스냅샷 없음',
-      badgeText: autopilot
-        ? autopilot.armed
-          ? autopilotWsMeta!.label
-          : '비활성(Disarmed)'
-        : '미확인',
+      value: autopilot ? `${autopilotPhaseMeta!.label} · ${autopilotModeLabel}` : '미확인',
+      badgeText: autopilotBadgeText,
       detail: autopilot
-        ? `달력 ${autopilot.calendarFresh ? '정상' : '만료'} · 손실 래치 ${autopilot.lossLatch.locked ? '잠금' : '정상'} · 원장 ${autopilot.effectiveLimits.ledgerOrderCount}/${AUTOPILOT_LEDGER_HARD_CAP}건`
-        : '자율 모의매매 상태를 포함하지 않는 응답입니다.',
+        ? `달력 ${autopilot.calendarFresh ? (autopilot.calendarWarning ? '만료 임박' : '정상') : '만료'} · 손실 래치 ${autopilot.lossLatch.locked ? '잠금' : '정상'} · 신규매수 ${autopilot.effectiveLimits.ledgerBuyAllowed ? '허용' : '보류'} · 원장 ${autopilot.effectiveLimits.ledgerOrderCount}/${AUTOPILOT_LEDGER_HARD_CAP}건`
+        : '자율 모의매매 스냅샷이 응답에 포함되지 않아 상태를 확정할 수 없습니다.',
       tone: autopilotBadgeTone,
       to: '/paper',
       actionLabel: '관제판 열기',
@@ -982,7 +1038,17 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
       actionLabel: '위험관리에서 확인',
     });
   }
-  if (unresolvedCount > 0) {
+  if (unresolvedCount === null) {
+    blockers.push({
+      id: 'paper-risk-missing',
+      severity: 'info',
+      title: '미해결 주문 스냅샷(paperRisk) 미수신',
+      reason: '서버 응답에 paperRisk가 없어 응답 불명·전송 중 주문 건수를 확정할 수 없습니다. 원장을 직접 확인하세요.',
+      field: 'paperRisk = undefined',
+      to: '/paper',
+      actionLabel: '원장 확인',
+    });
+  } else if (unresolvedCount > 0) {
     blockers.push({
       id: 'unresolved-orders',
       severity: 'danger',
@@ -1018,6 +1084,30 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
     });
   }
 
+  if (realtime?.required && (!realtime.ordersAllowed || realtime.phase !== 'ready')) {
+    blockers.push({
+      id: 'realtime-blocked',
+      severity: 'warn',
+      title: `실시간 대조 미완료로 신규 주문이 차단되어 있습니다 (${REALTIME_PHASE_LABELS[realtime.phase]})`,
+      reason: realtime.message || '실시간 WebSocket 수신 및 REST 대조가 완료되기 전까지 신규 주문이 차단됩니다.',
+      field: `realtime.required = true, phase = "${realtime.phase}", ordersAllowed = ${String(realtime.ordersAllowed)}`,
+      to: '/paper',
+      actionLabel: '실시간 대조 확인',
+    });
+  }
+
+  if (!autopilot) {
+    blockers.push({
+      id: 'autopilot-missing',
+      severity: 'info',
+      title: '자율 모의매매 스냅샷 미수신',
+      reason: '서버 응답에 autopilot 필드가 없어 자율 운용 모드·매수 허용 여부·KRX 달력 신선도를 확인할 수 없습니다.',
+      field: 'autopilot = undefined',
+      to: '/paper',
+      actionLabel: '관제판 확인',
+    });
+  }
+
   if (autopilot) {
     if (!autopilot.calendarFresh) {
       blockers.push({
@@ -1028,6 +1118,16 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
         field: 'autopilot.calendarFresh = false',
         to: '/data',
         actionLabel: '데이터 상태 확인',
+      });
+    } else if (autopilot.calendarWarning) {
+      blockers.push({
+        id: 'calendar-warning',
+        severity: 'warn',
+        title: 'KRX 거래일 달력 스냅샷 만료가 임박했습니다',
+        reason: autopilot.calendarWarning,
+        field: 'autopilot.calendarWarning',
+        to: '/data',
+        actionLabel: '달력 상태 확인',
       });
     }
     if (autopilot.phase === 'restricted_disabled') {
@@ -1107,6 +1207,23 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
         actionLabel: '주문·체결 확인',
       });
     }
+    if (
+      autopilot.armed &&
+      autopilot.policy.executionMode === 'live_paper' &&
+      !autopilot.effectiveLimits.ledgerBuyAllowed &&
+      !state.risk.halted &&
+      !autopilot.lossLatch.locked
+    ) {
+      blockers.push({
+        id: 'buy-blocked',
+        severity: 'warn',
+        title: '자율 모의매매 신규 매수가 보류되어 있습니다 (보호매도 전용)',
+        reason: `서버 매수 허용 판정(ledgerBuyAllowed=false)으로 신규 진입이 차단되었습니다. 안내: ${autopilot.message}`,
+        field: 'autopilot.effectiveLimits.ledgerBuyAllowed = false',
+        to: '/paper',
+        actionLabel: '관제판에서 확인',
+      });
+    }
     if (isOrderLimitClamped) {
       blockers.push({
         id: 'clamped-max-order',
@@ -1135,20 +1252,46 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
 
   // Fail-Closed 8중 안전 게이트 실시간 평가
   const realtimePhase = realtime?.phase ?? 'stopped';
+  const realtimeBlocked = Boolean(realtime?.required && (!realtime.ordersAllowed || realtime.phase !== 'ready'));
   const realtimeTone: GuideTone =
     autopilot?.wsMode === 'defense_only_rest'
       ? 'warn'
-      : realtimePhase === 'ready' && realtime?.fresh
-        ? 'ok'
-        : realtimePhase === 'error' || realtimePhase === 'disconnected'
-          ? 'danger'
-          : realtimePhase === 'reconciling' || realtimePhase === 'connecting'
-            ? 'warn'
-            : 'neutral';
+      : realtimePhase === 'error' || realtimePhase === 'disconnected'
+        ? 'danger'
+        : realtimeBlocked
+          ? 'warn'
+          : realtimePhase === 'ready' && realtime?.fresh
+            ? 'ok'
+            : realtimePhase === 'reconciling' || realtimePhase === 'connecting'
+              ? 'warn'
+              : 'neutral';
 
   const socketOwnerLabel = autopilot?.session.socketOwner
     ? AUTOPILOT_SOCKET_OWNER_LABELS[autopilot.session.socketOwner]
     : '점유 없음';
+
+  const gateLedgerStatusLabel = !kisInjected
+    ? '키 미주입'
+    : !hasPaperRisk
+      ? '원장 미확인'
+      : (unresolvedCount ?? 0) > 0
+        ? `불명 ${unresolvedCount}건 차단`
+        : !autopilot
+          ? '원장 용량 미확인'
+          : autopilot.effectiveLimits.ledgerOrderCount >= AUTOPILOT_LEDGER_BUY_CAP
+            ? '950건 보호매도 전용'
+            : !autopilot.effectiveLimits.ledgerBuyAllowed
+              ? '신규 매수 보류'
+              : '통과';
+
+  const gateLedgerTone: GuideTone = !kisInjected || (unresolvedCount ?? 0) > 0
+    ? 'danger'
+    : !hasPaperRisk || !autopilot
+      ? 'neutral'
+      : autopilot.effectiveLimits.ledgerOrderCount >= AUTOPILOT_LEDGER_BUY_CAP ||
+          !autopilot.effectiveLimits.ledgerBuyAllowed
+        ? 'warn'
+        : 'ok';
 
   const gates: GuideGateItem[] = [
     {
@@ -1182,19 +1325,23 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
       order: 3,
       title: '실행 모드 격리 · 실전 원천 차단',
       stateField: 'connection.mode · autopilot.policy.executionMode · session.socketOwner',
-      statusLabel:
-        autopilot?.phase === 'restricted_disabled'
+      statusLabel: !autopilot
+        ? '미확인'
+        : autopilot.phase === 'restricted_disabled'
           ? '전용 실행 잠금'
-          : autopilot?.policy.executionMode === 'live_paper'
+          : autopilot.policy.executionMode === 'live_paper'
             ? 'VTS · LIVE_PAPER'
             : 'VTS · SHADOW',
-      tone:
-        autopilot?.phase === 'restricted_disabled'
+      tone: !autopilot
+        ? 'neutral'
+        : autopilot.phase === 'restricted_disabled'
           ? 'warn'
-          : autopilot?.policy.executionMode === 'live_paper'
+          : autopilot.policy.executionMode === 'live_paper'
             ? 'ok'
             : 'info',
-      summary: `모의 전용(mode=${connection.mode}) · 소켓 점유: ${socketOwnerLabel}`,
+      summary: autopilot
+        ? `모의 전용(mode=${connection.mode}) · 소켓 점유: ${socketOwnerLabel}`
+        : `모의 전용(mode=${connection.mode}) · 자율 모의매매 스냅샷 미수신`,
       detail: '실전 도메인·TR(TTTC*)·실전 WS는 코드에서 원천 차단됩니다. 자율/장전/전략계약/1회승인/수동WS는 409로 상호 배타입니다.',
       to: '/paper',
       actionLabel: 'KIS 모의 매매',
@@ -1203,23 +1350,11 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
       id: 'gate-ledger',
       order: 4,
       title: 'KIS 자격증명 · 미해결 주문 · 원장 용량',
-      stateField: 'connection.configured · paperRisk.unresolvedCount · effectiveLimits.ledgerOrderCount',
-      statusLabel:
-        !kisInjected
-          ? '키 미주입'
-          : unresolvedCount > 0
-            ? `불명 ${unresolvedCount}건 차단`
-            : autopilot && autopilot.effectiveLimits.ledgerOrderCount >= AUTOPILOT_LEDGER_BUY_CAP
-              ? '950건 보호매도 전용'
-              : '통과',
-      tone:
-        !kisInjected || unresolvedCount > 0
-          ? 'danger'
-          : autopilot && autopilot.effectiveLimits.ledgerOrderCount >= AUTOPILOT_LEDGER_BUY_CAP
-            ? 'warn'
-            : 'ok',
-      summary: `키 주입 ${kisInjected ? '완료' : '필요'} · 미해결 ${unresolvedCount}건 · 원장 ${autopilot ? `${autopilot.effectiveLimits.ledgerOrderCount}/${AUTOPILOT_LEDGER_HARD_CAP}건` : '확인 가능'}`,
-      detail: 'unknown/sending 주문이 있으면 추가 주문을 막고, 자율 원장 950건 도달 시 마지막 50슬롯을 보호매도 전용으로 보존합니다.',
+      stateField: 'connection.configured · paperRisk.unresolvedCount · effectiveLimits.ledgerBuyAllowed',
+      statusLabel: gateLedgerStatusLabel,
+      tone: gateLedgerTone,
+      summary: `키 주입 ${kisInjected ? '완료' : '필요'} · 미해결 ${unresolvedCount === null ? '미확인' : `${unresolvedCount}건`} · 원장 ${autopilot ? `${autopilot.effectiveLimits.ledgerOrderCount}/${AUTOPILOT_LEDGER_HARD_CAP}건 (매수 ${autopilot.effectiveLimits.ledgerBuyAllowed ? '허용' : '보류'})` : '미확인'}`,
+      detail: 'unknown/sending 주문이 있으면 추가 주문을 막고, 자율 원장 950건 도달·기준자산 미검증·손실래치 등에서는 신규 매수를 보류합니다.',
       to: '/paper',
       actionLabel: '원장 대조',
     },
@@ -1231,7 +1366,9 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
       statusLabel:
         autopilot?.wsMode === 'defense_only_rest'
           ? '방어 전용 REST'
-          : `${REALTIME_PHASE_LABELS[realtimePhase]}${realtime?.ordersAllowed ? ' · 허용' : ''}`,
+          : realtimeBlocked
+            ? `${REALTIME_PHASE_LABELS[realtimePhase]} · 차단`
+            : `${REALTIME_PHASE_LABELS[realtimePhase]}${realtime?.ordersAllowed ? ' · 허용' : ''}`,
       tone: realtimeTone,
       summary: realtime?.message ?? '실시간 미연결 · 자동 시작 없음',
       detail: '실시간 시작 후 연결 끊김·5초 초과 지연·REST 대조 미완료 시 신규 주문을 차단하고 자율 운용은 보호매도만 유지합니다.',
@@ -1243,9 +1380,11 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
       order: 6,
       title: 'KRX 거래일 달력 · 특수개장일 공지',
       stateField: 'autopilot.calendarFresh · autopilot.calendarWarning · KRX_OPERATIONAL_YEARS',
-      statusLabel: !autopilot ? '미확인' : autopilot.calendarFresh ? '달력 정상 (2026~2027)' : '달력 만료 차단',
+      statusLabel: !autopilot ? '미확인' : autopilot.calendarFresh ? (autopilot.calendarWarning ? '달력 만료 임박' : '달력 정상 (2026~2027)') : '달력 만료 차단',
       tone: !autopilot ? 'neutral' : autopilot.calendarFresh ? (autopilot.calendarWarning ? 'warn' : 'ok') : 'danger',
-      summary: autopilot?.calendarWarning ?? '2026~2027 공식 KRX 달력 유효 (2028년 이후 자동 Fail-Closed).',
+      summary: !autopilot
+        ? '자율 모의매매 스냅샷 미수신으로 당일 KRX 달력 신선도를 확인할 수 없습니다.'
+        : autopilot.calendarWarning ?? '2026~2027 공식 KRX 달력 유효 (2028년 이후 자동 Fail-Closed).',
       detail: '정규장(09:00~15:30 KST) 외 시간 및 공지 미주입 특수개장일(2027-01-04·2027-11-18)은 주문을 자동 차단합니다.',
       to: '/data',
       actionLabel: '데이터 상태',
@@ -1295,9 +1434,15 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
     },
     {
       stepNumber: 2,
-      badgeLabel: autopilot && !autopilot.calendarFresh ? '달력 만료' : `관심 ${state.watchlist.length}종목`,
-      tone: autopilot && !autopilot.calendarFresh ? 'danger' : 'ok',
-      liveNote: `관심종목 ${state.watchlist.length}개 · KRX 달력 ${autopilot ? (autopilot.calendarFresh ? '유효(2026~2027)' : '만료') : '확인 필요'}`,
+      badgeLabel: !autopilot
+        ? `관심 ${state.watchlist.length} · 달력 미확인`
+        : !autopilot.calendarFresh
+          ? '달력 만료'
+          : autopilot.calendarWarning
+            ? '달력 만료 임박'
+            : `관심 ${state.watchlist.length}종목`,
+      tone: !autopilot ? 'neutral' : !autopilot.calendarFresh ? 'danger' : autopilot.calendarWarning ? 'warn' : 'ok',
+      liveNote: `관심종목 ${state.watchlist.length}개 · KRX 달력 ${autopilot ? (autopilot.calendarFresh ? (autopilot.calendarWarning ? '만료 임박' : '유효(2026~2027)') : '만료') : '미확인'}`,
     },
     {
       stepNumber: 3,
@@ -1307,21 +1452,29 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
     },
     {
       stepNumber: 4,
-      badgeLabel: !autopilot
-        ? '확인 필요'
-        : autopilot.armed
-          ? `${autopilotModeLabel} 가동`
-          : `${autopilotModeLabel} 대기`,
+      badgeLabel: step4BadgeLabel,
       tone: autopilotBadgeTone,
       liveNote: autopilot
-        ? `자율 단계: ${autopilotPhaseMeta!.label} · 실행 모드: ${autopilotModeLabel} · WS: ${autopilotWsMeta!.label}`
-        : '자율 모의매매 스냅샷 없음',
+        ? `자율 단계: ${autopilotPhaseMeta!.label} · 실행 모드: ${autopilotModeLabel} · 매수: ${autopilot.effectiveLimits.ledgerBuyAllowed ? '허용' : '보류'} · WS: ${autopilotWsMeta!.label}`
+        : '자율 모의매매 스냅샷 미수신',
     },
     {
       stepNumber: 5,
-      badgeLabel: unresolvedCount > 0 ? `불명 ${unresolvedCount}건` : `미읽음 알림 ${state.events.filter((e) => !e.read).length}건`,
-      tone: unresolvedCount > 0 ? 'danger' : 'ok',
-      liveNote: `미해결 KIS 주문 ${unresolvedCount}건 · 실시간 ${REALTIME_PHASE_LABELS[realtimePhase]}`,
+      badgeLabel: unresolvedCount === null
+        ? '원장 미확인'
+        : unresolvedCount > 0
+          ? `불명 ${unresolvedCount}건`
+          : realtimeBlocked
+            ? '실시간 대조 필요'
+            : `미읽음 알림 ${state.events.filter((e) => !e.read).length}건`,
+      tone: unresolvedCount === null
+        ? 'neutral'
+        : unresolvedCount > 0
+          ? 'danger'
+          : realtimeBlocked
+            ? 'warn'
+            : 'ok',
+      liveNote: `미해결 KIS 주문 ${unresolvedCount === null ? '미확인' : `${unresolvedCount}건`} · 실시간 ${REALTIME_PHASE_LABELS[realtimePhase]}`,
     },
     {
       stepNumber: 6,

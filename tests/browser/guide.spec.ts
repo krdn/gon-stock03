@@ -209,3 +209,139 @@ test('/guide 내부 바로가기 링크(/settings, /risk, /paper, /settings/trad
     await expect(page).toHaveURL(target.url);
   }
 });
+
+test('[R2 Major 1·2] ledgerBuyAllowed=false 및 lossLatch.locked=true 상태에서 거짓 녹색 배너 없이 일치하는 차단 톤을 렌더링한다', async ({
+  page,
+}) => {
+  const nowIso = new Date().toISOString();
+  const base = snapshot();
+  base.risk = { maxOrder: 1_000_000, maxPosition: 4_000_000, dailyLoss: 1_000_000, halted: false };
+  base.connection = {
+    ...base.connection,
+    configured: true,
+    connected: true,
+    injection: { phase: 'present', missing: [] },
+    status: { ...base.connection.status, phase: 'ready', complete: true, observedAt: nowIso, lastSuccessAt: nowIso },
+  };
+  base.paperRisk = { day: '20261204', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null };
+  base.realtime = {
+    phase: 'ready',
+    required: true,
+    ordersAllowed: true,
+    message: '실시간 대조 완료',
+    code: '005930',
+    lastQuoteAt: nowIso,
+    lastNoticeAt: null,
+    reconciledAt: nowIso,
+    price: 75_000,
+    fresh: true,
+  };
+
+  // 1) baselineUnverified 등으로 ledgerBuyAllowed=false인 경우
+  const buyBlockedSnap = structuredClone(base);
+  buyBlockedSnap.autopilot = {
+    revision: 4,
+    armed: true,
+    armedAt: nowIso,
+    phase: 'live_ws',
+    wsMode: 'live_ws',
+    haltReason: null,
+    day: '2026-12-04',
+    calendarFresh: true,
+    calendarWarning: null,
+    policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper', maxOrderAmount: 1_000_000 },
+    effectiveLimits: {
+      maxOrderAmount: 1_000_000,
+      maxPositionAmount: 2_500_000,
+      dailyLossLimit: 300_000,
+      minCashReservePct: 15,
+      maxPositions: 5,
+      ledgerOrderCount: 5,
+      ledgerBuyAllowed: false,
+      ledgerProtectiveExitSlotsRemaining: 995,
+    },
+    lossLatch: {
+      day: '2026-12-04',
+      baselineEquity: 10_000_000,
+      currentEquity: 10_000_000,
+      drawdown: 0,
+      dailyLossLimit: 300_000,
+      locked: false,
+    },
+    session: {
+      hasKisCredentials: true,
+      hasHtsId: true,
+      wsOwned: true,
+      socketOwner: 'autopilot',
+      subscribedCodes: ['005930'],
+      reconciledAt: nowIso,
+      lastDefensePollAt: null,
+    },
+    signalBook: null,
+    positions: [],
+    dailyClose: null,
+    events: [],
+    message: 'baselineUnverified: 개장 기준자산 미검증으로 보호매도만 허용합니다.',
+  };
+
+  await page.route('**/api/state', (route) => route.fulfill({ json: buyBlockedSnap }));
+  await page.goto('/guide');
+
+  await expect(page.getByText('사전 차단 조건이 감지되지 않았습니다')).toHaveCount(0);
+  await expect(page.getByLabel('현재 주문 차단 조건 자동 진단')).toContainText('baselineUnverified');
+  await expect(page.locator('.guide-live-card').filter({ hasText: '자율 모의매매' })).toHaveClass(/tone-warn/);
+  await expect(page.locator('.guide-gate-card').filter({ hasText: 'GATE 4' })).toHaveClass(/tone-warn/);
+
+  // 2) lossLatch.locked=true인 경우
+  const lossLockedSnap = structuredClone(buyBlockedSnap);
+  lossLockedSnap.autopilot = {
+    ...buyBlockedSnap.autopilot,
+    lossLatch: { ...buyBlockedSnap.autopilot.lossLatch, locked: true, drawdown: 350_000 },
+  };
+  await page.unroute('**/api/state');
+  await page.route('**/api/state', (route) => route.fulfill({ json: lossLockedSnap }));
+  await page.goto('/guide');
+
+  await expect(page.getByText('사전 차단 조건이 감지되지 않았습니다')).toHaveCount(0);
+  await expect(page.getByLabel('현재 주문 차단 조건 자동 진단')).toContainText('일일 손실 래치가 잠겼습니다');
+  await expect(page.locator('.guide-live-card').filter({ hasText: '자율 모의매매' })).toHaveClass(/tone-danger/);
+});
+
+test('[R2 Minor 4] /dashboard와 /guide 모바일(390×844 · 320×568)에서 상단바 환경 배지가 잘리지 않고 오버플로 0px을 유지한다', async ({
+  page,
+}) => {
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 320, height: 568 },
+  ]) {
+    await page.setViewportSize(viewport);
+    for (const target of [
+      { path: '/dashboard', badgeText: 'DEMO / KIS 모의 · 계좌 요약' },
+      { path: '/guide', badgeText: '읽기 전용 · 실시간 상태' },
+    ]) {
+      await page.goto(target.path);
+      const guideLink = page.locator('header.topbar').getByRole('link', { name: '사용 가이드', exact: true });
+      await expect(guideLink).toBeVisible();
+
+      const badge = page.locator('header.topbar .top-actions > .badge');
+      await expect(badge).toContainText(target.badgeText);
+
+      // 환경 배지에 guide.css 강제 말줄임(text-overflow: ellipsis / max-width 축소)이 적용되지 않아야 한다
+      const badgeMetrics = await badge.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          textOverflow: style.textOverflow,
+          overflowX: style.overflowX,
+          clipped: el.scrollWidth > el.clientWidth + 1,
+        };
+      });
+      expect(badgeMetrics.clipped, `${target.path} @ ${viewport.width}px badge clipped`).toBe(false);
+      expect(badgeMetrics.textOverflow, `${target.path} @ ${viewport.width}px textOverflow`).not.toBe('ellipsis');
+
+      const noHorizontalOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+      );
+      expect(noHorizontalOverflow, `${target.path} @ ${viewport.width}px horizontal overflow`).toBe(true);
+    }
+  }
+});
