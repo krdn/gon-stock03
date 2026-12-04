@@ -1,0 +1,1066 @@
+/* 상단바 전용 '사용 가이드' 링크 (데스크톱·모바일 공통 가시) */
+.topbar-guide-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid #cde2dc;
+  background: #f1f9f6;
+  color: #08685a;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background .15s, border-color .15s, color .15s;
+}
+
+.topbar-guide-link:hover {
+  background: #e2f3ec;
+  border-color: #9ecac0;
+}
+
+.topbar-guide-link.active {
+  background: var(--teal);
+  border-color: var(--teal);
+  color: #fff;
+}
+
+@media (max-width: 700px) {
+  .topbar {
+    gap: 6px;
+  }
+  .topbar .breadcrumb {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .topbar .breadcrumb strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .topbar .top-actions {
+    gap: 6px;
+    min-width: 0;
+    flex-shrink: 0;
+  }
+  .topbar .top-actions > .badge {
+    max-width: 118px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-guide-link {
+    min-height: 44px;
+    padding: 0 9px;
+    font-size: 10px;
+    gap: 4px;
+  }
+}
+
+@media (max-width: 360px) {
+  .topbar .top-actions > .badge {
+    max-width: 82px;
+  }
+  .topbar-guide-link {
+    padding: 0 7px;
+  }
+}
+
+/* `/guide` 본문 전용 스타일 (.guide-* 접두사 격리) */
+.guide-page {
+  display: grid;
+  gap: 22px;
+  min-width: 0;
+}
+
+.guide-section {
+  min-width: 0;
+  scroll-margin-top: 20px;
+}
+
+.guide-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(240px, 1fr);
+  gap: 22px;
+  align-items: center;
+  padding: 28px 32px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #101d29 0%, #153439 100%);
+  color: #eff6f4;
+  border: 1px solid #213e44;
+  min-width: 0;
+}
+
+.guide-hero-copy {
+  min-width: 0;
+}
+
+.guide-hero-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8ee0cb;
+  letter-spacing: 0.2px;
+  margin-bottom: 10px;
+}
+
+.guide-hero-copy h2 {
+  font-size: clamp(20px, 2vw, 26px);
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  color: #ffffff;
+  margin-bottom: 10px;
+}
+
+.guide-hero-copy p {
+  font-size: 13px;
+  line-height: 1.75;
+  color: #c2d4d0;
+  max-width: 64ch;
+  word-break: keep-all;
+}
+
+.guide-hero-meta {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  min-width: 0;
+}
+
+.guide-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.guide-meta-row > span:first-child {
+  color: #a9c0bd;
+}
+
+.guide-meta-row strong {
+  color: #ffffff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.guide-jump-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.guide-jump-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: 7px;
+  background: #fff;
+  border: 1px solid var(--line);
+  color: #2f434e;
+  font-size: 12px;
+  font-weight: 500;
+  transition: border-color .15s, background .15s, color .15s;
+}
+
+.guide-jump-link:hover {
+  border-color: #9ecac0;
+  background: #f2faf7;
+  color: var(--teal);
+}
+
+/* 공통 톤 배지 */
+.guide-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.guide-pill.tone-ok {
+  background: #dcf3ea;
+  color: #086455;
+}
+
+.guide-pill.tone-info {
+  background: #e1ecfb;
+  color: #234c8a;
+}
+
+.guide-pill.tone-warn {
+  background: #fceccb;
+  color: #7c5012;
+}
+
+.guide-pill.tone-danger {
+  background: #fadce0;
+  color: #8f2830;
+}
+
+.guide-pill.tone-neutral {
+  background: #e7edf1;
+  color: #4d606c;
+}
+
+.guide-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.guide-dot.tone-ok { background: #0b8a7a; }
+.guide-dot.tone-info { background: #2f62ad; }
+.guide-dot.tone-warn { background: #c58421; }
+.guide-dot.tone-danger { background: #b23b44; }
+.guide-dot.tone-neutral { background: #7b8d98; }
+
+.guide-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  margin-bottom: 18px;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.guide-banner.tone-warn {
+  background: #fff6e7;
+  border: 1px solid #ead8b8;
+  color: #784f18;
+}
+
+.guide-banner > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.guide-banner > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.guide-banner p {
+  margin-top: 4px;
+}
+
+/* 상단 실시간 요약 6카드 */
+.guide-live-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.guide-live-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #fafcfd;
+  border-top: 3px solid #cbd6dc;
+  min-width: 0;
+}
+
+.guide-live-card.tone-ok { border-top-color: #087d72; }
+.guide-live-card.tone-info { border-top-color: #2f62ad; }
+.guide-live-card.tone-warn { border-top-color: #c58421; }
+.guide-live-card.tone-danger { border-top-color: #b23b44; }
+
+.guide-live-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.guide-live-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.guide-live-value {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--navy);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.guide-live-detail {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #4b5d68;
+  margin-bottom: auto;
+  overflow-wrap: anywhere;
+}
+
+.guide-card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--teal);
+  min-height: 28px;
+}
+
+.guide-card-link:hover {
+  text-decoration: underline;
+}
+
+/* 자동 차단 조건 진단 박스 */
+.guide-blockers-box {
+  margin-top: 18px;
+  padding: 16px 18px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #f8fafb;
+}
+
+.guide-blockers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.guide-blockers-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.guide-blockers-title h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--navy);
+}
+
+.guide-icon-danger { color: var(--red); flex-shrink: 0; }
+.guide-icon-warn { color: #b7791f; flex-shrink: 0; }
+.guide-icon-ok { color: var(--teal); flex-shrink: 0; }
+.guide-icon-neutral { color: var(--muted); flex-shrink: 0; }
+
+.guide-blockers-empty {
+  font-size: 12px;
+  line-height: 1.7;
+  color: #3f6057;
+}
+
+.guide-blockers-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.guide-blocker-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 7px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-left: 3px solid #95a7b2;
+}
+
+.guide-blocker-item.severity-danger { border-left-color: var(--red); }
+.guide-blocker-item.severity-warn { border-left-color: #c58421; }
+.guide-blocker-item.severity-info { border-left-color: var(--blue); }
+
+.guide-blocker-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.guide-blocker-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.guide-blocker-top strong {
+  font-size: 13px;
+  color: var(--navy);
+}
+
+.guide-blocker-body p {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #4c5e69;
+  margin-bottom: 6px;
+}
+
+.guide-blocker-cta {
+  flex-shrink: 0;
+}
+
+.guide-field-chip {
+  display: inline-block;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: #eef3f6;
+  color: #314854;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* SVG 다이어그램 컨테이너 */
+.guide-svg-frame {
+  width: 100%;
+  overflow-x: auto;
+  padding: 10px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #f9fbfc;
+  margin-bottom: 16px;
+}
+
+.guide-flow-svg,
+.guide-arch-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-width: 680px;
+}
+
+.guide-inline-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.guide-inline-icon {
+  vertical-align: -2px;
+  margin-right: 4px;
+}
+
+/* 6단계 선택 버튼 */
+.guide-step-selector {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.guide-step-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #f8fafb;
+  text-align: left;
+  min-width: 0;
+  transition: border-color .15s, background .15s;
+}
+
+.guide-step-btn:hover {
+  background: #f0f7f5;
+  border-color: #a8cfc4;
+}
+
+.guide-step-btn.active {
+  background: #e7f5f0;
+  border-color: var(--teal);
+  box-shadow: inset 0 0 0 1px var(--teal);
+}
+
+.guide-step-btn-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+.guide-step-btn small {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.guide-step-btn strong {
+  font-size: 13px;
+  color: var(--navy);
+}
+
+.guide-step-btn .guide-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 단계 상세 카드 */
+.guide-step-detail {
+  padding: 20px;
+  border-radius: 8px;
+  border: 1px solid #d5e5e0;
+  background: #f7fbfa;
+}
+
+.guide-step-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #dce8e4;
+  margin-bottom: 16px;
+}
+
+.guide-step-detail-head h3 {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--navy);
+  margin: 4px 0 6px;
+}
+
+.guide-step-detail-head p {
+  font-size: 13px;
+  line-height: 1.65;
+  max-width: 62ch;
+}
+
+.guide-step-live-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.guide-step-live-pill small {
+  font-size: 11px;
+  color: #49615b;
+  text-align: right;
+}
+
+.guide-step-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 18px;
+}
+
+.guide-step-tasks h4,
+.guide-step-caution h4 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1f443d;
+  margin: 0 0 10px;
+}
+
+.guide-step-tasks ol {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #2f414c;
+}
+
+.guide-step-caution {
+  padding: 14px 16px;
+  border-radius: 7px;
+  background: #fff;
+  border: 1px solid #dde6e9;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.guide-step-caution p {
+  font-size: 12px;
+  line-height: 1.7;
+  color: #4c5d67;
+}
+
+.guide-step-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+}
+
+/* 5대 실행 주체 상호 배타 카드 */
+.guide-mutex-section {
+  margin-top: 20px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.guide-mutex-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 14px;
+  color: var(--navy);
+}
+
+.guide-mutex-head svg {
+  color: #8f5b14;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.guide-mutex-head h3 {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.guide-mutex-head p {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+  line-height: 1.6;
+}
+
+.guide-mutex-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.guide-mutex-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 13px;
+  border-radius: 7px;
+  border: 1px solid #eadfcb;
+  background: #fffdf8;
+  min-width: 0;
+}
+
+.guide-mutex-index {
+  font-size: 10px;
+  font-weight: 700;
+  color: #9e6a1e;
+}
+
+.guide-mutex-card strong {
+  font-size: 12px;
+  color: var(--navy);
+  line-height: 1.45;
+}
+
+.guide-mutex-card p {
+  font-size: 11px;
+  line-height: 1.6;
+  color: #55646d;
+  margin-bottom: auto;
+}
+
+/* 섹션 2: Fail-Closed 8중 안전 게이트 */
+.guide-section-intro {
+  font-size: 13px;
+  line-height: 1.7;
+  color: #465a65;
+  margin-bottom: 16px;
+}
+
+.guide-gates-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.guide-gate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-left: 3px solid #95a7b2;
+  background: #fff;
+  min-width: 0;
+}
+
+.guide-gate-card.tone-ok { border-left-color: #087d72; }
+.guide-gate-card.tone-info { border-left-color: #2f62ad; }
+.guide-gate-card.tone-warn { border-left-color: #c58421; }
+.guide-gate-card.tone-danger { border-left-color: #b23b44; }
+
+.guide-gate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.guide-gate-num {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  color: var(--muted);
+}
+
+.guide-gate-card h3 {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.guide-gate-summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: #273c47;
+  line-height: 1.6;
+}
+
+.guide-gate-detail {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--muted);
+  margin-bottom: auto;
+}
+
+/* 트러블슈팅 점검표 */
+.guide-troubleshoot-block {
+  margin-top: 24px;
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+}
+
+.guide-subhead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.guide-subhead h3 {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.guide-subhead p {
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.guide-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.guide-search {
+  min-width: 240px;
+  flex: 0 1 320px;
+  background: #fff;
+}
+
+.guide-search input {
+  flex: 1;
+  width: 100%;
+  font-size: 12px;
+}
+
+.guide-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+
+.guide-clear-btn:hover {
+  background: #eef2f4;
+}
+
+.guide-troubleshoot-list {
+  display: grid;
+  gap: 10px;
+}
+
+.guide-ts-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.25fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #fafcfd;
+}
+
+.guide-ts-symptom {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.guide-ts-symptom strong {
+  font-size: 13px;
+  color: var(--navy);
+  line-height: 1.5;
+}
+
+.guide-ts-action {
+  font-size: 12px;
+  line-height: 1.65;
+  color: #465965;
+  min-width: 0;
+}
+
+.guide-ts-link {
+  justify-self: end;
+}
+
+.guide-empty-inline {
+  padding: 24px 16px;
+  border-radius: 8px;
+  border: 1px dashed #cfd9df;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* 섹션 3: 전체 16개 화면 지도 */
+.guide-screens-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.guide-screen-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #fff;
+  min-width: 0;
+}
+
+.guide-screen-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.guide-route-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #eef3f5;
+  color: #0b695b;
+  font-weight: 600;
+}
+
+.guide-screen-card h3 {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--navy);
+}
+
+.guide-screen-role {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #435661;
+}
+
+.guide-screen-dl {
+  margin: 4px 0 6px;
+  padding-top: 10px;
+  border-top: 1px solid #eef2f4;
+  display: grid;
+  gap: 7px;
+  font-size: 11px;
+}
+
+.guide-screen-dl dt {
+  color: var(--muted);
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.guide-screen-dl dd {
+  margin: 0;
+  color: #31434d;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.guide-screen-cta {
+  margin-top: auto;
+  align-self: flex-start;
+}
+
+/* 섹션 4: 핵심 동작 원리 20% */
+.guide-arch-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.guide-fact-card {
+  padding: 16px 18px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #fafcfd;
+  min-width: 0;
+}
+
+.guide-fact-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #e6f4ef;
+  color: var(--teal);
+  display: grid;
+  place-items: center;
+  margin-bottom: 10px;
+}
+
+.guide-fact-card h3 {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--navy);
+  margin-bottom: 8px;
+}
+
+.guide-fact-card p {
+  font-size: 12px;
+  line-height: 1.75;
+  color: #475a66;
+  overflow-wrap: anywhere;
+}
+
+/* 반응형 브레이크포인트 (가로 오버플로 0px · 모바일 터치 44px+) */
+@media (max-width: 1200px) {
+  .guide-step-selector {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .guide-mutex-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .guide-screens-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .guide-hero {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 22px;
+  }
+  .guide-live-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .guide-step-detail-grid,
+  .guide-gates-grid,
+  .guide-arch-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .guide-ts-row {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: flex-start;
+  }
+  .guide-ts-link {
+    justify-self: start;
+  }
+}
+
+@media (max-width: 700px) {
+  .guide-live-grid,
+  .guide-mutex-grid,
+  .guide-screens-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .guide-step-selector {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .guide-blocker-item {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .guide-banner {
+    flex-direction: column;
+  }
+  .guide-jump-link,
+  .guide-step-btn,
+  .guide-page .tabs button,
+  .guide-page .button.small-button,
+  .guide-card-link {
+    min-height: 44px;
+  }
+  .guide-search {
+    min-width: 0;
+    width: 100%;
+    flex: 1 1 100%;
+  }
+  .guide-step-live-pill {
+    align-items: flex-start;
+  }
+  .guide-step-live-pill small {
+    text-align: left;
+  }
+}
+
+@media (max-width: 360px) {
+  .guide-step-selector {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topbar-guide-link,
+  .guide-jump-link,
+  .guide-step-btn {
+    transition: none;
+  }
+}
