@@ -213,6 +213,8 @@ function isRetryableReadFailure(error: unknown): boolean {
   if (!(error instanceof KisFailure) || error instanceof KisAuthExpired || error instanceof KisNotSent) {
     return false;
   }
+  // 응답 헤더 수신 후 본문 읽기 타임아웃·중단(network + httpStatus 5xx) 포함 모든 네트워크 오류는 재시도 금지
+  if (error.kind === 'network') return false;
   if (error.code && AUTH_DENIED_CODES.has(error.code)) return false;
   if (error.code === 'EGW00201') {
     return error.httpStatus === undefined || error.httpStatus === 200 || (error.httpStatus >= 500 && error.httpStatus <= 503);
@@ -246,6 +248,28 @@ async function within<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> 
   });
   try { return await Promise.race([promise, cancelled]); }
   finally { signal.removeEventListener('abort', abort); }
+}
+
+/**
+ * 지정 시간(ms)만큼 대기하며 `AbortSignal` 중단 시 타이머(`clearTimeout`)와 리스너를 즉시 정리한다.
+ */
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    let onAbort: (() => void) | undefined;
+    const timer = setTimeout(() => {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
 }
 export const koreaDate = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date()).replaceAll('-', '');
 export const koreaTime = () => new Date(Date.now() + 9 * 3_600_000).toISOString().slice(11, 19).replaceAll(':', '');
@@ -333,11 +357,18 @@ export class KisClient {
     this.baseOrigin = assertPaperKisRestEndpoint(baseUrl);
     const defaultMin = spacing === 0 ? 0 : DEFAULT_RETRY_BACKOFF_MIN_MS;
     const defaultMax = spacing === 0 ? 0 : DEFAULT_RETRY_BACKOFF_MAX_MS;
-    const rawMin = options.retryBackoffMinMs ?? defaultMin;
-    const rawMax = options.retryBackoffMaxMs ?? Math.max(defaultMax, rawMin);
+    const rawMin = typeof options.retryBackoffMinMs === 'number' && Number.isFinite(options.retryBackoffMinMs)
+      ? options.retryBackoffMinMs
+      : defaultMin;
+    const rawMax = typeof options.retryBackoffMaxMs === 'number' && Number.isFinite(options.retryBackoffMaxMs)
+      ? options.retryBackoffMaxMs
+      : Math.max(defaultMax, rawMin);
     this.retryBackoffMinMs = Math.max(0, Math.floor(rawMin));
     this.retryBackoffMaxMs = Math.max(this.retryBackoffMinMs, Math.floor(rawMax));
-    const rawCooldown = options.rateLimitCooldownMs ?? (spacing === 0 ? 0 : DEFAULT_RATE_LIMIT_COOLDOWN_MS);
+    const defaultCooldown = spacing === 0 ? 0 : DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+    const rawCooldown = typeof options.rateLimitCooldownMs === 'number' && Number.isFinite(options.rateLimitCooldownMs)
+      ? options.rateLimitCooldownMs
+      : defaultCooldown;
     this.rateLimitCooldownMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(0, Math.floor(rawCooldown)));
     this.random = options.random ?? Math.random;
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
@@ -522,7 +553,7 @@ export class KisClient {
     if (this.pending >= 30) throw new KisNotSent('KIS 요청 대기가 많습니다. 잠시 후 다시 확인하세요.', 'rate-limit');
     this.pending++;
     const job = this.queue.catch(() => {}).then(async () => {
-      for (let wait = this.minimumRequestWaitMs(); wait > 0; wait = this.minimumRequestWaitMs()) await within(new Promise(resolve => setTimeout(resolve, wait)), signal);
+      for (let wait = this.minimumRequestWaitMs(); wait > 0; wait = this.minimumRequestWaitMs()) await sleepWithSignal(wait, signal);
       signal?.throwIfAborted();
       let requestSignal: AbortSignal | undefined;
       const checkRequestWindow = () => {
@@ -725,7 +756,7 @@ export class KisClient {
           const backoffMs = this.computeRetryBackoffMs();
           if (backoffMs > 0) {
             const boundedBackoff = Math.min(backoffMs, Math.max(1, Math.floor(remainingDeadline)));
-            await within(new Promise<void>(resolve => setTimeout(resolve, boundedBackoff)), signal);
+            await sleepWithSignal(boundedBackoff, signal);
           }
           signal?.throwIfAborted();
           continue;

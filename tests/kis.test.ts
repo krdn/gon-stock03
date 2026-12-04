@@ -1055,9 +1055,12 @@ test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 
   let now = 0;
   const starts: number[] = [];
   const sleeps: number[] = [];
-  t.mock.method(globalThis, 'setTimeout', (callback: () => void, delay: number) => {
+  let onTimeout = (delay: number) => {
     sleeps.push(delay);
     now += Math.max(0, delay);
+  };
+  t.mock.method(globalThis, 'setTimeout', (callback: () => void, delay: number) => {
+    onTimeout(delay);
     queueMicrotask(callback);
   });
 
@@ -1112,6 +1115,9 @@ test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 
   // POST 요청(무재시도)에서 EGW00201 수신 시에도 직후 대기 GET 요청에 동적 쿨다운(상한 2500ms 캡)이 적용되고 성공 시 해제된다
   let postNow = 0;
   const postStarts: number[] = [];
+  onTimeout = (delay: number) => {
+    postNow += Math.max(0, delay);
+  };
   const cappedClient = new KisClient(
     credentials,
     async url => {
@@ -1133,10 +1139,6 @@ test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 
       monotonicNow: () => postNow,
     },
   );
-  t.mock.method(globalThis, 'setTimeout', (callback: () => void, delay: number) => {
-    postNow += Math.max(0, delay);
-    queueMicrotask(callback);
-  });
   await assert.rejects(
     cappedClient.submit({ code: '005930', side: 'buy', qty: 1, price: 70000, requestId: randomUUID() }),
     KisFailure,
@@ -1146,6 +1148,143 @@ test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 
   assert.equal(cappedClient.currentDynamicCooldownMs(), 0);
   assert.equal(postStarts.length, 3);
   assert.equal(postStarts[2] - postStarts[1], 100 + MAX_RATE_LIMIT_COOLDOWN_MS);
+});
+
+test('R2 Minor #1·#3: GET 5xx 헤더 수신 후 본문 읽기 타임아웃/중단 시 무재시도(fetch 1회)이고 NaN 옵션·abort clearTimeout을 방어한다', async t => {
+  // 1) GET HTTP 500 헤더 수신 후 response.text()에서 TimeoutError 발생 -> network 오류이므로 재시도 금지(fetch 1회)
+  let bodyFailCalls = 0;
+  const bodyFailClient = new KisClient(
+    credentials,
+    async url => {
+      if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok', expires_in: 86400 });
+      bodyFailCalls++;
+      const brokenStream = new ReadableStream({
+        start(controller) {
+          controller.error(new DOMException('body read timed out', 'TimeoutError'));
+        },
+      });
+      return new Response(brokenStream, { status: 500 });
+    },
+    0,
+  );
+  await assert.rejects(bodyFailClient.quote('005930', true), (err: unknown) => {
+    assert.ok(err instanceof KisFailure);
+    assert.equal(err.kind, 'network');
+    assert.equal(err.httpStatus, 500);
+    return true;
+  });
+  assert.equal(bodyFailCalls, 1, 'GET 5xx 본문 읽기 타임아웃/중단은 절대 재시도하지 않아야 합니다');
+
+  // 2) 생성자 숫자 옵션에 NaN / Infinity가 들어와도 minimumRequestWaitMs 및 쿨다운이 NaN으로 깨지지 않는다
+  const nanClient = new KisClient(
+    credentials,
+    async url => {
+      if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok', expires_in: 86400 });
+      return Response.json({ rt_cd: '1', msg_cd: 'EGW00201', msg1: '초당 거래건수 초과' }, { status: 500 });
+    },
+    1100,
+    undefined,
+    Date.now,
+    {
+      retryBackoffMinMs: Number.NaN,
+      retryBackoffMaxMs: Number.POSITIVE_INFINITY,
+      rateLimitCooldownMs: Number.NaN,
+    },
+  );
+  assert.equal(Number.isFinite(nanClient.minimumRequestWaitMs()), true);
+  assert.equal(nanClient.currentDynamicCooldownMs(), 0);
+
+  // 3) 백오프 중 외부 AbortSignal(balanceSeconds)이 중단되면 대기 타이머를 clearTimeout으로 정리한다
+  let clearedCount = 0;
+  const origClearTimeout = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'clearTimeout', (id: ReturnType<typeof setTimeout>) => {
+    clearedCount++;
+    return origClearTimeout(id);
+  });
+  let abortCalls = 0;
+  const abortClient = new KisClient(
+    credentials,
+    async url => {
+      if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok', expires_in: 86400 });
+      abortCalls++;
+      return Response.json({ rt_cd: '1', msg_cd: 'OPSQ0002', msg1: 'transient 500' }, { status: 500 });
+    },
+    0,
+    undefined,
+    Date.now,
+    { retryBackoffMinMs: 10_000, retryBackoffMaxMs: 10_000 },
+  );
+  abortClient.configureTiming({ requestSeconds: 15, balanceSeconds: 0.03, extraSpacingMs: 0 });
+  await assert.rejects(abortClient.balance(), /제한시간/);
+  assert.equal(abortCalls, 1);
+  assert.ok(clearedCount >= 2, 'abort 시 balance 타이머와 백오프 타이머가 모두 clearTimeout으로 정리되어야 합니다');
+});
+
+test('R2 Minor #3: POST 요청은 네트워크 예외·fetch 타임아웃·본문 읽기 실패·HTTP 401에서도 fetch가 정확히 1회만 호출된다', async () => {
+  const brokenBodyResponse = (status: number) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.error(new Error('stream aborted'));
+        },
+      }),
+      { status },
+    );
+
+  const scenarios: { name: string; run: () => Promise<Response> }[] = [
+    { name: '네트워크 예외', run: async () => { throw new TypeError('fetch failed'); } },
+    { name: 'fetch 타임아웃', run: async () => { throw new DOMException('request timeout', 'TimeoutError'); } },
+    { name: '본문 읽기 실패(500)', run: async () => brokenBodyResponse(500) },
+    { name: 'HTTP 401', run: async () => new Response('unauthorized', { status: 401 }) },
+  ];
+
+  for (const scenario of scenarios) {
+    // 1) POST order-cash
+    let orderCalls = 0;
+    const orderClient = new KisClient(credentials, async url => {
+      if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok', expires_in: 86400 });
+      if (String(url).endsWith('/order-cash')) { orderCalls++; return scenario.run(); }
+      throw new Error(`unexpected ${String(url)}`);
+    }, 0);
+    await assert.rejects(
+      orderClient.submit({ code: '005930', side: 'buy', qty: 1, price: 70000, requestId: randomUUID() }),
+      KisFailure,
+      `order-cash ${scenario.name}`,
+    );
+    assert.equal(orderCalls, 1, `order-cash ${scenario.name}은 절대 무재시도(정확히 1회)`);
+
+    // 2) POST order-rvsecncl
+    let cancelCalls = 0;
+    const cancelClient = new KisClient(credentials, async url => {
+      if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok', expires_in: 86400 });
+      if (String(url).endsWith('/order-rvsecncl')) { cancelCalls++; return scenario.run(); }
+      throw new Error(`unexpected ${String(url)}`);
+    }, 0);
+    await assert.rejects(
+      cancelClient.cancelAll('0000000001', '12345', () => {}),
+      KisFailure,
+      `order-rvsecncl ${scenario.name}`,
+    );
+    assert.equal(cancelCalls, 1, `order-rvsecncl ${scenario.name}은 절대 무재시도(정확히 1회)`);
+
+    // 3) POST /oauth2/tokenP
+    let tokenCalls = 0;
+    const tokenClient = new KisClient(credentials, async url => {
+      if (String(url).endsWith('/tokenP')) { tokenCalls++; return scenario.run(); }
+      throw new Error(`unexpected ${String(url)}`);
+    }, 0);
+    await assert.rejects(tokenClient.balance(), KisFailure, `tokenP ${scenario.name}`);
+    assert.equal(tokenCalls, 1, `tokenP ${scenario.name}은 절대 무재시도(정확히 1회)`);
+
+    // 4) POST /oauth2/Approval
+    let approvalCalls = 0;
+    const approvalClient = new KisClient(credentials, async url => {
+      if (String(url).endsWith('/oauth2/Approval')) { approvalCalls++; return scenario.run(); }
+      throw new Error(`unexpected ${String(url)}`);
+    }, 0);
+    await assert.rejects(approvalClient.issueApprovalKey(), KisFailure, `Approval ${scenario.name}`);
+    assert.equal(approvalCalls, 1, `Approval ${scenario.name}은 절대 무재시도(정확히 1회)`);
+  }
 });
 
 

@@ -349,3 +349,108 @@ test('P1: POST /api/kis/order 사전 잔고 조회 HTTP 500 및 로컬 차단 �
   }
 });
 
+test('R2 Minor #2·#3: 전송 이후 order-cash HTTP 500·네트워크 실패는 원장 unknown 유지 및 미전송 오표기 0건이고, stage 없는 오류는 전송 여부 미확인으로 표기한다', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { formatKisOrderBlockDetail } = await import('../server/http.ts');
+  const { KisFailure } = await import('../server/kis.ts');
+  const { stateSnapshotSchema } = await import('../shared/contracts.ts');
+
+  for (const dispatchMode of ['http-500', 'network-error'] as const) {
+    const store = new Store(':memory:');
+    const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+    let orderPostCalls = 0;
+    const kis = new KisClient(
+      { key: 'fixture-key', secret: 'fixture-secret', account: '50123456', product: '01' },
+      async url => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+        if (u.includes('/inquire-balance')) {
+          return Response.json({ rt_cd: '0', output1: [], output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000' }] });
+        }
+        if (u.includes('/inquire-daily-ccld')) return Response.json({ rt_cd: '0', output1: [] });
+        if (u.includes('/inquire-price')) {
+          return Response.json({
+            rt_cd: '0',
+            output: { stck_prpr: '70000', prdy_ctrt: '1.0', stck_mxpr: '91000', stck_llam: '49000', aspr_unit: '100', temp_stop_yn: 'N' },
+          });
+        }
+        if (u.includes('/inquire-psbl-order')) {
+          return Response.json({ rt_cd: '0', output: { nrcvb_buy_qty: '100', nrcvb_buy_amt: '10000000', ord_psbl_cash: '10000000' } });
+        }
+        if (u.includes('/order-cash')) {
+          orderPostCalls++;
+          if (dispatchMode === 'http-500') {
+            return Response.json({ rt_cd: '1', msg_cd: 'OPSQ0002', msg1: 'internal error' }, { status: 500 });
+          }
+          throw new Error('network timeout after broker received');
+        }
+        return Response.json({ rt_cd: '0' });
+      },
+      0,
+    );
+    const { url: baseUrl, close } = await startTestServer(store, kis);
+    try {
+      const reqId = randomUUID();
+      const res = await fetch(`${baseUrl}/api/kis/order`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 70000, requestId: reqId }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.order.status, 'unknown', `${dispatchMode}: 전송 이후 실패는 unknown으로 기록되어야 합니다`);
+      assert.equal(orderPostCalls, 1, `${dispatchMode}: order-cash POST는 정확히 1회만 호출`);
+
+      const ledger = store.paperOrders();
+      assert.equal(ledger.length, 1);
+      assert.equal(ledger[0].requestId, reqId);
+      assert.equal(ledger[0].status, 'unknown');
+
+      const state = stateSnapshotSchema.parse(await (await fetch(`${baseUrl}/api/state`)).json());
+      const reqEvents = state.events.filter(e => e.requestId === reqId);
+      assert.ok(reqEvents.length >= 1);
+      for (const ev of reqEvents) {
+        assert.doesNotMatch(ev.detail, /전송되지 않았습니다/, `${dispatchMode}: 전송 이후 이벤트에 미전송 오표기 금지`);
+        if (ev.title !== 'KIS 주문 전송 시작') {
+          assert.doesNotMatch(ev.detail, /미전송/, `${dispatchMode}: 응답 이벤트에 미전송 오표기 금지`);
+        }
+      }
+    } finally {
+      await close();
+      store.close();
+    }
+  }
+
+  // formatKisOrderBlockDetail 직접 검증: order-cash/order-rvsecncl, stage 없는 KisFailure, 일반 Error/TypeError
+  const dummyKis = new KisClient({ key: 'fixture-key', secret: 'fixture-secret', account: '50123456', product: '01' }, undefined, 0);
+  const uncertainCases: { label: string; error: unknown }[] = [
+    {
+      label: 'order-cash KisFailure',
+      error: new KisFailure('HTTP 500', 'upstream', { httpStatus: 500, code: 'OPSQ0002', endpoint: '/uapi/domestic-stock/v1/trading/order-cash' }),
+    },
+    {
+      label: 'order-rvsecncl KisFailure',
+      error: new KisFailure('HTTP 502', 'upstream', { httpStatus: 502, endpoint: '/uapi/domestic-stock/v1/trading/order-rvsecncl' }),
+    },
+    {
+      label: 'stage 없는 KisFailure',
+      error: new KisFailure('network error', 'network', { endpoint: '/uapi/domestic-stock/v1/trading/unknown-path' }),
+    },
+    {
+      label: '일반 Error 폴백',
+      error: new Error('unexpected internal state'),
+    },
+    {
+      label: '비-KIS 내부 TypeError',
+      error: new TypeError("Cannot read properties of undefined (reading 'secretInternalField')"),
+    },
+  ];
+  for (const row of uncertainCases) {
+    const detail = formatKisOrderBlockDetail(row.error, dummyKis);
+    assert.match(detail, /전송 여부 미확인/, `${row.label}: 전송 여부 미확인 표기 필수`);
+    assert.doesNotMatch(detail, /전송되지 않았습니다|미전송/, `${row.label}: 미전송 단정 금지`);
+    assert.ok(!detail.includes('secretInternalField'), `${row.label}: 내부 런타임 오류 원문 노출 금지`);
+    assert.ok(!detail.includes('Cannot read properties'), `${row.label}: 내부 TypeError 원문 노출 금지`);
+  }
+});
+
