@@ -209,7 +209,15 @@ export const dataStatusSchema = z.object({
   observedAt: z.iso.datetime().nullable(), lastSuccessAt: z.iso.datetime().nullable(),
   staleAfterMs: z.number().positive(), complete: z.boolean(), error: z.string().nullable(), pages: z.number().int().nonnegative(),
 });
-const connectionFailureSchema = z.object({ kind: z.enum(['missing', 'invalid', 'expired', 'permission', 'rate-limit', 'network', 'upstream', 'contract', 'rejected']), message: z.string() });
+const connectionFailureSchema = z.object({
+  kind: z.enum(['missing', 'invalid', 'expired', 'permission', 'rate-limit', 'network', 'upstream', 'contract', 'rejected']),
+  message: z.string(),
+  httpStatus: z.int().min(100).max(599).optional(),
+  code: z.string().max(40).optional(),
+  trId: z.string().max(30).optional(),
+  endpoint: z.string().max(200).optional(),
+  detail: z.string().max(200).optional(),
+});
 export const connectionSchema = z.object({
   balanceSeconds: z.int().min(1).max(600).optional(),
   checkStartedAt: z.iso.datetime().nullable(),

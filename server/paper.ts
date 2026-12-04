@@ -139,6 +139,32 @@ const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => ({ ...lo
 const evidence = (tradeDate: string, orders: BrokerOrder[], connection: ConnectionState): PaperEvidence => ({ observedAt: new Date().toISOString(), tradeDate, orders,
   balance: { cash: connection.balance!.cash, totalEquity: connection.balance!.totalEquity, positions: connection.balance!.positions.map(({ code, qty }) => ({ code, qty })) } });
 
+/** 주문 전송 전 KIS 사전 조회 단계 식별자. */
+export type PaperPreflightStage = 'balance' | 'quote' | 'buying-power' | 'orderbook';
+
+const preflightErrorStage = new WeakMap<object, PaperPreflightStage>();
+
+/**
+ * 주문 사전 조회 단계에서 발생한 예외에 단계 식별자를 비파괴적으로 기록한다.
+ */
+async function runPreflightStep<T>(stage: PaperPreflightStage, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      preflightErrorStage.set(error, stage);
+    }
+    throw error;
+  }
+}
+
+/**
+ * 예외에 기록된 주문 사전 조회 단계 식별자를 조회한다.
+ */
+export function readPaperPreflightStage(error: unknown): PaperPreflightStage | undefined {
+  return error && typeof error === 'object' ? preflightErrorStage.get(error) : undefined;
+}
+
 /** 서버 내부 `PaperAutopilot` 감독자만 주입할 수 있는 위조 불가 실행 토큰. */
 export const AUTOPILOT_SUBMIT_CAPABILITY = Symbol('PaperAutopilotSubmitCapability');
 
@@ -709,7 +735,7 @@ export class PaperBroker {
         throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
       }
       if (this.approval && this.store.read().risk.halted) throw new Error('신규 주문 정지 상태입니다.');
-      const { connection, brokerOrders } = await this.refreshInsideQueue(true); const balance = connection.balance!;
+      const { connection, brokerOrders } = await runPreflightStep('balance', () => this.refreshInsideQueue(true)); const balance = connection.balance!;
       if (autopilot && this.store.read().risk.halted) {
         autopilot.onRiskHalted?.();
         throw new KisNotSent('신규 주문 정지 상태입니다.');
@@ -727,7 +753,7 @@ export class PaperBroker {
         if (ceiling === undefined && input.side === 'buy' && balance.cash - input.price < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 현금 여유가 부족합니다.');
       }
       const quoteStarted = performance.now(), quoteStartedAt = Date.now();
-      let quote = await this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true);
+      let quote = await runPreflightStep('quote', () => this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true));
       runSignalCheck();
       const quoteReceived = performance.now();
       if (ceiling !== undefined) {
@@ -909,7 +935,7 @@ export class PaperBroker {
             throw new KisNotSent('최소 예비현금 비율을 유지하기 위해 신규 매수를 보류합니다.');
           }
         }
-        const power = await this.kis.buyingPower(input.code, market ? (autopilot ? quote.upper : quote.price) : input.price);
+        const power = await runPreflightStep('buying-power', () => this.kis.buyingPower(input.code, market ? (autopilot ? quote.upper : quote.price) : input.price));
         if (this.approval && power.cash - amount < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 미수 없는 현금 여유가 부족합니다.');
         if (input.qty > power.qty || amount > power.cash) {
           if (autopilot) throw new KisNotSent('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
@@ -927,9 +953,9 @@ export class PaperBroker {
         checkAutopilotPre('pre');
         runSignalCheck();
         if (this.kis.currentTimeMs() - Date.parse(quote.receivedAt) > MAX_ORDERBOOK_AGE_MS) {
-          quote = await this.kis.quote(input.code, 'identified');
+          quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
         }
-        freshAutopilotBook = await this.kis.orderbook(input.code, true);
+        freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
         const freshBookCheck = validateOrderbookForExecution({
           orderbook: freshAutopilotBook,
           quote,

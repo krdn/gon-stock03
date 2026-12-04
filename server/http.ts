@@ -33,7 +33,7 @@ import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, r
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { Store } from './store.ts';
-import { PaperBroker, paperCapabilities, type PaperApproval } from './paper.ts';
+import { PaperBroker, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
 import type { StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
@@ -45,6 +45,125 @@ import { createDegradedResearchMount, createResearchMount, isResearchSecurityErr
 import { validateStrategyGenome } from '../shared/quant/genome.ts';
 import { AutopilotHttpError, PaperAutopilot } from './autopilot/service.ts';
 import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
+
+const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
+  missing: 'KIS 모의 설정 미주입',
+  invalid: 'KIS 모의 설정 형식 오류',
+  expired: 'KIS 인증 만료',
+  permission: 'KIS 인증·권한 거부',
+  'rate-limit': 'KIS 호출 한도 초과',
+  network: 'KIS 통신 실패·시간 초과',
+  upstream: 'KIS 외부 서버 오류',
+  contract: 'KIS 응답 계약 불일치',
+  rejected: 'KIS 조회 거부',
+};
+
+const UNSENT_ORDER_SUFFIX = '주문은 KIS로 전송되지 않았습니다.';
+const UNKNOWN_DISPATCH_SUFFIX = '전송 여부 미확인 — 모의 매매 화면에서 원장을 대조하세요.';
+
+/**
+ * `POST /api/kis/order` 차단 시 기록할 `KIS 주문 요청 차단` 이벤트 상세 사유를 생성한다.
+ * - `"주문은 KIS로 전송되지 않았습니다."` 표기는 구조적으로 전송 이전임이 확실한 경우
+ *   (`ZodError`, 본문 파싱 오류, `KisNotSent`, 명시적 사전 조회 `PaperPreflightStage` 태그 오류)에만 한정한다.
+ * - 주문/정정취소 엔드포인트(`order-cash`, `order-rvsecncl`), 사전 조회 단계가 없는 `KisFailure`,
+ *   일반 `Error` 폴백에서는 절대 미전송을 단정하지 않고 원장 대조 필요로 표기하며 내부 런타임 원문을 노출하지 않는다.
+ */
+export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): string {
+  const cleanText = (raw: string, maxLen = 120): string => {
+    const normalized = kis.redactSensitive(raw).replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!normalized) return '';
+    return normalized.length > maxLen ? `${normalized.slice(0, maxLen - 1)}…` : normalized;
+  };
+
+  // 1) 구조적 전송 이전 확정: 입력/본문 스키마 검증 실패
+  if (
+    error instanceof ZodError ||
+    (error instanceof Error && (error.message === '입력 크기 제한을 초과했습니다.' || error.message === '올바른 JSON 입력이 필요합니다.'))
+  ) {
+    return `입력 검증 실패로 주문이 차단되었습니다. 종목·수량·가격·요청 ID 형식을 확인하세요. ${UNSENT_ORDER_SUFFIX}`;
+  }
+
+  // 2) 주문/정정취소 전송 엔드포인트 오류: 절대 미전송 단정 금지
+  const isOrderDispatchEndpoint = (endpoint?: string): boolean =>
+    Boolean(endpoint && (endpoint.endsWith('/order-cash') || endpoint.endsWith('/order-rvsecncl')));
+
+  if (error instanceof KisFailure && !(error instanceof KisNotSent) && isOrderDispatchEndpoint(error.endpoint)) {
+    const parts = [KIS_FAILURE_KIND_LABELS[error.kind]];
+    if (error.httpStatus !== undefined) parts.push(`HTTP ${error.httpStatus}`);
+    if (error.code) parts.push(error.code);
+    return kis.redactSensitive(`KIS 주문 요청 처리 중 오류(${parts.join(', ')})가 발생했습니다. ${UNKNOWN_DISPATCH_SUFFIX}`);
+  }
+
+  // 3) 구조적 전송 이전 확정: 명시적 사전 조회(preflight) 단계 태그가 붙은 오류
+  const stage = readPaperPreflightStage(error);
+  const preflightEndpointLabel = (endpoint?: string): string | undefined => {
+    if (!endpoint) return undefined;
+    if (endpoint.endsWith('/inquire-balance')) return '사전 잔고 조회';
+    if (endpoint.endsWith('/inquire-daily-ccld')) return '사전 계좌·주문 조회';
+    if (endpoint.endsWith('/inquire-price')) return '사전 시세 조회';
+    if (endpoint.endsWith('/inquire-psbl-order')) return '사전 주문가능금액 조회';
+    if (endpoint.endsWith('/inquire-asking-price-exp-ccn')) return '사전 호가 조회';
+    if (endpoint.endsWith('/tokenP')) return '사전 인증 토큰 발급';
+    return undefined;
+  };
+  const stageLabel =
+    stage === 'balance'
+      ? ((error instanceof KisFailure ? preflightEndpointLabel(error.endpoint) : undefined) ?? '사전 잔고·계좌 조회')
+      : stage === 'quote'
+        ? '사전 시세 조회'
+        : stage === 'buying-power'
+          ? '사전 주문가능금액 조회'
+          : stage === 'orderbook'
+            ? '사전 호가 조회'
+            : undefined;
+
+  if (stageLabel) {
+    if (error instanceof KisFailure) {
+      const parts = [KIS_FAILURE_KIND_LABELS[error.kind]];
+      if (error.httpStatus !== undefined) parts.push(`HTTP ${error.httpStatus}`);
+      if (error.code) parts.push(error.code);
+      return kis.redactSensitive(`${stageLabel} 실패(${parts.join(', ')})로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`);
+    }
+    const isInternalRuntimeError =
+      error instanceof TypeError ||
+      error instanceof RangeError ||
+      error instanceof ReferenceError ||
+      error instanceof SyntaxError;
+    const reason = error instanceof Error && !isInternalRuntimeError ? cleanText(error.message) : '';
+    const suffix = reason ? `(${reason})` : '';
+    return kis.redactSensitive(`${stageLabel} 실패${suffix}로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`);
+  }
+
+  // 4) 구조적 전송 이전 확정: KisNotSent (로컬 승인·위험 한도·시세·원장 검증 차단)
+  if (error instanceof KisNotSent) {
+    const rawReason = cleanText(error.message);
+    if (!rawReason) {
+      return `사전 검증 차단으로 주문이 거부되었습니다. ${UNSENT_ORDER_SUFFIX}`;
+    }
+    const category =
+      /긴급정지|신규 주문 정지|손실 한도|주문 한도|투자 한도|수량.*한도|위험 설정/.test(rawReason)
+        ? '위험 한도 차단'
+        : /승인|계약|시간창|특별 개장일|달력 스냅샷/.test(rawReason)
+          ? '승인·실행 조건 차단'
+          : /시세|거래정지|가격 제한|호가|지연|신선도/.test(rawReason)
+            ? '시세·종목 검증 차단'
+            : /응답 불명|원장|기록 한도|미체결|중복|동일 요청 ID|보유 수량|매수 가능|매도 가능|현금 여유/.test(rawReason)
+              ? '원장·잔고 검증 차단'
+              : '사전 검증 차단';
+    return kis.redactSensitive(`${category}(${rawReason}). ${UNSENT_ORDER_SUFFIX}`);
+  }
+
+  // 5) 사전 조회 단계 태그 없는 KisFailure (!KisNotSent): 전송 여부 미확인
+  if (error instanceof KisFailure) {
+    const parts = [KIS_FAILURE_KIND_LABELS[error.kind]];
+    if (error.httpStatus !== undefined) parts.push(`HTTP ${error.httpStatus}`);
+    if (error.code) parts.push(error.code);
+    return kis.redactSensitive(`KIS 요청 처리 중 오류(${parts.join(', ')})로 주문 처리가 중단되었습니다. ${UNKNOWN_DISPATCH_SUFFIX}`);
+  }
+
+  // 6) 일반 Error / 비-KIS 내부 런타임 오류 폴백: 미전송 단정 금지 + 내부 원문 비노출
+  return `주문 처리 중 확인이 필요한 오류가 발생했습니다. ${UNKNOWN_DISPATCH_SUFFIX}`;
+}
 
 async function body(req: IncomingMessage, limit = 16384) {
   const chunks: Buffer[] = []; let size = 0;
@@ -786,7 +905,23 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       if (path === '/api/kis/check' || ['/api/kis/order', '/api/kis/orders', '/api/kis/recovery/inspect', '/api/kis/recovery/confirm', '/api/kis/cancel', '/api/kis/revise', '/api/kis/cancel-probe'].includes(path)) {
         try { store.update(state => {
           if (path === '/api/kis/check') recordConnection(state, kis.connection(), error instanceof KisFailure ? error.kind : null);
-          else recordKisEvent(state, path.endsWith('/cancel-probe') ? 'KIS 한정 취소 요청 차단' : path.endsWith('/cancel') || path.endsWith('/revise') ? 'KIS 정정·취소 요청 차단' : path.endsWith('/inspect') ? 'KIS 불명 복구 조회 차단' : path.endsWith('/confirm') ? 'KIS 불명 복구 확인 차단' : path.endsWith('/orders') ? 'KIS 주문 대조 실패' : 'KIS 주문 요청 차단', '입력·승인·위험 한도 또는 조회 검증을 통과하지 못했습니다. 모의 매매 화면에서 원장과 제한을 확인하세요.', 'paper', eventRequestId);
+          else {
+            const title = path.endsWith('/cancel-probe')
+              ? 'KIS 한정 취소 요청 차단'
+              : path.endsWith('/cancel') || path.endsWith('/revise')
+                ? 'KIS 정정·취소 요청 차단'
+                : path.endsWith('/inspect')
+                  ? 'KIS 불명 복구 조회 차단'
+                  : path.endsWith('/confirm')
+                    ? 'KIS 불명 복구 확인 차단'
+                    : path.endsWith('/orders')
+                      ? 'KIS 주문 대조 실패'
+                      : 'KIS 주문 요청 차단';
+            const detail = path === '/api/kis/order'
+              ? formatKisOrderBlockDetail(error, kis)
+              : '입력·승인·위험 한도 또는 조회 검증을 통과하지 못했습니다. 모의 매매 화면에서 원장과 제한을 확인하세요.';
+            recordKisEvent(state, title, detail, 'paper', eventRequestId);
+          }
         }); } catch { json(res, 500, { error: storageErrorMessage }); return; }
       }
       const message = error instanceof ZodError ? '입력값을 확인하세요. 범위·필수 항목 또는 단기/장기 기간이 올바르지 않습니다.' : error instanceof Error ? error.message : '요청 처리에 실패했습니다.';
