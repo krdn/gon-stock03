@@ -184,8 +184,12 @@ export function mergeBrokerOrderSnapshots(
     `${r.date}:${normalizeId(r.organization)}:${normalizeId(r.brokerId)}`;
 
   const combineTwo = (earlier: BrokerOrder, later: BrokerOrder): BrokerOrder => {
+    const headerConflict =
+      earlier.qty !== later.qty || earlier.side !== later.side || earlier.code !== later.code;
     const eitherInconsistent =
-      earlier.quantityInconsistent === true || later.quantityInconsistent === true;
+      headerConflict ||
+      earlier.quantityInconsistent === true ||
+      later.quantityInconsistent === true;
     if (eitherInconsistent) {
       const clean =
         later.quantityInconsistent !== true
@@ -218,17 +222,23 @@ export function mergeBrokerOrderSnapshots(
           ? secondary.fillAmount
           : undefined;
     const confirmedCancelQty =
-      primary.confirmedCancelQty !== undefined
-        ? primary.confirmedCancelQty
-        : sameFillRem
-          ? secondary.confirmedCancelQty
-          : undefined;
+      sameFillRem &&
+      primary.confirmedCancelQty !== undefined &&
+      secondary.confirmedCancelQty !== undefined
+        ? Math.max(primary.confirmedCancelQty, secondary.confirmedCancelQty)
+        : primary.confirmedCancelQty !== undefined
+          ? primary.confirmedCancelQty
+          : sameFillRem
+            ? secondary.confirmedCancelQty
+            : undefined;
     const rejectedQty =
-      primary.rejectedQty !== undefined
-        ? primary.rejectedQty
-        : sameFillRem
-          ? secondary.rejectedQty
-          : undefined;
+      sameFillRem && primary.rejectedQty !== undefined && secondary.rejectedQty !== undefined
+        ? Math.max(primary.rejectedQty, secondary.rejectedQty)
+        : primary.rejectedQty !== undefined
+          ? primary.rejectedQty
+          : sameFillRem
+            ? secondary.rejectedQty
+            : undefined;
     const orderTime = primary.orderTime ?? secondary.orderTime;
     const cancelled = primary.cancelled || (sameFillRem && secondary.cancelled);
 
@@ -240,7 +250,7 @@ export function mergeBrokerOrderSnapshots(
       ...base
     } = primary;
 
-    return {
+    const mergedCandidate: BrokerOrder = {
       ...base,
       cancelled,
       ...(fillAmount !== undefined ? { fillAmount } : {}),
@@ -248,6 +258,59 @@ export function mergeBrokerOrderSnapshots(
       ...(rejectedQty !== undefined ? { rejectedQty } : {}),
       ...(orderTime !== undefined ? { orderTime } : {}),
     };
+
+    const sumWithExtras =
+      mergedCandidate.filled +
+      mergedCandidate.remaining +
+      (mergedCandidate.confirmedCancelQty ?? 0) +
+      (mergedCandidate.rejectedQty ?? 0);
+    const maxFilledAcross = Math.max(earlier.filled, later.filled);
+    const maxCancelAcross = Math.max(
+      earlier.confirmedCancelQty ?? 0,
+      later.confirmedCancelQty ?? 0,
+    );
+    const maxRejectAcross = Math.max(earlier.rejectedQty ?? 0, later.rejectedQty ?? 0);
+    const baseQtyOverflow = mergedCandidate.filled + mergedCandidate.remaining > mergedCandidate.qty;
+    const crossSnapshotOverflow =
+      maxFilledAcross + maxCancelAcross + maxRejectAcross > mergedCandidate.qty;
+    const openOrderMismatch =
+      mergedCandidate.remaining > 0 && sumWithExtras !== mergedCandidate.qty;
+    const settledPartialMismatch =
+      mergedCandidate.remaining === 0 &&
+      mergedCandidate.filled < mergedCandidate.qty &&
+      ((mergedCandidate.cancelled &&
+        mergedCandidate.confirmedCancelQty !== undefined &&
+        sumWithExtras !== mergedCandidate.qty) ||
+        (((mergedCandidate.confirmedCancelQty ?? 0) > 0 ||
+          (mergedCandidate.rejectedQty ?? 0) > 0) &&
+          sumWithExtras !== mergedCandidate.qty));
+    const zeroFillWithAmount =
+      mergedCandidate.filled === 0 &&
+      mergedCandidate.fillAmount !== undefined &&
+      mergedCandidate.fillAmount > 0;
+    const fillAmountConflict =
+      sameFillRem &&
+      earlier.fillAmount !== undefined &&
+      later.fillAmount !== undefined &&
+      earlier.fillAmount !== later.fillAmount;
+
+    if (
+      baseQtyOverflow ||
+      sumWithExtras > mergedCandidate.qty ||
+      crossSnapshotOverflow ||
+      openOrderMismatch ||
+      settledPartialMismatch ||
+      zeroFillWithAmount ||
+      fillAmountConflict
+    ) {
+      return {
+        ...mergedCandidate,
+        quantityInconsistent: true,
+        cancelled: false,
+      };
+    }
+
+    return mergedCandidate;
   };
 
   for (const r of earlierRows) {

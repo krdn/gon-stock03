@@ -1222,14 +1222,21 @@ export class PaperAutopilot {
           }
         }
       } else {
-        const netUnsealedApShares =
-          fillSnap.unsealedBuyFilledTotal - fillSnap.sellsAfterUnsealedBuyTotal;
+        const { nextManagedQty: unsealedManagedQty, hasNewApBuy: hasUnsealedApBuy } =
+          this.store.computeNextAutopilotManagedQty({
+            heldQty,
+            priorAccountQty: 0,
+            baseManagedQty: 0,
+            priorSellFills: {},
+            priorApBuyFills: {},
+            fillSnap,
+          });
         if (explicitlyAdopted) {
           managedByAutopilot = heldQty > 0;
           nextManagedQty = heldQty;
-        } else if (netUnsealedApShares > 0) {
-          // 실제 Autopilot 매수 체결(filled > 0)이 확인된 순수량만 관리 수량으로 인정 (미체결 filled===0으로 외부 보유 오인수 금지!)
-          nextManagedQty = Math.min(heldQty, netUnsealedApShares);
+        } else if (hasUnsealedApBuy && unsealedManagedQty > 0) {
+          // 실제 Autopilot 매수 체결(filled > 0)이 확인되고 동일일 Fail-Closed 차감 후에도 생존한 순수량만 관리 수량으로 인정
+          nextManagedQty = Math.min(heldQty, unsealedManagedQty);
           managedByAutopilot = nextManagedQty > 0;
         } else {
           managedByAutopilot = false;
@@ -1838,9 +1845,12 @@ export class PaperAutopilot {
               day,
               nowIso,
               managedByAutopilot: pos.managedByAutopilot,
+              managedQty: pos.managedQty,
             }),
           );
-          this.store.replaceAutopilotPositions(account, refreshedPositions);
+          this.store.replaceAutopilotPositions(account, refreshedPositions, {
+            preserveAllTracking: true,
+          });
         }
         this.reclampSignalBookForPolicy(account, day, updated.policy, nowIso);
       }

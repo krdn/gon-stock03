@@ -5384,10 +5384,10 @@ test('[R7-B1] 전일(D-1) 마지막 관측(관리 1주) 이후 전일 장마감 
 });
 
 // ============================================================================
-// 28. [R7-M1] ord_tmd 시각 파싱 활용 및 시각 없는 브로커 매도의 Fail-Closed 순서 결정
+// 28. [R7-M1] ord_tmd 메타데이터 보존 및 동일 거래일 브로커 매도 Fail-Closed 하한
 // ============================================================================
 
-test('[R7-M1] dailyOrders의 ord_tmd 시각을 보존해 시간순 적용하며(혼합2주 선매도 09:10 후 자체매수 09:15 -> managedQty=1), 시각 없는 모호한 브로커 매도는 Fail-Closed(managedQty=0)로 처리한다', async (t) => {
+test('[R7-M1] dailyOrders는 ord_tmd 시각 메타데이터를 보존하되, 동일 거래일 내 브로커 매도는 ord_tmd 체결순을 가정하지 않고 Fail-Closed 하한(max(0, managed+apBuy-sell))을 적용한다', async (t) => {
   const h = createPhase0Harness({
     t,
     initialNow: Date.parse('2026-12-03T10:00:00+09:00'),
@@ -5403,9 +5403,9 @@ test('[R7-M1] dailyOrders의 ord_tmd 시각을 보존해 시간순 적용하며(
   const srv = await h.startHttpServer();
   try {
     // 초기 포지션 시드:
-    // - 005930 (시각 없는 브로커 매도 + 재매수): priorAcc=1, priorMgd=1 -> Fail-Closed managedQty=0
-    // - 000660 (혼합 보유 + ord_tmd 09:10 선매도 후 09:15 자체매수): priorAcc=2(관리 1 + 외부 1), priorMgd=1 -> managedQty=1
-    // - 035420 (ord_tmd 시각 있는 브로커 매도): priorAcc=1, priorMgd=1 (이후 외부매수도 함께 섞여 있으나 ord_tmd로 매도 09:05 < 자체매수 09:15 명확!)
+    // - 005930: priorAcc=1, priorMgd=1, apBuy=1, sell=2 -> max(0, 1+1-2) = 0
+    // - 000660: priorAcc=2(관리 1 + 외부 1), priorMgd=1, apBuy=1, sell=2(ord_tmd=091000) -> 동일일이므로 Fail-Closed 0
+    // - 035420: priorAcc=1, priorMgd=1, apBuy=1, sell=1 -> 순서 무관 1+1-1 = 1 보존!
     const seedPos = (code: string, name: string, qty: number, managedQty: number) => {
       h.store.saveAutopilotPosition(acct, {
         code,
@@ -5596,21 +5596,22 @@ test('[R7-M1] dailyOrders의 ord_tmd 시각을 보존해 시간순 적용하며(
     assert.equal(posX?.managedQty, 0, '케이스 X: priorAcc(1) < sell(2)이므로 자체 매수 이후 매도로 차감되어 managedQty=0이어야 한다');
     assert.equal(posX?.managedByAutopilot, false);
 
-    // 케이스 Y: priorAcc=2(관리1+외부1), sell=2(시각없음), autoBuy=1, finalAcc=1 -> managedQty === 1, managedByAutopilot === true
+    // 케이스 Y(동일 거래일): priorAcc=2(관리1+외부1), sell=2(ord_tmd=091000), autoBuy=1, finalAcc=1
+    // KIS ord_tmd는 주문 제출 시각이지 체결 시각이 아니므로 동일일 Fail-Closed 하한 managedQty === 0, managedByAutopilot === false
     const posY = positions.find((p) => p.code === '000660');
     assert.equal(
       posY?.managedQty,
-      1,
-      '케이스 Y: 혼합 보유 2주 전량 매도 후 자체 매수 1주가 남은 수량 보존 케이스에서는 managedQty=1이어야 한다',
+      0,
+      '케이스 Y: 동일 거래일 내 혼합 보유 매도 2주 + 자체 매수 1주는 ord_tmd로 체결순 증명이 불가하므로 Fail-Closed managedQty=0이어야 한다',
     );
-    assert.equal(posY?.managedByAutopilot, true);
+    assert.equal(posY?.managedByAutopilot, false);
 
-    // ord_tmd 시각 있는 브로커 매도(09:05) -> 자체 매수(09:15) -> 외부 매수(09:30): 자체 매수 1주 정확히 보존!
+    // 035420: priorMgd=1, autoBuy=1, sell=1 -> 순서 무관하게 1 + 1 - 1 = 1 보존!
     const posTimed = positions.find((p) => p.code === '035420');
     assert.equal(
       posTimed?.managedQty,
       1,
-      'ord_tmd 시각이 있는 브로커 매도(09:05)는 이후 자체 매수(09:15)를 차감하지 않고 정확한 시각순으로 적용되어야 한다',
+      '관리 1주 + 자체 매수 1주 - 매도 1주는 체결 순서와 무관하게 managedQty=1이 보존되어야 한다',
     );
     assert.equal(posTimed?.managedByAutopilot, true);
   } finally {
@@ -6025,10 +6026,10 @@ test('[R8-B1] (a) 11-18 관측 후 12-04 재개(14일 조회 창 초과 공백) 
 });
 
 // ============================================================================
-// 32. [R8-B2] 시각(ord_tmd) 명시 vs 시각 누락 브로커 매도의 순서 모호성 Fail-Closed
+// 32. [R8-B2] 전일 매도 후 익일 자체 매수(거래일 순 보존) vs 동일일 무시각 매도(Fail-Closed 하한)
 // ============================================================================
 
-test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1주 → 최종 1주에서 (a) ord_tmd로 선행 매도(09:10->10:00)가 입증되면 managedQty=1을 보존하고, (b) ord_tmd 누락으로 순서가 모호하면 Fail-Closed 하한 managedQty=0을 선택한다', async (t) => {
+test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1주 → 최종 1주에서 (a) 전일(2026-12-02) 매도 후 당일(2026-12-03) 자체매수면 managedQty=1을 보존하고, (b) 당일 ord_tmd 누락 매도면 Fail-Closed 하한 managedQty=0을 선택한다', async (t) => {
   const h = createPhase0Harness({
     t,
     initialNow: Date.parse('2026-12-03T10:05:00+09:00'),
@@ -6042,7 +6043,7 @@ test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1�
 
   const srv = await h.startHttpServer();
   try {
-    // 두 종목 모두 직전 상태: 혼합 2주 보유(관리 1주 + 외부 1주 -> qty=2, managedQty=1)
+    // 두 종목 모두 직전 상태(2026-12-02): 혼합 2주 보유(관리 1주 + 외부 1주 -> qty=2, managedQty=1)
     for (const [code, name] of [
       ['005930', '삼성전자'],
       ['000660', 'SK하이닉스'],
@@ -6062,20 +6063,20 @@ test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1�
         effectiveStopPrice: 67_550,
         takeProfitPrice: 75_600,
         distanceToStopPct: 3.62,
-        entryDay: '2026-12-03',
-        carriedOver: false,
+        entryDay: '2026-12-02',
+        carriedOver: true,
         managedByAutopilot: true,
         managedQty: 1,
-        updatedAt: '2026-12-03T00:01:00.000Z',
+        updatedAt: '2026-12-02T05:00:00.000Z',
       });
       h.store['db']
         .prepare(
           `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
-           VALUES (?, ?, 1, '{}', '{}', '2026-12-03T00:01:00.000Z')`,
+           VALUES (?, ?, 1, '{}', '{}', '2026-12-02T05:00:00.000Z')`,
         )
         .run(acct, code);
 
-      // 두 종목 모두 10:00:00 KST(01:00:00.000Z)에 자체 매수 1주 체결
+      // 두 종목 모두 당일(2026-12-03) 10:00:00 KST에 자체 매수 1주 체결
       const reqId = `r8-b2-ap-buy-${code}`;
       const odno = code === '005930' ? '83011' : '83012';
       h.store.reserveAutopilotClaim({
@@ -6087,7 +6088,7 @@ test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1�
         side: 'buy',
         intent: 'entry',
         reservedAmount: 72_000,
-        createdAt: '2026-12-03T01:00:00.000Z', // 10:00:00 KST
+        createdAt: '2026-12-03T01:00:00.000Z',
       });
       h.store.updateAutopilotClaimStatus(reqId, 'filled');
       h.store.savePaper({
@@ -6123,13 +6124,13 @@ test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1�
       });
     }
 
-    // (a) 005930: ord_tmd='091000' 명시된 브로커 매도 2주 (09:10 매도 2주 -> 10:00 자체매수 1주)
-    // (b) 000660: ord_tmd 누락된 브로커 매도 2주 (순서 모호!)
+    // (a) 005930: 전일(20261202) 매도 2주 완결 -> 익일(20261203) 자체매수 1주
+    // (b) 000660: 당일(20261203) ord_tmd 누락 브로커 매도 2주 (동일일 순서 모호!)
     h.mockState.brokerOrders.push(
       {
         odno: '83101',
-        ord_dt: '20261203',
-        ord_tmd: '091000', // 시각 명시!
+        ord_dt: '20261202',
+        ord_tmd: '141000',
         pdno: '005930',
         prdt_name: '삼성전자',
         sll_buy_dvsn_cd: '01',
@@ -6145,7 +6146,7 @@ test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1�
       {
         odno: '83201',
         ord_dt: '20261203',
-        // ord_tmd 누락 -> 순서 모호!
+        // ord_tmd 누락 -> 동일 거래일 순서 모호!
         pdno: '000660',
         prdt_name: 'SK하이닉스',
         sll_buy_dvsn_cd: '01',
@@ -6172,19 +6173,19 @@ test('[R8-B2] 혼합 2주(관리 1 + 외부 1) → 매도 2주 + 자체매수 1�
       managedByAutopilot: boolean;
     }>;
 
-    const posExplicitTime = positions.find((p) => p.code === '005930');
+    const posPriorDaySell = positions.find((p) => p.code === '005930');
     assert.equal(
-      posExplicitTime?.managedQty,
+      posPriorDaySell?.managedQty,
       1,
-      '(a) ord_tmd로 매도(09:10:00) -> 자체매수(10:00:00) 순서가 입증되면 managedQty=1이 보존되어야 한다',
+      '(a) 전일(20261202) 전량 매도 후 익일(20261203) 자체매수 1주는 거래일 순서가 보장되므로 managedQty=1이 보존되어야 한다',
     );
-    assert.equal(posExplicitTime?.managedByAutopilot, true);
+    assert.equal(posPriorDaySell?.managedByAutopilot, true);
 
     const posAmbiguousUntimed = positions.find((p) => p.code === '000660');
     assert.equal(
       posAmbiguousUntimed?.managedQty,
       0,
-      '(b) ord_tmd가 누락되어 매수 전/후 결과(1 vs 0)가 모호한 브로커 매도는 Fail-Closed 보수적 하한 managedQty=0을 선택해야 한다',
+      '(b) 당일 ord_tmd가 누락되어 매수 전/후 결과(1 vs 0)가 모호한 브로커 매도는 Fail-Closed 보수적 하한 managedQty=0을 선택해야 한다',
     );
     assert.equal(posAmbiguousUntimed?.managedByAutopilot, false);
   } finally {
@@ -6575,4 +6576,375 @@ test('[R8-M2] 당일 회전으로 paper_orders_archive에 저장된 수동 확�
     await srv.closeServer();
     h.cleanup();
   }
+});
+
+// ============================================================================
+// 35. [R9-B2] KIS ord_tmd 체결순 가정 폐기 — 동일일 Fail-Closed 하한 vs 이종 거래일 순서 보존
+// ============================================================================
+
+test('[R9-B2] (a) 동일 거래일 내 혼합 2주(관리 1+외부 1) + 지정가 매도 2주(ord_tmd=090500) + 자체 매수 1주(ord_tmd=093000) → 최종 1주일 때 ord_tmd를 체결순으로 믿지 않고 Fail-Closed 하한(managedQty=0, managedByAutopilot=false)을 반환하며, (b) 전일(D-1) 전량 매도 2주 → 익일(D) 자체 매수 1주일 때는 거래일 순서를 보존해 managedQty=1·managedByAutopilot=true를 반환한다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T10:15:00+09:00'),
+  });
+  const acct = h.kis.accountFingerprint();
+  seedMasterAndBars(h.store, [
+    { code: '005930', name: '삼성전자', sector: '반도체' },
+    { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+  ]);
+  seedPreOpenBaseline(h.store, acct, '2026-12-03', 10_000_000);
+
+  const srv = await h.startHttpServer();
+  try {
+    // 005930(동일일 케이스) · 000660(이종 거래일 케이스) 모두 혼합 2주(관리 1 + 외부 1) 시드
+    for (const [code, name, entryDay, obsIso] of [
+      ['005930', '삼성전자', '2026-12-03', '2026-12-03T00:01:00.000Z'],
+      ['000660', 'SK하이닉스', '2026-12-02', '2026-12-02T05:30:00.000Z'],
+    ] as const) {
+      h.store.saveAutopilotPosition(acct, {
+        code,
+        name,
+        kind: 'stock',
+        qty: 2,
+        sellableQty: 2,
+        averagePrice: 70_000,
+        currentPrice: 70_000,
+        highestPrice: 70_000,
+        atrValue: 700,
+        stopLossPrice: 67_550,
+        chandelierStopPrice: null,
+        effectiveStopPrice: 67_550,
+        takeProfitPrice: 75_600,
+        distanceToStopPct: 3.62,
+        entryDay,
+        carriedOver: entryDay === '2026-12-02',
+        managedByAutopilot: true,
+        managedQty: 1,
+        updatedAt: obsIso,
+      });
+      h.store['db']
+        .prepare(
+          `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+           VALUES (?, ?, 1, '{}', '{}', ?)`,
+        )
+        .run(acct, code, obsIso);
+
+      // 두 종목 모두 당일(2026-12-03) 09:30:00 KST에 자체 매수 1주 체결
+      const reqId = `r9-b2-ap-buy-${code}`;
+      const odno = code === '005930' ? '92011' : '92012';
+      h.store.reserveAutopilotClaim({
+        signalKey: `r9-b2-sig-${code}`,
+        requestId: reqId,
+        account: acct,
+        day: '2026-12-03',
+        code,
+        side: 'buy',
+        intent: 'entry',
+        reservedAmount: 72_000,
+        createdAt: '2026-12-03T00:30:00.000Z', // 09:30:00 KST
+      });
+      h.store.updateAutopilotClaimStatus(reqId, 'filled');
+      h.store.savePaper({
+        requestId: reqId,
+        code,
+        side: 'buy',
+        qty: 1,
+        price: 72_000,
+        createdAt: '2026-12-03T00:30:00.000Z',
+        tradeDate: '20261203',
+        status: 'filled',
+        brokerId: odno,
+        organization: '01234',
+        filled: 1,
+        remaining: 0,
+        message: '09:30 자체 매수 1주 체결',
+      });
+      h.mockState.brokerOrders.push({
+        odno,
+        ord_dt: '20261203',
+        ord_tmd: '093000',
+        pdno: code,
+        prdt_name: name,
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '1',
+        ord_unpr: '72000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '72000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      });
+    }
+
+    // (a) 005930: 당일(20261203) 09:05:00에 제출된 지정가 매도 2주(실제로는 10:00에 체결될 수 있음!)
+    // (b) 000660: 전일(20261202) 전량 매도 2주 체결 완료 -> 당일(20261203) 자체 매수 1주
+    h.mockState.brokerOrders.push(
+      {
+        odno: '92001',
+        ord_dt: '20261203',
+        ord_tmd: '090500', // 주문 제출 시각이 09:05더라도 09:30 매수 이후 10:00 체결 가능!
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '2',
+        ord_unpr: '73000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '146000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+      {
+        odno: '92002',
+        ord_dt: '20261202', // 전일(D-1) 체결 완료!
+        ord_tmd: '151000',
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '2',
+        ord_unpr: '71000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '142000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    );
+    h.mockState.positions = [
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '72000', prpr: '72000' },
+      { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '72000', prpr: '72000' },
+    ];
+
+    const armRes = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: [] });
+    assert.equal(armRes.status, 200);
+    const positions = armRes.body.autopilot.positions as Array<{
+      code: string;
+      managedQty?: number;
+      managedByAutopilot: boolean;
+    }>;
+
+    const sameDayPos = positions.find((p) => p.code === '005930');
+    assert.equal(
+      sameDayPos?.managedQty,
+      0,
+      '(a) 동일 거래일 내 ord_tmd=090500 매도 2주 + ord_tmd=093000 자체매수 1주는 ord_tmd를 체결순으로 믿지 않고 Fail-Closed 하한 managedQty=0이어야 한다',
+    );
+    assert.equal(sameDayPos?.managedByAutopilot, false);
+
+    const crossDayPos = positions.find((p) => p.code === '000660');
+    assert.equal(
+      crossDayPos?.managedQty,
+      1,
+      '(b) 전일(D-1) 매도 2주 후 익일(D) 자체매수 1주는 거래일 순서가 보장되므로 managedQty=1이 보존되어야 한다',
+    );
+    assert.equal(crossDayPos?.managedByAutopilot, true);
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 36. [R9-M1] 범위 조회 손상 동결 중 updatePolicy 호출 시 lastObservedDate 체크포인트 불변 보존
+// ============================================================================
+
+test('[R9-M1] 범위 조회 손상으로 lastObservedDate 체크포인트(20261203)가 동결된 상태에서 정상 updatePolicy를 호출해도 체크포인트가 삭제·초기화되지 않고 20261203으로 보존되어 다음 재조회가 20261203부터 수행된다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T14:30:00+09:00'),
+  });
+  const acct = h.kis.accountFingerprint();
+  h.rtConfig.session.date = '2026-12-03';
+  seedMasterAndBars(
+    h.store,
+    [{ code: '005930', name: '삼성전자', sector: '반도체' }],
+    '20261203',
+  );
+  seedPreOpenBaseline(h.store, acct, '2026-12-03', 10_000_000);
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+
+  const srv = await h.startHttpServer();
+  try {
+    h.mockState.positions = [
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '70000', prpr: '70000' },
+    ];
+    const armDay1 = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: ['005930'] });
+    assert.equal(armDay1.status, 200);
+    await srv.postJson('/api/autopilot/disarm', {});
+
+    // 전일(2026-12-03) 매도 1주가 손상(rmn_qty='-1' -> quantityInconsistent: true) 상태로 조회됨 + 외부 재매수 1주
+    const corruptPriorSell: Record<string, string> = {
+      odno: '93001',
+      ord_dt: '20261203',
+      pdno: '005930',
+      prdt_name: '삼성전자',
+      sll_buy_dvsn_cd: '01',
+      ord_qty: '1',
+      ord_unpr: '70500',
+      ord_dvsn_cd: '00',
+      tot_ccld_qty: '1',
+      rmn_qty: '-1', // 손상 행!
+      cncl_yn: 'N',
+      ord_gno_brno: '01234',
+    };
+    h.mockState.brokerOrders.push(corruptPriorSell, {
+      odno: '93002',
+      ord_dt: '20261203',
+      pdno: '005930',
+      prdt_name: '삼성전자',
+      sll_buy_dvsn_cd: '02',
+      ord_qty: '1',
+      ord_unpr: '71000',
+      ord_dvsn_cd: '00',
+      tot_ccld_qty: '1',
+      tot_ccld_amt: '71000',
+      rmn_qty: '0',
+      cncl_yn: 'N',
+      ord_gno_brno: '01234',
+    });
+
+    // 익일(2026-12-04) 재가동 -> 범위 조회 손상으로 managedByAutopilot=false, 체크포인트 20261203 동결
+    h.rtConfig.session.date = '2026-12-04';
+    const barsDec04 = buildConfirmedBars('005930', '20261204', 75, 'uptrend_breakout');
+    h.store.saveMorningScanSymbol('005930', barsDec04.at(-1)!.date, 'cal-hash-v1', 'passed', barsDec04);
+    seedPreOpenBaseline(h.store, acct, '2026-12-04', 10_000_000);
+    h.setNow(Date.parse('2026-12-04T09:15:00+09:00'));
+
+    const armDay2 = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: [] });
+    assert.equal(armDay2.status, 200);
+    assert.equal(
+      h.store.earliestManagedObservationPlan(acct, '20261204', 14).queryFromCompact,
+      '20261203',
+    );
+
+    // 핵심: 동결 상태에서 정상적인 updatePolicy 호출!
+    const curRev = armDay2.body.autopilot.revision as number;
+    const polRes = await srv.postJson('/api/autopilot/policy', {
+      expectedRevision: curRev,
+      policy: { stopLossPct: 4.0, takeProfitPct: 9.0 },
+    });
+    assert.equal(polRes.status, 200);
+
+    // updatePolicy 호출 직후에도 동결 체크포인트가 삭제(null)되지 않고 정확히 '20261203'으로 불변 보존되어야 함!
+    const planAfterPolicy = h.store.earliestManagedObservationPlan(acct, '20261204', 14);
+    assert.equal(
+      planAfterPolicy.earliestRawCompact,
+      '20261203',
+      'updatePolicy 호출 후에도 동결된 직전 관측일(earliestRawCompact)이 20261203으로 보존되어야 한다',
+    );
+    assert.equal(
+      planAfterPolicy.queryFromCompact,
+      '20261203',
+      'updatePolicy 호출 후에도 다음 재조회 시작일(queryFromCompact)이 null로 초기화되지 않고 20261203이어야 한다',
+    );
+
+    // 이어서 브로커 응답 치유 후 재조회 시 실제로 20261203~20261204 구간 조회가 수행됨을 검증!
+    corruptPriorSell.rmn_qty = '0';
+    h.dailyOrderQueries.length = 0;
+    h.setNow(Date.parse('2026-12-04T09:15:20+09:00'));
+    await srv.postJson('/api/kis/orders', {});
+    assert.equal(
+      h.dailyOrderQueries.some((q) => q.start === '20261203' && q.end === '20261204'),
+      true,
+      'updatePolicy 이후 치유 재조회 시 실제로 20261203~20261204 범위 조회가 실행되어야 한다',
+    );
+    const finalSnap = (await srv.getJson('/api/autopilot')).body;
+    const finalPos = finalSnap.positions.find((p: { code: string }) => p.code === '005930');
+    assert.equal(finalPos?.managedQty, 0);
+    assert.equal(finalPos?.managedByAutopilot, false);
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 37. [R9-M2] 두 브로커 조회 병합 결과의 수량 보존식 재검증(취소 4 + 거부 4 합계 초과 시 quantityInconsistent)
+// ============================================================================
+
+test('[R9-M2] 주문 5주·체결 1주·잔량 0에서 1차 조회(confirmedCancelQty=4)와 2차 조회(rejectedQty=4) 병합 시 수량 보존식 위반(1+0+4+4=9>5)을 탐지해 quantityInconsistent=true·cancelled=false로 마킹한다', async () => {
+  // 케이스 1: 1차 { confirmedCancelQty: 4, cancelled: true } + 2차 { rejectedQty: 4, cancelled: false }
+  const mergedA = mergeBrokerOrderSnapshots(
+    [
+      {
+        brokerId: '94001',
+        organization: '01234',
+        date: '20261204',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 5,
+        price: 70_000,
+        filled: 1,
+        remaining: 0,
+        cancelled: true,
+        confirmedCancelQty: 4,
+      },
+    ],
+    [
+      {
+        brokerId: '94001',
+        organization: '01234',
+        date: '20261204',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 5,
+        price: 70_000,
+        filled: 1,
+        remaining: 0,
+        cancelled: false,
+        rejectedQty: 4,
+      },
+    ],
+  );
+  assert.equal(mergedA.length, 1);
+  assert.equal(
+    mergedA[0]!.quantityInconsistent,
+    true,
+    '확정취소 4주와 거부 4주가 병합되어 합계가 주문수량(5주)을 초과하면 quantityInconsistent=true여야 한다',
+  );
+  assert.equal(mergedA[0]!.cancelled, false);
+
+  // 케이스 2: 2차 조회가 confirmedCancelQty: 0을 명시하며 rejectedQty: 4로 뒤바뀐 모순 케이스까지 차단 검증
+  const mergedB = mergeBrokerOrderSnapshots(
+    [
+      {
+        brokerId: '94002',
+        organization: '01234',
+        date: '20261204',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 5,
+        price: 70_000,
+        filled: 1,
+        remaining: 0,
+        cancelled: true,
+        confirmedCancelQty: 4,
+      },
+    ],
+    [
+      {
+        brokerId: '94002',
+        organization: '01234',
+        date: '20261204',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 5,
+        price: 70_000,
+        filled: 1,
+        remaining: 0,
+        cancelled: false,
+        confirmedCancelQty: 0,
+        rejectedQty: 4,
+      },
+    ],
+  );
+  assert.equal(mergedB[0]!.quantityInconsistent, true);
+  assert.equal(mergedB[0]!.cancelled, false);
 });
