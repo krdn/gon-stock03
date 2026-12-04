@@ -1032,34 +1032,112 @@ export class KisClient {
     let fk = '', nk = ''; const seen = new Set<string>(); const rows: BrokerOrder[] = [];
     for (let page = 0; page < 50; page++) {
       const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: date, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '');
-      const parsed = z.object({ rt_cd: z.literal('0'), output1: z.array(z.object({ odno: brokerId, ord_dt: marketDate, pdno: z.string().regex(/^\d{6}$/), prdt_name: z.string(), sll_buy_dvsn_cd: z.enum(['01', '02']), ord_qty: amount, ord_unpr: amount, ord_dvsn_cd: z.string().optional(), tot_ccld_qty: amount, tot_ccld_amt: z.string().trim().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).optional().catch(undefined), rmn_qty: amount, cncl_yn: z.enum(['Y', 'N']), cncl_cfrm_qty: z.string().trim().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).optional().catch(undefined), rjct_qty: z.string().trim().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).optional().catch(undefined), ord_gno_brno: organizationId })), ctx_area_fk100: z.string().optional(), ctx_area_nk100: z.string().optional() }).safeParse(data);
+      const parseOptionalNonNegSafeInt = (
+        raw: unknown,
+      ): { provided: boolean; valid: boolean; value?: number } => {
+        if (raw === undefined || raw === null) {
+          return { provided: false, valid: true, value: undefined };
+        }
+        if (typeof raw === 'string') {
+          const trimmed = raw.trim();
+          if (trimmed === '') {
+            return { provided: false, valid: true, value: undefined };
+          }
+          if (/^\d+$/.test(trimmed)) {
+            const num = Number(trimmed);
+            return Number.isSafeInteger(num) && num >= 0
+              ? { provided: true, valid: true, value: num }
+              : { provided: true, valid: false };
+          }
+          return { provided: true, valid: false };
+        }
+        if (typeof raw === 'number') {
+          return Number.isSafeInteger(raw) && raw >= 0
+            ? { provided: true, valid: true, value: raw }
+            : { provided: true, valid: false };
+        }
+        return { provided: true, valid: false };
+      };
+      const parsed = z
+        .object({
+          rt_cd: z.literal('0'),
+          output1: z.array(
+            z.object({
+              odno: brokerId,
+              ord_dt: marketDate,
+              pdno: z.string().regex(/^\d{6}$/),
+              prdt_name: z.string(),
+              sll_buy_dvsn_cd: z.enum(['01', '02']),
+              ord_qty: amount,
+              ord_unpr: amount,
+              ord_dvsn_cd: z.string().optional(),
+              tot_ccld_qty: amount,
+              tot_ccld_amt: z.unknown().optional(),
+              rmn_qty: amount,
+              cncl_yn: z.enum(['Y', 'N']),
+              cncl_cfrm_qty: z.unknown().optional(),
+              rjct_qty: z.unknown().optional(),
+              ord_gno_brno: organizationId,
+            }),
+          ),
+          ctx_area_fk100: z.string().optional(),
+          ctx_area_nk100: z.string().optional(),
+        })
+        .safeParse(data);
       if (!parsed.success) throw new Error('KIS 주문 조회 응답 계약이 일치하지 않습니다.');
       for (const o of parsed.data.output1) {
-        if (![o.ord_qty, o.ord_unpr, o.tot_ccld_qty, o.rmn_qty].every(Number.isSafeInteger) || o.ord_qty <= 0 || o.tot_ccld_qty + o.rmn_qty > o.ord_qty) throw new Error('KIS 주문 조회 수량 계약이 일치하지 않습니다.');
-        if (rows.some(row => row.date === o.ord_dt && row.organization.replace(/^0+(?=\d)/, '') === o.ord_gno_brno.replace(/^0+(?=\d)/, '') && row.brokerId.replace(/^0+(?=\d)/, '') === o.odno.replace(/^0+(?=\d)/, ''))) throw new Error('KIS 주문 조회에 중복 주문번호가 있습니다.');
-        const cancelQty = o.cncl_cfrm_qty;
-        const rejQty = o.rjct_qty;
+        if (
+          ![o.ord_qty, o.ord_unpr, o.tot_ccld_qty, o.rmn_qty].every(Number.isSafeInteger) ||
+          o.ord_qty <= 0 ||
+          o.tot_ccld_qty < 0 ||
+          o.rmn_qty < 0
+        ) {
+          throw new Error('KIS 주문 조회 수량 계약이 일치하지 않습니다.');
+        }
+        if (
+          rows.some(
+            row =>
+              row.date === o.ord_dt &&
+              row.organization.replace(/^0+(?=\d)/, '') === o.ord_gno_brno.replace(/^0+(?=\d)/, '') &&
+              row.brokerId.replace(/^0+(?=\d)/, '') === o.odno.replace(/^0+(?=\d)/, ''),
+          )
+        ) {
+          throw new Error('KIS 주문 조회에 중복 주문번호가 있습니다.');
+        }
+        const cancelParsed = parseOptionalNonNegSafeInt(o.cncl_cfrm_qty);
+        const rejParsed = parseOptionalNonNegSafeInt(o.rjct_qty);
+        const fillAmtParsed = parseOptionalNonNegSafeInt(o.tot_ccld_amt);
+
+        const malformedExtraField = !cancelParsed.valid || !rejParsed.valid || !fillAmtParsed.valid;
+        const cancelQty = cancelParsed.valid ? cancelParsed.value : undefined;
+        const rejQty = rejParsed.valid ? rejParsed.value : undefined;
+        const rawFillAmt = fillAmtParsed.valid ? fillAmtParsed.value : undefined;
+
+        const baseQtyOverflow = o.tot_ccld_qty + o.rmn_qty > o.ord_qty;
         const sumWithExtras = o.tot_ccld_qty + (cancelQty ?? 0) + (rejQty ?? 0) + o.rmn_qty;
+        // remaining > 0인 미종결 주문은 (체결 + 잔량 + 확정취소 + 거부) 합계가 반드시 주문수량과 정확히 일치해야 함(수량 증발·초과 모두 모순)
+        const openOrderMismatch = o.rmn_qty > 0 && sumWithExtras !== o.ord_qty;
         const settledPartialMismatch =
           o.rmn_qty === 0 &&
           o.tot_ccld_qty < o.ord_qty &&
-          ((o.cncl_yn === 'Y' && cancelQty !== undefined && sumWithExtras !== o.ord_qty) ||
+          ((o.cncl_yn === 'Y' && cancelParsed.provided && sumWithExtras !== o.ord_qty) ||
             (((cancelQty ?? 0) > 0 || (rejQty ?? 0) > 0) && sumWithExtras !== o.ord_qty));
         const zeroFillWithAmount =
-          o.tot_ccld_qty === 0 && o.tot_ccld_amt !== undefined && o.tot_ccld_amt > 0;
+          o.tot_ccld_qty === 0 && rawFillAmt !== undefined && rawFillAmt > 0;
         const quantityInconsistent =
-          sumWithExtras > o.ord_qty || settledPartialMismatch || zeroFillWithAmount;
+          malformedExtraField ||
+          baseQtyOverflow ||
+          sumWithExtras > o.ord_qty ||
+          openOrderMismatch ||
+          settledPartialMismatch ||
+          zeroFillWithAmount;
         const validFillAmount =
-          o.tot_ccld_amt !== undefined && o.tot_ccld_amt > 0 && o.tot_ccld_qty > 0
-            ? o.tot_ccld_amt
+          rawFillAmt !== undefined && rawFillAmt > 0 && o.tot_ccld_qty > 0
+            ? rawFillAmt
             : undefined;
         rows.push({
           ...(validFillAmount !== undefined ? { fillAmount: validFillAmount } : {}),
-          ...(rejQty !== undefined && rejQty > 0
-            ? { rejectedQty: rejQty }
-            : rejQty === 0
-              ? { rejectedQty: 0 }
-              : {}),
+          ...(rejQty !== undefined ? { rejectedQty: rejQty } : {}),
           ...(quantityInconsistent ? { quantityInconsistent: true } : {}),
           ...(o.ord_dvsn_cd === '01' ? { orderType: 'market' as const } : {}),
           brokerId: o.odno,

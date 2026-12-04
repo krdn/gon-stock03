@@ -164,7 +164,59 @@ export function hasConfirmedRejection(qty: number, row: BrokerOrder): boolean {
     row.confirmedCancelQty >= 0
       ? row.confirmedCancelQty
       : 0;
+  // 취소 수량과 거부 수량이 동시에 양수(>0)로 혼재된 행은 자동 단일 분류하지 않고 운영자 확인 대상으로 유지
+  if (cancelPart > 0) return false;
   return row.filled + cancelPart + row.rejectedQty + row.remaining === qty;
+}
+
+/**
+ * `recovery/inspect` 시점 브로커 행에 관측된 동일 체결량의 `fillAmount`·`confirmedCancelQty`·`rejectedQty`를
+ * 후속 `recovery/confirm` 대조 기준에 비파괴 병합하여 동일 체결량일 때 누락·유실되지 않게 보존한다.
+ */
+function mergeBrokerObservationBaseline(
+  local: PaperOrder,
+  priorRow: BrokerOrder | undefined,
+  liveRow: BrokerOrder,
+): PaperOrder {
+  if (!priorRow) return local;
+  const merged: PaperOrder = { ...local };
+  if (liveRow.filled > 0 && liveRow.filled === priorRow.filled) {
+    if (merged.filled < priorRow.filled && priorRow.filled + merged.remaining <= merged.qty) {
+      merged.filled = priorRow.filled;
+    } else if (merged.filled < priorRow.filled && priorRow.filled + liveRow.remaining <= merged.qty) {
+      merged.filled = priorRow.filled;
+      merged.remaining = liveRow.remaining;
+    }
+    if (
+      merged.fillAmount === undefined &&
+      typeof priorRow.fillAmount === 'number' &&
+      Number.isSafeInteger(priorRow.fillAmount) &&
+      priorRow.fillAmount > 0
+    ) {
+      merged.fillAmount = priorRow.fillAmount;
+    }
+  }
+  if (
+    liveRow.confirmedCancelQty === undefined &&
+    liveRow.filled === priorRow.filled &&
+    liveRow.remaining === priorRow.remaining &&
+    typeof priorRow.confirmedCancelQty === 'number' &&
+    Number.isSafeInteger(priorRow.confirmedCancelQty) &&
+    priorRow.confirmedCancelQty >= 0
+  ) {
+    merged.confirmedCancelQty = priorRow.confirmedCancelQty;
+  }
+  if (
+    liveRow.rejectedQty === undefined &&
+    liveRow.filled === priorRow.filled &&
+    liveRow.remaining === priorRow.remaining &&
+    typeof priorRow.rejectedQty === 'number' &&
+    Number.isSafeInteger(priorRow.rejectedQty) &&
+    priorRow.rejectedQty >= 0
+  ) {
+    merged.rejectedQty = priorRow.rejectedQty;
+  }
+  return merged;
 }
 
 function recoveryCandidates(local: PaperOrder, rows: BrokerOrder[]) {
@@ -198,14 +250,25 @@ const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => {
         : undefined;
 
   if (row.quantityInconsistent) {
+    const safeQtyPair =
+      row.filled >= local.filled &&
+      row.filled <= local.qty &&
+      row.remaining >= 0 &&
+      row.filled + row.remaining <= local.qty;
+    const safeFilled = safeQtyPair ? row.filled : local.filled;
+    const safeRemaining = safeQtyPair ? row.remaining : local.remaining;
     const { fillAmount: _prevFa, confirmedCancelQty: _prevCc, rejectedQty: _prevRj, ...base } = local;
     return {
       ...base,
       brokerId: row.brokerId,
       organization: row.organization,
-      filled: row.filled,
-      remaining: row.remaining,
-      ...(validFillAmount !== undefined ? { fillAmount: validFillAmount } : {}),
+      filled: safeFilled,
+      remaining: safeRemaining,
+      ...(safeQtyPair && validFillAmount !== undefined
+        ? { fillAmount: validFillAmount }
+        : safeFilled > 0 && safeFilled === local.filled && local.fillAmount !== undefined
+          ? { fillAmount: local.fillAmount }
+          : {}),
       ...(typeof row.confirmedCancelQty === 'number' &&
       Number.isSafeInteger(row.confirmedCancelQty) &&
       row.confirmedCancelQty >= 0
@@ -337,7 +400,10 @@ export interface AutopilotSubmitContext {
 export class PaperBroker {
   private realtimeGuard?: (code: string) => () => void;
   private realtimeNow?: () => number;
-  private autopilotBalanceObserver?: (connection: ConnectionState) => void;
+  private autopilotBalanceObserver?: (
+    connection: ConnectionState,
+    brokerOrders?: readonly BrokerOrder[],
+  ) => void;
   private autopilotContradictionObserver?: (local: PaperOrder, row: BrokerOrder) => void;
   private lastContradictionByRequest = new Map<string, string>();
   private envNotice?: ExchangeNotice;
@@ -345,7 +411,11 @@ export class PaperBroker {
     this.realtimeGuard = guard;
     this.realtimeNow = now;
   }
-  setAutopilotBalanceObserver(observer?: (connection: ConnectionState) => void) { this.autopilotBalanceObserver = observer; }
+  setAutopilotBalanceObserver(
+    observer?: (connection: ConnectionState, brokerOrders?: readonly BrokerOrder[]) => void,
+  ) {
+    this.autopilotBalanceObserver = observer;
+  }
   setAutopilotContradictionObserver(observer?: (local: PaperOrder, row: BrokerOrder) => void) {
     this.autopilotContradictionObserver = observer;
   }
@@ -642,7 +712,7 @@ export class PaperBroker {
     }
     this.observeManualLoss(connection);
     this.observeMorningLoss(connection);
-    this.observeAutopilotLoss(connection);
+    this.observeAutopilotLoss(connection, orders);
     this.store.recordOrderChecks(checks);
     this.riskOrders = { day, observedAt: new Date().toISOString(), rows: orders.map(({ code, side, price, remaining, cancelled }) => ({ code, side, price, remaining, cancelled })) };
     return { connection, brokerOrders: orders, orders: this.store.paperOrders() };
@@ -682,9 +752,9 @@ export class PaperBroker {
     )
       this.store.morningStopped(account, day, true);
   }
-  observeAutopilotLoss(connection: ConnectionState) {
+  observeAutopilotLoss(connection: ConnectionState, brokerOrders?: readonly BrokerOrder[]) {
     if (this.autopilotBalanceObserver) {
-      this.autopilotBalanceObserver(connection);
+      this.autopilotBalanceObserver(connection, brokerOrders);
       return;
     }
     const account = this.morningAccount();
@@ -846,7 +916,8 @@ export class PaperBroker {
         if (!row || !sameId(row.brokerId, input.brokerId) || !sameId(row.organization, input.organization) || row.filled < selected[0].filled) throw new Error('최신 조회가 복구 근거와 일치하지 않습니다. 불명을 유지합니다.');
         if (this.store.paperOrdersAll().some(other => other.requestId !== input.id && other.tradeDate === row.date && other.brokerId && sameId(other.brokerId, row.brokerId) && (!other.organization || sameId(other.organization, row.organization)))) throw new Error('이미 다른 로컬 주문에 연결된 주문번호입니다.');
         const observation = evidence(order.tradeDate, rows, connection);
-        const next = reconciled(order, row);
+        const seededOrder = mergeBrokerObservationBaseline(order, selected[0], row);
+        const next = reconciled(seededOrder, row);
         this.store.savePaper(next, { actor: 'local-user', action: 'recovery-confirm', before: 'unknown', evidence: observation, recovery: { evidenceId: input.evidenceId, brokerId: row.brokerId, organization: row.organization } });
         return next;
       }
@@ -902,7 +973,8 @@ export class PaperBroker {
       }
 
       if (input.resolution === undefined) {
-        const autoNext = reconciled(order, liveRow);
+        const seededOrder = mergeBrokerObservationBaseline(order, inspectedRow, liveRow);
+        const autoNext = reconciled(seededOrder, liveRow);
         if (autoNext.status === 'unknown') {
           throw new Error('잔량 0·취소 근거 미비 주문입니다. 브로커 앱 대조 후 확정 결과(resolution: cancelled 또는 rejected)와 사유(reason)를 함께 지정하세요.');
         }
@@ -926,7 +998,7 @@ export class PaperBroker {
         throw new Error('브로커에 전량 체결 또는 미체결 잔량(remaining > 0)이 확인되어 수동 취소·거부로 종결할 수 없습니다.');
       }
 
-      // ④ 요청된 확정 결과(cancelled vs rejected)가 브로커 행의 확정 근거와 모순되지 않는지 검증
+      // ④ 요청된 확정 결과(cancelled vs rejected)가 브로커의 단일 확정 근거와 모순되지 않는지 검증(혼재 시 운영자 선택 허용 + 원수량 보존)
       const hasCancelEvidence =
         ((liveRow.confirmedCancelQty ?? 0) > 0 && (liveRow.rejectedQty ?? 0) === 0) ||
         hasConfirmedCancellation(order.qty, liveRow) ||
@@ -945,22 +1017,30 @@ export class PaperBroker {
         throw new Error('브로커 조회에 거부 수량 근거가 존재하여 취소(cancelled)로 모순 종결할 수 없습니다.');
       }
 
-      // 부분체결(filled, fillAmount, remaining) 보존
+      // 부분체결(filled, fillAmount, remaining) 및 브로커 원수량(confirmedCancelQty, rejectedQty) 무손상 보존
+      const seededManualOrder = mergeBrokerObservationBaseline(order, inspectedRow, liveRow);
       const finalFilled = liveRow.filled;
       const unresolvedRemainder = order.qty - finalFilled;
       const preservedFillAmount =
         finalFilled > 0
           ? typeof liveRow.fillAmount === 'number' && Number.isSafeInteger(liveRow.fillAmount) && liveRow.fillAmount > 0
             ? liveRow.fillAmount
-            : finalFilled === inspectedRow.filled &&
-                typeof inspectedRow.fillAmount === 'number' &&
-                Number.isSafeInteger(inspectedRow.fillAmount) &&
-                inspectedRow.fillAmount > 0
-              ? inspectedRow.fillAmount
-              : finalFilled === order.filled && order.fillAmount !== undefined
-                ? order.fillAmount
-                : undefined
+            : seededManualOrder.fillAmount
           : undefined;
+      const rawCancelQty =
+        liveRow.confirmedCancelQty !== undefined
+          ? liveRow.confirmedCancelQty
+          : liveRow.filled === seededManualOrder.filled
+            ? seededManualOrder.confirmedCancelQty
+            : undefined;
+      const rawRejectQty =
+        liveRow.rejectedQty !== undefined
+          ? liveRow.rejectedQty
+          : liveRow.filled === seededManualOrder.filled
+            ? seededManualOrder.rejectedQty
+            : undefined;
+      const hasAnyBrokerDispositionField = rawCancelQty !== undefined || rawRejectQty !== undefined;
+
       const { fillAmount: _fa, confirmedCancelQty: _cc, rejectedQty: _rj, ...baseOrder } = order;
       const resolvedOrg = liveRow.organization;
       const resolvedBrokerId = liveRow.brokerId;
@@ -971,9 +1051,14 @@ export class PaperBroker {
         filled: finalFilled,
         remaining: liveRow.remaining,
         ...(preservedFillAmount !== undefined ? { fillAmount: preservedFillAmount } : {}),
-        ...(input.resolution === 'cancelled'
-          ? { confirmedCancelQty: unresolvedRemainder }
-          : { rejectedQty: unresolvedRemainder }),
+        ...(hasAnyBrokerDispositionField
+          ? {
+              ...(rawCancelQty !== undefined ? { confirmedCancelQty: rawCancelQty } : {}),
+              ...(rawRejectQty !== undefined ? { rejectedQty: rawRejectQty } : {}),
+            }
+          : input.resolution === 'cancelled'
+            ? { confirmedCancelQty: unresolvedRemainder }
+            : { rejectedQty: unresolvedRemainder }),
         status: input.resolution,
         message: `운영자 브로커 대조 확정(${input.resolution === 'cancelled' ? '취소' : '거부'}): ${input.reason}`,
       };

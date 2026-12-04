@@ -229,7 +229,9 @@ export class PaperAutopilot {
     this.phase = this.dedicatedRun ? 'restricted_disabled' : 'disarmed';
 
     // 네트워크/타이머 자동 시작 없음(100% Inert 초기화)
-    this.paper.setAutopilotBalanceObserver((connection) => this.handleBalanceObserved(connection));
+    this.paper.setAutopilotBalanceObserver((connection, brokerOrders) =>
+      this.handleBalanceObserved(connection, brokerOrders),
+    );
     this.paper.setAutopilotContradictionObserver((local) => {
       this.recordEvent(
         'error',
@@ -261,7 +263,9 @@ export class PaperAutopilot {
             if (!this.armed || expectedGen !== this.armGeneration) return;
             const refreshed = await this.paper.refresh(true);
             if (!this.armed || expectedGen !== this.armGeneration) return;
-            this.syncPositionsFromConnection(refreshed.connection, seoulDay(this.now()));
+            this.syncPositionsFromConnection(refreshed.connection, seoulDay(this.now()), {
+              brokerOrders: refreshed.brokerOrders,
+            });
           })
           .catch(() => {
             /* 대조 실패는 onReconcileFailed/수퍼바이저에서 방어 모드로 전환 */
@@ -887,7 +891,10 @@ export class PaperAutopilot {
     }
   }
 
-  private handleBalanceObserved(connection: ConnectionState): void {
+  private handleBalanceObserved(
+    connection: ConnectionState,
+    brokerOrders?: readonly BrokerOrder[],
+  ): void {
     const account = this.paper.morningAccount();
     if (!account || !connection.balance || !connection.status.complete || connection.status.phase !== 'ready') {
       return;
@@ -933,12 +940,14 @@ export class PaperAutopilot {
           );
         }
         if (this.armed && this.activeDay === day) {
-          this.syncPositionsFromConnection(connection, day);
+          this.syncPositionsFromConnection(connection, day, { brokerOrders });
         } else {
-          const heldCodes = new Set(
-            connection.balance.positions.filter((p) => p.qty > 0 && /^\d{6}$/.test(p.code)).map((p) => p.code),
+          this.store.reconcileDisarmedAutopilotPositions(
+            account,
+            connection.balance.positions,
+            nowIso,
+            brokerOrders,
           );
-          this.store.pruneClosedAutopilotPositions(account, heldCodes, nowIso);
         }
         return;
       }
@@ -968,12 +977,14 @@ export class PaperAutopilot {
         );
       }
       if (this.armed && this.activeDay === day) {
-        this.syncPositionsFromConnection(connection, day);
+        this.syncPositionsFromConnection(connection, day, { brokerOrders });
       } else {
-        const heldCodes = new Set(
-          connection.balance.positions.filter((p) => p.qty > 0 && /^\d{6}$/.test(p.code)).map((p) => p.code),
+        this.store.reconcileDisarmedAutopilotPositions(
+          account,
+          connection.balance.positions,
+          nowIso,
+          brokerOrders,
         );
-        this.store.pruneClosedAutopilotPositions(account, heldCodes, nowIso);
       }
     } catch (err) {
       if (!isSqliteBusyError(err)) {
@@ -1066,7 +1077,11 @@ export class PaperAutopilot {
   private syncPositionsFromConnection(
     connection: ConnectionState,
     day: string,
-    options?: { isInitialArm?: boolean; adoptSet?: ReadonlySet<string> },
+    options?: {
+      isInitialArm?: boolean;
+      adoptSet?: ReadonlySet<string>;
+      brokerOrders?: readonly BrokerOrder[];
+    },
   ): PaperAutopilotPositionState[] {
     const account = this.accountKey();
     if (account === 'unconfigured' || !connection.balance) {
@@ -1083,19 +1098,91 @@ export class PaperAutopilot {
     const nowIso = new Date(this.now()).toISOString();
 
     const nextPositions: PaperAutopilotPositionState[] = [];
+    const trackingByCode = new Map<
+      string,
+      {
+        managedQty: number;
+        sellFills: Record<string, number>;
+        apBuyFills: Record<string, number>;
+      }
+    >();
+
     for (const row of connection.balance.positions) {
       if (row.qty <= 0 || !/^\d{6}$/.test(row.code)) continue;
-      const prior = existingByCode.get(row.code);
-      let managedByAutopilot: boolean;
-      if (options?.isInitialArm) {
-        // R3 Blocker 1: 초기·재가동 시 자동 유지는 현재 청산되지 않고 이어진 기존 관리 포지션(prior?.managedByAutopilot === true)만으로 엄격 제한
-        managedByAutopilot =
-          prior?.managedByAutopilot === true || Boolean(options.adoptSet?.has(row.code));
+      const heldQty = Math.floor(row.qty);
+      let prior = existingByCode.get(row.code);
+      const tracking = this.store.autopilotPositionTracking(account, row.code);
+      const fillSnap = this.store.computeSymbolOrderFillSnapshot(
+        account,
+        row.code,
+        options?.brokerOrders,
+      );
+      const explicitlyAdopted = Boolean(options?.isInitialArm && options.adoptSet?.has(row.code));
+
+      let managedByAutopilot = false;
+      let nextManagedQty = 0;
+
+      if (prior?.managedByAutopilot === true) {
+        const baseManagedQty = tracking ? tracking.managedQty : prior.qty;
+        let deltaSellFilled = 0;
+        for (const [k, v] of Object.entries(fillSnap.sellFills)) {
+          deltaSellFilled += Math.max(0, v - (tracking?.sellFills[k] ?? 0));
+        }
+        let deltaApBuyFilled = 0;
+        for (const [reqId, v] of Object.entries(fillSnap.apBuyFills)) {
+          deltaApBuyFilled += Math.max(0, v - (tracking?.apBuyFills[reqId] ?? 0));
+        }
+        const survivingManagedQty = Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled;
+        if (survivingManagedQty > 0) {
+          managedByAutopilot = true;
+          nextManagedQty = explicitlyAdopted ? heldQty : Math.min(heldQty, survivingManagedQty);
+        } else {
+          // 관측 사이에 기존 Autopilot 보유분이 전량 매도 체결되고 자체 매수 체결이 0건인 상태에서 외부 재매수된 경우
+          this.store.sealLiquidatedAutopilotSymbol(account, row.code, nowIso);
+          prior = undefined;
+          if (explicitlyAdopted) {
+            managedByAutopilot = true;
+            nextManagedQty = heldQty;
+          } else {
+            managedByAutopilot = false;
+          }
+        }
       } else if (prior !== undefined) {
-        managedByAutopilot = prior.managedByAutopilot;
+        if (explicitlyAdopted) {
+          managedByAutopilot = true;
+          nextManagedQty = heldQty;
+        } else {
+          managedByAutopilot = false;
+        }
       } else {
-        managedByAutopilot = this.store.hasAutopilotEntryForSymbol(account, row.code);
+        const netUnsealedApShares =
+          fillSnap.unsealedBuyFilledTotal - fillSnap.sellsAfterUnsealedBuyTotal;
+        if (explicitlyAdopted) {
+          managedByAutopilot = true;
+          nextManagedQty = heldQty;
+        } else if (netUnsealedApShares > 0) {
+          managedByAutopilot = true;
+          nextManagedQty = Math.min(heldQty, netUnsealedApShares);
+        } else if (
+          !options?.isInitialArm &&
+          fillSnap.sellsAfterUnsealedBuyTotal === 0 &&
+          this.store.hasAutopilotEntryForSymbol(account, row.code)
+        ) {
+          managedByAutopilot = true;
+          nextManagedQty = heldQty;
+        } else {
+          managedByAutopilot = false;
+        }
       }
+
+      if (managedByAutopilot) {
+        trackingByCode.set(row.code, {
+          managedQty: Math.max(1, nextManagedQty),
+          sellFills: fillSnap.sellFills,
+          apBuyFills: fillSnap.apBuyFills,
+        });
+      }
+
       const cand = candByCode.get(row.code);
       let atrValue = cand?.atrValue ?? prior?.atrValue ?? null;
       if (atrValue === null) {
@@ -1113,8 +1200,8 @@ export class PaperAutopilot {
           code: row.code,
           name: row.name || prior?.name || row.code,
           kind: this.resolveInstrumentKind(row.code),
-          qty: Math.floor(row.qty),
-          sellableQty: row.sellable !== undefined ? row.sellable : Math.floor(row.qty),
+          qty: heldQty,
+          sellableQty: row.sellable !== undefined ? row.sellable : heldQty,
           averagePrice: row.average,
           currentPrice: row.price ?? prior?.currentPrice ?? null,
           prior,
@@ -1128,6 +1215,7 @@ export class PaperAutopilot {
     }
     this.store.replaceAutopilotPositions(account, nextPositions, {
       sealUnheldHistoricalClaims: Boolean(options?.isInitialArm),
+      trackingByCode,
     });
     return nextPositions;
   }
@@ -2007,6 +2095,7 @@ export class PaperAutopilot {
       this.syncPositionsFromConnection(refreshed.connection, day, {
         isInitialArm: true,
         adoptSet,
+        brokerOrders: refreshed.brokerOrders,
       });
 
       // 초기 기준자산 평가 당시에는 < 09:00 KST였으나 비동기 SignalBook 생성 등을 거치며 >= 09:00 KST 개장 경계를 넘은 경우 즉시 재평가·영속화
@@ -2498,7 +2587,9 @@ export class PaperAutopilot {
     if (!this.armed || expectedGen !== this.armGeneration) return;
 
     this.store.saveAutopilotSignalBook(account, day, freshBook.inputsHash, freshBook, nowIso);
-    this.syncPositionsFromConnection(refreshed.connection, day);
+    this.syncPositionsFromConnection(refreshed.connection, day, {
+      brokerOrders: refreshed.brokerOrders,
+    });
 
     const postRollBookNowMs = this.now();
     if (this.isPostOpenCutoff(day, postRollBookNowMs)) {
@@ -2785,7 +2876,9 @@ export class PaperAutopilot {
       this.checkRuntimeSafetyGuards(day);
       if (!this.armed || expectedGen !== this.armGeneration) return;
 
-      const allPositions = this.syncPositionsFromConnection(refreshed.connection, day);
+      const allPositions = this.syncPositionsFromConnection(refreshed.connection, day, {
+        brokerOrders: refreshed.brokerOrders,
+      });
       const managedPositions = allPositions.filter((p) => p.managedByAutopilot);
       const subscribedSet = new Set(this.realtime.autopilotSubscribedCodes());
       const targetPositions = options?.onlyUnsubscribed
@@ -3522,7 +3615,9 @@ export class PaperAutopilot {
       }
       const refreshed = await this.paper.refresh(true);
       const balance = refreshed.connection.balance;
-      const positions = this.syncPositionsFromConnection(refreshed.connection, day);
+      const positions = this.syncPositionsFromConnection(refreshed.connection, day, {
+        brokerOrders: refreshed.brokerOrders,
+      });
 
       // 익일 이월(carriedOver: true) 상태로 최고가·손절선 영속 보존 (비관리 보유분은 managedByAutopilot=false 유지 및 자동 이월 요약 제외)
       const carriedList: PaperAutopilotDailyClose['carriedPositions'] = [];

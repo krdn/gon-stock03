@@ -31,7 +31,7 @@ import { displayOrders } from './order-history.ts';
 import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { initialState } from '../shared/fixtures.ts';
-import type { State, PaperOrder, PaperAudit } from '../shared/model.ts';
+import type { State, PaperOrder, PaperAudit, BrokerOrder } from '../shared/model.ts';
 import type { Experiment } from '../shared/backtest.ts';
 import { paperEvent, presentEvent } from './events.ts';
 import { record } from './engine.ts';
@@ -180,6 +180,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_claims (signal_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, intent TEXT NOT NULL, reserved_amount INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS autopilot_positions (account TEXT NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_position_closures (account TEXT NOT NULL, code TEXT NOT NULL, closed_after_claim_rowid INTEGER NOT NULL DEFAULT 0, closed_at TEXT NOT NULL, PRIMARY KEY(account, code));
+      CREATE TABLE IF NOT EXISTS autopilot_position_tracking (account TEXT NOT NULL, code TEXT NOT NULL, managed_qty INTEGER NOT NULL, sell_fills_json TEXT NOT NULL, ap_buy_fills_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, baseline_equity REAL NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_events (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS autopilot_events_account_created ON autopilot_events(account, created_at DESC);
@@ -1011,7 +1012,7 @@ export class Store {
       return;
     }
     this.flushingRotationWarnings = true;
-    const details = this.pendingRotationWarnings.splice(0, this.pendingRotationWarnings.length);
+    const details = [...this.pendingRotationWarnings];
     try {
       this.db.exec('BEGIN IMMEDIATE');
       try {
@@ -1042,11 +1043,14 @@ export class Store {
           }
         }
         this.db.exec('COMMIT');
+        // 저장 트랜잭션이 실제로 COMMIT 성공한 뒤에만 대기열에서 제거하여 1차 flush 실패 시 유실 방지
+        const committedSet = new Set(details);
+        this.pendingRotationWarnings = this.pendingRotationWarnings.filter((item) => !committedSet.has(item));
       } catch {
         if (this.db.isTransaction) this.db.exec('ROLLBACK');
       }
     } catch {
-      // 경보 기록 실패도 주문/보호매도 진행을 막지 않음
+      // 경보 기록 실패 시 pendingRotationWarnings에 보존되어 다음 flush에서 재시도됨
     } finally {
       this.flushingRotationWarnings = false;
     }
@@ -1479,10 +1483,30 @@ export class Store {
     return res.changes === 1;
   }
   private markAutopilotPositionClosedInTx(account: string, code: string, closedAt: string): void {
-    const maxRow = this.db
-      .prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM autopilot_claims WHERE account=? AND code=?')
-      .get(account, code) as { max_rowid?: unknown } | undefined;
-    const maxRowId = Number(maxRow?.max_rowid ?? 0);
+    const earliestOpenBuy = this.db
+      .prepare(
+        `SELECT MIN(c.rowid) AS min_open_rowid
+         FROM autopilot_claims c
+         LEFT JOIN paper_orders p ON p.request_id = c.request_id
+         WHERE c.account = ? AND c.code = ? AND c.side = 'buy'
+           AND (
+             c.status IN ('sending', 'accepted', 'partial', 'unknown')
+             OR json_extract(p.body, '$.status') IN ('sending', 'accepted', 'partial', 'unknown')
+           )`,
+      )
+      .get(account, code) as { min_open_rowid?: unknown } | undefined;
+
+    let sealUpToRowId: number;
+    if (earliestOpenBuy?.min_open_rowid !== null && earliestOpenBuy?.min_open_rowid !== undefined) {
+      // 현재 미결(sending/accepted/partial/unknown) 자체 매수 주문이 존재하면 해당 미결 주문은 절대 봉인하지 않음
+      sealUpToRowId = Math.max(0, Number(earliestOpenBuy.min_open_rowid) - 1);
+    } else {
+      const maxRow = this.db
+        .prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM autopilot_claims WHERE account=? AND code=?')
+        .get(account, code) as { max_rowid?: unknown } | undefined;
+      sealUpToRowId = Number(maxRow?.max_rowid ?? 0);
+    }
+
     this.db
       .prepare(
         `INSERT INTO autopilot_position_closures (account, code, closed_after_claim_rowid, closed_at)
@@ -1491,7 +1515,181 @@ export class Store {
            closed_after_claim_rowid = MAX(autopilot_position_closures.closed_after_claim_rowid, excluded.closed_after_claim_rowid),
            closed_at = excluded.closed_at`,
       )
-      .run(account, code, maxRowId, closedAt);
+      .run(account, code, sealUpToRowId, closedAt);
+    this.db
+      .prepare('DELETE FROM autopilot_position_tracking WHERE account=? AND code=?')
+      .run(account, code);
+  }
+  sealLiquidatedAutopilotSymbol(account: string, code: string, closedAt: string): void {
+    if (this.db.isTransaction) {
+      this.markAutopilotPositionClosedInTx(account, code, closedAt);
+      return;
+    }
+    this.runInImmediateTx(() => {
+      this.markAutopilotPositionClosedInTx(account, code, closedAt);
+    });
+  }
+  autopilotPositionTracking(
+    account: string,
+    code: string,
+  ): {
+    managedQty: number;
+    sellFills: Record<string, number>;
+    apBuyFills: Record<string, number>;
+    updatedAt: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT managed_qty, sell_fills_json, ap_buy_fills_json, updated_at FROM autopilot_position_tracking WHERE account=? AND code=?',
+      )
+      .get(account, code) as
+      | {
+          managed_qty?: unknown;
+          sell_fills_json?: unknown;
+          ap_buy_fills_json?: unknown;
+          updated_at?: unknown;
+        }
+      | undefined;
+    if (!row) return null;
+    try {
+      const sellFills = JSON.parse(String(row.sell_fills_json ?? '{}')) as Record<string, number>;
+      const apBuyFills = JSON.parse(String(row.ap_buy_fills_json ?? '{}')) as Record<string, number>;
+      return {
+        managedQty: Math.max(0, Math.trunc(Number(row.managed_qty ?? 0))),
+        sellFills: sellFills && typeof sellFills === 'object' ? sellFills : {},
+        apBuyFills: apBuyFills && typeof apBuyFills === 'object' ? apBuyFills : {},
+        updatedAt: String(row.updated_at ?? ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * 특정 종목의 누적 매도 체결 수량 맵(`paper_orders` + `paper_orders_archive` + `brokerOrders` 중복 제거)과
+   * 마지막 청산 봉인 이후 자율 매수 claim별 체결 수량 맵을 산출한다.
+   */
+  computeSymbolOrderFillSnapshot(
+    account: string,
+    code: string,
+    brokerOrders?: readonly BrokerOrder[],
+  ): {
+    sellFills: Record<string, number>;
+    apBuyFills: Record<string, number>;
+    unsealedBuyFilledTotal: number;
+    sellsAfterUnsealedBuyTotal: number;
+  } {
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const sellFills: Record<string, number> = {};
+    const sellMeta = new Map<string, { date: string; brokerNum: number | null; createdAtMs: number | null }>();
+
+    const allLocal = this.paperOrdersAll();
+    const localByReq = new Map<string, PaperOrder>();
+    for (const o of allLocal) {
+      localByReq.set(o.requestId, o);
+      if (o.code !== code || o.side !== 'sell' || o.filled <= 0) continue;
+      const key = o.brokerId ? `b:${o.tradeDate}:${normId(o.brokerId)}` : `r:${o.requestId}`;
+      sellFills[key] = Math.max(sellFills[key] ?? 0, o.filled);
+      const createdMs = Date.parse(o.createdAt);
+      const bNum = o.brokerId && /^\d+$/.test(normId(o.brokerId)) ? Number(normId(o.brokerId)) : null;
+      sellMeta.set(key, {
+        date: o.tradeDate,
+        brokerNum: bNum,
+        createdAtMs: Number.isFinite(createdMs) ? createdMs : null,
+      });
+    }
+
+    if (brokerOrders) {
+      for (const r of brokerOrders) {
+        if (r.quantityInconsistent || r.code !== code || r.side !== 'sell' || r.filled <= 0) continue;
+        const key = `b:${r.date}:${normId(r.brokerId)}`;
+        sellFills[key] = Math.max(sellFills[key] ?? 0, r.filled);
+        if (!sellMeta.has(key)) {
+          const bNum = /^\d+$/.test(normId(r.brokerId)) ? Number(normId(r.brokerId)) : null;
+          sellMeta.set(key, { date: r.date, brokerNum: bNum, createdAtMs: null });
+        }
+      }
+    }
+
+    const closureRow = this.db
+      .prepare('SELECT closed_after_claim_rowid FROM autopilot_position_closures WHERE account=? AND code=?')
+      .get(account, code) as { closed_after_claim_rowid?: unknown } | undefined;
+    const minRowId = Number(closureRow?.closed_after_claim_rowid ?? 0);
+
+    const unsealedBuyClaims = this.db
+      .prepare(
+        "SELECT rowid, request_id, day, status, created_at FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? ORDER BY rowid",
+      )
+      .all(account, code, minRowId) as Array<{
+      request_id: string;
+      day: string;
+      status: string;
+      created_at: string;
+    }>;
+
+    const brokerBuyByKey = new Map<string, number>();
+    if (brokerOrders) {
+      for (const r of brokerOrders) {
+        if (r.quantityInconsistent || r.code !== code || r.side !== 'buy' || r.filled <= 0) continue;
+        const key = `${r.date}:${normId(r.brokerId)}`;
+        brokerBuyByKey.set(key, Math.max(brokerBuyByKey.get(key) ?? 0, r.filled));
+      }
+    }
+
+    const apBuyFills: Record<string, number> = {};
+    let unsealedBuyFilledTotal = 0;
+    let earliestBuyDate: string | null = null;
+    let earliestBuyBrokerNum: number | null = null;
+    let earliestBuyCreatedMs: number | null = null;
+
+    for (const claim of unsealedBuyClaims) {
+      const localOrder = localByReq.get(String(claim.request_id));
+      let filled = localOrder?.filled ?? 0;
+      if (localOrder?.brokerId) {
+        const bKey = `${localOrder.tradeDate}:${normId(localOrder.brokerId)}`;
+        filled = Math.max(filled, brokerBuyByKey.get(bKey) ?? 0);
+      }
+      if (filled > 0) {
+        apBuyFills[String(claim.request_id)] = filled;
+        unsealedBuyFilledTotal += filled;
+        const bDate = localOrder?.tradeDate ?? String(claim.day).replaceAll('-', '');
+        const bNum =
+          localOrder?.brokerId && /^\d+$/.test(normId(localOrder.brokerId))
+            ? Number(normId(localOrder.brokerId))
+            : null;
+        const cMs = Date.parse(localOrder?.createdAt ?? String(claim.created_at));
+        if (earliestBuyDate === null || bDate < earliestBuyDate) {
+          earliestBuyDate = bDate;
+          earliestBuyBrokerNum = bNum;
+          earliestBuyCreatedMs = Number.isFinite(cMs) ? cMs : null;
+        }
+      }
+    }
+
+    let sellsAfterUnsealedBuyTotal = 0;
+    if (earliestBuyDate !== null) {
+      for (const [key, qty] of Object.entries(sellFills)) {
+        const meta = sellMeta.get(key);
+        if (!meta) continue;
+        if (meta.date > earliestBuyDate) {
+          sellsAfterUnsealedBuyTotal += qty;
+        } else if (meta.date === earliestBuyDate) {
+          if (meta.brokerNum !== null && earliestBuyBrokerNum !== null) {
+            if (meta.brokerNum > earliestBuyBrokerNum) sellsAfterUnsealedBuyTotal += qty;
+          } else if (meta.createdAtMs !== null && earliestBuyCreatedMs !== null) {
+            if (meta.createdAtMs >= earliestBuyCreatedMs) sellsAfterUnsealedBuyTotal += qty;
+          } else {
+            sellsAfterUnsealedBuyTotal += qty;
+          }
+        }
+      }
+    }
+
+    return {
+      sellFills,
+      apBuyFills,
+      unsealedBuyFilledTotal,
+      sellsAfterUnsealedBuyTotal,
+    };
   }
   /**
    * 마지막 전량 청산 이후 현재까지 열린 자율 모의매매 신규 진입(`side='buy'`, `status != 'rejected'`) 이력이 있는지 확인한다.
@@ -2212,7 +2410,17 @@ export class Store {
   replaceAutopilotPositions(
     account: string,
     positions: PaperAutopilotPositionState[],
-    options?: { sealUnheldHistoricalClaims?: boolean },
+    options?: {
+      sealUnheldHistoricalClaims?: boolean;
+      trackingByCode?: ReadonlyMap<
+        string,
+        {
+          managedQty: number;
+          sellFills: Record<string, number>;
+          apBuyFills: Record<string, number>;
+        }
+      >;
+    },
   ) {
     const nowIso = new Date().toISOString();
     this.runInImmediateTx(() => {
@@ -2236,6 +2444,84 @@ export class Store {
       }
       for (const pos of positions) {
         this.saveAutopilotPosition(account, pos);
+        if (pos.managedByAutopilot && options?.trackingByCode?.has(pos.code)) {
+          const tr = options.trackingByCode.get(pos.code)!;
+          this.db
+            .prepare(
+              `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(account, code) DO UPDATE SET
+                 managed_qty = excluded.managed_qty,
+                 sell_fills_json = excluded.sell_fills_json,
+                 ap_buy_fills_json = excluded.ap_buy_fills_json,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              account,
+              pos.code,
+              Math.max(0, Math.trunc(tr.managedQty)),
+              JSON.stringify(tr.sellFills),
+              JSON.stringify(tr.apBuyFills),
+              pos.updatedAt,
+            );
+        } else if (!pos.managedByAutopilot) {
+          this.db
+            .prepare('DELETE FROM autopilot_position_tracking WHERE account=? AND code=?')
+            .run(account, pos.code);
+        }
+      }
+    });
+  }
+  /**
+   * 비가동(disarmed) 상태에서 계좌 잔고·당일 주문 대조 시
+   * 보유 0이 된 포지션을 제거하고, 관측 사이에 전량 매도 체결 후 외부 수동 재매수된 포지션의 `managedByAutopilot`을 즉시 해제한다.
+   */
+  reconcileDisarmedAutopilotPositions(
+    account: string,
+    heldPositions: readonly { code: string; qty: number }[],
+    nowIso: string,
+    brokerOrders?: readonly BrokerOrder[],
+  ): void {
+    const activeHeld = new Map<string, number>();
+    for (const p of heldPositions) {
+      if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
+        activeHeld.set(p.code, Math.floor(p.qty));
+      }
+    }
+    const existing = this.autopilotPositions(account);
+    if (existing.length === 0) return;
+
+    this.runInImmediateTx(() => {
+      for (const pos of existing) {
+        const heldQty = activeHeld.get(pos.code) ?? 0;
+        if (heldQty <= 0) {
+          this.db.prepare('DELETE FROM autopilot_positions WHERE account=? AND code=?').run(account, pos.code);
+          this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
+          continue;
+        }
+        if (pos.managedByAutopilot) {
+          const tracking = this.autopilotPositionTracking(account, pos.code);
+          const snap = this.computeSymbolOrderFillSnapshot(account, pos.code, brokerOrders);
+          const baseManagedQty = tracking ? tracking.managedQty : pos.qty;
+          let deltaSellFilled = 0;
+          for (const [k, v] of Object.entries(snap.sellFills)) {
+            deltaSellFilled += Math.max(0, v - (tracking?.sellFills[k] ?? 0));
+          }
+          let deltaApBuyFilled = 0;
+          for (const [reqId, v] of Object.entries(snap.apBuyFills)) {
+            deltaApBuyFilled += Math.max(0, v - (tracking?.apBuyFills[reqId] ?? 0));
+          }
+          const survivingManagedQty = Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled;
+          if (survivingManagedQty <= 0) {
+            this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
+            this.saveAutopilotPosition(account, {
+              ...pos,
+              qty: heldQty,
+              managedByAutopilot: false,
+              updatedAt: nowIso,
+            });
+          }
+        }
       }
     });
   }

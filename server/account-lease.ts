@@ -123,7 +123,8 @@ export function isTestRunnerEnvironment(
     Boolean(env.NODE_TEST_CONTEXT) ||
     Boolean(env.PLAYWRIGHT_TEST) ||
     Boolean(env.TEST_WORKER_INDEX) ||
-    Boolean(env.E2E_WORKERS)
+    Boolean(env.E2E_WORKERS) ||
+    Boolean(env.E2E_PORT)
   ) {
     return true;
   }
@@ -136,9 +137,9 @@ export function isTestRunnerEnvironment(
 /**
  * 프로덕션 호스트 전역 계좌 Lease 디렉터리(`${XDG_STATE_HOME || ~/.local/state}/gon-stock03/account-leases`)를 도출한다.
  * - `STOCK_ACCOUNT_LEASE_DIR` 환경변수가 지정되면 최우선 적용한다.
- * - `:memory:` DB는 인스턴스별 임시 격리 디렉터리를 사용한다.
- * - 테스트 러너 실행(`NODE_ENV=test`, `NODE_TEST_CONTEXT`, `PLAYWRIGHT_TEST`, `--test` 플래그 등)에서만 DB별 경로로 격리하며,
- *   운영 프로세스는 `/tmp`(`os.tmpdir()`) 하위 DB 경로라도 항상 동일한 호스트 전역 Lease 디렉터리로 수렴한다.
+ * - 테스트 러너 실행(`NODE_ENV=test`, `NODE_TEST_CONTEXT`, `PLAYWRIGHT_TEST`, `E2E_WORKERS`, `--test` 플래그 등)에서만
+ *   `:memory:` 임시 경로 또는 DB별 경로로 격리한다.
+ * - 비-테스트 운영 프로세스는 `:memory:` 또는 `/tmp`(`os.tmpdir()`) 하위 DB라도 항상 동일한 호스트 전역 Lease 디렉터리로 수렴한다.
  */
 export function resolveDefaultAccountLeaseDir(
   dbPath: string,
@@ -149,16 +150,15 @@ export function resolveDefaultAccountLeaseDir(
   if (env.STOCK_ACCOUNT_LEASE_DIR && env.STOCK_ACCOUNT_LEASE_DIR.trim().length > 0) {
     return { leaseDir: resolve(env.STOCK_ACCOUNT_LEASE_DIR.trim()), ephemeral: false };
   }
-  if (dbPath === ':memory:') {
-    return {
-      leaseDir: join(tmpdir(), `gon-stock03-mem-lease-${process.pid}-${randomUUID()}`),
-      ephemeral: true,
-    };
-  }
 
-  const absPath = resolve(dbPath);
   if (isTestRunnerEnvironment(env, argv, execArgv)) {
-    return { leaseDir: `${absPath}.account-leases`, ephemeral: false };
+    if (dbPath === ':memory:') {
+      return {
+        leaseDir: join(tmpdir(), `gon-stock03-mem-lease-${process.pid}-${randomUUID()}`),
+        ephemeral: true,
+      };
+    }
+    return { leaseDir: `${resolve(dbPath)}.account-leases`, ephemeral: false };
   }
 
   const xdgState = env.XDG_STATE_HOME?.trim();
