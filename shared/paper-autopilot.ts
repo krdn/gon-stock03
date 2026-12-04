@@ -213,6 +213,7 @@ export const paperAutopilotPositionStateSchema = z.strictObject({
   entryDay: isoDaySchema,
   carriedOver: z.boolean(),
   managedByAutopilot: z.boolean().default(true),
+  managedQty: z.int().nonnegative().optional(),
   updatedAt: z.iso.datetime(),
 });
 export type PaperAutopilotPositionState = z.infer<typeof paperAutopilotPositionStateSchema>;

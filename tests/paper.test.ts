@@ -158,18 +158,18 @@ test('reconciliation rejects a reused broker ID with different price or organiza
 });
 
 test('impossible fill quantities and duplicate broker rows cannot release an unknown order', async () => {
-  // 1) filled + remaining > qty 개별 모순 행은 전체 조회를 죽이지 않고 quantityInconsistent=true로 격리하며 unknown 해제 금지
-  {
+  // 1) 수량 초과(tot_ccld_qty > ord_qty) 및 0/소수/음수 수량 오염 행은 전체 조회를 죽이지 않고 quantityInconsistent=true로 격리하며 unknown 해제 금지
+  for (const rowOverride of [{ tot_ccld_qty: '2', rmn_qty: '0' }, { ord_qty: '0' }, { tot_ccld_qty: '1.5' }, { rmn_qty: '-1' }] as Record<string, string>[]) {
     const f = fixture('success'); try {
       const order = await f.broker.submit(input()); f.store.savePaper({ ...order, status: 'unknown' });
-      f.response.rows = [brokerRow({ tot_ccld_qty: '2', rmn_qty: '0' })];
+      f.response.rows = [brokerRow(rowOverride)];
       const refreshed = await f.broker.refresh();
       assert.equal(refreshed.brokerOrders[0].quantityInconsistent, true);
       assert.equal(f.store.paperOrders()[0].status, 'unknown');
     } finally { f.store.close(); }
   }
-  // 2) ord_qty <= 0 또는 중복 주문번호는 응답 계약 예외로 거부하며 unknown 해제 금지
-  for (const rows of [[brokerRow({ ord_qty: '0' })], [brokerRow(), brokerRow()]]) {
+  // 2) 행 식별 불가(odno='0') 또는 중복 주문번호는 응답 계약 예외로 거부하며 unknown 해제 금지
+  for (const rows of [[brokerRow({ odno: '0' })], [brokerRow(), brokerRow()]]) {
     const f = fixture('success'); try {
       const order = await f.broker.submit(input()); f.store.savePaper({ ...order, status: 'unknown' }); f.response.rows = rows;
       await assert.rejects(f.broker.refresh(), /계약|중복|수량/);

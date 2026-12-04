@@ -1584,10 +1584,28 @@ export class Store {
 
     const allLocal = this.paperOrdersAll();
     const localByReq = new Map<string, PaperOrder>();
+    // 로컬 원장 주문과 브로커 행의 동일 주문 매핑(tradeDate::orgNo::brokerId -> requestId)
+    const localSellReqByComposite = new Map<string, string>();
+    const unorgLocalSellsByDateBroker = new Map<string, string[]>();
+
     for (const o of allLocal) {
       localByReq.set(o.requestId, o);
-      if (o.code !== code || o.side !== 'sell' || o.filled <= 0) continue;
-      const key = o.brokerId ? `b:${o.tradeDate}:${normId(o.brokerId)}` : `r:${o.requestId}`;
+      if (o.code !== code || o.side !== 'sell') continue;
+      if (o.brokerId) {
+        if (o.organization && o.organization.trim().length > 0) {
+          const comp = `${o.tradeDate}::${normId(o.organization)}::${normId(o.brokerId)}`;
+          if (!localSellReqByComposite.has(comp)) {
+            localSellReqByComposite.set(comp, o.requestId);
+          }
+        } else {
+          const fb = `${o.tradeDate}::${normId(o.brokerId)}`;
+          const arr = unorgLocalSellsByDateBroker.get(fb) ?? [];
+          arr.push(o.requestId);
+          unorgLocalSellsByDateBroker.set(fb, arr);
+        }
+      }
+      if (o.filled <= 0) continue;
+      const key = `req:${o.requestId}`;
       sellFills[key] = Math.max(sellFills[key] ?? 0, o.filled);
       const createdMs = Date.parse(o.createdAt);
       const bNum = o.brokerId && /^\d+$/.test(normId(o.brokerId)) ? Number(normId(o.brokerId)) : null;
@@ -1599,9 +1617,24 @@ export class Store {
     }
 
     if (brokerOrders) {
+      const brokerSellCountByDateBroker = new Map<string, number>();
       for (const r of brokerOrders) {
         if (r.quantityInconsistent || r.code !== code || r.side !== 'sell' || r.filled <= 0) continue;
-        const key = `b:${r.date}:${normId(r.brokerId)}`;
+        const fb = `${r.date}::${normId(r.brokerId)}`;
+        brokerSellCountByDateBroker.set(fb, (brokerSellCountByDateBroker.get(fb) ?? 0) + 1);
+      }
+      for (const r of brokerOrders) {
+        if (r.quantityInconsistent || r.code !== code || r.side !== 'sell' || r.filled <= 0) continue;
+        const composite = `${r.date}::${normId(r.organization)}::${normId(r.brokerId)}`;
+        let linkedReq = localSellReqByComposite.get(composite);
+        if (!linkedReq) {
+          const fb = `${r.date}::${normId(r.brokerId)}`;
+          const cands = unorgLocalSellsByDateBroker.get(fb);
+          if (cands && cands.length === 1 && (brokerSellCountByDateBroker.get(fb) ?? 0) === 1) {
+            linkedReq = cands[0];
+          }
+        }
+        const key = linkedReq ? `req:${linkedReq}` : `brk:${composite}`;
         sellFills[key] = Math.max(sellFills[key] ?? 0, r.filled);
         if (!sellMeta.has(key)) {
           const bNum = /^\d+$/.test(normId(r.brokerId)) ? Number(normId(r.brokerId)) : null;
@@ -1626,12 +1659,15 @@ export class Store {
       created_at: string;
     }>;
 
-    const brokerBuyByKey = new Map<string, number>();
+    const brokerBuyByComposite = new Map<string, number>();
+    const brokerBuyUniqueByDateBroker = new Map<string, number | null>();
     if (brokerOrders) {
       for (const r of brokerOrders) {
         if (r.quantityInconsistent || r.code !== code || r.side !== 'buy' || r.filled <= 0) continue;
-        const key = `${r.date}:${normId(r.brokerId)}`;
-        brokerBuyByKey.set(key, Math.max(brokerBuyByKey.get(key) ?? 0, r.filled));
+        const comp = `${r.date}::${normId(r.organization)}::${normId(r.brokerId)}`;
+        brokerBuyByComposite.set(comp, Math.max(brokerBuyByComposite.get(comp) ?? 0, r.filled));
+        const fb = `${r.date}::${normId(r.brokerId)}`;
+        brokerBuyUniqueByDateBroker.set(fb, brokerBuyUniqueByDateBroker.has(fb) ? null : r.filled);
       }
     }
 
@@ -1645,8 +1681,16 @@ export class Store {
       const localOrder = localByReq.get(String(claim.request_id));
       let filled = localOrder?.filled ?? 0;
       if (localOrder?.brokerId) {
-        const bKey = `${localOrder.tradeDate}:${normId(localOrder.brokerId)}`;
-        filled = Math.max(filled, brokerBuyByKey.get(bKey) ?? 0);
+        if (localOrder.organization && localOrder.organization.trim().length > 0) {
+          const comp = `${localOrder.tradeDate}::${normId(localOrder.organization)}::${normId(localOrder.brokerId)}`;
+          filled = Math.max(filled, brokerBuyByComposite.get(comp) ?? 0);
+        } else {
+          const fb = `${localOrder.tradeDate}::${normId(localOrder.brokerId)}`;
+          const uniq = brokerBuyUniqueByDateBroker.get(fb);
+          if (typeof uniq === 'number') {
+            filled = Math.max(filled, uniq);
+          }
+        }
       }
       if (filled > 0) {
         apBuyFills[String(claim.request_id)] = filled;
@@ -2444,7 +2488,7 @@ export class Store {
       }
       for (const pos of positions) {
         this.saveAutopilotPosition(account, pos);
-        if (pos.managedByAutopilot && options?.trackingByCode?.has(pos.code)) {
+        if (options?.trackingByCode?.has(pos.code)) {
           const tr = options.trackingByCode.get(pos.code)!;
           this.db
             .prepare(
@@ -2459,7 +2503,7 @@ export class Store {
             .run(
               account,
               pos.code,
-              Math.max(0, Math.trunc(tr.managedQty)),
+              pos.managedByAutopilot ? Math.max(0, Math.trunc(tr.managedQty)) : 0,
               JSON.stringify(tr.sellFills),
               JSON.stringify(tr.apBuyFills),
               pos.updatedAt,
@@ -2502,7 +2546,11 @@ export class Store {
         if (pos.managedByAutopilot) {
           const tracking = this.autopilotPositionTracking(account, pos.code);
           const snap = this.computeSymbolOrderFillSnapshot(account, pos.code, brokerOrders);
-          const baseManagedQty = tracking ? tracking.managedQty : pos.qty;
+          const baseManagedQty = tracking
+            ? tracking.managedQty
+            : pos.managedQty !== undefined
+              ? pos.managedQty
+              : pos.qty;
           let deltaSellFilled = 0;
           for (const [k, v] of Object.entries(snap.sellFills)) {
             deltaSellFilled += Math.max(0, v - (tracking?.sellFills[k] ?? 0));
@@ -2511,15 +2559,45 @@ export class Store {
           for (const [reqId, v] of Object.entries(snap.apBuyFills)) {
             deltaApBuyFilled += Math.max(0, v - (tracking?.apBuyFills[reqId] ?? 0));
           }
-          const survivingManagedQty = Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled;
+          const survivingManagedQty = Math.min(
+            heldQty,
+            Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled,
+          );
           if (survivingManagedQty <= 0) {
             this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
             this.saveAutopilotPosition(account, {
               ...pos,
               qty: heldQty,
+              managedQty: 0,
               managedByAutopilot: false,
               updatedAt: nowIso,
             });
+          } else {
+            this.saveAutopilotPosition(account, {
+              ...pos,
+              qty: heldQty,
+              managedQty: survivingManagedQty,
+              managedByAutopilot: true,
+              updatedAt: nowIso,
+            });
+            this.db
+              .prepare(
+                `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(account, code) DO UPDATE SET
+                   managed_qty = excluded.managed_qty,
+                   sell_fills_json = excluded.sell_fills_json,
+                   ap_buy_fills_json = excluded.ap_buy_fills_json,
+                   updated_at = excluded.updated_at`,
+              )
+              .run(
+                account,
+                pos.code,
+                survivingManagedQty,
+                JSON.stringify(snap.sellFills),
+                JSON.stringify(snap.apBuyFills),
+                nowIso,
+              );
           }
         }
       }

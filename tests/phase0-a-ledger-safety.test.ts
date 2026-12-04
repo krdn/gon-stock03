@@ -4028,3 +4028,599 @@ test('[R4-M3·m3] (a) 비테스트 런타임에서는 :memory: DB 2개 인스턴
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// 20. [R5-B1] managedQty 상한 보호매도 · 미체결(filled=0) 외부 보유 오인수 차단 · 매도 복합키 분리
+// ============================================================================
+
+test('[R5-B1] (a) 관리 1주 + 외부 3주(계좌 4주) 시 보호매도는 1주만 발주되며, (b) 자체 미체결 accepted(filled=0)만 있을 때 외부 보유 1주는 managedByAutopilot=false이고, (c) 서로 다른 orgNo의 동일 brokerId 매도 2건도 중복 제거 없이 합산 전량 청산된다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T09:15:00+09:00'),
+  });
+  const acct = h.kis.accountFingerprint();
+  seedMasterAndBars(h.store, [
+    { code: '005930', name: '삼성전자', sector: '반도체' },
+    { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    { code: '035420', name: 'NAVER', sector: '인터넷' },
+  ]);
+  seedPreOpenBaseline(h.store, acct, '2026-12-03', 10_000_000);
+  h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+  h.mockState.quotes.set('000660', { price: 100_000, upper: 130_000, lower: 70_000, tickSize: 100 });
+  h.mockState.quotes.set('035420', { price: 100_000, upper: 130_000, lower: 70_000, tickSize: 100 });
+
+  const srv = await h.startHttpServer();
+  try {
+    // 1회 매수 주문 상한을 100,000원으로 낮춰 Autopilot 자체 매수 시 005930을 정확히 1주만 매수하도록 설정
+    await srv.postJson('/api/autopilot/policy', {
+      expectedRevision: 1,
+      policy: { useChandelierTrail: false, stopLossPct: 3.5, maxOrderAmount: 100_000 },
+    });
+
+    // 먼저 035420 2주와 000660 2주를 명시 인수(각 managedQty=2)로 가동 시작 (후속 (c) orgNo 및 requestId 테스트용)
+    h.mockState.positions = [
+      { pdno: '035420', prdt_name: 'NAVER', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+      { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+    ];
+    const armRes = await srv.postJson('/api/autopilot/arm', { adoptExistingHoldings: ['035420', '000660'] });
+    assert.equal(armRes.status, 200);
+    const ws = h.sockets.at(-1)!;
+    ws.emit('open');
+    ws.acknowledgeAll(armRes.body.autopilot.signalBook.subscribedCodes, CANARY.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // --- (b) 검증: 005930 자체 매수 accepted(filled=0) 발주 직후, 아직 미체결인데 외부에서 005930 1주 보유가 관측된 경우 ---
+    h.mockState.quotes.set('005930', { price: 74_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.setNow(Date.parse('2026-12-03T09:15:03+09:00'));
+    ws.frame(buildWsPriceFrame('005930', 74_000, 30, '091502', '20261203'));
+    await new Promise((r) => setTimeout(r, 80));
+
+    const apBuyOrder = h.mockState.brokerOrders.find((r) => r.pdno === '005930' && r.sll_buy_dvsn_cd === '02')!;
+    assert.equal(apBuyOrder.ord_qty, '1');
+    assert.equal(apBuyOrder.tot_ccld_qty, '0'); // 아직 filled === 0!
+
+    // 자체 매수는 미체결(filled=0)인 상태에서 외부 수동 보유 1주 등장
+    h.mockState.positions = [
+      { pdno: '035420', prdt_name: 'NAVER', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+      { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '73000', prpr: '73000' },
+    ];
+    await srv.postJson('/api/kis/orders', {});
+    const snapWhileZeroFill = (await srv.getJson('/api/autopilot')).body;
+    const posSamsungZeroFill = snapWhileZeroFill.positions.find((p: { code: string }) => p.code === '005930');
+    assert.equal(
+      posSamsungZeroFill?.managedByAutopilot,
+      false,
+      '(b) 자체 미체결 accepted(filled=0)만 있을 때 외부 보유 1주는 managedByAutopilot=false여야 한다',
+    );
+    assert.equal(posSamsungZeroFill?.managedQty, 0);
+
+    // 이제 maxOrderAmount를 500,000원으로 올려(4주 상한가 364,000원 <= 500,000원) 금액 상한이 아닌 오직 managedQty(1주) 상한만으로 1주 캡핑됨을 검증!
+    const curRev = (await srv.getJson('/api/autopilot')).body.revision as number;
+    await srv.postJson('/api/autopilot/policy', {
+      expectedRevision: curRev,
+      policy: { maxOrderAmount: 500_000 },
+    });
+
+    // --- (a) 검증: 이제 자체 매수 1주가 체결(filled=1)되고 외부 보유도 총 3주(계좌 합계 4주)인 상태에서 손절 발동 ---
+    apBuyOrder.tot_ccld_qty = '1';
+    apBuyOrder.rmn_qty = '0';
+    h.mockState.positions = [
+      { pdno: '035420', prdt_name: 'NAVER', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+      { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '4', ord_psbl_qty: '4', pchs_avg_pric: '74000', prpr: '74000' },
+    ];
+    h.setNow(Date.parse('2026-12-03T09:15:06+09:00'));
+    await srv.postJson('/api/kis/orders', {});
+
+    const snapMixedHoldings = (await srv.getJson('/api/autopilot')).body;
+    const posSamsungMixed = snapMixedHoldings.positions.find((p: { code: string }) => p.code === '005930');
+    assert.equal(posSamsungMixed?.qty, 4);
+    assert.equal(posSamsungMixed?.managedByAutopilot, true);
+    assert.equal(posSamsungMixed?.managedQty, 1, '(a) 관리 1주 + 외부 3주 합산 잔고에서 managedQty는 정확히 1주여야 한다');
+
+    // 가격 급락(70,000원 < 손절선 71,410원) 시 보호매도는 계좌 전체 4주가 아니라 관리분 1주만 발주!
+    h.mockState.quotes.set('005930', { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.setNow(Date.parse('2026-12-03T09:15:08+09:00'));
+    ws.frame(buildWsPriceFrame('005930', 70_000, 60, '091508', '20261203'));
+    await new Promise((r) => setTimeout(r, 80));
+
+    const samsungSells = h.submittedOrders.filter((o) => o.body.PDNO === '005930' && o.tr === 'VTTC0011U');
+    assert.equal(samsungSells.length, 1, '(a) 관리 1주가 손절선에 도달하면 보호매도 1건이 정상 발주되어야 한다');
+    assert.equal(
+      samsungSells[0]!.body.ORD_QTY,
+      '1',
+      '(a) 관리 1주 + 외부 3주(계좌 4주) 상태에서 보호매도 발주 수량은 반드시 managedQty(1주)로 상한 캡핑되어야 한다',
+    );
+
+    // 보호매도 1주가 체결되어 남은 계좌 잔고 3주(전량 외부 보유분)가 되면 managedQty=0, managedByAutopilot=false로 전환되고 추가 보호매도가 0건이어야 함!
+    const protSellBrokerRow = h.mockState.brokerOrders.find(
+      (r) => r.pdno === '005930' && r.sll_buy_dvsn_cd === '01',
+    )!;
+    protSellBrokerRow.tot_ccld_qty = '1';
+    protSellBrokerRow.rmn_qty = '0';
+    h.mockState.positions = [
+      { pdno: '035420', prdt_name: 'NAVER', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+      { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '100000', prpr: '100000' },
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '3', ord_psbl_qty: '3', pchs_avg_pric: '73667', prpr: '69500' },
+    ];
+    h.setNow(Date.parse('2026-12-03T09:16:00+09:00'));
+    await srv.postJson('/api/kis/orders', {});
+    const snapAfterProtFill = (await srv.getJson('/api/autopilot')).body;
+    const posSamsungRemainingExternal = snapAfterProtFill.positions.find(
+      (p: { code: string }) => p.code === '005930',
+    );
+    assert.equal(posSamsungRemainingExternal?.qty, 3);
+    assert.equal(posSamsungRemainingExternal?.managedQty, 0);
+    assert.equal(
+      posSamsungRemainingExternal?.managedByAutopilot,
+      false,
+      '(a) 관리분 1주 청산 완료 후 남은 외부 3주는 managedByAutopilot=false로 전환되어 보호매도 대상에서 제외되어야 한다',
+    );
+    h.setNow(Date.parse('2026-12-03T09:16:05+09:00'));
+    ws.frame(buildWsPriceFrame('005930', 68_000, 90, '091605', '20261203'));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      h.submittedOrders.filter((o) => o.body.PDNO === '005930' && o.tr === 'VTTC0011U').length,
+      1,
+      '(a) managedQty <= 0인 남은 외부 3주에 대해서는 추가 급락 시에도 보호매도가 절대 추가 발주되지 않아야 한다',
+    );
+
+    // --- (c) 검증: (c-1) 브로커 행 서로 다른 orgNo('01234', '05678') 동일 brokerId('91001') 매도 2건 합산 전량 청산 + (c-2) 로컬 서로 다른 requestId 동일 brokerId('92001') 매도 2건 합산 전량 청산 ---
+    h.store.savePaper({
+      requestId: 'r5-b1-local-sell-req-1',
+      code: '000660',
+      side: 'sell',
+      qty: 1,
+      price: 99_000,
+      createdAt: '2026-12-03T00:17:00.000Z',
+      tradeDate: '20261203',
+      status: 'filled',
+      brokerId: '92001',
+      organization: '01234',
+      filled: 1,
+      remaining: 0,
+      message: '로컬 매도 1 체결',
+    });
+    h.store.savePaper({
+      requestId: 'r5-b1-local-sell-req-2',
+      code: '000660',
+      side: 'sell',
+      qty: 1,
+      price: 99_000,
+      createdAt: '2026-12-03T00:17:10.000Z',
+      tradeDate: '20261203',
+      status: 'filled',
+      brokerId: '92001', // 동일 brokerId, 서로 다른 requestId & organization!
+      organization: '05678',
+      filled: 1,
+      remaining: 0,
+      message: '로컬 매도 2 체결',
+    });
+    h.mockState.brokerOrders.push(
+      {
+        odno: '91001',
+        ord_dt: '20261203',
+        pdno: '035420',
+        prdt_name: 'NAVER',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '1',
+        ord_unpr: '99000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '99000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234', // 조직 1
+      },
+      {
+        odno: '91001', // 동일 brokerId!
+        ord_dt: '20261203',
+        pdno: '035420',
+        prdt_name: 'NAVER',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '1',
+        ord_unpr: '99000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '99000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '05678', // 서로 다른 조직 2!
+      },
+      {
+        odno: '91002',
+        ord_dt: '20261203',
+        pdno: '035420',
+        prdt_name: 'NAVER',
+        sll_buy_dvsn_cd: '02', // 외부 재매수 1주
+        ord_qty: '1',
+        ord_unpr: '98000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '98000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '05678',
+      },
+      {
+        odno: '92001',
+        ord_dt: '20261203',
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '1',
+        ord_unpr: '99000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '99000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+      {
+        odno: '92001',
+        ord_dt: '20261203',
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '1',
+        ord_unpr: '99000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '99000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '05678',
+      },
+    );
+    h.mockState.positions = [
+      { pdno: '035420', prdt_name: 'NAVER', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '98000', prpr: '98000' },
+      { pdno: '000660', prdt_name: 'SK하이닉스', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '98000', prpr: '98000' },
+      { pdno: '005930', prdt_name: '삼성전자', hldg_qty: '3', ord_psbl_qty: '3', pchs_avg_pric: '73667', prpr: '68000' },
+    ];
+    h.setNow(Date.parse('2026-12-03T09:18:00+09:00'));
+    const refreshMultiOrg = await srv.postJson('/api/kis/orders', {});
+    assert.equal(refreshMultiOrg.status, 200);
+
+    const snapAfterMultiOrg = (await srv.getJson('/api/autopilot')).body;
+    const posNaverAfter = snapAfterMultiOrg.positions.find((p: { code: string }) => p.code === '035420');
+    assert.equal(
+      posNaverAfter?.managedByAutopilot,
+      false,
+      '(c-1) 서로 다른 orgNo의 동일 brokerId 매도 2건(1주+1주)이 축소되지 않고 전량 청산(2주)으로 계산되어 외부 재매수 1주는 managedByAutopilot=false여야 한다',
+    );
+    assert.equal(posNaverAfter?.managedQty, 0);
+
+    const posHynixAfter = snapAfterMultiOrg.positions.find((p: { code: string }) => p.code === '000660');
+    assert.equal(
+      posHynixAfter?.managedByAutopilot,
+      false,
+      '(c-2) 서로 다른 requestId의 동일 brokerId 로컬 매도 2건(1주+1주)도 축소되지 않고 전량 청산(2주)으로 계산되어 외부 재매수 1주는 managedByAutopilot=false여야 한다',
+    );
+    assert.equal(posHynixAfter?.managedQty, 0);
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 21. [R5-B2 & M1] 체결량 변동 시 옛 fillAmount 복사 금지 및 수동 확정 동일 행 허위 모순 경보 0건
+// ============================================================================
+
+test('[R5-B2·M1] (a) 체결량 변동(1주/70000 -> 2주/금액생략) 시 자동·수동 확정 모두 옛 70000원으로 오염되지 않으며, (b) 취소·거부 혼재 행 수동 확정 직후 동일 브로커 행 재조회에서 허위 reconcile_contradiction이 발생하지 않고 실제 수량 변경 시에만 경보가 발생한다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T10:10:00+09:00'),
+  });
+  const srv = await h.startHttpServer();
+  try {
+    // --- (a-1) 자동 확정: 로컬 1주/70,000 -> inspect 2주/140,000 -> 최신 2주/금액생략 => 140,000 보존 (절대 70,000 금지!) ---
+    const autoInspectHasAmtId = randomUUID();
+    h.store.savePaper({
+      requestId: autoInspectHasAmtId,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: '2026-12-03T01:00:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '41001',
+      organization: '01234',
+      filled: 1,
+      fillAmount: 70_000, // 옛 1주 체결 금액!
+      remaining: 1,
+      message: '불명',
+    });
+    h.mockState.brokerOrders = [
+      {
+        odno: '41001',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '140000', // inspect 시점 2주 금액 140,000원!
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    const inspA1 = await srv.postJson('/api/kis/recovery/inspect', { id: autoInspectHasAmtId });
+    assert.equal(inspA1.status, 200);
+    delete h.mockState.brokerOrders[0]!.tot_ccld_amt; // confirm 재조회 시 금액 생략!
+
+    const confA1 = await srv.postJson('/api/kis/recovery/confirm', {
+      id: autoInspectHasAmtId,
+      evidenceId: inspA1.body.evidenceId,
+      brokerId: '41001',
+      organization: '01234',
+      confirmed: true,
+    });
+    assert.equal(confA1.status, 200);
+    assert.equal(confA1.body.order.filled, 2);
+    assert.equal(confA1.body.order.fillAmount, 140_000, '(a-1) 로컬 옛 70,000원이 아니라 inspect 동일 체결량(2주)의 140,000원이 저장되어야 한다');
+
+    // --- (a-2) 수동 확정: 로컬 1주/70,000 -> inspect 1주/70,000 -> 최신 2주/금액생략 => undefined 비움 (절대 70,000 금지!) ---
+    const manualQtyChangedId = randomUUID();
+    h.store.savePaper({
+      requestId: manualQtyChangedId,
+      code: '005930',
+      side: 'buy',
+      qty: 4,
+      price: 70_000,
+      createdAt: '2026-12-03T01:02:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '41002',
+      organization: '01234',
+      filled: 1,
+      fillAmount: 70_000, // 옛 1주 체결 금액!
+      remaining: 3,
+      message: '불명',
+    });
+    h.mockState.brokerOrders = [
+      {
+        odno: '41002',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '4',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+    ];
+    const inspA2 = await srv.postJson('/api/kis/recovery/inspect', { id: manualQtyChangedId });
+    assert.equal(inspA2.status, 200);
+
+    // confirm 시점에는 2주 체결로 늘었으나 tot_ccld_amt가 누락됨!
+    h.mockState.brokerOrders[0]!.tot_ccld_qty = '2';
+    delete h.mockState.brokerOrders[0]!.tot_ccld_amt;
+
+    const confA2 = await srv.postJson('/api/kis/recovery/confirm', {
+      id: manualQtyChangedId,
+      evidenceId: inspA2.body.evidenceId,
+      brokerId: '41002',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'cancelled',
+      reason: 'KIS 앱에서 2주 체결·2주 취소 확인',
+    });
+    assert.equal(confA2.status, 200);
+    assert.equal(confA2.body.order.filled, 2);
+    assert.equal(
+      confA2.body.order.fillAmount,
+      undefined,
+      '(a-2) 체결량이 1주->2주로 변경되고 최신 금액이 생략되면 옛 1주 금액(70,000원)을 절대 이어붙이지 말고 undefined여야 한다',
+    );
+
+    // --- (b) 취소 2주·거부 2주 혼재 행 수동 확정 직후 동일 브로커 행 재조회 시 허위 모순 경보 0건 & 실제 변경 시 1건 ---
+    const mixedId = randomUUID();
+    h.store.savePaper({
+      requestId: mixedId,
+      code: '005930',
+      side: 'buy',
+      qty: 5,
+      price: 70_000,
+      createdAt: '2026-12-03T01:05:00.000Z',
+      tradeDate: '20261203',
+      status: 'unknown',
+      brokerId: '41003',
+      organization: '01234',
+      filled: 0,
+      remaining: 5,
+      message: '불명',
+    });
+    h.mockState.brokerOrders = [
+      {
+        odno: '41003',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '5',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        cncl_cfrm_qty: '2',
+        rjct_qty: '2',
+        ord_gno_brno: '01234',
+      },
+    ];
+    const inspB = await srv.postJson('/api/kis/recovery/inspect', { id: mixedId });
+    const confB = await srv.postJson('/api/kis/recovery/confirm', {
+      id: mixedId,
+      evidenceId: inspB.body.evidenceId,
+      brokerId: '41003',
+      organization: '01234',
+      confirmed: true,
+      resolution: 'rejected',
+      reason: '1주 체결·2주 취소·2주 거부 확인 후 거부 종결',
+    });
+    assert.equal(confB.status, 200);
+
+    // 직후 수량 변화 없는 동일한 브로커 행으로 2회 연속 재조회 -> 허위 reconcile_contradiction 0건!
+    await srv.postJson('/api/kis/orders', {});
+    await srv.postJson('/api/kis/orders', {});
+    assert.equal(
+      h.store.paperAudit(mixedId).filter((a) => a.action === 'reconcile_contradiction').length,
+      0,
+      '(b) 수동 확정 직후 동일한 브로커 행 재조회에서는 허위 reconcile_contradiction 경보가 발생하면 안 된다',
+    );
+
+    // 이후 실제로 브로커 수량이 달라지면(예: tot_ccld_qty가 1 -> 2로 변동) 정상적으로 reconcile_contradiction 1건 기록!
+    h.mockState.brokerOrders[0]!.tot_ccld_qty = '2';
+    h.mockState.brokerOrders[0]!.cncl_cfrm_qty = '1';
+    await srv.postJson('/api/kis/orders', {});
+    assert.equal(
+      h.store.paperAudit(mixedId).filter((a) => a.action === 'reconcile_contradiction').length,
+      1,
+      '(b) 수동 확정 이후 브로커 행의 실제 수량이 달라지면 reconcile_contradiction 경보가 정상 1건 발생해야 한다',
+    );
+  } finally {
+    await srv.closeServer();
+    h.cleanup();
+  }
+});
+
+// ============================================================================
+// 22. [R5-M2] 필수 수량 필드(tot_ccld_qty 소수 · rmn_qty 음수) 오염 시에도 정상 행 보호 및 개별 행 격리
+// ============================================================================
+
+test('[R5-M2] 정상 주문 행과 tot_ccld_qty="1.5" 소수 오염 행 · rmn_qty="-1" 음수 오염 행이 한 응답에 함께 왔을 때 dailyOrders가 throw하지 않고 정상 행은 대조 완료되며 오염 행만 quantityInconsistent=true 및 unknown으로 격리된다', async (t) => {
+  const h = createPhase0Harness({
+    t,
+    initialNow: Date.parse('2026-12-03T11:00:00+09:00'),
+  });
+  const paper = new PaperBroker(h.store, h.kis);
+  try {
+    const okReqId = randomUUID();
+    const decimalFillReqId = randomUUID();
+    const negRemReqId = randomUUID();
+
+    h.store.savePaper({
+      requestId: okReqId,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: '2026-12-03T01:30:00.000Z',
+      tradeDate: '20261203',
+      status: 'accepted',
+      brokerId: '31001',
+      organization: '01234',
+      filled: 0,
+      remaining: 2,
+      message: '정상 접수',
+    });
+    h.store.savePaper({
+      requestId: decimalFillReqId,
+      code: '005930',
+      side: 'buy',
+      qty: 3,
+      price: 70_000,
+      createdAt: '2026-12-03T01:31:00.000Z',
+      tradeDate: '20261203',
+      status: 'accepted',
+      brokerId: '31002',
+      organization: '01234',
+      filled: 0,
+      remaining: 3,
+      message: '접수',
+    });
+    h.store.savePaper({
+      requestId: negRemReqId,
+      code: '005930',
+      side: 'buy',
+      qty: 3,
+      price: 70_000,
+      createdAt: '2026-12-03T01:32:00.000Z',
+      tradeDate: '20261203',
+      status: 'accepted',
+      brokerId: '31003',
+      organization: '01234',
+      filled: 0,
+      remaining: 3,
+      message: '접수',
+    });
+
+    h.mockState.brokerOrders = [
+      {
+        odno: '31001',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '140000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      },
+      {
+        odno: '31002',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '3',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1.5', // 소수 오염!
+        rmn_qty: '0',
+        cncl_yn: 'Y',
+        ord_gno_brno: '01234',
+      },
+      {
+        odno: '31003',
+        ord_dt: '20261203',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '3',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        rmn_qty: '-1', // 음수 오염!
+        cncl_yn: 'Y',
+        ord_gno_brno: '01234',
+      },
+    ];
+
+    const refreshed = await paper.refresh(true);
+    assert.doesNotThrow(() => paperLedgerSchema.parse({ orders: refreshed.orders }));
+
+    // 동반된 정상 행(31001)은 정상 filled 종결!
+    assert.equal(h.store.findPaperOrder(okReqId)?.status, 'filled');
+
+    // 오염 행 2건은 quantityInconsistent=true, cancelled=false로 격리되며 unknown 유지!
+    const decBroker = refreshed.brokerOrders.find((r) => r.brokerId === '31002')!;
+    assert.equal(decBroker.quantityInconsistent, true);
+    assert.equal(decBroker.cancelled, false);
+    assert.equal(h.store.findPaperOrder(decimalFillReqId)?.status, 'unknown');
+
+    const negBroker = refreshed.brokerOrders.find((r) => r.brokerId === '31003')!;
+    assert.equal(negBroker.quantityInconsistent, true);
+    assert.equal(negBroker.cancelled, false);
+    assert.equal(h.store.findPaperOrder(negRemReqId)?.status, 'unknown');
+  } finally {
+    h.cleanup();
+  }
+});

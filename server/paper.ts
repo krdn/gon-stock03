@@ -170,33 +170,92 @@ export function hasConfirmedRejection(qty: number, row: BrokerOrder): boolean {
 }
 
 /**
+ * 수동 확정 시점 브로커 행의 수량·상태 서명을 결정론적으로 직렬화한다.
+ * 이후 `refreshInsideQueue`에서 수량 변화 없는 동일 브로커 행에 대한 허위 `reconcile_contradiction` 경보를 억제한다.
+ */
+function brokerResolutionSignature(row: BrokerOrder): string {
+  return JSON.stringify([
+    row.qty,
+    row.price,
+    row.orderType ?? 'limit',
+    row.filled,
+    row.remaining,
+    row.cancelled,
+    row.confirmedCancelQty ?? null,
+    row.rejectedQty ?? null,
+    row.quantityInconsistent ?? false,
+  ]);
+}
+
+/**
+ * 목표 체결량(`targetFilled`)과 정확히 일치하는 출처(`liveRow` -> `inspectedRow` -> `local`)에서만 `fillAmount`를 선택한다.
+ * 체결량이 변동(`targetFilled !== local.filled`)되었는데 최신 `fillAmount`가 누락된 경우 옛 수량의 `local.fillAmount`는 절대 복사하지 않는다.
+ */
+function resolveConsistentFillAmount(
+  targetFilled: number,
+  liveRow: BrokerOrder,
+  inspectedRow: BrokerOrder | undefined,
+  local: PaperOrder,
+): number | undefined {
+  if (!Number.isSafeInteger(targetFilled) || targetFilled <= 0) {
+    return undefined;
+  }
+  if (
+    liveRow.filled === targetFilled &&
+    typeof liveRow.fillAmount === 'number' &&
+    Number.isSafeInteger(liveRow.fillAmount) &&
+    liveRow.fillAmount > 0
+  ) {
+    return liveRow.fillAmount;
+  }
+  if (
+    inspectedRow !== undefined &&
+    inspectedRow.filled === targetFilled &&
+    typeof inspectedRow.fillAmount === 'number' &&
+    Number.isSafeInteger(inspectedRow.fillAmount) &&
+    inspectedRow.fillAmount > 0
+  ) {
+    return inspectedRow.fillAmount;
+  }
+  if (
+    local.filled === targetFilled &&
+    typeof local.fillAmount === 'number' &&
+    Number.isSafeInteger(local.fillAmount) &&
+    local.fillAmount > 0
+  ) {
+    return local.fillAmount;
+  }
+  return undefined;
+}
+
+/**
  * `recovery/inspect` 시점 브로커 행에 관측된 동일 체결량의 `fillAmount`·`confirmedCancelQty`·`rejectedQty`를
- * 후속 `recovery/confirm` 대조 기준에 비파괴 병합하여 동일 체결량일 때 누락·유실되지 않게 보존한다.
+ * 후속 `recovery/confirm` 대조 기준에 병합하되, 체결량이 달라진 경우 옛 `local.fillAmount` 잔존을 원천 차단한다.
  */
 function mergeBrokerObservationBaseline(
   local: PaperOrder,
   priorRow: BrokerOrder | undefined,
   liveRow: BrokerOrder,
 ): PaperOrder {
-  if (!priorRow) return local;
-  const merged: PaperOrder = { ...local };
-  if (liveRow.filled > 0 && liveRow.filled === priorRow.filled) {
-    if (merged.filled < priorRow.filled && priorRow.filled + merged.remaining <= merged.qty) {
-      merged.filled = priorRow.filled;
-    } else if (merged.filled < priorRow.filled && priorRow.filled + liveRow.remaining <= merged.qty) {
-      merged.filled = priorRow.filled;
-      merged.remaining = liveRow.remaining;
-    }
-    if (
-      merged.fillAmount === undefined &&
-      typeof priorRow.fillAmount === 'number' &&
-      Number.isSafeInteger(priorRow.fillAmount) &&
-      priorRow.fillAmount > 0
-    ) {
-      merged.fillAmount = priorRow.fillAmount;
-    }
+  const { fillAmount: _oldFa, confirmedCancelQty: _oldCc, rejectedQty: _oldRj, ...base } = local;
+  const merged: PaperOrder = { ...base };
+  const targetFilled =
+    !liveRow.quantityInconsistent &&
+    liveRow.filled >= local.filled &&
+    liveRow.filled + liveRow.remaining <= local.qty
+      ? liveRow.filled
+      : local.filled;
+  const targetRemaining = targetFilled === liveRow.filled ? liveRow.remaining : local.remaining;
+  merged.filled = targetFilled;
+  merged.remaining = targetRemaining;
+
+  const nextFillAmount = resolveConsistentFillAmount(targetFilled, liveRow, priorRow, local);
+  if (nextFillAmount !== undefined) {
+    merged.fillAmount = nextFillAmount;
   }
+
   if (
+    priorRow !== undefined &&
     liveRow.confirmedCancelQty === undefined &&
     liveRow.filled === priorRow.filled &&
     liveRow.remaining === priorRow.remaining &&
@@ -205,8 +264,16 @@ function mergeBrokerObservationBaseline(
     priorRow.confirmedCancelQty >= 0
   ) {
     merged.confirmedCancelQty = priorRow.confirmedCancelQty;
+  } else if (
+    liveRow.filled === local.filled &&
+    liveRow.remaining === local.remaining &&
+    local.confirmedCancelQty !== undefined
+  ) {
+    merged.confirmedCancelQty = local.confirmedCancelQty;
   }
+
   if (
+    priorRow !== undefined &&
     liveRow.rejectedQty === undefined &&
     liveRow.filled === priorRow.filled &&
     liveRow.remaining === priorRow.remaining &&
@@ -215,7 +282,14 @@ function mergeBrokerObservationBaseline(
     priorRow.rejectedQty >= 0
   ) {
     merged.rejectedQty = priorRow.rejectedQty;
+  } else if (
+    liveRow.filled === local.filled &&
+    liveRow.remaining === local.remaining &&
+    local.rejectedQty !== undefined
+  ) {
+    merged.rejectedQty = local.rejectedQty;
   }
+
   return merged;
 }
 
@@ -651,6 +725,26 @@ export class PaperBroker {
           local.fillAmount !== undefined &&
           next.fillAmount !== undefined &&
           next.fillAmount !== local.fillAmount;
+        const matchesManualResolution = Boolean(
+          local.resolvedBrokerSignature !== undefined &&
+            matched &&
+            row &&
+            !row.quantityInconsistent &&
+            row.filled === local.filled &&
+            row.remaining === local.remaining &&
+            brokerResolutionSignature(row) === local.resolvedBrokerSignature,
+        );
+        if (matchesManualResolution && !fillAmountContradicted) {
+          if (
+            activeById.has(local.requestId) &&
+            local.fillAmount === undefined &&
+            next.fillAmount !== undefined
+          ) {
+            this.store.savePaper({ ...local, fillAmount: next.fillAmount });
+          }
+          checks.push({ id: local.requestId, at: observedAt });
+          continue;
+        }
         if ((byBrokerId.length > 0 && (!matched || statusOrQtyChanged)) || fillAmountContradicted) {
           const contradictionSignature = JSON.stringify(
             byBrokerId.map(r => [
@@ -1021,27 +1115,33 @@ export class PaperBroker {
       const seededManualOrder = mergeBrokerObservationBaseline(order, inspectedRow, liveRow);
       const finalFilled = liveRow.filled;
       const unresolvedRemainder = order.qty - finalFilled;
-      const preservedFillAmount =
-        finalFilled > 0
-          ? typeof liveRow.fillAmount === 'number' && Number.isSafeInteger(liveRow.fillAmount) && liveRow.fillAmount > 0
-            ? liveRow.fillAmount
-            : seededManualOrder.fillAmount
-          : undefined;
+      const preservedFillAmount = resolveConsistentFillAmount(
+        finalFilled,
+        liveRow,
+        inspectedRow,
+        order,
+      );
       const rawCancelQty =
         liveRow.confirmedCancelQty !== undefined
           ? liveRow.confirmedCancelQty
-          : liveRow.filled === seededManualOrder.filled
+          : liveRow.filled === seededManualOrder.filled && liveRow.remaining === seededManualOrder.remaining
             ? seededManualOrder.confirmedCancelQty
             : undefined;
       const rawRejectQty =
         liveRow.rejectedQty !== undefined
           ? liveRow.rejectedQty
-          : liveRow.filled === seededManualOrder.filled
+          : liveRow.filled === seededManualOrder.filled && liveRow.remaining === seededManualOrder.remaining
             ? seededManualOrder.rejectedQty
             : undefined;
       const hasAnyBrokerDispositionField = rawCancelQty !== undefined || rawRejectQty !== undefined;
 
-      const { fillAmount: _fa, confirmedCancelQty: _cc, rejectedQty: _rj, ...baseOrder } = order;
+      const {
+        fillAmount: _fa,
+        confirmedCancelQty: _cc,
+        rejectedQty: _rj,
+        resolvedBrokerSignature: _rbs,
+        ...baseOrder
+      } = order;
       const resolvedOrg = liveRow.organization;
       const resolvedBrokerId = liveRow.brokerId;
       const next: PaperOrder = {
@@ -1050,6 +1150,7 @@ export class PaperBroker {
         organization: resolvedOrg,
         filled: finalFilled,
         remaining: liveRow.remaining,
+        resolvedBrokerSignature: brokerResolutionSignature(liveRow),
         ...(preservedFillAmount !== undefined ? { fillAmount: preservedFillAmount } : {}),
         ...(hasAnyBrokerDispositionField
           ? {

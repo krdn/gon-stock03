@@ -1058,6 +1058,28 @@ export class KisClient {
         }
         return { provided: true, valid: false };
       };
+      const parseRequiredSafeInt = (
+        raw: unknown,
+        min: number,
+      ): { valid: boolean; value: number } => {
+        if (typeof raw === 'string') {
+          const trimmed = raw.trim();
+          if (/^\d+$/.test(trimmed)) {
+            const num = Number(trimmed);
+            if (Number.isSafeInteger(num) && num >= min) {
+              return { valid: true, value: num };
+            }
+          }
+          return { valid: false, value: 0 };
+        }
+        if (typeof raw === 'number') {
+          if (Number.isSafeInteger(raw) && raw >= min) {
+            return { valid: true, value: raw };
+          }
+          return { valid: false, value: 0 };
+        }
+        return { valid: false, value: 0 };
+      };
       const parsed = z
         .object({
           rt_cd: z.literal('0'),
@@ -1068,12 +1090,12 @@ export class KisClient {
               pdno: z.string().regex(/^\d{6}$/),
               prdt_name: z.string(),
               sll_buy_dvsn_cd: z.enum(['01', '02']),
-              ord_qty: amount,
-              ord_unpr: amount,
+              ord_qty: z.unknown(),
+              ord_unpr: z.unknown(),
               ord_dvsn_cd: z.string().optional(),
-              tot_ccld_qty: amount,
+              tot_ccld_qty: z.unknown(),
               tot_ccld_amt: z.unknown().optional(),
-              rmn_qty: amount,
+              rmn_qty: z.unknown(),
               cncl_yn: z.enum(['Y', 'N']),
               cncl_cfrm_qty: z.unknown().optional(),
               rjct_qty: z.unknown().optional(),
@@ -1087,14 +1109,6 @@ export class KisClient {
       if (!parsed.success) throw new Error('KIS 주문 조회 응답 계약이 일치하지 않습니다.');
       for (const o of parsed.data.output1) {
         if (
-          ![o.ord_qty, o.ord_unpr, o.tot_ccld_qty, o.rmn_qty].every(Number.isSafeInteger) ||
-          o.ord_qty <= 0 ||
-          o.tot_ccld_qty < 0 ||
-          o.rmn_qty < 0
-        ) {
-          throw new Error('KIS 주문 조회 수량 계약이 일치하지 않습니다.');
-        }
-        if (
           rows.some(
             row =>
               row.date === o.ord_dt &&
@@ -1104,6 +1118,18 @@ export class KisClient {
         ) {
           throw new Error('KIS 주문 조회에 중복 주문번호가 있습니다.');
         }
+        const ordQtyParsed = parseRequiredSafeInt(o.ord_qty, 1);
+        const ordUnprParsed = parseRequiredSafeInt(o.ord_unpr, 0);
+        const filledParsed = parseRequiredSafeInt(o.tot_ccld_qty, 0);
+        const remParsed = parseRequiredSafeInt(o.rmn_qty, 0);
+        const malformedRequiredField =
+          !ordQtyParsed.valid || !ordUnprParsed.valid || !filledParsed.valid || !remParsed.valid;
+
+        const safeOrdQty = ordQtyParsed.valid ? ordQtyParsed.value : 0;
+        const safeOrdUnpr = ordUnprParsed.valid ? ordUnprParsed.value : 0;
+        const safeFilled = filledParsed.valid ? filledParsed.value : 0;
+        const safeRemaining = remParsed.valid ? remParsed.value : 0;
+
         const cancelParsed = parseOptionalNonNegSafeInt(o.cncl_cfrm_qty);
         const rejParsed = parseOptionalNonNegSafeInt(o.rjct_qty);
         const fillAmtParsed = parseOptionalNonNegSafeInt(o.tot_ccld_amt);
@@ -1113,26 +1139,28 @@ export class KisClient {
         const rejQty = rejParsed.valid ? rejParsed.value : undefined;
         const rawFillAmt = fillAmtParsed.valid ? fillAmtParsed.value : undefined;
 
-        const baseQtyOverflow = o.tot_ccld_qty + o.rmn_qty > o.ord_qty;
-        const sumWithExtras = o.tot_ccld_qty + (cancelQty ?? 0) + (rejQty ?? 0) + o.rmn_qty;
+        const baseQtyOverflow = !malformedRequiredField && safeFilled + safeRemaining > safeOrdQty;
+        const sumWithExtras = safeFilled + (cancelQty ?? 0) + (rejQty ?? 0) + safeRemaining;
         // remaining > 0인 미종결 주문은 (체결 + 잔량 + 확정취소 + 거부) 합계가 반드시 주문수량과 정확히 일치해야 함(수량 증발·초과 모두 모순)
-        const openOrderMismatch = o.rmn_qty > 0 && sumWithExtras !== o.ord_qty;
+        const openOrderMismatch = !malformedRequiredField && safeRemaining > 0 && sumWithExtras !== safeOrdQty;
         const settledPartialMismatch =
-          o.rmn_qty === 0 &&
-          o.tot_ccld_qty < o.ord_qty &&
-          ((o.cncl_yn === 'Y' && cancelParsed.provided && sumWithExtras !== o.ord_qty) ||
-            (((cancelQty ?? 0) > 0 || (rejQty ?? 0) > 0) && sumWithExtras !== o.ord_qty));
+          !malformedRequiredField &&
+          safeRemaining === 0 &&
+          safeFilled < safeOrdQty &&
+          ((o.cncl_yn === 'Y' && cancelParsed.provided && sumWithExtras !== safeOrdQty) ||
+            (((cancelQty ?? 0) > 0 || (rejQty ?? 0) > 0) && sumWithExtras !== safeOrdQty));
         const zeroFillWithAmount =
-          o.tot_ccld_qty === 0 && rawFillAmt !== undefined && rawFillAmt > 0;
+          !malformedRequiredField && safeFilled === 0 && rawFillAmt !== undefined && rawFillAmt > 0;
         const quantityInconsistent =
+          malformedRequiredField ||
           malformedExtraField ||
           baseQtyOverflow ||
-          sumWithExtras > o.ord_qty ||
+          (!malformedRequiredField && sumWithExtras > safeOrdQty) ||
           openOrderMismatch ||
           settledPartialMismatch ||
           zeroFillWithAmount;
         const validFillAmount =
-          rawFillAmt !== undefined && rawFillAmt > 0 && o.tot_ccld_qty > 0
+          !malformedRequiredField && rawFillAmt !== undefined && rawFillAmt > 0 && safeFilled > 0
             ? rawFillAmt
             : undefined;
         rows.push({
@@ -1145,10 +1173,10 @@ export class KisClient {
           code: o.pdno,
           name: o.prdt_name,
           side: o.sll_buy_dvsn_cd === '02' ? 'buy' : 'sell',
-          qty: o.ord_qty,
-          price: o.ord_unpr,
-          filled: o.tot_ccld_qty,
-          remaining: o.rmn_qty,
+          qty: safeOrdQty,
+          price: safeOrdUnpr,
+          filled: safeFilled,
+          remaining: safeRemaining,
           cancelled: quantityInconsistent ? false : o.cncl_yn === 'Y',
           confirmedCancelQty: cancelQty,
           organization: o.ord_gno_brno,

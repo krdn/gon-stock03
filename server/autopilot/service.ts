@@ -1015,6 +1015,7 @@ export class PaperAutopilot {
     day: string;
     nowIso: string;
     managedByAutopilot?: boolean;
+    managedQty?: number;
   }): PaperAutopilotPositionState {
     const {
       code,
@@ -1052,6 +1053,22 @@ export class PaperAutopilot {
     const distanceToStopPct =
       effectiveStopPrice > 0 ? ((refPrice - effectiveStopPrice) / effectiveStopPrice) * 100 : null;
 
+    const fallbackPriorManagedQty =
+      prior !== undefined
+        ? prior.managedByAutopilot === false
+          ? 0
+          : (prior.managedQty ?? prior.qty)
+        : qty;
+    const rawManagedQty =
+      params.managedQty !== undefined
+        ? params.managedQty
+        : params.managedByAutopilot === false
+          ? 0
+          : fallbackPriorManagedQty;
+    const clampedManagedQty = Math.max(0, Math.min(qty, Math.floor(rawManagedQty)));
+    const effectiveManaged =
+      clampedManagedQty > 0 && (params.managedByAutopilot ?? prior?.managedByAutopilot ?? true);
+
     return {
       code,
       name,
@@ -1069,7 +1086,8 @@ export class PaperAutopilot {
       distanceToStopPct,
       entryDay: prior?.entryDay ?? day,
       carriedOver: prior ? (prior.carriedOver || prior.entryDay < day) : false,
-      managedByAutopilot: params.managedByAutopilot ?? prior?.managedByAutopilot ?? true,
+      managedByAutopilot: effectiveManaged,
+      managedQty: effectiveManaged ? clampedManagedQty : 0,
       updatedAt: nowIso,
     };
   }
@@ -1122,8 +1140,12 @@ export class PaperAutopilot {
       let managedByAutopilot = false;
       let nextManagedQty = 0;
 
-      if (prior?.managedByAutopilot === true) {
-        const baseManagedQty = tracking ? tracking.managedQty : prior.qty;
+      if (prior !== undefined) {
+        const baseManagedQty = prior.managedByAutopilot
+          ? tracking
+            ? tracking.managedQty
+            : (prior.managedQty ?? prior.qty)
+          : 0;
         let deltaSellFilled = 0;
         for (const [k, v] of Object.entries(fillSnap.sellFills)) {
           deltaSellFilled += Math.max(0, v - (tracking?.sellFills[k] ?? 0));
@@ -1132,56 +1154,51 @@ export class PaperAutopilot {
         for (const [reqId, v] of Object.entries(fillSnap.apBuyFills)) {
           deltaApBuyFilled += Math.max(0, v - (tracking?.apBuyFills[reqId] ?? 0));
         }
-        const survivingManagedQty = Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled;
-        if (survivingManagedQty > 0) {
-          managedByAutopilot = true;
-          nextManagedQty = explicitlyAdopted ? heldQty : Math.min(heldQty, survivingManagedQty);
-        } else {
-          // 관측 사이에 기존 Autopilot 보유분이 전량 매도 체결되고 자체 매수 체결이 0건인 상태에서 외부 재매수된 경우
-          this.store.sealLiquidatedAutopilotSymbol(account, row.code, nowIso);
-          prior = undefined;
-          if (explicitlyAdopted) {
-            managedByAutopilot = true;
-            nextManagedQty = heldQty;
-          } else {
-            managedByAutopilot = false;
-          }
-        }
-      } else if (prior !== undefined) {
+
         if (explicitlyAdopted) {
-          managedByAutopilot = true;
+          managedByAutopilot = heldQty > 0;
           nextManagedQty = heldQty;
+        } else if (baseManagedQty > 0) {
+          const survivingManagedQty = Math.max(0, baseManagedQty - deltaSellFilled) + deltaApBuyFilled;
+          if (survivingManagedQty > 0) {
+            nextManagedQty = Math.min(heldQty, survivingManagedQty);
+            managedByAutopilot = nextManagedQty > 0;
+          } else {
+            // 관측 사이에 기존 Autopilot 보유분이 전량 매도 체결되고 자체 매수 체결이 0건인 상태에서 외부 재매수된 경우
+            this.store.sealLiquidatedAutopilotSymbol(account, row.code, nowIso);
+            prior = undefined;
+            managedByAutopilot = false;
+            nextManagedQty = 0;
+          }
+        } else if (deltaApBuyFilled > 0) {
+          // 기존 외부 비관리 보유 위에 Autopilot 자체 매수 체결(filled > 0)이 추가된 경우 그 체결 수량만 관리 대상으로 인정
+          nextManagedQty = Math.min(heldQty, deltaApBuyFilled);
+          managedByAutopilot = nextManagedQty > 0;
         } else {
           managedByAutopilot = false;
+          nextManagedQty = 0;
         }
       } else {
         const netUnsealedApShares =
           fillSnap.unsealedBuyFilledTotal - fillSnap.sellsAfterUnsealedBuyTotal;
         if (explicitlyAdopted) {
-          managedByAutopilot = true;
+          managedByAutopilot = heldQty > 0;
           nextManagedQty = heldQty;
         } else if (netUnsealedApShares > 0) {
-          managedByAutopilot = true;
+          // 실제 Autopilot 매수 체결(filled > 0)이 확인된 순수량만 관리 수량으로 인정 (미체결 filled===0으로 외부 보유 오인수 금지!)
           nextManagedQty = Math.min(heldQty, netUnsealedApShares);
-        } else if (
-          !options?.isInitialArm &&
-          fillSnap.sellsAfterUnsealedBuyTotal === 0 &&
-          this.store.hasAutopilotEntryForSymbol(account, row.code)
-        ) {
-          managedByAutopilot = true;
-          nextManagedQty = heldQty;
+          managedByAutopilot = nextManagedQty > 0;
         } else {
           managedByAutopilot = false;
+          nextManagedQty = 0;
         }
       }
 
-      if (managedByAutopilot) {
-        trackingByCode.set(row.code, {
-          managedQty: Math.max(1, nextManagedQty),
-          sellFills: fillSnap.sellFills,
-          apBuyFills: fillSnap.apBuyFills,
-        });
-      }
+      trackingByCode.set(row.code, {
+        managedQty: managedByAutopilot ? nextManagedQty : 0,
+        sellFills: fillSnap.sellFills,
+        apBuyFills: fillSnap.apBuyFills,
+      });
 
       const cand = candByCode.get(row.code);
       let atrValue = cand?.atrValue ?? prior?.atrValue ?? null;
@@ -1210,6 +1227,7 @@ export class PaperAutopilot {
           day,
           nowIso,
           managedByAutopilot,
+          managedQty: managedByAutopilot ? nextManagedQty : 0,
         }),
       );
     }
@@ -3287,13 +3305,22 @@ export class PaperAutopilot {
     }
   }
 
+  private effectiveManagedExitQty(pos: PaperAutopilotPositionState): number {
+    if (!pos.managedByAutopilot) return 0;
+    const managedCap =
+      pos.managedQty !== undefined ? Math.max(0, Math.trunc(pos.managedQty)) : pos.qty;
+    if (managedCap <= 0) return 0;
+    return Math.max(0, Math.min(pos.sellableQty, managedCap));
+  }
+
   private tryEnqueueExitOrder(
     pos: PaperAutopilotPositionState,
     intent: Exclude<PaperAutopilotOrderIntent, 'entry'>,
     prefetchedQuote?: KisQuote,
     knownBrokerOrders?: readonly BrokerOrder[],
   ): boolean {
-    if (!pos.managedByAutopilot) {
+    const exitQtyCap = this.effectiveManagedExitQty(pos);
+    if (!pos.managedByAutopilot || exitQtyCap <= 0) {
       return false;
     }
     const nowMs = this.now();
@@ -3302,7 +3329,7 @@ export class PaperAutopilot {
     if (!this.armed || !this.isWithinRegularSession(day, nowMs)) {
       return false;
     }
-    const signalBucket = `${intent}:rem:${pos.sellableQty}`;
+    const signalBucket = `${intent}:rem:${exitQtyCap}`;
     const signalKey = computeAutopilotSignalKey({
       account,
       day,
@@ -3346,7 +3373,7 @@ export class PaperAutopilot {
     ) {
       return false;
     }
-    if (pos.sellableQty <= 0 || this.store.hasAutopilotClaim(signalKey)) {
+    if (exitQtyCap <= 0 || this.store.hasAutopilotClaim(signalKey)) {
       return false;
     }
     const guard = this.store.checkAutopilotOrderGuard(account, day, pos.code, intent, nowMs);
@@ -3380,7 +3407,7 @@ export class PaperAutopilot {
           risk: this.store.read().risk,
           quote: prefetchedQuote,
           nowMs,
-          sellableQty: pos.sellableQty,
+          sellableQty: exitQtyCap,
         });
         if (!prePlan.ok) {
           this.recordThrottledOrderBlocked({
@@ -3438,7 +3465,8 @@ export class PaperAutopilot {
     if (this.store.hasAutopilotClaim(signalKey)) return;
 
     const currentPos = this.store.autopilotPositions(account).find((p) => p.code === code);
-    if (!currentPos || !currentPos.managedByAutopilot || currentPos.sellableQty <= 0) return;
+    const currentExitQtyCap = currentPos ? this.effectiveManagedExitQty(currentPos) : 0;
+    if (!currentPos || !currentPos.managedByAutopilot || currentExitQtyCap <= 0) return;
 
     const localOrders = this.store.paperOrders();
     if (
@@ -3474,7 +3502,7 @@ export class PaperAutopilot {
           'info',
           'shadow_signal',
           `Shadow 청산 신호 기록 (${code})`,
-          `주문 미전송(shadow) · 의도 ${intent} · 보유 ${currentPos.sellableQty}주`,
+          `주문 미전송(shadow) · 의도 ${intent} · 관리 청산 가능 ${currentExitQtyCap}주`,
           code,
         );
       }
@@ -3511,7 +3539,7 @@ export class PaperAutopilot {
         quote,
         orderbook,
         nowMs: this.now(),
-        sellableQty: currentPos.sellableQty,
+        sellableQty: currentExitQtyCap,
       });
 
       if (!plan.ok) {
@@ -3631,7 +3659,7 @@ export class PaperAutopilot {
         if (carriedPos.managedByAutopilot) {
           carriedList.push({
             code: carriedPos.code,
-            qty: carriedPos.qty,
+            qty: carriedPos.managedQty ?? carriedPos.qty,
             highestPrice: carriedPos.highestPrice,
             effectiveStopPrice: carriedPos.effectiveStopPrice,
           });
