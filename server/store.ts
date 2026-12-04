@@ -1180,7 +1180,9 @@ export class Store {
         .get(order.requestId) as { body?: unknown } | undefined;
       let metaUpdatedAt: string | undefined;
       if (!priorPaperRow?.body) {
-        metaUpdatedAt = audit ? (audit.evidence?.observedAt ?? new Date().toISOString()) : order.createdAt;
+        if (audit && (audit.action === 'reconcile' || audit.action === 'recovery-confirm')) {
+          metaUpdatedAt = audit.evidence?.observedAt ?? new Date().toISOString();
+        }
       } else {
         const prevParsed = JSON.parse(String(priorPaperRow.body)) as PaperOrder;
         const stateProgressed =
@@ -1978,55 +1980,83 @@ export class Store {
       metaUpdatedByReq.set(String(m.request_id), String(m.updated_at));
     }
 
-    const transitionedFromZeroAfterPrior = (reqId: string): boolean => {
-      if (!Number.isFinite(priorMs)) return false;
-      return this.paperAudit(reqId).some((a) => {
-        if (a.action !== 'reconcile' && a.action !== 'recovery-confirm') return false;
-        const aMs = Date.parse(a.evidence?.observedAt ?? a.at);
-        return (
-          Number.isFinite(aMs) &&
-          aMs > priorMs &&
-          (a.before === 'sending' || a.before === 'accepted' || a.before === 'unknown')
-        );
-      });
-    };
+    const checkObservedByReq = new Map<string, string>();
+    const checkRows = this.db
+      .prepare('SELECT request_id, observed_at FROM paper_order_checks')
+      .all() as Array<{ request_id: string; observed_at: string }>;
+    for (const chk of checkRows) {
+      checkObservedByReq.set(String(chk.request_id), String(chk.observed_at));
+    }
 
-    const progressedOrSettledAfterPrior = (reqId: string, order: PaperOrder): boolean => {
+    const provenSellSettledOnOrBeforePrior = (reqId: string, order: PaperOrder): boolean => {
       if (!Number.isFinite(priorMs)) return false;
       const inlineUpdated = (order as { updatedAt?: unknown }).updatedAt;
       if (typeof inlineUpdated === 'string') {
-        const inlineMs = Date.parse(inlineUpdated);
-        if (Number.isFinite(inlineMs) && inlineMs > priorMs) return true;
+        const inlineUpdatedMs = Date.parse(inlineUpdated);
+        if (!Number.isFinite(inlineUpdatedMs) || inlineUpdatedMs > priorMs) return false;
       }
       const metaIso = metaUpdatedByReq.get(reqId);
-      if (metaIso) {
+      if (metaIso !== undefined) {
         const metaMs = Date.parse(metaIso);
-        if (Number.isFinite(metaMs) && metaMs > priorMs) return true;
+        if (!Number.isFinite(metaMs) || metaMs > priorMs) return false;
       }
-      return this.paperAudit(reqId).some((a) => {
+
+      const explicitSettledTimestamps: number[] = [];
+      const inlineReconciled = (order as { reconciledAt?: unknown }).reconciledAt;
+      if (typeof inlineReconciled === 'string') {
+        const recMs = Date.parse(inlineReconciled);
+        if (!Number.isFinite(recMs) || recMs > priorMs) return false;
+        explicitSettledTimestamps.push(recMs);
+      }
+
+      const checkIso = checkObservedByReq.get(reqId);
+      if (checkIso !== undefined) {
+        const checkMs = Date.parse(checkIso);
+        if (!Number.isFinite(checkMs) || checkMs > priorMs) return false;
+        explicitSettledTimestamps.push(checkMs);
+      }
+
+      const audits = this.paperAudit(reqId);
+      for (const a of audits) {
         if (
-          a.action !== 'reconcile' &&
-          a.action !== 'recovery-confirm' &&
-          a.action !== 'response' &&
-          a.action !== 'cancel-response'
+          a.action === 'reconcile' ||
+          a.action === 'recovery-confirm' ||
+          a.action === 'response' ||
+          a.action === 'cancel-response'
         ) {
-          return false;
+          const evMs = a.evidence?.observedAt ? Date.parse(a.evidence.observedAt) : NaN;
+          const atMs = Date.parse(a.at);
+          if ((Number.isFinite(evMs) && evMs > priorMs) || (Number.isFinite(atMs) && atMs > priorMs)) {
+            return false;
+          }
+          if (
+            (a.action === 'reconcile' || a.action === 'recovery-confirm') &&
+            SETTLED_PAPER_STATUSES.has(a.after)
+          ) {
+            const proofMs = Number.isFinite(evMs) ? evMs : atMs;
+            if (Number.isFinite(proofMs)) {
+              explicitSettledTimestamps.push(proofMs);
+            }
+          }
         }
-        const aMs = Date.parse(a.evidence?.observedAt ?? a.at);
-        const atMs = Date.parse(a.at);
-        return (Number.isFinite(aMs) && aMs > priorMs) || (Number.isFinite(atMs) && atMs > priorMs);
-      });
+      }
+
+      // 단순 createdAt 폴백 금지: 명시적 종결·대조 타임스탬프가 존재하고 모두 <= prior.updatedAt일 때만 과거 반영 완료로 인정
+      return (
+        explicitSettledTimestamps.length > 0 &&
+        Math.max(...explicitSettledTimestamps) <= priorMs
+      );
     };
 
     for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
       const localOrder = localByReq.get(reqId);
       const createdIso = localOrder?.createdAt ?? claimCreatedByReq.get(reqId);
       const createdMs = createdIso ? Date.parse(createdIso) : NaN;
-      const existedByPrior =
+      const existedOnOrBeforePrior =
         !Number.isFinite(priorMs) || !Number.isFinite(createdMs) || createdMs <= priorMs;
-      if (existedByPrior && !transitionedFromZeroAfterPrior(reqId)) {
-        const baselineQty =
-          localOrder && localOrder.filled > 0 ? Math.min(detail.qty, localOrder.filled) : detail.qty;
+      if (existedOnOrBeforePrior) {
+        // 비대칭 Fail-Closed(가산 방향): createdAt <= prior.updatedAt인 구형 자체 매수는 사후 상태 변이(unknown -> partial 등)와 무관하게 이미 반영 완료로 간주
+        const baselineQty = Math.max(detail.qty, localOrder?.filled ?? 0);
         if (baselineQty > 0) {
           apBuyFills[reqId] = baselineQty;
         }
@@ -2038,20 +2068,18 @@ export class Store {
         const reqId = key.slice(2);
         const localOrder = localByReq.get(reqId);
         if (!localOrder || !SETTLED_PAPER_STATUSES.has(localOrder.status)) {
-          // prior 시점에 미결(partial 등)이거나 로컬 종결 상태가 아닌 매도 주문은 Fail-Closed로 기준량 0 처리
           continue;
         }
         const createdMs = Date.parse(localOrder.createdAt);
         const createdOnOrBeforePrior =
-          !Number.isFinite(priorMs) || (Number.isFinite(createdMs) && createdMs <= priorMs);
+          Number.isFinite(priorMs) && Number.isFinite(createdMs) && createdMs <= priorMs;
         if (
           createdOnOrBeforePrior &&
+          localOrder.filled > 0 &&
           detail.qty <= localOrder.filled &&
-          !progressedOrSettledAfterPrior(reqId, localOrder)
+          provenSellSettledOnOrBeforePrior(reqId, localOrder)
         ) {
-          if (localOrder.filled > 0) {
-            sellFills[key] = localOrder.filled;
-          }
+          sellFills[key] = localOrder.filled;
         }
       } else if (priorObsCompact !== null && detail.date < priorObsCompact) {
         sellFills[key] = detail.qty;

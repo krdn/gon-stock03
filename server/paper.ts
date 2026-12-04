@@ -489,26 +489,100 @@ function mergeBrokerObservationBaseline(
   return merged;
 }
 
+export interface ManualResolutionEligibility {
+  eligible: boolean;
+  allowedOutcomes: ('cancelled' | 'rejected')[];
+  reason?: string;
+}
+
 /**
- * `inspectRecovery`와 `confirmRecovery`가 공통으로 사용하는
- * 잔량 0 미완결 브로커 행의 수동 종결(`cancelled` / `rejected`) 대상 적합성 판정 함수.
+ * `inspectRecovery`와 `confirmRecovery`가 단일 진실 소스로 공유하는
+ * 수동 종결(`cancelled` / `rejected`) 적합성 및 허용 결과 판정 순수 함수.
  */
-function canManuallyResolveZeroRemainderRow(order: PaperOrder, row: BrokerOrder): boolean {
-  if (
-    row.quantityInconsistent ||
-    !matches(order, row) ||
-    row.filled < order.filled ||
-    row.remaining !== 0 ||
-    row.filled >= order.qty ||
-    row.cancelled
-  ) {
-    return false;
+export function evaluateManualResolutionEligibility(
+  local: PaperOrder,
+  row: BrokerOrder | undefined,
+): ManualResolutionEligibility {
+  if (!local.brokerId) {
+    return {
+      eligible: false,
+      allowedOutcomes: [],
+      reason:
+        '주문번호(brokerId)가 없는 응답 불명 주문은 수동 종결(cancelled/rejected)을 사용할 수 없습니다. 유일 복구 후보 연결만 허용됩니다.',
+    };
   }
-  const sum = row.filled + row.remaining + (row.confirmedCancelQty ?? 0) + (row.rejectedQty ?? 0);
-  if (sum > order.qty) return false;
-  const hasPositiveDisposition = (row.confirmedCancelQty ?? 0) > 0 || (row.rejectedQty ?? 0) > 0;
-  if (hasPositiveDisposition && sum !== order.qty) return false;
-  return true;
+  if (!row) {
+    return {
+      eligible: false,
+      allowedOutcomes: [],
+      reason:
+        '최신 브로커 조회에서 해당 주문번호 행이 확인되지 않아 복구 또는 수동 종결할 수 없습니다. 불명을 유지합니다.',
+    };
+  }
+  if (row.quantityInconsistent || !matches(local, row)) {
+    return {
+      eligible: false,
+      allowedOutcomes: [],
+      reason: '브로커 주문번호 대조 결과가 유일하지 않거나 주문 속성·수량이 모순됩니다. 불명을 유지합니다.',
+    };
+  }
+  if (row.filled < local.filled || (row.cancelled && row.remaining > 0)) {
+    return {
+      eligible: false,
+      allowedOutcomes: [],
+      reason: '최신 조회가 복구 근거 또는 기존 체결수량과 모순됩니다. 불명을 유지합니다.',
+    };
+  }
+  if (row.remaining !== 0 || row.filled >= local.qty) {
+    return {
+      eligible: false,
+      allowedOutcomes: [],
+      reason:
+        '브로커에 전량 체결 또는 미체결 잔량(remaining > 0)이 확인되어 수동 취소·거부로 종결할 수 없습니다.',
+    };
+  }
+
+  const cancelQty = row.confirmedCancelQty ?? 0;
+  const rejectQty = row.rejectedQty ?? 0;
+  const hasPosCancel = cancelQty > 0;
+  const hasPosReject = rejectQty > 0;
+  const sum = row.filled + row.remaining + cancelQty + rejectQty;
+
+  if (
+    sum > local.qty ||
+    ((hasPosCancel || hasPosReject) && sum !== local.qty) ||
+    (row.cancelled && row.confirmedCancelQty !== undefined && !hasPosReject && sum !== local.qty)
+  ) {
+    return {
+      eligible: false,
+      allowedOutcomes: [],
+      reason: '브로커 주문 수량 보존식이 일치하지 않아 수동 종결할 수 없습니다. 불명을 유지합니다.',
+    };
+  }
+
+  // 취소·거부 양수 혼재(예: 주문 5·체결 1·취소 2·거부 2, cncl_yn='Y' 여부 무관) 시 자동 종결 불가하므로 양쪽 수동 종결 모두 허용
+  if (hasPosCancel && hasPosReject) {
+    return {
+      eligible: true,
+      allowedOutcomes: ['cancelled', 'rejected'],
+    };
+  }
+  if (hasPosCancel || hasConfirmedCancellation(local.qty, row)) {
+    return {
+      eligible: true,
+      allowedOutcomes: ['cancelled'],
+    };
+  }
+  if (hasPosReject || hasConfirmedRejection(local.qty, row)) {
+    return {
+      eligible: true,
+      allowedOutcomes: ['rejected'],
+    };
+  }
+  return {
+    eligible: true,
+    allowedOutcomes: ['cancelled', 'rejected'],
+  };
 }
 
 function recoveryCandidates(local: PaperOrder, rows: BrokerOrder[]) {
@@ -1291,12 +1365,14 @@ export class PaperBroker {
       const snapshot = evidence(order.tradeDate, rows, connection);
       const audit = this.store.appendPaperAudit({ requestId: id, actor: 'local-user', action: 'recovery-inspect', before: 'unknown', after: 'unknown', evidence: snapshot });
       if (!order.brokerId) {
+        const numberlessElig = evaluateManualResolutionEligibility(order, undefined);
         return {
           order,
           evidenceId: audit.id,
           evidence: snapshot,
           candidates: recoveryCandidates(order, rows),
           manualResolutionRequired: false,
+          allowedOutcomes: numberlessElig.allowedOutcomes,
           message: '주문번호·거래일·종목·방향·수량·가격을 확인하세요. 조회에 없다는 이유로 불명을 해제하지 않습니다.',
         };
       }
@@ -1315,10 +1391,8 @@ export class PaperBroker {
           : undefined;
       const previewReconciled = exactRow ? reconciled(order, exactRow) : undefined;
       const autoResolvable = previewReconciled !== undefined && previewReconciled.status !== 'unknown';
-      const manualResolutionAllowed =
-        exactRow !== undefined &&
-        !autoResolvable &&
-        canManuallyResolveZeroRemainderRow(order, exactRow);
+      const manualElig = evaluateManualResolutionEligibility(order, exactRow);
+      const manualResolutionAllowed = !autoResolvable && manualElig.eligible;
       const previewOrder: PaperOrder =
         previewReconciled !== undefined
           ? {
@@ -1333,10 +1407,11 @@ export class PaperBroker {
         evidence: snapshot,
         candidates: exactRow ? [exactRow] : [],
         manualResolutionRequired: manualResolutionAllowed,
+        allowedOutcomes: manualElig.allowedOutcomes,
         message: autoResolvable
           ? '브로커 대조 근거가 확인되었습니다. 확인 후 상태를 복구하세요.'
           : manualResolutionAllowed
-            ? '주문번호가 있는 불명 주문(브로커 실존 행 확인 · 잔량 0 · 미체결 사유 미비)입니다. KIS 모의 앱·HTS 대조 후 확정 결과(cancelled 또는 rejected)와 사유 메모를 지정해 안전 종결할 수 있습니다.'
+            ? `주문번호가 있는 불명 주문(브로커 실존 행 확인 · 잔량 0 · 미체결 사유 수동 대조 필요)입니다. KIS 모의 앱·HTS 대조 후 확정 결과(${manualElig.allowedOutcomes.join(' 또는 ')})와 사유 메모를 지정해 안전 종결할 수 있습니다.`
             : '주문번호에 해당하는 유효 브로커 주문 행이 없거나 수량이 모순되어 불명을 유지합니다.',
       };
     });
@@ -1446,32 +1521,28 @@ export class PaperBroker {
         return autoNext;
       }
 
-      // ③ 브로커 행의 remaining === 0 && filled < order.qty 조건 엄격 강제
-      if (
-        inspectedRow.remaining !== 0 ||
-        inspectedRow.filled >= order.qty ||
-        liveRow.remaining !== 0 ||
-        liveRow.filled >= order.qty
-      ) {
-        throw new Error('브로커에 전량 체결 또는 미체결 잔량(remaining > 0)이 확인되어 수동 취소·거부로 종결할 수 없습니다.');
+      // ③·④ inspectRecovery와 동일한 단일 판정 함수(evaluateManualResolutionEligibility)로 적합성 및 허용 결과 검증
+      const inspectedElig = evaluateManualResolutionEligibility(order, inspectedRow);
+      const liveElig = evaluateManualResolutionEligibility(order, liveRow);
+      if (!inspectedElig.eligible) {
+        throw new Error(
+          inspectedElig.reason ??
+            '브로커에 전량 체결 또는 미체결 잔량(remaining > 0)이 확인되어 수동 취소·거부로 종결할 수 없습니다.',
+        );
       }
-
-      // ④ 요청된 확정 결과(cancelled vs rejected)가 브로커의 단일 확정 근거와 모순되지 않는지 검증(혼재 시 운영자 선택 허용 + 원수량 보존)
-      const hasCancelEvidence =
-        ((liveRow.confirmedCancelQty ?? 0) > 0 && (liveRow.rejectedQty ?? 0) === 0) ||
-        hasConfirmedCancellation(order.qty, liveRow) ||
-        ((inspectedRow.confirmedCancelQty ?? 0) > 0 && (inspectedRow.rejectedQty ?? 0) === 0) ||
-        hasConfirmedCancellation(order.qty, inspectedRow);
-      const hasRejectEvidence =
-        ((liveRow.rejectedQty ?? 0) > 0 && (liveRow.confirmedCancelQty ?? 0) === 0) ||
-        hasConfirmedRejection(order.qty, liveRow) ||
-        ((inspectedRow.rejectedQty ?? 0) > 0 && (inspectedRow.confirmedCancelQty ?? 0) === 0) ||
-        hasConfirmedRejection(order.qty, inspectedRow);
-
-      if (input.resolution === 'rejected' && hasCancelEvidence) {
-        throw new Error('브로커 조회에 취소 확인 근거가 존재하여 거부(rejected)로 모순 종결할 수 없습니다.');
+      if (!liveElig.eligible) {
+        throw new Error(
+          liveElig.reason ??
+            '브로커에 전량 체결 또는 미체결 잔량(remaining > 0)이 확인되어 수동 취소·거부로 종결할 수 없습니다.',
+        );
       }
-      if (input.resolution === 'cancelled' && hasRejectEvidence) {
+      const allowedOutcomes = liveElig.allowedOutcomes.filter(outcome =>
+        inspectedElig.allowedOutcomes.includes(outcome),
+      );
+      if (!allowedOutcomes.includes(input.resolution)) {
+        if (input.resolution === 'rejected') {
+          throw new Error('브로커 조회에 취소 확인 근거가 존재하여 거부(rejected)로 모순 종결할 수 없습니다.');
+        }
         throw new Error('브로커 조회에 거부 수량 근거가 존재하여 취소(cancelled)로 모순 종결할 수 없습니다.');
       }
 
