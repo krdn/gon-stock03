@@ -241,3 +241,111 @@ test('KIS orderbook and intraday HTTP endpoints isolate failures from /api/kis/m
   }
 });
 
+test('P1: POST /api/kis/order 사전 잔고 조회 HTTP 500 및 로컬 차단 시 KIS 주문 요청 차단 이벤트 detail에 단계·사유·미전송이 구분 기록되고 paper_orders가 0건 유지된다', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { stateSnapshotSchema } = await import('../shared/contracts.ts');
+  const store = new Store(':memory:');
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  let mode: 'balance-500' | 'quote-500' | 'ok' = 'balance-500';
+  let orderPostCalls = 0;
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret', account: '50123456', product: '01' },
+    async url => {
+      const u = String(url);
+      if (u.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+      if (u.includes('/order-cash')) {
+        orderPostCalls++;
+        return Response.json({ rt_cd: '0', output: { ODNO: '0001', KRX_FWDG_ORD_ORGNO: '12345' } });
+      }
+      if (u.includes('/inquire-balance')) {
+        if (mode === 'balance-500') {
+          return Response.json(
+            { rt_cd: '1', msg_cd: 'OPSQ0002', msg1: 'fixture-secret 50123456 fixture-token' },
+            { status: 500 },
+          );
+        }
+        return Response.json({ rt_cd: '0', output1: [], output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000' }] });
+      }
+      if (u.includes('/inquire-daily-ccld')) {
+        return Response.json({ rt_cd: '0', output1: [] });
+      }
+      if (u.includes('/inquire-price')) {
+        if (mode === 'quote-500') {
+          return new Response('<html>500 gateway fixture-secret</html>', { status: 500 });
+        }
+        return Response.json({
+          rt_cd: '0',
+          output: { stck_prpr: '70000', prdy_ctrt: '1.0', stck_mxpr: '91000', stck_llam: '49000', aspr_unit: '100', temp_stop_yn: 'N' },
+        });
+      }
+      return Response.json({ rt_cd: '0' });
+    },
+    0,
+  );
+  const { url: baseUrl, close } = await startTestServer(store, kis);
+  const post = (path: string, payload: unknown) => fetch(`${baseUrl}${path}`, { method: 'POST', headers, body: JSON.stringify(payload) });
+  try {
+    // 1) 사전 잔고 조회 HTTP 500 (OPSQ0002) -> 사전 조회 실패 + HTTP 500 + OPSQ0002 + 미전송 기록, paper_orders 0건
+    const req1 = randomUUID();
+    const res1 = await post('/api/kis/order', { code: '005930', side: 'buy', qty: 1, price: 70000, requestId: req1 });
+    assert.equal(res1.status, 400);
+    assert.equal(orderPostCalls, 0);
+    assert.equal(store.paperOrders().length, 0);
+
+    // 2) 사전 시세 조회 HTTP 500 (비-JSON HTML) -> 사전 시세 조회 실패 + HTTP 500 + 미전송 기록
+    mode = 'quote-500';
+    const req2 = randomUUID();
+    const res2 = await post('/api/kis/order', { code: '005930', side: 'buy', qty: 1, price: 70000, requestId: req2 });
+    assert.equal(res2.status, 400);
+    assert.equal(orderPostCalls, 0);
+    assert.equal(store.paperOrders().length, 0);
+
+    // 3) 입력 검증 실패 -> 입력 검증 실패 + 미전송 기록
+    const req3 = randomUUID();
+    const res3 = await post('/api/kis/order', { code: 'INVALID', side: 'buy', qty: 1, price: 70000, requestId: req3 });
+    assert.equal(res3.status, 400);
+
+    // 4) 위험 한도(수동 주문 수량 한도 초과) 차단 -> 위험 한도 차단 + 미전송 기록
+    mode = 'ok';
+    const req4 = randomUUID();
+    const res4 = await post('/api/kis/order', { code: '005930', side: 'buy', qty: 100, price: 70000, requestId: req4 });
+    assert.equal(res4.status, 400);
+    assert.equal(orderPostCalls, 0);
+    assert.equal(store.paperOrders().length, 0);
+
+    const state = stateSnapshotSchema.parse(await (await fetch(`${baseUrl}/api/state`)).json());
+    const ev1 = state.events.find(e => e.requestId === req1 && e.title === 'KIS 주문 요청 차단');
+    assert.ok(ev1, '사전 잔고 조회 500 차단 이벤트가 기록되어야 합니다');
+    assert.match(ev1.detail, /사전 잔고 조회 실패/);
+    assert.match(ev1.detail, /HTTP 500/);
+    assert.match(ev1.detail, /OPSQ0002/);
+    assert.match(ev1.detail, /주문은 KIS로 전송되지 않았습니다/);
+
+    const ev2 = state.events.find(e => e.requestId === req2 && e.title === 'KIS 주문 요청 차단');
+    assert.ok(ev2, '사전 시세 조회 500 차단 이벤트가 기록되어야 합니다');
+    assert.match(ev2.detail, /사전 시세 조회 실패/);
+    assert.match(ev2.detail, /HTTP 500/);
+    assert.match(ev2.detail, /주문은 KIS로 전송되지 않았습니다/);
+
+    const ev3 = state.events.find(e => e.requestId === req3 && e.title === 'KIS 주문 요청 차단');
+    assert.ok(ev3, '입력 검증 차단 이벤트가 기록되어야 합니다');
+    assert.match(ev3.detail, /입력 검증 실패/);
+    assert.match(ev3.detail, /주문은 KIS로 전송되지 않았습니다/);
+
+    const ev4 = state.events.find(e => e.requestId === req4 && e.title === 'KIS 주문 요청 차단');
+    assert.ok(ev4, '위험 한도 차단 이벤트가 기록되어야 합니다');
+    assert.match(ev4.detail, /위험 한도 차단/);
+    assert.match(ev4.detail, /수동 주문 한도/);
+    assert.match(ev4.detail, /주문은 KIS로 전송되지 않았습니다/);
+
+    // 모든 이벤트·상태에 민감정보 0 노출 확인
+    const serialized = JSON.stringify(state);
+    for (const secret of ['fixture-key', 'fixture-secret', 'fixture-token', '50123456']) {
+      assert.ok(!serialized.includes(secret), `상태/이벤트에 민감정보 노출: ${secret}`);
+    }
+  } finally {
+    await close();
+    store.close();
+  }
+});
+

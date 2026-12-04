@@ -15,7 +15,20 @@ export interface BacktestInput { code: string; fast: number; slow: number; capit
 export interface BacktestResult { equity: number[]; trades: { bar: number; date?: string; signalDate?: string; side: 'buy' | 'sell'; price: number; qty: number; fee: number }[]; returnPct: number; maxDrawdown: number; finalEquity: number; fees: number; slippageCost: number; source: string }
 export interface Connection { configured: boolean; mode: 'paper'; connected: boolean; checkedAt?: string; message: string; balance?: { cash: number; totalEquity: number; positions: { code: string; name: string; qty: number; sellable?: number; average: number; price: number | null }[] } }
 export interface DataStatus { environment: 'demo' | 'kis-paper'; source: 'synthetic' | 'kis-rest'; phase: 'disconnected' | 'loading' | 'ready' | 'stale' | 'partial' | 'error'; observedAt: string | null; lastSuccessAt: string | null; staleAfterMs: number; complete: boolean; error: string | null; pages: number }
-export interface ConnectionFailure { kind: 'missing' | 'invalid' | 'expired' | 'permission' | 'rate-limit' | 'network' | 'upstream' | 'contract' | 'rejected'; message: string }
+export interface ConnectionFailure {
+  kind: 'missing' | 'invalid' | 'expired' | 'permission' | 'rate-limit' | 'network' | 'upstream' | 'contract' | 'rejected';
+  message: string;
+  /** HTTP 응답 상태 코드(존재하는 경우) */
+  httpStatus?: number;
+  /** 패턴 검증을 통과한 안전한 KIS 오류 코드(예: OPSQ0002, EGW00201) */
+  code?: string;
+  /** 요청에 사용된 안전한 KIS TR ID */
+  trId?: string;
+  /** 쿼리스트링을 제거한 요청 경로(pathname) */
+  endpoint?: string;
+  /** 민감정보를 제거·축약한 안전 진단 요약(최대 160자) */
+  detail?: string;
+}
 export interface ConnectionState extends Connection {
   balanceSeconds?: number;
   checkStartedAt: string | null;
