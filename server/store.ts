@@ -130,6 +130,7 @@ export class Store {
     this.db.exec('CREATE TABLE IF NOT EXISTS realtime_guard (id INTEGER PRIMARY KEY CHECK(id=1));');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_event_read (id TEXT PRIMARY KEY);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_audit (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS paper_audit_request ON paper_audit(request_id);');
+    this.db.exec('CREATE TABLE IF NOT EXISTS paper_contradiction_guard (request_id TEXT PRIMARY KEY, signature TEXT NOT NULL, updated_at TEXT NOT NULL);');
     this.db.exec('CREATE TABLE IF NOT EXISTS market_master (exchange TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS market_instruments (code TEXT PRIMARY KEY, exchange TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id,date));');
     this.db.exec(`CREATE TABLE IF NOT EXISTS morning_reports (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, approved TEXT);
       CREATE UNIQUE INDEX IF NOT EXISTS morning_approved ON morning_reports(account,day) WHERE approved IS NOT NULL;
@@ -812,12 +813,37 @@ export class Store {
   /**
    * 종결(`filled`/`cancelled`/`rejected`)이면서 대조 완료된 이전 거래일 행(또는 용량 임계치 근접 시 오래된 종결 행)만
    * 원자적 트랜잭션으로 `paper_orders_archive`로 회전한다.
-   * 미결(`sending`/`unknown`/`accepted`/`partial`) 행 및 대조 미완료 체결/취소 행은 절대 회전하지 않는다.
+   * - 빠른 사전 집계 쿼리로 회전 대상이 없으면 JSON 풀파싱 없이 즉시 `0`을 반환한다.
+   * - 미결(`sending`/`unknown`/`accepted`/`partial`) 행 및 대조 미완료 체결/취소 행은 절대 회전하지 않는다.
+   * - 예기치 않은 DB 제약 오류 발생 시 SAVEPOINT/트랜잭션으로 격리하고 경보 이벤트를 남긴 뒤 `0`을 반환하여
+   *   주문 제출 및 보호매도 경로 자체를 차단하지 않는다.
    */
   rotateSettledPaperOrders(currentTradeDate = koreaDate()): number {
     if (this.hasPaperRun()) return 0;
     const todayCompact = currentTradeDate.replaceAll('-', '');
-    return this.runInImmediateTx(() => {
+
+    try {
+      const preCheck = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS totalCnt,
+             COALESCE(SUM(CASE
+               WHEN json_extract(body, '$.status') IN ('filled', 'cancelled', 'rejected')
+                AND json_extract(body, '$.tradeDate') < ?
+               THEN 1 ELSE 0 END), 0) AS priorSettledCnt
+           FROM paper_orders`,
+        )
+        .get(todayCompact) as { totalCnt?: unknown; priorSettledCnt?: unknown } | undefined;
+      const preTotal = Number(preCheck?.totalCnt ?? 0);
+      const prePriorSettled = Number(preCheck?.priorSettledCnt ?? 0);
+      if (prePriorSettled === 0 && preTotal < PAPER_ORDERS_ROTATION_THRESHOLD) {
+        return 0;
+      }
+    } catch {
+      // 손상된 JSON 행 등이 있어 json_extract 사전 쿼리가 실패하면 아래 안전 파싱 경로로 진입
+    }
+
+    const executeRotationBody = (): number => {
       const rows = this.db
         .prepare(
           `SELECT o.rowid AS rid, o.request_id AS requestId, o.body AS body,
@@ -938,7 +964,47 @@ export class Store {
       }
 
       return toArchive.length;
-    });
+    };
+
+    try {
+      if (this.db.isTransaction) {
+        this.db.exec('SAVEPOINT rotate_paper_orders');
+        try {
+          const rotated = executeRotationBody();
+          this.db.exec('RELEASE SAVEPOINT rotate_paper_orders');
+          return rotated;
+        } catch (innerErr) {
+          this.db.exec('ROLLBACK TO SAVEPOINT rotate_paper_orders; RELEASE SAVEPOINT rotate_paper_orders');
+          throw innerErr;
+        }
+      }
+      return this.runInImmediateTx(executeRotationBody);
+    } catch (err) {
+      const errDetail = err instanceof Error ? err.message.slice(0, 160) : '알 수 없는 원장 회전 오류';
+      if (!this.db.isTransaction) {
+        try {
+          this.update(state => {
+            const title = '주문 원장 아카이브 회전 예외 격리';
+            if (!state.events.slice(0, 5).some(e => e.title === title && e.detail.includes(errDetail))) {
+              state.events.unshift({
+                id: randomUUID(),
+                time: new Date().toISOString(),
+                level: 'warning',
+                title,
+                detail: `아카이브 회전 중 예외(${errDetail})가 감지되어 회전을 건너뛰고 주문·보호매도 경로를 계속 유지합니다.`,
+                read: false,
+                environment: 'kis-paper',
+                target: 'orders',
+              });
+              if (state.events.length > 200) state.events.length = 200;
+            }
+          });
+        } catch {
+          // 경보 기록 실패도 주문/보호매도 진행을 막지 않음
+        }
+      }
+      return 0;
+    }
   }
   hasPaperRun() { return Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='paper_run'").get()); }
   strategyContract() {
@@ -1067,6 +1133,29 @@ export class Store {
   appendPaperAudit(audit: Omit<PaperAudit, 'id' | 'at'>): PaperAudit {
     const entry = { ...audit, id: randomUUID(), at: new Date().toISOString() };
     this.db.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(entry.id, entry.requestId, JSON.stringify(entry)); return entry;
+  }
+  /**
+   * 종결 주문에 대한 사후 브로커 응답 모순(`reconcile_contradiction`) 서명을 영속 저장하고,
+   * 서버 재시작 이후에도 동일 요청·동일 모순 서명에 대한 경보·감사 중복 폭주를 차단한다.
+   */
+  recordContradictionSignatureIfChanged(requestId: string, signature: string, nowIso: string): boolean {
+    const apply = () => {
+      const existing = this.db
+        .prepare('SELECT signature FROM paper_contradiction_guard WHERE request_id=?')
+        .get(requestId) as { signature?: unknown } | undefined;
+      if (existing && String(existing.signature) === signature) {
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO paper_contradiction_guard (request_id, signature, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(request_id) DO UPDATE SET signature=excluded.signature, updated_at=excluded.updated_at`,
+        )
+        .run(requestId, signature, nowIso);
+      return true;
+    };
+    return this.db.isTransaction ? apply() : this.runInImmediateTx(apply);
   }
   paperAudit(requestId: string): PaperAudit[] { return this.db.prepare('SELECT body FROM paper_audit WHERE request_id=? ORDER BY rowid').all(requestId).map(row => JSON.parse(row.body as string) as PaperAudit); }
   events() {

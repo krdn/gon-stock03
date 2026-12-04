@@ -133,6 +133,11 @@ const matches = (local: PaperOrder, row: BrokerOrder) => row.date === local.trad
  */
 export function hasConfirmedCancellation(qty: number, row: BrokerOrder): boolean {
   if (row.remaining !== 0 || row.filled >= qty) return false;
+  const rejPart =
+    row.rejectedQty !== undefined && Number.isSafeInteger(row.rejectedQty) && row.rejectedQty > 0
+      ? row.rejectedQty
+      : 0;
+  if (rejPart > 0) return false;
   if (row.confirmedCancelQty !== undefined) {
     return (
       Number.isSafeInteger(row.confirmedCancelQty) &&
@@ -143,6 +148,25 @@ export function hasConfirmedCancellation(qty: number, row: BrokerOrder): boolean
   return row.cancelled === true;
 }
 
+/**
+ * `filled < qty && remaining === 0`인 브로커 주문 행에 대해
+ * 브로커 거부 수량(`rejectedQty > 0`)이 수량 보존식(`filled + confirmedCancelQty + rejectedQty + remaining === qty`)을
+ * 정확히 만족하여 미체결 잔량이 전부 거부로 설명되는지 검증한다.
+ */
+export function hasConfirmedRejection(qty: number, row: BrokerOrder): boolean {
+  if (row.remaining !== 0 || row.filled >= qty) return false;
+  if (row.rejectedQty === undefined || !Number.isSafeInteger(row.rejectedQty) || row.rejectedQty <= 0) {
+    return false;
+  }
+  const cancelPart =
+    row.confirmedCancelQty !== undefined &&
+    Number.isSafeInteger(row.confirmedCancelQty) &&
+    row.confirmedCancelQty >= 0
+      ? row.confirmedCancelQty
+      : 0;
+  return row.filled + cancelPart + row.rejectedQty + row.remaining === qty;
+}
+
 function recoveryCandidates(local: PaperOrder, rows: BrokerOrder[]) {
   const candidates = rows.filter(row => matches(local, row));
   if (candidates.length === 1) {
@@ -150,7 +174,10 @@ function recoveryCandidates(local: PaperOrder, rows: BrokerOrder[]) {
     if (
       row.filled < local.filled ||
       (row.cancelled && row.remaining > 0) ||
-      (row.filled < local.qty && row.remaining === 0 && !hasConfirmedCancellation(local.qty, row))
+      (row.filled < local.qty &&
+        row.remaining === 0 &&
+        !hasConfirmedCancellation(local.qty, row) &&
+        !hasConfirmedRejection(local.qty, row))
     ) {
       return [];
     }
@@ -168,23 +195,43 @@ const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => {
       : row.filled > 0 && row.filled === local.filled && local.fillAmount !== undefined
         ? local.fillAmount
         : undefined;
-  const validConfirmedCancelQty =
+  const candidateRej =
+    typeof row.rejectedQty === 'number' &&
+    Number.isSafeInteger(row.rejectedQty) &&
+    row.rejectedQty > 0
+      ? row.rejectedQty
+      : local.rejectedQty !== undefined && Number.isSafeInteger(local.rejectedQty) && local.rejectedQty > 0
+        ? local.rejectedQty
+        : undefined;
+  const candidateCancel =
     typeof row.confirmedCancelQty === 'number' &&
     Number.isSafeInteger(row.confirmedCancelQty) &&
-    row.confirmedCancelQty >= 0 &&
-    row.filled + row.confirmedCancelQty + row.remaining === local.qty
+    row.confirmedCancelQty >= 0
       ? row.confirmedCancelQty
-      : local.confirmedCancelQty !== undefined &&
-          row.filled + local.confirmedCancelQty + row.remaining === local.qty
-        ? local.confirmedCancelQty
-        : undefined;
+      : local.confirmedCancelQty;
+  const validConfirmedCancelQty =
+    candidateCancel !== undefined &&
+    row.filled + candidateCancel + (candidateRej ?? 0) + row.remaining === local.qty
+      ? candidateCancel
+      : undefined;
+  const validRejectedQty =
+    candidateRej !== undefined &&
+    row.filled + (validConfirmedCancelQty ?? 0) + candidateRej + row.remaining === local.qty
+      ? candidateRej
+      : undefined;
 
   let status: PaperOrder['status'];
   let message = 'KIS 주문 조회와 대조했습니다.';
   if (row.filled === local.qty) {
     status = 'filled';
   } else if (row.remaining === 0) {
-    if (hasConfirmedCancellation(local.qty, row)) {
+    if (hasConfirmedRejection(local.qty, row)) {
+      status = 'rejected';
+      message =
+        row.filled > 0
+          ? `KIS 부분체결(${row.filled}주) 후 잔량(${row.rejectedQty}주) 거부 확인되어 거부 종결했습니다.`
+          : `KIS 주문 거부 수량(${row.rejectedQty}주)이 확인되어 거부 종결했습니다.`;
+    } else if (hasConfirmedCancellation(local.qty, row)) {
       status = 'cancelled';
     } else {
       status = 'unknown';
@@ -196,7 +243,7 @@ const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => {
     status = 'accepted';
   }
 
-  const { fillAmount: _prevFa, confirmedCancelQty: _prevCc, ...base } = local;
+  const { fillAmount: _prevFa, confirmedCancelQty: _prevCc, rejectedQty: _prevRj, ...base } = local;
   return {
     ...base,
     brokerId: row.brokerId,
@@ -205,6 +252,7 @@ const reconciled = (local: PaperOrder, row: BrokerOrder): PaperOrder => {
     remaining: row.remaining,
     ...(validFillAmount !== undefined ? { fillAmount: validFillAmount } : {}),
     ...(validConfirmedCancelQty !== undefined ? { confirmedCancelQty: validConfirmedCancelQty } : {}),
+    ...(validRejectedQty !== undefined ? { rejectedQty: validRejectedQty } : {}),
     status,
     message,
   };
@@ -516,29 +564,32 @@ export class PaperBroker {
               r.remaining,
               r.cancelled,
               r.confirmedCancelQty ?? null,
+              r.rejectedQty ?? null,
               r.fillAmount ?? null,
             ]),
           );
           if (this.lastContradictionByRequest.get(local.requestId) !== contradictionSignature) {
             this.lastContradictionByRequest.set(local.requestId, contradictionSignature);
-            this.store.appendPaperAudit({
-              requestId: local.requestId,
-              actor: 'system',
-              action: 'reconcile_contradiction',
-              before: local.status,
-              after: local.status,
-              evidence: { ...evidence(local.tradeDate, rows, connection), observedAt },
-            });
-            this.store.update((state) => {
-              record(
-                state,
-                '종결 주문 사후 대조 모순 감지',
-                `종결(${local.status})된 주문(${local.code}, 요청 ${local.requestId.slice(0, 8)})에 대해 브로커 사후 응답 수량·상태 모순이 감지되어 로컬 종결 상태를 보존했습니다.`,
-                'error',
-              );
-            });
-            if (byBrokerId[0]) {
-              this.autopilotContradictionObserver?.(local, byBrokerId[0]);
+            if (this.store.recordContradictionSignatureIfChanged(local.requestId, contradictionSignature, observedAt)) {
+              this.store.appendPaperAudit({
+                requestId: local.requestId,
+                actor: 'system',
+                action: 'reconcile_contradiction',
+                before: local.status,
+                after: local.status,
+                evidence: { ...evidence(local.tradeDate, rows, connection), observedAt },
+              });
+              this.store.update((state) => {
+                record(
+                  state,
+                  '종결 주문 사후 대조 모순 감지',
+                  `종결(${local.status})된 주문(${local.code}, 요청 ${local.requestId.slice(0, 8)})에 대해 브로커 사후 응답 수량·상태 모순이 감지되어 로컬 종결 상태를 보존했습니다.`,
+                  'error',
+                );
+              });
+              if (byBrokerId[0]) {
+                this.autopilotContradictionObserver?.(local, byBrokerId[0]);
+              }
             }
           }
         } else if (
@@ -676,11 +727,43 @@ export class PaperBroker {
   }
   inspectRecovery(id: string) {
     return this.enqueue(async () => {
-      const order = this.numberlessUnknown(id);
+      const order = this.recoverableUnknown(id);
       const connection = await this.kis.balance(true); const rows = await this.kis.dailyOrders(order.tradeDate);
       const snapshot = evidence(order.tradeDate, rows, connection);
       const audit = this.store.appendPaperAudit({ requestId: id, actor: 'local-user', action: 'recovery-inspect', before: 'unknown', after: 'unknown', evidence: snapshot });
-      return { order, evidenceId: audit.id, evidence: snapshot, candidates: recoveryCandidates(order, rows), message: '주문번호·거래일·종목·방향·수량·가격을 확인하세요. 조회에 없다는 이유로 불명을 해제하지 않습니다.' };
+      if (!order.brokerId) {
+        return {
+          order,
+          evidenceId: audit.id,
+          evidence: snapshot,
+          candidates: recoveryCandidates(order, rows),
+          manualResolutionRequired: false,
+          message: '주문번호·거래일·종목·방향·수량·가격을 확인하세요. 조회에 없다는 이유로 불명을 해제하지 않습니다.',
+        };
+      }
+      const byBrokerId = rows.filter(
+        row =>
+          sameId(row.brokerId, order.brokerId!) &&
+          (!order.organization || sameId(row.organization, order.organization)),
+      );
+      const exactRow =
+        byBrokerId.length === 1 &&
+        matches(order, byBrokerId[0]) &&
+        byBrokerId[0].filled >= order.filled &&
+        !(byBrokerId[0].cancelled && byBrokerId[0].remaining > 0)
+          ? byBrokerId[0]
+          : undefined;
+      const autoResolvable = exactRow !== undefined && reconciled(order, exactRow).status !== 'unknown';
+      return {
+        order,
+        evidenceId: audit.id,
+        evidence: snapshot,
+        candidates: exactRow ? [exactRow] : [],
+        manualResolutionRequired: !autoResolvable,
+        message: autoResolvable
+          ? '브로커 대조 근거가 확인되었습니다. 확인 후 상태를 복구하세요.'
+          : '주문번호가 있는 불명 주문(잔량 0·취소 근거 미비 등)입니다. KIS 모의 앱·HTS 대조 후 확정 결과(cancelled 또는 rejected)와 사유 메모를 지정해 안전 종결할 수 있습니다.',
+      };
     });
   }
   confirmRecovery(raw: PaperRecoveryInput) {
@@ -689,29 +772,152 @@ export class PaperBroker {
       const audit = this.store.paperAudit(input.id);
       const prior = audit.find(row => row.action === 'recovery-confirm' && row.recovery?.evidenceId === input.evidenceId);
       if (prior) {
-        if (!sameId(prior.recovery!.brokerId, input.brokerId) || !sameId(prior.recovery!.organization, input.organization)) throw new Error('동일 복구 근거의 주문번호·조직번호가 다릅니다.');
+        if (
+          !sameId(prior.recovery!.brokerId, input.brokerId) ||
+          !sameId(prior.recovery!.organization, input.organization) ||
+          prior.recovery!.resolution !== input.resolution
+        ) {
+          throw new Error('동일 복구 근거의 주문번호·조직번호 또는 확정 상태가 다릅니다.');
+        }
         return this.store.findPaperOrder(input.id)!;
       }
-      const order = this.numberlessUnknown(input.id);
+      const order = this.recoverableUnknown(input.id);
       const inspected = audit.find(row => row.id === input.evidenceId && row.action === 'recovery-inspect');
       const validity = this.timingPolicy?.recoverySeconds ?? 300;
       if (!inspected?.evidence || Date.now() - Date.parse(inspected.at) > validity * 1000 || Date.now() < Date.parse(inspected.at)) throw new Error(`복구 근거가 없거나 ${validity === 300 ? '5분' : validity + '초'} 유효기간이 지났습니다. 다시 조회하세요.`);
-      const selected = recoveryCandidates(order, inspected.evidence.orders);
-      if (selected.length !== 1 || !sameId(selected[0].brokerId, input.brokerId) || !sameId(selected[0].organization, input.organization)) throw new Error('일치하는 복구 후보가 유일하지 않거나 선택한 주문이 다릅니다. 불명을 유지합니다.');
-      const connection = await this.kis.balance(true); const rows = await this.kis.dailyOrders(order.tradeDate);
-      const candidates = recoveryCandidates(order, rows);
-      const row = candidates.length === 1 ? candidates[0] : undefined;
-      if (!row || !sameId(row.brokerId, input.brokerId) || !sameId(row.organization, input.organization) || row.filled < selected[0].filled) throw new Error('최신 조회가 복구 근거와 일치하지 않습니다. 불명을 유지합니다.');
-      if (this.store.paperOrdersAll().some(other => other.requestId !== input.id && other.tradeDate === row.date && other.brokerId && sameId(other.brokerId, row.brokerId) && (!other.organization || sameId(other.organization, row.organization)))) throw new Error('이미 다른 로컬 주문에 연결된 주문번호입니다.');
+
+      if (!order.brokerId && input.resolution === undefined) {
+        const selected = recoveryCandidates(order, inspected.evidence.orders);
+        if (selected.length !== 1 || !sameId(selected[0].brokerId, input.brokerId) || !sameId(selected[0].organization, input.organization)) throw new Error('일치하는 복구 후보가 유일하지 않거나 선택한 주문이 다릅니다. 불명을 유지합니다.');
+        const connection = await this.kis.balance(true); const rows = await this.kis.dailyOrders(order.tradeDate);
+        const candidates = recoveryCandidates(order, rows);
+        const row = candidates.length === 1 ? candidates[0] : undefined;
+        if (!row || !sameId(row.brokerId, input.brokerId) || !sameId(row.organization, input.organization) || row.filled < selected[0].filled) throw new Error('최신 조회가 복구 근거와 일치하지 않습니다. 불명을 유지합니다.');
+        if (this.store.paperOrdersAll().some(other => other.requestId !== input.id && other.tradeDate === row.date && other.brokerId && sameId(other.brokerId, row.brokerId) && (!other.organization || sameId(other.organization, row.organization)))) throw new Error('이미 다른 로컬 주문에 연결된 주문번호입니다.');
+        const observation = evidence(order.tradeDate, rows, connection);
+        const next = reconciled(order, row);
+        this.store.savePaper(next, { actor: 'local-user', action: 'recovery-confirm', before: 'unknown', evidence: observation, recovery: { evidenceId: input.evidenceId, brokerId: row.brokerId, organization: row.organization } });
+        return next;
+      }
+
+      if (order.brokerId) {
+        if (!sameId(order.brokerId, input.brokerId) || (order.organization && !sameId(order.organization, input.organization))) {
+          throw new Error('저장된 주문번호·조직번호와 요청 입력이 일치하지 않습니다. 불명을 유지합니다.');
+        }
+      }
+      if (
+        this.store.paperOrdersAll().some(
+          other =>
+            other.requestId !== input.id &&
+            other.tradeDate === order.tradeDate &&
+            other.brokerId &&
+            sameId(other.brokerId, input.brokerId) &&
+            (!other.organization || sameId(other.organization, input.organization)),
+        )
+      ) {
+        throw new Error('이미 다른 로컬 주문에 연결된 주문번호입니다.');
+      }
+
+      const connection = await this.kis.balance(true);
+      const rows = await this.kis.dailyOrders(order.tradeDate);
       const observation = evidence(order.tradeDate, rows, connection);
-      const next = reconciled(order, row);
-      this.store.savePaper(next, { actor: 'local-user', action: 'recovery-confirm', before: 'unknown', evidence: observation, recovery: { evidenceId: input.evidenceId, brokerId: row.brokerId, organization: row.organization } });
+
+      const inspectedById = inspected.evidence.orders.filter(
+        r => sameId(r.brokerId, input.brokerId) && sameId(r.organization, input.organization),
+      );
+      const liveById = rows.filter(
+        r => sameId(r.brokerId, input.brokerId) && sameId(r.organization, input.organization),
+      );
+      if (
+        inspectedById.length > 1 ||
+        liveById.length > 1 ||
+        inspectedById.some(r => !matches(order, r)) ||
+        liveById.some(r => !matches(order, r))
+      ) {
+        throw new Error('브로커 주문번호 대조 결과가 유일하지 않거나 주문 속성이 모순됩니다. 불명을 유지합니다.');
+      }
+
+      const inspectedRow = inspectedById[0];
+      const liveRow = liveById[0];
+      if (
+        (liveRow && (liveRow.filled < order.filled || (liveRow.cancelled && liveRow.remaining > 0))) ||
+        (liveRow && inspectedRow && liveRow.filled < inspectedRow.filled)
+      ) {
+        throw new Error('최신 조회가 복구 근거 또는 기존 체결수량과 모순됩니다. 불명을 유지합니다.');
+      }
+
+      if (input.resolution === undefined) {
+        if (!liveRow) {
+          throw new Error('브로커 응답에 주문 행이 없으므로 확정 결과(cancelled 또는 rejected)와 대조 사유를 명시해야 합니다.');
+        }
+        const autoNext = reconciled(order, liveRow);
+        if (autoNext.status === 'unknown') {
+          throw new Error('잔량 0·취소 근거 미비 주문입니다. 브로커 앱 대조 후 확정 결과(resolution: cancelled 또는 rejected)와 사유(reason)를 함께 지정하세요.');
+        }
+        this.store.savePaper(autoNext, {
+          actor: 'local-user',
+          action: 'recovery-confirm',
+          before: 'unknown',
+          evidence: observation,
+          recovery: { evidenceId: input.evidenceId, brokerId: liveRow.brokerId, organization: liveRow.organization },
+        });
+        return autoNext;
+      }
+
+      // 운영자 명시 수동 확정(resolution: 'cancelled' | 'rejected' + reason)
+      if (
+        (inspectedRow && (inspectedRow.filled >= order.qty || inspectedRow.remaining > 0)) ||
+        (liveRow && (liveRow.filled >= order.qty || liveRow.remaining > 0))
+      ) {
+        throw new Error('브로커에 전량 체결 또는 미체결 잔량이 확인되어 수동 취소·거부로 종결할 수 없습니다.');
+      }
+      if (!order.brokerId && !liveRow && !inspectedRow) {
+        throw new Error('주문번호가 없고 브로커 근거 행도 확인되지 않아 해당 주문번호로 수동 종결할 수 없습니다.');
+      }
+
+      const finalFilled = liveRow ? liveRow.filled : order.filled;
+      const unresolvedRemainder = order.qty - finalFilled;
+      const preservedFillAmount =
+        finalFilled > 0
+          ? (liveRow?.fillAmount !== undefined && liveRow.fillAmount > 0
+              ? liveRow.fillAmount
+              : order.fillAmount)
+          : undefined;
+      const { fillAmount: _fa, confirmedCancelQty: _cc, rejectedQty: _rj, ...baseOrder } = order;
+      const resolvedOrg = liveRow?.organization ?? order.organization ?? input.organization;
+      const resolvedBrokerId = liveRow?.brokerId ?? order.brokerId ?? input.brokerId;
+      const next: PaperOrder = {
+        ...baseOrder,
+        brokerId: resolvedBrokerId,
+        organization: resolvedOrg,
+        filled: finalFilled,
+        remaining: 0,
+        ...(preservedFillAmount !== undefined ? { fillAmount: preservedFillAmount } : {}),
+        ...(input.resolution === 'cancelled'
+          ? { confirmedCancelQty: unresolvedRemainder }
+          : { rejectedQty: unresolvedRemainder }),
+        status: input.resolution,
+        message: `운영자 브로커 대조 확정(${input.resolution === 'cancelled' ? '취소' : '거부'}): ${input.reason}`,
+      };
+      this.store.savePaper(next, {
+        actor: 'local-user',
+        action: 'recovery-confirm',
+        before: 'unknown',
+        evidence: observation,
+        recovery: {
+          evidenceId: input.evidenceId,
+          brokerId: resolvedBrokerId,
+          organization: resolvedOrg,
+          resolution: input.resolution,
+          reason: input.reason,
+        },
+      });
       return next;
     });
   }
-  private numberlessUnknown(id: string) {
+  private recoverableUnknown(id: string) {
     const order = this.store.paperOrders().find(row => row.requestId === id);
-    if (!order || order.status !== 'unknown' || order.brokerId) throw new Error('주문번호 없는 응답 불명 주문만 명시적 복구할 수 있습니다.');
+    if (!order || order.status !== 'unknown') throw new Error('응답 불명 상태의 주문만 명시적 복구할 수 있습니다.');
     return order;
   }
   async submit(request: PaperOrderInput, checkSignal?: (minimumWaitMs?: number) => void, strategy?: PaperOrder['strategy'], morning?: { report:MorningReport; candidate:MorningCandidate; account:string }, autopilot?: AutopilotSubmitContext): Promise<PaperOrder> {

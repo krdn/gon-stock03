@@ -1245,6 +1245,9 @@ test('Phase 0-A 안전 UI: KIS 모의 자동발주(warn) 표기 · 가동 중 �
     };
     armPayloads.push(body);
     const adopted = new Set(body.adoptExistingHoldings ?? []);
+    const priorManaged = new Set(
+      currentAutopilot.positions.filter(p => p.managedByAutopilot).map(p => p.code),
+    );
     currentAutopilot = buildRichLiveAutopilot({
       revision: 1,
       policy: { ...currentAutopilot.policy },
@@ -1266,7 +1269,7 @@ test('Phase 0-A 안전 UI: KIS 모의 자동발주(warn) 표기 · 가동 중 �
           distanceToStopPct: 4.3,
           entryDay: FIXED_DAY,
           carriedOver: false,
-          managedByAutopilot: adopted.has('000660'),
+          managedByAutopilot: priorManaged.has('000660') || adopted.has('000660'),
           updatedAt: FIXED_ISO,
         },
         {
@@ -1286,7 +1289,7 @@ test('Phase 0-A 안전 UI: KIS 모의 자동발주(warn) 표기 · 가동 중 �
           distanceToStopPct: 2.64,
           entryDay: FIXED_DAY,
           carriedOver: false,
-          managedByAutopilot: adopted.has('035420'),
+          managedByAutopilot: priorManaged.has('035420') || adopted.has('035420'),
           updatedAt: FIXED_ISO,
         },
       ],
@@ -1300,6 +1303,7 @@ test('Phase 0-A 안전 UI: KIS 모의 자동발주(warn) 표기 · 가동 중 �
       phase: 'disarmed',
       wsMode: 'idle',
       policy: { ...currentAutopilot.policy },
+      positions: currentAutopilot.positions,
     });
     return route.fulfill({ json: { autopilot: currentAutopilot, message: '자율 모의매매를 즉시 해제했습니다.' } });
   });
@@ -1361,6 +1365,24 @@ test('Phase 0-A 안전 UI: KIS 모의 자동발주(warn) 표기 · 가동 중 �
     expectedRevision: 1,
     adoptExistingHoldings: ['000660'],
   });
+  await expect(posPanel.getByRole('row').filter({ hasText: 'SK하이닉스' })).not.toContainText('비관리 보호');
+  await expect(posPanel.getByRole('row').filter({ hasText: 'NAVER' })).toContainText('비관리 보호');
+
+  // 5) [R2-B1] 다시 해제 시 이미 관리 중인 SK하이닉스(000660)는 '자동 손절 관리 유지' 섹션으로 분리되고 비관리 NAVER(035420)만 인수 체크리스트에 노출!
+  await cockpit.getByRole('button', { name: '자율 모의매매 즉시 해제', exact: true }).click();
+  const retainedBox = cockpit.getByTestId('autopilot-retained-holdings-box');
+  await expect(retainedBox).toBeVisible();
+  await expect(retainedBox).toContainText('SK하이닉스 (000660)');
+  await expect(retainedBox).toContainText('자동 손절 관리 유지');
+  await expect(adoptBox).toBeVisible();
+  await expect(adoptBox.getByRole('checkbox', { name: /SK하이닉스 \(000660\)/ })).toHaveCount(0);
+  await expect(adoptBox.getByRole('checkbox', { name: /NAVER \(035420\)/ })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+
+  // 체크 없이 기본값 재가동해도 SK하이닉스의 자동 손절 관리가 유지됨
+  await cockpit.getByRole('button', { name: '자율 모의매매 가동', exact: true }).click();
+  await expect.poll(() => armPayloads.length).toBe(3);
+  expect(armPayloads[2]).toEqual({ expectedRevision: 1, adoptExistingHoldings: [] });
   await expect(posPanel.getByRole('row').filter({ hasText: 'SK하이닉스' })).not.toContainText('비관리 보호');
   await expect(posPanel.getByRole('row').filter({ hasText: 'NAVER' })).toContainText('비관리 보호');
 });

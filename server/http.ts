@@ -1079,7 +1079,13 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     scan.close();
     autopilot.close();
     realtime.stop(true);
-    store.accountLease.close();
+    if (kis.configured()) {
+      try {
+        store.accountLease.release(kis.accountFingerprint());
+      } catch {
+        // 종료 정리 중 lease 해제 오류 무시
+      }
+    }
     void research.close();
   });
   if (ports.includes(0)) {

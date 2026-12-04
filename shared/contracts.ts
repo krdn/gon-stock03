@@ -77,7 +77,21 @@ export const riskInput = z.object({ maxOrder: integer(10000, 100000000), maxPosi
 export const journalInput = z.object({ code: codeSchema, text: z.string().trim().min(1).max(2000) }).strict();
 export const eventReadInput = z.object({ ids: z.array(z.string().min(1).max(80)).max(1000) }).strict();
 export const idInput = z.object({ id: z.string().min(1).max(80) }).strict();
-export const paperRecoveryInput = z.object({ id: z.uuid(), evidenceId: z.uuid(), brokerId: z.string().regex(/^\d{1,10}$/), organization: z.string().regex(/^\d{1,5}$/), confirmed: z.literal(true) }).strict();
+export const paperRecoveryInput = z
+  .object({
+    id: z.uuid(),
+    evidenceId: z.uuid(),
+    brokerId: z.string().regex(/^\d{1,10}$/),
+    organization: z.string().regex(/^\d{1,5}$/),
+    confirmed: z.literal(true),
+    resolution: z.enum(['cancelled', 'rejected']).optional(),
+    reason: z.string().trim().min(2).max(300).optional(),
+  })
+  .strict()
+  .refine(
+    v => v.resolution === undefined || (v.reason !== undefined && v.reason.length >= 2),
+    '수동 종결 확정(cancelled/rejected) 시에는 브로커 대조 사유 메모(reason)가 필요합니다.',
+  );
 export type PaperRecoveryInput = z.infer<typeof paperRecoveryInput>;
 export const haltInput = z.object({ halted: z.boolean() }).strict();
 export type OrderInput = z.infer<typeof orderInput>;
@@ -144,6 +158,7 @@ export const paperLedgerSchema = z.object({ minimumRun: paperRunViewSchema.optio
   brokerId: z.string().regex(/^\d{1,10}$/).optional(), filled: z.number().int().nonnegative(), remaining: z.number().int().nonnegative(),
   fillAmount: z.int().positive().optional().catch(undefined),
   confirmedCancelQty: z.int().nonnegative().optional().catch(undefined),
+  rejectedQty: z.int().nonnegative().optional().catch(undefined),
   executionObservedAt: z.iso.datetime().optional().catch(undefined),
   instrumentName: z.string().trim().min(1).max(100).optional().catch(undefined),
   origin: orderOriginSchema.optional().catch(undefined),

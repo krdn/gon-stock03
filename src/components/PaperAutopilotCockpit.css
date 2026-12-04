@@ -267,6 +267,12 @@
   overflow-wrap: anywhere;
 }
 
+.ap-retained-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 /* 가동 차단 사유 박스 */
 .ap-block-box {
   padding: 11px 13px;

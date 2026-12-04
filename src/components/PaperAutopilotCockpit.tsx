@@ -105,7 +105,10 @@ export function PaperAutopilotCockpit({
   const [liveModeConfirmed, setLiveModeConfirmed] = useState(false);
   const [adoptedHoldingCodes, setAdoptedHoldingCodes] = useState<string[]>([]);
 
-  const existingHoldings = useMemo(() => {
+  const { retainedManagedHoldings, unmanagedExternalHoldings } = useMemo(() => {
+    const managedCodes = new Set(
+      (autopilot?.positions ?? []).filter(p => p.managedByAutopilot).map(p => p.code),
+    );
     const seen = new Map<string, { code: string; name: string; qty: number }>();
     for (const p of connection.balance?.positions ?? []) {
       if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
@@ -119,7 +122,16 @@ export function PaperAutopilotCockpit({
         }
       }
     }
-    return [...seen.values()];
+    const retained: { code: string; name: string; qty: number }[] = [];
+    const unmanaged: { code: string; name: string; qty: number }[] = [];
+    for (const item of seen.values()) {
+      if (managedCodes.has(item.code)) {
+        retained.push(item);
+      } else {
+        unmanaged.push(item);
+      }
+    }
+    return { retainedManagedHoldings: retained, unmanagedExternalHoldings: unmanaged };
   }, [connection.balance?.positions, autopilot]);
 
   const mountedRef = useRef(true);
@@ -416,12 +428,13 @@ export function PaperAutopilotCockpit({
     setArming(true);
     setFeedback(null);
     try {
-      const validAdopted = existingHoldings
+      const validAdopted = unmanagedExternalHoldings
         .map(item => item.code)
         .filter(code => adoptedHoldingCodes.includes(code));
+      const hasAnyHoldings = unmanagedExternalHoldings.length > 0 || retainedManagedHoldings.length > 0;
       const result = await act<{ autopilot?: PaperAutopilotSnapshot; message?: string }>('autopilot/arm', {
         expectedRevision: autopilot.revision,
-        ...(existingHoldings.length > 0 ? { adoptExistingHoldings: validAdopted } : {}),
+        ...(hasAnyHoldings ? { adoptExistingHoldings: validAdopted } : {}),
       });
       setFeedback({
         kind: 'ok',
@@ -866,23 +879,47 @@ export function PaperAutopilotCockpit({
         </div>
       )}
 
-      {/* 비가동 상태에서 기존 보유 종목이 있을 때 명시적 인수 선택 체크리스트 (기본 미선택 = 자동 손절 제외 보호) */}
-      {!autopilot.armed && existingHoldings.length > 0 && (
+      {/* 비가동 상태에서 기존 자율 진입·인수 관리 종목은 자동 손절 관리 유지로 별도 표시하고, 비관리 외부 보유분만 추가 편입 체크리스트에 노출 */}
+      {!autopilot.armed && retainedManagedHoldings.length > 0 && (
+        <div
+          className="ap-adopt-box ap-retained-box"
+          role="region"
+          aria-label="자동 손절 관리 유지 종목"
+          data-testid="autopilot-retained-holdings-box"
+        >
+          <div className="ap-adopt-head">
+            <ShieldAlert size={14} aria-hidden="true" />
+            <strong>자동 손절 관리 유지 종목 ({retainedManagedHoldings.length}종목)</strong>
+          </div>
+          <p className="ap-adopt-desc">
+            자율 모의매매가 직접 진입했거나 이전에 편입한 종목은 재가동 시 별도 선택 없이도 자동 손절·청산 관리가 그대로 유지됩니다.
+          </p>
+          <div className="ap-retained-chips">
+            {retainedManagedHoldings.map(item => (
+              <span key={item.code} className="ap-pill tone-ok">
+                {item.name} ({item.code}) · {item.qty.toLocaleString('ko-KR')}주 · 자동 손절 관리 유지
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {!autopilot.armed && unmanagedExternalHoldings.length > 0 && (
         <div
           className="ap-adopt-box"
           role="group"
-          aria-label="기존 보유 종목 자율 방어 인수 선택"
+          aria-label="외부 보유 종목 자율 방어 인수 선택"
           data-testid="autopilot-adopt-holdings-box"
         >
           <div className="ap-adopt-head">
             <ShieldAlert size={14} aria-hidden="true" />
-            <strong>기존 계좌 보유 종목({existingHoldings.length}종목) 자율 손절·청산 편입 선택</strong>
+            <strong>외부 계좌 보유분({unmanagedExternalHoldings.length}종목) 자율 손절·청산 편입 선택</strong>
           </div>
           <p className="ap-adopt-desc">
-            체크하지 않은 기존 보유 종목은 비관리 보호 상태로 유지되어 자율 모의매매가 자동 손절·청산하지 않습니다. 자율 방어를 맡길 종목만 직접 선택하세요.
+            체크하지 않은 외부 보유 종목은 비관리 보호 상태로 유지되어 자율 모의매매가 자동 손절·청산하지 않습니다. 자율 방어를 맡길 외부 보유분만 직접 선택하세요.
           </p>
           <div className="ap-checks-grid">
-            {existingHoldings.map(item => {
+            {unmanagedExternalHoldings.map(item => {
               const checkId = `${idPrefix}-adopt-${item.code}`;
               const checked = adoptedHoldingCodes.includes(item.code);
               return (

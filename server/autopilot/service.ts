@@ -1076,13 +1076,16 @@ export class PaperAutopilot {
     for (const row of connection.balance.positions) {
       if (row.qty <= 0 || !/^\d{6}$/.test(row.code)) continue;
       const prior = existingByCode.get(row.code);
+      const alreadyManaged =
+        prior?.managedByAutopilot === true ||
+        this.store.hasAutopilotEntryForSymbol(account, row.code);
       let managedByAutopilot: boolean;
       if (options?.isInitialArm) {
-        managedByAutopilot = Boolean(options.adoptSet?.has(row.code));
+        managedByAutopilot = alreadyManaged || Boolean(options.adoptSet?.has(row.code));
       } else if (prior !== undefined) {
         managedByAutopilot = prior.managedByAutopilot;
       } else {
-        managedByAutopilot = this.store.hasAutopilotEntryForSymbol(account, row.code, this.armedAt);
+        managedByAutopilot = this.store.hasAutopilotEntryForSymbol(account, row.code);
       }
       const cand = candByCode.get(row.code);
       let atrValue = cand?.atrValue ?? prior?.atrValue ?? null;

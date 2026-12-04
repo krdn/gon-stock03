@@ -4,30 +4,33 @@ import {
   closeSync,
   constants,
   existsSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 
 /** 계좌 배타 Lease 파일 레코드 구조. */
 export interface AccountLeaseRecord {
   accountFingerprint: string;
   pid: number;
   instanceId: string;
+  processStartTime: string | null;
   startedAt: string;
   heartbeatAt: string;
 }
 
 /** `AccountLeaseManager` 생성 옵션. */
 export interface AccountLeaseOptions {
-  /** 명시적 lease 저장 디렉터리(미지정 시 DB 경로 기준으로 안전 스코핑). */
+  /** 명시적 lease 저장 디렉터리(미지정 시 호스트 전역 또는 테스트 격리 경로 자동 선택). */
   leaseDir?: string;
   /** 현재 서버/프로세스 인스턴스 식별자. */
   instanceId?: string;
@@ -35,11 +38,20 @@ export interface AccountLeaseOptions {
   pid?: number;
   /** 테스트용 프로세스 생존 판정 함수 오버라이드. */
   isProcessAlive?: (pid: number) => boolean;
+  /** 테스트용 프로세스 시작시각(clock ticks 등) 조회 함수 오버라이드. */
+  getProcessStartTime?: (pid: number) => string | null;
   /** 테스트용 시각 함수 오버라이드. */
   now?: () => number;
-  /** 하트비트 갱신 주기(ms, 기본값 10,000ms). */
+  /** 하트비트 갱신 주기(ms, 기본값 10,000ms · stale TTL은 `3 * heartbeatIntervalMs`). */
   heartbeatIntervalMs?: number;
 }
+
+/**
+ * 현재 프로세스 내에서 활성 상태(`close()` 이전)인 `AccountLeaseManager.instanceId` 전역 레지스트리.
+ * 동일 PID 재기동(컨테이너/systemd PID 1 등)으로 디스크에 남은 과거 `instanceId`와
+ * 동일 프로세스 내에서 실제 동시 실행 중인 두 인스턴스를 정확히 구분한다.
+ */
+export const activeLeaseInstances = new Set<string>();
 
 /**
  * 살아 있는 타 프로세스·인스턴스가 동일 계좌 Lease를 점유 중일 때 발생하는 Fail-Closed 충돌 오류(HTTP 409).
@@ -48,11 +60,17 @@ export class AccountLeaseConflictError extends Error {
   readonly status = 409;
   readonly reasonCode = 'ACCOUNT_LEASE_CONFLICT' as const;
   readonly code = 'ACCOUNT_LEASE_CONFLICT' as const;
-  readonly holder?: Pick<AccountLeaseRecord, 'pid' | 'instanceId' | 'startedAt' | 'heartbeatAt'>;
+  readonly holder?: Pick<
+    AccountLeaseRecord,
+    'pid' | 'instanceId' | 'processStartTime' | 'startedAt' | 'heartbeatAt'
+  >;
 
   constructor(
     message: string,
-    holder?: Pick<AccountLeaseRecord, 'pid' | 'instanceId' | 'startedAt' | 'heartbeatAt'>,
+    holder?: Pick<
+      AccountLeaseRecord,
+      'pid' | 'instanceId' | 'processStartTime' | 'startedAt' | 'heartbeatAt'
+    >,
   ) {
     super(message);
     this.name = 'AccountLeaseConflictError';
@@ -76,12 +94,40 @@ export function defaultIsProcessAlive(pid: number): boolean {
 }
 
 /**
- * SQLite 원장 경로(`dbPath`)로부터 병렬 테스트와 격리되면서도 동일 워크스페이스(일반 + 전용 실행) 간에는 공유되는
- * 기본 계좌 Lease 디렉터리 경로를 도출한다.
+ * Linux `/proc/<pid>/stat`의 22번째 필드(`starttime`, 부팅 이후 클럭 틱)를 읽어 반환한다.
+ * 비-Linux 환경이거나 프로세스가 이미 종료되어 읽을 수 없으면 `null`을 반환한다.
  */
-export function resolveDefaultAccountLeaseDir(dbPath: string): { leaseDir: string; ephemeral: boolean } {
-  if (process.env.STOCK_ACCOUNT_LEASE_DIR && process.env.STOCK_ACCOUNT_LEASE_DIR.trim().length > 0) {
-    return { leaseDir: resolve(process.env.STOCK_ACCOUNT_LEASE_DIR.trim()), ephemeral: false };
+export function defaultGetProcessStartTime(pid: number): string | null {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = raw.lastIndexOf(')');
+    if (closeParen < 0) return null;
+    // 1: pid, 2: (comm), 3: fields[0] (state) ... 22: fields[19] (starttime)
+    const fields = raw
+      .slice(closeParen + 1)
+      .trim()
+      .split(/\s+/);
+    const startTicks = fields[19];
+    return typeof startTicks === 'string' && /^\d+$/.test(startTicks) ? startTicks : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 프로덕션 호스트 전역 계좌 Lease 디렉터리를 우선 도출하되,
+ * 단위·통합·E2E 테스트 환경(`:memory:`, `os.tmpdir()` 하위 DB, `NODE_ENV=test`, `PLAYWRIGHT_TEST`, `NODE_TEST_CONTEXT`)에서는
+ * 테스트별 독립 경로로 자동 격리한다.
+ */
+export function resolveDefaultAccountLeaseDir(
+  dbPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { leaseDir: string; ephemeral: boolean } {
+  if (env.STOCK_ACCOUNT_LEASE_DIR && env.STOCK_ACCOUNT_LEASE_DIR.trim().length > 0) {
+    return { leaseDir: resolve(env.STOCK_ACCOUNT_LEASE_DIR.trim()), ephemeral: false };
   }
   if (dbPath === ':memory:') {
     return {
@@ -89,38 +135,51 @@ export function resolveDefaultAccountLeaseDir(dbPath: string): { leaseDir: strin
       ephemeral: true,
     };
   }
-  const absPath = resolve(dbPath);
-  const fileName = basename(absPath);
-  const parentDir = dirname(absPath);
-  const grandParentDir = dirname(parentDir);
 
-  // `.local/trading-runs/<folder>/<run>.sqlite` → `.local/account-leases` 공유
-  if (basename(grandParentDir) === 'trading-runs') {
-    return { leaseDir: join(dirname(grandParentDir), 'account-leases'), ephemeral: false };
+  const absPath = resolve(dbPath);
+  const tmpRoot = resolve(tmpdir());
+  const inTmpDir = absPath === tmpRoot || absPath.startsWith(tmpRoot + sep);
+  const isTestEnv =
+    inTmpDir ||
+    env.NODE_ENV === 'test' ||
+    Boolean(env.PLAYWRIGHT_TEST) ||
+    Boolean(env.TEST_WORKER_INDEX) ||
+    Boolean(env.NODE_TEST_CONTEXT);
+
+  if (isTestEnv) {
+    return { leaseDir: `${absPath}.account-leases`, ephemeral: false };
   }
-  // 표준 워크스페이스 DB(`workspace.sqlite`) → `<root>/account-leases` 공유
-  if (fileName === 'workspace.sqlite') {
-    return { leaseDir: join(parentDir, 'account-leases'), ephemeral: false };
-  }
-  // 테스트별 커스텀 파일명(`r7-1.sqlite` 등) → 동일 임시폴더 내 타 DB 테스트와 충돌하지 않도록 DB 파일 단위 격리
-  return { leaseDir: `${absPath}.account-leases`, ephemeral: false };
+
+  const xdgState = env.XDG_STATE_HOME?.trim();
+  const baseStateHome =
+    xdgState && xdgState.length > 0
+      ? resolve(xdgState)
+      : join(env.HOME?.trim() ? resolve(env.HOME.trim()) : homedir(), '.local', 'state');
+
+  return {
+    leaseDir: join(baseStateHome, 'gon-stock03', 'account-leases'),
+    ephemeral: false,
+  };
 }
 
 /**
  * 단일 호스트 계좌 지문(`accountFingerprint`) 단위 OS 파일 배타 Lease 관리자.
  *
- * - 계좌 지문별 `.lock` 원자적 뮤텍스(`O_CREAT | O_EXCL`) 아래 `.lease.json`을 읽고 갱신한다.
- * - 죽은 PID(`!isProcessAlive(pid)`)가 남긴 stale lease는 안전하게 회수한다.
- * - 살아 있는 타 프로세스·타 서버 인스턴스가 점유 중인 경우 `409 ACCOUNT_LEASE_CONFLICT`로 Fail-Closed 차단한다.
- * - 정상 종료(`release` / `close`) 시 자신이 소유한 lease 파일과 하트비트 타이머를 안전하게 정리한다.
+ * - 계좌 지문별 `.lease.lock` 원자적 뮤텍스(`O_CREAT | O_EXCL` + inode 검증 TOCTOU 방어) 아래 `.lease.json`을 관리한다.
+ * - 죽은 PID, 하트비트 TTL(`3 * heartbeatIntervalMs`) 만료, 프로세스 시작시각 불일치(PID 재사용),
+ *   또는 동일 PID의 미등록 과거 `instanceId`가 남긴 stale lease를 안전하게 회수한다.
+ * - 살아 있는 타 프로세스·타 활성 인스턴스가 점유 중인 경우 `409 ACCOUNT_LEASE_CONFLICT`로 Fail-Closed 차단한다.
+ * - `close()` 이후에는 재획득을 명시적으로 거부한다.
  */
 export class AccountLeaseManager {
   readonly leaseDir: string;
   readonly instanceId: string;
   readonly pid: number;
+  readonly processStartTime: string | null;
   readonly startedAt: string;
   private readonly ephemeralDir: boolean;
   private readonly isProcessAlive: (pid: number) => boolean;
+  private readonly getProcessStartTime: (pid: number) => string | null;
   private readonly now: () => number;
   private readonly heartbeatIntervalMs: number;
   private readonly heldAccounts = new Set<string>();
@@ -141,9 +200,12 @@ export class AccountLeaseManager {
     this.instanceId = options.instanceId ?? randomUUID();
     this.pid = options.pid ?? process.pid;
     this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+    this.getProcessStartTime = options.getProcessStartTime ?? defaultGetProcessStartTime;
     this.now = options.now ?? Date.now;
-    this.heartbeatIntervalMs = Math.max(200, options.heartbeatIntervalMs ?? 10_000);
+    this.heartbeatIntervalMs = Math.max(50, options.heartbeatIntervalMs ?? 10_000);
+    this.processStartTime = this.getProcessStartTime(this.pid);
     this.startedAt = new Date(this.now()).toISOString();
+    activeLeaseInstances.add(this.instanceId);
   }
 
   private assertSafeFingerprint(accountFingerprint: string): string {
@@ -155,6 +217,7 @@ export class AccountLeaseManager {
   }
 
   private ensureLeaseDir(): void {
+    mkdirSync(dirname(this.leaseDir), { recursive: true });
     mkdirSync(this.leaseDir, { recursive: true, mode: 0o700 });
     try {
       chmodSync(this.leaseDir, 0o700);
@@ -171,46 +234,91 @@ export class AccountLeaseManager {
     return join(this.leaseDir, `${fp}.lease.lock`);
   }
 
+  /**
+   * Stale `.lease.lock` 회수 시 타 프로세스가 방금 생성한 새 락을 삭제하지 않도록
+   * `(ino, mtimeNs)` 대조 + 원자적 `rename -> inode 재검증(불일치 시 link 복원) -> unlink`로 TOCTOU를 방어한다.
+   */
+  private tryReclaimStaleMutexLock(lockPath: string): boolean {
+    const st1 = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+    if (!st1) return true;
+
+    let isStale = false;
+    try {
+      const raw = readFileSync(lockPath, 'utf8');
+      const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown };
+      const lockPid = typeof parsed.pid === 'number' ? parsed.pid : -1;
+      const lockAt = typeof parsed.at === 'number' ? parsed.at : 0;
+      const lockAge = this.now() - lockAt;
+      isStale = !this.isProcessAlive(lockPid) || lockAge > 5_000;
+    } catch {
+      isStale = this.now() - Number(st1.mtimeMs) > 5_000;
+    }
+
+    if (!isStale) return false;
+
+    const st2 = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+    if (!st2) return true;
+    if (st2.ino !== st1.ino || st2.mtimeNs !== st1.mtimeNs) {
+      // 읽는 도중 타 프로세스가 새 락으로 교체함 → 건드리지 않고 재시도
+      return true;
+    }
+
+    const claimTmp = `${lockPath}.reclaim.${this.pid}.${randomUUID()}`;
+    try {
+      renameSync(lockPath, claimTmp);
+    } catch {
+      return true;
+    }
+
+    try {
+      const claimedSt = lstatSync(claimTmp, { bigint: true, throwIfNoEntry: false });
+      if (claimedSt && claimedSt.ino !== st1.ino) {
+        // 극미세 창에서 새 락이 이동된 경우 즉시 원래 경로로 무손실 하드링크 복원
+        try {
+          linkSync(claimTmp, lockPath);
+        } catch {
+          // 이미 또 다른 락이 생성된 경우 무시
+        }
+      }
+    } finally {
+      try {
+        unlinkSync(claimTmp);
+      } catch {
+        /* ignore */
+      }
+    }
+    return true;
+  }
+
   private withFileMutex<T>(fp: string, fn: () => T): T {
     this.ensureLeaseDir();
     const lockPath = this.mutexLockPath(fp);
+    const lockToken = randomUUID();
     let acquiredFd: number | null = null;
-    for (let attempt = 0; attempt < 25; attempt++) {
+    let acquiredIno: bigint | null = null;
+
+    for (let attempt = 0; attempt < 30; attempt++) {
       try {
         acquiredFd = openSync(
           lockPath,
           constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
           0o600,
         );
-        writeFileSync(acquiredFd, JSON.stringify({ pid: this.pid, at: this.now() }), 'utf8');
+        writeFileSync(
+          acquiredFd,
+          JSON.stringify({ pid: this.pid, at: this.now(), token: lockToken }),
+          'utf8',
+        );
+        acquiredIno = fstatSync(acquiredFd, { bigint: true }).ino;
         break;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== 'EEXIST') {
           throw err;
         }
-        try {
-          const raw = readFileSync(lockPath, 'utf8');
-          const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown };
-          const lockPid = typeof parsed.pid === 'number' ? parsed.pid : -1;
-          const lockAt = typeof parsed.at === 'number' ? parsed.at : 0;
-          const lockAge = this.now() - lockAt;
-          if (!this.isProcessAlive(lockPid) || lockAge > 5_000) {
-            rmSync(lockPath, { force: true });
-            continue;
-          }
-        } catch {
-          try {
-            const st = statSync(lockPath);
-            if (this.now() - st.mtimeMs > 5_000) {
-              rmSync(lockPath, { force: true });
-              continue;
-            }
-          } catch {
-            continue;
-          }
+        if (this.tryReclaimStaleMutexLock(lockPath)) {
+          continue;
         }
-        // 매우 짧은 스핀 후 재시도
         const deadline = Date.now() + 5;
         while (Date.now() < deadline) {
           /* short busy wait */
@@ -233,7 +341,10 @@ export class AccountLeaseManager {
         /* ignore */
       }
       try {
-        unlinkSync(lockPath);
+        const curSt = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+        if (curSt && (acquiredIno === null || curSt.ino === acquiredIno)) {
+          unlinkSync(lockPath);
+        }
       } catch {
         /* ignore */
       }
@@ -254,7 +365,17 @@ export class AccountLeaseManager {
         typeof raw.startedAt === 'string' &&
         typeof raw.heartbeatAt === 'string'
       ) {
-        return raw as AccountLeaseRecord;
+        return {
+          accountFingerprint: raw.accountFingerprint,
+          pid: raw.pid,
+          instanceId: raw.instanceId,
+          processStartTime:
+            typeof raw.processStartTime === 'string' && raw.processStartTime.length > 0
+              ? raw.processStartTime
+              : null,
+          startedAt: raw.startedAt,
+          heartbeatAt: raw.heartbeatAt,
+        };
       }
       return null;
     } catch {
@@ -266,6 +387,35 @@ export class AccountLeaseManager {
     const tmpPath = `${leasePath}.${this.pid}.${randomUUID()}.tmp`;
     writeFileSync(tmpPath, JSON.stringify(record), { encoding: 'utf8', mode: 0o600 });
     renameSync(tmpPath, leasePath);
+  }
+
+  /**
+   * 타 점유자의 Lease 레코드가 회수 가능한 stale 상태인지 판정한다.
+   * 1) PID가 종료된 경우
+   * 2) 하트비트 시각이 `3 * heartbeatIntervalMs`를 초과해 만료된 경우
+   * 3) Linux 프로세스 시작시각(`processStartTime`)이 현재 PID의 시작시각과 불일치(PID 재사용)하는 경우
+   * 4) 현재 프로세스(`process.pid`)와 동일 PID이면서 `activeLeaseInstances` 레지스트리에 없는 과거 `instanceId`인 경우
+   */
+  private isForeignLeaseStale(existing: AccountLeaseRecord, nowMs: number): boolean {
+    if (!this.isProcessAlive(existing.pid)) {
+      return true;
+    }
+    const hbMs = Date.parse(existing.heartbeatAt);
+    if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
+      return true;
+    }
+    if (existing.processStartTime !== null) {
+      const currentStartTime = this.getProcessStartTime(existing.pid);
+      if (currentStartTime !== null && currentStartTime !== existing.processStartTime) {
+        return true;
+      }
+    }
+    if (existing.pid === process.pid && this.pid === process.pid) {
+      if (!activeLeaseInstances.has(existing.instanceId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private ensureHeartbeatTimer(): void {
@@ -313,8 +463,11 @@ export class AccountLeaseManager {
   }
 
   private acquireInternal(fp: string): AccountLeaseRecord {
-    this.closed = false;
-    const nowIso = new Date(this.now()).toISOString();
+    if (this.closed) {
+      throw new Error('이미 종료(close)된 AccountLeaseManager에서는 계좌 Lease를 획득할 수 없습니다.');
+    }
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
 
     const record = this.withFileMutex(fp, () => {
       const leasePath = this.leaseFilePath(fp);
@@ -324,30 +477,33 @@ export class AccountLeaseManager {
         if (existing.pid === this.pid && existing.instanceId === this.instanceId) {
           const refreshed: AccountLeaseRecord = {
             ...existing,
+            processStartTime: this.processStartTime,
             heartbeatAt: nowIso,
           };
           this.writeLeaseRecordUnlocked(leasePath, refreshed);
           return refreshed;
         }
 
-        if (this.isProcessAlive(existing.pid)) {
+        if (!this.isForeignLeaseStale(existing, nowMs)) {
           throw new AccountLeaseConflictError(
             `동일 KIS 모의 계좌를 다른 실행 중인 프로세스(PID ${existing.pid})가 배타 점유(Lease) 중이어서 주문·자율운용 가동을 차단했습니다.`,
             {
               pid: existing.pid,
               instanceId: existing.instanceId,
+              processStartTime: existing.processStartTime,
               startedAt: existing.startedAt,
               heartbeatAt: existing.heartbeatAt,
             },
           );
         }
-        // 죽은 PID의 stale lease 안전 회수
+        // 죽은 PID · 하트비트 TTL 만료 · PID 재사용 · 미등록 과거 인스턴스의 stale lease 안전 회수
       }
 
       const created: AccountLeaseRecord = {
         accountFingerprint: fp,
         pid: this.pid,
         instanceId: this.instanceId,
+        processStartTime: this.processStartTime,
         startedAt: this.startedAt,
         heartbeatAt: nowIso,
       };
@@ -387,9 +543,6 @@ export class AccountLeaseManager {
 
   /**
    * 대상 `accountFingerprint`에 대한 영구(세션·가동 단위) 단일 호스트 배타 Lease를 검증·획득한다.
-   * - 이미 본 인스턴스가 소유 중이면 하트비트만 갱신하고 즉시 성공한다.
-   * - 죽은 프로세스(stale PID)의 Lease는 안전하게 회수해 본 인스턴스 소유로 전환한다.
-   * - 살아 있는 다른 프로세스·인스턴스가 점유 중이면 `AccountLeaseConflictError`(409)를 던진다.
    */
   acquire(accountFingerprint: string): AccountLeaseRecord {
     const fp = this.assertSafeFingerprint(accountFingerprint);
@@ -440,10 +593,11 @@ export class AccountLeaseManager {
   }
 
   /**
-   * 서버·저장소 종료 시 본 인스턴스가 보유한 모든 계좌 Lease와 타이머를 해제한다.
+   * 서버·저장소 종료 시 본 인스턴스가 보유한 모든 계좌 Lease와 타이머, 인프로세스 레지스트리를 해제한다.
    */
   close(): void {
     this.closed = true;
+    activeLeaseInstances.delete(this.instanceId);
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
