@@ -68,6 +68,7 @@ import {
 import {
   buildAutopilotSignalBook,
   loadConfirmedPriorBars,
+  reclampSignalBook,
   type PromotedStudioCandidateInput,
 } from './signal-book.ts';
 
@@ -2429,8 +2430,10 @@ export class PaperAutopilot {
   }
 
   /**
-   * 정책 변경(`maxPositionAmount`, `maxOrderAmount`, `minCashReservePct`, `maxPositions` 등) 시
-   * 이미 생성된 당일 `SignalBook`의 종목별 `exposureRoom`·`allocatedBudget` 상한을 새 정책 한도 이내로 즉시 재클램핑한다.
+   * 정책 또는 전역 위험 한도(`maxPositionAmount`, `maxOrderAmount`, `minCashReservePct`, `maxPositions` 등) 변경 시
+   * 이미 생성된 당일 `SignalBook`의 종목별 `exposureRoom`·`allocatedBudget`을 `allocateSignalBookBudgets` 공통 로직으로 재산출한다.
+   * - 신규 스냅샷은 업종·ETF 기초자산 합산 노출을 반영해 양방향 재클램프(상향 시 원본 배정 예산 이하)를 수행한다.
+   * - 스냅샷 메타가 없는 구 스냅샷·잔고 미확정 상태는 하향 클램프만 허용한다(Fail-Closed).
    */
   private reclampSignalBookForPolicy(
     account: string,
@@ -2440,72 +2443,63 @@ export class PaperAutopilot {
   ): void {
     const existing = this.store.autopilotSignalBook(account, day);
     if (!existing) return;
-    const stateRisk = this.store.read().risk;
-    const effectiveMaxOrder = Math.min(policy.maxOrderAmount, stateRisk.maxOrder);
-    const effectiveMaxPosition = Math.min(policy.maxPositionAmount, stateRisk.maxPosition);
-    const effectiveMinCashReservePct = Math.max(
-      AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
-      policy.minCashReservePct,
-    );
-    const macroScale = existing.book.cautiousMacro ? 0.5 : 1;
-    const macroScaledMaxOrder = Math.floor(effectiveMaxOrder * macroScale);
+    const state = this.store.read();
+    const master = this.store.masterData();
+    const masterMap = new Map(master.instruments.map((i) => [i.code, i]));
+    const seedMap = new Map(state.instruments.map((i) => [i.code, i]));
+    const resolveKind = (code: string): 'stock' | 'etf' => {
+      const m = masterMap.get(code);
+      if (m) return m.kind;
+      const s = seedMap.get(code);
+      if (s?.market === 'ETF') return 'etf';
+      return 'stock';
+    };
+    const resolveSector = (code: string): string | undefined =>
+      masterMap.get(code)?.sector ?? seedMap.get(code)?.sector;
 
     const heldPositions = this.store.autopilotPositions(account);
-    const heldValByCode = new Map<string, number>();
+    const connBalance = this.kis.connection().balance;
+    const holdingsByCode = new Map<string, { code: string; value: number; kind: 'stock' | 'etf' }>();
     for (const pos of heldPositions) {
       if (pos.qty <= 0) continue;
       const refPrice = pos.currentPrice ?? pos.averagePrice;
-      heldValByCode.set(pos.code, Math.max(0, Math.floor(pos.qty * refPrice)));
+      holdingsByCode.set(pos.code, {
+        code: pos.code,
+        value: Math.max(0, Math.floor(pos.qty * refPrice)),
+        kind: pos.kind,
+      });
+    }
+    for (const pos of connBalance?.positions ?? []) {
+      if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code) || holdingsByCode.has(pos.code)) continue;
+      const refPrice = pos.price ?? pos.average;
+      holdingsByCode.set(pos.code, {
+        code: pos.code,
+        value: Math.max(0, Math.floor(pos.qty * refPrice)),
+        kind: resolveKind(pos.code),
+      });
     }
 
-    const connBalance = this.kis.connection().balance;
-    let remainingPool =
-      connBalance !== undefined
-        ? Math.floor(
-            Math.max(
-              0,
-              connBalance.cash - Math.ceil(connBalance.totalEquity * (effectiveMinCashReservePct / 100)),
-            ) * macroScale,
-          )
-        : Infinity;
-    let openSlots = Math.max(0, policy.maxPositions - heldPositions.filter((p) => p.qty > 0).length);
-
-    const nextCandidates = existing.book.candidates.map((cand) => {
-      const heldVal = heldValByCode.get(cand.code) ?? 0;
-      const posRoom = Math.max(0, Math.floor(effectiveMaxPosition - heldVal));
-      const nextExposureRoom = cand.vetoed ? 0 : Math.min(cand.exposureRoom, effectiveMaxPosition, posRoom);
-      let nextAllocatedBudget = 0;
-      if (
-        !cand.vetoed &&
-        cand.votes.totalScore >= 1 &&
-        nextExposureRoom > 0 &&
-        (cand.heldQty > 0 || openSlots > 0)
-      ) {
-        nextAllocatedBudget = Math.max(
-          0,
-          Math.min(cand.allocatedBudget, nextExposureRoom, macroScaledMaxOrder, remainingPool),
-        );
-        if (nextAllocatedBudget > 0) {
-          if (Number.isFinite(remainingPool)) {
-            remainingPool = Math.max(0, remainingPool - nextAllocatedBudget);
-          }
-          if (cand.heldQty === 0) {
-            openSlots = Math.max(0, openSlots - 1);
-          }
-        }
-      }
-      return {
-        ...cand,
-        exposureRoom: nextExposureRoom,
-        allocatedBudget: nextAllocatedBudget,
-      };
+    const nextBook = reclampSignalBook(existing.book, {
+      policy,
+      risk: state.risk,
+      holdings: [...holdingsByCode.values()],
+      totalEquity: connBalance?.totalEquity ?? null,
+      availableCash: connBalance?.cash ?? null,
+      resolveSector,
     });
-
-    const nextBook: PaperAutopilotSignalBook = {
-      ...existing.book,
-      candidates: nextCandidates,
-    };
     this.store.saveAutopilotSignalBook(account, day, existing.inputsHash, nextBook, nowIso);
+  }
+
+  /**
+   * 전역 위험 한도(`POST /api/risk`의 `maxOrder`, `maxPosition` 등) 변경 시
+   * 당일 `SignalBook` 배분 한도를 현재 정책·위험 한도 기준으로 재클램프한다.
+   */
+  onRiskUpdated(): void {
+    if (this.dedicatedRun || !this.kis.configured()) return;
+    const cfg = this.store.autopilotConfig();
+    const account = this.accountKey();
+    const nowMs = this.now();
+    this.reclampSignalBookForPolicy(account, seoulDay(nowMs), cfg.policy, new Date(nowMs).toISOString());
   }
 
   /**

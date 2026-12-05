@@ -113,6 +113,7 @@ function dartItem(row: Record<string, unknown>, day: string, publishedAt: string
     publisher: dartPublisher, publishedAt, title: title.slice(0, 500),
     summary: [company + '(' + code + ')', report, filer && '제출인 ' + filer, field('rm')].filter(Boolean).join(' · ').slice(0, 420),
     url: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=' + receipt,
+    stockCode: code,
   };
 }
 

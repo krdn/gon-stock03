@@ -1618,6 +1618,7 @@ test('OpenDART는 KST 기준일의 상장사 유효 행만 수집하고 페이�
     publisher: '금융감독원 DART', publishedAt: new Date(dartCutoff).toISOString(),
     title: '[삼성전자] 정기공시', summary: '삼성전자(005930) · [삼성전자] 정기공시 · 제출인 담당자 · 유',
     url: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261127000001',
+    stockCode: '005930',
   });
   assert.equal(result.news[1].title, ('[삼성전자] ' + '가'.repeat(600)).slice(0, 500));
   assert.equal(result.news[1].summary?.length, 420);

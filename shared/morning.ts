@@ -4,6 +4,8 @@ export interface MorningItem {
   title: string;
   url: string;
   publishedAt: string;
+  /** OpenDART 등 구조화 공시 원천에서 검증된 6자리 종목코드(`/^\d{6}$/`). */
+  stockCode?: string;
 }
 export interface MorningCandidate {
   code: string;
@@ -207,6 +209,24 @@ export function matchCandidateCodesInText(
     }
   }
   return matched;
+}
+
+/**
+ * 공시·뉴스 항목이 대상 종목(`{ code, name }`)에 해당하는지 결정론적으로 판별합니다.
+ * - `item.stockCode`가 유효한 6자리 종목코드(`/^\d{6}$/`)이면 `item.stockCode === code` 정확 일치만 허용합니다.
+ *   (타 종목 공시 제목에 우연히 2글자 일반명사 종목명이 포함되어도 100% 비매칭)
+ * - `item.stockCode`가 없는 항목(RSS 뉴스 등)은 단순 부분 문자열(`includes`) 대신
+ *   `matchCandidateCodesInText(item.title, [candidate])`의 엄격 토큰·한글 조사 경계 매칭만 사용합니다.
+ */
+export function matchesDisclosureItem(
+  item: Pick<MorningItem, 'title' | 'stockCode'>,
+  candidate: Pick<MorningCandidate, 'code' | 'name'>,
+): boolean {
+  const normalizedItemCode = typeof item.stockCode === 'string' ? item.stockCode.trim() : '';
+  if (/^\d{6}$/.test(normalizedItemCode)) {
+    return normalizedItemCode === candidate.code.trim();
+  }
+  return matchCandidateCodesInText(item.title, [candidate]).includes(candidate.code);
 }
 
 /**
