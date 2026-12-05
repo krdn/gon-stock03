@@ -32,6 +32,7 @@ import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput
 import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
+import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
 import { PaperBroker, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
 import type { StateSnapshot } from '../shared/model.ts';
@@ -500,21 +501,54 @@ export function makeServer(
       }
       if (path === '/api/state' && req.method === 'GET') {
         const now = new Date().toISOString();
-        const autopilotSnap = autopilot.snapshot();
-        const protectiveStatus = autopilot.protectiveResumeStatus();
+        const redactFn = (text: string) => kis.redactSensitive(text);
+        const rawAutopilotSnap = autopilot.snapshot();
+        const autopilotSnap = {
+          ...rawAutopilotSnap,
+          message: redactFn(rawAutopilotSnap.message),
+          events: rawAutopilotSnap.events.map((ev) => ({
+            ...ev,
+            title: redactFn(ev.title),
+            detail: redactFn(ev.detail),
+          })),
+          lastProtectiveResumeEvaluation: rawAutopilotSnap.lastProtectiveResumeEvaluation
+            ? {
+                ...rawAutopilotSnap.lastProtectiveResumeEvaluation,
+                blockReasons: rawAutopilotSnap.lastProtectiveResumeEvaluation.blockReasons.map(redactFn),
+              }
+            : null,
+        };
+        const rawProtectiveStatus = autopilot.protectiveResumeStatus();
+        const protectiveStatus = {
+          ...rawProtectiveStatus,
+          lastProtectiveResumeEvaluation: rawProtectiveStatus.lastProtectiveResumeEvaluation
+            ? {
+                ...rawProtectiveStatus.lastProtectiveResumeEvaluation,
+                blockReasons: rawProtectiveStatus.lastProtectiveResumeEvaluation.blockReasons.map(redactFn),
+              }
+            : null,
+        };
+        const rawBuyHalt = paper.executionBuyHaltSnapshot();
+        const safeBuyHalt = rawBuyHalt
+          ? {
+              ...rawBuyHalt,
+              reason: rawBuyHalt.reason ? redactFn(rawBuyHalt.reason) : rawBuyHalt.reason,
+            }
+          : rawBuyHalt;
+        const safeEvents = redactSensitiveValue(store.events(), [], process.env, redactFn);
         const snapshot: StateSnapshot = {
           ...store.read(),
-          events: store.events(),
+          events: safeEvents,
           instanceId,
           startedAt,
           status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now },
-          connection: kis.connection(),
+          connection: redactSensitiveValue(kis.connection(), [], process.env, redactFn),
           paperRisk: paper.riskSnapshot(),
-          executionBuyHalt: paper.executionBuyHaltSnapshot(),
+          executionBuyHalt: safeBuyHalt,
           ...paper.foreignOrdersSnapshot(),
-          alerting: notifier.snapshot(),
+          alerting: redactSensitiveValue(notifier.snapshot(), [], process.env, redactFn),
           ...protectiveStatus,
-          realtime: realtime.status(),
+          realtime: redactSensitiveValue(realtime.status(), [], process.env, redactFn),
           autopilot: autopilotSnap,
         };
         json(res, 200, snapshot); return;
@@ -1137,37 +1171,117 @@ export function makeServer(
       }
     });
   });
+  let shutdownPromise: Promise<{ ok: boolean; errors: string[]; steps: string[] }> | null = null;
+  const shutdownGracefully = (
+    timeoutMs = 2_500,
+  ): Promise<{ ok: boolean; errors: string[]; steps: string[] }> => {
+    if (shutdownPromise !== null) {
+      return shutdownPromise;
+    }
+    shutdownPromise = (async () => {
+      const errors: string[] = [];
+      const steps: string[] = [];
+      const boundedMs = Math.max(50, Math.floor(timeoutMs));
+
+      // 1단계: 신규 스케줄러·스캔·자율 운용·실시간 작업 즉시 중단 (계좌 Lease 해제는 drain 완료 뒤까지 유예)
+      steps.push('stop_accepting_and_workers');
+      clearInterval(scheduler);
+      try {
+        scan.close();
+      } catch (err) {
+        errors.push(`scan.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        autopilot.close({ deferLeaseRelease: true });
+      } catch (err) {
+        errors.push(`autopilot.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        realtime.stop(true);
+      } catch (err) {
+        errors.push(`realtime.stop failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      // 2단계: 진행 중 작업(autopilot 직렬 큐 · 알림 발송 · 연구 워커) drain 완료 확인
+      steps.push('drain_inflight');
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const drainOutcome = await Promise.race([
+          autopilot
+            .flushQueue()
+            .then(() => 'drained' as const)
+            .catch((err) => {
+              errors.push(
+                `autopilot.flushQueue failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              return 'error' as const;
+            }),
+          new Promise<'timeout'>((resolveTimeout) => {
+            drainTimer = setTimeout(() => resolveTimeout('timeout'), boundedMs);
+            drainTimer.unref?.();
+          }),
+        ]);
+        if (drainOutcome === 'timeout') {
+          errors.push(`autopilot.flushQueue timed out after ${boundedMs}ms`);
+        }
+      } finally {
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+      }
+
+      try {
+        const notifierDrained = await notifier.close(Math.min(2_000, boundedMs));
+        if (!notifierDrained || notifier.hasPendingWork()) {
+          errors.push('notifier drain incomplete before timeout');
+        }
+      } catch (err) {
+        errors.push(`notifier.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      try {
+        await research.close();
+      } catch (err) {
+        errors.push(`research.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      // 3단계: 진행 중 작업 drain 완료 확인 후 계좌 배타 Lease 해제 (이후 호출부에서 DB close 수행)
+      steps.push('release_account_lease');
+      try {
+        autopilot.clearActiveLeaseOwnerToken();
+        if (kis.configured()) {
+          store.accountLease.release(kis.accountFingerprint());
+        }
+      } catch (err) {
+        errors.push(
+          `accountLease.release failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      return { ok: errors.length === 0, errors, steps };
+    })();
+    return shutdownPromise;
+  };
+
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
-    const finalizeClose = () => {
-      rawClose(callback);
-      server.closeIdleConnections?.();
-      for (const [socket, active] of sockets) {
-        if (active <= 0) socket.destroy();
-      }
-    };
-    if (research.hasActiveService()) {
-      void research.close().finally(finalizeClose);
-    } else {
-      finalizeClose();
+    const wasListening = server.listening;
+    server.closeIdleConnections?.();
+    for (const [socket, active] of sockets) {
+      if (active <= 0) socket.destroy();
     }
+    if (!wasListening) {
+      void shutdownGracefully(1_500).finally(() => {
+        callback?.();
+      });
+      return server;
+    }
+    rawClose((closeErr?: Error) => {
+      void shutdownGracefully(1_500).finally(() => {
+        callback?.(closeErr);
+      });
+    });
     return server;
   }) as typeof server.close;
-  server.on('close', () => {
-    clearInterval(scheduler);
-    scan.close();
-    autopilot.close();
-    realtime.stop(true);
-    void notifier.close(500);
-    if (kis.configured()) {
-      try {
-        store.accountLease.release(kis.accountFingerprint());
-      } catch {
-        // 종료 정리 중 lease 해제 오류 무시
-      }
-    }
-    void research.close();
-  });
+
   if (ports.includes(0)) {
     server.once('listening', () => {
       const address = server.address();
@@ -1179,26 +1293,6 @@ export function makeServer(
       }
     });
   }
-  const shutdownGracefully = async (timeoutMs = 2_500): Promise<void> => {
-    clearInterval(scheduler);
-    scan.close();
-    autopilot.close();
-    realtime.stop(true);
-    let drainTimer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        autopilot.flushQueue(),
-        new Promise<void>((resolveWait) => {
-          drainTimer = setTimeout(resolveWait, Math.max(100, Math.floor(timeoutMs)));
-          drainTimer.unref?.();
-        }),
-      ]);
-    } finally {
-      if (drainTimer !== undefined) clearTimeout(drainTimer);
-    }
-    await notifier.close(Math.min(2_000, Math.max(100, Math.floor(timeoutMs))));
-    await research.close();
-  };
   return Object.assign(server, {
     autopilot,
     notifier,

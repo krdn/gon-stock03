@@ -17,6 +17,7 @@ import { P0AlertNotifier, redactSensitive } from '../server/notifier.ts';
 interface ParsedCliArgs {
   verify: boolean;
   dataDir?: string;
+  stockDbPath?: string;
   backupDir?: string;
   backupFile?: string;
   liveDataDir?: string;
@@ -42,6 +43,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       out.verify = true;
     } else if (arg === '--data-dir') {
       out.dataDir = nextVal();
+    } else if (arg === '--stock-db') {
+      out.stockDbPath = nextVal();
     } else if (arg === '--backup-dir') {
       out.backupDir = nextVal();
     } else if (arg === '--file') {
@@ -105,6 +108,7 @@ async function runCliMain(): Promise<void> {
     } else {
       const summary = await runSqliteBackup({
         dataDir: args.dataDir,
+        stockDbPath: args.stockDbPath,
         backupRootDir: args.backupDir,
         snapshotName: args.snapshotName,
         retentionDays: args.retentionDays,

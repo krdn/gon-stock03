@@ -9,6 +9,7 @@ import { paperApprovalSchema } from './paper.ts';
 import { KisClient } from './kis.ts';
 import { strategyContractSchema } from './strategy-contract.ts';
 import { evaluateStartupProtectiveResume } from './autopilot/service.ts';
+import { resolveRuntimeDatabasePaths } from './backup.ts';
 
 const sources = [
   process.env.KIS_STRATEGY_CONTRACT_FILE, process.env.KIS_PAPER_APPROVAL_FILE,
@@ -32,11 +33,11 @@ const host = process.env.HOST?.trim() || '127.0.0.1';
 if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
   throw new Error('보안 정책상 서버는 로컬 루프백 인터페이스(127.0.0.1)에만 바인딩할 수 있습니다.');
 }
-const configuredDataDir = process.env.STOCK_DATA_DIR?.trim() || process.env.DATA_DIR?.trim();
-const defaultDbPath = configuredDataDir
-  ? resolve(configuredDataDir, 'workspace.sqlite')
-  : resolve('.local/workspace.sqlite');
-const path = prepared?.path ?? (db === ':memory:' ? db : resolve(db ?? defaultDbPath));
+const resolvedDbPaths = resolveRuntimeDatabasePaths({
+  env: process.env,
+  allowMemoryDb: true,
+});
+const path = prepared?.path ?? resolvedDbPaths.workspaceDbPath;
 if (contract && (approval || (!prepared && !process.env.STOCK_DB) || path !== contract.ledgerPath || path === ':memory:' || basename(path) !== 'strategy-' + contract.contractId + '.sqlite')) throw new Error('별도 전략 계약에는 명시한 전용 영구 원장이 필요합니다.');
 if (approval && (path === ':memory:' || (!prepared && !process.env.STOCK_DB))) throw new Error('1회 실행에는 확인한 영구 STOCK_DB 경로가 필요합니다.');
 const kis = KisClient.fromEnvironment();
@@ -87,6 +88,15 @@ function cleanupPidFile() {
   }
 }
 
+const shutdownTimeoutMs = (() => {
+  const raw = Number(process.env.STOCK_SHUTDOWN_TIMEOUT_MS ?? '2500');
+  return Number.isFinite(raw) && raw >= 50 ? Math.floor(raw) : 2_500;
+})();
+const forceExitTimeoutMs = (() => {
+  const raw = Number(process.env.STOCK_FORCE_EXIT_TIMEOUT_MS ?? '10000');
+  return Number.isFinite(raw) && raw >= 200 ? Math.floor(raw) : 10_000;
+})();
+
 function stop() {
   if (stopping) {
     server.closeAllConnections?.();
@@ -95,18 +105,21 @@ function stop() {
   stopping = true;
   clearInterval(playback);
 
+  let shutdownFailed = false;
   const forceExitTimer = setTimeout(() => {
+    process.exitCode = 1;
     try {
       store.close();
     } catch {
       // ignore emergency close error
     }
     cleanupPidFile();
-    process.exit(0);
-  }, 10_000);
+    process.exit(1);
+  }, forceExitTimeoutMs);
   forceExitTimer.unref?.();
 
   server.closeIdleConnections?.();
+  let httpCloseTimedOut = false;
   const httpClosed = new Promise<void>((resolveClose) => {
     let settled = false;
     const finish = () => {
@@ -115,30 +128,49 @@ function stop() {
       resolveClose();
     };
     const fallbackTimer = setTimeout(() => {
+      httpCloseTimedOut = true;
       server.closeAllConnections?.();
       finish();
-    }, 3_000);
+    }, Math.min(3_000, Math.max(100, shutdownTimeoutMs)));
     fallbackTimer.unref?.();
-    server.close(() => {
+    server.close((closeErr) => {
       clearTimeout(fallbackTimer);
+      if (closeErr) {
+        shutdownFailed = true;
+      }
       finish();
     });
   });
 
   void httpClosed
-    .then(() => server.shutdownGracefully(2_500))
-    .catch(() => {
-      // 종료 단계 부수 오류 격리
+    .then(async () => {
+      if (httpCloseTimedOut) {
+        shutdownFailed = true;
+      }
+      const result = await server.shutdownGracefully(shutdownTimeoutMs);
+      if (!result.ok) {
+        shutdownFailed = true;
+        console.error(`[Shutdown] 일부 종료 단계가 비정상 종료되었습니다: ${result.errors.join(' | ')}`);
+      }
+    })
+    .catch((err) => {
+      shutdownFailed = true;
+      console.error(
+        `[Shutdown] 종료 코디네이터 오류: ${err instanceof Error ? kis.redactSensitive(err.message) : '알 수 없는 오류'}`,
+      );
     })
     .finally(() => {
       clearTimeout(forceExitTimer);
       try {
         store.close();
       } catch {
-        // ignore final store close error
+        shutdownFailed = true;
       }
       cleanupPidFile();
-      process.exit(0);
+      const exitCode =
+        shutdownFailed || (process.exitCode !== undefined && process.exitCode !== 0) ? 1 : 0;
+      process.exitCode = exitCode;
+      process.exit(exitCode);
     });
 }
 process.on('SIGINT', stop); process.on('SIGTERM', stop);

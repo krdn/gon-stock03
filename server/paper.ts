@@ -3181,6 +3181,11 @@ export class PaperBroker {
             '체결 원장 누적·차분 모순(reconcile_contradiction)이 감지되어 계좌 신규 매수가 Fail-Closed 차단되었습니다.',
           );
         }
+        if (this.store.hasPendingPositionOwnerSeedGraceStrike(gateAccount)) {
+          throw new KisNotSent(
+            '포지션 소유자 첫 시드·재앵커링 직후 합계 초과 동결 검증 중이어서 계좌 신규 매수가 임시 보류되었습니다.',
+          );
+        }
         if (isAutomatedOrder && this.autopilotProtectiveOnlyGetter?.()) {
           throw new KisNotSent(
             '자율 모의매매가 조건부 보호 전용(protective_only) 모드로 동작 중이어서 자동 경로 신규 매수가 전면 차단되었습니다.',

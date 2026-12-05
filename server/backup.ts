@@ -1,17 +1,24 @@
 /**
- * SQLite 온라인 무블로킹 백업 · 보관 회전 · 사본 복원 리허설 모듈 (`server/backup.ts`).
+ * SQLite 온라인 무블로킹 백업 · 원자적 스테이징 게시 · 보관 회전 · 사본 복원 리허설 모듈 (`server/backup.ts`).
  *
  * 핵심 불변식:
  * - Node 24 네이티브 `node:sqlite` `backup()` API 사용 + `busy_timeout` 적용.
- * - 대상 DB: `workspace.sqlite`(필수) 및 존재 시 `research.sqlite`(미존재 시 오류 없이 `skipped` 기록).
+ * - 서버(`server/index.ts`)와 백업이 동일한 공용 DB 경로 해석 함수(`resolveRuntimeDatabasePaths`)를 공유하여
+ *   `STOCK_DB` 명시 파일과 `DATA_DIR` 경로를 일관되게 해석하고 충돌 조합을 즉시 거부한다(`M10`).
+ * - 대상 DB: `workspace.sqlite`(또는 명시된 `STOCK_DB` 운영 원장, 필수) 및 존재 시 `research.sqlite`(미존재 시 `skipped` 기록).
  *   `account-leases.sqlite`는 어떠한 경우에도 백업·복원 대상에서 제외한다.
  * - 백업 디렉터리 `0o700`, 백업 파일 `0o600` 강제 및 전 경로 `lstat` 기반 심볼릭 링크 거부.
- * - 임시파일(`.tmp-...`)에 `backup()` → 단일 파일 체크포인트(`journal_mode=DELETE`) 및 `PRAGMA integrity_check` (`ok`) →
- *   원자적 `rename` → 최종 `0o600` 권한 검증. 실패 시 임시파일 즉시 삭제 + P0 알림(`backup_failed`) 발행.
- * - 복원 리허설(`verifySqliteBackup`)은 백업 원본을 별도 임시 디렉터리 사본으로 복사한 뒤 사본에서만 열기·무결성·핵심 테이블 검증을 수행하고
- *   임시 디렉터리를 정리하며, 대상 또는 임시 경로의 `realpath`가 운영 데이터 디렉터리/운영 DB 내부이면 즉시 에러 중단한다.
+ * - 스냅샷 이름은 엄격한 단일 구성요소 정규식(`/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`, `.`/`..` 거부)만 허용하고,
+ *   백업 루트의 직계 자식 여부 확인 및 기존 디렉터리 재사용(`EEXIST`)을 거부한다(`M6`).
+ * - 비공유 스테이징 디렉터리(`.staging-<uuid>`, `0o700`) 안에서 모든 대상 DB 백업 · `ino`/`dev` 파일 정체성 검증 ·
+ *   `PRAGMA integrity_check` (`ok`) · 매니페스트(`backup-manifest.json`, 크기·SHA-256·`included`/`skipped`) 작성을
+ *   100% 완료한 뒤 마지막에 디렉터리 전체를 원자적 `rename`으로 게시한다(`M7`). 실패 시 스테이징 디렉터리를 즉시 삭제하고
+ *   P0 알림(`backup_failed`)을 발행한다.
+ * - 복원 리허설(`verifySqliteBackup`)은 `.staging-*` 디렉터리를 제외하고 게시된 매니페스트·파일 해시 일치 여부를 검증하며,
+ *   `--live-data-dir` + `STOCK_DATA_DIR`/`DATA_DIR` + `STOCK_DB` 부모 + 기본 `.local` 전부의 합집합 보호 목록과
+ *   정규 경로 구성요소 단위 내부 판정(`isSameOrInsidePath`)으로 운영 DB 접촉을 원천 차단한다(`M8`).
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -19,21 +26,27 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
+import { z } from 'zod';
 import { resolveDefaultAccountLeaseDir } from './account-lease.ts';
 import type { P0AlertNotifier } from './notifier.ts';
 
 export const WORKSPACE_DB_FILENAME = 'workspace.sqlite';
 export const RESEARCH_DB_FILENAME = 'research.sqlite';
 export const ACCOUNT_LEASES_DB_FILENAME = 'account-leases.sqlite';
+export const SNAPSHOT_MANIFEST_FILENAME = 'backup-manifest.json';
+
+export const SNAPSHOT_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export const WORKSPACE_REQUIRED_TABLES = [
   'paper_orders',
@@ -62,9 +75,14 @@ export type BackupErrorCode =
   | 'BACKUP_SYMLINK_FORBIDDEN'
   | 'LIVE_DB_PROTECTION_VIOLATION'
   | 'FORBIDDEN_BACKUP_TARGET'
+  | 'DB_PATH_CONFIG_CONFLICT'
+  | 'INVALID_SNAPSHOT_NAME'
+  | 'SNAPSHOT_ALREADY_EXISTS'
   | 'WORKSPACE_DB_MISSING'
   | 'BACKUP_PERMISSION_ERROR'
+  | 'BACKUP_IDENTITY_MISMATCH'
   | 'BACKUP_INTEGRITY_FAILED'
+  | 'BACKUP_MANIFEST_INVALID'
   | 'BACKUP_MISSING_TABLES'
   | 'BACKUP_SNAPSHOT_NOT_FOUND'
   | 'BACKUP_FAILED';
@@ -79,17 +97,45 @@ export class SqliteBackupError extends Error {
   }
 }
 
+const snapshotManifestSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  snapshotName: z.string().regex(SNAPSHOT_NAME_REGEX),
+  createdAt: z.iso.datetime(),
+  included: z
+    .array(
+      z.strictObject({
+        dbName: z.enum([WORKSPACE_DB_FILENAME, RESEARCH_DB_FILENAME]),
+        sourceFileName: z.string().min(1),
+        sizeBytes: z.int().positive(),
+        sha256: z.string().regex(/^[0-9a-f]{64}$/),
+        totalPages: z.int().nonnegative(),
+      }),
+    )
+    .min(1),
+  skipped: z.array(
+    z.strictObject({
+      dbName: z.literal(RESEARCH_DB_FILENAME),
+      reason: z.string().min(1),
+    }),
+  ),
+});
+
+export type SnapshotManifest = z.infer<typeof snapshotManifestSchema>;
+
 export interface BackupDatabaseResult {
   dbName: typeof WORKSPACE_DB_FILENAME | typeof RESEARCH_DB_FILENAME;
   status: 'backed_up' | 'skipped';
   sourcePath: string;
   backupPath: string | null;
   totalPages: number;
+  sizeBytes?: number;
+  sha256?: string;
   reason?: string;
 }
 
 export interface SqliteBackupOptions {
   dataDir?: string;
+  stockDbPath?: string;
   backupRootDir?: string;
   snapshotName?: string;
   busyTimeoutMs?: number;
@@ -101,12 +147,13 @@ export interface SqliteBackupOptions {
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   /** 단위 테스트 전용: 원자적 백업 중간 단계 실패 주입 훅. */
-  injectFailureForTest?: (stage: 'after_backup' | 'before_rename', tempFilePath: string) => void;
+  injectFailureForTest?: (stage: 'after_backup' | 'before_rename' | 'before_publish', targetPath: string) => void;
 }
 
 export interface SqliteBackupRunSummary {
   snapshotDir: string;
   snapshotName: string;
+  manifestPath: string;
   createdAt: string;
   databases: BackupDatabaseResult[];
   prunedSnapshots: string[];
@@ -124,7 +171,7 @@ export interface SqliteBackupVerifyOptions {
   backupDir?: string;
   /** 검증할 개별 백업 파일 경로(`backupDir` 대신 단일 파일 지정 시). */
   backupFile?: string;
-  /** 운영 데이터 디렉터리(보호 가드 기준). 미지정 시 환경변수/기본 `.local` 자동 추론. */
+  /** 운영 데이터 디렉터리(보호 가드 추가 기준). 환경변수 및 기본 `.local`과 합집합으로 적용된다. */
   liveDataDir?: string;
   /** 추가 운영 보호 경로 목록. */
   additionalProtectedPaths?: readonly string[];
@@ -143,22 +190,104 @@ export interface SqliteBackupVerifySummary {
   databases: VerifyDatabaseResult[];
 }
 
+export interface ResolvedRuntimeDatabasePaths {
+  workspaceDbPath: string;
+  dataDir: string;
+  researchDbPath: string;
+  isCustomStockDb: boolean;
+}
+
 /**
- * 실행 환경에서 기본 데이터 디렉터리(`STOCK_DATA_DIR` > `DATA_DIR` > `dirname(STOCK_DB)` > `<cwd>/.local`)를 도출한다.
+ * 서버 엔트리(`server/index.ts`)와 백업 모듈(`server/backup.ts`)이 공유하는 단일 공용 DB 경로 해석기(`M10`).
+ * - `STOCK_DB`와 `STOCK_DATA_DIR`/`DATA_DIR`(또는 CLI `--data-dir`)이 동시에 지정되었는데 상위 디렉터리가 불일치하면
+ *   모호한 원장 오접근을 막기 위해 즉시 `DB_PATH_CONFIG_CONFLICT` 예외로 거절한다.
+ * - `STOCK_DB`가 커스텀 파일명을 가리키면 해당 실제 파일 경로를 `workspaceDbPath`로 반환한다.
+ */
+export function resolveRuntimeDatabasePaths(options: {
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  explicitDataDir?: string;
+  explicitStockDb?: string;
+  allowMemoryDb?: boolean;
+} = {}): ResolvedRuntimeDatabasePaths {
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+
+  const rawStockDb =
+    options.explicitStockDb !== undefined ? options.explicitStockDb.trim() : env.STOCK_DB?.trim();
+  const rawDataDir =
+    options.explicitDataDir !== undefined
+      ? options.explicitDataDir.trim()
+      : env.STOCK_DATA_DIR?.trim() || env.DATA_DIR?.trim();
+
+  const resolvedExplicitDataDir = rawDataDir ? resolve(cwd, rawDataDir) : undefined;
+
+  if (rawStockDb === ':memory:') {
+    if (!options.allowMemoryDb) {
+      throw new SqliteBackupError(
+        'WORKSPACE_DB_MISSING',
+        '인메모리(:memory:) DB 설정에서는 파일 기반 SQLite 백업을 실행할 수 없습니다.',
+      );
+    }
+    const baseDir = resolvedExplicitDataDir ?? resolve(cwd, '.local');
+    return {
+      workspaceDbPath: ':memory:',
+      dataDir: baseDir,
+      researchDbPath: join(baseDir, RESEARCH_DB_FILENAME),
+      isCustomStockDb: false,
+    };
+  }
+
+  if (rawStockDb && rawStockDb.length > 0) {
+    const resolvedStockDb = resolve(cwd, rawStockDb);
+    const stockDbParent = dirname(resolvedStockDb);
+    const stockDbBase = basename(resolvedStockDb);
+
+    if (stockDbBase === ACCOUNT_LEASES_DB_FILENAME) {
+      throw new SqliteBackupError(
+        'FORBIDDEN_BACKUP_TARGET',
+        `계좌 배타 점유 원장(${ACCOUNT_LEASES_DB_FILENAME})은 STOCK_DB 원장으로 사용할 수 없습니다.`,
+      );
+    }
+    if (stockDbBase === RESEARCH_DB_FILENAME) {
+      throw new SqliteBackupError(
+        'DB_PATH_CONFIG_CONFLICT',
+        `연구 전용 DB(${RESEARCH_DB_FILENAME})는 운영 STOCK_DB 원장으로 지정할 수 없습니다.`,
+      );
+    }
+    if (resolvedExplicitDataDir && !isSameOrInsidePath(resolvedStockDb, resolvedExplicitDataDir)) {
+      throw new SqliteBackupError(
+        'DB_PATH_CONFIG_CONFLICT',
+        `STOCK_DB(${resolvedStockDb})의 경로가 DATA_DIR(${resolvedExplicitDataDir}) 외부에 위치하여 설정이 충돌합니다.`,
+      );
+    }
+
+    const effectiveDir = resolvedExplicitDataDir ?? stockDbParent;
+    return {
+      workspaceDbPath: resolvedStockDb,
+      dataDir: effectiveDir,
+      researchDbPath: join(effectiveDir, RESEARCH_DB_FILENAME),
+      isCustomStockDb: stockDbBase !== WORKSPACE_DB_FILENAME,
+    };
+  }
+
+  const effectiveDataDir = resolvedExplicitDataDir ?? resolve(cwd, '.local');
+  return {
+    workspaceDbPath: join(effectiveDataDir, WORKSPACE_DB_FILENAME),
+    dataDir: effectiveDataDir,
+    researchDbPath: join(effectiveDataDir, RESEARCH_DB_FILENAME),
+    isCustomStockDb: false,
+  };
+}
+
+/**
+ * 실행 환경에서 기본 데이터 디렉터리를 도출한다(`resolveRuntimeDatabasePaths` 위임).
  */
 export function resolveConfiguredDataDir(
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = process.cwd(),
 ): string {
-  const explicitDataDir = env.STOCK_DATA_DIR?.trim() || env.DATA_DIR?.trim();
-  if (explicitDataDir) {
-    return resolve(cwd, explicitDataDir);
-  }
-  const stockDb = env.STOCK_DB?.trim();
-  if (stockDb && stockDb !== ':memory:') {
-    return dirname(resolve(cwd, stockDb));
-  }
-  return resolve(cwd, '.local');
+  return resolveRuntimeDatabasePaths({ env, cwd, allowMemoryDb: true }).dataDir;
 }
 
 /**
@@ -173,6 +302,27 @@ export function resolveConfiguredBackupRootDir(
     return resolve(cwd, explicitBackupDir);
   }
   return resolve(cwd, '.backups');
+}
+
+/**
+ * 스냅샷 디렉터리 이름을 엄격히 검증한다(`M6`):
+ * - `.`, `..`, 경로 구분자, 공백, 선행 점(`.`) 및 비허용 특수문자 일절 거부(문자 치환 없이 즉시 에러).
+ */
+export function validateSnapshotName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    !SNAPSHOT_NAME_REGEX.test(trimmed)
+  ) {
+    throw new SqliteBackupError(
+      'INVALID_SNAPSHOT_NAME',
+      `유효하지 않은 백업 스냅샷 이름입니다(${rawName}): 영숫자로 시작하는 1~64자 [A-Za-z0-9._-] 단일 이름만 허용됩니다.`,
+    );
+  }
+  return trimmed;
 }
 
 /**
@@ -242,17 +392,21 @@ export function resolveCanonicalPhysicalPath(rawPath: string): string {
   return trailing.length > 0 ? join(baseReal, ...trailing) : baseReal;
 }
 
+/**
+ * 정규 경로 구성요소 단위로 `candidateReal`이 `baseReal`과 같거나 그 하위 경로인지 판정한다(`M8`).
+ * `..name` 형태의 일반 파일/디렉터리명을 상위 이동(`../`)과 오판하지 않는다.
+ */
 export function isSameOrInsidePath(candidateReal: string, baseReal: string): boolean {
   const rel = relative(baseReal, candidateReal);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 function formatKstSnapshotStamp(nowMs: number): string {
   const kstDate = new Date(nowMs + 9 * 3_600_000);
-  const iso = kstDate.toISOString(); // YYYY-MM-DDTHH:mm:ss.sssZ (shifted +9h)
+  const iso = kstDate.toISOString();
   const ymd = iso.slice(0, 10).replaceAll('-', '');
   const hms = iso.slice(11, 19).replaceAll(':', '');
-  const suffix = randomUUID().slice(0, 6);
+  const suffix = randomUUID().replaceAll('-', '').slice(0, 6);
   return `${ymd}-${hms}-${suffix}`;
 }
 
@@ -277,7 +431,7 @@ function ensureSecureDirectory0700(dirPath: string): string {
   return abs;
 }
 
-function enforceSecureFile0600(filePath: string): void {
+function enforceSecureFile0600(filePath: string): { dev: number; ino: number; size: number } {
   assertNoSymlinkInChain(filePath);
   const preStat = lstatSync(filePath);
   if (!preStat.isFile() || preStat.isSymbolicLink()) {
@@ -288,12 +442,64 @@ function enforceSecureFile0600(filePath: string): void {
   }
   chmodSync(filePath, 0o600);
   const postStat = lstatSync(filePath);
+  if (postStat.isSymbolicLink() || !postStat.isFile()) {
+    throw new SqliteBackupError(
+      'BACKUP_SYMLINK_FORBIDDEN',
+      `권한 설정 중 파일 정체성이 변경되었습니다: ${filePath}`,
+    );
+  }
+  if (postStat.dev !== preStat.dev || postStat.ino !== preStat.ino) {
+    throw new SqliteBackupError(
+      'BACKUP_IDENTITY_MISMATCH',
+      `파일(dev/ino) 정체성 불일치가 감지되었습니다: ${filePath}`,
+    );
+  }
   if ((postStat.mode & 0o777) !== 0o600) {
     throw new SqliteBackupError(
       'BACKUP_PERMISSION_ERROR',
       `백업 파일 권한(0o600) 강제에 실패했습니다: ${filePath}`,
     );
   }
+  return { dev: postStat.dev, ino: postStat.ino, size: postStat.size };
+}
+
+function computeFileSha256AndSize(
+  filePath: string,
+  expectedIdentity?: { dev: number; ino: number },
+): { sha256: string; sizeBytes: number } {
+  const stBefore = lstatSync(filePath);
+  if (!stBefore.isFile() || stBefore.isSymbolicLink()) {
+    throw new SqliteBackupError(
+      'BACKUP_SYMLINK_FORBIDDEN',
+      `해시 계산 대상이 단일 일반 파일이 아닙니다: ${filePath}`,
+    );
+  }
+  if (
+    expectedIdentity &&
+    (stBefore.dev !== expectedIdentity.dev || stBefore.ino !== expectedIdentity.ino)
+  ) {
+    throw new SqliteBackupError(
+      'BACKUP_IDENTITY_MISMATCH',
+      `해시 계산 전 파일(dev/ino) 정체성 변경이 감지되었습니다: ${filePath}`,
+    );
+  }
+  const bytes = readFileSync(filePath);
+  const stAfter = lstatSync(filePath);
+  if (
+    stAfter.isSymbolicLink() ||
+    stAfter.dev !== stBefore.dev ||
+    stAfter.ino !== stBefore.ino ||
+    stAfter.size !== bytes.byteLength
+  ) {
+    throw new SqliteBackupError(
+      'BACKUP_IDENTITY_MISMATCH',
+      `해시 계산 중 파일 정체성/크기 변경이 감지되었습니다: ${filePath}`,
+    );
+  }
+  return {
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    sizeBytes: bytes.byteLength,
+  };
 }
 
 function cleanupTempArtifacts(tempFilePath: string): void {
@@ -306,38 +512,58 @@ function cleanupTempArtifacts(tempFilePath: string): void {
   }
 }
 
-function collectProtectedLivePaths(params: {
-  liveDataDir: string;
+/**
+ * `--live-data-dir`, `STOCK_DATA_DIR`, `DATA_DIR`, `STOCK_DB`(및 부모 디렉터리), 기본 `<cwd>/.local`,
+ * 고정 운영 디렉터리, 호스트 Lease 디렉터리 **전부의 합집합**으로 운영 보호 경로를 수집한다(`M8` · `M10`).
+ */
+export function collectProtectedLivePaths(params: {
+  liveDataDir?: string;
   additionalProtectedPaths?: readonly string[];
   env: NodeJS.ProcessEnv;
+  cwd?: string;
 }): string[] {
-  const rawList = new Set<string>([
-    resolve(params.liveDataDir),
-    join(resolve(params.liveDataDir), WORKSPACE_DB_FILENAME),
-    join(resolve(params.liveDataDir), RESEARCH_DB_FILENAME),
-    join(resolve(params.liveDataDir), ACCOUNT_LEASES_DB_FILENAME),
+  const cwd = params.cwd ?? process.cwd();
+  const candidateDirs = new Set<string>([
+    resolve(cwd, '.local'),
     ...FIXED_PROTECTED_LIVE_DIRS,
-    ...(params.additionalProtectedPaths ?? []),
   ]);
+
+  if (params.liveDataDir && params.liveDataDir.trim().length > 0) {
+    candidateDirs.add(resolve(cwd, params.liveDataDir.trim()));
+  }
+  if (params.env.STOCK_DATA_DIR && params.env.STOCK_DATA_DIR.trim().length > 0) {
+    candidateDirs.add(resolve(cwd, params.env.STOCK_DATA_DIR.trim()));
+  }
+  if (params.env.DATA_DIR && params.env.DATA_DIR.trim().length > 0) {
+    candidateDirs.add(resolve(cwd, params.env.DATA_DIR.trim()));
+  }
+
+  const rawList = new Set<string>([...(params.additionalProtectedPaths ?? [])]);
 
   const stockDb = params.env.STOCK_DB?.trim();
   if (stockDb && stockDb !== ':memory:') {
-    const resolvedStockDb = resolve(stockDb);
+    const resolvedStockDb = resolve(cwd, stockDb);
     rawList.add(resolvedStockDb);
-    rawList.add(dirname(resolvedStockDb));
+    candidateDirs.add(dirname(resolvedStockDb));
   }
 
-  try {
-    const leaseInfo = resolveDefaultAccountLeaseDir(
-      join(resolve(params.liveDataDir), WORKSPACE_DB_FILENAME),
-      params.env,
-    );
-    if (!leaseInfo.ephemeral) {
-      rawList.add(leaseInfo.leaseDir);
-      rawList.add(join(leaseInfo.leaseDir, ACCOUNT_LEASES_DB_FILENAME));
+  for (const dir of candidateDirs) {
+    rawList.add(dir);
+    rawList.add(join(dir, WORKSPACE_DB_FILENAME));
+    rawList.add(join(dir, RESEARCH_DB_FILENAME));
+    rawList.add(join(dir, ACCOUNT_LEASES_DB_FILENAME));
+  }
+
+  for (const dir of candidateDirs) {
+    try {
+      const leaseInfo = resolveDefaultAccountLeaseDir(join(dir, WORKSPACE_DB_FILENAME), params.env);
+      if (!leaseInfo.ephemeral) {
+        rawList.add(leaseInfo.leaseDir);
+        rawList.add(join(leaseInfo.leaseDir, ACCOUNT_LEASES_DB_FILENAME));
+      }
+    } catch {
+      // ignore lease resolution error
     }
-  } catch {
-    // ignore lease resolution error
   }
 
   const canonicals = new Set<string>();
@@ -345,7 +571,7 @@ function collectProtectedLivePaths(params: {
     try {
       canonicals.add(resolveCanonicalPhysicalPath(item));
     } catch {
-      canonicals.add(resolve(item));
+      canonicals.add(resolve(cwd, item));
     }
   }
   return [...canonicals];
@@ -372,22 +598,22 @@ export function assertProtectedLiveDbIsolated(params: {
     if (isSameOrInsidePath(canonical, protectedPath)) {
       throw new SqliteBackupError(
         'LIVE_DB_PROTECTION_VIOLATION',
-        `운영 DB 보호 가드 위반(${params.role}): 지정 경로(${params.candidatePath})의 물리 경로(${canonical})가 운영 데이터/DB 보호 영역(${protectedPath})과 같거나 내부에 있어 즉시 중단했습니다.`,
+        `운영 데이터베이스 보호 가드 위반(${params.role}): 지정 경로(${params.candidatePath})의 물리 경로(${canonical})가 운영 데이터 디렉터리 내부 또는 보호 영역(${protectedPath})에 위치해 즉시 중단했습니다.`,
       );
     }
   }
   return canonical;
 }
 
-async function backupSingleDatabase(params: {
+async function backupSingleDatabaseIntoStaging(params: {
   dbName: typeof WORKSPACE_DB_FILENAME | typeof RESEARCH_DB_FILENAME;
   sourcePath: string;
-  snapshotDir: string;
+  stagingDir: string;
   busyTimeoutMs: number;
   pagesPerStep: number;
   injectFailureForTest?: SqliteBackupOptions['injectFailureForTest'];
-}): Promise<{ finalPath: string; totalPages: number }> {
-  const { dbName, sourcePath, snapshotDir, busyTimeoutMs, pagesPerStep, injectFailureForTest } = params;
+}): Promise<{ stagedFilePath: string; totalPages: number; sizeBytes: number; sha256: string }> {
+  const { dbName, sourcePath, stagingDir, busyTimeoutMs, pagesPerStep, injectFailureForTest } = params;
 
   assertNoSymlinkInChain(sourcePath);
   assertNoSymlinkSidecars(sourcePath);
@@ -400,10 +626,10 @@ async function backupSingleDatabase(params: {
     );
   }
 
-  const finalPath = join(snapshotDir, dbName);
-  const tempFilePath = join(snapshotDir, `.tmp-${dbName}-${process.pid}-${randomUUID()}`);
+  const stagedFilePath = join(stagingDir, dbName);
+  const tempFilePath = join(stagingDir, `.tmp-${dbName}-${process.pid}-${randomUUID()}`);
 
-  assertNoSymlinkInChain(finalPath);
+  assertNoSymlinkInChain(stagedFilePath);
   assertNoSymlinkInChain(tempFilePath);
   assertNoSymlinkSidecars(tempFilePath);
 
@@ -425,9 +651,8 @@ async function backupSingleDatabase(params: {
     sourceDb.close();
     sourceDb = null;
 
-    assertNoSymlinkInChain(tempFilePath);
     assertNoSymlinkSidecars(tempFilePath);
-    enforceSecureFile0600(tempFilePath);
+    const preIdentity = enforceSecureFile0600(tempFilePath);
 
     injectFailureForTest?.('after_backup', tempFilePath);
 
@@ -454,14 +679,40 @@ async function backupSingleDatabase(params: {
       rmSync(`${tempFilePath}${suffix}`, { force: true });
     }
 
+    const postVerifyStat = lstatSync(tempFilePath);
+    if (
+      postVerifyStat.isSymbolicLink() ||
+      !postVerifyStat.isFile() ||
+      postVerifyStat.dev !== preIdentity.dev ||
+      postVerifyStat.ino !== preIdentity.ino
+    ) {
+      throw new SqliteBackupError(
+        'BACKUP_IDENTITY_MISMATCH',
+        `임시 백업 파일 검증 후 dev/ino 정체성이 변경되었습니다: ${tempFilePath}`,
+      );
+    }
+
     injectFailureForTest?.('before_rename', tempFilePath);
 
-    assertNoSymlinkInChain(finalPath);
-    assertNoSymlinkSidecars(finalPath);
-    renameSync(tempFilePath, finalPath);
-    enforceSecureFile0600(finalPath);
+    assertNoSymlinkInChain(stagedFilePath);
+    assertNoSymlinkSidecars(stagedFilePath);
+    if (lstatSync(stagedFilePath, { throwIfNoEntry: false })) {
+      throw new SqliteBackupError(
+        'SNAPSHOT_ALREADY_EXISTS',
+        `스테이징 대상 파일이 이미 존재합니다: ${stagedFilePath}`,
+      );
+    }
+    renameSync(tempFilePath, stagedFilePath);
+    const finalIdentity = enforceSecureFile0600(stagedFilePath);
+    if (finalIdentity.dev !== preIdentity.dev || finalIdentity.ino !== preIdentity.ino) {
+      throw new SqliteBackupError(
+        'BACKUP_IDENTITY_MISMATCH',
+        `스테이징 이동 후 파일(dev/ino) 정체성이 불일치합니다: ${stagedFilePath}`,
+      );
+    }
 
-    return { finalPath, totalPages };
+    const { sha256, sizeBytes } = computeFileSha256AndSize(stagedFilePath, finalIdentity);
+    return { stagedFilePath, totalPages, sizeBytes, sha256 };
   } catch (err) {
     try {
       verifyDb?.close();
@@ -474,7 +725,12 @@ async function backupSingleDatabase(params: {
       /* ignore */
     }
     cleanupTempArtifacts(tempFilePath);
-    throw err;
+    throw err instanceof SqliteBackupError
+      ? err
+      : new SqliteBackupError(
+          'BACKUP_FAILED',
+          err instanceof Error ? err.message : 'SQLite 온라인 백업 중 오류 발생',
+        );
   }
 }
 
@@ -484,6 +740,17 @@ function parseSnapshotTimestampMs(snapshotName: string, fallbackMtimeMs: number)
   const [, y, mo, d, hh = '00', mm = '00', ss = '00'] = m;
   const parsed = Date.parse(`${y}-${mo}-${d}T${hh}:${mm}:${ss}+09:00`);
   return Number.isFinite(parsed) ? parsed : fallbackMtimeMs;
+}
+
+function assertDirectChildOfRoot(childPath: string, rootCanonical: string): void {
+  const resolvedChild = resolve(childPath);
+  const parentCanonical = resolveCanonicalPhysicalPath(dirname(resolvedChild));
+  if (parentCanonical !== rootCanonical) {
+    throw new SqliteBackupError(
+      'INVALID_SNAPSHOT_NAME',
+      `스냅샷 디렉터리(${childPath})가 백업 루트(${rootCanonical})의 직계 자식이 아닙니다.`,
+    );
+  }
 }
 
 function pruneOldSnapshots(params: {
@@ -499,7 +766,9 @@ function pruneOldSnapshots(params: {
   const candidates: Array<{ name: string; fullPath: string; tsMs: number }> = [];
 
   for (const name of entries) {
+    // .staging-* 등 숨김/임시 항목은 절대 회전 후보에 포함하지 않는다.
     if (name.startsWith('.')) continue;
+    if (!SNAPSHOT_NAME_REGEX.test(name)) continue;
     const fullPath = join(backupRootDir, name);
     const st = lstatSync(fullPath, { throwIfNoEntry: false });
     if (!st) continue;
@@ -510,7 +779,7 @@ function pruneOldSnapshots(params: {
       );
     }
     if (!st.isDirectory()) continue;
-    if (!/^\d{8}(?:[-_][A-Za-z0-9_-]+)?$/.test(name) && name !== keepSnapshotName) {
+    if (!existsSync(join(fullPath, SNAPSHOT_MANIFEST_FILENAME)) && name !== keepSnapshotName) {
       continue;
     }
     candidates.push({
@@ -532,11 +801,11 @@ function pruneOldSnapshots(params: {
     if (!exceedsCount && !exceedsAge) return;
 
     assertNoSymlinkInChain(cand.fullPath);
+    assertDirectChildOfRoot(cand.fullPath, rootCanonical);
     const candReal = resolveCanonicalPhysicalPath(cand.fullPath);
     if (!isSameOrInsidePath(candReal, rootCanonical) || candReal === rootCanonical) {
       return;
     }
-    // 삭제 전 하위 항목 심볼릭 링크 유무 점검
     for (const child of readdirSync(cand.fullPath)) {
       const childPath = join(cand.fullPath, child);
       if (lstatSync(childPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
@@ -554,7 +823,8 @@ function pruneOldSnapshots(params: {
 }
 
 /**
- * `workspace.sqlite` 및 존재 시 `research.sqlite` 온라인 백업을 실행한다(`account-leases.sqlite` 무조건 제외).
+ * 운영 SQLite 원장(`workspace.sqlite` 또는 명시 `STOCK_DB`) 및 존재 시 `research.sqlite` 온라인 백업을 실행한다.
+ * (`account-leases.sqlite`는 백업 대상에서 무조건 제외하며, 비공유 스테이징 디렉터리 검증 완료 후 원자적 `rename`으로 게시한다.)
  */
 export async function runSqliteBackup(
   options: SqliteBackupOptions = {},
@@ -565,76 +835,121 @@ export async function runSqliteBackup(
   const nowMs = now();
   const createdAt = new Date(nowMs).toISOString();
 
-  const dataDir = options.dataDir ? resolve(cwd, options.dataDir) : resolveConfiguredDataDir(env, cwd);
-  const backupRootDir = options.backupRootDir
-    ? resolve(cwd, options.backupRootDir)
-    : resolveConfiguredBackupRootDir(env, cwd);
-  const busyTimeoutMs = Math.max(100, Math.min(60_000, Math.floor(options.busyTimeoutMs ?? 5_000)));
-  const pagesPerStep = Math.max(1, Math.min(1_000, Math.floor(options.pagesPerStep ?? 64)));
-  const retentionDays = Math.max(0, Math.floor(options.retentionDays ?? 14));
-  const maxSnapshots = Math.max(1, Math.floor(options.maxSnapshots ?? 14));
-
   let currentDbLabel = 'sqlite_backup';
-  let createdSnapshotDir: string | null = null;
+  let stagingDir: string | null = null;
 
   try {
+    const runtimePaths = resolveRuntimeDatabasePaths({
+      env,
+      cwd,
+      explicitDataDir: options.dataDir,
+      explicitStockDb: options.stockDbPath,
+      allowMemoryDb: false,
+    });
+    const { dataDir, workspaceDbPath: workspaceSource, researchDbPath: researchSource } = runtimePaths;
+
+    const backupRootDir = options.backupRootDir
+      ? resolve(cwd, options.backupRootDir)
+      : resolveConfiguredBackupRootDir(env, cwd);
+    const busyTimeoutMs = Math.max(100, Math.min(60_000, Math.floor(options.busyTimeoutMs ?? 5_000)));
+    const pagesPerStep = Math.max(1, Math.min(1_000, Math.floor(options.pagesPerStep ?? 64)));
+    const retentionDays = Math.max(0, Math.floor(options.retentionDays ?? 14));
+    const maxSnapshots = Math.max(1, Math.floor(options.maxSnapshots ?? 14));
+
+    const snapshotName = validateSnapshotName(
+      options.snapshotName !== undefined ? options.snapshotName : formatKstSnapshotStamp(nowMs),
+    );
+
     assertNoSymlinkInChain(dataDir);
     assertNoSymlinkInChain(backupRootDir);
 
     const dataDirReal = resolveCanonicalPhysicalPath(dataDir);
+    const workspaceReal = resolveCanonicalPhysicalPath(workspaceSource);
+    ensureSecureDirectory0700(backupRootDir);
     const backupRootReal = resolveCanonicalPhysicalPath(backupRootDir);
-    if (isSameOrInsidePath(backupRootReal, dataDirReal) || isSameOrInsidePath(dataDirReal, backupRootReal)) {
+
+    if (
+      isSameOrInsidePath(backupRootReal, dataDirReal) ||
+      isSameOrInsidePath(dataDirReal, backupRootReal) ||
+      isSameOrInsidePath(workspaceReal, backupRootReal)
+    ) {
       throw new SqliteBackupError(
         'LIVE_DB_PROTECTION_VIOLATION',
-        `백업 루트 디렉터리(${backupRootDir})는 운영 데이터 디렉터리(${dataDir})와 물리적으로 분리되어야 합니다.`,
+        `백업 루트 디렉터리(${backupRootDir})는 운영 데이터 디렉터리(${dataDir}) 및 운영 원장과 물리적으로 분리되어야 합니다.`,
       );
     }
 
-    ensureSecureDirectory0700(backupRootDir);
+    const snapshotDir = join(backupRootReal, snapshotName);
+    assertDirectChildOfRoot(snapshotDir, backupRootReal);
+    assertNoSymlinkInChain(snapshotDir);
+    if (lstatSync(snapshotDir, { throwIfNoEntry: false }) !== undefined) {
+      throw new SqliteBackupError(
+        'SNAPSHOT_ALREADY_EXISTS',
+        `동일 이름의 스냅샷 디렉터리가 이미 존재하여 재사용을 거부했습니다 (EEXIST): ${snapshotDir}`,
+      );
+    }
 
-    const snapshotName = (options.snapshotName?.trim() || formatKstSnapshotStamp(nowMs)).replace(
-      /[^A-Za-z0-9._-]/g,
-      '-',
-    );
-    const snapshotDir = join(backupRootDir, snapshotName);
-    ensureSecureDirectory0700(snapshotDir);
-    createdSnapshotDir = snapshotDir;
-
-    const workspaceSource = join(dataDir, WORKSPACE_DB_FILENAME);
-    const researchSource = join(dataDir, RESEARCH_DB_FILENAME);
-    // account-leases.sqlite는 백업 대상 목록에서 원천 배제한다.
+    // 비공유 스테이징 디렉터리(.staging-<uuid>, 0o700) 원자 생성
+    stagingDir = join(backupRootReal, `.staging-${snapshotName}-${randomUUID()}`);
+    assertDirectChildOfRoot(stagingDir, backupRootReal);
+    assertNoSymlinkInChain(stagingDir);
+    mkdirSync(stagingDir, { recursive: false, mode: 0o700 });
+    chmodSync(stagingDir, 0o700);
+    const stagingStat = lstatSync(stagingDir);
+    if (!stagingStat.isDirectory() || stagingStat.isSymbolicLink() || (stagingStat.mode & 0o777) !== 0o700) {
+      throw new SqliteBackupError(
+        'BACKUP_PERMISSION_ERROR',
+        `비공유 스테이징 디렉터리(0o700) 초기화에 실패했습니다: ${stagingDir}`,
+      );
+    }
 
     currentDbLabel = WORKSPACE_DB_FILENAME;
-    if (!existsSync(workspaceSource)) {
-      const wsLinkStat = lstatSync(workspaceSource, { throwIfNoEntry: false });
-      if (wsLinkStat?.isSymbolicLink()) {
-        throw new SqliteBackupError(
-          'BACKUP_SYMLINK_FORBIDDEN',
-          `깨진 심볼릭 링크가 감지되었습니다: ${workspaceSource}`,
-        );
-      }
+    const wsLinkStat = lstatSync(workspaceSource, { throwIfNoEntry: false });
+    if (wsLinkStat?.isSymbolicLink()) {
+      throw new SqliteBackupError(
+        'BACKUP_SYMLINK_FORBIDDEN',
+        `심볼릭 링크가 감지되어 백업·검증을 즉시 거부했습니다: ${workspaceSource}`,
+      );
+    }
+    if (!wsLinkStat || !wsLinkStat.isFile()) {
       throw new SqliteBackupError(
         'WORKSPACE_DB_MISSING',
         `필수 운영 원장(${workspaceSource})이 존재하지 않습니다.`,
       );
     }
 
-    const databases: BackupDatabaseResult[] = [];
+    const stagedResults: Array<
+      | {
+          dbName: typeof WORKSPACE_DB_FILENAME | typeof RESEARCH_DB_FILENAME;
+          status: 'backed_up';
+          sourcePath: string;
+          totalPages: number;
+          sizeBytes: number;
+          sha256: string;
+        }
+      | {
+          dbName: typeof RESEARCH_DB_FILENAME;
+          status: 'skipped';
+          sourcePath: string;
+          reason: string;
+        }
+    > = [];
 
-    const wsBacked = await backupSingleDatabase({
+    const wsBacked = await backupSingleDatabaseIntoStaging({
       dbName: WORKSPACE_DB_FILENAME,
       sourcePath: workspaceSource,
-      snapshotDir,
+      stagingDir,
       busyTimeoutMs,
       pagesPerStep,
       injectFailureForTest: options.injectFailureForTest,
     });
-    databases.push({
+    stagedResults.push({
       dbName: WORKSPACE_DB_FILENAME,
       status: 'backed_up',
       sourcePath: workspaceSource,
-      backupPath: wsBacked.finalPath,
       totalPages: wsBacked.totalPages,
+      sizeBytes: wsBacked.sizeBytes,
+      sha256: wsBacked.sha256,
     });
 
     currentDbLabel = RESEARCH_DB_FILENAME;
@@ -642,49 +957,117 @@ export async function runSqliteBackup(
     if (researchStat?.isSymbolicLink()) {
       throw new SqliteBackupError(
         'BACKUP_SYMLINK_FORBIDDEN',
-        `연구 DB 경로에 심볼릭 링크가 감지되었습니다: ${researchSource}`,
+        `연구 DB 경로에 심볼릭 링크가 감지되어 백업·검증을 즉시 거부했습니다: ${researchSource}`,
       );
     }
     if (!researchStat) {
-      databases.push({
+      stagedResults.push({
         dbName: RESEARCH_DB_FILENAME,
         status: 'skipped',
         sourcePath: researchSource,
-        backupPath: null,
-        totalPages: 0,
         reason: 'research.sqlite 미존재로 건너뜀(정상)',
       });
     } else {
-      const resBacked = await backupSingleDatabase({
+      const resBacked = await backupSingleDatabaseIntoStaging({
         dbName: RESEARCH_DB_FILENAME,
         sourcePath: researchSource,
-        snapshotDir,
+        stagingDir,
         busyTimeoutMs,
         pagesPerStep,
         injectFailureForTest: options.injectFailureForTest,
       });
-      databases.push({
+      stagedResults.push({
         dbName: RESEARCH_DB_FILENAME,
         status: 'backed_up',
         sourcePath: researchSource,
-        backupPath: resBacked.finalPath,
         totalPages: resBacked.totalPages,
+        sizeBytes: resBacked.sizeBytes,
+        sha256: resBacked.sha256,
       });
     }
 
-    // account-leases.sqlite가 스냅샷 디렉터리에 절대 생성되지 않았음을 사후 불변식으로 확인
-    const forbiddenLeaseBackup = join(snapshotDir, ACCOUNT_LEASES_DB_FILENAME);
-    if (existsSync(forbiddenLeaseBackup)) {
-      rmSync(forbiddenLeaseBackup, { force: true });
+    // account-leases.sqlite 부재 불변식 확인
+    const forbiddenLeaseStage = join(stagingDir, ACCOUNT_LEASES_DB_FILENAME);
+    if (existsSync(forbiddenLeaseStage)) {
+      rmSync(forbiddenLeaseStage, { force: true });
       throw new SqliteBackupError(
         'FORBIDDEN_BACKUP_TARGET',
         `${ACCOUNT_LEASES_DB_FILENAME}가 스냅샷에 포함되어 백업을 중단했습니다.`,
       );
     }
 
+    // 스냅샷 매니페스트(backup-manifest.json) 작성 및 검증
+    const manifest: SnapshotManifest = snapshotManifestSchema.parse({
+      schemaVersion: 1,
+      snapshotName,
+      createdAt,
+      included: stagedResults
+        .filter((r): r is Extract<(typeof stagedResults)[number], { status: 'backed_up' }> => r.status === 'backed_up')
+        .map((r) => ({
+          dbName: r.dbName,
+          sourceFileName: basename(r.sourcePath),
+          sizeBytes: r.sizeBytes,
+          sha256: r.sha256,
+          totalPages: r.totalPages,
+        })),
+      skipped: stagedResults
+        .filter((r): r is Extract<(typeof stagedResults)[number], { status: 'skipped' }> => r.status === 'skipped')
+        .map((r) => ({
+          dbName: r.dbName,
+          reason: r.reason,
+        })),
+    });
+
+    const stagedManifestPath = join(stagingDir, SNAPSHOT_MANIFEST_FILENAME);
+    writeFileSync(stagedManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+    enforceSecureFile0600(stagedManifestPath);
+
+    options.injectFailureForTest?.('before_publish', stagingDir);
+
+    // 게시 직전 대상 스냅샷 디렉터리 부재 재확인 후 원자적 디렉터리 rename 게시!
+    assertDirectChildOfRoot(snapshotDir, backupRootReal);
+    assertNoSymlinkInChain(snapshotDir);
+    if (lstatSync(snapshotDir, { throwIfNoEntry: false }) !== undefined) {
+      throw new SqliteBackupError(
+        'SNAPSHOT_ALREADY_EXISTS',
+        `스냅샷 게시 직전 동일 디렉터리 존재가 감지되어 중단했습니다 (EEXIST): ${snapshotDir}`,
+      );
+    }
+    renameSync(stagingDir, snapshotDir);
+    stagingDir = null;
+
+    const publishedStat = lstatSync(snapshotDir);
+    if (!publishedStat.isDirectory() || publishedStat.isSymbolicLink() || (publishedStat.mode & 0o777) !== 0o700) {
+      throw new SqliteBackupError(
+        'BACKUP_PERMISSION_ERROR',
+        `게시된 스냅샷 디렉터리 권한(0o700) 확인에 실패했습니다: ${snapshotDir}`,
+      );
+    }
+
+    const databases: BackupDatabaseResult[] = stagedResults.map((r) =>
+      r.status === 'backed_up'
+        ? {
+            dbName: r.dbName,
+            status: 'backed_up',
+            sourcePath: r.sourcePath,
+            backupPath: join(snapshotDir, r.dbName),
+            totalPages: r.totalPages,
+            sizeBytes: r.sizeBytes,
+            sha256: r.sha256,
+          }
+        : {
+            dbName: r.dbName,
+            status: 'skipped',
+            sourcePath: r.sourcePath,
+            backupPath: null,
+            totalPages: 0,
+            reason: r.reason,
+          },
+    );
+
     currentDbLabel = 'retention_prune';
     const prunedSnapshots = pruneOldSnapshots({
-      backupRootDir,
+      backupRootDir: backupRootReal,
       keepSnapshotName: snapshotName,
       retentionDays,
       maxSnapshots,
@@ -694,25 +1077,19 @@ export async function runSqliteBackup(
     return {
       snapshotDir,
       snapshotName,
+      manifestPath: join(snapshotDir, SNAPSHOT_MANIFEST_FILENAME),
       createdAt,
       databases,
       prunedSnapshots,
     };
   } catch (err) {
-    if (createdSnapshotDir && existsSync(createdSnapshotDir)) {
+    if (stagingDir) {
       try {
-        const remaining = readdirSync(createdSnapshotDir);
-        for (const item of remaining) {
-          if (item.startsWith('.tmp-')) {
-            rmSync(join(createdSnapshotDir, item), { force: true });
-          }
-        }
-        if (readdirSync(createdSnapshotDir).length === 0) {
-          rmSync(createdSnapshotDir, { recursive: true, force: true });
-        }
+        rmSync(stagingDir, { recursive: true, force: true });
       } catch {
-        // ignore cleanup error
+        // 스테이징 정리 부수 오류 무시
       }
+      stagingDir = null;
     }
     const errMsg = err instanceof Error ? err.message : '알 수 없는 SQLite 백업 오류';
     options.notifier?.notifyP0({
@@ -722,8 +1099,107 @@ export async function runSqliteBackup(
       title: 'SQLite 온라인 백업 실패',
       detail: errMsg,
     });
-    throw err;
+    throw err instanceof SqliteBackupError
+      ? err
+      : new SqliteBackupError('BACKUP_FAILED', errMsg);
   }
+}
+
+function loadAndValidateSnapshotManifest(snapshotDir: string): SnapshotManifest {
+  const manifestPath = join(snapshotDir, SNAPSHOT_MANIFEST_FILENAME);
+  assertNoSymlinkInChain(manifestPath);
+  const st = lstatSync(manifestPath, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new SqliteBackupError(
+      'BACKUP_MANIFEST_INVALID',
+      `스냅샷 매니페스트(${SNAPSHOT_MANIFEST_FILENAME})가 없거나 일반 파일이 아닙니다(불완전 스냅샷 거부): ${snapshotDir}`,
+    );
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch {
+    throw new SqliteBackupError(
+      'BACKUP_MANIFEST_INVALID',
+      `스냅샷 매니페스트(${manifestPath}) JSON 파싱에 실패했습니다.`,
+    );
+  }
+  const parsed = snapshotManifestSchema.safeParse(parsedJson);
+  if (!parsed.success) {
+    throw new SqliteBackupError(
+      'BACKUP_MANIFEST_INVALID',
+      `스냅샷 매니페스트(${manifestPath}) 스키마 검증에 실패했습니다.`,
+    );
+  }
+  const manifest = parsed.data;
+  if (manifest.snapshotName !== basename(snapshotDir)) {
+    throw new SqliteBackupError(
+      'BACKUP_MANIFEST_INVALID',
+      `스냅샷 디렉터리명(${basename(snapshotDir)})과 매니페스트 이름(${manifest.snapshotName})이 일치하지 않습니다.`,
+    );
+  }
+  if (!manifest.included.some((item) => item.dbName === WORKSPACE_DB_FILENAME)) {
+    throw new SqliteBackupError(
+      'BACKUP_MANIFEST_INVALID',
+      `매니페스트에 필수 ${WORKSPACE_DB_FILENAME} 항목이 누락되었습니다: ${snapshotDir}`,
+    );
+  }
+  const researchIncluded = manifest.included.some((item) => item.dbName === RESEARCH_DB_FILENAME);
+  const researchSkipped = manifest.skipped.some((item) => item.dbName === RESEARCH_DB_FILENAME);
+  if (researchIncluded === researchSkipped) {
+    throw new SqliteBackupError(
+      'BACKUP_MANIFEST_INVALID',
+      `매니페스트에서 ${RESEARCH_DB_FILENAME}는 included 또는 skipped 중 정확히 한쪽에만 기록되어야 합니다: ${snapshotDir}`,
+    );
+  }
+
+  // 디렉터리 내 실제 파일 목록과 매니페스트 일치 검증
+  const expectedFiles = new Set<string>([
+    SNAPSHOT_MANIFEST_FILENAME,
+    ...manifest.included.map((i) => i.dbName),
+  ]);
+  for (const entryName of readdirSync(snapshotDir)) {
+    const entryPath = join(snapshotDir, entryName);
+    const entryStat = lstatSync(entryPath);
+    if (entryStat.isSymbolicLink()) {
+      throw new SqliteBackupError(
+        'BACKUP_SYMLINK_FORBIDDEN',
+        `스냅샷 내부에 심볼릭 링크가 감지되었습니다: ${entryPath}`,
+      );
+    }
+    if (entryName === ACCOUNT_LEASES_DB_FILENAME) {
+      throw new SqliteBackupError(
+        'FORBIDDEN_BACKUP_TARGET',
+        `스냅샷 내부에 금지된 ${ACCOUNT_LEASES_DB_FILENAME}가 존재합니다: ${entryPath}`,
+      );
+    }
+    if (!expectedFiles.has(entryName)) {
+      throw new SqliteBackupError(
+        'BACKUP_MANIFEST_INVALID',
+        `스냅샷 내부에 매니페스트 미등록 항목(${entryName})이 존재합니다: ${snapshotDir}`,
+      );
+    }
+  }
+
+  for (const item of manifest.included) {
+    const dbFilePath = join(snapshotDir, item.dbName);
+    const dbStat = lstatSync(dbFilePath, { throwIfNoEntry: false });
+    if (!dbStat || dbStat.isSymbolicLink() || !dbStat.isFile()) {
+      throw new SqliteBackupError(
+        'BACKUP_MANIFEST_INVALID',
+        `매니페스트에 등록된 백업 파일(${item.dbName})이 존재하지 않습니다: ${snapshotDir}`,
+      );
+    }
+    const { sha256, sizeBytes } = computeFileSha256AndSize(dbFilePath);
+    if (sizeBytes !== item.sizeBytes || sha256 !== item.sha256) {
+      throw new SqliteBackupError(
+        'BACKUP_INTEGRITY_FAILED',
+        `백업 파일(${item.dbName})의 크기 또는 SHA-256 해시가 매니페스트와 일치하지 않습니다.`,
+      );
+    }
+  }
+
+  return manifest;
 }
 
 function resolveBackupFilesToVerify(params: {
@@ -770,12 +1246,15 @@ function resolveBackupFilesToVerify(params: {
     );
   }
 
-  // 직접 스냅샷 디렉터리(내부에 workspace.sqlite 보유)인지, 아니면 백업 루트인지 판별
+  // 직접 스냅샷 디렉터리인지(매니페스트 또는 workspace.sqlite 직접 보유), 아니면 백업 루트인지 판별
+  const directManifest = join(rootOrSnapshot, SNAPSHOT_MANIFEST_FILENAME);
   const directWorkspace = join(rootOrSnapshot, WORKSPACE_DB_FILENAME);
   let snapshotDir = rootOrSnapshot;
-  if (!existsSync(directWorkspace)) {
+
+  if (!existsSync(directManifest) && !existsSync(directWorkspace)) {
     const subDirs = readdirSync(rootOrSnapshot)
-      .filter((name) => !name.startsWith('.'))
+      // .staging-* 등 미완성 스테이징 디렉터리는 철저히 제외!
+      .filter((name) => !name.startsWith('.') && SNAPSHOT_NAME_REGEX.test(name))
       .map((name) => {
         const full = join(rootOrSnapshot, name);
         const st = lstatSync(full, { throwIfNoEntry: false });
@@ -792,14 +1271,14 @@ function resolveBackupFilesToVerify(params: {
       .filter((item): item is { name: string; full: string; tsMs: number } => item !== null)
       .sort((a, b) => b.tsMs - a.tsMs || b.name.localeCompare(a.name));
 
-    const latestWithWorkspace = subDirs.find((d) => existsSync(join(d.full, WORKSPACE_DB_FILENAME)));
-    if (!latestWithWorkspace) {
+    if (subDirs.length === 0) {
       throw new SqliteBackupError(
         'BACKUP_SNAPSHOT_NOT_FOUND',
-        `백업 디렉터리(${rootOrSnapshot})에서 검증할 스냅샷(${WORKSPACE_DB_FILENAME})을 찾지 못했습니다.`,
+        `백업 디렉터리(${rootOrSnapshot})에서 게시 완료된 스냅샷을 찾지 못했습니다.`,
       );
     }
-    snapshotDir = latestWithWorkspace.full;
+    // 가장 최신 스냅샷 디렉터리를 선택하여 매니페스트 무결성을 엄격 검증한다(불완전 최신 디렉터리가 있으면 건너뛰지 않고 즉시 실패!).
+    snapshotDir = subDirs[0]!.full;
   }
 
   assertProtectedLiveDbIsolated({
@@ -809,35 +1288,15 @@ function resolveBackupFilesToVerify(params: {
   });
   assertNoSymlinkInChain(snapshotDir);
 
-  const files: string[] = [];
-  const wsFile = join(snapshotDir, WORKSPACE_DB_FILENAME);
-  assertNoSymlinkInChain(wsFile);
-  if (!existsSync(wsFile) || !lstatSync(wsFile).isFile()) {
-    throw new SqliteBackupError(
-      'WORKSPACE_DB_MISSING',
-      `스냅샷에 ${WORKSPACE_DB_FILENAME} 파일이 없습니다: ${snapshotDir}`,
-    );
-  }
-  files.push(wsFile);
-
-  const resFile = join(snapshotDir, RESEARCH_DB_FILENAME);
-  const resStat = lstatSync(resFile, { throwIfNoEntry: false });
-  if (resStat?.isSymbolicLink()) {
-    throw new SqliteBackupError(
-      'BACKUP_SYMLINK_FORBIDDEN',
-      `스냅샷 내 심볼릭 링크가 감지되었습니다: ${resFile}`,
-    );
-  }
-  if (resStat?.isFile()) {
-    files.push(resFile);
-  }
+  const manifest = loadAndValidateSnapshotManifest(snapshotDir);
+  const files = manifest.included.map((item) => join(snapshotDir, item.dbName));
 
   return { targetLabel: snapshotDir, files };
 }
 
 /**
  * 백업 스냅샷 복원 리허설(`npm run backup:verify`):
- * - 운영 DB 보호 가드 선검사 후 별도 임시 디렉터리에 사본을 복사하고,
+ * - 합집합 운영 DB 보호 가드 선검사 및 매니페스트 검증 후 별도 임시 디렉터리에 사본을 복사하고,
  * - 오직 그 사본에서만 SQLite 열기 · `PRAGMA integrity_check` · 필수 핵심 테이블 존재 검증을 수행한 뒤 임시 디렉터리를 정리한다.
  */
 export function verifySqliteBackup(
@@ -846,14 +1305,12 @@ export function verifySqliteBackup(
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const busyTimeoutMs = Math.max(100, Math.min(60_000, Math.floor(options.busyTimeoutMs ?? 5_000)));
-  const liveDataDir = options.liveDataDir
-    ? resolve(cwd, options.liveDataDir)
-    : resolveConfiguredDataDir(env, cwd);
 
   const protectedRealPaths = collectProtectedLivePaths({
-    liveDataDir,
+    liveDataDir: options.liveDataDir,
     additionalProtectedPaths: options.additionalProtectedPaths,
     env,
+    cwd,
   });
 
   let rehearsalDir: string | null = null;
@@ -981,7 +1438,9 @@ export function verifySqliteBackup(
       title: 'SQLite 백업 복원 리허설 검증 실패',
       detail: errMsg,
     });
-    throw err;
+    throw err instanceof SqliteBackupError
+      ? err
+      : new SqliteBackupError('BACKUP_FAILED', errMsg);
   }
 }
 
@@ -994,7 +1453,6 @@ export async function runSqliteBackupInWorker(
   } = {},
 ): Promise<SqliteBackupRunSummary> {
   const scriptUrl = new URL('../scripts/backup-sqlite.ts', import.meta.url);
-  // 부모 프로세스의 --stack-trace-limit / --node-snapshot 등 Worker 금지 V8 플래그를 상속하지 않고 순수 tsx 로더만 전달한다.
   const execArgv = ['--import', 'tsx'];
 
   try {
@@ -1005,6 +1463,7 @@ export async function runSqliteBackupInWorker(
           mode: 'worker_backup',
           options: {
             dataDir: options.dataDir,
+            stockDbPath: options.stockDbPath,
             backupRootDir: options.backupRootDir,
             snapshotName: options.snapshotName,
             busyTimeoutMs: options.busyTimeoutMs,
@@ -1017,17 +1476,20 @@ export async function runSqliteBackupInWorker(
       });
 
       let settled = false;
-      worker.once('message', (msg: { ok?: boolean; summary?: SqliteBackupRunSummary; error?: string; code?: BackupErrorCode }) => {
-        if (settled) return;
-        settled = true;
-        if (msg?.ok && msg.summary) {
-          resolvePromise(msg.summary);
-        } else {
-          rejectPromise(
-            new SqliteBackupError(msg?.code ?? 'BACKUP_FAILED', msg?.error ?? '워커 백업 실행 실패'),
-          );
-        }
-      });
+      worker.once(
+        'message',
+        (msg: { ok?: boolean; summary?: SqliteBackupRunSummary; error?: string; code?: BackupErrorCode }) => {
+          if (settled) return;
+          settled = true;
+          if (msg?.ok && msg.summary) {
+            resolvePromise(msg.summary);
+          } else {
+            rejectPromise(
+              new SqliteBackupError(msg?.code ?? 'BACKUP_FAILED', msg?.error ?? '워커 백업 실행 실패'),
+            );
+          }
+        },
+      );
       worker.once('error', (err) => {
         if (settled) return;
         settled = true;
@@ -1050,6 +1512,8 @@ export async function runSqliteBackupInWorker(
       title: 'SQLite 백그라운드 워커 백업 실패',
       detail: errMsg,
     });
-    throw err;
+    throw err instanceof SqliteBackupError
+      ? err
+      : new SqliteBackupError('BACKUP_FAILED', errMsg);
   }
 }

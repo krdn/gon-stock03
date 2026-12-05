@@ -11,9 +11,19 @@
  * - 쿨다운은 `(eventType, entityKey)` 단위로 분리되며,
  *   `halted`, `reconcile_contradiction`, `foreign_order` 최초 발생은 쿨다운 억제에서 제외해 즉시 전송한다.
  */
-import { redactSensitive, summarizeMaskedWebhookTarget } from './redact.ts';
+import {
+  isSensitiveFieldName,
+  redactSensitive,
+  redactSensitiveValue,
+  summarizeMaskedWebhookTarget,
+} from './redact.ts';
 
-export { redactSensitive, summarizeMaskedWebhookTarget };
+export {
+  isSensitiveFieldName,
+  redactSensitive,
+  redactSensitiveValue,
+  summarizeMaskedWebhookTarget,
+};
 
 export const P0_ALERT_EVENT_TYPES = [
   'halted',
@@ -39,6 +49,7 @@ export const FIRST_OCCURRENCE_UNSUPPRESSED_EVENTS: ReadonlySet<P0AlertEventType>
 export const DEFAULT_ALERT_COOLDOWN_MS = 60_000;
 export const DEFAULT_ALERT_TIMEOUT_MS = 3_000;
 export const DEFAULT_ALERT_MAX_QUEUE_SIZE = 64;
+export const DEFAULT_MAX_TRACKED_COOLDOWN_KEYS = 512;
 
 export interface P0AlertInput {
   eventType: P0AlertEventType;
@@ -75,6 +86,7 @@ export interface P0AlertNotifierOptions {
   cooldownMs?: number;
   timeoutMs?: number;
   maxQueueSize?: number;
+  maxTrackedCooldownKeys?: number;
   fetchImpl?: typeof fetch;
   /** 단위 테스트 전용: `127.0.0.1` / `localhost` 루프백 모의 HTTP 서버 전송 허용 여부(기본 `false`). */
   allowLoopbackHttpForTest?: boolean;
@@ -242,13 +254,13 @@ export class P0AlertNotifier {
   private readonly cooldownMs: number;
   private readonly timeoutMs: number;
   private readonly maxQueueSize: number;
+  private readonly maxTrackedCooldownKeys: number;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly extraSecretsProvider?: () => readonly (string | undefined | null)[];
 
   private readonly queue: QueuedAlertItem[] = [];
-  private readonly seenFirstOccurrence = new Set<string>();
   private readonly cooldownUntilByKey = new Map<string, number>();
   private pumping = false;
   private closed = false;
@@ -288,6 +300,12 @@ export class P0AlertNotifier {
       typeof options.maxQueueSize === 'number' && Number.isFinite(options.maxQueueSize) && options.maxQueueSize >= 1
         ? Math.min(1_024, Math.floor(options.maxQueueSize))
         : DEFAULT_ALERT_MAX_QUEUE_SIZE;
+    this.maxTrackedCooldownKeys =
+      typeof options.maxTrackedCooldownKeys === 'number' &&
+      Number.isFinite(options.maxTrackedCooldownKeys) &&
+      options.maxTrackedCooldownKeys >= 1
+        ? Math.min(16_384, Math.floor(options.maxTrackedCooldownKeys))
+        : DEFAULT_MAX_TRACKED_COOLDOWN_KEYS;
 
     const validation = validateWebhookUrl(rawUrl, options.allowLoopbackHttpForTest === true);
     this.configured = validation.configured;
@@ -345,6 +363,32 @@ export class P0AlertNotifier {
     return this.sanitize(base).replace(/[\x00-\x1f\x7f\s]+/g, '_').slice(0, 120) || 'global';
   }
 
+  private pruneCooldownEntries(nowMs: number): void {
+    for (const [key, untilMs] of this.cooldownUntilByKey) {
+      if (untilMs <= nowMs) {
+        this.cooldownUntilByKey.delete(key);
+      }
+    }
+    if (this.cooldownUntilByKey.size <= this.maxTrackedCooldownKeys) {
+      return;
+    }
+    // 상한 초과 시 만료 시각이 가장 빠른 엔트리부터 제거하여 장기 실행 메모리 누적을 원천 차단한다(m2).
+    const sortedByExpiry = [...this.cooldownUntilByKey.entries()].sort((a, b) => a[1] - b[1]);
+    const excess = this.cooldownUntilByKey.size - this.maxTrackedCooldownKeys;
+    for (let i = 0; i < excess; i++) {
+      const victim = sortedByExpiry[i];
+      if (victim) {
+        this.cooldownUntilByKey.delete(victim[0]);
+      }
+    }
+  }
+
+  /** 현재 메모리에 유지 중인 활성 쿨다운 엔트리 개수를 반환한다(장기 실행 메모리 바운드 검증용). */
+  trackedCooldownKeyCount(): number {
+    this.pruneCooldownEntries(this.now());
+    return this.cooldownUntilByKey.size;
+  }
+
   /**
    * 단방향 P0 알림을 비블로킹 fire-and-forget으로 큐에 적재한다.
    * 어떠한 예외도 호출부로 전파하지 않는다.
@@ -358,22 +402,21 @@ export class P0AlertNotifier {
       const nowIso = new Date(nowMs).toISOString();
       this.lastEventAt = nowIso;
 
+      this.pruneCooldownEntries(nowMs);
+
       if (!this.enabled || !this.validatedUrl) {
         return { queued: false, reason: 'disabled' };
       }
 
       const entityKey = this.sanitizeEntityKey(input.entityKey);
       const cooldownKey = `${input.eventType}:${entityKey}`;
-      const isFirstOccurrence = !this.seenFirstOccurrence.has(cooldownKey);
+      const existingUntil = this.cooldownUntilByKey.get(cooldownKey);
       const bypassCooldownOnFirst =
-        isFirstOccurrence && FIRST_OCCURRENCE_UNSUPPRESSED_EVENTS.has(input.eventType);
+        existingUntil === undefined && FIRST_OCCURRENCE_UNSUPPRESSED_EVENTS.has(input.eventType);
 
-      if (!bypassCooldownOnFirst) {
-        const cooldownUntil = this.cooldownUntilByKey.get(cooldownKey) ?? -Infinity;
-        if (nowMs < cooldownUntil) {
-          this.suppressedCount += 1;
-          return { queued: false, reason: 'cooldown' };
-        }
+      if (!bypassCooldownOnFirst && existingUntil !== undefined && nowMs < existingUntil) {
+        this.suppressedCount += 1;
+        return { queued: false, reason: 'cooldown' };
       }
 
       if (this.queue.length >= this.maxQueueSize) {
@@ -381,17 +424,34 @@ export class P0AlertNotifier {
         return { queued: false, reason: 'queue_full' };
       }
 
-      this.seenFirstOccurrence.add(cooldownKey);
       if (this.cooldownMs > 0) {
         this.cooldownUntilByKey.set(cooldownKey, nowMs + this.cooldownMs);
+        this.pruneCooldownEntries(nowMs);
       }
 
+      let extraSecrets: readonly (string | undefined | null)[] = [];
+      try {
+        extraSecrets = this.extraSecretsProvider ? this.extraSecretsProvider() : [];
+      } catch {
+        extraSecrets = [];
+      }
+      const redactedMetaObj = input.metadata
+        ? redactSensitiveValue(
+            input.metadata,
+            [this.rawConfiguredSecret, ...extraSecrets],
+            this.env,
+          )
+        : undefined;
       const sanitizedMetadata: Record<string, string | number | boolean | null> | undefined =
-        input.metadata
+        redactedMetaObj
           ? Object.fromEntries(
-              Object.entries(input.metadata).map(([k, v]) => [
+              Object.entries(redactedMetaObj).map(([k, v]) => [
                 this.sanitize(k).slice(0, 64),
-                typeof v === 'string' ? this.sanitize(v).slice(0, 300) : v,
+                isSensitiveFieldName(k)
+                  ? '[REDACTED]'
+                  : typeof v === 'string'
+                    ? this.sanitize(v).slice(0, 300)
+                    : v,
               ]),
             )
           : undefined;
@@ -478,11 +538,11 @@ export class P0AlertNotifier {
           },
           body,
         });
-        // 응답 본문 스트림 정리(리소스 누수 방지, 예외 무시)
+        // 응답 본문을 메모리에 적재하지 않고 스트림을 즉시 취소해 리소스·메모리 누수를 방지한다(m2).
         try {
-          await res.arrayBuffer();
+          await res.body?.cancel();
         } catch {
-          // ignore body drain error
+          // ignore body cancel error
         }
         if (res.ok) {
           this.sentCount += 1;
@@ -518,13 +578,20 @@ export class P0AlertNotifier {
     }
   }
 
+  hasPendingWork(): boolean {
+    return this.pumping || this.queue.length > 0;
+  }
+
   /**
    * 종료 시 추가 적재를 막고 잔여 큐를 짧은 타임아웃 내 flush한다.
+   * 모든 진행 중 전송이 타임아웃 내 정상 완료되면 `true`, 미완료 잔량이 남았으면 `false`를 반환한다.
    */
-  async close(flushTimeoutMs = 2_000): Promise<void> {
+  async close(flushTimeoutMs = 2_000): Promise<boolean> {
     this.closed = true;
     await this.flush(flushTimeoutMs);
+    const cleanlyDrained = !this.pumping && this.queue.length === 0;
     this.queue.length = 0;
+    return cleanlyDrained;
   }
 
   /**
