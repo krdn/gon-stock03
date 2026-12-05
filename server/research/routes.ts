@@ -25,6 +25,7 @@ import type {
 } from '../../shared/quant/types.ts';
 import { ArenaEngine } from './arena-engine.ts';
 import { readAutopilotStatus } from './autopilot-status-reader.ts';
+import { resolveAdjacentResearchDbPath } from './db-paths.ts';
 import {
   listResearchDatasetSummaries,
   loadSyntheticBenchmarkDataset,
@@ -257,16 +258,8 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
   const getRiskHalted = options.getRiskHalted ?? (() => true);
 
   const workspaceDbPath = getWorkspaceDbPath();
-  const explicitResearchPath = options.researchDbPath;
-  const usingDefaultInMemory =
-    explicitResearchPath === undefined && workspaceDbPath.trim() === ':memory:';
-
-  const resolvedResearchDbPath =
-    explicitResearchPath !== undefined
-      ? explicitResearchPath
-      : usingDefaultInMemory
-        ? ':memory:'
-        : path.join(path.dirname(path.resolve(workspaceDbPath)), 'research.sqlite');
+  const { researchDbPath: resolvedResearchDbPath, usingDefaultInMemory } =
+    resolveAdjacentResearchDbPath(workspaceDbPath, options.researchDbPath);
 
   const store = new ResearchStore({
     researchDbPath: resolvedResearchDbPath,
@@ -376,15 +369,8 @@ export function createResearchMount(
 
   // 부팅 시점 물리 DB 격리 보안 가드 선실행 (위반 시 무조건 부팅 차단)
   const wsPath = getWorkspaceDbPath();
-  const explicitResearchPath = mergedOptions.researchDbPath;
-  const usingDefaultInMemory =
-    explicitResearchPath === undefined && wsPath.trim() === ':memory:';
-  const resolvedResearchDbPath =
-    explicitResearchPath !== undefined
-      ? explicitResearchPath
-      : usingDefaultInMemory
-        ? ':memory:'
-        : path.join(path.dirname(path.resolve(wsPath)), 'research.sqlite');
+  const { researchDbPath: resolvedResearchDbPath, usingDefaultInMemory } =
+    resolveAdjacentResearchDbPath(wsPath, mergedOptions.researchDbPath);
 
   assertIsolatedResearchDbPath(resolvedResearchDbPath, wsPath, {
     allowDistinctInMemory: usingDefaultInMemory,

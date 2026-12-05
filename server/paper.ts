@@ -1113,6 +1113,7 @@ export class PaperBroker {
     return this.enqueue(async () => {
       const accountFingerprint = this.ledgerAccountFingerprint();
       const nowIso = new Date().toISOString();
+      const sanitizedClearReason = this.kis.redactSensitive(parsed.reason);
       const clearedResult = this.store.runInImmediateTx(() => {
         const res = this.store.clearExecutionContradictionBuyHaltInTx({
           accountFingerprint,
@@ -1135,14 +1136,14 @@ export class PaperBroker {
               evidenceId: 'execution-buy-halt-clear',
               brokerId: res.prior?.brokerId || '0',
               organization: '0',
-              reason: parsed.reason,
+              reason: sanitizedClearReason,
             },
           });
           this.store.update((state) =>
             record(
               state,
               '체결 원장 모순 신규 매수 잠금 해제',
-              `운영자 확인(${parsed.reason})으로 체결 원장 모순 신규 매수 차단을 해제했습니다.`,
+              `운영자 확인(${sanitizedClearReason})으로 체결 원장 모순 신규 매수 차단을 해제했습니다.`,
               'warning',
               {
                 environment: 'kis-paper',
@@ -1208,9 +1209,16 @@ export class PaperBroker {
     foreignOrderBuyBlocked: boolean;
   } {
     const fp = this.ledgerAccountFingerprint();
+    const redactFn = (text: string) => this.kis.redactSensitive(text);
     const rows = this.store
       .foreignOrders(fp, { limit: 200 })
-      .map(({ body: _b, priorDateVerifiedOn: _pv, ...summary }) => summary);
+      .map(({ body: _b, priorDateVerifiedOn: _pv, ...summary }) => ({
+        ...summary,
+        name: summary.name ? redactFn(summary.name) : summary.name,
+        acknowledgedReason: summary.acknowledgedReason
+          ? redactFn(summary.acknowledgedReason)
+          : summary.acknowledgedReason,
+      }));
     return {
       foreignOrders: rows,
       foreignOrdersDigest: this.store.foreignOrdersDigest(fp),
@@ -1249,13 +1257,14 @@ export class PaperBroker {
       const accountFingerprint = this.ledgerAccountFingerprint();
       const nowIso = new Date().toISOString();
       const uniqueRequestedIds = [...new Set(parsed.ids.map((id) => id.trim()))];
+      const sanitizedReason = this.kis.redactSensitive(parsed.reason);
 
       const txRes = this.store.runInImmediateTx(() => {
         const ack = this.store.acknowledgeForeignOrdersInTx({
           accountFingerprint,
           ids: uniqueRequestedIds,
           snapshotDigest: parsed.snapshotDigest,
-          reason: parsed.reason,
+          reason: sanitizedReason,
           nowIso,
         });
         if (ack.acknowledgedIds.length > 0) {
@@ -1284,13 +1293,13 @@ export class PaperBroker {
                 evidenceId: parsed.snapshotDigest,
                 brokerId: rec.brokerId || '0',
                 organization: rec.organization || '0',
-                reason: parsed.reason,
+                reason: sanitizedReason,
               },
               foreignAcknowledge: {
                 ids: uniqueRequestedIds,
                 acknowledgedIds: ack.acknowledgedIds,
                 snapshotDigest: parsed.snapshotDigest,
-                reason: parsed.reason,
+                reason: sanitizedReason,
               },
             });
           }
@@ -1298,7 +1307,7 @@ export class PaperBroker {
             record(
               state,
               '외부 주문 개별 확인 해제',
-              `운영자 확인(${parsed.reason})으로 외부 주문 ${ack.acknowledgedIds.length}건의 매수 차단을 확인 처리했습니다.`,
+              `운영자 확인(${sanitizedReason})으로 외부 주문 ${ack.acknowledgedIds.length}건의 매수 차단을 확인 처리했습니다.`,
               'warning',
               { environment: 'kis-paper', target: 'paper' },
             ),
@@ -1525,7 +1534,7 @@ export class PaperBroker {
   private async refreshInsideQueue(freshBalance = false) {
     this.riskOrders = null;
     const day = this.kis.currentKstDate();
-    const connection = await this.kis.balance(freshBalance);
+    let connection = await this.kis.balance(freshBalance);
     const initialTodayOrders = await this.kis.dailyOrders(day);
     let orders: BrokerOrder[] = initialTodayOrders;
     let autopilotBrokerOrders: BrokerOrder[] = initialTodayOrders;
@@ -1580,6 +1589,40 @@ export class PaperBroker {
     }
     const accountFingerprint = this.ledgerAccountFingerprint();
     const todayObservation = byDay.get(day)!;
+
+    // N2 + M5: 미초기화 첫 시드·재앵커링·미검증 시드 종목에 당일 매도 체결이 존재하는 경우,
+    // dailyOrders 조회 직후 최신 잔고(balanceAfterOrders)를 1회 재확인하여 경합 매도(N2)와 과거 반영 매도(M5)를 수학적으로 구분한다.
+    let balanceVerifiedAfterOrders = false;
+    if (
+      this.kis.configured() &&
+      connection.balance &&
+      connection.status.complete &&
+      connection.status.phase === 'ready'
+    ) {
+      if (
+        this.store.needsPostOrderBalanceVerification(
+          accountFingerprint,
+          connection.balance.positions,
+          autopilotBrokerOrders,
+        )
+      ) {
+        try {
+          const postOrderConnection = await this.kis.balance(true);
+          if (
+            postOrderConnection.balance &&
+            postOrderConnection.status.complete &&
+            postOrderConnection.status.phase === 'ready'
+          ) {
+            connection = postOrderConnection;
+            balanceVerifiedAfterOrders = true;
+          }
+        } catch {
+          balanceVerifiedAfterOrders = false;
+        }
+      } else {
+        balanceVerifiedAfterOrders = true;
+      }
+    }
 
     // 익일 거래일 전환 외부 주문 점검 대상 과거일 브로커 주문 수집(rangeQueryFailed와 분리하여 개별 조회 시도 · 실패 시 자동 만료 차단)
     const priorForeignDates = this.kis.configured()
@@ -2212,6 +2255,7 @@ export class PaperBroker {
           accountFingerprint,
           heldPositions: connection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
+          balanceVerifiedAfterOrders,
           nowIso: todayObservation.observedAt,
         });
         const justReanchoredCodes = new Set<string>(reanchoredEntries.map((entry) => entry.code));
@@ -2246,12 +2290,18 @@ export class PaperBroker {
             ),
           );
         }
+        const restartCtxForOwners = this.store.autopilotRestartContext();
+        const priorSessionArmedToday =
+          restartCtxForOwners.priorArmed &&
+          restartCtxForOwners.priorArmedDay !== null &&
+          restartCtxForOwners.priorArmedDay.replaceAll('-', '') === day;
         const ownerIssues = this.store.inspectPositionOwnerContradictionsInTx({
           accountFingerprint,
           heldPositions: connection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
           rangeMeta: autopilotRangeMeta,
-          autopilotArmed: Boolean(this.autopilotIsArmedGetter?.()),
+          autopilotArmed: Boolean(this.autopilotIsArmedGetter?.()) || priorSessionArmedToday,
+          balanceVerifiedAfterOrders,
           justReanchoredCodes,
           outDeferredGrace: deferredGraceItems,
         });
@@ -2351,6 +2401,7 @@ export class PaperBroker {
           accountFingerprint,
           heldPositions: connection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
+          balanceVerifiedAfterOrders,
           contradictedCodes: frozenOwnerCodes,
           seedUntrackedHoldings: Boolean(this.autopilotBalanceObserver),
           preReconcileState: preReconcileOwnerState,

@@ -536,6 +536,12 @@ export function makeServer(
             }
           : rawBuyHalt;
         const safeEvents = redactSensitiveValue(store.events(), [], process.env, redactFn);
+        const safeForeignOrdersSnap = redactSensitiveValue(
+          paper.foreignOrdersSnapshot(),
+          [],
+          process.env,
+          redactFn,
+        );
         const snapshot: StateSnapshot = {
           ...store.read(),
           events: safeEvents,
@@ -543,9 +549,9 @@ export function makeServer(
           startedAt,
           status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now },
           connection: redactSensitiveValue(kis.connection(), [], process.env, redactFn),
-          paperRisk: paper.riskSnapshot(),
+          paperRisk: redactSensitiveValue(paper.riskSnapshot(), [], process.env, redactFn),
           executionBuyHalt: safeBuyHalt,
-          ...paper.foreignOrdersSnapshot(),
+          ...safeForeignOrdersSnap,
           alerting: redactSensitiveValue(notifier.snapshot(), [], process.env, redactFn),
           ...protectiveStatus,
           realtime: redactSensitiveValue(realtime.status(), [], process.env, redactFn),
@@ -1204,6 +1210,7 @@ export function makeServer(
 
       // 2단계: 진행 중 작업(autopilot 직렬 큐 · 알림 발송 · 연구 워커) drain 완료 확인
       steps.push('drain_inflight');
+      let autopilotDrainedCleanly = false;
       let drainTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const drainOutcome = await Promise.race([
@@ -1221,7 +1228,9 @@ export function makeServer(
             drainTimer.unref?.();
           }),
         ]);
-        if (drainOutcome === 'timeout') {
+        if (drainOutcome === 'drained') {
+          autopilotDrainedCleanly = true;
+        } else if (drainOutcome === 'timeout') {
           errors.push(`autopilot.flushQueue timed out after ${boundedMs}ms`);
         }
       } finally {
@@ -1243,17 +1252,23 @@ export function makeServer(
         errors.push(`research.close failed: ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      // 3단계: 진행 중 작업 drain 완료 확인 후 계좌 배타 Lease 해제 (이후 호출부에서 DB close 수행)
-      steps.push('release_account_lease');
-      try {
-        autopilot.clearActiveLeaseOwnerToken();
-        if (kis.configured()) {
-          store.accountLease.release(kis.accountFingerprint());
+      // 3단계: 진행 중 작업 drain 완료가 확정된 경우에만 계좌 배타 Lease를 능동 해제한다(m1 R3 강화).
+      // drain 타임아웃 등으로 아직 진행 중 주문/대조 작업이 남아 있을 때는 Lease를 해제하지 않고 소유권을 유지한 채
+      // ok=false(exitCode=1)로 종료하여 경쟁 인스턴스의 조기 Lease 선점을 차단한다(프로세스 종료 후 PID 기반 stale 회수).
+      if (autopilotDrainedCleanly) {
+        steps.push('release_account_lease');
+        try {
+          autopilot.clearActiveLeaseOwnerToken();
+          if (kis.configured()) {
+            store.accountLease.release(kis.accountFingerprint());
+          }
+        } catch (err) {
+          errors.push(
+            `accountLease.release failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
-      } catch (err) {
-        errors.push(
-          `accountLease.release failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
+      } else {
+        steps.push('retain_account_lease_on_unconfirmed_drain');
       }
 
       return { ok: errors.length === 0, errors, steps };

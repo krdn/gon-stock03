@@ -9,7 +9,7 @@ import { paperApprovalSchema } from './paper.ts';
 import { KisClient } from './kis.ts';
 import { strategyContractSchema } from './strategy-contract.ts';
 import { evaluateStartupProtectiveResume } from './autopilot/service.ts';
-import { resolveRuntimeDatabasePaths } from './backup.ts';
+import { resolveRuntimeDatabasePathsFromEnv } from './db-paths.ts';
 
 const sources = [
   process.env.KIS_STRATEGY_CONTRACT_FILE, process.env.KIS_PAPER_APPROVAL_FILE,
@@ -33,7 +33,7 @@ const host = process.env.HOST?.trim() || '127.0.0.1';
 if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
   throw new Error('보안 정책상 서버는 로컬 루프백 인터페이스(127.0.0.1)에만 바인딩할 수 있습니다.');
 }
-const resolvedDbPaths = resolveRuntimeDatabasePaths({
+const resolvedDbPaths = resolveRuntimeDatabasePathsFromEnv({
   env: process.env,
   allowMemoryDb: true,
 });

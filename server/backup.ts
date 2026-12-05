@@ -21,12 +21,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants,
   copyFileSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -39,11 +44,24 @@ import { backup, DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import { resolveDefaultAccountLeaseDir } from './account-lease.ts';
+import {
+  ACCOUNT_LEASES_DB_FILENAME,
+  DatabasePathConfigError,
+  RESEARCH_DB_FILENAME,
+  WORKSPACE_DB_FILENAME,
+  resolveAdjacentResearchDbPath,
+  resolveRuntimeDatabasePathsFromEnv,
+  type ResolvedRuntimeDatabasePaths,
+} from './db-paths.ts';
 import type { P0AlertNotifier } from './notifier.ts';
 
-export const WORKSPACE_DB_FILENAME = 'workspace.sqlite';
-export const RESEARCH_DB_FILENAME = 'research.sqlite';
-export const ACCOUNT_LEASES_DB_FILENAME = 'account-leases.sqlite';
+export {
+  ACCOUNT_LEASES_DB_FILENAME,
+  RESEARCH_DB_FILENAME,
+  WORKSPACE_DB_FILENAME,
+  resolveAdjacentResearchDbPath,
+  type ResolvedRuntimeDatabasePaths,
+};
 export const SNAPSHOT_MANIFEST_FILENAME = 'backup-manifest.json';
 
 export const SNAPSHOT_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -190,18 +208,11 @@ export interface SqliteBackupVerifySummary {
   databases: VerifyDatabaseResult[];
 }
 
-export interface ResolvedRuntimeDatabasePaths {
-  workspaceDbPath: string;
-  dataDir: string;
-  researchDbPath: string;
-  isCustomStockDb: boolean;
-}
-
 /**
- * 서버 엔트리(`server/index.ts`)와 백업 모듈(`server/backup.ts`)이 공유하는 단일 공용 DB 경로 해석기(`M10`).
- * - `STOCK_DB`와 `STOCK_DATA_DIR`/`DATA_DIR`(또는 CLI `--data-dir`)이 동시에 지정되었는데 상위 디렉터리가 불일치하면
- *   모호한 원장 오접근을 막기 위해 즉시 `DB_PATH_CONFIG_CONFLICT` 예외로 거절한다.
- * - `STOCK_DB`가 커스텀 파일명을 가리키면 해당 실제 파일 경로를 `workspaceDbPath`로 반환한다.
+ * 서버 엔트리(`server/index.ts`), 연구 서비스(`server/research/routes.ts`), 백업 모듈(`server/backup.ts`)이
+ * 공유하는 단일 공용 DB 경로 해석기(`M10`).
+ * - `STOCK_DB`가 중첩 하위 디렉터리의 커스텀 파일을 가리키면 연구 서비스와 동일하게 그 인접 `research.sqlite`를 반환한다.
+ * - `STOCK_DB`와 `STOCK_DATA_DIR`/`DATA_DIR`이 외부 경로로 충돌하면 즉시 `DB_PATH_CONFIG_CONFLICT`로 거절한다.
  */
 export function resolveRuntimeDatabasePaths(options: {
   env?: NodeJS.ProcessEnv;
@@ -210,74 +221,14 @@ export function resolveRuntimeDatabasePaths(options: {
   explicitStockDb?: string;
   allowMemoryDb?: boolean;
 } = {}): ResolvedRuntimeDatabasePaths {
-  const env = options.env ?? process.env;
-  const cwd = options.cwd ?? process.cwd();
-
-  const rawStockDb =
-    options.explicitStockDb !== undefined ? options.explicitStockDb.trim() : env.STOCK_DB?.trim();
-  const rawDataDir =
-    options.explicitDataDir !== undefined
-      ? options.explicitDataDir.trim()
-      : env.STOCK_DATA_DIR?.trim() || env.DATA_DIR?.trim();
-
-  const resolvedExplicitDataDir = rawDataDir ? resolve(cwd, rawDataDir) : undefined;
-
-  if (rawStockDb === ':memory:') {
-    if (!options.allowMemoryDb) {
-      throw new SqliteBackupError(
-        'WORKSPACE_DB_MISSING',
-        '인메모리(:memory:) DB 설정에서는 파일 기반 SQLite 백업을 실행할 수 없습니다.',
-      );
+  try {
+    return resolveRuntimeDatabasePathsFromEnv(options);
+  } catch (err) {
+    if (err instanceof DatabasePathConfigError) {
+      throw new SqliteBackupError(err.code, err.message);
     }
-    const baseDir = resolvedExplicitDataDir ?? resolve(cwd, '.local');
-    return {
-      workspaceDbPath: ':memory:',
-      dataDir: baseDir,
-      researchDbPath: join(baseDir, RESEARCH_DB_FILENAME),
-      isCustomStockDb: false,
-    };
+    throw err;
   }
-
-  if (rawStockDb && rawStockDb.length > 0) {
-    const resolvedStockDb = resolve(cwd, rawStockDb);
-    const stockDbParent = dirname(resolvedStockDb);
-    const stockDbBase = basename(resolvedStockDb);
-
-    if (stockDbBase === ACCOUNT_LEASES_DB_FILENAME) {
-      throw new SqliteBackupError(
-        'FORBIDDEN_BACKUP_TARGET',
-        `계좌 배타 점유 원장(${ACCOUNT_LEASES_DB_FILENAME})은 STOCK_DB 원장으로 사용할 수 없습니다.`,
-      );
-    }
-    if (stockDbBase === RESEARCH_DB_FILENAME) {
-      throw new SqliteBackupError(
-        'DB_PATH_CONFIG_CONFLICT',
-        `연구 전용 DB(${RESEARCH_DB_FILENAME})는 운영 STOCK_DB 원장으로 지정할 수 없습니다.`,
-      );
-    }
-    if (resolvedExplicitDataDir && !isSameOrInsidePath(resolvedStockDb, resolvedExplicitDataDir)) {
-      throw new SqliteBackupError(
-        'DB_PATH_CONFIG_CONFLICT',
-        `STOCK_DB(${resolvedStockDb})의 경로가 DATA_DIR(${resolvedExplicitDataDir}) 외부에 위치하여 설정이 충돌합니다.`,
-      );
-    }
-
-    const effectiveDir = resolvedExplicitDataDir ?? stockDbParent;
-    return {
-      workspaceDbPath: resolvedStockDb,
-      dataDir: effectiveDir,
-      researchDbPath: join(effectiveDir, RESEARCH_DB_FILENAME),
-      isCustomStockDb: stockDbBase !== WORKSPACE_DB_FILENAME,
-    };
-  }
-
-  const effectiveDataDir = resolvedExplicitDataDir ?? resolve(cwd, '.local');
-  return {
-    workspaceDbPath: join(effectiveDataDir, WORKSPACE_DB_FILENAME),
-    dataDir: effectiveDataDir,
-    researchDbPath: join(effectiveDataDir, RESEARCH_DB_FILENAME),
-    isCustomStockDb: false,
-  };
 }
 
 /**
@@ -463,10 +414,17 @@ function enforceSecureFile0600(filePath: string): { dev: number; ino: number; si
   return { dev: postStat.dev, ino: postStat.ino, size: postStat.size };
 }
 
-function computeFileSha256AndSize(
+const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * 단일 열린 파일 핸들(`openSync` + `O_NOFOLLOW`)에서 고정 크기 청크(64KB)로 스트리밍 SHA-256 해시를 계산하고,
+ * 열기·읽기 전후 `lstat`/`fstat` 정체성(`dev`/`ino`/`size`) 불변식을 검증한다(`N4`).
+ */
+export function computeFileSha256AndSize(
   filePath: string,
   expectedIdentity?: { dev: number; ino: number },
-): { sha256: string; sizeBytes: number } {
+  chunkBytes = STREAM_HASH_CHUNK_BYTES,
+): { sha256: string; sizeBytes: number; chunksRead: number } {
   const stBefore = lstatSync(filePath);
   if (!stBefore.isFile() || stBefore.isSymbolicLink()) {
     throw new SqliteBackupError(
@@ -483,23 +441,78 @@ function computeFileSha256AndSize(
       `해시 계산 전 파일(dev/ino) 정체성 변경이 감지되었습니다: ${filePath}`,
     );
   }
-  const bytes = readFileSync(filePath);
-  const stAfter = lstatSync(filePath);
-  if (
-    stAfter.isSymbolicLink() ||
-    stAfter.dev !== stBefore.dev ||
-    stAfter.ino !== stBefore.ino ||
-    stAfter.size !== bytes.byteLength
-  ) {
-    throw new SqliteBackupError(
-      'BACKUP_IDENTITY_MISMATCH',
-      `해시 계산 중 파일 정체성/크기 변경이 감지되었습니다: ${filePath}`,
-    );
+
+  const noFollowFlag = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+  let fd: number;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | noFollowFlag);
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ELOOP') {
+      throw new SqliteBackupError(
+        'BACKUP_SYMLINK_FORBIDDEN',
+        `해시 계산 열기 중 심볼릭 링크 교체(ELOOP)가 감지되었습니다: ${filePath}`,
+      );
+    }
+    throw err;
   }
-  return {
-    sha256: createHash('sha256').update(bytes).digest('hex'),
-    sizeBytes: bytes.byteLength,
-  };
+
+  try {
+    const fdStatBefore = fstatSync(fd);
+    if (
+      !fdStatBefore.isFile() ||
+      fdStatBefore.dev !== stBefore.dev ||
+      fdStatBefore.ino !== stBefore.ino
+    ) {
+      throw new SqliteBackupError(
+        'BACKUP_IDENTITY_MISMATCH',
+        `열린 파일 디스크립터의(dev/ino) 정체성이 경로와 일치하지 않습니다: ${filePath}`,
+      );
+    }
+
+    const safeChunkLen = Math.max(1_024, Math.min(1024 * 1024, Math.floor(chunkBytes)));
+    const buf = Buffer.allocUnsafe(safeChunkLen);
+    const hash = createHash('sha256');
+    let totalBytes = 0;
+    let chunksRead = 0;
+
+    while (true) {
+      const readLen = readSync(fd, buf, 0, safeChunkLen, totalBytes);
+      if (readLen <= 0) break;
+      hash.update(buf.subarray(0, readLen));
+      totalBytes += readLen;
+      chunksRead += 1;
+    }
+
+    const fdStatAfter = fstatSync(fd);
+    const stAfter = lstatSync(filePath);
+    if (
+      stAfter.isSymbolicLink() ||
+      !stAfter.isFile() ||
+      fdStatAfter.dev !== stBefore.dev ||
+      fdStatAfter.ino !== stBefore.ino ||
+      fdStatAfter.size !== totalBytes ||
+      stAfter.dev !== stBefore.dev ||
+      stAfter.ino !== stBefore.ino ||
+      stAfter.size !== totalBytes
+    ) {
+      throw new SqliteBackupError(
+        'BACKUP_IDENTITY_MISMATCH',
+        `해시 계산 중 파일 정체성/크기 변경이 감지되었습니다: ${filePath}`,
+      );
+    }
+
+    return {
+      sha256: hash.digest('hex'),
+      sizeBytes: totalBytes,
+      chunksRead,
+    };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
 }
 
 function cleanupTempArtifacts(tempFilePath: string): void {
@@ -543,8 +556,11 @@ export function collectProtectedLivePaths(params: {
   const stockDb = params.env.STOCK_DB?.trim();
   if (stockDb && stockDb !== ':memory:') {
     const resolvedStockDb = resolve(cwd, stockDb);
+    const stockParent = dirname(resolvedStockDb);
+    const { researchDbPath: adjacentResearch } = resolveAdjacentResearchDbPath(resolvedStockDb);
     rawList.add(resolvedStockDb);
-    candidateDirs.add(dirname(resolvedStockDb));
+    rawList.add(adjacentResearch);
+    candidateDirs.add(stockParent);
   }
 
   for (const dir of candidateDirs) {
@@ -861,21 +877,54 @@ export async function runSqliteBackup(
     );
 
     assertNoSymlinkInChain(dataDir);
+    assertNoSymlinkInChain(runtimePaths.workspaceDir);
     assertNoSymlinkInChain(backupRootDir);
 
+    // N3: 어떠한 mkdirSync / chmodSync 호출보다 앞선 최선두에서 백업 루트와 전체 운영 보호 경로 합집합의
+    // 동일·포함·조상·자손 충돌을 먼저 검사하여 거절 시 운영/조상 디렉터리 권한(예: 0750)을 단 1비트도 변경하지 않는다!
+    const preCreateBackupRootReal = resolveCanonicalPhysicalPath(backupRootDir);
+    const protectedLiveRealPaths = collectProtectedLivePaths({
+      liveDataDir: dataDir,
+      additionalProtectedPaths: [
+        dataDir,
+        runtimePaths.workspaceDir,
+        workspaceSource,
+        researchSource,
+        dirname(researchSource),
+      ],
+      env,
+      cwd,
+    });
+    for (const protectedPath of protectedLiveRealPaths) {
+      if (
+        isSameOrInsidePath(preCreateBackupRootReal, protectedPath) ||
+        isSameOrInsidePath(protectedPath, preCreateBackupRootReal)
+      ) {
+        throw new SqliteBackupError(
+          'LIVE_DB_PROTECTION_VIOLATION',
+          `백업 루트 디렉터리(${backupRootDir})는 운영 데이터·원장 보호 영역(${protectedPath})과 겹치거나 조상/하위 경로일 수 없습니다.`,
+        );
+      }
+    }
+
     const dataDirReal = resolveCanonicalPhysicalPath(dataDir);
+    const workspaceDirReal = resolveCanonicalPhysicalPath(runtimePaths.workspaceDir);
     const workspaceReal = resolveCanonicalPhysicalPath(workspaceSource);
+    const researchReal = resolveCanonicalPhysicalPath(researchSource);
     ensureSecureDirectory0700(backupRootDir);
     const backupRootReal = resolveCanonicalPhysicalPath(backupRootDir);
 
     if (
       isSameOrInsidePath(backupRootReal, dataDirReal) ||
       isSameOrInsidePath(dataDirReal, backupRootReal) ||
-      isSameOrInsidePath(workspaceReal, backupRootReal)
+      isSameOrInsidePath(backupRootReal, workspaceDirReal) ||
+      isSameOrInsidePath(workspaceDirReal, backupRootReal) ||
+      isSameOrInsidePath(workspaceReal, backupRootReal) ||
+      isSameOrInsidePath(researchReal, backupRootReal)
     ) {
       throw new SqliteBackupError(
         'LIVE_DB_PROTECTION_VIOLATION',
-        `백업 루트 디렉터리(${backupRootDir})는 운영 데이터 디렉터리(${dataDir}) 및 운영 원장과 물리적으로 분리되어야 합니다.`,
+        `백업 루트 디렉터리(${backupRootDir})는 운영 데이터 디렉터리(${dataDir}) 및 운영·연구 원장과 물리적으로 분리되어야 합니다.`,
       );
     }
 
