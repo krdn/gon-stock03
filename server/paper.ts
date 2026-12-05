@@ -1008,6 +1008,19 @@ export function readPaperPreflightStage(error: unknown): PaperPreflightStage | u
 /** 서버 내부 `PaperAutopilot` 감독자만 주입할 수 있는 위조 불가 실행 토큰. */
 export const AUTOPILOT_SUBMIT_CAPABILITY = Symbol('PaperAutopilotSubmitCapability');
 
+/**
+ * 자율 운용 주문 신호가 가격 회복·포지션 세대 전환·보유 청산 등 정상 상태 변화로 취소되었음을 나타내는 예외.
+ * 브로커 전송 전에 안전 중단(`KisNotSent`)하되, 로컬 미전송 백오프·쿨다운(`recordAutopilotLocalUnsentBackoffInTx`)을 부과하지 않는다.
+ */
+export class AutopilotSignalInvalidatedNotSent extends KisNotSent {}
+
+/** `PaperBroker.submit` 각 검증 단계에서 `checkSignal` 콜백으로 전달되는 최신 시세·단계 컨텍스트. */
+export interface AutopilotSignalCheckContext {
+  readonly stage: 'pre' | 'pre_reserve' | 'after_quote' | 'reserve' | 'dispatch';
+  readonly latestBrokerQuote?: KisQuote;
+  readonly markSignalInvalidatedWithoutPenalty: () => void;
+}
+
 export interface AutopilotSubmitContext {
   readonly capability: typeof AUTOPILOT_SUBMIT_CAPABILITY;
   readonly account: string;
@@ -3203,7 +3216,7 @@ export class PaperBroker {
     if (!order || order.status !== 'unknown') throw new Error('응답 불명 상태의 주문만 명시적 복구할 수 있습니다.');
     return order;
   }
-  async submit(request: PaperOrderInput, checkSignal?: (minimumWaitMs?: number) => void, strategy?: PaperOrder['strategy'], morning?: { report:MorningReport; candidate:MorningCandidate; account:string }, autopilot?: AutopilotSubmitContext): Promise<PaperOrder> {
+  async submit(request: PaperOrderInput, checkSignal?: (minimumWaitMs?: number, signalCtx?: AutopilotSignalCheckContext) => void, strategy?: PaperOrder['strategy'], morning?: { report:MorningReport; candidate:MorningCandidate; account:string }, autopilot?: AutopilotSubmitContext): Promise<PaperOrder> {
     return this.enqueue(async () => {
       let input = request;
       const policy = this.approval?.policy;
@@ -3225,19 +3238,33 @@ export class PaperBroker {
         const endMs = Date.parse(`${ctx.day}T${hours.close}:00+09:00`);
         return Number.isFinite(startMs) && Number.isFinite(endMs) && nowMs >= startMs && nowMs < endMs;
       };
-      const runSignalCheck = (minimumWaitMs?: number) => {
+      let riskHaltedDuringReserve = false;
+      let signalInvalidatedWithoutPenalty = false;
+      const markSignalInvalidatedWithoutPenalty = () => {
+        signalInvalidatedWithoutPenalty = true;
+      };
+      const runSignalCheck = (
+        minimumWaitMs?: number,
+        stage: AutopilotSignalCheckContext['stage'] = 'pre',
+        latestBrokerQuote?: KisQuote,
+      ) => {
         if (!checkSignal) return;
         try {
-          checkSignal(minimumWaitMs);
+          checkSignal(minimumWaitMs, {
+            stage,
+            ...(latestBrokerQuote !== undefined ? { latestBrokerQuote } : {}),
+            markSignalInvalidatedWithoutPenalty,
+          });
         } catch (err) {
+          if (err instanceof AutopilotSignalInvalidatedNotSent) {
+            signalInvalidatedWithoutPenalty = true;
+          }
           if (autopilot && !(err instanceof KisFailure)) {
             throw new KisNotSent(err instanceof Error ? err.message : '자율 운용 신호 검증 중단');
           }
           throw err;
         }
       };
-      let riskHaltedDuringReserve = false;
-      let signalInvalidatedWithoutPenalty = false;
       const checkAutopilotPre = (stage: 'pre' | 'reserve' | 'dispatch' = 'pre') => {
         if (!autopilot) return;
         if (autopilot.capability !== AUTOPILOT_SUBMIT_CAPABILITY) {
@@ -3534,7 +3561,7 @@ export class PaperBroker {
       }
       const quoteStarted = performance.now(), quoteStartedAt = Date.now();
       let quote = await runPreflightStep('quote', () => this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true));
-      runSignalCheck();
+      runSignalCheck(undefined, 'after_quote', quote);
       const quoteReceived = performance.now();
       if (ceiling !== undefined) {
         if (quote.price > ceiling) throw new KisNotSent(`재조회 현재가 ${quote.price}원이 승인 단가 상한 ${ceiling}원을 초과했습니다.`);
@@ -3817,9 +3844,10 @@ export class PaperBroker {
       }
       if (autopilot && (input.side === 'buy' || !market)) {
         checkAutopilotPre('pre');
-        runSignalCheck();
+        runSignalCheck(undefined, 'pre', quote);
         if (this.kis.currentTimeMs() - Date.parse(quote.receivedAt) > MAX_ORDERBOOK_AGE_MS) {
           quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
+          runSignalCheck(undefined, 'after_quote', quote);
         }
         freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
         const freshBookCheck = validateOrderbookForExecution({
@@ -4030,7 +4058,7 @@ export class PaperBroker {
         remaining: input.qty,
         message: 'KIS 모의 전송 중',
       };
-      if (!this.contract) runSignalCheck(this.kis.minimumRequestWaitMs());
+      if (!this.contract) runSignalCheck(this.kis.minimumRequestWaitMs(), 'pre_reserve', quote);
       if (this.approval && !claimed) {
         this.checkWindow();
         this.store.claimPaperRun();
@@ -4039,10 +4067,10 @@ export class PaperBroker {
       try {
         this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
           assertBuyGates();
-          checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs());this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
+          checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
         } : autopilot ? () => {
           checkAutopilotPre('reserve');
-          runSignalCheck(this.kis.minimumRequestWaitMs());
+          runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
           this.store.rotateSettledPaperOrders(local.tradeDate);
           const latestOrders = this.store.paperOrders();
           if (this.store.hasPaperOrder(local.requestId) || latestOrders.some(o => ['unknown', 'sending'].includes(o.status))) {
@@ -4116,7 +4144,7 @@ export class PaperBroker {
           }
         } : this.contract && (() => {
           assertBuyGates();
-          runSignalCheck(this.kis.minimumRequestWaitMs());
+          runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
           checkRealtime?.();
           checkContract();
         }), amount);
@@ -4152,7 +4180,7 @@ export class PaperBroker {
             if (currentRisk.halted) autopilot?.onRiskHalted?.();
             throw new KisNotSent('전송 직전 위험 설정 변경으로 주문을 보내지 않았습니다.');
           }
-          runSignalCheck();
+          runSignalCheck(undefined, 'dispatch', quote);
           checkRealtime?.();
           checkContract();
           if (!autopilot && !morning) this.checkManualSessionNotice();

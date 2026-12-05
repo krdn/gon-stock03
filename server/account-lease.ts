@@ -51,6 +51,8 @@ export interface AccountLeaseOptions {
   argv?: readonly string[];
   /** 기본 경로 판정용 `process.execArgv` 오버라이드. */
   execArgv?: readonly string[];
+  /** 테스트용: `acquire()`의 SQLite 트랜잭션 커밋 직후·사이드카 정리 직전 지연 주입 훅(`R9 Major 4`). */
+  onBeforeCleanupAfterAcquire?: (accountFingerprint: string) => void;
 }
 
 /** 계좌 배타 Lease 핸들(동일 인스턴스 내 독립 흐름별 소유권 토큰). */
@@ -238,6 +240,7 @@ export class AccountLeaseManager {
   private readonly getProcessStartTime: (pid: number) => string | null;
   private readonly now: () => number;
   private readonly heartbeatIntervalMs: number;
+  private readonly onBeforeCleanupAfterAcquire?: (accountFingerprint: string) => void;
   private readonly heldAccounts = new Set<string>();
   private readonly heldLeaseMeta = new Map<
     string,
@@ -280,6 +283,7 @@ export class AccountLeaseManager {
     this.getProcessStartTime = options.getProcessStartTime ?? defaultGetProcessStartTime;
     this.now = options.now ?? Date.now;
     this.heartbeatIntervalMs = Math.max(50, options.heartbeatIntervalMs ?? 10_000);
+    this.onBeforeCleanupAfterAcquire = options.onBeforeCleanupAfterAcquire;
     this.processStartTime = this.getProcessStartTime(this.pid);
     this.startedAt = new Date(this.now()).toISOString();
     activeLeaseInstances.add(this.instanceId);
@@ -455,19 +459,47 @@ export class AccountLeaseManager {
   }
 
   /**
-   * SQLite 배타 트랜잭션으로 활성 소유자(`activeLeaseToken`)가 확정된 직후,
-   * 현재 활성 `activeLeaseToken`과 다른 구세대(만료·회수 완료 또는 PID 사망/재사용) 사이드카 마커 파일만 안전 정리한다(`R8 Major 3`).
+   * `acquireInternal`의 `BEGIN IMMEDIATE` 트랜잭션에서 본 인스턴스가 직접 교체·회수한
+   * 단일 구소유자(`replacedRecord.instanceId`)의 불변 사이드카 마커 파일만 정밀 삭제한다(`R9 Major 4`).
+   * - 와일드카드 스캔·타 토큰 일괄 삭제를 수행하지 않으므로, 커밋 이후 정리 지연 중 새로 소유권을 획득한
+   *   후속 소유자의 마커 파일을 절대 침범할 수 없다.
    */
-  private sweepStalePreserveSidecars(
-    fp: string,
-    activeLeaseToken: string,
-    removeActiveOwnIfReacquired: boolean,
-  ): void {
-    if (removeActiveOwnIfReacquired && activeLeaseToken === this.instanceId) {
-      this.removeOwnPreserveSidecar(fp);
+  private removeReplacedStalePreserveSidecar(fp: string, replacedRecord: AccountLeaseRecord): void {
+    const replacedToken = replacedRecord.instanceId;
+    if (!replacedToken || replacedToken === this.instanceId) {
+      return;
     }
+    const targetPath = this.preserveSidecarPath(fp, replacedToken);
+    if (!existsSync(targetPath)) {
+      return;
+    }
+    const currentDbRecord = this.inspect(fp);
+    if (currentDbRecord && currentDbRecord.instanceId === replacedToken) {
+      return;
+    }
+    const parsed = this.parsePreserveSidecarFileAt(targetPath, fp, replacedToken);
+    if (
+      parsed === null ||
+      (parsed.leaseToken === replacedToken &&
+        parsed.ownerPid === replacedRecord.pid &&
+        parsed.ownerStartedAt === replacedRecord.startedAt)
+    ) {
+      try {
+        rmSync(targetPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /**
+   * **반드시 `BEGIN IMMEDIATE` 배타 트랜잭션 내부에서만 호출**되는 사망 고아 마커 GC(`R9 Major 4`).
+   * - 현재 SQLite 행의 `activeLeaseToken`과 다르고,
+   * - 마커 내부 `ownerPid`·`ownerProcessStartTime` 기준으로 **프로세스 사망 또는 시작 시각 불일치(PID 재사용)가 확인된 파일만** 삭제한다.
+   * - 살아 있는 PID(시작 시각 일치)의 타 세대 마커는 어떤 경우에도 절대 삭제하지 않는다.
+   */
+  private gcDeadOrphanPreserveSidecarsInTx(fp: string, activeLeaseToken: string): void {
     if (!existsSync(this.leaseDir)) return;
-    const activeFileName = `preserve-${fp}-${AccountLeaseManager.leaseTokenDigest(activeLeaseToken)}.lock.json`;
     const prefix = `preserve-${fp}-`;
     const suffix = '.lock.json';
     let entries: string[] = [];
@@ -478,16 +510,23 @@ export class AccountLeaseManager {
     }
     for (const name of entries) {
       if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue;
-      if (name === activeFileName) {
-        // 현재 활성 소유자의 마커는 절대 건드리지 않는다!
-        continue;
-      }
       const candidatePath = join(this.leaseDir, name);
       const parsed = this.parsePreserveSidecarFileAt(candidatePath, fp);
-      if (parsed && parsed.leaseToken === activeLeaseToken) {
+      if (!parsed || parsed.leaseToken === activeLeaseToken) {
         continue;
       }
-      // parsed === null(손상 고아 파일)이거나, SQLite 원장에서 이미 만료·회수되어 소유권을 상실한 구세대 토큰(또는 사망/시작시각 불일치)만 제거
+      const pidDead = !this.isProcessAlive(parsed.ownerPid);
+      const pidStartMismatch =
+        !pidDead &&
+        parsed.ownerProcessStartTime !== undefined &&
+        parsed.ownerProcessStartTime !== null &&
+        (() => {
+          const liveStart = this.getProcessStartTime(parsed.ownerPid);
+          return liveStart !== null && liveStart !== parsed.ownerProcessStartTime;
+        })();
+      if (!pidDead && !pidStartMismatch) {
+        continue;
+      }
       try {
         rmSync(candidatePath, { force: true });
       } catch {
@@ -798,6 +837,7 @@ export class AccountLeaseManager {
     const nowIso = new Date(nowMs).toISOString();
 
     let reacquiredSameInstance = false;
+    let replacedStaleRecord: AccountLeaseRecord | null = null;
     const record = this.runImmediateTx(db, () => {
       const existing = this.readRecordFromDb(db, fp);
 
@@ -811,6 +851,7 @@ export class AccountLeaseManager {
           };
           this.upsertRecordInDb(db, refreshed);
           reacquiredSameInstance = true;
+          this.gcDeadOrphanPreserveSidecarsInTx(fp, refreshed.instanceId);
           return refreshed;
         }
 
@@ -827,6 +868,7 @@ export class AccountLeaseManager {
           );
         }
         // 죽은 PID · 하트비트 TTL 만료 · PID 재사용 · 미등록 과거 인스턴스의 stale lease 원자적 회수
+        replacedStaleRecord = existing;
       }
 
       const created: AccountLeaseRecord = {
@@ -839,10 +881,10 @@ export class AccountLeaseManager {
         preserveUntilExit: false,
       };
       this.upsertRecordInDb(db, created);
+      this.gcDeadOrphanPreserveSidecarsInTx(fp, created.instanceId);
       return created;
     });
 
-    this.sweepStalePreserveSidecars(fp, record.instanceId, reacquiredSameInstance);
     this.heldAccounts.add(fp);
     this.heldLeaseMeta.set(fp, {
       leaseToken: record.instanceId,
@@ -850,6 +892,13 @@ export class AccountLeaseManager {
       ownerStartedAt: record.startedAt,
       ownerProcessStartTime: record.processStartTime,
     });
+    this.onBeforeCleanupAfterAcquire?.(fp);
+    if (reacquiredSameInstance) {
+      this.removeOwnPreserveSidecar(fp);
+    }
+    if (replacedStaleRecord !== null) {
+      this.removeReplacedStalePreserveSidecar(fp, replacedStaleRecord);
+    }
     this.ensureHeartbeatTimer();
     return record;
   }

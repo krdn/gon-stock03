@@ -41,11 +41,13 @@ import type { MarketDataSync } from '../market-sync.ts';
 import { seoulDay } from '../morning.ts';
 import {
   AUTOPILOT_SUBMIT_CAPABILITY,
+  AutopilotSignalInvalidatedNotSent,
   brokerOrderCompositeKey,
   computeAutopilotProtectiveSellQty,
   computeOpenExternalSellQty,
   computeOpenLocalSellQty,
   resolveLocalLinkedBrokerOrderMap,
+  type AutopilotSignalCheckContext,
   type AutopilotSubmitContext,
   type PaperBroker,
 } from '../paper.ts';
@@ -75,6 +77,126 @@ export class AutopilotHttpError extends Error {
     super(message);
     this.name = 'AutopilotHttpError';
   }
+}
+
+export interface StopRecoveryCheckInput {
+  /** 재조회된 최신 브로커 REST 시세(`exchangeTsMs`가 존재하면 함께 전달). */
+  quote: KisQuote & { exchangeTsMs?: number };
+  /** 현재 포지션의 유효 손절선(`effectiveStopPrice`). */
+  effectiveStopPrice: number;
+  /** 하락 트리거 시점의 거래소 체결 시각(ms, 가용 시). */
+  triggerExchangeTsMs?: number;
+  /** 하락 트리거 시점의 누적 거래량(가용 시). */
+  triggerVolume?: number;
+  /** 하락 트리거 직전까지 관측됐던 가격 이력 집합(직전 `currentPrice`, `highestPrice`, `averagePrice` 등). */
+  priorObservedPrices: Iterable<number>;
+}
+
+export type StopRecoveryReason =
+  | 'stopped_or_liquidation'
+  | 'below_or_equal_stop'
+  | 'older_exchange_timestamp'
+  | 'newer_exchange_timestamp'
+  | 'increased_cumulative_volume'
+  | 'novel_price_above_stop'
+  | 'ambiguous_prior_price_fail_safe_sell';
+
+export interface StopRecoveryCheckResult {
+  recovered: boolean;
+  reason: StopRecoveryReason;
+}
+
+/**
+ * 포지션 상태로부터 하락 트리거 직전까지 관측됐던 가격 집합을 도출한다.
+ * (`priorObservedPrices` 이력 + `highestPrice` + 유효 `averagePrice`)
+ */
+export function collectPriorObservedPrices(pos: PaperAutopilotPositionState): Set<number> {
+  const prices = new Set<number>();
+  if (pos.priorObservedPrices) {
+    for (const p of pos.priorObservedPrices) {
+      if (Number.isFinite(p) && p > 0) {
+        prices.add(p);
+      }
+    }
+  }
+  if (Number.isFinite(pos.highestPrice) && pos.highestPrice > 0) {
+    prices.add(pos.highestPrice);
+  }
+  if (Number.isFinite(pos.averagePrice) && pos.averagePrice > 0) {
+    prices.add(pos.averagePrice);
+  }
+  return prices;
+}
+
+/**
+ * 실시간 WS/원장 하락 신호(`triggerPrice <= effectiveStopPrice`) 이후 조회된 브로커 REST 시세(`quote`)가
+ * **미갱신 과거 스냅샷**인지 아니면 **실제로 손절선 위로 반등한 최신 회복 체결**인지 단일 정책으로 판정한다(`R9 Blocker 1·2`).
+ *
+ * ### 판정 근거 및 불확실성 처리 정책(Fail-Safe)
+ * `quote.price > effectiveStopPrice`이고 정상 거래 상태(`!stopped && liquidation !== true`)일 때,
+ * 아래 명시적 관측 근거 중 하나를 충족해야만 입증된 회복(`recovered: true`)으로 판정해 보호매도를 취소한다:
+ * 1. **거래소 체결 시각 증가 (`newer_exchange_timestamp`)**:
+ *    `quote.exchangeTsMs`와 `triggerExchangeTsMs`가 모두 유효하고 `quote.exchangeTsMs > triggerExchangeTsMs`인 경우.
+ *    (반대로 `quote.exchangeTsMs < triggerExchangeTsMs`이면 과거 체결임이 확정되므로 즉시 `recovered: false`.)
+ * 2. **누적 거래량 단조 증가 (`increased_cumulative_volume`)**:
+ *    `quote.volume`과 `triggerVolume`이 모두 유효한 안전 정수이고 `quote.volume > triggerVolume`이어서
+ *    하락 트리거 이후 실제 추가 체결이 발생했음이 입증된 경우(`80,000 -> 77,000 -> 80,000` 동일가 반등 포함).
+ * 3. **하락 직전 관측 이력과 구별되는 신규 회복 가격 (`novel_price_above_stop`)**:
+ *    위 (1)·(2) 메타데이터가 제공되지 않거나 판별할 수 없는 경우, `quote.price`가 하락 직전 관측 가격 이력
+ *    (`priorObservedPrices`: 직전 `currentPrice`, `highestPrice`, `averagePrice` 등)에 없던 새로운 손절선 상회 가격(예: `82,000`원)이면 회복으로 판정한다.
+ * 4. **불확실성 시 손절 유지 (`ambiguous_prior_price_fail_safe_sell`)**:
+ *    체결시각·누적거래량 증가 증거 없이 하락 직전에 이미 관측됐던 가격(예: `80,000`원)을 그대로 반환하는 경우에는
+ *    REST 엔드포인트의 미갱신 스냅샷 지연을 배제할 수 없으므로, 실시간 WS 하락 체결 신호를 우선 유지(`recovered: false`)하여 손절 누락을 차단한다.
+ */
+export function isConfirmedStopRecovery(input: StopRecoveryCheckInput): StopRecoveryCheckResult {
+  const {
+    quote,
+    effectiveStopPrice,
+    triggerExchangeTsMs,
+    triggerVolume,
+    priorObservedPrices,
+  } = input;
+
+  if (quote.stopped || quote.liquidation === true) {
+    return { recovered: false, reason: 'stopped_or_liquidation' };
+  }
+  if (!Number.isFinite(quote.price) || quote.price <= 0 || quote.price <= effectiveStopPrice) {
+    return { recovered: false, reason: 'below_or_equal_stop' };
+  }
+
+  if (
+    quote.exchangeTsMs !== undefined &&
+    triggerExchangeTsMs !== undefined &&
+    Number.isFinite(quote.exchangeTsMs) &&
+    Number.isFinite(triggerExchangeTsMs)
+  ) {
+    if (quote.exchangeTsMs > triggerExchangeTsMs) {
+      return { recovered: true, reason: 'newer_exchange_timestamp' };
+    }
+    if (quote.exchangeTsMs < triggerExchangeTsMs) {
+      return { recovered: false, reason: 'older_exchange_timestamp' };
+    }
+  }
+
+  if (
+    quote.volume !== undefined &&
+    triggerVolume !== undefined &&
+    Number.isSafeInteger(quote.volume) &&
+    Number.isSafeInteger(triggerVolume) &&
+    quote.volume >= 0 &&
+    triggerVolume >= 0 &&
+    quote.volume > triggerVolume
+  ) {
+    return { recovered: true, reason: 'increased_cumulative_volume' };
+  }
+
+  const priorSet =
+    priorObservedPrices instanceof Set ? priorObservedPrices : new Set(priorObservedPrices);
+  if (!priorSet.has(quote.price)) {
+    return { recovered: true, reason: 'novel_price_above_stop' };
+  }
+
+  return { recovered: false, reason: 'ambiguous_prior_price_fail_safe_sell' };
 }
 
 type QueuePriority = 1 | 2 | 3;
@@ -1334,6 +1456,32 @@ export class PaperAutopilot {
           : Math.max(0, Math.trunc(wsVolume))
         : prior?.lastWsVolume;
 
+    const nextPriorObservedList: number[] = [];
+    const appendPriorPrice = (p: number | null | undefined) => {
+      if (p === undefined || p === null || !Number.isFinite(p) || p <= 0) return;
+      const existingIdx = nextPriorObservedList.indexOf(p);
+      if (existingIdx >= 0) {
+        nextPriorObservedList.splice(existingIdx, 1);
+      }
+      nextPriorObservedList.push(p);
+    };
+    if (prior?.priorObservedPrices) {
+      for (const p of prior.priorObservedPrices) {
+        appendPriorPrice(p);
+      }
+    }
+    if (prior) {
+      appendPriorPrice(prior.averagePrice);
+      appendPriorPrice(prior.highestPrice);
+      if (prior.currentPrice !== null && prior.currentPrice !== currentPrice) {
+        appendPriorPrice(prior.currentPrice);
+      }
+    }
+    const boundedPriorObservedPrices =
+      nextPriorObservedList.length > 12
+        ? nextPriorObservedList.slice(nextPriorObservedList.length - 12)
+        : nextPriorObservedList;
+
     return {
       code,
       name,
@@ -1364,6 +1512,9 @@ export class PaperAutopilot {
         ? { lastWsExchangeAtMs: effectiveLastWsExchangeAtMs }
         : {}),
       ...(effectiveLastWsVolume !== undefined ? { lastWsVolume: effectiveLastWsVolume } : {}),
+      ...(boundedPriorObservedPrices.length > 0
+        ? { priorObservedPrices: boundedPriorObservedPrices }
+        : {}),
       updatedAt: nowIso,
     };
   }
@@ -4481,6 +4632,65 @@ export class PaperAutopilot {
         return;
       }
       let effectivePosForSubmit = latestPosBeforePlan;
+      const applyNonDelayedRestQuoteToPosition = (
+        targetQuote: KisQuote,
+        expectedGeneration: number | undefined,
+      ): PaperAutopilotPositionState | null => {
+        const targetQuoteObsMs = this.getQuoteObservedAtMs(targetQuote);
+        return this.store.updateExistingAutopilotPositionMarketState({
+          account,
+          code,
+          checkGeneration: expectedGeneration !== undefined,
+          expectedGeneration,
+          requireManaged: true,
+          computeNext: (latestDbPos) => {
+            const dbObsMs = this.getPositionObservedAtMs(latestDbPos);
+            if (
+              (Number.isFinite(dbObsMs) && targetQuoteObsMs < dbObsMs) ||
+              (latestDbPos.lastWsExchangeAtMs !== undefined &&
+                targetQuoteObsMs < latestDbPos.lastWsExchangeAtMs)
+            ) {
+              return null;
+            }
+            const computed = this.computePositionState({
+              code: latestDbPos.code,
+              name: latestDbPos.name,
+              kind: latestDbPos.kind,
+              qty: latestDbPos.qty,
+              sellableQty: latestDbPos.sellableQty,
+              averagePrice: latestDbPos.averagePrice,
+              currentPrice: targetQuote.price,
+              prior: latestDbPos,
+              atrValue: latestDbPos.atrValue,
+              policy: cfg.policy,
+              day,
+              nowIso: new Date(this.now()).toISOString(),
+              priceObservedAt: targetQuote.receivedAt,
+              managedByAutopilot: latestDbPos.managedByAutopilot,
+              managedQty: latestDbPos.managedQty,
+            });
+            const monotonicEffectiveStop = Math.max(
+              latestDbPos.effectiveStopPrice,
+              computed.effectiveStopPrice,
+            );
+            const monotonicStopLoss = Math.max(
+              latestDbPos.stopLossPrice,
+              computed.stopLossPrice,
+            );
+            const monotonicDistancePct =
+              monotonicEffectiveStop > 0
+                ? ((targetQuote.price - monotonicEffectiveStop) / monotonicEffectiveStop) * 100
+                : computed.distanceToStopPct;
+            return {
+              ...computed,
+              stopLossPrice: monotonicStopLoss,
+              effectiveStopPrice: monotonicEffectiveStop,
+              distanceToStopPct: monotonicDistancePct,
+            };
+          },
+        });
+      };
+
       if (intent === 'protective_exit') {
         if (usablePrefetched !== undefined) {
           if (
@@ -4500,7 +4710,7 @@ export class PaperAutopilot {
           ) {
             return;
           }
-          // 2) 지연되지 않은 새 REST 응답인지 확인(이전 WS/원장 관측보다 명백히 오래된 과거 시세는 회복 근거로 오인하지 않음)
+          // 2) 지연되지 않은 새 REST 응답인지 확인 + 손절선 상회 시 공용 isConfirmedStopRecovery 정책으로 미갱신 스냅샷 vs 입증 회복 판별
           const quoteObsMs = this.getQuoteObservedAtMs(quote);
           const latestPosObsMs = this.getPositionObservedAtMs(latestPosBeforePlan);
           const latestWsExchMs = latestPosBeforePlan.lastWsExchangeAtMs;
@@ -4511,76 +4721,43 @@ export class PaperAutopilot {
             (!Number.isFinite(latestPosObsMs) || quoteObsMs >= latestPosObsMs) &&
             (latestWsExchMs === undefined || quoteObsMs >= latestWsExchMs);
           if (isNonDelayedFreshRestQuote) {
-            const refreshedByRest = this.store.updateExistingAutopilotPositionMarketState({
-              account,
-              code,
-              checkGeneration: expectedPosGen !== undefined,
-              expectedGeneration: expectedPosGen,
-              requireManaged: true,
-              computeNext: (latestDbPos) => {
-                const dbObsMs = this.getPositionObservedAtMs(latestDbPos);
-                if (
-                  (Number.isFinite(dbObsMs) && quoteObsMs < dbObsMs) ||
-                  (latestDbPos.lastWsExchangeAtMs !== undefined &&
-                    quoteObsMs < latestDbPos.lastWsExchangeAtMs)
-                ) {
-                  return null;
-                }
-                const computed = this.computePositionState({
-                  code: latestDbPos.code,
-                  name: latestDbPos.name,
-                  kind: latestDbPos.kind,
-                  qty: latestDbPos.qty,
-                  sellableQty: latestDbPos.sellableQty,
-                  averagePrice: latestDbPos.averagePrice,
-                  currentPrice: quote.price,
-                  prior: latestDbPos,
-                  atrValue: latestDbPos.atrValue,
-                  policy: cfg.policy,
-                  day,
-                  nowIso: new Date(this.now()).toISOString(),
-                  priceObservedAt: quote.receivedAt,
-                  managedByAutopilot: latestDbPos.managedByAutopilot,
-                  managedQty: latestDbPos.managedQty,
-                });
-                const monotonicEffectiveStop = Math.max(
-                  latestDbPos.effectiveStopPrice,
-                  computed.effectiveStopPrice,
-                );
-                const monotonicStopLoss = Math.max(
-                  latestDbPos.stopLossPrice,
-                  computed.stopLossPrice,
-                );
-                const monotonicDistancePct =
-                  monotonicEffectiveStop > 0
-                    ? ((quote.price - monotonicEffectiveStop) / monotonicEffectiveStop) * 100
-                    : computed.distanceToStopPct;
-                return {
-                  ...computed,
-                  stopLossPrice: monotonicStopLoss,
-                  effectiveStopPrice: monotonicEffectiveStop,
-                  distanceToStopPct: monotonicDistancePct,
-                };
-              },
-            });
-            if (refreshedByRest) {
-              effectivePosForSubmit = refreshedByRest;
-            } else {
-              const recheckedPos = this.store.autopilotPosition(account, code);
-              if (
-                !recheckedPos ||
-                !recheckedPos.managedByAutopilot ||
-                recheckedPos.qty <= 0 ||
-                (recheckedPos.managedQty ?? 0) <= 0 ||
-                (expectedPosGen !== undefined && recheckedPos.positionGeneration !== expectedPosGen)
-              ) {
+            if (quote.price > latestPosBeforePlan.effectiveStopPrice) {
+              const recoveryCheck = isConfirmedStopRecovery({
+                quote,
+                effectiveStopPrice: latestPosBeforePlan.effectiveStopPrice,
+                triggerExchangeTsMs: latestPosBeforePlan.lastWsExchangeAtMs,
+                triggerVolume: latestPosBeforePlan.lastWsVolume,
+                priorObservedPrices: collectPriorObservedPrices(latestPosBeforePlan),
+              });
+              if (recoveryCheck.recovered) {
+                applyNonDelayedRestQuoteToPosition(quote, expectedPosGen);
                 return;
               }
-              effectivePosForSubmit = recheckedPos;
-            }
-            // 실제 새 REST 응답 가격(quote.price)을 직접 최신 유효 손절선과 비교: 회복 확인 시 즉시 손절 취소(매도 0건)!
-            if (quote.price > effectivePosForSubmit.effectiveStopPrice) {
-              return;
+              // 미갱신 REST 스냅샷(예: 거래량/거래소시각 증가 증거 없는 직전 관측가 80,000원 재반환)으로 판정된 경우:
+              // 실시간 WS 하락 가격(latestPosBeforePlan.currentPrice)을 덮어쓰지 않고 손절 주문을 그대로 진행한다.
+            } else {
+              const refreshedByRest = applyNonDelayedRestQuoteToPosition(quote, expectedPosGen);
+              if (refreshedByRest) {
+                effectivePosForSubmit = refreshedByRest;
+              } else {
+                const recheckedPos = this.store.autopilotPosition(account, code);
+                if (
+                  !recheckedPos ||
+                  !recheckedPos.managedByAutopilot ||
+                  recheckedPos.qty <= 0 ||
+                  (recheckedPos.managedQty ?? 0) <= 0 ||
+                  (expectedPosGen !== undefined && recheckedPos.positionGeneration !== expectedPosGen)
+                ) {
+                  return;
+                }
+                if (
+                  recheckedPos.currentPrice !== null &&
+                  recheckedPos.currentPrice > recheckedPos.effectiveStopPrice
+                ) {
+                  return;
+                }
+                effectivePosForSubmit = recheckedPos;
+              }
             }
           } else if (
             latestPosBeforePlan.currentPrice === null ||
@@ -4645,7 +4822,7 @@ export class PaperAutopilot {
 
       const submitted = await this.paper.submit(
         plan.order,
-        () => {
+        (_minimumWaitMs?: number, signalCtx?: AutopilotSignalCheckContext) => {
           if (!this.armed || expectedGen !== this.armGeneration || this.store.read().risk.halted) {
             throw new KisNotSent('자율 운용 해제 또는 긴급정지로 매도 전송을 중단했습니다.');
           }
@@ -4660,7 +4837,8 @@ export class PaperAutopilot {
           if (intent !== 'protective_exit' && this.wsMode !== 'live_ws') {
             throw new KisNotSent('방어 모드 전환으로 일반 지정가 청산을 중단했습니다.');
           }
-          // R8 Blocker 2 (dispatch-recovery): 브로커 HTTP 전송 직전 최신 포지션·세대·회복 가격 재확인
+          // R8 Blocker 2 + R9 Blocker 1·2 (dispatch-recovery & broker-quote-recovery):
+          // 브로커 주문 검증·HTTP 전송 직전 최신 포지션·세대·원장 회복 가격 및 PaperBroker 직접 조회 시세를 모두 재확인한다.
           const dispatchPos = this.store.autopilotPosition(account, code);
           if (
             !dispatchPos ||
@@ -4668,24 +4846,65 @@ export class PaperAutopilot {
             dispatchPos.qty <= 0 ||
             (dispatchPos.managedQty ?? 0) <= 0
           ) {
-            throw new KisNotSent('전송 직전 자율 관리 보유 포지션이 청산·해제되어 매도를 취소합니다.');
+            signalCtx?.markSignalInvalidatedWithoutPenalty();
+            throw new AutopilotSignalInvalidatedNotSent(
+              '전송 직전 자율 관리 보유 포지션이 청산·해제되어 매도를 취소합니다.',
+            );
           }
           if (
             expectedGenAtSubmit !== undefined &&
             dispatchPos.positionGeneration !== expectedGenAtSubmit
           ) {
-            throw new KisNotSent('전송 직전 포지션 세대가 변경되어 이전 세대의 매도를 취소합니다.');
-          }
-          if (
-            intent === 'protective_exit' &&
-            signalSeqAtSubmit !== undefined &&
-            (dispatchPos.priceObsSeq ?? 0) > signalSeqAtSubmit &&
-            dispatchPos.currentPrice !== null &&
-            dispatchPos.currentPrice > dispatchPos.effectiveStopPrice
-          ) {
-            throw new KisNotSent(
-              `전송 직전 최신 관측가(${dispatchPos.currentPrice}원)가 유효 손절선(${dispatchPos.effectiveStopPrice}원) 위로 회복되어 보호매도를 취소합니다.`,
+            signalCtx?.markSignalInvalidatedWithoutPenalty();
+            throw new AutopilotSignalInvalidatedNotSent(
+              '전송 직전 포지션 세대가 변경되어 이전 세대의 매도를 취소합니다.',
             );
+          }
+          if (intent === 'protective_exit') {
+            if (
+              signalSeqAtSubmit !== undefined &&
+              (dispatchPos.priceObsSeq ?? 0) > signalSeqAtSubmit &&
+              dispatchPos.currentPrice !== null &&
+              dispatchPos.currentPrice > dispatchPos.effectiveStopPrice
+            ) {
+              signalCtx?.markSignalInvalidatedWithoutPenalty();
+              throw new AutopilotSignalInvalidatedNotSent(
+                `전송 직전 최신 관측가(${dispatchPos.currentPrice}원)가 유효 손절선(${dispatchPos.effectiveStopPrice}원) 위로 회복되어 보호매도를 취소합니다.`,
+              );
+            }
+            const brokerQuote = signalCtx?.latestBrokerQuote;
+            if (brokerQuote && brokerQuote.price > dispatchPos.effectiveStopPrice) {
+              const brokerQuoteObsMs = this.getQuoteObservedAtMs(brokerQuote);
+              const dispatchPosObsMs = this.getPositionObservedAtMs(dispatchPos);
+              const isNonDelayedBrokerQuote =
+                !brokerQuote.stopped &&
+                brokerQuote.liquidation !== true &&
+                brokerQuote.price > 0 &&
+                (!Number.isFinite(dispatchPosObsMs) || brokerQuoteObsMs >= dispatchPosObsMs) &&
+                (dispatchPos.lastWsExchangeAtMs === undefined ||
+                  brokerQuoteObsMs >= dispatchPos.lastWsExchangeAtMs);
+              if (isNonDelayedBrokerQuote) {
+                const brokerRecovery = isConfirmedStopRecovery({
+                  quote: brokerQuote,
+                  effectiveStopPrice: dispatchPos.effectiveStopPrice,
+                  triggerExchangeTsMs: dispatchPos.lastWsExchangeAtMs,
+                  triggerVolume: dispatchPos.lastWsVolume,
+                  priorObservedPrices: collectPriorObservedPrices(dispatchPos),
+                });
+                if (brokerRecovery.recovered) {
+                  const updatedOnRecovery = applyNonDelayedRestQuoteToPosition(
+                    brokerQuote,
+                    expectedGenAtSubmit,
+                  );
+                  const stopForMsg =
+                    updatedOnRecovery?.effectiveStopPrice ?? dispatchPos.effectiveStopPrice;
+                  signalCtx?.markSignalInvalidatedWithoutPenalty();
+                  throw new AutopilotSignalInvalidatedNotSent(
+                    `브로커 최종 시세(${brokerQuote.price}원)가 유효 손절선 위로 회복(갱신 손절선 ${stopForMsg}원 · ${brokerRecovery.reason})되어 보호매도를 취소합니다.`,
+                  );
+                }
+              }
+            }
           }
         },
         undefined,
@@ -5360,14 +5579,15 @@ export class PaperAutopilot {
         string,
         {
           quote: KisQuote;
-          capturedPreQuoteSeq: number;
+          seqBeforeReq: number;
+          seqAfterRes: number;
           capturedGeneration: number | undefined;
           supersededUseLatestPos?: boolean;
         }
       >();
       for (const ownerRow of postReconcileManagedOwners) {
         const preQuotePos = this.store.autopilotPosition(account, ownerRow.code);
-        const capturedPreQuoteSeq = preQuotePos?.priceObsSeq ?? 0;
+        const seqBeforeReq = preQuotePos?.priceObsSeq ?? 0;
         const capturedGeneration = preQuotePos?.positionGeneration;
         let quote: KisQuote;
         try {
@@ -5381,6 +5601,8 @@ export class PaperAutopilot {
           blockReasons.push(`GATE_7_SYMBOL_QUOTE_UNAVAILABLE (${ownerRow.code}): ${msg}`);
           continue;
         }
+        const postQuotePos = this.store.autopilotPosition(account, ownerRow.code);
+        const seqAfterRes = postQuotePos?.priceObsSeq ?? seqBeforeReq;
         const cancelAfterQuote = getCancellationReason();
         if (cancelAfterQuote) {
           return finalizeCancelled(cancelAfterQuote);
@@ -5402,7 +5624,8 @@ export class PaperAutopilot {
         }
         freshQuotesByCode.set(ownerRow.code, {
           quote,
-          capturedPreQuoteSeq,
+          seqBeforeReq,
+          seqAfterRes,
           capturedGeneration,
           supersededUseLatestPos: false,
         });
@@ -5416,12 +5639,14 @@ export class PaperAutopilot {
         return finalizeBlocked(blockReasons);
       }
 
-      // R8 Blocker 1 (newly-fallen vs rising-price vs same-ms):
-      // 기동 시세 확보 도중 원장 대조 등으로 priceObsSeq/세대가 변경된 종목을 커밋 전에 정밀 분기·해소한다.
-      // 1) quoteObsMs < posObsMs (rising-price): 원장(latestPos)이 명백히 최신이므로 재조회 없이 latestPos 유지.
-      // 2) quoteObsMs === posObsMs && latestPos.currentPrice !== quote.price (same-ms): 원장이 후행 커밋되었으므로 latestPos 유지.
-      // 3) quoteObsMs > posObsMs 또는 세대 변경 (newly-fallen): 조용히 버리지 않고 최대 2회 최신 REST 시세를 재조회하여
-      //    최신 가격 저장·손절 평가까지 완결하며, 2회 모두 경합 미해소 시 Fail-Closed(disarmed) 차단한다!
+      // R9 Major 3 (3점 선형화 — seqBeforeReq / seqAfterRes / currentSeq):
+      // 밀리초 타임스탬프 동률에 의존하지 않고 단조 순번의 3개 시점만으로 기동 시세와 원장 대조 간 인과 순서를 확정한다.
+      // - 경우 1 (seqBeforeReq === seqAfterRes && currentSeq > seqAfterRes):
+      //   시세 응답이 완료된 **뒤**에 별도 대조/틱이 원장을 갱신(rising-price 및 same-ms) -> 인과적으로 latestPos가 최신이므로 latestPos 유지.
+      // - 경우 2 (seqAfterRes > seqBeforeReq 또는 세대 변경):
+      //   시세 요청과 응답 **사이**에 대조가 끼어듦(newly-fallen 및 동일 밀리초 fallen-tie 포함!) ->
+      //   가격 불일치 시 밀리초 동률 여부를 불문하고 최대 2회 최신 REST 시세를 재조회(seqBeforeReq2 === seqAfterRes2 선형화)하여
+      //   원장 갱신·손절 평가까지 완결하고, 끝내 경합 미해소 시 Fail-Closed(disarmed) 보류한다.
       for (const ownerRow of postReconcileManagedOwners) {
         const entry = freshQuotesByCode.get(ownerRow.code);
         if (!entry) continue;
@@ -5434,31 +5659,35 @@ export class PaperAutopilot {
         ) {
           continue;
         }
+        const currentSeq = latestPos.priceObsSeq ?? 0;
         const genChanged =
           entry.capturedGeneration !== undefined &&
           latestPos.positionGeneration !== entry.capturedGeneration;
-        const seqAdvanced = (latestPos.priceObsSeq ?? 0) > entry.capturedPreQuoteSeq;
-        if (!seqAdvanced && !genChanged) {
-          continue;
+
+        if (!genChanged && entry.seqBeforeReq === entry.seqAfterRes) {
+          if (currentSeq === entry.seqAfterRes) {
+            continue;
+          }
+          if (currentSeq > entry.seqAfterRes) {
+            freshQuotesByCode.set(ownerRow.code, { ...entry, supersededUseLatestPos: true });
+            continue;
+          }
         }
 
-        const quoteObsMs = this.getQuoteObservedAtMs(entry.quote);
-        const posObsMs = this.getPositionObservedAtMs(latestPos);
-        if (!genChanged && Number.isFinite(posObsMs) && quoteObsMs < posObsMs) {
-          freshQuotesByCode.set(ownerRow.code, { ...entry, supersededUseLatestPos: true });
-          continue;
-        }
-        if (!genChanged && Number.isFinite(posObsMs) && quoteObsMs === posObsMs) {
-          if (latestPos.currentPrice !== null && latestPos.currentPrice !== entry.quote.price) {
-            freshQuotesByCode.set(ownerRow.code, { ...entry, supersededUseLatestPos: true });
-          } else {
-            freshQuotesByCode.set(ownerRow.code, {
-              ...entry,
-              capturedPreQuoteSeq: latestPos.priceObsSeq ?? 0,
-              capturedGeneration: latestPos.positionGeneration,
-              supersededUseLatestPos: false,
-            });
-          }
+        if (
+          !genChanged &&
+          entry.seqAfterRes > entry.seqBeforeReq &&
+          currentSeq === entry.seqAfterRes &&
+          latestPos.currentPrice !== null &&
+          latestPos.currentPrice === entry.quote.price
+        ) {
+          freshQuotesByCode.set(ownerRow.code, {
+            ...entry,
+            seqBeforeReq: currentSeq,
+            seqAfterRes: currentSeq,
+            capturedGeneration: latestPos.positionGeneration,
+            supersededUseLatestPos: false,
+          });
           continue;
         }
 
@@ -5499,7 +5728,7 @@ export class PaperAutopilot {
           ) {
             break;
           }
-          const retryPreSeq = retryPrePos.priceObsSeq ?? 0;
+          const seqBeforeReq2 = retryPrePos.priceObsSeq ?? 0;
           const retryGen = retryPrePos.positionGeneration;
 
           let retryQuote: KisQuote;
@@ -5514,6 +5743,8 @@ export class PaperAutopilot {
             blockReasons.push(`GATE_7_SYMBOL_QUOTE_UNAVAILABLE (${ownerRow.code}): ${msg}`);
             return finalizeBlocked(blockReasons);
           }
+          const afterRetryPos = this.store.autopilotPosition(account, ownerRow.code);
+          const seqAfterRes2 = afterRetryPos?.priceObsSeq ?? seqBeforeReq2;
           const cancelAfterRetry = getCancellationReason();
           if (cancelAfterRetry) {
             return finalizeCancelled(cancelAfterRetry);
@@ -5534,7 +5765,6 @@ export class PaperAutopilot {
             return finalizeBlocked(blockReasons);
           }
 
-          const afterRetryPos = this.store.autopilotPosition(account, ownerRow.code);
           if (
             !afterRetryPos ||
             !afterRetryPos.managedByAutopilot ||
@@ -5543,43 +5773,14 @@ export class PaperAutopilot {
           ) {
             break;
           }
-          const afterRetryObsMs = this.getPositionObservedAtMs(afterRetryPos);
           const afterRetryGenSame = afterRetryPos.positionGeneration === retryGen;
-          const afterRetrySeqSame = (afterRetryPos.priceObsSeq ?? 0) === retryPreSeq;
-
-          if (afterRetryGenSame && Number.isFinite(afterRetryObsMs) && retryReceivedMs < afterRetryObsMs) {
+          if (afterRetryGenSame && seqBeforeReq2 === seqAfterRes2) {
             freshQuotesByCode.set(ownerRow.code, {
               quote: retryQuote,
-              capturedPreQuoteSeq: afterRetryPos.priceObsSeq ?? 0,
-              capturedGeneration: afterRetryPos.positionGeneration,
-              supersededUseLatestPos: true,
-            });
-            resolvedRace = true;
-            break;
-          }
-          if (afterRetryGenSame && afterRetrySeqSame) {
-            freshQuotesByCode.set(ownerRow.code, {
-              quote: retryQuote,
-              capturedPreQuoteSeq: retryPreSeq,
+              seqBeforeReq: seqBeforeReq2,
+              seqAfterRes: seqAfterRes2,
               capturedGeneration: retryGen,
               supersededUseLatestPos: false,
-            });
-            resolvedRace = true;
-            break;
-          }
-          if (
-            afterRetryGenSame &&
-            !afterRetrySeqSame &&
-            Number.isFinite(afterRetryObsMs) &&
-            retryReceivedMs === afterRetryObsMs &&
-            afterRetryPos.currentPrice !== null &&
-            afterRetryPos.currentPrice !== retryQuote.price
-          ) {
-            freshQuotesByCode.set(ownerRow.code, {
-              quote: retryQuote,
-              capturedPreQuoteSeq: afterRetryPos.priceObsSeq ?? 0,
-              capturedGeneration: afterRetryPos.positionGeneration,
-              supersededUseLatestPos: true,
             });
             resolvedRace = true;
             break;
@@ -5849,37 +6050,18 @@ export class PaperAutopilot {
             }
             const quoteEntry = freshQuotesByCode.get(pos.code);
             if (!quoteEntry || quoteEntry.supersededUseLatestPos) continue;
-            const { quote: freshQuote, capturedPreQuoteSeq, capturedGeneration } = quoteEntry;
-            const quoteObsMs = this.getQuoteObservedAtMs(freshQuote);
-            const posObsMs = this.getPositionObservedAtMs(pos);
+            const { quote: freshQuote, seqBeforeReq, seqAfterRes, capturedGeneration } = quoteEntry;
+            const currentPosSeq = pos.priceObsSeq ?? 0;
             const genMismatch =
               capturedGeneration !== undefined && pos.positionGeneration !== capturedGeneration;
-            const seqMoved = (pos.priceObsSeq ?? 0) > capturedPreQuoteSeq;
-            if (genMismatch || seqMoved) {
-              if (
-                !genMismatch &&
-                Number.isFinite(posObsMs) &&
-                (quoteObsMs < posObsMs ||
-                  (quoteObsMs === posObsMs &&
-                    pos.currentPrice !== null &&
-                    pos.currentPrice !== freshQuote.price))
-              ) {
-                continue;
-              }
-              if (
-                !genMismatch &&
-                Number.isFinite(posObsMs) &&
-                quoteObsMs === posObsMs &&
-                pos.currentPrice === freshQuote.price
-              ) {
-                // 동일 밀리초·동일 가격 대조는 가격 충돌이 없으므로 아래 업데이트 진행 허용
-              } else {
-                txGateReasons.push(
-                  `GATE_7_SYMBOL_QUOTE_RACE_UNRESOLVED (${pos.code}): 커밋 직전 시세·원장 순번 경합이 감지되어 보호 재개를 차단했습니다.`,
-                );
-                return;
-              }
-            } else if (Number.isFinite(posObsMs) && quoteObsMs < posObsMs) {
+            if (genMismatch || seqAfterRes > seqBeforeReq) {
+              txGateReasons.push(
+                `GATE_7_SYMBOL_QUOTE_RACE_UNRESOLVED (${pos.code}): 커밋 직전 시세·원장 순번 경합이 감지되어 보호 재개를 차단했습니다.`,
+              );
+              return;
+            }
+            if (currentPosSeq > seqAfterRes) {
+              // 선형화된 시세 응답 완료(seqBeforeReq === seqAfterRes) 이후 커밋 직전에 후행 대조/틱이 반영된 경우(경우 1): latestPos 유지
               continue;
             }
             const savedStartupPos = this.store.updateExistingAutopilotPositionMarketState({
@@ -5887,7 +6069,7 @@ export class PaperAutopilot {
               code: pos.code,
               checkGeneration: capturedGeneration !== undefined,
               expectedGeneration: capturedGeneration,
-              expectedMaxPriceObsSeq: pos.priceObsSeq ?? capturedPreQuoteSeq,
+              expectedMaxPriceObsSeq: seqAfterRes,
               requireManaged: true,
               computeNext: (latestDbPos) => {
                 const computed = this.computePositionState({
