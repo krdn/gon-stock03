@@ -10,23 +10,33 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createRawHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import type { WorkerOptions } from 'node:worker_threads';
+import { parseAst } from 'vite';
 import { makeServer } from '../server/http.ts';
 import { KisClient } from '../server/kis.ts';
-import { ResearchComputePool } from '../server/research/compute-pool.ts';
+import { saveGenomeAblationAtomicCas } from '../server/research/ablation-db.ts';
+import { ArenaEngine } from '../server/research/arena-engine.ts';
+import {
+  ComputePoolOverloadedError,
+  ResearchComputePool,
+} from '../server/research/compute-pool.ts';
 import {
   executeComputeTask,
   type ComputeTaskKind,
 } from '../server/research/compute-worker.ts';
 import { loadSyntheticBenchmarkDataset } from '../server/research/datasets.ts';
 import { evaluateAndCreateCandidate } from '../server/research/promotion.ts';
-import { DEFAULT_BASELINE_GENOME_ID } from '../server/research/research-store.ts';
+import {
+  DEFAULT_BASELINE_GENOME_ID,
+  ResearchStore,
+} from '../server/research/research-store.ts';
 import {
   createResearchMount,
   type ResearchMountOptions,
@@ -37,11 +47,13 @@ import {
   CORPORATE_ACTION_RULE_VERSION,
   resolveActiveCorporateActionEvents,
 } from '../shared/quant/corporate-actions.ts';
-import { DEFAULT_FRICTION_CONFIG } from '../shared/quant/friction.ts';
+import { DEFAULT_FRICTION_CONFIG, calcSellTax } from '../shared/quant/friction.ts';
+import { fromLegacyStrategy } from '../shared/quant/genome.ts';
 import { DEFAULT_MANUAL_PRESET_RISK } from '../shared/quant/guardrail-induction.ts';
+import { evaluateSimulation } from '../shared/quant/metrics.ts';
 import { genomeWarmup } from '../shared/quant/signals.ts';
 import { simulateStrategy } from '../shared/quant/simulator.ts';
-import { sliceUniverseByIndex } from '../shared/quant/splits.ts';
+import { evaluatePromotionGuard, sliceUniverseByIndex } from '../shared/quant/splits.ts';
 import {
   fetchGenomeAblation,
   triggerGenomeAblation,
@@ -273,17 +285,19 @@ test('1. GET /api/research/ablation/:id 순수 읽기 전용(404 idle · saveGen
 test('2. 동시 POST 10건 single-flight 동일 jobId · 워커 생성 정확히 1개 · 완료 후 POST 즉시 200 반환', async () => {
   const dir = makeTmpDir('gon-stock03-pr2b-singleflight-');
   const spawned: Array<{ taskId: string; kind: ComputeTaskKind; options: WorkerOptions }> = [];
+  const casResults: Array<{ genomeId: string; persisted: boolean }> = [];
   const direct = await startDirectResearchMountServer({
     workspaceDbPath: join(dir, 'workspace.sqlite'),
     researchDbPath: join(dir, 'research.sqlite'),
     onComputeWorkerSpawned: (info) => spawned.push(info),
+    onAblationCasResult: (info) => casResults.push({ genomeId: info.genomeId, persisted: info.persisted }),
   });
 
   try {
-    let saveCalls = 0;
+    let legacyNonCasSaveCalls = 0;
     const origSave = direct.service.store.saveGenomeAblation.bind(direct.service.store);
     direct.service.store.saveGenomeAblation = ((genomeId, ablation) => {
-      saveCalls += 1;
+      legacyNonCasSaveCalls += 1;
       origSave(genomeId, ablation);
     }) as typeof direct.service.store.saveGenomeAblation;
 
@@ -327,7 +341,16 @@ test('2. 동시 POST 10건 single-flight 동일 jobId · 워커 생성 정확히
     );
     assert.equal(readyBody.genomeId, DEFAULT_BASELINE_GENOME_ID);
     assert.ok(readyBody.ablation.arms.U && readyBody.ablation.arms.H && readyBody.ablation.arms.E);
-    assert.equal(saveCalls, 1, '메인 스레드 compare-and-set 저장은 정확히 1회만 수행되어야 합니다.');
+    assert.equal(
+      casResults.filter((r) => r.persisted).length,
+      1,
+      '원자적 SQL CAS 저장은 정확히 1회만 수행되어야 합니다.',
+    );
+    assert.equal(
+      legacyNonCasSaveCalls,
+      0,
+      '파일 기반 DB에서는 비원자적 saveGenomeAblation 대신 SQL CAS 경로를 사용해야 합니다.',
+    );
 
     // 이미 산출 완료된 게놈에 POST 재요청 -> 추가 워커 없이 즉시 200 + ablation 반환
     const postAgain = await fetch(
@@ -977,5 +1000,1020 @@ test('6. 프론트엔드 fetchGenomeAblation / triggerGenomeAblation 판별 유�
     assert.deepEqual(readyRes.data.ablation, mockAblation);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+// =============================================================================
+// R2 방어 심화 패치 회귀 테스트 (M1 ~ M5, m3, m4)
+// =============================================================================
+
+async function startLazyResearchMountServer(researchOptions: ResearchMountOptions) {
+  const mount = createResearchMount(
+    {
+      getRiskHalted: researchOptions.getRiskHalted ?? (() => false),
+      getWorkspaceDbPath:
+        researchOptions.getWorkspaceDbPath ??
+        (() => researchOptions.workspaceDbPath ?? ':memory:'),
+    },
+    { ...researchOptions, eagerInit: false },
+  );
+  const server = createRawHttpServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    void mount.handle(req, res, pathname);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('lazy 마운트 서버 바인딩 실패');
+  }
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  return {
+    baseUrl,
+    mount,
+    async close() {
+      await mount.close();
+      if (server.listening) {
+        server.closeAllConnections();
+        server.close();
+        await once(server, 'close');
+      }
+    },
+  };
+}
+
+test('7. [R2 M1] 콜드 스타트 lazy mount GET /api/research/ablation/:id는 DB 미생성·시드 미INSERT·중단 run 미복구 순수 읽기 전용이다', async () => {
+  const dir = makeTmpDir('gon-stock03-pr2b-r2-m1-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const missingDbPath = join(dir, 'cold-missing.sqlite');
+
+  // 1) DB 파일 미존재 상태 lazy mount: 시드 게놈 -> 404 idle, 미등록 게놈 -> 404 not found, 파일(-wal/-shm 포함) 0개
+  const lazyCold = await startLazyResearchMountServer({
+    workspaceDbPath: wsPath,
+    researchDbPath: missingDbPath,
+  });
+  try {
+    assert.equal(lazyCold.mount.hasActiveService(), false);
+
+    const seedRes = await fetch(
+      `${lazyCold.baseUrl}/api/research/ablation/${DEFAULT_BASELINE_GENOME_ID}`,
+    );
+    assert.equal(seedRes.status, 404);
+    const seedBody = (await seedRes.json()) as Record<string, any>;
+    assert.equal(seedBody.error, 'ABLATION_NOT_COMPUTED');
+    assert.equal(seedBody.status, 'idle');
+    assert.equal(seedBody.genomeId, DEFAULT_BASELINE_GENOME_ID);
+
+    const unknownRes = await fetch(
+      `${lazyCold.baseUrl}/api/research/ablation/nonexistent-genome-cold-999`,
+    );
+    assert.equal(unknownRes.status, 404);
+    const unknownBody = (await unknownRes.json()) as Record<string, any>;
+    assert.equal(unknownBody.code, 'GENOME_NOT_FOUND');
+
+    assert.equal(
+      lazyCold.mount.hasActiveService(),
+      false,
+      '콜드 스타트 GET /ablation은 연구 서비스를 초기화해서는 안 됩니다.',
+    );
+    assert.equal(existsSync(missingDbPath), false, 'DB 파일이 생성되어서는 안 됩니다.');
+    assert.equal(existsSync(`${missingDbPath}-wal`), false, '-wal 파일이 생성되어서는 안 됩니다.');
+    assert.equal(existsSync(`${missingDbPath}-shm`), false, '-shm 파일이 생성되어서는 안 됩니다.');
+  } finally {
+    await lazyCold.close();
+  }
+
+  // 2) 기존 DB (interrupted running run 1건 + ablation 있는 게놈 1건 + ablation null 게놈 1건)를
+  //    새 lazy mount로 열어 첫 GET 수행 -> 200 / 404 idle 정확 반환, interrupted run 무변경, 파일 mtime/행 수 무변경
+  const existingDbPath = join(dir, 'existing-research.sqlite');
+  const seedStore = new ResearchStore({
+    researchDbPath: existingDbPath,
+    workspaceDbPath: wsPath,
+  });
+  const genomes = seedStore.listGenomes({ limit: 3 });
+  assert.ok(genomes.length >= 2);
+  const genomeWithAblation = genomes[0]!;
+  const genomeWithNullAblation = genomes[1]!;
+
+  const mockAblation = {
+    seed: 'm1-persisted-ablation',
+    bootstrapB: 50,
+    avgBlockLength: 5,
+    arms: { U: {}, H: {}, E: {} },
+  } as any;
+  seedStore.saveGenomeAblation(genomeWithAblation.genomeId, mockAblation);
+  seedStore.close();
+
+  // 중단된 running run(만료된 lease)을 직접 SQL로 삽입하여 ResearchStore 부팅 복구 시 failed로 전이되는 상태 구성
+  const rawSeedDb = new DatabaseSync(existingDbPath);
+  const expiredIso = new Date(Date.now() - 300_000).toISOString();
+  rawSeedDb
+    .prepare(
+      `INSERT INTO research_runs (
+        id, idempotency_key, request_hash, state, revision, lease_owner, lease_expires_at,
+        fencing_token, dataset_id, dataset_kind, dataset_sha, seed, mode, budget_preset,
+        parent_genome_id, config_json, progress_json, checkpoint_json, summary_json,
+        error_code, created_at, updated_at
+      ) VALUES (
+        'run-m1-interrupted', NULL, 'hash-m1', 'running', 1, 'dead-owner', ?,
+        1, 'synthetic-regime-benchmark', 'synthetic_regime_benchmark', 'sha-m1', 'seed-m1',
+        'evolution', 'quick', ?, '{}', '{}', NULL, NULL, NULL, ?, ?
+      )`,
+    )
+    .run(expiredIso, genomeWithAblation.genomeId, expiredIso, expiredIso);
+  rawSeedDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  const beforeGenomesCount = Number(
+    (rawSeedDb.prepare('SELECT COUNT(*) AS cnt FROM research_genomes').get() as { cnt: unknown })
+      .cnt,
+  );
+  const beforeDataVersion = Number(
+    (rawSeedDb.prepare('PRAGMA data_version').get() as { data_version: unknown }).data_version,
+  );
+  rawSeedDb.close();
+
+  const statBefore = statSync(existingDbPath);
+
+  const lazyExisting = await startLazyResearchMountServer({
+    workspaceDbPath: wsPath,
+    researchDbPath: existingDbPath,
+  });
+  try {
+    const hitRes = await fetch(
+      `${lazyExisting.baseUrl}/api/research/ablation/${genomeWithAblation.genomeId}`,
+    );
+    assert.equal(hitRes.status, 200);
+    const hitBody = (await hitRes.json()) as Record<string, any>;
+    assert.equal(hitBody.genomeId, genomeWithAblation.genomeId);
+    assert.equal(hitBody.ablation.seed, 'm1-persisted-ablation');
+
+    const missRes = await fetch(
+      `${lazyExisting.baseUrl}/api/research/ablation/${genomeWithNullAblation.genomeId}`,
+    );
+    assert.equal(missRes.status, 404);
+    const missBody = (await missRes.json()) as Record<string, any>;
+    assert.equal(missBody.error, 'ABLATION_NOT_COMPUTED');
+    assert.equal(missBody.status, 'idle');
+
+    const notFoundRes = await fetch(
+      `${lazyExisting.baseUrl}/api/research/ablation/unknown-in-existing-db`,
+    );
+    assert.equal(notFoundRes.status, 404);
+    assert.equal(((await notFoundRes.json()) as Record<string, any>).code, 'GENOME_NOT_FOUND');
+
+    assert.equal(lazyExisting.mount.hasActiveService(), false);
+  } finally {
+    await lazyExisting.close();
+  }
+
+  const statAfter = statSync(existingDbPath);
+  assert.equal(
+    statAfter.mtimeMs,
+    statBefore.mtimeMs,
+    '기존 DB 읽기 전용 GET은 파일 mtime을 변경해서는 안 됩니다.',
+  );
+
+  const verifyDb = new DatabaseSync(existingDbPath, { readOnly: true });
+  try {
+    const runRow = verifyDb
+      .prepare("SELECT state, error_code FROM research_runs WHERE id = 'run-m1-interrupted'")
+      .get() as { state: string; error_code: string | null };
+    assert.equal(
+      runRow.state,
+      'running',
+      '콜드 스타트 GET은 중단된 running run을 복구(쓰기)해서는 안 됩니다.',
+    );
+    assert.equal(runRow.error_code, null);
+
+    const afterGenomesCount = Number(
+      (verifyDb.prepare('SELECT COUNT(*) AS cnt FROM research_genomes').get() as { cnt: unknown })
+        .cnt,
+    );
+    assert.equal(afterGenomesCount, beforeGenomesCount);
+
+    const afterDataVersion = Number(
+      (verifyDb.prepare('PRAGMA data_version').get() as { data_version: unknown }).data_version,
+    );
+    assert.equal(afterDataVersion, beforeDataVersion);
+  } finally {
+    verifyDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('8. [R2 M2] 외부 SQLite 연결이 저장 직전 sentinel을 커밋해도 원자적 SQL CAS가 절대 덮어쓰지 않는다', async () => {
+  const dir = makeTmpDir('gon-stock03-pr2b-r2-m2-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const resPath = join(dir, 'research.sqlite');
+  const sentinelAblation = {
+    seed: 'external-conn-sentinel-must-survive',
+    bootstrapB: 50,
+    avgBlockLength: 5,
+    arms: { U: {}, H: {}, E: {} },
+  };
+  const casEvents: Array<{ genomeId: string; persisted: boolean; existingSeed: string | null }> = [];
+
+  const direct = await startDirectResearchMountServer({
+    workspaceDbPath: wsPath,
+    researchDbPath: resPath,
+    beforeAblationCasCommit: (genomeId) => {
+      // 워커 계산 완료 직후 · BEGIN IMMEDIATE CAS 저장 직전 별도 SQLite 연결로 sentinel 커밋
+      const extDb = new DatabaseSync(resPath);
+      try {
+        extDb.exec('PRAGMA busy_timeout = 5000;');
+        extDb
+          .prepare('UPDATE research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?')
+          .run(JSON.stringify(sentinelAblation), new Date().toISOString(), genomeId);
+      } finally {
+        extDb.close();
+      }
+    },
+    onAblationCasResult: (info) => {
+      casEvents.push({
+        genomeId: info.genomeId,
+        persisted: info.persisted,
+        existingSeed: (info.existingAblation as any)?.seed ?? null,
+      });
+    },
+  });
+
+  try {
+    const postRes = await fetch(
+      `${direct.baseUrl}/api/research/ablation/${DEFAULT_BASELINE_GENOME_ID}`,
+      { method: 'POST', headers: POST_HEADERS, body: '{}' },
+    );
+    assert.equal(postRes.status, 202);
+
+    const ready = await waitForAblationReady(
+      (p) => fetch(`${direct.baseUrl}${p}`),
+      DEFAULT_BASELINE_GENOME_ID,
+    );
+    assert.equal(
+      ready.ablation.seed,
+      'external-conn-sentinel-must-survive',
+      '워커 결과는 외부 연결이 먼저 커밋한 sentinel을 절대 덮어써서는 안 됩니다.',
+    );
+    assert.equal(casEvents.length, 1);
+    assert.equal(casEvents[0]!.persisted, false, 'SQL CAS changes === 0이어야 합니다.');
+    assert.equal(casEvents[0]!.existingSeed, 'external-conn-sentinel-must-survive');
+    assert.equal(
+      direct.service.ablationJobs.has(DEFAULT_BASELINE_GENOME_ID),
+      false,
+      'sentinel 승계 완료 후 작업 레지스트리가 failed 오염 없이 정상 정리되어야 합니다.',
+    );
+
+    // :memory: DB 분기 검증
+    const memStore = new ResearchStore({
+      researchDbPath: ':memory:',
+      workspaceDbPath: ':memory:',
+      allowDistinctInMemory: true,
+    });
+    try {
+      const memGid = DEFAULT_BASELINE_GENOME_ID;
+      const firstWrite = saveGenomeAblationAtomicCas({
+        store: memStore,
+        genomeId: memGid,
+        ablation: { seed: 'mem-first' } as any,
+      });
+      assert.equal(firstWrite.persisted, true);
+      const secondWrite = saveGenomeAblationAtomicCas({
+        store: memStore,
+        genomeId: memGid,
+        ablation: { seed: 'mem-overwrite-attempt' } as any,
+      });
+      assert.equal(secondWrite.persisted, false);
+      assert.equal((secondWrite.existingAblation as any)?.seed, 'mem-first');
+      assert.equal((memStore.getGenomeOrThrow(memGid).ablation as any)?.seed, 'mem-first');
+    } finally {
+      memStore.close();
+    }
+  } finally {
+    await direct.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('9. [R2 M3] 대기 큐 상한(maxQueueSize) · running 레지스트리 상한 · 503 Retry-After 즉시 거절 · 포화 시 single-flight 유지 · queueTimeoutMs', async () => {
+  const dir = makeTmpDir('gon-stock03-pr2b-r2-m3-');
+  const slowWorkerPath = join(dir, 'slow-ablation-worker.mjs');
+  writeFileSync(
+    slowWorkerPath,
+    `import { parentPort, workerData } from 'node:worker_threads';
+     setTimeout(() => {
+       if (workerData.kind === 'ablation') {
+         parentPort.postMessage({
+           ok: true,
+           result: { kind: 'ablation', ablation: { seed: workerData.seed, arms: { U: {}, H: {}, E: {} } } },
+         });
+       } else {
+         parentPort.postMessage({ ok: true, result: { kind: workerData.kind, strategies: [] } });
+       }
+     }, 180);
+    `,
+    'utf8',
+  );
+
+  // maxConcurrentWorkers=2, maxQueueSize=2 -> 총 수용량 4건, 6건 동시 제출 시 4건 수락(202) + 2건 즉시 503 거절
+  const direct = await startDirectResearchMountServer({
+    workspaceDbPath: join(dir, 'workspace.sqlite'),
+    researchDbPath: join(dir, 'research.sqlite'),
+    maxConcurrentComputeWorkers: 2,
+    maxComputeQueueSize: 2,
+    computeTimeoutMs: 5_000,
+    resolveComputeWorkerUrl: () => pathToFileURL(slowWorkerPath),
+  });
+
+  try {
+    // 합성 유니버스와 호환되는 서로 다른 게놈 6개 등록
+    const genomeIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const g = fromLegacyStrategy({
+        code: '900001',
+        rule: { kind: 'ma_crossover', maType: 'ema', fast: 5 + i, slow: 30 + i * 2 },
+        origin: `m3_queue_cap_${i}`,
+      });
+      const saved = direct.service.store.saveGenome({ rawGenome: g });
+      genomeIds.push(saved.genomeId);
+    }
+
+    const postResponses = await Promise.all(
+      genomeIds.map(async (gid) => {
+        const res = await fetch(`${direct.baseUrl}/api/research/ablation/${gid}`, {
+          method: 'POST',
+          headers: POST_HEADERS,
+          body: '{}',
+        });
+        return {
+          gid,
+          status: res.status,
+          retryAfter: res.headers.get('retry-after'),
+          body: (await res.json()) as Record<string, any>,
+        };
+      }),
+    );
+
+    const accepted = postResponses.filter((r) => r.status === 202);
+    const rejected = postResponses.filter((r) => r.status === 503);
+
+    assert.equal(accepted.length, 4, `2+2=4건만 수락되어야 합니다(실제=${accepted.length}).`);
+    assert.equal(rejected.length, 2, `초과 2건은 즉시 503 거절되어야 합니다(실제=${rejected.length}).`);
+
+    for (const rej of rejected) {
+      assert.equal(rej.body.code, 'QUEUE_FULL');
+      assert.ok(rej.retryAfter !== null && Number(rej.retryAfter) >= 1, '503 응답에 Retry-After 헤더가 필수입니다.');
+      assert.equal(
+        direct.service.ablationJobs.has(rej.gid),
+        false,
+        '거절된 요청은 running/failed 레지스트리에 등록되어서는 안 됩니다.',
+      );
+      const getRej = await fetch(`${direct.baseUrl}/api/research/ablation/${rej.gid}`);
+      assert.equal(getRej.status, 404);
+      const getRejBody = (await getRej.json()) as Record<string, any>;
+      assert.equal(getRejBody.status, 'idle', '거절된 게놈의 GET은 idle 상태를 유지해야 합니다.');
+    }
+
+    const runningCount = [...direct.service.ablationJobs.values()].filter(
+      (j) => j.status === 'running',
+    ).length;
+    assert.ok(runningCount <= 4, `running 레지스트리 크기는 2+N(4) 이하여야 합니다(실제=${runningCount}).`);
+
+    // 포화 상태에서도 이미 실행 중인 동일 genomeId 재요청은 single-flight 202(동일 jobId) 유지
+    const firstAccepted = accepted[0]!;
+    const dupRes = await fetch(`${direct.baseUrl}/api/research/ablation/${firstAccepted.gid}`, {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: '{}',
+    });
+    assert.equal(dupRes.status, 202, '포화 상태에서도 이미 실행 중인 동일 genomeId는 single-flight 202를 유지해야 합니다.');
+    const dupBody = (await dupRes.json()) as Record<string, any>;
+    assert.equal(dupBody.jobId, firstAccepted.body.jobId);
+
+    // 포화 상태에서 Arena 시작 요청도 깔끔한 503 QUEUE_FULL + Retry-After 전파 및 캐시/DB 미오염
+    const arenaOverloadRes = await fetch(`${direct.baseUrl}/api/research/arena/start`, {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: JSON.stringify({
+        genomeIds: [DEFAULT_BASELINE_GENOME_ID],
+        datasetId: 'synthetic-regime-benchmark',
+        speedMode: 'batch',
+      }),
+    });
+    assert.equal(arenaOverloadRes.status, 503);
+    assert.equal(((await arenaOverloadRes.json()) as Record<string, any>).code, 'QUEUE_FULL');
+    assert.ok(arenaOverloadRes.headers.get('retry-after') !== null);
+    assert.equal(direct.service.arena.getBundleCacheSize(), 0);
+
+    // 수락된 4건이 모두 정상 완료됨을 대기 확인
+    for (const acc of accepted) {
+      const done = await waitForAblationReady((p) => fetch(`${direct.baseUrl}${p}`), acc.gid);
+      assert.equal(done.genomeId, acc.gid);
+    }
+
+    // queueTimeoutMs 초과 시 대기 중 요청 자동 거절·큐 정리 검증
+    const qtPool = new ResearchComputePool({
+      maxConcurrentWorkers: 1,
+      maxQueueSize: 2,
+      computeTimeoutMs: 5_000,
+      queueTimeoutMs: 80,
+      resolveComputeWorkerUrl: () => pathToFileURL(slowWorkerPath),
+    });
+    try {
+      const dummyTask = {
+        genomeId: DEFAULT_BASELINE_GENOME_ID,
+        genome: direct.service.store.getGenomeOrThrow(DEFAULT_BASELINE_GENOME_ID).genome,
+        universe: loadSyntheticBenchmarkDataset().universe!,
+        initialCapital: 100_000_000,
+        seed: 'qt-seed',
+        bootstrapB: 10,
+        nBudget: 1,
+        nCumulative: 1,
+        evalStartIndex: 0,
+      };
+      const firstJob = qtPool.runAblation(dummyTask);
+      const secondJob = qtPool.runAblation(dummyTask);
+      await assert.rejects(
+        () => secondJob,
+        (err: any) => err?.status === 503 && err?.code === 'COMPUTE_QUEUE_TIMEOUT',
+      );
+      assert.equal(qtPool.getQueuedCount(), 0, '대기 시간 초과 작업은 큐에서 즉시 제거되어야 합니다.');
+      await firstJob;
+      assert.equal(qtPool.getActiveCount(), 0);
+      assert.equal(qtPool.getTrackedWorkerCount(), 0);
+    } finally {
+      await qtPool.dispose();
+    }
+  } finally {
+    await direct.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('10. [R2 M4] 결과 전송 후 열린 타이머를 남기는 워커 6건 강제 종료 · trackedWorkers<=maxConcurrentWorkers · 타임아웃 종료 대기', async () => {
+  const dir = makeTmpDir('gon-stock03-pr2b-r2-m4-');
+  const leakyTimerWorkerPath = join(dir, 'leaky-timer-worker.mjs');
+  const timeoutHangWorkerPath = join(dir, 'timeout-hang-worker.mjs');
+  const fastOkWorkerPath = join(dir, 'fast-ok-worker.mjs');
+
+  writeFileSync(
+    leakyTimerWorkerPath,
+    `import { parentPort, workerData } from 'node:worker_threads';
+     setInterval(() => {}, 60_000);
+     setTimeout(() => {
+       parentPort.postMessage({
+         ok: true,
+         result: { kind: 'ablation', ablation: { seed: workerData.seed } },
+       });
+     }, 25);
+    `,
+    'utf8',
+  );
+  writeFileSync(
+    timeoutHangWorkerPath,
+    'setInterval(() => {}, 60_000);\n',
+    'utf8',
+  );
+  writeFileSync(
+    fastOkWorkerPath,
+    `import { parentPort, workerData } from 'node:worker_threads';
+     parentPort.postMessage({ ok: true, result: { kind: 'ablation', ablation: { seed: workerData.seed } } });
+    `,
+    'utf8',
+  );
+
+  const synth = loadSyntheticBenchmarkDataset().universe!;
+  const memStore = new ResearchStore({
+    researchDbPath: ':memory:',
+    workspaceDbPath: ':memory:',
+    allowDistinctInMemory: true,
+  });
+  const baseGenome = memStore.getGenomeOrThrow(DEFAULT_BASELINE_GENOME_ID).genome;
+  memStore.close();
+
+  const makeTask = (seed: string) => ({
+    genomeId: DEFAULT_BASELINE_GENOME_ID,
+    genome: baseGenome,
+    universe: sliceUniverseByIndex(synth, 0, 100),
+    initialCapital: 100_000_000,
+    seed,
+    bootstrapB: 10,
+    nBudget: 1,
+    nCumulative: 1,
+    evalStartIndex: 0,
+  });
+
+  try {
+    // 1) 열린 타이머가 남는 fixture 워커 6건 동시/연속 실행
+    let peakTracked = 0;
+    let peakActive = 0;
+    const pool = new ResearchComputePool({
+      maxConcurrentWorkers: 2,
+      maxQueueSize: 8,
+      computeTimeoutMs: 5_000,
+      resolveComputeWorkerUrl: () => pathToFileURL(leakyTimerWorkerPath),
+      onWorkerSpawned: () => {
+        peakTracked = Math.max(peakTracked, pool.getTrackedWorkerCount());
+        peakActive = Math.max(peakActive, pool.getActiveCount());
+      },
+    });
+
+    const sampler = setInterval(() => {
+      peakTracked = Math.max(peakTracked, pool.getTrackedWorkerCount());
+      peakActive = Math.max(peakActive, pool.getActiveCount());
+    }, 5);
+
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 6 }, (_, i) => pool.runAblation(makeTask(`leaky-${i}`))),
+      );
+      clearInterval(sampler);
+
+      assert.equal(results.length, 6);
+      for (let i = 0; i < 6; i++) {
+        assert.equal((results[i]!.ablation as any).seed, `leaky-${i}`);
+      }
+      assert.ok(
+        peakTracked <= 2,
+        `모든 시점의 동시 생존 trackedWorkers는 maxConcurrentWorkers(2) 이하여야 합니다(실제 최대=${peakTracked}).`,
+      );
+      assert.ok(
+        peakActive <= 2,
+        `모든 시점의 active 슬롯은 maxConcurrentWorkers(2) 이하여야 합니다(실제 최대=${peakActive}).`,
+      );
+      // dispose() 호출 이전, 완료 직후 즉시 active === 0 AND trackedWorkers === 0
+      assert.equal(pool.getActiveCount(), 0, '완료 직후 active 슬롯은 0이어야 합니다.');
+      assert.equal(
+        pool.getTrackedWorkerCount(),
+        0,
+        '완료 직후 미종료 trackedWorkers는 반드시 0이어야 합니다.',
+      );
+    } finally {
+      clearInterval(sampler);
+      await pool.dispose();
+    }
+
+    // 2) 타임아웃 워커에서도 종료 완료 전에는 다음 대기 작업이 시작되지 않고 최종 trackedWorkers === 0
+    let spawnIdx = 0;
+    let trackedBeforeSecondSpawn = -1;
+    const timeoutPool = new ResearchComputePool({
+      maxConcurrentWorkers: 1,
+      maxQueueSize: 2,
+      computeTimeoutMs: 500,
+      queueTimeoutMs: 5_000,
+      resolveComputeWorkerUrl: () => {
+        spawnIdx += 1;
+        return spawnIdx === 1
+          ? pathToFileURL(timeoutHangWorkerPath)
+          : pathToFileURL(fastOkWorkerPath);
+      },
+      onWorkerSpawned: () => {
+        if (spawnIdx === 2) {
+          // 2번째 워커가 스폰될 시점에 1번째 타임아웃 워커는 이미 trackedWorkers에서 완전히 제거돼 있어야 함
+          trackedBeforeSecondSpawn = timeoutPool.getTrackedWorkerCount();
+        }
+      },
+    });
+
+    try {
+      const p1 = timeoutPool.runAblation(makeTask('timeout-first'));
+      const p2 = timeoutPool.runAblation(makeTask('fast-second'));
+
+      await assert.rejects(
+        () => p1,
+        (err: any) => err?.status === 504 && err?.code === 'COMPUTE_WORKER_TIMEOUT',
+      );
+      const r2 = await p2;
+      assert.equal((r2.ablation as any).seed, 'fast-second');
+      assert.equal(
+        trackedBeforeSecondSpawn,
+        0,
+        '타임아웃 워커 종료 완료 전에 다음 대기 작업이 시작되어서는 안 됩니다.',
+      );
+      assert.equal(timeoutPool.getActiveCount(), 0);
+      assert.equal(timeoutPool.getTrackedWorkerCount(), 0);
+    } finally {
+      await timeoutPool.dispose();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('11. [R2 M5] 승격 판정 저장 전 누적 시행 수(totalTrials) 드리프트 시 최신 값으로 재평가(5->10) · 경계 DSR 변화 · 반복 충돌 시 409 TRIAL_COUNT_CONFLICT', async () => {
+  const dir = makeTmpDir('gon-stock03-pr2b-r2-m5-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const resPath = join(dir, 'research.sqlite');
+
+  const direct = await startDirectResearchMountServer({
+    workspaceDbPath: wsPath,
+    researchDbPath: resPath,
+  });
+
+  try {
+    // 1) 1라운드 완료 (누적 시행 수 = 5)
+    const run1 = direct.service.runner.startRun({
+      datasetId: 'synthetic-regime-benchmark',
+      seed: 'm5-drift-run-1',
+      mode: 'evolution',
+      budgetPreset: 'quick',
+    });
+    const r1Deadline = Date.now() + 20_000;
+    while (Date.now() < r1Deadline) {
+      if (direct.service.store.getRunOrThrow(run1.run.id).state === 'completed') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(direct.service.store.getRunOrThrow(run1.run.id).state, 'completed');
+    assert.equal(direct.service.store.countCumulativeTrials(), 5);
+
+    // 2) 1라운드 후보 평가 시작 -> 워커 완료 직후 · 저장 직전에 독립 2라운드 완료(누적 시행 수 5 -> 10)
+    const candidate = await evaluateAndCreateCandidate({
+      store: direct.service.store,
+      getRiskHalted: () => false,
+      getWorkspaceDbPath: () => wsPath,
+      runId: run1.run.id,
+      computePool: direct.service.computePool,
+      beforePersistHook: async (attempt) => {
+        if (attempt !== 0) return;
+        const run2 = direct.service.runner.startRun({
+          datasetId: 'synthetic-regime-benchmark',
+          seed: 'm5-drift-run-2',
+          mode: 'evolution',
+          budgetPreset: 'quick',
+        });
+        const r2Deadline = Date.now() + 20_000;
+        while (Date.now() < r2Deadline) {
+          if (direct.service.store.getRunOrThrow(run2.run.id).state === 'completed') break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.equal(direct.service.store.getRunOrThrow(run2.run.id).state, 'completed');
+        assert.equal(direct.service.store.countCumulativeTrials(), 10);
+      },
+    });
+
+    assert.equal(
+      candidate.evidence.nCumulative,
+      10,
+      '드리프트 발생 시 오래된 totalTrials=5가 아니라 최신 10으로 재평가되어 저장되어야 합니다.',
+    );
+
+    // 최신 10 기반 DSR과 오래된 5 기반 DSR이 실제로 다르고, 저장된 값이 10 기반 DSR과 정확히 일치함을 검증
+    const synth = loadSyntheticBenchmarkDataset().universe!;
+    const holdoutDays = Math.max(25, Math.floor(synth.dates.length * 0.2));
+    const devUniverse = sliceUniverseByIndex(synth, 0, synth.dates.length - holdoutDays);
+    const champGenome = direct.service.store.getScoredTrialForRunAndGenome(
+      run1.run.id,
+      candidate.genomeId,
+    )!.genome!;
+    const sim1x = simulateStrategy(devUniverse, champGenome, {
+      initialCapital: 100_000_000,
+      friction: DEFAULT_FRICTION_CONFIG,
+    });
+    const eval5 = evaluateSimulation(sim1x, { nBudget: 5, nCumulative: 5 });
+    const eval10 = evaluateSimulation(sim1x, { nBudget: 5, nCumulative: 10 });
+    assert.equal(
+      candidate.evidence.dsrCumulative,
+      eval10.metrics.dsrCumulative,
+      '저장된 dsrCumulative는 최신 nCumulative=10 기준 재평가 결과와 일치해야 합니다.',
+    );
+    if (eval5.metrics.dsrCumulative > 0) {
+      assert.ok(
+        eval10.metrics.dsrCumulative <= eval5.metrics.dsrCumulative,
+        '시행 수 증가(5->10)는 누적 DSR 보정치를 단조 감소(또는 동등)시켜야 합니다.',
+      );
+    }
+
+    // 3) 경계 판정 반전 증명: nCumulative=5(dsrCumulative=0.96)에서 eligible=true이나 nCumulative=10(dsrCumulative=0.92)에서 LOW_DSR_CUMULATIVE로 거절됨
+    const boundaryEvalTrades: Array<{
+      date: string;
+      code: string;
+      side: 'buy' | 'sell';
+      qty: number;
+      bar: number;
+    }> = [];
+    const boundarySamples: Array<{
+      date: string;
+      code: string;
+      side: 'buy' | 'sell';
+      isEtf: boolean;
+      rawPrice: number;
+      adjustedPrice: number;
+      adjustmentFactor: number;
+      prevRawClose: number;
+      qty: number;
+      reportedSellTax: number;
+    }> = [];
+    for (let i = 0; i < 12; i++) {
+      const month = String(Math.floor(i / 2) + 1).padStart(2, '0');
+      const buyDay = String((i % 2) * 10 + 2).padStart(2, '0');
+      const sellDay = String((i % 2) * 10 + 5).padStart(2, '0');
+      const buyDate = `2024${month}${buyDay}`;
+      const sellDate = `2024${month}${sellDay}`;
+      boundaryEvalTrades.push(
+        { date: buyDate, code: '005930', side: 'buy', qty: 10, bar: i * 4 + 1 },
+        { date: sellDate, code: '005930', side: 'sell', qty: 10, bar: i * 4 + 3 },
+      );
+      boundarySamples.push(
+        {
+          date: buyDate,
+          code: '005930',
+          side: 'buy',
+          isEtf: false,
+          rawPrice: 70_000,
+          adjustedPrice: 70_000,
+          adjustmentFactor: 1,
+          prevRawClose: 69_500,
+          qty: 10,
+          reportedSellTax: 0,
+        },
+        {
+          date: sellDate,
+          code: '005930',
+          side: 'sell',
+          isEtf: false,
+          rawPrice: 70_000,
+          adjustedPrice: 70_000,
+          adjustmentFactor: 1,
+          prevRawClose: 69_500,
+          qty: 10,
+          reportedSellTax: calcSellTax(70_000 * 10, false),
+        },
+      );
+    }
+    const baseGuard = {
+      datasetKind: 'observed_daily_adjusted' as const,
+      tradingDays: 900,
+      trainDays: 720,
+      holdoutDays: 180,
+      rawExecutionEvidence: { samples: boundarySamples },
+      evalTradeCount: boundaryEvalTrades.length,
+      evalTrades: boundaryEvalTrades,
+      initialPositions: {},
+      riskHalted: false,
+      hardGatesPassed: true,
+      dsrBudget: 0.97,
+      nBudget: 5,
+      oosPositiveFoldRatio: 0.7,
+      independentRoundTrips: 12,
+      distinctTradeDays: 24,
+      timeWeightedExposure: 0.45,
+      stress2xExpectedReturnPct: 4.5,
+    };
+    const verdictAt5 = evaluatePromotionGuard({
+      ...baseGuard,
+      nCumulative: 5,
+      dsrCumulative: 0.96,
+    });
+    const verdictAt10 = evaluatePromotionGuard({
+      ...baseGuard,
+      nCumulative: 10,
+      dsrCumulative: 0.92,
+    });
+    assert.equal(
+      verdictAt5.eligible,
+      true,
+      `경계 기준 nCumulative=5에서는 승격 적격이어야 합니다(reasons=${JSON.stringify(verdictAt5.reasons)}).`,
+    );
+    assert.equal(verdictAt10.eligible, false, '경계 기준 nCumulative=10 하락 DSR에서는 승격 거부되어야 합니다.');
+    assert.ok(verdictAt10.reasons.includes('LOW_DSR_CUMULATIVE'));
+
+    // 4) 재시도 한도(2회) 이상 매 시도마다 누적 시행 수가 계속 증가하면 409 TRIAL_COUNT_CONFLICT 및 후보 추가 0건
+    const candidatesBeforeConflict = direct.service.store.listCandidates({ limit: 50 }).length;
+    let injectedIdx = 0;
+    await assert.rejects(
+      () =>
+        evaluateAndCreateCandidate({
+          store: direct.service.store,
+          getRiskHalted: () => false,
+          getWorkspaceDbPath: () => wsPath,
+          runId: run1.run.id,
+          computePool: direct.service.computePool,
+          beforePersistHook: () => {
+            injectedIdx += 1;
+            const extDb = new DatabaseSync(resPath);
+            try {
+              extDb.exec('PRAGMA busy_timeout = 5000;');
+              extDb
+                .prepare(
+                  `INSERT INTO research_trials (
+                    trial_id, run_id, trial_key, lineage_id, genome_id, parent_genome_id,
+                    family, unconstrained, status, created_at
+                  ) VALUES (?, ?, NULL, 'lin-conflict', ?, NULL, 'single_rule', 1, 'registered', ?)`,
+                )
+                .run(
+                  `tr-conflict-${injectedIdx}`,
+                  run1.run.id,
+                  DEFAULT_BASELINE_GENOME_ID,
+                  new Date().toISOString(),
+                );
+            } finally {
+              extDb.close();
+            }
+          },
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'TRIAL_COUNT_CONFLICT',
+    );
+    assert.equal(
+      direct.service.store.listCandidates({ limit: 50 }).length,
+      candidatesBeforeConflict,
+      'TRIAL_COUNT_CONFLICT 시 오래된 Candidate가 영속화되어서는 안 됩니다.',
+    );
+  } finally {
+    await direct.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('12. [R2 m3] Arena 캐시 미스 step 중 cancel 커밋 -> REVISION_CONFLICT · DB cancelled 보존 · 캐시 크기 0 및 inFlight 공유', async () => {
+  const dir = makeTmpDir('gon-stock03-pr2b-r2-m3-arena-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const resPath = join(dir, 'research.sqlite');
+
+  // 실제 시뮬레이션 결과에 150ms 지연을 주입하는 Arena 워커 fixture
+  const delayedArenaWorkerPath = join(dir, 'delayed-arena-worker.mjs');
+  const realComputeWorkerUrl = pathToFileURL(
+    resolve(REPO_ROOT, 'server/research/compute-worker.ts'),
+  ).href;
+  writeFileSync(
+    delayedArenaWorkerPath,
+    `import { parentPort, workerData } from 'node:worker_threads';
+     import { executeComputeTask } from ${JSON.stringify(realComputeWorkerUrl)};
+     const result = executeComputeTask(workerData);
+     setTimeout(() => {
+       parentPort.postMessage({ ok: true, result });
+       parentPort.close();
+     }, 140);
+    `,
+    'utf8',
+  );
+
+  const store = new ResearchStore({
+    researchDbPath: resPath,
+    workspaceDbPath: wsPath,
+  });
+  let spawnCount = 0;
+  const pool = new ResearchComputePool({
+    maxConcurrentWorkers: 2,
+    resolveComputeWorkerUrl: () => pathToFileURL(delayedArenaWorkerPath),
+    onWorkerSpawned: () => {
+      spawnCount += 1;
+    },
+  });
+
+  try {
+    // 1) 세션 생성 후 별도 ArenaEngine(빈 bundleCache = 캐시 미스 보장)으로 step 진행 중 cancel 커밋
+    const creatorEngine = new ArenaEngine({
+      store,
+      getRiskHalted: () => false,
+      getWorkspaceDbPath: () => wsPath,
+      computePool: pool,
+    });
+    const created = await creatorEngine.startArena({
+      genomeIds: [DEFAULT_BASELINE_GENOME_ID],
+      datasetId: 'synthetic-regime-benchmark',
+      speedMode: 'realtime',
+    });
+    await creatorEngine.dispose(); // bundleCache 비움
+
+    const coldEngine = new ArenaEngine({
+      store,
+      getRiskHalted: () => false,
+      getWorkspaceDbPath: () => wsPath,
+      computePool: pool,
+    });
+    assert.equal(coldEngine.getBundleCacheSize(), 0);
+
+    const stepPromise = coldEngine.stepArena(created.id, { bars: 25 });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 캐시 미스 step의 워커 연산 중 cancel 커밋
+    const cancelled = coldEngine.cancelArena(created.id);
+    assert.equal(cancelled.arena.state, 'cancelled');
+
+    await assert.rejects(
+      () => stepPromise,
+      (err: any) => err?.status === 409 && err?.code === 'REVISION_CONFLICT',
+    );
+    assert.equal(store.getArenaSessionOrThrow(created.id).state, 'cancelled');
+    assert.equal(
+      coldEngine.getBundleCacheSize(),
+      0,
+      '취소된 Arena 세션의 번들이 캐시에 복원되어서는 안 됩니다.',
+    );
+
+    // 2) 동일 미완료 세션에 동시 캐시 미스 step 2건 -> inFlight Promise 공유로 워커 1개만 기동
+    const created2 = await coldEngine.startArena({
+      genomeIds: [DEFAULT_BASELINE_GENOME_ID],
+      datasetId: 'synthetic-regime-benchmark',
+      speedMode: 'realtime',
+    });
+    const freshEngine = new ArenaEngine({
+      store,
+      getRiskHalted: () => false,
+      getWorkspaceDbPath: () => wsPath,
+      computePool: pool,
+    });
+    const spawnsBefore = spawnCount;
+    const [rA, rB] = await Promise.allSettled([
+      freshEngine.stepArena(created2.id, { bars: 10, expectedRevision: created2.revision }),
+      freshEngine.stepArena(created2.id, { bars: 10, expectedRevision: created2.revision }),
+    ]);
+    assert.equal(
+      spawnCount - spawnsBefore,
+      1,
+      '동일 세션의 동시 캐시 미스 step은 inFlight 번들 계산을 공유해 워커를 1회만 기동해야 합니다.',
+    );
+    // 1건 성공, 1건은 SQL CAS REVISION_CONFLICT
+    const statuses = [rA.status, rB.status].sort();
+    assert.deepEqual(statuses, ['fulfilled', 'rejected']);
+    await freshEngine.dispose();
+    await coldEngine.dispose();
+  } finally {
+    await pool.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('13. [R2 m4] compute-worker와 compute-pool 양쪽 진입점의 전이 의존성 그래프에 node:sqlite·datasets·research-store 0건 검증', () => {
+  const forbiddenTargets = new Set([
+    'node:sqlite',
+    'server/research/datasets.ts',
+    'server/research/research-store.ts',
+    'server/research/research-runner.ts',
+    'server/research/ablation-db.ts',
+  ]);
+
+  const walkTransitiveImports = (entryRelPath: string): {
+    visitedFiles: string[];
+    foundSpecifiers: Array<{ from: string; specifier: string; resolved: string }>;
+  } => {
+    const entryAbs = resolve(REPO_ROOT, entryRelPath);
+    const visited = new Set<string>();
+    const queue = [entryAbs];
+    const foundSpecifiers: Array<{ from: string; specifier: string; resolved: string }> = [];
+
+    const collectSpecs = (node: unknown, out: string[]): void => {
+      if (!node || typeof node !== 'object') return;
+      const obj = node as Record<string, unknown>;
+      if (
+        (obj.type === 'ImportDeclaration' ||
+          obj.type === 'ExportNamedDeclaration' ||
+          obj.type === 'ExportAllDeclaration') &&
+        obj.source &&
+        typeof (obj.source as Record<string, unknown>).value === 'string'
+      ) {
+        out.push(String((obj.source as Record<string, unknown>).value));
+      } else if (obj.type === 'ImportExpression') {
+        const src = obj.source as Record<string, unknown> | undefined;
+        out.push(typeof src?.value === 'string' ? src.value : '<non-literal-dynamic-import>');
+      }
+      for (const val of Object.values(obj)) {
+        if (Array.isArray(val)) {
+          for (const item of val) collectSpecs(item, out);
+        } else if (val && typeof val === 'object') {
+          collectSpecs(val, out);
+        }
+      }
+    };
+
+    while (queue.length > 0) {
+      const file = queue.shift()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+
+      const src = readFileSync(file, 'utf8');
+      const ast = parseAst(src, { lang: 'ts' });
+      const specs: string[] = [];
+      collectSpecs(ast, specs);
+      const relFrom = relative(REPO_ROOT, file).replaceAll('\\', '/');
+
+      for (const spec of specs) {
+        if (spec.startsWith('node:')) {
+          foundSpecifiers.push({ from: relFrom, specifier: spec, resolved: spec });
+          continue;
+        }
+        if (spec.startsWith('.')) {
+          const nextAbs = resolve(dirname(file), spec);
+          const relNext = relative(REPO_ROOT, nextAbs).replaceAll('\\', '/');
+          foundSpecifiers.push({ from: relFrom, specifier: spec, resolved: relNext });
+          if (existsSync(nextAbs) && !visited.has(nextAbs)) {
+            queue.push(nextAbs);
+          }
+        }
+      }
+    }
+
+    return {
+      visitedFiles: [...visited].map((f) => relative(REPO_ROOT, f).replaceAll('\\', '/')).sort(),
+      foundSpecifiers,
+    };
+  };
+
+  for (const entry of ['server/research/compute-worker.ts', 'server/research/compute-pool.ts']) {
+    const graph = walkTransitiveImports(entry);
+    const violations = graph.foundSpecifiers.filter((edge) => forbiddenTargets.has(edge.resolved));
+    assert.deepEqual(
+      violations,
+      [],
+      `${entry} 전이 의존성 그래프에 금지 DB/저장소 모듈이 포함되었습니다: ${JSON.stringify(violations)}`,
+    );
   }
 });

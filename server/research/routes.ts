@@ -24,9 +24,18 @@ import type {
   StrategyFamily,
   StrategyGenomeV1,
 } from '../../shared/quant/types.ts';
+import {
+  lookupGenomeAblationColdReadOnly,
+  saveGenomeAblationAtomicCas,
+  type AtomicAblationCasResult,
+} from './ablation-db.ts';
 import { ArenaEngine } from './arena-engine.ts';
 import { readAutopilotStatus } from './autopilot-status-reader.ts';
-import { ResearchComputePool } from './compute-pool.ts';
+import {
+  ComputePoolOverloadedError,
+  DEFAULT_COMPUTE_RETRY_AFTER_SEC,
+  ResearchComputePool,
+} from './compute-pool.ts';
 import type { ComputeTaskKind } from './compute-worker.ts';
 import { resolveAdjacentResearchDbPath } from './db-paths.ts';
 import {
@@ -80,6 +89,14 @@ export interface AblationJobEntry {
   updatedAt: number;
 }
 
+function countRunningAblationJobs(registry: Map<string, AblationJobEntry>): number {
+  let count = 0;
+  for (const entry of registry.values()) {
+    if (entry.status === 'running') count += 1;
+  }
+  return count;
+}
+
 function pruneFailedAblationJobs(registry: Map<string, AblationJobEntry>): void {
   if (registry.size <= MAX_ABLATION_JOB_ENTRIES) return;
   for (const [key, entry] of registry.entries()) {
@@ -112,8 +129,10 @@ export interface ResearchMountOptions {
   getRiskHalted?: (barIndex?: number) => unknown;
   maxConcurrentRuns?: number;
   maxConcurrentComputeWorkers?: number;
+  maxComputeQueueSize?: number;
   runTimeoutMs?: number;
   computeTimeoutMs?: number;
+  computeQueueTimeoutMs?: number;
   leaseMs?: number;
   sweepIntervalMs?: number;
   queuedOrphanGraceMs?: number;
@@ -132,6 +151,8 @@ export interface ResearchMountOptions {
     kind: ComputeTaskKind;
     options: WorkerOptions;
   }) => void;
+  beforeAblationCasCommit?: (genomeId: string) => void;
+  onAblationCasResult?: (info: { genomeId: string } & AtomicAblationCasResult) => void;
   eagerInit?: boolean;
 }
 
@@ -151,11 +172,17 @@ export interface ResearchMountHandle {
   getService(): ResearchServiceInstance;
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...(extraHeaders ?? {}),
   });
   res.end(JSON.stringify(payload));
 }
@@ -341,7 +368,9 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
   const computePool = new ResearchComputePool({
     nodeEnv: options.nodeEnv,
     maxConcurrentWorkers: options.maxConcurrentComputeWorkers,
+    maxQueueSize: options.maxComputeQueueSize,
     computeTimeoutMs: options.computeTimeoutMs,
+    queueTimeoutMs: options.computeQueueTimeoutMs,
     resolveComputeWorkerUrl: options.resolveComputeWorkerUrl,
     onWorkerSpawned: options.onComputeWorkerSpawned,
   });
@@ -582,6 +611,105 @@ export function createResearchMount(
             workspaceDbPath: getWorkspaceDbPath(),
           });
           sendJson(res, 200, feedback);
+          return;
+        }
+
+        // 0-c. GET /api/research/ablation/:genomeId (콜드 스타트 순수 읽기 전용 — ensureService 이전 처리)
+        // 미초기화 lazy mount에서 DB 파일 미생성·시드 미INSERT·중단 run 미복구(쓰기 0건)를 보장한다.
+        if (segments.length === 2 && segments[0] === 'ablation' && method === 'GET') {
+          if (closing) {
+            throw new ResearchHttpError(503, 'SERVICE_CLOSING', '서버가 종료 중입니다.');
+          }
+          parseStrictQuery(rawUrl, new Set());
+          const genomeId = assertSafeIdentifier(segments[1], 'genomeId', 80);
+
+          if (service !== null) {
+            const rec = service.store.getGenomeOrThrow(genomeId);
+            if (rec.ablation !== null) {
+              sendJson(res, 200, {
+                genomeId: rec.genomeId,
+                ablation: rec.ablation,
+                guardrailEvidence: rec.guardrailEvidence ?? [],
+              });
+              return;
+            }
+
+            const job = service.ablationJobs.get(rec.genomeId);
+            if (job?.status === 'running') {
+              sendJson(res, 404, {
+                code: 'ABLATION_NOT_COMPUTED',
+                error: 'ABLATION_NOT_COMPUTED',
+                status: 'running',
+                jobId: job.jobId,
+                genomeId: rec.genomeId,
+                message: '해당 게놈의 Ablation 계산이 백그라운드 워커에서 진행 중입니다.',
+              });
+              return;
+            }
+            if (job?.status === 'failed') {
+              sendJson(res, 404, {
+                code: 'ABLATION_NOT_COMPUTED',
+                error: 'ABLATION_NOT_COMPUTED',
+                status: 'failed',
+                jobId: job.jobId,
+                genomeId: rec.genomeId,
+                ...(job.errorCode ? { errorCode: job.errorCode } : {}),
+                message: job.message ?? 'Ablation 계산 중 오류가 발생했습니다.',
+              });
+              return;
+            }
+
+            sendJson(res, 404, {
+              code: 'ABLATION_NOT_COMPUTED',
+              error: 'ABLATION_NOT_COMPUTED',
+              status: 'idle',
+              genomeId: rec.genomeId,
+              message:
+                '해당 게놈의 Ablation 결과가 아직 산출되지 않았습니다. POST /api/research/ablation/:genomeId로 계산을 시작하세요.',
+            });
+            return;
+          }
+
+          if (initFailure !== null) {
+            const msg =
+              initFailure instanceof Error
+                ? initFailure.message
+                : '연구 서비스 초기화에 실패했습니다.';
+            throw new ResearchHttpError(
+              503,
+              'RESEARCH_SERVICE_UNAVAILABLE',
+              `연구 서비스가 비활성화 상태입니다: ${msg}`,
+            );
+          }
+
+          const coldLookup = lookupGenomeAblationColdReadOnly({
+            researchDbPath: resolvedResearchDbPath,
+            genomeId,
+            seedsDir: mergedOptions.seedsDir,
+          });
+          if (!coldLookup.found) {
+            throw new ResearchHttpError(
+              404,
+              'GENOME_NOT_FOUND',
+              `전략 게놈을 찾을 수 없습니다(${genomeId}).`,
+            );
+          }
+          if (coldLookup.ablation !== null) {
+            sendJson(res, 200, {
+              genomeId: coldLookup.genomeId,
+              ablation: coldLookup.ablation,
+              guardrailEvidence: coldLookup.guardrailEvidence,
+            });
+            return;
+          }
+          sendJson(res, 404, {
+            code: 'ABLATION_NOT_COMPUTED',
+            error: 'ABLATION_NOT_COMPUTED',
+            status: 'idle',
+            genomeId: coldLookup.genomeId,
+            message:
+              '해당 게놈의 Ablation 결과가 아직 산출되지 않았습니다. POST /api/research/ablation/:genomeId로 계산을 시작하세요.',
+          });
           return;
         }
 
@@ -892,60 +1020,13 @@ export function createResearchMount(
           return;
         }
 
-        // 8. GET / POST /api/research/ablation/:genomeId
-        // - GET은 순수 읽기 전용으로 어떤 경우에도 시뮬레이션·워커 기동·DB 쓰기를 수행하지 않는다.
-        // - POST는 Origin/X-Workbench/CSRF 가드 하에 genomeId 단위 single-flight로 계산 워커를 큐잉한다.
+        // 8. POST /api/research/ablation/:genomeId (GET은 0-c에서 콜드 스타트 순수 읽기로 선처리됨)
+        // - Origin/X-Workbench/CSRF 가드 하에 genomeId 단위 single-flight로 계산 워커를 큐잉한다.
+        // - 풀 admission 성공이 확정된 작업만 running 레지스트리에 게시하며, 포화 시 503 + Retry-After 즉시 거절한다.
         // - 서버 재시작 시 인메모리 작업 레지스트리(ablationJobs) 소실은 GET 404 status='idle'로 안전 수렴한다.
         if (segments.length === 2 && segments[0] === 'ablation') {
           parseStrictQuery(rawUrl, new Set());
           const genomeId = assertSafeIdentifier(segments[1], 'genomeId', 80);
-
-          if (method === 'GET') {
-            const rec = svc.store.getGenomeOrThrow(genomeId);
-            if (rec.ablation !== null) {
-              sendJson(res, 200, {
-                genomeId: rec.genomeId,
-                ablation: rec.ablation,
-                guardrailEvidence: rec.guardrailEvidence ?? [],
-              });
-              return;
-            }
-
-            const job = svc.ablationJobs.get(rec.genomeId);
-            if (job?.status === 'running') {
-              sendJson(res, 404, {
-                code: 'ABLATION_NOT_COMPUTED',
-                error: 'ABLATION_NOT_COMPUTED',
-                status: 'running',
-                jobId: job.jobId,
-                genomeId: rec.genomeId,
-                message: '해당 게놈의 Ablation 계산이 백그라운드 워커에서 진행 중입니다.',
-              });
-              return;
-            }
-            if (job?.status === 'failed') {
-              sendJson(res, 404, {
-                code: 'ABLATION_NOT_COMPUTED',
-                error: 'ABLATION_NOT_COMPUTED',
-                status: 'failed',
-                jobId: job.jobId,
-                genomeId: rec.genomeId,
-                ...(job.errorCode ? { errorCode: job.errorCode } : {}),
-                message: job.message ?? 'Ablation 계산 중 오류가 발생했습니다.',
-              });
-              return;
-            }
-
-            sendJson(res, 404, {
-              code: 'ABLATION_NOT_COMPUTED',
-              error: 'ABLATION_NOT_COMPUTED',
-              status: 'idle',
-              genomeId: rec.genomeId,
-              message:
-                '해당 게놈의 Ablation 결과가 아직 산출되지 않았습니다. POST /api/research/ablation/:genomeId로 계산을 시작하세요.',
-            });
-            return;
-          }
 
           if (method !== 'POST') {
             sendJson(res, 405, {
@@ -968,6 +1049,17 @@ export function createResearchMount(
             return;
           }
 
+          // genomeId 단위 single-flight: 이미 실행 중인 작업이 있으면 풀 포화 여부와 무관하게 동일 jobId로 202 반환
+          const existingJob = svc.ablationJobs.get(rec.genomeId);
+          if (existingJob && existingJob.status === 'running') {
+            sendJson(res, 202, {
+              status: 'running',
+              jobId: existingJob.jobId,
+              genomeId: rec.genomeId,
+            });
+            return;
+          }
+
           const synth = loadSyntheticBenchmarkDataset().universe!;
           const availCodes = new Set(synth.assets.map((a) => a.code));
           const requiredCodes = collectRequiredGenomeCodes(rec.genome);
@@ -985,15 +1077,13 @@ export function createResearchMount(
             );
           }
 
-          // genomeId 단위 single-flight: 이미 실행 중인 작업이 있으면 동일 jobId로 202 반환
-          const existingJob = svc.ablationJobs.get(rec.genomeId);
-          if (existingJob && existingJob.status === 'running') {
-            sendJson(res, 202, {
-              status: 'running',
-              jobId: existingJob.jobId,
-              genomeId: rec.genomeId,
-            });
-            return;
+          // running 레지스트리 상한 검사 (풀 총 수용량 초과 시 running/failed 미오염 즉시 503 거절)
+          const maxRunningJobs = svc.computePool.getTotalCapacity();
+          if (countRunningAblationJobs(svc.ablationJobs) >= maxRunningJobs) {
+            throw new ComputePoolOverloadedError(
+              `Ablation 실행·대기 작업 상한(${maxRunningJobs}건)에 도달했습니다. 잠시 후 다시 시도하세요.`,
+              DEFAULT_COMPUTE_RETRY_AFTER_SEC,
+            );
           }
 
           const totalBars = synth.dates.length;
@@ -1007,6 +1097,22 @@ export function createResearchMount(
           const slice = sliceUniverseByIndex(synth, prefix, totalBars);
           const nCum = Math.max(1, svc.store.countCumulativeTrials());
 
+          // 풀 admission 성공이 확정된 작업만 running 레지스트리에 게시
+          const submitted = svc.computePool.trySubmitAblation({
+            genomeId: rec.genomeId,
+            genome: rec.genome,
+            universe: slice,
+            initialCapital: ABLATION_INITIAL_CAPITAL,
+            seed: `ablation-view::${rec.genomeId}`,
+            bootstrapB: 50,
+            nBudget: 1,
+            nCumulative: nCum,
+            evalStartIndex: holdoutStart - prefix,
+          });
+          if (!submitted.accepted) {
+            throw submitted.error;
+          }
+
           const jobId = `abl-${randomUUID()}`;
           svc.ablationJobs.set(rec.genomeId, {
             jobId,
@@ -1015,32 +1121,28 @@ export function createResearchMount(
             updatedAt: Date.now(),
           });
 
-          void svc.computePool
-            .runAblation({
-              genomeId: rec.genomeId,
-              genome: rec.genome,
-              universe: slice,
-              initialCapital: ABLATION_INITIAL_CAPITAL,
-              seed: `ablation-view::${rec.genomeId}`,
-              bootstrapB: 50,
-              nBudget: 1,
-              nCumulative: nCum,
-              evalStartIndex: holdoutStart - prefix,
-            })
+          void submitted.promise
             .then((computed) => {
-              // 메인 스레드 전용 compare-and-set: 게놈 존재 및 ablation IS NULL 조건부 갱신
+              // 메인 스레드 전용 원자적 SQL CAS (`BEGIN IMMEDIATE` + `WHERE genome_id = ? AND ablation_json IS NULL`)
               if (!svc.store.isClosed()) {
-                const latest = svc.store.getGenome(rec.genomeId);
-                if (latest !== null && latest.ablation === null) {
-                  svc.store.saveGenomeAblation(rec.genomeId, computed.ablation);
-                }
+                const casResult = saveGenomeAblationAtomicCas({
+                  store: svc.store,
+                  genomeId: rec.genomeId,
+                  ablation: computed.ablation,
+                  beforeCommitHook: mergedOptions.beforeAblationCasCommit,
+                });
+                mergedOptions.onAblationCasResult?.({
+                  genomeId: rec.genomeId,
+                  ...casResult,
+                });
               }
+              // changes === 1(신규 저장) 및 changes === 0(타 커넥션 선행 커밋 승계) 모두 정상 완료로 정리
               if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
                 svc.ablationJobs.delete(rec.genomeId);
               }
             })
             .catch((err: unknown) => {
-              // 워커 예외·타임아웃·OOM 비정상 종료 시 DB 부분 쓰기 0건 유지 후 failed 전이
+              // 워커 예외·타임아웃·OOM 비정상 종료·큐 타임아웃 시 DB 부분 쓰기 0건 유지 후 failed 전이
               if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
                 const errorCode =
                   err instanceof ResearchHttpError ? err.code : 'ABLATION_COMPUTE_FAILED';
@@ -1332,11 +1434,23 @@ export function createResearchMount(
         });
       } catch (err) {
         if (err instanceof ResearchHttpError) {
-          sendJson(res, err.status, {
-            code: err.code,
-            error: err.message,
-            ...(err.details ?? {}),
-          });
+          const retryAfterRaw =
+            err instanceof ComputePoolOverloadedError
+              ? err.retryAfterSec
+              : typeof err.details?.retryAfterSec === 'number' &&
+                  Number.isFinite(err.details.retryAfterSec)
+                ? Math.max(1, Math.ceil(err.details.retryAfterSec))
+                : undefined;
+          sendJson(
+            res,
+            err.status,
+            {
+              code: err.code,
+              error: err.message,
+              ...(err.details ?? {}),
+            },
+            retryAfterRaw !== undefined ? { 'Retry-After': String(retryAfterRaw) } : undefined,
+          );
           return;
         }
         sendJson(res, 500, {

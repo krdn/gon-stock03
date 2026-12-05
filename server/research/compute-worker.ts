@@ -72,6 +72,7 @@ export interface ComputeAblationResult {
 
 export interface ComputePromotionEvalResult {
   kind: 'promotion_eval';
+  devSim1x: SimulationResult;
   evalMetrics: EvaluationResult;
   evalTrades: ExecutionTradeRef[];
   wfoReport: WalkForwardReport;
@@ -167,6 +168,7 @@ export function executeComputeTask(task: ComputeWorkerTask): ComputeWorkerResult
       }));
     return {
       kind: 'promotion_eval',
+      devSim1x,
       evalMetrics,
       evalTrades,
       wfoReport,
@@ -201,5 +203,7 @@ if (parentPort !== null && workerData && typeof workerData === 'object' && 'kind
       errorCode: 'COMPUTE_WORKER_EXECUTION_ERROR',
       message: err instanceof Error ? err.message : String(err),
     } satisfies ComputeWorkerResponse);
+  } finally {
+    port.close();
   }
 }

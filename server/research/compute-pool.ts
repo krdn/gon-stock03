@@ -1,9 +1,11 @@
 /**
  * 연구 API CPU 연산용 경량 격리 워커 풀(`server/research/compute-pool.ts`).
- * - 동시 실행 상한(`maxConcurrentWorkers`, 기본 2)과 FIFO 대기 큐로 호스트 CPU·메모리 폭주를 방지한다.
- * - 모든 워커에 `buildIsolatedWorkerOptions`(환경변수 비상속 + V8 힙 상한 512MB/64MB)와
- *   실행 타임아웃 + `worker.terminate()` 정리를 강제한다.
- * - 워커 내부에서 SQLite에 절대 접근하지 않으며, 결과 저장은 호출측(메인 스레드) 전담이다.
+ * - DB 비의존 `worker-options.ts`만 import해 전이 의존성 그래프에 `node:sqlite`·`datasets`·`research-store`가
+ *   절대 포함되지 않음을 보장한다.
+ * - 동시 실행 상한(`maxConcurrentWorkers`, 기본 2)과 대기 큐 상한(`maxQueueSize`, 기본 16) +
+ *   admission 시점 대기 타임아웃(`queueTimeoutMs`)으로 호스트 CPU·메모리 폭주를 원천 차단한다.
+ * - one-shot 워커가 결과/오류를 전송하거나 타임아웃되어도 `worker.terminate()` 또는 `exit` 완료 전까지는
+ *   슬롯을 해제하지 않으며, 스레드 종료 확인 후에만 `trackedWorkers` 제거 및 다음 대기 작업 시작을 수행한다.
  */
 import { randomUUID } from 'node:crypto';
 import { Worker, type WorkerOptions } from 'node:worker_threads';
@@ -19,19 +21,39 @@ import type {
   ComputeWorkerResult,
   ComputeWorkerTask,
 } from './compute-worker.ts';
+import { ResearchHttpError } from './types.ts';
 import {
   buildIsolatedWorkerOptions,
   resolveResearchWorkerScriptUrl,
-} from './research-runner.ts';
-import { ResearchHttpError } from './types.ts';
+} from './worker-options.ts';
 
 export const DEFAULT_MAX_CONCURRENT_COMPUTE_WORKERS = 2;
+export const DEFAULT_MAX_COMPUTE_QUEUE_SIZE = 16;
 export const DEFAULT_COMPUTE_TIMEOUT_MS = 30_000;
+export const DEFAULT_COMPUTE_RETRY_AFTER_SEC = 5;
+
+/**
+ * 계산 워커 풀 대기 큐가 포화 상태일 때 admission 시점에 즉시 발생시키는 503 과부하 오류.
+ */
+export class ComputePoolOverloadedError extends ResearchHttpError {
+  readonly retryAfterSec: number;
+
+  constructor(
+    message = '연구 계산 워커 풀 대기 큐가 포화 상태입니다. 잠시 후 다시 시도하세요.',
+    retryAfterSec = DEFAULT_COMPUTE_RETRY_AFTER_SEC,
+  ) {
+    super(503, 'QUEUE_FULL', message, { retryAfterSec });
+    this.name = 'ComputePoolOverloadedError';
+    this.retryAfterSec = retryAfterSec;
+  }
+}
 
 export interface ResearchComputePoolOptions {
   nodeEnv?: string;
   maxConcurrentWorkers?: number;
+  maxQueueSize?: number;
   computeTimeoutMs?: number;
+  queueTimeoutMs?: number;
   resolveComputeWorkerUrl?: () => URL;
   onWorkerSpawned?: (info: {
     taskId: string;
@@ -40,18 +62,26 @@ export interface ResearchComputePoolOptions {
   }) => void;
 }
 
+export type ComputeSubmissionResult<T extends ComputeWorkerResult = ComputeWorkerResult> =
+  | { accepted: true; taskId: string; promise: Promise<T> }
+  | { accepted: false; error: ComputePoolOverloadedError };
+
 interface QueuedComputeJob {
   taskId: string;
   task: ComputeWorkerTask;
   resolve: (result: ComputeWorkerResult) => void;
   reject: (err: Error) => void;
+  queueTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface ActiveComputeHandle {
   taskId: string;
   worker: Worker;
   timeoutId: ReturnType<typeof setTimeout>;
-  settled: boolean;
+  resultSettled: boolean;
+  slotReleased: boolean;
+  terminating: boolean;
+  resolve: (result: ComputeWorkerResult) => void;
   reject: (err: Error) => void;
 }
 
@@ -61,7 +91,9 @@ interface ActiveComputeHandle {
 export class ResearchComputePool {
   private readonly nodeEnv: string;
   private readonly maxConcurrentWorkers: number;
+  private readonly maxQueueSize: number;
   private readonly computeTimeoutMs: number;
+  private readonly queueTimeoutMs: number;
   private readonly resolveWorkerUrl: () => URL;
   private readonly onWorkerSpawned?: (info: {
     taskId: string;
@@ -83,9 +115,17 @@ export class ResearchComputePool {
       1,
       Math.floor(options.maxConcurrentWorkers ?? DEFAULT_MAX_CONCURRENT_COMPUTE_WORKERS),
     );
+    this.maxQueueSize = Math.max(
+      0,
+      Math.floor(options.maxQueueSize ?? DEFAULT_MAX_COMPUTE_QUEUE_SIZE),
+    );
     this.computeTimeoutMs = Math.max(
       25,
       Math.floor(options.computeTimeoutMs ?? DEFAULT_COMPUTE_TIMEOUT_MS),
+    );
+    this.queueTimeoutMs = Math.max(
+      25,
+      Math.floor(options.queueTimeoutMs ?? this.computeTimeoutMs),
     );
     this.resolveWorkerUrl =
       options.resolveComputeWorkerUrl ?? (() => resolveResearchWorkerScriptUrl('compute-worker'));
@@ -100,8 +140,30 @@ export class ResearchComputePool {
     return this.queue.length;
   }
 
+  getTrackedWorkerCount(): number {
+    return this.trackedWorkers.size;
+  }
+
   getMaxConcurrentWorkers(): number {
     return this.maxConcurrentWorkers;
+  }
+
+  getMaxQueueSize(): number {
+    return this.maxQueueSize;
+  }
+
+  getTotalCapacity(): number {
+    return this.maxConcurrentWorkers + this.maxQueueSize;
+  }
+
+  /**
+   * 동기 admission 판정 후 수락된 태스크만 큐/슬롯에 적재한다.
+   * 포화 시 입력 스냅샷(`universe` 등)을 큐에 저장하지 않고 즉시 `accepted: false`를 반환한다.
+   */
+  trySubmitAblation(
+    task: Omit<ComputeAblationTask, 'kind'>,
+  ): ComputeSubmissionResult<ComputeAblationResult> {
+    return this.trySubmitTask({ kind: 'ablation', ...task }) as ComputeSubmissionResult<ComputeAblationResult>;
   }
 
   runAblation(task: Omit<ComputeAblationTask, 'kind'>): Promise<ComputeAblationResult> {
@@ -120,18 +182,76 @@ export class ResearchComputePool {
     return this.runTask({ kind: 'arena_simulate', ...task }) as Promise<ComputeArenaSimulateResult>;
   }
 
+  trySubmitTask(task: ComputeWorkerTask): ComputeSubmissionResult<ComputeWorkerResult> {
+    if (this.disposed) {
+      return {
+        accepted: false,
+        error: new ComputePoolOverloadedError('연구 계산 워커 풀이 종료 중입니다.', 1),
+      };
+    }
+
+    const willExecuteImmediately =
+      this.activeHandles.size < this.maxConcurrentWorkers && this.queue.length === 0;
+    if (!willExecuteImmediately && this.queue.length >= this.maxQueueSize) {
+      return {
+        accepted: false,
+        error: new ComputePoolOverloadedError(
+          `연구 계산 워커 풀 대기 큐 상한(${this.maxQueueSize}건)에 도달했습니다. 잠시 후 다시 시도하세요.`,
+        ),
+      };
+    }
+
+    const taskId = `cmp-${randomUUID()}`;
+    let resolveFn!: (result: ComputeWorkerResult) => void;
+    let rejectFn!: (err: Error) => void;
+    const promise = new Promise<ComputeWorkerResult>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+
+    const job: QueuedComputeJob = {
+      taskId,
+      task,
+      resolve: resolveFn,
+      reject: rejectFn,
+      queueTimer: null,
+    };
+
+    if (willExecuteImmediately) {
+      this.launchJob(job);
+    } else {
+      job.queueTimer = setTimeout(() => {
+        const idx = this.queue.indexOf(job);
+        if (idx === -1) return;
+        this.queue.splice(idx, 1);
+        job.queueTimer = null;
+        job.reject(
+          new ResearchHttpError(
+            503,
+            'COMPUTE_QUEUE_TIMEOUT',
+            `연구 계산 대기 시간 상한(${this.queueTimeoutMs}ms)을 초과했습니다.`,
+            { retryAfterSec: DEFAULT_COMPUTE_RETRY_AFTER_SEC },
+          ),
+        );
+      }, this.queueTimeoutMs);
+      job.queueTimer.unref?.();
+      this.queue.push(job);
+    }
+
+    return { accepted: true, taskId, promise };
+  }
+
   runTask(task: ComputeWorkerTask): Promise<ComputeWorkerResult> {
     if (this.disposed) {
       return Promise.reject(
         new ResearchHttpError(503, 'SERVICE_DISPOSED', '연구 계산 워커 풀이 종료 중입니다.'),
       );
     }
-
-    const taskId = `cmp-${randomUUID()}`;
-    return new Promise<ComputeWorkerResult>((resolve, reject) => {
-      this.queue.push({ taskId, task, resolve, reject });
-      this.pumpQueue();
-    });
+    const submitted = this.trySubmitTask(task);
+    if (!submitted.accepted) {
+      return Promise.reject(submitted.error);
+    }
+    return submitted.promise;
   }
 
   private trackTerminationPromise(promise: Promise<void>): Promise<void> {
@@ -152,7 +272,7 @@ export class ResearchComputePool {
         try {
           await worker.terminate();
         } catch {
-          // 이미 종료된 워커 무시
+          // 이미 종료되었거나 종료 경합 중인 워커 예외 무시 (풀 deadlock 방지)
         } finally {
           this.trackedWorkers.delete(worker);
         }
@@ -160,11 +280,15 @@ export class ResearchComputePool {
     );
   }
 
-  private pumpQueue(): void {
+  private drainQueue(): void {
     if (this.disposed) return;
     while (this.activeHandles.size < this.maxConcurrentWorkers && this.queue.length > 0) {
       const next = this.queue.shift();
       if (!next) break;
+      if (next.queueTimer !== null) {
+        clearTimeout(next.queueTimer);
+        next.queueTimer = null;
+      }
       this.launchJob(next);
     }
   }
@@ -202,108 +326,133 @@ export class ResearchComputePool {
       taskId: job.taskId,
       worker,
       timeoutId: setTimeout(() => {
-        settle(
+        finishAndTerminate(
           null,
           new ResearchHttpError(
             504,
             'COMPUTE_WORKER_TIMEOUT',
             `연구 계산 워커 제한 시간(${this.computeTimeoutMs}ms)을 초과하여 안전 종료했습니다.`,
           ),
-          true,
         );
       }, this.computeTimeoutMs),
-      settled: false,
+      resultSettled: false,
+      slotReleased: false,
+      terminating: false,
+      resolve: job.resolve,
       reject: job.reject,
     };
     handle.timeoutId.unref?.();
     this.activeHandles.add(handle);
 
-    const settle = (
+    const releaseSlotOnce = (): void => {
+      if (handle.slotReleased) return;
+      handle.slotReleased = true;
+      clearTimeout(handle.timeoutId);
+      this.trackedWorkers.delete(worker);
+      this.activeHandles.delete(handle);
+      this.drainQueue();
+    };
+
+    /**
+     * 결과/오류/타임아웃 확정 후 워커 스레드 종료(`worker.terminate()` 완료)까지
+     * 슬롯을 점유한 뒤, 종료 완료 시점에 슬롯 해제 + 다음 대기 작업 시작 + 호출자 Promise 완료를 수행한다.
+     */
+    const finishAndTerminate = (
       result: ComputeWorkerResult | null,
       err: Error | null,
-      forceTerminate: boolean,
     ): void => {
-      if (handle.settled) return;
-      handle.settled = true;
+      if (handle.resultSettled) return;
+      handle.resultSettled = true;
       clearTimeout(handle.timeoutId);
-      this.activeHandles.delete(handle);
 
-      if (forceTerminate) {
-        void this.terminateWorkerTracked(worker);
-      } else {
-        worker.unref();
+      const settleCaller = (): void => {
+        if (err) {
+          handle.reject(err);
+        } else if (result) {
+          handle.resolve(result);
+        } else {
+          handle.reject(
+            new ResearchHttpError(
+              500,
+              'COMPUTE_WORKER_EMPTY_RESULT',
+              '연구 계산 워커가 빈 응답을 반환했습니다.',
+            ),
+          );
+        }
+      };
+
+      if (handle.slotReleased) {
+        settleCaller();
+        return;
       }
 
-      if (err) {
-        job.reject(err);
-      } else if (result) {
-        job.resolve(result);
-      } else {
-        job.reject(
-          new ResearchHttpError(
-            500,
-            'COMPUTE_WORKER_EMPTY_RESULT',
-            '연구 계산 워커가 빈 응답을 반환했습니다.',
-          ),
-        );
-      }
-
-      this.pumpQueue();
+      handle.terminating = true;
+      void this.terminateWorkerTracked(worker).finally(() => {
+        releaseSlotOnce();
+        settleCaller();
+      });
     };
 
     worker.on('message', (msg: ComputeWorkerResponse) => {
+      if (handle.resultSettled) return;
       if (!msg || typeof msg !== 'object') {
-        settle(
+        finishAndTerminate(
           null,
           new ResearchHttpError(
             500,
             'COMPUTE_WORKER_INVALID_MESSAGE',
             '연구 계산 워커 응답 형식이 유효하지 않습니다.',
           ),
-          true,
         );
         return;
       }
       if (msg.ok) {
-        settle(msg.result, null, false);
+        finishAndTerminate(msg.result, null);
         return;
       }
-      settle(
+      finishAndTerminate(
         null,
         new ResearchHttpError(
           500,
           msg.errorCode || 'COMPUTE_WORKER_EXECUTION_ERROR',
           msg.message || '연구 계산 워커 실행 중 오류가 발생했습니다.',
         ),
-        false,
       );
     });
 
     worker.on('error', (err: Error & { code?: string }) => {
+      if (handle.resultSettled) return;
       const isOom = err?.code === 'ERR_WORKER_OUT_OF_MEMORY';
-      settle(
+      finishAndTerminate(
         null,
         new ResearchHttpError(
           500,
           isOom ? 'COMPUTE_WORKER_OOM' : 'COMPUTE_WORKER_ERROR',
           err instanceof Error ? err.message : String(err),
         ),
-        true,
       );
     });
 
     worker.on('exit', (code) => {
       this.trackedWorkers.delete(worker);
-      if (!handle.settled) {
-        settle(
-          null,
+      if (!handle.resultSettled) {
+        // 결과 수신 전 예기치 않은 종료(크래시/OOM 등): 실패로 확정하고 슬롯 즉시 해제
+        handle.resultSettled = true;
+        releaseSlotOnce();
+        handle.reject(
           new ResearchHttpError(
             500,
-            'COMPUTE_WORKER_ABNORMAL_EXIT',
-            `연구 계산 워커가 결과 반환 없이 비정상 종료되었습니다(exitCode=${code}).`,
+            code !== 0 ? 'COMPUTE_WORKER_ABNORMAL_EXIT' : 'COMPUTE_WORKER_EMPTY_RESULT',
+            code !== 0
+              ? `연구 계산 워커가 결과 반환 없이 비정상 종료되었습니다(exitCode=${code}).`
+              : '연구 계산 워커가 결과 반환 없이 종료되었습니다.',
           ),
-          false,
         );
+        return;
+      }
+      // 이미 결과 수신 후 의도적 terminate() 진행 중인 경우: terminate().finally()가 슬롯 해제 및 결과 반환을 처리한다.
+      if (!handle.terminating) {
+        releaseSlotOnce();
       }
     });
   }
@@ -322,18 +471,29 @@ export class ResearchComputePool {
 
       while (this.queue.length > 0) {
         const queued = this.queue.shift();
-        queued?.reject(disposeErr);
+        if (queued) {
+          if (queued.queueTimer !== null) {
+            clearTimeout(queued.queueTimer);
+            queued.queueTimer = null;
+          }
+          queued.reject(disposeErr);
+        }
       }
 
       const active = [...this.activeHandles];
-      this.activeHandles.clear();
       for (const handle of active) {
-        if (!handle.settled) {
-          handle.settled = true;
-          clearTimeout(handle.timeoutId);
-          handle.reject(disposeErr);
-        }
-        void this.terminateWorkerTracked(handle.worker);
+        clearTimeout(handle.timeoutId);
+        handle.terminating = true;
+        const shouldReject = !handle.resultSettled;
+        handle.resultSettled = true;
+        void this.terminateWorkerTracked(handle.worker).finally(() => {
+          handle.slotReleased = true;
+          this.activeHandles.delete(handle);
+          this.trackedWorkers.delete(handle.worker);
+          if (shouldReject) {
+            handle.reject(disposeErr);
+          }
+        });
       }
 
       for (const worker of [...this.trackedWorkers]) {
@@ -345,5 +505,7 @@ export class ResearchComputePool {
       const snapshot = [...this.terminatingPromises];
       await Promise.allSettled(snapshot);
     }
+    this.activeHandles.clear();
+    this.trackedWorkers.clear();
   }
 }

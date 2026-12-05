@@ -7,15 +7,21 @@
  * - 평가 직전 및 DB 영속화 직전 두 시점 모두 `getRiskHalted()`를 Fail-Closed로 재검사한다.
  */
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { toLegacyProjection, validateStrategyGenome } from '../../shared/quant/genome.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
+import { evaluateSimulation } from '../../shared/quant/metrics.ts';
 import {
   evaluatePromotionGuard,
   sliceUniverseByIndex,
 } from '../../shared/quant/splits.ts';
 import type {
+  EvaluationResult,
+  ExecutionTradeRef,
   PromotionGuardInput,
+  SimulationResult,
   StrategyGenomeV1,
+  WalkForwardReport,
 } from '../../shared/quant/types.ts';
 import { ResearchComputePool } from './compute-pool.ts';
 import {
@@ -35,6 +41,7 @@ import {
 } from './types.ts';
 
 const PROMOTION_INITIAL_CAPITAL = 100_000_000;
+const MAX_TRIAL_DRIFT_RETRIES = 2;
 
 const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'store',
@@ -43,6 +50,7 @@ const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'runId',
   'genomeId',
   'computePool',
+  'beforePersistHook',
 ]);
 
 function assertPromotionNotHalted(getRiskHalted: (barIndex?: number) => unknown): void {
@@ -125,6 +133,8 @@ export interface CreateCandidateOptions {
   runId: string;
   genomeId?: unknown;
   computePool?: ResearchComputePool;
+  /** 테스트 전용: 워커 평가 완료 직후·저장 트랜잭션 진입 직전 호출 훅. */
+  beforePersistHook?: (attempt: number) => void | Promise<void>;
 }
 
 /**
@@ -269,13 +279,15 @@ export async function evaluateAndCreateCandidate(
   // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 격리 워커에서 도출
   const devUniverse = sliceUniverseByIndex(universe, 0, trainDays);
   const nBudget = Math.max(1, run.summary.nBudget);
-  const nCumulative = Math.max(nBudget, options.store.countCumulativeTrials());
+  const initialTotalTrials = options.store.countCumulativeTrials();
+  const initialNCumulative = Math.max(nBudget, initialTotalTrials);
 
   const ownedPool = options.computePool ? null : new ResearchComputePool();
   const activePool = options.computePool ?? ownedPool!;
-  let evalMetrics;
-  let evalTrades;
-  let wfoReport;
+  let devSim1x: SimulationResult;
+  let workerEvalMetrics: EvaluationResult;
+  let evalTrades: ExecutionTradeRef[];
+  let wfoReport: WalkForwardReport;
   let stress2xTotalReturnPct: number;
   try {
     const computed = await activePool.runPromotionEval({
@@ -283,9 +295,10 @@ export async function evaluateAndCreateCandidate(
       genome: immutableGenome,
       initialCapital: PROMOTION_INITIAL_CAPITAL,
       nBudget,
-      nCumulative,
+      nCumulative: initialNCumulative,
     });
-    evalMetrics = computed.evalMetrics;
+    devSim1x = computed.devSim1x;
+    workerEvalMetrics = computed.evalMetrics;
     evalTrades = computed.evalTrades;
     wfoReport = computed.wfoReport;
     stress2xTotalReturnPct = computed.stress2xTotalReturnPct;
@@ -304,103 +317,210 @@ export async function evaluateAndCreateCandidate(
   const rawExecutionDiagnostics = rawBasis.rawExecutionDiagnostics;
   const corporateActionLedger = rawBasis.corporateActionLedger;
 
-  const guardInput: PromotionGuardInput = {
-    datasetKind,
-    tradingDays,
-    trainDays,
-    holdoutDays,
-    rawExecutionEvidence: rawExecutionEvidence ?? undefined,
-    evalTradeCount: evalTrades.length,
-    evalTrades,
-    initialPositions: {},
-    riskHalted: false,
-    hardGatesPassed: evalMetrics.hardGatesPassed,
-    dsrBudget: evalMetrics.metrics.dsrBudget,
-    dsrCumulative: evalMetrics.metrics.dsrCumulative,
-    nBudget,
-    nCumulative,
-    oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
-    independentRoundTrips: evalMetrics.metrics.independentRoundTrips,
-    distinctTradeDays: evalMetrics.metrics.distinctTradeDays,
-    timeWeightedExposure: evalMetrics.metrics.timeWeightedExposure,
-    stress2xExpectedReturnPct: stress2xTotalReturnPct,
-  };
-
-  const verdict = evaluatePromotionGuard(guardInput);
-  if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(verdict.recommendedStage)) {
-    throw new ResearchHttpError(
-      500,
-      'FORBIDDEN_PROMOTION_STAGE',
-      '허용되지 않는 승격 단계가 감지되었습니다.',
-    );
-  }
-
+  const ruleComplexityCount = immutableGenome.risk.unconstrained
+    ? 0
+    : immutableGenome.risk.rules.length;
   const legacyProjection = toLegacyProjection(immutableGenome);
   const compatibleContractDto = buildReadOnlyCompatibleContractDto(immutableGenome);
 
-  const evidence: Record<string, unknown> = {
-    runId: run.id,
-    trialId: scoredTrial.trialId,
-    datasetId: run.datasetId,
-    datasetKind,
-    datasetSha: expectedDatasetSha,
-    evalTradesSha256,
-    evalTradeCount: evalTrades.length,
-    tradingDays,
-    trainDays,
-    holdoutDays,
-    nBudget: verdict.nBudget,
-    nCumulative: verdict.nCumulative,
-    dsrBudget: verdict.dsrBudget,
-    dsrCumulative: verdict.dsrCumulative,
-    oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
-    stress2xExpectedReturnPct: stress2xTotalReturnPct,
-    corporateActionLedger,
-    rawExecutionEvidence,
-    rawExecutionDiagnostics,
-    rawExecutionVerification: verdict.rawExecutionVerification,
-    legacyCompatibility: legacyProjection.compatible
-      ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }
-      : {
-          compatible: false,
-          reason: legacyProjection.reason,
-          details: legacyProjection.details,
-        },
+  const buildCandidateForTrials = (
+    effectiveNCumulative: number,
+    reusableInitialMetrics: EvaluationResult | null,
+  ): ResearchCandidateRecord => {
+    const evalMetrics =
+      reusableInitialMetrics ??
+      evaluateSimulation(devSim1x, {
+        nBudget,
+        nCumulative: effectiveNCumulative,
+        stressExpectedReturnPct: stress2xTotalReturnPct,
+        oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
+        ruleComplexityCount,
+      });
+
+    const guardInput: PromotionGuardInput = {
+      datasetKind,
+      tradingDays,
+      trainDays,
+      holdoutDays,
+      rawExecutionEvidence: rawExecutionEvidence ?? undefined,
+      evalTradeCount: evalTrades.length,
+      evalTrades,
+      initialPositions: {},
+      riskHalted: false,
+      hardGatesPassed: evalMetrics.hardGatesPassed,
+      dsrBudget: evalMetrics.metrics.dsrBudget,
+      dsrCumulative: evalMetrics.metrics.dsrCumulative,
+      nBudget,
+      nCumulative: effectiveNCumulative,
+      oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
+      independentRoundTrips: evalMetrics.metrics.independentRoundTrips,
+      distinctTradeDays: evalMetrics.metrics.distinctTradeDays,
+      timeWeightedExposure: evalMetrics.metrics.timeWeightedExposure,
+      stress2xExpectedReturnPct: stress2xTotalReturnPct,
+    };
+
+    const verdict = evaluatePromotionGuard(guardInput);
+    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(verdict.recommendedStage)) {
+      throw new ResearchHttpError(
+        500,
+        'FORBIDDEN_PROMOTION_STAGE',
+        '허용되지 않는 승격 단계가 감지되었습니다.',
+      );
+    }
+
+    const evidence: Record<string, unknown> = {
+      runId: run.id,
+      trialId: scoredTrial.trialId,
+      datasetId: run.datasetId,
+      datasetKind,
+      datasetSha: expectedDatasetSha,
+      evalTradesSha256,
+      evalTradeCount: evalTrades.length,
+      tradingDays,
+      trainDays,
+      holdoutDays,
+      nBudget: verdict.nBudget,
+      nCumulative: verdict.nCumulative,
+      dsrBudget: verdict.dsrBudget,
+      dsrCumulative: verdict.dsrCumulative,
+      oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
+      stress2xExpectedReturnPct: stress2xTotalReturnPct,
+      corporateActionLedger,
+      rawExecutionEvidence,
+      rawExecutionDiagnostics,
+      rawExecutionVerification: verdict.rawExecutionVerification,
+      legacyCompatibility: legacyProjection.compatible
+        ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }
+        : {
+            compatible: false,
+            reason: legacyProjection.reason,
+            details: legacyProjection.details,
+          },
+    };
+
+    const { sha256: artifactHash } = canonicalJsonSha256({
+      schemaVersion: 'research-candidate-artifact/1',
+      runId: run.id,
+      trialId: scoredTrial.trialId,
+      genomeId: immutableGenome.id,
+      datasetSha: expectedDatasetSha,
+      evalTradesSha256,
+      corporateActionLedger,
+      rawExecutionDiagnostics,
+      eligible: verdict.eligible,
+      recommendedStage: verdict.recommendedStage,
+      primaryReason: verdict.primaryReason,
+      reasons: verdict.reasons,
+      compatibleContractDto,
+      evidence,
+    });
+
+    return {
+      id: `cand-${randomUUID()}`,
+      runId: run.id,
+      genomeId: immutableGenome.id,
+      artifactHash,
+      eligible: verdict.eligible,
+      recommendedStage: verdict.recommendedStage,
+      primaryReason: verdict.primaryReason,
+      reasons: verdict.reasons,
+      compatibleContractDto,
+      evidence,
+      createdAt: new Date().toISOString(),
+    };
   };
 
-  const { sha256: artifactHash } = canonicalJsonSha256({
-    schemaVersion: 'research-candidate-artifact/1',
-    runId: run.id,
-    trialId: scoredTrial.trialId,
-    genomeId: immutableGenome.id,
-    datasetSha: expectedDatasetSha,
-    evalTradesSha256,
-    corporateActionLedger,
-    rawExecutionDiagnostics,
-    eligible: verdict.eligible,
-    recommendedStage: verdict.recommendedStage,
-    primaryReason: verdict.primaryReason,
-    reasons: verdict.reasons,
-    compatibleContractDto,
-    evidence,
-  });
+  // 워커 평가 완료 후 저장 시점의 최신 누적 시행 수(totalTrials) 검증 및 원자적 영속화
+  // - totalTrials가 평가 시작 시점보다 증가했다면 오래된 스냅샷을 절대 저장하지 않고 최신 값으로 DSR·판정을 재평가한다.
+  // - 파일 기반 DB는 `BEGIN IMMEDIATE` 쓰기 잠금 하에 `SELECT COUNT(*) FROM research_trials`와 `INSERT`를 원자적으로 결합한다.
+  let lastObservedTrials = initialTotalTrials;
+  for (let attempt = 0; attempt <= MAX_TRIAL_DRIFT_RETRIES; attempt++) {
+    // 2차 Fail-Closed 위험 정지 재검사 (DB 저장 직전)
+    assertPromotionNotHalted(options.getRiskHalted);
 
-  const candidate: ResearchCandidateRecord = {
-    id: `cand-${randomUUID()}`,
-    runId: run.id,
-    genomeId: immutableGenome.id,
-    artifactHash,
-    eligible: verdict.eligible,
-    recommendedStage: verdict.recommendedStage,
-    primaryReason: verdict.primaryReason,
-    reasons: verdict.reasons,
-    compatibleContractDto,
-    evidence,
-    createdAt: new Date().toISOString(),
-  };
+    const currentTotalTrials = options.store.countCumulativeTrials();
+    lastObservedTrials = currentTotalTrials;
+    const effectiveNCumulative = Math.max(nBudget, currentTotalTrials);
+    const canReuseWorkerMetrics = effectiveNCumulative === initialNCumulative;
+    const candidate = buildCandidateForTrials(
+      effectiveNCumulative,
+      canReuseWorkerMetrics ? workerEvalMetrics : null,
+    );
 
-  // 2차 Fail-Closed 위험 정지 재검사 (DB 저장 직전 최종 시점)
-  assertPromotionNotHalted(options.getRiskHalted);
+    if (options.beforePersistHook) {
+      await options.beforePersistHook(attempt);
+    }
 
-  return options.store.insertCandidate(candidate);
+    const dbPath = options.store.researchDbPath;
+    if (dbPath === ':memory:') {
+      assertPromotionNotHalted(options.getRiskHalted);
+      const verifiedTrials = options.store.countCumulativeTrials();
+      if (Math.max(nBudget, verifiedTrials) !== effectiveNCumulative) {
+        lastObservedTrials = verifiedTrials;
+        continue;
+      }
+      return options.store.insertCandidate(candidate);
+    }
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('PRAGMA foreign_keys = ON;');
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        // 쓰기 잠금 획득 후 최종 HALT 재검사 및 누적 시행 수 원자적 검증
+        assertPromotionNotHalted(options.getRiskHalted);
+        const lockedRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM research_trials')
+          .get() as { cnt: unknown };
+        const lockedTotalTrials = Number(lockedRow.cnt ?? 0);
+        if (Math.max(nBudget, lockedTotalTrials) !== effectiveNCumulative) {
+          db.exec('ROLLBACK;');
+          lastObservedTrials = lockedTotalTrials;
+          continue;
+        }
+
+        db.prepare(
+          `INSERT INTO research_candidates (
+            id, run_id, genome_id, artifact_hash, eligible, recommended_stage,
+            primary_reason, reasons_json, compatible_contract_dto_json, evidence_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          candidate.id,
+          candidate.runId,
+          candidate.genomeId,
+          candidate.artifactHash,
+          candidate.eligible ? 1 : 0,
+          candidate.recommendedStage,
+          candidate.primaryReason,
+          JSON.stringify(candidate.reasons),
+          candidate.compatibleContractDto ? JSON.stringify(candidate.compatibleContractDto) : null,
+          JSON.stringify(candidate.evidence),
+          candidate.createdAt,
+        );
+        db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // 롤백 이중 예외 무시
+        }
+        throw err;
+      }
+    } finally {
+      db.close();
+    }
+
+    return options.store.getCandidate(candidate.id)!;
+  }
+
+  throw new ResearchHttpError(
+    409,
+    'TRIAL_COUNT_CONFLICT',
+    `승격 후보 저장 중 누적 시행 횟수가 반복 변경되어 충돌이 발생했습니다(최신=${lastObservedTrials}).`,
+    {
+      initialTotalTrials,
+      latestTotalTrials: lastObservedTrials,
+    },
+  );
 }
