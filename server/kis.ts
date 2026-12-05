@@ -141,9 +141,13 @@ export const DEFAULT_RATE_LIMIT_COOLDOWN_TTL_MS = 30_000;
 /**
  * 단일 업무 GET 요청이 인증 갱신 후 재조회(최대 1회)와 일시 오류 지터 백오프 재시도(최대 1회)를 조합해도
  * 넘지 못하는 업무 GET 시도 상한(초기 1회 포함 총 3회).
- * 전용 `/oauth2/tokenP` 갱신 호출은 업무 GET 시도와 별도로 최대 1회만 허용되어 합산 HTTP 전송은 최대 4회(`<= 4`)다.
  */
 export const MAX_TOTAL_READ_ATTEMPTS = 3;
+/**
+ * 단일 읽기 호출이 빈 캐시 최초 `/oauth2/tokenP` 발급, 업무 GET 시도, 만료 재발급 `/oauth2/tokenP`를
+ * 모두 합산해도 절대 초과할 수 없는 총 HTTP 전송 예산 상한(`<= 4`).
+ */
+export const MAX_TOTAL_READ_HTTP_TRANSMISSIONS = 4;
 
 /** KIS 4레인 우선순위 등급 (`P0` 보호청산·긴급취소 > `P1` 일반주문·대조 > `P2` 실시간 시세·잔고 > `P3` 배치 일봉·ETF). */
 export type KisPriority = 'P0' | 'P1' | 'P2' | 'P3';
@@ -162,7 +166,66 @@ export const MAX_ERROR_RESPONSE_BYTES = 16_384;
 
 const PRIORITY_LANES: readonly KisPriority[] = ['P0', 'P1', 'P2', 'P3'];
 const AUTH_DENIED_CODES = new Set(['EGW00103', 'EGW00105', 'EGW00121', 'EGW00122']);
+/** 인증 경로(`/oauth2/tokenP`, `/oauth2/Approval`)에서 외부 노출이 허용되는 확인된 공식 KIS 게이트웨이 오류 코드 화이트리스트. */
+export const ALLOWED_KIS_AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
+  'EGW00001',
+  'EGW00002',
+  'EGW00101',
+  'EGW00102',
+  'EGW00103',
+  'EGW00104',
+  'EGW00105',
+  'EGW00121',
+  'EGW00122',
+  'EGW00123',
+  'EGW00133',
+  'EGW00201',
+  'EGW00206',
+  'EGW00300',
+]);
+export const UNKNOWN_AUTH_ERROR_CODE = 'UNKNOWN_AUTH_ERROR';
+const ORDER_RECEIPT_EVIDENCE_LOWER_KEYS = new Set([
+  'odno',
+  'krx_fwdg_ord_orgno',
+  'ord_tmd',
+]);
 const MAX_SUMMARY_LENGTH = 160;
+
+/**
+ * 주문·정정취소 거절 응답 본문에 접수 식별자(`ODNO`, `KRX_FWDG_ORD_ORGNO`, `ORD_TMD` 등 대소문자 무관)가
+ * 공존하는 모순 상태인지 판정한다(R3-B1).
+ */
+function hasContradictoryOrderReceiptEvidence(body: Record<string, unknown>): boolean {
+  const hasEvidenceInRecord = (rec: Record<string, unknown>): boolean => {
+    for (const [k, v] of Object.entries(rec)) {
+      if (!ORDER_RECEIPT_EVIDENCE_LOWER_KEYS.has(k.toLowerCase())) continue;
+      if (v === undefined || v === null) continue;
+      if (typeof v === 'string' && v.trim().length === 0) continue;
+      return true;
+    }
+    return false;
+  };
+  if (hasEvidenceInRecord(body)) return true;
+  for (const containerKey of ['output', 'output1', 'output2'] as const) {
+    if (!(containerKey in body)) continue;
+    const container = body[containerKey];
+    if (container === undefined || container === null) continue;
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+          if (hasEvidenceInRecord(item as Record<string, unknown>)) return true;
+        } else if (item !== undefined && item !== null) {
+          return true;
+        }
+      }
+    } else if (typeof container === 'object') {
+      if (hasEvidenceInRecord(container as Record<string, unknown>)) return true;
+    } else if (typeof container !== 'string' || container.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * HTTP 메서드·경로·TR ID가 부작용 없는 순수 읽기 화이트리스트 GET인지 판정한다.
@@ -1308,7 +1371,14 @@ export class KisClient {
     }
     const body = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
     const code = 'msg_cd' in body ? body.msg_cd : 'error_code' in body ? body.error_code : undefined;
-    const safeMsgCode = this.extractSafeCode(code);
+    // 인증 경로(/oauth2/tokenP, /oauth2/Approval)는 확인된 공식 KIS 오류 코드 allowlist 외의 미등록 코드를 UNKNOWN_AUTH_ERROR로 치환한다(R3-M2).
+    const safeMsgCode = isAuthEndpoint
+      ? typeof code === 'string' && code.trim().length > 0
+        ? ALLOWED_KIS_AUTH_ERROR_CODES.has(code.trim())
+          ? (this.extractSafeCode(code.trim()) ?? UNKNOWN_AUTH_ERROR_CODE)
+          : UNKNOWN_AUTH_ERROR_CODE
+        : undefined
+      : this.extractSafeCode(code);
     const msgSummary = isAuthEndpoint ? undefined : this.summarizeUpstreamBody(body, rawText);
     const rateLimited = code === 'EGW00201' || code === 'EGW00133' || response.status === 429;
     const authKeyDenied = ['EGW00103', 'EGW00105'].includes(typeof code === 'string' ? code : '');
@@ -1344,23 +1414,24 @@ export class KisClient {
       this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: errMessage });
       throw new KisFailure(errMessage, kind, meta);
     }
+    const isOrderMutationEndpoint = effectiveMethod === 'POST' && !isAuthEndpoint;
     const hasRtCdField = 'rt_cd' in body;
     const hasErrorCodeField = (effectiveMethod !== 'POST' || isAuthEndpoint) && 'error_code' in body;
     if (hasRtCdField && body.rt_cd !== '0') {
       const rawRtCd = body.rt_cd;
       const rawMsgCd = body.msg_cd;
       const rawMsg1 = body.msg1;
-      const validRtCd =
-        typeof rawRtCd === 'string' &&
-        rawRtCd.trim().length > 0 &&
-        rawRtCd.trim() !== '0' &&
-        /^[A-Za-z0-9_-]{1,10}$/.test(rawRtCd.trim());
+      // KIS 공식 실패 결과 코드('1')만 확정 업무 거절 후보로 인정하며, 'PENDING' 등 미정의 문자열과
+      // 주문·취소 응답 내 접수 식별자(ODNO/KRX_FWDG_ORD_ORGNO/ORD_TMD 등) 공존 모순은 모두 계약 오류(unknown)로 보존한다(R3-B1).
+      const validRtCd = rawRtCd === '1';
       const validMsgCd =
         typeof rawMsgCd === 'string' &&
         rawMsgCd.trim().length > 0 &&
         /^[A-Za-z0-9_-]{1,30}$/.test(rawMsgCd.trim());
       const validMsg1 = rawMsg1 === undefined || rawMsg1 === null || typeof rawMsg1 === 'string';
-      if (!validRtCd || !validMsgCd || !validMsg1) {
+      const contradictoryReceipt =
+        isOrderMutationEndpoint && hasContradictoryOrderReceiptEvidence(body);
+      if (!validRtCd || !validMsgCd || !validMsg1 || contradictoryReceipt) {
         this.logKisError({
           trId: requestTrId,
           endpoint,
@@ -1486,14 +1557,16 @@ export class KisClient {
     }
     const lease = this.acquireSlotLease(priority, signal);
     try {
+      const initialNeedsTokenHttp = !this.hasValidCachedToken();
       let token: string;
       try { token = await within(this.accessToken(signal), signal); }
       catch (error) { if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.'); throw error; }
       const method = post ? 'POST' : 'GET';
       const canRetryIdempotentGet = !post && isRetryableIdempotentGet(method, path, safeTr);
-      // 업무 GET 시도 상한은 MAX_TOTAL_READ_ATTEMPTS(3회: 초기 1 + 인증 갱신 후 재조회 최대 1 + 일시 오류 백오프 재시도 최대 1).
-      // 전용 /oauth2/tokenP 갱신은 authRetries <= 1로 별도 최대 1회만 수행되어 합산 HTTP 전송은 최대 4회(<= 4)를 넘지 않는다.
+      // 업무 GET 시도 상한은 MAX_TOTAL_READ_ATTEMPTS(3회), 빈 캐시 최초 tokenP 발급·업무 GET·만료 재발급 tokenP를
+      // 모두 합산한 단일 읽기 호출의 총 HTTP 전송 예산은 MAX_TOTAL_READ_HTTP_TRANSMISSIONS(4회)를 절대 넘지 않는다(R3-M1).
       const maxTotalAttempts = post ? 1 : MAX_TOTAL_READ_ATTEMPTS;
+      let httpTransmissions = initialNeedsTokenHttp ? 1 : 0;
       let authRetries = 0;
       let transientRetries = 0;
       let attempt = 0;
@@ -1504,8 +1577,9 @@ export class KisClient {
         ...(post ? { body: JSON.stringify(params) } : {}),
       }, beforeSend, signal, currentAttempt, priority, lease);
 
-      while (attempt < maxTotalAttempts) {
+      while (attempt < maxTotalAttempts && (post || httpTransmissions < MAX_TOTAL_READ_HTTP_TRANSMISSIONS)) {
         attempt += 1;
+        httpTransmissions += 1;
         try {
           return await send(token, attempt);
         } catch (error) {
@@ -1523,8 +1597,20 @@ export class KisClient {
                 failure: expiredFailure,
               };
             }
-            if (authRetries >= 1 || attempt >= maxTotalAttempts || signal?.aborted) throw error;
+            const renewalNeedsTokenHttp = !this.hasValidCachedToken();
+            const requiredHttpForAuthReplay = (renewalNeedsTokenHttp ? 1 : 0) + 1;
+            if (
+              authRetries >= 1 ||
+              attempt >= maxTotalAttempts ||
+              httpTransmissions + requiredHttpForAuthReplay > MAX_TOTAL_READ_HTTP_TRANSMISSIONS ||
+              signal?.aborted
+            ) {
+              throw error;
+            }
             authRetries += 1;
+            if (renewalNeedsTokenHttp) {
+              httpTransmissions += 1;
+            }
             token = await within(this.accessToken(signal), signal);
             continue;
           }
@@ -1533,6 +1619,7 @@ export class KisClient {
             canRetryIdempotentGet &&
             transientRetries < 1 &&
             attempt < maxTotalAttempts &&
+            httpTransmissions + 1 <= MAX_TOTAL_READ_HTTP_TRANSMISSIONS &&
             !signal?.aborted &&
             isRetryableReadFailure(error)
           ) {
@@ -2092,14 +2179,14 @@ export class KisClient {
   }
   async cancelAll(id: string, organization: string, beforeSend: () => void, options?: { signal?: AbortSignal; priority?: KisPriority }) {
     brokerId.parse(id); organizationId.parse(organization);
-    const { data } = await this.request('/uapi/domestic-stock/v1/trading/order-rvsecncl', 'VTTC0013U', {
+    const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/order-rvsecncl', 'VTTC0013U', {
       ...this.accountParams(), KRX_FWDG_ORD_ORGNO: organization, ORGN_ODNO: id,
       ORD_DVSN: '00', RVSE_CNCL_DVSN_CD: '02', ORD_QTY: '0', ORD_UNPR: '0', QTY_ALL_ORD_YN: 'Y', EXCG_ID_DVSN_CD: 'KRX',
     }, true, '', beforeSend, options?.signal, options?.priority ?? 'P0');
     const receipt = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
     if (!receipt.success) {
       throw new KisFailure('취소 응답을 확정할 수 없습니다. 재전송하지 마세요.', 'contract', {
-        httpStatus: 200,
+        httpStatus: response.status,
         endpoint: '/uapi/domestic-stock/v1/trading/order-rvsecncl',
         trId: 'VTTC0013U',
       });
@@ -2111,11 +2198,11 @@ export class KisClient {
     options?: { priority?: KisPriority; signal?: AbortSignal },
   ) {
     const trId = input.side === 'buy' ? 'VTTC0012U' : 'VTTC0011U';
-    const { data } = await this.request('/uapi/domestic-stock/v1/trading/order-cash', trId, { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend, options?.signal, options?.priority ?? 'P1');
+    const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/order-cash', trId, { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend, options?.signal, options?.priority ?? 'P1');
     const parsed = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
     if (!parsed.success) {
       throw new KisFailure('주문 응답을 확정할 수 없습니다. 자동 재전송하지 않습니다.', 'contract', {
-        httpStatus: 200,
+        httpStatus: response.status,
         endpoint: '/uapi/domestic-stock/v1/trading/order-cash',
         trId,
       });
@@ -2202,15 +2289,17 @@ export class KisClient {
     return within(this.approvalInFlight, options?.signal);
   }
 
+  private hasValidCachedToken(): boolean {
+    if (!this.token) return false;
+    return typeof this.token.untilMono === 'number'
+      ? this.token.untilMono > this.monotonicNow()
+      : this.token.until > Date.now();
+  }
+
   private async accessToken(signal?: AbortSignal): Promise<string> {
     signal?.throwIfAborted();
     if (!this.configured()) throw new KisFailure('KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.', this.injection().phase === 'missing' ? 'missing' : 'invalid');
-    const isTokenValid = this.token
-      ? typeof this.token.untilMono === 'number'
-        ? this.token.untilMono > this.monotonicNow()
-        : this.token.until > Date.now()
-      : false;
-    if (this.token && isTokenValid) return this.token.value;
+    if (this.token && this.hasValidCachedToken()) return this.token.value;
     if (!this.auth) {
       if (this.monotonicNow() < this.nextAuthAtMono) {
         throw this.authError ?? new KisFailure('KIS 인증 갱신 대기 중입니다. 1분 후 다시 확인하세요.', 'rate-limit');

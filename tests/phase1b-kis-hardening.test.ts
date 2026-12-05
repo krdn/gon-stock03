@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { AccountLeaseConflictError, AccountLeaseManager } from '../server/account-lease.ts';
 import { formatKisOrderBlockDetail } from '../server/http.ts';
 import {
+  ALLOWED_KIS_AUTH_ERROR_CODES,
   DEFAULT_P0_RESERVED_SLOTS,
   DEFAULT_P1_RESERVED_SLOTS,
   DEFAULT_P2_MAX_SLOTS,
@@ -20,6 +21,8 @@ import {
   KisRejected,
   MAX_RATE_LIMIT_COOLDOWN_MS,
   MAX_TOTAL_READ_ATTEMPTS,
+  MAX_TOTAL_READ_HTTP_TRANSMISSIONS,
+  UNKNOWN_AUTH_ERROR_CODE,
   readLimitedText,
 } from '../server/kis.ts';
 import {
@@ -1911,5 +1914,488 @@ test('R2-m3: computeRetryBackoffMs는 주입 난수 경계값(0, 0.5, 1, -0.1, 1
     assert.equal(Number.isInteger(actual), true, `r=${String(sample)} 결과는 유한 정수여야 합니다`);
     assert.ok(actual >= 600 && actual <= 1000, `r=${String(sample)} 결과(${actual})가 [600, 1000] 범위를 벗어났습니다`);
     assert.equal(actual, expected, `r=${String(sample)} 기대값 불일치`);
+  }
+});
+
+test('R3-B1: 주문·취소 POST에서 미정의 rt_cd("PENDING" 등) 및 rt_cd==="1"과 접수 식별자(ODNO/KRX_FWDG_ORD_ORGNO/ORD_TMD 대소문자 무관) 공존 모순 응답은 모두 unknown으로 보존되어 새 ID 재송신을 차단하고 빈 output 대조군은 정상 거절을 유지한다', async (t) => {
+  const tradeDayMs = Date.parse('2026-12-03T10:20:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: tradeDayMs });
+
+  const ambiguousMutationCases: Array<{ name: string; payload: Record<string, unknown> }> = [
+    { name: 'rt_cd="PENDING" 미정의 문자열', payload: { rt_cd: 'PENDING', msg_cd: 'APBK0656', msg1: '접수 진행 중' } },
+    { name: 'rt_cd="2" 미정의 문자열', payload: { rt_cd: '2', msg_cd: 'APBK0656' } },
+    {
+      name: 'rt_cd="1" + ODNO & KRX_FWDG_ORD_ORGNO 공존',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: { ODNO: '0000123456', KRX_FWDG_ORD_ORGNO: '91252' } },
+    },
+    {
+      name: 'rt_cd="1" + ODNO 단독 공존',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: { ODNO: '0000123456' } },
+    },
+    {
+      name: 'rt_cd="1" + KRX_FWDG_ORD_ORGNO 단독 공존',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: { KRX_FWDG_ORD_ORGNO: '91252' } },
+    },
+    {
+      name: 'rt_cd="1" + 소문자 odno 공존',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: { odno: '0000123456' } },
+    },
+    {
+      name: 'rt_cd="1" + output1 배열 ord_tmd 공존',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output1: [{ ord_tmd: '102000' }] },
+    },
+    {
+      name: 'rt_cd="1" + 루트 krx_fwdg_ord_orgno 공존',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', krx_fwdg_ord_orgno: '91252' },
+    },
+  ];
+
+  for (const row of ambiguousMutationCases) {
+    let orderPosts = 0;
+    const client = new KisClient(
+      CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'tok-r3b1', expires_in: 86400 });
+        if (u.includes('order-cash')) {
+          orderPosts += 1;
+          return Response.json(row.payload);
+        }
+        if (u.includes('inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.includes('inquire-price')) return Response.json(SAMPLE_QUOTE);
+        if (u.includes('inquire-psbl-order')) {
+          return Response.json({
+            rt_cd: '0',
+            output: { nrcvb_buy_qty: '100', nrcvb_buy_amt: '10000000', ord_psbl_cash: '10000000' },
+          });
+        }
+        return Response.json({ rt_cd: '0', output1: [] });
+      },
+      0,
+      undefined,
+      () => tradeDayMs,
+    );
+
+    const store = new Store(':memory:');
+    try {
+      const broker = new PaperBroker(store, client);
+      const firstId = randomUUID();
+      const first = await broker.submit({
+        requestId: firstId,
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(first.status, 'unknown', `[${row.name}] 모순·미정의 응답은 반드시 unknown으로 기록되어야 합니다`);
+      assert.equal(orderPosts, 1);
+
+      await assert.rejects(
+        broker.submit({
+          requestId: randomUUID(),
+          code: '005930',
+          side: 'buy',
+          qty: 1,
+          price: 70_000,
+        }),
+        (err: unknown) => err instanceof PaperLocalRejectedError && /응답 불명|원장/.test(err.message),
+        `[${row.name}] 새 ID 매수 재송신이 차단되어야 합니다`,
+      );
+      assert.equal(orderPosts, 1, `[${row.name}] 주문 POST 합계는 정확히 1회여야 합니다`);
+    } finally {
+      store.close();
+    }
+
+    let cancelPosts = 0;
+    const cancelClient = new KisClient(
+      CREDS,
+      async (url) => {
+        if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok-cancel', expires_in: 86400 });
+        cancelPosts += 1;
+        return Response.json(row.payload);
+      },
+      0,
+    );
+    await assert.rejects(
+      cancelClient.cancelAll('0001', '12345', () => {}),
+      (err: unknown) => err instanceof KisFailure && !(err instanceof KisRejected) && err.kind === 'contract',
+      `[${row.name}] cancelAll에서도 KisRejected가 아닌 contract KisFailure여야 합니다`,
+    );
+    assert.equal(cancelPosts, 1);
+  }
+
+  // 대조군: rt_cd === '1', msg_cd 유효, output이 {} / null / 빈 문자열 필드만 있을 때는 정상 KisRejected 유지
+  for (const cleanOutput of [{}, null, { ODNO: '', KRX_FWDG_ORD_ORGNO: '   ', ORD_TMD: '' }] as const) {
+    let rejectPhase = true;
+    let posts = 0;
+    const ctrlClient = new KisClient(
+      CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'tok-ctrl', expires_in: 86400 });
+        if (u.includes('order-cash')) {
+          posts += 1;
+          if (rejectPhase) {
+            return Response.json({ rt_cd: '1', msg_cd: 'APBK0656', output: cleanOutput });
+          }
+          return Response.json({ rt_cd: '0', output: { ODNO: '0009', KRX_FWDG_ORD_ORGNO: '91252' } });
+        }
+        if (u.includes('inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.includes('inquire-price')) return Response.json(SAMPLE_QUOTE);
+        if (u.includes('inquire-psbl-order')) {
+          return Response.json({
+            rt_cd: '0',
+            output: { nrcvb_buy_qty: '100', nrcvb_buy_amt: '10000000', ord_psbl_cash: '10000000' },
+          });
+        }
+        return Response.json({ rt_cd: '0', output1: [] });
+      },
+      0,
+      undefined,
+      () => tradeDayMs,
+    );
+    const store = new Store(':memory:');
+    try {
+      const broker = new PaperBroker(store, ctrlClient);
+      const r1 = await broker.submit({
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(r1.status, 'rejected');
+      assert.equal(posts, 1);
+
+      rejectPhase = false;
+      const r2 = await broker.submit({
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(r2.status, 'accepted');
+      assert.equal(posts, 2);
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test('R3-M1: 빈 토큰 캐시 최초 발급 + 61초 단조 시각 지연 경계(초기 tokenP -> GET 401 -> 갱신 tokenP -> GET 503)에서도 단일 호출 총 HTTP 전송이 4회(MAX_TOTAL_READ_HTTP_TRANSMISSIONS=4)를 절대 초과하지 않으며 캐시 출발 5종 시퀀스도 그대로 통과한다', async () => {
+  assert.equal(MAX_TOTAL_READ_HTTP_TRANSMISSIONS, 4);
+
+  // 1) 빈 토큰 캐시 출발 + 0 / 61,000 / 122,000 / 183,000ms 단조 시각 진행:
+  //    초기 tokenP(1) -> GET 401(2) -> 갱신 tokenP(3) -> GET 503(4) 도달 시 5번째 GET 재시도를 차단!
+  for (const [endpoint, trId] of IDEMPOTENT_READ_ENDPOINTS) {
+    let monoMs = 0;
+    let tokenHttpCount = 0;
+    let getHttpCount = 0;
+    const coldClient = new KisClient(
+      CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) {
+          tokenHttpCount += 1;
+          const res = Response.json({ access_token: `cold-tok-${tokenHttpCount}`, expires_in: 86400 });
+          monoMs += 61_000; // 0 -> 61,000ms (첫 발급 직후), 61,000 -> 122,000ms (재발급 직후)
+          return res;
+        }
+        getHttpCount += 1;
+        if (getHttpCount === 1) {
+          // 61,000ms 시점 첫 GET -> 401 만료 응답
+          return new Response('', { status: 401 });
+        }
+        // 122,000 -> 183,000ms 경계 두 번째 GET -> 503 응답 (여기서 총 HTTP 4회 도달하므로 추가 재시도 금지!)
+        monoMs += 61_000;
+        return new Response('service unavailable', { status: 503 });
+      },
+      0,
+      undefined,
+      undefined,
+      { monotonicNow: () => monoMs, retryBackoffMinMs: 0, retryBackoffMaxMs: 0 },
+    );
+
+    const rawRequest = Reflect.get(coldClient, 'request') as (
+      path: string,
+      tr: string,
+      params: Record<string, string>,
+      post?: boolean,
+    ) => Promise<unknown>;
+
+    await assert.rejects(
+      rawRequest.call(coldClient, endpoint, trId, {}, false),
+      (err: unknown) => err instanceof KisFailure && err.httpStatus === 503,
+    );
+    assert.equal(tokenHttpCount, 2, `[${trId}] 초기 발급 1회 + 만료 갱신 1회 = 2회`);
+    assert.equal(getHttpCount, 2, `[${trId}] 4회 예산 도달로 3번째 GET(5번째 HTTP)은 차단되어야 합니다`);
+    assert.equal(tokenHttpCount + getHttpCount, MAX_TOTAL_READ_HTTP_TRANSMISSIONS);
+
+    // 역방향 빈 캐시 출발(초기 tokenP -> GET 503 -> GET 401) 역시 4회 예산 초과(tokenP+GET=5회) 전인 3회에서 즉시 종료!
+    let revMono = 0;
+    let revTokens = 0;
+    let revGets = 0;
+    const revColdClient = new KisClient(
+      CREDS,
+      async (url) => {
+        if (String(url).endsWith('/tokenP')) {
+          revTokens += 1;
+          revMono += 61_000;
+          return Response.json({ access_token: `rev-tok-${revTokens}`, expires_in: 86400 });
+        }
+        revGets += 1;
+        if (revGets === 1) return new Response('503 first', { status: 503 });
+        return new Response('', { status: 401 });
+      },
+      0,
+      undefined,
+      undefined,
+      { monotonicNow: () => revMono, retryBackoffMinMs: 0, retryBackoffMaxMs: 0 },
+    );
+    const revRawReq = Reflect.get(revColdClient, 'request') as typeof rawRequest;
+    await assert.rejects(revRawReq.call(revColdClient, endpoint, trId, {}, false));
+    assert.ok(revTokens + revGets <= MAX_TOTAL_READ_HTTP_TRANSMISSIONS, `[${trId}] 역방향 빈 캐시 합산 HTTP <= 4 보장`);
+    assert.equal(revTokens + revGets, 3);
+  }
+
+  // 2) 캐시 토큰 보유 상태에서 출발한 5종 시퀀스도 기존처럼 최대 4회 이내로 정확히 동작함을 재검증
+  const warmScenarios: Array<{
+    steps: Array<'401' | '503' | '200'>;
+    tokenFails?: boolean;
+    ok: boolean;
+    expectedTotalHttp: number;
+  }> = [
+    { steps: ['401', '503', '200'], ok: true, expectedTotalHttp: 4 },
+    { steps: ['503', '401', '200'], ok: true, expectedTotalHttp: 4 },
+    { steps: ['401', '503', '503'], ok: false, expectedTotalHttp: 4 },
+    { steps: ['503', '401', '503'], ok: false, expectedTotalHttp: 4 },
+    { steps: ['401'], tokenFails: true, ok: false, expectedTotalHttp: 2 },
+  ];
+  for (const sc of warmScenarios) {
+    let mono = 10_000;
+    let tokens = 0;
+    let gets = 0;
+    let armed = false;
+    const client = new KisClient(
+      CREDS,
+      async (url) => {
+        if (String(url).endsWith('/tokenP')) {
+          tokens += 1;
+          if (armed && sc.tokenFails) return new Response('down', { status: 503 });
+          return Response.json({ access_token: `warm-${tokens}`, expires_in: 86400 });
+        }
+        if (!armed) return Response.json(SAMPLE_QUOTE);
+        const step = sc.steps[gets] ?? '503';
+        gets += 1;
+        if (step === '401') return new Response('', { status: 401 });
+        if (step === '503') return new Response('down', { status: 503 });
+        return Response.json(SAMPLE_QUOTE);
+      },
+      0,
+      undefined,
+      undefined,
+      { monotonicNow: () => mono, retryBackoffMinMs: 0, retryBackoffMaxMs: 0 },
+    );
+    await client.quote('005930', true);
+    tokens = 0;
+    mono += 61_000;
+    armed = true;
+    if (sc.ok) {
+      await client.quote('005930', true);
+    } else {
+      await assert.rejects(client.quote('005930', true));
+    }
+    assert.equal(tokens + gets, sc.expectedTotalHttp);
+    assert.ok(tokens + gets <= MAX_TOTAL_READ_HTTP_TRANSMISSIONS);
+  }
+
+  assert.match(readFileSync('docs/INFISICAL.md', 'utf8'), /MAX_TOTAL_READ_HTTP_TRANSMISSIONS=4/);
+  assert.match(readFileSync('docs/architecture/workbench.md', 'utf8'), /MAX_TOTAL_READ_HTTP_TRANSMISSIONS=4/);
+  assert.match(readFileSync('scripts/pilot/checks.json', 'utf8'), /MAX_TOTAL_READ_HTTP_TRANSMISSIONS=4/);
+});
+
+test('R3-M2: 인증 경로(/oauth2/tokenP, /oauth2/Approval)는 미등록 error_code·msg_cd를 UNKNOWN_AUTH_ERROR로 치환해 에러·connection·로그 3곳 모두 원문 노출이 0회이며 공식 EGW 인증 코드는 정상 보존한다', async (t) => {
+  const UNREGISTERED_CODE = 'SYNTH_LEAK_CODE_999';
+  const logLines: string[] = [];
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    logLines.push(args.map(String).join(' '));
+  });
+  t.mock.method(console, 'error', (...args: unknown[]) => {
+    logLines.push(args.map(String).join(' '));
+  });
+
+  // 1) 미등록 코드(HTTP 400 error_code 및 HTTP 200 msg_cd) -> tokenP & Approval 양쪽 0회 노출 + UNKNOWN_AUTH_ERROR 치환
+  for (const statusAndBody of [
+    { status: 400, body: { error_code: UNREGISTERED_CODE, error_description: 'synthetic description' } },
+    { status: 200, body: { rt_cd: '1', msg_cd: UNREGISTERED_CODE, msg1: 'synthetic msg1' } },
+  ]) {
+    logLines.length = 0;
+    const tokenClient = new KisClient(
+      CREDS,
+      async () => Response.json(statusAndBody.body, { status: statusAndBody.status }),
+      0,
+    );
+    let tokenErr: unknown;
+    try {
+      await tokenClient.quote('005930', true);
+    } catch (err) {
+      tokenErr = err;
+    }
+    assert.ok(tokenErr instanceof KisFailure);
+    assert.equal(tokenErr.code, UNKNOWN_AUTH_ERROR_CODE);
+    assert.match(tokenErr.message, /UNKNOWN_AUTH_ERROR/);
+    assert.ok(!tokenErr.message.includes(UNREGISTERED_CODE), 'Error.message에 미등록 코드 원문 노출 금지');
+
+    const conn = tokenClient.connection();
+    assert.equal(conn.authentication.failure?.code, UNKNOWN_AUTH_ERROR_CODE);
+    assert.ok(!JSON.stringify(conn).includes(UNREGISTERED_CODE), 'connection().authentication.failure에 미등록 코드 노출 금지');
+
+    assert.ok(logLines.length >= 1);
+    for (const line of logLines) {
+      const parsed = JSON.parse(line) as { msgCode: string | null };
+      assert.equal(parsed.msgCode, UNKNOWN_AUTH_ERROR_CODE);
+      assert.ok(!line.includes(UNREGISTERED_CODE), '구조화 로그 msgCode에 미등록 코드 노출 금지');
+    }
+
+    logLines.length = 0;
+    const approvalClient = new KisClient(
+      CREDS,
+      async () => Response.json(statusAndBody.body, { status: statusAndBody.status }),
+      0,
+    );
+    let approvalErr: unknown;
+    try {
+      await approvalClient.issueApprovalKey();
+    } catch (err) {
+      approvalErr = err;
+    }
+    assert.ok(approvalErr instanceof KisFailure);
+    assert.equal(approvalErr.code, UNKNOWN_AUTH_ERROR_CODE);
+    assert.match(approvalErr.message, /UNKNOWN_AUTH_ERROR/);
+    assert.ok(!approvalErr.message.includes(UNREGISTERED_CODE));
+    for (const line of logLines) {
+      const parsed = JSON.parse(line) as { msgCode: string | null };
+      assert.equal(parsed.msgCode, UNKNOWN_AUTH_ERROR_CODE);
+      assert.ok(!line.includes(UNREGISTERED_CODE));
+    }
+  }
+
+  // 2) 대조군: 공식 KIS 인증 오류 코드(EGW00133, EGW00123, EGW00103)는 allowlist를 통과해 그대로 보존된다.
+  for (const officialCode of ['EGW00133', 'EGW00123', 'EGW00103'] as const) {
+    assert.equal(ALLOWED_KIS_AUTH_ERROR_CODES.has(officialCode), true);
+    logLines.length = 0;
+    const officialClient = new KisClient(
+      CREDS,
+      async () => Response.json({ error_code: officialCode, error_description: 'official' }, { status: 400 }),
+      0,
+    );
+    let caught: unknown;
+    try {
+      await officialClient.quote('005930', true);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof KisFailure);
+    assert.equal(caught.code, officialCode);
+    assert.equal(officialClient.connection().authentication.failure?.code, officialCode);
+    const parsedLog = JSON.parse(logLines[0]!) as { msgCode: string | null };
+    assert.equal(parsedLog.msgCode, officialCode);
+  }
+});
+
+test('R3-m1: 주문·취소 응답이 HTTP 201과 불완전 영수증을 반환할 때 오류 메타데이터 httpStatus에 실제 상태코드 201이 보존되고 원장은 unknown으로 유지된다', async (t) => {
+  const tradeDayMs = Date.parse('2026-12-03T10:30:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: tradeDayMs });
+
+  // 1) KisClient.submit 및 KisClient.cancelAll 직접 메타데이터 검증 (httpStatus === 201)
+  const directClient = new KisClient(
+    CREDS,
+    async (url) => {
+      if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok-201', expires_in: 86400 });
+      return Response.json({ rt_cd: '0', output: {} }, { status: 201 });
+    },
+    0,
+  );
+
+  await assert.rejects(
+    directClient.submit({ requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_000 }),
+    (err: unknown) => err instanceof KisFailure && err.kind === 'contract' && err.httpStatus === 201,
+  );
+  await assert.rejects(
+    directClient.cancelAll('0001', '12345', () => {}),
+    (err: unknown) => err instanceof KisFailure && err.kind === 'contract' && err.httpStatus === 201,
+  );
+
+  // 2) PaperBroker.submit 통합 원장 unknown 보존 및 새 ID 차단 확인
+  let orderPosts = 0;
+  const brokerClient = new KisClient(
+    CREDS,
+    async (url) => {
+      const u = String(url);
+      if (u.endsWith('/tokenP')) return Response.json({ access_token: 'tok-201-paper', expires_in: 86400 });
+      if (u.includes('order-cash')) {
+        orderPosts += 1;
+        return Response.json({ rt_cd: '0', output: {} }, { status: 201 });
+      }
+      if (u.includes('inquire-balance')) {
+        return Response.json({
+          rt_cd: '0',
+          output1: [],
+          output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000' }],
+        });
+      }
+      if (u.includes('inquire-price')) return Response.json(SAMPLE_QUOTE);
+      if (u.includes('inquire-psbl-order')) {
+        return Response.json({
+          rt_cd: '0',
+          output: { nrcvb_buy_qty: '100', nrcvb_buy_amt: '10000000', ord_psbl_cash: '10000000' },
+        });
+      }
+      return Response.json({ rt_cd: '0', output1: [] });
+    },
+    0,
+    undefined,
+    () => tradeDayMs,
+  );
+
+  const store = new Store(':memory:');
+  try {
+    const broker = new PaperBroker(store, brokerClient);
+    const saved = await broker.submit({
+      requestId: randomUUID(),
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+    });
+    assert.equal(saved.status, 'unknown');
+    assert.equal(orderPosts, 1);
+
+    await assert.rejects(
+      broker.submit({
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      }),
+      (err: unknown) => err instanceof PaperLocalRejectedError,
+    );
+    assert.equal(orderPosts, 1);
+  } finally {
+    store.close();
   }
 });
