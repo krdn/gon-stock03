@@ -2399,3 +2399,387 @@ test('R3-m1: 주문·취소 응답이 HTTP 201과 불완전 영수증을 반환�
     store.close();
   }
 });
+
+test('R4-B1: 주문·취소 확정 거절은 strict allowlist 구조를 만족할 때만 허용되며 중첩 output.receipt·대문자 OUTPUT·미지 키·비어있지 않은 output 값/배열은 모두 unknown으로 보존되어 새 ID 2차 주문을 차단한다', async (t) => {
+  const tradeDayMs = Date.parse('2026-12-03T10:40:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: tradeDayMs });
+
+  const disallowedStructures: Array<{ name: string; payload: Record<string, unknown> }> = [
+    {
+      name: 'output.receipt 중첩 객체',
+      payload: {
+        rt_cd: '1',
+        msg_cd: 'APBK0656',
+        output: { receipt: { ODNO: '0000123456', KRX_FWDG_ORD_ORGNO: '91252' } },
+      },
+    },
+    {
+      name: 'OUTPUT 대문자 최상위 키 + 영수증',
+      payload: {
+        rt_cd: '1',
+        msg_cd: 'APBK0656',
+        OUTPUT: { ODNO: '0000123456', KRX_FWDG_ORD_ORGNO: '91252' },
+      },
+    },
+    {
+      name: 'OUTPUT 대문자 최상위 빈 객체',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', OUTPUT: {} },
+    },
+    {
+      name: '미지 최상위 키 extra',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', extra: { foo: 'bar' } },
+    },
+    {
+      name: 'output 내 임의 비공백 문자열 프로퍼티',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: { unknown: '1' } },
+    },
+    {
+      name: 'output 내 숫자 프로퍼티',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: { seq: 0 } },
+    },
+    {
+      name: 'output 비어있지 않은 배열 [{}]',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: [{}] },
+    },
+    {
+      name: 'output 비어있지 않은 배열 [{ ODNO: "1" }]',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: [{ ODNO: '1' }] },
+    },
+    {
+      name: 'output 비공백 문자열 "raw"',
+      payload: { rt_cd: '1', msg_cd: 'APBK0656', output: 'raw' },
+    },
+  ];
+
+  for (const row of disallowedStructures) {
+    let orderPosts = 0;
+    const client = new KisClient(
+      CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'tok-r4b1', expires_in: 86400 });
+        if (u.includes('order-cash')) {
+          orderPosts += 1;
+          return Response.json(row.payload);
+        }
+        if (u.includes('inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.includes('inquire-price')) return Response.json(SAMPLE_QUOTE);
+        if (u.includes('inquire-psbl-order')) {
+          return Response.json({
+            rt_cd: '0',
+            output: { nrcvb_buy_qty: '100', nrcvb_buy_amt: '10000000', ord_psbl_cash: '10000000' },
+          });
+        }
+        return Response.json({ rt_cd: '0', output1: [] });
+      },
+      0,
+      undefined,
+      () => tradeDayMs,
+    );
+
+    const store = new Store(':memory:');
+    try {
+      const broker = new PaperBroker(store, client);
+      const firstId = randomUUID();
+      const first = await broker.submit({
+        requestId: firstId,
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(first.status, 'unknown', `[${row.name}] 미허용 구조는 반드시 unknown이어야 합니다`);
+      assert.equal(orderPosts, 1);
+
+      const dup = await broker.submit({
+        requestId: firstId,
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(dup.status, 'unknown');
+      assert.equal(orderPosts, 1);
+
+      await assert.rejects(
+        broker.submit({
+          requestId: randomUUID(),
+          code: '005930',
+          side: 'buy',
+          qty: 1,
+          price: 70_000,
+        }),
+        (err: unknown) => err instanceof PaperLocalRejectedError && /응답 불명|원장/.test(err.message),
+        `[${row.name}] 새 ID 매수 재송신이 차단되어야 합니다`,
+      );
+      assert.equal(orderPosts, 1, `[${row.name}] 주문 POST 합계는 1회여야 합니다`);
+    } finally {
+      store.close();
+    }
+
+    let cancelPosts = 0;
+    const cancelClient = new KisClient(
+      CREDS,
+      async (url) => {
+        if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok-cancel-r4', expires_in: 86400 });
+        cancelPosts += 1;
+        return Response.json(row.payload);
+      },
+      0,
+    );
+    await assert.rejects(
+      cancelClient.cancelAll('0001', '12345', () => {}),
+      (err: unknown) => err instanceof KisFailure && !(err instanceof KisRejected) && err.kind === 'contract',
+      `[${row.name}] cancelAll에서도 KisFailure(contract)여야 합니다`,
+    );
+    assert.equal(cancelPosts, 1);
+  }
+
+  // 대조군: 허용된 평면 빈 구조({ output: {} }, { output: { ODNO: '  ' } }, { output: [], output1: null, output2: '  ' })는 정상 KisRejected 유지
+  const allowedRejectionPayloads: Array<Record<string, unknown>> = [
+    { rt_cd: '1', msg_cd: 'APBK0656', msg1: '주문 가능 시간 아님', output: {} },
+    { rt_cd: '1', msg_cd: 'APBK0656', output: { ODNO: '  ', KRX_FWDG_ORD_ORGNO: '', ORD_TMD: null } },
+    { rt_cd: '1', msg_cd: 'APBK0656', output: [], output1: null, output2: '   ' },
+  ];
+  for (const allowedPayload of allowedRejectionPayloads) {
+    let rejectPhase = true;
+    let posts = 0;
+    const ctrlClient = new KisClient(
+      CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'tok-ok', expires_in: 86400 });
+        if (u.includes('order-cash')) {
+          posts += 1;
+          return rejectPhase
+            ? Response.json(allowedPayload)
+            : Response.json({ rt_cd: '0', output: { ODNO: '0011', KRX_FWDG_ORD_ORGNO: '91252' } });
+        }
+        if (u.includes('inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.includes('inquire-price')) return Response.json(SAMPLE_QUOTE);
+        if (u.includes('inquire-psbl-order')) {
+          return Response.json({
+            rt_cd: '0',
+            output: { nrcvb_buy_qty: '100', nrcvb_buy_amt: '10000000', ord_psbl_cash: '10000000' },
+          });
+        }
+        return Response.json({ rt_cd: '0', output1: [] });
+      },
+      0,
+      undefined,
+      () => tradeDayMs,
+    );
+    const store = new Store(':memory:');
+    try {
+      const broker = new PaperBroker(store, ctrlClient);
+      const r1 = await broker.submit({
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(r1.status, 'rejected');
+      assert.equal(posts, 1);
+
+      rejectPhase = false;
+      const r2 = await broker.submit({
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      assert.equal(r2.status, 'accepted');
+      assert.equal(posts, 2);
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test('R4-M1: ensureToken·refreshToken은 단일 단조 시계 읽기로 cache(0)·issued(1)·joined(1)을 확정해 만료 경계 시계 틱 점프 및 공유 합류 조건에서도 단일 조회의 총 HTTP 전송이 절대 4회를 넘지 않는다', async () => {
+  // 1) ensureToken 직접 검증: cache(httpCost=0, 시계 1회 읽기) / issued(httpCost=1) / joined(httpCost=1) / 예산 0 차단 / 실패 비용 차감
+  let clockReads = 0;
+  let directMono = 1_000;
+  let directTokenPosts = 0;
+  let releaseSharedAuth!: () => void;
+  const sharedAuthGate = new Promise<void>((r) => {
+    releaseSharedAuth = r;
+  });
+  let holdNextToken = true;
+
+  const unitClient = new KisClient(
+    CREDS,
+    async (url) => {
+      if (String(url).endsWith('/tokenP')) {
+        directTokenPosts += 1;
+        if (holdNextToken) {
+          holdNextToken = false;
+          await sharedAuthGate;
+        }
+        return Response.json({ access_token: `unit-tok-${directTokenPosts}`, expires_in: 120 });
+      }
+      return Response.json(SAMPLE_QUOTE);
+    },
+    0,
+    undefined,
+    undefined,
+    {
+      monotonicNow: () => {
+        clockReads += 1;
+        return directMono;
+      },
+    },
+  );
+
+  // 예산 0으로 호출 시 발급 시작 0회로 즉시 거부
+  await assert.rejects(unitClient.ensureToken({ remainingHttpBudget: 0 }));
+  assert.equal(directTokenPosts, 0);
+
+  // 첫 호출자(issued, httpCost=1) + 동시 합류 호출자(joined, httpCost=1)
+  const pIssued = unitClient.ensureToken({ remainingHttpBudget: 2 });
+  const pJoined = unitClient.ensureToken({ remainingHttpBudget: 2 });
+  await new Promise((r) => setImmediate(r));
+  // 진행 중 공유 발급이 있어도 남은 예산 0인 호출자는 합류하지 않고 즉시 거부
+  await assert.rejects(unitClient.ensureToken({ remainingHttpBudget: 0 }));
+  releaseSharedAuth();
+
+  const [resIssued, resJoined] = await Promise.all([pIssued, pJoined]);
+  assert.deepEqual(resIssued, { token: 'unit-tok-1', source: 'issued', httpCost: 1 });
+  assert.deepEqual(resJoined, { token: 'unit-tok-1', source: 'joined', httpCost: 1 });
+  assert.equal(directTokenPosts, 1);
+
+  // 캐시 적중 시 monotonicNow를 정확히 1회만 읽고 { source: 'cache', httpCost: 0 } 반환
+  clockReads = 0;
+  const resCached = await unitClient.ensureToken({ remainingHttpBudget: 0 });
+  assert.deepEqual(resCached, { token: 'unit-tok-1', source: 'cache', httpCost: 0 });
+  assert.equal(clockReads, 1, '캐시 유효 판정은 단조 시계를 단 1회만 읽어야 합니다');
+
+  // 2) R4-M1 핵심 재현: 캐시된 토큰의 만료 직전(60,999ms) -> 직후(61,001ms) 시계 스텝 경계 + 61s 간격 + 401·503·200
+  //    어떤 오프셋에서 만료 경계를 넘더라도 quote('005930', true) 단일 호출의 총 HTTP 전송은 절대 4회를 초과하지 않는다!
+  for (const expiryStepCallIndex of [1, 2, 3, 4] as const) {
+    let monoValue = 1_000;
+    let readCounter = 0;
+    let adversarialPhase = false;
+    let tokenCalls = 0;
+    let getCalls = 0;
+
+    const seamClient = new KisClient(
+      CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) {
+          tokenCalls += 1;
+          if (adversarialPhase) {
+            monoValue += 61_000;
+          }
+          return Response.json({ access_token: `seam-tok-${tokenCalls}`, expires_in: 120 }); // lifetimeMs = 60,000ms
+        }
+        getCalls += 1;
+        if (!adversarialPhase) {
+          return Response.json(SAMPLE_QUOTE);
+        }
+        monoValue += 61_000;
+        if (getCalls === 1) return new Response('', { status: 401 });
+        if (getCalls === 2) return new Response('transient 503', { status: 503 });
+        return Response.json(SAMPLE_QUOTE);
+      },
+      0,
+      undefined,
+      undefined,
+      {
+        monotonicNow: () => {
+          if (!adversarialPhase) return monoValue;
+          readCounter += 1;
+          // 지정된 호출 순번 직전까지는 만료 1ms 전(60,999), 해당 순번부터 만료 1ms 후(61,001+)로 점프!
+          if (readCounter < expiryStepCallIndex) {
+            return 60_999;
+          }
+          if (monoValue < 61_001) {
+            monoValue = 61_001;
+          }
+          return monoValue;
+        },
+        retryBackoffMinMs: 0,
+        retryBackoffMaxMs: 0,
+      },
+    );
+
+    // 캐시 토큰 준비 (untilMono = 1_000 + 60_000 = 61_000)
+    await seamClient.quote('005930', true);
+    assert.equal(tokenCalls, 1);
+    tokenCalls = 0;
+    getCalls = 0;
+    adversarialPhase = true;
+
+    try {
+      await seamClient.quote('005930', true);
+    } catch {
+      // 예산 4회 도달로 503에서 중단된 경우도 정상(핵심 불변식은 총 HTTP <= 4!)
+    }
+
+    const totalHttp = tokenCalls + getCalls;
+    assert.ok(
+      totalHttp <= MAX_TOTAL_READ_HTTP_TRANSMISSIONS,
+      `[stepIdx=${expiryStepCallIndex}] 단일 quote 호출의 총 HTTP 전송(${totalHttp} = tokenP ${tokenCalls} + GET ${getCalls})이 4회를 초과했습니다!`,
+    );
+  }
+
+  // 3) 갱신 경로(refreshToken) 경계 및 공유 발급 합류(joined)에서도 총 HTTP <= 4 엄수 확인
+  let joinMono = 1_000;
+  let joinTokenCalls = 0;
+  let joinGetCalls = 0;
+  let releaseBgToken!: () => void;
+  const bgTokenGate = new Promise<void>((r) => {
+    releaseBgToken = r;
+  });
+  let holdBgToken = false;
+
+  const joinClient = new KisClient(
+    CREDS,
+    async (url) => {
+      if (String(url).endsWith('/tokenP')) {
+        joinTokenCalls += 1;
+        if (holdBgToken) {
+          holdBgToken = false;
+          await bgTokenGate;
+        }
+        joinMono += 61_000;
+        return Response.json({ access_token: `jtok-${joinTokenCalls}`, expires_in: 86400 });
+      }
+      joinGetCalls += 1;
+      if (joinGetCalls === 1) return new Response('503 first', { status: 503 });
+      return new Response('', { status: 401 });
+    },
+    0,
+    undefined,
+    undefined,
+    { monotonicNow: () => joinMono, retryBackoffMinMs: 0, retryBackoffMaxMs: 0 },
+  );
+
+  // 배경 호출이 tokenP(1)를 시작한 상태에서 대상 quote가 합류(joined, httpCost=1) -> GET 503(2) -> GET 401(3)
+  // 이 시점에 남은 예산이 1이므로 갱신 tokenP + 재조회 GET(2회 필요)을 시작하지 않고 총 HTTP 3회(<= 4)로 종료해야 함!
+  holdBgToken = true;
+  const bgEnsure = joinClient.ensureToken();
+  await new Promise((r) => setImmediate(r));
+  const targetQuote = joinClient.quote('005930', true);
+  releaseBgToken();
+  await bgEnsure;
+  await assert.rejects(targetQuote);
+  assert.equal(joinTokenCalls, 1, '예산 부족 시 갱신 tokenP가 추가 호출되면 안 됩니다');
+  assert.equal(joinGetCalls, 2);
+  assert.ok(joinTokenCalls + joinGetCalls <= MAX_TOTAL_READ_HTTP_TRANSMISSIONS);
+});

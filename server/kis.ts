@@ -184,47 +184,80 @@ export const ALLOWED_KIS_AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
   'EGW00300',
 ]);
 export const UNKNOWN_AUTH_ERROR_CODE = 'UNKNOWN_AUTH_ERROR';
-const ORDER_RECEIPT_EVIDENCE_LOWER_KEYS = new Set([
-  'odno',
-  'krx_fwdg_ord_orgno',
-  'ord_tmd',
+const ALLOWED_ORDER_REJECTION_TOP_KEYS: ReadonlySet<string> = new Set([
+  'rt_cd',
+  'msg_cd',
+  'msg1',
+  'output',
+  'output1',
+  'output2',
 ]);
 const MAX_SUMMARY_LENGTH = 160;
 
-/**
- * 주문·정정취소 거절 응답 본문에 접수 식별자(`ODNO`, `KRX_FWDG_ORD_ORGNO`, `ORD_TMD` 등 대소문자 무관)가
- * 공존하는 모순 상태인지 판정한다(R3-B1).
- */
-function hasContradictoryOrderReceiptEvidence(body: Record<string, unknown>): boolean {
-  const hasEvidenceInRecord = (rec: Record<string, unknown>): boolean => {
-    for (const [k, v] of Object.entries(rec)) {
-      if (!ORDER_RECEIPT_EVIDENCE_LOWER_KEYS.has(k.toLowerCase())) continue;
-      if (v === undefined || v === null) continue;
-      if (typeof v === 'string' && v.trim().length === 0) continue;
-      return true;
-    }
+/** 토큰 취득 결과 및 해당 취득이 소비한 실제 HTTP 전송 비용(R4-M1). */
+export interface KisTokenAcquisition {
+  readonly token: string;
+  readonly source: 'cache' | 'issued' | 'joined';
+  readonly httpCost: 0 | 1;
+}
+
+class KisHttpBudgetExhaustedError extends Error {
+  constructor() {
+    super('KIS 모의 읽기 요청의 총 HTTP 전송 예산 상한에 도달했습니다.');
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isEmptyOrderRejectionOutputField(container: unknown): boolean {
+  if (container === undefined || container === null) return true;
+  if (typeof container === 'string') return container.trim().length === 0;
+  if (Array.isArray(container)) return container.length === 0;
+  if (!isPlainRecord(container)) return false;
+  for (const key of Reflect.ownKeys(container)) {
+    if (typeof key !== 'string') return false;
+    const val = container[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'string' && val.trim().length === 0) continue;
     return false;
-  };
-  if (hasEvidenceInRecord(body)) return true;
-  for (const containerKey of ['output', 'output1', 'output2'] as const) {
-    if (!(containerKey in body)) continue;
-    const container = body[containerKey];
-    if (container === undefined || container === null) continue;
-    if (Array.isArray(container)) {
-      for (const item of container) {
-        if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
-          if (hasEvidenceInRecord(item as Record<string, unknown>)) return true;
-        } else if (item !== undefined && item !== null) {
-          return true;
-        }
-      }
-    } else if (typeof container === 'object') {
-      if (hasEvidenceInRecord(container as Record<string, unknown>)) return true;
-    } else if (typeof container !== 'string' || container.trim().length > 0) {
-      return true;
+  }
+  return true;
+}
+
+/**
+ * 주문·정정취소(비인증 POST) 응답이 확정 거절(`KisRejected`)로 인정되기 위한 strict allowlist 구조 검증(R4-B1).
+ * - plain object이며 최상위 own key가 허용 메타 집합(`rt_cd`, `msg_cd`, `msg1`, `output`, `output1`, `output2`)에만 속해야 한다(`OUTPUT`·미지 키 거부).
+ * - `rt_cd === '1'`, `msg_cd`는 비어있지 않은 유효 코드 문자열, `msg1`은 `undefined`/`null`/문자열이어야 한다.
+ * - `output`, `output1`, `output2`는 존재할 때 `undefined`/`null`/공백 문자열/빈 배열 `[]`/모든 프로퍼티 값이 비어있는 1단계 평면 plain object만 허용한다.
+ */
+function isValidOrderMutationRejectionBody(body: unknown): body is Record<string, unknown> {
+  if (!isPlainRecord(body)) return false;
+  for (const key of Reflect.ownKeys(body)) {
+    if (typeof key !== 'string' || !ALLOWED_ORDER_REJECTION_TOP_KEYS.has(key)) {
+      return false;
     }
   }
-  return false;
+  if (body.rt_cd !== '1') return false;
+  if (
+    typeof body.msg_cd !== 'string' ||
+    body.msg_cd.trim().length === 0 ||
+    !/^[A-Za-z0-9_-]{1,30}$/.test(body.msg_cd.trim())
+  ) {
+    return false;
+  }
+  if (body.msg1 !== undefined && body.msg1 !== null && typeof body.msg1 !== 'string') {
+    return false;
+  }
+  for (const outKey of ['output', 'output1', 'output2'] as const) {
+    if (outKey in body && !isEmptyOrderRejectionOutputField(body[outKey])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -1421,17 +1454,18 @@ export class KisClient {
       const rawRtCd = body.rt_cd;
       const rawMsgCd = body.msg_cd;
       const rawMsg1 = body.msg1;
-      // KIS 공식 실패 결과 코드('1')만 확정 업무 거절 후보로 인정하며, 'PENDING' 등 미정의 문자열과
-      // 주문·취소 응답 내 접수 식별자(ODNO/KRX_FWDG_ORD_ORGNO/ORD_TMD 등) 공존 모순은 모두 계약 오류(unknown)로 보존한다(R3-B1).
+      // 주문·취소 POST는 strict allowlist 구조 검증을 통과한 경우에만 KisRejected로 인정하고,
+      // 그 외 모든 미지 키·중첩 구조·모순 응답은 계약 오류(KisFailure -> 원장 unknown)로 보존한다(R4-B1).
       const validRtCd = rawRtCd === '1';
       const validMsgCd =
         typeof rawMsgCd === 'string' &&
         rawMsgCd.trim().length > 0 &&
         /^[A-Za-z0-9_-]{1,30}$/.test(rawMsgCd.trim());
       const validMsg1 = rawMsg1 === undefined || rawMsg1 === null || typeof rawMsg1 === 'string';
-      const contradictoryReceipt =
-        isOrderMutationEndpoint && hasContradictoryOrderReceiptEvidence(body);
-      if (!validRtCd || !validMsgCd || !validMsg1 || contradictoryReceipt) {
+      const validRejectionContract = isOrderMutationEndpoint
+        ? isValidOrderMutationRejectionBody(data)
+        : validRtCd && validMsgCd && validMsg1;
+      if (!validRejectionContract) {
         this.logKisError({
           trId: requestTrId,
           endpoint,
@@ -1557,16 +1591,32 @@ export class KisClient {
     }
     const lease = this.acquireSlotLease(priority, signal);
     try {
-      const initialNeedsTokenHttp = !this.hasValidCachedToken();
-      let token: string;
-      try { token = await within(this.accessToken(signal), signal); }
-      catch (error) { if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.'); throw error; }
       const method = post ? 'POST' : 'GET';
       const canRetryIdempotentGet = !post && isRetryableIdempotentGet(method, path, safeTr);
-      // 업무 GET 시도 상한은 MAX_TOTAL_READ_ATTEMPTS(3회), 빈 캐시 최초 tokenP 발급·업무 GET·만료 재발급 tokenP를
-      // 모두 합산한 단일 읽기 호출의 총 HTTP 전송 예산은 MAX_TOTAL_READ_HTTP_TRANSMISSIONS(4회)를 절대 넘지 않는다(R3-M1).
+      // 업무 GET 시도 상한은 MAX_TOTAL_READ_ATTEMPTS(3회), 최초 tokenP 취득·업무 GET·만료 갱신 tokenP를 모두 합산한
+      // 단일 읽기 호출의 총 HTTP 전송 예산은 MAX_TOTAL_READ_HTTP_TRANSMISSIONS(4회)며,
+      // 오직 ensureToken/refreshToken이 단일 시계 판정으로 반환한 실제 httpCost로만 차감한다(R4-M1).
       const maxTotalAttempts = post ? 1 : MAX_TOTAL_READ_ATTEMPTS;
-      let httpTransmissions = initialNeedsTokenHttp ? 1 : 0;
+      let remainingHttpBudget = post ? Number.POSITIVE_INFINITY : MAX_TOTAL_READ_HTTP_TRANSMISSIONS;
+
+      let token: string;
+      let committedAuthFailureCost: 0 | 1 = 0;
+      try {
+        const initialAuth = await this.ensureToken({
+          signal,
+          remainingHttpBudget,
+          onHttpCommitted: (cost) => {
+            committedAuthFailureCost = cost;
+          },
+        });
+        remainingHttpBudget -= initialAuth.httpCost;
+        token = initialAuth.token;
+      } catch (error) {
+        remainingHttpBudget -= committedAuthFailureCost;
+        if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.');
+        throw error;
+      }
+
       let authRetries = 0;
       let transientRetries = 0;
       let attempt = 0;
@@ -1577,9 +1627,9 @@ export class KisClient {
         ...(post ? { body: JSON.stringify(params) } : {}),
       }, beforeSend, signal, currentAttempt, priority, lease);
 
-      while (attempt < maxTotalAttempts && (post || httpTransmissions < MAX_TOTAL_READ_HTTP_TRANSMISSIONS)) {
+      while (attempt < maxTotalAttempts && remainingHttpBudget >= 1) {
         attempt += 1;
-        httpTransmissions += 1;
+        remainingHttpBudget -= 1;
         try {
           return await send(token, attempt);
         } catch (error) {
@@ -1587,31 +1637,32 @@ export class KisClient {
           if (post) throw error;
 
           if (canRetryIdempotentGet && error instanceof KisAuthExpired) {
-            if (this.token?.value === token) {
-              const { detail: _omitDetail, ...expiredFailure } = safeFailure(error);
-              this.token = undefined;
-              this.authError = error;
-              this.accountState.authentication = {
-                ...this.accountState.authentication,
-                phase: 'expired',
-                failure: expiredFailure,
-              };
-            }
-            const renewalNeedsTokenHttp = !this.hasValidCachedToken();
-            const requiredHttpForAuthReplay = (renewalNeedsTokenHttp ? 1 : 0) + 1;
-            if (
-              authRetries >= 1 ||
-              attempt >= maxTotalAttempts ||
-              httpTransmissions + requiredHttpForAuthReplay > MAX_TOTAL_READ_HTTP_TRANSMISSIONS ||
-              signal?.aborted
-            ) {
+            if (authRetries >= 1 || attempt >= maxTotalAttempts || remainingHttpBudget < 1 || signal?.aborted) {
+              if (this.token?.value === token) {
+                this.invalidateExpiredToken(token, error);
+              }
               throw error;
             }
             authRetries += 1;
-            if (renewalNeedsTokenHttp) {
-              httpTransmissions += 1;
+            let renewalCommittedCost: 0 | 1 = 0;
+            try {
+              // 재조회 GET 1회분 예산을 남겨둔 나머지 예산(remainingHttpBudget - 1) 안에서만 신규/합류 tokenP를 허용한다.
+              const refreshed = await this.refreshToken(token, error, {
+                signal,
+                remainingHttpBudget: remainingHttpBudget - 1,
+                onHttpCommitted: (cost) => {
+                  renewalCommittedCost = cost;
+                },
+              });
+              remainingHttpBudget -= refreshed.httpCost;
+              token = refreshed.token;
+            } catch (refreshErr) {
+              remainingHttpBudget -= renewalCommittedCost;
+              if (refreshErr instanceof KisHttpBudgetExhaustedError) {
+                throw error;
+              }
+              throw refreshErr;
             }
-            token = await within(this.accessToken(signal), signal);
             continue;
           }
 
@@ -1619,7 +1670,7 @@ export class KisClient {
             canRetryIdempotentGet &&
             transientRetries < 1 &&
             attempt < maxTotalAttempts &&
-            httpTransmissions + 1 <= MAX_TOTAL_READ_HTTP_TRANSMISSIONS &&
+            remainingHttpBudget >= 1 &&
             !signal?.aborted &&
             isRetryableReadFailure(error)
           ) {
@@ -2289,27 +2340,63 @@ export class KisClient {
     return within(this.approvalInFlight, options?.signal);
   }
 
-  private hasValidCachedToken(): boolean {
-    if (!this.token) return false;
-    return typeof this.token.untilMono === 'number'
-      ? this.token.untilMono > this.monotonicNow()
-      : this.token.until > Date.now();
+  private invalidateExpiredToken(failedToken: string, error: KisAuthExpired): void {
+    if (this.token?.value === failedToken) {
+      const { detail: _omitDetail, ...expiredFailure } = safeFailure(error);
+      this.token = undefined;
+      this.authError = error;
+      this.accountState.authentication = {
+        ...this.accountState.authentication,
+        phase: 'expired',
+        failure: expiredFailure,
+      };
+    }
   }
 
-  private async accessToken(signal?: AbortSignal): Promise<string> {
+  /**
+   * 단조 시계를 **단 1회** 읽어 캐시 재사용(`cache`, 비용 0), 진행 중 공유 발급 합류(`joined`, 비용 1),
+   * 신규 발급 개시(`issued`, 비용 1)를 원자적으로 확정하고 실제 HTTP 비용을 반환한다(R4-M1).
+   */
+  async ensureToken(options?: {
+    signal?: AbortSignal;
+    remainingHttpBudget?: number;
+    onHttpCommitted?: (cost: 1, source: 'issued' | 'joined') => void;
+  }): Promise<KisTokenAcquisition> {
+    const signal = options?.signal;
     signal?.throwIfAborted();
-    if (!this.configured()) throw new KisFailure('KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.', this.injection().phase === 'missing' ? 'missing' : 'invalid');
-    if (this.token && this.hasValidCachedToken()) return this.token.value;
-    if (!this.auth) {
-      if (this.monotonicNow() < this.nextAuthAtMono) {
+    if (!this.configured()) {
+      throw new KisFailure(
+        'KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.',
+        this.injection().phase === 'missing' ? 'missing' : 'invalid',
+      );
+    }
+    const nowMono = this.monotonicNow();
+    const cached = this.token;
+    const isCachedValid = cached
+      ? typeof cached.untilMono === 'number'
+        ? cached.untilMono > nowMono
+        : cached.until > Date.now()
+      : false;
+    if (cached && isCachedValid) {
+      return { token: cached.value, source: 'cache', httpCost: 0 };
+    }
+    if (options?.remainingHttpBudget !== undefined && options.remainingHttpBudget <= 0) {
+      throw new KisHttpBudgetExhaustedError();
+    }
+    let source: 'issued' | 'joined';
+    if (this.auth) {
+      source = 'joined';
+    } else {
+      if (nowMono < this.nextAuthAtMono) {
         throw this.authError ?? new KisFailure('KIS 인증 갱신 대기 중입니다. 1분 후 다시 확인하세요.', 'rate-limit');
       }
+      source = 'issued';
       this.accountState.authentication = { ...this.accountState.authentication, phase: 'loading', failure: null };
       let pendingAuth!: Promise<string>;
       pendingAuth = (async () => {
         try {
           // 공유 인증 발급은 개별 호출자 signal과 분리하고 자체 전송 타임아웃(requestSeconds)만 적용한다(M1).
-          const { data } = await this.sendAuthToken(
+          const { response, data } = await this.sendAuthToken(
             '/oauth2/tokenP',
             {
               method: 'POST',
@@ -2326,11 +2413,19 @@ export class KisClient {
             undefined,
           );
           const parsed = z.object({ access_token: z.string().min(1), expires_in: z.number().positive() }).safeParse(data);
-          if (!parsed.success) throw new KisFailure('KIS 모의 토큰 발급 응답 계약을 확인할 수 없습니다.', 'contract');
+          if (!parsed.success) {
+            throw new KisFailure('KIS 모의 토큰 발급 응답 계약을 확인할 수 없습니다.', 'contract', {
+              httpStatus: response.status,
+              endpoint: '/oauth2/tokenP',
+            });
+          }
           const lifetimeMs = Math.max(0, parsed.data.expires_in - 60) * 1000;
           const validUntil = new Date(Date.now() + lifetimeMs);
           if (!Number.isFinite(lifetimeMs) || !Number.isFinite(validUntil.getTime())) {
-            throw new KisFailure('KIS 모의 토큰 유효기간을 확인할 수 없습니다.', 'contract');
+            throw new KisFailure('KIS 모의 토큰 유효기간을 확인할 수 없습니다.', 'contract', {
+              httpStatus: response.status,
+              endpoint: '/oauth2/tokenP',
+            });
           }
           const untilMono = this.monotonicNow() + lifetimeMs;
           this.token = { value: parsed.data.access_token, until: validUntil.getTime(), untilMono };
@@ -2361,7 +2456,30 @@ export class KisClient {
       pendingAuth.catch(() => {});
       this.auth = pendingAuth;
     }
-    return within(this.auth, signal);
+    options?.onHttpCommitted?.(1, source);
+    const tokenValue = await within(this.auth, signal);
+    return { token: tokenValue, source, httpCost: 1 };
+  }
+
+  /**
+   * 만료된 토큰을 무효화한 뒤 단일 시계 판정 `ensureToken`을 호출하여 갱신·합류·캐시 재사용 비용을 확정한다(R4-M1).
+   */
+  async refreshToken(
+    failedToken: string,
+    expiredError: KisAuthExpired,
+    options?: {
+      signal?: AbortSignal;
+      remainingHttpBudget?: number;
+      onHttpCommitted?: (cost: 1, source: 'issued' | 'joined') => void;
+    },
+  ): Promise<KisTokenAcquisition> {
+    this.invalidateExpiredToken(failedToken, expiredError);
+    return this.ensureToken(options);
+  }
+
+  private async accessToken(signal?: AbortSignal): Promise<string> {
+    const acquired = await this.ensureToken({ signal });
+    return acquired.token;
   }
   connection(): ConnectionState {
     const status = freshness(this.accountState.status);
