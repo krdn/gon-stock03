@@ -84,6 +84,9 @@ const initial = (): RealtimeStatus => ({ phase: 'stopped', required: false, orde
 // Reconciliation evidence carries cumulative execution amount. A limit or market
 // order's submitted price is not its fill price.
 function filledAmount(store: Store, order: PaperOrder) {
+  if (typeof order.fillAmount === 'number' && Number.isSafeInteger(order.fillAmount) && order.fillAmount > 0) {
+    return order.fillAmount;
+  }
   const normalize = (id?: string) => id?.replace(/^0+(?=\d)/, '');
   for (const audit of store.paperAudit(order.requestId).reverse()) {
     const rows = audit.evidence?.orders.filter(row => order.brokerId && normalize(row.brokerId) === normalize(order.brokerId)
@@ -952,7 +955,7 @@ export class Realtime {
     });
   }
   private dailyDecision(strategy: Strategy, day: string, event: string): Pick<StrategyEvaluation, 'signal' | 'reason'> & { signalBarDate?: string } {
-    const orders = this.store.paperOrders().filter(o => o.code === strategy.code);
+    const orders = this.store.paperOrdersAll().filter(o => o.code === strategy.code);
     const revision = strategy.revision ?? 1;
     if (orders.some(o => o.tradeDate === day && o.strategy?.id === strategy.id && o.strategy.revision === revision && o.status !== 'rejected')
       || strategy.evaluations?.some(e => e.revision === revision && e.event === event && ['sending','accepted','unknown'].includes(e.status)))

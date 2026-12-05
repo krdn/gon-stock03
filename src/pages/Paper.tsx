@@ -78,6 +78,8 @@ type Recovery = {
   evidenceId: string;
   evidence: { observedAt: string; tradeDate: string };
   candidates: BrokerOrder[];
+  manualResolutionRequired?: boolean;
+  message?: string;
 };
 type SettingsInput = { code: string; side: 'buy' | 'sell'; qty: string; price: string };
 const inputPrefix = 'paper-settings-input:';
@@ -226,6 +228,9 @@ function PaperForm() {
   const [storageError, setStorageError] = useState(false);
   const [recovery, setRecovery] = useState<Recovery | null>(null);
   const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const [recoveryResolution, setRecoveryResolution] = useState<'cancelled' | 'rejected'>('cancelled');
+  const [recoveryReason, setRecoveryReason] = useState('');
+  const [recoveryOrgInput, setRecoveryOrgInput] = useState('01234');
   const [cancelInfo, setCancelInfo] = useState<PaperCancellation | null>(null);
   const [approval, setApproval] = useState<
     Extract<NonNullable<ReturnType<typeof paperLedgerSchema.parse>['minimumRun']>, { active: true }> | null
@@ -507,9 +512,16 @@ function PaperForm() {
   async function inspect(id: string) {
     setRecovery(null);
     setRecoveryConfirmed(false);
+    setRecoveryReason('');
     setRecoveryMessage('복구 후보 조회 중…');
     try {
-      setRecovery(await act<Recovery>('kis/recovery/inspect', { id }));
+      const inspected = await act<Recovery>('kis/recovery/inspect', { id });
+      setRecovery(inspected);
+      if (inspected.candidates[0]?.organization) {
+        setRecoveryOrgInput(inspected.candidates[0].organization);
+      } else if (inspected.order.organization) {
+        setRecoveryOrgInput(inspected.order.organization);
+      }
       setRecoveryMessage('');
     } catch {
       setRecoveryMessage('복구 후보 조회 실패 · 불명 상태를 유지합니다. 다시 조회하세요.');
@@ -517,25 +529,42 @@ function PaperForm() {
   }
 
   async function recover() {
-    if (!recovery || !recoveryConfirmed || recovery.candidates.length !== 1 || submitting.current || busy || !available) {
+    if (!recovery || !recoveryConfirmed || submitting.current || busy || !available) {
+      return;
+    }
+    const isManualResolution = Boolean(
+      recovery.manualResolutionRequired &&
+        recovery.order.brokerId &&
+        recovery.candidates.length === 1,
+    );
+    if (recovery.candidates.length !== 1) {
+      return;
+    }
+    if (isManualResolution && recoveryReason.trim().length < 2) {
       return;
     }
     submitting.current = true;
     setRecoveryMessage('선택 주문을 대조하고 있습니다.');
     try {
       const candidate = recovery.candidates[0];
+      const brokerId = candidate?.brokerId ?? recovery.order.brokerId!;
+      const organization = candidate?.organization ?? recovery.order.organization ?? recoveryOrgInput.trim();
       const result = await act<{ order: PaperOrder }>('kis/recovery/confirm', {
         id: recovery.order.requestId,
         evidenceId: recovery.evidenceId,
-        brokerId: candidate.brokerId,
-        organization: candidate.organization,
+        brokerId,
+        organization,
         confirmed: true,
+        ...(isManualResolution
+          ? { resolution: recoveryResolution, reason: recoveryReason.trim() }
+          : {}),
       });
       paperLedgerSchema.parse({ orders: [result.order] });
       setOrders(old => old.map(o => (o.requestId === result.order.requestId ? result.order : o)));
       invalidateAuditIfOpen(result.order.requestId);
       setRecovery(null);
       setRecoveryConfirmed(false);
+      setRecoveryReason('');
       setRecoveryMessage('');
       ledgerHeading.current?.focus();
     } catch {
@@ -1969,6 +1998,16 @@ function PaperForm() {
                                   불명 복구 조회
                                 </button>
                               )}
+                              {o.status === 'unknown' && Boolean(o.brokerId) && (
+                                <button
+                                  type="button"
+                                  className="button small secondary"
+                                  disabled={!available || busy}
+                                  onClick={() => void inspect(o.requestId)}
+                                >
+                                  수동 종결 복구
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="button small secondary paper-audit-btn"
@@ -2153,7 +2192,51 @@ function PaperForm() {
               {c.qty}주 × {c.orderType === 'market' ? '시장가' : `${won(c.price)}원`} · 체결 {c.filled} / 잔량 {c.remaining}
             </p>
           ))}
-          {recovery.candidates.length === 1 ? (
+          {recovery.manualResolutionRequired && recovery.order.brokerId && recovery.candidates.length === 1 ? (
+            <div className="paper-manual-recovery-fields">
+              <p role="status">
+                {recovery.message ?? '잔량 0·취소 근거 미비 불명 주문입니다. KIS 앱 대조 결과를 입력해 확정하세요.'}
+              </p>
+              <label className="field">
+                <span>확정 종결 상태</span>
+                <select
+                  value={recoveryResolution}
+                  onChange={e => setRecoveryResolution(e.target.value as 'cancelled' | 'rejected')}
+                >
+                  <option value="cancelled">취소 종결 (cancelled)</option>
+                  <option value="rejected">거부 종결 (rejected)</option>
+                </select>
+              </label>
+              {!recovery.candidates[0]?.organization && !recovery.order.organization && (
+                <label className="field">
+                  <span>조직번호 (1~5자리 숫자)</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={recoveryOrgInput}
+                    onChange={e => setRecoveryOrgInput(e.target.value)}
+                  />
+                </label>
+              )}
+              <label className="field">
+                <span>브로커 HTS·앱 대조 사유 메모</span>
+                <input
+                  type="text"
+                  placeholder="예: KIS 모의 앱에서 잔량 2주 취소 완료 직접 대조 확인"
+                  value={recoveryReason}
+                  onChange={e => setRecoveryReason(e.target.value)}
+                />
+              </label>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={recoveryConfirmed}
+                  onChange={e => setRecoveryConfirmed(e.target.checked)}
+                />
+                KIS 모의 앱·HTS에서 위 확정 상태와 잔량 0 종결을 직접 확인했습니다
+              </label>
+            </div>
+          ) : recovery.candidates.length === 1 ? (
             <label className="check-row">
               <input
                 type="checkbox"
@@ -2167,10 +2250,17 @@ function PaperForm() {
           )}
           <button
             className="button secondary"
-            disabled={!available || busy || !recoveryConfirmed || recovery.candidates.length !== 1}
+            disabled={
+              !available ||
+              busy ||
+              !recoveryConfirmed ||
+              (recovery.manualResolutionRequired && recovery.order.brokerId && recovery.candidates.length === 1
+                ? recoveryReason.trim().length < 2 || !/^\d{1,5}$/.test(recovery.candidates[0]?.organization ?? recovery.order.organization ?? recoveryOrgInput.trim())
+                : recovery.candidates.length !== 1)
+            }
             onClick={() => void recover()}
           >
-            선택 주문 연결
+            {recovery.manualResolutionRequired && recovery.order.brokerId && recovery.candidates.length === 1 ? '수동 대조 종결 확정' : '선택 주문 연결'}
           </button>
         </section>
       )}

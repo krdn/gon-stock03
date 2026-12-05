@@ -58,6 +58,7 @@ const PAPER_AUDIT_ACTION_LABELS: Record<string, string> = {
   sending: '주문 전송 시작',
   response: '주문 응답 기록',
   reconcile: 'KIS 원장 대조',
+  reconcile_contradiction: '종결 주문 사후 모순 경보',
   restart: '서버 재시작 감지',
   'recovery-inspect': '불명 복구 후보 조회',
   'recovery-confirm': '불명 복구 연결 확정',

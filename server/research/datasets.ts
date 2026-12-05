@@ -1875,11 +1875,14 @@ export function deriveServerRawExecutionBasis(
       }
     }
 
-    if (tableNames.has('paper_orders')) {
-      const pRows = db
-        .prepare('SELECT * FROM paper_orders ORDER BY rowid ASC')
-        .all() as Array<Record<string, unknown>>;
+    const seenPaperOrderReqIds = new Set<string>();
+    const consumePaperOrderRows = (pRows: Array<Record<string, unknown>>) => {
       for (const r of pRows) {
+        const reqKey = typeof r.request_id === 'string' && r.request_id.length > 0 ? r.request_id : null;
+        if (reqKey !== null) {
+          if (seenPaperOrderReqIds.has(reqKey)) continue;
+          seenPaperOrderReqIds.add(reqKey);
+        }
         if (typeof r.body === 'string' && r.body.trim().length > 0) {
           try {
             const parsed = JSON.parse(r.body) as unknown;
@@ -1900,6 +1903,20 @@ export function deriveServerRawExecutionBasis(
           appendVerifiedExecutionRecord(r);
         }
       }
+    };
+
+    if (tableNames.has('paper_orders_archive')) {
+      const aRows = db
+        .prepare('SELECT * FROM paper_orders_archive ORDER BY rowid ASC')
+        .all() as Array<Record<string, unknown>>;
+      consumePaperOrderRows(aRows);
+    }
+
+    if (tableNames.has('paper_orders')) {
+      const pRows = db
+        .prepare('SELECT * FROM paper_orders ORDER BY rowid ASC')
+        .all() as Array<Record<string, unknown>>;
+      consumePaperOrderRows(pRows);
     }
 
     if (verifiedExecQueueByTradeKey.size === 0) {

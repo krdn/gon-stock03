@@ -123,8 +123,10 @@ export type PaperAutopilotPolicyUpdateInput = z.infer<typeof paperAutopilotPolic
 export const paperAutopilotArmInputSchema = z
   .strictObject({
     expectedRevision: z.int().nonnegative().optional(),
+    adoptExistingHoldings: z.array(stockCodeSchema).max(50).optional().default([]),
   })
-  .default({});
+  .default({ adoptExistingHoldings: [] });
+export type PaperAutopilotArmInput = z.infer<typeof paperAutopilotArmInputSchema>;
 export const paperAutopilotDisarmInputSchema = z
   .strictObject({
     reason: z.string().trim().min(1).max(200).optional(),
@@ -210,6 +212,8 @@ export const paperAutopilotPositionStateSchema = z.strictObject({
   distanceToStopPct: z.number().nullable(),
   entryDay: isoDaySchema,
   carriedOver: z.boolean(),
+  managedByAutopilot: z.boolean().default(true),
+  managedQty: z.int().nonnegative().optional(),
   updatedAt: z.iso.datetime(),
 });
 export type PaperAutopilotPositionState = z.infer<typeof paperAutopilotPositionStateSchema>;

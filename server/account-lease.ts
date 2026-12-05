@@ -1,0 +1,687 @@
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+/** 계좌 배타 Lease 레코드 구조. */
+export interface AccountLeaseRecord {
+  accountFingerprint: string;
+  pid: number;
+  instanceId: string;
+  processStartTime: string | null;
+  startedAt: string;
+  heartbeatAt: string;
+}
+
+/** `AccountLeaseManager` 생성 옵션. */
+export interface AccountLeaseOptions {
+  /** 명시적 lease 저장 디렉터리(미지정 시 호스트 전역 또는 테스트 러너 격리 경로 자동 선택). */
+  leaseDir?: string;
+  /** 현재 서버/프로세스 인스턴스 식별자. */
+  instanceId?: string;
+  /** 테스트용 프로세스 PID 오버라이드(기본값 `process.pid`). */
+  pid?: number;
+  /** 테스트용 프로세스 생존 판정 함수 오버라이드. */
+  isProcessAlive?: (pid: number) => boolean;
+  /** 테스트용 프로세스 시작시각(clock ticks 등) 조회 함수 오버라이드. */
+  getProcessStartTime?: (pid: number) => string | null;
+  /** 테스트용 시각 함수 오버라이드. */
+  now?: () => number;
+  /** 하트비트 갱신 주기(ms, 기본값 10,000ms · stale TTL은 `3 * heartbeatIntervalMs`). */
+  heartbeatIntervalMs?: number;
+  /** 기본 경로 판정용 환경변수 오버라이드(기본값 `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /** 기본 경로 판정용 `process.argv` 오버라이드. */
+  argv?: readonly string[];
+  /** 기본 경로 판정용 `process.execArgv` 오버라이드. */
+  execArgv?: readonly string[];
+}
+
+/**
+ * 현재 프로세스 내에서 활성 상태(`close()` 이전)인 `AccountLeaseManager.instanceId` 전역 레지스트리.
+ * 동일 PID 재기동(컨테이너/systemd PID 1 등)으로 SQLite에 남은 과거 `instanceId`와
+ * 동일 프로세스 내에서 실제 동시 실행 중인 두 인스턴스를 정확히 구분한다.
+ */
+export const activeLeaseInstances = new Set<string>();
+
+/**
+ * 살아 있는 타 프로세스·인스턴스가 동일 계좌 Lease를 점유 중일 때 발생하는 Fail-Closed 충돌 오류(HTTP 409).
+ */
+export class AccountLeaseConflictError extends Error {
+  readonly status = 409;
+  readonly reasonCode = 'ACCOUNT_LEASE_CONFLICT' as const;
+  readonly code = 'ACCOUNT_LEASE_CONFLICT' as const;
+  readonly holder?: Pick<
+    AccountLeaseRecord,
+    'pid' | 'instanceId' | 'processStartTime' | 'startedAt' | 'heartbeatAt'
+  >;
+
+  constructor(
+    message: string,
+    holder?: Pick<
+      AccountLeaseRecord,
+      'pid' | 'instanceId' | 'processStartTime' | 'startedAt' | 'heartbeatAt'
+    >,
+  ) {
+    super(message);
+    this.name = 'AccountLeaseConflictError';
+    this.holder = holder;
+  }
+}
+
+/**
+ * OS 시그널(`kill(pid, 0)`)로 대상 PID 프로세스의 생존 여부를 확인한다.
+ * - `ESRCH`: 프로세스가 종료됨(`false`)
+ * - `EPERM` 또는 정상 반환: 프로세스가 살아 있음(`true`)
+ */
+export function defaultIsProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Linux `/proc/<pid>/stat`의 22번째 필드(`starttime`, 부팅 이후 클럭 틱)를 읽어 반환한다.
+ * 비-Linux 환경이거나 프로세스가 이미 종료되어 읽을 수 없으면 `null`을 반환한다.
+ */
+export function defaultGetProcessStartTime(pid: number): string | null {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = raw.lastIndexOf(')');
+    if (closeParen < 0) return null;
+    // 1: pid, 2: (comm), 3: fields[0] (state) ... 22: fields[19] (starttime)
+    const fields = raw
+      .slice(closeParen + 1)
+      .trim()
+      .split(/\s+/);
+    const startTicks = fields[19];
+    return typeof startTicks === 'string' && /^\d+$/.test(startTicks) ? startTicks : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 현재 프로세스가 단위·통합·E2E 테스트 러너 컨텍스트에서 실행 중인지 판정한다.
+ * (`os.tmpdir()` 경로 휴리스틱을 사용하지 않으므로, 운영 서버가 `/tmp` 하위 DB를 사용해도 호스트 전역 Lease가 강제된다.)
+ */
+export function isTestRunnerEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = env === process.env ? process.argv : [],
+  execArgv: readonly string[] = env === process.env ? process.execArgv : [],
+): boolean {
+  if (
+    env.NODE_ENV === 'test' ||
+    Boolean(env.NODE_TEST_CONTEXT) ||
+    Boolean(env.PLAYWRIGHT_TEST) ||
+    Boolean(env.TEST_WORKER_INDEX) ||
+    Boolean(env.E2E_WORKERS) ||
+    Boolean(env.E2E_PORT)
+  ) {
+    return true;
+  }
+  if (argv.includes('--test') || execArgv.includes('--test')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 프로덕션 호스트 전역 계좌 Lease 디렉터리(`${XDG_STATE_HOME || ~/.local/state}/gon-stock03/account-leases`)를 도출한다.
+ * - `STOCK_ACCOUNT_LEASE_DIR` 환경변수가 지정되면 최우선 적용한다.
+ * - 테스트 러너 실행(`NODE_ENV=test`, `NODE_TEST_CONTEXT`, `PLAYWRIGHT_TEST`, `E2E_WORKERS`, `--test` 플래그 등)에서만
+ *   `:memory:` 임시 경로 또는 DB별 경로로 격리한다.
+ * - 비-테스트 운영 프로세스는 `:memory:` 또는 `/tmp`(`os.tmpdir()`) 하위 DB라도 항상 동일한 호스트 전역 Lease 디렉터리로 수렴한다.
+ */
+export function resolveDefaultAccountLeaseDir(
+  dbPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = env === process.env ? process.argv : [],
+  execArgv: readonly string[] = env === process.env ? process.execArgv : [],
+): { leaseDir: string; ephemeral: boolean } {
+  if (env.STOCK_ACCOUNT_LEASE_DIR && env.STOCK_ACCOUNT_LEASE_DIR.trim().length > 0) {
+    return { leaseDir: resolve(env.STOCK_ACCOUNT_LEASE_DIR.trim()), ephemeral: false };
+  }
+
+  if (isTestRunnerEnvironment(env, argv, execArgv)) {
+    if (dbPath === ':memory:') {
+      return {
+        leaseDir: join(tmpdir(), `gon-stock03-mem-lease-${process.pid}-${randomUUID()}`),
+        ephemeral: true,
+      };
+    }
+    return { leaseDir: `${resolve(dbPath)}.account-leases`, ephemeral: false };
+  }
+
+  const xdgState = env.XDG_STATE_HOME?.trim();
+  const baseStateHome =
+    xdgState && xdgState.length > 0
+      ? resolve(xdgState)
+      : join(env.HOME?.trim() ? resolve(env.HOME.trim()) : homedir(), '.local', 'state');
+
+  return {
+    leaseDir: join(baseStateHome, 'gon-stock03', 'account-leases'),
+    ephemeral: false,
+  };
+}
+
+/**
+ * 호스트 전역 단일 SQLite(`account-leases.sqlite`, `WAL` + `PRAGMA busy_timeout = 5000` + `BEGIN IMMEDIATE`) 기반
+ * 계좌 지문(`accountFingerprint`) 배타 Lease 관리자.
+ *
+ * - 커널 수준 SQLite `fcntl` 잠금과 `BEGIN IMMEDIATE` 단일 원자 트랜잭션으로 stale 판정·교체·획득을 수행하여
+ *   커스텀 파일 락의 `rename`/`unlink` TOCTOU 경합을 원천 제거한다.
+ * - 죽은 PID, 하트비트 TTL(`3 * heartbeatIntervalMs`) 만료, 프로세스 시작시각 불일치(PID 재사용),
+ *   또는 동일 PID의 미등록 과거 `instanceId`가 남긴 stale lease만 안전 회수한다.
+ * - 살아 있는 타 프로세스·타 활성 인스턴스가 점유 중인 경우 `409 ACCOUNT_LEASE_CONFLICT`로 Fail-Closed 차단한다.
+ * - `close()` 이후에는 재획득을 명시적으로 거부한다.
+ */
+export class AccountLeaseManager {
+  readonly leaseDir: string;
+  readonly leaseDbPath: string;
+  readonly instanceId: string;
+  readonly pid: number;
+  readonly processStartTime: string | null;
+  readonly startedAt: string;
+  private readonly ephemeralDir: boolean;
+  private readonly isProcessAlive: (pid: number) => boolean;
+  private readonly getProcessStartTime: (pid: number) => string | null;
+  private readonly now: () => number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heldAccounts = new Set<string>();
+  private readonly persistentAccounts = new Set<string>();
+  private readonly transientCounts = new Map<string, number>();
+  private db: DatabaseSync | null = null;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private closed = false;
+
+  constructor(dbPath: string, options: AccountLeaseOptions = {}) {
+    if (options.leaseDir && options.leaseDir.trim().length > 0) {
+      this.leaseDir = resolve(options.leaseDir.trim());
+      this.ephemeralDir = false;
+    } else {
+      const env = options.env ?? process.env;
+      const argv = options.argv ?? (options.env === undefined ? process.argv : []);
+      const execArgv = options.execArgv ?? (options.env === undefined ? process.execArgv : []);
+      const resolved = resolveDefaultAccountLeaseDir(dbPath, env, argv, execArgv);
+      this.leaseDir = resolved.leaseDir;
+      this.ephemeralDir = resolved.ephemeral;
+    }
+    this.leaseDbPath = join(this.leaseDir, 'account-leases.sqlite');
+    this.instanceId = options.instanceId ?? randomUUID();
+    this.pid = options.pid ?? process.pid;
+    this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+    this.getProcessStartTime = options.getProcessStartTime ?? defaultGetProcessStartTime;
+    this.now = options.now ?? Date.now;
+    this.heartbeatIntervalMs = Math.max(50, options.heartbeatIntervalMs ?? 10_000);
+    this.processStartTime = this.getProcessStartTime(this.pid);
+    this.startedAt = new Date(this.now()).toISOString();
+    activeLeaseInstances.add(this.instanceId);
+  }
+
+  private assertSafeFingerprint(accountFingerprint: string): string {
+    const trimmed = accountFingerprint.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(trimmed)) {
+      throw new Error('유효한 계좌 지문(SHA-256 hex)이 필요합니다.');
+    }
+    return trimmed;
+  }
+
+  private ensureLeaseDir(): void {
+    mkdirSync(dirname(this.leaseDir), { recursive: true });
+    mkdirSync(this.leaseDir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(this.leaseDir, 0o700);
+    } catch {
+      // 일부 파일시스템 권한 제한 무시
+    }
+  }
+
+  private initDbSchema(db: DatabaseSync): void {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA synchronous = NORMAL;');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS account_leases (
+        account_fingerprint TEXT PRIMARY KEY,
+        pid INTEGER NOT NULL,
+        instance_id TEXT NOT NULL,
+        process_start_time TEXT,
+        started_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL
+      );
+    `);
+    try {
+      chmodSync(this.leaseDbPath, 0o600);
+    } catch {
+      // 권한 조정 실패 무시
+    }
+  }
+
+  private ensureDb(): DatabaseSync {
+    if (this.closed) {
+      throw new Error('이미 종료(close)된 AccountLeaseManager에서는 계좌 Lease를 획득할 수 없습니다.');
+    }
+    if (this.db) {
+      return this.db;
+    }
+    this.ensureLeaseDir();
+    const db = new DatabaseSync(this.leaseDbPath);
+    try {
+      this.initDbSchema(db);
+      this.db = db;
+      return db;
+    } catch (err) {
+      try {
+        db.close();
+      } catch {
+        /* ignore */
+      }
+      if (err instanceof Error && /SQLITE_BUSY|database is locked/i.test(err.message)) {
+        throw new AccountLeaseConflictError(
+          '동일 계좌 배타 Lease DB 초기화 잠금 경합(SQLITE_BUSY)으로 요청을 차단했습니다.',
+        );
+      }
+      throw err;
+    }
+  }
+
+  private runImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
+    try {
+      db.exec('BEGIN IMMEDIATE');
+    } catch (err) {
+      if (err instanceof Error && /SQLITE_BUSY|database is locked/i.test(err.message)) {
+        throw new AccountLeaseConflictError(
+          '동일 계좌 배타 Lease DB 잠금 경합(SQLITE_BUSY)으로 소유권을 확인할 수 없어 요청을 차단했습니다.',
+        );
+      }
+      throw err;
+    }
+    try {
+      const out = fn();
+      db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        if (db.isTransaction) {
+          db.exec('ROLLBACK');
+        }
+      } catch {
+        /* ignore */
+      }
+      if (
+        !(err instanceof AccountLeaseConflictError) &&
+        err instanceof Error &&
+        /SQLITE_BUSY|database is locked/i.test(err.message)
+      ) {
+        throw new AccountLeaseConflictError(
+          '동일 계좌 배타 Lease DB 잠금 경합(SQLITE_BUSY)으로 소유권을 확인할 수 없어 요청을 차단했습니다.',
+        );
+      }
+      throw err;
+    }
+  }
+
+  private rowToRecord(row: Record<string, unknown> | undefined): AccountLeaseRecord | null {
+    if (!row) return null;
+    const fp = row.account_fingerprint;
+    const pid = Number(row.pid);
+    const instanceId = row.instance_id;
+    const pst = row.process_start_time;
+    const startedAt = row.started_at;
+    const heartbeatAt = row.heartbeat_at;
+    if (
+      typeof fp !== 'string' ||
+      !Number.isInteger(pid) ||
+      pid <= 0 ||
+      typeof instanceId !== 'string' ||
+      instanceId.length === 0 ||
+      typeof startedAt !== 'string' ||
+      typeof heartbeatAt !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      accountFingerprint: fp,
+      pid,
+      instanceId,
+      processStartTime: typeof pst === 'string' && pst.length > 0 ? pst : null,
+      startedAt,
+      heartbeatAt,
+    };
+  }
+
+  private readRecordFromDb(db: DatabaseSync, fp: string): AccountLeaseRecord | null {
+    const row = db
+      .prepare(
+        `SELECT account_fingerprint, pid, instance_id, process_start_time, started_at, heartbeat_at
+         FROM account_leases
+         WHERE account_fingerprint = ?`,
+      )
+      .get(fp) as Record<string, unknown> | undefined;
+    return this.rowToRecord(row);
+  }
+
+  private upsertRecordInDb(db: DatabaseSync, record: AccountLeaseRecord): void {
+    db.prepare(
+      `INSERT INTO account_leases
+         (account_fingerprint, pid, instance_id, process_start_time, started_at, heartbeat_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_fingerprint) DO UPDATE SET
+         pid = excluded.pid,
+         instance_id = excluded.instance_id,
+         process_start_time = excluded.process_start_time,
+         started_at = excluded.started_at,
+         heartbeat_at = excluded.heartbeat_at`,
+    ).run(
+      record.accountFingerprint,
+      record.pid,
+      record.instanceId,
+      record.processStartTime,
+      record.startedAt,
+      record.heartbeatAt,
+    );
+  }
+
+  /**
+   * 타 점유자의 Lease 레코드가 회수 가능한 stale 상태인지 판정한다.
+   * 1) PID가 종료된 경우
+   * 2) 하트비트 시각이 `3 * heartbeatIntervalMs`를 초과해 만료된 경우
+   * 3) Linux 프로세스 시작시각(`processStartTime`)이 현재 PID의 시작시각과 불일치(PID 재사용)하는 경우
+   * 4) 현재 프로세스(`process.pid`)와 동일 PID이면서 `activeLeaseInstances` 레지스트리에 없는 과거 `instanceId`인 경우
+   */
+  private isForeignLeaseStale(existing: AccountLeaseRecord, nowMs: number): boolean {
+    if (!this.isProcessAlive(existing.pid)) {
+      return true;
+    }
+    const hbMs = Date.parse(existing.heartbeatAt);
+    if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
+      return true;
+    }
+    if (existing.processStartTime !== null) {
+      const currentStartTime = this.getProcessStartTime(existing.pid);
+      if (currentStartTime !== null && currentStartTime !== existing.processStartTime) {
+        return true;
+      }
+    }
+    if (existing.pid === process.pid && this.pid === process.pid) {
+      if (!activeLeaseInstances.has(existing.instanceId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private ensureHeartbeatTimer(): void {
+    if (this.closed || this.heartbeatTimer !== undefined || this.heldAccounts.size === 0) {
+      return;
+    }
+    this.heartbeatTimer = setInterval(() => {
+      this.refreshHeartbeats();
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private stopHeartbeatTimerIfIdle(): void {
+    if (this.heldAccounts.size === 0 && this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  /**
+   * 현재 인스턴스가 점유 중인 계좌 Lease의 하트비트 시각을 단일 트랜잭션으로 갱신한다.
+   */
+  refreshHeartbeats(): void {
+    if (this.closed || this.heldAccounts.size === 0 || !this.db) return;
+    const db = this.db;
+    const nowIso = new Date(this.now()).toISOString();
+    try {
+      this.runImmediateTx(db, () => {
+        const stmt = db.prepare(
+          `UPDATE account_leases
+           SET heartbeat_at = ?
+           WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+        );
+        for (const fp of [...this.heldAccounts]) {
+          const res = stmt.run(nowIso, fp, this.pid, this.instanceId);
+          if (res.changes === 0) {
+            this.heldAccounts.delete(fp);
+          }
+        }
+      });
+    } catch {
+      // 일시적 잠금 경합은 다음 하트비트에서 재시도
+    }
+    this.stopHeartbeatTimerIfIdle();
+  }
+
+  private acquireInternal(fp: string): AccountLeaseRecord {
+    if (this.closed) {
+      throw new Error('이미 종료(close)된 AccountLeaseManager에서는 계좌 Lease를 획득할 수 없습니다.');
+    }
+    const db = this.ensureDb();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const record = this.runImmediateTx(db, () => {
+      const existing = this.readRecordFromDb(db, fp);
+
+      if (existing) {
+        if (existing.pid === this.pid && existing.instanceId === this.instanceId) {
+          const refreshed: AccountLeaseRecord = {
+            ...existing,
+            processStartTime: this.processStartTime,
+            heartbeatAt: nowIso,
+          };
+          this.upsertRecordInDb(db, refreshed);
+          return refreshed;
+        }
+
+        if (!this.isForeignLeaseStale(existing, nowMs)) {
+          throw new AccountLeaseConflictError(
+            `동일 KIS 모의 계좌를 다른 실행 중인 프로세스(PID ${existing.pid})가 배타 점유(Lease) 중이어서 주문·자율운용 가동을 차단했습니다.`,
+            {
+              pid: existing.pid,
+              instanceId: existing.instanceId,
+              processStartTime: existing.processStartTime,
+              startedAt: existing.startedAt,
+              heartbeatAt: existing.heartbeatAt,
+            },
+          );
+        }
+        // 죽은 PID · 하트비트 TTL 만료 · PID 재사용 · 미등록 과거 인스턴스의 stale lease 원자적 회수
+      }
+
+      const created: AccountLeaseRecord = {
+        accountFingerprint: fp,
+        pid: this.pid,
+        instanceId: this.instanceId,
+        processStartTime: this.processStartTime,
+        startedAt: this.startedAt,
+        heartbeatAt: nowIso,
+      };
+      this.upsertRecordInDb(db, created);
+      return created;
+    });
+
+    this.heldAccounts.add(fp);
+    this.ensureHeartbeatTimer();
+    return record;
+  }
+
+  private releaseDiskIfUnreferenced(fp: string): boolean {
+    if (this.persistentAccounts.has(fp) || (this.transientCounts.get(fp) ?? 0) > 0) {
+      return false;
+    }
+    let released = false;
+    try {
+      if (this.db) {
+        const db = this.db;
+        this.runImmediateTx(db, () => {
+          const res = db
+            .prepare(
+              `DELETE FROM account_leases
+               WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+            )
+            .run(fp, this.pid, this.instanceId);
+          released = res.changes > 0;
+        });
+      }
+    } catch {
+      // 종료 정리 중 SQLite 오류 무시
+    } finally {
+      this.heldAccounts.delete(fp);
+      this.stopHeartbeatTimerIfIdle();
+    }
+    return released;
+  }
+
+  /**
+   * 대상 `accountFingerprint`에 대한 영구(세션·가동 단위) 호스트 배타 Lease를 검증·획득한다.
+   */
+  acquire(accountFingerprint: string): AccountLeaseRecord {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const record = this.acquireInternal(fp);
+    this.persistentAccounts.add(fp);
+    return record;
+  }
+
+  /**
+   * 단일 KIS 주문 제출 구간 동안 배타 Lease를 검증·유지하고 완료 시(영구 점유가 없을 경우) 자동 해제하는 가드를 반환한다.
+   */
+  acquireTransient(accountFingerprint: string): { record: AccountLeaseRecord; release: () => void } {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const record = this.acquireInternal(fp);
+    this.transientCounts.set(fp, (this.transientCounts.get(fp) ?? 0) + 1);
+    let done = false;
+    return {
+      record,
+      release: () => {
+        if (done) return;
+        done = true;
+        const remaining = (this.transientCounts.get(fp) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.transientCounts.delete(fp);
+        } else {
+          this.transientCounts.set(fp, remaining);
+        }
+        this.releaseDiskIfUnreferenced(fp);
+      },
+    };
+  }
+
+  /**
+   * 특정 계좌 지문에 대해 본 인스턴스의 영구 점유를 해제한다(진행 중 일시 주문이 없으면 SQLite Lease 행도 즉시 삭제).
+   */
+  release(accountFingerprint: string): boolean {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    this.persistentAccounts.delete(fp);
+    return this.releaseDiskIfUnreferenced(fp);
+  }
+
+  /**
+   * 현재 `account-leases.sqlite`에 기록된 계좌 Lease 정보를 읽기 전용으로 조회한다(테스트·진단용).
+   */
+  inspect(accountFingerprint: string): AccountLeaseRecord | null {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    if (this.db) {
+      return this.readRecordFromDb(this.db, fp);
+    }
+    if (!existsSync(this.leaseDbPath)) {
+      return null;
+    }
+    let tmpDb: DatabaseSync | null = null;
+    try {
+      tmpDb = new DatabaseSync(this.leaseDbPath);
+      tmpDb.exec('PRAGMA busy_timeout = 5000;');
+      const hasTable = tmpDb
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_leases'")
+        .get();
+      if (!hasTable) return null;
+      return this.readRecordFromDb(tmpDb, fp);
+    } catch {
+      return null;
+    } finally {
+      try {
+        tmpDb?.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /**
+   * 테스트·진단 시뮬레이션용으로 `account-leases.sqlite`에 임의 Lease 레코드를 원자적으로 기록한다.
+   */
+  seedRawLeaseRecord(record: AccountLeaseRecord): void {
+    const fp = this.assertSafeFingerprint(record.accountFingerprint);
+    const normalized: AccountLeaseRecord = { ...record, accountFingerprint: fp };
+    if (this.db) {
+      const db = this.db;
+      this.runImmediateTx(db, () => {
+        this.upsertRecordInDb(db, normalized);
+      });
+      return;
+    }
+    this.ensureLeaseDir();
+    const tmpDb = new DatabaseSync(this.leaseDbPath);
+    try {
+      this.initDbSchema(tmpDb);
+      this.runImmediateTx(tmpDb, () => {
+        this.upsertRecordInDb(tmpDb, normalized);
+      });
+    } finally {
+      tmpDb.close();
+    }
+  }
+
+  /**
+   * 서버·저장소 종료 시 본 인스턴스가 보유한 모든 계좌 Lease와 타이머, SQLite 핸들, 인프로세스 레지스트리를 해제한다.
+   */
+  close(): void {
+    this.closed = true;
+    activeLeaseInstances.delete(this.instanceId);
+    if (this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    this.persistentAccounts.clear();
+    this.transientCounts.clear();
+    if (this.db) {
+      try {
+        const db = this.db;
+        this.runImmediateTx(db, () => {
+          db.prepare('DELETE FROM account_leases WHERE pid = ? AND instance_id = ?').run(
+            this.pid,
+            this.instanceId,
+          );
+        });
+      } catch {
+        // 종료 정리 중 SQLite 오류 무시
+      }
+      try {
+        this.db.close();
+      } catch {
+        /* ignore */
+      }
+      this.db = null;
+    }
+    this.heldAccounts.clear();
+    if (this.ephemeralDir) {
+      try {
+        rmSync(this.leaseDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}

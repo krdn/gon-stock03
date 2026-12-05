@@ -3,6 +3,7 @@ import { checkCalendarFreshness, isKrxTradingDay, isoDay } from '../shared/krx-c
 import { AFTER_OPEN_BLOCK_REASON, type MorningReport } from '../shared/morning.ts';
 import {
   AUTOPILOT_DAILY_ATTEMPT_CAP,
+  AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LOCAL_UNSENT_BACKOFF_MS,
   AUTOPILOT_MAX_REJECTS_PER_INTENT,
   AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
@@ -30,12 +31,26 @@ import { displayOrders } from './order-history.ts';
 import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { initialState } from '../shared/fixtures.ts';
-import type { State, PaperOrder, PaperAudit } from '../shared/model.ts';
+import type { State, PaperOrder, PaperAudit, BrokerOrder } from '../shared/model.ts';
 import type { Experiment } from '../shared/backtest.ts';
 import { paperEvent, presentEvent } from './events.ts';
 import { record } from './engine.ts';
 
 import { assertStrategyIdentity, type StrategyContract } from './strategy-contract.ts';
+import { AccountLeaseManager, type AccountLeaseOptions } from './account-lease.ts';
+import { koreaDate } from './kis.ts';
+
+/** `paper_orders` 활성 테이블 회전 발동 임계치 및 목표 잔여 건수. */
+const PAPER_ORDERS_ROTATION_THRESHOLD = AUTOPILOT_LEDGER_BUY_CAP - 50; // 900
+const PAPER_ORDERS_ROTATION_TARGET = AUTOPILOT_LEDGER_BUY_CAP - 150; // 800
+
+export interface AutopilotRangeReconcileMeta {
+  readonly todayCompact: string;
+  readonly coveredFromCompact: string;
+  readonly rangeQueryFailed: boolean;
+  readonly hasInconsistentHistoricalRows: boolean;
+}
+const SETTLED_PAPER_STATUSES = new Set<PaperOrder['status']>(['filled', 'cancelled', 'rejected']);
 
 /**
  * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED` / `database is locked`) 예외 여부를 판별한다.
@@ -81,6 +96,10 @@ export function previousKrxTradingDay(currentDay: string): string | null {
 
 export class Store {
   private db: DatabaseSync;
+  readonly accountLease: AccountLeaseManager;
+  private closed = false;
+  private pendingRotationWarnings: string[] = [];
+  private flushingRotationWarnings = false;
   private checkStrategyStartup(contract?: StrategyContract) {
     const has = (name: string) => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
     const pinned = has('strategy_contract') && this.db.prepare('SELECT body FROM strategy_contract WHERE id=1').get()?.body;
@@ -93,7 +112,7 @@ export class Store {
       assertStrategyIdentity(contract, strategy);
     }
   }
-  constructor(readonly path: string, startup?: { contract?: StrategyContract }) {
+  constructor(readonly path: string, startup?: { contract?: StrategyContract; leaseOptions?: AccountLeaseOptions }) {
     if (path !== ':memory:') for (const suffix of ['', '-wal', '-shm']) {
       let fd: number;
       try {
@@ -112,13 +131,17 @@ export class Store {
     try { if (startup) this.checkStrategyStartup(startup.contract); }
     catch (error) { this.db.close(); throw error; }
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL, body TEXT NOT NULL);');
-    this.db.exec('CREATE TABLE IF NOT EXISTS paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS paper_baseline (day TEXT PRIMARY KEY, equity REAL NOT NULL);');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS paper_orders (request_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS paper_orders_archive (seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE, body TEXT NOT NULL, archived_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS paper_baseline (day TEXT PRIMARY KEY, equity REAL NOT NULL);`);
     this.db.exec('CREATE TABLE IF NOT EXISTS trading_plans (kind TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS trading_pins (run_id TEXT PRIMARY KEY, draft_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL);');
     this.db.exec('CREATE TABLE IF NOT EXISTS strategy_contract (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS strategy_claim (request_id TEXT PRIMARY KEY, event TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL CHECK(amount>0), dispatched INTEGER NOT NULL DEFAULT 0);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_order_checks (request_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL)');
+    this.db.exec('CREATE TABLE IF NOT EXISTS paper_order_meta (request_id TEXT PRIMARY KEY, updated_at TEXT NOT NULL)');
     this.db.exec('CREATE TABLE IF NOT EXISTS realtime_guard (id INTEGER PRIMARY KEY CHECK(id=1));');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_event_read (id TEXT PRIMARY KEY);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_audit (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS paper_audit_request ON paper_audit(request_id);');
+    this.db.exec('CREATE TABLE IF NOT EXISTS paper_contradiction_guard (request_id TEXT PRIMARY KEY, signature TEXT NOT NULL, updated_at TEXT NOT NULL);');
     this.db.exec('CREATE TABLE IF NOT EXISTS market_master (exchange TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS market_instruments (code TEXT PRIMARY KEY, exchange TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id,date));');
     this.db.exec(`CREATE TABLE IF NOT EXISTS morning_reports (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, approved TEXT);
       CREATE UNIQUE INDEX IF NOT EXISTS morning_approved ON morning_reports(account,day) WHERE approved IS NOT NULL;
@@ -164,6 +187,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_signal_books (account TEXT NOT NULL, day TEXT NOT NULL, inputs_hash TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_claims (signal_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, intent TEXT NOT NULL, reserved_amount INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS autopilot_positions (account TEXT NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
+      CREATE TABLE IF NOT EXISTS autopilot_position_closures (account TEXT NOT NULL, code TEXT NOT NULL, closed_after_claim_rowid INTEGER NOT NULL DEFAULT 0, closed_at TEXT NOT NULL, PRIMARY KEY(account, code));
+      CREATE TABLE IF NOT EXISTS autopilot_position_tracking (account TEXT NOT NULL, code TEXT NOT NULL, managed_qty INTEGER NOT NULL, sell_fills_json TEXT NOT NULL, ap_buy_fills_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, baseline_equity REAL NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_events (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS autopilot_events_account_created ON autopilot_events(account, created_at DESC);
@@ -171,7 +196,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_reject_guard (account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, intent TEXT NOT NULL, reject_count INTEGER NOT NULL DEFAULT 0, cooldown_until_ms INTEGER NOT NULL DEFAULT 0, last_reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(account, day, code, intent));
       CREATE TABLE IF NOT EXISTS autopilot_daily_quota (account TEXT NOT NULL, day TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, rate_limit_until_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_protective_quota (account TEXT NOT NULL, day TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
+      CREATE TABLE IF NOT EXISTS autopilot_quota_refunds (request_id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, intent TEXT NOT NULL, refunded_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS account_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), source TEXT NOT NULL, baseline_equity REAL, observed_equity REAL, loss_limit REAL, locked_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_baseline_state (account TEXT NOT NULL, day TEXT NOT NULL, unverified INTEGER NOT NULL DEFAULT 0 CHECK(unverified IN (0,1)), pre_open_verified INTEGER NOT NULL DEFAULT 0 CHECK(pre_open_verified IN (0,1)), reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));`);
+    this.accountLease = new AccountLeaseManager(path, startup?.leaseOptions);
     this.db.prepare('INSERT OR IGNORE INTO workspace VALUES (1, 1, ?)').run(JSON.stringify(initialState()));
     const row = this.db.prepare('SELECT schema_version FROM workspace WHERE id=1').get();
     if (row?.schema_version !== 1) throw new Error('지원하지 않는 저장 형식입니다. 원본 DB를 보존하세요.');
@@ -209,7 +237,12 @@ export class Store {
     });
     for (const order of this.paperOrders()) if (order.status === 'sending') this.savePaper({ ...order, status: 'unknown', message: '전송 중 서버가 재시작되었습니다. KIS 계좌 대조가 필요합니다.' }, { actor: 'system', action: 'restart', before: 'sending' });
     this.db.exec("UPDATE autopilot_claims SET status='unknown' WHERE status='sending'");
-    this.db.exec("UPDATE morning_signals SET outcome=COALESCE((SELECT json_extract(body,'$.status') FROM paper_orders WHERE request_id=morning_signals.request),'서버 중단 · 원장 재확인') WHERE outcome='검사 중'");
+    this.db.exec(`UPDATE morning_signals SET outcome=COALESCE(
+      (SELECT json_extract(body,'$.status') FROM paper_orders WHERE request_id=morning_signals.request),
+      (SELECT json_extract(body,'$.status') FROM paper_orders_archive WHERE request_id=morning_signals.request),
+      '서버 중단 · 원장 재확인'
+    ) WHERE outcome='검사 중'`);
+    this.rotateSettledPaperOrders(koreaDate());
     for (const run of this.dailyRuns()) if (run.status.phase === 'loading') this.saveDaily({ ...run, status: { ...run.status, phase: 'partial', complete: false, error: '수집 중 서버가 재시작되었습니다. 마지막 저장 구간부터 재개하세요.' } });
     this.saveMasterStates(this.masterData().sources.filter(state => state.phase === 'loading').map(state => ({ ...state, phase: 'error', error: '마스터 수집 중 서버가 재시작되었습니다. 다시 수집하세요.' })));
     this.db.prepare(`UPDATE market_sync_runs SET status=CASE WHEN succeeded_symbols>0 OR master_refreshed=1 THEN 'partial' ELSE 'interrupted' END,
@@ -302,7 +335,8 @@ export class Store {
     return best;
   }
   morningOrders(account:string,day:string):PaperOrder[]{
-    return this.db.prepare(`SELECT p.body FROM morning_claim c JOIN paper_orders p ON p.request_id=c.request
+    return this.db.prepare(`SELECT p.body FROM morning_claim c
+      JOIN (SELECT request_id, body FROM paper_orders UNION ALL SELECT request_id, body FROM paper_orders_archive) p ON p.request_id=c.request
       JOIN morning_reports r ON r.id=c.report WHERE r.account=? AND json_extract(p.body,'$.tradeDate')=?`)
       .all(account,day.replaceAll('-','')).map(row=>JSON.parse(String(row.body)) as PaperOrder);
   }
@@ -374,7 +408,8 @@ export class Store {
     if (
       !stored?.approvedAt ||
       stored.id !== report.id ||
-      this.paperOrders().some((o) => o.requestId === order.requestId || ['sending', 'unknown'].includes(o.status))
+      this.hasPaperOrder(order.requestId) ||
+      this.paperOrders().some((o) => ['sending', 'unknown'].includes(o.status))
     )
       throw new Error('보고서 승인 또는 이전 주문 대조 필요');
     const terms =
@@ -520,8 +555,11 @@ export class Store {
       .all(report);
   }
   morningStopped(account: string, day: string, reached = false) {
-    if (reached) this.db.prepare('INSERT OR IGNORE INTO morning_stops VALUES (?,?)').run(account, day);
-    return !!this.db.prepare('SELECT 1 FROM morning_stops WHERE account=? AND day=?').get(account, day);
+    const normalizedDay = isoDay(day);
+    if (reached) {
+      this.latchAccountLoss({ account, day: normalizedDay, source: 'morning' });
+    }
+    return this.isAccountLossLatched(account, normalizedDay);
   }
   saveMorningScanSymbol(code: string, toDate: string, calendarHash: string, status: 'passed' | 'incomplete', bars: StoredBar[]) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -726,6 +764,305 @@ export class Store {
       { kind: PlanKind; draftId: string; runId: string }[];
   }
   paperOrders(): PaperOrder[] { return this.db.prepare('SELECT body FROM paper_orders ORDER BY rowid DESC').all().map(row => JSON.parse(row.body as string) as PaperOrder); }
+  /**
+   * 아카이브 테이블(`paper_orders_archive`)에 회전된 종결 주문 목록을 최신순으로 반환한다.
+   */
+  archivedPaperOrders(): PaperOrder[] {
+    return this.db
+      .prepare('SELECT body FROM paper_orders_archive ORDER BY seq DESC')
+      .all()
+      .map((row) => JSON.parse(String(row.body)) as PaperOrder);
+  }
+  /**
+   * 활성 원장(`paper_orders`)과 회전 아카이브(`paper_orders_archive`)를 통합(UNION ALL)하여 최신순으로 반환한다.
+   */
+  paperOrdersAll(): PaperOrder[] {
+    return this.db
+      .prepare(
+        `SELECT body FROM (
+           SELECT body, 1 AS active, rowid AS ord FROM paper_orders
+           UNION ALL
+           SELECT body, 0 AS active, seq AS ord FROM paper_orders_archive
+         )
+         ORDER BY active DESC, ord DESC`,
+      )
+      .all()
+      .map((row) => JSON.parse(String(row.body)) as PaperOrder);
+  }
+  /**
+   * 활성 원장 또는 아카이브 원장에서 `requestId`로 단건 주문을 조회한다.
+   */
+  findPaperOrder(requestId: string): PaperOrder | undefined {
+    const active = this.db.prepare('SELECT body FROM paper_orders WHERE request_id=?').get(requestId);
+    if (active) return JSON.parse(String(active.body)) as PaperOrder;
+    const archived = this.db.prepare('SELECT body FROM paper_orders_archive WHERE request_id=?').get(requestId);
+    if (archived) return JSON.parse(String(archived.body)) as PaperOrder;
+    return undefined;
+  }
+  /**
+   * 활성 원장(`paper_orders`) 또는 아카이브(`paper_orders_archive`)에 `requestId`가 이미 존재하는지 확인한다.
+   */
+  hasPaperOrder(requestId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM paper_orders WHERE request_id=?
+           UNION ALL
+           SELECT 1 FROM paper_orders_archive WHERE request_id=?
+           LIMIT 1`,
+        )
+        .get(requestId, requestId),
+    );
+  }
+  /**
+   * 미전송(`notSent === true`) 로컬 사전 차단 행을 제외한 활성 원장 용량 집계 건수를 반환한다.
+   */
+  paperOrdersCapacityCount(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE COALESCE(json_extract(body, '$.notSent'), 0) != 1")
+      .get() as { n?: unknown } | undefined;
+    return Number(row?.n ?? 0);
+  }
+  /**
+   * 종결(`filled`/`cancelled`/`rejected`)이면서 대조 완료된 이전 거래일 행(또는 용량 임계치 근접 시 오래된 종결 행)만
+   * 원자적 트랜잭션으로 `paper_orders_archive`로 회전한다.
+   * - 빠른 사전 집계 쿼리로 회전 대상이 없으면 JSON 풀파싱 없이 즉시 `0`을 반환한다.
+   * - 미결(`sending`/`unknown`/`accepted`/`partial`) 행 및 대조 미완료 체결/취소 행은 절대 회전하지 않는다.
+   * - 예기치 않은 DB 제약 오류 발생 시 SAVEPOINT/트랜잭션으로 격리하고 경보 이벤트를 남긴 뒤 `0`을 반환하여
+   *   주문 제출 및 보호매도 경로 자체를 차단하지 않는다.
+   */
+  rotateSettledPaperOrders(currentTradeDate = koreaDate()): number {
+    if (this.hasPaperRun()) return 0;
+    const todayCompact = currentTradeDate.replaceAll('-', '');
+
+    try {
+      const preCheck = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS totalCnt,
+             COALESCE(SUM(CASE
+               WHEN json_extract(body, '$.status') IN ('filled', 'cancelled', 'rejected')
+                AND json_extract(body, '$.tradeDate') < ?
+               THEN 1 ELSE 0 END), 0) AS priorSettledCnt
+           FROM paper_orders`,
+        )
+        .get(todayCompact) as { totalCnt?: unknown; priorSettledCnt?: unknown } | undefined;
+      const preTotal = Number(preCheck?.totalCnt ?? 0);
+      const prePriorSettled = Number(preCheck?.priorSettledCnt ?? 0);
+      if (prePriorSettled === 0 && preTotal < PAPER_ORDERS_ROTATION_THRESHOLD) {
+        return 0;
+      }
+    } catch {
+      // 손상된 JSON 행 등이 있어 json_extract 사전 쿼리가 실패하면 아래 안전 파싱 경로로 진입
+    }
+
+    const executeRotationBody = (): number => {
+      const rows = this.db
+        .prepare(
+          `SELECT o.rowid AS rid, o.request_id AS requestId, o.body AS body,
+             EXISTS (SELECT 1 FROM paper_order_checks c WHERE c.request_id = o.request_id) AS hasCheck,
+             EXISTS (
+               SELECT 1 FROM paper_audit a
+               WHERE a.request_id = o.request_id
+                 AND json_extract(a.body, '$.action') IN ('reconcile', 'recovery-confirm')
+             ) AS hasReconcileAudit
+           FROM paper_orders o
+           ORDER BY o.rowid ASC`,
+        )
+        .all() as Array<{
+        rid: unknown;
+        requestId: unknown;
+        body: unknown;
+        hasCheck: unknown;
+        hasReconcileAudit: unknown;
+      }>;
+
+      if (rows.length === 0) return 0;
+
+      interface CandidateRow {
+        requestId: string;
+        body: string;
+        tradeDate: string;
+        notSent: boolean;
+        eligible: boolean;
+      }
+
+      const parsedRows: CandidateRow[] = [];
+      let totalRows = 0;
+      let activeCapacityCount = 0;
+
+      for (const raw of rows) {
+        totalRows += 1;
+        const requestId = String(raw.requestId);
+        const bodyStr = String(raw.body);
+        let parsed: PaperOrder;
+        try {
+          parsed = JSON.parse(bodyStr) as PaperOrder;
+        } catch {
+          continue;
+        }
+        const notSent = parsed.notSent === true;
+        if (!notSent) {
+          activeCapacityCount += 1;
+        }
+        if (!SETTLED_PAPER_STATUSES.has(parsed.status)) {
+          // sending / unknown / accepted / partial 미결 주문은 어떠한 경우에도 회전 금지
+          continue;
+        }
+        const hasBrokerId = typeof parsed.brokerId === 'string' && parsed.brokerId.trim().length > 0;
+        const reconciled = hasBrokerId
+          ? Number(raw.hasCheck) === 1 || Number(raw.hasReconcileAudit) === 1
+          : parsed.status === 'rejected';
+        if (!reconciled) {
+          continue;
+        }
+        parsedRows.push({
+          requestId,
+          body: bodyStr,
+          tradeDate: String(parsed.tradeDate ?? ''),
+          notSent,
+          eligible: true,
+        });
+      }
+
+      if (parsedRows.length === 0) return 0;
+
+      const toArchive: CandidateRow[] = [];
+      const sameDayRemaining: CandidateRow[] = [];
+
+      // 1) 이전 거래일(tradeDate < todayCompact)의 대조 완료 종결 행 회전
+      for (const cand of parsedRows) {
+        if (cand.eligible && /^\d{8}$/.test(cand.tradeDate) && cand.tradeDate < todayCompact) {
+          toArchive.push(cand);
+          totalRows -= 1;
+          if (!cand.notSent) {
+            activeCapacityCount -= 1;
+          }
+        } else {
+          sameDayRemaining.push(cand);
+        }
+      }
+
+      // 2) 용량 임계치 근접 시 오래된 대조 완료 종결 행(당일 포함)을 목표치 이하까지 추가 회전
+      if (
+        activeCapacityCount >= PAPER_ORDERS_ROTATION_THRESHOLD ||
+        totalRows >= PAPER_ORDERS_ROTATION_THRESHOLD
+      ) {
+        for (const cand of sameDayRemaining) {
+          if (
+            activeCapacityCount <= PAPER_ORDERS_ROTATION_TARGET &&
+            totalRows <= PAPER_ORDERS_ROTATION_TARGET
+          ) {
+            break;
+          }
+          toArchive.push(cand);
+          totalRows -= 1;
+          if (!cand.notSent) {
+            activeCapacityCount -= 1;
+          }
+        }
+      }
+
+      if (toArchive.length === 0) return 0;
+
+      const archivedAt = new Date().toISOString();
+      const insertArchive = this.db.prepare(
+        'INSERT INTO paper_orders_archive (request_id, body, archived_at) VALUES (?, ?, ?)',
+      );
+      const deleteActive = this.db.prepare('DELETE FROM paper_orders WHERE request_id = ?');
+
+      for (const item of toArchive) {
+        insertArchive.run(item.requestId, item.body, archivedAt);
+        deleteActive.run(item.requestId);
+      }
+
+      return toArchive.length;
+    };
+
+    try {
+      if (this.db.isTransaction) {
+        this.db.exec('SAVEPOINT rotate_paper_orders');
+        try {
+          const rotated = executeRotationBody();
+          this.db.exec('RELEASE SAVEPOINT rotate_paper_orders');
+          return rotated;
+        } catch (innerErr) {
+          this.db.exec('ROLLBACK TO SAVEPOINT rotate_paper_orders; RELEASE SAVEPOINT rotate_paper_orders');
+          throw innerErr;
+        }
+      }
+      return this.runInImmediateTx(executeRotationBody);
+    } catch (err) {
+      const errDetail = err instanceof Error ? err.message.slice(0, 160) : '알 수 없는 원장 회전 오류';
+      this.enqueueRotationWarning(errDetail);
+      return 0;
+    }
+  }
+  private enqueueRotationWarning(errDetail: string): void {
+    if (!this.pendingRotationWarnings.includes(errDetail)) {
+      this.pendingRotationWarnings.push(errDetail);
+    }
+    if (!this.closed && !this.db.isTransaction) {
+      this.flushPendingRotationWarnings();
+      return;
+    }
+    queueMicrotask(() => {
+      this.flushPendingRotationWarnings();
+    });
+  }
+  private flushPendingRotationWarnings(): void {
+    if (
+      this.closed ||
+      this.flushingRotationWarnings ||
+      this.pendingRotationWarnings.length === 0 ||
+      this.db.isTransaction
+    ) {
+      return;
+    }
+    this.flushingRotationWarnings = true;
+    const details = [...this.pendingRotationWarnings];
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
+        if (row?.body) {
+          const state = JSON.parse(String(row.body)) as State;
+          let mutated = false;
+          const title = '주문 원장 아카이브 회전 예외 격리';
+          for (const errDetail of details) {
+            if (!state.events.slice(0, 10).some(e => e.title === title && e.detail.includes(errDetail))) {
+              state.events.unshift({
+                id: randomUUID(),
+                time: new Date().toISOString(),
+                level: 'warning',
+                title,
+                detail: `아카이브 회전 중 예외(${errDetail})가 감지되어 회전을 건너뛰고 주문·보호매도 경로를 계속 유지합니다.`,
+                read: false,
+                environment: 'kis-paper',
+                target: 'orders',
+              });
+              mutated = true;
+            }
+          }
+          if (mutated) {
+            if (state.events.length > 200) state.events.length = 200;
+            state.revision += 1;
+            this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+          }
+        }
+        this.db.exec('COMMIT');
+        // 저장 트랜잭션이 실제로 COMMIT 성공한 뒤에만 대기열에서 제거하여 1차 flush 실패 시 유실 방지
+        const committedSet = new Set(details);
+        this.pendingRotationWarnings = this.pendingRotationWarnings.filter((item) => !committedSet.has(item));
+      } catch {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      }
+    } catch {
+      // 경보 기록 실패 시 pendingRotationWarnings에 보존되어 다음 flush에서 재시도됨
+    } finally {
+      this.flushingRotationWarnings = false;
+    }
+  }
   hasPaperRun() { return Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='paper_run'").get()); }
   strategyContract() {
     return this.db.prepare('SELECT body FROM strategy_contract WHERE id=1').get()?.body;
@@ -756,7 +1093,11 @@ export class Store {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   strategyAvailableShares(code: string) {
-    const rows = this.db.prepare('SELECT p.body FROM paper_orders p JOIN strategy_claim c ON c.request_id=p.request_id WHERE c.dispatched=1').all();
+    const rows = this.db.prepare(`SELECT p.body FROM (
+        SELECT request_id, body FROM paper_orders
+        UNION ALL
+        SELECT request_id, body FROM paper_orders_archive
+      ) p JOIN strategy_claim c ON c.request_id=p.request_id WHERE c.dispatched=1`).all();
     let shares = 0;
     for (const row of rows) {
       const order: PaperOrder = JSON.parse(String(row.body));
@@ -817,6 +1158,9 @@ export class Store {
   savePaper(order: PaperOrder, audit?: Omit<PaperAudit, 'id' | 'at' | 'requestId' | 'after'>, contract?: StrategyContract, checkReservation?: () => void, marketAmount?: number) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (this.db.prepare('SELECT 1 FROM paper_orders_archive WHERE request_id=?').get(order.requestId)) {
+        throw new Error('이미 아카이브된 주문 요청 ID는 수정하거나 재전송할 수 없습니다.');
+      }
       if (audit?.action === 'sending') {
         const bound = this.strategyContract();
         if (bound !== (contract && JSON.stringify(contract))) throw new Error('원장에 고정된 전략 계약과 전송 설정이 다릅니다.');
@@ -827,25 +1171,152 @@ export class Store {
           this.checkStrategyAmount(contract, amount);
           if (contract.sellPolicy === 'contract' && order.side === 'sell' && order.qty > this.strategyAvailableShares(order.code))
             throw new Error('이 전략 계약의 확인된 매수 잔량이 부족합니다.');
-          if (this.paperOrders().some(o => o.requestId === order.requestId || o.status === 'sending' || o.status === 'unknown')) throw new Error('중복 또는 대조되지 않은 전략 주문입니다.');
+          if (this.hasPaperOrder(order.requestId) || this.paperOrders().some(o => o.status === 'sending' || o.status === 'unknown')) throw new Error('중복 또는 대조되지 않은 전략 주문입니다.');
           this.db.prepare('INSERT INTO strategy_claim(request_id,event,amount) VALUES (?,?,?)').run(order.requestId, order.strategy.event, amount);
         }
       }
+      const priorPaperRow = this.db
+        .prepare('SELECT body FROM paper_orders WHERE request_id=?')
+        .get(order.requestId) as { body?: unknown } | undefined;
+      let metaUpdatedAt: string | undefined;
+      if (!priorPaperRow?.body) {
+        if (audit && (audit.action === 'reconcile' || audit.action === 'recovery-confirm')) {
+          metaUpdatedAt = audit.evidence?.observedAt ?? new Date().toISOString();
+        }
+      } else {
+        const prevParsed = JSON.parse(String(priorPaperRow.body)) as PaperOrder;
+        const stateProgressed =
+          prevParsed.status !== order.status ||
+          prevParsed.filled !== order.filled ||
+          prevParsed.remaining !== order.remaining;
+        if (stateProgressed || audit) {
+          metaUpdatedAt = audit?.evidence?.observedAt ?? new Date().toISOString();
+        }
+      }
       this.db.prepare('INSERT INTO paper_orders (request_id,body) VALUES (?,?) ON CONFLICT(request_id) DO UPDATE SET body=excluded.body').run(order.requestId, JSON.stringify(order));
+      if (metaUpdatedAt !== undefined) {
+        this.db
+          .prepare(
+            'INSERT INTO paper_order_meta (request_id, updated_at) VALUES (?, ?) ON CONFLICT(request_id) DO UPDATE SET updated_at=excluded.updated_at',
+          )
+          .run(order.requestId, metaUpdatedAt);
+      }
       if (audit?.action === 'reconcile' || audit?.action === 'recovery-confirm') {
         this.updateAutopilotClaimStatus(order.requestId, order.status);
       }
-      if(audit?.action==='response') checkReservation?.();
+      if (audit?.action === 'response') {
+        checkReservation?.();
+        this.db.prepare('UPDATE paper_orders SET body=? WHERE request_id=?').run(JSON.stringify(order), order.requestId);
+      }
       if (audit) this.appendPaperAudit({ ...audit, requestId: order.requestId, after: order.status });
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    finally { this.flushPendingRotationWarnings(); }
+  }
+  /**
+   * 활성 원장(`paper_orders`) 또는 회전 아카이브(`paper_orders_archive`)에 저장된 종결 주문에 대해,
+   * 기존 `fillAmount === undefined`이고 `filled > 0`일 때 원수량·종결 상태·서명을 100% 불변 유지하면서
+   * 최초 확인된 양수 안전정수 `fillAmount`만 원자적으로 1회 보강 저장한다.
+   */
+  backfillSettledPaperOrderFillAmount(requestId: string, fillAmount: number): boolean {
+    if (!Number.isSafeInteger(fillAmount) || fillAmount <= 0) return false;
+    return this.runInImmediateTx(() => {
+      const activeRow = this.db
+        .prepare('SELECT body FROM paper_orders WHERE request_id=?')
+        .get(requestId) as { body?: unknown } | undefined;
+      if (activeRow?.body) {
+        const parsed = JSON.parse(String(activeRow.body)) as PaperOrder;
+        if (parsed.fillAmount !== undefined || parsed.filled <= 0 || !SETTLED_PAPER_STATUSES.has(parsed.status)) {
+          return false;
+        }
+        const updated: PaperOrder = { ...parsed, fillAmount };
+        this.db
+          .prepare('UPDATE paper_orders SET body=? WHERE request_id=?')
+          .run(JSON.stringify(updated), requestId);
+        return true;
+      }
+
+      const archivedRow = this.db
+        .prepare('SELECT body FROM paper_orders_archive WHERE request_id=?')
+        .get(requestId) as { body?: unknown } | undefined;
+      if (archivedRow?.body) {
+        const parsed = JSON.parse(String(archivedRow.body)) as PaperOrder;
+        if (parsed.fillAmount !== undefined || parsed.filled <= 0 || !SETTLED_PAPER_STATUSES.has(parsed.status)) {
+          return false;
+        }
+        const updated: PaperOrder = { ...parsed, fillAmount };
+        this.db
+          .prepare('UPDATE paper_orders_archive SET body=? WHERE request_id=?')
+          .run(JSON.stringify(updated), requestId);
+        return true;
+      }
+      return false;
+    });
   }
   appendPaperAudit(audit: Omit<PaperAudit, 'id' | 'at'>): PaperAudit {
     const entry = { ...audit, id: randomUUID(), at: new Date().toISOString() };
     this.db.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(entry.id, entry.requestId, JSON.stringify(entry)); return entry;
   }
+  /**
+   * 종결 주문에 대한 사후 브로커 응답 모순(`reconcile_contradiction`) 서명을 영속 저장하고,
+   * 서버 재시작 이후에도 동일 요청·동일 모순 서명에 대한 경보·감사 중복 폭주를 차단한다.
+   */
+  /**
+   * 종결 주문에 대한 사후 브로커 응답 모순(`reconcile_contradiction`) 서명 저장과
+   * `paper_audit` 감사 기록 및 워크스페이스 경보 이벤트 저장을 단일 SQLite 트랜잭션으로 원자 실행한다.
+   */
+  recordPaperContradictionAtomic(params: {
+    requestId: string;
+    signature: string;
+    observedAt: string;
+    audit: Omit<PaperAudit, 'id' | 'at'>;
+    mutateState: (state: State) => void;
+  }): boolean {
+    return this.runInImmediateTx(() => {
+      const existing = this.db
+        .prepare('SELECT signature FROM paper_contradiction_guard WHERE request_id=?')
+        .get(params.requestId) as { signature?: unknown } | undefined;
+      if (existing && String(existing.signature) === params.signature) {
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO paper_contradiction_guard (request_id, signature, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(request_id) DO UPDATE SET signature=excluded.signature, updated_at=excluded.updated_at`,
+        )
+        .run(params.requestId, params.signature, params.observedAt);
+      this.appendPaperAudit(params.audit);
+      const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
+      const state = JSON.parse(String(row!.body)) as State;
+      params.mutateState(state);
+      state.revision += 1;
+      this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+      return true;
+    });
+  }
+  recordContradictionSignatureIfChanged(requestId: string, signature: string, nowIso: string): boolean {
+    const apply = () => {
+      const existing = this.db
+        .prepare('SELECT signature FROM paper_contradiction_guard WHERE request_id=?')
+        .get(requestId) as { signature?: unknown } | undefined;
+      if (existing && String(existing.signature) === signature) {
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO paper_contradiction_guard (request_id, signature, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(request_id) DO UPDATE SET signature=excluded.signature, updated_at=excluded.updated_at`,
+        )
+        .run(requestId, signature, nowIso);
+      return true;
+    };
+    return this.db.isTransaction ? apply() : this.runInImmediateTx(apply);
+  }
   paperAudit(requestId: string): PaperAudit[] { return this.db.prepare('SELECT body FROM paper_audit WHERE request_id=? ORDER BY rowid').all(requestId).map(row => JSON.parse(row.body as string) as PaperAudit); }
   events() {
+    this.flushPendingRotationWarnings();
     const read = new Set(this.db.prepare('SELECT id FROM paper_event_read').all().map(row => row.id));
     const audits = this.db.prepare('SELECT body FROM paper_audit ORDER BY rowid DESC LIMIT 1000').all().map(row => {
       const audit = JSON.parse(row.body as string) as PaperAudit;
@@ -914,6 +1385,8 @@ export class Store {
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
+    } finally {
+      this.flushPendingRotationWarnings();
     }
   }
   autopilotConfig(): { revision: number; policy: PaperAutopilotPolicy; armed: boolean; armedAt: string | null } {
@@ -946,6 +1419,17 @@ export class Store {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.autopilotConfig();
+      if (current.armed && patch.executionMode !== undefined && patch.executionMode !== current.policy.executionMode) {
+        const err = new Error('자율 모의매매 가동 중에는 실행 모드를 변경할 수 없습니다. 해제 후 모드를 변경하고 재가동하세요.') as Error & {
+          status?: number;
+          reasonCode?: string;
+          currentRevision?: number;
+        };
+        err.status = 409;
+        err.reasonCode = 'EXECUTION_MODE_LOCKED';
+        err.currentRevision = current.revision;
+        throw err;
+      }
       if (current.revision !== expectedRevision) {
         const err = new Error('다른 요청에서 자율 운용 정책이 변경되었습니다. 최신 리비전을 확인하세요.') as Error & {
           status?: number;
@@ -1064,11 +1548,752 @@ export class Store {
   updateAutopilotClaimStatus(requestId: string, status: string) {
     this.db.prepare('UPDATE autopilot_claims SET status=? WHERE request_id=?').run(status, requestId);
   }
-  releaseUnsentAutopilotClaim(requestId: string, signalKey: string) {
+  releaseUnsentAutopilotClaim(requestId: string, signalKey: string): boolean {
     // 확정 미전송(KisNotSent / KisRejected) 응답 트랜잭션 내부에서만 청구를 해제한다.
-    this.db
+    const res = this.db
       .prepare('DELETE FROM autopilot_claims WHERE request_id=? AND signal_key=?')
       .run(requestId, signalKey);
+    return res.changes === 1;
+  }
+  private markAutopilotPositionClosedInTx(account: string, code: string, closedAt: string): void {
+    const earliestOpenBuy = this.db
+      .prepare(
+        `SELECT MIN(c.rowid) AS min_open_rowid
+         FROM autopilot_claims c
+         LEFT JOIN paper_orders p ON p.request_id = c.request_id
+         WHERE c.account = ? AND c.code = ? AND c.side = 'buy'
+           AND (
+             c.status IN ('sending', 'accepted', 'partial', 'unknown')
+             OR json_extract(p.body, '$.status') IN ('sending', 'accepted', 'partial', 'unknown')
+           )`,
+      )
+      .get(account, code) as { min_open_rowid?: unknown } | undefined;
+
+    let sealUpToRowId: number;
+    if (earliestOpenBuy?.min_open_rowid !== null && earliestOpenBuy?.min_open_rowid !== undefined) {
+      // 현재 미결(sending/accepted/partial/unknown) 자체 매수 주문이 존재하면 해당 미결 주문은 절대 봉인하지 않음
+      sealUpToRowId = Math.max(0, Number(earliestOpenBuy.min_open_rowid) - 1);
+    } else {
+      const maxRow = this.db
+        .prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM autopilot_claims WHERE account=? AND code=?')
+        .get(account, code) as { max_rowid?: unknown } | undefined;
+      sealUpToRowId = Number(maxRow?.max_rowid ?? 0);
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_position_closures (account, code, closed_after_claim_rowid, closed_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(account, code) DO UPDATE SET
+           closed_after_claim_rowid = MAX(autopilot_position_closures.closed_after_claim_rowid, excluded.closed_after_claim_rowid),
+           closed_at = excluded.closed_at`,
+      )
+      .run(account, code, sealUpToRowId, closedAt);
+    this.db
+      .prepare('DELETE FROM autopilot_position_tracking WHERE account=? AND code=?')
+      .run(account, code);
+  }
+  sealLiquidatedAutopilotSymbol(account: string, code: string, closedAt: string): void {
+    if (this.db.isTransaction) {
+      this.markAutopilotPositionClosedInTx(account, code, closedAt);
+      return;
+    }
+    this.runInImmediateTx(() => {
+      this.markAutopilotPositionClosedInTx(account, code, closedAt);
+    });
+  }
+  autopilotPositionTracking(
+    account: string,
+    code: string,
+  ): {
+    managedQty: number;
+    sellFills: Record<string, number>;
+    apBuyFills: Record<string, number>;
+    updatedAt: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT managed_qty, sell_fills_json, ap_buy_fills_json, updated_at FROM autopilot_position_tracking WHERE account=? AND code=?',
+      )
+      .get(account, code) as
+      | {
+          managed_qty?: unknown;
+          sell_fills_json?: unknown;
+          ap_buy_fills_json?: unknown;
+          updated_at?: unknown;
+        }
+      | undefined;
+    if (!row) return null;
+    try {
+      const sellFills = JSON.parse(String(row.sell_fills_json ?? '{}')) as Record<string, number>;
+      const apBuyFills = JSON.parse(String(row.ap_buy_fills_json ?? '{}')) as Record<string, number>;
+      return {
+        managedQty: Math.max(0, Math.trunc(Number(row.managed_qty ?? 0))),
+        sellFills: sellFills && typeof sellFills === 'object' ? sellFills : {},
+        apBuyFills: apBuyFills && typeof apBuyFills === 'object' ? apBuyFills : {},
+        updatedAt: String(row.updated_at ?? ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * 특정 종목의 누적 매도 체결 수량 맵(`paper_orders` + `paper_orders_archive` + `brokerOrders` 중복 제거)과
+   * 마지막 청산 봉인 이후 자율 매수 claim별 체결 수량 맵을 산출한다.
+   */
+  computeSymbolOrderFillSnapshot(
+    account: string,
+    code: string,
+    brokerOrders?: readonly BrokerOrder[],
+  ): {
+    sellFills: Record<string, number>;
+    sellDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+        orgNo: string | null;
+        brokerIdNorm: string | null;
+      }
+    >;
+    apBuyFills: Record<string, number>;
+    apBuyDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+      }
+    >;
+    unsealedBuyFilledTotal: number;
+    sellsAfterUnsealedBuyTotal: number;
+  } {
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const sellFills: Record<string, number> = {};
+    const sellDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+        orgNo: string | null;
+        brokerIdNorm: string | null;
+      }
+    > = {};
+
+    const allLocal = this.paperOrdersAll();
+    const localByReq = new Map<string, PaperOrder>();
+    // 로컬 원장 주문과 브로커 행의 동일 주문 매핑(tradeDate:orgNo:brokerId -> requestId)
+    const localSellReqByComposite = new Map<string, string>();
+    const unorgLocalSellsByDateBroker = new Map<string, string[]>();
+
+    for (const o of allLocal) {
+      localByReq.set(o.requestId, o);
+      if (o.code !== code || o.side !== 'sell') continue;
+      const orgNorm = o.organization && o.organization.trim().length > 0 ? normId(o.organization) : null;
+      const brkNorm = o.brokerId && o.brokerId.trim().length > 0 ? normId(o.brokerId) : null;
+      if (brkNorm) {
+        if (orgNorm) {
+          const comp = `${o.tradeDate}:${orgNorm}:${brkNorm}`;
+          if (!localSellReqByComposite.has(comp)) {
+            localSellReqByComposite.set(comp, o.requestId);
+          }
+        } else {
+          const fb = `${o.tradeDate}:${brkNorm}`;
+          const arr = unorgLocalSellsByDateBroker.get(fb) ?? [];
+          arr.push(o.requestId);
+          unorgLocalSellsByDateBroker.set(fb, arr);
+        }
+      }
+      if (o.filled <= 0) continue;
+      const key = `r:${o.requestId}`;
+      const nextQty = Math.max(sellFills[key] ?? 0, o.filled);
+      sellFills[key] = nextQty;
+      sellDetails[key] = {
+        qty: nextQty,
+        date: o.tradeDate,
+        orgNo: orgNorm,
+        brokerIdNorm: brkNorm,
+      };
+    }
+
+    if (brokerOrders) {
+      const brokerSellCountByDateBroker = new Map<string, number>();
+      for (const r of brokerOrders) {
+        if (r.quantityInconsistent || r.code !== code || r.side !== 'sell' || r.filled <= 0) continue;
+        const fb = `${r.date}:${normId(r.brokerId)}`;
+        brokerSellCountByDateBroker.set(fb, (brokerSellCountByDateBroker.get(fb) ?? 0) + 1);
+      }
+      for (const r of brokerOrders) {
+        if (r.quantityInconsistent || r.code !== code || r.side !== 'sell' || r.filled <= 0) continue;
+        const orgNorm = normId(r.organization);
+        const brkNorm = normId(r.brokerId);
+        const composite = `${r.date}:${orgNorm}:${brkNorm}`;
+        let linkedReq = localSellReqByComposite.get(composite);
+        if (!linkedReq) {
+          const fb = `${r.date}:${brkNorm}`;
+          const cands = unorgLocalSellsByDateBroker.get(fb);
+          if (cands && cands.length === 1 && (brokerSellCountByDateBroker.get(fb) ?? 0) === 1) {
+            linkedReq = cands[0];
+          }
+        }
+        const key = linkedReq ? `r:${linkedReq}` : `b:${composite}`;
+        const nextQty = Math.max(sellFills[key] ?? 0, r.filled);
+        sellFills[key] = nextQty;
+        const prevDetail = sellDetails[key];
+        sellDetails[key] = {
+          qty: nextQty,
+          date: prevDetail?.date ?? r.date,
+          orgNo: prevDetail?.orgNo ?? orgNorm,
+          brokerIdNorm: prevDetail?.brokerIdNorm ?? brkNorm,
+        };
+      }
+    }
+
+    const closureRow = this.db
+      .prepare('SELECT closed_after_claim_rowid FROM autopilot_position_closures WHERE account=? AND code=?')
+      .get(account, code) as { closed_after_claim_rowid?: unknown } | undefined;
+    const minRowId = Number(closureRow?.closed_after_claim_rowid ?? 0);
+
+    const unsealedBuyClaims = this.db
+      .prepare(
+        "SELECT rowid, request_id, day, status, created_at FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? ORDER BY rowid",
+      )
+      .all(account, code, minRowId) as Array<{
+      request_id: string;
+      day: string;
+      status: string;
+      created_at: string;
+    }>;
+
+    const brokerBuyByComposite = new Map<string, number>();
+    const brokerBuyUniqueByDateBroker = new Map<string, number | null>();
+    if (brokerOrders) {
+      for (const r of brokerOrders) {
+        if (r.quantityInconsistent || r.code !== code || r.side !== 'buy' || r.filled <= 0) continue;
+        const comp = `${r.date}:${normId(r.organization)}:${normId(r.brokerId)}`;
+        brokerBuyByComposite.set(comp, Math.max(brokerBuyByComposite.get(comp) ?? 0, r.filled));
+        const fb = `${r.date}:${normId(r.brokerId)}`;
+        brokerBuyUniqueByDateBroker.set(fb, brokerBuyUniqueByDateBroker.has(fb) ? null : r.filled);
+      }
+    }
+
+    const apBuyFills: Record<string, number> = {};
+    const apBuyDetails: Record<
+      string,
+      {
+        qty: number;
+        date: string;
+      }
+    > = {};
+    let unsealedBuyFilledTotal = 0;
+    let earliestBuyDate: string | null = null;
+
+    for (const claim of unsealedBuyClaims) {
+      const reqId = String(claim.request_id);
+      const localOrder = localByReq.get(reqId);
+      let filled = localOrder?.filled ?? 0;
+      if (localOrder?.brokerId) {
+        if (localOrder.organization && localOrder.organization.trim().length > 0) {
+          const comp = `${localOrder.tradeDate}:${normId(localOrder.organization)}:${normId(localOrder.brokerId)}`;
+          filled = Math.max(filled, brokerBuyByComposite.get(comp) ?? 0);
+        } else {
+          const fb = `${localOrder.tradeDate}:${normId(localOrder.brokerId)}`;
+          const uniq = brokerBuyUniqueByDateBroker.get(fb);
+          if (typeof uniq === 'number') {
+            filled = Math.max(filled, uniq);
+          }
+        }
+      }
+      if (filled > 0) {
+        apBuyFills[reqId] = filled;
+        unsealedBuyFilledTotal += filled;
+        const bDate = localOrder?.tradeDate ?? String(claim.day).replaceAll('-', '');
+        apBuyDetails[reqId] = {
+          qty: filled,
+          date: bDate,
+        };
+        if (earliestBuyDate === null || bDate < earliestBuyDate) {
+          earliestBuyDate = bDate;
+        }
+      }
+    }
+
+    let sellsAfterUnsealedBuyTotal = 0;
+    if (earliestBuyDate !== null) {
+      for (const detail of Object.values(sellDetails)) {
+        // KIS ord_tmd·odno는 주문 제출 순번일 뿐 체결 시각이 아니므로 동일 거래일(>= earliestBuyDate) 매도는 항상 Fail-Closed로 차감한다.
+        if (detail.date >= earliestBuyDate) {
+          sellsAfterUnsealedBuyTotal += detail.qty;
+        }
+      }
+    }
+
+    return {
+      sellFills,
+      sellDetails,
+      apBuyFills,
+      apBuyDetails,
+      unsealedBuyFilledTotal,
+      sellsAfterUnsealedBuyTotal,
+    };
+  }
+  /**
+   * 신 매도 체결키(`b:날짜:orgNo:번호` · `r:requestId`), R5 키(`brk:...` · `req:...`),
+   * 그리고 R4 이전 레거시 키(`b:날짜:번호`)를 모두 대조하여 이미 차감 반영된 매도 수량을 제외한
+   * 순증가 매도 체결 이벤트 목록을 산출한다(레거시 키 중복 차감 원천 차단).
+   */
+  resolveIncrementalSellEvents(
+    sellDetails: Readonly<
+      Record<
+        string,
+        {
+          qty: number;
+          date: string;
+          orgNo: string | null;
+          brokerIdNorm: string | null;
+        }
+      >
+    >,
+    priorSellFills: Readonly<Record<string, number>>,
+  ): Array<{ qty: number; date: string }> {
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const priorByReq = new Map<string, number>();
+    const priorByComposite = new Map<string, number>();
+    const legacyBrokerCredits = new Map<string, number>();
+
+    for (const [rawKey, rawVal] of Object.entries(priorSellFills)) {
+      const val = Number(rawVal);
+      if (!Number.isFinite(val) || val <= 0) continue;
+      if (rawKey.startsWith('r:')) {
+        const reqId = rawKey.slice(2);
+        priorByReq.set(reqId, Math.max(priorByReq.get(reqId) ?? 0, val));
+      } else if (rawKey.startsWith('req:')) {
+        const reqId = rawKey.slice(4);
+        priorByReq.set(reqId, Math.max(priorByReq.get(reqId) ?? 0, val));
+      } else if (rawKey.startsWith('brk:')) {
+        const parts = rawKey.slice(4).split('::');
+        if (parts.length === 3) {
+          const comp = `${parts[0]}:${normId(parts[1]!)}:${normId(parts[2]!)}`;
+          priorByComposite.set(comp, Math.max(priorByComposite.get(comp) ?? 0, val));
+        }
+      } else if (rawKey.startsWith('b:')) {
+        const parts = rawKey.split(':');
+        if (parts.length === 4) {
+          const comp = `${parts[1]}:${normId(parts[2]!)}:${normId(parts[3]!)}`;
+          priorByComposite.set(comp, Math.max(priorByComposite.get(comp) ?? 0, val));
+        } else if (parts.length === 3) {
+          // 레거시 포맷 키 b:YYYYMMDD:000123 (선행 0 정규화하여 크레딧 풀 적립)
+          const lk = `${parts[1]}:${normId(parts[2]!)}`;
+          legacyBrokerCredits.set(lk, (legacyBrokerCredits.get(lk) ?? 0) + val);
+        }
+      }
+    }
+
+    const out: Array<{ qty: number; date: string }> = [];
+    for (const [key, detail] of Object.entries(sellDetails)) {
+      let exact = 0;
+      if (key.startsWith('r:')) {
+        const reqId = key.slice(2);
+        exact = priorByReq.get(reqId) ?? 0;
+        if (detail.orgNo && detail.brokerIdNorm) {
+          exact = Math.max(
+            exact,
+            priorByComposite.get(`${detail.date}:${detail.orgNo}:${detail.brokerIdNorm}`) ?? 0,
+          );
+        }
+      } else if (detail.orgNo !== null && detail.brokerIdNorm !== null) {
+        exact = priorByComposite.get(`${detail.date}:${detail.orgNo}:${detail.brokerIdNorm}`) ?? 0;
+      }
+
+      const unexplained = Math.max(0, detail.qty - exact);
+      let usedLegacy = 0;
+      if (unexplained > 0 && detail.brokerIdNorm !== null) {
+        const lk = `${detail.date}:${detail.brokerIdNorm}`;
+        const avail = legacyBrokerCredits.get(lk) ?? 0;
+        if (avail > 0) {
+          usedLegacy = Math.min(unexplained, avail);
+          legacyBrokerCredits.set(lk, avail - usedLegacy);
+        }
+      }
+      const delta = Math.max(0, detail.qty - (exact + usedLegacy));
+      if (delta > 0) {
+        out.push({
+          qty: delta,
+          date: detail.date,
+        });
+      }
+    }
+    return out;
+  }
+  /**
+   * 기준 스냅샷(`baselineSellFills`) 이후 새로 확인된 매도 체결 수량 합계를 반환한다.
+   */
+  computeIncrementalSellFilledQty(
+    account: string,
+    code: string,
+    baselineSellFills: Readonly<Record<string, number>>,
+    brokerOrders?: readonly BrokerOrder[],
+  ): number {
+    const snap = this.computeSymbolOrderFillSnapshot(account, code, brokerOrders);
+    return this.resolveIncrementalSellEvents(snap.sellDetails, baselineSellFills).reduce(
+      (sum, ev) => sum + ev.qty,
+      0,
+    );
+  }
+  /**
+   * 추적 테이블(`autopilot_position_tracking`)이 도입되기 전 저장된 구형 원장 포지션(`prior` 존재 · `tracking === null`)을
+   * 최초 마이그레이션 대조할 때, `priorUpdatedAt` 시점까지 이미 로컬 원장에 반영되어 있던 과거 자체 매수·매도 체결 키들을
+   * 사전 반영 완료(baseline)로 산출하여 `prior.managedQty`에 이미 포함된 수량의 중복 가산·차감을 차단한다.
+   */
+  resolveLegacyMigrationBaseline(
+    account: string,
+    code: string,
+    priorUpdatedAt: string,
+    fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>,
+  ): { sellFills: Record<string, number>; apBuyFills: Record<string, number> } {
+    const apBuyFills: Record<string, number> = {};
+    const sellFills: Record<string, number> = {};
+    const priorMs = Date.parse(priorUpdatedAt);
+    const priorObsCompact = Number.isFinite(priorMs)
+      ? new Date(priorMs + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '')
+      : null;
+
+    const localByReq = new Map<string, PaperOrder>();
+    for (const o of this.paperOrdersAll()) {
+      localByReq.set(o.requestId, o);
+    }
+
+    const claimCreatedByReq = new Map<string, string>();
+    const claimRows = this.db
+      .prepare(
+        "SELECT request_id, created_at FROM autopilot_claims WHERE account=? AND code=? AND side='buy'",
+      )
+      .all(account, code) as Array<{ request_id: string; created_at: string }>;
+    for (const c of claimRows) {
+      claimCreatedByReq.set(String(c.request_id), String(c.created_at));
+    }
+
+    const metaUpdatedByReq = new Map<string, string>();
+    const metaRows = this.db
+      .prepare('SELECT request_id, updated_at FROM paper_order_meta')
+      .all() as Array<{ request_id: string; updated_at: string }>;
+    for (const m of metaRows) {
+      metaUpdatedByReq.set(String(m.request_id), String(m.updated_at));
+    }
+
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+
+    const provenSellBaselineQty = (reqId: string, order: PaperOrder): number => {
+      if (!Number.isFinite(priorMs)) return 0;
+      const inlineUpdated = (order as { updatedAt?: unknown }).updatedAt;
+      if (typeof inlineUpdated === 'string') {
+        const inlineUpdatedMs = Date.parse(inlineUpdated);
+        if (!Number.isFinite(inlineUpdatedMs) || inlineUpdatedMs > priorMs) return 0;
+      }
+      const metaIso = metaUpdatedByReq.get(reqId);
+      if (metaIso !== undefined) {
+        const metaMs = Date.parse(metaIso);
+        if (!Number.isFinite(metaMs) || metaMs > priorMs) return 0;
+      }
+
+      // 주의: paper_order_checks.observed_at 및 수량(reconciledFilled) 없는 단순 reconciledAt은
+      // 부분체결 시점 기록과 구분되지 않아 종결 체결 수량을 입증하지 못하므로 절대 기준량 근거로 쓰지 않는다.
+      let provenQty = 0;
+
+      const inlineReconciled = (order as { reconciledAt?: unknown }).reconciledAt;
+      const inlineReconciledFilled = (order as { reconciledFilled?: unknown }).reconciledFilled;
+      if (typeof inlineReconciled === 'string') {
+        const recMs = Date.parse(inlineReconciled);
+        if (!Number.isFinite(recMs) || recMs > priorMs) return 0;
+        if (
+          typeof inlineReconciledFilled === 'number' &&
+          Number.isSafeInteger(inlineReconciledFilled) &&
+          inlineReconciledFilled > 0
+        ) {
+          provenQty = Math.max(provenQty, Math.min(order.filled, inlineReconciledFilled));
+        }
+      }
+
+      const audits = this.paperAudit(reqId);
+      for (const a of audits) {
+        if (
+          a.action === 'reconcile' ||
+          a.action === 'recovery-confirm' ||
+          a.action === 'response' ||
+          a.action === 'cancel-response'
+        ) {
+          const evMs = a.evidence?.observedAt ? Date.parse(a.evidence.observedAt) : NaN;
+          const atMs = Date.parse(a.at);
+          if ((Number.isFinite(evMs) && evMs > priorMs) || (Number.isFinite(atMs) && atMs > priorMs)) {
+            return 0;
+          }
+          if (
+            (a.action === 'reconcile' || a.action === 'recovery-confirm') &&
+            SETTLED_PAPER_STATUSES.has(a.after)
+          ) {
+            const proofMs = Number.isFinite(evMs) ? evMs : atMs;
+            const evOrders = a.evidence?.orders;
+            if (Number.isFinite(proofMs) && proofMs <= priorMs && Array.isArray(evOrders) && order.brokerId) {
+              const ordOrgNorm =
+                order.organization && order.organization.trim().length > 0
+                  ? normId(order.organization)
+                  : null;
+              const ordBrkNorm = normId(order.brokerId);
+              const matchedEvRows = evOrders.filter(
+                (r) =>
+                  normId(r.brokerId) === ordBrkNorm &&
+                  (ordOrgNorm === null || normId(r.organization) === ordOrgNorm),
+              );
+              if (
+                matchedEvRows.length === 1 &&
+                !matchedEvRows[0]!.quantityInconsistent &&
+                Number.isSafeInteger(matchedEvRows[0]!.filled) &&
+                matchedEvRows[0]!.filled > 0
+              ) {
+                provenQty = Math.max(provenQty, Math.min(order.filled, matchedEvRows[0]!.filled));
+              }
+            }
+          }
+        }
+      }
+
+      return provenQty;
+    };
+
+    for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
+      const localOrder = localByReq.get(reqId);
+      const createdIso = localOrder?.createdAt ?? claimCreatedByReq.get(reqId);
+      const createdMs = createdIso ? Date.parse(createdIso) : NaN;
+      const existedOnOrBeforePrior =
+        !Number.isFinite(priorMs) || !Number.isFinite(createdMs) || createdMs <= priorMs;
+      if (existedOnOrBeforePrior) {
+        // 비대칭 Fail-Closed(가산 방향): createdAt <= prior.updatedAt인 구형 자체 매수는 사후 상태 변이(unknown -> partial 등)와 무관하게 이미 반영 완료로 간주
+        const baselineQty = Math.max(detail.qty, localOrder?.filled ?? 0);
+        if (baselineQty > 0) {
+          apBuyFills[reqId] = baselineQty;
+        }
+      }
+    }
+
+    for (const [key, detail] of Object.entries(fillSnap.sellDetails)) {
+      if (key.startsWith('r:')) {
+        const reqId = key.slice(2);
+        const localOrder = localByReq.get(reqId);
+        if (!localOrder || !SETTLED_PAPER_STATUSES.has(localOrder.status)) {
+          continue;
+        }
+        const createdMs = Date.parse(localOrder.createdAt);
+        const createdOnOrBeforePrior =
+          Number.isFinite(priorMs) && Number.isFinite(createdMs) && createdMs <= priorMs;
+        if (
+          createdOnOrBeforePrior &&
+          localOrder.filled > 0 &&
+          detail.qty <= localOrder.filled
+        ) {
+          const provenBaseline = provenSellBaselineQty(reqId, localOrder);
+          if (provenBaseline > 0) {
+            sellFills[key] = provenBaseline;
+          }
+        }
+      } else if (priorObsCompact !== null && detail.date < priorObsCompact) {
+        sellFills[key] = detail.qty;
+      }
+    }
+
+    return { sellFills, apBuyFills };
+  }
+  /**
+   * 관측 사이의 신규 자체 매수 체결(`+newBuy`)과 신규 매도 체결(`-newSell`)을 적용하여
+   * `0 <= managedQty <= heldQty` 불변식을 만족하는 최신 관리 수량을 산출한다.
+   * - 서로 다른 거래일(`dateA < dateB`) 간에는 거래일 순(전일 체결 완결 → 익일 체결)으로 시뮬레이션한다.
+   * - 같은 거래일(`tradeDate`) 내부에서는 KIS `ord_tmd`(주문 제출 시각 ≠ 체결 시각)로 실제 체결 선후를
+   *   증명할 수 없으므로, 항상 Fail-Closed 보수적 하한 `Math.max(0, curManaged + sameDayAutopilotBuy - sameDaySell)`을 적용한다.
+   */
+  computeNextAutopilotManagedQty(params: {
+    heldQty: number;
+    priorAccountQty?: number;
+    baseManagedQty: number;
+    priorSellFills?: Readonly<Record<string, number>>;
+    priorApBuyFills?: Readonly<Record<string, number>>;
+    account?: string;
+    code?: string;
+    legacyPriorUpdatedAt?: string;
+    fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>;
+  }): { nextManagedQty: number; hasNewApBuy: boolean } {
+    const {
+      heldQty,
+      baseManagedQty,
+      account,
+      code,
+      legacyPriorUpdatedAt,
+      fillSnap,
+    } = params;
+    const legacyBaseline =
+      params.priorSellFills === undefined &&
+      params.priorApBuyFills === undefined &&
+      account !== undefined &&
+      code !== undefined &&
+      legacyPriorUpdatedAt !== undefined
+        ? this.resolveLegacyMigrationBaseline(account, code, legacyPriorUpdatedAt, fillSnap)
+        : null;
+    const priorSellFills = params.priorSellFills ?? legacyBaseline?.sellFills ?? {};
+    const priorApBuyFills = params.priorApBuyFills ?? legacyBaseline?.apBuyFills ?? {};
+    const safeHeldQty = Math.max(0, Math.floor(heldQty));
+    const safeBaseManaged = Math.max(0, Math.floor(baseManagedQty));
+
+    const byDate = new Map<
+      string,
+      {
+        apBuyQty: number;
+        sellQty: number;
+      }
+    >();
+    const ensureDayBucket = (d: string) => {
+      let bucket = byDate.get(d);
+      if (!bucket) {
+        bucket = { apBuyQty: 0, sellQty: 0 };
+        byDate.set(d, bucket);
+      }
+      return bucket;
+    };
+
+    let hasNewApBuy = false;
+    for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
+      const prev = Number(priorApBuyFills[reqId] ?? 0);
+      const delta = Math.max(0, detail.qty - (Number.isFinite(prev) ? prev : 0));
+      if (delta > 0) {
+        hasNewApBuy = true;
+        ensureDayBucket(detail.date).apBuyQty += delta;
+      }
+    }
+
+    const sellEvents = this.resolveIncrementalSellEvents(fillSnap.sellDetails, priorSellFills);
+    for (const s of sellEvents) {
+      ensureDayBucket(s.date).sellQty += s.qty;
+    }
+
+    const sortedDates = [...byDate.keys()].sort();
+    let curManaged = safeBaseManaged;
+
+    for (const d of sortedDates) {
+      const b = byDate.get(d)!;
+      curManaged = Math.max(0, curManaged + b.apBuyQty - b.sellQty);
+    }
+
+    const clamped = Math.max(0, Math.min(safeHeldQty, curManaged));
+    return { nextManagedQty: clamped, hasNewApBuy };
+  }
+  /**
+   * 개별 포지션의 마지막 검증 완료 체결 대조일(`YYYYMMDD`, KST)을 반환한다.
+   * `tracking` 행이 있으면 오직 검증된 대조 시점에만 갱신되는 `tracking.updatedAt`을 기준으로 삼는다.
+   */
+  lastVerifiedPositionObsDateCompact(
+    pos: Pick<PaperAutopilotPositionState, 'updatedAt' | 'entryDay'>,
+    tracking: { updatedAt: string } | null,
+  ): string | null {
+    const isoToKstCompact = (iso?: string | null): string | null => {
+      if (!iso) return null;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return null;
+      return new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+    };
+    if (tracking) {
+      return isoToKstCompact(tracking.updatedAt);
+    }
+    const posComp = isoToKstCompact(pos.updatedAt);
+    const entryComp = pos.entryDay.replaceAll('-', '');
+    if (posComp && /^\d{8}$/.test(entryComp)) {
+      return posComp < entryComp ? posComp : entryComp;
+    }
+    return posComp ?? (/^\d{8}$/.test(entryComp) ? entryComp : null);
+  }
+  /**
+   * 이월·유지 중인 관리 포지션 및 손상 범위 조회로 동결된 추적 행(`autopilot_position_tracking`)의
+   * 가장 이른 직전 관측일(`earliestRawCompact`)과 최대 조회 창(`maxLookbackDays`) 클램프 시작일(`queryFromCompact`)을 반환한다.
+   */
+  earliestManagedObservationPlan(
+    account: string,
+    todayCompact: string,
+    maxLookbackDays = 14,
+  ): { earliestRawCompact: string | null; queryFromCompact: string | null } {
+    if (!/^\d{8}$/.test(todayCompact)) {
+      return { earliestRawCompact: null, queryFromCompact: null };
+    }
+    const isoToKstCompact = (iso?: string | null): string | null => {
+      if (!iso) return null;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return null;
+      return new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+    };
+    const candidates: string[] = [];
+    const consider = (cand: string | null) => {
+      if (cand && /^\d{8}$/.test(cand) && cand < todayCompact) {
+        candidates.push(cand);
+      }
+    };
+
+    for (const pos of this.autopilotPositions(account)) {
+      const tracking = this.autopilotPositionTracking(account, pos.code);
+      if (!pos.managedByAutopilot && !(tracking && tracking.managedQty > 0)) continue;
+      consider(this.lastVerifiedPositionObsDateCompact(pos, tracking));
+    }
+
+    const rawTrackingRows = this.db
+      .prepare('SELECT managed_qty, updated_at FROM autopilot_position_tracking WHERE account=?')
+      .all(account) as Array<{ managed_qty?: unknown; updated_at?: unknown }>;
+    for (const tr of rawTrackingRows) {
+      if (Number(tr.managed_qty ?? 0) > 0 && typeof tr.updated_at === 'string') {
+        consider(isoToKstCompact(tr.updated_at));
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { earliestRawCompact: null, queryFromCompact: null };
+    }
+    candidates.sort();
+    const earliest = candidates[0]!;
+    const todayUtcMs = Date.parse(
+      `${todayCompact.slice(0, 4)}-${todayCompact.slice(4, 6)}-${todayCompact.slice(6, 8)}T00:00:00Z`,
+    );
+    const minAllowedCompact = new Date(todayUtcMs - Math.max(1, maxLookbackDays) * 86_400_000)
+      .toISOString()
+      .slice(0, 10)
+      .replaceAll('-', '');
+    return {
+      earliestRawCompact: earliest,
+      queryFromCompact: earliest < minAllowedCompact ? minAllowedCompact : earliest,
+    };
+  }
+  earliestManagedObservationDateCompact(
+    account: string,
+    todayCompact: string,
+    maxLookbackDays = 14,
+  ): string | null {
+    return this.earliestManagedObservationPlan(account, todayCompact, maxLookbackDays).queryFromCompact;
+  }
+  /**
+   * 마지막 전량 청산 이후 현재까지 열린 자율 모의매매 신규 진입(`side='buy'`, `status != 'rejected'`) 이력이 있는지 확인한다.
+   */
+  hasAutopilotEntryForSymbol(account: string, code: string, sinceIso?: string | null): boolean {
+    const closureRow = this.db
+      .prepare('SELECT closed_after_claim_rowid FROM autopilot_position_closures WHERE account=? AND code=?')
+      .get(account, code) as { closed_after_claim_rowid?: unknown } | undefined;
+    const minRowId = Number(closureRow?.closed_after_claim_rowid ?? 0);
+    if (sinceIso) {
+      return Boolean(
+        this.db
+          .prepare(
+            "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? AND created_at>=? LIMIT 1",
+          )
+          .get(account, code, minRowId, sinceIso),
+      );
+    }
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? LIMIT 1",
+        )
+        .get(account, code, minRowId),
+    );
   }
   autopilotDayClaimedRequestIds(account: string, day: string): string[] {
     return this.db
@@ -1213,6 +2438,65 @@ export class Store {
       .run(account, day, next, nowIso);
     return next;
   }
+  /**
+   * 계좌·거래일별 일반 또는 보호청산(`protective_exit`) 일일 발주 시도 누적 횟수를 반환한다.
+   */
+  autopilotDailyAttemptCount(
+    account: string,
+    day: string,
+    intent: PaperAutopilotOrderIntent = 'entry',
+  ): number {
+    if (intent === 'protective_exit') {
+      const prot = this.db
+        .prepare('SELECT attempt_count FROM autopilot_protective_quota WHERE account=? AND day=?')
+        .get(account, day);
+      return prot ? Number(prot.attempt_count ?? 0) : 0;
+    }
+    const row = this.db
+      .prepare('SELECT attempt_count FROM autopilot_daily_quota WHERE account=? AND day=?')
+      .get(account, day);
+    return row ? Number(row.attempt_count ?? 0) : 0;
+  }
+  /**
+   * 명백한 pre-send(`KisNotSent`) 미전송 중단 시 동일 SQLite 트랜잭션 안에서
+   * `requestId`당 최대 1회만 해당 버킷(`autopilot_daily_quota` 또는 `autopilot_protective_quota`)의
+   * `attempt_count = MAX(0, attempt_count - 1)` 보상 감소를 수행한다.
+   */
+  refundAutopilotDailyAttemptInTx(params: {
+    requestId: string;
+    account: string;
+    day: string;
+    intent: PaperAutopilotOrderIntent;
+    nowIso: string;
+  }): boolean {
+    const guard = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO autopilot_quota_refunds (request_id, account, day, intent, refunded_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(params.requestId, params.account, params.day, params.intent, params.nowIso);
+    if (guard.changes !== 1) {
+      return false;
+    }
+    if (params.intent === 'protective_exit') {
+      this.db
+        .prepare(
+          `UPDATE autopilot_protective_quota
+           SET attempt_count = MAX(0, attempt_count - 1), updated_at = ?
+           WHERE account = ? AND day = ?`,
+        )
+        .run(params.nowIso, params.account, params.day);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE autopilot_daily_quota
+           SET attempt_count = MAX(0, attempt_count - 1), updated_at = ?
+           WHERE account = ? AND day = ?`,
+        )
+        .run(params.nowIso, params.account, params.day);
+    }
+    return true;
+  }
   recordAutopilotOrderRejectionInTx(params: {
     account: string;
     day: string;
@@ -1354,17 +2638,106 @@ export class Store {
       this.recordAutopilotRateLimitCooldownInTx(account, day, nowMs, durationMs);
     });
   }
+  /**
+   * 단일 계좌·거래일(`account_loss_latch` + `morning_stops` + `autopilot_loss_latch`) 기준으로
+   * 일일 손실 한도 도달 래치가 잠겨 있는지 통합 판정한다.
+   */
+  isAccountLossLatched(account: string, day: string): boolean {
+    const normalizedDay = isoDay(day);
+    const unified = this.db
+      .prepare('SELECT locked FROM account_loss_latch WHERE account=? AND day=?')
+      .get(account, normalizedDay);
+    if (unified && Number(unified.locked) === 1) {
+      return true;
+    }
+    if (this.db.prepare('SELECT 1 FROM morning_stops WHERE account=? AND day=?').get(account, normalizedDay)) {
+      return true;
+    }
+    const ap = this.db
+      .prepare('SELECT locked FROM autopilot_loss_latch WHERE account=? AND day=?')
+      .get(account, normalizedDay);
+    return Boolean(ap && Number(ap.locked) === 1);
+  }
+  private latchAccountLossInTx(params: {
+    account: string;
+    day: string;
+    source: 'manual' | 'morning' | 'autopilot' | 'strategy';
+    baselineEquity?: number;
+    observedEquity?: number;
+    lossLimit?: number;
+    nowIso?: string;
+  }): { newlyLocked: boolean } {
+    const normalizedDay = isoDay(params.day);
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const wasLocked = this.isAccountLossLatched(params.account, normalizedDay);
+    this.db
+      .prepare(
+        `INSERT INTO account_loss_latch
+         (account, day, locked, source, baseline_equity, observed_equity, loss_limit, locked_at)
+         VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+         ON CONFLICT(account, day) DO UPDATE SET
+           locked = 1,
+           baseline_equity = COALESCE(account_loss_latch.baseline_equity, excluded.baseline_equity),
+           observed_equity = COALESCE(excluded.observed_equity, account_loss_latch.observed_equity),
+           loss_limit = COALESCE(excluded.loss_limit, account_loss_latch.loss_limit)`,
+      )
+      .run(
+        params.account,
+        normalizedDay,
+        params.source,
+        params.baselineEquity ?? null,
+        params.observedEquity ?? null,
+        params.lossLimit ?? null,
+        nowIso,
+      );
+    this.db.prepare('INSERT OR IGNORE INTO morning_stops VALUES (?, ?)').run(params.account, normalizedDay);
+    this.db
+      .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=? AND locked=0')
+      .run(nowIso, params.account, normalizedDay);
+    return { newlyLocked: !wasLocked };
+  }
+  /**
+   * 수동·장전·자율·전략 어느 경로에서든 일일 손실 한도에 도달하면
+   * 단일 계좌·거래일 손실 래치(`account_loss_latch`)를 즉시 영속 잠금하고 타 경로 상태와 동기화한다.
+   */
+  latchAccountLoss(params: {
+    account: string;
+    day: string;
+    source: 'manual' | 'morning' | 'autopilot' | 'strategy';
+    baselineEquity?: number;
+    observedEquity?: number;
+    lossLimit?: number;
+    nowIso?: string;
+  }): { newlyLocked: boolean } {
+    if (this.db.isTransaction) {
+      return this.latchAccountLossInTx(params);
+    }
+    return this.runInImmediateTx(() => this.latchAccountLossInTx(params));
+  }
   autopilotLossLatch(
     account: string,
     day: string,
   ): { baselineEquity: number; locked: boolean; updatedAt: string } | null {
+    const normalizedDay = isoDay(day);
     const row = this.db
       .prepare('SELECT baseline_equity, locked, updated_at FROM autopilot_loss_latch WHERE account=? AND day=?')
-      .get(account, day);
-    if (!row) return null;
+      .get(account, normalizedDay);
+    if (!row) {
+      const unified = this.db
+        .prepare('SELECT baseline_equity, locked, locked_at FROM account_loss_latch WHERE account=? AND day=?')
+        .get(account, normalizedDay);
+      if (unified && Number(unified.locked) === 1 && typeof unified.baseline_equity === 'number' && unified.baseline_equity > 0) {
+        return {
+          baselineEquity: Number(unified.baseline_equity),
+          locked: true,
+          updatedAt: String(unified.locked_at),
+        };
+      }
+      return null;
+    }
     return {
       baselineEquity: Number(row.baseline_equity),
-      locked: Number(row.locked) === 1,
+      locked: Number(row.locked) === 1 || this.isAccountLossLatched(account, normalizedDay),
       updatedAt: String(row.updated_at),
     };
   }
@@ -1378,7 +2751,18 @@ export class Store {
     initialBaselineEquity?: number,
   ): { baselineEquity: number; locked: boolean; newlyLocked: boolean } | null {
     return this.runInImmediateTx(() => {
-      let existing = this.autopilotLossLatch(account, day);
+      const normalizedDay = isoDay(day);
+      const alreadyUnifiedLocked = this.isAccountLossLatched(account, normalizedDay);
+      const rawRow = this.db
+        .prepare('SELECT baseline_equity, locked, updated_at FROM autopilot_loss_latch WHERE account=? AND day=?')
+        .get(account, normalizedDay);
+      let existing = rawRow
+        ? {
+            baselineEquity: Number(rawRow.baseline_equity),
+            locked: Number(rawRow.locked) === 1 || alreadyUnifiedLocked,
+            updatedAt: String(rawRow.updated_at),
+          }
+        : null;
       if (!existing) {
         if (!initIfMissing) {
           return null;
@@ -1391,10 +2775,14 @@ export class Store {
             : currentEquity;
         this.db
           .prepare(
-            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, 0, ?)',
+            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, ?, ?)',
           )
-          .run(account, day, seedBaseline, nowIso);
-        existing = { baselineEquity: seedBaseline, locked: false, updatedAt: nowIso };
+          .run(account, normalizedDay, seedBaseline, alreadyUnifiedLocked ? 1 : 0, nowIso);
+        existing = { baselineEquity: seedBaseline, locked: alreadyUnifiedLocked, updatedAt: nowIso };
+      } else if (alreadyUnifiedLocked && Number(rawRow?.locked ?? 0) === 0) {
+        this.db
+          .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=?')
+          .run(nowIso, account, normalizedDay);
       }
       const breached = existing.baselineEquity - currentEquity >= dailyLossLimit;
       const nextLocked = existing.locked || breached;
@@ -1402,7 +2790,18 @@ export class Store {
       if (newlyLocked) {
         this.db
           .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=?')
-          .run(nowIso, account, day);
+          .run(nowIso, account, normalizedDay);
+      }
+      if (nextLocked) {
+        this.latchAccountLossInTx({
+          account,
+          day: normalizedDay,
+          source: 'autopilot',
+          baselineEquity: existing.baselineEquity,
+          observedEquity: currentEquity,
+          lossLimit: dailyLossLimit,
+          nowIso,
+        });
       }
       return { baselineEquity: existing.baselineEquity, locked: nextLocked, newlyLocked };
     });
@@ -1416,27 +2815,32 @@ export class Store {
     nowIso: string;
   }): { baselineEquity: number; locked: boolean; newlyLocked: boolean } {
     return this.runInImmediateTx(() => {
+      const normalizedDay = isoDay(params.day);
       const validCandidate =
         Number.isFinite(params.candidateBaselineEquity) && params.candidateBaselineEquity > 0
           ? params.candidateBaselineEquity
           : params.currentEquity;
-      const existing = this.autopilotLossLatch(params.account, params.day);
+      const alreadyUnifiedLocked = this.isAccountLossLatched(params.account, normalizedDay);
+      const rawRow = this.db
+        .prepare('SELECT baseline_equity, locked, updated_at FROM autopilot_loss_latch WHERE account=? AND day=?')
+        .get(params.account, normalizedDay);
       let nextBaseline: number;
-      let prevLocked = false;
-      if (!existing) {
+      let prevLocked = alreadyUnifiedLocked;
+      if (!rawRow) {
         nextBaseline = validCandidate;
         this.db
           .prepare(
-            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, 0, ?)',
+            'INSERT INTO autopilot_loss_latch (account, day, baseline_equity, locked, updated_at) VALUES (?, ?, ?, ?, ?)',
           )
-          .run(params.account, params.day, nextBaseline, params.nowIso);
+          .run(params.account, normalizedDay, nextBaseline, alreadyUnifiedLocked ? 1 : 0, params.nowIso);
       } else {
-        prevLocked = existing.locked;
-        nextBaseline = Math.max(existing.baselineEquity, validCandidate);
-        if (nextBaseline > existing.baselineEquity) {
+        prevLocked = Number(rawRow.locked) === 1 || alreadyUnifiedLocked;
+        const prevBaseline = Number(rawRow.baseline_equity);
+        nextBaseline = Math.max(prevBaseline, validCandidate);
+        if (nextBaseline > prevBaseline || (alreadyUnifiedLocked && Number(rawRow.locked) === 0)) {
           this.db
-            .prepare('UPDATE autopilot_loss_latch SET baseline_equity=?, updated_at=? WHERE account=? AND day=?')
-            .run(nextBaseline, params.nowIso, params.account, params.day);
+            .prepare('UPDATE autopilot_loss_latch SET baseline_equity=?, locked=?, updated_at=? WHERE account=? AND day=?')
+            .run(nextBaseline, prevLocked ? 1 : 0, params.nowIso, params.account, normalizedDay);
         }
       }
       const breached = nextBaseline - params.currentEquity >= params.dailyLossLimit;
@@ -1445,7 +2849,18 @@ export class Store {
       if (newlyLocked) {
         this.db
           .prepare('UPDATE autopilot_loss_latch SET locked=1, updated_at=? WHERE account=? AND day=?')
-          .run(params.nowIso, params.account, params.day);
+          .run(params.nowIso, params.account, normalizedDay);
+      }
+      if (nextLocked) {
+        this.latchAccountLossInTx({
+          account: params.account,
+          day: normalizedDay,
+          source: 'autopilot',
+          baselineEquity: nextBaseline,
+          observedEquity: params.currentEquity,
+          lossLimit: params.dailyLossLimit,
+          nowIso: params.nowIso,
+        });
       }
       return { baselineEquity: nextBaseline, locked: nextLocked, newlyLocked };
     });
@@ -1491,15 +2906,18 @@ export class Store {
       candidates.push(preOpenMorningEquity);
     }
 
-    const latch = this.autopilotLossLatch(account, day);
+    const latchRow = this.db
+      .prepare('SELECT baseline_equity FROM autopilot_loss_latch WHERE account=? AND day=?')
+      .get(account, isoDay(day));
+    const latchBaseline = latchRow ? Number(latchRow.baseline_equity) : null;
     if (
       baselineState?.preOpenVerified === true &&
       !baselineState.unverified &&
-      latch !== null &&
-      Number.isFinite(latch.baselineEquity) &&
-      latch.baselineEquity > 0
+      latchBaseline !== null &&
+      Number.isFinite(latchBaseline) &&
+      latchBaseline > 0
     ) {
-      candidates.push(latch.baselineEquity);
+      candidates.push(latchBaseline);
     }
 
     const priorClose = this.latestPriorAutopilotDailyClose(account, day);
@@ -1568,16 +2986,260 @@ export class Store {
       )
       .run(account, validated.code, JSON.stringify(validated), validated.updatedAt);
   }
-  replaceAutopilotPositions(account: string, positions: PaperAutopilotPositionState[]) {
+  replaceAutopilotPositions(
+    account: string,
+    positions: PaperAutopilotPositionState[],
+    options?: {
+      sealUnheldHistoricalClaims?: boolean;
+      preserveAllTracking?: boolean;
+      preserveFrozenTrackingCodes?: ReadonlySet<string>;
+      trackingByCode?: ReadonlyMap<
+        string,
+        {
+          managedQty: number;
+          sellFills: Record<string, number>;
+          apBuyFills: Record<string, number>;
+        }
+      >;
+    },
+  ) {
+    const nowIso = new Date().toISOString();
     this.runInImmediateTx(() => {
+      const priorList = this.autopilotPositions(account);
       const keep = new Set(positions.map((p) => p.code));
-      for (const existing of this.autopilotPositions(account)) {
+      for (const existing of priorList) {
         if (!keep.has(existing.code)) {
           this.db.prepare('DELETE FROM autopilot_positions WHERE account=? AND code=?').run(account, existing.code);
+          if (!options?.preserveAllTracking) {
+            this.markAutopilotPositionClosedInTx(account, existing.code, nowIso);
+          }
+        }
+      }
+      if (options?.sealUnheldHistoricalClaims && !options?.preserveAllTracking) {
+        const claimCodes = this.db
+          .prepare("SELECT DISTINCT code FROM autopilot_claims WHERE account=? AND side='buy'")
+          .all(account)
+          .map((r) => String(r.code));
+        for (const claimCode of claimCodes) {
+          if (!keep.has(claimCode)) {
+            this.markAutopilotPositionClosedInTx(account, claimCode, nowIso);
+          }
         }
       }
       for (const pos of positions) {
+        const preserveCheckpoint =
+          Boolean(options?.preserveAllTracking) ||
+          Boolean(options?.preserveFrozenTrackingCodes?.has(pos.code)) ||
+          !options?.trackingByCode;
+        if (preserveCheckpoint) {
+          // 정책 수정 등 비-관측 경로에서는 빈 체결 기준 행을 새로 시드하지 않고, 기존 추적 행이 있을 때만 그 동결·체크포인트 메타를 불변 보존한다.
+          this.saveAutopilotPosition(account, pos);
+          continue;
+        }
         this.saveAutopilotPosition(account, pos);
+        if (options.trackingByCode?.has(pos.code)) {
+          const tr = options.trackingByCode.get(pos.code)!;
+          this.db
+            .prepare(
+              `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(account, code) DO UPDATE SET
+                 managed_qty = excluded.managed_qty,
+                 sell_fills_json = excluded.sell_fills_json,
+                 ap_buy_fills_json = excluded.ap_buy_fills_json,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              account,
+              pos.code,
+              pos.managedByAutopilot ? Math.max(0, Math.trunc(tr.managedQty)) : 0,
+              JSON.stringify(tr.sellFills),
+              JSON.stringify(tr.apBuyFills),
+              pos.updatedAt,
+            );
+        }
+      }
+    });
+  }
+  /**
+   * 비가동(disarmed) 상태에서 계좌 잔고·당일/구간 주문 대조 시
+   * 보유 0이 된 포지션을 제거하고, 관측 공백 초과·범위 손상·전량 매도 후 외부 재매수 포지션을 Fail-Closed 처리한다.
+   */
+  reconcileDisarmedAutopilotPositions(
+    account: string,
+    heldPositions: readonly { code: string; qty: number }[],
+    nowIso: string,
+    brokerOrders?: readonly BrokerOrder[],
+    rangeMeta?: AutopilotRangeReconcileMeta,
+  ): { gapReleasedCodes: string[]; frozenIncompleteCodes: string[] } {
+    const gapReleasedCodes: string[] = [];
+    const frozenIncompleteCodes: string[] = [];
+    const activeHeld = new Map<string, number>();
+    for (const p of heldPositions) {
+      if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
+        activeHeld.set(p.code, Math.floor(p.qty));
+      }
+    }
+    const existing = this.autopilotPositions(account);
+    if (existing.length === 0) {
+      return { gapReleasedCodes, frozenIncompleteCodes };
+    }
+
+    const nowMs = Date.parse(nowIso);
+    const todayCompact =
+      rangeMeta?.todayCompact ??
+      (Number.isFinite(nowMs)
+        ? new Date(nowMs + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '')
+        : koreaDate());
+
+    this.runInImmediateTx(() => {
+      for (const pos of existing) {
+        const heldQty = activeHeld.get(pos.code) ?? 0;
+        if (heldQty <= 0) {
+          this.db.prepare('DELETE FROM autopilot_positions WHERE account=? AND code=?').run(account, pos.code);
+          this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
+          continue;
+        }
+        const tracking = this.autopilotPositionTracking(account, pos.code);
+        const hasPendingOrActiveManaged =
+          pos.managedByAutopilot || (tracking !== null && tracking.managedQty > 0);
+        if (!hasPendingOrActiveManaged) {
+          continue;
+        }
+
+        const lastObsCompact = this.lastVerifiedPositionObsDateCompact(pos, tracking);
+        if (lastObsCompact !== null && lastObsCompact < todayCompact) {
+          const coveredFrom = rangeMeta?.coveredFromCompact ?? todayCompact;
+          if (rangeMeta?.rangeQueryFailed || lastObsCompact < coveredFrom) {
+            // 결함 A: 조회 창 초과 미조회 공백 또는 범위 조회 실패 시 Fail-Closed 안전 해제
+            this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
+            this.saveAutopilotPosition(account, {
+              ...pos,
+              qty: heldQty,
+              managedQty: 0,
+              managedByAutopilot: false,
+              updatedAt: nowIso,
+            });
+            gapReleasedCodes.push(pos.code);
+            continue;
+          }
+          if (rangeMeta?.hasInconsistentHistoricalRows) {
+            // 결함 B: 범위 조회에 손상(quantityInconsistent) 행이 포함되면 tracking(lastObservedDate)은 전진시키지 않고 포지션만 Fail-Closed 일시 해제
+            if (!tracking) {
+              const fallbackManaged = pos.managedQty ?? pos.qty;
+              const lastIso = `${lastObsCompact.slice(0, 4)}-${lastObsCompact.slice(4, 6)}-${lastObsCompact.slice(6, 8)}T06:00:00.000Z`;
+              const legacyBase = this.resolveLegacyMigrationBaseline(
+                account,
+                pos.code,
+                pos.updatedAt,
+                this.computeSymbolOrderFillSnapshot(account, pos.code, brokerOrders),
+              );
+              this.db
+                .prepare(
+                  `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(account, code) DO NOTHING`,
+                )
+                .run(
+                  account,
+                  pos.code,
+                  Math.max(0, Math.trunc(fallbackManaged)),
+                  JSON.stringify(legacyBase.sellFills),
+                  JSON.stringify(legacyBase.apBuyFills),
+                  lastIso,
+                );
+            }
+            this.saveAutopilotPosition(account, {
+              ...pos,
+              qty: heldQty,
+              managedQty: 0,
+              managedByAutopilot: false,
+              updatedAt: nowIso,
+            });
+            frozenIncompleteCodes.push(pos.code);
+            continue;
+          }
+        }
+
+        const snap = this.computeSymbolOrderFillSnapshot(account, pos.code, brokerOrders);
+        const baseManagedQty = tracking
+          ? tracking.managedQty
+          : pos.managedQty !== undefined
+            ? pos.managedQty
+            : pos.qty;
+        const { nextManagedQty: survivingManagedQty } = this.computeNextAutopilotManagedQty({
+          heldQty,
+          priorAccountQty: pos.qty,
+          baseManagedQty,
+          priorSellFills: tracking?.sellFills,
+          priorApBuyFills: tracking?.apBuyFills,
+          account,
+          code: pos.code,
+          legacyPriorUpdatedAt: tracking ? undefined : pos.updatedAt,
+          fillSnap: snap,
+        });
+        if (survivingManagedQty <= 0) {
+          this.markAutopilotPositionClosedInTx(account, pos.code, nowIso);
+          this.saveAutopilotPosition(account, {
+            ...pos,
+            qty: heldQty,
+            managedQty: 0,
+            managedByAutopilot: false,
+            updatedAt: nowIso,
+          });
+        } else {
+          this.saveAutopilotPosition(account, {
+            ...pos,
+            qty: heldQty,
+            managedQty: survivingManagedQty,
+            managedByAutopilot: true,
+            updatedAt: nowIso,
+          });
+          this.db
+            .prepare(
+              `INSERT INTO autopilot_position_tracking (account, code, managed_qty, sell_fills_json, ap_buy_fills_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(account, code) DO UPDATE SET
+                 managed_qty = excluded.managed_qty,
+                 sell_fills_json = excluded.sell_fills_json,
+                 ap_buy_fills_json = excluded.ap_buy_fills_json,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              account,
+              pos.code,
+              survivingManagedQty,
+              JSON.stringify(snap.sellFills),
+              JSON.stringify(snap.apBuyFills),
+              nowIso,
+            );
+        }
+      }
+    });
+    if (gapReleasedCodes.length > 0) {
+      this.update((state) =>
+        record(
+          state,
+          '이월 포지션 관측 공백 안전 해제',
+          `직전 관측일 이후 브로커 체결 조회 공백이 확인된 종목(${gapReleasedCodes.join(', ')})을 Fail-Closed 원칙에 따라 자동 손절 관리에서 해제했습니다. 계속 관리하려면 재가동 시 명시 재인수하세요.`,
+          'warning',
+        ),
+      );
+    }
+    return { gapReleasedCodes, frozenIncompleteCodes };
+  }
+  /**
+   * 비가동(disarmed) 상태에서도 계좌 잔고 대조 시 보유 수량이 0이 된 과거 포지션을 즉시 닫아
+   * 이후 외부 수동 재매수가 과거 관리 상태로 오인되는 것을 차단한다.
+   */
+  pruneClosedAutopilotPositions(account: string, activeHeldCodes: ReadonlySet<string>, nowIso: string): void {
+    const existing = this.autopilotPositions(account);
+    const toRemove = existing.filter((p) => !activeHeldCodes.has(p.code));
+    if (toRemove.length === 0) return;
+    this.runInImmediateTx(() => {
+      for (const closedPos of toRemove) {
+        this.db.prepare('DELETE FROM autopilot_positions WHERE account=? AND code=?').run(account, closedPos.code);
+        this.markAutopilotPositionClosedInTx(account, closedPos.code, nowIso);
       }
     });
   }
@@ -1679,15 +3341,27 @@ export class Store {
     }
   }
   read(): State {
+    this.flushPendingRotationWarnings();
     const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
     return JSON.parse(row!.body as string) as State;
   }
   update<T>(fn: (state: State) => T): T {
+    this.flushPendingRotationWarnings();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const state = this.read(); const result = fn(state); state.revision += 1;
-      this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state)); this.db.exec('COMMIT'); return result;
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
+      const state = JSON.parse(row!.body as string) as State;
+      const result = fn(state);
+      state.revision += 1;
+      this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      this.flushPendingRotationWarnings();
+    }
   }
   /**
    * 현재 SQLite 연결의 `PRAGMA busy_timeout`(밀리초)을 설정한다.
@@ -1731,5 +3405,9 @@ export class Store {
       }
     }
   }
-  close() { this.db.close(); }
+  close() {
+    this.closed = true;
+    this.accountLease.close();
+    this.db.close();
+  }
 }

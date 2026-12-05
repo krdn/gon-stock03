@@ -31,6 +31,14 @@ if (contract && (!existsSync(path) || realpathSync(path) !== contract.ledgerPath
 if (approval?.ledgerPath && (approval.ledgerPath !== path || !existsSync(path) || realpathSync(path)!==path || approval.accountFingerprint !== kis.accountFingerprint())) throw new Error('승인된 전용 원장·계좌가 아닙니다.');
 if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 const store = new Store(path, { contract });
+if ((contract || approval) && kis.configured()) {
+  try {
+    store.accountLease.acquire(kis.accountFingerprint());
+  } catch (err) {
+    store.close();
+    throw err;
+  }
+}
 const server = makeServer(store, kis, [4303, port], approval, undefined, contract, prepared?.checkInstrument);
 const playback = setInterval(() => {
   if (!store.read().playing) return;

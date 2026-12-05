@@ -916,10 +916,19 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
 
     if (tables.has('autopilot_claims')) {
       const hasPaperOrders = tables.has('paper_orders');
-      const sql = hasPaperOrders
+      const hasPaperOrdersArchive = tables.has('paper_orders_archive');
+      const ordersSubquery =
+        hasPaperOrders && hasPaperOrdersArchive
+          ? '(SELECT request_id, body FROM paper_orders UNION ALL SELECT request_id, body FROM paper_orders_archive)'
+          : hasPaperOrders
+            ? 'paper_orders'
+            : hasPaperOrdersArchive
+              ? 'paper_orders_archive'
+              : null;
+      const sql = ordersSubquery
         ? `SELECT c.request_id, c.side, c.intent, c.status AS claim_status, p.body AS order_body
            FROM autopilot_claims c
-           LEFT JOIN paper_orders p ON p.request_id = c.request_id
+           LEFT JOIN ${ordersSubquery} p ON p.request_id = c.request_id
            WHERE c.account = ?`
         : `SELECT c.request_id, c.side, c.intent, c.status AS claim_status, NULL AS order_body
            FROM autopilot_claims c
