@@ -30,6 +30,7 @@ import {
   computeKisIpcNamespace,
   computeKisTokenHash,
   DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS,
+  KIS_IPC_PUBLISH_ID_PATTERN,
   KIS_IPC_TOKEN_COOLDOWN_MS,
   KisIpcCoordinator,
   KisIpcLockHeldTimeoutError,
@@ -321,7 +322,11 @@ test('2. 권한·원자성·단조 시각 정합: 디렉터리 0700, 토큰 파�
     );
 
     const ns = computeKisIpcNamespace('paper', 'https://openapivts.koreainvestment.com:29443', CANARY_CREDS.key);
-    const tokenFile = join(ipcDir, `token-${ns}-v1.json`);
+    const v1Files = readdirSync(ipcDir).filter((name) =>
+      new RegExp(`^token-${ns}-v1-[0-9a-f]{16}\\.json$`).test(name),
+    );
+    assert.equal(v1Files.length, 1, `고유 publishId가 부여된 v1 토큰 파일이 정확히 1개여야 합니다: ${entries.join(', ')}`);
+    const tokenFile = join(ipcDir, v1Files[0]!);
     const dbFile = join(ipcDir, 'kis-ipc.sqlite');
     assert.equal(lstatSync(tokenFile).mode & 0o777, 0o600, '토큰 캐시 파일 권한은 0600이어야 합니다.');
     assert.equal(lstatSync(dbFile).mode & 0o777, 0o600, 'SQLite DB 본체 권한은 0600이어야 합니다.');
@@ -369,7 +374,8 @@ test('3. 보안 거부 & 폴백: 디렉터리·토큰 파일·DB 본체·-wal·-
       appKey: CANARY_CREDS.key,
     });
     assert.equal(seed.writeSharedTokenCache(canaryToken, 3600), true);
-    const tokenPath = seed.tokenFilePathForVersion(1);
+    const tokenPath = seed.committedTokenFilePath()!;
+    assert.ok(tokenPath);
     seed.close();
     rmSync(tokenPath, { force: true });
 
@@ -753,7 +759,11 @@ test('6. stale 토큰 락 회수 & 호출자 AbortSignal 격리: 만료 TTL 락 
   // 6-b) 임대 TTL이 미래(+15초)라도 사망한 PID(deadPid = 999_999)가 점유한 락은 즉시 회수
   wallMs += 61_000;
   monoMs += 61_000;
-  rmSync(join(ipcDir, `token-${ns}-v1.json`), { force: true });
+  for (const name of readdirSync(ipcDir)) {
+    if (name.startsWith(`token-${ns}-v`)) {
+      rmSync(join(ipcDir, name), { force: true });
+    }
+  }
   const rawDb2 = new DatabaseSync(join(ipcDir, 'kis-ipc.sqlite'));
   rawDb2
     .prepare(
@@ -764,6 +774,7 @@ test('6. stale 토큰 락 회수 & 호출자 AbortSignal 격리: 만료 TTL 락 
               lease_expires_mono_ms = ?,
               lease_expires_at_ms = ?,
               published_token_version = 0,
+              published_token_id = NULL,
               published_token_hash = NULL,
               token_version = 0,
               token_hash = NULL,
@@ -2432,7 +2443,8 @@ test('18. R2-m1: +10년 과대 TTL(expiresAtMs) 토큰 캐시 파일은 민감�
     appKey: CANARY_CREDS.key,
   });
   assert.equal(seed.writeSharedTokenCache(forgedCanaryToken, 3_600), true);
-  const tokenPath = seed.tokenFilePathForVersion(1);
+  const tokenPath = seed.committedTokenFilePath()!;
+  assert.ok(tokenPath);
   seed.close();
 
   const nowMs = Date.now();
@@ -2891,7 +2903,9 @@ test('20. R3-M1: DELETE 저널 모드 동시 읽기 트랜잭션으로 SQLite CO
   assert.equal(rV1.kind, 'acquired');
   const pubV1 = await rV1.completeSuccess('TOK_COMMITTED_V1', 3_600, wallMs);
   assert.equal(pubV1.publishedToSharedCache, true);
-  assert.equal(existsSync(seed2.tokenFilePathForVersion(1)), true);
+  const v1CommittedPath = seed2.committedTokenFilePath()!;
+  assert.ok(v1CommittedPath);
+  assert.equal(existsSync(v1CommittedPath), true);
   const dbPath2 = seed2.dbPath;
   seed2.close();
 
@@ -2936,9 +2950,13 @@ test('20. R3-M1: DELETE 저널 모드 동시 읽기 트랜잭션으로 SQLite CO
       readerHold2.close();
     }
 
-    assert.equal(existsSync(writer2.tokenFilePathForVersion(2)), false, '미커밋 v2 파일은 즉시 삭제되어야 합니다.');
+    assert.deepEqual(
+      readdirSync(env2.ipcDir).filter((f) => f.startsWith(`token-${writer2.namespace}-v2-`)),
+      [],
+      '미커밋 v2 파일은 즉시 삭제되어야 합니다.',
+    );
     assert.equal(readdirSync(env2.ipcDir).filter((f) => f.endsWith('.tmp')).length, 0);
-    assert.equal(existsSync(writer2.tokenFilePathForVersion(1)), true, '직전 커밋된 v1 파일은 손상 없이 유지되어야 합니다.');
+    assert.equal(existsSync(v1CommittedPath), true, '직전 커밋된 v1 파일은 손상 없이 유지되어야 합니다.');
 
     const freshReader2 = new KisIpcCoordinator({
       ipcDir: env2.ipcDir,
@@ -3658,16 +3676,16 @@ process.exit(0);
   try {
     // 1) T1(v1) 초기 게시 확인
     assert.equal(parentCoord.writeSharedTokenCache(tok1, 3_600), true);
-    const v1Path = parentCoord.tokenFilePathForVersion(1);
-    const v2Path = parentCoord.tokenFilePathForVersion(2);
-    const v3Path = parentCoord.tokenFilePathForVersion(3);
-    const v4Path = parentCoord.tokenFilePathForVersion(4);
+    const v1Path = parentCoord.committedTokenFilePath()!;
+    assert.ok(v1Path);
     assert.equal(existsSync(v1Path), true);
 
     // 2) T1(v1) 무효화 COMMIT 직후·부모 사후 정리 직전 자식 프로세스가 T2(v2) 게시!
     hookPhase = 'on_invalidate_v1_publish_v2';
     const invRes = await parentCoord.invalidateSharedTokenIfMatch(tok1);
     assert.equal(invRes.invalidated, true);
+    const v2Path = parentCoord.committedTokenFilePath()!;
+    assert.ok(v2Path);
 
     // 부모의 무효화 사후 정리 완료 후: v1은 삭제되고, 후임 v2는 DB 포인터·0600 파일·독자 캐시 HIT 모두 온전히 보존!
     assert.equal(existsSync(v1Path), false, '폐기된 v1 파일은 삭제되어야 합니다.');
@@ -3705,6 +3723,8 @@ process.exit(0);
     const tokParentV3 = 'tok_r4_m1_parent_v3_intermediate_val';
     hookPhase = 'on_publish_v2_publish_v3';
     assert.equal(parentCoord.writeSharedTokenCache(tokParentV3, 3_600), true);
+    const v4Path = parentCoord.committedTokenFilePath()!;
+    assert.ok(v4Path);
 
     assert.equal(existsSync(v2Path), false, 'v3 게시 정리는 엄격히 작은 구 버전(v2 < 3)만 삭제해야 합니다.');
     assert.equal(existsSync(v4Path), true, 'v3 게시 정리 직전 커밋된 후임 버전(v4 > 3)은 절대 삭제되면 안 됩니다.');
@@ -3724,50 +3744,6 @@ process.exit(0);
       }
     } finally {
       readerAfterPub.close();
-    }
-    void v3Path;
-
-    // 4) 롤백 격리: 스테이징 후 롤백 정리가 실행될 때 해당 버전 경로가 타 프로세스 토큰(해시/inode 불일치)으로 교체된 상태면 절대 삭제하지 않는다!
-    await parentCoord.invalidateSharedTokenIfMatch(tok3);
-    const tokStaleV5 = 'tok_r4_m1_stale_staged_v5_should_not_win';
-    const tokPeerV5 = 'tok_r4_m1_peer_replaced_v5_must_survive';
-    const v5Path = parentCoord.tokenFilePathForVersion(5);
-
-    const rollbackOwner = new KisIpcCoordinator({
-      ipcDir,
-      baseOrigin,
-      appKey: CANARY_CREDS.key,
-      instanceId: 'rollback-owner-v5',
-      onBeforeTokenCommitInTx: () => {
-        const peerTmp = join(ipcDir, `.peer-v5-${randomUUID()}.tmp`);
-        const peerPayload = JSON.stringify({
-          version: 1,
-          namespace: parentCoord.namespace,
-          token: tokPeerV5,
-          tokenHash: computeKisTokenHash(tokPeerV5),
-          issuedAtMs: Date.now(),
-          expiresAtMs: Date.now() + 3_600_000,
-        });
-        writeFileSync(peerTmp, peerPayload, { mode: 0o600 });
-        chmodSync(peerTmp, 0o600);
-        writeFileSync(v5Path, peerPayload, { mode: 0o600 });
-        rmSync(peerTmp, { force: true });
-        throw new Error('force-tx-rollback-after-peer-file-swap');
-      },
-    });
-    try {
-      const rightV5 = await rollbackOwner.acquireTokenIssueRight();
-      assert.equal(rightV5.kind, 'acquired');
-      if (rightV5.kind === 'acquired') {
-        const resV5 = await rightV5.completeSuccess(tokStaleV5, 3_600, Date.now());
-        assert.equal(resV5.publishedToSharedCache, false);
-      }
-      assert.equal(existsSync(v5Path), true, '자신이 쓴 스테이징 해시와 다른 v5 파일은 롤백 정리에서도 삭제하면 안 됩니다.');
-      const parsedV5 = JSON.parse(readFileSync(v5Path, 'utf8')) as { token: string };
-      assert.equal(parsedV5.token, tokPeerV5);
-      rmSync(v5Path, { force: true });
-    } finally {
-      rollbackOwner.close();
     }
   } finally {
     parentCoord.close();
@@ -3877,7 +3853,7 @@ test('27. R4-M2: 소유자 A(tokenLockLeaseMs=1200ms, heartbeat 활성) 보유 �
       const clearCacheDb = new DatabaseSync(ownerA.dbPath);
       try {
         clearCacheDb
-          .prepare('UPDATE kis_ipc_token_locks SET published_token_version = 0, published_token_hash = NULL, token_version = 0, token_hash = NULL WHERE namespace = ?')
+          .prepare('UPDATE kis_ipc_token_locks SET published_token_version = 0, published_token_id = NULL, published_token_hash = NULL, token_version = 0, token_hash = NULL WHERE namespace = ?')
           .run(ownerA.namespace);
       } finally {
         clearCacheDb.close();
@@ -4036,6 +4012,321 @@ test('28. R4-M3: 선행 P0가 정상 정책 간격 31,100ms를 예약한 상태�
     p0Writer.close();
     defaultReader.close();
     explicit4000Reader.close();
+    cleanup();
+  }
+});
+
+test('29. R5-M1: 부모 v5 롤백의 마지막 포인터 확인 직후·unlink 직전에 실제 자식 프로세스가 v5(T5)를 커밋해도 고유 publishId 분리로 자식 v5-<childId>(0600)와 DB v5 포인터·새 독자 T5 HIT가 온전히 보존되고 부모 v5-<parentId> 잔류는 0개다', async () => {
+  const { rootDir, ipcDir, cleanup } = createIsolatedIpcDir('kis-ipc-r5-m1-');
+  const baseOrigin = 'https://openapivts.koreainvestment.com:29443';
+  const tokSeed4 = 'tok_r5_m1_seed_v4_before_invalidation_val';
+  const tokParentRolledBackV5 = 'tok_r5_m1_parent_rolled_back_v5_secret_val';
+  const tokChildCommittedV5 = 'tok_r5_m1_child_committed_v5_winner_secret';
+
+  const childV5Script = join(rootDir, 'child-commit-v5.ts');
+  writeFileSync(
+    childV5Script,
+    `import { KisIpcCoordinator } from '${resolve(REPO_ROOT, 'server/kis-ipc.ts').replaceAll('\\', '/')}';
+const ipcDir = process.env.TEST_IPC_DIR!;
+const baseOrigin = process.env.TEST_BASE_ORIGIN!;
+const appKey = process.env.TEST_APP_KEY!;
+const tokenValue = process.env.TEST_TOKEN_VALUE!;
+const coord = new KisIpcCoordinator({ ipcDir, baseOrigin, appKey, instanceId: 'child-v5-' + process.pid });
+const ok = coord.writeSharedTokenCache(tokenValue, 3600);
+const committedPath = coord.committedTokenFilePath();
+coord.close();
+if (!ok || !committedPath) {
+  console.error('child v5 commit failed');
+  process.exit(2);
+}
+console.log(committedPath);
+process.exit(0);
+`,
+    { mode: 0o600 },
+  );
+
+  // 1) v1..v4까지 시퀀스를 전진시킨 뒤 v4를 무효화하여 다음 게시 번호가 정확히 v5가 되게 준비!
+  const seeder = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'seeder-up-to-v4',
+  });
+  assert.equal(seeder.writeSharedTokenCache('tok_r5_m1_v1_seed', 3_600), true);
+  assert.equal(seeder.writeSharedTokenCache('tok_r5_m1_v2_seed', 3_600), true);
+  assert.equal(seeder.writeSharedTokenCache('tok_r5_m1_v3_seed', 3_600), true);
+  assert.equal(seeder.writeSharedTokenCache(tokSeed4, 3_600), true);
+  const inv4 = await seeder.invalidateSharedTokenIfMatch(tokSeed4);
+  assert.equal(inv4.invalidated, true);
+  const ns = seeder.namespace;
+  seeder.close();
+
+  let capturedParentStagedV5: { version: number; publishId: string; path: string } | null = null;
+  let capturedChildCommittedV5Path = '';
+
+  const parentV5 = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'parent-v5-rollback',
+    onBeforeTokenCommitInTx: () => {
+      // 부모의 v5 예약을 트랜잭션 롤백으로 취소! (token_seq는 4로 롤백 복귀)
+      throw new Error('force-parent-v5-tx-rollback');
+    },
+    onBeforeRollbackUnlink: (info) => {
+      // 부모 롤백 정리의 마지막 포인터 확인 직후·unlinkSync 직전 정확한 경합 창에서 실제 자식 프로세스가 v5(T5)를 커밋!
+      capturedParentStagedV5 = info;
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TEST_IPC_DIR: ipcDir,
+        TEST_BASE_ORIGIN: baseOrigin,
+        TEST_APP_KEY: CANARY_CREDS.key,
+        TEST_TOKEN_VALUE: tokChildCommittedV5,
+      };
+      delete childEnv.NODE_TEST_CONTEXT;
+      delete childEnv.PLAYWRIGHT_TEST;
+      const res = spawnSync(process.execPath, ['--import', 'tsx', childV5Script], {
+        cwd: REPO_ROOT,
+        env: childEnv,
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, `자식 v5 커밋 실패: ${res.stderr}`);
+      capturedChildCommittedV5Path = res.stdout.trim();
+    },
+  });
+
+  try {
+    const rightParent = await parentV5.acquireTokenIssueRight();
+    assert.equal(rightParent.kind, 'acquired');
+    if (rightParent.kind === 'acquired') {
+      const pubRes = await rightParent.completeSuccess(tokParentRolledBackV5, 3_600, Date.now());
+      assert.equal(pubRes.publishedToSharedCache, false);
+    }
+
+    assert.ok(capturedParentStagedV5, '부모 v5 스테이징 롤백 훅이 실행되어야 합니다.');
+    const parentInfo = capturedParentStagedV5 as { version: number; publishId: string; path: string };
+    assert.equal(parentInfo.version, 5, '부모 스테이징 버전은 5여야 합니다.');
+    assert.match(parentInfo.publishId, KIS_IPC_PUBLISH_ID_PATTERN);
+
+    // 2) 부모 롤백 정리가 끝난 뒤에도 부모 v5-<parentId> 잔류는 0개, 자식 v5-<childId>는 0600으로 생존!
+    assert.equal(
+      existsSync(parentInfo.path),
+      false,
+      '부모가 롤백한 자기 자신의 v5-<parentId> 스테이징 파일은 잔류 0개여야 합니다.',
+    );
+    assert.ok(capturedChildCommittedV5Path.length > 0);
+    assert.notEqual(capturedChildCommittedV5Path, parentInfo.path);
+    assert.equal(
+      existsSync(capturedChildCommittedV5Path),
+      true,
+      '마지막 포인터 확인 직후·unlink 직전에 자식이 커밋한 v5-<childId> 파일이 보존되어야 합니다.',
+    );
+    assert.equal(lstatSync(capturedChildCommittedV5Path).mode & 0o777, 0o600);
+
+    // 3) DB 포인터 검증: published_token_version === 5 및 유효한 16자리 hex published_token_id
+    const inspectDb = new DatabaseSync(parentV5.dbPath);
+    try {
+      const row = inspectDb
+        .prepare(
+          'SELECT published_token_version, published_token_id, published_token_hash FROM kis_ipc_token_locks WHERE namespace = ?',
+        )
+        .get(ns) as {
+        published_token_version: number;
+        published_token_id: string | null;
+        published_token_hash: string | null;
+      };
+      assert.equal(row.published_token_version, 5);
+      assert.ok(row.published_token_id && KIS_IPC_PUBLISH_ID_PATTERN.test(row.published_token_id));
+      assert.notEqual(row.published_token_id, parentInfo.publishId);
+      assert.equal(row.published_token_hash, computeKisTokenHash(tokChildCommittedV5));
+    } finally {
+      inspectDb.close();
+    }
+
+    // 4) 새 독자가 즉시 T5 cache HIT!
+    const freshReader = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'fresh-reader-v5-hit',
+    });
+    try {
+      const hit5 = freshReader.readSharedTokenCache();
+      assert.equal(hit5.status, 'hit');
+      if (hit5.status === 'hit') {
+        assert.equal(hit5.hit.token, tokChildCommittedV5);
+      }
+    } finally {
+      freshReader.close();
+    }
+
+    // 5) 구 형식 v<version>.json만 존재하고 published_token_id가 없는 경우 절대 노출되지 않음 확인
+    const legacyFile = join(ipcDir, `token-${ns}-v5.json`);
+    writeFileSync(
+      legacyFile,
+      JSON.stringify({
+        version: 1,
+        namespace: ns,
+        token: tokChildCommittedV5,
+        tokenHash: computeKisTokenHash(tokChildCommittedV5),
+        issuedAtMs: Date.now(),
+        expiresAtMs: Date.now() + 3_600_000,
+      }),
+      { mode: 0o600 },
+    );
+    const dbNoId = new DatabaseSync(parentV5.dbPath);
+    try {
+      dbNoId
+        .prepare('UPDATE kis_ipc_token_locks SET published_token_id = NULL WHERE namespace = ?')
+        .run(ns);
+    } finally {
+      dbNoId.close();
+    }
+    const legacyReader = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'legacy-no-id-reader',
+    });
+    try {
+      assert.deepEqual(legacyReader.readSharedTokenCache(), { status: 'missing' });
+    } finally {
+      legacyReader.close();
+    }
+  } finally {
+    parentV5.close();
+    cleanup();
+  }
+});
+
+test('30. R5-m1: tokenLockLeaseMs=180,000 설정 시에도 신규 임대와 +1시간 오염 보정 상한 모두 POLICY_MAX_TOKEN_LOCK_LEASE_MS(150,000ms) 이하로 일관 클램프되며 A=1200ms / B=80ms 무단축 보존은 유지된다', async () => {
+  const { ipcDir, cleanup } = createIsolatedIpcDir('kis-ipc-r5-min1-');
+  const baseOrigin = 'https://openapivts.koreainvestment.com:29443';
+  const fixedWall = 1_795_000_000_000;
+  const fixedHostMono = 700_000;
+
+  const overMaxOwner = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'owner-180k',
+    tokenLockLeaseMs: 180_000,
+    wallNow: () => fixedWall,
+    hostMonotonicNowMs: () => fixedHostMono,
+    bootId: 'boot-r5-min1',
+  });
+  const overMaxReader = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'reader-180k',
+    tokenLockLeaseMs: 180_000,
+    wallNow: () => fixedWall,
+    hostMonotonicNowMs: () => fixedHostMono,
+    bootId: 'boot-r5-min1',
+  });
+
+  const readLockRow = () => {
+    const db = new DatabaseSync(overMaxOwner.dbPath);
+    try {
+      return db
+        .prepare('SELECT owner_id, lease_expires_mono_ms, lease_expires_at_ms FROM kis_ipc_token_locks WHERE namespace = ?')
+        .get(overMaxOwner.namespace) as {
+        owner_id: string | null;
+        lease_expires_mono_ms: number;
+        lease_expires_at_ms: number;
+      };
+    } finally {
+      db.close();
+    }
+  };
+
+  try {
+    // 1) tokenLockLeaseMs: 180,000 소유자의 신규 임대도 정확히 150,000ms(POLICY_MAX_TOKEN_LOCK_LEASE_MS)로 상한 클램프!
+    const rOwner = await overMaxOwner.acquireTokenIssueRight();
+    assert.equal(rOwner.kind, 'acquired');
+    const rowAfterAcquire = readLockRow();
+    assert.equal(
+      rowAfterAcquire.lease_expires_mono_ms,
+      fixedHostMono + POLICY_MAX_TOKEN_LOCK_LEASE_MS,
+      '180,000ms 설정 소유자의 신규 단조 임대도 150,000ms 상한으로 클램프되어야 합니다.',
+    );
+    assert.equal(
+      rowAfterAcquire.lease_expires_at_ms,
+      fixedWall + POLICY_MAX_TOKEN_LOCK_LEASE_MS,
+      '180,000ms 설정 소유자의 신규 벽시계 임대도 150,000ms 상한으로 클램프되어야 합니다.',
+    );
+
+    // 2) DB에 +1시간 오염 주입 후 tokenLockLeaseMs: 180,000 독자가 접근해도 180,000ms가 아닌 150,000ms 이하로 보정!
+    const rawDb = new DatabaseSync(overMaxOwner.dbPath);
+    try {
+      rawDb
+        .prepare('UPDATE kis_ipc_token_locks SET lease_expires_mono_ms = ?, lease_expires_at_ms = ? WHERE namespace = ?')
+        .run(fixedHostMono + 3_600_000, fixedWall + 3_600_000, overMaxOwner.namespace);
+    } finally {
+      rawDb.close();
+    }
+
+    await assert.rejects(
+      overMaxReader.acquireTokenIssueRight({ maxWaitMs: 30 }),
+      KisIpcLockHeldTimeoutError,
+    );
+    const rowAfterClamp = readLockRow();
+    assert.equal(
+      rowAfterClamp.lease_expires_mono_ms,
+      fixedHostMono + POLICY_MAX_TOKEN_LOCK_LEASE_MS,
+      '180,000ms 설정 독자에서도 +1시간 오염 lease_expires_mono_ms는 정확히 150,000ms로 보정되어야 합니다.',
+    );
+    assert.equal(
+      rowAfterClamp.lease_expires_at_ms,
+      fixedWall + POLICY_MAX_TOKEN_LOCK_LEASE_MS,
+    );
+
+    if (rOwner.kind === 'acquired') {
+      await rOwner.completeFailure({ transportStarted: false, isRateLimited133: false });
+    }
+
+    // 3) A=1200ms / B=80ms에서는 A의 1200ms 임대가 1ms도 단축되지 않고 그대로 보존!
+    const owner1200 = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'owner-1200',
+      tokenLockLeaseMs: 1_200,
+      wallNow: () => fixedWall,
+      hostMonotonicNowMs: () => fixedHostMono,
+      bootId: 'boot-r5-min1',
+    });
+    const reader80 = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'reader-80',
+      tokenLockLeaseMs: 80,
+      wallNow: () => fixedWall,
+      hostMonotonicNowMs: () => fixedHostMono,
+      bootId: 'boot-r5-min1',
+    });
+    try {
+      const r1200 = await owner1200.acquireTokenIssueRight();
+      assert.equal(r1200.kind, 'acquired');
+      await assert.rejects(
+        reader80.acquireTokenIssueRight({ maxWaitMs: 30 }),
+        KisIpcLockHeldTimeoutError,
+      );
+      const row1200 = readLockRow();
+      assert.equal(row1200.lease_expires_mono_ms, fixedHostMono + 1_200);
+      assert.equal(row1200.lease_expires_at_ms, fixedWall + 1_200);
+      if (r1200.kind === 'acquired') {
+        await r1200.completeFailure({ transportStarted: false, isRateLimited133: false });
+      }
+    } finally {
+      owner1200.close();
+      reader80.close();
+    }
+  } finally {
+    overMaxOwner.close();
+    overMaxReader.close();
     cleanup();
   }
 });

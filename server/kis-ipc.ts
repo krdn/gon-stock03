@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -85,6 +85,18 @@ export const DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS =
   DEFAULT_KIS_IPC_LOW_PRIO_LOOKAHEAD_MS;
 /** 토큰 발급 배타 락 최대 하트비트 연장 수명 상한(150초). */
 export const MAX_KIS_IPC_TOKEN_HEARTBEAT_LIFETIME_MS = POLICY_MAX_TOKEN_LOCK_LEASE_MS;
+
+/** 토큰 게시 고유 식별자(`publishId`) 16자리 소문자 16진수 정규식(`R5-M1`). */
+export const KIS_IPC_PUBLISH_ID_PATTERN = /^[0-9a-f]{16}$/;
+
+/** 암호학적 랜덤 8바이트(16자리 hex) 토큰 게시 고유 식별자(`publishId`)를 생성한다(`R5-M1`). */
+export function generateKisTokenPublishId(): string {
+  const id = randomBytes(8).toString('hex');
+  if (!KIS_IPC_PUBLISH_ID_PATTERN.test(id)) {
+    throw new Error('유효한 KIS 토큰 publishId 생성에 실패했습니다.');
+  }
+  return id;
+}
 
 let cachedHostBootId: string | null = null;
 
@@ -204,6 +216,13 @@ export interface KisIpcCoordinatorOptions {
   readonly onBeforePostCommitCleanup?: (info: {
     readonly kind: 'publish' | 'invalidate';
     readonly version: number;
+    readonly publishId?: string;
+  }) => void;
+  /** 테스트용: 롤백 정리의 마지막 포인터 확인 직후·`unlinkSync` 직전 경합 재현 훅(`R5-M1`). */
+  readonly onBeforeRollbackUnlink?: (info: {
+    readonly version: number;
+    readonly publishId: string;
+    readonly path: string;
   }) => void;
 }
 
@@ -470,6 +489,12 @@ export class KisIpcCoordinator {
   private readonly onBeforePostCommitCleanup?: (info: {
     readonly kind: 'publish' | 'invalidate';
     readonly version: number;
+    readonly publishId?: string;
+  }) => void;
+  private readonly onBeforeRollbackUnlink?: (info: {
+    readonly version: number;
+    readonly publishId: string;
+    readonly path: string;
   }) => void;
 
   private db: DatabaseSync | null = null;
@@ -478,6 +503,7 @@ export class KisIpcCoordinator {
   private holdingTokenLock = false;
   private tokenCacheDisabledByViolation = false;
   private lastKnownPublishedVersion = 1;
+  private lastKnownPublishedId: string | null = null;
   private lastObservedCooldownMs = 0;
   private lastObservedCooldownUntilWallMs = 0;
   private readonly shutdownController = new AbortController();
@@ -505,7 +531,11 @@ export class KisIpcCoordinator {
     this.hostMonotonicNow =
       options.hostMonotonicNowMs ?? options.monotonicNow ?? readHostMonotonicMs;
     this.random = options.random ?? Math.random;
-    this.tokenLockLeaseMs = Math.max(50, Math.floor(options.tokenLockLeaseMs ?? DEFAULT_KIS_IPC_TOKEN_LOCK_LEASE_MS));
+    const rawLeaseMs =
+      typeof options.tokenLockLeaseMs === 'number' && Number.isFinite(options.tokenLockLeaseMs)
+        ? Math.floor(options.tokenLockLeaseMs)
+        : DEFAULT_KIS_IPC_TOKEN_LOCK_LEASE_MS;
+    this.tokenLockLeaseMs = Math.min(POLICY_MAX_TOKEN_LOCK_LEASE_MS, Math.max(50, rawLeaseMs));
     this.tokenLockWaitMs = Math.max(40, Math.floor(options.tokenLockWaitMs ?? DEFAULT_KIS_IPC_TOKEN_LOCK_WAIT_MS));
     this.busyRetryBudgetMs = Math.max(30, Math.floor(options.busyRetryBudgetMs ?? DEFAULT_KIS_IPC_BUSY_RETRY_MS));
     this.maxLowPrioritySlots = Math.max(1, Math.floor(options.maxLowPrioritySlots ?? DEFAULT_KIS_IPC_LOW_PRIO_MAX_SLOTS));
@@ -540,17 +570,36 @@ export class KisIpcCoordinator {
     this.onWarning = options.onWarning;
     this.onBeforeTokenCommitInTx = options.onBeforeTokenCommitInTx;
     this.onBeforePostCommitCleanup = options.onBeforePostCommitCleanup;
+    this.onBeforeRollbackUnlink = options.onBeforeRollbackUnlink;
   }
 
-  /** 지정 커밋 버전의 공유 토큰 캐시 파일 경로(`token-<ns>-v<version>.json`)를 반환한다(`R3-M1`). */
-  tokenFilePathForVersion(version: number): string {
-    const safeVer = Math.max(1, Math.floor(version));
-    return join(this.ipcDir, `token-${this.namespace}-v${safeVer}.json`);
+  /** 지정 `(version, publishId)`의 고유 공유 토큰 캐시 파일 경로(`token-<ns>-v<version>-<publishId>.json`)를 반환한다(`R5-M1`). */
+  tokenFilePathForPublish(version: number, publishId: string): string {
+    const safeVer = Math.floor(version);
+    if (!Number.isInteger(safeVer) || safeVer <= 0 || !KIS_IPC_PUBLISH_ID_PATTERN.test(publishId)) {
+      throw new KisIpcSecurityError(
+        'token_publish_id_invalid',
+        '공유 토큰 캐시 버전 또는 publishId 형식이 유효하지 않습니다.',
+      );
+    }
+    return join(this.ipcDir, `token-${this.namespace}-v${safeVer}-${publishId}.json`);
+  }
+
+  /** 현재 SQLite에 커밋된 `(published_token_version, published_token_id)`의 토큰 캐시 파일 경로를 반환한다(`R5-M1`). */
+  committedTokenFilePath(): string | null {
+    const pointer = this.readCommittedTokenPointer();
+    if (pointer.status !== 'ready') return null;
+    return this.tokenFilePathForPublish(pointer.version, pointer.publishId);
   }
 
   /** 최근 커밋·관측된 버전의 공유 토큰 캐시 파일 경로를 반환한다. */
   get tokenCachePath(): string {
-    return this.tokenFilePathForVersion(this.lastKnownPublishedVersion);
+    const committed = this.committedTokenFilePath();
+    if (committed) return committed;
+    if (this.lastKnownPublishedId && KIS_IPC_PUBLISH_ID_PATTERN.test(this.lastKnownPublishedId)) {
+      return this.tokenFilePathForPublish(this.lastKnownPublishedVersion, this.lastKnownPublishedId);
+    }
+    return join(this.ipcDir, `token-${this.namespace}-v${this.lastKnownPublishedVersion}-0000000000000000.json`);
   }
 
   /** 현재 활성 대기·하트비트 타이머 개수를 반환한다(진단·테스트 검증용). */
@@ -943,6 +992,7 @@ export class KisIpcCoordinator {
                 cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
                 token_seq INTEGER NOT NULL DEFAULT 0,
                 published_token_version INTEGER NOT NULL DEFAULT 0,
+                published_token_id TEXT,
                 published_token_hash TEXT,
                 token_hash TEXT,
                 token_version INTEGER NOT NULL DEFAULT 0,
@@ -1006,6 +1056,7 @@ export class KisIpcCoordinator {
           'published_token_version',
           'published_token_version INTEGER NOT NULL DEFAULT 0',
         );
+        ensureLockCol('published_token_id', 'published_token_id TEXT');
         ensureLockCol('published_token_hash', 'published_token_hash TEXT');
         ensureLockCol('token_hash', 'token_hash TEXT');
         ensureLockCol('token_version', 'token_version INTEGER NOT NULL DEFAULT 0');
@@ -1161,7 +1212,7 @@ export class KisIpcCoordinator {
   }
 
   private readCommittedTokenPointer(inTxDb?: DatabaseSync):
-    | { status: 'ready'; version: number; tokenHash: string }
+    | { status: 'ready'; version: number; publishId: string; tokenHash: string }
     | { status: 'none' }
     | { status: 'invalid'; reason: string } {
     try {
@@ -1181,22 +1232,32 @@ export class KisIpcCoordinator {
       }
       const row = db
         .prepare(
-          `SELECT COALESCE(NULLIF(published_token_version, 0), token_version, 0) AS ver,
-                  COALESCE(published_token_hash, token_hash) AS hash
+          `SELECT published_token_version AS ver,
+                  published_token_id AS pub_id,
+                  published_token_hash AS hash
              FROM kis_ipc_token_locks
             WHERE namespace = ?`,
         )
-        .get(this.namespace) as { ver?: unknown; hash?: unknown } | undefined;
+        .get(this.namespace) as { ver?: unknown; pub_id?: unknown; hash?: unknown } | undefined;
       if (!row) {
         return { status: 'none' };
       }
       const ver = Number(row.ver ?? 0);
+      const pubId = typeof row.pub_id === 'string' ? row.pub_id : '';
       const hash = typeof row.hash === 'string' ? row.hash : '';
-      if (!Number.isInteger(ver) || ver <= 0 || !/^[0-9a-f]{64}$/.test(hash)) {
+      if (!Number.isInteger(ver) || ver <= 0 || pubId.length === 0 || hash.length === 0) {
         return { status: 'none' };
       }
+      if (!KIS_IPC_PUBLISH_ID_PATTERN.test(pubId) || !/^[0-9a-f]{64}$/.test(hash)) {
+        this.emitWarningOnce(
+          'token_pointer_invalid',
+          '공유 토큰 메타데이터 publishId 또는 해시 형식 불일치로 인메모리 캐시로 폴백합니다.',
+        );
+        return { status: 'invalid', reason: 'token_pointer_invalid' };
+      }
       this.lastKnownPublishedVersion = ver;
-      return { status: 'ready', version: ver, tokenHash: hash };
+      this.lastKnownPublishedId = pubId;
+      return { status: 'ready', version: ver, publishId: pubId, tokenHash: hash };
     } catch (err) {
       if (err instanceof KisIpcSecurityError || err instanceof KisIpcUnavailableError) {
         this.emitWarningOnce(
@@ -1257,7 +1318,7 @@ export class KisIpcCoordinator {
       return { status: 'missing' };
     }
 
-    const versionedPath = this.tokenFilePathForVersion(pointer.version);
+    const versionedPath = this.tokenFilePathForPublish(pointer.version, pointer.publishId);
     const uid = currentUid();
     let st;
     try {
@@ -1438,13 +1499,22 @@ export class KisIpcCoordinator {
   }
 
   /**
-   * R4-M1: 무효화된 단일 버전 파일(`token-<ns>-v<invalidatedVersion>.json`) 1개만 안전 제거한다.
+   * R4-M1 & R5-M1: 무효화된 단일 고유 게시 파일(`token-<ns>-v<invalidatedVersion>-<invalidatedPublishId>.json`) 1개만 안전 제거한다.
    * - 디렉터리 전체 순회 삭제(`keepVersion = 0`)를 원천 배제하여 무효화 직후 커밋된 후임 버전(`v2` 이상)을 절대 건드리지 않는다.
    */
-  private unlinkSingleTokenVersionFileBestEffort(invalidatedVersion: number): void {
-    if (!Number.isInteger(invalidatedVersion) || invalidatedVersion <= 0) return;
+  private unlinkSingleTokenPublishFileBestEffort(
+    invalidatedVersion: number,
+    invalidatedPublishId: string,
+  ): void {
+    if (
+      !Number.isInteger(invalidatedVersion) ||
+      invalidatedVersion <= 0 ||
+      !KIS_IPC_PUBLISH_ID_PATTERN.test(invalidatedPublishId)
+    ) {
+      return;
+    }
     const uid = currentUid();
-    const targetPath = this.tokenFilePathForVersion(invalidatedVersion);
+    const targetPath = this.tokenFilePathForPublish(invalidatedVersion, invalidatedPublishId);
     try {
       const st = lstatSync(targetPath);
       if (
@@ -1461,8 +1531,8 @@ export class KisIpcCoordinator {
   }
 
   /**
-   * R4-M1: 게시 완료된 `publishedVersion`보다 엄격히 작은 구 버전 파일(`0 < ver < publishedVersion`)만 정리한다.
-   * - 자신이 게시한 `publishedVersion`과 동시 후임(`ver > publishedVersion`)은 절대 삭제하지 않는다.
+   * R4-M1 & R5-M1: 게시 완료된 `publishedVersion`보다 엄격히 작은 구 버전 파일(`0 < ver < publishedVersion`)만 정리한다.
+   * - 동일 버전(`ver === publishedVersion`)의 타 `publishId` 파일 및 동시 후임(`ver > publishedVersion`)은 절대 삭제하지 않는다.
    */
   private cleanupOlderTokenVersionFilesBestEffort(publishedVersion: number): void {
     if (!Number.isInteger(publishedVersion) || publishedVersion <= 1) return;
@@ -1476,9 +1546,10 @@ export class KisIpcCoordinator {
     }
     for (const name of entries) {
       if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
-      const numPart = name.slice(prefix.length, -'.json'.length);
-      if (!/^\d+$/.test(numPart)) continue;
-      const ver = Number(numPart);
+      const rest = name.slice(prefix.length, -'.json'.length);
+      const match = /^(\d+)(?:-[0-9a-f]{16})?$/.exec(rest);
+      if (!match) continue;
+      const ver = Number(match[1]);
       if (!(Number.isInteger(ver) && ver > 0 && ver < publishedVersion)) continue;
       const fullPath = join(this.ipcDir, name);
       try {
@@ -1498,7 +1569,7 @@ export class KisIpcCoordinator {
   }
 
   /**
-   * 공유 토큰 캐시 버전 파일(`token-<ns>-v<nextVer>.json`, `0600`)을 스테이징하고 SQLite 메타와 원자적으로 커밋한다(`R3-M1`, `R4-M1`).
+   * 공유 토큰 캐시 고유 버전 파일(`token-<ns>-v<nextVer>-<publishId>.json`, `0600`)을 스테이징하고 SQLite 메타와 원자적으로 커밋한다(`R3-M1`, `R4-M1`, `R5-M1`).
    */
   writeSharedTokenCache(
     token: string,
@@ -1508,7 +1579,12 @@ export class KisIpcCoordinator {
     if (this.closed || this.tokenCacheDisabledByViolation) {
       return false;
     }
-    let staged: { version: number; path: string; rollbackUnlink: () => void } | null = null;
+    let staged: {
+      version: number;
+      publishId: string;
+      path: string;
+      rollbackUnlink: () => void;
+    } | null = null;
     try {
       const db = this.ensureDbSync();
       db.exec('PRAGMA busy_timeout = 0;');
@@ -1536,12 +1612,13 @@ export class KisIpcCoordinator {
         db.prepare(
           `INSERT INTO kis_ipc_token_locks
              (namespace, owner_id, pid, process_start_time, boot_id, lease_expires_mono_ms, lease_expires_at_ms,
-              last_issue_attempt_at_ms, cooldown_until_ms, token_seq, published_token_version, published_token_hash,
-              token_hash, token_version, updated_at_ms)
-           VALUES (?, NULL, NULL, NULL, NULL, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+              last_issue_attempt_at_ms, cooldown_until_ms, token_seq, published_token_version, published_token_id,
+              published_token_hash, token_hash, token_version, updated_at_ms)
+           VALUES (?, NULL, NULL, NULL, NULL, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(namespace) DO UPDATE SET
              token_seq = MAX(kis_ipc_token_locks.token_seq, excluded.token_seq),
              published_token_version = excluded.published_token_version,
+             published_token_id = excluded.published_token_id,
              published_token_hash = excluded.published_token_hash,
              token_hash = excluded.token_hash,
              token_version = excluded.token_version,
@@ -1550,6 +1627,7 @@ export class KisIpcCoordinator {
           this.namespace,
           nextVersion,
           nextVersion,
+          staged.publishId,
           tokenHash,
           tokenHash,
           nextVersion,
@@ -1566,7 +1644,12 @@ export class KisIpcCoordinator {
         throw txErr;
       }
       this.lastKnownPublishedVersion = nextVersion;
-      this.onBeforePostCommitCleanup?.({ kind: 'publish', version: nextVersion });
+      this.lastKnownPublishedId = staged.publishId;
+      this.onBeforePostCommitCleanup?.({
+        kind: 'publish',
+        version: nextVersion,
+        publishId: staged.publishId,
+      });
       this.cleanupOlderTokenVersionFilesBestEffort(nextVersion);
       return true;
     } catch {
@@ -1580,7 +1663,7 @@ export class KisIpcCoordinator {
     expiresInSeconds: number,
     issuedAtWallMs: number,
     throwOnWriteFailure: boolean,
-  ): { version: number; path: string; rollbackUnlink: () => void } | null {
+  ): { version: number; publishId: string; path: string; rollbackUnlink: () => void } | null {
     if (this.closed || this.tokenCacheDisabledByViolation) {
       return null;
     }
@@ -1609,7 +1692,8 @@ export class KisIpcCoordinator {
       return null;
     }
 
-    const targetPath = this.tokenFilePathForVersion(targetVersion);
+    const publishId = generateKisTokenPublishId();
+    const targetPath = this.tokenFilePathForPublish(targetVersion, publishId);
     const uid = currentUid();
     try {
       const existing = lstatSync(targetPath);
@@ -1671,13 +1755,12 @@ export class KisIpcCoordinator {
 
     const tmpPath = join(
       this.ipcDir,
-      `.token-${this.namespace}-v${targetVersion}.${this.pid}.${randomUUID()}.tmp`,
+      `.token-${this.namespace}-v${targetVersion}-${publishId}.${this.pid}.${randomUUID()}.tmp`,
     );
     const openFlags =
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG;
 
     let fd: number | null = null;
-    let stagedIno = -1;
     try {
       fd = withRestrictedUmask(() => openSync(tmpPath, openFlags, 0o600));
       let offset = 0;
@@ -1686,7 +1769,6 @@ export class KisIpcCoordinator {
       }
       fchmodSync(fd, 0o600);
       fsyncSync(fd);
-      stagedIno = fstatSync(fd).ino;
       closeSync(fd);
       fd = null;
       chmodSync(tmpPath, 0o600);
@@ -1717,76 +1799,51 @@ export class KisIpcCoordinator {
       return null;
     }
 
-    const stagedTokenHash = record.tokenHash;
     let unlinked = false;
     const rollbackUnlink = () => {
       if (unlinked) return;
       unlinked = true;
-      // R4-M1: 자신이 스테이징한 targetVersion이 현재 DB 커밋 버전이 아니고,
-      // 파일 inode 및 tokenHash가 자신이 쓴 스테이징과 정확히 일치할 때만 단일 파일을 삭제한다.
-      const committed = this.readCommittedTokenPointer();
-      if (committed.status === 'ready' && committed.version === targetVersion) {
+      // R5-M1: 각 게시 시도마다 암호학적 고유 publishId(token-<ns>-v<targetVersion>-<publishId>.json)를 사용하므로
+      // 마지막 포인터 확인 직후·unlink 직전에 자식 프로세스가 동일 번호(v5)를 커밋하더라도
+      // 자식의 v5-<childPublishId> 경로와 물리적으로 겹치지 않아 후임 파일이 절대 삭제되지 않는다.
+      const recheckCommitted = this.readCommittedTokenPointer();
+      if (
+        recheckCommitted.status === 'ready' &&
+        recheckCommitted.version === targetVersion &&
+        recheckCommitted.publishId === publishId
+      ) {
         return;
       }
-      let checkFd: number | null = null;
+      this.onBeforeRollbackUnlink?.({
+        version: targetVersion,
+        publishId,
+        path: targetPath,
+      });
       try {
         const st = lstatSync(targetPath);
         if (
-          st.isSymbolicLink() ||
-          !st.isFile() ||
-          (uid !== null && st.uid !== uid) ||
-          (st.mode & 0o077) !== 0 ||
-          (stagedIno >= 0 && st.ino !== stagedIno) ||
-          st.size <= 0 ||
-          st.size > MAX_KIS_IPC_TOKEN_FILE_BYTES
+          !st.isSymbolicLink() &&
+          st.isFile() &&
+          (uid === null || st.uid !== undefined) &&
+          (uid === null || st.uid === uid) &&
+          (st.mode & 0o077) === 0
         ) {
-          return;
+          unlinkSync(targetPath);
         }
-        checkFd = openSync(targetPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
-        const fst = fstatSync(checkFd);
-        if (!fst.isFile() || fst.ino !== st.ino || fst.size <= 0 || fst.size > MAX_KIS_IPC_TOKEN_FILE_BYTES) {
-          return;
-        }
-        const buf = Buffer.allocUnsafe(fst.size);
-        let bytesRead = 0;
-        while (bytesRead < fst.size) {
-          const chunk = readSync(checkFd, buf, bytesRead, fst.size - bytesRead, bytesRead);
-          if (chunk <= 0) break;
-          bytesRead += chunk;
-        }
-        closeSync(checkFd);
-        checkFd = null;
-        const parsed = JSON.parse(buf.subarray(0, bytesRead).toString('utf8')) as unknown;
-        if (!isPlainObject(parsed) || parsed.tokenHash !== stagedTokenHash) {
-          return;
-        }
-        const recheckCommitted = this.readCommittedTokenPointer();
-        if (recheckCommitted.status === 'ready' && recheckCommitted.version === targetVersion) {
-          return;
-        }
-        unlinkSync(targetPath);
       } catch {
-        /* ignore best-effort verified rollback unlink */
-      } finally {
-        if (checkFd !== null) {
-          try {
-            closeSync(checkFd);
-          } catch {
-            /* ignore */
-          }
-        }
+        /* ignore best-effort rollback unlink of own publishId file */
       }
     };
 
-    return { version: targetVersion, path: targetPath, rollbackUnlink };
+    return { version: targetVersion, publishId, path: targetPath, rollbackUnlink };
   }
 
   /**
    * 업스트림 `401`/`EGW00123` 수신 시 SQLite `BEGIN IMMEDIATE` 배타 구간 내에서
-   * 현재 커밋된 `published_token_hash === failedTokenHash`일 때만 안전하게 무효화한다(CAS, `R3-M1`, `R4-M1`).
+   * 현재 커밋된 `published_token_hash === failedTokenHash`일 때만 안전하게 무효화한다(CAS, `R3-M1`, `R4-M1`, `R5-M1`).
    * - 타 프로세스가 이미 새 토큰(`T2`)을 커밋했다면 절대 지우지 않고 `replacement`로 반환한다.
    * - 무효화 시 `token_seq`는 단조 증가 상태를 보존하여 다음 게시는 항상 `invalidatedVersion + 1` 이상을 사용하며,
-   *   `COMMIT` 성공 후에는 오직 자신이 폐기한 `invalidatedVersion` 단일 파일 1개만 삭제한다.
+   *   `COMMIT` 성공 후에는 오직 자신이 폐기한 `(invalidatedVersion, invalidatedPublishId)` 단일 파일 1개만 삭제한다.
    */
   async invalidateSharedTokenIfMatch(
     failedToken: string,
@@ -1819,27 +1876,41 @@ export class KisIpcCoordinator {
           }
 
           const invalidatedVersion = pointer.version;
+          const invalidatedPublishId = pointer.publishId;
           const upd = db
             .prepare(
               `UPDATE kis_ipc_token_locks
                   SET token_seq = MAX(token_seq, published_token_version, token_version, ?),
                       published_token_version = 0,
+                      published_token_id = NULL,
                       published_token_hash = NULL,
                       token_version = 0,
                       token_hash = NULL,
                       updated_at_ms = ?
                 WHERE namespace = ?
-                  AND COALESCE(NULLIF(published_token_version, 0), token_version, 0) = ?
-                  AND COALESCE(published_token_hash, token_hash) = ?`,
+                  AND published_token_version = ?
+                  AND published_token_id = ?
+                  AND published_token_hash = ?`,
             )
-            .run(invalidatedVersion, nowWall, this.namespace, invalidatedVersion, failedHash);
+            .run(
+              invalidatedVersion,
+              nowWall,
+              this.namespace,
+              invalidatedVersion,
+              invalidatedPublishId,
+              failedHash,
+            );
           if (upd.changes > 0) {
             hooks.onAfterCommit(() => {
               this.onBeforePostCommitCleanup?.({
                 kind: 'invalidate',
                 version: invalidatedVersion,
+                publishId: invalidatedPublishId,
               });
-              this.unlinkSingleTokenVersionFileBestEffort(invalidatedVersion);
+              this.unlinkSingleTokenPublishFileBestEffort(
+                invalidatedVersion,
+                invalidatedPublishId,
+              );
             });
             return { invalidated: true };
           }
@@ -1898,13 +1969,14 @@ export class KisIpcCoordinator {
     cooldownUntilMs: number;
     tokenSeq: number;
     publishedVersion: number;
+    publishedId: string | null;
     publishedHash: string | null;
   } | null {
     const row = db
       .prepare(
         `SELECT owner_id, pid, process_start_time, boot_id, lease_expires_mono_ms, lease_expires_at_ms,
                 last_issue_attempt_at_ms, cooldown_until_ms, token_seq,
-                published_token_version, published_token_hash, token_hash, token_version, updated_at_ms
+                published_token_version, published_token_id, published_token_hash, token_hash, token_version, updated_at_ms
            FROM kis_ipc_token_locks
           WHERE namespace = ?`,
       )
@@ -1923,17 +1995,15 @@ export class KisIpcCoordinator {
       typeof row.boot_id === 'string' && row.boot_id.length > 0 ? row.boot_id : null;
     const sameBoot = bootId !== null && bootId === this.bootId;
 
-    // R3-M2 & R4-M2: 동일 boot_id에서는 호스트 단조 시각(lease_expires_mono_ms) 기준으로만 임대 만료를 판정하며,
-    // 오염 보정 상한은 독자의 로컬 tokenLockLeaseMs가 아니라 전역 정책 최대 임대 상한(POLICY_MAX_TOKEN_LOCK_LEASE_MS = 150,000ms)을 사용하여
-    // 더 짧은 임대 설정 독자가 생존 소유자의 활성 임대를 절대 단축하지 못하게 보호한다.
-    const maxAllowedLeaseMs = Math.max(POLICY_MAX_TOKEN_LOCK_LEASE_MS, this.tokenLockLeaseMs);
+    // R3-M2, R4-M2 & R5-m1: 동일 boot_id에서는 호스트 단조 시각(lease_expires_mono_ms) 기준으로만 임대 만료를 판정하며,
+    // 오염 보정 상한은 항상 전역 정책 최대 임대 상한(POLICY_MAX_TOKEN_LOCK_LEASE_MS = 150,000ms)으로 일관 고정한다.
     const leaseMonoClamped = sameBoot
-      ? this.clampFutureField(row.lease_expires_mono_ms, nowHostMono, maxAllowedLeaseMs)
+      ? this.clampFutureField(row.lease_expires_mono_ms, nowHostMono, POLICY_MAX_TOKEN_LOCK_LEASE_MS)
       : { value: 0, dirty: row.lease_expires_mono_ms !== 0 };
     const leaseWallClamped = this.clampFutureField(
       row.lease_expires_at_ms,
       nowWall,
-      maxAllowedLeaseMs,
+      POLICY_MAX_TOKEN_LOCK_LEASE_MS,
     );
     const attemptClamped = this.clampPastOrNowField(row.last_issue_attempt_at_ms, nowWall);
     const cooldownClamped = this.clampFutureField(
@@ -1951,12 +2021,19 @@ export class KisIpcCoordinator {
       publishedVersion,
       Number.isFinite(rawSeq) && rawSeq >= 0 ? Math.floor(rawSeq) : 0,
     );
+    const rawPubId =
+      typeof row.published_token_id === 'string' &&
+      KIS_IPC_PUBLISH_ID_PATTERN.test(row.published_token_id)
+        ? row.published_token_id
+        : null;
     const rawHash = row.published_token_hash ?? row.token_hash;
-    const publishedHash =
+    const validHash =
       publishedVersion > 0 && typeof rawHash === 'string' && /^[0-9a-f]{64}$/.test(rawHash)
         ? rawHash
         : null;
-    const effectivePubVer = publishedHash ? publishedVersion : 0;
+    const effectivePubVer = validHash && rawPubId ? publishedVersion : 0;
+    const publishedId = effectivePubVer > 0 ? rawPubId : null;
+    const publishedHash = effectivePubVer > 0 ? validHash : null;
 
     const needsRepair =
       leaseMonoClamped.dirty ||
@@ -1967,6 +2044,7 @@ export class KisIpcCoordinator {
       tokenSeq !== row.token_seq ||
       effectivePubVer !== row.published_token_version ||
       effectivePubVer !== row.token_version ||
+      publishedId !== (row.published_token_id ?? null) ||
       publishedHash !== (row.published_token_hash ?? null);
 
     if (needsRepair) {
@@ -1978,6 +2056,7 @@ export class KisIpcCoordinator {
                 cooldown_until_ms = ?,
                 token_seq = ?,
                 published_token_version = ?,
+                published_token_id = ?,
                 published_token_hash = ?,
                 token_version = ?,
                 token_hash = ?,
@@ -1990,6 +2069,7 @@ export class KisIpcCoordinator {
         cooldownClamped.value,
         tokenSeq,
         effectivePubVer,
+        publishedId,
         publishedHash,
         effectivePubVer,
         publishedHash,
@@ -1998,8 +2078,9 @@ export class KisIpcCoordinator {
       );
     }
 
-    if (effectivePubVer > 0) {
+    if (effectivePubVer > 0 && publishedId) {
       this.lastKnownPublishedVersion = effectivePubVer;
+      this.lastKnownPublishedId = publishedId;
     }
 
     return {
@@ -2013,6 +2094,7 @@ export class KisIpcCoordinator {
       cooldownUntilMs: cooldownClamped.value,
       tokenSeq,
       publishedVersion: effectivePubVer,
+      publishedId,
       publishedHash,
     };
   }
@@ -2186,9 +2268,9 @@ export class KisIpcCoordinator {
           db.prepare(
             `INSERT INTO kis_ipc_token_locks
                (namespace, owner_id, pid, process_start_time, boot_id, lease_expires_mono_ms, lease_expires_at_ms,
-                last_issue_attempt_at_ms, cooldown_until_ms, token_seq, published_token_version, published_token_hash,
-                token_hash, token_version, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, NULL, NULL, 0, ?)
+                last_issue_attempt_at_ms, cooldown_until_ms, token_seq, published_token_version, published_token_id,
+                published_token_hash, token_hash, token_version, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, NULL, NULL, NULL, 0, ?)
              ON CONFLICT(namespace) DO UPDATE SET
                owner_id = excluded.owner_id,
                pid = excluded.pid,
@@ -2306,6 +2388,7 @@ export class KisIpcCoordinator {
                 this.onBeforeTokenCommitInTx?.();
 
                 const pubVerToStore = stagedVerFile ? nextVersion : currentLock.publishedVersion;
+                const pubIdToStore = stagedVerFile ? stagedVerFile.publishId : currentLock.publishedId;
                 const pubHashToStore = stagedVerFile ? tokenHash : currentLock.publishedHash;
                 const nextSeqToStore = stagedVerFile ? nextVersion : currentLock.tokenSeq;
 
@@ -2320,6 +2403,7 @@ export class KisIpcCoordinator {
                             lease_expires_at_ms = 0,
                             token_seq = MAX(token_seq, ?),
                             published_token_version = ?,
+                            published_token_id = ?,
                             published_token_hash = ?,
                             token_version = ?,
                             token_hash = ?,
@@ -2334,6 +2418,7 @@ export class KisIpcCoordinator {
                   .run(
                     nextSeqToStore,
                     pubVerToStore,
+                    pubIdToStore,
                     pubHashToStore,
                     pubVerToStore,
                     pubHashToStore,
@@ -2356,7 +2441,12 @@ export class KisIpcCoordinator {
                 if (stagedVerFile) {
                   hooks.onAfterCommit(() => {
                     this.lastKnownPublishedVersion = nextVersion;
-                    this.onBeforePostCommitCleanup?.({ kind: 'publish', version: nextVersion });
+                    this.lastKnownPublishedId = stagedVerFile.publishId;
+                    this.onBeforePostCommitCleanup?.({
+                      kind: 'publish',
+                      version: nextVersion,
+                      publishId: stagedVerFile.publishId,
+                    });
                     this.cleanupOlderTokenVersionFilesBestEffort(nextVersion);
                   });
                 }
