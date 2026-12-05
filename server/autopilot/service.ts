@@ -2523,7 +2523,20 @@ export class PaperAutopilot {
       };
     }
     if (Number.isFinite(liveTs) && Number.isFinite(fallbackTs)) {
-      return fallbackTs > liveTs ? { conn: fallback } : { conn: live };
+      if (fallbackTs > liveTs) {
+        return {
+          conn: fallback,
+          ...(!isConfirmedConnectionBalance(fallback)
+            ? { extraConservativePositions: live.balance?.positions }
+            : {}),
+        };
+      }
+      return {
+        conn: live,
+        ...(!isConfirmedConnectionBalance(live)
+          ? { extraConservativePositions: fallback.balance?.positions }
+          : {}),
+      };
     }
     // R4-m1: 한쪽 이상 시각 근거가 불완전해 최신성 우열을 단정할 수 없으면
     // live를 기본으로 유지하되 두 스냅샷의 포지션을 보수적(더 큰 노출)으로 병합한다.
@@ -2577,61 +2590,103 @@ export class PaperAutopilot {
     const { conn, extraConservativePositions } = this.selectLatestConnectionForReclamp(connectionOverride);
     const connBalance = conn.balance;
     const accountBalanceConfirmed = isConfirmedConnectionBalance(conn);
-    const localPosByCode = new Map<
-      string,
-      {
-        code: string;
-        qty: number;
-        kind: 'stock' | 'etf';
-        currentPrice?: number | null;
-        averagePrice?: number | null;
-      }
-    >();
-    const addConservativeLocal = (pos: {
-      code: string;
-      qty: number;
-      kind: 'stock' | 'etf';
-      currentPrice?: number | null;
-      averagePrice?: number | null;
-    }) => {
-      if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code)) return;
-      const existing = localPosByCode.get(pos.code);
-      if (!existing) {
-        localPosByCode.set(pos.code, pos);
-        return;
-      }
-      const prevClose = resolvePrevClose(pos.code);
-      const valOf = (p: typeof pos) => {
-        const px = resolvePositionValuationPrice({
-          currentPrice: p.currentPrice,
-          prevClose,
-          avgPrice: p.averagePrice,
-        });
-        return px > 0 ? p.qty * px : Number.POSITIVE_INFINITY;
-      };
-      if (valOf(pos) > valOf(existing)) {
-        localPosByCode.set(pos.code, pos);
-      }
-    };
-    for (const p of heldPositions) {
-      addConservativeLocal(p);
-    }
-    for (const p of extraConservativePositions ?? []) {
-      addConservativeLocal({
-        code: p.code,
-        qty: p.qty,
-        kind: resolveKind(p.code),
-        currentPrice: p.price,
-        averagePrice: p.average,
-      });
-    }
-    const holdings = mergeHoldingsForReclamp({
-      localPositions: [...localPosByCode.values()],
+
+    // R5-M2: local·live·fallback 세 출처 포지션을 어느 기록도 버리지 않고 독립 평가해 보수 병합한다.
+    // - 유효 단가가 있는 출처들의 확정 노출 최댓값(maxValuedExposure) 및 maxQty*bestUnitPrice 하한을 보장한다.
+    // - qty > 0인데 유효 단가를 구하지 못한 출처가 1건이라도 존재하면 unvalued: true를 OR로 영구 보존한다.
+    const baseHoldings = mergeHoldingsForReclamp({
+      localPositions: heldPositions,
       accountPositions: connBalance?.positions,
       accountBalanceConfirmed,
       resolveKind,
       resolvePrevClose,
     });
+    const baseByCode = new Map(baseHoldings.map((h) => [h.code, h]));
+
+    interface ThreeSourceAggregate {
+      maxValuedExposure: number;
+      maxQty: number;
+      bestUnitPrice: number;
+      hasUnvaluedSource: boolean;
+      isEtf: boolean;
+    }
+    const aggByCode = new Map<string, ThreeSourceAggregate>();
+    const observeSourcePos = (pos: {
+      code: string;
+      qty: number;
+      kind?: 'stock' | 'etf';
+      currentPrice?: number | null;
+      averagePrice?: number | null;
+    }) => {
+      if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code)) return;
+      const prevClose = resolvePrevClose(pos.code);
+      const unitPrice = resolvePositionValuationPrice({
+        currentPrice: pos.currentPrice,
+        prevClose,
+        avgPrice: pos.averagePrice,
+      });
+      const isEtf = pos.kind === 'etf' || resolveKind(pos.code) === 'etf';
+      const cur = aggByCode.get(pos.code) ?? {
+        maxValuedExposure: 0,
+        maxQty: 0,
+        bestUnitPrice: 0,
+        hasUnvaluedSource: false,
+        isEtf: false,
+      };
+      cur.maxQty = Math.max(cur.maxQty, pos.qty);
+      cur.isEtf = cur.isEtf || isEtf;
+      if (unitPrice > 0) {
+        cur.maxValuedExposure = Math.max(cur.maxValuedExposure, pos.qty * unitPrice);
+        cur.bestUnitPrice = Math.max(cur.bestUnitPrice, unitPrice);
+      } else {
+        cur.hasUnvaluedSource = true;
+      }
+      aggByCode.set(pos.code, cur);
+    };
+
+    for (const p of heldPositions) {
+      observeSourcePos(p);
+    }
+    for (const p of connBalance?.positions ?? []) {
+      observeSourcePos({
+        code: p.code,
+        qty: p.qty,
+        currentPrice: p.price,
+        averagePrice: p.average,
+      });
+    }
+    for (const p of extraConservativePositions ?? []) {
+      observeSourcePos({
+        code: p.code,
+        qty: p.qty,
+        currentPrice: p.price,
+        averagePrice: p.average,
+      });
+    }
+
+    const holdings = [...new Set([...baseByCode.keys(), ...aggByCode.keys()])]
+      .sort((a, b) => a.localeCompare(b))
+      .map((code) => {
+        const base = baseByCode.get(code);
+        const agg = aggByCode.get(code);
+        const valuedFloor = agg
+          ? Math.max(
+              agg.maxValuedExposure,
+              agg.bestUnitPrice > 0 ? agg.maxQty * agg.bestUnitPrice : 0,
+            )
+          : 0;
+        const value = Math.max(base?.value ?? 0, valuedFloor);
+        const unvalued = Boolean(base?.unvalued) || Boolean(agg?.hasUnvaluedSource);
+        const kind: 'stock' | 'etf' =
+          base?.kind === 'etf' || agg?.isEtf || resolveKind(code) === 'etf' ? 'etf' : 'stock';
+        return {
+          code,
+          value,
+          kind,
+          slotExempt: base?.slotExempt ?? false,
+          ...(unvalued ? { unvalued: true } : {}),
+        };
+      });
 
     return {
       policy,
@@ -2698,10 +2753,13 @@ export class PaperAutopilot {
       );
       let bookToSave = reclampSignalBook(params.candidateBook, reclampOpts);
 
-      // R4-M1: 잔고 미확정(오류/미완료 캐시) 상태에서 동일 거래일 기존 영속 신호북이 존재하면
-      // 기존 후보의 최근 영속 budget·exposureRoom을 하향 상한으로 적용하고, 기존 저장본에 없던 새 후보는 0으로 보류한다.
-      if (!reclampOpts.balanceConfirmed && latestExisting !== null) {
-        const existingByCode = new Map(latestExisting.book.candidates.map((c) => [c.code, c]));
+      // R4-M1·R5-M1: 잔고 미확정(오류/미완료 캐시) 상태에서는 당일 기존 영속 신호북 유무와 무관하게
+      // 이전 영속 후보 맵(없으면 빈 맵)과 대조해 기존 후보는 최근 영속 budget·exposureRoom을 하향 상한으로 적용하고,
+      // 기존 저장본에 없던 신규 후보(당일 첫 저장 포함)는 budget·exposureRoom을 모두 0으로 제한한다.
+      if (!reclampOpts.balanceConfirmed) {
+        const existingByCode = new Map(
+          (latestExisting?.book.candidates ?? []).map((c) => [c.code, c]),
+        );
         bookToSave = {
           ...bookToSave,
           candidates: bookToSave.candidates.map((cand) => {

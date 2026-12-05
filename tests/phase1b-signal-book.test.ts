@@ -3555,3 +3555,394 @@ test(
     }
   }),
 );
+
+test(
+  'R5-M1. 당일 기존 신호북 행이 없을 때 arm() 첫 저장 직전 잔고가 error 또는 complete=false로 저하되면 반환·영속 모든 후보의 budget과 exposureRoom을 0으로 제한한다',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T10:15:00+09:00');
+    seedMasters(store, [
+      { code: '069500', name: 'KODEX 200', kind: 'etf', sector: '지수' },
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ]);
+    store.saveMorningScanSymbol('069500', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('069500', '20261202', 60));
+    store.saveMorningScanSymbol('005930', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('005930', '20261202', 60));
+    store.saveMorningScanSymbol('000660', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('000660', '20261202', 60));
+    store.update((s) => {
+      s.risk.maxPosition = 3_000_000;
+      s.risk.maxOrder = 1_000_000;
+    });
+
+    for (const degradeMode of ['error', 'incomplete'] as const) {
+      let etfEntered!: () => void;
+      const etfEnteredPromise = new Promise<void>((r) => {
+        etfEntered = r;
+      });
+      let releaseEtf!: () => void;
+      const etfGate = new Promise<void>((r) => {
+        releaseEtf = r;
+      });
+
+      const kis = new KisClient(
+        {
+          key: 'PS_TEST_APP_KEY_1234567890',
+          secret: 'PS_TEST_APP_SECRET_1234567890',
+          account: degradeMode === 'error' ? '50123451' : '50123452',
+          product: '01',
+        },
+        async (input) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+          if (url.pathname.endsWith('/oauth2/tokenP')) {
+            return Response.json({
+              access_token: `tok-r5-m1-${degradeMode}`,
+              expires_in: 86400,
+              access_token_token_expired: '2026-12-04 00:00:00',
+            });
+          }
+          if (url.pathname.endsWith('/inquire-balance')) {
+            return Response.json({
+              rt_cd: '0',
+              output1: [],
+              output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000', prvs_rcdl_excc_amt: '10000000' }],
+            });
+          }
+          if (url.pathname.endsWith('/inquire-daily-ccld')) {
+            return Response.json({ rt_cd: '0', output1: [] });
+          }
+          if (url.pathname.endsWith('/inquire-component-stock-price')) {
+            etfEntered();
+            await etfGate;
+            return Response.json({
+              rt_cd: '0',
+              output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '100.0' }],
+            });
+          }
+          return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+        },
+        0,
+        undefined,
+        () => nowMs,
+      );
+
+      const paper = new PaperBroker(store, kis);
+      const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+      const market = new MarketData(store, kis, fetch, () => false);
+      const sync = new MarketDataSync(store, kis, market, () => false);
+      const autopilot = new PaperAutopilot({
+        store,
+        kis,
+        paper,
+        realtime,
+        sync,
+        dedicatedRun: false,
+        now: () => nowMs,
+      });
+
+      try {
+        const account = kis.accountFingerprint();
+        assert.equal(store.autopilotSignalBook(account, '2026-12-03'), null, `${degradeMode}: 당일 기존 신호북 없음`);
+        store.saveAutopilotBaselineState(account, '2026-12-03', {
+          preOpenVerified: true,
+          unverified: false,
+          reason: null,
+          updatedAt: '2026-12-02T23:50:00.000Z',
+        });
+        store.seedOrRaiseAutopilotBaseline({
+          account,
+          day: '2026-12-03',
+          currentEquity: 10_000_000,
+          candidateBaselineEquity: 10_000_000,
+          dailyLossLimit: 300_000,
+          nowIso: '2026-12-02T23:50:00.000Z',
+        });
+
+        const armPromise = autopilot.arm({});
+        await etfEnteredPromise;
+
+        // 첫 저장 직전 실시간 연결 잔고가 error 또는 complete=false로 저하
+        const degradedConn: ConnectionState = {
+          ...kis.connection(),
+          status: {
+            ...kis.connection().status,
+            phase: degradeMode === 'error' ? 'error' : 'ready',
+            complete: degradeMode === 'error' ? true : false,
+            ...(degradeMode === 'error' ? { error: 'injected balance error before first commit' } : {}),
+          },
+        };
+        kis.connection = () => degradedConn;
+        releaseEtf();
+
+        const armedSnap = await armPromise;
+        const persisted = store.autopilotSignalBook(account, '2026-12-03')!.book;
+        for (const [tag, book] of [
+          ['returned', armedSnap.signalBook!],
+          ['persisted', persisted],
+        ] as const) {
+          assert.ok(book.candidates.length >= 2, `${degradeMode}/${tag}: 후보 2개 이상 존재`);
+          for (const cand of book.candidates) {
+            assert.equal(cand.allocatedBudget, 0, `${degradeMode}/${tag}/${cand.code}: 미확정 첫 저장 예산 === 0`);
+            assert.equal(cand.exposureRoom, 0, `${degradeMode}/${tag}/${cand.code}: 미확정 첫 저장 exposureRoom === 0`);
+          }
+        }
+      } finally {
+        autopilot.close();
+        realtime.stop(true);
+      }
+    }
+  }),
+);
+
+test(
+  'R5-M2. 세 출처(local·live·fallback) 포지션 병합은 평가액 단조성(>= maxValuedExposure)과 unvalued OR 보존을 항상 보장한다',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T10:15:00+09:00');
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ]);
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 80;
+    });
+
+    const kis = new KisClient(
+      {
+        key: 'PS_TEST_APP_KEY_1234567890',
+        secret: 'PS_TEST_APP_SECRET_1234567890',
+        account: '50123456',
+        product: '01',
+      },
+      async () => Response.json({ rt_cd: '0', output: [], output1: [], output2: [] }),
+      0,
+    );
+    let liveConn: ConnectionState = makeConnection({ cash: 10_000, totalEquity: 10_000, positions: [] });
+    kis.connection = () => liveConn;
+
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+    const market = new MarketData(store, kis, fetch, () => false);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => nowMs,
+    });
+
+    const makeLocalPos = (qty: number, price: number | null, averagePrice: number) => ({
+      code: '005930',
+      name: '삼성전자',
+      kind: 'stock' as const,
+      qty,
+      sellableQty: qty,
+      averagePrice,
+      currentPrice: price,
+      highestPrice: price ?? averagePrice,
+      atrValue: null,
+      stopLossPrice: 0,
+      chandelierStopPrice: null,
+      effectiveStopPrice: 0,
+      takeProfitPrice: 1000,
+      distanceToStopPct: null,
+      entryDay: '2026-12-03',
+      carriedOver: false,
+      managedByAutopilot: true,
+      managedQty: qty,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+
+    try {
+      const account = kis.accountFingerprint();
+      const baseBook: PaperAutopilotSignalBook = {
+        day: '2026-12-03',
+        inputsHash: '5'.repeat(64),
+        generatedAt: new Date(nowMs).toISOString(),
+        midSession: false,
+        cautiousMacro: false,
+        studioCandidatesUsed: 0,
+        subscribedCodes: ['000660'],
+        candidates: [
+          makeCandidateStub({
+            code: '000660',
+            name: 'SK하이닉스',
+            sector: '반도체',
+            allocatedBudget: 80,
+            originalAllocatedBudget: 80,
+            exposureRoom: 100,
+          }),
+        ],
+        warnings: [],
+        etfBaskets: {},
+        unvaluedHeldEtf: false,
+        constituentSectors: { '005930': '반도체', '000660': '반도체' },
+      };
+
+      const helper = autopilot as unknown as {
+        buildReclampOptions(
+          acc: string,
+          d: string,
+          book: PaperAutopilotSignalBook,
+          policy: PaperAutopilotPolicy,
+          connOverride?: ConnectionState,
+        ): {
+          holdings: Array<{ code: string; value: number; unvalued?: boolean }>;
+          balanceConfirmed: boolean;
+        } & Parameters<typeof reclampSignalBook>[1];
+        observeCurrentRisk(): { observedRev: number };
+        commitSignalBookWithRiskGuard(p: {
+          account: string;
+          day: string;
+          candidateBook: PaperAutopilotSignalBook;
+          buildPolicy: PaperAutopilotPolicy;
+          buildStartRiskRev: number;
+          connection: ConnectionState;
+          nowIso: string;
+        }): PaperAutopilotSignalBook;
+      };
+      const policy100 = { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 80 };
+
+      // (1) local(10×10=100) + live(1×1=1, error) + fallback(1×가격없음) → 노출 >= 100 & unvalued=true, 같은 업종 후보 반환·저장 모두 budget=0, exposureRoom=0
+      store.replaceAutopilotPositions(account, [makeLocalPos(10, 10, 10)]);
+      liveConn = {
+        ...makeConnection({
+          cash: 10_000,
+          totalEquity: 10_000,
+          positions: [{ code: '005930', name: '삼성전자', qty: 1, average: 1, price: 1 }],
+        }),
+        status: { ...makeConnection().status, phase: 'error', complete: true, error: 'err' },
+      };
+      const fallbackUnvalued1: ConnectionState = makeConnection({
+        cash: 10_000,
+        totalEquity: 10_000,
+        positions: [{ code: '005930', name: '삼성전자', qty: 1, average: 0, price: null }],
+      });
+      const opts1 = helper.buildReclampOptions(account, '2026-12-03', baseBook, policy100, fallbackUnvalued1);
+      const h1 = opts1.holdings.find((h) => h.code === '005930')!;
+      assert.ok(h1.value >= 100, `케이스1 노출은 >= 100이어야 한다 (actual=${h1.value})`);
+      assert.equal(h1.unvalued, true, '케이스1 가격 없는 fallback 출처의 unvalued=true가 보존되어야 한다');
+
+      store.saveAutopilotSignalBook(account, '2026-12-03', baseBook.inputsHash, baseBook, new Date(nowMs).toISOString());
+      const committed1 = helper.commitSignalBookWithRiskGuard({
+        account,
+        day: '2026-12-03',
+        candidateBook: baseBook,
+        buildPolicy: policy100,
+        buildStartRiskRev: helper.observeCurrentRisk().observedRev,
+        connection: fallbackUnvalued1,
+        nowIso: new Date(nowMs + 1_000).toISOString(),
+      });
+      const persisted1 = store.autopilotSignalBook(account, '2026-12-03')!.book;
+      for (const [tag, b] of [
+        ['returned', committed1],
+        ['persisted', persisted1],
+      ] as const) {
+        assert.equal(b.candidates[0].allocatedBudget, 0, `케이스1/${tag}: budget=0`);
+        assert.equal(b.candidates[0].exposureRoom, 0, `케이스1/${tag}: exposureRoom=0`);
+      }
+
+      // (2) local(10×10=100) + live(1×1=1, error) + fallback(1×5=5) → 노출 100, 예산 0
+      const fallbackValued5: ConnectionState = makeConnection({
+        cash: 10_000,
+        totalEquity: 10_000,
+        positions: [{ code: '005930', name: '삼성전자', qty: 1, average: 5, price: 5 }],
+      });
+      const opts2 = helper.buildReclampOptions(account, '2026-12-03', baseBook, policy100, fallbackValued5);
+      const h2 = opts2.holdings.find((h) => h.code === '005930')!;
+      assert.equal(h2.value, 100, '케이스2 확정 노출은 100이어야 한다');
+      assert.equal(Boolean(h2.unvalued), false);
+      const reclamped2 = reclampSignalBook(baseBook, opts2);
+      assert.equal(reclamped2.candidates[0].allocatedBudget, 0);
+      assert.equal(reclamped2.candidates[0].exposureRoom, 0);
+
+      // (3) local(1×10=10) + live(1×10=10, error) + fallback(5×가격없음) (업종 한도 100) → unvalued=true 차단, 예산 0
+      store.replaceAutopilotPositions(account, [makeLocalPos(1, 10, 10)]);
+      liveConn = {
+        ...makeConnection({
+          cash: 10_000,
+          totalEquity: 10_000,
+          positions: [{ code: '005930', name: '삼성전자', qty: 1, average: 10, price: 10 }],
+        }),
+        status: { ...makeConnection().status, phase: 'error', complete: true, error: 'err' },
+      };
+      const fallbackUnvalued5: ConnectionState = makeConnection({
+        cash: 10_000,
+        totalEquity: 10_000,
+        positions: [{ code: '005930', name: '삼성전자', qty: 5, average: 0, price: null }],
+      });
+      const opts3 = helper.buildReclampOptions(account, '2026-12-03', baseBook, policy100, fallbackUnvalued5);
+      const h3 = opts3.holdings.find((h) => h.code === '005930')!;
+      assert.ok(h3.value >= 10, `케이스3 노출 >= 10 (actual=${h3.value})`);
+      assert.equal(h3.unvalued, true, '케이스3 unvalued=true 보존');
+      const reclamped3 = reclampSignalBook(baseBook, opts3);
+      assert.equal(reclamped3.candidates[0].allocatedBudget, 0);
+      assert.equal(reclamped3.candidates[0].exposureRoom, 0);
+
+      // (4) 단조성 검증: local(10×10=100) 단독(업종 한도 200) 대비 어떤 fallback을 추가해도 노출 >= 100, 예산 <= 단독 예산
+      store.update((s) => {
+        s.risk.maxPosition = 200;
+        s.risk.maxOrder = 150;
+      });
+      const policy200 = { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 200, maxOrderAmount: 150 };
+      const book200: PaperAutopilotSignalBook = {
+        ...baseBook,
+        candidates: [
+          makeCandidateStub({
+            code: '000660',
+            name: 'SK하이닉스',
+            sector: '반도체',
+            allocatedBudget: 150,
+            originalAllocatedBudget: 150,
+            exposureRoom: 200,
+          }),
+        ],
+      };
+      store.replaceAutopilotPositions(account, [makeLocalPos(10, 10, 10)]);
+      liveConn = {
+        ...makeConnection({ cash: 10_000, totalEquity: 10_000, positions: [] }),
+        status: { ...makeConnection().status, phase: 'ready', complete: true, observedAt: '', lastSuccessAt: null },
+      };
+      const soloOpts = helper.buildReclampOptions(account, '2026-12-03', book200, policy200);
+      const soloExposure = soloOpts.holdings.find((h) => h.code === '005930')!.value;
+      const soloBudget = reclampSignalBook(book200, soloOpts).candidates[0].allocatedBudget;
+      assert.equal(soloExposure, 100);
+      assert.equal(soloBudget, 100);
+
+      const fallbackVariants: Array<[string, { qty: number; price: number | null; average: number }]> = [
+        ['가격없음·소량', { qty: 1, price: null, average: 0 }],
+        ['가격없음·대량', { qty: 20, price: null, average: 0 }],
+        ['저가·소량(1×1)', { qty: 1, price: 1, average: 1 }],
+        ['저가·소량(1×5)', { qty: 1, price: 5, average: 5 }],
+        ['저가·대량(20×1)', { qty: 20, price: 1, average: 1 }],
+        ['고가·소량(1×50)', { qty: 1, price: 50, average: 50 }],
+        ['고가·대량(20×50)', { qty: 20, price: 50, average: 50 }],
+      ];
+      for (const [label, pos] of fallbackVariants) {
+        const fbConn: ConnectionState = {
+          ...makeConnection({
+            cash: 10_000,
+            totalEquity: 10_000,
+            positions: [{ code: '005930', name: '삼성전자', qty: pos.qty, average: pos.average, price: pos.price }],
+          }),
+          status: { ...makeConnection().status, phase: 'ready', complete: true, observedAt: '', lastSuccessAt: null },
+        };
+        const mergedOpts = helper.buildReclampOptions(account, '2026-12-03', book200, policy200, fbConn);
+        const mergedHolding = mergedOpts.holdings.find((h) => h.code === '005930')!;
+        const mergedBudget = reclampSignalBook(book200, mergedOpts).candidates[0].allocatedBudget;
+        assert.ok(
+          mergedHolding.value >= soloExposure,
+          `단조성(${label}): 노출 ${mergedHolding.value} >= ${soloExposure}`,
+        );
+        assert.ok(
+          mergedBudget <= soloBudget,
+          `단조성(${label}): 예산 ${mergedBudget} <= ${soloBudget}`,
+        );
+      }
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+  }),
+);
