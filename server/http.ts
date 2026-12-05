@@ -64,6 +64,22 @@ const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
 const UNSENT_ORDER_SUFFIX = '주문은 KIS로 전송되지 않았습니다.';
 const UNKNOWN_DISPATCH_SUFFIX = '전송 여부 미확인 — 모의 매매 화면에서 원장을 대조하세요.';
 
+const SAFE_RISK_HOOK_ERROR_KINDS: ReadonlySet<string> = new Set([
+  'Error',
+  'TypeError',
+  'RangeError',
+  'SyntaxError',
+  'URIError',
+  'EvalError',
+  'ReferenceError',
+  'AggregateError',
+  'AbortError',
+  'SqliteError',
+  'TimeoutError',
+]);
+const SAFE_RISK_HOOK_ERROR_CODE_RE = /^(ERR_[A-Z0-9_]{1,32}|SQLITE_[A-Z0-9_]{1,32})$/;
+type RiskHookFailureMode = 'sync_throw' | 'then_getter_throw' | 'then_call_throw' | 'async_reject';
+
 /**
  * `POST /api/kis/order` 차단 시 기록할 `KIS 주문 요청 차단` 이벤트 상세 사유를 생성한다.
  * - `"주문은 KIS로 전송되지 않았습니다."` 표기는 구조적으로 전송 이전임이 확실한 경우
@@ -351,66 +367,124 @@ export function makeServer(
     readPromotedStudioCandidates,
     notifier,
   });
-  let riskMutationChain: Promise<void> = Promise.resolve();
-  const enqueueRiskMutation = <T>(task: () => Promise<T>): Promise<T> => {
-    const run = riskMutationChain.then(task, task);
-    riskMutationChain = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
-  };
-  const logRiskUpdatedHookWarning = (hookError: unknown, committedRevision: number): void => {
+  const emitSafeRiskHookWarningLine = (line: string): void => {
     try {
-      const rawNow = morningNow();
-      const timestamp = Number.isFinite(rawNow) ? new Date(rawNow).toISOString() : new Date().toISOString();
-      const extraSecrets = [realtime.configuredHtsId(), realtime.configuredApprovalKey()];
-      const redactFn = (text: string) => kis.redactSensitive(text);
-      const rawDetail =
-        hookError instanceof Error
-          ? {
-              name: hookError.name,
-              message: hookError.message,
-              ...(typeof (hookError as { code?: unknown }).code === 'string' ||
-              typeof (hookError as { code?: unknown }).code === 'number'
-                ? { code: (hookError as { code?: string | number }).code }
-                : {}),
-            }
-          : typeof hookError === 'string'
-            ? hookError
-            : hookError !== null &&
-                typeof hookError === 'object' &&
-                typeof (hookError as { message?: unknown }).message === 'string'
-              ? (hookError as { message: string }).message
-              : '비표준 예외 값';
-      const sanitizedWarn = redactSensitiveValue(
-        {
-          level: 'warn',
-          event: 'risk_updated_hook_isolated',
-          path: '/api/risk',
-          revision: committedRevision,
-          message: '위험 한도 저장 커밋 후 autopilot.onRiskUpdated 후속 반영 중 예외가 발생해 격리했습니다.',
-          errorName: hookError instanceof Error ? hookError.name : typeof hookError,
-          detail: rawDetail,
-          timestamp,
-        },
-        extraSecrets,
-        process.env,
-        redactFn,
-      );
-      console.warn(
-        JSON.stringify(sanitizedWarn, (_key, value) => (typeof value === 'bigint' ? value.toString() : value)),
-      );
+      console.warn(line);
     } catch {
-      console.warn(
+      // 로깅 어댑터(console.warn)가 지속 예외를 던져도 커밋된 HTTP 200 응답으로 전파하지 않고 stderr 단일 보조 기록만 시도한다.
+      try {
+        process.stderr.write(`${line}\n`);
+      } catch {
+        // 표준오류 스트림까지 닫힌 경우 커밋 완료된 위험 한도 응답 보존을 최우선으로 무시한다.
+        void 0;
+      }
+    }
+  };
+  const logRiskUpdatedHookWarning = (
+    committedRevision: number,
+    failureMode: RiskHookFailureMode,
+    hookError: unknown,
+  ): void => {
+    try {
+      let errorKind = 'NonError';
+      let errorCode: string | undefined;
+      if (hookError instanceof Error) {
+        errorKind = 'UnknownError';
+        try {
+          const rawName = hookError.name;
+          if (typeof rawName === 'string' && SAFE_RISK_HOOK_ERROR_KINDS.has(rawName)) {
+            errorKind = rawName;
+          }
+        } catch {
+          // 비정상 name getter 예외는 고정 'UnknownError'로 귀결한다.
+          errorKind = 'UnknownError';
+        }
+        try {
+          const rawCode = (hookError as { code?: unknown }).code;
+          if (typeof rawCode === 'string' && SAFE_RISK_HOOK_ERROR_CODE_RE.test(rawCode)) {
+            errorCode = rawCode;
+          }
+        } catch {
+          // 비정상 code getter 예외 시 선택 필드를 생략한다.
+          errorCode = undefined;
+        }
+      }
+      emitSafeRiskHookWarningLine(
         JSON.stringify({
           level: 'warn',
           event: 'risk_updated_hook_isolated',
           path: '/api/risk',
           revision: committedRevision,
-          message: '위험 한도 저장 커밋 후 autopilot.onRiskUpdated 예외 격리 보조 경고를 기록했습니다.',
+          failureMode,
+          errorKind,
+          ...(errorCode !== undefined ? { errorCode } : {}),
         }),
       );
+    } catch {
+      // 직렬화 등 예기치 않은 내부 오류 시에도 임의 문자열 없는 최소 고정 레코드만 best-effort로 남긴다.
+      emitSafeRiskHookWarningLine(
+        '{"level":"warn","event":"risk_updated_hook_isolated","path":"/api/risk","errorKind":"UnknownError"}',
+      );
+    }
+  };
+  /**
+   * `PaperAutopilot.onRiskUpdated(): void`는 외부 네트워크 호출이 없는 로컬 SQLite 동기 `void` 계약이다.
+   * 저장소 커밋 직후 동일 동기 턴에서 즉시 호출하며, 비정상 스텁이 thenable을 반환하더라도 `await`로
+   * HTTP 응답·후속 `POST /api/risk` 커밋·종료 드레인을 블로킹하지 않고 거부 핸들러만 비차단 부착해 격리한다.
+   */
+  const invokeRiskUpdatedHookSafely = (committedRevision: number): void => {
+    let hookOutcome: unknown;
+    try {
+      hookOutcome = autopilot.onRiskUpdated();
+    } catch (syncError) {
+      logRiskUpdatedHookWarning(committedRevision, 'sync_throw', syncError);
+      return;
+    }
+    if (
+      hookOutcome === null ||
+      (typeof hookOutcome !== 'object' && typeof hookOutcome !== 'function')
+    ) {
+      return;
+    }
+    let thenFn: unknown;
+    try {
+      thenFn = (hookOutcome as { then?: unknown }).then;
+    } catch (getterError) {
+      logRiskUpdatedHookWarning(committedRevision, 'then_getter_throw', getterError);
+      return;
+    }
+    if (typeof thenFn !== 'function') {
+      return;
+    }
+    try {
+      const chained = (
+        thenFn as (
+          onFulfilled: () => void,
+          onRejected: (reason: unknown) => void,
+        ) => unknown
+      ).call(
+        hookOutcome,
+        () => {
+          emitSafeRiskHookWarningLine(
+            JSON.stringify({
+              level: 'warn',
+              event: 'risk_updated_hook_async_ignored',
+              path: '/api/risk',
+              revision: committedRevision,
+            }),
+          );
+        },
+        (asyncReason: unknown) => {
+          logRiskUpdatedHookWarning(committedRevision, 'async_reject', asyncReason);
+        },
+      );
+      if (chained instanceof Promise) {
+        chained.catch((secondaryReason: unknown) => {
+          logRiskUpdatedHookWarning(committedRevision, 'async_reject', secondaryReason);
+        });
+      }
+    } catch (callError) {
+      logRiskUpdatedHookWarning(committedRevision, 'then_call_throw', callError);
     }
   };
   let generating = false;
@@ -1019,25 +1093,12 @@ export function makeServer(
         }
         if (path === '/api/risk') {
           const parsedRisk = riskInput.parse(input);
-          await enqueueRiskMutation(async () => {
-            const committedRevision = store.update((state) => {
-              Object.assign(state.risk, parsedRisk);
-              record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.');
-              return state.revision + 1;
-            });
-            try {
-              const hookOutcome: unknown = autopilot.onRiskUpdated();
-              if (
-                hookOutcome !== null &&
-                (typeof hookOutcome === 'object' || typeof hookOutcome === 'function') &&
-                typeof (hookOutcome as PromiseLike<unknown>).then === 'function'
-              ) {
-                await (hookOutcome as PromiseLike<unknown>);
-              }
-            } catch (hookError) {
-              logRiskUpdatedHookWarning(hookError, committedRevision);
-            }
+          const committedRevision = store.update((state) => {
+            Object.assign(state.risk, parsedRisk);
+            record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.');
+            return state.revision + 1;
           });
+          invokeRiskUpdatedHookSafely(committedRevision);
           json(res, 200, {});
           return;
         }

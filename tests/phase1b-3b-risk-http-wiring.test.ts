@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -335,8 +335,7 @@ function createHttpRiskHarness(opts: HttpRiskHarnessOptions) {
     };
 
     const closeServer = async (): Promise<void> => {
-      server.close();
-      await once(server, 'close');
+      await closeHttpServerWithDrain(server);
     };
 
     return { server, baseUrl, getJson, postJson, postRaw, closeServer };
@@ -354,6 +353,54 @@ function createHttpRiskHarness(opts: HttpRiskHarnessOptions) {
       store.close();
     },
   };
+}
+
+function closeHttpServerWithDrain(server: ReturnType<typeof makeServer>): Promise<void> {
+  return new Promise<void>((resolveClose, rejectClose) => {
+    server.close((err) => {
+      if (err) {
+        rejectClose(err);
+        return;
+      }
+      resolveClose();
+    });
+  });
+}
+
+const ALLOWED_CHILD_PARENT_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+  'SYSTEMROOT',
+] as const;
+
+function buildIsolatedEntryChildEnv(
+  parentEnv: NodeJS.ProcessEnv,
+  isolatedDir: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ALLOWED_CHILD_PARENT_ENV_KEYS) {
+    const val = parentEnv[key];
+    if (typeof val === 'string' && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  const dataDir = join(isolatedDir, 'data');
+  env.XDG_STATE_HOME = join(isolatedDir, 'xdg-state');
+  env.HOST = '127.0.0.1';
+  env.STOCK_PORT = '0';
+  env.STOCK_DATA_DIR = dataDir;
+  env.STOCK_DB = join(dataDir, 'workspace.sqlite');
+  env.STOCK_BACKUP_DIR = join(isolatedDir, 'backups');
+  env.STOCK_ACCOUNT_LEASE_DIR = join(isolatedDir, 'leases');
+  env.STOCK_PID_FILE = join(isolatedDir, 'server.pid');
+  env.STOCK_MORNING_REPORT = '0';
+  return env;
 }
 
 interface InternalRiskStateReader {
@@ -524,7 +571,7 @@ test(
 );
 
 test(
-  '2. onRiskUpdated가 동기 throw하거나 비동기 Promise.reject하더라도 저장 커밋과 HTTP 200 응답을 유지하고 unhandledRejection 0건 및 마스킹 경고를 남긴다',
+  '2. onRiskUpdated 예외(동기 throw·thenable 예외·비동기 reject) 및 console.warn 지속 장애 시에도 커밋·HTTP 200을 유지하고 자격증명 0건 고정 스키마 경고만 남긴다',
   async (t) => {
     const h = createHttpRiskHarness({ t });
     const srv = await h.startServer();
@@ -535,16 +582,51 @@ test(
     process.on('unhandledRejection', onUnhandled);
 
     const warnLines: string[] = [];
+    let forceLoggerThrow = false;
+    let loggerThrowCount = 0;
     t.mock.method(console, 'warn', (...args: unknown[]) => {
+      if (forceLoggerThrow) {
+        loggerThrowCount += 1;
+        throw new Error('logger adapter permanently down');
+      }
       warnLines.push(args.map((a) => String(a)).join(' '));
     });
 
+    const stderrChunks: string[] = [];
+    let forceStderrThrow = false;
+    t.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => {
+      if (forceStderrThrow) {
+        throw new Error('stderr broken pipe');
+      }
+      stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    });
+
+    // 합성 Basic / Bearer / KIS 시크릿 토큰 조립(원문 전체가 로그 어디에도 남지 않아야 함)
+    const basicToken = Buffer.from('user:secret', 'utf8').toString('base64');
+    const basicHeader = ['Authorization: Basic', basicToken].join(' ');
+    const bearerToken = ['tok', 'test', 'secret', '1234'].join('_');
+    const bearerHeader = ['Bearer', bearerToken].join(' ');
+    const forbiddenSubstrings = [
+      basicToken,
+      basicHeader,
+      bearerToken,
+      bearerHeader,
+      SECRET_CANARIES.appKey,
+      SECRET_CANARIES.appSecret,
+      SECRET_CANARIES.cano,
+      SECRET_CANARIES.htsId,
+      SECRET_CANARIES.approvalKey,
+    ];
+
     try {
-      // (1) 동기 throw + 민감 시크릿 카나리아 포함 오류
+      // (1) 동기 TypeError throw + Basic/Bearer/KIS 시크릿 포함 메시지 + 허용 코드(SQLITE_BUSY)
       srv.server.autopilot.onRiskUpdated = () => {
-        throw new Error(
-          `sync reclamp failure appSecret=${SECRET_CANARIES.appSecret} cano=${SECRET_CANARIES.cano} hts=${SECRET_CANARIES.htsId}`,
+        const err = new TypeError(
+          `sync reclamp failure ${basicHeader} ${bearerHeader} appSecret=${SECRET_CANARIES.appSecret} cano=${SECRET_CANARIES.cano} hts=${SECRET_CANARIES.htsId}`,
         );
+        Object.assign(err, { code: 'SQLITE_BUSY' });
+        throw err;
       };
 
       const syncRes = await srv.postJson('/api/risk', {
@@ -573,30 +655,99 @@ test(
 
       assert.equal(warnLines.length, 1);
       const syncWarnObj = JSON.parse(warnLines[0]) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(syncWarnObj).sort(), [
+        'errorCode',
+        'errorKind',
+        'event',
+        'failureMode',
+        'level',
+        'path',
+        'revision',
+      ]);
       assert.equal(syncWarnObj.level, 'warn');
       assert.equal(syncWarnObj.event, 'risk_updated_hook_isolated');
       assert.equal(syncWarnObj.path, '/api/risk');
+      assert.equal(syncWarnObj.failureMode, 'sync_throw');
+      assert.equal(syncWarnObj.errorKind, 'TypeError');
+      assert.equal(syncWarnObj.errorCode, 'SQLITE_BUSY');
       assert.equal(typeof syncWarnObj.revision, 'number');
-      const sensitiveTokens = [
-        SECRET_CANARIES.appKey,
-        SECRET_CANARIES.appSecret,
-        SECRET_CANARIES.cano,
-        SECRET_CANARIES.htsId,
-        SECRET_CANARIES.approvalKey,
-      ];
-      for (const secret of sensitiveTokens) {
-        assert.equal(
-          warnLines[0].includes(secret),
-          false,
-          `경고 로그에 민감 시크릿 원문(${secret})이 노출되면 안 된다`,
-        );
-      }
 
-      // (2) 비동기 Promise.reject + 민감 토큰 포함 오류 (thenable 반환 스텁)
+      // (2) 비허용 err.name / 비허용 err.code 및 비-Error 객체 throw 시 고정 UnknownError / NonError 귀결 검증
+      srv.server.autopilot.onRiskUpdated = () => {
+        const customErr = new Error(basicHeader);
+        customErr.name = `CustomAuthError_${basicToken}`;
+        Object.assign(customErr, { code: basicHeader });
+        throw customErr;
+      };
+      const customNameRes = await srv.postJson('/api/risk', {
+        maxOrder: 640_000,
+        maxPosition: 1_850_000,
+        dailyLoss: 230_000,
+      });
+      assert.equal(customNameRes.status, 200);
+      assert.equal(warnLines.length, 2);
+      const customWarnObj = JSON.parse(warnLines[1]) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(customWarnObj).sort(), [
+        'errorKind',
+        'event',
+        'failureMode',
+        'level',
+        'path',
+        'revision',
+      ]);
+      assert.equal(customWarnObj.errorKind, 'UnknownError');
+      assert.equal('errorCode' in customWarnObj, false);
+
+      srv.server.autopilot.onRiskUpdated = () => {
+        throw { Authorization: basicHeader, code: 'SQLITE_BUSY' };
+      };
+      const nonErrorRes = await srv.postJson('/api/risk', {
+        maxOrder: 650_000,
+        maxPosition: 1_880_000,
+        dailyLoss: 235_000,
+      });
+      assert.equal(nonErrorRes.status, 200);
+      const nonErrorWarnObj = JSON.parse(warnLines[2]) as Record<string, unknown>;
+      assert.equal(nonErrorWarnObj.errorKind, 'NonError');
+      assert.equal('errorCode' in nonErrorWarnObj, false);
+
+      // (3) hostile thenable(then getter throw · then call throw) 및 비동기 Promise.reject 격리 검증
+      const getterThrowStub: () => unknown = () => ({
+        get then(): never {
+          throw new RangeError(`getter leak ${basicHeader}`);
+        },
+      });
+      srv.server.autopilot.onRiskUpdated = getterThrowStub as () => void;
+      const getterRes = await srv.postJson('/api/risk', {
+        maxOrder: 660_000,
+        maxPosition: 1_900_000,
+        dailyLoss: 240_000,
+      });
+      assert.equal(getterRes.status, 200);
+      const getterWarnObj = JSON.parse(warnLines[3]) as Record<string, unknown>;
+      assert.equal(getterWarnObj.failureMode, 'then_getter_throw');
+      assert.equal(getterWarnObj.errorKind, 'RangeError');
+
+      const callThrowStub: () => unknown = () => ({
+        then() {
+          throw new SyntaxError(`call leak ${bearerHeader}`);
+        },
+      });
+      srv.server.autopilot.onRiskUpdated = callThrowStub as () => void;
+      const callRes = await srv.postJson('/api/risk', {
+        maxOrder: 680_000,
+        maxPosition: 1_950_000,
+        dailyLoss: 250_000,
+      });
+      assert.equal(callRes.status, 200);
+      const callWarnObj = JSON.parse(warnLines[4]) as Record<string, unknown>;
+      assert.equal(callWarnObj.failureMode, 'then_call_throw');
+      assert.equal(callWarnObj.errorKind, 'SyntaxError');
+
       const asyncStub: () => unknown = () =>
         Promise.reject(
           new Error(
-            `async reclamp reject approval_key=${SECRET_CANARIES.approvalKey} app_key=${SECRET_CANARIES.appKey}`,
+            `async reclamp reject ${basicHeader} ${bearerHeader} approval_key=${SECRET_CANARIES.approvalKey} app_key=${SECRET_CANARIES.appKey}`,
           ),
         );
       srv.server.autopilot.onRiskUpdated = asyncStub as () => void;
@@ -615,23 +766,69 @@ test(
         halted: false,
       });
 
-      // await 완료 후 HTTP 200이 반환되므로 응답 즉시 경고 로그 2건째가 확정 기록되어야 한다.
-      assert.equal(warnLines.length, 2);
-      const asyncWarnObj = JSON.parse(warnLines[1]) as Record<string, unknown>;
+      // 결정적 이벤트루프 1턴(setImmediate) 후 비동기 onRejected 경고 기록 및 unhandledRejection 0건 검증
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+      assert.equal(warnLines.length, 6);
+      const asyncWarnObj = JSON.parse(warnLines[5]) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(asyncWarnObj).sort(), [
+        'errorKind',
+        'event',
+        'failureMode',
+        'level',
+        'path',
+        'revision',
+      ]);
       assert.equal(asyncWarnObj.event, 'risk_updated_hook_isolated');
       assert.equal(asyncWarnObj.path, '/api/risk');
+      assert.equal(asyncWarnObj.failureMode, 'async_reject');
+      assert.equal(asyncWarnObj.errorKind, 'Error');
       assert.ok(Number(asyncWarnObj.revision) > Number(syncWarnObj.revision));
-      for (const secret of sensitiveTokens) {
+
+      const combinedLogs = warnLines.join('\n');
+      for (const secret of forbiddenSubstrings) {
         assert.equal(
-          warnLines[1].includes(secret),
+          combinedLogs.includes(secret),
           false,
-          `비동기 경고 로그에 민감 시크릿 원문(${secret})이 노출되면 안 된다`,
+          `경고 로그에 자격증명·시크릿 문자열(${secret})이 단 1건도 포함되면 안 된다`,
         );
       }
 
-      // 매크로태스크 플러시 후에도 unhandledRejection 0건 확정 검증
+      // (4) Minor 2 회귀: console.warn이 매 호출 throw하고 stderr까지 throw하더라도 커밋·HTTP 200·무차단 유지
+      forceLoggerThrow = true;
+      srv.server.autopilot.onRiskUpdated = () => {
+        throw new Error(`logger down sync ${basicHeader}`);
+      };
+      const loggerDownSyncRes = await srv.postJson('/api/risk', {
+        maxOrder: 770_000,
+        maxPosition: 2_300_000,
+        dailyLoss: 270_000,
+      });
+      assert.equal(loggerDownSyncRes.status, 200);
+      assert.deepEqual(loggerDownSyncRes.body, {});
+      assert.equal(h.store.read().risk.maxOrder, 770_000);
+      assert.equal(loggerThrowCount, 1, 'console.warn 실패 시 fallback이 console.warn을 재호출하면 안 된다');
+      assert.equal(stderrChunks.length, 1);
+      for (const secret of forbiddenSubstrings) {
+        assert.equal(stderrChunks[0].includes(secret), false);
+      }
+
+      forceStderrThrow = true;
+      const loggerDownAsyncStub: () => unknown = () => Promise.reject(new Error(`both down ${bearerHeader}`));
+      srv.server.autopilot.onRiskUpdated = loggerDownAsyncStub as () => void;
+      const bothDownRes = await srv.postJson('/api/risk', {
+        maxOrder: 790_000,
+        maxPosition: 2_400_000,
+        dailyLoss: 280_000,
+      });
+      assert.equal(bothDownRes.status, 200);
+      assert.deepEqual(bothDownRes.body, {});
+      assert.equal(h.store.read().risk.maxOrder, 790_000);
       await new Promise<void>((resolveTick) => setImmediate(resolveTick));
-      await new Promise<void>((resolveTimer) => setTimeout(resolveTimer, 20));
+      assert.equal(
+        h.store.read().events.some((e) => e.title === '위험관리 요청 차단'),
+        false,
+        '로거 장애가 위험관리 요청 차단 경고 이벤트로 전파되면 안 된다',
+      );
       assert.equal(unhandledRejections.length, 0);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -703,7 +900,7 @@ test(
 );
 
 test(
-  '4. 동시 POST /api/risk 요청에서 저장소 revision 및 observedRiskRevision이 중복·역전 없이 엄격 단조 증가하고 지연 비동기 콜백이 최신 위험 설정을 역행시키지 않는다',
+  '4. 동시 POST /api/risk 요청에서 저장소 revision·observedRiskRevision이 엄격 단조 증가하고 미완료 thenable 훅도 후속 커밋·응답·종료 드레인을 블로킹하지 않는다',
   async (t) => {
     const h = createHttpRiskHarness({ t });
     seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
@@ -731,8 +928,9 @@ test(
     );
 
     const srv = await h.startServer();
+    let closedExplicitly = false;
     try {
-      // (4-a) 실제 onRiskUpdated() 경로에서 8건 동시 POST /api/risk 단조 증가 및 최종 커밋 일치 검증
+      // (4-a) 실제 onRiskUpdated() 동기 경로에서 8건 동시 POST /api/risk 단조 증가 및 최종 커밋 일치 검증
       const realOnRiskUpdated = srv.server.autopilot.onRiskUpdated.bind(srv.server.autopilot);
       const riskReader = srv.server.autopilot as unknown as InternalRiskStateReader;
       const observedTrace: Array<{
@@ -792,55 +990,69 @@ test(
       assert.equal(finalBook.book.candidates[0].allocatedBudget, lastCommitted.maxOrder);
       assert.equal(srv.server.autopilot.isRiskReclampPending(), false);
 
-      // (4-b) 선행 요청의 비동기 onRiskUpdated가 지연(45ms)되고 후속 요청이 빠를 때(2ms) 역전·겹침 원천 차단 검증
-      const asyncLifecycle: string[] = [];
-      let activeHookCount = 0;
-      let maxConcurrentHooks = 0;
-      let downstreamAppliedMaxOrder = 0;
-      let callIndex = 0;
-      const delaysMs = [45, 8, 1];
+      // (4-b) Major 2 회귀: 제어 가능 미완료 Promise 및 영구 미완료 Promise 훅이 반환되어도
+      // Promise 해제 전에 요청 #1(100_008)과 요청 #2(100_009) 모두 즉시 200 {}·revision 순증·훅 2회·close 정상 종료
+      const asyncIgnoredWarnings: string[] = [];
+      t.mock.method(console, 'warn', (...args: unknown[]) => {
+        asyncIgnoredWarnings.push(args.map((a) => String(a)).join(' '));
+      });
 
-      const delayedAsyncHook: () => unknown = async () => {
-        const myIdx = callIndex++;
-        const snapshotAtStart = h.store.read().risk.maxOrder;
-        activeHookCount += 1;
-        maxConcurrentHooks = Math.max(maxConcurrentHooks, activeHookCount);
-        asyncLifecycle.push(`start:${myIdx}:${snapshotAtStart}`);
-        await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, delaysMs[myIdx] ?? 1));
-        // 지연 후 콜백이 완료될 때도 저장소의 최신 위험 설정이 다른 요청에 선행 오염되지 않았음을 검증
-        assert.equal(h.store.read().risk.maxOrder, snapshotAtStart);
-        downstreamAppliedMaxOrder = snapshotAtStart;
-        asyncLifecycle.push(`end:${myIdx}:${snapshotAtStart}`);
-        activeHookCount -= 1;
+      let resolveControllable!: () => void;
+      const controllablePromise = new Promise<void>((r) => {
+        resolveControllable = r;
+      });
+      const neverSettlingPromise = new Promise<void>(() => {
+        // 영구 미완료 thenable 시뮬레이션
+        void 0;
+      });
+
+      let unfulfilledHookCalls = 0;
+      const unfulfilledStub: () => unknown = () => {
+        unfulfilledHookCalls += 1;
+        return unfulfilledHookCalls === 1 ? controllablePromise : neverSettlingPromise;
       };
-      srv.server.autopilot.onRiskUpdated = delayedAsyncHook as () => void;
+      srv.server.autopilot.onRiskUpdated = unfulfilledStub as () => void;
 
-      const racePayloads = [180_000, 720_000, 290_000];
-      const raceRes = await Promise.all(
-        racePayloads.map((maxOrder) =>
-          srv.postJson('/api/risk', {
-            maxOrder,
-            maxPosition: 3_000_000,
-            dailyLoss: 200_000,
-          }),
-        ),
-      );
-      for (const r of raceRes) {
-        assert.equal(r.status, 200);
-      }
+      const revBeforeUnfulfilled = h.store.read().revision;
+      const req1 = await srv.postJson('/api/risk', {
+        maxOrder: 100_008,
+        maxPosition: 3_000_000,
+        dailyLoss: 200_000,
+      });
+      assert.equal(req1.status, 200);
+      assert.deepEqual(req1.body, {});
+      assert.equal(h.store.read().risk.maxOrder, 100_008);
+      assert.equal(h.store.read().revision, revBeforeUnfulfilled + 1);
+      assert.equal(unfulfilledHookCalls, 1);
 
-      assert.equal(maxConcurrentHooks, 1, '동시 POST /api/risk에서도 커밋+콜백 임계구역은 직렬 실행되어야 한다');
-      for (let i = 0; i < racePayloads.length; i++) {
-        assert.ok(asyncLifecycle[i * 2].startsWith(`start:${i}:`));
-        assert.ok(asyncLifecycle[i * 2 + 1].startsWith(`end:${i}:`));
-      }
-      assert.equal(
-        downstreamAppliedMaxOrder,
-        h.store.read().risk.maxOrder,
-        '지연된 이전 콜백이 최종 위험 한도를 역행 덮어쓰면 안 된다',
-      );
-    } finally {
+      // controllablePromise를 아직 해제하지 않은 상태에서 후속 요청 #2(100_009) 전송 → 즉시 커밋 및 200 {} 반환!
+      const req2 = await srv.postJson('/api/risk', {
+        maxOrder: 100_009,
+        maxPosition: 3_000_000,
+        dailyLoss: 200_000,
+      });
+      assert.equal(req2.status, 200);
+      assert.deepEqual(req2.body, {});
+      assert.equal(h.store.read().risk.maxOrder, 100_009);
+      assert.equal(h.store.read().revision, revBeforeUnfulfilled + 2);
+      assert.equal(unfulfilledHookCalls, 2);
+
+      // 선행 controllablePromise가 뒤늦게 완료되어도 최종 한도(100_009)는 절대 역행하지 않는다.
+      resolveControllable();
+      await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+      assert.equal(h.store.read().risk.maxOrder, 100_009);
+      assert.equal(asyncIgnoredWarnings.length, 1);
+      const ignoredObj = JSON.parse(asyncIgnoredWarnings[0]) as Record<string, unknown>;
+      assert.equal(ignoredObj.event, 'risk_updated_hook_async_ignored');
+      assert.equal(ignoredObj.revision, revBeforeUnfulfilled + 1);
+
+      // 영구 미완료 neverSettlingPromise가 남아 있어도 server.close(cb) 드레인이 즉시 정상 완료된다.
       await srv.closeServer();
+      closedExplicitly = true;
+    } finally {
+      if (!closedExplicitly) {
+        await srv.closeServer();
+      }
       h.cleanup();
     }
   },
@@ -1099,38 +1311,67 @@ test(
       assert.equal(wiredHookCalled, 1);
       assert.equal(inlineStore.read().risk.maxOrder, 480_000);
     } finally {
-      assembled.close();
-      await once(assembled, 'close');
+      await closeHttpServerWithDrain(assembled);
       inlineStore.close();
     }
 
-    // (6-b) 격리 임시 디렉터리에서 실제 server/index.ts 자식 프로세스 기동 → POST /api/risk → GET /api/state → SIGTERM 정상 종료
+    // (6-b) Major 3 & Minor 1 회귀: 최소 허용 env allowlist + 격리 STOCK_PID_FILE 고정 및 외부 sentinel PID 파일 무접촉 검증
     const dir = mkdtempSync(join(tmpdir(), 'phase1b-3b-index-entry-'));
-    const dataDir = join(dir, 'data');
-    const stockDbPath = join(dataDir, 'workspace.sqlite');
-    const child = spawn(process.execPath, ['--import', 'tsx', join(REPO_ROOT, 'server', 'index.ts')], {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        HOST: '127.0.0.1',
-        STOCK_PORT: '0',
-        STOCK_DATA_DIR: dataDir,
-        STOCK_DB: stockDbPath,
-        STOCK_BACKUP_DIR: join(dir, 'backups'),
-        STOCK_ACCOUNT_LEASE_DIR: join(dir, 'leases'),
-        STOCK_MORNING_REPORT: '0',
-        KIS_APP_KEY: '',
-        KIS_APP_SECRET: '',
-        KIS_CANO: '',
-        KIS_ACNT_PRDT_CD: '',
-        KIS_HTS_ID: '',
-        KIS_WS_APPROVAL_KEY: '',
-        GON_STOCK_ALERT_WEBHOOK_URL: '',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
+    const sentinelDir = mkdtempSync(join(tmpdir(), 'phase1b-3b-sentinel-pid-'));
+    let child: ReturnType<typeof spawn> | null = null;
     try {
+      const sentinelPidFile = join(sentinelDir, 'external-parent.pid');
+      writeFileSync(sentinelPidFile, '424242\n', { mode: 0o600 });
+
+      const pollutedParentEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        STOCK_PID_FILE: sentinelPidFile,
+        KIS_APP_KEY: SECRET_CANARIES.appKey,
+        KIS_APP_SECRET: SECRET_CANARIES.appSecret,
+        KIS_CANO: SECRET_CANARIES.cano,
+        KIS_ACNT_PRDT_CD: SECRET_CANARIES.product,
+        KIS_HTS_ID: SECRET_CANARIES.htsId,
+        KIS_WS_APPROVAL_KEY: SECRET_CANARIES.approvalKey,
+        KIS_STRATEGY_CONTRACT: '{"conflicting":1}',
+        KIS_STRATEGY_CONTRACT_FILE: join(sentinelDir, 'contract.json'),
+        KIS_PAPER_APPROVAL: '{"conflicting":2}',
+        KIS_PAPER_APPROVAL_FILE: join(sentinelDir, 'approval.json'),
+        STOCK_EXCLUSIVE_ACCOUNT: '1',
+        GON_STOCK_ALERT_WEBHOOK_URL: 'https://example.invalid/webhook',
+        NODE_OPTIONS: '--invalid-flag-if-leaked',
+      };
+      const childEnv = buildIsolatedEntryChildEnv(pollutedParentEnv, dir);
+      const expectedChildPidFile = join(dir, 'server.pid');
+      assert.equal(childEnv.STOCK_PID_FILE, expectedChildPidFile);
+      for (const forbiddenKey of [
+        'KIS_APP_KEY',
+        'KIS_APP_SECRET',
+        'KIS_CANO',
+        'KIS_ACNT_PRDT_CD',
+        'KIS_HTS_ID',
+        'KIS_WS_APPROVAL_KEY',
+        'KIS_STRATEGY_CONTRACT',
+        'KIS_STRATEGY_CONTRACT_FILE',
+        'KIS_PAPER_APPROVAL',
+        'KIS_PAPER_APPROVAL_FILE',
+        'STOCK_EXCLUSIVE_ACCOUNT',
+        'GON_STOCK_ALERT_WEBHOOK_URL',
+        'NODE_OPTIONS',
+      ]) {
+        assert.equal(
+          forbiddenKey in childEnv,
+          false,
+          `자식 프로세스 env에 부모 인증·전용실행 변수(${forbiddenKey})가 상속되면 안 된다`,
+        );
+      }
+
+      const spawned = spawn(process.execPath, ['--import', 'tsx', join(REPO_ROOT, 'server', 'index.ts')], {
+        cwd: REPO_ROOT,
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child = spawned;
+
       const boundPort = await new Promise<number>((resolvePort, rejectPort) => {
         let stdoutBuf = '';
         let stderrBuf = '';
@@ -1139,7 +1380,7 @@ test(
         }, 10_000);
         timer.unref?.();
 
-        child.stdout.on('data', (chunk: Buffer) => {
+        spawned.stdout.on('data', (chunk: Buffer) => {
           stdoutBuf += chunk.toString('utf8');
           const m = stdoutBuf.match(/GON Stock local server:\s*http:\/\/127\.0\.0\.1:(\d+)/);
           if (m) {
@@ -1147,10 +1388,10 @@ test(
             resolvePort(Number(m[1]));
           }
         });
-        child.stderr.on('data', (chunk: Buffer) => {
+        spawned.stderr.on('data', (chunk: Buffer) => {
           stderrBuf += chunk.toString('utf8');
         });
-        child.once('exit', (code, signal) => {
+        spawned.once('exit', (code, signal) => {
           clearTimeout(timer);
           rejectPort(
             new Error(
@@ -1159,6 +1400,12 @@ test(
           );
         });
       });
+
+      // 기동 중 자식 PID 파일은 임시 디렉터리 내부에 생성되고 외부 sentinel PID 파일은 원본 그대로 보존된다.
+      assert.equal(existsSync(expectedChildPidFile), true);
+      assert.equal(readFileSync(expectedChildPidFile, 'utf8').trim(), String(spawned.pid));
+      assert.equal(existsSync(sentinelPidFile), true);
+      assert.equal(readFileSync(sentinelPidFile, 'utf8'), '424242\n');
 
       const baseUrl = `http://127.0.0.1:${boundPort}`;
       const beforeStateRes = await fetch(`${baseUrl}/api/state`);
@@ -1185,15 +1432,23 @@ test(
       assert.equal(afterState.risk.dailyLoss, 210_000);
       assert.equal(afterState.revision, beforeState.revision + 1);
 
-      const exitPromise = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
-      child.kill('SIGTERM');
+      const exitPromise = once(spawned, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
+      spawned.kill('SIGTERM');
       const [exitCode] = await exitPromise;
       assert.equal(exitCode, 0);
+
+      // SIGTERM 종료 후 격리 PID 파일만 삭제되고 외부 sentinel PID 파일은 삭제·변경 없이 그대로 유지된다.
+      assert.equal(existsSync(expectedChildPidFile), false);
+      assert.equal(existsSync(sentinelPidFile), true);
+      assert.equal(readFileSync(sentinelPidFile, 'utf8'), '424242\n');
     } finally {
-      if (child.exitCode === null && child.signalCode === null) {
+      if (child !== null && child.exitCode === null && child.signalCode === null) {
+        const killExit = once(child, 'exit');
         child.kill('SIGKILL');
+        await killExit;
       }
       rmSync(dir, { recursive: true, force: true });
+      rmSync(sentinelDir, { recursive: true, force: true });
     }
   },
 );
