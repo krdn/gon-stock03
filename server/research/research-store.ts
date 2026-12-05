@@ -1745,125 +1745,265 @@ function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
   return tokens;
 }
 
-function normalizeCreateTableSql(sql: string): string {
-  const rawTokens = tokenizeSqliteSql(sql);
-  while (rawTokens.length > 0 && rawTokens[rawTokens.length - 1].kind === 'punct' && rawTokens[rawTokens.length - 1].value === ';') {
-    rawTokens.pop();
-  }
-  const normalized: string[] = [];
-  for (let i = 0; i < rawTokens.length; i++) {
-    const tok = rawTokens[i];
-    if (
-      i === 2 &&
-      normalized[0] === 'CREATE' &&
-      normalized[1] === 'TABLE' &&
-      tok.kind === 'ident' &&
-      !tok.quoted &&
-      tok.value.toUpperCase() === 'IF' &&
-      rawTokens[i + 1]?.kind === 'ident' &&
-      rawTokens[i + 1]?.value.toUpperCase() === 'NOT' &&
-      rawTokens[i + 2]?.kind === 'ident' &&
-      rawTokens[i + 2]?.value.toUpperCase() === 'EXISTS'
-    ) {
-      i += 2;
-      continue;
-    }
-    if (tok.kind === 'ident') {
-      normalized.push(/^[A-Za-z_][A-Za-z0-9_]*$/.test(tok.value) ? tok.value.toUpperCase() : `"${tok.value.replaceAll('"', '""')}"`);
-    } else {
-      normalized.push(tok.value);
-    }
-  }
-  return normalized.join(' ');
+const ASCII_UPPER_TO_LOWER: Readonly<Record<string, string>> = {
+  A: 'a', B: 'b', C: 'c', D: 'd', E: 'e', F: 'f', G: 'g', H: 'h', I: 'i', J: 'j',
+  K: 'k', L: 'l', M: 'm', N: 'n', O: 'o', P: 'p', Q: 'q', R: 'r', S: 's', T: 't',
+  U: 'u', V: 'v', W: 'w', X: 'x', Y: 'y', Z: 'z',
+};
+
+function toSqliteAsciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) => ASCII_UPPER_TO_LOWER[ch] ?? ch);
 }
-
-const TARGET_GENOMES_DDL_NORMALIZED = normalizeCreateTableSql(
-  `CREATE TABLE research_genomes (${RESEARCH_GENOMES_TARGET_COLUMNS_SQL})`,
-);
-
-const LEGACY_GENOMES_TAIL_SQL = `
-  parent_genome_id TEXT,
-  lineage_id TEXT NOT NULL,
-  stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
-  family TEXT NOT NULL,
-  unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
-  genome_json TEXT NOT NULL,
-  latest_metrics_json TEXT,
-  ablation_json TEXT,
-  guardrail_evidence_json TEXT,
-  wfo_json TEXT,
-  cpcv_json TEXT,
-  stress_json TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-`;
-
-const SUPPORTED_LEGACY_GENOMES_DDL_SET: ReadonlySet<string> = new Set([
-  normalizeCreateTableSql(`CREATE TABLE research_genomes (genome_id PRIMARY KEY, ${LEGACY_GENOMES_TAIL_SQL})`),
-  normalizeCreateTableSql(`CREATE TABLE research_genomes (genome_id PRIMARY KEY NOT NULL, ${LEGACY_GENOMES_TAIL_SQL})`),
-  normalizeCreateTableSql(`CREATE TABLE research_genomes (genome_id TEXT PRIMARY KEY, ${LEGACY_GENOMES_TAIL_SQL})`),
-  normalizeCreateTableSql(`CREATE TABLE research_genomes (genome_id TEXT PRIMARY KEY NOT NULL, ${LEGACY_GENOMES_TAIL_SQL})`),
-  normalizeCreateTableSql(
-    `CREATE TABLE research_genomes (genome_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(genome_id) = 'text' AND length(trim(genome_id)) > 0), ${LEGACY_GENOMES_TAIL_SQL})`,
-  ),
-]);
 
 function escapeSqliteIdentifier(name: string): string {
   return name.replaceAll('"', '""');
 }
 
-function extractViewBodyIdentifiersLower(viewSql: string): Set<string> | null {
-  const tokens = tokenizeSqliteSql(viewSql);
-  let depth = 0;
-  let asIdx = -1;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t.kind === 'punct' && t.value === '(') depth += 1;
-    else if (t.kind === 'punct' && t.value === ')' && depth > 0) depth -= 1;
-    else if (depth === 0 && t.kind === 'ident' && !t.quoted && t.value.toUpperCase() === 'AS') {
-      asIdx = i;
-      break;
-    }
-  }
-  if (asIdx < 0) return null;
-  const refs = new Set<string>();
-  for (let i = asIdx + 1; i < tokens.length; i++) {
-    if (tokens[i].kind === 'ident') {
-      refs.add(tokens[i].value.toLowerCase());
-    }
-  }
-  return refs;
+function readDdlIdentifierValue(tok: SqliteLexToken | undefined): string | null {
+  if (!tok) return null;
+  if (tok.kind === 'ident') return tok.value;
+  if (tok.kind === 'string') return tok.value.slice(1, -1).replaceAll("''", "'");
+  return null;
 }
 
-function extractTriggerBodyIdentifiersLower(triggerSql: string): Set<string> {
-  const tokens = tokenizeSqliteSql(triggerSql);
-  let idx = 0;
-  if (tokens[idx]?.kind === 'ident' && tokens[idx].value.toUpperCase() === 'CREATE') idx += 1;
-  if (tokens[idx]?.kind === 'ident' && ['TEMP', 'TEMPORARY'].includes(tokens[idx].value.toUpperCase())) idx += 1;
-  if (tokens[idx]?.kind === 'ident' && tokens[idx].value.toUpperCase() === 'TRIGGER') idx += 1;
+function isUnquotedKeyword(tok: SqliteLexToken | undefined, keywordLower: string): boolean {
+  return Boolean(tok && tok.kind === 'ident' && !tok.quoted && toSqliteAsciiLower(tok.value) === keywordLower);
+}
+
+const COLUMN_CONSTRAINT_STARTERS: ReadonlySet<string> = new Set([
+  'constraint', 'primary', 'not', 'null', 'unique', 'check', 'default', 'collate', 'references', 'generated', 'as',
+]);
+
+const TABLE_CONSTRAINT_STARTERS: ReadonlySet<string> = new Set([
+  'constraint', 'primary', 'unique', 'check', 'foreign',
+]);
+
+function normalizeCheckExprTokens(exprTokens: readonly SqliteLexToken[]): string {
+  return exprTokens
+    .map((t) => (t.kind === 'ident' ? toSqliteAsciiLower(t.value) : t.value))
+    .join(' ');
+}
+
+const TARGET_GENOME_ID_CHECK_NORM =
+  "typeof ( genome_id ) = 'text' and length ( trim ( genome_id , ' ' || char ( 9 ) || char ( 10 ) || char ( 13 ) ) ) > 0";
+const LEGACY_GENOME_ID_CHECK_1ARG_NORM =
+  "typeof ( genome_id ) = 'text' and length ( trim ( genome_id ) ) > 0";
+const EXPECTED_STAGE_CHECK_NORM =
+  "stage in ( 'research' , 'arena' , 'candidate' , 'paper_probation' )";
+const EXPECTED_UNCONSTRAINED_CHECK_NORM = 'unconstrained in ( 0 , 1 )';
+
+interface ParsedColumnSpec {
+  readonly rawName: string;
+  readonly lowerName: string;
+  readonly declaredTypeLower: string;
+  readonly hasPrimaryKey: boolean;
+  readonly hasNotNull: boolean;
+  readonly checks: readonly string[];
+}
+
+function parseSingleColumnDef(colTokens: readonly SqliteLexToken[]): ParsedColumnSpec | null {
+  if (colTokens.length === 0) return null;
+  if (!colTokens[0].quoted && colTokens[0].kind === 'ident' && TABLE_CONSTRAINT_STARTERS.has(toSqliteAsciiLower(colTokens[0].value))) {
+    return null;
+  }
+  const rawName = readDdlIdentifierValue(colTokens[0]);
+  if (!rawName) return null;
+  const lowerName = toSqliteAsciiLower(rawName);
+
+  let pos = 1;
+  let declaredTypeLower = '';
   if (
-    tokens[idx]?.kind === 'ident' &&
-    tokens[idx].value.toUpperCase() === 'IF' &&
-    tokens[idx + 1]?.kind === 'ident' &&
-    tokens[idx + 1].value.toUpperCase() === 'NOT' &&
-    tokens[idx + 2]?.kind === 'ident' &&
-    tokens[idx + 2].value.toUpperCase() === 'EXISTS'
+    pos < colTokens.length &&
+    !(colTokens[pos].kind === 'ident' && !colTokens[pos].quoted && COLUMN_CONSTRAINT_STARTERS.has(toSqliteAsciiLower(colTokens[pos].value)))
   ) {
+    const rawType = readDdlIdentifierValue(colTokens[pos]);
+    if (!rawType) return null;
+    declaredTypeLower = toSqliteAsciiLower(rawType);
+    pos += 1;
+  }
+
+  let hasPrimaryKey = false;
+  let hasNotNull = false;
+  const checks: string[] = [];
+
+  while (pos < colTokens.length) {
+    if (isUnquotedKeyword(colTokens[pos], 'constraint')) {
+      if (pos + 1 >= colTokens.length || readDdlIdentifierValue(colTokens[pos + 1]) === null) return null;
+      pos += 2;
+      if (pos >= colTokens.length) return null;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'primary') && isUnquotedKeyword(colTokens[pos + 1], 'key')) {
+      if (hasPrimaryKey) return null;
+      hasPrimaryKey = true;
+      pos += 2;
+      if (isUnquotedKeyword(colTokens[pos], 'asc')) pos += 1;
+      continue;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'not') && isUnquotedKeyword(colTokens[pos + 1], 'null')) {
+      if (hasNotNull) return null;
+      hasNotNull = true;
+      pos += 2;
+      continue;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'null')) {
+      if (hasNotNull) return null;
+      pos += 1;
+      continue;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'check') && colTokens[pos + 1]?.kind === 'punct' && colTokens[pos + 1].value === '(') {
+      pos += 2;
+      const exprStart = pos;
+      let depth = 1;
+      while (pos < colTokens.length && depth > 0) {
+        if (colTokens[pos].kind === 'punct' && colTokens[pos].value === '(') depth += 1;
+        else if (colTokens[pos].kind === 'punct' && colTokens[pos].value === ')') depth -= 1;
+        pos += 1;
+      }
+      if (depth !== 0) return null;
+      const exprSlice = colTokens.slice(exprStart, pos - 1);
+      if (exprSlice.length === 0) return null;
+      checks.push(normalizeCheckExprTokens(exprSlice));
+      continue;
+    }
+
+    return null;
+  }
+
+  return { rawName, lowerName, declaredTypeLower, hasPrimaryKey, hasNotNull, checks };
+}
+
+function parseTableLevelGenomePkOnly(itemTokens: readonly SqliteLexToken[]): boolean {
+  let pos = 0;
+  if (isUnquotedKeyword(itemTokens[pos], 'constraint')) {
+    if (pos + 1 >= itemTokens.length || readDdlIdentifierValue(itemTokens[pos + 1]) === null) return false;
+    pos += 2;
+  }
+  if (!isUnquotedKeyword(itemTokens[pos], 'primary') || !isUnquotedKeyword(itemTokens[pos + 1], 'key')) {
+    return false;
+  }
+  pos += 2;
+  if (itemTokens[pos]?.kind !== 'punct' || itemTokens[pos].value !== '(') return false;
+  pos += 1;
+  const pkCol = readDdlIdentifierValue(itemTokens[pos]);
+  if (!pkCol || toSqliteAsciiLower(pkCol) !== 'genome_id') return false;
+  pos += 1;
+  if (isUnquotedKeyword(itemTokens[pos], 'asc')) pos += 1;
+  if (itemTokens[pos]?.kind !== 'punct' || itemTokens[pos].value !== ')') return false;
+  return pos + 1 === itemTokens.length;
+}
+
+function classifyResearchGenomesCreateSql(sql: string): 'target' | 'legacy' | 'unsupported' {
+  const tokens = tokenizeSqliteSql(sql);
+  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'punct' && tokens[tokens.length - 1].value === ';') {
+    tokens.pop();
+  }
+  if (tokens.some((t) => t.kind === 'unknown')) return 'unsupported';
+
+  let idx = 0;
+  if (!isUnquotedKeyword(tokens[idx], 'create')) return 'unsupported';
+  idx += 1;
+  if (!isUnquotedKeyword(tokens[idx], 'table')) return 'unsupported';
+  idx += 1;
+  if (isUnquotedKeyword(tokens[idx], 'if') && isUnquotedKeyword(tokens[idx + 1], 'not') && isUnquotedKeyword(tokens[idx + 2], 'exists')) {
     idx += 3;
   }
-  if (tokens[idx]?.kind === 'ident') {
-    idx += 1;
-    if (tokens[idx]?.kind === 'punct' && tokens[idx].value === '.' && tokens[idx + 1]?.kind === 'ident') {
-      idx += 2;
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const schemaName = readDdlIdentifierValue(tokens[idx]);
+    if (!schemaName || toSqliteAsciiLower(schemaName) !== 'main') return 'unsupported';
+    idx += 2;
+  }
+  const rawTableName = readDdlIdentifierValue(tokens[idx]);
+  if (!rawTableName || toSqliteAsciiLower(rawTableName) !== 'research_genomes') return 'unsupported';
+  idx += 1;
+
+  if (tokens[idx]?.kind !== 'punct' || tokens[idx].value !== '(') return 'unsupported';
+  if (tokens[tokens.length - 1]?.kind !== 'punct' || tokens[tokens.length - 1].value !== ')') return 'unsupported';
+
+  const bodyTokens = tokens.slice(idx + 1, tokens.length - 1);
+  const items: SqliteLexToken[][] = [];
+  let current: SqliteLexToken[] = [];
+  let depth = 0;
+  for (const tok of bodyTokens) {
+    if (tok.kind === 'punct' && tok.value === '(') {
+      depth += 1;
+      current.push(tok);
+    } else if (tok.kind === 'punct' && tok.value === ')') {
+      depth -= 1;
+      if (depth < 0) return 'unsupported';
+      current.push(tok);
+    } else if (depth === 0 && tok.kind === 'punct' && tok.value === ',') {
+      items.push(current);
+      current = [];
+    } else {
+      current.push(tok);
     }
   }
-  const refs = new Set<string>();
-  for (let i = idx; i < tokens.length; i++) {
-    if (tokens[i].kind === 'ident') {
-      refs.add(tokens[i].value.toLowerCase());
+  if (depth !== 0) return 'unsupported';
+  if (current.length > 0) items.push(current);
+
+  let hasTableLevelPk = false;
+  let colItems = items;
+  if (items.length === RESEARCH_GENOMES_ALL_COLUMNS.length + 1) {
+    if (!parseTableLevelGenomePkOnly(items[items.length - 1])) return 'unsupported';
+    hasTableLevelPk = true;
+    colItems = items.slice(0, RESEARCH_GENOMES_ALL_COLUMNS.length);
+  } else if (items.length !== RESEARCH_GENOMES_ALL_COLUMNS.length) {
+    return 'unsupported';
+  }
+
+  const parsedCols: ParsedColumnSpec[] = [];
+  for (let i = 0; i < RESEARCH_GENOMES_ALL_COLUMNS.length; i++) {
+    const parsed = parseSingleColumnDef(colItems[i]);
+    if (!parsed || parsed.lowerName !== RESEARCH_GENOMES_ALL_COLUMNS[i]) return 'unsupported';
+    parsedCols.push(parsed);
+  }
+
+  for (let tIdx = 0; tIdx < RESEARCH_GENOMES_EXPECTED_TAIL_SPECS.length; tIdx++) {
+    const spec = RESEARCH_GENOMES_EXPECTED_TAIL_SPECS[tIdx];
+    const col = parsedCols[tIdx + 1];
+    if (col.hasPrimaryKey) return 'unsupported';
+    if (col.declaredTypeLower !== toSqliteAsciiLower(spec.type)) return 'unsupported';
+    if (col.hasNotNull !== (spec.notnull === 1)) return 'unsupported';
+    if (spec.name === 'stage') {
+      if (col.checks.length !== 1 || col.checks[0] !== EXPECTED_STAGE_CHECK_NORM) return 'unsupported';
+    } else if (spec.name === 'unconstrained') {
+      if (col.checks.length !== 1 || col.checks[0] !== EXPECTED_UNCONSTRAINED_CHECK_NORM) return 'unsupported';
+    } else if (col.checks.length !== 0) {
+      return 'unsupported';
     }
   }
-  return refs;
+
+  const pkCol = parsedCols[0];
+  if (pkCol.hasPrimaryKey === hasTableLevelPk) return 'unsupported';
+  if (pkCol.declaredTypeLower !== '' && pkCol.declaredTypeLower !== 'text') return 'unsupported';
+  if (pkCol.checks.length > 1) return 'unsupported';
+  if (
+    pkCol.checks.length === 1 &&
+    pkCol.checks[0] !== TARGET_GENOME_ID_CHECK_NORM &&
+    pkCol.checks[0] !== LEGACY_GENOME_ID_CHECK_1ARG_NORM
+  ) {
+    return 'unsupported';
+  }
+
+  const allCanonicalCase =
+    rawTableName === 'research_genomes' &&
+    parsedCols.every((c, i) => c.rawName === RESEARCH_GENOMES_ALL_COLUMNS[i]);
+
+  if (
+    allCanonicalCase &&
+    !hasTableLevelPk &&
+    pkCol.declaredTypeLower === 'text' &&
+    pkCol.hasNotNull &&
+    pkCol.checks.length === 1 &&
+    pkCol.checks[0] === TARGET_GENOME_ID_CHECK_NORM
+  ) {
+    return 'target';
+  }
+  return 'legacy';
 }
 
 function assertNoSymlinkInPathChain(targetAbsPath: string): void {
@@ -1944,20 +2084,29 @@ export class ResearchStore {
     return Number(row?.[key] ?? 0);
   }
 
-  private inspectResearchGenomesSchema(): 'absent' | 'target' | 'legacy' | 'unsupported' {
-    const tableRow = this.db
+  private inspectResearchGenomesSchema(): {
+    state: 'absent' | 'target' | 'legacy' | 'unsupported';
+    actualTableName: string;
+  } {
+    const tableRows = this.db
       .prepare(
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = 'research_genomes' COLLATE NOCASE",
       )
-      .get() as { name?: unknown; sql?: unknown } | undefined;
-    if (!tableRow) {
-      return 'absent';
+      .all() as Array<{ name?: unknown; sql?: unknown }>;
+    const matched = tableRows.filter(
+      (r) => typeof r.name === 'string' && toSqliteAsciiLower(r.name) === 'research_genomes',
+    );
+    if (matched.length === 0) {
+      return { state: 'absent', actualTableName: 'research_genomes' };
     }
-    if (String(tableRow.name) !== 'research_genomes' || typeof tableRow.sql !== 'string') {
-      return 'unsupported';
+    if (matched.length > 1 || typeof matched[0].sql !== 'string') {
+      return { state: 'unsupported', actualTableName: 'research_genomes' };
     }
 
-    const xCols = this.db.prepare('PRAGMA table_xinfo(research_genomes)').all() as Array<{
+    const actualTableName = String(matched[0].name);
+    const escTable = escapeSqliteIdentifier(actualTableName);
+
+    const xCols = this.db.prepare(`PRAGMA table_xinfo("${escTable}")`).all() as Array<{
       cid?: unknown;
       name?: unknown;
       type?: unknown;
@@ -1967,45 +2116,45 @@ export class ResearchStore {
       hidden?: unknown;
     }>;
     if (xCols.length !== RESEARCH_GENOMES_ALL_COLUMNS.length) {
-      return 'unsupported';
+      return { state: 'unsupported', actualTableName };
     }
     for (const col of xCols) {
       if (Number(col.hidden ?? 0) !== 0 || col.dflt_value !== null) {
-        return 'unsupported';
+        return { state: 'unsupported', actualTableName };
       }
     }
 
     const pkCol = xCols[0];
-    const pkType = String(pkCol.type ?? '').trim().toUpperCase();
+    const pkTypeLower = toSqliteAsciiLower(String(pkCol.type ?? '').trim());
     const pkNotNull = Number(pkCol.notnull ?? 0);
     if (
-      String(pkCol.name) !== 'genome_id' ||
+      toSqliteAsciiLower(String(pkCol.name ?? '')) !== 'genome_id' ||
       Number(pkCol.pk ?? 0) !== 1 ||
-      (pkType !== '' && pkType !== 'TEXT') ||
+      (pkTypeLower !== '' && pkTypeLower !== 'text') ||
       (pkNotNull !== 0 && pkNotNull !== 1)
     ) {
-      return 'unsupported';
+      return { state: 'unsupported', actualTableName };
     }
 
     for (let idx = 0; idx < RESEARCH_GENOMES_EXPECTED_TAIL_SPECS.length; idx++) {
       const spec = RESEARCH_GENOMES_EXPECTED_TAIL_SPECS[idx];
       const actual = xCols[idx + 1];
       if (
-        String(actual.name) !== spec.name ||
-        String(actual.type ?? '').trim().toUpperCase() !== spec.type ||
+        toSqliteAsciiLower(String(actual.name ?? '')) !== spec.name ||
+        toSqliteAsciiLower(String(actual.type ?? '').trim()) !== toSqliteAsciiLower(spec.type) ||
         Number(actual.notnull ?? 0) !== spec.notnull ||
         Number(actual.pk ?? 0) !== 0
       ) {
-        return 'unsupported';
+        return { state: 'unsupported', actualTableName };
       }
     }
 
-    const fkRows = this.db.prepare('PRAGMA foreign_key_list(research_genomes)').all();
+    const fkRows = this.db.prepare(`PRAGMA foreign_key_list("${escTable}")`).all();
     if (fkRows.length > 0) {
-      return 'unsupported';
+      return { state: 'unsupported', actualTableName };
     }
 
-    const idxRows = this.db.prepare('PRAGMA index_list(research_genomes)').all() as Array<{
+    const idxRows = this.db.prepare(`PRAGMA index_list("${escTable}")`).all() as Array<{
       name?: unknown;
       origin?: unknown;
     }>;
@@ -2013,7 +2162,7 @@ export class ResearchStore {
     for (const idxRow of idxRows) {
       const origin = String(idxRow.origin ?? '');
       if (origin === 'u') {
-        return 'unsupported';
+        return { state: 'unsupported', actualTableName };
       }
       if (origin === 'pk') {
         pkAutoIndexCount += 1;
@@ -2027,33 +2176,36 @@ export class ResearchStore {
         const keyCols = infoRows.filter((r) => Number(r.key ?? 0) === 1);
         if (
           keyCols.length !== 1 ||
-          String(keyCols[0].name) !== 'genome_id' ||
+          toSqliteAsciiLower(String(keyCols[0].name ?? '')) !== 'genome_id' ||
           Number(keyCols[0].desc ?? 0) !== 0 ||
-          String(keyCols[0].coll ?? '').toUpperCase() !== 'BINARY'
+          toSqliteAsciiLower(String(keyCols[0].coll ?? '')) !== 'binary'
         ) {
-          return 'unsupported';
+          return { state: 'unsupported', actualTableName };
         }
       } else if (origin !== 'c') {
-        return 'unsupported';
+        return { state: 'unsupported', actualTableName };
       }
     }
     if (pkAutoIndexCount !== 1) {
-      return 'unsupported';
+      return { state: 'unsupported', actualTableName };
     }
 
-    const normalizedDdl = normalizeCreateTableSql(tableRow.sql);
-    if (normalizedDdl === TARGET_GENOMES_DDL_NORMALIZED) {
-      return pkType === 'TEXT' && pkNotNull === 1 ? 'target' : 'unsupported';
+    const ddlClass = classifyResearchGenomesCreateSql(matched[0].sql);
+    if (ddlClass === 'target') {
+      const isExactCanonical =
+        actualTableName === 'research_genomes' &&
+        pkTypeLower === 'text' &&
+        pkNotNull === 1 &&
+        xCols.every((c, i) => String(c.name) === RESEARCH_GENOMES_ALL_COLUMNS[i]);
+      return { state: isExactCanonical ? 'target' : 'legacy', actualTableName };
     }
-    if (SUPPORTED_LEGACY_GENOMES_DDL_SET.has(normalizedDdl)) {
-      return 'legacy';
-    }
-    return 'unsupported';
+    return { state: ddlClass, actualTableName };
   }
 
-  private assertResearchGenomesDataCompatible(): void {
+  private assertResearchGenomesDataCompatible(actualTableName: string): void {
+    const escTable = escapeSqliteIdentifier(actualTableName);
     const nonTextCount = this.queryScalarNumber(
-      "SELECT COUNT(*) AS cnt FROM research_genomes WHERE genome_id IS NULL OR typeof(genome_id) <> 'text'",
+      `SELECT COUNT(*) AS cnt FROM "${escTable}" WHERE genome_id IS NULL OR typeof(genome_id) <> 'text'`,
     );
     if (nonTextCount > 0) {
       throw new ResearchHttpError(
@@ -2063,7 +2215,7 @@ export class ResearchStore {
       );
     }
     const emptyIdCount = this.queryScalarNumber(
-      "SELECT COUNT(*) AS cnt FROM research_genomes WHERE length(trim(genome_id)) = 0 OR length(trim(genome_id, ' ' || char(9) || char(10) || char(13))) = 0",
+      `SELECT COUNT(*) AS cnt FROM "${escTable}" WHERE length(trim(genome_id)) = 0 OR length(trim(genome_id, ' ' || char(9) || char(10) || char(13))) = 0`,
     );
     if (emptyIdCount > 0) {
       throw new ResearchHttpError(
@@ -2073,7 +2225,7 @@ export class ResearchStore {
       );
     }
     const dupCount = this.queryScalarNumber(
-      'SELECT COUNT(*) - COUNT(DISTINCT CAST(genome_id AS TEXT)) AS cnt FROM research_genomes',
+      `SELECT COUNT(*) - COUNT(DISTINCT CAST(genome_id AS TEXT)) AS cnt FROM "${escTable}"`,
     );
     if (dupCount > 0) {
       throw new ResearchHttpError(
@@ -2084,137 +2236,73 @@ export class ResearchStore {
     }
   }
 
-  private collectResearchGenomesDependentPlan(): {
+  private collectPersistentCatalogPlan(): {
     ownIndexesSql: string[];
-    ownTriggersSql: string[];
-    externalTriggers: Array<{ name: string; sql: string }>;
-    viewsDropOrder: Array<{ name: string; sql: string }>;
-    viewsCreateOrder: Array<{ name: string; sql: string }>;
+    allViews: Array<{ name: string; sql: string }>;
+    allTriggers: Array<{ name: string; sql: string }>;
   } {
-    const ownRows = this.db
+    const ownIndexRows = this.db
       .prepare(
-        `SELECT type, name, sql FROM sqlite_master
-         WHERE tbl_name = 'research_genomes' COLLATE NOCASE AND type IN ('index', 'trigger') AND sql IS NOT NULL
-         ORDER BY CASE type WHEN 'index' THEN 0 ELSE 1 END, name ASC`,
+        `SELECT tbl_name, sql FROM sqlite_master
+         WHERE type = 'index' AND tbl_name = 'research_genomes' COLLATE NOCASE AND sql IS NOT NULL
+         ORDER BY rowid ASC`,
       )
-      .all() as Array<{ type: unknown; name: unknown; sql: unknown }>;
+      .all() as Array<{ tbl_name: unknown; sql: unknown }>;
     const ownIndexesSql: string[] = [];
-    const ownTriggersSql: string[] = [];
-    for (const r of ownRows) {
-      const sql = typeof r.sql === 'string' ? r.sql.trim() : '';
-      if (!sql) continue;
-      if (String(r.type) === 'index') ownIndexesSql.push(sql);
-      else ownTriggersSql.push(sql);
+    for (const r of ownIndexRows) {
+      if (typeof r.tbl_name !== 'string' || toSqliteAsciiLower(r.tbl_name) !== 'research_genomes') continue;
+      const sql = typeof r.sql === 'string' ? r.sql : '';
+      if (!sql.trim()) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY', '재구성 불가능한 인덱스 정의가 감지되었습니다.');
+      }
+      ownIndexesSql.push(sql);
     }
 
-    const allViewRows = this.db
-      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY name ASC")
+    const viewRows = this.db
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY rowid ASC")
       .all() as Array<{ name: unknown; sql: unknown }>;
-    const viewsByLower = new Map<string, { name: string; sql: string; refs: Set<string> }>();
-    for (const vr of allViewRows) {
-      const name = String(vr.name ?? '');
-      const sql = typeof vr.sql === 'string' ? vr.sql.trim() : '';
-      if (!name || !sql) {
+    const allViews: Array<{ name: string; sql: string }> = [];
+    for (const vr of viewRows) {
+      const name = typeof vr.name === 'string' ? vr.name : '';
+      const sql = typeof vr.sql === 'string' ? vr.sql : '';
+      if (!name || !sql.trim()) {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY', '재구성 불가능한 뷰 정의가 감지되었습니다.');
       }
-      const refs = extractViewBodyIdentifiersLower(sql);
-      if (!refs) {
-        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY', `뷰 본문 파싱에 실패했습니다(${name}).`);
-      }
-      viewsByLower.set(name.toLowerCase(), { name, sql, refs });
+      allViews.push({ name, sql });
     }
 
-    const affectedViewKeys = new Set<string>();
-    const bfsQueue: string[] = [];
-    for (const [vKey, vInfo] of viewsByLower) {
-      if (vInfo.refs.has('research_genomes')) {
-        affectedViewKeys.add(vKey);
-        bfsQueue.push(vKey);
-      }
-    }
-    while (bfsQueue.length > 0) {
-      const cur = bfsQueue.shift()!;
-      for (const [vKey, vInfo] of viewsByLower) {
-        if (!affectedViewKeys.has(vKey) && vInfo.refs.has(cur)) {
-          affectedViewKeys.add(vKey);
-          bfsQueue.push(vKey);
-        }
-      }
-    }
-
-    const inDegree = new Map<string, number>();
-    const dependents = new Map<string, Set<string>>();
-    for (const vKey of affectedViewKeys) {
-      inDegree.set(vKey, 0);
-      dependents.set(vKey, new Set());
-    }
-    for (const vKey of affectedViewKeys) {
-      const vInfo = viewsByLower.get(vKey)!;
-      for (const depKey of affectedViewKeys) {
-        if (depKey !== vKey && vInfo.refs.has(depKey)) {
-          dependents.get(depKey)!.add(vKey);
-          inDegree.set(vKey, (inDegree.get(vKey) ?? 0) + 1);
-        }
-      }
-    }
-
-    const readyKeys = [...affectedViewKeys].filter((k) => inDegree.get(k) === 0).sort(compareAsciiLex);
-    const orderedKeys: string[] = [];
-    while (readyKeys.length > 0) {
-      const nextKey = readyKeys.shift()!;
-      orderedKeys.push(nextKey);
-      for (const childKey of dependents.get(nextKey)!) {
-        const nextDeg = (inDegree.get(childKey) ?? 1) - 1;
-        inDegree.set(childKey, nextDeg);
-        if (nextDeg === 0) {
-          readyKeys.push(childKey);
-          readyKeys.sort(compareAsciiLex);
-        }
-      }
-    }
-    if (orderedKeys.length !== affectedViewKeys.size) {
-      throw new ResearchHttpError(
-        409,
-        'SCHEMA_MIGRATION_DEPENDENCY_CYCLE',
-        'research_genomes 종속 뷰 간 순환 참조가 감지되어 원본 보존을 위해 마이그레이션을 중단했습니다.',
-      );
-    }
-
-    const viewsCreateOrder = orderedKeys.map((k) => {
-      const v = viewsByLower.get(k)!;
-      return { name: v.name, sql: v.sql };
-    });
-    const viewsDropOrder = [...viewsCreateOrder].reverse();
-
-    const extTrgRows = this.db
-      .prepare(
-        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) <> 'research_genomes' ORDER BY name ASC",
-      )
-      .all() as Array<{ name: unknown; tbl_name: unknown; sql: unknown }>;
-    const externalTriggers: Array<{ name: string; sql: string }> = [];
-    for (const tr of extTrgRows) {
-      const name = String(tr.name ?? '');
-      const tblLower = String(tr.tbl_name ?? '').toLowerCase();
-      const sql = typeof tr.sql === 'string' ? tr.sql.trim() : '';
-      if (!name || !sql) {
+    const triggerRows = this.db
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY rowid ASC")
+      .all() as Array<{ name: unknown; sql: unknown }>;
+    const allTriggers: Array<{ name: string; sql: string }> = [];
+    for (const tr of triggerRows) {
+      const name = typeof tr.name === 'string' ? tr.name : '';
+      const sql = typeof tr.sql === 'string' ? tr.sql : '';
+      if (!name || !sql.trim()) {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY', '재구성 불가능한 트리거 정의가 감지되었습니다.');
       }
-      const refs = extractTriggerBodyIdentifiersLower(sql);
-      let touchesGenomes = refs.has('research_genomes') || affectedViewKeys.has(tblLower);
-      if (!touchesGenomes) {
-        for (const vKey of affectedViewKeys) {
-          if (refs.has(vKey)) {
-            touchesGenomes = true;
-            break;
-          }
-        }
-      }
-      if (touchesGenomes) {
-        externalTriggers.push({ name, sql });
-      }
+      allTriggers.push({ name, sql });
     }
 
-    return { ownIndexesSql, ownTriggersSql, externalTriggers, viewsDropOrder, viewsCreateOrder };
+    return { ownIndexesSql, allViews, allTriggers };
+  }
+
+  private validateViewsQueryable(views: ReadonlyArray<{ name: string }>): void {
+    for (const view of views) {
+      try {
+        this.db.prepare(`SELECT * FROM "${escapeSqliteIdentifier(view.name)}" LIMIT 0`).all();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/circularly defined/i.test(msg)) {
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_DEPENDENCY_CYCLE',
+            `뷰 순환 참조가 감지되어 원본 보존을 위해 마이그레이션을 중단했습니다(${view.name}): ${msg}`,
+          );
+        }
+        throw err;
+      }
+    }
   }
 
   private stagePreMigrationBackup(): {
@@ -2316,8 +2404,8 @@ export class ResearchStore {
    * `genome_id TEXT PRIMARY KEY NOT NULL CHECK(...)` 목표 스키마로 무손실 재구축한다.
    */
   private migrateResearchGenomesPrimaryKeyIfNeeded(): void {
-    const preState = this.inspectResearchGenomesSchema();
-    if (preState === 'absent' || preState === 'target') {
+    const preInspected = this.inspectResearchGenomesSchema();
+    if (preInspected.state === 'absent' || preInspected.state === 'target') {
       return;
     }
 
@@ -2339,12 +2427,12 @@ export class ResearchStore {
       // [B1] 최우선 BEGIN IMMEDIATE 쓰기 잠금 획득 후 스키마·종속 객체 재조회(Double-Check)
       this.db.exec('BEGIN IMMEDIATE');
 
-      const lockedState = this.inspectResearchGenomesSchema();
-      if (lockedState === 'absent' || lockedState === 'target') {
+      const lockedInspected = this.inspectResearchGenomesSchema();
+      if (lockedInspected.state === 'absent' || lockedInspected.state === 'target') {
         this.db.exec('COMMIT');
         return;
       }
-      if (lockedState === 'unsupported') {
+      if (lockedInspected.state === 'unsupported') {
         throw new ResearchHttpError(
           409,
           'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
@@ -2352,15 +2440,15 @@ export class ResearchStore {
         );
       }
 
-      this.assertResearchGenomesDataCompatible();
+      const escActualTable = escapeSqliteIdentifier(lockedInspected.actualTableName);
+      this.assertResearchGenomesDataCompatible(lockedInspected.actualTableName);
 
-      if (
-        this.db
-          .prepare(
-            "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'research_genomes_new' COLLATE NOCASE",
-          )
-          .get()
-      ) {
+      const conflictRows = this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'research_genomes_new' COLLATE NOCASE",
+        )
+        .all() as Array<{ name?: unknown }>;
+      if (conflictRows.some((r) => typeof r.name === 'string' && toSqliteAsciiLower(r.name) === 'research_genomes_new')) {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_TEMP_TABLE_CONFLICT', '임시 테이블(research_genomes_new)이 이미 존재합니다.');
       }
 
@@ -2369,8 +2457,11 @@ export class ResearchStore {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_FK_VIOLATION', `마이그레이션 전 기존 외래키 위반(${preFkViolations.length}건)이 감지되었습니다.`);
       }
 
-      const plan = this.collectResearchGenomesDependentPlan();
-      const beforeCount = this.queryScalarNumber('SELECT COUNT(*) AS cnt FROM research_genomes');
+      // [R3-2] 백업 전 모든 영속 뷰·트리거 수집 및 SQLite 엔진 직접 바인딩·순환 사전 검증
+      const plan = this.collectPersistentCatalogPlan();
+      this.validateViewsQueryable(plan.allViews);
+
+      const beforeCount = this.queryScalarNumber(`SELECT COUNT(*) AS cnt FROM "${escActualTable}"`);
 
       if (this.researchDbPath !== ':memory:') {
         stagedBackup = this.stagePreMigrationBackup();
@@ -2384,38 +2475,36 @@ export class ResearchStore {
         stagedBackup = null;
       }
 
+      // [R3-1] rowid 명시 보존 복사
       const colsSql = RESEARCH_GENOMES_ALL_COLUMNS.join(', ');
-      this.db.exec(`INSERT INTO research_genomes_new (${colsSql}) SELECT ${colsSql} FROM research_genomes ORDER BY rowid ASC`);
+      this.db.exec(
+        `INSERT INTO research_genomes_new (rowid, ${colsSql}) SELECT rowid, ${colsSql} FROM "${escActualTable}" ORDER BY rowid ASC`,
+      );
 
-      // [M3] 타 테이블/뷰 소속 트리거 먼저 해제한 뒤 종속 상위 뷰를 의존 역순으로 해제
-      for (const trg of plan.externalTriggers) {
-        this.db.exec(`DROP TRIGGER "${escapeSqliteIdentifier(trg.name)}"`);
+      // [R3-2] 영속 트리거·뷰 일괄 임시 해제 후 테이블 교체 및 원래 rowid 순서 그대로 복원
+      for (const trg of plan.allTriggers) {
+        this.db.exec(`DROP TRIGGER IF EXISTS "${escapeSqliteIdentifier(trg.name)}"`);
       }
-      for (const view of plan.viewsDropOrder) {
-        this.db.exec(`DROP VIEW "${escapeSqliteIdentifier(view.name)}"`);
+      for (const view of plan.allViews) {
+        this.db.exec(`DROP VIEW IF EXISTS "${escapeSqliteIdentifier(view.name)}"`);
       }
 
-      this.db.exec('DROP TABLE research_genomes');
+      this.db.exec(`DROP TABLE "${escActualTable}"`);
       this.db.exec('ALTER TABLE research_genomes_new RENAME TO research_genomes');
 
       for (const idxSql of plan.ownIndexesSql) {
         this.db.exec(idxSql);
       }
       this.db.exec('CREATE INDEX IF NOT EXISTS idx_research_genomes_lineage ON research_genomes(lineage_id, created_at ASC)');
-      for (const view of plan.viewsCreateOrder) {
+      for (const view of plan.allViews) {
         this.db.exec(view.sql);
       }
-      for (const trgSql of plan.ownTriggersSql) {
-        this.db.exec(trgSql);
-      }
-      for (const trg of plan.externalTriggers) {
+      for (const trg of plan.allTriggers) {
         this.db.exec(trg.sql);
       }
 
-      // [M3] 복원된 모든 종속 뷰의 실제 조회 가능성 검증
-      for (const view of plan.viewsCreateOrder) {
-        this.db.prepare(`SELECT * FROM "${escapeSqliteIdentifier(view.name)}" LIMIT 0`).all();
-      }
+      // [R3-2] 복원 직후 모든 뷰의 실제 조회 가능성 재검증
+      this.validateViewsQueryable(plan.allViews);
 
       const postFkViolations = this.db.prepare('PRAGMA foreign_key_check').all();
       if (postFkViolations.length > 0) {
@@ -2427,7 +2516,7 @@ export class ResearchStore {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_ROW_COUNT_MISMATCH', `마이그레이션 전후 행 수 불일치(before=${beforeCount}, after=${afterCount}).`);
       }
 
-      if (this.inspectResearchGenomesSchema() !== 'target') {
+      if (this.inspectResearchGenomesSchema().state !== 'target') {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_TYPE_VERIFY_FAILED', 'research_genomes 목표 스키마 검증에 실패했습니다.');
       }
 

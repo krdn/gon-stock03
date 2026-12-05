@@ -1697,3 +1697,386 @@ test('R2-m1 [0400 읽기 전용 파일 및 query_only 연결 실패 시 잔류 �
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('R3-1 [rowid 명시 보존]: 삭제 후 간격 있는 rowid(2->x, 3->y) 및 외부 메모 테이블 rowid 조인 뷰 결과가 이관 전후 100% 일치한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r3-1-rowid-'));
+  const resPath = join(dir, 'research-rowid.sqlite');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const seedDb = createLegacyTypelessResearchDb(resPath);
+    try {
+      seedDb.exec(`
+        CREATE TABLE genome_rowid_notes (
+          target_rowid INTEGER NOT NULL,
+          memo TEXT NOT NULL
+        );
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES
+          ('retired', NULL, 'lin-r', 'research', 'old_fam', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z'),
+          ('x', NULL, 'lin-x', 'research', 'fam_x', 1, '{}', '2026-12-05T00:01:00.000Z', '2026-12-05T00:01:00.000Z'),
+          ('y', NULL, 'lin-y', 'arena', 'fam_y', 0, '{}', '2026-12-05T00:02:00.000Z', '2026-12-05T00:02:00.000Z');
+        DELETE FROM research_genomes WHERE genome_id = 'retired';
+        INSERT INTO genome_rowid_notes VALUES (2, 'for x');
+        CREATE VIEW v_rowid_memo AS
+          SELECT n.memo, g.genome_id
+          FROM genome_rowid_notes n
+          JOIN research_genomes g ON g.rowid = n.target_rowid;
+      `);
+
+      const preJoined = (
+        seedDb.prepare('SELECT memo, genome_id FROM v_rowid_memo').all() as Array<{
+          memo: string;
+          genome_id: string;
+        }>
+      ).map((r) => ({ memo: r.memo, genome_id: r.genome_id }));
+      assert.deepEqual(preJoined, [{ memo: 'for x', genome_id: 'x' }]);
+    } finally {
+      seedDb.close();
+    }
+
+    const store = new ResearchStore({
+      researchDbPath: resPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      const postRowIds = (
+        db
+          .prepare('SELECT rowid, genome_id FROM research_genomes ORDER BY rowid ASC')
+          .all() as Array<{ rowid: number; genome_id: string }>
+      ).map((r) => ({ rowid: Number(r.rowid), genome_id: r.genome_id }));
+      assert.deepEqual(postRowIds, [
+        { rowid: 2, genome_id: 'x' },
+        { rowid: 3, genome_id: 'y' },
+      ]);
+
+      const postJoined = (
+        db.prepare('SELECT memo, genome_id FROM v_rowid_memo').all() as Array<{
+          memo: string;
+          genome_id: string;
+        }>
+      ).map((r) => ({ memo: r.memo, genome_id: r.genome_id }));
+      assert.deepEqual(postJoined, [{ memo: 'for x', genome_id: 'x' }]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3-2 [컬럼명 동일 상호독립 뷰 · 싱글쿼트 테이블명 뷰 · rowid 순서 복원]: family/stage 동명 컬럼 뷰와 FROM \'research_genomes\' 뷰가 오판 없이 이관되고 깨진 뷰는 백업 0건·FK=1로 즉시 차단된다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r3-2-views-'));
+  const resPath = join(dir, 'research-r3-views.sqlite');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const vFamilySql = 'CREATE VIEW family AS SELECT stage FROM research_genomes';
+    const vStageSql = 'CREATE VIEW stage AS SELECT family FROM research_genomes';
+    const vQuotedTblSql = "CREATE VIEW vq AS SELECT genome_id FROM 'research_genomes'";
+    const vEmojiOuterSql = 'CREATE VIEW "v_🧪_""outer""" AS SELECT * FROM vq';
+
+    const legacyDb = createLegacyTypelessResearchDb(resPath);
+    try {
+      legacyDb.exec(`
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('g', NULL, 'lin-g', 'research', 'f', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+        ${vFamilySql};
+        ${vStageSql};
+        ${vQuotedTblSql};
+        ${vEmojiOuterSql};
+      `);
+    } finally {
+      legacyDb.close();
+    }
+
+    const store = new ResearchStore({
+      researchDbPath: resPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      const familyRows = (
+        db.prepare('SELECT * FROM family').all() as Array<{ stage: string }>
+      ).map((r) => r.stage);
+      const stageRows = (
+        db.prepare('SELECT * FROM stage').all() as Array<{ family: string }>
+      ).map((r) => r.family);
+      const vqRows = (
+        db.prepare('SELECT * FROM vq').all() as Array<{ genome_id: string }>
+      ).map((r) => r.genome_id);
+      const emojiRows = (
+        db.prepare('SELECT * FROM "v_🧪_""outer"""').all() as Array<{ genome_id: string }>
+      ).map((r) => r.genome_id);
+
+      assert.deepEqual(familyRows, ['research']);
+      assert.deepEqual(stageRows, ['f']);
+      assert.deepEqual(vqRows, ['g']);
+      assert.deepEqual(emojiRows, ['g']);
+
+      const restoredViews = (
+        db
+          .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY rowid ASC")
+          .all() as Array<{ name: string; sql: string }>
+      ).map((r) => ({ name: r.name, sql: r.sql }));
+      assert.deepEqual(restoredViews, [
+        { name: 'family', sql: vFamilySql },
+        { name: 'stage', sql: vStageSql },
+        { name: 'vq', sql: vQuotedTblSql },
+        { name: 'v_🧪_"outer"', sql: vEmojiOuterSql },
+      ]);
+    } finally {
+      store.close();
+    }
+
+    // 기존부터 깨진 컬럼 참조 뷰가 있는 구 DB: 백업 생성 전 즉시 중단(백업 0건, 원본·카탈로그 보존, finally에서 FK=1 복원)
+    const badColViewPath = join(dir, 'bad-col-view.sqlite');
+    const badColDb = createLegacyTypelessResearchDb(badColViewPath);
+    badColDb.exec(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('g1', NULL, 'lin-1', 'research', 'f1', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+      CREATE VIEW v_missing_col AS SELECT nonexistent_column FROM research_genomes;
+    `);
+    badColDb.close();
+
+    let fkRestoredBeforeClose: number | null = null;
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: badColViewPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+          configureDatabase: (db) => {
+            const origClose = db.close.bind(db);
+            db.close = () => {
+              const row = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number };
+              fkRestoredBeforeClose = row.foreign_keys;
+              return origClose();
+            };
+          },
+        }),
+      /no such column: nonexistent_column/i,
+    );
+    assert.equal(fkRestoredBeforeClose, 1, '뷰 사전 검증 실패 후 finally에서 PRAGMA foreign_keys=1이 복원되어야 한다');
+    const badViewBaks = readdirSync(dir).filter(
+      (f) => f.startsWith('bad-col-view.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+    );
+    assert.deepEqual(badViewBaks, [], '깨진 뷰 사전 검증 차단 시 백업 파일은 0개여야 한다');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3-3 [ASCII 대소문자 식별자 & 동등 약한 PK 선언 허용]: RESEARCH_GENOMES·FAMILY 대문자 식별자 및 TEXT NOT NULL PRIMARY KEY 등 동등 PK 선언을 무손실 강화 이관하고 비-ASCII 식별자 오폴딩을 차단한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r3-3-ident-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  const supportedVariants: Array<{ label: string; createSql: string }> = [
+    {
+      label: 'uppercase-table-name',
+      createSql: `
+        CREATE TABLE RESEARCH_GENOMES (
+          genome_id PRIMARY KEY,
+          parent_genome_id TEXT,
+          lineage_id TEXT NOT NULL,
+          stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+          family TEXT NOT NULL,
+          unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+          genome_json TEXT NOT NULL,
+          latest_metrics_json TEXT,
+          ablation_json TEXT,
+          guardrail_evidence_json TEXT,
+          wfo_json TEXT,
+          cpcv_json TEXT,
+          stress_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+    },
+    {
+      label: 'uppercase-column-names',
+      createSql: `
+        CREATE TABLE research_genomes (
+          GENOME_ID PRIMARY KEY,
+          parent_genome_id TEXT,
+          lineage_id TEXT NOT NULL,
+          STAGE TEXT NOT NULL CHECK(STAGE IN ('research','arena','candidate','paper_probation')),
+          FAMILY TEXT NOT NULL,
+          unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+          genome_json TEXT NOT NULL,
+          latest_metrics_json TEXT,
+          ablation_json TEXT,
+          guardrail_evidence_json TEXT,
+          wfo_json TEXT,
+          cpcv_json TEXT,
+          stress_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+    },
+    {
+      label: 'text-not-null-primary-key-order',
+      createSql: `
+        CREATE TABLE research_genomes (
+          genome_id TEXT NOT NULL PRIMARY KEY,
+          parent_genome_id TEXT,
+          lineage_id TEXT NOT NULL,
+          stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+          family TEXT NOT NULL,
+          unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+          genome_json TEXT NOT NULL,
+          latest_metrics_json TEXT,
+          ablation_json TEXT,
+          guardrail_evidence_json TEXT,
+          wfo_json TEXT,
+          cpcv_json TEXT,
+          stress_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+    },
+    {
+      label: 'not-null-primary-key-typeless-order',
+      createSql: `
+        CREATE TABLE research_genomes (
+          genome_id NOT NULL PRIMARY KEY,
+          parent_genome_id TEXT,
+          lineage_id TEXT NOT NULL,
+          stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+          family TEXT NOT NULL,
+          unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+          genome_json TEXT NOT NULL,
+          latest_metrics_json TEXT,
+          ablation_json TEXT,
+          guardrail_evidence_json TEXT,
+          wfo_json TEXT,
+          cpcv_json TEXT,
+          stress_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+    },
+    {
+      label: 'table-level-primary-key',
+      createSql: `
+        CREATE TABLE research_genomes (
+          genome_id TEXT NOT NULL,
+          parent_genome_id TEXT,
+          lineage_id TEXT NOT NULL,
+          stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+          family TEXT NOT NULL,
+          unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+          genome_json TEXT NOT NULL,
+          latest_metrics_json TEXT,
+          ablation_json TEXT,
+          guardrail_evidence_json TEXT,
+          wfo_json TEXT,
+          cpcv_json TEXT,
+          stress_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (genome_id)
+        )`,
+    },
+  ];
+
+  try {
+    for (const variant of supportedVariants) {
+      const dbPath = join(dir, `var-${variant.label}.sqlite`);
+      const vDb = new DatabaseSync(dbPath);
+      vDb.exec(variant.createSql);
+      vDb.exec(`
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('000777', NULL, 'lin-v', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+      `);
+      vDb.close();
+
+      const store = new ResearchStore({
+        researchDbPath: dbPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      });
+      try {
+        assert.equal(store.getGenome('000777')?.genomeId, '000777', `${variant.label} 행 보존 실패`);
+        const db = (store as unknown as { db: DatabaseSync }).db;
+        const cols = db.prepare('PRAGMA table_info(research_genomes)').all() as Array<{
+          name: string;
+          type: string;
+          notnull: number;
+          pk: number;
+        }>;
+        const pk = cols.find((c) => c.name === 'genome_id')!;
+        assert.equal(pk.pk, 1, `${variant.label}: pk=1`);
+        assert.equal(pk.type, 'TEXT', `${variant.label}: type='TEXT'`);
+        assert.equal(pk.notnull, 1, `${variant.label}: notnull=1`);
+
+        const ins = db.prepare(`
+          INSERT INTO research_genomes (
+            genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+            genome_json, created_at, updated_at
+          ) VALUES (?, NULL, 'lin-v', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z')
+        `);
+        assert.throws(() => ins.run(null), /NOT NULL constraint failed/i);
+        assert.throws(() => ins.run(''), /CHECK constraint failed/i);
+        assert.throws(() => ins.run(' '), /CHECK constraint failed/i);
+      } finally {
+        store.close();
+      }
+    }
+
+    // 비-ASCII 유니코드 켈빈 기호(K = \u212a, JS toLowerCase()는 'k'이지만 SQLite ASCII 비교에서는 불일치)는 거부되어야 함
+    const nonAsciiPath = join(dir, 'non-ascii-col.sqlite');
+    const nonAsciiDb = new DatabaseSync(nonAsciiPath);
+    nonAsciiDb.exec(`
+      CREATE TABLE research_genomes (
+        genome_id PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        "wfo_\u212ason" TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    nonAsciiDb.close();
+
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: nonAsciiPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
+    );
+    assert.equal(existsSync(`${nonAsciiPath}.pre-text-pk.bak`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
