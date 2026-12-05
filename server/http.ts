@@ -1441,9 +1441,20 @@ export function makeServer(
 
     const shouldPreserveLeases = shutdownFailed || !drained;
     let preservedOnDiskCount = 0;
+    let preserveFailedCount = 0;
+    let preserveError: string | null = null;
     try {
       store.close({ preserveHeldLeases: shouldPreserveLeases });
       preservedOnDiskCount = store.accountLease.lastPreservedLeaseCount();
+      preserveFailedCount = store.accountLease.lastPreserveFailedLeaseCount();
+      preserveError = store.accountLease.lastPreserveLeaseError();
+      if (shouldPreserveLeases && (preserveFailedCount > 0 || preserveError !== null)) {
+        shutdownFailed = true;
+        errors.push(
+          preserveError ??
+            `ACCOUNT_LEASE_PRESERVE_MARK_FAILED: failed to confirm preserve_until_exit=1 (${preserveFailedCount} unconfirmed)`,
+        );
+      }
     } catch (err) {
       shutdownFailed = true;
       errors.push(err instanceof Error ? err.message : 'store.close 실패');
@@ -1452,7 +1463,11 @@ export function makeServer(
     return {
       ok: !shutdownFailed && drained && errors.length === 0,
       drained,
-      leasePreserved: shouldPreserveLeases && preservedOnDiskCount > 0,
+      leasePreserved:
+        shouldPreserveLeases &&
+        preserveFailedCount === 0 &&
+        preserveError === null &&
+        preservedOnDiskCount > 0,
       errors,
       steps,
     };
