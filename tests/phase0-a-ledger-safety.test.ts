@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { paperLedgerSchema, stateSnapshotSchema } from '../shared/contracts.ts';
+import { isKrxTradingDay } from '../shared/krx-calendar.ts';
 import type { DailyRun, StoredBar } from '../shared/market-data.ts';
 import type { PaperOrder } from '../shared/model.ts';
 import type { MorningReport } from '../shared/morning.ts';
@@ -126,16 +127,14 @@ function buildConfirmedBars(
     `${endDayCompact.slice(0, 4)}-${endDayCompact.slice(4, 6)}-${endDayCompact.slice(6)}T00:00:00Z`,
   );
   const cursor = new Date(endDate);
-  cursor.setUTCDate(cursor.getUTCDate() - count * 2);
-
   const dates: string[] = [];
-  while (dates.length < count) {
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-    const wd = cursor.getUTCDay();
-    const compact = cursor.toISOString().slice(0, 10).replaceAll('-', '');
-    if (compact >= endDayCompact) break;
-    if (wd >= 1 && wd <= 5) dates.push(compact);
+  for (let guard = 0; guard < count * 4 + 60 && dates.length < count; guard++) {
+    cursor.setUTCDate(cursor.getUTCDate() - 1);
+    const iso = cursor.toISOString().slice(0, 10);
+    const compact = iso.replaceAll('-', '');
+    if (isKrxTradingDay(iso)) dates.push(compact);
   }
+  dates.reverse();
 
   for (let i = 0; i < dates.length; i++) {
     const isLast = i === dates.length - 1;

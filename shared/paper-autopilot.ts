@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { marketDate } from './market-data.ts';
 
 const stockCodeSchema = z.string().regex(/^\d{6}$/);
+const etfComponentCodeSchema = z.string().regex(/^[0-9A-Z]{6}$/);
 const isoDaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const intRange = (min: number, max: number) => z.number().int().min(min).max(max);
 
@@ -181,6 +182,8 @@ export const paperAutopilotCandidateSchema = z.strictObject({
   vetoed: z.boolean(),
   vetoReasons: z.array(z.string()),
   allocatedBudget: z.int().nonnegative(),
+  /** SignalBook 최초 생성 시점의 클램프 전 원본 배정 예산(정책 완화 복원 시 절대 상한). */
+  originalAllocatedBudget: z.int().nonnegative().optional(),
   exposureRoom: z.int().nonnegative(),
   subscribed: z.boolean(),
   sources: z.array(z.enum(['holding', 'morning', 'studio', 'watchlist', 'liquidity'])),
@@ -198,6 +201,14 @@ export const paperAutopilotSignalBookSchema = z.strictObject({
   subscribedCodes: z.array(stockCodeSchema).max(18),
   candidates: z.array(paperAutopilotCandidateSchema),
   warnings: z.array(z.string()),
+  /** SignalBook 생성 시점의 종목별 ETF 구성비 스냅샷(신규 스냅샷 양방향 재클램프용). */
+  etfBaskets: z
+    .record(stockCodeSchema, z.record(etfComponentCodeSchema, z.number().positive().max(1)))
+    .optional(),
+  /** SignalBook 생성 시점의 미평가 보유 ETF 존재 여부(true 시 보수적 최대 노출 차단). */
+  unvaluedHeldEtf: z.boolean().optional(),
+  /** SignalBook 생성 시점의 ETF 기초자산·종목별 업종 매핑 스냅샷. */
+  constituentSectors: z.record(etfComponentCodeSchema, z.string().max(100)).optional(),
 });
 export type PaperAutopilotSignalBook = z.infer<typeof paperAutopilotSignalBookSchema>;
 
