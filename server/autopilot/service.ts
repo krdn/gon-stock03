@@ -1209,6 +1209,17 @@ export class PaperAutopilot {
     return 'stock';
   }
 
+  private getPositionObservedAtMs(pos: PaperAutopilotPositionState): number {
+    const raw = pos.lastPriceObservedAt ?? pos.updatedAt;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : -Infinity;
+  }
+
+  private getQuoteObservedAtMs(quote: KisQuote): number {
+    const ms = Date.parse(quote.receivedAt);
+    return Number.isFinite(ms) ? ms : -Infinity;
+  }
+
   private computePositionState(params: {
     code: string;
     name: string;
@@ -1222,6 +1233,7 @@ export class PaperAutopilot {
     policy: PaperAutopilotPolicy;
     day: string;
     nowIso: string;
+    priceObservedAt?: string;
     managedByAutopilot?: boolean;
     managedQty?: number;
   }): PaperAutopilotPositionState {
@@ -1232,13 +1244,29 @@ export class PaperAutopilot {
       qty,
       sellableQty,
       averagePrice,
-      currentPrice,
+      currentPrice: rawCurrentPrice,
       prior,
       atrValue,
       policy,
       day,
       nowIso,
+      priceObservedAt,
     } = params;
+    const candidateObsIso = priceObservedAt ?? nowIso;
+    const candidateObsMs = Date.parse(candidateObsIso);
+    const priorObsMs = prior ? this.getPositionObservedAtMs(prior) : -Infinity;
+    const isStalePriceInput =
+      prior !== undefined &&
+      Number.isFinite(candidateObsMs) &&
+      Number.isFinite(priorObsMs) &&
+      candidateObsMs < priorObsMs;
+    const currentPrice = isStalePriceInput ? prior.currentPrice : rawCurrentPrice;
+    const effectiveLastPriceObservedAt = isStalePriceInput
+      ? (prior.lastPriceObservedAt ?? prior.updatedAt)
+      : rawCurrentPrice !== null
+        ? candidateObsIso
+        : prior?.lastPriceObservedAt;
+
     const safeAvg = averagePrice > 0 ? averagePrice : (currentPrice ?? prior?.averagePrice ?? 1);
     const observedHigh = Math.max(
       safeAvg,
@@ -1296,6 +1324,9 @@ export class PaperAutopilot {
       carriedOver: prior ? (prior.carriedOver || prior.entryDay < day) : false,
       managedByAutopilot: effectiveManaged,
       managedQty: effectiveManaged ? clampedManagedQty : 0,
+      ...(effectiveLastPriceObservedAt !== undefined
+        ? { lastPriceObservedAt: effectiveLastPriceObservedAt }
+        : {}),
       updatedAt: nowIso,
     };
   }
@@ -2682,27 +2713,25 @@ export class PaperAutopilot {
       this.startSupervisorTimer();
       return this.snapshot();
     } catch (err) {
-      if (!leaseHandlePromoted) {
-        this.pendingArmLeaseHandles.delete(armLeaseHandleId);
-        if (!this.dedicatedRun && this.kis.configured()) {
-          try {
-            this.accountLease.releaseHandle(account, armLeaseHandleId);
-          } catch {
-            // ignore candidate handle cleanup error
-          }
-        }
-      }
+      // R6 Blocker 1 (handoff-fail):
+      // 보호 전용 세션에서 정식 arm이 실패했을 때, 이전 기동 평가가 들고 있던 핸들 ID(evalLeaseHandleId)를 그대로 재사용하면
+      // 뒤늦게 실행되는 기동 평가의 finally가 동일 핸들을 해제해 Lease 유실이 발생한다(역순에서는 기동 평가가 먼저 해제한 뒤 arm이 해제해 유실).
+      // 따라서 arm이 이미 확보한 고유 핸들(armLeaseHandleId)을 먼저 버리지 않고 transferExclusiveHandle로 배타 승격(leaseHandlePromoted = true)하여
+      // 양쪽 완료 순서 모두에서 새 독립 핸들로 protective_only와 디스크 Lease 일치를 100% 보장한다!
       if (
         !leaseHandlePromoted &&
         myGen === this.armGeneration &&
         priorProtectiveState !== null &&
         this.phase !== 'halted'
       ) {
-        const priorHandle = priorProtectiveState.leaseHandleId;
-        const priorHandleStillOwned =
-          priorHandle !== null && this.accountLease.isHandleActive(account, priorHandle);
-        if (priorHandleStillOwned) {
-          this.activeLeaseHandleId = priorHandle;
+        const promotedToProtective = this.accountLease.transferExclusiveHandle(
+          account,
+          armLeaseHandleId,
+        );
+        if (promotedToProtective) {
+          this.pendingArmLeaseHandles.delete(armLeaseHandleId);
+          this.activeLeaseHandleId = armLeaseHandleId;
+          leaseHandlePromoted = true;
           this.armed = true;
           this.armedAt = priorProtectiveState.armedAt;
           this.activeDay = priorProtectiveState.activeDay ?? day;
@@ -2725,7 +2754,17 @@ export class PaperAutopilot {
           }
           throw err;
         }
-        // 기존 보호 핸들의 소유권마저 유효하지 않다면 절대로 armed=true로 복원하지 않고 아래 disarmed 안전 하강을 수행한다.
+        // 유효한 Lease 핸들을 하나도 확보하지 못했다면 절대로 armed=true로 복원하지 않고 아래 disarmed 안전 하강을 수행한다.
+      }
+      if (!leaseHandlePromoted) {
+        this.pendingArmLeaseHandles.delete(armLeaseHandleId);
+        if (!this.dedicatedRun && this.kis.configured()) {
+          try {
+            this.accountLease.releaseHandle(account, armLeaseHandleId);
+          } catch {
+            // ignore candidate handle cleanup error
+          }
+        }
       }
       try {
         this.realtime.stopAutopilot(myGen);
@@ -3472,19 +3511,26 @@ export class PaperAutopilot {
           continue;
         }
         if (quote.stopped) continue;
+        const latestDbPos =
+          this.store.autopilotPositions(account).find((p) => p.code === pos.code) ?? pos;
+        if (this.getQuoteObservedAtMs(quote) < this.getPositionObservedAtMs(latestDbPos)) {
+          // R6 Blocker 2: 이미 저장된 포지션 관측 시각보다 과거인 시세는 가격 덮어쓰기 및 손절 판단에 사용하지 않고 폐기
+          continue;
+        }
         const updated = this.computePositionState({
-          code: pos.code,
-          name: pos.name,
-          kind: pos.kind,
-          qty: pos.qty,
-          sellableQty: pos.sellableQty,
-          averagePrice: pos.averagePrice,
+          code: latestDbPos.code,
+          name: latestDbPos.name,
+          kind: latestDbPos.kind,
+          qty: latestDbPos.qty,
+          sellableQty: latestDbPos.sellableQty,
+          averagePrice: latestDbPos.averagePrice,
           currentPrice: quote.price,
-          prior: pos,
-          atrValue: pos.atrValue,
+          prior: latestDbPos,
+          atrValue: latestDbPos.atrValue,
           policy: cfg.policy,
           day,
           nowIso: new Date(this.now()).toISOString(),
+          priceObservedAt: quote.receivedAt,
         });
         this.store.saveAutopilotPosition(account, updated);
 
@@ -3523,6 +3569,16 @@ export class PaperAutopilot {
     const positions = this.store.autopilotPositions(account);
     const heldPos = positions.find((p) => p.code === tick.code);
     if (heldPos && !tick.stopped && tick.price > 0) {
+      const heldObsMs = this.getPositionObservedAtMs(heldPos);
+      // R6 Blocker 2: 거래소 초 단위 체결 시각(tick.time, 초 내 반올림 999ms 허용) 또는 수신 시각(nowMs)이
+      // 이미 반영된 포지션 관측 시각보다 과거이면 지연/역행 시세로 폐기하여 오발주 손절을 차단한다.
+      if (
+        Number.isFinite(heldObsMs) &&
+        (nowMs < heldObsMs || (Number.isFinite(tick.time) && tick.time + 999 < heldObsMs))
+      ) {
+        return;
+      }
+      const tickObsIso = new Date(nowMs).toISOString();
       const updatedPos = this.computePositionState({
         code: heldPos.code,
         name: heldPos.name,
@@ -3535,7 +3591,8 @@ export class PaperAutopilot {
         atrValue: heldPos.atrValue,
         policy: cfg.policy,
         day,
-        nowIso: new Date(nowMs).toISOString(),
+        nowIso: tickObsIso,
+        priceObservedAt: tickObsIso,
         managedByAutopilot: heldPos.managedByAutopilot,
       });
       if (
@@ -3975,6 +4032,19 @@ export class PaperAutopilot {
     if (!this.armed || !this.isWithinRegularSession(day, nowMs)) {
       return false;
     }
+    if (intent === 'protective_exit' && prefetchedQuote) {
+      const latestPosForGuard =
+        this.store.autopilotPositions(account).find((p) => p.code === pos.code) ?? pos;
+      const quoteObsMs = this.getQuoteObservedAtMs(prefetchedQuote);
+      const posObsMs = this.getPositionObservedAtMs(latestPosForGuard);
+      if (
+        (Number.isFinite(posObsMs) && quoteObsMs < posObsMs) ||
+        prefetchedQuote.price > latestPosForGuard.effectiveStopPrice
+      ) {
+        // R6 Blocker 2: 최신 포지션/추적손절선 관측 시각보다 오래된 시세이거나 현재 유효 손절선 초과 가격이면 보호매도 큐잉 차단
+        return false;
+      }
+    }
     const localOrders = this.store.paperOrders();
     const allLocalOrders = this.store.paperOrdersAll();
     const localLinked = knownBrokerOrders
@@ -4214,12 +4284,31 @@ export class PaperAutopilot {
     }
 
     try {
-      const quote = prefetchedQuote ?? (await this.kis.quote(code, 'identified'));
+      const posObsMsBeforeQuote = this.getPositionObservedAtMs(currentPos);
+      const usablePrefetched =
+        prefetchedQuote &&
+        (!Number.isFinite(posObsMsBeforeQuote) ||
+          this.getQuoteObservedAtMs(prefetchedQuote) >= posObsMsBeforeQuote)
+          ? prefetchedQuote
+          : undefined;
+      const quote = usablePrefetched ?? (await this.kis.quote(code, 'identified'));
       const orderbook =
         intent === 'protective_exit'
           ? this.kis.peekFreshOrderbook(code, 2_000)
           : await this.kis.orderbook(code, true);
       if (!this.armed || expectedGen !== this.armGeneration) return;
+
+      // R6 Blocker 2: 발주 직전 최신 DB 포지션 관측 시각 및 유효 추적손절선 재대조(오래된 시세 및 비하락 오발주 원천 차단)
+      const latestPosBeforePlan =
+        this.store.autopilotPositions(account).find((p) => p.code === code) ?? currentPos;
+      const latestPosObsMs = this.getPositionObservedAtMs(latestPosBeforePlan);
+      const quoteObsMs = this.getQuoteObservedAtMs(quote);
+      if (Number.isFinite(latestPosObsMs) && quoteObsMs < latestPosObsMs) {
+        return;
+      }
+      if (intent === 'protective_exit' && quote.price > latestPosBeforePlan.effectiveStopPrice) {
+        return;
+      }
 
       const plan = planAutopilotSellOrder({
         code,
@@ -5235,6 +5324,12 @@ export class PaperAutopilot {
             }
             const freshQuote = freshQuotesByCode.get(pos.code);
             if (!freshQuote) continue;
+            const quoteObsMs = this.getQuoteObservedAtMs(freshQuote);
+            const posObsMs = this.getPositionObservedAtMs(pos);
+            if (Number.isFinite(posObsMs) && quoteObsMs < posObsMs) {
+              // R6 Blocker 2: 시세 조회 이후 별도 대조 등으로 더 최신 관측이 이미 반영된 경우 과거 기동 시세로 덮어쓰지 않음
+              continue;
+            }
             const computed = this.computePositionState({
               code: pos.code,
               name: pos.name,
@@ -5248,6 +5343,7 @@ export class PaperAutopilot {
               policy: latestPolicy,
               day: currentDay,
               nowIso: resumeIso,
+              priceObservedAt: freshQuote.receivedAt,
               managedByAutopilot: pos.managedByAutopilot,
               managedQty: pos.managedQty,
             });
@@ -5348,16 +5444,24 @@ export class PaperAutopilot {
         return finalizeBlocked(blockReasons);
       }
 
-      // 진입 시점 가격이 이미 손절선 이하인 관리 보유 종목이 있으면 최신 원장 기준으로 즉시 보호매도 큐잉 평가
+      // R6 Blocker 2 (rising-price):
+      // 진입 완료 직후 초기 손절 평가 시, WS 승인키 대기 도중 더 최신 관측(대조 또는 실시간 틱)이 이미 DB에 반영되었다면
+      // 과거 시점의 기동 시세(freshQuote)는 절대 비교에 쓰지 않고 폐기하며 최신 DB 관측가 기준으로만 판정한다.
       for (const pos of this.store.autopilotPositions(account)) {
         if (!pos.managedByAutopilot || pos.qty <= 0) continue;
         const freshQuote = freshQuotesByCode.get(pos.code);
-        if (freshQuote && freshQuote.price <= pos.effectiveStopPrice) {
-          this.tryEnqueueExitOrder(
-            { ...pos, currentPrice: freshQuote.price },
-            'protective_exit',
-            freshQuote,
-          );
+        const posObsMs = this.getPositionObservedAtMs(pos);
+        const quoteObsMs = freshQuote ? this.getQuoteObservedAtMs(freshQuote) : -Infinity;
+        if (freshQuote && (!Number.isFinite(posObsMs) || quoteObsMs >= posObsMs)) {
+          if (freshQuote.price <= pos.effectiveStopPrice) {
+            this.tryEnqueueExitOrder(
+              { ...pos, currentPrice: freshQuote.price },
+              'protective_exit',
+              freshQuote,
+            );
+          }
+        } else if (pos.currentPrice !== null && pos.currentPrice <= pos.effectiveStopPrice) {
+          this.tryEnqueueExitOrder(pos, 'protective_exit');
         }
       }
 

@@ -221,8 +221,13 @@ export class AccountLeaseManager {
   private readonly transientCounts = new Map<string, number>();
   private db: DatabaseSync | null = null;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private preserveRetryTimer?: ReturnType<typeof setInterval>;
   private closed = false;
+  private preservePendingOnClose = false;
+  private pendingPreserveTargetCount = 0;
   private lastPreservedCountOnClose = 0;
+  private lastPreserveFailedCountOnClose = 0;
+  private lastPreserveErrorOnClose: string | null = null;
 
   constructor(dbPath: string, options: AccountLeaseOptions = {}) {
     if (options.leaseDir && options.leaseDir.trim().length > 0) {
@@ -456,7 +461,11 @@ export class AccountLeaseManager {
   }
 
   private ensureHeartbeatTimer(): void {
-    if (this.closed || this.heartbeatTimer !== undefined || this.heldAccounts.size === 0) {
+    if (
+      (this.closed && !this.preservePendingOnClose) ||
+      this.heartbeatTimer !== undefined ||
+      this.heldAccounts.size === 0
+    ) {
       return;
     }
     this.heartbeatTimer = setInterval(() => {
@@ -472,11 +481,36 @@ export class AccountLeaseManager {
     }
   }
 
+  private stopPreserveRetryTimer(): void {
+    if (this.preserveRetryTimer !== undefined) {
+      clearInterval(this.preserveRetryTimer);
+      this.preserveRetryTimer = undefined;
+    }
+  }
+
+  private ensurePreserveRetryTimer(): void {
+    if (!this.preservePendingOnClose || this.preserveRetryTimer !== undefined || !this.db) {
+      return;
+    }
+    this.preserveRetryTimer = setInterval(() => {
+      this.retryPreserveHeldLeases();
+    }, 100);
+    this.preserveRetryTimer.unref?.();
+  }
+
   /**
    * 현재 인스턴스가 점유 중인 계좌 Lease의 하트비트 시각을 단일 트랜잭션으로 갱신한다.
    */
   refreshHeartbeats(): void {
-    if (this.closed || this.heldAccounts.size === 0 || !this.db) return;
+    if ((this.closed && !this.preservePendingOnClose) || this.heldAccounts.size === 0 || !this.db) {
+      return;
+    }
+    if (this.preservePendingOnClose) {
+      const retryRes = this.retryPreserveHeldLeases();
+      if (retryRes.ok) {
+        return;
+      }
+    }
     const db = this.db;
     const nowIso = new Date(this.now()).toISOString();
     try {
@@ -775,89 +809,259 @@ export class AccountLeaseManager {
   }
 
   /**
-   * 직전 `close({ preserveHeldLeases: true })` 실행 시 실제로 디스크에 보존된 Lease 레코드 수를 반환한다.
+   * 직전 `close({ preserveHeldLeases: true })` 또는 `retryPreserveHeldLeases()` 실행 시
+   * 실제로 디스크에 `preserve_until_exit = 1`이 반영 확인된 Lease 레코드 수를 반환한다(`R6 Major 3`).
    */
   lastPreservedLeaseCount(): number {
     return this.lastPreservedCountOnClose;
   }
 
   /**
-   * 서버·저장소 종료 시 타이머, SQLite 핸들, 인프로세스 레지스트리를 해제한다.
-   * - 기본값(`preserveHeldLeases !== true`): 본 인스턴스가 보유한 모든 계좌 Lease 행을 삭제한다.
-   * - `preserveHeldLeases === true` (`m1` + `R4-5`): 드레인 타임아웃·강제 종료 등 미완료 작업이 남은 비정상 종료 시
-   *   본 인스턴스가 보유한 디스크 Lease 행에 `preserve_until_exit = 1`을 마킹한 뒤 타이머·DB만 닫아,
-   *   소유 프로세스가 살아 있고 시작 시각이 일치하는 동안 TTL 만료와 무관하게 경쟁 인스턴스 선점을 차단한다.
+   * 직전 `close({ preserveHeldLeases: true })` 실행에서 쓰기 잠금 등으로 `preserve_until_exit = 1`
+   * 디스크 마킹에 실패해 미확정 상태로 남은 Lease 레코드 수를 반환한다(`R6 Major 3`).
    */
-  close(options?: { preserveHeldLeases?: boolean }): void {
-    if (this.closed) {
-      return;
+  lastPreserveFailedLeaseCount(): number {
+    return this.lastPreserveFailedCountOnClose;
+  }
+
+  /**
+   * 직전 `close({ preserveHeldLeases: true })`의 디스크 마킹 실패 오류 메시지를 반환한다(성공 시 `null`).
+   */
+  lastPreserveLeaseError(): string | null {
+    return this.lastPreserveErrorOnClose;
+  }
+
+  private tryMarkPreserveUntilExitOnDisk(db: DatabaseSync): {
+    confirmedCount: number;
+    writeError: string | null;
+  } {
+    let prevBusyTimeout = 5_000;
+    let changedBusyTimeout = false;
+    try {
+      const row = db.prepare('PRAGMA busy_timeout').get() as
+        | Record<string, unknown>
+        | undefined;
+      const parsed = row ? Number(Object.values(row)[0]) : Number.NaN;
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        prevBusyTimeout = parsed;
+      }
+      if (prevBusyTimeout > 50) {
+        db.exec('PRAGMA busy_timeout = 50;');
+        changedBusyTimeout = true;
+      }
+    } catch {
+      changedBusyTimeout = false;
     }
-    this.closed = true;
-    const requestedPreserve = options?.preserveHeldLeases === true && this.heldAccounts.size > 0;
-    let preservedCount = 0;
-    activeLeaseInstances.delete(this.instanceId);
+
+    let writeError: string | null = null;
+    let updatedChanges = 0;
+    try {
+      const nowIso = new Date(this.now()).toISOString();
+      this.runImmediateTx(db, () => {
+        const res = db
+          .prepare(
+            `UPDATE account_leases
+             SET preserve_until_exit = 1, heartbeat_at = ?
+             WHERE pid = ? AND instance_id = ?`,
+          )
+          .run(nowIso, this.pid, this.instanceId);
+        updatedChanges = Number(res.changes ?? 0);
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      writeError = `ACCOUNT_LEASE_PRESERVE_MARK_FAILED: ${msg}`;
+    } finally {
+      if (changedBusyTimeout) {
+        try {
+          db.exec(`PRAGMA busy_timeout = ${prevBusyTimeout};`);
+        } catch {
+          // ignore pragma restore failure
+        }
+      }
+    }
+
+    if (writeError !== null) {
+      // 쓰기 트랜잭션 실패 시에는 절대 미반영 행을 성공으로 오집계하지 않고 실제 preserve_until_exit = 1 행만 확인한다.
+      try {
+        const cntRow = db
+          .prepare(
+            'SELECT COUNT(*) AS cnt FROM account_leases WHERE pid = ? AND instance_id = ? AND preserve_until_exit = 1',
+          )
+          .get(this.pid, this.instanceId) as { cnt?: unknown } | undefined;
+        return { confirmedCount: Number(cntRow?.cnt ?? 0), writeError };
+      } catch {
+        return { confirmedCount: 0, writeError };
+      }
+    }
+
+    try {
+      const cntRow = db
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM account_leases WHERE pid = ? AND instance_id = ? AND preserve_until_exit = 1',
+        )
+        .get(this.pid, this.instanceId) as { cnt?: unknown } | undefined;
+      return {
+        confirmedCount: Math.min(updatedChanges, Number(cntRow?.cnt ?? 0)),
+        writeError: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        confirmedCount: 0,
+        writeError: `ACCOUNT_LEASE_PRESERVE_MARK_FAILED: ${msg}`,
+      };
+    }
+  }
+
+  private finalizePreservedCloseCleanup(): void {
+    this.preservePendingOnClose = false;
+    this.stopPreserveRetryTimer();
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
-    this.persistentHandles.clear();
-    this.persistentAccounts.clear();
-    this.transientCounts.clear();
     if (this.db) {
-      const db = this.db;
-      if (requestedPreserve) {
-        try {
-          const nowIso = new Date(this.now()).toISOString();
-          this.runImmediateTx(db, () => {
-            const res = db
-              .prepare(
-                `UPDATE account_leases
-                 SET preserve_until_exit = 1, heartbeat_at = ?
-                 WHERE pid = ? AND instance_id = ?`,
-              )
-              .run(nowIso, this.pid, this.instanceId);
-            preservedCount = Number(res.changes ?? 0);
-          });
-        } catch {
-          // 잠금 경합 등으로 UPDATE가 실패하더라도 DELETE를 실행하지 않았으므로 디스크 잔존 여부를 확인
-          try {
-            const cntRow = db
-              .prepare(
-                'SELECT COUNT(*) AS cnt FROM account_leases WHERE pid = ? AND instance_id = ?',
-              )
-              .get(this.pid, this.instanceId) as { cnt?: unknown } | undefined;
-            preservedCount = Number(cntRow?.cnt ?? 0);
-          } catch {
-            preservedCount = 0;
-          }
-        }
-      } else {
-        try {
-          this.runImmediateTx(db, () => {
-            db.prepare('DELETE FROM account_leases WHERE pid = ? AND instance_id = ?').run(
-              this.pid,
-              this.instanceId,
-            );
-          });
-        } catch {
-          // 종료 정리 중 SQLite 오류 무시
-        }
-      }
       try {
-        db.close();
+        this.db.close();
       } catch {
         /* ignore */
       }
       this.db = null;
     }
-    this.lastPreservedCountOnClose = preservedCount;
-    if (preservedCount > 0) {
-      preservedLiveLeaseInstances.add(this.instanceId);
-    } else {
-      preservedLiveLeaseInstances.delete(this.instanceId);
-    }
     this.heldAccounts.clear();
-    if (this.ephemeralDir && preservedCount === 0) {
+  }
+
+  /**
+   * `close({ preserveHeldLeases: true })` 당시 SQLite 쓰기 잠금으로 지연되었던 `preserve_until_exit = 1`
+   * 디스크 마킹을 재시도하고, 확정 성공 시 하트비트·재시도 타이머와 DB 연결을 최종 정리한다(`R6 Major 3`).
+   */
+  retryPreserveHeldLeases(): {
+    ok: boolean;
+    preservedCount: number;
+    failedCount: number;
+    error: string | null;
+  } {
+    if (!this.preservePendingOnClose || !this.db) {
+      return {
+        ok: this.lastPreserveFailedCountOnClose === 0 && this.lastPreserveErrorOnClose === null,
+        preservedCount: this.lastPreservedCountOnClose,
+        failedCount: this.lastPreserveFailedCountOnClose,
+        error: this.lastPreserveErrorOnClose,
+      };
+    }
+
+    const targetCount = Math.max(this.pendingPreserveTargetCount, this.heldAccounts.size);
+    const { confirmedCount, writeError } = this.tryMarkPreserveUntilExitOnDisk(this.db);
+    if (writeError === null && confirmedCount >= targetCount) {
+      this.lastPreservedCountOnClose = confirmedCount;
+      this.lastPreserveFailedCountOnClose = 0;
+      this.lastPreserveErrorOnClose = null;
+      if (confirmedCount > 0) {
+        preservedLiveLeaseInstances.add(this.instanceId);
+      }
+      this.finalizePreservedCloseCleanup();
+      return {
+        ok: true,
+        preservedCount: confirmedCount,
+        failedCount: 0,
+        error: null,
+      };
+    }
+
+    const failedCount = Math.max(1, targetCount - confirmedCount);
+    const errText =
+      writeError ??
+      `ACCOUNT_LEASE_PRESERVE_MARK_FAILED: expected ${targetCount} preserved row(s), confirmed ${confirmedCount}`;
+    this.lastPreservedCountOnClose = confirmedCount;
+    this.lastPreserveFailedCountOnClose = failedCount;
+    this.lastPreserveErrorOnClose = errText;
+    return {
+      ok: false,
+      preservedCount: confirmedCount,
+      failedCount,
+      error: errText,
+    };
+  }
+
+  /**
+   * 서버·저장소 종료 시 타이머, SQLite 핸들, 인프로세스 레지스트리를 해제한다.
+   * - 기본값(`preserveHeldLeases !== true`): 본 인스턴스가 보유한 모든 계좌 Lease 행을 삭제한다.
+   * - `preserveHeldLeases === true` (`m1` + `R4-5` + `R6 Major 3`):
+   *   본 인스턴스가 보유한 디스크 Lease 행에 `preserve_until_exit = 1`이 실제로 커밋된 건수만 `lastPreservedLeaseCount()`로 집계한다.
+   *   만약 SQLite 쓰기 잠금 등으로 마킹에 실패하면 거짓 성공을 절대 반환하지 않고 오류를 기록하며,
+   *   하트비트와 `.unref()` 백그라운드 재시도(`retryPreserveHeldLeases`)를 유지해 잠금 해제 즉시 마킹 및 닫기를 완료한다.
+   */
+  close(options?: { preserveHeldLeases?: boolean }): void {
+    if (this.closed) {
+      if (options?.preserveHeldLeases === true && this.preservePendingOnClose) {
+        this.retryPreserveHeldLeases();
+      }
+      return;
+    }
+    this.closed = true;
+    const targetCount = this.heldAccounts.size;
+    const requestedPreserve = options?.preserveHeldLeases === true && targetCount > 0;
+    activeLeaseInstances.delete(this.instanceId);
+    this.persistentHandles.clear();
+    this.persistentAccounts.clear();
+    this.transientCounts.clear();
+
+    if (requestedPreserve && this.db) {
+      this.pendingPreserveTargetCount = targetCount;
+      preservedLiveLeaseInstances.add(this.instanceId);
+      const { confirmedCount, writeError } = this.tryMarkPreserveUntilExitOnDisk(this.db);
+      if (writeError === null && confirmedCount >= targetCount) {
+        this.lastPreservedCountOnClose = confirmedCount;
+        this.lastPreserveFailedCountOnClose = 0;
+        this.lastPreserveErrorOnClose = null;
+        this.finalizePreservedCloseCleanup();
+        return;
+      }
+
+      // 마킹 미확정: 거짓 성공 집계 금지 + 생존 소유자 보호(DB·하트비트 유지 + .unref() 자동 복구 재시도)
+      const failedCount = Math.max(1, targetCount - confirmedCount);
+      this.lastPreservedCountOnClose = confirmedCount;
+      this.lastPreserveFailedCountOnClose = failedCount;
+      this.lastPreserveErrorOnClose =
+        writeError ??
+        `ACCOUNT_LEASE_PRESERVE_MARK_FAILED: expected ${targetCount} preserved row(s), confirmed ${confirmedCount}`;
+      this.preservePendingOnClose = true;
+      this.ensureHeartbeatTimer();
+      this.ensurePreserveRetryTimer();
+      return;
+    }
+
+    this.preservePendingOnClose = false;
+    this.stopPreserveRetryTimer();
+    if (this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    if (this.db) {
+      try {
+        const db = this.db;
+        this.runImmediateTx(db, () => {
+          db.prepare('DELETE FROM account_leases WHERE pid = ? AND instance_id = ?').run(
+            this.pid,
+            this.instanceId,
+          );
+        });
+      } catch {
+        // 종료 정리 중 SQLite 오류 무시
+      }
+      try {
+        this.db.close();
+      } catch {
+        /* ignore */
+      }
+      this.db = null;
+    }
+    this.lastPreservedCountOnClose = 0;
+    this.lastPreserveFailedCountOnClose = 0;
+    this.lastPreserveErrorOnClose = null;
+    preservedLiveLeaseInstances.delete(this.instanceId);
+    this.heldAccounts.clear();
+    if (this.ephemeralDir) {
       try {
         rmSync(this.leaseDir, { recursive: true, force: true });
       } catch {
