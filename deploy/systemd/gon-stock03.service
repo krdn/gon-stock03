@@ -28,7 +28,8 @@ Environment=HOST=127.0.0.1
 Environment=STOCK_PORT=4304
 Environment=STOCK_DATA_DIR=/home/gon/llm-projects/gon-stock03/data
 Environment=STOCK_BACKUP_DIR=/home/gon/llm-projects/gon-stock03/backups
-Environment=STOCK_ACCOUNT_LEASE_DIR=/home/gon/llm-projects/gon-stock03/data/account-leases
+# 일반 실행(npm start / CLI)과 동일한 호스트 전역 단일 계좌 Lease 원장(${XDG_STATE_HOME}/gon-stock03/account-leases) 공유
+Environment=XDG_STATE_HOME=/home/gon/.local/state
 
 # npm start와 동일하되 래퍼 프로세스 없이 단일 Node 24 PID가 직접 SIGTERM을 수신하도록 기동
 ExecStart=/usr/bin/node --import tsx server/index.ts
@@ -38,11 +39,11 @@ RestartSec=5
 KillSignal=SIGTERM
 TimeoutStopSec=30
 
-# 샌드박스 및 최소 권한 하드닝
+# 샌드박스 및 최소 권한 하드닝 (호스트 전역 계좌 Lease 디렉터리 포함)
 NoNewPrivileges=yes
 ProtectSystem=strict
 PrivateTmp=yes
-ReadWritePaths=/home/gon/llm-projects/gon-stock03/data /home/gon/llm-projects/gon-stock03/backups
+ReadWritePaths=/home/gon/llm-projects/gon-stock03/data /home/gon/llm-projects/gon-stock03/backups /home/gon/.local/state/gon-stock03
 
 [Install]
 WantedBy=multi-user.target

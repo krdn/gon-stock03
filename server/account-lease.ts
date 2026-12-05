@@ -147,8 +147,10 @@ export function resolveDefaultAccountLeaseDir(
   argv: readonly string[] = env === process.env ? process.argv : [],
   execArgv: readonly string[] = env === process.env ? process.execArgv : [],
 ): { leaseDir: string; ephemeral: boolean } {
-  if (env.STOCK_ACCOUNT_LEASE_DIR && env.STOCK_ACCOUNT_LEASE_DIR.trim().length > 0) {
-    return { leaseDir: resolve(env.STOCK_ACCOUNT_LEASE_DIR.trim()), ephemeral: false };
+  const explicitLeaseDir =
+    env.STOCK_ACCOUNT_LEASE_DIR?.trim() || env.GON_STOCK_ACCOUNT_LEASE_DIR?.trim();
+  if (explicitLeaseDir && explicitLeaseDir.length > 0) {
+    return { leaseDir: resolve(explicitLeaseDir), ephemeral: false };
   }
 
   if (isTestRunnerEnvironment(env, argv, execArgv)) {

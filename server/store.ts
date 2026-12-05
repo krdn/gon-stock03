@@ -3809,7 +3809,7 @@ export class Store {
     return this.db.isTransaction ? apply() : this.runInImmediateTx(apply);
   }
 
-  private positionOwnerSyncCursor(
+  positionOwnerSyncCursor(
     accountFingerprint: string,
     code: string,
   ): PositionOwnerSyncCursorSnapshot | null {
@@ -3994,10 +3994,10 @@ export class Store {
     );
 
     if (existingCursor === null && !params.prevOwners.hasRows) {
-      // r3-m1: position_owners·커서가 없던 첫 시드 직후 1회차에 한해 balance→dailyOrders 매도 체결 경합 오탐을 보호한다.
-      // 단, 브로커 주문 스냅샷이 동반된 실제 대조 시드(params.brokerOrders !== undefined)에서만 1회 유예를 무장하여
+      // r3-m1 + R2 M5: position_owners·커서가 없던 첫 시드 직후 1회차에 한해 모호한 SUM(owners) > held 감소를 1회 동결·유예하되,
+      // 시드 시점에 이미 존재하던 누적 매도 수량은 절대 유예 허용량으로 상계하지 않는다(기준 시점 이후 새로 확인된 미반영 체결 차분만 인정).
+      // 브로커 주문 스냅샷이 동반된 실제 대조 시드(params.brokerOrders !== undefined)에서만 1회 유예를 무장하여
       // setPositionOwnerQty 수동 원장 조작 테스트 시 의도적 불변식 주입을 가리거나 완화하지 않는다.
-      const totalInitialSellFills = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
       this.savePositionOwnerSyncCursorInTx(
         params.accountFingerprint,
         params.code,
@@ -4006,7 +4006,7 @@ export class Store {
         params.nowIso,
         {
           armed: params.brokerOrders !== undefined,
-          sellAllowance: params.brokerOrders !== undefined ? totalInitialSellFills : 0,
+          sellAllowance: 0,
           contradictionStrike: 0,
         },
       );
@@ -4209,6 +4209,20 @@ export class Store {
     );
   }
 
+  /**
+   * 첫 시드·재앵커링 직후 1회차에 모호한 `SUM(owners) > held` 감소가 관측되어 소유자 수량이 동결 보류(`contradiction_strike > 0`) 중인 종목이 있는지 확인한다(`M5`).
+   * 보류 중인 동안 신규 매수를 임시 차단하며, 2회차 대조에서 새 체결 차분으로 해소되면 자동 해제되고 미해소 시 즉시 `locked=true`로 확정된다.
+   */
+  hasPendingPositionOwnerSeedGraceStrike(accountFingerprint: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          'SELECT 1 FROM position_owner_sync_cursors WHERE account_fingerprint = ? AND contradiction_strike > 0 LIMIT 1',
+        )
+        .get(accountFingerprint),
+    );
+  }
+
   private syncSymbolPositionOwnersFromAutopilotInTx(
     account: string,
     code: string,
@@ -4362,14 +4376,6 @@ export class Store {
               ownerCursor.seedGraceArmed &&
               ownerCursor.contradictionStrike === 0
             ) {
-              if (ownerCursor.seedSellAllowance > 0 && excessNoPos <= ownerCursor.seedSellAllowance) {
-                this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
-                  armed: false,
-                  sellAllowance: 0,
-                  contradictionStrike: 0,
-                });
-                continue;
-              }
               this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
                 armed: false,
                 sellAllowance: 0,
@@ -4377,7 +4383,7 @@ export class Store {
               });
               outDeferredGrace?.push({
                 code,
-                detail: `첫 시드·재앵커링 직후 1회차 소유자 합계 초과 유예(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 연속 2회차 지속 시 즉시 잠금`,
+                detail: `첫 시드·재앵커링 직후 1회차 소유자 합계 초과 동결·유예(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 신규 매수 임시 보류 및 연속 2회차 미해소 시 즉시 잠금`,
               });
               continue;
             }
@@ -4492,14 +4498,6 @@ export class Store {
               ownerCursor.seedGraceArmed &&
               ownerCursor.contradictionStrike === 0
             ) {
-              if (ownerCursor.seedSellAllowance > 0 && excess <= ownerCursor.seedSellAllowance) {
-                this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
-                  armed: false,
-                  sellAllowance: 0,
-                  contradictionStrike: 0,
-                });
-                continue;
-              }
               this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
                 armed: false,
                 sellAllowance: 0,
@@ -4507,7 +4505,7 @@ export class Store {
               });
               outDeferredGrace?.push({
                 code,
-                detail: `첫 시드·재앵커링 직후 1회차 소유자 합계 초과 유예(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 연속 2회차 지속 시 즉시 잠금`,
+                detail: `첫 시드·재앵커링 직후 1회차 소유자 합계 초과 동결·유예(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 신규 매수 임시 보류 및 연속 2회차 미해소 시 즉시 잠금`,
               });
               continue;
             }
@@ -5368,6 +5366,11 @@ export class Store {
       )
       .run(shouldReanchorOwners ? 1 : 0, params.accountFingerprint);
     this.db
+      .prepare(
+        'UPDATE position_owner_sync_cursors SET seed_grace_armed = 0, seed_sell_allowance = 0, contradiction_strike = 0 WHERE account_fingerprint = ?',
+      )
+      .run(params.accountFingerprint);
+    this.db
       .prepare('DELETE FROM paper_contradiction_guard WHERE account_fingerprint = ?')
       .run(params.accountFingerprint);
     if (existing.requestId) {
@@ -5536,7 +5539,6 @@ export class Store {
         code,
         params.brokerOrders,
       );
-      const totalInitialSellFills = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
       this.savePositionOwnerSyncCursorInTx(
         params.accountFingerprint,
         code,
@@ -5545,7 +5547,7 @@ export class Store {
         params.nowIso,
         {
           armed: params.brokerOrders !== undefined,
-          sellAllowance: params.brokerOrders !== undefined ? totalInitialSellFills : 0,
+          sellAllowance: 0,
           contradictionStrike: 0,
         },
       );

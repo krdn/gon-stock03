@@ -25,9 +25,10 @@
 sudo install -d -m 0750 -o root -g gon /etc/gon-stock03
 sudo install -m 0600 -o gon -g gon /dev/null /etc/gon-stock03/gon-stock03.env
 
-# 2. 데이터·백업 분리 디렉터리 생성 (0700 권한)
+# 2. 데이터·백업 분리 디렉터리 및 호스트 전역 계좌 Lease 디렉터리 생성 (0700 권한)
 install -d -m 0700 /home/gon/llm-projects/gon-stock03/data
 install -d -m 0700 /home/gon/llm-projects/gon-stock03/backups
+install -d -m 0700 /home/gon/.local/state/gon-stock03/account-leases
 ```
 
 `/etc/gon-stock03/gon-stock03.env` 예시(Infisical 렌더링 권장):
@@ -58,7 +59,8 @@ stat -c '%a %U:%G %n' /etc/gon-stock03/gon-stock03.env
 ## 3. `systemd` 유닛 및 백업 타이머 설치·운영
 
 저장소의 템플릿은 `deploy/systemd/` 하위에 위치합니다:
-- `deploy/systemd/gon-stock03.service`: 메인 서버 감독(`Restart=on-failure`, `RestartSec=5`, `StartLimitIntervalSec=300`, `StartLimitBurst=3`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ReadWritePaths=` 데이터·백업 한정)
+- `deploy/systemd/gon-stock03.service`: 메인 서버 감독(`Restart=on-failure`, `RestartSec=5`, `StartLimitIntervalSec=300`, `StartLimitBurst=3`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ReadWritePaths=` 데이터·백업·호스트 전역 계좌 Lease 디렉터리 한정)
+- **단일 호스트 계좌 Lease 공유 규칙**: `systemd` 서비스(`Environment=XDG_STATE_HOME=/home/gon/.local/state`)와 동일 사용자의 일반 실행(`npm start` / CLI) 모두 동일한 호스트 전역 계좌 Lease 원장(`/home/gon/.local/state/gon-stock03/account-leases/account-leases.sqlite`)을 공유합니다. 프로젝트 로컬 하위 경로로 `STOCK_ACCOUNT_LEASE_DIR`을 분리 지정하면 중복 실행 차단 잠금이 분리되므로 반드시 동일한 호스트 전역 경로와 `ReadWritePaths`(`/home/gon/.local/state/gon-stock03`)를 유지해야 합니다.
 - `deploy/systemd/gon-stock03-backup.service`: 온라인 SQLite 백업 및 복원 리허설(`oneshot`)
 - `deploy/systemd/gon-stock03-backup.timer`: 평일 장외 `16:10 KST` 실행 타이머
 
