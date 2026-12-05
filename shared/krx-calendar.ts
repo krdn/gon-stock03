@@ -1,55 +1,33 @@
 import { addDays, type DailyPrice } from './market-data.ts';
+import {
+  KRX_HOLIDAYS_CALENDAR_SHA256,
+  KRX_HOLIDAYS_CALENDAR_VERSION,
+  KRX_HOLIDAYS_COVERED_YEARS,
+  KRX_HOLIDAYS_MAX_YEAR,
+  KRX_HOLIDAYS_MIN_YEAR,
+  KRX_HOLIDAYS_SOURCE_URL,
+  createKrxHolidaySetForYear,
+  createKrxHolidaysByYearMap,
+  hasKrxWeekdayHoliday,
+  isKrxHolidayCoveredYear,
+} from './quant/krx-holidays-data.ts';
 import type { ExchangeNotice } from './trading-policy.ts';
 
 // KRX 공식 시장 휴장일 및 특별 주식 정규장 스냅샷 (2026~2027 운영 창 · 2022~2027 다년 검증).
-export const calendarSource = 'https://global.krx.co.kr/contents/GLB/05/0501/0501110000/GLB0501110000.jsp';
-
-/**
- * 모듈 비공개 2022~2027 공식 KRX 평일 휴장일(MMDD) 단일 원천 저장소.
- * - 연도 무관 MMDD 상수를 두지 않고 반드시 해당 날짜의 연도(`YYYY`)별 Set만 조회한다.
- * - 외부로 export된 `KRX_HISTORICAL_HOLIDAYS_BY_YEAR`나 `getKrxHolidaysForYear` 반환 Set이
- *   강제 캐스팅으로 변이되어도 내부 거래일·휴장일 판정은 절대 영향받지 않도록 완전 격리한다.
- * - 2027년 기준: 우주항공청 공고 제2026-0078호 「2027년 월력요항」(평일 공휴일·대체공휴일 15일)
- *   + KRX 연말 휴장일(`2027-12-31`), 총 16일 휴장 · 245거래일(`2027-01-04` ~ `2027-12-30`).
- */
-const INTERNAL_KRX_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySet<string>>> = Object.freeze({
-  2022: new Set(
-    '0131 0201 0202 0301 0309 0505 0601 0606 0815 0909 0912 1003 1010 1230'.split(' '),
-  ),
-  2023: new Set(
-    '0123 0124 0301 0501 0505 0529 0606 0815 0928 0929 1002 1003 1009 1225 1229'.split(' '),
-  ),
-  2024: new Set(
-    '0101 0209 0212 0301 0410 0501 0506 0515 0606 0815 0916 0917 0918 1001 1003 1009 1225 1231'.split(
-      ' ',
-    ),
-  ),
-  2025: new Set(
-    '0101 0127 0128 0129 0130 0303 0501 0505 0506 0603 0606 0815 1003 1006 1007 1008 1009 1225 1231'.split(
-      ' ',
-    ),
-  ),
-  2026: new Set(
-    '0101 0216 0217 0218 0302 0501 0505 0525 0603 0717 0817 0924 0925 1005 1009 1225 1231'.split(
-      ' ',
-    ),
-  ),
-  2027: new Set(
-    '0101 0208 0209 0301 0503 0505 0513 0719 0816 0914 0915 0916 1004 1011 1227 1231'.split(
-      ' ',
-    ),
-  ),
-});
+// 연도별 공식 평일 휴장일 데이터는 무의존성 단일 원천(`shared/quant/krx-holidays-data.ts`)에서 공유한다.
+export const calendarSource = KRX_HOLIDAYS_SOURCE_URL;
 
 // Keep the required dates even when the exchange notice itself is unavailable.
 // - 2027-01-04(연초 개장일) 및 2027-11-18(교육부 2025-06-01 확정 2028학년도 수능일)은 KRX 공식 시간 변경 공지가
-//   아직 발행되지 않았으므로 requiredNotices에만 등록하고 기본 sessions에는 포함하지 않는다(공지 미주입 시 Fail-Closed).
-const requiredNotices: readonly string[] = Object.freeze([
+//   아직 발행되지 않았으므로 KRX_REQUIRED_SESSION_NOTICE_DATES에만 등록하고 기본 sessions에는 포함하지 않는다(공지 미주입 시 Fail-Closed).
+/** 공식 정규장 시간 변경 공지 확인이 필수인 KRX 특별 개장일 목록(`YYYY-MM-DD`). */
+export const KRX_REQUIRED_SESSION_NOTICE_DATES: readonly string[] = Object.freeze([
   '2026-01-02',
   '2026-11-19',
   '2027-01-04',
   '2027-11-18',
 ]);
+const requiredNotices: readonly string[] = KRX_REQUIRED_SESSION_NOTICE_DATES;
 export const isoDay = (day: string) => day.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
 export const needsSessionNotice = (iso: string) => requiredNotices.includes(isoDay(iso));
 
@@ -251,8 +229,7 @@ export function isKrxTradingDay(day: string): boolean {
   if (!parsed) return false;
   if (!isCalendarSnapshotFresh(parsed.year)) return false;
   if (parsed.weekday < 1 || parsed.weekday > 5) return false;
-  const yearHolidays = INTERNAL_KRX_HOLIDAYS_BY_YEAR[parsed.year];
-  return Boolean(yearHolidays && !yearHolidays.has(parsed.mmdd));
+  return !hasKrxWeekdayHoliday(parsed.year, parsed.mmdd);
 }
 
 const MIN_OPERATIONAL_YEAR = KRX_OPERATIONAL_YEARS[0];
@@ -304,44 +281,30 @@ export function verifyCalendar(
 }
 
 /** 다년 과거 KRX 거래일 스냅샷 지원 연도 범위(2022~2027). */
-export const KRX_HISTORICAL_MIN_YEAR = 2022;
-export const KRX_HISTORICAL_MAX_YEAR = 2027;
-export const KRX_HISTORICAL_COVERED_YEARS = [2022, 2023, 2024, 2025, 2026, 2027] as const;
+export const KRX_HISTORICAL_MIN_YEAR = KRX_HOLIDAYS_MIN_YEAR;
+export const KRX_HISTORICAL_MAX_YEAR = KRX_HOLIDAYS_MAX_YEAR;
+export const KRX_HISTORICAL_COVERED_YEARS = KRX_HOLIDAYS_COVERED_YEARS;
 
 /** 다년 과거 KRX 휴장일 스냅샷 공식 출처·버전·결정론 SHA-256 해시. */
 export const historicalCalendarSource = calendarSource;
-export const KRX_HISTORICAL_CALENDAR_VERSION = 'krx-historical-holidays-2022-2027-v1';
-export const KRX_HISTORICAL_CALENDAR_SHA256 =
-  '0dd01e743417947a984465f16f25d1c77200021c7189c12a50fbba0ddc8f8216';
+export const KRX_HISTORICAL_CALENDAR_VERSION = KRX_HOLIDAYS_CALENDAR_VERSION;
+export const KRX_HISTORICAL_CALENDAR_SHA256 = KRX_HOLIDAYS_CALENDAR_SHA256;
 
 /**
- * 2022~2027 연도별 공식 KRX 평일 휴장일(MMDD) 스냅샷(내부 저장소와 분리된 방어적 복제본).
- * - 2022(14일, 246거래일): 설연휴, 3·1절, 20대 대선(0309), 어린이날, 8회 지선(0601), 현충일, 광복절, 추석연휴, 개천절, 한글날 대체공휴일(1010), 연말휴장일(1230)
- * - 2023(15일, 245거래일): 설연휴, 3·1절, 근로자의날, 어린이날, 부처님오신날 대체공휴일(0529), 현충일, 광복절, 추석연휴, 임시공휴일(1002), 개천절, 한글날, 성탄절, 연말휴장일(1229)
- * - 2024(18일, 244거래일): 신정, 설연휴, 3·1절, 22대 총선(0410), 근로자의날, 어린이날 대체공휴일(0506), 부처님오신날(0515), 현충일, 광복절, 추석연휴, 국군의날 임시공휴일(1001), 개천절, 한글날, 성탄절, 연말휴장일(1231)
- * - 2025(19일, 242거래일): 신정, 임시공휴일(0127), 설연휴, 3·1절 대체공휴일(0303), 근로자의날, 어린이날, 부처님오신날 대체공휴일(0506), 21대 대선(0603), 현충일, 광복절, 개천절, 추석연휴·대체공휴일(1006~1008), 한글날, 성탄절, 연말휴장일(1231)
- * - 2026(17일, 244거래일): 신정, 설연휴(0216~0218), 3·1절 대체공휴일(0302), 근로자의날, 어린이날, 부처님오신날 대체공휴일(0525), 9회 지선(0603), 제헌절(0717), 광복절 대체공휴일(0817), 추석연휴(0924~0925), 개천절 대체공휴일(1005), 한글날, 성탄절, 연말휴장일(1231)
- * - 2027(16일, 245거래일): 신정(0101), 설연휴·대체공휴일(0208~0209), 3·1절(0301), 노동절 대체공휴일(0503), 어린이날(0505), 부처님오신날(0513), 제헌절 대체공휴일(0719), 광복절 대체공휴일(0816), 추석연휴(0914~0916), 개천절 대체공휴일(1004), 한글날 대체공휴일(1011), 성탄절 대체공휴일(1227), 연말휴장일(1231)
+ * 2022~2027 연도별 공식 KRX 평일 휴장일(MMDD) 스냅샷(단일 원천으로부터 생성된 방어적 복제본).
+ * - 외부에서 강제 캐스팅으로 변이되어도 `shared/quant/krx-holidays-data.ts` 내부 비공개 저장소는 영향받지 않는다.
  */
 export const KRX_HISTORICAL_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySet<string>>> =
-  Object.freeze({
-    2022: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2022]),
-    2023: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2023]),
-    2024: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2024]),
-    2025: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2025]),
-    2026: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2026]),
-    2027: new Set(INTERNAL_KRX_HOLIDAYS_BY_YEAR[2027]),
-  });
+  createKrxHolidaysByYearMap();
 
 /** 지정 연도의 KRX 평일 휴장일(MMDD) 복제 Set을 반환한다(내부 저장소 불변성 보존). */
 export function getKrxHolidaysForYear(year: number): ReadonlySet<string> {
-  const internal = INTERNAL_KRX_HOLIDAYS_BY_YEAR[year];
-  return internal ? new Set(internal) : new Set();
+  return createKrxHolidaySetForYear(year);
 }
 
 /** 지정 연도가 2022~2027 공식 KRX 과거 휴장일 스냅샷 커버 범위인지 반환한다. */
 export function isHistoricalCalendarYearCovered(year: number): boolean {
-  return Number.isInteger(year) && year >= KRX_HISTORICAL_MIN_YEAR && year <= KRX_HISTORICAL_MAX_YEAR;
+  return isKrxHolidayCoveredYear(year);
 }
 
 /**
@@ -353,8 +316,7 @@ export function isKrxHistoricalTradingDay(day: string): boolean {
   if (!parsed) return false;
   if (!isHistoricalCalendarYearCovered(parsed.year)) return false;
   if (parsed.weekday < 1 || parsed.weekday > 5) return false;
-  const yearHolidays = INTERNAL_KRX_HOLIDAYS_BY_YEAR[parsed.year];
-  return Boolean(yearHolidays && !yearHolidays.has(parsed.mmdd));
+  return !hasKrxWeekdayHoliday(parsed.year, parsed.mmdd);
 }
 
 function areAllHistoricalYearsCovered(fromYear: number, toYear: number): boolean {

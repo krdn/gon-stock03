@@ -8,6 +8,7 @@
  */
 import { createHash } from 'node:crypto';
 import { roundToKrxTick } from './friction.ts';
+import { hasKrxWeekdayHoliday, isKrxHolidayCoveredYear } from './krx-holidays-data.ts';
 import type { OrderSide } from './types.ts';
 
 /** 기업행위 조정계수 도출·교차검증 표준 규칙 버전. */
@@ -81,34 +82,6 @@ const RESERVED_OR_LOCAL_TLDS: ReadonlySet<string> = new Set([
   'home',
   'lan',
 ]);
-
-/** 2022~2026 공식 KRX 평일 휴장일(MMDD) 무의존성 스냅샷 (`shared/krx-calendar.ts`와 1:1 패리티 검증). */
-const CORPORATE_ACTION_KRX_MIN_YEAR = 2022;
-const CORPORATE_ACTION_KRX_MAX_YEAR = 2026;
-const CORPORATE_ACTION_KRX_HOLIDAYS_BY_YEAR: Readonly<Record<number, ReadonlySet<string>>> =
-  Object.freeze({
-    2022: new Set(
-      '0131 0201 0202 0301 0309 0505 0601 0606 0815 0909 0912 1003 1010 1230'.split(' '),
-    ),
-    2023: new Set(
-      '0123 0124 0301 0501 0505 0529 0606 0815 0928 0929 1002 1003 1009 1225 1229'.split(' '),
-    ),
-    2024: new Set(
-      '0101 0209 0212 0301 0410 0501 0506 0515 0606 0815 0916 0917 0918 1001 1003 1009 1225 1231'.split(
-        ' ',
-      ),
-    ),
-    2025: new Set(
-      '0101 0127 0128 0129 0130 0303 0501 0505 0506 0603 0606 0815 1003 1006 1007 1008 1009 1225 1231'.split(
-        ' ',
-      ),
-    ),
-    2026: new Set(
-      '0101 0216 0217 0218 0302 0501 0505 0525 0603 0717 0817 0924 0925 1005 1009 1225 1231'.split(
-        ' ',
-      ),
-    ),
-  });
 
 /**
  * 호스트 로캘(`localeCompare`)과 무관한 UTF-16 코드유닛 결정론 문자열 비교기.
@@ -401,11 +374,15 @@ function gregorianDayOfWeek(year: number, month: number, day: number): number {
 }
 
 /**
- * 기업행위 `exDate`가 유효한 평일이자(2022~2026 커버 연도일 경우) 공식 KRX 개장 거래일인지 판정한다.
+ * 기업행위 `exDate`가 공식 KRX 휴장일 단일 원천(`shared/quant/krx-holidays-data.ts`, 2022~2027) 기준
+ * 유효한 KRX 개장 거래일인지 판정한다.
+ * - 비정상 날짜(`INVALID_DATE`), 주말(`WEEKEND`), 커버 연도(2022~2027) 밖의 미검증 연도(`UNCOVERED_YEAR`, 2028년 이후 포함 Fail-Closed),
+ *   해당 연도 KRX 평일 휴장일(`KRX_HOLIDAY`)을 모두 거부한다.
+ * @param rawDate 검사할 `YYYY-MM-DD` 또는 `YYYYMMDD` 날짜 문자열
  */
 export function checkCorporateActionKrxTradingDay(rawDate: string): {
   valid: boolean;
-  reason?: 'INVALID_DATE' | 'WEEKEND' | 'KRX_HOLIDAY';
+  reason?: 'INVALID_DATE' | 'WEEKEND' | 'KRX_HOLIDAY' | 'UNCOVERED_YEAR';
 } {
   let iso: string;
   try {
@@ -420,12 +397,12 @@ export function checkCorporateActionKrxTradingDay(rawDate: string): {
   if (dow === 0 || dow === 6) {
     return { valid: false, reason: 'WEEKEND' };
   }
-  if (year >= CORPORATE_ACTION_KRX_MIN_YEAR && year <= CORPORATE_ACTION_KRX_MAX_YEAR) {
-    const mmdd = `${iso.slice(5, 7)}${iso.slice(8, 10)}`;
-    const holidays = CORPORATE_ACTION_KRX_HOLIDAYS_BY_YEAR[year];
-    if (holidays?.has(mmdd)) {
-      return { valid: false, reason: 'KRX_HOLIDAY' };
-    }
+  if (!isKrxHolidayCoveredYear(year)) {
+    return { valid: false, reason: 'UNCOVERED_YEAR' };
+  }
+  const mmdd = `${iso.slice(5, 7)}${iso.slice(8, 10)}`;
+  if (hasKrxWeekdayHoliday(year, mmdd)) {
+    return { valid: false, reason: 'KRX_HOLIDAY' };
   }
   return { valid: true };
 }
