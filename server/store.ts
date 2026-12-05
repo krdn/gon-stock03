@@ -277,12 +277,37 @@ function isoTimestampToKstDay(iso: string | null | undefined): string | null {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date(ms));
 }
 
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      deepFreeze(value[i]);
+    }
+  } else {
+    for (const key of Object.keys(value)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return value;
+}
+
 export class Store {
   private db: DatabaseSync;
   readonly accountLease: AccountLeaseManager;
   private closed = false;
   private pendingRotationWarnings: string[] = [];
   private flushingRotationWarnings = false;
+  private commitGeneration = 0;
+  private pendingTxWorkspaceWrite = false;
+  private inManagedImmediateTx = false;
+  private workspaceCache: {
+    dataVersion: number;
+    commitGeneration: number;
+    state: State;
+  } | null = null;
   private checkStrategyStartup(contract?: StrategyContract) {
     const has = (name: string) => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
     const pinned = has('strategy_contract') && this.db.prepare('SELECT body FROM strategy_contract WHERE id=1').get()?.body;
@@ -555,7 +580,12 @@ export class Store {
     this.migrateLegacyPositionOwners();
     this.accountLease = new AccountLeaseManager(path, startup?.leaseOptions);
     const hadExistingWorkspace = Boolean(this.db.prepare('SELECT 1 FROM workspace WHERE id=1').get());
-    this.db.prepare('INSERT OR IGNORE INTO workspace VALUES (1, 1, ?)').run(JSON.stringify(initialState()));
+    const initWorkspaceRes = this.db
+      .prepare('INSERT OR IGNORE INTO workspace VALUES (1, 1, ?)')
+      .run(JSON.stringify(initialState()));
+    if (Number(initWorkspaceRes.changes ?? 0) > 0) {
+      this.recordCommittedWorkspaceWrite();
+    }
     const row = this.db.prepare('SELECT schema_version FROM workspace WHERE id=1').get();
     if (row?.schema_version !== 1) throw new Error('지원하지 않는 저장 형식입니다. 원본 DB를 보존하세요.');
     let autopilotWasArmed = false;
@@ -1437,6 +1467,7 @@ export class Store {
     }
     this.flushingRotationWarnings = true;
     const details = [...this.pendingRotationWarnings];
+    let mutatedWorkspace = false;
     try {
       this.db.exec('BEGIN IMMEDIATE');
       try {
@@ -1464,13 +1495,18 @@ export class Store {
             if (state.events.length > 200) state.events.length = 200;
             state.revision += 1;
             this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+            mutatedWorkspace = true;
           }
         }
         this.db.exec('COMMIT');
+        if (mutatedWorkspace) {
+          this.recordCommittedWorkspaceWrite();
+        }
         // 저장 트랜잭션이 실제로 COMMIT 성공한 뒤에만 대기열에서 제거하여 1차 flush 실패 시 유실 방지
         const committedSet = new Set(details);
         this.pendingRotationWarnings = this.pendingRotationWarnings.filter((item) => !committedSet.has(item));
       } catch {
+        this.workspaceCache = null;
         if (this.db.isTransaction) this.db.exec('ROLLBACK');
       }
     } catch {
@@ -1710,6 +1746,7 @@ export class Store {
       params.mutateState(state);
       state.revision += 1;
       this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+      this.markWorkspaceWrittenInTx();
       return true;
     });
   }
@@ -1748,7 +1785,10 @@ export class Store {
       const audit = JSON.parse(row.body as string) as PaperAudit;
       return paperEvent(audit, read.has(audit.id));
     });
-    return [...audits, ...this.read().events.filter(e => !/^KIS 모의 주문 (accepted|unknown|rejected)$/.test(e.title)).map(presentEvent)].sort((a, b) => b.time.localeCompare(a.time)).slice(0, 1000);
+    const workspaceEvents = this.db.isTransaction
+      ? this.readWorkspaceUncached().events
+      : structuredClone(this.getWorkspaceCachedRef().events);
+    return [...audits, ...workspaceEvents.filter(e => !/^KIS 모의 주문 (accepted|unknown|rejected)$/.test(e.title)).map(presentEvent)].sort((a, b) => b.time.localeCompare(a.time)).slice(0, 1000);
   }
   markPaperEventsRead(ids: string[]) {
     const mark = this.db.prepare('INSERT OR IGNORE INTO paper_event_read SELECT id FROM paper_audit WHERE id=?');
@@ -1795,27 +1835,42 @@ export class Store {
    */
   runInImmediateTx<T>(fn: () => T): T {
     if (this.db.isTransaction) {
+      const priorPendingWrite = this.pendingTxWorkspaceWrite;
       const sp = `sp_autopilot_${randomUUID().replaceAll('-', '')}`;
       this.db.exec(`SAVEPOINT ${sp}`);
       try {
         const out = fn();
         this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        if (!this.inManagedImmediateTx && this.pendingTxWorkspaceWrite) {
+          this.workspaceCache = null;
+        }
         return out;
       } catch (error) {
+        this.pendingTxWorkspaceWrite = priorPendingWrite;
+        this.workspaceCache = null;
         this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
         this.db.exec(`RELEASE SAVEPOINT ${sp}`);
         throw error;
       }
     }
+    this.pendingTxWorkspaceWrite = false;
+    this.inManagedImmediateTx = true;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const out = fn();
       this.db.exec('COMMIT');
+      if (this.pendingTxWorkspaceWrite) {
+        this.pendingTxWorkspaceWrite = false;
+        this.recordCommittedWorkspaceWrite();
+      }
       return out;
     } catch (error) {
+      this.pendingTxWorkspaceWrite = false;
+      this.workspaceCache = null;
       this.db.exec('ROLLBACK');
       throw error;
     } finally {
+      this.inManagedImmediateTx = false;
       this.flushPendingRotationWarnings();
     }
   }
@@ -5352,6 +5407,7 @@ export class Store {
     journalText: string;
     createdAt: string;
   }): { inserted: boolean; record: PaperAutopilotDailyClose } {
+    let mutatedWorkspace = false;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.autopilotDailyClose(params.account, params.day);
@@ -5372,6 +5428,7 @@ export class Store {
         });
         state.revision += 1;
         this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+        mutatedWorkspace = true;
         journalId = deterministicJournalId;
       }
       const validated = paperAutopilotDailyCloseSchema.parse({
@@ -5382,8 +5439,12 @@ export class Store {
         .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
         .run(params.account, params.day, JSON.stringify(validated), params.createdAt);
       this.db.exec('COMMIT');
+      if (mutatedWorkspace) {
+        this.recordCommittedWorkspaceWrite();
+      }
       return { inserted: true, record: validated };
     } catch (error) {
+      this.workspaceCache = null;
       this.db.exec('ROLLBACK');
       throw error;
     }
@@ -5421,18 +5482,15 @@ export class Store {
     const fromRemoved = parseMasterBody(removedRow?.body);
     if (fromRemoved) return fromRemoved;
 
-    const wsRow = this.db.prepare('SELECT body FROM workspace WHERE id = 1').get() as
-      | { body?: unknown }
-      | undefined;
-    if (typeof wsRow?.body === 'string') {
-      try {
-        const state = JSON.parse(wsRow.body) as Partial<State>;
-        const inst = state.instruments?.find((i) => i.code === cleanCode);
-        if (inst?.market === 'ETF') return 'etf';
-        if (inst?.market === 'KOSPI' || inst?.market === 'KOSDAQ') return 'stock';
-      } catch {
-        // 워크스페이스 파싱 실패 무시
-      }
+    try {
+      const state = this.db.isTransaction
+        ? this.readWorkspaceUncached()
+        : this.getWorkspaceCachedRef();
+      const inst = state.instruments?.find((i) => i.code === cleanCode);
+      if (inst?.market === 'ETF') return 'etf';
+      if (inst?.market === 'KOSPI' || inst?.market === 'KOSDAQ') return 'stock';
+    } catch {
+      // 워크스페이스 파싱 실패 무시
     }
 
     return 'unknown';
@@ -7116,10 +7174,59 @@ export class Store {
     return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
   }
 
-  read(): State {
-    this.flushPendingRotationWarnings();
+  private readDataVersion(): number {
+    const row = this.db.prepare('PRAGMA data_version').get() as
+      | { data_version?: unknown }
+      | undefined;
+    return Number(row?.data_version ?? 0);
+  }
+  private readWorkspaceUncached(): State {
     const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
     return JSON.parse(row!.body as string) as State;
+  }
+  private markWorkspaceWrittenInTx(): void {
+    this.pendingTxWorkspaceWrite = true;
+    this.workspaceCache = null;
+  }
+  private recordCommittedWorkspaceWrite(): void {
+    this.commitGeneration += 1;
+    this.workspaceCache = null;
+  }
+  /**
+   * `PRAGMA data_version`(외부 커넥션·프로세스 쓰기 감지)과 로컬 `commitGeneration`(동일 커넥션 COMMIT 세대)을
+   * 결합해 동결(`Object.freeze`)된 캐시 원본 `State`를 반환한다. 트랜잭션 내부에서는 항상 캐시를 우회한다.
+   */
+  private getWorkspaceCachedRef(): State {
+    if (this.db.isTransaction) {
+      return this.readWorkspaceUncached();
+    }
+    const dataVersionBefore = this.readDataVersion();
+    if (
+      this.workspaceCache !== null &&
+      this.workspaceCache.dataVersion === dataVersionBefore &&
+      this.workspaceCache.commitGeneration === this.commitGeneration
+    ) {
+      return this.workspaceCache.state;
+    }
+    const parsed = deepFreeze(this.readWorkspaceUncached());
+    const dataVersionAfter = this.readDataVersion();
+    if (dataVersionBefore === dataVersionAfter) {
+      this.workspaceCache = {
+        dataVersion: dataVersionBefore,
+        commitGeneration: this.commitGeneration,
+        state: parsed,
+      };
+    } else {
+      this.workspaceCache = null;
+    }
+    return parsed;
+  }
+  read(): State {
+    this.flushPendingRotationWarnings();
+    if (this.db.isTransaction) {
+      return this.readWorkspaceUncached();
+    }
+    return structuredClone(this.getWorkspaceCachedRef());
   }
   update<T>(fn: (state: State) => T): T {
     if (!this.db.isTransaction) {
@@ -7131,6 +7238,7 @@ export class Store {
       const result = fn(state);
       state.revision += 1;
       this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
+      this.markWorkspaceWrittenInTx();
       return result;
     });
   }
@@ -7179,6 +7287,7 @@ export class Store {
   close(options?: { preserveHeldLeases?: boolean }): void {
     if (this.closed) return;
     this.closed = true;
+    this.workspaceCache = null;
     this.accountLease.close(options);
     this.db.close();
   }
