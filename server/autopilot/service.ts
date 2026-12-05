@@ -68,6 +68,7 @@ import {
 import {
   buildAutopilotSignalBook,
   loadConfirmedPriorBars,
+  mergeHoldingsForReclamp,
   reclampSignalBook,
   type PromotedStudioCandidateInput,
 } from './signal-book.ts';
@@ -379,6 +380,11 @@ export class PaperAutopilot {
     revision: 1,
     policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
   };
+  /** M3: 위험 한도 변경 및 SignalBook 재클램프 세대 추적용 단조 증가 카운터. */
+  private riskRevision = 0;
+  private lastObservedRiskLimits: { maxOrder: number; maxPosition: number; dailyLoss: number } | null = null;
+  private pendingRiskReclampRevision: number | null = null;
+  private pendingRiskReclampReason: string | null = null;
 
   constructor(options: PaperAutopilotOptions) {
     this.store = options.store;
@@ -2430,19 +2436,48 @@ export class PaperAutopilot {
   }
 
   /**
+   * 저장소의 현재 전역 위험 한도(`maxOrder`, `maxPosition`, `dailyLoss`)를 점검해
+   * 직전 관측과 달라졌으면 `riskRevision`을 단조 증가시키고 최신 세대를 반환한다(M3).
+   */
+  private syncRiskRevisionFromStore(): number {
+    const risk = this.store.read().risk;
+    const prev = this.lastObservedRiskLimits;
+    if (
+      prev !== null &&
+      (prev.maxOrder !== risk.maxOrder ||
+        prev.maxPosition !== risk.maxPosition ||
+        prev.dailyLoss !== risk.dailyLoss)
+    ) {
+      ++this.riskRevision;
+    }
+    this.lastObservedRiskLimits = {
+      maxOrder: risk.maxOrder,
+      maxPosition: risk.maxPosition,
+      dailyLoss: risk.dailyLoss,
+    };
+    return this.riskRevision;
+  }
+
+  /**
+   * 위험 한도 변경 후 SignalBook 재클램프 저장 실패로 신규 진입이 Fail-Closed 보류 중인지 반환한다.
+   */
+  isRiskReclampPending(): boolean {
+    return this.pendingRiskReclampRevision !== null;
+  }
+
+  /**
    * 정책 또는 전역 위험 한도(`maxPositionAmount`, `maxOrderAmount`, `minCashReservePct`, `maxPositions` 등) 변경 시
    * 이미 생성된 당일 `SignalBook`의 종목별 `exposureRoom`·`allocatedBudget`을 `allocateSignalBookBudgets` 공통 로직으로 재산출한다.
-   * - 신규 스냅샷은 업종·ETF 기초자산 합산 노출을 반영해 양방향 재클램프(상향 시 원본 배정 예산 이하)를 수행한다.
-   * - 스냅샷 메타가 없는 구 스냅샷·잔고 미확정 상태는 하향 클램프만 허용한다(Fail-Closed).
+   * - M1·M4: 로컬 포지션과 계좌 잔고를 `mergeHoldingsForReclamp`로 보수 병합하고 `currentPrice → prevClose → avgPrice` 평가단가를 통일한다.
+   * - M2: 구·신 스냅샷 무관하게 보유 ETF 구성비 신뢰성을 검증한다.
    */
-  private reclampSignalBookForPolicy(
+  private buildReclampOptions(
     account: string,
     day: string,
+    existingBook: PaperAutopilotSignalBook,
     policy: PaperAutopilotPolicy,
-    nowIso: string,
-  ): void {
-    const existing = this.store.autopilotSignalBook(account, day);
-    if (!existing) return;
+    connectionOverride?: ConnectionState,
+  ) {
     const state = this.store.read();
     const master = this.store.masterData();
     const masterMap = new Map(master.instruments.map((i) => [i.code, i]));
@@ -2457,49 +2492,223 @@ export class PaperAutopilot {
     const resolveSector = (code: string): string | undefined =>
       masterMap.get(code)?.sector ?? seedMap.get(code)?.sector;
 
-    const heldPositions = this.store.autopilotPositions(account);
-    const connBalance = this.kis.connection().balance;
-    const holdingsByCode = new Map<string, { code: string; value: number; kind: 'stock' | 'etf' }>();
-    for (const pos of heldPositions) {
-      if (pos.qty <= 0) continue;
-      const refPrice = pos.currentPrice ?? pos.averagePrice;
-      holdingsByCode.set(pos.code, {
-        code: pos.code,
-        value: Math.max(0, Math.floor(pos.qty * refPrice)),
-        kind: pos.kind,
-      });
+    const candidateLastClose = new Map<string, number>();
+    for (const cand of existingBook.candidates) {
+      if (Number.isFinite(cand.lastClose) && cand.lastClose > 0) {
+        candidateLastClose.set(cand.code, cand.lastClose);
+      }
     }
-    for (const pos of connBalance?.positions ?? []) {
-      if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code) || holdingsByCode.has(pos.code)) continue;
-      const refPrice = pos.price ?? pos.average;
-      holdingsByCode.set(pos.code, {
-        code: pos.code,
-        value: Math.max(0, Math.floor(pos.qty * refPrice)),
-        kind: resolveKind(pos.code),
-      });
-    }
+    let cachedPriorBars: Map<string, { close: number }[]> | null = null;
+    const resolvePrevClose = (code: string): number | undefined => {
+      const fromBook = candidateLastClose.get(code);
+      if (fromBook !== undefined) return fromBook;
+      if (cachedPriorBars === null) {
+        cachedPriorBars = loadConfirmedPriorBars(this.store, day.replaceAll('-', ''));
+      }
+      return cachedPriorBars.get(code)?.at(-1)?.close;
+    };
 
-    const nextBook = reclampSignalBook(existing.book, {
+    const heldPositions = this.store.autopilotPositions(account);
+    const conn = connectionOverride ?? this.kis.connection();
+    const connBalance = conn.balance;
+    const accountBalanceConfirmed =
+      connBalance !== undefined && conn.status.complete && conn.status.phase === 'ready';
+    const holdings = mergeHoldingsForReclamp({
+      localPositions: heldPositions,
+      accountPositions: connBalance?.positions,
+      accountBalanceConfirmed,
+      resolveKind,
+      resolvePrevClose,
+    });
+
+    return {
       policy,
       risk: state.risk,
-      holdings: [...holdingsByCode.values()],
+      holdings,
       totalEquity: connBalance?.totalEquity ?? null,
       availableCash: connBalance?.cash ?? null,
       resolveSector,
-    });
+      resolveKind,
+    };
+  }
+
+  private reclampSignalBookForPolicy(
+    account: string,
+    day: string,
+    policy: PaperAutopilotPolicy,
+    nowIso: string,
+  ): void {
+    const existing = this.store.autopilotSignalBook(account, day);
+    if (!existing) return;
+    const nextBook = reclampSignalBook(
+      existing.book,
+      this.buildReclampOptions(account, day, existing.book, policy),
+    );
     this.store.saveAutopilotSignalBook(account, day, existing.inputsHash, nextBook, nowIso);
   }
 
   /**
+   * M3: `arm`/`roll`에서 비동기 `buildAutopilotSignalBook` 완료 직후 저장 직전까지
+   * 최신 위험 한도·`riskRevision`을 검사·동기 재클램프(최대 3회)하고 일치 구간에서만 커밋해
+   * 선행 완료된 `onRiskUpdated` 결과를 절대 덮어쓰지 않는다.
+   */
+  private commitSignalBookWithRiskGuard(params: {
+    account: string;
+    day: string;
+    candidateBook: PaperAutopilotSignalBook;
+    buildPolicy: PaperAutopilotPolicy;
+    buildStartRiskRev: number;
+    connection: ConnectionState;
+    nowIso: string;
+  }): PaperAutopilotSignalBook {
+    const MAX_COMMIT_ATTEMPTS = 3;
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+      const currentRiskRev = this.syncRiskRevisionFromStore();
+      const latestCfg = this.store.autopilotConfig();
+      const latestExisting = this.store.autopilotSignalBook(params.account, params.day);
+      const policyChanged =
+        latestCfg.policy.maxOrderAmount !== params.buildPolicy.maxOrderAmount ||
+        latestCfg.policy.maxPositionAmount !== params.buildPolicy.maxPositionAmount ||
+        latestCfg.policy.maxPositions !== params.buildPolicy.maxPositions ||
+        latestCfg.policy.minCashReservePct !== params.buildPolicy.minCashReservePct;
+      const riskChanged = currentRiskRev !== params.buildStartRiskRev;
+
+      const bookToSave =
+        riskChanged || policyChanged
+          ? reclampSignalBook(
+              params.candidateBook,
+              this.buildReclampOptions(
+                params.account,
+                params.day,
+                params.candidateBook,
+                latestCfg.policy,
+                params.connection,
+              ),
+            )
+          : params.candidateBook;
+
+      const canReuseExisting =
+        !riskChanged &&
+        !policyChanged &&
+        this.pendingRiskReclampRevision === null &&
+        latestExisting !== null &&
+        latestExisting.inputsHash === bookToSave.inputsHash;
+
+      try {
+        if (!canReuseExisting) {
+          this.store.saveAutopilotSignalBook(
+            params.account,
+            params.day,
+            bookToSave.inputsHash,
+            bookToSave,
+            params.nowIso,
+          );
+        }
+      } catch (err) {
+        lastError = err;
+        continue;
+      }
+
+      const postSaveRiskRev = this.syncRiskRevisionFromStore();
+      if (postSaveRiskRev === currentRiskRev) {
+        if (this.pendingRiskReclampRevision !== null && this.pendingRiskReclampRevision <= currentRiskRev) {
+          this.pendingRiskReclampRevision = null;
+          this.pendingRiskReclampReason = null;
+        }
+        return canReuseExisting && latestExisting ? latestExisting.book : bookToSave;
+      }
+      // 저장 도중 동시 위험 변경 발생 → 최신 세대로 재클램프 후 재시도
+    }
+
+    const failedRev = this.syncRiskRevisionFromStore();
+    this.pendingRiskReclampRevision = failedRev;
+    this.pendingRiskReclampReason =
+      lastError instanceof Error
+        ? lastError.message
+        : 'SignalBook 저장 중 위험 한도 경합 또는 저장 실패로 신규 진입을 보류합니다.';
+    throw lastError ?? new Error(this.pendingRiskReclampReason);
+  }
+
+  /**
+   * M3: 신규 매수 진입 직전에 위험 한도 재클램프 보류 상태(또는 미반영 위험 한도 변경)를 확인한다.
+   * 최신 한도로 재클램프 저장이 성공하면 보류를 해제하고 `true`를 반환하며,
+   * 저장이 여전히 실패하면 보류 상태를 유지하고 `false`를 반환해 구 예산 진입을 Fail-Closed 차단한다.
+   */
+  private ensureRiskReclampCurrentOrBlock(account: string, day: string): boolean {
+    const revBefore = this.riskRevision;
+    const currentRev = this.syncRiskRevisionFromStore();
+    if (currentRev !== revBefore && this.pendingRiskReclampRevision === null) {
+      this.pendingRiskReclampRevision = currentRev;
+      this.pendingRiskReclampReason = '전역 위험 한도 변경 감지 · SignalBook 재클램프 대기';
+    }
+    if (this.pendingRiskReclampRevision === null) {
+      return true;
+    }
+    try {
+      const cfg = this.store.autopilotConfig();
+      this.reclampSignalBookForPolicy(account, day, cfg.policy, new Date(this.now()).toISOString());
+      const postRev = this.syncRiskRevisionFromStore();
+      if (postRev === currentRev && this.pendingRiskReclampRevision <= postRev) {
+        this.pendingRiskReclampRevision = null;
+        this.pendingRiskReclampReason = null;
+        return true;
+      }
+      this.pendingRiskReclampRevision = postRev;
+      return false;
+    } catch (err) {
+      this.pendingRiskReclampReason =
+        err instanceof Error ? err.message : 'SignalBook 재클램프 복구 저장 실패';
+      return false;
+    }
+  }
+
+  /**
    * 전역 위험 한도(`POST /api/risk`의 `maxOrder`, `maxPosition` 등) 변경 시
-   * 당일 `SignalBook` 배분 한도를 현재 정책·위험 한도 기준으로 재클램프한다.
+   * 단조 증가 `riskRevision`을 갱신하고 제한 재시도(최대 3회)로 당일 `SignalBook`을 재클램프 저장한다.
+   * 저장이 계속 실패하면 Fail-Closed 신규 진입 보류 상태(`pendingRiskReclampRevision`)를 설정한 뒤 예외를 전파한다(M3).
    */
   onRiskUpdated(): void {
     if (this.dedicatedRun || !this.kis.configured()) return;
-    const cfg = this.store.autopilotConfig();
-    const account = this.accountKey();
-    const nowMs = this.now();
-    this.reclampSignalBookForPolicy(account, seoulDay(nowMs), cfg.policy, new Date(nowMs).toISOString());
+    ++this.riskRevision;
+    const latestRisk = this.store.read().risk;
+    this.lastObservedRiskLimits = {
+      maxOrder: latestRisk.maxOrder,
+      maxPosition: latestRisk.maxPosition,
+      dailyLoss: latestRisk.dailyLoss,
+    };
+    const targetRev = this.riskRevision;
+    const MAX_RETRY = 3;
+    let lastError: unknown = null;
+
+    for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
+      try {
+        const cfg = this.store.autopilotConfig();
+        const account = this.accountKey();
+        const nowMs = this.now();
+        this.reclampSignalBookForPolicy(
+          account,
+          seoulDay(nowMs),
+          cfg.policy,
+          new Date(nowMs).toISOString(),
+        );
+        const postRev = this.syncRiskRevisionFromStore();
+        if (postRev === targetRev) {
+          if (this.pendingRiskReclampRevision !== null && this.pendingRiskReclampRevision <= targetRev) {
+            this.pendingRiskReclampRevision = null;
+            this.pendingRiskReclampReason = null;
+          }
+          return;
+        }
+      } catch (err) {
+        lastError = err;
+      }
+    }
+
+    this.pendingRiskReclampRevision = Math.max(targetRev, this.riskRevision);
+    this.pendingRiskReclampReason =
+      lastError instanceof Error ? lastError.message : '위험 한도 변경 후 SignalBook 재클램프 저장 실패';
+    throw lastError ?? new Error(this.pendingRiskReclampReason);
   }
 
   /**
@@ -2562,7 +2771,24 @@ export class PaperAutopilot {
             preserveAllTracking: true,
           });
         }
-        this.reclampSignalBookForPolicy(account, day, updated.policy, nowIso);
+        try {
+          this.reclampSignalBookForPolicy(account, day, updated.policy, nowIso);
+          const postPolicyRiskRev = this.syncRiskRevisionFromStore();
+          if (
+            this.pendingRiskReclampRevision !== null &&
+            this.pendingRiskReclampRevision <= postPolicyRiskRev
+          ) {
+            this.pendingRiskReclampRevision = null;
+            this.pendingRiskReclampReason = null;
+          }
+        } catch (reclampErr) {
+          this.pendingRiskReclampRevision = ++this.riskRevision;
+          this.pendingRiskReclampReason =
+            reclampErr instanceof Error
+              ? reclampErr.message
+              : '정책 변경 후 SignalBook 재클램프 저장 실패';
+          throw reclampErr;
+        }
       }
       this.recordEvent(
         'info',
@@ -2937,7 +3163,7 @@ export class PaperAutopilot {
         ? (this.readPromotedStudioCandidates?.() ?? [])
         : [];
 
-      const existingBook = this.store.autopilotSignalBook(account, day);
+      const buildStartRiskRev = this.syncRiskRevisionFromStore();
       const freshBook = await buildAutopilotSignalBook({
         store: this.store,
         kis: this.kis,
@@ -2953,13 +3179,15 @@ export class PaperAutopilot {
       const afterBookCancelled = this.abortCancelledArmIfNeeded(myGen);
       if (afterBookCancelled) return afterBookCancelled;
 
-      const bookToUse =
-        existingBook && existingBook.inputsHash === freshBook.inputsHash
-          ? existingBook.book
-          : freshBook;
-      if (!existingBook || existingBook.inputsHash !== freshBook.inputsHash) {
-        this.store.saveAutopilotSignalBook(account, day, freshBook.inputsHash, freshBook, armIso);
-      }
+      const bookToUse = this.commitSignalBookWithRiskGuard({
+        account,
+        day,
+        candidateBook: freshBook,
+        buildPolicy: latestCfg.policy,
+        buildStartRiskRev,
+        connection: refreshed.connection,
+        nowIso: armIso,
+      });
 
       this.syncPositionsFromConnection(refreshed.connection, day, {
         isInitialArm: true,
@@ -3589,6 +3817,7 @@ export class PaperAutopilot {
     const promoted = cfg.policy.useStudioCandidates
       ? (this.readPromotedStudioCandidates?.() ?? [])
       : [];
+    const rollBuildStartRiskRev = this.syncRiskRevisionFromStore();
     const freshBook = await buildAutopilotSignalBook({
       store: this.store,
       kis: this.kis,
@@ -3602,7 +3831,15 @@ export class PaperAutopilot {
     });
     if (!this.armed || expectedGen !== this.armGeneration) return;
 
-    this.store.saveAutopilotSignalBook(account, day, freshBook.inputsHash, freshBook, nowIso);
+    this.commitSignalBookWithRiskGuard({
+      account,
+      day,
+      candidateBook: freshBook,
+      buildPolicy: cfg.policy,
+      buildStartRiskRev: rollBuildStartRiskRev,
+      connection: refreshed.connection,
+      nowIso,
+    });
     this.syncPositionsFromConnection(refreshed.connection, day, {
       brokerOrders: refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
       rangeMeta: refreshed.autopilotRangeMeta,
@@ -4196,6 +4433,7 @@ export class PaperAutopilot {
     // 2) 신규 매수는 오직 신선한 WS 시세(freshWs === true) 및 비-protective_only 상태에서만 허용!
     if (!freshWs || this.protectiveOnlyLatch || this.kis.isCircuitBreakerActive()) return;
     if (heldPos && !heldPos.managedByAutopilot) return;
+    if (!this.ensureRiskReclampCurrentOrBlock(account, day)) return;
 
     const book = this.store.autopilotSignalBook(account, day)?.book ?? null;
     const cand = book?.candidates.find((c) => c.code === tick.code);
@@ -4278,6 +4516,21 @@ export class PaperAutopilot {
 
     const cfg = this.store.autopilotConfig();
     const plannedRevision = cfg.revision;
+    if (!this.ensureRiskReclampCurrentOrBlock(account, day)) {
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: 'RISK_RECLAMP_PENDING',
+        title: `위험 한도 재클램프 보류 신규 매수 차단 (${code})`,
+        detail:
+          this.pendingRiskReclampReason ??
+          '위험 한도 변경 후 SignalBook 재클램프 저장이 완료되지 않아 신규 매수를 보류합니다.',
+      });
+      return;
+    }
+    const plannedRiskRevision = this.syncRiskRevisionFromStore();
     this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked || this.store.isAccountLossLatched(account, day)) return;
@@ -4508,6 +4761,12 @@ export class PaperAutopilot {
           const latestCfg = this.store.autopilotConfig();
           if (latestCfg.policy.executionMode !== 'live_paper' || latestCfg.revision !== plannedRevision) {
             throw new KisNotSent('주문 준비 중 정책 리비전 변경 또는 shadow 전환으로 신규 매수를 미전송 종결합니다.');
+          }
+          if (
+            this.pendingRiskReclampRevision !== null ||
+            this.syncRiskRevisionFromStore() !== plannedRiskRevision
+          ) {
+            throw new KisNotSent('주문 준비 중 위험 한도 변경 또는 재클램프 보류로 신규 매수를 미전송 종결합니다.');
           }
           const latestTick = this.realtime.autopilotTick(code);
           if (!latestTick || checkNow - latestTick.time + waitMs > 5_000) {

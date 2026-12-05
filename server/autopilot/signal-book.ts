@@ -108,6 +108,81 @@ function evaluateSafeRule(
   }
 }
 
+const ETF_WEIGHT_SUM_MIN = 0.995;
+const ETF_WEIGHT_SUM_MAX = 1.005;
+
+/**
+ * 봉 날짜 문자열(`YYYYMMDD` 또는 `YYYY-MM-DD`)을 엄격히 검증해 실존 달력 날짜의
+ * 정규 8자리(`YYYYMMDD`)로 변환한다. 비정상·허구 날짜(예: `20260230`)는 `null`을 반환한다.
+ */
+export function normalizeCanonicalBarDate(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  let iso: string;
+  let compact: string;
+  if (/^\d{8}$/.test(trimmed)) {
+    compact = trimmed;
+    iso = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`;
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    iso = trimmed;
+    compact = trimmed.replaceAll('-', '');
+  } else {
+    return null;
+  }
+  const parsed = new Date(`${iso}T00:00:00Z`);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== iso) {
+    return null;
+  }
+  return compact;
+}
+
+/**
+ * 확정 일봉 시계열의 날짜를 canonical `YYYYMMDD`로 정규화·검증하고,
+ * 기준일(`beforeDayCompact`) 이후 미래 봉 배제, 동일 날짜 완전 중복 제거,
+ * 동일 날짜 상이 OHLCV 충돌 시 Fail-Closed 전체 거부(`[]`) 후 시간순 정렬한다.
+ */
+function sanitizeConfirmedBars(
+  bars: readonly StoredBar[],
+  beforeDayCompact?: string,
+): { ok: true; bars: StoredBar[] } | { ok: false; conflictDate: string } {
+  const cutoff = beforeDayCompact ? normalizeCanonicalBarDate(beforeDayCompact) : null;
+  const byDate = new Map<string, StoredBar>();
+  for (const bar of bars) {
+    const canonicalDate = normalizeCanonicalBarDate(bar.date);
+    if (!canonicalDate) continue;
+    if (cutoff !== null && canonicalDate >= cutoff) continue;
+    if (
+      !Number.isFinite(bar.open) ||
+      !Number.isFinite(bar.high) ||
+      !Number.isFinite(bar.low) ||
+      !Number.isFinite(bar.close) ||
+      !Number.isFinite(bar.volume) ||
+      bar.close <= 0 ||
+      bar.high < bar.low ||
+      bar.low <= 0 ||
+      bar.volume < 0
+    ) {
+      continue;
+    }
+    const existing = byDate.get(canonicalDate);
+    if (existing) {
+      const sameOhlcv =
+        existing.open === bar.open &&
+        existing.high === bar.high &&
+        existing.low === bar.low &&
+        existing.close === bar.close &&
+        existing.volume === bar.volume;
+      if (!sameOhlcv) {
+        return { ok: false, conflictDate: canonicalDate };
+      }
+      continue;
+    }
+    byDate.set(canonicalDate, bar.date === canonicalDate ? bar : { ...bar, date: canonicalDate });
+  }
+  const sorted = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return { ok: true, bars: sorted };
+}
+
 function shouldReplacePriorBars(
   existing: readonly StoredBar[] | undefined,
   candidate: readonly StoredBar[],
@@ -125,20 +200,21 @@ function shouldReplacePriorBars(
 /**
  * 종목별 직전 거래일 확정 일봉(`bar.date < dayCompact`)을 수집한다.
  * 장 시작(09:00) 이후 중도 가동 시에도 당일 미확정 봉을 배제하고 직전 거래일 확정 일봉만 결정론적으로 사용한다.
- * 서로 다른 저장원(`morningBars` vs `dailyRun`)이 존재할 때는 마지막 확정 거래일이 더 최신인 시계열을 우선 선택하며,
+ * 두 저장원(`morningBars`, `dailyRun`) 입구에서 날짜를 `YYYYMMDD`로 정규화·검증하고 동일 날짜 OHLCV 충돌 시 거부한다.
+ * 서로 다른 저장원이 존재할 때는 마지막 확정 거래일이 더 최신인 시계열을 우선 선택하며,
  * 최신 거래일이 동일한 경우에만 더 긴 시계열을 선택한다.
  */
 export function loadConfirmedPriorBars(store: Store, dayCompact: string): Map<string, StoredBar[]> {
+  const canonicalDay = normalizeCanonicalBarDate(dayCompact) ?? dayCompact.replaceAll('-', '');
   const result = new Map<string, StoredBar[]>();
   const farFutureCutoff = '9999-12-31T23:59:59.999Z';
-  const morningBars = store.morningRecentBars(addDays(dayCompact, -380), dayCompact, farFutureCutoff);
+  const morningBars = store.morningRecentBars(addDays(canonicalDay, -380), canonicalDay, farFutureCutoff);
   for (const [code, bars] of morningBars) {
     if (!/^\d{6}$/.test(code)) continue;
-    const filtered = bars
-      .filter((b) => b.date < dayCompact && b.close > 0 && b.high >= b.low && b.low > 0 && b.volume >= 0)
-      .sort((a, b) => a.date.localeCompare(b.date));
-    if (shouldReplacePriorBars(result.get(code), filtered)) {
-      result.set(code, filtered);
+    const sanitized = sanitizeConfirmedBars(bars, canonicalDay);
+    if (!sanitized.ok) continue;
+    if (shouldReplacePriorBars(result.get(code), sanitized.bars)) {
+      result.set(code, sanitized.bars);
     }
   }
 
@@ -156,12 +232,10 @@ export function loadConfirmedPriorBars(store: Store, dayCompact: string): Map<st
 
   for (const run of runs) {
     const existing = result.get(run.code);
-    const bars = store
-      .dailyBars(run.id)
-      .filter((b) => b.date < dayCompact && b.close > 0 && b.high >= b.low && b.low > 0 && b.volume >= 0)
-      .sort((a, b) => a.date.localeCompare(b.date));
-    if (shouldReplacePriorBars(existing, bars)) {
-      result.set(run.code, bars);
+    const sanitized = sanitizeConfirmedBars(store.dailyBars(run.id), canonicalDay);
+    if (!sanitized.ok) continue;
+    if (shouldReplacePriorBars(existing, sanitized.bars)) {
+      result.set(run.code, sanitized.bars);
     }
   }
   return result;
@@ -283,8 +357,8 @@ export interface AlignedPortfolioLegsFailure {
 }
 
 /**
- * 다종목 포트폴리오 레그를 `bar.date` 교집합(inner join, 오름차순 정렬)으로 정렬한다.
- * 교집합 길이가 `minBars` 미만이면 해당 포트폴리오 신호 제외 사유를 반환한다.
+ * 다종목 포트폴리오 레그를 canonical `YYYYMMDD` 기준 날짜 교집합(inner join, 오름차순 정렬)으로 정렬한다.
+ * 동일 날짜에 상이한 OHLCV 충돌이 감지되거나 교집합 길이가 `minBars` 미만이면 제외 사유를 반환한다.
  */
 export function alignPortfolioLegsByDate(
   legs: readonly { code: string; bars: readonly StoredBar[] }[],
@@ -298,13 +372,23 @@ export function alignPortfolioLegsByDate(
       reason: '포트폴리오 레그 시계열 없음',
     };
   }
-  const legMaps = legs.map((leg) => {
+  const legMaps: Map<string, StoredBar>[] = [];
+  for (const leg of legs) {
+    const sanitized = sanitizeConfirmedBars(leg.bars);
+    if (!sanitized.ok) {
+      return {
+        ok: false,
+        commonCount: 0,
+        minBars,
+        reason: `포트폴리오 레그(${leg.code}) 동일 거래일(${sanitized.conflictDate}) OHLCV 충돌 감지`,
+      };
+    }
     const byDate = new Map<string, StoredBar>();
-    for (const bar of leg.bars) {
+    for (const bar of sanitized.bars) {
       byDate.set(bar.date, bar);
     }
-    return byDate;
-  });
+    legMaps.push(byDate);
+  }
   const commonDates = [...legMaps[0].keys()]
     .filter((date) => legMaps.every((m) => m.has(date)))
     .sort((a, b) => a.localeCompare(b));
@@ -426,6 +510,145 @@ export interface SignalBookAllocationHolding {
   code: string;
   value: number;
   kind?: 'stock' | 'etf';
+  /**
+   * `reclamp` 시점 실제 계좌 보유로 확인되어 신규 포지션 슬롯 차감을 면제할지 여부.
+   * 미지정 시 `true`(확정 보유 목록 직접 전달), 잔고 불확실·매도 완료 불일치 시 `false`로 보수 처리한다.
+   */
+  slotExempt?: boolean;
+}
+
+/**
+ * 보유 포지션 평가단가를 `buildAutopilotSignalBook`과 `reclampSignalBookForPolicy`에서
+ * 동일한 우선순위(`currentPrice → prevClose → avgPrice`, 유한 양수만 채택)로 결정한다.
+ */
+export function resolvePositionValuationPrice(input: {
+  currentPrice?: number | null;
+  prevClose?: number | null;
+  avgPrice?: number | null;
+}): number {
+  for (const candidate of [input.currentPrice, input.prevClose, input.avgPrice]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
+  }
+  return 0;
+}
+
+export interface MergeHoldingsForReclampInput {
+  localPositions: readonly {
+    code: string;
+    qty: number;
+    kind: 'stock' | 'etf';
+    currentPrice?: number | null;
+    averagePrice?: number | null;
+    updatedAt?: string;
+  }[];
+  accountPositions?: readonly {
+    code: string;
+    qty: number;
+    price?: number | null;
+    average?: number | null;
+  }[];
+  /** 계좌 잔고 스냅샷이 정상·완전 조회되었는지 여부. */
+  accountBalanceConfirmed: boolean;
+  resolveKind: (code: string) => 'stock' | 'etf';
+  resolvePrevClose: (code: string) => number | null | undefined;
+}
+
+/**
+ * `reclamp` 시 로컬 포지션 원장과 계좌 잔고 포지션을 보수적(Fail-Closed)으로 병합한다.
+ * - 동일 종목의 두 관측이 다르면 노출 과소평가를 막기 위해 더 큰 평가액(`Math.max(localValue, accountValue)`)을 채택한다.
+ * - 평가단가는 `build`와 동일하게 `currentPrice → prevClose → avgPrice` 우선순위를 공유한다.
+ * - `maxPositions` 점유 수에는 두 관측의 합집합을 사용하되, 신규 포지션 슬롯 면제(`slotExempt`)는
+ *   계좌 잔고가 확정되고 실제 계좌 보유 수량이 양수인 종목에만 부여한다(M1·M4).
+ */
+export function mergeHoldingsForReclamp(
+  input: MergeHoldingsForReclampInput,
+): SignalBookAllocationHolding[] {
+  const localByCode = new Map<string, MergeHoldingsForReclampInput['localPositions'][number]>();
+  for (const pos of input.localPositions) {
+    if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code)) continue;
+    localByCode.set(pos.code, pos);
+  }
+  const accountByCode = new Map<
+    string,
+    NonNullable<MergeHoldingsForReclampInput['accountPositions']>[number]
+  >();
+  for (const pos of input.accountPositions ?? []) {
+    if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code)) continue;
+    accountByCode.set(pos.code, pos);
+  }
+
+  const allCodes = [...new Set([...localByCode.keys(), ...accountByCode.keys()])].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  const merged: SignalBookAllocationHolding[] = [];
+  for (const code of allCodes) {
+    const local = localByCode.get(code);
+    const acct = accountByCode.get(code);
+    const prevClose = input.resolvePrevClose(code);
+    const localPrice = local
+      ? resolvePositionValuationPrice({
+          currentPrice: local.currentPrice,
+          prevClose,
+          avgPrice: local.averagePrice,
+        })
+      : 0;
+    const acctPrice = acct
+      ? resolvePositionValuationPrice({
+          currentPrice: acct.price,
+          prevClose,
+          avgPrice: acct.average,
+        })
+      : 0;
+    const localValue = local ? Math.max(0, local.qty * localPrice) : 0;
+    const acctValue = acct ? Math.max(0, acct.qty * acctPrice) : 0;
+    const kind: 'stock' | 'etf' =
+      local?.kind === 'etf' || input.resolveKind(code) === 'etf' ? 'etf' : 'stock';
+    merged.push({
+      code,
+      value: Math.max(localValue, acctValue),
+      kind,
+      slotExempt: input.accountBalanceConfirmed && acct !== undefined && acct.qty > 0,
+    });
+  }
+  return merged;
+}
+
+/**
+ * 지정 ETF 종목에 대해 신뢰할 수 있는 구성비 바스켓(1개 이상, 모든 비중 유한 (0,1], 합계 0.995~1.005)이
+ * 존재하는지 검증한다(M2 Fail-Closed).
+ */
+export function hasTrustedEtfBasket(
+  etfBaskets:
+    | ReadonlyMap<string, ReadonlyMap<string, number>>
+    | Readonly<Record<string, Readonly<Record<string, number>>>>
+    | undefined,
+  code: string,
+): boolean {
+  if (!etfBaskets) return false;
+  let entries: [string, number][];
+  if (etfBaskets instanceof Map) {
+    const m = (etfBaskets as ReadonlyMap<string, ReadonlyMap<string, number>>).get(code);
+    if (!m || m.size === 0) return false;
+    entries = [...m.entries()];
+  } else {
+    const rec = etfBaskets as Readonly<Record<string, Readonly<Record<string, number>>>>;
+    if (!Object.prototype.hasOwnProperty.call(rec, code)) return false;
+    const basket = rec[code];
+    if (!basket || typeof basket !== 'object') return false;
+    entries = Object.entries(basket);
+  }
+  if (entries.length === 0) return false;
+  let sum = 0;
+  for (const [compCode, weight] of entries) {
+    if (!/^[0-9A-Z]{6}$/.test(compCode)) return false;
+    if (typeof weight !== 'number' || !Number.isFinite(weight) || weight <= 0 || weight > 1) {
+      return false;
+    }
+    sum += weight;
+  }
+  return sum >= ETF_WEIGHT_SUM_MIN && sum <= ETF_WEIGHT_SUM_MAX;
 }
 
 export interface SignalBookAllocationInput {
@@ -444,7 +667,7 @@ export interface SignalBookAllocationInput {
   resolveSector: (code: string) => string | undefined;
   totalEquity: number | null;
   availableCash: number | null;
-  /** true이면 클램프 전 원본 배정 예산(`originalAllocatedBudget ?? allocatedBudget`)을 절대 상한으로 적용한다. */
+  /** true이면 클램프 전 원본 배정 예산(`originalAllocatedBudget`)을 절대 상한으로 적용한다(부재 시 하향 전용). */
   capByOriginalBudget?: boolean;
   /** true이면 구 스냅샷·잔고 미확정 상태에서 하향 클램프만 허용한다. */
   downwardOnly?: boolean;
@@ -459,12 +682,22 @@ export interface SignalBookCandidateAllocation {
  * SignalBook 후보별 노출 한도(`exposureRoom`)와 배정 예산(`allocatedBudget`)을 결정론적으로 계산하는 순수 함수.
  * `buildAutopilotSignalBook`과 `reclampSignalBook`(`service.ts`)이 업종(`sectorExposure`) 및
  * ETF 기초자산(`constituentExposure`) 합산 노출 차감을 100% 공유하도록 통합한다.
+ *
+ * 배분 및 단조성 계약(m4):
+ * - 후보는 우선순위 순(보유 우선 → 비거부 → 총점 내림차순 → 상대거래량 내림차순 → 코드 오름차순)으로 순차 재배분된다.
+ * - 정책·위험 한도 완화 시 보장 대상은 (1) 각 후보의 `originalAllocatedBudget` 상한 준수,
+ *   (2) 업종·기초자산·총자산 한도 내 총 배분 합계 단조성, (3) 최우선 후보 배정 단조성이다.
+ * - 동일 업종/공유 한도 내에서 복수 후보가 경쟁할 때 주문 한도가 완화되면 선순위 후보가 먼저 한도를 채워
+ *   후순위 후보 배정이 줄어들 수 있다(예: 업종 한도 100, 원본 각 80, 주문 한도 50→80 시 `[50,50] → [80,20]`).
  */
 export function allocateSignalBookBudgets(
   input: SignalBookAllocationInput,
 ): SignalBookCandidateAllocation[] {
-  // Fail-Closed 규칙 (c): 미평가 보유 ETF 존재 시 최대 노출(보수적 차단)로 간주
-  if (input.unvaluedHeldEtf) {
+  // Fail-Closed 규칙 (c) & M2: 구·신 스냅샷 무관하게 보유 ETF 구성비가 누락·빈 바스켓·신뢰 불가이면 전면 차단
+  const hasUnvaluedHeldEtf =
+    input.unvaluedHeldEtf ||
+    input.holdings.some((h) => h.kind === 'etf' && !hasTrustedEtfBasket(input.etfBaskets, h.code));
+  if (hasUnvaluedHeldEtf) {
     return input.candidates.map(() => ({ exposureRoom: 0, allocatedBudget: 0 }));
   }
 
@@ -489,8 +722,11 @@ export function allocateSignalBookBudgets(
     return entries.length > 0 ? entries : [[code, 1]];
   };
 
-  const effectiveMaxPosition = Math.min(input.policy.maxPositionAmount, input.risk.maxPosition);
-  const effectiveMaxOrder = Math.min(input.policy.maxOrderAmount, input.risk.maxOrder);
+  const effectiveMaxPosition = Math.max(
+    0,
+    Math.min(input.policy.maxPositionAmount, input.risk.maxPosition),
+  );
+  const effectiveMaxOrder = Math.max(0, Math.min(input.policy.maxOrderAmount, input.risk.maxOrder));
   const effectiveMinCashReservePct = Math.max(
     AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
     input.policy.minCashReservePct,
@@ -500,11 +736,13 @@ export function allocateSignalBookBudgets(
 
   const constituentExposure = new Map<string, number>();
   const sectorExposure = new Map<string, number>();
-  const heldCodes = new Set<string>();
+  const slotExemptCodes = new Set<string>();
 
   for (const h of input.holdings) {
-    heldCodes.add(h.code);
-    const heldValue = Math.max(0, h.value);
+    if (h.slotExempt !== false) {
+      slotExemptCodes.add(h.code);
+    }
+    const heldValue = Number.isFinite(h.value) ? Math.max(0, h.value) : 0;
     for (const [compCode, weight] of componentsOf(h.code)) {
       if (weight <= 0) continue;
       const added = heldValue * weight;
@@ -514,19 +752,34 @@ export function allocateSignalBookBudgets(
     }
   }
 
-  let remainingPool =
-    input.totalEquity !== null && input.availableCash !== null
-      ? Math.floor(
-          Math.max(
-            0,
-            input.availableCash - Math.ceil(input.totalEquity * (effectiveMinCashReservePct / 100)),
-          ) * macroScale,
-        )
-      : Infinity;
+  // Fail-Closed (m3): 총자산 <= 0, 음수·비유한 잔고 등 불일치 상태에서는 신규 배분 예산을 0으로 차단
+  let remainingPool: number;
+  if (input.totalEquity === null || input.availableCash === null) {
+    remainingPool = Infinity;
+  } else if (
+    !Number.isFinite(input.totalEquity) ||
+    !Number.isFinite(input.availableCash) ||
+    input.totalEquity <= 0 ||
+    input.availableCash <= 0
+  ) {
+    remainingPool = 0;
+  } else {
+    remainingPool = Math.floor(
+      Math.max(
+        0,
+        input.availableCash - Math.ceil(input.totalEquity * (effectiveMinCashReservePct / 100)),
+      ) * macroScale,
+    );
+  }
   let openPositionSlots = Math.max(0, input.policy.maxPositions - input.holdings.length);
 
   const allocations: SignalBookCandidateAllocation[] = [];
   for (const cand of input.candidates) {
+    // m2: 부분 스냅샷(신규 ETF 메타 존재하나 해당 후보의 originalAllocatedBudget 누락)은 양쪽 값 모두 하향 전용
+    const candidateDownwardOnly =
+      Boolean(input.downwardOnly) ||
+      (Boolean(input.capByOriginalBudget) && cand.originalAllocatedBudget === undefined);
+
     const weights = componentsOf(cand.code);
     let constituentRoom = effectiveMaxPosition;
     for (const [compCode, weight] of weights) {
@@ -554,28 +807,28 @@ export function allocateSignalBookBudgets(
     }
 
     let exposureRoom = cand.vetoed ? 0 : Math.min(constituentRoom, sectorRoom);
-    if (input.downwardOnly) {
+    if (candidateDownwardOnly) {
       exposureRoom = Math.min(exposureRoom, cand.exposureRoom);
     }
     exposureRoom = Math.max(0, exposureRoom);
 
-    const isHeld = cand.heldQty > 0 || heldCodes.has(cand.code);
+    // M4: 최초 스냅샷의 cand.heldQty가 아닌 현재 시점 확정 보유 목록(slotExemptCodes)으로만 슬롯 면제 판정
+    const isSlotExempt = slotExemptCodes.has(cand.code);
     if (
       cand.vetoed ||
       cand.votes.totalScore < 1 ||
       exposureRoom <= 0 ||
-      (!isHeld && openPositionSlots <= 0)
+      (!isSlotExempt && openPositionSlots <= 0)
     ) {
       allocations.push({ exposureRoom, allocatedBudget: 0 });
       continue;
     }
 
     let budget = Math.max(0, Math.min(macroScaledMaxOrder, exposureRoom, remainingPool));
-    if (input.downwardOnly) {
+    if (candidateDownwardOnly) {
       budget = Math.min(budget, cand.allocatedBudget);
     } else if (input.capByOriginalBudget) {
-      const originalCap = cand.originalAllocatedBudget ?? cand.allocatedBudget;
-      budget = Math.min(budget, originalCap);
+      budget = Math.min(budget, cand.originalAllocatedBudget!);
     }
     budget = Math.max(0, Math.floor(budget));
 
@@ -584,7 +837,7 @@ export function allocateSignalBookBudgets(
       if (Number.isFinite(remainingPool)) {
         remainingPool = Math.max(0, remainingPool - budget);
       }
-      if (!isHeld) {
+      if (!isSlotExempt) {
         openPositionSlots = Math.max(0, openPositionSlots - 1);
       }
       for (const [compCode, weight] of weights) {
@@ -613,13 +866,18 @@ export interface ReclampSignalBookOptions {
   totalEquity: number | null;
   availableCash: number | null;
   resolveSector?: (code: string) => string | undefined;
+  resolveKind?: (code: string) => 'stock' | 'etf';
 }
 
 /**
  * 정책·위험 한도 변경 시 기존 `SignalBook`의 종목별 `exposureRoom`·`allocatedBudget`을 재계산한다.
  * - Fail-Closed (a): `etfBaskets`·`unvaluedHeldEtf` 스냅샷이 없는 구 스냅샷(또는 잔고 미확정 상태)은 하향 클램프만 허용한다.
- * - Fail-Closed (b): 신규 스냅샷의 한도 상향 복원은 클램프 전 `originalAllocatedBudget`을 절대 초과하지 않는다.
- * - Fail-Closed (c): 미평가 보유 ETF(`unvaluedHeldEtf` 또는 스냅샷 누락 보유 ETF)는 최대 노출로 간주해 보수적으로 차단한다.
+ * - Fail-Closed (b): 신규 스냅샷의 한도 상향 복원은 클램프 전 `originalAllocatedBudget`을 절대 초과하지 않으며,
+ *   원본 예산이 누락된 부분 스냅샷 후보는 `exposureRoom`과 `allocatedBudget` 모두 하향 전용으로 제한한다(m2).
+ * - Fail-Closed (c) / M2: 구·신 스냅샷 여부와 무관하게 현재 보유 ETF 중 신뢰할 수 있는 비어있지 않은 바스켓이
+ *   누락된 항목이 1개라도 있으면 신규 배분과 `exposureRoom`을 `0`으로 보수 차단한다.
+ * - M4: 신규 포지션 슬롯 면제는 최초 스냅샷 `heldQty`가 아니라 `reclamp` 시점 현재 보유 목록으로만 판정하며,
+ *   잔고 미확정 시에는 모든 보유에 슬롯 면제를 부여하지 않는다.
  */
 export function reclampSignalBook(
   book: PaperAutopilotSignalBook,
@@ -628,17 +886,31 @@ export function reclampSignalBook(
   const isLegacySnapshot = book.etfBaskets === undefined || book.unvaluedHeldEtf === undefined;
   const missingBalance = options.totalEquity === null || options.availableCash === null;
   const downwardOnly = isLegacySnapshot || missingBalance;
-  const hasMissingHeldEtfBasket =
-    !isLegacySnapshot &&
-    options.holdings.some(
-      (h) => h.kind === 'etf' && !Object.prototype.hasOwnProperty.call(book.etfBaskets, h.code),
-    );
-  const effectiveUnvaluedHeldEtf = Boolean(book.unvaluedHeldEtf) || hasMissingHeldEtfBasket;
   const snapshotSectors = book.constituentSectors ?? {};
   const candidateSectors = new Map<string, string>();
+  const candidateKinds = new Map<string, 'stock' | 'etf'>();
   for (const cand of book.candidates) {
     if (cand.sector) candidateSectors.set(cand.code, cand.sector);
+    candidateKinds.set(cand.code, cand.kind);
   }
+  const normalizedHoldings: SignalBookAllocationHolding[] = options.holdings.map((h) => {
+    const resolvedKind: 'stock' | 'etf' =
+      h.kind === 'etf' ||
+      options.resolveKind?.(h.code) === 'etf' ||
+      candidateKinds.get(h.code) === 'etf'
+        ? 'etf'
+        : 'stock';
+    return {
+      ...h,
+      kind: resolvedKind,
+      // 잔고 미확정 시 보수적으로 슬롯 면제 불허(M4)
+      slotExempt: missingBalance ? false : h.slotExempt,
+    };
+  });
+  const hasMissingHeldEtfBasket = normalizedHoldings.some(
+    (h) => h.kind === 'etf' && !hasTrustedEtfBasket(book.etfBaskets, h.code),
+  );
+  const effectiveUnvaluedHeldEtf = Boolean(book.unvaluedHeldEtf) || hasMissingHeldEtfBasket;
   const resolveSector = (code: string): string | undefined =>
     options.resolveSector?.(code) ??
     (Object.prototype.hasOwnProperty.call(snapshotSectors, code) ? snapshotSectors[code] : undefined) ??
@@ -649,7 +921,7 @@ export function reclampSignalBook(
     policy: options.policy,
     risk: options.risk,
     cautiousMacro: book.cautiousMacro,
-    holdings: options.holdings,
+    holdings: normalizedHoldings,
     etfBaskets: book.etfBaskets ?? {},
     unvaluedHeldEtf: effectiveUnvaluedHeldEtf,
     resolveSector,
@@ -815,24 +1087,36 @@ export async function buildAutopilotSignalBook(
     if (resolveKind(code) !== 'etf') continue;
     try {
       const weights = await kis.etfWeights(code);
-      etfBaskets.set(code, weights);
+      if (hasTrustedEtfBasket(new Map([[code, weights]]), code)) {
+        etfBaskets.set(code, weights);
+      } else {
+        unverifiedEtfs.add(code);
+      }
     } catch {
       unverifiedEtfs.add(code);
     }
   }
 
+  // M3: 비동기 ETF 구성비 조회 이후 최신 위험 한도를 동기 재조회해 진행 중 한도 축소 누락을 차단한다.
+  const latestRisk = store.read().risk;
+
   // 보유 포지션 평가액 및 미확인 보유 ETF 여부 판정(기초자산·업종 노출 차감은 allocateSignalBookBudgets에서 공통 계산)
   let unvaluedHeldEtf = false;
   const allocationHoldings: SignalBookAllocationHolding[] = holdings.map((h) => {
     const kind = resolveKind(h.code);
-    if (kind === 'etf' && unverifiedEtfs.has(h.code)) {
+    if (kind === 'etf' && !hasTrustedEtfBasket(etfBaskets, h.code)) {
       unvaluedHeldEtf = true;
     }
-    const unitPrice = h.price ?? barsByCode.get(h.code)?.at(-1)?.close ?? h.average;
+    const unitPrice = resolvePositionValuationPrice({
+      currentPrice: h.price,
+      prevClose: barsByCode.get(h.code)?.at(-1)?.close,
+      avgPrice: h.average,
+    });
     return {
       code: h.code,
       value: Math.max(0, unitPrice * h.qty),
       kind,
+      slotExempt: true,
     };
   });
   if (unvaluedHeldEtf) {
@@ -1019,7 +1303,7 @@ export async function buildAutopilotSignalBook(
   const allocations = allocateSignalBookBudgets({
     candidates: rawCandidates,
     policy,
-    risk: state.risk,
+    risk: latestRisk,
     cautiousMacro,
     holdings: allocationHoldings,
     etfBaskets,
@@ -1106,9 +1390,9 @@ export async function buildAutopilotSignalBook(
       useStudioCandidates: policy.useStudioCandidates,
     },
     risk: {
-      maxOrder: state.risk.maxOrder,
-      maxPosition: state.risk.maxPosition,
-      dailyLoss: state.risk.dailyLoss,
+      maxOrder: latestRisk.maxOrder,
+      maxPosition: latestRisk.maxPosition,
+      dailyLoss: latestRisk.dailyLoss,
     },
     cautiousMacro,
     holdings: holdings.map((h) => ({ code: h.code, qty: h.qty, average: h.average })),
