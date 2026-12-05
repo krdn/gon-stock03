@@ -251,16 +251,20 @@ export class PaperAutopilot {
         local.code,
       );
     });
-    this.paper.setAutopilotForeignOrderObserver((fo, relocked) => {
+    this.paper.setAutopilotForeignOrderObserver((fo, relocked, promotedFromPending) => {
       this.recordEvent(
         'error',
         'foreign_order',
         relocked
           ? `확인된 외부 주문 추가 체결 감지 (${fo.code})`
-          : `미확인 외부 주문 감지 (${fo.code})`,
+          : promotedFromPending
+            ? `유예 외부 주문 미확인 확정 (${fo.code})`
+            : `미확인 외부 주문 감지 (${fo.code})`,
         relocked
           ? `개별 확인 해제했던 외부 주문(#${fo.brokerId})에 추가 체결(누적 ${fo.cumFilledQty}주)이 감지되어 자동 경로 신규 매수를 재차단했습니다.`
-          : `로컬 원장에 없는 외부 브로커 주문(${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 감지되어 자동 경로 신규 매수를 차단했습니다.`,
+          : promotedFromPending
+            ? `복구 매칭 유예(pending_match) 중이던 외부 주문(${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 로컬 주문과 연결되지 않아 미확인 확정 처리하고 자동 경로 신규 매수를 차단했습니다.`
+            : `로컬 원장에 없는 외부 브로커 주문(${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 감지되어 자동 경로 신규 매수를 차단했습니다.`,
         fo.code,
       );
     });
