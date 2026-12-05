@@ -214,6 +214,7 @@ export type PlannedExecutionResult =
       valuationPrice: number;
       bestAsk1?: number;
       bestBid1?: number;
+      bestMidPrice?: number;
       tranche: boolean;
       remainingAfterOrder: number;
       reason: string;
@@ -365,7 +366,9 @@ export async function planAutopilotBuyOrder(
         requestId: randomUUID(),
       },
       valuationPrice,
-      bestAsk1: check.ask1.price,
+      ...(orderbook.expectedPrice === undefined
+        ? { bestAsk1: check.ask1.price, bestMidPrice: (check.ask1.price + check.bid1.price) / 2 }
+        : {}),
       tranche: false,
       remainingAfterOrder: 0,
       reason: `시장가 매수 계획(${finalQty}주 · 상한가 평가 ${valuationPrice}원)`,
@@ -451,7 +454,9 @@ export async function planAutopilotBuyOrder(
       requestId: randomUUID(),
     },
     valuationPrice: finalPrice,
-    bestAsk1: check.ask1.price,
+    ...(orderbook.expectedPrice === undefined
+      ? { bestAsk1: check.ask1.price, bestMidPrice: (check.ask1.price + check.bid1.price) / 2 }
+      : {}),
     tranche: false,
     remainingAfterOrder: 0,
     reason: `즉시체결 지정가 매수(${cappedQty}주 @ ${finalPrice}원 · 1호가 ${check.ask1.price}원)`,
@@ -502,6 +507,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
   // 1) 보호 매도(손절 · ATR 추적손절): 시장가(orderType: 'market', price: 0) 기본 + 한도 초과 시 분할 청산(Tranche Sell)
   if (intent === 'protective_exit') {
     const rawBid1 = orderbook?.bids[0];
+    const rawAsk1 = orderbook?.asks[0];
     const bookAgeMs = orderbook ? nowMs - Date.parse(orderbook.observedAt) : Infinity;
     const validProtectiveBid1 =
       orderbook !== undefined &&
@@ -518,6 +524,17 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       Number.isSafeInteger(rawBid1.qty) &&
       rawBid1.qty > 0
         ? rawBid1.price
+        : undefined;
+    const validProtectiveMidPrice =
+      validProtectiveBid1 !== undefined &&
+      rawAsk1 !== undefined &&
+      rawAsk1.level === 1 &&
+      Number.isSafeInteger(rawAsk1.price) &&
+      rawAsk1.price >= validProtectiveBid1 &&
+      rawAsk1.price <= quote.upper &&
+      Number.isSafeInteger(rawAsk1.qty) &&
+      rawAsk1.qty > 0
+        ? (rawAsk1.price + validProtectiveBid1) / 2
         : undefined;
 
     const valuationPrice = quote.upper;
@@ -536,6 +553,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
         },
         valuationPrice,
         ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
+        ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
         tranche,
         remainingAfterOrder: sellableQty - trancheQty,
         reason: tranche
@@ -559,6 +577,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
         },
         valuationPrice: fallbackPrice,
         ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
+        ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
         tranche: sellableQty > 1,
         remainingAfterOrder: sellableQty - 1,
         reason: `보호매도 지정가 1주 분할 청산(${fallbackPrice}원 · 상한가 1회 한도 초과 폴백)`,
@@ -629,7 +648,9 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       requestId: randomUUID(),
     },
     valuationPrice: limitPrice,
-    ...(orderbook.expectedPrice === undefined ? { bestBid1: check.bid1.price } : {}),
+    ...(orderbook.expectedPrice === undefined
+      ? { bestBid1: check.bid1.price, bestMidPrice: (check.ask1.price + check.bid1.price) / 2 }
+      : {}),
     tranche,
     remainingAfterOrder: sellableQty - targetQty,
     reason: tranche

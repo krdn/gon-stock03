@@ -32,9 +32,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import {
   aggregateRealizedSlippageSamples,
+  isTouchQuoteSourceForSide,
   type ExecutionAssetKind,
   type RealizedSlippageSample,
-} from '../../shared/quant/friction.ts';
+} from './execution-slippage.ts';
 
 export const PAPER_FEEDBACK_RECENT_SESSIONS_LIMIT = 14 as const;
 export const PAPER_FEEDBACK_EVENTS_LIMIT = 200 as const;
@@ -111,9 +112,10 @@ export interface PaperFeedbackSummaryDto {
   limitDeviationSampleCount: number;
   fillAmountCoverageRate: number | null;
 
-  // 3. 판단 시점 기준 호가 대비 실현 슬리피지 & B군 반스프레드 비교 (양수 = 불리/비용)
-  // - 수수료(1.5bps)·매도세(주식 20bps/ETF 0bps)는 cost_source='estimated'로 별도 추정 분리하고,
-  //   bGroupFrictionComparisonBps는 순수 체결 슬리피지 대비 B군 기대 반스프레드(주식 5bps · ETF 2bps) 편차(realized - expected)를 나타낸다.
+  // 3. 터치 호가 기준 실현 슬리피지 & 중간가(Mid) 기준 B군 반스프레드 비교 (양수 = 불리/비용)
+  // - realizedSlippageBps: 터치 호가(orderbook_ask1 / orderbook_bid1) 대비 순수 실행 슬리피지(quote_last 혼합 금지).
+  // - bGroupFrictionComparisonBps: decisionMidPrice((ask1+bid1)/2 > 0)가 있는 체결에 한해 중간가 기준 슬리피지에서
+  //   B군 기대 편도 반스프레드(주식 5bps · ETF 2bps)를 차감한 무편향 편차(시장 충격항 및 cost_source='estimated' 수수료·매도세 미포함).
   realizedSlippageBps: number | null;
   slippageStatus: PaperFeedbackSlippageStatus;
   bGroupFrictionComparisonBps: number | null;
@@ -928,12 +930,18 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
       'cum_filled_qty',
       'cum_filled_amt_won',
       'decision_quote_price',
+      'decision_quote_source',
       'observed_at',
     ]);
+    const hasBrokerExecMidCol =
+      hasBrokerExecutions &&
+      hasTableColumns(db, tables, 'broker_executions', ['decision_mid_price']);
     const selectLatestExecutionStmt = hasBrokerExecutions
       ? db.prepare(
           `SELECT account_fingerprint, trade_date, organization, broker_id, code, side, asset_kind,
-                  order_type, order_price, cum_filled_qty, cum_filled_amt_won, decision_quote_price
+                  order_type, order_price, cum_filled_qty, cum_filled_amt_won,
+                  decision_quote_price, decision_quote_source,
+                  ${hasBrokerExecMidCol ? 'decision_mid_price' : 'NULL AS decision_mid_price'}
            FROM broker_executions
            WHERE request_id = ?
            ORDER BY cum_filled_qty DESC, id DESC
@@ -1086,6 +1094,20 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
               latestExecRow.decision_quote_price > 0
                 ? latestExecRow.decision_quote_price
                 : null;
+            const execDecisionSource =
+              typeof latestExecRow.decision_quote_source === 'string'
+                ? latestExecRow.decision_quote_source
+                : null;
+            const execDecisionMidPrice =
+              typeof latestExecRow.decision_mid_price === 'number' &&
+              Number.isFinite(latestExecRow.decision_mid_price) &&
+              latestExecRow.decision_mid_price > 0
+                ? latestExecRow.decision_mid_price
+                : typeof order.decisionMidPrice === 'number' &&
+                    Number.isFinite(order.decisionMidPrice) &&
+                    order.decisionMidPrice > 0
+                  ? order.decisionMidPrice
+                  : null;
 
             const orderCode = typeof order.code === 'string' ? order.code : '';
             const expectedOrderType = order.orderType === 'market' ? 'market' : 'limit';
@@ -1122,13 +1144,18 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
                 }
               }
 
-              if (execDecisionPrice !== null) {
+              if (
+                execDecisionPrice !== null &&
+                isTouchQuoteSourceForSide(validConsistentSide, execDecisionSource)
+              ) {
                 slippageSamples.push({
                   side: validConsistentSide,
                   assetKind: execAssetKind,
                   filledQty: execCumQty,
                   filledAmtWon: execCumAmt,
                   decisionQuotePrice: execDecisionPrice,
+                  decisionQuoteSource: execDecisionSource,
+                  decisionMidPrice: execDecisionMidPrice,
                 });
               } else {
                 unmeasuredFilledOrdersCount += 1;
@@ -1187,15 +1214,14 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
 
     const slippageAgg = aggregateRealizedSlippageSamples(slippageSamples);
     const hasMeasuredSlippage =
-      slippageAgg.sampleCount > 0 &&
-      slippageAgg.realizedSlippageBps !== null &&
-      slippageAgg.bGroupFrictionComparisonBps !== null;
+      slippageAgg.sampleCount > 0 && slippageAgg.realizedSlippageBps !== null;
     const realizedSlippageBps = hasMeasuredSlippage
       ? roundTo(slippageAgg.realizedSlippageBps!, 2)
       : null;
-    const bGroupFrictionComparisonBps = hasMeasuredSlippage
-      ? roundTo(slippageAgg.bGroupFrictionComparisonBps!, 2)
-      : null;
+    const bGroupFrictionComparisonBps =
+      hasMeasuredSlippage && slippageAgg.bGroupFrictionComparisonBps !== null
+        ? roundTo(slippageAgg.bGroupFrictionComparisonBps, 2)
+        : null;
     const slippageStatus: PaperFeedbackSlippageStatus = hasMeasuredSlippage
       ? unmeasuredFilledOrdersCount > 0
         ? 'PARTIALLY_MEASURED'

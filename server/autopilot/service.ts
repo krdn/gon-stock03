@@ -3327,6 +3327,7 @@ export class PaperAutopilot {
       expectedPolicyRevision: plannedRevision,
       exchangeNotice: this.effectiveNoticeFor(day),
       bestAsk1: plan.bestAsk1,
+      bestMidPrice: plan.bestMidPrice,
       exposureRoom: cand.exposureRoom,
       entryTriggerPrice: cand.entryTriggerPrice,
       breakoutOnly: cand.breakoutOnly,
@@ -3653,6 +3654,7 @@ export class PaperAutopilot {
         baselineSellFills,
         exchangeNotice: this.effectiveNoticeFor(day),
         bestBid1: plan.bestBid1,
+        bestMidPrice: plan.bestMidPrice,
         onRiskHalted: () => this.onRiskHalt(),
         onUnknownOrder: () => this.haltInternal('unknown_order', '매도 처리 중 응답 불명 주문이 발생했습니다.'),
         onLossLatched: () =>

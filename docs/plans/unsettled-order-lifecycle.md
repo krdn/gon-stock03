@@ -10,16 +10,16 @@
 | :--- | :--- | :--- | :--- |
 | 정정·취소 가능 주문 조회 | `/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl` (`TTTC8036R`) | **미지원** (실전 전용 TR, 모의 대응 TR 없음) | 호출 금지. 미체결 잔량 확인의 단일 진실원은 `VTTC0081R` 전 페이지 완주 대조로 대체한다. |
 | 주식일별주문체결조회 | `/uapi/domestic-stock/v1/trading/inquire-daily-ccld` (`VTTC0081R`) | **지원** (`ctx_area_fk100`/`nk100`, `tr_cont`) | `tr_cont` `'M'`/`'F'` 연속조회를 끝까지 순회하며, 50페이지 초과·중간 페이지 오류·커서 누락/반복 시 예외로 차단해 불완전 대조가 원장에 반영되지 않게 한다. `orgn_odno`(`originalBrokerId`)를 함께 파싱한다. |
-| 주식주문(정정·취소) | `/uapi/domestic-stock/v1/trading/order-rvsecncl` (`VTTC0013U`) | **전량취소 한시 검증 지원** (`RVSE_CNCL_DVSN_CD='02'`, `QTY_ALL_ORD_YN='Y'`) | 가격·수량 부분정정(`'01'`)은 사용하지 않고 **전량취소 확정 후 재발주(Cancel-then-Replace)** 원칙으로 일원화한다. |
+| 주식주문(정정·취소) | `/uapi/domestic-stock/v1/trading/order-rvsecncl` (`VTTC0013U`) | **전량취소 한시 검증 지원** (`RVSE_CNCL_DVSN_CD='02'`, `QTY_ALL_ORD_YN='Y'`) | 가격·수량 부분정정(`'01'`)은 사용하지 않고 **전량취소 확정 후 재발주(Cancel-then-Replace)** 원칙으로 일원화한다(`server/paper.ts` `PaperBroker.cancellation()` · `PaperBroker.cancelProbe()`). |
 
 > [!IMPORTANT]
-> 모의투자에는 `inquire-psbl-rvsecncl`이 없으므로 취소 가능 수량을 별도 사전 조회할 수 없다. 따라서 모든 취소 판단과 취소 완료 확정은 반드시 **`VTTC0081R` 완주 스냅샷의 수량 보존식(`filled + confirmedCancelQty + rejectedQty + remaining === qty`)**에 근거해야 한다.
+> 모의투자에는 `inquire-psbl-rvsecncl`이 없으므로 취소 가능 수량을 별도 사전 조회할 수 없다. 따라서 모든 취소 판단과 취소 완료 확정은 반드시 `server/paper.ts`의 `hasConfirmedCancellation(qty, row)` 및 `evaluateManualResolutionEligibility(local, row)`가 검증하는 **`VTTC0081R` 완주 스냅샷의 수량 보존식(`filled + confirmedCancelQty + rejectedQty + remaining === qty`)**에 근거해야 한다.
 
 ---
 
 ## 2. `server/http.ts:780` `/api/kis/cancel` · `/api/kis/revise` 영구 409 해제 선행 조건
 
-현재 `server/http.ts:780`(구 `:775`)은 `/api/kis/cancel` 및 `/api/kis/revise` 요청을 `409 (code: 'vts-change-blocked')`로 일괄 차단하고, 승인된 단발 검증만 `/api/kis/cancel-probe`로 허용하고 있다. 일반 취소 경로 개방 여부는 정정과 취소를 분리하여 다음과 같이 통제한다.
+현재 `server/http.ts:780`(구 `:775`)은 `/api/kis/cancel` 및 `/api/kis/revise` 요청을 `409 (code: 'vts-change-blocked', paperCapabilities.changeOrders)`로 일괄 차단하고, 승인된 단발 검증만 `/api/kis/cancel-probe`(`server/paper.ts` `PaperBroker.cancellation()` · `PaperBroker.cancelProbe()`)로 허용하고 있다. 일반 취소 경로 개방 여부는 정정과 취소를 분리하여 다음과 같이 통제한다.
 
 ### 2.1 `/api/kis/revise` (주문 정정): **영구 409 차단 유지**
 - KIS 모의투자에서 정정 주문(`RVSE_CNCL_DVSN_CD: '01'`)은 원주문 부분체결분과 정정 후 신규 주문번호(`ODNO` / `orgn_odno`) 간 누적 체결금액(`tot_ccld_amt`) 귀속이 불투명해질 위험이 있다.
@@ -87,4 +87,4 @@ stateDiagram-v2
 4. **불명·모순 감지 시 즉시 동결 (Fail-Closed)**
    - 취소 응답 불명(`CANCEL_UNKNOWN`), 브로커 수량 보존식 위반(`quantityInconsistent`), 또는 `broker_executions` 누적·차분 모순(`reconcile_contradiction`)이 감지되면 재호가를 즉시 중단하고 계좌 신규 매수 차단 래치(`broker_execution_buy_halt`)를 유지한다.
 5. **기준 호가의 정직한 분리 기록**
-   - 재호가 발주 시 원주문의 `decisionQuotePrice`를 변조하지 않는다. 재호가 주문에는 재발주 시점의 신선 `ask1`/`bid1`(`decisionQuotePrice`)을 독립 저장하며, 동시호가·장전·호가 공백 상태에서는 억지 추정가를 넣지 않고 발주를 보류하거나 `decisionQuoteUnavailableReason`을 명시한다.
+   - 재호가 발주 시 원주문의 `decisionQuotePrice`·`decisionMidPrice`를 변조하지 않는다. 재호가 주문에는 재발주 시점의 신선 터치 호가(`ask1`/`bid1`, `decisionQuotePrice`)와 양방향 중간가(`(ask1 + bid1) / 2`, `decisionMidPrice`)를 독립 저장하며, 동시호가·장전·호가 공백 상태에서는 억지 추정가를 넣지 않고 발주를 보류하거나 `decisionQuoteUnavailableReason`을 명시한다.

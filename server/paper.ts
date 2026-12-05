@@ -27,13 +27,23 @@ import {
   type ExchangeNoticeOrigin,
   type OncePolicy,
 } from '../shared/trading-policy.ts';
-import { DEFAULT_PAPER_MAX_QTY, MAX_ORDER_QTY, paperRecoveryInput, samePaperIntent, type PaperOrderInput, type PaperRecoveryInput } from '../shared/contracts.ts';
+import {
+  DEFAULT_PAPER_MAX_QTY,
+  MAX_ORDER_QTY,
+  clearExecutionBuyHaltInput,
+  paperRecoveryInput,
+  samePaperIntent,
+  type ClearExecutionBuyHaltInput,
+  type PaperOrderInput,
+  type PaperRecoveryInput,
+} from '../shared/contracts.ts';
 import type {
   PaperOrder,
   BrokerOrder,
   PaperEvidence,
   ConnectionState,
   PaperRiskSnapshot,
+  ExecutionBuyHaltSummary,
   KisOrderbook,
   KisQuote,
   DecisionQuoteSource,
@@ -825,6 +835,7 @@ export interface AutopilotSubmitContext {
   readonly exchangeNotice?: ExchangeNotice;
   readonly bestAsk1?: number;
   readonly bestBid1?: number;
+  readonly bestMidPrice?: number;
   readonly exposureRoom?: number;
   readonly entryTriggerPrice?: number;
   readonly breakoutOnly?: boolean;
@@ -858,6 +869,93 @@ export class PaperBroker {
   }
   private ledgerAccountFingerprint(): string {
     return this.kis.configured() ? this.kis.accountFingerprint() : 'local-paper';
+  }
+  /**
+   * `/api/state` 노출용 계좌 신규 매수 Fail-Closed 잠금 상태 요약을 반환한다.
+   */
+  executionBuyHaltSnapshot(): ExecutionBuyHaltSummary {
+    const info = this.store.executionContradictionBuyHalt(this.ledgerAccountFingerprint());
+    if (!info || !info.locked) {
+      return {
+        locked: false,
+        reason: null,
+        tradeDate: null,
+        brokerId: null,
+        requestId: null,
+        lockedAt: null,
+      };
+    }
+    return {
+      locked: true,
+      reason: info.reason || null,
+      tradeDate: /^\d{8}$/.test(info.tradeDate) ? info.tradeDate : null,
+      brokerId: info.brokerId || null,
+      requestId: info.requestId,
+      lockedAt: info.lockedAt || null,
+    };
+  }
+  /**
+   * 운영자 확인 사유와 함께 체결 원장 모순 신규 매수 잠금을 수동 해제하고 `paper_audit`에 영구 기록한다(멱등).
+   */
+  clearExecutionBuyHalt(rawInput: unknown): Promise<{
+    cleared: boolean;
+    alreadyUnlocked: boolean;
+    executionBuyHalt: ExecutionBuyHaltSummary;
+  }> {
+    const parsed: ClearExecutionBuyHaltInput = clearExecutionBuyHaltInput.parse(rawInput);
+    return this.enqueue(async () => {
+      const accountFingerprint = this.ledgerAccountFingerprint();
+      const nowIso = new Date().toISOString();
+      const clearedResult = this.store.runInImmediateTx(() => {
+        const res = this.store.clearExecutionContradictionBuyHaltInTx({
+          accountFingerprint,
+          nowIso,
+        });
+        if (res.cleared) {
+          const auditRequestId =
+            res.prior?.requestId ?? parsed.requestId ?? `buy-halt:${accountFingerprint}`;
+          const linkedOrder = res.prior?.requestId
+            ? this.store.findPaperOrder(res.prior.requestId)
+            : undefined;
+          const preservedStatus: PaperOrder['status'] = linkedOrder?.status ?? 'accepted';
+          this.store.appendPaperAudit({
+            requestId: auditRequestId,
+            actor: 'local-user',
+            action: 'buy-halt-clear',
+            before: linkedOrder?.status ?? null,
+            after: preservedStatus,
+            recovery: {
+              evidenceId: 'execution-buy-halt-clear',
+              brokerId: res.prior?.brokerId || '0',
+              organization: '0',
+              reason: parsed.reason,
+            },
+          });
+          this.store.update((state) =>
+            record(
+              state,
+              '체결 원장 모순 신규 매수 잠금 해제',
+              `운영자 확인(${parsed.reason})으로 체결 원장 모순 신규 매수 차단을 해제했습니다.`,
+              'warning',
+              {
+                environment: 'kis-paper',
+                target: 'paper',
+                ...(linkedOrder ? { requestId: linkedOrder.requestId } : {}),
+              },
+            ),
+          );
+        }
+        return res;
+      });
+      if (clearedResult.cleared) {
+        this.lastContradictionByRequest.clear();
+      }
+      return {
+        cleared: clearedResult.cleared,
+        alreadyUnlocked: !clearedResult.cleared,
+        executionBuyHalt: this.executionBuyHaltSnapshot(),
+      };
+    });
   }
   setRealtimeGuard(guard: (code: string) => () => void, now?: () => number) {
     this.realtimeGuard = guard;
@@ -1141,11 +1239,39 @@ export class PaperBroker {
     const todayObservation = byDay.get(day)!;
 
     // 단일 SQLite BEGIN IMMEDIATE 트랜잭션: paper_orders 상태 전이 + broker_executions 기록 + autopilot_positions 갱신 원자 실행
+    // m1 보강: 메모리 중복방지 맵(lastContradictionByRequest)과 외부 콜백(autopilotContradictionObserver)은 트랜잭션 커밋 성공 직후에만 반영한다.
+    const postCommitMemorySignatures: Array<{ key: string; signature: string }> = [];
+    const postCommitContradictionObservers: Array<{ local: PaperOrder; row: BrokerOrder }> = [];
+    let postCommitExternalInconsistentSig: string | null | undefined = undefined;
+    const hasSeenContradictionSig = (key: string, sig: string): boolean =>
+      this.lastContradictionByRequest.get(key) === sig ||
+      postCommitMemorySignatures.some((item) => item.key === key && item.signature === sig);
+
     this.store.runInImmediateTx(() => {
       const checks: { id: string; at: string }[] = [];
       const matchedBrokerKeys = new Set<string>();
       const brokerKeyOf = (r: BrokerOrder) =>
         `${r.date}:${normalizeId(r.organization)}:${normalizeId(r.brokerId)}`;
+
+      const recordPendingZeroAmtWarningInTx = (
+        targetLocal: PaperOrder | undefined,
+        targetRow: BrokerOrder,
+        detail: string,
+      ) => {
+        this.store.update((state) =>
+          record(
+            state,
+            '브로커 체결금액 0원 응답 1회 유예',
+            `${detail} · 다음 대조에서 정상 금액 수렴 여부를 재확인합니다.`,
+            'warning',
+            {
+              environment: 'kis-paper',
+              target: 'orders',
+              ...(targetLocal ? { requestId: targetLocal.requestId } : {}),
+            },
+          ),
+        );
+      };
 
       const recordExecutionContradictionInTx = (params: {
         local?: PaperOrder;
@@ -1176,8 +1302,8 @@ export class PaperBroker {
           targetRow.remaining,
           targetRow.cancelled,
         ]);
-        if (this.lastContradictionByRequest.get(guardKey) !== signature) {
-          this.lastContradictionByRequest.set(guardKey, signature);
+        if (!hasSeenContradictionSig(guardKey, signature)) {
+          postCommitMemorySignatures.push({ key: guardKey, signature });
           if (this.store.recordContradictionSignatureIfChanged(guardKey, signature, obsAt)) {
             this.store.appendPaperAudit({
               requestId: guardKey,
@@ -1201,7 +1327,7 @@ export class PaperBroker {
               ),
             );
             if (targetLocal) {
-              this.autopilotContradictionObserver?.(targetLocal, targetRow);
+              postCommitContradictionObservers.push({ local: targetLocal, row: targetRow });
             }
           }
         }
@@ -1218,10 +1344,10 @@ export class PaperBroker {
         );
         const found = byBrokerId.filter(row => matches(local, row));
         const row = found.length === 1 ? found[0] : undefined;
-        if (row) {
-          matchedBrokerKeys.add(brokerKeyOf(row));
-        } else if (byBrokerId.length === 1) {
-          matchedBrokerKeys.add(brokerKeyOf(byBrokerId[0]!));
+        for (const sameKeyRow of byBrokerId) {
+          if (sameKeyRow.date === local.tradeDate) {
+            matchedBrokerKeys.add(brokerKeyOf(sameKeyRow));
+          }
         }
         const matched = Boolean(row && row.filled >= local.filled && !(row.cancelled && row.remaining > 0));
         const next: PaperOrder = matched && row
@@ -1236,21 +1362,39 @@ export class PaperBroker {
           next.rejectedQty !== local.rejectedQty ||
           (next.status === 'unknown' && next.message !== local.message);
         if (settled(local)) {
-          const recordSettledContradiction = () => {
-            const candidateRow = row ?? byBrokerId[0];
-            if (candidateRow) {
-              const probeExec = this.store.reconcileBrokerExecutionInTx({
-                accountFingerprint,
-                local,
-                row: candidateRow,
-                observedAt,
-              });
-              if (probeExec.status === 'contradiction') {
+          // M1 보강: matches() 통과 행 또는 유일하게 (date, brokerId, org, code, side)가 일치하는 정규 행만 귀속하며,
+          // 종결 주문 사후 모순 검사에서는 broker_executions에 절대 INSERT/UPDATE하지 않는 순수 읽기 전용 검사만 수행한다.
+          const settledAttributedRow =
+            row ??
+            (byBrokerId.length === 1 &&
+            byBrokerId[0]!.date === local.tradeDate &&
+            byBrokerId[0]!.code === local.code &&
+            byBrokerId[0]!.side === local.side
+              ? byBrokerId[0]
+              : undefined);
+
+          const recordSettledContradiction = (
+            precomputedInspect?: { contradicted: boolean; pendingZeroAmt: boolean; detail: string },
+          ) => {
+            if (settledAttributedRow) {
+              const inspectRes =
+                precomputedInspect ??
+                this.store.inspectSettledExecutionContradictionInTx({
+                  accountFingerprint,
+                  local,
+                  row: settledAttributedRow,
+                  observedAt,
+                });
+              if (inspectRes.pendingZeroAmt) {
+                recordPendingZeroAmtWarningInTx(local, settledAttributedRow, inspectRes.detail);
+                return;
+              }
+              if (inspectRes.contradicted) {
                 this.store.latchExecutionContradictionBuyHaltInTx({
                   accountFingerprint,
-                  reason: probeExec.detail,
-                  tradeDate: candidateRow.date,
-                  brokerId: normalizeId(candidateRow.brokerId),
+                  reason: inspectRes.detail,
+                  tradeDate: local.tradeDate,
+                  brokerId: normalizeId(settledAttributedRow.brokerId),
                   requestId: local.requestId,
                   nowIso: observedAt,
                 });
@@ -1269,7 +1413,7 @@ export class PaperBroker {
                 r.quantityInconsistent ?? false,
               ]),
             );
-            if (this.lastContradictionByRequest.get(local.requestId) !== contradictionSignature) {
+            if (!hasSeenContradictionSig(local.requestId, contradictionSignature)) {
               const recorded = this.store.recordPaperContradictionAtomic({
                 requestId: local.requestId,
                 signature: contradictionSignature,
@@ -1291,9 +1435,12 @@ export class PaperBroker {
                   );
                 },
               });
-              this.lastContradictionByRequest.set(local.requestId, contradictionSignature);
-              if (recorded && byBrokerId[0]) {
-                this.autopilotContradictionObserver?.(local, byBrokerId[0]);
+              postCommitMemorySignatures.push({
+                key: local.requestId,
+                signature: contradictionSignature,
+              });
+              if (recorded && settledAttributedRow) {
+                postCommitContradictionObservers.push({ local, row: settledAttributedRow });
               }
             }
           };
@@ -1349,6 +1496,10 @@ export class PaperBroker {
                   row,
                   observedAt,
                 });
+                if (execRes.status === 'pending_zero_amt') {
+                  recordPendingZeroAmtWarningInTx(effectiveSettledLocal, row, execRes.detail);
+                  continue;
+                }
                 if (execRes.status === 'contradiction') {
                   recordExecutionContradictionInTx({
                     local: effectiveSettledLocal,
@@ -1387,6 +1538,10 @@ export class PaperBroker {
                 row,
                 observedAt,
               });
+              if (execRes.status === 'pending_zero_amt') {
+                recordPendingZeroAmtWarningInTx(local, row, execRes.detail);
+                continue;
+              }
               if (execRes.status === 'contradiction') {
                 recordExecutionContradictionInTx({
                   local,
@@ -1425,6 +1580,11 @@ export class PaperBroker {
             row,
             observedAt,
           });
+          if (execRes.status === 'pending_zero_amt') {
+            // M3 보강: 1회차 tot_ccld_amt="0" 응답은 영구 잠금이나 원장 기록 없이 경고 후 다음 대조로 유예한다.
+            recordPendingZeroAmtWarningInTx(local, row, execRes.detail);
+            continue;
+          }
           if (execRes.status === 'contradiction') {
             // 오염된 브로커 체결 스냅샷으로 로컬 주문이나 체결 원장을 덮어쓰지 않고 직전 검증 상태를 보존한 채 경보·신규 매수 잠금을 기록한다.
             recordExecutionContradictionInTx({
@@ -1480,15 +1640,35 @@ export class PaperBroker {
 
       this.debugReconcileStepHook?.('after_paper_orders');
 
+      // m5 보강: brokerId 미확정 로컬 sending/unknown 주문과 (거래일, 종목, 방향, 수량)이 겹치는 브로커 행은 EXTERNAL로 성급히 분류·적재하지 않고 보류한다.
+      const unresolvedNumberlessLocals = this.store
+        .paperOrders()
+        .filter(loc => !loc.brokerId && (loc.status === 'sending' || loc.status === 'unknown'));
+
       // 당일 브로커 주문 중 로컬 주문과 매칭되지 않은 외부 체결분도 broker_executions에 정규화 기록
       for (const extRow of orders) {
         if (matchedBrokerKeys.has(brokerKeyOf(extRow)) || extRow.quantityInconsistent) continue;
+        if (
+          unresolvedNumberlessLocals.some(
+            loc =>
+              loc.tradeDate === extRow.date &&
+              loc.code === extRow.code &&
+              loc.side === extRow.side &&
+              loc.qty === extRow.qty,
+          )
+        ) {
+          continue;
+        }
         const extRes = this.store.reconcileBrokerExecutionInTx({
           accountFingerprint,
           local: undefined,
           row: extRow,
           observedAt: todayObservation.observedAt,
         });
+        if (extRes.status === 'pending_zero_amt') {
+          recordPendingZeroAmtWarningInTx(undefined, extRow, extRes.detail);
+          continue;
+        }
         if (extRes.status === 'contradiction') {
           recordExecutionContradictionInTx({
             local: undefined,
@@ -1527,7 +1707,7 @@ export class PaperBroker {
           unmatchedExternalInconsistent.map(o => [o.date, o.organization, o.brokerId, o.code, o.side]),
         );
         if (this.lastExternalInconsistentSig !== extSig) {
-          this.lastExternalInconsistentSig = extSig;
+          postCommitExternalInconsistentSig = extSig;
           const summary = unmatchedExternalInconsistent
             .map(o => `${o.code}(#${o.brokerId})`)
             .join(', ');
@@ -1541,9 +1721,20 @@ export class PaperBroker {
           );
         }
       } else {
-        this.lastExternalInconsistentSig = null;
+        postCommitExternalInconsistentSig = null;
       }
     });
+
+    // 트랜잭션 커밋 성공 직후에만 메모리 서명 및 외부 옵저버 부수효과 반영(롤백 시 오염 0건)
+    for (const item of postCommitMemorySignatures) {
+      this.lastContradictionByRequest.set(item.key, item.signature);
+    }
+    if (postCommitExternalInconsistentSig !== undefined) {
+      this.lastExternalInconsistentSig = postCommitExternalInconsistentSig;
+    }
+    for (const cb of postCommitContradictionObservers) {
+      this.autopilotContradictionObserver?.(cb.local, cb.row);
+    }
 
     const inconsistentBrokerOrders = orders
       .filter(o => o.quantityInconsistent === true)
@@ -1740,6 +1931,121 @@ export class PaperBroker {
       const validity = this.timingPolicy?.recoverySeconds ?? 300;
       if (!inspected?.evidence || Date.now() - Date.parse(inspected.at) > validity * 1000 || Date.now() < Date.parse(inspected.at)) throw new Error(`복구 근거가 없거나 ${validity === 300 ? '5분' : validity + '초'} 유효기간이 지났습니다. 다시 조회하세요.`);
 
+      // m2 보강: confirmRecovery 3경로에서 broker_executions 모순 감지 시 예외로 롤백하지 않고 reconcile_contradiction 경보 + buyHalt 래치를 먼저 영속 커밋한 뒤 예외를 던진다.
+      const runConfirmTxWithContradictionPersistence = (params: {
+        accountFingerprint: string;
+        nextOrder: PaperOrder;
+        targetRow: BrokerOrder;
+        observation: PaperEvidence;
+        evidenceRows: BrokerOrder[];
+        connection: ConnectionState;
+        recoveryMeta: NonNullable<import('../shared/model.ts').PaperAudit['recovery']>;
+      }): PaperOrder => {
+        const {
+          accountFingerprint,
+          nextOrder,
+          targetRow,
+          observation,
+          evidenceRows,
+          connection,
+          recoveryMeta,
+        } = params;
+        let postCommitSig: { key: string; signature: string } | null = null;
+        let postCommitObserver = false;
+
+        const txResult = this.store.runInImmediateTx(() => {
+          const execRes = this.store.reconcileBrokerExecutionInTx({
+            accountFingerprint,
+            local: nextOrder,
+            row: targetRow,
+            observedAt: observation.observedAt,
+          });
+          if (execRes.status === 'pending_zero_amt') {
+            this.store.update((state) =>
+              record(
+                state,
+                '브로커 체결금액 0원 응답 1회 유예',
+                `${execRes.detail} · 복구 확정을 보류하고 다음 조회 후 다시 시도하세요.`,
+                'warning',
+                { environment: 'kis-paper', target: 'orders', requestId: order.requestId },
+              ),
+            );
+            return { ok: false as const, detail: execRes.detail };
+          }
+          if (execRes.status === 'contradiction') {
+            this.store.latchExecutionContradictionBuyHaltInTx({
+              accountFingerprint,
+              reason: execRes.detail,
+              tradeDate: targetRow.date,
+              brokerId: normalizeId(targetRow.brokerId),
+              requestId: order.requestId,
+              nowIso: observation.observedAt,
+            });
+            const signature = JSON.stringify([
+              'exec_contradiction',
+              execRes.reasonCode,
+              targetRow.filled,
+              targetRow.fillAmount ?? (targetRow.fillAmountProvidedZero ? 0 : null),
+              targetRow.remaining,
+              targetRow.cancelled,
+            ]);
+            if (this.lastContradictionByRequest.get(order.requestId) !== signature) {
+              postCommitSig = { key: order.requestId, signature };
+              if (
+                this.store.recordContradictionSignatureIfChanged(
+                  order.requestId,
+                  signature,
+                  observation.observedAt,
+                )
+              ) {
+                this.store.appendPaperAudit({
+                  requestId: order.requestId,
+                  actor: 'system',
+                  action: 'reconcile_contradiction',
+                  before: 'unknown',
+                  after: 'unknown',
+                  evidence: observation,
+                });
+                this.store.update((state) =>
+                  record(
+                    state,
+                    '체결 원장 누적·차분 모순 감지',
+                    `${execRes.detail} · 복구 확정을 차단하고 계좌 신규 매수를 Fail-Closed 잠금했습니다.`,
+                    'error',
+                    { environment: 'kis-paper', target: 'orders', requestId: order.requestId },
+                  ),
+                );
+                postCommitObserver = true;
+              }
+            }
+            return { ok: false as const, detail: execRes.detail };
+          }
+          this.store.savePaper(nextOrder, {
+            actor: 'local-user',
+            action: 'recovery-confirm',
+            before: 'unknown',
+            evidence: observation,
+            recovery: recoveryMeta,
+          });
+          this.debugReconcileStepHook?.('after_broker_executions');
+          this.observeAutopilotLoss(connection, evidenceRows);
+          this.debugReconcileStepHook?.('after_autopilot_positions');
+          return { ok: true as const };
+        });
+
+        if (postCommitSig !== null) {
+          const committedSig: { key: string; signature: string } = postCommitSig;
+          this.lastContradictionByRequest.set(committedSig.key, committedSig.signature);
+        }
+        if (postCommitObserver) {
+          this.autopilotContradictionObserver?.(order, targetRow);
+        }
+        if (!txResult.ok) {
+          throw new Error(txResult.detail);
+        }
+        return nextOrder;
+      };
+
       // ① brokerId가 없는 numberlessUnknown 주문은 기존 유일 후보·최신 브로커 근거 계약만 허용하며 수동 종결 진입을 원천 차단
       if (!order.brokerId) {
         if (input.resolution !== undefined) {
@@ -1756,28 +2062,19 @@ export class PaperBroker {
         const seededOrder = mergeBrokerObservationBaseline(order, selected[0], row);
         const next = reconciled(seededOrder, row);
         const accountFingerprint = this.ledgerAccountFingerprint();
-        this.store.runInImmediateTx(() => {
-          const execRes = this.store.reconcileBrokerExecutionInTx({
-            accountFingerprint,
-            local: next,
-            row,
-            observedAt: observation.observedAt,
-          });
-          if (execRes.status === 'contradiction') {
-            throw new Error(execRes.detail);
-          }
-          this.store.savePaper(next, {
-            actor: 'local-user',
-            action: 'recovery-confirm',
-            before: 'unknown',
-            evidence: observation,
-            recovery: { evidenceId: input.evidenceId, brokerId: row.brokerId, organization: row.organization },
-          });
-          this.debugReconcileStepHook?.('after_broker_executions');
-          this.observeAutopilotLoss(connection, rows);
-          this.debugReconcileStepHook?.('after_autopilot_positions');
+        return runConfirmTxWithContradictionPersistence({
+          accountFingerprint,
+          nextOrder: next,
+          targetRow: row,
+          observation,
+          evidenceRows: rows,
+          connection,
+          recoveryMeta: {
+            evidenceId: input.evidenceId,
+            brokerId: row.brokerId,
+            organization: row.organization,
+          },
         });
-        return next;
       }
 
       if (!sameId(order.brokerId, input.brokerId) || (order.organization && !sameId(order.organization, input.organization))) {
@@ -1833,28 +2130,19 @@ export class PaperBroker {
           throw new Error('잔량 0·취소 근거 미비 주문입니다. 브로커 앱 대조 후 확정 결과(resolution: cancelled 또는 rejected)와 사유(reason)를 함께 지정하세요.');
         }
         const accountFingerprint = this.ledgerAccountFingerprint();
-        this.store.runInImmediateTx(() => {
-          const execRes = this.store.reconcileBrokerExecutionInTx({
-            accountFingerprint,
-            local: autoNext,
-            row: liveRow,
-            observedAt: observation.observedAt,
-          });
-          if (execRes.status === 'contradiction') {
-            throw new Error(execRes.detail);
-          }
-          this.store.savePaper(autoNext, {
-            actor: 'local-user',
-            action: 'recovery-confirm',
-            before: 'unknown',
-            evidence: observation,
-            recovery: { evidenceId: input.evidenceId, brokerId: liveRow.brokerId, organization: liveRow.organization },
-          });
-          this.debugReconcileStepHook?.('after_broker_executions');
-          this.observeAutopilotLoss(connection, rows);
-          this.debugReconcileStepHook?.('after_autopilot_positions');
+        return runConfirmTxWithContradictionPersistence({
+          accountFingerprint,
+          nextOrder: autoNext,
+          targetRow: liveRow,
+          observation,
+          evidenceRows: rows,
+          connection,
+          recoveryMeta: {
+            evidenceId: input.evidenceId,
+            brokerId: liveRow.brokerId,
+            organization: liveRow.organization,
+          },
         });
-        return autoNext;
       }
 
       // ③·④ inspectRecovery와 동일한 단일 판정 함수(evaluateManualResolutionEligibility)로 적합성 및 허용 결과 검증
@@ -1974,34 +2262,21 @@ export class PaperBroker {
         throw new Error('수동 종결 주문의 수량 보존식(체결+잔량+취소+거부<=주문수량)을 위반하여 저장을 차단합니다.');
       }
       const accountFingerprint = this.ledgerAccountFingerprint();
-      this.store.runInImmediateTx(() => {
-        const execRes = this.store.reconcileBrokerExecutionInTx({
-          accountFingerprint,
-          local: next,
-          row: liveRow,
-          observedAt: observation.observedAt,
-        });
-        if (execRes.status === 'contradiction') {
-          throw new Error(execRes.detail);
-        }
-        this.store.savePaper(next, {
-          actor: 'local-user',
-          action: 'recovery-confirm',
-          before: 'unknown',
-          evidence: observation,
-          recovery: {
-            evidenceId: input.evidenceId,
-            brokerId: resolvedBrokerId,
-            organization: resolvedOrg,
-            resolution: input.resolution,
-            reason: input.reason,
-          },
-        });
-        this.debugReconcileStepHook?.('after_broker_executions');
-        this.observeAutopilotLoss(connection, rows);
-        this.debugReconcileStepHook?.('after_autopilot_positions');
+      return runConfirmTxWithContradictionPersistence({
+        accountFingerprint,
+        nextOrder: next,
+        targetRow: liveRow,
+        observation,
+        evidenceRows: rows,
+        connection,
+        recoveryMeta: {
+          evidenceId: input.evidenceId,
+          brokerId: resolvedBrokerId,
+          organization: resolvedOrg,
+          resolution: input.resolution,
+          reason: input.reason,
+        },
       });
-      return next;
     });
   }
   private recoverableUnknown(id: string) {
@@ -2611,6 +2886,7 @@ export class PaperBroker {
       }
 
       let decisionQuotePrice: number | undefined;
+      let decisionMidPrice: number | undefined;
       let decisionQuoteSource: DecisionQuoteSource | undefined;
       let decisionQuoteUnavailableReason: DecisionQuoteUnavailableReason | undefined;
 
@@ -2621,31 +2897,56 @@ export class PaperBroker {
       } else if (isOutsideContinuousSession) {
         decisionQuoteUnavailableReason = 'PRE_OPEN_OR_AUCTION';
       } else if (autopilot) {
+        const cachedOrFetchedBook =
+          freshAutopilotBook ?? this.kis.peekFreshOrderbook(input.code, MAX_ORDERBOOK_AGE_MS);
+        const resolveAutopilotMidPrice = (): number | undefined => {
+          if (
+            autopilot.bestMidPrice !== undefined &&
+            Number.isFinite(autopilot.bestMidPrice) &&
+            autopilot.bestMidPrice > 0
+          ) {
+            return autopilot.bestMidPrice;
+          }
+          if (
+            cachedOrFetchedBook !== undefined &&
+            cachedOrFetchedBook.expectedPrice === undefined &&
+            cachedOrFetchedBook.asks[0]?.level === 1 &&
+            cachedOrFetchedBook.asks[0].qty > 0 &&
+            Number.isSafeInteger(cachedOrFetchedBook.asks[0].price) &&
+            cachedOrFetchedBook.asks[0].price > 0 &&
+            cachedOrFetchedBook.bids[0]?.level === 1 &&
+            cachedOrFetchedBook.bids[0].qty > 0 &&
+            Number.isSafeInteger(cachedOrFetchedBook.bids[0].price) &&
+            cachedOrFetchedBook.bids[0].price > 0 &&
+            cachedOrFetchedBook.asks[0].price >= cachedOrFetchedBook.bids[0].price
+          ) {
+            return (cachedOrFetchedBook.asks[0].price + cachedOrFetchedBook.bids[0].price) / 2;
+          }
+          return undefined;
+        };
+
         if (input.side === 'buy') {
-          const cachedOrFetchedAskBook =
-            freshAutopilotBook ?? this.kis.peekFreshOrderbook(input.code, MAX_ORDERBOOK_AGE_MS);
           const candidateAsk1 =
             autopilot.bestAsk1 !== undefined &&
             Number.isSafeInteger(autopilot.bestAsk1) &&
             autopilot.bestAsk1 > 0
               ? autopilot.bestAsk1
-              : cachedOrFetchedAskBook !== undefined &&
-                  cachedOrFetchedAskBook.expectedPrice === undefined &&
-                  cachedOrFetchedAskBook.asks[0]?.level === 1 &&
-                  cachedOrFetchedAskBook.asks[0].qty > 0 &&
-                  Number.isSafeInteger(cachedOrFetchedAskBook.asks[0].price) &&
-                  cachedOrFetchedAskBook.asks[0].price > 0
-                ? cachedOrFetchedAskBook.asks[0].price
+              : cachedOrFetchedBook !== undefined &&
+                  cachedOrFetchedBook.expectedPrice === undefined &&
+                  cachedOrFetchedBook.asks[0]?.level === 1 &&
+                  cachedOrFetchedBook.asks[0].qty > 0 &&
+                  Number.isSafeInteger(cachedOrFetchedBook.asks[0].price) &&
+                  cachedOrFetchedBook.asks[0].price > 0
+                ? cachedOrFetchedBook.asks[0].price
                 : undefined;
           if (candidateAsk1 !== undefined) {
             decisionQuotePrice = candidateAsk1;
+            decisionMidPrice = resolveAutopilotMidPrice();
             decisionQuoteSource = 'orderbook_ask1';
           } else {
             decisionQuoteUnavailableReason = 'ORDERBOOK_EMPTY';
           }
         } else {
-          const cachedOrFetchedBook =
-            freshAutopilotBook ?? this.kis.peekFreshOrderbook(input.code, MAX_ORDERBOOK_AGE_MS);
           const candidateBid1 =
             autopilot.bestBid1 !== undefined &&
             Number.isSafeInteger(autopilot.bestBid1) &&
@@ -2661,6 +2962,7 @@ export class PaperBroker {
                 : undefined;
           if (candidateBid1 !== undefined) {
             decisionQuotePrice = candidateBid1;
+            decisionMidPrice = resolveAutopilotMidPrice();
             decisionQuoteSource = 'orderbook_bid1';
           } else {
             decisionQuoteUnavailableReason = 'ORDERBOOK_EMPTY';
@@ -2678,6 +2980,7 @@ export class PaperBroker {
         ...(ceiling !== undefined && { priceCeiling: ceiling }),
         ...(strategy ? { strategy } : {}),
         ...(decisionQuotePrice !== undefined ? { decisionQuotePrice } : {}),
+        ...(decisionMidPrice !== undefined ? { decisionMidPrice } : {}),
         ...(decisionQuoteSource !== undefined ? { decisionQuoteSource } : {}),
         ...(decisionQuoteUnavailableReason !== undefined ? { decisionQuoteUnavailableReason } : {}),
         signalSource,

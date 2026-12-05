@@ -85,6 +85,7 @@ export interface BrokerExecutionRecord {
   readonly deltaEstimatedTaxWon: number;
   readonly costSource: string;
   readonly decisionQuotePrice: number | null;
+  readonly decisionMidPrice: number | null;
   readonly decisionQuoteSource: DecisionQuoteSource | null;
   readonly decisionQuoteUnavailableReason: DecisionQuoteUnavailableReason | null;
   readonly strategyId: string | null;
@@ -102,6 +103,7 @@ export type BrokerExecutionContradictionCode =
 export type BrokerExecutionReconcileResult =
   | { status: 'recorded'; record: BrokerExecutionRecord }
   | { status: 'idempotent'; latest: BrokerExecutionRecord }
+  | { status: 'pending_zero_amt'; strikeCount: number; detail: string }
   | { status: 'skipped_unfilled' }
   | { status: 'skipped_no_amount' }
   | { status: 'skipped_inconsistent_broker_row' }
@@ -227,6 +229,7 @@ export class Store {
         delta_estimated_tax_won INTEGER NOT NULL CHECK(delta_estimated_tax_won >= 0),
         cost_source TEXT NOT NULL DEFAULT 'estimated',
         decision_quote_price INTEGER,
+        decision_mid_price REAL,
         decision_quote_source TEXT,
         decision_quote_unavailable_reason TEXT,
         strategy_id TEXT,
@@ -244,7 +247,22 @@ export class Store {
         broker_id TEXT NOT NULL,
         request_id TEXT,
         locked_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS broker_execution_zero_amt_grace (
+        account_fingerprint TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        organization TEXT NOT NULL DEFAULT '',
+        broker_id TEXT NOT NULL,
+        strike_count INTEGER NOT NULL DEFAULT 1,
+        last_filled_qty INTEGER NOT NULL,
+        first_seen_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (account_fingerprint, trade_date, organization, broker_id)
       );`);
+    const brokerExecCols = this.db.prepare('PRAGMA table_info(broker_executions)').all() as { name?: unknown }[];
+    if (!brokerExecCols.some((c) => c.name === 'decision_mid_price')) {
+      this.db.exec('ALTER TABLE broker_executions ADD COLUMN decision_mid_price REAL');
+    }
     this.db.exec('CREATE TABLE IF NOT EXISTS market_master (exchange TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS market_instruments (code TEXT PRIMARY KEY, exchange TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id,date));');
     this.db.exec(`CREATE TABLE IF NOT EXISTS morning_reports (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, approved TEXT);
       CREATE UNIQUE INDEX IF NOT EXISTS morning_approved ON morning_reports(account,day) WHERE approved IS NOT NULL;
@@ -3540,6 +3558,12 @@ export class Store {
         typeof raw.decision_quote_price === 'number' && Number.isSafeInteger(raw.decision_quote_price)
           ? raw.decision_quote_price
           : null,
+      decisionMidPrice:
+        typeof raw.decision_mid_price === 'number' &&
+        Number.isFinite(raw.decision_mid_price) &&
+        raw.decision_mid_price > 0
+          ? raw.decision_mid_price
+          : null,
       decisionQuoteSource:
         raw.decision_quote_source === 'orderbook_ask1' ||
         raw.decision_quote_source === 'orderbook_bid1' ||
@@ -3639,7 +3663,14 @@ export class Store {
    */
   executionContradictionBuyHalt(
     accountFingerprint: string,
-  ): { locked: boolean; reason: string; tradeDate: string; brokerId: string; lockedAt: string } | null {
+  ): {
+    locked: boolean;
+    reason: string;
+    tradeDate: string;
+    brokerId: string;
+    requestId: string | null;
+    lockedAt: string;
+  } | null {
     const row = this.db
       .prepare('SELECT * FROM broker_execution_buy_halt WHERE account_fingerprint = ?')
       .get(accountFingerprint) as Record<string, unknown> | undefined;
@@ -3649,7 +3680,234 @@ export class Store {
       reason: String(row.reason ?? ''),
       tradeDate: String(row.trade_date ?? ''),
       brokerId: String(row.broker_id ?? ''),
+      requestId: typeof row.request_id === 'string' && row.request_id.length > 0 ? row.request_id : null,
       lockedAt: String(row.locked_at ?? ''),
+    };
+  }
+
+  /**
+   * 운영자 확인 사유와 함께 계좌 신규 매수 Fail-Closed 잠금을 수동 해제한다(멱등).
+   */
+  clearExecutionContradictionBuyHaltInTx(params: {
+    accountFingerprint: string;
+    nowIso: string;
+  }): {
+    cleared: boolean;
+    prior: {
+      reason: string;
+      tradeDate: string;
+      brokerId: string;
+      requestId: string | null;
+      lockedAt: string;
+    } | null;
+  } {
+    const existing = this.executionContradictionBuyHalt(params.accountFingerprint);
+    this.db
+      .prepare('DELETE FROM broker_execution_zero_amt_grace WHERE account_fingerprint = ?')
+      .run(params.accountFingerprint);
+    if (!existing || !existing.locked) {
+      return { cleared: false, prior: existing };
+    }
+    this.db
+      .prepare('UPDATE broker_execution_buy_halt SET locked = 0 WHERE account_fingerprint = ?')
+      .run(params.accountFingerprint);
+    return {
+      cleared: true,
+      prior: {
+        reason: existing.reason,
+        tradeDate: existing.tradeDate,
+        brokerId: existing.brokerId,
+        requestId: existing.requestId,
+        lockedAt: existing.lockedAt,
+      },
+    };
+  }
+
+  private clearZeroAmtGraceInTx(
+    accountFingerprint: string,
+    tradeDate: string,
+    normOrg: string,
+    normBrk: string,
+  ): void {
+    this.db
+      .prepare(
+        `DELETE FROM broker_execution_zero_amt_grace
+         WHERE account_fingerprint = ? AND trade_date = ? AND organization = ? AND broker_id = ?`,
+      )
+      .run(accountFingerprint, tradeDate, normOrg, normBrk);
+  }
+
+  private recordOrEscalateZeroAmtStrikeInTx(params: {
+    accountFingerprint: string;
+    tradeDate: string;
+    normOrg: string;
+    normBrk: string;
+    code: string;
+    filledQty: number;
+    observedAt: string;
+  }): { escalated: boolean; strikeCount: number; detail: string } {
+    const existing = this.db
+      .prepare(
+        `SELECT strike_count FROM broker_execution_zero_amt_grace
+         WHERE account_fingerprint = ? AND trade_date = ? AND organization = ? AND broker_id = ?`,
+      )
+      .get(
+        params.accountFingerprint,
+        params.tradeDate,
+        params.normOrg,
+        params.normBrk,
+      ) as { strike_count?: unknown } | undefined;
+
+    if (!existing || Number(existing.strike_count ?? 0) < 1) {
+      this.db
+        .prepare(
+          `INSERT INTO broker_execution_zero_amt_grace
+           (account_fingerprint, trade_date, organization, broker_id, strike_count, last_filled_qty, first_seen_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+           ON CONFLICT(account_fingerprint, trade_date, organization, broker_id) DO UPDATE SET
+             strike_count = 1,
+             last_filled_qty = excluded.last_filled_qty,
+             first_seen_at = excluded.first_seen_at,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          params.accountFingerprint,
+          params.tradeDate,
+          params.normOrg,
+          params.normBrk,
+          params.filledQty,
+          params.observedAt,
+          params.observedAt,
+        );
+      return {
+        escalated: false,
+        strikeCount: 1,
+        detail: `브로커 체결 수량(${params.filledQty}주) 대비 누적 체결금액이 0원으로 1회 관측되어 기록을 유예했습니다(${params.code} #${params.normBrk}).`,
+      };
+    }
+
+    const nextStrike = Number(existing.strike_count) + 1;
+    this.db
+      .prepare(
+        `UPDATE broker_execution_zero_amt_grace
+         SET strike_count = ?, last_filled_qty = ?, updated_at = ?
+         WHERE account_fingerprint = ? AND trade_date = ? AND organization = ? AND broker_id = ?`,
+      )
+      .run(
+        nextStrike,
+        params.filledQty,
+        params.observedAt,
+        params.accountFingerprint,
+        params.tradeDate,
+        params.normOrg,
+        params.normBrk,
+      );
+    return {
+      escalated: true,
+      strikeCount: nextStrike,
+      detail: `브로커 체결 수량(${params.filledQty}주) 대비 누적 체결금액 0원 응답이 연속 ${nextStrike}회 지속되어 모순 차단했습니다(${params.code} #${params.normBrk}).`,
+    };
+  }
+
+  /**
+   * 이미 종결(`filled` / `cancelled` / `rejected`)된 로컬 주문에 대한 사후 브로커 응답을
+   * **`broker_executions`에 일절 INSERT/UPDATE하지 않고** 읽기 전용으로 대조해 모순 여부를 판별한다.
+   */
+  inspectSettledExecutionContradictionInTx(params: {
+    accountFingerprint: string;
+    local: PaperOrder;
+    row: BrokerOrder;
+    observedAt: string;
+  }): { contradicted: boolean; pendingZeroAmt: boolean; detail: string } {
+    const { accountFingerprint, local, row, observedAt } = params;
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const normOrg = normId(row.organization ?? '');
+    const normBrk = normId(row.brokerId);
+
+    const rawExisting = this.db
+      .prepare(
+        `SELECT * FROM broker_executions
+         WHERE account_fingerprint = ? AND trade_date = ? AND organization = ? AND broker_id = ?
+         ORDER BY cum_filled_qty ASC, id ASC`,
+      )
+      .all(accountFingerprint, row.date, normOrg, normBrk) as Record<string, unknown>[];
+    const existingRows = rawExisting.map((r) => this.mapBrokerExecutionRow(r));
+    const latestRow = existingRows.at(-1);
+
+    if (row.quantityInconsistent === true) {
+      return {
+        contradicted: true,
+        pendingZeroAmt: false,
+        detail: `종결 주문(${local.code} #${normBrk})에 수량 보존식 불일치 브로커 행이 관측되었습니다.`,
+      };
+    }
+
+    if (row.filled !== local.filled || row.remaining !== local.remaining) {
+      return {
+        contradicted: true,
+        pendingZeroAmt: false,
+        detail: `종결 주문(${local.code} #${normBrk}, 상태 ${local.status}) 사후 체결·잔량 변조 감지(로컬 체결 ${local.filled}/잔량 ${local.remaining} ≠ 브로커 체결 ${row.filled}/잔량 ${row.remaining})`,
+      };
+    }
+
+    if (latestRow !== undefined && row.filled !== latestRow.cumFilledQty) {
+      return {
+        contradicted: true,
+        pendingZeroAmt: false,
+        detail: `종결 주문(${local.code} #${normBrk}) 사후 응답 체결수량(${row.filled}주)이 체결 원장 확정 수량(${latestRow.cumFilledQty}주)과 불일치합니다.`,
+      };
+    }
+
+    if (row.filled > 0 && row.fillAmountProvidedZero === true) {
+      const strike = this.recordOrEscalateZeroAmtStrikeInTx({
+        accountFingerprint,
+        tradeDate: row.date,
+        normOrg,
+        normBrk,
+        code: row.code,
+        filledQty: row.filled,
+        observedAt,
+      });
+      if (!strike.escalated) {
+        return {
+          contradicted: false,
+          pendingZeroAmt: true,
+          detail: strike.detail,
+        };
+      }
+      return {
+        contradicted: true,
+        pendingZeroAmt: false,
+        detail: strike.detail,
+      };
+    }
+
+    if (
+      typeof row.fillAmount === 'number' &&
+      Number.isSafeInteger(row.fillAmount) &&
+      row.fillAmount > 0
+    ) {
+      this.clearZeroAmtGraceInTx(accountFingerprint, row.date, normOrg, normBrk);
+      if (local.fillAmount !== undefined && row.fillAmount !== local.fillAmount) {
+        return {
+          contradicted: true,
+          pendingZeroAmt: false,
+          detail: `종결 주문(${local.code} #${normBrk}) 사후 체결금액 불일치(로컬 ${local.fillAmount.toLocaleString('ko-KR')}원 ≠ 응답 ${row.fillAmount.toLocaleString('ko-KR')}원)`,
+        };
+      }
+      if (latestRow !== undefined && row.fillAmount !== latestRow.cumFilledAmtWon) {
+        return {
+          contradicted: true,
+          pendingZeroAmt: false,
+          detail: `종결 주문(${local.code} #${normBrk}) 사후 체결금액 불일치(원장 ${latestRow.cumFilledAmtWon.toLocaleString('ko-KR')}원 ≠ 응답 ${row.fillAmount.toLocaleString('ko-KR')}원)`,
+        };
+      }
+    }
+
+    return {
+      contradicted: false,
+      pendingZeroAmt: false,
+      detail: `종결 주문(${local.code} #${normBrk}) 사후 상태·처분 수량 모순 감지`,
     };
   }
 
@@ -3702,15 +3960,32 @@ export class Store {
 
       // 불변식 #1: cum_filled_qty <= 0인 미체결 행은 기록하지 않음
       if (!Number.isSafeInteger(row.filled) || row.filled <= 0) {
+        this.clearZeroAmtGraceInTx(accountFingerprint, row.date, normOrg, normBrk);
         return { status: 'skipped_unfilled' };
       }
 
-      // KIS 응답에 tot_ccld_amt="0"이 명시된 경우: delta_qty > 0인데 delta_amt <= 0 모순!
+      // KIS 응답에 tot_ccld_amt="0"이 명시된 경우: 1회차는 pending_zero_amt 유예, 연속 2회 이상 지속 시 NON_POSITIVE_DELTA_AMT 모순 차단!
       if (row.fillAmountProvidedZero === true) {
+        const strike = this.recordOrEscalateZeroAmtStrikeInTx({
+          accountFingerprint,
+          tradeDate: row.date,
+          normOrg,
+          normBrk,
+          code: row.code,
+          filledQty: row.filled,
+          observedAt,
+        });
+        if (!strike.escalated) {
+          return {
+            status: 'pending_zero_amt',
+            strikeCount: strike.strikeCount,
+            detail: strike.detail,
+          };
+        }
         return {
           status: 'contradiction',
           reasonCode: 'NON_POSITIVE_DELTA_AMT',
-          detail: `브로커 체결 수량(${row.filled}주) 대비 누적 체결금액이 0원으로 응답되어 모순 차단했습니다(${row.code} #${normBrk}).`,
+          detail: strike.detail,
         };
       }
 
@@ -3719,6 +3994,7 @@ export class Store {
           return {
             requestId: null as string | null,
             decisionQuotePrice: null as number | null,
+            decisionMidPrice: null as number | null,
             decisionQuoteSource: null as DecisionQuoteSource | null,
             decisionQuoteUnavailableReason: 'EXTERNAL_ORDER' as DecisionQuoteUnavailableReason,
             strategyId: null as string | null,
@@ -3729,12 +4005,18 @@ export class Store {
           typeof local.decisionQuotePrice === 'number' &&
           Number.isSafeInteger(local.decisionQuotePrice) &&
           local.decisionQuotePrice > 0;
+        const hasValidMidPrice =
+          hasValidDecisionPrice &&
+          typeof local.decisionMidPrice === 'number' &&
+          Number.isFinite(local.decisionMidPrice) &&
+          local.decisionMidPrice > 0;
         const strategyId = local.strategy?.id ?? null;
         const signalSource =
           local.signalSource ?? this.inferOrderSignalSourceInTx(local.requestId, strategyId);
         return {
           requestId: local.requestId,
           decisionQuotePrice: hasValidDecisionPrice ? local.decisionQuotePrice! : null,
+          decisionMidPrice: hasValidMidPrice ? local.decisionMidPrice! : null,
           decisionQuoteSource: hasValidDecisionPrice
             ? (local.decisionQuoteSource ??
               (row.side === 'buy' ? 'orderbook_ask1' : 'orderbook_bid1'))
@@ -3755,6 +4037,7 @@ export class Store {
             `UPDATE broker_executions
              SET request_id = ?,
                  decision_quote_price = ?,
+                 decision_mid_price = ?,
                  decision_quote_source = ?,
                  decision_quote_unavailable_reason = ?,
                  strategy_id = ?,
@@ -3765,6 +4048,7 @@ export class Store {
           .run(
             attr.requestId,
             attr.decisionQuotePrice,
+            attr.decisionMidPrice,
             attr.decisionQuoteSource,
             attr.decisionQuoteUnavailableReason,
             attr.strategyId,
@@ -3805,6 +4089,9 @@ export class Store {
         };
       }
 
+      // 유효 양수 체결금액이 확인되었으므로 이전 0원 응답 1회 유예 스트라이크가 있으면 즉시 해제한다.
+      this.clearZeroAmtGraceInTx(accountFingerprint, row.date, normOrg, normBrk);
+
       // 불변식 #2: 동일 cum_filled_qty 스냅샷이 이미 존재할 때 금액 일치 시 멱등 무시, 불일치 시 모순 차단
       const exactRow = existingRows.find((r) => r.cumFilledQty === row.filled);
       if (exactRow !== undefined) {
@@ -3840,24 +4127,33 @@ export class Store {
 
       backfillOrphanAttributionIfNeeded();
 
-      // 불변식 #4 & #5: 부분체결 누적 추정비용 차분 무오차 산출 및 당일 기준선 정규화
+      // 불변식 #4 & #5 (M2 보강): 동일 주문 부분체결 도중 마스터 갱신으로 자산군이 바뀌어도 첫 행 asset_kind를 고정 재사용하고,
+      // 비음수 단조 클램핑(Math.max)으로 SQLite CHECK 예외(Fail-Stuck)가 보호매도를 막지 않도록 심층 방어한다.
       const prevCumQty = latestRow ? latestRow.cumFilledQty : 0;
       const prevCumAmt = latestRow ? latestRow.cumFilledAmtWon : 0;
-      const prevCumFee = latestRow ? latestRow.cumEstimatedFeeWon : 0;
-      const prevCumTax = latestRow ? latestRow.cumEstimatedTaxWon : 0;
+      const prevCumFee = latestRow ? Math.max(0, latestRow.cumEstimatedFeeWon) : 0;
+      const prevCumTax = latestRow ? Math.max(0, latestRow.cumEstimatedTaxWon) : 0;
 
       const deltaFilledQty = row.filled - prevCumQty;
       const deltaFilledAmtWon = candidateAmt - prevCumAmt;
       const derivedAvgPrice = candidateAmt / row.filled;
 
-      const assetKind = this.resolveInstrumentAssetKind(row.code);
-      const cumEstimatedFeeWon = calcDemoFee(candidateAmt);
-      const deltaEstimatedFeeWon = cumEstimatedFeeWon - prevCumFee;
-      const cumEstimatedTaxWon =
+      const firstExistingRow = existingRows[0];
+      const assetKind: 'stock' | 'etf' | 'unknown' =
+        firstExistingRow !== undefined
+          ? firstExistingRow.assetKind
+          : this.resolveInstrumentAssetKind(row.code);
+
+      const rawCumFee = Math.max(0, calcDemoFee(candidateAmt));
+      const cumEstimatedFeeWon = Math.max(prevCumFee, rawCumFee);
+      const deltaEstimatedFeeWon = Math.max(0, cumEstimatedFeeWon - prevCumFee);
+
+      const rawCumTax =
         row.side === 'sell'
-          ? calcKrStockTax(candidateAmt, assetKind === 'etf' ? 'ETF' : 'KOSPI')
+          ? Math.max(0, calcKrStockTax(candidateAmt, assetKind === 'etf' ? 'ETF' : 'KOSPI'))
           : 0;
-      const deltaEstimatedTaxWon = cumEstimatedTaxWon - prevCumTax;
+      const cumEstimatedTaxWon = row.side === 'sell' ? Math.max(prevCumTax, rawCumTax) : 0;
+      const deltaEstimatedTaxWon = Math.max(0, cumEstimatedTaxWon - prevCumTax);
 
       const orderType: 'limit' | 'market' =
         (row.orderType ?? local?.orderType) === 'market' ? 'market' : 'limit';
@@ -3873,7 +4169,7 @@ export class Store {
              derived_avg_price, price_source,
              cum_estimated_fee_won, delta_estimated_fee_won,
              cum_estimated_tax_won, delta_estimated_tax_won, cost_source,
-             decision_quote_price, decision_quote_source, decision_quote_unavailable_reason,
+             decision_quote_price, decision_mid_price, decision_quote_source, decision_quote_unavailable_reason,
              strategy_id, signal_source, observed_at
            ) VALUES (
              ?, ?, ?, ?, ?, ?,
@@ -3882,7 +4178,7 @@ export class Store {
              ?, 'derived_avg',
              ?, ?,
              ?, ?, 'estimated',
-             ?, ?, ?,
+             ?, ?, ?, ?,
              ?, ?, ?
            )`,
         )
@@ -3908,6 +4204,7 @@ export class Store {
           cumEstimatedTaxWon,
           deltaEstimatedTaxWon,
           attr.decisionQuotePrice,
+          attr.decisionMidPrice,
           attr.decisionQuoteSource,
           attr.decisionQuoteUnavailableReason,
           attr.strategyId,

@@ -504,11 +504,11 @@ export interface PaperFeedbackSummaryDto {
   avgLimitDeviationBps: number | null;
   limitDeviationSampleCount: number;
   fillAmountCoverageRate: number | null;
-  /** 판단 시점 기준 호가 대비 거래대금 가중 평균 실현 슬리피지(bps, 양수=불리/비용). */
+  /** 터치 호가(`orderbook_ask1`/`orderbook_bid1`) 기준 거래대금 가중 평균 실현 슬리피지(bps, 양수=불리/비용, `quote_last` 제외). */
   realizedSlippageBps: number | null;
   /** 실현 슬리피지 측정 상태(전수·부분·미측정 하위호환). */
   slippageStatus: PaperFeedbackSlippageStatus;
-  /** 순수 체결 슬리피지 대비 B군 기대 편도 반스프레드(주식 5bps·ETF 2bps) 편차(bps, 수수료·매도세 추정치 제외). */
+  /** 중간가(`decisionMidPrice = (ask1+bid1)/2 > 0`) 기준 실현 슬리피지에서 B군 기대 편도 반스프레드(주식 5bps·ETF 2bps)를 차감한 무편향 편차(bps, 충격항·추정 수수료/세금 미포함). */
   bGroupFrictionComparisonBps: number | null;
   daysObserved: number;
   completeDays: number;
