@@ -1507,6 +1507,53 @@ export class PaperAutopilot {
     return undefined;
   }
 
+  /**
+   * 동일 거래일(`dayIso`) 기준으로 이미 원장에 확인된 거래소 체결 시각 또는 누적 거래량보다
+   * 감소한 과거 REST/사전조회 시세인지 판정한다(`R11 Blocker 1`).
+   * - `quote.volume === undefined` 또는 동일 거래량(`===`)은 통과시키며, 감소(`<`)는 명백한 과거 시세 반증으로 즉시 기각(`true`)한다.
+   */
+  private isSameDayQuoteMonotonicallyStale(
+    pos: PaperAutopilotPositionState,
+    quote: KisQuote & { exchangeTsMs?: number },
+    dayIso: string,
+  ): boolean {
+    const quoteObsMs = this.getQuoteObservedAtMs(quote);
+    if (Number.isFinite(quoteObsMs) && seoulDay(quoteObsMs) !== dayIso) {
+      const posObsMs = this.getPositionObservedAtMs(pos);
+      if (Number.isFinite(posObsMs) && quoteObsMs < posObsMs) {
+        return true;
+      }
+      return false;
+    }
+    const posSameDayExchMs = this.getEffectiveSameDayExchangeTsMs(pos, dayIso);
+    if (
+      quote.exchangeTsMs !== undefined &&
+      Number.isFinite(quote.exchangeTsMs) &&
+      posSameDayExchMs !== undefined &&
+      quote.exchangeTsMs < posSameDayExchMs
+    ) {
+      return true;
+    }
+    if (
+      Number.isFinite(quoteObsMs) &&
+      posSameDayExchMs !== undefined &&
+      quoteObsMs < posSameDayExchMs
+    ) {
+      return true;
+    }
+    const posSameDayConfirmedVol = this.getEffectiveSameDayConfirmedVolume(pos, dayIso);
+    if (
+      quote.volume !== undefined &&
+      Number.isFinite(quote.volume) &&
+      quote.volume >= 0 &&
+      posSameDayConfirmedVol !== undefined &&
+      quote.volume < posSameDayConfirmedVol
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   private computePositionState(params: {
     code: string;
     name: string;
@@ -3711,8 +3758,11 @@ export class PaperAutopilot {
       if (!this.armed || expectedGen !== this.armGeneration) return;
       if (!this.dedicatedRun && this.kis.configured() && this.activeLeaseHandleId !== null) {
         const supFp = this.kis.accountFingerprint();
-        this.accountLease.refreshHeartbeats();
-        if (!this.accountLease.isHandleActive(supFp, this.activeLeaseHandleId)) {
+        if (
+          !this.accountLease.verifyActiveOwnershipOnDisk(supFp, this.activeLeaseHandleId, {
+            enforceTtl: false,
+          })
+        ) {
           this.handleAccountLeaseLost(
             '수퍼바이저 점검 중 디스크 계좌 Lease 소유권 상실(타 인스턴스 회수 또는 해제)이 감지되어 자율 운용을 즉시 해제했습니다.',
           );
@@ -3882,10 +3932,13 @@ export class PaperAutopilot {
       if (!this.armed || expectedGen !== this.armGeneration) return;
       if (!this.dedicatedRun && this.kis.configured() && this.activeLeaseHandleId !== null) {
         const supFp = this.kis.accountFingerprint();
-        this.accountLease.refreshHeartbeats();
-        if (!this.accountLease.isHandleActive(supFp, this.activeLeaseHandleId)) {
+        if (
+          !this.accountLease.verifyActiveOwnershipOnDisk(supFp, this.activeLeaseHandleId, {
+            enforceTtl: false,
+          })
+        ) {
           this.handleAccountLeaseLost(
-            '수퍼바이저 점검 중 디스크 계좌 Lease 소유권 상실(타 인스턴스 회수 또는 해제)이 감지되어 자율 운용을 즉시 해제했습니다.',
+            '방어 감시 점검 중 디스크 계좌 Lease 소유권 상실(타 인스턴스 회수 또는 해제)이 감지되어 자율 운용을 즉시 해제했습니다.',
           );
           return;
         }
@@ -3938,12 +3991,19 @@ export class PaperAutopilot {
         } catch {
           continue;
         }
-        if (quote.stopped) continue;
+        if (quote.stopped || quote.liquidation === true || quote.price <= 0) continue;
+        const latestBeforePollWrite = this.store.autopilotPosition(account, pos.code);
+        if (
+          !latestBeforePollWrite ||
+          this.isSameDayQuoteMonotonicallyStale(latestBeforePollWrite, quote, day)
+        ) {
+          continue;
+        }
 
-        // R7 Major 3 (poll-sold) + Blocker 2 (same-ms):
+        // R7 Major 3 (poll-sold) + Blocker 2 (same-ms) + R11 Blocker 1 (stale-poll):
         // 과거 메모리 `pos` 폴백을 완전히 제거하고, 단일 트랜잭션 내에서 실제 행 존재 + managedQty > 0 +
-        // 개설 세대(positionGeneration) 일치 + 시세 조회 중 원장 미전진(priceObsSeq <= capturedPriceObsSeq)이 확인될 때만
-        // 소유자 원장(position_owners) 재작성 없이 가격·고가·손절선을 조건부 갱신한다.
+        // 개설 세대(positionGeneration) 일치 + 시세 조회 중 원장 미전진(priceObsSeq <= capturedPriceObsSeq) +
+        // 동일 거래일 거래소 시각·누적 거래량 비감소가 확인될 때만 가격·고가·손절선을 조건부 갱신한다.
         const updated = this.store.updateExistingAutopilotPositionMarketState({
           account,
           code: pos.code,
@@ -3952,7 +4012,10 @@ export class PaperAutopilot {
           expectedMaxPriceObsSeq: capturedPriceObsSeq,
           requireManaged: true,
           computeNext: (latestDbPos) => {
-            if (this.getQuoteObservedAtMs(quote) < this.getPositionObservedAtMs(latestDbPos)) {
+            if (
+              this.getQuoteObservedAtMs(quote) < this.getPositionObservedAtMs(latestDbPos) ||
+              this.isSameDayQuoteMonotonicallyStale(latestDbPos, quote, day)
+            ) {
               return null;
             }
             return this.computePositionState({
@@ -3969,6 +4032,7 @@ export class PaperAutopilot {
               day,
               nowIso: new Date(this.now()).toISOString(),
               priceObservedAt: quote.receivedAt,
+              observedVolume: quote.volume,
               managedByAutopilot: latestDbPos.managedByAutopilot,
               managedQty: latestDbPos.managedQty,
             });
@@ -4022,20 +4086,26 @@ export class PaperAutopilot {
       // - WS 틱 순서 검증은 오직 거래소 체결 시각(tick.time vs lastWsExchangeAtMs) 및 동일 초 누적 거래량끼리만 비교한다.
       //   수신 시각(lastPriceObservedAt / receivedAtMs)과 거래소 체결 시각(tick.time)을 절대 교차 비교하지 않는다!
       // - 신선도 검사는 수신 시각(nowMs - receivedAtMs 및 receivedAtMs - tick.time)으로 일관 적용한다.
-      const prevWsExchangeMs = heldPos.lastWsExchangeAtMs;
-      const prevWsVolume = heldPos.lastWsVolume;
-      if (prevWsExchangeMs !== undefined && Number.isFinite(tick.time)) {
-        if (tick.time < prevWsExchangeMs) {
+      const prevSameDayExchMs = this.getEffectiveSameDayExchangeTsMs(heldPos, day);
+      const prevSameDayWsVol =
+        prevSameDayExchMs !== undefined &&
+        heldPos.lastWsVolume !== undefined &&
+        Number.isFinite(heldPos.lastWsVolume) &&
+        heldPos.lastWsVolume >= 0
+          ? heldPos.lastWsVolume
+          : undefined;
+      if (prevSameDayExchMs !== undefined && Number.isFinite(tick.time)) {
+        if (tick.time < prevSameDayExchMs) {
           return;
         }
-        if (
-          tick.time === prevWsExchangeMs &&
-          prevWsVolume !== undefined &&
-          Number.isFinite(tick.volume) &&
-          tick.volume < prevWsVolume
-        ) {
-          return;
-        }
+      }
+      if (
+        prevSameDayWsVol !== undefined &&
+        Number.isFinite(tick.volume) &&
+        tick.volume >= 0 &&
+        tick.volume < prevSameDayWsVol
+      ) {
+        return;
       }
       if (
         receptionAgeMs < 0 ||
@@ -4058,14 +4128,26 @@ export class PaperAutopilot {
         expectedGeneration: capturedWsGen,
         requireManaged: false,
         computeNext: (latestDbPos) => {
+          const latestSameDayExchMs = this.getEffectiveSameDayExchangeTsMs(latestDbPos, day);
+          const latestSameDayWsVol =
+            latestSameDayExchMs !== undefined &&
+            latestDbPos.lastWsVolume !== undefined &&
+            Number.isFinite(latestDbPos.lastWsVolume) &&
+            latestDbPos.lastWsVolume >= 0
+              ? latestDbPos.lastWsVolume
+              : undefined;
           if (
-            latestDbPos.lastWsExchangeAtMs !== undefined &&
+            latestSameDayExchMs !== undefined &&
             Number.isFinite(tick.time) &&
-            (tick.time < latestDbPos.lastWsExchangeAtMs ||
-              (tick.time === latestDbPos.lastWsExchangeAtMs &&
-                latestDbPos.lastWsVolume !== undefined &&
-                Number.isFinite(tick.volume) &&
-                tick.volume < latestDbPos.lastWsVolume))
+            tick.time < latestSameDayExchMs
+          ) {
+            return null;
+          }
+          if (
+            latestSameDayWsVol !== undefined &&
+            Number.isFinite(tick.volume) &&
+            tick.volume >= 0 &&
+            tick.volume < latestSameDayWsVol
           ) {
             return null;
           }
@@ -4559,9 +4641,10 @@ export class PaperAutopilot {
         (Number.isFinite(posObsMs) && quoteObsMs < posObsMs) ||
         supersededBySeq ||
         ambiguousSameMsPriceMismatch ||
-        prefetchedQuote.price > latestPosForGuard.effectiveStopPrice
+        prefetchedQuote.price > latestPosForGuard.effectiveStopPrice ||
+        this.isSameDayQuoteMonotonicallyStale(latestPosForGuard, prefetchedQuote, day)
       ) {
-        // R7 Blocker 2 (same-ms): 단조 순번(priceObsSeq) 전진·동일 밀리초 가격 불일치·손절선 초과 시 과거 시세 큐잉 차단
+        // R7 Blocker 2 (same-ms) + R11 Blocker 1 (stale-poll): 단조 순번 전진·동일 밀리초 가격 불일치·손절선 초과·누적 거래량/거래소 시각 감소 시 과거 시세 큐잉 차단
         return false;
       }
     }
@@ -4833,7 +4916,8 @@ export class PaperAutopilot {
         currentPosSeq === prefetchedAtPriceObsSeq &&
         (!Number.isFinite(posObsMsBeforeQuote) ||
           this.getQuoteObservedAtMs(prefetchedQuote) >= posObsMsBeforeQuote) &&
-        (currentPos.currentPrice === null || currentPos.currentPrice === prefetchedQuote.price);
+        (currentPos.currentPrice === null || currentPos.currentPrice === prefetchedQuote.price) &&
+        !this.isSameDayQuoteMonotonicallyStale(currentPos, prefetchedQuote, day);
       const usablePrefetched = prefetchedStillCurrent ? prefetchedQuote : undefined;
       const quote = usablePrefetched ?? (await this.kis.quote(code, 'identified'));
       const orderbook =
@@ -4879,16 +4963,45 @@ export class PaperAutopilot {
               : posExchMs;
         }
       };
-      const recordNonDecreasingSameDayQuoteVolume = (q: KisQuote): boolean => {
-        if (q.volume === undefined || !Number.isFinite(q.volume) || q.volume < 0) {
-          return true;
+      const recordNonDecreasingSameDayQuoteVolume = (
+        q: KisQuote & { exchangeTsMs?: number },
+      ): boolean => {
+        if (
+          q.exchangeTsMs !== undefined &&
+          Number.isFinite(q.exchangeTsMs) &&
+          confirmedSameDayMaxExchangeTsMs !== undefined &&
+          q.exchangeTsMs < confirmedSameDayMaxExchangeTsMs
+        ) {
+          return false;
         }
         const qObsMs = this.getQuoteObservedAtMs(q);
+        if (
+          Number.isFinite(qObsMs) &&
+          confirmedSameDayMaxExchangeTsMs !== undefined &&
+          qObsMs < confirmedSameDayMaxExchangeTsMs
+        ) {
+          return false;
+        }
+        if (q.volume === undefined || !Number.isFinite(q.volume) || q.volume < 0) {
+          if (q.exchangeTsMs !== undefined && Number.isFinite(q.exchangeTsMs)) {
+            confirmedSameDayMaxExchangeTsMs =
+              confirmedSameDayMaxExchangeTsMs !== undefined
+                ? Math.max(confirmedSameDayMaxExchangeTsMs, q.exchangeTsMs)
+                : q.exchangeTsMs;
+          }
+          return true;
+        }
         if (Number.isFinite(qObsMs) && seoulDay(qObsMs) !== day) {
           return false;
         }
         if (confirmedSameDayMaxVolume !== undefined && q.volume < confirmedSameDayMaxVolume) {
           return false;
+        }
+        if (q.exchangeTsMs !== undefined && Number.isFinite(q.exchangeTsMs)) {
+          confirmedSameDayMaxExchangeTsMs =
+            confirmedSameDayMaxExchangeTsMs !== undefined
+              ? Math.max(confirmedSameDayMaxExchangeTsMs, q.exchangeTsMs)
+              : q.exchangeTsMs;
         }
         const normalizedVol = Math.max(0, Math.trunc(q.volume));
         confirmedSameDayMaxVolume =
@@ -4978,11 +5091,12 @@ export class PaperAutopilot {
           if (
             prefetchedAtPriceObsSeq === undefined ||
             latestPosBeforePlan.priceObsSeq !== prefetchedAtPriceObsSeq ||
-            usablePrefetched.price > latestPosBeforePlan.effectiveStopPrice
+            usablePrefetched.price > latestPosBeforePlan.effectiveStopPrice ||
+            this.isSameDayQuoteMonotonicallyStale(latestPosBeforePlan, usablePrefetched, day) ||
+            !recordNonDecreasingSameDayQuoteVolume(usablePrefetched)
           ) {
             return;
           }
-          recordNonDecreasingSameDayQuoteVolume(usablePrefetched);
         } else {
           // 새로 REST quote를 조회한 분기:
           // 1) 조회 대기 중 원장에 이미 손절선 위로 회복된 최신 관측이 반영된 경우 즉시 취소
@@ -6369,6 +6483,9 @@ export class PaperAutopilot {
               expectedMaxPriceObsSeq: seqAfterRes,
               requireManaged: true,
               computeNext: (latestDbPos) => {
+                if (this.isSameDayQuoteMonotonicallyStale(latestDbPos, freshQuote, currentDay)) {
+                  return null;
+                }
                 const computed = this.computePositionState({
                   code: latestDbPos.code,
                   name: latestDbPos.name,
@@ -6383,6 +6500,7 @@ export class PaperAutopilot {
                   day: currentDay,
                   nowIso: resumeIso,
                   priceObservedAt: freshQuote.receivedAt,
+                  observedVolume: freshQuote.volume,
                   managedByAutopilot: latestDbPos.managedByAutopilot,
                   managedQty: latestDbPos.managedQty,
                 });

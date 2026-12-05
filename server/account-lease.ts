@@ -27,6 +27,8 @@ export interface AccountLeaseRecord {
   heartbeatAt: string;
   /** 비정상·미완료 드레인 종료(`preserveHeldLeases: true`)로 인해 소유 프로세스 실제 종료/PID 재사용 시까지 보존되는지 여부(`R4-5`). */
   preserveUntilExit?: boolean;
+  /** 현재 실제 브로커 주문 HTTP 송신(`transport`) 진행 중인 건수(`> 0`이면 생존 PID 동안 TTL 회수 금지: `R11 Blocker 2`). */
+  inflightOrderCount?: number;
 }
 
 /** `AccountLeaseManager` 생성 옵션. */
@@ -280,6 +282,7 @@ export class AccountLeaseManager {
   private readonly persistentAccounts = new Set<string>();
   private readonly persistentHandles = new Map<string, Set<symbol>>();
   private readonly transientCounts = new Map<string, number>();
+  private readonly pendingInflightDecrements = new Map<string, number>();
   private db: DatabaseSync | null = null;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private preserveRetryTimer?: ReturnType<typeof setInterval>;
@@ -603,13 +606,19 @@ export class AccountLeaseManager {
         process_start_time TEXT,
         started_at TEXT NOT NULL,
         heartbeat_at TEXT NOT NULL,
-        preserve_until_exit INTEGER NOT NULL DEFAULT 0
+        preserve_until_exit INTEGER NOT NULL DEFAULT 0,
+        inflight_order_count INTEGER NOT NULL DEFAULT 0
       );
     `);
     const cols = db.prepare('PRAGMA table_info(account_leases)').all() as Array<{ name?: unknown }>;
     if (!cols.some((c) => c.name === 'preserve_until_exit')) {
       db.exec(
         'ALTER TABLE account_leases ADD COLUMN preserve_until_exit INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!cols.some((c) => c.name === 'inflight_order_count')) {
+      db.exec(
+        'ALTER TABLE account_leases ADD COLUMN inflight_order_count INTEGER NOT NULL DEFAULT 0;',
       );
     }
     try {
@@ -683,6 +692,38 @@ export class AccountLeaseManager {
     }
   }
 
+  private withBusyTimeout<T>(db: DatabaseSync, timeoutMs: number, fn: () => T): T {
+    let prevBusyTimeout = 5_000;
+    let changed = false;
+    try {
+      const row = db.prepare('PRAGMA busy_timeout').get() as
+        | Record<string, unknown>
+        | undefined;
+      const parsed = row ? Number(Object.values(row)[0]) : Number.NaN;
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        prevBusyTimeout = parsed;
+      }
+      const clamped = Math.max(0, Math.trunc(timeoutMs));
+      if (prevBusyTimeout !== clamped) {
+        db.exec(`PRAGMA busy_timeout = ${clamped};`);
+        changed = true;
+      }
+    } catch {
+      changed = false;
+    }
+    try {
+      return fn();
+    } finally {
+      if (changed) {
+        try {
+          db.exec(`PRAGMA busy_timeout = ${prevBusyTimeout};`);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   private rowToRecord(row: Record<string, unknown> | undefined): AccountLeaseRecord | null {
     if (!row) return null;
     const fp = row.account_fingerprint;
@@ -703,6 +744,9 @@ export class AccountLeaseManager {
       return null;
     }
     const preserveUntilExit = Number(row.preserve_until_exit ?? 0) === 1;
+    const rawInflight = Number(row.inflight_order_count ?? 0);
+    const inflightOrderCount =
+      Number.isFinite(rawInflight) && rawInflight > 0 ? Math.trunc(rawInflight) : 0;
     return {
       accountFingerprint: fp,
       pid,
@@ -711,6 +755,7 @@ export class AccountLeaseManager {
       startedAt,
       heartbeatAt,
       preserveUntilExit,
+      inflightOrderCount,
     };
   }
 
@@ -722,17 +767,19 @@ export class AccountLeaseManager {
   }
 
   private upsertRecordInDb(db: DatabaseSync, record: AccountLeaseRecord): void {
+    const inflightCount = Math.max(0, Math.trunc(record.inflightOrderCount ?? 0));
     db.prepare(
       `INSERT INTO account_leases
-         (account_fingerprint, pid, instance_id, process_start_time, started_at, heartbeat_at, preserve_until_exit)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+         (account_fingerprint, pid, instance_id, process_start_time, started_at, heartbeat_at, preserve_until_exit, inflight_order_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(account_fingerprint) DO UPDATE SET
          pid = excluded.pid,
          instance_id = excluded.instance_id,
          process_start_time = excluded.process_start_time,
          started_at = excluded.started_at,
          heartbeat_at = excluded.heartbeat_at,
-         preserve_until_exit = excluded.preserve_until_exit`,
+         preserve_until_exit = excluded.preserve_until_exit,
+         inflight_order_count = excluded.inflight_order_count`,
     ).run(
       record.accountFingerprint,
       record.pid,
@@ -741,6 +788,7 @@ export class AccountLeaseManager {
       record.startedAt,
       record.heartbeatAt,
       record.preserveUntilExit ? 1 : 0,
+      inflightCount,
     );
   }
 
@@ -748,9 +796,9 @@ export class AccountLeaseManager {
    * 타 점유자의 Lease 레코드가 회수 가능한 stale 상태인지 판정한다.
    * 1) PID가 종료된 경우
    * 2) Linux 프로세스 시작시각(`processStartTime`)이 현재 PID의 시작시각과 불일치(PID 재사용)하는 경우
-   * 3) `preserve_until_exit === 0`인 일반 Lease에서 하트비트 시각이 `3 * heartbeatIntervalMs`를 초과해 만료된 경우
-   *    (`preserve_until_exit === 1`인 미완료 종료 보존 Lease는 소유 PID 생존·시작시각 일치 동안 단순 TTL 경과로 회수하지 않음: `R4-5`)
-   * 4) 현재 프로세스(`process.pid`)와 동일 PID이면서 활성/보존 레지스트리에 없는 과거 `instanceId`인 경우
+   * 3) `inflight_order_count === 0`이고 `preserve_until_exit === 0`(및 보존 사이드카 불일치)인 유휴 Lease에서 하트비트 시각이 `3 * heartbeatIntervalMs`를 초과해 만료된 경우
+   *    (`inflight_order_count > 0`인 브로커 주문 송신 중 행과 `preserve_until_exit === 1`인 보존 행은 소유 PID 생존·시작시각 일치 동안 단순 TTL 경과로 절대 회수하지 않음: `R4-5` · `R11 Blocker 2`)
+   * 4) 현재 프로세스(`process.pid`)와 동일 PID이면서 활성/보존 레지스트리에 없고 송신 중이 아닌 과거 `instanceId`인 경우
    */
   private isForeignLeaseStale(existing: AccountLeaseRecord, nowMs: number): boolean {
     if (!this.isProcessAlive(existing.pid)) {
@@ -762,9 +810,12 @@ export class AccountLeaseManager {
         return true;
       }
     }
-    const preservedByFlagOrSidecar =
-      Boolean(existing.preserveUntilExit) || this.doesPreserveSidecarMatch(existing);
-    if (!preservedByFlagOrSidecar) {
+    const hasInflightOrder = (existing.inflightOrderCount ?? 0) > 0;
+    const protectedWhileAlive =
+      hasInflightOrder ||
+      Boolean(existing.preserveUntilExit) ||
+      this.doesPreserveSidecarMatch(existing);
+    if (!protectedWhileAlive) {
       const hbMs = Date.parse(existing.heartbeatAt);
       if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
         return true;
@@ -772,7 +823,7 @@ export class AccountLeaseManager {
     }
     if (existing.pid === process.pid && this.pid === process.pid) {
       if (
-        !preservedByFlagOrSidecar &&
+        !protectedWhileAlive &&
         !activeLeaseInstances.has(existing.instanceId) &&
         !preservedLiveLeaseInstances.has(existing.instanceId)
       ) {
@@ -820,11 +871,31 @@ export class AccountLeaseManager {
     this.preserveRetryTimer.unref?.();
   }
 
+  private flushPendingInflightDecrementsInTx(db: DatabaseSync): void {
+    if (this.pendingInflightDecrements.size === 0) return;
+    const stmt = db.prepare(
+      `UPDATE account_leases
+       SET inflight_order_count = MAX(0, inflight_order_count - ?)
+       WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+    );
+    for (const [fp, count] of [...this.pendingInflightDecrements.entries()]) {
+      if (count > 0) {
+        stmt.run(count, fp, this.pid, this.instanceId);
+      }
+      this.pendingInflightDecrements.delete(fp);
+    }
+  }
+
   /**
-   * 현재 인스턴스가 점유 중인 계좌 Lease의 하트비트 시각을 단일 트랜잭션으로 갱신한다.
+   * 현재 인스턴스가 점유 중인 계좌 Lease의 하트비트 시각을 비차단(`PRAGMA busy_timeout = 0`) 트랜잭션으로 갱신한다(`R11 Major 3`).
+   * - 타 연결이 `BEGIN IMMEDIATE` 쓰기 잠금을 보유 중이면 메인 이벤트 루프를 5초 동안 블로킹하지 않고 즉시 반환하여 다음 주기에 재시도한다.
    */
   refreshHeartbeats(): void {
-    if ((this.closed && !this.preservePendingOnClose) || this.heldAccounts.size === 0 || !this.db) {
+    if (
+      (this.closed && !this.preservePendingOnClose) ||
+      (this.heldAccounts.size === 0 && this.pendingInflightDecrements.size === 0) ||
+      !this.db
+    ) {
       return;
     }
     if (this.preservePendingOnClose) {
@@ -836,21 +907,24 @@ export class AccountLeaseManager {
     const db = this.db;
     const nowIso = new Date(this.now()).toISOString();
     try {
-      this.runImmediateTx(db, () => {
-        const stmt = db.prepare(
-          `UPDATE account_leases
-           SET heartbeat_at = ?
-           WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
-        );
-        for (const fp of [...this.heldAccounts]) {
-          const res = stmt.run(nowIso, fp, this.pid, this.instanceId);
-          if (res.changes === 0) {
-            this.heldAccounts.delete(fp);
+      this.withBusyTimeout(db, 0, () => {
+        this.runImmediateTx(db, () => {
+          this.flushPendingInflightDecrementsInTx(db);
+          const stmt = db.prepare(
+            `UPDATE account_leases
+             SET heartbeat_at = ?
+             WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+          );
+          for (const fp of [...this.heldAccounts]) {
+            const res = stmt.run(nowIso, fp, this.pid, this.instanceId);
+            if (res.changes === 0) {
+              this.heldAccounts.delete(fp);
+            }
           }
-        }
+        });
       });
     } catch {
-      // 일시적 잠금 경합은 다음 하트비트에서 재시도
+      // 일시적 잠금 경합(SQLITE_BUSY)은 즉시 반환하여 이벤트 루프 블로킹 없이 다음 하트비트에서 재시도
     }
     this.stopHeartbeatTimerIfIdle();
   }
@@ -870,11 +944,16 @@ export class AccountLeaseManager {
 
       if (existing) {
         if (existing.pid === this.pid && existing.instanceId === this.instanceId) {
+          const pendingDec = this.pendingInflightDecrements.get(fp) ?? 0;
+          if (pendingDec > 0) {
+            this.pendingInflightDecrements.delete(fp);
+          }
           const refreshed: AccountLeaseRecord = {
             ...existing,
             processStartTime: this.processStartTime,
             heartbeatAt: nowIso,
             preserveUntilExit: false,
+            inflightOrderCount: Math.max(0, (existing.inflightOrderCount ?? 0) - pendingDec),
           };
           this.upsertRecordInDb(db, refreshed);
           reacquiredSameInstance = true;
@@ -906,6 +985,7 @@ export class AccountLeaseManager {
         startedAt: this.startedAt,
         heartbeatAt: nowIso,
         preserveUntilExit: false,
+        inflightOrderCount: 0,
       };
       this.upsertRecordInDb(db, created);
       this.gcDeadOrphanPreserveSidecarsInTx(fp, created.instanceId);
@@ -935,6 +1015,7 @@ export class AccountLeaseManager {
       return false;
     }
     let released = false;
+    let keptForInflight = false;
     try {
       if (this.db) {
         const db = this.db;
@@ -945,35 +1026,49 @@ export class AccountLeaseManager {
           currentOnDisk.instanceId === this.instanceId
         ) {
           this.runImmediateTx(db, () => {
+            this.flushPendingInflightDecrementsInTx(db);
             const res = db
               .prepare(
                 `DELETE FROM account_leases
-                 WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+                 WHERE account_fingerprint = ? AND pid = ? AND instance_id = ? AND inflight_order_count <= 0`,
               )
               .run(fp, this.pid, this.instanceId);
             released = res.changes > 0;
+            if (!released) {
+              const stillThere = this.readRecordFromDb(db, fp);
+              keptForInflight = Boolean(
+                stillThere &&
+                  stillThere.pid === this.pid &&
+                  stillThere.instanceId === this.instanceId &&
+                  (stillThere.inflightOrderCount ?? 0) > 0,
+              );
+            }
           });
         }
       }
     } catch {
       // 종료 정리 중 SQLite 오류 무시
     } finally {
-      this.removeOwnPreserveSidecar(fp);
-      this.heldAccounts.delete(fp);
-      this.heldLeaseMeta.delete(fp);
-      this.stopHeartbeatTimerIfIdle();
+      if (!keptForInflight) {
+        this.removeOwnPreserveSidecar(fp);
+        this.heldAccounts.delete(fp);
+        this.heldLeaseMeta.delete(fp);
+        this.stopHeartbeatTimerIfIdle();
+      }
     }
     return released;
   }
 
   /**
-   * 디스크 SQLite에서 현재 계좌 Lease 행을 직접 조회하여 본 인스턴스(`expectedTokenOrHandle`)가
-   * 만료되지 않은 유효 소유권을 실제로 보유 중인지 즉시 펜싱 검증한다(`R10 Blocker 2`).
-   * - 타 인스턴스로 교체되었거나, 프로세스 시작시각이 불일치하거나, 비보존 상태에서 하트비트 TTL(`3 * heartbeatIntervalMs`)이 만료되었으면 `false`를 반환한다.
+   * 디스크 SQLite에서 현재 계좌 Lease 행을 읽기 전용(`SELECT`)으로 즉시 조회하여 본 인스턴스(`expectedTokenOrHandle`)가
+   * 유효 소유권을 실제로 보유 중인지 펜싱 검증한다(`R10 Blocker 2` · `R11 Major 3`).
+   * - WAL 모드에서 타 연결이 `BEGIN IMMEDIATE` 쓰기 잠금을 보유 중이어도 절대 블로킹되지 않는다.
+   * - `options.enforceTtl !== false`(기본값 `true`)이면 비보존·비송신 상태에서 하트비트 TTL(`3 * heartbeatIntervalMs`) 만료 여부까지 엄격 검사한다.
    */
   verifyActiveOwnershipOnDisk(
     accountFingerprint: string,
     expectedTokenOrHandle?: string | symbol,
+    options?: { enforceTtl?: boolean },
   ): boolean {
     if (this.closed) return false;
     const fp = this.assertSafeFingerprint(accountFingerprint);
@@ -988,8 +1083,7 @@ export class AccountLeaseManager {
     if (!expectedToken || expectedToken !== this.instanceId) {
       return false;
     }
-    const db = this.ensureDb();
-    const onDisk = this.readRecordFromDb(db, fp);
+    const onDisk = this.inspect(fp);
     if (!onDisk) {
       return false;
     }
@@ -1003,16 +1097,177 @@ export class AccountLeaseManager {
     ) {
       return false;
     }
-    const preserved =
-      Boolean(onDisk.preserveUntilExit) || this.doesPreserveSidecarMatch(onDisk);
-    if (!preserved) {
-      const nowMs = this.now();
-      const hbMs = Date.parse(onDisk.heartbeatAt);
-      if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
-        return false;
+    if (options?.enforceTtl !== false) {
+      const protectedWhileAlive =
+        (onDisk.inflightOrderCount ?? 0) > 0 ||
+        Boolean(onDisk.preserveUntilExit) ||
+        this.doesPreserveSidecarMatch(onDisk);
+      if (!protectedWhileAlive) {
+        const nowMs = this.now();
+        const hbMs = Date.parse(onDisk.heartbeatAt);
+        if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
+          return false;
+        }
       }
     }
     return true;
+  }
+
+  /**
+   * 실제 브로커 주문 HTTP `transport` 송신 직전 `BEGIN IMMEDIATE` 단일 원자 트랜잭션으로
+   * 소유권·TTL 유효성을 확인하고 `inflight_order_count = inflight_order_count + 1` 펜스를 설정한다(`R11 Blocker 2`).
+   * - `inflight_order_count > 0`인 동안에는 `SIGSTOP` 등으로 프로세스가 일시 정지되어 TTL이 경과하더라도
+   *   소유 PID가 살아 있고 시작시각이 일치하는 한 타 프로세스가 절대 Lease를 회수할 수 없다.
+   * - 이미 만료되었거나 타 소유자로 교체된 경우(`changes === 0`) 타 소유자 디스크·마커를 건드리지 않고 즉시 `AccountLeaseLostError`를 던진다.
+   */
+  beginInflightOrderDispatch(
+    accountFingerprint: string,
+    expectedTokenOrHandle?: string | symbol,
+  ): AccountLeaseRecord {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    if (this.closed) {
+      throw new AccountLeaseLostError(
+        '종료된 AccountLeaseManager에서는 브로커 주문을 전송할 수 없습니다.',
+      );
+    }
+    if (typeof expectedTokenOrHandle === 'symbol') {
+      const handles = this.persistentHandles.get(fp);
+      if (!handles || !handles.has(expectedTokenOrHandle)) {
+        throw new AccountLeaseLostError(
+          '주문 전송 직전 계좌 Lease 핸들이 해제되어 브로커 전송을 즉시 차단했습니다.',
+        );
+      }
+    }
+    const expectedToken =
+      typeof expectedTokenOrHandle === 'string' ? expectedTokenOrHandle : this.instanceId;
+    if (!expectedToken || expectedToken !== this.instanceId) {
+      throw new AccountLeaseLostError(
+        '주문 전송 직전 계좌 Lease 토큰이 불일치하여 브로커 전송을 즉시 차단했습니다.',
+      );
+    }
+
+    const db = this.ensureDb();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ttlMs = 3 * this.heartbeatIntervalMs;
+    const minValidHeartbeatIso = new Date(nowMs - ttlMs).toISOString();
+
+    const txResult = this.runImmediateTx(db, () => {
+      this.flushPendingInflightDecrementsInTx(db);
+      const current = this.readRecordFromDb(db, fp);
+      if (!current || current.pid !== this.pid || current.instanceId !== expectedToken) {
+        return { ok: false as const, holder: current };
+      }
+      if (
+        current.processStartTime !== null &&
+        this.processStartTime !== null &&
+        current.processStartTime !== this.processStartTime
+      ) {
+        return { ok: false as const, holder: current };
+      }
+      const hasSidecarMatch = this.doesPreserveSidecarMatch(current);
+      const hbMs = Date.parse(current.heartbeatAt);
+      const ttlValid =
+        (current.inflightOrderCount ?? 0) > 0 ||
+        Boolean(current.preserveUntilExit) ||
+        hasSidecarMatch ||
+        (Number.isFinite(hbMs) && nowMs - hbMs <= ttlMs);
+      if (!ttlValid) {
+        return { ok: false as const, holder: current };
+      }
+
+      const res = hasSidecarMatch
+        ? db
+            .prepare(
+              `UPDATE account_leases
+               SET inflight_order_count = inflight_order_count + 1,
+                   heartbeat_at = ?
+               WHERE account_fingerprint = ?
+                 AND pid = ?
+                 AND instance_id = ?`,
+            )
+            .run(nowIso, fp, this.pid, expectedToken)
+        : db
+            .prepare(
+              `UPDATE account_leases
+               SET inflight_order_count = inflight_order_count + 1,
+                   heartbeat_at = ?
+               WHERE account_fingerprint = ?
+                 AND pid = ?
+                 AND instance_id = ?
+                 AND (preserve_until_exit = 1 OR inflight_order_count > 0 OR heartbeat_at >= ?)`,
+            )
+            .run(nowIso, fp, this.pid, expectedToken, minValidHeartbeatIso);
+
+      if (Number(res.changes ?? 0) !== 1) {
+        return { ok: false as const, holder: this.readRecordFromDb(db, fp) };
+      }
+      return { ok: true as const, updated: this.readRecordFromDb(db, fp)! };
+    });
+
+    if (!txResult.ok) {
+      this.heldAccounts.delete(fp);
+      this.heldLeaseMeta.delete(fp);
+      this.stopHeartbeatTimerIfIdle();
+      const holder = txResult.holder;
+      const holderSummary =
+        holder && holder.instanceId !== this.instanceId
+          ? `현재 소유자 PID ${holder.pid}`
+          : '하트비트 TTL 만료 또는 소유권 해제';
+      throw new AccountLeaseLostError(
+        `주문 전송 직전 계좌 배타 Lease 소유권 상실(${holderSummary})이 감지되어 브로커 전송을 즉시 차단했습니다.`,
+        holder
+          ? {
+              pid: holder.pid,
+              instanceId: holder.instanceId,
+              processStartTime: holder.processStartTime,
+              startedAt: holder.startedAt,
+              heartbeatAt: holder.heartbeatAt,
+            }
+          : undefined,
+      );
+    }
+
+    return txResult.updated;
+  }
+
+  /**
+   * 브로커 주문 HTTP `transport` 호출 종료 후 `finally`에서 `inflight_order_count`를 1 차감한다(`R11 Blocker 2`).
+   * - 일시적 `SQLITE_BUSY` 발생 시 예외를 삼켜 원래 주문 응답을 보존하고, 미차감분을 큐에 남겨 다음 하트비트·해제 시 자동 정리한다.
+   */
+  endInflightOrderDispatch(
+    accountFingerprint: string,
+    expectedTokenOrHandle?: string | symbol,
+  ): void {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const expectedToken =
+      typeof expectedTokenOrHandle === 'string' ? expectedTokenOrHandle : this.instanceId;
+    if (!expectedToken || expectedToken !== this.instanceId) {
+      return;
+    }
+    if (!this.db) {
+      return;
+    }
+    const db = this.db;
+    try {
+      this.withBusyTimeout(db, 25, () => {
+        this.runImmediateTx(db, () => {
+          const priorPending = this.pendingInflightDecrements.get(fp) ?? 0;
+          const totalDecrement = priorPending + 1;
+          db.prepare(
+            `UPDATE account_leases
+             SET inflight_order_count = MAX(0, inflight_order_count - ?)
+             WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+          ).run(totalDecrement, fp, this.pid, expectedToken);
+          this.pendingInflightDecrements.delete(fp);
+        });
+      });
+    } catch {
+      this.pendingInflightDecrements.set(
+        fp,
+        (this.pendingInflightDecrements.get(fp) ?? 0) + 1,
+      );
+    }
   }
 
   /**
@@ -1531,7 +1786,10 @@ export class AccountLeaseManager {
       try {
         const db = this.db;
         this.runImmediateTx(db, () => {
-          db.prepare('DELETE FROM account_leases WHERE pid = ? AND instance_id = ?').run(
+          this.flushPendingInflightDecrementsInTx(db);
+          db.prepare(
+            'DELETE FROM account_leases WHERE pid = ? AND instance_id = ? AND inflight_order_count <= 0',
+          ).run(
             this.pid,
             this.instanceId,
           );

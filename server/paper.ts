@@ -4232,15 +4232,37 @@ export class PaperBroker {
           if ((this.approval || this.contract?.policy) && (performance.now() - quoteReceived > quoteMs || Date.now() - Date.parse(quote.receivedAt) > quoteMs || Date.now() < Date.parse(quote.receivedAt))) throw new KisNotSent(`승인된 시세의 ${quoteMs / 1000}초 유효기간이 지났습니다.`);
           assertLeaseOwnershipStillValid();
         };
-        const receipt = await this.kis.submit(input, checkRequestWindow => {
-          if (!this.contract) beforeDispatch();
-          else if (!this.store.markStrategyDispatch(local, () => {
-            beforeDispatch();
-            checkRequestWindow();
-            assertLeaseOwnershipStillValid();
-          })) throw new KisNotSent('전송 직전 계약 예약이 없거나 이미 사용됐습니다.');
-        });
-        Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
+        let inflightDispatchStarted = false;
+        const startInflightDispatchFence = () => {
+          if (!leaseGuard || inflightDispatchStarted) return;
+          this.store.accountLease.beginInflightOrderDispatch(
+            leaseGuard.record.accountFingerprint,
+            leaseGuard.record.instanceId,
+          );
+          inflightDispatchStarted = true;
+        };
+        try {
+          const receipt = await this.kis.submit(input, checkRequestWindow => {
+            if (!this.contract) {
+              beforeDispatch();
+              checkRequestWindow();
+              startInflightDispatchFence();
+            } else if (!this.store.markStrategyDispatch(local, () => {
+              beforeDispatch();
+              checkRequestWindow();
+              assertLeaseOwnershipStillValid();
+              startInflightDispatchFence();
+            })) throw new KisNotSent('전송 직전 계약 예약이 없거나 이미 사용됐습니다.');
+          });
+          Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
+        } finally {
+          if (inflightDispatchStarted && leaseGuard) {
+            this.store.accountLease.endInflightOrderDispatch(
+              leaseGuard.record.accountFingerprint,
+              leaseGuard.record.instanceId,
+            );
+          }
+        }
       } catch (error) {
         if (error instanceof AccountLeaseLostError) {
           leaseLostError = error;
