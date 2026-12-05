@@ -16,7 +16,9 @@
     "test": "tsx --test tests/*.test.ts",
     "vts:test": "tsx scripts/vts-runner.ts",
     "test:e2e": "playwright test",
-    "start": "tsx server/index.ts",
+    "start": "node --import tsx server/index.ts",
+    "backup:sqlite": "tsx scripts/backup-sqlite.ts",
+    "backup:verify": "tsx scripts/backup-sqlite.ts --verify",
     "dev:morning": "STOCK_MORNING_REPORT=1 STOCK_MORNING_ANALYST_MODEL=\"${STOCK_MORNING_ANALYST_MODEL:-claude-opus-5-5}\" tsx scripts/dev.ts --realtime"
   },
   "dependencies": {
@@ -24,6 +26,7 @@
     "react-dom": "19.3.1",
     "react-router-dom": "7.18.5",
     "lucide-react": "1.73.0",
+    "tsx": "4.23.15",
     "ws": "^8.23.0",
     "zod": "4.6.7"
   },
@@ -35,7 +38,6 @@
     "@vitejs/plugin-react": "6.3.0",
     "@playwright/test": "1.65.1",
     "typescript": "7.0.2",
-    "tsx": "4.23.15",
     "vite": "8.3.8"
   }
 }

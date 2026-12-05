@@ -298,7 +298,11 @@ export function PaperAutopilotCockpit({
 
   const haltGuide = autopilot.haltReason ? AUTOPILOT_HALT_GUIDANCE[autopilot.haltReason] : null;
   const showHaltBanner = autopilot.haltReason !== null || autopilot.phase === 'halted';
-  const showDefenseBanner = autopilot.wsMode === 'defense_only_rest' || autopilot.phase === 'defense_only_rest';
+  const showProtectiveOnlyBanner =
+    autopilot.protectiveOnlyLatch || autopilot.phase === 'protective_only';
+  const showDefenseBanner =
+    !showProtectiveOnlyBanner &&
+    (autopilot.wsMode === 'defense_only_rest' || autopilot.phase === 'defense_only_rest');
   const showLossLatchBanner = autopilot.lossLatch.locked;
   const showCalendarWarning = Boolean(autopilot.calendarWarning);
 
@@ -775,7 +779,12 @@ export function PaperAutopilotCockpit({
       </header>
 
       {/* 액션 피드백 & 상시 상태 배너 (폴링 갱신 배너는 role="status" polite로 스크린리더 소음 방지) */}
-      {(feedback || showHaltBanner || showDefenseBanner || showLossLatchBanner || showCalendarWarning) && (
+      {(feedback ||
+        showHaltBanner ||
+        showProtectiveOnlyBanner ||
+        showDefenseBanner ||
+        showLossLatchBanner ||
+        showCalendarWarning) && (
         <div className="ap-banners">
           {feedback && (
             <div
@@ -818,6 +827,30 @@ export function PaperAutopilotCockpit({
                 'ap-banner-link',
                 haltGuide?.isUnresolvedJump,
               )}
+            </div>
+          )}
+
+          {showProtectiveOnlyBanner && (
+            <div className="ap-banner tone-warn" data-testid="autopilot-protective-only-banner">
+              <div className="ap-banner-body">
+                <AlertTriangle size={16} aria-hidden="true" />
+                <div className="ap-banner-text">
+                  <strong role="status" aria-live="polite">
+                    조건부 보호 전용(protective_only) 모드 — 모든 자동 경로 신규 매수가 잠겨 있으며 기존 관리 포지션 손절·보호매도만 감시합니다.
+                  </strong>
+                  <p>
+                    장중 재시작 후 8대 안전 게이트를 통과해 보호 감시만 재개되었습니다. 신규 매수까지 재개하려면 명시적으로 정식 재가동을 실행하세요.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="button primary small-button"
+                disabled={armDisabled}
+                onClick={() => void handleArm()}
+              >
+                {arming ? '재가동 준비 중…' : '정식 자율 모의매매 재가동'}
+              </button>
             </div>
           )}
 
@@ -1714,6 +1747,17 @@ export function PaperAutopilotCockpit({
                 onChange={e => updateDraftField('autoPostClose', e.target.checked)}
               />
               <span>장후 자동 마감·이월·일지 기록</span>
+            </label>
+
+            <label className="ap-check-field" htmlFor={`${idPrefix}-protectiveResumeOnRestart`}>
+              <input
+                id={`${idPrefix}-protectiveResumeOnRestart`}
+                type="checkbox"
+                disabled={policyInputsDisabled}
+                checked={editor.draft.protectiveResumeOnRestart}
+                onChange={e => updateDraftField('protectiveResumeOnRestart', e.target.checked)}
+              />
+              <span>재시작 시 조건부 보호 전용(protective_only) 감시 재개 허용 (OPT-IN)</span>
             </label>
           </div>
 

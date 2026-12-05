@@ -25,6 +25,7 @@ export const AUTOPILOT_PHASE_META: Record<PaperAutopilotPhase, { label: string; 
   arming: { label: '가동 준비', tone: 'info' },
   pre_open_ready: { label: '장전 준비 완료', tone: 'info' },
   live_ws: { label: '실시간 운용', tone: 'ok' },
+  protective_only: { label: '보호 전용 재개', tone: 'warn' },
   defense_only_rest: { label: '방어 전용 REST', tone: 'warn' },
   post_close_done: { label: '장후 마감 완료', tone: 'ok' },
   halted: { label: '강제 정지', tone: 'danger' },
@@ -61,6 +62,7 @@ export const AUTOPILOT_EVENT_KIND_LABELS: Record<PaperAutopilotEventKind, string
   halted: '강제 정지',
   daily_close: '장후 마감',
   foreign_order: '외부 주문',
+  protective_resume: '보호 전용 재개',
 };
 
 /** 소켓 점유 주체 한국어 라벨 매핑. */
@@ -309,6 +311,9 @@ export function describeSizingStageStatus(
   if (autopilot.effectiveLimits.ledgerProtectiveExitSlotsRemaining <= 25) {
     return { badgeLabel: '원장 슬롯 임박', tone: 'danger' };
   }
+  if (autopilot.protectiveOnlyLatch || autopilot.phase === 'protective_only') {
+    return { badgeLabel: '매수 차단 (보호전용)', tone: 'warn' };
+  }
   if (!autopilot.effectiveLimits.ledgerBuyAllowed || riskHalted || autopilot.lossLatch.locked) {
     return { badgeLabel: '매수 잠금', tone: 'warn' };
   }
@@ -378,6 +383,14 @@ export function describeDefenseMonitorStatus(autopilot: PaperAutopilotSnapshot):
     };
   }
 
+  if (autopilot.protectiveOnlyLatch || autopilot.phase === 'protective_only') {
+    return {
+      badgeLabel: '보호 전용',
+      statusLine: `조건부 보호 전용 감시 중 (신규 매수 차단 · 보유 ${count}종목 손절 보호)`,
+      tone: 'warn',
+    };
+  }
+
   if (autopilot.wsMode === 'defense_only_rest' || autopilot.phase === 'defense_only_rest') {
     return {
       badgeLabel: 'REST 방어',
@@ -434,6 +447,7 @@ export interface PolicyFormDraft {
   atrMultiplier: string;
   useStudioCandidates: boolean;
   autoPostClose: boolean;
+  protectiveResumeOnRestart: boolean;
 }
 
 const POLICY_DRAFT_KEYS: (keyof PolicyFormDraft)[] = [
@@ -453,6 +467,7 @@ const POLICY_DRAFT_KEYS: (keyof PolicyFormDraft)[] = [
   'atrMultiplier',
   'useStudioCandidates',
   'autoPostClose',
+  'protectiveResumeOnRestart',
 ];
 
 /** 서버 `PaperAutopilotPolicy` 객체를 폼 편집 초안으로 변환한다. */
@@ -474,6 +489,7 @@ export function policyToFormDraft(policy: PaperAutopilotPolicy): PolicyFormDraft
     atrMultiplier: String(policy.atrMultiplier),
     useStudioCandidates: policy.useStudioCandidates,
     autoPostClose: policy.autoPostClose,
+    protectiveResumeOnRestart: policy.protectiveResumeOnRestart,
   };
 }
 
@@ -531,6 +547,9 @@ export function mergeUserChangesOntoLatestPolicy(
   if (draft.atrMultiplier !== baseDraft.atrMultiplier) merged.atrMultiplier = draft.atrMultiplier;
   if (draft.useStudioCandidates !== baseDraft.useStudioCandidates) merged.useStudioCandidates = draft.useStudioCandidates;
   if (draft.autoPostClose !== baseDraft.autoPostClose) merged.autoPostClose = draft.autoPostClose;
+  if (draft.protectiveResumeOnRestart !== baseDraft.protectiveResumeOnRestart) {
+    merged.protectiveResumeOnRestart = draft.protectiveResumeOnRestart;
+  }
 
   return merged;
 }
@@ -612,6 +631,9 @@ export function evaluatePolicyDraft(
   }
   if (draft.autoPostClose !== basePolicy.autoPostClose) {
     parsedValues.autoPostClose = draft.autoPostClose;
+  }
+  if (draft.protectiveResumeOnRestart !== basePolicy.protectiveResumeOnRestart) {
+    parsedValues.protectiveResumeOnRestart = draft.protectiveResumeOnRestart;
   }
 
   for (const key of Object.keys(POLICY_NUMERIC_RULES) as NumericPolicyKey[]) {

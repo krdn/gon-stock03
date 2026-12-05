@@ -14,13 +14,17 @@ const status = {
   pending_match: '복구 매칭 유예',
   acknowledged: '외부 주문 확인됨',
 };
-const action = { sending: '주문 전송 시작', response: '주문 응답', reconcile: '주문 대조', reconcile_contradiction: '종결 주문 대조 모순', 'buy-halt-clear': '체결 모순 매수 잠금 해제', foreign_order: '외부 주문 감지', 'foreign-order-acknowledge': '외부 주문 확인 해제', restart: '재시작 불명 전환', 'recovery-inspect': '불명 복구 조회', 'recovery-confirm': '불명 복구 확인', 'cancel-attempt': '한정 취소 시도', 'cancel-response': '한정 취소 응답' };
+const action = { sending: '주문 전송 시작', response: '주문 응답', reconcile: '주문 대조', reconcile_contradiction: '종결 주문 대조 모순', 'buy-halt-clear': '체결 모순 매수 잠금 해제', 'owner-reanchor': '포지션 소유자 재앵커링', foreign_order: '외부 주문 감지', 'foreign-order-acknowledge': '외부 주문 확인 해제', restart: '재시작 불명 전환', 'recovery-inspect': '불명 복구 조회', 'recovery-confirm': '불명 복구 확인', 'cancel-attempt': '한정 취소 시도', 'cancel-response': '한정 취소 응답' };
 export function paperEvent(audit: PaperAudit, read: boolean): Event {
   const requestId = z.uuid().safeParse(audit.requestId);
   const detail =
     audit.action === 'reconcile_contradiction'
       ? `이미 종결(${status[audit.after]})된 주문 또는 포지션 원장에 모순된 KIS 대조 응답이 감지되어 원장 덮어쓰기를 차단했습니다. KIS 모의 매매 화면의 원장과 감사 이력을 확인하세요.`
-      : audit.action === 'foreign_order'
+      : audit.action === 'owner-reanchor'
+        ? audit.ownerReanchor
+          ? `운영자 잠금 해제 후 브로커 실잔고(${audit.ownerReanchor.heldQty}주) 기준으로 종목(${audit.ownerReanchor.code}) 소유자 수량을 재정렬했습니다(managedQty ${audit.ownerReanchor.beforeManagedQty}→${audit.ownerReanchor.afterManagedQty}주, autopilot ${audit.ownerReanchor.beforeOwners.autopilot}→${audit.ownerReanchor.afterOwners.autopilot}주 · manual ${audit.ownerReanchor.beforeOwners.manual}→${audit.ownerReanchor.afterOwners.manual}주 · probation ${audit.ownerReanchor.beforeOwners.probation}→${audit.ownerReanchor.afterOwners.probation}주).`
+          : '운영자 잠금 해제 후 브로커 실잔고 기준으로 포지션 소유자 수량을 재정렬했습니다.'
+        : audit.action === 'foreign_order'
         ? audit.before === 'acknowledged'
           ? '개별 확인 해제했던 외부 브로커 주문에 추가 체결이 감지되어 자동 경로 신규 매수를 재차단했습니다. KIS 모의 매매 화면에서 외부 주문을 다시 확인하세요.'
           : audit.before === 'pending_match'

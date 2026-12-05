@@ -32,6 +32,7 @@ import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput
 import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
+import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
 import { PaperBroker, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
 import type { StateSnapshot } from '../shared/model.ts';
@@ -43,9 +44,10 @@ import { MarketData } from './market-data.ts';
 import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
 import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
 import { validateStrategyGenome } from '../shared/quant/genome.ts';
-import { AccountLeaseConflictError } from './account-lease.ts';
+import { AccountLeaseConflictError, AccountLeaseLostError } from './account-lease.ts';
 import { AutopilotHttpError, PaperAutopilot } from './autopilot/service.ts';
 import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
+import { P0AlertNotifier } from './notifier.ts';
 
 const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
   missing: 'KIS 모의 설정 미주입',
@@ -84,9 +86,9 @@ export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): strin
     return `입력 검증 실패로 주문이 차단되었습니다. 종목·수량·가격·요청 ID 형식을 확인하세요. ${UNSENT_ORDER_SUFFIX}`;
   }
 
-  // 1-b) 구조적 전송 이전 확정: 단일 호스트 계좌 배타 Lease 충돌(409)
-  if (error instanceof AccountLeaseConflictError) {
-    return kis.redactSensitive(`계좌 배타 점유 충돌(${cleanText(error.message)}). ${UNSENT_ORDER_SUFFIX}`);
+  // 1-b) 구조적 전송 이전 확정: 단일 호스트 계좌 배타 Lease 충돌 또는 전송 직전 소유권 상실(409)
+  if (error instanceof AccountLeaseConflictError || error instanceof AccountLeaseLostError) {
+    return kis.redactSensitive(`계좌 배타 점유 차단(${cleanText(error.message)}). ${UNSENT_ORDER_SUFFIX}`);
   }
   // 2) 주문/정정취소 전송 엔드포인트 오류: 절대 미전송 단정 금지
   const isOrderDispatchEndpoint = (endpoint?: string): boolean =>
@@ -178,7 +180,17 @@ async function body(req: IncomingMessage, limit = 16384) {
 function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(data));
 }
-export function makeServer(store: Store, kis = KisClient.fromEnvironment(), ports = [4303, 4304], approval?: PaperApproval, realtimeOptions?: { config?: RealtimeConfig; connect?: SocketFactory; now?: () => number }, contract?: StrategyContract, checkInstrument?: () => void, researchOptions?: ResearchMountOptions) {
+export function makeServer(
+  store: Store,
+  kis = KisClient.fromEnvironment(),
+  ports = [4303, 4304],
+  approval?: PaperApproval,
+  realtimeOptions?: { config?: RealtimeConfig; connect?: SocketFactory; now?: () => number },
+  contract?: StrategyContract,
+  checkInstrument?: () => void,
+  researchOptions?: ResearchMountOptions,
+  alertNotifier?: P0AlertNotifier,
+) {
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
   let research: ResearchMountHandle;
   try {
@@ -218,6 +230,22 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     market.envNotice,
   );
   const account = () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured');
+  const notifier =
+    alertNotifier ??
+    P0AlertNotifier.fromEnvironment({
+      now: realtimeOptions?.now,
+      extraSecretsProvider: () => [realtime.configuredHtsId(), realtime.configuredApprovalKey()],
+    });
+  paper.setNotifier(notifier);
+  kis.setCircuitBreakerObserver((info) => {
+    notifier.notifyP0({
+      eventType: 'circuit_breaker',
+      entityKey: account(),
+      title: 'KIS API 연속 치명 오류 서킷브레이커 발동',
+      detail: `${info.endpoint} 연속 ${info.consecutiveFailures}회 실패(${info.kind}) · ${info.message}`,
+      severity: 'critical',
+    });
+  });
   const scan = new MorningScan(store, kis, market);
   const sync = new MarketDataSync(store,kis,market,()=>scan.state.running);
   const readPromotedStudioCandidates = (): PromotedStudioCandidateInput[] => {
@@ -310,6 +338,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     now: realtimeOptions?.now,
     notice: market.envNotice,
     readPromotedStudioCandidates,
+    notifier,
   });
   let generating = false;
   async function resolveCarryPrevious(day: string) {
@@ -462,8 +491,41 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
   const startedAt = new Date().toISOString();
   const origins = new Set(ports.filter(port => port > 0).flatMap(port => [`http://127.0.0.1:${port}`, `http://localhost:${port}`]));
   const hosts = new Set([...origins].map(origin => new URL(origin).host));
+  let inFlightHttpHandlers = 0;
+  const httpIdleWaiters = new Set<() => void>();
+  const waitForHttpHandlersIdle = async (waitMs: number): Promise<boolean> => {
+    if (inFlightHttpHandlers === 0) return true;
+    const bounded = Math.max(1, Math.floor(waitMs));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        new Promise<true>((resolveIdle) => {
+          if (inFlightHttpHandlers === 0) {
+            resolveIdle(true);
+            return;
+          }
+          const onIdle = () => {
+            if (inFlightHttpHandlers === 0) {
+              httpIdleWaiters.delete(onIdle);
+              resolveIdle(true);
+            }
+          };
+          httpIdleWaiters.add(onIdle);
+        }),
+        new Promise<false>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(false), bounded);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
   const server = createServer(async (req, res) => {
-    if (!hosts.has(req.headers.host ?? '') || (req.headers.origin && !origins.has(req.headers.origin)) || req.headers['sec-fetch-site'] === 'cross-site') { json(res, 403, { error: '로컬 워크스페이스에서만 접근할 수 있습니다.' }); return; }
+    inFlightHttpHandlers += 1;
+    try {
+      if (!hosts.has(req.headers.host ?? '') || (req.headers.origin && !origins.has(req.headers.origin)) || req.headers['sec-fetch-site'] === 'cross-site') { json(res, 403, { error: '로컬 워크스페이스에서만 접근할 수 있습니다.' }); return; }
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     let eventRequestId: string | undefined;
     try {
@@ -472,7 +534,62 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
       if (path === '/api/state' && req.method === 'GET') {
         const now = new Date().toISOString();
-        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), executionBuyHalt: paper.executionBuyHaltSnapshot(), ...paper.foreignOrdersSnapshot(), realtime: realtime.status(), autopilot: autopilot.snapshot() };
+        const redactFn = (text: string) => kis.redactSensitive(text);
+        const rawAutopilotSnap = autopilot.snapshot();
+        const autopilotSnap = {
+          ...rawAutopilotSnap,
+          message: redactFn(rawAutopilotSnap.message),
+          events: rawAutopilotSnap.events.map((ev) => ({
+            ...ev,
+            title: redactFn(ev.title),
+            detail: redactFn(ev.detail),
+          })),
+          lastProtectiveResumeEvaluation: rawAutopilotSnap.lastProtectiveResumeEvaluation
+            ? {
+                ...rawAutopilotSnap.lastProtectiveResumeEvaluation,
+                blockReasons: rawAutopilotSnap.lastProtectiveResumeEvaluation.blockReasons.map(redactFn),
+              }
+            : null,
+        };
+        const rawProtectiveStatus = autopilot.protectiveResumeStatus();
+        const protectiveStatus = {
+          ...rawProtectiveStatus,
+          lastProtectiveResumeEvaluation: rawProtectiveStatus.lastProtectiveResumeEvaluation
+            ? {
+                ...rawProtectiveStatus.lastProtectiveResumeEvaluation,
+                blockReasons: rawProtectiveStatus.lastProtectiveResumeEvaluation.blockReasons.map(redactFn),
+              }
+            : null,
+        };
+        const rawBuyHalt = paper.executionBuyHaltSnapshot();
+        const safeBuyHalt = rawBuyHalt
+          ? {
+              ...rawBuyHalt,
+              reason: rawBuyHalt.reason ? redactFn(rawBuyHalt.reason) : rawBuyHalt.reason,
+            }
+          : rawBuyHalt;
+        const safeEvents = redactSensitiveValue(store.events(), [], process.env, redactFn);
+        const safeForeignOrdersSnap = redactSensitiveValue(
+          paper.foreignOrdersSnapshot(),
+          [],
+          process.env,
+          redactFn,
+        );
+        const snapshot: StateSnapshot = {
+          ...store.read(),
+          events: safeEvents,
+          instanceId,
+          startedAt,
+          status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now },
+          connection: redactSensitiveValue(kis.connection(), [], process.env, redactFn),
+          paperRisk: redactSensitiveValue(paper.riskSnapshot(), [], process.env, redactFn),
+          executionBuyHalt: safeBuyHalt,
+          ...safeForeignOrdersSnap,
+          alerting: redactSensitiveValue(notifier.snapshot(), [], process.env, redactFn),
+          ...protectiveStatus,
+          realtime: redactSensitiveValue(realtime.status(), [], process.env, redactFn),
+          autopilot: autopilotSnap,
+        };
         json(res, 200, snapshot); return;
       }
       if (path === '/api/autopilot' && req.method === 'GET') {
@@ -819,6 +936,13 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         if (path === '/api/risk/halt' && haltInput.parse(input).halted) {
           realtime.stop(true);
           autopilot.onRiskHalt();
+          notifier.notifyP0({
+            eventType: 'halted',
+            entityKey: `${account()}:risk_halted`,
+            title: '전역 긴급정지(risk.halted) 발동',
+            detail: '운영자 요청으로 전역 신규 주문과 자율 운용이 즉시 정지되었습니다.',
+            severity: 'critical',
+          });
         }
         const result = store.update(state => {
           switch (path) {
@@ -905,7 +1029,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       const type = ({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' } as Record<string, string>)[extname(file)] ?? 'application/octet-stream';
       res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' }); res.end(req.method === 'HEAD' ? undefined : bytes);
     } catch (error) {
-      if (error instanceof AccountLeaseConflictError) {
+      if (error instanceof AccountLeaseConflictError || error instanceof AccountLeaseLostError) {
         if (path === '/api/kis/order') {
           try {
             store.update(state => {
@@ -1026,6 +1150,14 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         catch { json(res, 500, { error: storageErrorMessage }); return; }
       }
       json(res, 400, { error: message });
+      }
+    } finally {
+      inFlightHttpHandlers = Math.max(0, inFlightHttpHandlers - 1);
+      if (inFlightHttpHandlers === 0) {
+        for (const notify of [...httpIdleWaiters]) {
+          notify();
+        }
+      }
     }
   });
   // An explicitly launched morning service collects read-only data before its verified session.
@@ -1086,36 +1218,282 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
     });
   });
+  let shutdownPromise: Promise<{
+    ok: boolean;
+    drained: boolean;
+    errors: string[];
+    steps: string[];
+  }> | null = null;
+  const shutdownGracefully = (
+    timeoutMs = 2_500,
+    options?: { httpDrainedCleanly?: boolean; httpCloseError?: string },
+  ): Promise<{ ok: boolean; drained: boolean; errors: string[]; steps: string[] }> => {
+    if (shutdownPromise !== null) {
+      return shutdownPromise;
+    }
+    shutdownPromise = (async () => {
+      const errors: string[] = [];
+      const steps: string[] = [];
+      const boundedMs = Math.max(25, Math.floor(timeoutMs));
+      const deadlineMs = Date.now() + boundedMs;
+      const remainingBudgetMs = () => Math.max(10, deadlineMs - Date.now());
+
+      // 1단계: 신규 스케줄러·스캔·자율 운용·실시간 작업 즉시 중단 (계좌 Lease 해제는 전 경로 drain 완료 뒤까지 유예)
+      steps.push('stop_accepting_and_workers');
+      clearInterval(scheduler);
+      try {
+        scan.close();
+      } catch (err) {
+        errors.push(`scan.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        autopilot.close({ deferLeaseRelease: true });
+      } catch (err) {
+        errors.push(`autopilot.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        realtime.stop(true);
+      } catch (err) {
+        errors.push(`realtime.stop failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      // 2단계(R4-3): ① HTTP 인플라이트 핸들러 종료 · ② Autopilot 직렬 큐 · ③ PaperBroker 직렬 큐/대조 drain 완료 전수 확인
+      steps.push('drain_inflight');
+      let httpDrainedCleanly = options?.httpDrainedCleanly !== false;
+      if (!httpDrainedCleanly && options?.httpCloseError) {
+        errors.push(options.httpCloseError);
+      }
+      if (inFlightHttpHandlers > 0) {
+        const handlersIdle = await waitForHttpHandlersIdle(remainingBudgetMs());
+        if (!handlersIdle) {
+          httpDrainedCleanly = false;
+          errors.push(
+            `in-flight HTTP request handlers (${inFlightHttpHandlers}) timed out after ${boundedMs}ms`,
+          );
+        }
+      }
+
+      let autopilotDrainedCleanly = false;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const apBudget = remainingBudgetMs();
+        const drainOutcome = await Promise.race([
+          autopilot
+            .flushQueue()
+            .then(() => 'drained' as const)
+            .catch((err) => {
+              errors.push(
+                `autopilot.flushQueue failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+              return 'error' as const;
+            }),
+          new Promise<'timeout'>((resolveTimeout) => {
+            drainTimer = setTimeout(() => resolveTimeout('timeout'), apBudget);
+            drainTimer.unref?.();
+          }),
+        ]);
+        if (drainOutcome === 'drained') {
+          autopilotDrainedCleanly = true;
+        } else if (drainOutcome === 'timeout') {
+          errors.push(`autopilot.flushQueue timed out after ${apBudget}ms`);
+        }
+      } finally {
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+      }
+
+      let paperDrainedCleanly = false;
+      try {
+        const paperBudget = remainingBudgetMs();
+        const paperRes = await paper.drain(paperBudget);
+        paperDrainedCleanly = paperRes.drained;
+        if (!paperDrainedCleanly) {
+          errors.push(`paper.drain timed out after ${paperBudget}ms`);
+        }
+      } catch (err) {
+        errors.push(`paper.drain failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      try {
+        const notifierDrained = await notifier.close(Math.min(2_000, remainingBudgetMs()));
+        if (!notifierDrained || notifier.hasPendingWork()) {
+          errors.push('notifier drain incomplete before timeout');
+        }
+      } catch (err) {
+        errors.push(`notifier.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      try {
+        await research.close();
+      } catch (err) {
+        errors.push(`research.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      const allDrainedCleanly =
+        httpDrainedCleanly && autopilotDrainedCleanly && paperDrainedCleanly;
+
+      // 3단계(R4-3): HTTP · Autopilot · PaperBroker 전 경로 drain 완료가 확정된 경우에만 계좌 배타 Lease를 능동 해제한다.
+      // 하나라도 미완료/타임아웃이면 release_account_lease를 절대 실행하지 않고 소유권을 유지한 채 ok=false로 종료한다.
+      if (allDrainedCleanly) {
+        steps.push('release_account_lease');
+        try {
+          autopilot.releaseOwnedAccountLease();
+          if (kis.configured()) {
+            const fp = kis.accountFingerprint();
+            if (contract || approval || store.accountLease.hasDirectAcquire(fp)) {
+              store.accountLease.release(fp);
+            }
+          }
+        } catch (err) {
+          errors.push(
+            `accountLease.release failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } else {
+        steps.push('retain_account_lease_on_unconfirmed_drain');
+      }
+
+      return {
+        ok: errors.length === 0 && allDrainedCleanly,
+        drained: allDrainedCleanly,
+        errors,
+        steps,
+      };
+    })();
+    return shutdownPromise;
+  };
+
+  /**
+   * 프로덕션 엔트리(`server/index.ts`) 종료 오케스트레이션:
+   * HTTP 수신 닫기 → `shutdownGracefully(remainingMs)` → 드레인 미완료/실패 시 `store.close({ preserveHeldLeases: true })`로
+   * 디스크 배타 Lease(`preserve_until_exit = 1`)를 유지한 채 실패 코드(`ok: false`)를 반환한다(`m1` + `R4-3` + `R4-5`).
+   */
+  const stopAndCloseStore = async (
+    timeoutMs = 2_500,
+  ): Promise<{
+    ok: boolean;
+    drained: boolean;
+    leasePreserved: boolean;
+    errors: string[];
+    steps: string[];
+  }> => {
+    const boundedMs = Math.max(50, Math.floor(timeoutMs));
+    const startedMs = Date.now();
+    let shutdownFailed = false;
+    let httpCloseTimedOut = false;
+    let httpCloseError: string | undefined;
+
+    server.closeIdleConnections?.();
+    for (const [socket, active] of sockets) {
+      if (active <= 0) socket.destroy();
+    }
+    await new Promise<void>((resolveClose) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolveClose();
+      };
+      if (!server.listening) {
+        finish();
+        return;
+      }
+      const httpWaitMs = Math.min(3_000, Math.max(25, Math.floor(boundedMs / 2)));
+      const fallbackTimer = setTimeout(() => {
+        httpCloseTimedOut = true;
+        httpCloseError = `HTTP server close timed out after ${httpWaitMs}ms`;
+        server.closeAllConnections?.();
+        finish();
+      }, httpWaitMs);
+      fallbackTimer.unref?.();
+      rawClose((closeErr?: Error) => {
+        clearTimeout(fallbackTimer);
+        if (closeErr) {
+          shutdownFailed = true;
+          httpCloseError = `HTTP server close failed: ${closeErr.message}`;
+        }
+        finish();
+      });
+    });
+
+    if (httpCloseTimedOut) {
+      shutdownFailed = true;
+    }
+
+    let drained = false;
+    let errors: string[] = [];
+    let steps: string[] = [];
+    const remainingMs = Math.max(25, boundedMs - (Date.now() - startedMs));
+    try {
+      const result = await shutdownGracefully(remainingMs, {
+        httpDrainedCleanly: !httpCloseTimedOut && !shutdownFailed,
+        httpCloseError,
+      });
+      drained = result.drained;
+      errors = [...result.errors];
+      steps = [...result.steps];
+      if (!result.ok || !result.drained) {
+        shutdownFailed = true;
+      }
+    } catch (err) {
+      shutdownFailed = true;
+      errors.push(err instanceof Error ? err.message : '알 수 없는 종료 코디네이터 오류');
+    }
+
+    const shouldPreserveLeases = shutdownFailed || !drained;
+    let preservedOnDiskCount = 0;
+    let preserveFailedCount = 0;
+    let preserveError: string | null = null;
+    try {
+      store.close({ preserveHeldLeases: shouldPreserveLeases });
+      preservedOnDiskCount = store.accountLease.lastPreservedLeaseCount();
+      preserveFailedCount = store.accountLease.lastPreserveFailedLeaseCount();
+      preserveError = store.accountLease.lastPreserveLeaseError();
+      if (shouldPreserveLeases && (preserveFailedCount > 0 || preserveError !== null)) {
+        shutdownFailed = true;
+        errors.push(
+          preserveError ??
+            `ACCOUNT_LEASE_PRESERVE_MARK_FAILED: failed to confirm preserve_until_exit=1 (${preserveFailedCount} unconfirmed)`,
+        );
+      }
+    } catch (err) {
+      shutdownFailed = true;
+      errors.push(err instanceof Error ? err.message : 'store.close 실패');
+    }
+
+    return {
+      ok: !shutdownFailed && drained && errors.length === 0,
+      drained,
+      leasePreserved:
+        shouldPreserveLeases &&
+        preserveFailedCount === 0 &&
+        preserveError === null &&
+        preservedOnDiskCount > 0,
+      errors,
+      steps,
+    };
+  };
+
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
-    const finalizeClose = () => {
-      rawClose(callback);
-      server.closeIdleConnections?.();
-      for (const [socket, active] of sockets) {
-        if (active <= 0) socket.destroy();
-      }
-    };
-    if (research.hasActiveService()) {
-      void research.close().finally(finalizeClose);
-    } else {
-      finalizeClose();
+    const wasListening = server.listening;
+    server.closeIdleConnections?.();
+    for (const [socket, active] of sockets) {
+      if (active <= 0) socket.destroy();
     }
+    if (!wasListening) {
+      void shutdownGracefully(1_500).finally(() => {
+        callback?.();
+      });
+      return server;
+    }
+    rawClose((closeErr?: Error) => {
+      void shutdownGracefully(1_500).finally(() => {
+        callback?.(closeErr);
+      });
+    });
     return server;
   }) as typeof server.close;
-  server.on('close', () => {
-    clearInterval(scheduler);
-    scan.close();
-    autopilot.close();
-    realtime.stop(true);
-    if (kis.configured()) {
-      try {
-        store.accountLease.release(kis.accountFingerprint());
-      } catch {
-        // 종료 정리 중 lease 해제 오류 무시
-      }
-    }
-    void research.close();
-  });
+
   if (ports.includes(0)) {
     server.once('listening', () => {
       const address = server.address();
@@ -1127,5 +1505,10 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
     });
   }
-  return server;
+  return Object.assign(server, {
+    autopilot,
+    notifier,
+    shutdownGracefully,
+    stopAndCloseStore,
+  });
 }

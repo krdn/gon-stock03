@@ -6,6 +6,7 @@ import { dailyInput, INTRADAY_REFRESH_MS, MARKET_REFRESH_MS, marketDate, ORDERBO
 import { codeSchema } from '../shared/contracts.ts';
 import { isoDay, resolveSessionNotice } from '../shared/krx-calendar.ts';
 import { exchangeNotice, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
+import { redactSensitive as redactSharedSensitive } from './redact.ts';
 
 /**
  * 환경변수 `KRX_EXCHANGE_NOTICE`를 파싱·검증해 반환한다(미설정 시 `undefined`, 형식·도메인 불일치 시 예외).
@@ -166,6 +167,19 @@ export interface KisClientOptions {
   random?: () => number;
   /** 단조 시계(ms). 기본값은 호출 시점의 `performance.now()`. */
   monotonicNow?: () => number;
+  /** 연속 치명 오류(upstream/network/permission) 서킷브레이커 발동 임계치(기본 5회). */
+  circuitBreakerThreshold?: number;
+  /** 서킷브레이커 오픈 유지 시간(ms, 기본 60,000ms). */
+  circuitBreakerCooldownMs?: number;
+  /** 서킷브레이커 오픈 전환 시 단방향 관측·알림 콜백. */
+  onCircuitBreakerTrip?: (info: {
+    consecutiveFailures: number;
+    kind: ConnectionFailure['kind'];
+    endpoint: string;
+    httpStatus?: number;
+    message: string;
+    openUntilMs: number;
+  }) => void;
 }
 
 type BeforeSend = (checkRequestWindow: () => void) => void;
@@ -348,6 +362,11 @@ export class KisClient {
   private readonly rateLimitCooldownMs: number;
   private readonly random: () => number;
   private readonly monotonicNow: () => number;
+  private consecutiveCircuitFailures = 0;
+  private circuitOpenUntilMs = -Infinity;
+  private readonly circuitBreakerThreshold: number;
+  private readonly circuitBreakerCooldownMs: number;
+  private circuitBreakerObserver?: KisClientOptions['onCircuitBreakerTrip'];
   constructor(
     private credentials: Credentials,
     private transport: typeof fetch = fetch,
@@ -374,6 +393,83 @@ export class KisClient {
     this.rateLimitCooldownMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(0, Math.floor(rawCooldown)));
     this.random = options.random ?? Math.random;
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
+    this.circuitBreakerThreshold =
+      typeof options.circuitBreakerThreshold === 'number' &&
+      Number.isFinite(options.circuitBreakerThreshold) &&
+      options.circuitBreakerThreshold >= 1
+        ? Math.floor(options.circuitBreakerThreshold)
+        : 5;
+    this.circuitBreakerCooldownMs =
+      typeof options.circuitBreakerCooldownMs === 'number' &&
+      Number.isFinite(options.circuitBreakerCooldownMs) &&
+      options.circuitBreakerCooldownMs >= 0
+        ? Math.floor(options.circuitBreakerCooldownMs)
+        : 60_000;
+    this.circuitBreakerObserver = options.onCircuitBreakerTrip;
+  }
+  /** 서킷브레이커 발동 감시 콜백을 등록한다. */
+  setCircuitBreakerObserver(observer: KisClientOptions['onCircuitBreakerTrip']): void {
+    this.circuitBreakerObserver = observer;
+  }
+  /** 현재 KIS 서킷브레이커가 오픈(활성) 상태인지 반환한다. */
+  isCircuitBreakerActive(): boolean {
+    return this.now() < this.circuitOpenUntilMs;
+  }
+  /** 서킷브레이커를 수동/테스트 목적으로 즉시 오픈 상태로 전환한다. */
+  tripCircuitBreaker(reason = 'KIS 서킷브레이커 발동', cooldownMs = this.circuitBreakerCooldownMs): void {
+    const nowMs = this.now();
+    const wasOpen = nowMs < this.circuitOpenUntilMs;
+    this.consecutiveCircuitFailures = Math.max(this.consecutiveCircuitFailures, this.circuitBreakerThreshold);
+    this.circuitOpenUntilMs = nowMs + Math.max(1, Math.floor(cooldownMs));
+    if (!wasOpen && this.circuitBreakerObserver) {
+      try {
+        this.circuitBreakerObserver({
+          consecutiveFailures: this.consecutiveCircuitFailures,
+          kind: 'upstream',
+          endpoint: '/manual-circuit-trip',
+          message: this.redactSensitive(reason),
+          openUntilMs: this.circuitOpenUntilMs,
+        });
+      } catch {
+        // 관측 콜백 예외 격리
+      }
+    }
+  }
+  /** 서킷브레이커 상태를 초기화한다. */
+  resetCircuitBreaker(): void {
+    this.consecutiveCircuitFailures = 0;
+    this.circuitOpenUntilMs = -Infinity;
+  }
+  private recordCircuitFailure(info: {
+    kind: ConnectionFailure['kind'];
+    endpoint: string;
+    httpStatus?: number;
+    message: string;
+  }): void {
+    if (info.kind !== 'upstream' && info.kind !== 'network' && info.kind !== 'permission') {
+      return;
+    }
+    this.consecutiveCircuitFailures += 1;
+    if (this.consecutiveCircuitFailures < this.circuitBreakerThreshold) {
+      return;
+    }
+    const nowMs = this.now();
+    const wasOpen = nowMs < this.circuitOpenUntilMs;
+    this.circuitOpenUntilMs = nowMs + Math.max(1, this.circuitBreakerCooldownMs);
+    if (!wasOpen && this.circuitBreakerObserver) {
+      try {
+        this.circuitBreakerObserver({
+          consecutiveFailures: this.consecutiveCircuitFailures,
+          kind: info.kind,
+          endpoint: info.endpoint,
+          ...(info.httpStatus !== undefined ? { httpStatus: info.httpStatus } : {}),
+          message: this.redactSensitive(info.message),
+          openUntilMs: this.circuitOpenUntilMs,
+        });
+      } catch {
+        // 관측 콜백 예외 격리
+      }
+    }
   }
   /** 현재 EGW00201 동적 쿨다운 값(ms)을 반환한다(관측·테스트 검증용). */
   currentDynamicCooldownMs(): number {
@@ -409,14 +505,13 @@ export class KisClient {
    * 문자열에서 앱 키·시크릿·계좌번호(CANO/ACNT_PRDT_CD)·Bearer 토큰·승인키·HTS ID·쿼리스트링 및 추가 민감 문자열을 마스킹한다.
    */
   redactSensitive(text: string, extraSecrets: readonly (string | undefined | null)[] = []): string {
-    let sanitized = text;
     const combinedAccount = this.credentials.account && this.credentials.product
       ? [
           `${this.credentials.account}-${this.credentials.product}`,
           `${this.credentials.account}${this.credentials.product}`,
         ]
       : [];
-    const candidates = [
+    return redactSharedSensitive(text, [
       ...combinedAccount,
       this.credentials.key,
       this.credentials.secret,
@@ -426,34 +521,7 @@ export class KisClient {
       process.env.KIS_HTS_ID,
       process.env.KIS_WS_APPROVAL_KEY,
       ...extraSecrets,
-    ]
-      .filter((secret): secret is string => typeof secret === 'string' && secret.trim().length >= 3)
-      .map(secret => secret.trim())
-      .sort((a, b) => b.length - a.length);
-    for (const secret of candidates) {
-      if (sanitized.includes(secret)) {
-        sanitized = sanitized.replaceAll(secret, '[REDACTED]');
-      }
-    }
-    // 1) URL 경로 뒤 쿼리스트링 제거
-    sanitized = sanitized
-      .replace(/(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>#]+/gi, '$1')
-      .replace(/(\/(?:uapi|oauth2)\/[^\s"'<>?]+)\?[^\s"'<>#]+/gi, '$1');
-    // 2) Bearer 토큰 패턴 마스킹
-    sanitized = sanitized.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]');
-    // 3) JSON 키-값 및 key=value/key:value 민감 파라미터 마스킹
-    sanitized = sanitized
-      .replace(
-        /"(appkey|appsecret|secretkey|authorization|access_token|approval_key|cano|acnt_prdt_cd|hts_id|cust_id)"\s*:\s*"[^"]*"/gi,
-        '"$1":"[REDACTED]"',
-      )
-      .replace(
-        /\b(appkey|appsecret|secretkey|authorization|access_token|approval_key|cano|acnt_prdt_cd|hts_id|cust_id)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;'"&}\])]+)/gi,
-        '$1=[REDACTED]',
-      );
-    // 4) 잔여 다중 쿼리스트링 파라미터(a=b&c=d) 제거
-    sanitized = sanitized.replace(/\?[A-Za-z0-9_.-]+=[^\s"'<>#]+/g, '');
-    return sanitized;
+    ]);
   }
   /** KIS 응답 코드가 민감정보를 포함하지 않는 안전한 식별자 패턴인지 검증한다. */
   private extractSafeCode(raw: unknown): string | undefined {
@@ -586,7 +654,9 @@ export class KisClient {
         response = await within(pendingResponse, signal);
       }
       catch {
-        throw new KisFailure('KIS 모의 서버 통신 실패 또는 시간 초과입니다. 실전 서버로 대체하지 않습니다.', 'network', {
+        const msg = 'KIS 모의 서버 통신 실패 또는 시간 초과입니다. 실전 서버로 대체하지 않습니다.';
+        this.recordCircuitFailure({ kind: 'network', endpoint, message: msg });
+        throw new KisFailure(msg, 'network', {
           endpoint,
           ...(requestTrId ? { trId: requestTrId } : {}),
         });
@@ -608,7 +678,9 @@ export class KisClient {
       let rawText = '';
       try { rawText = await within(response.text(), signal); }
       catch {
-        throw new KisFailure('KIS 모의 응답 수신 실패 또는 시간 초과입니다.', 'network', {
+        const msg = 'KIS 모의 응답 수신 실패 또는 시간 초과입니다.';
+        this.recordCircuitFailure({ kind: 'network', endpoint, httpStatus: response.status, message: msg });
+        throw new KisFailure(msg, 'network', {
           httpStatus: response.status,
           endpoint,
           ...(requestTrId ? { trId: requestTrId } : {}),
@@ -678,7 +750,9 @@ export class KisClient {
             ? '모의 키·서비스 권한을 확인하세요.'
             : '서비스 상태를 확인하고 다시 조회하세요.';
         this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
-        throw new KisFailure(`KIS 모의 API가 HTTP ${response.status}로 거부했습니다${codeTag}. ${guidance}`, kind, meta);
+        const errMessage = `KIS 모의 API가 HTTP ${response.status}로 거부했습니다${codeTag}. ${guidance}`;
+        this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: errMessage });
+        throw new KisFailure(errMessage, kind, meta);
       }
       if (('rt_cd' in body && body.rt_cd !== '0') || ((init.method !== 'POST' || endpoint === '/oauth2/tokenP' || endpoint === '/oauth2/Approval') && 'error_code' in body)) {
         if (code === 'EGW00123') {
@@ -689,17 +763,21 @@ export class KisClient {
         const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'rejected';
         const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
         this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
+        const rejectMessage = rateLimited
+          ? `KIS 모의 호출 한도를 초과했습니다${codeTag}. 잠시 후 다시 확인하세요.`
+          : denied
+            ? `KIS 모의 인증·권한이 거부되었습니다${codeTag}. 모의 계좌·키·서비스 신청을 확인하세요.`
+            : `KIS 모의 요청 거부 (${safeCode}). 모의 계좌·키·이용 가능 시간을 확인하세요.`;
+        this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: rejectMessage });
         throw new KisRejected(
-          rateLimited
-            ? `KIS 모의 호출 한도를 초과했습니다${codeTag}. 잠시 후 다시 확인하세요.`
-            : denied
-              ? `KIS 모의 인증·권한이 거부되었습니다${codeTag}. 모의 계좌·키·서비스 신청을 확인하세요.`
-              : `KIS 모의 요청 거부 (${safeCode}). 모의 계좌·키·이용 가능 시간을 확인하세요.`,
+          rejectMessage,
           kind,
           meta,
         );
       }
       this.dynamicCooldownMs = 0;
+      this.consecutiveCircuitFailures = 0;
+      this.circuitOpenUntilMs = -Infinity;
       return { response, data };
     });
     this.queue = job;

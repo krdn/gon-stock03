@@ -88,7 +88,40 @@ export interface ForeignOrderSummary {
   firstSeenAt: string;
   lastSeenAt: string;
 }
-export interface StateSnapshot extends State { realtime?: import('./realtime.ts').RealtimeStatus; instanceId: string; startedAt: string; status: DataStatus; connection: ConnectionState; paperRisk?: PaperRiskSnapshot; executionBuyHalt?: ExecutionBuyHaltSummary; foreignOrders?: ForeignOrderSummary[]; foreignOrdersDigest?: string; foreignOrderBuyBlocked?: boolean; autopilot?: import('./paper-autopilot.ts').PaperAutopilotSnapshot }
+export interface AlertingStatusSummary {
+  enabled: boolean;
+  configured: boolean;
+  format: 'auto' | 'slack' | 'discord' | 'json';
+  maskedTarget: string | null;
+  configWarning: string | null;
+  cooldownMs: number;
+  queueDepth: number;
+  maxQueueSize: number;
+  sentCount: number;
+  failedCount: number;
+  droppedCount: number;
+  suppressedCount: number;
+  lastEventAt: string | null;
+  lastSentAt: string | null;
+  lastErrorAt: string | null;
+}
+export interface StateSnapshot extends State {
+  realtime?: import('./realtime.ts').RealtimeStatus;
+  instanceId: string;
+  startedAt: string;
+  status: DataStatus;
+  connection: ConnectionState;
+  paperRisk?: PaperRiskSnapshot;
+  executionBuyHalt?: ExecutionBuyHaltSummary;
+  foreignOrders?: ForeignOrderSummary[];
+  foreignOrdersDigest?: string;
+  foreignOrderBuyBlocked?: boolean;
+  alerting?: AlertingStatusSummary;
+  protectiveResumeOnRestart?: boolean;
+  protectiveOnlyLatch?: boolean;
+  lastProtectiveResumeEvaluation?: import('./paper-autopilot.ts').ProtectiveResumeEvaluation | null;
+  autopilot?: import('./paper-autopilot.ts').PaperAutopilotSnapshot;
+}
 export interface KisQuote { code: string; price: number; change: number; upper: number; lower: number; tickSize: number; stopped: boolean; receivedAt: string; volume?: number; sector?: string; liquidation?: boolean }
 export interface KisBar { date: string; close: number }
 export interface KisOrderbookLevel { level: number; price: number; qty: number }
@@ -110,7 +143,7 @@ export type PaperAuditBeforeStatus =
   | 'unacknowledged'
   | 'pending_match'
   | 'acknowledged';
-export interface PaperAudit { id: string; requestId: string; at: string; actor: 'system' | 'local-user'; action: 'cancel-attempt' | 'cancel-response' | 'sending' | 'response' | 'reconcile' | 'reconcile_contradiction' | 'buy-halt-clear' | 'foreign_order' | 'foreign-order-acknowledge' | 'restart' | 'recovery-inspect' | 'recovery-confirm'; before: PaperAuditBeforeStatus | null; after: PaperOrder['status']; evidence?: PaperEvidence; recovery?: { evidenceId: string; brokerId: string; organization: string; resolution?: 'cancelled' | 'rejected'; reason?: string }; foreignAcknowledge?: { ids: string[]; acknowledgedIds: string[]; snapshotDigest: string; reason: string } }
+export interface PaperAudit { id: string; requestId: string; at: string; actor: 'system' | 'local-user'; action: 'cancel-attempt' | 'cancel-response' | 'sending' | 'response' | 'reconcile' | 'reconcile_contradiction' | 'buy-halt-clear' | 'owner-reanchor' | 'foreign_order' | 'foreign-order-acknowledge' | 'restart' | 'recovery-inspect' | 'recovery-confirm'; before: PaperAuditBeforeStatus | null; after: PaperOrder['status']; evidence?: PaperEvidence; recovery?: { evidenceId: string; brokerId: string; organization: string; resolution?: 'cancelled' | 'rejected'; reason?: string }; foreignAcknowledge?: { ids: string[]; acknowledgedIds: string[]; snapshotDigest: string; reason: string }; ownerReanchor?: { code: string; heldQty: number; beforeManagedQty: number; afterManagedQty: number; beforeOwners: { autopilot: number; manual: number; probation: number; total: number }; afterOwners: { autopilot: number; manual: number; probation: number; total: number } } }
 export const won = (value: number) => Math.round(value).toLocaleString('ko-KR');
 export const equity = (state: State) => state.cash + state.positions.reduce((total, p) => total + p.qty * (state.instruments.find(s => s.code === p.code)?.price ?? p.average), 0);
 export const orderStatus = { pending: '접수 · 미체결', filled: '체결', cancelled: '취소' };

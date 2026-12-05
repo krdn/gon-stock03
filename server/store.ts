@@ -230,6 +230,53 @@ export function previousKrxTradingDay(currentDay: string): string | null {
   return null;
 }
 
+/** 직전 프로세스 세션의 자율 운용 재기동 컨텍스트(`Store` 생성자가 읽기 전용 캡처, 재개 판단은 절대 수행하지 않음). */
+export interface AutopilotRestartContext {
+  readonly priorArmed: boolean;
+  readonly priorArmedAt: string | null;
+  readonly priorArmedDay: string | null;
+  readonly priorSessionId: string | null;
+  readonly priorHalted: boolean;
+  readonly priorHaltReason: string | null;
+  readonly capturedAt: string;
+}
+
+/** `r3-m2`: `consumePendingPositionOwnerReanchorInTx`가 반환하는 종목별 소유자·관리수량 재정렬 내역. */
+export interface PositionOwnerReanchorEntry {
+  readonly code: string;
+  readonly heldQty: number;
+  readonly beforeManagedQty: number;
+  readonly afterManagedQty: number;
+  readonly beforeOwners: {
+    readonly autopilot: number;
+    readonly manual: number;
+    readonly probation: number;
+    readonly total: number;
+  };
+  readonly afterOwners: {
+    readonly autopilot: number;
+    readonly manual: number;
+    readonly probation: number;
+    readonly total: number;
+  };
+}
+
+interface PositionOwnerSyncCursorSnapshot {
+  readonly sellFills: Record<string, number>;
+  readonly buyFills: Record<string, number>;
+  readonly updatedAt: string;
+  readonly seedGraceArmed: boolean;
+  readonly seedSellAllowance: number;
+  readonly contradictionStrike: number;
+}
+
+function isoTimestampToKstDay(iso: string | null | undefined): string | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date(ms));
+}
+
 export class Store {
   private db: DatabaseSync;
   readonly accountLease: AccountLeaseManager;
@@ -248,7 +295,12 @@ export class Store {
       assertStrategyIdentity(contract, strategy);
     }
   }
-  constructor(readonly path: string, startup?: { contract?: StrategyContract; leaseOptions?: AccountLeaseOptions }) {
+  constructor(
+    readonly path: string,
+    startup?: { contract?: StrategyContract; leaseOptions?: AccountLeaseOptions; now?: () => number },
+  ) {
+    const startupNowMs = startup?.now ? startup.now() : Date.now();
+    const startupNowIso = new Date(startupNowMs).toISOString();
     if (path !== ':memory:') for (const suffix of ['', '-wal', '-shm']) {
       let fd: number;
       try {
@@ -300,6 +352,9 @@ export class Store {
         sell_fills_json TEXT NOT NULL,
         buy_fills_json TEXT NOT NULL DEFAULT '{}',
         updated_at TEXT NOT NULL,
+        seed_grace_armed INTEGER NOT NULL DEFAULT 0,
+        seed_sell_allowance INTEGER NOT NULL DEFAULT 0,
+        contradiction_strike INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(account_fingerprint, code)
       );
       CREATE TABLE IF NOT EXISTS foreign_orders (
@@ -332,6 +387,21 @@ export class Store {
     if (!ownerCursorCols.some((c) => c.name === 'buy_fills_json')) {
       this.db.exec(
         "ALTER TABLE position_owner_sync_cursors ADD COLUMN buy_fills_json TEXT NOT NULL DEFAULT '{}'",
+      );
+    }
+    if (!ownerCursorCols.some((c) => c.name === 'seed_grace_armed')) {
+      this.db.exec(
+        'ALTER TABLE position_owner_sync_cursors ADD COLUMN seed_grace_armed INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!ownerCursorCols.some((c) => c.name === 'seed_sell_allowance')) {
+      this.db.exec(
+        'ALTER TABLE position_owner_sync_cursors ADD COLUMN seed_sell_allowance INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!ownerCursorCols.some((c) => c.name === 'contradiction_strike')) {
+      this.db.exec(
+        'ALTER TABLE position_owner_sync_cursors ADD COLUMN contradiction_strike INTEGER NOT NULL DEFAULT 0',
       );
     }
     const foreignOrderCols = this.db
@@ -451,6 +521,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_signal_books (account TEXT NOT NULL, day TEXT NOT NULL, inputs_hash TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_claims (signal_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, intent TEXT NOT NULL, reserved_amount INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS autopilot_positions (account TEXT NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
+      CREATE TABLE IF NOT EXISTS autopilot_monotonic_counters (counter_key TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS autopilot_position_closures (account TEXT NOT NULL, code TEXT NOT NULL, closed_after_claim_rowid INTEGER NOT NULL DEFAULT 0, closed_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_position_tracking (account TEXT NOT NULL, code TEXT NOT NULL, managed_qty INTEGER NOT NULL, sell_fills_json TEXT NOT NULL, ap_buy_fills_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, baseline_equity REAL NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
@@ -462,21 +533,62 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_protective_quota (account TEXT NOT NULL, day TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_quota_refunds (request_id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, intent TEXT NOT NULL, refunded_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS account_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), source TEXT NOT NULL, baseline_equity REAL, observed_equity REAL, loss_limit REAL, locked_at TEXT NOT NULL, PRIMARY KEY(account, day));
-      CREATE TABLE IF NOT EXISTS autopilot_baseline_state (account TEXT NOT NULL, day TEXT NOT NULL, unverified INTEGER NOT NULL DEFAULT 0 CHECK(unverified IN (0,1)), pre_open_verified INTEGER NOT NULL DEFAULT 0 CHECK(pre_open_verified IN (0,1)), reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));`);
+      CREATE TABLE IF NOT EXISTS autopilot_baseline_state (account TEXT NOT NULL, day TEXT NOT NULL, unverified INTEGER NOT NULL DEFAULT 0 CHECK(unverified IN (0,1)), pre_open_verified INTEGER NOT NULL DEFAULT 0 CHECK(pre_open_verified IN (0,1)), reason TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
+      CREATE TABLE IF NOT EXISTS autopilot_restart_context (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        prior_armed INTEGER NOT NULL DEFAULT 0 CHECK(prior_armed IN (0, 1)),
+        prior_armed_at TEXT,
+        prior_armed_day TEXT,
+        prior_session_id TEXT,
+        prior_halted INTEGER NOT NULL DEFAULT 0 CHECK(prior_halted IN (0, 1)),
+        prior_halt_reason TEXT,
+        captured_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS process_restart_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        restarted_at_ms INTEGER NOT NULL,
+        restarted_at TEXT NOT NULL,
+        session_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_process_restart_log_ms ON process_restart_log(restarted_at_ms DESC);`);
     this.backfillLegacyContradictionGuardAccounts();
     this.migrateLegacyPositionOwners();
     this.accountLease = new AccountLeaseManager(path, startup?.leaseOptions);
+    const hadExistingWorkspace = Boolean(this.db.prepare('SELECT 1 FROM workspace WHERE id=1').get());
     this.db.prepare('INSERT OR IGNORE INTO workspace VALUES (1, 1, ?)').run(JSON.stringify(initialState()));
     const row = this.db.prepare('SELECT schema_version FROM workspace WHERE id=1').get();
     if (row?.schema_version !== 1) throw new Error('지원하지 않는 저장 형식입니다. 원본 DB를 보존하세요.');
     let autopilotWasArmed = false;
+    let capturedPriorArmedAt: string | null = null;
+    let capturedPriorArmedDay: string | null = null;
+    let capturedPriorSessionId: string | null = null;
+    let capturedPriorHalted = false;
+    let capturedPriorHaltReason: string | null = null;
     const rawAutopilotCfg = this.db.prepare('SELECT revision, body FROM autopilot_config WHERE id=1').get();
     if (rawAutopilotCfg?.body) {
       try {
-        const parsedCfg = JSON.parse(String(rawAutopilotCfg.body)) as { policy?: unknown; armed?: unknown };
+        const parsedCfg = JSON.parse(String(rawAutopilotCfg.body)) as {
+          policy?: unknown;
+          armed?: unknown;
+          armedAt?: unknown;
+          armedDay?: unknown;
+          sessionId?: unknown;
+          halted?: unknown;
+          haltReason?: unknown;
+        };
         const migratedPolicy = this.migrateStoredAutopilotPolicy(parsedCfg.policy);
-        if (parsedCfg.armed === true) {
-          autopilotWasArmed = true;
+        autopilotWasArmed = parsedCfg.armed === true;
+        capturedPriorArmedAt = typeof parsedCfg.armedAt === 'string' ? parsedCfg.armedAt : null;
+        capturedPriorArmedDay =
+          typeof parsedCfg.armedDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsedCfg.armedDay)
+            ? parsedCfg.armedDay
+            : isoTimestampToKstDay(capturedPriorArmedAt);
+        capturedPriorSessionId = typeof parsedCfg.sessionId === 'string' ? parsedCfg.sessionId : null;
+        capturedPriorHalted = parsedCfg.halted === true;
+        capturedPriorHaltReason =
+          capturedPriorHalted && typeof parsedCfg.haltReason === 'string' ? parsedCfg.haltReason : null;
+        if (autopilotWasArmed) {
+          // Store 생성자는 DB armed만 안전 해제하고 직전 컨텍스트/halted는 영속 보존한다(재개 판단은 절대 수행하지 않음).
           this.db
             .prepare('UPDATE autopilot_config SET body=? WHERE id=1')
             .run(
@@ -484,14 +596,54 @@ export class Store {
                 policy: migratedPolicy,
                 armed: false,
                 armedAt: null,
+                armedDay: null,
+                sessionId: null,
+                halted: capturedPriorHalted,
+                haltReason: capturedPriorHaltReason,
               }),
             );
         }
       } catch {
         this.db
           .prepare('UPDATE autopilot_config SET body=? WHERE id=1')
-          .run(JSON.stringify({ policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY }, armed: false, armedAt: null }));
+          .run(
+            JSON.stringify({
+              policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
+              armed: false,
+              armedAt: null,
+              armedDay: null,
+              sessionId: null,
+              halted: false,
+              haltReason: null,
+            }),
+          );
       }
+    }
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_restart_context
+           (id, prior_armed, prior_armed_at, prior_armed_day, prior_session_id, prior_halted, prior_halt_reason, captured_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           prior_armed = excluded.prior_armed,
+           prior_armed_at = excluded.prior_armed_at,
+           prior_armed_day = excluded.prior_armed_day,
+           prior_session_id = excluded.prior_session_id,
+           prior_halted = excluded.prior_halted,
+           prior_halt_reason = excluded.prior_halt_reason,
+           captured_at = excluded.captured_at`,
+      )
+      .run(
+        autopilotWasArmed ? 1 : 0,
+        capturedPriorArmedAt,
+        capturedPriorArmedDay,
+        capturedPriorSessionId,
+        capturedPriorHalted ? 1 : 0,
+        capturedPriorHaltReason,
+        startupNowIso,
+      );
+    if (hadExistingWorkspace) {
+      this.recordProcessRestartTimestamp(startupNowMs, capturedPriorSessionId);
     }
     this.update(state => {
       state.playing = false;
@@ -1667,7 +1819,16 @@ export class Store {
       this.flushPendingRotationWarnings();
     }
   }
-  autopilotConfig(): { revision: number; policy: PaperAutopilotPolicy; armed: boolean; armedAt: string | null } {
+  autopilotConfig(): {
+    revision: number;
+    policy: PaperAutopilotPolicy;
+    armed: boolean;
+    armedAt: string | null;
+    armedDay: string | null;
+    sessionId: string | null;
+    halted: boolean;
+    haltReason: string | null;
+  } {
     const row = this.db.prepare('SELECT revision, body FROM autopilot_config WHERE id=1').get();
     if (!row) {
       return {
@@ -1675,19 +1836,37 @@ export class Store {
         policy: paperAutopilotPolicySchema.parse({}),
         armed: false,
         armedAt: null,
+        armedDay: null,
+        sessionId: null,
+        halted: false,
+        haltReason: null,
       };
     }
     const parsed = JSON.parse(String(row.body)) as {
       policy?: unknown;
       armed?: unknown;
       armedAt?: unknown;
+      armedDay?: unknown;
+      sessionId?: unknown;
+      halted?: unknown;
+      haltReason?: unknown;
     };
     const policy = this.migrateStoredAutopilotPolicy(parsed.policy);
+    const armedAt = typeof parsed.armedAt === 'string' ? parsed.armedAt : null;
+    const armedDay =
+      typeof parsed.armedDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.armedDay)
+        ? parsed.armedDay
+        : isoTimestampToKstDay(armedAt);
+    const halted = parsed.halted === true;
     return {
       revision: Number(row.revision),
       policy,
       armed: parsed.armed === true,
-      armedAt: typeof parsed.armedAt === 'string' ? parsed.armedAt : null,
+      armedAt,
+      armedDay,
+      sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : null,
+      halted,
+      haltReason: halted && typeof parsed.haltReason === 'string' ? parsed.haltReason : null,
     };
   }
   updateAutopilotPolicy(
@@ -1725,6 +1904,10 @@ export class Store {
         policy: nextPolicy,
         armed: current.armed,
         armedAt: current.armedAt,
+        armedDay: current.armedDay,
+        sessionId: current.sessionId,
+        halted: current.halted,
+        haltReason: current.haltReason,
       });
       this.db
         .prepare(
@@ -1738,27 +1921,147 @@ export class Store {
       throw error;
     }
   }
-  setAutopilotArmedStateInTx(armed: boolean, armedAt: string | null) {
+  setAutopilotArmedStateInTx(
+    armed: boolean,
+    armedAt: string | null,
+    extra?: {
+      armedDay?: string | null;
+      sessionId?: string | null;
+      clearHalt?: boolean;
+      clearPriorRestartContext?: boolean;
+    },
+  ) {
     const current = this.autopilotConfig();
+    const resolvedArmedAt = armed ? armedAt : null;
+    const resolvedArmedDay = armed
+      ? (extra?.armedDay !== undefined ? extra.armedDay : isoTimestampToKstDay(resolvedArmedAt))
+      : null;
+    const resolvedSessionId = armed ? (extra?.sessionId ?? current.sessionId) : null;
+    const nextHalted = extra?.clearHalt ? false : current.halted;
+    const nextHaltReason = nextHalted ? current.haltReason : null;
     const body = JSON.stringify({
       policy: current.policy,
       armed,
-      armedAt: armed ? armedAt : null,
+      armedAt: resolvedArmedAt,
+      armedDay: resolvedArmedDay,
+      sessionId: resolvedSessionId,
+      halted: nextHalted,
+      haltReason: nextHaltReason,
     });
     this.db
       .prepare(
         'INSERT INTO autopilot_config (id, revision, body) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
       )
       .run(current.revision, body);
+    if (!armed && extra?.clearPriorRestartContext) {
+      this.db
+        .prepare('UPDATE autopilot_restart_context SET prior_armed = 0 WHERE id = 1')
+        .run();
+    }
   }
-  setAutopilotArmedState(armed: boolean, armedAt: string | null) {
+  setAutopilotArmedState(
+    armed: boolean,
+    armedAt: string | null,
+    extra?: {
+      armedDay?: string | null;
+      sessionId?: string | null;
+      clearHalt?: boolean;
+      clearPriorRestartContext?: boolean;
+    },
+  ) {
     if (this.db.isTransaction) {
-      this.setAutopilotArmedStateInTx(armed, armedAt);
+      this.setAutopilotArmedStateInTx(armed, armedAt, extra);
       return;
     }
     this.runInImmediateTx(() => {
-      this.setAutopilotArmedStateInTx(armed, armedAt);
+      this.setAutopilotArmedStateInTx(armed, armedAt, extra);
     });
+  }
+  /**
+   * 자율 모의매매 자체 긴급 정지(`halted` / `haltReason`) 상태를 `autopilot_config`에 영속 저장한다.
+   */
+  setAutopilotHaltedState(halted: boolean, haltReason: string | null): void {
+    const apply = () => {
+      const current = this.autopilotConfig();
+      const body = JSON.stringify({
+        policy: current.policy,
+        armed: halted ? false : current.armed,
+        armedAt: halted ? null : current.armedAt,
+        armedDay: halted ? null : current.armedDay,
+        sessionId: halted ? null : current.sessionId,
+        halted,
+        haltReason: halted ? haltReason : null,
+      });
+      this.db
+        .prepare(
+          'INSERT INTO autopilot_config (id, revision, body) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
+        )
+        .run(current.revision, body);
+    };
+    if (this.db.isTransaction) {
+      apply();
+    } else {
+      this.runInImmediateTx(apply);
+    }
+  }
+  /**
+   * `Store` 생성자 시점에 캡처된 직전 세션 자율 운용 컨텍스트를 조회한다.
+   */
+  autopilotRestartContext(): AutopilotRestartContext {
+    const row = this.db
+      .prepare('SELECT * FROM autopilot_restart_context WHERE id=1')
+      .get() as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        priorArmed: false,
+        priorArmedAt: null,
+        priorArmedDay: null,
+        priorSessionId: null,
+        priorHalted: false,
+        priorHaltReason: null,
+        capturedAt: new Date(0).toISOString(),
+      };
+    }
+    return {
+      priorArmed: Number(row.prior_armed ?? 0) === 1,
+      priorArmedAt: typeof row.prior_armed_at === 'string' ? row.prior_armed_at : null,
+      priorArmedDay: typeof row.prior_armed_day === 'string' ? row.prior_armed_day : null,
+      priorSessionId: typeof row.prior_session_id === 'string' ? row.prior_session_id : null,
+      priorHalted: Number(row.prior_halted ?? 0) === 1,
+      priorHaltReason: typeof row.prior_halt_reason === 'string' ? row.prior_halt_reason : null,
+      capturedAt: typeof row.captured_at === 'string' ? row.captured_at : new Date(0).toISOString(),
+    };
+  }
+  /**
+   * 프로세스 재시작 시각을 `process_restart_log`에 영속 기록하고 오래된 이력(최근 100건 초과)을 정리한다.
+   */
+  recordProcessRestartTimestamp(atMs: number, sessionId: string | null = null): void {
+    const safeMs = Math.max(0, Math.floor(atMs));
+    const apply = () => {
+      this.db
+        .prepare(
+          'INSERT INTO process_restart_log (restarted_at_ms, restarted_at, session_id) VALUES (?, ?, ?)',
+        )
+        .run(safeMs, new Date(safeMs).toISOString(), sessionId);
+      this.db.exec(
+        'DELETE FROM process_restart_log WHERE id NOT IN (SELECT id FROM process_restart_log ORDER BY restarted_at_ms DESC, id DESC LIMIT 100)',
+      );
+    };
+    if (this.db.isTransaction) {
+      apply();
+    } else {
+      this.runInImmediateTx(apply);
+    }
+  }
+  /**
+   * 최근 `windowMs`(예: 10분 = 600,000ms) 이내에 기록된 프로세스 재시작 횟수를 반환한다.
+   */
+  recentProcessRestartCount(windowMs: number, nowMs = Date.now()): number {
+    const cutoff = Math.floor(nowMs) - Math.max(0, Math.floor(windowMs));
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM process_restart_log WHERE restarted_at_ms >= ? AND restarted_at_ms <= ?')
+      .get(cutoff, Math.floor(nowMs) + 60_000) as { cnt?: unknown } | undefined;
+    return Math.max(0, Math.trunc(Number(row?.cnt ?? 0)));
   }
   saveAutopilotSignalBook(
     account: string,
@@ -3045,6 +3348,12 @@ export class Store {
       this.recordAutopilotRateLimitCooldownInTx(account, day, nowMs, durationMs);
     });
   }
+  isAutopilotRateLimitActive(account: string, day: string, nowMs: number): boolean {
+    const row = this.db
+      .prepare('SELECT rate_limit_until_ms FROM autopilot_daily_quota WHERE account=? AND day=?')
+      .get(account, isoDay(day)) as { rate_limit_until_ms?: unknown } | undefined;
+    return Boolean(row && Number(row.rate_limit_until_ms ?? 0) > nowMs);
+  }
   /**
    * 단일 계좌·거래일(`account_loss_latch` + `morning_stops` + `autopilot_loss_latch`) 기준으로
    * 일일 손실 한도 도달 래치가 잠겨 있는지 통합 판정한다.
@@ -3516,16 +3825,23 @@ export class Store {
     return this.db.isTransaction ? apply() : this.runInImmediateTx(apply);
   }
 
-  private positionOwnerSyncCursor(
+  positionOwnerSyncCursor(
     accountFingerprint: string,
     code: string,
-  ): { sellFills: Record<string, number>; buyFills: Record<string, number>; updatedAt: string } | null {
+  ): PositionOwnerSyncCursorSnapshot | null {
     const row = this.db
       .prepare(
-        'SELECT sell_fills_json, buy_fills_json, updated_at FROM position_owner_sync_cursors WHERE account_fingerprint = ? AND code = ?',
+        'SELECT sell_fills_json, buy_fills_json, updated_at, seed_grace_armed, seed_sell_allowance, contradiction_strike FROM position_owner_sync_cursors WHERE account_fingerprint = ? AND code = ?',
       )
       .get(accountFingerprint, code) as
-      | { sell_fills_json?: unknown; buy_fills_json?: unknown; updated_at?: unknown }
+      | {
+          sell_fills_json?: unknown;
+          buy_fills_json?: unknown;
+          updated_at?: unknown;
+          seed_grace_armed?: unknown;
+          seed_sell_allowance?: unknown;
+          contradiction_strike?: unknown;
+        }
       | undefined;
     if (!row) return null;
     const parseFills = (raw: unknown): Record<string, number> => {
@@ -3546,6 +3862,9 @@ export class Store {
       sellFills: parseFills(row.sell_fills_json),
       buyFills: parseFills(row.buy_fills_json),
       updatedAt: String(row.updated_at ?? ''),
+      seedGraceArmed: Number(row.seed_grace_armed ?? 0) === 1,
+      seedSellAllowance: Math.max(0, Math.trunc(Number(row.seed_sell_allowance ?? 0))),
+      contradictionStrike: Math.max(0, Math.trunc(Number(row.contradiction_strike ?? 0))),
     };
   }
 
@@ -3555,7 +3874,38 @@ export class Store {
     sellFills: Readonly<Record<string, number>>,
     buyFills: Readonly<Record<string, number>>,
     updatedAt: string,
+    seedGrace?: {
+      armed: boolean;
+      sellAllowance: number;
+      contradictionStrike: number;
+    },
   ): void {
+    if (seedGrace !== undefined) {
+      this.db
+        .prepare(
+          `INSERT INTO position_owner_sync_cursors
+             (account_fingerprint, code, sell_fills_json, buy_fills_json, updated_at, seed_grace_armed, seed_sell_allowance, contradiction_strike)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(account_fingerprint, code) DO UPDATE SET
+             sell_fills_json = excluded.sell_fills_json,
+             buy_fills_json = excluded.buy_fills_json,
+             updated_at = excluded.updated_at,
+             seed_grace_armed = excluded.seed_grace_armed,
+             seed_sell_allowance = excluded.seed_sell_allowance,
+             contradiction_strike = excluded.contradiction_strike`,
+        )
+        .run(
+          accountFingerprint,
+          code,
+          JSON.stringify(sellFills),
+          JSON.stringify(buyFills),
+          updatedAt,
+          seedGrace.armed ? 1 : 0,
+          Math.max(0, Math.trunc(seedGrace.sellAllowance)),
+          Math.max(0, Math.trunc(seedGrace.contradictionStrike)),
+        );
+      return;
+    }
     this.db
       .prepare(
         `INSERT INTO position_owner_sync_cursors (account_fingerprint, code, sell_fills_json, buy_fills_json, updated_at)
@@ -3571,6 +3921,26 @@ export class Store {
         JSON.stringify(sellFills),
         JSON.stringify(buyFills),
         updatedAt,
+      );
+  }
+
+  private updatePositionOwnerSeedGraceInTx(
+    accountFingerprint: string,
+    code: string,
+    state: { armed: boolean; sellAllowance: number; contradictionStrike: number },
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE position_owner_sync_cursors
+         SET seed_grace_armed = ?, seed_sell_allowance = ?, contradiction_strike = ?
+         WHERE account_fingerprint = ? AND code = ?`,
+      )
+      .run(
+        state.armed ? 1 : 0,
+        Math.max(0, Math.trunc(state.sellAllowance)),
+        Math.max(0, Math.trunc(state.contradictionStrike)),
+        accountFingerprint,
+        code,
       );
   }
 
@@ -3608,17 +3978,20 @@ export class Store {
    * 잔고 반영 확인(`confirmedSellCapacity = max(0, prevOwnerSum + newBuyDelta - nextHeldQty)`)을 기반으로
    * 실제로 잔고 차감이 입증된 수량만큼만 매도·매수 동기화 커서를 단조 전진시킨다(`MJ-1` + `m-a`):
    * - `balance()`와 `dailyOrders()` 호출 시차 사이에 체결된 미반영 매도는 커서에 앞질러 기록하지 않아 다음 회차 오탐을 원천 차단한다.
-   * - `brokerOrders` 없이 호출되는 실시간 틱/수동 상태 저장 시 기존 외부 매도·매수 커서 키를 절대 덮어쓰거나 삭제하지 않는다.
+   * - 프로덕션 대조에서 해당 종목에 대해 `dailyOrders` 이후 사후 잔고 재확인(`codeVerifiedAfterOrders === true`)이 완료된 경우,
+   *   시드 잔고와 매도 커서의 인과 정합성이 100% 확정되었으므로 `unverifiedSeedSellQty(sellAllowance) = 0`으로 기록한다.
+   * - 저수준 직접 호출 또는 사후 잔고 재확인이 실패한 구간(`codeVerifiedAfterOrders !== true`)에서
+   *   당일 매도 체결이 공존하면 해당 수량을 `unverified_seed`(`sellAllowance`)로 기록해 영구 오탐 잠금과 무검증 덮어쓰기를 모두 차단한다.
    */
   private advancePositionOwnerSyncCursorInTx(params: {
     accountFingerprint: string;
     code: string;
     prevOwners: SymbolPositionOwners;
-    priorCursorOverride?:
-      | { sellFills: Record<string, number>; buyFills: Record<string, number>; updatedAt: string }
-      | null;
+    priorCursorOverride?: PositionOwnerSyncCursorSnapshot | null;
     nextHeldQty: number;
     brokerOrders?: readonly BrokerOrder[];
+    balanceVerifiedAfterOrders?: boolean;
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
     nowIso: string;
   }): void {
     const existingCursor =
@@ -3642,12 +4015,26 @@ export class Store {
     );
 
     if (existingCursor === null && !params.prevOwners.hasRows) {
+      const codeVerifiedAfterOrders = Boolean(
+        params.balanceVerifiedAfterOrders &&
+          (!params.verifiedAfterOrdersCodes || params.verifiedAfterOrdersCodes.has(params.code)),
+      );
+      const totalInitialSellFills = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
+      const unverifiedSeedSellQty =
+        params.brokerOrders !== undefined && !codeVerifiedAfterOrders
+          ? totalInitialSellFills
+          : 0;
       this.savePositionOwnerSyncCursorInTx(
         params.accountFingerprint,
         params.code,
         snap.sellFills,
         snap.buyFills,
         params.nowIso,
+        {
+          armed: params.brokerOrders !== undefined,
+          sellAllowance: unverifiedSeedSellQty,
+          contradictionStrike: 0,
+        },
       );
       return;
     }
@@ -3695,14 +4082,14 @@ export class Store {
     string,
     {
       owners: SymbolPositionOwners;
-      cursor: { sellFills: Record<string, number>; buyFills: Record<string, number>; updatedAt: string } | null;
+      cursor: PositionOwnerSyncCursorSnapshot | null;
     }
   > {
     const out = new Map<
       string,
       {
         owners: SymbolPositionOwners;
-        cursor: { sellFills: Record<string, number>; buyFills: Record<string, number>; updatedAt: string } | null;
+        cursor: PositionOwnerSyncCursorSnapshot | null;
       }
     >();
     const codes = new Set<string>([
@@ -3848,6 +4235,96 @@ export class Store {
     );
   }
 
+  /**
+   * 첫 시드·재앵커링 직후 1회차에 모호한 `SUM(owners) > held` 감소가 관측되어 소유자 수량이 동결 보류(`contradiction_strike > 0`) 중인 종목이 있는지 확인한다(`M5`).
+   * 보류 중인 동안 신규 매수를 임시 차단하며, 2회차 대조에서 새 체결 차분으로 해소되면 자동 해제되고 미해소 시 즉시 `locked=true`로 확정된다.
+   */
+  /**
+   * 미해소 포지션 소유자 원장 불변식 모순(`owner:*`)이 계좌에 잠겨 있는지 확인한다(`M1`).
+   * 보유 수량 귀속 자체가 브로커 실잔고와 불일치하는 상태이므로 해소(`clearExecutionBuyHalt`) 전까지 정식 `arm`을 차단한다.
+   */
+  hasUnresolvedOwnerContradiction(accountFingerprint: string): boolean {
+    const halt = this.executionContradictionBuyHalt(accountFingerprint);
+    if (halt?.locked && halt.brokerId.startsWith('owner:')) {
+      return true;
+    }
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM paper_contradiction_guard WHERE account_fingerprint = ? AND request_id LIKE 'owner:%' LIMIT 1",
+        )
+        .get(accountFingerprint),
+    );
+  }
+
+  hasPendingPositionOwnerSeedGraceStrike(accountFingerprint: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          'SELECT 1 FROM position_owner_sync_cursors WHERE account_fingerprint = ? AND contradiction_strike > 0 LIMIT 1',
+        )
+        .get(accountFingerprint),
+    );
+  }
+
+  /**
+   * 프로덕션 `PaperBroker.refresh`에서 `dailyOrders` 조회 직후 최신 잔고 재확인(`balanceAfterOrders`)이 필요한
+   * 대상 종목 코드 집합을 반환한다(`N2` + `M5` + `R4-B cross-sale`).
+   * - 이번 대조에서 처음 시드될 미초기화 보유 종목, `owner_reanchor_pending = 1` 재앵커링 대기 종목,
+   *   또는 이전 미검증 시드(`seed_sell_allowance > 0`) 종목 중 당일/구간 매도 체결이 존재하는 종목만 포함하며,
+   *   이미 초기화된 기존 정상 보유 종목은 포함하지 않아 교차 종목 매도 시차 오잠금을 원천 차단한다.
+   */
+  getPostOrderBalanceVerificationCodes(
+    accountFingerprint: string,
+    heldPositions: readonly { code: string; qty: number }[],
+    brokerOrders: readonly BrokerOrder[],
+  ): Set<string> {
+    const reanchorRow = this.db
+      .prepare(
+        'SELECT owner_reanchor_pending FROM broker_execution_buy_halt WHERE account_fingerprint = ?',
+      )
+      .get(accountFingerprint) as { owner_reanchor_pending?: unknown } | undefined;
+    const isReanchorPending = Number(reanchorRow?.owner_reanchor_pending ?? 0) === 1;
+
+    const candidateCodes = new Set<string>();
+    for (const p of heldPositions) {
+      if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
+        candidateCodes.add(p.code);
+      }
+    }
+    for (const r of this.positionOwners(accountFingerprint)) {
+      candidateCodes.add(r.code);
+    }
+
+    const targetCodes = new Set<string>();
+    for (const code of candidateCodes) {
+      const owners = this.symbolPositionOwners(accountFingerprint, code);
+      const cursor = this.positionOwnerSyncCursor(accountFingerprint, code);
+      const isFreshSeed = !owners.hasRows && cursor === null;
+      const hasUnverifiedSeed = cursor !== null && cursor.seedSellAllowance > 0;
+      if (!isFreshSeed && !isReanchorPending && !hasUnverifiedSeed) {
+        continue;
+      }
+      const snap = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
+      const totalSold = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
+      if (totalSold > 0) {
+        targetCodes.add(code);
+      }
+    }
+    return targetCodes;
+  }
+
+  needsPostOrderBalanceVerification(
+    accountFingerprint: string,
+    heldPositions: readonly { code: string; qty: number }[],
+    brokerOrders: readonly BrokerOrder[],
+  ): boolean {
+    return (
+      this.getPostOrderBalanceVerificationCodes(accountFingerprint, heldPositions, brokerOrders)
+        .size > 0
+    );
+  }
+
   private syncSymbolPositionOwnersFromAutopilotInTx(
     account: string,
     code: string,
@@ -3889,12 +4366,30 @@ export class Store {
     brokerOrders?: readonly BrokerOrder[];
     rangeMeta?: AutopilotRangeReconcileMeta;
     autopilotArmed?: boolean;
+    /** `N2`: `dailyOrders` 조회 직후 최신 `balanceAfterOrders`로 잔고가 재확인된 확정 대조 여부. */
+    balanceVerifiedAfterOrders?: boolean;
+    /** `R4-B`: 종목별로 `balanceAfterOrders`가 검증 적용된 코드 집합(미지정 시 `balanceVerifiedAfterOrders`를 전체 종목에 적용). */
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
+    /** `r3-m1`: 당해 대조 트랜잭션 직전에 재앵커링된 종목 코드 집합(이번 회차에서는 1회 유예 플래그를 소멸시키지 않음). */
+    justReanchoredCodes?: ReadonlySet<string>;
+    /** `r3-m1`: 첫 시드/재앵커링 직후 1회차 유예가 발동되어 이번 회차 소유자 덮어쓰기를 동결할 종목 목록 출력 버퍼. */
+    outDeferredGrace?: Array<{ code: string; detail: string }>;
   }): Array<{
     code: string;
     reasonCode: BrokerExecutionContradictionCode;
     detail: string;
   }> {
-    const { accountFingerprint, heldPositions, brokerOrders, rangeMeta, autopilotArmed = false } = params;
+    const {
+      accountFingerprint,
+      heldPositions,
+      brokerOrders,
+      rangeMeta,
+      autopilotArmed = false,
+      balanceVerifiedAfterOrders = false,
+      verifiedAfterOrdersCodes,
+      justReanchoredCodes,
+      outDeferredGrace,
+    } = params;
     const heldByCode = new Map<string, number>();
     for (const p of heldPositions) {
       if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
@@ -3950,6 +4445,11 @@ export class Store {
         continue;
       }
 
+      const codeVerifiedAfterOrders = Boolean(
+        balanceVerifiedAfterOrders &&
+          (!verifiedAfterOrdersCodes || verifiedAfterOrdersCodes.has(code)),
+      );
+
       // 불변식 #2-b: 로컬 소유자 합계가 직전 autopilot_positions.qty 자체를 초과하고 브로커 실보유도 초과한 경우(테이블 수량 팽창 모순)
       if (pos !== undefined && owners.total > pos.qty && owners.total > brokerHeldQty) {
         issues.push({
@@ -3959,7 +4459,7 @@ export class Store {
         });
         continue;
       }
-      if (pos === undefined && owners.hasRows && owners.total > brokerHeldQty && brokerHeldQty > 0) {
+      if (pos === undefined && owners.hasRows && owners.total > brokerHeldQty) {
         const fillSnapNoPos = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
         const ownerDay = isoToKstCompact(owners.latestUpdatedAt);
         const coveredOk =
@@ -3981,7 +4481,44 @@ export class Store {
             fillSnapNoPos.sellDetails,
             appliedSellFillsNoPos,
           ).reduce((s, ev) => s + ev.qty, 0);
-          if (owners.total - unappliedSellsNoPos > brokerHeldQty) {
+          const excessNoPos = owners.total - unappliedSellsNoPos - brokerHeldQty;
+          if (excessNoPos > 0 && (brokerHeldQty > 0 || autopilotArmed || unappliedSellsNoPos > 0)) {
+            if (
+              ownerCursor !== null &&
+              !justReanchoredCodes?.has(code) &&
+              !codeVerifiedAfterOrders &&
+              ownerCursor.seedSellAllowance > 0 &&
+              excessNoPos <= ownerCursor.seedSellAllowance
+            ) {
+              this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
+                armed: false,
+                sellAllowance: ownerCursor.seedSellAllowance,
+                contradictionStrike: 1,
+              });
+              outDeferredGrace?.push({
+                code,
+                detail: `사후 잔고 미검증 시드 대조 필요(reconcile_required / unverified_seed, ${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 확정 대조 전까지 소유자 동결 및 신규 매수 보류`,
+              });
+              continue;
+            }
+            if (
+              brokerHeldQty > 0 &&
+              ownerCursor !== null &&
+              !justReanchoredCodes?.has(code) &&
+              ownerCursor.seedGraceArmed &&
+              ownerCursor.contradictionStrike === 0
+            ) {
+              this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
+                armed: false,
+                sellAllowance: 0,
+                contradictionStrike: 1,
+              });
+              outDeferredGrace?.push({
+                code,
+                detail: `첫 시드·재앵커링 직후 1회차 소유자 합계 초과 동결·유예(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 신규 매수 임시 보류 및 연속 2회차 미해소 시 즉시 잠금`,
+              });
+              continue;
+            }
             issues.push({
               code,
               reasonCode: 'POSITION_OWNER_SUM_EXCEEDS_HELD',
@@ -3992,13 +4529,14 @@ export class Store {
         }
       }
 
-      // 불변식 #2-c: 체결 차감 후 생존해야 할 autopilot 관리 수량 대비 브로커 실보유 부족(brokerHeldQty < autopilot.managedQty)
+      // 불변식 #2-c (M1 R4 강화): 체결 차감 후 생존해야 할 autopilot 관리 수량 대비 브로커 실보유 부족
+      // (brokerHeldQty === 0 잔고 0에서 일부 매도 체결 증거만 있고 나머지 수량이 미설명 소실된 partial-loss 포함 전수 차단)
       const tracking = this.autopilotPositionTracking(accountFingerprint, code);
       const baseManagedQty =
         tracking && tracking.managedQty > 0 ? tracking.managedQty : expectedPosManagedQty;
       const fillSnap = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
 
-      if (baseManagedQty > 0 && (brokerHeldQty > 0 || autopilotArmed)) {
+      if (baseManagedQty > 0) {
         const lastObsCompact = pos
           ? this.lastVerifiedPositionObsDateCompact(pos, tracking)
           : tracking
@@ -4040,11 +4578,14 @@ export class Store {
           });
           if (
             unclampedManagedQty > brokerHeldQty &&
-            (brokerHeldQty > 0 || (autopilotArmed && incrementalSellQty === 0))
+            (brokerHeldQty > 0 || autopilotArmed || incrementalSellQty > 0)
           ) {
             issues.push({
               code,
-              reasonCode: 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED',
+              reasonCode:
+                brokerHeldQty === 0
+                  ? 'POSITION_OWNER_SUM_EXCEEDS_HELD'
+                  : 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED',
               detail: `포지션 소유자 불변식 위반(${code}): 브로커 실보유(${brokerHeldQty}주) < autopilot 관리 수량(${unclampedManagedQty}주)`,
             });
             continue;
@@ -4063,8 +4604,8 @@ export class Store {
         }
       }
 
-      // 불변식 #2-d: 보유 중인 종목(brokerHeldQty > 0)에서 기반영 매도 커서 이후 미반영 매도만 차감한 뒤에도 SUM(owner.qty) > brokerHeldQty인 경우(m5 이중 차감 해소)
-      if (brokerHeldQty > 0 && owners.total > brokerHeldQty) {
+      // 불변식 #2-d: 기반영 매도 커서 이후 미반영 매도만 차감한 뒤에도 SUM(owner.qty) > brokerHeldQty인 경우(brokerHeldQty === 0 부분 매도 소실 포함)
+      if (owners.total > brokerHeldQty) {
         const ownerDay = isoToKstCompact(owners.latestUpdatedAt);
         const coveredOk =
           ownerDay === null || (!rangeMeta?.rangeQueryFailed && ownerDay >= coveredFromCompact);
@@ -4085,14 +4626,67 @@ export class Store {
             fillSnap.sellDetails,
             appliedSellFills,
           ).reduce((s, ev) => s + ev.qty, 0);
-          if (owners.total - unappliedSells > brokerHeldQty) {
+          const excess = owners.total - unappliedSells - brokerHeldQty;
+          if (excess > 0 && (brokerHeldQty > 0 || autopilotArmed || unappliedSells > 0)) {
+            if (
+              ownerCursor !== null &&
+              !justReanchoredCodes?.has(code) &&
+              !codeVerifiedAfterOrders &&
+              ownerCursor.seedSellAllowance > 0 &&
+              excess <= ownerCursor.seedSellAllowance
+            ) {
+              this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
+                armed: false,
+                sellAllowance: ownerCursor.seedSellAllowance,
+                contradictionStrike: 1,
+              });
+              outDeferredGrace?.push({
+                code,
+                detail: `사후 잔고 미검증 시드 대조 필요(reconcile_required / unverified_seed, ${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 확정 대조 전까지 소유자 동결 및 신규 매수 보류`,
+              });
+              continue;
+            }
+            if (
+              brokerHeldQty > 0 &&
+              ownerCursor !== null &&
+              !justReanchoredCodes?.has(code) &&
+              ownerCursor.seedGraceArmed &&
+              ownerCursor.contradictionStrike === 0
+            ) {
+              this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
+                armed: false,
+                sellAllowance: 0,
+                contradictionStrike: 1,
+              });
+              outDeferredGrace?.push({
+                code,
+                detail: `첫 시드·재앵커링 직후 1회차 소유자 합계 초과 동결·유예(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주) · 신규 매수 임시 보류 및 연속 2회차 미해소 시 즉시 잠금`,
+              });
+              continue;
+            }
             issues.push({
               code,
               reasonCode: 'POSITION_OWNER_SUM_EXCEEDS_HELD',
-              detail: `포지션 소유자 합계 초과(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주)`,
+              detail: `포지션 소유자 합계 초과(${code}): 로컬 소유자 합계(${owners.total}주) - 입증 매도 차분(${unappliedSells}주) > 브로커 실보유(${brokerHeldQty}주)`,
             });
             continue;
           }
+        }
+      }
+
+      if (!justReanchoredCodes?.has(code)) {
+        const currentCursor = this.positionOwnerSyncCursor(accountFingerprint, code);
+        if (
+          currentCursor !== null &&
+          (currentCursor.seedGraceArmed ||
+            currentCursor.seedSellAllowance > 0 ||
+            currentCursor.contradictionStrike > 0)
+        ) {
+          this.updatePositionOwnerSeedGraceInTx(accountFingerprint, code, {
+            armed: false,
+            sellAllowance: 0,
+            contradictionStrike: 0,
+          });
         }
       }
     }
@@ -4108,13 +4702,15 @@ export class Store {
     accountFingerprint: string;
     heldPositions: readonly { code: string; qty: number }[];
     brokerOrders?: readonly BrokerOrder[];
+    balanceVerifiedAfterOrders?: boolean;
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
     contradictedCodes?: ReadonlySet<string>;
     seedUntrackedHoldings?: boolean;
     preReconcileState?: ReadonlyMap<
       string,
       {
         owners: SymbolPositionOwners;
-        cursor: { sellFills: Record<string, number>; buyFills: Record<string, number>; updatedAt: string } | null;
+        cursor: PositionOwnerSyncCursorSnapshot | null;
       }
     >;
     nowIso: string;
@@ -4123,6 +4719,8 @@ export class Store {
       accountFingerprint,
       heldPositions,
       brokerOrders,
+      balanceVerifiedAfterOrders = false,
+      verifiedAfterOrdersCodes,
       contradictedCodes,
       seedUntrackedHoldings = true,
       preReconcileState,
@@ -4171,10 +4769,42 @@ export class Store {
           priorCursorOverride: priorCursor,
           nextHeldQty: Math.max(heldQty, apQty + probationQty),
           brokerOrders,
+          balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
           nowIso,
         });
       }
     }
+  }
+
+  private nextAutopilotSeqInTx(counterKey: 'price_obs_seq' | 'position_generation'): number {
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_monotonic_counters (counter_key, seq)
+         VALUES (?, 1)
+         ON CONFLICT(counter_key) DO UPDATE SET seq = autopilot_monotonic_counters.seq + 1`,
+      )
+      .run(counterKey);
+    const row = this.db
+      .prepare('SELECT seq FROM autopilot_monotonic_counters WHERE counter_key = ?')
+      .get(counterKey) as { seq?: unknown } | undefined;
+    return Math.max(1, Math.trunc(Number(row?.seq ?? 1)));
+  }
+
+  currentAutopilotPriceObsSeq(): number {
+    const row = this.db
+      .prepare("SELECT seq FROM autopilot_monotonic_counters WHERE counter_key = 'price_obs_seq'")
+      .get() as { seq?: unknown } | undefined;
+    const n = Number(row?.seq ?? 0);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  }
+
+  autopilotPosition(account: string, code: string): PaperAutopilotPositionState | null {
+    const row = this.db
+      .prepare('SELECT body FROM autopilot_positions WHERE account=? AND code=?')
+      .get(account, code) as { body?: unknown } | undefined;
+    if (!row?.body) return null;
+    return paperAutopilotPositionStateSchema.parse(JSON.parse(String(row.body)));
   }
 
   autopilotPositions(account: string): PaperAutopilotPositionState[] {
@@ -4186,18 +4816,40 @@ export class Store {
   saveAutopilotPosition(
     account: string,
     position: PaperAutopilotPositionState,
-    options?: { syncOwners?: boolean },
-  ) {
+    options?: { syncOwners?: boolean; bumpPriceObsSeq?: boolean },
+  ): PaperAutopilotPositionState {
     const validated = paperAutopilotPositionStateSchema.parse(position);
     const normalizedManagedQty = validated.managedByAutopilot
       ? Math.min(validated.qty, Math.max(0, Math.trunc(validated.managedQty ?? validated.qty)))
       : 0;
-    const persisted: PaperAutopilotPositionState = {
-      ...validated,
-      managedByAutopilot: normalizedManagedQty > 0 && validated.managedByAutopilot,
-      managedQty: normalizedManagedQty > 0 && validated.managedByAutopilot ? normalizedManagedQty : 0,
-    };
+    const effectiveManaged = normalizedManagedQty > 0 && validated.managedByAutopilot;
+    let saved!: PaperAutopilotPositionState;
     const apply = () => {
+      const existingPos = this.autopilotPosition(account, validated.code);
+      const wasActiveManaged =
+        existingPos !== null &&
+        existingPos.qty > 0 &&
+        existingPos.managedByAutopilot &&
+        (existingPos.managedQty ?? existingPos.qty) > 0;
+      const wasActiveAny = existingPos !== null && existingPos.qty > 0;
+      const positionGeneration = effectiveManaged
+        ? wasActiveManaged && existingPos.positionGeneration !== undefined
+          ? existingPos.positionGeneration
+          : this.nextAutopilotSeqInTx('position_generation')
+        : wasActiveAny && existingPos.positionGeneration !== undefined
+          ? existingPos.positionGeneration
+          : this.nextAutopilotSeqInTx('position_generation');
+      const priceObsSeq =
+        options?.bumpPriceObsSeq === false && existingPos?.priceObsSeq !== undefined
+          ? existingPos.priceObsSeq
+          : this.nextAutopilotSeqInTx('price_obs_seq');
+      const persisted: PaperAutopilotPositionState = {
+        ...validated,
+        managedByAutopilot: effectiveManaged,
+        managedQty: effectiveManaged ? normalizedManagedQty : 0,
+        positionGeneration,
+        priceObsSeq,
+      };
       this.db
         .prepare(
           `INSERT INTO autopilot_positions (account, code, body, updated_at)
@@ -4228,12 +4880,100 @@ export class Store {
           });
         }
       }
+      saved = persisted;
     };
     if (this.db.isTransaction) {
       apply();
     } else {
       this.runInImmediateTx(apply);
     }
+    return saved;
+  }
+
+  /**
+   * 기존 활성 `autopilot_positions` 행에 대해서만 가격·고가·손절선·시세 관측 메타를 조건부 갱신한다(`R7 Major 3` + `Blocker 2`).
+   * - 행이 삭제되었거나 수량(`qty` / `managedQty` / `position_owners[autopilot]`)이 0주인 경우 절대 재생성(`INSERT`)하지 않고 `null`을 반환한다.
+   * - `checkGeneration`이 활성화된 경우 포지션 개설 세대(`positionGeneration`)가 불일치하면(청산 후 재개설 등) 갱신을 건너뛰고 `null`을 반환한다.
+   * - `expectedMaxPriceObsSeq`가 지정된 경우 시세 조회 도중 더 최신 원장 관측이 반영되었으면(`priceObsSeq > expectedMaxPriceObsSeq`) `null`을 반환한다.
+   * - 수량·소유자 원장(`position_owners`)은 단 1주도 다시 쓰지 않아 전량 매도 포지션 부활을 구조적으로 불가능하게 만든다.
+   */
+  updateExistingAutopilotPositionMarketState(params: {
+    account: string;
+    code: string;
+    checkGeneration?: boolean;
+    expectedGeneration?: number;
+    expectedMaxPriceObsSeq?: number;
+    requireManaged?: boolean;
+    computeNext: (latestDbPos: PaperAutopilotPositionState) => PaperAutopilotPositionState | null;
+  }): PaperAutopilotPositionState | null {
+    const {
+      account,
+      code,
+      checkGeneration = false,
+      expectedGeneration,
+      expectedMaxPriceObsSeq,
+      requireManaged = true,
+      computeNext,
+    } = params;
+
+    let result: PaperAutopilotPositionState | null = null;
+    const apply = () => {
+      const latestDbPos = this.autopilotPosition(account, code);
+      if (!latestDbPos || latestDbPos.qty <= 0) {
+        return;
+      }
+      const latestManagedQty = latestDbPos.managedByAutopilot
+        ? Math.min(latestDbPos.qty, Math.max(0, Math.trunc(latestDbPos.managedQty ?? latestDbPos.qty)))
+        : 0;
+      if (requireManaged) {
+        if (
+          !latestDbPos.managedByAutopilot ||
+          latestManagedQty <= 0 ||
+          this.positionOwnerQty(account, code, 'autopilot') <= 0
+        ) {
+          return;
+        }
+      }
+      if (checkGeneration && latestDbPos.positionGeneration !== expectedGeneration) {
+        return;
+      }
+      if (
+        expectedMaxPriceObsSeq !== undefined &&
+        (latestDbPos.priceObsSeq ?? 0) > expectedMaxPriceObsSeq
+      ) {
+        return;
+      }
+      const candidate = computeNext(latestDbPos);
+      if (!candidate) {
+        return;
+      }
+      const validated = paperAutopilotPositionStateSchema.parse(candidate);
+      const nextPriceObsSeq = this.nextAutopilotSeqInTx('price_obs_seq');
+      const persisted: PaperAutopilotPositionState = {
+        ...validated,
+        code: latestDbPos.code,
+        qty: latestDbPos.qty,
+        sellableQty: latestDbPos.sellableQty,
+        managedByAutopilot: latestDbPos.managedByAutopilot,
+        managedQty: latestManagedQty,
+        ...(latestDbPos.positionGeneration !== undefined
+          ? { positionGeneration: latestDbPos.positionGeneration }
+          : {}),
+        priceObsSeq: nextPriceObsSeq,
+      };
+      const updateRes = this.db
+        .prepare('UPDATE autopilot_positions SET body=?, updated_at=? WHERE account=? AND code=?')
+        .run(JSON.stringify(persisted), persisted.updatedAt, account, latestDbPos.code);
+      if (Number(updateRes.changes ?? 0) > 0) {
+        result = persisted;
+      }
+    };
+    if (this.db.isTransaction) {
+      apply();
+    } else {
+      this.runInImmediateTx(apply);
+    }
+    return result;
   }
   replaceAutopilotPositions(
     account: string,
@@ -4243,6 +4983,7 @@ export class Store {
       preserveAllTracking?: boolean;
       preserveFrozenTrackingCodes?: ReadonlySet<string>;
       contradictedCodes?: ReadonlySet<string>;
+      bumpPriceObsSeq?: boolean;
       trackingByCode?: ReadonlyMap<
         string,
         {
@@ -4301,10 +5042,10 @@ export class Store {
           !options?.trackingByCode;
         if (preserveCheckpoint) {
           // 정책 수정 등 비-관측 경로에서는 빈 체결 기준 행을 새로 시드하지 않고, 기존 추적 행이 있을 때만 그 동결·체크포인트 메타를 불변 보존한다.
-          this.saveAutopilotPosition(account, pos);
+          this.saveAutopilotPosition(account, pos, { bumpPriceObsSeq: options?.bumpPriceObsSeq });
           continue;
         }
-        this.saveAutopilotPosition(account, pos);
+        this.saveAutopilotPosition(account, pos, { bumpPriceObsSeq: options?.bumpPriceObsSeq });
         if (options.trackingByCode?.has(pos.code)) {
           const tr = options.trackingByCode.get(pos.code)!;
           this.db
@@ -4839,6 +5580,19 @@ export class Store {
   }
 
   /**
+   * 해당 계좌에 `paper_contradiction_guard`(체결·원장 모순 서명 가드) 활성 행이 남아 있는지 확인한다.
+   */
+  hasActivePaperContradictionGuard(accountFingerprint: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          'SELECT 1 FROM paper_contradiction_guard WHERE account_fingerprint = ? OR account_fingerprint IS NULL LIMIT 1',
+        )
+        .get(accountFingerprint),
+    );
+  }
+
+  /**
    * 해당 계좌에 체결 원장 누적·차분 모순으로 인한 신규 매수 Fail-Closed 잠금이 걸려 있는지 확인한다.
    */
   isExecutionContradictionBuyHalted(accountFingerprint: string): boolean {
@@ -4914,6 +5668,11 @@ export class Store {
       )
       .run(shouldReanchorOwners ? 1 : 0, params.accountFingerprint);
     this.db
+      .prepare(
+        'UPDATE position_owner_sync_cursors SET seed_grace_armed = 0, seed_sell_allowance = 0, contradiction_strike = 0 WHERE account_fingerprint = ?',
+      )
+      .run(params.accountFingerprint);
+    this.db
       .prepare('DELETE FROM paper_contradiction_guard WHERE account_fingerprint = ?')
       .run(params.accountFingerprint);
     if (existing.requestId) {
@@ -4945,8 +5704,10 @@ export class Store {
     accountFingerprint: string;
     heldPositions: readonly { code: string; qty: number }[];
     brokerOrders?: readonly BrokerOrder[];
+    balanceVerifiedAfterOrders?: boolean;
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
     nowIso: string;
-  }): string[] {
+  }): PositionOwnerReanchorEntry[] {
     const row = this.db
       .prepare(
         'SELECT owner_reanchor_pending FROM broker_execution_buy_halt WHERE account_fingerprint = ?',
@@ -4973,17 +5734,26 @@ export class Store {
     const ownerCodes = new Set(
       this.positionOwners(params.accountFingerprint).map((r) => r.code),
     );
-    const allCodes = new Set<string>([
+    const allCodes = [...new Set<string>([
       ...heldByCode.keys(),
       ...posByCode.keys(),
       ...ownerCodes,
-    ]);
-    const reanchoredCodes: string[] = [];
+    ])].sort();
+    const reanchoredEntries: PositionOwnerReanchorEntry[] = [];
 
     for (const code of allCodes) {
       const heldQty = heldByCode.get(code) ?? 0;
       const pos = posByCode.get(code);
       const owners = this.symbolPositionOwners(params.accountFingerprint, code);
+      const beforeManagedQty = pos?.managedByAutopilot
+        ? Math.max(0, Math.trunc(pos.managedQty ?? pos.qty))
+        : owners.autopilot;
+      const beforeOwners = {
+        autopilot: owners.autopilot,
+        manual: owners.manual,
+        probation: owners.probation,
+        total: owners.total,
+      };
       const clampedProbation = Math.min(owners.probation, heldQty);
       if (clampedProbation !== owners.probation) {
         this.db
@@ -5008,7 +5778,14 @@ export class Store {
           .prepare('DELETE FROM position_owners WHERE account_fingerprint = ? AND code = ?')
           .run(params.accountFingerprint, code);
         this.deletePositionOwnerSyncCursorInTx(params.accountFingerprint, code);
-        reanchoredCodes.push(code);
+        reanchoredEntries.push({
+          code,
+          heldQty: 0,
+          beforeManagedQty,
+          afterManagedQty: 0,
+          beforeOwners,
+          afterOwners: { autopilot: 0, manual: 0, probation: 0, total: 0 },
+        });
         continue;
       }
 
@@ -5066,17 +5843,44 @@ export class Store {
         code,
         params.brokerOrders,
       );
+      const codeVerifiedAfterOrders = Boolean(
+        params.balanceVerifiedAfterOrders &&
+          (!params.verifiedAfterOrdersCodes || params.verifiedAfterOrdersCodes.has(code)),
+      );
+      const totalInitialSellFills = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
+      const unverifiedSeedSellQty =
+        params.brokerOrders !== undefined && !codeVerifiedAfterOrders
+          ? totalInitialSellFills
+          : 0;
       this.savePositionOwnerSyncCursorInTx(
         params.accountFingerprint,
         code,
         snap.sellFills,
         snap.buyFills,
         params.nowIso,
+        {
+          armed: params.brokerOrders !== undefined,
+          sellAllowance: unverifiedSeedSellQty,
+          contradictionStrike: 0,
+        },
       );
-      reanchoredCodes.push(code);
+      const nextOwners = this.symbolPositionOwners(params.accountFingerprint, code);
+      reanchoredEntries.push({
+        code,
+        heldQty,
+        beforeManagedQty,
+        afterManagedQty: pos ? desiredAp : nextOwners.autopilot,
+        beforeOwners,
+        afterOwners: {
+          autopilot: nextOwners.autopilot,
+          manual: nextOwners.manual,
+          probation: nextOwners.probation,
+          total: nextOwners.total,
+        },
+      });
     }
 
-    return reanchoredCodes;
+    return reanchoredEntries;
   }
 
   private mapForeignOrderRow(raw: Record<string, unknown>): ForeignOrderRecord {
@@ -5172,6 +5976,19 @@ export class Store {
       )
       .all(accountFingerprint) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapForeignOrderRow(r));
+  }
+
+  /**
+   * 지정 계좌에 신규 매수·재개 차단 사유가 되는 미확인(`unacknowledged`) 또는 복구 매칭 유예(`pending_match`) 외부 주문이 있는지 확인한다.
+   */
+  hasBlockingForeignOrders(accountFingerprint: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 FROM foreign_orders WHERE account_fingerprint = ? AND status IN ('unacknowledged', 'pending_match') LIMIT 1",
+        )
+        .get(accountFingerprint),
+    );
   }
 
   /**
@@ -6359,9 +7176,10 @@ export class Store {
       }
     }
   }
-  close() {
+  close(options?: { preserveHeldLeases?: boolean }): void {
+    if (this.closed) return;
     this.closed = true;
-    this.accountLease.close();
+    this.accountLease.close(options);
     this.db.close();
   }
 }

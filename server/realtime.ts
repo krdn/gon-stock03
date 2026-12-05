@@ -32,6 +32,8 @@ export interface AutopilotRealtimeTick {
   price: number;
   volume: number;
   time: number;
+  receivedAtMs?: number;
+  seq?: number;
   event: string;
   stopped: boolean;
   generation: number;
@@ -425,6 +427,7 @@ export class Realtime {
   private state = initial();
   private socket?: Socket;
   private generation = 0;
+  private wsTickSeq = 0;
   private revision = 0;
   private reconciledRevision = -1;
   private acknowledgements = new Set<string>();
@@ -880,7 +883,8 @@ export class Realtime {
     if (!this.symbolAcks.has(row[0]) || !/^\d{8}$/.test(row[33]) || !/^\d{6}$/.test(row[1]) || !/^\d+$/.test(row[2]) || !/^\d+$/.test(row[13])) throw new Error();
     const date = `${row[33].slice(0, 4)}-${row[33].slice(4, 6)}-${row[33].slice(6)}`;
     const time = Date.parse(`${date}T${row[1].slice(0, 2)}:${row[1].slice(2, 4)}:${row[1].slice(4)}+09:00`);
-    const price = Number(row[2]), volume = Number(row[13]), age = this.now() - time;
+    const receivedAtMs = this.now();
+    const price = Number(row[2]), volume = Number(row[13]), age = receivedAtMs - time;
     if (!Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(volume) || !Number.isFinite(time)) throw new Error();
     const configured = this.paper.timingPolicy && sessionBounds(date, this.paper.timingPolicy.session, this.effectiveNoticeFor(date));
     if (configured && (time < configured.start || time >= configured.end)) return;
@@ -904,6 +908,8 @@ export class Realtime {
         price,
         volume,
         time,
+        receivedAtMs,
+        seq: ++this.wsTickSeq,
         event: `${row[33]}:${volume}`,
         stopped: row[35] === 'Y',
         generation: this.generation,
