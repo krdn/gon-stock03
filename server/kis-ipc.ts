@@ -367,14 +367,17 @@ interface SqliteTableInfoRow {
   readonly type?: unknown;
   readonly notnull?: unknown;
   readonly dflt_value?: unknown;
+  readonly pk?: unknown;
 }
 
-interface MigrationColumnSpec {
+interface IpcColumnSpec {
   readonly name: string;
-  readonly ddl: string;
-  readonly expectedType: 'TEXT' | 'INTEGER';
-  readonly notNull: boolean;
-  readonly defaultSql?: string;
+  readonly type: 'TEXT' | 'INTEGER';
+  readonly notnull: 0 | 1;
+  readonly pk: 0 | 1 | 2;
+  readonly defaultSql: string | null;
+  /** 구 버전(R1~R5) DB 업그레이드 대상 컬럼일 때만 지정하는 `ADD COLUMN` 구문. */
+  readonly migrationDdl?: string;
 }
 
 const REQUIRED_IPC_TABLES = [
@@ -384,115 +387,177 @@ const REQUIRED_IPC_TABLES = [
   'kis_ipc_client_markers',
 ] as const;
 
-const BASE_TABLE_COLUMNS: Readonly<Record<(typeof REQUIRED_IPC_TABLES)[number], readonly string[]>> = {
+type IpcTableName = (typeof REQUIRED_IPC_TABLES)[number];
+
+/**
+ * 전 IPC 테이블의 기본 컬럼 + 마이그레이션 컬럼 단일 선언적 스키마 정의표(`R7`).
+ * - `CREATE TABLE` DDL 및 SQLite `PRAGMA main.table_info` 실측 `(name, type, notnull, pk, dflt_value)`와 1:1 일치한다.
+ */
+const IPC_TABLE_SCHEMA_SPECS: Readonly<Record<IpcTableName, readonly IpcColumnSpec[]>> = {
   kis_ipc_token_locks: [
-    'namespace',
-    'owner_id',
-    'pid',
-    'process_start_time',
-    'lease_expires_at_ms',
-    'last_issue_attempt_at_ms',
-    'cooldown_until_ms',
-    'updated_at_ms',
+    { name: 'namespace', type: 'TEXT', notnull: 0, pk: 1, defaultSql: null },
+    { name: 'owner_id', type: 'TEXT', notnull: 0, pk: 0, defaultSql: null },
+    { name: 'pid', type: 'INTEGER', notnull: 0, pk: 0, defaultSql: null },
+    { name: 'process_start_time', type: 'TEXT', notnull: 0, pk: 0, defaultSql: null },
+    {
+      name: 'boot_id',
+      type: 'TEXT',
+      notnull: 0,
+      pk: 0,
+      defaultSql: null,
+      migrationDdl: 'boot_id TEXT',
+    },
+    {
+      name: 'lease_expires_mono_ms',
+      type: 'INTEGER',
+      notnull: 1,
+      pk: 0,
+      defaultSql: '0',
+      migrationDdl: 'lease_expires_mono_ms INTEGER NOT NULL DEFAULT 0',
+    },
+    { name: 'lease_expires_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'last_issue_attempt_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'cooldown_until_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    {
+      name: 'token_seq',
+      type: 'INTEGER',
+      notnull: 1,
+      pk: 0,
+      defaultSql: '0',
+      migrationDdl: 'token_seq INTEGER NOT NULL DEFAULT 0',
+    },
+    {
+      name: 'published_token_version',
+      type: 'INTEGER',
+      notnull: 1,
+      pk: 0,
+      defaultSql: '0',
+      migrationDdl: 'published_token_version INTEGER NOT NULL DEFAULT 0',
+    },
+    {
+      name: 'published_token_id',
+      type: 'TEXT',
+      notnull: 0,
+      pk: 0,
+      defaultSql: null,
+      migrationDdl: 'published_token_id TEXT',
+    },
+    {
+      name: 'published_token_hash',
+      type: 'TEXT',
+      notnull: 0,
+      pk: 0,
+      defaultSql: null,
+      migrationDdl: 'published_token_hash TEXT',
+    },
+    {
+      name: 'token_hash',
+      type: 'TEXT',
+      notnull: 0,
+      pk: 0,
+      defaultSql: null,
+      migrationDdl: 'token_hash TEXT',
+    },
+    {
+      name: 'token_version',
+      type: 'INTEGER',
+      notnull: 1,
+      pk: 0,
+      defaultSql: '0',
+      migrationDdl: 'token_version INTEGER NOT NULL DEFAULT 0',
+    },
+    { name: 'updated_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
   ],
   kis_ipc_pacing: [
-    'namespace',
-    'next_slot_at_ms',
-    'high_prio_next_slot_at_ms',
-    'p0_p1_reserved_until_ms',
-    'high_priority_waiters',
-    'p2_p3_pending_count',
-    'cooldown_until_ms',
-    'cooldown_ms',
-    'updated_at_ms',
+    { name: 'namespace', type: 'TEXT', notnull: 0, pk: 1, defaultSql: null },
+    { name: 'next_slot_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'high_prio_next_slot_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'p0_p1_reserved_until_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'high_priority_waiters', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'p2_p3_pending_count', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'cooldown_until_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'cooldown_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'updated_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
   ],
   kis_ipc_waiters: [
-    'waiter_id',
-    'namespace',
-    'priority_class',
-    'state',
-    'pid',
-    'process_start_time',
-    'created_at_ms',
-    'expires_at_ms',
+    { name: 'waiter_id', type: 'TEXT', notnull: 0, pk: 1, defaultSql: null },
+    { name: 'namespace', type: 'TEXT', notnull: 1, pk: 0, defaultSql: null },
+    {
+      name: 'owner_id',
+      type: 'TEXT',
+      notnull: 1,
+      pk: 0,
+      defaultSql: "''",
+      migrationDdl: "owner_id TEXT NOT NULL DEFAULT ''",
+    },
+    { name: 'priority_class', type: 'TEXT', notnull: 1, pk: 0, defaultSql: null },
+    { name: 'state', type: 'TEXT', notnull: 1, pk: 0, defaultSql: null },
+    { name: 'pid', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: null },
+    { name: 'process_start_time', type: 'TEXT', notnull: 0, pk: 0, defaultSql: null },
+    { name: 'created_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: null },
+    { name: 'expires_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: null },
   ],
   kis_ipc_client_markers: [
-    'namespace',
-    'client_id',
-    'priority',
-    'pid',
-    'process_start_time',
-    'expires_mono_ms',
-    'expires_at_ms',
+    { name: 'namespace', type: 'TEXT', notnull: 1, pk: 1, defaultSql: null },
+    { name: 'client_id', type: 'TEXT', notnull: 1, pk: 2, defaultSql: null },
+    { name: 'priority', type: 'TEXT', notnull: 1, pk: 0, defaultSql: null },
+    { name: 'pid', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: null },
+    { name: 'process_start_time', type: 'TEXT', notnull: 0, pk: 0, defaultSql: null },
+    { name: 'expires_mono_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
+    { name: 'expires_at_ms', type: 'INTEGER', notnull: 1, pk: 0, defaultSql: '0' },
   ],
 };
 
-const TOKEN_LOCKS_MIGRATION_COLUMNS: readonly MigrationColumnSpec[] = [
-  { name: 'boot_id', ddl: 'boot_id TEXT', expectedType: 'TEXT', notNull: false },
-  {
-    name: 'lease_expires_mono_ms',
-    ddl: 'lease_expires_mono_ms INTEGER NOT NULL DEFAULT 0',
-    expectedType: 'INTEGER',
-    notNull: true,
-    defaultSql: '0',
-  },
-  {
-    name: 'token_seq',
-    ddl: 'token_seq INTEGER NOT NULL DEFAULT 0',
-    expectedType: 'INTEGER',
-    notNull: true,
-    defaultSql: '0',
-  },
-  {
-    name: 'published_token_version',
-    ddl: 'published_token_version INTEGER NOT NULL DEFAULT 0',
-    expectedType: 'INTEGER',
-    notNull: true,
-    defaultSql: '0',
-  },
-  {
-    name: 'published_token_id',
-    ddl: 'published_token_id TEXT',
-    expectedType: 'TEXT',
-    notNull: false,
-  },
-  {
-    name: 'published_token_hash',
-    ddl: 'published_token_hash TEXT',
-    expectedType: 'TEXT',
-    notNull: false,
-  },
-  { name: 'token_hash', ddl: 'token_hash TEXT', expectedType: 'TEXT', notNull: false },
-  {
-    name: 'token_version',
-    ddl: 'token_version INTEGER NOT NULL DEFAULT 0',
-    expectedType: 'INTEGER',
-    notNull: true,
-    defaultSql: '0',
-  },
-];
-
-const WAITERS_MIGRATION_COLUMNS: readonly MigrationColumnSpec[] = [
-  {
-    name: 'owner_id',
-    ddl: "owner_id TEXT NOT NULL DEFAULT ''",
-    expectedType: 'TEXT',
-    notNull: true,
-    defaultSql: "''",
-  },
-];
-
-function matchesMigrationColumnSpec(row: SqliteTableInfoRow, spec: MigrationColumnSpec): boolean {
-  if (row.name !== spec.name) return false;
-  const colType = typeof row.type === 'string' ? row.type.trim().toUpperCase() : '';
-  if (colType !== spec.expectedType) return false;
-  const isNotNull = Number(row.notnull ?? 0) !== 0;
-  if (isNotNull !== spec.notNull) return false;
-  if (spec.defaultSql !== undefined) {
-    const rawDefault = row.dflt_value === null || row.dflt_value === undefined ? '' : String(row.dflt_value).trim();
-    if (rawDefault !== spec.defaultSql) return false;
+function assertColumnMatchesSpec(
+  tableName: IpcTableName,
+  row: SqliteTableInfoRow | undefined,
+  spec: IpcColumnSpec,
+): void {
+  if (!row || row.name !== spec.name) {
+    throw new KisIpcUnavailableError(
+      'sqlite_schema_mismatch',
+      `KIS IPC SQLite 필수 컬럼(${tableName}.${spec.name})이 누락되었습니다.`,
+    );
   }
-  return true;
+  const actualType =
+    typeof row.type === 'string' ? row.type.trim().replace(/^[a-z]+/i, (m) => m.toUpperCase()).toUpperCase() : '';
+  const actualNotNull: 0 | 1 = Number(row.notnull ?? 0) !== 0 ? 1 : 0;
+  const actualPk = Number(row.pk ?? 0);
+  const rawDefault =
+    row.dflt_value === null || row.dflt_value === undefined ? null : String(row.dflt_value).trim();
+  const normalizedDefault =
+    rawDefault !== null && rawDefault.toUpperCase() === 'NULL' ? null : rawDefault;
+
+  if (
+    actualType !== spec.type ||
+    actualNotNull !== spec.notnull ||
+    !Number.isInteger(actualPk) ||
+    actualPk !== spec.pk ||
+    normalizedDefault !== spec.defaultSql
+  ) {
+    throw new KisIpcUnavailableError(
+      'sqlite_schema_mismatch',
+      `KIS IPC SQLite 컬럼(${tableName}.${spec.name}) 스키마 규격(type/notnull/pk/default)이 일치하지 않습니다.`,
+    );
+  }
+}
+
+function assertNoUnexpectedPrimaryKeyColumns(
+  tableName: IpcTableName,
+  cols: readonly SqliteTableInfoRow[],
+  specs: readonly IpcColumnSpec[],
+): void {
+  const expectedPkNames = new Set(specs.filter((s) => s.pk > 0).map((s) => s.name));
+  for (const col of cols) {
+    const pkVal = Number(col.pk ?? 0);
+    const colName = typeof col.name === 'string' ? col.name : '';
+    if (pkVal > 0 && !expectedPkNames.has(colName)) {
+      throw new KisIpcUnavailableError(
+        'sqlite_schema_mismatch',
+        `KIS IPC SQLite 테이블(${tableName})에 허용되지 않은 기본키 컬럼(${colName})이 감지되었습니다.`,
+      );
+    }
+  }
 }
 
 function isSqliteCorruptOrIoError(err: unknown): boolean {
@@ -1051,8 +1116,9 @@ export class KisIpcCoordinator {
   }
 
   /**
-   * 쓰기 잠금 없이 현재 스키마가 필요한 모든 테이블·인덱스·마이그레이션 컬럼(이름·타입·제약)을 갖췄는지 빠르게 검사한다(`R6`).
-   * - 이미 존재하는 마이그레이션 컬럼의 타입·NOT NULL·DEFAULT가 기대 규격과 다르면 즉시 fail-closed(`sqlite_schema_mismatch`)한다.
+   * 쓰기 잠금 없이 현재 스키마가 필요한 모든 테이블·인덱스 및 전 기본·마이그레이션 컬럼의
+   * `(name, type, notnull, pk, default)` 규격을 갖췄는지 단일 정의표로 빠르게 검사한다(`R6`, `R7`).
+   * - 단 1개 기본/마이그레이션 컬럼이라도 변조되어 있거나 기본 컬럼이 누락되면 즉시 fail-closed(`sqlite_schema_mismatch`)한다.
    */
   private checkSchemaReadyFast(conn: DatabaseSync): {
     ready: boolean;
@@ -1078,41 +1144,42 @@ export class KisIpcCoordinator {
     }
 
     const hadLegacyTables = tableSet.size > 0;
-    if (tableSet.size < REQUIRED_IPC_TABLES.length || !hasWaitersIndex) {
-      return { ready: false, hadLegacyTables };
-    }
+    let missingMigrationColumn = false;
 
+    // 이미 존재하는 모든 IPC 테이블은 (일부 테이블·마이그레이션 컬럼이 아직 없더라도) 즉시 전 컬럼 규격을 검증해 변조를 차단한다!
     for (const tableName of REQUIRED_IPC_TABLES) {
+      if (!tableSet.has(tableName)) {
+        continue;
+      }
+      const specs = IPC_TABLE_SCHEMA_SPECS[tableName];
       const cols = conn
         .prepare(`PRAGMA main.table_info(${tableName})`)
         .all() as SqliteTableInfoRow[];
-      const colNames = new Set(cols.map((c) => (typeof c.name === 'string' ? c.name : '')));
-      for (const baseCol of BASE_TABLE_COLUMNS[tableName]) {
-        if (!colNames.has(baseCol)) {
-          throw new KisIpcUnavailableError(
-            'sqlite_schema_mismatch',
-            `KIS IPC SQLite 필수 기본 컬럼(${tableName}.${baseCol})이 누락되었습니다.`,
-          );
+      assertNoUnexpectedPrimaryKeyColumns(tableName, cols, specs);
+      const colMap = new Map<string, SqliteTableInfoRow>();
+      for (const col of cols) {
+        if (typeof col.name === 'string') {
+          colMap.set(col.name, col);
         }
       }
-      const migrations =
-        tableName === 'kis_ipc_token_locks'
-          ? TOKEN_LOCKS_MIGRATION_COLUMNS
-          : tableName === 'kis_ipc_waiters'
-            ? WAITERS_MIGRATION_COLUMNS
-            : [];
-      for (const spec of migrations) {
-        const found = cols.find((c) => c.name === spec.name);
+      for (const spec of specs) {
+        const found = colMap.get(spec.name);
         if (!found) {
-          return { ready: false, hadLegacyTables };
-        }
-        if (!matchesMigrationColumnSpec(found, spec)) {
+          if (spec.migrationDdl !== undefined) {
+            missingMigrationColumn = true;
+            continue;
+          }
           throw new KisIpcUnavailableError(
             'sqlite_schema_mismatch',
-            `KIS IPC SQLite 마이그레이션 컬럼(${tableName}.${spec.name}) 정의가 일치하지 않습니다.`,
+            `KIS IPC SQLite 필수 기본 컬럼(${tableName}.${spec.name})이 누락되었습니다.`,
           );
         }
+        assertColumnMatchesSpec(tableName, found, spec);
       }
+    }
+
+    if (tableSet.size < REQUIRED_IPC_TABLES.length || !hasWaitersIndex || missingMigrationColumn) {
+      return { ready: false, hadLegacyTables };
     }
 
     return { ready: true, hadLegacyTables };
@@ -1120,40 +1187,37 @@ export class KisIpcCoordinator {
 
   /**
    * `BEGIN IMMEDIATE` 배타 잠금 내부에서 `PRAGMA main.table_info`를 재조회(double-check)하여
-   * 여전히 누락된 마이그레이션 컬럼만 `ALTER TABLE main.<table> ADD COLUMN`으로 추가하고 사후 검증한다(`R6`).
+   * 전 IPC 테이블의 모든 기본·마이그레이션 컬럼 `(name, type, notnull, pk, default)`을 검증하고,
+   * 누락된 마이그레이션 컬럼만 `ALTER TABLE main.<table> ADD COLUMN` 실행 후 동일 헬퍼로 재검증한다(`R6`, `R7`).
    */
-  private ensureTableMigrationColumnsInTx(
-    conn: DatabaseSync,
-    tableName: 'kis_ipc_token_locks' | 'kis_ipc_waiters',
-    specs: readonly MigrationColumnSpec[],
-  ): void {
+  private validateAndMigrateTableInTx(conn: DatabaseSync, tableName: IpcTableName): void {
+    const specs = IPC_TABLE_SCHEMA_SPECS[tableName];
     const cols = conn
       .prepare(`PRAGMA main.table_info(${tableName})`)
       .all() as SqliteTableInfoRow[];
-    const colNames = new Set(cols.map((c) => (typeof c.name === 'string' ? c.name : '')));
-    for (const baseCol of BASE_TABLE_COLUMNS[tableName]) {
-      if (!colNames.has(baseCol)) {
-        throw new KisIpcUnavailableError(
-          'sqlite_schema_mismatch',
-          `KIS IPC SQLite 필수 기본 컬럼(${tableName}.${baseCol})이 누락되었습니다.`,
-        );
+    assertNoUnexpectedPrimaryKeyColumns(tableName, cols, specs);
+    const colMap = new Map<string, SqliteTableInfoRow>();
+    for (const col of cols) {
+      if (typeof col.name === 'string') {
+        colMap.set(col.name, col);
       }
     }
 
     for (const spec of specs) {
-      const existing = cols.find((c) => c.name === spec.name);
+      const existing = colMap.get(spec.name);
       if (existing) {
-        if (!matchesMigrationColumnSpec(existing, spec)) {
-          throw new KisIpcUnavailableError(
-            'sqlite_schema_mismatch',
-            `KIS IPC SQLite 마이그레이션 컬럼(${tableName}.${spec.name}) 정의가 일치하지 않습니다.`,
-          );
-        }
+        assertColumnMatchesSpec(tableName, existing, spec);
         continue;
+      }
+      if (!spec.migrationDdl) {
+        throw new KisIpcUnavailableError(
+          'sqlite_schema_mismatch',
+          `KIS IPC SQLite 필수 기본 컬럼(${tableName}.${spec.name})이 누락되었습니다.`,
+        );
       }
 
       try {
-        conn.exec(`ALTER TABLE main.${tableName} ADD COLUMN ${spec.ddl};`);
+        conn.exec(`ALTER TABLE main.${tableName} ADD COLUMN ${spec.migrationDdl};`);
       } catch (alterErr) {
         const msg =
           typeof alterErr === 'object' && alterErr !== null && 'message' in alterErr
@@ -1167,13 +1231,9 @@ export class KisIpcCoordinator {
       const rechecked = conn
         .prepare(`PRAGMA main.table_info(${tableName})`)
         .all() as SqliteTableInfoRow[];
+      assertNoUnexpectedPrimaryKeyColumns(tableName, rechecked, specs);
       const verified = rechecked.find((c) => c.name === spec.name);
-      if (!verified || !matchesMigrationColumnSpec(verified, spec)) {
-        throw new KisIpcUnavailableError(
-          'sqlite_schema_mismatch',
-          `KIS IPC SQLite 마이그레이션 컬럼(${tableName}.${spec.name}) 반영 검증에 실패했습니다.`,
-        );
-      }
+      assertColumnMatchesSpec(tableName, verified, spec);
     }
   }
 
@@ -1307,32 +1367,8 @@ export class KisIpcCoordinator {
               );
             `);
 
-            this.ensureTableMigrationColumnsInTx(
-              conn,
-              'kis_ipc_token_locks',
-              TOKEN_LOCKS_MIGRATION_COLUMNS,
-            );
-            this.ensureTableMigrationColumnsInTx(
-              conn,
-              'kis_ipc_waiters',
-              WAITERS_MIGRATION_COLUMNS,
-            );
-
-            for (const otherTable of ['kis_ipc_pacing', 'kis_ipc_client_markers'] as const) {
-              const otherCols = conn
-                .prepare(`PRAGMA main.table_info(${otherTable})`)
-                .all() as SqliteTableInfoRow[];
-              const otherNames = new Set(
-                otherCols.map((c) => (typeof c.name === 'string' ? c.name : '')),
-              );
-              for (const baseCol of BASE_TABLE_COLUMNS[otherTable]) {
-                if (!otherNames.has(baseCol)) {
-                  throw new KisIpcUnavailableError(
-                    'sqlite_schema_mismatch',
-                    `KIS IPC SQLite 필수 기본 컬럼(${otherTable}.${baseCol})이 누락되었습니다.`,
-                  );
-                }
-              }
+            for (const tableName of REQUIRED_IPC_TABLES) {
+              this.validateAndMigrateTableInTx(conn, tableName);
             }
 
             conn.exec('COMMIT');

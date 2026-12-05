@@ -4666,3 +4666,354 @@ void main();
     cleanupRoot();
   }
 });
+
+test('32. R7: R4 구 DB 및 최신 R6 DB에서 전 IPC 테이블의 기본·마이그레이션 컬럼(type/notnull/pk/default)이 단 1개라도 변조되면 sqlite_schema_mismatch로 차단해 P1 tokenP·주문 POST 송신이 0회이며, 정상 R1/R4 업그레이드 및 최신 DB 무잠금 빠른 검사는 통과한다', async () => {
+  const { rootDir, cleanup } = createIsolatedIpcDir('kis-ipc-r7-col-spec-');
+  const baseOrigin = 'https://openapivts.koreainvestment.com:29443';
+
+  const buildValidTablesDdl = (opts?: {
+    includePublishedTokenId?: boolean;
+    ownerIdDef?: string;
+    tokenLocksNamespaceDef?: string;
+    publishedTokenIdDef?: string;
+    pacingNextSlotDef?: string;
+    waitersPidDef?: string;
+    markersClientIdDef?: string;
+    markersPkClause?: string;
+  }): string => {
+    const includePubId = opts?.includePublishedTokenId ?? true;
+    const ownerIdDef = opts?.ownerIdDef ?? 'owner_id TEXT';
+    const nsDef = opts?.tokenLocksNamespaceDef ?? 'namespace TEXT PRIMARY KEY';
+    const pubIdLine = includePubId
+      ? `${opts?.publishedTokenIdDef ?? 'published_token_id TEXT'},`
+      : '';
+    const pacingNextSlotDef = opts?.pacingNextSlotDef ?? 'next_slot_at_ms INTEGER NOT NULL DEFAULT 0';
+    const waitersPidDef = opts?.waitersPidDef ?? 'pid INTEGER NOT NULL';
+    const markersClientIdDef = opts?.markersClientIdDef ?? 'client_id TEXT NOT NULL';
+    const markersPkClause = opts?.markersPkClause ?? 'PRIMARY KEY (namespace, client_id)';
+
+    return `
+      CREATE TABLE kis_ipc_token_locks (
+        ${nsDef},
+        ${ownerIdDef},
+        pid INTEGER,
+        process_start_time TEXT,
+        boot_id TEXT,
+        lease_expires_mono_ms INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+        last_issue_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+        cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+        token_seq INTEGER NOT NULL DEFAULT 0,
+        published_token_version INTEGER NOT NULL DEFAULT 0,
+        ${pubIdLine}
+        published_token_hash TEXT,
+        token_hash TEXT,
+        token_version INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE kis_ipc_pacing (
+        namespace TEXT PRIMARY KEY,
+        ${pacingNextSlotDef},
+        high_prio_next_slot_at_ms INTEGER NOT NULL DEFAULT 0,
+        p0_p1_reserved_until_ms INTEGER NOT NULL DEFAULT 0,
+        high_priority_waiters INTEGER NOT NULL DEFAULT 0,
+        p2_p3_pending_count INTEGER NOT NULL DEFAULT 0,
+        cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+        cooldown_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE kis_ipc_waiters (
+        waiter_id TEXT PRIMARY KEY,
+        namespace TEXT NOT NULL,
+        owner_id TEXT NOT NULL DEFAULT '',
+        priority_class TEXT NOT NULL,
+        state TEXT NOT NULL,
+        ${waitersPidDef},
+        process_start_time TEXT,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX idx_kis_ipc_waiters_ns
+        ON kis_ipc_waiters (namespace, priority_class, state);
+      CREATE TABLE kis_ipc_client_markers (
+        namespace TEXT NOT NULL,
+        ${markersClientIdDef},
+        priority TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        process_start_time TEXT,
+        expires_mono_ms INTEGER NOT NULL DEFAULT 0,
+        expires_at_ms INTEGER NOT NULL DEFAULT 0,
+        ${markersPkClause}
+      );
+    `;
+  };
+
+  const createSeededDbDir = (slug: string, ddl: string): string => {
+    const ipcDir = join(rootDir, slug, 'kis-ipc');
+    mkdirSync(ipcDir, { recursive: true, mode: 0o700 });
+    chmodSync(ipcDir, 0o700);
+    const dbPath = join(ipcDir, 'kis-ipc.sqlite');
+    const prevMask = process.umask(0o077);
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('PRAGMA synchronous = NORMAL;');
+      db.exec(ddl);
+      db.close();
+    } finally {
+      process.umask(prevMask);
+    }
+    for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (existsSync(f)) chmodSync(f, 0o600);
+    }
+    return ipcDir;
+  };
+
+  const assertTamperedDbBlocksP1WithZeroHttp = async (label: string, ipcDir: string) => {
+    let tokenPCalls = 0;
+    let orderPostCalls = 0;
+
+    const coord = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+    });
+    try {
+      await assert.rejects(
+        coord.admitPacingRequest('P1', 10),
+        (err: unknown) =>
+          err instanceof KisIpcUnavailableError && err.reasonCode === 'sqlite_schema_mismatch',
+        `[${label}] 코디네이터 P1 입장은 sqlite_schema_mismatch로 즉시 거부되어야 합니다.`,
+      );
+    } finally {
+      coord.close();
+    }
+
+    const client = new KisClient(
+      CANARY_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          tokenPCalls += 1;
+          return Response.json({ access_token: 'should-never-issue', expires_in: 3_600 });
+        }
+        orderPostCalls += 1;
+        return Response.json({ rt_cd: '0', output: { ODNO: '1', KRX_FWDG_ORD_ORGNO: '00950' } });
+      },
+      10,
+      baseOrigin,
+      undefined,
+      { ipc: { ipcDir } },
+    );
+
+    try {
+      await withCapturedConsole(async () => {
+        await assert.rejects(
+          client.submit(
+            {
+              requestId: randomUUID(),
+              code: '005930',
+              side: 'buy',
+              qty: 1,
+              price: 70_000,
+            },
+            undefined,
+            { priority: 'P1' },
+          ),
+          (err: unknown) => err instanceof KisNotSent,
+          `[${label}] KisClient.submit(P1)은 KisNotSent로 차단되어야 합니다.`,
+        );
+      });
+      assert.equal(tokenPCalls, 0, `[${label}] 스키마 변조 시 인증 tokenP 호출은 0회여야 합니다.`);
+      assert.equal(orderPostCalls, 0, `[${label}] 스키마 변조 시 주문 POST 호출은 0회여야 합니다.`);
+    } finally {
+      await client.close();
+    }
+  };
+
+  try {
+    // 1) 구 R4 DB(published_token_id 미포함) 변조 대조군
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r4-owner-id-int-notnull',
+      createSeededDbDir(
+        'r4-owner-id-int-notnull',
+        buildValidTablesDdl({
+          includePublishedTokenId: false,
+          ownerIdDef: 'owner_id INTEGER NOT NULL DEFAULT 0',
+        }),
+      ),
+    );
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r4-published-token-id-int-notnull',
+      createSeededDbDir(
+        'r4-published-token-id-int-notnull',
+        buildValidTablesDdl({
+          includePublishedTokenId: true,
+          publishedTokenIdDef: 'published_token_id INTEGER NOT NULL DEFAULT 0',
+        }),
+      ),
+    );
+
+    // 2) 최신 R6 DB(빠른 검사 경로) 전 테이블 기본 컬럼 type / notnull / pk 변조 대조군
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r6-owner-id-int-notnull',
+      createSeededDbDir(
+        'r6-owner-id-int-notnull',
+        buildValidTablesDdl({ ownerIdDef: 'owner_id INTEGER NOT NULL DEFAULT 0' }),
+      ),
+    );
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r6-namespace-pk-zero',
+      createSeededDbDir(
+        'r6-namespace-pk-zero',
+        buildValidTablesDdl({ tokenLocksNamespaceDef: 'namespace TEXT' }),
+      ),
+    );
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r6-pacing-next-slot-nullable',
+      createSeededDbDir(
+        'r6-pacing-next-slot-nullable',
+        buildValidTablesDdl({ pacingNextSlotDef: 'next_slot_at_ms INTEGER DEFAULT 0' }),
+      ),
+    );
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r6-pacing-next-slot-text',
+      createSeededDbDir(
+        'r6-pacing-next-slot-text',
+        buildValidTablesDdl({ pacingNextSlotDef: "next_slot_at_ms TEXT NOT NULL DEFAULT '0'" }),
+      ),
+    );
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r6-waiters-pid-text',
+      createSeededDbDir(
+        'r6-waiters-pid-text',
+        buildValidTablesDdl({ waitersPidDef: 'pid TEXT NOT NULL' }),
+      ),
+    );
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r6-markers-client-id-nullable',
+      createSeededDbDir(
+        'r6-markers-client-id-nullable',
+        buildValidTablesDdl({
+          markersClientIdDef: 'client_id TEXT',
+          markersPkClause: 'PRIMARY KEY (namespace)',
+        }),
+      ),
+    );
+    await assertTamperedDbBlocksP1WithZeroHttp(
+      'r6-markers-pk-order-swapped',
+      createSeededDbDir(
+        'r6-markers-pk-order-swapped',
+        buildValidTablesDdl({ markersPkClause: 'PRIMARY KEY (client_id, namespace)' }),
+      ),
+    );
+
+    // 3-a) 정상 구 R1(3테이블 초기 스키마) 및 정상 구 R4 스키마 업그레이드 호환 검증
+    const r1LegacyDir = createSeededDbDir(
+      'valid-r1-legacy',
+      `
+        CREATE TABLE kis_ipc_token_locks (
+          namespace TEXT PRIMARY KEY,
+          owner_id TEXT,
+          pid INTEGER,
+          process_start_time TEXT,
+          lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+          last_issue_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+          cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+          updated_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE kis_ipc_pacing (
+          namespace TEXT PRIMARY KEY,
+          next_slot_at_ms INTEGER NOT NULL DEFAULT 0,
+          high_prio_next_slot_at_ms INTEGER NOT NULL DEFAULT 0,
+          p0_p1_reserved_until_ms INTEGER NOT NULL DEFAULT 0,
+          high_priority_waiters INTEGER NOT NULL DEFAULT 0,
+          p2_p3_pending_count INTEGER NOT NULL DEFAULT 0,
+          cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+          cooldown_ms INTEGER NOT NULL DEFAULT 0,
+          updated_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE kis_ipc_waiters (
+          waiter_id TEXT PRIMARY KEY,
+          namespace TEXT NOT NULL,
+          priority_class TEXT NOT NULL,
+          state TEXT NOT NULL,
+          pid INTEGER NOT NULL,
+          process_start_time TEXT,
+          created_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX idx_kis_ipc_waiters_ns
+          ON kis_ipc_waiters (namespace, priority_class, state);
+      `,
+    );
+    const r4LegacyDir = createSeededDbDir(
+      'valid-r4-legacy',
+      buildValidTablesDdl({ includePublishedTokenId: false }),
+    );
+
+    for (const validLegacyDir of [r1LegacyDir, r4LegacyDir]) {
+      let okTokenP = 0;
+      let okOrderPost = 0;
+      const okClient = new KisClient(
+        CANARY_CREDS,
+        async (url) => {
+          if (String(url).endsWith('/oauth2/tokenP')) {
+            okTokenP += 1;
+            return Response.json({ access_token: 'tok-valid-legacy-upgraded', expires_in: 3_600 });
+          }
+          okOrderPost += 1;
+          return Response.json({ rt_cd: '0', output: { ODNO: '7777', KRX_FWDG_ORD_ORGNO: '00950' } });
+        },
+        0,
+        baseOrigin,
+        undefined,
+        { ipc: { ipcDir: validLegacyDir } },
+      );
+      try {
+        const res = await okClient.submit(
+          { requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_000 },
+          undefined,
+          { priority: 'P1' },
+        );
+        assert.equal(res.brokerId, '7777');
+        assert.equal(okTokenP, 1);
+        assert.equal(okOrderPost, 1);
+      } finally {
+        await okClient.close();
+      }
+    }
+
+    // 3-b) 정상 최신 R6/R7 DB 빠른 검사: 타 연결이 BEGIN IMMEDIATE 쓰기 잠금을 보유 중일 때도 쓰기 0으로 통과!
+    const validLatestDir = createSeededDbDir('valid-latest-r7', buildValidTablesDdl());
+    const writerSeeder = new KisIpcCoordinator({
+      ipcDir: validLatestDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+    });
+    assert.equal(writerSeeder.writeSharedTokenCache('tok_r7_fast_path_hit_ok', 3_600), true);
+    const latestDbPath = writerSeeder.dbPath;
+    writerSeeder.close();
+
+    const writeHolder = new DatabaseSync(latestDbPath);
+    writeHolder.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;');
+    const fastReader = new KisIpcCoordinator({
+      ipcDir: validLatestDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+    });
+    try {
+      const t0 = performance.now();
+      const fastRes = fastReader.readSharedTokenCache();
+      const fastElapsedMs = performance.now() - t0;
+      assert.equal(fastRes.status, 'hit', '타 연결이 쓰기 잠금을 쥔 상태에서도 최신 DB 빠른 읽기 검사가 무잠금으로 성공해야 합니다.');
+      assert.ok(fastElapsedMs < 25, `최신 DB 빠른 검사 소요 시간이 과도하면 안 됩니다(실측=${fastElapsedMs.toFixed(2)}ms)`);
+    } finally {
+      writeHolder.exec('ROLLBACK;');
+      writeHolder.close();
+      fastReader.close();
+    }
+  } finally {
+    cleanup();
+  }
+});
