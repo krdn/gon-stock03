@@ -60,6 +60,7 @@ export const AUTOPILOT_EVENT_KIND_LABELS: Record<PaperAutopilotEventKind, string
   ws_mode: '연결 모드',
   halted: '강제 정지',
   daily_close: '장후 마감',
+  foreign_order: '외부 주문',
 };
 
 /** 소켓 점유 주체 한국어 라벨 매핑. */

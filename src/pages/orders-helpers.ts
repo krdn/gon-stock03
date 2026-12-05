@@ -68,6 +68,8 @@ export const AUDIT_ACTION_LABELS: Record<AuditTimelineEntry['action'], string> =
   reconcile: 'KIS 원장 대조',
   reconcile_contradiction: '종결 주문 사후 모순 경보',
   'buy-halt-clear': '체결 모순 매수 잠금 해제',
+  foreign_order: '외부 주문 감지 경보',
+  'foreign-order-acknowledge': '외부 주문 개별 확인 해제',
   restart: '서버 재시작 감지',
   'recovery-inspect': '불명 복구 후보 조회',
   'recovery-confirm': '불명 복구 연결 확정',

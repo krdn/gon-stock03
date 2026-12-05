@@ -230,6 +230,7 @@ export const paperAutopilotEventKindSchema = z.enum([
   'ws_mode',
   'halted',
   'daily_close',
+  'foreign_order',
 ]);
 export type PaperAutopilotEventKind = z.infer<typeof paperAutopilotEventKindSchema>;
 

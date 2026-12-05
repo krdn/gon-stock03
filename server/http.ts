@@ -32,7 +32,7 @@ import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput
 import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
-import { Store } from './store.ts';
+import { ForeignOrderAcknowledgeError, Store } from './store.ts';
 import { PaperBroker, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
 import type { StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
@@ -472,7 +472,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
       if (path === '/api/state' && req.method === 'GET') {
         const now = new Date().toISOString();
-        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), executionBuyHalt: paper.executionBuyHaltSnapshot(), realtime: realtime.status(), autopilot: autopilot.snapshot() };
+        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), executionBuyHalt: paper.executionBuyHaltSnapshot(), ...paper.foreignOrdersSnapshot(), realtime: realtime.status(), autopilot: autopilot.snapshot() };
         json(res, 200, snapshot); return;
       }
       if (path === '/api/autopilot' && req.method === 'GET') {
@@ -536,7 +536,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
           json(res, 400, { error: '입력값을 확인하세요. 범위·필수 항목 또는 단기/장기 기간이 올바르지 않습니다.' });
           return;
         }
-        const id = idInput.parse({ id: requestIds[0] }).id;
+        const id = z.string().min(1).max(160).parse(requestIds[0].trim());
         try {
           const rawAudit = store.paperAudit(id);
           if (views.length === 0) {
@@ -792,6 +792,16 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
           });
           return;
         }
+        if (path === '/api/kis/foreign-orders/acknowledge') {
+          const ackResult = await paper.acknowledgeForeignOrders(input);
+          json(res, 200, {
+            ...ackResult,
+            message: ackResult.acknowledged
+              ? `외부 주문 ${ackResult.acknowledgedIds.length}건을 개별 확인 해제하고 감사 이력에 영구 기록했습니다.`
+              : '요청한 외부 주문은 이미 확인 해제된 상태입니다.',
+          });
+          return;
+        }
         if (path === '/api/kis/order') {
           const order = await paper.submit((approval?.policy ? configuredPaperOrderInput : paperOrderInput).parse(input)); json(res, 200, { order, message: order.message, warning: order.status === 'unknown' || order.status === 'rejected' }); return;
         }
@@ -913,6 +923,14 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         return;
       }
       if (error instanceof AutopilotHttpError) {
+        json(res, error.status, {
+          code: error.reasonCode,
+          error: error.message,
+          ...(error.extra ?? {}),
+        });
+        return;
+      }
+      if (error instanceof ForeignOrderAcknowledgeError) {
         json(res, error.status, {
           code: error.reasonCode,
           error: error.message,
