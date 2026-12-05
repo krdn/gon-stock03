@@ -4816,7 +4816,7 @@ export class Store {
   saveAutopilotPosition(
     account: string,
     position: PaperAutopilotPositionState,
-    options?: { syncOwners?: boolean },
+    options?: { syncOwners?: boolean; bumpPriceObsSeq?: boolean },
   ): PaperAutopilotPositionState {
     const validated = paperAutopilotPositionStateSchema.parse(position);
     const normalizedManagedQty = validated.managedByAutopilot
@@ -4839,7 +4839,10 @@ export class Store {
         : wasActiveAny && existingPos.positionGeneration !== undefined
           ? existingPos.positionGeneration
           : this.nextAutopilotSeqInTx('position_generation');
-      const priceObsSeq = this.nextAutopilotSeqInTx('price_obs_seq');
+      const priceObsSeq =
+        options?.bumpPriceObsSeq === false && existingPos?.priceObsSeq !== undefined
+          ? existingPos.priceObsSeq
+          : this.nextAutopilotSeqInTx('price_obs_seq');
       const persisted: PaperAutopilotPositionState = {
         ...validated,
         managedByAutopilot: effectiveManaged,
@@ -4980,6 +4983,7 @@ export class Store {
       preserveAllTracking?: boolean;
       preserveFrozenTrackingCodes?: ReadonlySet<string>;
       contradictedCodes?: ReadonlySet<string>;
+      bumpPriceObsSeq?: boolean;
       trackingByCode?: ReadonlyMap<
         string,
         {
@@ -5038,10 +5042,10 @@ export class Store {
           !options?.trackingByCode;
         if (preserveCheckpoint) {
           // 정책 수정 등 비-관측 경로에서는 빈 체결 기준 행을 새로 시드하지 않고, 기존 추적 행이 있을 때만 그 동결·체크포인트 메타를 불변 보존한다.
-          this.saveAutopilotPosition(account, pos);
+          this.saveAutopilotPosition(account, pos, { bumpPriceObsSeq: options?.bumpPriceObsSeq });
           continue;
         }
-        this.saveAutopilotPosition(account, pos);
+        this.saveAutopilotPosition(account, pos, { bumpPriceObsSeq: options?.bumpPriceObsSeq });
         if (options.trackingByCode?.has(pos.code)) {
           const tr = options.trackingByCode.get(pos.code)!;
           this.db
