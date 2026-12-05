@@ -1,6 +1,9 @@
 import { isPortfolioRule, portfolioRuleSchema } from './portfolio-rules.ts';
 import { strategyRuleSchema, exitOverlaySchema } from './strategy-rules.ts';
-import { paperAutopilotSnapshotSchema } from './paper-autopilot.ts';
+import {
+  paperAutopilotSnapshotSchema,
+  protectiveResumeEvaluationSchema,
+} from './paper-autopilot.ts';
 import { z } from 'zod';
 import type { KisIntraday, KisOrderbook, Market, PaperOrder, StateSnapshot } from './model.ts';
 import { masterCodeSchema, marketDate } from './market-data.ts';
@@ -238,6 +241,7 @@ export const paperAuditActionSchema = z.enum([
   'reconcile',
   'reconcile_contradiction',
   'buy-halt-clear',
+  'owner-reanchor',
   'foreign_order',
   'foreign-order-acknowledge',
   'restart',
@@ -368,6 +372,23 @@ export const foreignOrderSummarySchema = z.strictObject({
   firstSeenAt: z.string(),
   lastSeenAt: z.string(),
 });
+export const alertingStatusSummarySchema = z.strictObject({
+  enabled: z.boolean(),
+  configured: z.boolean(),
+  format: z.enum(['auto', 'slack', 'discord', 'json']),
+  maskedTarget: z.string().nullable(),
+  configWarning: z.string().nullable(),
+  cooldownMs: z.number().int().nonnegative(),
+  queueDepth: z.number().int().nonnegative(),
+  maxQueueSize: z.number().int().positive(),
+  sentCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  droppedCount: z.number().int().nonnegative(),
+  suppressedCount: z.number().int().nonnegative(),
+  lastEventAt: z.string().nullable(),
+  lastSentAt: z.string().nullable(),
+  lastErrorAt: z.string().nullable(),
+});
 export const stateSnapshotSchema = z.object({
   cash: z.number(), startingEquity: z.number(),
   instruments: z.array(z.object({ code: codeSchema, name: z.string(), market: z.enum(['KOSPI', 'KOSDAQ', 'ETF']), sector: z.string(), price: z.number(), change: z.number(), volume: z.number(), history: z.array(z.number()) })),
@@ -387,5 +408,9 @@ export const stateSnapshotSchema = z.object({
   foreignOrders: z.array(foreignOrderSummarySchema).optional(),
   foreignOrdersDigest: z.string().min(1).optional(),
   foreignOrderBuyBlocked: z.boolean().optional(),
+  alerting: alertingStatusSummarySchema.optional(),
+  protectiveResumeOnRestart: z.boolean().optional(),
+  protectiveOnlyLatch: z.boolean().optional(),
+  lastProtectiveResumeEvaluation: protectiveResumeEvaluationSchema.nullable().optional(),
   autopilot: paperAutopilotSnapshotSchema.optional(),
 }) satisfies z.ZodType<StateSnapshot>;

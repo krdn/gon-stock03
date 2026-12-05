@@ -890,6 +890,8 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
     autopilot &&
       !autopilotDanger &&
       (autopilot.phase === 'restricted_disabled' ||
+        autopilot.phase === 'protective_only' ||
+        autopilot.protectiveOnlyLatch ||
         autopilot.wsMode === 'defense_only_rest' ||
         !autopilot.effectiveLimits.ledgerBuyAllowed ||
         Boolean(autopilot.calendarWarning)),
@@ -917,7 +919,9 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
             ? '긴급정지 차단'
             : autopilot.phase === 'restricted_disabled'
               ? '전용실행 비활성'
-              : autopilot.wsMode === 'defense_only_rest'
+              : autopilot.phase === 'protective_only' || autopilot.protectiveOnlyLatch
+                ? '보호 전용 재개'
+                : autopilot.wsMode === 'defense_only_rest'
                 ? '방어 전용 REST'
                 : !autopilot.effectiveLimits.ledgerBuyAllowed
                   ? '신규 매수 보류'
@@ -938,7 +942,9 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
             ? '긴급정지 차단'
             : autopilot.phase === 'restricted_disabled'
               ? '전용실행 잠금'
-              : autopilot.wsMode === 'defense_only_rest'
+              : autopilot.phase === 'protective_only' || autopilot.protectiveOnlyLatch
+                ? '보호 전용 재개'
+                : autopilot.wsMode === 'defense_only_rest'
                 ? '방어 전용 REST'
                 : !autopilot.effectiveLimits.ledgerBuyAllowed
                   ? '신규 매수 보류'

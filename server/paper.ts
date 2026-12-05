@@ -18,6 +18,7 @@ import {
   resolveSessionNotice,
 } from '../shared/krx-calendar.ts';
 import { seoulDay } from './morning.ts';
+import type { P0AlertInput, P0AlertNotifier } from './notifier.ts';
 import {
   oncePolicy,
   sameExchangeNotice,
@@ -62,6 +63,12 @@ import {
   resolveEffectiveExchangeNotice,
 } from './kis.ts';
 import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
+import {
+  AccountLeaseBusyError,
+  AccountLeaseConflictError,
+  AccountLeaseLostError,
+  type AccountLeaseRecord,
+} from './account-lease.ts';
 import {
   Store,
   type AutopilotRangeReconcileMeta,
@@ -1007,6 +1014,19 @@ export function readPaperPreflightStage(error: unknown): PaperPreflightStage | u
 /** 서버 내부 `PaperAutopilot` 감독자만 주입할 수 있는 위조 불가 실행 토큰. */
 export const AUTOPILOT_SUBMIT_CAPABILITY = Symbol('PaperAutopilotSubmitCapability');
 
+/**
+ * 자율 운용 주문 신호가 가격 회복·포지션 세대 전환·보유 청산 등 정상 상태 변화로 취소되었음을 나타내는 예외.
+ * 브로커 전송 전에 안전 중단(`KisNotSent`)하되, 로컬 미전송 백오프·쿨다운(`recordAutopilotLocalUnsentBackoffInTx`)을 부과하지 않는다.
+ */
+export class AutopilotSignalInvalidatedNotSent extends KisNotSent {}
+
+/** `PaperBroker.submit` 각 검증 단계에서 `checkSignal` 콜백으로 전달되는 최신 시세·단계 컨텍스트. */
+export interface AutopilotSignalCheckContext {
+  readonly stage: 'pre' | 'pre_reserve' | 'after_quote' | 'reserve' | 'dispatch';
+  readonly latestBrokerQuote?: KisQuote;
+  readonly markSignalInvalidatedWithoutPenalty: () => void;
+}
+
 export interface AutopilotSubmitContext {
   readonly capability: typeof AUTOPILOT_SUBMIT_CAPABILITY;
   readonly account: string;
@@ -1027,9 +1047,12 @@ export interface AutopilotSubmitContext {
   readonly breakoutOnly?: boolean;
   readonly candidateLastClose?: number;
   readonly stopPrice?: number;
+  readonly expectedPositionGeneration?: number;
+  readonly signalPriceObsSeq?: number;
   readonly onRiskHalted?: () => void;
   readonly onUnknownOrder?: () => void;
   readonly onLossLatched?: () => void;
+  readonly onLeaseLost?: (reason: string) => void;
 }
 
 export class PaperBroker {
@@ -1040,6 +1063,7 @@ export class PaperBroker {
     brokerOrders?: readonly BrokerOrder[],
     rangeMeta?: AutopilotRangeReconcileMeta,
     contradictedCodes?: ReadonlySet<string>,
+    options?: { preserveAutopilotPrices?: boolean },
   ) => void;
   private autopilotContradictionObserver?: (local: PaperOrder, row: BrokerOrder) => void;
   private autopilotForeignOrderObserver?: (
@@ -1048,6 +1072,8 @@ export class PaperBroker {
     promotedFromPending?: boolean,
   ) => void;
   private autopilotIsArmedGetter?: () => boolean;
+  private autopilotProtectiveOnlyGetter?: () => boolean;
+  private notifier?: P0AlertNotifier;
   private latestDayBrokerOrders: { day: string; rows: BrokerOrder[] } | null = null;
   private lastContradictionByRequest = new Map<string, string>();
   private lastExternalInconsistentSig: string | null = null;
@@ -1110,6 +1136,7 @@ export class PaperBroker {
     return this.enqueue(async () => {
       const accountFingerprint = this.ledgerAccountFingerprint();
       const nowIso = new Date().toISOString();
+      const sanitizedClearReason = this.kis.redactSensitive(parsed.reason);
       const clearedResult = this.store.runInImmediateTx(() => {
         const res = this.store.clearExecutionContradictionBuyHaltInTx({
           accountFingerprint,
@@ -1132,14 +1159,14 @@ export class PaperBroker {
               evidenceId: 'execution-buy-halt-clear',
               brokerId: res.prior?.brokerId || '0',
               organization: '0',
-              reason: parsed.reason,
+              reason: sanitizedClearReason,
             },
           });
           this.store.update((state) =>
             record(
               state,
               '체결 원장 모순 신규 매수 잠금 해제',
-              `운영자 확인(${parsed.reason})으로 체결 원장 모순 신규 매수 차단을 해제했습니다.`,
+              `운영자 확인(${sanitizedClearReason})으로 체결 원장 모순 신규 매수 차단을 해제했습니다.`,
               'warning',
               {
                 environment: 'kis-paper',
@@ -1171,6 +1198,7 @@ export class PaperBroker {
       brokerOrders?: readonly BrokerOrder[],
       rangeMeta?: AutopilotRangeReconcileMeta,
       contradictedCodes?: ReadonlySet<string>,
+      options?: { preserveAutopilotPrices?: boolean },
     ) => void,
   ) {
     this.autopilotBalanceObserver = observer;
@@ -1190,6 +1218,12 @@ export class PaperBroker {
   setAutopilotIsArmedGetter(getter?: () => boolean) {
     this.autopilotIsArmedGetter = getter;
   }
+  setAutopilotProtectiveOnlyGetter(getter?: () => boolean) {
+    this.autopilotProtectiveOnlyGetter = getter;
+  }
+  setNotifier(notifier?: P0AlertNotifier) {
+    this.notifier = notifier;
+  }
   /**
    * `/api/state` 노출용 외부 주문(`foreign_orders`) 요약 목록, 미확인 스냅샷 지문, 매수 차단 여부를 반환한다.
    */
@@ -1199,9 +1233,16 @@ export class PaperBroker {
     foreignOrderBuyBlocked: boolean;
   } {
     const fp = this.ledgerAccountFingerprint();
+    const redactFn = (text: string) => this.kis.redactSensitive(text);
     const rows = this.store
       .foreignOrders(fp, { limit: 200 })
-      .map(({ body: _b, priorDateVerifiedOn: _pv, ...summary }) => summary);
+      .map(({ body: _b, priorDateVerifiedOn: _pv, ...summary }) => ({
+        ...summary,
+        name: summary.name ? redactFn(summary.name) : summary.name,
+        acknowledgedReason: summary.acknowledgedReason
+          ? redactFn(summary.acknowledgedReason)
+          : summary.acknowledgedReason,
+      }));
     return {
       foreignOrders: rows,
       foreignOrdersDigest: this.store.foreignOrdersDigest(fp),
@@ -1240,13 +1281,14 @@ export class PaperBroker {
       const accountFingerprint = this.ledgerAccountFingerprint();
       const nowIso = new Date().toISOString();
       const uniqueRequestedIds = [...new Set(parsed.ids.map((id) => id.trim()))];
+      const sanitizedReason = this.kis.redactSensitive(parsed.reason);
 
       const txRes = this.store.runInImmediateTx(() => {
         const ack = this.store.acknowledgeForeignOrdersInTx({
           accountFingerprint,
           ids: uniqueRequestedIds,
           snapshotDigest: parsed.snapshotDigest,
-          reason: parsed.reason,
+          reason: sanitizedReason,
           nowIso,
         });
         if (ack.acknowledgedIds.length > 0) {
@@ -1275,13 +1317,13 @@ export class PaperBroker {
                 evidenceId: parsed.snapshotDigest,
                 brokerId: rec.brokerId || '0',
                 organization: rec.organization || '0',
-                reason: parsed.reason,
+                reason: sanitizedReason,
               },
               foreignAcknowledge: {
                 ids: uniqueRequestedIds,
                 acknowledgedIds: ack.acknowledgedIds,
                 snapshotDigest: parsed.snapshotDigest,
-                reason: parsed.reason,
+                reason: sanitizedReason,
               },
             });
           }
@@ -1289,7 +1331,7 @@ export class PaperBroker {
             record(
               state,
               '외부 주문 개별 확인 해제',
-              `운영자 확인(${parsed.reason})으로 외부 주문 ${ack.acknowledgedIds.length}건의 매수 차단을 확인 처리했습니다.`,
+              `운영자 확인(${sanitizedReason})으로 외부 주문 ${ack.acknowledgedIds.length}건의 매수 차단을 확인 처리했습니다.`,
               'warning',
               { environment: 'kis-paper', target: 'paper' },
             ),
@@ -1509,14 +1551,73 @@ export class PaperBroker {
       throw new KisNotSent(`특별 개장일(${dayIso}) 공식 정규장(${hours.open}~${hours.close}) 시간창 밖입니다.`);
     }
   }
+  private inFlightQueueCount = 0;
+  private readonly queueIdleWaiters = new Set<() => void>();
+
   private enqueue<T>(run: () => Promise<T>): Promise<T> {
-    const job = this.queue.catch(() => {}).then(run); this.queue = job; return job;
+    this.inFlightQueueCount += 1;
+    const job = this.queue
+      .catch(() => {})
+      .then(run)
+      .finally(() => {
+        this.inFlightQueueCount = Math.max(0, this.inFlightQueueCount - 1);
+        if (this.inFlightQueueCount === 0) {
+          for (const notify of [...this.queueIdleWaiters]) {
+            notify();
+          }
+        }
+      });
+    this.queue = job;
+    return job;
+  }
+
+  /**
+   * 진행 중인 직렬 큐 작업(대조 `refresh`, 주문 `submit`, 취소·복구 등)이 모두 종료될 때까지 대기한다(`R4-3`).
+   */
+  async drain(timeoutMs?: number): Promise<{ drained: boolean }> {
+    if (this.inFlightQueueCount === 0) {
+      return { drained: true };
+    }
+    const waitIdle = new Promise<true>((resolveIdle) => {
+      if (this.inFlightQueueCount === 0) {
+        resolveIdle(true);
+        return;
+      }
+      const onIdle = () => {
+        if (this.inFlightQueueCount === 0) {
+          this.queueIdleWaiters.delete(onIdle);
+          resolveIdle(true);
+        }
+      };
+      this.queueIdleWaiters.add(onIdle);
+    });
+    if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
+      await waitIdle;
+      return { drained: true };
+    }
+    const boundedMs = Math.max(1, Math.floor(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        waitIdle,
+        new Promise<false>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(false), boundedMs);
+          timer.unref?.();
+        }),
+      ]);
+      return { drained: outcome };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
   refresh(freshBalance = false) { return this.enqueue(() => this.refreshInsideQueue(freshBalance)); }
-  private async refreshInsideQueue(freshBalance = false) {
+  private async refreshInsideQueue(
+    freshBalance = false,
+    options?: { preserveAutopilotPrices?: boolean },
+  ) {
     this.riskOrders = null;
     const day = this.kis.currentKstDate();
-    const connection = await this.kis.balance(freshBalance);
+    let connection = await this.kis.balance(freshBalance);
     const initialTodayOrders = await this.kis.dailyOrders(day);
     let orders: BrokerOrder[] = initialTodayOrders;
     let autopilotBrokerOrders: BrokerOrder[] = initialTodayOrders;
@@ -1572,6 +1673,60 @@ export class PaperBroker {
     const accountFingerprint = this.ledgerAccountFingerprint();
     const todayObservation = byDay.get(day)!;
 
+    // N2 + M5 + R4-B(cross-sale): 미초기화 첫 시드·재앵커링·미검증 시드 종목에 당일 매도 체결이 존재하는 경우,
+    // dailyOrders 조회 직후 최신 잔고(balanceAfterOrders)를 1회 재확인하되,
+    // 반드시 해당 시드 검증 대상 종목(seedVerificationCodes)에만 사후 잔고를 선택 적용하고
+    // 기존 정상 보유 종목(S_existing)은 첫 번째 dailyOrders와 시점 쌍이 일치하는 초기 connection.balance.positions를 그대로 유지한다.
+    let balanceVerifiedAfterOrders = false;
+    let verifiedAfterOrdersCodes: Set<string> | undefined = undefined;
+    let ownerReconcileConnection: ConnectionState = connection;
+    if (
+      this.kis.configured() &&
+      connection.balance &&
+      connection.status.complete &&
+      connection.status.phase === 'ready'
+    ) {
+      const seedVerificationCodes = this.store.getPostOrderBalanceVerificationCodes(
+        accountFingerprint,
+        connection.balance.positions,
+        autopilotBrokerOrders,
+      );
+      if (seedVerificationCodes.size > 0) {
+        try {
+          const postOrderConnection = await this.kis.balance(true);
+          if (
+            postOrderConnection.balance &&
+            postOrderConnection.status.complete &&
+            postOrderConnection.status.phase === 'ready'
+          ) {
+            const postPosByCode = new Map(
+              postOrderConnection.balance.positions.map((p) => [p.code, p]),
+            );
+            const mergedPositions = connection.balance.positions
+              .filter((p) => !seedVerificationCodes.has(p.code))
+              .concat(
+                [...seedVerificationCodes]
+                  .map((code) => postPosByCode.get(code))
+                  .filter((p): p is NonNullable<typeof p> => p !== undefined),
+              );
+            ownerReconcileConnection = {
+              ...connection,
+              balance: {
+                ...connection.balance,
+                positions: mergedPositions,
+              },
+            };
+            balanceVerifiedAfterOrders = true;
+            verifiedAfterOrdersCodes = seedVerificationCodes;
+          }
+        } catch {
+          balanceVerifiedAfterOrders = false;
+        }
+      } else {
+        balanceVerifiedAfterOrders = true;
+      }
+    }
+
     // 익일 거래일 전환 외부 주문 점검 대상 과거일 브로커 주문 수집(rangeQueryFailed와 분리하여 개별 조회 시도 · 실패 시 자동 만료 차단)
     const priorForeignDates = this.kis.configured()
       ? this.store.priorForeignOrderDatesNeedingCheck(accountFingerprint, day)
@@ -1612,6 +1767,7 @@ export class PaperBroker {
       relocked: boolean;
       promotedFromPending: boolean;
     }> = [];
+    const postCommitP0Alerts: P0AlertInput[] = [];
     let postCommitExternalInconsistentSig: string | null | undefined = undefined;
     const hasSeenContradictionSig = (key: string, sig: string): boolean =>
       this.lastContradictionByRequest.get(key) === sig ||
@@ -1704,6 +1860,14 @@ export class PaperBroker {
             if (targetLocal) {
               postCommitContradictionObservers.push({ local: targetLocal, row: targetRow });
             }
+            postCommitP0Alerts.push({
+              eventType: 'reconcile_contradiction',
+              entityKey: guardKey,
+              title: '체결 원장 누적·차분 모순 감지',
+              detail: `${detail} · 계좌 신규 매수를 Fail-Closed 차단했습니다.`,
+              severity: 'critical',
+              occurredAt: obsAt,
+            });
           }
         }
       };
@@ -1817,8 +1981,18 @@ export class PaperBroker {
                 key: local.requestId,
                 signature: contradictionSignature,
               });
-              if (recorded && settledAttributedRow) {
-                postCommitContradictionObservers.push({ local, row: settledAttributedRow });
+              if (recorded) {
+                if (settledAttributedRow) {
+                  postCommitContradictionObservers.push({ local, row: settledAttributedRow });
+                }
+                postCommitP0Alerts.push({
+                  eventType: 'reconcile_contradiction',
+                  entityKey: local.requestId,
+                  title: '종결 주문 사후 대조 모순 감지',
+                  detail: `종결(${local.status})된 주문(${local.code}, 요청 ${local.requestId.slice(0, 8)})에 대해 브로커 사후 응답 수량·상태 모순이 감지되었습니다.`,
+                  severity: 'critical',
+                  occurredAt: observedAt,
+                });
               }
             }
           };
@@ -2071,6 +2245,14 @@ export class PaperBroker {
           relocked: isRelocked,
           promotedFromPending: isPromoted,
         });
+        postCommitP0Alerts.push({
+          eventType: 'foreign_order',
+          entityKey: fo.id,
+          title: eventTitle,
+          detail: eventDetail,
+          severity: 'critical',
+          occurredAt: todayObservation.observedAt,
+        });
       };
 
       // 1) 로컬 원장(또는 orgn_odno 정정·취소 하위 행)에 귀속된 브로커 행: pending_match 즉시 해소 + 정정·취소 하위 체결 귀속 기록
@@ -2163,6 +2345,7 @@ export class PaperBroker {
 
       // 3) position_owners 단일 진실원 불변식 사전 검증(위반 시 reconcile_contradiction 경보 + 신규 매수 Fail-Closed)
       const contradictedOwnerCodes = new Set<string>();
+      const deferredGraceItems: Array<{ code: string; detail: string }> = [];
       const balanceReadyForOwners =
         this.kis.configured() &&
         Boolean(
@@ -2170,20 +2353,74 @@ export class PaperBroker {
             connection.status.complete &&
             connection.status.phase === 'ready',
         );
-      if (balanceReadyForOwners && connection.balance) {
-        this.store.consumePendingPositionOwnerReanchorInTx({
+      if (balanceReadyForOwners && ownerReconcileConnection.balance) {
+        const reanchoredEntries = this.store.consumePendingPositionOwnerReanchorInTx({
           accountFingerprint,
-          heldPositions: connection.balance.positions,
+          heldPositions: ownerReconcileConnection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
+          balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
           nowIso: todayObservation.observedAt,
         });
+        const justReanchoredCodes = new Set<string>(reanchoredEntries.map((entry) => entry.code));
+        if (reanchoredEntries.length > 0) {
+          for (const entry of reanchoredEntries) {
+            this.store.appendPaperAudit({
+              requestId: `owner-reanchor:${accountFingerprint}:${entry.code}`,
+              actor: 'system',
+              action: 'owner-reanchor',
+              before: null,
+              after: entry.heldQty > 0 ? 'filled' : 'cancelled',
+              ownerReanchor: entry,
+              evidence: {
+                ...evidence(day, orders, ownerReconcileConnection),
+                observedAt: todayObservation.observedAt,
+              },
+            });
+          }
+          const summaryText = reanchoredEntries
+            .map(
+              (e) =>
+                `${e.code}(실보유 ${e.heldQty}주 · 관리 ${e.beforeManagedQty}→${e.afterManagedQty}주 · 소유자 합계 ${e.beforeOwners.total}→${e.afterOwners.total}주)`,
+            )
+            .join(', ');
+          this.store.update((state) =>
+            record(
+              state,
+              '포지션 소유자 원장 재앵커링 반영',
+              `수동 모순 해제 후 브로커 실잔고 기준으로 소유자·관리 수량을 재정렬했습니다: ${summaryText}`,
+              'warning',
+              { environment: 'kis-paper', target: 'paper' },
+            ),
+          );
+        }
+        const restartCtxForOwners = this.store.autopilotRestartContext();
+        const priorSessionArmedToday =
+          restartCtxForOwners.priorArmed &&
+          restartCtxForOwners.priorArmedDay !== null &&
+          restartCtxForOwners.priorArmedDay.replaceAll('-', '') === day;
         const ownerIssues = this.store.inspectPositionOwnerContradictionsInTx({
           accountFingerprint,
-          heldPositions: connection.balance.positions,
+          heldPositions: ownerReconcileConnection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
           rangeMeta: autopilotRangeMeta,
-          autopilotArmed: Boolean(this.autopilotIsArmedGetter?.()),
+          autopilotArmed: Boolean(this.autopilotIsArmedGetter?.()) || priorSessionArmedToday,
+          balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
+          justReanchoredCodes,
+          outDeferredGrace: deferredGraceItems,
         });
+        for (const graceItem of deferredGraceItems) {
+          this.store.update((state) =>
+            record(
+              state,
+              '포지션 소유자 합계 초과 1회 유예',
+              graceItem.detail,
+              'warning',
+              { environment: 'kis-paper', target: 'paper' },
+            ),
+          );
+        }
         for (const issue of ownerIssues) {
           contradictedOwnerCodes.add(issue.code);
           const { newlyLocked } = this.store.latchExecutionContradictionBuyHaltInTx({
@@ -2223,10 +2460,23 @@ export class PaperBroker {
                   { environment: 'kis-paper', target: 'paper' },
                 ),
               );
+              postCommitP0Alerts.push({
+                eventType: 'reconcile_contradiction',
+                entityKey: guardKey,
+                title: '포지션 소유자 원장 불변식 모순 감지',
+                detail: `${issue.detail} · 계좌 신규 매수를 Fail-Closed 차단했습니다.`,
+                severity: 'critical',
+                occurredAt: todayObservation.observedAt,
+              });
             }
           }
         }
       }
+
+      const frozenOwnerCodes = new Set<string>([
+        ...contradictedOwnerCodes,
+        ...deferredGraceItems.map((item) => item.code),
+      ]);
 
       const preReconcileOwnerState =
         balanceReadyForOwners && connection.balance
@@ -2236,27 +2486,30 @@ export class PaperBroker {
       this.observeManualLoss(connection);
       this.observeMorningLoss(connection);
       this.observeAutopilotLoss(
-        connection,
+        ownerReconcileConnection,
         autopilotBrokerOrders,
         autopilotRangeMeta,
-        contradictedOwnerCodes,
+        frozenOwnerCodes,
+        options,
       );
-      if (balanceReadyForOwners && connection.balance) {
+      if (balanceReadyForOwners && ownerReconcileConnection.balance) {
         if (!this.autopilotBalanceObserver) {
           this.store.reconcileDisarmedAutopilotPositions(
             accountFingerprint,
-            connection.balance.positions,
+            ownerReconcileConnection.balance.positions,
             todayObservation.observedAt,
             autopilotBrokerOrders,
             autopilotRangeMeta,
-            contradictedOwnerCodes,
+            frozenOwnerCodes,
           );
         }
         this.store.syncPositionOwnersWithBalanceInTx({
           accountFingerprint,
-          heldPositions: connection.balance.positions,
+          heldPositions: ownerReconcileConnection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
-          contradictedCodes: contradictedOwnerCodes,
+          balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
+          contradictedCodes: frozenOwnerCodes,
           seedUntrackedHoldings: Boolean(this.autopilotBalanceObserver),
           preReconcileState: preReconcileOwnerState,
           nowIso: todayObservation.observedAt,
@@ -2285,7 +2538,8 @@ export class PaperBroker {
           !hasInconsistentToday &&
           !hasUnresolvedLocal &&
           !this.store.isExecutionContradictionBuyHalted(accountFingerprint) &&
-          contradictedOwnerCodes.size === 0;
+          contradictedOwnerCodes.size === 0 &&
+          deferredGraceItems.length === 0;
         const priorRes = this.store.reconcilePriorDayForeignOrdersInTx({
           accountFingerprint,
           currentTradeDate: day,
@@ -2348,6 +2602,9 @@ export class PaperBroker {
         foItem.promotedFromPending,
       );
     }
+    for (const alertItem of postCommitP0Alerts) {
+      this.notifier?.notifyP0(alertItem);
+    }
 
     const inconsistentBrokerOrders = orders
       .filter(o => o.quantityInconsistent === true)
@@ -2359,7 +2616,7 @@ export class PaperBroker {
       ...(inconsistentBrokerOrders.length > 0 ? { inconsistentBrokerOrders } : {}),
     };
     return {
-      connection,
+      connection: ownerReconcileConnection,
       brokerOrders: orders,
       autopilotBrokerOrders,
       autopilotRangeMeta,
@@ -2377,14 +2634,24 @@ export class PaperBroker {
     const dailyLoss = this.store.read().risk.dailyLoss;
     if (baseline - connection.balance.totalEquity >= dailyLoss) {
       const dayIso = `${dayCompact.slice(0, 4)}-${dayCompact.slice(4, 6)}-${dayCompact.slice(6, 8)}`;
-      this.store.latchAccountLoss({
-        account: this.kis.accountFingerprint(),
+      const account = this.kis.accountFingerprint();
+      const { newlyLocked } = this.store.latchAccountLoss({
+        account,
         day: dayIso,
         source: this.contract ? 'strategy' : 'manual',
         baselineEquity: baseline,
         observedEquity: connection.balance.totalEquity,
         lossLimit: dailyLoss,
       });
+      if (newlyLocked) {
+        this.notifier?.notifyP0({
+          eventType: 'halted',
+          entityKey: `loss-latch:${account}:${dayIso}`,
+          title: '계좌 일일 손실 한도 도달(손실 래치 발동)',
+          detail: `당일 손실(${Math.round(baseline - connection.balance.totalEquity).toLocaleString('ko-KR')}원)이 한도(${Math.round(dailyLoss).toLocaleString('ko-KR')}원)에 도달해 계좌 손실 래치가 잠겼습니다.`,
+          severity: 'critical',
+        });
+      }
     }
   }
   observeMorningLoss(connection: ConnectionState) {
@@ -2399,17 +2666,35 @@ export class PaperBroker {
       report.equity &&
       report.equity - connection.balance.totalEquity >=
         Math.min(report.dailyLoss, this.store.read().risk.dailyLoss)
-    )
+    ) {
+      const wasLatched = this.store.isAccountLossLatched(account, day);
       this.store.morningStopped(account, day, true);
+      if (!wasLatched) {
+        this.notifier?.notifyP0({
+          eventType: 'halted',
+          entityKey: `morning-loss:${account}:${day}`,
+          title: '아침 실행 일일 손실 한도 도달(정지)',
+          detail: `당일 아침 실행 손실 한도에 도달하여 계좌(${day}) 신규 진입이 정지되었습니다.`,
+          severity: 'critical',
+        });
+      }
+    }
   }
   observeAutopilotLoss(
     connection: ConnectionState,
     brokerOrders?: readonly BrokerOrder[],
     rangeMeta?: AutopilotRangeReconcileMeta,
     contradictedCodes?: ReadonlySet<string>,
+    options?: { preserveAutopilotPrices?: boolean },
   ) {
     if (this.autopilotBalanceObserver) {
-      this.autopilotBalanceObserver(connection, brokerOrders, rangeMeta, contradictedCodes);
+      this.autopilotBalanceObserver(
+        connection,
+        brokerOrders,
+        rangeMeta,
+        contradictedCodes,
+        options,
+      );
       return;
     }
     const account = this.morningAccount();
@@ -2684,6 +2969,15 @@ export class PaperBroker {
         }
         if (postCommitObserver) {
           this.autopilotContradictionObserver?.(order, targetRow);
+          if (!txResult.ok) {
+            this.notifier?.notifyP0({
+              eventType: 'reconcile_contradiction',
+              entityKey: order.requestId,
+              title: '체결 원장 누적·차분 모순 감지(복구 차단)',
+              detail: `${txResult.detail} · 복구 확정을 차단하고 계좌 신규 매수를 Fail-Closed 잠금했습니다.`,
+              severity: 'critical',
+            });
+          }
         }
         if (!txResult.ok) {
           throw new Error(txResult.detail);
@@ -2929,7 +3223,7 @@ export class PaperBroker {
     if (!order || order.status !== 'unknown') throw new Error('응답 불명 상태의 주문만 명시적 복구할 수 있습니다.');
     return order;
   }
-  async submit(request: PaperOrderInput, checkSignal?: (minimumWaitMs?: number) => void, strategy?: PaperOrder['strategy'], morning?: { report:MorningReport; candidate:MorningCandidate; account:string }, autopilot?: AutopilotSubmitContext): Promise<PaperOrder> {
+  async submit(request: PaperOrderInput, checkSignal?: (minimumWaitMs?: number, signalCtx?: AutopilotSignalCheckContext) => void, strategy?: PaperOrder['strategy'], morning?: { report:MorningReport; candidate:MorningCandidate; account:string }, autopilot?: AutopilotSubmitContext): Promise<PaperOrder> {
     return this.enqueue(async () => {
       let input = request;
       const policy = this.approval?.policy;
@@ -2951,18 +3245,39 @@ export class PaperBroker {
         const endMs = Date.parse(`${ctx.day}T${hours.close}:00+09:00`);
         return Number.isFinite(startMs) && Number.isFinite(endMs) && nowMs >= startMs && nowMs < endMs;
       };
-      const runSignalCheck = (minimumWaitMs?: number) => {
+      let riskHaltedDuringReserve = false;
+      let signalInvalidatedWithoutPenalty = false;
+      let assertLeaseOwnershipStillValid: (() => void) | undefined;
+      const markSignalInvalidatedWithoutPenalty = () => {
+        signalInvalidatedWithoutPenalty = true;
+      };
+      const runSignalCheck = (
+        minimumWaitMs?: number,
+        stage: AutopilotSignalCheckContext['stage'] = 'pre',
+        latestBrokerQuote?: KisQuote,
+      ) => {
+        assertLeaseOwnershipStillValid?.();
         if (!checkSignal) return;
         try {
-          checkSignal(minimumWaitMs);
+          checkSignal(minimumWaitMs, {
+            stage,
+            ...(latestBrokerQuote !== undefined ? { latestBrokerQuote } : {}),
+            markSignalInvalidatedWithoutPenalty,
+          });
         } catch (err) {
+          if (err instanceof AccountLeaseLostError) {
+            autopilot?.onLeaseLost?.(err.message);
+            throw err;
+          }
+          if (err instanceof AutopilotSignalInvalidatedNotSent) {
+            signalInvalidatedWithoutPenalty = true;
+          }
           if (autopilot && !(err instanceof KisFailure)) {
             throw new KisNotSent(err instanceof Error ? err.message : '자율 운용 신호 검증 중단');
           }
           throw err;
         }
       };
-      let riskHaltedDuringReserve = false;
       const checkAutopilotPre = (stage: 'pre' | 'reserve' | 'dispatch' = 'pre') => {
         if (!autopilot) return;
         if (autopilot.capability !== AUTOPILOT_SUBMIT_CAPABILITY) {
@@ -3012,6 +3327,45 @@ export class PaperBroker {
         if (input.side === 'sell' && autopilot.intent === 'entry') {
           throw new KisNotSent('자율 모의매매 매도 의도 계약이 일치하지 않습니다.');
         }
+        if (
+          input.side === 'sell' &&
+          (autopilot.signalPriceObsSeq !== undefined ||
+            autopilot.expectedPositionGeneration !== undefined)
+        ) {
+          const latestSellPos = this.store.autopilotPosition(autopilot.account, input.code);
+          if (
+            !latestSellPos ||
+            !latestSellPos.managedByAutopilot ||
+            latestSellPos.qty <= 0 ||
+            (latestSellPos.managedQty ?? 0) <= 0
+          ) {
+            signalInvalidatedWithoutPenalty = true;
+            throw new KisNotSent(
+              '전송 직전 자율 관리 보유 포지션이 이미 청산·해제되어 매도 전송을 취소합니다.',
+            );
+          }
+          if (
+            autopilot.expectedPositionGeneration !== undefined &&
+            latestSellPos.positionGeneration !== autopilot.expectedPositionGeneration
+          ) {
+            signalInvalidatedWithoutPenalty = true;
+            throw new KisNotSent(
+              '전송 직전 포지션 세대가 변경되어 이전 세대의 매도 전송을 취소합니다.',
+            );
+          }
+          if (
+            autopilot.intent === 'protective_exit' &&
+            autopilot.signalPriceObsSeq !== undefined &&
+            (latestSellPos.priceObsSeq ?? 0) > autopilot.signalPriceObsSeq &&
+            latestSellPos.currentPrice !== null &&
+            latestSellPos.currentPrice > latestSellPos.effectiveStopPrice
+          ) {
+            signalInvalidatedWithoutPenalty = true;
+            throw new KisNotSent(
+              `전송 직전 최신 관측가(${latestSellPos.currentPrice}원)가 유효 손절선(${latestSellPos.effectiveStopPrice}원) 위로 회복되어 보호매도를 취소합니다.`,
+            );
+          }
+        }
         if (market) {
           const validMarketBuy = input.side === 'buy' && autopilot.policy.buyOrderMode === 'market';
           const validMarketSell = input.side === 'sell' && autopilot.intent === 'protective_exit';
@@ -3052,6 +3406,16 @@ export class PaperBroker {
             '체결 원장 누적·차분 모순(reconcile_contradiction)이 감지되어 계좌 신규 매수가 Fail-Closed 차단되었습니다.',
           );
         }
+        if (this.store.hasPendingPositionOwnerSeedGraceStrike(gateAccount)) {
+          throw new KisNotSent(
+            '포지션 소유자 첫 시드·재앵커링 직후 합계 초과 동결 검증 중이어서 계좌 신규 매수가 임시 보류되었습니다.',
+          );
+        }
+        if (isAutomatedOrder && this.autopilotProtectiveOnlyGetter?.()) {
+          throw new KisNotSent(
+            '자율 모의매매가 조건부 보호 전용(protective_only) 모드로 동작 중이어서 자동 경로 신규 매수가 전면 차단되었습니다.',
+          );
+        }
         if (isAutomatedOrder && this.store.hasUnacknowledgedForeignOrders(gateAccount)) {
           throw new KisNotSent(
             '미확인 외부 브로커 주문(foreign_order)이 존재하여 자동 경로 신규 매수가 Fail-Closed 차단되었습니다.',
@@ -3064,9 +3428,31 @@ export class PaperBroker {
         }
       };
       assertBuyGates();
-      const leaseGuard = this.kis.configured()
-        ? this.store.accountLease.acquireTransient(this.kis.accountFingerprint())
-        : null;
+      let leaseGuard: { record: AccountLeaseRecord; release: () => void } | null = null;
+      if (this.kis.configured()) {
+        try {
+          leaseGuard = this.store.accountLease.acquireTransient(this.kis.accountFingerprint());
+        } catch (leaseErr) {
+          if (leaseErr instanceof AccountLeaseLostError) {
+            autopilot?.onLeaseLost?.(leaseErr.message);
+          }
+          throw leaseErr;
+        }
+      }
+      assertLeaseOwnershipStillValid = () => {
+        if (!leaseGuard) return;
+        try {
+          this.store.accountLease.assertActiveOwnershipOnDisk(
+            leaseGuard.record.accountFingerprint,
+            leaseGuard.record.instanceId,
+          );
+        } catch (leaseErr) {
+          if (leaseErr instanceof AccountLeaseLostError) {
+            autopilot?.onLeaseLost?.(leaseErr.message);
+          }
+          throw leaseErr;
+        }
+      };
       try {
       if (autopilot && this.store.hasAutopilotClaim(autopilot.signalKey)) {
         throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 집행되었습니다.');
@@ -3164,7 +3550,9 @@ export class PaperBroker {
         brokerOrders,
         autopilotRangeMeta,
         priorForeignQueryFailed,
-      } = await runPreflightStep('balance', () => this.refreshInsideQueue(true));
+      } = await runPreflightStep('balance', () =>
+        this.refreshInsideQueue(true, { preserveAutopilotPrices: Boolean(autopilot) }),
+      );
       const balance = connection.balance!;
       assertBuyGates();
       if (
@@ -3208,7 +3596,7 @@ export class PaperBroker {
       }
       const quoteStarted = performance.now(), quoteStartedAt = Date.now();
       let quote = await runPreflightStep('quote', () => this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true));
-      runSignalCheck();
+      runSignalCheck(undefined, 'after_quote', quote);
       const quoteReceived = performance.now();
       if (ceiling !== undefined) {
         if (quote.price > ceiling) throw new KisNotSent(`재조회 현재가 ${quote.price}원이 승인 단가 상한 ${ceiling}원을 초과했습니다.`);
@@ -3491,9 +3879,10 @@ export class PaperBroker {
       }
       if (autopilot && (input.side === 'buy' || !market)) {
         checkAutopilotPre('pre');
-        runSignalCheck();
+        runSignalCheck(undefined, 'pre', quote);
         if (this.kis.currentTimeMs() - Date.parse(quote.receivedAt) > MAX_ORDERBOOK_AGE_MS) {
           quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
+          runSignalCheck(undefined, 'after_quote', quote);
         }
         freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
         const freshBookCheck = validateOrderbookForExecution({
@@ -3704,7 +4093,7 @@ export class PaperBroker {
         remaining: input.qty,
         message: 'KIS 모의 전송 중',
       };
-      if (!this.contract) runSignalCheck(this.kis.minimumRequestWaitMs());
+      if (!this.contract) runSignalCheck(this.kis.minimumRequestWaitMs(), 'pre_reserve', quote);
       if (this.approval && !claimed) {
         this.checkWindow();
         this.store.claimPaperRun();
@@ -3712,11 +4101,13 @@ export class PaperBroker {
       }
       try {
         this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
+          assertLeaseOwnershipStillValid();
           assertBuyGates();
-          checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs());this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
+          checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
         } : autopilot ? () => {
+          assertLeaseOwnershipStillValid();
           checkAutopilotPre('reserve');
-          runSignalCheck(this.kis.minimumRequestWaitMs());
+          runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
           this.store.rotateSettledPaperOrders(local.tradeDate);
           const latestOrders = this.store.paperOrders();
           if (this.store.hasPaperOrder(local.requestId) || latestOrders.some(o => ['unknown', 'sending'].includes(o.status))) {
@@ -3789,14 +4180,18 @@ export class PaperBroker {
             throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 중복 요청입니다.');
           }
         } : this.contract && (() => {
+          assertLeaseOwnershipStillValid();
           assertBuyGates();
-          runSignalCheck(this.kis.minimumRequestWaitMs());
+          runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
           checkRealtime?.();
           checkContract();
         }), amount);
       } catch (err) {
         if (riskHaltedDuringReserve) {
           autopilot?.onRiskHalted?.();
+        }
+        if (err instanceof AccountLeaseLostError) {
+          autopilot?.onLeaseLost?.(err.message);
         }
         throw err;
       }
@@ -3805,8 +4200,11 @@ export class PaperBroker {
       let definitelyUnsent=false;
       let rejectedByBroker=false;
       let rateLimitTriggered=false;
+      let leaseLostError: AccountLeaseLostError | null = null;
+      let inflightDispatchStarted = false;
       try {
         const beforeDispatch = () => {
+          assertLeaseOwnershipStillValid();
           try { this.checkInstrument?.(); } catch (err) { throw new KisNotSent((err as Error).message); }
           checkAutopilotPre('dispatch');
           assertBuyGates();
@@ -3826,7 +4224,7 @@ export class PaperBroker {
             if (currentRisk.halted) autopilot?.onRiskHalted?.();
             throw new KisNotSent('전송 직전 위험 설정 변경으로 주문을 보내지 않았습니다.');
           }
-          runSignalCheck();
+          runSignalCheck(undefined, 'dispatch', quote);
           checkRealtime?.();
           checkContract();
           if (!autopilot && !morning) this.checkManualSessionNotice();
@@ -3838,25 +4236,68 @@ export class PaperBroker {
             }
           }
           if ((this.approval || this.contract?.policy) && (performance.now() - quoteReceived > quoteMs || Date.now() - Date.parse(quote.receivedAt) > quoteMs || Date.now() < Date.parse(quote.receivedAt))) throw new KisNotSent(`승인된 시세의 ${quoteMs / 1000}초 유효기간이 지났습니다.`);
+          assertLeaseOwnershipStillValid();
         };
-        const receipt = await this.kis.submit(input, checkRequestWindow => {
-          if (!this.contract) beforeDispatch();
-          else if (!this.store.markStrategyDispatch(local, () => {
-            beforeDispatch();
-            checkRequestWindow();
-          })) throw new KisNotSent('전송 직전 계약 예약이 없거나 이미 사용됐습니다.');
-        });
-        Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
+        const startInflightDispatchFence = () => {
+          if (!leaseGuard || inflightDispatchStarted) return;
+          this.store.accountLease.beginInflightOrderDispatch(
+            leaseGuard.record.accountFingerprint,
+            leaseGuard.record.instanceId,
+          );
+          inflightDispatchStarted = true;
+        };
+        try {
+          const receipt = await this.kis.submit(input, checkRequestWindow => {
+            if (!this.contract) {
+              beforeDispatch();
+              checkRequestWindow();
+              startInflightDispatchFence();
+            } else if (!this.store.markStrategyDispatch(local, () => {
+              beforeDispatch();
+              checkRequestWindow();
+              assertLeaseOwnershipStillValid();
+              startInflightDispatchFence();
+            })) throw new KisNotSent('전송 직전 계약 예약이 없거나 이미 사용됐습니다.');
+          });
+          Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
+        } finally {
+          if (inflightDispatchStarted && leaseGuard) {
+            this.store.accountLease.endInflightOrderDispatch(
+              leaseGuard.record.accountFingerprint,
+              leaseGuard.record.instanceId,
+            );
+          }
+        }
       } catch (error) {
-        unsentPreSend=error instanceof KisNotSent;
-        definitelyUnsent=unsentPreSend || error instanceof KisRejected;
-        rejectedByBroker=error instanceof KisRejected;
-        rateLimitTriggered=error instanceof KisFailure && error.kind === 'rate-limit';
-        if(unsentPreSend) local.notSent=true;
-        local.status = error instanceof KisRejected || unsentPreSend ? 'rejected' : 'unknown';
-        local.message = error instanceof Error ? error.message : '주문 응답 불명';
-        if (autopilot && local.status === 'unknown') {
-          autopilot.onUnknownOrder?.();
+        if (error instanceof AccountLeaseLostError) {
+          leaseLostError = error;
+          signalInvalidatedWithoutPenalty = true;
+          unsentPreSend = true;
+          definitelyUnsent = true;
+          local.notSent = true;
+          local.status = 'rejected';
+          local.message = error.message;
+          autopilot?.onLeaseLost?.(error.message);
+        } else if (
+          error instanceof AccountLeaseBusyError ||
+          (!inflightDispatchStarted && error instanceof AccountLeaseConflictError)
+        ) {
+          unsentPreSend = true;
+          definitelyUnsent = true;
+          local.notSent = true;
+          local.status = 'rejected';
+          local.message = error.message;
+        } else {
+          unsentPreSend=error instanceof KisNotSent;
+          definitelyUnsent=unsentPreSend || error instanceof KisRejected;
+          rejectedByBroker=error instanceof KisRejected;
+          rateLimitTriggered=error instanceof KisFailure && error.kind === 'rate-limit';
+          if(unsentPreSend) local.notSent=true;
+          local.status = error instanceof KisRejected || unsentPreSend ? 'rejected' : 'unknown';
+          local.message = error instanceof Error ? error.message : '주문 응답 불명';
+          if (autopilot && local.status === 'unknown') {
+            autopilot.onUnknownOrder?.();
+          }
         }
       }
       this.store.savePaper(local, { actor: 'system', action: 'response', before: 'sending' }, undefined, morning && definitelyUnsent ? ()=>this.store.releaseUnsentMorning(local.requestId,morning.account,local.tradeDate.replace(/^(....)(..)(..)$/, '$1-$2-$3'),morning.report,local.code) : autopilot ? () => {
@@ -3882,14 +4323,16 @@ export class PaperBroker {
                 responseNowMs,
               );
             }
-            this.store.recordAutopilotLocalUnsentBackoffInTx({
-              account: autopilot.account,
-              day: autopilot.day,
-              code: local.code,
-              intent: autopilot.intent,
-              reason: local.message,
-              nowMs: responseNowMs,
-            });
+            if (!signalInvalidatedWithoutPenalty) {
+              this.store.recordAutopilotLocalUnsentBackoffInTx({
+                account: autopilot.account,
+                day: autopilot.day,
+                code: local.code,
+                intent: autopilot.intent,
+                reason: local.message,
+                nowMs: responseNowMs,
+              });
+            }
             const released = this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
             if (released && unsentPreSend) {
               const refunded = this.store.refundAutopilotDailyAttemptInTx({
@@ -3908,6 +4351,9 @@ export class PaperBroker {
           this.store.updateAutopilotClaimStatus(local.requestId, local.status);
         }
       } : undefined);
+      if (leaseLostError) {
+        throw leaseLostError;
+      }
       return local;
       } finally {
         if (claimed) {

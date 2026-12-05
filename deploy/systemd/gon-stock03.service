@@ -1,0 +1,49 @@
+# /etc/systemd/system/gon-stock03.service
+# GON Stock03 모의매매 운용 서버 감독 유닛 템플릿 (비루트 · 루프백 전용 · 파일시스템 격리)
+#
+# 보안 필수 사항:
+# 1. EnvironmentFile(/etc/gon-stock03/gon-stock03.env)은 반드시 0600 권한으로 관리하세요:
+#      sudo install -d -m 0750 -o root -g gon /etc/gon-stock03
+#      sudo install -m 0600 -o gon -g gon /dev/null /etc/gon-stock03/gon-stock03.env
+# 2. 외부 노출 시에도 서버는 반드시 HOST=127.0.0.1 루프백만 바인딩하며 Reverse Proxy를 경유합니다.
+
+[Unit]
+Description=GON Stock03 Paper Trading Workbench Server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=gon
+Group=gon
+WorkingDirectory=/home/gon/llm-projects/gon-stock03
+
+# 민감 자격증명(KIS 모의 키 · 단방향 알림 웹훅 URL)은 0600 권한 환경파일로만 주입
+EnvironmentFile=/etc/gon-stock03/gon-stock03.env
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Seoul
+Environment=HOST=127.0.0.1
+Environment=STOCK_PORT=4304
+Environment=STOCK_DATA_DIR=/home/gon/llm-projects/gon-stock03/data
+Environment=STOCK_BACKUP_DIR=/home/gon/llm-projects/gon-stock03/backups
+# 일반 실행(npm start / CLI)과 동일한 호스트 전역 단일 계좌 Lease 원장(${XDG_STATE_HOME}/gon-stock03/account-leases) 공유
+Environment=XDG_STATE_HOME=/home/gon/.local/state
+
+# npm start와 동일하되 래퍼 프로세스 없이 단일 Node 24 PID가 직접 SIGTERM을 수신하도록 기동
+ExecStart=/usr/bin/node --import tsx server/index.ts
+
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 샌드박스 및 최소 권한 하드닝 (호스트 전역 계좌 Lease 디렉터리 포함)
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/home/gon/llm-projects/gon-stock03/data /home/gon/llm-projects/gon-stock03/backups /home/gon/.local/state/gon-stock03
+
+[Install]
+WantedBy=multi-user.target

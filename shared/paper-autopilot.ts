@@ -21,6 +21,7 @@ export const paperAutopilotPhaseSchema = z.enum([
   'pre_open_ready',
   'live_ws',
   'defense_only_rest',
+  'protective_only',
   'post_close_done',
   'halted',
 ]);
@@ -68,6 +69,7 @@ export const DEFAULT_PAPER_AUTOPILOT_POLICY = {
   atrMultiplier: 2.5,
   useStudioCandidates: true,
   autoPostClose: true,
+  protectiveResumeOnRestart: false,
 } as const;
 
 /** 자율 모의매매 운용 정책 스키마. */
@@ -88,6 +90,9 @@ export const paperAutopilotPolicySchema = z.strictObject({
   atrMultiplier: z.number().min(1.5).max(5).default(DEFAULT_PAPER_AUTOPILOT_POLICY.atrMultiplier),
   useStudioCandidates: z.boolean().default(DEFAULT_PAPER_AUTOPILOT_POLICY.useStudioCandidates),
   autoPostClose: z.boolean().default(DEFAULT_PAPER_AUTOPILOT_POLICY.autoPostClose),
+  protectiveResumeOnRestart: z
+    .boolean()
+    .default(DEFAULT_PAPER_AUTOPILOT_POLICY.protectiveResumeOnRestart),
 });
 export type PaperAutopilotPolicy = z.infer<typeof paperAutopilotPolicySchema>;
 
@@ -109,6 +114,7 @@ export const paperAutopilotPolicyPatchSchema = z.strictObject({
   atrMultiplier: z.number().min(1.5).max(5).optional(),
   useStudioCandidates: z.boolean().optional(),
   autoPostClose: z.boolean().optional(),
+  protectiveResumeOnRestart: z.boolean().optional(),
 });
 
 export const paperAutopilotPolicyUpdateInputSchema = z
@@ -214,6 +220,15 @@ export const paperAutopilotPositionStateSchema = z.strictObject({
   carriedOver: z.boolean(),
   managedByAutopilot: z.boolean().default(true),
   managedQty: z.int().nonnegative().optional(),
+  lastPriceObservedAt: z.iso.datetime().optional(),
+  priceObsSeq: z.int().nonnegative().optional(),
+  positionGeneration: z.int().positive().optional(),
+  lastWsExchangeAtMs: z.number().finite().optional(),
+  lastWsExchangeDay: isoDaySchema.optional(),
+  lastWsVolume: z.int().nonnegative().optional(),
+  lastConfirmedVolume: z.int().nonnegative().optional(),
+  lastConfirmedVolumeDay: isoDaySchema.optional(),
+  priorObservedPrices: z.array(z.number().positive()).max(16).optional(),
   updatedAt: z.iso.datetime(),
 });
 export type PaperAutopilotPositionState = z.infer<typeof paperAutopilotPositionStateSchema>;
@@ -231,6 +246,7 @@ export const paperAutopilotEventKindSchema = z.enum([
   'halted',
   'daily_close',
   'foreign_order',
+  'protective_resume',
 ]);
 export type PaperAutopilotEventKind = z.infer<typeof paperAutopilotEventKindSchema>;
 
@@ -273,6 +289,18 @@ export const paperAutopilotDailyCloseSchema = z.strictObject({
 });
 export type PaperAutopilotDailyClose = z.infer<typeof paperAutopilotDailyCloseSchema>;
 
+export const protectiveResumeEvaluationSchema = z.strictObject({
+  evaluatedAt: z.iso.datetime(),
+  outcome: z.enum(['entered_protective_only', 'remained_disarmed']),
+  resumed: z.boolean(),
+  blockReasons: z.array(z.string()),
+  recentRestartCount10m: z.int().nonnegative(),
+  priorArmed: z.boolean(),
+  priorArmedDay: isoDaySchema.nullable(),
+  currentDay: isoDaySchema,
+});
+export type ProtectiveResumeEvaluation = z.infer<typeof protectiveResumeEvaluationSchema>;
+
 export const paperAutopilotSnapshotSchema = z.strictObject({
   revision: z.int().positive(),
   armed: z.boolean(),
@@ -280,6 +308,9 @@ export const paperAutopilotSnapshotSchema = z.strictObject({
   phase: paperAutopilotPhaseSchema,
   wsMode: paperAutopilotWsModeSchema,
   haltReason: paperAutopilotHaltReasonSchema,
+  protectiveResumeOnRestart: z.boolean().optional(),
+  protectiveOnlyLatch: z.boolean().optional(),
+  lastProtectiveResumeEvaluation: protectiveResumeEvaluationSchema.nullable().optional(),
   day: isoDaySchema,
   calendarFresh: z.boolean(),
   calendarWarning: z.string().nullable(),

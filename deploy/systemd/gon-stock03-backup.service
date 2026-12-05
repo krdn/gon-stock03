@@ -1,0 +1,27 @@
+# /etc/systemd/system/gon-stock03-backup.service
+# GON Stock03 일일 SQLite 온라인 백업 및 사본 복원 리허설 유닛 템플릿
+
+[Unit]
+Description=GON Stock03 Online SQLite Backup and Restore Rehearsal
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=gon
+Group=gon
+WorkingDirectory=/home/gon/llm-projects/gon-stock03
+
+# 백업/검증 실패 시 P0 웹훅 알림을 발행할 수 있도록 0600 환경파일을 선택 로드
+EnvironmentFile=-/etc/gon-stock03/gon-stock03.env
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Seoul
+Environment=STOCK_DATA_DIR=/home/gon/llm-projects/gon-stock03/data
+Environment=STOCK_BACKUP_DIR=/home/gon/llm-projects/gon-stock03/backups
+
+ExecStart=/usr/bin/npm run backup:sqlite
+ExecStartPost=/usr/bin/npm run backup:verify
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/home/gon/llm-projects/gon-stock03/data /home/gon/llm-projects/gon-stock03/backups
