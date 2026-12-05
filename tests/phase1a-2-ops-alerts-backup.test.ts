@@ -9431,3 +9431,455 @@ test('64. [R12-3 / Major 3 end-busy] 영구 핸들 없는 일시 주문 송신 �
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// R13 초미니 3건 마감 격리 회귀 테스트 (65 ~ 67)
+// ============================================================================
+
+test('65. [R13-1 / Blocker 1 same-price-volume] WS 77000·vol=120 -> 서비스 REST 동일가 77000·vol=200(첫 주문 사전 오류 미전송) -> 과거 REST 82000·vol=150 기각 -> 최신 REST 78500·vol=230 수신 시 누적량 200 보존·고가 80000/손절선 77500 유지(82000 오염 0)·매도 0건 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r13-1-same-price-vol-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const { account } = prepareArmedSessionDbForRestart({
+      dbPath,
+      leaseDir,
+      optInProtectiveResume: true,
+      managedHoldings: [
+        { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+      ],
+    });
+
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '70000',
+        prpr: '80000',
+      },
+    ];
+    h.mockState.priceByCode['005930'] = {
+      price: '80000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      volume: '100',
+    };
+
+    try {
+      const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+      await h.autopilot.flushQueue();
+      assert.equal(evalRes.resumed, true);
+
+      const wsSock = h.sockets.at(-1)!;
+      wsSock.emit('open');
+      wsSock.acknowledgeAll(['005930'], 'mock-hts');
+      await new Promise((r) => setTimeout(r, 30));
+      await h.autopilot.flushQueue();
+
+      const posAt80k = h.store.autopilotPosition(account, '005930');
+      assert.equal(posAt80k?.highestPrice, 80_000);
+      assert.equal(posAt80k?.effectiveStopPrice, 77_500);
+      assert.equal(posAt80k?.lastConfirmedVolume, 100);
+
+      // 1) WS 77,000원 · vol=120 손절 신호 -> 서비스 REST는 동일 가격 77,000원 · 더 큰 vol=200 반환!
+      //    PaperBroker 사전 일별체결 조회 일시 실패(failDailyOrders=true)로 첫 매도가 전송 전 사전 오류로 미전송 종결되게 유도한다.
+      h.advanceTime(1_000);
+      h.mockState.failDailyOrders = true;
+      h.mockState.priceByCode['005930'] = {
+        price: '77000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '200',
+      };
+      h.mockState.orderbookByCode['005930'] = makeOrderbook({
+        code: '005930',
+        ask1: 77_000,
+        bid1: 76_900,
+        tick: 100,
+        observedAt: new Date(h.getNow()).toISOString(),
+      });
+      wsSock.pushPriceTick('005930', 77_000, 120, '101501', TRADE_DAY_YMD);
+      await new Promise((r) => setTimeout(r, 60));
+      await h.autopilot.flushQueue();
+      h.mockState.failDailyOrders = false;
+
+      assert.equal(
+        h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+        0,
+        '첫 매도 시도는 사전 대조 오류로 미전송 종결되어야 한다',
+      );
+      const posAfterSamePriceRest = h.store.autopilotPosition(account, '005930');
+      assert.equal(posAfterSamePriceRest?.currentPrice, 77_000);
+      assert.equal(posAfterSamePriceRest?.highestPrice, 80_000);
+      assert.equal(posAfterSamePriceRest?.effectiveStopPrice, 77_500);
+      assert.equal(
+        posAfterSamePriceRest?.lastConfirmedVolume,
+        200,
+        '동일 가격(77,000 === 77,000) REST 응답이더라도 증가한 누적 거래량(120 -> 200)은 원장에 상향 기록되어야 한다',
+      );
+
+      // 2) WS 단절 후 방어 폴링에서 과거 REST 시세(82,000원 · vol=150 < 200) 도착 -> 기각되어 고가 80,000원/손절선 77,500원 유지!
+      wsSock.close();
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+
+      h.advanceTime(7_000);
+      h.mockState.priceByCode['005930'] = {
+        price: '82000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '150',
+      };
+      h.mockState.orderbookByCode['005930'] = makeOrderbook({
+        code: '005930',
+        ask1: 82_000,
+        bid1: 81_900,
+        tick: 100,
+        observedAt: new Date(h.getNow()).toISOString(),
+      });
+      await h.autopilot.runDefensePollOnce();
+      await h.autopilot.flushQueue();
+
+      const posAfterStale82k = h.store.autopilotPosition(account, '005930');
+      assert.equal(
+        posAfterStale82k?.highestPrice,
+        80_000,
+        '과거 REST(82,000원 · vol=150 < 200)가 고가를 82,000원으로 오염시키면 안 된다',
+      );
+      assert.equal(
+        posAfterStale82k?.effectiveStopPrice,
+        77_500,
+        '유효 손절선은 77,500원으로 유지되어야 한다(79,500원으로 오상향 금지)',
+      );
+      assert.equal(posAfterStale82k?.lastConfirmedVolume, 200);
+
+      // 3) 이어서 최신 REST 시세(78,500원 · vol=230 >= 200, 78,500 > 77,500!) 수신 -> 손절선 위이므로 오발주 매도 0건!
+      h.advanceTime(7_000);
+      h.mockState.priceByCode['005930'] = {
+        price: '78500',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '230',
+      };
+      h.mockState.orderbookByCode['005930'] = makeOrderbook({
+        code: '005930',
+        ask1: 78_500,
+        bid1: 78_400,
+        tick: 100,
+        observedAt: new Date(h.getNow()).toISOString(),
+      });
+      await h.autopilot.runDefensePollOnce();
+      await new Promise((r) => setTimeout(r, 60));
+      await h.autopilot.flushQueue();
+
+      const posAfterFresh78k5 = h.store.autopilotPosition(account, '005930');
+      assert.equal(posAfterFresh78k5?.currentPrice, 78_500);
+      assert.equal(posAfterFresh78k5?.highestPrice, 80_000);
+      assert.equal(posAfterFresh78k5?.effectiveStopPrice, 77_500);
+      assert.equal(posAfterFresh78k5?.lastConfirmedVolume, 230);
+      assert.equal(
+        h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+        0,
+        '손절선(77,500원) 상회 가격(78,500원)에서는 보호매도가 0건이어야 한다',
+      );
+    } finally {
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('66. [R13-2 / Major 2 close-busy-pending] 별도 프로세스 ~300ms 쓰기 잠금 및 초장기 잠금 중 송신 완료 -> end -> 일시 release -> 정상 close() 호출 시 pending 조기 폐기 없이 잠금 해제 후 inflight_order_count=0·행 삭제·경쟁 acquire 성공 검증', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r13-2-close-busy-'));
+  try {
+    // ------------------------------------------------------------------------
+    // 케이스 A: 별도 프로세스가 ~300ms 동안 BEGIN IMMEDIATE 쓰기 잠금을 보유 중일 때
+    //          end -> 일시 release -> 정상 close() 호출 -> 기본 5000ms busy_timeout 내에 즉시 정리 완결!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-a-300ms-child-lock');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      mkdirSync(leaseDir, { recursive: true });
+      const fp = createHash('sha256').update('r13-2-case-a-fp').digest('hex');
+
+      const managerA = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: process.pid + 96_001,
+        instanceId: 'r13-2-close-A',
+        heartbeatIntervalMs: 80,
+        isProcessAlive: () => true,
+        getProcessStartTime: (p) => `start-${p}`,
+        now: () => INTRADAY_MS,
+      });
+      const managerB = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: process.pid + 96_002,
+        instanceId: 'r13-2-contender-B',
+        heartbeatIntervalMs: 80,
+        isProcessAlive: () => true,
+        getProcessStartTime: (p) => `start-${p}`,
+        now: () => INTRADAY_MS,
+      });
+
+      try {
+        const guard = managerA.acquireTransient(fp);
+        assert.equal(managerA.beginInflightOrderDispatch(fp, guard.record.instanceId).inflightOrderCount, 1);
+
+        // 별도 자식 프로세스가 leaseDbPath에 BEGIN IMMEDIATE 잠금을 ~300ms 보유 후 해제!
+        const holderScript = `
+          const { DatabaseSync } = require('node:sqlite');
+          const db = new DatabaseSync(process.argv[1]);
+          db.exec('PRAGMA busy_timeout = 5000;');
+          db.exec('BEGIN IMMEDIATE;');
+          process.stdout.write('LOCKED\\n');
+          setTimeout(() => {
+            try { db.exec('ROLLBACK;'); } catch {}
+            db.close();
+            process.exit(0);
+          }, 300);
+        `;
+        const child = spawn(process.execPath, ['-e', holderScript, managerA.leaseDbPath], {
+          stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        await new Promise<void>((resolveLocked, rejectLocked) => {
+          let buf = '';
+          child.stdout.on('data', (chunk) => {
+            buf += String(chunk);
+            if (buf.includes('LOCKED')) resolveLocked();
+          });
+          child.once('error', rejectLocked);
+          child.once('exit', (code) => {
+            if (!buf.includes('LOCKED')) rejectLocked(new Error(`lock helper exited early: ${code}`));
+          });
+        });
+
+        // 잠금 보유 중 송신 완료 -> endInflightOrderDispatch(25ms 타임아웃 실패) -> 일시 release(25ms 타임아웃 실패) -> 정상 close()!
+        managerA.endInflightOrderDispatch(fp, guard.record.instanceId);
+        guard.release();
+        assert.equal(managerB.inspect(fp)?.inflightOrderCount, 1);
+
+        const closeT0 = performance.now();
+        managerA.close();
+        const closeElapsedMs = performance.now() - closeT0;
+        t.diagnostic(`r13-close-300ms-lock-elapsed=${closeElapsedMs.toFixed(2)}ms`);
+
+        await new Promise<void>((r) => child.once('exit', () => r()));
+
+        assert.equal(
+          managerB.inspect(fp),
+          null,
+          '~300ms 쓰기 잠금은 정상 close()의 기본 busy_timeout(5000ms) 내에 대기·통과하여 차감 및 유휴 행 삭제가 즉시 완결되어야 한다',
+        );
+        const acquiredB = managerB.acquire(fp);
+        assert.equal(acquiredB.instanceId, 'r13-2-contender-B');
+        assert.equal(acquiredB.inflightOrderCount, 0);
+      } finally {
+        managerA.close();
+        managerB.close();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 케이스 B: close() 시점 정리 트랜잭션조차 잠금으로 실패하더라도 pending 항목을 clear()하지 않고
+    //          .unref() 재시도 타이머와 DB 핸들을 유지하여 후속 잠금 해제 직후 차감·삭제·DB 닫기 완결!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-b-deferred-after-close');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      mkdirSync(leaseDir, { recursive: true });
+      const fp = createHash('sha256').update('r13-2-case-b-fp').digest('hex');
+
+      const managerA = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: process.pid + 96_011,
+        instanceId: 'r13-2-deferred-A',
+        heartbeatIntervalMs: 60,
+        isProcessAlive: () => true,
+        getProcessStartTime: (p) => `start-${p}`,
+        now: () => INTRADAY_MS,
+      });
+      const managerB = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: process.pid + 96_012,
+        instanceId: 'r13-2-deferred-B',
+        heartbeatIntervalMs: 60,
+        isProcessAlive: () => true,
+        getProcessStartTime: (p) => `start-${p}`,
+        now: () => INTRADAY_MS,
+      });
+
+      let lockDb = null as DatabaseSync | null;
+      let locked = false;
+      try {
+        const guard = managerA.acquireTransient(fp);
+        assert.equal(managerA.beginInflightOrderDispatch(fp, guard.record.instanceId).inflightOrderCount, 1);
+
+        // 동일 스레드 lockDb가 BEGIN IMMEDIATE를 잡고 있어 close()도 즉시 실패하도록 busy_timeout=10 설정 후 호출
+        const internalDb = (managerA as unknown as { db: DatabaseSync }).db;
+        internalDb.exec('PRAGMA busy_timeout = 10;');
+
+        lockDb = new DatabaseSync(managerA.leaseDbPath);
+        lockDb.exec('PRAGMA busy_timeout = 0;');
+        lockDb.exec('BEGIN IMMEDIATE;');
+        locked = true;
+
+        managerA.endInflightOrderDispatch(fp, guard.record.instanceId);
+        guard.release();
+        managerA.close();
+
+        // close() 당시 잠금으로 실패했으므로 아직 디스크에는 행이 남아 있으나, pending은 폐기되지 않고 살아 있어야 한다!
+        assert.equal(managerB.inspect(fp)?.inflightOrderCount, 1);
+
+        lockDb.exec('ROLLBACK;');
+        locked = false;
+
+        const waitStart = performance.now();
+        while (managerB.inspect(fp) !== null && performance.now() - waitStart < 600) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.equal(
+          managerB.inspect(fp),
+          null,
+          'close() 실패 후에도 pending과 재시도 타이머가 유지되어 잠금 해제 직후 차감·행 삭제가 완료되어야 한다',
+        );
+        assert.equal(
+          (managerA as unknown as { db: DatabaseSync | null }).db,
+          null,
+          '모든 pending 커밋이 완료된 직후 DB 핸들도 자동으로 닫혀야 한다',
+        );
+        const recB = managerB.acquire(fp);
+        assert.equal(recB.instanceId, 'r13-2-deferred-B');
+      } finally {
+        if (lockDb && locked) {
+          try {
+            lockDb.exec('ROLLBACK;');
+          } catch {
+            /* ignore */
+          }
+        }
+        lockDb?.close();
+        managerA.close();
+        managerB.close();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('67. [R13-3 / Minor 3 cleanup-rollback-atomicity] 합성 SQLite BEFORE DELETE 트리거로 첫 cleanup의 DELETE 실패·롤백 유도 시 메모리 pendingInflightDecrements 보존 및 트리거 제거 후 차감·행 삭제·경쟁 acquire 성공 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r13-3-rollback-atomicity-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    mkdirSync(leaseDir, { recursive: true });
+    const fp = createHash('sha256').update('r13-3-trigger-rollback-fp').digest('hex');
+
+    const managerA = new AccountLeaseManager(dbPath, {
+      leaseDir,
+      pid: process.pid + 97_001,
+      instanceId: 'r13-3-owner-A',
+      heartbeatIntervalMs: 5_000,
+      isProcessAlive: () => true,
+      getProcessStartTime: (p) => `start-${p}`,
+      now: () => INTRADAY_MS,
+    });
+    const managerB = new AccountLeaseManager(dbPath, {
+      leaseDir,
+      pid: process.pid + 97_002,
+      instanceId: 'r13-3-contender-B',
+      heartbeatIntervalMs: 5_000,
+      isProcessAlive: () => true,
+      getProcessStartTime: (p) => `start-${p}`,
+      now: () => INTRADAY_MS,
+    });
+
+    let auxDb = null as DatabaseSync | null;
+    let locked = false;
+    try {
+      const guard = managerA.acquireTransient(fp);
+      assert.equal(managerA.beginInflightOrderDispatch(fp, guard.record.instanceId).inflightOrderCount, 1);
+
+      // 1) 일시 쓰기 잠금으로 endInflightOrderDispatch 및 release가 pending에 적재되게 함
+      auxDb = new DatabaseSync(managerA.leaseDbPath);
+      auxDb.exec('PRAGMA busy_timeout = 5000;');
+      auxDb.exec('BEGIN IMMEDIATE;');
+      locked = true;
+
+      managerA.endInflightOrderDispatch(fp, guard.record.instanceId);
+      guard.release();
+
+      auxDb.exec('ROLLBACK;');
+      locked = false;
+
+      // 2) 합성 BEFORE DELETE 트리거 설치 -> 첫 cleanup에서 UPDATE(1->0) 실행 직후 DELETE가 ABORT되어 전체 트랜잭션 ROLLBACK!
+      auxDb.exec(`
+        CREATE TRIGGER fail_lease_delete_once
+        BEFORE DELETE ON account_leases
+        BEGIN
+          SELECT RAISE(ABORT, 'synthetic_before_delete_failure');
+        END;
+      `);
+
+      managerA.refreshHeartbeats();
+
+      // 트랜잭션이 롤백되었으므로 디스크 inflightOrderCount는 여전히 1이고, 메모리 pendingInflightDecrements도 선삭제 없이 1로 보존되어야 한다!
+      const afterRolledBackCleanup = managerB.inspect(fp);
+      assert.equal(afterRolledBackCleanup?.instanceId, 'r13-3-owner-A');
+      assert.equal(afterRolledBackCleanup?.inflightOrderCount, 1);
+      const pendingDecMap = (
+        managerA as unknown as { pendingInflightDecrements: Map<string, number> }
+      ).pendingInflightDecrements;
+      assert.equal(
+        pendingDecMap.get(fp),
+        1,
+        'cleanup 트랜잭션이 ROLLBACK되면 COMMIT 전이므로 pendingInflightDecrements 항목이 절대 선삭제되면 안 된다',
+      );
+
+      // 3) 트리거 제거 후 후속 재시도 실행 -> 보존된 pendingInflightDecrements로 차감(1->0) 및 유휴 행 DELETE 완결!
+      auxDb.exec('DROP TRIGGER fail_lease_delete_once;');
+      managerA.refreshHeartbeats();
+
+      assert.equal(pendingDecMap.has(fp), false);
+      assert.equal(
+        managerB.inspect(fp),
+        null,
+        '트리거 제거 후 재시도에서 inflight_order_count === 0 차감과 유휴 일시 행 삭제가 완료되어야 한다',
+      );
+      const acquiredByB = managerB.acquire(fp);
+      assert.equal(acquiredByB.instanceId, 'r13-3-contender-B');
+      assert.equal(acquiredByB.inflightOrderCount, 0);
+    } finally {
+      if (auxDb && locked) {
+        try {
+          auxDb.exec('ROLLBACK;');
+        } catch {
+          /* ignore */
+        }
+      }
+      if (auxDb) {
+        try {
+          auxDb.exec('DROP TRIGGER IF EXISTS fail_lease_delete_once;');
+        } catch {
+          /* ignore */
+        }
+        auxDb.close();
+      }
+      managerA.close();
+      managerB.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

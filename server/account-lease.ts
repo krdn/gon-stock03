@@ -306,6 +306,7 @@ export class AccountLeaseManager {
   private preserveRetryTimer?: ReturnType<typeof setInterval>;
   private closed = false;
   private preservePendingOnClose = false;
+  private cleanupPendingOnClose = false;
   private pendingPreserveTargetCount = 0;
   private lastPreservedCountOnClose = 0;
   private lastPreserveFailedCountOnClose = 0;
@@ -861,7 +862,7 @@ export class AccountLeaseManager {
 
   private ensureHeartbeatTimer(): void {
     if (
-      (this.closed && !this.preservePendingOnClose) ||
+      (this.closed && !this.preservePendingOnClose && !this.cleanupPendingOnClose) ||
       this.heartbeatTimer !== undefined ||
       !this.hasActiveOrPendingLeaseWork()
     ) {
@@ -881,7 +882,12 @@ export class AccountLeaseManager {
   }
 
   private ensureCleanupRetryTimer(): void {
-    if (this.closed || !this.hasPendingCleanupWork() || this.cleanupRetryTimer !== undefined || !this.db) {
+    if (
+      (this.closed && !this.cleanupPendingOnClose) ||
+      !this.hasPendingCleanupWork() ||
+      this.cleanupRetryTimer !== undefined ||
+      !this.db
+    ) {
       return;
     }
     const retryMs = Math.min(50, this.heartbeatIntervalMs);
@@ -918,7 +924,12 @@ export class AccountLeaseManager {
     this.preserveRetryTimer.unref?.();
   }
 
-  private flushPendingLeaseCleanupInTx(db: DatabaseSync): void {
+  private preparePendingLeaseCleanupInTx(db: DatabaseSync): {
+    committedDecrements: Array<[string, number]>;
+    committedDeletes: Array<{ fp: string; removeHeld: boolean }>;
+  } {
+    const committedDecrements: Array<[string, number]> = [];
+    const committedDeletes: Array<{ fp: string; removeHeld: boolean }> = [];
     if (this.pendingInflightDecrements.size > 0) {
       const stmt = db.prepare(
         `UPDATE account_leases
@@ -929,7 +940,7 @@ export class AccountLeaseManager {
         if (count > 0) {
           stmt.run(count, fp, this.pid, this.instanceId);
         }
-        this.pendingInflightDecrements.delete(fp);
+        committedDecrements.push([fp, count]);
       }
     }
     if (this.pendingTransientDeletes.size > 0) {
@@ -939,15 +950,12 @@ export class AccountLeaseManager {
       );
       for (const fp of [...this.pendingTransientDeletes]) {
         if (this.persistentAccounts.has(fp) || (this.transientCounts.get(fp) ?? 0) > 0) {
-          this.pendingTransientDeletes.delete(fp);
+          committedDeletes.push({ fp, removeHeld: false });
           continue;
         }
         const delRes = delStmt.run(fp, this.pid, this.instanceId);
         if (delRes.changes > 0) {
-          this.pendingTransientDeletes.delete(fp);
-          this.removeOwnPreserveSidecar(fp);
-          this.heldAccounts.delete(fp);
-          this.heldLeaseMeta.delete(fp);
+          committedDeletes.push({ fp, removeHeld: true });
           continue;
         }
         const stillThere = this.readRecordFromDb(db, fp);
@@ -958,23 +966,72 @@ export class AccountLeaseManager {
             (stillThere.inflightOrderCount ?? 0) > 0,
         );
         if (!stillOwnedWithInflight) {
-          this.pendingTransientDeletes.delete(fp);
-          this.removeOwnPreserveSidecar(fp);
-          this.heldAccounts.delete(fp);
-          this.heldLeaseMeta.delete(fp);
+          committedDeletes.push({ fp, removeHeld: true });
         }
+      }
+    }
+    return { committedDecrements, committedDeletes };
+  }
+
+  private applyCommittedLeaseCleanup(plan: {
+    committedDecrements: Array<[string, number]>;
+    committedDeletes: Array<{ fp: string; removeHeld: boolean }>;
+  }): void {
+    for (const [fp, count] of plan.committedDecrements) {
+      const remaining = (this.pendingInflightDecrements.get(fp) ?? 0) - count;
+      if (remaining <= 0) {
+        this.pendingInflightDecrements.delete(fp);
+      } else {
+        this.pendingInflightDecrements.set(fp, remaining);
+      }
+    }
+    for (const { fp, removeHeld } of plan.committedDeletes) {
+      this.pendingTransientDeletes.delete(fp);
+      if (removeHeld) {
+        this.removeOwnPreserveSidecar(fp);
+        this.heldAccounts.delete(fp);
+        this.heldLeaseMeta.delete(fp);
+      }
+    }
+  }
+
+  private finalizeDeferredCloseCleanupIfComplete(): void {
+    if (!this.cleanupPendingOnClose || this.hasPendingCleanupWork()) {
+      return;
+    }
+    this.cleanupPendingOnClose = false;
+    this.stopCleanupRetryTimer();
+    if (this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        /* ignore */
+      }
+      this.db = null;
+    }
+    this.heldLeaseMeta.clear();
+    this.heldAccounts.clear();
+    if (this.ephemeralDir) {
+      try {
+        rmSync(this.leaseDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
       }
     }
   }
 
   /**
    * 현재 인스턴스가 점유 중인 계좌 Lease의 하트비트 시각 및 대기 중인 송신 카운트 차감·일시 행 정리를
-   * 비차단(`PRAGMA busy_timeout = 0`) 트랜잭션으로 갱신한다(`R11 Major 3` · `R12 Major 3`).
+   * 비차단(`PRAGMA busy_timeout = 0`) 트랜잭션으로 갱신한다(`R11 Major 3` · `R12 Major 3` · `R13 Major 2/Minor 3`).
    * - 타 연결이 `BEGIN IMMEDIATE` 쓰기 잠금을 보유 중이면 메인 이벤트 루프를 5초 동안 블로킹하지 않고 즉시 반환하여 다음 주기에 재시도한다.
    */
   refreshHeartbeats(): void {
     if (
-      (this.closed && !this.preservePendingOnClose) ||
+      (this.closed && !this.preservePendingOnClose && !this.cleanupPendingOnClose) ||
       !this.hasActiveOrPendingLeaseWork() ||
       !this.db
     ) {
@@ -989,25 +1046,37 @@ export class AccountLeaseManager {
     const db = this.db;
     const nowIso = new Date(this.now()).toISOString();
     try {
+      let cleanupPlan: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
+        null;
+      const staleHeld: string[] = [];
       this.withBusyTimeout(db, 0, () => {
         this.runImmediateTx(db, () => {
-          this.flushPendingLeaseCleanupInTx(db);
-          const stmt = db.prepare(
-            `UPDATE account_leases
-             SET heartbeat_at = ?
-             WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
-          );
-          for (const fp of [...this.heldAccounts]) {
-            const res = stmt.run(nowIso, fp, this.pid, this.instanceId);
-            if (res.changes === 0) {
-              this.heldAccounts.delete(fp);
+          cleanupPlan = this.preparePendingLeaseCleanupInTx(db);
+          if (!this.closed) {
+            const stmt = db.prepare(
+              `UPDATE account_leases
+               SET heartbeat_at = ?
+               WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+            );
+            for (const fp of [...this.heldAccounts]) {
+              const res = stmt.run(nowIso, fp, this.pid, this.instanceId);
+              if (res.changes === 0) {
+                staleHeld.push(fp);
+              }
             }
           }
         });
       });
+      if (cleanupPlan) {
+        this.applyCommittedLeaseCleanup(cleanupPlan);
+      }
+      for (const fp of staleHeld) {
+        this.heldAccounts.delete(fp);
+      }
     } catch {
-      // 일시적 잠금 경합(SQLITE_BUSY)은 즉시 반환하여 이벤트 루프 블로킹 없이 다음 하트비트에서 재시도
+      // 일시적 잠금 경합(SQLITE_BUSY) 또는 롤백 시 메모리 pending 상태를 보존하고 다음 주기에서 재시도
     }
+    this.finalizeDeferredCloseCleanupIfComplete();
     this.stopHeartbeatTimerIfIdle();
   }
 
@@ -1020,6 +1089,7 @@ export class AccountLeaseManager {
     const nowIso = new Date(nowMs).toISOString();
 
     let reacquiredSameInstance = false;
+    let consumedPendingDec = 0;
     let replacedStaleRecord: AccountLeaseRecord | null = null;
     const record = this.runImmediateTx(db, () => {
       const existing = this.readRecordFromDb(db, fp);
@@ -1027,9 +1097,7 @@ export class AccountLeaseManager {
       if (existing) {
         if (existing.pid === this.pid && existing.instanceId === this.instanceId) {
           const pendingDec = this.pendingInflightDecrements.get(fp) ?? 0;
-          if (pendingDec > 0) {
-            this.pendingInflightDecrements.delete(fp);
-          }
+          consumedPendingDec = pendingDec;
           const refreshed: AccountLeaseRecord = {
             ...existing,
             processStartTime: this.processStartTime,
@@ -1074,6 +1142,14 @@ export class AccountLeaseManager {
       return created;
     });
 
+    if (consumedPendingDec > 0) {
+      const rem = (this.pendingInflightDecrements.get(fp) ?? 0) - consumedPendingDec;
+      if (rem <= 0) {
+        this.pendingInflightDecrements.delete(fp);
+      } else {
+        this.pendingInflightDecrements.set(fp, rem);
+      }
+    }
     this.pendingTransientDeletes.delete(fp);
     this.heldAccounts.add(fp);
     this.heldLeaseMeta.set(fp, {
@@ -1110,9 +1186,11 @@ export class AccountLeaseManager {
           currentOnDisk.pid === this.pid &&
           currentOnDisk.instanceId === this.instanceId
         ) {
+          let cleanupPlan: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
+            null;
           this.withBusyTimeout(db, 25, () => {
             this.runImmediateTx(db, () => {
-              this.flushPendingLeaseCleanupInTx(db);
+              cleanupPlan = this.preparePendingLeaseCleanupInTx(db);
               const res = db
                 .prepare(
                   `DELETE FROM account_leases
@@ -1131,6 +1209,9 @@ export class AccountLeaseManager {
               }
             });
           });
+          if (cleanupPlan) {
+            this.applyCommittedLeaseCleanup(cleanupPlan);
+          }
         }
       }
     } catch {
@@ -1263,10 +1344,12 @@ export class AccountLeaseManager {
     let txResult:
       | { ok: false; holder: AccountLeaseRecord | null }
       | { ok: true; updated: AccountLeaseRecord };
+    let cleanupPlanInBegin: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
+      null;
     try {
       txResult = this.withBusyTimeout(db, 30, () =>
         this.runImmediateTx(db, () => {
-          this.flushPendingLeaseCleanupInTx(db);
+          cleanupPlanInBegin = this.preparePendingLeaseCleanupInTx(db);
           const current = this.readRecordFromDb(db, fp);
           if (!current || current.pid !== this.pid || current.instanceId !== expectedToken) {
             return { ok: false as const, holder: current };
@@ -1327,6 +1410,9 @@ export class AccountLeaseManager {
       }
       throw err;
     }
+    if (cleanupPlanInBegin) {
+      this.applyCommittedLeaseCleanup(cleanupPlanInBegin);
+    }
 
     if (!txResult.ok) {
       this.heldAccounts.delete(fp);
@@ -1373,18 +1459,27 @@ export class AccountLeaseManager {
     }
     const db = this.db;
     try {
+      let consumedPriorPending = 0;
       this.withBusyTimeout(db, 25, () => {
         this.runImmediateTx(db, () => {
           const priorPending = this.pendingInflightDecrements.get(fp) ?? 0;
+          consumedPriorPending = priorPending;
           const totalDecrement = priorPending + 1;
           db.prepare(
             `UPDATE account_leases
              SET inflight_order_count = MAX(0, inflight_order_count - ?)
              WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
           ).run(totalDecrement, fp, this.pid, expectedToken);
-          this.pendingInflightDecrements.delete(fp);
         });
       });
+      if (consumedPriorPending > 0) {
+        const rem = (this.pendingInflightDecrements.get(fp) ?? 0) - consumedPriorPending;
+        if (rem <= 0) {
+          this.pendingInflightDecrements.delete(fp);
+        } else {
+          this.pendingInflightDecrements.set(fp, rem);
+        }
+      }
     } catch {
       this.pendingInflightDecrements.set(
         fp,
@@ -1842,6 +1937,8 @@ export class AccountLeaseManager {
     if (this.closed) {
       if (options?.preserveHeldLeases === true && this.preservePendingOnClose) {
         this.retryPreserveHeldLeases();
+      } else if (this.cleanupPendingOnClose) {
+        this.refreshHeartbeats();
       }
       return;
     }
@@ -1899,46 +1996,58 @@ export class AccountLeaseManager {
     ]);
     for (const fp of ownedToCleanup) {
       this.removeOwnPreserveSidecar(fp);
+      this.pendingTransientDeletes.add(fp);
     }
-    this.heldLeaseMeta.clear();
 
     this.preservePendingOnClose = false;
     this.stopPreserveRetryTimer();
-    this.stopCleanupRetryTimer();
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
+    this.lastPreservedCountOnClose = 0;
+    this.lastPreserveFailedCountOnClose = 0;
+    this.lastPreserveErrorOnClose = null;
+    preservedLiveLeaseInstances.delete(this.instanceId);
+
     if (this.db) {
       try {
         const db = this.db;
-        this.withBusyTimeout(db, 25, () => {
-          this.runImmediateTx(db, () => {
-            this.flushPendingLeaseCleanupInTx(db);
-            db.prepare(
-              'DELETE FROM account_leases WHERE pid = ? AND instance_id = ? AND inflight_order_count <= 0',
-            ).run(
-              this.pid,
-              this.instanceId,
-            );
-          });
+        let cleanupPlan: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
+          null;
+        this.runImmediateTx(db, () => {
+          cleanupPlan = this.preparePendingLeaseCleanupInTx(db);
+          db.prepare(
+            'DELETE FROM account_leases WHERE pid = ? AND instance_id = ? AND inflight_order_count <= 0',
+          ).run(
+            this.pid,
+            this.instanceId,
+          );
         });
+        if (cleanupPlan) {
+          this.applyCommittedLeaseCleanup(cleanupPlan);
+        }
       } catch {
-        // 종료 정리 중 SQLite 오류 무시
+        // 종료 정리 중 잠금/트리거 예외 시 pending 항목과 DB 핸들·재시도 타이머를 유지해 후속 완결 보장(R13 Major 2)
       }
+      if (this.hasPendingCleanupWork()) {
+        this.cleanupPendingOnClose = true;
+        this.ensureCleanupRetryTimer();
+        return;
+      }
+      this.cleanupPendingOnClose = false;
+      this.stopCleanupRetryTimer();
       try {
         this.db.close();
       } catch {
         /* ignore */
       }
       this.db = null;
+    } else {
+      this.cleanupPendingOnClose = false;
+      this.stopCleanupRetryTimer();
     }
-    this.pendingInflightDecrements.clear();
-    this.pendingTransientDeletes.clear();
-    this.lastPreservedCountOnClose = 0;
-    this.lastPreserveFailedCountOnClose = 0;
-    this.lastPreserveErrorOnClose = null;
-    preservedLiveLeaseInstances.delete(this.instanceId);
+    this.heldLeaseMeta.clear();
     this.heldAccounts.clear();
     if (this.ephemeralDir) {
       try {

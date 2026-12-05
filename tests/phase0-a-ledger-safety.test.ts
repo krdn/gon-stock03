@@ -392,7 +392,7 @@ function createPhase0Harness(opts: {
           stck_llam: String(q.lower),
           aspr_unit: String(q.tickSize),
           temp_stop_yn: q.stopped ? 'Y' : 'N',
-          acml_vol: '1500000',
+          ...('volume' in q && q.volume !== undefined ? { acml_vol: String(q.volume) } : {}),
           bstp_kor_isnm: '반도체',
           sltr_yn: q.liquidation ? 'Y' : 'N',
           stck_shrn_iscd: code,

@@ -5130,7 +5130,73 @@ export class PaperAutopilot {
               const refreshedByRest =
                 latestPosBeforePlan.currentPrice !== quote.price
                   ? applyNonDelayedRestQuoteToPosition(quote, expectedPosGen)
-                  : null;
+                  : (() => {
+                      const qExch = quote as KisQuote & { exchangeTsMs?: number };
+                      const nextVol =
+                        qExch.volume !== undefined &&
+                        Number.isFinite(qExch.volume) &&
+                        qExch.volume >= 0
+                          ? Math.max(0, Math.trunc(qExch.volume))
+                          : undefined;
+                      const nextExchMs =
+                        qExch.exchangeTsMs !== undefined &&
+                        Number.isFinite(qExch.exchangeTsMs) &&
+                        seoulDay(qExch.exchangeTsMs) === day
+                          ? qExch.exchangeTsMs
+                          : undefined;
+                      const curVol = this.getEffectiveSameDayConfirmedVolume(
+                        latestPosBeforePlan,
+                        day,
+                      );
+                      const curExchMs = this.getEffectiveSameDayExchangeTsMs(
+                        latestPosBeforePlan,
+                        day,
+                      );
+                      if (
+                        (nextVol === undefined || (curVol !== undefined && nextVol <= curVol)) &&
+                        (nextExchMs === undefined ||
+                          (curExchMs !== undefined && nextExchMs <= curExchMs))
+                      ) {
+                        return null;
+                      }
+                      return this.store.runInImmediateTx(() => {
+                        const dbPos = this.store.autopilotPosition(account, code);
+                        if (
+                          !dbPos ||
+                          !dbPos.managedByAutopilot ||
+                          dbPos.qty <= 0 ||
+                          (dbPos.managedQty ?? 0) <= 0 ||
+                          this.store.positionOwnerQty(account, code, 'autopilot') <= 0 ||
+                          (expectedPosGen !== undefined &&
+                            dbPos.positionGeneration !== expectedPosGen) ||
+                          dbPos.currentPrice !== quote.price
+                        ) {
+                          return null;
+                        }
+                        const dbVol = this.getEffectiveSameDayConfirmedVolume(dbPos, day);
+                        const dbExch = this.getEffectiveSameDayExchangeTsMs(dbPos, day);
+                        const raiseVol =
+                          nextVol !== undefined && (dbVol === undefined || nextVol > dbVol);
+                        const raiseExch =
+                          nextExchMs !== undefined && (dbExch === undefined || nextExchMs > dbExch);
+                        if (!raiseVol && !raiseExch) {
+                          return dbPos;
+                        }
+                        return this.store.saveAutopilotPosition(
+                          account,
+                          {
+                            ...dbPos,
+                            ...(raiseVol
+                              ? { lastConfirmedVolume: nextVol, lastConfirmedVolumeDay: day }
+                              : {}),
+                            ...(raiseExch
+                              ? { lastWsExchangeAtMs: nextExchMs, lastWsExchangeDay: day }
+                              : {}),
+                          },
+                          { syncOwners: false, bumpPriceObsSeq: false },
+                        );
+                      });
+                    })();
               if (refreshedByRest) {
                 effectivePosForSubmit = refreshedByRest;
                 mergeConfirmedObservationFromPos(refreshedByRest);
