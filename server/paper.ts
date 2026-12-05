@@ -1028,6 +1028,8 @@ export interface AutopilotSubmitContext {
   readonly breakoutOnly?: boolean;
   readonly candidateLastClose?: number;
   readonly stopPrice?: number;
+  readonly expectedPositionGeneration?: number;
+  readonly signalPriceObsSeq?: number;
   readonly onRiskHalted?: () => void;
   readonly onUnknownOrder?: () => void;
   readonly onLossLatched?: () => void;
@@ -1041,6 +1043,7 @@ export class PaperBroker {
     brokerOrders?: readonly BrokerOrder[],
     rangeMeta?: AutopilotRangeReconcileMeta,
     contradictedCodes?: ReadonlySet<string>,
+    options?: { preserveAutopilotPrices?: boolean },
   ) => void;
   private autopilotContradictionObserver?: (local: PaperOrder, row: BrokerOrder) => void;
   private autopilotForeignOrderObserver?: (
@@ -1175,6 +1178,7 @@ export class PaperBroker {
       brokerOrders?: readonly BrokerOrder[],
       rangeMeta?: AutopilotRangeReconcileMeta,
       contradictedCodes?: ReadonlySet<string>,
+      options?: { preserveAutopilotPrices?: boolean },
     ) => void,
   ) {
     this.autopilotBalanceObserver = observer;
@@ -1587,7 +1591,10 @@ export class PaperBroker {
     }
   }
   refresh(freshBalance = false) { return this.enqueue(() => this.refreshInsideQueue(freshBalance)); }
-  private async refreshInsideQueue(freshBalance = false) {
+  private async refreshInsideQueue(
+    freshBalance = false,
+    options?: { preserveAutopilotPrices?: boolean },
+  ) {
     this.riskOrders = null;
     const day = this.kis.currentKstDate();
     let connection = await this.kis.balance(freshBalance);
@@ -2463,6 +2470,7 @@ export class PaperBroker {
         autopilotBrokerOrders,
         autopilotRangeMeta,
         frozenOwnerCodes,
+        options,
       );
       if (balanceReadyForOwners && ownerReconcileConnection.balance) {
         if (!this.autopilotBalanceObserver) {
@@ -2657,9 +2665,16 @@ export class PaperBroker {
     brokerOrders?: readonly BrokerOrder[],
     rangeMeta?: AutopilotRangeReconcileMeta,
     contradictedCodes?: ReadonlySet<string>,
+    options?: { preserveAutopilotPrices?: boolean },
   ) {
     if (this.autopilotBalanceObserver) {
-      this.autopilotBalanceObserver(connection, brokerOrders, rangeMeta, contradictedCodes);
+      this.autopilotBalanceObserver(
+        connection,
+        brokerOrders,
+        rangeMeta,
+        contradictedCodes,
+        options,
+      );
       return;
     }
     const account = this.morningAccount();
@@ -3222,6 +3237,7 @@ export class PaperBroker {
         }
       };
       let riskHaltedDuringReserve = false;
+      let signalInvalidatedWithoutPenalty = false;
       const checkAutopilotPre = (stage: 'pre' | 'reserve' | 'dispatch' = 'pre') => {
         if (!autopilot) return;
         if (autopilot.capability !== AUTOPILOT_SUBMIT_CAPABILITY) {
@@ -3270,6 +3286,45 @@ export class PaperBroker {
         }
         if (input.side === 'sell' && autopilot.intent === 'entry') {
           throw new KisNotSent('자율 모의매매 매도 의도 계약이 일치하지 않습니다.');
+        }
+        if (
+          input.side === 'sell' &&
+          (autopilot.signalPriceObsSeq !== undefined ||
+            autopilot.expectedPositionGeneration !== undefined)
+        ) {
+          const latestSellPos = this.store.autopilotPosition(autopilot.account, input.code);
+          if (
+            !latestSellPos ||
+            !latestSellPos.managedByAutopilot ||
+            latestSellPos.qty <= 0 ||
+            (latestSellPos.managedQty ?? 0) <= 0
+          ) {
+            signalInvalidatedWithoutPenalty = true;
+            throw new KisNotSent(
+              '전송 직전 자율 관리 보유 포지션이 이미 청산·해제되어 매도 전송을 취소합니다.',
+            );
+          }
+          if (
+            autopilot.expectedPositionGeneration !== undefined &&
+            latestSellPos.positionGeneration !== autopilot.expectedPositionGeneration
+          ) {
+            signalInvalidatedWithoutPenalty = true;
+            throw new KisNotSent(
+              '전송 직전 포지션 세대가 변경되어 이전 세대의 매도 전송을 취소합니다.',
+            );
+          }
+          if (
+            autopilot.intent === 'protective_exit' &&
+            autopilot.signalPriceObsSeq !== undefined &&
+            (latestSellPos.priceObsSeq ?? 0) > autopilot.signalPriceObsSeq &&
+            latestSellPos.currentPrice !== null &&
+            latestSellPos.currentPrice > latestSellPos.effectiveStopPrice
+          ) {
+            signalInvalidatedWithoutPenalty = true;
+            throw new KisNotSent(
+              `전송 직전 최신 관측가(${latestSellPos.currentPrice}원)가 유효 손절선(${latestSellPos.effectiveStopPrice}원) 위로 회복되어 보호매도를 취소합니다.`,
+            );
+          }
         }
         if (market) {
           const validMarketBuy = input.side === 'buy' && autopilot.policy.buyOrderMode === 'market';
@@ -3433,7 +3488,9 @@ export class PaperBroker {
         brokerOrders,
         autopilotRangeMeta,
         priorForeignQueryFailed,
-      } = await runPreflightStep('balance', () => this.refreshInsideQueue(true));
+      } = await runPreflightStep('balance', () =>
+        this.refreshInsideQueue(true, { preserveAutopilotPrices: Boolean(autopilot) }),
+      );
       const balance = connection.balance!;
       assertBuyGates();
       if (
@@ -4151,14 +4208,16 @@ export class PaperBroker {
                 responseNowMs,
               );
             }
-            this.store.recordAutopilotLocalUnsentBackoffInTx({
-              account: autopilot.account,
-              day: autopilot.day,
-              code: local.code,
-              intent: autopilot.intent,
-              reason: local.message,
-              nowMs: responseNowMs,
-            });
+            if (!signalInvalidatedWithoutPenalty) {
+              this.store.recordAutopilotLocalUnsentBackoffInTx({
+                account: autopilot.account,
+                day: autopilot.day,
+                code: local.code,
+                intent: autopilot.intent,
+                reason: local.message,
+                nowMs: responseNowMs,
+              });
+            }
             const released = this.store.releaseUnsentAutopilotClaim(local.requestId, autopilot.signalKey);
             if (released && unsentPreSend) {
               const refunded = this.store.refundAutopilotDailyAttemptInTx({

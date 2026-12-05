@@ -1,12 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
-  writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -288,29 +293,49 @@ export class AccountLeaseManager {
     return trimmed;
   }
 
-  /**
-   * 계좌별 디스크 사이드카 보존 마커 파일 경로(`<leaseDir>/preserve-<accountFingerprint>.lock.json`)를 반환한다(`R7 Major 4`).
-   */
-  preserveSidecarPath(accountFingerprint: string): string {
-    const fp = this.assertSafeFingerprint(accountFingerprint);
-    return join(this.leaseDir, `preserve-${fp}.lock.json`);
+  private static leaseTokenDigest(leaseToken: string): string {
+    return createHash('sha256').update(leaseToken, 'utf8').digest('hex').slice(0, 16);
   }
 
   /**
-   * 계좌별 디스크 사이드카 보존 마커를 읽어 유효성을 검증해 반환한다(없거나 손상 시 `null`).
+   * 소유권 토큰(`leaseToken`)별 불변 디스크 사이드카 보존 마커 파일 경로
+   * (`<leaseDir>/preserve-<accountFingerprint>-<sha256(leaseToken).slice(0, 16)>.lock.json`)를 반환한다(`R8 Major 3`).
    */
-  readPreserveSidecar(accountFingerprint: string): AccountLeasePreserveSidecar | null {
+  preserveSidecarPath(
+    accountFingerprint: string,
+    leaseToken: string = this.instanceId,
+  ): string {
     const fp = this.assertSafeFingerprint(accountFingerprint);
-    const sidecarPath = join(this.leaseDir, `preserve-${fp}.lock.json`);
+    if (typeof leaseToken !== 'string' || leaseToken.length === 0) {
+      throw new Error('유효한 leaseToken이 필요합니다.');
+    }
+    const digest = AccountLeaseManager.leaseTokenDigest(leaseToken);
+    return join(this.leaseDir, `preserve-${fp}-${digest}.lock.json`);
+  }
+
+  private parsePreserveSidecarFileAt(
+    sidecarPath: string,
+    expectedFp: string,
+    expectedLeaseToken?: string,
+  ): AccountLeasePreserveSidecar | null {
     if (!existsSync(sidecarPath)) return null;
+    const oNofollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+    let fd: number | null = null;
     try {
-      const raw = JSON.parse(readFileSync(sidecarPath, 'utf8')) as Record<string, unknown>;
+      const st = lstatSync(sidecarPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return null;
+      }
+      fd = openSync(sidecarPath, fsConstants.O_RDONLY | oNofollow);
+      const text = readFileSync(fd, 'utf8');
+      const raw = JSON.parse(text) as Record<string, unknown>;
       if (
         typeof raw !== 'object' ||
         raw === null ||
-        raw.accountFingerprint !== fp ||
+        raw.accountFingerprint !== expectedFp ||
         typeof raw.leaseToken !== 'string' ||
         raw.leaseToken.length === 0 ||
+        (expectedLeaseToken !== undefined && raw.leaseToken !== expectedLeaseToken) ||
         typeof raw.ownerPid !== 'number' ||
         !Number.isInteger(raw.ownerPid) ||
         raw.ownerPid <= 0 ||
@@ -327,7 +352,7 @@ export class AccountLeaseManager {
             ? null
             : undefined;
       return {
-        accountFingerprint: fp,
+        accountFingerprint: expectedFp,
         leaseToken: raw.leaseToken,
         ownerPid: raw.ownerPid,
         ownerStartedAt: raw.ownerStartedAt,
@@ -336,29 +361,64 @@ export class AccountLeaseManager {
       };
     } catch {
       return null;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
     }
+  }
+
+  /**
+   * 지정된 `(accountFingerprint, leaseToken)`에 대응하는 디스크 사이드카 보존 마커를 읽어 검증 후 반환한다(없거나 손상 시 `null`).
+   */
+  readPreserveSidecar(
+    accountFingerprint: string,
+    leaseToken: string = this.instanceId,
+  ): AccountLeasePreserveSidecar | null {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    if (typeof leaseToken !== 'string' || leaseToken.length === 0) {
+      return null;
+    }
+    const sidecarPath = this.preserveSidecarPath(fp, leaseToken);
+    return this.parsePreserveSidecarFileAt(sidecarPath, fp, leaseToken);
   }
 
   private writePreserveSidecar(fp: string): void {
     this.ensureLeaseDir();
-    const meta = this.heldLeaseMeta.get(fp) ?? {
-      leaseToken: this.instanceId,
-      ownerPid: this.pid,
-      ownerStartedAt: this.startedAt,
-      ownerProcessStartTime: this.processStartTime,
-    };
+    // 각 인스턴스는 오직 자기 자신의 leaseToken(this.instanceId)에 해당하는 불변 마커 파일만 생성할 수 있다(타 세대 덮어쓰기 원천 불가).
+    const ownToken = this.instanceId;
+    const meta = this.heldLeaseMeta.get(fp);
     const payload: AccountLeasePreserveSidecar = {
       accountFingerprint: fp,
-      leaseToken: meta.leaseToken,
-      ownerPid: meta.ownerPid,
-      ownerStartedAt: meta.ownerStartedAt,
-      ownerProcessStartTime: meta.ownerProcessStartTime,
+      leaseToken: ownToken,
+      ownerPid: this.pid,
+      ownerStartedAt: meta && meta.leaseToken === ownToken ? meta.ownerStartedAt : this.startedAt,
+      ownerProcessStartTime:
+        meta && meta.leaseToken === ownToken ? meta.ownerProcessStartTime : this.processStartTime,
       markedAt: new Date(this.now()).toISOString(),
     };
-    const finalPath = join(this.leaseDir, `preserve-${fp}.lock.json`);
-    const tmpPath = join(this.leaseDir, `.preserve-${fp}.${this.pid}.${randomUUID()}.tmp`);
+    const finalPath = this.preserveSidecarPath(fp, ownToken);
+    if (existsSync(finalPath)) {
+      const existingStat = lstatSync(finalPath);
+      if (existingStat.isSymbolicLink()) {
+        throw new Error('사이드카 보존 마커 경로에 심볼릭 링크를 허용하지 않습니다.');
+      }
+    }
+    const digest = AccountLeaseManager.leaseTokenDigest(ownToken);
+    const tmpPath = join(this.leaseDir, `.preserve-${fp}-${digest}.${this.pid}.${randomUUID()}.tmp`);
+    const oNofollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+    const openFlags =
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | oNofollow;
+    let fd: number | null = null;
     try {
-      writeFileSync(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+      fd = openSync(tmpPath, openFlags, 0o600);
+      writeSync(fd, Buffer.from(JSON.stringify(payload), 'utf8'));
+      closeSync(fd);
+      fd = null;
       try {
         chmodSync(tmpPath, 0o600);
       } catch {
@@ -366,6 +426,13 @@ export class AccountLeaseManager {
       }
       renameSync(tmpPath, finalPath);
     } catch (err) {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
       try {
         rmSync(tmpPath, { force: true });
       } catch {
@@ -375,24 +442,62 @@ export class AccountLeaseManager {
     }
   }
 
-  private removePreserveSidecarUnconditionally(fp: string): void {
-    try {
-      rmSync(join(this.leaseDir, `preserve-${fp}.lock.json`), { force: true });
-    } catch {
-      /* ignore */
+  private removeOwnPreserveSidecar(fp: string): void {
+    const ownPath = this.preserveSidecarPath(fp, this.instanceId);
+    const existing = this.parsePreserveSidecarFileAt(ownPath, fp, this.instanceId);
+    if (!existing || (existing.leaseToken === this.instanceId && existing.ownerPid === this.pid)) {
+      try {
+        rmSync(ownPath, { force: true });
+      } catch {
+        /* ignore */
+      }
     }
   }
 
-  private removePreserveSidecarIfOwned(fp: string): void {
-    const existing = this.readPreserveSidecar(fp);
-    if (!existing) return;
-    if (existing.leaseToken === this.instanceId && existing.ownerPid === this.pid) {
-      this.removePreserveSidecarUnconditionally(fp);
+  /**
+   * SQLite 배타 트랜잭션으로 활성 소유자(`activeLeaseToken`)가 확정된 직후,
+   * 현재 활성 `activeLeaseToken`과 다른 구세대(만료·회수 완료 또는 PID 사망/재사용) 사이드카 마커 파일만 안전 정리한다(`R8 Major 3`).
+   */
+  private sweepStalePreserveSidecars(
+    fp: string,
+    activeLeaseToken: string,
+    removeActiveOwnIfReacquired: boolean,
+  ): void {
+    if (removeActiveOwnIfReacquired && activeLeaseToken === this.instanceId) {
+      this.removeOwnPreserveSidecar(fp);
+    }
+    if (!existsSync(this.leaseDir)) return;
+    const activeFileName = `preserve-${fp}-${AccountLeaseManager.leaseTokenDigest(activeLeaseToken)}.lock.json`;
+    const prefix = `preserve-${fp}-`;
+    const suffix = '.lock.json';
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(this.leaseDir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue;
+      if (name === activeFileName) {
+        // 현재 활성 소유자의 마커는 절대 건드리지 않는다!
+        continue;
+      }
+      const candidatePath = join(this.leaseDir, name);
+      const parsed = this.parsePreserveSidecarFileAt(candidatePath, fp);
+      if (parsed && parsed.leaseToken === activeLeaseToken) {
+        continue;
+      }
+      // parsed === null(손상 고아 파일)이거나, SQLite 원장에서 이미 만료·회수되어 소유권을 상실한 구세대 토큰(또는 사망/시작시각 불일치)만 제거
+      try {
+        rmSync(candidatePath, { force: true });
+      } catch {
+        /* ignore */
+      }
     }
   }
 
   private doesPreserveSidecarMatch(existing: AccountLeaseRecord): boolean {
-    const sidecar = this.readPreserveSidecar(existing.accountFingerprint);
+    const sidecar = this.readPreserveSidecar(existing.accountFingerprint, existing.instanceId);
     if (!sidecar) return false;
     if (
       sidecar.leaseToken !== existing.instanceId ||
@@ -692,7 +797,7 @@ export class AccountLeaseManager {
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
 
-    let removeStaleOrReacquiredSidecar = false;
+    let reacquiredSameInstance = false;
     const record = this.runImmediateTx(db, () => {
       const existing = this.readRecordFromDb(db, fp);
 
@@ -705,7 +810,7 @@ export class AccountLeaseManager {
             preserveUntilExit: false,
           };
           this.upsertRecordInDb(db, refreshed);
-          removeStaleOrReacquiredSidecar = true;
+          reacquiredSameInstance = true;
           return refreshed;
         }
 
@@ -722,7 +827,6 @@ export class AccountLeaseManager {
           );
         }
         // 죽은 PID · 하트비트 TTL 만료 · PID 재사용 · 미등록 과거 인스턴스의 stale lease 원자적 회수
-        removeStaleOrReacquiredSidecar = true;
       }
 
       const created: AccountLeaseRecord = {
@@ -738,9 +842,7 @@ export class AccountLeaseManager {
       return created;
     });
 
-    if (removeStaleOrReacquiredSidecar) {
-      this.removePreserveSidecarUnconditionally(fp);
-    }
+    this.sweepStalePreserveSidecars(fp, record.instanceId, reacquiredSameInstance);
     this.heldAccounts.add(fp);
     this.heldLeaseMeta.set(fp, {
       leaseToken: record.instanceId,
@@ -773,7 +875,7 @@ export class AccountLeaseManager {
     } catch {
       // 종료 정리 중 SQLite 오류 무시
     } finally {
-      this.removePreserveSidecarIfOwned(fp);
+      this.removeOwnPreserveSidecar(fp);
       this.heldAccounts.delete(fp);
       this.heldLeaseMeta.delete(fp);
       this.stopHeartbeatTimerIfIdle();
@@ -1216,7 +1318,7 @@ export class AccountLeaseManager {
       ...this.heldLeaseMeta.keys(),
     ]);
     for (const fp of ownedToCleanup) {
-      this.removePreserveSidecarIfOwned(fp);
+      this.removeOwnPreserveSidecar(fp);
     }
     this.heldLeaseMeta.clear();
 

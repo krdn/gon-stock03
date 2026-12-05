@@ -275,8 +275,15 @@ export class PaperAutopilot {
     // 네트워크/타이머 자동 시작 없음 · 생성자에서 절대 protective_only 자동 재개 판단 없음(100% Inert 초기화)
     this.paper.setAutopilotIsArmedGetter(() => this.armed);
     this.paper.setAutopilotProtectiveOnlyGetter(() => this.protectiveOnlyLatch);
-    this.paper.setAutopilotBalanceObserver((connection, brokerOrders, rangeMeta, contradictedCodes) =>
-      this.handleBalanceObserved(connection, brokerOrders, rangeMeta, contradictedCodes),
+    this.paper.setAutopilotBalanceObserver(
+      (connection, brokerOrders, rangeMeta, contradictedCodes, options) =>
+        this.handleBalanceObserved(
+          connection,
+          brokerOrders,
+          rangeMeta,
+          contradictedCodes,
+          options,
+        ),
     );
     this.paper.setAutopilotContradictionObserver((local) => {
       this.recordEvent(
@@ -1096,6 +1103,7 @@ export class PaperAutopilot {
     brokerOrders?: readonly BrokerOrder[],
     rangeMeta?: AutopilotRangeReconcileMeta,
     contradictedCodes?: ReadonlySet<string>,
+    options?: { preserveAutopilotPrices?: boolean },
   ): void {
     const account = this.paper.morningAccount();
     if (!account || !connection.balance || !connection.status.complete || connection.status.phase !== 'ready') {
@@ -1143,6 +1151,7 @@ export class PaperAutopilot {
             brokerOrders,
             rangeMeta,
             contradictedCodes,
+            preserveExistingPrices: options?.preserveAutopilotPrices,
           });
         } else {
           this.store.reconcileDisarmedAutopilotPositions(
@@ -1183,6 +1192,7 @@ export class PaperAutopilot {
           brokerOrders,
           rangeMeta,
           contradictedCodes,
+          preserveExistingPrices: options?.preserveAutopilotPrices,
         });
       } else {
         this.store.reconcileDisarmedAutopilotPositions(
@@ -1367,6 +1377,7 @@ export class PaperAutopilot {
       brokerOrders?: readonly BrokerOrder[];
       rangeMeta?: AutopilotRangeReconcileMeta;
       contradictedCodes?: ReadonlySet<string>;
+      preserveExistingPrices?: boolean;
     },
   ): PaperAutopilotPositionState[] {
     const account = this.accountKey();
@@ -1540,6 +1551,9 @@ export class PaperAutopilot {
           }
         }
       }
+      const preservePriorPrice = Boolean(
+        options?.preserveExistingPrices && prior !== undefined && prior.currentPrice !== null,
+      );
       nextPositions.push(
         this.computePositionState({
           code: row.code,
@@ -1548,12 +1562,17 @@ export class PaperAutopilot {
           qty: heldQty,
           sellableQty: row.sellable !== undefined ? row.sellable : heldQty,
           averagePrice: row.average,
-          currentPrice: row.price ?? prior?.currentPrice ?? null,
+          currentPrice: preservePriorPrice
+            ? prior!.currentPrice
+            : (row.price ?? prior?.currentPrice ?? null),
           prior,
           atrValue,
           policy: cfg.policy,
           day,
           nowIso,
+          ...(preservePriorPrice
+            ? { priceObservedAt: prior!.lastPriceObservedAt ?? prior!.updatedAt }
+            : {}),
           managedByAutopilot,
           managedQty: managedByAutopilot ? nextManagedQty : 0,
         }),
@@ -1564,6 +1583,7 @@ export class PaperAutopilot {
       preserveFrozenTrackingCodes,
       trackingByCode,
       contradictedCodes: options?.contradictedCodes,
+      bumpPriceObsSeq: !options?.preserveExistingPrices,
     });
     if (gapReleasedCodes.length > 0) {
       this.recordEvent(
@@ -4448,7 +4468,8 @@ export class PaperAutopilot {
           : await this.kis.orderbook(code, true);
       if (!this.armed || expectedGen !== this.armGeneration) return;
 
-      // R7 Blocker 2 + Major 3: 발주 직전 최신 DB 포지션 존재·세대·단조 순번(priceObsSeq)·유효 손절선 재대조
+      // R7 Blocker 2 + Major 3 + R8 Blocker 2 (ontime-recovery & dispatch-recovery):
+      // 발주 직전 최신 DB 포지션 존재·세대·단조 순번(priceObsSeq)·유효 손절선 재대조 및 새 REST 응답 실제 가격 직접 검증
       const latestPosBeforePlan = this.store.autopilotPosition(account, code);
       if (
         !latestPosBeforePlan ||
@@ -4459,6 +4480,7 @@ export class PaperAutopilot {
       ) {
         return;
       }
+      let effectivePosForSubmit = latestPosBeforePlan;
       if (intent === 'protective_exit') {
         if (usablePrefetched !== undefined) {
           if (
@@ -4468,24 +4490,121 @@ export class PaperAutopilot {
           ) {
             return;
           }
-        } else if (
-          latestPosBeforePlan.currentPrice !== null &&
-          latestPosBeforePlan.currentPrice > latestPosBeforePlan.effectiveStopPrice
-        ) {
-          return;
+        } else {
+          // 새로 REST quote를 조회한 분기:
+          // 1) 조회 대기 중 원장에 이미 손절선 위로 회복된 최신 관측이 반영된 경우 즉시 취소
+          if (
+            (latestPosBeforePlan.priceObsSeq ?? 0) > currentPosSeq &&
+            latestPosBeforePlan.currentPrice !== null &&
+            latestPosBeforePlan.currentPrice > latestPosBeforePlan.effectiveStopPrice
+          ) {
+            return;
+          }
+          // 2) 지연되지 않은 새 REST 응답인지 확인(이전 WS/원장 관측보다 명백히 오래된 과거 시세는 회복 근거로 오인하지 않음)
+          const quoteObsMs = this.getQuoteObservedAtMs(quote);
+          const latestPosObsMs = this.getPositionObservedAtMs(latestPosBeforePlan);
+          const latestWsExchMs = latestPosBeforePlan.lastWsExchangeAtMs;
+          const isNonDelayedFreshRestQuote =
+            !quote.stopped &&
+            quote.liquidation !== true &&
+            quote.price > 0 &&
+            (!Number.isFinite(latestPosObsMs) || quoteObsMs >= latestPosObsMs) &&
+            (latestWsExchMs === undefined || quoteObsMs >= latestWsExchMs);
+          if (isNonDelayedFreshRestQuote) {
+            const refreshedByRest = this.store.updateExistingAutopilotPositionMarketState({
+              account,
+              code,
+              checkGeneration: expectedPosGen !== undefined,
+              expectedGeneration: expectedPosGen,
+              requireManaged: true,
+              computeNext: (latestDbPos) => {
+                const dbObsMs = this.getPositionObservedAtMs(latestDbPos);
+                if (
+                  (Number.isFinite(dbObsMs) && quoteObsMs < dbObsMs) ||
+                  (latestDbPos.lastWsExchangeAtMs !== undefined &&
+                    quoteObsMs < latestDbPos.lastWsExchangeAtMs)
+                ) {
+                  return null;
+                }
+                const computed = this.computePositionState({
+                  code: latestDbPos.code,
+                  name: latestDbPos.name,
+                  kind: latestDbPos.kind,
+                  qty: latestDbPos.qty,
+                  sellableQty: latestDbPos.sellableQty,
+                  averagePrice: latestDbPos.averagePrice,
+                  currentPrice: quote.price,
+                  prior: latestDbPos,
+                  atrValue: latestDbPos.atrValue,
+                  policy: cfg.policy,
+                  day,
+                  nowIso: new Date(this.now()).toISOString(),
+                  priceObservedAt: quote.receivedAt,
+                  managedByAutopilot: latestDbPos.managedByAutopilot,
+                  managedQty: latestDbPos.managedQty,
+                });
+                const monotonicEffectiveStop = Math.max(
+                  latestDbPos.effectiveStopPrice,
+                  computed.effectiveStopPrice,
+                );
+                const monotonicStopLoss = Math.max(
+                  latestDbPos.stopLossPrice,
+                  computed.stopLossPrice,
+                );
+                const monotonicDistancePct =
+                  monotonicEffectiveStop > 0
+                    ? ((quote.price - monotonicEffectiveStop) / monotonicEffectiveStop) * 100
+                    : computed.distanceToStopPct;
+                return {
+                  ...computed,
+                  stopLossPrice: monotonicStopLoss,
+                  effectiveStopPrice: monotonicEffectiveStop,
+                  distanceToStopPct: monotonicDistancePct,
+                };
+              },
+            });
+            if (refreshedByRest) {
+              effectivePosForSubmit = refreshedByRest;
+            } else {
+              const recheckedPos = this.store.autopilotPosition(account, code);
+              if (
+                !recheckedPos ||
+                !recheckedPos.managedByAutopilot ||
+                recheckedPos.qty <= 0 ||
+                (recheckedPos.managedQty ?? 0) <= 0 ||
+                (expectedPosGen !== undefined && recheckedPos.positionGeneration !== expectedPosGen)
+              ) {
+                return;
+              }
+              effectivePosForSubmit = recheckedPos;
+            }
+            // 실제 새 REST 응답 가격(quote.price)을 직접 최신 유효 손절선과 비교: 회복 확인 시 즉시 손절 취소(매도 0건)!
+            if (quote.price > effectivePosForSubmit.effectiveStopPrice) {
+              return;
+            }
+          } else if (
+            latestPosBeforePlan.currentPrice === null ||
+            latestPosBeforePlan.currentPrice > latestPosBeforePlan.effectiveStopPrice
+          ) {
+            return;
+          }
         }
       }
 
+      const sellableQtyForPlan = this.effectiveManagedExitQty(effectivePosForSubmit);
+      if (sellableQtyForPlan <= 0) {
+        return;
+      }
       const plan = planAutopilotSellOrder({
         code,
-        kind: currentPos.kind,
+        kind: effectivePosForSubmit.kind,
         intent,
         policy: cfg.policy,
         risk: this.store.read().risk,
         quote,
         orderbook,
         nowMs: this.now(),
-        sellableQty: currentExitQtyCap,
+        sellableQty: sellableQtyForPlan,
       });
 
       if (!plan.ok) {
@@ -4495,18 +4614,20 @@ export class PaperAutopilot {
 
       const rawAutopilotOwnerQty = Math.min(
         this.store.positionOwnerQty(account, code, 'autopilot'),
-        Math.max(0, Math.trunc(currentPos.managedQty ?? currentPos.qty)),
+        Math.max(0, Math.trunc(effectivePosForSubmit.managedQty ?? effectivePosForSubmit.qty)),
       );
       const baselineSellFills =
         this.store.autopilotPositionTracking(account, code)?.sellFills ??
         this.store.computeSymbolOrderFillSnapshot(account, code).sellFills;
+      const expectedGenAtSubmit = effectivePosForSubmit.positionGeneration ?? expectedPosGen;
+      const signalSeqAtSubmit = effectivePosForSubmit.priceObsSeq;
       const context: AutopilotSubmitContext = {
         capability: AUTOPILOT_SUBMIT_CAPABILITY,
         account,
         day,
         signalKey,
         intent,
-        assetKind: currentPos.kind,
+        assetKind: effectivePosForSubmit.kind,
         policy: cfg.policy,
         expectedPolicyRevision: plannedRevision,
         managedSellCap: rawAutopilotOwnerQty,
@@ -4514,6 +4635,8 @@ export class PaperAutopilot {
         exchangeNotice: this.effectiveNoticeFor(day),
         bestBid1: plan.bestBid1,
         bestMidPrice: plan.bestMidPrice,
+        expectedPositionGeneration: expectedGenAtSubmit,
+        signalPriceObsSeq: signalSeqAtSubmit,
         onRiskHalted: () => this.onRiskHalt(),
         onUnknownOrder: () => this.haltInternal('unknown_order', '매도 처리 중 응답 불명 주문이 발생했습니다.'),
         onLossLatched: () =>
@@ -4536,6 +4659,33 @@ export class PaperAutopilot {
           }
           if (intent !== 'protective_exit' && this.wsMode !== 'live_ws') {
             throw new KisNotSent('방어 모드 전환으로 일반 지정가 청산을 중단했습니다.');
+          }
+          // R8 Blocker 2 (dispatch-recovery): 브로커 HTTP 전송 직전 최신 포지션·세대·회복 가격 재확인
+          const dispatchPos = this.store.autopilotPosition(account, code);
+          if (
+            !dispatchPos ||
+            !dispatchPos.managedByAutopilot ||
+            dispatchPos.qty <= 0 ||
+            (dispatchPos.managedQty ?? 0) <= 0
+          ) {
+            throw new KisNotSent('전송 직전 자율 관리 보유 포지션이 청산·해제되어 매도를 취소합니다.');
+          }
+          if (
+            expectedGenAtSubmit !== undefined &&
+            dispatchPos.positionGeneration !== expectedGenAtSubmit
+          ) {
+            throw new KisNotSent('전송 직전 포지션 세대가 변경되어 이전 세대의 매도를 취소합니다.');
+          }
+          if (
+            intent === 'protective_exit' &&
+            signalSeqAtSubmit !== undefined &&
+            (dispatchPos.priceObsSeq ?? 0) > signalSeqAtSubmit &&
+            dispatchPos.currentPrice !== null &&
+            dispatchPos.currentPrice > dispatchPos.effectiveStopPrice
+          ) {
+            throw new KisNotSent(
+              `전송 직전 최신 관측가(${dispatchPos.currentPrice}원)가 유효 손절선(${dispatchPos.effectiveStopPrice}원) 위로 회복되어 보호매도를 취소합니다.`,
+            );
           }
         },
         undefined,
@@ -5212,6 +5362,7 @@ export class PaperAutopilot {
           quote: KisQuote;
           capturedPreQuoteSeq: number;
           capturedGeneration: number | undefined;
+          supersededUseLatestPos?: boolean;
         }
       >();
       for (const ownerRow of postReconcileManagedOwners) {
@@ -5253,6 +5404,7 @@ export class PaperAutopilot {
           quote,
           capturedPreQuoteSeq,
           capturedGeneration,
+          supersededUseLatestPos: false,
         });
       }
 
@@ -5262,6 +5414,192 @@ export class PaperAutopilot {
 
       if (blockReasons.length > 0) {
         return finalizeBlocked(blockReasons);
+      }
+
+      // R8 Blocker 1 (newly-fallen vs rising-price vs same-ms):
+      // 기동 시세 확보 도중 원장 대조 등으로 priceObsSeq/세대가 변경된 종목을 커밋 전에 정밀 분기·해소한다.
+      // 1) quoteObsMs < posObsMs (rising-price): 원장(latestPos)이 명백히 최신이므로 재조회 없이 latestPos 유지.
+      // 2) quoteObsMs === posObsMs && latestPos.currentPrice !== quote.price (same-ms): 원장이 후행 커밋되었으므로 latestPos 유지.
+      // 3) quoteObsMs > posObsMs 또는 세대 변경 (newly-fallen): 조용히 버리지 않고 최대 2회 최신 REST 시세를 재조회하여
+      //    최신 가격 저장·손절 평가까지 완결하며, 2회 모두 경합 미해소 시 Fail-Closed(disarmed) 차단한다!
+      for (const ownerRow of postReconcileManagedOwners) {
+        const entry = freshQuotesByCode.get(ownerRow.code);
+        if (!entry) continue;
+        const latestPos = this.store.autopilotPosition(account, ownerRow.code);
+        if (
+          !latestPos ||
+          !latestPos.managedByAutopilot ||
+          latestPos.qty <= 0 ||
+          (latestPos.managedQty ?? 0) <= 0
+        ) {
+          continue;
+        }
+        const genChanged =
+          entry.capturedGeneration !== undefined &&
+          latestPos.positionGeneration !== entry.capturedGeneration;
+        const seqAdvanced = (latestPos.priceObsSeq ?? 0) > entry.capturedPreQuoteSeq;
+        if (!seqAdvanced && !genChanged) {
+          continue;
+        }
+
+        const quoteObsMs = this.getQuoteObservedAtMs(entry.quote);
+        const posObsMs = this.getPositionObservedAtMs(latestPos);
+        if (!genChanged && Number.isFinite(posObsMs) && quoteObsMs < posObsMs) {
+          freshQuotesByCode.set(ownerRow.code, { ...entry, supersededUseLatestPos: true });
+          continue;
+        }
+        if (!genChanged && Number.isFinite(posObsMs) && quoteObsMs === posObsMs) {
+          if (latestPos.currentPrice !== null && latestPos.currentPrice !== entry.quote.price) {
+            freshQuotesByCode.set(ownerRow.code, { ...entry, supersededUseLatestPos: true });
+          } else {
+            freshQuotesByCode.set(ownerRow.code, {
+              ...entry,
+              capturedPreQuoteSeq: latestPos.priceObsSeq ?? 0,
+              capturedGeneration: latestPos.positionGeneration,
+              supersededUseLatestPos: false,
+            });
+          }
+          continue;
+        }
+
+        let resolvedRace = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const cancelBeforeRetry = getCancellationReason();
+          if (cancelBeforeRetry) {
+            return finalizeCancelled(cancelBeforeRetry);
+          }
+          const retryNowMs = this.now();
+          const retryDay = seoulDay(retryNowMs);
+          const retryCal = checkCalendarFreshness(retryDay);
+          if (retryDay !== currentDay || !retryCal.fresh) {
+            blockReasons.push(
+              `GATE_7_CALENDAR_STALE: 시세 경합 재조회 중 거래일 변경 또는 달력 스냅샷 미검증 상태입니다(${retryDay}).`,
+            );
+            return finalizeBlocked(blockReasons);
+          }
+          if (!this.isWithinRegularSession(currentDay, retryNowMs)) {
+            blockReasons.push(
+              `GATE_7_OUTSIDE_REGULAR_SESSION: 시세 경합 재조회 중 정규장 거래 시간을 벗어났습니다(${currentDay}).`,
+            );
+            return finalizeBlocked(blockReasons);
+          }
+          if (this.kis.isCircuitBreakerActive()) {
+            blockReasons.push(
+              'GATE_5_CIRCUIT_BREAKER_ACTIVE: 시세 경합 재조회 중 KIS 서킷브레이커가 발동했습니다.',
+            );
+            return finalizeBlocked(blockReasons);
+          }
+
+          const retryPrePos = this.store.autopilotPosition(account, ownerRow.code);
+          if (
+            !retryPrePos ||
+            !retryPrePos.managedByAutopilot ||
+            retryPrePos.qty <= 0 ||
+            (retryPrePos.managedQty ?? 0) <= 0
+          ) {
+            break;
+          }
+          const retryPreSeq = retryPrePos.priceObsSeq ?? 0;
+          const retryGen = retryPrePos.positionGeneration;
+
+          let retryQuote: KisQuote;
+          try {
+            retryQuote = await this.kis.quote(ownerRow.code, 'identified');
+          } catch (err) {
+            const cancelOnErr = getCancellationReason();
+            if (cancelOnErr) {
+              return finalizeCancelled(cancelOnErr);
+            }
+            const msg = err instanceof Error ? err.message : '경합 해소 시세 재조회 실패';
+            blockReasons.push(`GATE_7_SYMBOL_QUOTE_UNAVAILABLE (${ownerRow.code}): ${msg}`);
+            return finalizeBlocked(blockReasons);
+          }
+          const cancelAfterRetry = getCancellationReason();
+          if (cancelAfterRetry) {
+            return finalizeCancelled(cancelAfterRetry);
+          }
+          const retryReceivedMs = Date.parse(retryQuote.receivedAt);
+          const retryAgeMs = this.now() - retryReceivedMs;
+          if (
+            !Number.isFinite(retryReceivedMs) ||
+            retryAgeMs < -1_000 ||
+            retryAgeMs > 15_000 ||
+            retryQuote.price <= 0 ||
+            retryQuote.stopped ||
+            retryQuote.liquidation === true
+          ) {
+            blockReasons.push(
+              `GATE_7_SYMBOL_QUOTE_STALE_OR_STOPPED (${ownerRow.code}): 경합 해소 시세 재조회 결과가 유효하지 않습니다(stopped=${String(retryQuote.stopped)}, ageMs=${Math.round(retryAgeMs)}).`,
+            );
+            return finalizeBlocked(blockReasons);
+          }
+
+          const afterRetryPos = this.store.autopilotPosition(account, ownerRow.code);
+          if (
+            !afterRetryPos ||
+            !afterRetryPos.managedByAutopilot ||
+            afterRetryPos.qty <= 0 ||
+            (afterRetryPos.managedQty ?? 0) <= 0
+          ) {
+            break;
+          }
+          const afterRetryObsMs = this.getPositionObservedAtMs(afterRetryPos);
+          const afterRetryGenSame = afterRetryPos.positionGeneration === retryGen;
+          const afterRetrySeqSame = (afterRetryPos.priceObsSeq ?? 0) === retryPreSeq;
+
+          if (afterRetryGenSame && Number.isFinite(afterRetryObsMs) && retryReceivedMs < afterRetryObsMs) {
+            freshQuotesByCode.set(ownerRow.code, {
+              quote: retryQuote,
+              capturedPreQuoteSeq: afterRetryPos.priceObsSeq ?? 0,
+              capturedGeneration: afterRetryPos.positionGeneration,
+              supersededUseLatestPos: true,
+            });
+            resolvedRace = true;
+            break;
+          }
+          if (afterRetryGenSame && afterRetrySeqSame) {
+            freshQuotesByCode.set(ownerRow.code, {
+              quote: retryQuote,
+              capturedPreQuoteSeq: retryPreSeq,
+              capturedGeneration: retryGen,
+              supersededUseLatestPos: false,
+            });
+            resolvedRace = true;
+            break;
+          }
+          if (
+            afterRetryGenSame &&
+            !afterRetrySeqSame &&
+            Number.isFinite(afterRetryObsMs) &&
+            retryReceivedMs === afterRetryObsMs &&
+            afterRetryPos.currentPrice !== null &&
+            afterRetryPos.currentPrice !== retryQuote.price
+          ) {
+            freshQuotesByCode.set(ownerRow.code, {
+              quote: retryQuote,
+              capturedPreQuoteSeq: afterRetryPos.priceObsSeq ?? 0,
+              capturedGeneration: afterRetryPos.positionGeneration,
+              supersededUseLatestPos: true,
+            });
+            resolvedRace = true;
+            break;
+          }
+        }
+
+        if (!resolvedRace) {
+          const checkStillManaged = this.store.autopilotPosition(account, ownerRow.code);
+          if (
+            checkStillManaged &&
+            checkStillManaged.managedByAutopilot &&
+            checkStillManaged.qty > 0 &&
+            (checkStillManaged.managedQty ?? 0) > 0
+          ) {
+            blockReasons.push(
+              `GATE_7_SYMBOL_QUOTE_RACE_UNRESOLVED (${ownerRow.code}): 기동 시세 조회와 원장 대조 경합이 반복되어 최신 시세 선후를 확정할 수 없어 보호 재개를 차단했습니다.`,
+            );
+            return finalizeBlocked(blockReasons);
+          }
+        }
       }
 
       const preCommitCancel = getCancellationReason();
@@ -5510,15 +5848,38 @@ export class PaperAutopilot {
               continue;
             }
             const quoteEntry = freshQuotesByCode.get(pos.code);
-            if (!quoteEntry) continue;
+            if (!quoteEntry || quoteEntry.supersededUseLatestPos) continue;
             const { quote: freshQuote, capturedPreQuoteSeq, capturedGeneration } = quoteEntry;
             const quoteObsMs = this.getQuoteObservedAtMs(freshQuote);
             const posObsMs = this.getPositionObservedAtMs(pos);
-            if (
-              (pos.priceObsSeq ?? 0) > capturedPreQuoteSeq ||
-              (capturedGeneration !== undefined && pos.positionGeneration !== capturedGeneration) ||
-              (Number.isFinite(posObsMs) && quoteObsMs < posObsMs)
-            ) {
+            const genMismatch =
+              capturedGeneration !== undefined && pos.positionGeneration !== capturedGeneration;
+            const seqMoved = (pos.priceObsSeq ?? 0) > capturedPreQuoteSeq;
+            if (genMismatch || seqMoved) {
+              if (
+                !genMismatch &&
+                Number.isFinite(posObsMs) &&
+                (quoteObsMs < posObsMs ||
+                  (quoteObsMs === posObsMs &&
+                    pos.currentPrice !== null &&
+                    pos.currentPrice !== freshQuote.price))
+              ) {
+                continue;
+              }
+              if (
+                !genMismatch &&
+                Number.isFinite(posObsMs) &&
+                quoteObsMs === posObsMs &&
+                pos.currentPrice === freshQuote.price
+              ) {
+                // 동일 밀리초·동일 가격 대조는 가격 충돌이 없으므로 아래 업데이트 진행 허용
+              } else {
+                txGateReasons.push(
+                  `GATE_7_SYMBOL_QUOTE_RACE_UNRESOLVED (${pos.code}): 커밋 직전 시세·원장 순번 경합이 감지되어 보호 재개를 차단했습니다.`,
+                );
+                return;
+              }
+            } else if (Number.isFinite(posObsMs) && quoteObsMs < posObsMs) {
               continue;
             }
             const savedStartupPos = this.store.updateExistingAutopilotPositionMarketState({
@@ -5526,7 +5887,7 @@ export class PaperAutopilot {
               code: pos.code,
               checkGeneration: capturedGeneration !== undefined,
               expectedGeneration: capturedGeneration,
-              expectedMaxPriceObsSeq: capturedPreQuoteSeq,
+              expectedMaxPriceObsSeq: pos.priceObsSeq ?? capturedPreQuoteSeq,
               requireManaged: true,
               computeNext: (latestDbPos) => {
                 const computed = this.computePositionState({
