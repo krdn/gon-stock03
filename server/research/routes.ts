@@ -25,8 +25,11 @@ import type {
   StrategyGenomeV1,
 } from '../../shared/quant/types.ts';
 import {
+  getStoreDbIdentity,
   lookupGenomeAblationColdReadOnly,
+  registerStoreDbIdentity,
   saveGenomeAblationAtomicCas,
+  type AsyncDbWriteRetryOptions,
   type AtomicAblationCasResult,
 } from './ablation-db.ts';
 import { ArenaEngine } from './arena-engine.ts';
@@ -151,8 +154,12 @@ export interface ResearchMountOptions {
     kind: ComputeTaskKind;
     options: WorkerOptions;
   }) => void;
-  beforeAblationCasCommit?: (genomeId: string) => void;
+  beforeAblationCasCommit?: (genomeId: string) => void | Promise<void>;
   onAblationCasResult?: (info: { genomeId: string } & AtomicAblationCasResult) => void;
+  /** 테스트·튜닝용 비차단 SQLite 쓰기 잠금 재시도 옵션(기본 1500ms). */
+  dbWriteRetry?: AsyncDbWriteRetryOptions;
+  /** 테스트·관측용: Ablation 슬라이스 준비 직전 콜백(admission 전 미호출 검증용). */
+  onAblationPrepareSlice?: (genomeId: string) => void;
   eagerInit?: boolean;
 }
 
@@ -352,6 +359,8 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     queuedOrphanGraceMs: options.queuedOrphanGraceMs,
     now: options.now,
   });
+  // 초기 파일 기반 DB의 기준 dev/ino 식별자를 기록해 재오픈 시 교체·삭제를 탐지한다.
+  registerStoreDbIdentity(store);
 
   const runner = new ResearchRunner({
     store,
@@ -684,6 +693,7 @@ export function createResearchMount(
 
           const coldLookup = lookupGenomeAblationColdReadOnly({
             researchDbPath: resolvedResearchDbPath,
+            workspaceDbPath: wsPath,
             genomeId,
             seedsDir: mergedOptions.seedsDir,
           });
@@ -935,6 +945,7 @@ export function createResearchMount(
               runId,
               genomeId: body.genomeId,
               computePool: svc.computePool,
+              dbWriteRetry: mergedOptions.dbWriteRetry,
             });
             sendJson(res, 200, { candidate });
             return;
@@ -1060,24 +1071,7 @@ export function createResearchMount(
             return;
           }
 
-          const synth = loadSyntheticBenchmarkDataset().universe!;
-          const availCodes = new Set(synth.assets.map((a) => a.code));
-          const requiredCodes = collectRequiredGenomeCodes(rec.genome);
-          const missingCodes = requiredCodes.filter((c) => !availCodes.has(c));
-          if (missingCodes.length > 0) {
-            throw new ResearchHttpError(
-              422,
-              'DATASET_UNIVERSE_MISMATCH',
-              `미채점 게놈(${genomeId})의 대상 종목(${missingCodes.join(', ')})이 기본 합성 벤치마크 유니버스에 포함되어 있지 않습니다.`,
-              {
-                errorCode: 'DATASET_UNIVERSE_MISMATCH',
-                genomeId,
-                missingCodes,
-              },
-            );
-          }
-
-          // running 레지스트리 상한 검사 (풀 총 수용량 초과 시 running/failed 미오염 즉시 503 거절)
+          // running 레지스트리 상한 및 풀 선행 permit 확보를 데이터셋/슬라이스 준비보다 먼저 수행
           const maxRunningJobs = svc.computePool.getTotalCapacity();
           if (countRunningAblationJobs(svc.ablationJobs) >= maxRunningJobs) {
             throw new ComputePoolOverloadedError(
@@ -1086,31 +1080,57 @@ export function createResearchMount(
             );
           }
 
-          const totalBars = synth.dates.length;
-          const holdoutBars = Math.max(25, Math.floor(totalBars * 0.2));
-          const holdoutStart = totalBars - holdoutBars;
-          const warmup = Math.max(
-            genomeWarmup(rec.genome),
-            genomeWarmup({ ...rec.genome, risk: DEFAULT_MANUAL_PRESET_RISK }),
-          );
-          const prefix = Math.max(0, holdoutStart - warmup - 1);
-          const slice = sliceUniverseByIndex(synth, prefix, totalBars);
-          const nCum = Math.max(1, svc.store.countCumulativeTrials());
+          const acquired = svc.computePool.tryAcquirePermit();
+          if (!acquired.acquired) {
+            throw acquired.error;
+          }
+          const permit = acquired.permit;
 
-          // 풀 admission 성공이 확정된 작업만 running 레지스트리에 게시
-          const submitted = svc.computePool.trySubmitAblation({
-            genomeId: rec.genomeId,
-            genome: rec.genome,
-            universe: slice,
-            initialCapital: ABLATION_INITIAL_CAPITAL,
-            seed: `ablation-view::${rec.genomeId}`,
-            bootstrapB: 50,
-            nBudget: 1,
-            nCumulative: nCum,
-            evalStartIndex: holdoutStart - prefix,
-          });
-          if (!submitted.accepted) {
-            throw submitted.error;
+          let submitted: { taskId: string; promise: ReturnType<ResearchComputePool['runAblation']> };
+          try {
+            mergedOptions.onAblationPrepareSlice?.(rec.genomeId);
+            const synth = loadSyntheticBenchmarkDataset().universe!;
+            const availCodes = new Set(synth.assets.map((a) => a.code));
+            const requiredCodes = collectRequiredGenomeCodes(rec.genome);
+            const missingCodes = requiredCodes.filter((c) => !availCodes.has(c));
+            if (missingCodes.length > 0) {
+              throw new ResearchHttpError(
+                422,
+                'DATASET_UNIVERSE_MISMATCH',
+                `미채점 게놈(${genomeId})의 대상 종목(${missingCodes.join(', ')})이 기본 합성 벤치마크 유니버스에 포함되어 있지 않습니다.`,
+                {
+                  errorCode: 'DATASET_UNIVERSE_MISMATCH',
+                  genomeId,
+                  missingCodes,
+                },
+              );
+            }
+
+            const totalBars = synth.dates.length;
+            const holdoutBars = Math.max(25, Math.floor(totalBars * 0.2));
+            const holdoutStart = totalBars - holdoutBars;
+            const warmup = Math.max(
+              genomeWarmup(rec.genome),
+              genomeWarmup({ ...rec.genome, risk: DEFAULT_MANUAL_PRESET_RISK }),
+            );
+            const prefix = Math.max(0, holdoutStart - warmup - 1);
+            const slice = sliceUniverseByIndex(synth, prefix, totalBars);
+            const nCum = Math.max(1, svc.store.countCumulativeTrials());
+
+            submitted = svc.computePool.submitAblationWithPermit(permit, {
+              genomeId: rec.genomeId,
+              genome: rec.genome,
+              universe: slice,
+              initialCapital: ABLATION_INITIAL_CAPITAL,
+              seed: `ablation-view::${rec.genomeId}`,
+              bootstrapB: 50,
+              nBudget: 1,
+              nCumulative: nCum,
+              evalStartIndex: holdoutStart - prefix,
+            });
+          } catch (prepErr) {
+            permit.release();
+            throw prepErr;
           }
 
           const jobId = `abl-${randomUUID()}`;
@@ -1122,13 +1142,15 @@ export function createResearchMount(
           });
 
           void submitted.promise
-            .then((computed) => {
-              // 메인 스레드 전용 원자적 SQL CAS (`BEGIN IMMEDIATE` + `WHERE genome_id = ? AND ablation_json IS NULL`)
+            .then(async (computed) => {
+              // 메인 스레드 전용 비차단 async SQL CAS (`PRAGMA busy_timeout = 0` + `BEGIN IMMEDIATE` + `WHERE ablation_json IS NULL`)
               if (!svc.store.isClosed()) {
-                const casResult = saveGenomeAblationAtomicCas({
+                const casResult = await saveGenomeAblationAtomicCas({
                   store: svc.store,
                   genomeId: rec.genomeId,
                   ablation: computed.ablation,
+                  expectedIdentity: getStoreDbIdentity(svc.store),
+                  retry: mergedOptions.dbWriteRetry,
                   beforeCommitHook: mergedOptions.beforeAblationCasCommit,
                 });
                 mergedOptions.onAblationCasResult?.({
@@ -1142,7 +1164,7 @@ export function createResearchMount(
               }
             })
             .catch((err: unknown) => {
-              // 워커 예외·타임아웃·OOM 비정상 종료·큐 타임아웃 시 DB 부분 쓰기 0건 유지 후 failed 전이
+              // 워커 예외·타임아웃·OOM 비정상 종료·큐 타임아웃·DB_BUSY·DB 식별자 불일치 시 DB 부분 쓰기 0건 및 failed 전이
               if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
                 const errorCode =
                   err instanceof ResearchHttpError ? err.code : 'ABLATION_COMPUTE_FAILED';

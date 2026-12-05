@@ -7,7 +7,6 @@
  * - 평가 직전 및 DB 영속화 직전 두 시점 모두 `getRiskHalted()`를 Fail-Closed로 재검사한다.
  */
 import { randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { toLegacyProjection, validateStrategyGenome } from '../../shared/quant/genome.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
 import { evaluateSimulation } from '../../shared/quant/metrics.ts';
@@ -23,6 +22,12 @@ import type {
   StrategyGenomeV1,
   WalkForwardReport,
 } from '../../shared/quant/types.ts';
+import {
+  getStoreDbIdentity,
+  runVerifiedImmediateWriteTx,
+  type AsyncDbWriteRetryOptions,
+  type DbFileIdentity,
+} from './ablation-db.ts';
 import { ResearchComputePool } from './compute-pool.ts';
 import {
   deriveServerRawExecutionBasis,
@@ -51,6 +56,9 @@ const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'genomeId',
   'computePool',
   'beforePersistHook',
+  'dbWriteRetry',
+  'expectedDbIdentity',
+  'onPrepareDataset',
 ]);
 
 function assertPromotionNotHalted(getRiskHalted: (barIndex?: number) => unknown): void {
@@ -135,6 +143,12 @@ export interface CreateCandidateOptions {
   computePool?: ResearchComputePool;
   /** 테스트 전용: 워커 평가 완료 직후·저장 트랜잭션 진입 직전 호출 훅. */
   beforePersistHook?: (attempt: number) => void | Promise<void>;
+  /** 비차단 SQLite 쓰기 잠금 재시도 옵션(기본 1500ms). */
+  dbWriteRetry?: AsyncDbWriteRetryOptions;
+  /** 파일 기반 DB 식별자 기준값(생략 시 store 기준 자동 조회). */
+  expectedDbIdentity?: DbFileIdentity | null;
+  /** 테스트·관측용: 데이터셋 로드/슬라이스 준비 직전 콜백(admission 전 미호출 검증용). */
+  onPrepareDataset?: () => void;
 }
 
 /**
@@ -222,87 +236,114 @@ export async function evaluateAndCreateCandidate(
     );
   }
 
-  // 데이터셋 재로드(캐시 우회) 및 불변 datasetSha 일치 Fail-Closed 검증
+  // 선행 풀 용량 예약(permit)을 데이터셋 재로드·해시·슬라이스 준비보다 먼저 수행한다.
+  // 포화 시 무거운 데이터셋 준비를 생략하고 즉시 503 QUEUE_FULL을 반환한다.
+  const ownedPool = options.computePool ? null : new ResearchComputePool();
+  const activePool = options.computePool ?? ownedPool!;
+  const acquired = activePool.tryAcquirePermit();
+  if (!acquired.acquired) {
+    if (ownedPool) {
+      await ownedPool.dispose();
+    }
+    throw acquired.error;
+  }
+  const permit = acquired.permit;
+
   const workspaceDbPath = options.getWorkspaceDbPath();
-  const loadedDataset = loadResearchDatasetById(run.datasetId, workspaceDbPath, {
-    bypassCache: true,
-  });
-  if (!loadedDataset.universe || loadedDataset.summary.datasetSha !== expectedDatasetSha) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SHA_MISMATCH',
-      `재로드된 데이터셋 해시(${String(loadedDataset.summary.datasetSha)})가 라운드 실행 시점 해시(${expectedDatasetSha})와 일치하지 않습니다.`,
-      {
-        expectedDatasetSha,
-        actualDatasetSha: loadedDataset.summary.datasetSha,
-      },
-    );
-  }
-
-  let verifiedUniverseSha: string;
-  try {
-    verifiedUniverseSha = computeUniverseDatasetSha(loadedDataset.universe);
-  } catch (err) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SHA_MISMATCH',
-      `유니버스 해시 재검증 실패: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (verifiedUniverseSha !== expectedDatasetSha) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SHA_MISMATCH',
-      `유니버스 실데이터 해시(${verifiedUniverseSha})가 라운드 해시(${expectedDatasetSha})와 불일치합니다.`,
-    );
-  }
-
-  const universe = loadedDataset.universe;
-  const datasetKind = universe.datasetKind;
-  const tradingDays = universe.dates.length;
-  const holdoutDays = Math.max(25, Math.floor(tradingDays * 0.2));
-  const trainDays = Math.max(0, tradingDays - holdoutDays);
-
-  if (
-    datasetKind !== run.summary.datasetKind ||
-    tradingDays !== run.summary.tradingDays ||
-    trainDays !== run.summary.trainDays ||
-    holdoutDays !== run.summary.holdoutDays
-  ) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SPLIT_MISMATCH',
-      '재로드된 데이터셋의 거래일·분할 경계가 완료 라운드 요약과 일치하지 않습니다.',
-    );
-  }
-
-  // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 격리 워커에서 도출
-  const devUniverse = sliceUniverseByIndex(universe, 0, trainDays);
   const nBudget = Math.max(1, run.summary.nBudget);
   const initialTotalTrials = options.store.countCumulativeTrials();
   const initialNCumulative = Math.max(nBudget, initialTotalTrials);
 
-  const ownedPool = options.computePool ? null : new ResearchComputePool();
-  const activePool = options.computePool ?? ownedPool!;
+  let universe;
+  let datasetKind;
+  let tradingDays: number;
+  let holdoutDays: number;
+  let trainDays: number;
   let devSim1x: SimulationResult;
   let workerEvalMetrics: EvaluationResult;
   let evalTrades: ExecutionTradeRef[];
   let wfoReport: WalkForwardReport;
   let stress2xTotalReturnPct: number;
+
   try {
-    const computed = await activePool.runPromotionEval({
-      devUniverse,
-      genome: immutableGenome,
-      initialCapital: PROMOTION_INITIAL_CAPITAL,
-      nBudget,
-      nCumulative: initialNCumulative,
-    });
+    let submittedPromise: ReturnType<ResearchComputePool['runPromotionEval']>;
+    try {
+      options.onPrepareDataset?.();
+      // 데이터셋 재로드(캐시 우회) 및 불변 datasetSha 일치 Fail-Closed 검증
+      const loadedDataset = loadResearchDatasetById(run.datasetId, workspaceDbPath, {
+        bypassCache: true,
+      });
+      if (!loadedDataset.universe || loadedDataset.summary.datasetSha !== expectedDatasetSha) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SHA_MISMATCH',
+          `재로드된 데이터셋 해시(${String(loadedDataset.summary.datasetSha)})가 라운드 실행 시점 해시(${expectedDatasetSha})와 일치하지 않습니다.`,
+          {
+            expectedDatasetSha,
+            actualDatasetSha: loadedDataset.summary.datasetSha,
+          },
+        );
+      }
+
+      let verifiedUniverseSha: string;
+      try {
+        verifiedUniverseSha = computeUniverseDatasetSha(loadedDataset.universe);
+      } catch (err) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SHA_MISMATCH',
+          `유니버스 해시 재검증 실패: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (verifiedUniverseSha !== expectedDatasetSha) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SHA_MISMATCH',
+          `유니버스 실데이터 해시(${verifiedUniverseSha})가 라운드 해시(${expectedDatasetSha})와 불일치합니다.`,
+        );
+      }
+
+      universe = loadedDataset.universe;
+      datasetKind = universe.datasetKind;
+      tradingDays = universe.dates.length;
+      holdoutDays = Math.max(25, Math.floor(tradingDays * 0.2));
+      trainDays = Math.max(0, tradingDays - holdoutDays);
+
+      if (
+        datasetKind !== run.summary.datasetKind ||
+        tradingDays !== run.summary.tradingDays ||
+        trainDays !== run.summary.trainDays ||
+        holdoutDays !== run.summary.holdoutDays
+      ) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SPLIT_MISMATCH',
+          '재로드된 데이터셋의 거래일·분할 경계가 완료 라운드 요약과 일치하지 않습니다.',
+        );
+      }
+
+      // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 격리 워커에서 도출
+      const devUniverse = sliceUniverseByIndex(universe, 0, trainDays);
+      submittedPromise = activePool.submitPromotionEvalWithPermit(permit, {
+        devUniverse,
+        genome: immutableGenome,
+        initialCapital: PROMOTION_INITIAL_CAPITAL,
+        nBudget,
+        nCumulative: initialNCumulative,
+      }).promise;
+    } catch (prepErr) {
+      permit.release();
+      throw prepErr;
+    }
+
+    const computed = await submittedPromise;
     devSim1x = computed.devSim1x;
     workerEvalMetrics = computed.evalMetrics;
     evalTrades = computed.evalTrades;
     wfoReport = computed.wfoReport;
     stress2xTotalReturnPct = computed.stress2xTotalReturnPct;
   } finally {
+    permit.release();
     if (ownedPool) {
       await ownedPool.dispose();
     }
@@ -462,12 +503,19 @@ export async function evaluateAndCreateCandidate(
       return options.store.insertCandidate(candidate);
     }
 
-    const db = new DatabaseSync(dbPath);
-    try {
-      db.exec('PRAGMA busy_timeout = 5000;');
-      db.exec('PRAGMA foreign_keys = ON;');
-      db.exec('BEGIN IMMEDIATE;');
-      try {
+    const expectedIdentity =
+      options.expectedDbIdentity !== undefined
+        ? options.expectedDbIdentity
+        : getStoreDbIdentity(options.store);
+
+    const txOutcome = await runVerifiedImmediateWriteTx<
+      { kind: 'committed' } | { kind: 'drift'; lockedTotalTrials: number }
+    >({
+      dbPath,
+      workspaceDbPath: options.store.workspaceDbPath,
+      expectedIdentity,
+      retry: options.dbWriteRetry,
+      execute: (db) => {
         // 쓰기 잠금 획득 후 최종 HALT 재검사 및 누적 시행 수 원자적 검증
         assertPromotionNotHalted(options.getRiskHalted);
         const lockedRow = db
@@ -475,9 +523,10 @@ export async function evaluateAndCreateCandidate(
           .get() as { cnt: unknown };
         const lockedTotalTrials = Number(lockedRow.cnt ?? 0);
         if (Math.max(nBudget, lockedTotalTrials) !== effectiveNCumulative) {
-          db.exec('ROLLBACK;');
-          lastObservedTrials = lockedTotalTrials;
-          continue;
+          return {
+            commit: false,
+            value: { kind: 'drift', lockedTotalTrials },
+          };
         }
 
         db.prepare(
@@ -498,17 +547,13 @@ export async function evaluateAndCreateCandidate(
           JSON.stringify(candidate.evidence),
           candidate.createdAt,
         );
-        db.exec('COMMIT;');
-      } catch (err) {
-        try {
-          db.exec('ROLLBACK;');
-        } catch {
-          // 롤백 이중 예외 무시
-        }
-        throw err;
-      }
-    } finally {
-      db.close();
+        return { commit: true, value: { kind: 'committed' } };
+      },
+    });
+
+    if (txOutcome.kind === 'drift') {
+      lastObservedTrials = txOutcome.lockedTotalTrials;
+      continue;
     }
 
     return options.store.getCandidate(candidate.id)!;

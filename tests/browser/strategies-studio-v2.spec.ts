@@ -1836,3 +1836,210 @@ test('시나리오 15 (R2 m2): 60초 절대 마감 타이머가 응답 지연 �
     await fixture.dispose();
   }
 });
+
+
+test('시나리오 16 (R3-m3-1): A 수동 계산 중 B 게놈 전환 후 늦은 A 취소 응답이 도착해도 B의 60초 마감 타이머가 보존되어 POLL_TIMEOUT이 발동한다', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseHungA: () => void = () => {};
+  let releaseHungB: () => void = () => {};
+  let genomeAId = '';
+  let genomeBId = '';
+  let getCountA = 0;
+
+  try {
+    await page.clock.install();
+
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const log: Array<{ method: string; url: string; signal: AbortSignal | null }> = [];
+      (window as unknown as Record<string, unknown>).__r3GenLog = log;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (url.includes('/api/research/ablation/')) {
+          log.push({ method, url, signal: init?.signal ?? null });
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    const hungAGate = new Promise<void>(resolve => {
+      releaseHungA = resolve;
+    });
+    const hungBGate = new Promise<void>(resolve => {
+      releaseHungB = resolve;
+    });
+
+    await page.route('**/api/research/ablation/*', async route => {
+      const req = route.request();
+      const gid = decodeURIComponent(req.url().split('/api/research/ablation/')[1]?.split('?')[0] ?? '');
+      if (!genomeAId) {
+        genomeAId = gid;
+      }
+
+      if (gid === genomeAId) {
+        if (req.method() === 'GET') {
+          getCountA += 1;
+          if (getCountA === 1) {
+            await route.fulfill({
+              status: 404,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                code: 'ABLATION_NOT_COMPUTED',
+                error: 'ABLATION_NOT_COMPUTED',
+                status: 'idle',
+                genomeId: gid,
+                message: 'A 미산출',
+              }),
+            });
+            return;
+          }
+          // A 폴링 GET 보류
+          await hungAGate;
+          await route.abort('aborted').catch(() => {});
+          return;
+        }
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({ status: 'running', jobId: 'abl-r3-a', genomeId: gid }),
+        });
+        return;
+      }
+
+      // B 게놈: GET이 무기한 지연되도록 보류 (A의 늦은 finally가 B의 마감 타이머를 지우지 않아야 함)
+      genomeBId = gid;
+      await hungBGate;
+      await route.abort('aborted').catch(() => {});
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
+    await waitWorkbenchReady(page);
+    await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
+
+    // A 수동 계산 시작 -> 폴링 GET 진입까지 대기
+    await page.getByTestId('ablation-compute-btn').click();
+    await expect(page.getByTestId('ablation-running')).toBeVisible({ timeout: 5_000 });
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; url: string }>>).__r3GenLog ?? [];
+          return log.filter(e => e.method === 'GET').length;
+        }),
+        { timeout: 5_000 },
+      )
+      .toBeGreaterThanOrEqual(2);
+
+    // 두 번째 게놈(B)으로 전환 -> A 취소 + B 자동 GET 발행
+    const select = page.getByLabel('Ablation 대상 게놈');
+    const secondValue = await select.locator('option').nth(1).getAttribute('value');
+    expect(secondValue).toBeTruthy();
+    await select.selectOption(secondValue!);
+
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          (bId: string) => {
+            const log = (window as unknown as Record<string, Array<{ method: string; url: string }>>).__r3GenLog ?? [];
+            return log.filter(e => e.method === 'GET' && e.url.includes(bId)).length;
+          },
+          secondValue!,
+        ),
+        { timeout: 5_000 },
+      )
+      .toBeGreaterThanOrEqual(1);
+
+    // A의 늦은 취소 응답 해제(A의 finally가 B의 타이머를 지워버리는 회귀 재현)
+    releaseHungA();
+    await page.waitForTimeout(50);
+
+    // 가상 시계 65초 전진 -> B의 60초 마감 타이머가 보존되어 POLL_TIMEOUT이 발동해야 함
+    await page.clock.fastForward(65_000);
+
+    const failedBanner = page.getByTestId('ablation-failed');
+    await expect(failedBanner).toBeVisible({ timeout: 5_000 });
+    await expect(failedBanner).toContainText('POLL_TIMEOUT');
+    await expect(failedBanner).toContainText('60초');
+
+    const bAborted = await page.evaluate((bId: string) => {
+      const log = (window as unknown as Record<string, Array<{ method: string; url: string; signal: AbortSignal | null }>>).__r3GenLog ?? [];
+      const bGets = log.filter(e => e.method === 'GET' && e.url.includes(bId));
+      const last = bGets[bGets.length - 1];
+      return last?.signal?.aborted ?? false;
+    }, genomeBId || secondValue!);
+    expect(bAborted, '세대 전환 후 B의 마감 타이머가 유지되어 B의 지연 GET이 abort되어야 합니다.').toBe(true);
+  } finally {
+    releaseHungA();
+    releaseHungB();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 17 (R3-m3-2): 최초 자동 GET이 65초 지연되면 60초 절대 마감 타이머가 fetch를 abort하고 POLL_TIMEOUT을 표시한다', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseInitialGet: () => void = () => {};
+
+  try {
+    await page.clock.install();
+
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const log: Array<{ method: string; url: string; signal: AbortSignal | null }> = [];
+      (window as unknown as Record<string, unknown>).__r3InitGetLog = log;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (url.includes('/api/research/ablation/')) {
+          log.push({ method, url, signal: init?.signal ?? null });
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    const initGate = new Promise<void>(resolve => {
+      releaseInitialGet = resolve;
+    });
+
+    await page.route('**/api/research/ablation/*', async route => {
+      await initGate;
+      await route.abort('aborted').catch(() => {});
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
+    await waitWorkbenchReady(page);
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string }>>).__r3InitGetLog ?? [];
+          return log.filter(e => e.method === 'GET').length;
+        }),
+        { timeout: 5_000 },
+      )
+      .toBeGreaterThanOrEqual(1);
+
+    await page.clock.fastForward(65_000);
+
+    const failedBanner = page.getByTestId('ablation-failed');
+    await expect(failedBanner).toBeVisible({ timeout: 5_000 });
+    await expect(failedBanner).toContainText('POLL_TIMEOUT');
+    await expect(failedBanner).toContainText('60초');
+    await expect(page.getByTestId('ablation-retry-btn')).toBeVisible();
+
+    const initAborted = await page.evaluate(() => {
+      const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__r3InitGetLog ?? [];
+      const firstGet = log.find(e => e.method === 'GET');
+      return firstGet?.signal?.aborted ?? false;
+    });
+    expect(initAborted, '최초 자동 GET 65초 지연 시 60초 절대 마감 타이머로 signal.aborted === true가 되어야 합니다.').toBe(true);
+  } finally {
+    releaseInitialGet();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});

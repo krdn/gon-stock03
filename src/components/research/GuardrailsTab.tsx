@@ -3,10 +3,11 @@
  * - `GET /api/research/ablation/:genomeId` 순수 읽기 조회와 `POST /api/research/ablation/:genomeId`
  *   명시적 계산 트리거 계약을 따른다.
  * - 보수적 기본값: 미산출(`404 idle`) 시 자동 CPU 연산을 유발하지 않고 수동 `기여도(Ablation) 계산 실행` 버튼을 표시한다.
- * - 계산 중(`202` 또는 `404 running`)에는 지수 백오프 폴링과 60초 절대 마감 타이머를 병행해
- *   sleep 대기뿐 아니라 응답 지연 중인 `fetch` 요청까지 `AbortController.abort()`로 즉시 중단한다.
- * - 최초 `GET`과 수동 `POST`/폴링 `GET` 모두 단일 `activeControllerRef`·`requestGenRef`로 관리해
- *   언마운트·게놈 전환 시 모든 진행 중 요청과 타이머를 즉시 취소한다.
+ * - 최초 자동 `GET`과 수동 `POST`/폴링 `GET` 모두 요청/세대별 로컬 핸들(`ActiveRequestHandle`)에
+ *   고유 `AbortController`와 60초 절대 마감 타이머를 귀속시켜:
+ *   1) 이전 세대 A의 뒤늦은 `finally`가 새 세대 B의 마감 타이머를 절대 삭제하지 못한다.
+ *   2) 최초 `GET` 및 폴링 `GET`/수동 `POST`가 60초 이상 지연되면 진행 중 `fetch`를 즉시 `abort()`하고 `POLL_TIMEOUT`을 표시한다.
+ *   3) 언마운트·게놈 전환 시 현재 활성 핸들의 요청과 타이머를 즉시 취소한다.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Play, RefreshCw, Shield } from 'lucide-react';
@@ -47,6 +48,19 @@ type AblationViewState =
   | { kind: 'running'; jobId?: string }
   | { kind: 'failed'; jobId?: string; code?: string; message: string }
   | { kind: 'error'; code: string; message: string; missingCodes?: string[] };
+
+/** 요청·세대별 독립 AbortController 및 60초 절대 마감 타이머 핸들. */
+interface ActiveRequestHandle {
+  readonly gen: number;
+  readonly genomeId: string;
+  readonly controller: AbortController;
+  readonly deadlineMs: number;
+  timerId: number | null;
+  timedOut: boolean;
+  jobId: string | undefined;
+  clearTimer(): void;
+  abort(): void;
+}
 
 /** 가드레일 Ablation 탭 속성. */
 export interface GuardrailsTabProps {
@@ -123,104 +137,105 @@ export function GuardrailsTab({
   );
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  // 최초 GET + 수동 POST + 후속 폴링 GET을 단일 AbortController/generation/마감 타이머로 통합 관리
+  // 세대 카운터와 현재 활성 요청 핸들(개별 마감 타이머는 각 핸들 내부에 귀속)
   const requestGenRef = useRef(0);
   const activeGenomeIdRef = useRef(effectiveGenomeId);
   activeGenomeIdRef.current = effectiveGenomeId;
-  const activeControllerRef = useRef<AbortController | null>(null);
-  const deadlineTimerRef = useRef<number | null>(null);
-  const activeJobIdRef = useRef<string | undefined>(undefined);
+  const activeHandleRef = useRef<ActiveRequestHandle | null>(null);
 
-  const clearDeadlineTimer = useCallback(() => {
-    if (deadlineTimerRef.current !== null) {
-      window.clearTimeout(deadlineTimerRef.current);
-      deadlineTimerRef.current = null;
-    }
-  }, []);
-
-  const cancelActiveWork = useCallback(() => {
-    requestGenRef.current += 1;
-    clearDeadlineTimer();
-    activeJobIdRef.current = undefined;
-    const active = activeControllerRef.current;
-    activeControllerRef.current = null;
-    if (active && !active.signal.aborted) {
-      active.abort();
-    }
-  }, [clearDeadlineTimer]);
-
-  const isCurrentRequest = useCallback(
-    (reqGen: number, genomeId: string, signal: AbortSignal): boolean =>
-      !signal.aborted &&
-      reqGen === requestGenRef.current &&
-      activeGenomeIdRef.current === genomeId,
+  const isHandleCurrent = useCallback(
+    (handle: ActiveRequestHandle): boolean =>
+      !handle.controller.signal.aborted &&
+      !handle.timedOut &&
+      handle.gen === requestGenRef.current &&
+      activeGenomeIdRef.current === handle.genomeId,
     [],
   );
 
-  const armAbsoluteDeadline = useCallback(
-    (
-      genomeId: string,
-      reqGen: number,
-      controller: AbortController,
-      deadlineMs: number,
-      onTimeout: () => void,
-    ) => {
-      clearDeadlineTimer();
-      const remainingMs = Math.max(0, deadlineMs - Date.now());
-      deadlineTimerRef.current = window.setTimeout(() => {
-        deadlineTimerRef.current = null;
-        if (reqGen !== requestGenRef.current || activeGenomeIdRef.current !== genomeId) {
+  const cancelActiveHandle = useCallback(() => {
+    requestGenRef.current += 1;
+    const prev = activeHandleRef.current;
+    activeHandleRef.current = null;
+    if (prev) {
+      prev.abort();
+    }
+  }, []);
+
+  /**
+   * 신규 세대 요청 핸들을 생성하고 fetch 시작 전에 60초 절대 마감 타이머를 핸들 자체에 귀속·설정한다.
+   */
+  const createArmedRequestHandle = useCallback(
+    (genomeId: string): ActiveRequestHandle => {
+      cancelActiveHandle();
+      const gen = requestGenRef.current;
+      const controller = new AbortController();
+      const deadlineMs = Date.now() + MAX_ABLATION_POLL_WAIT_MS;
+
+      const handle: ActiveRequestHandle = {
+        gen,
+        genomeId,
+        controller,
+        deadlineMs,
+        timerId: null,
+        timedOut: false,
+        jobId: undefined,
+        clearTimer() {
+          if (handle.timerId !== null) {
+            window.clearTimeout(handle.timerId);
+            handle.timerId = null;
+          }
+        },
+        abort() {
+          handle.clearTimer();
+          if (!handle.controller.signal.aborted) {
+            handle.controller.abort();
+          }
+        },
+      };
+
+      handle.timerId = window.setTimeout(() => {
+        handle.timerId = null;
+        if (handle.gen !== requestGenRef.current || activeGenomeIdRef.current !== handle.genomeId) {
           return;
         }
-        onTimeout();
-        if (!controller.signal.aborted) {
-          controller.abort();
+        handle.timedOut = true;
+        if (!handle.controller.signal.aborted) {
+          handle.controller.abort();
         }
         setViewState({
           kind: 'failed',
-          jobId: activeJobIdRef.current,
+          jobId: handle.jobId,
           code: 'POLL_TIMEOUT',
           message:
             'Ablation 계산 대기 시간 상한(60초)을 초과했습니다. 잠시 후 재조회하거나 다시 계산해 주세요.',
         });
-      }, remainingMs);
+      }, MAX_ABLATION_POLL_WAIT_MS);
+
+      activeHandleRef.current = handle;
+      return handle;
     },
-    [clearDeadlineTimer],
+    [cancelActiveHandle],
   );
 
   const pollUntilReady = useCallback(
-    async (
-      genomeId: string,
-      reqGen: number,
-      controller: AbortController,
-      deadlineMs: number,
-      isTimedOut: () => boolean,
-      onTimeout: () => void,
-      initialJobId?: string,
-    ): Promise<void> => {
+    async (handle: ActiveRequestHandle, initialJobId?: string): Promise<void> => {
       let delayMs = INITIAL_POLL_INTERVAL_MS;
-      activeJobIdRef.current = initialJobId;
+      handle.jobId = initialJobId;
 
-      if (deadlineTimerRef.current === null && !isTimedOut()) {
-        armAbsoluteDeadline(genomeId, reqGen, controller, deadlineMs, onTimeout);
-      }
-
-      if (isCurrentRequest(reqGen, genomeId, controller.signal)) {
-        setViewState({ kind: 'running', jobId: activeJobIdRef.current });
+      if (isHandleCurrent(handle)) {
+        setViewState({ kind: 'running', jobId: handle.jobId });
       }
 
       try {
-        while (isCurrentRequest(reqGen, genomeId, controller.signal) && !isTimedOut()) {
-          const remainingMs = deadlineMs - Date.now();
+        while (isHandleCurrent(handle)) {
+          const remainingMs = handle.deadlineMs - Date.now();
           if (remainingMs <= 0) {
-            onTimeout();
-            if (!controller.signal.aborted) {
-              controller.abort();
-            }
-            if (reqGen === requestGenRef.current && activeGenomeIdRef.current === genomeId) {
+            handle.timedOut = true;
+            handle.abort();
+            if (handle.gen === requestGenRef.current && activeGenomeIdRef.current === handle.genomeId) {
               setViewState({
                 kind: 'failed',
-                jobId: activeJobIdRef.current,
+                jobId: handle.jobId,
                 code: 'POLL_TIMEOUT',
                 message:
                   'Ablation 계산 대기 시간 상한(60초)을 초과했습니다. 잠시 후 재조회하거나 다시 계산해 주세요.',
@@ -230,41 +245,41 @@ export function GuardrailsTab({
           }
 
           try {
-            await sleepAbortable(Math.min(delayMs, remainingMs), controller.signal);
+            await sleepAbortable(Math.min(delayMs, remainingMs), handle.controller.signal);
           } catch (err) {
-            if (isAbortError(err) || controller.signal.aborted || isTimedOut()) {
+            if (isAbortError(err) || handle.controller.signal.aborted || handle.timedOut) {
               return;
             }
             throw err;
           }
 
-          if (!isCurrentRequest(reqGen, genomeId, controller.signal) || isTimedOut()) {
+          if (!isHandleCurrent(handle)) {
             return;
           }
 
           try {
-            const polled = await fetchGenomeAblation(genomeId, controller.signal);
-            if (!isCurrentRequest(reqGen, genomeId, controller.signal) || isTimedOut()) {
+            const polled = await fetchGenomeAblation(handle.genomeId, handle.controller.signal);
+            if (!isHandleCurrent(handle)) {
               return;
             }
 
             if (polled.kind === 'ready') {
-              if (polled.data.genomeId === genomeId) {
+              if (polled.data.genomeId === handle.genomeId) {
                 setViewState({ kind: 'ready', data: polled.data });
               }
               return;
             }
 
             if (polled.kind === 'pending') {
-              activeJobIdRef.current = polled.jobId || activeJobIdRef.current;
-              setViewState({ kind: 'running', jobId: activeJobIdRef.current });
+              handle.jobId = polled.jobId || handle.jobId;
+              setViewState({ kind: 'running', jobId: handle.jobId });
             } else if (polled.status === 'running') {
-              activeJobIdRef.current = polled.jobId || activeJobIdRef.current;
-              setViewState({ kind: 'running', jobId: activeJobIdRef.current });
+              handle.jobId = polled.jobId || handle.jobId;
+              setViewState({ kind: 'running', jobId: handle.jobId });
             } else if (polled.status === 'failed') {
               setViewState({
                 kind: 'failed',
-                jobId: polled.jobId ?? activeJobIdRef.current,
+                jobId: polled.jobId ?? handle.jobId,
                 code: polled.errorCode ?? 'ABLATION_COMPUTE_FAILED',
                 message: polled.message ?? 'Ablation 계산에 실패했습니다. 다시 시도해 주세요.',
               });
@@ -280,11 +295,7 @@ export function GuardrailsTab({
               return;
             }
           } catch (err) {
-            if (
-              isTimedOut() ||
-              !isCurrentRequest(reqGen, genomeId, controller.signal) ||
-              isAbortError(err)
-            ) {
+            if (handle.timedOut || !isHandleCurrent(handle) || isAbortError(err)) {
               return;
             }
             if (!isRetryableResearchPollError(err)) {
@@ -296,41 +307,35 @@ export function GuardrailsTab({
           delayMs = Math.min(MAX_POLL_INTERVAL_MS, Math.round(delayMs * POLL_BACKOFF_FACTOR));
         }
       } finally {
-        clearDeadlineTimer();
+        // 이 세대(handle) 고유의 타이머만 해제하며, 이후 세대(B)의 타이머는 절대 건드리지 않는다.
+        handle.clearTimer();
       }
     },
-    [armAbsoluteDeadline, clearDeadlineTimer, isCurrentRequest],
+    [isHandleCurrent],
   );
 
   const applyInitialOrTriggerResult = useCallback(
-    async (
-      genomeId: string,
-      reqGen: number,
-      controller: AbortController,
-      res: GenomeAblationFetchResult,
-      deadlineMs: number,
-      isTimedOut: () => boolean,
-      onTimeout: () => void,
-    ): Promise<void> => {
-      if (!isCurrentRequest(reqGen, genomeId, controller.signal) || isTimedOut()) {
+    async (handle: ActiveRequestHandle, res: GenomeAblationFetchResult): Promise<void> => {
+      if (!isHandleCurrent(handle)) {
+        handle.clearTimer();
         return;
       }
       if (res.kind === 'ready') {
-        clearDeadlineTimer();
-        if (res.data.genomeId === genomeId) {
+        handle.clearTimer();
+        if (res.data.genomeId === handle.genomeId) {
           setViewState({ kind: 'ready', data: res.data });
         }
         return;
       }
       if (res.kind === 'pending') {
-        await pollUntilReady(genomeId, reqGen, controller, deadlineMs, isTimedOut, onTimeout, res.jobId);
+        await pollUntilReady(handle, res.jobId);
         return;
       }
       if (res.status === 'running') {
-        await pollUntilReady(genomeId, reqGen, controller, deadlineMs, isTimedOut, onTimeout, res.jobId);
+        await pollUntilReady(handle, res.jobId);
         return;
       }
-      clearDeadlineTimer();
+      handle.clearTimer();
       if (res.status === 'failed') {
         setViewState({
           kind: 'failed',
@@ -342,104 +347,59 @@ export function GuardrailsTab({
       }
       setViewState({ kind: 'idle', message: res.message });
     },
-    [clearDeadlineTimer, isCurrentRequest, pollUntilReady],
+    [isHandleCurrent, pollUntilReady],
   );
 
-  // 컴포넌트 언마운트 시 수동 POST/폴링 포함 현재 활성 요청·타이머를 반드시 즉시 취소
+  // 컴포넌트 언마운트 시 현재 활성 요청 핸들(최초 GET·수동 POST·폴링 GET)과 타이머를 즉시 취소
   useEffect(() => {
     return () => {
-      cancelActiveWork();
+      cancelActiveHandle();
     };
-  }, [cancelActiveWork]);
+  }, [cancelActiveHandle]);
 
   useEffect(() => {
-    cancelActiveWork();
-    const reqGen = requestGenRef.current;
-
     if (!effectiveGenomeId) {
+      cancelActiveHandle();
       setViewState({ kind: 'empty' });
       return;
     }
 
-    const controller = new AbortController();
-    activeControllerRef.current = controller;
+    // 최초 자동 GET도 fetch 시작 전에 60초 절대 마감 타이머를 설정
+    const handle = createArmedRequestHandle(effectiveGenomeId);
     setViewState({ kind: 'loading' });
 
-    let timedOut = false;
-    const deadlineMs = Date.now() + MAX_ABLATION_POLL_WAIT_MS;
-    void fetchGenomeAblation(effectiveGenomeId, controller.signal)
-      .then(res =>
-        applyInitialOrTriggerResult(
-          effectiveGenomeId,
-          reqGen,
-          controller,
-          res,
-          deadlineMs,
-          () => timedOut,
-          () => {
-            timedOut = true;
-          },
-        ),
-      )
+    void fetchGenomeAblation(effectiveGenomeId, handle.controller.signal)
+      .then(res => applyInitialOrTriggerResult(handle, res))
       .catch(err => {
-        clearDeadlineTimer();
-        if (
-          timedOut ||
-          !isCurrentRequest(reqGen, effectiveGenomeId, controller.signal) ||
-          isAbortError(err)
-        ) {
+        handle.clearTimer();
+        if (handle.timedOut || !isHandleCurrent(handle) || isAbortError(err)) {
           return;
         }
         setViewState(toErrorViewState(err));
       });
 
     return () => {
-      cancelActiveWork();
+      cancelActiveHandle();
     };
   }, [
     effectiveGenomeId,
     reloadNonce,
     applyInitialOrTriggerResult,
-    cancelActiveWork,
-    clearDeadlineTimer,
-    isCurrentRequest,
+    cancelActiveHandle,
+    createArmedRequestHandle,
+    isHandleCurrent,
   ]);
 
   const handleTriggerAblation = () => {
     if (!effectiveGenomeId) return;
-    cancelActiveWork();
-    const reqGen = requestGenRef.current;
-    const controller = new AbortController();
-    activeControllerRef.current = controller;
+    const handle = createArmedRequestHandle(effectiveGenomeId);
     setViewState({ kind: 'running' });
 
-    let timedOut = false;
-    const deadlineMs = Date.now() + MAX_ABLATION_POLL_WAIT_MS;
-    armAbsoluteDeadline(effectiveGenomeId, reqGen, controller, deadlineMs, () => {
-      timedOut = true;
-    });
-
-    void triggerGenomeAblation(effectiveGenomeId, controller.signal)
-      .then(res =>
-        applyInitialOrTriggerResult(
-          effectiveGenomeId,
-          reqGen,
-          controller,
-          res,
-          deadlineMs,
-          () => timedOut,
-          () => {
-            timedOut = true;
-          },
-        ),
-      )
+    void triggerGenomeAblation(effectiveGenomeId, handle.controller.signal)
+      .then(res => applyInitialOrTriggerResult(handle, res))
       .catch(err => {
-        clearDeadlineTimer();
-        if (
-          timedOut ||
-          !isCurrentRequest(reqGen, effectiveGenomeId, controller.signal) ||
-          isAbortError(err)
-        ) {
+        handle.clearTimer();
+        if (handle.timedOut || !isHandleCurrent(handle) || isAbortError(err)) {
           return;
         }
         setViewState(toErrorViewState(err));

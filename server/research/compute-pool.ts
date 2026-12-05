@@ -2,9 +2,11 @@
  * 연구 API CPU 연산용 경량 격리 워커 풀(`server/research/compute-pool.ts`).
  * - DB 비의존 `worker-options.ts`만 import해 전이 의존성 그래프에 `node:sqlite`·`datasets`·`research-store`가
  *   절대 포함되지 않음을 보장한다.
- * - 동시 실행 상한(`maxConcurrentWorkers`, 기본 2)과 대기 큐 상한(`maxQueueSize`, 기본 16) +
- *   admission 시점 대기 타임아웃(`queueTimeoutMs`)으로 호스트 CPU·메모리 폭주를 원천 차단한다.
- * - one-shot 워커가 결과/오류를 전송하거나 타임아웃되어도 `worker.terminate()` 또는 `exit` 완료 전까지는
+ * - 선행 용량 예약(`tryAcquirePermit` / `submitWithPermit`)으로 포화 시 무거운 데이터셋·슬라이스 준비 전에
+ *   즉시 `503 QUEUE_FULL`로 거절하며, 준비 단계 예외 시 permit 누수 0건을 보장한다.
+ * - `new Worker(...)` 직후 `trackedWorkers`·`activeHandles`·이벤트 핸들러를 최우선 등록해
+ *   `onWorkerSpawned` 예외 시에도 워커를 즉시 `terminate()` 정리(untracked 고아 0건)한다.
+ * - one-shot 워커가 결과/오류를 전송하거나 타임아웃되어도 `worker.terminate()` 완료 전까지는
  *   슬롯을 해제하지 않으며, 스레드 종료 확인 후에만 `trackedWorkers` 제거 및 다음 대기 작업 시작을 수행한다.
  */
 import { randomUUID } from 'node:crypto';
@@ -47,6 +49,15 @@ export class ComputePoolOverloadedError extends ResearchHttpError {
     this.retryAfterSec = retryAfterSec;
   }
 }
+
+export interface ComputePoolPermit {
+  readonly id: string;
+  release(): void;
+}
+
+export type ComputePermitAcquireResult =
+  | { acquired: true; permit: ComputePoolPermit }
+  | { acquired: false; error: ComputePoolOverloadedError };
 
 export interface ResearchComputePoolOptions {
   nodeEnv?: string;
@@ -103,6 +114,7 @@ export class ResearchComputePool {
   private readonly queue: QueuedComputeJob[] = [];
   private readonly activeHandles = new Set<ActiveComputeHandle>();
   private readonly trackedWorkers = new Set<Worker>();
+  private readonly reservedPermits = new Set<string>();
   private readonly terminatingPromises = new Set<Promise<void>>();
   private disposed = false;
 
@@ -144,6 +156,10 @@ export class ResearchComputePool {
     return this.trackedWorkers.size;
   }
 
+  getReservedPermitCount(): number {
+    return this.reservedPermits.size;
+  }
+
   getMaxConcurrentWorkers(): number {
     return this.maxConcurrentWorkers;
   }
@@ -154,6 +170,136 @@ export class ResearchComputePool {
 
   getTotalCapacity(): number {
     return this.maxConcurrentWorkers + this.maxQueueSize;
+  }
+
+  /**
+   * 무거운 입력 스냅샷/데이터셋 슬라이스를 준비하기 전에 풀 수용 용량을 선행 예약한다.
+   * - 포화 시 즉시 `acquired: false`(`503 QUEUE_FULL`)를 반환한다.
+   * - 확보된 permit은 반드시 `submitWithPermit(...)`에 소비하거나 `finally`에서 `permit.release()`로 반납해야 한다.
+   */
+  tryAcquirePermit(): ComputePermitAcquireResult {
+    if (this.disposed) {
+      return {
+        acquired: false,
+        error: new ComputePoolOverloadedError('연구 계산 워커 풀이 종료 중입니다.', 1),
+      };
+    }
+
+    const inUse = this.activeHandles.size + this.queue.length + this.reservedPermits.size;
+    if (inUse >= this.getTotalCapacity()) {
+      return {
+        acquired: false,
+        error: new ComputePoolOverloadedError(
+          `연구 계산 워커 풀 수용 상한(${this.getTotalCapacity()}건)에 도달했습니다. 잠시 후 다시 시도하세요.`,
+        ),
+      };
+    }
+
+    const id = `perm-${randomUUID()}`;
+    this.reservedPermits.add(id);
+    const permit: ComputePoolPermit = {
+      id,
+      release: () => {
+        this.reservedPermits.delete(id);
+      },
+    };
+    return { acquired: true, permit };
+  }
+
+  /**
+   * 선행 확보한 permit을 소비해 태스크를 즉시 실행 또는 큐잉한다.
+   */
+  submitWithPermit(
+    permit: ComputePoolPermit,
+    task: ComputeWorkerTask,
+  ): { taskId: string; promise: Promise<ComputeWorkerResult> } {
+    const hadPermit = this.reservedPermits.delete(permit.id);
+    if (!hadPermit) {
+      throw new ResearchHttpError(
+        500,
+        'INVALID_COMPUTE_PERMIT',
+        '유효하지 않거나 이미 소비된 계산 워커 풀 permit입니다.',
+      );
+    }
+    if (this.disposed) {
+      return {
+        taskId: `cmp-${randomUUID()}`,
+        promise: Promise.reject(
+          new ResearchHttpError(503, 'SERVICE_DISPOSED', '연구 계산 워커 풀이 종료 중입니다.'),
+        ),
+      };
+    }
+
+    const taskId = `cmp-${randomUUID()}`;
+    let resolveFn!: (result: ComputeWorkerResult) => void;
+    let rejectFn!: (err: Error) => void;
+    const promise = new Promise<ComputeWorkerResult>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+
+    const job: QueuedComputeJob = {
+      taskId,
+      task,
+      resolve: resolveFn,
+      reject: rejectFn,
+      queueTimer: null,
+    };
+
+    const willExecuteImmediately =
+      this.activeHandles.size < this.maxConcurrentWorkers && this.queue.length === 0;
+    if (willExecuteImmediately) {
+      this.launchJob(job);
+    } else {
+      job.queueTimer = setTimeout(() => {
+        const idx = this.queue.indexOf(job);
+        if (idx === -1) return;
+        this.queue.splice(idx, 1);
+        job.queueTimer = null;
+        job.reject(
+          new ResearchHttpError(
+            503,
+            'COMPUTE_QUEUE_TIMEOUT',
+            `연구 계산 대기 시간 상한(${this.queueTimeoutMs}ms)을 초과했습니다.`,
+            { retryAfterSec: DEFAULT_COMPUTE_RETRY_AFTER_SEC },
+          ),
+        );
+      }, this.queueTimeoutMs);
+      job.queueTimer.unref?.();
+      this.queue.push(job);
+    }
+
+    return { taskId, promise };
+  }
+
+  submitAblationWithPermit(
+    permit: ComputePoolPermit,
+    task: Omit<ComputeAblationTask, 'kind'>,
+  ): { taskId: string; promise: Promise<ComputeAblationResult> } {
+    return this.submitWithPermit(permit, { kind: 'ablation', ...task }) as {
+      taskId: string;
+      promise: Promise<ComputeAblationResult>;
+    };
+  }
+
+  submitPromotionEvalWithPermit(
+    permit: ComputePoolPermit,
+    task: Omit<ComputePromotionEvalTask, 'kind'>,
+  ): { taskId: string; promise: Promise<ComputePromotionEvalResult> } {
+    return this.submitWithPermit(permit, { kind: 'promotion_eval', ...task }) as {
+      taskId: string;
+      promise: Promise<ComputePromotionEvalResult>;
+    };
+  }
+
+  submitArenaSimulateWithPermit(
+    permit: ComputePoolPermit,
+    task: Omit<ComputeArenaSimulateTask, 'kind'>,
+  ): { taskId: string; promise: Promise<ComputeArenaSimulateResult> } {
+    return this.submitWithPermit(permit, { kind: 'arena_simulate', ...task }) as {
+      taskId: string;
+      promise: Promise<ComputeArenaSimulateResult>;
+    };
   }
 
   /**
@@ -183,61 +329,11 @@ export class ResearchComputePool {
   }
 
   trySubmitTask(task: ComputeWorkerTask): ComputeSubmissionResult<ComputeWorkerResult> {
-    if (this.disposed) {
-      return {
-        accepted: false,
-        error: new ComputePoolOverloadedError('연구 계산 워커 풀이 종료 중입니다.', 1),
-      };
+    const acquired = this.tryAcquirePermit();
+    if (!acquired.acquired) {
+      return { accepted: false, error: acquired.error };
     }
-
-    const willExecuteImmediately =
-      this.activeHandles.size < this.maxConcurrentWorkers && this.queue.length === 0;
-    if (!willExecuteImmediately && this.queue.length >= this.maxQueueSize) {
-      return {
-        accepted: false,
-        error: new ComputePoolOverloadedError(
-          `연구 계산 워커 풀 대기 큐 상한(${this.maxQueueSize}건)에 도달했습니다. 잠시 후 다시 시도하세요.`,
-        ),
-      };
-    }
-
-    const taskId = `cmp-${randomUUID()}`;
-    let resolveFn!: (result: ComputeWorkerResult) => void;
-    let rejectFn!: (err: Error) => void;
-    const promise = new Promise<ComputeWorkerResult>((resolve, reject) => {
-      resolveFn = resolve;
-      rejectFn = reject;
-    });
-
-    const job: QueuedComputeJob = {
-      taskId,
-      task,
-      resolve: resolveFn,
-      reject: rejectFn,
-      queueTimer: null,
-    };
-
-    if (willExecuteImmediately) {
-      this.launchJob(job);
-    } else {
-      job.queueTimer = setTimeout(() => {
-        const idx = this.queue.indexOf(job);
-        if (idx === -1) return;
-        this.queue.splice(idx, 1);
-        job.queueTimer = null;
-        job.reject(
-          new ResearchHttpError(
-            503,
-            'COMPUTE_QUEUE_TIMEOUT',
-            `연구 계산 대기 시간 상한(${this.queueTimeoutMs}ms)을 초과했습니다.`,
-            { retryAfterSec: DEFAULT_COMPUTE_RETRY_AFTER_SEC },
-          ),
-        );
-      }, this.queueTimeoutMs);
-      job.queueTimer.unref?.();
-      this.queue.push(job);
-    }
-
+    const { taskId, promise } = this.submitWithPermit(acquired.permit, task);
     return { accepted: true, taskId, promise };
   }
 
@@ -302,24 +398,21 @@ export class ResearchComputePool {
       workerUrl = this.resolveWorkerUrl();
       workerOptions = buildIsolatedWorkerOptions(this.nodeEnv, job.task);
       worker = new Worker(workerUrl, workerOptions);
-      this.onWorkerSpawned?.({
-        taskId: job.taskId,
-        kind: job.task.kind,
-        options: workerOptions,
-      });
     } catch (err) {
       const wrapped =
         err instanceof ResearchHttpError
           ? err
           : new ResearchHttpError(
               500,
-              'COMPUTE_WORKER_SPAWN_FAILED',
+              'SPAWN_FAILED',
               `계산 워커 기동 실패: ${err instanceof Error ? err.message : String(err)}`,
             );
       job.reject(wrapped);
       return;
     }
 
+    // new Worker 직후 최우선으로 trackedWorkers·activeHandles·이벤트 핸들러 소유권을 등록한다
+    // (onWorkerSpawned 예외 시에도 untracked 고아 워커 누수 0건 보장)
     this.trackedWorkers.add(worker);
 
     const handle: ActiveComputeHandle = {
@@ -354,7 +447,7 @@ export class ResearchComputePool {
     };
 
     /**
-     * 결과/오류/타임아웃 확정 후 워커 스레드 종료(`worker.terminate()` 완료)까지
+     * 결과/오류/타임아웃/스폰 훅 예외 확정 후 워커 스레드 종료(`worker.terminate()` 완료)까지
      * 슬롯을 점유한 뒤, 종료 완료 시점에 슬롯 해제 + 다음 대기 작업 시작 + 호출자 Promise 완료를 수행한다.
      */
     const finishAndTerminate = (
@@ -455,6 +548,27 @@ export class ResearchComputePool {
         releaseSlotOnce();
       }
     });
+
+    // 소유권 및 핸들러 등록 완료 후에만 onWorkerSpawned 콜백 실행 (예외 시 즉시 terminate 후 SPAWN_FAILED 반환)
+    if (this.onWorkerSpawned) {
+      try {
+        this.onWorkerSpawned({
+          taskId: job.taskId,
+          kind: job.task.kind,
+          options: workerOptions,
+        });
+      } catch (callbackErr) {
+        const wrapped =
+          callbackErr instanceof ResearchHttpError
+            ? callbackErr
+            : new ResearchHttpError(
+                500,
+                'SPAWN_FAILED',
+                `계산 워커 스폰 후처리 실패: ${callbackErr instanceof Error ? callbackErr.message : String(callbackErr)}`,
+              );
+        finishAndTerminate(null, wrapped);
+      }
+    }
   }
 
   /**
@@ -463,6 +577,7 @@ export class ResearchComputePool {
   async dispose(): Promise<void> {
     if (!this.disposed) {
       this.disposed = true;
+      this.reservedPermits.clear();
       const disposeErr = new ResearchHttpError(
         503,
         'SERVICE_DISPOSED',
@@ -507,5 +622,6 @@ export class ResearchComputePool {
     }
     this.activeHandles.clear();
     this.trackedWorkers.clear();
+    this.reservedPermits.clear();
   }
 }

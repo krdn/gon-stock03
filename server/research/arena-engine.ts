@@ -17,7 +17,10 @@ import type {
   StrategyGenomeV1,
   UniverseSeries,
 } from '../../shared/quant/types.ts';
-import { ResearchComputePool } from './compute-pool.ts';
+import {
+  ResearchComputePool,
+  type ComputePoolPermit,
+} from './compute-pool.ts';
 import {
   loadResearchDatasetById,
   parseResearchDatasetId,
@@ -139,6 +142,8 @@ export interface ArenaEngineOptions {
   getRiskHalted: (barIndex?: number) => unknown;
   getWorkspaceDbPath: () => string;
   computePool?: ResearchComputePool;
+  /** 테스트·관측용: 데이터셋 로드/시뮬레이션 준비 직전 콜백(admission 전 미호출 검증용). */
+  onPrepareDataset?: () => void;
 }
 
 export class ArenaEngine {
@@ -147,6 +152,7 @@ export class ArenaEngine {
   private readonly getWorkspaceDbPath: () => string;
   private readonly computePool: ResearchComputePool;
   private readonly ownsComputePool: boolean;
+  private readonly onPrepareDataset?: () => void;
   private readonly bundleCache = new Map<string, CachedArenaBundle>();
   private readonly inFlightBundles = new Map<string, Promise<CachedArenaBundle>>();
   private disposed = false;
@@ -155,6 +161,7 @@ export class ArenaEngine {
     this.store = options.store;
     this.getRiskHalted = options.getRiskHalted;
     this.getWorkspaceDbPath = options.getWorkspaceDbPath;
+    this.onPrepareDataset = options.onPrepareDataset;
     if (options.computePool) {
       this.computePool = options.computePool;
       this.ownsComputePool = false;
@@ -201,11 +208,17 @@ export class ArenaEngine {
       datasetSha?: string;
       genomeIds: readonly string[];
     },
-    options: { retainInCache?: boolean; expectedRevision?: number } = {},
+    options: {
+      retainInCache?: boolean;
+      expectedRevision?: number;
+      preAcquiredPermit?: ComputePoolPermit;
+      preloadedUniverse?: UniverseSeries;
+    } = {},
   ): Promise<CachedArenaBundle> {
     const retainInCache = options.retainInCache ?? true;
     const cached = this.bundleCache.get(session.id);
     if (cached) {
+      options.preAcquiredPermit?.release();
       if (retainInCache) {
         this.bundleCache.delete(session.id);
         this.bundleCache.set(session.id, cached);
@@ -216,59 +229,82 @@ export class ArenaEngine {
     // 동일 세션의 미완료 번들 계산 Promise 공유(inFlight)로 중복 워커 기동 방지
     let computePromise = this.inFlightBundles.get(session.id);
     if (!computePromise) {
-      const loaded = loadResearchDatasetById(session.datasetId, this.getWorkspaceDbPath());
-      if (
-        !loaded.universe ||
-        loaded.universe.dates.length < 60 ||
-        loaded.universe.assets.length === 0
-      ) {
-        throw new ResearchHttpError(
-          409,
-          'INSUFFICIENT_DATA',
-          `Arena 실행을 위한 데이터셋 표본이 부족합니다(tradingDays=${loaded.summary.tradingDays}).`,
-        );
-      }
-      const universe = loaded.universe;
-      if (
-        typeof session.datasetSha === 'string' &&
-        session.datasetSha.length > 0 &&
-        (universe.datasetSha ?? loaded.summary.datasetSha ?? '') !== session.datasetSha
-      ) {
-        throw new ResearchHttpError(
-          409,
-          'DATASET_SHA_MISMATCH',
-          'Arena 세션의 datasetSha와 현재 데이터셋 해시가 일치하지 않습니다.',
-        );
+      // 선행 풀 용량 예약(permit)을 데이터셋 로드 및 게놈 바인딩보다 먼저 수행
+      let permit = options.preAcquiredPermit;
+      if (!permit) {
+        const acquired = this.computePool.tryAcquirePermit();
+        if (!acquired.acquired) {
+          throw acquired.error;
+        }
+        permit = acquired.permit;
       }
 
-      const entries = session.genomeIds.map((gid) => {
-        const rec = this.store.getGenomeOrThrow(gid);
-        const boundGenome = bindArenaGenomeToUniverse(rec.genome, universe);
-        return {
-          requestedGenomeId: gid,
-          originalGenome: rec.genome,
-          boundGenome,
-        };
-      });
-
-      const createdPromise: Promise<CachedArenaBundle> = this.computePool
-        .runArenaSimulate({
-          universe,
-          initialCapital: ARENA_INITIAL_CAPITAL,
-          entries,
-        })
-        .then((computed) => ({
-          universe,
-          strategies: computed.strategies,
-        }))
-        .finally(() => {
-          if (this.inFlightBundles.get(session.id) === createdPromise) {
-            this.inFlightBundles.delete(session.id);
+      try {
+        let universe: UniverseSeries;
+        if (options.preloadedUniverse) {
+          universe = options.preloadedUniverse;
+        } else {
+          this.onPrepareDataset?.();
+          const loaded = loadResearchDatasetById(session.datasetId, this.getWorkspaceDbPath());
+          if (
+            !loaded.universe ||
+            loaded.universe.dates.length < 60 ||
+            loaded.universe.assets.length === 0
+          ) {
+            throw new ResearchHttpError(
+              409,
+              'INSUFFICIENT_DATA',
+              `Arena 실행을 위한 데이터셋 표본이 부족합니다(tradingDays=${loaded.summary.tradingDays}).`,
+            );
           }
+          universe = loaded.universe;
+          if (
+            typeof session.datasetSha === 'string' &&
+            session.datasetSha.length > 0 &&
+            (universe.datasetSha ?? loaded.summary.datasetSha ?? '') !== session.datasetSha
+          ) {
+            throw new ResearchHttpError(
+              409,
+              'DATASET_SHA_MISMATCH',
+              'Arena 세션의 datasetSha와 현재 데이터셋 해시가 일치하지 않습니다.',
+            );
+          }
+        }
+
+        const entries = session.genomeIds.map((gid) => {
+          const rec = this.store.getGenomeOrThrow(gid);
+          const boundGenome = bindArenaGenomeToUniverse(rec.genome, universe);
+          return {
+            requestedGenomeId: gid,
+            originalGenome: rec.genome,
+            boundGenome,
+          };
         });
 
-      this.inFlightBundles.set(session.id, createdPromise);
-      computePromise = createdPromise;
+        const createdPromise: Promise<CachedArenaBundle> = this.computePool
+          .submitArenaSimulateWithPermit(permit, {
+            universe,
+            initialCapital: ARENA_INITIAL_CAPITAL,
+            entries,
+          })
+          .promise.then((computed) => ({
+            universe,
+            strategies: computed.strategies,
+          }))
+          .finally(() => {
+            if (this.inFlightBundles.get(session.id) === createdPromise) {
+              this.inFlightBundles.delete(session.id);
+            }
+          });
+
+        this.inFlightBundles.set(session.id, createdPromise);
+        computePromise = createdPromise;
+      } catch (prepErr) {
+        permit.release();
+        throw prepErr;
+      }
+    } else {
+      options.preAcquiredPermit?.release();
     }
 
     const bundle = await computePromise;
@@ -635,27 +671,45 @@ export class ArenaEngine {
     }
     const speedMode = rawSpeed as ArenaSpeedMode;
 
-    const loaded = loadResearchDatasetById(datasetId, this.getWorkspaceDbPath());
-    if (!loaded.universe || loaded.universe.dates.length < 60 || loaded.universe.assets.length === 0) {
-      throw new ResearchHttpError(
-        409,
-        'INSUFFICIENT_DATA',
-        `Arena 실행에 필요한 최소 거래일 표본이 부족합니다(tradingDays=${loaded.summary.tradingDays}).`,
-      );
+    // 풀 포화 시 데이터셋 로드 전에 즉시 503 QUEUE_FULL 거절
+    const acquired = this.computePool.tryAcquirePermit();
+    if (!acquired.acquired) {
+      throw acquired.error;
     }
+    const permit = acquired.permit;
 
-    const haltAtBarIndex = parseOptionalHaltAtBarIndex(
-      input.haltAtBarIndex,
-      loaded.universe.dates.length,
-    );
+    let id: string;
+    let now: string;
+    let datasetSha: string;
+    let haltAtBarIndex: number | null;
+    let bundle: CachedArenaBundle;
+    try {
+      this.onPrepareDataset?.();
+      const loaded = loadResearchDatasetById(datasetId, this.getWorkspaceDbPath());
+      if (!loaded.universe || loaded.universe.dates.length < 60 || loaded.universe.assets.length === 0) {
+        throw new ResearchHttpError(
+          409,
+          'INSUFFICIENT_DATA',
+          `Arena 실행에 필요한 최소 거래일 표본이 부족합니다(tradingDays=${loaded.summary.tradingDays}).`,
+        );
+      }
 
-    const id = `arena-${randomUUID()}`;
-    const now = new Date().toISOString();
-    const datasetSha = loaded.universe.datasetSha ?? loaded.summary.datasetSha ?? '';
-    const bundle = await this.getOrComputeBundle(
-      { id, datasetId, datasetSha, genomeIds },
-      { retainInCache: true },
-    );
+      haltAtBarIndex = parseOptionalHaltAtBarIndex(
+        input.haltAtBarIndex,
+        loaded.universe.dates.length,
+      );
+
+      id = `arena-${randomUUID()}`;
+      now = new Date().toISOString();
+      datasetSha = loaded.universe.datasetSha ?? loaded.summary.datasetSha ?? '';
+      bundle = await this.getOrComputeBundle(
+        { id, datasetId, datasetSha, genomeIds },
+        { retainInCache: true, preAcquiredPermit: permit, preloadedUniverse: loaded.universe },
+      );
+    } catch (err) {
+      permit.release();
+      throw err;
+    }
     try {
       this.assertNotHaltedForStart();
     } catch (err) {
