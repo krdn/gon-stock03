@@ -2014,18 +2014,35 @@ test('R3-3 [ASCII 대소문자 식별자 & 동등 약한 PK 선언 허용]: RESE
         seedsDir: emptySeedsDir,
       });
       try {
-        assert.equal(store.getGenome('000777')?.genomeId, '000777', `${variant.label} 행 보존 실패`);
+        const fetched = store.getGenome('000777');
+        assert.equal(fetched?.genomeId, '000777', `${variant.label} 행 보존 실패`);
+        assert.equal(fetched?.stage, 'research', `${variant.label} stage 매핑 실패`);
+        assert.equal(fetched?.family, 'trend_following', `${variant.label} family 매핑 실패`);
         const db = (store as unknown as { db: DatabaseSync }).db;
-        const cols = db.prepare('PRAGMA table_info(research_genomes)').all() as Array<{
+        const cols = db.prepare('PRAGMA main.table_info(research_genomes)').all() as Array<{
           name: string;
           type: string;
           notnull: number;
           pk: number;
         }>;
-        const pk = cols.find((c) => c.name === 'genome_id')!;
+        const pk = cols.find((c) => c.name.toLowerCase() === 'genome_id')!;
+        assert.ok(pk, `${variant.label}: genome_id 컬럼 존재`);
         assert.equal(pk.pk, 1, `${variant.label}: pk=1`);
         assert.equal(pk.type, 'TEXT', `${variant.label}: type='TEXT'`);
         assert.equal(pk.notnull, 1, `${variant.label}: notnull=1`);
+        if (variant.label === 'uppercase-column-names') {
+          assert.equal(pk.name, 'GENOME_ID', '대문자 PK 컬럼 철자 보존');
+          assert.ok(cols.some((c) => c.name === 'STAGE'), '대문자 STAGE 컬럼 철자 보존');
+          assert.ok(cols.some((c) => c.name === 'FAMILY'), '대문자 FAMILY 컬럼 철자 보존');
+        }
+        if (variant.label === 'uppercase-table-name') {
+          const masterRow = db
+            .prepare(
+              "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name = 'research_genomes' COLLATE NOCASE",
+            )
+            .get() as { name: string };
+          assert.equal(masterRow.name, 'RESEARCH_GENOMES', '대문자 테이블명 철자 보존');
+        }
 
         const ins = db.prepare(`
           INSERT INTO research_genomes (
@@ -2039,6 +2056,23 @@ test('R3-3 [ASCII 대소문자 식별자 & 동등 약한 PK 선언 허용]: RESE
       } finally {
         store.close();
       }
+
+      // 2차 재오픈 시 추가 백업 파일 생성 없이 목표 스키마('target')로 멱등 기동 확인
+      const bakFilesBeforeReopen = readdirSync(dir).filter((f) => f.startsWith(`var-${variant.label}.sqlite`) && f.endsWith('.bak'));
+      assert.equal(bakFilesBeforeReopen.length, 1);
+      const reopened = new ResearchStore({
+        researchDbPath: dbPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      });
+      try {
+        assert.equal(reopened.preMigrationBackupPath, null, `${variant.label}: 2차 재오픈 시 재마이그레이션 없어야 함`);
+        assert.equal(reopened.getGenome('000777')?.family, 'trend_following');
+      } finally {
+        reopened.close();
+      }
+      const bakFilesAfterReopen = readdirSync(dir).filter((f) => f.startsWith(`var-${variant.label}.sqlite`) && f.endsWith('.bak'));
+      assert.equal(bakFilesAfterReopen.length, 1);
     }
 
     // 비-ASCII 유니코드 켈빈 기호(K = \u212a, JS toLowerCase()는 'k'이지만 SQLite ASCII 비교에서는 불일치)는 거부되어야 함
@@ -2076,6 +2110,407 @@ test('R3-3 [ASCII 대소문자 식별자 & 동등 약한 PK 선언 허용]: RESE
         err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
     );
     assert.equal(existsSync(`${nonAsciiPath}.pre-text-pk.bak`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R4-M1 [연결별 커스텀 UDF·콜레이션 사용 뷰 허용]: 미등록 확장 참조 영속 뷰가 있어도 기본 ResearchStore 이관이 성공·보존되며 구조 결함 뷰는 계속 차단한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r4-m1-udf-'));
+  const dbPath = join(dir, 'udf-view.sqlite');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    let origReportingSql = '';
+    let origGenomeUdfSql = '';
+    let origGenomeCollSql = '';
+
+    const setupDb = new DatabaseSync(dbPath);
+    setupDb.function('viewer_label', (v: unknown) => `label ${String(v)}`);
+    setupDb.exec(`
+      CREATE TABLE independent (
+        id INTEGER PRIMARY KEY,
+        val INTEGER NOT NULL
+      );
+      INSERT INTO independent (id, val) VALUES (1, 3);
+
+      CREATE TABLE research_genomes (
+        genome_id PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000593', NULL, 'lin-r4-m1', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+
+      CREATE VIEW reporting AS SELECT viewer_label(val) AS label_out FROM independent;
+      CREATE VIEW genome_udf_view AS SELECT genome_id, viewer_label(family) AS fam_label FROM research_genomes;
+      CREATE VIEW genome_coll_view AS SELECT genome_id FROM research_genomes ORDER BY family COLLATE custom_coll_seq;
+    `);
+    const beforeRow = setupDb.prepare('SELECT label_out FROM reporting').get() as { label_out: string };
+    assert.equal(beforeRow.label_out, 'label 3');
+    origReportingSql = String(
+      (setupDb.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'reporting'").get() as { sql: string }).sql,
+    );
+    origGenomeUdfSql = String(
+      (setupDb.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'genome_udf_view'").get() as { sql: string }).sql,
+    );
+    origGenomeCollSql = String(
+      (setupDb.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'genome_coll_view'").get() as { sql: string }).sql,
+    );
+    setupDb.close();
+
+    // viewer_label을 등록하지 않은 기본 ResearchStore 생성자에서도 이관이 정상 완료되어야 함
+    const store = new ResearchStore({
+      researchDbPath: dbPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      assert.equal(store.getGenome('000593')?.genomeId, '000593');
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      const pkCol = (
+        db.prepare('PRAGMA main.table_info(research_genomes)').all() as Array<{
+          name: string;
+          type: string;
+          notnull: number;
+          pk: number;
+        }>
+      ).find((c) => c.name === 'genome_id')!;
+      assert.equal(pkCol.type, 'TEXT');
+      assert.equal(pkCol.notnull, 1);
+
+      const postReportingSql = String(
+        (db.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'reporting'").get() as { sql: string }).sql,
+      );
+      const postGenomeUdfSql = String(
+        (db.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'genome_udf_view'").get() as { sql: string }).sql,
+      );
+      const postGenomeCollSql = String(
+        (db.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'genome_coll_view'").get() as { sql: string }).sql,
+      );
+      assert.equal(postReportingSql, origReportingSql, 'reporting 뷰 원본 SQL 바이트 일치');
+      assert.equal(postGenomeUdfSql, origGenomeUdfSql, 'genome_udf_view 원본 SQL 바이트 일치');
+      assert.equal(postGenomeCollSql, origGenomeCollSql, 'genome_coll_view 원본 SQL 바이트 일치');
+    } finally {
+      store.close();
+    }
+
+    // UDF를 등록한 별도 연결에서 이관 전과 동일한 결과가 정상 조회되는지 확인
+    const readerDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      readerDb.function('viewer_label', (v: unknown) => `label ${String(v)}`);
+      const r1 = readerDb.prepare('SELECT label_out FROM reporting').get() as { label_out: string };
+      assert.equal(r1.label_out, 'label 3');
+      const r2 = readerDb.prepare("SELECT fam_label FROM genome_udf_view WHERE genome_id = '000593'").get() as {
+        fam_label: string;
+      };
+      assert.equal(r2.fam_label, 'label trend_following');
+    } finally {
+      readerDb.close();
+    }
+
+    // 반면 미등록 함수와 함께 없는 테이블을 참조하는 구조 결함 뷰는 여전히 백업 0개로 즉시 차단
+    const badPath = join(dir, 'udf-with-missing-table.sqlite');
+    const badDb = new DatabaseSync(badPath);
+    badDb.exec(`
+      CREATE TABLE research_genomes (
+        genome_id PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE VIEW bad_udf_tbl AS SELECT viewer_label(x) FROM missing_ghost_tbl;
+    `);
+    badDb.close();
+
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: badPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+        }),
+      /no such table: (?:main\.)?missing_ghost_tbl/i,
+    );
+    const badBaks = readdirSync(dir).filter(
+      (f) => f.startsWith('udf-with-missing-table.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+    );
+    assert.deepEqual(badBaks, [], '구조 결함 뷰 차단 시 백업 잔류물 0개');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R4-M2 [구 테이블 컬럼 대소문자 철자 보존 & 뷰 출력 컬럼명 유지]: FAMILY 대문자 컬럼 및 참조 뷰의 반환 키 대문자가 보존되고 ResearchStore 조회도 정상 동작한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r4-m2-case-'));
+  const dbPath = join(dir, 'family-case.sqlite');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const legDb = new DatabaseSync(dbPath);
+    legDb.exec(`
+      CREATE TABLE research_genomes (
+        GENOME_ID PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        STAGE TEXT NOT NULL CHECK(STAGE IN ('research','arena','candidate','paper_probation')),
+        FAMILY TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO research_genomes (
+        GENOME_ID, parent_genome_id, lineage_id, STAGE, FAMILY, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES (
+        '000593', NULL, 'lin-case', 'research', 'single_rule', 1,
+        '{"version":"1.0","family":"single_rule"}',
+        '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z'
+      );
+      INSERT INTO research_genomes (
+        GENOME_ID, parent_genome_id, lineage_id, STAGE, FAMILY, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES (
+        '000594', '000593', 'lin-case', 'arena', 'portfolio_allocation', 0,
+        '{"version":"1.0","family":"portfolio_allocation"}',
+        '2026-12-05T01:00:00.000Z', '2026-12-05T01:00:00.000Z'
+      );
+      CREATE VIEW family_report AS SELECT FAMILY FROM research_genomes ORDER BY GENOME_ID ASC;
+    `);
+    const preViewInfo = legDb.prepare('PRAGMA main.table_info("family_report")').all() as Array<{ name: string }>;
+    assert.deepEqual(preViewInfo.map((c) => c.name), ['FAMILY']);
+    const preRow = legDb.prepare('SELECT * FROM family_report LIMIT 1').get() as Record<string, unknown>;
+    assert.deepEqual(Object.keys(preRow), ['FAMILY']);
+    assert.equal(preRow.FAMILY, 'single_rule');
+    legDb.close();
+
+    const store = new ResearchStore({
+      researchDbPath: dbPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      const db = (store as unknown as { db: DatabaseSync }).db;
+
+      // 1) 뷰 반환 컬럼명('FAMILY') 대소문자 철자 100% 보존 확인
+      const postViewInfo = db.prepare('PRAGMA main.table_info("family_report")').all() as Array<{ name: string }>;
+      assert.deepEqual(postViewInfo.map((c) => c.name), ['FAMILY']);
+
+      const postRows = db.prepare('SELECT * FROM family_report').all() as Array<Record<string, unknown>>;
+      assert.equal(postRows.length, 2);
+      assert.deepEqual(Object.keys(postRows[0]), ['FAMILY']);
+      assert.equal(postRows[0].FAMILY, 'single_rule');
+      assert.equal(postRows[0].family, undefined);
+      assert.equal(postRows[1].FAMILY, 'portfolio_allocation');
+
+      // 2) ResearchStore 내부 조회 메서드(getGenome / listGenomes / listChildGenomes) 대소문자 무관 정상 매핑 확인
+      const g1 = store.getGenome('000593');
+      assert.ok(g1);
+      assert.equal(g1.genomeId, '000593');
+      assert.equal(g1.parentGenomeId, null);
+      assert.equal(g1.stage, 'research');
+      assert.equal(g1.family, 'single_rule');
+      assert.equal(g1.unconstrained, true);
+
+      const children = store.listChildGenomes('000593');
+      assert.equal(children.length, 1);
+      assert.equal(children[0].genomeId, '000594');
+      assert.equal(children[0].parentGenomeId, '000593');
+      assert.equal(children[0].stage, 'arena');
+      assert.equal(children[0].family, 'portfolio_allocation');
+      assert.equal(children[0].unconstrained, false);
+
+      const listed = store.listGenomes({ family: 'single_rule' });
+      assert.equal(listed.length, 1);
+      assert.equal(listed[0].genomeId, '000593');
+      assert.equal(listed[0].family, 'single_rule');
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R4-m1 [main 스키마 한정 명시 & 동명 TEMP 뷰/트리거 무충돌 보존]: 연결에 동명 TEMP VIEW·TEMP TRIGGER가 있어도 main과 TEMP 양쪽 모두 원본 SQL 그대로 보존된다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r4-min1-temp-'));
+  const dbPath = join(dir, 'temp-collision.sqlite');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const legDb = new DatabaseSync(dbPath);
+    legDb.exec(`
+      CREATE TABLE main_audit (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        logged_id TEXT NOT NULL
+      );
+      CREATE TABLE research_genomes (
+        genome_id PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000593', NULL, 'lin-temp', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+
+      CREATE VIEW local_summary AS SELECT genome_id, family FROM research_genomes;
+      CREATE TRIGGER changed AFTER INSERT ON research_genomes
+      BEGIN
+        INSERT INTO main_audit (logged_id) VALUES (NEW.genome_id);
+      END;
+    `);
+    const origMainViewSql = String(
+      (legDb.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'local_summary'").get() as { sql: string }).sql,
+    );
+    const origMainTrgSql = String(
+      (legDb.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'trigger' AND name = 'changed'").get() as { sql: string }).sql,
+    );
+    legDb.close();
+
+    let origTempViewSql = '';
+    let origTempPeekSql = '';
+    let origTempTrgSql = '';
+
+    const store = new ResearchStore({
+      researchDbPath: dbPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+      configureDatabase(db) {
+        db.exec(`
+          CREATE TEMP TABLE temp_notes (note TEXT NOT NULL);
+          INSERT INTO temp_notes (note) VALUES ('temp-only-row');
+          CREATE TEMP TABLE temp_audit (logged_id TEXT NOT NULL);
+
+          CREATE TEMP VIEW local_summary AS SELECT note FROM temp_notes;
+          CREATE TEMP VIEW temp_genome_peek AS SELECT genome_id FROM main.research_genomes;
+          CREATE TEMP TRIGGER changed AFTER INSERT ON main.research_genomes
+          BEGIN
+            INSERT INTO temp_audit (logged_id) VALUES ('temp:' || NEW.genome_id);
+          END;
+        `);
+        origTempViewSql = String(
+          (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'local_summary'").get() as { sql: string }).sql,
+        );
+        origTempPeekSql = String(
+          (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'temp_genome_peek'").get() as { sql: string }).sql,
+        );
+        origTempTrgSql = String(
+          (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'changed'").get() as { sql: string }).sql,
+        );
+      },
+    });
+
+    try {
+      const db = (store as unknown as { db: DatabaseSync }).db;
+
+      // 1) main.sqlite_master와 sqlite_temp_master 양쪽 모두 원본 SQL이 바이트 단위로 유지되었는지 검증
+      const postMainViewSql = String(
+        (db.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'view' AND name = 'local_summary'").get() as { sql: string }).sql,
+      );
+      const postMainTrgSql = String(
+        (db.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'trigger' AND name = 'changed'").get() as { sql: string }).sql,
+      );
+      const postTempViewSql = String(
+        (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'local_summary'").get() as { sql: string }).sql,
+      );
+      const postTempPeekSql = String(
+        (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'temp_genome_peek'").get() as { sql: string }).sql,
+      );
+      const postTempTrgSql = String(
+        (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'changed'").get() as { sql: string }).sql,
+      );
+      assert.equal(postMainViewSql, origMainViewSql, 'main.local_summary 원본 SQL 일치');
+      assert.equal(postMainTrgSql, origMainTrgSql, 'main.changed 원본 SQL 일치');
+      assert.equal(postTempViewSql, origTempViewSql, 'temp.local_summary 원본 SQL 일치');
+      assert.equal(postTempPeekSql, origTempPeekSql, 'temp.temp_genome_peek 원본 SQL 일치');
+      assert.equal(postTempTrgSql, origTempTrgSql, 'temp.changed 원본 SQL 일치');
+
+      // 2) main 뷰와 temp 뷰 각각 독립 조회 정상 확인
+      const mainSummary = (db.prepare('SELECT * FROM main.local_summary').all() as Array<{ genome_id: string; family: string }>).map(
+        (r) => ({ ...r }),
+      );
+      assert.deepEqual(mainSummary, [{ genome_id: '000593', family: 'trend_following' }]);
+
+      const tempSummary = (db.prepare('SELECT * FROM temp.local_summary').all() as Array<{ note: string }>).map(
+        (r) => ({ ...r }),
+      );
+      assert.deepEqual(tempSummary, [{ note: 'temp-only-row' }]);
+
+      const tempPeek = (db.prepare('SELECT * FROM temp.temp_genome_peek').all() as Array<{ genome_id: string }>).map(
+        (r) => ({ ...r }),
+      );
+      assert.deepEqual(tempPeek, [{ genome_id: '000593' }]);
+
+      // 3) 새 게놈 INSERT 시 main.changed 트리거와 temp.changed 트리거가 둘 다 정상 발화되는지 검증
+      db.exec(`
+        INSERT INTO main.research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('005380', NULL, 'lin-temp', 'research', 'mean_reversion', 0, '{}', '2026-12-05T02:00:00.000Z', '2026-12-05T02:00:00.000Z');
+      `);
+      const mainAuditRows = (
+        db.prepare('SELECT logged_id FROM main_audit ORDER BY seq ASC').all() as Array<{ logged_id: string }>
+      ).map((r) => ({ ...r }));
+      assert.deepEqual(mainAuditRows, [{ logged_id: '005380' }]);
+
+      const tempAuditRows = (db.prepare('SELECT logged_id FROM temp_audit').all() as Array<{ logged_id: string }>).map(
+        (r) => ({ ...r }),
+      );
+      assert.deepEqual(tempAuditRows, [{ logged_id: 'temp:005380' }]);
+    } finally {
+      store.close();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
