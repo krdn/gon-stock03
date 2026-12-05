@@ -57,6 +57,16 @@ export const PAPER_STATUS_LABELS: Record<LedgerOrder['status'], string> = {
   cancelled: '취소',
 };
 
+export const PAPER_AUDIT_BEFORE_STATUS_LABELS: Record<
+  NonNullable<AuditTimelineEntry['before']>,
+  string
+> = {
+  ...PAPER_STATUS_LABELS,
+  unacknowledged: '미확인 외부 주문',
+  pending_match: '복구 매칭 유예',
+  acknowledged: '외부 주문 확인됨',
+};
+
 export const AUDIT_ACTOR_LABELS: Record<AuditTimelineEntry['actor'], string> = {
   system: '시스템',
   'local-user': '로컬 사용자',
@@ -68,6 +78,8 @@ export const AUDIT_ACTION_LABELS: Record<AuditTimelineEntry['action'], string> =
   reconcile: 'KIS 원장 대조',
   reconcile_contradiction: '종결 주문 사후 모순 경보',
   'buy-halt-clear': '체결 모순 매수 잠금 해제',
+  foreign_order: '외부 주문 감지 경보',
+  'foreign-order-acknowledge': '외부 주문 개별 확인 해제',
   restart: '서버 재시작 감지',
   'recovery-inspect': '불명 복구 후보 조회',
   'recovery-confirm': '불명 복구 연결 확정',
@@ -895,7 +907,7 @@ export function parseAuditTimelineStrict(raw: unknown): StrictAuditTimelineResul
     actorLabel: AUDIT_ACTOR_LABELS[item.actor],
     action: item.action,
     actionLabel: AUDIT_ACTION_LABELS[item.action],
-    beforeLabel: item.before === null ? '초기' : PAPER_STATUS_LABELS[item.before],
+    beforeLabel: item.before === null ? '초기' : PAPER_AUDIT_BEFORE_STATUS_LABELS[item.before],
     afterLabel: PAPER_STATUS_LABELS[item.after],
     observedAtKst: item.observedAt ? formatKstDateTime(item.observedAt, '시각 미확인') : null,
     tradeDateFormatted: item.tradeDate ? formatTradeDate(item.tradeDate) : null,

@@ -2,11 +2,40 @@ import { z } from 'zod';
 import type { ConnectionState, ConnectionFailure, Event, PaperAudit, State } from '../shared/model.ts';
 import { record } from './engine.ts';
 
-const status = { sending: '전송 중', accepted: '접수 · 미체결', unknown: '응답 불명 · 대조 필요', rejected: '거부 · 미접수', partial: '부분체결', filled: '체결', cancelled: '취소' };
-const action = { sending: '주문 전송 시작', response: '주문 응답', reconcile: '주문 대조', reconcile_contradiction: '종결 주문 대조 모순', 'buy-halt-clear': '체결 모순 매수 잠금 해제', restart: '재시작 불명 전환', 'recovery-inspect': '불명 복구 조회', 'recovery-confirm': '불명 복구 확인', 'cancel-attempt': '한정 취소 시도', 'cancel-response': '한정 취소 응답' };
+const status = {
+  sending: '전송 중',
+  accepted: '접수 · 미체결',
+  unknown: '응답 불명 · 대조 필요',
+  rejected: '거부 · 미접수',
+  partial: '부분체결',
+  filled: '체결',
+  cancelled: '취소',
+  unacknowledged: '미확인 외부 주문',
+  pending_match: '복구 매칭 유예',
+  acknowledged: '외부 주문 확인됨',
+};
+const action = { sending: '주문 전송 시작', response: '주문 응답', reconcile: '주문 대조', reconcile_contradiction: '종결 주문 대조 모순', 'buy-halt-clear': '체결 모순 매수 잠금 해제', foreign_order: '외부 주문 감지', 'foreign-order-acknowledge': '외부 주문 확인 해제', restart: '재시작 불명 전환', 'recovery-inspect': '불명 복구 조회', 'recovery-confirm': '불명 복구 확인', 'cancel-attempt': '한정 취소 시도', 'cancel-response': '한정 취소 응답' };
 export function paperEvent(audit: PaperAudit, read: boolean): Event {
   const requestId = z.uuid().safeParse(audit.requestId);
-  return { id: `paper:${audit.id}`, time: audit.at, title: `KIS ${action[audit.action]}`, detail: audit.action === 'reconcile_contradiction' ? `이미 종결(${status[audit.after]})된 주문에 모순된 KIS 대조 응답이 감지되어 원장 덮어쓰기를 차단했습니다. KIS 모의 매매 화면의 원장과 감사 이력을 확인하세요.` : `${audit.before ? status[audit.before] : audit.action === 'sending' ? '미전송' : '이전 상태 미기록'} → ${status[audit.after]}. KIS 모의 매매 화면의 원장을 확인하세요.`, level: audit.action === 'reconcile_contradiction' ? 'error' : audit.after === 'unknown' || audit.after === 'rejected' ? 'warning' : 'info', read, environment: 'kis-paper', target: 'paper', ...(requestId.success ? { requestId: requestId.data } : {}) };
+  const detail =
+    audit.action === 'reconcile_contradiction'
+      ? `이미 종결(${status[audit.after]})된 주문 또는 포지션 원장에 모순된 KIS 대조 응답이 감지되어 원장 덮어쓰기를 차단했습니다. KIS 모의 매매 화면의 원장과 감사 이력을 확인하세요.`
+      : audit.action === 'foreign_order'
+        ? audit.before === 'acknowledged'
+          ? '개별 확인 해제했던 외부 브로커 주문에 추가 체결이 감지되어 자동 경로 신규 매수를 재차단했습니다. KIS 모의 매매 화면에서 외부 주문을 다시 확인하세요.'
+          : audit.before === 'pending_match'
+            ? '복구 매칭 유예 중이던 브로커 주문이 로컬 주문과 연결되지 않아 미확인 외부 주문으로 확정하고 자동 경로 신규 매수를 차단했습니다.'
+            : '로컬 원장에 없는 외부 브로커 주문이 감지되어 자동 신규 매수를 즉시 차단했습니다. KIS 모의 매매 화면에서 외부 주문을 확인하세요.'
+        : audit.action === 'foreign-order-acknowledge'
+          ? `운영자 확인 사유(${audit.foreignAcknowledge?.reason ?? audit.recovery?.reason ?? '사유 기록됨'})로 미확인 외부 주문(${audit.foreignAcknowledge?.acknowledgedIds.length ?? 1}건) 차단을 개별 해제했습니다.`
+          : `${audit.before ? status[audit.before] : audit.action === 'sending' ? '미전송' : '이전 상태 미기록'} → ${status[audit.after]}. KIS 모의 매매 화면의 원장을 확인하세요.`;
+  const level: Event['level'] =
+    audit.action === 'reconcile_contradiction' || audit.action === 'foreign_order'
+      ? 'error'
+      : audit.after === 'unknown' || audit.after === 'rejected'
+        ? 'warning'
+        : 'info';
+  return { id: `paper:${audit.id}`, time: audit.at, title: `KIS ${action[audit.action]}`, detail, level, read, environment: 'kis-paper', target: 'paper', ...(requestId.success ? { requestId: requestId.data } : {}) };
 }
 export function presentEvent(event: Event): Event {
   if (event.target) return event;
