@@ -34,7 +34,7 @@ import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
-import { PaperBroker, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
+import { PaperBroker, PaperLocalRejectedError, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
 import type { StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
@@ -87,8 +87,11 @@ export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): strin
   }
 
   // 1-b) 구조적 전송 이전 확정: 단일 호스트 계좌 배타 Lease 충돌 또는 전송 직전 소유권 상실(409)
-  if (error instanceof AccountLeaseConflictError || error instanceof AccountLeaseLostError) {
-    return kis.redactSensitive(`계좌 배타 점유 차단(${cleanText(error.message)}). ${UNSENT_ORDER_SUFFIX}`);
+  if (error instanceof AccountLeaseLostError) {
+    return `계좌 배타 점유 차단(전송 직전 계좌 점유 소유권 변경). ${UNSENT_ORDER_SUFFIX}`;
+  }
+  if (error instanceof AccountLeaseConflictError) {
+    return `계좌 배타 점유 차단(다른 실행기가 동일 계좌를 점유 중). ${UNSENT_ORDER_SUFFIX}`;
   }
   // 2) 주문/정정취소 전송 엔드포인트 오류: 절대 미전송 단정 금지
   const isOrderDispatchEndpoint = (endpoint?: string): boolean =>
@@ -131,33 +134,35 @@ export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): strin
       if (error.code) parts.push(error.code);
       return kis.redactSensitive(`${stageLabel} 실패(${parts.join(', ')})로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`);
     }
-    const isInternalRuntimeError =
-      error instanceof TypeError ||
-      error instanceof RangeError ||
-      error instanceof ReferenceError ||
-      error instanceof SyntaxError;
-    const reason = error instanceof Error && !isInternalRuntimeError ? cleanText(error.message) : '';
-    const suffix = reason ? `(${reason})` : '';
-    return kis.redactSensitive(`${stageLabel} 실패${suffix}로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`);
+    return `${stageLabel} 실패로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`;
   }
 
-  // 4) 구조적 전송 이전 확정: KisNotSent (로컬 승인·위험 한도·시세·원장 검증 차단)
-  if (error instanceof KisNotSent) {
+  // 4) 구조적 전송 이전 확정: PaperLocalRejectedError(reason='local-validation') 및 KisNotSent
+  //    내부 경로·원시 예외 문자열이 클라이언트로 노출되지 않도록 정적 공개 분류 문구만 반환한다(m2).
+  if (error instanceof PaperLocalRejectedError || error instanceof KisNotSent) {
     const rawReason = cleanText(error.message);
     if (!rawReason) {
       return `사전 검증 차단으로 주문이 거부되었습니다. ${UNSENT_ORDER_SUFFIX}`;
     }
-    const category =
-      /긴급정지|신규 주문 정지|손실 한도|주문 한도|투자 한도|수량.*한도|위험 설정/.test(rawReason)
-        ? '위험 한도 차단'
-        : /승인|계약|시간창|특별 개장일|달력 스냅샷/.test(rawReason)
-          ? '승인·실행 조건 차단'
-          : /시세|거래정지|가격 제한|호가|지연|신선도/.test(rawReason)
-            ? '시세·종목 검증 차단'
-            : /응답 불명|원장|기록 한도|미체결|중복|동일 요청 ID|보유 수량|매수 가능|매도 가능|현금 여유/.test(rawReason)
-              ? '원장·잔고 검증 차단'
-              : '사전 검증 차단';
-    return kis.redactSensitive(`${category}(${rawReason}). ${UNSENT_ORDER_SUFFIX}`);
+    if (!(error instanceof PaperLocalRejectedError) && error.kind === 'rate-limit') {
+      return `호출 대기열 차단(KIS 요청 대기 상한 초과). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/수동 주문 한도/.test(rawReason)) {
+      return `위험 한도 차단(KIS 수동 주문 한도 초과). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/긴급정지|신규 주문 정지|손실 한도|주문 한도|투자 한도|수량.*한도|위험 설정/.test(rawReason)) {
+      return `위험 한도 차단(긴급정지 또는 주문·투자·손실 한도 조건 미충족). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/승인|계약|시간창|특별 개장일|달력 스냅샷/.test(rawReason)) {
+      return `승인·실행 조건 차단(승인 범위·전략 계약 또는 거래 시간창 불일치). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/시세|거래정지|가격 제한|호가|지연|신선도|상한가/.test(rawReason)) {
+      return `시세·종목 검증 차단(시세 신선도·호가·가격 제한 또는 거래 상태 미충족). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/응답 불명|원장|기록 한도|미체결|중복|동일 요청 ID|보유 수량|매수 가능|매도 가능|현금 여유|모순|아카이브/.test(rawReason)) {
+      return `원장·잔고 검증 차단(미해결 원장·중복 요청 또는 주문 가능 잔고·수량 부족). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    return `사전 검증 차단(주문 전 안전 검증 조건 미충족). ${UNSENT_ORDER_SUFFIX}`;
   }
 
   // 5) 사전 조회 단계 태그 없는 KisFailure (!KisNotSent): 전송 여부 미확인

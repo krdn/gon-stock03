@@ -130,7 +130,7 @@
     ["behavior", "실행 중 전략 계약 편집 차단", "기동한 계약 다시 열기", "tests/browser/trading-settings.spec.ts", "strategy editor uses the saved revision and the running contract is read only"]
   ],
   "공통 서비스": [
-    ["behavior", "KIS REST 오류 분류와 재전송 제한", "429·5xx와 POST 인증 실패", "tests/kis.test.ts", "all KIS endpoints share pacing; reads do not retry 429 or 5xx and POST never retries auth failures", "가짜 전송"],
+    ["behavior", "KIS REST 오류 분류와 재전송 제한", "429·비화이트리스트 GET·네트워크·POST 무재시도와 화이트리스트 GET 8종 업무 시도 상한(MAX_TOTAL_READ_ATTEMPTS=3, 초기·갱신 tokenP 포함 단일 호출 합산 HTTP 최대 4회 MAX_TOTAL_READ_HTTP_TRANSMISSIONS=4)·4레인 큐·동적 쿨다운 TTL/감쇠", "tests/kis.test.ts", "all KIS endpoints share pacing; reads do not retry 429, retry whitelisted GET 503 once and POST never retries auth failures", "가짜 전송"],
     ["behavior", "실시간 단절 후 주문 차단", "REST 전송 대기 중 WebSocket 단절", "tests/realtime.test.ts", "전송 대기 중 실시간 끊김은 실제 REST 주문 POST 전에 거부한다", "가짜 전송"],
     ["behavior", "재접속 후 구독과 대조 전 전송 차단", "이전 소켓 메시지 도착", "tests/realtime.test.ts", "재연결은 재구독·대조 전 차단하고 이전 소켓 메시지를 무시한다", "가짜 전송"],
     ["behavior", "실시간 기동 오류 처리", "접속키 발급 실패", "tests/ws-startup.test.ts", "발급 실패(${mode})는 자식을 시작하지 않고 비밀 원문을 숨긴다"],

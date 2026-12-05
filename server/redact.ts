@@ -91,8 +91,16 @@ export function isSensitiveFieldName(rawKey: string): boolean {
 const SENSITIVE_FIELD_PATTERN =
   '(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bot[_-]?token|api[_-]?token|infisical[_-]?token|token|app[_-]?key|kis[_-]?app[_-]?key|api[_-]?key|opendart[_-]?api[_-]?key|approval[_-]?key|kis[_-]?ws[_-]?approval[_-]?key|secret[_-]?key|private[_-]?key|app[_-]?secret|kis[_-]?app[_-]?secret|client[_-]?secret|infisical[_-]?client[_-]?secret|secret|password|passwd|passphrase|authorization|webhook[_-]?url|gon[_-]?stock[_-]?alert[_-]?webhook[_-]?url|alert[_-]?webhook[_-]?url|cano|kis[_-]?cano|acnt[_-]?prdt[_-]?cd|kis[_-]?acnt[_-]?prdt[_-]?cd|account[_-]?no|account[_-]?number|hts[_-]?id|kis[_-]?hts[_-]?id|cust[_-]?id)';
 
+export const MAX_REDACT_INPUT_LENGTH = 8_192;
+export const REDACT_BOUNDARY_SLACK_LENGTH = 1_024;
+
 const JSON_STRING_KV_REGEX = new RegExp(
   `"(${SENSITIVE_FIELD_PATTERN})"\\s*:\\s*"(?:\\\\.|[^"\\\\])*"`,
+  'gi',
+);
+
+const UNCLOSED_JSON_STRING_KV_REGEX = new RegExp(
+  `"(${SENSITIVE_FIELD_PATTERN})"\\s*:\\s*"(?:\\\\.|[^"\\\\])*$`,
   'gi',
 );
 
@@ -102,32 +110,32 @@ const JSON_PRIMITIVE_KV_REGEX = new RegExp(
 );
 
 const PLAIN_KV_REGEX = new RegExp(
-  `\\b(${SENSITIVE_FIELD_PATTERN})\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"|'[^']*'|[^\\s,;'"&}\\])]+)`,
+  `\\b(${SENSITIVE_FIELD_PATTERN})\\s*[:=]\\s*(?:\\\\"(?:\\\\\\\\|\\\\"|[^"\\\\])*\\\\"|"(?:\\\\.|[^"\\\\])*"|'[^']*'|[^\\s,;'"&}\\])]+)`,
+  'gi',
+);
+
+const UNCLOSED_PLAIN_KV_REGEX = new RegExp(
+  `\\b(${SENSITIVE_FIELD_PATTERN})\\s*[:=]\\s*(?:\\\\"(?:\\\\\\\\|\\\\"|[^"\\\\])*|"(?:\\\\.|[^"\\\\])*|'[^']*)$`,
   'gi',
 );
 
 /**
- * 입력 문자열에서 민감 자격증명·웹훅 URL 토큰·쿼리스트링·계좌번호·Bearer 토큰·민감 키-값을 마스킹한다.
+ * UTF-16 서로게이트 쌍(4바이트 UTF-8 코드포인트)이 절단 경계에서 쪼개지지 않도록 안전하게 문자열을 자른다.
  */
-export function redactSensitive(
-  text: string,
-  extraSecrets: readonly (string | undefined | null)[] = [],
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  if (!text) return text;
-  let sanitized = text;
+export function sliceCodePointSafe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  const prev = text.charCodeAt(end - 1);
+  const curr = text.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
 
-  const envCano = env.KIS_CANO?.trim() ?? '';
-  const envPrdt = env.KIS_ACNT_PRDT_CD?.trim() ?? '';
-  const combinedAccountSecrets =
-    envCano && envPrdt ? [`${envCano}-${envPrdt}`, `${envCano}${envPrdt}`] : [];
-
-  const envSecrets: (string | undefined)[] = ENV_SECRET_KEYS.map((k) => env[k]);
-  const candidates = [...combinedAccountSecrets, ...envSecrets, ...extraSecrets]
-    .filter((secret): secret is string => typeof secret === 'string' && secret.trim().length >= 3)
-    .map((secret) => secret.trim())
-    .sort((a, b) => b.length - a.length);
-
+function runRedactionPass(input: string, candidates: readonly string[]): string {
+  let sanitized = input;
   for (const secret of candidates) {
     if (sanitized.includes(secret)) {
       sanitized = sanitized.replaceAll(secret, '[REDACTED]');
@@ -164,11 +172,13 @@ export function redactSensitive(
   // 4) Bearer 토큰 패턴 마스킹
   sanitized = sanitized.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]');
 
-  // 5) JSON 키-값(camelCase/snake_case/kebab-case 문자열 및 숫자) 및 일반 key=value / key:value 마스킹
+  // 5) JSON 키-값(닫히지 않은 경계 조각 포함) 및 일반 key=value / key:value 마스킹
   sanitized = sanitized
     .replace(JSON_STRING_KV_REGEX, '"$1":"[REDACTED]"')
+    .replace(UNCLOSED_JSON_STRING_KV_REGEX, '"$1":"[REDACTED]"')
     .replace(JSON_PRIMITIVE_KV_REGEX, '"$1":"[REDACTED]"')
-    .replace(PLAIN_KV_REGEX, '$1=[REDACTED]');
+    .replace(PLAIN_KV_REGEX, '$1=[REDACTED]')
+    .replace(UNCLOSED_PLAIN_KV_REGEX, '$1=[REDACTED]');
 
   // 6) 한국투자증권 계좌번호(8자리-2자리, 예: 50123456-01) 패턴 마스킹
   sanitized = sanitized.replace(/\b\d{8}-\d{2}\b/g, '[REDACTED]');
@@ -180,8 +190,67 @@ export function redactSensitive(
 }
 
 /**
- * 구조화 객체·배열·원시값을 재귀 순회하여 민감 필드 키(`isSensitiveFieldName`)의 값을 `'[REDACTED]'`로 치환하고,
- * 모든 문자열 리프 값에 `redactSensitive`를 적용한 복제본을 반환한다(`M9`).
+ * 입력 문자열에서 민감 자격증명·웹훅 URL 토큰·쿼리스트링·계좌번호·Bearer 토큰·민감 키-값을 마스킹한다.
+ * - 거대 입력에 의한 ReDoS성 지연을 방지하되 절단 경계에 걸친 비밀값 조각이 남지 않도록
+ *   `선행 마스킹(윈도우 상한 내) → 코드포인트 안전 절단 → 잔여 조각 재마스킹` 순서로 정화한다.
+ */
+export function redactSensitive(
+  text: string,
+  extraSecrets: readonly (string | undefined | null)[] = [],
+  env: NodeJS.ProcessEnv = process.env,
+  maxLength = MAX_REDACT_INPUT_LENGTH,
+): string {
+  if (!text) return text;
+  const effectiveMax =
+    typeof maxLength === 'number' && Number.isFinite(maxLength) && maxLength > 0
+      ? Math.floor(maxLength)
+      : MAX_REDACT_INPUT_LENGTH;
+
+  const envCano = env.KIS_CANO?.trim() ?? '';
+  const envPrdt = env.KIS_ACNT_PRDT_CD?.trim() ?? '';
+  const combinedAccountSecrets =
+    envCano && envPrdt ? [`${envCano}-${envPrdt}`, `${envCano}${envPrdt}`] : [];
+
+  const envSecrets: (string | undefined)[] = ENV_SECRET_KEYS.map((k) => env[k]);
+  const candidates = [...combinedAccountSecrets, ...envSecrets, ...extraSecrets]
+    .filter((secret): secret is string => typeof secret === 'string' && secret.trim().length >= 3)
+    .map((secret) => secret.trim())
+    .sort((a, b) => b.length - a.length);
+
+  if (text.length <= effectiveMax) {
+    return runRedactionPass(text, candidates);
+  }
+
+  const maxCandidateLen = candidates.length > 0 ? Math.min(4_096, candidates[0]!.length) : 0;
+  const slack = Math.max(REDACT_BOUNDARY_SLACK_LENGTH, maxCandidateLen + 64);
+  const windowText = sliceCodePointSafe(text, effectiveMax + slack);
+  const preRedacted = runRedactionPass(windowText, candidates);
+
+  if (preRedacted.length <= effectiveMax) {
+    return `${runRedactionPass(preRedacted, candidates)}…`;
+  }
+
+  let truncated = sliceCodePointSafe(preRedacted, effectiveMax);
+  const lastBracket = truncated.lastIndexOf('[');
+  if (
+    lastBracket >= 0 &&
+    lastBracket > truncated.length - '[REDACTED]'.length &&
+    preRedacted.slice(lastBracket, lastBracket + '[REDACTED]'.length) === '[REDACTED]'
+  ) {
+    const prefix = truncated.slice(0, lastBracket);
+    truncated =
+      prefix.length + '[REDACTED]'.length <= effectiveMax
+        ? `${prefix}[REDACTED]`
+        : prefix;
+  }
+
+  const reRedacted = runRedactionPass(truncated, candidates);
+  return `${reRedacted}…`;
+}
+
+/**
+ * 구조화 객체·배열·Error·원시값을 재귀 순회하여 민감 필드 키(`isSensitiveFieldName`)의 값을 `'[REDACTED]'`로 치환하고,
+ * 모든 문자열 리프 값 및 `Error.cause` 체인에 `redactSensitive`를 적용한 안전 복제본을 반환한다(`M9`·`m1`).
  */
 export function redactSensitiveValue<T>(
   value: T,
@@ -190,6 +259,7 @@ export function redactSensitiveValue<T>(
   customRedactor?: (text: string) => string,
 ): T {
   const seen = new WeakMap<object, unknown>();
+  const activeErrors = new WeakSet<Error>();
   const applyText = (raw: string): string => {
     const step1 = redactSensitive(raw, extraSecrets, env);
     return customRedactor ? customRedactor(step1) : step1;
@@ -201,6 +271,43 @@ export function redactSensitiveValue<T>(
     }
     if (node === null || node === undefined || typeof node !== 'object') {
       return node;
+    }
+    if (node instanceof Error) {
+      if (activeErrors.has(node)) {
+        return '[Circular]';
+      }
+      if (seen.has(node)) {
+        return seen.get(node);
+      }
+      activeErrors.add(node);
+      try {
+        const errRecord = node as Error & Record<string, unknown>;
+        const safeErr: Record<string, unknown> = {
+          name: applyText(typeof node.name === 'string' ? node.name : 'Error'),
+          message: applyText(typeof node.message === 'string' ? node.message : ''),
+        };
+        seen.set(node, safeErr);
+        if (typeof errRecord.code === 'string') {
+          safeErr.code = isSensitiveFieldName('code') ? '[REDACTED]' : applyText(errRecord.code);
+        } else if (typeof errRecord.code === 'number' && Number.isFinite(errRecord.code)) {
+          safeErr.code = errRecord.code;
+        }
+        if (typeof errRecord.status === 'number' && Number.isFinite(errRecord.status)) {
+          safeErr.status = errRecord.status;
+        }
+        if (typeof errRecord.httpStatus === 'number' && Number.isFinite(errRecord.httpStatus)) {
+          safeErr.httpStatus = errRecord.httpStatus;
+        }
+        if ('cause' in node && node.cause !== undefined) {
+          safeErr.cause =
+            node.cause instanceof Error && activeErrors.has(node.cause)
+              ? '[Circular]'
+              : visit(node.cause);
+        }
+        return safeErr;
+      } finally {
+        activeErrors.delete(node);
+      }
     }
     if (seen.has(node)) {
       return seen.get(node);

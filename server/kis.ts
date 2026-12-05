@@ -6,7 +6,11 @@ import { dailyInput, INTRADAY_REFRESH_MS, MARKET_REFRESH_MS, marketDate, ORDERBO
 import { codeSchema } from '../shared/contracts.ts';
 import { isoDay, resolveSessionNotice } from '../shared/krx-calendar.ts';
 import { exchangeNotice, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
-import { redactSensitive as redactSharedSensitive } from './redact.ts';
+import {
+  redactSensitive as redactSharedSensitive,
+  redactSensitiveValue,
+  sliceCodePointSafe,
+} from './redact.ts';
 
 /**
  * 환경변수 `KRX_EXCHANGE_NOTICE`를 파싱·검증해 반환한다(미설정 시 `undefined`, 형식·도메인 불일치 시 예외).
@@ -130,14 +134,131 @@ export const IDEMPOTENT_READ_ENDPOINTS: ReadonlyMap<string, string> = new Map([
 /** 화이트리스트 GET 요청의 기본 지터 백오프 범위(ms). */
 export const DEFAULT_RETRY_BACKOFF_MIN_MS = 600;
 export const DEFAULT_RETRY_BACKOFF_MAX_MS = 1000;
-/** EGW00201 수신 시 직렬 큐 다음 요청에 적용하는 동적 추가 쿨다운 기본값·상한(ms). */
-export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 2200;
+/** EGW00201 수신 시 직렬 큐 다음 요청에 적용하는 동적 추가 쿨다운 초기 단계값·상한·단조 시각 TTL(ms). */
+export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 1100;
 export const MAX_RATE_LIMIT_COOLDOWN_MS = 2500;
-/** 단일 GET 요청이 인증 갱신(최대 1회)과 일시 오류 재시도(최대 1회)를 조합해도 넘지 못하는 총 시도 상한. */
+export const DEFAULT_RATE_LIMIT_COOLDOWN_TTL_MS = 30_000;
+/**
+ * 단일 업무 GET 요청이 인증 갱신 후 재조회(최대 1회)와 일시 오류 지터 백오프 재시도(최대 1회)를 조합해도
+ * 넘지 못하는 업무 GET 시도 상한(초기 1회 포함 총 3회).
+ */
 export const MAX_TOTAL_READ_ATTEMPTS = 3;
+/**
+ * 단일 읽기 호출이 빈 캐시 최초 `/oauth2/tokenP` 발급, 업무 GET 시도, 만료 재발급 `/oauth2/tokenP`를
+ * 모두 합산해도 절대 초과할 수 없는 총 HTTP 전송 예산 상한(`<= 4`).
+ */
+export const MAX_TOTAL_READ_HTTP_TRANSMISSIONS = 4;
 
+/** KIS 4레인 우선순위 등급 (`P0` 보호청산·긴급취소 > `P1` 일반주문·대조 > `P2` 실시간 시세·잔고 > `P3` 배치 일봉·ETF). */
+export type KisPriority = 'P0' | 'P1' | 'P2' | 'P3';
+
+export const DEFAULT_P0_RESERVED_SLOTS = 16;
+export const DEFAULT_P1_RESERVED_SLOTS = 16;
+export const DEFAULT_P2_MAX_SLOTS = 30;
+export const DEFAULT_P3_MAX_SLOTS = 30;
+export const DEFAULT_STARVATION_SKIP_LIMIT = 5;
+export const DEFAULT_STARVATION_AGING_MS = 10_000;
+export const DEFAULT_MAX_CONSECUTIVE_P0_BURST = 5;
+
+/** 정상 JSON 응답 및 오류 본문 스트림 읽기 최대 바이트 상한. */
+export const MAX_OK_RESPONSE_BYTES = 1_048_576;
+export const MAX_ERROR_RESPONSE_BYTES = 16_384;
+
+const PRIORITY_LANES: readonly KisPriority[] = ['P0', 'P1', 'P2', 'P3'];
 const AUTH_DENIED_CODES = new Set(['EGW00103', 'EGW00105', 'EGW00121', 'EGW00122']);
+/** 인증 경로(`/oauth2/tokenP`, `/oauth2/Approval`)에서 외부 노출이 허용되는 확인된 공식 KIS 게이트웨이 오류 코드 화이트리스트. */
+export const ALLOWED_KIS_AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
+  'EGW00001',
+  'EGW00002',
+  'EGW00101',
+  'EGW00102',
+  'EGW00103',
+  'EGW00104',
+  'EGW00105',
+  'EGW00121',
+  'EGW00122',
+  'EGW00123',
+  'EGW00133',
+  'EGW00201',
+  'EGW00206',
+  'EGW00300',
+]);
+export const UNKNOWN_AUTH_ERROR_CODE = 'UNKNOWN_AUTH_ERROR';
+const ALLOWED_ORDER_REJECTION_TOP_KEYS: ReadonlySet<string> = new Set([
+  'rt_cd',
+  'msg_cd',
+  'msg1',
+  'output',
+  'output1',
+  'output2',
+]);
 const MAX_SUMMARY_LENGTH = 160;
+
+/** 토큰 취득 결과 및 해당 취득이 소비한 실제 HTTP 전송 비용(R4-M1). */
+export interface KisTokenAcquisition {
+  readonly token: string;
+  readonly source: 'cache' | 'issued' | 'joined';
+  readonly httpCost: 0 | 1;
+}
+
+class KisHttpBudgetExhaustedError extends Error {
+  constructor() {
+    super('KIS 모의 읽기 요청의 총 HTTP 전송 예산 상한에 도달했습니다.');
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isEmptyOrderRejectionOutputField(container: unknown): boolean {
+  if (container === undefined || container === null) return true;
+  if (typeof container === 'string') return container.trim().length === 0;
+  if (Array.isArray(container)) return container.length === 0;
+  if (!isPlainRecord(container)) return false;
+  for (const key of Reflect.ownKeys(container)) {
+    if (typeof key !== 'string') return false;
+    const val = container[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'string' && val.trim().length === 0) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 주문·정정취소(비인증 POST) 응답이 확정 거절(`KisRejected`)로 인정되기 위한 strict allowlist 구조 검증(R4-B1).
+ * - plain object이며 최상위 own key가 허용 메타 집합(`rt_cd`, `msg_cd`, `msg1`, `output`, `output1`, `output2`)에만 속해야 한다(`OUTPUT`·미지 키 거부).
+ * - `rt_cd === '1'`, `msg_cd`는 비어있지 않은 유효 코드 문자열, `msg1`은 `undefined`/`null`/문자열이어야 한다.
+ * - `output`, `output1`, `output2`는 존재할 때 `undefined`/`null`/공백 문자열/빈 배열 `[]`/모든 프로퍼티 값이 비어있는 1단계 평면 plain object만 허용한다.
+ */
+function isValidOrderMutationRejectionBody(body: unknown): body is Record<string, unknown> {
+  if (!isPlainRecord(body)) return false;
+  for (const key of Reflect.ownKeys(body)) {
+    if (typeof key !== 'string' || !ALLOWED_ORDER_REJECTION_TOP_KEYS.has(key)) {
+      return false;
+    }
+  }
+  if (body.rt_cd !== '1') return false;
+  if (
+    typeof body.msg_cd !== 'string' ||
+    body.msg_cd.trim().length === 0 ||
+    !/^[A-Za-z0-9_-]{1,30}$/.test(body.msg_cd.trim())
+  ) {
+    return false;
+  }
+  if (body.msg1 !== undefined && body.msg1 !== null && typeof body.msg1 !== 'string') {
+    return false;
+  }
+  for (const outKey of ['output', 'output1', 'output2'] as const) {
+    if (outKey in body && !isEmptyOrderRejectionOutputField(body[outKey])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * HTTP 메서드·경로·TR ID가 부작용 없는 순수 읽기 화이트리스트 GET인지 판정한다.
@@ -161,8 +282,22 @@ export interface KisClientOptions {
   retryBackoffMinMs?: number;
   /** 화이트리스트 GET 재시도 백오프 최대 대기시간(ms). */
   retryBackoffMaxMs?: number;
-  /** EGW00201 수신 시 다음 직렬 큐 요청에 추가할 동적 쿨다운(ms, 최대 2500ms). */
+  /** EGW00201 수신 시 다음 직렬 큐 요청에 추가할 초기 동적 쿨다운(ms, 최대 2500ms). */
   rateLimitCooldownMs?: number;
+  /** EGW00201 동적 쿨다운의 단조 시각 자동 만료 TTL(ms, 기본 30,000ms). */
+  rateLimitCooldownTtlMs?: number;
+  /** 정상(2xx) 응답 본문 스트림 최대 바이트 상한(기본 1 MiB). */
+  maxResponseBytes?: number;
+  /** 비정상(!2xx) 응답 본문 스트림 최대 바이트 상한(기본 16 KiB). */
+  maxErrorResponseBytes?: number;
+  /** 레인별 전용 예약/백프레셔 슬롯 상한 오버라이드(테스트 결정론 주입용). */
+  laneCapacities?: Partial<Record<KisPriority, number>>;
+  /** 하위 레인 기아 방지 승격에 필요한 건너뜀 횟수 상한(기본 5회). */
+  starvationSkipLimit?: number;
+  /** 하위 레인 기아 방지 승격 대기 시간(ms, 기본 10,000ms). */
+  starvationAgingMs?: number;
+  /** P0 연속 폭주 시 하위 기아 항목에 1회 양보하기 전 최대 연속 P0 실행 횟수(기본 5회). */
+  maxConsecutiveP0Burst?: number;
   /** 지터 계산용 난수 함수(0 이상 1 미만). */
   random?: () => number;
   /** 단조 시계(ms). 기본값은 호출 시점의 `performance.now()`. */
@@ -267,6 +402,152 @@ async function within<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> 
 }
 
 /**
+ * 응답 스트림을 최대 `maxBytes` 바이트까지만 읽고 초과 시 즉시 스트림을 취소한다.
+ * - `TextDecoder('utf-8', { fatal: false })`의 `{ stream: true }` 모드를 사용하여
+ *   절단 경계가 다바이트 UTF-8 시퀀스 중간에 걸리더라도 깨진 대체 문자(`U+FFFD`) 조각을 남기지 않는다.
+ */
+export async function readLimitedText(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<{ text: string; truncated: boolean; byteLength: number }> {
+  signal?.throwIfAborted();
+  const safeCap = Math.max(1, Math.floor(maxBytes));
+  if (!response.body) {
+    const fallback = await within(response.text(), signal);
+    const encoded = new TextEncoder().encode(fallback);
+    if (encoded.byteLength <= safeCap) {
+      return { text: fallback, truncated: false, byteLength: encoded.byteLength };
+    }
+    const dec = new TextDecoder('utf-8', { fatal: false });
+    return {
+      text: dec.decode(encoded.subarray(0, safeCap), { stream: true }),
+      truncated: true,
+      byteLength: safeCap,
+    };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const parts: string[] = [];
+  let byteLength = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await within(reader.read(), signal);
+      if (done) break;
+      if (!(value instanceof Uint8Array) || value.byteLength === 0) continue;
+      if (byteLength + value.byteLength <= safeCap) {
+        parts.push(decoder.decode(value, { stream: true }));
+        byteLength += value.byteLength;
+      } else {
+        const remain = Math.max(0, safeCap - byteLength);
+        if (remain > 0) {
+          parts.push(decoder.decode(value.subarray(0, remain), { stream: true }));
+          byteLength += remain;
+        }
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    if (!truncated) {
+      const tail = decoder.decode();
+      if (tail) parts.push(tail);
+    }
+    return { text: parts.join(''), truncated, byteLength };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 닫히지 않은 `<` 반복 입력에서도 정규식 백트래킹(`O(N^2)`) 없이 단일 선형 패스(`O(N)`)로
+ * `<script>`, `<style>` 블록과 HTML 태그를 제거한다.
+ */
+function stripHtmlLinear(raw: string): string {
+  const removeBlock = (src: string, tagName: 'script' | 'style'): string => {
+    const lower = src.toLowerCase();
+    const openPat = `<${tagName}`;
+    const closePat = `</${tagName}>`;
+    let cursor = 0;
+    let out = '';
+    while (cursor < src.length) {
+      const idx = lower.indexOf(openPat, cursor);
+      if (idx < 0) {
+        out += src.slice(cursor);
+        break;
+      }
+      const afterChar = lower[idx + openPat.length];
+      const isBoundary =
+        afterChar === undefined ||
+        afterChar === '>' ||
+        afterChar === '/' ||
+        afterChar === ' ' ||
+        afterChar === '\t' ||
+        afterChar === '\n' ||
+        afterChar === '\r';
+      if (!isBoundary) {
+        out += src.slice(cursor, idx + openPat.length);
+        cursor = idx + openPat.length;
+        continue;
+      }
+      out += src.slice(cursor, idx) + ' ';
+      const closeIdx = lower.indexOf(closePat, idx + openPat.length);
+      if (closeIdx < 0) {
+        break;
+      }
+      cursor = closeIdx + closePat.length;
+    }
+    return out;
+  };
+
+  const withoutBlocks = removeBlock(removeBlock(raw, 'script'), 'style');
+  const len = withoutBlocks.length;
+  let out = '';
+  let i = 0;
+  while (i < len) {
+    if (withoutBlocks.charCodeAt(i) !== 60 /* '<' */) {
+      const nextLt = withoutBlocks.indexOf('<', i);
+      if (nextLt < 0) {
+        out += withoutBlocks.slice(i);
+        break;
+      }
+      out += withoutBlocks.slice(i, nextLt);
+      i = nextLt;
+      continue;
+    }
+    let j = i + 1;
+    while (j < len) {
+      const code = withoutBlocks.charCodeAt(j);
+      if (code === 62 /* '>' */ || code === 60 /* '<' */) break;
+      j += 1;
+    }
+    if (j < len && withoutBlocks.charCodeAt(j) === 62 /* '>' */) {
+      out += ' ';
+      i = j + 1;
+    } else {
+      out += withoutBlocks.slice(i, j);
+      i = j;
+    }
+  }
+  return out;
+}
+
+interface KisQueueTask {
+  readonly priority: KisPriority | 'AUTH';
+  readonly enqueuedAtMs: number;
+  skippedCount: number;
+  readonly run: () => Promise<void>;
+}
+
+interface KisSlotLease {
+  readonly release: () => void;
+}
+/**
  * 지정 시간(ms)만큼 대기하며 `AbortSignal` 중단 시 타이머(`clearTimeout`)와 리스너를 즉시 정리한다.
  */
 function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
@@ -331,12 +612,30 @@ const intradayResponseSchema = z.object({
   })),
 });
 export class KisClient {
-  private token?: { value: string; until: number };
+  private token?: { value: string; until: number; untilMono?: number };
   private auth?: Promise<string>;
-  private queue: Promise<unknown> = Promise.resolve();
   private lastCall = -Infinity;
-  private pending = 0;
-  private nextAuthAt = 0;
+  private readonly laneCapacity: Record<KisPriority, number>;
+  private readonly laneOccupied: Record<KisPriority, number> = { P0: 0, P1: 0, P2: 0, P3: 0 };
+  /** 전체 우선순위 레인의 현재 점유(비행 중 + 대기열) 요청 합계를 반환한다(하위 호환 진단용). */
+  get pending(): number {
+    return (
+      this.laneOccupied.P0 +
+      this.laneOccupied.P1 +
+      this.laneOccupied.P2 +
+      this.laneOccupied.P3
+    );
+  }
+  private readonly lanes: Record<KisPriority, KisQueueTask[]> = { P0: [], P1: [], P2: [], P3: [] };
+  private readonly authQueue: KisQueueTask[] = [];
+  private pumpRunning = false;
+  private wakePacingWait?: () => void;
+  private activeTransportCount = 0;
+  private consecutiveP0Dispatches = 0;
+  private readonly starvationSkipLimit: number;
+  private readonly starvationAgingMs: number;
+  private readonly maxConsecutiveP0Burst: number;
+  private nextAuthAtMono = -Infinity;
   private authError?: Error;
   private balanceRequest?: Promise<ConnectionState>;
   private accountState = disconnectedConnection();
@@ -357,9 +656,13 @@ export class KisClient {
   private nextApprovalAt = -Infinity;
   private approvalDailyCount = { day: '', count: 0 };
   private dynamicCooldownMs = 0;
+  private dynamicCooldownUntilMs = -Infinity;
   private readonly retryBackoffMinMs: number;
   private readonly retryBackoffMaxMs: number;
   private readonly rateLimitCooldownMs: number;
+  private readonly rateLimitCooldownTtlMs: number;
+  private readonly maxResponseBytes: number;
+  private readonly maxErrorResponseBytes: number;
   private readonly random: () => number;
   private readonly monotonicNow: () => number;
   private consecutiveCircuitFailures = 0;
@@ -391,6 +694,44 @@ export class KisClient {
       ? options.rateLimitCooldownMs
       : defaultCooldown;
     this.rateLimitCooldownMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(0, Math.floor(rawCooldown)));
+    const rawCooldownTtl =
+      typeof options.rateLimitCooldownTtlMs === 'number' &&
+      Number.isFinite(options.rateLimitCooldownTtlMs) &&
+      options.rateLimitCooldownTtlMs > 0
+        ? Math.floor(options.rateLimitCooldownTtlMs)
+        : DEFAULT_RATE_LIMIT_COOLDOWN_TTL_MS;
+    this.rateLimitCooldownTtlMs = rawCooldownTtl;
+    this.maxResponseBytes =
+      typeof options.maxResponseBytes === 'number' &&
+      Number.isFinite(options.maxResponseBytes) &&
+      options.maxResponseBytes >= 64
+        ? Math.floor(options.maxResponseBytes)
+        : MAX_OK_RESPONSE_BYTES;
+    this.maxErrorResponseBytes =
+      typeof options.maxErrorResponseBytes === 'number' &&
+      Number.isFinite(options.maxErrorResponseBytes) &&
+      options.maxErrorResponseBytes >= 64
+        ? Math.floor(options.maxErrorResponseBytes)
+        : MAX_ERROR_RESPONSE_BYTES;
+    const sanitizeCap = (raw: number | undefined, fallback: number) =>
+      typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : fallback;
+    this.laneCapacity = {
+      P0: sanitizeCap(options.laneCapacities?.P0, DEFAULT_P0_RESERVED_SLOTS),
+      P1: sanitizeCap(options.laneCapacities?.P1, DEFAULT_P1_RESERVED_SLOTS),
+      P2: sanitizeCap(options.laneCapacities?.P2, DEFAULT_P2_MAX_SLOTS),
+      P3: sanitizeCap(options.laneCapacities?.P3, DEFAULT_P3_MAX_SLOTS),
+    };
+    this.starvationSkipLimit = sanitizeCap(options.starvationSkipLimit, DEFAULT_STARVATION_SKIP_LIMIT);
+    this.starvationAgingMs =
+      typeof options.starvationAgingMs === 'number' &&
+      Number.isFinite(options.starvationAgingMs) &&
+      options.starvationAgingMs > 0
+        ? Math.floor(options.starvationAgingMs)
+        : DEFAULT_STARVATION_AGING_MS;
+    this.maxConsecutiveP0Burst = sanitizeCap(
+      options.maxConsecutiveP0Burst,
+      DEFAULT_MAX_CONSECUTIVE_P0_BURST,
+    );
     this.random = options.random ?? Math.random;
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.circuitBreakerThreshold =
@@ -471,9 +812,36 @@ export class KisClient {
       }
     }
   }
-  /** 현재 EGW00201 동적 쿨다운 값(ms)을 반환한다(관측·테스트 검증용). */
+  /** 현재 단조 시각 TTL 만료를 반영한 유효 EGW00201 동적 쿨다운 값(ms)을 반환한다(관측·테스트 검증용). */
   currentDynamicCooldownMs(): number {
+    if (this.dynamicCooldownMs <= 0) return 0;
+    if (this.monotonicNow() >= this.dynamicCooldownUntilMs) {
+      this.dynamicCooldownMs = 0;
+      this.dynamicCooldownUntilMs = -Infinity;
+      return 0;
+    }
     return this.dynamicCooldownMs;
+  }
+  /** 4레인 우선순위 큐의 레인별 점유 슬롯·대기 건수·전용 인증 대기 상태를 반환한다(관측·테스트 검증용). */
+  queueSnapshot(): {
+    occupied: Record<KisPriority, number>;
+    queued: Record<KisPriority, number>;
+    capacity: Record<KisPriority, number>;
+    authQueued: number;
+    activeTransportCount: number;
+  } {
+    return {
+      occupied: { ...this.laneOccupied },
+      queued: {
+        P0: this.lanes.P0.length,
+        P1: this.lanes.P1.length,
+        P2: this.lanes.P2.length,
+        P3: this.lanes.P3.length,
+      },
+      capacity: { ...this.laneCapacity },
+      authQueued: this.authQueue.length,
+      activeTransportCount: this.activeTransportCount,
+    };
   }
   currentTimeMs(): number {
     return this.now();
@@ -501,17 +869,14 @@ export class KisClient {
     return createHash('sha256').update(this.credentials.account + ':' + this.credentials.product).digest('hex');
   }
   configured() { const c = this.credentials; return Boolean(validSecret(c.key) && validSecret(c.secret) && /^\d{8}$/.test(c.account) && /^\d{2}$/.test(c.product)); }
-  /**
-   * 문자열에서 앱 키·시크릿·계좌번호(CANO/ACNT_PRDT_CD)·Bearer 토큰·승인키·HTS ID·쿼리스트링 및 추가 민감 문자열을 마스킹한다.
-   */
-  redactSensitive(text: string, extraSecrets: readonly (string | undefined | null)[] = []): string {
+  private collectClientSecrets(extraSecrets: readonly (string | undefined | null)[] = []): (string | undefined | null)[] {
     const combinedAccount = this.credentials.account && this.credentials.product
       ? [
           `${this.credentials.account}-${this.credentials.product}`,
           `${this.credentials.account}${this.credentials.product}`,
         ]
       : [];
-    return redactSharedSensitive(text, [
+    return [
       ...combinedAccount,
       this.credentials.key,
       this.credentials.secret,
@@ -521,7 +886,13 @@ export class KisClient {
       process.env.KIS_HTS_ID,
       process.env.KIS_WS_APPROVAL_KEY,
       ...extraSecrets,
-    ]);
+    ];
+  }
+  /**
+   * 문자열에서 앱 키·시크릿·계좌번호(CANO/ACNT_PRDT_CD)·Bearer 토큰·승인키·HTS ID·쿼리스트링 및 추가 민감 문자열을 마스킹한다.
+   */
+  redactSensitive(text: string, extraSecrets: readonly (string | undefined | null)[] = []): string {
+    return redactSharedSensitive(text, this.collectClientSecrets(extraSecrets));
   }
   /** KIS 응답 코드가 민감정보를 포함하지 않는 안전한 식별자 패턴인지 검증한다. */
   private extractSafeCode(raw: unknown): string | undefined {
@@ -551,17 +922,33 @@ export class KisClient {
           ? body.error_description
           : rawText;
     if (!candidate) return undefined;
-    const stripped = candidate
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
+    // 1단계: 윈도우 상한 내 선행 마스킹으로 경계에 걸친 비밀값을 제거한 뒤 선형 HTML 태그 제거 수행
+    const preRedacted = this.redactSensitive(candidate);
+    const stripped = stripHtmlLinear(preRedacted)
       .replace(/[\x00-\x1f\x7f]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     if (!stripped) return undefined;
+    // 2단계: 태그 제거 후 결합된 잔여 문자열 재마스킹
     const redacted = this.redactSensitive(stripped).replace(/\s+/g, ' ').trim();
     if (!redacted) return undefined;
-    return redacted.length > MAX_SUMMARY_LENGTH ? `${redacted.slice(0, MAX_SUMMARY_LENGTH - 1)}…` : redacted;
+    if (redacted.length <= MAX_SUMMARY_LENGTH) return redacted;
+    // 3단계: 코드포인트 안전 절단 및 잘린 [REDACTED] 조각 보정 후 최종 재마스킹
+    let shortened = sliceCodePointSafe(redacted, MAX_SUMMARY_LENGTH - 1);
+    const lastBracket = shortened.lastIndexOf('[');
+    if (
+      lastBracket >= 0 &&
+      lastBracket > shortened.length - '[REDACTED]'.length &&
+      redacted.slice(lastBracket, lastBracket + '[REDACTED]'.length) === '[REDACTED]'
+    ) {
+      const prefix = shortened.slice(0, lastBracket);
+      shortened =
+        prefix.length + '[REDACTED]'.length <= MAX_SUMMARY_LENGTH - 1
+          ? `${prefix}[REDACTED]`
+          : prefix.trimEnd();
+    }
+    const finalRedacted = this.redactSensitive(shortened).trim();
+    return finalRedacted ? `${finalRedacted}…` : undefined;
   }
   /** 민감정보가 완전히 마스킹된 단일행 JSON 구조화 오류 로그를 출력한다. */
   private logKisError(entry: {
@@ -573,7 +960,7 @@ export class KisClient {
     attempt: number;
     msgSummary?: string;
   }) {
-    const payload = {
+    const rawPayload = {
       event: 'kis_api_error',
       timestamp: new Date(this.now()).toISOString(),
       trId: entry.trId ?? null,
@@ -582,28 +969,51 @@ export class KisClient {
       msgCode: entry.msgCode ?? null,
       kind: entry.kind,
       attempt: entry.attempt,
-      msgSummary: entry.msgSummary ? this.redactSensitive(entry.msgSummary) : null,
+      msgSummary: entry.msgSummary ?? null,
     };
-    const line = this.redactSensitive(JSON.stringify(payload));
+    const sanitizedPayload = redactSensitiveValue(
+      rawPayload,
+      this.collectClientSecrets(),
+      process.env,
+      text => this.redactSensitive(text),
+    );
+    const line = JSON.stringify(sanitizedPayload);
     if (entry.httpStatus >= 500 || entry.kind === 'upstream' || entry.kind === 'network') {
       console.error(line);
     } else {
       console.warn(line);
     }
   }
-  /** EGW00201 수신 시 다음 직렬 큐 요청에 일시적 추가 쿨다운을 설정한다. */
+  /** EGW00201 수신 시 연속 발생 횟수에 따라 단계 증가(상한 캡) 및 단조 시각 TTL을 갱신한다. */
   private applyRateLimitCooldown() {
-    if (this.rateLimitCooldownMs > 0) {
-      this.dynamicCooldownMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, this.rateLimitCooldownMs);
+    if (this.rateLimitCooldownMs <= 0) return;
+    const active = this.currentDynamicCooldownMs();
+    const stepped = active > 0 ? Math.max(this.rateLimitCooldownMs, active * 2) : this.rateLimitCooldownMs;
+    this.dynamicCooldownMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, stepped);
+    this.dynamicCooldownUntilMs = this.monotonicNow() + this.rateLimitCooldownTtlMs;
+  }
+  /** 정상 응답 수신 시 동적 쿨다운을 즉시 0으로 리셋하지 않고 절반씩 점진 감쇠한다. */
+  private decayRateLimitCooldown() {
+    const active = this.currentDynamicCooldownMs();
+    if (active <= 0) return;
+    const minFloor = Math.min(250, Math.max(1, Math.floor(this.rateLimitCooldownMs / 4)));
+    const next = Math.floor(active / 2);
+    if (next < minFloor) {
+      this.dynamicCooldownMs = 0;
+      this.dynamicCooldownUntilMs = -Infinity;
+    } else {
+      this.dynamicCooldownMs = next;
     }
   }
-  /** 화이트리스트 GET 재시도에 사용할 지터 백오프 시간(ms)을 계산한다. */
-  private computeRetryBackoffMs(): number {
+  /** 화이트리스트 GET 재시도에 사용할 지터 백오프 시간(ms)을 계산한다(닫힌 구간 [min, max] 보장). */
+  computeRetryBackoffMs(): number {
     if (this.retryBackoffMaxMs <= 0) return 0;
     const span = this.retryBackoffMaxMs - this.retryBackoffMinMs;
     if (span <= 0) return this.retryBackoffMinMs;
-    const sample = Math.min(1, Math.max(0, this.random()));
-    return this.retryBackoffMinMs + Math.floor(sample * (span + 1));
+    const raw = this.random();
+    const normalized = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+    const candidate = this.retryBackoffMinMs + Math.floor(normalized * (span + 1));
+    return Math.min(this.retryBackoffMaxMs, Math.max(this.retryBackoffMinMs, candidate));
   }
   limitRequestsFor(ms: number) {
     this.requestDeadline = Math.min(this.requestDeadline, this.monotonicNow() + ms);
@@ -616,256 +1026,697 @@ export class KisClient {
     return { phase: missing.length ? 'missing' : this.configured() ? 'present' : 'invalid', missing };
   }
   minimumRequestWaitMs() {
-    return Math.max(0, this.spacing + this.extraSpacingMs + this.dynamicCooldownMs - (this.monotonicNow() - this.lastCall));
+    const activeCooldown = this.currentDynamicCooldownMs();
+    return Math.max(0, this.spacing + this.extraSpacingMs + activeCooldown - (this.monotonicNow() - this.lastCall));
   }
-  private async send(path: string, init: RequestInit, beforeSend?: BeforeSend, signal?: AbortSignal, attempt = 1) {
+  private acquireSlotLease(priority: KisPriority, signal?: AbortSignal): KisSlotLease {
     signal?.throwIfAborted();
-    if (this.pending >= 30) throw new KisNotSent('KIS 요청 대기가 많습니다. 잠시 후 다시 확인하세요.', 'rate-limit');
-    this.pending++;
-    const job = this.queue.catch(() => {}).then(async () => {
-      for (let wait = this.minimumRequestWaitMs(); wait > 0; wait = this.minimumRequestWaitMs()) await sleepWithSignal(wait, signal);
-      signal?.throwIfAborted();
-      let requestSignal: AbortSignal | undefined;
-      const checkRequestWindow = () => {
-        signal?.throwIfAborted();
-        const remaining = Math.min(this.requestDeadline - this.monotonicNow(), this.requestWallDeadline - Date.now());
-        if (remaining <= 0) throw new KisNotSent('승인된 조회 시간이 종료되었습니다. 자동 재조회하지 마세요.');
-        const timeout = AbortSignal.timeout(Math.max(1, Math.floor(Math.min(this.requestSeconds * 1000, remaining))));
-        requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    if (this.laneOccupied[priority] >= this.laneCapacity[priority]) {
+      throw new KisNotSent('KIS 요청 대기가 많습니다. 잠시 후 다시 확인하세요.', 'rate-limit');
+    }
+    this.laneOccupied[priority] += 1;
+    let released = false;
+    return {
+      release: () => {
+        if (!released) {
+          released = true;
+          this.laneOccupied[priority] = Math.max(0, this.laneOccupied[priority] - 1);
+        }
+      },
+    };
+  }
+  private hasQueuedTasks(): boolean {
+    return (
+      this.authQueue.length > 0 ||
+      this.lanes.P0.length > 0 ||
+      this.lanes.P1.length > 0 ||
+      this.lanes.P2.length > 0 ||
+      this.lanes.P3.length > 0
+    );
+  }
+  private isTaskStarved(entry: KisQueueTask, nowMono: number): boolean {
+    return (
+      entry.skippedCount >= this.starvationSkipLimit ||
+      nowMono - entry.enqueuedAtMs >= this.starvationAgingMs
+    );
+  }
+  private selectNextTask(): KisQueueTask | undefined {
+    // 1) /oauth2/tokenP 전용 경로는 4레인 큐 외부에서 최우선 처리(포화 중 토큰 만료 데드락 원천 차단)
+    if (this.authQueue.length > 0) {
+      return this.authQueue.shift();
+    }
+
+    const nowMono = this.monotonicNow();
+    const bumpOtherLaneHeads = (chosenLane: KisPriority) => {
+      for (const lane of PRIORITY_LANES) {
+        if (lane !== chosenLane && this.lanes[lane].length > 0) {
+          this.lanes[lane][0]!.skippedCount += 1;
+        }
+      }
+    };
+
+    // 2) 긴급 보호청산·취소(P0)는 연속 폭주 상한 이내에서 지연 없이 즉시 최우선 실행
+    if (this.lanes.P0.length > 0 && this.consecutiveP0Dispatches < this.maxConsecutiveP0Burst) {
+      const picked = this.lanes.P0.shift()!;
+      this.consecutiveP0Dispatches += 1;
+      bumpOtherLaneHeads('P0');
+      return picked;
+    }
+
+    // 3) 기아 방지(Aging / 건너뜀 상한 도달): 가장 오래 굶주린 하위 레인 선두 항목 1건을 승격
+    let starvedLane: KisPriority | undefined;
+    let starvedHead: KisQueueTask | undefined;
+    for (const lane of PRIORITY_LANES) {
+      const head = this.lanes[lane][0];
+      if (!head || !this.isTaskStarved(head, nowMono)) continue;
+      if (
+        !starvedHead ||
+        head.skippedCount > starvedHead.skippedCount ||
+        (head.skippedCount === starvedHead.skippedCount && head.enqueuedAtMs < starvedHead.enqueuedAtMs)
+      ) {
+        starvedLane = lane;
+        starvedHead = head;
+      }
+    }
+    if (starvedLane) {
+      const picked = this.lanes[starvedLane].shift()!;
+      this.consecutiveP0Dispatches = starvedLane === 'P0' ? 1 : 0;
+      bumpOtherLaneHeads(starvedLane);
+      return picked;
+    }
+
+    // 4) 기본 우선순위 순서(P0 > P1 > P2 > P3)
+    for (const lane of PRIORITY_LANES) {
+      if (this.lanes[lane].length > 0) {
+        const picked = this.lanes[lane].shift()!;
+        this.consecutiveP0Dispatches = lane === 'P0' ? this.consecutiveP0Dispatches + 1 : 0;
+        bumpOtherLaneHeads(lane);
+        return picked;
+      }
+    }
+    return undefined;
+  }
+  private ensurePump(): void {
+    if (this.pumpRunning) return;
+    this.pumpRunning = true;
+    void this.drainQueue();
+  }
+  /**
+   * 다음 송신 가능 시각(최소 요청 간격 + 동적 쿨다운)이 열릴 때까지 큐 항목을 인출하지 않고 대기한다.
+   * 대기 도중 모든 큐 항목이 취소되어 큐가 비면 타이머를 즉시 해제하고 복귀한다.
+   */
+  private async waitForPacingSlot(): Promise<void> {
+    for (
+      let wait = this.minimumRequestWaitMs();
+      wait > 0 && this.hasQueuedTasks();
+      wait = this.minimumRequestWaitMs()
+    ) {
+      await new Promise<void>(resolve => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (this.wakePacingWait === onQueueCheck) {
+            this.wakePacingWait = undefined;
+          }
+          resolve();
+        };
+        const onQueueCheck = () => {
+          if (!this.hasQueuedTasks()) {
+            finish();
+          }
+        };
+        this.wakePacingWait = onQueueCheck;
+        const timer = setTimeout(finish, wait);
+      });
+    }
+  }
+  private async drainQueue(): Promise<void> {
+    try {
+      // 동일 마이크로태스크 틱에 동시 유입된 요청들이 각 우선순위 레인에 정렬된 뒤 선출하도록 1회 양보
+      await Promise.resolve();
+      while (this.hasQueuedTasks()) {
+        // 송신 가능 시각까지 대기한 직후 최우선 레인을 재평가하여 대기 중 도착한 상위 레인(P0/AUTH) 선점을 보장한다.
+        await this.waitForPacingSlot();
+        const next = this.selectNextTask();
+        if (!next) break;
+        const wasAuth = next.priority === 'AUTH';
+        this.activeTransportCount += 1;
+        try {
+          await next.run();
+        } finally {
+          this.activeTransportCount = Math.max(0, this.activeTransportCount - 1);
+        }
+        if (wasAuth) {
+          for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+          }
+        }
+      }
+    } finally {
+      this.pumpRunning = false;
+      if (this.hasQueuedTasks()) {
+        this.ensurePump();
+      }
+    }
+  }
+  private enqueueTask<T>(
+    priority: KisPriority | 'AUTH',
+    lease: KisSlotLease | null,
+    signal: AbortSignal | undefined,
+    execute: () => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      lease?.release();
+      return Promise.reject(signal.reason);
+    }
+    return new Promise<T>((resolve, reject) => {
+      let startedOrCancelled = false;
+      let onAbort: (() => void) | undefined;
+      const detachAbort = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
       };
-      // A strategy checks the transport deadline under the same SQLite lock as its dispatch marker.
-      beforeSend?.(checkRequestWindow);
-      if (!requestSignal) checkRequestWindow();
-      const targetUrl = this.baseOrigin + path;
-      const parsedTarget = new URL(targetUrl);
-      if (!path.startsWith('/') || path.startsWith('//') || parsedTarget.origin !== this.baseOrigin) {
-        throw new Error('비허용 KIS 요청 경로입니다.');
+      const entry: KisQueueTask = {
+        priority,
+        enqueuedAtMs: this.monotonicNow(),
+        skippedCount: 0,
+        run: async () => {
+          if (startedOrCancelled) return;
+          startedOrCancelled = true;
+          detachAbort();
+          if (signal?.aborted) {
+            lease?.release();
+            reject(signal.reason);
+            return;
+          }
+          try {
+            resolve(await execute());
+          } catch (err) {
+            reject(err);
+          }
+        },
+      };
+      if (signal) {
+        onAbort = () => {
+          if (startedOrCancelled) return;
+          startedOrCancelled = true;
+          detachAbort();
+          const queueList = priority === 'AUTH' ? this.authQueue : this.lanes[priority];
+          const idx = queueList.indexOf(entry);
+          if (idx >= 0) queueList.splice(idx, 1);
+          lease?.release();
+          this.wakePacingWait?.();
+          reject(signal.reason);
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
       }
-      assertPaperKisRestEndpoint(targetUrl);
-      const endpoint = parsedTarget.pathname;
-      const rawTrId = new Headers(init.headers).get('tr_id') ?? undefined;
-      const requestTrId = rawTrId && /^(?:VTTC|FHKST)[A-Z0-9]+$/.test(rawTrId) ? rawTrId : undefined;
-      const options: RequestInit = { ...init, redirect: 'error', signal: requestSignal };
-      let response: Response;
-      try {
-        let pendingResponse: Promise<Response>;
-        try { pendingResponse = this.transport(targetUrl, options); }
-        finally { this.lastCall = this.monotonicNow(); }
-        response = await within(pendingResponse, signal);
+      if (priority === 'AUTH') {
+        this.authQueue.push(entry);
+      } else {
+        this.lanes[priority].push(entry);
       }
+      this.ensurePump();
+    });
+  }
+  private async executeTransport(
+    path: string,
+    init: RequestInit,
+    beforeSend?: BeforeSend,
+    signal?: AbortSignal,
+    attempt = 1,
+  ) {
+    for (let wait = this.minimumRequestWaitMs(); wait > 0; wait = this.minimumRequestWaitMs()) {
+      await sleepWithSignal(wait, signal);
+    }
+    signal?.throwIfAborted();
+    let requestSignal: AbortSignal | undefined;
+    const checkRequestWindow = () => {
+      signal?.throwIfAborted();
+      const remaining = Math.min(this.requestDeadline - this.monotonicNow(), this.requestWallDeadline - Date.now());
+      if (remaining <= 0) throw new KisNotSent('승인된 조회 시간이 종료되었습니다. 자동 재조회하지 마세요.');
+      const timeout = AbortSignal.timeout(Math.max(1, Math.floor(Math.min(this.requestSeconds * 1000, remaining))));
+      requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    };
+    // A strategy checks the transport deadline under the same SQLite lock as its dispatch marker.
+    beforeSend?.(checkRequestWindow);
+    if (!requestSignal) checkRequestWindow();
+    const targetUrl = this.baseOrigin + path;
+    const parsedTarget = new URL(targetUrl);
+    if (!path.startsWith('/') || path.startsWith('//') || parsedTarget.origin !== this.baseOrigin) {
+      throw new Error('비허용 KIS 요청 경로입니다.');
+    }
+    assertPaperKisRestEndpoint(targetUrl);
+    const endpoint = parsedTarget.pathname;
+    const isAuthEndpoint = endpoint === '/oauth2/tokenP' || endpoint === '/oauth2/Approval';
+    const effectiveMethod = (init.method ?? 'GET').toUpperCase();
+    const rawTrId = new Headers(init.headers).get('tr_id') ?? undefined;
+    const requestTrId = rawTrId && /^(?:VTTC|FHKST)[A-Z0-9]+$/.test(rawTrId) ? rawTrId : undefined;
+    const canClassifyAuthExpired =
+      effectiveMethod === 'GET' && isRetryableIdempotentGet(effectiveMethod, endpoint, requestTrId);
+    const options: RequestInit = { ...init, redirect: 'error', signal: requestSignal };
+    let response: Response;
+    try {
+      let pendingResponse: Promise<Response>;
+      try { pendingResponse = this.transport(targetUrl, options); }
+      finally { this.lastCall = this.monotonicNow(); }
+      response = await within(pendingResponse, signal);
+    }
+    catch {
+      const msg = 'KIS 모의 서버 통신 실패 또는 시간 초과입니다. 실전 서버로 대체하지 않습니다.';
+      this.recordCircuitFailure({ kind: 'network', endpoint, message: msg });
+      throw new KisFailure(msg, 'network', {
+        endpoint,
+        ...(requestTrId ? { trId: requestTrId } : {}),
+      });
+    }
+    if (
+      response.status === 401 &&
+      canClassifyAuthExpired &&
+      !response.headers.get('content-type')?.includes('json')
+    ) {
+      this.logKisError({
+        trId: requestTrId,
+        endpoint,
+        httpStatus: response.status,
+        kind: 'expired',
+        attempt,
+      });
+      throw new KisAuthExpired('KIS 모의 인증이 만료되거나 거부되었습니다.', {
+        httpStatus: response.status,
+        endpoint,
+        ...(requestTrId ? { trId: requestTrId } : {}),
+      });
+    }
+    const byteCap = response.ok ? this.maxResponseBytes : this.maxErrorResponseBytes;
+    let rawText = '';
+    let bodyTruncated = false;
+    try {
+      const readRes = await readLimitedText(response, byteCap, signal);
+      rawText = readRes.text;
+      bodyTruncated = readRes.truncated;
+    }
+    catch {
+      const msg = 'KIS 모의 응답 수신 실패 또는 시간 초과입니다.';
+      this.recordCircuitFailure({ kind: 'network', endpoint, httpStatus: response.status, message: msg });
+      throw new KisFailure(msg, 'network', {
+        httpStatus: response.status,
+        endpoint,
+        ...(requestTrId ? { trId: requestTrId } : {}),
+      });
+    }
+    if (response.ok && bodyTruncated) {
+      const summary = isAuthEndpoint ? undefined : this.summarizeUpstreamBody(undefined, rawText);
+      this.logKisError({
+        trId: requestTrId,
+        endpoint,
+        httpStatus: response.status,
+        kind: 'contract',
+        attempt,
+        msgSummary: summary,
+      });
+      throw new KisFailure('KIS 응답 본문이 허용 크기를 초과했습니다.', 'contract', {
+        httpStatus: response.status,
+        endpoint,
+        ...(requestTrId ? { trId: requestTrId } : {}),
+        ...(summary ? { detail: summary } : {}),
+      });
+    }
+    let data: unknown;
+    if (rawText.trim().length > 0) {
+      try { data = JSON.parse(rawText); }
       catch {
-        const msg = 'KIS 모의 서버 통신 실패 또는 시간 초과입니다. 실전 서버로 대체하지 않습니다.';
-        this.recordCircuitFailure({ kind: 'network', endpoint, message: msg });
-        throw new KisFailure(msg, 'network', {
-          endpoint,
-          ...(requestTrId ? { trId: requestTrId } : {}),
-        });
+        if (response.ok) {
+          const summary = isAuthEndpoint ? undefined : this.summarizeUpstreamBody(undefined, rawText);
+          this.logKisError({
+            trId: requestTrId,
+            endpoint,
+            httpStatus: response.status,
+            kind: 'contract',
+            attempt,
+            msgSummary: summary,
+          });
+          throw new KisFailure('KIS 응답 형식이 JSON이 아닙니다.', 'contract', {
+            httpStatus: response.status,
+            endpoint,
+            ...(requestTrId ? { trId: requestTrId } : {}),
+            ...(summary ? { detail: summary } : {}),
+          });
+        }
       }
-      if (response.status === 401 && init.method !== 'POST' && !response.headers.get('content-type')?.includes('json')) {
+    } else if (response.ok) {
+      this.logKisError({
+        trId: requestTrId,
+        endpoint,
+        httpStatus: response.status,
+        kind: 'contract',
+        attempt,
+      });
+      throw new KisFailure('KIS 응답 형식이 JSON이 아닙니다.', 'contract', {
+        httpStatus: response.status,
+        endpoint,
+        ...(requestTrId ? { trId: requestTrId } : {}),
+      });
+    }
+    if (response.ok && (data === null || typeof data !== 'object' || Array.isArray(data))) {
+      const summary = isAuthEndpoint ? undefined : this.summarizeUpstreamBody(undefined, rawText);
+      this.logKisError({
+        trId: requestTrId,
+        endpoint,
+        httpStatus: response.status,
+        kind: 'contract',
+        attempt,
+        msgSummary: summary,
+      });
+      throw new KisFailure('KIS 응답 형식이 JSON 객체가 아닙니다.', 'contract', {
+        httpStatus: response.status,
+        endpoint,
+        ...(requestTrId ? { trId: requestTrId } : {}),
+        ...(summary ? { detail: summary } : {}),
+      });
+    }
+    const body = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
+    const code = 'msg_cd' in body ? body.msg_cd : 'error_code' in body ? body.error_code : undefined;
+    // 인증 경로(/oauth2/tokenP, /oauth2/Approval)는 확인된 공식 KIS 오류 코드 allowlist 외의 미등록 코드를 UNKNOWN_AUTH_ERROR로 치환한다(R3-M2).
+    const safeMsgCode = isAuthEndpoint
+      ? typeof code === 'string' && code.trim().length > 0
+        ? ALLOWED_KIS_AUTH_ERROR_CODES.has(code.trim())
+          ? (this.extractSafeCode(code.trim()) ?? UNKNOWN_AUTH_ERROR_CODE)
+          : UNKNOWN_AUTH_ERROR_CODE
+        : undefined
+      : this.extractSafeCode(code);
+    const msgSummary = isAuthEndpoint ? undefined : this.summarizeUpstreamBody(body, rawText);
+    const rateLimited = code === 'EGW00201' || code === 'EGW00133' || response.status === 429;
+    const authKeyDenied = ['EGW00103', 'EGW00105'].includes(typeof code === 'string' ? code : '');
+    const denied = ['EGW00103', 'EGW00105', 'EGW00121', 'EGW00122'].includes(typeof code === 'string' ? code : '') || response.status === 401 || response.status === 403;
+    if (code === 'EGW00201') {
+      this.applyRateLimitCooldown();
+    }
+    const meta: KisFailureMeta = {
+      httpStatus: response.status,
+      ...(safeMsgCode ? { code: safeMsgCode } : {}),
+      ...(requestTrId ? { trId: requestTrId } : {}),
+      endpoint,
+      ...(!isAuthEndpoint && msgSummary ? { detail: msgSummary } : {}),
+    };
+    if (!response.ok) {
+      if (!rateLimited && canClassifyAuthExpired && code === 'EGW00123') {
+        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
+        throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
+      }
+      if (!rateLimited && canClassifyAuthExpired && response.status === 401 && !authKeyDenied) {
+        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
+        throw new KisAuthExpired('KIS 모의 인증이 만료되거나 거부되었습니다.', meta);
+      }
+      const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'upstream';
+      const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
+      const guidance = rateLimited
+        ? '호출 제한 후 잠시 기다려 다시 확인하세요.'
+        : denied
+          ? '모의 키·서비스 권한을 확인하세요.'
+          : '서비스 상태를 확인하고 다시 조회하세요.';
+      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
+      const errMessage = `KIS 모의 API가 HTTP ${response.status}로 거부했습니다${codeTag}. ${guidance}`;
+      this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: errMessage });
+      throw new KisFailure(errMessage, kind, meta);
+    }
+    const isOrderMutationEndpoint = effectiveMethod === 'POST' && !isAuthEndpoint;
+    const hasRtCdField = 'rt_cd' in body;
+    const hasErrorCodeField = (effectiveMethod !== 'POST' || isAuthEndpoint) && 'error_code' in body;
+    if (hasRtCdField && body.rt_cd !== '0') {
+      const rawRtCd = body.rt_cd;
+      const rawMsgCd = body.msg_cd;
+      const rawMsg1 = body.msg1;
+      // 주문·취소 POST는 strict allowlist 구조 검증을 통과한 경우에만 KisRejected로 인정하고,
+      // 그 외 모든 미지 키·중첩 구조·모순 응답은 계약 오류(KisFailure -> 원장 unknown)로 보존한다(R4-B1).
+      const validRtCd = rawRtCd === '1';
+      const validMsgCd =
+        typeof rawMsgCd === 'string' &&
+        rawMsgCd.trim().length > 0 &&
+        /^[A-Za-z0-9_-]{1,30}$/.test(rawMsgCd.trim());
+      const validMsg1 = rawMsg1 === undefined || rawMsg1 === null || typeof rawMsg1 === 'string';
+      const validRejectionContract = isOrderMutationEndpoint
+        ? isValidOrderMutationRejectionBody(data)
+        : validRtCd && validMsgCd && validMsg1;
+      if (!validRejectionContract) {
         this.logKisError({
           trId: requestTrId,
           endpoint,
           httpStatus: response.status,
-          kind: 'expired',
+          msgCode: safeMsgCode,
+          kind: 'contract',
           attempt,
+          msgSummary,
         });
-        throw new KisAuthExpired('KIS 모의 인증이 만료되거나 거부되었습니다.', {
-          httpStatus: response.status,
-          endpoint,
-          ...(requestTrId ? { trId: requestTrId } : {}),
-        });
+        throw new KisFailure('KIS 응답의 결과 코드(rt_cd/msg_cd) 계약을 확인할 수 없습니다.', 'contract', meta);
       }
-      let rawText = '';
-      try { rawText = await within(response.text(), signal); }
-      catch {
-        const msg = 'KIS 모의 응답 수신 실패 또는 시간 초과입니다.';
-        this.recordCircuitFailure({ kind: 'network', endpoint, httpStatus: response.status, message: msg });
-        throw new KisFailure(msg, 'network', {
-          httpStatus: response.status,
-          endpoint,
-          ...(requestTrId ? { trId: requestTrId } : {}),
-        });
-      }
-      let data: unknown;
-      if (rawText.trim().length > 0) {
-        try { data = JSON.parse(rawText); }
-        catch {
-          if (response.ok) {
-            const summary = this.summarizeUpstreamBody(undefined, rawText);
-            this.logKisError({
-              trId: requestTrId,
-              endpoint,
-              httpStatus: response.status,
-              kind: 'contract',
-              attempt,
-              msgSummary: summary,
-            });
-            throw new KisFailure('KIS 응답 형식이 JSON이 아닙니다.', 'contract', {
-              httpStatus: response.status,
-              endpoint,
-              ...(requestTrId ? { trId: requestTrId } : {}),
-              ...(summary ? { detail: summary } : {}),
-            });
-          }
-        }
-      } else if (response.ok) {
-        throw new KisFailure('KIS 응답 형식이 JSON이 아닙니다.', 'contract', {
-          httpStatus: response.status,
-          endpoint,
-          ...(requestTrId ? { trId: requestTrId } : {}),
-        });
-      }
-      const body = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
-      const code = 'msg_cd' in body ? body.msg_cd : 'error_code' in body ? body.error_code : undefined;
-      const safeMsgCode = this.extractSafeCode(code);
-      const msgSummary = this.summarizeUpstreamBody(body, rawText);
-      const rateLimited = code === 'EGW00201' || code === 'EGW00133' || response.status === 429;
-      const authKeyDenied = ['EGW00103', 'EGW00105'].includes(typeof code === 'string' ? code : '');
-      const denied = ['EGW00103', 'EGW00105', 'EGW00121', 'EGW00122'].includes(typeof code === 'string' ? code : '') || response.status === 401 || response.status === 403;
-      if (code === 'EGW00201') {
-        this.applyRateLimitCooldown();
-      }
-      const isAuthEndpoint = endpoint === '/oauth2/tokenP' || endpoint === '/oauth2/Approval';
-      const meta: KisFailureMeta = {
-        httpStatus: response.status,
-        ...(safeMsgCode ? { code: safeMsgCode } : {}),
-        ...(requestTrId ? { trId: requestTrId } : {}),
-        endpoint,
-        ...(!isAuthEndpoint && msgSummary ? { detail: msgSummary } : {}),
-      };
-      if (code === 'EGW00123' && init.method !== 'POST') {
+      if (!rateLimited && canClassifyAuthExpired && code === 'EGW00123') {
         this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
-      if (response.status === 401 && init.method !== 'POST' && !rateLimited && !authKeyDenied) {
+      const safeCode = safeMsgCode ?? 'UNKNOWN';
+      const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'rejected';
+      const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
+      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
+      const rejectMessage = rateLimited
+        ? `KIS 모의 호출 한도를 초과했습니다${codeTag}. 잠시 후 다시 확인하세요.`
+        : denied
+          ? `KIS 모의 인증·권한이 거부되었습니다${codeTag}. 모의 계좌·키·서비스 신청을 확인하세요.`
+          : `KIS 모의 요청 거부 (${safeCode}). 모의 계좌·키·이용 가능 시간을 확인하세요.`;
+      this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: rejectMessage });
+      throw new KisRejected(
+        rejectMessage,
+        kind,
+        meta,
+      );
+    }
+    if (hasErrorCodeField) {
+      const rawErrorCode = body.error_code;
+      const validErrorCode =
+        typeof rawErrorCode === 'string' &&
+        rawErrorCode.trim().length > 0 &&
+        /^[A-Za-z0-9_-]{1,30}$/.test(rawErrorCode.trim());
+      if (!validErrorCode) {
+        this.logKisError({
+          trId: requestTrId,
+          endpoint,
+          httpStatus: response.status,
+          msgCode: safeMsgCode,
+          kind: 'contract',
+          attempt,
+          msgSummary,
+        });
+        throw new KisFailure('KIS 응답의 오류 코드(error_code) 계약을 확인할 수 없습니다.', 'contract', meta);
+      }
+      if (!rateLimited && canClassifyAuthExpired && code === 'EGW00123') {
         this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
-        throw new KisAuthExpired('KIS 모의 인증이 만료되거나 거부되었습니다.', meta);
+        throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
-      if (!response.ok) {
-        const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'upstream';
-        const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
-        const guidance = rateLimited
-          ? '호출 제한 후 잠시 기다려 다시 확인하세요.'
-          : denied
-            ? '모의 키·서비스 권한을 확인하세요.'
-            : '서비스 상태를 확인하고 다시 조회하세요.';
-        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
-        const errMessage = `KIS 모의 API가 HTTP ${response.status}로 거부했습니다${codeTag}. ${guidance}`;
-        this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: errMessage });
-        throw new KisFailure(errMessage, kind, meta);
-      }
-      if (('rt_cd' in body && body.rt_cd !== '0') || ((init.method !== 'POST' || endpoint === '/oauth2/tokenP' || endpoint === '/oauth2/Approval') && 'error_code' in body)) {
-        if (code === 'EGW00123') {
-          this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
-          throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
-        }
-        const safeCode = safeMsgCode ?? 'UNKNOWN';
-        const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'rejected';
-        const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
-        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
-        const rejectMessage = rateLimited
-          ? `KIS 모의 호출 한도를 초과했습니다${codeTag}. 잠시 후 다시 확인하세요.`
-          : denied
-            ? `KIS 모의 인증·권한이 거부되었습니다${codeTag}. 모의 계좌·키·서비스 신청을 확인하세요.`
-            : `KIS 모의 요청 거부 (${safeCode}). 모의 계좌·키·이용 가능 시간을 확인하세요.`;
-        this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: rejectMessage });
-        throw new KisRejected(
-          rejectMessage,
-          kind,
-          meta,
-        );
-      }
-      this.dynamicCooldownMs = 0;
-      this.consecutiveCircuitFailures = 0;
-      this.circuitOpenUntilMs = -Infinity;
-      return { response, data };
-    });
-    this.queue = job;
-    try { return await within(job, signal); } finally { this.pending--; }
+      const safeCode = safeMsgCode ?? 'UNKNOWN';
+      const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'rejected';
+      const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
+      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
+      const rejectMessage = rateLimited
+        ? `KIS 모의 호출 한도를 초과했습니다${codeTag}. 잠시 후 다시 확인하세요.`
+        : denied
+          ? `KIS 모의 인증·권한이 거부되었습니다${codeTag}. 모의 계좌·키·서비스 신청을 확인하세요.`
+          : `KIS 모의 요청 거부 (${safeCode}). 모의 계좌·키·이용 가능 시간을 확인하세요.`;
+      this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: rejectMessage });
+      throw new KisRejected(
+        rejectMessage,
+        kind,
+        meta,
+      );
+    }
+    this.decayRateLimitCooldown();
+    this.consecutiveCircuitFailures = 0;
+    this.circuitOpenUntilMs = -Infinity;
+    return { response, data };
   }
-  private async request(path: string, tr: string, params: Record<string, string>, post = false, continuation = '', beforeSend?: BeforeSend, signal?: AbortSignal) {
-    const safeTr = assertPaperKisTrId(tr);
-    let token: string;
-    try { token = await within(this.accessToken(signal), signal); }
-    catch (error) { if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.'); throw error; }
-    const method = post ? 'POST' : 'GET';
-    const canRetryTransient = !post && isRetryableIdempotentGet(method, path, safeTr);
-    const maxTotalAttempts = post ? 1 : MAX_TOTAL_READ_ATTEMPTS;
-    let authRetries = 0;
-    let transientRetries = 0;
-    let attempt = 0;
-
-    const send = (value: string, currentAttempt: number) => this.send(path + (post ? '' : '?' + new URLSearchParams(params)), {
-      method,
-      headers: { 'Content-Type': 'application/json', authorization: `Bearer ${value}`, appkey: this.credentials.key, appsecret: this.credentials.secret, tr_id: safeTr, tr_cont: continuation, custtype: 'P' },
-      ...(post ? { body: JSON.stringify(params) } : {}),
-    }, beforeSend, signal, currentAttempt);
-
-    while (attempt < maxTotalAttempts) {
-      attempt += 1;
-      try {
-        return await send(token, attempt);
-      } catch (error) {
-        // POST 요청은 HTTP 500/502/503, EGW00201, 타임아웃, 인증 오류 등 어떤 경우에도 절대 재시도하지 않는다.
-        if (post) throw error;
-
-        if (error instanceof KisAuthExpired) {
-          if (this.token?.value === token) {
-            this.token = undefined; this.authError = error;
-            this.accountState.authentication = { ...this.accountState.authentication, phase: 'expired', failure: safeFailure(error) };
-          }
-          if (authRetries >= 1 || attempt >= maxTotalAttempts || signal?.aborted) throw error;
-          authRetries += 1;
-          token = await within(this.accessToken(signal), signal);
-          continue;
-        }
-
-        if (
-          canRetryTransient &&
-          transientRetries < 1 &&
-          attempt < maxTotalAttempts &&
-          !signal?.aborted &&
-          isRetryableReadFailure(error)
-        ) {
-          const remainingDeadline = Math.min(
-            this.requestDeadline - this.monotonicNow(),
-            this.requestWallDeadline - Date.now(),
-          );
-          if (remainingDeadline <= 0) throw error;
-          transientRetries += 1;
-          const backoffMs = this.computeRetryBackoffMs();
-          if (backoffMs > 0) {
-            const boundedBackoff = Math.min(backoffMs, Math.max(1, Math.floor(remainingDeadline)));
-            await sleepWithSignal(boundedBackoff, signal);
-          }
-          signal?.throwIfAborted();
-          continue;
-        }
-
-        throw error;
+  private async sendAuthToken(path: string, init: RequestInit, beforeSend?: BeforeSend, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const job = this.enqueueTask('AUTH', null, signal, () =>
+      this.executeTransport(path, init, beforeSend, signal, 1),
+    );
+    return within(job, signal);
+  }
+  private async send(
+    path: string,
+    init: RequestInit,
+    beforeSend?: BeforeSend,
+    signal?: AbortSignal,
+    attempt = 1,
+    priority: KisPriority = 'P2',
+    existingLease?: KisSlotLease,
+  ) {
+    signal?.throwIfAborted();
+    const lease = existingLease ?? this.acquireSlotLease(priority, signal);
+    const job = this.enqueueTask(priority, lease, signal, () =>
+      this.executeTransport(path, init, beforeSend, signal, attempt),
+    );
+    try {
+      return await within(job, signal);
+    } finally {
+      if (!existingLease) {
+        lease.release();
       }
     }
-    throw new KisFailure('KIS 모의 요청 재시도 상한에 도달했습니다.', 'upstream', {
-      trId: safeTr,
-      endpoint: path,
-    });
+  }
+  private async request(
+    path: string,
+    tr: string,
+    params: Record<string, string>,
+    post = false,
+    continuation = '',
+    beforeSend?: BeforeSend,
+    signal?: AbortSignal,
+    priority: KisPriority = 'P2',
+  ) {
+    const safeTr = assertPaperKisTrId(tr);
+    signal?.throwIfAborted();
+    if (!this.configured()) {
+      const cfgError = new KisFailure(
+        'KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.',
+        this.injection().phase === 'missing' ? 'missing' : 'invalid',
+      );
+      if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.');
+      throw cfgError;
+    }
+    const lease = this.acquireSlotLease(priority, signal);
+    try {
+      const method = post ? 'POST' : 'GET';
+      const canRetryIdempotentGet = !post && isRetryableIdempotentGet(method, path, safeTr);
+      // 업무 GET 시도 상한은 MAX_TOTAL_READ_ATTEMPTS(3회), 최초 tokenP 취득·업무 GET·만료 갱신 tokenP를 모두 합산한
+      // 단일 읽기 호출의 총 HTTP 전송 예산은 MAX_TOTAL_READ_HTTP_TRANSMISSIONS(4회)며,
+      // 오직 ensureToken/refreshToken이 단일 시계 판정으로 반환한 실제 httpCost로만 차감한다(R4-M1).
+      const maxTotalAttempts = post ? 1 : MAX_TOTAL_READ_ATTEMPTS;
+      let remainingHttpBudget = post ? Number.POSITIVE_INFINITY : MAX_TOTAL_READ_HTTP_TRANSMISSIONS;
+
+      let token: string;
+      let committedAuthFailureCost: 0 | 1 = 0;
+      try {
+        const initialAuth = await this.ensureToken({
+          signal,
+          remainingHttpBudget,
+          onHttpCommitted: (cost) => {
+            committedAuthFailureCost = cost;
+          },
+        });
+        remainingHttpBudget -= initialAuth.httpCost;
+        token = initialAuth.token;
+      } catch (error) {
+        remainingHttpBudget -= committedAuthFailureCost;
+        if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.');
+        throw error;
+      }
+
+      let authRetries = 0;
+      let transientRetries = 0;
+      let attempt = 0;
+
+      const send = (value: string, currentAttempt: number) => this.send(path + (post ? '' : '?' + new URLSearchParams(params)), {
+        method,
+        headers: { 'Content-Type': 'application/json', authorization: `Bearer ${value}`, appkey: this.credentials.key, appsecret: this.credentials.secret, tr_id: safeTr, tr_cont: continuation, custtype: 'P' },
+        ...(post ? { body: JSON.stringify(params) } : {}),
+      }, beforeSend, signal, currentAttempt, priority, lease);
+
+      while (attempt < maxTotalAttempts && remainingHttpBudget >= 1) {
+        attempt += 1;
+        remainingHttpBudget -= 1;
+        try {
+          return await send(token, attempt);
+        } catch (error) {
+          // POST 요청은 HTTP 500/502/503, EGW00201, 타임아웃, 인증 오류 등 어떤 경우에도 절대 재시도하지 않는다.
+          if (post) throw error;
+
+          if (canRetryIdempotentGet && error instanceof KisAuthExpired) {
+            if (authRetries >= 1 || attempt >= maxTotalAttempts || remainingHttpBudget < 1 || signal?.aborted) {
+              if (this.token?.value === token) {
+                this.invalidateExpiredToken(token, error);
+              }
+              throw error;
+            }
+            authRetries += 1;
+            let renewalCommittedCost: 0 | 1 = 0;
+            try {
+              // 재조회 GET 1회분 예산을 남겨둔 나머지 예산(remainingHttpBudget - 1) 안에서만 신규/합류 tokenP를 허용한다.
+              const refreshed = await this.refreshToken(token, error, {
+                signal,
+                remainingHttpBudget: remainingHttpBudget - 1,
+                onHttpCommitted: (cost) => {
+                  renewalCommittedCost = cost;
+                },
+              });
+              remainingHttpBudget -= refreshed.httpCost;
+              token = refreshed.token;
+            } catch (refreshErr) {
+              remainingHttpBudget -= renewalCommittedCost;
+              if (refreshErr instanceof KisHttpBudgetExhaustedError) {
+                throw error;
+              }
+              throw refreshErr;
+            }
+            continue;
+          }
+
+          if (
+            canRetryIdempotentGet &&
+            transientRetries < 1 &&
+            attempt < maxTotalAttempts &&
+            remainingHttpBudget >= 1 &&
+            !signal?.aborted &&
+            isRetryableReadFailure(error)
+          ) {
+            const remainingDeadline = Math.min(
+              this.requestDeadline - this.monotonicNow(),
+              this.requestWallDeadline - Date.now(),
+            );
+            if (remainingDeadline <= 0) throw error;
+            transientRetries += 1;
+            const backoffMs = this.computeRetryBackoffMs();
+            if (backoffMs > 0) {
+              const boundedBackoff = Math.min(backoffMs, Math.max(1, Math.floor(remainingDeadline)));
+              await sleepWithSignal(boundedBackoff, signal);
+            }
+            signal?.throwIfAborted();
+            continue;
+          }
+
+          throw error;
+        }
+      }
+      throw new KisFailure('KIS 모의 요청 재시도 상한에 도달했습니다.', 'upstream', {
+        trId: safeTr,
+        endpoint: path,
+      });
+    } finally {
+      lease.release();
+    }
   }
   private accountParams() { return { CANO: this.credentials.account, ACNT_PRDT_CD: this.credentials.product }; }
-  async quote(code: string, fresh: boolean | 'identified' = false): Promise<KisQuote> {
+  async quote(code: string, fresh: boolean | 'identified' = false, signal?: AbortSignal): Promise<KisQuote> {
+    signal?.throwIfAborted();
     const cached = this.quotes.get(code);
     if (!fresh && cached && this.now() - Date.parse(cached.receivedAt) < QUOTE_REFRESH_MS) return cached;
     const pending = this.quoteRequests.get(code);
-    if (!fresh && pending) return pending;
-    const request = this.loadQuote(code, fresh === 'identified');
+    if (!fresh && pending) return within(pending, signal);
+    const request = this.loadQuote(code, fresh === 'identified', fresh ? signal : undefined);
     if (!fresh) this.quoteRequests.set(code, request);
     try {
-      const quote = await request;
+      const quote = await within(request, signal);
       if (this.quotes.size >= 100) this.quotes.delete(this.quotes.keys().next().value!);
       this.quotes.set(code, quote); return quote;
     } finally { if (!fresh) this.quoteRequests.delete(code); }
   }
-  private async loadQuote(code: string, requireIdentity: boolean): Promise<KisQuote> {
-    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-price', 'FHKST01010100', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code });
+  private async loadQuote(code: string, requireIdentity: boolean, signal?: AbortSignal): Promise<KisQuote> {
+    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-price', 'FHKST01010100', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code }, false, '', undefined, signal, 'P2');
     const parsed = z.object({ rt_cd: z.unknown().optional(), output: z.object({ stck_prpr: amount, prdy_ctrt: z.string().regex(/^-?\d+(\.\d+)?$/).transform(Number).refine(Number.isFinite), stck_mxpr: amount, stck_llam: amount, aspr_unit: amount, temp_stop_yn: z.enum(['Y', 'N']), acml_vol: amount.refine(Number.isSafeInteger).optional(), bstp_kor_isnm: z.string().optional(), sltr_yn: z.enum(['Y', 'N']).optional(), stck_shrn_iscd: z.string().optional() }) }).safeParse(data);
     if (!parsed.success || parsed.data.output.stck_prpr <= 0 || (parsed.data.output.stck_shrn_iscd !== undefined && parsed.data.output.stck_shrn_iscd !== code)) throw new Error('KIS 현재가 응답을 확인할 수 없습니다.');
     const q = parsed.data.output;
@@ -875,29 +1726,31 @@ export class KisClient {
   /**
    * 종목 최근 수정 일봉을 조회한다 (15초 TTL 캐시 · 동시 요청 합류 · 최대 100종목 상한).
    */
-  async bars(code: string): Promise<KisBar[]> {
+  async bars(code: string, options?: { fresh?: boolean; signal?: AbortSignal }): Promise<KisBar[]> {
+    options?.signal?.throwIfAborted();
+    const fresh = options?.fresh === true;
     const today = koreaDate();
     const cached = this.barsCache.get(code);
-    if (cached && cached.sessionDate === today && Date.now() - cached.observedAt < MARKET_REFRESH_MS) {
+    if (!fresh && cached && cached.sessionDate === today && Date.now() - cached.observedAt < MARKET_REFRESH_MS) {
       this.barsCache.delete(code);
       this.barsCache.set(code, cached);
       return cached.rows.map(r => ({ ...r }));
     }
     const pending = this.barRequests.get(code);
-    if (pending) return (await pending).map(r => ({ ...r }));
-    const request = this.loadBars(code);
-    this.barRequests.set(code, request);
+    if (!fresh && pending) return (await within(pending, options?.signal)).map(r => ({ ...r }));
+    const request = this.loadBars(code, fresh ? options?.signal : undefined);
+    if (!fresh) this.barRequests.set(code, request);
     try {
-      const rows = await request;
+      const rows = await within(request, options?.signal);
       setBoundedCache(this.barsCache, code, { observedAt: Date.now(), sessionDate: koreaDate(), rows });
       return rows.map(r => ({ ...r }));
     } finally {
-      this.barRequests.delete(code);
+      if (!fresh) this.barRequests.delete(code);
     }
   }
-  private async loadBars(code: string): Promise<KisBar[]> {
+  private async loadBars(code: string, signal?: AbortSignal): Promise<KisBar[]> {
     const start = new Date(); start.setUTCDate(start.getUTCDate() - 180);
-    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice', 'FHKST03010100', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start.toISOString().slice(0, 10).replaceAll('-', ''), FID_INPUT_DATE_2: koreaDate(), FID_PERIOD_DIV_CODE: 'D', FID_ORG_ADJ_PRC: '0' });
+    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice', 'FHKST03010100', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start.toISOString().slice(0, 10).replaceAll('-', ''), FID_INPUT_DATE_2: koreaDate(), FID_PERIOD_DIV_CODE: 'D', FID_ORG_ADJ_PRC: '0' }, false, '', undefined, signal, 'P3');
     const parsed = z.object({ output2: z.array(z.object({ stck_bsop_date: z.string(), stck_clpr: z.string() })) }).safeParse(data);
     if (!parsed.success) throw new Error('KIS 일봉 응답 계약이 일치하지 않습니다.');
     const rows = parsed.data.output2.filter(r => /^\d{8}$/.test(r.stck_bsop_date) && /^\d+(\.\d+)?$/.test(r.stck_clpr) && Number(r.stck_clpr) > 0).map(r => ({ date: r.stck_bsop_date, close: Number(r.stck_clpr) })).sort((a, b) => a.date.localeCompare(b.date));
@@ -941,8 +1794,8 @@ export class KisClient {
       if (!fresh) this.orderbookRequests.delete(validCode);
     }
   }
-  private async loadOrderbook(code: string): Promise<KisOrderbook> {
-    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn', 'FHKST01010200', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code });
+  private async loadOrderbook(code: string, signal?: AbortSignal): Promise<KisOrderbook> {
+    const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn', 'FHKST01010200', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code }, false, '', undefined, signal, 'P2');
     const parsed = orderbookResponseSchema.safeParse(data);
     if (!parsed.success) throw new KisFailure('KIS 호가 응답 계약이 일치하지 않습니다.', 'contract');
     const out1 = parsed.data.output1 as Record<string, unknown> & z.infer<typeof orderbookOutput1Schema>;
@@ -1021,7 +1874,7 @@ export class KisClient {
       FID_INPUT_HOUR_1: clampedHour,
       FID_PW_DATA_INCU_YN: 'N',
       FID_ETC_CLS_CODE: '',
-    });
+    }, false, '', undefined, undefined, 'P2');
     const parsed = intradayResponseSchema.safeParse(data);
     if (!parsed.success) throw new KisFailure('KIS 당일 분봉 응답 계약이 일치하지 않습니다.', 'contract');
     const bars: KisIntradayBar[] = [];
@@ -1059,13 +1912,13 @@ export class KisClient {
       observedAt: new Date().toISOString(),
     };
   }
-  async dailyPage(input: DailyInput, from: string, to: string): Promise<DailyPrice[]> {
+  async dailyPage(input: DailyInput, from: string, to: string, signal?: AbortSignal): Promise<DailyPrice[]> {
     dailyInput.strip().parse(input); marketDate.parse(from); marketDate.parse(to);
     if (from < input.from || to > input.to || from > to) throw new Error('일봉 요청 기간이 올바르지 않습니다.');
     const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice', 'FHKST03010100', {
       FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: input.code, FID_INPUT_DATE_1: from, FID_INPUT_DATE_2: to,
       FID_PERIOD_DIV_CODE: 'D', FID_ORG_ADJ_PRC: input.adjustment === 'adjusted' ? '0' : '1',
-    }).catch(error => { throw new KisDataError('request', error instanceof Error ? error.message : 'KIS 일봉 요청에 실패했습니다.'); });
+    }, false, '', undefined, signal, 'P3').catch(error => { throw new KisDataError('request', error instanceof Error ? error.message : 'KIS 일봉 요청에 실패했습니다.'); });
     const parsed = z.object({ rt_cd: z.literal('0'), output2: z.array(z.object({
       stck_bsop_date: z.string(), stck_oprc: z.string(), stck_hgpr: z.string(), stck_lwpr: z.string(), stck_clpr: z.string(), acml_vol: z.string(),
     })).max(100) }).safeParse(data);
@@ -1080,7 +1933,7 @@ export class KisClient {
       return { date: date.data, open, high, low, close, volume };
     });
   }
-  async etfWeights(code: string) {
+  async etfWeights(code: string, signal?: AbortSignal) {
     const { data } = await this.request(
       '/uapi/etfetn/v1/quotations/inquire-component-stock-price',
       'FHKST121600C0',
@@ -1089,6 +1942,11 @@ export class KisClient {
         FID_INPUT_ISCD: code,
         FID_COND_SCR_DIV_CODE: '11216',
       },
+      false,
+      '',
+      undefined,
+      signal,
+      'P3',
     );
     const result = z
       .object({
@@ -1113,8 +1971,8 @@ export class KisClient {
     if (total < 0.995 || total > 1.005) throw new Error('ETF 구성비 합계 확인 필요');
     return weights;
   }
-  async buyingPower(code: string, price: number) {
-    const { data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-psbl-order', 'VTTC8908R', { ...this.accountParams(), PDNO: code, ORD_UNPR: String(price), ORD_DVSN: '01', CMA_EVLU_AMT_ICLD_YN: 'N', OVRS_ICLD_YN: 'N' });
+  async buyingPower(code: string, price: number, signal?: AbortSignal) {
+    const { data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-psbl-order', 'VTTC8908R', { ...this.accountParams(), PDNO: code, ORD_UNPR: String(price), ORD_DVSN: '01', CMA_EVLU_AMT_ICLD_YN: 'N', OVRS_ICLD_YN: 'N' }, false, '', undefined, signal, 'P1');
     const parsed = z.object({ rt_cd: z.literal('0'), output: z.object({ nrcvb_buy_qty: amount.refine(Number.isSafeInteger), nrcvb_buy_amt: amount, ord_psbl_cash: amount }) }).safeParse(data);
     if (!parsed.success) throw new Error('KIS 미수 없는 주문 가능 수량을 확인하지 못했습니다.');
     return { qty: parsed.data.output.nrcvb_buy_qty, cash: Math.min(parsed.data.output.nrcvb_buy_amt, parsed.data.output.ord_psbl_cash) };
@@ -1226,7 +2084,7 @@ export class KisClient {
 
     let fk = '', nk = ''; const seen = new Set<string>(); const rows: BrokerOrder[] = [];
     for (let page = 0; page < MAX_DAILY_ORDER_PAGES; page++) {
-      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: endDate, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '');
+      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: endDate, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '', undefined, undefined, 'P1');
       const parsed = z
         .object({
           rt_cd: z.literal('0'),
@@ -1370,19 +2228,36 @@ export class KisClient {
     }
     throw new KisFailure('KIS 주문 전체 조회를 마치지 못했습니다.', 'contract');
   }
-  async cancelAll(id: string, organization: string, beforeSend: () => void) {
+  async cancelAll(id: string, organization: string, beforeSend: () => void, options?: { signal?: AbortSignal; priority?: KisPriority }) {
     brokerId.parse(id); organizationId.parse(organization);
-    const { data } = await this.request('/uapi/domestic-stock/v1/trading/order-rvsecncl', 'VTTC0013U', {
+    const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/order-rvsecncl', 'VTTC0013U', {
       ...this.accountParams(), KRX_FWDG_ORD_ORGNO: organization, ORGN_ODNO: id,
       ORD_DVSN: '00', RVSE_CNCL_DVSN_CD: '02', ORD_QTY: '0', ORD_UNPR: '0', QTY_ALL_ORD_YN: 'Y', EXCG_ID_DVSN_CD: 'KRX',
-    }, true, '', beforeSend);
+    }, true, '', beforeSend, options?.signal, options?.priority ?? 'P0');
     const receipt = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
-    if (!receipt.success) throw new Error('취소 응답을 확정할 수 없습니다. 재전송하지 마세요.');
+    if (!receipt.success) {
+      throw new KisFailure('취소 응답을 확정할 수 없습니다. 재전송하지 마세요.', 'contract', {
+        httpStatus: response.status,
+        endpoint: '/uapi/domestic-stock/v1/trading/order-rvsecncl',
+        trId: 'VTTC0013U',
+      });
+    }
   }
-  async submit(input: Pick<PaperOrder, 'requestId' | 'code' | 'side' | 'qty' | 'price' | 'orderType'>, beforeSend?: BeforeSend) {
-    const { data } = await this.request('/uapi/domestic-stock/v1/trading/order-cash', input.side === 'buy' ? 'VTTC0012U' : 'VTTC0011U', { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend);
+  async submit(
+    input: Pick<PaperOrder, 'requestId' | 'code' | 'side' | 'qty' | 'price' | 'orderType'>,
+    beforeSend?: BeforeSend,
+    options?: { priority?: KisPriority; signal?: AbortSignal },
+  ) {
+    const trId = input.side === 'buy' ? 'VTTC0012U' : 'VTTC0011U';
+    const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/order-cash', trId, { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend, options?.signal, options?.priority ?? 'P1');
     const parsed = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
-    if (!parsed.success) throw new Error('주문 응답을 확정할 수 없습니다. 자동 재전송하지 않습니다.');
+    if (!parsed.success) {
+      throw new KisFailure('주문 응답을 확정할 수 없습니다. 자동 재전송하지 않습니다.', 'contract', {
+        httpStatus: response.status,
+        endpoint: '/uapi/domestic-stock/v1/trading/order-cash',
+        trId,
+      });
+    }
     return { brokerId: parsed.data.output.ODNO, organization: parsed.data.output.KRX_FWDG_ORD_ORGNO };
   }
   /**
@@ -1399,95 +2274,240 @@ export class KisClient {
         this.injection().phase === 'missing' ? 'missing' : 'invalid',
       );
     }
-    if (this.approvalInFlight) return within(this.approvalInFlight, options?.signal);
-    const kstDay = new Date(readNow() + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
-    if (this.approvalDailyCount.day !== kstDay) {
-      this.approvalDailyCount = { day: kstDay, count: 0 };
-    }
-    if (readNow() < this.nextApprovalAt) {
-      throw new KisFailure('WebSocket 접속키 재발급 최소 대기시간(60초) 이내입니다. 잠시 후 다시 시도하세요.', 'rate-limit');
-    }
-    if (this.approvalDailyCount.count >= APPROVAL_DAILY_LIMIT) {
-      throw new KisFailure('당일 WebSocket 접속키 발급 상한(20회)에 도달했습니다.', 'rate-limit');
-    }
-    this.approvalInFlight = (async () => {
-      const { data } = await this.send(
-        '/oauth2/Approval',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            grant_type: 'client_credentials',
-            appkey: this.credentials.key,
-            secretkey: this.credentials.secret,
-          }),
-        },
-        () => {
-          const currentNow = readNow();
-          const currentDay = new Date(currentNow + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
-          if (this.approvalDailyCount.day !== currentDay) {
-            this.approvalDailyCount = { day: currentDay, count: 0 };
-          }
-          if (currentNow < this.nextApprovalAt) {
-            throw new KisNotSent('WebSocket 접속키 재발급 최소 대기시간(60초) 이내입니다.', 'rate-limit');
-          }
-          if (this.approvalDailyCount.count >= APPROVAL_DAILY_LIMIT) {
-            throw new KisNotSent('당일 WebSocket 접속키 발급 상한(20회)에 도달했습니다.', 'rate-limit');
-          }
-          this.nextApprovalAt = currentNow + APPROVAL_COOLDOWN_MS;
-          this.approvalDailyCount.count += 1;
-        },
-        options?.signal,
-      );
-      const parsed = z
-        .object({ approval_key: z.string().refine(validSecret) })
-        .safeParse(data);
-      if (!parsed.success) {
-        throw new KisFailure('KIS 모의 WebSocket 접속키 응답 계약을 확인할 수 없습니다.', 'contract');
+    if (!this.approvalInFlight) {
+      const kstDay = new Date(readNow() + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+      if (this.approvalDailyCount.day !== kstDay) {
+        this.approvalDailyCount = { day: kstDay, count: 0 };
       }
-      const issuedAt = readNow();
-      const issuedDay = new Date(issuedAt + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
-      this.approvalKeyState = { value: parsed.data.approval_key, issuedAt, day: issuedDay };
-      return parsed.data.approval_key;
-    })();
-    try {
-      return await within(this.approvalInFlight, options?.signal);
-    } finally {
-      this.approvalInFlight = undefined;
+      if (readNow() < this.nextApprovalAt) {
+        throw new KisFailure('WebSocket 접속키 재발급 최소 대기시간(60초) 이내입니다. 잠시 후 다시 시도하세요.', 'rate-limit');
+      }
+      if (this.approvalDailyCount.count >= APPROVAL_DAILY_LIMIT) {
+        throw new KisFailure('당일 WebSocket 접속키 발급 상한(20회)에 도달했습니다.', 'rate-limit');
+      }
+      let pendingApproval!: Promise<string>;
+      pendingApproval = (async () => {
+        try {
+          const { data } = await this.send(
+            '/oauth2/Approval',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                grant_type: 'client_credentials',
+                appkey: this.credentials.key,
+                secretkey: this.credentials.secret,
+              }),
+            },
+            () => {
+              const currentNow = readNow();
+              const currentDay = new Date(currentNow + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+              if (this.approvalDailyCount.day !== currentDay) {
+                this.approvalDailyCount = { day: currentDay, count: 0 };
+              }
+              if (currentNow < this.nextApprovalAt) {
+                throw new KisNotSent('WebSocket 접속키 재발급 최소 대기시간(60초) 이내입니다.', 'rate-limit');
+              }
+              if (this.approvalDailyCount.count >= APPROVAL_DAILY_LIMIT) {
+                throw new KisNotSent('당일 WebSocket 접속키 발급 상한(20회)에 도달했습니다.', 'rate-limit');
+              }
+              this.nextApprovalAt = currentNow + APPROVAL_COOLDOWN_MS;
+              this.approvalDailyCount.count += 1;
+            },
+            undefined,
+            1,
+            'P2',
+          );
+          const parsed = z
+            .object({ approval_key: z.string().refine(validSecret) })
+            .safeParse(data);
+          if (!parsed.success) {
+            throw new KisFailure('KIS 모의 WebSocket 접속키 응답 계약을 확인할 수 없습니다.', 'contract');
+          }
+          const issuedAt = readNow();
+          const issuedDay = new Date(issuedAt + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+          this.approvalKeyState = { value: parsed.data.approval_key, issuedAt, day: issuedDay };
+          return parsed.data.approval_key;
+        } finally {
+          if (this.approvalInFlight === pendingApproval) {
+            this.approvalInFlight = undefined;
+          }
+        }
+      })();
+      pendingApproval.catch(() => {});
+      this.approvalInFlight = pendingApproval;
+    }
+    return within(this.approvalInFlight, options?.signal);
+  }
+
+  private invalidateExpiredToken(failedToken: string, error: KisAuthExpired): void {
+    if (this.token?.value === failedToken) {
+      const { detail: _omitDetail, ...expiredFailure } = safeFailure(error);
+      this.token = undefined;
+      this.authError = error;
+      this.accountState.authentication = {
+        ...this.accountState.authentication,
+        phase: 'expired',
+        failure: expiredFailure,
+      };
     }
   }
 
-  private async accessToken(signal?: AbortSignal): Promise<string> {
+  /**
+   * 단조 시계를 **단 1회** 읽어 캐시 재사용(`cache`, 비용 0), 진행 중 공유 발급 합류(`joined`, 비용 1),
+   * 신규 발급 개시(`issued`, 비용 1)를 원자적으로 확정하고 실제 HTTP 비용을 반환한다(R4-M1).
+   */
+  async ensureToken(options?: {
+    signal?: AbortSignal;
+    remainingHttpBudget?: number;
+    onHttpCommitted?: (cost: 1, source: 'issued' | 'joined') => void;
+  }): Promise<KisTokenAcquisition> {
+    const signal = options?.signal;
     signal?.throwIfAborted();
-    if (!this.configured()) throw new KisFailure('KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.', this.injection().phase === 'missing' ? 'missing' : 'invalid');
-    if (this.token && this.token.until > Date.now()) return this.token.value;
-    if (this.auth) return this.auth;
-    if (Date.now() < this.nextAuthAt) throw this.authError ?? new KisFailure('KIS 인증 갱신 대기 중입니다. 1분 후 다시 확인하세요.', 'rate-limit');
-    this.accountState.authentication = { ...this.accountState.authentication, phase: 'loading', failure: null };
-    this.auth = (async () => {
-      const { data } = await this.send('/oauth2/tokenP', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'client_credentials', appkey: this.credentials.key, appsecret: this.credentials.secret }) }, () => { this.nextAuthAt = Date.now() + 60_000; }, signal);
-      const parsed = z.object({ access_token: z.string().min(1), expires_in: z.number().positive() }).safeParse(data);
-      if (!parsed.success) throw new KisFailure('KIS 모의 토큰 발급 응답 계약을 확인할 수 없습니다.', 'contract');
-      const validUntil = new Date(Date.now() + Math.max(0, parsed.data.expires_in - 60) * 1000);
-      if (!Number.isFinite(validUntil.getTime())) throw new KisFailure('KIS 모의 토큰 유효기간을 확인할 수 없습니다.', 'contract');
-      this.token = { value: parsed.data.access_token, until: validUntil.getTime() };
-      this.accountState.authentication = { phase: 'ready', lastSuccessAt: new Date().toISOString(), validUntil: validUntil.toISOString(), failure: null, retryAt: null };
-      this.authError = undefined;
-      return this.token.value;
-    })();
-    try { return await this.auth; }
-    catch (error) {
-      const failure = safeFailure(error);
-      this.authError = new KisFailure(failure.message, failure.kind, failure);
-      this.accountState.authentication = { ...this.accountState.authentication, phase: failure.kind === 'expired' ? 'expired' : 'error', failure };
-      throw this.authError;
+    if (!this.configured()) {
+      throw new KisFailure(
+        'KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.',
+        this.injection().phase === 'missing' ? 'missing' : 'invalid',
+      );
     }
-    finally { this.auth = undefined; }
+    const nowMono = this.monotonicNow();
+    const cached = this.token;
+    const isCachedValid = cached
+      ? typeof cached.untilMono === 'number'
+        ? cached.untilMono > nowMono
+        : cached.until > Date.now()
+      : false;
+    if (cached && isCachedValid) {
+      return { token: cached.value, source: 'cache', httpCost: 0 };
+    }
+    if (options?.remainingHttpBudget !== undefined && options.remainingHttpBudget <= 0) {
+      throw new KisHttpBudgetExhaustedError();
+    }
+    let source: 'issued' | 'joined';
+    if (this.auth) {
+      source = 'joined';
+    } else {
+      if (nowMono < this.nextAuthAtMono) {
+        throw this.authError ?? new KisFailure('KIS 인증 갱신 대기 중입니다. 1분 후 다시 확인하세요.', 'rate-limit');
+      }
+      source = 'issued';
+      this.accountState.authentication = { ...this.accountState.authentication, phase: 'loading', failure: null };
+      let pendingAuth!: Promise<string>;
+      pendingAuth = (async () => {
+        try {
+          // 공유 인증 발급은 개별 호출자 signal과 분리하고 자체 전송 타임아웃(requestSeconds)만 적용한다(M1).
+          const { response, data } = await this.sendAuthToken(
+            '/oauth2/tokenP',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                grant_type: 'client_credentials',
+                appkey: this.credentials.key,
+                appsecret: this.credentials.secret,
+              }),
+            },
+            () => {
+              this.nextAuthAtMono = this.monotonicNow() + 60_000;
+            },
+            undefined,
+          );
+          const parsed = z.object({ access_token: z.string().min(1), expires_in: z.number().positive() }).safeParse(data);
+          if (!parsed.success) {
+            throw new KisFailure('KIS 모의 토큰 발급 응답 계약을 확인할 수 없습니다.', 'contract', {
+              httpStatus: response.status,
+              endpoint: '/oauth2/tokenP',
+            });
+          }
+          const lifetimeMs = Math.max(0, parsed.data.expires_in - 60) * 1000;
+          const validUntil = new Date(Date.now() + lifetimeMs);
+          if (!Number.isFinite(lifetimeMs) || !Number.isFinite(validUntil.getTime())) {
+            throw new KisFailure('KIS 모의 토큰 유효기간을 확인할 수 없습니다.', 'contract', {
+              httpStatus: response.status,
+              endpoint: '/oauth2/tokenP',
+            });
+          }
+          const untilMono = this.monotonicNow() + lifetimeMs;
+          this.token = { value: parsed.data.access_token, until: validUntil.getTime(), untilMono };
+          this.accountState.authentication = {
+            phase: 'ready',
+            lastSuccessAt: new Date().toISOString(),
+            validUntil: validUntil.toISOString(),
+            failure: null,
+            retryAt: null,
+          };
+          this.authError = undefined;
+          return this.token.value;
+        } catch (error) {
+          const { detail: _omitDetail, ...failure } = safeFailure(error);
+          this.authError = new KisFailure(failure.message, failure.kind, failure);
+          this.accountState.authentication = {
+            ...this.accountState.authentication,
+            phase: failure.kind === 'expired' ? 'expired' : 'error',
+            failure,
+          };
+          throw this.authError;
+        } finally {
+          if (this.auth === pendingAuth) {
+            this.auth = undefined;
+          }
+        }
+      })();
+      pendingAuth.catch(() => {});
+      this.auth = pendingAuth;
+    }
+    options?.onHttpCommitted?.(1, source);
+    const tokenValue = await within(this.auth, signal);
+    return { token: tokenValue, source, httpCost: 1 };
+  }
+
+  /**
+   * 만료된 토큰을 무효화한 뒤 단일 시계 판정 `ensureToken`을 호출하여 갱신·합류·캐시 재사용 비용을 확정한다(R4-M1).
+   */
+  async refreshToken(
+    failedToken: string,
+    expiredError: KisAuthExpired,
+    options?: {
+      signal?: AbortSignal;
+      remainingHttpBudget?: number;
+      onHttpCommitted?: (cost: 1, source: 'issued' | 'joined') => void;
+    },
+  ): Promise<KisTokenAcquisition> {
+    this.invalidateExpiredToken(failedToken, expiredError);
+    return this.ensureToken(options);
+  }
+
+  private async accessToken(signal?: AbortSignal): Promise<string> {
+    const acquired = await this.ensureToken({ signal });
+    return acquired.token;
   }
   connection(): ConnectionState {
     const status = freshness(this.accountState.status);
-    let authentication = authenticationStatus(this.accountState.authentication);
-    authentication = { ...authentication, retryAt: authentication.phase !== 'ready' && Date.now() < this.nextAuthAt ? new Date(this.nextAuthAt).toISOString() : null };
+    let authentication = this.accountState.authentication;
+    if (authentication.phase === 'ready') {
+      if (this.token && typeof this.token.untilMono === 'number') {
+        if (this.monotonicNow() >= this.token.untilMono) {
+          authentication = {
+            ...authentication,
+            phase: 'expired',
+            failure: {
+              kind: 'expired',
+              message: 'KIS 모의 토큰 재확인 시각이 지났습니다. 다시 조회하면 인증을 갱신합니다.',
+            },
+          };
+        }
+      } else {
+        authentication = authenticationStatus(authentication);
+      }
+    }
+    const remainingCooldownMs = this.nextAuthAtMono - this.monotonicNow();
+    authentication = {
+      ...authentication,
+      retryAt:
+        authentication.phase !== 'ready' && remainingCooldownMs > 0
+          ? new Date(Date.now() + remainingCooldownMs).toISOString()
+          : null,
+    };
     return structuredClone({ ...this.accountState, balanceSeconds:this.balanceSeconds, configured: this.configured(), injection: this.injection(), authentication, status, connected: status.phase === 'ready' });
   }
   async balance(fresh = false): Promise<ConnectionState> {
@@ -1517,7 +2537,7 @@ export class KisClient {
     let fk = '', nk = '', cash = 0, totalEquity = 0; const seen = new Set<string>();
     for (let page = 0; page < 50; page++) {
       const params = { ...this.accountParams(), AFHR_FLPR_YN: 'N', OFL_YN: '', INQR_DVSN: '02', UNPR_DVSN: '01', FUND_STTL_ICLD_YN: 'N', FNCG_AMT_AUTO_RDPT_YN: 'N', PRCS_DVSN: '00', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk };
-      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-balance', 'VTTC8434R', params, false, page ? 'N' : '', undefined, signal);
+      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-balance', 'VTTC8434R', params, false, page ? 'N' : '', undefined, signal, 'P2');
       signal.throwIfAborted();
       const parsed = balanceSchema.safeParse(data);
       if (!parsed.success) throw new KisFailure('KIS 모의 잔고 응답 계약이 일치하지 않습니다. 불완전 잔고는 표시하지 않습니다.', 'contract');

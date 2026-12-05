@@ -290,6 +290,7 @@ function createPhase0Harness(opts: {
         tickSize: number;
         stopped?: boolean;
         liquidation?: boolean;
+        volume?: number;
       }
     >(),
     orderbooks: new Map<
