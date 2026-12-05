@@ -48,6 +48,7 @@ import {
   AutopilotHttpError,
   PaperAutopilot,
   evaluateStartupProtectiveResume,
+  isConfirmedStopRecovery,
 } from '../server/autopilot/service.ts';
 import { Realtime, type SocketFactory } from '../server/realtime.ts';
 import { MarketData } from '../server/market-data.ts';
@@ -216,7 +217,10 @@ function createOpsHarness(options?: {
       '005930': { price: '70000', lower: '49000', upper: '91000', tick: '100' },
       '000660': { price: '100000', lower: '70000', upper: '130000', tick: '100' },
       '069500': { price: '40000', lower: '28000', upper: '52000', tick: '5' },
-    } as Record<string, { price: string; lower: string; upper: string; tick: string }>,
+    } as Record<
+      string,
+      { price: string; lower: string; upper: string; tick: string; volume?: string }
+    >,
     orderbookByCode: {
       '005930': makeOrderbook({ code: '005930', ask1: 70_000, bid1: 69_900, tick: 100 }),
       '000660': makeOrderbook({ code: '000660', ask1: 100_000, bid1: 99_900, tick: 100 }),
@@ -281,6 +285,7 @@ function createOpsHarness(options?: {
               aspr_unit: q.tick,
               temp_stop_yn: mockState.stoppedQuoteCodes.has(code) ? 'Y' : 'N',
               sltr_yn: 'N',
+              ...(q.volume !== undefined ? { acml_vol: q.volume } : {}),
             },
           }),
           { status: 200, headers: { 'content-type': 'application/json', date: nowHttpDate } },
@@ -6177,12 +6182,6 @@ test('47. [R7-1 / Blocker 1 delayed-ticks] 거래소 10:15:02 80000원(수신 10
       assert.equal(h.store.autopilotPosition(account, '005930')?.currentPrice, 80_000);
 
       // 3) 동일 수신 시각 10:15:05 KST에 거래소 체결 시각 10:15:03의 77,000원 하락 틱 도착(정상 순서 · 지연 2초 <= 5초 신선도)
-      h.mockState.priceByCode['005930'] = {
-        price: '77000',
-        lower: '49000',
-        upper: '91000',
-        tick: '100',
-      };
       h.mockState.orderbookByCode['005930'] = makeOrderbook({
         code: '005930',
         ask1: 77_000,
@@ -7300,13 +7299,21 @@ test('53. [R8-3 / Major 3 overlapping-preserve] A 하트비트 만료 -> B 정�
           '지연된 A가 보존 close를 호출했더라도 살아 있는 현 소유자 B의 불변 마커에 의해 C의 acquire가 409로 거절되어야 한다',
         );
 
-        // 4) 이후 B의 PID 사망(aliveB = false, 또는 시작 시각 불일치) 시 C가 정상 회수하고 A·B 구세대 마커 파일 모두 정리!
+        // 4) 이후 B의 PID 사망(aliveB = false, 또는 시작 시각 불일치) 시 C가 정상 회수하고 사망한 B 마커를 삭제하며,
+        //    살아 있는 PID A의 마커는 침범하지 않다가 A도 종료(aliveA = false)된 뒤 재획득 시 GC 정리!
         aliveB = false;
         startB = 'dead-or-reused';
         const recC = competitorC.acquire(fp);
         assert.equal(recC.instanceId, 'r8-3-competitor-C');
-        assert.equal(existsSync(markerPathA), false, '회수 완료 시 구세대 A 마커 파일도 정리되어야 한다');
-        assert.equal(existsSync(markerPathB), false, '회수 완료 시 사망한 B 마커 파일도 정리되어야 한다');
+        assert.equal(existsSync(markerPathB), false, '회수 완료 시 교체된 사망 소유자 B 마커 파일이 삭제되어야 한다');
+        assert.equal(
+          existsSync(markerPathA),
+          true,
+          '살아 있는 PID의 타 세대 마커 파일은 일괄 삭제하지 않아야 한다',
+        );
+        aliveA = false;
+        competitorC.acquire(fp);
+        assert.equal(existsSync(markerPathA), false, '프로세스 사망이 확인된 구세대 A 마커 파일은 트랜잭션 내 GC로 정리되어야 한다');
       } finally {
         if (locked) {
           try {
@@ -7321,6 +7328,554 @@ test('53. [R8-3 / Major 3 overlapping-preserve] A 하트비트 만료 -> B 정�
       ownerA.close();
       ownerB.close();
       competitorC.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// R9 최종 선형화 패치 3건 격리 회귀 테스트 (54 ~ 56)
+// ============================================================================
+
+test('54. [R9-1 / Blocker 1·2 broker-quote-recovery & isConfirmedStopRecovery] 서비스 REST 76500원 후 PaperBroker 직접 조회 REST 82000원 회복 시 매도 0건 차단·손절선 상향·재하락(75000원) 시 정상 재발주 및 동일가 거래량 증가 회복 검증', async () => {
+  // 0) 공용 isConfirmedStopRecovery 정책 단위 검증
+  {
+    const baseQuote = {
+      code: '005930',
+      price: 80_000,
+      change: 1.0,
+      upper: 91_000,
+      lower: 49_000,
+      tickSize: 100,
+      stopped: false,
+      liquidation: false,
+      receivedAt: new Date(INTRADAY_MS + 5_000).toISOString(),
+    };
+    // 거래량/거래소시각 증거 없이 하락 직전 관측가(80,000원) 재반환 -> 미갱신 REST 스냅샷 Fail-Safe(손절 유지)
+    assert.deepEqual(
+      isConfirmedStopRecovery({
+        quote: baseQuote,
+        effectiveStopPrice: 77_500,
+        triggerExchangeTsMs: INTRADAY_MS + 3_000,
+        triggerVolume: 120,
+        priorObservedPrices: [70_000, 80_000],
+      }),
+      { recovered: false, reason: 'ambiguous_prior_price_fail_safe_sell' },
+    );
+    // 동일 가격(80,000원)이라도 누적 거래량이 증가(150 > 120)하면 실제 추가 체결 반등으로 회복 인정
+    assert.deepEqual(
+      isConfirmedStopRecovery({
+        quote: { ...baseQuote, volume: 150 },
+        effectiveStopPrice: 77_500,
+        triggerExchangeTsMs: INTRADAY_MS + 3_000,
+        triggerVolume: 120,
+        priorObservedPrices: [70_000, 80_000],
+      }),
+      { recovered: true, reason: 'increased_cumulative_volume' },
+    );
+    // 거래소 체결 시각이 더 최신인 경우 회복 인정
+    assert.deepEqual(
+      isConfirmedStopRecovery({
+        quote: { ...baseQuote, exchangeTsMs: INTRADAY_MS + 4_000 },
+        effectiveStopPrice: 77_500,
+        triggerExchangeTsMs: INTRADAY_MS + 3_000,
+        priorObservedPrices: [70_000, 80_000],
+      }),
+      { recovered: true, reason: 'newer_exchange_timestamp' },
+    );
+    // 거래량 미제공이라도 하락 직전 관측 이력에 없던 신규 상회가(82,000원)이면 회복 인정
+    assert.deepEqual(
+      isConfirmedStopRecovery({
+        quote: { ...baseQuote, price: 82_000 },
+        effectiveStopPrice: 77_500,
+        triggerExchangeTsMs: INTRADAY_MS + 3_000,
+        triggerVolume: 120,
+        priorObservedPrices: [70_000, 80_000],
+      }),
+      { recovered: true, reason: 'novel_price_above_stop' },
+    );
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'gon-r9-1-broker-quote-recovery-'));
+  try {
+    // ------------------------------------------------------------------------
+    // 케이스 1 (broker-quote-recovery + 재하락 재발주):
+    // WS 80,000 -> 77,000(손절 77,500) -> 서비스 100ms 뒤 REST 76,500 -> PaperBroker 200ms 뒤 REST 82,000(별도 WS 없음!)
+    // -> 매도 0건 취소 · 원장 82,000/손절선 79,500 상향 -> 이후 WS 75,000 재하락 시 막힘 없이 10주 매도 1건 발주!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-1-broker-quote-recovery');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      const { account } = prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+      };
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        // WS 80,000원 상승 -> 유효 손절선 77,500원
+        h.advanceTime(1_000); // 10:15:01 KST
+        wsSock.pushPriceTick('005930', 80_000, 100, '101501', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+        assert.equal(h.store.autopilotPosition(account, '005930')?.effectiveStopPrice, 77_500);
+
+        // WS 77,000원 하락 후:
+        // - 1번째 quote(서비스 executeExitSignal, +100ms): 76,500원 반환
+        // - 2번째 quote(PaperBroker.submit 내부 직접 조회, +200ms): 별도 WS 없이 82,000원 반환!
+        let exitQuoteCalls = 0;
+        const origQuote = h.kis.quote.bind(h.kis);
+        h.kis.quote = (async (...args: Parameters<typeof h.kis.quote>) => {
+          if (args[0] === '005930') {
+            exitQuoteCalls += 1;
+            if (exitQuoteCalls === 1) {
+              h.advanceTime(100);
+              h.mockState.priceByCode['005930'] = {
+                price: '76500',
+                lower: '49000',
+                upper: '91000',
+                tick: '100',
+              };
+            } else if (exitQuoteCalls === 2) {
+              h.advanceTime(200);
+              h.mockState.priceByCode['005930'] = {
+                price: '82000',
+                lower: '49000',
+                upper: '91000',
+                tick: '100',
+              };
+            }
+          }
+          return origQuote(...args);
+        }) as typeof h.kis.quote;
+
+        h.advanceTime(1_000); // 10:15:02 KST
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 77_000,
+          bid1: 76_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+        wsSock.pushPriceTick('005930', 77_000, 120, '101502', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 80));
+        await h.autopilot.flushQueue();
+
+        assert.equal(exitQuoteCalls, 2, '서비스 재조회 1회 + PaperBroker 최종 시세 조회 1회가 모두 수행되어야 한다');
+        assert.equal(
+          h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+          0,
+          'broker-quote-recovery: PaperBroker가 직접 조회한 최신 REST 82,000원 회복이 확인되면 매도가 취소되어야 한다',
+        );
+        const posAfterBrokerRecovery = h.store.autopilotPosition(account, '005930');
+        assert.equal(posAfterBrokerRecovery?.currentPrice, 82_000, '원장 현재가가 82,000원으로 상향 갱신되어야 한다');
+        assert.equal(posAfterBrokerRecovery?.highestPrice, 82_000, '원장 최고가가 82,000원으로 상향 갱신되어야 한다');
+        assert.equal(
+          posAfterBrokerRecovery?.effectiveStopPrice,
+          79_500,
+          '추적손절선도 79,500원으로 상향 갱신되어야 한다',
+        );
+        const guardAfterRecovery = h.store.checkAutopilotOrderGuard(
+          account,
+          TRADE_DAY_ISO,
+          '005930',
+          'protective_exit',
+          h.getNow(),
+        );
+        assert.equal(guardAfterRecovery.ok, true, '회복 취소 후 보호매도 쿨다운이 걸리면 안 된다');
+
+        // 이어서 가격이 다시 새 손절선(79,500원) 아래인 75,000원으로 하락하면 재트리거가 막히지 않고 10주 매도 1건이 정상 발주되어야 한다!
+        h.kis.quote = origQuote;
+        h.advanceTime(1_000); // 10:15:03.300 KST
+        h.mockState.priceByCode['005930'] = {
+          price: '75000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+        };
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 75_000,
+          bid1: 74_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+        wsSock.pushPriceTick('005930', 75_000, 200, '101503', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 80));
+        await h.autopilot.flushQueue();
+
+        const sellsAfterSecondDrop = h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U');
+        assert.equal(
+          sellsAfterSecondDrop.length,
+          1,
+          '회복 취소 이후 가격이 다시 손절선 아래(75,000원 <= 79,500원)로 하락하면 막힘 없이 10주 보호매도 1건이 발주되어야 한다',
+        );
+        assert.equal(sellsAfterSecondDrop[0]?.body.PDNO, '005930');
+        assert.equal(sellsAfterSecondDrop[0]?.body.ORD_QTY, '10');
+      } finally {
+        await h.closeAll();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 케이스 2 (동일가 80,000 -> 77,000 -> 80,000 누적 거래량 증가 반등):
+    // REST 시세가 80,000원이고 acml_vol(1,080) > triggerVolume(1,020)이면 실제 반등 체결로 입증되어 매도 0건!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-2-same-price-volume-rebound');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      const { account } = prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '900',
+      };
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        h.advanceTime(1_000);
+        wsSock.pushPriceTick('005930', 80_000, 1_000, '101501', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        // WS 77,000원(vol=1,020) 하락 직후 REST가 동일 가격 80,000원이지만 증가된 누적 거래량(1,080 > 1,020)을 반환!
+        h.advanceTime(1_000);
+        h.mockState.priceByCode['005930'] = {
+          price: '80000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+          volume: '1080',
+        };
+        wsSock.pushPriceTick('005930', 77_000, 1_020, '101502', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 60));
+        await h.autopilot.flushQueue();
+
+        assert.equal(
+          h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+          0,
+          '80,000 -> 77,000 -> 80,000 동일가 반등이라도 누적 거래량 증가(1,080 > 1,020)가 입증되면 매도가 취소되어야 한다',
+        );
+        assert.equal(h.store.autopilotPosition(account, '005930')?.currentPrice, 80_000);
+      } finally {
+        await h.closeAll();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('55. [R9-2 / Major 3 fallen-tie] 동일 밀리초 동률에서 기동 시세 요청 시작 후 70000원 대조 완료(seqAfterRes > seqBeforeReq) 및 66000원 응답 시 3점 선형화 재조회로 66000원 반영 및 10주 보호매도 1건 발주 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r9-2-fallen-tie-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const { account } = prepareArmedSessionDbForRestart({
+      dbPath,
+      leaseDir,
+      optInProtectiveResume: true,
+      managedHoldings: [
+        { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+      ],
+    });
+
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '70000',
+        prpr: '70000',
+      },
+    ];
+    h.mockState.priceByCode['005930'] = {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+    };
+
+    let startupQuoteIntercepted = false;
+    const origQuote = h.kis.quote.bind(h.kis);
+    h.kis.quote = (async (...args: Parameters<typeof h.kis.quote>) => {
+      if (args[0] === '005930' && !startupQuoteIntercepted) {
+        startupQuoteIntercepted = true;
+        // 시계를 단 1ms도 전진시키지 않은 동일 밀리초(INTRADAY_MS) 상태에서:
+        // 기동 시세 요청 시작 후 70,000원 잔고 대조가 완료되고, 같은 밀리초에 66,000원(손절선 67,500원 하향 돌파) 응답 반환!
+        assert.equal(h.getNow(), INTRADAY_MS);
+        const seqBefore = h.store.autopilotPosition(account, '005930')?.priceObsSeq ?? 0;
+        await h.broker.refresh(true);
+        const seqAfter = h.store.autopilotPosition(account, '005930')?.priceObsSeq ?? 0;
+        assert.ok(seqAfter > seqBefore, '시세 요청~응답 사이에 원장 순번이 증가(seqAfterRes > seqBeforeReq)해야 한다');
+        assert.equal(h.getNow(), INTRADAY_MS, '밀리초 타임스탬프는 정확히 동률(INTRADAY_MS)이어야 한다');
+
+        h.mockState.priceByCode['005930'] = {
+          price: '66000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+        };
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 66_000,
+          bid1: 65_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+        return origQuote(...args);
+      }
+      return origQuote(...args);
+    }) as typeof h.kis.quote;
+
+    try {
+      const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+      await h.autopilot.flushQueue();
+
+      assert.equal(h.getNow(), INTRADAY_MS);
+      assert.equal(evalRes.resumed, true, '3점 선형화 재조회 완료 후 protective_only 진입에 성공해야 한다');
+      assert.equal(
+        h.store.autopilotPosition(account, '005930')?.currentPrice,
+        66_000,
+        '동일 밀리초 동률에서도 끼어든 대조 뒤 재조회한 최신 하락가 66,000원이 반영되어야 한다',
+      );
+
+      const sells = h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U');
+      assert.equal(
+        sells.length,
+        1,
+        'fallen-tie: 동일 밀리초 동률 하락 시세(66,000원 <= 67,500원)를 오인 폐기하지 않고 10주 보호매도 1건을 발주해야 한다',
+      );
+      assert.equal(sells[0]?.body.PDNO, '005930');
+      assert.equal(sells[0]?.body.ORD_QTY, '10');
+    } finally {
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('56. [R9-3 / Major 4 delayed-cleanup] A의 acquire 커밋 직후 정리 지연 중 TTL 만료 -> B 회수 및 잠금 중 B 보존 close -> A의 지연 정리 실행 후에도 B 마커 무손상 유지 및 C의 acquire 409 거절 검증', () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r9-3-delayed-cleanup-'));
+  try {
+    // 시나리오 1: A 최초 획득 커밋 후 정리 지연 & 시나리오 2: 만료된 구소유자 Z를 A가 교체 획득한 뒤 정리 지연 모두 검증
+    for (const withPriorExpiredZ of [false, true]) {
+      const subDir = join(root, withPriorExpiredZ ? 'with-prior-z' : 'fresh-a');
+      mkdirSync(subDir, { recursive: true });
+      const dbPath = join(subDir, 'workspace.sqlite');
+      const leaseDir = join(subDir, 'leases');
+      const fp = createHash('sha256')
+        .update(withPriorExpiredZ ? 'r9-3-account-z' : 'r9-3-account-a')
+        .digest('hex');
+      let logicalNowMs = INTRADAY_MS;
+
+      const pidZ = process.pid + 92_000;
+      const pidA = process.pid + 92_001;
+      const pidB = process.pid + 92_002;
+      const pidC = process.pid + 92_003;
+      let aliveZ = false;
+      const aliveA = true;
+      const aliveB = true;
+
+      const isAlive = (p: number) => {
+        if (p === pidZ) return aliveZ;
+        if (p === pidA) return aliveA;
+        if (p === pidB) return aliveB;
+        return true;
+      };
+      const startOf = (p: number) => `start-${p}`;
+
+      let ownerZ: AccountLeaseManager | null = null;
+      let markerPathZ: string | null = null;
+      if (withPriorExpiredZ) {
+        aliveZ = true;
+        ownerZ = new AccountLeaseManager(dbPath, {
+          leaseDir,
+          pid: pidZ,
+          instanceId: 'r9-3-owner-Z',
+          heartbeatIntervalMs: 10_000,
+          isProcessAlive: isAlive,
+          getProcessStartTime: startOf,
+          now: () => logicalNowMs,
+        });
+        ownerZ.acquire(fp);
+        ownerZ.close({ preserveHeldLeases: true });
+        markerPathZ = ownerZ.preserveSidecarPath(fp);
+        assert.equal(existsSync(markerPathZ), true);
+        aliveZ = false;
+        logicalNowMs += 31_000;
+      }
+
+      const ownerB = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: pidB,
+        instanceId: 'r9-3-owner-B',
+        heartbeatIntervalMs: 10_000,
+        isProcessAlive: isAlive,
+        getProcessStartTime: startOf,
+        now: () => logicalNowMs,
+      });
+      const competitorC = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: pidC,
+        instanceId: 'r9-3-competitor-C',
+        heartbeatIntervalMs: 10_000,
+        isProcessAlive: isAlive,
+        getProcessStartTime: startOf,
+        now: () => logicalNowMs,
+      });
+
+      let lockDb = null as DatabaseSync | null;
+      let lockHeld = false;
+      let markerPathB = '';
+      let bAcquiredAndPreservedDuringADelay = false;
+
+      const ownerA = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: pidA,
+        instanceId: 'r9-3-owner-A',
+        heartbeatIntervalMs: 10_000,
+        isProcessAlive: isAlive,
+        getProcessStartTime: startOf,
+        now: () => logicalNowMs,
+        onBeforeCleanupAfterAcquire: (targetFp) => {
+          if (targetFp !== fp || bAcquiredAndPreservedDuringADelay) return;
+          bAcquiredAndPreservedDuringADelay = true;
+          // A의 SQLite 획득 트랜잭션이 커밋된 직후, 사이드카 정리 실행 전에 A가 31초 지연됨!
+          // 그동안 B가 정상 회수하고 SQLite 쓰기 잠금 중 보존 close를 수행해 B의 불변 마커를 생성한다.
+          logicalNowMs += 31_000;
+          const recB = ownerB.acquire(fp);
+          assert.equal(recB.instanceId, 'r9-3-owner-B');
+
+          lockDb = new DatabaseSync(ownerB.leaseDbPath);
+          lockDb.exec('PRAGMA busy_timeout = 0;');
+          lockDb.exec('BEGIN IMMEDIATE;');
+          lockHeld = true;
+
+          ownerB.close({ preserveHeldLeases: true });
+          assert.equal(ownerB.lastPreservedLeaseCount(), 0);
+          markerPathB = ownerB.preserveSidecarPath(fp);
+          assert.equal(existsSync(markerPathB), true, '지연 구간 중 현 소유자 B의 보존 마커가 생성되어야 한다');
+        },
+      });
+
+      try {
+        ownerA.acquire(fp);
+        assert.equal(bAcquiredAndPreservedDuringADelay, true);
+
+        // A의 지연된 정리가 방금 실행 완료됨!
+        // Z가 있었다면 A가 직접 교체했던 Z의 마커만 삭제되고, 새로 소유권을 획득한 B의 마커는 무손상 보존되어야 한다!
+        if (markerPathZ) {
+          assert.equal(
+            existsSync(markerPathZ),
+            false,
+            'A가 직접 회수·교체한 구소유자 Z의 마커만 정확히 삭제되어야 한다',
+          );
+        }
+        assert.equal(
+          existsSync(markerPathB),
+          true,
+          'A의 지연된 acquire 정리가 현 소유자 B의 보존 마커를 삭제하면 절대 안 된다',
+        );
+        assert.equal(ownerB.readPreserveSidecar(fp)?.leaseToken, 'r9-3-owner-B');
+
+        // 논리 시각 31초 추가 전진 후 SQLite 쓰기 잠금 해제 -> 제3 인스턴스 C의 acquire()는 반드시 409로 거절!
+        logicalNowMs += 31_000;
+        if (lockDb && lockHeld) {
+          lockDb.exec('ROLLBACK;');
+          lockDb.close();
+          lockHeld = false;
+        }
+
+        assert.equal(competitorC.inspect(fp)?.instanceId, 'r9-3-owner-B');
+        assert.throws(
+          () => competitorC.acquire(fp),
+          (err: unknown) => err instanceof AccountLeaseConflictError && err.status === 409,
+          'A의 지연 정리가 실행된 뒤에도 살아 있는 현 소유자 B의 보존 마커에 의해 C의 acquire가 409로 거절되어야 한다',
+        );
+      } finally {
+        if (lockDb && lockHeld) {
+          try {
+            lockDb.exec('ROLLBACK;');
+          } catch {
+            /* ignore */
+          }
+          lockDb.close();
+        }
+        ownerZ?.close();
+        ownerA.close();
+        ownerB.close();
+        competitorC.close();
+      }
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
