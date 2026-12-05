@@ -3113,6 +3113,7 @@ export class PaperAutopilot {
 
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked || this.store.isAccountLossLatched(account, day)) return;
+    if (this.store.isExecutionContradictionBuyHalted(account)) return;
     if (this.isBaselineUnverifiedForDay(account, day, nowMs)) return;
     const localOrders = this.store.paperOrders();
     if (localOrders.filter((o) => !o.notSent).length >= AUTOPILOT_LEDGER_BUY_CAP) return;
@@ -3170,6 +3171,19 @@ export class PaperAutopilot {
     this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked || this.store.isAccountLossLatched(account, day)) return;
+    if (this.store.isExecutionContradictionBuyHalted(account)) {
+      this.recordThrottledOrderBlocked({
+        level: 'error',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: 'EXECUTION_CONTRADICTION_HALT',
+        title: `체결 원장 모순 감지 신규 매수 차단 (${code})`,
+        detail:
+          '체결 원장(broker_executions) 누적·차분 모순이 감지되어 Fail-Closed 원칙에 따라 계좌 신규 매수를 차단했습니다.',
+      });
+      return;
+    }
     const existingPos = this.store.autopilotPositions(account).find((p) => p.code === code);
     if (existingPos && !existingPos.managedByAutopilot) return;
     if (this.isBaselineUnverifiedForDay(account, day, this.now())) {
@@ -3313,6 +3327,7 @@ export class PaperAutopilot {
       expectedPolicyRevision: plannedRevision,
       exchangeNotice: this.effectiveNoticeFor(day),
       bestAsk1: plan.bestAsk1,
+      bestMidPrice: plan.bestMidPrice,
       exposureRoom: cand.exposureRoom,
       entryTriggerPrice: cand.entryTriggerPrice,
       breakoutOnly: cand.breakoutOnly,
@@ -3601,7 +3616,9 @@ export class PaperAutopilot {
     try {
       const quote = prefetchedQuote ?? (await this.kis.quote(code, 'identified'));
       const orderbook =
-        intent === 'protective_exit' ? undefined : await this.kis.orderbook(code, true);
+        intent === 'protective_exit'
+          ? this.kis.peekFreshOrderbook(code, 2_000)
+          : await this.kis.orderbook(code, true);
       if (!this.armed || expectedGen !== this.armGeneration) return;
 
       const plan = planAutopilotSellOrder({
@@ -3636,6 +3653,8 @@ export class PaperAutopilot {
         managedSellCap: currentExitQtyCap,
         baselineSellFills,
         exchangeNotice: this.effectiveNoticeFor(day),
+        bestBid1: plan.bestBid1,
+        bestMidPrice: plan.bestMidPrice,
         onRiskHalted: () => this.onRiskHalt(),
         onUnknownOrder: () => this.haltInternal('unknown_order', '매도 처리 중 응답 불명 주문이 발생했습니다.'),
         onLossLatched: () =>

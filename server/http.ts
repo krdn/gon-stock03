@@ -472,7 +472,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
       if (path === '/api/state' && req.method === 'GET') {
         const now = new Date().toISOString();
-        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), realtime: realtime.status(), autopilot: autopilot.snapshot() };
+        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), executionBuyHalt: paper.executionBuyHaltSnapshot(), realtime: realtime.status(), autopilot: autopilot.snapshot() };
         json(res, 200, snapshot); return;
       }
       if (path === '/api/autopilot' && req.method === 'GET') {
@@ -781,6 +781,16 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         if (path === '/api/kis/recovery/inspect') { json(res, 200, await paper.inspectRecovery(idInput.parse(input).id)); return; }
         if (path === '/api/kis/recovery/confirm') {
           const order = await paper.confirmRecovery(paperRecoveryInput.parse(input)); json(res, 200, { order, message: order.message }); return;
+        }
+        if (path === '/api/kis/execution-buy-halt/clear') {
+          const cleared = await paper.clearExecutionBuyHalt(input);
+          json(res, 200, {
+            ...cleared,
+            message: cleared.cleared
+              ? '체결 원장 모순 신규 매수 차단을 해제하고 감사 이력에 기록했습니다.'
+              : '현재 활성화된 체결 원장 모순 신규 매수 차단이 없습니다.',
+          });
+          return;
         }
         if (path === '/api/kis/order') {
           const order = await paper.submit((approval?.policy ? configuredPaperOrderInput : paperOrderInput).parse(input)); json(res, 200, { order, message: order.message, warning: order.status === 'unknown' || order.status === 'rejected' }); return;

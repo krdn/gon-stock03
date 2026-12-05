@@ -3,7 +3,7 @@ import type { ConnectionState, ConnectionFailure, Event, PaperAudit, State } fro
 import { record } from './engine.ts';
 
 const status = { sending: '전송 중', accepted: '접수 · 미체결', unknown: '응답 불명 · 대조 필요', rejected: '거부 · 미접수', partial: '부분체결', filled: '체결', cancelled: '취소' };
-const action = { sending: '주문 전송 시작', response: '주문 응답', reconcile: '주문 대조', reconcile_contradiction: '종결 주문 대조 모순', restart: '재시작 불명 전환', 'recovery-inspect': '불명 복구 조회', 'recovery-confirm': '불명 복구 확인', 'cancel-attempt': '한정 취소 시도', 'cancel-response': '한정 취소 응답' };
+const action = { sending: '주문 전송 시작', response: '주문 응답', reconcile: '주문 대조', reconcile_contradiction: '종결 주문 대조 모순', 'buy-halt-clear': '체결 모순 매수 잠금 해제', restart: '재시작 불명 전환', 'recovery-inspect': '불명 복구 조회', 'recovery-confirm': '불명 복구 확인', 'cancel-attempt': '한정 취소 시도', 'cancel-response': '한정 취소 응답' };
 export function paperEvent(audit: PaperAudit, read: boolean): Event {
   const requestId = z.uuid().safeParse(audit.requestId);
   return { id: `paper:${audit.id}`, time: audit.at, title: `KIS ${action[audit.action]}`, detail: audit.action === 'reconcile_contradiction' ? `이미 종결(${status[audit.after]})된 주문에 모순된 KIS 대조 응답이 감지되어 원장 덮어쓰기를 차단했습니다. KIS 모의 매매 화면의 원장과 감사 이력을 확인하세요.` : `${audit.before ? status[audit.before] : audit.action === 'sending' ? '미전송' : '이전 상태 미기록'} → ${status[audit.after]}. KIS 모의 매매 화면의 원장을 확인하세요.`, level: audit.action === 'reconcile_contradiction' ? 'error' : audit.after === 'unknown' || audit.after === 'rejected' ? 'warning' : 'info', read, environment: 'kis-paper', target: 'paper', ...(requestId.success ? { requestId: requestId.data } : {}) };

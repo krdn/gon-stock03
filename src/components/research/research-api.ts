@@ -480,6 +480,12 @@ export interface PaperFeedbackSessionDto {
   filledSellCount: number;
 }
 
+/** `/paper` 실현 슬리피지 측정 상태. */
+export type PaperFeedbackSlippageStatus =
+  | 'MEASURED'
+  | 'PARTIALLY_MEASURED'
+  | 'UNAVAILABLE_NO_DECISION_REF_PRICE';
+
 /** `/paper` 체결 피드백 집계 요약 DTO (`GET /api/research/paper-feedback`). */
 export interface PaperFeedbackSummaryDto {
   claimsCount: number;
@@ -498,9 +504,12 @@ export interface PaperFeedbackSummaryDto {
   avgLimitDeviationBps: number | null;
   limitDeviationSampleCount: number;
   fillAmountCoverageRate: number | null;
-  realizedSlippageBps: null;
-  slippageStatus: 'UNAVAILABLE_NO_DECISION_REF_PRICE';
-  bGroupFrictionComparisonBps: null;
+  /** 터치 호가(`orderbook_ask1`/`orderbook_bid1`) 기준 거래대금 가중 평균 실현 슬리피지(bps, 양수=불리/비용, `quote_last` 제외). */
+  realizedSlippageBps: number | null;
+  /** 실현 슬리피지 측정 상태(전수·부분·미측정 하위호환). */
+  slippageStatus: PaperFeedbackSlippageStatus;
+  /** 중간가(`decisionMidPrice = (ask1+bid1)/2 > 0`) 기준 실현 슬리피지에서 B군 기대 편도 반스프레드(주식 5bps·ETF 2bps)를 차감한 무편향 편차(bps, 충격항·추정 수수료/세금 미포함). */
+  bGroupFrictionComparisonBps: number | null;
   daysObserved: number;
   completeDays: number;
   partialDays: number;
