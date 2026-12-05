@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -33,7 +33,9 @@ import {
   KIS_IPC_TOKEN_COOLDOWN_MS,
   KisIpcCoordinator,
   KisIpcLockHeldTimeoutError,
+  KisIpcLowPriorityRejectedError,
   POLICY_MAX_EXTRA_SPACING_MS,
+  POLICY_MAX_TOKEN_LOCK_LEASE_MS,
   readHostBootId,
   readHostMonotonicMs,
   resolveKisIpcConfig,
@@ -3115,7 +3117,7 @@ test('22. R3-M3: 정상 정책 송신 간격(1100 + 30000ms = 31100ms) 예약은
     );
 
     // 2) 기본 간격(1,100ms)인 코디네이터 B가 입장해 읽고 쓰더라도 31,100ms 슬롯이 축소되지 않고 그대로 보존!
-    const ticketB = await coordDefault.admitPacingRequest('P2', 1_100);
+    const ticketB = await coordDefault.admitPacingRequest('P1', 1_100);
     assert.equal(
       readNextSlot(),
       wallMs + 31_100,
@@ -3378,5 +3380,662 @@ test('24. R3-m1: 단독 공유 토큰 대기자(P3)가 실제 tokenP 송신 시�
   } finally {
     client2.close();
     env2.cleanup();
+  }
+});
+
+test('25. R4-B1: 주문·취소 POST 수신 완료 후 (1) abort()->close(), (2) close()->abort(), (3) abort() 단독 3경우 모두 KisNotSent가 아닌 KisFailure를 반환하고 재전송·관측콜백이 0회이며, 송신 전 abort()만 KisNotSent를 반환한다', async () => {
+  type RaceMode = 'abort_then_close' | 'close_then_abort' | 'abort_only';
+  const modes: RaceMode[] = ['abort_then_close', 'close_then_abort', 'abort_only'];
+
+  for (const opKind of ['submit', 'cancelAll'] as const) {
+    for (const mode of modes) {
+      const env = createIsolatedIpcDir(`kis-ipc-r4-b1-${opKind}-${mode}-`);
+      let postCount = 0;
+      let notifyPostArrived!: () => void;
+      let releaseServerHold!: () => void;
+      const postArrived = new Promise<void>((r) => {
+        notifyPostArrived = r;
+      });
+      const holdServerGate = new Promise<void>((r) => {
+        releaseServerHold = r;
+      });
+
+      const mockServer = await startLocalMockKisServer(async (req, bodyText, res) => {
+        const url = req.url ?? '';
+        if (url === '/oauth2/tokenP') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ access_token: `tok-r4-b1-${opKind}-${mode}`, expires_in: 3_600 }));
+          return;
+        }
+        if (url === '/uapi/domestic-stock/v1/trading/order-cash' || url === '/uapi/domestic-stock/v1/trading/order-rvsecncl') {
+          postCount += 1;
+          assert.ok(bodyText.length > 0, '비멱등 POST 본문이 서버에 완전히 수신되어야 합니다.');
+          notifyPostArrived();
+          await holdServerGate;
+          res.socket?.destroy();
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(SAMPLE_QUOTE_RESPONSE));
+      });
+
+      let cbTrips = 0;
+      let logCallsAfterClose = 0;
+      let closeTriggered = false;
+      const origErr = console.error;
+      const origWarn = console.warn;
+      console.error = (...args: unknown[]) => {
+        if (closeTriggered) logCallsAfterClose += 1;
+        else origErr(...args);
+      };
+      console.warn = (...args: unknown[]) => {
+        if (closeTriggered) logCallsAfterClose += 1;
+        else origWarn(...args);
+      };
+      const client = new KisClient(
+        CANARY_CREDS,
+        fetch,
+        0,
+        mockServer.origin,
+        undefined,
+        {
+          circuitBreakerThreshold: 1,
+          onCircuitBreakerTrip: () => {
+            cbTrips += 1;
+          },
+          ipc: {
+            ipcDir: env.ipcDir,
+          },
+        },
+      );
+
+      try {
+        await client.ensureToken();
+        const ctrl = new AbortController();
+        const actionPromise =
+          opKind === 'submit'
+            ? client.submit(
+                {
+                  requestId: randomUUID(),
+                  code: '005930',
+                  side: 'buy',
+                  qty: 1,
+                  price: 71_000,
+                },
+                undefined,
+                { signal: ctrl.signal },
+              )
+            : client.cancelAll('9901', '00950', () => {}, { signal: ctrl.signal });
+
+        await postArrived;
+
+        // 같은 실행 턴에서 정확히 지시된 순서로 경합 유발!
+        if (mode === 'abort_then_close') {
+          ctrl.abort(new DOMException('caller-abort-first', 'AbortError'));
+          closeTriggered = true;
+          await client.close();
+        } else if (mode === 'close_then_abort') {
+          closeTriggered = true;
+          const closePromise = client.close();
+          ctrl.abort(new DOMException('caller-abort-second', 'AbortError'));
+          await closePromise;
+        } else {
+          ctrl.abort(new DOMException('caller-abort-only', 'AbortError'));
+        }
+
+        let caught: unknown;
+        try {
+          await actionPromise;
+          assert.fail(`${opKind}/${mode}: 예외가 발생해야 합니다.`);
+        } catch (err) {
+          caught = err;
+        }
+
+        releaseServerHold();
+        await new Promise((r) => setTimeout(r, 30));
+
+        assert.equal(
+          caught instanceof KisNotSent,
+          false,
+          `${opKind}/${mode}: 송신 개시 후에는 절대 KisNotSent로 오분류되면 안 됩니다: ${String(caught)}`,
+        );
+        assert.equal(
+          caught instanceof KisFailure,
+          true,
+          `${opKind}/${mode}: 송신 개시 후에는 반드시 KisFailure를 보존해야 합니다: ${String(caught)}`,
+        );
+        assert.equal(postCount, 1, `${opKind}/${mode}: mock POST 수신은 정확히 1회(재전송 0회)여야 합니다.`);
+        assert.equal(cbTrips, 0, `${opKind}/${mode}: 관측 서킷 콜백은 0회여야 합니다.`);
+        assert.equal(logCallsAfterClose, 0, `${opKind}/${mode}: close() 이후 오류·경고 로그는 0회여야 합니다.`);
+      } finally {
+        console.error = origErr;
+        console.warn = origWarn;
+        releaseServerHold();
+        await client.close();
+        await mockServer.close();
+        env.cleanup();
+      }
+    }
+
+    // 대조군: 송신 개시 전(큐 대기 중 및 사전 취소) abort()는 KisNotSent + mock 수신 0회!
+    const preEnv = createIsolatedIpcDir(`kis-ipc-r4-b1-pre-${opKind}-`);
+    let prePostCount = 0;
+    let releaseBlocker!: () => void;
+    const blockerGate = new Promise<void>((r) => {
+      releaseBlocker = r;
+    });
+
+    const preClient = new KisClient(
+      CANARY_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          return Response.json({ access_token: `tok-pre-${opKind}`, expires_in: 3_600 });
+        }
+        if (u.includes('/order-cash') || u.includes('/order-rvsecncl')) {
+          prePostCount += 1;
+          return Response.json({ rt_cd: '0', output: { ODNO: '1', KRX_FWDG_ORD_ORGNO: '00950' } });
+        }
+        await blockerGate;
+        return Response.json(SAMPLE_QUOTE_RESPONSE);
+      },
+      0,
+      undefined,
+      undefined,
+      { ipc: { ipcDir: preEnv.ipcDir } },
+    );
+
+    try {
+      await preClient.ensureToken();
+
+      // (a) 이미 취소된 signal 전달 시 즉시 KisNotSent + 수신 0회
+      const alreadyAborted = new AbortController();
+      alreadyAborted.abort(new DOMException('pre-aborted', 'AbortError'));
+      await assert.rejects(
+        opKind === 'submit'
+          ? preClient.submit(
+              { requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_000 },
+              undefined,
+              { signal: alreadyAborted.signal },
+            )
+          : preClient.cancelAll('9902', '00950', () => {}, { signal: alreadyAborted.signal }),
+        (err: unknown) => err instanceof KisNotSent,
+      );
+      assert.equal(prePostCount, 0);
+
+      // (b) 직렬 큐 대기 중(transportStarted === false) abort() -> KisNotSent + 수신 0회
+      const holderQuote = preClient.quote('005930', true);
+      await new Promise((r) => setTimeout(r, 15));
+
+      const queuedCtrl = new AbortController();
+      const queuedAction =
+        opKind === 'submit'
+          ? preClient.submit(
+              { requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_000 },
+              undefined,
+              { signal: queuedCtrl.signal },
+            )
+          : preClient.cancelAll('9903', '00950', () => {}, { signal: queuedCtrl.signal });
+      await new Promise((r) => setTimeout(r, 10));
+      queuedCtrl.abort(new DOMException('queued-abort', 'AbortError'));
+
+      await assert.rejects(queuedAction, (err: unknown) => err instanceof KisNotSent);
+      releaseBlocker();
+      await holderQuote;
+      assert.equal(prePostCount, 0, `${opKind}: 송신 전 취소된 요청은 mock POST 수신이 0회여야 합니다.`);
+    } finally {
+      releaseBlocker();
+      preClient.close();
+      preEnv.cleanup();
+    }
+  }
+});
+
+test('26. R4-M1: T1(v1) 무효화 COMMIT 직후·사후 정리 직전에 자식 프로세스가 T2(v2)를 게시해도 v2가 보존되고, v2 게시 정리 직전 v3 게시 시에도 v3가 보존되어 새 독자가 즉시 HIT한다', async () => {
+  const { rootDir, ipcDir, cleanup } = createIsolatedIpcDir('kis-ipc-r4-m1-');
+  const baseOrigin = 'https://openapivts.koreainvestment.com:29443';
+  const tok1 = 'tok_r4_m1_v1_valid_secret_token_value';
+  const tok2 = 'tok_r4_m1_v2_child_published_token_val';
+  const tok3 = 'tok_r4_m1_v3_concurrent_successor_val';
+
+  // 자식 프로세스용 게시 스크립트 준비(부모 사후 정리 직전 OS 별도 프로세스로 후임 버전 커밋!)
+  const childPublisherScript = join(rootDir, 'child-publish-token.ts');
+  writeFileSync(
+    childPublisherScript,
+    `import { KisIpcCoordinator } from '${ resolve(REPO_ROOT, 'server/kis-ipc.ts').replaceAll('\\', '/') }';
+const ipcDir = process.env.TEST_IPC_DIR!;
+const baseOrigin = process.env.TEST_BASE_ORIGIN!;
+const appKey = process.env.TEST_APP_KEY!;
+const tokenValue = process.env.TEST_TOKEN_VALUE!;
+const coord = new KisIpcCoordinator({ ipcDir, baseOrigin, appKey, instanceId: 'child-' + process.pid });
+const ok = coord.writeSharedTokenCache(tokenValue, 3600);
+coord.close();
+if (!ok) {
+  console.error('child writeSharedTokenCache failed');
+  process.exit(2);
+}
+process.exit(0);
+`,
+    { mode: 0o600 },
+  );
+
+  const runChildPublishSync = (tokenValue: string) => {
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      TEST_IPC_DIR: ipcDir,
+      TEST_BASE_ORIGIN: baseOrigin,
+      TEST_APP_KEY: CANARY_CREDS.key,
+      TEST_TOKEN_VALUE: tokenValue,
+    };
+    delete childEnv.NODE_TEST_CONTEXT;
+    delete childEnv.PLAYWRIGHT_TEST;
+    const res = spawnSync(process.execPath, ['--import', 'tsx', childPublisherScript], {
+      cwd: REPO_ROOT,
+      env: childEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, `자식 프로세스 토큰 게시 실패: ${res.stderr}`);
+  };
+
+  let hookPhase: 'none' | 'on_invalidate_v1_publish_v2' | 'on_publish_v2_publish_v3' = 'none';
+
+  const parentCoord = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'parent-r4-m1',
+    onBeforePostCommitCleanup: (info) => {
+      if (hookPhase === 'on_invalidate_v1_publish_v2' && info.kind === 'invalidate' && info.version === 1) {
+        hookPhase = 'none';
+        runChildPublishSync(tok2);
+      } else if (hookPhase === 'on_publish_v2_publish_v3' && info.kind === 'publish') {
+        hookPhase = 'none';
+        runChildPublishSync(tok3);
+      }
+    },
+  });
+
+  try {
+    // 1) T1(v1) 초기 게시 확인
+    assert.equal(parentCoord.writeSharedTokenCache(tok1, 3_600), true);
+    const v1Path = parentCoord.tokenFilePathForVersion(1);
+    const v2Path = parentCoord.tokenFilePathForVersion(2);
+    const v3Path = parentCoord.tokenFilePathForVersion(3);
+    const v4Path = parentCoord.tokenFilePathForVersion(4);
+    assert.equal(existsSync(v1Path), true);
+
+    // 2) T1(v1) 무효화 COMMIT 직후·부모 사후 정리 직전 자식 프로세스가 T2(v2) 게시!
+    hookPhase = 'on_invalidate_v1_publish_v2';
+    const invRes = await parentCoord.invalidateSharedTokenIfMatch(tok1);
+    assert.equal(invRes.invalidated, true);
+
+    // 부모의 무효화 사후 정리 완료 후: v1은 삭제되고, 후임 v2는 DB 포인터·0600 파일·독자 캐시 HIT 모두 온전히 보존!
+    assert.equal(existsSync(v1Path), false, '폐기된 v1 파일은 삭제되어야 합니다.');
+    assert.equal(existsSync(v2Path), true, '무효화 COMMIT 직후 자식이 게시한 v2 파일은 절대 삭제되면 안 됩니다.');
+    assert.equal(lstatSync(v2Path).mode & 0o777, 0o600, 'v2 파일 권한은 0600을 유지해야 합니다.');
+
+    const inspectDb = new DatabaseSync(parentCoord.dbPath);
+    try {
+      const row = inspectDb
+        .prepare('SELECT token_seq, published_token_version FROM kis_ipc_token_locks WHERE namespace = ?')
+        .get(parentCoord.namespace) as { token_seq: number; published_token_version: number };
+      assert.equal(row.published_token_version, 2, 'DB의 published_token_version은 2여야 합니다.');
+      assert.equal(row.token_seq, 2, '무효화 후에도 token_seq는 단조 증가하여 2여야 합니다.');
+    } finally {
+      inspectDb.close();
+    }
+
+    const readerAfterInv = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'reader-after-v1-inv',
+    });
+    try {
+      const hit2 = readerAfterInv.readSharedTokenCache();
+      assert.equal(hit2.status, 'hit', '새 독자는 T2(v2) 캐시 HIT를 받아야 합니다.');
+      if (hit2.status === 'hit') {
+        assert.equal(hit2.hit.token, tok2);
+      }
+    } finally {
+      readerAfterInv.close();
+    }
+
+    // 3) 부모가 다음 버전(v3)을 게시하면서 COMMIT 직후·사후 정리 직전에 자식이 후임(v4)을 게시하더라도 v4 보존!
+    const tokParentV3 = 'tok_r4_m1_parent_v3_intermediate_val';
+    hookPhase = 'on_publish_v2_publish_v3';
+    assert.equal(parentCoord.writeSharedTokenCache(tokParentV3, 3_600), true);
+
+    assert.equal(existsSync(v2Path), false, 'v3 게시 정리는 엄격히 작은 구 버전(v2 < 3)만 삭제해야 합니다.');
+    assert.equal(existsSync(v4Path), true, 'v3 게시 정리 직전 커밋된 후임 버전(v4 > 3)은 절대 삭제되면 안 됩니다.');
+    assert.equal(lstatSync(v4Path).mode & 0o777, 0o600);
+
+    const readerAfterPub = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'reader-after-v3-pub',
+    });
+    try {
+      const hit4 = readerAfterPub.readSharedTokenCache();
+      assert.equal(hit4.status, 'hit', '후임 v4가 온전히 보존되어 새 독자 캐시 HIT가 성공해야 합니다.');
+      if (hit4.status === 'hit') {
+        assert.equal(hit4.hit.token, tok3);
+      }
+    } finally {
+      readerAfterPub.close();
+    }
+    void v3Path;
+
+    // 4) 롤백 격리: 스테이징 후 롤백 정리가 실행될 때 해당 버전 경로가 타 프로세스 토큰(해시/inode 불일치)으로 교체된 상태면 절대 삭제하지 않는다!
+    await parentCoord.invalidateSharedTokenIfMatch(tok3);
+    const tokStaleV5 = 'tok_r4_m1_stale_staged_v5_should_not_win';
+    const tokPeerV5 = 'tok_r4_m1_peer_replaced_v5_must_survive';
+    const v5Path = parentCoord.tokenFilePathForVersion(5);
+
+    const rollbackOwner = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'rollback-owner-v5',
+      onBeforeTokenCommitInTx: () => {
+        const peerTmp = join(ipcDir, `.peer-v5-${randomUUID()}.tmp`);
+        const peerPayload = JSON.stringify({
+          version: 1,
+          namespace: parentCoord.namespace,
+          token: tokPeerV5,
+          tokenHash: computeKisTokenHash(tokPeerV5),
+          issuedAtMs: Date.now(),
+          expiresAtMs: Date.now() + 3_600_000,
+        });
+        writeFileSync(peerTmp, peerPayload, { mode: 0o600 });
+        chmodSync(peerTmp, 0o600);
+        writeFileSync(v5Path, peerPayload, { mode: 0o600 });
+        rmSync(peerTmp, { force: true });
+        throw new Error('force-tx-rollback-after-peer-file-swap');
+      },
+    });
+    try {
+      const rightV5 = await rollbackOwner.acquireTokenIssueRight();
+      assert.equal(rightV5.kind, 'acquired');
+      if (rightV5.kind === 'acquired') {
+        const resV5 = await rightV5.completeSuccess(tokStaleV5, 3_600, Date.now());
+        assert.equal(resV5.publishedToSharedCache, false);
+      }
+      assert.equal(existsSync(v5Path), true, '자신이 쓴 스테이징 해시와 다른 v5 파일은 롤백 정리에서도 삭제하면 안 됩니다.');
+      const parsedV5 = JSON.parse(readFileSync(v5Path, 'utf8')) as { token: string };
+      assert.equal(parsedV5.token, tokPeerV5);
+      rmSync(v5Path, { force: true });
+    } finally {
+      rollbackOwner.close();
+    }
+  } finally {
+    parentCoord.close();
+    cleanup();
+  }
+});
+
+test('27. R4-M2: 소유자 A(tokenLockLeaseMs=1200ms, heartbeat 활성) 보유 중 짧은 설정 독자 B(tokenLockLeaseMs=80ms)가 입장해도 A의 임대가 단축되지 않고 150ms+ 경과 후에도 중복 발급권이 0건이며, +1시간 오염만 전역 정책 상한(150,000ms)으로 보정된다', async () => {
+  assert.equal(POLICY_MAX_TOKEN_LOCK_LEASE_MS, 150_000);
+
+  const { ipcDir, cleanup } = createIsolatedIpcDir('kis-ipc-r4-m2-');
+  const baseOrigin = 'https://openapivts.koreainvestment.com:29443';
+
+  const ownerA = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'owner-a-1200ms',
+    tokenLockLeaseMs: 1_200,
+  });
+  const shortReaderB = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'reader-b-80ms',
+    tokenLockLeaseMs: 80,
+  });
+
+  try {
+    const rightA = await ownerA.acquireTokenIssueRight();
+    assert.equal(rightA.kind, 'acquired');
+
+    const readLockRow = () => {
+      const db = new DatabaseSync(ownerA.dbPath);
+      try {
+        return db
+          .prepare('SELECT owner_id, lease_expires_mono_ms, lease_expires_at_ms FROM kis_ipc_token_locks WHERE namespace = ?')
+          .get(ownerA.namespace) as {
+          owner_id: string | null;
+          lease_expires_mono_ms: number;
+          lease_expires_at_ms: number;
+        };
+      } finally {
+        db.close();
+      }
+    };
+
+    const beforeB = readLockRow();
+    assert.equal(beforeB.owner_id, 'owner-a-1200ms');
+
+    // 짧은 임대 설정(80ms)인 독자 B가 180ms(> 150ms, > 94ms) 동안 반복 폴링하며 진입 시도!
+    const startedMs = performance.now();
+    await assert.rejects(
+      shortReaderB.acquireTokenIssueRight({ maxWaitMs: 180 }),
+      (err: unknown) => err instanceof KisIpcLockHeldTimeoutError,
+      '150ms 이상 경과하더라도 독자 B(80ms)가 소유자 A(1200ms)의 임대를 단축해 중복 발급권을 얻으면 안 됩니다.',
+    );
+    const elapsedMs = performance.now() - startedMs;
+    assert.ok(elapsedMs >= 150, `실측 대기 시간이 150ms 이상이어야 합니다(실측: ${elapsedMs.toFixed(1)}ms)`);
+
+    const afterB = readLockRow();
+    assert.equal(afterB.owner_id, 'owner-a-1200ms', '소유자 A의 락 소유권이 유지되어야 합니다.');
+    assert.ok(
+      afterB.lease_expires_mono_ms >= beforeB.lease_expires_mono_ms,
+      `독자 B 입장 후에도 소유자 A의 lease_expires_mono_ms(${afterB.lease_expires_mono_ms})가 초기치(${beforeB.lease_expires_mono_ms}) 미만으로 단축되면 안 됩니다.`,
+    );
+
+    if (rightA.kind === 'acquired') {
+      const pub = await rightA.completeSuccess('tok_r4_m2_owner_a_completed_ok', 3_600, Date.now());
+      assert.equal(pub.publishedToSharedCache, true);
+    }
+
+    // 대조군: +3,600,000ms(+1시간) 비정상 오염 lease_expires_mono_ms / lease_expires_at_ms는 전역 정책 상한(150,000ms)으로 보정!
+    let fixedWall = 1_785_000_000_000;
+    let fixedHostMono = 500_000;
+    const clampVerifier = new KisIpcCoordinator({
+      ipcDir,
+      baseOrigin,
+      appKey: CANARY_CREDS.key,
+      instanceId: 'clamp-verifier-80ms',
+      tokenLockLeaseMs: 80,
+      wallNow: () => fixedWall,
+      hostMonotonicNowMs: () => fixedHostMono,
+      bootId: 'boot-r4-m2-clamp',
+    });
+
+    try {
+      const corruptDb = new DatabaseSync(ownerA.dbPath);
+      try {
+        corruptDb
+          .prepare(
+            `UPDATE kis_ipc_token_locks
+                SET owner_id = 'live-peer-corrupt-horizon',
+                    pid = ?,
+                    process_start_time = NULL,
+                    boot_id = 'boot-r4-m2-clamp',
+                    lease_expires_mono_ms = ?,
+                    lease_expires_at_ms = ?
+              WHERE namespace = ?`,
+          )
+          .run(process.pid, fixedHostMono + 3_600_000, fixedWall + 3_600_000, ownerA.namespace);
+      } finally {
+        corruptDb.close();
+      }
+
+      // 캐시를 비워 락 테이블 정규화 경로를 직접 통과시킴
+      const clearCacheDb = new DatabaseSync(ownerA.dbPath);
+      try {
+        clearCacheDb
+          .prepare('UPDATE kis_ipc_token_locks SET published_token_version = 0, published_token_hash = NULL, token_version = 0, token_hash = NULL WHERE namespace = ?')
+          .run(ownerA.namespace);
+      } finally {
+        clearCacheDb.close();
+      }
+
+      await assert.rejects(
+        clampVerifier.acquireTokenIssueRight({ maxWaitMs: 30 }),
+        KisIpcLockHeldTimeoutError,
+      );
+
+      const clampedRow = readLockRow();
+      assert.equal(
+        clampedRow.lease_expires_mono_ms,
+        fixedHostMono + POLICY_MAX_TOKEN_LOCK_LEASE_MS,
+        '+1시간 오염 lease_expires_mono_ms는 독자의 80ms가 아니라 POLICY_MAX_TOKEN_LOCK_LEASE_MS(150,000ms)로 보정되어야 합니다.',
+      );
+      assert.equal(
+        clampedRow.lease_expires_at_ms,
+        fixedWall + POLICY_MAX_TOKEN_LOCK_LEASE_MS,
+        '+1시간 오염 lease_expires_at_ms도 POLICY_MAX_TOKEN_LOCK_LEASE_MS(150,000ms)로 보정되어야 합니다.',
+      );
+    } finally {
+      clampVerifier.close();
+    }
+  } finally {
+    ownerA.close();
+    shortReaderB.close();
+    cleanup();
+  }
+});
+
+test('28. R4-M3: 선행 P0가 정상 정책 간격 31,100ms를 예약한 상태에서 기본값 독자와 명시 4,000ms 독자 모두 신규 P3를 즉시 lookahead_exceeded(KisNotSent)로 거절하고 31,100ms 예약을 그대로 보존한다', async () => {
+  const { ipcDir, cleanup } = createIsolatedIpcDir('kis-ipc-r4-m3-');
+  const baseOrigin = 'https://openapivts.koreainvestment.com:29443';
+  const wallMs = 1_790_000_000_000;
+  const monoMs = 20_000;
+
+  const p0Writer = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'p0-writer-31100',
+    wallNow: () => wallMs,
+    monotonicNow: () => monoMs,
+  });
+  const defaultReader = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'default-lookahead-reader',
+    wallNow: () => wallMs,
+    monotonicNow: () => monoMs,
+  });
+  const explicit4000Reader = new KisIpcCoordinator({
+    ipcDir,
+    baseOrigin,
+    appKey: CANARY_CREDS.key,
+    instanceId: 'explicit-4000-reader',
+    maxLowPriorityLookaheadMs: 4_000,
+    wallNow: () => wallMs,
+    monotonicNow: () => monoMs,
+  });
+
+  let transportCalls = 0;
+  const defaultClient = new KisClient(
+    CANARY_CREDS,
+    async () => {
+      transportCalls += 1;
+      return Response.json(SAMPLE_BARS_RESPONSE);
+    },
+    1_100,
+    baseOrigin,
+    () => wallMs,
+    {
+      monotonicNow: () => monoMs,
+      ipc: {
+        ipcDir,
+        wallNow: () => wallMs,
+      },
+    },
+  );
+  const explicit4000Client = new KisClient(
+    CANARY_CREDS,
+    async () => {
+      transportCalls += 1;
+      return Response.json(SAMPLE_BARS_RESPONSE);
+    },
+    1_100,
+    baseOrigin,
+    () => wallMs,
+    {
+      monotonicNow: () => monoMs,
+      ipc: {
+        ipcDir,
+        maxLowPriorityLookaheadMs: 4_000,
+        wallNow: () => wallMs,
+      },
+    },
+  );
+
+  try {
+    // 1) P0가 합법적인 정책 간격 31,100ms를 예약
+    const p0Ticket = await p0Writer.admitPacingRequest('P0', 31_100);
+    await p0Writer.waitForTransmitSlot('P0', 31_100, p0Ticket);
+    await p0Ticket.release();
+
+    const readNextSlot = (): number => {
+      const db = new DatabaseSync(p0Writer.dbPath);
+      try {
+        const row = db
+          .prepare('SELECT next_slot_at_ms FROM kis_ipc_pacing WHERE namespace = ?')
+          .get(p0Writer.namespace) as { next_slot_at_ms: number };
+        return row.next_slot_at_ms;
+      } finally {
+        db.close();
+      }
+    };
+    assert.equal(readNextSlot(), wallMs + 31_100);
+
+    // 2) 기본값 독자 신규 P3 -> 즉시 lookahead_exceeded 거절 (코디네이터 및 KisClient 동일!)
+    await assert.rejects(
+      defaultReader.admitPacingRequest('P3', 1_100),
+      (err: unknown) =>
+        err instanceof KisIpcLowPriorityRejectedError && err.reasonCode === 'lookahead_exceeded',
+      '기본값 독자도 31,100ms 선행 예약 앞에서는 신규 P3를 즉시 lookahead_exceeded로 거절해야 합니다.',
+    );
+    await assert.rejects(
+      defaultClient.bars('005930', { fresh: true }),
+      (err: unknown) => err instanceof KisNotSent && err.kind === 'rate-limit',
+      '기본값 KisClient 신규 P3는 입장 전 KisNotSent(rate-limit)로 즉시 거절되어야 합니다.',
+    );
+
+    // 3) 명시 4,000ms 독자 신규 P3 -> 동일하게 즉시 lookahead_exceeded 거절!
+    await assert.rejects(
+      explicit4000Reader.admitPacingRequest('P3', 1_100),
+      (err: unknown) =>
+        err instanceof KisIpcLowPriorityRejectedError && err.reasonCode === 'lookahead_exceeded',
+      '명시 4,000ms 독자도 동일하게 즉시 lookahead_exceeded로 거절해야 합니다.',
+    );
+    await assert.rejects(
+      explicit4000Client.bars('005930', { fresh: true }),
+      (err: unknown) => err instanceof KisNotSent && err.kind === 'rate-limit',
+      '명시 4,000ms KisClient 신규 P3도 동일하게 KisNotSent(rate-limit)로 즉시 거절되어야 합니다.',
+    );
+
+    // 4) DB의 31,100ms 예약 시각은 축소·변형 없이 그대로 보존되며 HTTP 송신은 0회!
+    assert.equal(
+      readNextSlot(),
+      wallMs + 31_100,
+      '신규 P3 거절 전후로 앞선 P0의 정상 31,100ms 예약은 그대로 보존되어야 합니다.',
+    );
+    assert.equal(transportCalls, 0, '입장 거절된 P3 요청은 네트워크로 절대 전송되면 안 됩니다.');
+  } finally {
+    defaultClient.close();
+    explicit4000Client.close();
+    p0Writer.close();
+    defaultReader.close();
+    explicit4000Reader.close();
+    cleanup();
   }
 });

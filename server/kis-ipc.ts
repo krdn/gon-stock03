@@ -59,6 +59,16 @@ export const MAX_KIS_IPC_RATE_LIMIT_COOLDOWN_MS = 2_500;
 export const DEFAULT_KIS_IPC_MAX_RATE_LIMIT_COOLDOWN_TTL_MS = 30_000;
 /** 기본 KIS 최소 호출 간격(ms). */
 export const POLICY_BASE_KIS_SPACING_MS = 1_100;
+/** `shared/trading-policy.ts:34`의 정책 최대 허용 요청 시간(`requestSeconds <= 120s` = 120,000ms). */
+export const POLICY_MAX_REQUEST_MS =
+  (typeof strategyPolicy.shape.requestSeconds.maxValue === 'number'
+    ? strategyPolicy.shape.requestSeconds.maxValue
+    : 120) * 1_000;
+/**
+ * 토큰 발급 배타 락 임대(`lease_expires_mono_ms` / `lease_expires_at_ms`)의 전역 정책 최대 허용 잔여 상한(150,000ms).
+ * - 정책 최대 요청 시간(120,000ms) + 하트비트·스케줄링 여유(30,000ms) = 150,000ms(`R4-M2`).
+ */
+export const POLICY_MAX_TOKEN_LOCK_LEASE_MS = POLICY_MAX_REQUEST_MS + 30_000;
 /** `shared/trading-policy.ts:36`의 정책 최대 허용 추가 호출 간격(`extraSpacingMs <= 30,000ms`). */
 export const POLICY_MAX_EXTRA_SPACING_MS =
   typeof strategyPolicy.shape.extraSpacingMs.maxValue === 'number'
@@ -73,8 +83,8 @@ export const DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS =
   POLICY_MAX_EXTRA_SPACING_MS +
   MAX_KIS_IPC_RATE_LIMIT_COOLDOWN_MS +
   DEFAULT_KIS_IPC_LOW_PRIO_LOOKAHEAD_MS;
-/** 토큰 발급 배타 락 최대 하트비트 연장 수명 상한(130초). */
-export const MAX_KIS_IPC_TOKEN_HEARTBEAT_LIFETIME_MS = 130_000;
+/** 토큰 발급 배타 락 최대 하트비트 연장 수명 상한(150초). */
+export const MAX_KIS_IPC_TOKEN_HEARTBEAT_LIFETIME_MS = POLICY_MAX_TOKEN_LOCK_LEASE_MS;
 
 let cachedHostBootId: string | null = null;
 
@@ -190,6 +200,11 @@ export interface KisIpcCoordinatorOptions {
   readonly onWarning?: (warning: KisIpcWarningEvent) => void;
   /** 테스트용: `completeSuccess` DB 트랜잭션 내부 파일 교체 직전/직후 오류 주입 훅(`R2-M1`). */
   readonly onBeforeTokenCommitInTx?: () => void;
+  /** 테스트용: DB `COMMIT` 직후·버전 파일 사후 정리 직전 경합 재현 훅(`R4-M1`). */
+  readonly onBeforePostCommitCleanup?: (info: {
+    readonly kind: 'publish' | 'invalidate';
+    readonly version: number;
+  }) => void;
 }
 
 /** IPC 디렉터리·파일 보안 정책 위반 오류(symlink, 권한 초과, 소유자 불일치 등). */
@@ -442,7 +457,6 @@ export class KisIpcCoordinator {
   private readonly busyRetryBudgetMs: number;
   private readonly maxLowPrioritySlots: number;
   private readonly maxLowPriorityLookaheadMs: number;
-  private readonly explicitLookaheadConfigured: boolean;
   private readonly maxLowPriorityWaitMs: number;
   private readonly explicitLowWaitConfigured: boolean;
   private readonly maxHighPriorityWaitMs: number;
@@ -453,6 +467,10 @@ export class KisIpcCoordinator {
   private readonly waiterTtlMs: number;
   private readonly onWarning?: (warning: KisIpcWarningEvent) => void;
   private readonly onBeforeTokenCommitInTx?: () => void;
+  private readonly onBeforePostCommitCleanup?: (info: {
+    readonly kind: 'publish' | 'invalidate';
+    readonly version: number;
+  }) => void;
 
   private db: DatabaseSync | null = null;
   private schemaInitialized = false;
@@ -491,11 +509,9 @@ export class KisIpcCoordinator {
     this.tokenLockWaitMs = Math.max(40, Math.floor(options.tokenLockWaitMs ?? DEFAULT_KIS_IPC_TOKEN_LOCK_WAIT_MS));
     this.busyRetryBudgetMs = Math.max(30, Math.floor(options.busyRetryBudgetMs ?? DEFAULT_KIS_IPC_BUSY_RETRY_MS));
     this.maxLowPrioritySlots = Math.max(1, Math.floor(options.maxLowPrioritySlots ?? DEFAULT_KIS_IPC_LOW_PRIO_MAX_SLOTS));
-    this.explicitLookaheadConfigured = typeof options.maxLowPriorityLookaheadMs === 'number';
-    this.maxLowPriorityLookaheadMs = Math.max(
-      100,
-      Math.floor(options.maxLowPriorityLookaheadMs ?? DEFAULT_KIS_IPC_LOW_PRIO_LOOKAHEAD_MS),
-    );
+    const effectiveLookaheadMs =
+      options.maxLowPriorityLookaheadMs ?? DEFAULT_KIS_IPC_LOW_PRIO_LOOKAHEAD_MS;
+    this.maxLowPriorityLookaheadMs = Math.max(100, Math.floor(effectiveLookaheadMs));
     this.explicitLowWaitConfigured = typeof options.maxLowPriorityWaitMs === 'number';
     this.maxLowPriorityWaitMs = Math.max(
       50,
@@ -523,6 +539,7 @@ export class KisIpcCoordinator {
     this.waiterTtlMs = Math.max(500, Math.floor(options.waiterTtlMs ?? DEFAULT_KIS_IPC_WAITER_TTL_MS));
     this.onWarning = options.onWarning;
     this.onBeforeTokenCommitInTx = options.onBeforeTokenCommitInTx;
+    this.onBeforePostCommitCleanup = options.onBeforePostCommitCleanup;
   }
 
   /** 지정 커밋 버전의 공유 토큰 캐시 파일 경로(`token-<ns>-v<version>.json`)를 반환한다(`R3-M1`). */
@@ -1420,7 +1437,35 @@ export class KisIpcCoordinator {
     };
   }
 
-  private cleanupObsoleteTokenVersionFilesBestEffort(keepVersion: number): void {
+  /**
+   * R4-M1: 무효화된 단일 버전 파일(`token-<ns>-v<invalidatedVersion>.json`) 1개만 안전 제거한다.
+   * - 디렉터리 전체 순회 삭제(`keepVersion = 0`)를 원천 배제하여 무효화 직후 커밋된 후임 버전(`v2` 이상)을 절대 건드리지 않는다.
+   */
+  private unlinkSingleTokenVersionFileBestEffort(invalidatedVersion: number): void {
+    if (!Number.isInteger(invalidatedVersion) || invalidatedVersion <= 0) return;
+    const uid = currentUid();
+    const targetPath = this.tokenFilePathForVersion(invalidatedVersion);
+    try {
+      const st = lstatSync(targetPath);
+      if (
+        !st.isSymbolicLink() &&
+        st.isFile() &&
+        (uid === null || st.uid === uid) &&
+        (st.mode & 0o077) === 0
+      ) {
+        unlinkSync(targetPath);
+      }
+    } catch {
+      /* ignore best-effort single version cleanup */
+    }
+  }
+
+  /**
+   * R4-M1: 게시 완료된 `publishedVersion`보다 엄격히 작은 구 버전 파일(`0 < ver < publishedVersion`)만 정리한다.
+   * - 자신이 게시한 `publishedVersion`과 동시 후임(`ver > publishedVersion`)은 절대 삭제하지 않는다.
+   */
+  private cleanupOlderTokenVersionFilesBestEffort(publishedVersion: number): void {
+    if (!Number.isInteger(publishedVersion) || publishedVersion <= 1) return;
     const uid = currentUid();
     const prefix = `token-${this.namespace}-v`;
     let entries: string[];
@@ -1434,7 +1479,7 @@ export class KisIpcCoordinator {
       const numPart = name.slice(prefix.length, -'.json'.length);
       if (!/^\d+$/.test(numPart)) continue;
       const ver = Number(numPart);
-      if (keepVersion > 0 && ver === keepVersion) continue;
+      if (!(Number.isInteger(ver) && ver > 0 && ver < publishedVersion)) continue;
       const fullPath = join(this.ipcDir, name);
       try {
         const st = lstatSync(fullPath);
@@ -1453,7 +1498,7 @@ export class KisIpcCoordinator {
   }
 
   /**
-   * 공유 토큰 캐시 버전 파일(`token-<ns>-v<nextVer>.json`, `0600`)을 스테이징하고 SQLite 메타와 원자적으로 커밋한다(`R3-M1`).
+   * 공유 토큰 캐시 버전 파일(`token-<ns>-v<nextVer>.json`, `0600`)을 스테이징하고 SQLite 메타와 원자적으로 커밋한다(`R3-M1`, `R4-M1`).
    */
   writeSharedTokenCache(
     token: string,
@@ -1495,7 +1540,7 @@ export class KisIpcCoordinator {
               token_hash, token_version, updated_at_ms)
            VALUES (?, NULL, NULL, NULL, NULL, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(namespace) DO UPDATE SET
-             token_seq = excluded.token_seq,
+             token_seq = MAX(kis_ipc_token_locks.token_seq, excluded.token_seq),
              published_token_version = excluded.published_token_version,
              published_token_hash = excluded.published_token_hash,
              token_hash = excluded.token_hash,
@@ -1521,7 +1566,8 @@ export class KisIpcCoordinator {
         throw txErr;
       }
       this.lastKnownPublishedVersion = nextVersion;
-      this.cleanupObsoleteTokenVersionFilesBestEffort(nextVersion);
+      this.onBeforePostCommitCleanup?.({ kind: 'publish', version: nextVersion });
+      this.cleanupOlderTokenVersionFilesBestEffort(nextVersion);
       return true;
     } catch {
       return false;
@@ -1631,6 +1677,7 @@ export class KisIpcCoordinator {
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG;
 
     let fd: number | null = null;
+    let stagedIno = -1;
     try {
       fd = withRestrictedUmask(() => openSync(tmpPath, openFlags, 0o600));
       let offset = 0;
@@ -1639,6 +1686,7 @@ export class KisIpcCoordinator {
       }
       fchmodSync(fd, 0o600);
       fsyncSync(fd);
+      stagedIno = fstatSync(fd).ino;
       closeSync(fd);
       fd = null;
       chmodSync(tmpPath, 0o600);
@@ -1669,14 +1717,64 @@ export class KisIpcCoordinator {
       return null;
     }
 
+    const stagedTokenHash = record.tokenHash;
     let unlinked = false;
     const rollbackUnlink = () => {
       if (unlinked) return;
       unlinked = true;
+      // R4-M1: 자신이 스테이징한 targetVersion이 현재 DB 커밋 버전이 아니고,
+      // 파일 inode 및 tokenHash가 자신이 쓴 스테이징과 정확히 일치할 때만 단일 파일을 삭제한다.
+      const committed = this.readCommittedTokenPointer();
+      if (committed.status === 'ready' && committed.version === targetVersion) {
+        return;
+      }
+      let checkFd: number | null = null;
       try {
+        const st = lstatSync(targetPath);
+        if (
+          st.isSymbolicLink() ||
+          !st.isFile() ||
+          (uid !== null && st.uid !== uid) ||
+          (st.mode & 0o077) !== 0 ||
+          (stagedIno >= 0 && st.ino !== stagedIno) ||
+          st.size <= 0 ||
+          st.size > MAX_KIS_IPC_TOKEN_FILE_BYTES
+        ) {
+          return;
+        }
+        checkFd = openSync(targetPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+        const fst = fstatSync(checkFd);
+        if (!fst.isFile() || fst.ino !== st.ino || fst.size <= 0 || fst.size > MAX_KIS_IPC_TOKEN_FILE_BYTES) {
+          return;
+        }
+        const buf = Buffer.allocUnsafe(fst.size);
+        let bytesRead = 0;
+        while (bytesRead < fst.size) {
+          const chunk = readSync(checkFd, buf, bytesRead, fst.size - bytesRead, bytesRead);
+          if (chunk <= 0) break;
+          bytesRead += chunk;
+        }
+        closeSync(checkFd);
+        checkFd = null;
+        const parsed = JSON.parse(buf.subarray(0, bytesRead).toString('utf8')) as unknown;
+        if (!isPlainObject(parsed) || parsed.tokenHash !== stagedTokenHash) {
+          return;
+        }
+        const recheckCommitted = this.readCommittedTokenPointer();
+        if (recheckCommitted.status === 'ready' && recheckCommitted.version === targetVersion) {
+          return;
+        }
         unlinkSync(targetPath);
       } catch {
-        /* ignore */
+        /* ignore best-effort verified rollback unlink */
+      } finally {
+        if (checkFd !== null) {
+          try {
+            closeSync(checkFd);
+          } catch {
+            /* ignore */
+          }
+        }
       }
     };
 
@@ -1685,9 +1783,10 @@ export class KisIpcCoordinator {
 
   /**
    * 업스트림 `401`/`EGW00123` 수신 시 SQLite `BEGIN IMMEDIATE` 배타 구간 내에서
-   * 현재 커밋된 `published_token_hash === failedTokenHash`일 때만 안전하게 무효화한다(CAS, `R3-M1`).
+   * 현재 커밋된 `published_token_hash === failedTokenHash`일 때만 안전하게 무효화한다(CAS, `R3-M1`, `R4-M1`).
    * - 타 프로세스가 이미 새 토큰(`T2`)을 커밋했다면 절대 지우지 않고 `replacement`로 반환한다.
-   * - DB `COMMIT` 성공 이후에만 구 버전 파일을 `unlink`하므로 `COMMIT` 실패 시 기존 토큰이 보존된다.
+   * - 무효화 시 `token_seq`는 단조 증가 상태를 보존하여 다음 게시는 항상 `invalidatedVersion + 1` 이상을 사용하며,
+   *   `COMMIT` 성공 후에는 오직 자신이 폐기한 `invalidatedVersion` 단일 파일 1개만 삭제한다.
    */
   async invalidateSharedTokenIfMatch(
     failedToken: string,
@@ -1702,6 +1801,10 @@ export class KisIpcCoordinator {
       return await this.runImmediateTxAsync(
         (db, hooks) => {
           const nowWall = this.safeWallNow();
+          const pointer = this.readCommittedTokenPointer(db);
+          if (pointer.status !== 'ready') {
+            return { invalidated: false };
+          }
           const current = this.readSharedTokenCache(nowWall, db);
           if (current.status === 'hit') {
             if (current.hit.tokenHash !== failedHash) {
@@ -1715,21 +1818,28 @@ export class KisIpcCoordinator {
             return { invalidated: false };
           }
 
+          const invalidatedVersion = pointer.version;
           const upd = db
             .prepare(
               `UPDATE kis_ipc_token_locks
-                  SET published_token_version = 0,
+                  SET token_seq = MAX(token_seq, published_token_version, token_version, ?),
+                      published_token_version = 0,
                       published_token_hash = NULL,
                       token_version = 0,
                       token_hash = NULL,
                       updated_at_ms = ?
                 WHERE namespace = ?
+                  AND COALESCE(NULLIF(published_token_version, 0), token_version, 0) = ?
                   AND COALESCE(published_token_hash, token_hash) = ?`,
             )
-            .run(nowWall, this.namespace, failedHash);
+            .run(invalidatedVersion, nowWall, this.namespace, invalidatedVersion, failedHash);
           if (upd.changes > 0) {
             hooks.onAfterCommit(() => {
-              this.cleanupObsoleteTokenVersionFilesBestEffort(0);
+              this.onBeforePostCommitCleanup?.({
+                kind: 'invalidate',
+                version: invalidatedVersion,
+              });
+              this.unlinkSingleTokenVersionFileBestEffort(invalidatedVersion);
             });
             return { invalidated: true };
           }
@@ -1813,15 +1923,17 @@ export class KisIpcCoordinator {
       typeof row.boot_id === 'string' && row.boot_id.length > 0 ? row.boot_id : null;
     const sameBoot = bootId !== null && bootId === this.bootId;
 
-    // R3-M2: 동일 boot_id에서는 호스트 단조 시각(lease_expires_mono_ms) 기준으로만 임대 만료·오염 상한을 판정하며,
-    // 재부팅 전(boot_id 불일치) 락은 즉시 만료(0)로 보정한다.
+    // R3-M2 & R4-M2: 동일 boot_id에서는 호스트 단조 시각(lease_expires_mono_ms) 기준으로만 임대 만료를 판정하며,
+    // 오염 보정 상한은 독자의 로컬 tokenLockLeaseMs가 아니라 전역 정책 최대 임대 상한(POLICY_MAX_TOKEN_LOCK_LEASE_MS = 150,000ms)을 사용하여
+    // 더 짧은 임대 설정 독자가 생존 소유자의 활성 임대를 절대 단축하지 못하게 보호한다.
+    const maxAllowedLeaseMs = Math.max(POLICY_MAX_TOKEN_LOCK_LEASE_MS, this.tokenLockLeaseMs);
     const leaseMonoClamped = sameBoot
-      ? this.clampFutureField(row.lease_expires_mono_ms, nowHostMono, this.tokenLockLeaseMs)
+      ? this.clampFutureField(row.lease_expires_mono_ms, nowHostMono, maxAllowedLeaseMs)
       : { value: 0, dirty: row.lease_expires_mono_ms !== 0 };
     const leaseWallClamped = this.clampFutureField(
       row.lease_expires_at_ms,
       nowWall,
-      this.tokenLockLeaseMs,
+      maxAllowedLeaseMs,
     );
     const attemptClamped = this.clampPastOrNowField(row.last_issue_attempt_at_ms, nowWall);
     const cooldownClamped = this.clampFutureField(
@@ -2206,7 +2318,7 @@ export class KisIpcCoordinator {
                             boot_id = NULL,
                             lease_expires_mono_ms = 0,
                             lease_expires_at_ms = 0,
-                            token_seq = ?,
+                            token_seq = MAX(token_seq, ?),
                             published_token_version = ?,
                             published_token_hash = ?,
                             token_version = ?,
@@ -2244,7 +2356,8 @@ export class KisIpcCoordinator {
                 if (stagedVerFile) {
                   hooks.onAfterCommit(() => {
                     this.lastKnownPublishedVersion = nextVersion;
-                    this.cleanupObsoleteTokenVersionFilesBestEffort(nextVersion);
+                    this.onBeforePostCommitCleanup?.({ kind: 'publish', version: nextVersion });
+                    this.cleanupOlderTokenVersionFilesBestEffort(nextVersion);
                   });
                 }
 
@@ -2750,16 +2863,14 @@ export class KisIpcCoordinator {
               message: 'KIS 하위 우선순위(P2/P3) 프로세스 간 동시 대기 슬롯 상한을 초과했습니다.',
             };
           }
-          // R3-M4: 동일 클라이언트 내부 상위 대기 항목은 로컬 펌프가 aging/선점을 조율하므로 타 클라이언트 상위 마커만 합산한다.
+          // R3-M4 & R4-M3: 동일 클라이언트 내부 상위 대기 항목은 로컬 펌프가 aging/선점을 조율하므로 타 클라이언트 상위 마커만 합산하며,
+          // 기본값과 명시값 구분 없이 총 예상 대기(이미 예약된 next_slot_at_ms 포함)가 maxLowPriorityLookaheadMs를 초과하면 즉시 거절한다.
           const peerActiveHighCount =
             counts.peerWaitingAuth + counts.peerWaitingP0 + counts.peerWaitingP1;
           const baseWaitMs = Math.max(0, pacing.nextSlotAtMs - nowWall);
-          const backlogWaitMs = (counts.totalLow + peerActiveHighCount) * Math.max(stepMs, 1);
+          const backlogWaitMs = (counts.totalLow + peerActiveHighCount) * stepMs;
           const projectedWaitMs = baseWaitMs + backlogWaitMs;
-          const shouldRejectLookahead = this.explicitLookaheadConfigured
-            ? stepMs > 0 && projectedWaitMs > this.maxLowPriorityLookaheadMs
-            : stepMs > 0 && backlogWaitMs > Math.max(this.maxLowPriorityLookaheadMs, stepMs * 2);
-          if (shouldRejectLookahead) {
+          if (projectedWaitMs > this.maxLowPriorityLookaheadMs) {
             return {
               admitted: false,
               reasonCode: 'lookahead_exceeded',

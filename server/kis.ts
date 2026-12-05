@@ -457,6 +457,51 @@ async function within<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> 
   finally { signal.removeEventListener('abort', abort); }
 }
 
+interface KisDispatchState {
+  transportStarted: boolean;
+}
+
+function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted && error === signal.reason) return true;
+  if (error instanceof DOMException && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+    return true;
+  }
+  if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+    return true;
+  }
+  return Boolean(signal?.aborted);
+}
+
+/**
+ * R4-B1: 송신 개시 전(`transportStarted === false`)에만 호출자 `signal`로 즉시 이탈하고,
+ * 실제 HTTP 발사(`transportStarted === true`) 이후에는 `activeReqSignal`을 통한 transport 중단·분류 결과를 기다린다.
+ */
+async function withinWhenNotDispatched<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  dispatchState: KisDispatchState,
+): Promise<T> {
+  if (!signal || dispatchState.transportStarted) return promise;
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => {
+      if (!dispatchState.transportStarted) {
+        reject(signal.reason);
+      }
+    };
+    if (signal.aborted && !dispatchState.transportStarted) {
+      abort();
+    } else if (!signal.aborted) {
+      signal.addEventListener('abort', abort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([promise, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 /**
  * 응답 스트림을 최대 `maxBytes` 바이트까지만 읽고 초과 시 즉시 스트림을 취소한다.
  * - `TextDecoder('utf-8', { fatal: false })`의 `{ stream: true }` 모드를 사용하여
@@ -1755,6 +1800,7 @@ export class KisClient {
     allowAuthP0Fallback = false,
     ipcSlotAlreadyGranted = false,
     preSendOnlySignal?: AbortSignal,
+    dispatchState?: KisDispatchState,
   ) {
     if (this.isShuttingDown()) {
       throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
@@ -1847,6 +1893,9 @@ export class KisClient {
     try {
       let pendingResponse: Promise<Response>;
       httpDispatchStarted = true;
+      if (dispatchState) {
+        dispatchState.transportStarted = true;
+      }
       try { pendingResponse = this.transport(targetUrl, options); }
       finally { this.lastCall = this.monotonicNow(); }
       response = await within(pendingResponse, activeReqSignal);
@@ -1854,6 +1903,16 @@ export class KisClient {
     catch {
       if (this.isShuttingDown()) {
         throwCloseAfterTransportDecision();
+      }
+      if (preserveAmbiguousSendOnClose && signal?.aborted) {
+        throw new KisFailure(
+          '호출자 취소로 주문·취소 전송 결과를 확정할 수 없습니다. 주문내역 대조 전까지 재전송하지 마세요.',
+          'network',
+          {
+            endpoint,
+            ...(requestTrId ? { trId: requestTrId } : {}),
+          },
+        );
       }
       const msg = 'KIS 모의 서버 통신 실패 또는 시간 초과입니다. 실전 서버로 대체하지 않습니다.';
       this.recordCircuitFailure({ kind: 'network', endpoint, message: msg });
@@ -1894,6 +1953,17 @@ export class KisClient {
     catch {
       if (this.isShuttingDown()) {
         throwCloseAfterTransportDecision();
+      }
+      if (preserveAmbiguousSendOnClose && signal?.aborted) {
+        throw new KisFailure(
+          '호출자 취소로 주문·취소 응답 수신 결과를 확정할 수 없습니다. 주문내역 대조 전까지 재전송하지 마세요.',
+          'network',
+          {
+            httpStatus: response.status,
+            endpoint,
+            ...(requestTrId ? { trId: requestTrId } : {}),
+          },
+        );
       }
       const msg = 'KIS 모의 응답 수신 실패 또는 시간 초과입니다.';
       this.recordCircuitFailure({ kind: 'network', endpoint, httpStatus: response.status, message: msg });
@@ -2180,6 +2250,45 @@ export class KisClient {
     );
     return job;
   }
+  private normalizeMutationDispatchError(
+    error: unknown,
+    dispatchState: KisDispatchState,
+    endpoint: string,
+    signal?: AbortSignal,
+    trId?: string,
+  ): unknown {
+    const meta: KisFailureMeta = {
+      endpoint,
+      ...(trId ? { trId } : {}),
+    };
+    if (dispatchState.transportStarted) {
+      if (error instanceof KisFailure && !(error instanceof KisNotSent)) {
+        return error;
+      }
+      return new KisFailure(
+        this.isShuttingDown()
+          ? 'KIS 클라이언트 종료로 주문·취소 전송 결과를 확정할 수 없습니다. 주문내역 대조 전까지 재전송하지 마세요.'
+          : '호출자 취소 또는 통신 중단으로 주문·취소 전송 결과를 확정할 수 없습니다. 주문내역 대조 전까지 재전송하지 마세요.',
+        'network',
+        meta,
+      );
+    }
+    if (error instanceof KisNotSent) {
+      return error;
+    }
+    if (this.isShuttingDown()) {
+      return new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+    }
+    if (isAbortLikeError(error, signal)) {
+      const reasonText =
+        error instanceof Error && error.message.trim().length > 0
+          ? ` (${error.message.trim()})`
+          : '';
+      return new KisNotSent(`송신 개시 전 요청이 취소되었습니다${reasonText}.`);
+    }
+    return error;
+  }
+
   private async send(
     path: string,
     init: RequestInit,
@@ -2189,6 +2298,7 @@ export class KisClient {
     priority: KisPriority = 'P2',
     existingLease?: KisSlotLease,
     existingIpcTicket?: KisIpcPacingTicket | null,
+    dispatchState?: KisDispatchState,
   ) {
     if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
     signal?.throwIfAborted();
@@ -2216,9 +2326,21 @@ export class KisClient {
             ipcTicket,
             false,
             ipcSlotGranted,
+            undefined,
+            dispatchState,
           ),
         { ipcTicket },
       );
+      if (dispatchState) {
+        const rawTrId = new Headers(init.headers).get('tr_id') ?? undefined;
+        const safeTrId = rawTrId && /^(?:VTTC|FHKST)[A-Z0-9]+$/.test(rawTrId) ? rawTrId : undefined;
+        job.catch(() => {});
+        try {
+          return await withinWhenNotDispatched(job, signal, dispatchState);
+        } catch (err) {
+          throw this.normalizeMutationDispatchError(err, dispatchState, path, signal, safeTrId);
+        }
+      }
       return await within(job, signal);
     } finally {
       if (ownedIpcTicket && !this.isShuttingDown()) {
@@ -2238,77 +2360,83 @@ export class KisClient {
     beforeSend?: BeforeSend,
     signal?: AbortSignal,
     priority: KisPriority = 'P2',
+    externalDispatchState?: KisDispatchState,
   ) {
-    if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+    const mutationDispatchState = post ? (externalDispatchState ?? { transportStarted: false }) : undefined;
     const safeTr = assertPaperKisTrId(tr);
-    signal?.throwIfAborted();
-    if (!this.configured()) {
-      const cfgError = new KisFailure(
-        'KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.',
-        this.injection().phase === 'missing' ? 'missing' : 'invalid',
-      );
-      if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.');
-      throw cfgError;
-    }
-    const lease = this.acquireSlotLease(priority, signal);
-    let ipcTicket: KisIpcPacingTicket | null = null;
     try {
-      if (this.getIpc()) {
-        ipcTicket = await this.acquireIpcAdmission(priority, signal);
-      }
-      const allowP0LocalFallback = priority === 'P0' && ipcTicket?.mode === 'local_p0_fallback';
-      const method = post ? 'POST' : 'GET';
-      const canRetryIdempotentGet = !post && isRetryableIdempotentGet(method, path, safeTr);
-      // 업무 GET 시도 상한은 MAX_TOTAL_READ_ATTEMPTS(3회), 최초 tokenP 취득·업무 GET·만료 갱신 tokenP를 모두 합산한
-      // 단일 읽기 호출의 총 HTTP 전송 예산은 MAX_TOTAL_READ_HTTP_TRANSMISSIONS(4회)며,
-      // 오직 ensureToken/refreshToken이 단일 시계 판정으로 반환한 실제 httpCost로만 차감한다(R4-M1).
-      const maxTotalAttempts = post ? 1 : MAX_TOTAL_READ_ATTEMPTS;
-      let remainingHttpBudget = post ? Number.POSITIVE_INFINITY : MAX_TOTAL_READ_HTTP_TRANSMISSIONS;
-
-      let token: string;
-      let committedAuthFailureCost: 0 | 1 = 0;
-      try {
-        const initialAuth = await this.ensureToken({
-          signal,
-          remainingHttpBudget,
-          priority,
-          allowP0LocalFallback,
-          onHttpCommitted: (cost) => {
-            committedAuthFailureCost = cost;
-          },
-        });
-        remainingHttpBudget -= initialAuth.httpCost;
-        token = initialAuth.token;
-      } catch (error) {
-        remainingHttpBudget -= committedAuthFailureCost;
+      if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+      signal?.throwIfAborted();
+      if (!this.configured()) {
+        const cfgError = new KisFailure(
+          'KIS 모의 환경변수가 없거나 계좌 형식이 올바르지 않습니다. Infisical 주입을 확인하세요.',
+          this.injection().phase === 'missing' ? 'missing' : 'invalid',
+        );
         if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.');
-        throw error;
+        throw cfgError;
       }
+      const lease = this.acquireSlotLease(priority, signal);
+      let ipcTicket: KisIpcPacingTicket | null = null;
+      try {
+        if (this.getIpc()) {
+          ipcTicket = await this.acquireIpcAdmission(priority, signal);
+        }
+        const allowP0LocalFallback = priority === 'P0' && ipcTicket?.mode === 'local_p0_fallback';
+        const method = post ? 'POST' : 'GET';
+        const canRetryIdempotentGet = !post && isRetryableIdempotentGet(method, path, safeTr);
+        // 업무 GET 시도 상한은 MAX_TOTAL_READ_ATTEMPTS(3회), 최초 tokenP 취득·업무 GET·만료 갱신 tokenP를 모두 합산한
+        // 단일 읽기 호출의 총 HTTP 전송 예산은 MAX_TOTAL_READ_HTTP_TRANSMISSIONS(4회)며,
+        // 오직 ensureToken/refreshToken이 단일 시계 판정으로 반환한 실제 httpCost로만 차감한다(R4-M1).
+        const maxTotalAttempts = post ? 1 : MAX_TOTAL_READ_ATTEMPTS;
+        let remainingHttpBudget = post ? Number.POSITIVE_INFINITY : MAX_TOTAL_READ_HTTP_TRANSMISSIONS;
 
-      let authRetries = 0;
-      let transientRetries = 0;
-      let attempt = 0;
-
-      const send = (value: string, currentAttempt: number) => this.send(path + (post ? '' : '?' + new URLSearchParams(params)), {
-        method,
-        headers: { 'Content-Type': 'application/json', authorization: `Bearer ${value}`, appkey: this.credentials.key, appsecret: this.credentials.secret, tr_id: safeTr, tr_cont: continuation, custtype: 'P' },
-        ...(post ? { body: JSON.stringify(params) } : {}),
-      }, beforeSend, signal, currentAttempt, priority, lease, ipcTicket);
-
-      while (attempt < maxTotalAttempts && remainingHttpBudget >= 1) {
-        attempt += 1;
-        remainingHttpBudget -= 1;
+        let token: string;
+        let committedAuthFailureCost: 0 | 1 = 0;
         try {
-          return await send(token, attempt);
+          const initialAuth = await this.ensureToken({
+            signal,
+            remainingHttpBudget,
+            priority,
+            allowP0LocalFallback,
+            onHttpCommitted: (cost) => {
+              committedAuthFailureCost = cost;
+            },
+          });
+          remainingHttpBudget -= initialAuth.httpCost;
+          token = initialAuth.token;
         } catch (error) {
-          if (this.isShuttingDown()) {
-            if (error instanceof KisFailure && !(error instanceof KisNotSent)) {
-              throw error;
+          remainingHttpBudget -= committedAuthFailureCost;
+          if (post) throw new KisNotSent('인증을 완료하지 못해 주문을 보내지 않았습니다.');
+          throw error;
+        }
+
+        let authRetries = 0;
+        let transientRetries = 0;
+        let attempt = 0;
+
+        const send = (value: string, currentAttempt: number) => this.send(path + (post ? '' : '?' + new URLSearchParams(params)), {
+          method,
+          headers: { 'Content-Type': 'application/json', authorization: `Bearer ${value}`, appkey: this.credentials.key, appsecret: this.credentials.secret, tr_id: safeTr, tr_cont: continuation, custtype: 'P' },
+          ...(post ? { body: JSON.stringify(params) } : {}),
+        }, beforeSend, signal, currentAttempt, priority, lease, ipcTicket, mutationDispatchState);
+
+        while (attempt < maxTotalAttempts && remainingHttpBudget >= 1) {
+          attempt += 1;
+          remainingHttpBudget -= 1;
+          try {
+            return await send(token, attempt);
+          } catch (error) {
+            if (mutationDispatchState) {
+              throw this.normalizeMutationDispatchError(error, mutationDispatchState, path, signal, safeTr);
             }
-            throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
-          }
-          // POST 요청은 HTTP 500/502/503, EGW00201, 타임아웃, 인증 오류 등 어떤 경우에도 절대 재시도하지 않는다.
-          if (post) throw error;
+            if (this.isShuttingDown()) {
+              if (error instanceof KisFailure && !(error instanceof KisNotSent)) {
+                throw error;
+              }
+              throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+            }
+            // POST 요청은 HTTP 500/502/503, EGW00201, 타임아웃, 인증 오류 등 어떤 경우에도 절대 재시도하지 않는다.
+            if (post) throw error;
 
           if (canRetryIdempotentGet && error instanceof KisAuthExpired) {
             if (authRetries >= 1 || attempt >= maxTotalAttempts || remainingHttpBudget < 1 || signal?.aborted) {
@@ -2380,11 +2508,17 @@ export class KisClient {
         trId: safeTr,
         endpoint: path,
       });
-    } finally {
-      if (ipcTicket && !this.isShuttingDown()) {
-        await ipcTicket.release();
+      } finally {
+        if (ipcTicket && !this.isShuttingDown()) {
+          await ipcTicket.release();
+        }
+        lease.release();
       }
-      lease.release();
+    } catch (outerErr) {
+      if (mutationDispatchState) {
+        throw this.normalizeMutationDispatchError(outerErr, mutationDispatchState, path, signal, safeTr);
+      }
+      throw outerErr;
     }
   }
   private accountParams() { return { CANO: this.credentials.account, ACNT_PRDT_CD: this.credentials.product }; }
@@ -2925,16 +3059,25 @@ export class KisClient {
   }
   async cancelAll(id: string, organization: string, beforeSend: () => void, options?: { signal?: AbortSignal; priority?: KisPriority }) {
     brokerId.parse(id); organizationId.parse(organization);
-    const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/order-rvsecncl', 'VTTC0013U', {
-      ...this.accountParams(), KRX_FWDG_ORD_ORGNO: organization, ORGN_ODNO: id,
-      ORD_DVSN: '00', RVSE_CNCL_DVSN_CD: '02', ORD_QTY: '0', ORD_UNPR: '0', QTY_ALL_ORD_YN: 'Y', EXCG_ID_DVSN_CD: 'KRX',
-    }, true, '', beforeSend, options?.signal, options?.priority ?? 'P0');
+    const endpoint = '/uapi/domestic-stock/v1/trading/order-rvsecncl';
+    const trId = 'VTTC0013U';
+    const dispatchState: KisDispatchState = { transportStarted: false };
+    let response: Response;
+    let data: unknown;
+    try {
+      ({ response, data } = await this.request(endpoint, trId, {
+        ...this.accountParams(), KRX_FWDG_ORD_ORGNO: organization, ORGN_ODNO: id,
+        ORD_DVSN: '00', RVSE_CNCL_DVSN_CD: '02', ORD_QTY: '0', ORD_UNPR: '0', QTY_ALL_ORD_YN: 'Y', EXCG_ID_DVSN_CD: 'KRX',
+      }, true, '', beforeSend, options?.signal, options?.priority ?? 'P0', dispatchState));
+    } catch (error) {
+      throw this.normalizeMutationDispatchError(error, dispatchState, endpoint, options?.signal, trId);
+    }
     const receipt = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
     if (!receipt.success) {
       throw new KisFailure('취소 응답을 확정할 수 없습니다. 재전송하지 마세요.', 'contract', {
         httpStatus: response.status,
-        endpoint: '/uapi/domestic-stock/v1/trading/order-rvsecncl',
-        trId: 'VTTC0013U',
+        endpoint,
+        trId,
       });
     }
   }
@@ -2943,13 +3086,21 @@ export class KisClient {
     beforeSend?: BeforeSend,
     options?: { priority?: KisPriority; signal?: AbortSignal },
   ) {
+    const endpoint = '/uapi/domestic-stock/v1/trading/order-cash';
     const trId = input.side === 'buy' ? 'VTTC0012U' : 'VTTC0011U';
-    const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/order-cash', trId, { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend, options?.signal, options?.priority ?? 'P1');
+    const dispatchState: KisDispatchState = { transportStarted: false };
+    let response: Response;
+    let data: unknown;
+    try {
+      ({ response, data } = await this.request(endpoint, trId, { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend, options?.signal, options?.priority ?? 'P1', dispatchState));
+    } catch (error) {
+      throw this.normalizeMutationDispatchError(error, dispatchState, endpoint, options?.signal, trId);
+    }
     const parsed = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
     if (!parsed.success) {
       throw new KisFailure('주문 응답을 확정할 수 없습니다. 자동 재전송하지 않습니다.', 'contract', {
         httpStatus: response.status,
-        endpoint: '/uapi/domestic-stock/v1/trading/order-cash',
+        endpoint,
         trId,
       });
     }
