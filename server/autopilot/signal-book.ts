@@ -515,6 +515,21 @@ export interface SignalBookAllocationHolding {
    * 미지정 시 `true`(확정 보유 목록 직접 전달), 잔고 불확실·매도 완료 불일치 시 `false`로 보수 처리한다.
    */
   slotExempt?: boolean;
+  /**
+   * 보유 수량 > 0이나 유효한 양수 평가단가(`currentPrice → prevClose → avgPrice`)를
+   * 확보하지 못한 경우 `true`로 표시한다(R3-1: 평가액 0 묵인 금지, 영향 범위 Fail-Closed 차단).
+   */
+  unvalued?: boolean;
+}
+
+/**
+ * KIS 연결 상태의 잔고 스냅샷이 확정(정상·완료) 상태인지 판별한다(R3-4).
+ * KIS 캐시는 조회 오류(`phase === 'error'`)·미완료(`complete === false`) 후에도 직전 `balance`를
+ * 보존할 수 있으므로 `balance` 존재 여부만으로 확정값 취급하지 않는다.
+ */
+export function isConfirmedConnectionBalance(connection: ConnectionState | undefined): boolean {
+  if (!connection || connection.balance === undefined) return false;
+  return connection.status.phase === 'ready' && connection.status.complete === true;
 }
 
 /**
@@ -601,8 +616,15 @@ export function mergeHoldingsForReclamp(
           avgPrice: acct.average,
         })
       : 0;
-    const localValue = local ? Math.max(0, local.qty * localPrice) : 0;
-    const acctValue = acct ? Math.max(0, acct.qty * acctPrice) : 0;
+    const localValue =
+      local && (localPrice > 0 || acctPrice > 0)
+        ? Math.max(0, local.qty * (localPrice > 0 ? localPrice : acctPrice))
+        : 0;
+    const acctValue =
+      acct && (acctPrice > 0 || localPrice > 0)
+        ? Math.max(0, acct.qty * (acctPrice > 0 ? acctPrice : localPrice))
+        : 0;
+    const unvalued = localPrice <= 0 && acctPrice <= 0;
     const kind: 'stock' | 'etf' =
       local?.kind === 'etf' || input.resolveKind(code) === 'etf' ? 'etf' : 'stock';
     merged.push({
@@ -610,6 +632,7 @@ export function mergeHoldingsForReclamp(
       value: Math.max(localValue, acctValue),
       kind,
       slotExempt: input.accountBalanceConfirmed && acct !== undefined && acct.qty > 0,
+      ...(unvalued ? { unvalued: true } : {}),
     });
   }
   return merged;
@@ -667,6 +690,8 @@ export interface SignalBookAllocationInput {
   resolveSector: (code: string) => string | undefined;
   totalEquity: number | null;
   availableCash: number | null;
+  /** KIS 계좌 잔고 스냅샷 확정 여부(`status.phase === 'ready' && status.complete`). 미확정 시 슬롯 면제·상향 복원 차단(R3-4). */
+  balanceConfirmed?: boolean;
   /** true이면 클램프 전 원본 배정 예산(`originalAllocatedBudget`)을 절대 상한으로 적용한다(부재 시 하향 전용). */
   capByOriginalBudget?: boolean;
   /** true이면 구 스냅샷·잔고 미확정 상태에서 하향 클램프만 허용한다. */
@@ -737,12 +762,33 @@ export function allocateSignalBookBudgets(
   const constituentExposure = new Map<string, number>();
   const sectorExposure = new Map<string, number>();
   const slotExemptCodes = new Set<string>();
+  const unvaluedConstituents = new Set<string>();
+  const unvaluedSectors = new Set<string>();
+  let unvaluedGlobalBlock = false;
+  const effectiveBalanceConfirmed =
+    input.balanceConfirmed ?? (input.totalEquity !== null && input.availableCash !== null);
 
   for (const h of input.holdings) {
-    if (h.slotExempt !== false) {
+    if (effectiveBalanceConfirmed && h.slotExempt !== false) {
       slotExemptCodes.add(h.code);
     }
-    const heldValue = Number.isFinite(h.value) ? Math.max(0, h.value) : 0;
+    const isUnvaluedHolding = Boolean(h.unvalued) || !Number.isFinite(h.value) || h.value < 0;
+    if (isUnvaluedHolding) {
+      if (h.kind === 'etf') {
+        unvaluedGlobalBlock = true;
+      } else {
+        unvaluedConstituents.add(h.code);
+        const sec = input.resolveSector(h.code);
+        if (sec) {
+          unvaluedSectors.add(sec);
+        } else {
+          // 업종 미상 보유 종목의 평가액을 알 수 없으면 전체 신규 배분을 보수 차단(R3-1)
+          unvaluedGlobalBlock = true;
+        }
+      }
+      continue;
+    }
+    const heldValue = Math.max(0, h.value);
     for (const [compCode, weight] of componentsOf(h.code)) {
       if (weight <= 0) continue;
       const added = heldValue * weight;
@@ -751,23 +797,32 @@ export function allocateSignalBookBudgets(
       if (sec) sectorExposure.set(sec, (sectorExposure.get(sec) ?? 0) + added);
     }
   }
+  if (unvaluedGlobalBlock) {
+    return input.candidates.map(() => ({ exposureRoom: 0, allocatedBudget: 0 }));
+  }
 
-  // Fail-Closed (m3): 총자산 <= 0, 음수·비유한 잔고 등 불일치 상태에서는 신규 배분 예산을 0으로 차단
+  // Fail-Closed (m3 · R3-4 · R3-6):
+  // - totalEquity / availableCash를 각각 독립 검증해 한쪽이 null이어도 다른 쪽의 비유한·음수·0 값을 놓치지 않는다.
+  // - build(비하향 전용)에서 balanceConfirmed === false이면 캐시 잔고로 신규 예산을 배정하지 않는다.
+  const equityProvided = input.totalEquity !== null && input.totalEquity !== undefined;
+  const cashProvided = input.availableCash !== null && input.availableCash !== undefined;
+  const invalidEquity =
+    equityProvided && (!Number.isFinite(input.totalEquity!) || input.totalEquity! <= 0);
+  const invalidOrZeroCash =
+    cashProvided && (!Number.isFinite(input.availableCash!) || input.availableCash! <= 0);
+
   let remainingPool: number;
-  if (input.totalEquity === null || input.availableCash === null) {
-    remainingPool = Infinity;
-  } else if (
-    !Number.isFinite(input.totalEquity) ||
-    !Number.isFinite(input.availableCash) ||
-    input.totalEquity <= 0 ||
-    input.availableCash <= 0
-  ) {
+  if (invalidEquity || invalidOrZeroCash) {
     remainingPool = 0;
+  } else if (!effectiveBalanceConfirmed && !input.downwardOnly) {
+    remainingPool = 0;
+  } else if (!equityProvided || !cashProvided) {
+    remainingPool = Infinity;
   } else {
     remainingPool = Math.floor(
       Math.max(
         0,
-        input.availableCash - Math.ceil(input.totalEquity * (effectiveMinCashReservePct / 100)),
+        input.availableCash! - Math.ceil(input.totalEquity! * (effectiveMinCashReservePct / 100)),
       ) * macroScale,
     );
   }
@@ -781,6 +836,21 @@ export function allocateSignalBookBudgets(
       (Boolean(input.capByOriginalBudget) && cand.originalAllocatedBudget === undefined);
 
     const weights = componentsOf(cand.code);
+    const sectorWeights = new Map<string, number>();
+    for (const [compCode, weight] of weights) {
+      const sec = input.resolveSector(compCode) ?? (compCode === cand.code ? cand.sector : undefined);
+      if (sec) sectorWeights.set(sec, (sectorWeights.get(sec) ?? 0) + weight);
+    }
+
+    // R3-1: 평가 불가 보유와 종목/기초자산/업종이 겹치는 후보는 노출 여유·예산을 모두 0으로 차단
+    const blockedByUnvaluedHolding =
+      weights.some(([compCode, weight]) => weight > 0 && unvaluedConstituents.has(compCode)) ||
+      [...sectorWeights.entries()].some(([sec, weight]) => weight > 0 && unvaluedSectors.has(sec));
+    if (blockedByUnvaluedHolding) {
+      allocations.push({ exposureRoom: 0, allocatedBudget: 0 });
+      continue;
+    }
+
     let constituentRoom = effectiveMaxPosition;
     for (const [compCode, weight] of weights) {
       if (weight <= 0) continue;
@@ -791,11 +861,6 @@ export function allocateSignalBookBudgets(
       constituentRoom = Math.min(constituentRoom, room);
     }
 
-    const sectorWeights = new Map<string, number>();
-    for (const [compCode, weight] of weights) {
-      const sec = input.resolveSector(compCode) ?? (compCode === cand.code ? cand.sector : undefined);
-      if (sec) sectorWeights.set(sec, (sectorWeights.get(sec) ?? 0) + weight);
-    }
     let sectorRoom = effectiveMaxPosition;
     for (const [sec, weight] of sectorWeights) {
       if (weight <= 0) continue;
@@ -865,19 +930,20 @@ export interface ReclampSignalBookOptions {
   holdings: readonly SignalBookAllocationHolding[];
   totalEquity: number | null;
   availableCash: number | null;
+  /** 계좌 잔고 확정 여부(`status.phase === 'ready' && status.complete`). false 시 상향 복원 및 슬롯 면제 전면 금지(R3-4). */
+  balanceConfirmed?: boolean;
   resolveSector?: (code: string) => string | undefined;
   resolveKind?: (code: string) => 'stock' | 'etf';
 }
 
 /**
  * 정책·위험 한도 변경 시 기존 `SignalBook`의 종목별 `exposureRoom`·`allocatedBudget`을 재계산한다.
- * - Fail-Closed (a): `etfBaskets`·`unvaluedHeldEtf` 스냅샷이 없는 구 스냅샷(또는 잔고 미확정 상태)은 하향 클램프만 허용한다.
+ * - Fail-Closed (a) / R3-4: 구 스냅샷이거나 잔고가 미확정(`balanceConfirmed === false` 또는 null)이면 하향 클램프만 허용하고 슬롯 면제를 금지한다.
  * - Fail-Closed (b): 신규 스냅샷의 한도 상향 복원은 클램프 전 `originalAllocatedBudget`을 절대 초과하지 않으며,
  *   원본 예산이 누락된 부분 스냅샷 후보는 `exposureRoom`과 `allocatedBudget` 모두 하향 전용으로 제한한다(m2).
  * - Fail-Closed (c) / M2: 구·신 스냅샷 여부와 무관하게 현재 보유 ETF 중 신뢰할 수 있는 비어있지 않은 바스켓이
  *   누락된 항목이 1개라도 있으면 신규 배분과 `exposureRoom`을 `0`으로 보수 차단한다.
- * - M4: 신규 포지션 슬롯 면제는 최초 스냅샷 `heldQty`가 아니라 `reclamp` 시점 현재 보유 목록으로만 판정하며,
- *   잔고 미확정 시에는 모든 보유에 슬롯 면제를 부여하지 않는다.
+ * - M4: 신규 포지션 슬롯 면제는 최초 스냅샷 `heldQty`가 아니라 `reclamp` 시점 확정 보유 목록으로만 판정한다.
  */
 export function reclampSignalBook(
   book: PaperAutopilotSignalBook,
@@ -885,7 +951,8 @@ export function reclampSignalBook(
 ): PaperAutopilotSignalBook {
   const isLegacySnapshot = book.etfBaskets === undefined || book.unvaluedHeldEtf === undefined;
   const missingBalance = options.totalEquity === null || options.availableCash === null;
-  const downwardOnly = isLegacySnapshot || missingBalance;
+  const effectiveBalanceConfirmed = options.balanceConfirmed !== false && !missingBalance;
+  const downwardOnly = isLegacySnapshot || !effectiveBalanceConfirmed;
   const snapshotSectors = book.constituentSectors ?? {};
   const candidateSectors = new Map<string, string>();
   const candidateKinds = new Map<string, 'stock' | 'etf'>();
@@ -903,8 +970,8 @@ export function reclampSignalBook(
     return {
       ...h,
       kind: resolvedKind,
-      // 잔고 미확정 시 보수적으로 슬롯 면제 불허(M4)
-      slotExempt: missingBalance ? false : h.slotExempt,
+      // 잔고 미확정 시 보수적으로 슬롯 면제 불허(M4·R3-4)
+      slotExempt: effectiveBalanceConfirmed ? h.slotExempt : false,
     };
   });
   const hasMissingHeldEtfBasket = normalizedHoldings.some(
@@ -927,6 +994,7 @@ export function reclampSignalBook(
     resolveSector,
     totalEquity: options.totalEquity,
     availableCash: options.availableCash,
+    balanceConfirmed: effectiveBalanceConfirmed,
     capByOriginalBudget: !downwardOnly,
     downwardOnly,
   });
@@ -1099,9 +1167,11 @@ export async function buildAutopilotSignalBook(
 
   // M3: 비동기 ETF 구성비 조회 이후 최신 위험 한도를 동기 재조회해 진행 중 한도 축소 누락을 차단한다.
   const latestRisk = store.read().risk;
+  const balanceConfirmed = isConfirmedConnectionBalance(connection);
 
-  // 보유 포지션 평가액 및 미확인 보유 ETF 여부 판정(기초자산·업종 노출 차감은 allocateSignalBookBudgets에서 공통 계산)
+  // 보유 포지션 평가액 및 미확인 보유 ETF / 평가 불가 보유(R3-1) 판정
   let unvaluedHeldEtf = false;
+  const unvaluedHoldingCodes: string[] = [];
   const allocationHoldings: SignalBookAllocationHolding[] = holdings.map((h) => {
     const kind = resolveKind(h.code);
     if (kind === 'etf' && !hasTrustedEtfBasket(etfBaskets, h.code)) {
@@ -1112,15 +1182,26 @@ export async function buildAutopilotSignalBook(
       prevClose: barsByCode.get(h.code)?.at(-1)?.close,
       avgPrice: h.average,
     });
+    const unvalued = h.qty > 0 && unitPrice <= 0;
+    if (unvalued) unvaluedHoldingCodes.push(h.code);
     return {
       code: h.code,
       value: Math.max(0, unitPrice * h.qty),
       kind,
-      slotExempt: true,
+      slotExempt: balanceConfirmed,
+      ...(unvalued ? { unvalued: true } : {}),
     };
   });
   if (unvaluedHeldEtf) {
     warnings.push('보유 ETF 구성비를 확인하지 못해 중복 노출 보호 차원에서 신규 매수를 보류합니다.');
+  }
+  if (unvaluedHoldingCodes.length > 0) {
+    warnings.push(
+      `보유 종목(${unvaluedHoldingCodes.join(', ')}) 평가단가를 확인할 수 없어 관련 노출 범위 신규 배분을 보수적으로 차단합니다.`,
+    );
+  }
+  if (!balanceConfirmed) {
+    warnings.push('계좌 잔고가 미확정(오류·미완료) 상태여서 신규 포지션 슬롯 면제 및 신규 배분을 보수적으로 차단합니다.');
   }
 
   const rawCandidates: PaperAutopilotCandidate[] = [];
@@ -1311,6 +1392,7 @@ export async function buildAutopilotSignalBook(
     resolveSector,
     totalEquity,
     availableCash,
+    balanceConfirmed,
     capByOriginalBudget: false,
     downwardOnly: false,
   });

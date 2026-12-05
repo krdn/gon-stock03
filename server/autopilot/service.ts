@@ -67,6 +67,7 @@ import {
 } from './execution-planner.ts';
 import {
   buildAutopilotSignalBook,
+  isConfirmedConnectionBalance,
   loadConfirmedPriorBars,
   mergeHoldingsForReclamp,
   reclampSignalBook,
@@ -380,10 +381,11 @@ export class PaperAutopilot {
     revision: 1,
     policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
   };
-  /** M3: 위험 한도 변경 및 SignalBook 재클램프 세대 추적용 단조 증가 카운터. */
-  private riskRevision = 0;
-  private lastObservedRiskLimits: { maxOrder: number; maxPosition: number; dailyLoss: number } | null = null;
-  private pendingRiskReclampRevision: number | null = null;
+  /** R3-3: 관측된 위험 한도 세대/시그니처와 SignalBook에 실제 영속 반영된 세대/시그니처를 엄격 분리한다. */
+  private observedRiskRevision = 0;
+  private lastObservedRiskSig: string | null = null;
+  private appliedRiskRevision = 0;
+  private appliedRiskSig: string | null = null;
   private pendingRiskReclampReason: string | null = null;
 
   constructor(options: PaperAutopilotOptions) {
@@ -414,6 +416,10 @@ export class PaperAutopilot {
           this.haltReason =
             parsedReason.success && parsedReason.data !== null ? parsedReason.data : 'risk_halted';
         }
+        const initialRisk = this.store.read().risk;
+        const initSig = this.riskSignature(initialRisk);
+        this.lastObservedRiskSig = initSig;
+        this.appliedRiskSig = initSig;
       } catch {
         // 초기화 중 일시 잠금 오류 무시(절대 재개 판단은 수행하지 않음)
       }
@@ -2435,46 +2441,86 @@ export class PaperAutopilot {
     }
   }
 
-  /**
-   * 저장소의 현재 전역 위험 한도(`maxOrder`, `maxPosition`, `dailyLoss`)를 점검해
-   * 직전 관측과 달라졌으면 `riskRevision`을 단조 증가시키고 최신 세대를 반환한다(M3).
-   */
-  private syncRiskRevisionFromStore(): number {
-    const risk = this.store.read().risk;
-    const prev = this.lastObservedRiskLimits;
-    if (
-      prev !== null &&
-      (prev.maxOrder !== risk.maxOrder ||
-        prev.maxPosition !== risk.maxPosition ||
-        prev.dailyLoss !== risk.dailyLoss)
-    ) {
-      ++this.riskRevision;
-    }
-    this.lastObservedRiskLimits = {
-      maxOrder: risk.maxOrder,
-      maxPosition: risk.maxPosition,
-      dailyLoss: risk.dailyLoss,
-    };
-    return this.riskRevision;
+  private riskSignature(risk: { maxOrder: number; maxPosition: number; dailyLoss: number }): string {
+    return `${risk.maxOrder}:${risk.maxPosition}:${risk.dailyLoss}`;
   }
 
   /**
-   * 위험 한도 변경 후 SignalBook 재클램프 저장 실패로 신규 진입이 Fail-Closed 보류 중인지 반환한다.
+   * 저장소의 현재 전역 위험 한도를 관측해 변경 시 `observedRiskRevision`만 단조 증가시킨다(R3-3).
+   * `appliedRiskRevision`과 `appliedRiskSig`는 실제 SignalBook 재클램프·영속 저장 성공 시에만 갱신한다.
+   */
+  private observeCurrentRisk(): { observedRev: number; sig: string; risk: ReturnType<Store['read']>['risk'] } {
+    const risk = this.store.read().risk;
+    const sig = this.riskSignature(risk);
+    if (this.lastObservedRiskSig === null) {
+      this.lastObservedRiskSig = sig;
+      if (this.appliedRiskSig === null) {
+        this.appliedRiskSig = sig;
+      }
+    } else if (this.lastObservedRiskSig !== sig) {
+      ++this.observedRiskRevision;
+      this.lastObservedRiskSig = sig;
+    }
+    return { observedRev: this.observedRiskRevision, sig, risk };
+  }
+
+  /**
+   * 관측된 위험 한도가 SignalBook에 아직 영속 반영되지 않았는지(신규 진입 Fail-Closed 보류 여부)를 반환한다.
    */
   isRiskReclampPending(): boolean {
-    return this.pendingRiskReclampRevision !== null;
+    try {
+      const obs = this.observeCurrentRisk();
+      return (
+        this.appliedRiskRevision < obs.observedRev ||
+        (this.appliedRiskSig !== null && this.appliedRiskSig !== obs.sig)
+      );
+    } catch {
+      return (
+        this.appliedRiskRevision < this.observedRiskRevision ||
+        (this.appliedRiskSig !== null &&
+          this.lastObservedRiskSig !== null &&
+          this.appliedRiskSig !== this.lastObservedRiskSig)
+      );
+    }
+  }
+
+  /**
+   * R3-2: 저장 직전 최신 계좌 연결/잔고 스냅샷을 선택해, 호출 시점의 옛 `connection`이
+   * 최신 보유 증가(예: `onRiskUpdated`로 이미 축소된 예산)를 덮어쓰지 않도록 보장한다.
+   */
+  private selectLatestConnectionForReclamp(fallback?: ConnectionState): ConnectionState {
+    const live = this.kis.connection();
+    if (!fallback) return live;
+    if (
+      live.status.phase === 'disconnected' &&
+      live.balance === undefined &&
+      live.status.lastSuccessAt === null
+    ) {
+      return fallback;
+    }
+    const liveTs = Date.parse(live.status.lastSuccessAt ?? '');
+    const fallbackTs = Date.parse(fallback.status.lastSuccessAt ?? '');
+    if (
+      live.status.phase !== 'error' &&
+      Number.isFinite(fallbackTs) &&
+      (!Number.isFinite(liveTs) || fallbackTs > liveTs)
+    ) {
+      return fallback;
+    }
+    return live;
   }
 
   /**
    * 정책 또는 전역 위험 한도(`maxPositionAmount`, `maxOrderAmount`, `minCashReservePct`, `maxPositions` 등) 변경 시
    * 이미 생성된 당일 `SignalBook`의 종목별 `exposureRoom`·`allocatedBudget`을 `allocateSignalBookBudgets` 공통 로직으로 재산출한다.
-   * - M1·M4: 로컬 포지션과 계좌 잔고를 `mergeHoldingsForReclamp`로 보수 병합하고 `currentPrice → prevClose → avgPrice` 평가단가를 통일한다.
-   * - M2: 구·신 스냅샷 무관하게 보유 ETF 구성비 신뢰성을 검증한다.
+   * - M1·R3-1: 로컬 포지션과 최신 계좌 잔고를 `mergeHoldingsForReclamp`로 보수 병합하며,
+   *   `prevClose`는 후보의 대체 `lastClose`가 아닌 실제 저장 확정 일봉(`loadConfirmedPriorBars`)에서만 조회한다.
+   * - R3-4: `isConfirmedConnectionBalance`로 오류·미완료 캐시 잔고를 미확정(`balanceConfirmed: false`)으로 전달한다.
    */
   private buildReclampOptions(
     account: string,
     day: string,
-    existingBook: PaperAutopilotSignalBook,
+    _existingBook: PaperAutopilotSignalBook,
     policy: PaperAutopilotPolicy,
     connectionOverride?: ConnectionState,
   ) {
@@ -2492,16 +2538,10 @@ export class PaperAutopilot {
     const resolveSector = (code: string): string | undefined =>
       masterMap.get(code)?.sector ?? seedMap.get(code)?.sector;
 
-    const candidateLastClose = new Map<string, number>();
-    for (const cand of existingBook.candidates) {
-      if (Number.isFinite(cand.lastClose) && cand.lastClose > 0) {
-        candidateLastClose.set(cand.code, cand.lastClose);
-      }
-    }
+    // R3-1: 후보의 lastClose는 봉 부재 시 대체 가격(예: 10,000원)일 수 있으므로
+    // 확정 직전 종가는 반드시 저장된 확정 일봉(loadConfirmedPriorBars)에서만 조회한다.
     let cachedPriorBars: Map<string, { close: number }[]> | null = null;
     const resolvePrevClose = (code: string): number | undefined => {
-      const fromBook = candidateLastClose.get(code);
-      if (fromBook !== undefined) return fromBook;
       if (cachedPriorBars === null) {
         cachedPriorBars = loadConfirmedPriorBars(this.store, day.replaceAll('-', ''));
       }
@@ -2509,10 +2549,9 @@ export class PaperAutopilot {
     };
 
     const heldPositions = this.store.autopilotPositions(account);
-    const conn = connectionOverride ?? this.kis.connection();
+    const conn = this.selectLatestConnectionForReclamp(connectionOverride);
     const connBalance = conn.balance;
-    const accountBalanceConfirmed =
-      connBalance !== undefined && conn.status.complete && conn.status.phase === 'ready';
+    const accountBalanceConfirmed = isConfirmedConnectionBalance(conn);
     const holdings = mergeHoldingsForReclamp({
       localPositions: heldPositions,
       accountPositions: connBalance?.positions,
@@ -2527,6 +2566,7 @@ export class PaperAutopilot {
       holdings,
       totalEquity: connBalance?.totalEquity ?? null,
       availableCash: connBalance?.cash ?? null,
+      balanceConfirmed: accountBalanceConfirmed,
       resolveSector,
       resolveKind,
     };
@@ -2537,20 +2577,21 @@ export class PaperAutopilot {
     day: string,
     policy: PaperAutopilotPolicy,
     nowIso: string,
-  ): void {
+  ): boolean {
     const existing = this.store.autopilotSignalBook(account, day);
-    if (!existing) return;
+    if (!existing) return false;
     const nextBook = reclampSignalBook(
       existing.book,
       this.buildReclampOptions(account, day, existing.book, policy),
     );
     this.store.saveAutopilotSignalBook(account, day, existing.inputsHash, nextBook, nowIso);
+    return true;
   }
 
   /**
-   * M3: `arm`/`roll`에서 비동기 `buildAutopilotSignalBook` 완료 직후 저장 직전까지
-   * 최신 위험 한도·`riskRevision`을 검사·동기 재클램프(최대 3회)하고 일치 구간에서만 커밋해
-   * 선행 완료된 `onRiskUpdated` 결과를 절대 덮어쓰지 않는다.
+   * M3·R3-2·R3-3: `arm`/`roll`에서 비동기 `buildAutopilotSignalBook` 완료 직후 저장 직전까지
+   * 최신 계좌 잔고(`this.kis.connection()`)·로컬 포지션·위험 한도·정책을 재조회해 동기 재클램프(최대 3회)하고
+   * `observedRiskRevision` 일치 구간에서만 커밋해 선행 완료된 `onRiskUpdated`·최신 잔고 축소를 절대 덮어쓰지 않는다.
    */
   private commitSignalBookWithRiskGuard(params: {
     account: string;
@@ -2564,7 +2605,7 @@ export class PaperAutopilot {
     const MAX_COMMIT_ATTEMPTS = 3;
     let lastError: unknown = null;
     for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
-      const currentRiskRev = this.syncRiskRevisionFromStore();
+      const obs = this.observeCurrentRisk();
       const latestCfg = this.store.autopilotConfig();
       const latestExisting = this.store.autopilotSignalBook(params.account, params.day);
       const policyChanged =
@@ -2572,28 +2613,35 @@ export class PaperAutopilot {
         latestCfg.policy.maxPositionAmount !== params.buildPolicy.maxPositionAmount ||
         latestCfg.policy.maxPositions !== params.buildPolicy.maxPositions ||
         latestCfg.policy.minCashReservePct !== params.buildPolicy.minCashReservePct;
-      const riskChanged = currentRiskRev !== params.buildStartRiskRev;
+      const riskChanged = obs.observedRev !== params.buildStartRiskRev;
 
-      const bookToSave =
-        riskChanged || policyChanged
-          ? reclampSignalBook(
-              params.candidateBook,
-              this.buildReclampOptions(
-                params.account,
-                params.day,
-                params.candidateBook,
-                latestCfg.policy,
-                params.connection,
-              ),
-            )
-          : params.candidateBook;
+      // R3-2: 옛 params.connection에 의존하지 않고 저장 직전 최신 계좌 잔고·로컬 포지션·위험 한도로 항상 동기 재클램프
+      const bookToSave = reclampSignalBook(
+        params.candidateBook,
+        this.buildReclampOptions(
+          params.account,
+          params.day,
+          params.candidateBook,
+          latestCfg.policy,
+          params.connection,
+        ),
+      );
 
+      const sameBudgetAsExisting =
+        latestExisting !== null &&
+        latestExisting.inputsHash === bookToSave.inputsHash &&
+        latestExisting.book.candidates.length === bookToSave.candidates.length &&
+        latestExisting.book.candidates.every(
+          (c, idx) =>
+            c.code === bookToSave.candidates[idx].code &&
+            c.allocatedBudget === bookToSave.candidates[idx].allocatedBudget &&
+            c.exposureRoom === bookToSave.candidates[idx].exposureRoom,
+        );
       const canReuseExisting =
         !riskChanged &&
         !policyChanged &&
-        this.pendingRiskReclampRevision === null &&
-        latestExisting !== null &&
-        latestExisting.inputsHash === bookToSave.inputsHash;
+        !this.isRiskReclampPending() &&
+        sameBudgetAsExisting;
 
       try {
         if (!canReuseExisting) {
@@ -2610,19 +2658,17 @@ export class PaperAutopilot {
         continue;
       }
 
-      const postSaveRiskRev = this.syncRiskRevisionFromStore();
-      if (postSaveRiskRev === currentRiskRev) {
-        if (this.pendingRiskReclampRevision !== null && this.pendingRiskReclampRevision <= currentRiskRev) {
-          this.pendingRiskReclampRevision = null;
-          this.pendingRiskReclampReason = null;
-        }
+      const postObs = this.observeCurrentRisk();
+      if (postObs.observedRev === obs.observedRev && postObs.sig === obs.sig) {
+        this.appliedRiskRevision = postObs.observedRev;
+        this.appliedRiskSig = postObs.sig;
+        this.pendingRiskReclampReason = null;
         return canReuseExisting && latestExisting ? latestExisting.book : bookToSave;
       }
       // 저장 도중 동시 위험 변경 발생 → 최신 세대로 재클램프 후 재시도
     }
 
-    const failedRev = this.syncRiskRevisionFromStore();
-    this.pendingRiskReclampRevision = failedRev;
+    this.observeCurrentRisk();
     this.pendingRiskReclampReason =
       lastError instanceof Error
         ? lastError.message
@@ -2631,30 +2677,29 @@ export class PaperAutopilot {
   }
 
   /**
-   * M3: 신규 매수 진입 직전에 위험 한도 재클램프 보류 상태(또는 미반영 위험 한도 변경)를 확인한다.
-   * 최신 한도로 재클램프 저장이 성공하면 보류를 해제하고 `true`를 반환하며,
-   * 저장이 여전히 실패하면 보류 상태를 유지하고 `false`를 반환해 구 예산 진입을 Fail-Closed 차단한다.
+   * M3·R3-3: 신규 매수 진입 직전에 관측 세대(`observedRiskRevision`/`sig`)와
+   * SignalBook 반영 세대(`appliedRiskRevision`/`appliedRiskSig`) 일치 여부를 확인한다.
+   * 불일치 시 최신 위험 한도로 재클램프·영속 저장에 실제로 성공했을 때만 반영 세대를 올리고 `true`를 반환하며,
+   * 저장이 실패하거나 미반영 상태가 지속되면 매 호출마다 `false`를 반환해 구 예산 진입을 Fail-Closed 차단한다.
    */
   private ensureRiskReclampCurrentOrBlock(account: string, day: string): boolean {
-    const revBefore = this.riskRevision;
-    const currentRev = this.syncRiskRevisionFromStore();
-    if (currentRev !== revBefore && this.pendingRiskReclampRevision === null) {
-      this.pendingRiskReclampRevision = currentRev;
-      this.pendingRiskReclampReason = '전역 위험 한도 변경 감지 · SignalBook 재클램프 대기';
-    }
-    if (this.pendingRiskReclampRevision === null) {
+    const obs = this.observeCurrentRisk();
+    const needsReclamp =
+      this.appliedRiskRevision < obs.observedRev ||
+      (this.appliedRiskSig !== null && this.appliedRiskSig !== obs.sig);
+    if (!needsReclamp) {
       return true;
     }
     try {
       const cfg = this.store.autopilotConfig();
       this.reclampSignalBookForPolicy(account, day, cfg.policy, new Date(this.now()).toISOString());
-      const postRev = this.syncRiskRevisionFromStore();
-      if (postRev === currentRev && this.pendingRiskReclampRevision <= postRev) {
-        this.pendingRiskReclampRevision = null;
+      const postObs = this.observeCurrentRisk();
+      if (postObs.observedRev === obs.observedRev && postObs.sig === obs.sig) {
+        this.appliedRiskRevision = postObs.observedRev;
+        this.appliedRiskSig = postObs.sig;
         this.pendingRiskReclampReason = null;
         return true;
       }
-      this.pendingRiskReclampRevision = postRev;
       return false;
     } catch (err) {
       this.pendingRiskReclampReason =
@@ -2665,19 +2710,16 @@ export class PaperAutopilot {
 
   /**
    * 전역 위험 한도(`POST /api/risk`의 `maxOrder`, `maxPosition` 등) 변경 시
-   * 단조 증가 `riskRevision`을 갱신하고 제한 재시도(최대 3회)로 당일 `SignalBook`을 재클램프 저장한다.
-   * 저장이 계속 실패하면 Fail-Closed 신규 진입 보류 상태(`pendingRiskReclampRevision`)를 설정한 뒤 예외를 전파한다(M3).
+   * `observedRiskRevision`을 갱신하고 제한 재시도(최대 3회)로 당일 `SignalBook`을 재클램프 저장한다.
+   * 영속 저장에 실제로 성공했을 때만 `appliedRiskRevision`·`appliedRiskSig`를 갱신하며,
+   * 실패 시 미반영 상태를 유지(신규 진입 Fail-Closed 보류)한 채 예외를 전파한다(M3·R3-3).
    */
   onRiskUpdated(): void {
     if (this.dedicatedRun || !this.kis.configured()) return;
-    ++this.riskRevision;
-    const latestRisk = this.store.read().risk;
-    this.lastObservedRiskLimits = {
-      maxOrder: latestRisk.maxOrder,
-      maxPosition: latestRisk.maxPosition,
-      dailyLoss: latestRisk.dailyLoss,
-    };
-    const targetRev = this.riskRevision;
+    const obs = this.observeCurrentRisk();
+    ++this.observedRiskRevision;
+    const targetRev = this.observedRiskRevision;
+    const targetSig = obs.sig;
     const MAX_RETRY = 3;
     let lastError: unknown = null;
 
@@ -2692,12 +2734,11 @@ export class PaperAutopilot {
           cfg.policy,
           new Date(nowMs).toISOString(),
         );
-        const postRev = this.syncRiskRevisionFromStore();
-        if (postRev === targetRev) {
-          if (this.pendingRiskReclampRevision !== null && this.pendingRiskReclampRevision <= targetRev) {
-            this.pendingRiskReclampRevision = null;
-            this.pendingRiskReclampReason = null;
-          }
+        const postObs = this.observeCurrentRisk();
+        if (postObs.observedRev === targetRev && postObs.sig === targetSig) {
+          this.appliedRiskRevision = targetRev;
+          this.appliedRiskSig = targetSig;
+          this.pendingRiskReclampReason = null;
           return;
         }
       } catch (err) {
@@ -2705,7 +2746,6 @@ export class PaperAutopilot {
       }
     }
 
-    this.pendingRiskReclampRevision = Math.max(targetRev, this.riskRevision);
     this.pendingRiskReclampReason =
       lastError instanceof Error ? lastError.message : '위험 한도 변경 후 SignalBook 재클램프 저장 실패';
     throw lastError ?? new Error(this.pendingRiskReclampReason);
@@ -2772,17 +2812,19 @@ export class PaperAutopilot {
           });
         }
         try {
+          const policyObs = this.observeCurrentRisk();
           this.reclampSignalBookForPolicy(account, day, updated.policy, nowIso);
-          const postPolicyRiskRev = this.syncRiskRevisionFromStore();
+          const postPolicyObs = this.observeCurrentRisk();
           if (
-            this.pendingRiskReclampRevision !== null &&
-            this.pendingRiskReclampRevision <= postPolicyRiskRev
+            postPolicyObs.observedRev === policyObs.observedRev &&
+            postPolicyObs.sig === policyObs.sig
           ) {
-            this.pendingRiskReclampRevision = null;
+            this.appliedRiskRevision = postPolicyObs.observedRev;
+            this.appliedRiskSig = postPolicyObs.sig;
             this.pendingRiskReclampReason = null;
           }
         } catch (reclampErr) {
-          this.pendingRiskReclampRevision = ++this.riskRevision;
+          ++this.observedRiskRevision;
           this.pendingRiskReclampReason =
             reclampErr instanceof Error
               ? reclampErr.message
@@ -3163,7 +3205,7 @@ export class PaperAutopilot {
         ? (this.readPromotedStudioCandidates?.() ?? [])
         : [];
 
-      const buildStartRiskRev = this.syncRiskRevisionFromStore();
+      const buildStartRiskRev = this.observeCurrentRisk().observedRev;
       const freshBook = await buildAutopilotSignalBook({
         store: this.store,
         kis: this.kis,
@@ -3817,7 +3859,7 @@ export class PaperAutopilot {
     const promoted = cfg.policy.useStudioCandidates
       ? (this.readPromotedStudioCandidates?.() ?? [])
       : [];
-    const rollBuildStartRiskRev = this.syncRiskRevisionFromStore();
+    const rollBuildStartRiskRev = this.observeCurrentRisk().observedRev;
     const freshBook = await buildAutopilotSignalBook({
       store: this.store,
       kis: this.kis,
@@ -4530,7 +4572,7 @@ export class PaperAutopilot {
       });
       return;
     }
-    const plannedRiskRevision = this.syncRiskRevisionFromStore();
+    const plannedRiskObs = this.observeCurrentRisk();
     this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked || this.store.isAccountLossLatched(account, day)) return;
@@ -4762,11 +4804,13 @@ export class PaperAutopilot {
           if (latestCfg.policy.executionMode !== 'live_paper' || latestCfg.revision !== plannedRevision) {
             throw new KisNotSent('주문 준비 중 정책 리비전 변경 또는 shadow 전환으로 신규 매수를 미전송 종결합니다.');
           }
+          const preSendRiskObs = this.observeCurrentRisk();
           if (
-            this.pendingRiskReclampRevision !== null ||
-            this.syncRiskRevisionFromStore() !== plannedRiskRevision
+            this.appliedRiskRevision < preSendRiskObs.observedRev ||
+            (this.appliedRiskSig !== null && this.appliedRiskSig !== preSendRiskObs.sig) ||
+            preSendRiskObs.sig !== plannedRiskObs.sig
           ) {
-            throw new KisNotSent('주문 준비 중 위험 한도 변경 또는 재클램프 보류로 신규 매수를 미전송 종결합니다.');
+            throw new KisNotSent('주문 준비 중 위험 한도 변경 또는 재클램프 미반영으로 신규 매수를 미전송 종결합니다.');
           }
           const latestTick = this.realtime.autopilotTick(code);
           if (!latestTick || checkNow - latestTick.time + waitMs > 5_000) {

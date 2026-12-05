@@ -8,6 +8,7 @@ import {
   allocateSignalBookBudgets,
   buildAutopilotSignalBook,
   hasTrustedEtfBasket,
+  isConfirmedConnectionBalance,
   loadConfirmedPriorBars,
   mergeHoldingsForReclamp,
   normalizeCanonicalBarDate,
@@ -1963,5 +1964,740 @@ test('R2-m4. 동일 업종 경쟁 시 주문 한도 50→80 완화 우선순위 
   assert.ok(budgets80[0] >= budgets50[0], '최우선 후보는 한도 완화 시 단조 비감소');
   for (const c of at80.candidates) {
     assert.ok(c.allocatedBudget <= c.originalAllocatedBudget!, '각 후보 원본 상한 80 준수');
+  }
+});
+
+// ============================================================================
+// R3 마감 핀셋 패치 회귀 테스트 (R3-1 ~ R3-6 전수 재현 및 검증)
+// ============================================================================
+
+test(
+  'R3-1. 가격 미확인 보유(10주, 현재가·직전종가·평균단가 모두 0/null/NaN) → build·reclamp 모두 영향 범위 0원 차단, 봉 부재 대체가(10,000) 미오용 및 가격 확보 시 정상 복구',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T08:40:00+09:00');
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+      { code: '035420', name: 'NAVER', sector: '인터넷' },
+      { code: '069500', name: 'KODEX 200', kind: 'etf', sector: '지수' },
+      { code: '099999', name: '미분류종목' }, // 업종 미상
+    ]);
+    // 000660, 035420만 확정 일봉 시드 (보유 종목 005930은 확정 일봉 의도적 부재 → prevClose 없음!)
+    store.saveMorningScanSymbol('000660', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('000660', '20261202', 60));
+    store.saveMorningScanSymbol('035420', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('035420', '20261202', 60));
+
+    // (1) buildAutopilotSignalBook: 005930 보유 10주, price=null, prevClose 없음, average=0 → 같은 업종 000660 예산·exposureRoom 0!
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 100;
+    });
+    const unvaluedBuild = await buildAutopilotSignalBook({
+      store,
+      kis: createFakeKis(),
+      account: 'acc-r3-1',
+      day: '2026-12-03',
+      nowMs,
+      openTime: '09:00',
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 100 },
+      connection: makeConnection({
+        cash: 10_000,
+        totalEquity: 10_000,
+        positions: [{ code: '005930', name: '삼성전자', qty: 10, average: 0, price: null }],
+      }),
+    });
+    const hynixUnvalued = unvaluedBuild.candidates.find((c) => c.code === '000660')!;
+    const samsungUnvalued = unvaluedBuild.candidates.find((c) => c.code === '005930')!;
+    assert.equal(samsungUnvalued.lastClose, 10_000, '봉 부재 보유 후보는 표시용 대체 가격(10,000)을 가질 수 있다');
+    assert.equal(hynixUnvalued.exposureRoom, 0);
+    assert.equal(hynixUnvalued.allocatedBudget, 0);
+    assert.ok(unvaluedBuild.warnings.some((w) => w.includes('평가단가를 확인할 수 없어')));
+
+    // (2) service.ts reclamp: 봉 부재 후보의 대체 lastClose(10,000)를 확정 prevClose로 오용하지 않고
+    //     여전히 unvalued=true로 차단하며, 유효 가격 확보 시 정상 복구됨을 검증
+    let acctPrice = '0';
+    let acctAvg = '0';
+    const kis = new KisClient(
+      {
+        key: 'PS_TEST_APP_KEY_1234567890',
+        secret: 'PS_TEST_APP_SECRET_1234567890',
+        account: '50123456',
+        product: '01',
+      },
+      async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        if (url.pathname.endsWith('/oauth2/tokenP')) {
+          return Response.json({
+            access_token: 'tok-r3-1',
+            expires_in: 86400,
+            access_token_token_expired: '2026-12-04 00:00:00',
+          });
+        }
+        if (url.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [
+              {
+                pdno: '005930',
+                prdt_name: '삼성전자',
+                hldg_qty: '10',
+                ord_psbl_qty: '10',
+                pchs_avg_pric: acctAvg,
+                prpr: acctPrice,
+              },
+            ],
+            output2: [{ dnca_tot_amt: '10000', tot_evlu_amt: '10000', prvs_rcdl_excc_amt: '10000' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+    await kis.balance(true);
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+    const market = new MarketData(store, kis, fetch, () => false);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => nowMs,
+    });
+
+    try {
+      const account = kis.accountFingerprint();
+      const seedBook: PaperAutopilotSignalBook = {
+        day: '2026-12-03',
+        inputsHash: 'a'.repeat(64),
+        generatedAt: new Date(nowMs).toISOString(),
+        midSession: false,
+        cautiousMacro: false,
+        studioCandidatesUsed: 0,
+        subscribedCodes: ['005930', '000660'],
+        candidates: [
+          makeCandidateStub({
+            code: '005930',
+            name: '삼성전자',
+            sector: '반도체',
+            heldQty: 10,
+            lastClose: 10_000, // 봉 부재 대체 가격 — reclamp가 이를 확정 prevClose로 오용하면 안 됨!
+            allocatedBudget: 0,
+            originalAllocatedBudget: 0,
+            exposureRoom: 0,
+          }),
+          makeCandidateStub({
+            code: '000660',
+            name: 'SK하이닉스',
+            sector: '반도체',
+            allocatedBudget: 80,
+            originalAllocatedBudget: 80,
+            exposureRoom: 100,
+          }),
+        ],
+        warnings: [],
+        etfBaskets: {},
+        unvaluedHeldEtf: false,
+        constituentSectors: { '005930': '반도체', '000660': '반도체' },
+      };
+      store.saveAutopilotSignalBook(account, '2026-12-03', seedBook.inputsHash, seedBook, new Date(nowMs).toISOString());
+      autopilot.onRiskUpdated();
+      const reclampedBlocked = autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '000660')!;
+      assert.equal(reclampedBlocked.exposureRoom, 0);
+      assert.equal(reclampedBlocked.allocatedBudget, 0);
+
+      // 유효 가격(단가 2원 → 10주=20원, 반도체 한도 100 중 잔여 80원) 확보 시 정상 복구
+      acctPrice = '2';
+      acctAvg = '2';
+      await kis.balance(true);
+      autopilot.onRiskUpdated();
+      const reclampedRecovered = autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '000660')!;
+      assert.equal(reclampedRecovered.exposureRoom, 80);
+      assert.equal(reclampedRecovered.allocatedBudget, 80);
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+
+    // (3) 가격 미확인 ETF 보유 및 업종 미상 보유 시 전체 신규 후보(타 업종 포함) 0원 차단
+    const multiSectorBook: PaperAutopilotSignalBook = {
+      day: '2026-12-03',
+      inputsHash: 'b'.repeat(64),
+      generatedAt: new Date(nowMs).toISOString(),
+      midSession: false,
+      cautiousMacro: false,
+      studioCandidatesUsed: 0,
+      subscribedCodes: ['000660', '035420'],
+      candidates: [
+        makeCandidateStub({ code: '000660', name: 'SK하이닉스', sector: '반도체', allocatedBudget: 80, originalAllocatedBudget: 80, exposureRoom: 100 }),
+        makeCandidateStub({ code: '035420', name: 'NAVER', sector: '인터넷', allocatedBudget: 80, originalAllocatedBudget: 80, exposureRoom: 100 }),
+      ],
+      warnings: [],
+      etfBaskets: { '069500': { '005930': 1 } },
+      unvaluedHeldEtf: false,
+    };
+    const blockedByUnvaluedEtf = reclampSignalBook(multiSectorBook, {
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 80 },
+      risk: { maxPosition: 100, maxOrder: 80 },
+      holdings: [{ code: '069500', value: 0, kind: 'etf', unvalued: true }],
+      totalEquity: 10_000,
+      availableCash: 10_000,
+    });
+    for (const c of blockedByUnvaluedEtf.candidates) {
+      assert.equal(c.exposureRoom, 0);
+      assert.equal(c.allocatedBudget, 0);
+    }
+
+    const blockedByUnknownSector = reclampSignalBook(multiSectorBook, {
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 80 },
+      risk: { maxPosition: 100, maxOrder: 80 },
+      holdings: [{ code: '099999', value: 0, kind: 'stock', unvalued: true }],
+      totalEquity: 10_000,
+      availableCash: 10_000,
+    });
+    for (const c of blockedByUnknownSector.candidates) {
+      assert.equal(c.exposureRoom, 0);
+      assert.equal(c.allocatedBudget, 0);
+    }
+  }),
+);
+
+test(
+  'R3-2. onRiskUpdated가 최신 계좌 보유(10주×10 → 예산 0)를 저장한 뒤 옛 connection(보유 0)을 받은 commitSignalBookWithRiskGuard가 덮어쓰지 않고 0원 유지',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T08:40:00+09:00');
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ]);
+    store.saveMorningScanSymbol('005930', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('005930', '20261202', 60));
+    store.saveMorningScanSymbol('000660', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('000660', '20261202', 60));
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 80;
+    });
+
+    let balanceHasHolding = false;
+    const kis = new KisClient(
+      {
+        key: 'PS_TEST_APP_KEY_1234567890',
+        secret: 'PS_TEST_APP_SECRET_1234567890',
+        account: '50123456',
+        product: '01',
+      },
+      async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        if (url.pathname.endsWith('/oauth2/tokenP')) {
+          return Response.json({
+            access_token: 'tok-r3-2',
+            expires_in: 86400,
+            access_token_token_expired: '2026-12-04 00:00:00',
+          });
+        }
+        if (url.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: balanceHasHolding
+              ? [
+                  {
+                    pdno: '005930',
+                    prdt_name: '삼성전자',
+                    hldg_qty: '10',
+                    ord_psbl_qty: '10',
+                    pchs_avg_pric: '10',
+                    prpr: '10',
+                  },
+                ]
+              : [],
+            output2: [{ dnca_tot_amt: '10000', tot_evlu_amt: '10000', prvs_rcdl_excc_amt: '10000' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+
+    // 1) 옛 connection 스냅샷(보유 0) 캡처
+    const oldConn = await kis.balance(true);
+    assert.equal(oldConn.balance!.positions.length, 0);
+
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+    const market = new MarketData(store, kis, fetch, () => false);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => nowMs,
+    });
+
+    try {
+      const account = kis.accountFingerprint();
+      const staleCandidateBook: PaperAutopilotSignalBook = {
+        day: '2026-12-03',
+        inputsHash: 'c'.repeat(64),
+        generatedAt: new Date(nowMs).toISOString(),
+        midSession: false,
+        cautiousMacro: false,
+        studioCandidatesUsed: 0,
+        subscribedCodes: ['000660'],
+        candidates: [
+          makeCandidateStub({
+            code: '000660',
+            name: 'SK하이닉스',
+            sector: '반도체',
+            allocatedBudget: 80,
+            originalAllocatedBudget: 80,
+            exposureRoom: 100,
+          }),
+        ],
+        warnings: [],
+        etfBaskets: {},
+        unvaluedHeldEtf: false,
+        constituentSectors: { '005930': '반도체', '000660': '반도체' },
+      };
+      store.saveAutopilotSignalBook(
+        account,
+        '2026-12-03',
+        staleCandidateBook.inputsHash,
+        staleCandidateBook,
+        new Date(nowMs).toISOString(),
+      );
+
+      // 2) 최신 잔고(같은 업종 10주×10=100)가 반영된 상태에서 onRiskUpdated()가 예산 0을 저장
+      balanceHasHolding = true;
+      await kis.balance(true);
+      autopilot.onRiskUpdated();
+      assert.equal(
+        autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '000660')!.allocatedBudget,
+        0,
+      );
+
+      // 3) 같은 riskRevision에서 옛 connection(보유 0)으로 commitSignalBookWithRiskGuard 실행 → 반환·저장 모두 0 유지!
+      const currentRev = (autopilot as unknown as {
+        observeCurrentRisk(): { observedRev: number };
+      }).observeCurrentRisk().observedRev;
+      const committed = (autopilot as unknown as {
+        commitSignalBookWithRiskGuard(p: {
+          account: string;
+          day: string;
+          candidateBook: PaperAutopilotSignalBook;
+          buildPolicy: PaperAutopilotPolicy;
+          buildStartRiskRev: number;
+          connection: ConnectionState;
+          nowIso: string;
+        }): PaperAutopilotSignalBook;
+      }).commitSignalBookWithRiskGuard({
+        account,
+        day: '2026-12-03',
+        candidateBook: staleCandidateBook,
+        buildPolicy: store.autopilotConfig().policy,
+        buildStartRiskRev: currentRev,
+        connection: oldConn,
+        nowIso: new Date(nowMs + 1_000).toISOString(),
+      });
+
+      assert.equal(committed.candidates.find((c) => c.code === '000660')!.allocatedBudget, 0);
+      assert.equal(
+        autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '000660')!.allocatedBudget,
+        0,
+      );
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+  }),
+);
+
+test(
+  'R3-3. onRiskUpdated 없이 저장소 주문한도 80→20 변경 시 관측 세대만 상승, 저장 성공 전까지 2·3회차 진입 가드 계속 false 유지 및 저장 성공 후 true 전환(보호 매도 비차단)',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T10:15:00+09:00');
+    seedMasters(store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
+    store.saveMorningScanSymbol('005930', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('005930', '20261202', 60));
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 80;
+    });
+
+    const kis = new KisClient(
+      {
+        key: 'PS_TEST_APP_KEY_1234567890',
+        secret: 'PS_TEST_APP_SECRET_1234567890',
+        account: '50123456',
+        product: '01',
+      },
+      async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        if (url.pathname.endsWith('/oauth2/tokenP')) {
+          return Response.json({
+            access_token: 'tok-r3-3',
+            expires_in: 86400,
+            access_token_token_expired: '2026-12-04 00:00:00',
+          });
+        }
+        if (url.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000', tot_evlu_amt: '10000', prvs_rcdl_excc_amt: '10000' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+    await kis.balance(true);
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+    const market = new MarketData(store, kis, fetch, () => false);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => nowMs,
+    });
+
+    try {
+      const account = kis.accountFingerprint();
+      const seedBook: PaperAutopilotSignalBook = {
+        day: '2026-12-03',
+        inputsHash: 'd'.repeat(64),
+        generatedAt: new Date(nowMs).toISOString(),
+        midSession: true,
+        cautiousMacro: false,
+        studioCandidatesUsed: 0,
+        subscribedCodes: ['005930'],
+        candidates: [
+          makeCandidateStub({
+            code: '005930',
+            name: '삼성전자',
+            sector: '반도체',
+            allocatedBudget: 80,
+            originalAllocatedBudget: 80,
+            exposureRoom: 100,
+          }),
+        ],
+        warnings: [],
+        etfBaskets: {},
+        unvaluedHeldEtf: false,
+      };
+      store.saveAutopilotSignalBook(account, '2026-12-03', seedBook.inputsHash, seedBook, new Date(nowMs).toISOString());
+      assert.equal(autopilot.isRiskReclampPending(), false);
+
+      // 1) onRiskUpdated 호출 없이 저장소 주문한도를 80 → 20으로 직접 변경
+      store.update((s) => {
+        s.risk.maxOrder = 20;
+      });
+
+      // 2) 전송 직전 검사(1회차)에서 관측: observedRiskRevision만 상승하고 appliedRiskRevision은 그대로!
+      const obs1 = (autopilot as unknown as {
+        observeCurrentRisk(): { observedRev: number; sig: string };
+      }).observeCurrentRisk();
+      assert.equal(obs1.observedRev, 1);
+      assert.equal(autopilot.isRiskReclampPending(), true, '관측만으로는 반영 세대가 올라가지 않는다');
+
+      // 3) 재클램프 저장 실패(미영속) 상태에서는 2회차·3회차 진입 가드 모두 계속 false 유지
+      const origSave = store.saveAutopilotSignalBook.bind(store);
+      let successfulSaves = 0;
+      let blockSave = true;
+      store.saveAutopilotSignalBook = (...args: Parameters<typeof origSave>) => {
+        if (blockSave) throw new Error('SQLITE_BUSY: blocked during R3-3 check');
+        successfulSaves++;
+        return origSave(...args);
+      };
+      const guard = autopilot as unknown as {
+        ensureRiskReclampCurrentOrBlock(acc: string, d: string): boolean;
+      };
+      assert.equal(guard.ensureRiskReclampCurrentOrBlock(account, '2026-12-03'), false, '2회차 진입 가드 차단');
+      assert.equal(guard.ensureRiskReclampCurrentOrBlock(account, '2026-12-03'), false, '3회차 진입 가드 차단');
+      assert.equal(successfulSaves, 0);
+      assert.equal(autopilot.isRiskReclampPending(), true);
+      assert.equal(
+        autopilot.snapshot().signalBook!.candidates[0].allocatedBudget,
+        80,
+        '저장 실패 동안 DB는 아직 구 예산이나 진입 가드가 계속 차단한다',
+      );
+
+      // 4) 저장 정상화 후 진입 가드가 재클램프·영속 저장(예산 20)을 실제로 완료해야만 true로 전환!
+      blockSave = false;
+      assert.equal(guard.ensureRiskReclampCurrentOrBlock(account, '2026-12-03'), true);
+      assert.equal(successfulSaves, 1);
+      assert.equal(autopilot.isRiskReclampPending(), false);
+      assert.equal(autopilot.snapshot().signalBook!.candidates[0].allocatedBudget, 20);
+      store.saveAutopilotSignalBook = origSave;
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+  }),
+);
+
+test(
+  'R3-4. 계좌 조회 실패(status=error 또는 complete=false) 후 남은 KIS 캐시 잔고는 reclamp 상향 복원(1→20) 및 build 슬롯 면제(1/1→99) 모두 차단',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T08:40:00+09:00');
+    seedMasters(store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
+    store.saveMorningScanSymbol('005930', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('005930', '20261202', 60));
+
+    const errorCachedConn: ConnectionState = {
+      ...makeConnection({
+        cash: 10_000,
+        totalEquity: 10_000,
+        positions: [{ code: '005930', name: '삼성전자', qty: 1, average: 1, price: 1 }],
+      }),
+      status: {
+        ...makeConnection().status,
+        phase: 'error',
+        complete: true,
+        error: 'upstream 500',
+      },
+    };
+    const incompleteCachedConn: ConnectionState = {
+      ...makeConnection({
+        cash: 10_000,
+        totalEquity: 10_000,
+        positions: [{ code: '005930', name: '삼성전자', qty: 1, average: 1, price: 1 }],
+      }),
+      status: {
+        ...makeConnection().status,
+        phase: 'ready',
+        complete: false,
+      },
+    };
+    assert.equal(isConfirmedConnectionBalance(errorCachedConn), false);
+    assert.equal(isConfirmedConnectionBalance(incompleteCachedConn), false);
+
+    // (1) 최초 build: maxPositions=1, 보유 1/1(점수 >= 1), 캐시 잔고(error / complete=false) → 예산 0 (99 아님!)
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 99;
+    });
+    for (const [label, conn] of [
+      ['status=error', errorCachedConn],
+      ['complete=false', incompleteCachedConn],
+    ] as const) {
+      const built = await buildAutopilotSignalBook({
+        store,
+        kis: createFakeKis(),
+        account: 'acc-r3-4',
+        day: '2026-12-03',
+        nowMs,
+        openTime: '09:00',
+        policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositions: 1, maxPositionAmount: 100, maxOrderAmount: 99 },
+        connection: conn,
+      });
+      const cand = built.candidates.find((c) => c.code === '005930')!;
+      assert.equal(cand.allocatedBudget, 0, `build(${label})에서 캐시 잔고로 예산이 배정되면 안 된다`);
+    }
+
+    // (2) reclamp: 종전 예산 1 → 정책 한도 20으로 완화해도 balanceConfirmed=false이면 상향 불가(<= 1 유지!)
+    const tightenedBook: PaperAutopilotSignalBook = {
+      day: '2026-12-03',
+      inputsHash: 'e'.repeat(64),
+      generatedAt: new Date(nowMs).toISOString(),
+      midSession: false,
+      cautiousMacro: false,
+      studioCandidatesUsed: 0,
+      subscribedCodes: ['005930'],
+      candidates: [
+        makeCandidateStub({
+          code: '005930',
+          name: '삼성전자',
+          sector: '반도체',
+          heldQty: 0,
+          allocatedBudget: 1,
+          originalAllocatedBudget: 20,
+          exposureRoom: 1,
+        }),
+      ],
+      warnings: [],
+      etfBaskets: {},
+      unvaluedHeldEtf: false,
+    };
+    const reclampedUnconfirmed = reclampSignalBook(tightenedBook, {
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositions: 5, maxPositionAmount: 100, maxOrderAmount: 20 },
+      risk: { maxPosition: 100, maxOrder: 20 },
+      holdings: [],
+      totalEquity: 10_000,
+      availableCash: 10_000,
+      balanceConfirmed: false,
+    });
+    assert.ok(reclampedUnconfirmed.candidates[0].allocatedBudget <= 1);
+    assert.ok(reclampedUnconfirmed.candidates[0].exposureRoom <= 1);
+  }),
+);
+
+test(
+  'R3-5. 무코드 발행사 표기 변형: (주) 공백·영문 단명(KT) 매칭 및 유니코드 대시·계열사 접미어(+조사) 오탐 차단 + SignalBook veto 연결',
+  withTempStore(async (store) => {
+    const daesang = { code: '001680', name: '대상' };
+    const kt = { code: '030200', name: 'KT' };
+    const hyundai = { code: '005380', name: '현대차' };
+
+    const mustMatch: Array<[string, { code: string; name: string }]> = [
+      ['(주) 대상 거래정지', daesang],
+      ['주식회사 대상 거래정지', daesang],
+      ['대상 (주) 거래정지', daesang],
+      ['KT 거래정지 안내', kt],
+      ['KT-거래정지 안내', kt],
+      // 기존 R2 매칭 5종 유지
+      ['대상-거래정지 안내', daesang],
+      ['대상 - 상장폐지 실질심사', daesang],
+      ['[대상] 거래정지 안내', daesang],
+      ['(주)대상 거래정지', daesang],
+      ['대상(001680) 거래정지', daesang],
+    ];
+    for (const [title, cand] of mustMatch) {
+      assert.equal(matchesDisclosureItem({ title }, cand), true, `매칭 실패: "${title}" vs ${cand.name}`);
+    }
+
+    const mustNotMatch: Array<[string, { code: string; name: string }]> = [
+      ['대상–홀딩스 거래정지', daesang],
+      ['대상—홀딩스의 거래정지', daesang],
+      ['현대차-증권의 거래정지', hyundai],
+      ['현대차–증권 거래정지', hyundai],
+      ['KTB 거래정지 안내', kt],
+      ['KT&G 거래정지 안내', kt],
+      ['KTcs 거래정지 안내', kt],
+      ['KT-알파 거래정지', kt],
+      ['KT–텔레콤 거래정지', kt],
+      // 기존 R2 비매칭 5종 유지
+      ['상장폐지 대상 기업 발표', daesang],
+      ['관리종목 지정 대상 종목 안내', daesang],
+      ['매매거래정지 대상 지정 예고', daesang],
+      ['대상홀딩스-거래정지 안내', daesang],
+      ['현대차증권-거래정지', hyundai],
+    ];
+    for (const [title, cand] of mustNotMatch) {
+      assert.equal(matchesDisclosureItem({ title }, cand), false, `오탐 차단 실패: "${title}" vs ${cand.name}`);
+    }
+
+    // SignalBook 통합: '(주) 대상 거래정지', 'KT 거래정지 안내'는 veto=true(예산 0), '대상–홀딩스 거래정지'·'현대차-증권의 거래정지'는 veto=false
+    seedMasters(store, [
+      { code: '001680', name: '대상', sector: '식품' },
+      { code: '030200', name: 'KT', sector: '통신' },
+      { code: '005380', name: '현대차', sector: '자동차' },
+    ]);
+    for (const code of ['001680', '030200', '005380']) {
+      store.saveMorningScanSymbol(code, '20261202', 'cal-v1', 'passed', makeKrxTradingBars(code, '20261202', 60));
+    }
+
+    const bookVetoed = await buildAutopilotSignalBook({
+      store,
+      kis: createFakeKis(),
+      account: 'acc-r3-5',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      connection: makeConnection(),
+      extraDisclosures: [
+        {
+          publisher: 'RSS',
+          title: '(주) 대상 거래정지',
+          url: 'https://example.com/r3-5/1',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+        {
+          publisher: 'RSS',
+          title: 'KT 거래정지 안내',
+          url: 'https://example.com/r3-5/2',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+        {
+          publisher: 'RSS',
+          title: '현대차-증권의 거래정지',
+          url: 'https://example.com/r3-5/3',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+      ],
+    });
+    assert.equal(bookVetoed.candidates.find((c) => c.code === '001680')?.vetoed, true);
+    assert.equal(bookVetoed.candidates.find((c) => c.code === '001680')?.allocatedBudget, 0);
+    assert.equal(bookVetoed.candidates.find((c) => c.code === '030200')?.vetoed, true);
+    assert.equal(bookVetoed.candidates.find((c) => c.code === '030200')?.allocatedBudget, 0);
+    assert.equal(bookVetoed.candidates.find((c) => c.code === '005380')?.vetoed, false);
+
+    const bookNoFalsePos = await buildAutopilotSignalBook({
+      store,
+      kis: createFakeKis(),
+      account: 'acc-r3-5',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      connection: makeConnection(),
+      extraDisclosures: [
+        {
+          publisher: 'RSS',
+          title: '대상–홀딩스 거래정지',
+          url: 'https://example.com/r3-5/4',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+        {
+          publisher: 'RSS',
+          title: 'KT-알파 거래정지',
+          url: 'https://example.com/r3-5/5',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+      ],
+    });
+    assert.equal(bookNoFalsePos.candidates.find((c) => c.code === '001680')?.vetoed, false);
+    assert.equal(bookNoFalsePos.candidates.find((c) => c.code === '030200')?.vetoed, false);
+  }),
+);
+
+test('R3-6. 한 잔고 필드가 null이어도 다른 필드가 무효(0/음수/NaN/Infinity)이면 신규 예산 0으로 독립 차단', () => {
+  const book: PaperAutopilotSignalBook = {
+    day: '2026-12-03',
+    inputsHash: 'f'.repeat(64),
+    generatedAt: '2026-12-03T00:00:00.000Z',
+    midSession: false,
+    cautiousMacro: false,
+    studioCandidatesUsed: 0,
+    subscribedCodes: ['005930'],
+    candidates: [
+      makeCandidateStub({
+        code: '005930',
+        name: '삼성전자',
+        sector: '반도체',
+        allocatedBudget: 80,
+        originalAllocatedBudget: 80,
+        exposureRoom: 100,
+      }),
+    ],
+    warnings: [],
+    etfBaskets: {},
+    unvaluedHeldEtf: false,
+  };
+
+  const invalidPartialBalances: Array<[string, number | null, number | null]> = [
+    ['(0, null)', 0, null],
+    ['(null, NaN)', null, Number.NaN],
+    ['(null, -1)', null, -1],
+    ['(NaN, null)', Number.NaN, null],
+    ['(-10, null)', -10, null],
+    ['(Infinity, null)', Number.POSITIVE_INFINITY, null],
+  ];
+  for (const [label, totalEquity, availableCash] of invalidPartialBalances) {
+    const res = reclampSignalBook(book, {
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 80 },
+      risk: { maxPosition: 100, maxOrder: 80 },
+      holdings: [],
+      totalEquity,
+      availableCash,
+    });
+    assert.equal(res.candidates[0].allocatedBudget, 0, label);
   }
 });

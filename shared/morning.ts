@@ -227,20 +227,36 @@ const AMBIGUOUS_DISCLOSURE_NOUNS = new Set([
   '관계사',
 ]);
 
-const CORPORATE_AFFILIATE_AFTER_HYPHEN =
-  /^(?:홀딩스|지주|증권|투자증권|생명|화재|손해보험|카드|캐피탈|건설|중공업|전자|바이오|제약|화학|물산|엔지니어링|에어로스페이스|오토에버|모비스|글로비스|위아|로템|하이닉스|텔레콤|이노베이션|네트웍스|디스플레이|전기|SDI|SDS)(?![가-힣A-Za-z0-9])/i;
+const UNICODE_DASH_CLASS = '[-–—―−‐‑﹣－]';
+
+const CORPORATE_AFFILIATE_SUFFIX_CORE =
+  '홀딩스|지주|투자증권|증권|생명|손해보험|화재|카드|캐피탈|건설|중공업|전자|바이오|제약|화학|물산|엔터테인먼트|엔터|모빌리티|텔레콤|알파|이노베이션|솔루션|네트웍스|로지스틱스|디스플레이|엔지니어링|에어로스페이스|오토에버|모비스|글로비스|위아|로템|하이닉스|전기|리츠|스팩|에프앤비|베스트코|SDI|SDS|2우B|1우|우';
+
+const CORPORATE_AFFILIATE_FOLLOWING = new RegExp(
+  `^(?:${CORPORATE_AFFILIATE_SUFFIX_CORE})(?:(?![가-힣A-Za-z0-9])|(?:${KOREAN_PARTICLES})(?![가-힣A-Za-z0-9]))`,
+  'i',
+);
 
 const DISCLOSURE_PARTICLE_PREFIX = new RegExp(`^(?:${KOREAN_PARTICLES})(?![가-힣A-Za-z0-9])`);
+const DASH_OR_SPACE_SEP_PREFIX = new RegExp(`^(?:\\s*${UNICODE_DASH_CLASS}\\s*|\\s+)`);
+const LEADING_DASH_PREFIX = new RegExp(`^${UNICODE_DASH_CLASS}`);
 
 function isValidDisclosureAfterBoundary(tail: string, isAsciiName: boolean): boolean {
   if (tail.length === 0) return true;
   if (DISCLOSURE_PARTICLE_PREFIX.test(tail)) return true;
-  if (tail[0] === '-') {
-    const afterHyphen = tail.slice(1);
-    if (CORPORATE_AFFILIATE_AFTER_HYPHEN.test(afterHyphen)) return false;
-    if (isAsciiName && /^[A-Za-z0-9]/.test(afterHyphen)) return false;
+
+  const sepMatch = DASH_OR_SPACE_SEP_PREFIX.exec(tail);
+  if (sepMatch) {
+    const afterSep = tail.slice(sepMatch[0].length);
+    if (CORPORATE_AFFILIATE_FOLLOWING.test(afterSep)) {
+      return false;
+    }
+    if (LEADING_DASH_PREFIX.test(tail) && isAsciiName && /^[A-Za-z0-9]/.test(afterSep)) {
+      return false;
+    }
     return true;
   }
+
   return !/^[가-힣A-Za-z0-9&_]/.test(tail[0]);
 }
 
@@ -256,8 +272,8 @@ function matchesExplicitIssuerInDisclosure(
     return true;
   }
 
-  // 2) 법인격 접두 표기: (주)대상, ㈜대상, 주식회사 대상 (단, (주)대상홀딩스 등 복합명 배제)
-  const corpPrefixRe = new RegExp(`(?:㈜|\\(주\\)|주식회사\\s*)${escaped}`, 'gi');
+  // 2) 법인격 접두 표기: (주)대상, (주) 대상, ㈜ 대상, (유) 대상, 주식회사 대상 (복합명·계열사 배제)
+  const corpPrefixRe = new RegExp(`(?:㈜|\\(주\\)|\\(유\\)|주식회사)\\s*${escaped}`, 'gi');
   for (const m of normalizedTitle.matchAll(corpPrefixRe)) {
     const end = (m.index ?? 0) + m[0].length;
     if (isValidDisclosureAfterBoundary(normalizedTitle.slice(end), isAsciiName)) {
@@ -265,9 +281,9 @@ function matchesExplicitIssuerInDisclosure(
     }
   }
 
-  // 3) 법인격 접미 표기: 대상(주), 대상㈜, 대상 주식회사
+  // 3) 법인격 접미 표기: 대상(주), 대상 (주), 대상㈜, 대상 주식회사
   if (
-    new RegExp(`(?<![가-힣A-Za-z0-9])${escaped}\\s*(?:㈜|\\(주\\)|주식회사)`, 'i').test(
+    new RegExp(`(?<![가-힣A-Za-z0-9])${escaped}\\s*(?:㈜|\\(주\\)|\\(유\\)|주식회사)`, 'i').test(
       normalizedTitle,
     )
   ) {
@@ -285,19 +301,22 @@ function matchesExplicitIssuerInDisclosure(
   }
 
   // 5) 제목 선두 발행사 + 구분자 표기: ^대상-..., ^대상 - ..., ^대상: ..., ^[공시] 대상-거래정지
+  //    단, 모든 유니코드 대시 변형(-, –, — 등) 뒤에 계열사 접미어(+조사)가 이어지면 부모사 매칭 배제
   const leadingRe = new RegExp(
-    `^(?:(?:\\[[^\\]]+\\]|【[^】]+】)\\s*)*${escaped}(\\s*[-–—:·|,/])`,
+    `^(?:(?:\\[[^\\]]+\\]|【[^】]+】)\\s*)*${escaped}(\\s*(?:${UNICODE_DASH_CLASS}|[:·|,/]))`,
     'i',
   );
   const leadingMatch = leadingRe.exec(normalizedTitle);
   if (leadingMatch) {
-    const delim = leadingMatch[1];
-    const afterDelim = normalizedTitle.slice(leadingMatch[0].length);
-    if (delim === '-' && CORPORATE_AFFILIATE_AFTER_HYPHEN.test(afterDelim)) {
-      return false;
-    }
-    if (delim === '-' && isAsciiName && /^[A-Za-z0-9]/.test(afterDelim)) {
-      return false;
+    const delim = leadingMatch[1].trim();
+    const afterDelim = normalizedTitle.slice(leadingMatch[0].length).trimStart();
+    if (new RegExp(`^${UNICODE_DASH_CLASS}$`).test(delim)) {
+      if (CORPORATE_AFFILIATE_FOLLOWING.test(afterDelim)) {
+        return false;
+      }
+      if (isAsciiName && /^[A-Za-z0-9]/.test(afterDelim)) {
+        return false;
+      }
     }
     return true;
   }
@@ -310,10 +329,10 @@ function matchesExplicitIssuerInDisclosure(
  * - `item.stockCode`가 유효한 6자리 종목코드(`/^\d{6}$/`)이면 `item.stockCode === code` 정확 일치만 허용합니다.
  * - `item.stockCode`가 없는 항목(RSS 뉴스 등)에서는:
  *   1. 제목 내 6자리 종목코드 경계 일치(`대상(001680)` 등)를 우선 허용합니다.
- *   2. 2글자 이하 단명·한국어 공시 일반명사(`대상`, `고려`, `우리` 등)는 일반 문장 중간의 공백/조사 경계 오탐
- *      (`상장폐지 대상 기업 발표`)을 막기 위해 명시적 발행사 표기(`[대상]`, `(주)대상`, `'대상'`, `^대상[-–—:·|,/]`)만 매칭합니다.
- *   3. 3글자 이상 고유 상호명은 제목 구분자(`[-–—:·|,/]`)를 발행사 경계로 인정하되 접미 상호명(`삼성전자우`, `현대차증권`)과
- *      하이픈 결합 계열사(`현대차-증권`)는 배제합니다.
+ *   2. 영문 대문자 단명(`KT`, `SK`, `LG` 등)은 대소문자 구분 및 엄격한 영숫자·계열사 경계로 매칭합니다.
+ *   3. 한국어 2글자 이하 단명·공시 일반명사(`대상`, `고려`, `우리` 등)는 일반 문장 중간 오탐을 막기 위해
+ *      명시적 발행사 표기(`[대상]`, `(주) 대상`, `주식회사 대상`, `'대상'`, `^대상[-–—:·|,/]`)만 매칭합니다.
+ *   4. 모든 유니코드 대시 변형과 공백 뒤 계열사 접미어(+조사)가 이어지는 복합 상호명(`대상–홀딩스`, `현대차-증권의`)은 배제합니다.
  */
 export function matchesDisclosureItem(
   item: Pick<MorningItem, 'title' | 'stockCode'>,
@@ -336,14 +355,18 @@ export function matchesDisclosureItem(
   const name = candidate.name.replace(/\s+/g, ' ').trim();
   if (name.length < 2) return false;
   const isAsciiName = /^[A-Za-z0-9 .&+-]+$/.test(name);
+  const isAsciiUpperShortTicker = /^[A-Z][A-Z0-9]{1,3}$/.test(name);
 
-  if (name.length <= 2 || AMBIGUOUS_DISCLOSURE_NOUNS.has(name)) {
+  if (!isAsciiUpperShortTicker && (name.length <= 2 || AMBIGUOUS_DISCLOSURE_NOUNS.has(name))) {
     return matchesExplicitIssuerInDisclosure(normalizedTitle, name, isAsciiName);
   }
 
   const escaped = escapeRegExp(name);
-  const leadingLookbehind = isAsciiName ? '(?<![가-힣A-Za-z0-9&_-])' : '(?<![가-힣A-Za-z0-9])';
-  const namePattern = new RegExp(`${leadingLookbehind}${escaped}`, 'gi');
+  const leadingLookbehind = isAsciiName
+    ? `(?<![가-힣A-Za-z0-9&_${UNICODE_DASH_CLASS.slice(1, -1)}])`
+    : '(?<![가-힣A-Za-z0-9])';
+  const flags = isAsciiUpperShortTicker ? 'g' : 'gi';
+  const namePattern = new RegExp(`${leadingLookbehind}${escaped}`, flags);
   for (const m of normalizedTitle.matchAll(namePattern)) {
     const end = (m.index ?? 0) + m[0].length;
     if (isValidDisclosureAfterBoundary(normalizedTitle.slice(end), isAsciiName)) {
