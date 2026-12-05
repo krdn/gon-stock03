@@ -4087,23 +4087,18 @@ export class PaperAutopilot {
       //   수신 시각(lastPriceObservedAt / receivedAtMs)과 거래소 체결 시각(tick.time)을 절대 교차 비교하지 않는다!
       // - 신선도 검사는 수신 시각(nowMs - receivedAtMs 및 receivedAtMs - tick.time)으로 일관 적용한다.
       const prevSameDayExchMs = this.getEffectiveSameDayExchangeTsMs(heldPos, day);
-      const prevSameDayWsVol =
-        prevSameDayExchMs !== undefined &&
-        heldPos.lastWsVolume !== undefined &&
-        Number.isFinite(heldPos.lastWsVolume) &&
-        heldPos.lastWsVolume >= 0
-          ? heldPos.lastWsVolume
-          : undefined;
+      const prevSameDayConfirmedVol = this.getEffectiveSameDayConfirmedVolume(heldPos, day);
       if (prevSameDayExchMs !== undefined && Number.isFinite(tick.time)) {
         if (tick.time < prevSameDayExchMs) {
           return;
         }
       }
       if (
-        prevSameDayWsVol !== undefined &&
+        prevSameDayConfirmedVol !== undefined &&
+        tick.volume !== undefined &&
         Number.isFinite(tick.volume) &&
         tick.volume >= 0 &&
-        tick.volume < prevSameDayWsVol
+        tick.volume < prevSameDayConfirmedVol
       ) {
         return;
       }
@@ -4129,13 +4124,10 @@ export class PaperAutopilot {
         requireManaged: false,
         computeNext: (latestDbPos) => {
           const latestSameDayExchMs = this.getEffectiveSameDayExchangeTsMs(latestDbPos, day);
-          const latestSameDayWsVol =
-            latestSameDayExchMs !== undefined &&
-            latestDbPos.lastWsVolume !== undefined &&
-            Number.isFinite(latestDbPos.lastWsVolume) &&
-            latestDbPos.lastWsVolume >= 0
-              ? latestDbPos.lastWsVolume
-              : undefined;
+          const latestSameDayConfirmedVol = this.getEffectiveSameDayConfirmedVolume(
+            latestDbPos,
+            day,
+          );
           if (
             latestSameDayExchMs !== undefined &&
             Number.isFinite(tick.time) &&
@@ -4144,10 +4136,11 @@ export class PaperAutopilot {
             return null;
           }
           if (
-            latestSameDayWsVol !== undefined &&
+            latestSameDayConfirmedVol !== undefined &&
+            tick.volume !== undefined &&
             Number.isFinite(tick.volume) &&
             tick.volume >= 0 &&
-            tick.volume < latestSameDayWsVol
+            tick.volume < latestSameDayConfirmedVol
           ) {
             return null;
           }
@@ -5134,7 +5127,10 @@ export class PaperAutopilot {
               // 미갱신 또는 거래량 감소 과거 REST 스냅샷으로 판정된 경우:
               // 실시간 하락 가격(latestPosBeforePlan.currentPrice)과 확인된 최대 거래량을 그대로 유지하고 손절 주문을 진행한다.
             } else if (recordNonDecreasingSameDayQuoteVolume(quote)) {
-              const refreshedByRest = applyNonDelayedRestQuoteToPosition(quote, expectedPosGen);
+              const refreshedByRest =
+                latestPosBeforePlan.currentPrice !== quote.price
+                  ? applyNonDelayedRestQuoteToPosition(quote, expectedPosGen)
+                  : null;
               if (refreshedByRest) {
                 effectivePosForSubmit = refreshedByRest;
                 mergeConfirmedObservationFromPos(refreshedByRest);

@@ -63,7 +63,12 @@ import {
   resolveEffectiveExchangeNotice,
 } from './kis.ts';
 import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
-import { AccountLeaseLostError, type AccountLeaseRecord } from './account-lease.ts';
+import {
+  AccountLeaseBusyError,
+  AccountLeaseConflictError,
+  AccountLeaseLostError,
+  type AccountLeaseRecord,
+} from './account-lease.ts';
 import {
   Store,
   type AutopilotRangeReconcileMeta,
@@ -4196,6 +4201,7 @@ export class PaperBroker {
       let rejectedByBroker=false;
       let rateLimitTriggered=false;
       let leaseLostError: AccountLeaseLostError | null = null;
+      let inflightDispatchStarted = false;
       try {
         const beforeDispatch = () => {
           assertLeaseOwnershipStillValid();
@@ -4232,7 +4238,6 @@ export class PaperBroker {
           if ((this.approval || this.contract?.policy) && (performance.now() - quoteReceived > quoteMs || Date.now() - Date.parse(quote.receivedAt) > quoteMs || Date.now() < Date.parse(quote.receivedAt))) throw new KisNotSent(`승인된 시세의 ${quoteMs / 1000}초 유효기간이 지났습니다.`);
           assertLeaseOwnershipStillValid();
         };
-        let inflightDispatchStarted = false;
         const startInflightDispatchFence = () => {
           if (!leaseGuard || inflightDispatchStarted) return;
           this.store.accountLease.beginInflightOrderDispatch(
@@ -4273,6 +4278,15 @@ export class PaperBroker {
           local.status = 'rejected';
           local.message = error.message;
           autopilot?.onLeaseLost?.(error.message);
+        } else if (
+          error instanceof AccountLeaseBusyError ||
+          (!inflightDispatchStarted && error instanceof AccountLeaseConflictError)
+        ) {
+          unsentPreSend = true;
+          definitelyUnsent = true;
+          local.notSent = true;
+          local.status = 'rejected';
+          local.message = error.message;
         } else {
           unsentPreSend=error instanceof KisNotSent;
           definitelyUnsent=unsentPreSend || error instanceof KisRejected;

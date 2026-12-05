@@ -55,6 +55,7 @@ import { MarketData } from '../server/market-data.ts';
 import { MarketDataSync } from '../server/market-sync.ts';
 import { makeServer } from '../server/http.ts';
 import {
+  AccountLeaseBusyError,
   AccountLeaseConflictError,
   AccountLeaseLostError,
   AccountLeaseManager,
@@ -8915,6 +8916,515 @@ test('61. [R11-3 / Major 3 r10-supervisor] 별도 SQLite 연결이 BEGIN IMMEDIA
         }
       }
       leaseLockDb?.close();
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// R12 최종 완봉 3건 격리 회귀 테스트 (62 ~ 64)
+// ============================================================================
+
+test('62. [R12-1 / Blocker 1 cross-feed] 기동 REST 80000원·누적 200(손절 77500) 확정 후 뒤늦은 WS 틱 77000원·누적 150 수신 시 원장 80000원·거래량 200 유지 및 매도 0건 차단 + 이후 WS 77000원·누적 210 수신 시 정상 10주 매도 1건 발주 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r12-1-cross-feed-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const { account } = prepareArmedSessionDbForRestart({
+      dbPath,
+      leaseDir,
+      optInProtectiveResume: true,
+      managedHoldings: [
+        { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+      ],
+    });
+
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '70000',
+        prpr: '80000',
+      },
+    ];
+    // 기동 REST 시세: 동일 거래일 80,000원 · 누적 거래량 200 (추적손절 유효 손절선 = 77,500원, lastConfirmedVolume = 200)
+    h.mockState.priceByCode['005930'] = {
+      price: '80000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+      volume: '200',
+    };
+
+    try {
+      const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+      await h.autopilot.flushQueue();
+      assert.equal(evalRes.resumed, true);
+
+      const wsSock = h.sockets.at(-1)!;
+      wsSock.emit('open');
+      wsSock.acknowledgeAll(['005930'], 'mock-hts');
+      await new Promise((r) => setTimeout(r, 30));
+      await h.autopilot.flushQueue();
+      assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+      const posAfterStartup = h.store.autopilotPosition(account, '005930');
+      assert.equal(posAfterStartup?.currentPrice, 80_000);
+      assert.equal(posAfterStartup?.highestPrice, 80_000);
+      assert.equal(posAfterStartup?.effectiveStopPrice, 77_500);
+      assert.equal(posAfterStartup?.lastConfirmedVolume, 200);
+      assert.equal(posAfterStartup?.lastWsVolume, undefined);
+
+      // 1) 뒤늦게 도착한 WS 틱: 77,000원(< 손절선 77,500원) · 누적 거래량 150(< 기동 REST 누적량 200)!
+      h.advanceTime(1_000);
+      h.mockState.priceByCode['005930'] = {
+        price: '77000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '200',
+      };
+      h.mockState.orderbookByCode['005930'] = makeOrderbook({
+        code: '005930',
+        ask1: 77_000,
+        bid1: 76_900,
+        tick: 100,
+        observedAt: new Date(h.getNow()).toISOString(),
+      });
+      wsSock.pushPriceTick('005930', 77_000, 150, '101501', TRADE_DAY_YMD);
+      await new Promise((r) => setTimeout(r, 60));
+      await h.autopilot.flushQueue();
+
+      const posAfterStaleWs = h.store.autopilotPosition(account, '005930');
+      assert.equal(
+        posAfterStaleWs?.currentPrice,
+        80_000,
+        'cross-feed: 기동 REST 확인 누적 거래량(200)보다 작은 뒤늦은 WS 틱(vol=150)으로 원장 가격이 77,000원으로 낮아지면 안 된다',
+      );
+      assert.equal(posAfterStaleWs?.highestPrice, 80_000);
+      assert.equal(posAfterStaleWs?.lastConfirmedVolume, 200);
+      assert.equal(
+        h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+        0,
+        'cross-feed: 과거 WS 틱(vol=150 < 200)에 의해 VTTC0011U 보호매도가 오발주되면 안 된다',
+      );
+
+      // 2) 대조군: 이후 최신 WS 틱 77,000원 · 누적 거래량 210(>= 200) 수신 -> 정상 10주 보호매도 1건 발주!
+      h.advanceTime(1_000);
+      h.mockState.priceByCode['005930'] = {
+        price: '77000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '210',
+      };
+      h.mockState.orderbookByCode['005930'] = makeOrderbook({
+        code: '005930',
+        ask1: 77_000,
+        bid1: 76_900,
+        tick: 100,
+        observedAt: new Date(h.getNow()).toISOString(),
+      });
+      wsSock.pushPriceTick('005930', 77_000, 210, '101502', TRADE_DAY_YMD);
+      await new Promise((r) => setTimeout(r, 80));
+      await h.autopilot.flushQueue();
+
+      const posAfterFreshWs = h.store.autopilotPosition(account, '005930');
+      assert.equal(posAfterFreshWs?.currentPrice, 77_000);
+      assert.equal(posAfterFreshWs?.lastConfirmedVolume, 210);
+      const sells = h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U');
+      assert.equal(
+        sells.length,
+        1,
+        '대조군: 누적 거래량이 210(>= 200)으로 전진한 최신 하락 WS 틱에서는 10주 보호매도 1건이 정상 발주되어야 한다',
+      );
+      assert.equal(sells[0]?.body.PDNO, '005930');
+      assert.equal(sells[0]?.body.ORD_QTY, '10');
+    } finally {
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('63. [R12-2 / Major 2 r11-begin-busy] 주문 예약 후 beforeSend(beginInflightOrderDispatch) 직전 Lease DB BEGIN IMMEDIATE 잠금 시 짧은 대기(<<500ms) 확정 미전송(notSent=true, status=rejected !== unknown) · transport 0건 · phase !== halted 유지 및 transport 후 네트워크 오류 unknown 대조군 검증', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r12-2-begin-busy-'));
+  try {
+    // ------------------------------------------------------------------------
+    // 케이스 1 (r11-begin-busy): 주문 예약 후 beforeSend 직전 Lease DB BEGIN IMMEDIATE 잠금 경합
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-1-begin-busy-not-sent');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      const { account } = prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+      };
+
+      let leaseLockDb = null as DatabaseSync | null;
+      let lockHeld = false;
+      let beginElapsedMs = Infinity;
+      let caughtBusyError: unknown = null;
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+        assert.equal(h.autopilot.snapshot().phase, 'protective_only');
+
+        leaseLockDb = new DatabaseSync(h.store.accountLease.leaseDbPath);
+        leaseLockDb.exec('PRAGMA busy_timeout = 0;');
+
+        const origBegin = h.store.accountLease.beginInflightOrderDispatch.bind(h.store.accountLease);
+        h.store.accountLease.beginInflightOrderDispatch = ((
+          ...args: Parameters<typeof origBegin>
+        ) => {
+          // 정확히 주문 예약 완료 후 · beforeSend 내부 beginInflightOrderDispatch 진입 직전에 별도 연결이 쓰기 잠금 획득!
+          if (!lockHeld && leaseLockDb) {
+            leaseLockDb.exec('BEGIN IMMEDIATE;');
+            lockHeld = true;
+          }
+          const tStart = performance.now();
+          try {
+            return origBegin(...args);
+          } catch (err) {
+            caughtBusyError = err;
+            throw err;
+          } finally {
+            beginElapsedMs = performance.now() - tStart;
+          }
+        }) as typeof h.store.accountLease.beginInflightOrderDispatch;
+
+        h.advanceTime(1_000);
+        h.mockState.priceByCode['005930'] = {
+          price: '66000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+        };
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 66_000,
+          bid1: 65_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+
+        const totalT0 = performance.now();
+        wsSock.pushPriceTick('005930', 66_000, 120, '101501', TRADE_DAY_YMD);
+        await h.autopilot.flushQueue();
+        const totalElapsedMs = performance.now() - totalT0;
+
+        t.diagnostic(
+          `r12-begin-busy-timing: beginElapsedMs=${beginElapsedMs.toFixed(2)}ms, totalElapsedMs=${totalElapsedMs.toFixed(2)}ms`,
+        );
+
+        assert.equal(lockHeld, true);
+        assert.ok(
+          caughtBusyError instanceof AccountLeaseBusyError && caughtBusyError.notSent === true,
+          'beginInflightOrderDispatch가 SQLITE_BUSY로 실패할 때 명시적 확정 미전송 AccountLeaseBusyError(notSent=true)를 던져야 한다',
+        );
+        assert.ok(
+          beginElapsedMs < 300 && totalElapsedMs < 500,
+          `5초 이벤트 루프 정지 없이 짧은 busy_timeout 내에 종결되어야 한다(실측 begin=${beginElapsedMs.toFixed(1)}ms, total=${totalElapsedMs.toFixed(1)}ms)`,
+        );
+        assert.equal(
+          h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+          0,
+          'beginInflightOrderDispatch 잠금 실패 시 브로커 transport 호출은 0건이어야 한다',
+        );
+
+        const allOrders = h.store.paperOrdersAll();
+        assert.equal(allOrders.length, 1);
+        const orderRow = allOrders[0]!;
+        assert.notEqual(
+          orderRow.status,
+          'unknown',
+          'transport 호출 전 잠금 실패 주문은 절대 unknown으로 남으면 안 된다',
+        );
+        assert.equal(orderRow.status, 'rejected');
+        assert.equal(orderRow.notSent, true);
+        assert.equal(orderRow.quotaRefunded, true);
+
+        const snapAfterBusy = h.autopilot.snapshot();
+        assert.notEqual(
+          snapAfterBusy.phase,
+          'halted',
+          '확정 미전송 잠금 실패로 Autopilot 세션이 phase=halted로 오정지되면 안 된다',
+        );
+        assert.equal(snapAfterBusy.phase, 'protective_only');
+        assert.equal(snapAfterBusy.armed, true);
+        assert.equal(snapAfterBusy.haltReason, null);
+        assert.equal(
+          h.store.autopilotDailyAttemptCount(account, TRADE_DAY_ISO, 'protective_exit'),
+          0,
+          '미전송 종결 시 일일 보호청산 시도 할당량과 예약 클레임이 환급·정리되어야 한다',
+        );
+      } finally {
+        if (leaseLockDb && lockHeld) {
+          try {
+            leaseLockDb.exec('ROLLBACK;');
+          } catch {
+            /* ignore */
+          }
+          lockHeld = false;
+        }
+        leaseLockDb?.close();
+        await h.closeAll();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 케이스 2 (대조군): beginInflightOrderDispatch 통과 이후 실제 transport 네트워크 예외 발생 시
+    //                   기존대로 status === 'unknown' 및 Autopilot phase === 'halted' 유지!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-2-after-transport-unknown');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+      };
+
+      let observedInflightInTransport = -1;
+      h.mockState.onBeforeOrderCashDispatch = async (trId) => {
+        if (trId === 'VTTC0011U') {
+          observedInflightInTransport =
+            h.store.accountLease.inspect(h.kis.accountFingerprint())?.inflightOrderCount ?? -1;
+          throw new TypeError('simulated transport network drop after dispatch');
+        }
+      };
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        h.advanceTime(1_000);
+        h.mockState.priceByCode['005930'] = {
+          price: '66000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+        };
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 66_000,
+          bid1: 65_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+
+        wsSock.pushPriceTick('005930', 66_000, 120, '101501', TRADE_DAY_YMD);
+        await h.autopilot.flushQueue();
+
+        assert.equal(observedInflightInTransport, 1);
+        const allOrders = h.store.paperOrdersAll();
+        assert.equal(allOrders.length, 1);
+        assert.equal(
+          allOrders[0]?.status,
+          'unknown',
+          '대조군: beginInflightOrderDispatch 통과 후 실제 transport 송신 중 발생한 예외는 기존대로 unknown으로 보존되어야 한다',
+        );
+        assert.notEqual(allOrders[0]?.notSent, true);
+        assert.equal(h.autopilot.snapshot().phase, 'halted');
+        assert.equal(h.autopilot.snapshot().haltReason, 'unknown_order');
+        assert.equal(
+          h.store.accountLease.inspect(h.kis.accountFingerprint())?.inflightOrderCount ?? 0,
+          0,
+        );
+      } finally {
+        await h.closeAll();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('64. [R12-3 / Major 3 end-busy] 영구 핸들 없는 일시 주문 송신 직후 Lease DB BEGIN IMMEDIATE 잠금으로 endInflightOrderDispatch·release 모두 실패해도 백그라운드 타이머가 유지되어 잠금 해제 후 inflight_order_count=0 차감·유휴 일시 행 삭제 및 경쟁 acquire 성공 검증', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r12-3-end-busy-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    mkdirSync(leaseDir, { recursive: true });
+
+    const pidA = process.pid + 95_001;
+    const pidB = process.pid + 95_002;
+    const h = createOpsHarness({
+      dbPath,
+      leaseDir,
+      initialNowMs: INTRADAY_MS,
+      leaseOptions: {
+        pid: pidA,
+        instanceId: 'r12-3-transient-A',
+        heartbeatIntervalMs: 80,
+        isProcessAlive: () => true,
+        getProcessStartTime: (p) => `start-${p}`,
+      },
+    });
+    const ownerB = new AccountLeaseManager(dbPath, {
+      leaseDir,
+      pid: pidB,
+      instanceId: 'r12-3-contender-B',
+      heartbeatIntervalMs: 80,
+      isProcessAlive: () => true,
+      getProcessStartTime: (p) => `start-${p}`,
+      now: () => h.getNow(),
+    });
+
+    h.mockState.priceByCode['005930'] = {
+      price: '70000',
+      lower: '49000',
+      upper: '91000',
+      tick: '100',
+    };
+
+    let leaseLockDb = null as DatabaseSync | null;
+    let lockHeld = false;
+
+    try {
+      const fp = h.kis.accountFingerprint();
+      // 영구 핸들이 전혀 없는 상태 확인
+      assert.equal(ownerB.inspect(fp), null);
+
+      leaseLockDb = new DatabaseSync(h.store.accountLease.leaseDbPath);
+      leaseLockDb.exec('PRAGMA busy_timeout = 0;');
+
+      let lockedAfterTransportSend = false;
+      h.mockState.onBeforeOrderCashDispatch = async (trId) => {
+        if (trId === 'VTTC0012U' && !lockedAfterTransportSend && leaseLockDb) {
+          // transport 송신 중 inflight_order_count === 1이 기록된 직후, endInflightOrderDispatch 및 release DELETE가 실행되기 전에 쓰기 잠금 획득!
+          const cur = ownerB.inspect(fp);
+          assert.equal(cur?.instanceId, 'r12-3-transient-A');
+          assert.equal(cur?.inflightOrderCount, 1);
+          leaseLockDb.exec('BEGIN IMMEDIATE;');
+          lockHeld = true;
+          lockedAfterTransportSend = true;
+        }
+      };
+
+      const submitStart = performance.now();
+      const submitted = await h.broker.submit({
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+      });
+      const submitElapsedMs = performance.now() - submitStart;
+      t.diagnostic(`r12-end-busy-submit-elapsed=${submitElapsedMs.toFixed(2)}ms`);
+
+      // 1) endInflightOrderDispatch 및 release DELETE가 모두 SQLITE_BUSY로 실패했음에도 주문 자체는 정상 accepted이며 5초 블로킹이 없어야 한다!
+      assert.equal(lockedAfterTransportSend, true);
+      assert.equal(submitted.status, 'accepted');
+      assert.ok(
+        submitElapsedMs < 400,
+        `endInflightOrderDispatch·release 잠금 경합 시에도 5초 블로킹 없이 반환되어야 한다(${submitElapsedMs.toFixed(1)}ms)`,
+      );
+
+      // 2) 잠금이 유지되는 동안에는 디스크에 아직 inflight_order_count === 1이 남아 있어 B의 acquire는 거절됨
+      const whileLocked = ownerB.inspect(fp);
+      assert.equal(whileLocked?.instanceId, 'r12-3-transient-A');
+      assert.equal(whileLocked?.inflightOrderCount, 1);
+
+      // 3) 쓰기 잠금 해제 -> 수동 refreshHeartbeats() 호출 없이도 살아 있는 백그라운드 타이머가 스스로 차감(1->0) 및 유휴 일시 행 DELETE를 완결해야 한다!
+      leaseLockDb.exec('ROLLBACK;');
+      lockHeld = false;
+
+      const waitCleanupStart = performance.now();
+      while (ownerB.inspect(fp) !== null && performance.now() - waitCleanupStart < 600) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const cleanupElapsedMs = performance.now() - waitCleanupStart;
+      t.diagnostic(`r12-end-busy-cleanup-elapsed=${cleanupElapsedMs.toFixed(2)}ms`);
+
+      assert.equal(
+        ownerB.inspect(fp),
+        null,
+        '잠금 해제 후 백그라운드 타이머에 의해 inflight_order_count가 0으로 차감되고 유휴 일시 Lease 행이 조건부 DELETE로 완전 정리되어야 한다',
+      );
+
+      // 4) 경쟁 인스턴스 B의 acquire()가 즉시 성공해야 한다!
+      const acquiredByB = ownerB.acquire(fp);
+      assert.equal(acquiredByB.instanceId, 'r12-3-contender-B');
+      assert.equal(acquiredByB.inflightOrderCount, 0);
+    } finally {
+      if (leaseLockDb && lockHeld) {
+        try {
+          leaseLockDb.exec('ROLLBACK;');
+        } catch {
+          /* ignore */
+        }
+      }
+      leaseLockDb?.close();
+      ownerB.close();
       await h.closeAll();
     }
   } finally {
