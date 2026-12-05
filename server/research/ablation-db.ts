@@ -1,22 +1,22 @@
 /**
- * Ablation 콜드 스타트 순수 읽기 전용 조회(R3-M1), 비차단 async SQLite 쓰기 재시도(R3-M2),
- * DB 파일 식별자(`dev`/`ino`)·심볼릭 링크·빈 파일 생성 차단 검증(R3-M3) 공통 헬퍼(`server/research/ablation-db.ts`).
+ * Ablation 콜드 스타트 순수 읽기 전용 조회(R4-M2), 비차단 async SQLite 쓰기 재시도(R4-m1),
+ * POSIX fcntl 잠금 보존 `lstatSync` + `?mode=rw` 검증(R4-B1) 및 종료 취소(`AbortSignal`, R4-M1) 공통 헬퍼(`server/research/ablation-db.ts`).
  * - `research-store.ts`를 수정하지 않고 파일 기반 `research.sqlite`에 대해:
- *   1) 콜드 스타트 `GET`: 사이드카 부재 시 `?immutable=1` 읽기 전용 URI로 `-wal`/`-shm` 생성 없이
- *      `0555` 읽기 전용 디렉터리에서도 조회하며, 읽기 직후 `stat`+사이드카 미존재 재검증 실패 시
- *      활성 WAL `readOnly: true`로 1회 안전 재시도한다.
- *   2) 파일 쓰기 재오픈: `O_RDWR | O_NOFOLLOW` + `fstatSync`로 미존재·심볼릭 링크·`dev`/`ino` 교체·
- *      물리 격리 대상 충돌을 선차단하고 `?mode=rw` URI로 빈 파일 생성을 원천 봉쇄한다.
- *   3) 잠금 경합 처리: `PRAGMA busy_timeout = 0` 즉시 try-lock + 이벤트 루프를 해방하는 async
- *      지수 백오프 재시도 루프를 사용하며 예산 소진 시 `503 DB_BUSY` + `Retry-After`를 반환한다.
+ *   1) 콜드 스타트 `GET`: 매 시도마다 `lstatSync`로 사이드카 부재 여부를 판정하고, 사이드카가 없으면
+ *      `?immutable=1` 읽기 전용 URI로 `-wal`/`-shm` 생성 없이(`0555` 디렉터리 포함) 조회한다.
+ *      읽기 중 변경 감지 시 제한 루프(기본 3회)로 사이드카 존재 여부를 재판정해 본체만 남았으면 다시
+ *      `?immutable=1`로 재시도하고, 실제 활성 사이드카가 있을 때만 일반 `readOnly: true`로 조회한다.
+ *      제한 횟수 내 안정 스냅샷 미확보 시 사이드카 생성 없이 `503 DB_SNAPSHOT_UNSTABLE` + `Retry-After`를 반환한다.
+ *   2) 파일 쓰기 재오픈: raw `fs.openSync`/`fs.closeSync`/`fstatSync`를 일절 호출하지 않아 같은 프로세스
+ *      기존 `DatabaseSync` 연결의 POSIX `fcntl` 커널 잠금을 100% 보존한다. `fs.lstatSync`로 미존재·
+ *      심볼릭 링크·`dev`/`ino` 교체·물리 격리 위반을 선차단하고 SQLite VFS(`?mode=rw`)만 사용한다.
+ *   3) 잠금 경합 처리: `PRAGMA busy_timeout = 0` 즉시 try-lock + `.unref()` 없는 abortable async
+ *      지수 백오프 재시도 루프를 사용하며, 예산 소진 시 `503 DB_BUSY` + `Retry-After`,
+ *      종료 `AbortSignal` 수신 시 즉시 타이머 해제 및 커밋/재시도 중단을 보장한다.
  */
 import {
-  closeSync,
-  constants,
   existsSync,
-  fstatSync,
   lstatSync,
-  openSync,
   readdirSync,
   readFileSync,
 } from 'node:fs';
@@ -40,6 +40,8 @@ export const DEFAULT_DB_BUSY_RETRY_BUDGET_MS = 1_500;
 export const DEFAULT_DB_BUSY_INITIAL_BACKOFF_MS = 10;
 export const DEFAULT_DB_BUSY_MAX_BACKOFF_MS = 120;
 export const DEFAULT_DB_BUSY_RETRY_AFTER_SEC = 2;
+export const DEFAULT_COLD_IMMUTABLE_MAX_ATTEMPTS = 3;
+export const DEFAULT_COLD_READ_RETRY_AFTER_SEC = 1;
 
 export interface DbFileIdentity {
   readonly absPath: string;
@@ -83,10 +85,52 @@ function parseJsonOrNull<T>(raw: unknown): T | null {
   }
 }
 
-function sleepAsync(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, Math.max(0, ms));
-    timer.unref?.();
+function throwIfWriteAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new ResearchHttpError(
+      503,
+      'SERVICE_CLOSING',
+      '연구 서비스가 종료 중이어서 DB 쓰기를 중단했습니다.',
+    );
+  }
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      new ResearchHttpError(
+        503,
+        'SERVICE_CLOSING',
+        '연구 서비스가 종료 중이어서 DB 쓰기 재시도를 중단했습니다.',
+      ),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(
+        new ResearchHttpError(
+          503,
+          'SERVICE_CLOSING',
+          '연구 서비스가 종료 중이어서 DB 쓰기 재시도를 중단했습니다.',
+        ),
+      );
+    };
+    // 호출자가 await하는 제한 재시도 타이머이므로 .unref()를 호출하지 않고(독립 프로세스 exit 13 방지)
+    // 정상 완료·abort 모두에서 clearTimeout으로 명시 정리한다.
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -174,7 +218,9 @@ export function assertDbAndSidecarsSafe(absPath: string, workspaceDbPath?: strin
 }
 
 /**
- * `O_RDWR | O_NOFOLLOW` + `fstatSync`로 쓰기 재오픈 직전 파일 존재·비심볼릭·`dev`/`ino` 일치·물리 격리를 검증한다.
+ * raw `openSync`/`closeSync` 없이 `lstatSync`만으로 쓰기 재오픈 직전 파일 존재·비심볼릭·`dev`/`ino` 일치·물리 격리를 검증한다.
+ * - Linux POSIX `fcntl` 잠금은 같은 프로세스의 임의 FD `close()`에 의해 모두 해제되므로(SQLite §2.2),
+ *   DB 본체와 사이드카에 대해 raw FD open/close를 절대 수행하지 않고 SQLite 자체 VFS(`?mode=rw`)에 위임한다.
  * - 파일이 삭제된 경우 빈 파일을 절대 생성하지 않고 `DB_FILE_MISSING`으로 즉시 거절한다.
  */
 export function verifyDbFileForWriteOpen(params: {
@@ -185,66 +231,42 @@ export function verifyDbFileForWriteOpen(params: {
   const { absPath, workspaceDbPath, expectedIdentity } = params;
   assertDbAndSidecarsSafe(absPath, workspaceDbPath);
 
-  const openFlags = constants.O_RDWR | (constants.O_NOFOLLOW ?? 0);
-  let fd: number;
-  try {
-    fd = openSync(absPath, openFlags);
-  } catch (err) {
-    const code = (err as { code?: unknown })?.code;
-    if (code === 'ENOENT') {
-      throw new ResearchHttpError(
-        409,
-        'DB_FILE_MISSING',
-        '연구 DB 파일이 존재하지 않아 쓰기 재오픈을 중단했습니다.',
-      );
-    }
-    if (code === 'ELOOP') {
-      throw new ResearchHttpError(
-        409,
-        'INVALID_DB_PATH',
-        '심볼릭 링크 경로로는 연구 DB를 열 수 없습니다.',
-      );
-    }
+  const st = lstatSync(absPath, { throwIfNoEntry: false });
+  if (!st) {
     throw new ResearchHttpError(
-      500,
-      'DB_OPEN_FAILED',
-      `연구 DB 파일 검증 열기에 실패했습니다: ${err instanceof Error ? err.message : String(err)}`,
+      409,
+      'DB_FILE_MISSING',
+      '연구 DB 파일이 존재하지 않아 쓰기 재오픈을 중단했습니다.',
     );
   }
-
-  try {
-    const fst = fstatSync(fd);
-    if (!fst.isFile()) {
-      throw new ResearchHttpError(
-        409,
-        'INVALID_DB_PATH',
-        '연구 DB 경로가 정규 파일이 아닙니다.',
-      );
-    }
-    if (
-      expectedIdentity !== null &&
-      (fst.dev !== expectedIdentity.dev || fst.ino !== expectedIdentity.ino)
-    ) {
-      throw new ResearchHttpError(
-        409,
-        'DB_IDENTITY_MISMATCH',
-        '연구 DB 파일 식별자(dev/ino)가 초기 기준과 불일치하여 쓰기를 거부했습니다.',
-      );
-    }
-    if (workspaceDbPath && workspaceDbPath.trim() !== ':memory:') {
-      const wsStat = lstatSync(path.resolve(workspaceDbPath.trim()), { throwIfNoEntry: false });
-      if (wsStat && wsStat.dev === fst.dev && wsStat.ino === fst.ino) {
-        throw new ResearchHttpError(
-          409,
-          'FORBIDDEN_SHARED_WORKSPACE_DB',
-          '연구 DB 파일이 운영 workspace DB와 동일한 inode를 가리킵니다.',
-        );
-      }
-    }
-    return { absPath, dev: fst.dev, ino: fst.ino };
-  } finally {
-    closeSync(fd);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new ResearchHttpError(
+      409,
+      'INVALID_DB_PATH',
+      '심볼릭 링크이거나 정규 파일이 아닌 경로로는 연구 DB를 열 수 없습니다.',
+    );
   }
+  if (
+    expectedIdentity !== null &&
+    (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)
+  ) {
+    throw new ResearchHttpError(
+      409,
+      'DB_IDENTITY_MISMATCH',
+      '연구 DB 파일 식별자(dev/ino)가 초기 기준과 불일치하여 쓰기를 거부했습니다.',
+    );
+  }
+  if (workspaceDbPath && workspaceDbPath.trim() !== ':memory:') {
+    const wsStat = lstatSync(path.resolve(workspaceDbPath.trim()), { throwIfNoEntry: false });
+    if (wsStat && wsStat.dev === st.dev && wsStat.ino === st.ino) {
+      throw new ResearchHttpError(
+        409,
+        'FORBIDDEN_SHARED_WORKSPACE_DB',
+        '연구 DB 파일이 운영 workspace DB와 동일한 inode를 가리킵니다.',
+      );
+    }
+  }
+  return { absPath, dev: st.dev, ino: st.ino };
 }
 
 /**
@@ -274,10 +296,10 @@ function assertPathMatchesVerifiedIdentity(
 
 /**
  * 파일 기반 `research.sqlite`에 대해:
- * 1) `O_NOFOLLOW`·`dev`/`ino`·물리 격리 검증 및 `?mode=rw`(빈 파일 생성 차단) 오픈,
+ * 1) raw FD open/close 없이 `lstatSync`·`dev`/`ino`·물리 격리 검증 및 SQLite VFS `?mode=rw`(빈 파일 생성 차단) 오픈,
  * 2) `PRAGMA busy_timeout = 0` 즉시 try-lock `BEGIN IMMEDIATE`,
  * 3) 잠금 경합(`SQLITE_BUSY`/`SQLITE_LOCKED`) 시 커넥션을 닫고 이벤트 루프에 제어를 돌려주는
- *    async 지수 백오프 재시도(예산 소진 시 `503 DB_BUSY` + `Retry-After`)
+ *    abortable async 지수 백오프 재시도(예산 소진 시 `503 DB_BUSY` + `Retry-After`, 종료 `signal` 시 즉시 중단)
  * 를 일관 수행한다.
  */
 export async function runVerifiedImmediateWriteTx<T>(params: {
@@ -285,6 +307,7 @@ export async function runVerifiedImmediateWriteTx<T>(params: {
   workspaceDbPath?: string;
   expectedIdentity: DbFileIdentity | null;
   retry?: AsyncDbWriteRetryOptions;
+  signal?: AbortSignal;
   execute: (db: DatabaseSync) => { commit: boolean; value: T };
 }): Promise<T> {
   const absPath = path.resolve(params.dbPath.trim());
@@ -309,6 +332,8 @@ export async function runVerifiedImmediateWriteTx<T>(params: {
   let backoffMs = initialBackoffMs;
 
   while (true) {
+    throwIfWriteAborted(params.signal);
+
     const verified = verifyDbFileForWriteOpen({
       absPath,
       workspaceDbPath: params.workspaceDbPath,
@@ -319,15 +344,39 @@ export async function runVerifiedImmediateWriteTx<T>(params: {
     let db: DatabaseSync | null = null;
     let txStarted = false;
     try {
-      db = new DatabaseSync(rwUri);
+      throwIfWriteAborted(params.signal);
+      try {
+        db = new DatabaseSync(rwUri);
+      } catch (openErr) {
+        const afterOpenStat = lstatSync(absPath, { throwIfNoEntry: false });
+        if (!afterOpenStat) {
+          throw new ResearchHttpError(
+            409,
+            'DB_FILE_MISSING',
+            '연구 DB 파일이 존재하지 않아 쓰기 재오픈을 중단했습니다.',
+          );
+        }
+        if (afterOpenStat.isSymbolicLink() || !afterOpenStat.isFile()) {
+          throw new ResearchHttpError(
+            409,
+            'INVALID_DB_PATH',
+            '심볼릭 링크이거나 정규 파일이 아닌 경로로는 연구 DB를 열 수 없습니다.',
+          );
+        }
+        throw openErr;
+      }
+
       db.exec('PRAGMA busy_timeout = 0;');
       db.exec('PRAGMA foreign_keys = ON;');
+      throwIfWriteAborted(params.signal);
       db.exec('BEGIN IMMEDIATE;');
       txStarted = true;
 
+      throwIfWriteAborted(params.signal);
       assertPathMatchesVerifiedIdentity(absPath, verified, params.workspaceDbPath);
 
       const outcome = params.execute(db);
+      throwIfWriteAborted(params.signal);
       if (outcome.commit) {
         db.exec('COMMIT;');
         txStarted = false;
@@ -355,6 +404,7 @@ export async function runVerifiedImmediateWriteTx<T>(params: {
           }
           db = null;
         }
+        throwIfWriteAborted(params.signal);
         const remainingMs = deadlineMs - Date.now();
         if (remainingMs <= 0) {
           throw new ResearchHttpError(
@@ -368,7 +418,7 @@ export async function runVerifiedImmediateWriteTx<T>(params: {
         const jitter = Math.floor(Math.random() * jitterMax);
         const waitMs = Math.min(remainingMs, backoffMs + jitter);
         backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
-        await sleepAsync(waitMs);
+        await sleepAbortable(waitMs, params.signal);
         continue;
       }
 
@@ -489,42 +539,63 @@ function queryGenomeAblationFromReadOnlyDb(
 }
 
 function areSidecarsAbsent(absPath: string): boolean {
-  return (
-    !existsSync(`${absPath}-wal`) &&
-    !existsSync(`${absPath}-shm`) &&
-    !existsSync(`${absPath}-journal`)
-  );
+  for (const suffix of DB_SIDECAR_SUFFIXES) {
+    if (lstatSync(`${absPath}${suffix}`, { throwIfNoEntry: false }) !== undefined) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
  * 미초기화 lazy mount에서 `GET /api/research/ablation/:genomeId`를 DB 쓰기·생성·복구·사이드카 생성 0건으로 조회한다.
- * - 사이드카(`-wal`/`-shm`/`-journal`)가 없는 정상 종료 WAL DB는 `?immutable=1` URI로 열어
- *   쓰기 가능 디렉터리와 `0555` 읽기 전용 디렉터리 모두에서 사이드카를 전혀 생성하지 않고 조회한다.
- * - 조회 직후 `stat` + 사이드카 부재를 재검증해, 도중 writer가 DB를 변경했으면 결과를 폐기하고
- *   활성 WAL `readOnly: true` 조회로 1회 안전 재시도한다.
+ * - 매 시도마다 `lstatSync`로 `-wal`/`-shm`/`-journal` 사이드카 부재 여부를 판정한다.
+ * - 사이드카가 없는 정상 종료 WAL DB는 `?immutable=1` URI로 열어 쓰기 가능 디렉터리와 `0555` 읽기 전용 디렉터리
+ *   모두에서 사이드카를 전혀 생성하지 않고 조회한다.
+ * - 읽기 직후 나노초 `lstatSync` + 사이드카 부재를 재검증하고, 변경이 감지되면 제한 루프(기본 3회) 내에서
+ *   사이드카 상태를 재판정한다: 본체만 남았으면 다시 `?immutable=1`로 재시도(`-wal`/`-shm` 생성 0건),
+ *   실제 활성 사이드카가 있을 때만 일반 `readOnly: true`로 조회한다.
+ * - 제한 횟수 내 안정 스냅샷을 얻지 못하면 사이드카를 만들지 않고 `503 DB_SNAPSHOT_UNSTABLE` + `Retry-After`를 던진다.
  */
 export function lookupGenomeAblationColdReadOnly(params: {
   researchDbPath: string;
   workspaceDbPath?: string;
   genomeId: string;
   seedsDir?: string;
+  maxAttempts?: number;
+  afterImmutableReadHook?: (attempt: number) => void;
 }): ColdAblationLookupResult {
   const trimmedPath = params.researchDbPath.trim();
   const isFileDb = trimmedPath !== ':memory:';
+  const maxAttempts = Math.max(
+    1,
+    Math.floor(params.maxAttempts ?? DEFAULT_COLD_IMMUTABLE_MAX_ATTEMPTS),
+  );
 
   if (isFileDb) {
     const absPath = path.resolve(trimmedPath);
-    assertDbAndSidecarsSafe(absPath, params.workspaceDbPath);
 
-    const beforeStat = lstatSync(absPath, { throwIfNoEntry: false });
-    if (beforeStat) {
-      const sidecarFreeBefore = areSidecarsAbsent(absPath);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      assertDbAndSidecarsSafe(absPath, params.workspaceDbPath);
 
-      if (sidecarFreeBefore) {
+      const beforeStat = lstatSync(absPath, { throwIfNoEntry: false, bigint: true });
+      if (!beforeStat) {
+        break;
+      }
+
+      if (areSidecarsAbsent(absPath)) {
         const immutableUri = `${pathToFileURL(absPath).href}?immutable=1`;
-        const immRes = queryGenomeAblationFromReadOnlyDb(immutableUri, params.genomeId);
+        let immRes: { tableExists: boolean; lookup: ColdAblationLookupResult } | null = null;
+        let readErr: unknown = null;
+        try {
+          immRes = queryGenomeAblationFromReadOnlyDb(immutableUri, params.genomeId);
+        } catch (err) {
+          readErr = err;
+        }
 
-        const afterStat = lstatSync(absPath, { throwIfNoEntry: false });
+        params.afterImmutableReadHook?.(attempt);
+
+        const afterStat = lstatSync(absPath, { throwIfNoEntry: false, bigint: true });
         const sidecarFreeAfter = areSidecarsAbsent(absPath);
         const unchanged =
           afterStat !== undefined &&
@@ -533,30 +604,57 @@ export function lookupGenomeAblationColdReadOnly(params: {
           afterStat.dev === beforeStat.dev &&
           afterStat.ino === beforeStat.ino &&
           afterStat.size === beforeStat.size &&
-          afterStat.mtimeMs === beforeStat.mtimeMs &&
+          afterStat.mtimeNs === beforeStat.mtimeNs &&
+          afterStat.ctimeNs === beforeStat.ctimeNs &&
           sidecarFreeAfter;
 
-        if (unchanged) {
+        if (readErr !== null) {
+          if (unchanged) {
+            throw readErr;
+          }
+          // 동시 변경으로 인한 immutable 읽기 실패 → 아래 재판정/재시도 흐름으로 수렴
+        } else if (unchanged && immRes !== null) {
           if (immRes.tableExists) {
             return immRes.lookup;
           }
           // 빈 파일 등 테이블 미생성 시 시드 메타 폴백
-        } else {
-          // 읽는 도중 writer가 DB를 변경하거나 사이드카를 생성함 → 결과 폐기 후 활성 WAL 1회 안전 재시도
-          assertDbAndSidecarsSafe(absPath, params.workspaceDbPath);
-          if (existsSync(absPath)) {
+          break;
+        }
+
+        if (attempt < maxAttempts) {
+          continue;
+        }
+
+        // 최종 회차에서도 변경됨: 실제 활성 사이드카가 생긴 경우에만 일반 readOnly: true로 1회 조회
+        assertDbAndSidecarsSafe(absPath, params.workspaceDbPath);
+        if (!areSidecarsAbsent(absPath)) {
+          const finalStat = lstatSync(absPath, { throwIfNoEntry: false });
+          if (finalStat && !finalStat.isSymbolicLink() && finalStat.isFile()) {
             const activeRes = queryGenomeAblationFromReadOnlyDb(absPath, params.genomeId);
             if (activeRes.tableExists) {
               return activeRes.lookup;
             }
           }
+          break;
         }
+
+        // 사이드카가 없는 상태에서 연속 변경됨 → 사이드카 생성 없이 재시도 가능한 503 + Retry-After 반환
+        throw new ResearchHttpError(
+          503,
+          'DB_SNAPSHOT_UNSTABLE',
+          '연구 DB 스냅샷이 동시 변경되어 일관된 콜드 읽기 결과를 얻지 못했습니다. 잠시 후 다시 시도하세요.',
+          {
+            retryAfterSec: DEFAULT_COLD_READ_RETRY_AFTER_SEC,
+            attempts: maxAttempts,
+          },
+        );
       } else {
-        // 이미 `-wal`/`-shm`이 존재하는 활성 WAL DB: 최신 커밋까지 일반 readOnly 조회
+        // 이미 `-wal`/`-shm`/`-journal`이 존재하는 실제 활성 DB: 최신 커밋까지 일반 readOnly 조회
         const activeRes = queryGenomeAblationFromReadOnlyDb(absPath, params.genomeId);
         if (activeRes.tableExists) {
           return activeRes.lookup;
         }
+        break;
       }
     }
   }
@@ -584,9 +682,10 @@ export async function saveGenomeAblationAtomicCas(params: {
   ablation: AblationReport;
   expectedIdentity?: DbFileIdentity | null;
   retry?: AsyncDbWriteRetryOptions;
+  signal?: AbortSignal;
   beforeCommitHook?: (genomeId: string) => void | Promise<void>;
 }): Promise<AtomicAblationCasResult> {
-  if (params.store.isClosed()) {
+  if (params.store.isClosed() || params.signal?.aborted) {
     return { persisted: false, existingAblation: null };
   }
 
@@ -594,7 +693,7 @@ export async function saveGenomeAblationAtomicCas(params: {
     await params.beforeCommitHook(params.genomeId);
   }
 
-  if (params.store.isClosed()) {
+  if (params.store.isClosed() || params.signal?.aborted) {
     return { persisted: false, existingAblation: null };
   }
 
@@ -602,6 +701,9 @@ export async function saveGenomeAblationAtomicCas(params: {
   if (dbPath === ':memory:') {
     const latest = params.store.getGenome(params.genomeId);
     if (latest !== null && latest.ablation === null) {
+      if (params.store.isClosed() || params.signal?.aborted) {
+        return { persisted: false, existingAblation: null };
+      }
       params.store.saveGenomeAblation(params.genomeId, params.ablation);
       return { persisted: true, existingAblation: null };
     }
@@ -618,7 +720,14 @@ export async function saveGenomeAblationAtomicCas(params: {
     workspaceDbPath: params.store.workspaceDbPath,
     expectedIdentity,
     retry: params.retry,
+    signal: params.signal,
     execute: (db) => {
+      if (params.store.isClosed() || params.signal?.aborted) {
+        return {
+          commit: false,
+          value: { persisted: false, existingAblation: null },
+        };
+      }
       const now = new Date().toISOString();
       const updateResult = db
         .prepare(

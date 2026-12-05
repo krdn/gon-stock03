@@ -59,6 +59,7 @@ const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'dbWriteRetry',
   'expectedDbIdentity',
   'onPrepareDataset',
+  'signal',
 ]);
 
 function assertPromotionNotHalted(getRiskHalted: (barIndex?: number) => unknown): void {
@@ -149,6 +150,8 @@ export interface CreateCandidateOptions {
   expectedDbIdentity?: DbFileIdentity | null;
   /** 테스트·관측용: 데이터셋 로드/슬라이스 준비 직전 콜백(admission 전 미호출 검증용). */
   onPrepareDataset?: () => void;
+  /** 서비스 종료 시 비동기 쓰기 재시도·커밋을 즉시 중단하기 위한 AbortSignal. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -474,8 +477,19 @@ export async function evaluateAndCreateCandidate(
   // 워커 평가 완료 후 저장 시점의 최신 누적 시행 수(totalTrials) 검증 및 원자적 영속화
   // - totalTrials가 평가 시작 시점보다 증가했다면 오래된 스냅샷을 절대 저장하지 않고 최신 값으로 DSR·판정을 재평가한다.
   // - 파일 기반 DB는 `BEGIN IMMEDIATE` 쓰기 잠금 하에 `SELECT COUNT(*) FROM research_trials`와 `INSERT`를 원자적으로 결합한다.
+  const throwIfClosing = (): void => {
+    if (options.signal?.aborted || options.store.isClosed()) {
+      throw new ResearchHttpError(
+        503,
+        'SERVICE_CLOSING',
+        '연구 서비스가 종료 중이어서 승격 후보 저장을 중단했습니다.',
+      );
+    }
+  };
+
   let lastObservedTrials = initialTotalTrials;
   for (let attempt = 0; attempt <= MAX_TRIAL_DRIFT_RETRIES; attempt++) {
+    throwIfClosing();
     // 2차 Fail-Closed 위험 정지 재검사 (DB 저장 직전)
     assertPromotionNotHalted(options.getRiskHalted);
 
@@ -492,8 +506,11 @@ export async function evaluateAndCreateCandidate(
       await options.beforePersistHook(attempt);
     }
 
+    throwIfClosing();
+
     const dbPath = options.store.researchDbPath;
     if (dbPath === ':memory:') {
+      throwIfClosing();
       assertPromotionNotHalted(options.getRiskHalted);
       const verifiedTrials = options.store.countCumulativeTrials();
       if (Math.max(nBudget, verifiedTrials) !== effectiveNCumulative) {
@@ -515,7 +532,9 @@ export async function evaluateAndCreateCandidate(
       workspaceDbPath: options.store.workspaceDbPath,
       expectedIdentity,
       retry: options.dbWriteRetry,
+      signal: options.signal,
       execute: (db) => {
+        throwIfClosing();
         // 쓰기 잠금 획득 후 최종 HALT 재검사 및 누적 시행 수 원자적 검증
         assertPromotionNotHalted(options.getRiskHalted);
         const lockedRow = db
@@ -556,6 +575,7 @@ export async function evaluateAndCreateCandidate(
       continue;
     }
 
+    throwIfClosing();
     return options.store.getCandidate(candidate.id)!;
   }
 

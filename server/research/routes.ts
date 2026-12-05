@@ -160,6 +160,8 @@ export interface ResearchMountOptions {
   dbWriteRetry?: AsyncDbWriteRetryOptions;
   /** 테스트·관측용: Ablation 슬라이스 준비 직전 콜백(admission 전 미호출 검증용). */
   onAblationPrepareSlice?: (genomeId: string) => void;
+  /** 테스트·관측용: 콜드 `GET /api/research/ablation/:genomeId` immutable 읽기 직후 훅. */
+  afterColdAblationImmutableRead?: (attempt: number) => void;
   eagerInit?: boolean;
 }
 
@@ -169,6 +171,9 @@ export interface ResearchServiceInstance {
   readonly arena: ArenaEngine;
   readonly computePool: ResearchComputePool;
   readonly ablationJobs: Map<string, AblationJobEntry>;
+  readonly shutdownSignal: AbortSignal;
+  isClosed(): boolean;
+  trackPendingSave<T>(promise: Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -392,6 +397,21 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
   });
 
   const ablationJobs = new Map<string, AblationJobEntry>();
+  const shutdownController = new AbortController();
+  const pendingSaves = new Set<Promise<unknown>>();
+  let closed = false;
+
+  const trackPendingSave = <T>(promise: Promise<T>): Promise<T> => {
+    const tracked = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    pendingSaves.add(tracked);
+    void tracked.finally(() => {
+      pendingSaves.delete(tracked);
+    });
+    return promise;
+  };
 
   let closePromise: Promise<void> | null = null;
 
@@ -401,13 +421,23 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     arena,
     computePool,
     ablationJobs,
+    shutdownSignal: shutdownController.signal,
+    isClosed(): boolean {
+      return closed || shutdownController.signal.aborted;
+    },
+    trackPendingSave,
     close(): Promise<void> {
       if (!closePromise) {
         closePromise = (async () => {
+          closed = true;
+          shutdownController.abort();
           ablationJobs.clear();
           await runner.dispose();
           await arena.dispose();
           await computePool.dispose();
+          while (pendingSaves.size > 0) {
+            await Promise.allSettled(Array.from(pendingSaves));
+          }
           store.close();
         })();
       }
@@ -696,6 +726,7 @@ export function createResearchMount(
             workspaceDbPath: wsPath,
             genomeId,
             seedsDir: mergedOptions.seedsDir,
+            afterImmutableReadHook: mergedOptions.afterColdAblationImmutableRead,
           });
           if (!coldLookup.found) {
             throw new ResearchHttpError(
@@ -938,15 +969,18 @@ export function createResearchMount(
               new Set(['genomeId']),
               'POST /runs/:id/candidates',
             );
-            const candidate = await evaluateAndCreateCandidate({
-              store: svc.store,
-              getRiskHalted,
-              getWorkspaceDbPath,
-              runId,
-              genomeId: body.genomeId,
-              computePool: svc.computePool,
-              dbWriteRetry: mergedOptions.dbWriteRetry,
-            });
+            const candidate = await svc.trackPendingSave(
+              evaluateAndCreateCandidate({
+                store: svc.store,
+                getRiskHalted,
+                getWorkspaceDbPath,
+                runId,
+                genomeId: body.genomeId,
+                computePool: svc.computePool,
+                dbWriteRetry: mergedOptions.dbWriteRetry,
+                signal: svc.shutdownSignal,
+              }),
+            );
             sendJson(res, 200, { candidate });
             return;
           }
@@ -1141,29 +1175,38 @@ export function createResearchMount(
             updatedAt: Date.now(),
           });
 
-          void submitted.promise
+          const ablationSaveFlow = submitted.promise
             .then(async (computed) => {
-              // 메인 스레드 전용 비차단 async SQL CAS (`PRAGMA busy_timeout = 0` + `BEGIN IMMEDIATE` + `WHERE ablation_json IS NULL`)
-              if (!svc.store.isClosed()) {
-                const casResult = await saveGenomeAblationAtomicCas({
-                  store: svc.store,
-                  genomeId: rec.genomeId,
-                  ablation: computed.ablation,
-                  expectedIdentity: getStoreDbIdentity(svc.store),
-                  retry: mergedOptions.dbWriteRetry,
-                  beforeCommitHook: mergedOptions.beforeAblationCasCommit,
-                });
-                mergedOptions.onAblationCasResult?.({
-                  genomeId: rec.genomeId,
-                  ...casResult,
-                });
+              // 서비스 종료 시 커밋·결과 콜백 모두 즉시 차단
+              if (svc.isClosed() || svc.shutdownSignal.aborted || svc.store.isClosed()) {
+                return;
               }
+              // 메인 스레드 전용 비차단 async SQL CAS (`PRAGMA busy_timeout = 0` + `BEGIN IMMEDIATE` + `WHERE ablation_json IS NULL`)
+              const casResult = await saveGenomeAblationAtomicCas({
+                store: svc.store,
+                genomeId: rec.genomeId,
+                ablation: computed.ablation,
+                expectedIdentity: getStoreDbIdentity(svc.store),
+                retry: mergedOptions.dbWriteRetry,
+                signal: svc.shutdownSignal,
+                beforeCommitHook: mergedOptions.beforeAblationCasCommit,
+              });
+              if (svc.isClosed() || svc.shutdownSignal.aborted || svc.store.isClosed()) {
+                return;
+              }
+              mergedOptions.onAblationCasResult?.({
+                genomeId: rec.genomeId,
+                ...casResult,
+              });
               // changes === 1(신규 저장) 및 changes === 0(타 커넥션 선행 커밋 승계) 모두 정상 완료로 정리
               if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
                 svc.ablationJobs.delete(rec.genomeId);
               }
             })
             .catch((err: unknown) => {
+              if (svc.isClosed() || svc.shutdownSignal.aborted) {
+                return;
+              }
               // 워커 예외·타임아웃·OOM 비정상 종료·큐 타임아웃·DB_BUSY·DB 식별자 불일치 시 DB 부분 쓰기 0건 및 failed 전이
               if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
                 const errorCode =
@@ -1183,6 +1226,7 @@ export function createResearchMount(
                 pruneFailedAblationJobs(svc.ablationJobs);
               }
             });
+          void svc.trackPendingSave(ablationSaveFlow);
 
           sendJson(res, 202, {
             status: 'running',
