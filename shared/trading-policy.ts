@@ -3,7 +3,6 @@ import { z } from 'zod';
 import {
   isoDay,
   isOfficialKrxNoticeUrl,
-  needsSessionNotice,
   OFFICIAL_KRX_NOTICE_HOST_PATTERN,
   resolveConfirmedKrxHours,
   resolveSessionNotice,
@@ -82,16 +81,27 @@ export function afterCloseBuffer(day: string, now: number, notice?: ExchangeNoti
   const iso = isoDay(day.trim());
   return now >= Date.parse(iso + 'T' + confirmed.close + ':00+09:00') + 600000;
 }
-// 1단계에서는 KST 주말만 차단하며 평일 공휴일은 차단하지 않는다(단, 공지 미확정 필수 특수일은 Fail-Closed).
+/**
+ * 지정 일자(`YYYY-MM-DD`)가 한국 표준시(KST) 기준 주말(토·일)인지 판정한다.
+ * @param date `YYYY-MM-DD` 날짜 문자열
+ */
 export function isKstWeekend(date: string) {
   const day = new Date(date + 'T12:00:00+09:00').getUTCDay();
   return day === 0 || day === 6;
 }
+
+/**
+ * 지정 일자의 확정된 KRX 정규장 시각(`resolveConfirmedKrxHours`)과 설정 실행 시간창의 교집합(KST epoch ms)을 반환한다.
+ * - 주말, 평일 KRX 휴장일(설·추석·공휴일·연말휴장일), 공식 공지 미확정 특수 개장일, 달력 스냅샷 미검증 연도(2026~2027 외),
+ *   비정상 날짜 및 교집합이 비어 있는 경우 모두 Fail-Closed로 `null`을 반환한다.
+ * @param date `YYYY-MM-DD` 또는 `YYYYMMDD` 날짜 문자열
+ * @param window 사용자 설정 실행 시간창(`{ open, close }`, `HH:MM`)
+ * @param notice 선택적 KRX 특별 개장일 공식 공지
+ */
 export function sessionBounds(date: string, window: { open: string; close: string }, notice?: ExchangeNotice) {
   const iso = isoDay(date.trim());
-  if (isKstWeekend(iso)) return null;
-  if (needsSessionNotice(iso) && !resolveSessionNotice(iso, notice)) return null;
-  const official = krxHours(iso, notice);
+  const official = resolveConfirmedKrxHours(iso, notice);
+  if (!official) return null;
   const open = window.open > official.open ? window.open : official.open;
   const close = window.close < official.close ? window.close : official.close;
   if (open >= close) return null;

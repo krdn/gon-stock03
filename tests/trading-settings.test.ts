@@ -12,7 +12,9 @@ import { join } from 'node:path';
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
 import { PaperBroker, preparedApprovalSchema, type PaperApproval } from '../server/paper.ts';
-import { defaultOncePolicy } from '../shared/trading-policy.ts';
+import { defaultOncePolicy, defaultStrategyPolicy } from '../shared/trading-policy.ts';
+import { initialState } from '../shared/fixtures.ts';
+import { evaluateOncePreflight, evaluateStrategyPreflight } from '../src/pages/trading-settings-helpers.ts';
 import { makeServer } from '../server/http.ts';
 import { orderHistory } from '../server/order-history.ts';
 import { activeTerms, fixTradingDraft, readPreparedRun, saveTradingDraft } from '../server/trading-plans.ts';
@@ -53,9 +55,10 @@ function fixture() {
     },
   };
 }
+// 2028 KRX 달력 갱신 시 함께 상향 필요 (2026~2027 공식 스냅샷의 확정 운영 거래일)
 const onceDraft: TradingTerms = {
   kind: 'once',
-  date: '2099-01-05',
+  date: '2027-12-30',
   code: '005930',
   orderType: 'limit',
   maxQty: 5,
@@ -63,12 +66,13 @@ const onceDraft: TradingTerms = {
   cancelProbe: true,
   allowExistingHolding: true,
 };
+// 2028 KRX 달력 갱신 시 함께 상향 필요 (2026~2027 공식 스냅샷의 확정 운영 거래일)
 const strategyDraft: TradingTerms = {
   kind: 'strategy',
   strategyId: 'ui-strategy',
   revision: 3,
-  startsAt: '2099-01-05T09:00:00+09:00',
-  endsAt: '2099-01-05T10:00:00+09:00',
+  startsAt: '2027-12-30T09:00:00+09:00',
+  endsAt: '2027-12-30T10:00:00+09:00',
   maxOrderAmount: 180000,
   maxTotalAmount: 360000,
   maxAttempts: 2,
@@ -163,7 +167,7 @@ test('review rejects unsupported and expired conditions before creating a ledger
 });
 test('approved HTTP server exposes a public copy and refuses trading settings writes', async () => {
   const f = fixture(),
-    approval = { date: '2099-01-05', requestId: randomUUID(), code: '005930' as const };
+    approval = { date: '2027-12-30', requestId: randomUUID(), code: '005930' as const };
   const srv = await startTestServer(f.store, f.kis, approval);
   try {
     const base = srv.url + '/api/';
@@ -483,6 +487,247 @@ test('R4: KRX_EXCHANGE_NOTICE 환경변수만 설정된 상태에서 특수일(2
         t.mock.timers.reset();
         f.close();
       }
+    }
+  } finally {
+    if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
+    else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
+});
+
+test('Phase 0-B P1-6: validWindow는 평일 KRX 휴장일을 차단하고 장기 연휴 및 모든 특수 개장일(2026-01-02·2027-01-04·2027-11-18)을 하드코딩 없이 일관 검증한다', (t) => {
+  const prevEnvNotice = process.env.KRX_EXCHANGE_NOTICE;
+  try {
+    delete process.env.KRX_EXCHANGE_NOTICE;
+
+    // 1) 1회 승인(정책 포함·미포함 모두) 평일 휴장일(2026-12-25, 2027-01-01, 2027-02-08) 및 미검증 연도(2028-01-03) Fail-Closed 차단
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-04T10:00:00+09:00') });
+    const f1 = fixture();
+    try {
+      for (const holidayDate of ['2026-12-25', '2027-01-01', '2027-02-08', '2027-12-31', '2028-01-03']) {
+        const policyDraft = saveTradingDraft(f1.store, {
+          expectedId: f1.store.tradingPlan('once')?.draft.id ?? null,
+          terms: {
+            ...onceDraft,
+            date: holidayDate,
+            cancelProbe: false,
+            policy: {
+              ...defaultOncePolicy(holidayDate),
+              session: { open: '09:00', close: '15:30' },
+            },
+          },
+        });
+        assert.throws(
+          () => fixTradingDraft(f1.store, f1.kis, { kind: 'once', expectedId: policyDraft.draft.id }),
+          /남은 KRX 실행 시간창/,
+          `정책형 1회 승인에서 ${holidayDate}는 Fail-Closed 차단되어야 합니다.`,
+        );
+      }
+
+      // 비정책(레거시) 1회 승인 경로에서도 평일 공휴일(2027-03-01) 및 2028+ 미검증 연도(2028-01-03) Fail-Closed 차단
+      for (const legacyBlockedDate of ['2027-03-01', '2028-01-03']) {
+        const legacyBlocked = saveTradingDraft(f1.store, {
+          expectedId: f1.store.tradingPlan('once')?.draft.id ?? null,
+          terms: { ...onceDraft, date: legacyBlockedDate },
+        });
+        assert.throws(
+          () => fixTradingDraft(f1.store, f1.kis, { kind: 'once', expectedId: legacyBlocked.draft.id }),
+          /실행일/,
+          `비정책 1회 승인에서 ${legacyBlockedDate}는 Fail-Closed 차단되어야 합니다.`,
+        );
+      }
+
+      // 비정책(레거시) 전략 계약 경로에서도 평일 공휴일(2026-12-25) 및 2028+ 미검증 연도(2028-01-03) Fail-Closed 차단
+      for (const [startsAt, endsAt] of [
+        ['2026-12-25T09:00:00+09:00', '2026-12-25T15:30:00+09:00'],
+        ['2028-01-03T09:00:00+09:00', '2028-01-03T15:30:00+09:00'],
+      ] as const) {
+        const legacyStratBlocked = saveTradingDraft(f1.store, {
+          expectedId: f1.store.tradingPlan('strategy')?.draft.id ?? null,
+          terms: { ...strategyDraft, startsAt, endsAt },
+        });
+        assert.throws(
+          () => fixTradingDraft(f1.store, f1.kis, { kind: 'strategy', expectedId: legacyStratBlocked.draft.id }),
+          /평일 거래시간/,
+          `비정책 전략 계약에서 ${startsAt}~${endsAt}는 Fail-Closed 차단되어야 합니다.`,
+        );
+      }
+
+      // 프론트 preflight(evaluateOncePreflight · evaluateStrategyPreflight)와 백엔드 validWindow 100% block 패리티 검증
+      const state = initialState();
+      const baseStrategy = {
+        id: 'ui-strategy',
+        name: 'KIS',
+        environment: 'kis-paper' as const,
+        code: '005930',
+        qty: 2,
+        revision: 3,
+        fast: 2,
+        slow: 3,
+        active: false,
+        lastSignal: 'hold' as const,
+        lastTick: -1,
+      };
+      const nowMs = Date.parse('2026-12-04T10:00:00+09:00');
+
+      for (const blockedOnceDate of ['2027-03-01', '2028-01-03']) {
+        const oncePre = evaluateOncePreflight(
+          {
+            ...onceDraft,
+            date: blockedOnceDate,
+            cancelProbe: false,
+            policy: { ...defaultOncePolicy(blockedOnceDate), session: { open: '09:00', close: '15:30' } },
+          },
+          state,
+          true,
+          nowMs,
+        );
+        assert.equal(oncePre.items.find((i) => i.id === 'once-calendar')?.severity, 'block');
+        assert.equal(oncePre.items.find((i) => i.id === 'once-session')?.severity, 'block');
+        assert.ok(oncePre.blockCount >= 2);
+      }
+
+      for (const [startsAt, endsAt] of [
+        ['2026-12-31T09:00:00+09:00', '2027-01-01T15:00:00+09:00'], // 평일 공휴일 단독
+        ['2027-01-04T09:00:00+09:00', '2027-01-04T15:00:00+09:00'], // 미공지 특수일 단독
+        ['2028-01-03T09:00:00+09:00', '2028-01-03T15:00:00+09:00'], // 2028+ 미검증 연도 단독
+      ] as const) {
+        const stratPre = evaluateStrategyPreflight(
+          {
+            ...strategyDraft,
+            startsAt,
+            endsAt,
+            policy: { ...defaultStrategyPolicy(), session: { open: '09:00', close: '15:30' } },
+          },
+          baseStrategy,
+          state,
+          true,
+          nowMs,
+        );
+        const winItem = stratPre.items.find((i) => i.id === 'strategy-window');
+        assert.equal(winItem?.severity, 'block', `${startsAt}~${endsAt}는 preflight에서도 block이어야 합니다.`);
+        assert.match(winItem?.detail ?? '', /Fail-Closed/);
+      }
+    } finally {
+      t.mock.timers.reset();
+      f1.close();
+    }
+
+    // 2) 전략 계약: 설 연휴(2026-02-16~02-18) 단독 계약 차단 vs 5일 연휴(02-14~02-18) 이후 거래일(02-19) 포함 계약 통과
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-02-14T08:00:00+09:00') });
+    const f2 = fixture();
+    try {
+      const holidayOnly = saveTradingDraft(f2.store, {
+        expectedId: null,
+        terms: {
+          ...strategyDraft,
+          startsAt: '2026-02-16T09:00:00+09:00',
+          endsAt: '2026-02-18T15:30:00+09:00',
+          policy: { ...defaultStrategyPolicy(), session: { open: '09:00', close: '15:30' } },
+        },
+      });
+      assert.throws(
+        () => fixTradingDraft(f2.store, f2.kis, { kind: 'strategy', expectedId: holidayOnly.draft.id }),
+        /겹치지 않습니다/,
+      );
+
+      const acrossHoliday = saveTradingDraft(f2.store, {
+        expectedId: holidayOnly.draft.id,
+        terms: {
+          ...strategyDraft,
+          startsAt: '2026-02-14T09:00:00+09:00',
+          endsAt: '2026-02-19T11:00:00+09:00',
+          policy: { ...defaultStrategyPolicy(), session: { open: '09:00', close: '15:30' } },
+        },
+      });
+      const fixedAcross = fixTradingDraft(f2.store, f2.kis, {
+        kind: 'strategy',
+        expectedId: acrossHoliday.draft.id,
+      });
+      assert.equal(fixedAcross.draft.fixed, true);
+    } finally {
+      t.mock.timers.reset();
+      f2.close();
+    }
+
+    // 3) 전략 계약 특수 개장일 일반화 검증: 2026-01-02(10:00~15:30 내장 공지) 및 2027-01-04 · 2027-11-18(공지 유무별 Fail-Closed/통과)
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-02T08:30:00+09:00') });
+    const f3 = fixture();
+    try {
+      const preOpenOnly = saveTradingDraft(f3.store, {
+        expectedId: null,
+        terms: {
+          ...strategyDraft,
+          startsAt: '2026-01-02T09:00:00+09:00',
+          endsAt: '2026-01-02T09:50:00+09:00',
+          policy: { ...defaultStrategyPolicy(), session: { open: '09:00', close: '09:50' } },
+        },
+      });
+      assert.throws(
+        () => fixTradingDraft(f3.store, f3.kis, { kind: 'strategy', expectedId: preOpenOnly.draft.id }),
+        /겹치지 않습니다/,
+      );
+
+      const afterTen = saveTradingDraft(f3.store, {
+        expectedId: preOpenOnly.draft.id,
+        terms: {
+          ...strategyDraft,
+          startsAt: '2026-01-02T09:00:00+09:00',
+          endsAt: '2026-01-02T11:00:00+09:00',
+          policy: { ...defaultStrategyPolicy(), session: { open: '09:00', close: '11:00' } },
+        },
+      });
+      assert.equal(
+        fixTradingDraft(f3.store, f3.kis, { kind: 'strategy', expectedId: afterTen.draft.id }).draft.fixed,
+        true,
+      );
+    } finally {
+      t.mock.timers.reset();
+      f3.close();
+    }
+
+    // 2027-11-18(2028학년도 수능일) 15:40~16:20 연장 전용 세션: 2027-11-01~11-25 장기 계약에서도 하드코딩 없이 공지 유무로 일관 검증
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-11-01T08:30:00+09:00') });
+    const f4 = fixture();
+    try {
+      const unconfirmedCsat = saveTradingDraft(f4.store, {
+        expectedId: null,
+        terms: {
+          ...strategyDraft,
+          startsAt: '2027-11-01T09:00:00+09:00',
+          endsAt: '2027-11-25T17:00:00+09:00',
+          policy: { ...defaultStrategyPolicy(), session: { open: '15:40', close: '16:20' } },
+        },
+      });
+      assert.throws(
+        () => fixTradingDraft(f4.store, f4.kis, { kind: 'strategy', expectedId: unconfirmedCsat.draft.id }),
+        /겹치지 않습니다/,
+      );
+
+      const confirmedCsat = saveTradingDraft(f4.store, {
+        expectedId: unconfirmedCsat.draft.id,
+        terms: {
+          ...strategyDraft,
+          startsAt: '2027-11-01T09:00:00+09:00',
+          endsAt: '2027-11-25T17:00:00+09:00',
+          policy: {
+            ...defaultStrategyPolicy(),
+            session: { open: '15:40', close: '16:20' },
+            exchangeNotice: {
+              date: '2027-11-18',
+              open: '10:00',
+              close: '16:30',
+              source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
+            },
+          },
+        },
+      });
+      assert.equal(
+        fixTradingDraft(f4.store, f4.kis, { kind: 'strategy', expectedId: confirmedCsat.draft.id }).draft.fixed,
+        true,
+      );
+    } finally {
+      t.mock.timers.reset();
+      f4.close();
     }
   } finally {
     if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;

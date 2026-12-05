@@ -213,7 +213,8 @@ for (const rule of [dual,sector,clenow,regime]) test(rule.kind+' 바스켓 전�
     assert.equal((await post('strategies',paper)).status,200);
     const saved = store.read().strategies.at(-1)!;
     assert.equal((await post('kis/strategies/run',{id:saved.id,active:true})).data.error,portfolioOnly);
-    const terms = {kind:'strategy' as const,strategyId:saved.id,revision:1,startsAt:'2099-01-05T09:00:00+09:00',endsAt:'2099-01-09T15:00:00+09:00',
+    // 2028 KRX 달력 갱신 시 함께 상향 필요 (2026~2027 공식 스냅샷의 확정 운영 거래일)
+    const terms = {kind:'strategy' as const,strategyId:saved.id,revision:1,startsAt:'2027-12-28T09:00:00+09:00',endsAt:'2027-12-30T15:00:00+09:00',
       maxOrderAmount:100000,maxTotalAmount:100000,maxAttempts:1,sellPolicy:'deny' as const};
     assert.throws(()=>saveTradingDraft(store,{expectedId:null,terms}),{message:portfolioOnly});
     const id = randomUUID();

@@ -120,7 +120,8 @@ test('실제 매매설정 화면이 하한가 2주와 지연 전략을 각각 �
     const base = 'http://127.0.0.1:' + port + '/settings/trading';
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(base + '/once');
-    await page.getByLabel('실행일 (KST)').fill('2099-01-05');
+    // sessionBounds가 2026~2027 공식 KRX 거래일만 허용하므로 확정 운영 거래일(2027-12-30)을 사용한다. (2028 KRX 달력 갱신 시 함께 상향 필요)
+    await page.getByLabel('실행일 (KST)').fill('2027-12-30');
     await page.getByRole('button', { name: '한도·조건으로' }).click();
     await page.getByRole('button', { name: '11월 19일 하한가 2주 예시 불러오기' }).click();
     await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
@@ -147,8 +148,9 @@ test('실제 매매설정 화면이 하한가 2주와 지연 전략을 각각 �
     await page.getByLabel('전략 이름').fill('격리 교차 신호');
     await page.getByRole('button', { name: '정지 상태로 저장하고 선택' }).click();
     await expect(page.getByLabel('저장 KIS 전략').locator('option:checked')).toHaveText('격리 교차 신호 · 005930');
-    await page.getByLabel('시작 (KST)').fill('2099-01-05T09:00');
-    await page.getByLabel('종료 (KST)').fill('2099-01-05T11:00');
+    // 2028 KRX 달력 갱신 시 함께 상향 필요
+    await page.getByLabel('시작 (KST)').fill('2027-12-30T09:00');
+    await page.getByLabel('종료 (KST)').fill('2027-12-30T11:00');
     await page.getByRole('button', { name: '한도·조건으로' }).click();
     await page.getByRole('button', { name: '지연 재현용 시세·신호 15초 적용' }).click();
     await page.getByLabel('매도 범위').selectOption('contract');
@@ -466,8 +468,9 @@ test('실제 매매설정 화면이 확정 일봉 다중 전략(MACD+샹들리�
     await expect(page.getByRole('main')).toContainText('MACD 히스토그램 (12/26/9) · 샹들리에 ATR(14)×3');
     await expect(page.getByRole('main')).toContainText(notice);
     await expect(page.getByRole('main')).not.toContainText('5/20 교차');
-    await page.getByLabel('시작 (KST)').fill('2099-01-05T09:00');
-    await page.getByLabel('종료 (KST)').fill('2099-01-05T11:00');
+    // sessionBounds가 2026~2027 공식 KRX 거래일만 허용하므로 확정 운영 거래일(2027-12-30)을 사용한다. (2028 KRX 달력 갱신 시 함께 상향 필요)
+    await page.getByLabel('시작 (KST)').fill('2027-12-30T09:00');
+    await page.getByLabel('종료 (KST)').fill('2027-12-30T11:00');
     await page.getByRole('button', { name: '한도·조건으로', exact: true }).click();
     await expect(page.getByRole('main')).toContainText('MACD 히스토그램 (12/26/9) · 샹들리에 ATR(14)×3');
     await page.getByRole('button', { name: '초안 저장 및 검토', exact: true }).click();
@@ -827,11 +830,13 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await page.getByLabel('실행일 (KST)').fill('2027-05-10');
   await expect(preflight).toContainText('2027년 KRX 정규 거래일 (2027-05-10');
 
-  // 2028-01-03 및 2099-01-05: 달력 스냅샷 미확인(2026~2027년 외) 정직 표기 + 비차단으로 2단계 진행 가능
+  // 2028-01-03 및 2099-01-05: 달력 스냅샷 미확인(2026~2027년 외) Fail-Closed 차단 패리티 표기 + 2단계 편집 이동 가능
   await page.getByLabel('실행일 (KST)').fill('2028-01-03');
   await expect(preflight).toContainText('달력 스냅샷 미확인(2026~2027년 외 — 휴장일 직접 확인 필요');
+  await expect(preflight).toContainText('고정 차단(Fail-Closed)');
   await page.getByLabel('실행일 (KST)').fill('2099-01-05');
   await expect(preflight).toContainText('달력 스냅샷 미확인(2026~2027년 외 — 휴장일 직접 확인 필요');
+  await expect(preflight).toContainText('고정 차단(Fail-Closed)');
   await page.getByRole('button', { name: '한도·조건으로' }).click();
   await expect(page).toHaveURL(/\/settings\/trading\/once\/2$/);
   await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
@@ -877,10 +882,11 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await page.getByLabel('종료 (KST)').fill('2026-12-06T15:00');
   await expect(preflight).toContainText('향후 평일 KRX 교집합 세션이 없습니다');
 
-  // 2028년 범위 밖 기간 -> 달력 스냅샷 미확인(2026~2027년 외) 표시
+  // 2028년 범위 밖 기간 -> 달력 스냅샷 미확인(2026~2027년 외) Fail-Closed 차단 표시
   await page.getByLabel('시작 (KST)').fill('2028-01-03T09:00');
   await page.getByLabel('종료 (KST)').fill('2028-01-03T15:00');
   await expect(preflight).toContainText('달력 스냅샷 미확인(2026~2027년 외 — 휴장일 직접 확인 필요)');
+  await expect(preflight).toContainText('고정이 차단됩니다(Fail-Closed)');
 
   await page.getByLabel('시작 (KST)').fill('2026-12-07T09:00');
   await page.getByLabel('종료 (KST)').fill('2026-12-07T15:00');
@@ -1412,17 +1418,20 @@ test('불가능 날짜(2026-02-30) RangeError 방어·serverNow 상한 가드·�
   await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2026-09-28 09:00~15:00 KST');
   await expect(preflight).not.toContainText('모두 2026년 KRX 공휴일입니다');
 
-  // 연휴 공휴일(2026-09-24~25)에만 걸치는 기간 -> 공휴일 주의 표시
+  // 연휴 공휴일(2026-09-24~25)에만 걸치는 기간 -> 백엔드 패리티에 맞춰 Fail-Closed 차단 표시
   await page.getByLabel('종료 (KST)').fill('2026-09-25T15:00');
   await expect(preflight).toContainText('모두 2026년 KRX 공휴일입니다');
+  await expect(preflight).toContainText('고정이 차단됩니다(Fail-Closed)');
 
-  // 2026→2027 연도 경계 연휴(2026-12-31 + 2027-01-01), 미공지 특수일(2027-01-04) 경고 및 확정 거래일(2027-01-05) 교집합
+  // 2026→2027 연도 경계 연휴(2026-12-31 + 2027-01-01), 미공지 특수일(2027-01-04) 차단 및 확정 거래일(2027-01-05) 교집합
   await page.getByLabel('시작 (KST)').fill('2026-12-31T09:00');
   await page.getByLabel('종료 (KST)').fill('2027-01-01T15:00');
   await expect(preflight).toContainText('모두 2026~2027년 KRX 공휴일입니다');
+  await expect(preflight).toContainText('고정이 차단됩니다(Fail-Closed)');
 
   await page.getByLabel('종료 (KST)').fill('2027-01-04T15:00');
   await expect(preflight).toContainText('특별 개장일(2027-01-04) 공식 정규장 공지 미입력');
+  await expect(preflight).toContainText('고정이 차단됩니다(Fail-Closed)');
 
   await page.getByLabel('종료 (KST)').fill('2027-01-05T15:00');
   await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2027-01-05 09:00~15:00 KST · 연휴·공휴일 이후 거래일 포함)');

@@ -113,6 +113,7 @@
       "shared/quant/guardrail-induction.ts",
       "shared/quant/index.ts",
       "shared/quant/indicators.ts",
+      "shared/quant/krx-holidays-data.ts",
       "shared/quant/metrics.ts",
       "shared/quant/signals.ts",
       "shared/quant/simulator.ts",
