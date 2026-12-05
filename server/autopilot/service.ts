@@ -193,7 +193,7 @@ export class PaperAutopilot {
   private armedAt: string | null = null;
   private armGeneration = 0;
   private controlGeneration = 0;
-  private activeLeaseOwnerToken: symbol | null = null;
+  private activeLeaseHandleId: symbol | null = null;
   private armInFlight: Promise<PaperAutopilotSnapshot> | null = null;
   private activeDay: string | null = null;
   private dayPreOpenVerifiedFor: string | null = null;
@@ -230,6 +230,7 @@ export class PaperAutopilot {
     halted?: boolean;
     haltReason?: string | null;
     clearHalt?: boolean;
+    clearPriorRestartContext?: boolean;
   } | null = null;
   private pendingEvents: Array<{ account: string; event: PaperAutopilotEvent }> = [];
   private lastKnownConfig: { revision: number; policy: PaperAutopilotPolicy } = {
@@ -581,6 +582,7 @@ export class PaperAutopilot {
             } else {
               this.store.setAutopilotArmedState(target.armed, target.armedAt, {
                 ...(target.clearHalt ? { clearHalt: true } : {}),
+                ...(target.clearPriorRestartContext ? { clearPriorRestartContext: true } : {}),
               });
             }
             this.pendingArmedStatePersist = null;
@@ -946,9 +948,8 @@ export class PaperAutopilot {
       this.schedulePendingPersistenceFlush();
     }
     if (!this.dedicatedRun && this.kis.configured()) {
-      this.activeLeaseOwnerToken = null;
       try {
-        this.accountLease.release(this.kis.accountFingerprint());
+        this.releaseOwnedAccountLease();
       } catch {
         // 정지 정리 중 lease 해제 오류 무시
       }
@@ -994,13 +995,18 @@ export class PaperAutopilot {
   }
 
   clearActiveLeaseOwnerToken(): void {
-    this.activeLeaseOwnerToken = null;
+    this.activeLeaseHandleId = null;
+  }
+
+  hasOwnedAccountLease(): boolean {
+    return this.activeLeaseHandleId !== null;
   }
 
   releaseOwnedAccountLease(): void {
-    this.activeLeaseOwnerToken = null;
-    if (!this.dedicatedRun && this.kis.configured()) {
-      this.accountLease.release(this.kis.accountFingerprint());
+    const handleId = this.activeLeaseHandleId;
+    this.activeLeaseHandleId = null;
+    if (handleId !== null && !this.dedicatedRun && this.kis.configured()) {
+      this.accountLease.releaseHandle(this.kis.accountFingerprint(), handleId);
     }
   }
 
@@ -1062,11 +1068,8 @@ export class PaperAutopilot {
     } finally {
       this.stopPendingPersistenceTimer();
       if (!options?.deferLeaseRelease) {
-        this.activeLeaseOwnerToken = null;
         try {
-          if (this.kis.configured()) {
-            this.accountLease.release(this.kis.accountFingerprint());
-          }
+          this.releaseOwnedAccountLease();
         } catch {
           // 종료 정리 중 lease 해제 오류 무시
         }
@@ -2139,7 +2142,7 @@ export class PaperAutopilot {
             armedAt: this.armedAt,
             activeDay: this.activeDay,
             wsMode: this.wsMode,
-            leaseToken: this.activeLeaseOwnerToken,
+            leaseHandleId: this.activeLeaseHandleId,
           }
         : null;
 
@@ -2171,12 +2174,9 @@ export class PaperAutopilot {
 
       const account = this.accountKey();
       const adoptSet = new Set(parsed.adoptExistingHoldings);
-      let leaseAcquiredFreshForArm = false;
+      let armLeaseHandleId: symbol;
       try {
-        this.accountLease.acquire(account);
-        if (!rearmingFromProtectiveOnly) {
-          leaseAcquiredFreshForArm = true;
-        }
+        armLeaseHandleId = this.accountLease.acquireHandle(account).handleId;
       } catch (err) {
         if (err instanceof AccountLeaseConflictError) {
           throw new AutopilotHttpError(409, 'ACCOUNT_LEASE_CONFLICT', err.message);
@@ -2232,9 +2232,10 @@ export class PaperAutopilot {
           );
         }
       } catch (armPreErr) {
-        if (leaseAcquiredFreshForArm && !this.dedicatedRun) {
+        if (!this.dedicatedRun) {
           try {
-            this.accountLease.release(account);
+            // B1 R4: 본 arm 시도가 발급받은 핸들만 선택 해제하여 진행 중 기동 평가나 protective_only의 Lease를 절대 침범하지 않는다.
+            this.accountLease.releaseHandle(account, armLeaseHandleId);
           } catch {
             // ignore secondary release error
           }
@@ -2242,18 +2243,26 @@ export class PaperAutopilot {
         throw armPreErr;
       }
 
+      if (priorProtectiveState === null) {
+        if (!this.accountLease.transferExclusiveHandle(account, armLeaseHandleId)) {
+          throw new AutopilotHttpError(
+            409,
+            'ACCOUNT_LEASE_CONFLICT',
+            '계좌 배타 Lease 소유권을 확정할 수 없어 자율 운용 가동을 차단했습니다.',
+          );
+        }
+        this.activeLeaseHandleId = armLeaseHandleId;
+      }
+
       ++this.controlGeneration;
       const myGen = ++this.armGeneration;
-      // B1: 정식 arm 진입 시 이전 기동 평가 토큰을 절대 재사용하지 않고 항상 새 고유 소유권 토큰을 발급해 이전 세대를 무효화한다.
-      const armLeaseToken = Symbol(`autopilot-arm-lease-${myGen}`);
-      this.activeLeaseOwnerToken = armLeaseToken;
       if (!rearmingFromProtectiveOnly) {
         this.phase = 'arming';
       }
 
       const runPromise = this.performArmSequence(
         myGen,
-        armLeaseToken,
+        armLeaseHandleId,
         account,
         day,
         dayCompact,
@@ -2290,7 +2299,7 @@ export class PaperAutopilot {
 
   private async performArmSequence(
     myGen: number,
-    armLeaseToken: symbol,
+    armLeaseHandleId: symbol,
     account: string,
     day: string,
     dayCompact: string,
@@ -2299,7 +2308,7 @@ export class PaperAutopilot {
       armedAt: string | null;
       activeDay: string | null;
       wsMode: PaperAutopilotWsMode;
-      leaseToken: symbol | null;
+      leaseHandleId: symbol | null;
     } | null = null,
   ): Promise<PaperAutopilotSnapshot> {
     try {
@@ -2533,6 +2542,15 @@ export class PaperAutopilot {
         );
       }
 
+      if (!this.accountLease.transferExclusiveHandle(account, armLeaseHandleId)) {
+        throw new AutopilotHttpError(
+          409,
+          'ACCOUNT_LEASE_CONFLICT',
+          '자율 운용 무장 확정 직전 계좌 배타 Lease 소유권이 유실되어 가동을 중단했습니다.',
+        );
+      }
+      this.activeLeaseHandleId = armLeaseHandleId;
+
       const wasProtectiveOnly = this.protectiveOnlyLatch;
       this.protectiveOnlyLatch = false;
       this.armed = true;
@@ -2620,6 +2638,12 @@ export class PaperAutopilot {
       return this.snapshot();
     } catch (err) {
       if (myGen === this.armGeneration && priorProtectiveState !== null && this.phase !== 'halted') {
+        try {
+          this.accountLease.releaseHandle(account, armLeaseHandleId);
+        } catch {
+          // ignore handle cleanup while keeping protective lease handle
+        }
+        this.activeLeaseHandleId = priorProtectiveState.leaseHandleId;
         this.armed = true;
         this.armedAt = priorProtectiveState.armedAt;
         this.activeDay = priorProtectiveState.activeDay ?? day;
@@ -2648,14 +2672,14 @@ export class PaperAutopilot {
         // ignore stopAutopilot secondary error
       }
       if (myGen === this.armGeneration) {
-        if (this.activeLeaseOwnerToken === armLeaseToken) {
-          this.activeLeaseOwnerToken = null;
-          if (!this.dedicatedRun && this.kis.configured()) {
-            try {
-              this.accountLease.release(account);
-            } catch {
-              // ignore cleanup release error
-            }
+        if (this.activeLeaseHandleId === armLeaseHandleId) {
+          this.activeLeaseHandleId = null;
+        }
+        if (!this.dedicatedRun && this.kis.configured()) {
+          try {
+            this.accountLease.releaseHandle(account, armLeaseHandleId);
+          } catch {
+            // ignore cleanup release error
           }
         }
         if (this.phase !== 'halted') {
@@ -2745,7 +2769,12 @@ export class PaperAutopilot {
       }
     }
 
-    this.pendingArmedStatePersist = { armed: false, armedAt: null, clearHalt: true };
+    this.pendingArmedStatePersist = {
+      armed: false,
+      armedAt: null,
+      clearHalt: true,
+      clearPriorRestartContext: true,
+    };
     try {
       this.store.withBusyTimeoutCap(50, () => {
         this.store.setAutopilotArmedState(false, null, {
@@ -2782,9 +2811,8 @@ export class PaperAutopilot {
       this.schedulePendingPersistenceFlush();
     }
     if (!this.dedicatedRun && this.kis.configured()) {
-      this.activeLeaseOwnerToken = null;
       try {
-        this.accountLease.release(this.kis.accountFingerprint());
+        this.releaseOwnedAccountLease();
       } catch {
         // 무장 해제 시 lease 해제 오류 무시
       }
@@ -4637,9 +4665,8 @@ export class PaperAutopilot {
       return finalizeBlocked(blockReasons);
     }
 
-    // 게이트 #6 & #7 후반부(온라인 검증): Lease 획득 + 초기 대조 + foreign_orders/probation/실보유 검증 + 전 관리종목 개별 신선 시세 확보
-    let leaseAcquiredByThisEval = false;
-    const evalLeaseToken = Symbol('startup-protective-eval-lease');
+    // 게이트 #6 & #7 후반부(온라인 검증): Lease 핸들 획득 + 초기 대조 + foreign_orders/probation/실보유 검증 + 전 관리종목 개별 신선 시세 확보
+    let evalLeaseHandleId: symbol | null = null;
     let enteredProtectiveOnly = false;
     let evalArmGen: number | null = null;
     try {
@@ -4662,15 +4689,14 @@ export class PaperAutopilot {
         return finalizeBlocked(blockReasons);
       }
 
-      if (this.activeLeaseOwnerToken !== null || this.armed || this.armInFlight !== null) {
+      if (this.activeLeaseHandleId !== null || this.armed || this.armInFlight !== null) {
         return finalizeCancelled(
           'GATE_CANCELLED_BY_CONTROL_CHANGE: 이미 다른 제어 세대가 계좌 Lease 또는 무장을 보유 중입니다.',
         );
       }
       try {
-        this.accountLease.acquire(account);
-        this.activeLeaseOwnerToken = evalLeaseToken;
-        leaseAcquiredByThisEval = true;
+        evalLeaseHandleId = this.accountLease.acquireHandle(account).handleId;
+        this.activeLeaseHandleId = evalLeaseHandleId;
       } catch (err) {
         const msg = err instanceof Error ? err.message : '계좌 배타 Lease 획득 실패';
         blockReasons.push(`GATE_6_ACCOUNT_LEASE_FAILED: ${msg}`);
@@ -4904,7 +4930,7 @@ export class PaperAutopilot {
         return finalizeCancelled(preCommitCancel);
       }
 
-      // M2 + N1: 커밋 직전(동일 트랜잭션 경계) 및 마지막 await(WS 승인키) 직후 양쪽에서 호출되는
+      // M2 + N1 + R4-B1 + R4-A: 커밋 직전(동일 트랜잭션 경계) 및 마지막 await(WS 승인키) 직후 양쪽에서 호출되는
       // 전체 변동 가능 게이트 전수 재읽기·재평가기.
       const evaluateAllMutableCommitGates = (checkNowMs: number): string[] => {
         const reasons: string[] = [];
@@ -4912,6 +4938,15 @@ export class PaperAutopilot {
         const commitDayCompact = commitDay.replaceAll('-', '');
         const latestPolicyCfg = this.store.autopilotConfig();
         const latestWorkspaceState = this.store.read();
+
+        if (
+          evalLeaseHandleId === null ||
+          !this.accountLease.isHandleActive(account, evalLeaseHandleId)
+        ) {
+          reasons.push(
+            'GATE_6_ACCOUNT_LEASE_LOST: 진입 확정 직전 계좌 배타 Lease 소유권이 유효하지 않아 무장 진입을 차단했습니다.',
+          );
+        }
 
         if (this.dedicatedRun) {
           reasons.push('GATE_1_RESTRICTED_MODE: 전용 실행 모드에서는 조건부 보호 재개가 비활성화됩니다.');
@@ -5002,16 +5037,24 @@ export class PaperAutopilot {
         const latestManagedOwners = this.store
           .positionOwners(account)
           .filter((r) => r.owner === 'autopilot' && r.qty > 0);
+        const latestAutopilotPosByCode = new Map(
+          this.store.autopilotPositions(account).map((p) => [p.code, p]),
+        );
         if (latestManagedOwners.length === 0) {
           reasons.push(
             'GATE_3_NO_AUTOPILOT_MANAGED_HOLDINGS: 진입 확정 직전 보호 감시 대상 autopilot 관리 보유 수량이 0주입니다.',
           );
         }
         for (const ownerRow of latestManagedOwners) {
-          const brokerHeld = heldMap.get(ownerRow.code) ?? 0;
-          if (brokerHeld < ownerRow.qty) {
+          const latestPos = latestAutopilotPosByCode.get(ownerRow.code);
+          const latestPosHeld = latestPos ? Math.max(0, Math.trunc(latestPos.qty)) : 0;
+          const latestPosManaged =
+            latestPos && latestPos.managedByAutopilot
+              ? Math.max(0, Math.trunc(latestPos.managedQty ?? latestPos.qty))
+              : 0;
+          if (latestPosHeld < ownerRow.qty || latestPosManaged !== ownerRow.qty) {
             reasons.push(
-              `GATE_6_BROKER_HELD_BELOW_MANAGED: 진입 확정 직전 종목 ${ownerRow.code} 브로커 실보유(${brokerHeld}주) < autopilot 관리수량(${ownerRow.qty}주)입니다.`,
+              `GATE_6_BROKER_HELD_BELOW_MANAGED: 진입 확정 직전 종목 ${ownerRow.code} 원장 실보유(${latestPosHeld}주)/관리(${latestPosManaged}주) 불변식이 autopilot 소유자(${ownerRow.qty}주)와 일치하지 않습니다.`,
             );
           }
           const quote = freshQuotesByCode.get(ownerRow.code);
@@ -5063,12 +5106,14 @@ export class PaperAutopilot {
         return finalizeBlocked(preTxGateReasons);
       }
 
-      // 8대 게이트 전수 통과! M3 + N1: 단일 트랜잭션 경계에서 변동 가능 게이트를 재확인한 뒤 DB 무장 영속화를 먼저 커밋하고,
-      // 실패 또는 사후 게이트 변동 시 메모리·소켓·타이머·영속 상태를 모두 완전 롤백한 뒤 마지막에 Lease를 반환한다.
-      const latestCfg = this.store.autopilotConfig();
+      // 8대 게이트 전수 통과! M3 + N1 + R4-A(quote-fill & rollback-fill):
+      // - protective_only 커밋 트랜잭션은 절대 오래된 refreshed.connection 메모리 스냅샷으로 autopilot_positions·position_owners 수량을 덮어쓰지 않고,
+      //   오직 무장 상태 메타데이터(setAutopilotArmedState)만 원자 전환하여 대기 중 별도 정상 대조 체결을 100% 보존한다.
+      // - 롤백 시에도 오직 본 평가가 켠 무장 플래그(armed=false, protectiveOnlyLatch=false)만 되돌리고
+      //   타 대조 작업이 커밋한 autopilot_positions·position_owners 행을 절대 과거 스냅샷으로 복원/덮어쓰지 않는다.
       const resumeIso = new Date(commitNowMs).toISOString();
-      const preCommitPositions = this.store.autopilotPositions(account);
-      const managedCodes = postReconcileManagedOwners.map((r) => r.code).slice(0, 18);
+      let managedCodes = postReconcileManagedOwners.map((r) => r.code).slice(0, 18);
+      let committedManagedOwnerCount = postReconcileManagedOwners.length;
 
       const rollbackEvalCommitIfStillCurrent = () => {
         this.stopSupervisorTimer();
@@ -5090,13 +5135,6 @@ export class PaperAutopilot {
             this.phase = 'disarmed';
           }
           try {
-            this.store.replaceAutopilotPositions(account, preCommitPositions, {
-              preserveAllTracking: true,
-            });
-          } catch {
-            // 포지션 원복 best-effort
-          }
-          try {
             this.store.setAutopilotArmedState(false, null);
           } catch {
             // 무장 플래그 원복 best-effort
@@ -5111,34 +5149,13 @@ export class PaperAutopilot {
           if (txGateReasons.length > 0) {
             return;
           }
-          const syncedPositions = this.syncPositionsFromConnection(refreshed.connection, currentDay, {
-            brokerOrders: refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
-            rangeMeta: refreshed.autopilotRangeMeta,
-          });
+          const currentManagedOwners = this.store
+            .positionOwners(account)
+            .filter((r) => r.owner === 'autopilot' && r.qty > 0);
+          committedManagedOwnerCount = currentManagedOwners.length;
+          managedCodes = currentManagedOwners.map((r) => r.code).slice(0, 18);
 
-          for (const pos of syncedPositions) {
-            if (!pos.managedByAutopilot) continue;
-            const freshQuote = freshQuotesByCode.get(pos.code);
-            if (!freshQuote) continue;
-            const updatedPos = this.computePositionState({
-              code: pos.code,
-              name: pos.name,
-              kind: pos.kind,
-              qty: pos.qty,
-              sellableQty: pos.sellableQty,
-              averagePrice: pos.averagePrice,
-              currentPrice: freshQuote.price,
-              prior: pos,
-              atrValue: pos.atrValue,
-              policy: latestCfg.policy,
-              day: currentDay,
-              nowIso: resumeIso,
-              managedByAutopilot: true,
-            });
-            this.store.saveAutopilotPosition(account, updatedPos);
-          }
-
-          // DB 무장 영속화 선행(실패 시 메모리 armed=true · 소켓 · 타이머가 아예 생성되지 않음)
+          // DB 무장 메타데이터 영속화만 원자 수행(포지션·소유자 수량은 절대 덮어쓰지 않음)
           this.store.setAutopilotArmedState(true, resumeIso, {
             armedDay: currentDay,
             sessionId: this.sessionId,
@@ -5181,12 +5198,18 @@ export class PaperAutopilot {
           return finalizeCancelled(afterWsCancel, evalArmGen);
         }
 
-        // N1: WS 승인키 await 구간 동안 손실 래치·긴급정지·원장 모순·외부 주문·폐장 등이 발생했는지 마지막으로 한 번 더 재검증
+        // N1 + R4-B1: WS 승인키 await 구간 동안 손실 래치·긴급정지·원장 모순·외부 주문·폐장·Lease 소유권 유실 등이 발생했는지 마지막으로 한 번 더 재검증
         const postWsGateReasons = evaluateAllMutableCommitGates(this.now());
         if (postWsGateReasons.length > 0) {
           rollbackEvalCommitIfStillCurrent();
           return finalizeBlocked(postWsGateReasons);
         }
+
+        const latestManagedAfterWs = this.store
+          .positionOwners(account)
+          .filter((r) => r.owner === 'autopilot' && r.qty > 0);
+        committedManagedOwnerCount = latestManagedAfterWs.length;
+        managedCodes = latestManagedAfterWs.map((r) => r.code).slice(0, 18);
 
         // Sticky Mode Latch 최종 재확인
         this.protectiveOnlyLatch = true;
@@ -5204,12 +5227,16 @@ export class PaperAutopilot {
         return finalizeBlocked(blockReasons);
       }
 
-      // 진입 시점 가격이 이미 손절선 이하인 관리 보유 종목이 있으면 즉시 보호매도 큐잉 평가
+      // 진입 시점 가격이 이미 손절선 이하인 관리 보유 종목이 있으면 최신 원장 기준으로 즉시 보호매도 큐잉 평가
       for (const pos of this.store.autopilotPositions(account)) {
         if (!pos.managedByAutopilot || pos.qty <= 0) continue;
         const freshQuote = freshQuotesByCode.get(pos.code);
         if (freshQuote && freshQuote.price <= pos.effectiveStopPrice) {
-          this.tryEnqueueExitOrder(pos, 'protective_exit', freshQuote, refreshed.brokerOrders);
+          this.tryEnqueueExitOrder(
+            { ...pos, currentPrice: freshQuote.price },
+            'protective_exit',
+            freshQuote,
+          );
         }
       }
 
@@ -5225,7 +5252,7 @@ export class PaperAutopilot {
       });
       this.lastProtectiveResumeEvaluation = evaluation;
 
-      const summaryDetail = `8대 안전 게이트 전수 통과 · 관리 보유 ${postReconcileManagedOwners.length}종목(${managedCodes.join(', ')}) 손절·보호매도 전용 감시를 시작했습니다(신규 매수 전면 차단).`;
+      const summaryDetail = `8대 안전 게이트 전수 통과 · 관리 보유 ${committedManagedOwnerCount}종목(${managedCodes.join(', ')}) 손절·보호매도 전용 감시를 시작했습니다(신규 매수 전면 차단).`;
       this.recordEvent(
         'warning',
         'protective_resume',
@@ -5250,17 +5277,14 @@ export class PaperAutopilot {
       });
       return evaluation;
     } finally {
-      if (
-        leaseAcquiredByThisEval &&
-        !enteredProtectiveOnly &&
-        !this.dedicatedRun &&
-        this.activeLeaseOwnerToken === evalLeaseToken
-      ) {
-        this.activeLeaseOwnerToken = null;
+      if (evalLeaseHandleId !== null && !enteredProtectiveOnly && !this.dedicatedRun) {
+        if (this.activeLeaseHandleId === evalLeaseHandleId) {
+          this.activeLeaseHandleId = null;
+        }
         try {
-          this.accountLease.release(account);
+          this.accountLease.releaseHandle(account, evalLeaseHandleId);
         } catch {
-          // 실패 정리 중 Lease 해제 오류 무시
+          // 실패 정리 중 Lease 핸들 해제 오류 무시
         }
       }
     }

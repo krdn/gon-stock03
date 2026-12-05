@@ -1177,10 +1177,15 @@ export function makeServer(
       }
     });
   });
-  let shutdownPromise: Promise<{ ok: boolean; errors: string[]; steps: string[] }> | null = null;
+  let shutdownPromise: Promise<{
+    ok: boolean;
+    drained: boolean;
+    errors: string[];
+    steps: string[];
+  }> | null = null;
   const shutdownGracefully = (
     timeoutMs = 2_500,
-  ): Promise<{ ok: boolean; errors: string[]; steps: string[] }> => {
+  ): Promise<{ ok: boolean; drained: boolean; errors: string[]; steps: string[] }> => {
     if (shutdownPromise !== null) {
       return shutdownPromise;
     }
@@ -1258,9 +1263,12 @@ export function makeServer(
       if (autopilotDrainedCleanly) {
         steps.push('release_account_lease');
         try {
-          autopilot.clearActiveLeaseOwnerToken();
+          autopilot.releaseOwnedAccountLease();
           if (kis.configured()) {
-            store.accountLease.release(kis.accountFingerprint());
+            const fp = kis.accountFingerprint();
+            if (contract || approval || store.accountLease.hasDirectAcquire(fp)) {
+              store.accountLease.release(fp);
+            }
           }
         } catch (err) {
           errors.push(
@@ -1271,9 +1279,96 @@ export function makeServer(
         steps.push('retain_account_lease_on_unconfirmed_drain');
       }
 
-      return { ok: errors.length === 0, errors, steps };
+      return {
+        ok: errors.length === 0 && autopilotDrainedCleanly,
+        drained: autopilotDrainedCleanly,
+        errors,
+        steps,
+      };
     })();
     return shutdownPromise;
+  };
+
+  /**
+   * 프로덕션 엔트리(`server/index.ts`) 종료 오케스트레이션:
+   * HTTP 수신 닫기 → `shutdownGracefully(timeoutMs)` → 드레인 미완료/실패 시 `store.close({ preserveHeldLeases: true })`로
+   * 디스크 배타 Lease를 유지한 채 실패 코드(`ok: false`)를 반환한다(`m1` R4).
+   */
+  const stopAndCloseStore = async (
+    timeoutMs = 2_500,
+  ): Promise<{
+    ok: boolean;
+    drained: boolean;
+    leasePreserved: boolean;
+    errors: string[];
+    steps: string[];
+  }> => {
+    const boundedMs = Math.max(50, Math.floor(timeoutMs));
+    let shutdownFailed = false;
+    let httpCloseTimedOut = false;
+
+    server.closeIdleConnections?.();
+    await new Promise<void>((resolveClose) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolveClose();
+      };
+      if (!server.listening) {
+        finish();
+        return;
+      }
+      const fallbackTimer = setTimeout(() => {
+        httpCloseTimedOut = true;
+        server.closeAllConnections?.();
+        finish();
+      }, Math.min(3_000, Math.max(100, boundedMs)));
+      fallbackTimer.unref?.();
+      rawClose((closeErr?: Error) => {
+        clearTimeout(fallbackTimer);
+        if (closeErr) {
+          shutdownFailed = true;
+        }
+        finish();
+      });
+    });
+
+    if (httpCloseTimedOut) {
+      shutdownFailed = true;
+    }
+
+    let drained = false;
+    let errors: string[] = [];
+    let steps: string[] = [];
+    try {
+      const result = await shutdownGracefully(boundedMs);
+      drained = result.drained;
+      errors = [...result.errors];
+      steps = [...result.steps];
+      if (!result.ok || !result.drained) {
+        shutdownFailed = true;
+      }
+    } catch (err) {
+      shutdownFailed = true;
+      errors.push(err instanceof Error ? err.message : '알 수 없는 종료 코디네이터 오류');
+    }
+
+    const preserveHeldLeases = shutdownFailed || !drained;
+    try {
+      store.close({ preserveHeldLeases });
+    } catch (err) {
+      shutdownFailed = true;
+      errors.push(err instanceof Error ? err.message : 'store.close 실패');
+    }
+
+    return {
+      ok: !shutdownFailed && drained && errors.length === 0,
+      drained,
+      leasePreserved: preserveHeldLeases,
+      errors,
+      steps,
+    };
   };
 
   const rawClose = server.close.bind(server);
@@ -1312,5 +1407,6 @@ export function makeServer(
     autopilot,
     notifier,
     shutdownGracefully,
+    stopAndCloseStore,
   });
 }

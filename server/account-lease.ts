@@ -38,12 +38,27 @@ export interface AccountLeaseOptions {
   execArgv?: readonly string[];
 }
 
+/** 계좌 배타 Lease 핸들(동일 인스턴스 내 독립 흐름별 소유권 토큰). */
+export interface AccountLeaseHandle {
+  readonly accountFingerprint: string;
+  readonly handleId: symbol;
+  readonly record: AccountLeaseRecord;
+}
+
 /**
  * 현재 프로세스 내에서 활성 상태(`close()` 이전)인 `AccountLeaseManager.instanceId` 전역 레지스트리.
  * 동일 PID 재기동(컨테이너/systemd PID 1 등)으로 SQLite에 남은 과거 `instanceId`와
  * 동일 프로세스 내에서 실제 동시 실행 중인 두 인스턴스를 정확히 구분한다.
  */
 export const activeLeaseInstances = new Set<string>();
+
+/**
+ * 미완료 드레인 종료(`close({ preserveHeldLeases: true })`)로 인해 현재 프로세스가 살아있는 동안
+ * 의도적으로 디스크 Lease를 유지 중인 `instanceId` 레지스트리(`m1` R4 보강).
+ */
+export const preservedLiveLeaseInstances = new Set<string>();
+
+const LEGACY_PERSISTENT_HANDLE = Symbol('legacy-persistent-account-lease');
 
 /**
  * 살아 있는 타 프로세스·인스턴스가 동일 계좌 Lease를 점유 중일 때 발생하는 Fail-Closed 충돌 오류(HTTP 409).
@@ -200,6 +215,7 @@ export class AccountLeaseManager {
   private readonly heartbeatIntervalMs: number;
   private readonly heldAccounts = new Set<string>();
   private readonly persistentAccounts = new Set<string>();
+  private readonly persistentHandles = new Map<string, Set<symbol>>();
   private readonly transientCounts = new Map<string, number>();
   private db: DatabaseSync | null = null;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -415,7 +431,10 @@ export class AccountLeaseManager {
       }
     }
     if (existing.pid === process.pid && this.pid === process.pid) {
-      if (!activeLeaseInstances.has(existing.instanceId)) {
+      if (
+        !activeLeaseInstances.has(existing.instanceId) &&
+        !preservedLiveLeaseInstances.has(existing.instanceId)
+      ) {
         return true;
       }
     }
@@ -547,14 +566,98 @@ export class AccountLeaseManager {
     return released;
   }
 
+  private syncPersistentAccountFlag(fp: string): void {
+    const handles = this.persistentHandles.get(fp);
+    if (handles && handles.size > 0) {
+      this.persistentAccounts.add(fp);
+    } else {
+      this.persistentHandles.delete(fp);
+      this.persistentAccounts.delete(fp);
+    }
+  }
+
   /**
    * 대상 `accountFingerprint`에 대한 영구(세션·가동 단위) 호스트 배타 Lease를 검증·획득한다.
    */
   acquire(accountFingerprint: string): AccountLeaseRecord {
     const fp = this.assertSafeFingerprint(accountFingerprint);
     const record = this.acquireInternal(fp);
-    this.persistentAccounts.add(fp);
+    let handles = this.persistentHandles.get(fp);
+    if (!handles) {
+      handles = new Set<symbol>();
+      this.persistentHandles.set(fp, handles);
+    }
+    handles.add(LEGACY_PERSISTENT_HANDLE);
+    this.syncPersistentAccountFlag(fp);
     return record;
+  }
+
+  /**
+   * 독립 제어 흐름(기동 `protective_only` 평가, 정식 `arm` 사전 검증 등) 단위로 고유 핸들을 발급해 배타 Lease를 획득한다(`B1` R4).
+   * 사전 검증에 실패한 호출자가 `releaseHandle`을 호출하더라도 다른 활성 핸들(예: 진행 중 기동 평가)이 남아 있으면
+   * 디스크 SQLite Lease는 절대 해제되지 않는다.
+   */
+  acquireHandle(accountFingerprint: string): AccountLeaseHandle {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const record = this.acquireInternal(fp);
+    let handles = this.persistentHandles.get(fp);
+    if (!handles) {
+      handles = new Set<symbol>();
+      this.persistentHandles.set(fp, handles);
+    }
+    const handleId = Symbol('account-lease-handle');
+    handles.add(handleId);
+    this.syncPersistentAccountFlag(fp);
+    return { accountFingerprint: fp, handleId, record };
+  }
+
+  /**
+   * 정식 `arm`이 모든 사전 검사를 통과해 새 제어 세대로 진입할 때, 이전 세대 핸들들을 무효화하고
+   * 지정 `handleId`를 유일한 배타 영구 핸들로 원자 승격한다(`B1` R4).
+   */
+  transferExclusiveHandle(accountFingerprint: string, handleId: symbol): boolean {
+    if (this.closed) return false;
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const handles = this.persistentHandles.get(fp);
+    if (!handles || !handles.has(handleId)) {
+      return false;
+    }
+    const onDisk = this.inspect(fp);
+    if (!onDisk || onDisk.pid !== this.pid || onDisk.instanceId !== this.instanceId) {
+      return false;
+    }
+    handles.clear();
+    handles.add(handleId);
+    this.syncPersistentAccountFlag(fp);
+    return true;
+  }
+
+  /**
+   * 특정 `handleId`가 현재 인스턴스의 활성 영구 핸들이며 디스크 SQLite에도 본 인스턴스 소유 Lease 행이 실존하는지 검증한다(`B1` R4).
+   */
+  isHandleActive(accountFingerprint: string, handleId: symbol): boolean {
+    if (this.closed) return false;
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const handles = this.persistentHandles.get(fp);
+    if (!handles || !handles.has(handleId)) {
+      return false;
+    }
+    const onDisk = this.inspect(fp);
+    return Boolean(onDisk && onDisk.pid === this.pid && onDisk.instanceId === this.instanceId);
+  }
+
+  /**
+   * 특정 흐름이 발급받은 `handleId`만 선택 해제한다(`B1` R4).
+   * 동일 인스턴스 내 다른 활성 핸들이나 일시 주문 가드가 남아 있으면 디스크 Lease 행을 유지한다.
+   */
+  releaseHandle(accountFingerprint: string, handleId: symbol): boolean {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const handles = this.persistentHandles.get(fp);
+    if (!handles || !handles.delete(handleId)) {
+      return false;
+    }
+    this.syncPersistentAccountFlag(fp);
+    return this.releaseDiskIfUnreferenced(fp);
   }
 
   /**
@@ -582,10 +685,19 @@ export class AccountLeaseManager {
   }
 
   /**
+   * 핸들 기반(`acquireHandle`)이 아닌 직접 `acquire()` 호출로 등록된 레거시 영구 점유가 존재하는지 반환한다.
+   */
+  hasDirectAcquire(accountFingerprint: string): boolean {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    return this.persistentHandles.get(fp)?.has(LEGACY_PERSISTENT_HANDLE) ?? false;
+  }
+
+  /**
    * 특정 계좌 지문에 대해 본 인스턴스의 영구 점유를 해제한다(진행 중 일시 주문이 없으면 SQLite Lease 행도 즉시 삭제).
    */
   release(accountFingerprint: string): boolean {
     const fp = this.assertSafeFingerprint(accountFingerprint);
+    this.persistentHandles.delete(fp);
     this.persistentAccounts.delete(fp);
     return this.releaseDiskIfUnreferenced(fp);
   }
@@ -647,28 +759,42 @@ export class AccountLeaseManager {
   }
 
   /**
-   * 서버·저장소 종료 시 본 인스턴스가 보유한 모든 계좌 Lease와 타이머, SQLite 핸들, 인프로세스 레지스트리를 해제한다.
+   * 서버·저장소 종료 시 타이머, SQLite 핸들, 인프로세스 레지스트리를 해제한다.
+   * - 기본값(`preserveHeldLeases !== true`): 본 인스턴스가 보유한 모든 계좌 Lease 행을 삭제한다.
+   * - `preserveHeldLeases === true` (`m1` R4): 드레인 타임아웃·강제 종료 등 미완료 작업이 남은 비정상 종료 시
+   *   SQLite 핸들과 타이머만 닫고 디스크의 `account_leases` 행은 그대로 보존하여 살아 있는 프로세스의 미완료 작업과
+   *   경쟁 인스턴스가 동시에 계좌에 접근하는 것을 원천 차단한다(프로세스 완전 종료 후 PID/TTL 기반 stale 회수).
    */
-  close(): void {
+  close(options?: { preserveHeldLeases?: boolean }): void {
+    if (this.closed) return;
     this.closed = true;
+    const preserveLeases = options?.preserveHeldLeases === true && this.heldAccounts.size > 0;
     activeLeaseInstances.delete(this.instanceId);
+    if (preserveLeases) {
+      preservedLiveLeaseInstances.add(this.instanceId);
+    } else {
+      preservedLiveLeaseInstances.delete(this.instanceId);
+    }
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
+    this.persistentHandles.clear();
     this.persistentAccounts.clear();
     this.transientCounts.clear();
     if (this.db) {
-      try {
-        const db = this.db;
-        this.runImmediateTx(db, () => {
-          db.prepare('DELETE FROM account_leases WHERE pid = ? AND instance_id = ?').run(
-            this.pid,
-            this.instanceId,
-          );
-        });
-      } catch {
-        // 종료 정리 중 SQLite 오류 무시
+      if (!preserveLeases) {
+        try {
+          const db = this.db;
+          this.runImmediateTx(db, () => {
+            db.prepare('DELETE FROM account_leases WHERE pid = ? AND instance_id = ?').run(
+              this.pid,
+              this.instanceId,
+            );
+          });
+        } catch {
+          // 종료 정리 중 SQLite 오류 무시
+        }
       }
       try {
         this.db.close();
@@ -678,7 +804,7 @@ export class AccountLeaseManager {
       this.db = null;
     }
     this.heldAccounts.clear();
-    if (this.ephemeralDir) {
+    if (this.ephemeralDir && !preserveLeases) {
       try {
         rmSync(this.leaseDir, { recursive: true, force: true });
       } catch {
