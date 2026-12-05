@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { get as httpGet } from 'node:http';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -873,6 +875,824 @@ test('1-2(b) [Fail-Closed 무손실 보존]: 비문자열(BLOB·INTEGER 혼재/�
     } finally {
       freshStore.close();
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2-B1(1) [쓰기 잠금 전 외부 컬럼·행 커밋 레이스 차단]: pre-check 직후 BEGIN IMMEDIATE 직전에 타 연결이 external_note 컬럼과 행을 커밋하면 잠금 후 재조회로 중단하고 원본·컬럼·행을 100% 보존한다(백업 0건)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r2-b1-race-'));
+  const resPath = join(dir, 'research.sqlite');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const seedDb = createLegacyTypelessResearchDb(resPath);
+    try {
+      seedDb.exec(`
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('000111', NULL, 'lin-1', 'research', 'trend_following', 1, '{"id":"000111"}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+      `);
+    } finally {
+      seedDb.close();
+    }
+
+    const { SQLITE_OK, SQLITE_TRANSACTION } = sqliteConstants;
+    let interceptedBeforeBegin = false;
+
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: resPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+          configureDatabase: (db) => {
+            db.setAuthorizer((actionCode, arg1) => {
+              if (!interceptedBeforeBegin && actionCode === SQLITE_TRANSACTION && arg1 === 'BEGIN') {
+                interceptedBeforeBegin = true;
+                // A의 pre-check 완료 직후 ~ BEGIN IMMEDIATE 잠금 획득 직전에 외부 연결 B가 스키마+데이터 변경 커밋!
+                const connB = new DatabaseSync(resPath);
+                try {
+                  connB.exec("ALTER TABLE research_genomes ADD COLUMN external_note TEXT");
+                  connB.exec("UPDATE research_genomes SET external_note = 'committed' WHERE genome_id = '000111'");
+                  connB.exec(`
+                    INSERT INTO research_genomes (
+                      genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+                      genome_json, created_at, updated_at, external_note
+                    ) VALUES ('000222', '000111', 'lin-1', 'research', 'mean_reversion', 0, '{"id":"000222"}', '2026-12-05T00:01:00.000Z', '2026-12-05T00:01:00.000Z', 'committed-row-2');
+                  `);
+                } finally {
+                  connB.close();
+                }
+              }
+              return SQLITE_OK;
+            });
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
+    );
+    assert.equal(interceptedBeforeBegin, true);
+
+    const backupFiles = readdirSync(dir).filter((f) => f.includes('.bak') || f.includes('.stage-'));
+    assert.deepEqual(backupFiles, [], '미지원 스키마 중단 시 잔류 백업·스테이징 파일이 0개여야 한다');
+
+    const verifyDb = new DatabaseSync(resPath, { readOnly: true });
+    try {
+      const cols = verifyDb.prepare('PRAGMA table_info(research_genomes)').all() as Array<{ name: string }>;
+      assert.ok(cols.some((c) => c.name === 'external_note'), '원본의 external_note 컬럼이 보존되어야 한다');
+      const rows = (
+        verifyDb
+          .prepare('SELECT genome_id, external_note FROM research_genomes ORDER BY rowid ASC')
+          .all() as Array<{ genome_id: string; external_note: string }>
+      ).map((r) => ({ genome_id: r.genome_id, external_note: r.external_note }));
+      assert.deepEqual(rows, [
+        { genome_id: '000111', external_note: 'committed' },
+        { genome_id: '000222', external_note: 'committed-row-2' },
+      ]);
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2-B1(2) [동시 초기화 단일 재구축 보장]: 두 연결 인터리빙 및 두 OS 자식 프로세스 BEGIN 직전 배리어 동기화 시 양쪽 모두 성공하고 백업 1개·재구축 1회만 수행된다(WAL·DELETE 양쪽 검증)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r2-b1-mp-'));
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    // 1) 동일 프로세스 내 두 연결 인터리빙(A의 BEGIN 직전에 B가 먼저 이관 완료)
+    const interleaveDbPath = join(dir, 'research-interleave.sqlite');
+    const interleaveWsPath = join(dir, 'ws-interleave.sqlite');
+    const s1 = createLegacyTypelessResearchDb(interleaveDbPath);
+    s1.exec(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000123', NULL, 'lin-1', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+    `);
+    s1.close();
+
+    const { SQLITE_OK, SQLITE_TRANSACTION, SQLITE_DROP_TABLE } = sqliteConstants;
+    let connADropCount = 0;
+    let connBBuiltBackup: string | null = null;
+    let hookedOnce = false;
+
+    const storeA = new ResearchStore({
+      researchDbPath: interleaveDbPath,
+      workspaceDbPath: interleaveWsPath,
+      seedsDir: emptySeedsDir,
+      configureDatabase: (db) => {
+        db.setAuthorizer((actionCode, arg1) => {
+          if (actionCode === SQLITE_DROP_TABLE && arg1 === 'research_genomes') {
+            connADropCount += 1;
+          }
+          if (!hookedOnce && actionCode === SQLITE_TRANSACTION && arg1 === 'BEGIN') {
+            hookedOnce = true;
+            const storeB = new ResearchStore({
+              researchDbPath: interleaveDbPath,
+              workspaceDbPath: interleaveWsPath,
+              seedsDir: emptySeedsDir,
+            });
+            connBBuiltBackup = storeB.preMigrationBackupPath;
+            storeB.close();
+          }
+          return SQLITE_OK;
+        });
+      },
+    });
+    try {
+      assert.ok(connBBuiltBackup, '선행 연결 B가 1회 백업을 생성해야 한다');
+      assert.equal(storeA.preMigrationBackupPath, null, '후행 연결 A는 백업을 중복 생성하지 않아야 한다');
+      assert.equal(connADropCount, 0, '후행 연결 A는 테이블 DROP/재구축을 0회 수행해야 한다');
+      const interleaveBaks = readdirSync(dir).filter(
+        (f) => f.startsWith('research-interleave.sqlite') && f.includes('.bak'),
+      );
+      assert.equal(interleaveBaks.length, 1);
+    } finally {
+      storeA.close();
+    }
+
+    // 2) 두 OS 자식 프로세스를 BEGIN IMMEDIATE 직전 배리어 동기화 (WAL 모드 & DELETE 모드 각각 실증)
+    const workerEntryPath = join(dir, 'mp-worker.ts');
+    const storeModulePath = join(import.meta.dirname, '..', 'server', 'research', 'research-store.ts');
+    writeFileSync(
+      workerEntryPath,
+      `
+      import fs from 'node:fs';
+      import { constants as sqliteConstants } from 'node:sqlite';
+      import { ResearchStore } from ${JSON.stringify(storeModulePath)};
+
+      const [resPath, wsPath, seedsDir, readyFile, goFile] = process.argv.slice(2);
+      let dropGenomesCount = 0;
+      let synced = false;
+      const store = new ResearchStore({
+        researchDbPath: resPath,
+        workspaceDbPath: wsPath,
+        seedsDir,
+        configureDatabase: (db) => {
+          db.setAuthorizer((code, arg1) => {
+            if (code === sqliteConstants.SQLITE_DROP_TABLE && arg1 === 'research_genomes') {
+              dropGenomesCount += 1;
+            }
+            if (!synced && code === sqliteConstants.SQLITE_TRANSACTION && arg1 === 'BEGIN') {
+              synced = true;
+              fs.writeFileSync(readyFile, '1');
+              const sab = new Int32Array(new SharedArrayBuffer(4));
+              const deadline = Date.now() + 4000;
+              while (!fs.existsSync(goFile) && Date.now() < deadline) {
+                Atomics.wait(sab, 0, 0, 5);
+              }
+            }
+            return sqliteConstants.SQLITE_OK;
+          });
+        },
+      });
+      const out = {
+        dropGenomesCount,
+        backupCreated: store.preMigrationBackupPath !== null,
+        genomeFound: store.getGenome('000987')?.genomeId === '000987',
+      };
+      store.close();
+      process.stdout.write(JSON.stringify(out) + '\\n');
+      `,
+      'utf8',
+    );
+
+    for (const journalMode of ['WAL', 'DELETE'] as const) {
+      const mpDbPath = join(dir, `research-mp-${journalMode}.sqlite`);
+      const mpWsPath = join(dir, `ws-mp-${journalMode}.sqlite`);
+      const setupDb = createLegacyTypelessResearchDb(mpDbPath);
+      setupDb.exec(`PRAGMA journal_mode = ${journalMode};`);
+      setupDb.exec(`
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('000987', NULL, 'lin-mp', 'research', 'trend_following', 1, '{"id":"000987"}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+      `);
+      setupDb.close();
+
+      const r1 = join(dir, `ready1-${journalMode}`);
+      const r2 = join(dir, `ready2-${journalMode}`);
+      const go = join(dir, `go-${journalMode}`);
+
+      const runChild = (readyPath: string) =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            ['--no-warnings', '--import', 'tsx', workerEntryPath, mpDbPath, mpWsPath, emptySeedsDir, readyPath, go],
+            { stdio: ['ignore', 'pipe', 'pipe'] },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout.setEncoding('utf8');
+          child.stderr.setEncoding('utf8');
+          child.stdout.on('data', (c) => { stdout += c; });
+          child.stderr.on('data', (c) => { stderr += c; });
+          child.on('error', reject);
+          child.on('exit', (code) => resolve({ code, stdout, stderr }));
+        });
+
+      const p1 = runChild(r1);
+      const p2 = runChild(r2);
+      const waitDeadline = Date.now() + 8_000;
+      while ((!existsSync(r1) || !existsSync(r2)) && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(existsSync(r1) && existsSync(r2), true, `${journalMode}: 두 자식 프로세스 모두 BEGIN 직전 배리어에 도달해야 한다`);
+      writeFileSync(go, 'go', 'utf8');
+
+      const [res1, res2] = await Promise.all([p1, p2]);
+      assert.equal(res1.code, 0, `${journalMode} child1 실패: ${res1.stderr}`);
+      assert.equal(res2.code, 0, `${journalMode} child2 실패: ${res2.stderr}`);
+
+      const parsed1 = JSON.parse(res1.stdout.trim()) as {
+        dropGenomesCount: number;
+        backupCreated: boolean;
+        genomeFound: boolean;
+      };
+      const parsed2 = JSON.parse(res2.stdout.trim()) as {
+        dropGenomesCount: number;
+        backupCreated: boolean;
+        genomeFound: boolean;
+      };
+      assert.equal(parsed1.genomeFound, true);
+      assert.equal(parsed2.genomeFound, true);
+      assert.equal(
+        parsed1.dropGenomesCount + parsed2.dropGenomesCount,
+        1,
+        `${journalMode}: 두 프로세스 합산 테이블 재구축(DROP)은 정확히 1회여야 한다`,
+      );
+      assert.equal(
+        Number(parsed1.backupCreated) + Number(parsed2.backupCreated),
+        1,
+        `${journalMode}: 두 프로세스 합산 백업 생성은 정확히 1회여야 한다`,
+      );
+
+      const modeBaks = readdirSync(dir).filter(
+        (f) => f.startsWith(`research-mp-${journalMode}.sqlite`) && f.includes('.bak'),
+      );
+      assert.equal(modeBaks.length, 1, `${journalMode}: 디스크 백업 파일은 정확히 1개여야 한다`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2-M1 [NOT NULL 기본키 · 빈/공백 ID 차단 · 약한 TEXT PK 자동 강화]: 신규·이관 DB 모두 NULL 및 빈/공백 ID 삽입을 거부하고 구 DB의 빈 ID는 Fail-Closed 중단하며 notnull=0 약한 TEXT PK DB도 자동 강화 이관한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r2-m1-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  const assertStrictPkEnforced = (db: DatabaseSync) => {
+    const cols = db.prepare('PRAGMA table_info(research_genomes)').all() as Array<{
+      name: string;
+      type: string;
+      notnull: number;
+      pk: number;
+    }>;
+    const pk = cols.find((c) => c.name === 'genome_id')!;
+    assert.equal(pk.pk, 1);
+    assert.equal(pk.type, 'TEXT');
+    assert.equal(pk.notnull, 1, 'genome_id는 반드시 NOT NULL(notnull=1)이어야 한다');
+
+    const ins = db.prepare(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES (?, NULL, 'lin-check', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z')
+    `);
+    assert.throws(() => ins.run(null), /NOT NULL constraint failed/i);
+    assert.throws(() => ins.run(''), /CHECK constraint failed/i);
+    assert.throws(() => ins.run('   '), /CHECK constraint failed/i);
+    assert.throws(() => ins.run('\t\n\r'), /CHECK constraint failed/i);
+  };
+
+  try {
+    // 1) 신규 DB 검증
+    const freshPath = join(dir, 'fresh.sqlite');
+    const freshStore = new ResearchStore({
+      researchDbPath: freshPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      assertStrictPkEnforced((freshStore as unknown as { db: DatabaseSync }).db);
+    } finally {
+      freshStore.close();
+    }
+
+    // 2) 구 타입리스 DB 이관 후 제약 검증
+    const migPath = join(dir, 'migrated.sqlite');
+    const migSeed = createLegacyTypelessResearchDb(migPath);
+    migSeed.exec(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000123', NULL, 'lin-1', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+    `);
+    migSeed.close();
+
+    const migStore = new ResearchStore({
+      researchDbPath: migPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      assertStrictPkEnforced((migStore as unknown as { db: DatabaseSync }).db);
+    } finally {
+      migStore.close();
+    }
+
+    // 3) 구 DB에 빈 문자열('') 또는 공백('   ') genome_id가 있는 경우 원본 변경 전 Fail-Closed 거부(백업 0건)
+    for (const [idx, badId] of ['', '   ', '\t\n'].entries()) {
+      const emptyIdPath = join(dir, `bad-empty-${idx}.sqlite`);
+      const badDb = createLegacyTypelessResearchDb(emptyIdPath);
+      badDb
+        .prepare(
+          `INSERT INTO research_genomes (
+            genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+            genome_json, created_at, updated_at
+          ) VALUES (?, NULL, 'lin-bad', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z')`,
+        )
+        .run(badId);
+      badDb.close();
+
+      assert.throws(
+        () =>
+          new ResearchStore({
+            researchDbPath: emptyIdPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          }),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_EMPTY_GENOME_ID',
+      );
+      assert.equal(existsSync(`${emptyIdPath}.pre-text-pk.bak`), false);
+    }
+
+    // 4) 이미 genome_id TEXT PRIMARY KEY이지만 notnull=0(및 CHECK 누락)인 약한 스키마 DB도 놓치지 않고 강화 이관
+    const weakTextPath = join(dir, 'weak-text.sqlite');
+    const weakDb = new DatabaseSync(weakTextPath);
+    weakDb.exec(`
+      CREATE TABLE research_genomes (
+        genome_id TEXT PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('weak-id-1', NULL, 'lin-weak', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+    `);
+    weakDb.close();
+
+    const upgradedWeakStore = new ResearchStore({
+      researchDbPath: weakTextPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      assert.ok(upgradedWeakStore.preMigrationBackupPath, '약한 TEXT PK 스키마 강화 시에도 백업이 생성되어야 한다');
+      assertStrictPkEnforced((upgradedWeakStore as unknown as { db: DatabaseSync }).db);
+      assert.equal(upgradedWeakStore.getGenome('weak-id-1')?.genomeId, 'weak-id-1');
+    } finally {
+      upgradedWeakStore.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2-M2 [커스텀 인라인 제약·COLLATE·UNIQUE·DEFAULT·CHECK 보존 Fail-Closed]: 비공식 인라인 제약이나 자동 인덱스가 있는 research_genomes는 백업·변경 전 UNSUPPORTED_SCHEMA로 중단하고 원본 제약을 100% 보존한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r2-m2-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const customDbPath = join(dir, 'custom-constraints.sqlite');
+    const customDb = new DatabaseSync(customDbPath);
+    customDb.exec(`
+      CREATE TABLE research_genomes (
+        genome_id PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL DEFAULT 'sam' COLLATE NOCASE UNIQUE CHECK(length(family) <= 10),
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO research_genomes (
+        genome_id, lineage_id, stage, unconstrained, genome_json, created_at, updated_at
+      ) VALUES ('g-1', 'lin-1', 'research', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+    `);
+    customDb.close();
+
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: customDbPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA' &&
+        err.message.includes('UNSUPPORTED_SCHEMA'),
+    );
+
+    const baks = readdirSync(dir).filter((f) => f.includes('.bak') || f.includes('.stage-'));
+    assert.deepEqual(baks, [], 'UNSUPPORTED_SCHEMA 중단 시 잔류 백업이 0개여야 한다');
+
+    // 원본의 DEFAULT 'sam', COLLATE NOCASE UNIQUE, CHECK(length(family) <= 10) 제약이 모두 그대로 살아있는지 실증
+    const checkDb = new DatabaseSync(customDbPath);
+    try {
+      const row = checkDb
+        .prepare("SELECT family FROM research_genomes WHERE genome_id = 'g-1'")
+        .get() as { family: string };
+      assert.equal(row.family, 'sam');
+
+      // COLLATE NOCASE + UNIQUE: 'SAM' 삽입 시 거부되어야 함
+      assert.throws(
+        () =>
+          checkDb.exec(`
+            INSERT INTO research_genomes (
+              genome_id, lineage_id, stage, family, unconstrained, genome_json, created_at, updated_at
+            ) VALUES ('g-2', 'lin-2', 'research', 'SAM', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+          `),
+        /UNIQUE constraint failed/i,
+      );
+
+      // 길이 CHECK(<= 10): 11자 UPDATE 시 거부되어야 함
+      assert.throws(
+        () => checkDb.exec("UPDATE research_genomes SET family = 'elevenchars' WHERE genome_id = 'g-1'"),
+        /CHECK constraint failed/i,
+      );
+    } finally {
+      checkDb.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2-M3 [종속 뷰 · 중첩 뷰 · 타 테이블/뷰 트리거 보존 및 조회 검증]: research_genomes 참조 뷰·중첩 뷰·타 테이블 트리거·INSTEAD OF 트리거를 모두 무손실 복원하고 검증한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r2-m3-'));
+  const resPath = join(dir, 'research-views.sqlite');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const legacyDb = createLegacyTypelessResearchDb(resPath);
+    const viewVgSql = 'CREATE VIEW vg AS SELECT genome_id, family, stage FROM research_genomes';
+    const viewVg2Sql =
+      'CREATE VIEW "vg_nested ""quoted""" AS SELECT genome_id, family FROM vg WHERE stage = \'research\'';
+    const viewLiteralSql = "CREATE VIEW v_literal_only AS SELECT 'research_genomes' AS table_label";
+    const extTrgSql = `CREATE TRIGGER trg_runs_audit_genomes AFTER INSERT ON research_runs
+      BEGIN
+        INSERT INTO ext_audit_log (note)
+        SELECT 'run:' || NEW.id || ':genomes:' || COUNT(*) FROM vg;
+      END`;
+    const insteadTrgSql = `CREATE TRIGGER trg_vg_instead INSTEAD OF INSERT ON vg
+      BEGIN
+        INSERT INTO ext_audit_log (note) VALUES ('instead:' || NEW.genome_id);
+      END`;
+
+    try {
+      legacyDb.exec(`
+        CREATE TABLE ext_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL);
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('000123', NULL, 'lin-view', 'research', 'trend_following', 1, '{"id":"000123"}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+        ${viewVgSql};
+        ${viewVg2Sql};
+        ${viewLiteralSql};
+        ${extTrgSql};
+        ${insteadTrgSql};
+      `);
+    } finally {
+      legacyDb.close();
+    }
+
+    const store = new ResearchStore({
+      researchDbPath: resPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      const vgRows = (
+        db.prepare('SELECT genome_id, family FROM vg').all() as Array<{
+          genome_id: string;
+          family: string;
+        }>
+      ).map((r) => ({ genome_id: r.genome_id, family: r.family }));
+      assert.deepEqual(vgRows, [{ genome_id: '000123', family: 'trend_following' }]);
+
+      const nestedRows = (
+        db.prepare('SELECT genome_id, family FROM "vg_nested ""quoted"""').all() as Array<{
+          genome_id: string;
+          family: string;
+        }>
+      ).map((r) => ({ genome_id: r.genome_id, family: r.family }));
+      assert.deepEqual(nestedRows, [{ genome_id: '000123', family: 'trend_following' }]);
+
+      const litRows = (
+        db.prepare('SELECT table_label FROM v_literal_only').all() as Array<{ table_label: string }>
+      ).map((r) => r.table_label);
+      assert.deepEqual(litRows, ['research_genomes']);
+
+      // 뷰 및 트리거 원본 SQL 보존 확인
+      const masterObjects = new Map(
+        (
+          db
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('view', 'trigger') AND sql IS NOT NULL")
+            .all() as Array<{ name: string; sql: string }>
+        ).map((r) => [r.name, r.sql]),
+      );
+      assert.equal(masterObjects.get('vg'), viewVgSql);
+      assert.equal(masterObjects.get('vg_nested "quoted"'), viewVg2Sql);
+      assert.equal(masterObjects.get('v_literal_only'), viewLiteralSql);
+      assert.equal(masterObjects.get('trg_runs_audit_genomes'), extTrgSql);
+      assert.equal(masterObjects.get('trg_vg_instead'), insteadTrgSql);
+
+      // 복원된 타 테이블 트리거 & INSTEAD OF 뷰 트리거 실제 발화 검증
+      db.exec(`
+        INSERT INTO research_runs (
+          id, idempotency_key, request_hash, state, revision, dataset_id, dataset_kind,
+          seed, mode, budget_preset, config_json, progress_json, created_at, updated_at
+        ) VALUES ('run-v1', NULL, 'h', 'completed', 1, 'ds-1', 'synthetic_regime_benchmark', 's', 'evolution', 'quick', '{}', '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+        INSERT INTO vg (genome_id, family, stage) VALUES ('000999', 'mean_reversion', 'research');
+      `);
+      const notes = (
+        db.prepare('SELECT note FROM ext_audit_log ORDER BY id ASC').all() as Array<{ note: string }>
+      ).map((r) => r.note);
+      assert.deepEqual(notes, ['run:run-v1:genomes:1', 'instead:000999']);
+    } finally {
+      store.close();
+    }
+
+    // 순환 참조 뷰(vc1 <-> vc2)가 존재하는 비정상 구 DB는 백업·원본 변경 전 SCHEMA_MIGRATION_DEPENDENCY_CYCLE로 중단
+    const cycleDbPath = join(dir, 'research-cycle.sqlite');
+    const cycleDb = createLegacyTypelessResearchDb(cycleDbPath);
+    cycleDb.exec(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000123', NULL, 'lin-cyc', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+      CREATE VIEW vc1 AS SELECT genome_id FROM research_genomes UNION ALL SELECT genome_id FROM vc2;
+      CREATE VIEW vc2 AS SELECT genome_id FROM vc1;
+    `);
+    cycleDb.close();
+
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: cycleDbPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_DEPENDENCY_CYCLE',
+    );
+    assert.equal(existsSync(`${cycleDbPath}.pre-text-pk.bak`), false);
+
+    // 종속 뷰가 깨진 참조(missing_table)를 포함해 복원 후 SELECT ... LIMIT 0 검증에 실패하면 전체 ROLLBACK 및 잔류 백업 회수
+    const brokenViewDbPath = join(dir, 'research-broken-view.sqlite');
+    const brokenViewDb = createLegacyTypelessResearchDb(brokenViewDbPath);
+    brokenViewDb.exec(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000123', NULL, 'lin-bv', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+      CREATE VIEW v_broken AS SELECT g.genome_id FROM research_genomes g JOIN ghost_missing_tbl m ON m.id = g.genome_id;
+    `);
+    brokenViewDb.close();
+
+    assert.throws(
+      () =>
+        new ResearchStore({
+          researchDbPath: brokenViewDbPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+        }),
+      /no such table: (?:main\.)?ghost_missing_tbl/i,
+    );
+    assert.equal(existsSync(`${brokenViewDbPath}.pre-text-pk.bak`), false);
+    const verifyBrokenRollback = new DatabaseSync(brokenViewDbPath, { readOnly: true });
+    try {
+      const cols = verifyBrokenRollback
+        .prepare('PRAGMA table_info(research_genomes)')
+        .all() as Array<{ name: string; type: string }>;
+      assert.equal(cols.find((c) => c.name === 'genome_id')?.type, '');
+      const vRow = verifyBrokenRollback
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'view' AND name = 'v_broken'")
+        .get() as { name: string } | undefined;
+      assert.equal(vRow?.name, 'v_broken');
+    } finally {
+      verifyBrokenRollback.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2-M4 [DatabaseSync.serialize 무의존 Node 24.0+ 백업]: serialize 부재 환경에서도 WAL(미체크포인트 포함) 및 DELETE 저널 모드 모두 0600 무결성 백업과 무손실 이관에 성공한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r2-m4-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  const proto = DatabaseSync.prototype as unknown as Record<string, unknown>;
+  const origDescriptor = Object.getOwnPropertyDescriptor(proto, 'serialize');
+  Object.defineProperty(proto, 'serialize', {
+    value: undefined,
+    writable: true,
+    configurable: true,
+  });
+
+  try {
+    assert.equal(typeof (DatabaseSync.prototype as { serialize?: unknown }).serialize, 'undefined');
+
+    for (const mode of ['WAL', 'DELETE'] as const) {
+      const dbPath = join(dir, `research-${mode}.sqlite`);
+      const holderOrSetup = createLegacyTypelessResearchDb(dbPath);
+      holderOrSetup.exec(`PRAGMA journal_mode = ${mode};`);
+      if (mode === 'WAL') {
+        holderOrSetup.exec('PRAGMA wal_autocheckpoint = 0;');
+      }
+      holderOrSetup.exec(`
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES
+          ('000123', NULL, 'lin-m4', 'research', 'trend_following', 1, '{"id":"000123"}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z'),
+          ('999999', '000123', 'lin-m4', 'candidate', 'mean_reversion', 0, '{"id":"999999"}', '2026-12-05T00:01:00.000Z', '2026-12-05T00:01:00.000Z');
+      `);
+      // WAL 모드에서는 별도 읽기 연결을 열어 두어 미체크포인트 WAL 프레임을 강제 유지한 채 테스트
+      if (mode === 'DELETE') {
+        holderOrSetup.close();
+      }
+
+      let migratedStore: ResearchStore | null = null;
+      try {
+        migratedStore = new ResearchStore({
+          researchDbPath: dbPath,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+        });
+        const bakPath = migratedStore.preMigrationBackupPath;
+        assert.ok(bakPath, `${mode}: 백업 파일이 생성되어야 한다`);
+        const bakStat = lstatSync(bakPath!);
+        assert.equal(bakStat.mode & 0o777, 0o600, `${mode}: 백업 권한은 0o600이어야 한다`);
+
+        const bakDb = new DatabaseSync(bakPath!, { readOnly: true });
+        try {
+          const integ = bakDb.prepare('PRAGMA integrity_check').get() as { integrity_check: string };
+          assert.equal(integ.integrity_check, 'ok');
+          const bakCols = bakDb.prepare('PRAGMA table_info(research_genomes)').all() as Array<{
+            name: string;
+            type: string;
+          }>;
+          assert.equal(bakCols.find((c) => c.name === 'genome_id')?.type, '');
+          const bakIds = (
+            bakDb
+              .prepare('SELECT genome_id FROM research_genomes ORDER BY rowid ASC')
+              .all() as Array<{ genome_id: string }>
+          ).map((r) => r.genome_id);
+          assert.deepEqual(bakIds, ['000123', '999999']);
+        } finally {
+          bakDb.close();
+        }
+
+        assert.equal(migratedStore.getGenome('000123')?.genomeId, '000123');
+        assert.equal(migratedStore.getGenome('999999')?.genomeId, '999999');
+      } finally {
+        migratedStore?.close();
+        if (mode === 'WAL') {
+          holderOrSetup.close();
+        }
+      }
+    }
+  } finally {
+    if (origDescriptor) {
+      Object.defineProperty(proto, 'serialize', origDescriptor);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R2-m1 [0400 읽기 전용 파일 및 query_only 연결 실패 시 잔류 백업 0개]: SQLITE_READONLY로 중단될 때 디렉터리에 백업·임시 파일이 단 1개도 남지 않는다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-2a-r2-m1-ro-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    // 1) 0400 읽기 전용 파일 (WAL 모드 & DELETE 모드 각각 검증)
+    for (const mode of ['WAL', 'DELETE'] as const) {
+      const roFileDbPath = join(dir, `ro-file-${mode}.sqlite`);
+      const setup = createLegacyTypelessResearchDb(roFileDbPath);
+      setup.exec(`PRAGMA journal_mode = ${mode};`);
+      setup.exec(`
+        INSERT INTO research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('000123', NULL, 'lin-ro', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+      `);
+      setup.close();
+
+      chmodSync(roFileDbPath, 0o400);
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          assert.throws(
+            () =>
+              new ResearchStore({
+                researchDbPath: roFileDbPath,
+                workspaceDbPath: wsPath,
+                seedsDir: emptySeedsDir,
+              }),
+            (err: unknown) =>
+              typeof err === 'object' &&
+              err !== null &&
+              'errcode' in err &&
+              ((err as { errcode: number }).errcode & 0xff) === 8,
+          );
+        }
+
+        const leftover = readdirSync(dir).filter(
+          (f) => f.startsWith(`ro-file-${mode}.sqlite`) && (f.includes('.bak') || f.includes('.stage-')),
+        );
+        assert.deepEqual(leftover, [], `${mode} 0400 실패 후 잔류 백업·스테이징 파일은 0개여야 한다`);
+      } finally {
+        chmodSync(roFileDbPath, 0o600);
+      }
+    }
+
+    // 2) PRAGMA query_only = ON 연결 실패 검증
+    const queryOnlyDbPath = join(dir, 'query-only.sqlite');
+    const qSetup = createLegacyTypelessResearchDb(queryOnlyDbPath);
+    qSetup.exec(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000123', NULL, 'lin-qo', 'research', 'trend_following', 1, '{}', '2026-12-05T00:00:00.000Z', '2026-12-05T00:00:00.000Z');
+    `);
+    qSetup.close();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.throws(
+        () =>
+          new ResearchStore({
+            researchDbPath: queryOnlyDbPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+            configureDatabase: (db) => {
+              db.exec('PRAGMA query_only = ON');
+            },
+          }),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          'errcode' in err &&
+          ((err as { errcode: number }).errcode & 0xff) === 8,
+      );
+    }
+
+    const qoLeftover = readdirSync(dir).filter(
+      (f) => f.startsWith('query-only.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+    );
+    assert.deepEqual(qoLeftover, [], 'query_only=ON 실패 후 잔류 백업·스테이징 파일은 0개여야 한다');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
