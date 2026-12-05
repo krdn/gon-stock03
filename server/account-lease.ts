@@ -221,6 +221,18 @@ export function isTestRunnerEnvironment(
 }
 
 /**
+ * 프로덕션 호스트 전역 상태 루트 디렉터리(`${XDG_STATE_HOME || ~/.local/state}/gon-stock03`)를 도출한다.
+ */
+export function resolveHostStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  const xdgState = env.XDG_STATE_HOME?.trim();
+  const baseStateHome =
+    xdgState && xdgState.length > 0
+      ? resolve(xdgState)
+      : join(env.HOME?.trim() ? resolve(env.HOME.trim()) : homedir(), '.local', 'state');
+  return join(baseStateHome, 'gon-stock03');
+}
+
+/**
  * 프로덕션 호스트 전역 계좌 Lease 디렉터리(`${XDG_STATE_HOME || ~/.local/state}/gon-stock03/account-leases`)를 도출한다.
  * - `STOCK_ACCOUNT_LEASE_DIR` 환경변수가 지정되면 최우선 적용한다.
  * - 테스트 러너 실행(`NODE_ENV=test`, `NODE_TEST_CONTEXT`, `PLAYWRIGHT_TEST`, `E2E_WORKERS`, `--test` 플래그 등)에서만
@@ -249,14 +261,8 @@ export function resolveDefaultAccountLeaseDir(
     return { leaseDir: `${resolve(dbPath)}.account-leases`, ephemeral: false };
   }
 
-  const xdgState = env.XDG_STATE_HOME?.trim();
-  const baseStateHome =
-    xdgState && xdgState.length > 0
-      ? resolve(xdgState)
-      : join(env.HOME?.trim() ? resolve(env.HOME.trim()) : homedir(), '.local', 'state');
-
   return {
-    leaseDir: join(baseStateHome, 'gon-stock03', 'account-leases'),
+    leaseDir: join(resolveHostStateDir(env), 'account-leases'),
     ephemeral: false,
   };
 }
