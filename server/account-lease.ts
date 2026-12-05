@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -45,6 +53,16 @@ export interface AccountLeaseHandle {
   readonly accountFingerprint: string;
   readonly handleId: symbol;
   readonly record: AccountLeaseRecord;
+}
+
+/** SQLite 쓰기 잠금과 무관하게 보존 소유권을 증빙하는 디스크 사이드카 마커(`R7 Major 4`). */
+export interface AccountLeasePreserveSidecar {
+  accountFingerprint: string;
+  leaseToken: string;
+  ownerPid: number;
+  ownerStartedAt: string;
+  ownerProcessStartTime?: string | null;
+  markedAt: string;
 }
 
 /**
@@ -216,6 +234,15 @@ export class AccountLeaseManager {
   private readonly now: () => number;
   private readonly heartbeatIntervalMs: number;
   private readonly heldAccounts = new Set<string>();
+  private readonly heldLeaseMeta = new Map<
+    string,
+    {
+      leaseToken: string;
+      ownerPid: number;
+      ownerStartedAt: string;
+      ownerProcessStartTime: string | null;
+    }
+  >();
   private readonly persistentAccounts = new Set<string>();
   private readonly persistentHandles = new Map<string, Set<symbol>>();
   private readonly transientCounts = new Map<string, number>();
@@ -259,6 +286,128 @@ export class AccountLeaseManager {
       throw new Error('유효한 계좌 지문(SHA-256 hex)이 필요합니다.');
     }
     return trimmed;
+  }
+
+  /**
+   * 계좌별 디스크 사이드카 보존 마커 파일 경로(`<leaseDir>/preserve-<accountFingerprint>.lock.json`)를 반환한다(`R7 Major 4`).
+   */
+  preserveSidecarPath(accountFingerprint: string): string {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    return join(this.leaseDir, `preserve-${fp}.lock.json`);
+  }
+
+  /**
+   * 계좌별 디스크 사이드카 보존 마커를 읽어 유효성을 검증해 반환한다(없거나 손상 시 `null`).
+   */
+  readPreserveSidecar(accountFingerprint: string): AccountLeasePreserveSidecar | null {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    const sidecarPath = join(this.leaseDir, `preserve-${fp}.lock.json`);
+    if (!existsSync(sidecarPath)) return null;
+    try {
+      const raw = JSON.parse(readFileSync(sidecarPath, 'utf8')) as Record<string, unknown>;
+      if (
+        typeof raw !== 'object' ||
+        raw === null ||
+        raw.accountFingerprint !== fp ||
+        typeof raw.leaseToken !== 'string' ||
+        raw.leaseToken.length === 0 ||
+        typeof raw.ownerPid !== 'number' ||
+        !Number.isInteger(raw.ownerPid) ||
+        raw.ownerPid <= 0 ||
+        typeof raw.ownerStartedAt !== 'string' ||
+        raw.ownerStartedAt.length === 0 ||
+        typeof raw.markedAt !== 'string'
+      ) {
+        return null;
+      }
+      const ownerProcessStartTime =
+        typeof raw.ownerProcessStartTime === 'string' && raw.ownerProcessStartTime.length > 0
+          ? raw.ownerProcessStartTime
+          : raw.ownerProcessStartTime === null
+            ? null
+            : undefined;
+      return {
+        accountFingerprint: fp,
+        leaseToken: raw.leaseToken,
+        ownerPid: raw.ownerPid,
+        ownerStartedAt: raw.ownerStartedAt,
+        ...(ownerProcessStartTime !== undefined ? { ownerProcessStartTime } : {}),
+        markedAt: raw.markedAt,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writePreserveSidecar(fp: string): void {
+    this.ensureLeaseDir();
+    const meta = this.heldLeaseMeta.get(fp) ?? {
+      leaseToken: this.instanceId,
+      ownerPid: this.pid,
+      ownerStartedAt: this.startedAt,
+      ownerProcessStartTime: this.processStartTime,
+    };
+    const payload: AccountLeasePreserveSidecar = {
+      accountFingerprint: fp,
+      leaseToken: meta.leaseToken,
+      ownerPid: meta.ownerPid,
+      ownerStartedAt: meta.ownerStartedAt,
+      ownerProcessStartTime: meta.ownerProcessStartTime,
+      markedAt: new Date(this.now()).toISOString(),
+    };
+    const finalPath = join(this.leaseDir, `preserve-${fp}.lock.json`);
+    const tmpPath = join(this.leaseDir, `.preserve-${fp}.${this.pid}.${randomUUID()}.tmp`);
+    try {
+      writeFileSync(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {
+        // 일부 파일시스템 권한 제한 무시
+      }
+      renameSync(tmpPath, finalPath);
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
+  }
+
+  private removePreserveSidecarUnconditionally(fp: string): void {
+    try {
+      rmSync(join(this.leaseDir, `preserve-${fp}.lock.json`), { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private removePreserveSidecarIfOwned(fp: string): void {
+    const existing = this.readPreserveSidecar(fp);
+    if (!existing) return;
+    if (existing.leaseToken === this.instanceId && existing.ownerPid === this.pid) {
+      this.removePreserveSidecarUnconditionally(fp);
+    }
+  }
+
+  private doesPreserveSidecarMatch(existing: AccountLeaseRecord): boolean {
+    const sidecar = this.readPreserveSidecar(existing.accountFingerprint);
+    if (!sidecar) return false;
+    if (
+      sidecar.leaseToken !== existing.instanceId ||
+      sidecar.ownerPid !== existing.pid ||
+      sidecar.ownerStartedAt !== existing.startedAt
+    ) {
+      return false;
+    }
+    if (
+      sidecar.ownerProcessStartTime !== undefined &&
+      sidecar.ownerProcessStartTime !== existing.processStartTime
+    ) {
+      return false;
+    }
+    return true;
   }
 
   private ensureLeaseDir(): void {
@@ -442,7 +591,9 @@ export class AccountLeaseManager {
         return true;
       }
     }
-    if (!existing.preserveUntilExit) {
+    const preservedByFlagOrSidecar =
+      Boolean(existing.preserveUntilExit) || this.doesPreserveSidecarMatch(existing);
+    if (!preservedByFlagOrSidecar) {
       const hbMs = Date.parse(existing.heartbeatAt);
       if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
         return true;
@@ -450,7 +601,7 @@ export class AccountLeaseManager {
     }
     if (existing.pid === process.pid && this.pid === process.pid) {
       if (
-        !existing.preserveUntilExit &&
+        !preservedByFlagOrSidecar &&
         !activeLeaseInstances.has(existing.instanceId) &&
         !preservedLiveLeaseInstances.has(existing.instanceId)
       ) {
@@ -541,6 +692,7 @@ export class AccountLeaseManager {
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
 
+    let removeStaleOrReacquiredSidecar = false;
     const record = this.runImmediateTx(db, () => {
       const existing = this.readRecordFromDb(db, fp);
 
@@ -553,6 +705,7 @@ export class AccountLeaseManager {
             preserveUntilExit: false,
           };
           this.upsertRecordInDb(db, refreshed);
+          removeStaleOrReacquiredSidecar = true;
           return refreshed;
         }
 
@@ -569,6 +722,7 @@ export class AccountLeaseManager {
           );
         }
         // 죽은 PID · 하트비트 TTL 만료 · PID 재사용 · 미등록 과거 인스턴스의 stale lease 원자적 회수
+        removeStaleOrReacquiredSidecar = true;
       }
 
       const created: AccountLeaseRecord = {
@@ -584,7 +738,16 @@ export class AccountLeaseManager {
       return created;
     });
 
+    if (removeStaleOrReacquiredSidecar) {
+      this.removePreserveSidecarUnconditionally(fp);
+    }
     this.heldAccounts.add(fp);
+    this.heldLeaseMeta.set(fp, {
+      leaseToken: record.instanceId,
+      ownerPid: record.pid,
+      ownerStartedAt: record.startedAt,
+      ownerProcessStartTime: record.processStartTime,
+    });
     this.ensureHeartbeatTimer();
     return record;
   }
@@ -610,7 +773,9 @@ export class AccountLeaseManager {
     } catch {
       // 종료 정리 중 SQLite 오류 무시
     } finally {
+      this.removePreserveSidecarIfOwned(fp);
       this.heldAccounts.delete(fp);
+      this.heldLeaseMeta.delete(fp);
       this.stopHeartbeatTimerIfIdle();
     }
     return released;
@@ -1009,8 +1174,22 @@ export class AccountLeaseManager {
     if (requestedPreserve && this.db) {
       this.pendingPreserveTargetCount = targetCount;
       preservedLiveLeaseInstances.add(this.instanceId);
+      // R7 Major 4 (retry-race):
+      // SQLite 쓰기 잠금 유무와 무관하게 계좌별 디스크 사이드카 보존 마커(preserve-<fp>.lock.json, 0o600, temp+rename)를
+      // 가장 먼저 원자 기록하여, 장기 잠금 해제 직후 원소유자 재시도보다 경쟁자 acquire()가 먼저 실행되더라도
+      // 소유 PID 생존·시작시각 일치 동안 TTL 회수를 100% 차단한다.
+      let sidecarError: string | null = null;
+      for (const fp of this.heldAccounts) {
+        try {
+          this.writePreserveSidecar(fp);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          sidecarError = `ACCOUNT_LEASE_PRESERVE_SIDECAR_FAILED: ${msg}`;
+        }
+      }
+
       const { confirmedCount, writeError } = this.tryMarkPreserveUntilExitOnDisk(this.db);
-      if (writeError === null && confirmedCount >= targetCount) {
+      if (sidecarError === null && writeError === null && confirmedCount >= targetCount) {
         this.lastPreservedCountOnClose = confirmedCount;
         this.lastPreserveFailedCountOnClose = 0;
         this.lastPreserveErrorOnClose = null;
@@ -1018,18 +1197,28 @@ export class AccountLeaseManager {
         return;
       }
 
-      // 마킹 미확정: 거짓 성공 집계 금지 + 생존 소유자 보호(DB·하트비트 유지 + .unref() 자동 복구 재시도)
+      // SQLite preserve_until_exit=1 마킹 미확정: 거짓 성공 집계 금지(R5-3/R6-3 계약 유지) + 사이드카 보호 + 재시도 유지
       const failedCount = Math.max(1, targetCount - confirmedCount);
       this.lastPreservedCountOnClose = confirmedCount;
       this.lastPreserveFailedCountOnClose = failedCount;
       this.lastPreserveErrorOnClose =
         writeError ??
+        sidecarError ??
         `ACCOUNT_LEASE_PRESERVE_MARK_FAILED: expected ${targetCount} preserved row(s), confirmed ${confirmedCount}`;
       this.preservePendingOnClose = true;
       this.ensureHeartbeatTimer();
       this.ensurePreserveRetryTimer();
       return;
     }
+
+    const ownedToCleanup = new Set<string>([
+      ...this.heldAccounts,
+      ...this.heldLeaseMeta.keys(),
+    ]);
+    for (const fp of ownedToCleanup) {
+      this.removePreserveSidecarIfOwned(fp);
+    }
+    this.heldLeaseMeta.clear();
 
     this.preservePendingOnClose = false;
     this.stopPreserveRetryTimer();

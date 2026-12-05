@@ -521,6 +521,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS autopilot_signal_books (account TEXT NOT NULL, day TEXT NOT NULL, inputs_hash TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(account, day));
       CREATE TABLE IF NOT EXISTS autopilot_claims (signal_key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, account TEXT NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, side TEXT NOT NULL, intent TEXT NOT NULL, reserved_amount INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS autopilot_positions (account TEXT NOT NULL, code TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
+      CREATE TABLE IF NOT EXISTS autopilot_monotonic_counters (counter_key TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS autopilot_position_closures (account TEXT NOT NULL, code TEXT NOT NULL, closed_after_claim_rowid INTEGER NOT NULL DEFAULT 0, closed_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_position_tracking (account TEXT NOT NULL, code TEXT NOT NULL, managed_qty INTEGER NOT NULL, sell_fills_json TEXT NOT NULL, ap_buy_fills_json TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(account, code));
       CREATE TABLE IF NOT EXISTS autopilot_loss_latch (account TEXT NOT NULL, day TEXT NOT NULL, baseline_equity REAL NOT NULL, locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)), updated_at TEXT NOT NULL, PRIMARY KEY(account, day));
@@ -4776,6 +4777,36 @@ export class Store {
     }
   }
 
+  private nextAutopilotSeqInTx(counterKey: 'price_obs_seq' | 'position_generation'): number {
+    this.db
+      .prepare(
+        `INSERT INTO autopilot_monotonic_counters (counter_key, seq)
+         VALUES (?, 1)
+         ON CONFLICT(counter_key) DO UPDATE SET seq = autopilot_monotonic_counters.seq + 1`,
+      )
+      .run(counterKey);
+    const row = this.db
+      .prepare('SELECT seq FROM autopilot_monotonic_counters WHERE counter_key = ?')
+      .get(counterKey) as { seq?: unknown } | undefined;
+    return Math.max(1, Math.trunc(Number(row?.seq ?? 1)));
+  }
+
+  currentAutopilotPriceObsSeq(): number {
+    const row = this.db
+      .prepare("SELECT seq FROM autopilot_monotonic_counters WHERE counter_key = 'price_obs_seq'")
+      .get() as { seq?: unknown } | undefined;
+    const n = Number(row?.seq ?? 0);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  }
+
+  autopilotPosition(account: string, code: string): PaperAutopilotPositionState | null {
+    const row = this.db
+      .prepare('SELECT body FROM autopilot_positions WHERE account=? AND code=?')
+      .get(account, code) as { body?: unknown } | undefined;
+    if (!row?.body) return null;
+    return paperAutopilotPositionStateSchema.parse(JSON.parse(String(row.body)));
+  }
+
   autopilotPositions(account: string): PaperAutopilotPositionState[] {
     return this.db
       .prepare('SELECT body FROM autopilot_positions WHERE account=? ORDER BY code')
@@ -4786,17 +4817,36 @@ export class Store {
     account: string,
     position: PaperAutopilotPositionState,
     options?: { syncOwners?: boolean },
-  ) {
+  ): PaperAutopilotPositionState {
     const validated = paperAutopilotPositionStateSchema.parse(position);
     const normalizedManagedQty = validated.managedByAutopilot
       ? Math.min(validated.qty, Math.max(0, Math.trunc(validated.managedQty ?? validated.qty)))
       : 0;
-    const persisted: PaperAutopilotPositionState = {
-      ...validated,
-      managedByAutopilot: normalizedManagedQty > 0 && validated.managedByAutopilot,
-      managedQty: normalizedManagedQty > 0 && validated.managedByAutopilot ? normalizedManagedQty : 0,
-    };
+    const effectiveManaged = normalizedManagedQty > 0 && validated.managedByAutopilot;
+    let saved!: PaperAutopilotPositionState;
     const apply = () => {
+      const existingPos = this.autopilotPosition(account, validated.code);
+      const wasActiveManaged =
+        existingPos !== null &&
+        existingPos.qty > 0 &&
+        existingPos.managedByAutopilot &&
+        (existingPos.managedQty ?? existingPos.qty) > 0;
+      const wasActiveAny = existingPos !== null && existingPos.qty > 0;
+      const positionGeneration = effectiveManaged
+        ? wasActiveManaged && existingPos.positionGeneration !== undefined
+          ? existingPos.positionGeneration
+          : this.nextAutopilotSeqInTx('position_generation')
+        : wasActiveAny && existingPos.positionGeneration !== undefined
+          ? existingPos.positionGeneration
+          : this.nextAutopilotSeqInTx('position_generation');
+      const priceObsSeq = this.nextAutopilotSeqInTx('price_obs_seq');
+      const persisted: PaperAutopilotPositionState = {
+        ...validated,
+        managedByAutopilot: effectiveManaged,
+        managedQty: effectiveManaged ? normalizedManagedQty : 0,
+        positionGeneration,
+        priceObsSeq,
+      };
       this.db
         .prepare(
           `INSERT INTO autopilot_positions (account, code, body, updated_at)
@@ -4827,12 +4877,100 @@ export class Store {
           });
         }
       }
+      saved = persisted;
     };
     if (this.db.isTransaction) {
       apply();
     } else {
       this.runInImmediateTx(apply);
     }
+    return saved;
+  }
+
+  /**
+   * 기존 활성 `autopilot_positions` 행에 대해서만 가격·고가·손절선·시세 관측 메타를 조건부 갱신한다(`R7 Major 3` + `Blocker 2`).
+   * - 행이 삭제되었거나 수량(`qty` / `managedQty` / `position_owners[autopilot]`)이 0주인 경우 절대 재생성(`INSERT`)하지 않고 `null`을 반환한다.
+   * - `checkGeneration`이 활성화된 경우 포지션 개설 세대(`positionGeneration`)가 불일치하면(청산 후 재개설 등) 갱신을 건너뛰고 `null`을 반환한다.
+   * - `expectedMaxPriceObsSeq`가 지정된 경우 시세 조회 도중 더 최신 원장 관측이 반영되었으면(`priceObsSeq > expectedMaxPriceObsSeq`) `null`을 반환한다.
+   * - 수량·소유자 원장(`position_owners`)은 단 1주도 다시 쓰지 않아 전량 매도 포지션 부활을 구조적으로 불가능하게 만든다.
+   */
+  updateExistingAutopilotPositionMarketState(params: {
+    account: string;
+    code: string;
+    checkGeneration?: boolean;
+    expectedGeneration?: number;
+    expectedMaxPriceObsSeq?: number;
+    requireManaged?: boolean;
+    computeNext: (latestDbPos: PaperAutopilotPositionState) => PaperAutopilotPositionState | null;
+  }): PaperAutopilotPositionState | null {
+    const {
+      account,
+      code,
+      checkGeneration = false,
+      expectedGeneration,
+      expectedMaxPriceObsSeq,
+      requireManaged = true,
+      computeNext,
+    } = params;
+
+    let result: PaperAutopilotPositionState | null = null;
+    const apply = () => {
+      const latestDbPos = this.autopilotPosition(account, code);
+      if (!latestDbPos || latestDbPos.qty <= 0) {
+        return;
+      }
+      const latestManagedQty = latestDbPos.managedByAutopilot
+        ? Math.min(latestDbPos.qty, Math.max(0, Math.trunc(latestDbPos.managedQty ?? latestDbPos.qty)))
+        : 0;
+      if (requireManaged) {
+        if (
+          !latestDbPos.managedByAutopilot ||
+          latestManagedQty <= 0 ||
+          this.positionOwnerQty(account, code, 'autopilot') <= 0
+        ) {
+          return;
+        }
+      }
+      if (checkGeneration && latestDbPos.positionGeneration !== expectedGeneration) {
+        return;
+      }
+      if (
+        expectedMaxPriceObsSeq !== undefined &&
+        (latestDbPos.priceObsSeq ?? 0) > expectedMaxPriceObsSeq
+      ) {
+        return;
+      }
+      const candidate = computeNext(latestDbPos);
+      if (!candidate) {
+        return;
+      }
+      const validated = paperAutopilotPositionStateSchema.parse(candidate);
+      const nextPriceObsSeq = this.nextAutopilotSeqInTx('price_obs_seq');
+      const persisted: PaperAutopilotPositionState = {
+        ...validated,
+        code: latestDbPos.code,
+        qty: latestDbPos.qty,
+        sellableQty: latestDbPos.sellableQty,
+        managedByAutopilot: latestDbPos.managedByAutopilot,
+        managedQty: latestManagedQty,
+        ...(latestDbPos.positionGeneration !== undefined
+          ? { positionGeneration: latestDbPos.positionGeneration }
+          : {}),
+        priceObsSeq: nextPriceObsSeq,
+      };
+      const updateRes = this.db
+        .prepare('UPDATE autopilot_positions SET body=?, updated_at=? WHERE account=? AND code=?')
+        .run(JSON.stringify(persisted), persisted.updatedAt, account, latestDbPos.code);
+      if (Number(updateRes.changes ?? 0) > 0) {
+        result = persisted;
+      }
+    };
+    if (this.db.isTransaction) {
+      apply();
+    } else {
+      this.runInImmediateTx(apply);
+    }
+    return result;
   }
   replaceAutopilotPositions(
     account: string,

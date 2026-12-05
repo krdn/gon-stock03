@@ -221,6 +221,10 @@ export const paperAutopilotPositionStateSchema = z.strictObject({
   managedByAutopilot: z.boolean().default(true),
   managedQty: z.int().nonnegative().optional(),
   lastPriceObservedAt: z.iso.datetime().optional(),
+  priceObsSeq: z.int().nonnegative().optional(),
+  positionGeneration: z.int().positive().optional(),
+  lastWsExchangeAtMs: z.number().finite().optional(),
+  lastWsVolume: z.int().nonnegative().optional(),
   updatedAt: z.iso.datetime(),
 });
 export type PaperAutopilotPositionState = z.infer<typeof paperAutopilotPositionStateSchema>;
