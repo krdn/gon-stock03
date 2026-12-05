@@ -2011,24 +2011,26 @@ export class AccountLeaseManager {
     preservedLiveLeaseInstances.delete(this.instanceId);
 
     if (this.db) {
-      try {
-        const db = this.db;
-        let cleanupPlan: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
-          null;
-        this.runImmediateTx(db, () => {
-          cleanupPlan = this.preparePendingLeaseCleanupInTx(db);
-          db.prepare(
-            'DELETE FROM account_leases WHERE pid = ? AND instance_id = ? AND inflight_order_count <= 0',
-          ).run(
-            this.pid,
-            this.instanceId,
-          );
-        });
-        if (cleanupPlan) {
-          this.applyCommittedLeaseCleanup(cleanupPlan);
+      if (ownedToCleanup.size > 0 || this.hasPendingCleanupWork()) {
+        try {
+          const db = this.db;
+          let cleanupPlan: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
+            null;
+          this.runImmediateTx(db, () => {
+            cleanupPlan = this.preparePendingLeaseCleanupInTx(db);
+            db.prepare(
+              'DELETE FROM account_leases WHERE pid = ? AND instance_id = ? AND inflight_order_count <= 0',
+            ).run(
+              this.pid,
+              this.instanceId,
+            );
+          });
+          if (cleanupPlan) {
+            this.applyCommittedLeaseCleanup(cleanupPlan);
+          }
+        } catch {
+          // 종료 정리 중 잠금/트리거 예외 시 pending 항목과 DB 핸들·재시도 타이머를 유지해 후속 완결 보장(R13 Major 2)
         }
-      } catch {
-        // 종료 정리 중 잠금/트리거 예외 시 pending 항목과 DB 핸들·재시도 타이머를 유지해 후속 완결 보장(R13 Major 2)
       }
       if (this.hasPendingCleanupWork()) {
         this.cleanupPendingOnClose = true;

@@ -34,7 +34,7 @@ import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
-import { PaperBroker, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
+import { PaperBroker, PaperLocalRejectedError, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
 import type { StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
@@ -141,22 +141,24 @@ export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): strin
     return kis.redactSensitive(`${stageLabel} 실패${suffix}로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`);
   }
 
-  // 4) 구조적 전송 이전 확정: KisNotSent (로컬 승인·위험 한도·시세·원장 검증 차단)
-  if (error instanceof KisNotSent) {
+  // 4) 구조적 전송 이전 확정: PaperLocalRejectedError(reason='local-validation') 및 KisNotSent
+  if (error instanceof PaperLocalRejectedError || error instanceof KisNotSent) {
     const rawReason = cleanText(error.message);
     if (!rawReason) {
       return `사전 검증 차단으로 주문이 거부되었습니다. ${UNSENT_ORDER_SUFFIX}`;
     }
     const category =
-      /긴급정지|신규 주문 정지|손실 한도|주문 한도|투자 한도|수량.*한도|위험 설정/.test(rawReason)
-        ? '위험 한도 차단'
-        : /승인|계약|시간창|특별 개장일|달력 스냅샷/.test(rawReason)
-          ? '승인·실행 조건 차단'
-          : /시세|거래정지|가격 제한|호가|지연|신선도/.test(rawReason)
-            ? '시세·종목 검증 차단'
-            : /응답 불명|원장|기록 한도|미체결|중복|동일 요청 ID|보유 수량|매수 가능|매도 가능|현금 여유/.test(rawReason)
-              ? '원장·잔고 검증 차단'
-              : '사전 검증 차단';
+      !(error instanceof PaperLocalRejectedError) && error.kind === 'rate-limit'
+        ? '호출 대기열 차단'
+        : /긴급정지|신규 주문 정지|손실 한도|주문 한도|투자 한도|수량.*한도|위험 설정/.test(rawReason)
+          ? '위험 한도 차단'
+          : /승인|계약|시간창|특별 개장일|달력 스냅샷/.test(rawReason)
+            ? '승인·실행 조건 차단'
+            : /시세|거래정지|가격 제한|호가|지연|신선도|상한가/.test(rawReason)
+              ? '시세·종목 검증 차단'
+              : /응답 불명|원장|기록 한도|미체결|중복|동일 요청 ID|보유 수량|매수 가능|매도 가능|현금 여유|모순|아카이브/.test(rawReason)
+                ? '원장·잔고 검증 차단'
+                : '사전 검증 차단';
     return kis.redactSensitive(`${category}(${rawReason}). ${UNSENT_ORDER_SUFFIX}`);
   }
 
