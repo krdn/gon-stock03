@@ -9,13 +9,17 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readFileSync,
+  readdirSync,
   readSync,
   renameSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
+import { uptime as osUptime } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { strategyPolicy } from '../shared/trading-policy.ts';
 import {
   defaultGetProcessStartTime,
   defaultIsProcessAlive,
@@ -53,10 +57,72 @@ export const DEFAULT_KIS_IPC_WAITER_TTL_MS = 30_000;
 export const MAX_KIS_IPC_RATE_LIMIT_COOLDOWN_MS = 2_500;
 /** `EGW00201` 공유 동적 쿨다운 최대 허용 잔여 TTL 상한(ms). */
 export const DEFAULT_KIS_IPC_MAX_RATE_LIMIT_COOLDOWN_TTL_MS = 30_000;
-/** 공유 호출 슬롯(`next_slot_at_ms` / `high_prio_next_slot_at_ms`) 최대 허용 미래 잔여 창(ms). */
-export const DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS = 5_000;
+/** 기본 KIS 최소 호출 간격(ms). */
+export const POLICY_BASE_KIS_SPACING_MS = 1_100;
+/** `shared/trading-policy.ts:36`의 정책 최대 허용 추가 호출 간격(`extraSpacingMs <= 30,000ms`). */
+export const POLICY_MAX_EXTRA_SPACING_MS =
+  typeof strategyPolicy.shape.extraSpacingMs.maxValue === 'number'
+    ? strategyPolicy.shape.extraSpacingMs.maxValue
+    : 30_000;
+/**
+ * 공유 호출 슬롯(`next_slot_at_ms` / `high_prio_next_slot_at_ms`)의 전역 정책 최대 허용 미래 잔여 창(ms).
+ * - 기본 간격(1,100ms) + 정책 최대 추가 간격(30,000ms) + 최대 `EGW00201` 쿨다운(2,500ms) + 하위 선행 예약 창(4,000ms) = 37,600ms.
+ */
+export const DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS =
+  POLICY_BASE_KIS_SPACING_MS +
+  POLICY_MAX_EXTRA_SPACING_MS +
+  MAX_KIS_IPC_RATE_LIMIT_COOLDOWN_MS +
+  DEFAULT_KIS_IPC_LOW_PRIO_LOOKAHEAD_MS;
 /** 토큰 발급 배타 락 최대 하트비트 연장 수명 상한(130초). */
 export const MAX_KIS_IPC_TOKEN_HEARTBEAT_LIFETIME_MS = 130_000;
+
+let cachedHostBootId: string | null = null;
+
+/**
+ * 동일 호스트 다중 프로세스가 공유하는 단조 부팅 경과 시각(ms)을 읽는다(`R3-M2`).
+ * - Linux에서는 `/proc/uptime` 첫 필드(`CLOCK_BOOTTIME`, 약 10ms 해상도)를 사용하며 벽시계(`Date.now()`) 점프에 불변이다.
+ * - 비-Linux 환경에서는 `os.uptime() * 1000`으로 폴백한다.
+ */
+export function readHostMonotonicMs(): number {
+  if (process.platform === 'linux') {
+    try {
+      const raw = readFileSync('/proc/uptime', 'utf8');
+      const firstToken = raw.trim().split(/\s+/)[0] ?? '';
+      const seconds = Number.parseFloat(firstToken);
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        return Math.floor(seconds * 1_000);
+      }
+    } catch {
+      /* fallback below */
+    }
+  }
+  const fallbackSec = osUptime();
+  return Number.isFinite(fallbackSec) && fallbackSec >= 0
+    ? Math.floor(fallbackSec * 1_000)
+    : Math.floor(performance.now());
+}
+
+/**
+ * 현재 커널 부팅 세션 식별자(`boot_id`)를 1회 캐시하여 반환한다(`R3-M2`).
+ */
+export function readHostBootId(): string {
+  if (cachedHostBootId !== null) {
+    return cachedHostBootId;
+  }
+  if (process.platform === 'linux') {
+    try {
+      const raw = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      if (raw.length > 0) {
+        cachedHostBootId = raw;
+        return raw;
+      }
+    } catch {
+      /* fallback below */
+    }
+  }
+  cachedHostBootId = `boot-fallback-${Math.floor((Date.now() - osUptime() * 1_000) / 10_000)}`;
+  return cachedHostBootId;
+}
 
 export type KisIpcPriority = 'P0' | 'P1' | 'P2' | 'P3';
 type KisIpcWaiterClass = 'AUTH' | 'P0' | 'P1' | 'LOW';
@@ -107,6 +173,8 @@ export interface KisIpcCoordinatorOptions {
   readonly getProcessStartTime?: (pid: number) => string | null;
   readonly wallNow?: () => number;
   readonly monotonicNow?: () => number;
+  readonly hostMonotonicNowMs?: () => number;
+  readonly bootId?: string;
   readonly random?: () => number;
   readonly tokenLockLeaseMs?: number;
   readonly tokenLockWaitMs?: number;
@@ -357,24 +425,28 @@ function withRestrictedUmask<T>(fn: () => T): T {
 export class KisIpcCoordinator {
   readonly ipcDir: string;
   readonly dbPath: string;
-  readonly tokenCachePath: string;
   readonly namespace: string;
   readonly instanceId: string;
   readonly pid: number;
   readonly processStartTime: string | null;
+  readonly bootId: string;
 
   private readonly isProcessAlive: (pid: number) => boolean;
   private readonly getProcessStartTime: (pid: number) => string | null;
   private readonly wallNow: () => number;
   private readonly monotonicNow: () => number;
+  private readonly hostMonotonicNow: () => number;
   private readonly random: () => number;
   private readonly tokenLockLeaseMs: number;
   private readonly tokenLockWaitMs: number;
   private readonly busyRetryBudgetMs: number;
   private readonly maxLowPrioritySlots: number;
   private readonly maxLowPriorityLookaheadMs: number;
+  private readonly explicitLookaheadConfigured: boolean;
   private readonly maxLowPriorityWaitMs: number;
+  private readonly explicitLowWaitConfigured: boolean;
   private readonly maxHighPriorityWaitMs: number;
+  private readonly explicitHighWaitConfigured: boolean;
   private readonly highPriorityReserveTtlMs: number;
   private readonly maxPacingHorizonMs: number | undefined;
   private readonly maxRateLimitCooldownTtlMs: number;
@@ -387,6 +459,7 @@ export class KisIpcCoordinator {
   private closed = false;
   private holdingTokenLock = false;
   private tokenCacheDisabledByViolation = false;
+  private lastKnownPublishedVersion = 1;
   private lastObservedCooldownMs = 0;
   private lastObservedCooldownUntilWallMs = 0;
   private readonly shutdownController = new AbortController();
@@ -403,27 +476,32 @@ export class KisIpcCoordinator {
       options.appKey,
     );
     this.dbPath = join(this.ipcDir, 'kis-ipc.sqlite');
-    this.tokenCachePath = join(this.ipcDir, `token-${this.namespace}.json`);
     this.instanceId = options.instanceId ?? randomUUID();
     this.pid = options.pid ?? process.pid;
     this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
     this.getProcessStartTime = options.getProcessStartTime ?? defaultGetProcessStartTime;
     this.processStartTime = this.getProcessStartTime(this.pid);
+    this.bootId = options.bootId?.trim() ? options.bootId.trim() : readHostBootId();
     this.wallNow = options.wallNow ?? Date.now;
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
+    this.hostMonotonicNow =
+      options.hostMonotonicNowMs ?? options.monotonicNow ?? readHostMonotonicMs;
     this.random = options.random ?? Math.random;
     this.tokenLockLeaseMs = Math.max(50, Math.floor(options.tokenLockLeaseMs ?? DEFAULT_KIS_IPC_TOKEN_LOCK_LEASE_MS));
     this.tokenLockWaitMs = Math.max(40, Math.floor(options.tokenLockWaitMs ?? DEFAULT_KIS_IPC_TOKEN_LOCK_WAIT_MS));
     this.busyRetryBudgetMs = Math.max(30, Math.floor(options.busyRetryBudgetMs ?? DEFAULT_KIS_IPC_BUSY_RETRY_MS));
     this.maxLowPrioritySlots = Math.max(1, Math.floor(options.maxLowPrioritySlots ?? DEFAULT_KIS_IPC_LOW_PRIO_MAX_SLOTS));
+    this.explicitLookaheadConfigured = typeof options.maxLowPriorityLookaheadMs === 'number';
     this.maxLowPriorityLookaheadMs = Math.max(
       100,
       Math.floor(options.maxLowPriorityLookaheadMs ?? DEFAULT_KIS_IPC_LOW_PRIO_LOOKAHEAD_MS),
     );
+    this.explicitLowWaitConfigured = typeof options.maxLowPriorityWaitMs === 'number';
     this.maxLowPriorityWaitMs = Math.max(
       50,
       Math.floor(options.maxLowPriorityWaitMs ?? DEFAULT_KIS_IPC_LOW_PRIO_MAX_WAIT_MS),
     );
+    this.explicitHighWaitConfigured = typeof options.maxHighPriorityWaitMs === 'number';
     this.maxHighPriorityWaitMs = Math.max(
       50,
       Math.floor(options.maxHighPriorityWaitMs ?? DEFAULT_KIS_IPC_HIGH_PRIO_MAX_WAIT_MS),
@@ -447,12 +525,41 @@ export class KisIpcCoordinator {
     this.onBeforeTokenCommitInTx = options.onBeforeTokenCommitInTx;
   }
 
+  /** 지정 커밋 버전의 공유 토큰 캐시 파일 경로(`token-<ns>-v<version>.json`)를 반환한다(`R3-M1`). */
+  tokenFilePathForVersion(version: number): string {
+    const safeVer = Math.max(1, Math.floor(version));
+    return join(this.ipcDir, `token-${this.namespace}-v${safeVer}.json`);
+  }
+
+  /** 최근 커밋·관측된 버전의 공유 토큰 캐시 파일 경로를 반환한다. */
+  get tokenCachePath(): string {
+    return this.tokenFilePathForVersion(this.lastKnownPublishedVersion);
+  }
+
+  /** 현재 활성 대기·하트비트 타이머 개수를 반환한다(진단·테스트 검증용). */
+  activeTimerCount(): number {
+    return this.activeTimers.size;
+  }
+
+  /** 현재 활성 하트비트 개수를 반환한다(진단·테스트 검증용). */
+  activeHeartbeatCount(): number {
+    return this.activeHeartbeatStoppers.size;
+  }
+
   private safeWallNow(): number {
     const raw = this.wallNow();
     if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
       return Math.floor(raw);
     }
     return Date.now();
+  }
+
+  private safeHostMonoNow(): number {
+    const raw = this.hostMonotonicNow();
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+      return Math.floor(raw);
+    }
+    return readHostMonotonicMs();
   }
 
   /** 코디네이터가 종료(`close()`)되었는지 반환한다. */
@@ -787,13 +894,24 @@ export class KisIpcCoordinator {
             `SELECT COUNT(*) AS cnt
                FROM sqlite_master
               WHERE type = 'table'
-                AND name IN ('kis_ipc_token_locks', 'kis_ipc_pacing', 'kis_ipc_waiters')`,
+                AND name IN ('kis_ipc_token_locks', 'kis_ipc_pacing', 'kis_ipc_waiters', 'kis_ipc_client_markers')`,
           )
           .get() as { cnt?: unknown } | undefined;
-        const alreadyReady = Number(existingTables?.cnt ?? 0) === 3;
+        const alreadyReady = Number(existingTables?.cnt ?? 0) === 4;
         if (!alreadyReady) {
+          const anyTable = conn
+            .prepare(
+              `SELECT COUNT(*) AS cnt
+                 FROM sqlite_master
+                WHERE type = 'table'
+                  AND name IN ('kis_ipc_token_locks', 'kis_ipc_pacing', 'kis_ipc_waiters')`,
+            )
+            .get() as { cnt?: unknown } | undefined;
+          const hadLegacyTables = Number(anyTable?.cnt ?? 0) > 0;
           withRestrictedUmask(() => {
-            conn.exec('PRAGMA journal_mode = WAL;');
+            if (!hadLegacyTables) {
+              conn.exec('PRAGMA journal_mode = WAL;');
+            }
             conn.exec('PRAGMA synchronous = NORMAL;');
             conn.exec(`
               CREATE TABLE IF NOT EXISTS kis_ipc_token_locks (
@@ -801,9 +919,14 @@ export class KisIpcCoordinator {
                 owner_id TEXT,
                 pid INTEGER,
                 process_start_time TEXT,
+                boot_id TEXT,
+                lease_expires_mono_ms INTEGER NOT NULL DEFAULT 0,
                 lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
                 last_issue_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
                 cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+                token_seq INTEGER NOT NULL DEFAULT 0,
+                published_token_version INTEGER NOT NULL DEFAULT 0,
+                published_token_hash TEXT,
                 token_hash TEXT,
                 token_version INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
@@ -832,6 +955,16 @@ export class KisIpcCoordinator {
               );
               CREATE INDEX IF NOT EXISTS idx_kis_ipc_waiters_ns
                 ON kis_ipc_waiters (namespace, priority_class, state);
+              CREATE TABLE IF NOT EXISTS kis_ipc_client_markers (
+                namespace TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                pid INTEGER NOT NULL,
+                process_start_time TEXT,
+                expires_mono_ms INTEGER NOT NULL DEFAULT 0,
+                expires_at_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (namespace, client_id)
+              );
             `);
           });
           if (!dbExistedBefore) {
@@ -839,25 +972,32 @@ export class KisIpcCoordinator {
           }
         } else {
           conn.exec('PRAGMA synchronous = NORMAL;');
-          const lockCols = conn
-            .prepare('PRAGMA table_info(kis_ipc_token_locks)')
-            .all() as Array<{ name?: unknown }>;
-          if (!lockCols.some((c) => c.name === 'token_hash')) {
-            conn.exec('ALTER TABLE kis_ipc_token_locks ADD COLUMN token_hash TEXT;');
+        }
+
+        const lockCols = conn
+          .prepare('PRAGMA table_info(kis_ipc_token_locks)')
+          .all() as Array<{ name?: unknown }>;
+        const ensureLockCol = (colName: string, ddl: string) => {
+          if (!lockCols.some((c) => c.name === colName)) {
+            conn.exec(`ALTER TABLE kis_ipc_token_locks ADD COLUMN ${ddl};`);
           }
-          if (!lockCols.some((c) => c.name === 'token_version')) {
-            conn.exec(
-              'ALTER TABLE kis_ipc_token_locks ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;',
-            );
-          }
-          const waiterCols = conn
-            .prepare('PRAGMA table_info(kis_ipc_waiters)')
-            .all() as Array<{ name?: unknown }>;
-          if (!waiterCols.some((c) => c.name === 'owner_id')) {
-            conn.exec(
-              "ALTER TABLE kis_ipc_waiters ADD COLUMN owner_id TEXT NOT NULL DEFAULT '';",
-            );
-          }
+        };
+        ensureLockCol('boot_id', 'boot_id TEXT');
+        ensureLockCol('lease_expires_mono_ms', 'lease_expires_mono_ms INTEGER NOT NULL DEFAULT 0');
+        ensureLockCol('token_seq', 'token_seq INTEGER NOT NULL DEFAULT 0');
+        ensureLockCol(
+          'published_token_version',
+          'published_token_version INTEGER NOT NULL DEFAULT 0',
+        );
+        ensureLockCol('published_token_hash', 'published_token_hash TEXT');
+        ensureLockCol('token_hash', 'token_hash TEXT');
+        ensureLockCol('token_version', 'token_version INTEGER NOT NULL DEFAULT 0');
+
+        const waiterCols = conn
+          .prepare('PRAGMA table_info(kis_ipc_waiters)')
+          .all() as Array<{ name?: unknown }>;
+        if (!waiterCols.some((c) => c.name === 'owner_id')) {
+          conn.exec("ALTER TABLE kis_ipc_waiters ADD COLUMN owner_id TEXT NOT NULL DEFAULT '';");
         }
         this.validateSqliteFilesLstatOnly();
         this.schemaInitialized = true;
@@ -890,9 +1030,17 @@ export class KisIpcCoordinator {
   /**
    * `PRAGMA busy_timeout = 0` + 비동기 제한 지터 백오프로 `BEGIN IMMEDIATE` 트랜잭션을 실행한다.
    * - 동기 대기를 수행하지 않으므로 메인 이벤트 루프를 블로킹하지 않는다.
+   * - `COMMIT` 자체가 실패(예: `DELETE` 모드 읽기 잠금 경합 등)하면 `rollbackCleanups`를 즉시 실행하고,
+   *   `COMMIT`이 성공한 직후에만 `postCommitHooks`를 실행한다(`R3-M1`).
    */
   private async runImmediateTxAsync<T>(
-    fn: (db: DatabaseSync) => T,
+    fn: (
+      db: DatabaseSync,
+      hooks: {
+        onRollback: (cb: () => void) => void;
+        onAfterCommit: (cb: () => void) => void;
+      },
+    ) => T,
     options?: { signal?: AbortSignal; maxWaitMs?: number },
   ): Promise<T> {
     this.assertNotClosed();
@@ -904,14 +1052,20 @@ export class KisIpcCoordinator {
       this.assertNotClosed();
       options?.signal?.throwIfAborted();
 
+      const rollbackCleanups: Array<() => void> = [];
+      const postCommitHooks: Array<() => void> = [];
+
       try {
         const db = this.ensureDbSync();
         db.exec('PRAGMA busy_timeout = 0;');
         db.exec('BEGIN IMMEDIATE');
+        let out: T;
         try {
-          const out = fn(db);
+          out = fn(db, {
+            onRollback: (cb) => rollbackCleanups.push(cb),
+            onAfterCommit: (cb) => postCommitHooks.push(cb),
+          });
           db.exec('COMMIT');
-          return out;
         } catch (txErr) {
           try {
             if (db.isTransaction) {
@@ -920,8 +1074,23 @@ export class KisIpcCoordinator {
           } catch {
             /* ignore rollback failure */
           }
+          for (const rb of rollbackCleanups) {
+            try {
+              rb();
+            } catch {
+              /* ignore */
+            }
+          }
           throw txErr;
         }
+        for (const afterCb of postCommitHooks) {
+          try {
+            afterCb();
+          } catch {
+            /* ignore post-commit cleanup error */
+          }
+        }
+        return out;
       } catch (err) {
         if (
           err instanceof KisIpcSecurityError ||
@@ -974,17 +1143,82 @@ export class KisIpcCoordinator {
     }
   }
 
+  private readCommittedTokenPointer(inTxDb?: DatabaseSync):
+    | { status: 'ready'; version: number; tokenHash: string }
+    | { status: 'none' }
+    | { status: 'invalid'; reason: string } {
+    try {
+      if (!inTxDb) {
+        try {
+          lstatSync(this.dbPath);
+        } catch (err) {
+          if (isErrno(err, 'ENOENT')) {
+            return { status: 'none' };
+          }
+          throw err;
+        }
+      }
+      const db = inTxDb ?? this.ensureDbSync();
+      if (!inTxDb && !db.isTransaction) {
+        db.exec('PRAGMA busy_timeout = 0;');
+      }
+      const row = db
+        .prepare(
+          `SELECT COALESCE(NULLIF(published_token_version, 0), token_version, 0) AS ver,
+                  COALESCE(published_token_hash, token_hash) AS hash
+             FROM kis_ipc_token_locks
+            WHERE namespace = ?`,
+        )
+        .get(this.namespace) as { ver?: unknown; hash?: unknown } | undefined;
+      if (!row) {
+        return { status: 'none' };
+      }
+      const ver = Number(row.ver ?? 0);
+      const hash = typeof row.hash === 'string' ? row.hash : '';
+      if (!Number.isInteger(ver) || ver <= 0 || !/^[0-9a-f]{64}$/.test(hash)) {
+        return { status: 'none' };
+      }
+      this.lastKnownPublishedVersion = ver;
+      return { status: 'ready', version: ver, tokenHash: hash };
+    } catch (err) {
+      if (err instanceof KisIpcSecurityError || err instanceof KisIpcUnavailableError) {
+        this.emitWarningOnce(
+          err.reasonCode,
+          '공유 토큰 메타데이터 SQLite 검증 실패로 인메모리 캐시로 폴백합니다.',
+        );
+        return { status: 'invalid', reason: err.reasonCode };
+      }
+      if (isSqliteBusyError(err)) {
+        return { status: 'none' };
+      }
+      if (isSqliteCorruptOrIoError(err)) {
+        this.closeDbInternal();
+        this.emitWarningOnce(
+          'sqlite_corrupt',
+          '공유 토큰 메타데이터 SQLite 손상 감지로 인메모리 캐시로 폴백합니다.',
+        );
+        return { status: 'invalid', reason: 'sqlite_corrupt' };
+      }
+      return { status: 'none' };
+    }
+  }
+
   /**
-   * 공유 토큰 캐시 파일(`0600`)을 검증 후 읽어 반환한다.
-   * - symlink, 비정규 파일, UID 불일치, `0600` 초과 권한, 크기 초과, 스키마 손상 시
-   *   기존 파일을 삭제하지 않고 안전 경고를 남긴 뒤 인메모리 폴백(`invalid`)으로 전환한다.
+   * SQLite에 커밋된 `(published_token_version, published_token_hash)`에 대응하는 버전 파일(`token-<ns>-v<ver>.json`, `0600`)만 검증 후 읽어 반환한다(`R3-M1`).
+   * - `published_token_version === 0`이거나 해시 불일치이면 미커밋·고아 파일을 절대 읽지 않는다.
+   * - symlink, 비정규 파일, UID 불일치, `0600` 초과 권한, 크기 초과, 스키마 손상, 26시간 초과 과대 TTL 시
+   *   원본 파일을 삭제하지 않고 안전 경고를 남긴 뒤 인메모리 폴백(`invalid`)으로 전환한다.
    */
-  readSharedTokenCache(wallNowMs = this.safeWallNow()): KisTokenCacheReadResult {
+  readSharedTokenCache(
+    wallNowMs = this.safeWallNow(),
+    inTxDb?: DatabaseSync,
+  ): KisTokenCacheReadResult {
     if (this.closed) return { status: 'missing' };
     if (this.tokenCacheDisabledByViolation) {
       return { status: 'invalid', reason: 'token_cache_degraded' };
     }
-    const safeWall = Number.isFinite(wallNowMs) && wallNowMs > 0 ? Math.floor(wallNowMs) : this.safeWallNow();
+    const safeWall =
+      Number.isFinite(wallNowMs) && wallNowMs > 0 ? Math.floor(wallNowMs) : this.safeWallNow();
 
     try {
       const exists = this.validateAndEnsureIpcDir(false);
@@ -998,10 +1232,19 @@ export class KisIpcCoordinator {
       return { status: 'invalid', reason };
     }
 
+    const pointer = this.readCommittedTokenPointer(inTxDb);
+    if (pointer.status === 'invalid') {
+      return { status: 'invalid', reason: pointer.reason };
+    }
+    if (pointer.status === 'none') {
+      return { status: 'missing' };
+    }
+
+    const versionedPath = this.tokenFilePathForVersion(pointer.version);
     const uid = currentUid();
     let st;
     try {
-      st = lstatSync(this.tokenCachePath);
+      st = lstatSync(versionedPath);
     } catch (err) {
       if (isErrno(err, 'ENOENT')) return { status: 'missing' };
       this.emitWarningOnce(
@@ -1047,7 +1290,7 @@ export class KisIpcCoordinator {
     let fd: number | null = null;
     let rawText = '';
     try {
-      fd = openSync(this.tokenCachePath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+      fd = openSync(versionedPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
       const fst = fstatSync(fd);
       if (
         !fst.isFile() ||
@@ -1119,6 +1362,7 @@ export class KisIpcCoordinator {
       typeof tokenHash !== 'string' ||
       !/^[0-9a-f]{64}$/.test(tokenHash) ||
       tokenHash !== computeKisTokenHash(token) ||
+      tokenHash !== pointer.tokenHash ||
       typeof issuedAtMs !== 'number' ||
       !Number.isFinite(issuedAtMs) ||
       issuedAtMs <= 0 ||
@@ -1130,7 +1374,7 @@ export class KisIpcCoordinator {
       this.tokenCacheDisabledByViolation = true;
       this.emitWarningOnce(
         'token_file_schema_invalid',
-        '공유 토큰 캐시 필수 필드 또는 해시 정합성 검증 실패로 인메모리 캐시로 폴백합니다.',
+        '공유 토큰 캐시 필수 필드 또는 커밋 해시 정합성 검증 실패로 인메모리 캐시로 폴백합니다.',
       );
       return { status: 'invalid', reason: 'token_file_schema_invalid' };
     }
@@ -1151,7 +1395,10 @@ export class KisIpcCoordinator {
     }
 
     const effectiveExpiresAtMs = expiresAtMs - KIS_IPC_TOKEN_EXPIRY_SKEW_MS;
-    const maxRemainingAfterSkew = Math.max(0, MAX_KIS_IPC_TOKEN_TTL_MS - KIS_IPC_TOKEN_EXPIRY_SKEW_MS);
+    const maxRemainingAfterSkew = Math.max(
+      0,
+      MAX_KIS_IPC_TOKEN_TTL_MS - KIS_IPC_TOKEN_EXPIRY_SKEW_MS,
+    );
     const remainingMs = Math.min(
       maxRemainingAfterSkew,
       Math.max(0, Math.floor(effectiveExpiresAtMs - safeWall)),
@@ -1173,26 +1420,121 @@ export class KisIpcCoordinator {
     };
   }
 
+  private cleanupObsoleteTokenVersionFilesBestEffort(keepVersion: number): void {
+    const uid = currentUid();
+    const prefix = `token-${this.namespace}-v`;
+    let entries: string[];
+    try {
+      entries = readdirSync(this.ipcDir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
+      const numPart = name.slice(prefix.length, -'.json'.length);
+      if (!/^\d+$/.test(numPart)) continue;
+      const ver = Number(numPart);
+      if (keepVersion > 0 && ver === keepVersion) continue;
+      const fullPath = join(this.ipcDir, name);
+      try {
+        const st = lstatSync(fullPath);
+        if (
+          !st.isSymbolicLink() &&
+          st.isFile() &&
+          (uid === null || st.uid === uid) &&
+          (st.mode & 0o077) === 0
+        ) {
+          unlinkSync(fullPath);
+        }
+      } catch {
+        /* ignore best-effort old version cleanup */
+      }
+    }
+  }
+
   /**
-   * 공유 토큰 캐시 파일을 `0600` 원자적 쓰기(`O_NOFOLLOW | O_EXCL` 임시 파일 → `writeSync` → `fsyncSync` → `closeSync` → `renameSync`)로 갱신한다.
-   * - 기존 대상 경로가 symlink·비정규 파일·권한 초과·손상 상태이면 기존 파일을 덮어쓰거나 삭제하지 않고 인메모리 폴백을 유지한다.
+   * 공유 토큰 캐시 버전 파일(`token-<ns>-v<nextVer>.json`, `0600`)을 스테이징하고 SQLite 메타와 원자적으로 커밋한다(`R3-M1`).
    */
   writeSharedTokenCache(
     token: string,
     expiresInSeconds: number,
     issuedAtWallMs = this.safeWallNow(),
   ): boolean {
-    const staged = this.stageSharedTokenCacheTmp(token, expiresInSeconds, issuedAtWallMs, false);
-    if (!staged) return false;
-    return staged.commit();
+    if (this.closed || this.tokenCacheDisabledByViolation) {
+      return false;
+    }
+    let staged: { version: number; path: string; rollbackUnlink: () => void } | null = null;
+    try {
+      const db = this.ensureDbSync();
+      db.exec('PRAGMA busy_timeout = 0;');
+      db.exec('BEGIN IMMEDIATE');
+      let nextVersion = 1;
+      try {
+        const nowWall = this.safeWallNow();
+        const nowHostMono = this.safeHostMonoNow();
+        const current = this.readAndNormalizeTokenLockRowInTx(db, nowWall, nowHostMono);
+        nextVersion = Math.max(current?.tokenSeq ?? 0, current?.publishedVersion ?? 0) + 1;
+        const tokenHash = computeKisTokenHash(token);
+
+        staged = this.stageTokenVersionFile(
+          nextVersion,
+          token,
+          expiresInSeconds,
+          issuedAtWallMs,
+          true,
+        );
+        if (!staged) {
+          db.exec('ROLLBACK');
+          return false;
+        }
+
+        db.prepare(
+          `INSERT INTO kis_ipc_token_locks
+             (namespace, owner_id, pid, process_start_time, boot_id, lease_expires_mono_ms, lease_expires_at_ms,
+              last_issue_attempt_at_ms, cooldown_until_ms, token_seq, published_token_version, published_token_hash,
+              token_hash, token_version, updated_at_ms)
+           VALUES (?, NULL, NULL, NULL, NULL, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(namespace) DO UPDATE SET
+             token_seq = excluded.token_seq,
+             published_token_version = excluded.published_token_version,
+             published_token_hash = excluded.published_token_hash,
+             token_hash = excluded.token_hash,
+             token_version = excluded.token_version,
+             updated_at_ms = excluded.updated_at_ms`,
+        ).run(
+          this.namespace,
+          nextVersion,
+          nextVersion,
+          tokenHash,
+          tokenHash,
+          nextVersion,
+          nowWall,
+        );
+        db.exec('COMMIT');
+      } catch (txErr) {
+        try {
+          if (db.isTransaction) db.exec('ROLLBACK');
+        } catch {
+          /* ignore */
+        }
+        staged?.rollbackUnlink();
+        throw txErr;
+      }
+      this.lastKnownPublishedVersion = nextVersion;
+      this.cleanupObsoleteTokenVersionFilesBestEffort(nextVersion);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  private stageSharedTokenCacheTmp(
+  private stageTokenVersionFile(
+    targetVersion: number,
     token: string,
     expiresInSeconds: number,
     issuedAtWallMs: number,
     throwOnWriteFailure: boolean,
-  ): { commit: () => boolean; cleanup: () => void } | null {
+  ): { version: number; path: string; rollbackUnlink: () => void } | null {
     if (this.closed || this.tokenCacheDisabledByViolation) {
       return null;
     }
@@ -1221,9 +1563,10 @@ export class KisIpcCoordinator {
       return null;
     }
 
+    const targetPath = this.tokenFilePathForVersion(targetVersion);
     const uid = currentUid();
     try {
-      const existing = lstatSync(this.tokenCachePath);
+      const existing = lstatSync(targetPath);
       if (
         existing.isSymbolicLink() ||
         !existing.isFile() ||
@@ -1233,7 +1576,7 @@ export class KisIpcCoordinator {
         this.tokenCacheDisabledByViolation = true;
         this.emitWarningOnce(
           'token_file_target_unsafe',
-          '기존 공유 토큰 캐시 파일의 보안 속성 위반으로 덮어쓰기를 거부하고 인메모리 캐시로 폴백합니다.',
+          '대상 공유 토큰 버전 경로의 보안 속성 위반으로 쓰기를 거부하고 인메모리 캐시로 폴백합니다.',
         );
         return null;
       }
@@ -1241,12 +1584,12 @@ export class KisIpcCoordinator {
       if (!isErrno(err, 'ENOENT')) {
         this.emitWarningOnce(
           'token_file_target_stat_failed',
-          '기존 공유 토큰 캐시 파일 확인 실패로 인메모리 캐시로 폴백합니다.',
+          '대상 공유 토큰 버전 파일 확인 실패로 인메모리 캐시로 폴백합니다.',
         );
         if (throwOnWriteFailure) {
           throw new KisIpcUnavailableError(
             'token_file_target_stat_failed',
-            '기존 공유 토큰 캐시 파일 상태를 확인할 수 없습니다.',
+            '대상 공유 토큰 버전 파일 상태를 확인할 수 없습니다.',
           );
         }
         return null;
@@ -1282,7 +1625,7 @@ export class KisIpcCoordinator {
 
     const tmpPath = join(
       this.ipcDir,
-      `.token-${this.namespace}.${this.pid}.${randomUUID()}.tmp`,
+      `.token-${this.namespace}-v${targetVersion}.${this.pid}.${randomUUID()}.tmp`,
     );
     const openFlags =
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG;
@@ -1299,6 +1642,7 @@ export class KisIpcCoordinator {
       closeSync(fd);
       fd = null;
       chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, targetPath);
     } catch {
       if (fd !== null) {
         try {
@@ -1314,57 +1658,36 @@ export class KisIpcCoordinator {
       }
       this.emitWarningOnce(
         'token_file_atomic_write_failed',
-        '공유 토큰 캐시 원자적 저장에 실패하여 인메모리 캐시를 유지합니다.',
+        '공유 토큰 버전 파일 원자적 저장에 실패하여 인메모리 캐시를 유지합니다.',
       );
       if (throwOnWriteFailure) {
         throw new KisIpcUnavailableError(
           'token_file_atomic_write_failed',
-          '공유 토큰 캐시 임시 파일 준비에 실패했습니다.',
+          '공유 토큰 버전 파일 준비에 실패했습니다.',
         );
       }
       return null;
     }
 
-    let cleanedOrCommitted = false;
-    const cleanup = () => {
-      if (cleanedOrCommitted) return;
-      cleanedOrCommitted = true;
+    let unlinked = false;
+    const rollbackUnlink = () => {
+      if (unlinked) return;
+      unlinked = true;
       try {
-        unlinkSync(tmpPath);
+        unlinkSync(targetPath);
       } catch {
         /* ignore */
       }
     };
 
-    const commit = (): boolean => {
-      if (cleanedOrCommitted) return false;
-      try {
-        renameSync(tmpPath, this.tokenCachePath);
-        cleanedOrCommitted = true;
-        return true;
-      } catch {
-        cleanup();
-        this.emitWarningOnce(
-          'token_file_atomic_write_failed',
-          '공유 토큰 캐시 원자적 교체(rename)에 실패하여 인메모리 캐시를 유지합니다.',
-        );
-        if (throwOnWriteFailure) {
-          throw new KisIpcUnavailableError(
-            'token_file_atomic_write_failed',
-            '공유 토큰 캐시 원자적 교체에 실패했습니다.',
-          );
-        }
-        return false;
-      }
-    };
-
-    return { commit, cleanup };
+    return { version: targetVersion, path: targetPath, rollbackUnlink };
   }
 
   /**
    * 업스트림 `401`/`EGW00123` 수신 시 SQLite `BEGIN IMMEDIATE` 배타 구간 내에서
-   * 현재 디스크 토큰의 `tokenHash === failedTokenHash`일 때만 안전하게 무효화한다(CAS).
+   * 현재 커밋된 `published_token_hash === failedTokenHash`일 때만 안전하게 무효화한다(CAS, `R3-M1`).
    * - 타 프로세스가 이미 새 토큰(`T2`)을 커밋했다면 절대 지우지 않고 `replacement`로 반환한다.
+   * - DB `COMMIT` 성공 이후에만 구 버전 파일을 `unlink`하므로 `COMMIT` 실패 시 기존 토큰이 보존된다.
    */
   async invalidateSharedTokenIfMatch(
     failedToken: string,
@@ -1377,9 +1700,9 @@ export class KisIpcCoordinator {
 
     try {
       return await this.runImmediateTxAsync(
-        (db) => {
+        (db, hooks) => {
           const nowWall = this.safeWallNow();
-          const current = this.readSharedTokenCache(nowWall);
+          const current = this.readSharedTokenCache(nowWall, db);
           if (current.status === 'hit') {
             if (current.hit.tokenHash !== failedHash) {
               return { invalidated: false, replacement: current.hit };
@@ -1392,20 +1715,22 @@ export class KisIpcCoordinator {
             return { invalidated: false };
           }
 
-          const uid = currentUid();
-          const st = lstatSync(this.tokenCachePath);
-          if (
-            !st.isSymbolicLink() &&
-            st.isFile() &&
-            (uid === null || st.uid === uid) &&
-            (st.mode & 0o077) === 0
-          ) {
-            unlinkSync(this.tokenCachePath);
-            db.prepare(
+          const upd = db
+            .prepare(
               `UPDATE kis_ipc_token_locks
-                  SET token_hash = NULL, updated_at_ms = ?
-                WHERE namespace = ? AND token_hash = ?`,
-            ).run(nowWall, this.namespace, failedHash);
+                  SET published_token_version = 0,
+                      published_token_hash = NULL,
+                      token_version = 0,
+                      token_hash = NULL,
+                      updated_at_ms = ?
+                WHERE namespace = ?
+                  AND COALESCE(published_token_hash, token_hash) = ?`,
+            )
+            .run(nowWall, this.namespace, failedHash);
+          if (upd.changes > 0) {
+            hooks.onAfterCommit(() => {
+              this.cleanupObsoleteTokenVersionFilesBestEffort(0);
+            });
             return { invalidated: true };
           }
           return { invalidated: false };
@@ -1451,20 +1776,25 @@ export class KisIpcCoordinator {
   private readAndNormalizeTokenLockRowInTx(
     db: DatabaseSync,
     nowWall: number,
+    nowHostMono = this.safeHostMonoNow(),
   ): {
     ownerId: string | null;
     ownerPid: number;
     ownerStart: string | null;
+    bootId: string | null;
+    leaseExpiresMonoMs: number;
     leaseExpiresAtMs: number;
     lastIssueAttemptAtMs: number;
     cooldownUntilMs: number;
-    tokenHash: string | null;
-    tokenVersion: number;
+    tokenSeq: number;
+    publishedVersion: number;
+    publishedHash: string | null;
   } | null {
     const row = db
       .prepare(
-        `SELECT owner_id, pid, process_start_time, lease_expires_at_ms,
-                last_issue_attempt_at_ms, cooldown_until_ms, token_hash, token_version, updated_at_ms
+        `SELECT owner_id, pid, process_start_time, boot_id, lease_expires_mono_ms, lease_expires_at_ms,
+                last_issue_attempt_at_ms, cooldown_until_ms, token_seq,
+                published_token_version, published_token_hash, token_hash, token_version, updated_at_ms
            FROM kis_ipc_token_locks
           WHERE namespace = ?`,
       )
@@ -1479,8 +1809,20 @@ export class KisIpcCoordinator {
       typeof row.process_start_time === 'string' && row.process_start_time.length > 0
         ? row.process_start_time
         : null;
+    const bootId =
+      typeof row.boot_id === 'string' && row.boot_id.length > 0 ? row.boot_id : null;
+    const sameBoot = bootId !== null && bootId === this.bootId;
 
-    const leaseClamped = this.clampFutureField(row.lease_expires_at_ms, nowWall, this.tokenLockLeaseMs);
+    // R3-M2: 동일 boot_id에서는 호스트 단조 시각(lease_expires_mono_ms) 기준으로만 임대 만료·오염 상한을 판정하며,
+    // 재부팅 전(boot_id 불일치) 락은 즉시 만료(0)로 보정한다.
+    const leaseMonoClamped = sameBoot
+      ? this.clampFutureField(row.lease_expires_mono_ms, nowHostMono, this.tokenLockLeaseMs)
+      : { value: 0, dirty: row.lease_expires_mono_ms !== 0 };
+    const leaseWallClamped = this.clampFutureField(
+      row.lease_expires_at_ms,
+      nowWall,
+      this.tokenLockLeaseMs,
+    );
     const attemptClamped = this.clampPastOrNowField(row.last_issue_attempt_at_ms, nowWall);
     const cooldownClamped = this.clampFutureField(
       row.cooldown_until_ms,
@@ -1488,48 +1830,78 @@ export class KisIpcCoordinator {
       KIS_IPC_TOKEN_COOLDOWN_MS,
     );
     const updatedClamped = this.clampPastOrNowField(row.updated_at_ms, nowWall);
-    const rawVer = Number(row.token_version ?? 0);
-    const tokenVersion = Number.isFinite(rawVer) && rawVer >= 0 ? Math.floor(rawVer) : 0;
-    const tokenHash =
-      typeof row.token_hash === 'string' && /^[0-9a-f]{64}$/.test(row.token_hash)
-        ? row.token_hash
+
+    const rawPubVer = Number(row.published_token_version ?? row.token_version ?? 0);
+    const publishedVersion =
+      Number.isFinite(rawPubVer) && rawPubVer >= 0 ? Math.floor(rawPubVer) : 0;
+    const rawSeq = Number(row.token_seq ?? 0);
+    const tokenSeq = Math.max(
+      publishedVersion,
+      Number.isFinite(rawSeq) && rawSeq >= 0 ? Math.floor(rawSeq) : 0,
+    );
+    const rawHash = row.published_token_hash ?? row.token_hash;
+    const publishedHash =
+      publishedVersion > 0 && typeof rawHash === 'string' && /^[0-9a-f]{64}$/.test(rawHash)
+        ? rawHash
         : null;
+    const effectivePubVer = publishedHash ? publishedVersion : 0;
 
     const needsRepair =
-      leaseClamped.dirty ||
+      leaseMonoClamped.dirty ||
+      leaseWallClamped.dirty ||
       attemptClamped.dirty ||
       cooldownClamped.dirty ||
       updatedClamped.dirty ||
-      tokenVersion !== row.token_version;
+      tokenSeq !== row.token_seq ||
+      effectivePubVer !== row.published_token_version ||
+      effectivePubVer !== row.token_version ||
+      publishedHash !== (row.published_token_hash ?? null);
 
     if (needsRepair) {
       db.prepare(
         `UPDATE kis_ipc_token_locks
-            SET lease_expires_at_ms = ?,
+            SET lease_expires_mono_ms = ?,
+                lease_expires_at_ms = ?,
                 last_issue_attempt_at_ms = ?,
                 cooldown_until_ms = ?,
+                token_seq = ?,
+                published_token_version = ?,
+                published_token_hash = ?,
                 token_version = ?,
+                token_hash = ?,
                 updated_at_ms = ?
           WHERE namespace = ?`,
       ).run(
-        leaseClamped.value,
+        leaseMonoClamped.value,
+        leaseWallClamped.value,
         attemptClamped.value,
         cooldownClamped.value,
-        tokenVersion,
+        tokenSeq,
+        effectivePubVer,
+        publishedHash,
+        effectivePubVer,
+        publishedHash,
         nowWall,
         this.namespace,
       );
+    }
+
+    if (effectivePubVer > 0) {
+      this.lastKnownPublishedVersion = effectivePubVer;
     }
 
     return {
       ownerId,
       ownerPid,
       ownerStart,
-      leaseExpiresAtMs: leaseClamped.value,
+      bootId,
+      leaseExpiresMonoMs: leaseMonoClamped.value,
+      leaseExpiresAtMs: leaseWallClamped.value,
       lastIssueAttemptAtMs: attemptClamped.value,
       cooldownUntilMs: cooldownClamped.value,
-      tokenHash,
-      tokenVersion,
+      tokenSeq,
+      publishedVersion: effectivePubVer,
+      publishedHash,
     };
   }
 
@@ -1573,20 +1945,27 @@ export class KisIpcCoordinator {
           (db) => {
             if (stopped || this.closed || !this.holdingTokenLock) return;
             const nowWall = this.safeWallNow();
-            this.readAndNormalizeTokenLockRowInTx(db, nowWall);
+            const nowHostMono = this.safeHostMonoNow();
+            this.readAndNormalizeTokenLockRowInTx(db, nowWall, nowHostMono);
             const res = db
               .prepare(
                 `UPDATE kis_ipc_token_locks
-                    SET lease_expires_at_ms = ?,
+                    SET lease_expires_mono_ms = ?,
+                        lease_expires_at_ms = ?,
                         updated_at_ms = ?
-                  WHERE namespace = ? AND owner_id = ? AND lease_expires_at_ms > ?`,
+                  WHERE namespace = ?
+                    AND owner_id = ?
+                    AND boot_id = ?
+                    AND lease_expires_mono_ms > ?`,
               )
               .run(
+                nowHostMono + this.tokenLockLeaseMs,
                 nowWall + this.tokenLockLeaseMs,
                 nowWall,
                 this.namespace,
                 this.instanceId,
-                nowWall,
+                this.bootId,
+                nowHostMono,
               );
             if (res.changes === 0) {
               stop();
@@ -1626,11 +2005,10 @@ export class KisIpcCoordinator {
 
   /**
    * 프로세스 간 `/oauth2/tokenP` 배타 발급 권한을 획득한다.
-   * - 락 획득 직전·직후 공유 토큰 캐시 파일을 재확인(Double-check)하여 이미 커밋된 유효 토큰이 있으면 즉시 반환한다.
-   * - 만료된 임대(`lease_expires_at_ms <= now`) 또는 사망/재사용된 PID가 보유한 stale 락을 자동 회수한다.
-   * - 타 생존 프로세스가 발급 중(`LOCK_HELD_ACTIVE`)이면 기한까지 대기하며, 기한 만료 시 `KisIpcLockHeldTimeoutError`를 던져
-   *   `IPC_UNAVAILABLE`과 엄격히 구분한다(`P0` 중복 발급 원천 차단).
-   * - 임대 보유 중에는 `tokenLockLeaseMs / 3` 주기로 임대 연장 heartbeat를 수행한다.
+   * - 락 획득 직전·직후 공유 토큰 캐시 버전 파일을 재확인(Double-check)하여 이미 커밋된 유효 토큰이 있으면 즉시 반환한다.
+   * - 재부팅 전(`boot_id` 불일치), 호스트 단조 임대 만료(`lease_expires_mono_ms <= hostMonotonicNow`), 또는 사망/재사용된 PID가 보유한 락을 자동 회수한다(`R3-M2`).
+   * - 타 생존 프로세스가 발급 중(`LOCK_HELD_ACTIVE`)이면 벽시계가 급전진(+1h)해도 중복 소유권을 내주지 않고 기한까지 대기하며,
+   *   기한 만료 시 `KisIpcLockHeldTimeoutError`를 던져 `P0` 중복 발급을 원천 차단한다.
    */
   async acquireTokenIssueRight(options?: {
     signal?: AbortSignal;
@@ -1662,26 +2040,28 @@ export class KisIpcCoordinator {
       const stepOutcome = await this.runImmediateTxAsync<
         | { state: 'cached'; hit: KisValidSharedTokenHit }
         | { state: 'acquired' }
-        | { state: 'wait_peer'; leaseExpiresAtMs: number }
+        | { state: 'wait_peer'; leaseExpiresMonoMs: number }
         | { state: 'cooldown'; cooldownUntilMs: number }
       >(
         (db) => {
           const nowWall = this.safeWallNow();
-          const insideCheck = this.readSharedTokenCache(nowWall);
+          const nowHostMono = this.safeHostMonoNow();
+          const insideCheck = this.readSharedTokenCache(nowWall, db);
           if (insideCheck.status === 'hit') {
             return { state: 'cached', hit: insideCheck.hit };
           }
 
-          const row = this.readAndNormalizeTokenLockRowInTx(db, nowWall);
+          const row = this.readAndNormalizeTokenLockRowInTx(db, nowWall, nowHostMono);
           if (row) {
             const heldByLivePeer =
               row.ownerId !== null &&
               row.ownerId !== this.instanceId &&
-              row.leaseExpiresAtMs > nowWall &&
+              row.bootId === this.bootId &&
+              row.leaseExpiresMonoMs > nowHostMono &&
               this.isLockOwnerAlive(row.ownerPid, row.ownerStart);
 
             if (heldByLivePeer) {
-              return { state: 'wait_peer', leaseExpiresAtMs: row.leaseExpiresAtMs };
+              return { state: 'wait_peer', leaseExpiresMonoMs: row.leaseExpiresMonoMs };
             }
 
             if (row.cooldownUntilMs > nowWall) {
@@ -1689,15 +2069,20 @@ export class KisIpcCoordinator {
             }
           }
 
-          const leaseUntil = nowWall + this.tokenLockLeaseMs;
+          const leaseUntilMono = nowHostMono + this.tokenLockLeaseMs;
+          const leaseUntilWall = nowWall + this.tokenLockLeaseMs;
           db.prepare(
             `INSERT INTO kis_ipc_token_locks
-               (namespace, owner_id, pid, process_start_time, lease_expires_at_ms, last_issue_attempt_at_ms, cooldown_until_ms, token_hash, token_version, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, 0, 0, NULL, 0, ?)
+               (namespace, owner_id, pid, process_start_time, boot_id, lease_expires_mono_ms, lease_expires_at_ms,
+                last_issue_attempt_at_ms, cooldown_until_ms, token_seq, published_token_version, published_token_hash,
+                token_hash, token_version, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, NULL, NULL, 0, ?)
              ON CONFLICT(namespace) DO UPDATE SET
                owner_id = excluded.owner_id,
                pid = excluded.pid,
                process_start_time = excluded.process_start_time,
+               boot_id = excluded.boot_id,
+               lease_expires_mono_ms = excluded.lease_expires_mono_ms,
                lease_expires_at_ms = excluded.lease_expires_at_ms,
                updated_at_ms = excluded.updated_at_ms`,
           ).run(
@@ -1705,7 +2090,9 @@ export class KisIpcCoordinator {
             this.instanceId,
             this.pid,
             this.processStartTime,
-            leaseUntil,
+            this.bootId,
+            leaseUntilMono,
+            leaseUntilWall,
             nowWall,
           );
           this.holdingTokenLock = true;
@@ -1756,18 +2143,26 @@ export class KisIpcCoordinator {
             }
             settled = true;
             try {
-              const txResult = await this.runImmediateTxAsync((db) => {
+              const txResult = await this.runImmediateTxAsync((db, hooks) => {
                 const nowWall = this.safeWallNow();
-                const currentLock = this.readAndNormalizeTokenLockRowInTx(db, nowWall);
-                // R2-M1: 반드시 BEGIN IMMEDIATE 내부에서 유효 임대 소유권(owner_id 일치 & 미만료)을 먼저 검증한다!
+                const nowHostMono = this.safeHostMonoNow();
+                const currentLock = this.readAndNormalizeTokenLockRowInTx(
+                  db,
+                  nowWall,
+                  nowHostMono,
+                );
+                // R2-M1 & R3-M2: BEGIN IMMEDIATE 안에서 호스트 단조 임대(boot_id + lease_expires_mono_ms) 소유권 유효성을 먼저 확인!
                 if (
                   !currentLock ||
                   currentLock.ownerId !== this.instanceId ||
-                  currentLock.leaseExpiresAtMs <= nowWall
+                  currentLock.bootId !== this.bootId ||
+                  currentLock.leaseExpiresMonoMs <= nowHostMono
                 ) {
                   return { publishedToSharedCache: false };
                 }
 
+                const nextVersion =
+                  Math.max(currentLock.tokenSeq, currentLock.publishedVersion) + 1;
                 const safeAttemptWall = Math.min(
                   nowWall,
                   Number.isFinite(attemptWallMs) && attemptWallMs > 0
@@ -1780,58 +2175,84 @@ export class KisIpcCoordinator {
                 );
                 const tokenHash = computeKisTokenHash(token);
 
-                // 소유권이 확인된 동일 BEGIN IMMEDIATE 트랜잭션 안에서 1) 임시 파일 준비(fsync) -> 2) DB 소유권·메타 갱신 -> 3) 원자적 rename 순으로 커밋
-                const stagedFile = this.stageSharedTokenCacheTmp(
+                // R3-M1: 기존 v<current> 파일은 보존한 채 새 버전 파일 token-<ns>-v<nextVersion>.json을 0600 스테이징
+                const stagedVerFile = this.stageTokenVersionFile(
+                  nextVersion,
                   token,
                   expiresInSeconds,
                   nowWall,
                   !this.tokenCacheDisabledByViolation,
                 );
-                try {
-                  // 테스트 오류 주입 훅(DB 쓰기 실패 시 공유 토큰 파일 미교체 검증용)
-                  this.onBeforeTokenCommitInTx?.();
-
-                  const upd = db
-                    .prepare(
-                      `UPDATE kis_ipc_token_locks
-                          SET owner_id = NULL,
-                              pid = NULL,
-                              process_start_time = NULL,
-                              lease_expires_at_ms = 0,
-                              token_hash = ?,
-                              token_version = token_version + 1,
-                              last_issue_attempt_at_ms = MAX(last_issue_attempt_at_ms, ?),
-                              cooldown_until_ms = MAX(cooldown_until_ms, ?),
-                              updated_at_ms = ?
-                        WHERE namespace = ? AND owner_id = ? AND lease_expires_at_ms > ?`,
-                    )
-                    .run(
-                      tokenHash,
-                      safeAttemptWall,
-                      cooldownUntil,
-                      nowWall,
-                      this.namespace,
-                      this.instanceId,
-                      nowWall,
-                    );
-
-                  if (upd.changes !== 1) {
-                    throw new KisIpcUnavailableError(
-                      'token_lock_ownership_lost',
-                      '토큰 커밋 직전 임대 소유권이 변경되어 롤백합니다.',
-                    );
-                  }
-
-                  const wroteFile = stagedFile ? stagedFile.commit() : false;
-                  return { publishedToSharedCache: wroteFile };
-                } catch (commitErr) {
-                  stagedFile?.cleanup();
-                  throw commitErr;
+                if (stagedVerFile) {
+                  // COMMIT 실패(예: DELETE 모드 SQLITE_BUSY / 트리거 실패) 시 미커밋 v<nextVersion> 즉시 삭제!
+                  hooks.onRollback(() => {
+                    stagedVerFile.rollbackUnlink();
+                  });
                 }
+
+                // 테스트 오류 주입 훅(DB 커밋 실패 시 기존 버전 보존 & 미커밋 버전 무노출 검증용)
+                this.onBeforeTokenCommitInTx?.();
+
+                const pubVerToStore = stagedVerFile ? nextVersion : currentLock.publishedVersion;
+                const pubHashToStore = stagedVerFile ? tokenHash : currentLock.publishedHash;
+                const nextSeqToStore = stagedVerFile ? nextVersion : currentLock.tokenSeq;
+
+                const upd = db
+                  .prepare(
+                    `UPDATE kis_ipc_token_locks
+                        SET owner_id = NULL,
+                            pid = NULL,
+                            process_start_time = NULL,
+                            boot_id = NULL,
+                            lease_expires_mono_ms = 0,
+                            lease_expires_at_ms = 0,
+                            token_seq = ?,
+                            published_token_version = ?,
+                            published_token_hash = ?,
+                            token_version = ?,
+                            token_hash = ?,
+                            last_issue_attempt_at_ms = MAX(last_issue_attempt_at_ms, ?),
+                            cooldown_until_ms = MAX(cooldown_until_ms, ?),
+                            updated_at_ms = ?
+                      WHERE namespace = ?
+                        AND owner_id = ?
+                        AND boot_id = ?
+                        AND lease_expires_mono_ms > ?`,
+                  )
+                  .run(
+                    nextSeqToStore,
+                    pubVerToStore,
+                    pubHashToStore,
+                    pubVerToStore,
+                    pubHashToStore,
+                    safeAttemptWall,
+                    cooldownUntil,
+                    nowWall,
+                    this.namespace,
+                    this.instanceId,
+                    this.bootId,
+                    nowHostMono,
+                  );
+
+                if (upd.changes !== 1) {
+                  throw new KisIpcUnavailableError(
+                    'token_lock_ownership_lost',
+                    '토큰 커밋 직전 임대 소유권이 변경되어 롤백합니다.',
+                  );
+                }
+
+                if (stagedVerFile) {
+                  hooks.onAfterCommit(() => {
+                    this.lastKnownPublishedVersion = nextVersion;
+                    this.cleanupObsoleteTokenVersionFilesBestEffort(nextVersion);
+                  });
+                }
+
+                return { publishedToSharedCache: Boolean(stagedVerFile) };
               });
               return txResult;
             } catch {
-              // R2-M1: 소유권 상실 또는 DB 트랜잭션 실패 시 공유 토큰 파일을 절대 덮어쓰지 않는다!
+              // R3-M1: 소유권 상실 또는 DB COMMIT 실패 시 미커밋 파일은 롤백 훅에서 이미 삭제되었고 기존 버전은 온전히 보존됨!
               return { publishedToSharedCache: false };
             } finally {
               this.holdingTokenLock = false;
@@ -1847,7 +2268,12 @@ export class KisIpcCoordinator {
             try {
               await this.runImmediateTxAsync((db) => {
                 const nowWall = this.safeWallNow();
-                const currentLock = this.readAndNormalizeTokenLockRowInTx(db, nowWall);
+                const nowHostMono = this.safeHostMonoNow();
+                const currentLock = this.readAndNormalizeTokenLockRowInTx(
+                  db,
+                  nowWall,
+                  nowHostMono,
+                );
                 if (!currentLock || currentLock.ownerId !== this.instanceId) {
                   return;
                 }
@@ -1867,6 +2293,8 @@ export class KisIpcCoordinator {
                         SET owner_id = NULL,
                             pid = NULL,
                             process_start_time = NULL,
+                            boot_id = NULL,
+                            lease_expires_mono_ms = 0,
                             lease_expires_at_ms = 0,
                             last_issue_attempt_at_ms = MAX(last_issue_attempt_at_ms, ?),
                             cooldown_until_ms = MAX(cooldown_until_ms, ?),
@@ -1879,6 +2307,8 @@ export class KisIpcCoordinator {
                         SET owner_id = NULL,
                             pid = NULL,
                             process_start_time = NULL,
+                            boot_id = NULL,
+                            lease_expires_mono_ms = 0,
                             lease_expires_at_ms = 0,
                             updated_at_ms = ?
                       WHERE namespace = ? AND owner_id = ?`,
@@ -1920,6 +2350,8 @@ export class KisIpcCoordinator {
               SET owner_id = NULL,
                   pid = NULL,
                   process_start_time = NULL,
+                  boot_id = NULL,
+                  lease_expires_mono_ms = 0,
                   lease_expires_at_ms = 0,
                   updated_at_ms = ?
             WHERE namespace = ? AND owner_id = ?`,
@@ -1930,24 +2362,88 @@ export class KisIpcCoordinator {
     }
   }
 
+  private syncOwnClientMarkerInTx(
+    db: DatabaseSync,
+    nowWall: number,
+    nowHostMono: number,
+  ): void {
+    const ownRows = db
+      .prepare(
+        `SELECT priority_class
+           FROM kis_ipc_waiters
+          WHERE namespace = ?
+            AND owner_id = ?
+            AND state = 'waiting'
+            AND priority_class IN ('AUTH', 'P0', 'P1')`,
+      )
+      .all(this.namespace, this.instanceId) as Array<{ priority_class?: unknown }>;
+
+    let topPriority: 'AUTH' | 'P0' | 'P1' | null = null;
+    for (const r of ownRows) {
+      const cls = r.priority_class;
+      if (cls === 'AUTH') {
+        topPriority = 'AUTH';
+        break;
+      }
+      if (cls === 'P0') {
+        topPriority = 'P0';
+      } else if (cls === 'P1' && topPriority === null) {
+        topPriority = 'P1';
+      }
+    }
+
+    if (topPriority === null) {
+      db.prepare(
+        'DELETE FROM kis_ipc_client_markers WHERE namespace = ? AND client_id = ?',
+      ).run(this.namespace, this.instanceId);
+    } else {
+      db.prepare(
+        `INSERT INTO kis_ipc_client_markers
+           (namespace, client_id, priority, pid, process_start_time, expires_mono_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(namespace, client_id) DO UPDATE SET
+           priority = excluded.priority,
+           pid = excluded.pid,
+           process_start_time = excluded.process_start_time,
+           expires_mono_ms = excluded.expires_mono_ms,
+           expires_at_ms = excluded.expires_at_ms`,
+      ).run(
+        this.namespace,
+        this.instanceId,
+        topPriority,
+        this.pid,
+        this.processStartTime,
+        nowHostMono + this.waiterTtlMs,
+        nowWall + this.waiterTtlMs,
+      );
+    }
+  }
+
   private gcAndSummarizeWaitersInTx(
     db: DatabaseSync,
     nowWall: number,
+    nowHostMono = this.safeHostMonoNow(),
   ): {
     waitingAuth: number;
     waitingP0: number;
     waitingP1: number;
     waitingLow: number;
     totalLow: number;
+    peerWaitingAuth: number;
+    peerWaitingP0: number;
+    peerWaitingP1: number;
   } {
     db.prepare('DELETE FROM kis_ipc_waiters WHERE namespace = ? AND expires_at_ms <= ?').run(
       this.namespace,
       nowWall,
     );
+    db.prepare(
+      'DELETE FROM kis_ipc_client_markers WHERE namespace = ? AND (expires_at_ms <= ? OR (expires_mono_ms > 0 AND expires_mono_ms <= ?))',
+    ).run(this.namespace, nowWall, nowHostMono);
 
     const rows = db
       .prepare(
-        'SELECT waiter_id, priority_class, state, pid, process_start_time, created_at_ms, expires_at_ms FROM kis_ipc_waiters WHERE namespace = ?',
+        'SELECT waiter_id, owner_id, priority_class, state, pid, process_start_time, created_at_ms, expires_at_ms FROM kis_ipc_waiters WHERE namespace = ?',
       )
       .all(this.namespace) as Array<Record<string, unknown>>;
 
@@ -1956,9 +2452,14 @@ export class KisIpcCoordinator {
     let waitingP1 = 0;
     let waitingLow = 0;
     let totalLow = 0;
+    let peerWaitingAuth = 0;
+    let peerWaitingP0 = 0;
+    let peerWaitingP1 = 0;
+    const countedPeerIds = new Set<string>();
 
     for (const row of rows) {
       const waiterId = String(row.waiter_id ?? '');
+      const ownerId = typeof row.owner_id === 'string' ? row.owner_id : '';
       const pid = Number(row.pid ?? 0);
       const pst =
         typeof row.process_start_time === 'string' && row.process_start_time.length > 0
@@ -1980,33 +2481,116 @@ export class KisIpcCoordinator {
 
       const cls = String(row.priority_class ?? '');
       const state = String(row.state ?? '');
+      const isPeer = ownerId !== this.instanceId;
       if (cls === 'LOW') {
         totalLow += 1;
         if (state === 'waiting') waitingLow += 1;
       } else if (state === 'waiting') {
-        if (cls === 'AUTH') waitingAuth += 1;
-        else if (cls === 'P0') waitingP0 += 1;
-        else if (cls === 'P1') waitingP1 += 1;
+        if (cls === 'AUTH') {
+          waitingAuth += 1;
+          if (isPeer) {
+            peerWaitingAuth += 1;
+            if (ownerId) countedPeerIds.add(ownerId);
+          }
+        } else if (cls === 'P0') {
+          waitingP0 += 1;
+          if (isPeer) {
+            peerWaitingP0 += 1;
+            if (ownerId) countedPeerIds.add(ownerId);
+          }
+        } else if (cls === 'P1') {
+          waitingP1 += 1;
+          if (isPeer) {
+            peerWaitingP1 += 1;
+            if (ownerId) countedPeerIds.add(ownerId);
+          }
+        }
       }
     }
 
-    return { waitingAuth, waitingP0, waitingP1, waitingLow, totalLow };
+    this.syncOwnClientMarkerInTx(db, nowWall, nowHostMono);
+
+    // R3-M4: kis_ipc_client_markers(namespace, client_id PRIMARY KEY) 정리 및 타 클라이언트 마커 반영
+    const markerRows = db
+      .prepare(
+        'SELECT client_id, priority, pid, process_start_time, expires_mono_ms, expires_at_ms FROM kis_ipc_client_markers WHERE namespace = ?',
+      )
+      .all(this.namespace) as Array<Record<string, unknown>>;
+
+    for (const m of markerRows) {
+      const cid = String(m.client_id ?? '');
+      const mPid = Number(m.pid ?? 0);
+      const mPst =
+        typeof m.process_start_time === 'string' && m.process_start_time.length > 0
+          ? m.process_start_time
+          : null;
+      const mExpWall = Number(m.expires_at_ms);
+      const mExpMono = Number(m.expires_mono_ms);
+      if (
+        !Number.isFinite(mExpWall) ||
+        mExpWall <= nowWall ||
+        (Number.isFinite(mExpMono) && mExpMono > 0 && mExpMono <= nowHostMono) ||
+        !this.isLockOwnerAlive(mPid, mPst)
+      ) {
+        db.prepare(
+          'DELETE FROM kis_ipc_client_markers WHERE namespace = ? AND client_id = ?',
+        ).run(this.namespace, cid);
+        continue;
+      }
+      const clampedWall = this.clampFutureField(mExpWall, nowWall, this.waiterTtlMs);
+      const clampedMono = this.clampFutureField(mExpMono, nowHostMono, this.waiterTtlMs);
+      if (clampedWall.dirty || clampedMono.dirty) {
+        db.prepare(
+          'UPDATE kis_ipc_client_markers SET expires_mono_ms = ?, expires_at_ms = ? WHERE namespace = ? AND client_id = ?',
+        ).run(clampedMono.value, clampedWall.value, this.namespace, cid);
+      }
+
+      if (cid !== this.instanceId && !countedPeerIds.has(cid)) {
+        const prio = String(m.priority ?? '');
+        if (prio === 'AUTH') {
+          waitingAuth += 1;
+          peerWaitingAuth += 1;
+        } else if (prio === 'P0') {
+          waitingP0 += 1;
+          peerWaitingP0 += 1;
+        } else if (prio === 'P1') {
+          waitingP1 += 1;
+          peerWaitingP1 += 1;
+        }
+      }
+    }
+
+    return {
+      waitingAuth,
+      waitingP0,
+      waitingP1,
+      waitingLow,
+      totalLow,
+      peerWaitingAuth,
+      peerWaitingP0,
+      peerWaitingP1,
+    };
   }
 
+  /**
+   * R3-M3: 공유 슬롯(`next_slot_at_ms` / `high_prio_next_slot_at_ms`) clamp 상한을
+   * 읽는 쪽 인스턴스의 `localSpacingMs`가 아니라 제품 전역 허용 정책 상한(`DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS = 37,600ms`,
+   * `shared/trading-policy.ts:36` `extraSpacingMs <= 30,000ms` 반영)과 작성자 설정치의 최댓값으로 산출한다.
+   */
   private resolveEffectiveMaxPacingHorizonMs(safeSpacing: number, activeCooldownMs: number): number {
     if (this.maxPacingHorizonMs !== undefined) {
       return this.maxPacingHorizonMs;
     }
-    return Math.min(
+    return Math.max(
       DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS,
-      Math.max(safeSpacing, 1_100) + activeCooldownMs,
+      Math.max(safeSpacing, POLICY_BASE_KIS_SPACING_MS) + activeCooldownMs,
     );
   }
 
   private ensurePacingRowInTx(
     db: DatabaseSync,
     nowWall: number,
-    localSpacingMs = 1_100,
+    localSpacingMs = POLICY_BASE_KIS_SPACING_MS,
   ): {
     nextSlotAtMs: number;
     highPrioNextSlotAtMs: number;
@@ -2038,7 +2622,7 @@ export class KisIpcCoordinator {
       };
     }
 
-    // R2-M3: 모든 공유 절대 시각 및 카운터 필드를 허용 상한으로 1회 클램프하고 변질 시 DB 행 자체도 즉시 보정한다.
+    // R2-M3 & R3-M3: 모든 공유 절대 시각 및 카운터 필드를 전역 정책 상한으로 1회 클램프하고 변질 시 DB 행 자체도 즉시 보정한다.
     const rawCooldownMs = Number(existing.cooldown_ms);
     const sanitizedCooldownMs =
       Number.isFinite(rawCooldownMs) && rawCooldownMs > 0
@@ -2129,7 +2713,7 @@ export class KisIpcCoordinator {
   /**
    * 프로세스 간 호출 예산(pacing) 대열에 요청을 등록한다.
    * - `P2`/`P3`는 동시 대기·진행 슬롯 상한 및 선행 예약 시간창(`maxLowPriorityLookaheadMs`) 초과 시 즉시 거절된다.
-   * - `P0`/`P1`은 대기 마커와 `p0_p1_reserved_until_ms`를 활성화하여 하위 요청보다 최앞단 슬롯을 예약한다.
+   * - `P0`/`P1`은 클라이언트별 대기 마커(`kis_ipc_client_markers`)와 `p0_p1_reserved_until_ms`를 활성화하여 타 프로세스 하위 요청보다 앞단 슬롯을 예약한다(`R3-M4`).
    */
   async admitPacingRequest(
     priority: KisIpcPriority,
@@ -2153,7 +2737,8 @@ export class KisIpcCoordinator {
     >(
       (db) => {
         const nowWall = this.safeWallNow();
-        const counts = this.gcAndSummarizeWaitersInTx(db, nowWall);
+        const nowHostMono = this.safeHostMonoNow();
+        const counts = this.gcAndSummarizeWaitersInTx(db, nowWall, nowHostMono);
         const pacing = this.ensurePacingRowInTx(db, nowWall, safeSpacing);
         const stepMs = safeSpacing + pacing.cooldownMs;
 
@@ -2165,11 +2750,16 @@ export class KisIpcCoordinator {
               message: 'KIS 하위 우선순위(P2/P3) 프로세스 간 동시 대기 슬롯 상한을 초과했습니다.',
             };
           }
-          const activeHighCount = counts.waitingAuth + counts.waitingP0 + counts.waitingP1;
+          // R3-M4: 동일 클라이언트 내부 상위 대기 항목은 로컬 펌프가 aging/선점을 조율하므로 타 클라이언트 상위 마커만 합산한다.
+          const peerActiveHighCount =
+            counts.peerWaitingAuth + counts.peerWaitingP0 + counts.peerWaitingP1;
           const baseWaitMs = Math.max(0, pacing.nextSlotAtMs - nowWall);
-          const projectedWaitMs =
-            baseWaitMs + (counts.totalLow + activeHighCount) * Math.max(stepMs, 1);
-          if (stepMs > 0 && projectedWaitMs > this.maxLowPriorityLookaheadMs) {
+          const backlogWaitMs = (counts.totalLow + peerActiveHighCount) * Math.max(stepMs, 1);
+          const projectedWaitMs = baseWaitMs + backlogWaitMs;
+          const shouldRejectLookahead = this.explicitLookaheadConfigured
+            ? stepMs > 0 && projectedWaitMs > this.maxLowPriorityLookaheadMs
+            : stepMs > 0 && backlogWaitMs > Math.max(this.maxLowPriorityLookaheadMs, stepMs * 2);
+          if (shouldRejectLookahead) {
             return {
               admitted: false,
               reasonCode: 'lookahead_exceeded',
@@ -2192,6 +2782,7 @@ export class KisIpcCoordinator {
           nowWall,
           nowWall + this.waiterTtlMs,
         );
+        this.syncOwnClientMarkerInTx(db, nowWall, nowHostMono);
 
         const nextHighWaiters =
           counts.waitingAuth +
@@ -2233,12 +2824,13 @@ export class KisIpcCoordinator {
         await this.runImmediateTxAsync(
           (db) => {
             const nowWall = this.safeWallNow();
+            const nowHostMono = this.safeHostMonoNow();
             db.prepare(
               `UPDATE kis_ipc_waiters
                   SET state = ?, expires_at_ms = ?
                 WHERE waiter_id = ? AND owner_id = ?`,
             ).run(targetState, nowWall + this.waiterTtlMs, waiterId, this.instanceId);
-            const counts = this.gcAndSummarizeWaitersInTx(db, nowWall);
+            const counts = this.gcAndSummarizeWaitersInTx(db, nowWall, nowHostMono);
             const highWaiters = counts.waitingAuth + counts.waitingP0 + counts.waitingP1;
             const nextReserved =
               highWaiters > 0 ? nowWall + this.highPriorityReserveTtlMs : 0;
@@ -2272,16 +2864,15 @@ export class KisIpcCoordinator {
           await this.runImmediateTxAsync(
             (db) => {
               const nowWall = this.safeWallNow();
+              const nowHostMono = this.safeHostMonoNow();
               db.prepare('DELETE FROM kis_ipc_waiters WHERE waiter_id = ? AND owner_id = ?').run(
                 waiterId,
                 this.instanceId,
               );
-              const counts = this.gcAndSummarizeWaitersInTx(db, nowWall);
+              const counts = this.gcAndSummarizeWaitersInTx(db, nowWall, nowHostMono);
               const highWaiters = counts.waitingAuth + counts.waitingP0 + counts.waitingP1;
               const nextReserved =
-                highWaiters > 0
-                  ? Math.min(nowWall + this.highPriorityReserveTtlMs, nowWall + this.highPriorityReserveTtlMs)
-                  : 0;
+                highWaiters > 0 ? nowWall + this.highPriorityReserveTtlMs : 0;
               db.prepare(
                 `UPDATE kis_ipc_pacing
                     SET p0_p1_reserved_until_ms = ?,
@@ -2301,10 +2892,9 @@ export class KisIpcCoordinator {
   }
 
   /**
-   * 실제 HTTP transport 직전에 프로세스 간 공유 슬롯(`next_slot_at_ms` + 우선순위 선점)을 확보한다.
-   * - Just-In-Time 방식으로 송신 가능 시각에 도달한 최상위 우선순위(`AUTH > P0 > P1 > LOW`)만 슬롯을 차감하므로,
-   *   `P2`/`P3`가 미래 슬롯을 선점해 `P0`/`P1`을 지연시키는 기아 현상이 원천 불가능하다.
-   * - 모든 우선순위 레인에 로컬 단조 시각(`monotonicNow`) 기한을 적용하여 벽시계 반복 역행이나 타 프로세스 마커 지속 시에도 무한 대기하지 않는다(`R2-M3` · `R2-M4`).
+   * 실제 HTTP transport 직전에 프로세스 간 공유 슬롯(`next_slot_at_ms` + 타 프로세스 우선순위 선점)을 확보한다.
+   * - `R3-M4`: 양보·거절 검사는 오직 타 클라이언트(`client_id <> this.instanceId`)의 활성 상위 마커만 대상으로 하여
+   *   동일 클라이언트 내 `P0` burst / aging 승격 항목(`P1`/`P3`)이 자기 클라이언트의 대기 마커에 의해 차단되지 않게 보장한다.
    */
   async waitForTransmitSlot(
     priority: KisIpcPriority | 'AUTH',
@@ -2322,20 +2912,33 @@ export class KisIpcCoordinator {
     const cls = toWaiterClass(priority);
     const safeSpacing = Math.max(0, Math.floor(localSpacingMs));
     const startedMono = this.monotonicNow();
+    const defaultPolicySlotCap = Math.max(
+      DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS + 2_000,
+      safeSpacing + 2_000,
+    );
     const maxLoopWaitMs =
       typeof maxWaitOverrideMs === 'number' && Number.isFinite(maxWaitOverrideMs) && maxWaitOverrideMs > 0
         ? Math.max(30, Math.floor(maxWaitOverrideMs))
         : cls === 'LOW'
-          ? this.maxLowPriorityWaitMs
-          : this.maxHighPriorityWaitMs;
+          ? this.explicitLowWaitConfigured
+            ? this.maxLowPriorityWaitMs
+            : Math.max(this.maxLowPriorityWaitMs, defaultPolicySlotCap)
+          : this.explicitHighWaitConfigured
+            ? this.maxHighPriorityWaitMs
+            : Math.max(this.maxHighPriorityWaitMs, defaultPolicySlotCap);
     let rearmedForRetry = false;
+    let yieldedToPeer = false;
 
     for (let poll = 0; ; poll += 1) {
       this.assertNotClosed();
       signal?.throwIfAborted();
 
       const elapsedMono = this.monotonicNow() - startedMono;
-      if (elapsedMono > maxLoopWaitMs) {
+      const effectiveBoundMs =
+        cls === 'LOW' && yieldedToPeer && !this.explicitLowWaitConfigured
+          ? this.maxLowPriorityWaitMs
+          : maxLoopWaitMs;
+      if (elapsedMono > effectiveBoundMs) {
         if (cls === 'LOW') {
           throw new KisIpcLowPriorityRejectedError(
             'high_priority_reserved',
@@ -2346,10 +2949,11 @@ export class KisIpcCoordinator {
       }
 
       const decision = await this.runImmediateTxAsync<
-        { granted: true } | { granted: false; waitMs: number }
+        { granted: true } | { granted: false; waitMs: number; peerYield: boolean }
       >(
         (db) => {
           const nowWall = this.safeWallNow();
+          const nowHostMono = this.safeHostMonoNow();
           if (ticket?.waiterId) {
             if (!rearmedForRetry) {
               rearmedForRetry = true;
@@ -2365,27 +2969,29 @@ export class KisIpcCoordinator {
             }
           }
 
-          const counts = this.gcAndSummarizeWaitersInTx(db, nowWall);
+          const counts = this.gcAndSummarizeWaitersInTx(db, nowWall, nowHostMono);
           const pacing = this.ensurePacingRowInTx(db, nowWall, safeSpacing);
           const stepMs = safeSpacing + pacing.cooldownMs;
 
-          const higherWaiting =
+          // R3-M4: 오직 타 클라이언트(peer)의 상위 우선순위 대기 마커에만 양보한다!
+          const peerHigherWaiting =
             cls === 'AUTH'
               ? 0
               : cls === 'P0'
-                ? counts.waitingAuth
+                ? counts.peerWaitingAuth
                 : cls === 'P1'
-                  ? counts.waitingAuth + counts.waitingP0
-                  : counts.waitingAuth + counts.waitingP0 + counts.waitingP1;
+                  ? counts.peerWaitingAuth + counts.peerWaitingP0
+                  : counts.peerWaitingAuth + counts.peerWaitingP0 + counts.peerWaitingP1;
 
-          const activeReservedByHigh =
+          const peerTotalHigh =
+            counts.peerWaitingAuth + counts.peerWaitingP0 + counts.peerWaitingP1;
+          const activeReservedByPeerHigh =
             cls === 'LOW' &&
-            (higherWaiting > 0 ||
-              (pacing.p0P1ReservedUntilMs > nowWall && pacing.highPriorityWaiters > 0));
+            (peerHigherWaiting > 0 || (pacing.p0P1ReservedUntilMs > nowWall && peerTotalHigh > 0));
 
-          if (higherWaiting > 0 || activeReservedByHigh) {
+          if (peerHigherWaiting > 0 || activeReservedByPeerHigh) {
             const yieldWait = Math.max(10, Math.min(35, stepMs > 0 ? Math.floor(stepMs / 4) : 15));
-            return { granted: false, waitMs: yieldWait };
+            return { granted: false, waitMs: yieldWait, peerYield: true };
           }
 
           const targetSlotMs =
@@ -2397,6 +3003,7 @@ export class KisIpcCoordinator {
             return {
               granted: false,
               waitMs: Math.max(4, Math.min(50, targetSlotMs - nowWall)),
+              peerYield: false,
             };
           }
 
@@ -2413,7 +3020,7 @@ export class KisIpcCoordinator {
             ).run(ticket.waiterId, this.instanceId);
           }
 
-          const postCounts = this.gcAndSummarizeWaitersInTx(db, nowWall);
+          const postCounts = this.gcAndSummarizeWaitersInTx(db, nowWall, nowHostMono);
           const remainingHighWaiters =
             postCounts.waitingAuth + postCounts.waitingP0 + postCounts.waitingP1;
           const nextReservedUntil =
@@ -2447,7 +3054,14 @@ export class KisIpcCoordinator {
         return;
       }
 
-      const remainingMono = Math.max(4, maxLoopWaitMs - (this.monotonicNow() - startedMono));
+      if (decision.peerYield) {
+        yieldedToPeer = true;
+      }
+      const currentBoundMs =
+        cls === 'LOW' && yieldedToPeer && !this.explicitLowWaitConfigured
+          ? this.maxLowPriorityWaitMs
+          : maxLoopWaitMs;
+      const remainingMono = Math.max(4, currentBoundMs - (this.monotonicNow() - startedMono));
       const sleepMs = Math.min(decision.waitMs, remainingMono);
       await this.sleepWithAbort(Math.max(2, Math.floor(sleepMs)), signal);
     }
@@ -2627,11 +3241,14 @@ export class KisIpcCoordinator {
         db.exec('BEGIN IMMEDIATE');
         try {
           const nowWall = this.safeWallNow();
+          const nowHostMono = this.safeHostMonoNow();
           db.prepare(
             `UPDATE kis_ipc_token_locks
                 SET owner_id = NULL,
                     pid = NULL,
                     process_start_time = NULL,
+                    boot_id = NULL,
+                    lease_expires_mono_ms = 0,
                     lease_expires_at_ms = 0,
                     updated_at_ms = ?
               WHERE namespace = ? AND owner_id = ?`,
@@ -2641,10 +3258,13 @@ export class KisIpcCoordinator {
             this.namespace,
             this.instanceId,
           );
+          db.prepare(
+            'DELETE FROM kis_ipc_client_markers WHERE namespace = ? AND client_id = ?',
+          ).run(this.namespace, this.instanceId);
           for (const wid of waiterIds) {
             db.prepare('DELETE FROM kis_ipc_waiters WHERE waiter_id = ?').run(wid);
           }
-          const counts = this.gcAndSummarizeWaitersInTx(db, nowWall);
+          const counts = this.gcAndSummarizeWaitersInTx(db, nowWall, nowHostMono);
           const highWaiters = counts.waitingAuth + counts.waitingP0 + counts.waitingP1;
           const nextReserved =
             highWaiters > 0 ? nowWall + this.highPriorityReserveTtlMs : 0;

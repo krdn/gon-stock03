@@ -346,6 +346,8 @@ export interface KisClientOptions {
         isProcessAlive?: (pid: number) => boolean;
         getProcessStartTime?: (pid: number) => string | null;
         wallNow?: () => number;
+        hostMonotonicNowMs?: () => number;
+        bootId?: string;
         tokenLockLeaseMs?: number;
         tokenLockWaitMs?: number;
         busyRetryBudgetMs?: number;
@@ -367,6 +369,7 @@ interface InFlightAuthState {
   activeWaiters: number;
   hasP0Waiter: boolean;
   readonly waitersAbortController: AbortController;
+  disposePreTransportResources?: () => void;
   readonly onTransportStartedListeners: Set<() => void>;
 }
 
@@ -710,6 +713,7 @@ export class KisClient {
   private pumpRunning = false;
   private wakePacingWait?: () => void;
   private currentPumpWaitPriority: (KisPriority | 'AUTH') | null = null;
+  private currentPumpPromotedByAging = false;
   private preemptPumpWait?: () => void;
   private activeTransportCount = 0;
   private consecutiveP0Dispatches = 0;
@@ -853,7 +857,9 @@ export class KisClient {
           isProcessAlive: ipcOpt?.isProcessAlive,
           getProcessStartTime: ipcOpt?.getProcessStartTime,
           wallNow: dynamicWallNow,
-          monotonicNow: this.monotonicNow,
+          monotonicNow: options.monotonicNow,
+          hostMonotonicNowMs: ipcOpt?.hostMonotonicNowMs,
+          bootId: ipcOpt?.bootId,
           random: this.random,
           tokenLockLeaseMs: ipcOpt?.tokenLockLeaseMs,
           tokenLockWaitMs: ipcOpt?.tokenLockWaitMs,
@@ -1281,14 +1287,14 @@ export class KisClient {
       nowMono - entry.enqueuedAtMs >= this.starvationAgingMs
     );
   }
-  /** 큐 상태를 변경하지 않고 현재 최우선 실행 후보를 미리 조회한다(`R2-M4`). */
-  private peekNextTask(): KisQueueTask | undefined {
+  /** 큐 상태를 변경하지 않고 현재 최우선 실행 후보와 기아 승격 여부를 미리 조회한다(`R2-M4` · `R3-M4`). */
+  private peekNextTaskWithReason(): { task: KisQueueTask; promotedByAging: boolean } | undefined {
     if (this.authQueue.length > 0) {
-      return this.authQueue[0];
+      return { task: this.authQueue[0]!, promotedByAging: false };
     }
     const nowMono = this.monotonicNow();
     if (this.lanes.P0.length > 0 && this.consecutiveP0Dispatches < this.maxConsecutiveP0Burst) {
-      return this.lanes.P0[0];
+      return { task: this.lanes.P0[0]!, promotedByAging: false };
     }
     let starvedHead: KisQueueTask | undefined;
     for (const lane of PRIORITY_LANES) {
@@ -1303,11 +1309,11 @@ export class KisClient {
       }
     }
     if (starvedHead) {
-      return starvedHead;
+      return { task: starvedHead, promotedByAging: true };
     }
     for (const lane of PRIORITY_LANES) {
       if (this.lanes[lane].length > 0) {
-        return this.lanes[lane][0];
+        return { task: this.lanes[lane][0]!, promotedByAging: false };
       }
     }
     return undefined;
@@ -1430,15 +1436,17 @@ export class KisClient {
       // 동일 마이크로태스크 틱에 동시 유입된 요청들이 각 우선순위 레인에 정렬된 뒤 선출하도록 1회 양보
       await Promise.resolve();
       while (this.hasQueuedTasks() && !this.isShuttingDown()) {
-        const candidate = this.peekNextTask();
-        if (!candidate) break;
+        const preview = this.peekNextTaskWithReason();
+        if (!preview) break;
+        const candidate = preview.task;
         if (candidate.isCancelled()) {
           this.dequeueSpecificTask(candidate);
           continue;
         }
 
-        // R2-M4: IPC 슬롯 획득 완료 전까지 하위 우선순위 작업을 큐에서 인출·고정하지 않는다.
-        // 슬롯 대기 중 상위 우선순위(예: P0/AUTH)가 enqueue되면 preemptController로 즉시 깨어나 최상위 작업을 재선출한다.
+        // R2-M4 & R3-M4: IPC 슬롯 획득 완료 전까지 하위 우선순위 작업을 큐에서 인출·고정하지 않는다.
+        // 비-aging 일반 대기 중 상위 우선순위(예: P0/AUTH)가 enqueue되면 즉시 깨어나 최상위 작업을 재선출하되,
+        // 기아 방지(aging)로 승격된 항목 대기 중에는 새 P0가 무한 재선점하지 않도록 보호한다.
         const preemptController = new AbortController();
         const triggerPreempt = () => {
           if (!preemptController.signal.aborted) {
@@ -1447,6 +1455,7 @@ export class KisClient {
           this.wakePacingWait?.();
         };
         this.currentPumpWaitPriority = candidate.priority;
+        this.currentPumpPromotedByAging = preview.promotedByAging;
         this.preemptPumpWait = triggerPreempt;
 
         let ipcSlotGranted = false;
@@ -1488,6 +1497,7 @@ export class KisClient {
           if (this.preemptPumpWait === triggerPreempt) {
             this.preemptPumpWait = undefined;
             this.currentPumpWaitPriority = null;
+            this.currentPumpPromotedByAging = false;
           }
         }
 
@@ -1617,7 +1627,8 @@ export class KisClient {
       }
       if (
         this.currentPumpWaitPriority !== null &&
-        priorityRank(priority) < priorityRank(this.currentPumpWaitPriority)
+        priorityRank(priority) < priorityRank(this.currentPumpWaitPriority) &&
+        (priority === 'AUTH' || !this.currentPumpPromotedByAging)
       ) {
         this.preemptPumpWait?.();
       }
@@ -1743,11 +1754,16 @@ export class KisClient {
     ipcTicket: KisIpcPacingTicket | null = null,
     allowAuthP0Fallback = false,
     ipcSlotAlreadyGranted = false,
+    preSendOnlySignal?: AbortSignal,
   ) {
     if (this.isShuttingDown()) {
       throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
     }
-    const waitSignal = this.effectiveSignal(signal);
+    const preSendMerged =
+      signal && preSendOnlySignal
+        ? AbortSignal.any([signal, preSendOnlySignal])
+        : (signal ?? preSendOnlySignal);
+    const waitSignal = this.effectiveSignal(preSendMerged);
     for (let wait = this.minimumRequestWaitMs(); wait > 0; wait = this.minimumRequestWaitMs()) {
       const sleepSlice =
         this.ipcCoordinator && !this.ipcCoordinator.isClosed() ? Math.min(wait, 80) : wait;
@@ -1756,7 +1772,7 @@ export class KisClient {
     if (this.isShuttingDown()) {
       throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
     }
-    signal?.throwIfAborted();
+    preSendMerged?.throwIfAborted();
     if (priority === 'AUTH') {
       const preWindowRemaining = Math.min(
         this.requestDeadline - this.monotonicNow(),
@@ -1767,18 +1783,24 @@ export class KisClient {
       }
     }
     if (this.getIpc() && !ipcSlotAlreadyGranted) {
-      await this.waitForIpcTransmitSlot(priority, ipcTicket, signal, allowAuthP0Fallback, signal);
+      await this.waitForIpcTransmitSlot(
+        priority,
+        ipcTicket,
+        preSendMerged,
+        allowAuthP0Fallback,
+        preSendMerged,
+      );
       if (this.isShuttingDown()) {
         throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
       }
-      signal?.throwIfAborted();
+      preSendMerged?.throwIfAborted();
     }
     let requestSignal: AbortSignal | undefined;
     const checkRequestWindow = () => {
       if (this.isShuttingDown()) {
         throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
       }
-      signal?.throwIfAborted();
+      preSendMerged?.throwIfAborted();
       const remaining = Math.min(this.requestDeadline - this.monotonicNow(), this.requestWallDeadline - Date.now());
       if (remaining <= 0) throw new KisNotSent('승인된 조회 시간이 종료되었습니다. 자동 재조회하지 마세요.');
       const timeout = AbortSignal.timeout(Math.max(1, Math.floor(Math.min(this.requestSeconds * 1000, remaining))));
@@ -1803,17 +1825,35 @@ export class KisClient {
     const requestTrId = rawTrId && /^(?:VTTC|FHKST)[A-Z0-9]+$/.test(rawTrId) ? rawTrId : undefined;
     const canClassifyAuthExpired =
       effectiveMethod === 'GET' && isRetryableIdempotentGet(effectiveMethod, endpoint, requestTrId);
+    // R3-B1: 주문·취소 POST 등 비멱등 모호 송신 경로는 실제 HTTP 발사(httpDispatchStarted === true) 이후 close()가 호출되더라도
+    // 절대 KisNotSent로 오분류하지 않고 KisFailure('network' -> 원장 unknown 보존)를 던진다(관측 콜백·상태 변경·IPC 쓰기 0회는 유지).
+    const preserveAmbiguousSendOnClose = !isAuthEndpoint && !canClassifyAuthExpired;
+    let httpDispatchStarted = false;
+    const throwCloseAfterTransportDecision = (): never => {
+      if (preserveAmbiguousSendOnClose && httpDispatchStarted) {
+        throw new KisFailure(
+          'KIS 클라이언트 종료로 주문·취소 전송 결과를 확정할 수 없습니다. 주문내역 대조 전까지 재전송하지 마세요.',
+          'network',
+          {
+            endpoint,
+            ...(requestTrId ? { trId: requestTrId } : {}),
+          },
+        );
+      }
+      throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+    };
     const options: RequestInit = { ...init, redirect: 'error', signal: activeReqSignal };
     let response: Response;
     try {
       let pendingResponse: Promise<Response>;
+      httpDispatchStarted = true;
       try { pendingResponse = this.transport(targetUrl, options); }
       finally { this.lastCall = this.monotonicNow(); }
       response = await within(pendingResponse, activeReqSignal);
     }
     catch {
       if (this.isShuttingDown()) {
-        throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+        throwCloseAfterTransportDecision();
       }
       const msg = 'KIS 모의 서버 통신 실패 또는 시간 초과입니다. 실전 서버로 대체하지 않습니다.';
       this.recordCircuitFailure({ kind: 'network', endpoint, message: msg });
@@ -1823,7 +1863,7 @@ export class KisClient {
       });
     }
     if (this.isShuttingDown()) {
-      throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+      throwCloseAfterTransportDecision();
     }
     if (
       response.status === 401 &&
@@ -1853,7 +1893,7 @@ export class KisClient {
     }
     catch {
       if (this.isShuttingDown()) {
-        throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+        throwCloseAfterTransportDecision();
       }
       const msg = 'KIS 모의 응답 수신 실패 또는 시간 초과입니다.';
       this.recordCircuitFailure({ kind: 'network', endpoint, httpStatus: response.status, message: msg });
@@ -1864,7 +1904,7 @@ export class KisClient {
       });
     }
     if (this.isShuttingDown()) {
-      throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+      throwCloseAfterTransportDecision();
     }
     if (response.ok && bodyTruncated) {
       const summary = isAuthEndpoint ? undefined : this.summarizeUpstreamBody(undefined, rawText);
@@ -1952,7 +1992,7 @@ export class KisClient {
     const denied = ['EGW00103', 'EGW00105', 'EGW00121', 'EGW00122'].includes(typeof code === 'string' ? code : '') || response.status === 401 || response.status === 403;
     if (code === 'EGW00201') {
       if (this.isShuttingDown()) {
-        throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+        throwCloseAfterTransportDecision();
       }
       this.applyRateLimitCooldown();
       if (
@@ -1968,7 +2008,7 @@ export class KisClient {
         );
       }
       if (this.isShuttingDown()) {
-        throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+        throwCloseAfterTransportDecision();
       }
     }
     const meta: KisFailureMeta = {
@@ -2088,7 +2128,7 @@ export class KisClient {
       );
     }
     if (this.isShuttingDown()) {
-      throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+      throwCloseAfterTransportDecision();
     }
     this.decayRateLimitCooldown();
     if (
@@ -2100,7 +2140,7 @@ export class KisClient {
       await this.ipcCoordinator.decayRateLimitCooldown(this.rateLimitCooldownMs);
     }
     if (this.isShuttingDown()) {
-      throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+      throwCloseAfterTransportDecision();
     }
     this.consecutiveCircuitFailures = 0;
     this.circuitOpenUntilMs = -Infinity;
@@ -2110,34 +2150,35 @@ export class KisClient {
     path: string,
     init: RequestInit,
     beforeSend?: BeforeSend,
-    signal?: AbortSignal,
+    preSendSignal?: AbortSignal,
     allowP0Fallback = false,
     skipIpcSlot = false,
   ) {
     if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
-    signal?.throwIfAborted();
+    preSendSignal?.throwIfAborted();
     const fallbackMarker: KisIpcPacingTicket | null = skipIpcSlot
       ? { waiterId: null, mode: 'local_p0_fallback', release: async () => {} }
       : null;
     const job = this.enqueueTask(
       'AUTH',
       null,
-      signal,
+      preSendSignal,
       (ipcSlotGranted) =>
         this.executeTransport(
           path,
           init,
           beforeSend,
-          signal,
+          undefined,
           1,
           'AUTH',
           fallbackMarker,
           allowP0Fallback,
           ipcSlotGranted,
+          preSendSignal,
         ),
       { ipcTicket: fallbackMarker, allowAuthP0Fallback: allowP0Fallback },
     );
-    return within(job, signal);
+    return job;
   }
   private async send(
     path: string,
@@ -2261,6 +2302,9 @@ export class KisClient {
           return await send(token, attempt);
         } catch (error) {
           if (this.isShuttingDown()) {
+            if (error instanceof KisFailure && !(error instanceof KisNotSent)) {
+              throw error;
+            }
             throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
           }
           // POST 요청은 HTTP 500/502/503, EGW00201, 타임아웃, 인증 오류 등 어떤 경우에도 절대 재시도하지 않는다.
@@ -3139,6 +3183,13 @@ export class KisClient {
                 return { token: acquired.hit.token, transportStarted: false };
               }
               issueRight = acquired;
+              newState.disposePreTransportResources = () => {
+                issueRight?.dispose();
+              };
+              if (newState.activeWaiters <= 0) {
+                issueRight.dispose();
+                throw new KisNotSent('KIS 인증 대기 요청이 취소되었습니다.');
+              }
             } catch (ipcErr) {
               if (this.isShuttingDown()) {
                 throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
@@ -3193,7 +3244,9 @@ export class KisClient {
             }
           }
 
-          // 공유 인증 발급은 개별 호출자 signal과 분리하고 자체 전송 타임아웃(requestSeconds) 및 종료 시그널만 적용한다(M1).
+          // 공유 인증 발급은 활성 대기자가 1명 이상 남아 있는 한 개별 호출자 취소와 격리하되(M1),
+          // 실제 HTTP tokenP 발사 전(!transportStarted)에 모든 대기자가 취소(activeWaiters === 0)되면
+          // AUTH 큐 예약과 하트비트를 즉시 취소·반납하여 불필요한 tokenP 발사를 0회로 차단한다(R3-m1).
           const { response, data } = await this.sendAuthToken(
             '/oauth2/tokenP',
             {
@@ -3209,6 +3262,7 @@ export class KisClient {
               checkRequestWindow();
               attemptWallMs = this.safeNowMs();
               newState.transportStarted = true;
+              newState.disposePreTransportResources = undefined;
               this.nextAuthAtMono = this.monotonicNow() + KIS_IPC_TOKEN_COOLDOWN_MS;
               for (const listener of [...newState.onTransportStartedListeners]) {
                 try {
@@ -3219,7 +3273,7 @@ export class KisClient {
               }
               newState.onTransportStartedListeners.clear();
             },
-            undefined,
+            newState.waitersAbortController.signal,
             newState.hasP0Waiter,
             usedP0LocalFallback,
           );
@@ -3330,10 +3384,13 @@ export class KisClient {
         state.onTransportStartedListeners.delete(commitListener);
       }
       state.activeWaiters = Math.max(0, state.activeWaiters - 1);
-      if (state.activeWaiters === 0 && !state.transportStarted && !state.waitersAbortController.signal.aborted) {
-        state.waitersAbortController.abort(
-          new KisIpcUnavailableError('waiters_cancelled', '토큰 대기 호출자가 모두 취소되었습니다.'),
-        );
+      if (state.activeWaiters === 0 && !state.transportStarted) {
+        state.disposePreTransportResources?.();
+        if (!state.waitersAbortController.signal.aborted) {
+          state.waitersAbortController.abort(
+            new KisNotSent('KIS 인증 대기 요청이 취소되었습니다.'),
+          );
+        }
       }
     }
   }
