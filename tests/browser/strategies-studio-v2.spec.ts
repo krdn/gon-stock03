@@ -1571,7 +1571,7 @@ test('시나리오 14 (R2 m1): 수동 Ablation 계산 진행 중 탭 이탈(언�
   let releasePendingPost: () => void = () => {};
   let releasePendingPollGet: () => void = () => {};
   let phase: 'hold_post' | 'hold_poll_get' = 'hold_post';
-  let getCount = 0;
+  let holdPollPostReceived = false;
 
   try {
     await page.addInitScript(() => {
@@ -1599,8 +1599,7 @@ test('시나리오 14 (R2 m1): 수동 Ablation 계산 진행 중 탭 이탈(언�
       const req = route.request();
       const genomeId = req.url().split('/api/research/ablation/')[1]?.split('?')[0] ?? 'unknown';
       if (req.method() === 'GET') {
-        getCount += 1;
-        if (phase === 'hold_poll_get' && getCount >= 3) {
+        if (phase === 'hold_poll_get' && holdPollPostReceived) {
           await pollGetGate;
           await route.abort('aborted').catch(() => {});
           return;
@@ -1625,6 +1624,7 @@ test('시나리오 14 (R2 m1): 수동 Ablation 계산 진행 중 탭 이탈(언�
         return;
       }
 
+      holdPollPostReceived = true;
       await route.fulfill({
         status: 202,
         contentType: 'application/json',
@@ -1679,11 +1679,12 @@ test('시나리오 14 (R2 m1): 수동 Ablation 계산 진행 중 탭 이탈(언�
       .poll(async () =>
         page.evaluate(() => {
           const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationFetchLog ?? [];
-          return log.filter(entry => entry.method === 'GET').length;
+          const lastPostIdx = log.map(entry => entry.method).lastIndexOf('POST');
+          return lastPostIdx >= 0 && log.slice(lastPostIdx + 1).some(entry => entry.method === 'GET');
         }),
         { timeout: 5_000 },
       )
-      .toBeGreaterThanOrEqual(3);
+      .toBe(true);
 
     await page.getByRole('tab', { name: '개요', exact: true }).click();
     await expect(page.getByRole('tab', { name: '개요', exact: true })).toHaveAttribute(
@@ -1734,7 +1735,7 @@ test('시나리오 15 (R2 m2): 60초 절대 마감 타이머가 응답 지연 �
 }) => {
   const fixture = await mountIsolatedResearchFixture();
   let releaseHungPoll: () => void = () => {};
-  let getCalls = 0;
+  let postReceived = false;
 
   try {
     await page.clock.install();
@@ -1761,8 +1762,8 @@ test('시나리오 15 (R2 m2): 60초 절대 마감 타이머가 응답 지연 �
       const req = route.request();
       const genomeId = req.url().split('/api/research/ablation/')[1]?.split('?')[0] ?? 'unknown';
       if (req.method() === 'GET') {
-        getCalls += 1;
-        if (getCalls === 1) {
+        // 초기 마운트·App <Routes key={instanceId}> 리마운트 중 발행되는 POST 이전 자동 GET은 모두 404 idle 응답
+        if (!postReceived) {
           await route.fulfill({
             status: 404,
             contentType: 'application/json',
@@ -1776,12 +1777,13 @@ test('시나리오 15 (R2 m2): 60초 절대 마감 타이머가 응답 지연 �
           });
           return;
         }
-        // 폴링 GET 응답을 무기한 지연시켜 60초 절대 마감 타이머가 진행 중 fetch를 직접 abort하는지 검증
+        // POST 202 이후 폴링 GET 응답을 무기한 지연시켜 60초 절대 마감 타이머가 진행 중 fetch를 직접 abort하는지 검증
         await hungPollGate;
         await route.abort('aborted').catch(() => {});
         return;
       }
 
+      postReceived = true;
       await route.fulfill({
         status: 202,
         contentType: 'application/json',
@@ -1800,16 +1802,17 @@ test('시나리오 15 (R2 m2): 60초 절대 마감 타이머가 응답 지연 �
     await page.getByTestId('ablation-compute-btn').click();
     await expect(page.getByTestId('ablation-running')).toBeVisible({ timeout: 5_000 });
 
-    // 초기 300ms 백오프 경과 후 폴링 GET이 실제 발행될 때까지 대기
+    // 초기 300ms 백오프 경과 후 POST 이후의 폴링 GET이 실제 발행될 때까지 대기
     await expect
       .poll(async () =>
         page.evaluate(() => {
           const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationTimeoutLog ?? [];
-          return log.filter(entry => entry.method === 'GET').length;
+          const lastPostIdx = log.map(entry => entry.method).lastIndexOf('POST');
+          return lastPostIdx >= 0 && log.slice(lastPostIdx + 1).some(entry => entry.method === 'GET');
         }),
         { timeout: 5_000 },
       )
-      .toBeGreaterThanOrEqual(2);
+      .toBe(true);
 
     // 가상 시계를 65초 전진 -> 지연 중인 폴링 GET이 즉시 abort되고 POLL_TIMEOUT 실패 안내가 표시되어야 함
     await page.clock.fastForward(65_000);
@@ -1846,7 +1849,7 @@ test('시나리오 16 (R3-m3-1): A 수동 계산 중 B 게놈 전환 후 늦은 
   let releaseHungB: () => void = () => {};
   let genomeAId = '';
   let genomeBId = '';
-  let getCountA = 0;
+  let postAReceived = false;
 
   try {
     await page.clock.install();
@@ -1881,8 +1884,7 @@ test('시나리오 16 (R3-m3-1): A 수동 계산 중 B 게놈 전환 후 늦은 
 
       if (gid === genomeAId) {
         if (req.method() === 'GET') {
-          getCountA += 1;
-          if (getCountA === 1) {
+          if (!postAReceived) {
             await route.fulfill({
               status: 404,
               contentType: 'application/json',
@@ -1896,11 +1898,12 @@ test('시나리오 16 (R3-m3-1): A 수동 계산 중 B 게놈 전환 후 늦은 
             });
             return;
           }
-          // A 폴링 GET 보류
+          // POST 202 이후 A 폴링 GET 보류
           await hungAGate;
           await route.abort('aborted').catch(() => {});
           return;
         }
+        postAReceived = true;
         await route.fulfill({
           status: 202,
           contentType: 'application/json',
@@ -1919,18 +1922,19 @@ test('시나리오 16 (R3-m3-1): A 수동 계산 중 B 게놈 전환 후 늦은 
     await waitWorkbenchReady(page);
     await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
 
-    // A 수동 계산 시작 -> 폴링 GET 진입까지 대기
+    // A 수동 계산 시작 -> POST 이후 A 폴링 GET 진입까지 대기
     await page.getByTestId('ablation-compute-btn').click();
     await expect(page.getByTestId('ablation-running')).toBeVisible({ timeout: 5_000 });
     await expect
       .poll(async () =>
         page.evaluate(() => {
           const log = (window as unknown as Record<string, Array<{ method: string; url: string }>>).__r3GenLog ?? [];
-          return log.filter(e => e.method === 'GET').length;
+          const lastPostIdx = log.map(e => e.method).lastIndexOf('POST');
+          return lastPostIdx >= 0 && log.slice(lastPostIdx + 1).some(e => e.method === 'GET');
         }),
         { timeout: 5_000 },
       )
-      .toBeGreaterThanOrEqual(2);
+      .toBe(true);
 
     // 두 번째 게놈(B)으로 전환 -> A 취소 + B 자동 GET 발행
     const select = page.getByLabel('Ablation 대상 게놈');
@@ -2013,15 +2017,16 @@ test('시나리오 17 (R3-m3-2): 최초 자동 GET이 65초 지연되면 60초 �
     await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
     await waitWorkbenchReady(page);
 
+    // App <Routes key={instanceId}> 리마운트가 끝난 현재 인스턴스에서 활성(미취소) 최초 자동 GET이 발행될 때까지 대기
     await expect
       .poll(async () =>
         page.evaluate(() => {
-          const log = (window as unknown as Record<string, Array<{ method: string }>>).__r3InitGetLog ?? [];
-          return log.filter(e => e.method === 'GET').length;
+          const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__r3InitGetLog ?? [];
+          return log.some(e => e.method === 'GET' && e.signal !== null && !e.signal.aborted);
         }),
         { timeout: 5_000 },
       )
-      .toBeGreaterThanOrEqual(1);
+      .toBe(true);
 
     await page.clock.fastForward(65_000);
 
@@ -2033,8 +2038,9 @@ test('시나리오 17 (R3-m3-2): 최초 자동 GET이 65초 지연되면 60초 �
 
     const initAborted = await page.evaluate(() => {
       const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__r3InitGetLog ?? [];
-      const firstGet = log.find(e => e.method === 'GET');
-      return firstGet?.signal?.aborted ?? false;
+      const gets = log.filter(e => e.method === 'GET');
+      const lastGet = gets[gets.length - 1];
+      return lastGet?.signal?.aborted ?? false;
     });
     expect(initAborted, '최초 자동 GET 65초 지연 시 60초 절대 마감 타이머로 signal.aborted === true가 되어야 합니다.').toBe(true);
   } finally {
