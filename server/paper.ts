@@ -63,6 +63,7 @@ import {
   resolveEffectiveExchangeNotice,
 } from './kis.ts';
 import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
+import { AccountLeaseLostError, type AccountLeaseRecord } from './account-lease.ts';
 import {
   Store,
   type AutopilotRangeReconcileMeta,
@@ -1046,6 +1047,7 @@ export interface AutopilotSubmitContext {
   readonly onRiskHalted?: () => void;
   readonly onUnknownOrder?: () => void;
   readonly onLossLatched?: () => void;
+  readonly onLeaseLost?: (reason: string) => void;
 }
 
 export class PaperBroker {
@@ -3240,6 +3242,7 @@ export class PaperBroker {
       };
       let riskHaltedDuringReserve = false;
       let signalInvalidatedWithoutPenalty = false;
+      let assertLeaseOwnershipStillValid: (() => void) | undefined;
       const markSignalInvalidatedWithoutPenalty = () => {
         signalInvalidatedWithoutPenalty = true;
       };
@@ -3248,6 +3251,7 @@ export class PaperBroker {
         stage: AutopilotSignalCheckContext['stage'] = 'pre',
         latestBrokerQuote?: KisQuote,
       ) => {
+        assertLeaseOwnershipStillValid?.();
         if (!checkSignal) return;
         try {
           checkSignal(minimumWaitMs, {
@@ -3256,6 +3260,10 @@ export class PaperBroker {
             markSignalInvalidatedWithoutPenalty,
           });
         } catch (err) {
+          if (err instanceof AccountLeaseLostError) {
+            autopilot?.onLeaseLost?.(err.message);
+            throw err;
+          }
           if (err instanceof AutopilotSignalInvalidatedNotSent) {
             signalInvalidatedWithoutPenalty = true;
           }
@@ -3415,9 +3423,31 @@ export class PaperBroker {
         }
       };
       assertBuyGates();
-      const leaseGuard = this.kis.configured()
-        ? this.store.accountLease.acquireTransient(this.kis.accountFingerprint())
-        : null;
+      let leaseGuard: { record: AccountLeaseRecord; release: () => void } | null = null;
+      if (this.kis.configured()) {
+        try {
+          leaseGuard = this.store.accountLease.acquireTransient(this.kis.accountFingerprint());
+        } catch (leaseErr) {
+          if (leaseErr instanceof AccountLeaseLostError) {
+            autopilot?.onLeaseLost?.(leaseErr.message);
+          }
+          throw leaseErr;
+        }
+      }
+      assertLeaseOwnershipStillValid = () => {
+        if (!leaseGuard) return;
+        try {
+          this.store.accountLease.assertActiveOwnershipOnDisk(
+            leaseGuard.record.accountFingerprint,
+            leaseGuard.record.instanceId,
+          );
+        } catch (leaseErr) {
+          if (leaseErr instanceof AccountLeaseLostError) {
+            autopilot?.onLeaseLost?.(leaseErr.message);
+          }
+          throw leaseErr;
+        }
+      };
       try {
       if (autopilot && this.store.hasAutopilotClaim(autopilot.signalKey)) {
         throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 집행되었습니다.');
@@ -4066,9 +4096,11 @@ export class PaperBroker {
       }
       try {
         this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
+          assertLeaseOwnershipStillValid();
           assertBuyGates();
           checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
         } : autopilot ? () => {
+          assertLeaseOwnershipStillValid();
           checkAutopilotPre('reserve');
           runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
           this.store.rotateSettledPaperOrders(local.tradeDate);
@@ -4143,6 +4175,7 @@ export class PaperBroker {
             throw new KisNotSent('동일 자율 신호가 이미 예약되었거나 중복 요청입니다.');
           }
         } : this.contract && (() => {
+          assertLeaseOwnershipStillValid();
           assertBuyGates();
           runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
           checkRealtime?.();
@@ -4152,6 +4185,9 @@ export class PaperBroker {
         if (riskHaltedDuringReserve) {
           autopilot?.onRiskHalted?.();
         }
+        if (err instanceof AccountLeaseLostError) {
+          autopilot?.onLeaseLost?.(err.message);
+        }
         throw err;
       }
       this.riskOrders = null;
@@ -4159,8 +4195,10 @@ export class PaperBroker {
       let definitelyUnsent=false;
       let rejectedByBroker=false;
       let rateLimitTriggered=false;
+      let leaseLostError: AccountLeaseLostError | null = null;
       try {
         const beforeDispatch = () => {
+          assertLeaseOwnershipStillValid();
           try { this.checkInstrument?.(); } catch (err) { throw new KisNotSent((err as Error).message); }
           checkAutopilotPre('dispatch');
           assertBuyGates();
@@ -4192,25 +4230,38 @@ export class PaperBroker {
             }
           }
           if ((this.approval || this.contract?.policy) && (performance.now() - quoteReceived > quoteMs || Date.now() - Date.parse(quote.receivedAt) > quoteMs || Date.now() < Date.parse(quote.receivedAt))) throw new KisNotSent(`승인된 시세의 ${quoteMs / 1000}초 유효기간이 지났습니다.`);
+          assertLeaseOwnershipStillValid();
         };
         const receipt = await this.kis.submit(input, checkRequestWindow => {
           if (!this.contract) beforeDispatch();
           else if (!this.store.markStrategyDispatch(local, () => {
             beforeDispatch();
             checkRequestWindow();
+            assertLeaseOwnershipStillValid();
           })) throw new KisNotSent('전송 직전 계약 예약이 없거나 이미 사용됐습니다.');
         });
         Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
       } catch (error) {
-        unsentPreSend=error instanceof KisNotSent;
-        definitelyUnsent=unsentPreSend || error instanceof KisRejected;
-        rejectedByBroker=error instanceof KisRejected;
-        rateLimitTriggered=error instanceof KisFailure && error.kind === 'rate-limit';
-        if(unsentPreSend) local.notSent=true;
-        local.status = error instanceof KisRejected || unsentPreSend ? 'rejected' : 'unknown';
-        local.message = error instanceof Error ? error.message : '주문 응답 불명';
-        if (autopilot && local.status === 'unknown') {
-          autopilot.onUnknownOrder?.();
+        if (error instanceof AccountLeaseLostError) {
+          leaseLostError = error;
+          signalInvalidatedWithoutPenalty = true;
+          unsentPreSend = true;
+          definitelyUnsent = true;
+          local.notSent = true;
+          local.status = 'rejected';
+          local.message = error.message;
+          autopilot?.onLeaseLost?.(error.message);
+        } else {
+          unsentPreSend=error instanceof KisNotSent;
+          definitelyUnsent=unsentPreSend || error instanceof KisRejected;
+          rejectedByBroker=error instanceof KisRejected;
+          rateLimitTriggered=error instanceof KisFailure && error.kind === 'rate-limit';
+          if(unsentPreSend) local.notSent=true;
+          local.status = error instanceof KisRejected || unsentPreSend ? 'rejected' : 'unknown';
+          local.message = error instanceof Error ? error.message : '주문 응답 불명';
+          if (autopilot && local.status === 'unknown') {
+            autopilot.onUnknownOrder?.();
+          }
         }
       }
       this.store.savePaper(local, { actor: 'system', action: 'response', before: 'sending' }, undefined, morning && definitelyUnsent ? ()=>this.store.releaseUnsentMorning(local.requestId,morning.account,local.tradeDate.replace(/^(....)(..)(..)$/, '$1-$2-$3'),morning.report,local.code) : autopilot ? () => {
@@ -4264,6 +4315,9 @@ export class PaperBroker {
           this.store.updateAutopilotClaimStatus(local.requestId, local.status);
         }
       } : undefined);
+      if (leaseLostError) {
+        throw leaseLostError;
+      }
       return local;
       } finally {
         if (claimed) {

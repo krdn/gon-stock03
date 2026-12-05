@@ -224,7 +224,10 @@ export const paperAutopilotPositionStateSchema = z.strictObject({
   priceObsSeq: z.int().nonnegative().optional(),
   positionGeneration: z.int().positive().optional(),
   lastWsExchangeAtMs: z.number().finite().optional(),
+  lastWsExchangeDay: isoDaySchema.optional(),
   lastWsVolume: z.int().nonnegative().optional(),
+  lastConfirmedVolume: z.int().nonnegative().optional(),
+  lastConfirmedVolumeDay: isoDaySchema.optional(),
   priorObservedPrices: z.array(z.number().positive()).max(16).optional(),
   updatedAt: z.iso.datetime(),
 });

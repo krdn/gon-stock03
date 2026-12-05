@@ -113,6 +113,32 @@ export class AccountLeaseConflictError extends Error {
 }
 
 /**
+ * 주문 준비·전송 도중 본 인스턴스가 보유하던 디스크 계좌 Lease 소유권이 만료되었거나
+ * 타 인스턴스로 교체되었음이 감지되었을 때 브로커 전송을 즉시 차단하는 펜싱 오류(`R10 Blocker 2`).
+ */
+export class AccountLeaseLostError extends Error {
+  readonly status = 409;
+  readonly reasonCode = 'ACCOUNT_LEASE_LOST' as const;
+  readonly code = 'ACCOUNT_LEASE_LOST' as const;
+  readonly holder?: Pick<
+    AccountLeaseRecord,
+    'pid' | 'instanceId' | 'processStartTime' | 'startedAt' | 'heartbeatAt'
+  >;
+
+  constructor(
+    message: string,
+    holder?: Pick<
+      AccountLeaseRecord,
+      'pid' | 'instanceId' | 'processStartTime' | 'startedAt' | 'heartbeatAt'
+    >,
+  ) {
+    super(message);
+    this.name = 'AccountLeaseLostError';
+    this.holder = holder;
+  }
+}
+
+/**
  * OS 시그널(`kill(pid, 0)`)로 대상 PID 프로세스의 생존 여부를 확인한다.
  * - `ESRCH`: 프로세스가 종료됨(`false`)
  * - `EPERM` 또는 정상 반환: 프로세스가 살아 있음(`true`)
@@ -448,6 +474,7 @@ export class AccountLeaseManager {
 
   private removeOwnPreserveSidecar(fp: string): void {
     const ownPath = this.preserveSidecarPath(fp, this.instanceId);
+    if (!existsSync(ownPath)) return;
     const existing = this.parsePreserveSidecarFileAt(ownPath, fp, this.instanceId);
     if (!existing || (existing.leaseToken === this.instanceId && existing.ownerPid === this.pid)) {
       try {
@@ -911,15 +938,22 @@ export class AccountLeaseManager {
     try {
       if (this.db) {
         const db = this.db;
-        this.runImmediateTx(db, () => {
-          const res = db
-            .prepare(
-              `DELETE FROM account_leases
-               WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
-            )
-            .run(fp, this.pid, this.instanceId);
-          released = res.changes > 0;
-        });
+        const currentOnDisk = this.readRecordFromDb(db, fp);
+        if (
+          currentOnDisk &&
+          currentOnDisk.pid === this.pid &&
+          currentOnDisk.instanceId === this.instanceId
+        ) {
+          this.runImmediateTx(db, () => {
+            const res = db
+              .prepare(
+                `DELETE FROM account_leases
+                 WHERE account_fingerprint = ? AND pid = ? AND instance_id = ?`,
+              )
+              .run(fp, this.pid, this.instanceId);
+            released = res.changes > 0;
+          });
+        }
       }
     } catch {
       // 종료 정리 중 SQLite 오류 무시
@@ -930,6 +964,110 @@ export class AccountLeaseManager {
       this.stopHeartbeatTimerIfIdle();
     }
     return released;
+  }
+
+  /**
+   * 디스크 SQLite에서 현재 계좌 Lease 행을 직접 조회하여 본 인스턴스(`expectedTokenOrHandle`)가
+   * 만료되지 않은 유효 소유권을 실제로 보유 중인지 즉시 펜싱 검증한다(`R10 Blocker 2`).
+   * - 타 인스턴스로 교체되었거나, 프로세스 시작시각이 불일치하거나, 비보존 상태에서 하트비트 TTL(`3 * heartbeatIntervalMs`)이 만료되었으면 `false`를 반환한다.
+   */
+  verifyActiveOwnershipOnDisk(
+    accountFingerprint: string,
+    expectedTokenOrHandle?: string | symbol,
+  ): boolean {
+    if (this.closed) return false;
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    if (typeof expectedTokenOrHandle === 'symbol') {
+      const handles = this.persistentHandles.get(fp);
+      if (!handles || !handles.has(expectedTokenOrHandle)) {
+        return false;
+      }
+    }
+    const expectedToken =
+      typeof expectedTokenOrHandle === 'string' ? expectedTokenOrHandle : this.instanceId;
+    if (!expectedToken || expectedToken !== this.instanceId) {
+      return false;
+    }
+    const db = this.ensureDb();
+    const onDisk = this.readRecordFromDb(db, fp);
+    if (!onDisk) {
+      return false;
+    }
+    if (onDisk.pid !== this.pid || onDisk.instanceId !== expectedToken) {
+      return false;
+    }
+    if (
+      onDisk.processStartTime !== null &&
+      this.processStartTime !== null &&
+      onDisk.processStartTime !== this.processStartTime
+    ) {
+      return false;
+    }
+    const preserved =
+      Boolean(onDisk.preserveUntilExit) || this.doesPreserveSidecarMatch(onDisk);
+    if (!preserved) {
+      const nowMs = this.now();
+      const hbMs = Date.parse(onDisk.heartbeatAt);
+      if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * 디스크 SQLite의 현 소유권을 검증하고, 만료·타 소유자 교체가 감지되면 타 소유자의 디스크 행·마커를
+   * 단 1바이트도 건드리지 않은 채 `AccountLeaseLostError`(`ACCOUNT_LEASE_LOST`)를 던진다(`R10 Blocker 2`).
+   */
+  assertActiveOwnershipOnDisk(
+    accountFingerprint: string,
+    expectedTokenOrHandle?: string | symbol,
+  ): AccountLeaseRecord {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    if (this.verifyActiveOwnershipOnDisk(fp, expectedTokenOrHandle)) {
+      const onDisk = this.readRecordFromDb(this.ensureDb(), fp);
+      if (onDisk && onDisk.pid === this.pid && onDisk.instanceId === this.instanceId) {
+        return onDisk;
+      }
+    }
+    let currentHolder: AccountLeaseRecord | null = null;
+    try {
+      currentHolder = this.readRecordFromDb(this.ensureDb(), fp);
+    } catch {
+      currentHolder = null;
+    }
+    this.heldAccounts.delete(fp);
+    this.heldLeaseMeta.delete(fp);
+    this.stopHeartbeatTimerIfIdle();
+    const holderSummary =
+      currentHolder && currentHolder.instanceId !== this.instanceId
+        ? `현재 소유자 PID ${currentHolder.pid}`
+        : '하트비트 TTL 만료 또는 소유권 해제';
+    throw new AccountLeaseLostError(
+      `주문 전송 직전 계좌 배타 Lease 소유권 상실(${holderSummary})이 감지되어 브로커 전송을 즉시 차단했습니다.`,
+      currentHolder
+        ? {
+            pid: currentHolder.pid,
+            instanceId: currentHolder.instanceId,
+            processStartTime: currentHolder.processStartTime,
+            startedAt: currentHolder.startedAt,
+            heartbeatAt: currentHolder.heartbeatAt,
+          }
+        : undefined,
+    );
+  }
+
+  /**
+   * 소유권 상실 감지 시 디스크 SQLite 행이나 타 세대 사이드카 마커에는 일절 접근하지 않고
+   * 본 인스턴스의 로컬 메모리 점유 상태만 안전 정리한다(`R10 Blocker 2`).
+   */
+  dropLocalOwnershipWithoutDiskTouch(accountFingerprint: string): void {
+    const fp = this.assertSafeFingerprint(accountFingerprint);
+    this.persistentHandles.delete(fp);
+    this.persistentAccounts.delete(fp);
+    this.heldAccounts.delete(fp);
+    this.heldLeaseMeta.delete(fp);
+    this.stopHeartbeatTimerIfIdle();
   }
 
   private syncPersistentAccountFlag(fp: string): void {
@@ -1009,7 +1147,17 @@ export class AccountLeaseManager {
       return false;
     }
     const onDisk = this.inspect(fp);
-    return Boolean(onDisk && onDisk.pid === this.pid && onDisk.instanceId === this.instanceId);
+    if (!onDisk || onDisk.pid !== this.pid || onDisk.instanceId !== this.instanceId) {
+      return false;
+    }
+    if (
+      onDisk.processStartTime !== null &&
+      this.processStartTime !== null &&
+      onDisk.processStartTime !== this.processStartTime
+    ) {
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -1028,14 +1176,16 @@ export class AccountLeaseManager {
 
   /**
    * 단일 KIS 주문 제출 구간 동안 배타 Lease를 검증·유지하고 완료 시(영구 점유가 없을 경우) 자동 해제하는 가드를 반환한다.
+   * - 커밋 후 지연·정리 직후 반환 경계에서 디스크 소유권을 즉시 재검증하여 이미 만료·회수된 Lease로는 가드를 발급하지 않는다(`R10 Blocker 2`).
    */
   acquireTransient(accountFingerprint: string): { record: AccountLeaseRecord; release: () => void } {
     const fp = this.assertSafeFingerprint(accountFingerprint);
     const record = this.acquireInternal(fp);
+    const verifiedRecord = this.assertActiveOwnershipOnDisk(fp, record.instanceId);
     this.transientCounts.set(fp, (this.transientCounts.get(fp) ?? 0) + 1);
     let done = false;
     return {
-      record,
+      record: verifiedRecord,
       release: () => {
         if (done) return;
         done = true;
