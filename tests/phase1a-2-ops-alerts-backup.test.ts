@@ -56,8 +56,10 @@ import { MarketDataSync } from '../server/market-sync.ts';
 import { makeServer } from '../server/http.ts';
 import {
   AccountLeaseConflictError,
+  AccountLeaseLostError,
   AccountLeaseManager,
   resolveDefaultAccountLeaseDir,
+  type AccountLeaseOptions,
 } from '../server/account-lease.ts';
 import { stateSnapshotSchema } from '../shared/contracts.ts';
 import { DEFAULT_PAPER_AUTOPILOT_POLICY } from '../shared/paper-autopilot.ts';
@@ -197,6 +199,7 @@ function createOpsHarness(options?: {
   initialNowMs?: number;
   htsId?: string;
   circuitBreakerThreshold?: number;
+  leaseOptions?: Partial<AccountLeaseOptions>;
 }) {
   let currentNowMs = options?.initialNowMs ?? INTRADAY_MS;
   const sockets: FakeRealtimeSocket[] = [];
@@ -398,6 +401,7 @@ function createOpsHarness(options?: {
     leaseOptions: {
       now: () => currentNowMs,
       ...(options?.leaseDir ? { leaseDir: options.leaseDir } : {}),
+      ...(options?.leaseOptions ?? {}),
     },
   });
   store.update((s) => {
@@ -7875,6 +7879,558 @@ test('56. [R9-3 / Major 4 delayed-cleanup] A의 acquire 커밋 직후 정리 지
         ownerA.close();
         ownerB.close();
         competitorC.close();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// R10 최종 종결 2건 격리 회귀 테스트 (57 ~ 58)
+// ============================================================================
+
+test('57. [R10-1 / Blocker 1 lower-volume & stale-broker-volume] 누적 거래량 감소 과거 REST(82000원 vol=110 < 120) 및 서비스 REST(76500원 vol=200) 대비 감소한 브로커 REST(80000원 vol=150) 회복 오판 차단 · 원장 미오염 · 10주 매도 1건 발주 검증', async () => {
+  // 0) isConfirmedStopRecovery 단조 반증 단위 검증(가격 이력에 없는 신규가 82,000원이어도 거래량 감소·불변·과거 시각이면 즉시 false!)
+  {
+    const baseQuote = {
+      code: '005930',
+      price: 82_000,
+      change: 1.5,
+      upper: 91_000,
+      lower: 49_000,
+      tickSize: 100,
+      stopped: false,
+      liquidation: false,
+      receivedAt: new Date(INTRADAY_MS + 5_000).toISOString(),
+    };
+    assert.deepEqual(
+      isConfirmedStopRecovery({
+        quote: { ...baseQuote, volume: 110 },
+        effectiveStopPrice: 77_500,
+        triggerExchangeTsMs: INTRADAY_MS + 2_000,
+        triggerVolume: 120,
+        priorObservedPrices: [70_000, 80_000],
+      }),
+      { recovered: false, reason: 'decreased_cumulative_volume' },
+      '누적 거래량이 감소(110 < 120)한 시세는 신규 가격(82,000원)이라도 절대 회복으로 판정하면 안 된다',
+    );
+    assert.deepEqual(
+      isConfirmedStopRecovery({
+        quote: { ...baseQuote, volume: 120 },
+        effectiveStopPrice: 77_500,
+        triggerExchangeTsMs: INTRADAY_MS + 2_000,
+        triggerVolume: 120,
+        priorObservedPrices: [70_000, 80_000],
+      }),
+      { recovered: false, reason: 'unchanged_cumulative_volume' },
+      '동일 거래일 양수 누적 거래량 불변(120 === 120) 시세는 가격 이력 분기로 fallthrough하면 안 된다',
+    );
+    assert.deepEqual(
+      isConfirmedStopRecovery({
+        quote: { ...baseQuote, exchangeTsMs: INTRADAY_MS + 1_000, volume: 300 },
+        effectiveStopPrice: 77_500,
+        triggerExchangeTsMs: INTRADAY_MS + 2_000,
+        triggerVolume: 120,
+        priorObservedPrices: [70_000, 80_000],
+      }),
+      { recovered: false, reason: 'older_exchange_timestamp' },
+      '거래소 체결 시각이 역전된 시세는 즉시 기각되어야 한다',
+    );
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'gon-r10-1-volume-monotonic-'));
+  try {
+    // ------------------------------------------------------------------------
+    // 케이스 1 (lower-volume):
+    // WS 80,000(vol=100) -> WS 77,000(vol=120, 손절 77,500) -> REST 82,000(vol=110, 감소 반증!)
+    // -> 원장 82,000 미오염(77,000 유지) 및 10주 보호매도 1건 정상 발주!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-1-lower-volume');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      const { account } = prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '80',
+      };
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        h.advanceTime(1_000);
+        wsSock.pushPriceTick('005930', 80_000, 100, '101501', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+        assert.equal(h.store.autopilotPosition(account, '005930')?.effectiveStopPrice, 77_500);
+
+        // WS 77,000원(vol=120) 하락 직후 REST 시세가 신규 상회가 82,000원이지만 감소된 거래량(110 < 120)을 반환!
+        h.advanceTime(1_000);
+        h.mockState.priceByCode['005930'] = {
+          price: '82000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+          volume: '110',
+        };
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 77_000,
+          bid1: 76_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+        wsSock.pushPriceTick('005930', 77_000, 120, '101502', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 80));
+        await h.autopilot.flushQueue();
+
+        const posAfter = h.store.autopilotPosition(account, '005930');
+        assert.equal(
+          posAfter?.currentPrice,
+          77_000,
+          'lower-volume: 누적 거래량이 감소(110 < 120)한 과거 REST 시세(82,000원)로 원장이 오염되면 안 된다',
+        );
+        assert.equal(posAfter?.highestPrice, 80_000);
+        const sells = h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U');
+        assert.equal(
+          sells.length,
+          1,
+          'lower-volume: 거래량 감소 과거 REST 시세로 손절이 취소되지 않고 10주 보호매도 1건이 발주되어야 한다',
+        );
+        assert.equal(sells[0]?.body.PDNO, '005930');
+        assert.equal(sells[0]?.body.ORD_QTY, '10');
+      } finally {
+        await h.closeAll();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 케이스 2 (stale-broker-volume):
+    // WS 77,000(vol=120) -> 서비스 REST 76,500(vol=200) -> PaperBroker REST 80,000(vol=150 < 200!)
+    // -> 150 > 120 오판 없이 150 < 200 과거 시세로 기각 · 원장 76,500 유지 · 10주 매도 1건 발주!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-2-stale-broker-volume');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      const { account } = prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+        volume: '80',
+      };
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        h.advanceTime(1_000);
+        wsSock.pushPriceTick('005930', 80_000, 100, '101501', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+        assert.equal(h.store.autopilotPosition(account, '005930')?.effectiveStopPrice, 77_500);
+
+        let quoteCallSeq = 0;
+        const origQuote = h.kis.quote.bind(h.kis);
+        h.kis.quote = (async (...args: Parameters<typeof h.kis.quote>) => {
+          if (args[0] === '005930') {
+            quoteCallSeq += 1;
+            if (quoteCallSeq === 1) {
+              // 1) 서비스 REST 재확인: 76,500원 · 누적 거래량 200 확인!
+              h.advanceTime(100);
+              h.mockState.priceByCode['005930'] = {
+                price: '76500',
+                lower: '49000',
+                upper: '91000',
+                tick: '100',
+                volume: '200',
+              };
+            } else if (quoteCallSeq === 2) {
+              // 2) PaperBroker REST 조회: 80,000원 · 누적 거래량 150 (WS 120보다는 크지만 서비스 REST 200보다 작음!)
+              h.advanceTime(100);
+              h.mockState.priceByCode['005930'] = {
+                price: '80000',
+                lower: '49000',
+                upper: '91000',
+                tick: '100',
+                volume: '150',
+              };
+            }
+          }
+          return origQuote(...args);
+        }) as typeof h.kis.quote;
+
+        h.advanceTime(1_000);
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 76_500,
+          bid1: 76_400,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+        wsSock.pushPriceTick('005930', 77_000, 120, '101502', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 80));
+        await h.autopilot.flushQueue();
+
+        assert.equal(quoteCallSeq, 2);
+        const posAfter = h.store.autopilotPosition(account, '005930');
+        assert.equal(
+          posAfter?.currentPrice,
+          76_500,
+          'stale-broker-volume: 서비스 REST(vol=200)보다 작은 거래량(vol=150)의 브로커 시세(80,000원)로 원장이 오염되면 안 된다',
+        );
+        assert.equal(posAfter?.lastConfirmedVolume, 200);
+        const sells = h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U');
+        assert.equal(
+          sells.length,
+          1,
+          'stale-broker-volume: 브로커 과거 거래량 시세(150 < 200)에 의해 매도가 취소되지 않고 10주 보호매도 1건이 발주되어야 한다',
+        );
+        assert.equal(sells[0]?.body.PDNO, '005930');
+        assert.equal(sells[0]?.body.ORD_QTY, '10');
+      } finally {
+        await h.closeAll();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('58. [R10-2 / Blocker 2 stale-transient] 보호매도 주문 acquireTransient 커밋 후 지연 및 전송 직전 지연 중 B가 계좌 Lease 회수 시 A의 VTTC0011U 전송 0건 차단 · B의 디스크 Lease/마커 무손상 · A의 snapshot.armed=false 안전 강등 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r10-2-stale-transient-'));
+  try {
+    // ------------------------------------------------------------------------
+    // 케이스 1 (재현 동일 fixture: acquireTransient 획득 커밋 후 지연 훅에서 31초 전진 및 B 회수):
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-1-transient-hook-stolen-by-b');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const pidA = process.pid + 93_001;
+      const pidB = process.pid + 93_002;
+      let armStartupDone = false;
+      let bStoleLeaseDuringTransient = false;
+      let hRef = null as ReturnType<typeof createOpsHarness> | null;
+      let ownerB = null as AccountLeaseManager | null;
+
+      const h = createOpsHarness({
+        dbPath,
+        leaseDir,
+        initialNowMs: INTRADAY_MS,
+        leaseOptions: {
+          pid: pidA,
+          instanceId: 'r10-2-owner-A',
+          heartbeatIntervalMs: 10_000, // TTL = 30초
+          isProcessAlive: () => true,
+          getProcessStartTime: (p) => `start-${p}`,
+          onBeforeCleanupAfterAcquire: (targetFp) => {
+            if (!armStartupDone || bStoleLeaseDuringTransient || !hRef || !ownerB) return;
+            bStoleLeaseDuringTransient = true;
+            // 보호매도 주문의 acquireTransient 커밋 직후 A가 31초 지연되어 B가 동일 계좌 Lease를 정상 회수!
+            hRef.advanceTime(31_000);
+            const recB = ownerB.acquire(targetFp);
+            assert.equal(recB.instanceId, 'r10-2-owner-B');
+          },
+        },
+      });
+      hRef = h;
+
+      ownerB = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: pidB,
+        instanceId: 'r10-2-owner-B',
+        heartbeatIntervalMs: 10_000,
+        isProcessAlive: () => true,
+        getProcessStartTime: (p) => `start-${p}`,
+        now: () => h.getNow(),
+      });
+
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+      };
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+        assert.equal(h.autopilot.snapshot().armed, true);
+        assert.equal(h.autopilot.hasOwnedAccountLease(), true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        // 이제 보호매도 주문의 acquireTransient 시점에 지연 훅 활성화!
+        armStartupDone = true;
+        const fp = h.kis.accountFingerprint();
+
+        h.advanceTime(1_000);
+        h.mockState.priceByCode['005930'] = {
+          price: '66000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+        };
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 66_000,
+          bid1: 65_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+        wsSock.pushPriceTick('005930', 66_000, 120, '101501', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 80));
+        await h.autopilot.flushQueue();
+
+        assert.equal(bStoleLeaseDuringTransient, true, 'acquireTransient 지연 중 B의 회수가 실행되어야 한다');
+        // ① A의 VTTC0011U 브로커 transport 호출 0건!
+        assert.equal(
+          h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+          0,
+          'stale-transient: 디스크 Lease 소유권을 B에게 상실한 A의 VTTC0011U 요청이 transport에 도달하면 절대 안 된다',
+        );
+        // ② 디스크 Lease 소유자는 여전히 B(무손상)!
+        const diskLease = ownerB.inspect(fp);
+        assert.equal(diskLease?.instanceId, 'r10-2-owner-B', '디스크 Lease 소유자는 여전히 B여야 한다');
+        assert.equal(diskLease?.pid, pidB);
+        assert.equal(ownerB.verifyActiveOwnershipOnDisk(fp, 'r10-2-owner-B'), true);
+        // ③ A의 snapshot.armed === false 및 hasOwnedAccountLease() === false!
+        const snapAfterLoss = h.autopilot.snapshot();
+        assert.equal(snapAfterLoss.armed, false, 'Lease 상실 감지 즉시 A의 snapshot.armed는 false로 강등되어야 한다');
+        assert.equal(snapAfterLoss.protectiveOnlyLatch, false);
+        assert.equal(h.autopilot.hasOwnedAccountLease(), false);
+        assert.equal(
+          snapAfterLoss.events.some((e) => e.title.includes('lease_lost')),
+          true,
+          'lease_lost 해제 이벤트가 기록되어야 한다',
+        );
+        assert.equal(
+          h.recordedAlerts.some((a) => (a.entityKey ?? '').includes('lease_lost')),
+          true,
+          'lease_lost 단방향 P0 경보가 발행되어야 한다',
+        );
+      } finally {
+        ownerB.close();
+        await h.closeAll();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 케이스 2 (beforeDispatch 최종 전송 직전 펜싱 + B 보존 마커 무접촉 + 직접 submit AccountLeaseLostError 검증):
+    // acquireTransient는 정상 통과했으나 PaperBroker 내부 quote 조회 중 31초 경과하여 B가 회수 및 보존 close한 경우!
+    // ------------------------------------------------------------------------
+    {
+      const caseDir = join(root, 'case-2-before-dispatch-fencing');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      prepareArmedSessionDbForRestart({
+        dbPath,
+        leaseDir,
+        optInProtectiveResume: true,
+        managedHoldings: [
+          { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+        ],
+      });
+
+      const pidA = process.pid + 93_011;
+      const pidB = process.pid + 93_012;
+      const h = createOpsHarness({
+        dbPath,
+        leaseDir,
+        initialNowMs: INTRADAY_MS,
+        leaseOptions: {
+          pid: pidA,
+          instanceId: 'r10-2-dispatch-A',
+          heartbeatIntervalMs: 10_000,
+          isProcessAlive: () => true,
+          getProcessStartTime: (p) => `start-${p}`,
+        },
+      });
+      const ownerB = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: pidB,
+        instanceId: 'r10-2-dispatch-B',
+        heartbeatIntervalMs: 10_000,
+        isProcessAlive: () => true,
+        getProcessStartTime: (p) => `start-${p}`,
+        now: () => h.getNow(),
+      });
+
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '10',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.priceByCode['005930'] = {
+        price: '70000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+      };
+
+      try {
+        const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+        await h.autopilot.flushQueue();
+        assert.equal(evalRes.resumed, true);
+
+        const wsSock = h.sockets.at(-1)!;
+        wsSock.emit('open');
+        wsSock.acknowledgeAll(['005930'], 'mock-hts');
+        await new Promise((r) => setTimeout(r, 30));
+        await h.autopilot.flushQueue();
+
+        const fp = h.kis.accountFingerprint();
+        let exitQuoteCalls = 0;
+        let markerPathB = '';
+        const origQuote = h.kis.quote.bind(h.kis);
+        h.kis.quote = (async (...args: Parameters<typeof h.kis.quote>) => {
+          const res = await origQuote(...args);
+          if (args[0] === '005930') {
+            exitQuoteCalls += 1;
+            if (exitQuoteCalls === 2) {
+              // PaperBroker가 acquireTransient를 이미 통과한 뒤 quote 조회 완료 시점에 31초가 경과해 B가 회수 및 보존 마커까지 기록!
+              h.advanceTime(31_000);
+              const recB = ownerB.acquire(fp);
+              assert.equal(recB.instanceId, 'r10-2-dispatch-B');
+              ownerB.close({ preserveHeldLeases: true });
+              markerPathB = ownerB.preserveSidecarPath(fp);
+              assert.equal(existsSync(markerPathB), true);
+            }
+          }
+          return res;
+        }) as typeof h.kis.quote;
+
+        h.advanceTime(1_000);
+        h.mockState.priceByCode['005930'] = {
+          price: '66000',
+          lower: '49000',
+          upper: '91000',
+          tick: '100',
+        };
+        h.mockState.orderbookByCode['005930'] = makeOrderbook({
+          code: '005930',
+          ask1: 66_000,
+          bid1: 65_900,
+          tick: 100,
+          observedAt: new Date(h.getNow()).toISOString(),
+        });
+        wsSock.pushPriceTick('005930', 66_000, 120, '101501', TRADE_DAY_YMD);
+        await new Promise((r) => setTimeout(r, 80));
+        await h.autopilot.flushQueue();
+
+        assert.equal(exitQuoteCalls, 2);
+        assert.equal(
+          h.mockState.submittedOrders.filter((o) => o.trId === 'VTTC0011U').length,
+          0,
+          'beforeDispatch 펜싱에서도 Lease 상실 시 브로커 transport 호출은 0건이어야 한다',
+        );
+        assert.equal(ownerB.inspect(fp)?.instanceId, 'r10-2-dispatch-B');
+        assert.equal(existsSync(markerPathB), true, 'A의 release 정리 중에도 B의 보존 마커는 단 1바이트도 손상되면 안 된다');
+        assert.equal(h.autopilot.snapshot().armed, false);
+        assert.equal(h.autopilot.hasOwnedAccountLease(), false);
+
+        // 또한 assertActiveOwnershipOnDisk 직접 검증 시 명시적 AccountLeaseLostError(ACCOUNT_LEASE_LOST) 반환 확인
+        assert.throws(
+          () => h.store.accountLease.assertActiveOwnershipOnDisk(fp, 'r10-2-dispatch-A'),
+          (err: unknown) =>
+            err instanceof AccountLeaseLostError && err.code === 'ACCOUNT_LEASE_LOST',
+        );
+      } finally {
+        ownerB.close();
+        await h.closeAll();
       }
     }
   } finally {

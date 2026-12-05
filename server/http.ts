@@ -44,7 +44,7 @@ import { MarketData } from './market-data.ts';
 import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
 import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
 import { validateStrategyGenome } from '../shared/quant/genome.ts';
-import { AccountLeaseConflictError } from './account-lease.ts';
+import { AccountLeaseConflictError, AccountLeaseLostError } from './account-lease.ts';
 import { AutopilotHttpError, PaperAutopilot } from './autopilot/service.ts';
 import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
 import { P0AlertNotifier } from './notifier.ts';
@@ -86,9 +86,9 @@ export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): strin
     return `입력 검증 실패로 주문이 차단되었습니다. 종목·수량·가격·요청 ID 형식을 확인하세요. ${UNSENT_ORDER_SUFFIX}`;
   }
 
-  // 1-b) 구조적 전송 이전 확정: 단일 호스트 계좌 배타 Lease 충돌(409)
-  if (error instanceof AccountLeaseConflictError) {
-    return kis.redactSensitive(`계좌 배타 점유 충돌(${cleanText(error.message)}). ${UNSENT_ORDER_SUFFIX}`);
+  // 1-b) 구조적 전송 이전 확정: 단일 호스트 계좌 배타 Lease 충돌 또는 전송 직전 소유권 상실(409)
+  if (error instanceof AccountLeaseConflictError || error instanceof AccountLeaseLostError) {
+    return kis.redactSensitive(`계좌 배타 점유 차단(${cleanText(error.message)}). ${UNSENT_ORDER_SUFFIX}`);
   }
   // 2) 주문/정정취소 전송 엔드포인트 오류: 절대 미전송 단정 금지
   const isOrderDispatchEndpoint = (endpoint?: string): boolean =>
@@ -1029,7 +1029,7 @@ export function makeServer(
       const type = ({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' } as Record<string, string>)[extname(file)] ?? 'application/octet-stream';
       res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' }); res.end(req.method === 'HEAD' ? undefined : bytes);
     } catch (error) {
-      if (error instanceof AccountLeaseConflictError) {
+      if (error instanceof AccountLeaseConflictError || error instanceof AccountLeaseLostError) {
         if (path === '/api/kis/order') {
           try {
             store.update(state => {
