@@ -36,7 +36,16 @@ import {
 } from '../kis.ts';
 import type { MarketDataSync } from '../market-sync.ts';
 import { seoulDay } from '../morning.ts';
-import { AUTOPILOT_SUBMIT_CAPABILITY, type AutopilotSubmitContext, type PaperBroker } from '../paper.ts';
+import {
+  AUTOPILOT_SUBMIT_CAPABILITY,
+  brokerOrderCompositeKey,
+  computeAutopilotProtectiveSellQty,
+  computeOpenExternalSellQty,
+  computeOpenLocalSellQty,
+  resolveLocalLinkedBrokerOrderMap,
+  type AutopilotSubmitContext,
+  type PaperBroker,
+} from '../paper.ts';
 import type { AutopilotRealtimeTick, Realtime } from '../realtime.ts';
 import { AccountLeaseConflictError, type AccountLeaseManager } from '../account-lease.ts';
 import { isSqliteBusyError, type AutopilotRangeReconcileMeta, type Store } from '../store.ts';
@@ -229,8 +238,9 @@ export class PaperAutopilot {
     this.phase = this.dedicatedRun ? 'restricted_disabled' : 'disarmed';
 
     // 네트워크/타이머 자동 시작 없음(100% Inert 초기화)
-    this.paper.setAutopilotBalanceObserver((connection, brokerOrders, rangeMeta) =>
-      this.handleBalanceObserved(connection, brokerOrders, rangeMeta),
+    this.paper.setAutopilotIsArmedGetter(() => this.armed);
+    this.paper.setAutopilotBalanceObserver((connection, brokerOrders, rangeMeta, contradictedCodes) =>
+      this.handleBalanceObserved(connection, brokerOrders, rangeMeta, contradictedCodes),
     );
     this.paper.setAutopilotContradictionObserver((local) => {
       this.recordEvent(
@@ -239,6 +249,23 @@ export class PaperAutopilot {
         `종결 주문 사후 대조 모순 감지 (${local.code})`,
         `종결 상태(${local.status}) 주문에 모순된 KIS 응답이 관측되어 원장 덮어쓰기를 차단하고 감사 경보를 기록했습니다.`,
         local.code,
+      );
+    });
+    this.paper.setAutopilotForeignOrderObserver((fo, relocked, promotedFromPending) => {
+      this.recordEvent(
+        'error',
+        'foreign_order',
+        relocked
+          ? `확인된 외부 주문 추가 체결 감지 (${fo.code})`
+          : promotedFromPending
+            ? `유예 외부 주문 미확인 확정 (${fo.code})`
+            : `미확인 외부 주문 감지 (${fo.code})`,
+        relocked
+          ? `개별 확인 해제했던 외부 주문(#${fo.brokerId})에 추가 체결(누적 ${fo.cumFilledQty}주)이 감지되어 자동 경로 신규 매수를 재차단했습니다.`
+          : promotedFromPending
+            ? `복구 매칭 유예(pending_match) 중이던 외부 주문(${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 로컬 주문과 연결되지 않아 미확인 확정 처리하고 자동 경로 신규 매수를 차단했습니다.`
+            : `로컬 원장에 없는 외부 브로커 주문(${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 감지되어 자동 경로 신규 매수를 차단했습니다.`,
+        fo.code,
       );
     });
     this.realtime.setAutopilotHooks({
@@ -896,6 +923,7 @@ export class PaperAutopilot {
     connection: ConnectionState,
     brokerOrders?: readonly BrokerOrder[],
     rangeMeta?: AutopilotRangeReconcileMeta,
+    contradictedCodes?: ReadonlySet<string>,
   ): void {
     const account = this.paper.morningAccount();
     if (!account || !connection.balance || !connection.status.complete || connection.status.phase !== 'ready') {
@@ -942,7 +970,11 @@ export class PaperAutopilot {
           );
         }
         if (this.armed && this.activeDay === day) {
-          this.syncPositionsFromConnection(connection, day, { brokerOrders, rangeMeta });
+          this.syncPositionsFromConnection(connection, day, {
+            brokerOrders,
+            rangeMeta,
+            contradictedCodes,
+          });
         } else {
           this.store.reconcileDisarmedAutopilotPositions(
             account,
@@ -950,6 +982,7 @@ export class PaperAutopilot {
             nowIso,
             brokerOrders,
             rangeMeta,
+            contradictedCodes,
           );
         }
         return;
@@ -980,7 +1013,11 @@ export class PaperAutopilot {
         );
       }
       if (this.armed && this.activeDay === day) {
-        this.syncPositionsFromConnection(connection, day, { brokerOrders, rangeMeta });
+        this.syncPositionsFromConnection(connection, day, {
+          brokerOrders,
+          rangeMeta,
+          contradictedCodes,
+        });
       } else {
         this.store.reconcileDisarmedAutopilotPositions(
           account,
@@ -988,6 +1025,7 @@ export class PaperAutopilot {
           nowIso,
           brokerOrders,
           rangeMeta,
+          contradictedCodes,
         );
       }
     } catch (err) {
@@ -1104,6 +1142,7 @@ export class PaperAutopilot {
       adoptSet?: ReadonlySet<string>;
       brokerOrders?: readonly BrokerOrder[];
       rangeMeta?: AutopilotRangeReconcileMeta;
+      contradictedCodes?: ReadonlySet<string>;
     },
   ): PaperAutopilotPositionState[] {
     const account = this.accountKey();
@@ -1137,6 +1176,15 @@ export class PaperAutopilot {
       if (row.qty <= 0 || !/^\d{6}$/.test(row.code)) continue;
       const heldQty = Math.floor(row.qty);
       let prior = existingByCode.get(row.code);
+      if (options?.contradictedCodes?.has(row.code)) {
+        preserveFrozenTrackingCodes.add(row.code);
+        if (prior) {
+          nextPositions.push(prior);
+        }
+        continue;
+      }
+      const probationQty = this.store.positionOwnerQty(account, row.code, 'probation');
+      const maxAutopilotClaimableQty = Math.max(0, heldQty - probationQty);
       const tracking = this.store.autopilotPositionTracking(account, row.code);
       const fillSnap = this.store.computeSymbolOrderFillSnapshot(
         account,
@@ -1167,8 +1215,8 @@ export class PaperAutopilot {
         const coveredFrom = options?.rangeMeta?.coveredFromCompact ?? dayCompact;
 
         if (explicitlyAdopted) {
-          managedByAutopilot = heldQty > 0;
-          nextManagedQty = heldQty;
+          nextManagedQty = maxAutopilotClaimableQty;
+          managedByAutopilot = nextManagedQty > 0;
         } else if (
           baseManagedQty > 0 &&
           lastObsCompact !== null &&
@@ -1205,10 +1253,11 @@ export class PaperAutopilot {
               legacyPriorUpdatedAt: tracking ? undefined : prior?.updatedAt,
               fillSnap,
             });
+          const cappedComputedQty = Math.min(computedManagedQty, maxAutopilotClaimableQty);
 
           if (baseManagedQty > 0) {
-            if (computedManagedQty > 0) {
-              nextManagedQty = computedManagedQty;
+            if (cappedComputedQty > 0) {
+              nextManagedQty = cappedComputedQty;
               managedByAutopilot = true;
             } else {
               this.store.sealLiquidatedAutopilotSymbol(account, row.code, nowIso);
@@ -1216,8 +1265,8 @@ export class PaperAutopilot {
               managedByAutopilot = false;
               nextManagedQty = 0;
             }
-          } else if (hasNewApBuy && computedManagedQty > 0) {
-            nextManagedQty = computedManagedQty;
+          } else if (hasNewApBuy && cappedComputedQty > 0) {
+            nextManagedQty = cappedComputedQty;
             managedByAutopilot = true;
           } else {
             managedByAutopilot = false;
@@ -1235,11 +1284,11 @@ export class PaperAutopilot {
             fillSnap,
           });
         if (explicitlyAdopted) {
-          managedByAutopilot = heldQty > 0;
-          nextManagedQty = heldQty;
+          nextManagedQty = maxAutopilotClaimableQty;
+          managedByAutopilot = nextManagedQty > 0;
         } else if (hasUnsealedApBuy && unsealedManagedQty > 0) {
           // 실제 Autopilot 매수 체결(filled > 0)이 확인되고 동일일 Fail-Closed 차감 후에도 생존한 순수량만 관리 수량으로 인정
-          nextManagedQty = Math.min(heldQty, unsealedManagedQty);
+          nextManagedQty = Math.min(maxAutopilotClaimableQty, unsealedManagedQty);
           managedByAutopilot = nextManagedQty > 0;
         } else {
           managedByAutopilot = false;
@@ -1290,6 +1339,7 @@ export class PaperAutopilot {
       sealUnheldHistoricalClaims: Boolean(options?.isInitialArm),
       preserveFrozenTrackingCodes,
       trackingByCode,
+      contradictedCodes: options?.contradictedCodes,
     });
     if (gapReleasedCodes.length > 0) {
       this.recordEvent(
@@ -1524,10 +1574,16 @@ export class PaperAutopilot {
     let latchRow: ReturnType<Store['autopilotLossLatch']> = null;
     let unifiedAccountLatched = false;
     let baselineState: ReturnType<Store['autopilotBaselineState']> = null;
+    let executionBuyHalted = false;
+    let hasForeignOrderBlock = false;
+    let hasProbationBlock = false;
     if (account !== 'unconfigured') {
       try {
         latchRow = this.store.autopilotLossLatch(account, day);
         unifiedAccountLatched = this.store.isAccountLossLatched(account, day);
+        executionBuyHalted = this.store.isExecutionContradictionBuyHalted(account);
+        hasForeignOrderBlock = this.store.hasUnacknowledgedForeignOrders(account);
+        hasProbationBlock = this.store.hasUnresolvedProbationPositions(account);
       } catch (err) {
         if (!isSqliteBusyError(err)) throw err;
         readBusy = true;
@@ -1653,6 +1709,9 @@ export class PaperAutopilot {
         ledgerBuyAllowed:
           ledgerOrderCount < AUTOPILOT_LEDGER_BUY_CAP &&
           !effectiveLossLocked &&
+          !executionBuyHalted &&
+          !hasForeignOrderBlock &&
+          !hasProbationBlock &&
           !baselineUnverified &&
           !riskState.halted &&
           !readBusy,
@@ -3114,6 +3173,8 @@ export class PaperAutopilot {
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked || this.store.isAccountLossLatched(account, day)) return;
     if (this.store.isExecutionContradictionBuyHalted(account)) return;
+    if (this.store.hasUnacknowledgedForeignOrders(account)) return;
+    if (this.store.hasUnresolvedProbationPositions(account)) return;
     if (this.isBaselineUnverifiedForDay(account, day, nowMs)) return;
     const localOrders = this.store.paperOrders();
     if (localOrders.filter((o) => !o.notSent).length >= AUTOPILOT_LEDGER_BUY_CAP) return;
@@ -3181,6 +3242,32 @@ export class PaperAutopilot {
         title: `체결 원장 모순 감지 신규 매수 차단 (${code})`,
         detail:
           '체결 원장(broker_executions) 누적·차분 모순이 감지되어 Fail-Closed 원칙에 따라 계좌 신규 매수를 차단했습니다.',
+      });
+      return;
+    }
+    if (this.store.hasUnacknowledgedForeignOrders(account)) {
+      this.recordThrottledOrderBlocked({
+        level: 'error',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: 'FOREIGN_ORDER_UNACKNOWLEDGED',
+        title: `미확인 외부 주문 신규 매수 차단 (${code})`,
+        detail:
+          '미확인 외부 브로커 주문(foreign_order)이 존재하여 운영자 개별 확인 해제 전까지 자율 신규 매수를 차단했습니다.',
+      });
+      return;
+    }
+    if (this.store.hasUnresolvedProbationPositions(account)) {
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: 'PROBATION_POSITION_BLOCK',
+        title: `격리(probation) 보유 수량 신규 매수 차단 (${code})`,
+        detail:
+          '계좌에 미해소 probation 포지션 수량이 남아 있어 자율 신규 매수를 Fail-Closed 차단했습니다.',
       });
       return;
     }
@@ -3391,12 +3478,39 @@ export class PaperAutopilot {
     }
   }
 
-  private effectiveManagedExitQty(pos: PaperAutopilotPositionState): number {
+  private effectiveManagedExitQty(
+    pos: PaperAutopilotPositionState,
+    knownBrokerOrders?: readonly BrokerOrder[],
+  ): number {
     if (!pos.managedByAutopilot) return 0;
-    const managedCap =
+    const account = this.accountKey();
+    const ownerAutopilotQty =
+      account !== 'unconfigured'
+        ? this.store.positionOwnerQty(account, pos.code, 'autopilot')
+        : 0;
+    const posManagedCap =
       pos.managedQty !== undefined ? Math.max(0, Math.trunc(pos.managedQty)) : pos.qty;
-    if (managedCap <= 0) return 0;
-    return Math.max(0, Math.min(pos.sellableQty, managedCap));
+    const autopilotOwnerQty = Math.min(ownerAutopilotQty, posManagedCap);
+    if (autopilotOwnerQty <= 0) return 0;
+    const dayCompact = seoulDay(this.now()).replaceAll('-', '');
+    const allLocalOrders = this.store.paperOrdersAll();
+    const openExternalSellQty =
+      knownBrokerOrders !== undefined
+        ? computeOpenExternalSellQty(pos.code, knownBrokerOrders, allLocalOrders)
+        : this.paper.openExternalSellQty(pos.code, dayCompact);
+    const openLocalSellQty =
+      knownBrokerOrders !== undefined
+        ? computeOpenLocalSellQty(pos.code, knownBrokerOrders, allLocalOrders)
+        : 0;
+    return Math.max(
+      0,
+      computeAutopilotProtectiveSellQty({
+        autopilotOwnerQty,
+        brokerHeldQty: pos.qty,
+        openExternalSellQty,
+        brokerSellableQty: pos.sellableQty,
+      }) - openLocalSellQty,
+    );
   }
 
   private tryEnqueueExitOrder(
@@ -3405,8 +3519,7 @@ export class PaperAutopilot {
     prefetchedQuote?: KisQuote,
     knownBrokerOrders?: readonly BrokerOrder[],
   ): boolean {
-    const exitQtyCap = this.effectiveManagedExitQty(pos);
-    if (!pos.managedByAutopilot || exitQtyCap <= 0) {
+    if (!pos.managedByAutopilot) {
       return false;
     }
     const nowMs = this.now();
@@ -3415,27 +3528,26 @@ export class PaperAutopilot {
     if (!this.armed || !this.isWithinRegularSession(day, nowMs)) {
       return false;
     }
-    const signalBucket = `${intent}:rem:${exitQtyCap}`;
-    const signalKey = computeAutopilotSignalKey({
-      account,
-      day,
-      code: pos.code,
-      intent,
-      signalBucket,
-    });
-    if (this.inFlightSignalKeys.has(signalKey)) {
-      return false;
-    }
     const localOrders = this.store.paperOrders();
-    const hasOpenLocalSell = localOrders.some(
-      (o) => o.code === pos.code && o.side === 'sell' && ['accepted', 'partial'].includes(o.status),
-    );
-    const hasOpenBrokerSell = Boolean(
-      knownBrokerOrders?.some(
-        (o) => o.code === pos.code && o.side === 'sell' && o.remaining > 0 && !o.cancelled,
-      ),
-    );
-    if (hasOpenLocalSell || hasOpenBrokerSell) {
+    const allLocalOrders = this.store.paperOrdersAll();
+    const localLinked = knownBrokerOrders
+      ? resolveLocalLinkedBrokerOrderMap(allLocalOrders, knownBrokerOrders)
+      : new Map<string, PaperOrder>();
+    const hasOpenLocalSell =
+      localOrders.some(
+        (o) => o.code === pos.code && o.side === 'sell' && ['accepted', 'partial'].includes(o.status),
+      ) ||
+      Boolean(
+        knownBrokerOrders?.some(
+          (o) =>
+            o.code === pos.code &&
+            o.side === 'sell' &&
+            o.remaining > 0 &&
+            !o.cancelled &&
+            localLinked.has(brokerOrderCompositeKey(o)),
+        ),
+      );
+    if (hasOpenLocalSell) {
       if (intent === 'protective_exit') {
         this.recordThrottledOrderBlocked({
           level: 'warning',
@@ -3451,12 +3563,52 @@ export class PaperAutopilot {
       }
       return false;
     }
+    const exitQtyCap = this.effectiveManagedExitQty(pos, knownBrokerOrders);
+    if (exitQtyCap <= 0) {
+      if (
+        intent === 'protective_exit' &&
+        Boolean(
+          knownBrokerOrders?.some(
+            (o) => o.code === pos.code && o.side === 'sell' && o.remaining > 0 && !o.cancelled,
+          ) || pos.sellableQty <= 0,
+        )
+      ) {
+        this.recordThrottledOrderBlocked({
+          level: 'warning',
+          day,
+          code: pos.code,
+          intent,
+          reasonKey: 'OPEN_SELL_ORDER_PENDING',
+          title: `보호매도 보류 · 미체결 매도 잔량 대기 (${pos.code})`,
+          detail:
+            '미체결 외부 매도 잔량 또는 매도 가능 수량 소진으로 보호손절 가능 수량이 0주여서 발주를 스킵했습니다.',
+          cooldownMs: 60_000,
+        });
+      }
+      return false;
+    }
+    const signalBucket = `${intent}:rem:${exitQtyCap}`;
+    const signalKey = computeAutopilotSignalKey({
+      account,
+      day,
+      code: pos.code,
+      intent,
+      signalBucket,
+    });
+    if (this.inFlightSignalKeys.has(signalKey)) {
+      return false;
+    }
     if (
       localOrders.some(
         (o) => o.code === pos.code && ['sending', 'accepted', 'partial', 'unknown'].includes(o.status),
       ) ||
       knownBrokerOrders?.some(
-        (o) => o.code === pos.code && ((o.remaining > 0 && !o.cancelled) || o.quantityInconsistent === true),
+        (o) =>
+          o.code === pos.code &&
+          (o.quantityInconsistent === true ||
+            (o.remaining > 0 &&
+              !o.cancelled &&
+              (intent !== 'protective_exit' || localLinked.has(brokerOrderCompositeKey(o))))),
       ) ||
       (intent !== 'protective_exit' && knownBrokerOrders?.some((o) => o.quantityInconsistent === true))
     ) {
@@ -3638,6 +3790,10 @@ export class PaperAutopilot {
         return;
       }
 
+      const rawAutopilotOwnerQty = Math.min(
+        this.store.positionOwnerQty(account, code, 'autopilot'),
+        Math.max(0, Math.trunc(currentPos.managedQty ?? currentPos.qty)),
+      );
       const baselineSellFills =
         this.store.autopilotPositionTracking(account, code)?.sellFills ??
         this.store.computeSymbolOrderFillSnapshot(account, code).sellFills;
@@ -3650,7 +3806,7 @@ export class PaperAutopilot {
         assetKind: currentPos.kind,
         policy: cfg.policy,
         expectedPolicyRevision: plannedRevision,
-        managedSellCap: currentExitQtyCap,
+        managedSellCap: rawAutopilotOwnerQty,
         baselineSellFills,
         exchangeNotice: this.effectiveNoticeFor(day),
         bestBid1: plan.bestBid1,
