@@ -245,13 +245,26 @@ export const paperAuditActionSchema = z.enum([
   'recovery-confirm',
 ]);
 
+export const paperAuditBeforeStatusSchema = z.enum([
+  'sending',
+  'accepted',
+  'unknown',
+  'rejected',
+  'partial',
+  'filled',
+  'cancelled',
+  'unacknowledged',
+  'pending_match',
+  'acknowledged',
+]);
+
 /** `/orders` 온디맨드 단건 감사 타임라인 항목 스키마 (`evidence`/`recovery` 원문 비노출). */
 export const auditTimelineEntrySchema = z.strictObject({
   id: z.string().min(1).max(80),
   at: z.iso.datetime(),
   actor: paperAuditActorSchema,
   action: paperAuditActionSchema,
-  before: paperOrderStatusSchema.nullable(),
+  before: paperAuditBeforeStatusSchema.nullable(),
   after: paperOrderStatusSchema,
   observedAt: z.iso.datetime().optional(),
   tradeDate: z.string().regex(/^\d{8}$/).optional(),

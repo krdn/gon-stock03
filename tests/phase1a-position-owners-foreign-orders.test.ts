@@ -12,7 +12,11 @@ import {
   AUTOPILOT_SUBMIT_CAPABILITY,
   PaperBroker,
   computeAutopilotProtectiveSellQty,
+  resolveLocalLinkedBrokerOrderMap,
 } from '../server/paper.ts';
+import { projectAuditTimeline } from '../server/order-history.ts';
+import { parseAuditTimelineStrict } from '../src/pages/orders-helpers.ts';
+import type { StrategyContract } from '../server/strategy-contract.ts';
 import {
   computeAutopilotSignalKey,
   planAutopilotBuyOrder,
@@ -195,7 +199,10 @@ function createPhase1bHarness(options?: { dbPath?: string; initialNowMs?: number
     nonCreditCash: '50000000',
     nonCreditQty: '500',
     failDailyOrdersAlways: false,
+    failRangeQueriesOnly: false,
+    failPriorDayQueriesOnly: false,
     dailyOrdersCalls: 0,
+    queriedDailyRanges: [] as Array<{ start: string; end: string }>,
     priceByCode: {
       '005930': { price: '70000', lower: '49000', upper: '91000', tick: '100' },
       '000660': { price: '100000', lower: '70000', upper: '130000', tick: '100' },
@@ -288,11 +295,22 @@ function createPhase1bHarness(options?: { dbPath?: string; initialNowMs?: number
     }
     if (path.endsWith('/inquire-daily-ccld')) {
       state.dailyOrdersCalls += 1;
+      const startDt = parsedUrl.searchParams.get('INQR_STRT_DT') ?? '';
+      const endDt = parsedUrl.searchParams.get('INQR_END_DT') ?? startDt;
+      state.queriedDailyRanges.push({ start: startDt, end: endDt });
       if (state.failDailyOrdersAlways) {
         return new Response('upstream gateway timeout', { status: 502 });
       }
-      const startDt = parsedUrl.searchParams.get('INQR_STRT_DT') ?? '';
-      const endDt = parsedUrl.searchParams.get('INQR_END_DT') ?? startDt;
+      if (state.failRangeQueriesOnly && startDt !== endDt) {
+        return new Response('range query upstream timeout', { status: 502 });
+      }
+      if (
+        state.failPriorDayQueriesOnly &&
+        startDt === endDt &&
+        startDt < new Date(currentNowMs + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '')
+      ) {
+        return new Response('prior day query upstream timeout', { status: 502 });
+      }
       const filtered = state.rows.filter((r) => {
         const d = r.ord_dt ?? '';
         return d >= startDt && d <= endDt;
@@ -2114,5 +2132,919 @@ test('9. [PR #348 Minor r1] clearExecutionBuyHalt 수동 해제 후 동일 모�
   } finally {
     h.store.close();
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('10. [R2 M1] 과거 구간 조회 실패(rangeQueryFailed = true) 회차에서도 오늘자 신규 외부 주문 unacknowledged 기록 · 기존 acknowledged 당일 추가 체결 재잠금 · submit preflight 자동 매수 Fail-Closed 차단', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(TEST_NOW_ISO) });
+  const h = createPhase1bHarness({ initialNowMs: TEST_NOW_MS });
+  const fp = h.kis.accountFingerprint();
+  seedDailyBarsForAutopilot(h.store, ['005930', '000660', '069500']);
+  seedVerifiedAutopilotOpening(h.store, fp, DAY2_ISO, 50_000_000);
+
+  try {
+    // 전일(DAY1 = 2026-12-03) 관측 포지션을 시드하여 earliestManagedObservationPlan이 20261203~20261204 범위 조회를 유발하게 설정
+    const day1Iso = '2026-12-03T06:00:00.000Z';
+    h.store.replaceAutopilotPositions(
+      fp,
+      [
+        {
+          code: '005930',
+          name: '삼성전자',
+          kind: 'stock',
+          qty: 2,
+          sellableQty: 2,
+          averagePrice: 70_000,
+          currentPrice: 70_000,
+          highestPrice: 70_000,
+          atrValue: 1_000,
+          stopLossPrice: 67_550,
+          chandelierStopPrice: null,
+          effectiveStopPrice: 67_550,
+          takeProfitPrice: 75_600,
+          distanceToStopPct: 3.6,
+          entryDay: DAY1_ISO,
+          carriedOver: true,
+          managedByAutopilot: true,
+          managedQty: 2,
+          updatedAt: day1Iso,
+        },
+      ],
+      {
+        trackingByCode: new Map([
+          ['005930', { managedQty: 2, sellFills: {}, apBuyFills: { 'carry-buy': 2 } }],
+        ]),
+      },
+    );
+    // tracking.updated_at을 DAY1으로 맞춰 범위 조회(20261203~20261204) 유도
+    const rawDb = (h.store as unknown as { db: DatabaseSync }).db;
+    rawDb
+      .prepare('UPDATE autopilot_position_tracking SET updated_at = ? WHERE account = ? AND code = ?')
+      .run(day1Iso, fp, '005930');
+
+    h.state.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '2',
+        ord_psbl_qty: '2',
+        pchs_avg_pric: '70000',
+        prpr: '70000',
+      },
+    ];
+
+    // 먼저 오늘자 외부 주문 #0008102(1주 부분체결)를 정상 관측 후 개별 확인 해제(acknowledged_filled_qty = 1) 상태로 준비
+    h.state.rows = [
+      {
+        odno: '0008102',
+        ord_gno_brno: '01234',
+        ord_dt: DAY2_YMD,
+        ord_tmd: '093000',
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '4',
+        ord_unpr: '100000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '100000',
+        rmn_qty: '3',
+        cncl_yn: 'N',
+      },
+    ];
+    await h.broker.refresh(true);
+    // refresh 후 tracking.updated_at을 다시 전일로 되돌려 다음 회차에도 과거 범위 조회가 실행되도록 고정
+    rawDb
+      .prepare('UPDATE autopilot_position_tracking SET updated_at = ? WHERE account = ? AND code = ?')
+      .run(day1Iso, fp, '005930');
+
+    const fo8102 = h.store.foreignOrders(fp).find((r) => r.brokerId === '8102')!;
+    const ackInit = await h.broker.acknowledgeForeignOrders({
+      ids: [fo8102.id],
+      snapshotDigest: h.store.foreignOrdersDigest(fp),
+      reason: '1주 부분체결 시점 수동 확인',
+    });
+    assert.equal(ackInit.foreignOrderBuyBlocked, false);
+
+    // 이제 과거 구간 조회만 502로 실패(rangeQueryFailed = true)하는 상황에서:
+    // ① 오늘자 신규 외부 주문(#0008101) 등장 + ② 기존 acknowledged 주문(#0008102) 당일 추가 체결(1주 -> 3주)!
+    h.state.failRangeQueriesOnly = true;
+    h.state.rows[0]!.tot_ccld_qty = '3';
+    h.state.rows[0]!.tot_ccld_amt = '300000';
+    h.state.rows[0]!.rmn_qty = '1';
+    h.state.rows.push({
+      odno: '0008101',
+      ord_gno_brno: '01234',
+      ord_dt: DAY2_YMD,
+      ord_tmd: '100200',
+      pdno: '069500',
+      prdt_name: 'KODEX 200',
+      sll_buy_dvsn_cd: '02',
+      ord_qty: '2',
+      ord_unpr: '40000',
+      ord_dvsn_cd: '00',
+      tot_ccld_qty: '0',
+      tot_ccld_amt: '0',
+      rmn_qty: '2',
+      cncl_yn: 'N',
+    });
+
+    const refreshedDuringRangeFail = await h.broker.refresh(true);
+    assert.equal(
+      refreshedDuringRangeFail.autopilotRangeMeta.rangeQueryFailed,
+      true,
+      '과거 구간 조회가 실제로 실패(rangeQueryFailed=true)한 회차여야 한다',
+    );
+
+    // ① 오늘자 신규 외부 주문(#8101)이 unacknowledged로 즉시 기록되었는지 검증
+    const fo8101After = h.store.foreignOrders(fp).find((r) => r.brokerId === '8101');
+    assert.ok(fo8101After, 'rangeQueryFailed=true 회차에서도 오늘자 신규 외부 주문이 기록되어야 한다');
+    assert.equal(fo8101After.status, 'unacknowledged');
+
+    // ② 기존 acknowledged 행(#8102)의 당일 추가 체결이 unacknowledged로 재잠금되었는지 검증
+    const fo8102After = h.store.foreignOrders(fp).find((r) => r.brokerId === '8102');
+    assert.ok(fo8102After);
+    assert.equal(
+      fo8102After.status,
+      'unacknowledged',
+      'rangeQueryFailed=true 회차에서도 오늘자 추가 체결 재잠금이 누락되면 안 된다',
+    );
+    assert.equal(fo8102After.cumFilledQty, 3);
+    assert.equal(h.store.hasUnacknowledgedForeignOrders(fp), true);
+
+    // ③ submit preflight 회차에서 자동 신규 매수 Fail-Open 차단 검증(외부 주문 차단 + rangeQueryFailed 자체 차단 이중 확인)
+    const { revision, policy } = h.store.updateAutopilotPolicy(1, { executionMode: 'live_paper' });
+    await assert.rejects(
+      () =>
+        h.broker.submit(
+          {
+            requestId: randomUUID(),
+            code: '069500',
+            side: 'buy',
+            qty: 1,
+            price: 40_000,
+          },
+          () => {},
+          undefined,
+          undefined,
+          {
+            capability: AUTOPILOT_SUBMIT_CAPABILITY,
+            account: fp,
+            day: DAY2_ISO,
+            signalKey: 'm1-preflight-block-1',
+            intent: 'entry',
+            assetKind: 'etf',
+            policy,
+            expectedPolicyRevision: revision,
+            bestAsk1: 40_000,
+          },
+        ),
+      (err: unknown) => err instanceof KisNotSent && /foreign_order/.test(err.message),
+    );
+
+    // 외부 주문 2건을 모두 개별 확인 해제하더라도 rangeQueryFailed=true인 preflight 회차에서는 자동 매수가 Fail-Closed 차단되어야 함!
+    await h.broker.acknowledgeForeignOrders({
+      ids: [fo8101After.id, fo8102After.id],
+      snapshotDigest: h.store.foreignOrdersDigest(fp),
+      reason: '두 건 모두 수동 확인 완료',
+    });
+    assert.equal(h.store.hasUnacknowledgedForeignOrders(fp), false);
+    // 직전 disarmed refresh가 결함 A 방어로 해제한 전일 관측 포지션을 다시 시드하여 submit preflight에서도 범위 조회 실패가 재현되게 설정
+    h.store.replaceAutopilotPositions(
+      fp,
+      [
+        {
+          code: '005930',
+          name: '삼성전자',
+          kind: 'stock',
+          qty: 2,
+          sellableQty: 2,
+          averagePrice: 70_000,
+          currentPrice: 70_000,
+          highestPrice: 70_000,
+          atrValue: 1_000,
+          stopLossPrice: 67_550,
+          chandelierStopPrice: null,
+          effectiveStopPrice: 67_550,
+          takeProfitPrice: 75_600,
+          distanceToStopPct: 3.6,
+          entryDay: DAY1_ISO,
+          carriedOver: true,
+          managedByAutopilot: true,
+          managedQty: 2,
+          updatedAt: day1Iso,
+        },
+      ],
+      {
+        trackingByCode: new Map([
+          ['005930', { managedQty: 2, sellFills: {}, apBuyFills: { 'carry-buy': 2 } }],
+        ]),
+      },
+    );
+    rawDb
+      .prepare('UPDATE autopilot_position_tracking SET updated_at = ? WHERE account = ? AND code = ?')
+      .run(day1Iso, fp, '005930');
+
+    await assert.rejects(
+      () =>
+        h.broker.submit(
+          {
+            requestId: randomUUID(),
+            code: '069500',
+            side: 'buy',
+            qty: 1,
+            price: 40_000,
+          },
+          () => {},
+          undefined,
+          undefined,
+          {
+            capability: AUTOPILOT_SUBMIT_CAPABILITY,
+            account: fp,
+            day: DAY2_ISO,
+            signalKey: 'm1-preflight-range-fail-block',
+            intent: 'entry',
+            assetKind: 'etf',
+            policy,
+            expectedPolicyRevision: revision,
+            bestAsk1: 40_000,
+          },
+        ),
+      (err: unknown) => err instanceof KisNotSent && /과거 구간 브로커 체결·외부 주문 조회가 미완료/.test(err.message),
+    );
+
+    // ④ priorForeignQueryFailed 단독 실패(acknowledged이면서 미결 잔량 > 0인 과거 외부 주문 재조회 실패) 시에도 자동 매수 Fail-Closed 차단 검증
+    h.state.failRangeQueriesOnly = false;
+    h.state.failPriorDayQueriesOnly = true;
+    h.store.runInImmediateTx(() => {
+      h.store.upsertForeignOrderObservationInTx({
+        accountFingerprint: fp,
+        row: {
+          brokerId: '7777',
+          organization: '01234',
+          code: '000660',
+          name: 'SK하이닉스',
+          side: 'buy',
+          qty: 2,
+          price: 100_000,
+          filled: 0,
+          remaining: 2,
+          cancelled: false,
+          date: DAY1_YMD,
+        },
+        pendingMatch: false,
+        observedAt: day1Iso,
+      });
+    });
+    const foPriorOpen = h.store.foreignOrders(fp).find((r) => r.brokerId === '7777')!;
+    await h.broker.acknowledgeForeignOrders({
+      ids: [foPriorOpen.id],
+      snapshotDigest: h.store.foreignOrdersDigest(fp),
+      reason: '전일 미결 외부 주문 확인 후 당일 추가 체결 점검 대상',
+    });
+    assert.equal(h.store.hasUnacknowledgedForeignOrders(fp), false);
+
+    await assert.rejects(
+      () =>
+        h.broker.submit(
+          {
+            requestId: randomUUID(),
+            code: '069500',
+            side: 'buy',
+            qty: 1,
+            price: 40_000,
+          },
+          () => {},
+          undefined,
+          undefined,
+          {
+            capability: AUTOPILOT_SUBMIT_CAPABILITY,
+            account: fp,
+            day: DAY2_ISO,
+            signalKey: 'm1-preflight-prior-foreign-fail-block',
+            intent: 'entry',
+            assetKind: 'etf',
+            policy,
+            expectedPolicyRevision: revision,
+            bestAsk1: 40_000,
+          },
+        ),
+      (err: unknown) => err instanceof KisNotSent && /과거 구간 브로커 체결·외부 주문 조회가 미완료/.test(err.message),
+    );
+    assert.equal(h.state.submittedOrders.length, 0);
+  } finally {
+    h.store.close();
+  }
+});
+
+test('11. [R2 m2] probation 보유 시 autopilot·morning·strategy·contract 전 자동 매수 경로 일관 차단 + 수동 매수 허용 + 보호매도 허용', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(TEST_NOW_ISO) });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'phase1b-r2-m2-'));
+  const contractDbPath = join(tmpDir, 'contract.sqlite');
+  const h = createPhase1bHarness({ initialNowMs: TEST_NOW_MS });
+  const fp = h.kis.accountFingerprint();
+  seedVerifiedAutopilotOpening(h.store, fp, DAY2_ISO, 50_000_000);
+
+  try {
+    // 005930: probation 2주를 먼저 설정한 뒤 autopilot 2주(총 보유 4주, manual 0주)로 정합 시드
+    h.state.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '4',
+        ord_psbl_qty: '4',
+        pchs_avg_pric: '70000',
+        prpr: '66000',
+      },
+    ];
+    h.store.setPositionOwnerQty(fp, '005930', 'probation', 2, TEST_NOW_ISO);
+    h.store.replaceAutopilotPositions(
+      fp,
+      [
+        {
+          code: '005930',
+          name: '삼성전자',
+          kind: 'stock',
+          qty: 4,
+          sellableQty: 4,
+          averagePrice: 70_000,
+          currentPrice: 66_000,
+          highestPrice: 70_000,
+          atrValue: 1_000,
+          stopLossPrice: 67_550,
+          chandelierStopPrice: null,
+          effectiveStopPrice: 67_550,
+          takeProfitPrice: 75_600,
+          distanceToStopPct: -2.3,
+          entryDay: DAY2_ISO,
+          carriedOver: false,
+          managedByAutopilot: true,
+          managedQty: 2,
+          updatedAt: TEST_NOW_ISO,
+        },
+      ],
+      {
+        trackingByCode: new Map([
+          ['005930', { managedQty: 2, sellFills: {}, apBuyFills: { 'seed-ap-2': 2 } }],
+        ]),
+      },
+    );
+
+    // 1) morning 자동 매수 차단 확인
+    const morningCand = {
+      code: '069500',
+      name: 'KODEX 200',
+      held: 0,
+      closes: [39_500, 39_800, 40_000],
+      asOf: DAY1_YMD,
+      reference: 39_900,
+      exit: 38_500,
+      limit: 500_000,
+      relativeVolume: 1.5,
+    };
+    const morningRep = {
+      id: randomUUID(),
+      day: DAY2_ISO,
+      createdAt: `${DAY2_ISO}T08:20:00.000+09:00`,
+      cutoff: `${DAY2_ISO}T08:20:00.000+09:00`,
+      approvedAt: `${DAY2_ISO}T08:30:00.000+09:00`,
+      cash: 50_000_000,
+      equity: 50_000_000,
+      holdings: [],
+      conclusion: '장전 계획',
+      exposureComplete: true,
+      universe: 10,
+      evaluated: 10,
+      watch: [],
+      candidates: [morningCand],
+      retainedCash: 10_000_000,
+      dailyLoss: 500_000,
+      news: [],
+      indicators: [],
+      gaps: [],
+    };
+    await assert.rejects(
+      () =>
+        h.broker.submit(
+          { requestId: randomUUID(), code: '069500', side: 'buy', qty: 1, price: 40_000 },
+          () => {},
+          undefined,
+          { report: morningRep, candidate: morningCand, account: fp },
+        ),
+      (err: unknown) => err instanceof KisNotSent && /probation/.test(err.message),
+    );
+
+    // 2) 일반 broker에서 strategy 인자 자동 매수 차단 확인
+    await assert.rejects(
+      () =>
+        h.broker.submit(
+          { requestId: randomUUID(), code: '069500', side: 'buy', qty: 1, price: 40_000 },
+          () => {},
+          { id: 'strat-1', revision: 1, event: 'evt-1', signal: 'buy' },
+        ),
+      (err: unknown) => err instanceof KisNotSent && /probation/.test(err.message),
+    );
+
+    // 3) 전용 StrategyContract가 바인딩된 PaperBroker에서도 probation 존재 시 자동 매수 차단 확인
+    const contractStore = new Store(contractDbPath);
+    contractStore.update((s) => {
+      s.risk.maxOrder = 2_000_000;
+      s.risk.maxPosition = 5_000_000;
+      s.strategies.push({
+        id: 'strat-contract',
+        name: '계약 전략',
+        code: '069500',
+        fast: 5,
+        slow: 20,
+        qty: 1,
+        environment: 'kis-paper',
+        active: true,
+        lastSignal: 'buy',
+        lastTick: 1,
+        revision: 1,
+        run: 1,
+        evaluations: [],
+      });
+    });
+    const contractDef: StrategyContract = {
+      contractId: randomUUID(),
+      ledgerPath: contractDbPath,
+      accountFingerprint: fp,
+      strategyId: 'strat-contract',
+      revision: 1,
+      code: '069500',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      startsAt: `${DAY2_ISO}T09:00:00+09:00`,
+      endsAt: `${DAY2_ISO}T15:20:00+09:00`,
+      maxOrderAmount: 500_000,
+      maxAttempts: 5,
+      maxTotalAmount: 2_000_000,
+      sellPolicy: 'deny',
+    };
+    const contractBroker = new PaperBroker(contractStore, h.kis, undefined, contractDef);
+    contractBroker.setRealtimeGuard(() => () => {}, () => TEST_NOW_MS);
+    contractStore.setPositionOwnerQty(fp, '005930', 'probation', 1, TEST_NOW_ISO);
+
+    await assert.rejects(
+      () =>
+        contractBroker.submit(
+          { requestId: randomUUID(), code: '069500', side: 'buy', qty: 1, price: 40_000 },
+          () => {},
+          { id: 'strat-contract', revision: 1, event: 'bar-1', signal: 'buy' },
+        ),
+      (err: unknown) => err instanceof KisNotSent && /probation/.test(err.message),
+    );
+    contractStore.close();
+
+    // 4) 반면 운영자 수동 매수(!isAutomatedOrder)와 기존 autopilot 보유분(2주) 보호매도는 정상 허용!
+    const manualBuy = await h.broker.submit({
+      requestId: randomUUID(),
+      code: '069500',
+      side: 'buy',
+      qty: 1,
+      price: 40_000,
+    });
+    assert.equal(manualBuy.status, 'accepted');
+
+    const { revision, policy } = h.store.updateAutopilotPolicy(1, { executionMode: 'live_paper' });
+    const protSell = await h.broker.submit(
+      {
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'sell',
+        qty: 2,
+        price: 0,
+        orderType: 'market',
+      },
+      () => {},
+      undefined,
+      undefined,
+      {
+        capability: AUTOPILOT_SUBMIT_CAPABILITY,
+        account: fp,
+        day: DAY2_ISO,
+        signalKey: 'm2-prot-sell-allowed',
+        intent: 'protective_exit',
+        assetKind: 'stock',
+        policy,
+        expectedPolicyRevision: revision,
+      },
+    );
+    assert.equal(protSell.status, 'accepted');
+  } finally {
+    h.store.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('12. [R2 m3·n4] pending_match 단일 경로 해소의 교차 계좌·교차 조직 오삭제 방지 및 resolveLocalLinkedBrokerOrderMap 조직 구분 보존 + 레거시 무조직 폴백', () => {
+  const h = createPhase1bHarness();
+  const fpA = h.kis.accountFingerprint();
+  const fpB = 'b'.repeat(64);
+
+  try {
+    // 1) 동일 (tradeDate, brokerId='5500')에 대해 계좌 A(조직 01234), 계좌 A(타 조직 05678), 계좌 B(조직 01234) 3개의 pending_match 행 생성
+    const baseRow = {
+      brokerId: '0005500',
+      date: DAY2_YMD,
+      code: '005930',
+      name: '삼성전자',
+      side: 'buy' as const,
+      qty: 2,
+      price: 70_000,
+      filled: 0,
+      remaining: 2,
+      cancelled: false,
+    };
+    h.store.upsertForeignOrderObservationInTx({
+      accountFingerprint: fpA,
+      row: { ...baseRow, organization: '01234' },
+      pendingMatch: true,
+      observedAt: TEST_NOW_ISO,
+    });
+    h.store.upsertForeignOrderObservationInTx({
+      accountFingerprint: fpA,
+      row: { ...baseRow, organization: '05678' },
+      pendingMatch: true,
+      observedAt: TEST_NOW_ISO,
+    });
+    h.store.upsertForeignOrderObservationInTx({
+      accountFingerprint: fpB,
+      row: { ...baseRow, organization: '01234' },
+      pendingMatch: true,
+      observedAt: TEST_NOW_ISO,
+    });
+
+    // savePaper 단독 호출(organization 미포함 포함)로는 어떤 계좌의 pending_match도 무분별하게 삭제되면 안 됨!
+    h.store.savePaper({
+      requestId: randomUUID(),
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: TEST_NOW_ISO,
+      tradeDate: DAY2_YMD,
+      status: 'accepted',
+      filled: 0,
+      remaining: 2,
+      brokerId: '0005500',
+      message: '접수',
+    });
+    assert.equal(h.store.foreignOrders(fpA).length, 2, 'savePaper 내 무계좌 DELETE 제거 확인');
+    assert.equal(h.store.foreignOrders(fpB).length, 1, '타 계좌 pending_match 보존 확인');
+
+    // 단일 경로 resolvePendingForeignOrderMatchInTx(fpA, DAY2_YMD, '01234', '0005500') 호출 시 오직 해당 1건만 삭제!
+    const deletedCount = h.store.resolvePendingForeignOrderMatchInTx({
+      accountFingerprint: fpA,
+      tradeDate: DAY2_YMD,
+      organization: '01234',
+      brokerId: '0005500',
+    });
+    assert.equal(deletedCount, 1);
+    assert.equal(h.store.foreignOrders(fpA).length, 1);
+    assert.equal(h.store.foreignOrders(fpA)[0]!.organization, '5678', '타 조직(05678) 행은 보존되어야 한다');
+    assert.equal(h.store.foreignOrders(fpB).length, 1, '타 계좌(fpB) 행은 100% 보존되어야 한다');
+
+    // 2) n4: resolveLocalLinkedBrokerOrderMap 조직 구분 보존 및 레거시 무조직 폴백 검증
+    const localWithOrg = {
+      requestId: 'req-org-1234',
+      code: '005930',
+      side: 'buy' as const,
+      qty: 3,
+      price: 70_000,
+      createdAt: TEST_NOW_ISO,
+      tradeDate: DAY2_YMD,
+      status: 'accepted' as const,
+      filled: 0,
+      remaining: 3,
+      brokerId: '0001001',
+      organization: '01234',
+      message: '정상',
+    };
+    const legacyLocalNoOrg = {
+      requestId: 'req-legacy-no-org',
+      code: '069500',
+      side: 'buy' as const,
+      qty: 2,
+      price: 40_000,
+      createdAt: TEST_NOW_ISO,
+      tradeDate: DAY2_YMD,
+      status: 'accepted' as const,
+      filled: 0,
+      remaining: 2,
+      brokerId: '0002001',
+      message: '레거시 무조직',
+    };
+    const linked = resolveLocalLinkedBrokerOrderMap(
+      [localWithOrg, legacyLocalNoOrg],
+      [
+        // 동일 조직(01234) 정정 주문 -> 귀속되어야 함
+        { ...baseRow, code: '005930', brokerId: '0001002', originalBrokerId: '0001001', organization: '01234' },
+        // 다른 조직(09999)에서 우연히 orgn_odno='0001001'인 외부 주문 -> 귀속되면 안 됨!
+        { ...baseRow, code: '005930', brokerId: '0001003', originalBrokerId: '0001001', organization: '09999' },
+        // 조직 미기록 레거시 로컬 주문의 정정 하위 행 -> 폴백으로 정상 귀속되어야 함
+        { ...baseRow, code: '069500', brokerId: '0002002', originalBrokerId: '0002001', organization: '01234' },
+      ],
+    );
+    assert.equal(linked.get(`${DAY2_YMD}:1234:1002`)?.requestId, 'req-org-1234');
+    assert.equal(
+      linked.has(`${DAY2_YMD}:9999:1003`),
+      false,
+      '조직이 다른 브로커 정정 행은 타 조직 로컬 원주문에 오귀속되면 안 된다',
+    );
+    assert.equal(
+      linked.get(`${DAY2_YMD}:1234:2002`)?.requestId,
+      'req-legacy-no-org',
+      '조직 누락 레거시 로컬 주문은 폴백으로 호환 유지되어야 한다',
+    );
+  } finally {
+    h.store.close();
+  }
+});
+
+test('13. [R2 m4] 자동 만료 불가 과거 거래일 종결 행(unacknowledged & cum_filled_qty > 0 & remaining_qty === 0)만 존재할 때 refresh에서 과거일 dailyOrders 호출이 0건이다', async () => {
+  const day1Ms = Date.parse('2026-12-03T06:00:00.000Z');
+  const h = createPhase1bHarness({ initialNowMs: day1Ms });
+  const fp = h.kis.accountFingerprint();
+
+  try {
+    h.state.rows = [
+      {
+        odno: '0008301',
+        ord_gno_brno: '01234',
+        ord_dt: DAY1_YMD,
+        ord_tmd: '142000',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '140000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+      },
+    ];
+    h.state.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '2',
+        ord_psbl_qty: '2',
+        pchs_avg_pric: '70000',
+        prpr: '70000',
+      },
+    ];
+
+    await h.broker.refresh(true);
+    const fo = h.store.foreignOrders(fp)[0]!;
+    assert.equal(fo.status, 'unacknowledged');
+    assert.equal(fo.cumFilledQty, 2);
+    assert.equal(fo.remainingQty, 0);
+
+    // 익일(DAY2) 전환 후 priorForeignOrderDatesNeedingCheck가 빈 배열을 반환하고 과거일 조회가 0건인지 검증
+    h.setNow(TEST_NOW_MS);
+    assert.deepEqual(h.store.priorForeignOrderDatesNeedingCheck(fp, DAY2_YMD), []);
+
+    h.state.queriedDailyRanges.length = 0;
+    await h.broker.refresh(true);
+    await h.broker.refresh(true);
+
+    const priorDayQueries = h.state.queriedDailyRanges.filter(
+      (q) => q.start === DAY1_YMD || q.end === DAY1_YMD,
+    );
+    assert.equal(
+      priorDayQueries.length,
+      0,
+      '자동 만료 및 추가 체결이 불가능한 과거 종결 행에 대해 과거일 dailyOrders 반복 조회가 0건이어야 한다',
+    );
+    assert.equal(h.store.hasUnacknowledgedForeignOrders(fp), true, '매수 차단은 그대로 유지되어야 한다');
+  } finally {
+    h.store.close();
+  }
+});
+
+test('14. [R2 m5] 당일 매도 반영 직후 SUM(owners) > brokerHeldQty 모순이 기반영 매도 이중 차감으로 가려지지 않고 즉시 탐지된다', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(TEST_NOW_ISO) });
+  const h = createPhase1bHarness();
+  const fp = h.kis.accountFingerprint();
+  // PaperAutopilot 잔고 옵저버 연결(수동 보유 종목도 position_owners 동기화)
+  h.broker.setAutopilotBalanceObserver((conn, orders, meta, contradicted) => {
+    if (conn.balance) {
+      h.store.reconcileDisarmedAutopilotPositions(
+        fp,
+        conn.balance.positions,
+        TEST_NOW_ISO,
+        orders,
+        meta,
+        contradicted,
+      );
+    }
+  });
+
+  try {
+    // 1) 초기 10주 보유(manual = 10주) 동기화
+    h.state.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '70000',
+        prpr: '70000',
+      },
+    ];
+    await h.broker.refresh(true);
+    assert.equal(h.store.symbolPositionOwners(fp, '005930').total, 10);
+
+    // 2) 당일 오전 외부 매도 4주 체결(#0008401) -> 실보유 6주로 감소 -> 1차 대조 시 모순 없이 total=6 반영 및 매도 커서(4주) 기록!
+    h.state.rows = [
+      {
+        odno: '0008401',
+        ord_gno_brno: '01234',
+        ord_dt: DAY2_YMD,
+        ord_tmd: '100000',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '6',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '4',
+        tot_ccld_amt: '280000',
+        rmn_qty: '2',
+        cncl_yn: 'N',
+      },
+    ];
+    h.state.positions[0]!.hldg_qty = '6';
+    h.state.positions[0]!.ord_psbl_qty = '4';
+
+    await h.broker.refresh(true);
+    assert.equal(h.store.isExecutionContradictionBuyHalted(fp), false);
+    assert.equal(h.store.symbolPositionOwners(fp, '005930').total, 6);
+
+    // 3) 정상 증분 매도 확인: 같은 주문(#0008401)에서 2주가 추가 체결(4 -> 6주)되어 실보유가 4주가 되면 미반영 증분(2주)만 정확히 차감되어 정상 통과!
+    h.state.rows[0]!.tot_ccld_qty = '6';
+    h.state.rows[0]!.tot_ccld_amt = '420000';
+    h.state.rows[0]!.rmn_qty = '0';
+    h.state.positions[0]!.hldg_qty = '4';
+    h.state.positions[0]!.ord_psbl_qty = '4';
+
+    await h.broker.refresh(true);
+    assert.equal(h.store.isExecutionContradictionBuyHalted(fp), false);
+    assert.equal(h.store.symbolPositionOwners(fp, '005930').total, 4);
+
+    // 4) 핵심 회귀(m5): 이미 당일 6주 매도가 모두 반영된 직후(owners.total = 4), 추가 매도 체결은 0건인데 브로커 실보유가 3주로 감소!
+    // 만약 당일 매도(6주)를 이중 차감하면 4 - 6 = -2 <= 3이 되어 모순을 놓치겠지만, 커서 기반 미반영 매도는 0주이므로 4 - 0 > 3 모순을 즉시 탐지해야 함!
+    h.state.positions[0]!.hldg_qty = '3';
+    h.state.positions[0]!.ord_psbl_qty = '3';
+
+    await h.broker.refresh(true);
+    assert.equal(
+      h.store.isExecutionContradictionBuyHalted(fp),
+      true,
+      '당일 기반영 매도가 이중 차감되지 않아 SUM(owners)=4 > held=3 모순이 즉시 탐지되어야 한다',
+    );
+    assert.match(
+      h.store.executionContradictionBuyHalt(fp)?.reason ?? '',
+      /포지션 소유자 합계 초과\(005930\)/,
+    );
+  } finally {
+    h.store.close();
+  }
+});
+
+test('15. [R2 n2·n3] clearExecutionBuyHalt 타 계좌 레거시 NULL 가드 비삭제 격리, acknowledge 감사 before=unacknowledged 기록, pending_match->unacknowledged 승격과 재잠금 분리', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(TEST_NOW_ISO) });
+  const h = createPhase1bHarness();
+  const fpA = h.kis.accountFingerprint();
+
+  try {
+    // 1) n2: 타 계좌의 레거시(account_fingerprint IS NULL) paper_contradiction_guard 행 주입 후 fpA 잠금 해제 시 보존되는지 검증
+    const rawDb = (h.store as unknown as { db: DatabaseSync }).db;
+    rawDb
+      .prepare(
+        'INSERT INTO paper_contradiction_guard (request_id, signature, updated_at, account_fingerprint) VALUES (?, ?, ?, NULL)',
+      )
+      .run('other-account-legacy-req', '["legacy_sig"]', TEST_NOW_ISO);
+
+    h.store.latchExecutionContradictionBuyHaltInTx({
+      accountFingerprint: fpA,
+      reason: '계좌 A 모순 잠금',
+      tradeDate: DAY2_YMD,
+      brokerId: '9999',
+      requestId: 'fpA-own-req',
+      nowIso: TEST_NOW_ISO,
+    });
+    rawDb
+      .prepare(
+        'INSERT INTO paper_contradiction_guard (request_id, signature, updated_at, account_fingerprint) VALUES (?, ?, ?, NULL)',
+      )
+      .run('fpA-own-req', '["fpA_legacy_sig"]', TEST_NOW_ISO);
+
+    const cleared = await h.broker.clearExecutionBuyHalt({ reason: '계좌 A 단독 해제' });
+    assert.equal(cleared.cleared, true);
+
+    const otherGuardStillExists = rawDb
+      .prepare('SELECT 1 FROM paper_contradiction_guard WHERE request_id = ?')
+      .get('other-account-legacy-req');
+    const ownLegacyGuardDeleted = rawDb
+      .prepare('SELECT 1 FROM paper_contradiction_guard WHERE request_id = ?')
+      .get('fpA-own-req');
+    assert.ok(otherGuardStillExists, '타 계좌의 레거시 NULL 서명 가드는 삭제되면 안 된다');
+    assert.equal(ownLegacyGuardDeleted, undefined, '현재 계좌 잠금의 requestId 가드는 정상 초기화되어야 한다');
+
+    // 2) n3: pending_match -> unacknowledged 승격 이벤트가 재잠금(relocked)과 명확히 분리되고, acknowledge 감사 before='unacknowledged'가 기록되는지 검증
+    const tempUnknown = randomUUID();
+    h.store.savePaper({
+      requestId: tempUnknown,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: TEST_NOW_ISO,
+      tradeDate: DAY2_YMD,
+      status: 'unknown',
+      filled: 0,
+      remaining: 2,
+      message: '일시 불명',
+    });
+    h.state.rows = [
+      {
+        odno: '0008501',
+        ord_gno_brno: '01234',
+        ord_dt: DAY2_YMD,
+        ord_tmd: '100505',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '2',
+        ord_unpr: '70000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '70000',
+        rmn_qty: '1',
+        cncl_yn: 'N',
+      },
+    ];
+    await h.broker.refresh(true);
+    assert.equal(h.store.foreignOrders(fpA)[0]!.status, 'pending_match');
+
+    // 로컬 unknown 주문이 미전송 거부(다른 원인으로 정리)되어 더 이상 겹치지 않게 되면 다음 대조에서 pending_match -> unacknowledged 승격!
+    h.store.savePaper({
+      requestId: tempUnknown,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: TEST_NOW_ISO,
+      tradeDate: DAY2_YMD,
+      status: 'rejected',
+      notSent: true,
+      filled: 0,
+      remaining: 0,
+      message: '미전송 종결',
+    });
+    await h.broker.refresh(true);
+
+    const promotedFo = h.store.foreignOrders(fpA)[0]!;
+    assert.equal(promotedFo.status, 'unacknowledged');
+    assert.equal(
+      h.store.events().some((e) => e.title === '유예 외부 브로커 주문 미확인 확정'),
+      true,
+      'pending_match 승격은 재잠금(추가 체결)이 아닌 유예 미확인 확정 제목으로 기록되어야 한다',
+    );
+    assert.equal(
+      h.store.events().some((e) => e.title.includes('추가 체결 감지(재잠금)')),
+      false,
+    );
+
+    const promoteAudit = h.store
+      .paperAudit(promotedFo.id)
+      .find((a) => a.action === 'foreign_order');
+    assert.equal(promoteAudit?.before, 'pending_match');
+
+    // 개별 확인 해제 시 before === 'unacknowledged' 기록 및 감사 타임라인 파서 호환 검증
+    await h.broker.acknowledgeForeignOrders({
+      ids: [promotedFo.id],
+      snapshotDigest: h.store.foreignOrdersDigest(fpA),
+      reason: '유예 승격 외부 주문 수동 확인',
+    });
+    const rawAudits = h.store.paperAudit(promotedFo.id);
+    const ackAudit = rawAudits.find((a) => a.action === 'foreign-order-acknowledge');
+    assert.equal(ackAudit?.before, 'unacknowledged');
+
+    const projected = projectAuditTimeline(rawAudits, promotedFo.id);
+    const uiParsed = parseAuditTimelineStrict(projected);
+    assert.equal(uiParsed.ok, true);
+    if (uiParsed.ok) {
+      const ackUi = uiParsed.entries.find((e) => e.action === 'foreign-order-acknowledge');
+      assert.equal(ackUi?.beforeLabel, '미확인 외부 주문');
+    }
+  } finally {
+    h.store.close();
   }
 });

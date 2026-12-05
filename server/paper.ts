@@ -160,24 +160,37 @@ export function brokerOrderCompositeKey(row: Pick<BrokerOrder, 'date' | 'organiz
   return `${row.date}:${normalizeId(row.organization ?? '')}:${normalizeId(row.brokerId)}`;
 }
 
+export type ForeignOrderAlertReason = 'new' | 'relocked' | 'promoted_from_pending';
+
 /**
  * 로컬 원장 전체(`paper_orders` + `paper_orders_archive`)와 브로커 주문 목록을 대조하여,
  * 직접 주문번호 일치 행뿐만 아니라 `originalBrokerId`(`orgn_odno`) 정정·취소 연쇄로 이어진 하위 주문 행까지
  * 루트 로컬 주문(`PaperOrder`)으로 귀속시킨 맵(`compositeKey -> PaperOrder`)을 반환한다.
+ * - `organization`이 가용한 주문은 `(date, code, normOrg, normBrokerId)` 조직 포함 키로 격리 매칭하며,
+ *   `organization`이 누락된 레거시 루트 로컬 주문에 한해서만 조직 미지정 폴백 키를 허용한다(`n4`).
  */
 export function resolveLocalLinkedBrokerOrderMap(
   allLocalOrders: readonly PaperOrder[],
   brokerOrders: readonly BrokerOrder[],
 ): Map<string, PaperOrder> {
   const linkedByComposite = new Map<string, PaperOrder>();
-  const linkedByDateCodeBrokerId = new Map<string, PaperOrder>();
+  const linkedByDateCodeOrgBrokerId = new Map<string, PaperOrder>();
+  const linkedByDateCodeBrokerIdLegacyFallback = new Map<string, PaperOrder>();
 
   for (const local of allLocalOrders) {
     if (!local.brokerId || local.brokerId.trim().length === 0) continue;
-    linkedByDateCodeBrokerId.set(
-      `${local.tradeDate}:${local.code}:${normalizeId(local.brokerId)}`,
-      local,
-    );
+    const normBrk = normalizeId(local.brokerId);
+    if (local.organization && local.organization.trim().length > 0) {
+      linkedByDateCodeOrgBrokerId.set(
+        `${local.tradeDate}:${local.code}:${normalizeId(local.organization)}:${normBrk}`,
+        local,
+      );
+    } else {
+      linkedByDateCodeBrokerIdLegacyFallback.set(
+        `${local.tradeDate}:${local.code}:${normBrk}`,
+        local,
+      );
+    }
   }
 
   for (const row of brokerOrders) {
@@ -191,14 +204,14 @@ export function resolveLocalLinkedBrokerOrderMap(
     );
     if (directLocal) {
       linkedByComposite.set(brokerOrderCompositeKey(row), directLocal);
-      linkedByDateCodeBrokerId.set(
-        `${row.date}:${row.code}:${normalizeId(row.brokerId)}`,
+      linkedByDateCodeOrgBrokerId.set(
+        `${row.date}:${row.code}:${normalizeId(row.organization ?? '')}:${normalizeId(row.brokerId)}`,
         directLocal,
       );
     }
   }
 
-  // 정정·취소 다단계 연쇄(odno1 <- odno2 <- odno3) 고정점 순회
+  // 정정·취소 다단계 연쇄(odno1 <- odno2 <- odno3) 고정점 순회(동일 조직 우선, 레거시 무조직 폴백)
   let progressed = true;
   while (progressed) {
     progressed = false;
@@ -206,13 +219,15 @@ export function resolveLocalLinkedBrokerOrderMap(
       const comp = brokerOrderCompositeKey(row);
       if (linkedByComposite.has(comp)) continue;
       if (!row.originalBrokerId || row.originalBrokerId.trim().length === 0) continue;
-      const parentLocal = linkedByDateCodeBrokerId.get(
-        `${row.date}:${row.code}:${normalizeId(row.originalBrokerId)}`,
-      );
+      const rowOrg = normalizeId(row.organization ?? '');
+      const normOrig = normalizeId(row.originalBrokerId);
+      const parentLocal =
+        linkedByDateCodeOrgBrokerId.get(`${row.date}:${row.code}:${rowOrg}:${normOrig}`) ??
+        linkedByDateCodeBrokerIdLegacyFallback.get(`${row.date}:${row.code}:${normOrig}`);
       if (parentLocal) {
         linkedByComposite.set(comp, parentLocal);
-        linkedByDateCodeBrokerId.set(
-          `${row.date}:${row.code}:${normalizeId(row.brokerId)}`,
+        linkedByDateCodeOrgBrokerId.set(
+          `${row.date}:${row.code}:${rowOrg}:${normalizeId(row.brokerId)}`,
           parentLocal,
         );
         progressed = true;
@@ -1027,7 +1042,11 @@ export class PaperBroker {
     contradictedCodes?: ReadonlySet<string>,
   ) => void;
   private autopilotContradictionObserver?: (local: PaperOrder, row: BrokerOrder) => void;
-  private autopilotForeignOrderObserver?: (record: ForeignOrderRecord, relocked: boolean) => void;
+  private autopilotForeignOrderObserver?: (
+    record: ForeignOrderRecord,
+    relocked: boolean,
+    promotedFromPending?: boolean,
+  ) => void;
   private autopilotIsArmedGetter?: () => boolean;
   private latestDayBrokerOrders: { day: string; rows: BrokerOrder[] } | null = null;
   private lastContradictionByRequest = new Map<string, string>();
@@ -1160,7 +1179,11 @@ export class PaperBroker {
     this.autopilotContradictionObserver = observer;
   }
   setAutopilotForeignOrderObserver(
-    observer?: (record: ForeignOrderRecord, relocked: boolean) => void,
+    observer?: (
+      record: ForeignOrderRecord,
+      relocked: boolean,
+      promotedFromPending?: boolean,
+    ) => void,
   ) {
     this.autopilotForeignOrderObserver = observer;
   }
@@ -1234,11 +1257,17 @@ export class PaperBroker {
                 : rec.cumFilledQty > 0
                   ? 'partial'
                   : 'accepted';
+            const prevStatus = ack.previousStatusById[rec.id] ?? 'unacknowledged';
             this.store.appendPaperAudit({
               requestId: rec.id,
               actor: 'local-user',
               action: 'foreign-order-acknowledge',
-              before: 'unknown',
+              before:
+                prevStatus === 'unacknowledged' ||
+                prevStatus === 'pending_match' ||
+                prevStatus === 'acknowledged'
+                  ? prevStatus
+                  : 'unacknowledged',
               after: afterStatus,
               recovery: {
                 evidenceId: parsed.snapshotDigest,
@@ -1541,32 +1570,34 @@ export class PaperBroker {
     const accountFingerprint = this.ledgerAccountFingerprint();
     const todayObservation = byDay.get(day)!;
 
-    // 익일 거래일 전환 외부 주문 점검 대상 과거일 브로커 주문 수집(연속조회 미완료 시 자동 만료 차단)
+    // 익일 거래일 전환 외부 주문 점검 대상 과거일 브로커 주문 수집(rangeQueryFailed와 분리하여 개별 조회 시도 · 실패 시 자동 만료 차단)
     const priorForeignDates = this.kis.configured()
       ? this.store.priorForeignOrderDatesNeedingCheck(accountFingerprint, day)
       : [];
     const priorOrdersByDay = new Map<string, BrokerOrder[]>();
     let priorForeignQueryFailed = false;
-    if (!autopilotRangeMeta.rangeQueryFailed) {
-      for (const priorDate of priorForeignDates) {
-        const cachedDay = byDay.get(priorDate);
-        if (cachedDay) {
-          priorOrdersByDay.set(priorDate, cachedDay.rows);
-          continue;
-        }
-        if (priorDate >= autopilotRangeMeta.coveredFromCompact && autopilotRangeMeta.coveredFromCompact < day) {
-          priorOrdersByDay.set(
-            priorDate,
-            autopilotBrokerOrders.filter((r) => r.date === priorDate),
-          );
-          continue;
-        }
-        try {
-          const priorRows = await this.kis.dailyOrders(priorDate);
-          priorOrdersByDay.set(priorDate, priorRows);
-        } catch {
-          priorForeignQueryFailed = true;
-        }
+    for (const priorDate of priorForeignDates) {
+      const cachedDay = byDay.get(priorDate);
+      if (cachedDay) {
+        priorOrdersByDay.set(priorDate, cachedDay.rows);
+        continue;
+      }
+      if (
+        !autopilotRangeMeta.rangeQueryFailed &&
+        priorDate >= autopilotRangeMeta.coveredFromCompact &&
+        autopilotRangeMeta.coveredFromCompact < day
+      ) {
+        priorOrdersByDay.set(
+          priorDate,
+          autopilotBrokerOrders.filter((r) => r.date === priorDate),
+        );
+        continue;
+      }
+      try {
+        const priorRows = await this.kis.dailyOrders(priorDate);
+        priorOrdersByDay.set(priorDate, priorRows);
+      } catch {
+        priorForeignQueryFailed = true;
       }
     }
 
@@ -1574,7 +1605,11 @@ export class PaperBroker {
     // m1 보강: 메모리 중복방지 맵(lastContradictionByRequest)과 외부 콜백은 트랜잭션 커밋 성공 직후에만 반영한다.
     const postCommitMemorySignatures: Array<{ key: string; signature: string }> = [];
     const postCommitContradictionObservers: Array<{ local: PaperOrder; row: BrokerOrder }> = [];
-    const postCommitForeignOrderObservers: Array<{ record: ForeignOrderRecord; relocked: boolean }> = [];
+    const postCommitForeignOrderObservers: Array<{
+      record: ForeignOrderRecord;
+      relocked: boolean;
+      promotedFromPending: boolean;
+    }> = [];
     let postCommitExternalInconsistentSig: string | null | undefined = undefined;
     const hasSeenContradictionSig = (key: string, sig: string): boolean =>
       this.lastContradictionByRequest.get(key) === sig ||
@@ -1990,27 +2025,50 @@ export class PaperBroker {
         .paperOrders()
         .filter((loc) => !loc.brokerId && (loc.status === 'sending' || loc.status === 'unknown'));
 
-      const emitForeignOrderAlertInTx = (fo: ForeignOrderRecord, relocked: boolean) => {
+      const emitForeignOrderAlertInTx = (
+        fo: ForeignOrderRecord,
+        alertReason: ForeignOrderAlertReason,
+      ) => {
+        const isRelocked = alertReason === 'relocked';
+        const isPromoted = alertReason === 'promoted_from_pending';
+        const auditBefore = isRelocked
+          ? ('acknowledged' as const)
+          : isPromoted
+            ? ('pending_match' as const)
+            : null;
+        const eventTitle = isRelocked
+          ? '확인된 외부 주문 추가 체결 감지(재잠금)'
+          : isPromoted
+            ? '유예 외부 브로커 주문 미확인 확정'
+            : '미확인 외부 브로커 주문 감지';
+        const eventDetail = isRelocked
+          ? `개별 확인 해제했던 외부 주문(${fo.code} #${fo.brokerId})에 추가 체결(누적 ${fo.cumFilledQty}주)이 감지되어 자동 경로 신규 매수를 재차단했습니다.`
+          : isPromoted
+            ? `복구 매칭 유예(pending_match) 중이던 브로커 주문(${fo.code} ${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 로컬 주문과 연결되지 않아 미확인 외부 주문으로 확정하고 자동 경로 신규 매수를 차단했습니다.`
+            : `로컬 원장에 없는 외부 브로커 주문(${fo.code} ${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 감지되어 자동 경로 신규 매수를 차단했습니다.`;
+
         this.store.appendPaperAudit({
           requestId: fo.id,
           actor: 'system',
           action: 'foreign_order',
-          before: relocked ? 'accepted' : null,
+          before: auditBefore,
           after: 'unknown',
           evidence: { ...evidence(fo.tradeDate, orders, connection), observedAt: todayObservation.observedAt },
         });
         this.store.update((state) =>
           record(
             state,
-            relocked ? '확인된 외부 주문 추가 체결 감지(재잠금)' : '미확인 외부 브로커 주문 감지',
-            relocked
-              ? `개별 확인 해제했던 외부 주문(${fo.code} #${fo.brokerId})에 추가 체결(누적 ${fo.cumFilledQty}주)이 감지되어 자동 경로 신규 매수를 재차단했습니다.`
-              : `로컬 원장에 없는 외부 브로커 주문(${fo.code} ${fo.side === 'buy' ? '매수' : '매도'} ${fo.qty}주, #${fo.brokerId})이 감지되어 자동 경로 신규 매수를 차단했습니다.`,
+            eventTitle,
+            eventDetail,
             'error',
             { environment: 'kis-paper', target: 'orders' },
           ),
         );
-        postCommitForeignOrderObservers.push({ record: fo, relocked });
+        postCommitForeignOrderObservers.push({
+          record: fo,
+          relocked: isRelocked,
+          promotedFromPending: isPromoted,
+        });
       };
 
       // 1) 로컬 원장(또는 orgn_odno 정정·취소 하위 행)에 귀속된 브로커 행: pending_match 즉시 해소 + 정정·취소 하위 체결 귀속 기록
@@ -2047,14 +2105,15 @@ export class PaperBroker {
         }
       }
 
-      // 2) 로컬 원장과 연결되지 않은 외부 브로커 주문: foreign_orders 양방향 대조 기록 + broker_executions 외부 체결 기록
+      // 2) 로컬 원장과 연결되지 않은 당일 외부 브로커 주문:
+      // M1 보강: 오늘자 initialTodayOrders는 완전 조회된 스냅샷이므로 과거 구간 조회 실패(rangeQueryFailed)와 분리해 항상 판정·재잠금한다!
       for (const extRow of orders) {
         if (localLinkedMap.has(brokerOrderCompositeKey(extRow))) continue;
         const isPendingMatch = overlapsUnresolvedNumberlessLocalOrder(
           extRow,
           unresolvedNumberlessLocals,
         );
-        if (this.kis.configured() && !autopilotRangeMeta.rangeQueryFailed && !extRow.quantityInconsistent) {
+        if (this.kis.configured() && !extRow.quantityInconsistent) {
           const foRes = this.store.upsertForeignOrderObservationInTx({
             accountFingerprint,
             row: extRow,
@@ -2062,7 +2121,14 @@ export class PaperBroker {
             observedAt: todayObservation.observedAt,
           });
           if (foRes.newlyUnacknowledged) {
-            emitForeignOrderAlertInTx(foRes.record, foRes.relockedFromAcknowledged);
+            emitForeignOrderAlertInTx(
+              foRes.record,
+              foRes.relockedFromAcknowledged
+                ? 'relocked'
+                : foRes.promotedFromPending
+                  ? 'promoted_from_pending'
+                  : 'new',
+            );
           }
         }
         if (isPendingMatch || extRow.quantityInconsistent) {
@@ -2176,6 +2242,7 @@ export class PaperBroker {
         this.store.syncPositionOwnersWithBalanceInTx({
           accountFingerprint,
           heldPositions: connection.balance.positions,
+          brokerOrders: autopilotBrokerOrders,
           contradictedCodes: contradictedOwnerCodes,
           seedUntrackedHoldings: Boolean(this.autopilotBalanceObserver),
           nowIso: todayObservation.observedAt,
@@ -2186,11 +2253,11 @@ export class PaperBroker {
       this.debugReconcileStepHook?.('after_autopilot_positions');
 
       // 4) 익일 거래일 전환 외부 주문 점검: 체결 0건 + 시초 계좌·포지션·미결 대조 100% 통과 시에만 expired_zero_fill 자동 복귀
+      // (과거일 일부 조회 실패 시 canAutoExpire=false로 자동 만료는 차단하되, 조회된 날짜의 추가 체결 재잠금은 즉시 반영)
       if (
         this.kis.configured() &&
-        !autopilotRangeMeta.rangeQueryFailed &&
-        !priorForeignQueryFailed &&
-        priorForeignDates.length > 0
+        priorForeignDates.length > 0 &&
+        (!priorForeignQueryFailed || priorOrdersByDay.size > 0)
       ) {
         const hasUnresolvedLocal = this.store
           .paperOrders()
@@ -2198,6 +2265,8 @@ export class PaperBroker {
         const hasInconsistentToday = orders.some((o) => o.quantityInconsistent === true);
         const canAutoExpire =
           balanceReadyForOwners &&
+          !priorForeignQueryFailed &&
+          !autopilotRangeMeta.rangeQueryFailed &&
           !autopilotRangeMeta.hasInconsistentHistoricalRows &&
           !hasInconsistentToday &&
           !hasUnresolvedLocal &&
@@ -2211,7 +2280,10 @@ export class PaperBroker {
           observedAt: todayObservation.observedAt,
         });
         for (const relockedRec of priorRes.relockedRecords) {
-          emitForeignOrderAlertInTx(relockedRec, relockedRec.cumFilledQty > 0);
+          emitForeignOrderAlertInTx(relockedRec, 'relocked');
+        }
+        for (const promotedRec of priorRes.promotedRecords) {
+          emitForeignOrderAlertInTx(promotedRec, 'promoted_from_pending');
         }
       }
 
@@ -2256,7 +2328,11 @@ export class PaperBroker {
       this.autopilotContradictionObserver?.(cb.local, cb.row);
     }
     for (const foItem of postCommitForeignOrderObservers) {
-      this.autopilotForeignOrderObserver?.(foItem.record, foItem.relocked);
+      this.autopilotForeignOrderObserver?.(
+        foItem.record,
+        foItem.relocked,
+        foItem.promotedFromPending,
+      );
     }
 
     const inconsistentBrokerOrders = orders
@@ -2273,6 +2349,7 @@ export class PaperBroker {
       brokerOrders: orders,
       autopilotBrokerOrders,
       autopilotRangeMeta,
+      priorForeignQueryFailed,
       orders: this.store.paperOrders(),
     };
   }
@@ -2577,6 +2654,7 @@ export class PaperBroker {
             this.store.syncPositionOwnersWithBalanceInTx({
               accountFingerprint,
               heldPositions: connection.balance.positions,
+              brokerOrders: evidenceRows,
               seedUntrackedHoldings: Boolean(this.autopilotBalanceObserver),
               nowIso: observation.observedAt,
             });
@@ -2942,24 +3020,32 @@ export class PaperBroker {
         return existing;
       }
       const isAutomatedOrder = Boolean(autopilot || morning || strategy || this.contract);
+      /**
+       * 계좌 신규 매수 Fail-Closed 게이트:
+       * - 체결·소유자 모순(`executionBuyHalt`): 모든 매수 차단
+       * - 미확인 외부 주문(`foreign_order`) 및 미해소 격리 수량(`probation`, `m2`):
+       *   `autopilot`·`morning`·`strategy`·`contract` 전 자동 매수 경로 일관 차단(수동 매수 제외 · 보호매도 허용).
+       *   (`probation`의 프로덕션 생성 경로인 `paper_probation` 실행기는 Phase 2 `#346`에서 연결된다.)
+       */
       const assertBuyGates = () => {
         if (input.side !== 'buy') return;
-        if (this.kis.configured()) {
-          const fp = this.kis.accountFingerprint();
-          if (this.store.isExecutionContradictionBuyHalted(fp)) {
-            throw new KisNotSent(
-              '체결 원장 누적·차분 모순(reconcile_contradiction)이 감지되어 계좌 신규 매수가 Fail-Closed 차단되었습니다.',
-            );
-          }
-          if (isAutomatedOrder && this.store.hasUnacknowledgedForeignOrders(fp)) {
-            throw new KisNotSent(
-              '미확인 외부 브로커 주문(foreign_order)이 존재하여 자동 경로 신규 매수가 Fail-Closed 차단되었습니다.',
-            );
-          }
-        }
-        if (autopilot && this.store.hasUnresolvedProbationPositions(autopilot.account)) {
+        const gateAccount = this.kis.configured()
+          ? this.kis.accountFingerprint()
+          : (autopilot?.account ?? morning?.account ?? this.contract?.accountFingerprint ?? null);
+        if (!gateAccount) return;
+        if (this.store.isExecutionContradictionBuyHalted(gateAccount)) {
           throw new KisNotSent(
-            '계좌에 미해소 격리(probation) 보유 수량이 존재하여 자율 신규 매수를 차단했습니다.',
+            '체결 원장 누적·차분 모순(reconcile_contradiction)이 감지되어 계좌 신규 매수가 Fail-Closed 차단되었습니다.',
+          );
+        }
+        if (isAutomatedOrder && this.store.hasUnacknowledgedForeignOrders(gateAccount)) {
+          throw new KisNotSent(
+            '미확인 외부 브로커 주문(foreign_order)이 존재하여 자동 경로 신규 매수가 Fail-Closed 차단되었습니다.',
+          );
+        }
+        if (isAutomatedOrder && this.store.hasUnresolvedProbationPositions(gateAccount)) {
+          throw new KisNotSent(
+            '계좌에 미해소 격리(probation) 보유 수량이 존재하여 자동 경로 신규 매수가 Fail-Closed 차단되었습니다.',
           );
         }
       };
@@ -3059,8 +3145,23 @@ export class PaperBroker {
         throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
       }
       if (this.approval && this.store.read().risk.halted) throw new Error('신규 주문 정지 상태입니다.');
-      const { connection, brokerOrders } = await runPreflightStep('balance', () => this.refreshInsideQueue(true)); const balance = connection.balance!;
+      const {
+        connection,
+        brokerOrders,
+        autopilotRangeMeta,
+        priorForeignQueryFailed,
+      } = await runPreflightStep('balance', () => this.refreshInsideQueue(true));
+      const balance = connection.balance!;
       assertBuyGates();
+      if (
+        input.side === 'buy' &&
+        isAutomatedOrder &&
+        (autopilotRangeMeta.rangeQueryFailed || priorForeignQueryFailed)
+      ) {
+        throw new KisNotSent(
+          '과거 구간 브로커 체결·외부 주문 조회가 미완료되어 자동 경로 신규 매수를 Fail-Closed 차단했습니다.',
+        );
+      }
       if (autopilot && this.store.read().risk.halted) {
         autopilot.onRiskHalted?.();
         throw new KisNotSent('신규 주문 정지 상태입니다.');

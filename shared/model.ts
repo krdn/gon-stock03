@@ -47,6 +47,13 @@ export interface ExecutionBuyHaltSummary {
   requestId: string | null;
   lockedAt: string | null;
 }
+/**
+ * 포지션 수량 소유자 구분(`position_owners.owner`).
+ * - `autopilot`: 자율 모의매매(`Paper Autopilot`)가 관리·보호청산할 수 있는 수량
+ * - `manual`: 수동·장전 등 자동 손절에서 제외되는 비관리 수량
+ * - `probation`: 격리 검증 수량 — 프로덕션 실행기(`paper_probation`) 생성 경로는 Phase 2(`#346`)에서 연결되며,
+ *   Phase 1-A(`#349`)에서는 원장 스키마·자동 매도 완전 제외·전 자동 매수 경로 Fail-Closed 차단 계약을 선구축한다.
+ */
 export type PositionOwnerKind = 'autopilot' | 'manual' | 'probation';
 export interface PositionOwnerRecord {
   accountFingerprint: string;
@@ -98,7 +105,12 @@ export type DecisionQuoteUnavailableReason =
 export interface BrokerOrder { originalBrokerId?: string; avgFillPrice?: number; fillAmountProvidedZero?: boolean; fillAmount?: number; rejectedQty?: number; quantityInconsistent?: boolean; orderType?: 'market'; orderTime?: string; brokerId: string; date: string; code: string; name: string; side: 'buy' | 'sell'; qty: number; price: number; filled: number; remaining: number; cancelled: boolean; confirmedCancelQty?: number; organization: string }
 export interface PaperOrder { notSent?: boolean; quotaRefunded?: boolean; resolvedBrokerSignature?: string; fillAmount?: number; confirmedCancelQty?: number; rejectedQty?: number; priceCeiling?: number; orderType?: 'market'; decisionQuotePrice?: number; decisionMidPrice?: number; decisionQuoteSource?: DecisionQuoteSource; decisionQuoteUnavailableReason?: DecisionQuoteUnavailableReason; signalSource?: string; strategy?: { id: string; revision: number; event: string; signalBarDate?: string; signal: 'buy' | 'sell' }; requestId: string; code: string; side: 'buy' | 'sell'; qty: number; price: number; createdAt: string; tradeDate: string; status: 'sending' | 'accepted' | 'unknown' | 'rejected' | 'partial' | 'filled' | 'cancelled'; brokerId?: string; organization?: string; filled: number; remaining: number; message: string }
 export interface PaperEvidence { observedAt: string; tradeDate: string; orders: BrokerOrder[]; balance: { cash: number; totalEquity: number; positions: { code: string; qty: number }[] } }
-export interface PaperAudit { id: string; requestId: string; at: string; actor: 'system' | 'local-user'; action: 'cancel-attempt' | 'cancel-response' | 'sending' | 'response' | 'reconcile' | 'reconcile_contradiction' | 'buy-halt-clear' | 'foreign_order' | 'foreign-order-acknowledge' | 'restart' | 'recovery-inspect' | 'recovery-confirm'; before: PaperOrder['status'] | null; after: PaperOrder['status']; evidence?: PaperEvidence; recovery?: { evidenceId: string; brokerId: string; organization: string; resolution?: 'cancelled' | 'rejected'; reason?: string }; foreignAcknowledge?: { ids: string[]; acknowledgedIds: string[]; snapshotDigest: string; reason: string } }
+export type PaperAuditBeforeStatus =
+  | PaperOrder['status']
+  | 'unacknowledged'
+  | 'pending_match'
+  | 'acknowledged';
+export interface PaperAudit { id: string; requestId: string; at: string; actor: 'system' | 'local-user'; action: 'cancel-attempt' | 'cancel-response' | 'sending' | 'response' | 'reconcile' | 'reconcile_contradiction' | 'buy-halt-clear' | 'foreign_order' | 'foreign-order-acknowledge' | 'restart' | 'recovery-inspect' | 'recovery-confirm'; before: PaperAuditBeforeStatus | null; after: PaperOrder['status']; evidence?: PaperEvidence; recovery?: { evidenceId: string; brokerId: string; organization: string; resolution?: 'cancelled' | 'rejected'; reason?: string }; foreignAcknowledge?: { ids: string[]; acknowledgedIds: string[]; snapshotDigest: string; reason: string } }
 export const won = (value: number) => Math.round(value).toLocaleString('ko-KR');
 export const equity = (state: State) => state.cash + state.positions.reduce((total, p) => total + p.qty * (state.instruments.find(s => s.code === p.code)?.price ?? p.average), 0);
 export const orderStatus = { pending: '접수 · 미체결', filled: '체결', cancelled: '취소' };

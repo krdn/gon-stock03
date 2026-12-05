@@ -1062,6 +1062,9 @@ function statusLabelFor(status: string | null | undefined): string {
   if (status in PAPER_ORDER_STATUS_LABELS) {
     return PAPER_ORDER_STATUS_LABELS[status as PaperOrder['status']];
   }
+  if (status === 'unacknowledged') return '미확인 외부 주문';
+  if (status === 'pending_match') return '복구 매칭 유예';
+  if (status === 'acknowledged') return '외부 주문 확인됨';
   return '미확인';
 }
 

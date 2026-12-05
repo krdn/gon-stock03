@@ -57,6 +57,16 @@ export const PAPER_STATUS_LABELS: Record<LedgerOrder['status'], string> = {
   cancelled: '취소',
 };
 
+export const PAPER_AUDIT_BEFORE_STATUS_LABELS: Record<
+  NonNullable<AuditTimelineEntry['before']>,
+  string
+> = {
+  ...PAPER_STATUS_LABELS,
+  unacknowledged: '미확인 외부 주문',
+  pending_match: '복구 매칭 유예',
+  acknowledged: '외부 주문 확인됨',
+};
+
 export const AUDIT_ACTOR_LABELS: Record<AuditTimelineEntry['actor'], string> = {
   system: '시스템',
   'local-user': '로컬 사용자',
@@ -897,7 +907,7 @@ export function parseAuditTimelineStrict(raw: unknown): StrictAuditTimelineResul
     actorLabel: AUDIT_ACTOR_LABELS[item.actor],
     action: item.action,
     actionLabel: AUDIT_ACTION_LABELS[item.action],
-    beforeLabel: item.before === null ? '초기' : PAPER_STATUS_LABELS[item.before],
+    beforeLabel: item.before === null ? '초기' : PAPER_AUDIT_BEFORE_STATUS_LABELS[item.before],
     afterLabel: PAPER_STATUS_LABELS[item.after],
     observedAtKst: item.observedAt ? formatKstDateTime(item.observedAt, '시각 미확인') : null,
     tradeDateFormatted: item.tradeDate ? formatTradeDate(item.tradeDate) : null,
