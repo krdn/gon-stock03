@@ -58,6 +58,8 @@ const BASE = 'https://openapivts.koreainvestment.com:29443';
 export const PAPER_KIS_REST_ORIGIN = BASE;
 export const APPROVAL_COOLDOWN_MS = 60_000;
 export const APPROVAL_DAILY_LIMIT = 20;
+/** `VTTC0081R` 일별 주문·체결 연속조회 최대 페이지 상한(초과 시 불완전 조회로 즉시 실패 처리). */
+export const MAX_DAILY_ORDER_PAGES = 50;
 
 /**
  * KIS REST 요청 URL이 공식 모의투자(VTS) 도메인 또는 명시적 로컬 루프백(`127.0.0.1`·`localhost`)인지 검증한다.
@@ -825,6 +827,18 @@ export class KisClient {
     return rows;
   }
   /**
+   * 외부 네트워크 호출 없이 인메모리 캐시에 신선한(`maxAgeMs` 이내) 호가창 스냅샷이 있으면 복제본을 반환한다.
+   */
+  peekFreshOrderbook(code: string, maxAgeMs = 2_000): KisOrderbook | undefined {
+    const parsed = codeSchema.safeParse(code);
+    if (!parsed.success) return undefined;
+    const cached = this.orderbooks.get(parsed.data);
+    if (!cached) return undefined;
+    const age = this.now() - Date.parse(cached.observedAt);
+    if (!Number.isFinite(age) || age < -500 || age > maxAgeMs) return undefined;
+    return structuredClone(cached);
+  }
+  /**
    * KIS 국내주식 10단계 호가·잔량 및 예상체결가를 읽기 전용으로 조회한다 (기본 3초 TTL · fresh=true 시 캐시·합류 우회).
    */
   async orderbook(code: string, fresh = false): Promise<KisOrderbook> {
@@ -1027,69 +1041,121 @@ export class KisClient {
     if (!parsed.success) throw new Error('KIS 미수 없는 주문 가능 수량을 확인하지 못했습니다.');
     return { qty: parsed.data.output.nrcvb_buy_qty, cash: Math.min(parsed.data.output.nrcvb_buy_amt, parsed.data.output.ord_psbl_cash) };
   }
+  /**
+   * KIS 모의투자 일별 주문·체결 내역(`VTTC0081R`)을 연속조회(`tr_cont` `'M'`/`'F'`, `ctx_area_fk100`/`ctx_area_nk100`) 끝까지 순회하여 반환한다.
+   * - 정정·취소 원주문번호(`orgn_odno` → `originalBrokerId`, 빈 문자열·`0000000000` 제외) 및 평균체결가(`avg_prvs` → `avgFillPrice`)를 안전 파싱한다.
+   * - 중간 페이지 오류, 커서 누락·반복, 비정상 `tr_cont`, 페이지 상한(`MAX_DAILY_ORDER_PAGES = 50`) 도달 시 즉시 예외를 던져 불완전 조회 결과가 원장에 반영되지 않게 차단한다.
+   */
   async dailyOrders(date = koreaDate(), endDate = date): Promise<BrokerOrder[]> {
     marketDate.parse(date);
     marketDate.parse(endDate);
     if (date > endDate) {
       throw new Error('KIS 주문 조회 시작일이 종료일보다 늦습니다.');
     }
-    let fk = '', nk = ''; const seen = new Set<string>(); const rows: BrokerOrder[] = [];
-    for (let page = 0; page < 50; page++) {
-      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: endDate, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '');
-      const parseOptionalNonNegSafeInt = (
-        raw: unknown,
-      ): { provided: boolean; valid: boolean; value?: number } => {
-        if (raw === undefined || raw === null) {
+    const parseOptionalNonNegSafeInt = (
+      raw: unknown,
+    ): { provided: boolean; valid: boolean; value?: number } => {
+      if (raw === undefined || raw === null) {
+        return { provided: false, valid: true, value: undefined };
+      }
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed === '') {
           return { provided: false, valid: true, value: undefined };
         }
-        if (typeof raw === 'string') {
-          const trimmed = raw.trim();
-          if (trimmed === '') {
-            return { provided: false, valid: true, value: undefined };
-          }
-          if (/^\d+$/.test(trimmed)) {
-            const num = Number(trimmed);
-            return Number.isSafeInteger(num) && num >= 0
-              ? { provided: true, valid: true, value: num }
-              : { provided: true, valid: false };
-          }
-          return { provided: true, valid: false };
-        }
-        if (typeof raw === 'number') {
-          return Number.isSafeInteger(raw) && raw >= 0
-            ? { provided: true, valid: true, value: raw }
+        if (/^\d+$/.test(trimmed)) {
+          const num = Number(trimmed);
+          return Number.isSafeInteger(num) && num >= 0
+            ? { provided: true, valid: true, value: num }
             : { provided: true, valid: false };
         }
         return { provided: true, valid: false };
-      };
-      const parseRequiredSafeInt = (
-        raw: unknown,
-        min: number,
-      ): { valid: boolean; value: number } => {
-        if (typeof raw === 'string') {
-          const trimmed = raw.trim();
-          if (/^\d+$/.test(trimmed)) {
-            const num = Number(trimmed);
-            if (Number.isSafeInteger(num) && num >= min) {
-              return { valid: true, value: num };
-            }
+      }
+      if (typeof raw === 'number') {
+        return Number.isSafeInteger(raw) && raw >= 0
+          ? { provided: true, valid: true, value: raw }
+          : { provided: true, valid: false };
+      }
+      return { provided: true, valid: false };
+    };
+    const parseRequiredSafeInt = (
+      raw: unknown,
+      min: number,
+    ): { valid: boolean; value: number } => {
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (/^\d+$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (Number.isSafeInteger(num) && num >= min) {
+            return { valid: true, value: num };
           }
-          return { valid: false, value: 0 };
-        }
-        if (typeof raw === 'number') {
-          if (Number.isSafeInteger(raw) && raw >= min) {
-            return { valid: true, value: raw };
-          }
-          return { valid: false, value: 0 };
         }
         return { valid: false, value: 0 };
-      };
+      }
+      if (typeof raw === 'number') {
+        if (Number.isSafeInteger(raw) && raw >= min) {
+          return { valid: true, value: raw };
+        }
+        return { valid: false, value: 0 };
+      }
+      return { valid: false, value: 0 };
+    };
+    const parseOptionalOriginalBrokerId = (
+      raw: unknown,
+    ): { valid: boolean; value?: string } => {
+      if (raw === undefined || raw === null) {
+        return { valid: true, value: undefined };
+      }
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed === '' || /^0+$/.test(trimmed)) {
+          return { valid: true, value: undefined };
+        }
+        if (/^\d{1,10}$/.test(trimmed) && Number(trimmed) > 0) {
+          return { valid: true, value: trimmed.replace(/^0+(?=\d)/, '') };
+        }
+        return { valid: false, value: undefined };
+      }
+      return { valid: false, value: undefined };
+    };
+    const parseOptionalPositiveAvgPrice = (
+      raw: unknown,
+    ): { valid: boolean; value?: number } => {
+      if (raw === undefined || raw === null) {
+        return { valid: true, value: undefined };
+      }
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed === '' || /^0+(?:\.0+)?$/.test(trimmed)) {
+          return { valid: true, value: undefined };
+        }
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          return Number.isFinite(num) && num > 0
+            ? { valid: true, value: num }
+            : { valid: false, value: undefined };
+        }
+        return { valid: false, value: undefined };
+      }
+      if (typeof raw === 'number') {
+        if (raw === 0) return { valid: true, value: undefined };
+        return Number.isFinite(raw) && raw > 0
+          ? { valid: true, value: raw }
+          : { valid: false, value: undefined };
+      }
+      return { valid: false, value: undefined };
+    };
+
+    let fk = '', nk = ''; const seen = new Set<string>(); const rows: BrokerOrder[] = [];
+    for (let page = 0; page < MAX_DAILY_ORDER_PAGES; page++) {
+      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: endDate, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '');
       const parsed = z
         .object({
           rt_cd: z.literal('0'),
           output1: z.array(
             z.object({
               odno: brokerId,
+              orgn_odno: z.unknown().optional(),
               ord_dt: marketDate,
               ord_tmd: z.unknown().optional(),
               pdno: z.string().regex(/^\d{6}$/),
@@ -1100,6 +1166,7 @@ export class KisClient {
               ord_dvsn_cd: z.string().optional(),
               tot_ccld_qty: z.unknown(),
               tot_ccld_amt: z.unknown().optional(),
+              avg_prvs: z.unknown().optional(),
               rmn_qty: z.unknown(),
               cncl_yn: z.enum(['Y', 'N']),
               cncl_cfrm_qty: z.unknown().optional(),
@@ -1111,7 +1178,7 @@ export class KisClient {
           ctx_area_nk100: z.string().optional(),
         })
         .safeParse(data);
-      if (!parsed.success) throw new Error('KIS 주문 조회 응답 계약이 일치하지 않습니다.');
+      if (!parsed.success) throw new KisFailure('KIS 주문 조회 응답 계약이 일치하지 않습니다.', 'contract');
       for (const o of parsed.data.output1) {
         if (
           rows.some(
@@ -1121,7 +1188,7 @@ export class KisClient {
               row.brokerId.replace(/^0+(?=\d)/, '') === o.odno.replace(/^0+(?=\d)/, ''),
           )
         ) {
-          throw new Error('KIS 주문 조회에 중복 주문번호가 있습니다.');
+          throw new KisFailure('KIS 주문 조회에 중복 주문번호가 있습니다.', 'contract');
         }
         const ordQtyParsed = parseRequiredSafeInt(o.ord_qty, 1);
         const ordUnprParsed = parseRequiredSafeInt(o.ord_unpr, 0);
@@ -1138,11 +1205,23 @@ export class KisClient {
         const cancelParsed = parseOptionalNonNegSafeInt(o.cncl_cfrm_qty);
         const rejParsed = parseOptionalNonNegSafeInt(o.rjct_qty);
         const fillAmtParsed = parseOptionalNonNegSafeInt(o.tot_ccld_amt);
+        const orgnParsed = parseOptionalOriginalBrokerId(o.orgn_odno);
+        const avgPrvsParsed = parseOptionalPositiveAvgPrice(o.avg_prvs);
 
-        const malformedExtraField = !cancelParsed.valid || !rejParsed.valid || !fillAmtParsed.valid;
+        const malformedExtraField =
+          !cancelParsed.valid ||
+          !rejParsed.valid ||
+          !fillAmtParsed.valid ||
+          !orgnParsed.valid ||
+          !avgPrvsParsed.valid;
         const cancelQty = cancelParsed.valid ? cancelParsed.value : undefined;
         const rejQty = rejParsed.valid ? rejParsed.value : undefined;
         const rawFillAmt = fillAmtParsed.valid ? fillAmtParsed.value : undefined;
+        const originalBrokerId = orgnParsed.valid ? orgnParsed.value : undefined;
+        const avgFillPrice =
+          !malformedRequiredField && avgPrvsParsed.valid && avgPrvsParsed.value !== undefined && safeFilled > 0
+            ? avgPrvsParsed.value
+            : undefined;
 
         const baseQtyOverflow = !malformedRequiredField && safeFilled + safeRemaining > safeOrdQty;
         const sumWithExtras = safeFilled + (cancelQty ?? 0) + (rejQty ?? 0) + safeRemaining;
@@ -1156,6 +1235,12 @@ export class KisClient {
             (((cancelQty ?? 0) > 0 || (rejQty ?? 0) > 0) && sumWithExtras !== safeOrdQty));
         const zeroFillWithAmount =
           !malformedRequiredField && safeFilled === 0 && rawFillAmt !== undefined && rawFillAmt > 0;
+        const fillAmountProvidedZero =
+          !malformedRequiredField &&
+          fillAmtParsed.provided &&
+          fillAmtParsed.valid &&
+          rawFillAmt === 0 &&
+          safeFilled > 0;
         const quantityInconsistent =
           malformedRequiredField ||
           malformedExtraField ||
@@ -1173,6 +1258,9 @@ export class KisClient {
             ? o.ord_tmd.trim()
             : undefined;
         rows.push({
+          ...(originalBrokerId !== undefined ? { originalBrokerId } : {}),
+          ...(avgFillPrice !== undefined ? { avgFillPrice } : {}),
+          ...(fillAmountProvidedZero ? { fillAmountProvidedZero: true } : {}),
           ...(validFillAmount !== undefined ? { fillAmount: validFillAmount } : {}),
           ...(rejQty !== undefined ? { rejectedQty: rejQty } : {}),
           ...(quantityInconsistent ? { quantityInconsistent: true } : {}),
@@ -1192,13 +1280,17 @@ export class KisClient {
           organization: o.ord_gno_brno,
         });
       }
-      if (!['M', 'F'].includes(response.headers.get('tr_cont') ?? '')) return rows;
+      const rawTrCont = (response.headers.get('tr_cont') ?? '').trim().toUpperCase();
+      if (rawTrCont === '' || rawTrCont === 'D' || rawTrCont === 'E') return rows;
+      if (rawTrCont !== 'M' && rawTrCont !== 'F') {
+        throw new KisFailure('KIS 주문 연속조회 상태 헤더(tr_cont)를 확인할 수 없습니다.', 'contract');
+      }
       fk = parsed.data.ctx_area_fk100?.trim() ?? ''; nk = parsed.data.ctx_area_nk100?.trim() ?? '';
       const cursor = `${fk}|${nk}`;
-      if ((!fk && !nk) || seen.has(cursor)) throw new Error('KIS 주문 연속조회 키가 누락되거나 반복되었습니다.');
+      if ((!fk && !nk) || seen.has(cursor)) throw new KisFailure('KIS 주문 연속조회 키가 누락되거나 반복되었습니다.', 'contract');
       seen.add(cursor);
     }
-    throw new Error('KIS 주문 전체 조회를 마치지 못했습니다.');
+    throw new KisFailure('KIS 주문 전체 조회를 마치지 못했습니다.', 'contract');
   }
   async cancelAll(id: string, organization: string, beforeSend: () => void) {
     brokerId.parse(id); organizationId.parse(organization);

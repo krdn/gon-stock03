@@ -11,7 +11,9 @@
  * - 비계정 센티널 키(`'unconfigured'`, 공백)는 `accountCount`, 대표 계정 선정, 전 테이블 집계에서 일관되게 배제한다.
  * - `paper_orders.body.side`가 `'buy' | 'sell'`이 아니거나 `claim.side`와 불일치하면 `claim.side`로 보충하지 않고
  *   `paper_audit` 매칭 및 지정가 괴리 표본에서 제외한다.
- * - 체결금액(`fillAmount`)은 오직 `paper_audit` 유일 일치(unambiguous) 대조 근거에서만 추출한다.
+ * - 체결금액(`fillAmount`) 및 실현 슬리피지는 `broker_executions` 테이블에 행이 존재하는 주문의 경우
+ *   해당 주문의 최종 누적 스냅샷을 **단일 조회원**으로 사용하며(`paper_audit` 역스캔 혼합 전면 금지),
+ *   `broker_executions` 미존재 구형 레거시 주문에 한해서만 `paper_audit` 유일 일치(unambiguous) 폴백을 유지한다.
  */
 import {
   closeSync,
@@ -28,10 +30,20 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import {
+  aggregateRealizedSlippageSamples,
+  isTouchQuoteSourceForSide,
+  type ExecutionAssetKind,
+  type RealizedSlippageSample,
+} from './execution-slippage.ts';
 
 export const PAPER_FEEDBACK_RECENT_SESSIONS_LIMIT = 14 as const;
 export const PAPER_FEEDBACK_EVENTS_LIMIT = 200 as const;
 export const PAPER_FEEDBACK_SLIPPAGE_STATUS = 'UNAVAILABLE_NO_DECISION_REF_PRICE' as const;
+export type PaperFeedbackSlippageStatus =
+  | 'MEASURED'
+  | 'PARTIALLY_MEASURED'
+  | typeof PAPER_FEEDBACK_SLIPPAGE_STATUS;
 
 const MAIN_HEADER_BYTES = 100; // SQLite DB 헤더 앞 100B (file change counter 24..28B, version-valid-for 92..96B 포함)
 const WAL_HEADER_BYTES = 32;
@@ -95,15 +107,18 @@ export interface PaperFeedbackSummaryDto {
   closeOrderFillRate: number | null;
   unverifiedReconcileDays: number;
 
-  // 2. 체결가-지정가 괴리 (bps, paper_audit 유일 일치 실측 표본 한정)
+  // 2. 체결가-지정가 괴리 (bps, broker_executions 단일 원천 우선 · 구형 주문 paper_audit 유일 일치 폴백)
   avgLimitDeviationBps: number | null;
   limitDeviationSampleCount: number;
   fillAmountCoverageRate: number | null;
 
-  // 3. 신호 기준가 대비 슬리피지 & B군 마찰 비교 (원천 결정가 부재로 정직한 null 고정)
-  realizedSlippageBps: null;
-  slippageStatus: typeof PAPER_FEEDBACK_SLIPPAGE_STATUS;
-  bGroupFrictionComparisonBps: null;
+  // 3. 터치 호가 기준 실현 슬리피지 & 중간가(Mid) 기준 B군 반스프레드 비교 (양수 = 불리/비용)
+  // - realizedSlippageBps: 터치 호가(orderbook_ask1 / orderbook_bid1) 대비 순수 실행 슬리피지(quote_last 혼합 금지).
+  // - bGroupFrictionComparisonBps: decisionMidPrice((ask1+bid1)/2 > 0)가 있는 체결에 한해 중간가 기준 슬리피지에서
+  //   B군 기대 편도 반스프레드(주식 5bps · ETF 2bps)를 차감한 무편향 편차(시장 충격항 및 cost_source='estimated' 수수료·매도세 미포함).
+  realizedSlippageBps: number | null;
+  slippageStatus: PaperFeedbackSlippageStatus;
+  bGroupFrictionComparisonBps: number | null;
 
   // 4. 일별·누적 관측 손익 및 종가 낙폭 (complete 일자 한정, 입출금 미조정 명시)
   daysObserved: number;
@@ -900,7 +915,41 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
       ? db.prepare('SELECT body FROM paper_audit WHERE request_id = ? ORDER BY rowid DESC')
       : null;
 
-    // 1. 주문·체결률 & 2. 체결가-지정가 괴리 (bps, paper_audit 유일 일치 원천 전용)
+    const hasBrokerExecutions = hasTableColumns(db, tables, 'broker_executions', [
+      'id',
+      'account_fingerprint',
+      'request_id',
+      'trade_date',
+      'organization',
+      'broker_id',
+      'code',
+      'side',
+      'asset_kind',
+      'order_type',
+      'order_price',
+      'cum_filled_qty',
+      'cum_filled_amt_won',
+      'decision_quote_price',
+      'decision_quote_source',
+      'observed_at',
+    ]);
+    const hasBrokerExecMidCol =
+      hasBrokerExecutions &&
+      hasTableColumns(db, tables, 'broker_executions', ['decision_mid_price']);
+    const selectLatestExecutionStmt = hasBrokerExecutions
+      ? db.prepare(
+          `SELECT account_fingerprint, trade_date, organization, broker_id, code, side, asset_kind,
+                  order_type, order_price, cum_filled_qty, cum_filled_amt_won,
+                  decision_quote_price, decision_quote_source,
+                  ${hasBrokerExecMidCol ? 'decision_mid_price' : 'NULL AS decision_mid_price'}
+           FROM broker_executions
+           WHERE request_id = ?
+           ORDER BY cum_filled_qty DESC, id DESC
+           LIMIT 1`,
+        )
+      : null;
+
+    // 1. 주문·체결률 & 2. 체결가-지정가 괴리 & 3. 실현 슬리피지·B군 마찰 비교
     let claimsCount = 0;
     let matchedOrdersCount = 0;
     let filledOrdersCount = 0;
@@ -913,6 +962,8 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
     let limitDeviationSampleCount = 0;
     let filledWithPositiveQtyCount = 0;
     let filledWithFillAmountCount = 0;
+    let unmeasuredFilledOrdersCount = 0;
+    const slippageSamples: RealizedSlippageSample[] = [];
 
     if (tables.has('autopilot_claims')) {
       const hasPaperOrders = tables.has('paper_orders');
@@ -995,36 +1046,156 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
 
         if (filled > 0) {
           filledWithPositiveQtyCount += 1;
-          // 운영 쓰기 경로와 동일하게 paper_audit 유일 일치 대조 근거에서만 fillAmount 추출
-          const auditFillAmount =
-            requestId.length > 0 && validConsistentSide !== null
-              ? extractUniqueAuditFillAmount(
-                  selectAuditsStmt,
-                  requestId,
-                  order,
-                  qty,
-                  filled,
-                  orderPrice,
-                  validConsistentSide,
-                )
-              : null;
 
-          if (auditFillAmount !== null && auditFillAmount > 0 && validConsistentSide !== null) {
-            filledWithFillAmountCount += 1;
-            // 시장가(price === 0 또는 orderType === 'market')는 지정가 괴리 표본에서 제외
-            if (orderPrice !== null && orderPrice > 0 && order.orderType !== 'market') {
-              const avgFillPrice = auditFillAmount / filled;
-              if (Number.isFinite(avgFillPrice) && avgFillPrice > 0) {
-                const deviationBps =
-                  validConsistentSide === 'buy'
-                    ? ((avgFillPrice - orderPrice) / orderPrice) * 10_000
-                    : ((orderPrice - avgFillPrice) / orderPrice) * 10_000;
-                if (Number.isFinite(deviationBps)) {
-                  limitDeviationBpsSum += deviationBps;
-                  limitDeviationSampleCount += 1;
+          // broker_executions에 행이 존재하는 주문은 broker_executions 최종 누적 스냅샷만 단일 조회원으로 사용 (paper_audit 역스캔 혼합 금지)
+          const latestExecRow =
+            selectLatestExecutionStmt && requestId.length > 0
+              ? (selectLatestExecutionStmt.get(requestId) as Record<string, unknown> | undefined)
+              : undefined;
+
+          if (latestExecRow !== undefined) {
+            const execAccount =
+              typeof latestExecRow.account_fingerprint === 'string'
+                ? latestExecRow.account_fingerprint
+                : '';
+            const execCode = typeof latestExecRow.code === 'string' ? latestExecRow.code : '';
+            const execSide: 'buy' | 'sell' | null =
+              latestExecRow.side === 'buy' || latestExecRow.side === 'sell'
+                ? latestExecRow.side
+                : null;
+            const execAssetKind: ExecutionAssetKind =
+              latestExecRow.asset_kind === 'etf'
+                ? 'etf'
+                : latestExecRow.asset_kind === 'stock'
+                  ? 'stock'
+                  : 'unknown';
+            const execOrderType =
+              latestExecRow.order_type === 'market'
+                ? 'market'
+                : latestExecRow.order_type === 'limit'
+                  ? 'limit'
+                  : null;
+            const execOrderPrice = toFiniteNumberOrNull(latestExecRow.order_price);
+            const execCumQty =
+              typeof latestExecRow.cum_filled_qty === 'number' &&
+              Number.isSafeInteger(latestExecRow.cum_filled_qty) &&
+              latestExecRow.cum_filled_qty > 0
+                ? latestExecRow.cum_filled_qty
+                : null;
+            const execCumAmt =
+              typeof latestExecRow.cum_filled_amt_won === 'number' &&
+              Number.isSafeInteger(latestExecRow.cum_filled_amt_won) &&
+              latestExecRow.cum_filled_amt_won > 0
+                ? latestExecRow.cum_filled_amt_won
+                : null;
+            const execDecisionPrice =
+              typeof latestExecRow.decision_quote_price === 'number' &&
+              Number.isSafeInteger(latestExecRow.decision_quote_price) &&
+              latestExecRow.decision_quote_price > 0
+                ? latestExecRow.decision_quote_price
+                : null;
+            const execDecisionSource =
+              typeof latestExecRow.decision_quote_source === 'string'
+                ? latestExecRow.decision_quote_source
+                : null;
+            const execDecisionMidPrice =
+              typeof latestExecRow.decision_mid_price === 'number' &&
+              Number.isFinite(latestExecRow.decision_mid_price) &&
+              latestExecRow.decision_mid_price > 0
+                ? latestExecRow.decision_mid_price
+                : typeof order.decisionMidPrice === 'number' &&
+                    Number.isFinite(order.decisionMidPrice) &&
+                    order.decisionMidPrice > 0
+                  ? order.decisionMidPrice
+                  : null;
+
+            const orderCode = typeof order.code === 'string' ? order.code : '';
+            const expectedOrderType = order.orderType === 'market' ? 'market' : 'limit';
+            const isConsistentExecRow =
+              validConsistentSide !== null &&
+              execAccount === targetAccount &&
+              execSide === validConsistentSide &&
+              execCode === orderCode &&
+              execOrderType === expectedOrderType &&
+              execCumQty !== null &&
+              execCumAmt !== null &&
+              execCumQty === filled &&
+              status !== 'unknown';
+
+            if (isConsistentExecRow && execCumQty !== null && execCumAmt !== null && validConsistentSide !== null) {
+              filledWithFillAmountCount += 1;
+
+              if (
+                orderPrice !== null &&
+                orderPrice > 0 &&
+                expectedOrderType === 'limit' &&
+                (execOrderPrice === null || execOrderPrice === orderPrice)
+              ) {
+                const avgFillPrice = execCumAmt / execCumQty;
+                if (Number.isFinite(avgFillPrice) && avgFillPrice > 0) {
+                  const deviationBps =
+                    validConsistentSide === 'buy'
+                      ? ((avgFillPrice - orderPrice) / orderPrice) * 10_000
+                      : ((orderPrice - avgFillPrice) / orderPrice) * 10_000;
+                  if (Number.isFinite(deviationBps)) {
+                    limitDeviationBpsSum += deviationBps;
+                    limitDeviationSampleCount += 1;
+                  }
+                }
+              }
+
+              if (
+                execDecisionPrice !== null &&
+                isTouchQuoteSourceForSide(validConsistentSide, execDecisionSource)
+              ) {
+                slippageSamples.push({
+                  side: validConsistentSide,
+                  assetKind: execAssetKind,
+                  filledQty: execCumQty,
+                  filledAmtWon: execCumAmt,
+                  decisionQuotePrice: execDecisionPrice,
+                  decisionQuoteSource: execDecisionSource,
+                  decisionMidPrice: execDecisionMidPrice,
+                });
+              } else {
+                unmeasuredFilledOrdersCount += 1;
+              }
+            } else {
+              unmeasuredFilledOrdersCount += 1;
+            }
+          } else {
+            // broker_executions 미존재 구형 레거시 주문에 한해서만 paper_audit 유일 일치 폴백 사용
+            const auditFillAmount =
+              requestId.length > 0 && validConsistentSide !== null
+                ? extractUniqueAuditFillAmount(
+                    selectAuditsStmt,
+                    requestId,
+                    order,
+                    qty,
+                    filled,
+                    orderPrice,
+                    validConsistentSide,
+                  )
+                : null;
+
+            if (auditFillAmount !== null && auditFillAmount > 0 && validConsistentSide !== null) {
+              filledWithFillAmountCount += 1;
+              // 시장가(price === 0 또는 orderType === 'market')는 지정가 괴리 표본에서 제외
+              if (orderPrice !== null && orderPrice > 0 && order.orderType !== 'market') {
+                const avgFillPrice = auditFillAmount / filled;
+                if (Number.isFinite(avgFillPrice) && avgFillPrice > 0) {
+                  const deviationBps =
+                    validConsistentSide === 'buy'
+                      ? ((avgFillPrice - orderPrice) / orderPrice) * 10_000
+                      : ((orderPrice - avgFillPrice) / orderPrice) * 10_000;
+                  if (Number.isFinite(deviationBps)) {
+                    limitDeviationBpsSum += deviationBps;
+                    limitDeviationSampleCount += 1;
+                  }
                 }
               }
             }
+            unmeasuredFilledOrdersCount += 1;
           }
         }
       }
@@ -1040,6 +1211,22 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
       filledWithPositiveQtyCount > 0
         ? roundTo(filledWithFillAmountCount / filledWithPositiveQtyCount, 4)
         : null;
+
+    const slippageAgg = aggregateRealizedSlippageSamples(slippageSamples);
+    const hasMeasuredSlippage =
+      slippageAgg.sampleCount > 0 && slippageAgg.realizedSlippageBps !== null;
+    const realizedSlippageBps = hasMeasuredSlippage
+      ? roundTo(slippageAgg.realizedSlippageBps!, 2)
+      : null;
+    const bGroupFrictionComparisonBps =
+      hasMeasuredSlippage && slippageAgg.bGroupFrictionComparisonBps !== null
+        ? roundTo(slippageAgg.bGroupFrictionComparisonBps, 2)
+        : null;
+    const slippageStatus: PaperFeedbackSlippageStatus = hasMeasuredSlippage
+      ? unmeasuredFilledOrdersCount > 0
+        ? 'PARTIALLY_MEASURED'
+        : 'MEASURED'
+      : PAPER_FEEDBACK_SLIPPAGE_STATUS;
 
     // 4. 일별 마감 집계 (`autopilot_daily_close`)
     let daysObserved = 0;
@@ -1265,9 +1452,9 @@ function readPaperFeedbackFromHandle(db: DatabaseSync): PaperFeedbackResponse {
         avgLimitDeviationBps,
         limitDeviationSampleCount,
         fillAmountCoverageRate,
-        realizedSlippageBps: null,
-        slippageStatus: PAPER_FEEDBACK_SLIPPAGE_STATUS,
-        bGroupFrictionComparisonBps: null,
+        realizedSlippageBps,
+        slippageStatus,
+        bGroupFrictionComparisonBps,
         daysObserved,
         completeDays,
         partialDays,

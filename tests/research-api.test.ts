@@ -3620,7 +3620,8 @@ test('[3차 마감 M4] tax 컬럼/필드만 있는 paper_orders(브로커 체결
     const fullProofDb = new DatabaseSync(wsPath);
     try {
       fullProofDb.exec(`
-        CREATE TABLE broker_executions (
+        DROP TABLE IF EXISTS broker_executions;
+      CREATE TABLE broker_executions (
           execution_id TEXT PRIMARY KEY,
           broker_order_id TEXT NOT NULL,
           status TEXT NOT NULL,
@@ -4351,6 +4352,7 @@ test('[4차 마감 M4-1] 시가(73,900원)와 실체결가(74,000원)가 다른 
   const setupDb = new DatabaseSync(wsPath);
   try {
     setupDb.exec(`
+      DROP TABLE IF EXISTS broker_executions;
       CREATE TABLE broker_executions (
         execution_id TEXT PRIMARY KEY,
         broker_order_id TEXT NOT NULL,
@@ -4552,6 +4554,7 @@ test('[4차 마감 M4-2] 시가(73,900원)와 실체결가(74,000원)가 다른 
   const setupDb = new DatabaseSync(wsPath);
   try {
     setupDb.exec(`
+      DROP TABLE IF EXISTS broker_executions;
       CREATE TABLE broker_executions (
         execution_id TEXT PRIMARY KEY,
         broker_order_id TEXT NOT NULL,
@@ -4750,6 +4753,7 @@ test('[5차 마감 M4-3] 저가(75,000원)·고가(73,000원) 역전 봉에서 �
     assert.equal(updRes.changes, 1);
 
     setupDb.exec(`
+      DROP TABLE IF EXISTS broker_executions;
       CREATE TABLE broker_executions (
         execution_id TEXT PRIMARY KEY,
         broker_order_id TEXT NOT NULL,
@@ -5294,6 +5298,7 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
       );
 
     exWsDb.exec(`
+      DROP TABLE IF EXISTS broker_executions;
       CREATE TABLE broker_executions (
         execution_id TEXT PRIMARY KEY,
         broker_order_id TEXT NOT NULL,
@@ -5620,6 +5625,7 @@ test('[#333 PR A-1 R2 통합 회귀] BigInt 정확 단위비교(1e-14 UNIT_MIXED
   const setupWs = new DatabaseSync(wsPath);
   try {
     setupWs.exec(`
+      DROP TABLE IF EXISTS broker_executions;
       CREATE TABLE broker_executions (
         execution_id TEXT PRIMARY KEY,
         broker_order_id TEXT NOT NULL,

@@ -93,6 +93,13 @@ export const paperRecoveryInput = z
     '수동 종결 확정(cancelled/rejected) 시에는 브로커 대조 사유 메모(reason)가 필요합니다.',
   );
 export type PaperRecoveryInput = z.infer<typeof paperRecoveryInput>;
+export const clearExecutionBuyHaltInput = z
+  .object({
+    reason: z.string().trim().min(2, '수동 해제 확인 사유를 2자 이상 입력하세요.').max(300),
+    requestId: z.uuid().optional(),
+  })
+  .strict();
+export type ClearExecutionBuyHaltInput = z.infer<typeof clearExecutionBuyHaltInput>;
 export const haltInput = z.object({ halted: z.boolean() }).strict();
 export type OrderInput = z.infer<typeof orderInput>;
 export type OrderInputPayload = z.input<typeof orderInput>;
@@ -162,6 +169,14 @@ export const paperLedgerSchema = z.object({ minimumRun: paperRunViewSchema.optio
   executionObservedAt: z.iso.datetime().optional().catch(undefined),
   instrumentName: z.string().trim().min(1).max(100).optional().catch(undefined),
   origin: orderOriginSchema.optional().catch(undefined),
+  decisionQuotePrice: z.int().positive().optional().catch(undefined),
+  decisionMidPrice: z.number().positive().optional().catch(undefined),
+  decisionQuoteSource: z.enum(['orderbook_ask1', 'orderbook_bid1', 'quote_last']).optional().catch(undefined),
+  decisionQuoteUnavailableReason: z
+    .enum(['MANUAL_ORDER', 'EXTERNAL_ORDER', 'PRE_OPEN_OR_AUCTION', 'ORDERBOOK_EMPTY', 'LEGACY_ORDER'])
+    .optional()
+    .catch(undefined),
+  signalSource: orderOriginSchema.optional().catch(undefined),
 }).refine(order => order.filled + order.remaining <= order.qty && (order.orderType === 'market' ? order.price === 0 : order.price > 0))) });
 export type PaperLedger = z.infer<typeof paperLedgerSchema>;
 export const orderHistorySchema = paperLedgerSchema.extend({
@@ -193,6 +208,7 @@ export const paperAuditActionSchema = z.enum([
   'response',
   'reconcile',
   'reconcile_contradiction',
+  'buy-halt-clear',
   'restart',
   'recovery-inspect',
   'recovery-confirm',
@@ -273,6 +289,14 @@ export const paperRiskSnapshotSchema = z.object({
     })
     .nullable(),
 });
+export const executionBuyHaltSummarySchema = z.object({
+  locked: z.boolean(),
+  reason: z.string().nullable(),
+  tradeDate: z.string().regex(/^\d{8}$/).nullable(),
+  brokerId: z.string().min(1).nullable(),
+  requestId: z.string().min(1).nullable(),
+  lockedAt: z.string().nullable(),
+});
 export const stateSnapshotSchema = z.object({
   cash: z.number(), startingEquity: z.number(),
   instruments: z.array(z.object({ code: codeSchema, name: z.string(), market: z.enum(['KOSPI', 'KOSDAQ', 'ETF']), sector: z.string(), price: z.number(), change: z.number(), volume: z.number(), history: z.array(z.number()) })),
@@ -288,5 +312,6 @@ export const stateSnapshotSchema = z.object({
   status: dataStatusSchema.extend({ environment: z.literal('demo'), source: z.literal('synthetic') }), connection: connectionSchema,
   realtime: z.object({ quoteSeconds: z.int().positive().max(600).optional(), phase: z.enum(['stopped', 'connecting', 'reconciling', 'ready', 'disconnected', 'error']), required: z.boolean(), ordersAllowed: z.boolean(), message: z.string(), code: codeSchema.nullable(), lastQuoteAt: z.iso.datetime().nullable(), lastNoticeAt: z.iso.datetime().nullable(), reconciledAt: z.iso.datetime().nullable(), price: z.number().positive().nullable(), fresh: z.boolean() }).optional(),
   paperRisk: paperRiskSnapshotSchema.optional(),
+  executionBuyHalt: executionBuyHaltSummarySchema.optional(),
   autopilot: paperAutopilotSnapshotSchema.optional(),
 }) satisfies z.ZodType<StateSnapshot>;
