@@ -5,16 +5,17 @@
  * - 운영 모듈(`server/kis`, `server/paper`, `server/realtime`, `server/store`, `server/engine`, `server/http`)을
  *   일절 import하지 않고 오직 읽기 전용 콜백(`getRiskHalted`, `getWorkspaceDbPath`)만 주입받는다.
  */
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { WorkerOptions } from 'node:worker_threads';
-import { runPairedAblation } from '../../shared/quant/bootstrap.ts';
 import {
   CORPORATE_ACTION_RULE_VERSION,
   assertCorporateActionSymbolCode,
   normalizeToIsoDate,
+  resolveActiveCorporateActionEvents,
+  type CorporateActionEventRecord,
 } from '../../shared/quant/corporate-actions.ts';
-import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import { DEFAULT_MANUAL_PRESET_RISK } from '../../shared/quant/guardrail-induction.ts';
 import { genomeWarmup, isPortfolioSignal } from '../../shared/quant/signals.ts';
 import { sliceUniverseByIndex } from '../../shared/quant/splits.ts';
@@ -25,6 +26,8 @@ import type {
 } from '../../shared/quant/types.ts';
 import { ArenaEngine } from './arena-engine.ts';
 import { readAutopilotStatus } from './autopilot-status-reader.ts';
+import { ResearchComputePool } from './compute-pool.ts';
+import type { ComputeTaskKind } from './compute-worker.ts';
 import { resolveAdjacentResearchDbPath } from './db-paths.ts';
 import {
   listResearchDatasetSummaries,
@@ -52,6 +55,8 @@ import {
 export { isResearchSecurityError };
 
 const MAX_JSON_BODY_BYTES = 65_536;
+const MAX_ABLATION_JOB_ENTRIES = 256;
+const ABLATION_INITIAL_CAPITAL = 100_000_000;
 const ALLOWED_FAMILIES: ReadonlySet<string> = new Set([
   'single_rule',
   'portfolio_allocation',
@@ -61,13 +66,54 @@ const ALLOWED_FAMILIES: ReadonlySet<string> = new Set([
 
 const RAW_URI_FORBIDDEN_RE = /(\.\.|\\|%2e%2e|%2f|%5c|%00|[\0\r\n;$`|<>\s])/i;
 
+/**
+ * 인메모리 Ablation 백그라운드 작업 레지스트리 항목.
+ * - 서버 재시작 시 인메모리 상태가 소실되더라도 `GET /api/research/ablation/:genomeId`는
+ *   DB 미산출 시 `404 { error: 'ABLATION_NOT_COMPUTED', status: 'idle' }`로 안전 수렴한다.
+ */
+export interface AblationJobEntry {
+  jobId: string;
+  genomeId: string;
+  status: 'running' | 'failed';
+  errorCode?: string;
+  message?: string;
+  updatedAt: number;
+}
+
+function pruneFailedAblationJobs(registry: Map<string, AblationJobEntry>): void {
+  if (registry.size <= MAX_ABLATION_JOB_ENTRIES) return;
+  for (const [key, entry] of registry.entries()) {
+    if (registry.size <= MAX_ABLATION_JOB_ENTRIES) break;
+    if (entry.status === 'failed') {
+      registry.delete(key);
+    }
+  }
+}
+
+function isAllowedLocalOriginHeader(originHeader: string | string[] | undefined): boolean {
+  if (originHeader === undefined) return true;
+  const raw = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (typeof raw !== 'string' || raw.trim().length === 0) return false;
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export interface ResearchMountOptions {
   researchDbPath?: string;
   workspaceDbPath?: string;
   getWorkspaceDbPath?: () => string;
   getRiskHalted?: (barIndex?: number) => unknown;
   maxConcurrentRuns?: number;
+  maxConcurrentComputeWorkers?: number;
   runTimeoutMs?: number;
+  computeTimeoutMs?: number;
   leaseMs?: number;
   sweepIntervalMs?: number;
   queuedOrphanGraceMs?: number;
@@ -79,7 +125,13 @@ export interface ResearchMountOptions {
   projectRoot?: string;
   leaseOwner?: string;
   resolveWorkerUrl?: () => URL;
+  resolveComputeWorkerUrl?: () => URL;
   onWorkerSpawned?: (info: { runId: string; options: WorkerOptions }) => void;
+  onComputeWorkerSpawned?: (info: {
+    taskId: string;
+    kind: ComputeTaskKind;
+    options: WorkerOptions;
+  }) => void;
   eagerInit?: boolean;
 }
 
@@ -87,6 +139,8 @@ export interface ResearchServiceInstance {
   readonly store: ResearchStore;
   readonly runner: ResearchRunner;
   readonly arena: ArenaEngine;
+  readonly computePool: ResearchComputePool;
+  readonly ablationJobs: Map<string, AblationJobEntry>;
   close(): Promise<void>;
 }
 
@@ -284,11 +338,22 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     onWorkerSpawned: options.onWorkerSpawned,
   });
 
+  const computePool = new ResearchComputePool({
+    nodeEnv: options.nodeEnv,
+    maxConcurrentWorkers: options.maxConcurrentComputeWorkers,
+    computeTimeoutMs: options.computeTimeoutMs,
+    resolveComputeWorkerUrl: options.resolveComputeWorkerUrl,
+    onWorkerSpawned: options.onComputeWorkerSpawned,
+  });
+
   const arena = new ArenaEngine({
     store,
     getRiskHalted,
     getWorkspaceDbPath,
+    computePool,
   });
+
+  const ablationJobs = new Map<string, AblationJobEntry>();
 
   let closePromise: Promise<void> | null = null;
 
@@ -296,11 +361,15 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     store,
     runner,
     arena,
+    computePool,
+    ablationJobs,
     close(): Promise<void> {
       if (!closePromise) {
         closePromise = (async () => {
+          ablationJobs.clear();
           await runner.dispose();
-          arena.dispose();
+          await arena.dispose();
+          await computePool.dispose();
           store.close();
         })();
       }
@@ -517,7 +586,11 @@ export function createResearchMount(
         }
 
         if (method === 'POST') {
-          if (req.headers['x-workbench'] !== 'local') {
+          if (
+            req.headers['sec-fetch-site'] === 'cross-site' ||
+            !isAllowedLocalOriginHeader(req.headers.origin) ||
+            req.headers['x-workbench'] !== 'local'
+          ) {
             sendJson(res, 403, { error: '워크스페이스 요청 검증에 실패했습니다.' });
             return;
           }
@@ -727,12 +800,13 @@ export function createResearchMount(
               new Set(['genomeId']),
               'POST /runs/:id/candidates',
             );
-            const candidate = evaluateAndCreateCandidate({
+            const candidate = await evaluateAndCreateCandidate({
               store: svc.store,
               getRiskHalted,
               getWorkspaceDbPath,
               runId,
               genomeId: body.genomeId,
+              computePool: svc.computePool,
             });
             sendJson(res, 200, { candidate });
             return;
@@ -818,65 +892,178 @@ export function createResearchMount(
           return;
         }
 
-        // 8. GET /api/research/ablation/:genomeId
+        // 8. GET / POST /api/research/ablation/:genomeId
+        // - GET은 순수 읽기 전용으로 어떤 경우에도 시뮬레이션·워커 기동·DB 쓰기를 수행하지 않는다.
+        // - POST는 Origin/X-Workbench/CSRF 가드 하에 genomeId 단위 single-flight로 계산 워커를 큐잉한다.
+        // - 서버 재시작 시 인메모리 작업 레지스트리(ablationJobs) 소실은 GET 404 status='idle'로 안전 수렴한다.
         if (segments.length === 2 && segments[0] === 'ablation') {
-          if (method !== 'GET') {
-            sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', error: 'GET 요청만 허용됩니다.' });
-            return;
-          }
           parseStrictQuery(rawUrl, new Set());
           const genomeId = assertSafeIdentifier(segments[1], 'genomeId', 80);
-          const rec = svc.store.getGenomeOrThrow(genomeId);
 
-          let ablation = rec.ablation;
-          if (!ablation) {
-            const synth = loadSyntheticBenchmarkDataset().universe!;
-            const availCodes = new Set(synth.assets.map((a) => a.code));
-            const requiredCodes = collectRequiredGenomeCodes(rec.genome);
-            const missingCodes = requiredCodes.filter((c) => !availCodes.has(c));
-            if (missingCodes.length > 0) {
-              throw new ResearchHttpError(
-                422,
-                'DATASET_UNIVERSE_MISMATCH',
-                `미채점 게놈(${genomeId})의 대상 종목(${missingCodes.join(', ')})이 기본 합성 벤치마크 유니버스에 포함되어 있지 않습니다.`,
-                {
-                  errorCode: 'DATASET_UNIVERSE_MISMATCH',
-                  genomeId,
-                  missingCodes,
-                },
-              );
+          if (method === 'GET') {
+            const rec = svc.store.getGenomeOrThrow(genomeId);
+            if (rec.ablation !== null) {
+              sendJson(res, 200, {
+                genomeId: rec.genomeId,
+                ablation: rec.ablation,
+                guardrailEvidence: rec.guardrailEvidence ?? [],
+              });
+              return;
             }
 
-            const totalBars = synth.dates.length;
-            const holdoutBars = Math.max(25, Math.floor(totalBars * 0.2));
-            const holdoutStart = totalBars - holdoutBars;
-            const warmup = Math.max(
-              genomeWarmup(rec.genome),
-              genomeWarmup({ ...rec.genome, risk: DEFAULT_MANUAL_PRESET_RISK }),
+            const job = svc.ablationJobs.get(rec.genomeId);
+            if (job?.status === 'running') {
+              sendJson(res, 404, {
+                code: 'ABLATION_NOT_COMPUTED',
+                error: 'ABLATION_NOT_COMPUTED',
+                status: 'running',
+                jobId: job.jobId,
+                genomeId: rec.genomeId,
+                message: '해당 게놈의 Ablation 계산이 백그라운드 워커에서 진행 중입니다.',
+              });
+              return;
+            }
+            if (job?.status === 'failed') {
+              sendJson(res, 404, {
+                code: 'ABLATION_NOT_COMPUTED',
+                error: 'ABLATION_NOT_COMPUTED',
+                status: 'failed',
+                jobId: job.jobId,
+                genomeId: rec.genomeId,
+                ...(job.errorCode ? { errorCode: job.errorCode } : {}),
+                message: job.message ?? 'Ablation 계산 중 오류가 발생했습니다.',
+              });
+              return;
+            }
+
+            sendJson(res, 404, {
+              code: 'ABLATION_NOT_COMPUTED',
+              error: 'ABLATION_NOT_COMPUTED',
+              status: 'idle',
+              genomeId: rec.genomeId,
+              message:
+                '해당 게놈의 Ablation 결과가 아직 산출되지 않았습니다. POST /api/research/ablation/:genomeId로 계산을 시작하세요.',
+            });
+            return;
+          }
+
+          if (method !== 'POST') {
+            sendJson(res, 405, {
+              code: 'METHOD_NOT_ALLOWED',
+              error: 'GET 또는 POST 요청만 허용됩니다.',
+            });
+            return;
+          }
+
+          const body = await readStrictJsonBody(req);
+          assertAllowedObjectKeys(body, new Set(), 'POST /api/research/ablation/:genomeId');
+
+          const rec = svc.store.getGenomeOrThrow(genomeId);
+          if (rec.ablation !== null) {
+            sendJson(res, 200, {
+              genomeId: rec.genomeId,
+              ablation: rec.ablation,
+              guardrailEvidence: rec.guardrailEvidence ?? [],
+            });
+            return;
+          }
+
+          const synth = loadSyntheticBenchmarkDataset().universe!;
+          const availCodes = new Set(synth.assets.map((a) => a.code));
+          const requiredCodes = collectRequiredGenomeCodes(rec.genome);
+          const missingCodes = requiredCodes.filter((c) => !availCodes.has(c));
+          if (missingCodes.length > 0) {
+            throw new ResearchHttpError(
+              422,
+              'DATASET_UNIVERSE_MISMATCH',
+              `미채점 게놈(${genomeId})의 대상 종목(${missingCodes.join(', ')})이 기본 합성 벤치마크 유니버스에 포함되어 있지 않습니다.`,
+              {
+                errorCode: 'DATASET_UNIVERSE_MISMATCH',
+                genomeId,
+                missingCodes,
+              },
             );
-            const prefix = Math.max(0, holdoutStart - warmup - 1);
-            const slice = sliceUniverseByIndex(synth, prefix, totalBars);
-            const nCum = Math.max(1, svc.store.countCumulativeTrials());
-            ablation = runPairedAblation({
+          }
+
+          // genomeId 단위 single-flight: 이미 실행 중인 작업이 있으면 동일 jobId로 202 반환
+          const existingJob = svc.ablationJobs.get(rec.genomeId);
+          if (existingJob && existingJob.status === 'running') {
+            sendJson(res, 202, {
+              status: 'running',
+              jobId: existingJob.jobId,
+              genomeId: rec.genomeId,
+            });
+            return;
+          }
+
+          const totalBars = synth.dates.length;
+          const holdoutBars = Math.max(25, Math.floor(totalBars * 0.2));
+          const holdoutStart = totalBars - holdoutBars;
+          const warmup = Math.max(
+            genomeWarmup(rec.genome),
+            genomeWarmup({ ...rec.genome, risk: DEFAULT_MANUAL_PRESET_RISK }),
+          );
+          const prefix = Math.max(0, holdoutStart - warmup - 1);
+          const slice = sliceUniverseByIndex(synth, prefix, totalBars);
+          const nCum = Math.max(1, svc.store.countCumulativeTrials());
+
+          const jobId = `abl-${randomUUID()}`;
+          svc.ablationJobs.set(rec.genomeId, {
+            jobId,
+            genomeId: rec.genomeId,
+            status: 'running',
+            updatedAt: Date.now(),
+          });
+
+          void svc.computePool
+            .runAblation({
+              genomeId: rec.genomeId,
+              genome: rec.genome,
               universe: slice,
-              baseGenome: rec.genome,
-              manualPresetRisk: DEFAULT_MANUAL_PRESET_RISK,
-              evolvedRisk: rec.genome.risk,
-              initialCapital: 100_000_000,
-              friction: DEFAULT_FRICTION_CONFIG,
-              seed: `ablation-view::${genomeId}`,
+              initialCapital: ABLATION_INITIAL_CAPITAL,
+              seed: `ablation-view::${rec.genomeId}`,
               bootstrapB: 50,
               nBudget: 1,
               nCumulative: nCum,
               evalStartIndex: holdoutStart - prefix,
+            })
+            .then((computed) => {
+              // 메인 스레드 전용 compare-and-set: 게놈 존재 및 ablation IS NULL 조건부 갱신
+              if (!svc.store.isClosed()) {
+                const latest = svc.store.getGenome(rec.genomeId);
+                if (latest !== null && latest.ablation === null) {
+                  svc.store.saveGenomeAblation(rec.genomeId, computed.ablation);
+                }
+              }
+              if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
+                svc.ablationJobs.delete(rec.genomeId);
+              }
+            })
+            .catch((err: unknown) => {
+              // 워커 예외·타임아웃·OOM 비정상 종료 시 DB 부분 쓰기 0건 유지 후 failed 전이
+              if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
+                const errorCode =
+                  err instanceof ResearchHttpError ? err.code : 'ABLATION_COMPUTE_FAILED';
+                const message =
+                  err instanceof Error && err.message.length > 0
+                    ? err.message
+                    : 'Ablation 계산 중 오류가 발생했습니다.';
+                svc.ablationJobs.set(rec.genomeId, {
+                  jobId,
+                  genomeId: rec.genomeId,
+                  status: 'failed',
+                  errorCode,
+                  message,
+                  updatedAt: Date.now(),
+                });
+                pruneFailedAblationJobs(svc.ablationJobs);
+              }
             });
-            svc.store.saveGenomeAblation(genomeId, ablation);
-          }
 
-          sendJson(res, 200, {
+          sendJson(res, 202, {
+            status: 'running',
+            jobId,
             genomeId: rec.genomeId,
-            ablation,
-            guardrailEvidence: rec.guardrailEvidence ?? [],
           });
           return;
         }
@@ -917,7 +1104,7 @@ export function createResearchMount(
               new Set(['genomeIds', 'datasetId', 'speedMode', 'haltAtBarIndex']),
               'POST /api/research/arena/start',
             );
-            const arena = svc.arena.startArena(body);
+            const arena = await svc.arena.startArena(body);
             sendJson(res, 200, { arena });
             return;
           }
@@ -950,7 +1137,7 @@ export function createResearchMount(
               new Set(['bars', 'expectedRevision', 'haltAtBarIndex']),
               'POST /api/research/arena/:id/step',
             );
-            const arena = svc.arena.stepArena(arenaId, body);
+            const arena = await svc.arena.stepArena(arenaId, body);
             sendJson(res, 200, { arena });
             return;
           }
@@ -1075,25 +1262,40 @@ export function createResearchMount(
               }
             }
 
-            const events =
-              selectedVersion !== null
-                ? svc.store.listCorporateActionEvents({
-                    code,
-                    maxLedgerVersion: selectedVersion.version,
-                    asOf,
-                    activeOnly,
-                    limit,
-                  })
-                : [];
-            const activeEventCount =
-              selectedVersion !== null
-                ? svc.store.listCorporateActionEvents({
-                    code,
-                    maxLedgerVersion: selectedVersion.version,
-                    asOf,
-                    activeOnly: true,
-                  }).length
-                : 0;
+            // 단일 스캔: listCorporateActionEvents를 최대 1회만 호출해 events와 activeEventCount를 동시에 산출
+            let events: CorporateActionEventRecord[] = [];
+            let activeEventCount = 0;
+            if (selectedVersion !== null) {
+              const applyLimit = (
+                rows: CorporateActionEventRecord[],
+              ): CorporateActionEventRecord[] => {
+                if (limit === undefined) return rows;
+                const cap = Math.max(1, Math.min(2_000, Math.floor(limit)));
+                return rows.slice(0, cap);
+              };
+
+              if (activeOnly || asOf !== undefined) {
+                const activeEvents = svc.store.listCorporateActionEvents({
+                  code,
+                  maxLedgerVersion: selectedVersion.version,
+                  asOf,
+                  activeOnly: true,
+                });
+                activeEventCount = activeEvents.length;
+                events = applyLimit(activeEvents);
+              } else {
+                const allEvents = svc.store.listCorporateActionEvents({
+                  code,
+                  maxLedgerVersion: selectedVersion.version,
+                  activeOnly: false,
+                });
+                events = applyLimit(allEvents);
+                activeEventCount = resolveActiveCorporateActionEvents(allEvents, {
+                  code,
+                  enforceAnnounceLeExDate: true,
+                }).length;
+              }
+            }
 
             sendJson(res, 200, {
               ruleVersion: selectedVersion?.ruleVersion ?? CORPORATE_ACTION_RULE_VERSION,

@@ -1,17 +1,22 @@
 /**
  * 전략 스튜디오 v2 ④ 가드레일 Ablation(Guardrails) 탭 컴포넌트.
- * - `GET /api/research/ablation/:genomeId` 실측 데이터로 U(무제한) vs H(수동 프리셋) vs E(자율 가드레일)
- *   3팔 비교표, 쌍체 블록 부트스트랩 95% CI, 인라인 SVG 자산곡선 겹침 차트,
- *   자율 발견 근거(실패 군집 배지 + LOO 기여도 막대 SVG + Progressive Disclosure `<details>`)를 표시한다.
+ * - `GET /api/research/ablation/:genomeId` 순수 읽기 조회와 `POST /api/research/ablation/:genomeId`
+ *   명시적 계산 트리거 계약을 따른다.
+ * - 보수적 기본값: 미산출(`404 idle`) 시 자동 CPU 연산을 유발하지 않고 수동 `기여도(Ablation) 계산 실행` 버튼을 표시한다.
+ * - 계산 중(`202` 또는 `404 running`)에는 지수 백오프 폴링(최대 60초 상한, 언마운트·게놈 전환 시 `AbortController` 즉시 취소)으로
+ *   완료 시 자동 `200` 결과를 렌더링하며, 실패(`failed`) 시 오류 안내와 재시도 버튼을 표시한다.
  */
-import { useEffect, useRef, useState } from 'react';
-import { RefreshCw, Shield } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Play, RefreshCw, Shield } from 'lucide-react';
 import type { BootstrapCi } from '../../../shared/quant/types';
 import { Badge, Panel } from '../ui';
 import {
   ResearchApiError,
   fetchGenomeAblation,
   isAbortError,
+  isRetryableResearchPollError,
+  triggerGenomeAblation,
+  type GenomeAblationFetchResult,
   type ResearchAblationResponse,
   type ResearchGenomeRecord,
 } from './research-api';
@@ -26,6 +31,20 @@ import {
   shortHash,
 } from './research-helpers';
 import { AblationEquityCurvesSvg, LooContributionSvg } from './ResearchCharts';
+
+const INITIAL_POLL_INTERVAL_MS = 300;
+const MAX_POLL_INTERVAL_MS = 2_000;
+const POLL_BACKOFF_FACTOR = 1.5;
+const MAX_POLL_WAIT_MS = 60_000;
+
+type AblationViewState =
+  | { kind: 'empty' }
+  | { kind: 'loading' }
+  | { kind: 'ready'; data: ResearchAblationResponse }
+  | { kind: 'idle'; message?: string }
+  | { kind: 'running'; jobId?: string }
+  | { kind: 'failed'; jobId?: string; code?: string; message: string }
+  | { kind: 'error'; code: string; message: string; missingCodes?: string[] };
 
 /** 가드레일 Ablation 탭 속성. */
 export interface GuardrailsTabProps {
@@ -48,6 +67,38 @@ function formatBootstrapCi(ci: BootstrapCi, scale = 1, unit = ''): string {
   return `${sign}${mean.toFixed(2)}${unit} [${low.toFixed(2)}${unit}, ${high.toFixed(2)}${unit}]`;
 }
 
+/** `AbortSignal` 취소 시 즉시 타이머를 해제하는 대기 헬퍼. */
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timerId);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timerId = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function toErrorViewState(err: unknown): Extract<AblationViewState, { kind: 'error' }> {
+  if (err instanceof ResearchApiError) {
+    const missing = Array.isArray(err.details.missingCodes)
+      ? err.details.missingCodes.map(String)
+      : undefined;
+    return { kind: 'error', code: err.code, message: err.message, missingCodes: missing };
+  }
+  return {
+    kind: 'error',
+    code: 'FETCH_ERROR',
+    message: err instanceof Error ? err.message : 'Ablation 데이터를 불러오지 못했습니다.',
+  };
+}
+
 /** ④ 가드레일 Ablation 본문. */
 export function GuardrailsTab({
   genomes,
@@ -65,75 +116,217 @@ export function GuardrailsTab({
         '');
 
   const selectedRecord = genomes.find(g => g.genomeId === effectiveGenomeId) ?? null;
-  const [ablationData, setAblationData] = useState<ResearchAblationResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [errorInfo, setErrorInfo] = useState<{ code: string; message: string; missingCodes?: string[] } | null>(null);
+  const [viewState, setViewState] = useState<AblationViewState>(
+    effectiveGenomeId ? { kind: 'loading' } : { kind: 'empty' },
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  // 게놈 전환 시 stale Ablation 응답 차단용 세대 카운터 및 최신 게놈 ID ref
+  // 게놈 전환·언마운트 시 stale 응답 및 폴링 타이머 즉시 차단
   const requestGenRef = useRef(0);
   const activeGenomeIdRef = useRef(effectiveGenomeId);
   activeGenomeIdRef.current = effectiveGenomeId;
+  const controllerRef = useRef<AbortController | null>(null);
+
+  const isCurrentRequest = useCallback(
+    (reqGen: number, genomeId: string, signal: AbortSignal): boolean =>
+      !signal.aborted &&
+      reqGen === requestGenRef.current &&
+      activeGenomeIdRef.current === genomeId,
+    [],
+  );
+
+  const pollUntilReady = useCallback(
+    async (
+      genomeId: string,
+      reqGen: number,
+      controller: AbortController,
+      initialJobId?: string,
+    ): Promise<void> => {
+      const startedAt = Date.now();
+      let delayMs = INITIAL_POLL_INTERVAL_MS;
+      let currentJobId = initialJobId;
+
+      if (isCurrentRequest(reqGen, genomeId, controller.signal)) {
+        setViewState({ kind: 'running', jobId: currentJobId });
+      }
+
+      while (isCurrentRequest(reqGen, genomeId, controller.signal)) {
+        if (Date.now() - startedAt >= MAX_POLL_WAIT_MS) {
+          if (isCurrentRequest(reqGen, genomeId, controller.signal)) {
+            setViewState({
+              kind: 'failed',
+              jobId: currentJobId,
+              code: 'POLL_TIMEOUT',
+              message:
+                'Ablation 계산 대기 시간 상한(60초)을 초과했습니다. 잠시 후 재조회하거나 다시 계산해 주세요.',
+            });
+          }
+          return;
+        }
+
+        try {
+          await sleepAbortable(delayMs, controller.signal);
+        } catch (err) {
+          if (isAbortError(err) || controller.signal.aborted) {
+            return;
+          }
+          throw err;
+        }
+
+        if (!isCurrentRequest(reqGen, genomeId, controller.signal)) {
+          return;
+        }
+
+        try {
+          const polled = await fetchGenomeAblation(genomeId, controller.signal);
+          if (!isCurrentRequest(reqGen, genomeId, controller.signal)) {
+            return;
+          }
+
+          if (polled.kind === 'ready') {
+            if (polled.data.genomeId === genomeId) {
+              setViewState({ kind: 'ready', data: polled.data });
+            }
+            return;
+          }
+
+          if (polled.kind === 'pending') {
+            currentJobId = polled.jobId || currentJobId;
+            setViewState({ kind: 'running', jobId: currentJobId });
+          } else if (polled.status === 'running') {
+            currentJobId = polled.jobId || currentJobId;
+            setViewState({ kind: 'running', jobId: currentJobId });
+          } else if (polled.status === 'failed') {
+            setViewState({
+              kind: 'failed',
+              jobId: polled.jobId ?? currentJobId,
+              code: polled.errorCode ?? 'ABLATION_COMPUTE_FAILED',
+              message: polled.message ?? 'Ablation 계산에 실패했습니다. 다시 시도해 주세요.',
+            });
+            return;
+          } else {
+            // 서버 재시작 등으로 인메모리 작업 상태가 초기화된 경우 안전 수렴
+            setViewState({
+              kind: 'idle',
+              message:
+                polled.message ??
+                '백그라운드 계산 상태가 초기화되었습니다. 버튼을 눌러 계산을 다시 시작하세요.',
+            });
+            return;
+          }
+        } catch (err) {
+          if (!isCurrentRequest(reqGen, genomeId, controller.signal) || isAbortError(err)) {
+            return;
+          }
+          if (!isRetryableResearchPollError(err)) {
+            setViewState(toErrorViewState(err));
+            return;
+          }
+        }
+
+        delayMs = Math.min(MAX_POLL_INTERVAL_MS, Math.round(delayMs * POLL_BACKOFF_FACTOR));
+      }
+    },
+    [isCurrentRequest],
+  );
+
+  const applyInitialOrTriggerResult = useCallback(
+    async (
+      genomeId: string,
+      reqGen: number,
+      controller: AbortController,
+      res: GenomeAblationFetchResult,
+    ): Promise<void> => {
+      if (!isCurrentRequest(reqGen, genomeId, controller.signal)) {
+        return;
+      }
+      if (res.kind === 'ready') {
+        if (res.data.genomeId === genomeId) {
+          setViewState({ kind: 'ready', data: res.data });
+        }
+        return;
+      }
+      if (res.kind === 'pending') {
+        await pollUntilReady(genomeId, reqGen, controller, res.jobId);
+        return;
+      }
+      if (res.status === 'running') {
+        await pollUntilReady(genomeId, reqGen, controller, res.jobId);
+        return;
+      }
+      if (res.status === 'failed') {
+        setViewState({
+          kind: 'failed',
+          jobId: res.jobId,
+          code: res.errorCode ?? 'ABLATION_COMPUTE_FAILED',
+          message: res.message ?? 'Ablation 계산에 실패했습니다. 다시 시도해 주세요.',
+        });
+        return;
+      }
+      setViewState({ kind: 'idle', message: res.message });
+    },
+    [isCurrentRequest, pollUntilReady],
+  );
 
   useEffect(() => {
+    controllerRef.current?.abort();
     const reqGen = ++requestGenRef.current;
-    // 게놈 전환 즉시 이전 게놈의 Ablation 데이터를 비워 오표시를 원천 차단한다
-    setAblationData(null);
-    setErrorInfo(null);
 
     if (!effectiveGenomeId) {
-      setLoading(false);
+      controllerRef.current = null;
+      setViewState({ kind: 'empty' });
       return;
     }
 
     const controller = new AbortController();
-    setLoading(true);
-    void fetchGenomeAblation(effectiveGenomeId, controller.signal)
-      .then(res => {
-        if (
-          controller.signal.aborted ||
-          reqGen !== requestGenRef.current ||
-          activeGenomeIdRef.current !== effectiveGenomeId ||
-          res.genomeId !== effectiveGenomeId
-        ) {
-          return;
-        }
-        setAblationData(res);
-        setLoading(false);
-      })
-      .catch(err => {
-        if (
-          controller.signal.aborted ||
-          isAbortError(err) ||
-          reqGen !== requestGenRef.current ||
-          activeGenomeIdRef.current !== effectiveGenomeId
-        ) {
-          return;
-        }
-        setAblationData(null);
-        if (err instanceof ResearchApiError) {
-          const missing = Array.isArray(err.details.missingCodes)
-            ? err.details.missingCodes.map(String)
-            : undefined;
-          setErrorInfo({ code: err.code, message: err.message, missingCodes: missing });
-        } else {
-          setErrorInfo({
-            code: 'FETCH_ERROR',
-            message: err instanceof Error ? err.message : 'Ablation 데이터를 불러오지 못했습니다.',
-          });
-        }
-        setLoading(false);
-      });
-    return () => controller.abort();
-  }, [effectiveGenomeId, reloadNonce]);
+    controllerRef.current = controller;
+    setViewState({ kind: 'loading' });
 
-  const ablation =
-    ablationData && ablationData.genomeId === effectiveGenomeId ? ablationData.ablation : null;
+    void fetchGenomeAblation(effectiveGenomeId, controller.signal)
+      .then(res => applyInitialOrTriggerResult(effectiveGenomeId, reqGen, controller, res))
+      .catch(err => {
+        if (!isCurrentRequest(reqGen, effectiveGenomeId, controller.signal) || isAbortError(err)) {
+          return;
+        }
+        setViewState(toErrorViewState(err));
+      });
+
+    return () => {
+      controller.abort();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+    };
+  }, [effectiveGenomeId, reloadNonce, applyInitialOrTriggerResult, isCurrentRequest]);
+
+  const handleTriggerAblation = () => {
+    if (!effectiveGenomeId) return;
+    controllerRef.current?.abort();
+    const reqGen = ++requestGenRef.current;
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setViewState({ kind: 'running' });
+
+    void triggerGenomeAblation(effectiveGenomeId, controller.signal)
+      .then(res => applyInitialOrTriggerResult(effectiveGenomeId, reqGen, controller, res))
+      .catch(err => {
+        if (!isCurrentRequest(reqGen, effectiveGenomeId, controller.signal) || isAbortError(err)) {
+          return;
+        }
+        setViewState(toErrorViewState(err));
+      });
+  };
+
+  const ablationData =
+    viewState.kind === 'ready' && viewState.data.genomeId === effectiveGenomeId
+      ? viewState.data
+      : null;
+  const ablation = ablationData ? ablationData.ablation : null;
   const rules = selectedRecord?.genome.risk.rules ?? [];
-  const guardrailEvidence =
-    ablationData && ablationData.genomeId === effectiveGenomeId
-      ? ablationData.guardrailEvidence
-      : (selectedRecord?.guardrailEvidence ?? []);
+  const guardrailEvidence = ablationData
+    ? ablationData.guardrailEvidence
+    : (selectedRecord?.guardrailEvidence ?? []);
+  const isBusy = viewState.kind === 'loading' || viewState.kind === 'running';
 
   return (
     <div className="sv2-stack">
@@ -160,7 +353,7 @@ export function GuardrailsTab({
               type="button"
               className="button secondary sv2-btn-sm"
               onClick={() => setReloadNonce(n => n + 1)}
-              disabled={loading || !effectiveGenomeId}
+              disabled={isBusy || !effectiveGenomeId}
             >
               <RefreshCw size={14} aria-hidden="true" />
               재조회
@@ -196,21 +389,90 @@ export function GuardrailsTab({
           </div>
         )}
 
-        {loading && (
+        {viewState.kind === 'loading' && (
           <p className="sv2-status-note info" role="status">
-            U / H / E 3팔 Paired Ablation 및 블록 부트스트랩 95% CI를 조회하는 중입니다...
+            U / H / E 3팔 Paired Ablation 저장 상태를 조회하는 중입니다...
           </p>
         )}
 
-        {errorInfo && (
+        {viewState.kind === 'idle' && (
+          <div className="sv2-status-note info" role="status" data-testid="ablation-idle">
+            <p>
+              <strong>Ablation 미산출 상태</strong> — 이 게놈의 U / H / E 3팔 기여도 분석이 아직 계산되지 않았습니다.
+            </p>
+            <p className="sv2-muted">
+              탭 진입 시 자동 연산을 유발하지 않습니다. 아래 버튼을 눌러 백그라운드 격리 워커에서 계산을 실행하세요.
+            </p>
+            <div className="sv2-inline-actions">
+              <button
+                type="button"
+                className="button primary sv2-btn-sm"
+                data-testid="ablation-compute-btn"
+                onClick={handleTriggerAblation}
+                disabled={!effectiveGenomeId}
+              >
+                <Play size={14} aria-hidden="true" />
+                기여도(Ablation) 계산 실행
+              </button>
+            </div>
+          </div>
+        )}
+
+        {viewState.kind === 'running' && (
+          <div className="sv2-status-note info" role="status" data-testid="ablation-running">
+            <p>
+              <strong>백그라운드 워커에서 U / H / E 3팔 Paired Ablation 계산 중...</strong>
+              {viewState.jobId ? (
+                <>
+                  {' '}
+                  (<code>{viewState.jobId}</code>)
+                </>
+              ) : null}
+            </p>
+            <p className="sv2-muted">
+              계산이 끝나면 결과가 자동으로 표시됩니다. 다른 탭으로 이동하거나 게놈을 바꾸면 폴링이 즉시 취소됩니다.
+            </p>
+          </div>
+        )}
+
+        {viewState.kind === 'failed' && (
+          <div className="sv2-status-note warn" role="alert" data-testid="ablation-failed">
+            <p>
+              <strong>
+                Ablation 계산 실패
+                {viewState.code ? (
+                  <>
+                    {' '}
+                    (<code>{viewState.code}</code>)
+                  </>
+                ) : null}
+              </strong>
+            </p>
+            <p>{viewState.message}</p>
+            <div className="sv2-inline-actions">
+              <button
+                type="button"
+                className="button primary sv2-btn-sm"
+                data-testid="ablation-retry-btn"
+                onClick={handleTriggerAblation}
+                disabled={!effectiveGenomeId}
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                기여도(Ablation) 다시 계산
+              </button>
+            </div>
+          </div>
+        )}
+
+        {viewState.kind === 'error' && (
           <div className="sv2-status-note warn" role="status" data-testid="ablation-error">
             <strong>
-              Ablation 조회 불가 (<code>{errorInfo.code}</code>)
+              Ablation 조회 불가 (<code>{viewState.code}</code>)
             </strong>
-            <p>{errorInfo.message}</p>
-            {errorInfo.missingCodes && errorInfo.missingCodes.length > 0 && (
+            <p>{viewState.message}</p>
+            {viewState.missingCodes && viewState.missingCodes.length > 0 && (
               <p className="sv2-muted">
-                유니버스 미포함 종목: <code>{errorInfo.missingCodes.join(', ')}</code>
+                유니버스 미포함 종목: <code>{viewState.missingCodes.join(', ')}</code>
               </p>
             )}
           </div>

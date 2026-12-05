@@ -285,13 +285,20 @@ test('시나리오 4: 계통수(role=tree) 키보드 탐색 및 스테핑 스톤
   }
 });
 
-test('시나리오 5: 가드레일 Ablation 탭 U/H/E 3행 비교표 · 95% CI · 인라인 SVG 자산곡선 · 발견 근거 표시', async ({
+test('시나리오 5: 가드레일 Ablation 탭 미산출(404 idle) 수동 계산 버튼 -> POST 202 폴링 -> U/H/E 3행 비교표 · 95% CI · SVG · 발견 근거 표시', async ({
   page,
 }) => {
   const fixture = await mountIsolatedResearchFixture();
   try {
     await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
     await waitWorkbenchReady(page);
+
+    // 보수적 기본값: 미산출 시 자동 CPU 연산 없이 수동 계산 버튼만 표시
+    await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('ablation-3arm-table')).toHaveCount(0);
+
+    // 명시적 수동 버튼 클릭 -> POST 202 -> 폴링 -> 200 렌더링 확인
+    await page.getByTestId('ablation-compute-btn').click();
 
     const table = page.getByTestId('ablation-3arm-table');
     await expect(table).toBeVisible({ timeout: 20_000 });

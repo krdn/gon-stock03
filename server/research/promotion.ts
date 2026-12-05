@@ -7,21 +7,17 @@
  * - 평가 직전 및 DB 영속화 직전 두 시점 모두 `getRiskHalted()`를 Fail-Closed로 재검사한다.
  */
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import { toLegacyProjection, validateStrategyGenome } from '../../shared/quant/genome.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
-import { computeDrawdownAndCvar, evaluateSimulation } from '../../shared/quant/metrics.ts';
-import { simulateStrategy } from '../../shared/quant/simulator.ts';
 import {
   evaluatePromotionGuard,
-  runWalkForwardEvaluation,
   sliceUniverseByIndex,
 } from '../../shared/quant/splits.ts';
 import type {
-  ExecutionTradeRef,
   PromotionGuardInput,
   StrategyGenomeV1,
 } from '../../shared/quant/types.ts';
+import { ResearchComputePool } from './compute-pool.ts';
 import {
   deriveServerRawExecutionBasis,
   loadResearchDatasetById,
@@ -32,7 +28,6 @@ import {
   ResearchHttpError,
   assertAllowedObjectKeys,
   assertSafeIdentifier,
-  buildResearchWfoConfig,
   canonicalJsonSha256,
   isRiskHaltedFailClosed,
   type CompatibleContractDto,
@@ -47,6 +42,7 @@ const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'getWorkspaceDbPath',
   'runId',
   'genomeId',
+  'computePool',
 ]);
 
 function assertPromotionNotHalted(getRiskHalted: (barIndex?: number) => unknown): void {
@@ -128,15 +124,18 @@ export interface CreateCandidateOptions {
   getWorkspaceDbPath: () => string;
   runId: string;
   genomeId?: unknown;
+  computePool?: ResearchComputePool;
 }
 
 /**
  * 완료(`completed` & `summary.status === 'ok'`)된 연구 라운드의 채점(`scored`) 시행에 대해
  * 서버 불변 증거만을 사용해 `evaluatePromotionGuard`를 실행하고 Candidate 레코드를 저장한다.
+ * - 무거운 동기 CPU 시뮬레이션(1x/2x + WFO)은 격리 계산 워커(`ResearchComputePool`)로 오프로딩한다.
+ * - SQLite I/O 및 `getRiskHalted()` 2중 Fail-Closed 검사는 메인 스레드에서 유지한다.
  */
-export function evaluateAndCreateCandidate(
+export async function evaluateAndCreateCandidate(
   options: CreateCandidateOptions,
-): ResearchCandidateRecord {
+): Promise<ResearchCandidateRecord> {
   assertAllowedObjectKeys(
     options as unknown as Record<string, unknown>,
     ALLOWED_CREATE_CANDIDATE_OPTION_KEYS,
@@ -267,50 +266,35 @@ export function evaluateAndCreateCandidate(
     );
   }
 
-  // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 직접 도출
+  // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 격리 워커에서 도출
   const devUniverse = sliceUniverseByIndex(universe, 0, trainDays);
-  const devSim1x = simulateStrategy(devUniverse, immutableGenome, {
-    initialCapital: PROMOTION_INITIAL_CAPITAL,
-    friction: DEFAULT_FRICTION_CONFIG,
-  });
-  const devSim2x = simulateStrategy(devUniverse, immutableGenome, {
-    initialCapital: PROMOTION_INITIAL_CAPITAL,
-    friction: { ...DEFAULT_FRICTION_CONFIG, costMultiplier: 2 },
-  });
-  const stats2x = computeDrawdownAndCvar(devSim2x.dailyReturns);
-  const wfoReport = runWalkForwardEvaluation(
-    devUniverse,
-    immutableGenome,
-    buildResearchWfoConfig(devUniverse.dates.length),
-    {
-      initialCapital: PROMOTION_INITIAL_CAPITAL,
-      friction: DEFAULT_FRICTION_CONFIG,
-    },
-  );
-
   const nBudget = Math.max(1, run.summary.nBudget);
   const nCumulative = Math.max(nBudget, options.store.countCumulativeTrials());
-  const ruleComplexityCount = immutableGenome.risk.unconstrained
-    ? 0
-    : immutableGenome.risk.rules.length;
 
-  const evalMetrics = evaluateSimulation(devSim1x, {
-    nBudget,
-    nCumulative,
-    stressExpectedReturnPct: stats2x.totalReturnPct,
-    oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
-    ruleComplexityCount,
-  });
+  const ownedPool = options.computePool ? null : new ResearchComputePool();
+  const activePool = options.computePool ?? ownedPool!;
+  let evalMetrics;
+  let evalTrades;
+  let wfoReport;
+  let stress2xTotalReturnPct: number;
+  try {
+    const computed = await activePool.runPromotionEval({
+      devUniverse,
+      genome: immutableGenome,
+      initialCapital: PROMOTION_INITIAL_CAPITAL,
+      nBudget,
+      nCumulative,
+    });
+    evalMetrics = computed.evalMetrics;
+    evalTrades = computed.evalTrades;
+    wfoReport = computed.wfoReport;
+    stress2xTotalReturnPct = computed.stress2xTotalReturnPct;
+  } finally {
+    if (ownedPool) {
+      await ownedPool.dispose();
+    }
+  }
 
-  const evalTrades: ExecutionTradeRef[] = devSim1x.trades
-    .filter((tr) => tr.bar >= devSim1x.evalStartIndex)
-    .map((tr) => ({
-      date: tr.date,
-      code: tr.code,
-      side: tr.side,
-      qty: tr.qty,
-      bar: tr.bar,
-    }));
   const { sha256: evalTradesSha256 } = canonicalJsonSha256(evalTrades);
 
   const rawBasis = deriveServerRawExecutionBasis(workspaceDbPath, universe, evalTrades, {
@@ -339,7 +323,7 @@ export function evaluateAndCreateCandidate(
     independentRoundTrips: evalMetrics.metrics.independentRoundTrips,
     distinctTradeDays: evalMetrics.metrics.distinctTradeDays,
     timeWeightedExposure: evalMetrics.metrics.timeWeightedExposure,
-    stress2xExpectedReturnPct: stats2x.totalReturnPct,
+    stress2xExpectedReturnPct: stress2xTotalReturnPct,
   };
 
   const verdict = evaluatePromotionGuard(guardInput);
@@ -370,7 +354,7 @@ export function evaluateAndCreateCandidate(
     dsrBudget: verdict.dsrBudget,
     dsrCumulative: verdict.dsrCumulative,
     oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
-    stress2xExpectedReturnPct: stats2x.totalReturnPct,
+    stress2xExpectedReturnPct: stress2xTotalReturnPct,
     corporateActionLedger,
     rawExecutionEvidence,
     rawExecutionDiagnostics,

@@ -47,9 +47,9 @@ export const WORKER_RESOURCE_LIMITS = {
 /**
  * 호스트 환경변수를 일절 상속하지 않는 격리 워커 생성 옵션을 구성한다.
  */
-export function buildIsolatedWorkerOptions(
+export function buildIsolatedWorkerOptions<T = WorkerInitData>(
   nodeEnv: string,
-  initData: WorkerInitData,
+  initData: T,
 ): WorkerOptions {
   const safeNodeEnv =
     typeof nodeEnv === 'string' && nodeEnv.trim().length > 0 ? nodeEnv.trim() : 'production';
@@ -65,23 +65,33 @@ export function buildIsolatedWorkerOptions(
 }
 
 /**
- * 현재 모듈 위치 기준으로 컴파일 산출물(`research-worker.js`) 우선,
- * 없으면 TypeScript 원본(`research-worker.ts`) URL을 반환한다.
+ * 현재 모듈 위치 기준으로 컴파일 산출물(`<baseName>.js`) 우선,
+ * 없으면 TypeScript 원본(`<baseName>.ts`) URL을 반환한다.
  */
-export function resolveWorkerScriptUrl(): URL {
-  const jsUrl = new URL('./research-worker.js', import.meta.url);
+export function resolveResearchWorkerScriptUrl(
+  baseName: 'research-worker' | 'compute-worker',
+): URL {
+  const jsUrl = new URL(`./${baseName}.js`, import.meta.url);
   if (existsSync(fileURLToPath(jsUrl))) {
     return jsUrl;
   }
-  const tsUrl = new URL('./research-worker.ts', import.meta.url);
+  const tsUrl = new URL(`./${baseName}.ts`, import.meta.url);
   if (existsSync(fileURLToPath(tsUrl))) {
     return tsUrl;
   }
   throw new ResearchHttpError(
     500,
     'WORKER_SCRIPT_MISSING',
-    'research-worker 실행 스크립트를 찾을 수 없습니다.',
+    `${baseName} 실행 스크립트를 찾을 수 없습니다.`,
   );
+}
+
+/**
+ * 현재 모듈 위치 기준으로 컴파일 산출물(`research-worker.js`) 우선,
+ * 없으면 TypeScript 원본(`research-worker.ts`) URL을 반환한다.
+ */
+export function resolveWorkerScriptUrl(): URL {
+  return resolveResearchWorkerScriptUrl('research-worker');
 }
 
 export interface ResearchRunnerOptions {

@@ -370,12 +370,40 @@ export interface ResearchOverviewResponse {
   topGenomes: ResearchGenomeRecord[];
 }
 
-/** `GET /api/research/ablation/:genomeId` 응답. */
+/** `GET /api/research/ablation/:genomeId` 200 응답. */
 export interface ResearchAblationResponse {
   genomeId: string;
   ablation: AblationReport;
   guardrailEvidence: GuardrailEvidence[];
 }
+
+/** Ablation 백그라운드 계산 상태. */
+export type AblationJobStatus = 'idle' | 'running' | 'failed';
+
+/**
+ * `GET / POST /api/research/ablation/:genomeId` 명시적 판별 유니언 응답.
+ * - `202 Accepted`를 데이터 성공(`ready`)으로 오인해 `ablation: undefined`를 반환하지 않는다.
+ */
+export type GenomeAblationFetchResult =
+  | {
+      kind: 'ready';
+      data: ResearchAblationResponse;
+    }
+  | {
+      kind: 'pending';
+      genomeId: string;
+      jobId: string;
+      status: 'running';
+    }
+  | {
+      kind: 'not_computed';
+      genomeId: string;
+      status: AblationJobStatus;
+      jobId?: string;
+      error?: string;
+      errorCode?: string;
+      message?: string;
+    };
 
 /** 연구 컬렉션별 개별 조회 오류 상태(실패를 빈 배열 0건으로 위장하지 않기 위한 분리 저장소). */
 export interface ResearchSectionErrors {
@@ -818,14 +846,149 @@ export function fetchResearchGenomeDetail(
   return researchRequest(`/genomes/${encodeURIComponent(genomeId)}`, { signal });
 }
 
-/** 게놈의 U/H/E 3팔 Paired Ablation 리포트를 조회한다 (`GET /api/research/ablation/:genomeId`). */
+function parseAblationFetchResult(
+  genomeId: string,
+  response: Response,
+  parsed: Record<string, unknown> | null,
+): GenomeAblationFetchResult {
+  if (response.status === 200) {
+    if (
+      parsed &&
+      typeof parsed.genomeId === 'string' &&
+      parsed.ablation &&
+      typeof parsed.ablation === 'object'
+    ) {
+      return {
+        kind: 'ready',
+        data: {
+          genomeId: parsed.genomeId,
+          ablation: parsed.ablation as AblationReport,
+          guardrailEvidence: Array.isArray(parsed.guardrailEvidence)
+            ? (parsed.guardrailEvidence as GuardrailEvidence[])
+            : [],
+        },
+      };
+    }
+    throw new ResearchApiError(
+      500,
+      'INVALID_ABLATION_RESPONSE',
+      'Ablation 응답 본문에 유효한 리포트 데이터가 없습니다.',
+      parsed ?? {},
+    );
+  }
+
+  if (response.status === 202) {
+    return {
+      kind: 'pending',
+      genomeId: typeof parsed?.genomeId === 'string' ? parsed.genomeId : genomeId,
+      jobId: typeof parsed?.jobId === 'string' ? parsed.jobId : '',
+      status: 'running',
+    };
+  }
+
+  if (
+    response.status === 404 &&
+    (parsed?.error === 'ABLATION_NOT_COMPUTED' || parsed?.code === 'ABLATION_NOT_COMPUTED')
+  ) {
+    const rawStatus = parsed?.status;
+    const status: AblationJobStatus =
+      rawStatus === 'running' || rawStatus === 'failed' || rawStatus === 'idle'
+        ? rawStatus
+        : 'idle';
+    const jobId = typeof parsed?.jobId === 'string' && parsed.jobId.length > 0 ? parsed.jobId : undefined;
+    const errorCode = typeof parsed?.errorCode === 'string' ? parsed.errorCode : undefined;
+    const message = typeof parsed?.message === 'string' ? parsed.message : undefined;
+    const error = typeof parsed?.error === 'string' ? parsed.error : undefined;
+    return {
+      kind: 'not_computed',
+      genomeId: typeof parsed?.genomeId === 'string' ? parsed.genomeId : genomeId,
+      status,
+      ...(jobId !== undefined ? { jobId } : {}),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(error !== undefined ? { error } : {}),
+      ...(message !== undefined ? { message } : {}),
+    };
+  }
+
+  const code =
+    parsed && typeof parsed.code === 'string'
+      ? parsed.code
+      : parsed && typeof parsed.errorCode === 'string'
+        ? parsed.errorCode
+        : `HTTP_${response.status}`;
+  const message =
+    parsed && typeof parsed.message === 'string'
+      ? parsed.message
+      : parsed && typeof parsed.error === 'string'
+        ? parsed.error
+        : `Ablation 요청에 실패했습니다 (HTTP ${response.status}).`;
+  throw new ResearchApiError(response.status, code, message, parsed ?? {});
+}
+
+async function requestGenomeAblationRaw(
+  genomeId: string,
+  method: 'GET' | 'POST',
+  signal?: AbortSignal,
+): Promise<GenomeAblationFetchResult> {
+  const init: RequestInit = {
+    method,
+    signal,
+  };
+  if (method === 'POST') {
+    init.headers = {
+      'Content-Type': 'application/json',
+      'X-Workbench': 'local',
+    };
+    init.body = '{}';
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`/api/research/ablation/${encodeURIComponent(genomeId)}`, init);
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) {
+      throw err;
+    }
+    throw new ResearchApiError(
+      0,
+      'NETWORK_ERROR',
+      err instanceof Error ? `네트워크 요청 실패: ${err.message}` : '연구 서버와 통신할 수 없습니다.',
+    );
+  }
+
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = (await response.json()) as Record<string, unknown> | null;
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) {
+      throw err;
+    }
+    parsed = null;
+  }
+
+  return parseAblationFetchResult(genomeId, response, parsed);
+}
+
+/**
+ * 게놈의 U/H/E 3팔 Paired Ablation 리포트를 순수 읽기 전용으로 조회한다
+ * (`GET /api/research/ablation/:genomeId`).
+ */
 export function fetchGenomeAblation(
   genomeId: string,
   signal?: AbortSignal,
-): Promise<ResearchAblationResponse> {
-  return researchRequest<ResearchAblationResponse>(`/ablation/${encodeURIComponent(genomeId)}`, {
-    signal,
-  });
+): Promise<GenomeAblationFetchResult> {
+  return requestGenomeAblationRaw(genomeId, 'GET', signal);
+}
+
+/**
+ * 게놈의 U/H/E 3팔 Paired Ablation 백그라운드 계산을 명시적으로 시작한다
+ * (`POST /api/research/ablation/:genomeId`, `X-Workbench: local` 포함).
+ */
+export function triggerGenomeAblation(
+  genomeId: string,
+  signal?: AbortSignal,
+): Promise<GenomeAblationFetchResult> {
+  return requestGenomeAblationRaw(genomeId, 'POST', signal);
 }
 
 /** Shadow Arena 세션 목록을 조회한다 (`GET /api/research/arena`). */

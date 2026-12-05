@@ -8,19 +8,16 @@
  *   `completed` / `halted` / `cancelled` 종료 전이 및 `dispose()` 시 즉시 정리된다.
  */
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import { computeGenomeId, validateStrategyGenome } from '../../shared/quant/genome.ts';
 import { computeDrawdownAndCvar, evaluateSimulation } from '../../shared/quant/metrics.ts';
 import { isPortfolioSignal } from '../../shared/quant/signals.ts';
-import {
-  replaySpotLedgerFromTrades,
-  simulateStrategy,
-} from '../../shared/quant/simulator.ts';
+import { replaySpotLedgerFromTrades } from '../../shared/quant/simulator.ts';
 import type {
   SimulationResult,
   StrategyGenomeV1,
   UniverseSeries,
 } from '../../shared/quant/types.ts';
+import { ResearchComputePool } from './compute-pool.ts';
 import {
   loadResearchDatasetById,
   parseResearchDatasetId,
@@ -141,18 +138,28 @@ export interface ArenaEngineOptions {
   store: ResearchStore;
   getRiskHalted: (barIndex?: number) => unknown;
   getWorkspaceDbPath: () => string;
+  computePool?: ResearchComputePool;
 }
 
 export class ArenaEngine {
   private readonly store: ResearchStore;
   private readonly getRiskHalted: (barIndex?: number) => unknown;
   private readonly getWorkspaceDbPath: () => string;
+  private readonly computePool: ResearchComputePool;
+  private readonly ownsComputePool: boolean;
   private readonly bundleCache = new Map<string, CachedArenaBundle>();
 
   constructor(options: ArenaEngineOptions) {
     this.store = options.store;
     this.getRiskHalted = options.getRiskHalted;
     this.getWorkspaceDbPath = options.getWorkspaceDbPath;
+    if (options.computePool) {
+      this.computePool = options.computePool;
+      this.ownsComputePool = false;
+    } else {
+      this.computePool = new ResearchComputePool();
+      this.ownsComputePool = true;
+    }
   }
 
   /**
@@ -163,10 +170,13 @@ export class ArenaEngine {
   }
 
   /**
-   * 엔진 종료 시 모든 캐시된 Arena 시뮬레이션 번들을 즉시 해제한다.
+   * 엔진 종료 시 모든 캐시된 Arena 시뮬레이션 번들을 즉시 해제하고 자체 워커 풀을 정리한다.
    */
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.bundleCache.clear();
+    if (this.ownsComputePool) {
+      await this.computePool.dispose();
+    }
   }
 
   private assertNotHaltedForStart(): void {
@@ -180,7 +190,7 @@ export class ArenaEngine {
     }
   }
 
-  private getOrComputeBundle(
+  private async getOrComputeBundle(
     session: {
       id: string;
       datasetId: ResearchArenaSessionRecord['datasetId'];
@@ -188,7 +198,7 @@ export class ArenaEngine {
       genomeIds: readonly string[];
     },
     retainInCache = true,
-  ): CachedArenaBundle {
+  ): Promise<CachedArenaBundle> {
     const cached = this.bundleCache.get(session.id);
     if (cached) {
       if (retainInCache) {
@@ -219,20 +229,22 @@ export class ArenaEngine {
       );
     }
 
-    const strategies: CachedStrategySimulation[] = session.genomeIds.map((gid) => {
+    const entries = session.genomeIds.map((gid) => {
       const rec = this.store.getGenomeOrThrow(gid);
       const boundGenome = bindArenaGenomeToUniverse(rec.genome, universe);
-      const simulation = simulateStrategy(universe, boundGenome, {
-        initialCapital: ARENA_INITIAL_CAPITAL,
-        friction: DEFAULT_FRICTION_CONFIG,
-      });
       return {
         requestedGenomeId: gid,
         originalGenome: rec.genome,
         boundGenome,
-        simulation,
       };
     });
+
+    const computed = await this.computePool.runArenaSimulate({
+      universe,
+      initialCapital: ARENA_INITIAL_CAPITAL,
+      entries,
+    });
+    const strategies: CachedStrategySimulation[] = computed.strategies;
 
     const bundle: CachedArenaBundle = { universe, strategies };
     if (retainInCache) {
@@ -518,12 +530,12 @@ export class ArenaEngine {
   /**
    * 신규 Shadow Arena 세션을 생성한다.
    */
-  startArena(input: {
+  async startArena(input: {
     genomeIds?: unknown;
     datasetId?: unknown;
     speedMode?: unknown;
     haltAtBarIndex?: unknown;
-  }): ResearchArenaSessionRecord {
+  }): Promise<ResearchArenaSessionRecord> {
     this.assertNotHaltedForStart();
 
     if (!Array.isArray(input.genomeIds)) {
@@ -595,7 +607,13 @@ export class ArenaEngine {
     const id = `arena-${randomUUID()}`;
     const now = new Date().toISOString();
     const datasetSha = loaded.universe.datasetSha ?? loaded.summary.datasetSha ?? '';
-    const bundle = this.getOrComputeBundle({ id, datasetId, datasetSha, genomeIds }, true);
+    const bundle = await this.getOrComputeBundle({ id, datasetId, datasetSha, genomeIds }, true);
+    try {
+      this.assertNotHaltedForStart();
+    } catch (err) {
+      this.bundleCache.delete(id);
+      throw err;
+    }
     const initialProj = this.projectAtCursor(bundle, datasetId, 0, haltAtBarIndex);
 
     const initialEvents: ArenaEventEntry[] = [
@@ -643,10 +661,10 @@ export class ArenaEngine {
    *   정확히 동일한 `tapeCursor`, 테이프 결정론 `haltedAtSeq`(`barIndex + 2`), `{ seq, type: 'HALT_STOP', barIndex }`,
    *   순위표 및 부분 원장 해시(`partialLedgerHash`)로 정지하며 `bundleCache`에서 즉시 제거한다.
    */
-  stepArena(
+  async stepArena(
     arenaId: string,
     input: { bars?: unknown; expectedRevision?: unknown; haltAtBarIndex?: unknown } = {},
-  ): ResearchArenaSessionRecord {
+  ): Promise<ResearchArenaSessionRecord> {
     const session = this.store.getArenaSessionOrThrow(arenaId);
 
     let casRevision = session.revision;
@@ -732,7 +750,7 @@ export class ArenaEngine {
       return session;
     }
 
-    const bundle = this.getOrComputeBundle(session, true);
+    const bundle = await this.getOrComputeBundle(session, true);
     const totalBars = bundle.universe.dates.length;
 
     const haltAtBar = (barIndex: number): never => {
