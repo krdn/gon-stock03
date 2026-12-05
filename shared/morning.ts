@@ -171,9 +171,13 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function escapeCharClass(chars: string): string {
+  return chars.replace(/[\\\]^-]/g, '\\$&');
+}
+
 const KOREAN_PARTICLES =
   '에서는|에서도|에서만|으로는|으로도|으로부터|로부터|에게서|에게는|에게도|부터는|까지는|보다는|처럼은|에는|에도|에만|로는|로도|과의|와의|만의|에서|에게|으로|부터|까지|보다|처럼|조차|마저|이나|이랑|이며|하고|은|는|이|가|을|를|의|와|과|도|만|에|로|나|랑|며';
-const TRAILING_BOUNDARY = `(?:(?![가-힣A-Za-z0-9&-])|(?:${KOREAN_PARTICLES})(?![가-힣A-Za-z0-9]))`;
+const TRAILING_BOUNDARY = `(?:(?![가-힣A-Za-z0-9&\\-])|(?:${KOREAN_PARTICLES})(?![가-힣A-Za-z0-9]))`;
 
 function textMatchesCandidate(text: string, candidate: Pick<MorningCandidate, 'code' | 'name'>): boolean {
   const normalized = text.replace(/\s+/g, ' ').trim();
@@ -186,8 +190,8 @@ function textMatchesCandidate(text: string, candidate: Pick<MorningCandidate, 'c
   const name = candidate.name.replace(/\s+/g, ' ').trim();
   if (name.length < 2) return false;
   const escaped = escapeRegExp(name);
-  if (/^[A-Za-z0-9 .&+-]+$/.test(name)) {
-    const tokenPattern = new RegExp(`(?<![가-힣A-Za-z0-9&_-])${escaped}${TRAILING_BOUNDARY}`, 'i');
+  if (/^[A-Za-z0-9 .&+\-]+$/.test(name)) {
+    const tokenPattern = new RegExp(`(?<![가-힣A-Za-z0-9&_\\-])${escaped}${TRAILING_BOUNDARY}`, 'i');
     return tokenPattern.test(normalized);
   }
   const hangulPattern = new RegExp(`(?<![가-힣A-Za-z0-9])${escaped}${TRAILING_BOUNDARY}`, 'i');
@@ -227,7 +231,9 @@ const AMBIGUOUS_DISCLOSURE_NOUNS = new Set([
   '관계사',
 ]);
 
-const UNICODE_DASH_CLASS = '[-–—―−‐‑﹣－]';
+const UNICODE_DASH_CHARS = '-–—―−‐‑﹣－';
+const ESCAPED_UNICODE_DASH_CHARS = escapeCharClass(UNICODE_DASH_CHARS);
+const UNICODE_DASH_CLASS = `[${ESCAPED_UNICODE_DASH_CHARS}]`;
 
 const CORPORATE_AFFILIATE_SUFFIX_CORE =
   '홀딩스|지주|투자증권|증권|생명|손해보험|화재|카드|캐피탈|건설|중공업|전자|바이오|제약|화학|물산|엔터테인먼트|엔터|모빌리티|텔레콤|알파|이노베이션|솔루션|네트웍스|로지스틱스|디스플레이|엔지니어링|에어로스페이스|오토에버|모비스|글로비스|위아|로템|하이닉스|전기|리츠|스팩|에프앤비|베스트코|SDI|SDS|2우B|1우|우';
@@ -354,7 +360,7 @@ export function matchesDisclosureItem(
 
   const name = candidate.name.replace(/\s+/g, ' ').trim();
   if (name.length < 2) return false;
-  const isAsciiName = /^[A-Za-z0-9 .&+-]+$/.test(name);
+  const isAsciiName = /^[A-Za-z0-9 .&+\-]+$/.test(name);
   const isAsciiUpperShortTicker = /^[A-Z][A-Z0-9]{1,3}$/.test(name);
 
   if (!isAsciiUpperShortTicker && (name.length <= 2 || AMBIGUOUS_DISCLOSURE_NOUNS.has(name))) {
@@ -363,7 +369,7 @@ export function matchesDisclosureItem(
 
   const escaped = escapeRegExp(name);
   const leadingLookbehind = isAsciiName
-    ? `(?<![가-힣A-Za-z0-9&_${UNICODE_DASH_CLASS.slice(1, -1)}])`
+    ? `(?<![가-힣A-Za-z0-9&_${ESCAPED_UNICODE_DASH_CHARS}])`
     : '(?<![가-힣A-Za-z0-9])';
   const flags = isAsciiUpperShortTicker ? 'g' : 'gi';
   const namePattern = new RegExp(`${leadingLookbehind}${escaped}`, flags);

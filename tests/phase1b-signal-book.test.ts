@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2701,3 +2702,856 @@ test('R3-6. 한 잔고 필드가 null이어도 다른 필드가 무효(0/음수/
     assert.equal(res.candidates[0].allocatedBudget, 0, label);
   }
 });
+
+test(
+  'R4-B1. executeEntrySignal 구매력 조회 대기 중 ABA 위험 한도 왕복 + 동일 업종 보유 증가로 예산 0 축소 시 KIS /order-cash 매수 0건 차단',
+  async (t) => {
+    const nowMs = Date.parse('2026-12-03T10:15:00+09:00');
+    t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+    const dir = mkdtempSync(join(tmpdir(), 'phase1b-r4-b1-'));
+    const store = new Store(join(dir, 'workspace.sqlite'));
+
+    class FakeWs extends EventEmitter {
+      sent: string[] = [];
+      send(raw: string) {
+        this.sent.push(raw);
+      }
+      pong(_raw: string) {}
+      terminate() {
+        this.emit('close');
+      }
+      frame(raw: string) {
+        this.emit('message', Buffer.from(raw), false);
+      }
+    }
+
+    const sockets: FakeWs[] = [];
+    let buyingPowerEntered = false;
+    let notifyBuyingPowerEntered!: () => void;
+    const buyingPowerEnteredPromise = new Promise<void>((r) => {
+      notifyBuyingPowerEntered = r;
+    });
+    let releaseBuyingPower!: () => void;
+    const buyingPowerGate = new Promise<void>((r) => {
+      releaseBuyingPower = r;
+    });
+    let orderCashBuyRequests = 0;
+
+    try {
+      seedMasters(store, [
+        { code: '005930', name: '삼성전자', sector: '반도체' },
+        { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+      ]);
+      store.saveMorningScanSymbol('005930', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('005930', '20261202', 60));
+      store.saveMorningScanSymbol('000660', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('000660', '20261202', 60));
+      store.update((s) => {
+        s.risk.maxPosition = 5_000_000;
+        s.risk.maxOrder = 2_000_000;
+        s.risk.dailyLoss = 300_000;
+      });
+
+      const kis = new KisClient(
+        {
+          key: 'PS_TEST_APP_KEY_1234567890',
+          secret: 'PS_TEST_APP_SECRET_1234567890',
+          account: '50123456',
+          product: '01',
+        },
+        async (input, init) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+          if (url.pathname.endsWith('/oauth2/tokenP')) {
+            return Response.json({
+              access_token: 'tok-r4-b1',
+              expires_in: 86400,
+              access_token_token_expired: '2026-12-04 00:00:00',
+            });
+          }
+          if (url.pathname.endsWith('/oauth2/Approval')) {
+            return Response.json({ approval_key: 'APPROVAL_KEY_R4B1' });
+          }
+          if (url.pathname.endsWith('/inquire-balance')) {
+            return Response.json({
+              rt_cd: '0',
+              output1: [],
+              output2: [{ dnca_tot_amt: '10000000', tot_evlu_amt: '10000000', prvs_rcdl_excc_amt: '10000000' }],
+            });
+          }
+          if (url.pathname.endsWith('/inquire-daily-ccld')) {
+            return Response.json({ rt_cd: '0', output1: [] });
+          }
+          if (url.pathname.endsWith('/inquire-price')) {
+            return Response.json({
+              rt_cd: '0',
+              output: {
+                stck_prpr: '72000',
+                prdy_ctrt: '1.25',
+                stck_mxpr: '91000',
+                stck_llam: '49000',
+                aspr_unit: '100',
+                temp_stop_yn: 'N',
+                acml_vol: '1500000',
+                bstp_kor_isnm: '반도체',
+                sltr_yn: 'N',
+                stck_shrn_iscd: '005930',
+              },
+            });
+          }
+          if (url.pathname.endsWith('/inquire-asking-price-exp-ccn')) {
+            const output1: Record<string, string> = { aspr_acpt_hour: '101500' };
+            for (let i = 1; i <= 10; i++) {
+              output1[`askp${i}`] = String(72_000 + (i - 1) * 100);
+              output1[`askp_rsqn${i}`] = '50';
+              output1[`bidp${i}`] = String(71_900 - (i - 1) * 100);
+              output1[`bidp_rsqn${i}`] = '50';
+            }
+            return Response.json({ rt_cd: '0', output1 });
+          }
+          if (url.pathname.endsWith('/inquire-psbl-order')) {
+            buyingPowerEntered = true;
+            notifyBuyingPowerEntered();
+            await buyingPowerGate;
+            return Response.json({
+              rt_cd: '0',
+              output: {
+                nrcvb_buy_qty: '100',
+                nrcvb_buy_amt: '10000000',
+                ord_psbl_cash: '10000000',
+              },
+            });
+          }
+          if (url.pathname.endsWith('/order-cash')) {
+            const tr = new Headers(init?.headers).get('tr_id');
+            if (tr === 'VTTC0012U') orderCashBuyRequests++;
+            return Response.json({ rt_cd: '0', output: { ODNO: '000001', KRX_FWDG_ORD_ORGNO: '91252' } });
+          }
+          return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+        },
+        0,
+        undefined,
+        () => nowMs,
+      );
+
+      const paper = new PaperBroker(store, kis);
+      const realtime = new Realtime(
+        store,
+        paper,
+        {
+          approvalKey: 'APPROVAL_KEY_R4B1',
+          htsId: 'TEST_HTS_R4B1',
+          session: {
+            date: '2026-12-03',
+            open: '09:00',
+            close: '15:30',
+            verified: true,
+          },
+        },
+        () => {
+          const sock = new FakeWs();
+          sockets.push(sock);
+          return sock as never;
+        },
+        () => nowMs,
+      );
+      const market = new MarketData(store, kis, fetch, () => false);
+      const sync = new MarketDataSync(store, kis, market, () => false);
+      const autopilot = new PaperAutopilot({
+        store,
+        kis,
+        paper,
+        realtime,
+        sync,
+        dedicatedRun: false,
+        now: () => nowMs,
+      });
+
+      try {
+        const account = kis.accountFingerprint();
+        store.saveMorning(account, {
+          id: 'morning-r4-b1',
+          day: '2026-12-03',
+          createdAt: '2026-12-03T08:30:00.000+09:00',
+          cutoff: '2026-12-03T08:30:00.000+09:00',
+          cash: 10_000_000,
+          equity: 10_000_000,
+          holdings: [],
+          conclusion: 'R4-B1 장전 기준자산 시드',
+          exposureComplete: true,
+          universe: 2,
+          evaluated: 2,
+          watch: [],
+          candidates: [],
+          retainedCash: 10_000_000,
+          dailyLoss: 300_000,
+          indicators: [],
+          news: [],
+          gaps: [],
+          approvalBlocked: false,
+          approvalBlockReasons: [],
+          approvedAt: null,
+        });
+        store.saveAutopilotBaselineState(account, '2026-12-03', {
+          preOpenVerified: true,
+          unverified: false,
+          reason: null,
+          updatedAt: '2026-12-02T23:50:00.000Z',
+        });
+        store.seedOrRaiseAutopilotBaseline({
+          account,
+          day: '2026-12-03',
+          currentEquity: 10_000_000,
+          candidateBaselineEquity: 10_000_000,
+          dailyLossLimit: 300_000,
+          nowIso: '2026-12-02T23:50:00.000Z',
+        });
+        const cfg = store.autopilotConfig();
+        autopilot.updatePolicy({
+          expectedRevision: cfg.revision,
+          policy: {
+            executionMode: 'live_paper',
+            maxPositionAmount: 5_000_000,
+            maxOrderAmount: 2_000_000,
+          },
+        });
+
+        await autopilot.arm({});
+        const sock = sockets.at(-1)!;
+        assert.ok(sock, 'live_ws 소켓 생성 확인');
+        sock.emit('open');
+        for (const subCode of autopilot.snapshot().signalBook!.subscribedCodes) {
+          sock.frame(JSON.stringify({ header: { tr_id: 'H0STCNT0', tr_key: subCode }, body: { rt_cd: '0' } }));
+        }
+        sock.frame(
+          JSON.stringify({
+            header: { tr_id: 'H0STCNI9', tr_key: 'TEST_HTS_R4B1' },
+            body: { rt_cd: '0', output: { key: '0123456789abcdef0123456789abcdef', iv: '0123456789abcdef' } },
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(autopilot.snapshot().phase, 'live_ws');
+
+        const initialSamsung = autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '005930')!;
+        assert.ok(initialSamsung.allocatedBudget >= 72_000, '초기 삼성전자 배정 예산 확인');
+
+        // 1) 실시간 틱으로 executeEntrySignal 시작 → buyingPower(/inquire-psbl-order)에서 일시 정지
+        const row = Array(47).fill('0');
+        row[0] = '005930';
+        row[1] = '101500';
+        row[2] = '72000';
+        row[13] = '100000';
+        row[33] = '20261203';
+        row[35] = 'N';
+        sock.frame(`0|H0STCNT0|001|${row.join('^')}`);
+
+        let bpTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            buyingPowerEnteredPromise,
+            new Promise<never>((_, reject) => {
+              bpTimer = setTimeout(() => {
+                const snap = autopilot.snapshot();
+                reject(
+                  new Error(
+                    `buyingPower timeout: phase=${snap.phase}, events=${JSON.stringify(snap.events.slice(0, 10))}`,
+                  ),
+                );
+              }, 1500);
+            }),
+          ]);
+        } finally {
+          if (bpTimer !== undefined) clearTimeout(bpTimer);
+        }
+        assert.equal(buyingPowerEntered, true, '실제 executeEntrySignal -> buyingPower 대기 진입 확인');
+
+        // 2) 대기 중 A→B: 위험 한도 축소 + 동일 업종 SK하이닉스 60주×100,000원(=6,000,000원) 보유 반영 + onRiskUpdated()
+        store.update((s) => {
+          s.risk.maxPosition = 1_000_000;
+        });
+        store.replaceAutopilotPositions(account, [
+          {
+            code: '000660',
+            name: 'SK하이닉스',
+            kind: 'stock',
+            qty: 60,
+            sellableQty: 60,
+            averagePrice: 100_000,
+            currentPrice: 100_000,
+            highestPrice: 100_000,
+            atrValue: null,
+            stopLossPrice: 90_000,
+            chandelierStopPrice: null,
+            effectiveStopPrice: 90_000,
+            takeProfitPrice: 110_000,
+            distanceToStopPct: 10,
+            entryDay: '2026-12-03',
+            carriedOver: false,
+            managedByAutopilot: true,
+            managedQty: 60,
+            updatedAt: new Date(nowMs).toISOString(),
+          },
+        ]);
+        autopilot.onRiskUpdated();
+        assert.equal(
+          autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '005930')!.allocatedBudget,
+          0,
+          '동일 업종 보유 초과로 삼성전자 예산 0으로 축소',
+        );
+
+        // 3) 대기 중 B→A: 위험 한도를 원래 값(5,000,000)으로 복원 + onRiskUpdated() (ABA 왕복!)
+        store.update((s) => {
+          s.risk.maxPosition = 5_000_000;
+        });
+        autopilot.onRiskUpdated();
+        assert.equal(
+          autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '005930')!.allocatedBudget,
+          0,
+          'ABA 복원 후에도 동일 업종 6,000,000원 보유 때문에 최신 SignalBook 예산은 여전히 0',
+        );
+
+        // 4) buyingPower 응답 재개 후 비동기 진입 종료 대기
+        releaseBuyingPower();
+        await new Promise((r) => setTimeout(r, 30));
+        await autopilot.flushQueue();
+
+        assert.equal(orderCashBuyRequests, 0, 'ABA 위험 세대·최신 예산 축소 감지 시 /order-cash 매수 요청 0건이어야 한다');
+        const blockedEvents = autopilot
+          .snapshot()
+          .events.filter((ev) => ev.kind === 'order_blocked' && ev.code === '005930');
+        assert.ok(blockedEvents.length >= 1, '매수 계획 폐기/차단 이벤트가 기록되어야 한다');
+      } finally {
+        autopilot.close();
+        realtime.stop(true);
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'R4-M1. 잔고 미확정(status=error 또는 complete=false) 시 commitSignalBookWithRiskGuard는 기존 영속 SignalBook 예산을 하향 상한으로 적용하고 신규 후보는 0으로 보류한다',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T10:15:00+09:00');
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ]);
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 20;
+    });
+
+    const unconfirmedCases: Array<[string, ConnectionState]> = [
+      [
+        'status=error',
+        {
+          ...makeConnection({ cash: 10_000, totalEquity: 10_000, positions: [] }),
+          status: {
+            ...makeConnection().status,
+            phase: 'error',
+            complete: true,
+            error: 'upstream 500',
+          },
+        },
+      ],
+      [
+        'complete=false',
+        {
+          ...makeConnection({ cash: 10_000, totalEquity: 10_000, positions: [] }),
+          status: {
+            ...makeConnection().status,
+            phase: 'ready',
+            complete: false,
+          },
+        },
+      ],
+    ];
+
+    for (const [label, unconfirmedConn] of unconfirmedCases) {
+      const kis = new KisClient(
+        {
+          key: 'PS_TEST_APP_KEY_1234567890',
+          secret: 'PS_TEST_APP_SECRET_1234567890',
+          account: '50123456',
+          product: '01',
+        },
+        async () => Response.json({ rt_cd: '0', output: [], output1: [], output2: [] }),
+        0,
+      );
+      kis.connection = () => unconfirmedConn;
+
+      const paper = new PaperBroker(store, kis);
+      const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+      const market = new MarketData(store, kis, fetch, () => false);
+      const sync = new MarketDataSync(store, kis, market, () => false);
+      const autopilot = new PaperAutopilot({
+        store,
+        kis,
+        paper,
+        realtime,
+        sync,
+        dedicatedRun: false,
+        now: () => nowMs,
+      });
+
+      try {
+        const account = kis.accountFingerprint();
+        const existingBook: PaperAutopilotSignalBook = {
+          day: '2026-12-03',
+          inputsHash: '1'.repeat(64),
+          generatedAt: new Date(nowMs).toISOString(),
+          midSession: false,
+          cautiousMacro: false,
+          studioCandidatesUsed: 0,
+          subscribedCodes: ['005930'],
+          candidates: [
+            makeCandidateStub({
+              code: '005930',
+              name: '삼성전자',
+              sector: '반도체',
+              allocatedBudget: 1,
+              originalAllocatedBudget: 80,
+              exposureRoom: 1,
+            }),
+          ],
+          warnings: [],
+          etfBaskets: {},
+          unvaluedHeldEtf: false,
+        };
+        store.saveAutopilotSignalBook(
+          account,
+          '2026-12-03',
+          existingBook.inputsHash,
+          existingBook,
+          new Date(nowMs).toISOString(),
+        );
+
+        const candidateBook: PaperAutopilotSignalBook = {
+          ...existingBook,
+          inputsHash: '2'.repeat(64),
+          subscribedCodes: ['005930', '000660'],
+          candidates: [
+            makeCandidateStub({
+              code: '005930',
+              name: '삼성전자',
+              sector: '반도체',
+              allocatedBudget: 80,
+              originalAllocatedBudget: 80,
+              exposureRoom: 100,
+            }),
+            makeCandidateStub({
+              code: '000660',
+              name: 'SK하이닉스',
+              sector: '반도체',
+              allocatedBudget: 80,
+              originalAllocatedBudget: 80,
+              exposureRoom: 100,
+            }),
+          ],
+        };
+
+        const currentRev = (autopilot as unknown as {
+          observeCurrentRisk(): { observedRev: number };
+        }).observeCurrentRisk().observedRev;
+        const committed = (autopilot as unknown as {
+          commitSignalBookWithRiskGuard(p: {
+            account: string;
+            day: string;
+            candidateBook: PaperAutopilotSignalBook;
+            buildPolicy: PaperAutopilotPolicy;
+            buildStartRiskRev: number;
+            connection: ConnectionState;
+            nowIso: string;
+          }): PaperAutopilotSignalBook;
+        }).commitSignalBookWithRiskGuard({
+          account,
+          day: '2026-12-03',
+          candidateBook,
+          buildPolicy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 20 },
+          buildStartRiskRev: currentRev,
+          connection: unconfirmedConn,
+          nowIso: new Date(nowMs + 1_000).toISOString(),
+        });
+
+        const persisted = store.autopilotSignalBook(account, '2026-12-03')!.book;
+        for (const [tag, book] of [
+          ['returned', committed],
+          ['persisted', persisted],
+        ] as const) {
+          const samsung = book.candidates.find((c) => c.code === '005930')!;
+          const hynix = book.candidates.find((c) => c.code === '000660')!;
+          assert.ok(samsung.allocatedBudget <= 1, `${label}/${tag}: 기존 후보 예산 <= 1 유지`);
+          assert.ok(samsung.exposureRoom <= 1, `${label}/${tag}: 기존 후보 exposureRoom <= 1 유지`);
+          assert.equal(hynix.allocatedBudget, 0, `${label}/${tag}: 기존 저장본에 없던 신규 후보는 예산 0`);
+          assert.equal(hynix.exposureRoom, 0, `${label}/${tag}: 기존 저장본에 없던 신규 후보는 exposureRoom 0`);
+        }
+      } finally {
+        autopilot.close();
+        realtime.stop(true);
+      }
+    }
+  }),
+);
+
+test(
+  'R4-M2. 문자 클래스 하이픈 이스케이프: 가운뎃점(·)·슬래시·쉼표 복수 종목 공시에서 영문 종목명(KT·NAVER) 미탐 0건 및 계열사 오탐 차단 유지',
+  withTempStore(async (store) => {
+    const kt = { code: '030200', name: 'KT' };
+    const naver = { code: '035420', name: 'NAVER' };
+    const samsung = { code: '005930', name: '삼성전자' };
+    const daesang = { code: '001680', name: '대상' };
+    const hyundai = { code: '005380', name: '현대차' };
+
+    const mustMatch: Array<[string, { code: string; name: string }]> = [
+      ['삼성전자·KT 거래정지', kt],
+      ['삼성전자·KT 거래정지', samsung],
+      ['삼성전자·NAVER 거래정지', naver],
+      ['KT·삼성전자 거래정지', kt],
+      ['삼성전자/KT 거래정지', kt],
+      ['삼성전자, KT 거래정지', kt],
+    ];
+    for (const [title, cand] of mustMatch) {
+      assert.equal(matchesDisclosureItem({ title }, cand), true, `미탐 차단 실패: "${title}" vs ${cand.name}`);
+    }
+
+    const mustNotMatch: Array<[string, { code: string; name: string }]> = [
+      ['대상–홀딩스 거래정지', daesang],
+      ['현대차-증권의 거래정지', hyundai],
+      ['KTB 거래정지 안내', kt],
+      ['KT&G 거래정지 안내', kt],
+      ['KT-알파 거래정지', kt],
+    ];
+    for (const [title, cand] of mustNotMatch) {
+      assert.equal(matchesDisclosureItem({ title }, cand), false, `오탐 차단 실패: "${title}" vs ${cand.name}`);
+    }
+
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '030200', name: 'KT', sector: '통신' },
+      { code: '035420', name: 'NAVER', sector: '인터넷' },
+      { code: '001680', name: '대상', sector: '식품' },
+      { code: '005380', name: '현대차', sector: '자동차' },
+    ]);
+    for (const code of ['005930', '030200', '035420', '001680', '005380']) {
+      store.saveMorningScanSymbol(code, '20261202', 'cal-v1', 'passed', makeKrxTradingBars(code, '20261202', 60));
+    }
+
+    const book = await buildAutopilotSignalBook({
+      store,
+      kis: createFakeKis(),
+      account: 'acc-r4-m2',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      connection: makeConnection(),
+      extraDisclosures: [
+        {
+          publisher: 'RSS',
+          title: '삼성전자·KT 거래정지',
+          url: 'https://example.com/r4-m2/1',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+        {
+          publisher: 'RSS',
+          title: '삼성전자·NAVER 거래정지',
+          url: 'https://example.com/r4-m2/2',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+        {
+          publisher: 'RSS',
+          title: '대상–홀딩스 거래정지',
+          url: 'https://example.com/r4-m2/3',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+        {
+          publisher: 'RSS',
+          title: '현대차-증권의 거래정지',
+          url: 'https://example.com/r4-m2/4',
+          publishedAt: '2026-12-03T08:00:00+09:00',
+        },
+      ],
+    });
+
+    for (const vetoCode of ['005930', '030200', '035420']) {
+      const cand = book.candidates.find((c) => c.code === vetoCode)!;
+      assert.equal(cand.vetoed, true, `${vetoCode} 가운뎃점 공시 veto=true`);
+      assert.equal(cand.allocatedBudget, 0, `${vetoCode} 가운뎃점 공시 예산 0`);
+    }
+    assert.equal(book.candidates.find((c) => c.code === '001680')!.vetoed, false);
+    assert.equal(book.candidates.find((c) => c.code === '005380')!.vetoed, false);
+  }),
+);
+
+test(
+  'R4-m1. live observedAt이 최신이고 lastSuccessAt이 null일 때 구 fallback(보유 0)을 고르지 않고 최신 보유 노출(예산 0)을 유지하며, 시각 불완전 시 보수 병합한다',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T10:16:00+09:00');
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ]);
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 80;
+    });
+
+    const liveNewerObservedNullSuccess: ConnectionState = {
+      ...makeConnection({
+        cash: 10_000,
+        totalEquity: 10_000,
+        positions: [{ code: '005930', name: '삼성전자', qty: 10, average: 10, price: 10 }],
+      }),
+      status: {
+        ...makeConnection().status,
+        phase: 'ready',
+        complete: true,
+        observedAt: '2026-12-03T01:16:00.000Z',
+        lastSuccessAt: null,
+      },
+    };
+    const fallbackOlderZeroHolding: ConnectionState = {
+      ...makeConnection({ cash: 10_000, totalEquity: 10_000, positions: [] }),
+      status: {
+        ...makeConnection().status,
+        phase: 'ready',
+        complete: true,
+        observedAt: '2026-12-03T01:15:00.000Z',
+        lastSuccessAt: '2026-12-03T01:15:00.000Z',
+      },
+    };
+
+    const kis = new KisClient(
+      {
+        key: 'PS_TEST_APP_KEY_1234567890',
+        secret: 'PS_TEST_APP_SECRET_1234567890',
+        account: '50123456',
+        product: '01',
+      },
+      async () => Response.json({ rt_cd: '0', output: [], output1: [], output2: [] }),
+      0,
+    );
+    let currentLiveConn = liveNewerObservedNullSuccess;
+    kis.connection = () => currentLiveConn;
+
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+    const market = new MarketData(store, kis, fetch, () => false);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => nowMs,
+    });
+
+    try {
+      const account = kis.accountFingerprint();
+      const candidateBook: PaperAutopilotSignalBook = {
+        day: '2026-12-03',
+        inputsHash: '9'.repeat(64),
+        generatedAt: new Date(nowMs).toISOString(),
+        midSession: false,
+        cautiousMacro: false,
+        studioCandidatesUsed: 0,
+        subscribedCodes: ['000660'],
+        candidates: [
+          makeCandidateStub({
+            code: '000660',
+            name: 'SK하이닉스',
+            sector: '반도체',
+            allocatedBudget: 80,
+            originalAllocatedBudget: 80,
+            exposureRoom: 100,
+          }),
+        ],
+        warnings: [],
+        etfBaskets: {},
+        unvaluedHeldEtf: false,
+        constituentSectors: { '005930': '반도체', '000660': '반도체' },
+      };
+
+      const rev = (autopilot as unknown as {
+        observeCurrentRisk(): { observedRev: number };
+      }).observeCurrentRisk().observedRev;
+      const commit = (fallbackConn: ConnectionState) =>
+        (autopilot as unknown as {
+          commitSignalBookWithRiskGuard(p: {
+            account: string;
+            day: string;
+            candidateBook: PaperAutopilotSignalBook;
+            buildPolicy: PaperAutopilotPolicy;
+            buildStartRiskRev: number;
+            connection: ConnectionState;
+            nowIso: string;
+          }): PaperAutopilotSignalBook;
+        }).commitSignalBookWithRiskGuard({
+          account,
+          day: '2026-12-03',
+          candidateBook,
+          buildPolicy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 80 },
+          buildStartRiskRev: rev,
+          connection: fallbackConn,
+          nowIso: new Date(nowMs).toISOString(),
+        });
+
+      // (1) live observedAt 최신(lastSuccessAt=null, 10×10) vs fallback 구 lastSuccessAt(보유 0) → 예산 0 유지
+      const res1 = commit(fallbackOlderZeroHolding);
+      assert.equal(res1.candidates[0].allocatedBudget, 0);
+      assert.equal(store.autopilotSignalBook(account, '2026-12-03')!.book.candidates[0].allocatedBudget, 0);
+
+      // (2) 양쪽 시각 불완전(파싱 불가) 시 보수 병합 → live 보유 0 / fallback 보유 10×10 이어도 더 큰 노출(100) 채택해 예산 0
+      currentLiveConn = {
+        ...makeConnection({ cash: 10_000, totalEquity: 10_000, positions: [] }),
+        status: {
+          ...makeConnection().status,
+          phase: 'ready',
+          complete: true,
+          observedAt: '',
+          lastSuccessAt: null,
+        },
+      };
+      const fallbackNoTsWithHolding: ConnectionState = {
+        ...makeConnection({
+          cash: 10_000,
+          totalEquity: 10_000,
+          positions: [{ code: '005930', name: '삼성전자', qty: 10, average: 10, price: 10 }],
+        }),
+        status: {
+          ...makeConnection().status,
+          phase: 'ready',
+          complete: true,
+          observedAt: '',
+          lastSuccessAt: null,
+        },
+      };
+      const res2 = commit(fallbackNoTsWithHolding);
+      assert.equal(res2.candidates[0].allocatedBudget, 0);
+      assert.equal(store.autopilotSignalBook(account, '2026-12-03')!.book.candidates[0].allocatedBudget, 0);
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+  }),
+);
+
+test(
+  'R4-m2. 당일 SignalBook 부재 시 onRiskUpdated는 저장 0회이므로 반영 세대를 올리지 않고 pending을 유지하며, 이후 SignalBook 실제 저장 성공 시 해제된다',
+  withTempStore(async (store) => {
+    const nowMs = Date.parse('2026-12-03T10:15:00+09:00');
+    seedMasters(store, [{ code: '005930', name: '삼성전자', sector: '반도체' }]);
+    store.update((s) => {
+      s.risk.maxPosition = 100;
+      s.risk.maxOrder = 20;
+    });
+
+    const kis = new KisClient(
+      {
+        key: 'PS_TEST_APP_KEY_1234567890',
+        secret: 'PS_TEST_APP_SECRET_1234567890',
+        account: '50123456',
+        product: '01',
+      },
+      async () => Response.json({ rt_cd: '0', output: [], output1: [], output2: [] }),
+      0,
+    );
+    const confirmedConn = makeConnection({ cash: 10_000, totalEquity: 10_000, positions: [] });
+    kis.connection = () => confirmedConn;
+
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(store, paper, undefined, undefined, () => nowMs);
+    const market = new MarketData(store, kis, fetch, () => false);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => nowMs,
+    });
+
+    try {
+      const account = kis.accountFingerprint();
+      assert.equal(store.autopilotSignalBook(account, '2026-12-03'), null);
+
+      const origSave = store.saveAutopilotSignalBook.bind(store);
+      let saveCalls = 0;
+      store.saveAutopilotSignalBook = (...args: Parameters<typeof origSave>) => {
+        saveCalls++;
+        return origSave(...args);
+      };
+
+      // 1) 당일 SignalBook 미생성 상태에서 onRiskUpdated() 호출 → 저장 0회, 예외 없음, pending=true 유지!
+      autopilot.onRiskUpdated();
+      assert.equal(saveCalls, 0, 'SignalBook이 없으므로 DB 저장 호출은 0회');
+      assert.equal(autopilot.isRiskReclampPending(), true, '저장 0회 상태에서는 appliedRiskRevision이 올라가지 않아 pending=true 유지');
+
+      // 2) SignalBook 부재 상태에서는 ensureRiskReclampCurrentOrBlock도 false 반환하며 pending 유지
+      const guardRes = (autopilot as unknown as {
+        ensureRiskReclampCurrentOrBlock(acc: string, d: string): boolean;
+      }).ensureRiskReclampCurrentOrBlock(account, '2026-12-03');
+      assert.equal(guardRes, false);
+      assert.equal(saveCalls, 0);
+      assert.equal(autopilot.isRiskReclampPending(), true);
+
+      // 3) 이후 SignalBook이 실제로 커밋·저장되면 최신 한도(20)로 반영되고 pending=false로 전환!
+      const candidateBook: PaperAutopilotSignalBook = {
+        day: '2026-12-03',
+        inputsHash: 'a'.repeat(64),
+        generatedAt: new Date(nowMs).toISOString(),
+        midSession: false,
+        cautiousMacro: false,
+        studioCandidatesUsed: 0,
+        subscribedCodes: ['005930'],
+        candidates: [
+          makeCandidateStub({
+            code: '005930',
+            name: '삼성전자',
+            sector: '반도체',
+            allocatedBudget: 80,
+            originalAllocatedBudget: 80,
+            exposureRoom: 100,
+          }),
+        ],
+        warnings: [],
+        etfBaskets: {},
+        unvaluedHeldEtf: false,
+      };
+      const obsRev = (autopilot as unknown as {
+        observeCurrentRisk(): { observedRev: number };
+      }).observeCurrentRisk().observedRev;
+      const committed = (autopilot as unknown as {
+        commitSignalBookWithRiskGuard(p: {
+          account: string;
+          day: string;
+          candidateBook: PaperAutopilotSignalBook;
+          buildPolicy: PaperAutopilotPolicy;
+          buildStartRiskRev: number;
+          connection: ConnectionState;
+          nowIso: string;
+        }): PaperAutopilotSignalBook;
+      }).commitSignalBookWithRiskGuard({
+        account,
+        day: '2026-12-03',
+        candidateBook,
+        buildPolicy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, maxPositionAmount: 100, maxOrderAmount: 80 },
+        buildStartRiskRev: obsRev,
+        connection: confirmedConn,
+        nowIso: new Date(nowMs + 1_000).toISOString(),
+      });
+
+      assert.equal(saveCalls, 1, '실제 SignalBook 영속 저장 1회 수행');
+      assert.equal(committed.candidates[0].allocatedBudget, 20);
+      assert.equal(autopilot.isRiskReclampPending(), false, '실제 영속 저장 성공 후 pending 해제');
+      store.saveAutopilotSignalBook = origSave;
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+  }),
+);

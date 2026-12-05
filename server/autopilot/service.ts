@@ -71,6 +71,7 @@ import {
   loadConfirmedPriorBars,
   mergeHoldingsForReclamp,
   reclampSignalBook,
+  resolvePositionValuationPrice,
   type PromotedStudioCandidateInput,
 } from './signal-book.ts';
 
@@ -2485,29 +2486,53 @@ export class PaperAutopilot {
   }
 
   /**
-   * R3-2: 저장 직전 최신 계좌 연결/잔고 스냅샷을 선택해, 호출 시점의 옛 `connection`이
-   * 최신 보유 증가(예: `onRiskUpdated`로 이미 축소된 예산)를 덮어쓰지 않도록 보장한다.
+   * R3-2·R4-m1: 저장 직전 최신 계좌 연결/잔고 스냅샷을 선택한다.
+   * - `lastSuccessAt` 한쪽 누락 등 시각 근거가 불완전할 때는 `observedAt`을 우선 참조한다.
+   * - 최신성 우열을 단정할 수 없으면 `live`와 `fallback` 중 더 보수적인(큰) 노출을 채택할 수 있도록
+   *   병합 대상 포지션을 함께 반환한다.
    */
-  private selectLatestConnectionForReclamp(fallback?: ConnectionState): ConnectionState {
+  private connectionTimestampMs(conn: ConnectionState): number {
+    const obs = Date.parse(conn.status.observedAt ?? '');
+    const succ = Date.parse(conn.status.lastSuccessAt ?? '');
+    if (Number.isFinite(obs) && Number.isFinite(succ)) return Math.max(obs, succ);
+    if (Number.isFinite(obs)) return obs;
+    if (Number.isFinite(succ)) return succ;
+    return Number.NaN;
+  }
+
+  private selectLatestConnectionForReclamp(fallback?: ConnectionState): {
+    conn: ConnectionState;
+    extraConservativePositions?: NonNullable<ConnectionState['balance']>['positions'];
+  } {
     const live = this.kis.connection();
-    if (!fallback) return live;
+    if (!fallback) return { conn: live };
+    const liveTs = this.connectionTimestampMs(live);
+    const fallbackTs = this.connectionTimestampMs(fallback);
+
     if (
       live.status.phase === 'disconnected' &&
       live.balance === undefined &&
-      live.status.lastSuccessAt === null
+      !Number.isFinite(liveTs)
     ) {
-      return fallback;
+      return { conn: fallback };
     }
-    const liveTs = Date.parse(live.status.lastSuccessAt ?? '');
-    const fallbackTs = Date.parse(fallback.status.lastSuccessAt ?? '');
-    if (
-      live.status.phase !== 'error' &&
-      Number.isFinite(fallbackTs) &&
-      (!Number.isFinite(liveTs) || fallbackTs > liveTs)
-    ) {
-      return fallback;
+    if (live.status.phase === 'error') {
+      return {
+        conn: live,
+        extraConservativePositions: fallback.balance?.positions,
+      };
     }
-    return live;
+    if (Number.isFinite(liveTs) && Number.isFinite(fallbackTs)) {
+      return fallbackTs > liveTs ? { conn: fallback } : { conn: live };
+    }
+    // R4-m1: 한쪽 이상 시각 근거가 불완전해 최신성 우열을 단정할 수 없으면
+    // live를 기본으로 유지하되 두 스냅샷의 포지션을 보수적(더 큰 노출)으로 병합한다.
+    const base = live.balance !== undefined ? live : fallback;
+    const other = base === live ? fallback : live;
+    return {
+      conn: base,
+      extraConservativePositions: other.balance?.positions,
+    };
   }
 
   /**
@@ -2549,11 +2574,59 @@ export class PaperAutopilot {
     };
 
     const heldPositions = this.store.autopilotPositions(account);
-    const conn = this.selectLatestConnectionForReclamp(connectionOverride);
+    const { conn, extraConservativePositions } = this.selectLatestConnectionForReclamp(connectionOverride);
     const connBalance = conn.balance;
     const accountBalanceConfirmed = isConfirmedConnectionBalance(conn);
+    const localPosByCode = new Map<
+      string,
+      {
+        code: string;
+        qty: number;
+        kind: 'stock' | 'etf';
+        currentPrice?: number | null;
+        averagePrice?: number | null;
+      }
+    >();
+    const addConservativeLocal = (pos: {
+      code: string;
+      qty: number;
+      kind: 'stock' | 'etf';
+      currentPrice?: number | null;
+      averagePrice?: number | null;
+    }) => {
+      if (pos.qty <= 0 || !/^\d{6}$/.test(pos.code)) return;
+      const existing = localPosByCode.get(pos.code);
+      if (!existing) {
+        localPosByCode.set(pos.code, pos);
+        return;
+      }
+      const prevClose = resolvePrevClose(pos.code);
+      const valOf = (p: typeof pos) => {
+        const px = resolvePositionValuationPrice({
+          currentPrice: p.currentPrice,
+          prevClose,
+          avgPrice: p.averagePrice,
+        });
+        return px > 0 ? p.qty * px : Number.POSITIVE_INFINITY;
+      };
+      if (valOf(pos) > valOf(existing)) {
+        localPosByCode.set(pos.code, pos);
+      }
+    };
+    for (const p of heldPositions) {
+      addConservativeLocal(p);
+    }
+    for (const p of extraConservativePositions ?? []) {
+      addConservativeLocal({
+        code: p.code,
+        qty: p.qty,
+        kind: resolveKind(p.code),
+        currentPrice: p.price,
+        averagePrice: p.average,
+      });
+    }
     const holdings = mergeHoldingsForReclamp({
-      localPositions: heldPositions,
+      localPositions: [...localPosByCode.values()],
       accountPositions: connBalance?.positions,
       accountBalanceConfirmed,
       resolveKind,
@@ -2616,16 +2689,34 @@ export class PaperAutopilot {
       const riskChanged = obs.observedRev !== params.buildStartRiskRev;
 
       // R3-2: 옛 params.connection에 의존하지 않고 저장 직전 최신 계좌 잔고·로컬 포지션·위험 한도로 항상 동기 재클램프
-      const bookToSave = reclampSignalBook(
+      const reclampOpts = this.buildReclampOptions(
+        params.account,
+        params.day,
         params.candidateBook,
-        this.buildReclampOptions(
-          params.account,
-          params.day,
-          params.candidateBook,
-          latestCfg.policy,
-          params.connection,
-        ),
+        latestCfg.policy,
+        params.connection,
       );
+      let bookToSave = reclampSignalBook(params.candidateBook, reclampOpts);
+
+      // R4-M1: 잔고 미확정(오류/미완료 캐시) 상태에서 동일 거래일 기존 영속 신호북이 존재하면
+      // 기존 후보의 최근 영속 budget·exposureRoom을 하향 상한으로 적용하고, 기존 저장본에 없던 새 후보는 0으로 보류한다.
+      if (!reclampOpts.balanceConfirmed && latestExisting !== null) {
+        const existingByCode = new Map(latestExisting.book.candidates.map((c) => [c.code, c]));
+        bookToSave = {
+          ...bookToSave,
+          candidates: bookToSave.candidates.map((cand) => {
+            const prev = existingByCode.get(cand.code);
+            if (!prev) {
+              return { ...cand, exposureRoom: 0, allocatedBudget: 0 };
+            }
+            return {
+              ...cand,
+              exposureRoom: Math.min(cand.exposureRoom, prev.exposureRoom),
+              allocatedBudget: Math.min(cand.allocatedBudget, prev.allocatedBudget),
+            };
+          }),
+        };
+      }
 
       const sameBudgetAsExisting =
         latestExisting !== null &&
@@ -2692,7 +2783,16 @@ export class PaperAutopilot {
     }
     try {
       const cfg = this.store.autopilotConfig();
-      this.reclampSignalBookForPolicy(account, day, cfg.policy, new Date(this.now()).toISOString());
+      const saved = this.reclampSignalBookForPolicy(
+        account,
+        day,
+        cfg.policy,
+        new Date(this.now()).toISOString(),
+      );
+      // R4-m2: 실제 영속 저장이 성공(`saved === true`)한 경우에만 반영 세대를 갱신한다.
+      if (!saved) {
+        return false;
+      }
       const postObs = this.observeCurrentRisk();
       if (postObs.observedRev === obs.observedRev && postObs.sig === obs.sig) {
         this.appliedRiskRevision = postObs.observedRev;
@@ -2728,12 +2828,17 @@ export class PaperAutopilot {
         const cfg = this.store.autopilotConfig();
         const account = this.accountKey();
         const nowMs = this.now();
-        this.reclampSignalBookForPolicy(
+        const saved = this.reclampSignalBookForPolicy(
           account,
           seoulDay(nowMs),
           cfg.policy,
           new Date(nowMs).toISOString(),
         );
+        // R4-m2: 당일 SignalBook이 아직 없어 저장 0회(`saved === false`)면 반영 세대를 갱신하지 않고 pending 유지
+        if (!saved) {
+          this.pendingRiskReclampReason = '당일 SignalBook 미생성 상태로 위험 한도 영속 반영 대기 중';
+          return;
+        }
         const postObs = this.observeCurrentRisk();
         if (postObs.observedRev === targetRev && postObs.sig === targetSig) {
           this.appliedRiskRevision = targetRev;
@@ -2813,9 +2918,10 @@ export class PaperAutopilot {
         }
         try {
           const policyObs = this.observeCurrentRisk();
-          this.reclampSignalBookForPolicy(account, day, updated.policy, nowIso);
+          const saved = this.reclampSignalBookForPolicy(account, day, updated.policy, nowIso);
           const postPolicyObs = this.observeCurrentRisk();
           if (
+            saved &&
             postPolicyObs.observedRev === policyObs.observedRev &&
             postPolicyObs.sig === policyObs.sig
           ) {
@@ -4573,6 +4679,7 @@ export class PaperAutopilot {
       return;
     }
     const plannedRiskObs = this.observeCurrentRisk();
+    const plannedAppliedRiskRev = this.appliedRiskRevision;
     this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
     const latch = this.store.autopilotLossLatch(account, day);
     if (latch?.locked || this.store.isAccountLossLatched(account, day)) return;
@@ -4760,6 +4867,44 @@ export class PaperAutopilot {
       return;
     }
 
+    // R4-B1: 구매력 조회 등 비동기 대기 중 ABA 위험 한도 왕복·보유 증가로 최신 SignalBook 예산이 축소됐는지 즉시 재검증
+    const plannedOrderNotional = plan.order.qty * plan.valuationPrice;
+    const assertRiskAndBudgetStillCurrent = () => {
+      const currentRiskObs = this.observeCurrentRisk();
+      if (
+        currentRiskObs.observedRev !== plannedRiskObs.observedRev ||
+        this.appliedRiskRevision !== currentRiskObs.observedRev ||
+        this.appliedRiskRevision !== plannedAppliedRiskRev ||
+        (this.appliedRiskSig !== null && this.appliedRiskSig !== currentRiskObs.sig) ||
+        currentRiskObs.sig !== plannedRiskObs.sig
+      ) {
+        throw new KisNotSent('주문 준비 중 위험 한도 세대 변경(ABA 포함) 또는 재클램프 미반영으로 신규 매수를 미전송 종결합니다.');
+      }
+      const latestBook = this.store.autopilotSignalBook(account, day)?.book ?? null;
+      const latestCand = latestBook?.candidates.find((c) => c.code === code);
+      if (
+        !latestCand ||
+        latestCand.vetoed ||
+        latestCand.allocatedBudget <= 0 ||
+        latestCand.allocatedBudget < plannedOrderNotional ||
+        latestCand.exposureRoom < plannedOrderNotional
+      ) {
+        throw new KisNotSent('주문 준비 중 최신 SignalBook 예산 축소 또는 거부로 신규 매수를 미전송 종결합니다.');
+      }
+    };
+    try {
+      assertRiskAndBudgetStillCurrent();
+    } catch (err) {
+      this.recordEvent(
+        'warning',
+        'order_blocked',
+        `매수 계획 폐기 (${code})`,
+        err instanceof Error ? err.message : '최신 위험 세대·SignalBook 예산 검증 실패',
+        code,
+      );
+      return;
+    }
+
     const context: AutopilotSubmitContext = {
       capability: AUTOPILOT_SUBMIT_CAPABILITY,
       account,
@@ -4804,14 +4949,7 @@ export class PaperAutopilot {
           if (latestCfg.policy.executionMode !== 'live_paper' || latestCfg.revision !== plannedRevision) {
             throw new KisNotSent('주문 준비 중 정책 리비전 변경 또는 shadow 전환으로 신규 매수를 미전송 종결합니다.');
           }
-          const preSendRiskObs = this.observeCurrentRisk();
-          if (
-            this.appliedRiskRevision < preSendRiskObs.observedRev ||
-            (this.appliedRiskSig !== null && this.appliedRiskSig !== preSendRiskObs.sig) ||
-            preSendRiskObs.sig !== plannedRiskObs.sig
-          ) {
-            throw new KisNotSent('주문 준비 중 위험 한도 변경 또는 재클램프 미반영으로 신규 매수를 미전송 종결합니다.');
-          }
+          assertRiskAndBudgetStillCurrent();
           const latestTick = this.realtime.autopilotTick(code);
           if (!latestTick || checkNow - latestTick.time + waitMs > 5_000) {
             throw new KisNotSent('실시간 WS 시세가 만료되어 신규 매수를 보류합니다.');
