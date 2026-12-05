@@ -100,6 +100,35 @@ export const clearExecutionBuyHaltInput = z
   })
   .strict();
 export type ClearExecutionBuyHaltInput = z.infer<typeof clearExecutionBuyHaltInput>;
+export const acknowledgeForeignOrdersInput = z
+  .object({
+    ids: z
+      .array(
+        z
+          .string()
+          .trim()
+          .min(1, '확인 해제할 개별 외부 주문 ID를 입력하세요.')
+          .max(160)
+          .refine(
+            (v) => v !== '*' && v.toLowerCase() !== 'all',
+            '일괄 전체 해제는 허용되지 않습니다. 개별 외부 주문 ID를 지정하세요.',
+          ),
+      )
+      .min(1, '확인 해제할 개별 외부 주문 ID 목록(ids)은 비어 있을 수 없습니다.')
+      .max(200),
+    snapshotDigest: z
+      .string()
+      .trim()
+      .min(1, '현재 미확인 외부 주문 스냅샷 지문(snapshotDigest)이 필요합니다.')
+      .max(256),
+    reason: z
+      .string()
+      .trim()
+      .min(2, '운영자 확인 사유를 2자 이상 입력하세요.')
+      .max(300, '운영자 확인 사유는 300자 이하여야 합니다.'),
+  })
+  .strict();
+export type AcknowledgeForeignOrdersInput = z.infer<typeof acknowledgeForeignOrdersInput>;
 export const haltInput = z.object({ halted: z.boolean() }).strict();
 export type OrderInput = z.infer<typeof orderInput>;
 export type OrderInputPayload = z.input<typeof orderInput>;
@@ -209,6 +238,8 @@ export const paperAuditActionSchema = z.enum([
   'reconcile',
   'reconcile_contradiction',
   'buy-halt-clear',
+  'foreign_order',
+  'foreign-order-acknowledge',
   'restart',
   'recovery-inspect',
   'recovery-confirm',
@@ -297,6 +328,33 @@ export const executionBuyHaltSummarySchema = z.object({
   requestId: z.string().min(1).nullable(),
   lockedAt: z.string().nullable(),
 });
+export const foreignOrderStatusSchema = z.enum([
+  'pending_match',
+  'unacknowledged',
+  'acknowledged',
+  'expired_zero_fill',
+]);
+export const foreignOrderSummarySchema = z.strictObject({
+  id: z.string().min(1).max(160),
+  accountFingerprint: z.string().min(1).max(80),
+  tradeDate: z.string().regex(/^\d{8}$/),
+  organization: z.string().max(10),
+  brokerId: z.string().min(1).max(20),
+  originalBrokerId: z.string().min(1).max(20).nullable(),
+  code: codeSchema,
+  name: z.string(),
+  side: z.enum(['buy', 'sell']),
+  qty: z.number().int().nonnegative(),
+  price: z.number().int().nonnegative(),
+  cumFilledQty: z.number().int().nonnegative(),
+  remainingQty: z.number().int().nonnegative(),
+  status: foreignOrderStatusSchema,
+  acknowledgedAt: z.string().nullable(),
+  acknowledgedReason: z.string().nullable(),
+  acknowledgedFilledQty: z.number().int().nonnegative().nullable(),
+  firstSeenAt: z.string(),
+  lastSeenAt: z.string(),
+});
 export const stateSnapshotSchema = z.object({
   cash: z.number(), startingEquity: z.number(),
   instruments: z.array(z.object({ code: codeSchema, name: z.string(), market: z.enum(['KOSPI', 'KOSDAQ', 'ETF']), sector: z.string(), price: z.number(), change: z.number(), volume: z.number(), history: z.array(z.number()) })),
@@ -313,5 +371,8 @@ export const stateSnapshotSchema = z.object({
   realtime: z.object({ quoteSeconds: z.int().positive().max(600).optional(), phase: z.enum(['stopped', 'connecting', 'reconciling', 'ready', 'disconnected', 'error']), required: z.boolean(), ordersAllowed: z.boolean(), message: z.string(), code: codeSchema.nullable(), lastQuoteAt: z.iso.datetime().nullable(), lastNoticeAt: z.iso.datetime().nullable(), reconciledAt: z.iso.datetime().nullable(), price: z.number().positive().nullable(), fresh: z.boolean() }).optional(),
   paperRisk: paperRiskSnapshotSchema.optional(),
   executionBuyHalt: executionBuyHaltSummarySchema.optional(),
+  foreignOrders: z.array(foreignOrderSummarySchema).optional(),
+  foreignOrdersDigest: z.string().min(1).optional(),
+  foreignOrderBuyBlocked: z.boolean().optional(),
   autopilot: paperAutopilotSnapshotSchema.optional(),
 }) satisfies z.ZodType<StateSnapshot>;

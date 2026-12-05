@@ -47,7 +47,41 @@ export interface ExecutionBuyHaltSummary {
   requestId: string | null;
   lockedAt: string | null;
 }
-export interface StateSnapshot extends State { realtime?: import('./realtime.ts').RealtimeStatus; instanceId: string; startedAt: string; status: DataStatus; connection: ConnectionState; paperRisk?: PaperRiskSnapshot; executionBuyHalt?: ExecutionBuyHaltSummary; autopilot?: import('./paper-autopilot.ts').PaperAutopilotSnapshot }
+export type PositionOwnerKind = 'autopilot' | 'manual' | 'probation';
+export interface PositionOwnerRecord {
+  accountFingerprint: string;
+  code: string;
+  owner: PositionOwnerKind;
+  qty: number;
+  updatedAt: string;
+}
+export type ForeignOrderStatus =
+  | 'pending_match'
+  | 'unacknowledged'
+  | 'acknowledged'
+  | 'expired_zero_fill';
+export interface ForeignOrderSummary {
+  id: string;
+  accountFingerprint: string;
+  tradeDate: string;
+  organization: string;
+  brokerId: string;
+  originalBrokerId: string | null;
+  code: string;
+  name: string;
+  side: 'buy' | 'sell';
+  qty: number;
+  price: number;
+  cumFilledQty: number;
+  remainingQty: number;
+  status: ForeignOrderStatus;
+  acknowledgedAt: string | null;
+  acknowledgedReason: string | null;
+  acknowledgedFilledQty: number | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+export interface StateSnapshot extends State { realtime?: import('./realtime.ts').RealtimeStatus; instanceId: string; startedAt: string; status: DataStatus; connection: ConnectionState; paperRisk?: PaperRiskSnapshot; executionBuyHalt?: ExecutionBuyHaltSummary; foreignOrders?: ForeignOrderSummary[]; foreignOrdersDigest?: string; foreignOrderBuyBlocked?: boolean; autopilot?: import('./paper-autopilot.ts').PaperAutopilotSnapshot }
 export interface KisQuote { code: string; price: number; change: number; upper: number; lower: number; tickSize: number; stopped: boolean; receivedAt: string; volume?: number; sector?: string; liquidation?: boolean }
 export interface KisBar { date: string; close: number }
 export interface KisOrderbookLevel { level: number; price: number; qty: number }
@@ -64,7 +98,7 @@ export type DecisionQuoteUnavailableReason =
 export interface BrokerOrder { originalBrokerId?: string; avgFillPrice?: number; fillAmountProvidedZero?: boolean; fillAmount?: number; rejectedQty?: number; quantityInconsistent?: boolean; orderType?: 'market'; orderTime?: string; brokerId: string; date: string; code: string; name: string; side: 'buy' | 'sell'; qty: number; price: number; filled: number; remaining: number; cancelled: boolean; confirmedCancelQty?: number; organization: string }
 export interface PaperOrder { notSent?: boolean; quotaRefunded?: boolean; resolvedBrokerSignature?: string; fillAmount?: number; confirmedCancelQty?: number; rejectedQty?: number; priceCeiling?: number; orderType?: 'market'; decisionQuotePrice?: number; decisionMidPrice?: number; decisionQuoteSource?: DecisionQuoteSource; decisionQuoteUnavailableReason?: DecisionQuoteUnavailableReason; signalSource?: string; strategy?: { id: string; revision: number; event: string; signalBarDate?: string; signal: 'buy' | 'sell' }; requestId: string; code: string; side: 'buy' | 'sell'; qty: number; price: number; createdAt: string; tradeDate: string; status: 'sending' | 'accepted' | 'unknown' | 'rejected' | 'partial' | 'filled' | 'cancelled'; brokerId?: string; organization?: string; filled: number; remaining: number; message: string }
 export interface PaperEvidence { observedAt: string; tradeDate: string; orders: BrokerOrder[]; balance: { cash: number; totalEquity: number; positions: { code: string; qty: number }[] } }
-export interface PaperAudit { id: string; requestId: string; at: string; actor: 'system' | 'local-user'; action: 'cancel-attempt' | 'cancel-response' | 'sending' | 'response' | 'reconcile' | 'reconcile_contradiction' | 'buy-halt-clear' | 'restart' | 'recovery-inspect' | 'recovery-confirm'; before: PaperOrder['status'] | null; after: PaperOrder['status']; evidence?: PaperEvidence; recovery?: { evidenceId: string; brokerId: string; organization: string; resolution?: 'cancelled' | 'rejected'; reason?: string } }
+export interface PaperAudit { id: string; requestId: string; at: string; actor: 'system' | 'local-user'; action: 'cancel-attempt' | 'cancel-response' | 'sending' | 'response' | 'reconcile' | 'reconcile_contradiction' | 'buy-halt-clear' | 'foreign_order' | 'foreign-order-acknowledge' | 'restart' | 'recovery-inspect' | 'recovery-confirm'; before: PaperOrder['status'] | null; after: PaperOrder['status']; evidence?: PaperEvidence; recovery?: { evidenceId: string; brokerId: string; organization: string; resolution?: 'cancelled' | 'rejected'; reason?: string }; foreignAcknowledge?: { ids: string[]; acknowledgedIds: string[]; snapshotDigest: string; reason: string } }
 export const won = (value: number) => Math.round(value).toLocaleString('ko-KR');
 export const equity = (state: State) => state.cash + state.positions.reduce((total, p) => total + p.qty * (state.instruments.find(s => s.code === p.code)?.price ?? p.average), 0);
 export const orderStatus = { pending: '접수 · 미체결', filled: '체결', cancelled: '취소' };
