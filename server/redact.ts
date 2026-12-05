@@ -249,8 +249,8 @@ export function redactSensitive(
 }
 
 /**
- * 구조화 객체·배열·원시값을 재귀 순회하여 민감 필드 키(`isSensitiveFieldName`)의 값을 `'[REDACTED]'`로 치환하고,
- * 모든 문자열 리프 값에 `redactSensitive`를 적용한 복제본을 반환한다(`M9`).
+ * 구조화 객체·배열·Error·원시값을 재귀 순회하여 민감 필드 키(`isSensitiveFieldName`)의 값을 `'[REDACTED]'`로 치환하고,
+ * 모든 문자열 리프 값 및 `Error.cause` 체인에 `redactSensitive`를 적용한 안전 복제본을 반환한다(`M9`·`m1`).
  */
 export function redactSensitiveValue<T>(
   value: T,
@@ -259,6 +259,7 @@ export function redactSensitiveValue<T>(
   customRedactor?: (text: string) => string,
 ): T {
   const seen = new WeakMap<object, unknown>();
+  const activeErrors = new WeakSet<Error>();
   const applyText = (raw: string): string => {
     const step1 = redactSensitive(raw, extraSecrets, env);
     return customRedactor ? customRedactor(step1) : step1;
@@ -270,6 +271,43 @@ export function redactSensitiveValue<T>(
     }
     if (node === null || node === undefined || typeof node !== 'object') {
       return node;
+    }
+    if (node instanceof Error) {
+      if (activeErrors.has(node)) {
+        return '[Circular]';
+      }
+      if (seen.has(node)) {
+        return seen.get(node);
+      }
+      activeErrors.add(node);
+      try {
+        const errRecord = node as Error & Record<string, unknown>;
+        const safeErr: Record<string, unknown> = {
+          name: applyText(typeof node.name === 'string' ? node.name : 'Error'),
+          message: applyText(typeof node.message === 'string' ? node.message : ''),
+        };
+        seen.set(node, safeErr);
+        if (typeof errRecord.code === 'string') {
+          safeErr.code = isSensitiveFieldName('code') ? '[REDACTED]' : applyText(errRecord.code);
+        } else if (typeof errRecord.code === 'number' && Number.isFinite(errRecord.code)) {
+          safeErr.code = errRecord.code;
+        }
+        if (typeof errRecord.status === 'number' && Number.isFinite(errRecord.status)) {
+          safeErr.status = errRecord.status;
+        }
+        if (typeof errRecord.httpStatus === 'number' && Number.isFinite(errRecord.httpStatus)) {
+          safeErr.httpStatus = errRecord.httpStatus;
+        }
+        if ('cause' in node && node.cause !== undefined) {
+          safeErr.cause =
+            node.cause instanceof Error && activeErrors.has(node.cause)
+              ? '[Circular]'
+              : visit(node.cause);
+        }
+        return safeErr;
+      } finally {
+        activeErrors.delete(node);
+      }
     }
     if (seen.has(node)) {
       return seen.get(node);

@@ -17,6 +17,10 @@ import { randomUUID } from 'node:crypto';
 
 const credentials = { key: 'fixture-key', secret: 'fixture-secret', account: '00000000', product: '01' };
 const empty = { rt_cd: '0', output1: [], output2: [{ dnca_tot_amt: '1000000', tot_evlu_amt: '1071000' }] };
+function enableMockClocks(t: { mock: typeof import('node:test').mock }, startMs = 1_800_000_000_000) {
+  t.mock.timers.enable({ apis: ['Date'], now: startMs });
+  t.mock.method(performance, 'now', () => Date.now() - startMs);
+}
 test('settings distinguishes missing and invalid injection without treating presence as authentication', async () => {
   let calls = 0;
   const transport: typeof fetch = async () => { calls++; throw new Error('must not send'); };
@@ -77,7 +81,7 @@ test('settings classifies authentication and account failures without echoing up
 });
 
 test('settings exposes expiration and issuance cooldown then recovers with a new actual response', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 }); let expired = false, tokens = 0;
+  enableMockClocks(t, 1_800_000_000_000); let expired = false, tokens = 0;
   const client = new KisClient(credentials, async url => {
     if (String(url).endsWith('/tokenP')) { tokens++; return Response.json({ access_token: 'fixture-token', expires_in: 120 }); }
     return expired ? Response.json({ rt_cd: '1', msg_cd: 'EGW00123' }, { status: 500 }) : Response.json(empty);
@@ -108,7 +112,7 @@ test('invalid token validity cannot be cached or turn a later balance check into
 });
 
 test('an old queued request expiring after renewal cannot overwrite the new authentication success', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let expired = false, tokens = 0, scheduled = false, second!: Promise<unknown>, trigger!: () => void;
   const triggered = new Promise<void>(resolve => { trigger = resolve; }); const events: string[] = [];
   const client = new KisClient(credentials, async (url, init) => {
@@ -220,7 +224,7 @@ test('first partial balance has no fabricated zero balance and concurrent checks
 });
 
 test('authentication refresh retries reads once, shares renewal and enforces the issuance cooldown', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let auth = 0, reads = 0, expire = false;
   const client = new KisClient(credentials, async (url, init) => {
     if (String(url).endsWith('/tokenP')) { auth++; return Response.json({ access_token: `token-${auth}`, expires_in: 86400 }); }
@@ -248,7 +252,7 @@ test('authentication refresh retries reads once, shares renewal and enforces the
 });
 
 test('expired access token renews once and failed token issuance is not hammered', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let auth = 0;
   const client = new KisClient(credentials, async url => String(url).endsWith('/tokenP') ? (auth++, Response.json({ access_token: 'token', expires_in: 120 })) : Response.json(empty), 0);
   await client.balance(); await client.balance(); assert.equal(auth, 1);
@@ -375,7 +379,7 @@ test('balance page cap and duplicate holdings cannot become a complete balance',
 });
 
 test('a second auth failure stops after one replay and changed page totals remain partial', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let tokens = 0, reads = 0, reject = false;
   const client = new KisClient(credentials, async url => {
     if (String(url).endsWith('/tokenP')) { tokens++; return Response.json({ access_token: `token-${tokens}`, expires_in: 86400 }); }
@@ -417,7 +421,7 @@ test('fresh balance waits for a prior display query then performs its own accoun
 });
 
 test('token issuance rejected by queue capacity does not start an unsent authentication cooldown', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let release: (() => void) | undefined;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const client = new KisClient(credentials, async url => {
@@ -433,7 +437,7 @@ test('token issuance rejected by queue capacity does not start an unsent authent
 });
 
 test('concurrent endpoints with an expired token share one renewal and replay each read once', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let auth = 0, reads = 0, expired = false;
   const client = new KisClient(credentials, async (url, init) => {
     if (String(url).endsWith('/tokenP')) { auth++; return Response.json({ access_token: `token-${auth}`, expires_in: 86400 }); }
@@ -448,7 +452,7 @@ test('concurrent endpoints with an expired token share one renewal and replay ea
 });
 
 test('failed renewal retains its latest safe failure rather than an older unauthorized response', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 }); let tokens = 0, expired = false;
+  enableMockClocks(t, 1_800_000_000_000); let tokens = 0, expired = false;
   const client = new KisClient(credentials, async url => {
     if (String(url).endsWith('/tokenP')) return ++tokens === 1 ? Response.json({ access_token: 'token', expires_in: 86400 }) : new Response('fixture-secret', { status: 503 });
     return expired ? new Response('', { status: 401 }) : Response.json(empty);
@@ -1013,7 +1017,7 @@ test('P2-3: 화이트리스트 GET이라도 HTTP 400/403, EGW00103 인증 오류
 });
 
 test('P2-4: KisAuthExpired(EGW00123) + HTTP 500 복합 실패에서도 총 시도 상한 내에서 안전 종료한다', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let tokens = 0;
   let reads = 0;
   let faultMode = false;
