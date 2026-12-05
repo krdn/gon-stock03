@@ -7,21 +7,28 @@
  * - 평가 직전 및 DB 영속화 직전 두 시점 모두 `getRiskHalted()`를 Fail-Closed로 재검사한다.
  */
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_FRICTION_CONFIG } from '../../shared/quant/friction.ts';
 import { toLegacyProjection, validateStrategyGenome } from '../../shared/quant/genome.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
-import { computeDrawdownAndCvar, evaluateSimulation } from '../../shared/quant/metrics.ts';
-import { simulateStrategy } from '../../shared/quant/simulator.ts';
+import { evaluateSimulation } from '../../shared/quant/metrics.ts';
 import {
   evaluatePromotionGuard,
-  runWalkForwardEvaluation,
   sliceUniverseByIndex,
 } from '../../shared/quant/splits.ts';
 import type {
+  EvaluationResult,
   ExecutionTradeRef,
   PromotionGuardInput,
+  SimulationResult,
   StrategyGenomeV1,
+  WalkForwardReport,
 } from '../../shared/quant/types.ts';
+import {
+  getStoreDbIdentity,
+  runVerifiedImmediateWriteTx,
+  type AsyncDbWriteRetryOptions,
+  type DbFileIdentity,
+} from './ablation-db.ts';
+import { ResearchComputePool } from './compute-pool.ts';
 import {
   deriveServerRawExecutionBasis,
   loadResearchDatasetById,
@@ -32,7 +39,6 @@ import {
   ResearchHttpError,
   assertAllowedObjectKeys,
   assertSafeIdentifier,
-  buildResearchWfoConfig,
   canonicalJsonSha256,
   isRiskHaltedFailClosed,
   type CompatibleContractDto,
@@ -40,6 +46,7 @@ import {
 } from './types.ts';
 
 const PROMOTION_INITIAL_CAPITAL = 100_000_000;
+const MAX_TRIAL_DRIFT_RETRIES = 2;
 
 const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'store',
@@ -47,6 +54,12 @@ const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'getWorkspaceDbPath',
   'runId',
   'genomeId',
+  'computePool',
+  'beforePersistHook',
+  'dbWriteRetry',
+  'expectedDbIdentity',
+  'onPrepareDataset',
+  'signal',
 ]);
 
 function assertPromotionNotHalted(getRiskHalted: (barIndex?: number) => unknown): void {
@@ -128,15 +141,28 @@ export interface CreateCandidateOptions {
   getWorkspaceDbPath: () => string;
   runId: string;
   genomeId?: unknown;
+  computePool?: ResearchComputePool;
+  /** 테스트 전용: 워커 평가 완료 직후·저장 트랜잭션 진입 직전 호출 훅. */
+  beforePersistHook?: (attempt: number) => void | Promise<void>;
+  /** 비차단 SQLite 쓰기 잠금 재시도 옵션(기본 1500ms). */
+  dbWriteRetry?: AsyncDbWriteRetryOptions;
+  /** 파일 기반 DB 식별자 기준값(생략 시 store 기준 자동 조회). */
+  expectedDbIdentity?: DbFileIdentity | null;
+  /** 테스트·관측용: 데이터셋 로드/슬라이스 준비 직전 콜백(admission 전 미호출 검증용). */
+  onPrepareDataset?: () => void;
+  /** 서비스 종료 시 비동기 쓰기 재시도·커밋을 즉시 중단하기 위한 AbortSignal. */
+  signal?: AbortSignal;
 }
 
 /**
  * 완료(`completed` & `summary.status === 'ok'`)된 연구 라운드의 채점(`scored`) 시행에 대해
  * 서버 불변 증거만을 사용해 `evaluatePromotionGuard`를 실행하고 Candidate 레코드를 저장한다.
+ * - 무거운 동기 CPU 시뮬레이션(1x/2x + WFO)은 격리 계산 워커(`ResearchComputePool`)로 오프로딩한다.
+ * - SQLite I/O 및 `getRiskHalted()` 2중 Fail-Closed 검사는 메인 스레드에서 유지한다.
  */
-export function evaluateAndCreateCandidate(
+export async function evaluateAndCreateCandidate(
   options: CreateCandidateOptions,
-): ResearchCandidateRecord {
+): Promise<ResearchCandidateRecord> {
   assertAllowedObjectKeys(
     options as unknown as Record<string, unknown>,
     ALLOWED_CREATE_CANDIDATE_OPTION_KEYS,
@@ -213,104 +239,119 @@ export function evaluateAndCreateCandidate(
     );
   }
 
-  // 데이터셋 재로드(캐시 우회) 및 불변 datasetSha 일치 Fail-Closed 검증
+  // 선행 풀 용량 예약(permit)을 데이터셋 재로드·해시·슬라이스 준비보다 먼저 수행한다.
+  // 포화 시 무거운 데이터셋 준비를 생략하고 즉시 503 QUEUE_FULL을 반환한다.
+  const ownedPool = options.computePool ? null : new ResearchComputePool();
+  const activePool = options.computePool ?? ownedPool!;
+  const acquired = activePool.tryAcquirePermit();
+  if (!acquired.acquired) {
+    if (ownedPool) {
+      await ownedPool.dispose();
+    }
+    throw acquired.error;
+  }
+  const permit = acquired.permit;
+
   const workspaceDbPath = options.getWorkspaceDbPath();
-  const loadedDataset = loadResearchDatasetById(run.datasetId, workspaceDbPath, {
-    bypassCache: true,
-  });
-  if (!loadedDataset.universe || loadedDataset.summary.datasetSha !== expectedDatasetSha) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SHA_MISMATCH',
-      `재로드된 데이터셋 해시(${String(loadedDataset.summary.datasetSha)})가 라운드 실행 시점 해시(${expectedDatasetSha})와 일치하지 않습니다.`,
-      {
-        expectedDatasetSha,
-        actualDatasetSha: loadedDataset.summary.datasetSha,
-      },
-    );
-  }
-
-  let verifiedUniverseSha: string;
-  try {
-    verifiedUniverseSha = computeUniverseDatasetSha(loadedDataset.universe);
-  } catch (err) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SHA_MISMATCH',
-      `유니버스 해시 재검증 실패: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (verifiedUniverseSha !== expectedDatasetSha) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SHA_MISMATCH',
-      `유니버스 실데이터 해시(${verifiedUniverseSha})가 라운드 해시(${expectedDatasetSha})와 불일치합니다.`,
-    );
-  }
-
-  const universe = loadedDataset.universe;
-  const datasetKind = universe.datasetKind;
-  const tradingDays = universe.dates.length;
-  const holdoutDays = Math.max(25, Math.floor(tradingDays * 0.2));
-  const trainDays = Math.max(0, tradingDays - holdoutDays);
-
-  if (
-    datasetKind !== run.summary.datasetKind ||
-    tradingDays !== run.summary.tradingDays ||
-    trainDays !== run.summary.trainDays ||
-    holdoutDays !== run.summary.holdoutDays
-  ) {
-    throw new ResearchHttpError(
-      409,
-      'DATASET_SPLIT_MISMATCH',
-      '재로드된 데이터셋의 거래일·분할 경계가 완료 라운드 요약과 일치하지 않습니다.',
-    );
-  }
-
-  // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 직접 도출
-  const devUniverse = sliceUniverseByIndex(universe, 0, trainDays);
-  const devSim1x = simulateStrategy(devUniverse, immutableGenome, {
-    initialCapital: PROMOTION_INITIAL_CAPITAL,
-    friction: DEFAULT_FRICTION_CONFIG,
-  });
-  const devSim2x = simulateStrategy(devUniverse, immutableGenome, {
-    initialCapital: PROMOTION_INITIAL_CAPITAL,
-    friction: { ...DEFAULT_FRICTION_CONFIG, costMultiplier: 2 },
-  });
-  const stats2x = computeDrawdownAndCvar(devSim2x.dailyReturns);
-  const wfoReport = runWalkForwardEvaluation(
-    devUniverse,
-    immutableGenome,
-    buildResearchWfoConfig(devUniverse.dates.length),
-    {
-      initialCapital: PROMOTION_INITIAL_CAPITAL,
-      friction: DEFAULT_FRICTION_CONFIG,
-    },
-  );
-
   const nBudget = Math.max(1, run.summary.nBudget);
-  const nCumulative = Math.max(nBudget, options.store.countCumulativeTrials());
-  const ruleComplexityCount = immutableGenome.risk.unconstrained
-    ? 0
-    : immutableGenome.risk.rules.length;
+  const initialTotalTrials = options.store.countCumulativeTrials();
+  const initialNCumulative = Math.max(nBudget, initialTotalTrials);
 
-  const evalMetrics = evaluateSimulation(devSim1x, {
-    nBudget,
-    nCumulative,
-    stressExpectedReturnPct: stats2x.totalReturnPct,
-    oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
-    ruleComplexityCount,
-  });
+  let universe;
+  let datasetKind;
+  let tradingDays: number;
+  let holdoutDays: number;
+  let trainDays: number;
+  let devSim1x: SimulationResult;
+  let workerEvalMetrics: EvaluationResult;
+  let evalTrades: ExecutionTradeRef[];
+  let wfoReport: WalkForwardReport;
+  let stress2xTotalReturnPct: number;
 
-  const evalTrades: ExecutionTradeRef[] = devSim1x.trades
-    .filter((tr) => tr.bar >= devSim1x.evalStartIndex)
-    .map((tr) => ({
-      date: tr.date,
-      code: tr.code,
-      side: tr.side,
-      qty: tr.qty,
-      bar: tr.bar,
-    }));
+  try {
+    let submittedPromise: ReturnType<ResearchComputePool['runPromotionEval']>;
+    try {
+      options.onPrepareDataset?.();
+      // 데이터셋 재로드(캐시 우회) 및 불변 datasetSha 일치 Fail-Closed 검증
+      const loadedDataset = loadResearchDatasetById(run.datasetId, workspaceDbPath, {
+        bypassCache: true,
+      });
+      if (!loadedDataset.universe || loadedDataset.summary.datasetSha !== expectedDatasetSha) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SHA_MISMATCH',
+          `재로드된 데이터셋 해시(${String(loadedDataset.summary.datasetSha)})가 라운드 실행 시점 해시(${expectedDatasetSha})와 일치하지 않습니다.`,
+          {
+            expectedDatasetSha,
+            actualDatasetSha: loadedDataset.summary.datasetSha,
+          },
+        );
+      }
+
+      let verifiedUniverseSha: string;
+      try {
+        verifiedUniverseSha = computeUniverseDatasetSha(loadedDataset.universe);
+      } catch (err) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SHA_MISMATCH',
+          `유니버스 해시 재검증 실패: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (verifiedUniverseSha !== expectedDatasetSha) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SHA_MISMATCH',
+          `유니버스 실데이터 해시(${verifiedUniverseSha})가 라운드 해시(${expectedDatasetSha})와 불일치합니다.`,
+        );
+      }
+
+      universe = loadedDataset.universe;
+      datasetKind = universe.datasetKind;
+      tradingDays = universe.dates.length;
+      holdoutDays = Math.max(25, Math.floor(tradingDays * 0.2));
+      trainDays = Math.max(0, tradingDays - holdoutDays);
+
+      if (
+        datasetKind !== run.summary.datasetKind ||
+        tradingDays !== run.summary.tradingDays ||
+        trainDays !== run.summary.trainDays ||
+        holdoutDays !== run.summary.holdoutDays
+      ) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_SPLIT_MISMATCH',
+          '재로드된 데이터셋의 거래일·분할 경계가 완료 라운드 요약과 일치하지 않습니다.',
+        );
+      }
+
+      // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 격리 워커에서 도출
+      const devUniverse = sliceUniverseByIndex(universe, 0, trainDays);
+      submittedPromise = activePool.submitPromotionEvalWithPermit(permit, {
+        devUniverse,
+        genome: immutableGenome,
+        initialCapital: PROMOTION_INITIAL_CAPITAL,
+        nBudget,
+        nCumulative: initialNCumulative,
+      }).promise;
+    } catch (prepErr) {
+      permit.release();
+      throw prepErr;
+    }
+
+    const computed = await submittedPromise;
+    devSim1x = computed.devSim1x;
+    workerEvalMetrics = computed.evalMetrics;
+    evalTrades = computed.evalTrades;
+    wfoReport = computed.wfoReport;
+    stress2xTotalReturnPct = computed.stress2xTotalReturnPct;
+  } finally {
+    permit.release();
+    if (ownedPool) {
+      await ownedPool.dispose();
+    }
+  }
+
   const { sha256: evalTradesSha256 } = canonicalJsonSha256(evalTrades);
 
   const rawBasis = deriveServerRawExecutionBasis(workspaceDbPath, universe, evalTrades, {
@@ -320,103 +361,231 @@ export function evaluateAndCreateCandidate(
   const rawExecutionDiagnostics = rawBasis.rawExecutionDiagnostics;
   const corporateActionLedger = rawBasis.corporateActionLedger;
 
-  const guardInput: PromotionGuardInput = {
-    datasetKind,
-    tradingDays,
-    trainDays,
-    holdoutDays,
-    rawExecutionEvidence: rawExecutionEvidence ?? undefined,
-    evalTradeCount: evalTrades.length,
-    evalTrades,
-    initialPositions: {},
-    riskHalted: false,
-    hardGatesPassed: evalMetrics.hardGatesPassed,
-    dsrBudget: evalMetrics.metrics.dsrBudget,
-    dsrCumulative: evalMetrics.metrics.dsrCumulative,
-    nBudget,
-    nCumulative,
-    oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
-    independentRoundTrips: evalMetrics.metrics.independentRoundTrips,
-    distinctTradeDays: evalMetrics.metrics.distinctTradeDays,
-    timeWeightedExposure: evalMetrics.metrics.timeWeightedExposure,
-    stress2xExpectedReturnPct: stats2x.totalReturnPct,
-  };
-
-  const verdict = evaluatePromotionGuard(guardInput);
-  if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(verdict.recommendedStage)) {
-    throw new ResearchHttpError(
-      500,
-      'FORBIDDEN_PROMOTION_STAGE',
-      '허용되지 않는 승격 단계가 감지되었습니다.',
-    );
-  }
-
+  const ruleComplexityCount = immutableGenome.risk.unconstrained
+    ? 0
+    : immutableGenome.risk.rules.length;
   const legacyProjection = toLegacyProjection(immutableGenome);
   const compatibleContractDto = buildReadOnlyCompatibleContractDto(immutableGenome);
 
-  const evidence: Record<string, unknown> = {
-    runId: run.id,
-    trialId: scoredTrial.trialId,
-    datasetId: run.datasetId,
-    datasetKind,
-    datasetSha: expectedDatasetSha,
-    evalTradesSha256,
-    evalTradeCount: evalTrades.length,
-    tradingDays,
-    trainDays,
-    holdoutDays,
-    nBudget: verdict.nBudget,
-    nCumulative: verdict.nCumulative,
-    dsrBudget: verdict.dsrBudget,
-    dsrCumulative: verdict.dsrCumulative,
-    oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
-    stress2xExpectedReturnPct: stats2x.totalReturnPct,
-    corporateActionLedger,
-    rawExecutionEvidence,
-    rawExecutionDiagnostics,
-    rawExecutionVerification: verdict.rawExecutionVerification,
-    legacyCompatibility: legacyProjection.compatible
-      ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }
-      : {
-          compatible: false,
-          reason: legacyProjection.reason,
-          details: legacyProjection.details,
-        },
+  const buildCandidateForTrials = (
+    effectiveNCumulative: number,
+    reusableInitialMetrics: EvaluationResult | null,
+  ): ResearchCandidateRecord => {
+    const evalMetrics =
+      reusableInitialMetrics ??
+      evaluateSimulation(devSim1x, {
+        nBudget,
+        nCumulative: effectiveNCumulative,
+        stressExpectedReturnPct: stress2xTotalReturnPct,
+        oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
+        ruleComplexityCount,
+      });
+
+    const guardInput: PromotionGuardInput = {
+      datasetKind,
+      tradingDays,
+      trainDays,
+      holdoutDays,
+      rawExecutionEvidence: rawExecutionEvidence ?? undefined,
+      evalTradeCount: evalTrades.length,
+      evalTrades,
+      initialPositions: {},
+      riskHalted: false,
+      hardGatesPassed: evalMetrics.hardGatesPassed,
+      dsrBudget: evalMetrics.metrics.dsrBudget,
+      dsrCumulative: evalMetrics.metrics.dsrCumulative,
+      nBudget,
+      nCumulative: effectiveNCumulative,
+      oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
+      independentRoundTrips: evalMetrics.metrics.independentRoundTrips,
+      distinctTradeDays: evalMetrics.metrics.distinctTradeDays,
+      timeWeightedExposure: evalMetrics.metrics.timeWeightedExposure,
+      stress2xExpectedReturnPct: stress2xTotalReturnPct,
+    };
+
+    const verdict = evaluatePromotionGuard(guardInput);
+    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(verdict.recommendedStage)) {
+      throw new ResearchHttpError(
+        500,
+        'FORBIDDEN_PROMOTION_STAGE',
+        '허용되지 않는 승격 단계가 감지되었습니다.',
+      );
+    }
+
+    const evidence: Record<string, unknown> = {
+      runId: run.id,
+      trialId: scoredTrial.trialId,
+      datasetId: run.datasetId,
+      datasetKind,
+      datasetSha: expectedDatasetSha,
+      evalTradesSha256,
+      evalTradeCount: evalTrades.length,
+      tradingDays,
+      trainDays,
+      holdoutDays,
+      nBudget: verdict.nBudget,
+      nCumulative: verdict.nCumulative,
+      dsrBudget: verdict.dsrBudget,
+      dsrCumulative: verdict.dsrCumulative,
+      oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
+      stress2xExpectedReturnPct: stress2xTotalReturnPct,
+      corporateActionLedger,
+      rawExecutionEvidence,
+      rawExecutionDiagnostics,
+      rawExecutionVerification: verdict.rawExecutionVerification,
+      legacyCompatibility: legacyProjection.compatible
+        ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }
+        : {
+            compatible: false,
+            reason: legacyProjection.reason,
+            details: legacyProjection.details,
+          },
+    };
+
+    const { sha256: artifactHash } = canonicalJsonSha256({
+      schemaVersion: 'research-candidate-artifact/1',
+      runId: run.id,
+      trialId: scoredTrial.trialId,
+      genomeId: immutableGenome.id,
+      datasetSha: expectedDatasetSha,
+      evalTradesSha256,
+      corporateActionLedger,
+      rawExecutionDiagnostics,
+      eligible: verdict.eligible,
+      recommendedStage: verdict.recommendedStage,
+      primaryReason: verdict.primaryReason,
+      reasons: verdict.reasons,
+      compatibleContractDto,
+      evidence,
+    });
+
+    return {
+      id: `cand-${randomUUID()}`,
+      runId: run.id,
+      genomeId: immutableGenome.id,
+      artifactHash,
+      eligible: verdict.eligible,
+      recommendedStage: verdict.recommendedStage,
+      primaryReason: verdict.primaryReason,
+      reasons: verdict.reasons,
+      compatibleContractDto,
+      evidence,
+      createdAt: new Date().toISOString(),
+    };
   };
 
-  const { sha256: artifactHash } = canonicalJsonSha256({
-    schemaVersion: 'research-candidate-artifact/1',
-    runId: run.id,
-    trialId: scoredTrial.trialId,
-    genomeId: immutableGenome.id,
-    datasetSha: expectedDatasetSha,
-    evalTradesSha256,
-    corporateActionLedger,
-    rawExecutionDiagnostics,
-    eligible: verdict.eligible,
-    recommendedStage: verdict.recommendedStage,
-    primaryReason: verdict.primaryReason,
-    reasons: verdict.reasons,
-    compatibleContractDto,
-    evidence,
-  });
-
-  const candidate: ResearchCandidateRecord = {
-    id: `cand-${randomUUID()}`,
-    runId: run.id,
-    genomeId: immutableGenome.id,
-    artifactHash,
-    eligible: verdict.eligible,
-    recommendedStage: verdict.recommendedStage,
-    primaryReason: verdict.primaryReason,
-    reasons: verdict.reasons,
-    compatibleContractDto,
-    evidence,
-    createdAt: new Date().toISOString(),
+  // 워커 평가 완료 후 저장 시점의 최신 누적 시행 수(totalTrials) 검증 및 원자적 영속화
+  // - totalTrials가 평가 시작 시점보다 증가했다면 오래된 스냅샷을 절대 저장하지 않고 최신 값으로 DSR·판정을 재평가한다.
+  // - 파일 기반 DB는 `BEGIN IMMEDIATE` 쓰기 잠금 하에 `SELECT COUNT(*) FROM research_trials`와 `INSERT`를 원자적으로 결합한다.
+  const throwIfClosing = (): void => {
+    if (options.signal?.aborted || options.store.isClosed()) {
+      throw new ResearchHttpError(
+        503,
+        'SERVICE_CLOSING',
+        '연구 서비스가 종료 중이어서 승격 후보 저장을 중단했습니다.',
+      );
+    }
   };
 
-  // 2차 Fail-Closed 위험 정지 재검사 (DB 저장 직전 최종 시점)
-  assertPromotionNotHalted(options.getRiskHalted);
+  let lastObservedTrials = initialTotalTrials;
+  for (let attempt = 0; attempt <= MAX_TRIAL_DRIFT_RETRIES; attempt++) {
+    throwIfClosing();
+    // 2차 Fail-Closed 위험 정지 재검사 (DB 저장 직전)
+    assertPromotionNotHalted(options.getRiskHalted);
 
-  return options.store.insertCandidate(candidate);
+    const currentTotalTrials = options.store.countCumulativeTrials();
+    lastObservedTrials = currentTotalTrials;
+    const effectiveNCumulative = Math.max(nBudget, currentTotalTrials);
+    const canReuseWorkerMetrics = effectiveNCumulative === initialNCumulative;
+    const candidate = buildCandidateForTrials(
+      effectiveNCumulative,
+      canReuseWorkerMetrics ? workerEvalMetrics : null,
+    );
+
+    if (options.beforePersistHook) {
+      await options.beforePersistHook(attempt);
+    }
+
+    throwIfClosing();
+
+    const dbPath = options.store.researchDbPath;
+    if (dbPath === ':memory:') {
+      throwIfClosing();
+      assertPromotionNotHalted(options.getRiskHalted);
+      const verifiedTrials = options.store.countCumulativeTrials();
+      if (Math.max(nBudget, verifiedTrials) !== effectiveNCumulative) {
+        lastObservedTrials = verifiedTrials;
+        continue;
+      }
+      return options.store.insertCandidate(candidate);
+    }
+
+    const expectedIdentity =
+      options.expectedDbIdentity !== undefined
+        ? options.expectedDbIdentity
+        : getStoreDbIdentity(options.store);
+
+    const txOutcome = await runVerifiedImmediateWriteTx<
+      { kind: 'committed' } | { kind: 'drift'; lockedTotalTrials: number }
+    >({
+      dbPath,
+      workspaceDbPath: options.store.workspaceDbPath,
+      expectedIdentity,
+      retry: options.dbWriteRetry,
+      signal: options.signal,
+      execute: (db) => {
+        throwIfClosing();
+        // 쓰기 잠금 획득 후 최종 HALT 재검사 및 누적 시행 수 원자적 검증
+        assertPromotionNotHalted(options.getRiskHalted);
+        const lockedRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM research_trials')
+          .get() as { cnt: unknown };
+        const lockedTotalTrials = Number(lockedRow.cnt ?? 0);
+        if (Math.max(nBudget, lockedTotalTrials) !== effectiveNCumulative) {
+          return {
+            commit: false,
+            value: { kind: 'drift', lockedTotalTrials },
+          };
+        }
+
+        db.prepare(
+          `INSERT INTO research_candidates (
+            id, run_id, genome_id, artifact_hash, eligible, recommended_stage,
+            primary_reason, reasons_json, compatible_contract_dto_json, evidence_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          candidate.id,
+          candidate.runId,
+          candidate.genomeId,
+          candidate.artifactHash,
+          candidate.eligible ? 1 : 0,
+          candidate.recommendedStage,
+          candidate.primaryReason,
+          JSON.stringify(candidate.reasons),
+          candidate.compatibleContractDto ? JSON.stringify(candidate.compatibleContractDto) : null,
+          JSON.stringify(candidate.evidence),
+          candidate.createdAt,
+        );
+        return { commit: true, value: { kind: 'committed' } };
+      },
+    });
+
+    if (txOutcome.kind === 'drift') {
+      lastObservedTrials = txOutcome.lockedTotalTrials;
+      continue;
+    }
+
+    throwIfClosing();
+    return options.store.getCandidate(candidate.id)!;
+  }
+
+  throw new ResearchHttpError(
+    409,
+    'TRIAL_COUNT_CONFLICT',
+    `승격 후보 저장 중 누적 시행 횟수가 반복 변경되어 충돌이 발생했습니다(최신=${lastObservedTrials}).`,
+    {
+      initialTotalTrials,
+      latestTotalTrials: lastObservedTrials,
+    },
+  );
 }
