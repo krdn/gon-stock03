@@ -46,6 +46,7 @@ import { validateStrategyGenome } from '../shared/quant/genome.ts';
 import { AccountLeaseConflictError } from './account-lease.ts';
 import { AutopilotHttpError, PaperAutopilot } from './autopilot/service.ts';
 import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
+import { P0AlertNotifier } from './notifier.ts';
 
 const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
   missing: 'KIS 모의 설정 미주입',
@@ -178,7 +179,17 @@ async function body(req: IncomingMessage, limit = 16384) {
 function json(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(data));
 }
-export function makeServer(store: Store, kis = KisClient.fromEnvironment(), ports = [4303, 4304], approval?: PaperApproval, realtimeOptions?: { config?: RealtimeConfig; connect?: SocketFactory; now?: () => number }, contract?: StrategyContract, checkInstrument?: () => void, researchOptions?: ResearchMountOptions) {
+export function makeServer(
+  store: Store,
+  kis = KisClient.fromEnvironment(),
+  ports = [4303, 4304],
+  approval?: PaperApproval,
+  realtimeOptions?: { config?: RealtimeConfig; connect?: SocketFactory; now?: () => number },
+  contract?: StrategyContract,
+  checkInstrument?: () => void,
+  researchOptions?: ResearchMountOptions,
+  alertNotifier?: P0AlertNotifier,
+) {
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
   let research: ResearchMountHandle;
   try {
@@ -218,6 +229,22 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     market.envNotice,
   );
   const account = () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured');
+  const notifier =
+    alertNotifier ??
+    P0AlertNotifier.fromEnvironment({
+      now: realtimeOptions?.now,
+      extraSecretsProvider: () => [realtime.configuredHtsId(), realtime.configuredApprovalKey()],
+    });
+  paper.setNotifier(notifier);
+  kis.setCircuitBreakerObserver((info) => {
+    notifier.notifyP0({
+      eventType: 'circuit_breaker',
+      entityKey: account(),
+      title: 'KIS API 연속 치명 오류 서킷브레이커 발동',
+      detail: `${info.endpoint} 연속 ${info.consecutiveFailures}회 실패(${info.kind}) · ${info.message}`,
+      severity: 'critical',
+    });
+  });
   const scan = new MorningScan(store, kis, market);
   const sync = new MarketDataSync(store,kis,market,()=>scan.state.running);
   const readPromotedStudioCandidates = (): PromotedStudioCandidateInput[] => {
@@ -310,6 +337,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     now: realtimeOptions?.now,
     notice: market.envNotice,
     readPromotedStudioCandidates,
+    notifier,
   });
   let generating = false;
   async function resolveCarryPrevious(day: string) {
@@ -472,7 +500,23 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
       if (path === '/api/state' && req.method === 'GET') {
         const now = new Date().toISOString();
-        const snapshot: StateSnapshot = { ...store.read(), events: store.events(), instanceId, startedAt, status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now }, connection: kis.connection(), paperRisk: paper.riskSnapshot(), executionBuyHalt: paper.executionBuyHaltSnapshot(), ...paper.foreignOrdersSnapshot(), realtime: realtime.status(), autopilot: autopilot.snapshot() };
+        const autopilotSnap = autopilot.snapshot();
+        const protectiveStatus = autopilot.protectiveResumeStatus();
+        const snapshot: StateSnapshot = {
+          ...store.read(),
+          events: store.events(),
+          instanceId,
+          startedAt,
+          status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now },
+          connection: kis.connection(),
+          paperRisk: paper.riskSnapshot(),
+          executionBuyHalt: paper.executionBuyHaltSnapshot(),
+          ...paper.foreignOrdersSnapshot(),
+          alerting: notifier.snapshot(),
+          ...protectiveStatus,
+          realtime: realtime.status(),
+          autopilot: autopilotSnap,
+        };
         json(res, 200, snapshot); return;
       }
       if (path === '/api/autopilot' && req.method === 'GET') {
@@ -819,6 +863,13 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
         if (path === '/api/risk/halt' && haltInput.parse(input).halted) {
           realtime.stop(true);
           autopilot.onRiskHalt();
+          notifier.notifyP0({
+            eventType: 'halted',
+            entityKey: `${account()}:risk_halted`,
+            title: '전역 긴급정지(risk.halted) 발동',
+            detail: '운영자 요청으로 전역 신규 주문과 자율 운용이 즉시 정지되었습니다.',
+            severity: 'critical',
+          });
         }
         const result = store.update(state => {
           switch (path) {
@@ -1107,6 +1158,7 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
     scan.close();
     autopilot.close();
     realtime.stop(true);
+    void notifier.close(500);
     if (kis.configured()) {
       try {
         store.accountLease.release(kis.accountFingerprint());
@@ -1127,5 +1179,29 @@ export function makeServer(store: Store, kis = KisClient.fromEnvironment(), port
       }
     });
   }
-  return server;
+  const shutdownGracefully = async (timeoutMs = 2_500): Promise<void> => {
+    clearInterval(scheduler);
+    scan.close();
+    autopilot.close();
+    realtime.stop(true);
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        autopilot.flushQueue(),
+        new Promise<void>((resolveWait) => {
+          drainTimer = setTimeout(resolveWait, Math.max(100, Math.floor(timeoutMs)));
+          drainTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+    }
+    await notifier.close(Math.min(2_000, Math.max(100, Math.floor(timeoutMs))));
+    await research.close();
+  };
+  return Object.assign(server, {
+    autopilot,
+    notifier,
+    shutdownGracefully,
+  });
 }

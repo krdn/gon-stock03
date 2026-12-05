@@ -18,6 +18,7 @@ import {
   resolveSessionNotice,
 } from '../shared/krx-calendar.ts';
 import { seoulDay } from './morning.ts';
+import type { P0AlertInput, P0AlertNotifier } from './notifier.ts';
 import {
   oncePolicy,
   sameExchangeNotice,
@@ -1048,6 +1049,8 @@ export class PaperBroker {
     promotedFromPending?: boolean,
   ) => void;
   private autopilotIsArmedGetter?: () => boolean;
+  private autopilotProtectiveOnlyGetter?: () => boolean;
+  private notifier?: P0AlertNotifier;
   private latestDayBrokerOrders: { day: string; rows: BrokerOrder[] } | null = null;
   private lastContradictionByRequest = new Map<string, string>();
   private lastExternalInconsistentSig: string | null = null;
@@ -1189,6 +1192,12 @@ export class PaperBroker {
   }
   setAutopilotIsArmedGetter(getter?: () => boolean) {
     this.autopilotIsArmedGetter = getter;
+  }
+  setAutopilotProtectiveOnlyGetter(getter?: () => boolean) {
+    this.autopilotProtectiveOnlyGetter = getter;
+  }
+  setNotifier(notifier?: P0AlertNotifier) {
+    this.notifier = notifier;
   }
   /**
    * `/api/state` 노출용 외부 주문(`foreign_orders`) 요약 목록, 미확인 스냅샷 지문, 매수 차단 여부를 반환한다.
@@ -1612,6 +1621,7 @@ export class PaperBroker {
       relocked: boolean;
       promotedFromPending: boolean;
     }> = [];
+    const postCommitP0Alerts: P0AlertInput[] = [];
     let postCommitExternalInconsistentSig: string | null | undefined = undefined;
     const hasSeenContradictionSig = (key: string, sig: string): boolean =>
       this.lastContradictionByRequest.get(key) === sig ||
@@ -1704,6 +1714,14 @@ export class PaperBroker {
             if (targetLocal) {
               postCommitContradictionObservers.push({ local: targetLocal, row: targetRow });
             }
+            postCommitP0Alerts.push({
+              eventType: 'reconcile_contradiction',
+              entityKey: guardKey,
+              title: '체결 원장 누적·차분 모순 감지',
+              detail: `${detail} · 계좌 신규 매수를 Fail-Closed 차단했습니다.`,
+              severity: 'critical',
+              occurredAt: obsAt,
+            });
           }
         }
       };
@@ -1817,8 +1835,18 @@ export class PaperBroker {
                 key: local.requestId,
                 signature: contradictionSignature,
               });
-              if (recorded && settledAttributedRow) {
-                postCommitContradictionObservers.push({ local, row: settledAttributedRow });
+              if (recorded) {
+                if (settledAttributedRow) {
+                  postCommitContradictionObservers.push({ local, row: settledAttributedRow });
+                }
+                postCommitP0Alerts.push({
+                  eventType: 'reconcile_contradiction',
+                  entityKey: local.requestId,
+                  title: '종결 주문 사후 대조 모순 감지',
+                  detail: `종결(${local.status})된 주문(${local.code}, 요청 ${local.requestId.slice(0, 8)})에 대해 브로커 사후 응답 수량·상태 모순이 감지되었습니다.`,
+                  severity: 'critical',
+                  occurredAt: observedAt,
+                });
               }
             }
           };
@@ -2071,6 +2099,14 @@ export class PaperBroker {
           relocked: isRelocked,
           promotedFromPending: isPromoted,
         });
+        postCommitP0Alerts.push({
+          eventType: 'foreign_order',
+          entityKey: fo.id,
+          title: eventTitle,
+          detail: eventDetail,
+          severity: 'critical',
+          occurredAt: todayObservation.observedAt,
+        });
       };
 
       // 1) 로컬 원장(또는 orgn_odno 정정·취소 하위 행)에 귀속된 브로커 행: pending_match 즉시 해소 + 정정·취소 하위 체결 귀속 기록
@@ -2163,6 +2199,7 @@ export class PaperBroker {
 
       // 3) position_owners 단일 진실원 불변식 사전 검증(위반 시 reconcile_contradiction 경보 + 신규 매수 Fail-Closed)
       const contradictedOwnerCodes = new Set<string>();
+      const deferredGraceItems: Array<{ code: string; detail: string }> = [];
       const balanceReadyForOwners =
         this.kis.configured() &&
         Boolean(
@@ -2171,19 +2208,64 @@ export class PaperBroker {
             connection.status.phase === 'ready',
         );
       if (balanceReadyForOwners && connection.balance) {
-        this.store.consumePendingPositionOwnerReanchorInTx({
+        const reanchoredEntries = this.store.consumePendingPositionOwnerReanchorInTx({
           accountFingerprint,
           heldPositions: connection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
           nowIso: todayObservation.observedAt,
         });
+        const justReanchoredCodes = new Set<string>(reanchoredEntries.map((entry) => entry.code));
+        if (reanchoredEntries.length > 0) {
+          for (const entry of reanchoredEntries) {
+            this.store.appendPaperAudit({
+              requestId: `owner-reanchor:${accountFingerprint}:${entry.code}`,
+              actor: 'system',
+              action: 'owner-reanchor',
+              before: null,
+              after: entry.heldQty > 0 ? 'filled' : 'cancelled',
+              ownerReanchor: entry,
+              evidence: {
+                ...evidence(day, orders, connection),
+                observedAt: todayObservation.observedAt,
+              },
+            });
+          }
+          const summaryText = reanchoredEntries
+            .map(
+              (e) =>
+                `${e.code}(실보유 ${e.heldQty}주 · 관리 ${e.beforeManagedQty}→${e.afterManagedQty}주 · 소유자 합계 ${e.beforeOwners.total}→${e.afterOwners.total}주)`,
+            )
+            .join(', ');
+          this.store.update((state) =>
+            record(
+              state,
+              '포지션 소유자 원장 재앵커링 반영',
+              `수동 모순 해제 후 브로커 실잔고 기준으로 소유자·관리 수량을 재정렬했습니다: ${summaryText}`,
+              'warning',
+              { environment: 'kis-paper', target: 'paper' },
+            ),
+          );
+        }
         const ownerIssues = this.store.inspectPositionOwnerContradictionsInTx({
           accountFingerprint,
           heldPositions: connection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
           rangeMeta: autopilotRangeMeta,
           autopilotArmed: Boolean(this.autopilotIsArmedGetter?.()),
+          justReanchoredCodes,
+          outDeferredGrace: deferredGraceItems,
         });
+        for (const graceItem of deferredGraceItems) {
+          this.store.update((state) =>
+            record(
+              state,
+              '포지션 소유자 합계 초과 1회 유예',
+              graceItem.detail,
+              'warning',
+              { environment: 'kis-paper', target: 'paper' },
+            ),
+          );
+        }
         for (const issue of ownerIssues) {
           contradictedOwnerCodes.add(issue.code);
           const { newlyLocked } = this.store.latchExecutionContradictionBuyHaltInTx({
@@ -2223,10 +2305,23 @@ export class PaperBroker {
                   { environment: 'kis-paper', target: 'paper' },
                 ),
               );
+              postCommitP0Alerts.push({
+                eventType: 'reconcile_contradiction',
+                entityKey: guardKey,
+                title: '포지션 소유자 원장 불변식 모순 감지',
+                detail: `${issue.detail} · 계좌 신규 매수를 Fail-Closed 차단했습니다.`,
+                severity: 'critical',
+                occurredAt: todayObservation.observedAt,
+              });
             }
           }
         }
       }
+
+      const frozenOwnerCodes = new Set<string>([
+        ...contradictedOwnerCodes,
+        ...deferredGraceItems.map((item) => item.code),
+      ]);
 
       const preReconcileOwnerState =
         balanceReadyForOwners && connection.balance
@@ -2239,7 +2334,7 @@ export class PaperBroker {
         connection,
         autopilotBrokerOrders,
         autopilotRangeMeta,
-        contradictedOwnerCodes,
+        frozenOwnerCodes,
       );
       if (balanceReadyForOwners && connection.balance) {
         if (!this.autopilotBalanceObserver) {
@@ -2249,14 +2344,14 @@ export class PaperBroker {
             todayObservation.observedAt,
             autopilotBrokerOrders,
             autopilotRangeMeta,
-            contradictedOwnerCodes,
+            frozenOwnerCodes,
           );
         }
         this.store.syncPositionOwnersWithBalanceInTx({
           accountFingerprint,
           heldPositions: connection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
-          contradictedCodes: contradictedOwnerCodes,
+          contradictedCodes: frozenOwnerCodes,
           seedUntrackedHoldings: Boolean(this.autopilotBalanceObserver),
           preReconcileState: preReconcileOwnerState,
           nowIso: todayObservation.observedAt,
@@ -2285,7 +2380,8 @@ export class PaperBroker {
           !hasInconsistentToday &&
           !hasUnresolvedLocal &&
           !this.store.isExecutionContradictionBuyHalted(accountFingerprint) &&
-          contradictedOwnerCodes.size === 0;
+          contradictedOwnerCodes.size === 0 &&
+          deferredGraceItems.length === 0;
         const priorRes = this.store.reconcilePriorDayForeignOrdersInTx({
           accountFingerprint,
           currentTradeDate: day,
@@ -2348,6 +2444,9 @@ export class PaperBroker {
         foItem.promotedFromPending,
       );
     }
+    for (const alertItem of postCommitP0Alerts) {
+      this.notifier?.notifyP0(alertItem);
+    }
 
     const inconsistentBrokerOrders = orders
       .filter(o => o.quantityInconsistent === true)
@@ -2377,14 +2476,24 @@ export class PaperBroker {
     const dailyLoss = this.store.read().risk.dailyLoss;
     if (baseline - connection.balance.totalEquity >= dailyLoss) {
       const dayIso = `${dayCompact.slice(0, 4)}-${dayCompact.slice(4, 6)}-${dayCompact.slice(6, 8)}`;
-      this.store.latchAccountLoss({
-        account: this.kis.accountFingerprint(),
+      const account = this.kis.accountFingerprint();
+      const { newlyLocked } = this.store.latchAccountLoss({
+        account,
         day: dayIso,
         source: this.contract ? 'strategy' : 'manual',
         baselineEquity: baseline,
         observedEquity: connection.balance.totalEquity,
         lossLimit: dailyLoss,
       });
+      if (newlyLocked) {
+        this.notifier?.notifyP0({
+          eventType: 'halted',
+          entityKey: `loss-latch:${account}:${dayIso}`,
+          title: '계좌 일일 손실 한도 도달(손실 래치 발동)',
+          detail: `당일 손실(${Math.round(baseline - connection.balance.totalEquity).toLocaleString('ko-KR')}원)이 한도(${Math.round(dailyLoss).toLocaleString('ko-KR')}원)에 도달해 계좌 손실 래치가 잠겼습니다.`,
+          severity: 'critical',
+        });
+      }
     }
   }
   observeMorningLoss(connection: ConnectionState) {
@@ -2399,8 +2508,19 @@ export class PaperBroker {
       report.equity &&
       report.equity - connection.balance.totalEquity >=
         Math.min(report.dailyLoss, this.store.read().risk.dailyLoss)
-    )
+    ) {
+      const wasLatched = this.store.isAccountLossLatched(account, day);
       this.store.morningStopped(account, day, true);
+      if (!wasLatched) {
+        this.notifier?.notifyP0({
+          eventType: 'halted',
+          entityKey: `morning-loss:${account}:${day}`,
+          title: '아침 실행 일일 손실 한도 도달(정지)',
+          detail: `당일 아침 실행 손실 한도에 도달하여 계좌(${day}) 신규 진입이 정지되었습니다.`,
+          severity: 'critical',
+        });
+      }
+    }
   }
   observeAutopilotLoss(
     connection: ConnectionState,
@@ -2684,6 +2804,15 @@ export class PaperBroker {
         }
         if (postCommitObserver) {
           this.autopilotContradictionObserver?.(order, targetRow);
+          if (!txResult.ok) {
+            this.notifier?.notifyP0({
+              eventType: 'reconcile_contradiction',
+              entityKey: order.requestId,
+              title: '체결 원장 누적·차분 모순 감지(복구 차단)',
+              detail: `${txResult.detail} · 복구 확정을 차단하고 계좌 신규 매수를 Fail-Closed 잠금했습니다.`,
+              severity: 'critical',
+            });
+          }
         }
         if (!txResult.ok) {
           throw new Error(txResult.detail);
@@ -3050,6 +3179,11 @@ export class PaperBroker {
         if (this.store.isExecutionContradictionBuyHalted(gateAccount)) {
           throw new KisNotSent(
             '체결 원장 누적·차분 모순(reconcile_contradiction)이 감지되어 계좌 신규 매수가 Fail-Closed 차단되었습니다.',
+          );
+        }
+        if (isAutomatedOrder && this.autopilotProtectiveOnlyGetter?.()) {
+          throw new KisNotSent(
+            '자율 모의매매가 조건부 보호 전용(protective_only) 모드로 동작 중이어서 자동 경로 신규 매수가 전면 차단되었습니다.',
           );
         }
         if (isAutomatedOrder && this.store.hasUnacknowledgedForeignOrders(gateAccount)) {
