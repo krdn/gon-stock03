@@ -7,6 +7,7 @@
 *.p12
 *.pfx
 .local/
+.backups/
 __pycache__/
 node_modules/
 dist/

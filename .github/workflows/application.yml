@@ -35,6 +35,51 @@ jobs:
           path: dist
           retention-days: 1
           if-no-files-found: error
+      - name: Production (--omit=dev) startup & SIGTERM smoke
+        run: |
+          set -euo pipefail
+          SMOKE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_ROOT"' EXIT
+          mkdir -p "$SMOKE_ROOT/app" "$SMOKE_ROOT/data" "$SMOKE_ROOT/backups" "$SMOKE_ROOT/leases" "$SMOKE_ROOT/home" "$SMOKE_ROOT/state"
+          cp package.json package-lock.json "$SMOKE_ROOT/app/"
+          cp -R server shared rsi dist "$SMOKE_ROOT/app/"
+          (cd "$SMOKE_ROOT/app" && npm ci --omit=dev --ignore-scripts)
+          SMOKE_PORT="$(node -e "import('node:net').then(({createServer})=>{const s=createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close();});})")"
+          PID_FILE="$SMOKE_ROOT/server.pid"
+          (
+            cd "$SMOKE_ROOT/app"
+            env -i \
+              PATH="$PATH" \
+              HOME="$SMOKE_ROOT/home" \
+              XDG_STATE_HOME="$SMOKE_ROOT/state" \
+              NODE_ENV=production \
+              TZ=Asia/Seoul \
+              HOST=127.0.0.1 \
+              DATA_DIR="$SMOKE_ROOT/data" \
+              STOCK_BACKUP_DIR="$SMOKE_ROOT/backups" \
+              STOCK_ACCOUNT_LEASE_DIR="$SMOKE_ROOT/leases" \
+              STOCK_PORT="$SMOKE_PORT" \
+              STOCK_PID_FILE="$PID_FILE" \
+              npm start
+          ) &
+          NPM_PID=$!
+          READY=0
+          for _ in $(seq 1 50); do
+            if curl -fsS -H "Host: 127.0.0.1:${SMOKE_PORT}" "http://127.0.0.1:${SMOKE_PORT}/api/state" > "$SMOKE_ROOT/state.json" 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "프로덕션 --omit=dev 기동 스모크(/api/state 200) 실패" >&2
+            kill -TERM "$NPM_PID" 2>/dev/null || true
+            exit 1
+          fi
+          node -e "const fs=require('node:fs');const s=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));if(s.status?.phase!=='ready')process.exit(1);" "$SMOKE_ROOT/state.json"
+          SERVER_PID="$(cat "$PID_FILE")"
+          kill -TERM "$SERVER_PID"
+          wait "$NPM_PID"
 
   e2e:
     needs: [fast]

@@ -1,0 +1,2285 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { createServer as createHttpServer } from 'node:http';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createCipheriv, randomUUID } from 'node:crypto';
+import {
+  RESEARCH_REQUIRED_TABLES,
+  WORKSPACE_REQUIRED_TABLES,
+  runSqliteBackup,
+  runSqliteBackupInWorker,
+  verifySqliteBackup,
+} from '../server/backup.ts';
+import {
+  P0AlertNotifier,
+  redactSensitive,
+  summarizeMaskedWebhookTarget,
+  type P0AlertInput,
+} from '../server/notifier.ts';
+import { KisClient, KisNotSent } from '../server/kis.ts';
+import { Store } from '../server/store.ts';
+import { AUTOPILOT_SUBMIT_CAPABILITY, PaperBroker } from '../server/paper.ts';
+import {
+  PaperAutopilot,
+  evaluateStartupProtectiveResume,
+} from '../server/autopilot/service.ts';
+import { Realtime, type SocketFactory } from '../server/realtime.ts';
+import { MarketData } from '../server/market-data.ts';
+import { MarketDataSync } from '../server/market-sync.ts';
+import { makeServer } from '../server/http.ts';
+import { AccountLeaseManager } from '../server/account-lease.ts';
+import { stateSnapshotSchema } from '../shared/contracts.ts';
+import { DEFAULT_PAPER_AUTOPILOT_POLICY } from '../shared/paper-autopilot.ts';
+import type { StoredBar } from '../shared/market-data.ts';
+import type { MorningCandidate, MorningReport } from '../shared/morning.ts';
+import type { KisOrderbook } from '../shared/model.ts';
+import { parseAuditTimelineStrict } from '../src/pages/orders-helpers.ts';
+import { projectAuditTimeline } from '../server/order-history.ts';
+
+const AES_KEY = '0123456789abcdef0123456789abcdef';
+const AES_IV = '0123456789abcdef';
+
+const PRIOR_DAY_ISO = '2026-12-03';
+const TRADE_DAY_ISO = '2026-12-04';
+const TRADE_DAY_YMD = '20261204';
+// 2026-12-04 (금요일, KRX 정규장) 10:15:00 KST === 01:15:00 UTC
+const INTRADAY_ISO = '2026-12-04T01:15:00.000Z';
+const INTRADAY_MS = Date.parse(INTRADAY_ISO);
+
+function makeOrderbook(params: {
+  code: string;
+  ask1: number;
+  bid1: number;
+  tick: number;
+  observedAt?: string;
+}): KisOrderbook {
+  const { code, ask1, bid1, tick, observedAt = INTRADAY_ISO } = params;
+  return {
+    code,
+    asks: [
+      { level: 1, price: ask1, qty: 50 },
+      { level: 2, price: ask1 + tick, qty: 50 },
+      { level: 3, price: ask1 + tick * 2, qty: 50 },
+    ],
+    bids: [
+      { level: 1, price: bid1, qty: 50 },
+      { level: 2, price: bid1 - tick, qty: 50 },
+      { level: 3, price: bid1 - tick * 2, qty: 50 },
+    ],
+    totalAskQty: 150,
+    totalBidQty: 150,
+    asprTime: '101500',
+    observedAt,
+  };
+}
+
+class FakeRealtimeSocket extends EventEmitter {
+  sentPayloads: string[] = [];
+
+  send(data: string): void {
+    this.sentPayloads.push(data);
+  }
+
+  pong(): void {}
+
+  terminate(): void {
+    this.emit('close');
+  }
+
+  close(): void {
+    this.emit('close');
+  }
+
+  frame(raw: string): void {
+    this.emit('message', Buffer.from(raw), false);
+  }
+
+  acknowledgeAll(codes: readonly string[], htsId = 'mock-hts'): void {
+    for (const code of codes) {
+      this.frame(
+        JSON.stringify({
+          header: { tr_id: 'H0STCNT0', tr_key: code },
+          body: { rt_cd: '0' },
+        }),
+      );
+    }
+    this.frame(
+      JSON.stringify({
+        header: { tr_id: 'H0STCNI9', tr_key: htsId },
+        body: { rt_cd: '0', output: { key: AES_KEY, iv: AES_IV } },
+      }),
+    );
+    void createCipheriv;
+  }
+
+  pushPriceTick(code: string, price: number, qty: number, hhmmss: string, yyyymmdd: string): void {
+    const row = new Array<string>(47).fill('0');
+    row[0] = code;
+    row[1] = hhmmss;
+    row[2] = String(price);
+    row[13] = String(qty);
+    row[33] = yyyymmdd;
+    row[35] = 'N';
+    this.frame(`0|H0STCNT0|001|${row.join('^')}`);
+  }
+}
+
+function seedDailyBars(store: Store, codes: readonly string[], beforeYmd = TRADE_DAY_YMD): void {
+  const endDate = new Date(
+    `${beforeYmd.slice(0, 4)}-${beforeYmd.slice(4, 6)}-${beforeYmd.slice(6, 8)}T00:00:00Z`,
+  );
+  const cursor = new Date(endDate);
+  cursor.setUTCDate(cursor.getUTCDate() - 160);
+  const dates: string[] = [];
+  while (dates.length < 75) {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    const wd = cursor.getUTCDay();
+    const compact = cursor.toISOString().slice(0, 10).replaceAll('-', '');
+    if (compact >= beforeYmd) break;
+    if (wd >= 1 && wd <= 5) dates.push(compact);
+  }
+  for (const code of codes) {
+    const bars: StoredBar[] = dates.map((date, idx) => {
+      const isLast = idx === dates.length - 1;
+      const base = 60_000 + idx * 120 + (isLast ? 1_800 : 0);
+      const close = Math.round(base / 100) * 100;
+      return {
+        code,
+        date,
+        open: close - 200,
+        high: close + 200,
+        low: close - 400,
+        close,
+        volume: isLast ? 2_500_000 : 800_000,
+        adjustment: 'raw',
+        source: 'kis-rest',
+        collectedAt: '2026-12-01T10:00:00.000Z',
+      };
+    });
+    store.saveMorningScanSymbol(code, bars.at(-1)!.date, 'cal-hash-v1', 'passed', bars);
+  }
+}
+
+function createOpsHarness(options?: {
+  dbPath?: string;
+  leaseDir?: string;
+  initialNowMs?: number;
+  htsId?: string;
+  circuitBreakerThreshold?: number;
+}) {
+  let currentNowMs = options?.initialNowMs ?? INTRADAY_MS;
+  const sockets: FakeRealtimeSocket[] = [];
+  const recordedAlerts: P0AlertInput[] = [];
+
+  const mockState = {
+    cash: '50000000',
+    totalEquity: '57000000',
+    nonCreditCash: '50000000',
+    nonCreditQty: '500',
+    failBalance: false,
+    failDailyOrders: false,
+    failQuoteCodes: new Set<string>(),
+    stoppedQuoteCodes: new Set<string>(),
+    staleQuoteOffsetMsByCode: new Map<string, number>(),
+    onAfterBalanceBeforeDailyOrders: undefined as (() => void) | undefined,
+    priceByCode: {
+      '005930': { price: '70000', lower: '49000', upper: '91000', tick: '100' },
+      '000660': { price: '100000', lower: '70000', upper: '130000', tick: '100' },
+      '069500': { price: '40000', lower: '28000', upper: '52000', tick: '5' },
+    } as Record<string, { price: string; lower: string; upper: string; tick: string }>,
+    orderbookByCode: {
+      '005930': makeOrderbook({ code: '005930', ask1: 70_000, bid1: 69_900, tick: 100 }),
+      '000660': makeOrderbook({ code: '000660', ask1: 100_000, bid1: 99_900, tick: 100 }),
+      '069500': makeOrderbook({ code: '069500', ask1: 40_000, bid1: 39_995, tick: 5 }),
+    } as Record<string, KisOrderbook>,
+    positions: [] as Record<string, string>[],
+    rows: [] as Record<string, string | undefined>[],
+    submittedOrders: [] as Array<{ trId: string; body: Record<string, unknown>; odno: string }>,
+    nextOdno: 5001,
+  };
+
+  const transport: typeof fetch = async (url, init) => {
+    const parsedUrl = new URL(String(url));
+    const path = parsedUrl.pathname;
+    const nowHttpDate = new Date(currentNowMs).toUTCString();
+
+    if (path.endsWith('/tokenP')) {
+      return Response.json({ access_token: 'mock-access-token-secret', expires_in: 86400 });
+    }
+    if (path.endsWith('/Approval')) {
+      return Response.json({ approval_key: 'mock-approval-key-secret' });
+    }
+    if (path.endsWith('/inquire-balance')) {
+      if (mockState.failBalance) {
+        return new Response('upstream balance error', { status: 502 });
+      }
+      const snapshotPositions = structuredClone(mockState.positions);
+      const snapshotCash = mockState.cash;
+      const snapshotEquity = mockState.totalEquity;
+      mockState.onAfterBalanceBeforeDailyOrders?.();
+      return new Response(
+        JSON.stringify({
+          rt_cd: '0',
+          output1: snapshotPositions,
+          output2: [{ dnca_tot_amt: snapshotCash, tot_evlu_amt: snapshotEquity }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', date: nowHttpDate } },
+      );
+    }
+    if (path.endsWith('/inquire-price')) {
+      const code = parsedUrl.searchParams.get('FID_INPUT_ISCD') ?? '005930';
+      if (mockState.failQuoteCodes.has(code)) {
+        return new Response('upstream quote error', { status: 502 });
+      }
+      const q = mockState.priceByCode[code] ?? mockState.priceByCode['005930']!;
+      const offset = mockState.staleQuoteOffsetMsByCode.get(code) ?? 0;
+      const savedNow = currentNowMs;
+      if (offset !== 0) {
+        // KisClient.loadQuote는 this.now()로 receivedAt을 기록하므로 일시 오프셋 주입 가능
+        currentNowMs = savedNow - offset;
+      }
+      try {
+        return new Response(
+          JSON.stringify({
+            rt_cd: '0',
+            output: {
+              stck_shrn_iscd: code,
+              stck_prpr: q.price,
+              prdy_ctrt: '0.5',
+              stck_mxpr: q.upper,
+              stck_llam: q.lower,
+              aspr_unit: q.tick,
+              temp_stop_yn: mockState.stoppedQuoteCodes.has(code) ? 'Y' : 'N',
+              sltr_yn: 'N',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json', date: nowHttpDate } },
+        );
+      } finally {
+        if (offset !== 0) {
+          // quote() 반환 직전까지 offset 유지할 수 없을 때는 테스트에서 별도 처리
+          currentNowMs = savedNow;
+        }
+      }
+    }
+    if (path.endsWith('/inquire-asking-price-exp-ccn')) {
+      const code = parsedUrl.searchParams.get('FID_INPUT_ISCD') ?? '005930';
+      const baseBook = mockState.orderbookByCode[code] ?? mockState.orderbookByCode['005930']!;
+      const output1: Record<string, string> = {
+        aspr_acpt_hour: baseBook.asprTime ?? '101500',
+        total_askp_rsqn: String(baseBook.totalAskQty),
+        total_bidp_rsqn: String(baseBook.totalBidQty),
+      };
+      for (let i = 1; i <= 10; i++) {
+        const ask = baseBook.asks.find((a) => a.level === i);
+        const bid = baseBook.bids.find((b) => b.level === i);
+        output1[`askp${i}`] = ask ? String(ask.price) : '0';
+        output1[`askp_rsqn${i}`] = ask ? String(ask.qty) : '0';
+        output1[`bidp${i}`] = bid ? String(bid.price) : '0';
+        output1[`bidp_rsqn${i}`] = bid ? String(bid.qty) : '0';
+      }
+      return new Response(
+        JSON.stringify({
+          rt_cd: '0',
+          output1,
+          output2: { antc_cnpr: '0', observedAt: new Date(currentNowMs).toISOString() },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', date: nowHttpDate } },
+      );
+    }
+    if (path.endsWith('/inquire-psbl-order')) {
+      return Response.json({
+        rt_cd: '0',
+        output: {
+          nrcvb_buy_qty: mockState.nonCreditQty,
+          nrcvb_buy_amt: mockState.nonCreditCash,
+          ord_psbl_cash: mockState.cash,
+        },
+      });
+    }
+    if (path.endsWith('/inquire-daily-ccld')) {
+      if (mockState.failDailyOrders) {
+        return new Response('upstream daily orders error', { status: 502 });
+      }
+      const startDt = parsedUrl.searchParams.get('INQR_STRT_DT') ?? '';
+      const endDt = parsedUrl.searchParams.get('INQR_END_DT') ?? startDt;
+      const filtered = mockState.rows.filter((r) => {
+        const d = r.ord_dt ?? '';
+        return d >= startDt && d <= endDt;
+      });
+      return new Response(
+        JSON.stringify({
+          rt_cd: '0',
+          output1: filtered,
+          ctx_area_fk100: '',
+          ctx_area_nk100: '',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', tr_cont: '', date: nowHttpDate } },
+      );
+    }
+    if (path.endsWith('/order-cash')) {
+      const headers = new Headers(init?.headers);
+      const trId = headers.get('tr_id') ?? '';
+      const rawBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      const odno = String(mockState.nextOdno++).padStart(7, '0');
+      mockState.submittedOrders.push({ trId, body: rawBody, odno });
+      const dayCompact = new Date(currentNowMs + 9 * 3_600_000)
+        .toISOString()
+        .slice(0, 10)
+        .replaceAll('-', '');
+      mockState.rows.push({
+        odno,
+        ord_gno_brno: '01234',
+        ord_dt: dayCompact,
+        ord_tmd: '101500',
+        pdno: String(rawBody.PDNO ?? '005930'),
+        prdt_name: String(rawBody.PDNO ?? '005930'),
+        sll_buy_dvsn_cd: trId === 'VTTC0011U' ? '01' : '02',
+        ord_qty: String(rawBody.ORD_QTY ?? '1'),
+        ord_unpr: String(rawBody.ORD_UNPR ?? '0'),
+        ord_dvsn_cd: String(rawBody.ORD_DVSN ?? '00'),
+        tot_ccld_qty: '0',
+        tot_ccld_amt: '0',
+        rmn_qty: String(rawBody.ORD_QTY ?? '1'),
+        cncl_yn: 'N',
+      });
+      return Response.json({
+        rt_cd: '0',
+        output: { ODNO: odno, KRX_FWDG_ORD_ORGNO: '01234' },
+      });
+    }
+    if (path.endsWith('/inquire-component-stock-price')) {
+      return Response.json({
+        rt_cd: '0',
+        output1: { stck_prpr: '40000' },
+        output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_avls_ration: '25.0' }],
+      });
+    }
+    throw new Error(`예상치 못한 KIS 요청 경로: ${path}`);
+  };
+
+  const store = new Store(options?.dbPath ?? ':memory:', {
+    now: () => currentNowMs,
+    leaseOptions: {
+      now: () => currentNowMs,
+      ...(options?.leaseDir ? { leaseDir: options.leaseDir } : {}),
+    },
+  });
+  store.update((s) => {
+    s.risk.maxOrder = 2_000_000;
+    s.risk.maxPosition = 5_000_000;
+  });
+  store.saveMasters([
+    {
+      exchange: 'KOSPI',
+      source: 'synthetic',
+      sha256: 'c'.repeat(64),
+      collectedAt: '2026-12-03T00:00:00.000Z',
+      rows: [
+        {
+          code: '005930',
+          isin: 'KR7005930003',
+          name: '삼성전자',
+          exchange: 'KOSPI',
+          kind: 'stock',
+          group: 'ST',
+          sector: '반도체',
+        },
+        {
+          code: '000660',
+          isin: 'KR7000660001',
+          name: 'SK하이닉스',
+          exchange: 'KOSPI',
+          kind: 'stock',
+          group: 'ST',
+          sector: '반도체',
+        },
+        {
+          code: '069500',
+          isin: 'KR7069500007',
+          name: 'KODEX 200',
+          exchange: 'KOSPI',
+          kind: 'etf',
+          group: 'EF',
+          sector: '지수',
+        },
+      ],
+    },
+  ]);
+
+  const notifierPayloadBodies: string[] = [];
+  const notifier = new P0AlertNotifier({
+    webhookUrl: 'https://hooks.slack.com/services/T000SECRET/B000SECRET/WEBHOOKTOKEN999',
+    cooldownMs: 60_000,
+    now: () => currentNowMs,
+    fetchImpl: async (_url, init) => {
+      notifierPayloadBodies.push(String(init?.body ?? ''));
+      return new Response('ok', { status: 200 });
+    },
+  });
+  const origNotify = notifier.notifyP0.bind(notifier);
+  notifier.notifyP0 = (input: P0AlertInput) => {
+    recordedAlerts.push(input);
+    return origNotify(input);
+  };
+
+  const kis = new KisClient(
+    { key: 'AppKeySecret12345', secret: 'AppSecretValue67890', account: '50123456', product: '01' },
+    transport,
+    0,
+    undefined,
+    () => currentNowMs,
+    {
+      circuitBreakerThreshold: options?.circuitBreakerThreshold ?? 3,
+      onCircuitBreakerTrip: (info) => {
+        notifier.notifyP0({
+          eventType: 'circuit_breaker',
+          entityKey: kis.accountFingerprint(),
+          title: 'KIS 서킷브레이커 발동',
+          detail: `${info.endpoint} (${info.kind})`,
+          severity: 'critical',
+        });
+      },
+    },
+  );
+  const broker = new PaperBroker(store, kis);
+  broker.setNotifier(notifier);
+
+  const connectWs = (() => {
+    const sock = new FakeRealtimeSocket();
+    sockets.push(sock);
+    return sock;
+  }) as unknown as SocketFactory;
+
+  const realtime = new Realtime(
+    store,
+    broker,
+    {
+      approvalKey: '',
+      htsId: options?.htsId ?? 'mock-hts',
+      session: { date: TRADE_DAY_ISO, open: '09:00', close: '15:30', verified: true },
+    },
+    connectWs,
+    () => currentNowMs,
+  );
+  const market = new MarketData(store, kis, transport, () => false);
+  const sync = new MarketDataSync(store, kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store,
+    kis,
+    paper: broker,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: () => currentNowMs,
+    notifier,
+  });
+
+  return {
+    store,
+    kis,
+    broker,
+    realtime,
+    autopilot,
+    notifier,
+    recordedAlerts,
+    notifierPayloadBodies,
+    sockets,
+    mockState,
+    getNow: () => currentNowMs,
+    setNow: (ms: number) => {
+      currentNowMs = ms;
+    },
+    advanceTime: (deltaMs: number) => {
+      currentNowMs += deltaMs;
+    },
+    closeAll: async () => {
+      autopilot.close();
+      realtime.stop(true);
+      await notifier.close(500);
+      store.close();
+    },
+  };
+}
+
+test('1. [1-1·1-4] tsx 프로덕션 의존성 승격, DATA_DIR 루프백 기동 -> /api/state 200 -> SIGTERM exit 0 정상 종료 및 비루프백 바인딩 거부', async () => {
+  const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+    scripts?: Record<string, string>;
+  };
+  assert.ok(pkg.dependencies?.tsx, 'tsx가 dependencies에 포함되어야 한다');
+  assert.equal(pkg.devDependencies?.tsx, undefined, 'tsx는 devDependencies에 중복 남아있지 않아야 한다');
+  assert.ok(pkg.scripts?.['backup:sqlite'], 'backup:sqlite 스크립트가 존재해야 한다');
+  assert.ok(pkg.scripts?.['backup:verify'], 'backup:verify 스크립트가 존재해야 한다');
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'gon-p1a2-smoke-'));
+  try {
+    const dataDir = join(tempRoot, 'data');
+    const leaseDir = join(tempRoot, 'leases');
+    const pidFile = join(tempRoot, 'run', 'server.pid');
+
+    // 1) 비루프백 HOST=0.0.0.0 지정 시 즉시 거부(exit !== 0)
+    const nonLoopbackExit = await new Promise<number | null>((resolveExit) => {
+      const badProc = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          HOST: '0.0.0.0',
+          PORT: '0',
+          DATA_DIR: dataDir,
+          STOCK_ACCOUNT_LEASE_DIR: leaseDir,
+        },
+        stdio: 'ignore',
+      });
+      badProc.on('exit', (code) => resolveExit(code));
+    });
+    assert.notEqual(nonLoopbackExit, 0, '0.0.0.0 바인딩은 거부되어야 한다');
+
+    // 2) 정상 루프백 기동 + /api/state 200 검증 + SIGTERM exit 0 검증
+    const child = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
+      cwd: resolve('.'),
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: tempRoot,
+        NODE_ENV: 'production',
+        HOST: '127.0.0.1',
+        PORT: '0',
+        DATA_DIR: dataDir,
+        STOCK_ACCOUNT_LEASE_DIR: leaseDir,
+        STOCK_PID_FILE: pidFile,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const listenUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        rejectUrl(new Error(`기동 타임아웃: stdout=${stdoutBuf} stderr=${stderrBuf}`));
+      }, 8_000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        const match = stdoutBuf.match(/GON Stock local server: (http:\/\/127\.0\.0\.1:\d+)\r?\n/);
+        if (match?.[1]) {
+          clearTimeout(timer);
+          resolveUrl(match[1]);
+        }
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrBuf += chunk.toString('utf8');
+      });
+      child.on('exit', (code, sig) => {
+        clearTimeout(timer);
+        rejectUrl(new Error(`조기 종료: code=${String(code)} sig=${String(sig)} stderr=${stderrBuf}`));
+      });
+    });
+
+    assert.equal(existsSync(pidFile), true, 'STOCK_PID_FILE이 기록되어야 한다');
+    assert.equal(existsSync(join(dataDir, 'workspace.sqlite')), true, 'DATA_DIR/workspace.sqlite가 생성되어야 한다');
+
+    const res = await fetch(`${listenUrl}/api/state`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const parsedState = stateSnapshotSchema.parse(body);
+    assert.equal(parsedState.protectiveResumeOnRestart, false);
+    assert.equal(parsedState.protectiveOnlyLatch, false);
+    assert.equal(parsedState.alerting?.enabled, false);
+    assert.equal(parsedState.alerting?.maskedTarget, null);
+
+    // evaluateStartupProtectiveResume 비동기 완료 짧게 확인
+    await new Promise((r) => setTimeout(r, 50));
+    const res2 = await fetch(`${listenUrl}/api/state`);
+    const parsedState2 = stateSnapshotSchema.parse(await res2.json());
+    assert.ok(parsedState2.lastProtectiveResumeEvaluation !== null);
+    assert.equal(parsedState2.lastProtectiveResumeEvaluation?.resumed, false);
+
+    const exitResult = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) => {
+        child.once('exit', (code, signal) => resolveExit({ code, signal }));
+        child.kill('SIGTERM');
+      },
+    );
+    assert.equal(exitResult.code, 0, 'SIGTERM 수신 시 exit code 0으로 정상 종료되어야 한다');
+    assert.equal(exitResult.signal, null);
+    assert.equal(existsSync(pidFile), false, '정상 종료 후 PID 파일이 정리되어야 한다');
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('2. [1-2] SQLite 온라인 백업·보관 회전·워커 격리·symlink 거부·실패 정리+backup_failed 알림·복원 리허설 및 운영 DB 보호 가드', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-p1a2-backup-'));
+  try {
+    const dataDir = join(root, 'live-data');
+    const backupDir = join(root, 'backups');
+    const leaseDir = join(root, 'leases');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+
+    const wsPath = join(dataDir, 'workspace.sqlite');
+    const store = new Store(wsPath, { leaseOptions: { leaseDir } });
+    // WAL 상태에서 실시간 쓰기를 남긴 채 닫지 않고 온라인 백업 검증!
+    store.savePaper({
+      requestId: randomUUID(),
+      code: '005930',
+      side: 'buy',
+      qty: 5,
+      price: 70_000,
+      createdAt: INTRADAY_ISO,
+      tradeDate: TRADE_DAY_YMD,
+      status: 'filled',
+      brokerId: '0009001',
+      organization: '01234',
+      filled: 5,
+      remaining: 0,
+      fillAmount: 350_000,
+      message: '온라인 백업 중 WAL 데이터 반영 검증',
+    });
+
+    // account-leases.sqlite가 같은 dataDir 안에 있더라도 백업 대상에서 반드시 제외되어야 함
+    writeFileSync(join(dataDir, 'account-leases.sqlite'), 'lease-db-must-be-excluded', { mode: 0o600 });
+
+    try {
+      // 1) research.sqlite 미존재 시 skip 기록 + workspace.sqlite 온라인 백업 + account-leases.sqlite 제외
+      const res1 = await runSqliteBackup({
+        dataDir,
+        backupRootDir: backupDir,
+        now: () => Date.parse('2026-12-04T07:10:00.000Z'),
+      });
+      assert.equal((statSync(backupDir).mode & 0o777), 0o700, '백업 디렉터리 권한은 0700이어야 한다');
+      assert.equal((statSync(res1.snapshotDir).mode & 0o777), 0o700, '세대 디렉터리 권한은 0700이어야 한다');
+
+      const wsEntry = res1.databases.find((e) => e.dbName === 'workspace.sqlite');
+      const researchEntry = res1.databases.find((e) => e.dbName === 'research.sqlite');
+      assert.equal(wsEntry?.status, 'backed_up');
+      assert.ok(wsEntry?.backupPath);
+      assert.equal((statSync(wsEntry.backupPath).mode & 0o777), 0o600, '백업 파일 권한은 0600이어야 한다');
+      assert.equal(researchEntry?.status, 'skipped', 'research.sqlite 미존재 시 오류 없이 skipped 기록');
+      assert.equal(
+        res1.databases.some((e) => e.dbName.includes('account-leases')),
+        false,
+        'account-leases.sqlite는 백업 목록에 절대 포함되면 안 된다',
+      );
+      assert.equal(
+        existsSync(join(res1.snapshotDir, 'account-leases.sqlite')),
+        false,
+        'account-leases.sqlite 파일이 복사되면 안 된다',
+      );
+
+      // 2) 복원 리허설(verifySqliteBackup): 별도 임시 사본에서만 열기·integrity_check·5대 핵심 테이블 검증
+      const beforeMtime = statSync(wsEntry.backupPath).mtimeMs;
+      const verifyRes = verifySqliteBackup({
+        backupFile: wsEntry.backupPath,
+        liveDataDir: dataDir,
+      });
+      assert.equal(verifyRes.rehearsalTempCleaned, true);
+      assert.equal(verifyRes.databases.length, 1);
+      assert.equal(verifyRes.databases[0]?.integrityOk, true);
+      assert.deepEqual(verifyRes.databases[0]?.verifiedTables, [...WORKSPACE_REQUIRED_TABLES]);
+      assert.equal(
+        statSync(wsEntry.backupPath).mtimeMs,
+        beforeMtime,
+        '복원 리허설은 원본 백업 파일을 직접 수정하지 않고 사본에서만 검증해야 한다',
+      );
+      // WAL 미체크포인트 주문 행도 백업본에 온전히 들어있는지 사본으로 확인
+      const roCopy = new DatabaseSync(wsEntry.backupPath, { open: true, readOnly: true });
+      try {
+        const orderCnt = roCopy.prepare('SELECT COUNT(*) AS cnt FROM paper_orders').get() as { cnt: number };
+        assert.equal(orderCnt.cnt, 1, '온라인 WAL 미체크포인트 행까지 백업에 포함되어야 한다');
+      } finally {
+        roCopy.close();
+      }
+
+      // 3) 운영 DB 보호 가드: 운영 DB 경로 또는 운영 dataDir 내부 경로를 verify 대상으로 지정 시 즉시 에러 중단!
+      assert.throws(
+        () => verifySqliteBackup({ backupFile: wsPath, liveDataDir: dataDir }),
+        /운영|보호|복원 리허설/,
+      );
+      assert.throws(
+        () =>
+          verifySqliteBackup({
+            backupFile: join(dataDir, 'account-leases.sqlite'),
+            liveDataDir: dataDir,
+          }),
+        /account-leases\.sqlite|계좌 배타 점유 원장/,
+      );
+      assert.throws(
+        () =>
+          verifySqliteBackup({
+            backupFile: wsEntry.backupPath!,
+            liveDataDir: dataDir,
+            tempRootDir: dataDir,
+          }),
+        /운영|보호|복원 리허설/,
+      );
+
+      // 4) research.sqlite 생성(필수 4테이블 포함) 후 worker_threads 격리 백업 & 보관 개수 회전(maxSnapshots: 2)
+      const researchDb = new DatabaseSync(join(dataDir, 'research.sqlite'));
+      researchDb.exec('PRAGMA journal_mode = WAL;');
+      for (const tbl of RESEARCH_REQUIRED_TABLES) {
+        researchDb.exec(`CREATE TABLE IF NOT EXISTS ${tbl} (id TEXT PRIMARY KEY);`);
+      }
+      researchDb.prepare('INSERT INTO research_runs (id) VALUES (?)').run('run-1');
+      researchDb.close();
+
+      await runSqliteBackup({
+        dataDir,
+        backupRootDir: backupDir,
+        maxSnapshots: 2,
+        now: () => Date.parse('2026-12-05T07:10:00.000Z'),
+      });
+      const workerRes = await runSqliteBackupInWorker({
+        dataDir,
+        backupRootDir: backupDir,
+        maxSnapshots: 2,
+      });
+      assert.equal(
+        workerRes.databases.every((e) => e.status === 'backed_up'),
+        true,
+        'research.sqlite 존재 시 워커 백업에서 두 DB 모두 backed_up이어야 한다',
+      );
+      const remainingGens = readdirSync(backupDir).filter((n) => !n.startsWith('.'));
+      assert.equal(remainingGens.length, 2, 'maxSnapshots=2 회전으로 최신 2세대만 유지되어야 한다');
+
+      // 최신 스냅샷 전체 복원 리허설 검증(workspace + research 동시 검증)
+      const verifySnapRes = verifySqliteBackup({
+        backupDir: workerRes.snapshotDir,
+        liveDataDir: dataDir,
+      });
+      assert.equal(verifySnapRes.databases.length, 2);
+      assert.equal(verifySnapRes.databases.every((d) => d.integrityOk), true);
+
+      // 5) symlink 거부 검증 (백업 루트 symlink 및 소스 파일 symlink 모두 거부)
+      const symlinkBackupDir = join(root, 'symlink-backups');
+      symlinkSync(backupDir, symlinkBackupDir);
+      await assert.rejects(
+        () => runSqliteBackup({ dataDir, backupRootDir: symlinkBackupDir }),
+        /심볼릭 링크/,
+      );
+
+      const symlinkDataDir = join(root, 'symlink-data');
+      mkdirSync(symlinkDataDir, { recursive: true, mode: 0o700 });
+      symlinkSync(wsPath, join(symlinkDataDir, 'workspace.sqlite'));
+      const symlinkAlerts: P0AlertInput[] = [];
+      const symlinkNotifier = new P0AlertNotifier({
+        webhookUrl: 'https://hooks.slack.com/services/T1/B1/TOK1',
+        fetchImpl: async () => new Response('ok', { status: 200 }),
+      });
+      const origSymNotify = symlinkNotifier.notifyP0.bind(symlinkNotifier);
+      symlinkNotifier.notifyP0 = (input) => {
+        symlinkAlerts.push(input);
+        return origSymNotify(input);
+      };
+      await assert.rejects(
+        () =>
+          runSqliteBackup({
+            dataDir: symlinkDataDir,
+            backupRootDir: join(root, 'clean-backups-after-fail'),
+            notifier: symlinkNotifier,
+          }),
+        /심볼릭 링크/,
+      );
+      await symlinkNotifier.close(500);
+      assert.equal(
+        symlinkAlerts.some((a) => a.eventType === 'backup_failed'),
+        true,
+        '백업 실패 시 backup_failed P0 알림이 발행되어야 한다',
+      );
+
+      // 6) 원자적 백업 중간 실패(injectFailureForTest) 및 손상 DB 백업 시도 시 .tmp-... 임시파일 즉시 정리 + backup_failed 알림 발행 검증
+      const corruptBackupDir = join(root, 'corrupt-backups');
+      const failAlerts: P0AlertInput[] = [];
+      const failNotifier = new P0AlertNotifier({
+        webhookUrl: 'https://hooks.slack.com/services/T2/B2/TOK2',
+        fetchImpl: async () => new Response('ok', { status: 200 }),
+      });
+      const origFailNotify = failNotifier.notifyP0.bind(failNotifier);
+      failNotifier.notifyP0 = (input) => {
+        failAlerts.push(input);
+        return origFailNotify(input);
+      };
+      let capturedTempPath = '';
+      await assert.rejects(() =>
+        runSqliteBackup({
+          dataDir,
+          backupRootDir: corruptBackupDir,
+          notifier: failNotifier,
+          injectFailureForTest: (_stage, tempFilePath) => {
+            capturedTempPath = tempFilePath;
+            assert.equal(existsSync(tempFilePath), true, '실패 직전에는 .tmp- 임시파일이 생성되어 있어야 한다');
+            throw new Error('의도적 무결성·이름변경 직전 실패 주입');
+          },
+        }),
+      );
+      await failNotifier.close(500);
+      assert.ok(capturedTempPath.includes('.tmp-'));
+      assert.equal(existsSync(capturedTempPath), false, '실패 직후 .tmp- 임시파일이 즉시 삭제되어야 한다');
+      assert.equal(failAlerts.length, 1);
+      assert.equal(failAlerts[0]?.eventType, 'backup_failed');
+      if (existsSync(corruptBackupDir)) {
+        for (const entry of readdirSync(corruptBackupDir, { recursive: true })) {
+          assert.equal(
+            String(entry).includes('.tmp-'),
+            false,
+            `실패 후 임시파일(.tmp-)이 남아있으면 안 된다: ${String(entry)}`,
+          );
+        }
+      }
+      assert.equal(lstatSync(backupDir).isSymbolicLink(), false);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('3. [1-3] P0 외부 알림기 & redactSensitive 보안 계약: http:// 거부, redirect:error, 3초 타임아웃 무블로킹, (eventType,entityKey) 쿨다운 + 3대 이벤트 최초 발생 비억제, 큐 64건 상한 드롭, 민감정보 누출 0건', async () => {
+  // 1) http://, file://, 자격증명 포함 URL, 제어문자 URL 모두 비활성화 + 경고 발생 + 전송 0건
+  const warnings: string[] = [];
+  let unexpectedFetchCalls = 0;
+  for (const invalidUrl of [
+    'http://hooks.example.com/webhooks/secret-token',
+    'file:///etc/passwd',
+    'https://user:pass@hooks.example.com/webhooks/tok',
+    'https://hooks.example.com/webhooks/tok\nheader',
+  ]) {
+    const disabledNotifier = new P0AlertNotifier({
+      webhookUrl: invalidUrl,
+      onWarn: (msg) => warnings.push(msg),
+      fetchImpl: async () => {
+        unexpectedFetchCalls += 1;
+        return new Response('ok');
+      },
+    });
+    assert.equal(disabledNotifier.snapshot().enabled, false);
+    assert.equal(disabledNotifier.snapshot().maskedTarget, null);
+    const r = disabledNotifier.notifyP0({
+      eventType: 'halted',
+      title: '테스트',
+      detail: '전송 금지 확인',
+    });
+    assert.deepEqual(r, { queued: false, reason: 'disabled' });
+    await disabledNotifier.close(100);
+  }
+  assert.equal(unexpectedFetchCalls, 0);
+  assert.equal(warnings.length, 4);
+  for (const w of warnings) {
+    assert.equal(w.includes('secret-token'), false, '경고 메시지에도 토큰 원문이 노출되면 안 된다');
+    assert.equal(w.includes('user:pass'), false, '경고 메시지에 자격증명이 노출되면 안 된다');
+  }
+
+  // 2) 로컬 루프백 모의 HTTP 서버로 실제 redirect: 'error' 및 3초 타임아웃 무블로킹·무예외 검증
+  let serverMode: 'ok' | 'redirect' | 'hang' = 'redirect';
+  const receivedBodies: string[] = [];
+  const mockWebhookServer = createHttpServer((req, res) => {
+    let raw = '';
+    req.on('data', (c: Buffer) => {
+      raw += c.toString('utf8');
+    });
+    req.on('end', () => {
+      receivedBodies.push(raw);
+      if (serverMode === 'redirect') {
+        res.writeHead(302, { Location: 'http://127.0.0.1:9/evil' });
+        res.end();
+        return;
+      }
+      if (serverMode === 'hang') {
+        // timeoutMs 초과 유도
+        const t = setTimeout(() => {
+          res.writeHead(200);
+          res.end('late');
+        }, 500);
+        t.unref();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise<void>((r) => mockWebhookServer.listen(0, '127.0.0.1', () => r()));
+  try {
+    const port = (mockWebhookServer.address() as { port: number }).port;
+    const loopbackUrl = `http://127.0.0.1:${port}/webhooks/SUPER_SECRET_HOOK_TOKEN?sig=QuerySecret999`;
+
+    // allowLoopbackHttpForTest 미지정 시 루프백이라도 http:// 거부!
+    const rejectedLoopback = new P0AlertNotifier({ webhookUrl: loopbackUrl, onWarn: () => {} });
+    assert.equal(rejectedLoopback.snapshot().enabled, false);
+
+    // 단위 테스트 명시 옵션(allowLoopbackHttpForTest: true) 주입 시 redirect: 'error' 및 타임아웃 검증
+    const liveLoopbackNotifier = new P0AlertNotifier({
+      webhookUrl: loopbackUrl,
+      allowLoopbackHttpForTest: true,
+      timeoutMs: 120,
+      cooldownMs: 0,
+    });
+    assert.equal(liveLoopbackNotifier.snapshot().maskedTarget, `http://127.0.0.1:${port}/[REDACTED]`);
+
+    // 302 리다이렉트 시 redirect:'error'에 의해 실패 카운트 증가 + 호출부 무예외
+    const startCallMs = performance.now();
+    const q1 = liveLoopbackNotifier.notifyP0({
+      eventType: 'halted',
+      entityKey: 'redirect-check',
+      title: '리다이렉트 차단 검증',
+      detail: '정상',
+    });
+    const syncElapsedMs = performance.now() - startCallMs;
+    assert.equal(q1.queued, true);
+    assert.ok(syncElapsedMs < 25, 'notifyP0 호출부는 동기 즉시 반환(무블로킹)이어야 한다');
+    await liveLoopbackNotifier.flush(1_000);
+    assert.equal(liveLoopbackNotifier.snapshot().failedCount, 1);
+    assert.equal(liveLoopbackNotifier.snapshot().sentCount, 0);
+
+    // 응답 지연(hang) 시 AbortSignal.timeout에 의해 자동 중단 + 무예외
+    serverMode = 'hang';
+    liveLoopbackNotifier.notifyP0({
+      eventType: 'backup_failed',
+      entityKey: 'timeout-check',
+      title: '타임아웃 격리 검증',
+      detail: '응답 지연',
+    });
+    await liveLoopbackNotifier.flush(1_000);
+    assert.equal(liveLoopbackNotifier.snapshot().failedCount, 2);
+
+    // 정상 200 응답 및 민감정보 마스킹 전송 확인
+    serverMode = 'ok';
+    liveLoopbackNotifier.notifyP0({
+      eventType: 'foreign_order',
+      entityKey: 'fo-1',
+      title: '민감정보 마스킹 검증 Bearer eyJhbGciOiJIUzI1NiJ9.secret',
+      detail: `웹훅=${loopbackUrl} appkey="KISKEY999" appsecret=KISSECRET888 access_token="ATOK777" CANO=50123456 ACNT_PRDT_CD=01 계좌 50123456-01`,
+    });
+    await liveLoopbackNotifier.flush(1_000);
+    assert.equal(liveLoopbackNotifier.snapshot().sentCount, 1);
+
+    const lastPayload = receivedBodies.at(-1) ?? '';
+    for (const forbidden of [
+      'SUPER_SECRET_HOOK_TOKEN',
+      'QuerySecret999',
+      'eyJhbGciOiJIUzI1NiJ9.secret',
+      'KISKEY999',
+      'KISSECRET888',
+      'ATOK777',
+      '50123456',
+      '50123456-01',
+    ]) {
+      assert.equal(
+        lastPayload.includes(forbidden),
+        false,
+        `전송 페이로드에 민감 패턴(${forbidden})이 절대 누출되면 안 된다: ${lastPayload}`,
+      );
+    }
+    await liveLoopbackNotifier.close(500);
+  } finally {
+    await new Promise<void>((r) => mockWebhookServer.close(() => r()));
+  }
+
+  // 3) (eventType, entityKey) 쿨다운 분리 + 3대 이벤트 최초 발생 비억제 + 큐 상한(64건) 초과 드롭 검증
+  let clockMs = 1_000_000;
+  let releaseGate!: () => void;
+  const gatePromise = new Promise<void>((r) => {
+    releaseGate = r;
+  });
+  const capturedInit: RequestInit[] = [];
+
+  const qNotifier = new P0AlertNotifier({
+    webhookUrl: 'https://discord.com/api/webhooks/123456789/DISCORD_SECRET_TOKEN',
+    cooldownMs: 60_000,
+    maxQueueSize: 64,
+    now: () => clockMs,
+    fetchImpl: async (_u, init) => {
+      capturedInit.push(init ?? {});
+      await gatePromise;
+      return new Response('ok', { status: 200 });
+    },
+  });
+
+  // 동일 entityKey라도 halted / reconcile_contradiction / foreign_order는 각각 독립 키로 최초 즉시 적재!
+  assert.equal(qNotifier.notifyP0({ eventType: 'halted', entityKey: 'acc1', title: 't', detail: 'd' }).queued, true);
+  assert.equal(
+    qNotifier.notifyP0({ eventType: 'reconcile_contradiction', entityKey: 'acc1', title: 't', detail: 'd' }).queued,
+    true,
+  );
+  assert.equal(
+    qNotifier.notifyP0({ eventType: 'foreign_order', entityKey: 'acc1', title: 't', detail: 'd' }).queued,
+    true,
+  );
+  // 동일 (halted, acc1) 쿨다운 내 2회차는 억제!
+  assert.deepEqual(
+    qNotifier.notifyP0({ eventType: 'halted', entityKey: 'acc1', title: 't', detail: 'd' }),
+    { queued: false, reason: 'cooldown' },
+  );
+  // 다른 entityKey(acc2)는 쿨다운 분리로 즉시 적재!
+  assert.equal(qNotifier.notifyP0({ eventType: 'halted', entityKey: 'acc2', title: 't', detail: 'd' }).queued, true);
+
+  // 큐를 64건 가득 채운 뒤 초과분 드롭 확인 (현재 1건은 pumpLoop가 shift하여 전송 대기 중이므로 큐에 3건 존재 -> 61건 추가 시 64건 도달)
+  for (let i = 0; i < 61; i++) {
+    const res = qNotifier.notifyP0({
+      eventType: 'feed_degraded',
+      entityKey: `sym-${i}`,
+      title: '큐 채우기',
+      detail: '정상',
+    });
+    assert.equal(res.queued, true);
+  }
+  const overflowRes = qNotifier.notifyP0({
+    eventType: 'feed_degraded',
+    entityKey: 'sym-overflow',
+    title: '초과',
+    detail: '드롭 확인',
+  });
+  assert.deepEqual(overflowRes, { queued: false, reason: 'queue_full' });
+  assert.equal(qNotifier.snapshot().droppedCount, 1);
+  assert.equal(qNotifier.snapshot().suppressedCount, 1);
+  assert.equal(
+    JSON.stringify(qNotifier.snapshot()).includes('DISCORD_SECRET_TOKEN'),
+    false,
+    '/api/state 용 snapshot()에 웹훅 토큰이 절대 포함되면 안 된다',
+  );
+
+  releaseGate();
+  await qNotifier.flush(2_000);
+  assert.equal(capturedInit[0]?.redirect, 'error', 'fetch 옵션에 redirect: error가 강제되어야 한다');
+  assert.equal(qNotifier.snapshot().sentCount, 65);
+
+  // 쿨다운(60초) 경과 후에는 동일 (halted, acc1)도 다시 정상 전송!
+  clockMs += 60_001;
+  assert.equal(qNotifier.notifyP0({ eventType: 'halted', entityKey: 'acc1', title: 't2', detail: 'd2' }).queued, true);
+  await qNotifier.close(1_000);
+
+  // 공용 redactSensitive / summarizeMaskedWebhookTarget 직접 검증
+  assert.equal(
+    summarizeMaskedWebhookTarget('https://hooks.slack.com/services/T111/B222/SECRET333?foo=bar'),
+    'https://hooks.slack.com/[REDACTED]',
+  );
+  const redactedSample = redactSensitive(
+    'Error posting to https://hooks.slack.com/services/T111/B222/SECRET333?token=abc with Bearer tok_live_999 and {"appsecret":"MY_KIS_SEC","cano":"50998877"} acct 50998877-01',
+  );
+  for (const leak of ['T111', 'B222', 'SECRET333', 'tok_live_999', 'MY_KIS_SEC', '50998877']) {
+    assert.equal(redactedSample.includes(leak), false, `누출 금지 문자열 발견: ${leak}`);
+  }
+});
+
+test('4. [1-4] systemd 유닛 템플릿 3종 및 한국어 운영 문서 필수 보안·재시작 지시자 정합성 검증', () => {
+  const mainUnit = readFileSync(resolve('deploy/systemd/gon-stock03.service'), 'utf8');
+  const backupUnit = readFileSync(resolve('deploy/systemd/gon-stock03-backup.service'), 'utf8');
+  const backupTimer = readFileSync(resolve('deploy/systemd/gon-stock03-backup.timer'), 'utf8');
+  const guideDoc = readFileSync(resolve('docs/operations/systemd-supervision.md'), 'utf8');
+
+  for (const requiredDirective of [
+    'User=gon',
+    'Group=gon',
+    'WorkingDirectory=',
+    'ExecStart=',
+    'Environment=HOST=127.0.0.1',
+    'EnvironmentFile=',
+    'Restart=on-failure',
+    'RestartSec=5',
+    'StartLimitIntervalSec=300',
+    'StartLimitBurst=3',
+    'KillSignal=SIGTERM',
+    'TimeoutStopSec=30',
+    'NoNewPrivileges=yes',
+    'ProtectSystem=strict',
+    'ReadWritePaths=',
+    'PrivateTmp=yes',
+  ]) {
+    assert.ok(
+      mainUnit.includes(requiredDirective),
+      `gon-stock03.service에 ${requiredDirective} 지시자가 포함되어야 한다`,
+    );
+  }
+  assert.equal(mainUnit.includes('User=root'), false, '비루트 실행이어야 한다');
+
+  assert.ok(backupUnit.includes('Type=oneshot'));
+  assert.ok(backupUnit.includes('backup:sqlite'));
+  assert.ok(backupUnit.includes('NoNewPrivileges=yes'));
+  assert.ok(backupUnit.includes('ProtectSystem=strict'));
+
+  assert.ok(backupTimer.includes('Mon..Fri'));
+  assert.ok(backupTimer.includes('16:10:00'));
+  assert.ok(backupTimer.includes('Asia/Seoul'));
+
+  for (const keyword of ['0600', '127.0.0.1', 'backup:verify', 'GON_STOCK_ALERT_WEBHOOK_URL', 'protectiveResumeOnRestart']) {
+    assert.ok(guideDoc.includes(keyword), `운영 가이드에 ${keyword} 안내가 포함되어야 한다`);
+  }
+});
+
+/**
+ * 재시작 직전 정상 무장 + 관리 보유 포지션 1종목 이상이 갖춰진 영속 SQLite DB를 준비하는 헬퍼.
+ */
+function prepareArmedSessionDbForRestart(params: {
+  dbPath: string;
+  leaseDir: string;
+  armedDayIso?: string;
+  armedAtIso?: string;
+  optInProtectiveResume?: boolean;
+  managedHoldings?: ReadonlyArray<{ code: string; name: string; qty: number; avgPrice: number; stopPrice: number }>;
+  mutateBeforeClose?: (ctx: { store: Store; account: string }) => void;
+}): { account: string } {
+  const armedDay = params.armedDayIso ?? TRADE_DAY_ISO;
+  const armedAt = params.armedAtIso ?? `${armedDay}T00:30:00.000Z`;
+  const holdings =
+    params.managedHoldings ?? [
+      { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+    ];
+
+  const h = createOpsHarness({
+    dbPath: params.dbPath,
+    leaseDir: params.leaseDir,
+    initialNowMs: Date.parse(armedAt),
+  });
+  const account = h.kis.accountFingerprint();
+  const cur = h.store.autopilotConfig();
+  h.store.updateAutopilotPolicy(cur.revision, {
+    protectiveResumeOnRestart: params.optInProtectiveResume ?? true,
+    executionMode: 'live_paper',
+  });
+  h.store.setAutopilotArmedState(true, armedAt, {
+    armedDay,
+    sessionId: 'prior-session-1',
+    clearHalt: true,
+  });
+
+  for (const item of holdings) {
+    h.store.saveAutopilotPosition(account, {
+      code: item.code,
+      name: item.name,
+      kind: 'stock',
+      qty: item.qty,
+      sellableQty: item.qty,
+      averagePrice: item.avgPrice,
+      currentPrice: item.avgPrice,
+      highestPrice: item.avgPrice,
+      atrValue: 1_000,
+      stopLossPrice: item.stopPrice,
+      chandelierStopPrice: item.stopPrice,
+      effectiveStopPrice: item.stopPrice,
+      takeProfitPrice: Math.round(item.avgPrice * 1.08),
+      distanceToStopPct: 3.5,
+      entryDay: armedDay,
+      carriedOver: false,
+      managedByAutopilot: true,
+      managedQty: item.qty,
+      updatedAt: armedAt,
+    });
+    h.store.setPositionOwnerQty(account, item.code, 'autopilot', item.qty, armedAt);
+  }
+
+  params.mutateBeforeClose?.({ store: h.store, account });
+  // 프로세스 비정상 종료/재시작 시뮬레이션: disarm()을 호출하지 않고 리소스만 닫아 DB armed=true를 남긴다!
+  h.store.close();
+  return { account };
+}
+
+test('5. [1-5 역할 분리 + 8대 게이트 부정 케이스 14종] PaperAutopilot/makeServer 단독 생성 시 미진입 증명 및 8대 게이트 단독 미충족 시 모두 disarmed 유지 + 사유·P0 알림 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-p1a2-gates-'));
+  try {
+    // (0) 역할 분리 증명: 8대 조건을 100% 만족하는 영속 DB로 Store + PaperAutopilot + makeServer를 생성해도
+    // evaluateStartupProtectiveResume 호출 전에는 절대 protective_only에 진입하지 않는다!
+    {
+      const caseDir = join(root, 'case-inert');
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      prepareArmedSessionDbForRestart({ dbPath, leaseDir, optInProtectiveResume: true });
+
+      const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+      assert.equal(h.store.autopilotConfig().armed, false, 'Store 생성자는 DB armed를 해제해야 한다');
+      assert.equal(h.store.autopilotRestartContext().priorArmed, true, '직전 armed 컨텍스트는 보존되어야 한다');
+      assert.equal(h.autopilot.isArmed(), false, 'PaperAutopilot 단독 생성 시 미무장');
+      assert.equal(h.autopilot.isProtectiveOnlyLatched(), false, 'PaperAutopilot 단독 생성 시 래치 비활성');
+      assert.equal(h.autopilot.snapshot().phase, 'disarmed');
+
+      const httpSrv = makeServer(
+        h.store,
+        h.kis,
+        [0],
+        undefined,
+        { now: () => INTRADAY_MS },
+        undefined,
+        undefined,
+        undefined,
+        h.notifier,
+      );
+      assert.equal(httpSrv.autopilot.isArmed(), false, 'makeServer 단독 생성 시에도 절대 자동 재개하지 않는다');
+      assert.equal(httpSrv.autopilot.snapshot().phase, 'disarmed');
+      await httpSrv.shutdownGracefully(200);
+      await h.closeAll();
+    }
+
+    // 헬퍼: 단일 부정 시나리오 실행기
+    async function runNegativeGateCase(
+      name: string,
+      setup: (paths: { dbPath: string; leaseDir: string }) => Promise<{
+        harness: ReturnType<typeof createOpsHarness>;
+        extraCleanup?: () => Promise<void> | void;
+      }>,
+      expectedReasonPattern: RegExp,
+      expectHaltedPhase = false,
+    ) {
+      const caseDir = join(root, `neg-${name}`);
+      mkdirSync(caseDir, { recursive: true });
+      const dbPath = join(caseDir, 'workspace.sqlite');
+      const leaseDir = join(caseDir, 'leases');
+      const { harness, extraCleanup } = await setup({ dbPath, leaseDir });
+      try {
+        harness.mockState.positions = [
+          {
+            pdno: '005930',
+            prdt_name: '삼성전자',
+            hldg_qty: '10',
+            ord_psbl_qty: '10',
+            pchs_avg_pric: '70000',
+            prpr: '70000',
+          },
+        ];
+        const evalRes = await evaluateStartupProtectiveResume(harness.autopilot);
+        assert.equal(evalRes.resumed, false, `[${name}] resumed는 false여야 한다`);
+        assert.equal(evalRes.outcome, 'remained_disarmed', `[${name}] outcome은 remained_disarmed여야 한다`);
+        assert.equal(
+          evalRes.blockReasons.some((r) => expectedReasonPattern.test(r)),
+          true,
+          `[${name}] 차단 사유(${evalRes.blockReasons.join(' ; ')})가 ${String(expectedReasonPattern)}와 일치해야 한다`,
+        );
+        const snap = harness.autopilot.snapshot();
+        assert.equal(snap.armed, false, `[${name}] armed는 false 유지`);
+        assert.equal(snap.protectiveOnlyLatch, false, `[${name}] protectiveOnlyLatch는 false 유지`);
+        assert.equal(
+          snap.phase,
+          expectHaltedPhase ? 'halted' : 'disarmed',
+          `[${name}] phase 확인`,
+        );
+        assert.equal(
+          harness.recordedAlerts.some((a) => a.eventType === 'protective_resume_status'),
+          true,
+          `[${name}] protective_resume_status P0 알림이 발행되어야 한다`,
+        );
+      } finally {
+        await extraCleanup?.();
+        await harness.closeAll();
+      }
+    }
+
+    // 케이스 1: 게이트 #1 미충족 (기본값 protectiveResumeOnRestart === false)
+    await runNegativeGateCase(
+      'gate1-default-false',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({ dbPath, leaseDir, optInProtectiveResume: false });
+        const harness = createOpsHarness({ dbPath, leaseDir });
+        assert.equal(DEFAULT_PAPER_AUTOPILOT_POLICY.protectiveResumeOnRestart, false);
+        return { harness };
+      },
+      /GATE_1_OPT_IN_DISABLED/,
+    );
+
+    // 케이스 2: 게이트 #2 미충족 (전일 KRX 거래일 세션)
+    await runNegativeGateCase(
+      'gate2-prior-day',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          armedDayIso: PRIOR_DAY_ISO,
+          armedAtIso: `${PRIOR_DAY_ISO}T01:00:00.000Z`,
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_2_DIFFERENT_TRADING_DAY/,
+    );
+
+    // 케이스 3: 게이트 #3-a 미충족 (직전 세션 armed=false)
+    await runNegativeGateCase(
+      'gate3a-not-prior-armed',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          mutateBeforeClose: ({ store }) => {
+            store.setAutopilotArmedState(false, null);
+          },
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_3_NOT_PRIOR_ARMED/,
+    );
+
+    // 케이스 4: 게이트 #3-b 미충족 (position_owners[autopilot].qty === 0, 수동 보유만 존재)
+    await runNegativeGateCase(
+      'gate3b-zero-managed',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          managedHoldings: [],
+          mutateBeforeClose: ({ store, account }) => {
+            store.setPositionOwnerQty(account, '005930', 'manual', 10, INTRADAY_ISO);
+          },
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_3_NO_AUTOPILOT_MANAGED_HOLDINGS/,
+    );
+
+    // 케이스 5: 게이트 #4-a 미충족 (로컬 unknown/sending 주문 존재)
+    await runNegativeGateCase(
+      'gate4a-sending-unknown',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          mutateBeforeClose: ({ store }) => {
+            store.savePaper({
+              requestId: randomUUID(),
+              code: '005930',
+              side: 'sell',
+              qty: 2,
+              price: 69_000,
+              createdAt: INTRADAY_ISO,
+              tradeDate: TRADE_DAY_YMD,
+              status: 'sending',
+              filled: 0,
+              remaining: 2,
+              message: '전송 중 크래시',
+            });
+          },
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_4_LOCAL_UNRESOLVED_ORDER/,
+    );
+
+    // 케이스 6: 게이트 #4-b 미충족 (재시작 전 미체결 매수 open buy 잔존)
+    await runNegativeGateCase(
+      'gate4b-open-buy',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          mutateBeforeClose: ({ store }) => {
+            store.savePaper({
+              requestId: randomUUID(),
+              code: '000660',
+              side: 'buy',
+              qty: 3,
+              price: 99_000,
+              createdAt: INTRADAY_ISO,
+              tradeDate: TRADE_DAY_YMD,
+              status: 'accepted',
+              brokerId: '0004001',
+              organization: '01234',
+              filled: 0,
+              remaining: 3,
+              message: '미체결 매수 잔존',
+            });
+          },
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_4_OPEN_BUY_ORDER/,
+    );
+
+    // 케이스 7: 게이트 #5-a 미충족 (직전 전역 긴급정지 risk.halted 영속 보존)
+    await runNegativeGateCase(
+      'gate5a-halted',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          mutateBeforeClose: ({ store }) => {
+            store.update((s) => {
+              s.risk.halted = true;
+            });
+          },
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_5_HALTED/,
+      true,
+    );
+
+    // 케이스 8: 게이트 #5-b 미충족 (일일 손실 래치 재시작 후 영속 보존)
+    await runNegativeGateCase(
+      'gate5b-loss-latch',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          mutateBeforeClose: ({ store, account }) => {
+            store.latchAccountLoss({
+              account,
+              day: TRADE_DAY_ISO,
+              source: 'autopilot',
+              baselineEquity: 58_000_000,
+              observedEquity: 57_000_000,
+              lossLimit: 300_000,
+            });
+          },
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_5_DAILY_LOSS_LATCHED/,
+    );
+
+    // 케이스 9: 게이트 #5-c 미충족 (reconcile_contradiction / executionBuyHalt 영속 보존)
+    await runNegativeGateCase(
+      'gate5c-contradiction-halt',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          mutateBeforeClose: ({ store, account }) => {
+            store.runInImmediateTx(() => {
+              store.latchExecutionContradictionBuyHaltInTx({
+                accountFingerprint: account,
+                reason: '누적 체결수량 감소 모순',
+                tradeDate: TRADE_DAY_YMD,
+                brokerId: '0009999',
+                requestId: null,
+                nowIso: INTRADAY_ISO,
+              });
+            });
+          },
+        });
+        return { harness: createOpsHarness({ dbPath, leaseDir }) };
+      },
+      /GATE_5_CONTRADICTION_OR_BUY_HALT/,
+    );
+
+    // 케이스 10: 게이트 #5-d 미충족 (KIS 서킷브레이커 활성)
+    await runNegativeGateCase(
+      'gate5d-circuit-breaker',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({ dbPath, leaseDir });
+        const harness = createOpsHarness({ dbPath, leaseDir });
+        harness.kis.tripCircuitBreaker('KIS 502 연속 장애');
+        return { harness };
+      },
+      /GATE_5_CIRCUIT_BREAKER_ACTIVE/,
+    );
+
+    // 케이스 11: 게이트 #6-a 미충족 (타 프로세스/타 인스턴스 계좌 Lease 점유 충돌)
+    await runNegativeGateCase(
+      'gate6a-lease-conflict',
+      async ({ dbPath, leaseDir }) => {
+        const { account } = prepareArmedSessionDbForRestart({ dbPath, leaseDir });
+        const foreignLease = new AccountLeaseManager(dbPath, {
+          leaseDir,
+          pid: process.pid,
+          instanceId: 'foreign-live-process',
+          now: () => INTRADAY_MS,
+        });
+        foreignLease.acquire(account);
+        const harness = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+        return {
+          harness,
+          extraCleanup: () => foreignLease.close(),
+        };
+      },
+      /GATE_6_ACCOUNT_LEASE_FAILED/,
+    );
+
+    // 케이스 12: 게이트 #6-b 미충족 (미확인 foreign_orders 감지 / probation 잔존 / 브로커 실보유 < 관리수량)
+    await runNegativeGateCase(
+      'gate6b-foreign-order',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({ dbPath, leaseDir });
+        const harness = createOpsHarness({ dbPath, leaseDir });
+        harness.mockState.rows.push({
+          odno: '0099111',
+          ord_gno_brno: '01234',
+          ord_dt: TRADE_DAY_YMD,
+          ord_tmd: '100100',
+          pdno: '069500',
+          prdt_name: 'KODEX 200',
+          sll_buy_dvsn_cd: '01',
+          ord_qty: '2',
+          ord_unpr: '40000',
+          ord_dvsn_cd: '00',
+          tot_ccld_qty: '2',
+          tot_ccld_amt: '80000',
+          rmn_qty: '0',
+          cncl_yn: 'N',
+        });
+        return { harness };
+      },
+      /GATE_6_FOREIGN_ORDER_PRESENT/,
+    );
+
+    await runNegativeGateCase(
+      'gate6c-probation-present',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          mutateBeforeClose: ({ store, account }) => {
+            store.setPositionOwnerQty(account, '000660', 'probation', 3, INTRADAY_ISO);
+          },
+        });
+        const harness = createOpsHarness({ dbPath, leaseDir });
+        const origPos = harness.mockState.positions;
+        harness.mockState.positions = [
+          ...origPos,
+          {
+            pdno: '000660',
+            prdt_name: 'SK하이닉스',
+            hldg_qty: '3',
+            ord_psbl_qty: '3',
+            pchs_avg_pric: '100000',
+            prpr: '100000',
+          },
+        ];
+        // runNegativeGateCase가 positions를 덮어쓰므로 onAfterBalanceBeforeDailyOrders 전에 복원되도록 설정
+        const origRefresh = harness.broker.refresh.bind(harness.broker);
+        harness.broker.refresh = (fresh) => {
+          harness.mockState.positions = [
+            {
+              pdno: '005930',
+              prdt_name: '삼성전자',
+              hldg_qty: '10',
+              ord_psbl_qty: '10',
+              pchs_avg_pric: '70000',
+              prpr: '70000',
+            },
+            {
+              pdno: '000660',
+              prdt_name: 'SK하이닉스',
+              hldg_qty: '3',
+              ord_psbl_qty: '3',
+              pchs_avg_pric: '100000',
+              prpr: '100000',
+            },
+          ];
+          return origRefresh(fresh);
+        };
+        return { harness };
+      },
+      /GATE_6_PROBATION_PRESENT/,
+    );
+
+    await runNegativeGateCase(
+      'gate6d-held-below-managed',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({ dbPath, leaseDir });
+        const harness = createOpsHarness({ dbPath, leaseDir });
+        const origRefresh = harness.broker.refresh.bind(harness.broker);
+        harness.broker.refresh = (fresh) => {
+          // 관리 수량은 10주인데 브로커 실보유는 매도 체결 기록 없이 6주로 부족!
+          harness.mockState.positions = [
+            {
+              pdno: '005930',
+              prdt_name: '삼성전자',
+              hldg_qty: '6',
+              ord_psbl_qty: '6',
+              pchs_avg_pric: '70000',
+              prpr: '70000',
+            },
+          ];
+          return origRefresh(fresh);
+        };
+        return { harness };
+      },
+      /GATE_5_CONTRADICTION_OR_BUY_HALT|GATE_6_BROKER_HELD_BELOW_MANAGED/,
+    );
+
+    // 케이스 13: 게이트 #7 미충족 (KRX 달력 stale / 장외 시각 / 관리 종목 중 1개 거래정지 또는 시세 조회 실패)
+    await runNegativeGateCase(
+      'gate7a-calendar-stale',
+      async ({ dbPath, leaseDir }) => {
+        const staleDay = '2099-12-04';
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          armedDayIso: staleDay,
+          armedAtIso: `${staleDay}T01:00:00.000Z`,
+        });
+        return {
+          harness: createOpsHarness({
+            dbPath,
+            leaseDir,
+            initialNowMs: Date.parse(`${staleDay}T01:15:00.000Z`),
+          }),
+        };
+      },
+      /GATE_7_CALENDAR_STALE/,
+    );
+
+    await runNegativeGateCase(
+      'gate7b-outside-session',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({ dbPath, leaseDir });
+        // 2026-12-04 08:20:00 KST (장전, 정규장 외) === 2026-12-03T23:20:00.000Z
+        return {
+          harness: createOpsHarness({
+            dbPath,
+            leaseDir,
+            initialNowMs: Date.parse('2026-12-03T23:20:00.000Z'),
+          }),
+        };
+      },
+      /GATE_7_OUTSIDE_REGULAR_SESSION/,
+    );
+
+    await runNegativeGateCase(
+      'gate7c-one-symbol-stopped',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({
+          dbPath,
+          leaseDir,
+          managedHoldings: [
+            { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+            { code: '000660', name: 'SK하이닉스', qty: 5, avgPrice: 100_000, stopPrice: 96_500 },
+          ],
+        });
+        const harness = createOpsHarness({ dbPath, leaseDir });
+        // 2종목 중 000660 단 1종목만 거래정지(stopped)!
+        harness.mockState.stoppedQuoteCodes.add('000660');
+        const origRefresh = harness.broker.refresh.bind(harness.broker);
+        harness.broker.refresh = (fresh) => {
+          harness.mockState.positions = [
+            {
+              pdno: '005930',
+              prdt_name: '삼성전자',
+              hldg_qty: '10',
+              ord_psbl_qty: '10',
+              pchs_avg_pric: '70000',
+              prpr: '70000',
+            },
+            {
+              pdno: '000660',
+              prdt_name: 'SK하이닉스',
+              hldg_qty: '5',
+              ord_psbl_qty: '5',
+              pchs_avg_pric: '100000',
+              prpr: '100000',
+            },
+          ];
+          return origRefresh(fresh);
+        };
+        return { harness };
+      },
+      /GATE_7_SYMBOL_QUOTE_STALE_OR_STOPPED \(000660\)/,
+    );
+
+    // 케이스 14: 게이트 #8 미충족 (최근 10분 내 4회째 재시작 -> recentRestartCount10m === 4 > 3)
+    await runNegativeGateCase(
+      'gate8-restart-burst-4th',
+      async ({ dbPath, leaseDir }) => {
+        prepareArmedSessionDbForRestart({ dbPath, leaseDir });
+        // 1회~3회 재시작 후 다시 armed 상태로 크래시 시뮬레이션
+        for (let r = 1; r <= 3; r++) {
+          const interimStore = new Store(dbPath, {
+            leaseOptions: { leaseDir },
+            now: () => INTRADAY_MS - (4 - r) * 60_000,
+          });
+          interimStore.setAutopilotArmedState(true, INTRADAY_ISO, {
+            armedDay: TRADE_DAY_ISO,
+            sessionId: `restart-${r}`,
+          });
+          interimStore.close();
+        }
+        // 4회째 재오픈(10분 내 총 4회 재시작!)
+        const harness = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+        assert.equal(harness.store.recentProcessRestartCount(600_000, INTRADAY_MS), 4);
+        return { harness };
+      },
+      /GATE_8_RESTART_BURST_EXCEEDED/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('6. [1-5 전 조건 충족 시 protective_only 진입 & Sticky Mode Latch] 시간대 재계산·WS 단절/재연결 복구 후에도 래치 불변, 전 자동 매수 차단 + 보호매도 허용 + 운영자 명시 재무장 시에만 해제', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(INTRADAY_ISO) });
+  const root = mkdtempSync(join(tmpdir(), 'gon-p1a2-resume-ok-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    prepareArmedSessionDbForRestart({
+      dbPath,
+      leaseDir,
+      optInProtectiveResume: true,
+      managedHoldings: [
+        { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+      ],
+    });
+
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    try {
+      seedDailyBars(h.store, ['005930', '000660'], TRADE_DAY_YMD);
+      h.store.seedOrRaiseAutopilotBaseline({
+        account: h.kis.accountFingerprint(),
+        day: TRADE_DAY_ISO,
+        currentEquity: 57_000_000,
+        candidateBaselineEquity: 57_000_000,
+        dailyLossLimit: 300_000,
+        nowIso: `${TRADE_DAY_ISO}T00:00:00.000Z`,
+      });
+      h.store.saveAutopilotBaselineState(h.kis.accountFingerprint(), TRADE_DAY_ISO, {
+        unverified: false,
+        preOpenVerified: true,
+        reason: null,
+        updatedAt: `${TRADE_DAY_ISO}T00:00:00.000Z`,
+      });
+      // 005930 관리 10주 + 브로커 보유 15주(5주는 수동분), 외부 미체결 매도 2주 존재 -> 보호매도 상한은 min(10, 15-2, 13) = 10주!
+      // 더 엄격한 상한 공식 확인을 위해 브로커 보유 10주 + 외부 확인된(acknowledged) 미체결 매도 3주 -> 보호매도 가능 상한 = min(10, 10 - 3, 7) = 7주!
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '10',
+          ord_psbl_qty: '7',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      // SignalBook에 000660 매수 후보도 미리 저장해 두어 protective_only 중 매수 틱이 와도 매수가 0건임을 증명
+      h.store.saveAutopilotSignalBook(
+        h.kis.accountFingerprint(),
+        TRADE_DAY_ISO,
+        'a'.repeat(64),
+        {
+          day: TRADE_DAY_ISO,
+          inputsHash: 'a'.repeat(64),
+          generatedAt: INTRADAY_ISO,
+          midSession: false,
+          cautiousMacro: false,
+          studioCandidatesUsed: 0,
+          subscribedCodes: ['005930', '000660'],
+          warnings: [],
+          candidates: [
+            {
+              code: '000660',
+              name: 'SK하이닉스',
+              kind: 'stock',
+              sources: ['watchlist'],
+              asOfDate: '20261203',
+              lastClose: 99_000,
+              atrValue: 1_500,
+              entryTriggerPrice: 100_000,
+              stopPrice: 96_500,
+              chandelierStop: 96_500,
+              takeProfitPrice: 108_000,
+              breakoutOnly: false,
+              relativeVolume: 1.5,
+              votes: {
+                trend: 1,
+                squeeze: 1,
+                meanReversion: 0,
+                breakout: 1,
+                studio: 0,
+                totalScore: 3,
+              },
+              vetoed: false,
+              vetoReasons: [],
+              reasons: ['추세 돌파 후보'],
+              heldQty: 0,
+              exposureRoom: 2_000_000,
+              allocatedBudget: 1_000_000,
+              subscribed: true,
+              studioEvidence: null,
+            },
+          ],
+        },
+        INTRADAY_ISO,
+      );
+
+      // 1) 단일 기동 함수로 8대 게이트 전수 통과 및 protective_only 진입
+      const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+      assert.equal(evalRes.resumed, true);
+      assert.equal(evalRes.outcome, 'entered_protective_only');
+      assert.deepEqual(evalRes.blockReasons, []);
+
+      // 초기 WS 연결 ACK 완료
+      assert.equal(h.sockets.length, 1);
+      h.sockets[0]!.emit('open');
+      h.sockets[0]!.acknowledgeAll(['005930']);
+      await new Promise((r) => setTimeout(r, 30));
+      await h.autopilot.flushQueue();
+
+      const snap1 = h.autopilot.snapshot();
+      assert.equal(snap1.armed, true);
+      assert.equal(snap1.wsMode, 'live_ws');
+      assert.equal(snap1.phase, 'protective_only', 'WS onReady 후에도 phase는 protective_only여야 한다');
+      assert.equal(snap1.protectiveOnlyLatch, true, 'Sticky Mode Latch 활성');
+      assert.equal(snap1.effectiveLimits.ledgerBuyAllowed, false, '신규 매수는 전면 불허 표시');
+
+      // 2) 장중 시간대 전환(개장 직후 / 장중 / 마감 직전) 재계산 후에도 Sticky Mode Latch 100% 불변!
+      for (const timeIso of [
+        '2026-12-04T00:05:00.000Z', // 09:05 KST (opening)
+        '2026-12-04T03:00:00.000Z', // 12:00 KST (intraday)
+        '2026-12-04T06:15:00.000Z', // 15:15 KST (closing)
+      ]) {
+        assert.equal(
+          h.autopilot.recomputeSessionPhaseForTime(Date.parse(timeIso)),
+          'protective_only',
+        );
+        assert.equal(h.autopilot.isProtectiveOnlyLatched(), true);
+      }
+
+      // 3) WS 단절(defense_only_rest 폴백 + feed_degraded P0 알림) -> 재연결 복구 후에도 protectiveOnlyLatch 100% 불변!
+      h.sockets[0]!.close();
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+      assert.equal(h.autopilot.snapshot().phase, 'protective_only');
+      assert.equal(
+        h.recordedAlerts.some((a) => a.eventType === 'feed_degraded'),
+        true,
+        '장중 WS 단절 시 feed_degraded P0 알림이 발행되어야 한다',
+      );
+
+      // 백오프 시간 경과 후 수퍼바이저 WS 재연결 복구 유도
+      h.advanceTime(65_000);
+      t.mock.timers.tick(65_000);
+      await h.autopilot.runSupervisorTick();
+      assert.equal(h.sockets.length, 2);
+      h.sockets[1]!.emit('open');
+      h.sockets[1]!.acknowledgeAll(['005930']);
+      await new Promise((r) => setTimeout(r, 30));
+      await h.autopilot.flushQueue();
+      assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+      assert.equal(
+        h.autopilot.snapshot().phase,
+        'protective_only',
+        'defense_only_rest에서 WS가 복구되어도 protective_only 캡은 절대 해제되지 않는다',
+      );
+      assert.equal(h.autopilot.isProtectiveOnlyLatched(), true);
+
+      // 4) 모든 자동 경로 신규 매수 전면 차단 검증 (미보유 후보는 아예 WS 미구독 + 구독 종목 돌파/익절 틱에도 매수·일반익절 0건 + autopilot/morning submit 차단)
+      assert.deepEqual(
+        h.autopilot.snapshot().session.subscribedCodes,
+        ['005930'],
+        'protective_only에서는 미보유 매수 후보(000660)를 구독하지 않고 관리 보유 종목(005930)만 구독해야 한다',
+      );
+      const hhmmssNow = new Date(h.getNow() + 9 * 3_600_000)
+        .toISOString()
+        .slice(11, 19)
+        .replaceAll(':', '');
+      // 보유 종목 일반 익절가(75,600원 이상) 틱이 와도 protective_only에서는 일반 익절이나 추가 매수를 하지 않음!
+      h.sockets[1]!.pushPriceTick('005930', 78_000, 10, hhmmssNow, TRADE_DAY_YMD);
+      await new Promise((r) => setTimeout(r, 30));
+      await h.autopilot.flushQueue();
+      assert.equal(h.mockState.submittedOrders.length, 0, '신규 매수 및 일반 익절 발주 0건');
+
+      const fp = h.kis.accountFingerprint();
+      const curCfg = h.store.autopilotConfig();
+      await assert.rejects(
+        () =>
+          h.broker.submit(
+            { requestId: randomUUID(), code: '000660', side: 'buy', qty: 1, price: 100_000 },
+            () => {},
+            undefined,
+            undefined,
+            {
+              capability: AUTOPILOT_SUBMIT_CAPABILITY,
+              account: fp,
+              day: TRADE_DAY_ISO,
+              signalKey: 'prot-blocked-buy-1',
+              intent: 'entry',
+              assetKind: 'stock',
+              policy: curCfg.policy,
+              expectedPolicyRevision: curCfg.revision,
+            },
+          ),
+        (err: unknown) => err instanceof KisNotSent && /protective_only/.test(err.message),
+      );
+
+      const morningCand: MorningCandidate = {
+        code: '069500',
+        name: 'KODEX 200',
+        held: 0,
+        closes: [39_500, 39_700, 39_900],
+        asOf: '20261203',
+        reference: 39_900,
+        exit: 38_500,
+        limit: 500_000,
+        relativeVolume: 1.4,
+      };
+      const morningRep: MorningReport = {
+        id: 'rep-prot-1',
+        day: TRADE_DAY_ISO,
+        createdAt: `${TRADE_DAY_ISO}T08:10:00.000+09:00`,
+        cutoff: `${TRADE_DAY_ISO}T08:20:00.000+09:00`,
+        approvedAt: `${TRADE_DAY_ISO}T08:30:00.000+09:00`,
+        cash: 50_000_000,
+        equity: 57_000_000,
+        holdings: [],
+        conclusion: '정상',
+        exposureComplete: true,
+        universe: 5,
+        evaluated: 5,
+        watch: [],
+        candidates: [morningCand],
+        retainedCash: 10_000_000,
+        dailyLoss: 500_000,
+        news: [],
+        indicators: [],
+        gaps: [],
+      };
+      await assert.rejects(
+        () =>
+          h.broker.submit(
+            { requestId: randomUUID(), code: '069500', side: 'buy', qty: 1, price: 40_000 },
+            () => {},
+            undefined,
+            { report: morningRep, candidate: morningCand, account: fp },
+          ),
+        (err: unknown) => err instanceof KisNotSent && /protective_only/.test(err.message),
+      );
+
+      // 5) 보유 관리 종목(005930) 손절선 이하 하락 시 보호매도(protective_exit) 정상 집행 허용(상한 7주 준수)!
+      h.advanceTime(2_000);
+      t.mock.timers.tick(2_000);
+      const hhmmssDrop = new Date(h.getNow() + 9 * 3_600_000)
+        .toISOString()
+        .slice(11, 19)
+        .replaceAll(':', '');
+      h.mockState.priceByCode['005930'] = {
+        price: '66000',
+        lower: '49000',
+        upper: '91000',
+        tick: '100',
+      };
+      h.sockets[1]!.pushPriceTick('005930', 66_000, 20, hhmmssDrop, TRADE_DAY_YMD);
+      await new Promise((r) => setTimeout(r, 60));
+      await h.autopilot.flushQueue();
+
+      assert.equal(
+        h.mockState.submittedOrders.length,
+        1,
+        `보호매도 주문 1건이 전송되어야 한다: ${JSON.stringify(h.autopilot.snapshot().events.slice(0, 4))}`,
+      );
+      assert.equal(h.mockState.submittedOrders[0]?.trId, 'VTTC0011U', '현금 매도 TR 확인');
+      assert.equal(
+        h.mockState.submittedOrders[0]?.body.ORD_QTY,
+        '7',
+        '매도가능수량(7주) 상한 공식이 정확히 적용되어야 한다',
+      );
+
+      // 보호매도가 전량 체결되도록 브로커 상태 정리 후 운영자 명시적 재무장(arm) 검증
+      const sellRow = h.mockState.rows[0]!;
+      sellRow.tot_ccld_qty = '7';
+      sellRow.tot_ccld_amt = String(7 * 66_000);
+      sellRow.rmn_qty = '0';
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '3',
+          ord_psbl_qty: '3',
+          pchs_avg_pric: '70000',
+          prpr: '68000',
+        },
+      ];
+      h.mockState.priceByCode['005930']!.price = '68000';
+      // 개장 전 검증 기준자산 세팅(ledgerBuyAllowed 확인용)
+      h.store.saveAutopilotBaselineState(fp, TRADE_DAY_ISO, {
+        unverified: false,
+        preOpenVerified: true,
+        reason: null,
+        updatedAt: INTRADAY_ISO,
+      });
+
+      const rearmedSnap = await h.autopilot.arm({ expectedRevision: h.store.autopilotConfig().revision });
+      assert.equal(rearmedSnap.armed, true);
+      assert.equal(rearmedSnap.protectiveOnlyLatch, false, '운영자 명시 재무장 시 protectiveOnlyLatch가 해제되어야 한다');
+      assert.notEqual(rearmedSnap.phase, 'protective_only');
+
+      const latestSock = h.sockets.at(-1)!;
+      latestSock.emit('open');
+      latestSock.acknowledgeAll(rearmedSnap.session.subscribedCodes);
+      await new Promise((r) => setTimeout(r, 30));
+      await h.autopilot.flushQueue();
+      assert.equal(h.autopilot.snapshot().phase, 'live_ws');
+      assert.equal(h.autopilot.snapshot().effectiveLimits.ledgerBuyAllowed, true);
+    } finally {
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('7. [1-6 PR #349 Minor r3-m2 & r3-m1] 재앵커링 결과 paper_audit(owner-reanchor)·시스템 이벤트 기록 및 첫 시드/재앵커링 매도 경합 1회 유예(오탐 0건) + 2회차 실제 소실 100% 즉시 잠금', async () => {
+  // === Part A: r3-m2 (consumePendingPositionOwnerReanchorInTx 결과 감사·시스템 이벤트 기록) ===
+  {
+    const h = createOpsHarness();
+    try {
+      const fp = h.kis.accountFingerprint();
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '100',
+          ord_psbl_qty: '100',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      await h.broker.refresh(true);
+
+      // autopilot 60주 / manual 40주 상태에서 원장 오염(autopilot=80주, manual=40주 -> 합계 120 > 실보유 80)으로 모순 유발
+      h.store.saveAutopilotPosition(fp, {
+        code: '005930',
+        name: '삼성전자',
+        kind: 'stock',
+        qty: 100,
+        sellableQty: 100,
+        averagePrice: 70_000,
+        currentPrice: 70_000,
+        highestPrice: 70_000,
+        atrValue: 1_000,
+        stopLossPrice: 67_500,
+        chandelierStopPrice: 67_500,
+        effectiveStopPrice: 67_500,
+        takeProfitPrice: 75_600,
+        distanceToStopPct: 3.5,
+        entryDay: TRADE_DAY_ISO,
+        carriedOver: false,
+        managedByAutopilot: true,
+        managedQty: 80,
+        updatedAt: INTRADAY_ISO,
+      });
+      h.store.setPositionOwnerQty(fp, '005930', 'autopilot', 80, INTRADAY_ISO);
+      h.store.setPositionOwnerQty(fp, '005930', 'manual', 40, INTRADAY_ISO);
+
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '50',
+          ord_psbl_qty: '50',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      await h.broker.refresh(true);
+      assert.equal(h.broker.executionBuyHaltSnapshot().locked, true);
+      assert.equal(
+        h.recordedAlerts.some((a) => a.eventType === 'reconcile_contradiction'),
+        true,
+        '모순 감지 시 reconcile_contradiction P0 알림이 발행되어야 한다',
+      );
+
+      // 운영자 수동 잠금 해제 -> owner_reanchor_pending = 1 설정됨 -> 다음 refresh에서 재앵커링 수행!
+      await h.broker.clearExecutionBuyHalt({
+        reason: '브로커 실잔고 50주 기준으로 포지션 소유자 재정렬 승인',
+      });
+      await h.broker.refresh(true);
+
+      assert.equal(h.broker.executionBuyHaltSnapshot().locked, false);
+      const reanchorReqId = `owner-reanchor:${fp}:005930`;
+      const audits = h.store.paperAudit(reanchorReqId);
+      assert.equal(audits.length, 1, 'paper_audit에 owner-reanchor 감사 행이 기록되어야 한다');
+      assert.equal(audits[0]?.action, 'owner-reanchor');
+      assert.deepEqual(audits[0]?.ownerReanchor, {
+        code: '005930',
+        heldQty: 50,
+        beforeManagedQty: 80,
+        afterManagedQty: 50,
+        beforeOwners: { autopilot: 80, manual: 40, probation: 0, total: 120 },
+        afterOwners: { autopilot: 50, manual: 0, probation: 0, total: 50 },
+      });
+
+      // 주문 감사 타임라인 파서(UI/API) 호환성까지 검증
+      const timeline = projectAuditTimeline(audits, reanchorReqId);
+      const parsedUiTimeline = parseAuditTimelineStrict(timeline);
+      assert.equal(parsedUiTimeline.ok, true);
+      if (parsedUiTimeline.ok) {
+        assert.equal(parsedUiTimeline.entries.length, 1);
+        assert.equal(parsedUiTimeline.entries[0]?.action, 'owner-reanchor');
+      }
+
+      const sysEvents = h.store.events();
+      assert.equal(
+        sysEvents.some((ev) => ev.title === '포지션 소유자 원장 재앵커링 반영' && ev.detail.includes('80→50주')),
+        true,
+        '시스템 이벤트에도 변경 전후 관리·소유자 수량이 기록되어야 한다',
+      );
+    } finally {
+      await h.closeAll();
+    }
+  }
+
+  // === Part B-1: r3-m1 첫 시드 balance(100) -> dailyOrders(sell 30) 경합 시 오탐 0건 수렴 ===
+  {
+    const h = createOpsHarness();
+    try {
+      const fp = h.kis.accountFingerprint();
+      // T0: balance 조회 시점에는 100주였으나, 직후 dailyOrders 조회 전에 외부/수동 매도 30주가 체결되어 dailyOrders에 잡힘!
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '100',
+          ord_psbl_qty: '100',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      h.mockState.onAfterBalanceBeforeDailyOrders = () => {
+        h.mockState.rows.push({
+          odno: '0077001',
+          ord_gno_brno: '01234',
+          ord_dt: TRADE_DAY_YMD,
+          ord_tmd: '101501',
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          sll_buy_dvsn_cd: '01',
+          ord_qty: '30',
+          ord_unpr: '70000',
+          ord_dvsn_cd: '00',
+          tot_ccld_qty: '30',
+          tot_ccld_amt: '2100000',
+          rmn_qty: '0',
+          cncl_yn: 'N',
+        });
+        // 다음 회차(T1)부터는 잔고에도 70주로 반영됨
+        h.mockState.positions = [
+          {
+            pdno: '005930',
+            prdt_name: '삼성전자',
+            hldg_qty: '70',
+            ord_psbl_qty: '70',
+            pchs_avg_pric: '70000',
+            prpr: '70000',
+          },
+        ];
+        h.mockState.onAfterBalanceBeforeDailyOrders = undefined;
+      };
+
+      await h.broker.refresh(true); // T0 첫 시드
+      assert.equal(h.store.symbolPositionOwners(fp, '005930').total, 100);
+
+      await h.broker.refresh(true); // T1: balance=70, dailyOrders=sell 30
+      assert.equal(
+        h.broker.executionBuyHaltSnapshot().locked,
+        false,
+        '첫 시드 매도 경합 직후 회차(T1)에서 POSITION_OWNER_SUM_EXCEEDS_HELD 오탐 잠금이 발생하면 안 된다',
+      );
+      assert.equal(
+        h.store.symbolPositionOwners(fp, '005930').total,
+        70,
+        'T1에서 실잔고 70주로 안전하게 수렴해야 한다',
+      );
+
+      // T2 이후에 매도 주문 없이 추가로 20주가 진짜 소실(70 -> 50)되면 이제는 유예가 소멸되었으므로 즉시 잠금!
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '50',
+          ord_psbl_qty: '50',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      await h.broker.refresh(true);
+      assert.equal(h.broker.executionBuyHaltSnapshot().locked, true, '시드 유예 소멸 후 실제 소실은 즉시 잠금');
+    } finally {
+      await h.closeAll();
+    }
+  }
+
+  // === Part B-2: r3-m1 첫 시드 직후 매도 체결 미관측 수량 감소 시 1회차 유예 + 2회차 연속 실제 소실 100% 즉시 잠금 ===
+  {
+    const h = createOpsHarness();
+    try {
+      const fp = h.kis.accountFingerprint();
+      // T0: 정상 100주 첫 시드 (매도 주문 없음)
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '100',
+          ord_psbl_qty: '100',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      await h.broker.refresh(true);
+      assert.equal(h.store.symbolPositionOwners(fp, '005930').total, 100);
+
+      // T1(첫 시드 직후 1회차): 브로커 잔고만 70주로 감소하고 dailyOrders에는 매도 체결이 없음 -> 1회 유예(잠금 안 됨, owners=100 동결!)
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: '70',
+          ord_psbl_qty: '70',
+          pchs_avg_pric: '70000',
+          prpr: '70000',
+        },
+      ];
+      await h.broker.refresh(true);
+      assert.equal(h.broker.executionBuyHaltSnapshot().locked, false, '1회차 단발 불일치는 유예되어야 한다');
+      assert.equal(
+        h.store.symbolPositionOwners(fp, '005930').total,
+        100,
+        '1회차 유예 중에는 소유자 원장(100주)을 덮어쓰지 않고 보존해 영구 미탐을 방지해야 한다',
+      );
+
+      // T2(2회차 연속 모순 관측!): 여전히 매도 체결 증거 없이 잔고가 70주 -> 100% 즉시 POSITION_OWNER_SUM_EXCEEDS_HELD 잠금!
+      await h.broker.refresh(true);
+      const haltSnap = h.broker.executionBuyHaltSnapshot();
+      assert.equal(haltSnap.locked, true, '2회차 연속 실제 소실은 100% 즉시 잠금되어야 한다');
+      assert.match(haltSnap.reason ?? '', /포지션 소유자 합계 초과\(005930\)/);
+
+      // === Part B-3: 재앵커링 직후 회차에서도 balance(70) -> dailyOrders(sell 20) 매도 체결 경합 오탐 0건 + 이후 연속 소실 즉시 잠금 ===
+      await h.broker.clearExecutionBuyHalt({ reason: '70주 기준 재앵커링 후 경합 테스트' });
+      h.mockState.onAfterBalanceBeforeDailyOrders = () => {
+        h.mockState.rows.push({
+          odno: '0088001',
+          ord_gno_brno: '01234',
+          ord_dt: TRADE_DAY_YMD,
+          ord_tmd: '101600',
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          sll_buy_dvsn_cd: '01',
+          ord_qty: '20',
+          ord_unpr: '70000',
+          ord_dvsn_cd: '00',
+          tot_ccld_qty: '20',
+          tot_ccld_amt: '1400000',
+          rmn_qty: '0',
+          cncl_yn: 'N',
+        });
+        h.mockState.positions = [
+          {
+            pdno: '005930',
+            prdt_name: '삼성전자',
+            hldg_qty: '50',
+            ord_psbl_qty: '50',
+            pchs_avg_pric: '70000',
+            prpr: '70000',
+          },
+        ];
+        h.mockState.onAfterBalanceBeforeDailyOrders = undefined;
+      };
+      await h.broker.refresh(true); // 재앵커링 실행 회차 (held=70, sell=20)
+      await h.broker.refresh(true); // 재앵커링 직후 1회차 (held=50, sell=20) -> 오탐 0건!
+      assert.equal(h.broker.executionBuyHaltSnapshot().locked, false, '재앵커링 직후 매도 경합 오탐 0건');
+      assert.equal(h.store.symbolPositionOwners(fp, '005930').total, 50);
+    } finally {
+      await h.closeAll();
+    }
+  }
+});
