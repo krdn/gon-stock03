@@ -1199,7 +1199,9 @@ export class PaperBroker {
     foreignOrderBuyBlocked: boolean;
   } {
     const fp = this.ledgerAccountFingerprint();
-    const rows = this.store.foreignOrders(fp, { limit: 200 }).map(({ body: _b, ...summary }) => summary);
+    const rows = this.store
+      .foreignOrders(fp, { limit: 200 })
+      .map(({ body: _b, priorDateVerifiedOn: _pv, ...summary }) => summary);
     return {
       foreignOrders: rows,
       foreignOrdersDigest: this.store.foreignOrdersDigest(fp),
@@ -2169,6 +2171,12 @@ export class PaperBroker {
             connection.status.phase === 'ready',
         );
       if (balanceReadyForOwners && connection.balance) {
+        this.store.consumePendingPositionOwnerReanchorInTx({
+          accountFingerprint,
+          heldPositions: connection.balance.positions,
+          brokerOrders: autopilotBrokerOrders,
+          nowIso: todayObservation.observedAt,
+        });
         const ownerIssues = this.store.inspectPositionOwnerContradictionsInTx({
           accountFingerprint,
           heldPositions: connection.balance.positions,
@@ -2220,6 +2228,11 @@ export class PaperBroker {
         }
       }
 
+      const preReconcileOwnerState =
+        balanceReadyForOwners && connection.balance
+          ? this.store.capturePositionOwnerSyncPreState(accountFingerprint)
+          : undefined;
+
       this.observeManualLoss(connection);
       this.observeMorningLoss(connection);
       this.observeAutopilotLoss(
@@ -2245,6 +2258,7 @@ export class PaperBroker {
           brokerOrders: autopilotBrokerOrders,
           contradictedCodes: contradictedOwnerCodes,
           seedUntrackedHoldings: Boolean(this.autopilotBalanceObserver),
+          preReconcileState: preReconcileOwnerState,
           nowIso: todayObservation.observedAt,
         });
       }
