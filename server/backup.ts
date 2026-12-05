@@ -418,12 +418,14 @@ const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
 
 /**
  * 단일 열린 파일 핸들(`openSync` + `O_NOFOLLOW`)에서 고정 크기 청크(64KB)로 스트리밍 SHA-256 해시를 계산하고,
- * 열기·읽기 전후 `lstat`/`fstat` 정체성(`dev`/`ino`/`size`) 불변식을 검증한다(`N4`).
+ * 열기 전 초기 크기(`initialSize = stBefore.size`)를 고정하여 읽기 도중 파일 확장(append)·축소(truncate) 및
+ * 열기·읽기 전후 `lstat`/`fstat` 정체성(`dev`/`ino`/`size`) 변조를 모두 차단한다(`N4` R4).
  */
 export function computeFileSha256AndSize(
   filePath: string,
-  expectedIdentity?: { dev: number; ino: number },
+  expectedIdentity?: { dev: number; ino: number; size?: number },
   chunkBytes = STREAM_HASH_CHUNK_BYTES,
+  options?: { onChunkRead?: (chunkIndex: number, bytesReadSoFar: number) => void },
 ): { sha256: string; sizeBytes: number; chunksRead: number } {
   const stBefore = lstatSync(filePath);
   if (!stBefore.isFile() || stBefore.isSymbolicLink()) {
@@ -434,13 +436,16 @@ export function computeFileSha256AndSize(
   }
   if (
     expectedIdentity &&
-    (stBefore.dev !== expectedIdentity.dev || stBefore.ino !== expectedIdentity.ino)
+    (stBefore.dev !== expectedIdentity.dev ||
+      stBefore.ino !== expectedIdentity.ino ||
+      (expectedIdentity.size !== undefined && stBefore.size !== expectedIdentity.size))
   ) {
     throw new SqliteBackupError(
       'BACKUP_IDENTITY_MISMATCH',
-      `해시 계산 전 파일(dev/ino) 정체성 변경이 감지되었습니다: ${filePath}`,
+      `해시 계산 전 파일(dev/ino/size) 정체성 변경이 감지되었습니다: ${filePath}`,
     );
   }
+  const initialSize = stBefore.size;
 
   const noFollowFlag = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
   let fd: number;
@@ -461,11 +466,12 @@ export function computeFileSha256AndSize(
     if (
       !fdStatBefore.isFile() ||
       fdStatBefore.dev !== stBefore.dev ||
-      fdStatBefore.ino !== stBefore.ino
+      fdStatBefore.ino !== stBefore.ino ||
+      fdStatBefore.size !== initialSize
     ) {
       throw new SqliteBackupError(
         'BACKUP_IDENTITY_MISMATCH',
-        `열린 파일 디스크립터의(dev/ino) 정체성이 경로와 일치하지 않습니다: ${filePath}`,
+        `열린 파일 디스크립터의(dev/ino/size) 정체성이 초기 스냅샷과 일치하지 않습니다: ${filePath}`,
       );
     }
 
@@ -478,9 +484,16 @@ export function computeFileSha256AndSize(
     while (true) {
       const readLen = readSync(fd, buf, 0, safeChunkLen, totalBytes);
       if (readLen <= 0) break;
-      hash.update(buf.subarray(0, readLen));
       totalBytes += readLen;
+      if (totalBytes > initialSize) {
+        throw new SqliteBackupError(
+          'BACKUP_IDENTITY_MISMATCH',
+          `해시 계산 중 파일 크기 증가(append)가 감지되었습니다(초기 ${initialSize}B -> 누적 ${totalBytes}B): ${filePath}`,
+        );
+      }
+      hash.update(buf.subarray(0, readLen));
       chunksRead += 1;
+      options?.onChunkRead?.(chunksRead, totalBytes);
     }
 
     const fdStatAfter = fstatSync(fd);
@@ -488,22 +501,23 @@ export function computeFileSha256AndSize(
     if (
       stAfter.isSymbolicLink() ||
       !stAfter.isFile() ||
+      totalBytes !== initialSize ||
       fdStatAfter.dev !== stBefore.dev ||
       fdStatAfter.ino !== stBefore.ino ||
-      fdStatAfter.size !== totalBytes ||
+      fdStatAfter.size !== initialSize ||
       stAfter.dev !== stBefore.dev ||
       stAfter.ino !== stBefore.ino ||
-      stAfter.size !== totalBytes
+      stAfter.size !== initialSize
     ) {
       throw new SqliteBackupError(
         'BACKUP_IDENTITY_MISMATCH',
-        `해시 계산 중 파일 정체성/크기 변경이 감지되었습니다: ${filePath}`,
+        `해시 계산 중 파일 정체성/크기 변경이 감지되었습니다(초기 ${initialSize}B, 읽음 ${totalBytes}B, 최종 ${fdStatAfter.size}B): ${filePath}`,
       );
     }
 
     return {
       sha256: hash.digest('hex'),
-      sizeBytes: totalBytes,
+      sizeBytes: initialSize,
       chunksRead,
     };
   } finally {

@@ -2684,7 +2684,34 @@ test('[R3-B1] Autopilot 매수 포지션은 청산 전 disarm -> 재 arm 시 man
 
     const sellRow = h.mockState.brokerOrders.find((r) => r.pdno === '005930' && r.sll_buy_dvsn_cd === '01')!;
     sellRow.tot_ccld_qty = sellRow.ord_qty;
+    sellRow.tot_ccld_amt = String(Number(sellRow.ord_qty) * 70_000);
     sellRow.rmn_qty = '0';
+    const remainingAfterFirstSell = Number(buyRow.ord_qty) - Number(sellRow.ord_qty);
+    if (remainingAfterFirstSell > 0) {
+      // 시장가 상한가 기준 1회 주문금액 한도로 분할 매도된 잔여 수량까지 실제 2차 보호매도로 전량 청산 완료
+      h.mockState.positions = [
+        {
+          pdno: '005930',
+          prdt_name: '삼성전자',
+          hldg_qty: String(remainingAfterFirstSell),
+          ord_psbl_qty: String(remainingAfterFirstSell),
+          pchs_avg_pric: '74000',
+          prpr: '70_000'.replace('_', ''),
+        },
+      ];
+      await srv.postJson('/api/kis/orders', {});
+      h.setNow(Date.parse('2026-12-03T09:41:10+09:00'));
+      ws2.frame(buildWsPriceFrame('005930', 70_000, 55, '094109', '20261203'));
+      await new Promise((r) => setTimeout(r, 80));
+      const allSells = h.mockState.brokerOrders.filter(
+        (r) => r.pdno === '005930' && r.sll_buy_dvsn_cd === '01',
+      );
+      assert.equal(allSells.length, 2, '잔여 수량에 대한 2차 손절 보호매도가 발주되어야 한다');
+      const secondSellRow = allSells.at(-1)!;
+      secondSellRow.tot_ccld_qty = secondSellRow.ord_qty;
+      secondSellRow.tot_ccld_amt = String(Number(secondSellRow.ord_qty) * 70_000);
+      secondSellRow.rmn_qty = '0';
+    }
     h.mockState.positions = []; // 전량 청산 완료 (보유 수량 0)!
     await srv.postJson('/api/kis/orders', {});
     assert.equal(h.store.autopilotPositions(acct).length, 0, '전량 청산 완료 시 autopilot_positions에서 제거되어야 한다');

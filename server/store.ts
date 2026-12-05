@@ -3977,7 +3977,10 @@ export class Store {
    * 잔고 반영 확인(`confirmedSellCapacity = max(0, prevOwnerSum + newBuyDelta - nextHeldQty)`)을 기반으로
    * 실제로 잔고 차감이 입증된 수량만큼만 매도·매수 동기화 커서를 단조 전진시킨다(`MJ-1` + `m-a`):
    * - `balance()`와 `dailyOrders()` 호출 시차 사이에 체결된 미반영 매도는 커서에 앞질러 기록하지 않아 다음 회차 오탐을 원천 차단한다.
-   * - `brokerOrders` 없이 호출되는 실시간 틱/수동 상태 저장 시 기존 외부 매도·매수 커서 키를 절대 덮어쓰거나 삭제하지 않는다.
+   * - 프로덕션 대조에서 해당 종목에 대해 `dailyOrders` 이후 사후 잔고 재확인(`codeVerifiedAfterOrders === true`)이 완료된 경우,
+   *   시드 잔고와 매도 커서의 인과 정합성이 100% 확정되었으므로 `unverifiedSeedSellQty(sellAllowance) = 0`으로 기록한다.
+   * - 저수준 직접 호출 또는 사후 잔고 재확인이 실패한 구간(`codeVerifiedAfterOrders !== true`)에서
+   *   당일 매도 체결이 공존하면 해당 수량을 `unverified_seed`(`sellAllowance`)로 기록해 영구 오탐 잠금과 무검증 덮어쓰기를 모두 차단한다.
    */
   private advancePositionOwnerSyncCursorInTx(params: {
     accountFingerprint: string;
@@ -3987,6 +3990,7 @@ export class Store {
     nextHeldQty: number;
     brokerOrders?: readonly BrokerOrder[];
     balanceVerifiedAfterOrders?: boolean;
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
     nowIso: string;
   }): void {
     const existingCursor =
@@ -4010,14 +4014,13 @@ export class Store {
     );
 
     if (existingCursor === null && !params.prevOwners.hasRows) {
-      // r3-m1 + R2 M5 + R3 N2:
-      // - 프로덕션 대조에서 dailyOrders 이후 사후 잔고 재확인(balanceVerifiedAfterOrders === true)이 완료된 경우,
-      //   시드 잔고와 매도 커서의 인과 정합성이 100% 확정되었으므로 unverifiedSeedSellQty(sellAllowance) = 0으로 기록한다.
-      // - 저수준 직접 호출 등 사후 잔고 재확인이 없는 정보 부족 구간(balanceVerifiedAfterOrders !== true)에서
-      //   당일 매도 체결이 공존하면 해당 수량을 unverified_seed(sellAllowance)로 기록해 영구 오탐 잠금과 무검증 덮어쓰기를 모두 차단한다.
+      const codeVerifiedAfterOrders = Boolean(
+        params.balanceVerifiedAfterOrders &&
+          (!params.verifiedAfterOrdersCodes || params.verifiedAfterOrdersCodes.has(params.code)),
+      );
       const totalInitialSellFills = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
       const unverifiedSeedSellQty =
-        params.brokerOrders !== undefined && !params.balanceVerifiedAfterOrders
+        params.brokerOrders !== undefined && !codeVerifiedAfterOrders
           ? totalInitialSellFills
           : 0;
       this.savePositionOwnerSyncCursorInTx(
@@ -4264,15 +4267,17 @@ export class Store {
   }
 
   /**
-   * 프로덕션 `PaperBroker.refresh`에서 `dailyOrders` 조회 직후 최신 잔고 재확인(`balanceAfterOrders`)이 필요한지 판별한다(`N2` + `M5`).
+   * 프로덕션 `PaperBroker.refresh`에서 `dailyOrders` 조회 직후 최신 잔고 재확인(`balanceAfterOrders`)이 필요한
+   * 대상 종목 코드 집합을 반환한다(`N2` + `M5` + `R4-B cross-sale`).
    * - 이번 대조에서 처음 시드될 미초기화 보유 종목, `owner_reanchor_pending = 1` 재앵커링 대기 종목,
-   *   또는 이전 미검증 시드(`seed_sell_allowance > 0`) 종목 중 당일/구간 매도 체결이 존재하는 경우에만 `true`를 반환한다.
+   *   또는 이전 미검증 시드(`seed_sell_allowance > 0`) 종목 중 당일/구간 매도 체결이 존재하는 종목만 포함하며,
+   *   이미 초기화된 기존 정상 보유 종목은 포함하지 않아 교차 종목 매도 시차 오잠금을 원천 차단한다.
    */
-  needsPostOrderBalanceVerification(
+  getPostOrderBalanceVerificationCodes(
     accountFingerprint: string,
     heldPositions: readonly { code: string; qty: number }[],
     brokerOrders: readonly BrokerOrder[],
-  ): boolean {
+  ): Set<string> {
     const reanchorRow = this.db
       .prepare(
         'SELECT owner_reanchor_pending FROM broker_execution_buy_halt WHERE account_fingerprint = ?',
@@ -4290,6 +4295,7 @@ export class Store {
       candidateCodes.add(r.code);
     }
 
+    const targetCodes = new Set<string>();
     for (const code of candidateCodes) {
       const owners = this.symbolPositionOwners(accountFingerprint, code);
       const cursor = this.positionOwnerSyncCursor(accountFingerprint, code);
@@ -4301,10 +4307,21 @@ export class Store {
       const snap = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
       const totalSold = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
       if (totalSold > 0) {
-        return true;
+        targetCodes.add(code);
       }
     }
-    return false;
+    return targetCodes;
+  }
+
+  needsPostOrderBalanceVerification(
+    accountFingerprint: string,
+    heldPositions: readonly { code: string; qty: number }[],
+    brokerOrders: readonly BrokerOrder[],
+  ): boolean {
+    return (
+      this.getPostOrderBalanceVerificationCodes(accountFingerprint, heldPositions, brokerOrders)
+        .size > 0
+    );
   }
 
   private syncSymbolPositionOwnersFromAutopilotInTx(
@@ -4350,6 +4367,8 @@ export class Store {
     autopilotArmed?: boolean;
     /** `N2`: `dailyOrders` 조회 직후 최신 `balanceAfterOrders`로 잔고가 재확인된 확정 대조 여부. */
     balanceVerifiedAfterOrders?: boolean;
+    /** `R4-B`: 종목별로 `balanceAfterOrders`가 검증 적용된 코드 집합(미지정 시 `balanceVerifiedAfterOrders`를 전체 종목에 적용). */
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
     /** `r3-m1`: 당해 대조 트랜잭션 직전에 재앵커링된 종목 코드 집합(이번 회차에서는 1회 유예 플래그를 소멸시키지 않음). */
     justReanchoredCodes?: ReadonlySet<string>;
     /** `r3-m1`: 첫 시드/재앵커링 직후 1회차 유예가 발동되어 이번 회차 소유자 덮어쓰기를 동결할 종목 목록 출력 버퍼. */
@@ -4366,6 +4385,7 @@ export class Store {
       rangeMeta,
       autopilotArmed = false,
       balanceVerifiedAfterOrders = false,
+      verifiedAfterOrdersCodes,
       justReanchoredCodes,
       outDeferredGrace,
     } = params;
@@ -4424,6 +4444,11 @@ export class Store {
         continue;
       }
 
+      const codeVerifiedAfterOrders = Boolean(
+        balanceVerifiedAfterOrders &&
+          (!verifiedAfterOrdersCodes || verifiedAfterOrdersCodes.has(code)),
+      );
+
       // 불변식 #2-b: 로컬 소유자 합계가 직전 autopilot_positions.qty 자체를 초과하고 브로커 실보유도 초과한 경우(테이블 수량 팽창 모순)
       if (pos !== undefined && owners.total > pos.qty && owners.total > brokerHeldQty) {
         issues.push({
@@ -4433,7 +4458,7 @@ export class Store {
         });
         continue;
       }
-      if (pos === undefined && owners.hasRows && owners.total > brokerHeldQty && brokerHeldQty > 0) {
+      if (pos === undefined && owners.hasRows && owners.total > brokerHeldQty) {
         const fillSnapNoPos = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
         const ownerDay = isoToKstCompact(owners.latestUpdatedAt);
         const coveredOk =
@@ -4456,11 +4481,11 @@ export class Store {
             appliedSellFillsNoPos,
           ).reduce((s, ev) => s + ev.qty, 0);
           const excessNoPos = owners.total - unappliedSellsNoPos - brokerHeldQty;
-          if (excessNoPos > 0) {
+          if (excessNoPos > 0 && (brokerHeldQty > 0 || autopilotArmed || unappliedSellsNoPos > 0)) {
             if (
               ownerCursor !== null &&
               !justReanchoredCodes?.has(code) &&
-              !balanceVerifiedAfterOrders &&
+              !codeVerifiedAfterOrders &&
               ownerCursor.seedSellAllowance > 0 &&
               excessNoPos <= ownerCursor.seedSellAllowance
             ) {
@@ -4476,6 +4501,7 @@ export class Store {
               continue;
             }
             if (
+              brokerHeldQty > 0 &&
               ownerCursor !== null &&
               !justReanchoredCodes?.has(code) &&
               ownerCursor.seedGraceArmed &&
@@ -4502,13 +4528,14 @@ export class Store {
         }
       }
 
-      // 불변식 #2-c (M1 강화): 체결 차감 후 생존해야 할 autopilot 관리 수량 대비 브로커 실보유 부족(brokerHeldQty === 0 완전 소실 noPos 및 기동 초기 대조 포함)
+      // 불변식 #2-c (M1 R4 강화): 체결 차감 후 생존해야 할 autopilot 관리 수량 대비 브로커 실보유 부족
+      // (brokerHeldQty === 0 잔고 0에서 일부 매도 체결 증거만 있고 나머지 수량이 미설명 소실된 partial-loss 포함 전수 차단)
       const tracking = this.autopilotPositionTracking(accountFingerprint, code);
       const baseManagedQty =
         tracking && tracking.managedQty > 0 ? tracking.managedQty : expectedPosManagedQty;
       const fillSnap = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
 
-      if (baseManagedQty > 0 && (brokerHeldQty > 0 || autopilotArmed)) {
+      if (baseManagedQty > 0) {
         const lastObsCompact = pos
           ? this.lastVerifiedPositionObsDateCompact(pos, tracking)
           : tracking
@@ -4550,11 +4577,14 @@ export class Store {
           });
           if (
             unclampedManagedQty > brokerHeldQty &&
-            (brokerHeldQty > 0 || (autopilotArmed && incrementalSellQty === 0))
+            (brokerHeldQty > 0 || autopilotArmed || incrementalSellQty > 0)
           ) {
             issues.push({
               code,
-              reasonCode: 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED',
+              reasonCode:
+                brokerHeldQty === 0
+                  ? 'POSITION_OWNER_SUM_EXCEEDS_HELD'
+                  : 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED',
               detail: `포지션 소유자 불변식 위반(${code}): 브로커 실보유(${brokerHeldQty}주) < autopilot 관리 수량(${unclampedManagedQty}주)`,
             });
             continue;
@@ -4573,8 +4603,8 @@ export class Store {
         }
       }
 
-      // 불변식 #2-d: 보유 중인 종목(brokerHeldQty > 0)에서 기반영 매도 커서 이후 미반영 매도만 차감한 뒤에도 SUM(owner.qty) > brokerHeldQty인 경우(m5 이중 차감 해소 + r3-m1/N2/M5)
-      if (brokerHeldQty > 0 && owners.total > brokerHeldQty) {
+      // 불변식 #2-d: 기반영 매도 커서 이후 미반영 매도만 차감한 뒤에도 SUM(owner.qty) > brokerHeldQty인 경우(brokerHeldQty === 0 부분 매도 소실 포함)
+      if (owners.total > brokerHeldQty) {
         const ownerDay = isoToKstCompact(owners.latestUpdatedAt);
         const coveredOk =
           ownerDay === null || (!rangeMeta?.rangeQueryFailed && ownerDay >= coveredFromCompact);
@@ -4596,11 +4626,11 @@ export class Store {
             appliedSellFills,
           ).reduce((s, ev) => s + ev.qty, 0);
           const excess = owners.total - unappliedSells - brokerHeldQty;
-          if (excess > 0) {
+          if (excess > 0 && (brokerHeldQty > 0 || autopilotArmed || unappliedSells > 0)) {
             if (
               ownerCursor !== null &&
               !justReanchoredCodes?.has(code) &&
-              !balanceVerifiedAfterOrders &&
+              !codeVerifiedAfterOrders &&
               ownerCursor.seedSellAllowance > 0 &&
               excess <= ownerCursor.seedSellAllowance
             ) {
@@ -4616,6 +4646,7 @@ export class Store {
               continue;
             }
             if (
+              brokerHeldQty > 0 &&
               ownerCursor !== null &&
               !justReanchoredCodes?.has(code) &&
               ownerCursor.seedGraceArmed &&
@@ -4635,7 +4666,7 @@ export class Store {
             issues.push({
               code,
               reasonCode: 'POSITION_OWNER_SUM_EXCEEDS_HELD',
-              detail: `포지션 소유자 합계 초과(${code}): 로컬 소유자 합계(${owners.total}주) > 브로커 실보유(${brokerHeldQty}주)`,
+              detail: `포지션 소유자 합계 초과(${code}): 로컬 소유자 합계(${owners.total}주) - 입증 매도 차분(${unappliedSells}주) > 브로커 실보유(${brokerHeldQty}주)`,
             });
             continue;
           }
@@ -4671,6 +4702,7 @@ export class Store {
     heldPositions: readonly { code: string; qty: number }[];
     brokerOrders?: readonly BrokerOrder[];
     balanceVerifiedAfterOrders?: boolean;
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
     contradictedCodes?: ReadonlySet<string>;
     seedUntrackedHoldings?: boolean;
     preReconcileState?: ReadonlyMap<
@@ -4687,6 +4719,7 @@ export class Store {
       heldPositions,
       brokerOrders,
       balanceVerifiedAfterOrders = false,
+      verifiedAfterOrdersCodes,
       contradictedCodes,
       seedUntrackedHoldings = true,
       preReconcileState,
@@ -4736,6 +4769,7 @@ export class Store {
           nextHeldQty: Math.max(heldQty, apQty + probationQty),
           brokerOrders,
           balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
           nowIso,
         });
       }
@@ -5529,6 +5563,7 @@ export class Store {
     heldPositions: readonly { code: string; qty: number }[];
     brokerOrders?: readonly BrokerOrder[];
     balanceVerifiedAfterOrders?: boolean;
+    verifiedAfterOrdersCodes?: ReadonlySet<string>;
     nowIso: string;
   }): PositionOwnerReanchorEntry[] {
     const row = this.db
@@ -5666,9 +5701,13 @@ export class Store {
         code,
         params.brokerOrders,
       );
+      const codeVerifiedAfterOrders = Boolean(
+        params.balanceVerifiedAfterOrders &&
+          (!params.verifiedAfterOrdersCodes || params.verifiedAfterOrdersCodes.has(code)),
+      );
       const totalInitialSellFills = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
       const unverifiedSeedSellQty =
-        params.brokerOrders !== undefined && !params.balanceVerifiedAfterOrders
+        params.brokerOrders !== undefined && !codeVerifiedAfterOrders
           ? totalInitialSellFills
           : 0;
       this.savePositionOwnerSyncCursorInTx(
@@ -6995,10 +7034,10 @@ export class Store {
       }
     }
   }
-  close() {
+  close(options?: { preserveHeldLeases?: boolean }) {
     if (this.closed) return;
     this.closed = true;
-    this.accountLease.close();
+    this.accountLease.close(options);
     this.db.close();
   }
 }

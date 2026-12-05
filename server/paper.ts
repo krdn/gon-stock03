@@ -1590,22 +1590,25 @@ export class PaperBroker {
     const accountFingerprint = this.ledgerAccountFingerprint();
     const todayObservation = byDay.get(day)!;
 
-    // N2 + M5: 미초기화 첫 시드·재앵커링·미검증 시드 종목에 당일 매도 체결이 존재하는 경우,
-    // dailyOrders 조회 직후 최신 잔고(balanceAfterOrders)를 1회 재확인하여 경합 매도(N2)와 과거 반영 매도(M5)를 수학적으로 구분한다.
+    // N2 + M5 + R4-B(cross-sale): 미초기화 첫 시드·재앵커링·미검증 시드 종목에 당일 매도 체결이 존재하는 경우,
+    // dailyOrders 조회 직후 최신 잔고(balanceAfterOrders)를 1회 재확인하되,
+    // 반드시 해당 시드 검증 대상 종목(seedVerificationCodes)에만 사후 잔고를 선택 적용하고
+    // 기존 정상 보유 종목(S_existing)은 첫 번째 dailyOrders와 시점 쌍이 일치하는 초기 connection.balance.positions를 그대로 유지한다.
     let balanceVerifiedAfterOrders = false;
+    let verifiedAfterOrdersCodes: Set<string> | undefined = undefined;
+    let ownerReconcileConnection: ConnectionState = connection;
     if (
       this.kis.configured() &&
       connection.balance &&
       connection.status.complete &&
       connection.status.phase === 'ready'
     ) {
-      if (
-        this.store.needsPostOrderBalanceVerification(
-          accountFingerprint,
-          connection.balance.positions,
-          autopilotBrokerOrders,
-        )
-      ) {
+      const seedVerificationCodes = this.store.getPostOrderBalanceVerificationCodes(
+        accountFingerprint,
+        connection.balance.positions,
+        autopilotBrokerOrders,
+      );
+      if (seedVerificationCodes.size > 0) {
         try {
           const postOrderConnection = await this.kis.balance(true);
           if (
@@ -1613,8 +1616,25 @@ export class PaperBroker {
             postOrderConnection.status.complete &&
             postOrderConnection.status.phase === 'ready'
           ) {
-            connection = postOrderConnection;
+            const postPosByCode = new Map(
+              postOrderConnection.balance.positions.map((p) => [p.code, p]),
+            );
+            const mergedPositions = connection.balance.positions
+              .filter((p) => !seedVerificationCodes.has(p.code))
+              .concat(
+                [...seedVerificationCodes]
+                  .map((code) => postPosByCode.get(code))
+                  .filter((p): p is NonNullable<typeof p> => p !== undefined),
+              );
+            ownerReconcileConnection = {
+              ...connection,
+              balance: {
+                ...connection.balance,
+                positions: mergedPositions,
+              },
+            };
             balanceVerifiedAfterOrders = true;
+            verifiedAfterOrdersCodes = seedVerificationCodes;
           }
         } catch {
           balanceVerifiedAfterOrders = false;
@@ -2250,12 +2270,13 @@ export class PaperBroker {
             connection.status.complete &&
             connection.status.phase === 'ready',
         );
-      if (balanceReadyForOwners && connection.balance) {
+      if (balanceReadyForOwners && ownerReconcileConnection.balance) {
         const reanchoredEntries = this.store.consumePendingPositionOwnerReanchorInTx({
           accountFingerprint,
-          heldPositions: connection.balance.positions,
+          heldPositions: ownerReconcileConnection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
           balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
           nowIso: todayObservation.observedAt,
         });
         const justReanchoredCodes = new Set<string>(reanchoredEntries.map((entry) => entry.code));
@@ -2269,7 +2290,7 @@ export class PaperBroker {
               after: entry.heldQty > 0 ? 'filled' : 'cancelled',
               ownerReanchor: entry,
               evidence: {
-                ...evidence(day, orders, connection),
+                ...evidence(day, orders, ownerReconcileConnection),
                 observedAt: todayObservation.observedAt,
               },
             });
@@ -2297,11 +2318,12 @@ export class PaperBroker {
           restartCtxForOwners.priorArmedDay.replaceAll('-', '') === day;
         const ownerIssues = this.store.inspectPositionOwnerContradictionsInTx({
           accountFingerprint,
-          heldPositions: connection.balance.positions,
+          heldPositions: ownerReconcileConnection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
           rangeMeta: autopilotRangeMeta,
           autopilotArmed: Boolean(this.autopilotIsArmedGetter?.()) || priorSessionArmedToday,
           balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
           justReanchoredCodes,
           outDeferredGrace: deferredGraceItems,
         });
@@ -2381,16 +2403,16 @@ export class PaperBroker {
       this.observeManualLoss(connection);
       this.observeMorningLoss(connection);
       this.observeAutopilotLoss(
-        connection,
+        ownerReconcileConnection,
         autopilotBrokerOrders,
         autopilotRangeMeta,
         frozenOwnerCodes,
       );
-      if (balanceReadyForOwners && connection.balance) {
+      if (balanceReadyForOwners && ownerReconcileConnection.balance) {
         if (!this.autopilotBalanceObserver) {
           this.store.reconcileDisarmedAutopilotPositions(
             accountFingerprint,
-            connection.balance.positions,
+            ownerReconcileConnection.balance.positions,
             todayObservation.observedAt,
             autopilotBrokerOrders,
             autopilotRangeMeta,
@@ -2399,9 +2421,10 @@ export class PaperBroker {
         }
         this.store.syncPositionOwnersWithBalanceInTx({
           accountFingerprint,
-          heldPositions: connection.balance.positions,
+          heldPositions: ownerReconcileConnection.balance.positions,
           brokerOrders: autopilotBrokerOrders,
           balanceVerifiedAfterOrders,
+          verifiedAfterOrdersCodes,
           contradictedCodes: frozenOwnerCodes,
           seedUntrackedHoldings: Boolean(this.autopilotBalanceObserver),
           preReconcileState: preReconcileOwnerState,
@@ -2509,7 +2532,7 @@ export class PaperBroker {
       ...(inconsistentBrokerOrders.length > 0 ? { inconsistentBrokerOrders } : {}),
     };
     return {
-      connection,
+      connection: ownerReconcileConnection,
       brokerOrders: orders,
       autopilotBrokerOrders,
       autopilotRangeMeta,

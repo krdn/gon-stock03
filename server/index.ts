@@ -105,11 +105,10 @@ function stop() {
   stopping = true;
   clearInterval(playback);
 
-  let shutdownFailed = false;
   const forceExitTimer = setTimeout(() => {
     process.exitCode = 1;
     try {
-      store.close();
+      store.close({ preserveHeldLeases: true });
     } catch {
       // ignore emergency close error
     }
@@ -118,57 +117,32 @@ function stop() {
   }, forceExitTimeoutMs);
   forceExitTimer.unref?.();
 
-  server.closeIdleConnections?.();
-  let httpCloseTimedOut = false;
-  const httpClosed = new Promise<void>((resolveClose) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      resolveClose();
-    };
-    const fallbackTimer = setTimeout(() => {
-      httpCloseTimedOut = true;
-      server.closeAllConnections?.();
-      finish();
-    }, Math.min(3_000, Math.max(100, shutdownTimeoutMs)));
-    fallbackTimer.unref?.();
-    server.close((closeErr) => {
-      clearTimeout(fallbackTimer);
-      if (closeErr) {
-        shutdownFailed = true;
-      }
-      finish();
-    });
-  });
-
-  void httpClosed
-    .then(async () => {
-      if (httpCloseTimedOut) {
-        shutdownFailed = true;
-      }
-      const result = await server.shutdownGracefully(shutdownTimeoutMs);
+  void server
+    .stopAndCloseStore(shutdownTimeoutMs)
+    .then((result) => {
       if (!result.ok) {
-        shutdownFailed = true;
-        console.error(`[Shutdown] 일부 종료 단계가 비정상 종료되었습니다: ${result.errors.join(' | ')}`);
+        console.error(
+          `[Shutdown] 일부 종료 단계가 비정상 종료되었습니다: ${result.errors.map((e) => kis.redactSensitive(e)).join(' | ')}`,
+        );
       }
+      return result.ok;
     })
     .catch((err) => {
-      shutdownFailed = true;
       console.error(
         `[Shutdown] 종료 코디네이터 오류: ${err instanceof Error ? kis.redactSensitive(err.message) : '알 수 없는 오류'}`,
       );
-    })
-    .finally(() => {
-      clearTimeout(forceExitTimer);
       try {
-        store.close();
+        store.close({ preserveHeldLeases: true });
       } catch {
-        shutdownFailed = true;
+        // ignore secondary close error
       }
+      return false;
+    })
+    .then((ok) => {
+      clearTimeout(forceExitTimer);
       cleanupPidFile();
       const exitCode =
-        shutdownFailed || (process.exitCode !== undefined && process.exitCode !== 0) ? 1 : 0;
+        !ok || (process.exitCode !== undefined && process.exitCode !== 0) ? 1 : 0;
       process.exitCode = exitCode;
       process.exit(exitCode);
     });
