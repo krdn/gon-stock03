@@ -2242,14 +2242,50 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
        const db = new DatabaseSync(workerData.dbPath);
        db.exec('BEGIN EXCLUSIVE;');
        parentPort.postMessage({ locked: true });
-       const until = Date.now() + workerData.holdMs;
-       while (Date.now() < until) { /* 동기 배타 락 유지 */ }
+       if (workerData.releaseBuf) {
+         const sig = new Int32Array(workerData.releaseBuf);
+         Atomics.wait(sig, 0, 0, workerData.maxHoldMs ?? 15000);
+       } else {
+         const sleepArr = new Int32Array(new SharedArrayBuffer(4));
+         Atomics.wait(sleepArr, 0, 0, workerData.holdMs);
+       }
        db.exec('COMMIT;');
        db.close();
        parentPort.postMessage({ released: true });
       `,
       'utf8',
     );
+
+    const spawnControlledExclusiveLock = async (maxHoldMs = 15_000) => {
+      const releaseBuf = new SharedArrayBuffer(4);
+      const releaseSig = new Int32Array(releaseBuf);
+      const worker = new Worker(pathToFileURL(lockWorkerPath), {
+        workerData: { dbPath: resPath, releaseBuf, maxHoldMs },
+      });
+      await new Promise<void>((resolveReady, rejectReady) => {
+        worker.once('message', (m: any) => {
+          if (m?.locked) resolveReady();
+        });
+        worker.once('error', rejectReady);
+      });
+      let released = false;
+      return {
+        async releaseAndJoin(): Promise<void> {
+          if (released) return;
+          released = true;
+          Atomics.store(releaseSig, 0, 1);
+          Atomics.notify(releaseSig, 0);
+          const exitPromise = once(worker, 'exit').then(() => undefined);
+          let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          const fallbackPromise = new Promise<void>((resolveTimeout) => {
+            fallbackTimer = setTimeout(resolveTimeout, 3_000);
+          });
+          await Promise.race([exitPromise, fallbackPromise]);
+          if (fallbackTimer) clearTimeout(fallbackTimer);
+          await worker.terminate().catch(() => {});
+        },
+      };
+    };
 
     const lockWorker = new Worker(pathToFileURL(lockWorkerPath), {
       workerData: { dbPath: resPath, holdMs: 250 },
@@ -2291,22 +2327,14 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
     );
 
     // 3) 재시도 예산 초과 장기 배타 락 -> HTTP 503 DB_BUSY + Retry-After 반환 및 ablation job 안전 failed 정리
+    // 고정 타이머 대신 응답 확인 직후 finally에서 결정론적으로 락 해제(안전 상한 15초, 워커/연결 누수 0)
     const tightDirect = await startDirectResearchMountServer({
       workspaceDbPath: wsPath,
       researchDbPath: resPath,
       dbWriteRetry: { retryBudgetMs: 90, initialBackoffMs: 10, maxBackoffMs: 30, retryAfterSec: 3 },
     });
-    const longLockWorker = new Worker(pathToFileURL(lockWorkerPath), {
-      workerData: { dbPath: resPath, holdMs: 450 },
-    });
+    const longLock = await spawnControlledExclusiveLock(15_000);
     try {
-      await new Promise<void>((resolveReady, rejectReady) => {
-        longLockWorker.once('message', (m: any) => {
-          if (m?.locked) resolveReady();
-        });
-        longLockWorker.once('error', rejectReady);
-      });
-
       const busyPromoRes = await fetch(
         `${tightDirect.baseUrl}/api/research/runs/${run1.run.id}/candidates`,
         {
@@ -2320,7 +2348,7 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
       const busyBody = (await busyPromoRes.json()) as Record<string, any>;
       assert.equal(busyBody.code, 'DB_BUSY');
     } finally {
-      await longLockWorker.terminate();
+      await longLock.releaseAndJoin();
       await tightDirect.close();
     }
 
@@ -2332,22 +2360,14 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
     });
     direct.service.store.saveGenome({ rawGenome: gidBusyAbl });
 
+    const ablLocks: Array<Awaited<ReturnType<typeof spawnControlledExclusiveLock>>> = [];
     const busyAblDirect = await startDirectResearchMountServer({
       workspaceDbPath: wsPath,
       researchDbPath: resPath,
       dbWriteRetry: { retryBudgetMs: 80, initialBackoffMs: 10, maxBackoffMs: 25, retryAfterSec: 2 },
       beforeAblationCasCommit: async () => {
-        const w = new Worker(pathToFileURL(lockWorkerPath), {
-          workerData: { dbPath: resPath, holdMs: 350 },
-        });
-        await new Promise<void>((resolveReady, rejectReady) => {
-          w.once('message', (m: any) => {
-            if (m?.locked) resolveReady();
-          });
-          w.once('error', rejectReady);
-        });
-        // 350ms 뒤 워커가 스스로 해제하도록 두고 즉시 반환해 DB_BUSY 유도
-        w.unref();
+        const lock = await spawnControlledExclusiveLock(15_000);
+        ablLocks.push(lock);
       },
     });
     try {
@@ -2371,8 +2391,8 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
       assert.ok(failedState !== null, 'DB_BUSY 발생 시 ablation job이 영구 running에 갇히지 않고 failed로 전이되어야 합니다.');
       assert.equal(failedState.errorCode, 'DB_BUSY');
     } finally {
+      await Promise.all(ablLocks.map((lock) => lock.releaseAndJoin()));
       await busyAblDirect.close();
-      await new Promise((r) => setTimeout(r, 380));
     }
   } finally {
     await direct.close();
