@@ -275,9 +275,15 @@ export function makeServer(
       try {
         const rows = roDb
           .prepare(
-            `SELECT c.id, c.run_id, c.genome_id, c.artifact_hash, c.eligible,
-                    c.recommended_stage, c.evidence_json,
-                    g.stage AS genome_stage, g.genome_json,
+            `SELECT c.id AS id,
+                    c.run_id AS run_id,
+                    c.genome_id AS genome_id,
+                    c.artifact_hash AS artifact_hash,
+                    c.eligible AS eligible,
+                    c.recommended_stage AS recommended_stage,
+                    c.evidence_json AS evidence_json,
+                    g.stage AS genome_stage,
+                    g.genome_json AS genome_json,
                     r.dataset_sha AS run_dataset_sha
              FROM research_candidates c
              JOIN research_genomes g ON g.genome_id = c.genome_id
@@ -345,6 +351,68 @@ export function makeServer(
     readPromotedStudioCandidates,
     notifier,
   });
+  let riskMutationChain: Promise<void> = Promise.resolve();
+  const enqueueRiskMutation = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = riskMutationChain.then(task, task);
+    riskMutationChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+  const logRiskUpdatedHookWarning = (hookError: unknown, committedRevision: number): void => {
+    try {
+      const rawNow = morningNow();
+      const timestamp = Number.isFinite(rawNow) ? new Date(rawNow).toISOString() : new Date().toISOString();
+      const extraSecrets = [realtime.configuredHtsId(), realtime.configuredApprovalKey()];
+      const redactFn = (text: string) => kis.redactSensitive(text);
+      const rawDetail =
+        hookError instanceof Error
+          ? {
+              name: hookError.name,
+              message: hookError.message,
+              ...(typeof (hookError as { code?: unknown }).code === 'string' ||
+              typeof (hookError as { code?: unknown }).code === 'number'
+                ? { code: (hookError as { code?: string | number }).code }
+                : {}),
+            }
+          : typeof hookError === 'string'
+            ? hookError
+            : hookError !== null &&
+                typeof hookError === 'object' &&
+                typeof (hookError as { message?: unknown }).message === 'string'
+              ? (hookError as { message: string }).message
+              : '비표준 예외 값';
+      const sanitizedWarn = redactSensitiveValue(
+        {
+          level: 'warn',
+          event: 'risk_updated_hook_isolated',
+          path: '/api/risk',
+          revision: committedRevision,
+          message: '위험 한도 저장 커밋 후 autopilot.onRiskUpdated 후속 반영 중 예외가 발생해 격리했습니다.',
+          errorName: hookError instanceof Error ? hookError.name : typeof hookError,
+          detail: rawDetail,
+          timestamp,
+        },
+        extraSecrets,
+        process.env,
+        redactFn,
+      );
+      console.warn(
+        JSON.stringify(sanitizedWarn, (_key, value) => (typeof value === 'bigint' ? value.toString() : value)),
+      );
+    } catch {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          event: 'risk_updated_hook_isolated',
+          path: '/api/risk',
+          revision: committedRevision,
+          message: '위험 한도 저장 커밋 후 autopilot.onRiskUpdated 예외 격리 보조 경고를 기록했습니다.',
+        }),
+      );
+    }
+  };
   let generating = false;
   async function resolveCarryPrevious(day: string) {
     if (!store.pendingCarry(account()) || !realtime.canApproveMorning(day)) return null;
@@ -949,6 +1017,30 @@ export function makeServer(
             severity: 'critical',
           });
         }
+        if (path === '/api/risk') {
+          const parsedRisk = riskInput.parse(input);
+          await enqueueRiskMutation(async () => {
+            const committedRevision = store.update((state) => {
+              Object.assign(state.risk, parsedRisk);
+              record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.');
+              return state.revision + 1;
+            });
+            try {
+              const hookOutcome: unknown = autopilot.onRiskUpdated();
+              if (
+                hookOutcome !== null &&
+                (typeof hookOutcome === 'object' || typeof hookOutcome === 'function') &&
+                typeof (hookOutcome as PromiseLike<unknown>).then === 'function'
+              ) {
+                await (hookOutcome as PromiseLike<unknown>);
+              }
+            } catch (hookError) {
+              logRiskUpdatedHookWarning(hookError, committedRevision);
+            }
+          });
+          json(res, 200, {});
+          return;
+        }
         const result = store.update(state => {
           switch (path) {
             case '/api/orders': {
@@ -1001,7 +1093,6 @@ export function makeServer(
               record(state, 'KIS 수동 주문 수량 한도 변경', `1회 최대 ${state.paperManualMaxQty}주`);
               return { maxQty: state.paperManualMaxQty, message: 'KIS 수동 주문 수량 한도를 저장했습니다.' };
             }
-            case '/api/risk': Object.assign(state.risk, riskInput.parse(input)); record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.'); return {};
             case '/api/risk/halt': {
               const { halted } = haltInput.parse(input);
               if (!halted && store.paperOrders().some(o => o.status === 'unknown' || o.status === 'sending')) throw new Error('KIS 불명·전송 중 주문을 대조하기 전에는 재개할 수 없습니다.');
