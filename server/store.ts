@@ -24,6 +24,7 @@ import {
   type PaperAutopilotSignalBook,
 } from '../shared/paper-autopilot.ts';
 import { approvalBinding, type ExchangeNoticeOrigin, type OncePolicy } from '../shared/trading-policy.ts';
+import { calcDemoFee, calcKrStockTax } from '../shared/contracts.ts';
 import type { PaperKrxSession } from './paper.ts';
 import type { PlanKind, PlanRecord } from '../shared/trading-plan.ts';
 import { DatabaseSync } from 'node:sqlite';
@@ -31,7 +32,14 @@ import { displayOrders } from './order-history.ts';
 import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { initialState } from '../shared/fixtures.ts';
-import type { State, PaperOrder, PaperAudit, BrokerOrder } from '../shared/model.ts';
+import type {
+  State,
+  PaperOrder,
+  PaperAudit,
+  BrokerOrder,
+  DecisionQuoteSource,
+  DecisionQuoteUnavailableReason,
+} from '../shared/model.ts';
 import type { Experiment } from '../shared/backtest.ts';
 import { paperEvent, presentEvent } from './events.ts';
 import { record } from './engine.ts';
@@ -50,6 +58,58 @@ export interface AutopilotRangeReconcileMeta {
   readonly rangeQueryFailed: boolean;
   readonly hasInconsistentHistoricalRows: boolean;
 }
+
+/** 정규화 체결 원장(`broker_executions`) 단건 스냅샷 레코드. */
+export interface BrokerExecutionRecord {
+  readonly id: number;
+  readonly accountFingerprint: string;
+  readonly requestId: string | null;
+  readonly tradeDate: string;
+  readonly organization: string;
+  readonly brokerId: string;
+  readonly originalBrokerId: string | null;
+  readonly code: string;
+  readonly side: 'buy' | 'sell';
+  readonly assetKind: 'stock' | 'etf' | 'unknown';
+  readonly orderType: 'limit' | 'market';
+  readonly orderPrice: number;
+  readonly cumFilledQty: number;
+  readonly deltaFilledQty: number;
+  readonly cumFilledAmtWon: number;
+  readonly deltaFilledAmtWon: number;
+  readonly derivedAvgPrice: number;
+  readonly priceSource: string;
+  readonly cumEstimatedFeeWon: number;
+  readonly deltaEstimatedFeeWon: number;
+  readonly cumEstimatedTaxWon: number;
+  readonly deltaEstimatedTaxWon: number;
+  readonly costSource: string;
+  readonly decisionQuotePrice: number | null;
+  readonly decisionQuoteSource: DecisionQuoteSource | null;
+  readonly decisionQuoteUnavailableReason: DecisionQuoteUnavailableReason | null;
+  readonly strategyId: string | null;
+  readonly signalSource: string | null;
+  readonly observedAt: string;
+}
+
+export type BrokerExecutionContradictionCode =
+  | 'CUM_QTY_DECREASED'
+  | 'CUM_AMT_DECREASED'
+  | 'CUM_AMT_MISMATCH_AT_SAME_QTY'
+  | 'NON_POSITIVE_DELTA_AMT'
+  | 'MISSING_CUM_AMT_ON_INCREMENT';
+
+export type BrokerExecutionReconcileResult =
+  | { status: 'recorded'; record: BrokerExecutionRecord }
+  | { status: 'idempotent'; latest: BrokerExecutionRecord }
+  | { status: 'skipped_unfilled' }
+  | { status: 'skipped_no_amount' }
+  | { status: 'skipped_inconsistent_broker_row' }
+  | {
+      status: 'contradiction';
+      reasonCode: BrokerExecutionContradictionCode;
+      detail: string;
+    };
 const SETTLED_PAPER_STATUSES = new Set<PaperOrder['status']>(['filled', 'cancelled', 'rejected']);
 
 /**
@@ -142,6 +202,49 @@ export class Store {
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_event_read (id TEXT PRIMARY KEY);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_audit (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS paper_audit_request ON paper_audit(request_id);');
     this.db.exec('CREATE TABLE IF NOT EXISTS paper_contradiction_guard (request_id TEXT PRIMARY KEY, signature TEXT NOT NULL, updated_at TEXT NOT NULL);');
+    this.db.exec(`CREATE TABLE IF NOT EXISTS broker_executions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_fingerprint TEXT NOT NULL,
+        request_id TEXT,
+        trade_date TEXT NOT NULL,
+        organization TEXT NOT NULL DEFAULT '',
+        broker_id TEXT NOT NULL,
+        original_broker_id TEXT,
+        code TEXT NOT NULL,
+        side TEXT NOT NULL CHECK(side IN ('buy', 'sell')),
+        asset_kind TEXT NOT NULL CHECK(asset_kind IN ('stock', 'etf', 'unknown')),
+        order_type TEXT NOT NULL CHECK(order_type IN ('limit', 'market')),
+        order_price INTEGER NOT NULL,
+        cum_filled_qty INTEGER NOT NULL CHECK(cum_filled_qty > 0),
+        delta_filled_qty INTEGER NOT NULL CHECK(delta_filled_qty > 0),
+        cum_filled_amt_won INTEGER NOT NULL CHECK(cum_filled_amt_won > 0),
+        delta_filled_amt_won INTEGER NOT NULL CHECK(delta_filled_amt_won > 0),
+        derived_avg_price REAL NOT NULL,
+        price_source TEXT NOT NULL DEFAULT 'derived_avg',
+        cum_estimated_fee_won INTEGER NOT NULL CHECK(cum_estimated_fee_won >= 0),
+        delta_estimated_fee_won INTEGER NOT NULL CHECK(delta_estimated_fee_won >= 0),
+        cum_estimated_tax_won INTEGER NOT NULL CHECK(cum_estimated_tax_won >= 0),
+        delta_estimated_tax_won INTEGER NOT NULL CHECK(delta_estimated_tax_won >= 0),
+        cost_source TEXT NOT NULL DEFAULT 'estimated',
+        decision_quote_price INTEGER,
+        decision_quote_source TEXT,
+        decision_quote_unavailable_reason TEXT,
+        strategy_id TEXT,
+        signal_source TEXT,
+        observed_at TEXT NOT NULL,
+        UNIQUE(account_fingerprint, trade_date, organization, broker_id, cum_filled_qty)
+      );
+      CREATE INDEX IF NOT EXISTS idx_broker_executions_request_id ON broker_executions(request_id);
+      CREATE INDEX IF NOT EXISTS idx_broker_executions_account_date_code ON broker_executions(account_fingerprint, trade_date, code);
+      CREATE TABLE IF NOT EXISTS broker_execution_buy_halt (
+        account_fingerprint TEXT PRIMARY KEY,
+        locked INTEGER NOT NULL DEFAULT 1 CHECK(locked IN (0, 1)),
+        reason TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        broker_id TEXT NOT NULL,
+        request_id TEXT,
+        locked_at TEXT NOT NULL
+      );`);
     this.db.exec('CREATE TABLE IF NOT EXISTS market_master (exchange TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS market_instruments (code TEXT PRIMARY KEY, exchange TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS daily_bars (run_id TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run_id,date));');
     this.db.exec(`CREATE TABLE IF NOT EXISTS morning_reports (id TEXT PRIMARY KEY, account TEXT NOT NULL, day TEXT NOT NULL, body TEXT NOT NULL, approved TEXT);
       CREATE UNIQUE INDEX IF NOT EXISTS morning_approved ON morning_reports(account,day) WHERE approved IS NOT NULL;
@@ -750,13 +853,11 @@ export class Store {
   }
   recordOrderChecks(checks: { id: string; at: string }[]) {
     if (!checks.length) return;
-    const put = this.db.prepare(`INSERT INTO paper_order_checks VALUES (?,?)
-      ON CONFLICT(request_id) DO UPDATE SET observed_at = max(observed_at, excluded.observed_at)`);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.runInImmediateTx(() => {
+      const put = this.db.prepare(`INSERT INTO paper_order_checks VALUES (?,?)
+        ON CONFLICT(request_id) DO UPDATE SET observed_at = max(observed_at, excluded.observed_at)`);
       for (const check of checks) put.run(check.id, check.at);
-      this.db.exec('COMMIT');
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    });
   }
   displayPaperOrders() { return displayOrders(this.db); }
   pinnedRuns() {
@@ -1156,8 +1257,7 @@ export class Store {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   savePaper(order: PaperOrder, audit?: Omit<PaperAudit, 'id' | 'at' | 'requestId' | 'after'>, contract?: StrategyContract, checkReservation?: () => void, marketAmount?: number) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.runInImmediateTx(() => {
       if (this.db.prepare('SELECT 1 FROM paper_orders_archive WHERE request_id=?').get(order.requestId)) {
         throw new Error('이미 아카이브된 주문 요청 ID는 수정하거나 재전송할 수 없습니다.');
       }
@@ -1209,9 +1309,7 @@ export class Store {
         this.db.prepare('UPDATE paper_orders SET body=? WHERE request_id=?').run(JSON.stringify(order), order.requestId);
       }
       if (audit) this.appendPaperAudit({ ...audit, requestId: order.requestId, after: order.status });
-      this.db.exec('COMMIT');
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    finally { this.flushPendingRotationWarnings(); }
+    });
   }
   /**
    * 활성 원장(`paper_orders`) 또는 회전 아카이브(`paper_orders_archive`)에 저장된 종결 주문에 대해,
@@ -1363,7 +1461,11 @@ export class Store {
     }
     return paperAutopilotPolicySchema.parse(salvaged);
   }
-  private runInImmediateTx<T>(fn: () => T): T {
+  /**
+   * 단일 SQLite `BEGIN IMMEDIATE` 트랜잭션(이미 트랜잭션 진행 중일 때는 중첩 `SAVEPOINT`) 안에서 작업을 원자적으로 실행한다.
+   * 중첩 실행 중 예외가 발생하면 `SAVEPOINT`를 롤백한 뒤 예외를 재전파하여 최외곽 트랜잭션 전체가 원자적으로 롤백되게 보장한다.
+   */
+  runInImmediateTx<T>(fn: () => T): T {
     if (this.db.isTransaction) {
       const sp = `sp_autopilot_${randomUUID().replaceAll('-', '')}`;
       this.db.exec(`SAVEPOINT ${sp}`);
@@ -3340,28 +3442,508 @@ export class Store {
       throw error;
     }
   }
+  /**
+   * 로컬 종목 마스터(`market_instruments` → `market_removed` → 워크스페이스 기본 `instruments`)에서
+   * 동기적으로 주식(`'stock'`) 대 ETF·ETN(`'etf'`) 과세 구분을 판별한다.
+   * 로컬 마스터 어디에서도 식별되지 않으면 `'unknown'`을 반환한다(세금 계산 시 보수적 주식 세율 적용).
+   */
+  resolveInstrumentAssetKind(code: string): 'stock' | 'etf' | 'unknown' {
+    const cleanCode = code.trim().toUpperCase();
+    if (!cleanCode) return 'unknown';
+
+    const parseMasterBody = (rawBody: unknown): 'stock' | 'etf' | null => {
+      if (typeof rawBody !== 'string' || !rawBody) return null;
+      try {
+        const parsed = JSON.parse(rawBody) as { kind?: unknown; group?: unknown };
+        if (parsed.kind === 'etf' || parsed.group === 'EF') return 'etf';
+        if (parsed.kind === 'stock') return 'stock';
+      } catch {
+        // 손상된 마스터 행은 무시하고 폴백 탐색 계속
+      }
+      return null;
+    };
+
+    const masterRow = this.db
+      .prepare('SELECT body FROM market_instruments WHERE code = ?')
+      .get(cleanCode) as { body?: unknown } | undefined;
+    const fromMaster = parseMasterBody(masterRow?.body);
+    if (fromMaster) return fromMaster;
+
+    const removedRow = this.db
+      .prepare('SELECT body FROM market_removed WHERE code = ?')
+      .get(cleanCode) as { body?: unknown } | undefined;
+    const fromRemoved = parseMasterBody(removedRow?.body);
+    if (fromRemoved) return fromRemoved;
+
+    const wsRow = this.db.prepare('SELECT body FROM workspace WHERE id = 1').get() as
+      | { body?: unknown }
+      | undefined;
+    if (typeof wsRow?.body === 'string') {
+      try {
+        const state = JSON.parse(wsRow.body) as Partial<State>;
+        const inst = state.instruments?.find((i) => i.code === cleanCode);
+        if (inst?.market === 'ETF') return 'etf';
+        if (inst?.market === 'KOSPI' || inst?.market === 'KOSDAQ') return 'stock';
+      } catch {
+        // 워크스페이스 파싱 실패 무시
+      }
+    }
+
+    return 'unknown';
+  }
+
+  private inferOrderSignalSourceInTx(requestId: string, strategyId?: string | null): string {
+    if (strategyId) return 'strategy';
+    if (this.db.prepare('SELECT 1 FROM autopilot_claims WHERE request_id = ? LIMIT 1').get(requestId)) {
+      return 'autopilot';
+    }
+    if (
+      this.db.prepare('SELECT 1 FROM morning_claim WHERE request = ? LIMIT 1').get(requestId) ||
+      this.db.prepare('SELECT 1 FROM morning_signals WHERE request = ? LIMIT 1').get(requestId)
+    ) {
+      return 'morning';
+    }
+    return 'manual';
+  }
+
+  private mapBrokerExecutionRow(raw: Record<string, unknown>): BrokerExecutionRecord {
+    return {
+      id: Number(raw.id),
+      accountFingerprint: String(raw.account_fingerprint),
+      requestId: typeof raw.request_id === 'string' ? raw.request_id : null,
+      tradeDate: String(raw.trade_date),
+      organization: String(raw.organization ?? ''),
+      brokerId: String(raw.broker_id),
+      originalBrokerId: typeof raw.original_broker_id === 'string' ? raw.original_broker_id : null,
+      code: String(raw.code),
+      side: raw.side === 'sell' ? 'sell' : 'buy',
+      assetKind:
+        raw.asset_kind === 'etf'
+          ? 'etf'
+          : raw.asset_kind === 'stock'
+            ? 'stock'
+            : 'unknown',
+      orderType: raw.order_type === 'market' ? 'market' : 'limit',
+      orderPrice: Number(raw.order_price),
+      cumFilledQty: Number(raw.cum_filled_qty),
+      deltaFilledQty: Number(raw.delta_filled_qty),
+      cumFilledAmtWon: Number(raw.cum_filled_amt_won),
+      deltaFilledAmtWon: Number(raw.delta_filled_amt_won),
+      derivedAvgPrice: Number(raw.derived_avg_price),
+      priceSource: String(raw.price_source ?? 'derived_avg'),
+      cumEstimatedFeeWon: Number(raw.cum_estimated_fee_won),
+      deltaEstimatedFeeWon: Number(raw.delta_estimated_fee_won),
+      cumEstimatedTaxWon: Number(raw.cum_estimated_tax_won),
+      deltaEstimatedTaxWon: Number(raw.delta_estimated_tax_won),
+      costSource: String(raw.cost_source ?? 'estimated'),
+      decisionQuotePrice:
+        typeof raw.decision_quote_price === 'number' && Number.isSafeInteger(raw.decision_quote_price)
+          ? raw.decision_quote_price
+          : null,
+      decisionQuoteSource:
+        raw.decision_quote_source === 'orderbook_ask1' ||
+        raw.decision_quote_source === 'orderbook_bid1' ||
+        raw.decision_quote_source === 'quote_last'
+          ? raw.decision_quote_source
+          : null,
+      decisionQuoteUnavailableReason:
+        raw.decision_quote_unavailable_reason === 'MANUAL_ORDER' ||
+        raw.decision_quote_unavailable_reason === 'EXTERNAL_ORDER' ||
+        raw.decision_quote_unavailable_reason === 'PRE_OPEN_OR_AUCTION' ||
+        raw.decision_quote_unavailable_reason === 'ORDERBOOK_EMPTY' ||
+        raw.decision_quote_unavailable_reason === 'LEGACY_ORDER'
+          ? raw.decision_quote_unavailable_reason
+          : null,
+      strategyId: typeof raw.strategy_id === 'string' ? raw.strategy_id : null,
+      signalSource: typeof raw.signal_source === 'string' ? raw.signal_source : null,
+      observedAt: String(raw.observed_at),
+    };
+  }
+
+  /**
+   * 지정 계좌(생략 시 전체)의 정규화 체결 원장(`broker_executions`) 행들을 조회한다.
+   */
+  brokerExecutions(accountFingerprint?: string): BrokerExecutionRecord[] {
+    const rows =
+      accountFingerprint !== undefined
+        ? (this.db
+            .prepare(
+              'SELECT * FROM broker_executions WHERE account_fingerprint = ? ORDER BY trade_date ASC, id ASC',
+            )
+            .all(accountFingerprint) as Record<string, unknown>[])
+        : (this.db
+            .prepare('SELECT * FROM broker_executions ORDER BY trade_date ASC, id ASC')
+            .all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapBrokerExecutionRow(r));
+  }
+
+  /**
+   * 로컬 주문(`requestId`)에 귀속된 `broker_executions` 행 중 최종 누적 스냅샷(`cum_filled_qty` 최댓값)을 반환한다.
+   * 행이 존재하지 않으면 `null`을 반환한다.
+   */
+  latestBrokerExecutionForOrder(requestId: string): BrokerExecutionRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM broker_executions WHERE request_id = ? ORDER BY cum_filled_qty DESC, id DESC LIMIT 1',
+      )
+      .get(requestId) as Record<string, unknown> | undefined;
+    return row ? this.mapBrokerExecutionRow(row) : null;
+  }
+
+  /**
+   * 체결 원장 누적·차분 모순(`reconcile_contradiction`) 감지 시 계좌 신규 매수 Fail-Closed 플래그를 영속 잠금한다.
+   */
+  latchExecutionContradictionBuyHaltInTx(params: {
+    accountFingerprint: string;
+    reason: string;
+    tradeDate: string;
+    brokerId: string;
+    requestId?: string | null;
+    nowIso: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO broker_execution_buy_halt
+         (account_fingerprint, locked, reason, trade_date, broker_id, request_id, locked_at)
+         VALUES (?, 1, ?, ?, ?, ?, ?)
+         ON CONFLICT(account_fingerprint) DO UPDATE SET
+           locked = 1,
+           reason = excluded.reason,
+           trade_date = excluded.trade_date,
+           broker_id = excluded.broker_id,
+           request_id = COALESCE(excluded.request_id, broker_execution_buy_halt.request_id),
+           locked_at = excluded.locked_at`,
+      )
+      .run(
+        params.accountFingerprint,
+        params.reason,
+        params.tradeDate,
+        params.brokerId,
+        params.requestId ?? null,
+        params.nowIso,
+      );
+  }
+
+  /**
+   * 해당 계좌에 체결 원장 누적·차분 모순으로 인한 신규 매수 Fail-Closed 잠금이 걸려 있는지 확인한다.
+   */
+  isExecutionContradictionBuyHalted(accountFingerprint: string): boolean {
+    const row = this.db
+      .prepare('SELECT locked FROM broker_execution_buy_halt WHERE account_fingerprint = ?')
+      .get(accountFingerprint) as { locked?: unknown } | undefined;
+    return Boolean(row && Number(row.locked) === 1);
+  }
+
+  /**
+   * 체결 원장 모순으로 인한 계좌 신규 매수 차단 상세 정보를 조회한다.
+   */
+  executionContradictionBuyHalt(
+    accountFingerprint: string,
+  ): { locked: boolean; reason: string; tradeDate: string; brokerId: string; lockedAt: string } | null {
+    const row = this.db
+      .prepare('SELECT * FROM broker_execution_buy_halt WHERE account_fingerprint = ?')
+      .get(accountFingerprint) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      locked: Number(row.locked) === 1,
+      reason: String(row.reason ?? ''),
+      tradeDate: String(row.trade_date ?? ''),
+      brokerId: String(row.broker_id ?? ''),
+      lockedAt: String(row.locked_at ?? ''),
+    };
+  }
+
+  /**
+   * 브로커 주문 스냅샷(`row`)을 정규화 체결 원장(`broker_executions`)의 누적·차분 불변식에 따라 검증하고 기록한다.
+   * - 단순 `INSERT OR IGNORE`를 사용하지 않고 직전 누적 수량·금액·수수료·세금과 엄격히 대조한다.
+   * - 동일 `cum_filled_qty`에서 `cum_filled_amt_won` 일치 시 멱등 무시, 불일치 시 모순(`contradiction`)을 반환한다.
+   * - 누적 수량 감소, 누적 금액 감소, `delta_qty > 0`인데 `delta_amt <= 0`인 경우 기록을 차단하고 모순(`contradiction`)을 반환한다.
+   * - 부분체결 반올림 누적 오차를 막기 위해 수수료·매도세를 누적 추정액 차분으로 산출한다.
+   * - 배포 당일 기존 체결 주문이 처음 관측될 때는 중복 차분 없이 단일 기준선 행(`cum_filled_qty = row.filled`)으로 정규화한다.
+   */
+  reconcileBrokerExecutionInTx(params: {
+    accountFingerprint: string;
+    local?: PaperOrder;
+    row: BrokerOrder;
+    observedAt: string;
+  }): BrokerExecutionReconcileResult {
+    const runBody = (): BrokerExecutionReconcileResult => {
+      const { accountFingerprint, local, row, observedAt } = params;
+      const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+      const normOrg = normId(row.organization ?? '');
+      const normBrk = normId(row.brokerId);
+      const normOrigBrk =
+        row.originalBrokerId && row.originalBrokerId.trim().length > 0
+          ? normId(row.originalBrokerId)
+          : null;
+
+      const rawExisting = this.db
+        .prepare(
+          `SELECT * FROM broker_executions
+           WHERE account_fingerprint = ? AND trade_date = ? AND organization = ? AND broker_id = ?
+           ORDER BY cum_filled_qty ASC, id ASC`,
+        )
+        .all(accountFingerprint, row.date, normOrg, normBrk) as Record<string, unknown>[];
+      const existingRows = rawExisting.map((r) => this.mapBrokerExecutionRow(r));
+      const latestRow = existingRows.at(-1);
+
+      if (row.quantityInconsistent === true) {
+        return { status: 'skipped_inconsistent_broker_row' };
+      }
+
+      // 불변식 #3-a: 직전 최고 cum_filled_qty 대비 누적 수량 감소 시 즉시 모순 차단
+      if (latestRow !== undefined && row.filled < latestRow.cumFilledQty) {
+        return {
+          status: 'contradiction',
+          reasonCode: 'CUM_QTY_DECREASED',
+          detail: `브로커 체결 누적 수량 감소 모순 감지(${row.code} #${normBrk}: 기존 ${latestRow.cumFilledQty}주 → 응답 ${row.filled}주)`,
+        };
+      }
+
+      // 불변식 #1: cum_filled_qty <= 0인 미체결 행은 기록하지 않음
+      if (!Number.isSafeInteger(row.filled) || row.filled <= 0) {
+        return { status: 'skipped_unfilled' };
+      }
+
+      // KIS 응답에 tot_ccld_amt="0"이 명시된 경우: delta_qty > 0인데 delta_amt <= 0 모순!
+      if (row.fillAmountProvidedZero === true) {
+        return {
+          status: 'contradiction',
+          reasonCode: 'NON_POSITIVE_DELTA_AMT',
+          detail: `브로커 체결 수량(${row.filled}주) 대비 누적 체결금액이 0원으로 응답되어 모순 차단했습니다(${row.code} #${normBrk}).`,
+        };
+      }
+
+      const resolveAttribution = () => {
+        if (!local) {
+          return {
+            requestId: null as string | null,
+            decisionQuotePrice: null as number | null,
+            decisionQuoteSource: null as DecisionQuoteSource | null,
+            decisionQuoteUnavailableReason: 'EXTERNAL_ORDER' as DecisionQuoteUnavailableReason,
+            strategyId: null as string | null,
+            signalSource: 'external',
+          };
+        }
+        const hasValidDecisionPrice =
+          typeof local.decisionQuotePrice === 'number' &&
+          Number.isSafeInteger(local.decisionQuotePrice) &&
+          local.decisionQuotePrice > 0;
+        const strategyId = local.strategy?.id ?? null;
+        const signalSource =
+          local.signalSource ?? this.inferOrderSignalSourceInTx(local.requestId, strategyId);
+        return {
+          requestId: local.requestId,
+          decisionQuotePrice: hasValidDecisionPrice ? local.decisionQuotePrice! : null,
+          decisionQuoteSource: hasValidDecisionPrice
+            ? (local.decisionQuoteSource ??
+              (row.side === 'buy' ? 'orderbook_ask1' : 'orderbook_bid1'))
+            : null,
+          decisionQuoteUnavailableReason: hasValidDecisionPrice
+            ? null
+            : (local.decisionQuoteUnavailableReason ?? 'LEGACY_ORDER'),
+          strategyId,
+          signalSource,
+        };
+      };
+
+      const backfillOrphanAttributionIfNeeded = () => {
+        if (!local || !existingRows.some((r) => r.requestId === null)) return;
+        const attr = resolveAttribution();
+        this.db
+          .prepare(
+            `UPDATE broker_executions
+             SET request_id = ?,
+                 decision_quote_price = ?,
+                 decision_quote_source = ?,
+                 decision_quote_unavailable_reason = ?,
+                 strategy_id = ?,
+                 signal_source = ?
+             WHERE account_fingerprint = ? AND trade_date = ? AND organization = ? AND broker_id = ?
+               AND request_id IS NULL`,
+          )
+          .run(
+            attr.requestId,
+            attr.decisionQuotePrice,
+            attr.decisionQuoteSource,
+            attr.decisionQuoteUnavailableReason,
+            attr.strategyId,
+            attr.signalSource,
+            accountFingerprint,
+            row.date,
+            normOrg,
+            normBrk,
+          );
+      };
+
+      const candidateAmt =
+        typeof row.fillAmount === 'number' &&
+        Number.isSafeInteger(row.fillAmount) &&
+        row.fillAmount > 0
+          ? row.fillAmount
+          : latestRow === undefined &&
+              local !== undefined &&
+              local.filled === row.filled &&
+              typeof local.fillAmount === 'number' &&
+              Number.isSafeInteger(local.fillAmount) &&
+              local.fillAmount > 0
+            ? local.fillAmount
+            : undefined;
+
+      if (candidateAmt === undefined) {
+        if (latestRow === undefined) {
+          return { status: 'skipped_no_amount' };
+        }
+        if (row.filled === latestRow.cumFilledQty) {
+          backfillOrphanAttributionIfNeeded();
+          return { status: 'idempotent', latest: latestRow };
+        }
+        return {
+          status: 'contradiction',
+          reasonCode: 'MISSING_CUM_AMT_ON_INCREMENT',
+          detail: `브로커 추가 체결(${latestRow.cumFilledQty}주 → ${row.filled}주)에 누적 체결금액(tot_ccld_amt)이 누락되어 기록을 차단했습니다(${row.code} #${normBrk}).`,
+        };
+      }
+
+      // 불변식 #2: 동일 cum_filled_qty 스냅샷이 이미 존재할 때 금액 일치 시 멱등 무시, 불일치 시 모순 차단
+      const exactRow = existingRows.find((r) => r.cumFilledQty === row.filled);
+      if (exactRow !== undefined) {
+        if (exactRow.cumFilledAmtWon !== candidateAmt) {
+          return {
+            status: 'contradiction',
+            reasonCode: 'CUM_AMT_MISMATCH_AT_SAME_QTY',
+            detail: `동일 누적 체결수량(${row.filled}주)에 서로 다른 누적 체결금액(기존 ${exactRow.cumFilledAmtWon.toLocaleString('ko-KR')}원 ≠ 응답 ${candidateAmt.toLocaleString('ko-KR')}원)이 관측되어 차단했습니다(${row.code} #${normBrk}).`,
+          };
+        }
+        backfillOrphanAttributionIfNeeded();
+        return { status: 'idempotent', latest: exactRow };
+      }
+
+      // 불변식 #3-b: 직전 최고 스냅샷 대비 누적 금액 감소 또는 delta_qty > 0인데 delta_amt <= 0이면 즉시 차단
+      if (latestRow !== undefined) {
+        if (candidateAmt < latestRow.cumFilledAmtWon) {
+          return {
+            status: 'contradiction',
+            reasonCode: 'CUM_AMT_DECREASED',
+            detail: `브로커 누적 체결금액 감소 모순 감지(${row.code} #${normBrk}: 기존 ${latestRow.cumFilledAmtWon.toLocaleString('ko-KR')}원 → 응답 ${candidateAmt.toLocaleString('ko-KR')}원)`,
+          };
+        }
+        const deltaCheck = candidateAmt - latestRow.cumFilledAmtWon;
+        if (deltaCheck <= 0) {
+          return {
+            status: 'contradiction',
+            reasonCode: 'NON_POSITIVE_DELTA_AMT',
+            detail: `브로커 체결수량 증가(${latestRow.cumFilledQty}주 → ${row.filled}주)에도 체결금액 증분이 0원 이하(${deltaCheck}원)여서 차단했습니다(${row.code} #${normBrk}).`,
+          };
+        }
+      }
+
+      backfillOrphanAttributionIfNeeded();
+
+      // 불변식 #4 & #5: 부분체결 누적 추정비용 차분 무오차 산출 및 당일 기준선 정규화
+      const prevCumQty = latestRow ? latestRow.cumFilledQty : 0;
+      const prevCumAmt = latestRow ? latestRow.cumFilledAmtWon : 0;
+      const prevCumFee = latestRow ? latestRow.cumEstimatedFeeWon : 0;
+      const prevCumTax = latestRow ? latestRow.cumEstimatedTaxWon : 0;
+
+      const deltaFilledQty = row.filled - prevCumQty;
+      const deltaFilledAmtWon = candidateAmt - prevCumAmt;
+      const derivedAvgPrice = candidateAmt / row.filled;
+
+      const assetKind = this.resolveInstrumentAssetKind(row.code);
+      const cumEstimatedFeeWon = calcDemoFee(candidateAmt);
+      const deltaEstimatedFeeWon = cumEstimatedFeeWon - prevCumFee;
+      const cumEstimatedTaxWon =
+        row.side === 'sell'
+          ? calcKrStockTax(candidateAmt, assetKind === 'etf' ? 'ETF' : 'KOSPI')
+          : 0;
+      const deltaEstimatedTaxWon = cumEstimatedTaxWon - prevCumTax;
+
+      const orderType: 'limit' | 'market' =
+        (row.orderType ?? local?.orderType) === 'market' ? 'market' : 'limit';
+      const orderPrice = Number.isSafeInteger(row.price) ? row.price : (local?.price ?? 0);
+      const attr = resolveAttribution();
+
+      const insertRes = this.db
+        .prepare(
+          `INSERT INTO broker_executions (
+             account_fingerprint, request_id, trade_date, organization, broker_id, original_broker_id,
+             code, side, asset_kind, order_type, order_price,
+             cum_filled_qty, delta_filled_qty, cum_filled_amt_won, delta_filled_amt_won,
+             derived_avg_price, price_source,
+             cum_estimated_fee_won, delta_estimated_fee_won,
+             cum_estimated_tax_won, delta_estimated_tax_won, cost_source,
+             decision_quote_price, decision_quote_source, decision_quote_unavailable_reason,
+             strategy_id, signal_source, observed_at
+           ) VALUES (
+             ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, 'derived_avg',
+             ?, ?,
+             ?, ?, 'estimated',
+             ?, ?, ?,
+             ?, ?, ?
+           )`,
+        )
+        .run(
+          accountFingerprint,
+          attr.requestId,
+          row.date,
+          normOrg,
+          normBrk,
+          normOrigBrk,
+          row.code,
+          row.side,
+          assetKind,
+          orderType,
+          orderPrice,
+          row.filled,
+          deltaFilledQty,
+          candidateAmt,
+          deltaFilledAmtWon,
+          derivedAvgPrice,
+          cumEstimatedFeeWon,
+          deltaEstimatedFeeWon,
+          cumEstimatedTaxWon,
+          deltaEstimatedTaxWon,
+          attr.decisionQuotePrice,
+          attr.decisionQuoteSource,
+          attr.decisionQuoteUnavailableReason,
+          attr.strategyId,
+          attr.signalSource,
+          observedAt,
+        );
+
+      const insertedRow = this.db
+        .prepare('SELECT * FROM broker_executions WHERE id = ?')
+        .get(Number(insertRes.lastInsertRowid)) as Record<string, unknown>;
+      return {
+        status: 'recorded',
+        record: this.mapBrokerExecutionRow(insertedRow),
+      };
+    };
+
+    return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
   read(): State {
     this.flushPendingRotationWarnings();
     const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
     return JSON.parse(row!.body as string) as State;
   }
   update<T>(fn: (state: State) => T): T {
-    this.flushPendingRotationWarnings();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    if (!this.db.isTransaction) {
+      this.flushPendingRotationWarnings();
+    }
+    return this.runInImmediateTx(() => {
       const row = this.db.prepare('SELECT body FROM workspace WHERE id=1').get();
       const state = JSON.parse(row!.body as string) as State;
       const result = fn(state);
       state.revision += 1;
       this.db.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(state));
-      this.db.exec('COMMIT');
       return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    } finally {
-      this.flushPendingRotationWarnings();
-    }
+    });
   }
   /**
    * 현재 SQLite 연결의 `PRAGMA busy_timeout`(밀리초)을 설정한다.

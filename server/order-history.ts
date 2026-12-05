@@ -74,6 +74,7 @@ function hasTableColumns(
     | 'paper_orders_archive'
     | 'paper_order_checks'
     | 'paper_audit'
+    | 'broker_executions'
     | 'morning_claim'
     | 'morning_signals'
     | 'autopilot_claims',
@@ -174,6 +175,29 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
     : db.prepare(`SELECT o.body, ${recorded} AS checked FROM paper_orders o ORDER BY o.rowid DESC`).all();
   if (rows.length === 0) return [];
 
+  const hasBrokerExecutions = hasTableColumns(db, 'broker_executions', [
+    'id',
+    'request_id',
+    'trade_date',
+    'organization',
+    'broker_id',
+    'code',
+    'side',
+    'order_type',
+    'order_price',
+    'cum_filled_qty',
+    'cum_filled_amt_won',
+    'observed_at',
+  ]);
+  const selectLatestExecution = hasBrokerExecutions
+    ? db.prepare(
+        `SELECT organization, broker_id, trade_date, code, side, order_type, order_price, cum_filled_qty, cum_filled_amt_won, observed_at
+         FROM broker_executions
+         WHERE request_id = ?
+         ORDER BY cum_filled_qty DESC, id DESC
+         LIMIT 1`,
+      )
+    : undefined;
   const hasAudit = hasTableColumns(db, 'paper_audit', ['request_id', 'body']);
   const selectAudits = hasAudit
     ? db.prepare('SELECT body FROM paper_audit WHERE request_id = ? ORDER BY rowid DESC')
@@ -188,7 +212,7 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
     }
     const {
       fillAmount: _fa,
-      confirmedCancelQty: _cc,
+      confirmedCancelQty: rawConfirmedCancelQty,
       executionObservedAt: _eo,
       instrumentName: _in,
       origin: _or,
@@ -222,7 +246,79 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
       | { fillAmount?: number; confirmedCancelQty?: number; executionObservedAt: string }
       | undefined;
 
+    let hasBrokerExecutionRow = false;
     if (
+      selectLatestExecution &&
+      typeof sanitizedOrder.requestId === 'string' &&
+      sanitizedOrder.requestId.length > 0
+    ) {
+      let rawExecRow: Record<string, unknown> | undefined;
+      try {
+        rawExecRow = selectLatestExecution.get(sanitizedOrder.requestId) as
+          | Record<string, unknown>
+          | undefined;
+      } catch {
+        rawExecRow = undefined;
+      }
+      if (rawExecRow !== undefined) {
+        // Phase 1A-1a: broker_executions에 행이 존재하는 주문은 broker_executions를 단일 조회원으로 사용하며 paper_audit 역스캔과 혼합하지 않는다.
+        hasBrokerExecutionRow = true;
+        const execObsMs = milliseconds(rawExecRow.observed_at);
+        if (rawExecRow.trade_date === sanitizedOrder.tradeDate && Number.isFinite(execObsMs)) {
+          legacyMs = Math.max(legacyMs, execObsMs);
+        }
+        if (canExtractExecution && Number.isFinite(execObsMs)) {
+          const targetBrokerId = normalizeOrderId(rawBrokerId);
+          const targetOrg = isValidKisOrganization(rawOrganization)
+            ? normalizeOrderId(rawOrganization)
+            : undefined;
+          const targetOrderType = sanitizedOrder.orderType ?? 'limit';
+          const execOrg = rawExecRow.organization;
+          const orgMatches =
+            targetOrg === undefined
+              ? execOrg === '' || isValidKisOrganization(execOrg)
+              : isValidKisOrganization(execOrg) && normalizeOrderId(execOrg) === targetOrg;
+          const safeRejectedQty =
+            typeof sanitizedOrder.rejectedQty === 'number' &&
+            Number.isSafeInteger(sanitizedOrder.rejectedQty) &&
+            sanitizedOrder.rejectedQty >= 0
+              ? sanitizedOrder.rejectedQty
+              : 0;
+          const confirmedCancelQty =
+            typeof rawConfirmedCancelQty === 'number' &&
+            Number.isSafeInteger(rawConfirmedCancelQty) &&
+            rawConfirmedCancelQty >= 0 &&
+            sanitizedOrder.filled + rawConfirmedCancelQty + safeRejectedQty + sanitizedOrder.remaining ===
+              sanitizedOrder.qty
+              ? rawConfirmedCancelQty
+              : undefined;
+
+          if (
+            orgMatches &&
+            rawExecRow.trade_date === sanitizedOrder.tradeDate &&
+            rawExecRow.code === sanitizedOrder.code &&
+            rawExecRow.side === sanitizedOrder.side &&
+            rawExecRow.order_type === targetOrderType &&
+            rawExecRow.order_price === sanitizedOrder.price &&
+            peekNormalizedBrokerId(rawExecRow.broker_id) === targetBrokerId &&
+            rawExecRow.cum_filled_qty === sanitizedOrder.filled &&
+            sanitizedOrder.filled > 0 &&
+            typeof rawExecRow.cum_filled_amt_won === 'number' &&
+            Number.isSafeInteger(rawExecRow.cum_filled_amt_won) &&
+            rawExecRow.cum_filled_amt_won > 0
+          ) {
+            execution = {
+              fillAmount: rawExecRow.cum_filled_amt_won,
+              ...(confirmedCancelQty !== undefined ? { confirmedCancelQty } : {}),
+              executionObservedAt: new Date(execObsMs).toISOString(),
+            };
+          }
+        }
+      }
+    }
+
+    if (
+      !hasBrokerExecutionRow &&
       selectAudits &&
       typeof sanitizedOrder.requestId === 'string' &&
       typeof sanitizedOrder.tradeDate === 'string'

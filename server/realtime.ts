@@ -84,10 +84,32 @@ const initial = (): RealtimeStatus => ({ phase: 'stopped', required: false, orde
 // Reconciliation evidence carries cumulative execution amount. A limit or market
 // order's submitted price is not its fill price.
 function filledAmount(store: Store, order: PaperOrder) {
+  const normalize = (id?: string) => id?.replace(/^0+(?=\d)/, '');
+  // Phase 1A-1a: broker_executions 테이블에 행이 존재하는 주문은 최종 누적 스냅샷을 단일 원천으로 사용한다(paper_audit 역스캔 혼합 금지).
+  const execSnap = store.latestBrokerExecutionForOrder(order.requestId);
+  if (execSnap !== null) {
+    if (
+      order.brokerId &&
+      normalize(execSnap.brokerId) === normalize(order.brokerId) &&
+      (!order.organization ||
+        execSnap.organization === '' ||
+        normalize(execSnap.organization) === normalize(order.organization)) &&
+      execSnap.tradeDate === order.tradeDate &&
+      execSnap.code === order.code &&
+      execSnap.side === order.side &&
+      execSnap.orderPrice === order.price &&
+      execSnap.orderType === (order.orderType ?? 'limit') &&
+      execSnap.cumFilledQty === order.filled &&
+      execSnap.cumFilledAmtWon > 0
+    ) {
+      return execSnap.cumFilledAmtWon;
+    }
+    return undefined;
+  }
+  // broker_executions 미존재 구형 레거시 주문에 한해 기존 필드·paper_audit 폴백 유지
   if (typeof order.fillAmount === 'number' && Number.isSafeInteger(order.fillAmount) && order.fillAmount > 0) {
     return order.fillAmount;
   }
-  const normalize = (id?: string) => id?.replace(/^0+(?=\d)/, '');
   for (const audit of store.paperAudit(order.requestId).reverse()) {
     const rows = audit.evidence?.orders.filter(row => order.brokerId && normalize(row.brokerId) === normalize(order.brokerId)
       && (!order.organization || normalize(row.organization) === normalize(order.organization))

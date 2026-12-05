@@ -162,6 +162,13 @@ export const paperLedgerSchema = z.object({ minimumRun: paperRunViewSchema.optio
   executionObservedAt: z.iso.datetime().optional().catch(undefined),
   instrumentName: z.string().trim().min(1).max(100).optional().catch(undefined),
   origin: orderOriginSchema.optional().catch(undefined),
+  decisionQuotePrice: z.int().positive().optional().catch(undefined),
+  decisionQuoteSource: z.enum(['orderbook_ask1', 'orderbook_bid1', 'quote_last']).optional().catch(undefined),
+  decisionQuoteUnavailableReason: z
+    .enum(['MANUAL_ORDER', 'EXTERNAL_ORDER', 'PRE_OPEN_OR_AUCTION', 'ORDERBOOK_EMPTY', 'LEGACY_ORDER'])
+    .optional()
+    .catch(undefined),
+  signalSource: orderOriginSchema.optional().catch(undefined),
 }).refine(order => order.filled + order.remaining <= order.qty && (order.orderType === 'market' ? order.price === 0 : order.price > 0))) });
 export type PaperLedger = z.infer<typeof paperLedgerSchema>;
 export const orderHistorySchema = paperLedgerSchema.extend({

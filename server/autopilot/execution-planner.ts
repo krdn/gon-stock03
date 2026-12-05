@@ -213,6 +213,7 @@ export type PlannedExecutionResult =
       order: PaperOrderInput;
       valuationPrice: number;
       bestAsk1?: number;
+      bestBid1?: number;
       tranche: boolean;
       remainingAfterOrder: number;
       reason: string;
@@ -500,6 +501,25 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
 
   // 1) 보호 매도(손절 · ATR 추적손절): 시장가(orderType: 'market', price: 0) 기본 + 한도 초과 시 분할 청산(Tranche Sell)
   if (intent === 'protective_exit') {
+    const rawBid1 = orderbook?.bids[0];
+    const bookAgeMs = orderbook ? nowMs - Date.parse(orderbook.observedAt) : Infinity;
+    const validProtectiveBid1 =
+      orderbook !== undefined &&
+      orderbook.code === code &&
+      orderbook.expectedPrice === undefined &&
+      Number.isFinite(bookAgeMs) &&
+      bookAgeMs >= -500 &&
+      bookAgeMs <= MAX_ORDERBOOK_AGE_MS &&
+      rawBid1 !== undefined &&
+      rawBid1.level === 1 &&
+      Number.isSafeInteger(rawBid1.price) &&
+      rawBid1.price >= quote.lower &&
+      rawBid1.price <= quote.upper &&
+      Number.isSafeInteger(rawBid1.qty) &&
+      rawBid1.qty > 0
+        ? rawBid1.price
+        : undefined;
+
     const valuationPrice = quote.upper;
     if (valuationPrice <= effectiveMaxOrder) {
       const trancheQty = Math.min(sellableQty, Math.max(1, Math.floor(effectiveMaxOrder / valuationPrice)));
@@ -515,6 +535,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
           requestId: randomUUID(),
         },
         valuationPrice,
+        ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
         tranche,
         remainingAfterOrder: sellableQty - trancheQty,
         reason: tranche
@@ -537,6 +558,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
           requestId: randomUUID(),
         },
         valuationPrice: fallbackPrice,
+        ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
         tranche: sellableQty > 1,
         remainingAfterOrder: sellableQty - 1,
         reason: `보호매도 지정가 1주 분할 청산(${fallbackPrice}원 · 상한가 1회 한도 초과 폴백)`,
@@ -607,6 +629,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       requestId: randomUUID(),
     },
     valuationPrice: limitPrice,
+    ...(orderbook.expectedPrice === undefined ? { bestBid1: check.bid1.price } : {}),
     tranche,
     remainingAfterOrder: sellableQty - targetQty,
     reason: tranche

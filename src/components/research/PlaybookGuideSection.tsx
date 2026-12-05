@@ -688,7 +688,10 @@ export function PlaybookGuideSection({
                     className="sv2-status-note info"
                     data-testid="playbook-slippage-honest-notice"
                   >
-                    신호 기준가 대비 슬리피지·B군 마찰 비교: 미측정(원천 결정가 미기록)
+                    {paperFeedback.summary.slippageStatus !== 'UNAVAILABLE_NO_DECISION_REF_PRICE' &&
+                    paperFeedback.summary.realizedSlippageBps !== null
+                      ? `신호 기준가 대비 실현 슬리피지(양수=불리): ${formatFeedbackBps(paperFeedback.summary.realizedSlippageBps)} · B군 기대 반스프레드 대비 편차: ${formatFeedbackBps(paperFeedback.summary.bGroupFrictionComparisonBps)}${paperFeedback.summary.slippageStatus === 'PARTIALLY_MEASURED' ? ' (일부 구형·기준가 미기록 주문 제외 부분 측정)' : ' (수수료·매도세 추정치 별도)'}`
+                      : '신호 기준가 대비 슬리피지·B군 마찰 비교: 미측정(원천 결정가 미기록)'}
                   </div>
 
                   {paperFeedback.recentSessions.length > 0 && (
