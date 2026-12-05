@@ -5131,3 +5131,439 @@ test('38. [R4-C disarm-retry] disarm() 중 SQLITE_BUSY 발생 후 보류 재시�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// R5 증분 재감사 5건 격리 회귀 테스트 (39 ~ 43)
+// ============================================================================
+
+test('39. [R5-1 / R4-1 transfer-failure] 보호 전용에서 정식 arm 사전 검사 통과 후 무장 DB 쓰기 SQLITE_BUSY 실패 시 기존 보호 핸들·Lease 무손실 유지 및 경쟁 acquire 거절 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r5-1-transfer-fail-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const { account } = prepareArmedSessionDbForRestart({
+      dbPath,
+      leaseDir,
+      optInProtectiveResume: true,
+    });
+
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '70000',
+        prpr: '71000',
+      },
+    ];
+
+    try {
+      const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+      assert.equal(evalRes.resumed, true);
+      assert.equal(h.autopilot.snapshot().armed, true);
+      assert.equal(h.autopilot.snapshot().protectiveOnlyLatch, true);
+      assert.equal(h.autopilot.hasActiveSupervisorTimer(), true);
+      assert.equal(h.autopilot.hasOwnedAccountLease(), true);
+
+      // 정식 arm 사전 검사는 통과하고, performArmSequence 내 setAutopilotArmedState(true, ...) DB 쓰기에 SQLITE_BUSY 주입!
+      const origSetArmed = h.store.setAutopilotArmedState.bind(h.store);
+      let injectedBusyOnce = false;
+      h.store.setAutopilotArmedState = ((...args: Parameters<typeof h.store.setAutopilotArmedState>) => {
+        if (args[0] === true && !injectedBusyOnce) {
+          injectedBusyOnce = true;
+          throw new Error('SQLITE_BUSY: database is locked');
+        }
+        return origSetArmed(...args);
+      }) as typeof h.store.setAutopilotArmedState;
+
+      try {
+        await assert.rejects(
+          () =>
+            h.autopilot.arm({
+              expectedRevision: h.store.autopilotConfig().revision,
+              adoptExistingHoldings: ['005930'],
+            }),
+          (err: unknown) => err instanceof Error && /SQLITE_BUSY/i.test(err.message),
+        );
+      } finally {
+        h.store.setAutopilotArmedState = origSetArmed;
+      }
+
+      assert.equal(injectedBusyOnce, true, '무장 DB 쓰기 단계에서 SQLITE_BUSY가 주입되어야 한다');
+      const snapAfterFail = h.autopilot.snapshot();
+      assert.equal(snapAfterFail.armed, true, '보호 전용 armed=true 상태가 유지되어야 한다');
+      assert.equal(snapAfterFail.protectiveOnlyLatch, true, 'protectiveOnlyLatch=true가 유지되어야 한다');
+      assert.equal(h.autopilot.hasActiveSupervisorTimer(), true, '보호 감시 타이머가 유지되어야 한다');
+      assert.equal(h.autopilot.hasOwnedAccountLease(), true, '기존 보호 Lease 핸들이 활성 상태로 유지되어야 한다');
+
+      const leaseOnDisk = h.store.accountLease.inspect(account);
+      assert.ok(
+        leaseOnDisk !== null && leaseOnDisk.instanceId === h.store.accountLease.instanceId,
+        '디스크 Lease 레코드가 삭제되지 않고 살아 있어야 한다',
+      );
+
+      // 경쟁 인스턴스가 동일 계좌 Lease 획득 시도 -> 409 AccountLeaseConflictError 거절 필수!
+      const competitor = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: process.pid + 71_001,
+        instanceId: 'r5-1-competitor',
+        isProcessAlive: () => true,
+        now: () => INTRADAY_MS,
+      });
+      try {
+        assert.throws(
+          () => competitor.acquire(account),
+          (err: unknown) => err instanceof AccountLeaseConflictError && err.status === 409,
+          '정식 arm DB 커밋 실패 후에도 기존 보호 세션의 Lease를 경쟁 인스턴스가 획득하면 안 된다',
+        );
+      } finally {
+        competitor.close();
+      }
+    } finally {
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('40. [R5-2 / R4-2 cancel-prepared-rearm] 보호 전용에서 정식 arm 초기 refresh 도중 disarm 호출 시 미승격 임시 핸들 누수 0건 및 경쟁 acquire 성공 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r5-2-cancel-rearm-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const { account } = prepareArmedSessionDbForRestart({
+      dbPath,
+      leaseDir,
+      optInProtectiveResume: true,
+    });
+
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '70000',
+        prpr: '71000',
+      },
+    ];
+
+    try {
+      const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+      assert.equal(evalRes.resumed, true);
+      assert.equal(h.autopilot.snapshot().armed, true);
+      assert.equal(h.autopilot.snapshot().protectiveOnlyLatch, true);
+
+      // 정식 arm의 초기 refresh(kis.balance) 도중에 운영자 disarm() 호출!
+      let disarmCalledDuringRefresh = false;
+      const origBalance = h.kis.balance.bind(h.kis);
+      h.kis.balance = (async (force?: boolean) => {
+        const res = await origBalance(force);
+        if (!disarmCalledDuringRefresh) {
+          disarmCalledDuringRefresh = true;
+          const disarmSnap = h.autopilot.disarm({ reason: '초기 refresh 도중 운영자 해제' });
+          assert.equal(disarmSnap.armed, false);
+          assert.equal(h.autopilot.hasOwnedAccountLease(), false);
+        }
+        return res;
+      }) as typeof h.kis.balance;
+
+      const armOutcomeSnap = await h.autopilot.arm({
+        expectedRevision: h.store.autopilotConfig().revision,
+        adoptExistingHoldings: ['005930'],
+      });
+      assert.equal(disarmCalledDuringRefresh, true);
+      assert.equal(armOutcomeSnap.armed, false, '취소된 정식 arm은 armed=false를 반환해야 한다');
+      assert.equal(h.autopilot.snapshot().armed, false);
+      assert.equal(h.autopilot.hasOwnedAccountLease(), false, '승격 전 임시 핸들이나 활성 핸들이 남으면 안 된다');
+      assert.equal(h.store.accountLease.inspect(account), null, '디스크 Lease 행이 완전히 반환되어야 한다');
+
+      // 경쟁 인스턴스가 즉시 동일 계좌 Lease를 정상 획득할 수 있어야 한다!
+      const competitor = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: process.pid + 72_002,
+        instanceId: 'r5-2-competitor',
+        isProcessAlive: () => true,
+        now: () => INTRADAY_MS,
+      });
+      try {
+        const acquired = competitor.acquire(account);
+        assert.equal(acquired.instanceId, 'r5-2-competitor', '경쟁 인스턴스가 정상적으로 Lease를 획득해야 한다');
+      } finally {
+        competitor.close();
+      }
+    } finally {
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('41. [R5-3 / R4-3 reconcile-timeout] POST /api/kis/orders 브로커 잔고 응답 보류 중 stopAndCloseStore 타임아웃 시 release_account_lease 미실행 · leasePreserved=true · 경쟁 acquire 거절 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r5-3-reconcile-timeout-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    const account = h.kis.accountFingerprint();
+
+    const srv = makeServer(
+      h.store,
+      h.kis,
+      [0],
+      undefined,
+      {
+        config: {
+          approvalKey: 'mock-approval-key-secret',
+          htsId: 'MOCKHTS01',
+          session: { date: TRADE_DAY_ISO, open: '09:00', close: '15:30', verified: true },
+        },
+        connect: (() => new FakeRealtimeSocket()) as unknown as SocketFactory,
+        now: () => INTRADAY_MS,
+      },
+      undefined,
+      undefined,
+      undefined,
+      h.notifier,
+    );
+
+    await new Promise<void>((resolveListen) => srv.listen(0, '127.0.0.1', () => resolveListen()));
+    const addr = srv.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 서버가 계좌 Lease를 정상 점유한 상태(autopilot.arm 완료)
+    const armSnap = await srv.autopilot.arm({
+      expectedRevision: h.store.autopilotConfig().revision,
+    });
+    assert.equal(armSnap.armed, true);
+    assert.ok(h.store.accountLease.inspect(account) !== null);
+
+    // POST /api/kis/orders의 브로커 잔고 조회를 보류시켜 HTTP 인플라이트 & PaperBroker.refresh 미완료 상태 재현
+    let notifyBalanceEntered!: () => void;
+    const balanceEntered = new Promise<void>((resolveEntered) => {
+      notifyBalanceEntered = resolveEntered;
+    });
+    let releaseHungBalance!: () => void;
+    const hungBalanceGate = new Promise<void>((resolveGate) => {
+      releaseHungBalance = resolveGate;
+    });
+
+    const origBalance = h.kis.balance.bind(h.kis);
+    h.kis.balance = (async (force?: boolean) => {
+      notifyBalanceEntered();
+      await hungBalanceGate;
+      return origBalance(force);
+    }) as typeof h.kis.balance;
+
+    const inflightPost = fetch(`${baseUrl}/api/kis/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+      },
+      body: '{}',
+    }).catch(() => null);
+
+    await balanceEntered;
+
+    try {
+      const stopRes = await srv.stopAndCloseStore(90);
+      assert.equal(stopRes.ok, false, 'HTTP 대조 타임아웃 시 ok=false여야 한다');
+      assert.equal(stopRes.drained, false, 'PaperBroker/HTTP 대조 미완료 시 drained=false여야 한다');
+      assert.equal(stopRes.leasePreserved, true, '디스크 실제 Lease 보존과 일치하게 leasePreserved=true여야 한다');
+      assert.ok(stopRes.errors.length > 0, `타임아웃 오류 사유가 기록되어야 한다: ${stopRes.errors.join(' | ')}`);
+      assert.equal(
+        stopRes.steps.includes('release_account_lease'),
+        false,
+        '대조 미완료 상태에서 release_account_lease 단계가 실행되면 안 된다',
+      );
+      assert.equal(stopRes.steps.includes('retain_account_lease_on_unconfirmed_drain'), true);
+
+      // 경쟁 인스턴스가 동일 계좌 Lease 획득 시도 -> 409 거절 필수!
+      const competitor = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: process.pid + 73_003,
+        instanceId: 'r5-3-competitor',
+        isProcessAlive: () => true,
+        now: () => INTRADAY_MS,
+      });
+      try {
+        const persisted = competitor.inspect(account);
+        assert.ok(persisted !== null, '디스크에 보존된 Lease 레코드가 실제로 존재해야 한다');
+        assert.equal(persisted?.preserveUntilExit, true);
+        assert.throws(
+          () => competitor.acquire(account),
+          (err: unknown) => err instanceof AccountLeaseConflictError && err.status === 409,
+          'HTTP 대조 미완료 종료 중 경쟁 인스턴스가 Lease를 선점하면 안 된다',
+        );
+      } finally {
+        competitor.close();
+      }
+    } finally {
+      releaseHungBalance();
+      await inflightPost;
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('42. [R5-4 / R4-4 resume-high] 잔고 가격 70000원 · 기동 신선 시세 80000원 관측 시 protective_only 진입 후 currentPrice=80000 · highestPrice=80000 · 유효 추적손절선 77500원 상향 갱신 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r5-4-resume-high-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const { account } = prepareArmedSessionDbForRestart({
+      dbPath,
+      leaseDir,
+      optInProtectiveResume: true,
+      managedHoldings: [
+        { code: '005930', name: '삼성전자', qty: 10, avgPrice: 70_000, stopPrice: 67_500 },
+      ],
+    });
+
+    const h = createOpsHarness({ dbPath, leaseDir, initialNowMs: INTRADAY_MS });
+    // 브로커 잔고 응답 가격은 70,000원이지만, 기동 평가 단계의 신선 현재가(kis.quote)는 80,000원으로 상승 관측!
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '70000',
+        prpr: '70000',
+      },
+    ];
+    h.mockState.priceByCode['005930'] = {
+      price: '80000',
+      lower: '56000',
+      upper: '104000',
+      tick: '100',
+    };
+
+    try {
+      const evalRes = await evaluateStartupProtectiveResume(h.autopilot);
+      assert.equal(evalRes.resumed, true);
+      assert.equal(h.autopilot.snapshot().armed, true);
+      assert.equal(h.autopilot.snapshot().protectiveOnlyLatch, true);
+
+      const savedPos = h.store.autopilotPositions(account).find((p) => p.code === '005930');
+      assert.ok(savedPos !== undefined);
+      assert.equal(savedPos?.currentPrice, 80_000, '관측 신선 시세 80,000원이 반영되어야 한다');
+      assert.equal(savedPos?.highestPrice, 80_000, '관측 고가(highestPrice)가 80,000원으로 상향되어야 한다');
+      assert.equal(savedPos?.chandelierStopPrice, 77_500, '샹들리에 손절선이 80,000 - 2.5*1,000 = 77,500원으로 갱신되어야 한다');
+      assert.equal(savedPos?.effectiveStopPrice, 77_500, '유효 손절선(effectiveStopPrice)이 77,500원으로 상향되어야 한다');
+      assert.equal(savedPos?.qty, 10);
+      assert.equal(savedPos?.managedQty, 10);
+
+      const owners = h.store.symbolPositionOwners(account, '005930');
+      assert.equal(owners.autopilot, 10);
+      assert.equal(owners.manual, 0);
+    } finally {
+      await h.closeAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('43. [R5-5 / R4-5 ttl] close({ preserveHeldLeases: true }) 보존 Lease는 생존 PID·동일 시작시각에서 TTL(31초·600초) 경과 후에도 회수 거부되고 PID 종료 또는 시작시각 불일치 시에만 회수 검증', () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-r5-5-preserved-ttl-'));
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const leaseDir = join(root, 'leases');
+    const fp = 'a'.repeat(64);
+    let logicalNowMs = Date.parse('2026-12-03T10:00:00+09:00');
+    let ownerPidAlive = true;
+    let currentPidStartTime: string | null = '123456789';
+    const ownerPid = process.pid + 75_005;
+
+    const ownerStore = new Store(dbPath, {
+      leaseOptions: {
+        leaseDir,
+        pid: ownerPid,
+        instanceId: 'r5-5-owner',
+        heartbeatIntervalMs: 10_000, // 기본 TTL = 30초
+        isProcessAlive: (pid: number) => (pid === ownerPid ? ownerPidAlive : true),
+        getProcessStartTime: (pid: number) => (pid === ownerPid ? currentPidStartTime : '999999999'),
+        now: () => logicalNowMs,
+      },
+    });
+    ownerStore.accountLease.acquire(fp);
+    ownerStore.close({ preserveHeldLeases: true });
+    assert.equal(ownerStore.accountLease.lastPreservedLeaseCount(), 1);
+
+    // 1) 논리 시각을 31초(+31,000ms) 및 10분(+600,000ms) 전진시켜도 소유 PID가 살아있고 시작시각이 같으면 경쟁 acquire 거절!
+    for (const advanceDeltaMs of [31_000, 600_000]) {
+      logicalNowMs += advanceDeltaMs;
+      const competitor = new AccountLeaseManager(dbPath, {
+        leaseDir,
+        pid: ownerPid + 1,
+        instanceId: `r5-5-competitor-${advanceDeltaMs}`,
+        heartbeatIntervalMs: 10_000,
+        isProcessAlive: (pid) => (pid === ownerPid ? ownerPidAlive : true),
+        getProcessStartTime: (pid) => (pid === ownerPid ? currentPidStartTime : '888888888'),
+        now: () => logicalNowMs,
+      });
+      try {
+        const inspected = competitor.inspect(fp);
+        assert.equal(inspected?.preserveUntilExit, true);
+        assert.throws(
+          () => competitor.acquire(fp),
+          (err: unknown) => err instanceof AccountLeaseConflictError && err.status === 409,
+          `보존 Lease는 소유 프로세스 생존·동일 시작시각 동안 ${advanceDeltaMs}ms 경과 후에도 회수되면 안 된다`,
+        );
+      } finally {
+        competitor.close();
+      }
+    }
+
+    // 2) 프로세스 시작 시각이 변경된 경우(PID 재사용) -> 정상 회수 성공!
+    currentPidStartTime = '987654321';
+    const pidReusedAcquirer = new AccountLeaseManager(dbPath, {
+      leaseDir,
+      pid: ownerPid + 2,
+      instanceId: 'r5-5-pid-reused-acquirer',
+      heartbeatIntervalMs: 10_000,
+      isProcessAlive: () => true,
+      getProcessStartTime: (pid) => (pid === ownerPid ? currentPidStartTime : '777777777'),
+      now: () => logicalNowMs,
+    });
+    try {
+      const rec = pidReusedAcquirer.acquire(fp);
+      assert.equal(rec.instanceId, 'r5-5-pid-reused-acquirer');
+      assert.equal(rec.preserveUntilExit, false);
+      // 다음 검증(PID 종료 회수)을 위해 다시 보존 상태로 닫기
+      pidReusedAcquirer.close({ preserveHeldLeases: true });
+      assert.equal(pidReusedAcquirer.lastPreservedLeaseCount(), 1);
+    } finally {
+      pidReusedAcquirer.close();
+    }
+
+    // 3) 소유 PID가 실제로 종료된 경우(isProcessAlive=false) -> 정상 회수 성공!
+    const deadOwnerChecker = new AccountLeaseManager(dbPath, {
+      leaseDir,
+      pid: ownerPid + 3,
+      instanceId: 'r5-5-dead-pid-acquirer',
+      heartbeatIntervalMs: 10_000,
+      isProcessAlive: (pid) => pid !== ownerPid + 2, // 직전 보존 소유자(ownerPid + 2) 종료 상태
+      getProcessStartTime: () => '777777777',
+      now: () => logicalNowMs + 5_000,
+    });
+    try {
+      const rec2 = deadOwnerChecker.acquire(fp);
+      assert.equal(rec2.instanceId, 'r5-5-dead-pid-acquirer');
+    } finally {
+      deadOwnerChecker.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
