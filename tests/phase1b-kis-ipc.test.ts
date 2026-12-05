@@ -35,6 +35,7 @@ import {
   KisIpcCoordinator,
   KisIpcLockHeldTimeoutError,
   KisIpcLowPriorityRejectedError,
+  KisIpcUnavailableError,
   POLICY_MAX_EXTRA_SPACING_MS,
   POLICY_MAX_TOKEN_LOCK_LEASE_MS,
   readHostBootId,
@@ -4328,5 +4329,340 @@ test('30. R5-m1: tokenLockLeaseMs=180,000 설정 시에도 신규 임대와 +1�
     overMaxOwner.close();
     overMaxReader.close();
     cleanup();
+  }
+});
+
+test('31. R6: published_token_id 없는 구 R4 스키마 DB를 실제 OS 자식 프로세스 3개가 동시 오픈할 때 10회 반복 P0 취소(tokenP=1, POST=3, 폴백=0) 및 5회 반복 P1 입장이 sqlite_open_failed 0건으로 완주한다', async () => {
+  const { rootDir, cleanup: cleanupRoot } = createIsolatedIpcDir('kis-ipc-r6-ddl-race-root-');
+
+  let tokenPCount = 0;
+  let cancelPostCount = 0;
+  let orderPostCount = 0;
+
+  const mockServer = await startLocalMockKisServer(async (req, _body, res) => {
+    const url = req.url ?? '';
+    res.setHeader('Content-Type', 'application/json');
+    if (url === '/oauth2/tokenP') {
+      tokenPCount += 1;
+      // 첫 발급자가 락을 쥔 동안 나머지 자식이 동시에 합류 대기하도록 25ms 지연
+      await new Promise((r) => setTimeout(r, 25));
+      res.end(JSON.stringify({ access_token: `tok_r6_shared_${tokenPCount}_${randomUUID()}`, expires_in: 3_600 }));
+      return;
+    }
+    if (url === '/uapi/domestic-stock/v1/trading/order-rvsecncl') {
+      cancelPostCount += 1;
+      res.end(JSON.stringify({ rt_cd: '0', output: { ODNO: String(8000 + cancelPostCount), KRX_FWDG_ORD_ORGNO: '00950' } }));
+      return;
+    }
+    if (url === '/uapi/domestic-stock/v1/trading/order-cash') {
+      orderPostCount += 1;
+      res.end(JSON.stringify({ rt_cd: '0', output: { ODNO: String(9000 + orderPostCount), KRX_FWDG_ORD_ORGNO: '00950' } }));
+      return;
+    }
+    res.end(JSON.stringify(SAMPLE_QUOTE_RESPONSE));
+  });
+
+  const childWorkerPath = join(rootDir, 'r6-concurrent-ddl-worker.ts');
+  writeFileSync(
+    childWorkerPath,
+    `import { randomUUID } from 'node:crypto';
+import { KisClient } from '${resolve(REPO_ROOT, 'server/kis.ts').replaceAll('\\', '/')}';
+
+const ipcDir = process.env.R6_IPC_DIR!;
+const mockOrigin = process.env.R6_MOCK_ORIGIN!;
+const mode = process.env.R6_MODE!;
+const workerIdx = Number(process.env.R6_IDX ?? '0');
+const startAtMs = Number(process.env.R6_START_AT_MS ?? '0');
+
+async function main() {
+  const waitMs = Math.max(0, startAtMs - Date.now());
+  if (waitMs > 0) {
+    await new Promise<void>((r) => setTimeout(r, waitMs));
+  }
+
+  const logs: string[] = [];
+  const origWarn = console.warn;
+  const origErr = console.error;
+  console.warn = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+    origWarn(...args);
+  };
+  console.error = (...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+    origErr(...args);
+  };
+
+  const client = new KisClient(
+    {
+      key: '${CANARY_CREDS.key}',
+      secret: '${CANARY_CREDS.secret}',
+      account: '${CANARY_CREDS.account}',
+      product: '${CANARY_CREDS.product}',
+    },
+    fetch,
+    12,
+    mockOrigin,
+    undefined,
+    {
+      ipc: {
+        enabled: true,
+        ipcDir,
+      },
+    },
+  );
+
+  try {
+    if (mode === 'P0') {
+      await client.cancelAll(String(1000 + workerIdx), '00950', () => {}, { priority: 'P0' });
+    } else {
+      await client.submit(
+        {
+          requestId: randomUUID(),
+          code: '005930',
+          side: 'buy',
+          qty: 1,
+          price: 70_000 + workerIdx * 100,
+        },
+        undefined,
+        { priority: 'P1' },
+      );
+    }
+    const combined = logs.join('\\n');
+    if (/sqlite_open_failed|local_p0_queue|duplicate column name/i.test(combined)) {
+      process.stderr.write('FORBIDDEN_LOG:' + combined + '\\n');
+      await client.close();
+      process.exit(3);
+    }
+    await client.close();
+    process.exit(0);
+  } catch (err) {
+    process.stderr.write('WORKER_ERR:' + String(err) + '\\n');
+    await client.close();
+    process.exit(2);
+  }
+}
+
+void main();
+`,
+    { mode: 0o600 },
+  );
+
+  // published_token_id(및 일부 회차에서는 token_seq까지) 없는 구 R4 스키마 DB를 생성하는 헬퍼
+  const seedLegacyR4Db = (ipcDir: string, omitTokenSeqToo = false): string => {
+    mkdirSync(ipcDir, { recursive: true, mode: 0o700 });
+    chmodSync(ipcDir, 0o700);
+    const dbPath = join(ipcDir, 'kis-ipc.sqlite');
+    const prevMask = process.umask(0o077);
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('PRAGMA synchronous = NORMAL;');
+      db.exec(`
+        CREATE TABLE kis_ipc_token_locks (
+          namespace TEXT PRIMARY KEY,
+          owner_id TEXT,
+          pid INTEGER,
+          process_start_time TEXT,
+          boot_id TEXT,
+          lease_expires_mono_ms INTEGER NOT NULL DEFAULT 0,
+          lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+          last_issue_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+          cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+          ${omitTokenSeqToo ? '' : 'token_seq INTEGER NOT NULL DEFAULT 0,'}
+          published_token_version INTEGER NOT NULL DEFAULT 0,
+          published_token_hash TEXT,
+          token_hash TEXT,
+          token_version INTEGER NOT NULL DEFAULT 0,
+          updated_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE kis_ipc_pacing (
+          namespace TEXT PRIMARY KEY,
+          next_slot_at_ms INTEGER NOT NULL DEFAULT 0,
+          high_prio_next_slot_at_ms INTEGER NOT NULL DEFAULT 0,
+          p0_p1_reserved_until_ms INTEGER NOT NULL DEFAULT 0,
+          high_priority_waiters INTEGER NOT NULL DEFAULT 0,
+          p2_p3_pending_count INTEGER NOT NULL DEFAULT 0,
+          cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+          cooldown_ms INTEGER NOT NULL DEFAULT 0,
+          updated_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE kis_ipc_waiters (
+          waiter_id TEXT PRIMARY KEY,
+          namespace TEXT NOT NULL,
+          owner_id TEXT NOT NULL DEFAULT '',
+          priority_class TEXT NOT NULL,
+          state TEXT NOT NULL,
+          pid INTEGER NOT NULL,
+          process_start_time TEXT,
+          created_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX idx_kis_ipc_waiters_ns
+          ON kis_ipc_waiters (namespace, priority_class, state);
+        CREATE TABLE kis_ipc_client_markers (
+          namespace TEXT NOT NULL,
+          client_id TEXT NOT NULL,
+          priority TEXT NOT NULL,
+          pid INTEGER NOT NULL,
+          process_start_time TEXT,
+          expires_mono_ms INTEGER NOT NULL DEFAULT 0,
+          expires_at_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (namespace, client_id)
+        );
+      `);
+      const beforeCols = db
+        .prepare('PRAGMA main.table_info(kis_ipc_token_locks)')
+        .all() as Array<{ name: string }>;
+      assert.equal(
+        beforeCols.some((c) => c.name === 'published_token_id'),
+        false,
+        '구 R4 스키마 시드에는 published_token_id 컬럼이 없어야 합니다.',
+      );
+      db.close();
+    } finally {
+      process.umask(prevMask);
+    }
+    for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (existsSync(f)) chmodSync(f, 0o600);
+    }
+    return dbPath;
+  };
+
+  const runThreeConcurrentChildren = async (
+    ipcDir: string,
+    mode: 'P0' | 'P1',
+  ): Promise<Array<{ code: number | null; stdout: string; stderr: string }>> => {
+    const startAtMs = Date.now() + 260;
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      R6_IPC_DIR: ipcDir,
+      R6_MOCK_ORIGIN: mockServer.origin,
+      R6_MODE: mode,
+      R6_START_AT_MS: String(startAtMs),
+    };
+    delete baseEnv.NODE_TEST_CONTEXT;
+    delete baseEnv.PLAYWRIGHT_TEST;
+
+    const exitPromises = [0, 1, 2].map((idx) => {
+      const child = spawn(process.execPath, ['--import', 'tsx', childWorkerPath], {
+        cwd: REPO_ROOT,
+        env: { ...baseEnv, R6_IDX: String(idx) },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      return new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (resolveExit, rejectExit) => {
+          child.once('error', rejectExit);
+          child.once('close', (code) => resolveExit({ code, stdout, stderr }));
+        },
+      );
+    });
+
+    return Promise.all(exitPromises);
+  };
+
+  try {
+    // (1) 10회 반복 × 3 OS 자식 동시 기동 P0 취소: 매회 구 R4 DB 새로 생성!
+    for (let round = 1; round <= 10; round += 1) {
+      const roundIpcDir = join(rootDir, `p0-round-${round}`, 'kis-ipc');
+      const dbPath = seedLegacyR4Db(roundIpcDir, round % 2 === 0);
+      tokenPCount = 0;
+      cancelPostCount = 0;
+
+      const results = await runThreeConcurrentChildren(roundIpcDir, 'P0');
+      for (const [idx, r] of results.entries()) {
+        assert.equal(
+          r.code,
+          0,
+          `[P0 round ${round} child ${idx}] 종료코드는 0이어야 합니다(stderr=${r.stderr}, stdout=${r.stdout})`,
+        );
+        assert.equal(
+          /sqlite_open_failed|local_p0_queue|duplicate column name/i.test(`${r.stdout}\n${r.stderr}`),
+          false,
+          `[P0 round ${round} child ${idx}] sqlite_open_failed / local_p0_queue / duplicate column name이 0건이어야 합니다: ${r.stderr}`,
+        );
+      }
+      assert.equal(
+        tokenPCount,
+        1,
+        `[P0 round ${round}] 3개 자식이 공유 토큰을 단일 발급해야 하므로 mock /oauth2/tokenP는 정확히 1회여야 합니다(실측=${tokenPCount})`,
+      );
+      assert.equal(
+        cancelPostCount,
+        3,
+        `[P0 round ${round}] 취소 POST는 정확히 3회여야 합니다(실측=${cancelPostCount})`,
+      );
+
+      const checkDb = new DatabaseSync(dbPath);
+      try {
+        const afterCols = checkDb
+          .prepare('PRAGMA main.table_info(kis_ipc_token_locks)')
+          .all() as Array<{ name: string }>;
+        assert.equal(afterCols.some((c) => c.name === 'published_token_id'), true);
+        assert.equal(afterCols.some((c) => c.name === 'token_seq'), true);
+      } finally {
+        checkDb.close();
+      }
+    }
+
+    // (2) 5회 반복 × 3 OS 자식 동시 P1 주문 입장 (= 총 15건): 초기화 실패 0건, 15/15 전 건 성공!
+    let totalP1Succeeded = 0;
+    for (let round = 1; round <= 5; round += 1) {
+      const roundIpcDir = join(rootDir, `p1-round-${round}`, 'kis-ipc');
+      seedLegacyR4Db(roundIpcDir, round % 2 === 1);
+      tokenPCount = 0;
+      orderPostCount = 0;
+
+      const results = await runThreeConcurrentChildren(roundIpcDir, 'P1');
+      for (const [idx, r] of results.entries()) {
+        assert.equal(
+          r.code,
+          0,
+          `[P1 round ${round} child ${idx}] P1 입장이 초기화 실패 없이 성공해야 합니다(stderr=${r.stderr})`,
+        );
+        assert.equal(
+          /sqlite_open_failed|duplicate column name/i.test(`${r.stdout}\n${r.stderr}`),
+          false,
+        );
+        totalP1Succeeded += 1;
+      }
+      assert.equal(tokenPCount, 1, `[P1 round ${round}] mock /oauth2/tokenP는 정확히 1회여야 합니다.`);
+      assert.equal(orderPostCount, 3, `[P1 round ${round}] P1 주문 POST는 정확히 3회여야 합니다.`);
+    }
+    assert.equal(totalP1Succeeded, 15, '5회 × 3자식 = 총 15건의 P1 요청이 모두 성공해야 합니다.');
+
+    // (3) 스키마 변조 Fail-Closed 대조군: published_token_id가 잘못된 타입·제약(INTEGER NOT NULL)이면 즉시 sqlite_schema_mismatch로 차단!
+    const badIpcDir = join(rootDir, 'bad-schema-mismatch', 'kis-ipc');
+    const badDbPath = seedLegacyR4Db(badIpcDir, false);
+    const tamperDb = new DatabaseSync(badDbPath);
+    try {
+      tamperDb.exec('ALTER TABLE main.kis_ipc_token_locks ADD COLUMN published_token_id INTEGER NOT NULL DEFAULT 0;');
+    } finally {
+      tamperDb.close();
+    }
+    const badCoord = new KisIpcCoordinator({
+      ipcDir: badIpcDir,
+      baseOrigin: mockServer.origin,
+      appKey: CANARY_CREDS.key,
+    });
+    try {
+      await assert.rejects(
+        badCoord.admitPacingRequest('P1', 10),
+        (err: unknown) =>
+          err instanceof KisIpcUnavailableError && err.reasonCode === 'sqlite_schema_mismatch',
+      );
+    } finally {
+      badCoord.close();
+    }
+  } finally {
+    await mockServer.close();
+    cleanupRoot();
   }
 });
