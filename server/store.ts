@@ -7034,7 +7034,7 @@ export class Store {
       }
     }
   }
-  close(options?: { preserveHeldLeases?: boolean }) {
+  close(options?: { preserveHeldLeases?: boolean }): void {
     if (this.closed) return;
     this.closed = true;
     this.accountLease.close(options);

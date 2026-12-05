@@ -1527,8 +1527,64 @@ export class PaperBroker {
       throw new KisNotSent(`특별 개장일(${dayIso}) 공식 정규장(${hours.open}~${hours.close}) 시간창 밖입니다.`);
     }
   }
+  private inFlightQueueCount = 0;
+  private readonly queueIdleWaiters = new Set<() => void>();
+
   private enqueue<T>(run: () => Promise<T>): Promise<T> {
-    const job = this.queue.catch(() => {}).then(run); this.queue = job; return job;
+    this.inFlightQueueCount += 1;
+    const job = this.queue
+      .catch(() => {})
+      .then(run)
+      .finally(() => {
+        this.inFlightQueueCount = Math.max(0, this.inFlightQueueCount - 1);
+        if (this.inFlightQueueCount === 0) {
+          for (const notify of [...this.queueIdleWaiters]) {
+            notify();
+          }
+        }
+      });
+    this.queue = job;
+    return job;
+  }
+
+  /**
+   * 진행 중인 직렬 큐 작업(대조 `refresh`, 주문 `submit`, 취소·복구 등)이 모두 종료될 때까지 대기한다(`R4-3`).
+   */
+  async drain(timeoutMs?: number): Promise<{ drained: boolean }> {
+    if (this.inFlightQueueCount === 0) {
+      return { drained: true };
+    }
+    const waitIdle = new Promise<true>((resolveIdle) => {
+      if (this.inFlightQueueCount === 0) {
+        resolveIdle(true);
+        return;
+      }
+      const onIdle = () => {
+        if (this.inFlightQueueCount === 0) {
+          this.queueIdleWaiters.delete(onIdle);
+          resolveIdle(true);
+        }
+      };
+      this.queueIdleWaiters.add(onIdle);
+    });
+    if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
+      await waitIdle;
+      return { drained: true };
+    }
+    const boundedMs = Math.max(1, Math.floor(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        waitIdle,
+        new Promise<false>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(false), boundedMs);
+          timer.unref?.();
+        }),
+      ]);
+      return { drained: outcome };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
   refresh(freshBalance = false) { return this.enqueue(() => this.refreshInsideQueue(freshBalance)); }
   private async refreshInsideQueue(freshBalance = false) {

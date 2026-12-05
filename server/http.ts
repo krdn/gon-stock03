@@ -491,8 +491,41 @@ export function makeServer(
   const startedAt = new Date().toISOString();
   const origins = new Set(ports.filter(port => port > 0).flatMap(port => [`http://127.0.0.1:${port}`, `http://localhost:${port}`]));
   const hosts = new Set([...origins].map(origin => new URL(origin).host));
+  let inFlightHttpHandlers = 0;
+  const httpIdleWaiters = new Set<() => void>();
+  const waitForHttpHandlersIdle = async (waitMs: number): Promise<boolean> => {
+    if (inFlightHttpHandlers === 0) return true;
+    const bounded = Math.max(1, Math.floor(waitMs));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        new Promise<true>((resolveIdle) => {
+          if (inFlightHttpHandlers === 0) {
+            resolveIdle(true);
+            return;
+          }
+          const onIdle = () => {
+            if (inFlightHttpHandlers === 0) {
+              httpIdleWaiters.delete(onIdle);
+              resolveIdle(true);
+            }
+          };
+          httpIdleWaiters.add(onIdle);
+        }),
+        new Promise<false>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(false), bounded);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
   const server = createServer(async (req, res) => {
-    if (!hosts.has(req.headers.host ?? '') || (req.headers.origin && !origins.has(req.headers.origin)) || req.headers['sec-fetch-site'] === 'cross-site') { json(res, 403, { error: '로컬 워크스페이스에서만 접근할 수 있습니다.' }); return; }
+    inFlightHttpHandlers += 1;
+    try {
+      if (!hosts.has(req.headers.host ?? '') || (req.headers.origin && !origins.has(req.headers.origin)) || req.headers['sec-fetch-site'] === 'cross-site') { json(res, 403, { error: '로컬 워크스페이스에서만 접근할 수 있습니다.' }); return; }
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     let eventRequestId: string | undefined;
     try {
@@ -1117,6 +1150,14 @@ export function makeServer(
         catch { json(res, 500, { error: storageErrorMessage }); return; }
       }
       json(res, 400, { error: message });
+      }
+    } finally {
+      inFlightHttpHandlers = Math.max(0, inFlightHttpHandlers - 1);
+      if (inFlightHttpHandlers === 0) {
+        for (const notify of [...httpIdleWaiters]) {
+          notify();
+        }
+      }
     }
   });
   // An explicitly launched morning service collects read-only data before its verified session.
@@ -1185,6 +1226,7 @@ export function makeServer(
   }> | null = null;
   const shutdownGracefully = (
     timeoutMs = 2_500,
+    options?: { httpDrainedCleanly?: boolean; httpCloseError?: string },
   ): Promise<{ ok: boolean; drained: boolean; errors: string[]; steps: string[] }> => {
     if (shutdownPromise !== null) {
       return shutdownPromise;
@@ -1192,9 +1234,11 @@ export function makeServer(
     shutdownPromise = (async () => {
       const errors: string[] = [];
       const steps: string[] = [];
-      const boundedMs = Math.max(50, Math.floor(timeoutMs));
+      const boundedMs = Math.max(25, Math.floor(timeoutMs));
+      const deadlineMs = Date.now() + boundedMs;
+      const remainingBudgetMs = () => Math.max(10, deadlineMs - Date.now());
 
-      // 1단계: 신규 스케줄러·스캔·자율 운용·실시간 작업 즉시 중단 (계좌 Lease 해제는 drain 완료 뒤까지 유예)
+      // 1단계: 신규 스케줄러·스캔·자율 운용·실시간 작업 즉시 중단 (계좌 Lease 해제는 전 경로 drain 완료 뒤까지 유예)
       steps.push('stop_accepting_and_workers');
       clearInterval(scheduler);
       try {
@@ -1213,11 +1257,26 @@ export function makeServer(
         errors.push(`realtime.stop failed: ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      // 2단계: 진행 중 작업(autopilot 직렬 큐 · 알림 발송 · 연구 워커) drain 완료 확인
+      // 2단계(R4-3): ① HTTP 인플라이트 핸들러 종료 · ② Autopilot 직렬 큐 · ③ PaperBroker 직렬 큐/대조 drain 완료 전수 확인
       steps.push('drain_inflight');
+      let httpDrainedCleanly = options?.httpDrainedCleanly !== false;
+      if (!httpDrainedCleanly && options?.httpCloseError) {
+        errors.push(options.httpCloseError);
+      }
+      if (inFlightHttpHandlers > 0) {
+        const handlersIdle = await waitForHttpHandlersIdle(remainingBudgetMs());
+        if (!handlersIdle) {
+          httpDrainedCleanly = false;
+          errors.push(
+            `in-flight HTTP request handlers (${inFlightHttpHandlers}) timed out after ${boundedMs}ms`,
+          );
+        }
+      }
+
       let autopilotDrainedCleanly = false;
       let drainTimer: ReturnType<typeof setTimeout> | undefined;
       try {
+        const apBudget = remainingBudgetMs();
         const drainOutcome = await Promise.race([
           autopilot
             .flushQueue()
@@ -1229,21 +1288,33 @@ export function makeServer(
               return 'error' as const;
             }),
           new Promise<'timeout'>((resolveTimeout) => {
-            drainTimer = setTimeout(() => resolveTimeout('timeout'), boundedMs);
+            drainTimer = setTimeout(() => resolveTimeout('timeout'), apBudget);
             drainTimer.unref?.();
           }),
         ]);
         if (drainOutcome === 'drained') {
           autopilotDrainedCleanly = true;
         } else if (drainOutcome === 'timeout') {
-          errors.push(`autopilot.flushQueue timed out after ${boundedMs}ms`);
+          errors.push(`autopilot.flushQueue timed out after ${apBudget}ms`);
         }
       } finally {
         if (drainTimer !== undefined) clearTimeout(drainTimer);
       }
 
+      let paperDrainedCleanly = false;
       try {
-        const notifierDrained = await notifier.close(Math.min(2_000, boundedMs));
+        const paperBudget = remainingBudgetMs();
+        const paperRes = await paper.drain(paperBudget);
+        paperDrainedCleanly = paperRes.drained;
+        if (!paperDrainedCleanly) {
+          errors.push(`paper.drain timed out after ${paperBudget}ms`);
+        }
+      } catch (err) {
+        errors.push(`paper.drain failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      try {
+        const notifierDrained = await notifier.close(Math.min(2_000, remainingBudgetMs()));
         if (!notifierDrained || notifier.hasPendingWork()) {
           errors.push('notifier drain incomplete before timeout');
         }
@@ -1257,10 +1328,12 @@ export function makeServer(
         errors.push(`research.close failed: ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      // 3단계: 진행 중 작업 drain 완료가 확정된 경우에만 계좌 배타 Lease를 능동 해제한다(m1 R3 강화).
-      // drain 타임아웃 등으로 아직 진행 중 주문/대조 작업이 남아 있을 때는 Lease를 해제하지 않고 소유권을 유지한 채
-      // ok=false(exitCode=1)로 종료하여 경쟁 인스턴스의 조기 Lease 선점을 차단한다(프로세스 종료 후 PID 기반 stale 회수).
-      if (autopilotDrainedCleanly) {
+      const allDrainedCleanly =
+        httpDrainedCleanly && autopilotDrainedCleanly && paperDrainedCleanly;
+
+      // 3단계(R4-3): HTTP · Autopilot · PaperBroker 전 경로 drain 완료가 확정된 경우에만 계좌 배타 Lease를 능동 해제한다.
+      // 하나라도 미완료/타임아웃이면 release_account_lease를 절대 실행하지 않고 소유권을 유지한 채 ok=false로 종료한다.
+      if (allDrainedCleanly) {
         steps.push('release_account_lease');
         try {
           autopilot.releaseOwnedAccountLease();
@@ -1280,8 +1353,8 @@ export function makeServer(
       }
 
       return {
-        ok: errors.length === 0 && autopilotDrainedCleanly,
-        drained: autopilotDrainedCleanly,
+        ok: errors.length === 0 && allDrainedCleanly,
+        drained: allDrainedCleanly,
         errors,
         steps,
       };
@@ -1291,8 +1364,8 @@ export function makeServer(
 
   /**
    * 프로덕션 엔트리(`server/index.ts`) 종료 오케스트레이션:
-   * HTTP 수신 닫기 → `shutdownGracefully(timeoutMs)` → 드레인 미완료/실패 시 `store.close({ preserveHeldLeases: true })`로
-   * 디스크 배타 Lease를 유지한 채 실패 코드(`ok: false`)를 반환한다(`m1` R4).
+   * HTTP 수신 닫기 → `shutdownGracefully(remainingMs)` → 드레인 미완료/실패 시 `store.close({ preserveHeldLeases: true })`로
+   * 디스크 배타 Lease(`preserve_until_exit = 1`)를 유지한 채 실패 코드(`ok: false`)를 반환한다(`m1` + `R4-3` + `R4-5`).
    */
   const stopAndCloseStore = async (
     timeoutMs = 2_500,
@@ -1304,10 +1377,15 @@ export function makeServer(
     steps: string[];
   }> => {
     const boundedMs = Math.max(50, Math.floor(timeoutMs));
+    const startedMs = Date.now();
     let shutdownFailed = false;
     let httpCloseTimedOut = false;
+    let httpCloseError: string | undefined;
 
     server.closeIdleConnections?.();
+    for (const [socket, active] of sockets) {
+      if (active <= 0) socket.destroy();
+    }
     await new Promise<void>((resolveClose) => {
       let settled = false;
       const finish = () => {
@@ -1319,16 +1397,19 @@ export function makeServer(
         finish();
         return;
       }
+      const httpWaitMs = Math.min(3_000, Math.max(25, Math.floor(boundedMs / 2)));
       const fallbackTimer = setTimeout(() => {
         httpCloseTimedOut = true;
+        httpCloseError = `HTTP server close timed out after ${httpWaitMs}ms`;
         server.closeAllConnections?.();
         finish();
-      }, Math.min(3_000, Math.max(100, boundedMs)));
+      }, httpWaitMs);
       fallbackTimer.unref?.();
       rawClose((closeErr?: Error) => {
         clearTimeout(fallbackTimer);
         if (closeErr) {
           shutdownFailed = true;
+          httpCloseError = `HTTP server close failed: ${closeErr.message}`;
         }
         finish();
       });
@@ -1341,8 +1422,12 @@ export function makeServer(
     let drained = false;
     let errors: string[] = [];
     let steps: string[] = [];
+    const remainingMs = Math.max(25, boundedMs - (Date.now() - startedMs));
     try {
-      const result = await shutdownGracefully(boundedMs);
+      const result = await shutdownGracefully(remainingMs, {
+        httpDrainedCleanly: !httpCloseTimedOut && !shutdownFailed,
+        httpCloseError,
+      });
       drained = result.drained;
       errors = [...result.errors];
       steps = [...result.steps];
@@ -1354,9 +1439,11 @@ export function makeServer(
       errors.push(err instanceof Error ? err.message : '알 수 없는 종료 코디네이터 오류');
     }
 
-    const preserveHeldLeases = shutdownFailed || !drained;
+    const shouldPreserveLeases = shutdownFailed || !drained;
+    let preservedOnDiskCount = 0;
     try {
-      store.close({ preserveHeldLeases });
+      store.close({ preserveHeldLeases: shouldPreserveLeases });
+      preservedOnDiskCount = store.accountLease.lastPreservedLeaseCount();
     } catch (err) {
       shutdownFailed = true;
       errors.push(err instanceof Error ? err.message : 'store.close 실패');
@@ -1365,7 +1452,7 @@ export function makeServer(
     return {
       ok: !shutdownFailed && drained && errors.length === 0,
       drained,
-      leasePreserved: preserveHeldLeases,
+      leasePreserved: shouldPreserveLeases && preservedOnDiskCount > 0,
       errors,
       steps,
     };

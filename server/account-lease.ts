@@ -12,6 +12,8 @@ export interface AccountLeaseRecord {
   processStartTime: string | null;
   startedAt: string;
   heartbeatAt: string;
+  /** 비정상·미완료 드레인 종료(`preserveHeldLeases: true`)로 인해 소유 프로세스 실제 종료/PID 재사용 시까지 보존되는지 여부(`R4-5`). */
+  preserveUntilExit?: boolean;
 }
 
 /** `AccountLeaseManager` 생성 옵션. */
@@ -220,6 +222,7 @@ export class AccountLeaseManager {
   private db: DatabaseSync | null = null;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private closed = false;
+  private lastPreservedCountOnClose = 0;
 
   constructor(dbPath: string, options: AccountLeaseOptions = {}) {
     if (options.leaseDir && options.leaseDir.trim().length > 0) {
@@ -274,9 +277,16 @@ export class AccountLeaseManager {
         instance_id TEXT NOT NULL,
         process_start_time TEXT,
         started_at TEXT NOT NULL,
-        heartbeat_at TEXT NOT NULL
+        heartbeat_at TEXT NOT NULL,
+        preserve_until_exit INTEGER NOT NULL DEFAULT 0
       );
     `);
+    const cols = db.prepare('PRAGMA table_info(account_leases)').all() as Array<{ name?: unknown }>;
+    if (!cols.some((c) => c.name === 'preserve_until_exit')) {
+      db.exec(
+        'ALTER TABLE account_leases ADD COLUMN preserve_until_exit INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
     try {
       chmodSync(this.leaseDbPath, 0o600);
     } catch {
@@ -367,6 +377,7 @@ export class AccountLeaseManager {
     ) {
       return null;
     }
+    const preserveUntilExit = Number(row.preserve_until_exit ?? 0) === 1;
     return {
       accountFingerprint: fp,
       pid,
@@ -374,16 +385,13 @@ export class AccountLeaseManager {
       processStartTime: typeof pst === 'string' && pst.length > 0 ? pst : null,
       startedAt,
       heartbeatAt,
+      preserveUntilExit,
     };
   }
 
   private readRecordFromDb(db: DatabaseSync, fp: string): AccountLeaseRecord | null {
     const row = db
-      .prepare(
-        `SELECT account_fingerprint, pid, instance_id, process_start_time, started_at, heartbeat_at
-         FROM account_leases
-         WHERE account_fingerprint = ?`,
-      )
+      .prepare('SELECT * FROM account_leases WHERE account_fingerprint = ?')
       .get(fp) as Record<string, unknown> | undefined;
     return this.rowToRecord(row);
   }
@@ -391,14 +399,15 @@ export class AccountLeaseManager {
   private upsertRecordInDb(db: DatabaseSync, record: AccountLeaseRecord): void {
     db.prepare(
       `INSERT INTO account_leases
-         (account_fingerprint, pid, instance_id, process_start_time, started_at, heartbeat_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+         (account_fingerprint, pid, instance_id, process_start_time, started_at, heartbeat_at, preserve_until_exit)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(account_fingerprint) DO UPDATE SET
          pid = excluded.pid,
          instance_id = excluded.instance_id,
          process_start_time = excluded.process_start_time,
          started_at = excluded.started_at,
-         heartbeat_at = excluded.heartbeat_at`,
+         heartbeat_at = excluded.heartbeat_at,
+         preserve_until_exit = excluded.preserve_until_exit`,
     ).run(
       record.accountFingerprint,
       record.pid,
@@ -406,22 +415,20 @@ export class AccountLeaseManager {
       record.processStartTime,
       record.startedAt,
       record.heartbeatAt,
+      record.preserveUntilExit ? 1 : 0,
     );
   }
 
   /**
    * 타 점유자의 Lease 레코드가 회수 가능한 stale 상태인지 판정한다.
    * 1) PID가 종료된 경우
-   * 2) 하트비트 시각이 `3 * heartbeatIntervalMs`를 초과해 만료된 경우
-   * 3) Linux 프로세스 시작시각(`processStartTime`)이 현재 PID의 시작시각과 불일치(PID 재사용)하는 경우
-   * 4) 현재 프로세스(`process.pid`)와 동일 PID이면서 `activeLeaseInstances` 레지스트리에 없는 과거 `instanceId`인 경우
+   * 2) Linux 프로세스 시작시각(`processStartTime`)이 현재 PID의 시작시각과 불일치(PID 재사용)하는 경우
+   * 3) `preserve_until_exit === 0`인 일반 Lease에서 하트비트 시각이 `3 * heartbeatIntervalMs`를 초과해 만료된 경우
+   *    (`preserve_until_exit === 1`인 미완료 종료 보존 Lease는 소유 PID 생존·시작시각 일치 동안 단순 TTL 경과로 회수하지 않음: `R4-5`)
+   * 4) 현재 프로세스(`process.pid`)와 동일 PID이면서 활성/보존 레지스트리에 없는 과거 `instanceId`인 경우
    */
   private isForeignLeaseStale(existing: AccountLeaseRecord, nowMs: number): boolean {
     if (!this.isProcessAlive(existing.pid)) {
-      return true;
-    }
-    const hbMs = Date.parse(existing.heartbeatAt);
-    if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
       return true;
     }
     if (existing.processStartTime !== null) {
@@ -430,8 +437,15 @@ export class AccountLeaseManager {
         return true;
       }
     }
+    if (!existing.preserveUntilExit) {
+      const hbMs = Date.parse(existing.heartbeatAt);
+      if (!Number.isFinite(hbMs) || nowMs - hbMs > 3 * this.heartbeatIntervalMs) {
+        return true;
+      }
+    }
     if (existing.pid === process.pid && this.pid === process.pid) {
       if (
+        !existing.preserveUntilExit &&
         !activeLeaseInstances.has(existing.instanceId) &&
         !preservedLiveLeaseInstances.has(existing.instanceId)
       ) {
@@ -502,6 +516,7 @@ export class AccountLeaseManager {
             ...existing,
             processStartTime: this.processStartTime,
             heartbeatAt: nowIso,
+            preserveUntilExit: false,
           };
           this.upsertRecordInDb(db, refreshed);
           return refreshed;
@@ -529,6 +544,7 @@ export class AccountLeaseManager {
         processStartTime: this.processStartTime,
         startedAt: this.startedAt,
         heartbeatAt: nowIso,
+        preserveUntilExit: false,
       };
       this.upsertRecordInDb(db, created);
       return created;
@@ -759,22 +775,27 @@ export class AccountLeaseManager {
   }
 
   /**
+   * 직전 `close({ preserveHeldLeases: true })` 실행 시 실제로 디스크에 보존된 Lease 레코드 수를 반환한다.
+   */
+  lastPreservedLeaseCount(): number {
+    return this.lastPreservedCountOnClose;
+  }
+
+  /**
    * 서버·저장소 종료 시 타이머, SQLite 핸들, 인프로세스 레지스트리를 해제한다.
    * - 기본값(`preserveHeldLeases !== true`): 본 인스턴스가 보유한 모든 계좌 Lease 행을 삭제한다.
-   * - `preserveHeldLeases === true` (`m1` R4): 드레인 타임아웃·강제 종료 등 미완료 작업이 남은 비정상 종료 시
-   *   SQLite 핸들과 타이머만 닫고 디스크의 `account_leases` 행은 그대로 보존하여 살아 있는 프로세스의 미완료 작업과
-   *   경쟁 인스턴스가 동시에 계좌에 접근하는 것을 원천 차단한다(프로세스 완전 종료 후 PID/TTL 기반 stale 회수).
+   * - `preserveHeldLeases === true` (`m1` + `R4-5`): 드레인 타임아웃·강제 종료 등 미완료 작업이 남은 비정상 종료 시
+   *   본 인스턴스가 보유한 디스크 Lease 행에 `preserve_until_exit = 1`을 마킹한 뒤 타이머·DB만 닫아,
+   *   소유 프로세스가 살아 있고 시작 시각이 일치하는 동안 TTL 만료와 무관하게 경쟁 인스턴스 선점을 차단한다.
    */
   close(options?: { preserveHeldLeases?: boolean }): void {
-    if (this.closed) return;
-    this.closed = true;
-    const preserveLeases = options?.preserveHeldLeases === true && this.heldAccounts.size > 0;
-    activeLeaseInstances.delete(this.instanceId);
-    if (preserveLeases) {
-      preservedLiveLeaseInstances.add(this.instanceId);
-    } else {
-      preservedLiveLeaseInstances.delete(this.instanceId);
+    if (this.closed) {
+      return;
     }
+    this.closed = true;
+    const requestedPreserve = options?.preserveHeldLeases === true && this.heldAccounts.size > 0;
+    let preservedCount = 0;
+    activeLeaseInstances.delete(this.instanceId);
     if (this.heartbeatTimer !== undefined) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
@@ -783,9 +804,35 @@ export class AccountLeaseManager {
     this.persistentAccounts.clear();
     this.transientCounts.clear();
     if (this.db) {
-      if (!preserveLeases) {
+      const db = this.db;
+      if (requestedPreserve) {
         try {
-          const db = this.db;
+          const nowIso = new Date(this.now()).toISOString();
+          this.runImmediateTx(db, () => {
+            const res = db
+              .prepare(
+                `UPDATE account_leases
+                 SET preserve_until_exit = 1, heartbeat_at = ?
+                 WHERE pid = ? AND instance_id = ?`,
+              )
+              .run(nowIso, this.pid, this.instanceId);
+            preservedCount = Number(res.changes ?? 0);
+          });
+        } catch {
+          // 잠금 경합 등으로 UPDATE가 실패하더라도 DELETE를 실행하지 않았으므로 디스크 잔존 여부를 확인
+          try {
+            const cntRow = db
+              .prepare(
+                'SELECT COUNT(*) AS cnt FROM account_leases WHERE pid = ? AND instance_id = ?',
+              )
+              .get(this.pid, this.instanceId) as { cnt?: unknown } | undefined;
+            preservedCount = Number(cntRow?.cnt ?? 0);
+          } catch {
+            preservedCount = 0;
+          }
+        }
+      } else {
+        try {
           this.runImmediateTx(db, () => {
             db.prepare('DELETE FROM account_leases WHERE pid = ? AND instance_id = ?').run(
               this.pid,
@@ -797,14 +844,20 @@ export class AccountLeaseManager {
         }
       }
       try {
-        this.db.close();
+        db.close();
       } catch {
         /* ignore */
       }
       this.db = null;
     }
+    this.lastPreservedCountOnClose = preservedCount;
+    if (preservedCount > 0) {
+      preservedLiveLeaseInstances.add(this.instanceId);
+    } else {
+      preservedLiveLeaseInstances.delete(this.instanceId);
+    }
     this.heldAccounts.clear();
-    if (this.ephemeralDir && !preserveLeases) {
+    if (this.ephemeralDir && preservedCount === 0) {
       try {
         rmSync(this.leaseDir, { recursive: true, force: true });
       } catch {
