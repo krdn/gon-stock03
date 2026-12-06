@@ -339,9 +339,18 @@ export interface ResearchStoreOptions {
   leaseOwner?: string;
   queuedOrphanGraceMs?: number;
   now?: () => number;
-  /** 테스트 계측 전용: 격리 검증을 통과해 오픈된 `DatabaseSync`에 `setAuthorizer` 등을 설정하는 훅. */
-  configureDatabase?: (db: DatabaseSync) => void;
 }
+
+/** 테스트 계측 전용 훅(프로덕션 `ResearchStoreOptions` 공개 계약에서 분리). */
+export interface ResearchStoreTestHooks {
+  /** 격리 검증을 통과해 오픈된 `DatabaseSync`에 `setAuthorizer`·`PRAGMA` 등을 설정하는 테스트 전용 훅. */
+  readonly configureDatabase?: (db: DatabaseSync) => void;
+}
+
+const PENDING_RESEARCH_STORE_TEST_HOOKS = new WeakMap<
+  ResearchStoreOptions,
+  ResearchStoreTestHooks
+>();
 
 export interface CreateRunRequest {
   idempotencyKey: string | null;
@@ -1538,48 +1547,77 @@ function normalizeSqliteTriggerDefinition(sql: string): string {
 }
 
 /**
- * 기업행위 원장 append-only 트리거 6종의 `sqlite_master.sql`을 대조하여:
- * 1) 이미 원하는 정의와 일치하면 불필요한 `DROP TRIGGER` / `CREATE TRIGGER` DDL을 0건으로 건너뛰고,
- * 2) 부재하거나 구버전 정의와 다를 때만 `BEGIN IMMEDIATE ... COMMIT` (실패 시 `ROLLBACK`) 원자 트랜잭션 안에서 교체한다.
+ * 기업행위 원장 append-only 트리거 6종의 `main.sqlite_master.sql`을 대조하여:
+ * 1) 대조 `SELECT`부터 교체 `DROP TRIGGER` / `CREATE TRIGGER`까지 단일 쓰기 트랜잭션
+ *    (외부 트랜잭션 부재 시 `BEGIN IMMEDIATE ... COMMIT`, 중첩 호출 시 `SAVEPOINT ... RELEASE`) 안에서 원자 수행하고,
+ * 2) 이미 원하는 정의와 일치하면 불필요한 `DROP TRIGGER` / `CREATE TRIGGER` DDL을 0건으로 건너뛰며,
+ * 3) 부재하거나 구버전 정의와 다를 때만 교체하고 실패 시 원자 롤백한다.
  */
 export function ensureCorporateActionAppendOnlyTriggers(db: DatabaseSync): {
   reconciledCount: number;
 } {
-  const existingRows = db
-    .prepare(
-      "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events')",
-    )
-    .all() as Array<{ name: unknown; sql: unknown }>;
+  const runReconcile = (): { reconciledCount: number } => {
+    const existingRows = db
+      .prepare(
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events')",
+      )
+      .all() as Array<{ name: unknown; sql: unknown }>;
 
-  const existingNormalizedByName = new Map<string, string>();
-  for (const row of existingRows) {
-    if (typeof row.name === 'string' && typeof row.sql === 'string') {
-      existingNormalizedByName.set(row.name, normalizeSqliteTriggerDefinition(row.sql));
+    const existingNormalizedByName = new Map<string, string>();
+    for (const row of existingRows) {
+      if (typeof row.name === 'string' && typeof row.sql === 'string') {
+        existingNormalizedByName.set(row.name, normalizeSqliteTriggerDefinition(row.sql));
+      }
     }
-  }
 
-  const staleOrMissing = CORPORATE_ACTION_APPEND_ONLY_TRIGGERS.filter(
-    (spec) =>
-      existingNormalizedByName.get(spec.name) !== normalizeSqliteTriggerDefinition(spec.createSql),
-  );
+    const staleOrMissing = CORPORATE_ACTION_APPEND_ONLY_TRIGGERS.filter(
+      (spec) =>
+        existingNormalizedByName.get(spec.name) !== normalizeSqliteTriggerDefinition(spec.createSql),
+    );
 
-  if (staleOrMissing.length === 0) {
-    return { reconciledCount: 0 };
+    if (staleOrMissing.length === 0) {
+      return { reconciledCount: 0 };
+    }
+
+    for (const spec of staleOrMissing) {
+      db.exec(`DROP TRIGGER IF EXISTS main.${spec.name}`);
+      db.exec(ensureMainQualifiedCreateSql(spec.createSql, 'trigger'));
+    }
+    return { reconciledCount: staleOrMissing.length };
+  };
+
+  if (db.isTransaction) {
+    const savepointName = 'sp_corporate_action_append_only_triggers';
+    db.exec(`SAVEPOINT ${savepointName}`);
+    try {
+      const result = runReconcile();
+      db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      return result;
+    } catch (err) {
+      if (db.isTransaction) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+          db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+        } catch {
+          // 세이브포인트 롤백 실패 무시
+        }
+      }
+      throw err;
+    }
   }
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    for (const spec of staleOrMissing) {
-      db.exec(`DROP TRIGGER IF EXISTS ${spec.name}`);
-      db.exec(spec.createSql);
-    }
+    const result = runReconcile();
     db.exec('COMMIT');
-    return { reconciledCount: staleOrMissing.length };
+    return result;
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // 롤백 실패 무시
+    if (db.isTransaction) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // 롤백 실패 무시
+      }
     }
     throw err;
   }
@@ -2105,6 +2143,81 @@ function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): str
   return `${sql.slice(0, createEnd)} TEMP${sql.slice(createEnd)}`;
 }
 
+interface ParsedTriggerTarget {
+  readonly targetSchema: string | null;
+  readonly targetTable: string;
+}
+
+/**
+ * SQLite `CREATE [TEMP|TEMPORARY] TRIGGER` 헤더를 토큰 단위로 해석해
+ * `ON [target_schema.]target_table` 대상 스키마·테이블(또는 뷰) 식별자를 추출한다.
+ * 주석·문자열 리터럴·인용 식별자(`"..."`/`[...]`/`` `...` ``)·`UPDATE OF col1, col2` 및
+ * `WHEN`/`BEGIN...END` 본문의 오인식을 방지하며, 비표준 헤더는 `null`을 반환해 Fail-Closed 처리한다.
+ */
+function parseTriggerTargetFromCreateSql(sql: string): ParsedTriggerTarget | null {
+  const tokens = tokenizeSqliteSql(sql);
+  let idx = 0;
+  if (!isUnquotedKeyword(tokens[idx], 'create')) return null;
+  idx += 1;
+  if (isUnquotedKeyword(tokens[idx], 'temp') || isUnquotedKeyword(tokens[idx], 'temporary')) {
+    idx += 1;
+  }
+  if (!isUnquotedKeyword(tokens[idx], 'trigger')) return null;
+  idx += 1;
+  if (
+    isUnquotedKeyword(tokens[idx], 'if') &&
+    isUnquotedKeyword(tokens[idx + 1], 'not') &&
+    isUnquotedKeyword(tokens[idx + 2], 'exists')
+  ) {
+    idx += 3;
+  }
+  // [schema.]trigger_name
+  const trigFirst = readDdlIdentifierValue(tokens[idx]);
+  if (!trigFirst) return null;
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const trigSecond = readDdlIdentifierValue(tokens[idx + 2]);
+    if (!trigSecond) return null;
+    idx += 3;
+  } else {
+    idx += 1;
+  }
+  // 선택 타이밍: BEFORE | AFTER | INSTEAD OF (생략 시 BEFORE)
+  if (isUnquotedKeyword(tokens[idx], 'before') || isUnquotedKeyword(tokens[idx], 'after')) {
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'instead') && isUnquotedKeyword(tokens[idx + 1], 'of')) {
+    idx += 2;
+  }
+  // 이벤트: DELETE | INSERT | UPDATE [OF col1, col2, ...]
+  if (isUnquotedKeyword(tokens[idx], 'delete') || isUnquotedKeyword(tokens[idx], 'insert')) {
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'update')) {
+    idx += 1;
+    if (isUnquotedKeyword(tokens[idx], 'of')) {
+      idx += 1;
+      if (!readDdlIdentifierValue(tokens[idx])) return null;
+      idx += 1;
+      while (tokens[idx]?.kind === 'punct' && tokens[idx].value === ',') {
+        idx += 1;
+        if (!readDdlIdentifierValue(tokens[idx])) return null;
+        idx += 1;
+      }
+    }
+  } else {
+    return null;
+  }
+  // ON [target_schema.]target_table
+  if (!isUnquotedKeyword(tokens[idx], 'on')) return null;
+  idx += 1;
+  const targetFirst = readDdlIdentifierValue(tokens[idx]);
+  if (!targetFirst) return null;
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const targetSecond = readDdlIdentifierValue(tokens[idx + 2]);
+    if (!targetSecond) return null;
+    return { targetSchema: targetFirst, targetTable: targetSecond };
+  }
+  return { targetSchema: null, targetTable: targetFirst };
+}
+
 function pickGenomeRowField(row: Record<string, unknown>, lowerColName: string): unknown {
   if (lowerColName in row) {
     return row[lowerColName];
@@ -2182,9 +2295,10 @@ export class ResearchStore {
       assertIsolatedResearchDbPath(this.researchDbPath, this.workspaceDbPath);
     }
 
+    const testHooks = PENDING_RESEARCH_STORE_TEST_HOOKS.get(options);
     this.db = new DatabaseSync(this.researchDbPath);
     try {
-      options.configureDatabase?.(this.db);
+      testHooks?.configureDatabase?.(this.db);
       this.initSchema();
       this.loadFrozenSeedsIdempotent(options.seedsDir ?? DEFAULT_SEEDS_DIR);
       this.recoverInterruptedRunsOnBoot();
@@ -2358,32 +2472,33 @@ export class ResearchStore {
   private collectCatalogObjectsFromMaster(
     masterTable: 'main.sqlite_master' | 'sqlite_temp_master',
     objectType: 'view' | 'trigger',
-  ): Array<{ name: string; sql: string }> {
+  ): Array<{ name: string; tblName: string; sql: string }> {
     const rows = this.db
-      .prepare(`SELECT name, sql FROM ${masterTable} WHERE type = '${objectType}' ORDER BY rowid ASC`)
-      .all() as Array<{ name: unknown; sql: unknown }>;
-    const list: Array<{ name: string; sql: string }> = [];
+      .prepare(`SELECT name, tbl_name, sql FROM ${masterTable} WHERE type = '${objectType}' ORDER BY rowid ASC`)
+      .all() as Array<{ name: unknown; tbl_name: unknown; sql: unknown }>;
+    const list: Array<{ name: string; tblName: string; sql: string }> = [];
     for (const r of rows) {
       const name = typeof r.name === 'string' ? r.name : '';
+      const tblName = typeof r.tbl_name === 'string' ? r.tbl_name : '';
       const sql = typeof r.sql === 'string' ? r.sql : '';
-      if (!name || !sql.trim()) {
+      if (!name || !tblName || !sql.trim()) {
         throw new ResearchHttpError(
           500,
           'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
           `재구성 불가능한 ${objectType} 정의가 감지되었습니다(${masterTable}).`,
         );
       }
-      list.push({ name, sql });
+      list.push({ name, tblName, sql });
     }
     return list;
   }
 
   private collectPersistentCatalogPlan(): {
     ownIndexesSql: string[];
-    allViews: Array<{ name: string; sql: string }>;
-    allTriggers: Array<{ name: string; sql: string }>;
-    tempViews: Array<{ name: string; sql: string }>;
-    tempTriggers: Array<{ name: string; sql: string }>;
+    allViews: Array<{ name: string; tblName: string; sql: string }>;
+    allTriggers: Array<{ name: string; tblName: string; sql: string }>;
+    tempViews: Array<{ name: string; tblName: string; sql: string }>;
+    tempTriggers: Array<{ name: string; tblName: string; sql: string }>;
   } {
     const ownIndexRows = this.db
       .prepare(
@@ -2408,6 +2523,67 @@ export class ResearchStore {
     const tempTriggers = this.collectCatalogObjectsFromMaster('sqlite_temp_master', 'trigger');
 
     return { ownIndexesSql, allViews, allTriggers, tempViews, tempTriggers };
+  }
+
+  /**
+   * `TEMP` 트리거 재생성 전에 스키마를 생략한 `ON <tbl>` 대상이 복수 스키마(`temp`·`main`·첨부 DB)에
+   * 동명 테이블/뷰로 공존하는지 검사한다. 스키마 생략 + 동명 충돌 시 재생성 과정에서 발화 대상이
+   * 원래 스키마(`main.<tbl>` 등)에서 `temp.<tbl>` 등으로 조용히 재바인딩될 수 있으므로 Fail-Closed 중단한다.
+   */
+  private assertTempTriggersSafeToRecreate(
+    tempTriggers: ReadonlyArray<{ name: string; tblName: string; sql: string }>,
+  ): void {
+    if (tempTriggers.length === 0) return;
+
+    const dbListRows = this.db.prepare('PRAGMA database_list').all() as Array<{ name?: unknown }>;
+    const schemasByLowerTarget = new Map<string, string[]>();
+    for (const row of dbListRows) {
+      if (typeof row.name !== 'string' || row.name.length === 0) continue;
+      const schemaName = row.name;
+      const escSchema = escapeSqliteIdentifier(schemaName);
+      const objRows = this.db
+        .prepare(`SELECT name FROM "${escSchema}".sqlite_master WHERE type IN ('table', 'view')`)
+        .all() as Array<{ name?: unknown }>;
+      for (const obj of objRows) {
+        if (typeof obj.name !== 'string' || obj.name.length === 0) continue;
+        const lowerName = toSqliteAsciiLower(obj.name);
+        const list = schemasByLowerTarget.get(lowerName);
+        if (list) {
+          if (!list.includes(schemaName)) list.push(schemaName);
+        } else {
+          schemasByLowerTarget.set(lowerName, [schemaName]);
+        }
+      }
+    }
+
+    for (const trg of tempTriggers) {
+      const parsed = parseTriggerTargetFromCreateSql(trg.sql);
+      if (!parsed || toSqliteAsciiLower(parsed.targetTable) !== toSqliteAsciiLower(trg.tblName)) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `임시 트리거(${trg.name})의 ON 대상 DDL을 안전하게 해석할 수 없어 마이그레이션을 중단했습니다.`,
+        );
+      }
+      if (parsed.targetSchema !== null) {
+        continue;
+      }
+      const matchingSchemas = schemasByLowerTarget.get(toSqliteAsciiLower(parsed.targetTable)) ?? [];
+      if (matchingSchemas.length > 1) {
+        throw new ResearchHttpError(
+          409,
+          'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+          `임시 트리거(${trg.name})의 대상(${parsed.targetTable})에 스키마가 생략되어 있고 복수 스키마(${matchingSchemas.join(', ')})에 동명 객체가 존재해 재바인딩 위험으로 마이그레이션을 Fail-Closed 중단했습니다.`,
+        );
+      }
+      if (matchingSchemas.length === 0) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `임시 트리거(${trg.name})의 대상 객체(${parsed.targetTable})를 카탈로그에서 확인할 수 없어 마이그레이션을 중단했습니다.`,
+        );
+      }
+    }
   }
 
   private inspectViewsBeforeMigration(
@@ -2448,7 +2624,7 @@ export class ResearchStore {
   private verifyViewsAndTriggersAfterMigration(
     schema: 'main' | 'temp',
     expectedViews: ReadonlyArray<{ name: string; sql: string }>,
-    expectedTriggers: ReadonlyArray<{ name: string; sql: string }>,
+    expectedTriggers: ReadonlyArray<{ name: string; tblName: string; sql: string }>,
     preSnapshot: ViewValidationSnapshot,
   ): void {
     const masterTable = schema === 'main' ? 'main.sqlite_master' : 'sqlite_temp_master';
@@ -2468,7 +2644,10 @@ export class ResearchStore {
     if (
       actualTriggers.length !== expectedTriggers.length ||
       actualTriggers.some(
-        (t, i) => t.name !== expectedTriggers[i].name || t.sql !== expectedTriggers[i].sql,
+        (t, i) =>
+          t.name !== expectedTriggers[i].name ||
+          t.tblName !== expectedTriggers[i].tblName ||
+          t.sql !== expectedTriggers[i].sql,
       )
     ) {
       throw new ResearchHttpError(
@@ -2681,8 +2860,9 @@ export class ResearchStore {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_FK_VIOLATION', `마이그레이션 전 기존 외래키 위반(${preFkViolations.length}건)이 감지되었습니다.`);
       }
 
-      // [R3-2 / R4-M1 / R4-M2 / R4-m1] 백업 전 main·temp 뷰/트리거 수집 및 컬럼명·확장 바인딩 스냅샷 사전 검증
+      // [R3-2 / R4-M1 / R4-M2 / R4-m1 / #357] 백업 전 main·temp 뷰/트리거 수집, 스키마 생략 TEMP 트리거 모호성 검사 및 뷰 스냅샷 사전 검증
       const plan = this.collectPersistentCatalogPlan();
+      this.assertTempTriggersSafeToRecreate(plan.tempTriggers);
       const preMainViewSnapshot = this.inspectViewsBeforeMigration('main', plan.allViews);
       const preTempViewSnapshot = this.inspectViewsBeforeMigration('temp', plan.tempViews);
 
@@ -2822,195 +3002,200 @@ export class ResearchStore {
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
       PRAGMA recursive_triggers = ON;
-
-      CREATE TABLE IF NOT EXISTS research_runs (
-        id TEXT PRIMARY KEY,
-        idempotency_key TEXT UNIQUE,
-        request_hash TEXT NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('queued','running','paused','completed','cancelled','failed')),
-        revision INTEGER NOT NULL DEFAULT 1,
-        lease_owner TEXT,
-        lease_expires_at TEXT,
-        fencing_token INTEGER NOT NULL DEFAULT 0,
-        dataset_id TEXT NOT NULL,
-        dataset_kind TEXT NOT NULL,
-        dataset_sha TEXT,
-        seed TEXT NOT NULL,
-        mode TEXT NOT NULL CHECK(mode IN ('evolution','guardrail_induction','ablation')),
-        budget_preset TEXT NOT NULL CHECK(budget_preset IN ('quick','standard','deep')),
-        parent_genome_id TEXT,
-        config_json TEXT NOT NULL,
-        progress_json TEXT NOT NULL,
-        checkpoint_json TEXT,
-        summary_json TEXT,
-        error_code TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_runs_state ON research_runs(state, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS research_run_events (
-        run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
-        seq INTEGER NOT NULL,
-        event_type TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        UNIQUE(run_id, seq)
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_run_events_lookup ON research_run_events(run_id, seq ASC);
-
-      CREATE TABLE IF NOT EXISTS research_trials (
-        trial_id TEXT PRIMARY KEY,
-        run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
-        trial_key TEXT,
-        lineage_id TEXT NOT NULL,
-        genome_id TEXT NOT NULL,
-        parent_genome_id TEXT,
-        family TEXT NOT NULL,
-        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
-        status TEXT NOT NULL CHECK(status IN ('registered','scored','failed','cancelled')),
-        train_score REAL,
-        holdout_score REAL,
-        metric_vector_json TEXT,
-        hard_gates_passed INTEGER,
-        gate_failures_json TEXT,
-        genome_json TEXT,
-        trial_evidence_json TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_trials_run ON research_trials(run_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS main.research_genomes (${RESEARCH_GENOMES_TARGET_COLUMNS_SQL});
-
-      CREATE INDEX IF NOT EXISTS main.idx_research_genomes_lineage ON research_genomes(lineage_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS research_arena_sessions (
-        id TEXT PRIMARY KEY,
-        dataset_id TEXT NOT NULL,
-        dataset_kind TEXT NOT NULL,
-        dataset_sha TEXT NOT NULL,
-        speed_mode TEXT NOT NULL CHECK(speed_mode IN ('realtime','accelerated','batch')),
-        state TEXT NOT NULL CHECK(state IN ('ready','running','paused','completed','halted','cancelled')),
-        revision INTEGER NOT NULL DEFAULT 1,
-        tape_cursor INTEGER NOT NULL DEFAULT 0,
-        total_bars INTEGER NOT NULL,
-        halted_at_seq INTEGER,
-        final_ledger_hash TEXT,
-        genome_ids_json TEXT NOT NULL,
-        standings_json TEXT NOT NULL,
-        telemetry_json TEXT NOT NULL,
-        events_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS research_candidates (
-        id TEXT PRIMARY KEY,
-        run_id TEXT NOT NULL REFERENCES research_runs(id),
-        genome_id TEXT NOT NULL REFERENCES research_genomes(genome_id),
-        artifact_hash TEXT NOT NULL,
-        eligible INTEGER NOT NULL CHECK(eligible IN (0, 1)),
-        recommended_stage TEXT NOT NULL CHECK(recommended_stage IN ('research','arena','candidate','paper_probation')),
-        primary_reason TEXT,
-        reasons_json TEXT NOT NULL,
-        compatible_contract_dto_json TEXT,
-        evidence_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_candidates_run ON research_candidates(run_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS corporate_action_ledger_versions (
-        version INTEGER PRIMARY KEY AUTOINCREMENT,
-        events_sha256 TEXT NOT NULL CHECK (
-          length(events_sha256) = 64 AND
-          events_sha256 GLOB '[0-9a-f]*' AND
-          NOT (events_sha256 GLOB '*[^0-9a-f]*')
-        ),
-        rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
-        coverage_json TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('draft','verified','rejected')),
-        cross_check_report_json TEXT,
-        verified_at TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS corporate_action_events (
-        event_id TEXT PRIMARY KEY,
-        code TEXT NOT NULL CHECK (code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'),
-        event_type TEXT NOT NULL CHECK (
-          event_type IN (
-            'split',
-            'reverse_split',
-            'bonus_issue',
-            'rights_issue',
-            'stock_dividend',
-            'capital_reduction',
-            'merger',
-            'spinoff',
-            'cash_dividend'
-          )
-        ),
-        announce_date TEXT NOT NULL CHECK (
-          announce_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
-          date(announce_date) IS NOT NULL AND
-          date(announce_date) = announce_date
-        ),
-        ex_date TEXT NOT NULL CHECK (
-          ex_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
-          date(ex_date) IS NOT NULL AND
-          date(ex_date) = ex_date AND
-          announce_date <= ex_date
-        ),
-        ratio_num INTEGER NOT NULL CHECK (typeof(ratio_num) = 'integer' AND ratio_num > 0),
-        ratio_den INTEGER NOT NULL CHECK (typeof(ratio_den) = 'integer' AND ratio_den > 0),
-        ex_base_price REAL CHECK (ex_base_price IS NULL OR ex_base_price > 0),
-        prev_close_ref REAL CHECK (prev_close_ref IS NULL OR prev_close_ref > 0),
-        cash_amount REAL CHECK (cash_amount IS NULL OR cash_amount >= 0),
-        source_kind TEXT NOT NULL CHECK (source_kind IN ('dart','kind','ksd','manual')),
-        source_url TEXT NOT NULL CHECK (source_url GLOB 'https://*'),
-        source_doc_sha256 TEXT NOT NULL CHECK (
-          length(source_doc_sha256) = 64 AND
-          source_doc_sha256 GLOB '[0-9a-f]*' AND
-          NOT (source_doc_sha256 GLOB '*[^0-9a-f]*')
-        ),
-        rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
-        supersedes_event_id TEXT CHECK (
-          supersedes_event_id IS NULL OR supersedes_event_id <> event_id
-        ),
-        ledger_version INTEGER NOT NULL REFERENCES corporate_action_ledger_versions(version),
-        recorded_at TEXT NOT NULL,
-        UNIQUE(code, ex_date, event_type, source_doc_sha256)
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_corporate_action_events_code_ex
-      ON corporate_action_events(code, ex_date, event_id);
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_corporate_action_events_supersedes_unique
-      ON corporate_action_events(supersedes_event_id)
-      WHERE supersedes_event_id IS NOT NULL;
     `);
 
-    ensureCorporateActionAppendOnlyTriggers(this.db);
+    // 신규 빈 테이블 생성부터 append-only 트리거·보조 컬럼·인덱스 초기화까지 단일 BEGIN IMMEDIATE 트랜잭션으로 원자화
+    this.inTransaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS research_runs (
+          id TEXT PRIMARY KEY,
+          idempotency_key TEXT UNIQUE,
+          request_hash TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('queued','running','paused','completed','cancelled','failed')),
+          revision INTEGER NOT NULL DEFAULT 1,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          fencing_token INTEGER NOT NULL DEFAULT 0,
+          dataset_id TEXT NOT NULL,
+          dataset_kind TEXT NOT NULL,
+          dataset_sha TEXT,
+          seed TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK(mode IN ('evolution','guardrail_induction','ablation')),
+          budget_preset TEXT NOT NULL CHECK(budget_preset IN ('quick','standard','deep')),
+          parent_genome_id TEXT,
+          config_json TEXT NOT NULL,
+          progress_json TEXT NOT NULL,
+          checkpoint_json TEXT,
+          summary_json TEXT,
+          error_code TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
 
-    const ensureColumn = (table: string, column: string, definition: string) => {
-      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: unknown }>;
-      if (!cols.some((c) => String(c.name) === column)) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-      }
-    };
-    ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
-    ensureColumn('research_trials', 'trial_key', 'TEXT');
-    ensureColumn('research_trials', 'genome_json', 'TEXT');
-    ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
-    this.db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_research_trials_run_trial_key
-      ON research_trials(run_id, trial_key)
-      WHERE trial_key IS NOT NULL;
-    `);
+        CREATE INDEX IF NOT EXISTS idx_research_runs_state ON research_runs(state, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS research_run_events (
+          run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+          seq INTEGER NOT NULL,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(run_id, seq)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_research_run_events_lookup ON research_run_events(run_id, seq ASC);
+
+        CREATE TABLE IF NOT EXISTS research_trials (
+          trial_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+          trial_key TEXT,
+          lineage_id TEXT NOT NULL,
+          genome_id TEXT NOT NULL,
+          parent_genome_id TEXT,
+          family TEXT NOT NULL,
+          unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+          status TEXT NOT NULL CHECK(status IN ('registered','scored','failed','cancelled')),
+          train_score REAL,
+          holdout_score REAL,
+          metric_vector_json TEXT,
+          hard_gates_passed INTEGER,
+          gate_failures_json TEXT,
+          genome_json TEXT,
+          trial_evidence_json TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_research_trials_run ON research_trials(run_id, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS main.research_genomes (${RESEARCH_GENOMES_TARGET_COLUMNS_SQL});
+
+        CREATE INDEX IF NOT EXISTS main.idx_research_genomes_lineage ON research_genomes(lineage_id, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS research_arena_sessions (
+          id TEXT PRIMARY KEY,
+          dataset_id TEXT NOT NULL,
+          dataset_kind TEXT NOT NULL,
+          dataset_sha TEXT NOT NULL,
+          speed_mode TEXT NOT NULL CHECK(speed_mode IN ('realtime','accelerated','batch')),
+          state TEXT NOT NULL CHECK(state IN ('ready','running','paused','completed','halted','cancelled')),
+          revision INTEGER NOT NULL DEFAULT 1,
+          tape_cursor INTEGER NOT NULL DEFAULT 0,
+          total_bars INTEGER NOT NULL,
+          halted_at_seq INTEGER,
+          final_ledger_hash TEXT,
+          genome_ids_json TEXT NOT NULL,
+          standings_json TEXT NOT NULL,
+          telemetry_json TEXT NOT NULL,
+          events_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS research_candidates (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES research_runs(id),
+          genome_id TEXT NOT NULL REFERENCES research_genomes(genome_id),
+          artifact_hash TEXT NOT NULL,
+          eligible INTEGER NOT NULL CHECK(eligible IN (0, 1)),
+          recommended_stage TEXT NOT NULL CHECK(recommended_stage IN ('research','arena','candidate','paper_probation')),
+          primary_reason TEXT,
+          reasons_json TEXT NOT NULL,
+          compatible_contract_dto_json TEXT,
+          evidence_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_research_candidates_run ON research_candidates(run_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS corporate_action_ledger_versions (
+          version INTEGER PRIMARY KEY AUTOINCREMENT,
+          events_sha256 TEXT NOT NULL CHECK (
+            length(events_sha256) = 64 AND
+            events_sha256 GLOB '[0-9a-f]*' AND
+            NOT (events_sha256 GLOB '*[^0-9a-f]*')
+          ),
+          rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
+          coverage_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('draft','verified','rejected')),
+          cross_check_report_json TEXT,
+          verified_at TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS corporate_action_events (
+          event_id TEXT PRIMARY KEY,
+          code TEXT NOT NULL CHECK (code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'),
+          event_type TEXT NOT NULL CHECK (
+            event_type IN (
+              'split',
+              'reverse_split',
+              'bonus_issue',
+              'rights_issue',
+              'stock_dividend',
+              'capital_reduction',
+              'merger',
+              'spinoff',
+              'cash_dividend'
+            )
+          ),
+          announce_date TEXT NOT NULL CHECK (
+            announce_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
+            date(announce_date) IS NOT NULL AND
+            date(announce_date) = announce_date
+          ),
+          ex_date TEXT NOT NULL CHECK (
+            ex_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
+            date(ex_date) IS NOT NULL AND
+            date(ex_date) = ex_date AND
+            announce_date <= ex_date
+          ),
+          ratio_num INTEGER NOT NULL CHECK (typeof(ratio_num) = 'integer' AND ratio_num > 0),
+          ratio_den INTEGER NOT NULL CHECK (typeof(ratio_den) = 'integer' AND ratio_den > 0),
+          ex_base_price REAL CHECK (ex_base_price IS NULL OR ex_base_price > 0),
+          prev_close_ref REAL CHECK (prev_close_ref IS NULL OR prev_close_ref > 0),
+          cash_amount REAL CHECK (cash_amount IS NULL OR cash_amount >= 0),
+          source_kind TEXT NOT NULL CHECK (source_kind IN ('dart','kind','ksd','manual')),
+          source_url TEXT NOT NULL CHECK (source_url GLOB 'https://*'),
+          source_doc_sha256 TEXT NOT NULL CHECK (
+            length(source_doc_sha256) = 64 AND
+            source_doc_sha256 GLOB '[0-9a-f]*' AND
+            NOT (source_doc_sha256 GLOB '*[^0-9a-f]*')
+          ),
+          rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
+          supersedes_event_id TEXT CHECK (
+            supersedes_event_id IS NULL OR supersedes_event_id <> event_id
+          ),
+          ledger_version INTEGER NOT NULL REFERENCES corporate_action_ledger_versions(version),
+          recorded_at TEXT NOT NULL,
+          UNIQUE(code, ex_date, event_type, source_doc_sha256)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_corporate_action_events_code_ex
+        ON corporate_action_events(code, ex_date, event_id);
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_corporate_action_events_supersedes_unique
+        ON corporate_action_events(supersedes_event_id)
+        WHERE supersedes_event_id IS NOT NULL;
+      `);
+
+      ensureCorporateActionAppendOnlyTriggers(this.db);
+
+      const ensureColumn = (table: string, column: string, definition: string) => {
+        const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: unknown }>;
+        if (!cols.some((c) => String(c.name) === column)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+        }
+      };
+      ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
+      ensureColumn('research_trials', 'trial_key', 'TEXT');
+      ensureColumn('research_trials', 'genome_json', 'TEXT');
+      ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
+      this.db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_research_trials_run_trial_key
+        ON research_trials(run_id, trial_key)
+        WHERE trial_key IS NOT NULL;
+      `);
+    });
   }
 
   /**
@@ -5164,5 +5349,23 @@ export class ResearchStore {
     if (this.closed) return;
     this.closed = true;
     this.db.close();
+  }
+}
+
+/**
+ * 테스트 계측 전용 `ResearchStore` 생성 헬퍼.
+ * 프로덕션 코드에서는 `new ResearchStore(options)`를 사용하고, `DatabaseSync` 레벨
+ * `setAuthorizer`·`PRAGMA`·임시 객체 주입이 필요한 단위 테스트에서만 본 헬퍼를 사용한다.
+ */
+export function createResearchStoreForTesting(
+  options: ResearchStoreOptions,
+  hooks: ResearchStoreTestHooks = {},
+): ResearchStore {
+  const scopedOptions: ResearchStoreOptions = { ...options };
+  PENDING_RESEARCH_STORE_TEST_HOOKS.set(scopedOptions, hooks);
+  try {
+    return new ResearchStore(scopedOptions);
+  } finally {
+    PENDING_RESEARCH_STORE_TEST_HOOKS.delete(scopedOptions);
   }
 }
