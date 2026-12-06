@@ -28,6 +28,8 @@ type TrackedDemoOrder = Order & {
 
 type TrackedDemoState = State & {
   demoReviseReceipts?: DemoOrderRevisionReceipt[];
+  /** 정정 영수증 상한(`MAX_DEMO_REVISE_RECEIPTS`) 초과로 과거 영수증이 퇴거된 이력 여부(SQLite 영속 전용). */
+  demoReviseReceiptsEvicted?: boolean;
 };
 
 /**
@@ -42,11 +44,16 @@ export function sanitizeDemoOrderForResponse(order: Order): Order {
 
 /**
  * HTTP `GET /api/state` 직렬화용 워크스페이스 상태 투영:
- * 서버 내부 멱등 영수증(`demoReviseReceipts`)과 주문별 원 접수 스냅샷(`originalQty`, `originalPrice`)을 제외한다.
+ * 서버 내부 멱등 영수증(`demoReviseReceipts`, `demoReviseReceiptsEvicted`)과
+ * 주문별 원 접수 스냅샷(`originalQty`, `originalPrice`)을 제외한다.
  */
 export function sanitizeDemoStateForResponse(state: State): State {
   const tracked: TrackedDemoState = state;
-  const { demoReviseReceipts: _demoReviseReceipts, ...publicState } = tracked;
+  const {
+    demoReviseReceipts: _demoReviseReceipts,
+    demoReviseReceiptsEvicted: _demoReviseReceiptsEvicted,
+    ...publicState
+  } = tracked;
   return {
     ...publicState,
     orders: publicState.orders.map(sanitizeDemoOrderForResponse),
@@ -90,18 +97,20 @@ export function placeOrder(state: State, input: OrderInputPayload, source = 'man
   if (existing) {
     const existingOrderType: DemoOrderType = existing.orderType ?? 'LIMIT';
     const trackedExisting: TrackedDemoOrder = existing;
-    const originalQty =
+    const hasValidOriginalQty =
       typeof trackedExisting.originalQty === 'number' &&
       Number.isSafeInteger(trackedExisting.originalQty) &&
-      trackedExisting.originalQty > 0
-        ? trackedExisting.originalQty
-        : existing.qty;
-    const originalPrice =
+      trackedExisting.originalQty > 0;
+    const hasValidOriginalPrice =
       typeof trackedExisting.originalPrice === 'number' &&
       Number.isSafeInteger(trackedExisting.originalPrice) &&
-      trackedExisting.originalPrice > 0
-        ? trackedExisting.originalPrice
-        : existing.price;
+      trackedExisting.originalPrice > 0;
+    // 이미 정정된 구형 레코드에 원 접수 스냅샷(originalQty/originalPrice)이 없으면 원본 의도를 검증할 수 없으므로 fail-closed 거부한다.
+    if (existing.revisedAt !== undefined && (!hasValidOriginalQty || !hasValidOriginalPrice)) {
+      throw new Error('동일 요청 ID로 다른 주문을 보낼 수 없습니다.');
+    }
+    const originalQty = hasValidOriginalQty ? trackedExisting.originalQty! : existing.qty;
+    const originalPrice = hasValidOriginalPrice ? trackedExisting.originalPrice! : existing.price;
     if (
       existing.code !== input.code ||
       originalQty !== input.qty ||
@@ -217,12 +226,16 @@ export function placeOrder(state: State, input: OrderInputPayload, source = 'man
   return order;
 }
 /**
- * 미체결 DEMO 지정가 주문의 수량·단가를 단일 트랜잭션 안에서 원자적으로 정정한다.
+ * 미체결 DEMO 지정가 주문의 수량·단가를 원자적으로 정정하고,
+ * 멱등 재응답 여부(`idempotent`)를 함께 반환한다(HTTP 경로의 무변이·revision 보존용).
  */
-export function reviseOrder(state: State, input: OrderReviseInput): Order {
+export function reviseOrderWithMeta(
+  state: State,
+  input: OrderReviseInput,
+): { order: Order; idempotent: boolean } {
   const trackedState: TrackedDemoState = state;
-  const revisionRequestId =
-    typeof input.requestId === 'string' && input.requestId.length > 0 ? input.requestId : undefined;
+  const trimmedRequestId = typeof input.requestId === 'string' ? input.requestId.trim() : '';
+  const revisionRequestId = trimmedRequestId.length > 0 ? trimmedRequestId : undefined;
   if (revisionRequestId !== undefined) {
     const receipts = Array.isArray(trackedState.demoReviseReceipts)
       ? trackedState.demoReviseReceipts
@@ -245,7 +258,15 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
       if (!matchedOrder) {
         throw new DemoOrderError(404, 'demo-order-not-found', '정정할 데모 주문을 찾지 못했습니다.');
       }
-      return matchedOrder;
+      // 후속 정정(R2)·체결·취소 등으로 이미 대체 또는 종료된 주문에 이전 정정(R1)이 지연 재도착하면 409 충돌로 fail-closed 거부한다.
+      if (matchedOrder.status !== 'pending' || matchedOrder.revisedAt !== receipt.revisedAt) {
+        throw new DemoOrderError(
+          409,
+          'demo-order-revision-conflict',
+          '이미 후속 정정·체결 또는 취소로 변경된 주문입니다. 최신 상태를 확인하세요.',
+        );
+      }
+      return { order: matchedOrder, idempotent: true };
     }
   }
   const target = state.orders.find(o => o.id === input.id);
@@ -255,6 +276,18 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
   const targetOrderType: DemoOrderType = target.orderType ?? 'LIMIT';
   if (target.status !== 'pending' || targetOrderType === 'MARKET') {
     throw new DemoOrderError(409, 'demo-order-not-pending', '미체결 지정가 주문만 정정할 수 있습니다.');
+  }
+  // 영수증 버퍼 상한 초과 퇴거 이력이 있는 경우, 무토큰(expectedRevisedAt 생략) requestId 요청의 과거값 재적용을 원천 차단한다.
+  if (
+    revisionRequestId !== undefined &&
+    input.expectedRevisedAt === undefined &&
+    trackedState.demoReviseReceiptsEvicted === true
+  ) {
+    throw new DemoOrderError(
+      409,
+      'demo-order-revision-conflict',
+      '정정 멱등 이력이 상한을 초과해 토큰 없는 요청을 확인할 수 없습니다. 최신 expectedRevisedAt 토큰으로 다시 정정하세요.',
+    );
   }
   const currentRevisionToken = target.revisedAt ?? target.createdAt;
   if (input.expectedRevisedAt !== undefined && input.expectedRevisedAt !== currentRevisionToken) {
@@ -334,9 +367,13 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
   target.price = input.price;
   target.revisedAt = nowIso;
   if (revisionRequestId !== undefined) {
-    const nextReceipts = Array.isArray(trackedState.demoReviseReceipts)
-      ? trackedState.demoReviseReceipts.slice(0, MAX_DEMO_REVISE_RECEIPTS - 1)
+    const prevReceipts = Array.isArray(trackedState.demoReviseReceipts)
+      ? trackedState.demoReviseReceipts
       : [];
+    if (prevReceipts.length >= MAX_DEMO_REVISE_RECEIPTS) {
+      trackedState.demoReviseReceiptsEvicted = true;
+    }
+    const nextReceipts = prevReceipts.slice(0, MAX_DEMO_REVISE_RECEIPTS - 1);
     nextReceipts.unshift({
       requestId: revisionRequestId,
       orderId: target.id,
@@ -354,7 +391,14 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
     'info',
     { environment: 'demo', target: 'orders', ...(revisionRequestId ? { requestId: revisionRequestId } : {}) },
   );
-  return target;
+  return { order: target, idempotent: false };
+}
+
+/**
+ * 미체결 DEMO 지정가 주문의 수량·단가를 단일 트랜잭션 안에서 원자적으로 정정한다.
+ */
+export function reviseOrder(state: State, input: OrderReviseInput): Order {
+  return reviseOrderWithMeta(state, input).order;
 }
 export function cancelOrder(state: State, id: string) {
   const order = state.orders.find(o => o.id === id);

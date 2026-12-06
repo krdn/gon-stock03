@@ -29,13 +29,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
 import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
-import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
+import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrderWithMeta, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
 import { PaperBroker, PaperLocalRejectedError, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
-import type { StateSnapshot } from '../shared/model.ts';
+import type { Order, StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
 import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts';
@@ -1102,6 +1102,32 @@ export function makeServer(
           json(res, 200, {});
           return;
         }
+        if (path === '/api/orders/revise') {
+          const parsedRevise = orderReviseInput.parse(input);
+          const idempotentReplaySentinel = Symbol('demo-revise-idempotent-replay');
+          let replayedOrder: Order | null = null;
+          let reviseResponse: { order: Order; message: string };
+          try {
+            reviseResponse = store.update(state => {
+              const outcome = reviseOrderWithMeta(state, parsedRevise);
+              const sanitizedOrder = sanitizeDemoOrderForResponse(outcome.order);
+              // 멱등 재응답은 SQLite 쓰기와 revision 증가 없이 즉시 트랜잭션을 롤백해 무변이를 보장한다.
+              if (outcome.idempotent) {
+                replayedOrder = sanitizedOrder;
+                throw idempotentReplaySentinel;
+              }
+              return { order: sanitizedOrder, message: '미체결 데모 주문을 정정했습니다.' };
+            });
+          } catch (reviseErr) {
+            if (reviseErr === idempotentReplaySentinel && replayedOrder !== null) {
+              reviseResponse = { order: replayedOrder, message: '미체결 데모 주문을 정정했습니다.' };
+            } else {
+              throw reviseErr;
+            }
+          }
+          json(res, 200, reviseResponse);
+          return;
+        }
         const result = store.update(state => {
           switch (path) {
             case '/api/orders': {
@@ -1112,10 +1138,6 @@ export function makeServer(
                   ? '데모 시장가 주문을 현재 합성 시세로 즉시 체결했습니다.'
                   : '데모 주문을 접수했습니다. 체결은 다음 봉에서 평가합니다.',
               };
-            }
-            case '/api/orders/revise': {
-              const order = sanitizeDemoOrderForResponse(reviseOrder(state, orderReviseInput.parse(input)));
-              return { order, message: '미체결 데모 주문을 정정했습니다.' };
             }
             case '/api/orders/cancel': cancelOrder(state, idInput.parse(input).id); return { message: '미체결 주문을 취소했습니다.' };
             case '/api/tick': advanceTick(state); return { message: `데모 봉 #${state.tick}에서 체결과 전략 신호를 평가했습니다.` };
