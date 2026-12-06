@@ -9,7 +9,7 @@
 | --- | --- |
 | `/settings` 연결·설정 | #259 `712ee8f` · #275 `66aac9d` |
 | `/trade` 트레이딩 | #261 `9ddfd30` |
-| `/orders` 주문·체결 | #263 `9460dd2` |
+| `/orders` 주문·체결 | #263 `9460dd2` · #317 업그레이드(#318 `9e98fda` · #319 `e4539cc`, 후속 정리 [#320](https://github.com/krdn/gon-stock03/issues/320)) |
 | `/portfolio` 포트폴리오 | #265 `1808799` |
 | `/risk` 위험관리 | #267 `7bbb32e` |
 | `/journal` 매매일지 | #269 `61eedb1` |
@@ -29,6 +29,7 @@
 - **병렬 E2E 포트 격리**: [#291](https://github.com/krdn/gon-stock03/pull/291) `bd4ca86` · 동적 `E2E_PORT` 및 보조 fixture 23곳 `listen(0)` 전환.
 - **E2E 마운트 레이스 해소**: [#294](https://github.com/krdn/gon-stock03/pull/294) `13fa1ea` · `trading-settings.spec.ts` 초기 마운트 `<Routes key={instanceId}>` 레이스 수정.
 - **기준선 검증 (PR #300 · `6ebdcdc1`)**: PR #300 본문 보고 및 개별 CI 로그(`46347102455`) 기준 단위 `438/438`, 격리 Playwright E2E `478/478`, PR CI `4/4` 통과. 병합 후 `main` CI 및 문서 Draft CI와는 별개 기록.
+- **`/orders` 업그레이드 및 후속 정리 (`#317` · `#320`)**: [#318](https://github.com/krdn/gon-stock03/pull/318)(`9e98fda`)·[#319](https://github.com/krdn/gon-stock03/pull/319)(`e4539cc`)로 KIS 기본 2축 전환·원장 보강·클린 라이트 UI/UX 완료(이슈 [#317](https://github.com/krdn/gon-stock03/issues/317) 종결). 후속 이슈 [#320](https://github.com/krdn/gon-stock03/issues/320)의 항목 1~6(닫힌 감사 패널 재조회 E2E 대기 조건, PR-1 변이 테스트 5종, `syncStateAfterAction` 15초 총량 타임아웃, 기간 필터 탭 복귀 표·`<details>`·포커스 유지 + Fail-Closed, 성능/엣지 문서 정밀화)을 정리하며, 항목 7(`/paper` 호환 raw `/api/kis/audit` DTO 전환)은 Phase 2 [#346](https://github.com/krdn/gon-stock03/issues/346) 연계 범위로 유지한다.
 
 ## 운영 · 미검증 경계 · 재개
 
