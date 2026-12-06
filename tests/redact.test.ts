@@ -1953,3 +1953,294 @@ test('#360-30 (R6-M1·R6-M2·R6-M3): 단일 = 패딩 소문자 Basic Base64, OAu
     assert.equal(p3, p2, `R7 3패스 멱등성 불일치: ${raw}`);
   }
 });
+
+test('#360-31 (R7-M1): OAuth·Digest·Authorization·커스텀 BWS 실패/불일치 경로 및 다중 미매칭 앵커 16→64→128KiB O(N) 선형성 검증', () => {
+  // 기능 경계 검증: 중복 OAuth 키워드·비-OAuth 중첩·실패 꼬리
+  assert.equal(
+    redactSensitive('OAuth OAuth oauth_token="tk-synth"', [], {}),
+    'OAuth OAuth [REDACTED]',
+  );
+  assert.equal(
+    redactSensitive('OAuth a=OAuth oauth_token="tk-synth"', [], {}),
+    'OAuth a=OAuth [REDACTED]',
+  );
+  const unchangedOAuthCases = [
+    'OAuth realm="x", status=401 OAuth realm="y", status=401',
+    'OAuth realm=   =',
+    'OAuth a="OAuth x=1", status=401',
+    'OAuth status = 401, retry = false',
+  ];
+  for (const raw of unchangedOAuthCases) {
+    assert.equal(redactSensitive(raw, [], {}), raw, `oauth_* 없는 입력 오탐 금지: ${raw}`);
+  }
+
+  // 16 / 64 / 128 KiB 5회 중앙값(워밍업 3회 제외) 선형성 검증
+  const measureMedian5 = (fn: () => void): number => {
+    for (let i = 0; i < 3; i += 1) fn();
+    const samples: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const t0 = performance.now();
+      fn();
+      samples.push(performance.now() - t0);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[2]!;
+  };
+
+  const r8Builders: Array<{
+    name: string;
+    build: (bytes: number) => string;
+    verify?: (out: string, raw: string) => void;
+  }> = [
+    {
+      name: '정상 OAuth BWS 목록',
+      build: (n) =>
+        `OAuth realm="Ex", ${'status=401, '.repeat(Math.floor(n / 12))}oauth_token="tk-synth"`,
+      verify: (out) => {
+        assert.equal(out.includes('tk-synth'), false);
+        assert.ok(out.startsWith('OAuth [REDACTED], status=401'));
+      },
+    },
+    {
+      name: 'OAuth 공백 홍수 + "=" 실패 꼬리',
+      build: (n) => `OAuth realm=${' '.repeat(n)}=`,
+      verify: (out, raw) => assert.equal(out, raw),
+    },
+    {
+      name: 'OAuth 이스케이프 \\t 홍수 + "=" 실패 꼬리',
+      build: (n) => `OAuth realm=${'\\t'.repeat(Math.floor(n / 2))}=`,
+      verify: (out, raw) => assert.equal(out, raw),
+    },
+    {
+      name: 'OAuth 공백 홍수 + JSON ":" 불일치 꼬리',
+      build: (n) => `OAuth realm=${' '.repeat(Math.floor(n / 2))}"${' '.repeat(Math.floor(n / 2))}:`,
+      verify: (out, raw) => assert.equal(out, raw),
+    },
+    {
+      name: 'oauth_* 없는 대량 BWS 파라미터 목록',
+      build: (n) => `OAuth ${'status = 401, '.repeat(Math.floor(n / 14))}end = 1`,
+      verify: (out, raw) => assert.equal(out, raw),
+    },
+    {
+      name: '다중 미매칭 OAuth 앵커 반복',
+      build: (n) => 'OAuth realm="x", status=401 '.repeat(Math.floor(n / 28)),
+      verify: (out, raw) => assert.equal(out, raw),
+    },
+    {
+      name: '커스텀 스킴 BWS 실패 경로',
+      build: (n) => `Authorization: CustomScheme code =${' '.repeat(n)}=`,
+      verify: (out) => assert.ok(out.startsWith('Authorization=[REDACTED] =')),
+    },
+  ];
+
+  const MAX_LEN = 256 * 1024;
+  for (const b of r8Builders) {
+    const s16 = b.build(16_384);
+    const s64 = b.build(65_536);
+    const s128 = b.build(131_072);
+    let out128 = '';
+    const m16 = measureMedian5(() => {
+      redactSensitive(s16, [], {}, MAX_LEN);
+    });
+    const m64 = measureMedian5(() => {
+      redactSensitive(s64, [], {}, MAX_LEN);
+    });
+    const m128 = measureMedian5(() => {
+      out128 = redactSensitive(s128, [], {}, MAX_LEN);
+    });
+    b.verify?.(out128, s128);
+    // Θ(N²)이면 16→128KiB에서 64배 폭증(수천~수만 ms); 선형 예산(80ms 이내 & 선형 배율 범위) 엄격 검증
+    assert.ok(
+      m128 < 80 && m128 < Math.max(25, m16 * 20) && m128 < Math.max(25, m64 * 5),
+      `[${b.name}] 16→64→128KiB 선형성 초과(16KiB=${m16.toFixed(2)}ms, 64KiB=${m64.toFixed(2)}ms, 128KiB=${m128.toFixed(2)}ms)`,
+    );
+  }
+});
+
+test('#360-32 (R7-M2): 커스텀 스킴 첫 파라미터 BWS 전 변형 마스킹·Base64 패딩 보존·JSON 무결성·3패스 멱등성 검증', () => {
+  const customCases: Array<{
+    name: string;
+    raw: string;
+    expected: string;
+    forbiddenSecrets: string[];
+    checkJson?: 'single' | 'double';
+  }> = [
+    {
+      name: '양쪽 공백 BWS',
+      raw: 'Authorization: CustomScheme code = secret_code_123',
+      expected: 'Authorization=[REDACTED]',
+      forbiddenSecrets: ['secret_code_123'],
+    },
+    {
+      name: '왼쪽만 공백 BWS',
+      raw: 'Authorization: CustomScheme code =secret_code_123',
+      expected: 'Authorization=[REDACTED]',
+      forbiddenSecrets: ['secret_code_123'],
+    },
+    {
+      name: '오른쪽만 공백 BWS(code=)',
+      raw: 'Authorization: CustomScheme code= secret_code_123',
+      expected: 'Authorization=[REDACTED]',
+      forbiddenSecrets: ['secret_code_123'],
+    },
+    {
+      name: '오른쪽만 공백 BWS(3자 key=·camelCase accessToken=·TitleCase Session=)',
+      raw: 'Authorization: CustomScheme key= secret_k1\nAuthorization: CustomScheme accessToken= secret_k2\nAuthorization: CustomScheme Session= secret_k3',
+      expected: 'Authorization=[REDACTED]\nAuthorization=[REDACTED]\nAuthorization=[REDACTED]',
+      forbiddenSecrets: ['secret_k1', 'secret_k2', 'secret_k3'],
+    },
+    {
+      name: '오른쪽만 공백 BWS + Base64 값',
+      raw: `Authorization: CustomScheme code= ${SYNTH_BASIC_USER_SECRET}`,
+      expected: 'Authorization=[REDACTED]',
+      forbiddenSecrets: [SYNTH_BASIC_USER_SECRET],
+    },
+    {
+      name: '인용 값("..."·\'...\'·이스케이프 \')',
+      raw: [
+        'Authorization: CustomScheme code = "secret_code_123"',
+        "Authorization: CustomScheme code = 'secret_code_456'",
+        'Authorization: CustomScheme code= "secret_code_789"',
+        "Authorization: CustomScheme code = 'sec\\'ret_000', status=401",
+      ].join('\n'),
+      expected: [
+        'Authorization=[REDACTED]',
+        'Authorization=[REDACTED]',
+        'Authorization=[REDACTED]',
+        'Authorization=[REDACTED], status=401',
+      ].join('\n'),
+      forbiddenSecrets: ['secret_code_123', 'secret_code_456', 'secret_code_789', 'ret_000'],
+    },
+    {
+      name: 'JSON 직렬화 Authorization 키',
+      raw: JSON.stringify({ Authorization: 'CustomScheme code = "secret_code_123"' }),
+      expected: '{"Authorization":"[REDACTED]"}',
+      forbiddenSecrets: ['secret_code_123'],
+      checkJson: 'single',
+    },
+    {
+      name: 'JSON 직렬화 msg 내 Authorization 커스텀 BWS',
+      raw: JSON.stringify({ msg: 'Authorization: CustomScheme code = "secret_code_123"' }),
+      expected: '{"msg":"Authorization=[REDACTED]"}',
+      forbiddenSecrets: ['secret_code_123'],
+      checkJson: 'single',
+    },
+    {
+      name: '이중 직렬화 JSON Authorization 키',
+      raw: JSON.stringify(
+        JSON.stringify({ Authorization: 'CustomScheme code = "secret_code_123"' }),
+      ),
+      expected: JSON.stringify(JSON.stringify({ Authorization: '[REDACTED]' })),
+      forbiddenSecrets: ['secret_code_123'],
+      checkJson: 'double',
+    },
+    {
+      name: '이중 직렬화 JSON msg 내 Authorization 커스텀 BWS',
+      raw: JSON.stringify(
+        JSON.stringify({ msg: 'Authorization: CustomScheme code = "secret_code_123"' }),
+      ),
+      expected: JSON.stringify(JSON.stringify({ msg: 'Authorization=[REDACTED]' })),
+      forbiddenSecrets: ['secret_code_123'],
+      checkJson: 'double',
+    },
+    {
+      name: '실제 탭 및 JSON 이스케이프 \\t BWS',
+      raw: 'Authorization: CustomScheme code\t=\tsecret_tab_1',
+      expected: 'Authorization=[REDACTED]',
+      forbiddenSecrets: ['secret_tab_1'],
+    },
+    {
+      name: 'JSON 문자열 내 이스케이프 \\t BWS',
+      raw: '{"msg":"Authorization: CustomScheme code\\t=\\tsecret_tab_2"}',
+      expected: '{"msg":"Authorization=[REDACTED]"}',
+      forbiddenSecrets: ['secret_tab_2'],
+      checkJson: 'single',
+    },
+    {
+      name: 'Proxy-Authorization 및 후속 status=401·realm/token·세미콜론',
+      raw: [
+        'Proxy-Authorization: CustomScheme code = secret_code_123, status=401',
+        'Authorization: CustomScheme realm = "Example", token = secret_tok',
+        'Authorization: CustomScheme code = secret_code_123; status=401',
+        'Authorization: CustomScheme code = secret_code_123; token = secret_tok; status=401',
+      ].join('\n'),
+      expected: [
+        'Proxy-Authorization=[REDACTED], status=401',
+        'Authorization=[REDACTED]',
+        'Authorization=[REDACTED]; status=401',
+        'Authorization=[REDACTED]; status=401',
+      ].join('\n'),
+      forbiddenSecrets: ['secret_code_123', 'secret_tok'],
+    },
+    {
+      name: '빈 첫 값 + 후속 파라미터',
+      raw: 'Authorization: CustomScheme code = , token = secret_tok',
+      expected: 'Authorization=[REDACTED]',
+      forbiddenSecrets: ['secret_tok'],
+    },
+    {
+      name: '말미 잘린 JSON 내 커스텀 BWS 닫는 " 보존',
+      raw: '{"msg":"Authorization: CustomScheme code = "}',
+      expected: '{"msg":"Authorization=[REDACTED]"}',
+      forbiddenSecrets: [],
+      checkJson: 'single',
+    },
+    {
+      name: '말미 잘린 이중 직렬화 JSON 닫는 \\" 보존',
+      raw: JSON.stringify(JSON.stringify({ msg: 'Authorization: CustomScheme code = ' })),
+      expected: JSON.stringify(JSON.stringify({ msg: 'Authorization=[REDACTED]' })),
+      forbiddenSecrets: [],
+      checkJson: 'double',
+    },
+    {
+      name: 'Base64 단일 = 패딩 + status=401 보존',
+      raw: `Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} status=401`,
+      expected: 'Authorization=[REDACTED] status=401',
+      forbiddenSecrets: [SYNTH_BASIC_USER_SECRET],
+    },
+    {
+      name: 'Base64 이중 == 패딩 + method=GET 보존',
+      raw: 'Authorization: CustomToken YWJjZA== method=GET',
+      expected: 'Authorization=[REDACTED] method=GET',
+      forbiddenSecrets: ['YWJjZA=='],
+    },
+    {
+      name: 'Base64 단일 = 패딩 + from IP 평문 꼬리 보존',
+      raw: `Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} from 10.0.0.1`,
+      expected: 'Authorization=[REDACTED] from 10.0.0.1',
+      forbiddenSecrets: [SYNTH_BASIC_USER_SECRET],
+    },
+    {
+      name: '소문자 단일 = 패딩 Base64 + from IP 보존',
+      raw: 'Authorization: CustomToken czpzcmg= from 10.0.0.1',
+      expected: 'Authorization=[REDACTED] from 10.0.0.1',
+      forbiddenSecrets: ['czpzcmg='],
+    },
+    {
+      name: '기존 단일 토큰 커스텀 스킴 회귀 유지',
+      raw: 'Authorization: CustomScheme opaque_secret_token',
+      expected: 'Authorization=[REDACTED]',
+      forbiddenSecrets: ['opaque_secret_token'],
+    },
+  ];
+
+  for (const tc of customCases) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p1, tc.expected, `[${tc.name}] 1패스 기대값 불일치`);
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    assert.equal(p3, p2, `[${tc.name}] 3패스 멱등성 불일치`);
+    for (const secret of tc.forbiddenSecrets) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 시크릿 원문 누출(${secret}): ${p1}`);
+    }
+    if (tc.checkJson === 'single') {
+      assert.doesNotThrow(() => JSON.parse(p1), `[${tc.name}] JSON.parse 무결성 실패: ${p1}`);
+    } else if (tc.checkJson === 'double') {
+      assert.doesNotThrow(
+        () => JSON.parse(JSON.parse(p1) as string),
+        `[${tc.name}] 이중 직렬화 JSON.parse 무결성 실패: ${p1}`,
+      );
+    }
+  }
+});
