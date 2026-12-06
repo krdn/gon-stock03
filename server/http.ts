@@ -64,6 +64,22 @@ const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
 const UNSENT_ORDER_SUFFIX = '주문은 KIS로 전송되지 않았습니다.';
 const UNKNOWN_DISPATCH_SUFFIX = '전송 여부 미확인 — 모의 매매 화면에서 원장을 대조하세요.';
 
+const SAFE_RISK_HOOK_ERROR_KINDS: ReadonlySet<string> = new Set([
+  'Error',
+  'TypeError',
+  'RangeError',
+  'SyntaxError',
+  'URIError',
+  'EvalError',
+  'ReferenceError',
+  'AggregateError',
+  'AbortError',
+  'SqliteError',
+  'TimeoutError',
+]);
+const SAFE_RISK_HOOK_ERROR_CODE_RE = /^(ERR_[A-Z0-9_]{1,32}|SQLITE_[A-Z0-9_]{1,32})$/;
+type RiskHookFailureMode = 'sync_throw' | 'then_getter_throw' | 'then_call_throw' | 'async_reject';
+
 /**
  * `POST /api/kis/order` 차단 시 기록할 `KIS 주문 요청 차단` 이벤트 상세 사유를 생성한다.
  * - `"주문은 KIS로 전송되지 않았습니다."` 표기는 구조적으로 전송 이전임이 확실한 경우
@@ -275,9 +291,15 @@ export function makeServer(
       try {
         const rows = roDb
           .prepare(
-            `SELECT c.id, c.run_id, c.genome_id, c.artifact_hash, c.eligible,
-                    c.recommended_stage, c.evidence_json,
-                    g.stage AS genome_stage, g.genome_json,
+            `SELECT c.id AS id,
+                    c.run_id AS run_id,
+                    c.genome_id AS genome_id,
+                    c.artifact_hash AS artifact_hash,
+                    c.eligible AS eligible,
+                    c.recommended_stage AS recommended_stage,
+                    c.evidence_json AS evidence_json,
+                    g.stage AS genome_stage,
+                    g.genome_json AS genome_json,
                     r.dataset_sha AS run_dataset_sha
              FROM research_candidates c
              JOIN research_genomes g ON g.genome_id = c.genome_id
@@ -345,6 +367,126 @@ export function makeServer(
     readPromotedStudioCandidates,
     notifier,
   });
+  const emitSafeRiskHookWarningLine = (line: string): void => {
+    try {
+      console.warn(line);
+    } catch {
+      // 로깅 어댑터(console.warn)가 지속 예외를 던져도 커밋된 HTTP 200 응답으로 전파하지 않고 stderr 단일 보조 기록만 시도한다.
+      try {
+        process.stderr.write(`${line}\n`);
+      } catch {
+        // 표준오류 스트림까지 닫힌 경우 커밋 완료된 위험 한도 응답 보존을 최우선으로 무시한다.
+        void 0;
+      }
+    }
+  };
+  const logRiskUpdatedHookWarning = (
+    committedRevision: number,
+    failureMode: RiskHookFailureMode,
+    hookError: unknown,
+  ): void => {
+    try {
+      let errorKind = 'NonError';
+      let errorCode: string | undefined;
+      if (hookError instanceof Error) {
+        errorKind = 'UnknownError';
+        try {
+          const rawName = hookError.name;
+          if (typeof rawName === 'string' && SAFE_RISK_HOOK_ERROR_KINDS.has(rawName)) {
+            errorKind = rawName;
+          }
+        } catch {
+          // 비정상 name getter 예외는 고정 'UnknownError'로 귀결한다.
+          errorKind = 'UnknownError';
+        }
+        try {
+          const rawCode = (hookError as { code?: unknown }).code;
+          if (typeof rawCode === 'string' && SAFE_RISK_HOOK_ERROR_CODE_RE.test(rawCode)) {
+            errorCode = rawCode;
+          }
+        } catch {
+          // 비정상 code getter 예외 시 선택 필드를 생략한다.
+          errorCode = undefined;
+        }
+      }
+      emitSafeRiskHookWarningLine(
+        JSON.stringify({
+          level: 'warn',
+          event: 'risk_updated_hook_isolated',
+          path: '/api/risk',
+          revision: committedRevision,
+          failureMode,
+          errorKind,
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        }),
+      );
+    } catch {
+      // 직렬화 등 예기치 않은 내부 오류 시에도 임의 문자열 없는 최소 고정 레코드만 best-effort로 남긴다.
+      emitSafeRiskHookWarningLine(
+        '{"level":"warn","event":"risk_updated_hook_isolated","path":"/api/risk","errorKind":"UnknownError"}',
+      );
+    }
+  };
+  /**
+   * `PaperAutopilot.onRiskUpdated(): void`는 외부 네트워크 호출이 없는 로컬 SQLite 동기 `void` 계약이다.
+   * 저장소 커밋 직후 동일 동기 턴에서 즉시 호출하며, 비정상 스텁이 thenable을 반환하더라도 `await`로
+   * HTTP 응답·후속 `POST /api/risk` 커밋·종료 드레인을 블로킹하지 않고 거부 핸들러만 비차단 부착해 격리한다.
+   */
+  const invokeRiskUpdatedHookSafely = (committedRevision: number): void => {
+    let hookOutcome: unknown;
+    try {
+      hookOutcome = autopilot.onRiskUpdated();
+    } catch (syncError) {
+      logRiskUpdatedHookWarning(committedRevision, 'sync_throw', syncError);
+      return;
+    }
+    if (
+      hookOutcome === null ||
+      (typeof hookOutcome !== 'object' && typeof hookOutcome !== 'function')
+    ) {
+      return;
+    }
+    let thenFn: unknown;
+    try {
+      thenFn = (hookOutcome as { then?: unknown }).then;
+    } catch (getterError) {
+      logRiskUpdatedHookWarning(committedRevision, 'then_getter_throw', getterError);
+      return;
+    }
+    if (typeof thenFn !== 'function') {
+      return;
+    }
+    try {
+      const chained = (
+        thenFn as (
+          onFulfilled: () => void,
+          onRejected: (reason: unknown) => void,
+        ) => unknown
+      ).call(
+        hookOutcome,
+        () => {
+          emitSafeRiskHookWarningLine(
+            JSON.stringify({
+              level: 'warn',
+              event: 'risk_updated_hook_async_ignored',
+              path: '/api/risk',
+              revision: committedRevision,
+            }),
+          );
+        },
+        (asyncReason: unknown) => {
+          logRiskUpdatedHookWarning(committedRevision, 'async_reject', asyncReason);
+        },
+      );
+      if (chained instanceof Promise) {
+        chained.catch((secondaryReason: unknown) => {
+          logRiskUpdatedHookWarning(committedRevision, 'async_reject', secondaryReason);
+        });
+      }
+    } catch (callError) {
+      logRiskUpdatedHookWarning(committedRevision, 'then_call_throw', callError);
+    }
+  };
   let generating = false;
   async function resolveCarryPrevious(day: string) {
     if (!store.pendingCarry(account()) || !realtime.canApproveMorning(day)) return null;
@@ -949,6 +1091,17 @@ export function makeServer(
             severity: 'critical',
           });
         }
+        if (path === '/api/risk') {
+          const parsedRisk = riskInput.parse(input);
+          const committedRevision = store.update((state) => {
+            Object.assign(state.risk, parsedRisk);
+            record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.');
+            return state.revision + 1;
+          });
+          invokeRiskUpdatedHookSafely(committedRevision);
+          json(res, 200, {});
+          return;
+        }
         const result = store.update(state => {
           switch (path) {
             case '/api/orders': {
@@ -1001,7 +1154,6 @@ export function makeServer(
               record(state, 'KIS 수동 주문 수량 한도 변경', `1회 최대 ${state.paperManualMaxQty}주`);
               return { maxQty: state.paperManualMaxQty, message: 'KIS 수동 주문 수량 한도를 저장했습니다.' };
             }
-            case '/api/risk': Object.assign(state.risk, riskInput.parse(input)); record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.'); return {};
             case '/api/risk/halt': {
               const { halted } = haltInput.parse(input);
               if (!halted && store.paperOrders().some(o => o.status === 'unknown' || o.status === 'sending')) throw new Error('KIS 불명·전송 중 주문을 대조하기 전에는 재개할 수 없습니다.');
