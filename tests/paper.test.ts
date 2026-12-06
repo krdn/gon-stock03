@@ -2673,6 +2673,47 @@ test('R7: (1) env 고정 승인의 exchangeNoticeOrigin 변조/삭제 시 approv
     assert.equal(nestedPolicyExtraResult.success, false);
     assert.equal(hasUnrecognizedTopLevelExchangeNotice(nestedPolicyExtraResult.error), false);
 
+    // [R3 Minor 2] 실제 exchangeNotice unrecognized_keys 이슈의 path만 ['policy']로 이동한 3종 변이도 모두 거부해야 한다.
+    const origIssues = preparedTopLevelNoticeResult.error.issues;
+    const mutatedOuterPathErr = new ZodError(
+      origIssues.map((issue) => ({ ...issue, path: ['policy'] })),
+    );
+    assert.equal(hasUnrecognizedTopLevelExchangeNotice(mutatedOuterPathErr), false);
+
+    const mutatedAllBranchPathErr = new ZodError(
+      origIssues.map((issue) =>
+        issue.code === 'invalid_union' && !('matches' in issue)
+          ? {
+              ...issue,
+              errors: issue.errors.map((branch) =>
+                branch.map((bIssue) => ({ ...bIssue, path: ['policy'] })),
+              ),
+            }
+          : issue,
+      ),
+    );
+    assert.equal(hasUnrecognizedTopLevelExchangeNotice(mutatedAllBranchPathErr), false);
+
+    const mutatedConfiguredBranchPathErr = new ZodError(
+      origIssues.map((issue) =>
+        issue.code === 'invalid_union' && !('matches' in issue)
+          ? {
+              ...issue,
+              errors: issue.errors.map((branch) =>
+                branch.map((bIssue) =>
+                  bIssue.code === 'unrecognized_keys' &&
+                  bIssue.keys.length === 1 &&
+                  bIssue.keys[0] === 'exchangeNotice'
+                    ? { ...bIssue, path: ['policy'] }
+                    : bIssue,
+                ),
+              ),
+            }
+          : issue,
+      ),
+    );
+    assert.equal(hasUnrecognizedTopLevelExchangeNotice(mutatedConfiguredBranchPathErr), false);
+
     const normRunStore = new Store(normPrepared.path);
     try {
       assert.throws(

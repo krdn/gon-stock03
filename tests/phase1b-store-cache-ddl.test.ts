@@ -2987,11 +2987,24 @@ test('#357 [TEMP 트리거 스키마 생략 재바인딩 방지]: main.signal �
           db.exec(`
             CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
             CREATE TEMP TABLE temp_only (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+            CREATE TABLE main.rowid_tbl (val TEXT NOT NULL);
             CREATE VIEW main.v_sig AS SELECT id, val FROM main.signal;
 
             CREATE TEMP TRIGGER tr_live_main_upd AFTER UPDATE OF val ON main.signal
             BEGIN
               INSERT INTO temp_log (src) VALUES ('main-upd:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_rowid_upd AFTER UPDATE OF rowid ON main.rowid_tbl
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('rowid-upd:' || NEW.rowid);
+            END;
+            CREATE TEMP TRIGGER tr_live_under_rowid_upd AFTER UPDATE OF _rowid_ ON main.rowid_tbl
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('under-rowid-upd:' || NEW._rowid_);
+            END;
+            CREATE TEMP TRIGGER tr_live_oid_upd AFTER UPDATE OF oid ON main.rowid_tbl
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('oid-upd:' || NEW.oid);
             END;
             CREATE TEMP TRIGGER tr_live_temp_del BEFORE DELETE ON temp.temp_only
             BEGIN
@@ -3009,6 +3022,10 @@ test('#357 [TEMP 트리거 스키마 생략 재바인딩 방지]: main.signal �
             BEGIN
               INSERT INTO temp_log (src) VALUES ('view-ins:' || NEW.val);
             END;
+            CREATE TEMP TRIGGER tr_live_view_upd INSTEAD OF UPDATE OF val ON main.v_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('view-upd:' || NEW.val);
+            END;
           `);
         },
       },
@@ -3017,16 +3034,130 @@ test('#357 [TEMP 트리거 스키마 생략 재바인딩 방지]: main.signal �
       const db = (liveStore as unknown as { db: DatabaseSync }).db;
       db.exec("INSERT INTO main.signal (id, val) VALUES (1, 'v0')");
       db.exec("UPDATE main.signal SET val = 'v1' WHERE id = 1");
+      db.exec("INSERT INTO main.rowid_tbl (rowid, val) VALUES (1, 'r0')");
+      db.exec('UPDATE main.rowid_tbl SET rowid = 10 WHERE rowid = 1');
+      db.exec('UPDATE main.rowid_tbl SET _rowid_ = 11 WHERE rowid = 10');
+      db.exec('UPDATE main.rowid_tbl SET oid = 12 WHERE rowid = 11');
       db.exec("INSERT INTO temp.temp_only (id, val) VALUES (1, 't1')");
       db.exec('DELETE FROM temp.temp_only WHERE id = 1');
       db.exec("INSERT INTO aux.aux_sig (id, val) VALUES (1, 'a1')");
       db.exec(`INSERT INTO "".ea_sig (id, val) VALUES (1, 'e1')`);
       db.exec("INSERT INTO main.v_sig (id, val) VALUES (2, 'vw1')");
+      db.exec("UPDATE main.v_sig SET val = 'vw2' WHERE id = 1");
       const logs = (db.prepare('SELECT src FROM temp_log').all() as Array<{ src: string }>).map((r) => r.src);
-      assert.deepEqual(logs, ['main-upd:v1', 'temp-del:t1', 'aux-ins:a1', 'ea-ins:e1', 'view-ins:vw1']);
+      assert.deepEqual(logs, [
+        'main-upd:v1',
+        'rowid-upd:10',
+        'under-rowid-upd:11',
+        'oid-upd:12',
+        'temp-del:t1',
+        'aux-ins:a1',
+        'ea-ins:e1',
+        'view-ins:vw1',
+        'view-upd:vw2',
+      ]);
     } finally {
       liveStore.close();
     }
+
+    // (10) [R3 Major] recursive_triggers=ON + UNIQUE ON CONFLICT REPLACE 2개 테이블의 부수 DELETE 연쇄 트리거가
+    //      DETACH 고아 TEMP 트리거와 동명이어도 OR ABORT 프로브로 부수 DELETE를 배제해 409 Fail-Closed 차단해야 한다.
+    const conflictMainPath = join(dir, 'conflict-replace-main.sqlite');
+    const conflictAuxPath = join(dir, 'conflict-replace-aux.sqlite');
+    seedLegacyWithSignal(conflictMainPath);
+    const conflictAuxInit = new DatabaseSync(conflictAuxPath);
+    conflictAuxInit.exec(
+      'CREATE TABLE u2 (a INT UNIQUE ON CONFLICT REPLACE, b INT UNIQUE ON CONFLICT REPLACE)',
+    );
+    conflictAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: conflictMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.exec('PRAGMA recursive_triggers = ON');
+              db.prepare('ATTACH DATABASE ? AS aux').run(conflictAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_chain_spoof AFTER INSERT ON u2
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-spoof:' || COALESCE(NEW.a, 0));
+                END;
+                DETACH DATABASE aux;
+
+                CREATE TABLE main.u2 (
+                  a INT UNIQUE ON CONFLICT REPLACE,
+                  b INT UNIQUE ON CONFLICT REPLACE
+                );
+                CREATE TABLE main.c2 (x INT);
+                CREATE TABLE main.c2_audit (x INT);
+                CREATE TRIGGER main.u2_del AFTER DELETE ON u2
+                BEGIN
+                  INSERT INTO c2 VALUES (OLD.a);
+                END;
+                CREATE TRIGGER main.tr_chain_spoof AFTER INSERT ON c2
+                BEGIN
+                  INSERT INTO c2_audit VALUES (NEW.x);
+                END;
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('conflict-replace-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      'ON CONFLICT REPLACE 연쇄 오인 차단 시 백업 파일은 0건이어야 한다',
+    );
+
+    // (11) [R3 Minor 1] DETACH 고아 UPDATE OF rowid TEMP 트리거도 409 Fail-Closed 차단해야 한다.
+    const rowidOrphanMainPath = join(dir, 'rowid-orphan-main.sqlite');
+    const rowidOrphanAuxPath = join(dir, 'rowid-orphan-aux.sqlite');
+    seedLegacyWithSignal(rowidOrphanMainPath);
+    const rowidAuxInit = new DatabaseSync(rowidOrphanAuxPath);
+    rowidAuxInit.exec('CREATE TABLE rt_orphan (val TEXT NOT NULL)');
+    rowidAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: rowidOrphanMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(rowidOrphanAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_rowid_orphan AFTER UPDATE OF rowid ON rt_orphan
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-rowid:' || NEW.rowid);
+                END;
+                DETACH DATABASE aux;
+                CREATE TABLE main.rt_orphan (val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

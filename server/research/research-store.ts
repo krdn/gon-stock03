@@ -2564,6 +2564,7 @@ export class ResearchStore {
     trg: { name: string; tblName: string; sql: string },
     parsed: ParsedTriggerHeader,
     resolvedSchema: string,
+    targetKind: 'table' | 'view',
   ): void {
     const escSchema = escapeSqliteIdentifier(resolvedSchema);
     const escTable = escapeSqliteIdentifier(parsed.targetTable);
@@ -2572,19 +2573,36 @@ export class ResearchStore {
     let explainSql: string;
     let probedUpdateCol: string | null = null;
     if (parsed.event === 'insert') {
-      explainSql = `EXPLAIN INSERT INTO "${escSchema}"."${escTable}" DEFAULT VALUES`;
+      // OR ABORT로 테이블/컬럼의 ON CONFLICT REPLACE 부수 DELETE 트리거 발화를 원천 배제(뷰 INSTEAD OF INSERT 호환 확인)
+      explainSql = `EXPLAIN INSERT OR ABORT INTO "${escSchema}"."${escTable}" DEFAULT VALUES`;
     } else if (parsed.event === 'delete') {
       explainSql = `EXPLAIN DELETE FROM "${escSchema}"."${escTable}" WHERE 0`;
     } else {
       const xCols = this.db
         .prepare(`PRAGMA "${escSchema}".table_xinfo("${escTable}")`)
         .all() as Array<{ name?: unknown; hidden?: unknown }>;
+      const allColNamesLower = new Set(
+        xCols
+          .filter((c) => typeof c.name === 'string' && c.name.length > 0)
+          .map((c) => toSqliteAsciiLower(String(c.name))),
+      );
       const writableCols = xCols
         .filter((c) => typeof c.name === 'string' && c.name.length > 0 && Number(c.hidden ?? 0) === 0)
         .map((c) => String(c.name));
       if (parsed.updateOfColumns !== null) {
         const lowerWanted = new Set(parsed.updateOfColumns.map((c) => toSqliteAsciiLower(c)));
         probedUpdateCol = writableCols.find((c) => lowerWanted.has(toSqliteAsciiLower(c))) ?? null;
+        // 일반 rowid 테이블의 암시 별칭(rowid/_rowid_/oid)이 사용자 컬럼으로 가려지지 않은 경우 그대로 프로브
+        if (probedUpdateCol === null && targetKind === 'table') {
+          const rowidAlias = parsed.updateOfColumns.find((col) => {
+            const lower = toSqliteAsciiLower(col);
+            return (
+              (lower === 'rowid' || lower === '_rowid_' || lower === 'oid') &&
+              !allColNamesLower.has(lower)
+            );
+          });
+          probedUpdateCol = rowidAlias ?? null;
+        }
       } else {
         probedUpdateCol = writableCols[0] ?? null;
       }
@@ -2596,7 +2614,8 @@ export class ResearchStore {
         );
       }
       const escCol = escapeSqliteIdentifier(probedUpdateCol);
-      explainSql = `EXPLAIN UPDATE "${escSchema}"."${escTable}" SET "${escCol}" = NULL WHERE 0`;
+      // OR ABORT로 ON CONFLICT REPLACE 부수 DELETE 트리거 발화를 원천 배제(뷰 INSTEAD OF UPDATE 호환 확인)
+      explainSql = `EXPLAIN UPDATE OR ABORT "${escSchema}"."${escTable}" SET "${escCol}" = NULL WHERE 0`;
     }
 
     let explainRows: Array<{ addr?: unknown; opcode?: unknown; p4?: unknown }>;
@@ -2711,17 +2730,23 @@ export class ResearchStore {
     const dbListRows = this.db.prepare('PRAGMA database_list').all() as Array<{ name?: unknown }>;
     const attachedSchemaByLowerName = new Map<string, string>();
     const schemasByLowerTarget = new Map<string, string[]>();
+    const objectKindBySchemaAndLowerTarget = new Map<string, Map<string, 'table' | 'view'>>();
     for (const row of dbListRows) {
       if (typeof row.name !== 'string') continue;
       const schemaName = row.name;
       attachedSchemaByLowerName.set(toSqliteAsciiLower(schemaName), schemaName);
       const escSchema = escapeSqliteIdentifier(schemaName);
       const objRows = this.db
-        .prepare(`SELECT name FROM "${escSchema}".sqlite_master WHERE type IN ('table', 'view')`)
-        .all() as Array<{ name?: unknown }>;
+        .prepare(
+          `SELECT name, type FROM "${escSchema}".sqlite_master WHERE type IN ('table', 'view')`,
+        )
+        .all() as Array<{ name?: unknown; type?: unknown }>;
+      const kindMap = new Map<string, 'table' | 'view'>();
+      objectKindBySchemaAndLowerTarget.set(schemaName, kindMap);
       for (const obj of objRows) {
         if (typeof obj.name !== 'string' || obj.name.length === 0) continue;
         const lowerName = toSqliteAsciiLower(obj.name);
+        kindMap.set(lowerName, obj.type === 'view' ? 'view' : 'table');
         const list = schemasByLowerTarget.get(lowerName);
         if (list) {
           if (!list.includes(schemaName)) list.push(schemaName);
@@ -2773,7 +2798,11 @@ export class ResearchStore {
         resolvedSchema = matchingSchemas[0];
       }
 
-      this.verifyTempTriggerCurrentlyBound(trg, parsed, resolvedSchema);
+      const targetKind =
+        objectKindBySchemaAndLowerTarget
+          .get(resolvedSchema)
+          ?.get(toSqliteAsciiLower(parsed.targetTable)) ?? 'table';
+      this.verifyTempTriggerCurrentlyBound(trg, parsed, resolvedSchema, targetKind);
     }
   }
 
