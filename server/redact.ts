@@ -108,17 +108,30 @@ const KNOWN_REPEATABLE_AUTH_SCHEMES = `(?:${PARAM_LIST_AUTH_SCHEMES}|${MULTI_TOK
 const ESCAPED_QUOTE_BODY_PATTERN =
   '(?:\\\\\\\\(?:\\\\\\\\|\\\\"|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])*';
 
-// 닫힌 외부 JSON 비이스케이프 '"'는 소비하지 않고(?="), 라인/입력 말미 단독 '\'는 \r|\n|$에만 제한 소비한다.
-const ESCAPED_QUOTE_VALUE_PATTERN = `\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|(?=")|\\\\?(?=\\r|\\n|$))`;
+// 닫힌 외부 JSON 비이스케이프 '"'는 소비하지 않고(?="), 말미 리터럴 '\'(짝수 백슬래시 \\")는 \\\\(?=")로 소비하며
+// 라인/입력 말미 단독 '\'는 \r|\n|$에만 제한 소비한다.
+const ESCAPED_QUOTE_VALUE_PATTERN = `\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|\\\\?(?=\\r|\\n|$))`;
 const DOUBLE_QUOTE_VALUE_PATTERN = `"(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])*(?:"|\\\\?(?=\\r|\\n|$))`;
-const SINGLE_QUOTE_VALUE_PATTERN = `'(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])*(?:'|\\\\?(?=\\r|\\n|$))`;
+
+// 작은따옴표 분기 분리: 닫힌 문자열은 내부 '"' 허용(단 JSON 닫는 ", / "} / "] 경계 제외),
+// 미닫힘 문자열은 외부 JSON 닫는 '"' 직전에서 정지해 JSON.parse SyntaxError를 방지한다.
+const CLOSED_SINGLE_QUOTE_VALUE_PATTERN = `'(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|"(?![ \\t]*[,}\\]])|[^'"\\\\\\r\\n])*'`;
+const UNCLOSED_SINGLE_QUOTE_VALUE_PATTERN = `'(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^'"\\\\\\r\\n])*(?:(?=")|\\\\?(?=\\r|\\n|$))`;
+const SINGLE_QUOTE_VALUE_PATTERN = `(?:${CLOSED_SINGLE_QUOTE_VALUE_PATTERN}|${UNCLOSED_SINGLE_QUOTE_VALUE_PATTERN})`;
+
+// JSON.stringify 직렬화 문자열 내 이스케이프 개행·탭(\r\n, \n, \t — 홀수 백슬래시 + [nrt]) 직후도 단어 시작 경계로 인정한다.
+// 짝수 백슬래시(\\nBearer)는 리터럴 역슬래시+문자로 취급해 비오탐을 유지한다.
+const SCHEME_START_BOUNDARY = '(?:\\b|(?<=(?<!\\\\)(?:\\\\\\\\)*\\\\[nrt]))';
 
 // 선형 시간(ReDoS 방지) 보장: 4개 분기(\"..., "..., '..., 비인용)의 첫 문자가 상호 배타적이다.
-// 비인용 값에서 AWS SignedHeaders=host;x-amz-date 같은 내부 ';'는 유지하되 ';key=' 구분자는 분리한다.
-const AUTH_PARAM_VALUE_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^=\\s,;"'{}\\]\\)\\r\\n\\\\][^,\\s;"'}\\]\\)\\r\\n\\\\]*(?:;[A-Za-z0-9_-]+(?![ \\t]*=))*)`;
+// 비인용 값에서 AWS SignedHeaders=host;x-custom.header;x-amz-date 같은 내부 ';'는 유지하되
+// 원자적 경계(?![A-Za-z0-9_.-]|[ \t]*=)로 ';key=' 앞 1글자 역추적을 원천 차단한다.
+const AUTH_PARAM_VALUE_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^=\\s,;"'{}\\]\\)\\r\\n\\\\][^,\\s;"'}\\]\\)\\r\\n\\\\]*(?:;[A-Za-z0-9_.-]+(?![A-Za-z0-9_.-]|[ \\t]*=))*)`;
 
-// 명시 파라미터 스킴(Digest/OAuth/AWS4 등)은 RFC 9110 §11.2 BWS('=' 양옆 공백), 빈 비인용 값(opaque=,), ';' 구분자 지원
-const BWS_AUTH_PARAM_PAIR_PATTERN = `[A-Za-z][A-Za-z0-9_.-]*[ \\t]*=[ \\t]*(?:${AUTH_PARAM_VALUE_PATTERN}|(?=[ \\t]*[,;]))`;
+// 명시 파라미터 스킴(Digest/OAuth/AWS4 등)은 RFC 9110 §11.2 BWS('=' 양옆 공백), 빈 비인용 값(opaque=, / 말미 opaque=), ';' 구분자 지원
+// 외부 JSON 닫는 `"}` / `",` / `"]` 앞의 말미 빈 값(`opaque="}`)이 unclosed double-quote로 소비되지 않도록 먼저 판별한다.
+const EMPTY_PARAM_LOOKAHEAD = '(?=[ \\t]*(?:[,;\\r\\n]|"[ \\t]*(?:[,}\\]]|$)|$))';
+const BWS_AUTH_PARAM_PAIR_PATTERN = `[A-Za-z][A-Za-z0-9_.-]*[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})`;
 const BWS_AUTH_PARAM_LIST_PATTERN = `${BWS_AUTH_PARAM_PAIR_PATTERN}(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`;
 
 // 일반 커스텀 스킴은 Base64 패딩(`dXNlcjpzZWNyZXQ= status=401`) 오인 방지를 위해 '=' 뒤 공백 없는 엄격 파라미터만 허용
@@ -126,6 +139,13 @@ const STRICT_AUTH_PARAM_PAIR_PATTERN = `[A-Za-z][A-Za-z0-9_.-]*=${AUTH_PARAM_VAL
 const STRICT_AUTH_PARAM_LIST_PATTERN = `${STRICT_AUTH_PARAM_PAIR_PATTERN}(?:[ \\t]*,[ \\t]*${STRICT_AUTH_PARAM_PAIR_PATTERN})*`;
 
 const AUTH_SINGLE_TOKEN_PATTERN = `(?:\\[REDACTED\\]|${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+)`;
+
+// 다중 토큰 스킴 추가 토큰: 인용 값 및 Base64 후행 패딩(={0,2}) 허용, key=val 로그 필드는 선행 lookahead로 보존
+const AUTH_MULTI_EXTRA_TOKEN_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|(?![A-Za-z][A-Za-z0-9_.-]*[ \\t]*=[^=\\s,;&}\\]\\)\\r\\n\\\\])[^\\s,;'"&}\\]\\)\\r\\n\\\\=]+={0,2})`;
+const AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX = new RegExp(
+  `([ \\t]+)(${AUTH_MULTI_EXTRA_TOKEN_PATTERN})`,
+  'y',
+);
 
 export const MAX_REDACT_INPUT_LENGTH = 8_192;
 export const REDACT_BOUNDARY_SLACK_LENGTH = 1_024;
@@ -141,12 +161,12 @@ const UNCLOSED_JSON_STRING_KV_REGEX = new RegExp(
 );
 
 const ESCAPED_JSON_STRING_KV_REGEX = new RegExp(
-  `\\\\"(${SENSITIVE_FIELD_PATTERN})\\\\"[ \\t]*:[ \\t]*\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|(?=")|\\\\?(?=\\r|\\n|$))`,
+  `\\\\"(${SENSITIVE_FIELD_PATTERN})\\\\"[ \\t]*:[ \\t]*\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|\\\\?(?=\\r|\\n|$))`,
   'gi',
 );
 
 const SINGLE_QUOTED_KV_REGEX = new RegExp(
-  `'(${SENSITIVE_FIELD_PATTERN})'[ \\t]*:[ \\t]*'(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])*(?:'|\\\\?(?=\\r|\\n|$))`,
+  `'(${SENSITIVE_FIELD_PATTERN})'[ \\t]*:[ \\t]*${SINGLE_QUOTE_VALUE_PATTERN}`,
   'gi',
 );
 
@@ -157,68 +177,71 @@ const JSON_PRIMITIVE_KV_REGEX = new RegExp(
 
 // 5a) 명시 파라미터 스킴(Digest/OAuth/OAuth2.0/AWS4/Signature/Mutual/HOBA 등) + 중복 스킴 오설정 흡수
 const AUTH_HEADER_PARAM_KV_REGEX = new RegExp(
-  `\\b(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}[ \\t]+)?(?:${PARAM_LIST_AUTH_SCHEMES})[ \\t]+(?:${BWS_AUTH_PARAM_LIST_PATTERN}|${AUTH_SINGLE_TOKEN_PATTERN})`,
+  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}[ \\t]+)?(?:${PARAM_LIST_AUTH_SCHEMES})[ \\t]+(?:${BWS_AUTH_PARAM_LIST_PATTERN}|${AUTH_SINGLE_TOKEN_PATTERN})`,
   'gi',
 );
 
-// 5b) 공백 다중 토큰 스킴(ApiKey id secret, HMAC-SHA256 ts nonce sig 등) — 추가 토큰은 콜백에서 문맥 안전 검증
+// 5b) 공백 다중 토큰 스킴(ApiKey id secret, HMAC-SHA256 appId ts nonce sig 등) — 추가 토큰은 콜백에서 문맥 안전 검증
 const AUTH_HEADER_MULTI_TOKEN_KV_REGEX = new RegExp(
-  `\\b(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}[ \\t]+)?(?:${MULTI_TOKEN_AUTH_SCHEMES})[ \\t]+${AUTH_SINGLE_TOKEN_PATTERN}((?:[ \\t]+[^\\s,;'"&}\\]\\)\\r\\n\\\\=]+){0,2})`,
+  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}[ \\t]+)?(?:${MULTI_TOKEN_AUTH_SCHEMES})[ \\t]+${AUTH_SINGLE_TOKEN_PATTERN}((?:[ \\t]+${AUTH_MULTI_EXTRA_TOKEN_PATTERN}){0,5})`,
   'gi',
 );
 
 // 5c) 단일 토큰 스킴(Bearer/Basic/Token/DPoP/Negotiate/NTLM/JWT+DPoP 등, 중복 스킴 허용) — 내부 '=' 토큰 뒤 ', status=401' 보존
 const AUTH_HEADER_SINGLE_KV_REGEX = new RegExp(
-  `\\b(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}[ \\t]+)?(?:${SINGLE_TOKEN_AUTH_SCHEMES})[ \\t]+${AUTH_SINGLE_TOKEN_PATTERN}`,
+  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}[ \\t]+)?(?:${SINGLE_TOKEN_AUTH_SCHEMES})[ \\t]+${AUTH_SINGLE_TOKEN_PATTERN}`,
   'gi',
 );
 
 // 5d) 기타 커스텀 스킴(단일 토큰 또는 엄격 key=val 파라미터 목록)
 const AUTH_HEADER_CUSTOM_KV_REGEX = new RegExp(
-  `\\b(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*${AUTH_SCHEME_PATTERN}[ \\t]+(?:${STRICT_AUTH_PARAM_LIST_PATTERN}|${AUTH_SINGLE_TOKEN_PATTERN})`,
+  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})[ \\t]*[:=][ \\t]*${AUTH_SCHEME_PATTERN}[ \\t]+(?:${STRICT_AUTH_PARAM_LIST_PATTERN}|${AUTH_SINGLE_TOKEN_PATTERN})`,
   'gi',
 );
 
 const PLAIN_KV_REGEX = new RegExp(
-  `\\b(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\[REDACTED\\]|\\\\"${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;'"&}\\])]+)`,
+  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\[REDACTED\\]|\\\\"${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;'"&}\\])]+)`,
   'gi',
 );
 
 const UNCLOSED_PLAIN_KV_REGEX = new RegExp(
-  `\\b(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\\\"${ESCAPED_QUOTE_BODY_PATTERN}|"(?:\\\\.|[^"\\\\])*|'(?:\\\\.|[^'\\\\])*)\\\\?$`,
+  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\\\"${ESCAPED_QUOTE_BODY_PATTERN}|"(?:\\\\.|[^"\\\\])*|'(?:\\\\.|[^'\\\\])*)\\\\?$`,
   'gi',
 );
 
-// HTTP obs-fold(\r?\n[ \t]+) 및 인용/이스케이프 인용 Bearer 토큰 허용(개행 첫 열의 다음 헤더는 미침범)
+// HTTP obs-fold(\r?\n[ \t]+), 중복 스킴(Bearer Bearer) 및 인용/이스케이프 인용 Bearer 토큰 허용(개행 첫 열의 다음 헤더는 미침범)
 const FREE_TEXT_BEARER_REGEX = new RegExp(
-  `\\bBearer(?:[ \\t]+|\\r?\\n[ \\t]+)(?:\\\\"${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[A-Za-z0-9._~+/%-]+(?:=[A-Za-z0-9._~+/%-]*)*)`,
+  `${SCHEME_START_BOUNDARY}Bearer(?:[ \\t]+|\\r?\\n[ \\t]+)(?:Bearer(?:[ \\t]+|\\r?\\n[ \\t]+)){0,2}(?:\\\\"${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[A-Za-z0-9._~+/%-]+(?:=[A-Za-z0-9._~+/%-]*)*)`,
   'gi',
 );
 
 const FREE_TEXT_BASIC_REGEX = new RegExp(
-  `\\bBasic([ \\t]+)(\\\\"${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+)`,
+  `${SCHEME_START_BOUNDARY}Basic([ \\t]+)(?:Basic[ \\t]+){0,2}(\\\\"${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+)`,
   'gi',
 );
 
-const FREE_TEXT_TOKEN_REGEX = /\bToken([ \t]+)([A-Za-z0-9._~+/%=-]+)/gi;
+const FREE_TEXT_TOKEN_REGEX = new RegExp(
+  `${SCHEME_START_BOUNDARY}Token([ \\t]+)(?:Token[ \\t]+){0,2}([A-Za-z0-9._~+/%=-]+)`,
+  'gi',
+);
 
 const DIGEST_FIRST_PARAM_KEYS =
   'username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|userhash';
 
 const FREE_TEXT_DIGEST_REGEX = new RegExp(
-  `\\bDigest[ \\t]+(?:${DIGEST_FIRST_PARAM_KEYS})[ \\t]*=[ \\t]*(?:${AUTH_PARAM_VALUE_PATTERN}|(?=[ \\t]*[,;]))(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}Digest[ \\t]+(?:${DIGEST_FIRST_PARAM_KEYS})[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
   'gi',
 );
 
 // RFC 5849 §3.5.1 표준: OAuth 뒤 선행 realm="..." 파라미터 허용
 const FREE_TEXT_OAUTH_REGEX = new RegExp(
-  `\\bOAuth[ \\t]+(?:realm[ \\t]*=[ \\t]*${AUTH_PARAM_VALUE_PATTERN}[ \\t]*[,;][ \\t]*)?oauth_[a-z0-9_]+[ \\t]*=[ \\t]*(?:${AUTH_PARAM_VALUE_PATTERN}|(?=[ \\t]*[,;]))(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}OAuth[ \\t]+(?:realm[ \\t]*=[ \\t]*${AUTH_PARAM_VALUE_PATTERN}[ \\t]*[,;][ \\t]*)?oauth_[a-z0-9_]+[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
   'gi',
 );
 
 // AWS4-HMAC-SHA256 파라미터 순서 무관(Credential/SignedHeaders/Signature 시작, 콜백에서 Credential=/Signature= 포함 검증)
 const FREE_TEXT_AWS4_REGEX = new RegExp(
-  `\\bAWS4-HMAC-SHA256[ \\t]+(?:Credential|SignedHeaders|Signature)[ \\t]*=[ \\t]*(?:${AUTH_PARAM_VALUE_PATTERN}|(?=[ \\t]*[,;]))(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}AWS4-HMAC-SHA256[ \\t]+(?:Credential|SignedHeaders|Signature)[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
   'gi',
 );
 
@@ -297,16 +320,21 @@ function isPlainEnglishOrIdentifier(text: string): boolean {
 }
 
 /**
- * 공백 다중 토큰 스킴(ApiKey/HMAC-SHA256 등)의 2·3번째 토큰이 자격증명 조각인지 판정한다.
- * `failed`, `error` 같은 일반 소문자 영문 문맥 단어는 보존한다.
+ * 공백 다중 토큰 스킴(ApiKey/HMAC-SHA* /SharedKey 등)의 후속 토큰이 자격증명 조각인지 판정한다.
+ * 인용 토큰과 구분자(`_`, `-`, `/`, `+`, `=`, `.`, `:`) 포함 토큰은 자격증명 조각으로 소비하고,
+ * 구분자 없는 짧은 순수 영단어(`failed`, `error`, `denied`, `invalid` 등)와 3자리 상태코드는 보존한다.
  */
 function isLikelyExtraCredentialToken(token: string): boolean {
   if (!token || token === '[REDACTED]') return false;
+  if (token.startsWith('"') || token.startsWith("'") || token.startsWith('\\"')) {
+    return true;
+  }
   // 6자리 이상 숫자(타임스탬프·논스 등)는 3자리 HTTP 상태코드(401)와 구분해 자격증명 조각으로 취급한다.
   if (/^\d{6,}$/.test(token)) return true;
-  if (isPlainEnglishOrIdentifier(token)) return false;
+  if (/^\d{1,5}$/.test(token)) return false;
+
   let hasDigit = false;
-  let hasSymbol = false;
+  let hasSeparator = false;
   let hasUpper = false;
   let hasLower = false;
   for (let i = 0; i < token.length; i += 1) {
@@ -314,9 +342,24 @@ function isLikelyExtraCredentialToken(token: string): boolean {
     if (ch >= 48 && ch <= 57) hasDigit = true;
     else if (ch >= 65 && ch <= 90) hasUpper = true;
     else if (ch >= 97 && ch <= 122) hasLower = true;
-    else if (ch === 95 || ch === 45 || ch === 47 || ch === 43 || ch === 58 || ch === 46) hasSymbol = true;
+    else if (
+      ch === 95 || // _
+      ch === 45 || // -
+      ch === 47 || // /
+      ch === 43 || // +
+      ch === 61 || // =
+      ch === 46 || // .
+      ch === 58 // :
+    ) {
+      hasSeparator = true;
+    }
   }
-  return (hasDigit && (hasUpper || hasLower || hasSymbol)) || (hasUpper && hasLower && token.length >= 8);
+  if (hasSeparator) return true;
+  if (hasDigit && (hasUpper || hasLower)) return true;
+  if (hasUpper && hasLower && token.length >= 8) return true;
+  // 구분자·숫자 없는 20자 이상 순수 영문 시크릿(예: 무작위 알파벳 키)은 소비, 짧은 영단어(failed/error 등)는 보존
+  if ((hasUpper || hasLower) && token.length >= 20) return true;
+  return false;
 }
 
 /**
@@ -608,22 +651,19 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
       AUTH_HEADER_MULTI_TOKEN_KV_REGEX,
       (_match, key: string, extraTail: string) => {
         if (!extraTail) return `${key}=[REDACTED]`;
-        // 공백으로 이어진 추가 토큰 중 자격증명 조각만 소비하고 후속 일반 문맥 단어는 보존한다.
+        // 인용 값(공백 포함 가능)과 비인용 토큰을 스티키 스캔으로 순회해 자격증명 조각만 소비하고 후속 문맥 단어는 보존한다.
         let cursor = 0;
         while (cursor < extraTail.length) {
-          let wsEnd = cursor;
-          while (wsEnd < extraTail.length && (extraTail[wsEnd] === ' ' || extraTail[wsEnd] === '\t')) {
-            wsEnd += 1;
+          AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX.lastIndex = cursor;
+          const step = AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX.exec(extraTail);
+          if (!step) {
+            return `${key}=[REDACTED]${extraTail.slice(cursor)}`;
           }
-          let tokEnd = wsEnd;
-          while (tokEnd < extraTail.length && extraTail[tokEnd] !== ' ' && extraTail[tokEnd] !== '\t') {
-            tokEnd += 1;
-          }
-          const tok = extraTail.slice(wsEnd, tokEnd);
+          const tok = step[2]!;
           if (!isLikelyExtraCredentialToken(tok)) {
             return `${key}=[REDACTED]${extraTail.slice(cursor)}`;
           }
-          cursor = tokEnd;
+          cursor = AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX.lastIndex;
         }
         return `${key}=[REDACTED]`;
       },
