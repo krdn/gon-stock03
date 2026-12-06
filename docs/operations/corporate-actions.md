@@ -121,13 +121,52 @@ node --no-warnings scripts/import-corporate-actions.ts \
 
 ---
 
-## 5. KIS `raw` / `adjusted` 교차검증 운영 절차
+## 5. KIS `raw` / `adjusted` 동반 수집 및 교차검증 운영 절차
 
-1. 관측 원주가(`rawClose`)와 수정주가(`adjustedClose`) 일봉을 준비한 뒤 임포트 JSON의 `crossCheck` 블록(또는 API `POST /api/research/corporate-actions`의 `crossCheck` 필드)으로 교차검증을 실행한다.
-2. `crossCheckCorporateActionFactors`는 모든 관측 거래일에 대해 `|rawClose × derivedFactor − adjustedClose| / max(1, adjustedClose) <= 1e-3`을 검사한다.
-3. **불일치(`totalMismatchDays > 0`) 발생 시**:
-   - 시스템은 원장을 **절대 자동 수정하지 않고** `mismatchCandidates`(`MISSING_OR_MISMATCHED_CORPORATE_ACTION_EVENT`) 목록만 보고하며, `status: "verified"` 승인을 거부(`422 CORPORATE_ACTION_CROSS_CHECK_FAILED`)한다.
-   - 운영자는 보고된 `firstMismatchDate ~ lastMismatchDate` 경계 직후의 DART/KIND 공시를 대조하여 누락 이벤트를 큐레이션한 뒤 신규 버전으로 재임포트한다.
+> **순환 유도 절대 금지**: KIS 시세 비율(`adjusted / raw` 또는 `raw / adjusted`)로 `corporate_action_factors`를 생성하거나 원장·이벤트 JSON을 자동 수정하는 로직은 시스템 전체에 0줄이다. `raw`/`adjusted` 비교는 오직 누락·불일치 기업행위 후보(`MISSING_OR_MISMATCHED_CORPORATE_ACTION_EVENT`)를 탐지하는 읽기 전용 교차검증에만 사용한다.
+
+### 5.1 `scripts/sync-adjusted-daily.ts` 원주가(`--adjustment raw`) 및 동반(`--adjustment both`) 수집
+
+`scripts/sync-adjusted-daily.ts`는 `--adjustment` 옵션을 생략하면 기존과 100% 동일한 수정주가(`adjusted`) 모드로 동작하며, 유효하지 않은 값 입력 시 종료 코드 `2`(한국어 오류 메시지)로 즉시 Fail-Closed 거부한다. 기존 KIS 직렬화 락(`/tmp/gon-stock03-kis-sync.lock`, 표준 OS `flock` 래핑), `069500` 양방향 캘린더 선검증, 23:55 KST 자정 경계 가드는 모든 모드에 동일하게 적용된다.
+
+1. **원주가 단독 동반 수집 (`--adjustment raw`)** — 백엔드 `POST /api/data/daily`(`adjustment: "raw"`, KIS `FID_ORG_ADJ_PRC=1`)를 통해 운영 `workspace.sqlite`의 `daily_runs`/`daily_bars`에 원주가 일봉을 영속화한다.
+
+```bash
+flock -n /tmp/gon-stock03-kis.lock \
+  node --no-warnings scripts/sync-adjusted-daily.ts \
+  --adjustment raw \
+  --json
+```
+
+2. **수정주가·원주가 동반 수집 + 기준선 교차검증 (`--adjustment both`)** — 각 종목에 대해 `adjusted`와 `raw`를 별도 결정론 UUID로 순차 수집한 뒤, 기준선(`factor = 1`) 기준 불일치 후보를 리포트하고 `--cross-check-out`으로 `scripts/import-corporate-actions.ts`의 `crossCheck` 블록과 1:1 호환되는 관측치 JSON을 `<cwd>/.local/`에 저장한다.
+
+```bash
+flock -n /tmp/gon-stock03-kis.lock \
+  node --no-warnings scripts/sync-adjusted-daily.ts \
+  --adjustment both \
+  --cross-check-out .local/cross-check-observations.json \
+  --json
+```
+
+3. **독립 공시 이벤트 파일 대조 검증 (`--adjustment both --events-file`)** — DART/KIND 공시로 큐레이션한 로컬 JSON(`{ "events": [...] }`)을 읽기 전용으로 로드해 `as-of` 누적 `BigInt` 기약분수 조정계수로 `|rawClose × derivedFactor − adjustedClose| / max(1, adjustedClose) <= 1e-3`을 검사한다. 불일치 또는 미대응 거래일이 1건이라도 있으면 원장·이벤트 파일을 전혀 수정하지 않고 `CROSS_CHECK_MISMATCH`(종료 코드 `1`)로 Fail-Closed 종료한다.
+
+```bash
+flock -n /tmp/gon-stock03-kis.lock \
+  node --no-warnings scripts/sync-adjusted-daily.ts \
+  --adjustment both \
+  --events-file .local/corporate-actions-batch.json \
+  --cross-check-tolerance 0.001 \
+  --json
+```
+
+- 네트워크 쓰기 없는 사전 점검은 `--dry-run`을 함께 지정한다(`--dry-run` 시 서버 쓰기 및 `--cross-check-out` 디스크 기록 0건, 단 `--events-file` 스키마·경로 오류는 사전 Fail-Closed 거부).
+- 실제 10종목(`DEFAULT_SYNC_CODES`) KIS 모의 API 장기 수집과 DART·KRX KIND 공식 공시 데이터 운영 투입은 외부 네트워크 호출 및 공시 원문 큐레이션이 필요한 별도 운영 단계에서 수행한다.
+
+### 5.2 불일치 탐지 시 DART · KRX KIND 공시 대조 및 `verified` 원장 등록
+
+1. `scripts/sync-adjusted-daily.ts --adjustment both` 리포트(또는 `import-corporate-actions.ts`의 `crossCheck` 실행 결과)에서 `crossCheck.passed === false` 및 `mismatchCandidates`가 보고되면, **원장·이벤트 JSON을 절대 자동 보정하지 않는다.**
+2. 보고된 종목의 `firstMismatchDate ~ lastMismatchDate` 직후 거래일 구간에 대해 DART 전자공시(`https://dart.fss.or.kr`) 및 KRX KIND(`https://kind.krx.co.kr`) 원문을 직접 대조해 액면분할·병합·무상증자·유상증자·주식배당·감자·분할/합병 공시를 확인하고, 공시 원문 파일의 SHA-256 해시(`sourceDocSha256`)와 공식 `https://` 출처 URL(`sourceUrl`)을 기록한다.
+3. 보완한 독립 공시 이벤트와 `--cross-check-out`으로 추출한 관측치(`crossCheck` 블록)를 임포트 JSON에 결합해 `scripts/import-corporate-actions.ts --dry-run` → 본 임포트(`status: "verified"`)를 실행한다. `crossCheckCorporateActionFactors`가 전 관측 거래일에서 `1e-3` 상대오차·불일치 0건을 통과해야 `verified` 버전이 등록되며, 불일치 시 `422 CORPORATE_ACTION_CROSS_CHECK_FAILED`로 승인이 거부된다.
 
 ---
 
@@ -143,6 +182,6 @@ node --no-warnings scripts/import-corporate-actions.ts \
 | `FACTOR_MISMATCH` | `raw × factor`와 `adjusted` 간 상대오차가 `0.1%`(`1e-3`) 초과 | 누락·오입력 기업행위 공시 조사 및 원장 보완 |
 | `UNIT_MIXED` | 평가 구간에 기약분수 `ratioNum !== ratioDen` 거래 포함 (이중 시리즈 시뮬레이터 도입 전 Fail-Closed) | PR A-3(결정 게이트 `D-A`) 이중 시리즈/원주가 재생 도입 전까지 정상 차단 상태 |
 | `PRICE_BOUNDS_OR_TICK_VIOLATION` | 원주가 시가 또는 실체결가가 KRX 호가단위·일중 고저·기준가 ±30% 가격제한폭을 위반 | 원주가 일봉 및 브로커 체결가의 기준가·호가 정합성 점검 |
-| `RAW_BAR_MISSING` | 운영 `workspace.sqlite`에 해당 종목·거래일의 `observed_daily_raw` 일봉 부재 또는 손상 | 후속 PR A-2 원주가 일봉 동반 수집 완료 후 재검증 |
+| `RAW_BAR_MISSING` | 운영 `workspace.sqlite`에 해당 종목·거래일의 `observed_daily_raw` 일봉 부재 또는 손상 | `scripts/sync-adjusted-daily.ts --adjustment raw`(또는 `--adjustment both`)로 원주가 일봉 수집 완료 후 재검증 |
 | `BROKER_EXECUTION_MISSING` | 평가 구간 `(date, code, side, qty)` 4-튜플에 대응하는 브로커 실체결·매도세 증빙 부재 | 현재 가드 계약상 시뮬레이션 거래와 실계좌 모의 체결 간 구조적 차이(결정 게이트 `D-A` 참조) |
 | `VERIFIED_OK` | 기업행위 원장(`verified` · `as-of`)·원주가 일봉·브로커 실체결 3중 대조 전부 통과 | 원주가 실행 근거 요건 충족 |

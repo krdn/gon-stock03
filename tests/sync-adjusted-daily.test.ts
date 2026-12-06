@@ -29,22 +29,37 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { parseAst } from 'vite';
 import { calendarSource, krxHistoricalTradingDates } from '../shared/krx-calendar.ts';
 import type { DailyPrice, DailyRun } from '../shared/market-data.ts';
 import {
+  crossCheckCorporateActionFactors,
+  type CorporateActionEventRecord,
+} from '../shared/quant/corporate-actions.ts';
+import { KisClient } from '../server/kis.ts';
+import { MarketData } from '../server/market-data.ts';
+import { loadObservedDailyDataset } from '../server/research/datasets.ts';
+import { parseStrictCorporateActionImportPayload } from '../server/research/research-store.ts';
+import { Store } from '../server/store.ts';
+import {
   ADJUSTED_SYNC_DRY_RUN_NOTE,
   ADJUSTED_SYNC_PROMOTION_NOTICE,
+  ALLOWED_SYNC_ADJUSTMENTS,
   DEFAULT_KIS_LOCK_PATH,
   SYNC_ADJUSTED_DAILY_HELP_TEXT,
   SyncDailyCliError,
   assertAllowedDailyEndpoint,
+  assertSafeCrossCheckOutPath,
+  assertSafeEventsFilePath,
   assertSafeLockPath,
   buildDeterministicUuid,
   checkMidnightSafety,
   computeKernelSocketHash,
+  crossCheckDailyBars,
   isJsonMimeContentType,
   isNearKstMidnight,
   parseAndNormalizeCodes,
+  parseSyncAdjustment,
   parseSyncDailyArgs,
   resolveDefaultTargetToDate,
   runSyncAdjustedDaily,
@@ -2118,5 +2133,969 @@ test('[R5 Astra R4 M-2] 심볼릭 링크 cwd에서 parseSyncDailyArgs + runSyncA
     await closeServer(server);
     rmSync(base, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('[PR A-2] --adjustment(adjusted/raw/both) · 교차검증 옵션 파싱 · 보안 경계 · 잘못된 인자 Fail-Closed 거부(CLI 종료 코드 2)를 검증한다', async () => {
+  assert.deepEqual([...ALLOWED_SYNC_ADJUSTMENTS], ['adjusted', 'raw', 'both']);
+  assert.equal(parseSyncAdjustment('adjusted'), 'adjusted');
+  assert.equal(parseSyncAdjustment('raw'), 'raw');
+  assert.equal(parseSyncAdjustment('both'), 'both');
+  assert.match(SYNC_ADJUSTED_DAILY_HELP_TEXT, /--adjustment <adjusted\|raw\|both>/);
+  assert.match(SYNC_ADJUSTED_DAILY_HELP_TEXT, /--events-file/);
+
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-adj-args-'));
+  const outside = mkdtempSync(path.join(tmpdir(), 'sync-daily-adj-outside-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    writeFileSync(path.join(tmp, '.local', 'events.json'), '{"events":[]}\n', 'utf8');
+    writeFileSync(path.join(outside, 'escape.json'), '{"events":[]}\n', 'utf8');
+    symlinkSync(path.join(outside, 'escape.json'), path.join(tmp, '.local', 'sym-events.json'));
+
+    // 1) 기본값(옵션 생략)은 100% 하위호환 'adjusted'
+    const defaultOpts = parseSyncDailyArgs([], { cwd: tmp, now: AFTER_CLOSE_NOW });
+    assert.equal(defaultOpts.adjustment, 'adjusted');
+    assert.equal(defaultOpts.eventsFile, null);
+    assert.equal(defaultOpts.crossCheckOutPath, null);
+
+    // 2) raw / both 유효 파싱
+    const rawOpts = parseSyncDailyArgs(['--adjustment', 'raw'], { cwd: tmp, now: AFTER_CLOSE_NOW });
+    assert.equal(rawOpts.adjustment, 'raw');
+
+    const bothOpts = parseSyncDailyArgs(
+      [
+        '--adjustment',
+        'both',
+        '--events-file',
+        '.local/events.json',
+        '--cross-check-tolerance',
+        '0.002',
+        '--cross-check-out',
+        '.local/cc-out.json',
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    assert.equal(bothOpts.adjustment, 'both');
+    assert.equal(bothOpts.crossCheckTolerance, 0.002);
+    assert.equal(bothOpts.eventsFile, path.join(realpathSync(tmp), '.local', 'events.json'));
+    assert.equal(bothOpts.crossCheckOutPath, path.join(realpathSync(tmp), '.local', 'cc-out.json'));
+
+    // 3) 유효하지 않은 --adjustment 값 Fail-Closed 거부
+    for (const badVal of ['invalid', 'RAW', 'ADJUSTED', 'unadjusted', '']) {
+      assert.throws(
+        () => parseSyncDailyArgs(['--adjustment', badVal], { cwd: tmp, now: AFTER_CLOSE_NOW }),
+        (err: unknown) =>
+          err instanceof SyncDailyCliError &&
+          err.code === 'INVALID_ADJUSTMENT' &&
+          err.exitCode === 2 &&
+          /adjusted, raw, both/.test(err.message),
+      );
+    }
+    assert.throws(
+      () => parseSyncDailyArgs(['--adjustment'], { cwd: tmp, now: AFTER_CLOSE_NOW }),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'MISSING_ARG_VALUE' && err.exitCode === 2,
+    );
+
+    // 4) both 외 모드에서 교차검증 전용 옵션 지정 시 거부
+    assert.throws(
+      () =>
+        parseSyncDailyArgs(['--adjustment', 'raw', '--events-file', '.local/events.json'], {
+          cwd: tmp,
+          now: AFTER_CLOSE_NOW,
+        }),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_EVENTS_FILE_MODE',
+    );
+    assert.throws(
+      () =>
+        parseSyncDailyArgs(['--cross-check-tolerance', '0.001'], {
+          cwd: tmp,
+          now: AFTER_CLOSE_NOW,
+        }),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_CROSS_CHECK_TOLERANCE_MODE',
+    );
+    assert.throws(
+      () =>
+        parseSyncDailyArgs(['--adjustment', 'raw', '--cross-check-out', '.local/cc-out.json'], {
+          cwd: tmp,
+          now: AFTER_CLOSE_NOW,
+        }),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_CROSS_CHECK_OUT_MODE',
+    );
+
+    // 5) 허용 오차 범위 위반 및 경로 탈출·심볼릭 링크·SQLite 차단
+    for (const badTol of ['0', '-0.001', '0.06', 'NaN']) {
+      assert.throws(
+        () =>
+          parseSyncDailyArgs(['--adjustment', 'both', '--cross-check-tolerance', badTol], {
+            cwd: tmp,
+            now: AFTER_CLOSE_NOW,
+          }),
+        (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_CROSS_CHECK_TOLERANCE',
+      );
+    }
+    assert.throws(
+      () => assertSafeEventsFilePath('../outside.json', tmp),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'FORBIDDEN_JSON_PATH',
+    );
+    assert.throws(
+      () => assertSafeEventsFilePath('.local/sym-events.json', tmp),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'FORBIDDEN_SYMLINK_PATH',
+    );
+    assert.throws(
+      () => assertSafeEventsFilePath('.local/workspace.sqlite.json', tmp),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'FORBIDDEN_PROTECTED_PATH',
+    );
+    assert.throws(
+      () => assertSafeCrossCheckOutPath('root-outside-local.json', tmp),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'FORBIDDEN_JSON_PATH',
+    );
+    assert.throws(
+      () => assertSafeCrossCheckOutPath('.local/not-json.txt', tmp),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_JSON_FILENAME',
+    );
+
+    // 6) 실제 CLI 서브프로세스에서 잘못된 --adjustment 거부(비0 종료 코드 2 + 한국어 오류 메시지)
+    let cliExitCode = 0;
+    let cliStdout = '';
+    try {
+      await execFileAsync(
+        process.execPath,
+        [
+          '--no-warnings',
+          path.resolve('scripts/sync-adjusted-daily.ts'),
+          '--adjustment',
+          'bogus',
+          '--json',
+        ],
+        { cwd: tmp, encoding: 'utf8', timeout: 10_000 },
+      );
+    } catch (err) {
+      const e = err as { code?: number; stdout?: string };
+      cliExitCode = Number(e.code ?? 0);
+      cliStdout = String(e.stdout ?? '');
+    }
+    assert.equal(cliExitCode, 2);
+    const parsedErr = JSON.parse(cliStdout) as { ok: boolean; code: string; error: string; exitCode: number };
+    assert.equal(parsedErr.ok, false);
+    assert.equal(parsedErr.code, 'INVALID_ADJUSTMENT');
+    assert.equal(parsedErr.exitCode, 2);
+    assert.match(parsedErr.error, /adjusted, raw, both/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+/**
+ * 임시 디렉터리 SQLite(`Store` + `MarketData` + 목 `KisClient`)와 로컬 HTTP 목 서버를 결합해
+ * 실 KIS 네트워크 호출 0건으로 `/api/data/daily`, `/api/data/daily/step`, `/api/data/daily/:id`,
+ * `/api/data/sync`, `/api/research/datasets` 전 경로를 검증하는 헬퍼.
+ */
+async function createIsolatedTempSqliteDailyServer(options: {
+  workspaceDbPath: string;
+  barPriceResolver: (code: string, date: string, adjustment: 'adjusted' | 'raw') => number;
+  tamperRunAdjustment?: 'adjusted' | 'raw' | null;
+}): Promise<{
+  server: Server;
+  port: number;
+  store: Store;
+  kisCalls: Array<{ code: string; from: string; to: string; fidOrgAdjPrc: string }>;
+}> {
+  const store = new Store(options.workspaceDbPath);
+  const kisCalls: Array<{ code: string; from: string; to: string; fidOrgAdjPrc: string }> = [];
+  const mockKis = new KisClient(
+    { key: 'mock-key', secret: 'mock-secret', account: '00000000', product: '01' },
+    async (url) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/tokenP')) {
+        return Response.json({ access_token: 'mock-token', expires_in: 3600 });
+      }
+      const q = new URL(urlStr).searchParams;
+      const code = q.get('FID_INPUT_ISCD') ?? '';
+      const from = q.get('FID_INPUT_DATE_1') ?? '';
+      const to = q.get('FID_INPUT_DATE_2') ?? '';
+      const fidOrgAdjPrc = q.get('FID_ORG_ADJ_PRC') ?? '';
+      kisCalls.push({ code, from, to, fidOrgAdjPrc });
+      const adj: 'adjusted' | 'raw' = fidOrgAdjPrc === '0' ? 'adjusted' : 'raw';
+      const dates = krxHistoricalTradingDates(from, to);
+      return Response.json({
+        rt_cd: '0',
+        output2: dates.map((d) => {
+          const px = options.barPriceResolver(code, d, adj);
+          return {
+            stck_bsop_date: d,
+            stck_oprc: String(px),
+            stck_hgpr: String(px + 100),
+            stck_lwpr: String(Math.max(100, px - 100)),
+            stck_clpr: String(px),
+            acml_vol: '10000',
+          };
+        }),
+      });
+    },
+    0,
+  );
+  const market = new MarketData(store, mockKis);
+
+  const server = createServer(async (req, res) => {
+    const urlPath = req.url ?? '/';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.end(JSON.stringify({ active: null, latest: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      const loaded = loadObservedDailyDataset(options.workspaceDbPath, { bypassCache: true });
+      res.end(JSON.stringify({ datasets: [loaded.summary] }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const run = market.start(body);
+      res.end(JSON.stringify({ run }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily/step') {
+      const body = await readJsonBody(req);
+      const run = await market.step(String(body.id));
+      res.end(JSON.stringify({ run }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      const id = urlPath.slice('/api/data/daily/'.length);
+      const run = store.dailyRun(id);
+      const bars = store.dailyBars(id);
+      const returnedRun =
+        run && options.tamperRunAdjustment
+          ? { ...run, adjustment: options.tamperRunAdjustment }
+          : run;
+      res.end(JSON.stringify({ run: returnedRun, bars }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  return { server, port, store, kisCalls };
+}
+
+test('[PR A-2] 임시 SQLite 통합: --adjustment raw 단독 수집은 FID_ORG_ADJ_PRC=1 전달·raw 영속화·observed_daily_raw 확인·조정구분 불일치 Fail-Closed를 검증한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-raw-sqlite-'));
+  const workspaceDbPath = path.join(tmp, 'workspace.sqlite');
+  const shortFrom = '20250520';
+  const shortTo = '20250610';
+  const expectedDates = krxHistoricalTradingDates(shortFrom, shortTo);
+
+  const { server, port, store, kisCalls } = await createIsolatedTempSqliteDailyServer({
+    workspaceDbPath,
+    barPriceResolver: (code, _date, adj) => (code === '005930' && adj === 'raw' ? 100000 : 50000),
+  });
+  try {
+    const kisLock = path.join(tmp, '.local', 'kis.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+    const opts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'raw',
+        '--codes',
+        '069500,005930',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--allow-short',
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+
+    const report = await runSyncAdjustedDaily(opts);
+    assert.equal(report.adjustment, 'raw');
+    assert.equal(report.status, 'COMPLETED_PARTIAL_SCOPE');
+    assert.equal(report.promotionReady, false);
+    assert.equal(report.exitCode, 0);
+    assert.equal(report.crossCheck, null);
+    assert.equal(report.symbols.length, 2);
+    assert.ok(report.symbols.every((s) => s.adjustment === 'raw' && s.status === 'passed'));
+    assert.equal(report.referenceCalendarCheck?.adjustment, 'raw');
+    assert.equal(report.referenceCalendarCheck?.verified, true);
+    assert.equal(report.observedAfter?.datasetKind, 'observed_daily_raw');
+    assert.equal(report.observedAfter?.promotable, false);
+
+    // 목 KIS transport가 모든 종목에 FID_ORG_ADJ_PRC='1'(원주가)을 전달했는지 검증
+    assert.ok(kisCalls.length >= 2);
+    assert.ok(kisCalls.every((c) => c.fidOrgAdjPrc === '1'));
+
+    // 임시 SQLite daily_runs / daily_bars 영속화 실측
+    const persistedRuns = store.dailyRuns(10);
+    assert.equal(persistedRuns.length, 2);
+    assert.ok(persistedRuns.every((r) => r.adjustment === 'raw' && r.quality.state === 'passed'));
+    const samsungRun = persistedRuns.find((r) => r.code === '005930')!;
+    const rawRunId = buildDeterministicUuid('sync-adjusted-daily', '005930', shortFrom, shortTo, 'raw', '20261203');
+    const adjRunId = buildDeterministicUuid('sync-adjusted-daily', '005930', shortFrom, shortTo, 'adjusted', '20261203');
+    assert.equal(samsungRun.id, rawRunId);
+    assert.notEqual(rawRunId, adjRunId);
+    const samsungBars = store.dailyBars(samsungRun.id);
+    assert.equal(samsungBars.length, expectedDates.length);
+    assert.ok(samsungBars.every((b) => b.close === 100000 && b.adjustment === 'raw'));
+  } finally {
+    await closeServer(server);
+    store.close();
+  }
+
+  // 서버가 raw 요청에 adjusted로 위조 응답하면 Fail-Closed 차단
+  const tamperDbPath = path.join(tmp, 'workspace-tamper.sqlite');
+  const tampered = await createIsolatedTempSqliteDailyServer({
+    workspaceDbPath: tamperDbPath,
+    barPriceResolver: () => 50000,
+    tamperRunAdjustment: 'adjusted',
+  });
+  try {
+    const tamperOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${tampered.port}`,
+        '--adjustment',
+        'raw',
+        '--codes',
+        '069500,005930',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--allow-short',
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        path.join(tmp, '.local', 'kis-tamper.lock'),
+        '--autopilot-lock-path',
+        path.join(tmp, '.local', 'auto-tamper.lock'),
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const tamperReport = await runSyncAdjustedDaily(tamperOpts);
+    assert.equal(tamperReport.status, 'FAILED_REFERENCE_COLLECTION');
+    assert.equal(tamperReport.exitCode, 1);
+    assert.match(tamperReport.errorMessage ?? '', /조정구분/);
+  } finally {
+    await closeServer(tampered.server);
+    tampered.store.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[PR A-2] 임시 SQLite 통합: --adjustment both 동반 수집 · 1:2 분할/현금배당 교차검증(통과/누락 불일치 Fail-Closed) · --cross-check-out 호환 · 이벤트 파일 무변조를 검증한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-both-sqlite-'));
+  const workspaceDbPath = path.join(tmp, 'workspace.sqlite');
+  const shortFrom = '20250520';
+  const shortTo = '20250610';
+  const splitExDateYmd = '20250602'; // 2025-06-02(월, KRX 거래일) 1:2 액면분할
+  const expectedDates = krxHistoricalTradingDates(shortFrom, shortTo);
+  const preSplitDatesIso = expectedDates
+    .filter((d) => d < splitExDateYmd)
+    .map((d) => `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`);
+  assert.ok(preSplitDatesIso.length >= 5);
+
+  const { server, port, store, kisCalls } = await createIsolatedTempSqliteDailyServer({
+    workspaceDbPath,
+    barPriceResolver: (code, date, adj) => {
+      if (code === '005930') {
+        if (adj === 'raw') {
+          return date < splitExDateYmd ? 100000 : 50000;
+        }
+        return 50000;
+      }
+      return 35000;
+    },
+  });
+
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const kisLock = path.join(tmp, '.local', 'kis.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+    const ccOutRel = '.local/exported-cross-check.json';
+
+    // 1) --events-file 미지정 기준선(factor=1): 분할 전 구간 불일치 후보 자동 탐지 + --cross-check-out 출력
+    const baselineOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'both',
+        '--codes',
+        '069500,005930',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--allow-short',
+        '--cross-check-out',
+        ccOutRel,
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+
+    const baseReport = await runSyncAdjustedDaily(baselineOpts);
+    assert.equal(baseReport.adjustment, 'both');
+    assert.equal(baseReport.status, 'COMPLETED_PARTIAL_SCOPE');
+    assert.equal(baseReport.exitCode, 0);
+    assert.equal(baseReport.symbols.length, 4); // 2종목 × (adjusted + raw)
+    assert.equal(baseReport.referenceCalendarCheck?.adjustment, 'adjusted');
+    assert.equal(baseReport.referenceRawCalendarCheck?.adjustment, 'raw');
+    assert.equal(baseReport.observedAfter?.datasetKind, 'observed_daily_adjusted');
+    assert.ok(kisCalls.some((c) => c.fidOrgAdjPrc === '0') && kisCalls.some((c) => c.fidOrgAdjPrc === '1'));
+
+    // 임시 SQLite에 adjusted 2건 + raw 2건 모두 영속화 확인
+    const allRuns = store.dailyRuns(20);
+    assert.equal(allRuns.filter((r) => r.adjustment === 'adjusted').length, 2);
+    assert.equal(allRuns.filter((r) => r.adjustment === 'raw').length, 2);
+
+    // 기준선 교차검증 리포트에서 005930 분할 전 전 일자 불일치 후보 탐지 확인
+    assert.ok(baseReport.crossCheck !== null);
+    assert.equal(baseReport.crossCheck.eventsSource, 'empty_baseline');
+    assert.equal(baseReport.crossCheck.passed, false);
+    assert.equal(baseReport.crossCheck.totalMismatchDays, preSplitDatesIso.length);
+    assert.deepEqual(
+      baseReport.crossCheck.mismatchCandidates.map((m) => m.date),
+      preSplitDatesIso,
+    );
+    assert.ok(
+      baseReport.crossCheck.mismatchCandidates.every(
+        (m) =>
+          m.code === '005930' &&
+          m.derivedFactor === 1 &&
+          m.rawClose === 100000 &&
+          m.adjustedClose === 50000 &&
+          m.candidateHint === 'MISSING_OR_MISMATCHED_CORPORATE_ACTION_EVENT',
+      ),
+    );
+
+    // --cross-check-out 파일이 import-corporate-actions.ts의 crossCheck 스키마와 100% 호환되는지 실검증
+    assert.ok(baseReport.crossCheckOutPath !== null && existsSync(baseReport.crossCheckOutPath));
+    const exportedCc = JSON.parse(readFileSync(baseReport.crossCheckOutPath, 'utf8')) as Record<string, unknown>;
+    const parsedForImport = parseStrictCorporateActionImportPayload({
+      status: 'draft',
+      events: [],
+      crossCheck: exportedCc,
+    });
+    assert.equal(parsedForImport.crossCheck?.asOf, '2025-06-10');
+    assert.equal(parsedForImport.crossCheck?.symbols.length, 2);
+
+    // 2) 독립 공시 이벤트(1:2 분할 + 현금배당) 제공 시 교차검증 통과(0 mismatch) + 파일 무변조 + shared/quant 정합 일치
+    const splitAndDivEvents: CorporateActionEventRecord[] = [
+      {
+        eventId: 'ca-005930-20250602-split-fixture',
+        code: '005930',
+        eventType: 'split',
+        announceDate: '2025-05-01',
+        exDate: '2025-06-02',
+        ratioNum: 1,
+        ratioDen: 2,
+        sourceKind: 'dart',
+        sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250501000001',
+        sourceDocSha256: 'a'.repeat(64),
+        ruleVersion: 'krx-ca-asof-v1',
+      },
+      {
+        eventId: 'ca-005930-20250528-cash-div-fixture',
+        code: '005930',
+        eventType: 'cash_dividend',
+        announceDate: '2025-05-10',
+        exDate: '2025-05-28',
+        ratioNum: 1,
+        ratioDen: 1,
+        cashAmount: 361,
+        sourceKind: 'dart',
+        sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250510000002',
+        sourceDocSha256: 'b'.repeat(64),
+        ruleVersion: 'krx-ca-asof-v1',
+      },
+    ];
+    const verifiedEventsPath = path.join(tmp, '.local', 'verified-events.json');
+    const verifiedEventsRaw = `${JSON.stringify({ events: splitAndDivEvents }, null, 2)}\n`;
+    writeFileSync(verifiedEventsPath, verifiedEventsRaw, 'utf8');
+
+    const verifiedOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'both',
+        '--events-file',
+        '.local/verified-events.json',
+        '--codes',
+        '069500,005930',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--allow-short',
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const verifiedReport = await runSyncAdjustedDaily(verifiedOpts);
+    assert.equal(verifiedReport.status, 'COMPLETED_PARTIAL_SCOPE');
+    assert.equal(verifiedReport.exitCode, 0);
+    assert.equal(verifiedReport.crossCheck?.eventsSource, 'events_file');
+    assert.equal(verifiedReport.crossCheck?.passed, true);
+    assert.equal(verifiedReport.crossCheck?.totalMismatchDays, 0);
+    assert.deepEqual(verifiedReport.crossCheck?.mismatchCandidates, []);
+    assert.equal(readFileSync(verifiedEventsPath, 'utf8'), verifiedEventsRaw, '이벤트 파일은 읽기 전용으로 무변조여야 합니다.');
+
+    // shared/quant/corporate-actions.ts의 crossCheckCorporateActionFactors 결과와 100% 일치 확인
+    const canonicalCc = crossCheckCorporateActionFactors({
+      events: splitAndDivEvents,
+      asOf: '2025-06-10',
+      symbols: parsedForImport.crossCheck!.symbols,
+    });
+    assert.equal(canonicalCc.passed, verifiedReport.crossCheck?.passed);
+    assert.equal(canonicalCc.totalCheckedDays, verifiedReport.crossCheck?.totalCheckedDays);
+    assert.equal(canonicalCc.totalMismatchDays, verifiedReport.crossCheck?.totalMismatchDays);
+
+    // 3) 분할 이벤트 누락 시(--events-file에 현금배당만 존재) CROSS_CHECK_MISMATCH(exit 1)로 Fail-Closed + 파일 무변조
+    const missingSplitPath = path.join(tmp, '.local', 'missing-split-events.json');
+    const missingSplitRaw = `${JSON.stringify({ events: [splitAndDivEvents[1]] }, null, 2)}\n`;
+    writeFileSync(missingSplitPath, missingSplitRaw, 'utf8');
+
+    const missingSplitOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'both',
+        '--events-file',
+        '.local/missing-split-events.json',
+        '--codes',
+        '069500,005930',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--allow-short',
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const mismatchReport = await runSyncAdjustedDaily(missingSplitOpts);
+    assert.equal(mismatchReport.status, 'CROSS_CHECK_MISMATCH');
+    assert.equal(mismatchReport.errorCode, 'CROSS_CHECK_MISMATCH');
+    assert.equal(mismatchReport.promotionReady, false);
+    assert.equal(mismatchReport.exitCode, 1);
+    assert.equal(mismatchReport.crossCheck?.passed, false);
+    assert.equal(mismatchReport.crossCheck?.totalMismatchDays, preSplitDatesIso.length);
+    assert.equal(readFileSync(missingSplitPath, 'utf8'), missingSplitRaw, '불일치 발생 시에도 이벤트 파일을 절대 자동 수정하면 안 됩니다.');
+  } finally {
+    await closeServer(server);
+    store.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[PR A-2] crossCheckDailyBars 단위 경계(날짜 누락·supersedesEventId 정정·date>asOf 거부) 및 scripts/sync-adjusted-daily.ts 순환 유도(adjusted/raw 나눗셈) 0건을 AST로 검증한다', () => {
+  // 1) 날짜 불일치(raw 누락) 시 거짓 통과 금지
+  const missingRawReport = crossCheckDailyBars({
+    asOf: '2025-06-03',
+    series: [
+      {
+        code: '005930',
+        adjustedBars: [
+          { date: '20250602', open: 50000, high: 50500, low: 49500, close: 50000, volume: 1000 },
+          { date: '20250603', open: 51000, high: 51500, low: 50500, close: 51000, volume: 1000 },
+        ],
+        rawBars: [
+          { date: '20250602', open: 50000, high: 50500, low: 49500, close: 50000, volume: 1000 },
+        ],
+      },
+    ],
+  });
+  assert.equal(missingRawReport.passed, false);
+  assert.equal(missingRawReport.totalUnmatchedDates, 1);
+  assert.deepEqual(missingRawReport.symbolSummaries[0]?.missingRawDates, ['2025-06-03']);
+
+  // 2) supersedesEventId 정정 공시 반영 검증(잘못된 1:5 분할 -> 정정 1:2 분할)
+  const supersededReport = crossCheckDailyBars({
+    asOf: '2025-06-05',
+    events: [
+      {
+        eventId: 'ca-005930-split-v1',
+        code: '005930',
+        eventType: 'split',
+        announceDate: '2025-05-01',
+        exDate: '2025-06-02',
+        ratioNum: 1,
+        ratioDen: 5,
+        sourceKind: 'dart',
+        sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250501000010',
+        sourceDocSha256: 'c'.repeat(64),
+        ruleVersion: 'krx-ca-asof-v1',
+      },
+      {
+        eventId: 'ca-005930-split-v2',
+        code: '005930',
+        eventType: 'split',
+        announceDate: '2025-05-05',
+        exDate: '2025-06-02',
+        ratioNum: 1,
+        ratioDen: 2,
+        sourceKind: 'dart',
+        sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250505000011',
+        sourceDocSha256: 'd'.repeat(64),
+        ruleVersion: 'krx-ca-asof-v1',
+        supersedesEventId: 'ca-005930-split-v1',
+      },
+    ],
+    series: [
+      {
+        code: '005930',
+        adjustedBars: [
+          { date: '20250530', open: 50000, high: 50500, low: 49500, close: 50000, volume: 1000 },
+          { date: '20250602', open: 50000, high: 50500, low: 49500, close: 50000, volume: 1000 },
+        ],
+        rawBars: [
+          { date: '20250530', open: 100000, high: 101000, low: 99000, close: 100000, volume: 1000 },
+          { date: '20250602', open: 50000, high: 50500, low: 49500, close: 50000, volume: 1000 },
+        ],
+      },
+    ],
+  });
+  assert.equal(supersededReport.passed, true);
+  assert.equal(supersededReport.totalMismatchDays, 0);
+
+  // 3) 관측일 > asOf 차단
+  assert.throws(
+    () =>
+      crossCheckDailyBars({
+        asOf: '2025-06-02',
+        series: [
+          {
+            code: '005930',
+            adjustedBars: [{ date: '20250603', open: 50000, high: 50000, low: 50000, close: 50000, volume: 100 }],
+            rawBars: [{ date: '20250603', open: 50000, high: 50000, low: 50000, close: 50000, volume: 100 }],
+          },
+        ],
+      }),
+    (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_CROSS_CHECK_INPUT',
+  );
+
+  // 4) scripts/sync-adjusted-daily.ts 전체 AST에서 adjusted / raw 및 raw / adjusted 순환 유도 나눗셈 0건 검증
+  const scriptSource = readFileSync(path.resolve('scripts/sync-adjusted-daily.ts'), 'utf8');
+  type AstNode = { type: string; [key: string]: unknown };
+  const isNode = (v: unknown): v is AstNode =>
+    typeof v === 'object' && v !== null && typeof (v as Record<string, unknown>).type === 'string';
+  const walk = (node: unknown, visit: (n: AstNode) => void): void => {
+    if (!isNode(node)) return;
+    visit(node);
+    for (const val of Object.values(node)) {
+      if (Array.isArray(val)) {
+        for (const item of val) walk(item, visit);
+      } else if (isNode(val)) {
+        walk(val, visit);
+      }
+    }
+  };
+  const collectTokens = (node: unknown, out: string[] = []): string[] => {
+    walk(node, (n) => {
+      if (n.type === 'Identifier' && typeof n.name === 'string') {
+        out.push(n.name.toLowerCase());
+      }
+    });
+    return out;
+  };
+  const hasAdjPrice = (tokens: readonly string[]): boolean =>
+    tokens.some((t) => /(?:^|_)(?:adj|adjusted)(?:bar|close|open|high|low|price)?$/.test(t) || t.includes('adjustedclose'));
+  const hasRawPrice = (tokens: readonly string[]): boolean =>
+    tokens.some((t) => /(?:^|_)(?:raw)(?:bar|close|open|high|low|price)?$/.test(t) || t.includes('rawclose'));
+
+  const ast = parseAst(scriptSource, { lang: 'ts' }) as unknown as AstNode;
+  const circularFindings: string[] = [];
+  walk(ast, (node) => {
+    if (
+      (node.type === 'BinaryExpression' && node.operator === '/') ||
+      (node.type === 'AssignmentExpression' && node.operator === '/=')
+    ) {
+      const leftTokens = collectTokens(node.left);
+      const rightTokens = collectTokens(node.right);
+      // 상대오차 정규화식 Math.abs(expected - actual) / Math.max(1, actual)만 예외(분모에 raw 포함 시 차단)
+      const isNorm =
+        node.type === 'BinaryExpression' &&
+        isNode(node.left) &&
+        node.left.type === 'CallExpression' &&
+        !hasRawPrice(rightTokens);
+      if (isNorm) return;
+      if ((hasAdjPrice(leftTokens) && hasRawPrice(rightTokens)) || (hasRawPrice(leftTokens) && hasAdjPrice(rightTokens))) {
+        circularFindings.push(`순환 유도 나눗셈 탐지: left=[${leftTokens.join(',')}] right=[${rightTokens.join(',')}]`);
+      }
+    }
+  });
+  assert.deepEqual(circularFindings, [], `순환 유도 나눗셈이 발견되었습니다: ${circularFindings.join('; ')}`);
+});
+
+test('[PR A-2] 표준 5종목 4년 --adjustment raw COMPLETED(promotionReady=false) · both 기준 종목 원주가 캘린더 불일치 Fail-Closed · 손상 --events-file 무네트워크 사전 거부를 검증한다', async () => {
+  const expectedDates = krxHistoricalTradingDates(TEST_FROM, TEST_TO);
+  const runs = new Map<string, DailyRun>();
+  const barsByRun = new Map<string, DailyPrice[]>();
+  const startedPairs: string[] = [];
+  let dropRefRawDate = false;
+  let httpCalls = 0;
+
+  const server = createServer(async (req, res) => {
+    httpCalls += 1;
+    const urlPath = req.url ?? '/';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.end(JSON.stringify({ active: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      const completed = [...runs.values()].filter((r) => r.coverageComplete && r.quality.state === 'passed');
+      const hasAdj = completed.some((r) => r.adjustment === 'adjusted');
+      res.end(
+        JSON.stringify({
+          datasets: [
+            {
+              id: 'observed-daily-local',
+              datasetKind: hasAdj ? 'observed_daily_adjusted' : 'observed_daily_raw',
+              available: completed.length > 0,
+              promotable: hasAdj && new Set(completed.map((r) => r.code)).size >= 5,
+              tradingDays: completed.length > 0 ? expectedDates.length : 0,
+              assetCount: new Set(completed.map((r) => r.code)).size,
+              datasetSha: completed.length > 0 ? 'sha-std-raw' : null,
+              sufficiencyStatus: hasAdj ? 'SUFFICIENT_FOR_PROMOTION' : 'INSUFFICIENT_FOR_PROMOTION',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const code = String(body.code);
+      const adj = body.adjustment === 'raw' ? 'raw' : 'adjusted';
+      startedPairs.push(`${code}:${adj}`);
+      const run: DailyRun = {
+        id,
+        code,
+        from: String(body.from),
+        to: String(body.to),
+        adjustment: adj,
+        calendar: body.calendar as DailyRun['calendar'],
+        source: 'kis-rest',
+        exchange: 'KRX',
+        endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+        startedAt: AFTER_CLOSE_NOW.toISOString(),
+        captureDate: '20261203',
+        nextDate: String(body.from),
+        coverageComplete: false,
+        status: {
+          environment: 'kis-paper',
+          source: 'kis-rest',
+          phase: 'partial',
+          complete: false,
+          staleAfterMs: 86_400_000,
+          observedAt: AFTER_CLOSE_NOW.toISOString(),
+          lastSuccessAt: null,
+          error: null,
+          pages: 0,
+        },
+        quality: {
+          state: 'pending',
+          missingDates: [],
+          unexpectedDates: [],
+          candidateMissingDates: [],
+          duplicates: 0,
+          emptyWindows: [],
+        },
+      };
+      runs.set(id, run);
+      res.end(JSON.stringify({ run }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily/step') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const prev = runs.get(id)!;
+      const shouldDrop = dropRefRawDate && prev.code === '069500' && prev.adjustment === 'raw';
+      const dates = shouldDrop ? expectedDates.slice(1) : expectedDates;
+      barsByRun.set(
+        id,
+        dates.map((date) => ({
+          date,
+          open: 50000,
+          high: 50500,
+          low: 49500,
+          close: 50200,
+          volume: 10000,
+        })),
+      );
+      const next: DailyRun = {
+        ...prev,
+        nextDate: null,
+        coverageComplete: true,
+        status: { ...prev.status, phase: shouldDrop ? 'partial' : 'ready', complete: !shouldDrop, pages: 1 },
+        quality: {
+          ...prev.quality,
+          state: shouldDrop ? 'failed' : 'passed',
+          missingDates: shouldDrop ? [expectedDates[0]!] : [],
+        },
+      };
+      runs.set(id, next);
+      res.end(JSON.stringify({ run: next }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      const id = urlPath.slice('/api/data/daily/'.length);
+      res.end(JSON.stringify({ run: runs.get(id), bars: barsByRun.get(id) ?? [] }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-std-raw-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const kisLock = path.join(tmp, '.local', 'kis.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+
+    // 1) 표준 5종목·4년 --adjustment raw -> COMPLETED(0), promotionReady=false
+    const stdRawOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'raw',
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const stdRawReport = await runSyncAdjustedDaily(stdRawOpts);
+    assert.equal(stdRawReport.status, 'COMPLETED');
+    assert.equal(stdRawReport.promotionReady, false);
+    assert.equal(stdRawReport.exitCode, 0);
+    assert.equal(stdRawReport.symbols.length, 5);
+    assert.ok(stdRawReport.symbols.every((s) => s.adjustment === 'raw' && s.status === 'passed'));
+    assert.equal(stdRawReport.observedAfter?.datasetKind, 'observed_daily_raw');
+
+    // 2) both 모드에서 069500 원주가 캘린더 불일치 -> 나머지 4종목 호출 0건 Fail-Closed
+    runs.clear();
+    barsByRun.clear();
+    startedPairs.length = 0;
+    dropRefRawDate = true;
+    const refRawFailOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'both',
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const refRawFailReport = await runSyncAdjustedDaily(refRawFailOpts);
+    assert.equal(refRawFailReport.status, 'FAILED_REFERENCE_CALENDAR_MISMATCH');
+    assert.equal(refRawFailReport.exitCode, 1);
+    assert.equal(refRawFailReport.referenceCalendarCheck?.verified, true);
+    assert.equal(refRawFailReport.referenceRawCalendarCheck?.verified, false);
+    assert.deepEqual(startedPairs, ['069500:adjusted', '069500:raw']);
+
+    // 3) 손상된 --events-file은 네트워크 호출 0건으로 INVALID_EVENTS_FILE(exit 2) 사전 거부
+    const badEventsFile = path.join(tmp, '.local', 'bad-events.json');
+    writeFileSync(
+      badEventsFile,
+      JSON.stringify({
+        events: [
+          {
+            code: '005930',
+            eventType: 'split',
+            announceDate: '2025-06-05',
+            exDate: '2025-06-02', // announceDate > exDate 위반
+            ratioNum: 1,
+            ratioDen: 2,
+            sourceKind: 'dart',
+            sourceUrl: 'http://insecure.example.com/bad',
+            sourceDocSha256: 'a'.repeat(64),
+          },
+        ],
+      }),
+      'utf8',
+    );
+    httpCalls = 0;
+    const badEventsOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'both',
+        '--events-file',
+        '.local/bad-events.json',
+        '--dry-run',
+        '--from',
+        TEST_FROM,
+        '--to',
+        TEST_TO,
+        '--codes',
+        FIVE_CODES,
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    await assert.rejects(
+      () => runSyncAdjustedDaily(badEventsOpts),
+      (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_EVENTS_FILE' && err.exitCode === 2,
+    );
+    assert.equal(httpCalls, 0, '손상된 --events-file은 서버 요청 전 Fail-Closed 거부되어야 합니다.');
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
