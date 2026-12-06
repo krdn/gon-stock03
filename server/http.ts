@@ -29,7 +29,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
 import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
-import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder } from './engine.ts';
+import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
@@ -723,7 +723,7 @@ export function makeServer(
           redactFn,
         );
         const snapshot: StateSnapshot = {
-          ...store.read(),
+          ...sanitizeDemoStateForResponse(store.read()),
           events: safeEvents,
           instanceId,
           startedAt,
@@ -1105,7 +1105,7 @@ export function makeServer(
         const result = store.update(state => {
           switch (path) {
             case '/api/orders': {
-              const order = placeOrder(state, orderInput.parse(input));
+              const order = sanitizeDemoOrderForResponse(placeOrder(state, orderInput.parse(input)));
               return {
                 order,
                 message: (order.orderType ?? 'LIMIT') === 'MARKET'
@@ -1114,7 +1114,7 @@ export function makeServer(
               };
             }
             case '/api/orders/revise': {
-              const order = reviseOrder(state, orderReviseInput.parse(input));
+              const order = sanitizeDemoOrderForResponse(reviseOrder(state, orderReviseInput.parse(input)));
               return { order, message: '미체결 데모 주문을 정정했습니다.' };
             }
             case '/api/orders/cancel': cancelOrder(state, idInput.parse(input).id); return { message: '미체결 주문을 취소했습니다.' };

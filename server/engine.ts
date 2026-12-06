@@ -30,6 +30,29 @@ type TrackedDemoState = State & {
   demoReviseReceipts?: DemoOrderRevisionReceipt[];
 };
 
+/**
+ * HTTP 응답 직렬화용 DEMO 주문 투영:
+ * 원장 영속 전용 내부 필드(`originalQty`, `originalPrice`)를 제외한 공개 `Order` 사본을 반환한다.
+ */
+export function sanitizeDemoOrderForResponse(order: Order): Order {
+  const tracked: TrackedDemoOrder = order;
+  const { originalQty: _originalQty, originalPrice: _originalPrice, ...publicOrder } = tracked;
+  return publicOrder;
+}
+
+/**
+ * HTTP `GET /api/state` 직렬화용 워크스페이스 상태 투영:
+ * 서버 내부 멱등 영수증(`demoReviseReceipts`)과 주문별 원 접수 스냅샷(`originalQty`, `originalPrice`)을 제외한다.
+ */
+export function sanitizeDemoStateForResponse(state: State): State {
+  const tracked: TrackedDemoState = state;
+  const { demoReviseReceipts: _demoReviseReceipts, ...publicState } = tracked;
+  return {
+    ...publicState,
+    orders: publicState.orders.map(sanitizeDemoOrderForResponse),
+  };
+}
+
 export type DemoOrderErrorCode =
   | 'demo-order-not-found'
   | 'demo-order-not-pending'
@@ -198,11 +221,13 @@ export function placeOrder(state: State, input: OrderInputPayload, source = 'man
  */
 export function reviseOrder(state: State, input: OrderReviseInput): Order {
   const trackedState: TrackedDemoState = state;
-  if (input.requestId !== undefined) {
+  const revisionRequestId =
+    typeof input.requestId === 'string' && input.requestId.length > 0 ? input.requestId : undefined;
+  if (revisionRequestId !== undefined) {
     const receipts = Array.isArray(trackedState.demoReviseReceipts)
       ? trackedState.demoReviseReceipts
       : [];
-    const receipt = receipts.find(r => r && typeof r === 'object' && r.requestId === input.requestId);
+    const receipt = receipts.find(r => r && typeof r === 'object' && r.requestId === revisionRequestId);
     if (receipt) {
       if (
         receipt.orderId !== input.id ||
@@ -285,11 +310,22 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
   const prevQty = target.qty;
   const prevPrice = target.price;
   const trackedTarget: TrackedDemoOrder = target;
-  if (trackedTarget.originalQty === undefined) {
-    trackedTarget.originalQty = prevQty;
-  }
-  if (trackedTarget.originalPrice === undefined) {
-    trackedTarget.originalPrice = prevPrice;
+  // 최초 정정(`revisedAt === undefined`) 시점에만 원 접수 수량·지정가를 고정 보존한다(이미 정정된 구형 주문의 중간값 오인 방지).
+  if (target.revisedAt === undefined) {
+    const hasValidOriginalQty =
+      typeof trackedTarget.originalQty === 'number' &&
+      Number.isSafeInteger(trackedTarget.originalQty) &&
+      trackedTarget.originalQty > 0;
+    const hasValidOriginalPrice =
+      typeof trackedTarget.originalPrice === 'number' &&
+      Number.isSafeInteger(trackedTarget.originalPrice) &&
+      trackedTarget.originalPrice > 0;
+    if (!hasValidOriginalQty) {
+      trackedTarget.originalQty = prevQty;
+    }
+    if (!hasValidOriginalPrice) {
+      trackedTarget.originalPrice = prevPrice;
+    }
   }
   const prevTokenMs = Date.parse(currentRevisionToken);
   const nowMs = Date.now();
@@ -297,12 +333,12 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
   target.qty = input.qty;
   target.price = input.price;
   target.revisedAt = nowIso;
-  if (input.requestId !== undefined) {
+  if (revisionRequestId !== undefined) {
     const nextReceipts = Array.isArray(trackedState.demoReviseReceipts)
       ? trackedState.demoReviseReceipts.slice(0, MAX_DEMO_REVISE_RECEIPTS - 1)
       : [];
     nextReceipts.unshift({
-      requestId: input.requestId,
+      requestId: revisionRequestId,
       orderId: target.id,
       qty: input.qty,
       price: input.price,
@@ -316,7 +352,7 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
     '데모 주문 정정',
     `${instrument.name} ${target.side === 'buy' ? '매수' : '매도'} ${prevQty}주(${prevPrice.toLocaleString('ko-KR')}원) → ${input.qty}주(${input.price.toLocaleString('ko-KR')}원)`,
     'info',
-    { environment: 'demo', target: 'orders', ...(input.requestId ? { requestId: input.requestId } : {}) },
+    { environment: 'demo', target: 'orders', ...(revisionRequestId ? { requestId: revisionRequestId } : {}) },
   );
   return target;
 }

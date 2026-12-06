@@ -568,3 +568,183 @@ test('항목 10: dashboard-helpers.ts calcDemoFee는 shared/contracts.ts 단일 
   assert.equal(metrics.pendingBuyReserved, expectedReserved);
   assert.equal(metrics.availableCash, 1_000_000 - expectedReserved);
 });
+
+test('Track A 조건 #4: GET /api/state 및 주문·정정 HTTP 원시 JSON에서 내부 필드(demoReviseReceipts·originalQty·originalPrice)를 제외하고 SQLite 재기동 후에도 멱등성을 유지한다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'issue312-tracka-cond4-'));
+  const dbPath = join(dir, 'workspace.sqlite');
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  const placeReqId = randomUUID();
+  const reviseReqId = randomUUID();
+  let createdOrderId = '';
+  let createdAt = '';
+  let firstRevisedAt = '';
+
+  const assertNoInternalKeysInRawJson = (rawText: string, label: string) => {
+    for (const forbiddenKey of ['demoReviseReceipts', 'originalQty', 'originalPrice']) {
+      assert.equal(
+        rawText.includes(forbiddenKey),
+        false,
+        `${label} 원시 HTTP JSON 응답에 내부 키 ${forbiddenKey}가 포함되지 않아야 합니다`,
+      );
+    }
+  };
+
+  let store = new Store(dbPath);
+  let srv = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+  try {
+    const createRes = await fetch(`${srv.url}/api/orders`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930', side: 'buy', qty: 2, price: 70_000, requestId: placeReqId }),
+    });
+    assert.equal(createRes.status, 200);
+    const createRaw = await createRes.text();
+    assertNoInternalKeysInRawJson(createRaw, 'POST /api/orders (초기 생성)');
+    const created = JSON.parse(createRaw).order as { id: string; createdAt: string };
+    createdOrderId = created.id;
+    createdAt = created.createdAt;
+
+    const revRes = await fetch(`${srv.url}/api/orders/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: createdOrderId,
+        qty: 3,
+        price: 71_000,
+        expectedRevisedAt: createdAt,
+        requestId: reviseReqId,
+      }),
+    });
+    assert.equal(revRes.status, 200);
+    const revRaw = await revRes.text();
+    assertNoInternalKeysInRawJson(revRaw, 'POST /api/orders/revise (1차 정정)');
+    const revBody = JSON.parse(revRaw) as { order: { id: string; qty: number; price: number; revisedAt: string } };
+    assert.equal(revBody.order.qty, 3);
+    assert.equal(revBody.order.price, 71_000);
+    firstRevisedAt = revBody.order.revisedAt;
+
+    // GET /api/state 원시 JSON 본문에서 내부 멱등 영수증·원 접수 스냅샷 키가 완전히 제외되어야 한다.
+    const stateRes = await fetch(`${srv.url}/api/state`);
+    assert.equal(stateRes.status, 200);
+    const stateRaw = await stateRes.text();
+    assertNoInternalKeysInRawJson(stateRaw, 'GET /api/state (정정 직후)');
+    const parsedState = stateSnapshotSchema.parse(JSON.parse(stateRaw));
+    assert.equal(parsedState.orders.length, 1);
+    assert.equal(parsedState.orders[0].qty, 3);
+    assert.equal(parsedState.orders[0].price, 71_000);
+
+    // SQLite workspace 영속 본문에는 내부 필드가 그대로 보존되어 있어야 한다.
+    const persisted = store.read() as ReturnType<Store['read']> & {
+      demoReviseReceipts?: Array<{ requestId: string; orderId: string }>;
+      orders: Array<{ originalQty?: number; originalPrice?: number }>;
+    };
+    assert.equal(persisted.demoReviseReceipts?.length, 1);
+    assert.equal(persisted.demoReviseReceipts?.[0].requestId, reviseReqId);
+    assert.equal(persisted.demoReviseReceipts?.[0].orderId, createdOrderId);
+    assert.equal(persisted.orders[0].originalQty, 2);
+    assert.equal(persisted.orders[0].originalPrice, 70_000);
+  } finally {
+    await srv.close();
+    store.close();
+  }
+
+  // 새 Store로 디스크 DB를 다시 연 재기동 환경에서도 멱등 재시도는 통과하고 HTTP 응답 노출은 0건 유지
+  store = new Store(dbPath);
+  srv = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+  try {
+    const stateAfterRestartRaw = await (await fetch(`${srv.url}/api/state`)).text();
+    assertNoInternalKeysInRawJson(stateAfterRestartRaw, 'GET /api/state (재기동 후)');
+
+    const retryRevRes = await fetch(`${srv.url}/api/orders/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: createdOrderId,
+        qty: 3,
+        price: 71_000,
+        expectedRevisedAt: createdAt,
+        requestId: reviseReqId,
+      }),
+    });
+    assert.equal(retryRevRes.status, 200);
+    const retryRevRaw = await retryRevRes.text();
+    assertNoInternalKeysInRawJson(retryRevRaw, 'POST /api/orders/revise (재기동 후 멱등 재시도)');
+    const retryRevBody = JSON.parse(retryRevRaw) as { order: { revisedAt: string; qty: number; price: number } };
+    assert.equal(retryRevBody.order.revisedAt, firstRevisedAt);
+    assert.equal(retryRevBody.order.qty, 3);
+    assert.equal(retryRevBody.order.price, 71_000);
+
+    // 재기동 후 동일 requestId 충돌은 여전히 400 fail-closed
+    const conflictRevRes = await fetch(`${srv.url}/api/orders/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: createdOrderId,
+        qty: 4,
+        price: 71_000,
+        expectedRevisedAt: createdAt,
+        requestId: reviseReqId,
+      }),
+    });
+    assert.equal(conflictRevRes.status, 400);
+
+    // 재기동 후 원주문 POST /api/orders 원본 본문 재시도도 200 반환 + 원시 JSON 내부 키 비노출
+    const retryPlaceRes = await fetch(`${srv.url}/api/orders`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930', side: 'buy', qty: 2, price: 70_000, requestId: placeReqId }),
+    });
+    assert.equal(retryPlaceRes.status, 200);
+    const retryPlaceRaw = await retryPlaceRes.text();
+    assertNoInternalKeysInRawJson(retryPlaceRaw, 'POST /api/orders (재기동 후 원본 본문 재시도)');
+    const retryPlaceBody = JSON.parse(retryPlaceRaw) as { order: { id: string; qty: number; price: number } };
+    assert.equal(retryPlaceBody.order.id, createdOrderId);
+    assert.equal(retryPlaceBody.order.qty, 3);
+    assert.equal(retryPlaceBody.order.price, 71_000);
+
+    const finalState = stateSnapshotSchema.parse(await (await fetch(`${srv.url}/api/state`)).json());
+    assert.equal(finalState.events.filter(e => e.title === '데모 주문 정정').length, 1);
+  } finally {
+    await srv.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Minor 보강: 업그레이드 전 이미 정정된 구형 주문(revisedAt 존재)은 재정정 시 중간값을 original*로 고정하지 않고, 빈 문자열 requestId는 영수증에 기록하지 않는다', () => {
+  const state = initialState();
+  const legacyReqId = randomUUID();
+  state.orders.unshift({
+    id: 'legacy-already-revised',
+    code: '005930',
+    side: 'buy',
+    qty: 3,
+    price: 71_000,
+    status: 'pending',
+    createdAt: '2026-11-10T01:00:00.000Z',
+    revisedAt: '2026-11-10T01:05:00.000Z',
+    source: 'manual',
+    fee: 0,
+    requestId: legacyReqId,
+  });
+
+  // 이미 정정된 구형 주문을 추가 정정해도 중간값(3주·71,000원)을 originalQty/originalPrice로 기록하지 않는다.
+  const revised = reviseOrder(state, {
+    id: 'legacy-already-revised',
+    qty: 4,
+    price: 71_500,
+    requestId: '',
+  }) as ReturnType<typeof reviseOrder> & { originalQty?: number; originalPrice?: number };
+  assert.equal(revised.qty, 4);
+  assert.equal(revised.price, 71_500);
+  assert.equal(revised.originalQty, undefined);
+  assert.equal(revised.originalPrice, undefined);
+  // 빈 문자열 requestId('')는 영수증으로 기록되지 않아야 한다.
+  const receipts = (state as typeof state & { demoReviseReceipts?: unknown[] }).demoReviseReceipts;
+  assert.equal(receipts, undefined);
+  // 중간 정정값(3주·71,000원)으로 원주문 재시도 시 충돌 거부
+  assert.throws(
+    () => placeOrder(state, { code: '005930', side: 'buy', qty: 3, price: 71_000, requestId: legacyReqId }),
+    /동일 요청/,
+  );
+});
