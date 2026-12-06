@@ -2,22 +2,26 @@ import { defineConfig } from '@playwright/test';
 import { E2E_BASE_URL, E2E_SERVER_PORTS, E2E_WORKERS } from './tests/browser/e2e-port.ts';
 
 /**
- * `process.env`에서 문자열 값만 추출해 개별 `e2e-server` 자식 프로세스용 환경변수를 구성한다.
- * 각 서버는 단일 포트(`base + i`)만 담당하므로 `E2E_WORKERS=1`로 고정하고 `TEST_PARALLEL_INDEX`는 제거한다.
+ * 개별 `e2e-server` 자식 프로세스용 `webServer.env` 오버라이드를 구성한다.
+ * Playwright가 `{ ...process.env, ...webServer.env }`로 병합하므로,
+ * 각 서버가 단일 포트(`base + i`)만 담당하도록 `E2E_WORKERS='1'`로 고정하고
+ * `TEST_PARALLEL_INDEX: ''`를 명시해 부모 환경 잔존값을 원천 차단한다
+ * (`resolveTestParallelIndex`에서 빈 문자열은 미설정과 동일하게 `0`으로 처리된다).
  */
 function buildWebServerEnv(port: number): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && key !== 'TEST_PARALLEL_INDEX') env[key] = value;
-  }
-  env.E2E_PORT = String(port);
-  env.E2E_WORKERS = '1';
-  return env;
+  return {
+    E2E_PORT: String(port),
+    E2E_WORKERS: '1',
+    TEST_PARALLEL_INDEX: '',
+  };
 }
 
 export default defineConfig({
   testDir: './tests/browser',
   fullyParallel: false,
+  // 워커 수와 webServer 포트 블록(E2E_SERVER_PORTS)의 단일 기준은 E2E_WORKERS다.
+  // CLI --workers/-j 옵션은 config 평가 이후 적용되며 워커 프로세스 argv로 전달되지 않으므로,
+  // 병렬도 조정 시 반드시 E2E_WORKERS 환경변수를 기준으로 지정한다.
   workers: E2E_WORKERS,
   retries: 0,
   use: { baseURL: E2E_BASE_URL, viewport: { width: 1440, height: 1050 }, trace: 'retain-on-failure' },
