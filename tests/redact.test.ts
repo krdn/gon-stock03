@@ -2506,3 +2506,84 @@ test('#360-35 (R8-M3): 직렬화 깊이 0/1/2 × 8종 값 매트릭스(CustomSch
     'Authorization=[REDACTED] status=401',
   );
 });
+
+test('#360-36 (R9-M1): 평문 선행 미닫힌 큰따옴표·깨진 1행 NDJSON에서 JsonDepthCursor 깊이 오판 방지 및 2행 JSON 무결성 검증', () => {
+  const plainQuoteCases = [
+    'incomplete " context Authorization: CustomScheme code = "SAMPLE"',
+    'incomplete " context Authorization: Bearer SAMPLE',
+    'note: "unclosed plain text Authorization: CustomScheme code = "SAMPLE"',
+    'say "hi there Authorization: CustomScheme code = \'SAMPLE\'',
+    '"broken line\nAuthorization: CustomScheme code = "SAMPLE"',
+    '{"bad": "unclosed\nAuthorization: CustomScheme code = "SAMPLE"',
+  ];
+  for (const raw of plainQuoteCases) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p1.includes('SAMPLE'), false, `[R9-M1] 평문 선행 " 뒤 SAMPLE 누출 금지: ${p1}`);
+    assert.equal(p2, p1, `[R9-M1] 2패스 멱등성 불일치: ${raw}`);
+    assert.equal(p3, p2, `[R9-M1] 3패스 멱등성 불일치: ${raw}`);
+  }
+
+  // NDJSON 1행 깨진 JSON 뒤 2행 정상 JSON 마스킹 및 JSON.parse 무결성
+  const ndjson = '{"bad": "unclosed\n{"msg":"Authorization: CustomScheme code = \\"SAMPLE\\""}';
+  const outNdjson = redactSensitive(ndjson, [], {});
+  assert.equal(outNdjson.includes('SAMPLE'), false);
+  const line2 = outNdjson.split('\n')[1]!;
+  assert.equal((JSON.parse(line2) as { msg: string }).msg, 'Authorization=[REDACTED]');
+  assert.equal(redactSensitive(outNdjson, [], {}), outNdjson);
+
+  // 정상 JSON 닫는 " 보존 회귀 확인
+  const trailingJson = '{"msg":"Authorization: CustomScheme code = "}';
+  const outTrailing = redactSensitive(trailingJson, [], {});
+  assert.equal(outTrailing, '{"msg":"Authorization=[REDACTED]"}');
+  assert.doesNotThrow(() => JSON.parse(outTrailing));
+});
+
+test('#360-37 (R9-M2): 커스텀 스킴 <lhs>= <종결어> 단독·민감키 이름 fail-closed 마스킹 및 검증된 Base64+로그 꼬리 보존 검증', () => {
+  // 1) {APIKey1, Secret1, MyTok12, key, api_key} x {from, for, at} (15/15) + 단독 Base64 뒤 from (1/1) => 모두 fail-closed 마스킹
+  const failClosedInputs: string[] = [];
+  for (const lhs of ['APIKey1', 'Secret1', 'MyTok12', 'key', 'api_key']) {
+    for (const word of ['from', 'for', 'at']) {
+      failClosedInputs.push(`Authorization: CustomScheme ${lhs}= ${word}`);
+    }
+  }
+  failClosedInputs.push(`Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} from`);
+
+  for (const raw of failClosedInputs) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p1, 'Authorization=[REDACTED]', `[R9-M2] fail-closed 마스킹 필수: ${raw}`);
+    assert.equal(p2, p1, `[R9-M2] 2패스 멱등성 불일치: ${raw}`);
+    assert.equal(p3, p2, `[R9-M2] 3패스 멱등성 불일치: ${raw}`);
+  }
+
+  // 2) 민감 키 이름 + 콤마 메타데이터 / IP 뒤따름: 민감 키 이름이므로 `from` 반드시 마스킹
+  const apiKeyComma = 'Authorization: CustomScheme APIKey1= from, status=401';
+  const outApiKeyComma = redactSensitive(apiKeyComma, [], {});
+  assert.equal(outApiKeyComma, 'Authorization=[REDACTED], status=401');
+  assert.equal(redactSensitive(outApiKeyComma, [], {}), outApiKeyComma);
+
+  const apiKeyIp = 'Authorization: CustomScheme APIKey1= from 10.0.0.1';
+  const outApiKeyIp = redactSensitive(apiKeyIp, [], {});
+  assert.equal(outApiKeyIp, 'Authorization=[REDACTED] 10.0.0.1');
+  assert.equal(outApiKeyIp.includes('from'), false);
+  assert.equal(redactSensitive(outApiKeyIp, [], {}), outApiKeyIp);
+
+  // 3) 검증된 Base64 패딩 단일 토큰 + 독립 로그 꼬리 보존 (회귀 금지)
+  const preservedCases: Array<[string, string]> = [
+    [`Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} from 10.0.0.1`, 'Authorization=[REDACTED] from 10.0.0.1'],
+    ['Authorization: CustomToken czpzcmg= from 10.0.0.1', 'Authorization=[REDACTED] from 10.0.0.1'],
+    [`Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} status=401`, 'Authorization=[REDACTED] status=401'],
+    ['Authorization: CustomToken YWJjZA== method=GET', 'Authorization=[REDACTED] method=GET'],
+  ];
+  for (const [raw, expected] of preservedCases) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p1, expected, `[R9-M2] 검증된 Base64 로그 꼬리 보존 불일치: ${raw}`);
+    assert.equal(p2, p1);
+    assert.equal(p3, p2);
+  }
+});

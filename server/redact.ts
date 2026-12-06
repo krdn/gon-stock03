@@ -809,6 +809,7 @@ class JsonDepthCursor {
   private pos = 0;
   private inL1 = false;
   private inL2 = false;
+  private sawJsonContainer = false;
   private lastNonWsCode = 0;
 
   constructor(text: string) {
@@ -822,6 +823,7 @@ class JsonDepthCursor {
     let pos = this.pos;
     let inL1 = this.inL1;
     let inL2 = this.inL2;
+    let sawJsonContainer = this.sawJsonContainer;
     let lastNonWsCode = this.lastNonWsCode;
 
     while (pos < target) {
@@ -829,15 +831,38 @@ class JsonDepthCursor {
       if (ch === 10 /* '\n' */ || ch === 13 /* '\r' */) {
         inL1 = false;
         inL2 = false;
+        sawJsonContainer = false;
         lastNonWsCode = ch;
         pos += 1;
         continue;
       }
 
       if (!inL1) {
+        if (ch === 123 /* '{' */ || ch === 91 /* '[' */) {
+          sawJsonContainer = true;
+          lastNonWsCode = ch;
+          pos += 1;
+          continue;
+        }
         if (ch === 34 /* '"' */) {
-          inL1 = true;
-          inL2 = false;
+          // R9-M1: 평문 선행 `"` 오판 방지 — JSON 컨테이너({/[) 내부 구조 문맥 또는 직렬화 루트 문자열("{ / "[ / "\)일 때만 depth=1 진입
+          const isJsonStructPrev =
+            sawJsonContainer &&
+            (lastNonWsCode === 123 /* '{' */ ||
+              lastNonWsCode === 91 /* '[' */ ||
+              lastNonWsCode === 58 /* ':' */ ||
+              lastNonWsCode === 44 /* ',' */);
+          const nextCh = pos + 1 < text.length ? text.charCodeAt(pos + 1) : 0;
+          const isSerializedRootString =
+            (lastNonWsCode === 0 ||
+              lastNonWsCode === 10 ||
+              lastNonWsCode === 13 ||
+              lastNonWsCode === 61 /* '=' */) &&
+            (nextCh === 123 /* '{' */ || nextCh === 91 /* '[' */ || nextCh === 92 /* '\\' */);
+          if (isJsonStructPrev || isSerializedRootString) {
+            inL1 = true;
+            inL2 = false;
+          }
           lastNonWsCode = 34;
           pos += 1;
           continue;
@@ -921,6 +946,7 @@ class JsonDepthCursor {
     this.pos = pos;
     this.inL1 = inL1;
     this.inL2 = inL2;
+    this.sawJsonContainer = sawJsonContainer;
     this.lastNonWsCode = lastNonWsCode;
     return inL2 ? 2 : inL1 ? 1 : 0;
   }
@@ -1249,34 +1275,45 @@ function scanSingleAuthToken(text: string, pos: number, jsonDepth: JsonDepth): n
   return -1;
 }
 
+const CUSTOM_AUTH_PARAM_KEY_HINT_REGEX =
+  /(?:api|key|secret|tok(?:en)?|pwd|pass|auth|sig|jwt|code|pin|mac|cred|hash|salt|nonce|client|user|session|cookie)/i;
+const VERIFIED_LOG_TAIL_ARG_STEP_REGEX =
+  /(?:\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}|[A-Za-z0-9.-]+:\d{1,5}|\/[^\s,;'"}\]\)\r\n\\]+|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?|\d{2}:\d{2}:\d{2}|(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b|[A-Za-z][A-Za-z0-9_.-]*=[^\s,;'"}\]\)\r\n\\]+)/y;
+
 /**
  * 커스텀 스킴 첫 파라미터의 오른쪽 공백만 있는 `<lhs>= <rhs>` 형태에서
- * `<lhs>=`가 단일 `=` 패딩 Base64 단일 토큰(`dXNlcjpzZWNyZXQ=`, `czpzcmg=` 등)인지 판정한다(R7-M2·R8-M2).
+ * `<lhs>=`가 민감 파라미터 키가 아닌 실제 단일 `=` 패딩 Base64 토큰인지 검증한다(R7-M2·R8-M2·R9-M2).
  */
 function isLikelyBase64PaddedSingleToken(lhs: string): boolean {
   if (lhs.length < 3 || (lhs.length + 1) % 4 !== 0) return false;
   if (!/^[A-Za-z0-9+/_-]+$/.test(lhs)) return false;
+  if (CUSTOM_AUTH_PARAM_KEY_HINT_REGEX.test(lhs)) return false;
   if (isCanonicalRfc7617Base64(lhs)) return true;
   if (lhs.length < 7) return false;
-  if (/[+/]/.test(lhs)) return true;
-  // 일반 파라미터 키(소문자/snake/kebab 또는 lowerCamelCase 식별자)는 Base64 단일 토큰으로 오인하지 않는다.
+  // 일반 식별자(소문자/snake/kebab·lowerCamelCase) 배제 후, 정규 Base64 디코드가 가시 ASCII(0x20..0x7e)인지 검증한다.
   if (/^[a-z][a-z0-9_-]*$/.test(lhs) || /^[a-z]+(?:[A-Z][a-z0-9]*){1,3}$/.test(lhs)) {
     return false;
   }
-  const hasLower = /[a-z]/.test(lhs);
-  const hasUpper = /[A-Z]/.test(lhs);
-  const hasDigit = /\d/.test(lhs);
-  if (hasDigit && (hasLower || hasUpper)) return true;
-  if (hasLower && hasUpper) {
-    let transitions = 0;
-    for (let i = 1; i < lhs.length; i += 1) {
-      const prevUpper = lhs.charCodeAt(i - 1) >= 65 && lhs.charCodeAt(i - 1) <= 90;
-      const currUpper = lhs.charCodeAt(i) >= 65 && lhs.charCodeAt(i) <= 90;
-      if (prevUpper !== currUpper) transitions += 1;
-    }
-    if (transitions >= 3) return true;
+  const normalized = lhs.replace(/-/g, '+').replace(/_/g, '/');
+  const decoded = Buffer.from(`${normalized}=`, 'base64');
+  if (decoded.length === 0) return false;
+  if (decoded.toString('base64') !== `${normalized}=`) return false;
+  for (let i = 0; i < decoded.length; i += 1) {
+    const b = decoded[i]!;
+    if (b < 0x20 || b > 0x7e) return false;
   }
-  return false;
+  return true;
+}
+
+/**
+ * 소문자 로그 종결어(`from`/`for`/`at` 등) 뒤에 공백 + 독립 로그 꼬리 근거(IP·host:port·경로·시각·메서드·k=v)가
+ * 실제로 이어지는지 확인한다(R9-M2: 단독 종결어는 fail-closed 마스킹).
+ */
+function hasVerifiedLogTailAfterWord(text: string, wordEnd: number, jsonDepth: JsonDepth): boolean {
+  const nextStart = skipHws(text, wordEnd, jsonDepth);
+  if (nextStart === wordEnd || nextStart >= text.length) return false;
+  VERIFIED_LOG_TAIL_ARG_STEP_REGEX.lastIndex = nextStart;
+  return VERIFIED_LOG_TAIL_ARG_STEP_REGEX.exec(text) !== null;
 }
 
 /**
@@ -1456,7 +1493,8 @@ function scanBwsAuthParamList(
       } else if (
         isLikelyBase64PaddedSingleToken(firstKey) &&
         rawVal === rawVal.toLowerCase() &&
-        MULTI_TOKEN_LOG_TERMINATORS.has(rawVal)
+        MULTI_TOKEN_LOG_TERMINATORS.has(rawVal) &&
+        hasVerifiedLogTailAfterWord(text, firstVal.end, jsonDepth)
       ) {
         return { ok: false, furthestPos: valStart, firstKey };
       }
