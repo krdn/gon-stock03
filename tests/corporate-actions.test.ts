@@ -39,9 +39,12 @@ import {
 } from '../scripts/import-corporate-actions.ts';
 import {
   ResearchStore,
+  createResearchStoreForTesting,
   ensureCorporateActionAppendOnlyTriggers,
   readCorporateActionSnapshotReadOnly,
+  type ResearchStoreOptions,
 } from '../server/research/research-store.ts';
+import { ResearchHttpError } from '../server/research/types.ts';
 import {
   RAW_EXECUTION_DIAGNOSTIC_LABELS,
   formatRawExecutionDiagnosticLabel,
@@ -1519,23 +1522,27 @@ test('12. [R4 최종 마감 회귀] 최신 트리거 일치 시 DROP/CREATE DDL 
     //    DROP TRIGGER 0회 · CREATE TRIGGER 0회로 정상 기동됨을 단언!
     let reopenDropCount = 0;
     let reopenCreateCount = 0;
-    const noopReopenStore = new ResearchStore({
-      researchDbPath: resPath,
-      workspaceDbPath: wsPath,
-      configureDatabase: (db) => {
-        db.setAuthorizer((actionCode) => {
-          if (actionCode === SQLITE_DROP_TRIGGER) {
-            reopenDropCount += 1;
-            return SQLITE_DENY;
-          }
-          if (actionCode === SQLITE_CREATE_TRIGGER) {
-            reopenCreateCount += 1;
-            return SQLITE_DENY;
-          }
-          return SQLITE_OK;
-        });
+    const noopReopenStore = createResearchStoreForTesting(
+      {
+        researchDbPath: resPath,
+        workspaceDbPath: wsPath,
       },
-    });
+      {
+        configureDatabase: (db) => {
+          db.setAuthorizer((actionCode) => {
+            if (actionCode === SQLITE_DROP_TRIGGER) {
+              reopenDropCount += 1;
+              return SQLITE_DENY;
+            }
+            if (actionCode === SQLITE_CREATE_TRIGGER) {
+              reopenCreateCount += 1;
+              return SQLITE_DENY;
+            }
+            return SQLITE_OK;
+          });
+        },
+      },
+    );
     try {
       assert.equal(reopenDropCount, 0, '최신 트리거가 이미 일치하면 DROP TRIGGER가 0회여야 합니다.');
       assert.equal(reopenCreateCount, 0, '최신 트리거가 이미 일치하면 CREATE TRIGGER가 0회여야 합니다.');
@@ -1572,23 +1579,27 @@ test('12. [R4 최종 마감 회귀] 최신 트리거 일치 시 DROP/CREATE DDL 
     let failedCreateAttempts = 0;
     assert.throws(
       () =>
-        new ResearchStore({
-          researchDbPath: resPath,
-          workspaceDbPath: wsPath,
-          configureDatabase: (db) => {
-            db.setAuthorizer((actionCode) => {
-              if (actionCode === SQLITE_DROP_TRIGGER) {
-                failedDropAttempts += 1;
-                return SQLITE_OK;
-              }
-              if (actionCode === SQLITE_CREATE_TRIGGER) {
-                failedCreateAttempts += 1;
-                return SQLITE_DENY;
-              }
-              return SQLITE_OK;
-            });
+        createResearchStoreForTesting(
+          {
+            researchDbPath: resPath,
+            workspaceDbPath: wsPath,
           },
-        }),
+          {
+            configureDatabase: (db) => {
+              db.setAuthorizer((actionCode) => {
+                if (actionCode === SQLITE_DROP_TRIGGER) {
+                  failedDropAttempts += 1;
+                  return SQLITE_OK;
+                }
+                if (actionCode === SQLITE_CREATE_TRIGGER) {
+                  failedCreateAttempts += 1;
+                  return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+              });
+            },
+          },
+        ),
       /not authorized/i,
     );
     assert.equal(failedDropAttempts, 1, '구버전 트리거 교체 트랜잭션에서 DROP이 시도되어야 합니다.');
@@ -1730,6 +1741,219 @@ test('13. [Phase 0-B P1-6] 단일 원천 KRX 휴장일(2022~2027) 정합화: 202
     } finally {
       store.close();
     }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('14. [#337 2-2 회귀] append-only 트리거 대조 SELECT의 BEGIN IMMEDIATE 통합, 신규 테이블~트리거 단일 트랜잭션 원자화, 중첩 SAVEPOINT 롤백 및 configureDatabase 캡슐화를 검증한다', () => {
+  const {
+    SQLITE_OK,
+    SQLITE_DENY,
+    SQLITE_CREATE_TRIGGER,
+    SQLITE_DROP_TRIGGER,
+    SQLITE_TRANSACTION,
+    SQLITE_SAVEPOINT,
+  } = sqliteConstants;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-ca-337-atomicity-'));
+
+  try {
+    const localDir = join(tmpDir, '.local');
+    mkdirSync(localDir, { recursive: true });
+    const wsPath = join(localDir, 'workspace.sqlite');
+
+    // (1) 신규 빈 DB 초기화 시 CREATE TRIGGER 실패가 발생하면 테이블 생성까지 단일 트랜잭션으로 전체 ROLLBACK되어
+    //     append-only 트리거 없는 반쪽 테이블이 디스크에 커밋되지 않아야 한다.
+    const freshFailPath = join(localDir, 'fresh-atomic-fail.sqlite');
+    let freshCreateTriggerDenied = 0;
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: freshFailPath,
+            workspaceDbPath: wsPath,
+          },
+          {
+            configureDatabase: (db) => {
+              db.setAuthorizer((actionCode) => {
+                if (actionCode === SQLITE_CREATE_TRIGGER) {
+                  freshCreateTriggerDenied += 1;
+                  return SQLITE_DENY;
+                }
+                return SQLITE_OK;
+              });
+            },
+          },
+        ),
+      /not authorized/i,
+    );
+    assert.equal(freshCreateTriggerDenied, 1);
+
+    const inspectFreshDb = new DatabaseSync(freshFailPath);
+    try {
+      const committedTables = inspectFreshDb
+        .prepare(
+          "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name IN ('corporate_action_ledger_versions', 'corporate_action_events', 'research_genomes')",
+        )
+        .all() as Array<{ name: string }>;
+      assert.deepEqual(
+        committedTables,
+        [],
+        '신규 DB 초기화 중 트리거 생성 실패 시 반쪽 테이블이 단 1개도 커밋되지 않아야 합니다.',
+      );
+      const committedTriggers = inspectFreshDb
+        .prepare(
+          "SELECT name FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events')",
+        )
+        .all() as Array<{ name: string }>;
+      assert.deepEqual(committedTriggers, []);
+    } finally {
+      inspectFreshDb.close();
+    }
+
+    // (2) 대조 SELECT가 BEGIN IMMEDIATE 내부에서 실행됨을 인터리빙으로 실증:
+    //     구버전 트리거가 있는 DB에서 ensureCorporateActionAppendOnlyTriggers(connA)의 BEGIN 직전에
+    //     외부 연결 connB가 최신 트리거로 업그레이드하면, connA는 잠금 획득 후 대조 SELECT를 수행해
+    //     불필요한 DROP/CREATE 없이 reconciledCount === 0으로 종료해야 한다.
+    const racePath = join(localDir, 'trigger-reconcile-race.sqlite');
+    const seedStore = new ResearchStore({ researchDbPath: racePath, workspaceDbPath: wsPath });
+    seedStore.close();
+
+    const downgradeDb = new DatabaseSync(racePath);
+    try {
+      downgradeDb.exec('DROP TRIGGER trg_corporate_action_events_no_replace');
+      downgradeDb.exec(`
+        CREATE TRIGGER trg_corporate_action_events_no_replace
+        BEFORE INSERT ON corporate_action_events
+        WHEN EXISTS (SELECT 1 FROM corporate_action_events WHERE event_id = NEW.event_id)
+        BEGIN
+          SELECT RAISE(ABORT, 'corporate_action_events is append-only');
+        END
+      `);
+    } finally {
+      downgradeDb.close();
+    }
+
+    const connA = new DatabaseSync(racePath);
+    let interleavedAtBegin = false;
+    let connADropCount = 0;
+    let connACreateCount = 0;
+    try {
+      connA.exec('PRAGMA busy_timeout = 5000');
+      connA.setAuthorizer((actionCode, arg1) => {
+        if (!interleavedAtBegin && actionCode === SQLITE_TRANSACTION && arg1 === 'BEGIN') {
+          interleavedAtBegin = true;
+          const connB = new DatabaseSync(racePath);
+          try {
+            connB.exec('PRAGMA busy_timeout = 5000');
+            const bRes = ensureCorporateActionAppendOnlyTriggers(connB);
+            assert.equal(bRes.reconciledCount, 1);
+          } finally {
+            connB.close();
+          }
+        }
+        if (actionCode === SQLITE_DROP_TRIGGER) {
+          connADropCount += 1;
+        }
+        if (actionCode === SQLITE_CREATE_TRIGGER) {
+          connACreateCount += 1;
+        }
+        return SQLITE_OK;
+      });
+      const aRes = ensureCorporateActionAppendOnlyTriggers(connA);
+      assert.equal(interleavedAtBegin, true, 'BEGIN IMMEDIATE 진입 직전 인터리빙이 발생해야 합니다.');
+      assert.equal(aRes.reconciledCount, 0, '잠금 획득 후 대조 SELECT가 최신 상태를 확인해 중복 교체를 건너뛰어야 합니다.');
+      assert.equal(connADropCount, 0);
+      assert.equal(connACreateCount, 0);
+    } finally {
+      connA.close();
+    }
+
+    // (3) 이미 활성 트랜잭션(db.isTransaction === true) 내부에서 호출될 때 SAVEPOINT로 중첩 안전 롤백:
+    //     CREATE TRIGGER 실패 시 부분 DROP만 SAVEPOINT 롤백되어 기존 트리거 6종이 보존되고 외부 트랜잭션도 살아 있어야 한다.
+    const nestedDb = new DatabaseSync(racePath);
+    try {
+      nestedDb.exec('DROP TRIGGER trg_corporate_action_events_no_delete');
+      nestedDb.exec(`
+        CREATE TRIGGER trg_corporate_action_events_no_delete
+        BEFORE DELETE ON corporate_action_events
+        BEGIN
+          SELECT RAISE(ABORT, 'legacy-delete-guard');
+        END
+      `);
+      nestedDb.exec('BEGIN IMMEDIATE');
+      nestedDb.setAuthorizer((actionCode) => {
+        if (actionCode === SQLITE_CREATE_TRIGGER) return SQLITE_DENY;
+        return SQLITE_OK;
+      });
+      assert.throws(() => ensureCorporateActionAppendOnlyTriggers(nestedDb), /not authorized/i);
+      nestedDb.setAuthorizer(null);
+      assert.equal(nestedDb.isTransaction, true, 'SAVEPOINT 롤백 후 외부 트랜잭션은 유지되어야 합니다.');
+      const preservedRow = nestedDb
+        .prepare("SELECT sql FROM main.sqlite_master WHERE type = 'trigger' AND name = 'trg_corporate_action_events_no_delete'")
+        .get() as { sql?: string } | undefined;
+      assert.ok(
+        preservedRow?.sql?.includes('legacy-delete-guard'),
+        'SAVEPOINT 롤백으로 기존 구버전 트리거 정의가 손실 없이 복원되어야 합니다.',
+      );
+      nestedDb.exec('ROLLBACK');
+    } finally {
+      nestedDb.close();
+    }
+
+    // (3-b) [C-m1] 중첩 SAVEPOINT의 RELEASE 실패 후 정리(ROLLBACK TO + RELEASE)까지 연속 거부되어
+    //       내부 세이브포인트가 잔류할 때, 정리 실패를 삼키지 않고 cause(원 오류)와 외부 ROLLBACK 안내를 담아 전파해야 한다.
+    const cleanupFailDb = new DatabaseSync(racePath);
+    try {
+      cleanupFailDb.exec('BEGIN IMMEDIATE');
+      cleanupFailDb.setAuthorizer((actionCode, arg1) => {
+        if (actionCode === SQLITE_SAVEPOINT && arg1 === 'RELEASE') {
+          return SQLITE_DENY;
+        }
+        return SQLITE_OK;
+      });
+      assert.throws(
+        () => ensureCorporateActionAppendOnlyTriggers(cleanupFailDb),
+        (err: unknown) =>
+          err instanceof ResearchHttpError &&
+          err.status === 500 &&
+          err.code === 'TRIGGER_SAVEPOINT_CLEANUP_FAILED' &&
+          /ROLLBACK/.test(err.message) &&
+          err.cause instanceof Error &&
+          /not authorized/i.test(err.cause.message),
+      );
+      cleanupFailDb.setAuthorizer(null);
+      assert.equal(cleanupFailDb.isTransaction, true);
+      cleanupFailDb.exec('ROLLBACK');
+    } finally {
+      cleanupFailDb.close();
+    }
+
+    // (4) configureDatabase 캡슐화: 공개 ResearchStore 생성자에 비공식 configureDatabase 속성을 주입해도 무시되고,
+    //     전용 createResearchStoreForTesting 헬퍼를 통해서만 훅이 실행되어야 한다.
+    const capPath = join(localDir, 'encapsulation.sqlite');
+    let publicHookInvoked = false;
+    const publicStore = new ResearchStore({
+      researchDbPath: capPath,
+      workspaceDbPath: wsPath,
+      configureDatabase: () => {
+        publicHookInvoked = true;
+      },
+    } as unknown as ResearchStoreOptions);
+    publicStore.close();
+    assert.equal(publicHookInvoked, false, '공개 ResearchStore 생성자는 임의 주입된 configureDatabase를 실행하지 않아야 합니다.');
+
+    let testingHookInvoked = false;
+    const testingStore = createResearchStoreForTesting(
+      { researchDbPath: capPath, workspaceDbPath: wsPath },
+      {
+        configureDatabase: () => {
+          testingHookInvoked = true;
+        },
+      },
+    );
+    testingStore.close();
+    assert.equal(testingHookInvoked, true, 'createResearchStoreForTesting 헬퍼는 configureDatabase 훅을 정상 실행해야 합니다.');
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
