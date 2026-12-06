@@ -1359,3 +1359,321 @@ test('#360-21 (R3-m1·ReDoS·멱등성): 연속 구분자(;;/,;) 마스킹, 64KB
     assert.equal(p3, p2, `R3 3패스 멱등성 불일치: ${raw}`);
   }
 });
+
+test('#360-22 (C-M1): JSON 문자열 내 이스케이프 탭(\\t) 구분 Authorization·Proxy-Authorization 및 자유 텍스트 전 스킴 마스킹·JSON 무결성 검증', () => {
+  const tabJsonCases: Array<{
+    name: string;
+    obj: Record<string, string>;
+    field: string;
+    forbidden: string[];
+    preserved?: string[];
+  }> = [
+    {
+      name: 'JSON detail 내 Authorization: Negotiate\\tExampleFixture123',
+      obj: { detail: 'Authorization: Negotiate\tExampleFixture123' },
+      field: 'detail',
+      forbidden: ['ExampleFixture123'],
+    },
+    {
+      name: 'JSON headers 내 \\r\\n + Authorization: Basic\\t<b64> + 후속 X-Next',
+      obj: { headers: `Host: a\r\nAuthorization: Basic\t${SYNTH_BASIC_USER_SECRET}\r\nX-Next: ok` },
+      field: 'headers',
+      forbidden: [SYNTH_BASIC_USER_SECRET],
+      preserved: ['Host: a', 'X-Next: ok'],
+    },
+    {
+      name: 'JSON Authorization 키 값 Negotiate\\tExampleFixture123',
+      obj: { Authorization: 'Negotiate\tExampleFixture123' },
+      field: 'Authorization',
+      forbidden: ['ExampleFixture123'],
+    },
+    {
+      name: 'JSON Proxy-Authorization\\t:\\tBasic\\t<b64>',
+      obj: { detail: `Proxy-Authorization:\tBasic\t${SYNTH_BASIC_PROXY_SECRET}` },
+      field: 'detail',
+      forbidden: [SYNTH_BASIC_PROXY_SECRET],
+    },
+    {
+      name: 'JSON detail 내 Authorization: Digest/ApiKey/HMAC-SHA256 \\t 구분',
+      obj: {
+        detail: [
+          `Authorization: Digest\tusername="alice",\tresponse="${SYNTH_DIGEST_RESPONSE}"`,
+          'Authorization: ApiKey\tkey_id_01\tsuper_secret_99999',
+          'Authorization: HMAC-SHA256\t1700000000\tnonce123\tdeadbeef9876543210',
+        ].join('\n'),
+      },
+      field: 'detail',
+      forbidden: [SYNTH_DIGEST_RESPONSE, 'super_secret_99999', 'deadbeef9876543210'],
+    },
+    {
+      name: 'JSON detail 내 자유 텍스트 6종 스킴 \\t 구분',
+      obj: {
+        detail: [
+          `Bearer\t${SYNTH_BEARER_JWT}`,
+          `Basic\t${SYNTH_BASIC_USER_SECRET}`,
+          `Digest\tusername="alice",\tresponse="${SYNTH_DIGEST_RESPONSE}"`,
+          'OAuth\toauth_consumer_key="ck-synth",\toauth_token="tk-synth"',
+          'AWS4-HMAC-SHA256\tCredential=SYNTHKEY001/20261206/kr/s3/aws4_request,\tSignature=deadbeef123456',
+          'Token\tghp_AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh',
+          'Basic\tmode',
+        ].join('\n'),
+      },
+      field: 'detail',
+      forbidden: [
+        SYNTH_BEARER_JWT,
+        SYNTH_BASIC_USER_SECRET,
+        SYNTH_DIGEST_RESPONSE,
+        'ck-synth',
+        'tk-synth',
+        'SYNTHKEY001',
+        'deadbeef123456',
+        'ghp_AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh',
+      ],
+      preserved: ['Basic\tmode'],
+    },
+  ];
+
+  for (const tc of tabJsonCases) {
+    const out = redactSensitive(JSON.stringify(tc.obj), [], {});
+    const parsed = JSON.parse(out) as Record<string, string>;
+    const val = parsed[tc.field]!;
+    for (const leak of tc.forbidden) {
+      assert.equal(out.includes(leak), false, `[${tc.name}] JSON 누출 금지(${leak}): ${out}`);
+      assert.equal(val.includes(leak), false, `[${tc.name}] 파싱 값 누출 금지(${leak}): ${val}`);
+    }
+    for (const keep of tc.preserved ?? []) {
+      assert.ok(val.includes(keep), `[${tc.name}] 문맥 보존(${keep}): ${val}`);
+    }
+  }
+});
+
+test('#360-23 (C-M2): 말미 공백/빈 값 Authorization 헤더·스킴이 JSON·배열·이중 직렬화·작은따옴표 닫는 경계를 침범하지 않는다', () => {
+  const trailingSpaceJsonObjects: Array<Record<string, unknown>> = [
+    { detail: 'Authorization: Basic ', status: 401 },
+    { detail: 'Authorization: Basic ' },
+    { detail: 'Authorization: Basic\t', status: 401 },
+    { detail: 'Authorization: Bearer ', status: 401 },
+    { detail: 'Authorization: Digest ', status: 401 },
+    { detail: 'Authorization: Negotiate ', status: 401 },
+    { detail: 'Authorization: ApiKey ', status: 401 },
+    { detail: 'Authorization: HMAC-SHA256 ', status: 401 },
+    { detail: 'Authorization: ', status: 401 },
+    { detail: 'Bearer ', status: 401 },
+    { detail: 'Basic ', status: 401 },
+    { 'Authorization: Basic ': 1 },
+  ];
+
+  for (const obj of trailingSpaceJsonObjects) {
+    const raw = JSON.stringify(obj);
+    const out = redactSensitive(raw, [], {});
+    const parsed = JSON.parse(out) as Record<string, unknown>;
+    if ('status' in obj) {
+      assert.equal(parsed.status, 401, `후속 status 필드가 손상되면 안 된다: ${out}`);
+    }
+  }
+
+  // JSON 배열 경계
+  for (const arr of [['Authorization: Basic ', 'ok'], ['Authorization: Basic ']]) {
+    const out = redactSensitive(JSON.stringify(arr), [], {});
+    const parsed = JSON.parse(out) as string[];
+    assert.equal(parsed.length, arr.length, `배열 길이가 유지되어야 한다: ${out}`);
+  }
+
+  // 이중 직렬화 JSON 경계
+  const doubleTrailing = JSON.stringify({
+    wrapped: JSON.stringify({ detail: 'Authorization: Basic ', status: 401 }),
+  });
+  const outDouble = redactSensitive(doubleTrailing, [], {});
+  const innerParsed = JSON.parse((JSON.parse(outDouble) as { wrapped: string }).wrapped) as {
+    detail: string;
+    status: number;
+  };
+  assert.equal(innerParsed.status, 401);
+
+  // 작은따옴표 컨테이너 경계
+  const singleQuoted = "{ 'detail': 'Authorization: Basic ', 'status': 401 }";
+  const outSingle = redactSensitive(singleQuoted, [], {});
+  assert.ok(outSingle.includes("'status': 401"), `작은따옴표 컨테이너 후속 필드가 보존되어야 한다: ${outSingle}`);
+});
+
+test('#360-24 (C-M3·C-M4): 다중 토큰 스킴 짧은 영단어 뒤 시크릿/서명 마스킹 및 자유 텍스트 Basic czpz/cjpy 유효 Base64 마스킹·영단어 비오탐 검증', () => {
+  // C-M3: 스킴 필수 인수 위치(sample) 및 중간 단어(nonce) 뒤 서명(deadbeef...) 전수 마스킹 + failed/status=401 보존
+  const m3Cases: Array<{ name: string; input: string; expected: string; forbidden: string[] }> = [
+    {
+      name: 'ApiKey 2번째 짧은 영단어 시크릿(sample)',
+      input: 'Authorization: ApiKey key_id sample',
+      expected: 'Authorization=[REDACTED]',
+      forbidden: ['key_id', 'sample'],
+    },
+    {
+      name: 'HMAC-SHA256 4토큰 중 짧은 영단어 nonce 뒤 서명',
+      input: 'Authorization: HMAC-SHA256 app_01 1700000000 nonce deadbeef9876543210',
+      expected: 'Authorization=[REDACTED]',
+      forbidden: ['app_01', '1700000000', 'nonce', 'deadbeef9876543210'],
+    },
+    {
+      name: 'HMAC-SHA256 3토큰 중 짧은 영단어 nonce 뒤 서명',
+      input: 'Authorization: HMAC-SHA256 1700000000 nonce deadbeef9876543210',
+      expected: 'Authorization=[REDACTED]',
+      forbidden: ['1700000000', 'nonce', 'deadbeef9876543210'],
+    },
+    {
+      name: 'SharedKey 짧은 영단어 시크릿',
+      input: 'Authorization: SharedKey acct secret',
+      expected: 'Authorization=[REDACTED]',
+      forbidden: ['acct', 'secret'],
+    },
+    {
+      name: 'ApiKey 후속 failed status=401 문맥 보존',
+      input: 'Authorization: ApiKey key_id_01 super_secret_99999 failed status=401',
+      expected: 'Authorization=[REDACTED] failed status=401',
+      forbidden: ['key_id_01', 'super_secret_99999'],
+    },
+    {
+      name: 'HMAC-SHA256 4토큰 + failed 보존',
+      input: 'Authorization: HMAC-SHA256 app_01 1700000000 nonce deadbeef9876543210 failed',
+      expected: 'Authorization=[REDACTED] failed',
+      forbidden: ['deadbeef9876543210'],
+    },
+  ];
+  for (const tc of m3Cases) {
+    const out = redactSensitive(tc.input, [], {});
+    assert.equal(out, tc.expected, `[${tc.name}] 기대 결과 불일치: ${out}`);
+    for (const leak of tc.forbidden) {
+      assert.equal(out.includes(leak), false, `[${tc.name}] 누출 금지(${leak}): ${out}`);
+    }
+  }
+
+  // C-M4: 소문자/Title-Case 유효 RFC 7617 Base64(s:s=czpz, r:r=cjpy, a:b=YTpi, u:p=dTpw, ab:cd=YWI6Y2Q, demo:demo=ZGVtbzpkZW1v) 전수 마스킹
+  for (const cred of ['s:s', 'r:r', 'a:b', 'u:p', 'ab:cd', 'demo:demo', 'b:a', 'k:1']) {
+    const b64 = Buffer.from(cred, 'utf8').toString('base64').replace(/=+$/, '');
+    const out = redactSensitive(`Basic ${b64}`, [], {});
+    assert.equal(out, 'Basic [REDACTED]', `유효 Base64(${cred} -> ${b64})는 마스킹되어야 한다: ${out}`);
+  }
+
+  // C-M4: 기존 영문 사전 충돌 단어(Title-Case·소문자·일반 단어) 오탐 0건 동시 유지
+  const dictSafeWords = [
+    'Only',
+    'Onto',
+    'Okta',
+    'Otis',
+    'Ogle',
+    'Oils',
+    'Oily',
+    'Okla',
+    'Omsk',
+    'Lissajous',
+    'Omnipotence',
+    'Omnipotent',
+    'azov',
+    'azores',
+    'fjords',
+    'mode',
+    'auth',
+    'plan',
+    'setup',
+    'test',
+  ];
+  for (const w of dictSafeWords) {
+    const input = `Basic ${w}`;
+    assert.equal(redactSensitive(input, [], {}), input, `영문 단어 오탐 금지(${w})`);
+  }
+});
+
+test('#360-25 (C-m1·C-m2): Digest 뒤 비-인증 로그 메타데이터 보존·알 수 없는 파라미터 보수 마스킹·WWW/Proxy-Authenticate 공개 챌린지 보존 검증', () => {
+  // C-m1: Digest/AWS4/OAuth 뒤 비-인증 로그 메타데이터 보존
+  assert.equal(
+    redactSensitive(
+      `Authorization: Digest username="alice", response="${SYNTH_DIGEST_RESPONSE}", status=401, retry=false, code=401, method=GET, path=/api/orders`,
+      [],
+      {},
+    ),
+    'Authorization=[REDACTED], status=401, retry=false, code=401, method=GET, path=/api/orders',
+  );
+  assert.equal(
+    redactSensitive(
+      'Authorization: AWS4-HMAC-SHA256 Credential=SYNTHKEY001/20261206/kr/s3/aws4_request, Signature=deadbeef123456, status=403, requestId=req-77',
+      [],
+      {},
+    ),
+    'Authorization=[REDACTED], status=403, requestId=req-77',
+  );
+  // Fail-Open 방지: 알 수 없는 커스텀 인증 시크릿 파라미터는 보수적으로 마스킹 유지
+  const unknownParamOut = redactSensitive(
+    `Authorization: Digest username="alice", response="${SYNTH_DIGEST_RESPONSE}", custom_secret="MY_CUSTOM_CRED_999", status=401`,
+    [],
+    {},
+  );
+  assert.equal(unknownParamOut, 'Authorization=[REDACTED], status=401');
+  assert.equal(unknownParamOut.includes('MY_CUSTOM_CRED_999'), false);
+
+  // C-m2: WWW-Authenticate / Proxy-Authenticate 공개 Digest/Basic 챌린지 헤더 보존
+  const challengeHeaders = [
+    `WWW-Authenticate: Digest realm="KIS", qop="auth", nonce="${SYNTH_DIGEST_NONCE}"`,
+    'Proxy-Authenticate: Digest realm="proxy", qop="auth", algorithm=SHA-256',
+    'WWW-Authenticate: Basic realm="KIS"',
+    'Proxy-Authenticate: Basic realm="proxy"',
+  ];
+  for (const h of challengeHeaders) {
+    assert.equal(redactSensitive(h, [], {}), h, `공개 챌린지 헤더가 보존되어야 한다: ${h}`);
+  }
+  // JSON 내부 WWW-Authenticate 공개 챌린지도 보존
+  const jsonChallenge = JSON.stringify({
+    header: `WWW-Authenticate: Digest realm="KIS", qop="auth", nonce="${SYNTH_DIGEST_NONCE}"`,
+  });
+  assert.equal(redactSensitive(jsonChallenge, [], {}), jsonChallenge);
+
+  // 단, 챌린지 헤더에 클라이언트 자격증명 파라미터(username=/response=)가 섞이거나 요청 헤더(Authorization:)이면 100% 마스킹
+  const leakedInChallenge = redactSensitive(
+    `WWW-Authenticate: Digest username="alice", response="${SYNTH_DIGEST_RESPONSE}"`,
+    [],
+    {},
+  );
+  assert.equal(leakedInChallenge.includes('alice'), false);
+  assert.equal(leakedInChallenge.includes(SYNTH_DIGEST_RESPONSE), false);
+
+  const reqDigest = redactSensitive(
+    `Authorization: Digest realm="KIS", qop="auth", nonce="${SYNTH_DIGEST_NONCE}", response="${SYNTH_DIGEST_RESPONSE}"`,
+    [],
+    {},
+  );
+  assert.equal(reqDigest, 'Authorization=[REDACTED]');
+});
+
+test('#360-26 (R5 ReDoS·멱등성): 64→128KiB 적대 입력 선형성 및 R5 케이스 2·3패스 멱등성 검증', () => {
+  const tabFlood64k = `Authorization: Basic${'\\t'.repeat(32_768)}${SYNTH_BASIC_USER_SECRET}`;
+  const tabFlood128k = `Authorization: Basic${'\\t'.repeat(65_536)}${SYNTH_BASIC_USER_SECRET}`;
+  redactSensitive(tabFlood64k.slice(0, 1_024), [], {}, 1_024);
+
+  const t64 = performance.now();
+  const out64 = redactSensitive(tabFlood64k, [], {}, 140_000);
+  const ms64 = performance.now() - t64;
+
+  const t128 = performance.now();
+  const out128 = redactSensitive(tabFlood128k, [], {}, 140_000);
+  const ms128 = performance.now() - t128;
+
+  assert.equal(out64, 'Authorization=[REDACTED]');
+  assert.equal(out128, 'Authorization=[REDACTED]');
+  assert.ok(
+    ms128 < Math.max(500, ms64 * 8),
+    `64→128KiB 이스케이프 탭 폭탄이 선형 시간 내에 완료되어야 한다(64KiB=${ms64.toFixed(2)}ms, 128KiB=${ms128.toFixed(2)}ms)`,
+  );
+
+  const r5Stress = [
+    JSON.stringify({ detail: 'Authorization: Negotiate\tExampleFixture123' }),
+    JSON.stringify({ detail: 'Authorization: Basic ', status: 401 }),
+    'Authorization: ApiKey key_id sample',
+    'Authorization: HMAC-SHA256 app_01 1700000000 nonce deadbeef9876543210 failed',
+    'Basic czpz and Basic cjpy and Basic Only',
+    `Authorization: Digest username="alice", response="${SYNTH_DIGEST_RESPONSE}", status=401`,
+    `WWW-Authenticate: Digest realm="KIS", qop="auth", nonce="${SYNTH_DIGEST_NONCE}"`,
+  ];
+  for (const raw of r5Stress) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p2, p1, `R5 2패스 멱등성 불일치: ${raw}`);
+    assert.equal(p3, p2, `R5 3패스 멱등성 불일치: ${raw}`);
+  }
+});
