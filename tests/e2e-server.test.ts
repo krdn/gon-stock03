@@ -50,7 +50,10 @@ async function allocateFreeE2ePort(): Promise<number> {
  * 지정된 환경변수 오버라이드로 `scripts/e2e-server.ts`를 기동하고,
  * 종료 시 자식 프로세스 런타임 `process.env` 스냅샷과 종료코드를 함께 반환한다.
  */
-async function startIsolatedE2eServer(overrides: NodeJS.ProcessEnv): Promise<{
+async function startIsolatedE2eServer(
+  overrides: NodeJS.ProcessEnv,
+  options: { parallelIndexMode?: 'unset' | 'empty' } = {},
+): Promise<{
   baseUrl: string;
   stopServer: () => Promise<{
     exitCode: number | null;
@@ -60,7 +63,14 @@ async function startIsolatedE2eServer(overrides: NodeJS.ProcessEnv): Promise<{
   const probeDir = mkdtempSync(join(tmpdir(), 'gon-e2e-env-probe-'));
   const probeScript = join(probeDir, 'env-probe.mjs');
   const envSnapshotPath = join(probeDir, 'runtime-env.json');
-  const trackedKeys = [...EXPECTED_DELETED_APPROVAL_KEYS, ...EXPECTED_CLEARED_CREDENTIAL_KEYS, 'STOCK_DB', 'STOCK_PORT'];
+  const trackedKeys = [
+    ...EXPECTED_DELETED_APPROVAL_KEYS,
+    ...EXPECTED_CLEARED_CREDENTIAL_KEYS,
+    'STOCK_DB',
+    'STOCK_PORT',
+    'E2E_WORKERS',
+    'TEST_PARALLEL_INDEX',
+  ];
   writeFileSync(
     probeScript,
     `import { writeFileSync } from 'node:fs';
@@ -79,15 +89,24 @@ process.on('exit', () => {
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const port = await allocateFreeE2ePort();
+    // 단일 포트 자식 서버는 playwright.config.ts와 동일하게 E2E_WORKERS='1'로 고정하고
+    // TEST_PARALLEL_INDEX를 제거(또는 빈 문자열 초기화)해 65535 경계 포트 환경의 RangeError를 차단한다.
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...overrides,
+      E2E_PORT: String(port),
+      E2E_WORKERS: '1',
+    };
+    if (options.parallelIndexMode === 'empty') {
+      childEnv.TEST_PARALLEL_INDEX = '';
+    } else {
+      delete childEnv.TEST_PARALLEL_INDEX;
+    }
     const child = spawn(
       process.execPath,
       ['--import', 'tsx', '--import', pathToFileURL(probeScript).href, 'scripts/e2e-server.ts'],
       {
-        env: {
-          ...process.env,
-          ...overrides,
-          E2E_PORT: String(port),
-        },
+        env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
@@ -180,6 +199,8 @@ test('sanitizeE2eEnv: 계약·승인 4종은 키 자체를 삭제하고 자격�
 
 test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격증명·WS/HTS 7종을 모두 격리하고 미주입 상태로 응답한다', async () => {
   const { baseUrl, stopServer } = await startIsolatedE2eServer({
+    E2E_WORKERS: '3',
+    TEST_PARALLEL_INDEX: '2',
     STOCK_DB: '/nonexistent/polluted-ledger.sqlite',
     KIS_STRATEGY_CONTRACT: '{invalid-contract-json',
     KIS_STRATEGY_CONTRACT_FILE: '/nonexistent/strategy-contract.json',
@@ -226,7 +247,9 @@ test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격
     assert.equal(state.realtime.fresh, false);
     assert.equal(state.realtime.ordersAllowed, false);
 
-    // KIS_WS_APPROVAL_KEY·KIS_HTS_ID·KIS_WS_SESSION이 초기화되어 실시간 시작 요청도 즉시 거부되어야 한다.
+    // 과거 날짜(2026-11-18) KIS_WS_SESSION을 유지한 상태에서 실시간 시작 요청이 400 거부 응답을 반환하는지 확인한다.
+    // 당일 날짜로 바꾸면 격리 회귀 시 장중 실 WS 연결 위험이 있으므로 과거 날짜를 유지하며,
+    // 실제 11종 환경변수 격리 검증 근거는 상단 sanitizeE2eEnv 단위 테스트와 종료 시점 runtimeEnv 스냅샷 단언이다.
     const wsStartRes = await fetch(`${baseUrl}/api/kis/realtime/start`, {
       method: 'POST',
       headers: {
@@ -244,6 +267,8 @@ test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격
     assert.equal(exitCode, 0);
     assert.equal(runtimeEnv.values.STOCK_DB, ':memory:');
     assert.equal(baseUrl, `http://127.0.0.1:${runtimeEnv.values.STOCK_PORT}`);
+    assert.equal(runtimeEnv.values.E2E_WORKERS, '1');
+    assert.equal(runtimeEnv.present.TEST_PARALLEL_INDEX, false, 'runtime TEST_PARALLEL_INDEX must be unset');
     for (const key of EXPECTED_DELETED_APPROVAL_KEYS) {
       assert.equal(runtimeEnv.present[key], false, `runtime ${key} must be unset`);
     }
@@ -251,6 +276,24 @@ test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격
       assert.equal(runtimeEnv.present[key], true, `runtime ${key} must exist`);
       assert.equal(runtimeEnv.values[key], '', `runtime ${key} must be cleared`);
     }
+  }
+});
+
+test('scripts/e2e-server.ts: playwright.config.ts의 TEST_PARALLEL_INDEX=""·E2E_WORKERS="1" 덮어쓰기 주입 시에도 정상 기동한다', async () => {
+  const { baseUrl, stopServer } = await startIsolatedE2eServer(
+    { E2E_WORKERS: '3', TEST_PARALLEL_INDEX: '2' },
+    { parallelIndexMode: 'empty' },
+  );
+
+  try {
+    const stateRes = await fetch(`${baseUrl}/api/state`);
+    assert.equal(stateRes.status, 200);
+  } finally {
+    const { exitCode, runtimeEnv } = await stopServer();
+    assert.equal(exitCode, 0);
+    assert.equal(runtimeEnv.values.E2E_WORKERS, '1');
+    assert.equal(runtimeEnv.present.TEST_PARALLEL_INDEX, true);
+    assert.equal(runtimeEnv.values.TEST_PARALLEL_INDEX, '');
   }
 });
 

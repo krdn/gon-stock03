@@ -11,7 +11,14 @@ import { Badge, DataStatusLine, phaseLabels } from './components/ui';
 import { Dashboard, Market, Portfolio } from './pages/Workspace';
 import { Trade } from './pages/Trading';
 import { Orders } from './pages/Orders';
-import { getOrdersTopBadgeLabel, parseOrderViewFromSearch } from './pages/orders-helpers';
+import {
+  SYNC_AFTER_ACTION_TIMEOUT_MS,
+  getOrdersTopBadgeLabel,
+  parseOrderViewFromSearch,
+  runSyncStateAfterAction,
+  type RefreshStateOutcome,
+  type SyncAfterActionOutcome,
+} from './pages/orders-helpers';
 import { Strategies, Backtest } from './pages/Research';
 import { Risk, Journal, Alerts, DataStatus, Settings } from './pages/Operations';
 import { Design } from './pages/Design';
@@ -57,8 +64,8 @@ export default function App() {
   const requests = useRef({ issued: 0, applied: 0 });
   const refreshTracker = useRef({
     appliedSeq: 0,
-    appliedOutcome: null as 'ok' | 'restarted' | 'failed' | null,
-    inFlight: new Map<number, Promise<'ok' | 'restarted' | 'failed' | 'ignored'>>(),
+    appliedOutcome: null as SyncAfterActionOutcome | null,
+    inFlight: new Map<number, Promise<RefreshStateOutcome>>(),
   });
   const status = currentStatus(localStatus, trustedClock ? clock.current.local.until : -Infinity, tick);
   const accountStatus = currentStatus(connectionState.status, trustedClock ? clock.current.account.until : -Infinity, tick);
@@ -92,25 +99,29 @@ export default function App() {
       error: waiting ? null : reason === 'regression' ? '저장 상태가 이전 버전으로 바뀌었습니다. 페이지를 새로고침해 다시 확인하세요.' : '로컬 상태를 확인하지 못했습니다. 연결과 서버 버전을 확인하세요.' }));
     setConnection(old => ({ ...old, connected: false, status: { ...old.status, phase: waiting ? 'loading' : old.status.lastSuccessAt ? 'stale' : 'disconnected', complete: false, error: waiting ? null : '로컬 상태를 신뢰할 수 없어 KIS 상태를 다시 확인해야 합니다.' } }));
   }, []);
-  const refreshState = useCallback((): Promise<'ok' | 'restarted' | 'failed' | 'ignored'> => {
+  const refreshState = useCallback((externalSignal?: AbortSignal): Promise<RefreshStateOutcome> => {
     const sentAt = performance.now();
     const sequence = ++requests.current.issued;
     const atStart = snapshot.current;
-    const run = (async (): Promise<'ok' | 'restarted' | 'failed' | 'ignored'> => {
+    const run = (async (): Promise<RefreshStateOutcome> => {
       try {
-        const response = await fetch('/api/state', { signal: AbortSignal.timeout(8000) });
+        const timeoutSignal = AbortSignal.timeout(8000);
+        const signal = externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
+        const response = await fetch('/api/state', { signal });
         if (!response.ok) throw new Error('서버를 연결하지 못했습니다.');
         const result = stateSnapshotSchema.parse(await response.json());
         if (sequence < requests.current.applied) return 'ignored';
-        requests.current.applied = sequence;
         const previous = snapshot.current;
         if (previous && previous.instanceId === result.instanceId && result.revision < previous.revision) {
+          // 더 높은 revision GET이 먼저 반영된 뒤 이전 시점 응답이 늦게 도착한 경우 회귀 경보나 applied 전진 없이 안전하게 무시한다.
           if (atStart !== previous) return 'ignored';
+          requests.current.applied = sequence;
           invalidate('regression');
           refreshTracker.current.appliedSeq = sequence;
           refreshTracker.current.appliedOutcome = 'failed';
           return 'failed';
         }
+        requests.current.applied = sequence;
         const restarted = previous !== null && previous.instanceId !== result.instanceId;
         const bodyTime = Date.parse(result.status.observedAt ?? '');
         const httpDate = Date.parse(response.headers.get('Date') ?? '');
@@ -167,36 +178,17 @@ export default function App() {
     refreshTracker.current.inFlight.set(sequence, run);
     return run;
   }, [invalidate]);
-  /** 변경 요청 직후 상태 재조회가 후속 폴링/복귀 요청에 추월되어 ignored 되거나 조기 실패했을 때, 이미 진행 중인 최신 관측의 실제 성공 여부를 반환한다. */
-  const syncStateAfterAction = useCallback(async (): Promise<'ok' | 'restarted' | 'failed'> => {
-    const minSeq = requests.current.issued + 1;
-    const outcome = await refreshState();
-    if (outcome === 'ok' || outcome === 'restarted') return outcome;
-
-    let lastWaitedSeq = minSeq;
-    // 연쇄 추월·폴링 중첩 시 무한 대기를 막기 위해 후속 inFlight 대기는 최대 3회로 제한한다.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let latestPendingSeq = -1;
-      let latestPending: Promise<'ok' | 'restarted' | 'failed' | 'ignored'> | null = null;
-      for (const [seq, promise] of refreshTracker.current.inFlight.entries()) {
-        if (seq > lastWaitedSeq && seq > refreshTracker.current.appliedSeq && seq > latestPendingSeq) {
-          latestPendingSeq = seq;
-          latestPending = promise;
-        }
-      }
-      if (!latestPending) break;
-      lastWaitedSeq = latestPendingSeq;
-      const latestOutcome = await latestPending;
-      if ((latestOutcome === 'ok' || latestOutcome === 'restarted') && refreshTracker.current.appliedSeq === latestPendingSeq) {
-        break;
-      }
-    }
-
-    // 루프 종료(조기 break 또는 최대 3회 후속 대기 완료) 시 minSeq 이후 마지막 적용 결과를 반환하고, 적용 기록이 없으면 fail-closed로 'failed'를 반환한다.
-    if (refreshTracker.current.appliedSeq >= minSeq && refreshTracker.current.appliedOutcome !== null) {
-      return refreshTracker.current.appliedOutcome;
-    }
-    return 'failed';
+  /** 변경 요청 직후 상태 재조회가 후속 폴링/복귀 요청에 추월되어 ignored 되거나 조기 실패했을 때, 총량 상한(15초)·최대 3회 내에서 최신 관측 결과를 반환한다. */
+  const syncStateAfterAction = useCallback((): Promise<SyncAfterActionOutcome> => {
+    return runSyncStateAfterAction({
+      getIssuedSeq: () => requests.current.issued,
+      tracker: refreshTracker.current,
+      refreshState,
+      timeoutMs: SYNC_AFTER_ACTION_TIMEOUT_MS,
+      maxFollowUpWaits: 3,
+      scheduleTimeout: (cb, ms) => window.setTimeout(cb, ms),
+      cancelTimeout: id => window.clearTimeout(Number(id)),
+    });
   }, [refreshState]);
   const refresh = useCallback(async () => { await refreshState(); }, [refreshState]);
   useEffect(() => {
@@ -249,7 +241,7 @@ export default function App() {
       const result = await response.json();
       if (!result || typeof result !== 'object') throw new Error(message);
       if (!response.ok) { definitive = response.status >= 400 && response.status < 500; if ((response.status < 500 || result.error === storageErrorMessage) && typeof result.error === 'string') message = result.error; throw new Error(message); }
-      const synced = await refreshState();
+      const synced = await syncStateAfterAction();
       if (synced === 'ok') setNotice({ text: result.message ?? '변경 사항을 저장했습니다.', error: Boolean(result.warning) });
       else if (synced === 'failed') setNotice({ text: '요청 응답을 받았지만 최신 로컬 상태를 확인하지 못했습니다. 상태를 새로고침하세요.', error: true });
       return result as T;
