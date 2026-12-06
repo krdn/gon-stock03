@@ -1814,35 +1814,25 @@ test('#360-28 (R5-M3·R5-M4): 다중 토큰 필수 슬롯 종결어 소비 및 �
 
 test('#360-29 (R5-M5·R5-m1): 메타데이터 뒤 후속 인증 파라미터 전수 마스킹, 32/128+ 공백 공개 챌린지 보존 및 R6 2·3패스 멱등성 검증', () => {
   // R5-M5: status=401 뒤에 나오는 response= / custom_secret= / Signature= / oauth_signature= 0바이트 잔존
-  const afterMetaHeader = redactSensitive(
-    `Authorization: Digest username="alice", status=401, response="${SYNTH_DIGEST_RESPONSE}", custom_secret="XYZ_SECRET_999"`,
-    [],
-    {},
-  );
+  const rawMetaHeader = `Authorization: Digest username="alice", status=401, response="${SYNTH_DIGEST_RESPONSE}", custom_secret="XYZ_SECRET_999"`;
+  const afterMetaHeader = redactSensitive(rawMetaHeader, [], {});
   assert.equal(afterMetaHeader, 'Authorization=[REDACTED], status=401, [REDACTED]');
   assert.equal(afterMetaHeader.includes('alice'), false);
   assert.equal(afterMetaHeader.includes(SYNTH_DIGEST_RESPONSE), false);
   assert.equal(afterMetaHeader.includes('XYZ_SECRET_999'), false);
 
-  const afterMetaFreeDigest = redactSensitive(
-    `Digest username="alice", status=401, response="${SYNTH_DIGEST_RESPONSE}", custom_secret="XYZ_SECRET_999"`,
-    [],
-    {},
-  );
+  const rawMetaFreeDigest = `Digest username="alice", status=401, response="${SYNTH_DIGEST_RESPONSE}", custom_secret="XYZ_SECRET_999"`;
+  const afterMetaFreeDigest = redactSensitive(rawMetaFreeDigest, [], {});
   assert.equal(afterMetaFreeDigest, 'Digest [REDACTED], status=401, [REDACTED]');
 
-  const afterMetaOAuth = redactSensitive(
-    'OAuth realm="Example", oauth_consumer_key="ck-synth", status=401, oauth_signature="sg-synth"',
-    [],
-    {},
-  );
+  const rawMetaOAuth =
+    'OAuth realm="Example", oauth_consumer_key="ck-synth", status=401, oauth_signature="sg-synth"';
+  const afterMetaOAuth = redactSensitive(rawMetaOAuth, [], {});
   assert.equal(afterMetaOAuth, 'OAuth [REDACTED], status=401, [REDACTED]');
 
-  const afterMetaAws4 = redactSensitive(
-    'AWS4-HMAC-SHA256 SignedHeaders=host, status=403, Credential=SYNTHKEY001/20261206/kr/s3/aws4_request, Signature=deadbeef123456',
-    [],
-    {},
-  );
+  const rawMetaAws4 =
+    'AWS4-HMAC-SHA256 SignedHeaders=host, status=403, Credential=SYNTHKEY001/20261206/kr/s3/aws4_request, Signature=deadbeef123456';
+  const afterMetaAws4 = redactSensitive(rawMetaAws4, [], {});
   assert.equal(afterMetaAws4, 'AWS4-HMAC-SHA256 [REDACTED], status=403, [REDACTED]');
 
   // R5-m1: 공백 32개·128개 및 JSON \n 직후 WWW-Authenticate / Proxy-Authenticate 공개 챌린지 원문 보존
@@ -1858,12 +1848,12 @@ test('#360-29 (R5-M5·R5-m1): 메타데이터 뒤 후속 인증 파라미터 전
   });
   assert.equal(redactSensitive(jsonNewlineChallenge, [], {}), jsonNewlineChallenge);
 
-  // R6 2·3패스 멱등성 검증
+  // R6-m1: 원문(raw) 입력에서 raw → pass1 → pass2 → pass3 멱등성 실제 검증
   const r6Stress = [
-    afterMetaHeader,
-    afterMetaFreeDigest,
-    afterMetaOAuth,
-    afterMetaAws4,
+    rawMetaHeader,
+    rawMetaFreeDigest,
+    rawMetaOAuth,
+    rawMetaAws4,
     JSON.stringify({ detail: 'Authorization: Basic ' }, null, 2),
     'Authorization: ApiKey key_id failed',
     'Authorization: HMAC-SHA256 app_01 1700000000 error deadbeef9876543210 failed status=401',
@@ -1875,5 +1865,91 @@ test('#360-29 (R5-M5·R5-m1): 메타데이터 뒤 후속 인증 파라미터 전
     const p3 = redactSensitive(p2, [], {});
     assert.equal(p2, p1, `R6 2패스 멱등성 불일치: ${raw}`);
     assert.equal(p3, p2, `R6 3패스 멱등성 불일치: ${raw}`);
+  }
+});
+
+test('#360-30 (R6-M1·R6-M2·R6-M3): 단일 = 패딩 소문자 Basic Base64, OAuth 중간 메타데이터, 커스텀 스킴 첫 파라미터 code=/host=/path= 마스킹 검증', () => {
+  // R6-M1: 소문자 7/11/15/19자 + 단일 '=' 패딩 유효 RFC 7617 Base64 전수 마스킹
+  const lowerSinglePadCreds = ['s:srh', 's:srhsrh', 's:srhsrhsrh', 's:srhsrhsrhsrh', 'r:rsh', 'or:sa'];
+  for (const cred of lowerSinglePadCreds) {
+    const b64 = Buffer.from(cred, 'utf8').toString('base64');
+    assert.ok(b64.endsWith('=') && !b64.endsWith('=='), `단일 '=' 패딩 픽스처 확인(${cred} -> ${b64})`);
+    assert.equal(
+      redactSensitive(`Basic ${b64}`, [], {}),
+      'Basic [REDACTED]',
+      `단일 '=' 패딩 Base64(${cred} -> ${b64}) 마스킹 필수`,
+    );
+  }
+  // 순수 소문자 단일 '=' 패딩(7/11/15/19자 + '=') 정규식 일치 확인
+  for (const cred of ['s:srh', 's:srhsrh', 's:srhsrhsrh', 's:srhsrhsrhsrh']) {
+    const b64 = Buffer.from(cred, 'utf8').toString('base64');
+    assert.match(b64, /^[a-z]{2,20}=$/, `순수 소문자 단일 '=' 패딩 확인(${cred} -> ${b64})`);
+  }
+  // R6-M1: HTTP 챌린지 속성 전종 비오탐 유지
+  for (const attr of [
+    'WWW-Authenticate: Basic realm="KIS"',
+    'WWW-Authenticate: Basic charset="UTF-8"',
+    'WWW-Authenticate: Basic domain="https://api.example.test"',
+    'WWW-Authenticate: Basic algorithm="SHA-256"',
+    'WWW-Authenticate: Basic stale="false"',
+    'WWW-Authenticate: Basic opaque="abc"',
+    'WWW-Authenticate: Basic nonce="xyz"',
+    'WWW-Authenticate: Basic qop="auth"',
+  ]) {
+    assert.equal(redactSensitive(attr, [], {}), attr, `HTTP 챌린지 속성 오탐 금지: ${attr}`);
+  }
+
+  // R6-M2: 자유 텍스트 OAuth 선행 realm과 oauth_* 사이 메타데이터(status=401 등) 허용 + 비-OAuth 문구 보존
+  const oauthInterleaved =
+    'OAuth realm="Example", status=401, oauth_token="tk-synth", oauth_signature="sg-synth"';
+  const outOAuth = redactSensitive(oauthInterleaved, [], {});
+  assert.equal(outOAuth, 'OAuth [REDACTED], status=401, [REDACTED]');
+  assert.equal(outOAuth.includes('tk-synth'), false);
+  assert.equal(outOAuth.includes('sg-synth'), false);
+  assert.equal(redactSensitive(outOAuth, [], {}), outOAuth);
+
+  for (const safeOAuth of [
+    'OAuth status=401',
+    'OAuth version=2',
+    'WWW-Authenticate: OAuth realm="Example", error="invalid_token"',
+  ]) {
+    assert.equal(redactSensitive(safeOAuth, [], {}), safeOAuth, `oauth_* 키 없는 문구 오탐 금지: ${safeOAuth}`);
+  }
+
+  // R6-M3: 명시적 Authorization/Proxy-Authorization 헤더의 첫 파라미터(index===0)는 stop-list 키여도 무조건 마스킹
+  assert.equal(
+    redactSensitive('Authorization: CustomScheme code=secret_code_123', [], {}),
+    'Authorization=[REDACTED]',
+  );
+  assert.equal(
+    redactSensitive('Proxy-Authorization: OAuth2 code=secret_code_123, status=401', [], {}),
+    'Proxy-Authorization=[REDACTED], status=401',
+  );
+  assert.equal(
+    redactSensitive('Authorization: Custom host=secret_host_val', [], {}),
+    'Authorization=[REDACTED]',
+  );
+  assert.equal(
+    redactSensitive('Authorization: Custom path=secret_path_val, retry=false', [], {}),
+    'Authorization=[REDACTED], retry=false',
+  );
+
+  // R7 신규 케이스 2·3패스 멱등성 검증
+  const r7Stress = [
+    'Basic czpzcmg=',
+    'Basic czpzcmhzcmg=',
+    oauthInterleaved,
+    'OAuth status=401, oauth_token="tk-synth", oauth_signature="sg-synth"',
+    'Authorization: CustomScheme code=secret_code_123',
+    'Proxy-Authorization: OAuth2 code=secret_code_123, status=401',
+    'Authorization: Custom host=secret_host_val',
+    'Authorization: Custom path=secret_path_val, retry=false',
+  ];
+  for (const raw of r7Stress) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p2, p1, `R7 2패스 멱등성 불일치: ${raw}`);
+    assert.equal(p3, p2, `R7 3패스 멱등성 불일치: ${raw}`);
   }
 });

@@ -284,9 +284,9 @@ const FREE_TEXT_DIGEST_REGEX = new RegExp(
   'gi',
 );
 
-// RFC 5849 §3.5.1 표준: OAuth 뒤 선행 realm="..." 파라미터 허용
+// RFC 5849 §3.5.1 표준: OAuth 파라미터 목록 전체를 매칭하고 콜백에서 oauth_* 키 존재 여부를 판별한다(R6-M2).
 const FREE_TEXT_OAUTH_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}OAuth${HWS_PLUS}((?:realm${HWS_STAR}=${HWS_STAR}${AUTH_PARAM_VALUE_PATTERN}${PARAM_LIST_SEP_PATTERN})?oauth_[a-z0-9_]+${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_PARAM_PAIR_PATTERN})*)`,
+  `${SCHEME_START_BOUNDARY}OAuth${HWS_PLUS}(${BWS_AUTH_PARAM_LIST_PATTERN})`,
   'gi',
 );
 
@@ -557,16 +557,21 @@ function isLikelyBasicCredential(rawToken: string): boolean {
   const [noPad, padSuffix] = splitTrailingChars(normalizedToken, '=');
   const hasPad = padSuffix.length > 0;
 
-  // WWW-Authenticate: Basic realm="KIS" / charset="UTF-8" 같은 소문자 HTTP 챌린지 속성 오탐 차단
-  if (hasPad && (normalizedToken.length % 4 !== 0 || /^[a-z]{2,20}=$/.test(normalizedToken))) {
+  // 유효하지 않은 패딩 길이(예: `Basic realm="KIS"`의 `realm=` 6자)를 먼저 배제한다.
+  if (hasPad && normalizedToken.length % 4 !== 0) {
     return false;
   }
 
   // 1.5) 일관된 정규 RFC 7617 Base64(`userid:password`, printable ASCII 0x20..0x7e, 비어있지 않은 password) 검증:
-  // 일반 영단어 분기보다 먼저 적용해 특수문자 포함 비밀번호(`s:!`, `r:$`, `b:*` 등) 및 `czpz`/`cjpy`를 누락 없이 마스킹하며,
-  // 220,485종 사전 실측 충돌 8개(`CANONICAL_BASIC_DICT_COLLISIONS`)만 명시 제외해 영단어 오탐 0건을 보장한다(R5-M4).
+  // 챌린지 속성 예외(`^[a-z]{2,20}=$`) 및 일반 영단어 분기보다 먼저 적용해 단일 `=` 패딩 소문자 Base64(`czpzcmg=` 등)와
+  // 특수문자 비밀번호(`s:!`, `r:$`, `b:*` 등)를 누락 없이 마스킹하며, 220,485종 사전 충돌 8개만 명시 제외한다(R5-M4·R6-M1).
   if (isCanonicalRfc7617Base64(noPad)) {
     return true;
+  }
+
+  // WWW-Authenticate: Basic charset="UTF-8" 같은 소문자 HTTP 챌린지 속성 오탐 차단
+  if (hasPad && /^[a-z]{2,20}=$/.test(normalizedToken)) {
+    return false;
   }
 
   // 일반 영문 단어·Title-Case(Only/Onto/Okta/Otis/Lissajous 등)·식별자 제외
@@ -794,11 +799,37 @@ function isPrecededByChallengeHeader(text: string, offset: number): boolean {
 }
 
 /**
+ * 파라미터 목록에 `oauth_*` 인증 파라미터 키가 1개 이상 존재하는지 스티키 파서로 정확히 판정한다(R6-M2).
+ */
+function hasOAuthParamKey(paramList: string): boolean {
+  BWS_FIRST_PARAM_STEP_REGEX.lastIndex = 0;
+  const first = BWS_FIRST_PARAM_STEP_REGEX.exec(paramList);
+  if (!first) return false;
+  if (first[1]!.toLowerCase().startsWith('oauth_')) return true;
+
+  let cursor = BWS_FIRST_PARAM_STEP_REGEX.lastIndex;
+  while (cursor < paramList.length) {
+    BWS_NEXT_PARAM_STEP_REGEX.lastIndex = cursor;
+    const next = BWS_NEXT_PARAM_STEP_REGEX.exec(paramList);
+    if (!next) break;
+    if (next[3]!.toLowerCase().startsWith('oauth_')) return true;
+    cursor = BWS_NEXT_PARAM_STEP_REGEX.lastIndex;
+  }
+  return false;
+}
+
+/**
  * 인증 파라미터 목록(`Digest`/`OAuth`/`AWS4`/커스텀) 전체를 개별 분류해
  * 비-인증 로그 메타데이터 키(`status=401` 등)만 보존하고 그 앞·뒤의 모든 인증·미등록 파라미터는
- * 빠짐없이 `[REDACTED]`로 치환·축약한다(R5-M5).
+ * 빠짐없이 `[REDACTED]`로 치환·축약한다(R5-M5·R6-M3).
+ * 명시적 `Authorization`/`Proxy-Authorization` 헤더에서는 `alwaysRedactFirst=true`로 첫 파라미터(`index===0`)를
+ * 키 이름(`code`/`host`/`path` 등)과 무관하게 무조건 마스킹한다.
  */
-function redactAuthParamList(paramList: string, prefix: string): string {
+function redactAuthParamList(
+  paramList: string,
+  prefix: string,
+  alwaysRedactFirst = false,
+): string {
   BWS_FIRST_PARAM_STEP_REGEX.lastIndex = 0;
   const first = BWS_FIRST_PARAM_STEP_REGEX.exec(paramList);
   if (!first) return `${prefix}[REDACTED]`;
@@ -808,7 +839,7 @@ function redactAuthParamList(paramList: string, prefix: string): string {
   let lastWasRedacted = false;
 
   const firstKey = first[1]!.toLowerCase();
-  if (NON_AUTH_LOG_METADATA_KEY_SET.has(firstKey)) {
+  if (!alwaysRedactFirst && NON_AUTH_LOG_METADATA_KEY_SET.has(firstKey)) {
     parts.push(`${prefix}[REDACTED], ${first[0]}`);
     lastWasRedacted = false;
   } else {
@@ -903,7 +934,7 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
   // 5) Authorization / Proxy-Authorization 헤더(파라미터 목록·다중 토큰·단일 토큰·커스텀 스킴 전체) 마스킹
   sanitized = sanitized
     .replace(AUTH_HEADER_PARAM_KV_REGEX, (_match, key: string, paramList: string | undefined) =>
-      paramList ? redactAuthParamList(paramList, `${key}=`) : `${key}=[REDACTED]`,
+      paramList ? redactAuthParamList(paramList, `${key}=`, true) : `${key}=[REDACTED]`,
     )
     .replace(
       AUTH_HEADER_MULTI_TOKEN_KV_REGEX,
@@ -964,7 +995,7 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
     )
     .replace(AUTH_HEADER_SINGLE_KV_REGEX, '$1=[REDACTED]')
     .replace(AUTH_HEADER_CUSTOM_KV_REGEX, (_match, key: string, paramList: string | undefined) =>
-      paramList ? redactAuthParamList(paramList, `${key}=`) : `${key}=[REDACTED]`,
+      paramList ? redactAuthParamList(paramList, `${key}=`, true) : `${key}=[REDACTED]`,
     );
 
   // 6) 자유 텍스트 내 인증 스킴+공백+자격증명 패턴(Bearer / Basic / Digest / OAuth / AWS4 / 고엔트로피 Token) 마스킹
@@ -1014,8 +1045,8 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
       }
       return redactAuthParamList(paramList, 'Digest ');
     })
-    .replace(FREE_TEXT_OAUTH_REGEX, (_match, paramList: string) =>
-      redactAuthParamList(paramList, 'OAuth '),
+    .replace(FREE_TEXT_OAUTH_REGEX, (match, paramList: string) =>
+      hasOAuthParamKey(paramList) ? redactAuthParamList(paramList, 'OAuth ') : match,
     )
     .replace(FREE_TEXT_AWS4_REGEX, (match, paramList: string) =>
       AWS4_CRED_OR_SIG_REGEX.test(match)
