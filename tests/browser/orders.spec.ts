@@ -1898,13 +1898,41 @@ test('PR-2 R3 early-failed post-action refresh waits for in-flight newer GET (20
   }
 });
 
-test('PR-2 R2 closed loading audit panel stays closed on ledger reload (Opus N-1)', async ({ page }) => {
+test('PR-2 R2 closed loading audit panel stays closed on ledger reload (Opus N-1 / N-7)', async ({ page }) => {
   const reqA = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-  const orderA = { ...paper, requestId: reqA, code: '005930', instrumentName: '삼성전자', brokerId: '00003003' };
+  const orderInitial = {
+    ...paper,
+    requestId: reqA,
+    code: '005930',
+    instrumentName: '삼성전자',
+    brokerId: '00003003',
+    status: 'accepted' as const,
+    filled: 0,
+    remaining: 3,
+  };
+  const orderReloaded = {
+    ...orderInitial,
+    brokerId: '00003099',
+    status: 'filled' as const,
+    filled: 3,
+    remaining: 0,
+  };
   const hangResolvers: Array<() => void> = [];
+  let holdNextReload = false;
+  let reloadFetchStarted = 0;
+  let releaseReloadLedger: (() => void) | null = null;
 
   await page.route('**/api/state', route => route.fulfill({ json: snapshot() }));
-  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [orderA] } }));
+  await page.route('**/api/kis/ledger', async route => {
+    if (!holdNextReload) {
+      await route.fulfill({ json: { orders: [orderInitial] } });
+      return;
+    }
+    holdNextReload = false;
+    reloadFetchStarted += 1;
+    await new Promise<void>(resolve => { releaseReloadLedger = resolve; });
+    await route.fulfill({ json: { orders: [orderReloaded] } });
+  });
   await page.route('**/api/kis/audit*', async route => {
     await new Promise<void>(resolve => { hangResolvers.push(resolve); });
     await route.abort('aborted').catch(() => {});
@@ -1912,18 +1940,306 @@ test('PR-2 R2 closed loading audit panel stays closed on ledger reload (Opus N-1
 
   try {
     await page.goto('/orders');
+    await expect(page.locator('.connection-link')).toHaveText('로컬 서버 연결');
     const rowA = page.getByRole('table', { name: '현재 KIS 주문 목록' }).getByRole('row').filter({ hasText: reqA });
+    await expect(rowA).toContainText('00003003');
     await rowA.locator('summary').click();
     await rowA.getByRole('button', { name: '감사 이력 보기', exact: true }).click();
     await expect(rowA.getByText('감사 이력 읽는 중…')).toBeVisible();
 
-    // 로딩 중 사용자가 감사 패널을 닫은 뒤 원장 재조회 -> 닫힌 상태가 강제 재오픈되지 않음
+    // 로딩 중 사용자가 감사 패널을 닫은 뒤 원장 재조회
     await rowA.getByRole('button', { name: '감사 이력 닫기', exact: true }).click();
     await expect(rowA.getByRole('region', { name: /단건 감사 타임라인/ })).toHaveCount(0);
+
+    // [N-7] 새 원장 응답 수신 완료 + DOM 반영 완료를 결정론적으로 대기한 뒤 닫힘 유지를 단언한다.
+    holdNextReload = true;
+    const reloadResponse = page.waitForResponse(
+      res => res.url().includes('/api/kis/ledger') && res.status() === 200,
+    );
     await page.getByRole('button', { name: '원장 다시 읽기' }).click();
+    await expect.poll(() => reloadFetchStarted).toBe(1);
+    await expect.poll(() => releaseReloadLedger !== null).toBe(true);
+    await expect(page.getByText('로컬 원장 읽는 중…')).toBeVisible();
+
+    const release = releaseReloadLedger!;
+    releaseReloadLedger = null;
+    release();
+    await reloadResponse;
+
+    await expect(rowA).toContainText('00003099');
+    await expect(page.getByText('로컬 원장 읽는 중…')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '원장 다시 읽기' })).toBeEnabled();
+
+    // 새 원장 상태 반영 후에도 닫아 둔 감사 패널이 강제 재오픈되거나 중단 경고가 뜨지 않아야 한다.
     await expect(rowA.getByRole('region', { name: /단건 감사 타임라인/ })).toHaveCount(0);
+    await expect(rowA.getByText('원장이 갱신되어 감사 조회를 중단했습니다')).toHaveCount(0);
     await expect(rowA.getByRole('button', { name: '감사 이력 보기', exact: true })).toHaveAttribute('aria-expanded', 'false');
   } finally {
+    const pendingReload = releaseReloadLedger as (() => void) | null;
+    releaseReloadLedger = null;
+    pendingReload?.();
     for (const resolve of hangResolvers) resolve();
+  }
+});
+
+test('N-6 syncStateAfterAction enforces 15s total timeout cap on chained overtaken refresh, shows unconfirmed alert and releases busy', async ({ page }) => {
+  const baseTime = Date.UTC(2026, 10, 30, 1, 0, 0);
+  await page.clock.install({ time: baseTime });
+  await page.clock.pauseAt(baseTime + 1000);
+  let stateNow = baseTime + 1000;
+  let stateRev = 1;
+  const order = {
+    id: 'demo-n6-budget',
+    requestId: 'req-demo-n6-budget',
+    code: '005930',
+    side: 'buy' as const,
+    qty: 2,
+    price: 70_000,
+    status: 'pending' as const,
+    createdAt: '2026-11-30T01:00:00.000Z',
+    source: 'manual',
+    fee: 0,
+    orderType: 'LIMIT' as const,
+  };
+  const makeFreshState = () => {
+    stateNow += 2000;
+    const base = snapshot();
+    base.revision = ++stateRev;
+    base.orders = [{ ...order }];
+    base.status.observedAt = new Date(stateNow).toISOString();
+    base.status.lastSuccessAt = new Date(stateNow).toISOString();
+    return base;
+  };
+
+  let armed = false;
+  let postRefreshCount = 0;
+  let s1Resolver: (() => void) | null = null;
+  let s2Resolver: (() => void) | null = null;
+  const heldAfterS2: Array<() => void> = [];
+
+  await page.route('**/api/state', async route => {
+    if (!armed) {
+      await route.fulfill({ json: makeFreshState() });
+      return;
+    }
+    postRefreshCount += 1;
+    const idx = postRefreshCount;
+    if (idx === 1) {
+      await new Promise<void>(resolve => { s1Resolver = resolve; });
+      await route.fulfill({ status: 503, json: {} });
+      return;
+    }
+    if (idx === 2) {
+      await new Promise<void>(resolve => { s2Resolver = resolve; });
+      await route.fulfill({ status: 503, json: {} });
+      return;
+    }
+    // 3차 이후 추월 GET은 무응답 상태로 유지해 총량 타임아웃(15초) 발화를 검증한다.
+    await new Promise<void>(resolve => { heldAfterS2.push(resolve); });
+    await route.abort('aborted').catch(() => {});
+  });
+
+  await page.route('**/api/orders/revise', async route => {
+    const req = route.request().postDataJSON() as { id: string; qty: number; price: number };
+    order.price = req.price;
+    order.qty = req.qty;
+    postRefreshCount = 0;
+    s1Resolver = null;
+    s2Resolver = null;
+    armed = true;
+    await route.fulfill({
+      status: 200,
+      json: {
+        message: '미체결 데모 주문을 정정했습니다.',
+        order: { ...order },
+      },
+    });
+  });
+
+  try {
+    await page.goto('/orders?view=demo');
+    const table = page.getByRole('table', { name: 'DEMO 주문 목록' });
+    const reviseBtn = table.getByRole('button', { name: '정정', exact: true });
+    await expect(reviseBtn).toBeEnabled();
+
+    await reviseBtn.click();
+    await page.getByLabel('정정 가격 (원)').fill('71500');
+    await page.getByRole('button', { name: '정정 확인', exact: true }).click();
+
+    await expect.poll(() => s1Resolver !== null).toBe(true);
+    await page.clock.fastForward(3100);
+    await expect.poll(() => s2Resolver !== null).toBe(true);
+
+    // S1(503) 조기 실패 후 S2가 추월 대기 중 6.2s 시점에 S3 진입
+    const releaseS1 = s1Resolver!;
+    s1Resolver = null;
+    releaseS1();
+    await page.clock.fastForward(3100);
+    await expect.poll(() => heldAfterS2.length).toBeGreaterThanOrEqual(1);
+
+    // S2도 503 실패해 S3 무응답을 대기하지만 아직 총량 15초 미만(6.2초)이므로 미확인 전환 전
+    const releaseS2 = s2Resolver!;
+    s2Resolver = null;
+    releaseS2();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+
+    // 총 경과가 15초 상한을 넘도록 9.0초 추가 진행(총 15.2초) -> S3가 계속 무응답이어도 즉시 미확인 경고 전환 + busy 해제
+    await page.clock.fastForward(9000);
+    await expect(page.getByRole('alert')).toContainText('정정 결과 미확인 (확인 필요)');
+    await expect(page.getByRole('alert')).toContainText('정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다');
+
+    // busy 해제 확인: 연결 정상 복구 직후 추가 대기 없이 즉시 '정정' 버튼이 다시 활성화된다.
+    armed = false;
+    for (const resolve of heldAfterS2.splice(0)) resolve();
+    await page.getByRole('button', { name: '다시 확인' }).click();
+    await expect(reviseBtn).toBeEnabled();
+  } finally {
+    armed = false;
+    const p1 = s1Resolver as (() => void) | null;
+    const p2 = s2Resolver as (() => void) | null;
+    s1Resolver = null;
+    s2Resolver = null;
+    p1?.();
+    p2?.();
+    for (const resolve of heldAfterS2.splice(0)) resolve();
+  }
+});
+
+test('N-2 visibilitychange tab return during active period filter preserves table, open details and focus while locking export, then fails closed on error', async ({ page }) => {
+  let stateNow = Date.parse('2026-11-15T02:00:00.000Z'); // KST 20261115
+  let stateRev = 1;
+  const makeState = () => {
+    stateNow += 2000;
+    const iso = new Date(stateNow).toISOString();
+    const base = snapshot();
+    base.revision = ++stateRev;
+    base.status.observedAt = iso;
+    base.status.lastSuccessAt = iso;
+    base.orders = [
+      {
+        id: 'demo-n2-today',
+        requestId: 'req-demo-n2-today',
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+        status: 'pending',
+        createdAt: '2026-11-15T01:00:00.000Z',
+        source: 'manual',
+        fee: 0,
+        orderType: 'LIMIT',
+      },
+    ];
+    return base;
+  };
+
+  let stateMode: 'ok' | 'hold-ok' | 'hold-fail' = 'ok';
+  let holdResolvers: Array<() => void> = [];
+
+  await page.route('**/api/state', async route => {
+    if (stateMode === 'ok') {
+      await route.fulfill({ json: makeState() });
+      return;
+    }
+    const modeAtEntry = stateMode;
+    await new Promise<void>(resolve => { holdResolvers.push(resolve); });
+    if (modeAtEntry === 'hold-fail') {
+      await route.fulfill({ status: 503, json: {} });
+    } else {
+      await route.fulfill({ json: makeState() });
+    }
+  });
+  await page.route('**/api/kis/ledger', route =>
+    route.fulfill({ json: { orders: [{ ...paper, tradeDate: '20261115', instrumentName: '삼성전자' }] } }),
+  );
+
+  const dispatchResume = () =>
+    page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/orders');
+    const kisTable = page.getByRole('table', { name: '현재 KIS 주문 목록' });
+    await expect(kisTable).toBeVisible();
+
+    // 1) KIS 기간 필터 'today' 활성 + 행 <details> 펼침 + 내부 버튼('감사 이력 보기') 포커스
+    await page.getByLabel('KST 기간 필터').selectOption('today');
+    const kisRow = kisTable.getByRole('row').filter({ hasText: paper.requestId });
+    const kisDetails = kisRow.locator('details');
+    await kisRow.locator('summary').click();
+    await expect(kisDetails).toHaveAttribute('open', '');
+    const auditBtn = kisRow.getByRole('button', { name: '감사 이력 보기', exact: true });
+    await auditBtn.focus();
+    await expect(auditBtn).toBeFocused();
+
+    // 2) 탭 복귀(visibilitychange) 중 서버 시각 재관측 지연 구간: 표 유지 + <details> 열림 유지 + 포커스 유지 + aria-busy + 내보내기 잠금
+    stateMode = 'hold-ok';
+    await dispatchResume();
+    await expect.poll(() => holdResolvers.length).toBeGreaterThanOrEqual(1);
+
+    await expect(page.getByText('기준 시각 재확인 중', { exact: true })).toBeVisible();
+    await expect(kisTable).toBeVisible();
+    await expect(page.locator('.current-order-table.kis-orders')).toHaveAttribute('aria-busy', 'true');
+    await expect(kisDetails).toHaveAttribute('open', '');
+    await expect(auditBtn).toBeFocused();
+    await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '필터 결과 JSON 내보내기' })).toBeDisabled();
+
+    // 3) 재관측 성공 복귀: 재확인 안내 해제 + aria-busy 해제 + 내보내기 재활성화 + <details>/포커스 계속 유지
+    stateMode = 'ok';
+    for (const resolve of holdResolvers.splice(0)) resolve();
+    await expect(page.getByText('기준 시각 재확인 중', { exact: true })).toHaveCount(0);
+    await expect(page.locator('.current-order-table.kis-orders')).not.toHaveAttribute('aria-busy', 'true');
+    await expect(kisDetails).toHaveAttribute('open', '');
+    await expect(auditBtn).toBeFocused();
+    await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeEnabled();
+
+    // 4) 재관측 실패(503) 확정 시: 즉시 Fail-Closed 차단(표 숨김 + 기준 시각 미확인 경고 + 내보내기 잠금)
+    stateMode = 'hold-fail';
+    await dispatchResume();
+    await expect.poll(() => holdResolvers.length).toBeGreaterThanOrEqual(1);
+    for (const resolve of holdResolvers.splice(0)) resolve();
+    await expect(page.getByText('기준 시각 미확인 — 서버 연결 확인 후 기간 필터를 적용할 수 있습니다.')).toBeVisible();
+    await expect(kisTable).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '필터 결과 JSON 내보내기' })).toBeDisabled();
+
+    // 5) 연결 복구 후 DEMO 뷰에서도 동일하게 <details> 열림 + <summary> 포커스 유지 확인
+    stateMode = 'ok';
+    await page.getByRole('button', { name: '다시 확인' }).click();
+    await expect(page.locator('.connection-link')).toHaveText('로컬 서버 연결');
+    await page.getByRole('button', { name: 'DEMO 주문', exact: true }).click();
+    const demoTable = page.getByRole('table', { name: 'DEMO 주문 목록' });
+    await expect(demoTable).toBeVisible();
+    await page.getByLabel('KST 기간 필터').selectOption('today');
+    const demoDetails = demoTable.locator('tbody details').first();
+    const demoSummary = demoTable.locator('tbody summary').first();
+    await demoSummary.click();
+    await expect(demoDetails).toHaveAttribute('open', '');
+    await demoSummary.focus();
+    await expect(demoSummary).toBeFocused();
+
+    stateMode = 'hold-ok';
+    await dispatchResume();
+    await expect.poll(() => holdResolvers.length).toBeGreaterThanOrEqual(1);
+    await expect(page.getByText('기준 시각 재확인 중', { exact: true })).toBeVisible();
+    await expect(demoTable).toBeVisible();
+    await expect(page.locator('.current-order-table.demo-orders')).toHaveAttribute('aria-busy', 'true');
+    await expect(demoDetails).toHaveAttribute('open', '');
+    await expect(demoSummary).toBeFocused();
+    await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeDisabled();
+
+    stateMode = 'ok';
+    for (const resolve of holdResolvers.splice(0)) resolve();
+    await expect(page.getByText('기준 시각 재확인 중', { exact: true })).toHaveCount(0);
+    await expect(demoDetails).toHaveAttribute('open', '');
+    await expect(demoSummary).toBeFocused();
+    await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeEnabled();
+  } finally {
+    stateMode = 'ok';
+    for (const resolve of holdResolvers.splice(0)) resolve();
   }
 });
