@@ -1087,3 +1087,275 @@ test('#360-17 (R2 ReDoS·멱등성): 64KB 백슬래시·세미콜론 적대 입�
     assert.equal(p3, p2, `R2 3패스 멱등성 불일치: ${raw}`);
   }
 });
+
+test('#360-18 (R3-M1): 닫힌 작은따옴표 내 균형 "..."·이스케이프·홀수 " 시크릿(util.inspect) 전수 마스킹 및 외부 JSON "other":"it\'s ok" 보존 검증', () => {
+  const cases: Array<{ name: string; input: string; expected: string; forbidden: string[] }> = [
+    {
+      name: 'util.inspect Authorization Digest 내부 큰따옴표+쉼표',
+      input: `{ 'Authorization': 'Digest username="alice", response="${SYNTH_DIGEST_RESPONSE}"' }`,
+      expected: `{ 'Authorization':'[REDACTED]' }`,
+      forbidden: ['alice', SYNTH_DIGEST_RESPONSE],
+    },
+    {
+      name: 'util.inspect Proxy-Authorization OAuth 내부 큰따옴표 3쌍',
+      input: `{ 'Proxy-Authorization': 'OAuth oauth_consumer_key="ck-synth", oauth_token="tk-synth", oauth_signature="sg-synth"' }`,
+      expected: `{ 'Proxy-Authorization':'[REDACTED]' }`,
+      forbidden: ['ck-synth', 'tk-synth', 'sg-synth'],
+    },
+    {
+      name: 'util.inspect 중첩 JSON appSecret (내부 "val"})',
+      input: `{ 'appSecret': '{"nested":"SUPER_SECRET_VAL"}' }`,
+      expected: `{ 'appSecret':'[REDACTED]' }`,
+      forbidden: ['SUPER_SECRET_VAL'],
+    },
+    {
+      name: '작은따옴표 내부 이스케이프(\\"·\\\\) 및 홀수 미닫힘 큰따옴표',
+      input: `{ 'appSecret': 'my"secret', 'apiKey': '{"k":"a\\"b\\\\c"}' }`,
+      expected: `{ 'appSecret':'[REDACTED]', 'apiKey':'[REDACTED]' }`,
+      forbidden: ['my"secret', 'secret', 'a\\"b'],
+    },
+  ];
+
+  for (const tc of cases) {
+    const out = redactSensitive(tc.input, [], {});
+    assert.equal(out, tc.expected, `[${tc.name}] 기대 결과 불일치: ${out}`);
+    for (const leak of tc.forbidden) {
+      assert.equal(out.includes(leak), false, `[${tc.name}] 누출 금지(${leak}): ${out}`);
+    }
+  }
+
+  // 기존 #360-15 외부 JSON 내 미닫힘 작은따옴표 + 후속 "other":"it's ok" 보존 재확인
+  const unclosedWithSibling = JSON.stringify({
+    dump: "{ 'Proxy-Authorization': 'Negotiate YIIsecretToken123456",
+    other: "it's ok",
+  });
+  const redactedSibling = redactSensitive(unclosedWithSibling, [], {});
+  const parsedSibling = JSON.parse(redactedSibling) as { dump: string; other: string };
+  assert.equal(redactedSibling.includes('YIIsecretToken123456'), false);
+  assert.equal(parsedSibling.other, "it's ok");
+});
+
+test('#360-19 (R3-M2·R3-n1): JSON/인용 닫는 경계 단일 = Base64 서명, extraTail 말미 \\\\, HMAC-SHA384·SharedKeyLite 다중 토큰 검증', () => {
+  // 1) JSON 닫는 경계 직전 단일 '=' Base64 서명(HMAC-SHA256 / ApiKey)
+  const jsonHmac = JSON.stringify({
+    headers: `Authorization: HMAC-SHA256 1700000000 ${SYNTH_BASIC_USER_SECRET}`,
+  });
+  const outJsonHmac = redactSensitive(jsonHmac, [], {});
+  assert.equal((JSON.parse(outJsonHmac) as { headers: string }).headers, 'Authorization=[REDACTED]');
+  assert.equal(outJsonHmac.includes(SYNTH_BASIC_USER_SECRET), false);
+
+  const singleQuotedDetail = `{ 'detail': 'Authorization: HMAC-SHA256 1700000000 ${SYNTH_BASIC_USER_SECRET}' }`;
+  const outSingleDetail = redactSensitive(singleQuotedDetail, [], {});
+  assert.equal(outSingleDetail, `{ 'detail': 'Authorization=[REDACTED]' }`);
+
+  const jsonApiKeyEq = JSON.stringify({
+    headers: `Authorization: ApiKey key_id_01 ${SYNTH_BASIC_USER_SECRET}`,
+  });
+  const outJsonApiKeyEq = redactSensitive(jsonApiKeyEq, [], {});
+  assert.equal((JSON.parse(outJsonApiKeyEq) as { headers: string }).headers, 'Authorization=[REDACTED]');
+
+  // 2) 닫힌 외부 JSON 내 extraTail 미닫힘 \"...\\ 인용 시크릿
+  const jsonExtraBackslash = JSON.stringify({
+    headers: 'Authorization: ApiKey key_id_01 "super_secret_99999\\',
+  });
+  const outExtraBs = redactSensitive(jsonExtraBackslash, [], {});
+  assert.equal((JSON.parse(outExtraBs) as { headers: string }).headers, 'Authorization=[REDACTED]');
+  assert.equal(outExtraBs.includes('super_secret_99999'), false);
+
+  // 3) 여는 인용 key="val" 및 status=401 문맥 보존
+  const preserveCtx = redactSensitive(
+    'Authorization: ApiKey key_id_01 super_secret_99999 reason="bad" status=401',
+    [],
+    {},
+  );
+  assert.equal(preserveCtx, 'Authorization=[REDACTED] reason="bad" status=401');
+
+  // 4) R3-n1: HMAC-SHA384 · SharedKeyLite 다중 토큰 스킴
+  const sha384Out = redactSensitive(
+    'Authorization: HMAC-SHA384 app_01 1700000000 nonce123 deadbeef9876543210 status=401',
+    [],
+    {},
+  );
+  assert.equal(sha384Out, 'Authorization=[REDACTED] status=401');
+
+  const sharedLiteOut = redactSensitive(
+    `Authorization: SharedKeyLite acct_prod ${SYNTH_BASIC_USER_SECRET} failed`,
+    [],
+    {},
+  );
+  assert.equal(sharedLiteOut, 'Authorization=[REDACTED] failed');
+});
+
+test('#360-20 (R3-M3·R3-M4): 비래핑/절단 경계 2·3개 백슬래시, 이중 직렬화 opaque=, PLAIN_KV JSON 무결성·\\r\\n/\\n/\\\\"} 경계 검증', () => {
+  // R3-M3-1: 비래핑 말미 2·3개 백슬래시 누출 0건
+  for (const tail of ['\\\\', '\\\\\\']) {
+    const rawKv = `{\\"appSecret\\":\\"SUPER_SECRET_XYZ${tail}`;
+    const outKv = redactSensitive(rawKv, [], {});
+    assert.equal(outKv.includes('SUPER_SECRET_XYZ'), false, `비래핑 KV(${tail.length}) 누출 금지: ${outKv}`);
+
+    const rawDigest = `Authorization: Digest username=\\"alice\\", response=\\"${SYNTH_DIGEST_RESPONSE}${tail}`;
+    const outDigest = redactSensitive(rawDigest, [], {});
+    assert.equal(outDigest.includes(SYNTH_DIGEST_RESPONSE), false, `비래핑 Digest(${tail.length}) 누출 금지: ${outDigest}`);
+  }
+
+  // R3-M3-2: maxLength=48 절단 경계 1036 'S' + \\\"secretTail\" 누출 0건
+  const cutPayload = `Authorization: Digest username=\\"${'S'.repeat(1_036)}\\\\\\"secretTail\\"${'Z'.repeat(50)}`;
+  const cutOut = redactSensitive(cutPayload, [], {}, 48);
+  assert.equal(cutOut.includes('SSSS'), false, `절단 경계 2·3개 백슬래시 누출 금지: ${cutOut}`);
+  assert.equal(cutOut.includes('secretTail'), false, `절단 경계 secretTail 누출 금지: ${cutOut}`);
+
+  // R3-M3-3: 이중 직렬화 JSON 내 말미 opaque=(nextField 유/무 모두) 및 \r\n 앞 opaque=
+  const doubleOpaqueWithNext = JSON.stringify({
+    wrapped: JSON.stringify({
+      detail: `Authorization: Digest qop=auth, response=${SYNTH_DIGEST_RESPONSE}, opaque=`,
+      nextField: 'keep-me',
+    }),
+  });
+  const outDoubleNext = redactSensitive(doubleOpaqueWithNext, [], {});
+  const innerNext = JSON.parse((JSON.parse(outDoubleNext) as { wrapped: string }).wrapped) as Record<string, string>;
+  assert.equal(innerNext.detail, 'Authorization=[REDACTED]');
+  assert.equal(innerNext.nextField, 'keep-me');
+
+  const doubleOpaqueOnly = JSON.stringify({
+    wrapped: JSON.stringify({
+      detail: `Authorization: Digest qop=auth, response=${SYNTH_DIGEST_RESPONSE}, opaque=`,
+    }),
+  });
+  const outDoubleOnly = redactSensitive(doubleOpaqueOnly, [], {});
+  const innerOnly = JSON.parse((JSON.parse(outDoubleOnly) as { wrapped: string }).wrapped) as Record<string, string>;
+  assert.equal(innerOnly.detail, 'Authorization=[REDACTED]');
+
+  const jsonCrLfOpaque = JSON.stringify({
+    detail: `Authorization: Digest qop=auth, response=${SYNTH_DIGEST_RESPONSE}, opaque=\r\nX-Next: ok`,
+  });
+  const outCrLfOpaque = redactSensitive(jsonCrLfOpaque, [], {});
+  assert.equal((JSON.parse(outCrLfOpaque) as { detail: string }).detail, 'Authorization=[REDACTED]\r\nX-Next: ok');
+
+  // R3-M4: PLAIN_KV_REGEX JSON.stringify 5종(미닫힘 인용·내부 따옴표·빈 헤더·\n 다음 줄·말미 \\"})
+  const plainKvCases: Array<{
+    name: string;
+    obj: Record<string, string>;
+    field: string;
+    forbidden: string[];
+    preserved: string[];
+  }> = [
+    {
+      name: 'JSON 내 미닫힘 api_key="SUPER_SECRET_XYZ',
+      obj: { detail: 'api_key="SUPER_SECRET_XYZ' },
+      field: 'detail',
+      forbidden: ['SUPER_SECRET_XYZ'],
+      preserved: ['api_key=[REDACTED]'],
+    },
+    {
+      name: 'JSON 내 내부 따옴표 포함 api_key=foo"bar_secret',
+      obj: { detail: 'api_key=foo"bar_secret' },
+      field: 'detail',
+      forbidden: ['bar_secret', 'foo'],
+      preserved: ['api_key=[REDACTED]'],
+    },
+    {
+      name: 'JSON 내 빈 Authorization 헤더 뒤 \\r\\nX-Next: ok 보존',
+      obj: { headers: 'Host: a\r\nAuthorization:\r\nX-Next: ok' },
+      field: 'headers',
+      forbidden: [],
+      preserved: ['Host: a', 'X-Next: ok'],
+    },
+    {
+      name: 'JSON 내 line1\\napi_key: sk_live_123\\nnext-line 보존',
+      obj: { detail: 'line1\napi_key: sk_live_123\nnext-line' },
+      field: 'detail',
+      forbidden: ['sk_live_123'],
+      preserved: ['line1', 'api_key=[REDACTED]', 'next-line'],
+    },
+    {
+      name: 'JSON 내 PLAIN_KV 비인용 토큰 말미 리터럴 \\(\\\\"}) 무결성',
+      obj: { detail: 'api_key=SUPER_SECRET_TAIL\\' },
+      field: 'detail',
+      forbidden: ['SUPER_SECRET_TAIL'],
+      preserved: ['api_key=[REDACTED]'],
+    },
+  ];
+
+  for (const tc of plainKvCases) {
+    const out = redactSensitive(JSON.stringify(tc.obj), [], {});
+    const parsed = JSON.parse(out) as Record<string, string>;
+    const val = parsed[tc.field]!;
+    for (const leak of tc.forbidden) {
+      assert.equal(out.includes(leak), false, `[${tc.name}] 누출 금지(${leak}): ${out}`);
+    }
+    for (const keep of tc.preserved) {
+      assert.ok(val.includes(keep), `[${tc.name}] 문맥 보존(${keep}): ${val}`);
+    }
+  }
+});
+
+test('#360-21 (R3-m1·ReDoS·멱등성): 연속 구분자(;;/,;) 마스킹, 64KB 중첩 따옴표/;;;; 토처 선형성 및 R3 2·3패스 멱등성 검증', () => {
+  // R3-m1: 연속 구분자(;; / ,;)
+  const consecCases = [
+    {
+      input: `Authorization: Digest qop=auth;;response="${SYNTH_DIGEST_RESPONSE}"`,
+      expected: 'Authorization=[REDACTED]',
+    },
+    {
+      input: `Authorization: Digest qop=auth,; response="${SYNTH_DIGEST_RESPONSE}"`,
+      expected: 'Authorization=[REDACTED]',
+    },
+    {
+      input:
+        'Authorization: AWS4-HMAC-SHA256 SignedHeaders=host;x-amz-date;;Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe',
+      expected: 'Authorization=[REDACTED]',
+    },
+    {
+      input: 'OAuth oauth_version=1.0;;oauth_token="tk-synth",;oauth_signature="sg-synth"',
+      expected: 'OAuth [REDACTED]',
+    },
+  ];
+  for (const tc of consecCases) {
+    assert.equal(redactSensitive(tc.input, [], {}), tc.expected);
+  }
+
+  // 64KB 토처 페이로드 4종(중첩/미닫힘 큰따옴표 in 작은따옴표 + 64KB ;;;; 연속 구분자)
+  const torture64k = [
+    `{ 'Authorization': '${'"a'.repeat(32_000)}`,
+    `{ 'Authorization': '${'"'.repeat(65_000)}`,
+    `{ 'Authorization': '"${'a'.repeat(65_000)}`,
+    `Authorization: Digest qop=auth${';'.repeat(65_000)}response="deadbeef"`,
+  ];
+  for (const p of torture64k) {
+    redactSensitive(p.slice(0, 1_024), [], {}, 1_024);
+  }
+  const t0 = performance.now();
+  for (const p of torture64k) {
+    const out = redactSensitive(p, [], {}, 70_000);
+    assert.ok(out.length > 0);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(
+    elapsedMs < 1_500,
+    `64KB 중첩 따옴표·연속 구분자 토처 4종이 선형 시간 내에 완료되어야 한다(${elapsedMs.toFixed(1)}ms)`,
+  );
+
+  // R3 추가 케이스 2·3패스 멱등성 검증
+  const r3Stress = [
+    `{ 'Authorization': 'Digest username="alice", response="${SYNTH_DIGEST_RESPONSE}"' }`,
+    `{ 'appSecret': '{"nested":"SUPER_SECRET_VAL"}' }`,
+    `{ 'appSecret': 'my"secret' }`,
+    JSON.stringify({ headers: `Authorization: HMAC-SHA256 1700000000 ${SYNTH_BASIC_USER_SECRET}` }),
+    JSON.stringify({ headers: 'Authorization: ApiKey key_id_01 "super_secret_99999\\' }),
+    JSON.stringify({
+      wrapped: JSON.stringify({
+        detail: `Authorization: Digest qop=auth, response=${SYNTH_DIGEST_RESPONSE}, opaque=`,
+        nextField: 'keep-me',
+      }),
+    }),
+    JSON.stringify({ detail: 'api_key=SUPER_SECRET_TAIL\\' }),
+    `Authorization: Digest qop=auth;;response="${SYNTH_DIGEST_RESPONSE}"`,
+  ];
+  for (const raw of r3Stress) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p2, p1, `R3 2패스 멱등성 불일치: ${raw}`);
+    assert.equal(p3, p2, `R3 3패스 멱등성 불일치: ${raw}`);
+  }
+});

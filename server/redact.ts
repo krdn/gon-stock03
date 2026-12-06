@@ -100,7 +100,8 @@ const AUTH_SCHEME_PATTERN = '[A-Za-z][A-Za-z0-9_.+-]{0,31}';
 
 const PARAM_LIST_AUTH_SCHEMES =
   'AWS4-HMAC-SHA256|SCRAM-SHA-256|SCRAM-SHA-1|OAuth2\\.0|Signature|Digest|Mutual|OAuth|vapid|HOBA|Hawk|MAC';
-const MULTI_TOKEN_AUTH_SCHEMES = 'HMAC-SHA512|HMAC-SHA256|HMAC-SHA1|SharedKey|Api-Key|ApiKey';
+const MULTI_TOKEN_AUTH_SCHEMES =
+  'HMAC-SHA512|HMAC-SHA384|HMAC-SHA256|HMAC-SHA1|SharedKeyLite|SharedKey|Api-Key|ApiKey';
 const SINGLE_TOKEN_AUTH_SCHEMES = 'JWT\\+DPoP|Negotiate|Bearer|Basic|Token|DPoP|NTLM|Bot';
 const KNOWN_REPEATABLE_AUTH_SCHEMES = `(?:${PARAM_LIST_AUTH_SCHEMES}|${MULTI_TOKEN_AUTH_SCHEMES}|${SINGLE_TOKEN_AUTH_SCHEMES})`;
 
@@ -109,13 +110,15 @@ const ESCAPED_QUOTE_BODY_PATTERN =
   '(?:\\\\\\\\(?:\\\\\\\\|\\\\"|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])*';
 
 // 닫힌 외부 JSON 비이스케이프 '"'는 소비하지 않고(?="), 말미 리터럴 '\'(짝수 백슬래시 \\")는 \\\\(?=")로 소비하며
-// 라인/입력 말미 단독 '\'는 \r|\n|$에만 제한 소비한다.
-const ESCAPED_QUOTE_VALUE_PATTERN = `\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|\\\\?(?=\\r|\\n|$))`;
+// 라인/입력 말미(절단 경계 포함) 0~3개 잔여 백슬래시는 \r|\n|$에만 제한 소비한다.
+const ESCAPED_QUOTE_VALUE_PATTERN = `\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|(?:\\\\\\\\)?\\\\?(?=\\r|\\n|$))`;
 const DOUBLE_QUOTE_VALUE_PATTERN = `"(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])*(?:"|\\\\?(?=\\r|\\n|$))`;
 
-// 작은따옴표 분기 분리: 닫힌 문자열은 내부 '"' 허용(단 JSON 닫는 ", / "} / "] 경계 제외),
+// 작은따옴표 분기 분리: 닫힌 문자열은 외부 JSON 구분자(", / "} / "] / ":)가 아닌 여는 '"'에 대해
+// 균형 잡힌 "..." 쌍 또는 닫힌 "'" 직전 홀수 '"'를 단일 결정론 분기로 소비하고,
 // 미닫힘 문자열은 외부 JSON 닫는 '"' 직전에서 정지해 JSON.parse SyntaxError를 방지한다.
-const CLOSED_SINGLE_QUOTE_VALUE_PATTERN = `'(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|"(?![ \\t]*[,}\\]])|[^'"\\\\\\r\\n])*'`;
+const CLOSED_SINGLE_QUOTE_VALUE_PATTERN =
+  `'(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|"(?![ \\t]*[,}\\]:])(?:(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^"\\\\\\r\\n])*"|(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^'"\\\\\\r\\n])*(?='))|[^'"\\\\\\r\\n])*'`;
 const UNCLOSED_SINGLE_QUOTE_VALUE_PATTERN = `'(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^'"\\\\\\r\\n])*(?:(?=")|\\\\?(?=\\r|\\n|$))`;
 const SINGLE_QUOTE_VALUE_PATTERN = `(?:${CLOSED_SINGLE_QUOTE_VALUE_PATTERN}|${UNCLOSED_SINGLE_QUOTE_VALUE_PATTERN})`;
 
@@ -128,11 +131,12 @@ const SCHEME_START_BOUNDARY = '(?:\\b|(?<=(?<!\\\\)(?:\\\\\\\\)*\\\\[nrt]))';
 // 원자적 경계(?![A-Za-z0-9_.-]|[ \t]*=)로 ';key=' 앞 1글자 역추적을 원천 차단한다.
 const AUTH_PARAM_VALUE_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^=\\s,;"'{}\\]\\)\\r\\n\\\\][^,\\s;"'}\\]\\)\\r\\n\\\\]*(?:;[A-Za-z0-9_.-]+(?![A-Za-z0-9_.-]|[ \\t]*=))*)`;
 
-// 명시 파라미터 스킴(Digest/OAuth/AWS4 등)은 RFC 9110 §11.2 BWS('=' 양옆 공백), 빈 비인용 값(opaque=, / 말미 opaque=), ';' 구분자 지원
-// 외부 JSON 닫는 `"}` / `",` / `"]` 앞의 말미 빈 값(`opaque="}`)이 unclosed double-quote로 소비되지 않도록 먼저 판별한다.
-const EMPTY_PARAM_LOOKAHEAD = '(?=[ \\t]*(?:[,;\\r\\n]|"[ \\t]*(?:[,}\\]]|$)|$))';
+// 명시 파라미터 스킴(Digest/OAuth/AWS4 등)은 RFC 9110 §11.2 BWS('=' 양옆 공백), 빈 비인용 값(opaque=, / 말미 opaque=), 연속 구분자(;; / ,;) 지원
+// 단일·이중 직렬화 JSON 닫는 경계(`"}` / `\"` / `'` / `\r\n`) 앞 빈 값이 여는 인용부호로 소비되지 않도록 먼저 판별한다.
+const EMPTY_PARAM_LOOKAHEAD =
+  '(?=[ \\t]*(?:[,;\\r\\n]|\\\\[rnt]|\\\\"[ \\t]*(?:[,}\\]]|\\\\[rnt]|$)|"[ \\t]*(?:[,}\\]]|$)|\'[ \\t]*(?:[,;}\\]\\r\\n]|$)|$))';
 const BWS_AUTH_PARAM_PAIR_PATTERN = `[A-Za-z][A-Za-z0-9_.-]*[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})`;
-const BWS_AUTH_PARAM_LIST_PATTERN = `${BWS_AUTH_PARAM_PAIR_PATTERN}(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`;
+const BWS_AUTH_PARAM_LIST_PATTERN = `${BWS_AUTH_PARAM_PAIR_PATTERN}(?:[ \\t]*[,;][,; \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`;
 
 // 일반 커스텀 스킴은 Base64 패딩(`dXNlcjpzZWNyZXQ= status=401`) 오인 방지를 위해 '=' 뒤 공백 없는 엄격 파라미터만 허용
 const STRICT_AUTH_PARAM_PAIR_PATTERN = `[A-Za-z][A-Za-z0-9_.-]*=${AUTH_PARAM_VALUE_PATTERN}`;
@@ -140,8 +144,8 @@ const STRICT_AUTH_PARAM_LIST_PATTERN = `${STRICT_AUTH_PARAM_PAIR_PATTERN}(?:[ \\
 
 const AUTH_SINGLE_TOKEN_PATTERN = `(?:\\[REDACTED\\]|${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+)`;
 
-// 다중 토큰 스킴 추가 토큰: 인용 값 및 Base64 후행 패딩(={0,2}) 허용, key=val 로그 필드는 선행 lookahead로 보존
-const AUTH_MULTI_EXTRA_TOKEN_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|(?![A-Za-z][A-Za-z0-9_.-]*[ \\t]*=[^=\\s,;&}\\]\\)\\r\\n\\\\])[^\\s,;'"&}\\]\\)\\r\\n\\\\=]+={0,2})`;
+// 다중 토큰 스킴 추가 토큰: 인용 값 및 Base64 후행 패딩(={0,2}) 허용, key=val 로그 필드는 선행 lookahead로 보존(닫는 인용 경계는 값 시작에서 제외)
+const AUTH_MULTI_EXTRA_TOKEN_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|(?![A-Za-z][A-Za-z0-9_.-]*[ \\t]*=(?:[^=\\s,;'"&}\\]\\)\\r\\n\\\\]|"(?![ \\t]*(?:[,}\\]]|$))|'(?![ \\t]*(?:[,;}\\]\\r\\n]|$))))[^\\s,;'"&}\\]\\)\\r\\n\\\\=]+={0,2})`;
 const AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX = new RegExp(
   `([ \\t]+)(${AUTH_MULTI_EXTRA_TOKEN_PATTERN})`,
   'y',
@@ -161,7 +165,7 @@ const UNCLOSED_JSON_STRING_KV_REGEX = new RegExp(
 );
 
 const ESCAPED_JSON_STRING_KV_REGEX = new RegExp(
-  `\\\\"(${SENSITIVE_FIELD_PATTERN})\\\\"[ \\t]*:[ \\t]*\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|\\\\?(?=\\r|\\n|$))`,
+  `\\\\"(${SENSITIVE_FIELD_PATTERN})\\\\"[ \\t]*:[ \\t]*\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|(?:\\\\\\\\)?\\\\?(?=\\r|\\n|$))`,
   'gi',
 );
 
@@ -200,12 +204,12 @@ const AUTH_HEADER_CUSTOM_KV_REGEX = new RegExp(
 );
 
 const PLAIN_KV_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\[REDACTED\\]|\\\\"${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;'"&}\\])]+)`,
+  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\[REDACTED\\]|${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+(?:\\\\(?:"|\\\\)[^\\s,;'"&}\\]\\)\\r\\n\\\\]*)*)`,
   'gi',
 );
 
 const UNCLOSED_PLAIN_KV_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\\\"${ESCAPED_QUOTE_BODY_PATTERN}|"(?:\\\\.|[^"\\\\])*|'(?:\\\\.|[^'\\\\])*)\\\\?$`,
+  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})[ \\t]*[:=][ \\t]*(?:\\\\"${ESCAPED_QUOTE_BODY_PATTERN}|"(?:\\\\.|[^"\\\\])*|'(?:\\\\.|[^'\\\\])*)(?:\\\\\\\\)?\\\\?$`,
   'gi',
 );
 
@@ -229,19 +233,19 @@ const DIGEST_FIRST_PARAM_KEYS =
   'username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|userhash';
 
 const FREE_TEXT_DIGEST_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}Digest[ \\t]+(?:${DIGEST_FIRST_PARAM_KEYS})[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}Digest[ \\t]+(?:${DIGEST_FIRST_PARAM_KEYS})[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][,; \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
   'gi',
 );
 
 // RFC 5849 §3.5.1 표준: OAuth 뒤 선행 realm="..." 파라미터 허용
 const FREE_TEXT_OAUTH_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}OAuth[ \\t]+(?:realm[ \\t]*=[ \\t]*${AUTH_PARAM_VALUE_PATTERN}[ \\t]*[,;][ \\t]*)?oauth_[a-z0-9_]+[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}OAuth[ \\t]+(?:realm[ \\t]*=[ \\t]*${AUTH_PARAM_VALUE_PATTERN}[ \\t]*[,;][,; \\t]*)?oauth_[a-z0-9_]+[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][,; \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
   'gi',
 );
 
 // AWS4-HMAC-SHA256 파라미터 순서 무관(Credential/SignedHeaders/Signature 시작, 콜백에서 Credential=/Signature= 포함 검증)
 const FREE_TEXT_AWS4_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}AWS4-HMAC-SHA256[ \\t]+(?:Credential|SignedHeaders|Signature)[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][ \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}AWS4-HMAC-SHA256[ \\t]+(?:Credential|SignedHeaders|Signature)[ \\t]*=[ \\t]*(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:[ \\t]*[,;][,; \\t]*${BWS_AUTH_PARAM_PAIR_PATTERN})*`,
   'gi',
 );
 
