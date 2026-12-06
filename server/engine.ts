@@ -7,6 +7,29 @@ import { calcDemoFee, calcKrStockTax, MAX_ORDER_QTY, type OrderInputPayload, typ
 
 export const fee = calcDemoFee;
 
+/** 원장 내 정정 멱등 영수증 최대 보관 건수(메모리·SQLite 스냅샷 크기 상한). */
+export const MAX_DEMO_REVISE_RECEIPTS = 500;
+
+interface DemoOrderRevisionReceipt {
+  readonly requestId: string;
+  readonly orderId: string;
+  readonly qty: number;
+  readonly price: number;
+  readonly expectedRevisedAt?: string;
+  readonly revisedAt: string;
+}
+
+type TrackedDemoOrder = Order & {
+  /** 첫 정정 직전에 고정 보존하는 원 접수 수량(원주문 `requestId` 재시도 대조용). */
+  originalQty?: number;
+  /** 첫 정정 직전에 고정 보존하는 원 접수 지정가(원주문 `requestId` 재시도 대조용). */
+  originalPrice?: number;
+};
+
+type TrackedDemoState = State & {
+  demoReviseReceipts?: DemoOrderRevisionReceipt[];
+};
+
 export type DemoOrderErrorCode =
   | 'demo-order-not-found'
   | 'demo-order-not-pending'
@@ -43,12 +66,25 @@ export function placeOrder(state: State, input: OrderInputPayload, source = 'man
   const existing = state.orders.find(o => o.requestId === input.requestId);
   if (existing) {
     const existingOrderType: DemoOrderType = existing.orderType ?? 'LIMIT';
+    const trackedExisting: TrackedDemoOrder = existing;
+    const originalQty =
+      typeof trackedExisting.originalQty === 'number' &&
+      Number.isSafeInteger(trackedExisting.originalQty) &&
+      trackedExisting.originalQty > 0
+        ? trackedExisting.originalQty
+        : existing.qty;
+    const originalPrice =
+      typeof trackedExisting.originalPrice === 'number' &&
+      Number.isSafeInteger(trackedExisting.originalPrice) &&
+      trackedExisting.originalPrice > 0
+        ? trackedExisting.originalPrice
+        : existing.price;
     if (
       existing.code !== input.code ||
-      existing.qty !== input.qty ||
+      originalQty !== input.qty ||
       existing.side !== input.side ||
       existingOrderType !== effectiveOrderType ||
-      (effectiveOrderType === 'LIMIT' && existing.price !== input.price)
+      (effectiveOrderType === 'LIMIT' && originalPrice !== input.price)
     ) {
       throw new Error('동일 요청 ID로 다른 주문을 보낼 수 없습니다.');
     }
@@ -161,6 +197,32 @@ export function placeOrder(state: State, input: OrderInputPayload, source = 'man
  * 미체결 DEMO 지정가 주문의 수량·단가를 단일 트랜잭션 안에서 원자적으로 정정한다.
  */
 export function reviseOrder(state: State, input: OrderReviseInput): Order {
+  const trackedState: TrackedDemoState = state;
+  if (input.requestId !== undefined) {
+    const receipts = Array.isArray(trackedState.demoReviseReceipts)
+      ? trackedState.demoReviseReceipts
+      : [];
+    const receipt = receipts.find(r => r && typeof r === 'object' && r.requestId === input.requestId);
+    if (receipt) {
+      if (
+        receipt.orderId !== input.id ||
+        receipt.qty !== input.qty ||
+        receipt.price !== input.price ||
+        receipt.expectedRevisedAt !== input.expectedRevisedAt
+      ) {
+        throw new DemoOrderError(
+          400,
+          'demo-order-invalid',
+          '동일 요청 ID로 다른 정정 요청을 보낼 수 없습니다.',
+        );
+      }
+      const matchedOrder = state.orders.find(o => o.id === receipt.orderId);
+      if (!matchedOrder) {
+        throw new DemoOrderError(404, 'demo-order-not-found', '정정할 데모 주문을 찾지 못했습니다.');
+      }
+      return matchedOrder;
+    }
+  }
   const target = state.orders.find(o => o.id === input.id);
   if (!target) {
     throw new DemoOrderError(404, 'demo-order-not-found', '정정할 데모 주문을 찾지 못했습니다.');
@@ -222,12 +284,33 @@ export function reviseOrder(state: State, input: OrderReviseInput): Order {
   }
   const prevQty = target.qty;
   const prevPrice = target.price;
+  const trackedTarget: TrackedDemoOrder = target;
+  if (trackedTarget.originalQty === undefined) {
+    trackedTarget.originalQty = prevQty;
+  }
+  if (trackedTarget.originalPrice === undefined) {
+    trackedTarget.originalPrice = prevPrice;
+  }
   const prevTokenMs = Date.parse(currentRevisionToken);
   const nowMs = Date.now();
   const nowIso = new Date(Number.isFinite(prevTokenMs) && nowMs <= prevTokenMs ? prevTokenMs + 1 : nowMs).toISOString();
   target.qty = input.qty;
   target.price = input.price;
   target.revisedAt = nowIso;
+  if (input.requestId !== undefined) {
+    const nextReceipts = Array.isArray(trackedState.demoReviseReceipts)
+      ? trackedState.demoReviseReceipts.slice(0, MAX_DEMO_REVISE_RECEIPTS - 1)
+      : [];
+    nextReceipts.unshift({
+      requestId: input.requestId,
+      orderId: target.id,
+      qty: input.qty,
+      price: input.price,
+      ...(input.expectedRevisedAt !== undefined ? { expectedRevisedAt: input.expectedRevisedAt } : {}),
+      revisedAt: nowIso,
+    });
+    trackedState.demoReviseReceipts = nextReceipts;
+  }
   record(
     state,
     '데모 주문 정정',
@@ -261,7 +344,9 @@ export function advanceTick(state: State) {
     const tax = order.side === 'sell' ? calcKrStockTax(amount, instrument.market) : 0;
     let position = state.positions.find(p => p.code === order.code);
     if (order.side === 'buy') {
-      state.cash -= amount + cost;
+      const nextCash = state.cash - amount - cost;
+      if (!Number.isFinite(nextCash) || nextCash < 0) throw new Error('체결 후 현금이 부족합니다.');
+      state.cash = nextCash;
       if (!position) { position = { code: order.code, qty: 0, average: 0 }; state.positions.push(position); }
       position.average = (position.qty * position.average + amount) / (position.qty + order.qty);
       position.qty += order.qty;

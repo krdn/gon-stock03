@@ -1,0 +1,570 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { initialState } from '../shared/fixtures.ts';
+import { equity } from '../shared/model.ts';
+import {
+  calcDemoFee as contractCalcDemoFee,
+  limitOrderInput,
+  orderInput,
+  stateSnapshotSchema,
+} from '../shared/contracts.ts';
+import {
+  advanceTick,
+  DemoOrderError,
+  MAX_DEMO_REVISE_RECEIPTS,
+  placeOrder,
+  reviseOrder,
+} from '../server/engine.ts';
+import { KisClient, koreaDate } from '../server/kis.ts';
+import { makeServer } from '../server/http.ts';
+import { Store } from '../server/store.ts';
+import { startTestServer } from './test-server.ts';
+import {
+  calcDemoFee as dashboardCalcDemoFee,
+  computeDemoRiskMetrics,
+} from '../src/pages/dashboard-helpers.ts';
+
+test('항목 1: 지정가 주문 정정 후 원주문 requestId·원본 본문 재시도는 기존 주문을 안전 반환하고 다른 본문은 400 거부한다', async () => {
+  const state = initialState();
+  const reqId = randomUUID();
+  const originalPayload = {
+    code: '005930',
+    side: 'buy' as const,
+    qty: 2,
+    price: 70_000,
+    requestId: reqId,
+  };
+
+  const placed = placeOrder(state, originalPayload);
+  reviseOrder(state, { id: placed.id, qty: 3, price: 71_000 });
+  reviseOrder(state, { id: placed.id, qty: 4, price: 71_500 });
+
+  // 정정이 2회 누적된 뒤에도 원래 POST /api/orders 본문 재시도는 400 충돌 없이 기존 주문을 반환한다.
+  const retried = placeOrder(state, originalPayload);
+  assert.equal(retried.id, placed.id);
+  assert.equal(retried.qty, 4);
+  assert.equal(retried.price, 71_500);
+  assert.equal(state.orders.length, 1);
+
+  // LIMIT 명시 여부가 달라져도 동일 의도로 처리한다.
+  const retriedExplicitLimit = placeOrder(state, { ...originalPayload, orderType: 'LIMIT' });
+  assert.equal(retriedExplicitLimit.id, placed.id);
+
+  // 다른 본문(수량/가격/정정된 본문/방향/종목/시장가 전환)은 반드시 충돌 거부한다.
+  assert.throws(() => placeOrder(state, { ...originalPayload, qty: 5 }), /동일 요청/);
+  assert.throws(() => placeOrder(state, { ...originalPayload, price: 70_500 }), /동일 요청/);
+  assert.throws(() => placeOrder(state, { ...originalPayload, qty: 4, price: 71_500 }), /동일 요청/);
+  assert.throws(() => placeOrder(state, { ...originalPayload, side: 'sell' }), /동일 요청/);
+  assert.throws(() => placeOrder(state, { ...originalPayload, code: '069500' }), /동일 요청/);
+  assert.throws(
+    () => placeOrder(state, { code: '005930', side: 'buy', qty: 2, orderType: 'MARKET', requestId: reqId }),
+    /동일 요청/,
+  );
+
+  // HTTP + SQLite 재기동 경계에서도 원 접수 스냅샷이 유지되고 schema_version === 1을 보존한다.
+  const dir = mkdtempSync(join(tmpdir(), 'issue312-place-retry-'));
+  const dbPath = join(dir, 'workspace.sqlite');
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  const httpReqId = randomUUID();
+  let store = new Store(dbPath);
+  let srv = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+  try {
+    const createRes = await fetch(`${srv.url}/api/orders`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930', side: 'buy', qty: 2, price: 70_000, requestId: httpReqId }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = (await createRes.json()).order;
+
+    const revRes = await fetch(`${srv.url}/api/orders/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: created.id, qty: 3, price: 71_000 }),
+    });
+    assert.equal(revRes.status, 200);
+  } finally {
+    await srv.close();
+    store.close();
+  }
+
+  // 서버 재기동 후 원주문 재전송 → 200 동일 주문 반환, 변경 본문 → 400 거부
+  store = new Store(dbPath);
+  srv = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+  try {
+    const retryRes = await fetch(`${srv.url}/api/orders`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930', side: 'buy', qty: 2, price: 70_000, requestId: httpReqId }),
+    });
+    assert.equal(retryRes.status, 200);
+    const retryBody = await retryRes.json();
+    assert.equal(retryBody.order.qty, 3);
+    assert.equal(retryBody.order.price, 71_000);
+
+    const conflictRes = await fetch(`${srv.url}/api/orders`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930', side: 'buy', qty: 9, price: 70_000, requestId: httpReqId }),
+    });
+    assert.equal(conflictRes.status, 400);
+
+    const snap = stateSnapshotSchema.parse(await (await fetch(`${srv.url}/api/state`)).json());
+    assert.equal(snap.orders.length, 1);
+  } finally {
+    await srv.close();
+    store.close();
+  }
+
+  const checkDb = new DatabaseSync(dbPath);
+  const versionRow = checkDb.prepare('SELECT schema_version FROM workspace WHERE id=1').get() as { schema_version: number };
+  assert.equal(versionRow.schema_version, 1);
+  checkDb.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('항목 2: orderReviseInput.requestId 멱등 재시도, 충돌 fail-closed, 실패 비기록, 크기 상한 및 하위호환을 검증한다', async () => {
+  const state = initialState();
+  const orderA = placeOrder(state, { code: '005930', side: 'buy', qty: 2, price: 70_000, requestId: randomUUID() });
+  const orderB = placeOrder(state, { code: '069500', side: 'buy', qty: 1, price: 35_000, requestId: randomUUID() });
+  const revReqId = randomUUID();
+
+  const first = reviseOrder(state, {
+    id: orderA.id,
+    qty: 3,
+    price: 71_000,
+    expectedRevisedAt: orderA.createdAt,
+    requestId: revReqId,
+  });
+  const firstToken = first.revisedAt;
+  const reviseEventCountAfterFirst = state.events.filter(e => e.title === '데모 주문 정정').length;
+  assert.equal(reviseEventCountAfterFirst, 1);
+
+  // 동일 requestId·동일 본문 재시도는 409/400 대신 멱등 응답을 반환하고 이벤트를 중복 기록하지 않는다.
+  const idempotent = reviseOrder(state, {
+    id: orderA.id,
+    qty: 3,
+    price: 71_000,
+    expectedRevisedAt: orderA.createdAt,
+    requestId: revReqId,
+  });
+  assert.equal(idempotent.id, orderA.id);
+  assert.equal(idempotent.qty, 3);
+  assert.equal(idempotent.price, 71_000);
+  assert.equal(idempotent.revisedAt, firstToken);
+  assert.equal(state.events.filter(e => e.title === '데모 주문 정정').length, 1);
+
+  // 긴급정지 이후에도 이미 커밋된 정정의 동일 requestId 재시도는 멱등 반환한다.
+  state.risk.halted = true;
+  const afterHaltRetry = reviseOrder(state, {
+    id: orderA.id,
+    qty: 3,
+    price: 71_000,
+    expectedRevisedAt: orderA.createdAt,
+    requestId: revReqId,
+  });
+  assert.equal(afterHaltRetry.id, orderA.id);
+
+  // 실패한 정정 시도의 requestId는 영수증으로 기록되지 않으므로 해제 후 정상 실행할 수 있다.
+  const blockedReqId = randomUUID();
+  assert.throws(
+    () => reviseOrder(state, { id: orderA.id, qty: 4, price: 71_500, expectedRevisedAt: firstToken, requestId: blockedReqId }),
+    (err: unknown) => err instanceof DemoOrderError && err.status === 400,
+  );
+  state.risk.halted = false;
+  const recovered = reviseOrder(state, {
+    id: orderA.id,
+    qty: 4,
+    price: 71_500,
+    expectedRevisedAt: firstToken,
+    requestId: blockedReqId,
+  });
+  assert.equal(recovered.qty, 4);
+  assert.equal(recovered.price, 71_500);
+
+  // 동일 requestId로 다른 본문·다른 주문ID·다른 expectedRevisedAt 재전송 시 fail-closed(400) 거부한다.
+  for (const conflicting of [
+    { id: orderA.id, qty: 5, price: 71_000, expectedRevisedAt: orderA.createdAt, requestId: revReqId },
+    { id: orderA.id, qty: 3, price: 72_000, expectedRevisedAt: orderA.createdAt, requestId: revReqId },
+    { id: orderA.id, qty: 3, price: 71_000, requestId: revReqId },
+    { id: orderB.id, qty: 3, price: 71_000, expectedRevisedAt: orderA.createdAt, requestId: revReqId },
+    { id: 'nonexistent-order', qty: 3, price: 71_000, expectedRevisedAt: orderA.createdAt, requestId: revReqId },
+  ]) {
+    assert.throws(
+      () => reviseOrder(state, conflicting),
+      (err: unknown) => err instanceof DemoOrderError && err.status === 400 && err.code === 'demo-order-invalid' && /동일 요청 ID/.test(err.message),
+    );
+  }
+
+  // requestId 생략 시 기존 동작(무변이 400 · 구 토큰 409)이 하위호환 유지된다.
+  assert.throws(
+    () => reviseOrder(state, { id: orderA.id, qty: 4, price: 71_500 }),
+    (err: unknown) => err instanceof DemoOrderError && err.status === 400 && /동일/.test(err.message),
+  );
+  assert.throws(
+    () => reviseOrder(state, { id: orderA.id, qty: 5, price: 71_500, expectedRevisedAt: orderA.createdAt }),
+    (err: unknown) => err instanceof DemoOrderError && err.status === 409 && err.code === 'demo-order-revision-conflict',
+  );
+
+  // 정정 영수증 보관 크기 상한(MAX_DEMO_REVISE_RECEIPTS) 검증
+  const capState = initialState();
+  const capOrder = placeOrder(capState, { code: '005930', side: 'buy', qty: 1, price: 50_000, requestId: randomUUID() });
+  const oldestReqId = randomUUID();
+  reviseOrder(capState, { id: capOrder.id, qty: 1, price: 50_100, requestId: oldestReqId });
+  for (let i = 0; i < MAX_DEMO_REVISE_RECEIPTS; i++) {
+    reviseOrder(capState, { id: capOrder.id, qty: 1, price: 50_200 + (i % 2) * 100, requestId: randomUUID() });
+  }
+  const receipts = (capState as typeof capState & { demoReviseReceipts?: unknown[] }).demoReviseReceipts;
+  assert.ok(Array.isArray(receipts));
+  assert.equal(receipts.length, MAX_DEMO_REVISE_RECEIPTS);
+  assert.ok(!receipts.some(r => (r as { requestId?: string }).requestId === oldestReqId));
+
+  // HTTP /api/orders/revise 멱등 재시도 + 충돌 400 + SQLite 영속성 검증
+  const store = new Store(':memory:');
+  const { url, close } = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  try {
+    const created = (await (await fetch(`${url}/api/orders`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 70_000, requestId: randomUUID() }),
+    })).json()).order;
+
+    const httpRevId = randomUUID();
+    const payload = { id: created.id, qty: 2, price: 71_000, expectedRevisedAt: created.createdAt, requestId: httpRevId };
+    const r1 = await fetch(`${url}/api/orders/revise`, { method: 'POST', headers, body: JSON.stringify(payload) });
+    assert.equal(r1.status, 200);
+    const b1 = await r1.json();
+
+    const r2 = await fetch(`${url}/api/orders/revise`, { method: 'POST', headers, body: JSON.stringify(payload) });
+    assert.equal(r2.status, 200);
+    const b2 = await r2.json();
+    assert.equal(b2.order.revisedAt, b1.order.revisedAt);
+    assert.equal(b2.order.qty, 2);
+    assert.equal(b2.order.price, 71_000);
+
+    const rConflict = await fetch(`${url}/api/orders/revise`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...payload, qty: 3 }),
+    });
+    assert.equal(rConflict.status, 400);
+    assert.equal((await rConflict.json()).code, 'demo-order-invalid');
+  } finally {
+    await close();
+    store.close();
+  }
+});
+
+test('항목 3: t.mock.timers로 동일 ms 연속 정정 시 단조 토큰 증가와 구 토큰 409 거부를 결정적으로 검증한다', (t) => {
+  const fixedMs = Date.parse('2026-12-06T01:00:00.000Z');
+  t.mock.timers.enable({ apis: ['Date'], now: fixedMs });
+  try {
+    const state = initialState();
+    const order = placeOrder(state, { code: '005930', side: 'buy', qty: 1, price: 70_000, requestId: randomUUID() });
+    assert.equal(order.createdAt, '2026-12-06T01:00:00.000Z');
+
+    // 같은 ms에서 1차 정정: nowMs === prevTokenMs -> +1ms 단조 증가
+    const r1 = reviseOrder(state, { id: order.id, qty: 2, price: 70_500, expectedRevisedAt: order.createdAt });
+    assert.equal(r1.revisedAt, '2026-12-06T01:00:00.001Z');
+
+    // 구 토큰(createdAt)은 즉시 409 충돌
+    assert.throws(
+      () => reviseOrder(state, { id: order.id, qty: 3, price: 71_000, expectedRevisedAt: order.createdAt }),
+      (err: unknown) => err instanceof DemoOrderError && err.status === 409 && err.code === 'demo-order-revision-conflict',
+    );
+
+    // 같은 ms에서 2차 정정: nowMs < prevTokenMs -> prevTokenMs + 1ms 단조 증가
+    const r2 = reviseOrder(state, { id: order.id, qty: 3, price: 71_000, expectedRevisedAt: r1.revisedAt });
+    assert.equal(r2.revisedAt, '2026-12-06T01:00:00.002Z');
+
+    // 1차 정정 토큰(001Z)도 즉시 409 충돌
+    assert.throws(
+      () => reviseOrder(state, { id: order.id, qty: 4, price: 71_500, expectedRevisedAt: '2026-12-06T01:00:00.001Z' }),
+      (err: unknown) => err instanceof DemoOrderError && err.status === 409 && err.code === 'demo-order-revision-conflict',
+    );
+
+    // 최신 토큰(002Z)으로 3차 정정 성공 -> 003Z
+    const r3 = reviseOrder(state, { id: order.id, qty: 4, price: 71_500, expectedRevisedAt: r2.revisedAt });
+    assert.equal(r3.revisedAt, '2026-12-06T01:00:00.003Z');
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('항목 5: /api/kis/orderbook·/api/kis/intraday 업스트림 계약 오류(contract)는 400 대신 502로 응답하고 민감정보를 노출하지 않는다', async () => {
+  const store = new Store(':memory:');
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret-312', account: '12345678', product: '01' },
+    async url => {
+      const u = String(url);
+      if (u.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token-312', expires_in: 86400 });
+      if (u.includes('inquire-asking-price-exp-ccn')) {
+        return Response.json({ rt_cd: '0', output1: { invalid: 'fixture-secret-312' } });
+      }
+      if (u.includes('inquire-time-itemchartprice')) {
+        return Response.json({ rt_cd: '0', output2: 'malformed-fixture-token-312' });
+      }
+      return Response.json({ rt_cd: '0' });
+    },
+    0,
+  );
+  const { url, close } = await startTestServer(store, kis);
+  try {
+    const obRes = await fetch(`${url}/api/kis/orderbook`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930' }),
+    });
+    assert.equal(obRes.status, 502);
+    const obText = await obRes.text();
+    const obJson = JSON.parse(obText);
+    assert.equal(obJson.code, 'kis-contract');
+    assert.ok(!obText.includes('fixture-secret-312'));
+    assert.ok(!obText.includes('fixture-token-312'));
+
+    const intraRes = await fetch(`${url}/api/kis/intraday`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: '005930' }),
+    });
+    assert.equal(intraRes.status, 502);
+    const intraText = await intraRes.text();
+    const intraJson = JSON.parse(intraText);
+    assert.equal(intraJson.code, 'kis-contract');
+    assert.ok(!intraText.includes('fixture-secret-312'));
+    assert.ok(!intraText.includes('fixture-token-312'));
+  } finally {
+    await close();
+    store.close();
+  }
+});
+
+test('항목 6: server.close는 유휴 keep-alive 소켓을 즉시 정리하고 진행 중인 활성 요청은 완료까지 보호한다', async () => {
+  // 1) 유휴 keep-alive 소켓 즉시 정리
+  {
+    const store = new Store(':memory:');
+    const kis = new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0);
+    const server = makeServer(store, kis, [0]);
+    const agent = new HttpAgent({ keepAlive: true, keepAliveMsecs: 30_000 });
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
+      });
+
+      const statusCode = await new Promise<number | undefined>((resolve, reject) => {
+        const req = httpRequest(
+          `http://127.0.0.1:${port}/api/state`,
+          { method: 'GET', agent, headers: { Connection: 'keep-alive' } },
+          res => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(statusCode, 200);
+
+      const t0 = Date.now();
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+      const elapsedMs = Date.now() - t0;
+      assert.ok(elapsedMs < 1_500, `유휴 keep-alive 소켓이 즉시 정리되어야 합니다 (경과: ${elapsedMs}ms)`);
+    } finally {
+      agent.destroy();
+      store.close();
+    }
+  }
+
+  // 2) 진행 중인 활성 요청 보호 후 종료 완료
+  {
+    const store = new Store(':memory:');
+    let releaseInFlight!: () => void;
+    let inFlightEntered!: () => void;
+    const inFlightGate = new Promise<void>(resolve => { releaseInFlight = resolve; });
+    const enteredPromise = new Promise<void>(resolve => { inFlightEntered = resolve; });
+    const kis = new KisClient(
+      { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+      async url => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+        if (u.includes('inquire-asking-price-exp-ccn')) {
+          inFlightEntered();
+          await inFlightGate;
+          return Response.json({
+            rt_cd: '0',
+            output1: { askp1: '72900', askp_rsqn1: '10', bidp1: '72800', bidp_rsqn1: '20', total_askp_rsqn: '10', total_bidp_rsqn: '20', aspr_acpt_hour: '100000' },
+          });
+        }
+        return Response.json({ rt_cd: '0' });
+      },
+      0,
+    );
+    const server = makeServer(store, kis, [0]);
+    const agent = new HttpAgent({ keepAlive: true, keepAliveMsecs: 30_000 });
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
+      });
+
+      const responsePromise = new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+        const req = httpRequest(
+          `http://127.0.0.1:${port}/api/kis/orderbook`,
+          {
+            method: 'POST',
+            agent,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Workbench': 'local',
+              Connection: 'keep-alive',
+            },
+          },
+          res => {
+            const chunks: Buffer[] = [];
+            res.on('data', chunk => chunks.push(chunk));
+            res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+          },
+        );
+        req.on('error', reject);
+        req.end(JSON.stringify({ code: '005930' }));
+      });
+
+      await enteredPromise;
+
+      let closed = false;
+      const closePromise = new Promise<void>((resolve, reject) => {
+        server.close(err => {
+          closed = true;
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+
+      // 활성 요청이 진행 중일 때는 server.close가 소켓을 끊지 않고 대기해야 한다.
+      await new Promise(resolve => setTimeout(resolve, 40));
+      assert.equal(closed, false, '활성 요청 진행 중에는 server.close가 조기 완료되지 않아야 합니다');
+
+      releaseInFlight();
+      const response = await responsePromise;
+      assert.equal(response.status, 200);
+      assert.equal(JSON.parse(response.body).code, '005930');
+
+      await closePromise;
+      assert.equal(closed, true);
+    } finally {
+      agent.destroy();
+      store.close();
+    }
+  }
+
+  // 3) 미기동(non-listening) 서버에서 server.close 호출 시 정상 콜백 반환
+  {
+    const store = new Store(':memory:');
+    const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0), [0]);
+    try {
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test('항목 7: orderInput.pick 몽키패치가 제거되고 limitOrderInput을 직접 참조할 수 있다', () => {
+  assert.equal('pick' in orderInput, false);
+  const picked = limitOrderInput.pick({ requestId: true, qty: true });
+  const reqId = randomUUID();
+  assert.deepEqual(picked.parse({ requestId: reqId, qty: 3 }), { requestId: reqId, qty: 3 });
+  assert.equal(picked.safeParse({ requestId: 'not-a-uuid', qty: 3 }).success, false);
+  assert.equal(picked.safeParse({ requestId: reqId, qty: 0 }).success, false);
+  assert.equal(picked.safeParse({ requestId: reqId, qty: 3, extra: true }).success, false);
+});
+
+test('항목 8A: advanceTick 매수 체결도 매도와 대칭적으로 nextCash < 0 / 비유한 상태를 가드한다', () => {
+  const state = initialState();
+  const order = placeOrder(state, { code: '005930', side: 'buy', qty: 1, price: 90_000, requestId: randomUUID() });
+  const beforeQty = state.positions.find(p => p.code === '005930')!.qty;
+  // 비정상 현금 잠식 상태 유도: 매수 체결 대금 + 수수료보다 보유 현금이 부족
+  state.cash = 1_000;
+  assert.throws(() => advanceTick(state), /체결 후 현금이 부족/);
+  assert.equal(state.cash, 1_000);
+  assert.equal(state.positions.find(p => p.code === '005930')!.qty, beforeQty);
+  assert.equal(order.status, 'pending');
+});
+
+test('항목 8B: intraday 캐시 적중 시 intradayCloseHours의 LRU 순위도 함께 갱신되어 100종목 경계에서 불필요한 미스가 발생하지 않는다', async () => {
+  const today = koreaDate();
+  const callsByCode = new Map<string, number>();
+  const kis = new KisClient(
+    { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+    async url => {
+      const u = new URL(String(url));
+      if (u.pathname.endsWith('/tokenP')) {
+        return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+      }
+      const code = u.searchParams.get('FID_INPUT_ISCD') ?? '';
+      callsByCode.set(code, (callsByCode.get(code) ?? 0) + 1);
+      return Response.json({
+        rt_cd: '0',
+        output2: [{
+          stck_bsop_date: today,
+          stck_cntg_hour: '090000',
+          stck_oprc: '70000',
+          stck_hgpr: '70500',
+          stck_lwpr: '69500',
+          stck_prpr: '70200',
+          cntg_vol: '100',
+        }],
+      });
+    },
+    0,
+  );
+
+  const codeOf = (n: number) => String(100000 + n);
+  // 1) 100개 종목으로 캐시 상한(MAX_SYMBOL_CACHE_ENTRIES=100)을 채운다.
+  for (let i = 1; i <= 100; i++) {
+    await kis.intraday(codeOf(i));
+  }
+  assert.equal(callsByCode.get(codeOf(1)), 1);
+
+  // 2) 가장 오래된 1번 종목을 캐시 적중시켜 intradayCache·intradayCloseHours 양쪽 LRU 순위를 최신으로 갱신한다.
+  await kis.intraday(codeOf(1));
+  assert.equal(callsByCode.get(codeOf(1)), 1);
+
+  // 3) 101번째 종목을 추가해 2번 종목이 퇴출되더라도 1번 종목은 양쪽 캐시에 모두 보존된다.
+  await kis.intraday(codeOf(101));
+  assert.equal(callsByCode.get(codeOf(101)), 1);
+
+  // 4) 1번 종목 재조회 시 스퓨리어스 캐시 미스 없이 기존 캐시 적중(호출 수 1 유지)이어야 한다.
+  await kis.intraday(codeOf(1));
+  assert.equal(callsByCode.get(codeOf(1)), 1, 'intradayCloseHours LRU 갱신 누락으로 인한 스퓨리어스 미스가 없어야 합니다');
+});
+
+test('항목 10: dashboard-helpers.ts calcDemoFee는 shared/contracts.ts 단일 구현과 동일 참조이며 경계값이 일치한다', () => {
+  assert.equal(dashboardCalcDemoFee, contractCalcDemoFee);
+  for (const amount of [0, -500, Number.NaN, 1, 20_000, 20_001, 72_800, 145_600, 700_000]) {
+    assert.equal(dashboardCalcDemoFee(amount), contractCalcDemoFee(amount));
+  }
+  const state = initialState();
+  state.cash = 1_000_000;
+  state.startingEquity = equity(state);
+  placeOrder(state, { code: '005930', side: 'buy', qty: 2, price: 72_800, requestId: randomUUID() });
+  const metrics = computeDemoRiskMetrics(true, state);
+  const expectedReserved = 2 * 72_800 + contractCalcDemoFee(2 * 72_800);
+  assert.equal(metrics.pendingBuyReserved, expectedReserved);
+  assert.equal(metrics.availableCash, 1_000_000 - expectedReserved);
+});

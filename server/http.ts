@@ -1264,9 +1264,11 @@ export function makeServer(
         if (error instanceof KisFailure) {
           const status = error.kind === 'rate-limit'
             ? (error instanceof KisNotSent ? 503 : 429)
-            : error.kind === 'network' || error.kind === 'upstream'
-              ? 503
-              : 400;
+            : error.kind === 'contract'
+              ? 502
+              : error.kind === 'network' || error.kind === 'upstream'
+                ? 503
+                : 400;
           json(res, status, { error: error.message, code: `kis-${error.kind}` });
           return;
         }
@@ -1357,6 +1359,11 @@ export function makeServer(
         }, 60000)
       : undefined;
   scheduler?.unref();
+  /**
+   * 연결 소켓별 현재 처리 중인 HTTP 요청 수(`0` = 유휴 keep-alive, `>= 1` = 활성 요청 진행 중).
+   * 종료 시 유휴 keep-alive 소켓은 즉시 정리해 `server.close` 지연을 막고,
+   * 진행 중인 활성 요청 소켓은 응답 `close` 직후까지 보호한다.
+   */
   const sockets = new Map<import('node:net').Socket, number>();
   server.on('connection', socket => {
     sockets.set(socket, 0);
@@ -1369,6 +1376,7 @@ export function makeServer(
       const remaining = (sockets.get(socket) ?? 1) - 1;
       if (remaining <= 0) {
         sockets.set(socket, 0);
+        // 수신 중단(`server.close`) 이후 마지막 활성 응답을 마친 소켓만 즉시 닫아 드레인을 마무리한다.
         if (!server.listening) socket.destroy();
       } else {
         sockets.set(socket, remaining);
@@ -1630,6 +1638,11 @@ export function makeServer(
     };
   };
 
+  /**
+   * `server.close` 유휴 keep-alive 소켓 정리 패치:
+   * - `active <= 0`인 유휴 소켓만 즉시 파괴하고, 활성 요청이 진행 중인 소켓(`active > 0`)은 보존한다.
+   * - `rawClose`로 수신을 중단한 뒤 `shutdownGracefully`를 실행해 인플라이트 작업·배타 Lease를 안전하게 정리한다.
+   */
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
     const wasListening = server.listening;

@@ -165,6 +165,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
   const [intradayError, setIntradayError] = useState('');
   const [intradayRefresh, setIntradayRefresh] = useState(0);
   const intradayGenRef = useRef(0);
+  const intradayCompletedKeyRef = useRef('');
   const [visible, setVisible] = useState(document.visibilityState === 'visible');
 
   useEffect(() => {
@@ -175,6 +176,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
 
   useEffect(() => {
     setReading(false);
+    setOrderbookLoading(false);
     if (!validCode || !available || !visible) return;
     const controller = new AbortController();
     let orderbookController: AbortController | null = null;
@@ -252,13 +254,25 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
       controller.abort();
       orderbookController?.abort();
       orderbookGenRef.current += 1;
+      // 비행 중 호가 요청이 cleanup으로 중단된 뒤 직후 시세 재조회가 실패하더라도 로딩 상태가 잔존하지 않도록 즉시 정리한다.
+      setOrderbookLoading(false);
       clearTimeout(timer);
     };
   }, [code, validCode, available, visible, refresh]);
 
   // 당일 분봉은 사용자가 '당일 분봉' 탭을 명시적으로 활성화한 상태에서 호가 조회 완료 후 직렬 호출한다.
   useEffect(() => {
-    if (chartRange !== 'intraday' || !validCode || !available || !visible || orderbookCycle === 0 || orderbookLoading) {
+    if (chartRange !== 'intraday' || !validCode || !available || !visible) {
+      intradayCompletedKeyRef.current = '';
+      setIntradayLoading(false);
+      return;
+    }
+    if (orderbookCycle === 0 || orderbookLoading) {
+      setIntradayLoading(false);
+      return;
+    }
+    const intradayTriggerKey = `${code}|${orderbookCycle}|${intradayRefresh}`;
+    if (intradayCompletedKeyRef.current === intradayTriggerKey) {
       setIntradayLoading(false);
       return;
     }
@@ -300,6 +314,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
         );
       } finally {
         if (!controller.signal.aborted && gen === intradayGenRef.current) {
+          intradayCompletedKeyRef.current = intradayTriggerKey;
           setIntradayLoading(false);
         }
       }
@@ -307,6 +322,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
     return () => {
       controller.abort();
       intradayGenRef.current += 1;
+      setIntradayLoading(false);
     };
   }, [chartRange, code, validCode, available, visible, orderbookCycle, orderbookLoading, intradayRefresh]);
 
