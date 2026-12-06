@@ -117,18 +117,18 @@ const HWS_PLUS = `(?:[ \\t]|${ESCAPED_TAB_PATTERN})+`;
 const ESCAPED_QUOTE_BODY_PATTERN =
   '(?:\\\\\\\\(?:\\\\\\\\|\\\\"|[^"\\\\\\r\\n])|\\\\[^"\\\\\\r\\n]|[^"\\\\\\r\\n])*';
 
-// 여는 따옴표가 외부 JSON/컨테이너 닫는 구분자(", / "} / "] / ": / $)일 때는 여는 값으로 취급하지 않는다(C-M2).
+// 여는 따옴표가 외부 JSON/컨테이너 닫는 구분자(", / "} / "] / ": / \n} / $)일 때는 여는 값으로 취급하지 않는다(C-M2·R5-M2).
 // 닫힌 외부 JSON 비이스케이프 '"'는 소비하지 않고(?="), 말미 리터럴 '\'(짝수 백슬래시 \\")는 \\\\(?=")로 소비하며
 // 라인/입력 말미(절단 경계 포함) 0~3개 잔여 백슬래시는 \r|\n|$에만 제한 소비한다.
-const ESCAPED_QUOTE_VALUE_PATTERN = `\\\\"(?![ \\t]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|(?:\\\\\\\\)?\\\\?(?=\\r|\\n|$))`;
-const DOUBLE_QUOTE_VALUE_PATTERN = `"(?![ \\t]*(?:[,}\\]:]|$))(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])*(?:"|\\\\?(?=\\r|\\n|$))`;
+const ESCAPED_QUOTE_VALUE_PATTERN = `\\\\"(?![ \\t\\r\\n]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|(?:\\\\\\\\)?\\\\?(?=\\r|\\n|$))`;
+const DOUBLE_QUOTE_VALUE_PATTERN = `"(?![ \\t\\r\\n]*(?:[,}\\]:]|$))(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])*(?:"|\\\\?(?=\\r|\\n|$))`;
 
 // 작은따옴표 분기 분리: 닫힌 문자열은 외부 JSON 구분자(", / "} / "] / ":)가 아닌 여는 '"'에 대해
 // 균형 잡힌 "..." 쌍 또는 닫힌 "'" 직전 홀수 '"'를 단일 결정론 분기로 소비하고,
 // 미닫힘 문자열은 외부 JSON 닫는 '"' 직전에서 정지해 JSON.parse SyntaxError를 방지한다.
 const CLOSED_SINGLE_QUOTE_VALUE_PATTERN =
-  `'(?![ \\t]*(?:[,;}\\]:\\r\\n]|$))(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|"(?![ \\t]*[,}\\]:])(?:(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^"\\\\\\r\\n])*"|(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^'"\\\\\\r\\n])*(?='))|[^'"\\\\\\r\\n])*'`;
-const UNCLOSED_SINGLE_QUOTE_VALUE_PATTERN = `'(?![ \\t]*(?:[,;}\\]:\\r\\n]|$))(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^'"\\\\\\r\\n])*(?:(?=")|\\\\?(?=\\r|\\n|$))`;
+  `'(?![ \\t\\r\\n]*(?:[,;}\\]:]|$))(?![ \\t]*[\\r\\n])(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|"(?![ \\t\\r\\n]*[,}\\]:])(?:(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^"\\\\\\r\\n])*"|(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^'"\\\\\\r\\n])*(?='))|[^'"\\\\\\r\\n])*'`;
+const UNCLOSED_SINGLE_QUOTE_VALUE_PATTERN = `'(?![ \\t\\r\\n]*(?:[,;}\\]:]|$))(?![ \\t]*[\\r\\n])(?:\\\\\\\\|\\\\[^\\\\\\r\\n]|[^'"\\\\\\r\\n])*(?:(?=")|\\\\?(?=\\r|\\n|$))`;
 const SINGLE_QUOTE_VALUE_PATTERN = `(?:${CLOSED_SINGLE_QUOTE_VALUE_PATTERN}|${UNCLOSED_SINGLE_QUOTE_VALUE_PATTERN})`;
 
 // 선형 시간(ReDoS 방지) 보장: 4개 분기(\"..., "..., '..., 비인용)의 첫 문자가 상호 배타적이다.
@@ -136,29 +136,62 @@ const SINGLE_QUOTE_VALUE_PATTERN = `(?:${CLOSED_SINGLE_QUOTE_VALUE_PATTERN}|${UN
 // 원자적 경계(?![A-Za-z0-9_.-]|[ \t]*=)로 ';key=' 앞 1글자 역추적을 원천 차단한다.
 const AUTH_PARAM_VALUE_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^=\\s,;"'{}\\]\\)\\r\\n\\\\][^,\\s;"'}\\]\\)\\r\\n\\\\]*(?:;[A-Za-z0-9_.-]+(?![A-Za-z0-9_.-]|${HWS_STAR}=))*)`;
 
-// Digest/OAuth/AWS4 파라미터 목록 뒤 비-인증 로그 메타데이터 키(status=401, retry=false 등)를 보존한다(C-m1).
-// 알 수 없는 커스텀 인증 파라미터는 보수적으로 마스킹 유지(Fail-Open 위험 0).
-const NON_AUTH_LOG_METADATA_KEYS =
-  '(?:status|httpStatus|http_status|statusCode|status_code|retry|retried|elapsed|elapsedMs|duration|durationMs|latency|latencyMs|code|method|path|requestId|request_id|traceId|trace_id|correlationId|correlation_id|error|reason|host|port)';
+// Digest/OAuth/AWS4 파라미터 목록 내 비-인증 로그 메타데이터 키(status=401, retry=false 등)만 원문 보존하고
+// 그 앞·뒤의 모든 인증/미등록 파라미터는 콜백에서 빠짐없이 마스킹한다(C-m1·R5-M5, Fail-Open 위험 0).
+const NON_AUTH_LOG_METADATA_KEY_SET = new Set<string>([
+  'status',
+  'httpstatus',
+  'http_status',
+  'statuscode',
+  'status_code',
+  'retry',
+  'retried',
+  'elapsed',
+  'elapsedms',
+  'duration',
+  'durationms',
+  'latency',
+  'latencyms',
+  'code',
+  'method',
+  'path',
+  'requestid',
+  'request_id',
+  'traceid',
+  'trace_id',
+  'correlationid',
+  'correlation_id',
+  'error',
+  'reason',
+  'host',
+  'port',
+]);
 
 // 명시 파라미터 스킴(Digest/OAuth/AWS4 등)은 RFC 9110 §11.2 BWS('=' 양옆 공백), 빈 비인용 값(opaque=, / 말미 opaque=), 연속 구분자(;; / ,;) 지원
-// 단일·이중 직렬화 JSON 닫는 경계(`"}` / `\"` / `'` / `\r\n`) 앞 빈 값이 여는 인용부호로 소비되지 않도록 먼저 판별한다.
+// 단일·이중 직렬화·pretty-print JSON 닫는 경계(`"}` / `"\n}` / `\"` / `'` / `\r\n`) 앞 빈 값이 여는 인용부호로 소비되지 않도록 먼저 판별한다.
 const EMPTY_PARAM_LOOKAHEAD =
-  '(?=[ \\t]*(?:[,;\\r\\n]|\\\\[rnt]|\\\\"[ \\t]*(?:[,}\\]]|\\\\[rnt]|$)|"[ \\t]*(?:[,}\\]]|$)|\'[ \\t]*(?:[,;}\\]\\r\\n]|$)|$))';
+  '(?=[ \\t]*(?:[,;\\r\\n]|\\\\[rnt]|\\\\"[ \\t\\r\\n]*(?:[,}\\]]|\\\\[rnt]|$)|"[ \\t\\r\\n]*(?:[,}\\]]|$)|\'[ \\t\\r\\n]*(?:[,;}\\]]|$)|\'[ \\t]*[\\r\\n]|$))';
 const PARAM_LIST_SEP_PATTERN = `${HWS_STAR}[,;](?:[,; \\t]|${ESCAPED_TAB_PATTERN})*`;
 const BWS_AUTH_PARAM_PAIR_PATTERN = `[A-Za-z][A-Za-z0-9_.-]*${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})`;
-const BWS_AUTH_CONT_PARAM_PAIR_PATTERN = `(?!${NON_AUTH_LOG_METADATA_KEYS}\\b${HWS_STAR}=)${BWS_AUTH_PARAM_PAIR_PATTERN}`;
-const BWS_AUTH_PARAM_LIST_PATTERN = `${BWS_AUTH_PARAM_PAIR_PATTERN}(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_CONT_PARAM_PAIR_PATTERN})*`;
+const BWS_AUTH_PARAM_LIST_PATTERN = `${BWS_AUTH_PARAM_PAIR_PATTERN}(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_PARAM_PAIR_PATTERN})*`;
+
+const BWS_FIRST_PARAM_STEP_REGEX = new RegExp(
+  `([A-Za-z][A-Za-z0-9_.-]*)${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})`,
+  'y',
+);
+const BWS_NEXT_PARAM_STEP_REGEX = new RegExp(
+  `(${PARAM_LIST_SEP_PATTERN})(([A-Za-z][A-Za-z0-9_.-]*)${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN}))`,
+  'y',
+);
 
 // 일반 커스텀 스킴은 Base64 패딩(`dXNlcjpzZWNyZXQ= status=401`) 오인 방지를 위해 '=' 뒤 공백 없는 엄격 파라미터만 허용
 const STRICT_AUTH_PARAM_PAIR_PATTERN = `[A-Za-z][A-Za-z0-9_.-]*=${AUTH_PARAM_VALUE_PATTERN}`;
-const STRICT_AUTH_CONT_PARAM_PAIR_PATTERN = `(?!${NON_AUTH_LOG_METADATA_KEYS}\\b=)${STRICT_AUTH_PARAM_PAIR_PATTERN}`;
-const STRICT_AUTH_PARAM_LIST_PATTERN = `${STRICT_AUTH_PARAM_PAIR_PATTERN}(?:${HWS_STAR},${HWS_STAR}${STRICT_AUTH_CONT_PARAM_PAIR_PATTERN})*`;
+const STRICT_AUTH_PARAM_LIST_PATTERN = `${STRICT_AUTH_PARAM_PAIR_PATTERN}(?:${HWS_STAR},${HWS_STAR}${STRICT_AUTH_PARAM_PAIR_PATTERN})*`;
 
 const AUTH_SINGLE_TOKEN_PATTERN = `(?:\\[REDACTED\\]|${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+)`;
 
 // 다중 토큰 스킴 추가 토큰: 인용 값 및 Base64 후행 패딩(={0,2}) 허용, key=val 로그 필드는 선행 lookahead로 보존(닫는 인용 경계는 값 시작에서 제외)
-const AUTH_MULTI_EXTRA_TOKEN_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|(?![A-Za-z][A-Za-z0-9_.-]*${HWS_STAR}=(?:[^=\\s,;'"&}\\]\\)\\r\\n\\\\]|"(?![ \\t]*(?:[,}\\]]|$))|'(?![ \\t]*(?:[,;}\\]\\r\\n]|$))))[^\\s,;'"&}\\]\\)\\r\\n\\\\=]+={0,2})`;
+const AUTH_MULTI_EXTRA_TOKEN_PATTERN = `(?:${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|(?![A-Za-z][A-Za-z0-9_.-]*${HWS_STAR}=(?:[^=\\s,;'"&}\\]\\)\\r\\n\\\\]|"(?![ \\t\\r\\n]*(?:[,}\\]]|$))|'(?![ \\t\\r\\n]*(?:[,;}\\]]|$))(?![ \\t]*[\\r\\n])))[^\\s,;'"&}\\]\\)\\r\\n\\\\=]+={0,2})`;
 const AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX = new RegExp(
   `(${HWS_PLUS})(${AUTH_MULTI_EXTRA_TOKEN_PATTERN})`,
   'y',
@@ -194,7 +227,7 @@ const JSON_PRIMITIVE_KV_REGEX = new RegExp(
 
 // 5a) 명시 파라미터 스킴(Digest/OAuth/OAuth2.0/AWS4/Signature/Mutual/HOBA 등) + 중복 스킴 오설정 흡수
 const AUTH_HEADER_PARAM_KV_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})${HWS_STAR}[:=]${HWS_STAR}(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}${HWS_PLUS})?(?:${PARAM_LIST_AUTH_SCHEMES})${HWS_PLUS}(?:${BWS_AUTH_PARAM_LIST_PATTERN}|${AUTH_SINGLE_TOKEN_PATTERN})`,
+  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})${HWS_STAR}[:=]${HWS_STAR}(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}${HWS_PLUS})?(?:${PARAM_LIST_AUTH_SCHEMES})${HWS_PLUS}(?:(${BWS_AUTH_PARAM_LIST_PATTERN})|${AUTH_SINGLE_TOKEN_PATTERN})`,
   'gi',
 );
 
@@ -212,7 +245,7 @@ const AUTH_HEADER_SINGLE_KV_REGEX = new RegExp(
 
 // 5d) 기타 커스텀 스킴(단일 토큰 또는 엄격 key=val 파라미터 목록)
 const AUTH_HEADER_CUSTOM_KV_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})${HWS_STAR}[:=]${HWS_STAR}${AUTH_SCHEME_PATTERN}${HWS_PLUS}(?:${STRICT_AUTH_PARAM_LIST_PATTERN}|${AUTH_SINGLE_TOKEN_PATTERN})`,
+  `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})${HWS_STAR}[:=]${HWS_STAR}${AUTH_SCHEME_PATTERN}${HWS_PLUS}(?:(${STRICT_AUTH_PARAM_LIST_PATTERN})|${AUTH_SINGLE_TOKEN_PATTERN})`,
   'gi',
 );
 
@@ -222,19 +255,19 @@ const PLAIN_KV_REGEX = new RegExp(
 );
 
 const UNCLOSED_PLAIN_KV_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})${HWS_STAR}[:=]${HWS_STAR}(?:\\\\"${ESCAPED_QUOTE_BODY_PATTERN}|"(?:\\\\.|[^"\\\\])*|'(?:\\\\.|[^'\\\\])*)(?:\\\\\\\\)?\\\\?$`,
+  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})${HWS_STAR}[:=]${HWS_STAR}(?:\\\\"(?![ \\t\\r\\n]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}|"(?![ \\t\\r\\n]*(?:[,}\\]:]|$))(?:\\\\.|[^"\\\\])*|'(?![ \\t\\r\\n]*(?:[,;}\\]:]|$))(?![ \\t]*[\\r\\n])(?:\\\\.|[^'\\\\])*)(?:\\\\\\\\)?\\\\?$`,
   'gi',
 );
 
 // HTTP obs-fold(\r?\n[ \t]+), JSON 이스케이프 \t, 중복 스킴(Bearer Bearer) 및 인용/이스케이프 인용 Bearer 토큰 허용
 const BEARER_WS_PATTERN = `(?:${HWS_PLUS}|\\r?\\n[ \\t]+)`;
 const FREE_TEXT_BEARER_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}Bearer${BEARER_WS_PATTERN}(?:Bearer${BEARER_WS_PATTERN}){0,2}(?:\\\\"(?![ \\t]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?![ \\t]*(?:[,}\\]:]|$))(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?![ \\t]*(?:[,;}\\]:\\r\\n]|$))(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[A-Za-z0-9._~+/%-]+(?:=[A-Za-z0-9._~+/%-]*)*)`,
+  `${SCHEME_START_BOUNDARY}Bearer${BEARER_WS_PATTERN}(?:Bearer${BEARER_WS_PATTERN}){0,2}(?:\\\\"(?![ \\t\\r\\n]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?![ \\t\\r\\n]*(?:[,}\\]:]|$))(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?![ \\t\\r\\n]*(?:[,;}\\]:]|$))(?![ \\t]*[\\r\\n])(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[A-Za-z0-9._~+/%-]+(?:=[A-Za-z0-9._~+/%-]*)*)`,
   'gi',
 );
 
 const FREE_TEXT_BASIC_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}Basic(${HWS_PLUS})(?:Basic${HWS_PLUS}){0,2}(\\\\"(?![ \\t]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?![ \\t]*(?:[,}\\]:]|$))(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?![ \\t]*(?:[,;}\\]:\\r\\n]|$))(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+)`,
+  `${SCHEME_START_BOUNDARY}Basic(${HWS_PLUS})(?:Basic${HWS_PLUS}){0,2}(\\\\"(?![ \\t\\r\\n]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}\\\\"|"(?![ \\t\\r\\n]*(?:[,}\\]:]|$))(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])+"|'(?![ \\t\\r\\n]*(?:[,;}\\]:]|$))(?![ \\t]*[\\r\\n])(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])+'|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+)`,
   'gi',
 );
 
@@ -247,23 +280,24 @@ const DIGEST_FIRST_PARAM_KEYS =
   'username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|userhash';
 
 const FREE_TEXT_DIGEST_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}Digest${HWS_PLUS}(?:${DIGEST_FIRST_PARAM_KEYS})${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_CONT_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}Digest${HWS_PLUS}((?:${DIGEST_FIRST_PARAM_KEYS})${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_PARAM_PAIR_PATTERN})*)`,
   'gi',
 );
 
 // RFC 5849 §3.5.1 표준: OAuth 뒤 선행 realm="..." 파라미터 허용
 const FREE_TEXT_OAUTH_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}OAuth${HWS_PLUS}(?:realm${HWS_STAR}=${HWS_STAR}${AUTH_PARAM_VALUE_PATTERN}${PARAM_LIST_SEP_PATTERN})?oauth_[a-z0-9_]+${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_CONT_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}OAuth${HWS_PLUS}((?:realm${HWS_STAR}=${HWS_STAR}${AUTH_PARAM_VALUE_PATTERN}${PARAM_LIST_SEP_PATTERN})?oauth_[a-z0-9_]+${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_PARAM_PAIR_PATTERN})*)`,
   'gi',
 );
 
-// AWS4-HMAC-SHA256 파라미터 순서 무관(Credential/SignedHeaders/Signature 시작, 콜백에서 Credential=/Signature= 포함 검증)
+// AWS4-HMAC-SHA256 파라미터 순서 무관(Credential/SignedHeaders/Signature 시작, 콜백에서 동일 HWS_STAR 상수로 Credential=/Signature= 검증)
 const FREE_TEXT_AWS4_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}AWS4-HMAC-SHA256${HWS_PLUS}(?:Credential|SignedHeaders|Signature)${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_CONT_PARAM_PAIR_PATTERN})*`,
+  `${SCHEME_START_BOUNDARY}AWS4-HMAC-SHA256${HWS_PLUS}((?:Credential|SignedHeaders|Signature)${HWS_STAR}=${HWS_STAR}(?:${EMPTY_PARAM_LOOKAHEAD}|${AUTH_PARAM_VALUE_PATTERN})(?:${PARAM_LIST_SEP_PATTERN}${BWS_AUTH_PARAM_PAIR_PATTERN})*)`,
   'gi',
 );
+const AWS4_CRED_OR_SIG_REGEX = new RegExp(`(?:Credential|Signature)${HWS_STAR}=`, 'i');
 
-// 다중 토큰 헤더 직후 단독으로 종결되는 명백한 HTTP 오류·문맥 단어(후속 자격증명 토큰이 없을 때만 보존, C-M3)
+// 다중 토큰 헤더 직후 단독으로 종결되는 명백한 HTTP 오류·문맥 단어(필수 슬롯 이후·후속 자격증명 부재 시만 보존, R5-M3)
 const MULTI_TOKEN_LOG_TERMINATORS = new Set<string>([
   'failed',
   'error',
@@ -298,15 +332,23 @@ const MULTI_TOKEN_LOG_TERMINATORS = new Set<string>([
   'during',
 ]);
 
-// WWW-Authenticate / Proxy-Authenticate 서버 챌린지 헤더 선행 판별(C-m2)
-const AUTH_CHALLENGE_HEADER_PREFIX_REGEX = new RegExp(
-  `(?:www|proxy)[_-]authenticate${HWS_STAR}:${HWS_STAR}$`,
-  'i',
-);
 const DIGEST_CLIENT_CRED_PARAM_REGEX = new RegExp(
   `\\b(?:username|response|cnonce|password|secret|token)${HWS_STAR}=`,
   'i',
 );
+
+// `/usr/share/dict/words` 220,485종 변형(원본·소문자·대문자·Title-Case + Okta) 전수 실측 시
+// 정규 RFC 7617 Base64(`userid:password`, printable ASCII 0x20..0x7e)와 충돌하는 영단어 8개(소문자 1, Title-Case 7)
+const CANONICAL_BASIC_DICT_COLLISIONS = new Set<string>([
+  'azov',
+  'Oils',
+  'Oily',
+  'Okla',
+  'Okta',
+  'Omsk',
+  'Only',
+  'Onto',
+]);
 
 const NON_CREDENTIAL_COLON_LABELS = new Set<string>([
   'mode',
@@ -520,17 +562,15 @@ function isLikelyBasicCredential(rawToken: string): boolean {
     return false;
   }
 
-  // 일반 영문 단어·Title-Case(Only/Onto/Okta/Otis/Lissajous 등)·식별자 분기:
-  // 엄격 RFC 7617 Base64(양측 비어있지 않은 식별자 `user:pass`, 예: czpz=s:s, cjpy=r:r)만 허용하고
-  // 220,485종 영문 사전 단어 충돌(Only/Onto/Okta/azov/azores/fjords/Lissajous 등)은 0건 차단한다(C-M4).
+  // 1.5) 일관된 정규 RFC 7617 Base64(`userid:password`, printable ASCII 0x20..0x7e, 비어있지 않은 password) 검증:
+  // 일반 영단어 분기보다 먼저 적용해 특수문자 포함 비밀번호(`s:!`, `r:$`, `b:*` 등) 및 `czpz`/`cjpy`를 누락 없이 마스킹하며,
+  // 220,485종 사전 실측 충돌 8개(`CANONICAL_BASIC_DICT_COLLISIONS`)만 명시 제외해 영단어 오탐 0건을 보장한다(R5-M4).
+  if (isCanonicalRfc7617Base64(noPad)) {
+    return true;
+  }
+
+  // 일반 영문 단어·Title-Case(Only/Onto/Okta/Otis/Lissajous 등)·식별자 제외
   if (!hasPad && isPlainEnglishOrIdentifier(noPad)) {
-    if (noPad.length >= 4 && noPad.length % 4 !== 1) {
-      const b64Normalized = noPad.replace(/-/g, '+').replace(/_/g, '/');
-      const decoded = Buffer.from(b64Normalized, 'base64').toString('utf8');
-      if (/^[A-Za-z0-9._@-]+:[A-Za-z0-9._@-]+$/.test(decoded)) {
-        return true;
-      }
-    }
     return false;
   }
 
@@ -659,6 +699,150 @@ function isLikelyStandaloneToken(rawToken: string): boolean {
 }
 
 /**
+ * 비패딩 Base64 문자열이 정규 RFC 7617 `userid:password`(printable ASCII 0x20..0x7e, 비어있지 않은 password,
+ * 재인코딩 canonical 일치)인지 판정한다. `/usr/share/dict/words` 충돌 8개 영단어만 명시 제외한다(R5-M4).
+ */
+function isCanonicalRfc7617Base64(noPad: string): boolean {
+  if (noPad.length < 4 || noPad.length % 4 === 1) return false;
+  if (CANONICAL_BASIC_DICT_COLLISIONS.has(noPad)) return false;
+  const b64 = noPad.replace(/-/g, '+').replace(/_/g, '/');
+  const buf = Buffer.from(b64, 'base64');
+  const [reEncodedNoPad] = splitTrailingChars(buf.toString('base64'), '=');
+  if (reEncodedNoPad !== b64) return false;
+  let colonIdx = -1;
+  for (let i = 0; i < buf.length; i += 1) {
+    const b = buf[i]!;
+    if (b < 0x20 || b > 0x7e) return false;
+    if (b === 0x3a && colonIdx === -1) {
+      colonIdx = i;
+    }
+  }
+  if (colonIdx < 0) return false;
+  return buf.length - colonIdx - 1 >= 1;
+}
+
+/**
+ * `offset` 직전이 현재 라인(또는 JSON 이스케이프 `\n`/`\r\n` 직후)의
+ * `WWW-Authenticate:` / `Proxy-Authenticate:` 헤더 접두인지 역방향 O(k)로 판정한다(R5-m1).
+ */
+function isPrecededByChallengeHeader(text: string, offset: number): boolean {
+  const skipHwsBackward = (start: number): number => {
+    let pos = start;
+    while (pos > 0) {
+      const ch = text[pos - 1]!;
+      if (ch === ' ' || ch === '\t') {
+        pos -= 1;
+        continue;
+      }
+      if (ch === 't' && pos >= 2 && text[pos - 2] === '\\') {
+        let bs = 0;
+        let k = pos - 2;
+        while (k >= 0 && text[k] === '\\') {
+          bs += 1;
+          k -= 1;
+        }
+        if (bs % 2 === 1) {
+          pos -= 2;
+          continue;
+        }
+      }
+      break;
+    }
+    return pos;
+  };
+
+  let pos = skipHwsBackward(offset);
+  if (pos === 0 || text[pos - 1] !== ':') return false;
+  pos = skipHwsBackward(pos - 1);
+
+  const nameEnd = pos;
+  let nameStart = pos;
+  while (nameStart > 0 && nameEnd - nameStart < 24) {
+    const ch = text.charCodeAt(nameStart - 1);
+    const isNameChar =
+      (ch >= 65 && ch <= 90) ||
+      (ch >= 97 && ch <= 122) ||
+      ch === 45 ||
+      ch === 95;
+    if (!isNameChar) break;
+    nameStart -= 1;
+  }
+  let headerName = text.slice(nameStart, nameEnd).toLowerCase();
+  // JSON 이스케이프 \n / \r / \t 직후(예: "...\nWWW-Authenticate:")에 붙은 선두 이스케이프 문자를 분리한다.
+  if (
+    headerName.length > 1 &&
+    (headerName[0] === 'n' || headerName[0] === 'r' || headerName[0] === 't') &&
+    nameStart > 0 &&
+    text[nameStart - 1] === '\\'
+  ) {
+    let bs = 0;
+    let k = nameStart - 1;
+    while (k >= 0 && text[k] === '\\') {
+      bs += 1;
+      k -= 1;
+    }
+    if (bs % 2 === 1) {
+      headerName = headerName.slice(1);
+    }
+  }
+  return (
+    headerName === 'www-authenticate' ||
+    headerName === 'www_authenticate' ||
+    headerName === 'proxy-authenticate' ||
+    headerName === 'proxy_authenticate'
+  );
+}
+
+/**
+ * 인증 파라미터 목록(`Digest`/`OAuth`/`AWS4`/커스텀) 전체를 개별 분류해
+ * 비-인증 로그 메타데이터 키(`status=401` 등)만 보존하고 그 앞·뒤의 모든 인증·미등록 파라미터는
+ * 빠짐없이 `[REDACTED]`로 치환·축약한다(R5-M5).
+ */
+function redactAuthParamList(paramList: string, prefix: string): string {
+  BWS_FIRST_PARAM_STEP_REGEX.lastIndex = 0;
+  const first = BWS_FIRST_PARAM_STEP_REGEX.exec(paramList);
+  if (!first) return `${prefix}[REDACTED]`;
+
+  const parts: string[] = [];
+  let cursor = BWS_FIRST_PARAM_STEP_REGEX.lastIndex;
+  let lastWasRedacted = false;
+
+  const firstKey = first[1]!.toLowerCase();
+  if (NON_AUTH_LOG_METADATA_KEY_SET.has(firstKey)) {
+    parts.push(`${prefix}[REDACTED], ${first[0]}`);
+    lastWasRedacted = false;
+  } else {
+    parts.push(`${prefix}[REDACTED]`);
+    lastWasRedacted = true;
+  }
+
+  while (cursor < paramList.length) {
+    BWS_NEXT_PARAM_STEP_REGEX.lastIndex = cursor;
+    const next = BWS_NEXT_PARAM_STEP_REGEX.exec(paramList);
+    if (!next) {
+      if (!lastWasRedacted) {
+        parts.push(', [REDACTED]');
+      }
+      break;
+    }
+    const sep = next[1]!;
+    const pair = next[2]!;
+    const key = next[3]!.toLowerCase();
+    cursor = BWS_NEXT_PARAM_STEP_REGEX.lastIndex;
+
+    if (NON_AUTH_LOG_METADATA_KEY_SET.has(key)) {
+      parts.push(`${sep}${pair}`);
+      lastWasRedacted = false;
+    } else if (!lastWasRedacted) {
+      parts.push(`${sep}[REDACTED]`);
+      lastWasRedacted = true;
+    }
+  }
+
+  return parts.join('');
+}
+
+/**
  * UTF-16 서로게이트 쌍(4바이트 UTF-8 코드포인트)이 절단 경계에서 쪼개지지 않도록 안전하게 문자열을 자른다.
  */
 export function sliceCodePointSafe(text: string, maxUnits: number): string {
@@ -718,12 +902,14 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
 
   // 5) Authorization / Proxy-Authorization 헤더(파라미터 목록·다중 토큰·단일 토큰·커스텀 스킴 전체) 마스킹
   sanitized = sanitized
-    .replace(AUTH_HEADER_PARAM_KV_REGEX, '$1=[REDACTED]')
+    .replace(AUTH_HEADER_PARAM_KV_REGEX, (_match, key: string, paramList: string | undefined) =>
+      paramList ? redactAuthParamList(paramList, `${key}=`) : `${key}=[REDACTED]`,
+    )
     .replace(
       AUTH_HEADER_MULTI_TOKEN_KV_REGEX,
       (_match, key: string, scheme: string, extraTail: string) => {
         if (!extraTail) return `${key}=[REDACTED]`;
-        // 인용 값(공백 포함 가능)과 비인용 토큰을 스티키 스캔으로 파싱해 스킴별 필수 인수 및 후속 자격증명을 소비한다(C-M3).
+        // 인용 값(공백 포함 가능)과 비인용 토큰을 스티키 스캔으로 파싱해 스킴별 필수 슬롯 및 후속 자격증명을 소비한다(C-M3·R5-M3).
         const parsedTokens: Array<{ start: number; end: number; tok: string }> = [];
         let cursor = 0;
         while (cursor < extraTail.length) {
@@ -742,8 +928,9 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
         }
 
         const schemeLower = scheme.toLowerCase();
-        // ApiKey/SharedKey 계열은 최소 2토큰(extra 1개), HMAC-SHA*는 최대 4토큰 구조(extra 3개)까지 필수 위치로 취급
-        const minRequiredExtra = schemeLower.startsWith('hmac-') ? 3 : 1;
+        const isHmac = schemeLower.startsWith('hmac-');
+        // ApiKey/SharedKey 계열은 최소 2토큰(extra 1개), HMAC-SHA*는 최소 3토큰(extra 2개)을 필수 슬롯으로 무조건 소비한다.
+        const requiredExtra = isHmac ? 2 : 1;
         let lastCredIdx = -1;
         for (let i = 0; i < parsedTokens.length; i += 1) {
           if (isLikelyExtraCredentialToken(parsedTokens[i]!.tok)) {
@@ -754,21 +941,18 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
         let consumedEnd = 0;
         for (let i = 0; i < parsedTokens.length; i += 1) {
           const item = parsedTokens[i]!;
-          const tokLower = item.tok.toLowerCase();
-          const isExplicitTerminator =
-            MULTI_TOKEN_LOG_TERMINATORS.has(tokLower) || /^\d{1,5}$/.test(item.tok);
-          const isCred = isLikelyExtraCredentialToken(item.tok);
-
-          if (isCred) {
+          // 필수 슬롯 위치이거나 뒤에 자격증명 토큰이 더 이어지면 종결어 여부와 무관하게 소비한다(R5-M3).
+          if (i < requiredExtra || i <= lastCredIdx) {
             consumedEnd = item.end;
             continue;
           }
-          // 명시적 오류 종결 단어(failed/error 등)라도 뒤에 추가 자격증명 토큰이 이어지지 않으면 문맥으로 보존한다.
-          if (isExplicitTerminator) {
-            break;
-          }
-          // 스킴 필수 인수 위치(예: `ApiKey key_id sample`)이거나 뒤에 서명/자격증명 토큰(`nonce deadbeef...`)이 이어지면 소비
-          if (i < minRequiredExtra || i < lastCredIdx) {
+          // 4토큰 HMAC(appId ts nonce sig)에서 4번째 토큰이 명시 오류 종결어/상태코드가 아닌 경우 소비
+          if (
+            isHmac &&
+            i === 2 &&
+            !MULTI_TOKEN_LOG_TERMINATORS.has(item.tok.toLowerCase()) &&
+            !/^\d{1,5}$/.test(item.tok)
+          ) {
             consumedEnd = item.end;
             continue;
           }
@@ -779,7 +963,9 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
       },
     )
     .replace(AUTH_HEADER_SINGLE_KV_REGEX, '$1=[REDACTED]')
-    .replace(AUTH_HEADER_CUSTOM_KV_REGEX, '$1=[REDACTED]');
+    .replace(AUTH_HEADER_CUSTOM_KV_REGEX, (_match, key: string, paramList: string | undefined) =>
+      paramList ? redactAuthParamList(paramList, `${key}=`) : `${key}=[REDACTED]`,
+    );
 
   // 6) 자유 텍스트 내 인증 스킴+공백+자격증명 패턴(Bearer / Basic / Digest / OAuth / AWS4 / 고엔트로피 Token) 마스킹
   sanitized = sanitized
@@ -818,20 +1004,23 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
 
       return isLikelyBasicCredential(candidate) ? 'Basic [REDACTED]' : match;
     })
-    .replace(FREE_TEXT_DIGEST_REGEX, (match, offset: number, fullText: string) => {
-      // WWW-Authenticate / Proxy-Authenticate 공개 서버 챌린지 헤더는 클라이언트 자격증명 파라미터가 없을 때 보존한다(C-m2).
-      const prefixWindow = fullText.slice(Math.max(0, offset - 48), offset);
+    .replace(FREE_TEXT_DIGEST_REGEX, (match, paramList: string, offset: number, fullText: string) => {
+      // WWW-Authenticate / Proxy-Authenticate 공개 서버 챌린지 헤더는 클라이언트 자격증명 파라미터가 없을 때 보존한다(C-m2·R5-m1).
       if (
-        AUTH_CHALLENGE_HEADER_PREFIX_REGEX.test(prefixWindow) &&
+        isPrecededByChallengeHeader(fullText, offset) &&
         !DIGEST_CLIENT_CRED_PARAM_REGEX.test(match)
       ) {
         return match;
       }
-      return 'Digest [REDACTED]';
+      return redactAuthParamList(paramList, 'Digest ');
     })
-    .replace(FREE_TEXT_OAUTH_REGEX, 'OAuth [REDACTED]')
-    .replace(FREE_TEXT_AWS4_REGEX, (match) =>
-      /(?:Credential|Signature)[ \t]*=/i.test(match) ? 'AWS4-HMAC-SHA256 [REDACTED]' : match,
+    .replace(FREE_TEXT_OAUTH_REGEX, (_match, paramList: string) =>
+      redactAuthParamList(paramList, 'OAuth '),
+    )
+    .replace(FREE_TEXT_AWS4_REGEX, (match, paramList: string) =>
+      AWS4_CRED_OR_SIG_REGEX.test(match)
+        ? redactAuthParamList(paramList, 'AWS4-HMAC-SHA256 ')
+        : match,
     )
     .replace(FREE_TEXT_TOKEN_REGEX, (match, _ws: string, rawToken: string) => {
       const [candidate, suffix] = splitTrailingChars(rawToken, '.');
