@@ -2244,3 +2244,265 @@ test('#360-32 (R7-M2): 커스텀 스킴 첫 파라미터 BWS 전 변형 마스�
     }
   }
 });
+
+test('#360-33 (R8-M1): 첫/중간 파라미터 값 파싱 실패 후 같은 목록 후속 자격증명 단방향 복구 및 16→64→128KiB O(N) 선형성 검증', () => {
+  const recoveryCases: Array<{ raw: string; expected: string; forbidden: string[] }> = [
+    {
+      raw: 'OAuth realm=   =, oauth_token="SAMPLE"',
+      expected: 'OAuth [REDACTED]',
+      forbidden: ['SAMPLE'],
+    },
+    {
+      raw: 'Digest realm=   =, response="SAMPLE"',
+      expected: 'Digest [REDACTED]',
+      forbidden: ['SAMPLE'],
+    },
+    {
+      raw: 'Authorization: OAuth realm=   =, oauth_token="SAMPLE"',
+      expected: 'Authorization=[REDACTED]',
+      forbidden: ['SAMPLE'],
+    },
+    {
+      raw: 'Authorization: CustomScheme bad=   =, token="SAMPLE"',
+      expected: 'Authorization=[REDACTED]',
+      forbidden: ['SAMPLE'],
+    },
+    {
+      raw: 'OAuth realm="Ex", bad=   =, status=401, oauth_token="SAMPLE"',
+      expected: 'OAuth [REDACTED], status=401, [REDACTED]',
+      forbidden: ['SAMPLE'],
+    },
+    {
+      raw: 'OAuth realm=   =, status=401',
+      expected: 'OAuth realm=   =, status=401',
+      forbidden: [],
+    },
+    {
+      raw: 'Authorization: CustomToken YWJjZA== from 10.0.0.1, retry=3',
+      expected: 'Authorization=[REDACTED] from 10.0.0.1, retry=3',
+      forbidden: ['YWJjZA=='],
+    },
+  ];
+
+  for (const tc of recoveryCases) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p1, tc.expected, `[R8-M1] 기대값 불일치: ${tc.raw}`);
+    assert.equal(p2, p1, `[R8-M1] 2패스 멱등성 불일치: ${tc.raw}`);
+    assert.equal(p3, p2, `[R8-M1] 3패스 멱등성 불일치: ${tc.raw}`);
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[R8-M1] 시크릿 누출(${secret}): ${p1}`);
+    }
+  }
+
+  // 실패 복구 반복 경로 16/64/128KiB 5회 중앙값(워밍업 3회 제외) O(N) 검증
+  const measureMedian5 = (fn: () => void): number => {
+    for (let i = 0; i < 3; i += 1) fn();
+    const samples: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const t0 = performance.now();
+      fn();
+      samples.push(performance.now() - t0);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[2]!;
+  };
+
+  const MAX_LEN = 256 * 1024;
+  const recoveryBench: Array<{ name: string; build: (n: number) => string; expectNoLeak?: string }> = [
+    {
+      name: 'OAuth realm=   =, 반복(비-OAuth)',
+      build: (n) => `OAuth ${'realm=   =, '.repeat(Math.floor(n / 12))}status=401`,
+    },
+    {
+      name: 'OAuth realm=   =, 반복 + 말미 oauth_token',
+      build: (n) => `OAuth ${'realm=   =, '.repeat(Math.floor(n / 12))}oauth_token="SAMPLE"`,
+      expectNoLeak: 'SAMPLE',
+    },
+    {
+      name: '다중 미매칭 OAuth realm=   =, status=401 앵커',
+      build: (n) => 'OAuth realm=   =, status=401 '.repeat(Math.floor(n / 29)),
+    },
+  ];
+
+  for (const b of recoveryBench) {
+    const s16 = b.build(16_384);
+    const s64 = b.build(65_536);
+    const s128 = b.build(131_072);
+    let out128 = '';
+    const m16 = measureMedian5(() => {
+      redactSensitive(s16, [], {}, MAX_LEN);
+    });
+    const m64 = measureMedian5(() => {
+      redactSensitive(s64, [], {}, MAX_LEN);
+    });
+    const m128 = measureMedian5(() => {
+      out128 = redactSensitive(s128, [], {}, MAX_LEN);
+    });
+    if (b.expectNoLeak) {
+      assert.equal(out128.includes(b.expectNoLeak), false, `[${b.name}] 말미 시크릿 누출 금지`);
+    }
+    assert.ok(
+      m128 < 80 && m128 < Math.max(25, m16 * 20) && m128 < Math.max(25, m64 * 5),
+      `[${b.name}] 16→64→128KiB 선형성 초과(16KiB=${m16.toFixed(2)}ms, 64KiB=${m64.toFixed(2)}ms, 128KiB=${m128.toFixed(2)}ms)`,
+    );
+  }
+});
+
+test('#360-34 (R8-M2): 커스텀 스킴 오른쪽 공백 BWS(<lhs>= <rhs>) 혼합 대소문자·숫자 키 fail-closed 마스킹 및 검증된 Base64 로그 꼬리 보존 검증', () => {
+  const mustMaskCases = [
+    'Authorization: CustomScheme APIKey1= SAMPLE',
+    'Authorization: CustomScheme Secret1= SAMPLE',
+    'Authorization: CustomScheme MyTok12= SAMPLE',
+    'Authorization: CustomScheme AuthID1= SAMPLE',
+    'Authorization: CustomScheme key= SAMPLE',
+    'Authorization: CustomScheme tok= SAMPLE',
+    'Authorization: CustomScheme sig= SAMPLE',
+    'Authorization: CustomScheme pwd= SAMPLE',
+    'Authorization: CustomScheme jwt= SAMPLE',
+    'Authorization: CustomScheme api_key= SAMPLE',
+    `Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} SAMPLE`,
+  ];
+  for (const raw of mustMaskCases) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p1, 'Authorization=[REDACTED]', `[R8-M2] fail-closed 마스킹 필수: ${raw}`);
+    assert.equal(p1.includes('SAMPLE'), false, `[R8-M2] SAMPLE 누출 금지: ${p1}`);
+    assert.equal(p2, p1);
+    assert.equal(p3, p2);
+  }
+
+  // Proxy-Authorization + 후속 메타데이터 보존
+  const proxyRaw = 'Proxy-Authorization: CustomScheme APIKey1= SAMPLE, status=401';
+  const proxyOut = redactSensitive(proxyRaw, [], {});
+  assert.equal(proxyOut, 'Proxy-Authorization=[REDACTED], status=401');
+  assert.equal(redactSensitive(proxyOut, [], {}), proxyOut);
+
+  // 검증된 비민감 로그 꼬리는 정확히 보존
+  const preservedTailCases: Array<[string, string]> = [
+    [`Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} status=401`, 'Authorization=[REDACTED] status=401'],
+    ['Authorization: CustomToken YWJjZA== method=GET', 'Authorization=[REDACTED] method=GET'],
+    [`Authorization: CustomToken ${SYNTH_BASIC_USER_SECRET} from 10.0.0.1`, 'Authorization=[REDACTED] from 10.0.0.1'],
+    ['Authorization: CustomToken czpzcmg= from 10.0.0.1', 'Authorization=[REDACTED] from 10.0.0.1'],
+  ];
+  for (const [raw, expected] of preservedTailCases) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    assert.equal(p1, expected, `[R8-M2] Base64 꼬리 보존 불일치: ${raw}`);
+    assert.equal(p2, p1);
+    assert.equal(p3, p2);
+  }
+});
+
+test('#360-35 (R8-M3): 직렬화 깊이 0/1/2 × 8종 값 매트릭스(CustomScheme·OAuth·Digest·AWS4·Bearer·Basic) 168조합 + 이중 JSON 파싱 무결성·비오탐·3패스 멱등성 검증', () => {
+  const valueFixtures: Array<{ name: string; value: string }> = [
+    { name: 'unquoted', value: 'SAMPLE' },
+    { name: 'dquote', value: '"SAMPLE"' },
+    { name: 'squote', value: "'SAMPLE'" },
+    { name: 'unclosed-dq', value: '"SAMPLE' },
+    { name: 'unclosed-sq', value: "'SAMPLE" },
+    { name: 'esc-dq', value: '"a\\"SAMPLE"' },
+    { name: 'esc-sq', value: "'a\\'SAMPLE'" },
+    { name: 'tab', value: '\tSAMPLE' },
+  ];
+
+  const schemeTemplates: Array<{ name: string; build: (v: string) => string }> = [
+    { name: 'CustomScheme', build: (v) => `Authorization: CustomScheme code = ${v}` },
+    { name: 'OAuth', build: (v) => `OAuth oauth_token = ${v}` },
+    { name: 'Digest', build: (v) => `Digest response = ${v}` },
+    { name: 'AWS4-HMAC-SHA256', build: (v) => `AWS4-HMAC-SHA256 Signature = ${v}` },
+    { name: 'Authorization-Bearer', build: (v) => `Authorization: Bearer ${v}` },
+    { name: 'FreeText-Bearer', build: (v) => `Bearer ${v}` },
+    { name: 'Authorization-Basic', build: (v) => `Authorization: Basic ${v}` },
+  ];
+
+  for (const scheme of schemeTemplates) {
+    for (const vf of valueFixtures) {
+      const base = scheme.build(vf.value);
+      const depthVariants: Array<{ depth: 0 | 1 | 2; raw: string }> = [
+        { depth: 0, raw: base },
+        { depth: 1, raw: JSON.stringify({ msg: base }) },
+        { depth: 2, raw: JSON.stringify(JSON.stringify({ msg: base })) },
+      ];
+      for (const dv of depthVariants) {
+        const p1 = redactSensitive(dv.raw, [], {});
+        const p2 = redactSensitive(p1, [], {});
+        const p3 = redactSensitive(p2, [], {});
+        assert.equal(
+          p1.includes('SAMPLE'),
+          false,
+          `[R8-M3 ${scheme.name} d=${dv.depth} ${vf.name}] SAMPLE 누출 금지: ${p1}`,
+        );
+        assert.equal(p2, p1, `[R8-M3 ${scheme.name} d=${dv.depth} ${vf.name}] 2패스 멱등성 실패`);
+        assert.equal(p3, p2, `[R8-M3 ${scheme.name} d=${dv.depth} ${vf.name}] 3패스 멱등성 실패`);
+        if (dv.depth >= 1) {
+          assert.doesNotThrow(() => {
+            let cur: unknown = p1;
+            for (let i = 0; i < dv.depth; i += 1) {
+              cur = JSON.parse(cur as string);
+            }
+          }, `[R8-M3 ${scheme.name} d=${dv.depth} ${vf.name}] ${dv.depth}회 JSON.parse 실패: ${p1}`);
+        }
+      }
+    }
+  }
+
+  // FreeText Basic 깊이 0/1/2 검증 (실제 Base64 자격증명)
+  for (const v of [
+    SYNTH_BASIC_USER_SECRET,
+    `"${SYNTH_BASIC_USER_SECRET}"`,
+    `'${SYNTH_BASIC_USER_SECRET}'`,
+    `\t${SYNTH_BASIC_USER_SECRET}`,
+  ]) {
+    const base = `Basic ${v}`;
+    for (const [d, raw] of [
+      [0, base],
+      [1, JSON.stringify({ msg: base })],
+      [2, JSON.stringify(JSON.stringify({ msg: base }))],
+    ] as const) {
+      const p1 = redactSensitive(raw, [], {});
+      assert.equal(p1.includes(SYNTH_BASIC_USER_SECRET), false, `[FreeBasic d=${d}] 누출 금지: ${p1}`);
+      assert.equal(redactSensitive(p1, [], {}), p1);
+      if (d >= 1) {
+        assert.doesNotThrow(() => {
+          let cur: unknown = p1;
+          for (let i = 0; i < d; i += 1) cur = JSON.parse(cur as string);
+        }, `[FreeBasic d=${d}] JSON.parse 실패: ${p1}`);
+      }
+    }
+  }
+
+  // 다중 JSON 필드 내 미닫힌 인용 + 말미 리터럴 백슬래시 + 짝수 백슬래시 비오탐 회귀 방지
+  const multiFieldD2Dq = JSON.stringify(
+    JSON.stringify({ msg: 'Authorization: CustomScheme code = "SAMPLE', other: 'keep_me' }),
+  );
+  const outMultiDq = redactSensitive(multiFieldD2Dq, [], {});
+  assert.equal(outMultiDq.includes('SAMPLE'), false);
+  assert.equal((JSON.parse(JSON.parse(outMultiDq) as string) as { other: string }).other, 'keep_me');
+
+  const multiFieldD2Sq = JSON.stringify(
+    JSON.stringify({ msg: "Authorization: CustomScheme code = 'SAMPLE", other: 'keep_me' }),
+  );
+  const outMultiSq = redactSensitive(multiFieldD2Sq, [], {});
+  assert.equal(outMultiSq.includes('SAMPLE'), false);
+  assert.equal((JSON.parse(JSON.parse(outMultiSq) as string) as { other: string }).other, 'keep_me');
+
+  // depth=1/2에서 원본 'a\\' 뒤 닫는 "'"은 status=401을 침범하지 않는다
+  const d1LiteralBsSq = JSON.stringify({
+    msg: "Authorization: CustomScheme code = 'a\\\\' status=401",
+  });
+  const outD1BsSq = redactSensitive(d1LiteralBsSq, [], {});
+  assert.equal((JSON.parse(outD1BsSq) as { msg: string }).msg, 'Authorization=[REDACTED] status=401');
+
+  const d2LiteralBsSq = JSON.stringify(
+    JSON.stringify({ msg: "Authorization: CustomScheme code = 'a\\\\' status=401" }),
+  );
+  const outD2BsSq = redactSensitive(d2LiteralBsSq, [], {});
+  assert.equal(
+    (JSON.parse(JSON.parse(outD2BsSq) as string) as { msg: string }).msg,
+    'Authorization=[REDACTED] status=401',
+  );
+});
