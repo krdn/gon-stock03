@@ -2768,6 +2768,265 @@ test('#357 [TEMP 트리거 스키마 생략 재바인딩 방지]: main.signal �
     } finally {
       qualifiedStore.close();
     }
+
+    // (5) [C-M1] 빈 문자열 ATTACH 별칭("")의 동명 테이블에 스키마 생략 TEMP 트리거를 등록한 뒤
+    //     temp 동명 테이블을 추가하면 빈 별칭 누락 없이 충돌을 감지해 409 Fail-Closed(백업 0건·원본 무변이)해야 한다.
+    const emptyAliasDbPath = join(dir, 'empty-alias-main.sqlite');
+    const emptyAliasAuxPath = join(dir, 'empty-alias-aux.sqlite');
+    seedLegacyWithSignal(emptyAliasDbPath);
+    const eaAuxInit = new DatabaseSync(emptyAliasAuxPath);
+    eaAuxInit.exec('CREATE TABLE empty_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    eaAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: emptyAliasDbPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS ""').run(emptyAliasAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_empty_alias AFTER INSERT ON empty_sig
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('empty-alias:' || NEW.val);
+                END;
+                CREATE TEMP TABLE empty_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('empty-alias-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      '빈 ATTACH 별칭 충돌 중단 시 백업·스테이징 파일은 0건이어야 한다',
+    );
+    const verifyEmptyAliasDb = new DatabaseSync(emptyAliasDbPath, { readOnly: true });
+    try {
+      const ddl = (
+        verifyEmptyAliasDb
+          .prepare("SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = 'research_genomes'")
+          .get() as { sql: string }
+      ).sql;
+      assert.ok(ddl.includes('genome_id PRIMARY KEY'), '빈 별칭 충돌 중단 시 원본 스키마가 보존되어야 한다');
+    } finally {
+      verifyEmptyAliasDb.close();
+    }
+
+    // (6) [C-M2 ①] ATTACH DB에 스키마 생략 TEMP 트리거 등록 후 DETACH하여 고아 비발화 상태가 된 트리거는
+    //     main에 유일한 동명 테이블이 있더라도 EXPLAIN 실바인딩 검증으로 재활성화(0->1)를 409 Fail-Closed 차단해야 한다.
+    const detachUnqMainPath = join(dir, 'detach-unq-main.sqlite');
+    const detachUnqAuxPath = join(dir, 'detach-unq-aux.sqlite');
+    seedLegacyWithSignal(detachUnqMainPath);
+    const duAuxInit = new DatabaseSync(detachUnqAuxPath);
+    duAuxInit.exec('CREATE TABLE signal (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    duAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: detachUnqMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachUnqAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TABLE aux.only_aux_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_orphan_omitted AFTER INSERT ON only_aux_sig
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-omitted:' || NEW.val);
+                END;
+                DETACH DATABASE aux;
+                CREATE TABLE main.only_aux_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('detach-unq-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      'DETACH 스키마 생략 고아 트리거 차단 시 백업 파일은 0건이어야 한다',
+    );
+
+    // (7) [C-M2 ②] ATTACH DB에 스키마 명시(ON aux.sig) TEMP 트리거 등록 → DETACH → 동일 별칭 aux로 새 DB 재ATTACH 시
+    //     고아 트리거 재활성화(0->1)를 EXPLAIN 실바인딩 검증으로 409 Fail-Closed 차단해야 한다.
+    const detachQualMainPath = join(dir, 'detach-qual-main.sqlite');
+    const detachQualAux1Path = join(dir, 'detach-qual-aux1.sqlite');
+    const detachQualAux2Path = join(dir, 'detach-qual-aux2.sqlite');
+    seedLegacyWithSignal(detachQualMainPath);
+    for (const p of [detachQualAux1Path, detachQualAux2Path]) {
+      const aDb = new DatabaseSync(p);
+      aDb.exec('CREATE TABLE sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+      aDb.close();
+    }
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: detachQualMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachQualAux1Path);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_orphan_qual AFTER INSERT ON aux.sig
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-qual:' || NEW.val);
+                END;
+                DETACH DATABASE aux;
+              `);
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachQualAux2Path);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('detach-qual-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      'DETACH 후 재ATTACH 고아 트리거 차단 시 백업 파일은 0건이어야 한다',
+    );
+
+    // (8) [C-M2 ③] main에 동명 영속 트리거(main.dup)가 살아있고 temp.dup가 DETACH 고아인 경우에도
+    //     EXPLAIN 직계 트리거 개수(1 < 기대 2)로 고아 temp.dup를 정확히 적발해 409 Fail-Closed 차단해야 한다.
+    const detachSameNameMainPath = join(dir, 'detach-samename-main.sqlite');
+    const detachSameNameAuxPath = join(dir, 'detach-samename-aux.sqlite');
+    seedLegacyWithSignal(detachSameNameMainPath);
+    const dsnAux = new DatabaseSync(detachSameNameAuxPath);
+    dsnAux.exec('CREATE TABLE sig_dup (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    dsnAux.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: detachSameNameMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachSameNameAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER dup AFTER INSERT ON sig_dup
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-dup:' || NEW.val);
+                END;
+                DETACH DATABASE aux;
+                CREATE TABLE main.sig_dup (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                CREATE TABLE main.sig_dup_audit (val TEXT NOT NULL);
+                CREATE TRIGGER main.dup AFTER INSERT ON sig_dup
+                BEGIN
+                  INSERT INTO sig_dup_audit (val) VALUES (NEW.val);
+                END;
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+
+    // (9) [C-M1/C-M2 정상 보존] 살아있는 main·temp·ATTACH(aux 및 빈 별칭 "") TEMP 트리거(INSERT·UPDATE OF·DELETE·INSTEAD OF 뷰)는
+    //     EXPLAIN 검증을 통과해 정상 마이그레이션되고 원본 발화 대상이 100% 유지되어야 한다.
+    const liveAllMainPath = join(dir, 'live-all-main.sqlite');
+    const liveAllAuxPath = join(dir, 'live-all-aux.sqlite');
+    const liveAllEmptyAliasPath = join(dir, 'live-all-empty-alias.sqlite');
+    seedLegacyWithSignal(liveAllMainPath);
+    const liveAuxInit = new DatabaseSync(liveAllAuxPath);
+    liveAuxInit.exec('CREATE TABLE aux_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    liveAuxInit.close();
+    const liveEaInit = new DatabaseSync(liveAllEmptyAliasPath);
+    liveEaInit.exec('CREATE TABLE ea_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    liveEaInit.close();
+
+    const liveStore = createResearchStoreForTesting(
+      {
+        researchDbPath: liveAllMainPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      },
+      {
+        configureDatabase(db) {
+          db.prepare('ATTACH DATABASE ? AS aux').run(liveAllAuxPath);
+          db.prepare('ATTACH DATABASE ? AS ""').run(liveAllEmptyAliasPath);
+          db.exec(`
+            CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+            CREATE TEMP TABLE temp_only (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+            CREATE VIEW main.v_sig AS SELECT id, val FROM main.signal;
+
+            CREATE TEMP TRIGGER tr_live_main_upd AFTER UPDATE OF val ON main.signal
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('main-upd:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_temp_del BEFORE DELETE ON temp.temp_only
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('temp-del:' || OLD.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_aux_ins AFTER INSERT ON aux.aux_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('aux-ins:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_ea_ins AFTER INSERT ON "".ea_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('ea-ins:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_view_ins INSTEAD OF INSERT ON main.v_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('view-ins:' || NEW.val);
+            END;
+          `);
+        },
+      },
+    );
+    try {
+      const db = (liveStore as unknown as { db: DatabaseSync }).db;
+      db.exec("INSERT INTO main.signal (id, val) VALUES (1, 'v0')");
+      db.exec("UPDATE main.signal SET val = 'v1' WHERE id = 1");
+      db.exec("INSERT INTO temp.temp_only (id, val) VALUES (1, 't1')");
+      db.exec('DELETE FROM temp.temp_only WHERE id = 1');
+      db.exec("INSERT INTO aux.aux_sig (id, val) VALUES (1, 'a1')");
+      db.exec(`INSERT INTO "".ea_sig (id, val) VALUES (1, 'e1')`);
+      db.exec("INSERT INTO main.v_sig (id, val) VALUES (2, 'vw1')");
+      const logs = (db.prepare('SELECT src FROM temp_log').all() as Array<{ src: string }>).map((r) => r.src);
+      assert.deepEqual(logs, ['main-upd:v1', 'temp-del:t1', 'aux-ins:a1', 'ea-ins:e1', 'view-ins:vw1']);
+    } finally {
+      liveStore.close();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

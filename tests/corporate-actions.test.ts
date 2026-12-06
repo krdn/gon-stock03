@@ -44,6 +44,7 @@ import {
   readCorporateActionSnapshotReadOnly,
   type ResearchStoreOptions,
 } from '../server/research/research-store.ts';
+import { ResearchHttpError } from '../server/research/types.ts';
 import {
   RAW_EXECUTION_DIAGNOSTIC_LABELS,
   formatRawExecutionDiagnosticLabel,
@@ -1746,8 +1747,14 @@ test('13. [Phase 0-B P1-6] 단일 원천 KRX 휴장일(2022~2027) 정합화: 202
 });
 
 test('14. [#337 2-2 회귀] append-only 트리거 대조 SELECT의 BEGIN IMMEDIATE 통합, 신규 테이블~트리거 단일 트랜잭션 원자화, 중첩 SAVEPOINT 롤백 및 configureDatabase 캡슐화를 검증한다', () => {
-  const { SQLITE_OK, SQLITE_DENY, SQLITE_CREATE_TRIGGER, SQLITE_DROP_TRIGGER, SQLITE_TRANSACTION } =
-    sqliteConstants;
+  const {
+    SQLITE_OK,
+    SQLITE_DENY,
+    SQLITE_CREATE_TRIGGER,
+    SQLITE_DROP_TRIGGER,
+    SQLITE_TRANSACTION,
+    SQLITE_SAVEPOINT,
+  } = sqliteConstants;
   const tmpDir = mkdtempSync(join(tmpdir(), 'gon-ca-337-atomicity-'));
 
   try {
@@ -1892,6 +1899,34 @@ test('14. [#337 2-2 회귀] append-only 트리거 대조 SELECT의 BEGIN IMMEDIA
       nestedDb.exec('ROLLBACK');
     } finally {
       nestedDb.close();
+    }
+
+    // (3-b) [C-m1] 중첩 SAVEPOINT의 RELEASE 실패 후 정리(ROLLBACK TO + RELEASE)까지 연속 거부되어
+    //       내부 세이브포인트가 잔류할 때, 정리 실패를 삼키지 않고 cause(원 오류)와 외부 ROLLBACK 안내를 담아 전파해야 한다.
+    const cleanupFailDb = new DatabaseSync(racePath);
+    try {
+      cleanupFailDb.exec('BEGIN IMMEDIATE');
+      cleanupFailDb.setAuthorizer((actionCode, arg1) => {
+        if (actionCode === SQLITE_SAVEPOINT && arg1 === 'RELEASE') {
+          return SQLITE_DENY;
+        }
+        return SQLITE_OK;
+      });
+      assert.throws(
+        () => ensureCorporateActionAppendOnlyTriggers(cleanupFailDb),
+        (err: unknown) =>
+          err instanceof ResearchHttpError &&
+          err.status === 500 &&
+          err.code === 'TRIGGER_SAVEPOINT_CLEANUP_FAILED' &&
+          /ROLLBACK/.test(err.message) &&
+          err.cause instanceof Error &&
+          /not authorized/i.test(err.cause.message),
+      );
+      cleanupFailDb.setAuthorizer(null);
+      assert.equal(cleanupFailDb.isTransaction, true);
+      cleanupFailDb.exec('ROLLBACK');
+    } finally {
+      cleanupFailDb.close();
     }
 
     // (4) configureDatabase 캡슐화: 공개 ResearchStore 생성자에 비공식 configureDatabase 속성을 주입해도 무시되고,

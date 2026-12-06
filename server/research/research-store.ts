@@ -1598,8 +1598,22 @@ export function ensureCorporateActionAppendOnlyTriggers(db: DatabaseSync): {
         try {
           db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
           db.exec(`RELEASE SAVEPOINT ${savepointName}`);
-        } catch {
-          // 세이브포인트 롤백 실패 무시
+        } catch (cleanupErr) {
+          const origMsg = err instanceof Error ? err.message : String(err);
+          const cleanupMsg =
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          const savepointErr = new ResearchHttpError(
+            500,
+            'TRIGGER_SAVEPOINT_CLEANUP_FAILED',
+            `기업행위 append-only 트리거 세이브포인트(${savepointName}) 롤백·해제 정리에 실패해 외부 트랜잭션에 내부 세이브포인트가 잔류할 수 있습니다. 외부 트랜잭션을 즉시 ROLLBACK하세요(원인: ${origMsg}; 정리 실패: ${cleanupMsg}).`,
+            {
+              savepointName,
+              originalError: origMsg,
+              cleanupError: cleanupMsg,
+            },
+          );
+          savepointErr.cause = err;
+          throw savepointErr;
         }
       }
       throw err;
@@ -2143,18 +2157,20 @@ function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): str
   return `${sql.slice(0, createEnd)} TEMP${sql.slice(createEnd)}`;
 }
 
-interface ParsedTriggerTarget {
+interface ParsedTriggerHeader {
   readonly targetSchema: string | null;
   readonly targetTable: string;
+  readonly event: 'insert' | 'update' | 'delete';
+  readonly updateOfColumns: readonly string[] | null;
 }
 
 /**
  * SQLite `CREATE [TEMP|TEMPORARY] TRIGGER` 헤더를 토큰 단위로 해석해
- * `ON [target_schema.]target_table` 대상 스키마·테이블(또는 뷰) 식별자를 추출한다.
- * 주석·문자열 리터럴·인용 식별자(`"..."`/`[...]`/`` `...` ``)·`UPDATE OF col1, col2` 및
+ * 이벤트(`INSERT`/`UPDATE [OF ...]`/`DELETE`)와 `ON [target_schema.]target_table` 대상 스키마·테이블(또는 뷰) 식별자를 추출한다.
+ * 빈 문자열 `ATTACH` 스키마 별칭(`""`), 주석·문자열 리터럴·인용 식별자(`"..."`/`[...]`/`` `...` ``)·`UPDATE OF col1, col2` 및
  * `WHEN`/`BEGIN...END` 본문의 오인식을 방지하며, 비표준 헤더는 `null`을 반환해 Fail-Closed 처리한다.
  */
-function parseTriggerTargetFromCreateSql(sql: string): ParsedTriggerTarget | null {
+function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | null {
   const tokens = tokenizeSqliteSql(sql);
   let idx = 0;
   if (!isUnquotedKeyword(tokens[idx], 'create')) return null;
@@ -2171,14 +2187,15 @@ function parseTriggerTargetFromCreateSql(sql: string): ParsedTriggerTarget | nul
   ) {
     idx += 3;
   }
-  // [schema.]trigger_name
+  // [schema.]trigger_name (빈 문자열 스키마 별칭 "" 허용)
   const trigFirst = readDdlIdentifierValue(tokens[idx]);
-  if (!trigFirst) return null;
+  if (trigFirst === null) return null;
   if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
     const trigSecond = readDdlIdentifierValue(tokens[idx + 2]);
     if (!trigSecond) return null;
     idx += 3;
   } else {
+    if (!trigFirst) return null;
     idx += 1;
   }
   // 선택 타이밍: BEFORE | AFTER | INSTEAD OF (생략 시 BEFORE)
@@ -2188,34 +2205,46 @@ function parseTriggerTargetFromCreateSql(sql: string): ParsedTriggerTarget | nul
     idx += 2;
   }
   // 이벤트: DELETE | INSERT | UPDATE [OF col1, col2, ...]
-  if (isUnquotedKeyword(tokens[idx], 'delete') || isUnquotedKeyword(tokens[idx], 'insert')) {
+  let event: 'insert' | 'update' | 'delete';
+  let updateOfColumns: string[] | null = null;
+  if (isUnquotedKeyword(tokens[idx], 'delete')) {
+    event = 'delete';
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'insert')) {
+    event = 'insert';
     idx += 1;
   } else if (isUnquotedKeyword(tokens[idx], 'update')) {
+    event = 'update';
     idx += 1;
     if (isUnquotedKeyword(tokens[idx], 'of')) {
       idx += 1;
-      if (!readDdlIdentifierValue(tokens[idx])) return null;
+      const firstCol = readDdlIdentifierValue(tokens[idx]);
+      if (!firstCol) return null;
+      updateOfColumns = [firstCol];
       idx += 1;
       while (tokens[idx]?.kind === 'punct' && tokens[idx].value === ',') {
         idx += 1;
-        if (!readDdlIdentifierValue(tokens[idx])) return null;
+        const nextCol = readDdlIdentifierValue(tokens[idx]);
+        if (!nextCol) return null;
+        updateOfColumns.push(nextCol);
         idx += 1;
       }
     }
   } else {
     return null;
   }
-  // ON [target_schema.]target_table
+  // ON [target_schema.]target_table (빈 문자열 스키마 별칭 "" 허용)
   if (!isUnquotedKeyword(tokens[idx], 'on')) return null;
   idx += 1;
   const targetFirst = readDdlIdentifierValue(tokens[idx]);
-  if (!targetFirst) return null;
+  if (targetFirst === null) return null;
   if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
     const targetSecond = readDdlIdentifierValue(tokens[idx + 2]);
     if (!targetSecond) return null;
-    return { targetSchema: targetFirst, targetTable: targetSecond };
+    return { targetSchema: targetFirst, targetTable: targetSecond, event, updateOfColumns };
   }
-  return { targetSchema: null, targetTable: targetFirst };
+  if (!targetFirst) return null;
+  return { targetSchema: null, targetTable: targetFirst, event, updateOfColumns };
 }
 
 function pickGenomeRowField(row: Record<string, unknown>, lowerColName: string): unknown {
@@ -2526,9 +2555,153 @@ export class ResearchStore {
   }
 
   /**
-   * `TEMP` 트리거 재생성 전에 스키마를 생략한 `ON <tbl>` 대상이 복수 스키마(`temp`·`main`·첨부 DB)에
-   * 동명 테이블/뷰로 공존하는지 검사한다. 스키마 생략 + 동명 충돌 시 재생성 과정에서 발화 대상이
-   * 원래 스키마(`main.<tbl>` 등)에서 `temp.<tbl>` 등으로 조용히 재바인딩될 수 있으므로 Fail-Closed 중단한다.
+   * 데이터 변이가 전혀 없는 읽기 전용 `EXPLAIN` 바이트코드로 `TEMP` 트리거가 실제로
+   * `resolvedSchema.targetTable`에 현재 바인딩되어 있는지 확인한다.
+   * `ATTACH` 후 `DETACH`되어 비발화 상태로 남은 고아 `TEMP` 트리거(스키마 생략 및 스키마 명시·재`ATTACH` 포함)가
+   * 마이그레이션 재생성 중 의도치 않게 재활성화(`0 → 1`)되는 사고를 Fail-Closed 차단한다.
+   */
+  private verifyTempTriggerCurrentlyBound(
+    trg: { name: string; tblName: string; sql: string },
+    parsed: ParsedTriggerHeader,
+    resolvedSchema: string,
+  ): void {
+    const escSchema = escapeSqliteIdentifier(resolvedSchema);
+    const escTable = escapeSqliteIdentifier(parsed.targetTable);
+    const displaySchema = resolvedSchema === '' ? '""' : resolvedSchema;
+
+    let explainSql: string;
+    let probedUpdateCol: string | null = null;
+    if (parsed.event === 'insert') {
+      explainSql = `EXPLAIN INSERT INTO "${escSchema}"."${escTable}" DEFAULT VALUES`;
+    } else if (parsed.event === 'delete') {
+      explainSql = `EXPLAIN DELETE FROM "${escSchema}"."${escTable}" WHERE 0`;
+    } else {
+      const xCols = this.db
+        .prepare(`PRAGMA "${escSchema}".table_xinfo("${escTable}")`)
+        .all() as Array<{ name?: unknown; hidden?: unknown }>;
+      const writableCols = xCols
+        .filter((c) => typeof c.name === 'string' && c.name.length > 0 && Number(c.hidden ?? 0) === 0)
+        .map((c) => String(c.name));
+      if (parsed.updateOfColumns !== null) {
+        const lowerWanted = new Set(parsed.updateOfColumns.map((c) => toSqliteAsciiLower(c)));
+        probedUpdateCol = writableCols.find((c) => lowerWanted.has(toSqliteAsciiLower(c))) ?? null;
+      } else {
+        probedUpdateCol = writableCols[0] ?? null;
+      }
+      if (probedUpdateCol === null) {
+        throw new ResearchHttpError(
+          409,
+          'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+          `임시 트리거(${trg.name})의 UPDATE 대상(${displaySchema}.${parsed.targetTable})에서 바인딩 검증용 쓰기 가능 컬럼을 확인할 수 없어 마이그레이션을 Fail-Closed 중단했습니다.`,
+        );
+      }
+      const escCol = escapeSqliteIdentifier(probedUpdateCol);
+      explainSql = `EXPLAIN UPDATE "${escSchema}"."${escTable}" SET "${escCol}" = NULL WHERE 0`;
+    }
+
+    let explainRows: Array<{ addr?: unknown; opcode?: unknown; p4?: unknown }>;
+    try {
+      explainRows = this.db.prepare(explainSql).all() as Array<{
+        addr?: unknown;
+        opcode?: unknown;
+        p4?: unknown;
+      }>;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})의 실제 바인딩 상태를 읽기 전용 EXPLAIN으로 검증하지 못해 마이그레이션을 Fail-Closed 중단했습니다(${displaySchema}.${parsed.targetTable}: ${msg}).`,
+      );
+    }
+
+    // EXPLAIN VDBE 출력은 BFS 순서이므로 최상위 문장(subprogs[0])의 Program opcode 개수만큼
+    // 바로 뒤따르는 직계 서브프로그램(subprogs[1 .. directProgramCount]) 헤더('-- TRIGGER <name>')만 검사한다.
+    const subprogs: Array<Array<{ addr?: unknown; opcode?: unknown; p4?: unknown }>> = [];
+    for (const row of explainRows) {
+      if (Number(row.addr) === 0) {
+        subprogs.push([row]);
+      } else if (subprogs.length > 0) {
+        subprogs[subprogs.length - 1].push(row);
+      }
+    }
+    const rootSubprog = subprogs[0] ?? [];
+    const directProgramCount = rootSubprog.filter((r) => r.opcode === 'Program').length;
+    const directChildren = subprogs.slice(1, 1 + directProgramCount);
+
+    const lowerTrigName = toSqliteAsciiLower(trg.name);
+    let observedDirectCount = 0;
+    for (const child of directChildren) {
+      const initRow = child[0];
+      if (
+        initRow?.opcode === 'Init' &&
+        typeof initRow.p4 === 'string' &&
+        initRow.p4.startsWith('-- TRIGGER ')
+      ) {
+        const emittedName = initRow.p4.slice('-- TRIGGER '.length);
+        if (toSqliteAsciiLower(emittedName) === lowerTrigName) {
+          observedDirectCount += 1;
+        }
+      }
+    }
+
+    // 대상 스키마(temp 제외)에 동명 영속 트리거가 동일 테이블·이벤트로 공존하면 EXPLAIN에 2회 나타나야
+    // temp 트리거까지 실제 바인딩된 것이다(1회만 나타나면 temp 트리거는 DETACH 고아 상태).
+    let expectedDirectCount = 1;
+    if (toSqliteAsciiLower(resolvedSchema) !== 'temp') {
+      const sameSchemaRows = this.db
+        .prepare(
+          `SELECT name, tbl_name, sql FROM "${escSchema}".sqlite_master
+           WHERE type = 'trigger' AND name = ? COLLATE NOCASE`,
+        )
+        .all(trg.name) as Array<{ name?: unknown; tbl_name?: unknown; sql?: unknown }>;
+      for (const sRow of sameSchemaRows) {
+        if (
+          typeof sRow.name !== 'string' ||
+          typeof sRow.tbl_name !== 'string' ||
+          typeof sRow.sql !== 'string' ||
+          toSqliteAsciiLower(sRow.name) !== lowerTrigName ||
+          toSqliteAsciiLower(sRow.tbl_name) !== toSqliteAsciiLower(parsed.targetTable)
+        ) {
+          continue;
+        }
+        const sParsed = parseTriggerHeaderFromCreateSql(sRow.sql);
+        if (!sParsed) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `동명 영속 트리거(${displaySchema}.${sRow.name})의 DDL을 안전하게 해석할 수 없어 마이그레이션을 중단했습니다.`,
+          );
+        }
+        const firesOnProbe =
+          sParsed.event === parsed.event &&
+          (parsed.event !== 'update' ||
+            sParsed.updateOfColumns === null ||
+            (probedUpdateCol !== null &&
+              sParsed.updateOfColumns.some(
+                (c) => toSqliteAsciiLower(c) === toSqliteAsciiLower(probedUpdateCol!),
+              )));
+        if (firesOnProbe) {
+          expectedDirectCount += 1;
+        }
+      }
+    }
+
+    if (observedDirectCount < expectedDirectCount) {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})가 현재 대상(${displaySchema}.${parsed.targetTable})에 실제 바인딩되어 있지 않아(DETACH 고아 트리거 등) 재생성 시 재활성화 위험으로 마이그레이션을 Fail-Closed 중단했습니다.`,
+      );
+    }
+  }
+
+  /**
+   * `TEMP` 트리거 재생성 전에:
+   * 1) `PRAGMA database_list`의 모든 스키마(빈 문자열 `ATTACH` 별칭 `""` 포함)를 순회해
+   *    스키마를 생략한 `ON <tbl>` 대상이 복수 스키마에 동명 테이블/뷰로 공존하면 재바인딩 위험으로 Fail-Closed 중단하고,
+   * 2) 스키마 생략·명시 여부와 무관하게 읽기 전용 `EXPLAIN`으로 현재 대상 테이블/뷰에 실제 바인딩되어 있는지 확인해
+   *    `DETACH`된 고아 `TEMP` 트리거의 재활성화(`0 → 1`)를 Fail-Closed 차단한다.
    */
   private assertTempTriggersSafeToRecreate(
     tempTriggers: ReadonlyArray<{ name: string; tblName: string; sql: string }>,
@@ -2536,10 +2709,12 @@ export class ResearchStore {
     if (tempTriggers.length === 0) return;
 
     const dbListRows = this.db.prepare('PRAGMA database_list').all() as Array<{ name?: unknown }>;
+    const attachedSchemaByLowerName = new Map<string, string>();
     const schemasByLowerTarget = new Map<string, string[]>();
     for (const row of dbListRows) {
-      if (typeof row.name !== 'string' || row.name.length === 0) continue;
+      if (typeof row.name !== 'string') continue;
       const schemaName = row.name;
+      attachedSchemaByLowerName.set(toSqliteAsciiLower(schemaName), schemaName);
       const escSchema = escapeSqliteIdentifier(schemaName);
       const objRows = this.db
         .prepare(`SELECT name FROM "${escSchema}".sqlite_master WHERE type IN ('table', 'view')`)
@@ -2557,7 +2732,7 @@ export class ResearchStore {
     }
 
     for (const trg of tempTriggers) {
-      const parsed = parseTriggerTargetFromCreateSql(trg.sql);
+      const parsed = parseTriggerHeaderFromCreateSql(trg.sql);
       if (!parsed || toSqliteAsciiLower(parsed.targetTable) !== toSqliteAsciiLower(trg.tblName)) {
         throw new ResearchHttpError(
           500,
@@ -2565,24 +2740,40 @@ export class ResearchStore {
           `임시 트리거(${trg.name})의 ON 대상 DDL을 안전하게 해석할 수 없어 마이그레이션을 중단했습니다.`,
         );
       }
-      if (parsed.targetSchema !== null) {
-        continue;
-      }
+
       const matchingSchemas = schemasByLowerTarget.get(toSqliteAsciiLower(parsed.targetTable)) ?? [];
-      if (matchingSchemas.length > 1) {
-        throw new ResearchHttpError(
-          409,
-          'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
-          `임시 트리거(${trg.name})의 대상(${parsed.targetTable})에 스키마가 생략되어 있고 복수 스키마(${matchingSchemas.join(', ')})에 동명 객체가 존재해 재바인딩 위험으로 마이그레이션을 Fail-Closed 중단했습니다.`,
-        );
+      let resolvedSchema: string;
+      if (parsed.targetSchema !== null) {
+        const matchedSchema = attachedSchemaByLowerName.get(toSqliteAsciiLower(parsed.targetSchema));
+        if (matchedSchema === undefined || !matchingSchemas.includes(matchedSchema)) {
+          const displaySchema = parsed.targetSchema === '' ? '""' : parsed.targetSchema;
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+            `임시 트리거(${trg.name})의 명시 대상(${displaySchema}.${parsed.targetTable})이 현재 연결된 카탈로그에 존재하지 않아(DETACH 고아 트리거 등) 마이그레이션을 Fail-Closed 중단했습니다.`,
+          );
+        }
+        resolvedSchema = matchedSchema;
+      } else {
+        if (matchingSchemas.length > 1) {
+          const displaySchemas = matchingSchemas.map((s) => (s === '' ? '""' : s)).join(', ');
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+            `임시 트리거(${trg.name})의 대상(${parsed.targetTable})에 스키마가 생략되어 있고 복수 스키마(${displaySchemas})에 동명 객체가 존재해 재바인딩 위험으로 마이그레이션을 Fail-Closed 중단했습니다.`,
+          );
+        }
+        if (matchingSchemas.length === 0) {
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+            `임시 트리거(${trg.name})의 대상 객체(${parsed.targetTable})가 현재 연결된 카탈로그에 존재하지 않아(DETACH 고아 트리거 등) 마이그레이션을 Fail-Closed 중단했습니다.`,
+          );
+        }
+        resolvedSchema = matchingSchemas[0];
       }
-      if (matchingSchemas.length === 0) {
-        throw new ResearchHttpError(
-          500,
-          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
-          `임시 트리거(${trg.name})의 대상 객체(${parsed.targetTable})를 카탈로그에서 확인할 수 없어 마이그레이션을 중단했습니다.`,
-        );
-      }
+
+      this.verifyTempTriggerCurrentlyBound(trg, parsed, resolvedSchema);
     }
   }
 
