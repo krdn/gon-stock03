@@ -236,10 +236,10 @@ export function reviseOrderWithMeta(
   const trackedState: TrackedDemoState = state;
   const trimmedRequestId = typeof input.requestId === 'string' ? input.requestId.trim() : '';
   const revisionRequestId = trimmedRequestId.length > 0 ? trimmedRequestId : undefined;
+  const receipts = Array.isArray(trackedState.demoReviseReceipts)
+    ? trackedState.demoReviseReceipts
+    : [];
   if (revisionRequestId !== undefined) {
-    const receipts = Array.isArray(trackedState.demoReviseReceipts)
-      ? trackedState.demoReviseReceipts
-      : [];
     const receipt = receipts.find(r => r && typeof r === 'object' && r.requestId === revisionRequestId);
     if (receipt) {
       if (
@@ -277,11 +277,15 @@ export function reviseOrderWithMeta(
   if (target.status !== 'pending' || targetOrderType === 'MARKET') {
     throw new DemoOrderError(409, 'demo-order-not-pending', '미체결 지정가 주문만 정정할 수 있습니다.');
   }
-  // 영수증 버퍼 상한 초과 퇴거 이력이 있는 경우, 무토큰(expectedRevisedAt 생략) requestId 요청의 과거값 재적용을 원천 차단한다.
+  // 영수증 버퍼 상한 초과 퇴거 이력이 있거나, 구형 DB처럼 퇴거 플래그 없이 상한(500건)이 가득 찬 경우
+  // 무토큰(expectedRevisedAt 생략) 미적중 requestId 요청의 과거값 재적용을 보수적으로 409 차단한다.
+  const isEvicted =
+    trackedState.demoReviseReceiptsEvicted === true ||
+    (trackedState.demoReviseReceiptsEvicted !== false && receipts.length >= MAX_DEMO_REVISE_RECEIPTS);
   if (
     revisionRequestId !== undefined &&
     input.expectedRevisedAt === undefined &&
-    trackedState.demoReviseReceiptsEvicted === true
+    isEvicted
   ) {
     throw new DemoOrderError(
       409,
@@ -370,9 +374,10 @@ export function reviseOrderWithMeta(
     const prevReceipts = Array.isArray(trackedState.demoReviseReceipts)
       ? trackedState.demoReviseReceipts
       : [];
-    if (prevReceipts.length >= MAX_DEMO_REVISE_RECEIPTS) {
-      trackedState.demoReviseReceiptsEvicted = true;
-    }
+    const willEvict =
+      trackedState.demoReviseReceiptsEvicted === true ||
+      prevReceipts.length >= MAX_DEMO_REVISE_RECEIPTS;
+    trackedState.demoReviseReceiptsEvicted = willEvict;
     const nextReceipts = prevReceipts.slice(0, MAX_DEMO_REVISE_RECEIPTS - 1);
     nextReceipts.unshift({
       requestId: revisionRequestId,

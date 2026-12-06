@@ -30,7 +30,7 @@ import {
   computeDemoRiskMetrics,
 } from '../src/pages/dashboard-helpers.ts';
 
-test('항목 1: 지정가 주문 정정 후 원주문 requestId·원본 본문 재시도는 기존 주문을 안전 반환하고 다른 본문은 400 거부한다', async () => {
+test('항목 1: 지정가 주문 정정 후 원주문 requestId·원본 본문 재시도는 기존 주문을 안전 반환하고 다른 본문은 400 거부한다', async (t) => {
   const state = initialState();
   const reqId = randomUUID();
   const originalPayload = {
@@ -69,6 +69,7 @@ test('항목 1: 지정가 주문 정정 후 원주문 requestId·원본 본문 �
 
   // HTTP + SQLite 재기동 경계에서도 원 접수 스냅샷이 유지되고 schema_version === 1을 보존한다.
   const dir = mkdtempSync(join(tmpdir(), 'issue312-place-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'workspace.sqlite');
   const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
   const httpReqId = randomUUID();
@@ -126,7 +127,6 @@ test('항목 1: 지정가 주문 정정 후 원주문 requestId·원본 본문 �
   const versionRow = checkDb.prepare('SELECT schema_version FROM workspace WHERE id=1').get() as { schema_version: number };
   assert.equal(versionRow.schema_version, 1);
   checkDb.close();
-  rmSync(dir, { recursive: true, force: true });
 });
 
 test('항목 2: orderReviseInput.requestId 멱등 재시도, 충돌 fail-closed, 실패 비기록, 크기 상한 및 하위호환을 검증한다', async () => {
@@ -592,8 +592,9 @@ test('항목 10: dashboard-helpers.ts calcDemoFee는 shared/contracts.ts 단일 
   assert.equal(metrics.availableCash, 1_000_000 - expectedReserved);
 });
 
-test('Track A 조건 #4: GET /api/state 및 주문·정정 HTTP 원시 JSON에서 내부 필드(demoReviseReceipts·originalQty·originalPrice)를 제외하고 SQLite 재기동 후에도 멱등성을 유지한다', async () => {
+test('Track A 조건 #4: GET /api/state 및 주문·정정 HTTP 원시 JSON에서 내부 필드(demoReviseReceipts·originalQty·originalPrice)를 제외하고 SQLite 재기동 후에도 멱등성을 유지한다', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'issue312-tracka-cond4-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'workspace.sqlite');
   const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
   const placeReqId = randomUUID();
@@ -730,7 +731,6 @@ test('Track A 조건 #4: GET /api/state 및 주문·정정 HTTP 원시 JSON에�
   } finally {
     await srv.close();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -881,8 +881,9 @@ test('C-M1 회귀: R1 멱등 재시도는 revision 증가 0회로 200 반환하�
   }
 });
 
-test('C-M2 회귀: 500건 영수증 퇴거 및 SQLite 재개방 후 무토큰 지연 requestId 재시도는 409 거부(롤백 0건), 최신 토큰 신규 정정은 200, 내부 키 HTTP 노출 0건', async () => {
+test('C-M2 회귀: 500건 영수증 퇴거 및 SQLite 재개방 후 무토큰 지연 requestId 재시도는 409 거부(롤백 0건), 최신 토큰 신규 정정은 200, 내부 키 HTTP 노출 0건', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'issue312-cm2-eviction-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'workspace.sqlite');
   const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
   const k0 = randomUUID();
@@ -969,6 +970,166 @@ test('C-M2 회귀: 500건 영수증 퇴거 및 SQLite 재개방 후 무토큰 �
   } finally {
     await srv.close();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R3 회귀: 구형 500건 버퍼(플래그 누락) fail-closed 409, 정확히 500건(false) 재개방 후 501건째 200→true 전환, false/true 모두 HTTP 원시 JSON 비노출', async (t) => {
+  const headers = { 'Content-Type': 'application/json', 'X-Workbench': 'local' };
+  const assertNoInternalKeys = (rawText: string, label: string) => {
+    for (const key of ['demoReviseReceipts', 'demoReviseReceiptsEvicted', 'originalQty', 'originalPrice']) {
+      assert.equal(rawText.includes(key), false, `${label}: 내부 키 ${key}가 원시 JSON에 노출되면 안 됩니다`);
+    }
+  };
+
+  // ① 구형 DB(demoReviseReceiptsEvicted 필드 누락 + 영수증 500건 포화) 재개방 -> 무토큰 미적중 requestId는 409 fail-closed
+  {
+    const legacyDir = mkdtempSync(join(tmpdir(), 'issue312-r3-legacy-full-'));
+    t.after(() => rmSync(legacyDir, { recursive: true, force: true }));
+    const legacyDbPath = join(legacyDir, 'workspace.sqlite');
+    const evictedKey = randomUUID();
+    let orderId = '';
+
+    let store = new Store(legacyDbPath);
+    try {
+      store.update(state => {
+        const order = placeOrder(state, { code: '005930', side: 'buy', qty: 1, price: 70_000, requestId: randomUUID() });
+        orderId = order.id;
+        reviseOrder(state, { id: orderId, qty: 1, price: 70_001, requestId: evictedKey });
+        for (let i = 1; i <= MAX_DEMO_REVISE_RECEIPTS; i++) {
+          reviseOrder(state, { id: orderId, qty: 1, price: 70_001 + i, requestId: randomUUID() });
+        }
+      });
+    } finally {
+      store.close();
+    }
+
+    // 이전 엔진(c9e4806d 등)이 저장한 것처럼 demoReviseReceiptsEvicted 필드를 SQLite에서 제거한다.
+    const rawDb = new DatabaseSync(legacyDbPath);
+    try {
+      const row = rawDb.prepare('SELECT body FROM workspace WHERE id=1').get() as { body: string };
+      const parsed = JSON.parse(row.body) as Record<string, unknown>;
+      delete parsed.demoReviseReceiptsEvicted;
+      assert.equal(Array.isArray(parsed.demoReviseReceipts) ? parsed.demoReviseReceipts.length : -1, MAX_DEMO_REVISE_RECEIPTS);
+      rawDb.prepare('UPDATE workspace SET body=? WHERE id=1').run(JSON.stringify(parsed));
+    } finally {
+      rawDb.close();
+    }
+
+    store = new Store(legacyDbPath);
+    const srv = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+    try {
+      const before = store.read();
+      const replayRes = await fetch(`${srv.url}/api/orders/revise`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ id: orderId, qty: 1, price: 70_001, requestId: evictedKey }),
+      });
+      assert.equal(replayRes.status, 409);
+      assert.equal((await replayRes.json()).code, 'demo-order-revision-conflict');
+      const after = store.read();
+      assert.equal(after.orders[0].price, 70_501);
+      assert.equal(after.revision, before.revision);
+      assert.equal(after.events.length, before.events.length);
+    } finally {
+      await srv.close();
+      store.close();
+    }
+  }
+
+  // ② 신규 버퍼에서 정확히 500건 기록(미퇴거 false) -> 재개방 후 501건째 무토큰 200→true 전환 -> 502건째 무토큰 409,
+  //    그리고 false/true 양 상태 모두 GET /api/state · POST /api/orders · POST /api/orders/revise 원시 JSON 비노출
+  {
+    const boundaryDir = mkdtempSync(join(tmpdir(), 'issue312-r3-exact-500-'));
+    t.after(() => rmSync(boundaryDir, { recursive: true, force: true }));
+    const boundaryDbPath = join(boundaryDir, 'workspace.sqlite');
+    const placeReqId = randomUUID();
+    const firstReqId = randomUUID();
+    let orderId = '';
+
+    let store = new Store(boundaryDbPath);
+    let srv = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+    try {
+      const createRes = await fetch(`${srv.url}/api/orders`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 60_000, requestId: placeReqId }),
+      });
+      assert.equal(createRes.status, 200);
+      orderId = (await createRes.json()).order.id as string;
+
+      store.update(state => {
+        reviseOrder(state, { id: orderId, qty: 1, price: 60_001, requestId: firstReqId });
+        for (let i = 2; i <= MAX_DEMO_REVISE_RECEIPTS; i++) {
+          reviseOrder(state, { id: orderId, qty: 1, price: 60_000 + i, requestId: randomUUID() });
+        }
+      });
+
+      const persisted500 = store.read() as ReturnType<Store['read']> & {
+        demoReviseReceipts?: unknown[];
+        demoReviseReceiptsEvicted?: boolean;
+      };
+      assert.equal(persisted500.demoReviseReceipts?.length, MAX_DEMO_REVISE_RECEIPTS);
+      assert.equal(persisted500.demoReviseReceiptsEvicted, false);
+
+      // demoReviseReceiptsEvicted === false 상태에서 HTTP 원시 JSON 비노출 확인
+      const stateRawFalse = await (await fetch(`${srv.url}/api/state`)).text();
+      assertNoInternalKeys(stateRawFalse, 'GET /api/state (evicted=false)');
+      const placeRetryRawFalse = await (await fetch(`${srv.url}/api/orders`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 60_000, requestId: placeReqId }),
+      })).text();
+      assertNoInternalKeys(placeRetryRawFalse, 'POST /api/orders (evicted=false)');
+    } finally {
+      await srv.close();
+      store.close();
+    }
+
+    // SQLite 재개방 후 501건째 무토큰 신규 requestId -> 아직 미퇴거(false)이므로 200 성공 + evicted=true 전환
+    store = new Store(boundaryDbPath);
+    srv = await startTestServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }, fetch, 0));
+    try {
+      const rev501Res = await fetch(`${srv.url}/api/orders/revise`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ id: orderId, qty: 1, price: 60_501, requestId: randomUUID() }),
+      });
+      assert.equal(rev501Res.status, 200);
+      const rev501Raw = await rev501Res.text();
+      assertNoInternalKeys(rev501Raw, 'POST /api/orders/revise (501건째, evicted=true 전환)');
+      assert.equal(JSON.parse(rev501Raw).order.price, 60_501);
+
+      const persisted501 = store.read() as ReturnType<Store['read']> & { demoReviseReceiptsEvicted?: boolean };
+      assert.equal(persisted501.demoReviseReceiptsEvicted, true);
+
+      // demoReviseReceiptsEvicted === true 상태에서 GET /api/state · POST /api/orders 원시 JSON 비노출 확인
+      const stateRawTrue = await (await fetch(`${srv.url}/api/state`)).text();
+      assertNoInternalKeys(stateRawTrue, 'GET /api/state (evicted=true)');
+      const placeRetryRawTrue = await (await fetch(`${srv.url}/api/orders`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 60_000, requestId: placeReqId }),
+      })).text();
+      assertNoInternalKeys(placeRetryRawTrue, 'POST /api/orders (evicted=true)');
+
+      // 이제 퇴거 발생(true) 이후이므로 무토큰 미적중(퇴거된 firstReqId 및 신규 무토큰) 모두 409 차단 + 원장·revision 불변
+      const beforeBlock = store.read();
+      for (const reqId of [firstReqId, randomUUID()]) {
+        const blockedRes = await fetch(`${srv.url}/api/orders/revise`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ id: orderId, qty: 1, price: 60_001, requestId: reqId }),
+        });
+        assert.equal(blockedRes.status, 409);
+        assert.equal((await blockedRes.json()).code, 'demo-order-revision-conflict');
+      }
+      const afterBlock = store.read();
+      assert.equal(afterBlock.orders[0].price, 60_501);
+      assert.equal(afterBlock.revision, beforeBlock.revision);
+      assert.equal(afterBlock.events.length, beforeBlock.events.length);
+    } finally {
+      await srv.close();
+      store.close();
+    }
   }
 });
