@@ -133,6 +133,12 @@
   margin: 8px 0;
 }
 
+.current-order-table.is-reobserving,
+.history-list[aria-busy='true'] {
+  opacity: 0.78;
+  transition: opacity 0.15s ease;
+}
+
 .orders-panel-actions {
   display: flex;
   align-items: center;
