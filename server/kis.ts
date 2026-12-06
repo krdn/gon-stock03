@@ -2675,6 +2675,8 @@ export class KisClient {
     ) {
       this.intradayCache.delete(validCode);
       this.intradayCache.set(validCode, cached);
+      this.intradayCloseHours.delete(validCode);
+      this.intradayCloseHours.set(validCode, closeHour);
       return structuredClone(cached);
     }
     const pending = this.intradayRequests.get(validCode);

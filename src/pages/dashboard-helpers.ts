@@ -1,3 +1,4 @@
+import { calcDemoFee } from '../../shared/contracts.ts';
 import {
   equity,
   won,
@@ -32,8 +33,8 @@ const KST_DATETIME_FMT = new Intl.DateTimeFormat('sv-SE', {
   hourCycle: 'h23',
 });
 
-/** DEMO 지정가 예상 수수료(0.015% 올림) 계산. */
-export const calcDemoFee = (amount: number): number => Math.ceil((amount * 1.5) / 10000);
+/** DEMO 지정가 예상 수수료(0.015% 올림) 계산 — `shared/contracts.ts` 단일 구현 재수출. */
+export { calcDemoFee };
 
 /** 자산 배분 세그먼트 색상 팔레트. */
 export const DASH_ALLOC_COLORS = ['#2f62ad', '#3e8476', '#b6802e', '#765aa6', '#b23b44', '#397b91'] as const;

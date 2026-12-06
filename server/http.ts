@@ -29,13 +29,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
 import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
-import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder } from './engine.ts';
+import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrderWithMeta, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
 import { PaperBroker, PaperLocalRejectedError, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
-import type { StateSnapshot } from '../shared/model.ts';
+import type { Order, StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
 import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts';
@@ -723,7 +723,7 @@ export function makeServer(
           redactFn,
         );
         const snapshot: StateSnapshot = {
-          ...store.read(),
+          ...sanitizeDemoStateForResponse(store.read()),
           events: safeEvents,
           instanceId,
           startedAt,
@@ -1102,20 +1102,42 @@ export function makeServer(
           json(res, 200, {});
           return;
         }
+        if (path === '/api/orders/revise') {
+          const parsedRevise = orderReviseInput.parse(input);
+          const idempotentReplaySentinel = Symbol('demo-revise-idempotent-replay');
+          let replayedOrder: Order | null = null;
+          let reviseResponse: { order: Order; message: string };
+          try {
+            reviseResponse = store.update(state => {
+              const outcome = reviseOrderWithMeta(state, parsedRevise);
+              const sanitizedOrder = sanitizeDemoOrderForResponse(outcome.order);
+              // 멱등 재응답은 SQLite 쓰기와 revision 증가 없이 즉시 트랜잭션을 롤백해 무변이를 보장한다.
+              if (outcome.idempotent) {
+                replayedOrder = sanitizedOrder;
+                throw idempotentReplaySentinel;
+              }
+              return { order: sanitizedOrder, message: '미체결 데모 주문을 정정했습니다.' };
+            });
+          } catch (reviseErr) {
+            if (reviseErr === idempotentReplaySentinel && replayedOrder !== null) {
+              reviseResponse = { order: replayedOrder, message: '미체결 데모 주문을 정정했습니다.' };
+            } else {
+              throw reviseErr;
+            }
+          }
+          json(res, 200, reviseResponse);
+          return;
+        }
         const result = store.update(state => {
           switch (path) {
             case '/api/orders': {
-              const order = placeOrder(state, orderInput.parse(input));
+              const order = sanitizeDemoOrderForResponse(placeOrder(state, orderInput.parse(input)));
               return {
                 order,
                 message: (order.orderType ?? 'LIMIT') === 'MARKET'
                   ? '데모 시장가 주문을 현재 합성 시세로 즉시 체결했습니다.'
                   : '데모 주문을 접수했습니다. 체결은 다음 봉에서 평가합니다.',
               };
-            }
-            case '/api/orders/revise': {
-              const order = reviseOrder(state, orderReviseInput.parse(input));
-              return { order, message: '미체결 데모 주문을 정정했습니다.' };
             }
             case '/api/orders/cancel': cancelOrder(state, idInput.parse(input).id); return { message: '미체결 주문을 취소했습니다.' };
             case '/api/tick': advanceTick(state); return { message: `데모 봉 #${state.tick}에서 체결과 전략 신호를 평가했습니다.` };
@@ -1264,9 +1286,11 @@ export function makeServer(
         if (error instanceof KisFailure) {
           const status = error.kind === 'rate-limit'
             ? (error instanceof KisNotSent ? 503 : 429)
-            : error.kind === 'network' || error.kind === 'upstream'
-              ? 503
-              : 400;
+            : error.kind === 'contract'
+              ? 502
+              : error.kind === 'network' || error.kind === 'upstream'
+                ? 503
+                : 400;
           json(res, status, { error: error.message, code: `kis-${error.kind}` });
           return;
         }
@@ -1357,6 +1381,11 @@ export function makeServer(
         }, 60000)
       : undefined;
   scheduler?.unref();
+  /**
+   * 연결 소켓별 현재 처리 중인 HTTP 요청 수(`0` = 유휴 keep-alive, `>= 1` = 활성 요청 진행 중).
+   * 종료 시 유휴 keep-alive 소켓은 즉시 정리해 `server.close` 지연을 막고,
+   * 진행 중인 활성 요청 소켓은 응답 `close` 직후까지 보호한다.
+   */
   const sockets = new Map<import('node:net').Socket, number>();
   server.on('connection', socket => {
     sockets.set(socket, 0);
@@ -1369,6 +1398,7 @@ export function makeServer(
       const remaining = (sockets.get(socket) ?? 1) - 1;
       if (remaining <= 0) {
         sockets.set(socket, 0);
+        // 수신 중단(`server.close`) 이후 마지막 활성 응답을 마친 소켓만 즉시 닫아 드레인을 마무리한다.
         if (!server.listening) socket.destroy();
       } else {
         sockets.set(socket, remaining);
@@ -1630,6 +1660,11 @@ export function makeServer(
     };
   };
 
+  /**
+   * `server.close` 유휴 keep-alive 소켓 정리 패치:
+   * - `active <= 0`인 유휴 소켓만 즉시 파괴하고, 활성 요청이 진행 중인 소켓(`active > 0`)은 보존한다.
+   * - `rawClose`로 수신을 중단한 뒤 `shutdownGracefully`를 실행해 인플라이트 작업·배타 Lease를 안전하게 정리한다.
+   */
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
     const wasListening = server.listening;
