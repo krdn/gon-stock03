@@ -1,27 +1,26 @@
-# /etc/systemd/system/gon-stock03-backup.service
-# GON Stock03 일일 SQLite 온라인 백업 및 사본 복원 리허설 유닛 템플릿
+# ~/.config/systemd/user/gon-stock03-backup.service
+# GON Stock03 일일 SQLite 온라인 백업 및 0700 격리 사본 복원 리허설 유닛 템플릿 (비루트 systemd --user)
+#
+# prod-ctl.ts 배포·롤백·복원과 동일한 배타 잠금(%h/.local/state/gon-stock03/prod-ops.lock)을 flock으로 공유하여
+# 정기 백업과 장후 배포·복원 간 동시 실행 충돌을 원천 차단합니다.
 
 [Unit]
-Description=GON Stock03 Online SQLite Backup and Restore Rehearsal
-After=local-fs.target
+Description=GON Stock03 Online SQLite Backup and Restore Rehearsal (User Service)
 
 [Service]
 Type=oneshot
-User=gon
-Group=gon
-WorkingDirectory=/home/gon/llm-projects/gon-stock03
+WorkingDirectory=%h/srv/gon-stock03/active
 
-# 백업/검증 실패 시 P0 웹훅 알림을 발행할 수 있도록 0600 환경파일을 선택 로드
-EnvironmentFile=-/etc/gon-stock03/gon-stock03.env
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+EnvironmentFile=-%h/.config/gon-stock03/alert-webhook.env
 Environment=NODE_ENV=production
 Environment=TZ=Asia/Seoul
-Environment=STOCK_DATA_DIR=/home/gon/llm-projects/gon-stock03/data
-Environment=STOCK_BACKUP_DIR=/home/gon/llm-projects/gon-stock03/backups
+Environment=STOCK_DATA_DIR=%h/.local/share/gon-stock03/data
+Environment=STOCK_BACKUP_DIR=%h/.local/state/gon-stock03/backups
+Environment=XDG_STATE_HOME=%h/.local/state
 
-ExecStart=/usr/bin/npm run backup:sqlite
-ExecStartPost=/usr/bin/npm run backup:verify
-
-NoNewPrivileges=yes
-ProtectSystem=strict
-PrivateTmp=yes
-ReadWritePaths=/home/gon/llm-projects/gon-stock03/data /home/gon/llm-projects/gon-stock03/backups
+ExecStart=/usr/bin/flock -w 120 %h/.local/state/gon-stock03/prod-ops.lock /usr/bin/node --import tsx scripts/backup-sqlite.ts --data-dir %h/.local/share/gon-stock03/data --backup-dir %h/.local/state/gon-stock03/backups
+ExecStartPost=/usr/bin/flock -w 120 %h/.local/state/gon-stock03/prod-ops.lock /usr/bin/node --import tsx scripts/backup-sqlite.ts --verify --backup-dir %h/.local/state/gon-stock03/backups --live-data-dir %h/.local/share/gon-stock03/data --temp-dir %h/.local/state/gon-stock03/rehearsal

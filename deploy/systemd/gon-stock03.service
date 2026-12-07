@@ -1,49 +1,50 @@
-# /etc/systemd/system/gon-stock03.service
-# GON Stock03 모의매매 운용 서버 감독 유닛 템플릿 (비루트 · 루프백 전용 · 파일시스템 격리)
+# ~/.config/systemd/user/gon-stock03.service
+# GON Stock03 모의매매 상시 운영 서버 감독 유닛 템플릿 (비루트 systemd --user · 루프백 전용 · 코드/데이터 물리 분리)
 #
-# 보안 필수 사항:
-# 1. EnvironmentFile(/etc/gon-stock03/gon-stock03.env)은 반드시 0600 권한으로 관리하세요:
-#      sudo install -d -m 0750 -o root -g gon /etc/gon-stock03
-#      sudo install -m 0600 -o gon -g gon /dev/null /etc/gon-stock03/gon-stock03.env
-# 2. 외부 노출 시에도 서버는 반드시 HOST=127.0.0.1 루프백만 바인딩하며 Reverse Proxy를 경유합니다.
+# 운영 표준 및 보안 불변식:
+# 1. 비루트 사용자 세션(loginctl enable-linger gon · Linger=yes)의 ~/.config/systemd/user/에서 실행합니다.
+#    User=/Group= 지시자는 시스템 유닛(/etc/systemd/system) 전용이므로 systemd --user 경고 0건을 위해 기재하지 않습니다.
+# 2. WorkingDirectory는 심볼릭 링크를 사용하지 않는 실제 활성 릴리스 디렉터리(%h/srv/gon-stock03/active, 0700)이며,
+#    영속 SQLite 원장은 코드 폴더 외부(%h/.local/share/gon-stock03/data, 0700)로 완전 분리합니다.
+# 3. KIS 자격증명은 Environment=/EnvironmentFile=에 평문 기재하지 않고, scripts/start-prod.ts가 단일 PID 인프로세스로
+#    0600 권한의 %h/.config/gon-stock03/infisical-auth.json을 O_NOFOLLOW로 읽어 주입한 직후 INFISICAL_* 변수를 소거합니다.
+#    선택 설정인 %h/.config/gon-stock03/alert-webhook.env(0600)에는 단방향 P0 알림 웹훅(GON_STOCK_ALERT_WEBHOOK_URL)만 둡니다.
+# 4. Ubuntu systemd 259 비루트 --user 실측 확인된 하드닝(UMask=0077, NoNewPrivileges=yes, PrivateTmp=yes)을 적용합니다.
 
 [Unit]
-Description=GON Stock03 Paper Trading Workbench Server
-After=network-online.target
-Wants=network-online.target
+Description=GON Stock03 Paper Trading Workbench Server (User Service)
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
 Type=simple
-User=gon
-Group=gon
-WorkingDirectory=/home/gon/llm-projects/gon-stock03
+WorkingDirectory=%h/srv/gon-stock03/active
 
-# 민감 자격증명(KIS 모의 키 · 단방향 알림 웹훅 URL)은 0600 권한 환경파일로만 주입
-EnvironmentFile=/etc/gon-stock03/gon-stock03.env
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+# 선택 0600 단방향 알림 웹훅 설정 파일 (KIS 평문 키 미포함)
+EnvironmentFile=-%h/.config/gon-stock03/alert-webhook.env
 Environment=NODE_ENV=production
 Environment=TZ=Asia/Seoul
 Environment=HOST=127.0.0.1
 Environment=STOCK_PORT=4304
-Environment=STOCK_DATA_DIR=/home/gon/llm-projects/gon-stock03/data
-Environment=STOCK_BACKUP_DIR=/home/gon/llm-projects/gon-stock03/backups
-# 일반 실행(npm start / CLI)과 동일한 호스트 전역 단일 계좌 Lease 원장(${XDG_STATE_HOME}/gon-stock03/account-leases) 공유
-Environment=XDG_STATE_HOME=/home/gon/.local/state
+Environment=STOCK_COMPAT_PORT=4303
+Environment=STOCK_DATA_DIR=%h/.local/share/gon-stock03/data
+Environment=STOCK_BACKUP_DIR=%h/.local/state/gon-stock03/backups
+Environment=XDG_STATE_HOME=%h/.local/state
+Environment=INFISICAL_AUTH_FILE=%h/.config/gon-stock03/infisical-auth.json
+Environment=STOCK_SHUTDOWN_TIMEOUT_MS=10000
+Environment=STOCK_FORCE_EXIT_TIMEOUT_MS=20000
 
-# npm start와 동일하되 래퍼 프로세스 없이 단일 Node 24 PID가 직접 SIGTERM을 수신하도록 기동
-ExecStart=/usr/bin/node --import tsx server/index.ts
+# 자식 spawn 없이 단일 Node 24 PID가 직접 SIGTERM을 수신하도록 인프로세스 프로덕션 런처 기동
+ExecStart=/usr/bin/node --import tsx scripts/start-prod.ts
 
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
 TimeoutStopSec=30
 
-# 샌드박스 및 최소 권한 하드닝 (호스트 전역 계좌 Lease 디렉터리 포함)
-NoNewPrivileges=yes
-ProtectSystem=strict
-PrivateTmp=yes
-ReadWritePaths=/home/gon/llm-projects/gon-stock03/data /home/gon/llm-projects/gon-stock03/backups /home/gon/.local/state/gon-stock03
-
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

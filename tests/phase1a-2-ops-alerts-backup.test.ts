@@ -1108,45 +1108,69 @@ test('3. [1-3] P0 외부 알림기 & redactSensitive 보안 계약: http:// 거�
   }
 });
 
-test('4. [1-4] systemd 유닛 템플릿 3종 및 한국어 운영 문서 필수 보안·재시작 지시자 정합성 검증', () => {
+test('4. [1-4] systemd --user 유닛 템플릿 3종 및 한국어 운영 문서 필수 보안·재시작 지시자 정합성 검증', () => {
   const mainUnit = readFileSync(resolve('deploy/systemd/gon-stock03.service'), 'utf8');
   const backupUnit = readFileSync(resolve('deploy/systemd/gon-stock03-backup.service'), 'utf8');
   const backupTimer = readFileSync(resolve('deploy/systemd/gon-stock03-backup.timer'), 'utf8');
   const guideDoc = readFileSync(resolve('docs/operations/systemd-supervision.md'), 'utf8');
 
   for (const requiredDirective of [
-    'User=gon',
-    'Group=gon',
-    'WorkingDirectory=',
-    'ExecStart=',
+    'WorkingDirectory=%h/srv/gon-stock03/active',
+    'UMask=0077',
+    'NoNewPrivileges=yes',
+    'PrivateTmp=yes',
+    'EnvironmentFile=-%h/.config/gon-stock03/alert-webhook.env',
+    'Environment=NODE_ENV=production',
+    'Environment=TZ=Asia/Seoul',
     'Environment=HOST=127.0.0.1',
-    'EnvironmentFile=',
+    'Environment=STOCK_PORT=4304',
+    'Environment=STOCK_COMPAT_PORT=4303',
+    'Environment=STOCK_DATA_DIR=%h/.local/share/gon-stock03/data',
+    'Environment=STOCK_BACKUP_DIR=%h/.local/state/gon-stock03/backups',
+    'Environment=XDG_STATE_HOME=%h/.local/state',
+    'Environment=INFISICAL_AUTH_FILE=%h/.config/gon-stock03/infisical-auth.json',
+    'Environment=STOCK_SHUTDOWN_TIMEOUT_MS=10000',
+    'Environment=STOCK_FORCE_EXIT_TIMEOUT_MS=20000',
+    'ExecStart=/usr/bin/node --import tsx scripts/start-prod.ts',
     'Restart=on-failure',
     'RestartSec=5',
     'StartLimitIntervalSec=300',
     'StartLimitBurst=3',
     'KillSignal=SIGTERM',
     'TimeoutStopSec=30',
-    'NoNewPrivileges=yes',
-    'ProtectSystem=strict',
-    'ReadWritePaths=',
-    'PrivateTmp=yes',
+    'WantedBy=default.target',
   ]) {
     assert.ok(
       mainUnit.includes(requiredDirective),
       `gon-stock03.service에 ${requiredDirective} 지시자가 포함되어야 한다`,
     );
   }
+  const activeLines = mainUnit
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  assert.equal(
+    activeLines.some((line) => line.startsWith('User=') || line.startsWith('Group=')),
+    false,
+    '비루트 systemd --user 유닛에는 시스템 유닛 전용 User=/Group= 지시자가 없어야 한다',
+  );
   assert.equal(mainUnit.includes('User=root'), false, '비루트 실행이어야 한다');
 
   assert.ok(backupUnit.includes('Type=oneshot'));
-  assert.ok(backupUnit.includes('backup:sqlite'));
+  assert.ok(backupUnit.includes('WorkingDirectory=%h/srv/gon-stock03/active'));
+  assert.ok(backupUnit.includes('UMask=0077'));
   assert.ok(backupUnit.includes('NoNewPrivileges=yes'));
-  assert.ok(backupUnit.includes('ProtectSystem=strict'));
+  assert.ok(backupUnit.includes('/usr/bin/flock -w 120 %h/.local/state/gon-stock03/prod-ops.lock'));
+  assert.ok(backupUnit.includes('scripts/backup-sqlite.ts --data-dir %h/.local/share/gon-stock03/data'));
+  assert.ok(backupUnit.includes('scripts/backup-sqlite.ts --verify'));
+  assert.ok(backupUnit.includes('--temp-dir %h/.local/state/gon-stock03/rehearsal'));
 
   assert.ok(backupTimer.includes('Mon..Fri'));
   assert.ok(backupTimer.includes('16:10:00'));
   assert.ok(backupTimer.includes('Asia/Seoul'));
+  assert.ok(backupTimer.includes('Persistent=true'));
+  assert.ok(backupTimer.includes('AccuracySec=1min'));
+  assert.ok(backupTimer.includes('WantedBy=timers.target'));
 
   for (const keyword of ['0600', '127.0.0.1', 'backup:verify', 'GON_STOCK_ALERT_WEBHOOK_URL', 'protectiveResumeOnRestart']) {
     assert.ok(guideDoc.includes(keyword), `운영 가이드에 ${keyword} 안내가 포함되어야 한다`);
@@ -2482,17 +2506,13 @@ test('9. [R2-B2] systemd 유닛 환경 설정과 일반 사용자 실행 환경 
       undefined,
       'systemd 유닛이 프로젝트 로컬 분리 Lease 경로를 별도로 덮어쓰면 안 된다',
     );
-    assert.equal(unitEnvFromFile.XDG_STATE_HOME, '/home/gon/.local/state');
+    assert.equal(unitEnvFromFile.XDG_STATE_HOME, '%h/.local/state');
     assert.ok(
-      unitContent.includes('/home/gon/.local/state/gon-stock03'),
-      'ProtectSystem=strict 하에서 호스트 전역 Lease 상위 경로가 ReadWritePaths에 포함되어야 한다',
-    );
-    assert.ok(
-      guideContent.includes('/home/gon/.local/state/gon-stock03/account-leases'),
+      guideContent.includes('.local/state/gon-stock03/account-leases'),
       '운영 문서에 호스트 단일 Lease 원장 공유 규칙이 명시되어야 한다',
     );
 
-    // 실제 격리 홈 디렉터리로 치환하여 systemd 프로세스 환경 vs 일반 npm start/CLI 사용자 실행 환경 비교
+    // 실제 격리 홈 디렉터리로 %h 스펙자를 치환하여 systemd --user 프로세스 환경 vs 일반 npm start/CLI 사용자 실행 환경 비교
     const fakeHome = join(root, 'gon-home');
     const fakeXdgState = join(fakeHome, '.local', 'state');
     mkdirSync(fakeXdgState, { recursive: true });
@@ -2500,7 +2520,10 @@ test('9. [R2-B2] systemd 유닛 환경 설정과 일반 사용자 실행 환경 
     const systemdEnv: NodeJS.ProcessEnv = {
       NODE_ENV: 'production',
       HOME: fakeHome,
-      XDG_STATE_HOME: unitEnvFromFile.XDG_STATE_HOME.replace('/home/gon', fakeHome),
+      XDG_STATE_HOME: unitEnvFromFile.XDG_STATE_HOME.replace(/^%h(?=\/|$)/, fakeHome).replace(
+        '/home/gon',
+        fakeHome,
+      ),
       DATA_DIR: join(root, 'service-data'),
     };
     const interactiveUserEnv: NodeJS.ProcessEnv = {

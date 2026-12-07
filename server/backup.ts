@@ -38,7 +38,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
@@ -81,11 +81,67 @@ export const RESEARCH_REQUIRED_TABLES = [
   'corporate_action_events',
 ] as const;
 
-/** 고정 운영 서버 데이터 보호 경로(절대 복원 리허설 입력/임시 경로로 사용 불가). */
-const FIXED_PROTECTED_LIVE_DIRS = [
+/** 고정 운영 서버 영속 데이터 보호 경로(절대 개발·복원 리허설 입력/임시 경로로 사용 불가). */
+export const FIXED_PROTECTED_LIVE_DATA_DIRS = [
   '/home/gon/llm-projects/gon-stock03/data',
   '/home/gon/llm-projects/gon-stock03/.local',
+  '/home/gon/.local/share/gon-stock03/data',
+  '/home/gon/srv/gon-stock03/data',
 ] as const;
+
+/** 고정 운영 서버 백업 보관 보호 경로(절대 개발 DB·복원 리허설 임시 경로로 사용 불가). */
+export const FIXED_PROTECTED_LIVE_BACKUP_DIRS = [
+  '/home/gon/.local/state/gon-stock03/backups',
+] as const;
+
+/**
+ * 고정 운영 서버 데이터·백업 보호 경로 합집합(절대 개발·`dev:isolated`·복원 리허설 임시 경로로 사용 불가).
+ * `os.homedir()` 및 `/home/gon` 기준 경로를 모두 포함하며 존재 시 `realpath`로 정규화해 비교한다.
+ */
+export const FIXED_PROTECTED_LIVE_DIRS = [
+  ...FIXED_PROTECTED_LIVE_DATA_DIRS,
+  ...FIXED_PROTECTED_LIVE_BACKUP_DIRS,
+] as const;
+
+/**
+ * `/home/gon`, `os.homedir()`, 선택적 `env.HOME`을 기준으로 보호 대상 운영 데이터·백업 경로를
+ * 물리 정규 경로(`realpath` 기반) 목록으로 반환한다.
+ */
+export function resolveFixedProtectedLiveDirs(options: {
+  env?: NodeJS.ProcessEnv;
+  includeProtectedBackupDirs?: boolean;
+} = {}): string[] {
+  const includeBackups = options.includeProtectedBackupDirs !== false;
+  const homes = new Set<string>(['/home/gon', resolve(homedir())]);
+  const envHome = options.env?.HOME?.trim();
+  if (envHome && isAbsolute(envHome)) {
+    homes.add(resolve(envHome));
+  }
+
+  const rawCandidates = new Set<string>([...FIXED_PROTECTED_LIVE_DATA_DIRS]);
+  if (includeBackups) {
+    for (const dir of FIXED_PROTECTED_LIVE_BACKUP_DIRS) {
+      rawCandidates.add(dir);
+    }
+  }
+  for (const h of homes) {
+    rawCandidates.add(join(h, '.local', 'share', 'gon-stock03', 'data'));
+    rawCandidates.add(join(h, 'srv', 'gon-stock03', 'data'));
+    if (includeBackups) {
+      rawCandidates.add(join(h, '.local', 'state', 'gon-stock03', 'backups'));
+    }
+  }
+
+  const canonicals = new Set<string>();
+  for (const candidate of rawCandidates) {
+    try {
+      canonicals.add(resolveCanonicalPhysicalPath(candidate));
+    } catch {
+      canonicals.add(resolve(candidate));
+    }
+  }
+  return [...canonicals];
+}
 
 const SIDECAR_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
 
@@ -548,12 +604,23 @@ export function collectProtectedLivePaths(params: {
   additionalProtectedPaths?: readonly string[];
   env: NodeJS.ProcessEnv;
   cwd?: string;
+  /** `false`로 지정하면 읽기 전용 백업 스냅샷 루트(`~/.local/state/gon-stock03/backups`) 자체는 제외하고 운영 데이터 경로만 수집한다. */
+  includeProtectedBackupDirs?: boolean;
 }): string[] {
   const cwd = params.cwd ?? process.cwd();
   const candidateDirs = new Set<string>([
     resolve(cwd, '.local'),
-    ...FIXED_PROTECTED_LIVE_DIRS,
+    ...resolveFixedProtectedLiveDirs({
+      env: params.env,
+      includeProtectedBackupDirs: params.includeProtectedBackupDirs,
+    }),
   ]);
+  if (params.includeProtectedBackupDirs !== false) {
+    const envBackupDir = params.env.STOCK_BACKUP_DIR?.trim() || params.env.BACKUP_DIR?.trim();
+    if (envBackupDir) {
+      candidateDirs.add(resolve(cwd, envBackupDir));
+    }
+  }
 
   if (params.liveDataDir && params.liveDataDir.trim().length > 0) {
     candidateDirs.add(resolve(cwd, params.liveDataDir.trim()));
@@ -894,9 +961,26 @@ export async function runSqliteBackup(
     assertNoSymlinkInChain(runtimePaths.workspaceDir);
     assertNoSymlinkInChain(backupRootDir);
 
-    // N3: 어떠한 mkdirSync / chmodSync 호출보다 앞선 최선두에서 백업 루트와 전체 운영 보호 경로 합집합의
+    // N3: 어떠한 mkdirSync / chmodSync 호출보다 앞선 최선두에서 백업 루트와 전체 운영 데이터 보호 경로 합집합의
     // 동일·포함·조상·자손 충돌을 먼저 검사하여 거절 시 운영/조상 디렉터리 권한(예: 0750)을 단 1비트도 변경하지 않는다!
     const preCreateBackupRootReal = resolveCanonicalPhysicalPath(backupRootDir);
+    const preCreateDataDirReal = resolveCanonicalPhysicalPath(dataDir);
+    for (const protectedBackupDir of resolveFixedProtectedLiveDirs({
+      env,
+      includeProtectedBackupDirs: true,
+    }).filter((p) =>
+      !resolveFixedProtectedLiveDirs({ env, includeProtectedBackupDirs: false }).includes(p),
+    )) {
+      if (
+        isSameOrInsidePath(preCreateDataDirReal, protectedBackupDir) ||
+        isSameOrInsidePath(protectedBackupDir, preCreateDataDirReal)
+      ) {
+        throw new SqliteBackupError(
+          'LIVE_DB_PROTECTION_VIOLATION',
+          `운영 데이터 디렉터리(${dataDir})는 고정 운영 백업 보관 경로(${protectedBackupDir})와 겹칠 수 없습니다.`,
+        );
+      }
+    }
     const protectedLiveRealPaths = collectProtectedLivePaths({
       liveDataDir: dataDir,
       additionalProtectedPaths: [
@@ -908,6 +992,7 @@ export async function runSqliteBackup(
       ],
       env,
       cwd,
+      includeProtectedBackupDirs: false,
     });
     for (const protectedPath of protectedLiveRealPaths) {
       if (
@@ -1374,6 +1459,14 @@ export function verifySqliteBackup(
     additionalProtectedPaths: options.additionalProtectedPaths,
     env,
     cwd,
+    includeProtectedBackupDirs: true,
+  });
+  const protectedLiveDataOnlyRealPaths = collectProtectedLivePaths({
+    liveDataDir: options.liveDataDir,
+    additionalProtectedPaths: options.additionalProtectedPaths,
+    env,
+    cwd,
+    includeProtectedBackupDirs: false,
   });
 
   let rehearsalDir: string | null = null;
@@ -1392,7 +1485,7 @@ export function verifySqliteBackup(
     const { targetLabel, files } = resolveBackupFilesToVerify({
       backupDir: options.backupDir,
       backupFile: options.backupFile,
-      protectedRealPaths,
+      protectedRealPaths: protectedLiveDataOnlyRealPaths,
       env,
       cwd,
     });
@@ -1412,7 +1505,7 @@ export function verifySqliteBackup(
       assertProtectedLiveDbIsolated({
         candidatePath: srcBackupFile,
         role: 'target',
-        protectedRealPaths,
+        protectedRealPaths: protectedLiveDataOnlyRealPaths,
       });
       assertNoSymlinkInChain(srcBackupFile);
 

@@ -1574,6 +1574,7 @@ export function makeServer(
    */
   const stopAndCloseStore = async (
     timeoutMs = 2_500,
+    externalHttp?: { httpDrainedCleanly?: boolean; httpCloseError?: string },
   ): Promise<{
     ok: boolean;
     drained: boolean;
@@ -1583,9 +1584,9 @@ export function makeServer(
   }> => {
     const boundedMs = Math.max(50, Math.floor(timeoutMs));
     const startedMs = Date.now();
-    let shutdownFailed = false;
-    let httpCloseTimedOut = false;
-    let httpCloseError: string | undefined;
+    let shutdownFailed = externalHttp?.httpDrainedCleanly === false;
+    let httpCloseTimedOut = externalHttp?.httpDrainedCleanly === false;
+    let httpCloseError: string | undefined = externalHttp?.httpCloseError;
 
     server.closeIdleConnections?.();
     for (const [socket, active] of sockets) {
@@ -1605,7 +1606,8 @@ export function makeServer(
       const httpWaitMs = Math.min(3_000, Math.max(25, Math.floor(boundedMs / 2)));
       const fallbackTimer = setTimeout(() => {
         httpCloseTimedOut = true;
-        httpCloseError = `HTTP server close timed out after ${httpWaitMs}ms`;
+        const primaryTimeoutMsg = `HTTP server close timed out after ${httpWaitMs}ms`;
+        httpCloseError = httpCloseError ? `${httpCloseError} | ${primaryTimeoutMsg}` : primaryTimeoutMsg;
         server.closeAllConnections?.();
         finish();
       }, httpWaitMs);
@@ -1614,7 +1616,8 @@ export function makeServer(
         clearTimeout(fallbackTimer);
         if (closeErr) {
           shutdownFailed = true;
-          httpCloseError = `HTTP server close failed: ${closeErr.message}`;
+          const primaryErrMsg = `HTTP server close failed: ${closeErr.message}`;
+          httpCloseError = httpCloseError ? `${httpCloseError} | ${primaryErrMsg}` : primaryErrMsg;
         }
         finish();
       });
