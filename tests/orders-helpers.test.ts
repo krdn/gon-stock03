@@ -33,6 +33,7 @@ import {
   resolveKisOrderOrigin,
   resolveKisSnapshotState,
   resolveOrdersShortcutAction,
+  resolvePeriodFilterState,
   selectDemoWorkspaceProps,
   selectKisWorkspaceProps,
   shallowPropsEqual,
@@ -744,4 +745,64 @@ test('CSV 수식·제어문자 경계와 DEMO 정정/취소 HTTP 200 엄격 응�
   assert.equal(validateDemoCancelSuccessBody({ error: 'malformed', message: 'ok' }).valid, false);
   assert.equal(validateDemoCancelSuccessBody({ message: '  ' }).valid, false);
   assert.equal(validateDemoCancelSuccessBody({ message: '미체결 주문을 취소했습니다.' }).valid, true);
+});
+
+test('N-2 기간 필터 상태 해석기는 loading 일시 재관측 동안 직전 검증 기준일을 유지하고 실패·만료·최초 미확인 시 즉시 Fail-Closed 차단한다', () => {
+  // 1) 전체 기간('all')은 항상 inactive
+  assert.deepEqual(
+    resolvePeriodFilterState({
+      period: 'all',
+      referenceKstDate: null,
+      lastVerifiedKstDate: '20261115',
+      statusPhase: 'stale',
+    }),
+    { state: 'inactive', effectiveReferenceKstDate: null, unavailable: false, reobserving: false },
+  );
+
+  // 2) 현재 기준일이 유효하면 ready
+  assert.deepEqual(
+    resolvePeriodFilterState({
+      period: 'today',
+      referenceKstDate: '20261116',
+      lastVerifiedKstDate: '20261115',
+      statusPhase: 'ready',
+    }),
+    { state: 'ready', effectiveReferenceKstDate: '20261116', unavailable: false, reobserving: false },
+  );
+
+  // 3) 탭 복귀 등 일시 재관측(statusPhase='loading') + 직전 검증 기준일 보유 -> reobserving (DOM/포커스 유지 + 내보내기 잠금)
+  assert.deepEqual(
+    resolvePeriodFilterState({
+      period: '7d',
+      referenceKstDate: null,
+      lastVerifiedKstDate: '20261115',
+      statusPhase: 'loading',
+    }),
+    { state: 'reobserving', effectiveReferenceKstDate: '20261115', unavailable: false, reobserving: true },
+  );
+
+  // 4) 최초 미확인(직전 검증 기준일 없음) loading -> 즉시 Fail-Closed unavailable
+  assert.deepEqual(
+    resolvePeriodFilterState({
+      period: 'today',
+      referenceKstDate: null,
+      lastVerifiedKstDate: null,
+      statusPhase: 'loading',
+    }),
+    { state: 'unavailable', effectiveReferenceKstDate: null, unavailable: true, reobserving: false },
+  );
+
+  // 5) 재관측 실패/만료(stale·error·disconnected·partial) -> 직전 검증 기준일이 있어도 즉시 Fail-Closed unavailable
+  for (const failedPhase of ['stale', 'error', 'disconnected', 'partial'] as const) {
+    assert.deepEqual(
+      resolvePeriodFilterState({
+        period: '30d',
+        referenceKstDate: null,
+        lastVerifiedKstDate: '20261115',
+        statusPhase: failedPhase,
+      }),
+      { state: 'unavailable', effectiveReferenceKstDate: null, unavailable: true, reobserving: false },
+      `phase=${failedPhase}는 반드시 unavailable로 차단되어야 함`,
+    );
+  }
 });

@@ -401,9 +401,36 @@ test('전 엔드포인트 통합: 초기 상태 · 결정론 챔피언 해시 �
     const postGenBody = (await postGenRes.json()) as Record<string, any>;
     assert.equal(postGenBody.genome.genomeId, customLegacyGenome.id);
 
-    const ablRes = await srv.get(`/api/research/ablation/${DEFAULT_BASELINE_GENOME_ID}`);
-    assert.equal(ablRes.status, 200);
-    const ablBody = (await ablRes.json()) as Record<string, any>;
+    // 미산출 게놈 GET은 순수 읽기 전용(404 idle) -> POST 202 비동기 트리거 -> 폴링 -> GET 200 (U/H/E 검증)
+    const ablIdleRes = await srv.get(`/api/research/ablation/${DEFAULT_BASELINE_GENOME_ID}`);
+    assert.equal(ablIdleRes.status, 404);
+    const ablIdleBody = (await ablIdleRes.json()) as Record<string, any>;
+    assert.equal(ablIdleBody.error, 'ABLATION_NOT_COMPUTED');
+    assert.equal(ablIdleBody.status, 'idle');
+
+    const ablTriggerRes = await srv.post(`/api/research/ablation/${DEFAULT_BASELINE_GENOME_ID}`, {});
+    assert.equal(ablTriggerRes.status, 202);
+    const ablTriggerBody = (await ablTriggerRes.json()) as Record<string, any>;
+    assert.equal(ablTriggerBody.status, 'running');
+    assert.equal(ablTriggerBody.genomeId, DEFAULT_BASELINE_GENOME_ID);
+    assert.equal(typeof ablTriggerBody.jobId, 'string');
+    assert.ok(ablTriggerBody.jobId.length > 0);
+
+    let ablBody: Record<string, any> | null = null;
+    const ablDeadline = Date.now() + 20_000;
+    while (Date.now() < ablDeadline) {
+      const pollRes = await srv.get(`/api/research/ablation/${DEFAULT_BASELINE_GENOME_ID}`);
+      if (pollRes.status === 200) {
+        ablBody = (await pollRes.json()) as Record<string, any>;
+        break;
+      }
+      assert.equal(pollRes.status, 404);
+      const pollBody = (await pollRes.json()) as Record<string, any>;
+      assert.equal(pollBody.error, 'ABLATION_NOT_COMPUTED');
+      assert.equal(pollBody.status, 'running');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(ablBody !== null, 'Ablation 백그라운드 계산이 제한 시간 내 완료되어야 합니다.');
     assert.equal(ablBody.genomeId, DEFAULT_BASELINE_GENOME_ID);
     assert.ok(ablBody.ablation.arms.U && ablBody.ablation.arms.H && ablBody.ablation.arms.E);
 
@@ -1653,7 +1680,7 @@ test('[1차 감사 보완 #2 Astra B2+Opus M2] Candidate 불변 결속: 미완�
   }
 });
 
-test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache LRU(<=8)·종료 즉시 정리 · 3모드 동일 barIndex HALT · UPDATE SQL CAS 검증', () => {
+test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache LRU(<=8)·종료 즉시 정리 · 3모드 동일 barIndex HALT · UPDATE SQL CAS 검증', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'gon-research-arena-lru-halt-'));
   const workspacePath = join(tmpDir, 'ws.sqlite');
   const researchPath = join(tmpDir, 'res.sqlite');
@@ -1671,25 +1698,25 @@ test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache
     assert.equal(genomes.length, 3);
 
     // 1) 기준 batch 완주 해시 확보 및 종료 즉시 bundleCache === 0 검증
-    const batchRef = svc.arena.startArena({
+    const batchRef = await svc.arena.startArena({
       genomeIds: genomes,
       datasetId: 'synthetic-regime-benchmark',
       speedMode: 'batch',
     });
     assert.equal(svc.arena.getBundleCacheSize(), 1);
-    const batchCompleted = svc.arena.stepArena(batchRef.id, {});
+    const batchCompleted = await svc.arena.stepArena(batchRef.id, {});
     assert.equal(batchCompleted.state, 'completed');
     assert.equal(svc.arena.getBundleCacheSize(), 0, 'completed 전환 즉시 bundleCache에서 제거되어야 합니다.');
 
     // 2) 10개 활성 미완료 세션 생성 -> LRU 상한 8 이하 유지 + 축출된 첫 세션 완주 시 finalLedgerHash 100% 일치
     const activeSessions = [];
     for (let i = 0; i < 10; i++) {
-      const created = svc.arena.startArena({
+      const created = await svc.arena.startArena({
         genomeIds: genomes,
         datasetId: 'synthetic-regime-benchmark',
         speedMode: 'realtime',
       });
-      const stepped = svc.arena.stepArena(created.id, { bars: 10 });
+      const stepped = await svc.arena.stepArena(created.id, { bars: 10 });
       assert.equal(stepped.state, 'running');
       activeSessions.push(stepped);
       assert.ok(
@@ -1702,7 +1729,7 @@ test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache
     // 캐시에서 축출된 가장 오래된 세션(activeSessions[0])을 끝까지 완주시켜 해시 일치 검증
     let evicted = svc.store.getArenaSessionOrThrow(activeSessions[0]!.id);
     while (evicted.state !== 'completed') {
-      evicted = svc.arena.stepArena(evicted.id, { bars: 250 });
+      evicted = await svc.arena.stepArena(evicted.id, { bars: 250 });
     }
     assert.equal(
       evicted.finalLedgerHash,
@@ -1717,11 +1744,11 @@ test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache
     assert.equal(svc.arena.getBundleCacheSize(), 0, '전 세션 종료 후 bundleCache 크기는 0이어야 합니다.');
 
     // 3) [Astra M6] Arena UPDATE SQL CAS 충돌(409 REVISION_CONFLICT) 및 데이터 무결성 검증
-    const casArena = svc.arena.startArena({
+    const casArena = await svc.arena.startArena({
       genomeIds: genomes.slice(0, 2),
       speedMode: 'realtime',
     });
-    const afterFirstStep = svc.arena.stepArena(casArena.id, {
+    const afterFirstStep = await svc.arena.stepArena(casArena.id, {
       bars: 20,
       expectedRevision: casArena.revision,
     });
@@ -1729,7 +1756,7 @@ test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache
     assert.equal(afterFirstStep.tapeCursor, 20);
 
     // 오래된 revision(1)으로 stepArena 및 store.updateArenaSession 직접 호출 -> 409 REVISION_CONFLICT
-    assert.throws(
+    await assert.rejects(
       () => svc.arena.stepArena(casArena.id, { bars: 20, expectedRevision: 1 }),
       (err: any) => err?.status === 409 && err?.code === 'REVISION_CONFLICT',
     );
@@ -1755,7 +1782,7 @@ test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache
     const haltedResults: Record<string, Record<string, any>> = {};
 
     for (const speedMode of ['realtime', 'accelerated', 'batch'] as const) {
-      const session = svc.arena.startArena({
+      const session = await svc.arena.startArena({
         genomeIds: genomes,
         datasetId: 'synthetic-regime-benchmark',
         speedMode,
@@ -1763,7 +1790,7 @@ test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache
       let halted = false;
       for (let guard = 0; guard < 100; guard++) {
         try {
-          svc.arena.stepArena(session.id, {});
+          await svc.arena.stepArena(session.id, {});
         } catch (err: any) {
           assert.equal(err?.status, 409);
           assert.equal(err?.code, 'RISK_HALTED_BLOCKED');
@@ -1807,7 +1834,7 @@ test('[1차 감사 보완 #4+#9+#10 Astra M5+M6+M7+Opus M3+m5] Arena bundleCache
     assert.deepEqual(rt.standings, ac.standings);
     assert.deepEqual(ac.standings, bt.standings);
   } finally {
-    void svc.close();
+    await svc.close();
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -1916,7 +1943,7 @@ test('[1차 감사 보완 #5+#6 Astra M1+M2+Opus m1+m2+m9] 타 인스턴스 미�
       assert.equal(orphanQueued.errorCode, 'INTERRUPTED_REQUIRES_VERIFY');
 
       // INTERRUPTED_REQUIRES_VERIFY failed 라운드도 Candidate 생성 요청 시 409 RUN_NOT_COMPLETED_OK 거부
-      assert.throws(
+      await assert.rejects(
         () =>
           evaluateAndCreateCandidate({
             store: verifyStore,
@@ -3311,7 +3338,9 @@ test('[2차 재감사 지연 초기화 + Carbon Minor] 부팅 시 .local/researc
         '첫 /api/research/* 요청 처리 시 .local/research.sqlite가 생성되어야 합니다.',
       );
 
-      // 4) [항목 10 Carbon Minor] 실종목('005930') 게놈 등록 직후 미채점 상태에서 GET /api/research/ablation/:genomeId -> 422 DATASET_UNIVERSE_MISMATCH
+      // 4) [항목 10 Carbon Minor + PR-2B 순수 GET/POST 계약] 실종목('005930') 게놈 등록 직후
+      //    - GET /api/research/ablation/:genomeId -> 순수 읽기 404 ABLATION_NOT_COMPUTED (idle)
+      //    - POST /api/research/ablation/:genomeId -> 422 DATASET_UNIVERSE_MISMATCH
       const realStockGenome = fromLegacyStrategy({
         code: '005930',
         rule: { kind: 'ma_crossover', maType: 'ema', fast: 10, slow: 40 },
@@ -3320,18 +3349,24 @@ test('[2차 재감사 지연 초기화 + Carbon Minor] 부팅 시 .local/researc
       const regRealRes = await lazySrv.post('/api/research/genomes', { genome: realStockGenome });
       assert.equal(regRealRes.status, 200);
 
-      const ablMismatchRes = await lazySrv.get(`/api/research/ablation/${realStockGenome.id}`);
+      const ablGetIdleRes = await lazySrv.get(`/api/research/ablation/${realStockGenome.id}`);
+      assert.equal(ablGetIdleRes.status, 404);
+      const ablGetIdleBody = (await ablGetIdleRes.json()) as Record<string, any>;
+      assert.equal(ablGetIdleBody.error, 'ABLATION_NOT_COMPUTED');
+      assert.equal(ablGetIdleBody.status, 'idle');
+
+      const ablMismatchRes = await lazySrv.post(`/api/research/ablation/${realStockGenome.id}`, {});
       assert.equal(
         ablMismatchRes.status,
         422,
-        '미채점 외부 실종목 게놈의 Ablation 조회는 500이 아니라 422 Unprocessable Entity여야 합니다.',
+        '미채점 외부 실종목 게놈의 Ablation 계산 트리거는 500이 아니라 422 Unprocessable Entity여야 합니다.',
       );
       const ablMismatchBody = (await ablMismatchRes.json()) as Record<string, any>;
       assert.equal(ablMismatchBody.errorCode, 'DATASET_UNIVERSE_MISMATCH');
       assert.equal(ablMismatchBody.code, 'DATASET_UNIVERSE_MISMATCH');
       assert.deepEqual(ablMismatchBody.missingCodes, ['005930']);
 
-      // 다종목 포트폴리오 실종목 게놈(safeAsset 포함)도 미채점 상태에서 422 DATASET_UNIVERSE_MISMATCH 응답 확인
+      // 다종목 포트폴리오 실종목 게놈(safeAsset 포함)도 미채점 상태에서 GET 404 -> POST 422 DATASET_UNIVERSE_MISMATCH 응답 확인
       const realPortfolioGenome = fromLegacyStrategy({
         code: '900001',
         rule: {
@@ -3345,7 +3380,9 @@ test('[2차 재감사 지연 초기화 + Carbon Minor] 부팅 시 .local/researc
       });
       const regPortRes = await lazySrv.post('/api/research/genomes', { genome: realPortfolioGenome });
       assert.equal(regPortRes.status, 200);
-      const portAblRes = await lazySrv.get(`/api/research/ablation/${realPortfolioGenome.id}`);
+      const portAblGetRes = await lazySrv.get(`/api/research/ablation/${realPortfolioGenome.id}`);
+      assert.equal(portAblGetRes.status, 404);
+      const portAblRes = await lazySrv.post(`/api/research/ablation/${realPortfolioGenome.id}`, {});
       assert.equal(portAblRes.status, 422);
       const portAblBody = (await portAblRes.json()) as Record<string, any>;
       assert.equal(portAblBody.errorCode, 'DATASET_UNIVERSE_MISMATCH');

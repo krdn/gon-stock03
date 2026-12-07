@@ -908,3 +908,84 @@ test('P2 audit: intraday 429/503 isolation, error reset on retry, strict orderbo
   await expect(page.getByLabel('실제 시세 상태')).toContainText('이전 수신값 · 최신 아님');
   await expect(ob).toContainText('이전 수신값');
 });
+
+test('이슈 #312 항목 9: 호가 비행 중 cleanup abort + 직후 시세 실패 시 orderbookLoading이 잔존하지 않고 분봉 오발사도 차단된다', async ({ page }) => {
+  await local(page);
+  let failMarket = false;
+  let holdOrderbook = true;
+  let releaseOrderbook: () => void = () => {};
+  let orderbookGate = new Promise<void>(resolve => { releaseOrderbook = resolve; });
+  let intradayCalls = 0;
+
+  await page.route('**/api/kis/market', route =>
+    failMarket
+      ? route.fulfill({ status: 500, json: {} })
+      : route.fulfill({ json: market('005930', 190_300) }),
+  );
+  await page.route('**/api/kis/orderbook', async route => {
+    if (holdOrderbook) await orderbookGate;
+    await route.fulfill({ json: orderbook('005930', 190_300) }).catch(() => {});
+  });
+  await page.route('**/api/kis/intraday', async route => {
+    intradayCalls++;
+    await route.fulfill({ json: intraday('005930', 190_300) });
+  });
+
+  try {
+    // 1) 초기 진입: 현재가 수신 직후 호가 요청이 비행 중인 상태(로딩 문구 표시)
+    const firstObReq = page.waitForRequest('**/api/kis/orderbook');
+    await page.goto('/trade');
+    await firstObReq;
+    const ob = page.getByRole('region', { name: '실시간 10단계 호가·잔량' });
+    await expect(ob).toContainText('실시간 10단계 호가·잔량을 조회하고 있습니다...');
+
+    // 2) 호가 비행 중 '시세 다시 조회'로 cleanup abort 유발 + 직후 시세 조회 500 실패
+    failMarket = true;
+    const failedMarketReq = page.waitForRequest('**/api/kis/market');
+    await page.getByRole('button', { name: '시세 다시 조회', exact: true }).click();
+    await failedMarketReq;
+    await expect(page.getByLabel('실제 시세 상태')).toContainText('이전 수신값 · 최신 아님');
+
+    // orderbookLoading이 true로 잔존하지 않고 즉시 미제공 안내로 정리되어야 한다.
+    await expect(ob).not.toContainText('실시간 10단계 호가·잔량을 조회하고 있습니다...');
+    await expect(ob).toContainText('실시간 호가 잔량 미제공 (장외·호가 공백 또는 조회 실패)');
+    releaseOrderbook();
+
+    // 3) C-m2 회귀: 1차 호가 완료 후(60일봉 상태) 2차 호가 비행 중 처음으로 '당일 분봉' 탭을 열고
+    //    호가 abort + 직후 시세 실패가 발생해도 이전 완료 주기(1차)로 분봉이 1회 오발사되지 않아야 한다.
+    failMarket = false;
+    holdOrderbook = false;
+    await page.getByRole('button', { name: '시세 다시 조회', exact: true }).click();
+    await expect(ob).toContainText('총 매도 잔량');
+    expect(intradayCalls).toBe(0);
+
+    holdOrderbook = true;
+    orderbookGate = new Promise<void>(resolve => { releaseOrderbook = resolve; });
+    const secondObReq = page.waitForRequest('**/api/kis/orderbook');
+    await page.getByRole('button', { name: '시세 다시 조회', exact: true }).click();
+    await secondObReq;
+
+    const rangeGroup = page.getByRole('group', { name: '일봉 범위' });
+    await rangeGroup.getByRole('button', { name: '당일 분봉', exact: true }).click();
+    await page.waitForTimeout(100);
+    expect(intradayCalls).toBe(0);
+
+    failMarket = true;
+    const failedMarketReq2 = page.waitForRequest('**/api/kis/market');
+    await page.getByRole('button', { name: '시세 다시 조회', exact: true }).click();
+    await failedMarketReq2;
+    await expect(page.getByLabel('실제 시세 상태')).toContainText('이전 수신값 · 최신 아님');
+    await page.waitForTimeout(150);
+    expect(intradayCalls).toBe(0);
+    releaseOrderbook();
+
+    // 4) 이후 정상 복구 시 새 호가 완료와 함께 당일 분봉이 정확히 1회 호출된다.
+    failMarket = false;
+    holdOrderbook = false;
+    await page.getByRole('button', { name: '시세 다시 조회', exact: true }).click();
+    await expect(page.getByRole('img', { name: '005930 KIS 당일 분봉 종가 3개' })).toBeVisible();
+    expect(intradayCalls).toBe(1);
+  } finally {
+    releaseOrderbook();
+  }
+});

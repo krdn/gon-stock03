@@ -1,19 +1,46 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { createServer as createTcpServer } from 'node:net';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import {
+  assertNoSymlinkInChain,
+  isSameOrInsidePath,
+  resolveCanonicalPhysicalPath,
+  resolveFixedProtectedLiveDirs,
+} from '../server/backup.ts';
 import { Realtime } from '../server/realtime.ts';
 import {
   applyKisRecords,
   applyOptionalRecords,
   DEFAULT_STOCK_PROJECT_ID,
   DEFAULT_STOCK_SECRET_PATH,
-  optionalVariables,
   fetchKisSecretsViaUniversalAuth,
   kisVariables,
+  optionalVariables,
   readMachineAuthConfig,
   resolveInfisicalDomain,
   secretRecordSchema,
   stripInfisicalEnv,
 } from './infisical-dev.ts';
+
+export function formatDevPortConflictMessage(
+  ports: readonly number[],
+  host = '127.0.0.1',
+): string {
+  const uniquePorts = [...new Set(ports)];
+  const portsLabel =
+    uniquePorts.length === 0
+      ? '4303 또는 4304'
+      : uniquePorts.length === 1
+        ? String(uniquePorts[0])
+        : `${uniquePorts.slice(0, -1).join(', ')} 또는 ${uniquePorts.at(-1)}`;
+  return `${host}:${portsLabel} 포트가 이미 사용 중입니다(상시 운영 서버 실행 중 가능성). 운영 서버와 충돌 없는 개발 실행은 'npm run dev:isolated'(웹 4323 / API 4324, DEMO 전용)를 사용하세요.`;
+}
+
+export const DEV_PORT_CONFLICT_MESSAGE = formatDevPortConflictMessage([4303, 4304]);
 
 function resolveStockTarget(env: NodeJS.ProcessEnv) {
   return {
@@ -22,8 +49,273 @@ function resolveStockTarget(env: NodeJS.ProcessEnv) {
   };
 }
 
+function parsePortInRange(raw: string, label: string): number {
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`유효한 ${label} 포트 번호(1~65535)를 지정하세요: ${raw}`);
+  }
+  return port;
+}
+
+/**
+ * 비파괴 TCP 소켓 바인딩 탐침(`listen` 직후 즉시 `close`)으로 루프백 포트 가용 여부를 확인한다.
+ */
+export function probeLoopbackPortAvailable(
+  port: number,
+  host = '127.0.0.1',
+): Promise<{ available: boolean; errnoCode?: string }> {
+  return new Promise((resolveProbe, rejectProbe) => {
+    const tester = createTcpServer();
+    tester.unref();
+    tester.once('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'EADDRINUSE') {
+        resolveProbe({ available: false, errnoCode: 'EADDRINUSE' });
+        return;
+      }
+      rejectProbe(err);
+    });
+    tester.once('listening', () => {
+      tester.close(() => {
+        resolveProbe({ available: true });
+      });
+    });
+    tester.listen({ host, port, exclusive: true });
+  });
+}
+
+/**
+ * 지정된 개발 포트 목록을 차례로 탐침하여 하나라도 `EADDRINUSE`이면 즉시 한국어 격리 개발 안내 오류를 던진다.
+ */
+export async function assertDevPortsAvailable(
+  ports: readonly number[],
+  host = '127.0.0.1',
+): Promise<void> {
+  const uniquePorts = [...new Set(ports)];
+  for (const port of uniquePorts) {
+    const res = await probeLoopbackPortAvailable(port, host);
+    if (!res.available) {
+      throw new Error(formatDevPortConflictMessage(uniquePorts, host));
+    }
+  }
+}
+
+/**
+ * 일반 개발 모드(`npm run dev`)의 Vite 웹 자식 프로세스 환경변수를 조립한다:
+ * - 민감 키(`KIS_*`, `INFISICAL_*`, `OPENDART_*`)를 제거하고,
+ * - `STOCK_PORT` 변경 시에도 Vite 프록시가 정확한 백엔드 포트를 바라보도록 `STOCK_API_PROXY_TARGET`을 명시한다.
+ */
+export function buildNormalDevWebEnv(
+  env: NodeJS.ProcessEnv,
+  apiPort: number,
+  webPort?: number,
+): NodeJS.ProcessEnv {
+  const sanitized = Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !name.startsWith('KIS_') &&
+        !name.startsWith('INFISICAL_') &&
+        !name.startsWith('OPENDART_'),
+    ),
+  );
+  return {
+    ...sanitized,
+    ...(webPort !== undefined ? { STOCK_DEV_WEB_PORT: String(webPort) } : {}),
+    STOCK_API_PROXY_TARGET: `http://127.0.0.1:${apiPort}`,
+  };
+}
+
+function stripAllSensitiveAndAlertEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !name.startsWith('KIS_') &&
+        !name.startsWith('INFISICAL_') &&
+        !name.startsWith('OPENDART_') &&
+        !name.startsWith('GON_STOCK_ALERT_WEBHOOK_') &&
+        !name.startsWith('GON_STOCK_ALERT_'),
+    ),
+  );
+}
+
+function collectExplicitCandidateDbPaths(
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Array<{ envVar: string; resolvedPath: string }> {
+  const out: Array<{ envVar: string; resolvedPath: string }> = [];
+  if (env.STOCK_DATA_DIR?.trim()) {
+    out.push({ envVar: 'STOCK_DATA_DIR', resolvedPath: resolve(cwd, env.STOCK_DATA_DIR.trim()) });
+  }
+  if (env.DATA_DIR?.trim()) {
+    out.push({ envVar: 'DATA_DIR', resolvedPath: resolve(cwd, env.DATA_DIR.trim()) });
+  }
+  const stockDb = env.STOCK_DB?.trim();
+  if (stockDb && stockDb !== ':memory:') {
+    const resolvedDb = resolve(cwd, stockDb);
+    out.push({ envVar: 'STOCK_DB', resolvedPath: resolvedDb });
+    out.push({ envVar: 'STOCK_DB(parent)', resolvedPath: dirname(resolvedDb) });
+  }
+  return out;
+}
+
+/**
+ * 일반 개발 실행(`npm run dev`)에서 외부 상시 운영 데이터·백업 디렉터리(`~/.local/share/gon-stock03/data`,
+ * `~/.local/state/gon-stock03/backups`, `~/srv/gon-stock03/data`, `/home/gon/llm-projects/gon-stock03/data`)를
+ * 가리키는 설정을 즉시 차단한다.
+ */
+export function assertNormalDevNotTargetingExternalProdDirs(options: {
+  env: NodeJS.ProcessEnv;
+  cwd?: string;
+}): void {
+  const cwd = options.cwd ?? process.cwd();
+  const homes = new Set<string>(['/home/gon', resolve(homedir())]);
+  const envHome = options.env.HOME?.trim();
+  if (envHome && isAbsolute(envHome)) {
+    homes.add(resolve(envHome));
+  }
+  const externalProdProtected = new Set<string>([
+    resolveCanonicalPhysicalPath('/home/gon/llm-projects/gon-stock03/data'),
+  ]);
+  for (const h of homes) {
+    externalProdProtected.add(
+      resolveCanonicalPhysicalPath(join(h, '.local', 'share', 'gon-stock03', 'data')),
+    );
+    externalProdProtected.add(
+      resolveCanonicalPhysicalPath(join(h, '.local', 'state', 'gon-stock03', 'backups')),
+    );
+    externalProdProtected.add(resolveCanonicalPhysicalPath(join(h, 'srv', 'gon-stock03', 'data')));
+  }
+
+  for (const candidate of collectExplicitCandidateDbPaths(options.env, cwd)) {
+    const canonical = resolveCanonicalPhysicalPath(candidate.resolvedPath);
+    for (const protectedPath of externalProdProtected) {
+      if (isSameOrInsidePath(canonical, protectedPath)) {
+        throw new Error(
+          `개발 모드에서 보호된 운영 데이터·백업 경로(${protectedPath})를 ${candidate.envVar}(${candidate.resolvedPath})로 지정할 수 없습니다.`,
+        );
+      }
+    }
+  }
+}
+
+export interface IsolatedDevEnvironmentPlan {
+  webPort: number;
+  apiPort: number;
+  serverEnv: NodeJS.ProcessEnv;
+  webEnv: NodeJS.ProcessEnv;
+  isolatedRuntimeRoot: string;
+  accountLeaseDir: string;
+  kisIpcDir: string;
+}
+
+/**
+ * `npm run dev:isolated`(`--isolated` 또는 `STOCK_DEV_DEMO_ONLY=1`) 실행 환경을 검증·조립한다:
+ * - 기본 웹 `4323` / API `4324`, 운영 포트(`4303`/`4304`) 지정 즉시 거부
+ * - 모든 `KIS_*` · `INFISICAL_*` · `OPENDART_*` · `GON_STOCK_ALERT_WEBHOOK_*` 변수 완전 제거(순수 로컬 DEMO 강제)
+ * - `FIXED_PROTECTED_LIVE_DIRS` 전 경로 접촉 차단
+ * - `STOCK_ACCOUNT_LEASE_DIR` 및 `GON_STOCK_KIS_IPC_DIR`을 `<cwd>/.local/isolated-runtime/{account-leases,kis-ipc}`(`0700`)로 격리
+ */
+export function prepareIsolatedDevEnvironment(options: {
+  env: NodeJS.ProcessEnv;
+  cwd?: string;
+  ensureDirectories?: boolean;
+}): IsolatedDevEnvironmentPlan {
+  const cwd = options.cwd ?? process.cwd();
+  const webPort = parsePortInRange(
+    options.env.STOCK_DEV_WEB_PORT?.trim() || '4323',
+    'STOCK_DEV_WEB_PORT',
+  );
+  const apiPort = parsePortInRange(options.env.STOCK_PORT?.trim() || '4324', 'STOCK_PORT');
+
+  if (webPort === 4303 || webPort === 4304 || apiPort === 4303 || apiPort === 4304) {
+    throw new Error(
+      '격리 개발 모드(--isolated / STOCK_DEV_DEMO_ONLY=1)에서는 상시 운영 포트(4303/4304)를 사용할 수 없습니다.',
+    );
+  }
+  if (webPort === apiPort) {
+    throw new Error(
+      `격리 개발 모드의 웹 포트(${webPort})와 API 포트(${apiPort})는 서로 달라야 합니다.`,
+    );
+  }
+
+  const protectedDirs = resolveFixedProtectedLiveDirs({
+    env: options.env,
+    includeProtectedBackupDirs: true,
+  });
+  const explicitCandidates = collectExplicitCandidateDbPaths(options.env, cwd);
+  for (const candidate of explicitCandidates) {
+    const canonical = resolveCanonicalPhysicalPath(candidate.resolvedPath);
+    for (const protectedDir of protectedDirs) {
+      if (isSameOrInsidePath(canonical, protectedDir)) {
+        throw new Error(
+          `격리 개발 모드에서는 보호된 운영 데이터·백업 경로(${protectedDir})를 ${candidate.envVar}(${candidate.resolvedPath})로 사용할 수 없습니다.`,
+        );
+      }
+    }
+  }
+
+  const isolatedRuntimeRoot = resolve(cwd, '.local', 'isolated-runtime');
+  const accountLeaseDir = join(isolatedRuntimeRoot, 'account-leases');
+  const kisIpcDir = join(isolatedRuntimeRoot, 'kis-ipc');
+  const defaultIsolatedDataDir = join(isolatedRuntimeRoot, 'data');
+  const hasExplicitDb = explicitCandidates.length > 0 || options.env.STOCK_DB?.trim() === ':memory:';
+
+  if (options.ensureDirectories !== false) {
+    const dirsToEnsure = [
+      isolatedRuntimeRoot,
+      accountLeaseDir,
+      kisIpcDir,
+      ...(hasExplicitDb ? [] : [defaultIsolatedDataDir]),
+    ];
+    for (const d of dirsToEnsure) {
+      assertNoSymlinkInChain(d);
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+      chmodSync(d, 0o700);
+    }
+  }
+
+  const sanitizedBase = stripAllSensitiveAndAlertEnv(options.env);
+  delete sanitizedBase.KIS_STRATEGY_CONTRACT;
+  delete sanitizedBase.KIS_STRATEGY_CONTRACT_FILE;
+  delete sanitizedBase.KIS_PAPER_APPROVAL;
+  delete sanitizedBase.KIS_PAPER_APPROVAL_FILE;
+  delete sanitizedBase.STOCK_MORNING_REPORT;
+
+  const proxyTarget = `http://127.0.0.1:${apiPort}`;
+
+  const serverEnv: NodeJS.ProcessEnv = {
+    ...sanitizedBase,
+    HOST: '127.0.0.1',
+    STOCK_DEV_DEMO_ONLY: '1',
+    STOCK_PORT: String(apiPort),
+    PORT: String(apiPort),
+    STOCK_DEV_WEB_PORT: String(webPort),
+    STOCK_API_PROXY_TARGET: proxyTarget,
+    STOCK_ACCOUNT_LEASE_DIR: accountLeaseDir,
+    GON_STOCK_KIS_IPC_DIR: kisIpcDir,
+    ...(hasExplicitDb ? {} : { STOCK_DATA_DIR: defaultIsolatedDataDir }),
+  };
+  delete serverEnv.STOCK_COMPAT_PORT;
+
+  const webEnv: NodeJS.ProcessEnv = {
+    ...sanitizedBase,
+    STOCK_DEV_DEMO_ONLY: '1',
+    STOCK_DEV_WEB_PORT: String(webPort),
+    STOCK_API_PROXY_TARGET: proxyTarget,
+  };
+
+  return {
+    webPort,
+    apiPort,
+    serverEnv,
+    webEnv,
+    isolatedRuntimeRoot,
+    accountLeaseDir,
+    kisIpcDir,
+  };
+}
+
 async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
-  const hasAllKis = kisVariables.every(key => env[key]?.trim());
+  const hasAllKis = kisVariables.every((key) => env[key]?.trim());
   const needsRealtimeHts = realtime && !env.KIS_HTS_ID?.trim();
   if (hasAllKis && !needsRealtimeHts) return;
 
@@ -40,7 +332,11 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
       }
       if (!env.KIS_HTS_ID?.trim()) {
         try {
-          const stock = await fetchKisSecretsViaUniversalAuth(machineAuth.config, fetch, resolveStockTarget(env));
+          const stock = await fetchKisSecretsViaUniversalAuth(
+            machineAuth.config,
+            fetch,
+            resolveStockTarget(env),
+          );
           if (stock.ok) applyOptionalRecords(env, stock.records);
         } catch {
           /* Optional /stock lookup failure falls back to non-WS local startup warning below. */
@@ -52,68 +348,140 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
       return;
     }
     try {
-      const primaryCli = spawnSync('infisical', [
-        'secrets-manager', 'secrets', 'get', ...kisVariables, 'KIS_HTS_ID', '--env', 'dev', '--path', '/kis', '-o', 'json', '--silent',
-      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+      const primaryCli = spawnSync(
+        'infisical',
+        [
+          'secrets-manager',
+          'secrets',
+          'get',
+          ...kisVariables,
+          'KIS_HTS_ID',
+          '--env',
+          'dev',
+          '--path',
+          '/kis',
+          '-o',
+          'json',
+          '--silent',
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 },
+      );
       if (primaryCli.status === 0 && primaryCli.stdout) {
         const records = z.array(secretRecordSchema).parse(JSON.parse(primaryCli.stdout));
-        applyOptionalRecords(env, records.filter(record => record.secretValue !== '*not found*'));
+        applyOptionalRecords(
+          env,
+          records.filter((record) => record.secretValue !== '*not found*'),
+        );
       }
-    } catch { /* Optional /kis lookup failure must not block independent /stock lookup or leak secrets. */ }
+    } catch {
+      /* Optional /kis lookup failure must not block independent /stock lookup or leak secrets. */
+    }
     if (!env.KIS_HTS_ID?.trim()) {
       try {
         const target = resolveStockTarget(env);
-        const stock = spawnSync('infisical', [
-          'secrets-manager', 'secrets', 'get', ...optionalVariables, '--projectId', target.projectId,
-          '--env', 'dev', '--path', target.secretPath, '-o', 'json', '--silent',
-        ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+        const stock = spawnSync(
+          'infisical',
+          [
+            'secrets-manager',
+            'secrets',
+            'get',
+            ...optionalVariables,
+            '--projectId',
+            target.projectId,
+            '--env',
+            'dev',
+            '--path',
+            target.secretPath,
+            '-o',
+            'json',
+            '--silent',
+          ],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 },
+        );
         if (stock.status === 0 && stock.stdout) {
           const stockRecords = z.array(secretRecordSchema).parse(JSON.parse(stock.stdout));
-          applyOptionalRecords(env, stockRecords.filter(record => record.secretValue !== '*not found*'));
+          applyOptionalRecords(
+            env,
+            stockRecords.filter((record) => record.secretValue !== '*not found*'),
+          );
         }
-      } catch { /* Optional KIS_HTS_ID lookup failure falls back to non-WS local startup warning below. */ }
+      } catch {
+        /* Optional KIS_HTS_ID lookup failure falls back to non-WS local startup warning below. */
+      }
     }
     return;
   }
   if (machineAuth.kind === 'error') {
-    console.warn(`Infisical 머신 인증 설정을 사용할 수 없습니다: ${machineAuth.reason} 로컬 데모를 시작합니다.`);
+    console.warn(
+      `Infisical 머신 인증 설정을 사용할 수 없습니다: ${machineAuth.reason} 로컬 데모를 시작합니다.`,
+    );
     return;
   }
   if (machineAuth.kind === 'ok') {
     console.info('Infisical 머신 인증으로 KIS 모의 계좌 설정을 불러오는 중입니다.');
     const fetched = await fetchKisSecretsViaUniversalAuth(machineAuth.config);
     if (!fetched.ok) {
-      console.warn(`Infisical 머신 인증에 실패했습니다 (${fetched.reason}). Client ID/Secret·프로젝트 ID·dev /kis 읽기 권한을 확인한 뒤 npm run dev를 다시 실행하세요. 로컬 데모를 시작합니다.`);
+      console.warn(
+        `Infisical 머신 인증에 실패했습니다 (${fetched.reason}). Client ID/Secret·프로젝트 ID·dev /kis 읽기 권한을 확인한 뒤 npm run dev를 다시 실행하세요. 로컬 데모를 시작합니다.`,
+      );
       return;
     }
     const applied = applyKisRecords(env, fetched.records);
     if (applied.ok) {
       if (!env.OPENDART_API_KEY?.trim() || (realtime && !env.KIS_HTS_ID?.trim())) {
-        const stock = await fetchKisSecretsViaUniversalAuth(machineAuth.config, fetch, resolveStockTarget(env));
+        const stock = await fetchKisSecretsViaUniversalAuth(
+          machineAuth.config,
+          fetch,
+          resolveStockTarget(env),
+        );
         if (stock.ok) applyOptionalRecords(env, stock.records);
       }
       return;
     }
-    console.warn(`Infisical 머신 인증으로 KIS 설정을 불러오지 못했습니다${applied.diagnosis}. dev /kis 읽기 권한과 기존 환경변수를 확인한 뒤 npm run dev를 다시 실행하세요. 로컬 데모를 시작합니다.`);
+    console.warn(
+      `Infisical 머신 인증으로 KIS 설정을 불러오지 못했습니다${applied.diagnosis}. dev /kis 읽기 권한과 기존 환경변수를 확인한 뒤 npm run dev를 다시 실행하세요. 로컬 데모를 시작합니다.`,
+    );
     return;
   }
 
   console.info('Infisical에서 KIS 모의 계좌 설정을 불러오는 중입니다.');
   const cliArgs = [
-    'secrets-manager', 'secrets', 'get', ...kisVariables, 'KIS_HTS_ID', '--env', 'dev', '--path', '/kis', '-o', 'json', '--silent',
+    'secrets-manager',
+    'secrets',
+    'get',
+    ...kisVariables,
+    'KIS_HTS_ID',
+    '--env',
+    'dev',
+    '--path',
+    '/kis',
+    '-o',
+    'json',
+    '--silent',
   ];
-  let result = spawnSync('infisical', cliArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
-  const isTimeout = (res: typeof result) => (res.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+  let result = spawnSync('infisical', cliArgs, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 15_000,
+  });
+  const isTimeout = (res: typeof result) =>
+    (res.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
   const primarySucceeded = result.status === 0;
   if (isTimeout(result) && process.stdin.isTTY && process.stdout.isTTY) {
     const loginDomain = resolveInfisicalDomain(env);
     if (!loginDomain) {
       console.warn('INFISICAL_DOMAIN 형식이 올바르지 않아 대화형 로그인을 시작하지 못했습니다.');
     } else {
-      console.info('Infisical CLI 응답이 시간 초과되었습니다(로그인 세션 만료 가능). 대화형 로그인을 시작합니다.');
+      console.info(
+        'Infisical CLI 응답이 시간 초과되었습니다(로그인 세션 만료 가능). 대화형 로그인을 시작합니다.',
+      );
       const login = spawnSync('infisical', ['login', '--domain', loginDomain], { stdio: 'inherit' });
       if (login.status === 0) {
-        result = spawnSync('infisical', cliArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+        result = spawnSync('infisical', cliArgs, {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 15_000,
+        });
       }
     }
   }
@@ -121,69 +489,216 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
   if (result.status === 0) {
     try {
       const records = z.array(secretRecordSchema).parse(JSON.parse(result.stdout));
-      const applied = applyKisRecords(env, records.filter(record => !optionalVariables.some(k => k === record.secretKey) || record.secretValue !== '*not found*'));
+      const applied = applyKisRecords(
+        env,
+        records.filter(
+          (record) =>
+            !optionalVariables.some((k) => k === record.secretKey) ||
+            record.secretValue !== '*not found*',
+        ),
+      );
       if (applied.ok) {
-        if (primarySucceeded && optionalVariables.some(key => !env[key]?.trim())) {
+        if (primarySucceeded && optionalVariables.some((key) => !env[key]?.trim())) {
           const target = resolveStockTarget(env);
           try {
-            const stock = spawnSync('infisical', [
-              'secrets-manager', 'secrets', 'get', ...optionalVariables, '--projectId', target.projectId,
-              '--env', 'dev', '--path', target.secretPath, '-o', 'json', '--silent',
-            ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+            const stock = spawnSync(
+              'infisical',
+              [
+                'secrets-manager',
+                'secrets',
+                'get',
+                ...optionalVariables,
+                '--projectId',
+                target.projectId,
+                '--env',
+                'dev',
+                '--path',
+                target.secretPath,
+                '-o',
+                'json',
+                '--silent',
+              ],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 },
+            );
             if (stock.status === 0 && stock.stdout) {
-              const records = z.array(secretRecordSchema).parse(JSON.parse(stock.stdout));
-              // CLI JSON uses this literal for a missing named secret, even on success.
-              applyOptionalRecords(env, records.filter(record => record.secretValue !== '*not found*'));
+              const stockRecords = z.array(secretRecordSchema).parse(JSON.parse(stock.stdout));
+              applyOptionalRecords(
+                env,
+                stockRecords.filter((record) => record.secretValue !== '*not found*'),
+              );
             }
-          } catch { /* Optional lookup failures must not affect KIS startup or expose CLI output. */ }
+          } catch {
+            /* Optional lookup failures must not affect KIS startup or expose CLI output. */
+          }
         }
         return;
       }
       diagnosis = applied.diagnosis;
-    } catch { /* CLI output may contain secrets. Report only the recovery steps below. */ }
+    } catch {
+      /* CLI output may contain secrets. Report only the recovery steps below. */
+    }
   } else if (isTimeout(result)) {
     diagnosis = ' (CLI 응답 시간 초과 · Infisical 로그인 세션 만료 가능)';
   }
-  console.warn(`KIS 설정을 불러오지 못했습니다${diagnosis}. Infisical CLI 설치·로그인, dev /kis 읽기 권한과 기존 환경변수를 확인한 뒤 npm run dev를 다시 실행하세요. 로컬 데모를 시작합니다.`);
+  console.warn(
+    `KIS 설정을 불러오지 못했습니다${diagnosis}. Infisical CLI 설치·로그인, dev /kis 읽기 권한과 기존 환경변수를 확인한 뒤 npm run dev를 다시 실행하세요. 로컬 데모를 시작합니다.`,
+  );
 }
 
-const realtime = process.argv.includes('--realtime');
-const rawServerEnv: NodeJS.ProcessEnv = { ...process.env };
-delete rawServerEnv.KIS_WS_APPROVAL_KEY;
-await loadDevCredentials(rawServerEnv, realtime);
-if (realtime) {
-  const rawHtsId = rawServerEnv.KIS_HTS_ID?.trim() ?? '';
-  const rawWsSession = rawServerEnv.KIS_WS_SESSION?.trim() ?? '';
-  if (!rawHtsId || !rawWsSession) {
-    console.warn('실시간 초기 설정(KIS_HTS_ID 또는 KIS_WS_SESSION)이 없어 초기 WebSocket 접속키 발급을 건너뜁니다. 로컬 서버를 시작합니다.');
-  } else {
-    try {
-      const config = Realtime.configuration(undefined, rawServerEnv);
-      const appkey = rawServerEnv.KIS_APP_KEY, secretkey = rawServerEnv.KIS_APP_SECRET;
-      if (!appkey?.trim() || !secretkey?.trim() || !config?.htsId.trim()) throw new Error();
-      const response = await fetch('https://openapivts.koreainvestment.com:29443/oauth2/Approval', {
-        method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ grant_type: 'client_credentials', appkey, secretkey }),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!response.ok) throw new Error();
-      const result: unknown = await response.json();
-      if (!result || typeof result !== 'object' || !('approval_key' in result) || typeof result.approval_key !== 'string' || !result.approval_key.trim()) throw new Error();
-      rawServerEnv.KIS_WS_APPROVAL_KEY = result.approval_key;
-      console.log('WebSocket 접속키 발급 성공 · 서버에만 전달 · 실제 구독은 별도 시작');
-    } catch {
-      console.error('WebSocket 준비 실패 · Infisical 인증값·HTS ID·세션 설정·네트워크를 확인하세요. 앱을 시작하지 않습니다.');
+async function runDevCliMain(): Promise<void> {
+  const isolated =
+    process.argv.includes('--isolated') || process.env.STOCK_DEV_DEMO_ONLY?.trim() === '1';
+  const realtime = process.argv.includes('--realtime');
+
+  if (isolated) {
+    if (realtime) {
+      console.error(
+        '격리 개발 모드(--isolated / STOCK_DEV_DEMO_ONLY=1)에서는 KIS 실시간 WebSocket(--realtime)을 사용할 수 없습니다.',
+      );
       process.exit(1);
     }
+    let plan: IsolatedDevEnvironmentPlan;
+    try {
+      plan = prepareIsolatedDevEnvironment({ env: process.env, cwd: process.cwd() });
+      await assertDevPortsAvailable([plan.webPort, plan.apiPort], '127.0.0.1');
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+
+    console.info(
+      `격리 개발 모드(DEMO 전용) 기동: 웹 http://127.0.0.1:${plan.webPort}/dashboard → API http://127.0.0.1:${plan.apiPort}`,
+    );
+    const children = [
+      spawn('npm', ['run', 'dev:server'], { stdio: 'inherit', env: plan.serverEnv }),
+      spawn(
+        'npm',
+        ['run', 'dev:web', '--', '--port', String(plan.webPort), '--strictPort'],
+        { stdio: 'inherit', env: plan.webEnv },
+      ),
+    ];
+    let stopping = false;
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      children.forEach((child) => child.kill('SIGTERM'));
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    children.forEach((child) =>
+      child.on('exit', (code) => {
+        stop();
+        process.exitCode = code ?? 0;
+      }),
+    );
+    return;
   }
+
+  let webPort: number;
+  let apiPort: number;
+  try {
+    webPort = parsePortInRange(
+      process.env.STOCK_DEV_WEB_PORT?.trim() || '4303',
+      'STOCK_DEV_WEB_PORT',
+    );
+    apiPort = parsePortInRange(
+      process.env.STOCK_PORT?.trim() || process.env.PORT?.trim() || '4304',
+      'STOCK_PORT',
+    );
+    if (webPort === apiPort) {
+      throw new Error(`개발 웹 포트(${webPort})와 API 포트(${apiPort})는 서로 달라야 합니다.`);
+    }
+    assertNormalDevNotTargetingExternalProdDirs({ env: process.env, cwd: process.cwd() });
+    // 자식 프로세스 기동 및 KIS 자격증명 조회 전에 포트 점유 여부를 먼저 비파괴 탐침한다.
+    await assertDevPortsAvailable([webPort, apiPort], '127.0.0.1');
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+
+  const rawServerEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete rawServerEnv.KIS_WS_APPROVAL_KEY;
+  await loadDevCredentials(rawServerEnv, realtime);
+  if (realtime) {
+    const rawHtsId = rawServerEnv.KIS_HTS_ID?.trim() ?? '';
+    const rawWsSession = rawServerEnv.KIS_WS_SESSION?.trim() ?? '';
+    if (!rawHtsId || !rawWsSession) {
+      console.warn(
+        '실시간 초기 설정(KIS_HTS_ID 또는 KIS_WS_SESSION)이 없어 초기 WebSocket 접속키 발급을 건너뜁니다. 로컬 서버를 시작합니다.',
+      );
+    } else {
+      try {
+        const config = Realtime.configuration(undefined, rawServerEnv);
+        const appkey = rawServerEnv.KIS_APP_KEY;
+        const secretkey = rawServerEnv.KIS_APP_SECRET;
+        if (!appkey?.trim() || !secretkey?.trim() || !config?.htsId.trim()) throw new Error();
+        const response = await fetch('https://openapivts.koreainvestment.com:29443/oauth2/Approval', {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ grant_type: 'client_credentials', appkey, secretkey }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) throw new Error();
+        const result: unknown = await response.json();
+        if (
+          !result ||
+          typeof result !== 'object' ||
+          !('approval_key' in result) ||
+          typeof result.approval_key !== 'string' ||
+          !result.approval_key.trim()
+        ) {
+          throw new Error();
+        }
+        rawServerEnv.KIS_WS_APPROVAL_KEY = result.approval_key;
+        console.log('WebSocket 접속키 발급 성공 · 서버에만 전달 · 실제 구독은 별도 시작');
+      } catch {
+        console.error(
+          'WebSocket 준비 실패 · Infisical 인증값·HTS ID·세션 설정·네트워크를 확인하세요. 앱을 시작하지 않습니다.',
+        );
+        process.exit(1);
+      }
+    }
+  }
+
+  rawServerEnv.STOCK_PORT = String(apiPort);
+  rawServerEnv.PORT = String(apiPort);
+  const serverEnv = stripInfisicalEnv(rawServerEnv);
+  const webEnv = buildNormalDevWebEnv(process.env, apiPort, webPort);
+  const children = [
+    spawn('npm', ['run', 'dev:server'], { stdio: 'inherit', env: serverEnv }),
+    spawn(
+      'npm',
+      ['run', 'dev:web', '--', '--port', String(webPort), '--strictPort'],
+      { stdio: 'inherit', env: webEnv },
+    ),
+  ];
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    children.forEach((child) => child.kill('SIGTERM'));
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  children.forEach((child) =>
+    child.on('exit', (code) => {
+      stop();
+      process.exitCode = code ?? 0;
+    }),
+  );
 }
-const serverEnv = stripInfisicalEnv(rawServerEnv);
-const webEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('KIS_') && !name.startsWith('INFISICAL_') && !name.startsWith('OPENDART_')));
-const children = [
-  spawn('npm', ['run', 'dev:server'], { stdio: 'inherit', env: serverEnv }),
-  spawn('npm', ['run', 'dev:web'], { stdio: 'inherit', env: webEnv }),
-];
-let stopping = false;
-function stop() { if (stopping) return; stopping = true; children.forEach(child => child.kill('SIGTERM')); }
-process.on('SIGINT', stop); process.on('SIGTERM', stop);
-children.forEach(child => child.on('exit', code => { stop(); process.exitCode = code ?? 0; }));
+
+const isDirectEntry = (() => {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  try {
+    return resolve(entryArg) === resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectEntry) {
+  void runDevCliMain();
+}

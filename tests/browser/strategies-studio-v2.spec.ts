@@ -285,13 +285,20 @@ test('시나리오 4: 계통수(role=tree) 키보드 탐색 및 스테핑 스톤
   }
 });
 
-test('시나리오 5: 가드레일 Ablation 탭 U/H/E 3행 비교표 · 95% CI · 인라인 SVG 자산곡선 · 발견 근거 표시', async ({
+test('시나리오 5: 가드레일 Ablation 탭 미산출(404 idle) 수동 계산 버튼 -> POST 202 폴링 -> U/H/E 3행 비교표 · 95% CI · SVG · 발견 근거 표시', async ({
   page,
 }) => {
   const fixture = await mountIsolatedResearchFixture();
   try {
     await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
     await waitWorkbenchReady(page);
+
+    // 보수적 기본값: 미산출 시 자동 CPU 연산 없이 수동 계산 버튼만 표시
+    await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('ablation-3arm-table')).toHaveCount(0);
+
+    // 명시적 수동 버튼 클릭 -> POST 202 -> 폴링 -> 200 렌더링 확인
+    await page.getByTestId('ablation-compute-btn').click();
 
     const table = page.getByTestId('ablation-3arm-table');
     await expect(table).toBeVisible({ timeout: 20_000 });
@@ -1551,6 +1558,493 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
       ).toBeLessThanOrEqual(ovf.clientWidth);
     }
   } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+
+test('시나리오 14 (R2 m1): 수동 Ablation 계산 진행 중 탭 이탈(언마운트) 시 수동 POST 및 폴링 GET 요청의 AbortSignal 즉시 취소 검증', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releasePendingPost: () => void = () => {};
+  let releasePendingPollGet: () => void = () => {};
+  let phase: 'hold_post' | 'hold_poll_get' = 'hold_post';
+  let holdPollPostReceived = false;
+
+  try {
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const log: Array<{ method: string; url: string; signal: AbortSignal | null }> = [];
+      (window as unknown as Record<string, unknown>).__ablationFetchLog = log;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (url.includes('/api/research/ablation/')) {
+          log.push({ method, url, signal: init?.signal ?? null });
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    const postGate = new Promise<void>(resolve => {
+      releasePendingPost = resolve;
+    });
+    const pollGetGate = new Promise<void>(resolve => {
+      releasePendingPollGet = resolve;
+    });
+
+    await page.route('**/api/research/ablation/*', async route => {
+      const req = route.request();
+      const genomeId = req.url().split('/api/research/ablation/')[1]?.split('?')[0] ?? 'unknown';
+      if (req.method() === 'GET') {
+        if (phase === 'hold_poll_get' && holdPollPostReceived) {
+          await pollGetGate;
+          await route.abort('aborted').catch(() => {});
+          return;
+        }
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            code: 'ABLATION_NOT_COMPUTED',
+            error: 'ABLATION_NOT_COMPUTED',
+            status: 'idle',
+            genomeId,
+            message: '미산출 상태',
+          }),
+        });
+        return;
+      }
+
+      if (phase === 'hold_post') {
+        await postGate;
+        await route.abort('aborted').catch(() => {});
+        return;
+      }
+
+      holdPollPostReceived = true;
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'running',
+          jobId: 'abl-m1-poll-job',
+          genomeId,
+        }),
+      });
+    });
+
+    // Case A: 수동 POST가 지연 중인 상태에서 탭 이탈(언마운트) -> 수동 POST의 signal.aborted === true
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
+    await waitWorkbenchReady(page);
+    await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId('ablation-compute-btn').click();
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationFetchLog ?? [];
+          return log.filter(entry => entry.method === 'POST').length;
+        }),
+      )
+      .toBe(1);
+
+    await page.getByRole('tab', { name: '개요', exact: true }).click();
+    await expect(page.getByRole('tab', { name: '개요', exact: true })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.getByTestId('ablation-running')).toHaveCount(0);
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationFetchLog ?? [];
+          const postEntry = log.find(entry => entry.method === 'POST');
+          return postEntry?.signal?.aborted ?? false;
+        }),
+        { timeout: 3_000, message: '탭 언마운트 시 수동 POST 요청의 AbortSignal이 즉시 취소되어야 합니다.' },
+      )
+      .toBe(true);
+    releasePendingPost();
+
+    // Case B: 수동 POST 202 이후 후속 폴링 GET이 지연 중인 상태에서 탭 이탈 -> 폴링 GET의 signal.aborted === true 및 후속 요청 0건
+    phase = 'hold_poll_get';
+    await page.getByRole('tab', { name: '가드레일 Ablation', exact: true }).click();
+    await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId('ablation-compute-btn').click();
+
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationFetchLog ?? [];
+          const lastPostIdx = log.map(entry => entry.method).lastIndexOf('POST');
+          return lastPostIdx >= 0 && log.slice(lastPostIdx + 1).some(entry => entry.method === 'GET');
+        }),
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+
+    await page.getByRole('tab', { name: '개요', exact: true }).click();
+    await expect(page.getByRole('tab', { name: '개요', exact: true })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.getByTestId('ablation-running')).toHaveCount(0);
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationFetchLog ?? [];
+          const gets = log.filter(entry => entry.method === 'GET');
+          const lastGet = gets[gets.length - 1];
+          return lastGet?.signal?.aborted ?? false;
+        }),
+        { timeout: 3_000, message: '탭 언마운트 시 후속 폴링 GET 요청의 AbortSignal이 즉시 취소되어야 합니다.' },
+      )
+      .toBe(true);
+    const pollAbortState = await page.evaluate(() => {
+      const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationFetchLog ?? [];
+      const gets = log.filter(entry => entry.method === 'GET');
+      const lastGet = gets[gets.length - 1];
+      return { totalCount: log.length, lastGetAborted: lastGet?.signal?.aborted ?? false };
+    });
+    expect(
+      pollAbortState.lastGetAborted,
+      '탭 언마운트 시 후속 폴링 GET 요청의 AbortSignal이 즉시 취소되어야 합니다.',
+    ).toBe(true);
+
+    await page.waitForTimeout(500);
+    const totalAfterWait = await page.evaluate(() => {
+      const log = (window as unknown as Record<string, unknown[]>).__ablationFetchLog ?? [];
+      return log.length;
+    });
+    expect(totalAfterWait, '언마운트 이후 추가 Ablation 요청이 발생해서는 안 됩니다.').toBe(
+      pollAbortState.totalCount,
+    );
+  } finally {
+    releasePendingPost();
+    releasePendingPollGet();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 15 (R2 m2): 60초 절대 마감 타이머가 응답 지연 중인 폴링 GET fetch를 즉시 abort하고 timeout 안내를 표시한다', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseHungPoll: () => void = () => {};
+  let postReceived = false;
+
+  try {
+    await page.clock.install();
+
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const log: Array<{ method: string; url: string; signal: AbortSignal | null }> = [];
+      (window as unknown as Record<string, unknown>).__ablationTimeoutLog = log;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (url.includes('/api/research/ablation/')) {
+          log.push({ method, url, signal: init?.signal ?? null });
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    const hungPollGate = new Promise<void>(resolve => {
+      releaseHungPoll = resolve;
+    });
+
+    await page.route('**/api/research/ablation/*', async route => {
+      const req = route.request();
+      const genomeId = req.url().split('/api/research/ablation/')[1]?.split('?')[0] ?? 'unknown';
+      if (req.method() === 'GET') {
+        // 초기 마운트·App <Routes key={instanceId}> 리마운트 중 발행되는 POST 이전 자동 GET은 모두 404 idle 응답
+        if (!postReceived) {
+          await route.fulfill({
+            status: 404,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              code: 'ABLATION_NOT_COMPUTED',
+              error: 'ABLATION_NOT_COMPUTED',
+              status: 'idle',
+              genomeId,
+              message: '미산출 상태',
+            }),
+          });
+          return;
+        }
+        // POST 202 이후 폴링 GET 응답을 무기한 지연시켜 60초 절대 마감 타이머가 진행 중 fetch를 직접 abort하는지 검증
+        await hungPollGate;
+        await route.abort('aborted').catch(() => {});
+        return;
+      }
+
+      postReceived = true;
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'running',
+          jobId: 'abl-m2-timeout-job',
+          genomeId,
+        }),
+      });
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
+    await waitWorkbenchReady(page);
+    await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
+
+    await page.getByTestId('ablation-compute-btn').click();
+    await expect(page.getByTestId('ablation-running')).toBeVisible({ timeout: 5_000 });
+
+    // 초기 300ms 백오프 경과 후 POST 이후의 폴링 GET이 실제 발행될 때까지 대기
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationTimeoutLog ?? [];
+          const lastPostIdx = log.map(entry => entry.method).lastIndexOf('POST');
+          return lastPostIdx >= 0 && log.slice(lastPostIdx + 1).some(entry => entry.method === 'GET');
+        }),
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+
+    // 가상 시계를 65초 전진 -> 지연 중인 폴링 GET이 즉시 abort되고 POLL_TIMEOUT 실패 안내가 표시되어야 함
+    await page.clock.fastForward(65_000);
+
+    const failedBanner = page.getByTestId('ablation-failed');
+    await expect(failedBanner).toBeVisible({ timeout: 5_000 });
+    await expect(failedBanner).toContainText('POLL_TIMEOUT');
+    await expect(failedBanner).toContainText('60초');
+    await expect(page.getByTestId('ablation-retry-btn')).toBeVisible();
+
+    const hungGetAborted = await page.evaluate(() => {
+      const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__ablationTimeoutLog ?? [];
+      const gets = log.filter(entry => entry.method === 'GET');
+      const lastGet = gets[gets.length - 1];
+      return lastGet?.signal?.aborted ?? false;
+    });
+    expect(
+      hungGetAborted,
+      '60초 절대 마감 타이머 만료 시 응답 지연 중인 폴링 GET fetch가 즉시 abort되어야 합니다.',
+    ).toBe(true);
+  } finally {
+    releaseHungPoll();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+
+test('시나리오 16 (R3-m3-1): A 수동 계산 중 B 게놈 전환 후 늦은 A 취소 응답이 도착해도 B의 60초 마감 타이머가 보존되어 POLL_TIMEOUT이 발동한다', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseHungA: () => void = () => {};
+  let releaseHungB: () => void = () => {};
+  let genomeAId = '';
+  let genomeBId = '';
+  let postAReceived = false;
+
+  try {
+    await page.clock.install();
+
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const log: Array<{ method: string; url: string; signal: AbortSignal | null }> = [];
+      (window as unknown as Record<string, unknown>).__r3GenLog = log;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (url.includes('/api/research/ablation/')) {
+          log.push({ method, url, signal: init?.signal ?? null });
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    const hungAGate = new Promise<void>(resolve => {
+      releaseHungA = resolve;
+    });
+    const hungBGate = new Promise<void>(resolve => {
+      releaseHungB = resolve;
+    });
+
+    await page.route('**/api/research/ablation/*', async route => {
+      const req = route.request();
+      const gid = decodeURIComponent(req.url().split('/api/research/ablation/')[1]?.split('?')[0] ?? '');
+      if (!genomeAId) {
+        genomeAId = gid;
+      }
+
+      if (gid === genomeAId) {
+        if (req.method() === 'GET') {
+          if (!postAReceived) {
+            await route.fulfill({
+              status: 404,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                code: 'ABLATION_NOT_COMPUTED',
+                error: 'ABLATION_NOT_COMPUTED',
+                status: 'idle',
+                genomeId: gid,
+                message: 'A 미산출',
+              }),
+            });
+            return;
+          }
+          // POST 202 이후 A 폴링 GET 보류
+          await hungAGate;
+          await route.abort('aborted').catch(() => {});
+          return;
+        }
+        postAReceived = true;
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({ status: 'running', jobId: 'abl-r3-a', genomeId: gid }),
+        });
+        return;
+      }
+
+      // B 게놈: GET이 무기한 지연되도록 보류 (A의 늦은 finally가 B의 마감 타이머를 지우지 않아야 함)
+      genomeBId = gid;
+      await hungBGate;
+      await route.abort('aborted').catch(() => {});
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
+    await waitWorkbenchReady(page);
+    await expect(page.getByTestId('ablation-idle')).toBeVisible({ timeout: 10_000 });
+
+    // A 수동 계산 시작 -> POST 이후 A 폴링 GET 진입까지 대기
+    await page.getByTestId('ablation-compute-btn').click();
+    await expect(page.getByTestId('ablation-running')).toBeVisible({ timeout: 5_000 });
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; url: string }>>).__r3GenLog ?? [];
+          const lastPostIdx = log.map(e => e.method).lastIndexOf('POST');
+          return lastPostIdx >= 0 && log.slice(lastPostIdx + 1).some(e => e.method === 'GET');
+        }),
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+
+    // 두 번째 게놈(B)으로 전환 -> A 취소 + B 자동 GET 발행
+    const select = page.getByLabel('Ablation 대상 게놈');
+    const secondValue = await select.locator('option').nth(1).getAttribute('value');
+    expect(secondValue).toBeTruthy();
+    await select.selectOption(secondValue!);
+
+    await expect
+      .poll(async () =>
+        page.evaluate(
+          (bId: string) => {
+            const log = (window as unknown as Record<string, Array<{ method: string; url: string }>>).__r3GenLog ?? [];
+            return log.filter(e => e.method === 'GET' && e.url.includes(bId)).length;
+          },
+          secondValue!,
+        ),
+        { timeout: 5_000 },
+      )
+      .toBeGreaterThanOrEqual(1);
+
+    // A의 늦은 취소 응답 해제(A의 finally가 B의 타이머를 지워버리는 회귀 재현)
+    releaseHungA();
+    await page.waitForTimeout(50);
+
+    // 가상 시계 65초 전진 -> B의 60초 마감 타이머가 보존되어 POLL_TIMEOUT이 발동해야 함
+    await page.clock.fastForward(65_000);
+
+    const failedBanner = page.getByTestId('ablation-failed');
+    await expect(failedBanner).toBeVisible({ timeout: 5_000 });
+    await expect(failedBanner).toContainText('POLL_TIMEOUT');
+    await expect(failedBanner).toContainText('60초');
+
+    const bAborted = await page.evaluate((bId: string) => {
+      const log = (window as unknown as Record<string, Array<{ method: string; url: string; signal: AbortSignal | null }>>).__r3GenLog ?? [];
+      const bGets = log.filter(e => e.method === 'GET' && e.url.includes(bId));
+      const last = bGets[bGets.length - 1];
+      return last?.signal?.aborted ?? false;
+    }, genomeBId || secondValue!);
+    expect(bAborted, '세대 전환 후 B의 마감 타이머가 유지되어 B의 지연 GET이 abort되어야 합니다.').toBe(true);
+  } finally {
+    releaseHungA();
+    releaseHungB();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});
+
+test('시나리오 17 (R3-m3-2): 최초 자동 GET이 65초 지연되면 60초 절대 마감 타이머가 fetch를 abort하고 POLL_TIMEOUT을 표시한다', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  let releaseInitialGet: () => void = () => {};
+
+  try {
+    await page.clock.install();
+
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      const log: Array<{ method: string; url: string; signal: AbortSignal | null }> = [];
+      (window as unknown as Record<string, unknown>).__r3InitGetLog = log;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        if (url.includes('/api/research/ablation/')) {
+          log.push({ method, url, signal: init?.signal ?? null });
+        }
+        return origFetch(input, init);
+      };
+    });
+
+    const initGate = new Promise<void>(resolve => {
+      releaseInitialGet = resolve;
+    });
+
+    await page.route('**/api/research/ablation/*', async route => {
+      await initGate;
+      await route.abort('aborted').catch(() => {});
+    });
+
+    await page.goto(`${fixture.baseUrl}/strategies?tab=guardrails`);
+    await waitWorkbenchReady(page);
+
+    // App <Routes key={instanceId}> 리마운트가 끝난 현재 인스턴스에서 활성(미취소) 최초 자동 GET이 발행될 때까지 대기
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__r3InitGetLog ?? [];
+          return log.some(e => e.method === 'GET' && e.signal !== null && !e.signal.aborted);
+        }),
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+
+    await page.clock.fastForward(65_000);
+
+    const failedBanner = page.getByTestId('ablation-failed');
+    await expect(failedBanner).toBeVisible({ timeout: 5_000 });
+    await expect(failedBanner).toContainText('POLL_TIMEOUT');
+    await expect(failedBanner).toContainText('60초');
+    await expect(page.getByTestId('ablation-retry-btn')).toBeVisible();
+
+    const initAborted = await page.evaluate(() => {
+      const log = (window as unknown as Record<string, Array<{ method: string; signal: AbortSignal | null }>>).__r3InitGetLog ?? [];
+      const gets = log.filter(e => e.method === 'GET');
+      const lastGet = gets[gets.length - 1];
+      return lastGet?.signal?.aborted ?? false;
+    });
+    expect(initAborted, '최초 자동 GET 65초 지연 시 60초 절대 마감 타이머로 signal.aborted === true가 되어야 합니다.').toBe(true);
+  } finally {
+    releaseInitialGet();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
     await fixture.dispose();
   }

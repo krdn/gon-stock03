@@ -1,41 +1,45 @@
 # 1차 화면 함께 보기 {#workbench-guide}
 
-궁금한 일을 고르면 1차 화면 캡처와 `main`(`443f6ca`)에 병합된 2차 UI/UX·장전 운용·하드닝 변경을 함께 볼 수 있습니다. 2차 UI/UX 16개 화면·제품 PR 18개는 [#187](https://github.com/krdn/gon-stock03/pull/187)·[#194](https://github.com/krdn/gon-stock03/pull/194)로 병합되어 [#195](https://github.com/krdn/gon-stock03/pull/195) 위임 수용을 마쳤고, 이후 장전 포트폴리오 운용([#197](https://github.com/krdn/gon-stock03/issues/197)·[#205](https://github.com/krdn/gon-stock03/issues/205)), 전체 점검·설정 하드닝([#199](https://github.com/krdn/gon-stock03/issues/199)·[#201](https://github.com/krdn/gon-stock03/issues/201)), Infisical 무인 자동 인증([#203](https://github.com/krdn/gon-stock03/issues/203)·[#207](https://github.com/krdn/gon-stock03/issues/207))이 추가됐습니다. 각 카드의 캡처 이미지는 2026년 11월 17~20일 기준 기록을 유지하며, 로컬 예시 링크(`127.0.0.1:4486`)는 검토 서버가 실행 중인 PC에서만 열립니다. 주문·메모·시세는 모두 합성 예시입니다.
+궁금한 일을 고르면 1차 화면 캡처와 `main`(`5724d0e2`)에 병합된 전 화면 UI/UX v2(업무 16개 + 우측 상단바 읽기 전용 `/guide` 1개, 총 **17개 라우트**), 자율 모의매매(`PaperAutopilot`), 7탭 전략 스튜디오·연구 원장, Phase 0·1A·1B 안전·KIS IPC·보안 하드닝 변경을 함께 볼 수 있습니다. 2차 UI/UX 통합([#187](https://github.com/krdn/gon-stock03/pull/187)·[#194](https://github.com/krdn/gon-stock03/pull/194)·[#195](https://github.com/krdn/gon-stock03/pull/195))과 전 화면 16/16 v2([#259](https://github.com/krdn/gon-stock03/pull/259)~[#300](https://github.com/krdn/gon-stock03/pull/300)) 이후, [#304](https://github.com/krdn/gon-stock03/pull/304)~[#376](https://github.com/krdn/gon-stock03/pull/376)으로 `/trade` 호가·분봉, `/dashboard`·`/orders` 클린 라이트, `/paper` 자율 관제판, `/strategies` 7탭 연구실, `/guide` 읽기 전용 가이드가 반영됐습니다. 기존 16개 화면 캡처 PNG는 2026년 11월 17~20일 검증 참고 기록으로 보존하며 `/guide`는 캡처 없이 텍스트와 링크로 안내합니다. 로컬 예시 링크(`127.0.0.1:4486`)는 검토 서버가 실행 중인 PC에서만 열립니다.
 
 - [전체 화면 목차](block:contents)
+- [사용 가이드 (`/guide`)](block:guide)
 - [화면 뒤에서 일하는 곳](block:system)
-- [수량 한도를 바꾸면 어떻게 될까?](block:limits)
 - [이 화면에 의견 남기기](block:feedback)
 
-@answer scope="국내 주식·ETF · 1차 캡처와 main 443f6ca 반영 기준 · 2026년 11월 26일"
-@meta locale=ko style=editorial repo_url=https://github.com/krdn/gon-stock03 repo_revision=443f6caf7e01bac688ee0eb0dbf2f80fe1b80c7c
-@source local-save title="종목 메모 저장" path=server/http.ts lines=448:453
-@source watch-save title="관심 종목 저장" path=server/http.ts lines=415:419
-@source http title="화면 요청을 받는 로컬 서버" path=server/http.ts lines=200:209
-@source reconcile title="KIS 모의 주문과 주문 대조" path=server/http.ts lines=384:397
-@source db title="PC에 주문을 저장하는 SQLite 원장" path=server/store.ts lines=50:71
+@answer scope="국내 주식·ETF · 17개 라우트 · 1차 캡처(2026-11-17~20) 및 main 5724d0e2 기준 · 2026년 12월 7일"
+@meta locale=ko style=editorial repo_url=https://github.com/krdn/gon-stock03 repo_revision=5724d0e22fff83a6f6d9c27b5423f3ff09dd4ade
+@source local-save title="종목 메모 저장" path=server/http.ts lines=1186:1192
+@source watch-save title="관심 종목 저장" path=server/http.ts lines=1150:1155
+@source http title="화면 요청을 받는 로컬 서버" path=server/http.ts lines=674:686
+@source reconcile title="KIS 모의 주문과 주문 대조·복구" path=server/http.ts lines=1040:1051
+@source db title="PC에 주문을 저장하는 SQLite 원장" path=server/store.ts lines=346:366
 @source acceptance title="1차 수용과 실제 주문 대조" path=docs/verification/2026-11-20-paper-acceptance.md lines=3:11
-@source plan title="다음 실행 조건의 초안과 고정" path=server/trading-plans.ts lines=155:190
+@source plan title="다음 실행 조건의 초안과 고정" path=server/trading-plans.ts lines=224:258
 @source settings-history title="일반 설정과 고정된 실행의 적용 범위" path=docs/tasks/122-trading-settings.md lines=5:16
-@source storage title="모의 주문 원장에 남는 기록" path=server/store.ts lines=470:492
-@source screen-dashboard title="대시보드 동작" path=src/pages/Workspace.tsx lines=17:55
-@source screen-market title="시장 탐색 동작" path=src/pages/MarketExplorer.tsx lines=198:225
-@source screen-watchlist title="관심종목 동작" path=src/pages/MarketExplorer.tsx lines=39:70
-@source screen-trade title="트레이딩 동작" path=src/pages/LiveTrading.tsx lines=18:55
-@source screen-paper title="KIS 모의 매매 동작" path=src/pages/Paper.tsx lines=136:170
-@source screen-orders title="주문·체결 동작" path=src/pages/Trading.tsx lines=177:210
-@source screen-portfolio title="포트폴리오 동작" path=src/pages/Workspace.tsx lines=147:190
-@source screen-settings title="연결·설정 동작" path=src/pages/Operations.tsx lines=358:398
-@source screen-limits title="매매 설정 동작" path=src/components/PaperQuantitySetting.tsx lines=10:28
-@source screen-risk title="위험관리 동작" path=src/pages/Operations.tsx lines=14:52
-@source screen-strategies title="전략 스튜디오 동작" path=src/pages/Research.tsx lines=23:55
-@source screen-backtest title="백테스트 동작" path=src/pages/Research.tsx lines=296:328
-@source screen-data title="데이터 상태 동작" path=src/pages/DataInventory.tsx lines=76:105
-@source screen-alerts title="알림·이벤트 동작" path=src/pages/Operations.tsx lines=259:290
-@source screen-journal title="매매일지 동작" path=src/pages/Operations.tsx lines=140:168
-@source screen-design title="설계실 동작" path=src/pages/Design.tsx lines=35:58
-@source morning-briefing title="장전 포트폴리오 운용과 Step 0 브리핑" path=src/components/MorningPortfolio.tsx lines=87:120
-@source infisical-auth title="Infisical Machine Identity 무인 인증" path=scripts/infisical-dev.ts lines=74:110
+@source storage title="모의 주문 원장에 남는 기록" path=server/store.ts lines=1212:1236
+@source screen-dashboard title="대시보드 동작" path=src/pages/Dashboard.tsx lines=160:215
+@source screen-market title="시장 탐색 동작" path=src/pages/MarketExplorer.tsx lines=134:185
+@source screen-watchlist title="관심종목 동작" path=src/pages/Workspace.tsx lines=17:19
+@source screen-trade title="트레이딩 동작" path=src/pages/LiveTrading.tsx lines=43:95
+@source screen-paper title="KIS 모의 매매 동작" path=src/pages/Paper.tsx lines=171:220
+@source screen-orders title="주문·체결 동작" path=src/pages/Orders.tsx lines=156:215
+@source screen-portfolio title="포트폴리오 동작" path=src/pages/Workspace.tsx lines=54:105
+@source screen-settings title="연결·설정 동작" path=src/pages/Settings.tsx lines=311:365
+@source screen-limits title="매매 설정 동작" path=src/components/PaperQuantitySetting.tsx lines=10:59
+@source screen-risk title="위험관리 동작" path=src/pages/Operations.tsx lines=125:175
+@source screen-strategies title="전략 스튜디오 동작" path=src/components/research/StrategiesView.tsx lines=87:140
+@source screen-backtest title="백테스트 동작" path=src/components/research/BacktestView.tsx lines=38:95
+@source screen-data title="데이터 상태 동작" path=src/pages/DataInventory.tsx lines=917:965
+@source screen-alerts title="알림·이벤트 동작" path=src/pages/Alerts.tsx lines=348:395
+@source screen-journal title="매매일지 동작" path=src/pages/Operations.tsx lines=1101:1150
+@source screen-design title="설계실 동작" path=src/pages/Design.tsx lines=101:145
+@source screen-guide title="사용 가이드 읽기 전용 화면" path=src/pages/Guide.tsx lines=39:95
+@source paper-autopilot title="자율 모의매매 통합 관제판" path=src/components/PaperAutopilotCockpit.tsx lines=87:145
+@source strategies-tabs title="전략 스튜디오 7탭 메타데이터" path=src/components/research/research-helpers.ts lines=47:92
+@source strategies-playbook title="전략 스튜디오 진행과정·수동 재현 플레이북" path=src/components/research/PlaybookGuideSection.tsx lines=93:155
+@source morning-briefing title="장전 포트폴리오 운용과 Step 0 브리핑" path=src/components/MorningPortfolio.tsx lines=89:138
+@source infisical-auth title="Infisical Machine Identity 무인 인증" path=scripts/infisical-dev.ts lines=212:245
 
 ## 무엇을 하고 싶으세요? {#contents}
 
@@ -46,6 +50,7 @@
 | 연결과 한도 바꾸기 | [연결·설정](block:settings) · [매매 설정](block:limits) · [위험관리](block:risk) |
 | 전략과 데이터 살펴보기 | [전략 스튜디오](block:strategies) · [백테스트](block:backtest) · [데이터 상태](block:data) |
 | 이유를 찾거나 기록 남기기 | [알림·이벤트](block:alerts) · [매매일지](block:journal) · [설계실](block:design) |
+| 처음 시작하거나 차단 사유 찾기 (우측 상단바) | [사용 가이드](block:guide) |
 
 ## 화면과 기록은 어떻게 이어질까? {#overview span=12}
 
@@ -101,6 +106,8 @@ DEMO와 KIS 모의 중 살펴볼 환경을 선택합니다. 자산·주문·연�
 
 **후속 반영(`#197`·`#205`)**  장전 포트폴리오 운용 계획이 생성되면 대시보드에서도 같은 계좌·날짜·보고서 ID의 승인 상태와 차단 사유를 확인하고 승인할 수 있습니다.[](source:morning-briefing) [장전 운용 #197](https://github.com/krdn/gon-stock03/issues/197) · [장전 브리핑 Step 0 #205](https://github.com/krdn/gon-stock03/issues/205)
 
+**최신 v2 반영(`#284`·`#298`·`#309`)**  `src/pages/Dashboard.tsx`로 분리하고 KIS 모의 기본 65:35 클린 라이트 Phase 1 구성을 적용했습니다. 우측 ‘오늘 할 일’은 최대 3건(모바일 2건)만 요약하고, 보조 환경 1줄 스트립은 금액을 노출하지 않으며, 장전 계획 1줄 요약과 접힘 `<details>` 진단·백업을 POST 0건 읽기 전용으로 제공합니다. [PR #309](https://github.com/krdn/gon-stock03/pull/309)
+
 **이 화면에서 물어볼 수 있는 것**  연결 경고가 보일 때 어디부터 살펴봐야 할까?
 
 [주문·체결 보기](block:orders) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/dashboard) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/150#issuecomment-new)
@@ -143,6 +150,8 @@ KIS 모의 주문으로 이동하면 종목 코드가 이어집니다. 시세 �
 
 **2차 통합 반영(`main`)**  실제 시세 보기에서 수신 시각과 일봉 구간을 확인하고, 종목과 20·60·100일봉 선택을 새로고침 후에도 이어갑니다. DEMO 입력에서 예시 주문을 접수한 뒤 ‘DEMO 주문 원장’을 누르면 접수 결과가 열립니다. [트레이딩 #158](https://github.com/krdn/gon-stock03/issues/158) · [PR #164](https://github.com/krdn/gon-stock03/pull/164)
 
+**최신 v2 반영(`#305`·`#308`·`#310`·`#311`·`#366`)**  실제 시세 탭에 KIS 실시간 10단계 호가·잔량과 당일 체결 분봉(최대 30개)을 추가했습니다. DEMO 탭은 지정가·시장가 즉시 체결, 미체결 인라인 정정(`POST /api/orders/revise`), 매도 거래세 0.20%(ETF 면제)·수수료 상수 단일화, 단축키(`?`, `1~4`)와 맥락형 도움말을 지원합니다. [PR #305](https://github.com/krdn/gon-stock03/pull/305) · [PR #310](https://github.com/krdn/gon-stock03/pull/310) · [PR #311](https://github.com/krdn/gon-stock03/pull/311) · [PR #366](https://github.com/krdn/gon-stock03/pull/366)
+
 **이 화면에서 물어볼 수 있는 것**  시세가 오래됐을 때 어느 시간을 보면 돼?
 
 [KIS 모의 매매 보기](block:paper) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/trade?code=000660&range=100) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/158#issuecomment-new)
@@ -159,6 +168,8 @@ KIS 모의 주문으로 이동하면 종목 코드가 이어집니다. 시세 �
 
 **복구·취소와 후속 하드닝**  ‘불명 주문 보기’에서 결과를 확인하지 못한 원주문으로 이동합니다. 부분체결 예시에서 ‘잔량 전부 취소’를 누르면 확인창이 열립니다. [#199](https://github.com/krdn/gon-stock03/pull/200)에서 시세 신선도를 `serverNow` 기준으로 통일했고, [#201](https://github.com/krdn/gon-stock03/pull/202)에서 실시간 수신 정지가 장기 조회 중에도 즉시 실행되도록 분리했습니다. [모의 매매 #166](https://github.com/krdn/gon-stock03/issues/166) · [PR #170](https://github.com/krdn/gon-stock03/pull/170)
 
+**최신 자율 모의매매 반영(`#327`·`#328`·`#331`)**  `PaperAutopilotCockpit` 통합 관제판을 추가했습니다.[](source:paper-autopilot) `Shadow 관찰`과 `KIS 모의 자동발주` 간 명시적 확인 전환, 후보·포지션·로그 3탭, Arm/Disarm 제어, 세션 자가갱신, 장후 요약을 제공하며, Phase 0~1B(`#343`·`#348`~`#350`·`#353`~`#359`)로 정규화 체결 원장·`position_owners`·`foreign_orders`·KIS 4레인 큐와 연동됩니다. [PR #327](https://github.com/krdn/gon-stock03/pull/327) · [PR #328](https://github.com/krdn/gon-stock03/pull/328)
+
 **이 화면에서 물어볼 수 있는 것**  접수됐다는 표시와 체결됐다는 표시를 어디에서 구별해?
 
 [주문·체결 보기](block:orders) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/paper?code=005930&sample=166) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/166#issuecomment-new)
@@ -172,6 +183,8 @@ KIS 모의 주문으로 이동하면 종목 코드가 이어집니다. 시세 �
 KIS 목록은 PC에 저장된 주문 기록을 읽습니다. 증권사의 최신 상태를 확인할 때는 해당 종목의 KIS 모의 매매 화면에서 주문을 대조합니다.
 
 **현재 앱 및 2차 통합 반영(`main`)**  ‘지난 KIS 실행 기록’을 열면 주문별 체결·잔량과 마지막 KIS 확인 시각이 함께 보입니다. ‘주문 상세’에서 주문일과 출처를 확인합니다. ‘DEMO 주문’은 미체결 행에 취소 가능 여부를 표시하고, ‘KIS 모의 원장’은 주문별 확인 시각을 첫 행에 표시합니다. [지난 기록 #147](https://github.com/krdn/gon-stock03/issues/147) · [주문·체결 #151](https://github.com/krdn/gon-stock03/issues/151) · [PR #155](https://github.com/krdn/gon-stock03/pull/155)
+
+**최신 v2 반영(`#318`·`#319`·`#322`·`#364`)**  `src/pages/Orders.tsx`로 분리하고 KIS 모의 기본 2축 클린 라이트 UI로 개편했습니다. 단건 감사 타임라인 온디맨드 조회(`GET /api/kis/audit?requestId=...&view=timeline`), DEMO 인라인 정정·취소·409 경합 안내, CSV/JSON 내보내기, `runSyncStateAfterAction` 15초 총량 타임아웃, 기간 필터 탭 복귀 시 표·`<details>`·포커스 유지와 Fail-Closed를 지원합니다. [PR #318](https://github.com/krdn/gon-stock03/pull/318) · [PR #319](https://github.com/krdn/gon-stock03/pull/319) · [PR #364](https://github.com/krdn/gon-stock03/pull/364)
 
 **이 화면에서 물어볼 수 있는 것**  목록을 새로 읽은 시각과 증권사에서 확인한 시각을 같이 보고 싶어.
 
@@ -233,6 +246,8 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 **2차 통합 및 하드닝(`main`)**  ‘KIS 모의 사용량’을 선택하면 해당 계좌의 사용량과 미확인 이유를 볼 수 있습니다. ‘매매 한도 변경’에서 일반 설정으로 이동한 뒤 ‘위험관리로 돌아가기’를 누르면 선택했던 환경이 열립니다. [#201](https://github.com/krdn/gon-stock03/pull/202)에서 긴급정지 켜기를 전역 `busy` 상태에서 분리해 `kis/check` 등 장기 조회 중에도 즉시 실행할 수 있게 했습니다. [위험관리 #168](https://github.com/krdn/gon-stock03/issues/168) · [PR #171](https://github.com/krdn/gon-stock03/pull/171)
 
+**최신 안전 반영(`#342`·`#359`)**  전 화면 헤더 우측 비상 지름길(`.risk-shortcut`)의 모바일·태블릿 44px 터치 타깃을 복구했습니다. `POST /api/risk` 저장 시 자율 모의매매 `onRiskUpdated` 훅으로 즉시 배선해 한도 변경이 후속 평가에 반영됩니다. [PR #342](https://github.com/krdn/gon-stock03/pull/342) · [PR #359](https://github.com/krdn/gon-stock03/pull/359)
+
 **이 화면에서 물어볼 수 있는 것**  정지한 뒤에도 남는 주문을 바로 확인하고 싶어.
 
 [주문·체결 보기](block:orders) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/risk?env=kis) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/168#issuecomment-new)
@@ -246,6 +261,8 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 저장한 전략의 실행에는 시작 절차가 있습니다. KIS 모의에서는 해당 전략과 맞는 계약·실시간 대조 조건을 확인하며 관망·차단 이유를 화면에 남깁니다.
 
 **2차 통합 및 하드닝(`main`)**  대시보드에서 ‘KIS 전략 평가 확인’을 누르면 최근 평가 사유가 먼저 보입니다. ‘해당 전략 보기’에서 기록을 열고 ‘다음 계약 준비’로 이동하며, 전략별 계약 초안이 서로 분리됩니다. [#201](https://github.com/krdn/gon-stock03/pull/202)에서 전략 정지(`active → false`)를 전역 `busy`와 독립시켜 조회 중에도 즉시 정지할 수 있습니다. [전략 스튜디오 #175](https://github.com/krdn/gon-stock03/issues/175) · [PR #178](https://github.com/krdn/gon-stock03/pull/178)
+
+**최신 7탭 연구실 반영(`#321`·`#324`~`#326`·`#329`·`#352`·`#376`)**  `StrategiesView` 7탭(개요·진화 랩·게놈 빌더·가드레일·검증·아레나·운영 전략)으로 확장했습니다.[](source:strategies-tabs) 격리 원장(`.local/research.sqlite`)과 워커 스레드 풀 위에서 진행과정·수동 재현 5단계·정기 자동화 CLI 프리셋, 읽기 전용 `autopilot-status`·`paper-feedback`을 연동하며 실거래 평면(Plane L)은 영구 잠금입니다.[](source:strategies-playbook) [PR #325](https://github.com/krdn/gon-stock03/pull/325) · [PR #326](https://github.com/krdn/gon-stock03/pull/326) · [PR #329](https://github.com/krdn/gon-stock03/pull/329) · [PR #376](https://github.com/krdn/gon-stock03/pull/376)
 
 **이 화면에서 물어볼 수 있는 것**  전략이 이번에는 왜 주문하지 않았는지 보고 싶어.
 
@@ -317,6 +334,26 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 **2차 통합 반영(`main`)**  설계실에서 ‘주문·체결’을 고르면 이 화면의 조작과 근거를 볼 수 있습니다. ‘화면 열기’는 앱으로, ‘주문·체결 의견 남기기’는 해당 화면의 이슈로 연결됩니다. ‘매매 설정’도 별도 의견 대상을 갖습니다. [설계실 #185](https://github.com/krdn/gon-stock03/issues/185) · [PR #186](https://github.com/krdn/gon-stock03/pull/186)
 
+**최신 v2 반영(`#300`·`#304`)**  6탭 구성으로 16개 업무 화면 HUD, 통합 검색, 안전 경계 매트릭스, 로컬 진단 백업, 접근성 정리를 반영해 이슈 `#301`을 종결했습니다. [PR #300](https://github.com/krdn/gon-stock03/pull/300) · [PR #304](https://github.com/krdn/gon-stock03/pull/304)
+
 **이 화면에서 물어볼 수 있는 것**  이 화면의 원래 목적과 지금 동작이 같은지 같이 보자.
 
-[전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/design) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/185#issuecomment-new)
+[사용 가이드 보기](block:guide) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/design) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/185#issuecomment-new)
+
+## 사용 가이드 · 처음 써보거나 주문이 안 나갈 때 어디부터 볼까? {#guide}
+
+우측 상단바의 ‘사용 가이드’ 버튼에서 여는 17번째 라우트(`/guide`)입니다.[](source:screen-guide) 추가 `fetch`와 `POST` 요청이 0건인 100% 읽기 전용 안내 화면이며, 이미 로드된 워크벤치 상태만 읽어 현재 안전 요약과 조치 링크를 표시합니다.
+
+별도 캡처 이미지는 두지 않고 5개 섹션으로 핵심 흐름을 시각화합니다.
+
+- **실시간 안전 요약**: 로컬 서버·KIS 연결·긴급정지·실시간 구독 상태를 한눈에 확인합니다.
+- **6단계 사용 흐름**: 연결 확인부터 시세·모의 주문·대조·복기까지 순서대로 짚어 봅니다.
+- **왜 주문이 안 나가지?**: 카테고리 필터와 검색어로 차단 사유와 담당 화면 링크를 찾습니다.
+- **16개 화면 지도**: 업무 화면 16개를 그룹별 카드로 좁혀 바로 이동합니다.
+- **핵심 동작 원리**: DEMO 합성과 KIS 모의 계좌·원장·안전 경계 차이를 설명합니다.
+
+실행·토글·주문·긴급정지 버튼은 두지 않으며 모든 조작은 기존 담당 화면 링크로만 이동합니다. [PR #338](https://github.com/krdn/gon-stock03/pull/338)
+
+**이 화면에서 물어볼 수 있는 것**  주문이 차단됐을 때 어떤 화면부터 확인하면 좋을까?
+
+[대시보드 보기](block:dashboard) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/guide)

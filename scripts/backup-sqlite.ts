@@ -3,8 +3,11 @@
  *
  * 사용법:
  * - 백업 실행: `npm run backup:sqlite -- [--data-dir <dir>] [--backup-dir <dir>] [--retention-days <N>] [--max-snapshots <N>]`
- * - 복원 리허설: `npm run backup:verify -- [--backup-dir <dir>] [--file <path>] [--live-data-dir <dir>] [--temp-dir <dir>]`
+ * - 백업 및 연속 복원 리허설(단일 flock 원자 실행용): `node --import tsx scripts/backup-sqlite.ts --and-verify [--data-dir <dir>] [--backup-dir <dir>] [--live-data-dir <dir>] [--temp-dir <dir>]`
+ * - 복원 리허설 단독: `npm run backup:verify -- [--backup-dir <dir>] [--file <path>] [--live-data-dir <dir>] [--temp-dir <dir>]`
  */
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import {
   runSqliteBackup,
@@ -14,8 +17,9 @@ import {
 } from '../server/backup.ts';
 import { P0AlertNotifier, redactSensitive } from '../server/notifier.ts';
 
-interface ParsedCliArgs {
+export interface ParsedBackupCliArgs {
   verify: boolean;
+  andVerify: boolean;
   dataDir?: string;
   stockDbPath?: string;
   backupDir?: string;
@@ -28,8 +32,8 @@ interface ParsedCliArgs {
   busyTimeoutMs?: number;
 }
 
-function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
-  const out: ParsedCliArgs = { verify: false };
+export function parseBackupCliArgs(argv: readonly string[]): ParsedBackupCliArgs {
+  const out: ParsedBackupCliArgs = { verify: false, andVerify: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     const nextVal = () => {
@@ -41,6 +45,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     };
     if (arg === '--verify') {
       out.verify = true;
+    } else if (arg === '--and-verify') {
+      out.andVerify = true;
     } else if (arg === '--data-dir') {
       out.dataDir = nextVal();
     } else if (arg === '--stock-db') {
@@ -71,6 +77,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       throw new Error(`알 수 없는 인자입니다: ${arg}`);
     }
   }
+  if (out.verify && out.andVerify) {
+    throw new Error('--verify와 --and-verify는 동시에 지정할 수 없습니다.');
+  }
   return out;
 }
 
@@ -91,10 +100,13 @@ async function runWorkerMode(): Promise<void> {
   }
 }
 
-async function runCliMain(): Promise<void> {
+export async function runBackupCli(
+  argv: readonly string[],
+  logFn: (line: string) => void = console.log,
+): Promise<void> {
   const notifier = P0AlertNotifier.fromEnvironment();
   try {
-    const args = parseCliArgs(process.argv.slice(2));
+    const args = parseBackupCliArgs(argv);
     if (args.verify) {
       const verified = verifySqliteBackup({
         backupDir: args.backupDir,
@@ -104,7 +116,7 @@ async function runCliMain(): Promise<void> {
         busyTimeoutMs: args.busyTimeoutMs,
         notifier,
       });
-      console.log(redactSensitive(JSON.stringify({ event: 'sqlite_backup_verified', ...verified })));
+      logFn(redactSensitive(JSON.stringify({ event: 'sqlite_backup_verified', ...verified })));
     } else {
       const summary = await runSqliteBackup({
         dataDir: args.dataDir,
@@ -116,19 +128,48 @@ async function runCliMain(): Promise<void> {
         busyTimeoutMs: args.busyTimeoutMs,
         notifier,
       });
-      console.log(redactSensitive(JSON.stringify({ event: 'sqlite_backup_completed', ...summary })));
+      logFn(redactSensitive(JSON.stringify({ event: 'sqlite_backup_completed', ...summary })));
+
+      if (args.andVerify) {
+        const verified = verifySqliteBackup({
+          backupDir: summary.snapshotDir,
+          liveDataDir: args.liveDataDir ?? args.dataDir,
+          tempRootDir: args.tempRootDir,
+          busyTimeoutMs: args.busyTimeoutMs,
+          notifier,
+        });
+        logFn(redactSensitive(JSON.stringify({ event: 'sqlite_backup_verified', ...verified })));
+      }
     }
     await notifier.close(2_000);
   } catch (err) {
+    await notifier.close(2_000);
+    throw err;
+  }
+}
+
+async function runCliMain(): Promise<void> {
+  try {
+    await runBackupCli(process.argv.slice(2));
+  } catch (err) {
     const msg = redactSensitive(err instanceof Error ? err.message : 'SQLite 백업/검증 실행 실패');
     console.error(JSON.stringify({ event: 'sqlite_backup_error', error: msg }));
-    await notifier.close(2_000);
     process.exitCode = 1;
   }
 }
 
+const isDirectEntry = (() => {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  try {
+    return resolve(entryArg) === resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
 if (!isMainThread && workerData && typeof workerData === 'object' && workerData.mode === 'worker_backup') {
   void runWorkerMode();
-} else {
+} else if (isDirectEntry) {
   void runCliMain();
 }

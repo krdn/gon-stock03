@@ -17,6 +17,10 @@ import { randomUUID } from 'node:crypto';
 
 const credentials = { key: 'fixture-key', secret: 'fixture-secret', account: '00000000', product: '01' };
 const empty = { rt_cd: '0', output1: [], output2: [{ dnca_tot_amt: '1000000', tot_evlu_amt: '1071000' }] };
+function enableMockClocks(t: { mock: typeof import('node:test').mock }, startMs = 1_800_000_000_000) {
+  t.mock.timers.enable({ apis: ['Date'], now: startMs });
+  t.mock.method(performance, 'now', () => Date.now() - startMs);
+}
 test('settings distinguishes missing and invalid injection without treating presence as authentication', async () => {
   let calls = 0;
   const transport: typeof fetch = async () => { calls++; throw new Error('must not send'); };
@@ -77,7 +81,7 @@ test('settings classifies authentication and account failures without echoing up
 });
 
 test('settings exposes expiration and issuance cooldown then recovers with a new actual response', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 }); let expired = false, tokens = 0;
+  enableMockClocks(t, 1_800_000_000_000); let expired = false, tokens = 0;
   const client = new KisClient(credentials, async url => {
     if (String(url).endsWith('/tokenP')) { tokens++; return Response.json({ access_token: 'fixture-token', expires_in: 120 }); }
     return expired ? Response.json({ rt_cd: '1', msg_cd: 'EGW00123' }, { status: 500 }) : Response.json(empty);
@@ -108,7 +112,7 @@ test('invalid token validity cannot be cached or turn a later balance check into
 });
 
 test('an old queued request expiring after renewal cannot overwrite the new authentication success', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let expired = false, tokens = 0, scheduled = false, second!: Promise<unknown>, trigger!: () => void;
   const triggered = new Promise<void>(resolve => { trigger = resolve; }); const events: string[] = [];
   const client = new KisClient(credentials, async (url, init) => {
@@ -220,7 +224,7 @@ test('first partial balance has no fabricated zero balance and concurrent checks
 });
 
 test('authentication refresh retries reads once, shares renewal and enforces the issuance cooldown', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let auth = 0, reads = 0, expire = false;
   const client = new KisClient(credentials, async (url, init) => {
     if (String(url).endsWith('/tokenP')) { auth++; return Response.json({ access_token: `token-${auth}`, expires_in: 86400 }); }
@@ -248,7 +252,7 @@ test('authentication refresh retries reads once, shares renewal and enforces the
 });
 
 test('expired access token renews once and failed token issuance is not hammered', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let auth = 0;
   const client = new KisClient(credentials, async url => String(url).endsWith('/tokenP') ? (auth++, Response.json({ access_token: 'token', expires_in: 120 })) : Response.json(empty), 0);
   await client.balance(); await client.balance(); assert.equal(auth, 1);
@@ -375,7 +379,7 @@ test('balance page cap and duplicate holdings cannot become a complete balance',
 });
 
 test('a second auth failure stops after one replay and changed page totals remain partial', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let tokens = 0, reads = 0, reject = false;
   const client = new KisClient(credentials, async url => {
     if (String(url).endsWith('/tokenP')) { tokens++; return Response.json({ access_token: `token-${tokens}`, expires_in: 86400 }); }
@@ -417,7 +421,7 @@ test('fresh balance waits for a prior display query then performs its own accoun
 });
 
 test('token issuance rejected by queue capacity does not start an unsent authentication cooldown', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let release: (() => void) | undefined;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const client = new KisClient(credentials, async url => {
@@ -433,7 +437,7 @@ test('token issuance rejected by queue capacity does not start an unsent authent
 });
 
 test('concurrent endpoints with an expired token share one renewal and replay each read once', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let auth = 0, reads = 0, expired = false;
   const client = new KisClient(credentials, async (url, init) => {
     if (String(url).endsWith('/tokenP')) { auth++; return Response.json({ access_token: `token-${auth}`, expires_in: 86400 }); }
@@ -448,7 +452,7 @@ test('concurrent endpoints with an expired token share one renewal and replay ea
 });
 
 test('failed renewal retains its latest safe failure rather than an older unauthorized response', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 }); let tokens = 0, expired = false;
+  enableMockClocks(t, 1_800_000_000_000); let tokens = 0, expired = false;
   const client = new KisClient(credentials, async url => {
     if (String(url).endsWith('/tokenP')) return ++tokens === 1 ? Response.json({ access_token: 'token', expires_in: 86400 }) : new Response('fixture-secret', { status: 503 });
     return expired ? new Response('', { status: 401 }) : Response.json(empty);
@@ -1013,7 +1017,7 @@ test('P2-3: 화이트리스트 GET이라도 HTTP 400/403, EGW00103 인증 오류
 });
 
 test('P2-4: KisAuthExpired(EGW00123) + HTTP 500 복합 실패에서도 총 시도 상한 내에서 안전 종료한다', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  enableMockClocks(t, 1_800_000_000_000);
   let tokens = 0;
   let reads = 0;
   let faultMode = false;
@@ -1051,7 +1055,7 @@ test('P2-4: KisAuthExpired(EGW00123) + HTTP 500 복합 실패에서도 총 시�
   assert.equal(reads, MAX_TOTAL_READ_ATTEMPTS, `총 시도 상한(${MAX_TOTAL_READ_ATTEMPTS}) 내에서 안전 종료`);
 });
 
-test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 적용되고 정상 응답 후 즉시 해제된다', async t => {
+test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 적용되고 성공 응답 시 절반씩 점진 감쇠된다', async t => {
   let now = 0;
   const starts: number[] = [];
   const sleeps: number[] = [];
@@ -1071,7 +1075,7 @@ test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 
       starts.push(now);
       if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'tok', expires_in: 86400 });
       quoteCalls++;
-      // 1차 시세 조회는 EGW00201, 2차 재시도에서 정상 복구, 3차는 별도 종목 정상 조회
+      // 1차 시세 조회는 EGW00201, 2차 재시도에서 정상 복구, 이후 별도 종목 연속 조회로 점진 감쇠 검증
       if (quoteCalls === 1) {
         return Response.json({ rt_cd: '1', msg_cd: 'EGW00201', msg1: '초당 거래건수 초과' }, { status: 500 });
       }
@@ -1089,30 +1093,38 @@ test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 
     },
   );
 
-  // 기본 운영 설정(spacing=1100): 백오프 600~1000ms(0.5 -> 800ms), 동적 쿨다운 2200ms(<=2500ms)
+  // 기본 운영 설정(spacing=1100): 백오프 600~1000ms(0.5 -> 800ms), 1차 EGW00201 동적 쿨다운 1100ms
   await client.quote('005930', true);
-  assert.equal(client.currentDynamicCooldownMs(), 0, '정상 응답 복구 후 동적 쿨다운은 즉시 해제되어야 합니다');
-  await client.quote('000660', true);
-
-  // starts: [0: tokenP, 1: quote 1차(EGW00201), 2: quote 2차(복구), 3: quote 3차(쿨다운 해제 후)]
-  assert.equal(starts.length, 4);
-  const gapBeforeCooldown = starts[1] - starts[0];
-  const gapDuringCooldown = starts[2] - starts[1];
-  const gapAfterRecovery = starts[3] - starts[2];
-
-  assert.equal(gapBeforeCooldown, 1100);
+  const afterFirstSuccess = Math.floor(DEFAULT_RATE_LIMIT_COOLDOWN_MS / 2);
   assert.equal(
-    gapDuringCooldown,
-    1100 + DEFAULT_RATE_LIMIT_COOLDOWN_MS,
-    'EGW00201 직후 요청은 spacing + 동적 쿨다운(2200ms) 간격을 지켜야 합니다',
+    client.currentDynamicCooldownMs(),
+    afterFirstSuccess,
+    '1회 정상 응답 직후 동적 쿨다운은 즉시 0으로 리셋되지 않고 절반으로 점진 감쇠되어야 합니다',
   );
-  assert.equal(gapAfterRecovery, 1100, '정상 응답 후 다음 요청은 기본 spacing(1100ms)으로 복귀해야 합니다');
+  await client.quote('000660', true);
+  assert.equal(client.currentDynamicCooldownMs(), Math.floor(afterFirstSuccess / 2));
+  await client.quote('035420', true);
+  assert.equal(client.currentDynamicCooldownMs(), 0, '하한 미만으로 감쇠된 뒤 최종 0으로 해제되어야 합니다');
+  await client.quote('005380', true);
 
-  // 백오프가 기본 600~1000ms 범위 내에서 계산되었는지 확인
+  assert.equal(starts.length, 6);
+  assert.equal(starts[1] - starts[0], 1100);
+  assert.equal(
+    starts[2] - starts[1],
+    1100 + DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+    'EGW00201 직후 요청은 spacing + 동적 쿨다운 간격을 지켜야 합니다',
+  );
+  assert.equal(
+    starts[3] - starts[2],
+    1100 + afterFirstSuccess,
+    '1회 복구 직후 요청은 절반 감쇠된 쿨다운 간격을 반영해야 합니다',
+  );
+  assert.equal(starts[5] - starts[4], 1100, '최종 해제 후 기본 spacing(1100ms)으로 복귀해야 합니다');
+
   const backoffSleep = sleeps.find(ms => ms >= DEFAULT_RETRY_BACKOFF_MIN_MS && ms <= DEFAULT_RETRY_BACKOFF_MAX_MS);
   assert.ok(backoffSleep !== undefined, `백오프 대기(${sleeps.join(',')})가 ${DEFAULT_RETRY_BACKOFF_MIN_MS}~${DEFAULT_RETRY_BACKOFF_MAX_MS}ms 범위여야 합니다`);
 
-  // POST 요청(무재시도)에서 EGW00201 수신 시에도 직후 대기 GET 요청에 동적 쿨다운(상한 2500ms 캡)이 적용되고 성공 시 해제된다
+  // POST 요청(무재시도)에서 EGW00201 수신 시에도 상한 2500ms 캡이 적용되고 성공마다 절반씩 감쇠된다
   let postNow = 0;
   const postStarts: number[] = [];
   onTimeout = (delay: number) => {
@@ -1145,7 +1157,7 @@ test('P2-5: EGW00201 수신 시 직렬 큐 다음 요청에 동적 쿨다운이 
   );
   assert.equal(cappedClient.currentDynamicCooldownMs(), MAX_RATE_LIMIT_COOLDOWN_MS);
   await cappedClient.quote('005930', true);
-  assert.equal(cappedClient.currentDynamicCooldownMs(), 0);
+  assert.equal(cappedClient.currentDynamicCooldownMs(), Math.floor(MAX_RATE_LIMIT_COOLDOWN_MS / 2));
   assert.equal(postStarts.length, 3);
   assert.equal(postStarts[2] - postStarts[1], 100 + MAX_RATE_LIMIT_COOLDOWN_MS);
 });
@@ -1175,7 +1187,14 @@ test('R2 Minor #1·#3: GET 5xx 헤더 수신 후 본문 읽기 타임아웃/중�
   });
   assert.equal(bodyFailCalls, 1, 'GET 5xx 본문 읽기 타임아웃/중단은 절대 재시도하지 않아야 합니다');
 
-  // 2) 생성자 숫자 옵션에 NaN / Infinity가 들어와도 minimumRequestWaitMs 및 쿨다운이 NaN으로 깨지지 않는다
+  // 2) 생성자 숫자 옵션에 NaN / Infinity가 들어와도 실제 EGW00201 쿨다운 발동 시 유한 기본값으로 동작한다
+  let nanMono = 0;
+  const origSetTimeoutForNan = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback: () => void, delay: number) => {
+    nanMono += Math.max(0, Number.isFinite(delay) ? delay : 0);
+    queueMicrotask(callback);
+    return origSetTimeoutForNan(() => {}, 0);
+  });
   const nanClient = new KisClient(
     credentials,
     async url => {
@@ -1189,10 +1208,15 @@ test('R2 Minor #1·#3: GET 5xx 헤더 수신 후 본문 읽기 타임아웃/중�
       retryBackoffMinMs: Number.NaN,
       retryBackoffMaxMs: Number.POSITIVE_INFINITY,
       rateLimitCooldownMs: Number.NaN,
+      monotonicNow: () => nanMono,
     },
   );
   assert.equal(Number.isFinite(nanClient.minimumRequestWaitMs()), true);
   assert.equal(nanClient.currentDynamicCooldownMs(), 0);
+  await assert.rejects(nanClient.quote('005930', true), KisFailure);
+  assert.equal(nanClient.currentDynamicCooldownMs(), MAX_RATE_LIMIT_COOLDOWN_MS > DEFAULT_RATE_LIMIT_COOLDOWN_MS * 2 ? DEFAULT_RATE_LIMIT_COOLDOWN_MS * 2 : MAX_RATE_LIMIT_COOLDOWN_MS);
+  assert.equal(Number.isFinite(nanClient.minimumRequestWaitMs()), true);
+  t.mock.restoreAll();
 
   // 3) 백오프 중 외부 AbortSignal(balanceSeconds)이 중단되면 대기 타이머를 clearTimeout으로 정리한다
   let clearedCount = 0;

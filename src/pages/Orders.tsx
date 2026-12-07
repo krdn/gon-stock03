@@ -50,10 +50,10 @@ import {
   formatKisOrderOrigin,
   formatKisOrderOriginDetail,
   formatKstDateTime,
+  formatTradeDate,
   getSnapshotStateLabel,
   getValidServerNow,
   hasAnyActiveFilter,
-  isPeriodFilterUnavailable,
   matchesKisIdentifier,
   matchesKisSymbol,
   paginateOrders,
@@ -64,6 +64,7 @@ import {
   resolveKisOrderName,
   resolveKisSnapshotState,
   resolveOrdersShortcutAction,
+  resolvePeriodFilterState,
   selectDemoWorkspaceProps,
   selectKisWorkspaceProps,
   validateDemoCancelSuccessBody,
@@ -398,6 +399,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   statusLastSuccessAt,
   busy,
   available,
+  serverInstanceId,
   referenceKstDate,
   filter,
   setFilter,
@@ -497,6 +499,27 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   // 전체 원장 단일 순회 KPI 집계 (필터·페이지·도움말 변경과 독립)
   const summary = useMemo(() => computeDemoOrdersSummary(orders), [orders]);
 
+  const verifiedKstDateRef = useRef<{ instanceId: string; date: string | null }>({
+    instanceId: serverInstanceId,
+    date: referenceKstDate,
+  });
+  if (verifiedKstDateRef.current.instanceId !== serverInstanceId) {
+    verifiedKstDateRef.current = { instanceId: serverInstanceId, date: referenceKstDate };
+  } else if (referenceKstDate) {
+    verifiedKstDateRef.current.date = referenceKstDate;
+  } else if (statusPhase !== 'loading') {
+    verifiedKstDateRef.current.date = null;
+  }
+  const periodResolution = resolvePeriodFilterState({
+    period: periodFilter,
+    referenceKstDate,
+    lastVerifiedKstDate: verifiedKstDateRef.current.date,
+    statusPhase,
+  });
+  const effectiveReferenceKstDate = periodResolution.effectiveReferenceKstDate;
+  const periodUnavailable = periodResolution.unavailable;
+  const periodReobserving = periodResolution.reobserving;
+
   // 다차원 필터 + 안정 정렬
   const filteredRows = useMemo(
     () =>
@@ -508,9 +531,9 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
         orderType: orderTypeFilter,
         period: periodFilter,
         sort: sortKey,
-        referenceKstDate,
+        referenceKstDate: effectiveReferenceKstDate,
       }),
-    [orders, nameIndex, query, filter, sideFilter, sourceFilter, orderTypeFilter, periodFilter, sortKey, referenceKstDate],
+    [orders, nameIndex, query, filter, sideFilter, sourceFilter, orderTypeFilter, periodFilter, sortKey, effectiveReferenceKstDate],
   );
 
   // 페이지네이션 (범위 초과 자동 clamp)
@@ -546,11 +569,10 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   const total = orders.length;
   const resultCount = filteredRows.length;
   const hasSnapshot = available || Boolean(statusLastSuccessAt);
-  const periodUnavailable = isPeriodFilterUnavailable(periodFilter, referenceKstDate);
   const snapshotState: OrderSnapshotState = available ? 'live' : statusLastSuccessAt ? 'stale' : 'unobserved';
   const snapshotStateLabel = getSnapshotStateLabel('demo', snapshotState);
   const showControls = Boolean(total) || (hasSnapshot && filtered);
-  const canExport = snapshotState !== 'unobserved' && !periodUnavailable;
+  const canExport = snapshotState !== 'unobserved' && !periodUnavailable && !periodReobserving;
 
   const closeEdit = useCallback((restoreFocusToId?: string) => {
     setEditDraft(null);
@@ -599,7 +621,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   }
 
   function openEdit(order: Order) {
-    if (!available || busy || Boolean(mutating) || order.status !== 'pending' || order.orderType === 'MARKET') {
+    if (!available || periodReobserving || busy || Boolean(mutating) || order.status !== 'pending' || order.orderType === 'MARKET') {
       return;
     }
     setDemoOrderFeedback(null);
@@ -618,7 +640,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
 
   async function submitRevise(event: FormEvent) {
     event.preventDefault();
-    if (!editDraft || busy || Boolean(mutating)) return;
+    if (!available || periodReobserving || !editDraft || busy || Boolean(mutating)) return;
 
     const liveOrder = orders.find(
       o => o.id === editDraft.orderId && o.status === 'pending' && o.orderType !== 'MARKET',
@@ -725,7 +747,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 };
               }
               if (res.refreshFailed) {
-                const msg = '정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다. 원장을 새로고침해 확인하세요.';
+                const msg = '정정 결과 미확인 (확인 필요) · 정정 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다. 원장을 새로고침해 확인하세요.';
                 return {
                   feedback: { kind: 'error', message: msg },
                   toastText: msg,
@@ -798,7 +820,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   }
 
   async function cancelDemoOrder(order: Order) {
-    if (busy || Boolean(mutating) || order.status !== 'pending') return;
+    if (!available || periodReobserving || busy || Boolean(mutating) || order.status !== 'pending') return;
     setMutating({ kind: 'cancel', orderId: order.id });
     setDemoOrderFeedback(null);
     focusFeedbackPendingRef.current = true;
@@ -845,7 +867,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 };
               }
               if (res.refreshFailed) {
-                const msg = '취소 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다. 원장을 새로고침해 확인하세요.';
+                const msg = '취소 결과 미확인 (확인 필요) · 취소 응답은 받았으나 최신 상태를 다시 확인하지 못했습니다. 원장을 새로고침해 확인하세요.';
                 return {
                   feedback: { kind: 'error', message: msg },
                   toastText: msg,
@@ -909,7 +931,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   }
 
   function handleExport(format: 'csv' | 'json') {
-    if (snapshotState === 'unobserved' || periodUnavailable) return;
+    if (snapshotState === 'unobserved' || periodUnavailable || periodReobserving) return;
     const now = getServerNow();
     const input = {
       orders: filteredRows,
@@ -1126,7 +1148,9 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
               <span className="orders-export-meta">
                 {periodUnavailable
                   ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
-                  : <>필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${snapshotStateLabel}` : ''}</>}
+                  : periodReobserving
+                    ? '기준 시각 재확인 중 · 확인 완료 후 내보내기 가능'
+                    : <>필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${snapshotStateLabel}` : ''}</>}
               </span>
               <button
                 type="button"
@@ -1188,11 +1212,26 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
         </div>
       )}
 
-      {filtered && Boolean(total) && !periodUnavailable && (
+      {filtered && Boolean(total) && !periodUnavailable && !periodReobserving && (
         <p className="order-counts" role="status">
           검색 결과 {resultCount}건 / 전체 {total}건
           {resultCount > 0 && <> · {clearButton}</>}
         </p>
+      )}
+      {periodReobserving && (
+        <div className="orders-period-unavailable notice" role="status">
+          <span>
+            <Badge tone="amber">기준 시각 재확인 중</Badge>{' '}
+            서버 시각을 다시 확인하고 있습니다. 확인 전까지 직전 기준일({formatTradeDate(effectiveReferenceKstDate)})로 표시하며 내보내기·변경 작업은 잠깁니다.
+          </span>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => setPeriodFilter('all')}
+          >
+            전체 기간으로 보기
+          </button>
+        </div>
       )}
       {periodUnavailable && (
         <div className="orders-period-unavailable notice warning" role="status">
@@ -1264,7 +1303,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
       )}
 
       {periodUnavailable ? null : filteredRows.length > 0 ? (
-        <CurrentOrderTable demo>
+        <CurrentOrderTable demo busy={periodReobserving}>
           {pagination.rows.map(o => {
             const name = nameIndex.get(o.code) ?? o.code;
             const filledQty = o.status === 'filled' ? o.qty : 0;
@@ -1289,6 +1328,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 available={available}
                 busy={busy}
                 mutatingAny={Boolean(mutating)}
+                periodReobserving={periodReobserving}
                 isCancellingThis={isCancellingThis}
                 isRevisingThis={isRevisingThis}
                 isEditingThis={isEditingThis}
@@ -1323,7 +1363,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
         <span>미체결 취소는 DEMO 예약을 해제합니다. 다음 봉을 재생하면 체결 조건을 평가합니다.</span>
         <button
           type="button"
-          disabled={busy || !available || Boolean(mutating)}
+          disabled={busy || !available || Boolean(mutating) || periodReobserving}
           className="button secondary"
           onClick={() => void act('tick').catch(() => {})}
         >
@@ -1336,9 +1376,11 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
           <span className="orders-export-meta">
             {periodUnavailable
               ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
-              : canExport
-                ? `확정 원장 0건 · ${snapshotState === 'live' ? '내보내기 가능' : snapshotStateLabel}`
-                : '원장 미확인 · 조회 성공 후 내보내기 가능'}
+              : periodReobserving
+                ? '기준 시각 재확인 중 · 확인 완료 후 내보내기 가능'
+                : canExport
+                  ? `확정 원장 0건 · ${snapshotState === 'live' ? '내보내기 가능' : snapshotStateLabel}`
+                  : '원장 미확인 · 조회 성공 후 내보내기 가능'}
           </span>
           <div className="orders-export-group">
             <button
@@ -1539,6 +1581,7 @@ function DemoOrderRowGroup({
   available,
   busy,
   mutatingAny,
+  periodReobserving,
   isCancellingThis,
   isRevisingThis,
   isEditingThis,
@@ -1562,6 +1605,7 @@ function DemoOrderRowGroup({
   available: boolean;
   busy: boolean;
   mutatingAny: boolean;
+  periodReobserving: boolean;
   isCancellingThis: boolean;
   isRevisingThis: boolean;
   isEditingThis: boolean;
@@ -1629,7 +1673,7 @@ function DemoOrderRowGroup({
                   ref={onSetTriggerRef}
                   type="button"
                   className="button secondary small-button"
-                  disabled={busy || !available || mutatingAny}
+                  disabled={busy || !available || mutatingAny || periodReobserving}
                   aria-expanded={isEditingThis}
                   onClick={onOpenEdit}
                 >
@@ -1640,7 +1684,7 @@ function DemoOrderRowGroup({
               <button
                 type="button"
                 className="button secondary small-button"
-                disabled={busy || !available || mutatingAny}
+                disabled={busy || !available || mutatingAny || periodReobserving}
                 onClick={onCancelOrder}
               >
                 {isCancellingThis ? '취소 중…' : '취소'}
@@ -1735,7 +1779,7 @@ function DemoOrderRowGroup({
                   <button
                     type="button"
                     className="button secondary small-button"
-                    disabled={isRevisingThis}
+                    disabled={isRevisingThis || !available || busy || mutatingAny || periodReobserving}
                     onClick={onReloadLatest}
                   >
                     최신값으로 다시 불러오기
@@ -1773,7 +1817,7 @@ function DemoOrderRowGroup({
                   <button
                     type="submit"
                     className="button primary small-button"
-                    disabled={busy || !available || mutatingAny}
+                    disabled={busy || !available || mutatingAny || periodReobserving}
                   >
                     {isRevisingThis ? '정정 중…' : '정정 확인'}
                   </button>
@@ -1803,6 +1847,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   instruments,
   paperManualMaxQty,
   riskHalted,
+  statusPhase,
   connectionPhase,
   paperRiskUnresolved,
   realtimeReconciledAt,
@@ -2166,6 +2211,27 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   // 단일 순회 KIS 원장 KPI 집계
   const summary = useMemo(() => computeKisOrdersSummary(kisOrders), [kisOrders]);
 
+  const verifiedKstDateRef = useRef<{ instanceId: string; date: string | null }>({
+    instanceId: serverInstanceId,
+    date: referenceKstDate,
+  });
+  if (verifiedKstDateRef.current.instanceId !== serverInstanceId) {
+    verifiedKstDateRef.current = { instanceId: serverInstanceId, date: referenceKstDate };
+  } else if (referenceKstDate) {
+    verifiedKstDateRef.current.date = referenceKstDate;
+  } else if (statusPhase !== 'loading') {
+    verifiedKstDateRef.current.date = null;
+  }
+  const periodResolution = resolvePeriodFilterState({
+    period: periodFilter,
+    referenceKstDate,
+    lastVerifiedKstDate: verifiedKstDateRef.current.date,
+    statusPhase,
+  });
+  const effectiveReferenceKstDate = periodResolution.effectiveReferenceKstDate;
+  const periodUnavailable = periodResolution.unavailable;
+  const periodReobserving = periodResolution.reobserving;
+
   // 다차원 필터 + 안정 정렬
   const filteredRows = useMemo(
     () =>
@@ -2179,9 +2245,9 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
             orderType: orderTypeFilter,
             period: periodFilter,
             sort: sortKey,
-            referenceKstDate,
+            referenceKstDate: effectiveReferenceKstDate,
           }),
-    [ledger.orders, nameIndex, query, filter, sideFilter, sourceFilter, orderTypeFilter, periodFilter, sortKey, referenceKstDate],
+    [ledger.orders, nameIndex, query, filter, sideFilter, sourceFilter, orderTypeFilter, periodFilter, sortKey, effectiveReferenceKstDate],
   );
 
   const pagination = useMemo(() => paginateOrders(filteredRows, page, pageSize), [filteredRows, page, pageSize]);
@@ -2206,7 +2272,6 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   const total = ledger.orders?.length ?? 0;
   const resultCount = filteredRows.length;
   const hasSnapshot = ledger.orders !== null;
-  const periodUnavailable = isPeriodFilterUnavailable(periodFilter, referenceKstDate);
   const snapshotState = resolveKisSnapshotState({
     hasOrders: hasSnapshot,
     ledgerPhase: ledger.phase,
@@ -2216,7 +2281,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   });
   const snapshotStateLabel = getSnapshotStateLabel(mode, snapshotState);
   const showControls = history || Boolean(total) || (hasSnapshot && filtered);
-  const canExport = snapshotState !== 'unobserved' && !periodUnavailable;
+  const canExport = snapshotState !== 'unobserved' && !periodUnavailable && !periodReobserving;
 
   function clearConditions() {
     setQuery('');
@@ -2231,7 +2296,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   }
 
   function handleExport(format: 'csv' | 'json') {
-    if (snapshotState === 'unobserved' || periodUnavailable) return;
+    if (snapshotState === 'unobserved' || periodUnavailable || periodReobserving) return;
     const now = getServerNow();
     const input = {
       view: mode,
@@ -2472,7 +2537,9 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
               <span className="orders-export-meta">
                 {periodUnavailable
                   ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
-                  : <>필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${snapshotStateLabel}` : ''}</>}
+                  : periodReobserving
+                    ? '기준 시각 재확인 중 · 확인 완료 후 내보내기 가능'
+                    : <>필터 결과 {resultCount}건{snapshotState !== 'live' ? ` · ${snapshotStateLabel}` : ''}</>}
               </span>
               <button
                 type="button"
@@ -2534,11 +2601,26 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
         </div>
       )}
 
-      {filtered && Boolean(total) && !periodUnavailable && (
+      {filtered && Boolean(total) && !periodUnavailable && !periodReobserving && (
         <p className="order-counts" role="status">
           검색 결과 {resultCount}건 / 전체 {total}건
           {resultCount > 0 && <> · {clearButton}</>}
         </p>
+      )}
+      {periodReobserving && (
+        <div className="orders-period-unavailable notice" role="status">
+          <span>
+            <Badge tone="amber">기준 시각 재확인 중</Badge>{' '}
+            서버 시각을 다시 확인하고 있습니다. 확인 전까지 직전 기준일({formatTradeDate(effectiveReferenceKstDate)})로 표시하며 내보내기·변경 작업은 잠깁니다.
+          </span>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => setPeriodFilter('all')}
+          >
+            전체 기간으로 보기
+          </button>
+        </div>
       )}
       {periodUnavailable && (
         <div className="orders-period-unavailable notice warning" role="status">
@@ -2559,7 +2641,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
       )}
 
       {periodUnavailable ? null : filteredRows.length > 0 && history ? (
-        <ul className="history-list" aria-label="지난 주문 목록">
+        <ul className="history-list" aria-label="지난 주문 목록" aria-busy={periodReobserving || undefined}>
           {pagination.rows.map(o => (
             <HistoryOrder
               key={JSON.stringify([o.sourceId, o.requestId])}
@@ -2574,7 +2656,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
           ))}
         </ul>
       ) : filteredRows.length > 0 ? (
-        <CurrentOrderTable demo={false}>
+        <CurrentOrderTable demo={false} busy={periodReobserving}>
           {pagination.rows.map(o => {
             const displayName = resolveKisOrderName(o, nameIndex);
             const avgFill = formatKisAverageFillPrice(o);
@@ -2841,9 +2923,11 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
           <span className="orders-export-meta">
             {periodUnavailable
               ? '기준 시각 미확인 · 기간 필터 해제 후 내보내기 가능'
-              : canExport
-                ? `확정 원장 0건 · ${snapshotState === 'live' ? '내보내기 가능' : snapshotStateLabel}`
-                : '원장 미확인 · 조회 성공 후 내보내기 가능'}
+              : periodReobserving
+                ? '기준 시각 재확인 중 · 확인 완료 후 내보내기 가능'
+                : canExport
+                  ? `확정 원장 0건 · ${snapshotState === 'live' ? '내보내기 가능' : snapshotStateLabel}`
+                  : '원장 미확인 · 조회 성공 후 내보내기 가능'}
           </span>
           <div className="orders-export-group">
             <button
@@ -3101,12 +3185,15 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
   );
 });
 
-function CurrentOrderTable({ demo, children }: { demo: boolean; children: ReactNode }) {
+function CurrentOrderTable({ demo, busy, children }: { demo: boolean; busy?: boolean; children: ReactNode }) {
   const headers = demo
     ? ['종목 / 주문', '상태', '주문 / 체결 / 잔량', '평균 체결가', '접수·체결 (KST)', '출처', '관리', '상세']
     : ['종목 / 주문', '상태', '주문 / 체결 / 잔량', '평균 체결단가', '주문별 KIS 확인 (KST)', '출처', '관리', '상세'];
   return (
-    <div className={`current-order-table ${demo ? 'demo-orders' : 'kis-orders'}`}>
+    <div
+      className={`current-order-table ${demo ? 'demo-orders' : 'kis-orders'}${busy ? ' is-reobserving' : ''}`}
+      aria-busy={busy || undefined}
+    >
       <table role="table" aria-label={demo ? 'DEMO 주문 목록' : '현재 KIS 주문 목록'}>
         <thead role="rowgroup">
           <tr role="row">

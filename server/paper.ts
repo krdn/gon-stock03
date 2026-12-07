@@ -126,28 +126,64 @@ function kospiStockTick(price: number) {
   return 1000;
 }
 
+/**
+ * 브로커 송신 호출(`kis.submit`) 진입 이전에 로컬 입력·승인·원장·위험·시세·잔고 검증에서
+ * 명백히 미전송으로 사전 차단되었음을 나타내는 전용 오류 클래스.
+ * - `KisNotSent`를 상속하되 `reason = 'local-validation'`으로 고정하여 큐 백프레셔(`kind === 'rate-limit'`)와 명확히 구분한다.
+ * - 브로커 주문·취소 전송 진입 이후의 예외에는 절대 사용하지 않는다.
+ */
+export class PaperLocalRejectedError extends KisNotSent {
+  readonly reason = 'local-validation' as const;
+  constructor(message: string) {
+    super(message, 'rejected');
+    this.name = 'PaperLocalRejectedError';
+  }
+}
+
+function rethrowPreDispatchDomainError<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (
+      err instanceof KisFailure ||
+      err instanceof AccountLeaseConflictError ||
+      err instanceof AccountLeaseLostError ||
+      err instanceof AccountLeaseBusyError ||
+      err instanceof TypeError ||
+      err instanceof RangeError ||
+      err instanceof ReferenceError ||
+      err instanceof SyntaxError ||
+      !(err instanceof Error) ||
+      'code' in err
+    ) {
+      throw err;
+    }
+    throw new PaperLocalRejectedError(err.message);
+  }
+}
+
 function checkApprovedLimit(price: number, quote: KisQuote, lowerLimitPrice?: number, policy?: OncePolicy, kind?: 'stock' | 'etf') {
   let tick = quote.tickSize;
   if (policy) {
     const tickFor = kind === 'etf' ? (p: number) => p < 2000 ? 1 : 5 : kospiStockTick;
     if (quote.liquidation !== false || ![quote.price, quote.lower, quote.upper].every(Number.isSafeInteger) ||
         quote.lower <= 0 || quote.price < quote.lower || quote.price > quote.upper ||
-        tick !== tickFor(quote.price) || quote.price % tick !== 0) throw new Error('재조회 시세의 가격 범위·호가단위·정리매매 상태를 확인하세요.');
+        tick !== tickFor(quote.price) || quote.price % tick !== 0) throw new PaperLocalRejectedError('재조회 시세의 가격 범위·호가단위·정리매매 상태를 확인하세요.');
     const target = policy.priceMode === 'current' || policy.priceMode === 'cappedCurrent' ? quote.price : policy.limitPrice;
     if (price !== target || (policy.priceMode === 'lower' && price !== quote.lower)) {
-      throw new Error(`승인 지정가 불일치: 주문 ${price}원, 계약 기준 ${target}원, 재조회 하한가 ${quote.lower}원.`);
+      throw new PaperLocalRejectedError(`승인 지정가 불일치: 주문 ${price}원, 계약 기준 ${target}원, 재조회 하한가 ${quote.lower}원.`);
     }
     tick = tickFor(price);
   } else if (lowerLimitPrice === undefined) {
-    if (price !== quote.price) throw new Error(`승인 지정가 불일치: 지정가 ${price}원, 재조회 현재가 ${quote.price}원.`);
+    if (price !== quote.price) throw new PaperLocalRejectedError(`승인 지정가 불일치: 지정가 ${price}원, 재조회 현재가 ${quote.price}원.`);
   } else {
-    if (price !== lowerLimitPrice || price !== quote.lower) throw new Error('지정가·고정 단가·재조회 하한가가 일치해야 합니다.');
+    if (price !== lowerLimitPrice || price !== quote.lower) throw new PaperLocalRejectedError('지정가·고정 단가·재조회 하한가가 일치해야 합니다.');
     if (quote.liquidation !== false || !Number.isSafeInteger(quote.price) || !Number.isSafeInteger(quote.upper)
       || quote.lower > quote.price || quote.price > quote.upper || quote.tickSize !== kospiStockTick(quote.price)
-      || quote.price % quote.tickSize !== 0) throw new Error('재조회 시세의 가격 범위·호가단위·정리매매 상태를 확인하세요.');
+      || quote.price % quote.tickSize !== 0) throw new PaperLocalRejectedError('재조회 시세의 가격 범위·호가단위·정리매매 상태를 확인하세요.');
     tick = kospiStockTick(price);
   }
-  if (!Number.isSafeInteger(tick) || tick <= 0 || price % tick !== 0) throw new Error(`승인 호가 단위 오류: 지정가 ${price}원, 호가 단위 ${tick}원.`);
+  if (!Number.isSafeInteger(tick) || tick <= 0 || price % tick !== 0) throw new PaperLocalRejectedError(`승인 호가 단위 오류: 지정가 ${price}원, 호가 단위 ${tick}원.`);
 }
 
 function withinApproval(approval: PaperApproval, qty: number, price: number) {
@@ -3383,8 +3419,8 @@ export class PaperBroker {
       const existing = this.store.findPaperOrder(input.requestId);
       if (existing) {
         if (existing.strategy?.id !== strategy?.id || existing.strategy?.revision !== strategy?.revision
-          || existing.strategy?.event !== strategy?.event || existing.strategy?.signal !== strategy?.signal) throw new Error('동일 요청 ID의 전략 출처가 다릅니다.');
-        if (!samePaperIntent(existing, request)) throw new Error('동일 요청 ID의 주문 내용이 다릅니다.');
+          || existing.strategy?.event !== strategy?.event || existing.strategy?.signal !== strategy?.signal) throw new PaperLocalRejectedError('동일 요청 ID의 전략 출처가 다릅니다.');
+        if (!samePaperIntent(existing, request)) throw new PaperLocalRejectedError('동일 요청 ID의 주문 내용이 다릅니다.');
         return existing;
       }
       const isAutomatedOrder = Boolean(autopilot || morning || strategy || this.contract);
@@ -3480,7 +3516,7 @@ export class PaperBroker {
         }
       };
       checkManualQuantity();
-      this.checkInstrument?.();
+      if (this.checkInstrument) rethrowPreDispatchDomainError(() => this.checkInstrument!());
       const checkContract = () => {
         if (!this.contract) {
           if (strategy) throw new KisNotSent(this.approval ? '전략은 1회 승인 범위 밖입니다.' : '저장 전략 전송에 별도 계약이 필요합니다.');
@@ -3515,36 +3551,36 @@ export class PaperBroker {
           }
         }
       };
-      if (!autopilot && market && !this.contract && (this.approval?.orderType !== 'market' || strategy)) throw new Error('시장가 1회 승인이 없습니다.');
+      if (!autopilot && market && !this.contract && (this.approval?.orderType !== 'market' || strategy)) throw new PaperLocalRejectedError('시장가 1회 승인이 없습니다.');
       if (!autopilot && this.store.realtimeRequired() && !this.realtimeGuard) throw new KisNotSent('실시간 대조 안전장치 없이 신규 주문을 실행할 수 없습니다.');
       runSignalCheck();
       const checkRealtime = morning || autopilot ? runSignalCheck : this.realtimeGuard?.(input.code);
       checkContract();
       if (!autopilot && !morning) this.checkManualSessionNotice();
-      if (this.contract && !market) this.store.checkStrategyAmount(this.contract, input.price * input.qty);
+      if (this.contract && !market) rethrowPreDispatchDomainError(() => this.store.checkStrategyAmount(this.contract!, input.price * input.qty));
       const quoteMs = (this.timingPolicy?.quoteSeconds ?? 5) * 1000;
       let claimed = false;
       if (this.approval) {
-        if ((this.approval.orderType === 'market') !== market || input.requestId !== this.approval.requestId || input.code !== (this.approval.code ?? '069500') || input.side !== (policy?.side ?? 'buy') || !withinApproval(this.approval, input.qty, input.price) || (market ? input.price !== 0 : input.price <= 0)) throw new Error('조건부 1회 승인 범위와 주문이 다릅니다.');
+        if ((this.approval.orderType === 'market') !== market || input.requestId !== this.approval.requestId || input.code !== (this.approval.code ?? '069500') || input.side !== (policy?.side ?? 'buy') || !withinApproval(this.approval, input.qty, input.price) || (market ? input.price !== 0 : input.price <= 0)) throw new PaperLocalRejectedError('조건부 1회 승인 범위와 주문이 다릅니다.');
         this.checkWindow();
-        if (policy?.consumeAt !== 'validated') { this.store.claimPaperRun(); claimed = true; }
+        if (policy?.consumeAt !== 'validated') { rethrowPreDispatchDomainError(() => this.store.claimPaperRun()); claimed = true; }
       }
       try {
       this.store.rotateSettledPaperOrders(autopilot ? this.kis.currentKstDate() : koreaDate());
       const preOrders = this.store.paperOrders();
       if (preOrders.some(o => ['unknown', 'sending'].includes(o.status))) {
         autopilot?.onUnknownOrder?.();
-        throw new Error('응답 불명 주문이 있습니다. KIS 계좌 대조 전 추가 주문을 차단합니다.');
+        throw new PaperLocalRejectedError('응답 불명 주문이 있습니다. KIS 계좌 대조 전 추가 주문을 차단합니다.');
       }
       const isProtectiveExit = Boolean(autopilot && input.side === 'sell' && autopilot.intent === 'protective_exit');
       const preCapacityCount = preOrders.filter(o => !o.notSent).length;
       if (!isProtectiveExit && preCapacityCount >= AUTOPILOT_LEDGER_HARD_CAP) {
-        throw new Error('KIS 주문 기록 한도에 도달했습니다.');
+        throw new PaperLocalRejectedError('KIS 주문 기록 한도에 도달했습니다.');
       }
       if (autopilot && !isProtectiveExit && preCapacityCount >= AUTOPILOT_LEDGER_BUY_CAP) {
         throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
       }
-      if (this.approval && this.store.read().risk.halted) throw new Error('신규 주문 정지 상태입니다.');
+      if (this.approval && this.store.read().risk.halted) throw new PaperLocalRejectedError('신규 주문 정지 상태입니다.');
       const {
         connection,
         brokerOrders,
@@ -3571,7 +3607,7 @@ export class PaperBroker {
       runSignalCheck();
       if (this.store.paperOrders().some(o => o.status === 'unknown')) {
         autopilot?.onUnknownOrder?.();
-        throw new Error('계좌 대조 중 응답 불명 주문이 확인되었습니다.');
+        throw new PaperLocalRejectedError('계좌 대조 중 응답 불명 주문이 확인되었습니다.');
       }
       const hasAnyInconsistentBrokerOrder = brokerOrders.some(o => o.quantityInconsistent === true);
       const hasSameSymbolInconsistentBrokerOrder = brokerOrders.some(
@@ -3583,16 +3619,16 @@ export class PaperBroker {
             'KIS 주문 조회에서 수량 계약이 손상된 미확정 브로커 주문이 감지되어 자율 주문을 안전 차단합니다.',
           );
         }
-        throw new Error(
+        throw new PaperLocalRejectedError(
           'KIS 주문 조회에서 수량 계약이 손상된 미확정 브로커 주문이 감지되어 추가 주문을 차단합니다.',
         );
       }
-      if (policy?.allowPending && brokerOrders.some(o => o.cancelled && o.remaining > 0)) throw new Error('취소 상태와 잔량이 모순되어 계좌 대조가 필요합니다.');
+      if (policy?.allowPending && brokerOrders.some(o => o.cancelled && o.remaining > 0)) throw new PaperLocalRejectedError('취소 상태와 잔량이 모순되어 계좌 대조가 필요합니다.');
       if (this.approval) {
-        if (!policy?.allowPending && brokerOrders.some(o => o.remaining > 0)) throw new Error('승인 조건에 따라 기존 미체결 주문을 먼저 대조하세요.');
+        if (!policy?.allowPending && brokerOrders.some(o => o.remaining > 0)) throw new PaperLocalRejectedError('승인 조건에 따라 기존 미체결 주문을 먼저 대조하세요.');
         if (input.side === 'buy' && !this.approval.allowExistingHolding && balance.positions.some(p => p.code === input.code && p.qty > 0))
-          throw new Error('현재 승인 조건에서 기존 보유 종목의 추가 매수를 차단했습니다.');
-        if (ceiling === undefined && input.side === 'buy' && balance.cash - input.price < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 현금 여유가 부족합니다.');
+          throw new PaperLocalRejectedError('현재 승인 조건에서 기존 보유 종목의 추가 매수를 차단했습니다.');
+        if (ceiling === undefined && input.side === 'buy' && balance.cash - input.price < (policy?.cashReserve ?? 1)) throw new PaperLocalRejectedError('승인 조건의 현금 여유가 부족합니다.');
       }
       const quoteStarted = performance.now(), quoteStartedAt = Date.now();
       let quote = await runPreflightStep('quote', () => this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true));
@@ -3603,14 +3639,14 @@ export class PaperBroker {
         input = { code: request.code, qty: request.qty, side: 'buy', price: quote.price, requestId: request.requestId };
       }
       if (this.approval || this.contract?.policy) {
-        if (quoteReceived - quoteStarted > quoteMs || Date.now() - quoteStartedAt > quoteMs) throw new Error(`승인 시세 조회 지연: ${quoteMs / 1000}초를 초과했습니다.`);
+        if (quoteReceived - quoteStarted > quoteMs || Date.now() - quoteStartedAt > quoteMs) throw new PaperLocalRejectedError(`승인 시세 조회 지연: ${quoteMs / 1000}초를 초과했습니다.`);
         if (!market && this.approval) checkApprovedLimit(input.price, quote, this.approval.lowerLimitPrice, policy, this.approval.assetKind);
       }
       const risk = this.store.read().risk;
       if (risk.halted) {
         autopilot?.onRiskHalted?.();
         if (autopilot) throw new KisNotSent('신규 주문 정지 상태입니다.');
-        throw new Error('신규 주문 정지 상태입니다.');
+        throw new PaperLocalRejectedError('신규 주문 정지 상태입니다.');
       }
       let valuationPrice = market ? quote.upper : input.price;
       const effectiveMarketCap = autopilot
@@ -3618,7 +3654,7 @@ export class PaperBroker {
         : (this.contract?.maxOrderAmount ?? this.approval?.maxAmount ?? 100000);
       if (market && (!Number.isSafeInteger(valuationPrice) || valuationPrice < quote.price || valuationPrice <= 0 || valuationPrice * input.qty > effectiveMarketCap)) {
         if (autopilot) throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
-        throw new Error('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+        throw new PaperLocalRejectedError('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
       }
       const value = balance.totalEquity;
       const todayCompact = autopilot ? this.kis.currentKstDate() : koreaDate();
@@ -3648,9 +3684,9 @@ export class PaperBroker {
         const limit = Math.min(risk.dailyLoss, morning.report.dailyLoss);
         const start = morning.report.day === seoulDay(Date.now()) ? (morning.report.equity ?? baseline) : baseline;
         const stopped = this.store.morningStopped(morning.account, seoulDay(Date.now()), start - value >= limit);
-        if (stopped && input.side === 'buy') throw new Error('오늘은 손실 한도로 새 매수를 중단했습니다.');
+        if (stopped && input.side === 'buy') throw new PaperLocalRejectedError('오늘은 손실 한도로 새 매수를 중단했습니다.');
         if (brokerOrders.some((o) => o.code === input.code && o.remaining > 0 && !o.cancelled))
-          throw new Error('이 종목의 기존 미체결 주문을 먼저 대조하세요.');
+          throw new PaperLocalRejectedError('이 종목의 기존 미체결 주문을 먼저 대조하세요.');
         if (input.side === 'buy') {
           const qty = balance.positions.find((p) => p.code === input.code)?.qty ?? 0;
           const released = this.store
@@ -3661,9 +3697,9 @@ export class PaperBroker {
             (Math.max(0, qty - morning.candidate.held) + input.qty) * valuationPrice > morning.candidate.limit ||
             balance.cash - valuationPrice * input.qty < (morning.report.retainedCash ?? balance.cash) - released
           )
-            throw new Error('승인한 종목별 투자금 또는 보유 현금 한도입니다.');
+            throw new PaperLocalRejectedError('승인한 종목별 투자금 또는 보유 현금 한도입니다.');
         } else if (input.qty > (balance.positions.find((p) => p.code === input.code)?.sellable ?? 0))
-          throw new Error('매도 가능 수량이 없습니다.');
+          throw new PaperLocalRejectedError('매도 가능 수량이 없습니다.');
       }
       if (autopilot) {
         if (
@@ -3725,36 +3761,36 @@ export class PaperBroker {
         }
       }
       if (!morning && !autopilot && input.side === 'buy' && this.store.isAccountLossLatched(latchAccount, todayIso)) {
-        throw new Error('KIS 모의 계좌 손실 한도에 도달했습니다.');
+        throw new PaperLocalRejectedError('KIS 모의 계좌 손실 한도에 도달했습니다.');
       }
-      if (this.contract?.policy && (quote.liquidation !== false || quote.lower <= 0 || quote.price < quote.lower || quote.price > quote.upper)) throw new Error('전략 시세 범위·정리매매 상태를 확인하세요.');
-      if (policy && market && (quote.liquidation !== false || !Number.isSafeInteger(quote.price) || quote.lower <= 0 || quote.lower > quote.price)) throw new Error('시장가 시세·정리매매 상태를 확인하세요.');
+      if (this.contract?.policy && (quote.liquidation !== false || quote.lower <= 0 || quote.price < quote.lower || quote.price > quote.upper)) throw new PaperLocalRejectedError('전략 시세 범위·정리매매 상태를 확인하세요.');
+      if (policy && market && (quote.liquidation !== false || !Number.isSafeInteger(quote.price) || quote.lower <= 0 || quote.lower > quote.price)) throw new PaperLocalRejectedError('시장가 시세·정리매매 상태를 확인하세요.');
       if (quote.stopped) {
         if (autopilot) throw new KisNotSent('거래정지 종목은 주문할 수 없습니다.');
-        throw new Error('거래정지 종목은 주문할 수 없습니다.');
+        throw new PaperLocalRejectedError('거래정지 종목은 주문할 수 없습니다.');
       }
       if (!market && (input.price < quote.lower || input.price > quote.upper)) {
         if (autopilot) throw new KisNotSent('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
-        throw new Error('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
+        throw new PaperLocalRejectedError('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
       }
       let amount = valuationPrice * input.qty;
       const effectiveMaxOrder = autopilot ? Math.min(autopilot.policy.maxOrderAmount, risk.maxOrder) : risk.maxOrder;
-      if (this.approval && input.side === 'buy' && balance.cash - amount < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 현금 여유가 부족합니다.');
+      if (this.approval && input.side === 'buy' && balance.cash - amount < (policy?.cashReserve ?? 1)) throw new PaperLocalRejectedError('승인 조건의 현금 여유가 부족합니다.');
       if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) {
         if (autopilot) throw new KisNotSent('1회 주문 한도를 초과했습니다.');
-        throw new Error('1회 주문 한도를 초과했습니다.');
+        throw new PaperLocalRejectedError('1회 주문 한도를 초과했습니다.');
       }
-      if (market && this.contract) this.store.checkStrategyAmount(this.contract, amount);
+      if (market && this.contract) rethrowPreDispatchDomainError(() => this.store.checkStrategyAmount(this.contract!, amount));
       const holding = balance.positions.find(p => p.code === input.code);
       let freshAutopilotBook: KisOrderbook | undefined;
       if (input.side === 'buy') {
-        if ((policy?.allowPending || this.contract?.policy) && brokerOrders.some(o => o.code === input.code && o.side === 'buy' && o.remaining > 0 && (o.price <= 0 || o.cancelled))) throw new Error('기존 미체결 매수의 예약 금액을 확정할 수 없습니다.');
+        if ((policy?.allowPending || this.contract?.policy) && brokerOrders.some(o => o.code === input.code && o.side === 'buy' && o.remaining > 0 && (o.price <= 0 || o.cancelled))) throw new PaperLocalRejectedError('기존 미체결 매수의 예약 금액을 확정할 수 없습니다.');
         const pendingMarketPrice = Math.max(quote.upper, valuationPrice);
         const pending = brokerOrders.filter(o => o.code === input.code && o.side === 'buy' && !o.cancelled).reduce((a, o) => a + o.remaining * (o.price > 0 ? o.price : pendingMarketPrice), 0);
         const effectiveMaxPosition = autopilot ? Math.min(autopilot.policy.maxPositionAmount, risk.maxPosition) : risk.maxPosition;
         if ((holding?.qty ?? 0) * quote.price + pending + amount > effectiveMaxPosition) {
           if (autopilot) throw new KisNotSent('KIS 종목별 투자 한도를 초과했습니다.');
-          throw new Error('KIS 종목별 투자 한도를 초과했습니다.');
+          throw new PaperLocalRejectedError('KIS 종목별 투자 한도를 초과했습니다.');
         }
         if (autopilot) {
           if (autopilot.exposureRoom !== undefined && amount > autopilot.exposureRoom) {
@@ -3805,17 +3841,17 @@ export class PaperBroker {
           }
         }
         const power = await runPreflightStep('buying-power', () => this.kis.buyingPower(input.code, market ? (autopilot ? quote.upper : quote.price) : input.price));
-        if (this.approval && power.cash - amount < (policy?.cashReserve ?? 1)) throw new Error('승인 조건의 미수 없는 현금 여유가 부족합니다.');
+        if (this.approval && power.cash - amount < (policy?.cashReserve ?? 1)) throw new PaperLocalRejectedError('승인 조건의 미수 없는 현금 여유가 부족합니다.');
         if (input.qty > power.qty || amount > power.cash) {
           if (autopilot) throw new KisNotSent('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
-          throw new Error('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
+          throw new PaperLocalRejectedError('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
         }
       } else {
         const reserved = brokerOrders.filter(o => o.code === input.code && o.side === 'sell' && !o.cancelled).reduce((a, o) => a + o.remaining, 0);
         const sellableCap = holding?.sellable !== undefined ? Math.min(holding.sellable, (holding.qty ?? 0) - reserved) : (holding?.qty ?? 0) - reserved;
         if (((this.contract || policy) && input.qty > (holding?.sellable ?? 0)) || input.qty > sellableCap) {
           if (autopilot) throw new KisNotSent('KIS 매도 가능 보유 수량이 부족합니다.');
-          throw new Error('KIS 매도 가능 보유 수량이 부족합니다.');
+          throw new PaperLocalRejectedError('KIS 매도 가능 보유 수량이 부족합니다.');
         }
         if (autopilot) {
           const allLocalForSell = this.store.paperOrdersAll();
@@ -3948,7 +3984,7 @@ export class PaperBroker {
       if (latestRisk.halted || JSON.stringify(risk) !== JSON.stringify(latestRisk)) {
         if (latestRisk.halted) autopilot?.onRiskHalted?.();
         if (autopilot) throw new KisNotSent('검증 중 위험 설정이 바뀌어 주문을 미전송 종결합니다.');
-        throw new Error('검증 중 위험 설정이 바뀌었습니다. 다시 확인하세요.');
+        throw new PaperLocalRejectedError('검증 중 위험 설정이 바뀌었습니다. 다시 확인하세요.');
       }
       const signalSource = autopilot
         ? 'autopilot'
@@ -4096,11 +4132,12 @@ export class PaperBroker {
       if (!this.contract) runSignalCheck(this.kis.minimumRequestWaitMs(), 'pre_reserve', quote);
       if (this.approval && !claimed) {
         this.checkWindow();
-        this.store.claimPaperRun();
+        rethrowPreDispatchDomainError(() => this.store.claimPaperRun());
         claimed = true;
       }
       try {
-        this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
+        rethrowPreDispatchDomainError(() =>
+          this.store.savePaper(local, { actor: 'system', action: 'sending', before: null }, this.contract, morning ? () => {
           assertLeaseOwnershipStillValid();
           assertBuyGates();
           checkMorning();runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);this.store.reserveMorning(morning.report,morning.account,seoulDay(Date.now()),local);
@@ -4185,7 +4222,8 @@ export class PaperBroker {
           runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
           checkRealtime?.();
           checkContract();
-        }), amount);
+        }), amount),
+        );
       } catch (err) {
         if (riskHaltedDuringReserve) {
           autopilot?.onRiskHalted?.();
@@ -4247,18 +4285,22 @@ export class PaperBroker {
           inflightDispatchStarted = true;
         };
         try {
-          const receipt = await this.kis.submit(input, checkRequestWindow => {
-            if (!this.contract) {
-              beforeDispatch();
-              checkRequestWindow();
-              startInflightDispatchFence();
-            } else if (!this.store.markStrategyDispatch(local, () => {
-              beforeDispatch();
-              checkRequestWindow();
-              assertLeaseOwnershipStillValid();
-              startInflightDispatchFence();
-            })) throw new KisNotSent('전송 직전 계약 예약이 없거나 이미 사용됐습니다.');
-          });
+          const receipt = await this.kis.submit(
+            input,
+            checkRequestWindow => {
+              if (!this.contract) {
+                beforeDispatch();
+                checkRequestWindow();
+                startInflightDispatchFence();
+              } else if (!this.store.markStrategyDispatch(local, () => {
+                beforeDispatch();
+                checkRequestWindow();
+                assertLeaseOwnershipStillValid();
+                startInflightDispatchFence();
+              })) throw new KisNotSent('전송 직전 계약 예약이 없거나 이미 사용됐습니다.');
+            },
+            isProtectiveExit ? { priority: 'P0' } : undefined,
+          );
           Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
         } finally {
           if (inflightDispatchStarted && leaseGuard) {

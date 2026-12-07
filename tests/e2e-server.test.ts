@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { sanitizeE2eEnv } from '../scripts/e2e-server.ts';
+import { buildWebServerEnv } from './browser/e2e-port.ts';
 
 /** 계약·승인 격리 시 키 자체가 삭제되어야 하는 환경변수 4종(독립 명세 목록). */
 const EXPECTED_DELETED_APPROVAL_KEYS = [
@@ -46,24 +47,98 @@ async function allocateFreeE2ePort(): Promise<number> {
   throw new Error('사용 가능한 임시 E2E 포트를 확보하지 못했습니다.');
 }
 
+/** 자식 서버 종료 시 `SIGTERM` 유예 후 `SIGKILL`로 폴백하기까지의 기본 대기 시간(ms). */
+const DEFAULT_STOP_GRACE_MS = 3_000;
+
+interface StartIsolatedE2eServerOptions {
+  parallelIndexMode?: 'webServer' | 'unset';
+  allocatePort?: () => Promise<number>;
+  stopGraceMs?: number;
+  onProbeDirCreated?: (probeDir: string) => void;
+}
+
+/**
+ * 자식 프로세스에 `SIGTERM`을 보낸 뒤 유예 시간(`graceMs`) 내 종료되지 않으면
+ * `SIGKILL`로 강제 종료 폴백하고, 대기 타이머를 반드시 `clearTimeout`으로 정리한다.
+ */
+async function terminateChildProcess(
+  child: ChildProcess,
+  exited: Promise<[number | null, NodeJS.Signals | null]>,
+  graceMs: number = DEFAULT_STOP_GRACE_MS,
+): Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; forcedKill: boolean }> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    const [exitCode, signal] = await exited.catch(() => [child.exitCode, child.signalCode] as const);
+    return { exitCode, signal, forcedKill: false };
+  }
+
+  let killTimer: NodeJS.Timeout | undefined;
+  try {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // 경합 시점에 이미 종료된 프로세스일 수 있으므로 exit 대기로 합류한다.
+    }
+
+    const outcome = await Promise.race([
+      exited.then(([exitCode, signal]) => ({ settled: true as const, exitCode, signal })),
+      new Promise<{ settled: false }>((resolve) => {
+        killTimer = setTimeout(() => resolve({ settled: false }), graceMs);
+        killTimer.unref?.();
+      }),
+    ]);
+
+    if (outcome.settled) {
+      return { exitCode: outcome.exitCode, signal: outcome.signal, forcedKill: false };
+    }
+
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // 경합 시점에 이미 종료된 경우 그대로 exit 결과를 수거한다.
+    }
+    const [exitCode, signal] = await exited;
+    return { exitCode, signal, forcedKill: true };
+  } finally {
+    if (killTimer !== undefined) clearTimeout(killTimer);
+  }
+}
+
 /**
  * 지정된 환경변수 오버라이드로 `scripts/e2e-server.ts`를 기동하고,
  * 종료 시 자식 프로세스 런타임 `process.env` 스냅샷과 종료코드를 함께 반환한다.
  */
-async function startIsolatedE2eServer(overrides: NodeJS.ProcessEnv): Promise<{
+async function startIsolatedE2eServer(
+  overrides: NodeJS.ProcessEnv,
+  options: StartIsolatedE2eServerOptions = {},
+): Promise<{
   baseUrl: string;
   stopServer: () => Promise<{
     exitCode: number | null;
+    signal: NodeJS.Signals | null;
+    forcedKill: boolean;
     runtimeEnv: { present: Record<string, boolean>; values: Record<string, string | undefined> };
   }>;
 }> {
+  const allocatePort = options.allocatePort ?? allocateFreeE2ePort;
+  const stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
   const probeDir = mkdtempSync(join(tmpdir(), 'gon-e2e-env-probe-'));
-  const probeScript = join(probeDir, 'env-probe.mjs');
-  const envSnapshotPath = join(probeDir, 'runtime-env.json');
-  const trackedKeys = [...EXPECTED_DELETED_APPROVAL_KEYS, ...EXPECTED_CLEARED_CREDENTIAL_KEYS, 'STOCK_DB', 'STOCK_PORT'];
-  writeFileSync(
-    probeScript,
-    `import { writeFileSync } from 'node:fs';
+  options.onProbeDirCreated?.(probeDir);
+  let handoffToCaller = false;
+
+  try {
+    const probeScript = join(probeDir, 'env-probe.mjs');
+    const envSnapshotPath = join(probeDir, 'runtime-env.json');
+    const trackedKeys = [
+      ...EXPECTED_DELETED_APPROVAL_KEYS,
+      ...EXPECTED_CLEARED_CREDENTIAL_KEYS,
+      'STOCK_DB',
+      'STOCK_PORT',
+      'E2E_WORKERS',
+      'TEST_PARALLEL_INDEX',
+    ];
+    writeFileSync(
+      probeScript,
+      `import { writeFileSync } from 'node:fs';
 const keys = ${JSON.stringify(trackedKeys)};
 process.on('exit', () => {
   const present = {};
@@ -75,74 +150,87 @@ process.on('exit', () => {
   writeFileSync(${JSON.stringify(envSnapshotPath)}, JSON.stringify({ present, values }));
 });
 `,
-  );
-
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const port = await allocateFreeE2ePort();
-    const child = spawn(
-      process.execPath,
-      ['--import', 'tsx', '--import', pathToFileURL(probeScript).href, 'scripts/e2e-server.ts'],
-      {
-        env: {
-          ...process.env,
-          ...overrides,
-          E2E_PORT: String(port),
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
     );
-    const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
 
-    try {
-      const baseUrl = await new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`e2e-server 기동 시간 초과: ${stderr}`)), 10_000);
-        child.stdout.on('data', () => {
-          const match = /GON Stock local server: (http:\/\/127\.0\.0\.1:\d+)\r?\n/.exec(stdout);
-          if (match) {
-            clearTimeout(timer);
-            resolve(match[1]);
-          }
-        });
-        child.once('exit', (code) => {
-          clearTimeout(timer);
-          reject(new Error(`e2e-server 비정상 조기 종료 (code=${String(code)}): ${stderr}`));
-        });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const port = await allocatePort();
+      // 단일 포트 자식 서버는 playwright.config.ts와 동일한 buildWebServerEnv(port) 단일 원천으로 구성해
+      // E2E_WORKERS='1'·TEST_PARALLEL_INDEX='' 회귀를 단위 테스트에서도 즉시 검출한다.
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...overrides,
+        ...buildWebServerEnv(port),
+      };
+      if (options.parallelIndexMode === 'unset') {
+        delete childEnv.TEST_PARALLEL_INDEX;
+      }
+      const child = spawn(
+        process.execPath,
+        ['--import', 'tsx', '--import', pathToFileURL(probeScript).href, 'scripts/e2e-server.ts'],
+        {
+          env: childEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
+      void exited.catch(() => undefined);
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += String(chunk);
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += String(chunk);
       });
 
-      return {
-        baseUrl,
-        stopServer: async () => {
-          try {
-            child.kill('SIGTERM');
-            const [exitCode] = await exited;
-            const runtimeEnv = JSON.parse(readFileSync(envSnapshotPath, 'utf8')) as {
-              present: Record<string, boolean>;
-              values: Record<string, string | undefined>;
-            };
-            return { exitCode, runtimeEnv };
-          } finally {
-            rmSync(probeDir, { recursive: true, force: true });
-          }
-        },
-      };
-    } catch (error) {
-      child.kill('SIGTERM');
-      await exited.catch(() => undefined);
-      if (attempt < 2 && stderr.includes('EADDRINUSE')) continue;
+      try {
+        const baseUrl = await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`e2e-server 기동 시간 초과: ${stderr}`)), 10_000);
+          child.stdout.on('data', () => {
+            const match = /GON Stock local server: (http:\/\/127\.0\.0\.1:\d+)\r?\n/.exec(stdout);
+            if (match) {
+              clearTimeout(timer);
+              resolve(match[1]);
+            }
+          });
+          child.once('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`e2e-server 비정상 조기 종료 (code=${String(code)}): ${stderr}`));
+          });
+          child.once('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        });
+
+        handoffToCaller = true;
+        return {
+          baseUrl,
+          stopServer: async () => {
+            try {
+              const { exitCode, signal, forcedKill } = await terminateChildProcess(child, exited, stopGraceMs);
+              const runtimeEnv = JSON.parse(readFileSync(envSnapshotPath, 'utf8')) as {
+                present: Record<string, boolean>;
+                values: Record<string, string | undefined>;
+              };
+              return { exitCode, signal, forcedKill, runtimeEnv };
+            } finally {
+              rmSync(probeDir, { recursive: true, force: true });
+            }
+          },
+        };
+      } catch (error) {
+        await terminateChildProcess(child, exited, stopGraceMs).catch(() => undefined);
+        if (attempt < 2 && stderr.includes('EADDRINUSE')) continue;
+        throw error;
+      }
+    }
+    throw new Error('포트 충돌로 e2e-server를 시작하지 못했습니다.');
+  } finally {
+    if (!handoffToCaller) {
       rmSync(probeDir, { recursive: true, force: true });
-      throw error;
     }
   }
-  rmSync(probeDir, { recursive: true, force: true });
-  throw new Error('포트 충돌로 e2e-server를 시작하지 못했습니다.');
 }
 
 test('sanitizeE2eEnv: 계약·승인 4종은 키 자체를 삭제하고 자격증명·WS/HTS 7종은 빈 문자열로 초기화한다', () => {
@@ -179,20 +267,25 @@ test('sanitizeE2eEnv: 계약·승인 4종은 키 자체를 삭제하고 자격�
 });
 
 test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격증명·WS/HTS 7종을 모두 격리하고 미주입 상태로 응답한다', async () => {
-  const { baseUrl, stopServer } = await startIsolatedE2eServer({
-    STOCK_DB: '/nonexistent/polluted-ledger.sqlite',
-    KIS_STRATEGY_CONTRACT: '{invalid-contract-json',
-    KIS_STRATEGY_CONTRACT_FILE: '/nonexistent/strategy-contract.json',
-    KIS_PAPER_APPROVAL: '{invalid-approval-json',
-    KIS_PAPER_APPROVAL_FILE: '/nonexistent/paper-approval.json',
-    KIS_APP_KEY: 'polluted-app-key',
-    KIS_APP_SECRET: 'polluted-app-secret',
-    KIS_CANO: '12345678',
-    KIS_ACNT_PRDT_CD: '01',
-    KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":true}',
-    KIS_WS_APPROVAL_KEY: 'polluted-ws-approval',
-    KIS_HTS_ID: 'polluted-hts-id',
-  });
+  const { baseUrl, stopServer } = await startIsolatedE2eServer(
+    {
+      E2E_WORKERS: '3',
+      TEST_PARALLEL_INDEX: '2',
+      STOCK_DB: '/nonexistent/polluted-ledger.sqlite',
+      KIS_STRATEGY_CONTRACT: '{invalid-contract-json',
+      KIS_STRATEGY_CONTRACT_FILE: '/nonexistent/strategy-contract.json',
+      KIS_PAPER_APPROVAL: '{invalid-approval-json',
+      KIS_PAPER_APPROVAL_FILE: '/nonexistent/paper-approval.json',
+      KIS_APP_KEY: 'polluted-app-key',
+      KIS_APP_SECRET: 'polluted-app-secret',
+      KIS_CANO: '12345678',
+      KIS_ACNT_PRDT_CD: '01',
+      KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":true}',
+      KIS_WS_APPROVAL_KEY: 'polluted-ws-approval',
+      KIS_HTS_ID: 'polluted-hts-id',
+    },
+    { parallelIndexMode: 'unset' },
+  );
 
   try {
     const settingsRes = await fetch(`${baseUrl}/api/trading-settings`);
@@ -226,7 +319,9 @@ test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격
     assert.equal(state.realtime.fresh, false);
     assert.equal(state.realtime.ordersAllowed, false);
 
-    // KIS_WS_APPROVAL_KEY·KIS_HTS_ID·KIS_WS_SESSION이 초기화되어 실시간 시작 요청도 즉시 거부되어야 한다.
+    // 과거 날짜(2026-11-18) KIS_WS_SESSION을 유지한 상태에서 실시간 시작 요청이 400 거부 응답을 반환하는지 확인한다.
+    // 당일 날짜로 바꾸면 격리 회귀 시 장중 실 WS 연결 위험이 있으므로 과거 날짜를 유지하며,
+    // 실제 11종 환경변수 격리 검증 근거는 상단 sanitizeE2eEnv 단위 테스트와 종료 시점 runtimeEnv 스냅샷 단언이다.
     const wsStartRes = await fetch(`${baseUrl}/api/kis/realtime/start`, {
       method: 'POST',
       headers: {
@@ -244,6 +339,8 @@ test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격
     assert.equal(exitCode, 0);
     assert.equal(runtimeEnv.values.STOCK_DB, ':memory:');
     assert.equal(baseUrl, `http://127.0.0.1:${runtimeEnv.values.STOCK_PORT}`);
+    assert.equal(runtimeEnv.values.E2E_WORKERS, '1');
+    assert.equal(runtimeEnv.present.TEST_PARALLEL_INDEX, false, 'runtime TEST_PARALLEL_INDEX must be unset');
     for (const key of EXPECTED_DELETED_APPROVAL_KEYS) {
       assert.equal(runtimeEnv.present[key], false, `runtime ${key} must be unset`);
     }
@@ -252,6 +349,112 @@ test('scripts/e2e-server.ts: 실제 기동 시 KIS 계약·승인 4종과 자격
       assert.equal(runtimeEnv.values[key], '', `runtime ${key} must be cleared`);
     }
   }
+});
+
+test('scripts/e2e-server.ts: playwright.config.ts의 buildWebServerEnv(port) 덮어쓰기 주입 시에도 정상 기동한다', async () => {
+  const { baseUrl, stopServer } = await startIsolatedE2eServer(
+    { E2E_WORKERS: '3', TEST_PARALLEL_INDEX: '2' },
+    { parallelIndexMode: 'webServer' },
+  );
+
+  try {
+    const stateRes = await fetch(`${baseUrl}/api/state`);
+    assert.equal(stateRes.status, 200);
+  } finally {
+    const { exitCode, forcedKill, runtimeEnv } = await stopServer();
+    assert.equal(exitCode, 0);
+    assert.equal(forcedKill, false);
+    assert.equal(runtimeEnv.values.E2E_WORKERS, '1');
+    assert.equal(runtimeEnv.present.TEST_PARALLEL_INDEX, true);
+    assert.equal(runtimeEnv.values.TEST_PARALLEL_INDEX, '');
+  }
+});
+
+test('startIsolatedE2eServer: 기동 전 포트 할당·검증 실패 시 probeDir 임시 디렉터리를 누수 없이 정리한다', async () => {
+  let exhaustedProbeDir = '';
+  await assert.rejects(
+    () =>
+      startIsolatedE2eServer(
+        {},
+        {
+          allocatePort: async () => {
+            throw new Error('simulated port allocation failure');
+          },
+          onProbeDirCreated: (dir) => {
+            exhaustedProbeDir = dir;
+          },
+        },
+      ),
+    /simulated port allocation failure/,
+  );
+  assert.ok(exhaustedProbeDir.length > 0, 'probeDir 경로가 기록되어야 합니다.');
+  assert.equal(existsSync(exhaustedProbeDir), false, '포트 할당 실패 시 probeDir이 즉시 삭제되어야 합니다.');
+
+  let reservedPortProbeDir = '';
+  await assert.rejects(
+    () =>
+      startIsolatedE2eServer(
+        {},
+        {
+          allocatePort: async () => 4303,
+          onProbeDirCreated: (dir) => {
+            reservedPortProbeDir = dir;
+          },
+        },
+      ),
+    RangeError,
+  );
+  assert.ok(reservedPortProbeDir.length > 0, 'probeDir 경로가 기록되어야 합니다.');
+  assert.equal(existsSync(reservedPortProbeDir), false, '예약 포트 거부 시 probeDir이 즉시 삭제되어야 합니다.');
+});
+
+test('terminateChildProcess: SIGTERM 정상 종료 및 미응답 시 SIGKILL 폴백과 임시 디렉터리 정리를 보장한다', async () => {
+  const spawnReadyChild = async (script: string) => {
+    const child = spawn(process.execPath, ['-e', script], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
+    void exited.catch(() => undefined);
+    await new Promise<void>((resolve, reject) => {
+      let stdout = '';
+      const timer = setTimeout(() => reject(new Error('테스트 자식 프로세스 기동 시간 초과')), 5_000);
+      child.stdout.on('data', (chunk) => {
+        stdout += String(chunk);
+        if (stdout.includes('READY')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`테스트 자식 프로세스 조기 종료 (code=${String(code)})`));
+      });
+    });
+    return { child, exited };
+  };
+
+  // 1. SIGTERM 정상 종료 경로: 긴 유예 시간(5s)을 주어도 즉시 종료되며 forcedKill=false를 반환한다.
+  const graceful = await spawnReadyChild(
+    "process.on('SIGTERM', () => process.exit(0)); console.log('READY'); setInterval(() => {}, 10_000);",
+  );
+  const gracefulResult = await terminateChildProcess(graceful.child, graceful.exited, 5_000);
+  assert.equal(gracefulResult.forcedKill, false);
+  assert.equal(gracefulResult.exitCode, 0);
+
+  // 2. SIGTERM 미응답 경로: 유예 시간 초과 시 SIGKILL 폴백 종료 및 finally 임시 디렉터리 정리를 보장한다.
+  const probeDir = mkdtempSync(join(tmpdir(), 'gon-e2e-sigkill-probe-'));
+  const stubborn = await spawnReadyChild(
+    "process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 10_000);",
+  );
+  try {
+    const forcedResult = await terminateChildProcess(stubborn.child, stubborn.exited, 150);
+    assert.equal(forcedResult.forcedKill, true);
+    assert.equal(forcedResult.signal, 'SIGKILL');
+    assert.equal(forcedResult.exitCode, null);
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true });
+  }
+  assert.equal(existsSync(probeDir), false, 'SIGKILL 폴백 종료 후에도 probeDir이 정리되어야 합니다.');
 });
 
 test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소, 40자리 액션 SHA, OS 버전 캐시 키, 슬래시 없는 아티팩트 이름을 유지한다', () => {

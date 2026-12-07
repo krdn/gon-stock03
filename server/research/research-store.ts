@@ -8,14 +8,24 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
+  rmdirSync,
   statSync,
+  unlinkSync,
 } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -97,8 +107,16 @@ export const DEFAULT_BASELINE_GENOME_ID =
 /** 신규 queued 라운드가 lease 획득 전 오판 회수되지 않도록 보호하는 기본 유예 기간(ms). */
 export const QUEUED_ORPHAN_GRACE_MS = 30_000;
 
+/** 비차단 SQLite 쓰기 잠금 재시도 기본값(단일 연결 `PRAGMA busy_timeout = 0` + async 백오프). */
+export const DEFAULT_DB_BUSY_RETRY_BUDGET_MS = 1_500;
+export const DEFAULT_DB_BUSY_INITIAL_BACKOFF_MS = 10;
+export const DEFAULT_DB_BUSY_MAX_BACKOFF_MS = 120;
+export const DEFAULT_DB_BUSY_RETRY_AFTER_SEC = 2;
+const DEFAULT_SYNC_BUSY_TIMEOUT_MS = 5_000;
+
 const MAX_SYMLINK_HOPS = 40;
 const SQLITE_SIDECAR_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
+const DB_SIDECAR_ONLY_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SEEDS_DIR = path.resolve(MODULE_DIR, '..', '..', 'rsi', 'seeds');
@@ -243,6 +261,25 @@ function collectBaseAndSidecarPaths(baseAbsPath: string): string[] {
   return [...expanded];
 }
 
+const SQLITE_FILE_URI_PREFIX_RE = /^\s*file:/i;
+
+/**
+ * SQLite 비지원 `file:` URI 입력(선행 공백·대소문자 무관)을 거부한다.
+ * `path.resolve`로 CWD 하위에 리터럴 `file:...` 파일이 생성되는 오작동을 원천 차단한다.
+ */
+export function assertSupportedSqliteDbPathInput(
+  rawPath: string,
+  fieldName = 'researchDbPath',
+): void {
+  if (SQLITE_FILE_URI_PREFIX_RE.test(rawPath)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_DB_PATH',
+      `비지원 file: URI 형식 경로(${fieldName})는 사용할 수 없습니다. 정규 파일 시스템 경로 또는 ':memory:'를 지정하세요.`,
+    );
+  }
+}
+
 /**
  * `researchDbPath`와 운영 `workspaceDbPath`의 본체 및 모든 SQLite 사이드카(`-wal`, `-shm`, `-journal`)
  * 전체 쌍에 대해 경로 정규화(`lstatSync`/`readlinkSync`/`realpathSync`/조상 `realpathSync`) 및
@@ -268,6 +305,9 @@ export function assertIsolatedResearchDbPath(
       'FORBIDDEN_SHARED_WORKSPACE_DB: 유효한 workspaceDbPath가 필요합니다.',
     );
   }
+
+  assertSupportedSqliteDbPathInput(researchDbPath, 'researchDbPath');
+  assertSupportedSqliteDbPathInput(workspaceDbPath, 'workspaceDbPath');
 
   const trimR = researchDbPath.trim();
   const trimW = workspaceDbPath.trim();
@@ -320,6 +360,295 @@ export function assertIsolatedResearchDbPath(
   }
 }
 
+export interface DbFileIdentity {
+  readonly absPath: string;
+  readonly dev: number | bigint;
+  readonly ino: number | bigint;
+}
+
+export interface AsyncDbWriteRetryOptions {
+  retryBudgetMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  retryAfterSec?: number;
+}
+
+export interface AtomicAblationCasResult {
+  persisted: boolean;
+  existingAblation: AblationReport | null;
+}
+
+export type AtomicCandidateInsertResult =
+  | { kind: 'committed'; candidate: ResearchCandidateRecord }
+  | { kind: 'drift'; lockedTotalTrials: number };
+
+/**
+ * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED`) 예외 여부를 판별한다.
+ */
+export function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { errcode?: unknown; code?: unknown; errstr?: unknown; message?: unknown };
+  const errcode = typeof rec.errcode === 'number' ? rec.errcode : null;
+  if (errcode === 5 || errcode === 6 || errcode === 261 || errcode === 517) {
+    return true;
+  }
+  const text = `${String(rec.errstr ?? '')} ${String(rec.message ?? '')}`.toLowerCase();
+  return (
+    text.includes('database is locked') ||
+    text.includes('database table is locked') ||
+    text.includes('sqlite_busy') ||
+    text.includes('sqlite_locked')
+  );
+}
+
+/**
+ * 지정 파일 경로의 현재 `{ absPath, dev, ino }` 식별자를 캡처한다(심볼릭 링크·비정규 파일이면 null).
+ * - raw FD를 열지 않고 `lstatSync`만 사용하여 Linux POSIX `fcntl` 잠금을 보존한다.
+ */
+export function captureDbFileIdentity(dbPath: string): DbFileIdentity | null {
+  assertSupportedSqliteDbPathInput(dbPath, 'researchDbPath');
+  const trimmed = dbPath.trim();
+  if (trimmed === ':memory:') return null;
+  const absPath = path.resolve(trimmed);
+  const lst = lstatSync(absPath, { throwIfNoEntry: false });
+  if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
+    return null;
+  }
+  return { absPath, dev: lst.dev, ino: lst.ino };
+}
+
+/**
+ * DB 본체 및 사이드카(`-wal`, `-shm`, `-journal`)의 심볼릭 링크·비정규 파일·물리 격리 위반을 검증한다.
+ */
+export function assertDbAndSidecarsSafe(absPath: string, workspaceDbPath?: string): void {
+  assertSupportedSqliteDbPathInput(absPath, 'researchDbPath');
+  if (workspaceDbPath && workspaceDbPath.trim().length > 0) {
+    assertIsolatedResearchDbPath(absPath, workspaceDbPath);
+  }
+  const mainLst = lstatSync(absPath, { throwIfNoEntry: false });
+  if (mainLst && (mainLst.isSymbolicLink() || !mainLst.isFile())) {
+    throw new ResearchHttpError(
+      409,
+      'INVALID_DB_PATH',
+      '연구 DB 경로가 심볼릭 링크이거나 정규 파일이 아닙니다.',
+    );
+  }
+  for (const suffix of DB_SIDECAR_ONLY_SUFFIXES) {
+    const sidecarPath = `${absPath}${suffix}`;
+    const sLst = lstatSync(sidecarPath, { throwIfNoEntry: false });
+    if (sLst && (sLst.isSymbolicLink() || !sLst.isFile())) {
+      throw new ResearchHttpError(
+        409,
+        'INVALID_DB_PATH',
+        `연구 DB 사이드카(${suffix})가 심볼릭 링크이거나 비정상 파일입니다.`,
+      );
+    }
+  }
+}
+
+/**
+ * raw `openSync`/`closeSync` 없이 `lstatSync`만으로 단일 연결 쓰기 진입 직전
+ * 파일 존재·비심볼릭·`dev`/`ino` 일치·물리 격리를 검증한다.
+ */
+function verifyDbFileForWrite(params: {
+  absPath: string;
+  workspaceDbPath?: string;
+  expectedIdentity: DbFileIdentity | null;
+}): DbFileIdentity {
+  const { absPath, workspaceDbPath, expectedIdentity } = params;
+  assertDbAndSidecarsSafe(absPath, workspaceDbPath);
+
+  const st = lstatSync(absPath, { throwIfNoEntry: false });
+  if (!st) {
+    throw new ResearchHttpError(
+      409,
+      'DB_FILE_MISSING',
+      '연구 DB 파일이 존재하지 않아 쓰기 트랜잭션을 중단했습니다.',
+    );
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new ResearchHttpError(
+      409,
+      'INVALID_DB_PATH',
+      '심볼릭 링크이거나 정규 파일이 아닌 경로로는 연구 DB를 기록할 수 없습니다.',
+    );
+  }
+  if (expectedIdentity === null) {
+    throw new ResearchHttpError(
+      409,
+      'DB_IDENTITY_MISMATCH',
+      '파일 기반 연구 DB의 기준 식별자(dev/ino)가 없어 쓰기를 거부했습니다.',
+    );
+  }
+  if (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino) {
+    throw new ResearchHttpError(
+      409,
+      'DB_IDENTITY_MISMATCH',
+      '연구 DB 파일 식별자(dev/ino)가 초기 기준과 불일치하여 쓰기를 거부했습니다.',
+    );
+  }
+  if (workspaceDbPath && workspaceDbPath.trim() !== ':memory:') {
+    const wsStat = lstatSync(path.resolve(workspaceDbPath.trim()), { throwIfNoEntry: false });
+    if (wsStat && wsStat.dev === st.dev && wsStat.ino === st.ino) {
+      throw new ResearchHttpError(
+        409,
+        'FORBIDDEN_SHARED_WORKSPACE_DB',
+        '연구 DB 파일이 운영 workspace DB와 동일한 inode를 가리킵니다.',
+      );
+    }
+  }
+  return { absPath, dev: st.dev, ino: st.ino };
+}
+
+/**
+ * `BEGIN IMMEDIATE` 직후 경로의 `dev`/`ino` 및 사이드카 심볼릭 링크를 재확인한다.
+ */
+function assertPathMatchesVerifiedIdentity(
+  absPath: string,
+  verified: DbFileIdentity,
+  workspaceDbPath?: string,
+): void {
+  assertDbAndSidecarsSafe(absPath, workspaceDbPath);
+  const current = lstatSync(absPath, { throwIfNoEntry: false });
+  if (
+    !current ||
+    current.isSymbolicLink() ||
+    !current.isFile() ||
+    current.dev !== verified.dev ||
+    current.ino !== verified.ino
+  ) {
+    throw new ResearchHttpError(
+      409,
+      'DB_IDENTITY_MISMATCH',
+      '트랜잭션 잠금 획득 시점에 연구 DB 파일이 교체되었거나 삭제되었습니다.',
+    );
+  }
+}
+
+function sleepAbortable(
+  ms: number,
+  signal?: AbortSignal,
+  closeSignal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted || closeSignal?.aborted) {
+    return Promise.reject(
+      new ResearchHttpError(
+        503,
+        'SERVICE_CLOSING',
+        '연구 서비스가 종료 중이어서 DB 쓰기 재시도를 중단했습니다.',
+      ),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+      closeSignal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(
+        new ResearchHttpError(
+          503,
+          'SERVICE_CLOSING',
+          '연구 서비스가 종료 중이어서 DB 쓰기 재시도를 중단했습니다.',
+        ),
+      );
+    };
+    // 호출자가 await하는 제한 재시도 타이머이므로 .unref()를 호출하지 않고(독립 프로세스 exit 13 방지)
+    // 정상 완료·abort 모두에서 clearTimeout으로 명시 정리한다.
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    closeSignal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * DB `ablation_json` 컬럼의 단일 공유 파서(콜드 `?immutable=1` · 웜 `ResearchStore` · CAS 패배 재조회 공통).
+ * 유효한 순수 JSON 객체(`isPlainObject`)만 `AblationReport`로 인정하고,
+ * SQL `NULL`·빈 문자열·파싱 불가 손상 문자열·비객체 JSON(배열·원시값·문자열 `'null'`)은 일관되게 `null`로 정규화한다.
+ */
+export function parseStoredAblationRecord(raw: unknown): AblationReport | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainObject(parsed) ? (parsed as unknown as AblationReport) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * DB `guardrail_evidence_json` 컬럼의 단일 공유 파서(유효한 JSON 배열만 인정하고 손상/비배열은 `null`로 정규화).
+ */
+export function parseStoredGuardrailEvidenceOrNull(raw: unknown): GuardrailEvidence[] | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as GuardrailEvidence[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `ablation` 저장 입력의 순수 객체 여부 및 단일 JSON 직렬화 유효성을 트랜잭션 진입 전에 검증한다.
+ * 순환 참조, `BigInt`, 예외를 던지는 `toJSON`/getter, 비객체를 반환하는 `toJSON` 모두 `400 INVALID_INPUT`으로 변환하며,
+ * 반환된 단일 직렬화 문자열을 SQL 바인딩에 재사용해 stateful `toJSON` TOCTOU를 원천 차단한다.
+ */
+function serializeValidatedAblationInput(ablation: unknown): string {
+  if (!isPlainObject(ablation)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      'ablation 저장 입력은 null·원시값·배열·비순수 인스턴스가 아닌 일반 객체여야 합니다.',
+    );
+  }
+
+  let serialized: string | undefined;
+  let parsedBack: unknown;
+  try {
+    serialized = JSON.stringify(ablation);
+    if (typeof serialized === 'string') {
+      parsedBack = JSON.parse(serialized);
+    }
+  } catch (err) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      `ablation 입력을 유효한 JSON 객체로 직렬화할 수 없습니다: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (typeof serialized !== 'string' || !isPlainObject(parsedBack)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      'ablation 직렬화 결과는 순수 JSON 객체여야 합니다.',
+    );
+  }
+
+  return serialized;
+}
+
+/**
+ * raw FD(`openSync`/`closeSync`)를 열지 않고 `lstatSync` + `chmodSync`만으로
+ * 신규 생성된 정규 SQLite 파일의 권한을 `0o600`으로 강화한다(Linux POSIX `fcntl` 잠금 보존).
+ */
+function tightenRegularSqliteFileMode(filePath: string): void {
+  const lst = lstatSync(filePath, { throwIfNoEntry: false });
+  if (lst && !lst.isSymbolicLink() && lst.isFile()) {
+    chmodSync(filePath, 0o600);
+  }
+}
+
 export interface ResearchStoreOptions {
   researchDbPath: string;
   workspaceDbPath: string;
@@ -329,9 +658,18 @@ export interface ResearchStoreOptions {
   leaseOwner?: string;
   queuedOrphanGraceMs?: number;
   now?: () => number;
-  /** 테스트 계측 전용: 격리 검증을 통과해 오픈된 `DatabaseSync`에 `setAuthorizer` 등을 설정하는 훅. */
-  configureDatabase?: (db: DatabaseSync) => void;
 }
+
+/** 테스트 계측 전용 훅(프로덕션 `ResearchStoreOptions` 공개 계약에서 분리). */
+export interface ResearchStoreTestHooks {
+  /** 격리 검증을 통과해 오픈된 `DatabaseSync`에 `setAuthorizer`·`PRAGMA` 등을 설정하는 테스트 전용 훅. */
+  readonly configureDatabase?: (db: DatabaseSync) => void;
+}
+
+const PENDING_RESEARCH_STORE_TEST_HOOKS = new WeakMap<
+  ResearchStoreOptions,
+  ResearchStoreTestHooks
+>();
 
 export interface CreateRunRequest {
   idempotencyKey: string | null;
@@ -1528,50 +1866,912 @@ function normalizeSqliteTriggerDefinition(sql: string): string {
 }
 
 /**
- * 기업행위 원장 append-only 트리거 6종의 `sqlite_master.sql`을 대조하여:
- * 1) 이미 원하는 정의와 일치하면 불필요한 `DROP TRIGGER` / `CREATE TRIGGER` DDL을 0건으로 건너뛰고,
- * 2) 부재하거나 구버전 정의와 다를 때만 `BEGIN IMMEDIATE ... COMMIT` (실패 시 `ROLLBACK`) 원자 트랜잭션 안에서 교체한다.
+ * 기업행위 원장 append-only 트리거 6종의 `main.sqlite_master.sql`을 대조하여:
+ * 1) 대조 `SELECT`부터 교체 `DROP TRIGGER` / `CREATE TRIGGER`까지 단일 쓰기 트랜잭션
+ *    (외부 트랜잭션 부재 시 `BEGIN IMMEDIATE ... COMMIT`, 중첩 호출 시 `SAVEPOINT ... RELEASE`) 안에서 원자 수행하고,
+ * 2) 이미 원하는 정의와 일치하면 불필요한 `DROP TRIGGER` / `CREATE TRIGGER` DDL을 0건으로 건너뛰며,
+ * 3) 부재하거나 구버전 정의와 다를 때만 교체하고 실패 시 원자 롤백한다.
  */
 export function ensureCorporateActionAppendOnlyTriggers(db: DatabaseSync): {
   reconciledCount: number;
 } {
-  const existingRows = db
-    .prepare(
-      "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events')",
-    )
-    .all() as Array<{ name: unknown; sql: unknown }>;
+  const runReconcile = (): { reconciledCount: number } => {
+    const existingRows = db
+      .prepare(
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name IN ('corporate_action_ledger_versions', 'corporate_action_events')",
+      )
+      .all() as Array<{ name: unknown; sql: unknown }>;
 
-  const existingNormalizedByName = new Map<string, string>();
-  for (const row of existingRows) {
-    if (typeof row.name === 'string' && typeof row.sql === 'string') {
-      existingNormalizedByName.set(row.name, normalizeSqliteTriggerDefinition(row.sql));
+    const existingNormalizedByName = new Map<string, string>();
+    for (const row of existingRows) {
+      if (typeof row.name === 'string' && typeof row.sql === 'string') {
+        existingNormalizedByName.set(row.name, normalizeSqliteTriggerDefinition(row.sql));
+      }
     }
-  }
 
-  const staleOrMissing = CORPORATE_ACTION_APPEND_ONLY_TRIGGERS.filter(
-    (spec) =>
-      existingNormalizedByName.get(spec.name) !== normalizeSqliteTriggerDefinition(spec.createSql),
-  );
+    const staleOrMissing = CORPORATE_ACTION_APPEND_ONLY_TRIGGERS.filter(
+      (spec) =>
+        existingNormalizedByName.get(spec.name) !== normalizeSqliteTriggerDefinition(spec.createSql),
+    );
 
-  if (staleOrMissing.length === 0) {
-    return { reconciledCount: 0 };
+    if (staleOrMissing.length === 0) {
+      return { reconciledCount: 0 };
+    }
+
+    for (const spec of staleOrMissing) {
+      db.exec(`DROP TRIGGER IF EXISTS main.${spec.name}`);
+      db.exec(ensureMainQualifiedCreateSql(spec.createSql, 'trigger'));
+    }
+    return { reconciledCount: staleOrMissing.length };
+  };
+
+  if (db.isTransaction) {
+    const savepointName = 'sp_corporate_action_append_only_triggers';
+    db.exec(`SAVEPOINT ${savepointName}`);
+    try {
+      const result = runReconcile();
+      db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      return result;
+    } catch (err) {
+      if (db.isTransaction) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+          db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+        } catch (cleanupErr) {
+          const origMsg = err instanceof Error ? err.message : String(err);
+          const cleanupMsg =
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          const savepointErr = new ResearchHttpError(
+            500,
+            'TRIGGER_SAVEPOINT_CLEANUP_FAILED',
+            `기업행위 append-only 트리거 세이브포인트(${savepointName}) 롤백·해제 정리에 실패해 외부 트랜잭션에 내부 세이브포인트가 잔류할 수 있습니다. 외부 트랜잭션을 즉시 ROLLBACK하세요(원인: ${origMsg}; 정리 실패: ${cleanupMsg}).`,
+            {
+              savepointName,
+              originalError: origMsg,
+              cleanupError: cleanupMsg,
+            },
+          );
+          savepointErr.cause = err;
+          throw savepointErr;
+        }
+      }
+      throw err;
+    }
   }
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    for (const spec of staleOrMissing) {
-      db.exec(`DROP TRIGGER IF EXISTS ${spec.name}`);
-      db.exec(spec.createSql);
-    }
+    const result = runReconcile();
     db.exec('COMMIT');
-    return { reconciledCount: staleOrMissing.length };
+    return result;
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // 롤백 실패 무시
+    if (db.isTransaction) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // 롤백 실패 무시
+      }
     }
     throw err;
+  }
+}
+
+const RESEARCH_GENOMES_ALL_COLUMNS = [
+  'genome_id', 'parent_genome_id', 'lineage_id', 'stage', 'family', 'unconstrained', 'genome_json',
+  'latest_metrics_json', 'ablation_json', 'guardrail_evidence_json', 'wfo_json', 'cpcv_json',
+  'stress_json', 'created_at', 'updated_at',
+] as const;
+
+const RESEARCH_GENOMES_EXPECTED_TAIL_SPECS: ReadonlyArray<{
+  readonly name: string;
+  readonly type: string;
+  readonly notnull: number;
+}> = [
+  { name: 'parent_genome_id', type: 'TEXT', notnull: 0 },
+  { name: 'lineage_id', type: 'TEXT', notnull: 1 },
+  { name: 'stage', type: 'TEXT', notnull: 1 },
+  { name: 'family', type: 'TEXT', notnull: 1 },
+  { name: 'unconstrained', type: 'INTEGER', notnull: 1 },
+  { name: 'genome_json', type: 'TEXT', notnull: 1 },
+  { name: 'latest_metrics_json', type: 'TEXT', notnull: 0 },
+  { name: 'ablation_json', type: 'TEXT', notnull: 0 },
+  { name: 'guardrail_evidence_json', type: 'TEXT', notnull: 0 },
+  { name: 'wfo_json', type: 'TEXT', notnull: 0 },
+  { name: 'cpcv_json', type: 'TEXT', notnull: 0 },
+  { name: 'stress_json', type: 'TEXT', notnull: 0 },
+  { name: 'created_at', type: 'TEXT', notnull: 1 },
+  { name: 'updated_at', type: 'TEXT', notnull: 1 },
+];
+
+function formatResearchGenomesIdentifier(name: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${escapeSqliteIdentifier(name)}"`;
+}
+
+function buildTargetResearchGenomesColumnsSql(colNames: readonly string[]): string {
+  const id = formatResearchGenomesIdentifier(colNames[0]);
+  const parentId = formatResearchGenomesIdentifier(colNames[1]);
+  const lineageId = formatResearchGenomesIdentifier(colNames[2]);
+  const stage = formatResearchGenomesIdentifier(colNames[3]);
+  const family = formatResearchGenomesIdentifier(colNames[4]);
+  const unconstrained = formatResearchGenomesIdentifier(colNames[5]);
+  const genomeJson = formatResearchGenomesIdentifier(colNames[6]);
+  const latestMetricsJson = formatResearchGenomesIdentifier(colNames[7]);
+  const ablationJson = formatResearchGenomesIdentifier(colNames[8]);
+  const guardrailEvidenceJson = formatResearchGenomesIdentifier(colNames[9]);
+  const wfoJson = formatResearchGenomesIdentifier(colNames[10]);
+  const cpcvJson = formatResearchGenomesIdentifier(colNames[11]);
+  const stressJson = formatResearchGenomesIdentifier(colNames[12]);
+  const createdAt = formatResearchGenomesIdentifier(colNames[13]);
+  const updatedAt = formatResearchGenomesIdentifier(colNames[14]);
+  return `
+  ${id} TEXT PRIMARY KEY NOT NULL CHECK(typeof(${id}) = 'text' AND length(trim(${id}, ' ' || char(9) || char(10) || char(13))) > 0),
+  ${parentId} TEXT,
+  ${lineageId} TEXT NOT NULL,
+  ${stage} TEXT NOT NULL CHECK(${stage} IN ('research','arena','candidate','paper_probation')),
+  ${family} TEXT NOT NULL,
+  ${unconstrained} INTEGER NOT NULL CHECK(${unconstrained} IN (0, 1)),
+  ${genomeJson} TEXT NOT NULL,
+  ${latestMetricsJson} TEXT,
+  ${ablationJson} TEXT,
+  ${guardrailEvidenceJson} TEXT,
+  ${wfoJson} TEXT,
+  ${cpcvJson} TEXT,
+  ${stressJson} TEXT,
+  ${createdAt} TEXT NOT NULL,
+  ${updatedAt} TEXT NOT NULL
+`;
+}
+
+const RESEARCH_GENOMES_TARGET_COLUMNS_SQL = buildTargetResearchGenomesColumnsSql(
+  RESEARCH_GENOMES_ALL_COLUMNS,
+);
+
+export interface SqliteLexToken {
+  readonly kind: 'ident' | 'string' | 'blob' | 'number' | 'punct' | 'unknown';
+  readonly value: string;
+  readonly quoted: boolean;
+  readonly start: number;
+  readonly end: number;
+}
+
+const SQLITE_IDENT_START_RE = /[A-Za-z_\u0080-\uffff]/;
+const SQLITE_IDENT_CONT_RE = /[A-Za-z0-9_$\u0080-\uffff]/;
+const SQLITE_HEX_DIGIT_RE = /[0-9a-fA-F]/;
+const SQLITE_SINGLE_PUNCT_CHARS = '(),;=<>+-*/.~%&|?:@!';
+
+/**
+ * SQLite DDL/트리거 헤더 토큰 분석기.
+ * 비인용 키워드/식별자 스캔 시 공백뿐 아니라 인용 식별자 여는 문자(`[`, `"`, `` ` ``, `'`),
+ * 주석 시작(`--`, `/*`), 모든 SQL 구두점/연산자 앞에서 즉시 단어 토큰을 종료해
+ * `ON[signal]`, `TRIGGER[t]ON[signal]`, `ON"signal"`, ``ON`signal` `` 등 공백 생략 유효 DDL을 정밀 분리한다.
+ */
+export function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
+  const tokens: SqliteLexToken[] = [];
+  const len = sql.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = sql[i];
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === '\f' ||
+      ch === '\v'
+    ) {
+      i += 1;
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      const commentStart = i;
+      i += 2;
+      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
+      if (i >= len) {
+        tokens.push({
+          kind: 'unknown',
+          value: sql.slice(commentStart),
+          quoted: false,
+          start: commentStart,
+          end: len,
+        });
+        break;
+      }
+      i += 2;
+      continue;
+    }
+    if ((ch === 'X' || ch === 'x') && sql[i + 1] === "'") {
+      const start = i;
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "'") {
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      const raw = sql.slice(start, i);
+      const hexBody = closed ? raw.slice(2, -1) : '';
+      const validHex =
+        closed && hexBody.length % 2 === 0 && /^[0-9a-fA-F]*$/.test(hexBody);
+      tokens.push({
+        kind: validHex ? 'blob' : 'unknown',
+        value: raw,
+        quoted: false,
+        start,
+        end: i,
+      });
+      continue;
+    }
+    if (ch === "'") {
+      const start = i;
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({
+        kind: closed ? 'string' : 'unknown',
+        value: sql.slice(start, i),
+        quoted: true,
+        start,
+        end: i,
+      });
+      continue;
+    }
+    if (ch === '"' || ch === '`') {
+      const tokStart = i;
+      const quote = ch;
+      i += 1;
+      let unescaped = '';
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            unescaped += quote;
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        unescaped += sql[i];
+        i += 1;
+      }
+      tokens.push({
+        kind: closed ? 'ident' : 'unknown',
+        value: closed ? unescaped : sql.slice(tokStart, i),
+        quoted: true,
+        start: tokStart,
+        end: i,
+      });
+      continue;
+    }
+    if (ch === '[') {
+      const tokStart = i;
+      i += 1;
+      const innerStart = i;
+      while (i < len && sql[i] !== ']') i += 1;
+      if (i >= len) {
+        tokens.push({
+          kind: 'unknown',
+          value: sql.slice(tokStart),
+          quoted: true,
+          start: tokStart,
+          end: len,
+        });
+        break;
+      }
+      const ident = sql.slice(innerStart, i);
+      i += 1;
+      tokens.push({ kind: 'ident', value: ident, quoted: true, start: tokStart, end: i });
+      continue;
+    }
+    if (
+      (ch >= '0' && ch <= '9') ||
+      (ch === '.' && i + 1 < len && sql[i + 1] >= '0' && sql[i + 1] <= '9')
+    ) {
+      const start = i;
+      if (ch === '0' && (sql[i + 1] === 'x' || sql[i + 1] === 'X')) {
+        i += 2;
+        const hexStart = i;
+        while (i < len && SQLITE_HEX_DIGIT_RE.test(sql[i])) i += 1;
+        tokens.push({
+          kind: i > hexStart ? 'number' : 'unknown',
+          value: sql.slice(start, i),
+          quoted: false,
+          start,
+          end: i,
+        });
+        continue;
+      }
+      let sawDot = ch === '.';
+      let sawExp = false;
+      i += 1;
+      while (i < len) {
+        const c = sql[i];
+        if (c >= '0' && c <= '9') {
+          i += 1;
+          continue;
+        }
+        if (c === '.' && !sawDot && !sawExp) {
+          sawDot = true;
+          i += 1;
+          continue;
+        }
+        if ((c === 'e' || c === 'E') && !sawExp) {
+          const next = sql[i + 1];
+          const expDigit =
+            next === '+' || next === '-' ? sql[i + 2] : next;
+          if (expDigit !== undefined && expDigit >= '0' && expDigit <= '9') {
+            sawExp = true;
+            i += next === '+' || next === '-' ? 2 : 1;
+            continue;
+          }
+        }
+        break;
+      }
+      tokens.push({ kind: 'number', value: sql.slice(start, i), quoted: false, start, end: i });
+      continue;
+    }
+    if (SQLITE_IDENT_START_RE.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && SQLITE_IDENT_CONT_RE.test(sql[i])) i += 1;
+      tokens.push({ kind: 'ident', value: sql.slice(start, i), quoted: false, start, end: i });
+      continue;
+    }
+    const three = sql.slice(i, i + 3);
+    if (three === '->>') {
+      tokens.push({ kind: 'punct', value: three, quoted: false, start: i, end: i + 3 });
+      i += 3;
+      continue;
+    }
+    const two = sql.slice(i, i + 2);
+    if (
+      two === '<>' ||
+      two === '!=' ||
+      two === '<=' ||
+      two === '>=' ||
+      two === '||' ||
+      two === '==' ||
+      two === '<<' ||
+      two === '>>' ||
+      two === '->'
+    ) {
+      tokens.push({ kind: 'punct', value: two, quoted: false, start: i, end: i + 2 });
+      i += 2;
+      continue;
+    }
+    if (SQLITE_SINGLE_PUNCT_CHARS.includes(ch)) {
+      tokens.push({ kind: 'punct', value: ch, quoted: false, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    tokens.push({ kind: 'unknown', value: ch, quoted: false, start: i, end: i + 1 });
+    i += 1;
+  }
+  return tokens;
+}
+
+const ASCII_UPPER_TO_LOWER: Readonly<Record<string, string>> = {
+  A: 'a', B: 'b', C: 'c', D: 'd', E: 'e', F: 'f', G: 'g', H: 'h', I: 'i', J: 'j',
+  K: 'k', L: 'l', M: 'm', N: 'n', O: 'o', P: 'p', Q: 'q', R: 'r', S: 's', T: 't',
+  U: 'u', V: 'v', W: 'w', X: 'x', Y: 'y', Z: 'z',
+};
+
+/**
+ * SQLite `COLLATE NOCASE` 규약과 동일하게 ASCII 영문 대문자(`A-Z`)만 소문자로 변환한다.
+ */
+export function toSqliteAsciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) => ASCII_UPPER_TO_LOWER[ch] ?? ch);
+}
+
+/**
+ * SQLite 큰따옴표(`"`) 식별자 리터럴 내부용으로 `"`를 이스케이프한다.
+ */
+export function escapeSqliteIdentifier(name: string): string {
+  return name.replaceAll('"', '""');
+}
+
+function readDdlIdentifierValue(tok: SqliteLexToken | undefined): string | null {
+  if (!tok) return null;
+  if (tok.kind === 'ident') return tok.value;
+  if (tok.kind === 'string') return tok.value.slice(1, -1).replaceAll("''", "'");
+  return null;
+}
+
+function isUnquotedKeyword(tok: SqliteLexToken | undefined, keywordLower: string): boolean {
+  return Boolean(tok && tok.kind === 'ident' && !tok.quoted && toSqliteAsciiLower(tok.value) === keywordLower);
+}
+
+const COLUMN_CONSTRAINT_STARTERS: ReadonlySet<string> = new Set([
+  'constraint', 'primary', 'not', 'null', 'unique', 'check', 'default', 'collate', 'references', 'generated', 'as',
+]);
+
+const TABLE_CONSTRAINT_STARTERS: ReadonlySet<string> = new Set([
+  'constraint', 'primary', 'unique', 'check', 'foreign',
+]);
+
+function normalizeCheckExprTokens(exprTokens: readonly SqliteLexToken[]): string {
+  return exprTokens
+    .map((t) => (t.kind === 'ident' ? toSqliteAsciiLower(t.value) : t.value))
+    .join(' ');
+}
+
+const TARGET_GENOME_ID_CHECK_NORM =
+  "typeof ( genome_id ) = 'text' and length ( trim ( genome_id , ' ' || char ( 9 ) || char ( 10 ) || char ( 13 ) ) ) > 0";
+const LEGACY_GENOME_ID_CHECK_1ARG_NORM =
+  "typeof ( genome_id ) = 'text' and length ( trim ( genome_id ) ) > 0";
+const EXPECTED_STAGE_CHECK_NORM =
+  "stage in ( 'research' , 'arena' , 'candidate' , 'paper_probation' )";
+const EXPECTED_UNCONSTRAINED_CHECK_NORM = 'unconstrained in ( 0 , 1 )';
+
+interface ParsedColumnSpec {
+  readonly rawName: string;
+  readonly lowerName: string;
+  readonly declaredTypeLower: string;
+  readonly hasPrimaryKey: boolean;
+  readonly hasNotNull: boolean;
+  readonly checks: readonly string[];
+}
+
+function parseSingleColumnDef(colTokens: readonly SqliteLexToken[]): ParsedColumnSpec | null {
+  if (colTokens.length === 0) return null;
+  if (!colTokens[0].quoted && colTokens[0].kind === 'ident' && TABLE_CONSTRAINT_STARTERS.has(toSqliteAsciiLower(colTokens[0].value))) {
+    return null;
+  }
+  const rawName = readDdlIdentifierValue(colTokens[0]);
+  if (!rawName) return null;
+  const lowerName = toSqliteAsciiLower(rawName);
+
+  let pos = 1;
+  let declaredTypeLower = '';
+  if (
+    pos < colTokens.length &&
+    !(colTokens[pos].kind === 'ident' && !colTokens[pos].quoted && COLUMN_CONSTRAINT_STARTERS.has(toSqliteAsciiLower(colTokens[pos].value)))
+  ) {
+    const rawType = readDdlIdentifierValue(colTokens[pos]);
+    if (!rawType) return null;
+    declaredTypeLower = toSqliteAsciiLower(rawType);
+    pos += 1;
+  }
+
+  let hasPrimaryKey = false;
+  let hasNotNull = false;
+  const checks: string[] = [];
+
+  while (pos < colTokens.length) {
+    if (isUnquotedKeyword(colTokens[pos], 'constraint')) {
+      if (pos + 1 >= colTokens.length || readDdlIdentifierValue(colTokens[pos + 1]) === null) return null;
+      pos += 2;
+      if (pos >= colTokens.length) return null;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'primary') && isUnquotedKeyword(colTokens[pos + 1], 'key')) {
+      if (hasPrimaryKey) return null;
+      hasPrimaryKey = true;
+      pos += 2;
+      if (isUnquotedKeyword(colTokens[pos], 'asc')) pos += 1;
+      continue;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'not') && isUnquotedKeyword(colTokens[pos + 1], 'null')) {
+      if (hasNotNull) return null;
+      hasNotNull = true;
+      pos += 2;
+      continue;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'null')) {
+      if (hasNotNull) return null;
+      pos += 1;
+      continue;
+    }
+
+    if (isUnquotedKeyword(colTokens[pos], 'check') && colTokens[pos + 1]?.kind === 'punct' && colTokens[pos + 1].value === '(') {
+      pos += 2;
+      const exprStart = pos;
+      let depth = 1;
+      while (pos < colTokens.length && depth > 0) {
+        if (colTokens[pos].kind === 'punct' && colTokens[pos].value === '(') depth += 1;
+        else if (colTokens[pos].kind === 'punct' && colTokens[pos].value === ')') depth -= 1;
+        pos += 1;
+      }
+      if (depth !== 0) return null;
+      const exprSlice = colTokens.slice(exprStart, pos - 1);
+      if (exprSlice.length === 0) return null;
+      checks.push(normalizeCheckExprTokens(exprSlice));
+      continue;
+    }
+
+    return null;
+  }
+
+  return { rawName, lowerName, declaredTypeLower, hasPrimaryKey, hasNotNull, checks };
+}
+
+function parseTableLevelGenomePkOnly(itemTokens: readonly SqliteLexToken[]): boolean {
+  let pos = 0;
+  if (isUnquotedKeyword(itemTokens[pos], 'constraint')) {
+    if (pos + 1 >= itemTokens.length || readDdlIdentifierValue(itemTokens[pos + 1]) === null) return false;
+    pos += 2;
+  }
+  if (!isUnquotedKeyword(itemTokens[pos], 'primary') || !isUnquotedKeyword(itemTokens[pos + 1], 'key')) {
+    return false;
+  }
+  pos += 2;
+  if (itemTokens[pos]?.kind !== 'punct' || itemTokens[pos].value !== '(') return false;
+  pos += 1;
+  const pkCol = readDdlIdentifierValue(itemTokens[pos]);
+  if (!pkCol || toSqliteAsciiLower(pkCol) !== 'genome_id') return false;
+  pos += 1;
+  if (isUnquotedKeyword(itemTokens[pos], 'asc')) pos += 1;
+  if (itemTokens[pos]?.kind !== 'punct' || itemTokens[pos].value !== ')') return false;
+  return pos + 1 === itemTokens.length;
+}
+
+function classifyResearchGenomesCreateSql(sql: string): 'target' | 'legacy' | 'unsupported' {
+  const tokens = tokenizeSqliteSql(sql);
+  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'punct' && tokens[tokens.length - 1].value === ';') {
+    tokens.pop();
+  }
+  if (tokens.some((t) => t.kind === 'unknown')) return 'unsupported';
+
+  let idx = 0;
+  if (!isUnquotedKeyword(tokens[idx], 'create')) return 'unsupported';
+  idx += 1;
+  if (!isUnquotedKeyword(tokens[idx], 'table')) return 'unsupported';
+  idx += 1;
+  if (isUnquotedKeyword(tokens[idx], 'if') && isUnquotedKeyword(tokens[idx + 1], 'not') && isUnquotedKeyword(tokens[idx + 2], 'exists')) {
+    idx += 3;
+  }
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const schemaName = readDdlIdentifierValue(tokens[idx]);
+    if (!schemaName || toSqliteAsciiLower(schemaName) !== 'main') return 'unsupported';
+    idx += 2;
+  }
+  const rawTableName = readDdlIdentifierValue(tokens[idx]);
+  if (!rawTableName || toSqliteAsciiLower(rawTableName) !== 'research_genomes') return 'unsupported';
+  idx += 1;
+
+  if (tokens[idx]?.kind !== 'punct' || tokens[idx].value !== '(') return 'unsupported';
+  if (tokens[tokens.length - 1]?.kind !== 'punct' || tokens[tokens.length - 1].value !== ')') return 'unsupported';
+
+  const bodyTokens = tokens.slice(idx + 1, tokens.length - 1);
+  const items: SqliteLexToken[][] = [];
+  let current: SqliteLexToken[] = [];
+  let depth = 0;
+  for (const tok of bodyTokens) {
+    if (tok.kind === 'punct' && tok.value === '(') {
+      depth += 1;
+      current.push(tok);
+    } else if (tok.kind === 'punct' && tok.value === ')') {
+      depth -= 1;
+      if (depth < 0) return 'unsupported';
+      current.push(tok);
+    } else if (depth === 0 && tok.kind === 'punct' && tok.value === ',') {
+      items.push(current);
+      current = [];
+    } else {
+      current.push(tok);
+    }
+  }
+  if (depth !== 0) return 'unsupported';
+  if (current.length > 0) items.push(current);
+
+  let hasTableLevelPk = false;
+  let colItems = items;
+  if (items.length === RESEARCH_GENOMES_ALL_COLUMNS.length + 1) {
+    if (!parseTableLevelGenomePkOnly(items[items.length - 1])) return 'unsupported';
+    hasTableLevelPk = true;
+    colItems = items.slice(0, RESEARCH_GENOMES_ALL_COLUMNS.length);
+  } else if (items.length !== RESEARCH_GENOMES_ALL_COLUMNS.length) {
+    return 'unsupported';
+  }
+
+  const parsedCols: ParsedColumnSpec[] = [];
+  for (let i = 0; i < RESEARCH_GENOMES_ALL_COLUMNS.length; i++) {
+    const parsed = parseSingleColumnDef(colItems[i]);
+    if (!parsed || parsed.lowerName !== RESEARCH_GENOMES_ALL_COLUMNS[i]) return 'unsupported';
+    parsedCols.push(parsed);
+  }
+
+  for (let tIdx = 0; tIdx < RESEARCH_GENOMES_EXPECTED_TAIL_SPECS.length; tIdx++) {
+    const spec = RESEARCH_GENOMES_EXPECTED_TAIL_SPECS[tIdx];
+    const col = parsedCols[tIdx + 1];
+    if (col.hasPrimaryKey) return 'unsupported';
+    if (col.declaredTypeLower !== toSqliteAsciiLower(spec.type)) return 'unsupported';
+    if (col.hasNotNull !== (spec.notnull === 1)) return 'unsupported';
+    if (spec.name === 'stage') {
+      if (col.checks.length !== 1 || col.checks[0] !== EXPECTED_STAGE_CHECK_NORM) return 'unsupported';
+    } else if (spec.name === 'unconstrained') {
+      if (col.checks.length !== 1 || col.checks[0] !== EXPECTED_UNCONSTRAINED_CHECK_NORM) return 'unsupported';
+    } else if (col.checks.length !== 0) {
+      return 'unsupported';
+    }
+  }
+
+  const pkCol = parsedCols[0];
+  if (pkCol.hasPrimaryKey === hasTableLevelPk) return 'unsupported';
+  if (pkCol.declaredTypeLower !== '' && pkCol.declaredTypeLower !== 'text') return 'unsupported';
+  if (pkCol.checks.length > 1) return 'unsupported';
+  if (
+    pkCol.checks.length === 1 &&
+    pkCol.checks[0] !== TARGET_GENOME_ID_CHECK_NORM &&
+    pkCol.checks[0] !== LEGACY_GENOME_ID_CHECK_1ARG_NORM
+  ) {
+    return 'unsupported';
+  }
+
+  if (
+    !hasTableLevelPk &&
+    pkCol.declaredTypeLower === 'text' &&
+    pkCol.hasNotNull &&
+    pkCol.checks.length === 1 &&
+    pkCol.checks[0] === TARGET_GENOME_ID_CHECK_NORM
+  ) {
+    return 'target';
+  }
+  return 'legacy';
+}
+
+function isUnregisteredSqliteExtensionError(message: string): boolean {
+  return /\bno such (?:function|module|collation sequence):\s*\S+/i.test(message);
+}
+
+function ensureMainQualifiedCreateSql(
+  sql: string,
+  expectedKind: 'view' | 'trigger' | 'index',
+): string {
+  const tokens = tokenizeSqliteSql(sql);
+  let idx = 0;
+  if (!isUnquotedKeyword(tokens[idx], 'create')) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `재생성 DDL 시작 키워드 검증 실패(${expectedKind}).`,
+    );
+  }
+  idx += 1;
+  if (expectedKind === 'index' && isUnquotedKeyword(tokens[idx], 'unique')) {
+    idx += 1;
+  }
+  if (!isUnquotedKeyword(tokens[idx], expectedKind)) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `재생성 DDL 객체 유형 검증 실패(${expectedKind}).`,
+    );
+  }
+  idx += 1;
+  if (
+    isUnquotedKeyword(tokens[idx], 'if') &&
+    isUnquotedKeyword(tokens[idx + 1], 'not') &&
+    isUnquotedKeyword(tokens[idx + 2], 'exists')
+  ) {
+    idx += 3;
+  }
+  const targetTok = tokens[idx];
+  if (!targetTok || readDdlIdentifierValue(targetTok) === null) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `재생성 DDL 객체 식별자 검증 실패(${expectedKind}).`,
+    );
+  }
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const schemaTok = readDdlIdentifierValue(tokens[idx]);
+    const nameTok = readDdlIdentifierValue(tokens[idx + 2]);
+    if (!schemaTok || toSqliteAsciiLower(schemaTok) !== 'main' || !nameTok) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `재생성 DDL 스키마 한정자 검증 실패(${expectedKind}).`,
+      );
+    }
+    return sql;
+  }
+  const prevChar = targetTok.start > 0 ? sql[targetTok.start - 1] : '';
+  const leadingSep =
+    prevChar.length > 0 && SQLITE_IDENT_CONT_RE.test(prevChar) ? ' ' : '';
+  return `${sql.slice(0, targetTok.start)}${leadingSep}main.${sql.slice(targetTok.start)}`;
+}
+
+function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): string {
+  const tokens = tokenizeSqliteSql(sql);
+  let idx = 0;
+  if (!isUnquotedKeyword(tokens[idx], 'create')) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `임시 객체 재생성 DDL 시작 키워드 검증 실패(${expectedKind}).`,
+    );
+  }
+  const createEnd = tokens[idx].end;
+  idx += 1;
+  if (isUnquotedKeyword(tokens[idx], 'temp') || isUnquotedKeyword(tokens[idx], 'temporary')) {
+    return sql;
+  }
+  if (!isUnquotedKeyword(tokens[idx], expectedKind)) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `임시 객체 재생성 DDL 유형 검증 실패(${expectedKind}).`,
+    );
+  }
+  let nameIdx = idx + 1;
+  if (
+    isUnquotedKeyword(tokens[nameIdx], 'if') &&
+    isUnquotedKeyword(tokens[nameIdx + 1], 'not') &&
+    isUnquotedKeyword(tokens[nameIdx + 2], 'exists')
+  ) {
+    nameIdx += 3;
+  }
+  if (tokens[nameIdx + 1]?.kind === 'punct' && tokens[nameIdx + 1].value === '.') {
+    const schemaName = readDdlIdentifierValue(tokens[nameIdx]);
+    const objName = readDdlIdentifierValue(tokens[nameIdx + 2]);
+    if (!schemaName || toSqliteAsciiLower(schemaName) !== 'temp' || !objName) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `임시 객체 재생성 DDL 스키마 한정자 검증 실패(${expectedKind}).`,
+      );
+    }
+    return sql;
+  }
+  const nextChar = createEnd < sql.length ? sql[createEnd] : '';
+  const trailingSep =
+    nextChar.length > 0 && SQLITE_IDENT_CONT_RE.test(nextChar) ? ' ' : '';
+  return `${sql.slice(0, createEnd)} TEMP${trailingSep}${sql.slice(createEnd)}`;
+}
+
+interface ParsedTriggerHeader {
+  readonly targetSchema: string | null;
+  readonly targetTable: string;
+  readonly timing: 'before' | 'after' | 'instead_of';
+  readonly event: 'insert' | 'update' | 'delete';
+  readonly updateOfColumns: readonly string[] | null;
+}
+
+/**
+ * SQLite `CREATE [TEMP|TEMPORARY] TRIGGER` 헤더를 토큰 단위로 해석해
+ * 타이밍(`BEFORE`/`AFTER`/`INSTEAD OF`), 이벤트(`INSERT`/`UPDATE [OF ...]`/`DELETE`)와
+ * `ON [target_schema.]target_table` 대상 스키마·테이블(또는 뷰) 식별자를 추출한다.
+ * 빈 문자열 `ATTACH` 스키마 별칭(`""`), 공백 생략 인용 식별자(`ON[signal]`, `ON"signal"` 등),
+ * 주석·문자열 리터럴·`UPDATE OF col1, col2` 및 `WHEN`/`BEGIN...END` 본문의 오인식을 방지하며,
+ * 비표준 헤더나 닫히지 않은 토큰(`unknown`)은 `null`을 반환해 Fail-Closed 처리한다.
+ */
+function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | null {
+  const tokens = tokenizeSqliteSql(sql);
+  if (tokens.some((t) => t.kind === 'unknown')) return null;
+  let idx = 0;
+  if (!isUnquotedKeyword(tokens[idx], 'create')) return null;
+  idx += 1;
+  if (isUnquotedKeyword(tokens[idx], 'temp') || isUnquotedKeyword(tokens[idx], 'temporary')) {
+    idx += 1;
+  }
+  if (!isUnquotedKeyword(tokens[idx], 'trigger')) return null;
+  idx += 1;
+  if (
+    isUnquotedKeyword(tokens[idx], 'if') &&
+    isUnquotedKeyword(tokens[idx + 1], 'not') &&
+    isUnquotedKeyword(tokens[idx + 2], 'exists')
+  ) {
+    idx += 3;
+  }
+  // [schema.]trigger_name (빈 문자열 스키마 별칭 "" 허용)
+  const trigFirst = readDdlIdentifierValue(tokens[idx]);
+  if (trigFirst === null) return null;
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const trigSecond = readDdlIdentifierValue(tokens[idx + 2]);
+    if (!trigSecond) return null;
+    idx += 3;
+  } else {
+    if (!trigFirst) return null;
+    idx += 1;
+  }
+  // 선택 타이밍: BEFORE | AFTER | INSTEAD OF (생략 시 BEFORE)
+  let timing: 'before' | 'after' | 'instead_of' = 'before';
+  if (isUnquotedKeyword(tokens[idx], 'before')) {
+    timing = 'before';
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'after')) {
+    timing = 'after';
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'instead') && isUnquotedKeyword(tokens[idx + 1], 'of')) {
+    timing = 'instead_of';
+    idx += 2;
+  }
+  // 이벤트: DELETE | INSERT | UPDATE [OF col1, col2, ...]
+  let event: 'insert' | 'update' | 'delete';
+  let updateOfColumns: string[] | null = null;
+  if (isUnquotedKeyword(tokens[idx], 'delete')) {
+    event = 'delete';
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'insert')) {
+    event = 'insert';
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'update')) {
+    event = 'update';
+    idx += 1;
+    if (isUnquotedKeyword(tokens[idx], 'of')) {
+      idx += 1;
+      const firstCol = readDdlIdentifierValue(tokens[idx]);
+      if (!firstCol) return null;
+      updateOfColumns = [firstCol];
+      idx += 1;
+      while (tokens[idx]?.kind === 'punct' && tokens[idx].value === ',') {
+        idx += 1;
+        const nextCol = readDdlIdentifierValue(tokens[idx]);
+        if (!nextCol) return null;
+        updateOfColumns.push(nextCol);
+        idx += 1;
+      }
+    }
+  } else {
+    return null;
+  }
+  // ON [target_schema.]target_table (빈 문자열 스키마 별칭 "" 허용)
+  if (!isUnquotedKeyword(tokens[idx], 'on')) return null;
+  idx += 1;
+  const targetFirst = readDdlIdentifierValue(tokens[idx]);
+  if (targetFirst === null) return null;
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const targetSecond = readDdlIdentifierValue(tokens[idx + 2]);
+    if (!targetSecond) return null;
+    return { targetSchema: targetFirst, targetTable: targetSecond, timing, event, updateOfColumns };
+  }
+  if (!targetFirst) return null;
+  return { targetSchema: null, targetTable: targetFirst, timing, event, updateOfColumns };
+}
+
+function pickGenomeRowField(row: Record<string, unknown>, lowerColName: string): unknown {
+  if (lowerColName in row) {
+    return row[lowerColName];
+  }
+  for (const key of Object.keys(row)) {
+    if (toSqliteAsciiLower(key) === lowerColName) {
+      return row[key];
+    }
+  }
+  return undefined;
+}
+
+interface ViewValidationSnapshot {
+  readonly verifiedColumns: ReadonlyMap<string, readonly string[]>;
+  readonly deferredExtensionErrors: ReadonlyMap<string, string>;
+}
+
+function assertNoSymlinkInPathChain(targetAbsPath: string): void {
+  const parsed = path.parse(targetAbsPath);
+  let cursor = parsed.root;
+  for (const seg of targetAbsPath.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    cursor = path.join(cursor, seg);
+    if (lstatSync(cursor, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_BACKUP_SYMLINK',
+        `연구 DB 마이그레이션 경로 체인에 심볼릭 링크가 감지되어 중단했습니다(${cursor}).`,
+      );
+    }
   }
 }
 
@@ -1584,8 +2784,11 @@ export class ResearchStore {
   readonly instanceId: string;
   readonly maxConcurrentRuns: number;
   readonly queuedOrphanGraceMs: number;
+  preMigrationBackupPath: string | null = null;
   private readonly nowFn: () => number;
   private readonly db: DatabaseSync;
+  private readonly dbIdentity: DbFileIdentity | null;
+  private readonly closeController = new AbortController();
   private inTx = false;
   private closed = false;
 
@@ -1613,236 +2816,1258 @@ export class ResearchStore {
     );
     this.nowFn = options.now ?? (() => Date.now());
 
+    let shouldTightenFreshFileMode = false;
     if (this.researchDbPath !== ':memory:') {
       mkdirSync(path.dirname(this.researchDbPath), { recursive: true, mode: 0o700 });
-      // 디렉터리 생성 후 한 번 더 물리 격리 재확인
+      // 디렉터리 생성 후 물리 격리 및 심볼릭 링크/비정규 파일 여부 재확인
       assertIsolatedResearchDbPath(this.researchDbPath, this.workspaceDbPath);
+      assertDbAndSidecarsSafe(this.researchDbPath, this.workspaceDbPath);
+      shouldTightenFreshFileMode =
+        lstatSync(this.researchDbPath, { throwIfNoEntry: false }) === undefined;
     }
 
+    const testHooks = PENDING_RESEARCH_STORE_TEST_HOOKS.get(options);
     this.db = new DatabaseSync(this.researchDbPath);
     try {
-      options.configureDatabase?.(this.db);
+      if (shouldTightenFreshFileMode) {
+        tightenRegularSqliteFileMode(this.researchDbPath);
+      }
+      testHooks?.configureDatabase?.(this.db);
       this.initSchema();
+      if (shouldTightenFreshFileMode) {
+        for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+          tightenRegularSqliteFileMode(`${this.researchDbPath}${suffix}`);
+        }
+      }
       this.loadFrozenSeedsIdempotent(options.seedsDir ?? DEFAULT_SEEDS_DIR);
       this.recoverInterruptedRunsOnBoot();
+      if (this.researchDbPath === ':memory:') {
+        this.dbIdentity = null;
+      } else {
+        const identity = captureDbFileIdentity(this.researchDbPath);
+        if (identity === null) {
+          throw new ResearchHttpError(
+            409,
+            'DB_IDENTITY_MISMATCH',
+            '연구 DB 초기화 직후 파일 식별자(dev/ino)를 캡처할 수 없어 기동을 중단했습니다.',
+          );
+        }
+        this.dbIdentity = identity;
+      }
     } catch (err) {
-      this.db.close();
-      this.closed = true;
+      try {
+        this.db.close();
+      } catch {
+        // 부차 close() 예외가 원본 초기화 실패 원인(err)을 덮어쓰지 않도록 보존
+      } finally {
+        this.closed = true;
+        this.closeController.abort();
+      }
       throw err;
+    }
+  }
+
+  /**
+   * 초기화 시점 캡처된 파일 기반 DB의 기준 `{ absPath, dev, ino }` 식별자를 반환한다(`:memory:`는 null).
+   */
+  getDbFileIdentity(): DbFileIdentity | null {
+    return this.dbIdentity;
+  }
+
+  private queryScalarNumber(sql: string, key = 'cnt'): number {
+    const row = this.db.prepare(sql).get() as Record<string, unknown> | undefined;
+    return Number(row?.[key] ?? 0);
+  }
+
+  private inspectResearchGenomesSchema(): {
+    state: 'absent' | 'target' | 'legacy' | 'unsupported';
+    actualTableName: string;
+    actualColumnNames: string[];
+  } {
+    const defaultCols = [...RESEARCH_GENOMES_ALL_COLUMNS];
+    const tableRows = this.db
+      .prepare(
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'table' AND name = 'research_genomes' COLLATE NOCASE",
+      )
+      .all() as Array<{ name?: unknown; sql?: unknown }>;
+    const matched = tableRows.filter(
+      (r) => typeof r.name === 'string' && toSqliteAsciiLower(r.name) === 'research_genomes',
+    );
+    if (matched.length === 0) {
+      return { state: 'absent', actualTableName: 'research_genomes', actualColumnNames: defaultCols };
+    }
+    if (matched.length > 1 || typeof matched[0].sql !== 'string') {
+      return { state: 'unsupported', actualTableName: 'research_genomes', actualColumnNames: defaultCols };
+    }
+
+    const actualTableName = String(matched[0].name);
+    const escTable = escapeSqliteIdentifier(actualTableName);
+
+    const xCols = this.db.prepare(`PRAGMA main.table_xinfo("${escTable}")`).all() as Array<{
+      cid?: unknown;
+      name?: unknown;
+      type?: unknown;
+      notnull?: unknown;
+      dflt_value?: unknown;
+      pk?: unknown;
+      hidden?: unknown;
+    }>;
+    if (xCols.length !== RESEARCH_GENOMES_ALL_COLUMNS.length) {
+      return { state: 'unsupported', actualTableName, actualColumnNames: defaultCols };
+    }
+    for (const col of xCols) {
+      if (Number(col.hidden ?? 0) !== 0 || col.dflt_value !== null || typeof col.name !== 'string') {
+        return { state: 'unsupported', actualTableName, actualColumnNames: defaultCols };
+      }
+    }
+
+    const actualColumnNames = xCols.map((c) => String(c.name));
+    const pkCol = xCols[0];
+    const pkTypeLower = toSqliteAsciiLower(String(pkCol.type ?? '').trim());
+    const pkNotNull = Number(pkCol.notnull ?? 0);
+    if (
+      toSqliteAsciiLower(actualColumnNames[0]) !== 'genome_id' ||
+      Number(pkCol.pk ?? 0) !== 1 ||
+      (pkTypeLower !== '' && pkTypeLower !== 'text') ||
+      (pkNotNull !== 0 && pkNotNull !== 1)
+    ) {
+      return { state: 'unsupported', actualTableName, actualColumnNames };
+    }
+
+    for (let idx = 0; idx < RESEARCH_GENOMES_EXPECTED_TAIL_SPECS.length; idx++) {
+      const spec = RESEARCH_GENOMES_EXPECTED_TAIL_SPECS[idx];
+      const actual = xCols[idx + 1];
+      if (
+        toSqliteAsciiLower(actualColumnNames[idx + 1]) !== spec.name ||
+        toSqliteAsciiLower(String(actual.type ?? '').trim()) !== toSqliteAsciiLower(spec.type) ||
+        Number(actual.notnull ?? 0) !== spec.notnull ||
+        Number(actual.pk ?? 0) !== 0
+      ) {
+        return { state: 'unsupported', actualTableName, actualColumnNames };
+      }
+    }
+
+    const fkRows = this.db.prepare(`PRAGMA main.foreign_key_list("${escTable}")`).all();
+    if (fkRows.length > 0) {
+      return { state: 'unsupported', actualTableName, actualColumnNames };
+    }
+
+    const idxRows = this.db.prepare(`PRAGMA main.index_list("${escTable}")`).all() as Array<{
+      name?: unknown;
+      origin?: unknown;
+    }>;
+    let pkAutoIndexCount = 0;
+    for (const idxRow of idxRows) {
+      const origin = String(idxRow.origin ?? '');
+      if (origin === 'u') {
+        return { state: 'unsupported', actualTableName, actualColumnNames };
+      }
+      if (origin === 'pk') {
+        pkAutoIndexCount += 1;
+        const idxName = escapeSqliteIdentifier(String(idxRow.name ?? ''));
+        const infoRows = this.db.prepare(`PRAGMA main.index_xinfo("${idxName}")`).all() as Array<{
+          key?: unknown;
+          name?: unknown;
+          desc?: unknown;
+          coll?: unknown;
+        }>;
+        const keyCols = infoRows.filter((r) => Number(r.key ?? 0) === 1);
+        if (
+          keyCols.length !== 1 ||
+          toSqliteAsciiLower(String(keyCols[0].name ?? '')) !== 'genome_id' ||
+          Number(keyCols[0].desc ?? 0) !== 0 ||
+          toSqliteAsciiLower(String(keyCols[0].coll ?? '')) !== 'binary'
+        ) {
+          return { state: 'unsupported', actualTableName, actualColumnNames };
+        }
+      } else if (origin !== 'c') {
+        return { state: 'unsupported', actualTableName, actualColumnNames };
+      }
+    }
+    if (pkAutoIndexCount !== 1) {
+      return { state: 'unsupported', actualTableName, actualColumnNames };
+    }
+
+    const ddlClass = classifyResearchGenomesCreateSql(matched[0].sql);
+    if (ddlClass === 'target') {
+      const isRuntimeTarget = pkTypeLower === 'text' && pkNotNull === 1;
+      return { state: isRuntimeTarget ? 'target' : 'legacy', actualTableName, actualColumnNames };
+    }
+    return { state: ddlClass, actualTableName, actualColumnNames };
+  }
+
+  private assertResearchGenomesDataCompatible(
+    actualTableName: string,
+    actualPkColumnName: string,
+  ): void {
+    const escTable = escapeSqliteIdentifier(actualTableName);
+    const escPk = escapeSqliteIdentifier(actualPkColumnName);
+    const nonTextCount = this.queryScalarNumber(
+      `SELECT COUNT(*) AS cnt FROM main."${escTable}" WHERE "${escPk}" IS NULL OR typeof("${escPk}") <> 'text'`,
+    );
+    if (nonTextCount > 0) {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_NON_TEXT_GENOME_ID',
+        `research_genomes.genome_id에 NULL 또는 비문자열 행(${nonTextCount}건)이 존재하여 무손실 TEXT PRIMARY KEY 마이그레이션을 Fail-Closed 중단했습니다.`,
+      );
+    }
+    const emptyIdCount = this.queryScalarNumber(
+      `SELECT COUNT(*) AS cnt FROM main."${escTable}" WHERE length(trim("${escPk}")) = 0 OR length(trim("${escPk}", ' ' || char(9) || char(10) || char(13))) = 0`,
+    );
+    if (emptyIdCount > 0) {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_EMPTY_GENOME_ID',
+        `research_genomes.genome_id에 빈 문자열 또는 공백 전용 행(${emptyIdCount}건)이 존재하여 Fail-Closed 중단했습니다.`,
+      );
+    }
+    const dupCount = this.queryScalarNumber(
+      `SELECT COUNT(*) - COUNT(DISTINCT CAST("${escPk}" AS TEXT)) AS cnt FROM main."${escTable}"`,
+    );
+    if (dupCount > 0) {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_DUPLICATE_GENOME_ID',
+        `research_genomes.genome_id TEXT 정규화 시 중복 PK 충돌(${dupCount}건)이 감지되어 Fail-Closed 중단했습니다.`,
+      );
+    }
+  }
+
+  private collectCatalogObjectsFromMaster(
+    masterTable: 'main.sqlite_master' | 'sqlite_temp_master',
+    objectType: 'view' | 'trigger',
+  ): Array<{ name: string; tblName: string; sql: string }> {
+    const rows = this.db
+      .prepare(`SELECT name, tbl_name, sql FROM ${masterTable} WHERE type = '${objectType}' ORDER BY rowid ASC`)
+      .all() as Array<{ name: unknown; tbl_name: unknown; sql: unknown }>;
+    const list: Array<{ name: string; tblName: string; sql: string }> = [];
+    for (const r of rows) {
+      const name = typeof r.name === 'string' ? r.name : '';
+      const tblName = typeof r.tbl_name === 'string' ? r.tbl_name : '';
+      const sql = typeof r.sql === 'string' ? r.sql : '';
+      if (!name || !tblName || !sql.trim()) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `재구성 불가능한 ${objectType} 정의가 감지되었습니다(${masterTable}).`,
+        );
+      }
+      list.push({ name, tblName, sql });
+    }
+    return list;
+  }
+
+  private collectPersistentCatalogPlan(): {
+    ownIndexesSql: string[];
+    allViews: Array<{ name: string; tblName: string; sql: string }>;
+    allTriggers: Array<{ name: string; tblName: string; sql: string }>;
+    tempViews: Array<{ name: string; tblName: string; sql: string }>;
+    tempTriggers: Array<{ name: string; tblName: string; sql: string }>;
+  } {
+    const ownIndexRows = this.db
+      .prepare(
+        `SELECT tbl_name, sql FROM main.sqlite_master
+         WHERE type = 'index' AND tbl_name = 'research_genomes' COLLATE NOCASE AND sql IS NOT NULL
+         ORDER BY rowid ASC`,
+      )
+      .all() as Array<{ tbl_name: unknown; sql: unknown }>;
+    const ownIndexesSql: string[] = [];
+    for (const r of ownIndexRows) {
+      if (typeof r.tbl_name !== 'string' || toSqliteAsciiLower(r.tbl_name) !== 'research_genomes') continue;
+      const sql = typeof r.sql === 'string' ? r.sql : '';
+      if (!sql.trim()) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY', '재구성 불가능한 인덱스 정의가 감지되었습니다.');
+      }
+      ownIndexesSql.push(sql);
+    }
+
+    const allViews = this.collectCatalogObjectsFromMaster('main.sqlite_master', 'view');
+    const allTriggers = this.collectCatalogObjectsFromMaster('main.sqlite_master', 'trigger');
+    const tempViews = this.collectCatalogObjectsFromMaster('sqlite_temp_master', 'view');
+    const tempTriggers = this.collectCatalogObjectsFromMaster('sqlite_temp_master', 'trigger');
+
+    return { ownIndexesSql, allViews, allTriggers, tempViews, tempTriggers };
+  }
+
+  /**
+   * 데이터 변이가 전혀 없는 읽기 전용 `EXPLAIN` 바이트코드로 `TEMP` 트리거가 실제로
+   * `resolvedSchema.targetTable`에 현재 바인딩되어 있는지 확인한다.
+   * `ATTACH` 후 `DETACH`되어 비발화 상태로 남은 고아 `TEMP` 트리거(스키마 생략 및 스키마 명시·재`ATTACH` 포함)가
+   * 마이그레이션 재생성 중 의도치 않게 재활성화(`0 → 1`)되는 사고를 Fail-Closed 차단한다.
+   */
+  private verifyTempTriggerCurrentlyBound(
+    trg: { name: string; tblName: string; sql: string },
+    parsed: ParsedTriggerHeader,
+    resolvedSchema: string,
+    targetKind: 'table' | 'view',
+  ): void {
+    const escSchema = escapeSqliteIdentifier(resolvedSchema);
+    const escTable = escapeSqliteIdentifier(parsed.targetTable);
+    const displaySchema = resolvedSchema === '' ? '""' : resolvedSchema;
+
+    if (targetKind === 'view' && parsed.timing !== 'instead_of') {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})가 뷰(${displaySchema}.${parsed.targetTable})를 대상으로 하지만 INSTEAD OF 트리거가 아니어서 사전 검증에서 마이그레이션을 Fail-Closed 중단했습니다.`,
+      );
+    }
+    if (targetKind === 'table' && parsed.timing === 'instead_of') {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})가 일반 테이블(${displaySchema}.${parsed.targetTable})에 INSTEAD OF로 선언되어 사전 검증에서 마이그레이션을 Fail-Closed 중단했습니다.`,
+      );
+    }
+
+    let explainSql: string;
+    let probedUpdateCol: string | null = null;
+    if (parsed.event === 'insert') {
+      // OR ABORT로 테이블/컬럼의 ON CONFLICT REPLACE 부수 DELETE 트리거 발화를 원천 배제(뷰 INSTEAD OF INSERT 호환 확인)
+      explainSql = `EXPLAIN INSERT OR ABORT INTO "${escSchema}"."${escTable}" DEFAULT VALUES`;
+    } else if (parsed.event === 'delete') {
+      explainSql = `EXPLAIN DELETE FROM "${escSchema}"."${escTable}" WHERE 0`;
+    } else {
+      const xCols = this.db
+        .prepare(`PRAGMA "${escSchema}".table_xinfo("${escTable}")`)
+        .all() as Array<{ name?: unknown; hidden?: unknown }>;
+      const allColNamesLower = new Set(
+        xCols
+          .filter((c) => typeof c.name === 'string' && c.name.length > 0)
+          .map((c) => toSqliteAsciiLower(String(c.name))),
+      );
+      const writableCols = xCols
+        .filter((c) => typeof c.name === 'string' && c.name.length > 0 && Number(c.hidden ?? 0) === 0)
+        .map((c) => String(c.name));
+      const writableColByLower = new Map<string, string>();
+      for (const col of writableCols) {
+        const lower = toSqliteAsciiLower(col);
+        if (!writableColByLower.has(lower)) {
+          writableColByLower.set(lower, col);
+        }
+      }
+      const isValidRowidAlias = (lower: string): boolean =>
+        targetKind === 'table' &&
+        (lower === 'rowid' || lower === '_rowid_' || lower === 'oid') &&
+        !allColNamesLower.has(lower);
+
+      if (parsed.updateOfColumns !== null) {
+        // UPDATE OF 목록의 모든 컬럼이 대상 객체에 실존하는지 백업 전에 전수 조기 검증
+        for (const wantedCol of parsed.updateOfColumns) {
+          const lower = toSqliteAsciiLower(wantedCol);
+          if (!writableColByLower.has(lower) && !isValidRowidAlias(lower)) {
+            throw new ResearchHttpError(
+              409,
+              'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+              `임시 트리거(${trg.name})의 UPDATE OF 대상 컬럼(${wantedCol})이 현재 객체(${displaySchema}.${parsed.targetTable})에 존재하지 않거나 쓰기 불가하여 백업 전 마이그레이션을 Fail-Closed 중단했습니다.`,
+            );
+          }
+        }
+        const lowerWanted = new Set(parsed.updateOfColumns.map((c) => toSqliteAsciiLower(c)));
+        probedUpdateCol = writableCols.find((c) => lowerWanted.has(toSqliteAsciiLower(c))) ?? null;
+        // 일반 rowid 테이블의 암시 별칭(rowid/_rowid_/oid)이 사용자 컬럼으로 가려지지 않은 경우 그대로 프로브
+        if (probedUpdateCol === null && targetKind === 'table') {
+          const rowidAlias = parsed.updateOfColumns.find((col) =>
+            isValidRowidAlias(toSqliteAsciiLower(col)),
+          );
+          probedUpdateCol = rowidAlias ?? null;
+        }
+      } else {
+        probedUpdateCol = writableCols[0] ?? null;
+      }
+      if (probedUpdateCol === null) {
+        throw new ResearchHttpError(
+          409,
+          'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+          `임시 트리거(${trg.name})의 UPDATE 대상(${displaySchema}.${parsed.targetTable})에서 바인딩 검증용 쓰기 가능 컬럼을 확인할 수 없어 마이그레이션을 Fail-Closed 중단했습니다.`,
+        );
+      }
+      const escCol = escapeSqliteIdentifier(probedUpdateCol);
+      // OR ABORT로 ON CONFLICT REPLACE 부수 DELETE 트리거 발화를 원천 배제(뷰 INSTEAD OF UPDATE 호환 확인)
+      explainSql = `EXPLAIN UPDATE OR ABORT "${escSchema}"."${escTable}" SET "${escCol}" = NULL WHERE 0`;
+    }
+
+    let explainRows: Array<{ addr?: unknown; opcode?: unknown; p4?: unknown }>;
+    try {
+      explainRows = this.db.prepare(explainSql).all() as Array<{
+        addr?: unknown;
+        opcode?: unknown;
+        p4?: unknown;
+      }>;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})의 실제 바인딩 상태를 읽기 전용 EXPLAIN으로 검증하지 못해 마이그레이션을 Fail-Closed 중단했습니다(${displaySchema}.${parsed.targetTable}: ${msg}).`,
+      );
+    }
+
+    // EXPLAIN VDBE 출력은 BFS 순서이므로 최상위 문장(subprogs[0])의 Program opcode 개수만큼
+    // 바로 뒤따르는 직계 서브프로그램(subprogs[1 .. directProgramCount]) 헤더('-- TRIGGER <name>')만 검사한다.
+    const subprogs: Array<Array<{ addr?: unknown; opcode?: unknown; p4?: unknown }>> = [];
+    for (const row of explainRows) {
+      if (Number(row.addr) === 0) {
+        subprogs.push([row]);
+      } else if (subprogs.length > 0) {
+        subprogs[subprogs.length - 1].push(row);
+      }
+    }
+    const rootSubprog = subprogs[0] ?? [];
+    const directProgramCount = rootSubprog.filter((r) => r.opcode === 'Program').length;
+    const directChildren = subprogs.slice(1, 1 + directProgramCount);
+
+    const lowerTrigName = toSqliteAsciiLower(trg.name);
+    let observedDirectCount = 0;
+    for (const child of directChildren) {
+      const initRow = child[0];
+      if (
+        initRow?.opcode === 'Init' &&
+        typeof initRow.p4 === 'string' &&
+        initRow.p4.startsWith('-- TRIGGER ')
+      ) {
+        const emittedName = initRow.p4.slice('-- TRIGGER '.length);
+        if (toSqliteAsciiLower(emittedName) === lowerTrigName) {
+          observedDirectCount += 1;
+        }
+      }
+    }
+
+    // 대상 스키마(temp 제외)에 동명 영속 트리거가 동일 테이블·이벤트로 공존하면 EXPLAIN에 2회 나타나야
+    // temp 트리거까지 실제 바인딩된 것이다(1회만 나타나면 temp 트리거는 DETACH 고아 상태).
+    let expectedDirectCount = 1;
+    if (toSqliteAsciiLower(resolvedSchema) !== 'temp') {
+      const sameSchemaRows = this.db
+        .prepare(
+          `SELECT name, tbl_name, sql FROM "${escSchema}".sqlite_master
+           WHERE type = 'trigger' AND name = ? COLLATE NOCASE`,
+        )
+        .all(trg.name) as Array<{ name?: unknown; tbl_name?: unknown; sql?: unknown }>;
+      for (const sRow of sameSchemaRows) {
+        if (
+          typeof sRow.name !== 'string' ||
+          typeof sRow.tbl_name !== 'string' ||
+          typeof sRow.sql !== 'string' ||
+          toSqliteAsciiLower(sRow.name) !== lowerTrigName ||
+          toSqliteAsciiLower(sRow.tbl_name) !== toSqliteAsciiLower(parsed.targetTable)
+        ) {
+          continue;
+        }
+        const sParsed = parseTriggerHeaderFromCreateSql(sRow.sql);
+        if (!sParsed) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `동명 영속 트리거(${displaySchema}.${sRow.name})의 DDL을 안전하게 해석할 수 없어 마이그레이션을 중단했습니다.`,
+          );
+        }
+        const firesOnProbe =
+          sParsed.event === parsed.event &&
+          (parsed.event !== 'update' ||
+            sParsed.updateOfColumns === null ||
+            (probedUpdateCol !== null &&
+              sParsed.updateOfColumns.some(
+                (c) => toSqliteAsciiLower(c) === toSqliteAsciiLower(probedUpdateCol!),
+              )));
+        if (firesOnProbe) {
+          expectedDirectCount += 1;
+        }
+      }
+    }
+
+    if (observedDirectCount < expectedDirectCount) {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})가 현재 대상(${displaySchema}.${parsed.targetTable})에 실제 바인딩되어 있지 않아(DETACH 고아 트리거 등) 재생성 시 재활성화 위험으로 마이그레이션을 Fail-Closed 중단했습니다.`,
+      );
+    }
+  }
+
+  /**
+   * `TEMP` 트리거 재생성 전에:
+   * 1) `PRAGMA database_list`의 모든 스키마(빈 문자열 `ATTACH` 별칭 `""` 포함)를 순회해
+   *    스키마를 생략한 `ON <tbl>` 대상이 복수 스키마에 동명 테이블/뷰로 공존하면 재바인딩 위험으로 Fail-Closed 중단하고,
+   * 2) 스키마 생략·명시 여부와 무관하게 읽기 전용 `EXPLAIN`으로 현재 대상 테이블/뷰에 실제 바인딩되어 있는지 확인해
+   *    `DETACH`된 고아 `TEMP` 트리거의 재활성화(`0 → 1`)를 Fail-Closed 차단한다.
+   */
+  private assertTempTriggersSafeToRecreate(
+    tempTriggers: ReadonlyArray<{ name: string; tblName: string; sql: string }>,
+  ): void {
+    if (tempTriggers.length === 0) return;
+
+    const dbListRows = this.db.prepare('PRAGMA database_list').all() as Array<{ name?: unknown }>;
+    const attachedSchemaByLowerName = new Map<string, string>();
+    const schemasByLowerTarget = new Map<string, string[]>();
+    const objectKindBySchemaAndLowerTarget = new Map<string, Map<string, 'table' | 'view'>>();
+    for (const row of dbListRows) {
+      if (typeof row.name !== 'string') continue;
+      const schemaName = row.name;
+      attachedSchemaByLowerName.set(toSqliteAsciiLower(schemaName), schemaName);
+      const escSchema = escapeSqliteIdentifier(schemaName);
+      const objRows = this.db
+        .prepare(
+          `SELECT name, type FROM "${escSchema}".sqlite_master WHERE type IN ('table', 'view')`,
+        )
+        .all() as Array<{ name?: unknown; type?: unknown }>;
+      const kindMap = new Map<string, 'table' | 'view'>();
+      objectKindBySchemaAndLowerTarget.set(schemaName, kindMap);
+      for (const obj of objRows) {
+        if (typeof obj.name !== 'string' || obj.name.length === 0) continue;
+        const lowerName = toSqliteAsciiLower(obj.name);
+        kindMap.set(lowerName, obj.type === 'view' ? 'view' : 'table');
+        const list = schemasByLowerTarget.get(lowerName);
+        if (list) {
+          if (!list.includes(schemaName)) list.push(schemaName);
+        } else {
+          schemasByLowerTarget.set(lowerName, [schemaName]);
+        }
+      }
+    }
+
+    for (const trg of tempTriggers) {
+      const parsed = parseTriggerHeaderFromCreateSql(trg.sql);
+      if (!parsed || toSqliteAsciiLower(parsed.targetTable) !== toSqliteAsciiLower(trg.tblName)) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `임시 트리거(${trg.name})의 ON 대상 DDL을 안전하게 해석할 수 없어 마이그레이션을 중단했습니다.`,
+        );
+      }
+
+      const matchingSchemas = schemasByLowerTarget.get(toSqliteAsciiLower(parsed.targetTable)) ?? [];
+      let resolvedSchema: string;
+      if (parsed.targetSchema !== null) {
+        const matchedSchema = attachedSchemaByLowerName.get(toSqliteAsciiLower(parsed.targetSchema));
+        if (matchedSchema === undefined || !matchingSchemas.includes(matchedSchema)) {
+          const displaySchema = parsed.targetSchema === '' ? '""' : parsed.targetSchema;
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+            `임시 트리거(${trg.name})의 명시 대상(${displaySchema}.${parsed.targetTable})이 현재 연결된 카탈로그에 존재하지 않아(DETACH 고아 트리거 등) 마이그레이션을 Fail-Closed 중단했습니다.`,
+          );
+        }
+        resolvedSchema = matchedSchema;
+      } else {
+        if (matchingSchemas.length > 1) {
+          const displaySchemas = matchingSchemas.map((s) => (s === '' ? '""' : s)).join(', ');
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+            `임시 트리거(${trg.name})의 대상(${parsed.targetTable})에 스키마가 생략되어 있고 복수 스키마(${displaySchemas})에 동명 객체가 존재해 재바인딩 위험으로 마이그레이션을 Fail-Closed 중단했습니다.`,
+          );
+        }
+        if (matchingSchemas.length === 0) {
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+            `임시 트리거(${trg.name})의 대상 객체(${parsed.targetTable})가 현재 연결된 카탈로그에 존재하지 않아(DETACH 고아 트리거 등) 마이그레이션을 Fail-Closed 중단했습니다.`,
+          );
+        }
+        resolvedSchema = matchingSchemas[0];
+      }
+
+      const targetKind =
+        objectKindBySchemaAndLowerTarget
+          .get(resolvedSchema)
+          ?.get(toSqliteAsciiLower(parsed.targetTable)) ?? 'table';
+      this.verifyTempTriggerCurrentlyBound(trg, parsed, resolvedSchema, targetKind);
+    }
+  }
+
+  private inspectViewsBeforeMigration(
+    schema: 'main' | 'temp',
+    views: ReadonlyArray<{ name: string }>,
+  ): ViewValidationSnapshot {
+    const verifiedColumns = new Map<string, readonly string[]>();
+    const deferredExtensionErrors = new Map<string, string>();
+
+    for (const view of views) {
+      try {
+        const stmt = this.db.prepare(
+          `SELECT * FROM ${schema}."${escapeSqliteIdentifier(view.name)}" LIMIT 0`,
+        );
+        stmt.all();
+        const colNames = stmt.columns().map((c) => String(c.name ?? ''));
+        verifiedColumns.set(view.name, colNames);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/circularly defined/i.test(msg)) {
+          throw new ResearchHttpError(
+            409,
+            'SCHEMA_MIGRATION_DEPENDENCY_CYCLE',
+            `뷰 순환 참조가 감지되어 원본 보존을 위해 마이그레이션을 중단했습니다(${schema}.${view.name}): ${msg}`,
+          );
+        }
+        if (isUnregisteredSqliteExtensionError(msg)) {
+          deferredExtensionErrors.set(view.name, msg);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    return { verifiedColumns, deferredExtensionErrors };
+  }
+
+  private verifyViewsAndTriggersAfterMigration(
+    schema: 'main' | 'temp',
+    expectedViews: ReadonlyArray<{ name: string; sql: string }>,
+    expectedTriggers: ReadonlyArray<{ name: string; tblName: string; sql: string }>,
+    preSnapshot: ViewValidationSnapshot,
+  ): void {
+    const masterTable = schema === 'main' ? 'main.sqlite_master' : 'sqlite_temp_master';
+    const actualViews = this.collectCatalogObjectsFromMaster(masterTable, 'view');
+    if (
+      actualViews.length !== expectedViews.length ||
+      actualViews.some((v, i) => v.name !== expectedViews[i].name || v.sql !== expectedViews[i].sql)
+    ) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_VIEW_VERIFY_FAILED',
+        `마이그레이션 후 ${schema} 뷰 카탈로그 정의가 원본 SQL과 일치하지 않습니다.`,
+      );
+    }
+
+    const actualTriggers = this.collectCatalogObjectsFromMaster(masterTable, 'trigger');
+    if (
+      actualTriggers.length !== expectedTriggers.length ||
+      actualTriggers.some(
+        (t, i) =>
+          t.name !== expectedTriggers[i].name ||
+          t.tblName !== expectedTriggers[i].tblName ||
+          t.sql !== expectedTriggers[i].sql,
+      )
+    ) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_TRIGGER_VERIFY_FAILED',
+        `마이그레이션 후 ${schema} 트리거 카탈로그 정의가 원본 SQL과 일치하지 않습니다.`,
+      );
+    }
+
+    for (const view of expectedViews) {
+      const expectedExtErr = preSnapshot.deferredExtensionErrors.get(view.name);
+      if (expectedExtErr !== undefined) {
+        let actualErrMsg: string | null = null;
+        try {
+          const stmt = this.db.prepare(
+            `SELECT * FROM ${schema}."${escapeSqliteIdentifier(view.name)}" LIMIT 0`,
+          );
+          stmt.all();
+        } catch (err) {
+          actualErrMsg = err instanceof Error ? err.message : String(err);
+        }
+        if (actualErrMsg !== expectedExtErr) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_VIEW_VERIFY_FAILED',
+            `마이그레이션 후 미등록 확장 뷰(${schema}.${view.name})의 검증 상태가 변경되었습니다(before=${expectedExtErr}, after=${String(actualErrMsg)}).`,
+          );
+        }
+        continue;
+      }
+
+      const expectedCols = preSnapshot.verifiedColumns.get(view.name);
+      if (!expectedCols) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_VIEW_VERIFY_FAILED',
+          `마이그레이션 전 뷰 컬럼 스냅샷이 누락되었습니다(${schema}.${view.name}).`,
+        );
+      }
+      const stmt = this.db.prepare(
+        `SELECT * FROM ${schema}."${escapeSqliteIdentifier(view.name)}" LIMIT 0`,
+      );
+      stmt.all();
+      const actualCols = stmt.columns().map((c) => String(c.name ?? ''));
+      if (
+        actualCols.length !== expectedCols.length ||
+        actualCols.some((colName, idx) => colName !== expectedCols[idx])
+      ) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_VIEW_COLUMN_MISMATCH',
+          `마이그레이션 전후 뷰 반환 컬럼명이 달라졌습니다(${schema}.${view.name}: before=[${expectedCols.join(',')}], after=[${actualCols.join(',')}]).`,
+        );
+      }
+    }
+  }
+
+  private stagePreMigrationBackup(): {
+    targetBackupPath: string;
+    stagingDir: string;
+    stagingFilePath: string;
+  } {
+    assertNoSymlinkInPathChain(this.researchDbPath);
+    for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+      if (lstatSync(`${this.researchDbPath}${suffix}`, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_BACKUP_SYMLINK', `연구 DB 사이드카 심볼릭 링크 감지(${this.researchDbPath}${suffix}).`);
+      }
+    }
+
+    const defaultCandidate = `${this.researchDbPath}.pre-text-pk.bak`;
+    const defaultLst = lstatSync(defaultCandidate, { throwIfNoEntry: false });
+    if (defaultLst?.isSymbolicLink()) {
+      throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_BACKUP_SYMLINK', `기존 백업 경로 심볼릭 링크 감지(${defaultCandidate}).`);
+    }
+    const targetBackupPath = defaultLst
+      ? `${this.researchDbPath}.pre-text-pk.${this.nowFn()}-${randomUUID().slice(0, 8)}.bak`
+      : defaultCandidate;
+
+    assertNoSymlinkInPathChain(targetBackupPath);
+    assertIsolatedResearchDbPath(targetBackupPath, this.workspaceDbPath);
+
+    const stagingDir = `${targetBackupPath}.stage-${randomUUID()}`;
+    assertNoSymlinkInPathChain(stagingDir);
+    mkdirSync(stagingDir, { mode: 0o700 });
+    const stagingFilePath = path.join(stagingDir, 'backup.sqlite');
+
+    try {
+      chmodSync(stagingDir, 0o700);
+      const dirStat = lstatSync(stagingDir);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || (dirStat.mode & 0o777) !== 0o700) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_BACKUP_FAILED', '백업 스테이징 디렉터리 권한(0o700) 검증 실패.');
+      }
+
+      // Node 24.0+ 표준 동기 백업: BEGIN IMMEDIATE 보유 중(쓰기 DML 실행 전) 읽기 전용 연결에서 일관 VACUUM INTO 수행
+      const roDb = new DatabaseSync(this.researchDbPath, { readOnly: true });
+      try {
+        roDb.exec('PRAGMA busy_timeout = 5000');
+        roDb.prepare('VACUUM INTO ?').run(stagingFilePath);
+      } finally {
+        roDb.close();
+      }
+
+      const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+      const fd = openSync(stagingFilePath, fsConstants.O_RDWR | noFollowFlag);
+      try {
+        fchmodSync(fd, 0o600);
+        if (!fstatSync(fd).isFile()) {
+          throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_BACKUP_FAILED', '마이그레이션 백업 스테이징 대상이 일반 파일이 아닙니다.');
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+
+      return { targetBackupPath, stagingDir, stagingFilePath };
+    } catch (err) {
+      try {
+        if (lstatSync(stagingFilePath, { throwIfNoEntry: false })) unlinkSync(stagingFilePath);
+      } catch { /* ignore */ }
+      try {
+        if (lstatSync(stagingDir, { throwIfNoEntry: false })) rmdirSync(stagingDir);
+      } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  private publishStagedBackup(staged: {
+    targetBackupPath: string;
+    stagingDir: string;
+    stagingFilePath: string;
+  }): string {
+    if (lstatSync(staged.targetBackupPath, { throwIfNoEntry: false })) {
+      throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_BACKUP_FAILED', `마이그레이션 백업 대상 경로가 이미 존재합니다(${staged.targetBackupPath}).`);
+    }
+    renameSync(staged.stagingFilePath, staged.targetBackupPath);
+    try {
+      const dirFd = openSync(path.dirname(staged.targetBackupPath), fsConstants.O_RDONLY);
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* 일부 FS 디렉터리 fsync 미지원 무시 */ }
+
+    const finalStat = lstatSync(staged.targetBackupPath);
+    if (!finalStat.isFile() || finalStat.isSymbolicLink() || (finalStat.mode & 0o777) !== 0o600) {
+      throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_BACKUP_FAILED', `마이그레이션 백업 권한(0o600) 검증 실패(${staged.targetBackupPath}).`);
+    }
+    try {
+      if (lstatSync(staged.stagingDir, { throwIfNoEntry: false })) rmdirSync(staged.stagingDir);
+    } catch { /* ignore */ }
+    return staged.targetBackupPath;
+  }
+
+  /**
+   * 구버전 또는 약한 `research_genomes` 스키마를 감지하면 `BEGIN IMMEDIATE` 쓰기 잠금 하에서
+   * 정규화 DDL·데이터·종속 뷰/트리거를 재검증하고 `0o600` 일관 백업 후
+   * `genome_id TEXT PRIMARY KEY NOT NULL CHECK(...)` 목표 스키마로 무손실 재구축한다.
+   */
+  private migrateResearchGenomesPrimaryKeyIfNeeded(): void {
+    const preInspected = this.inspectResearchGenomesSchema();
+    if (preInspected.state === 'absent' || preInspected.state === 'target') {
+      return;
+    }
+
+    if (this.db.isTransaction) {
+      throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_ACTIVE_TX', '활성 트랜잭션 내부에서는 PRAGMA foreign_keys 제어가 불가합니다.');
+    }
+
+    const priorForeignKeysOn = this.queryScalarNumber('PRAGMA foreign_keys', 'foreign_keys') !== 0;
+    this.db.exec('PRAGMA foreign_keys = OFF');
+
+    let stagedBackup: { targetBackupPath: string; stagingDir: string; stagingFilePath: string } | null = null;
+    let publishedBackupPath: string | null = null;
+
+    try {
+      if (this.queryScalarNumber('PRAGMA foreign_keys', 'foreign_keys') !== 0) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_FK_TOGGLE_FAILED', 'PRAGMA foreign_keys = OFF 전환에 실패했습니다.');
+      }
+
+      // [B1] 최우선 BEGIN IMMEDIATE 쓰기 잠금 획득 후 스키마·종속 객체 재조회(Double-Check)
+      this.db.exec('BEGIN IMMEDIATE');
+
+      const lockedInspected = this.inspectResearchGenomesSchema();
+      if (lockedInspected.state === 'absent' || lockedInspected.state === 'target') {
+        this.db.exec('COMMIT');
+        return;
+      }
+      if (lockedInspected.state === 'unsupported') {
+        throw new ResearchHttpError(
+          409,
+          'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
+          'UNSUPPORTED_SCHEMA: 공식 지원 구버전 스키마가 아닌 커스텀 컬럼·인라인 제약·인덱스가 감지되어 원본 보존을 위해 마이그레이션을 중단했습니다.',
+        );
+      }
+
+      const escActualTable = escapeSqliteIdentifier(lockedInspected.actualTableName);
+      this.assertResearchGenomesDataCompatible(
+        lockedInspected.actualTableName,
+        lockedInspected.actualColumnNames[0],
+      );
+
+      const conflictRows = this.db
+        .prepare(
+          "SELECT name FROM main.sqlite_master WHERE type IN ('table', 'view') AND name = 'research_genomes_new' COLLATE NOCASE",
+        )
+        .all() as Array<{ name?: unknown }>;
+      if (conflictRows.some((r) => typeof r.name === 'string' && toSqliteAsciiLower(r.name) === 'research_genomes_new')) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_TEMP_TABLE_CONFLICT', '임시 테이블(research_genomes_new)이 이미 존재합니다.');
+      }
+
+      const preFkViolations = this.db.prepare('PRAGMA main.foreign_key_check').all();
+      if (preFkViolations.length > 0) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_FK_VIOLATION', `마이그레이션 전 기존 외래키 위반(${preFkViolations.length}건)이 감지되었습니다.`);
+      }
+
+      // [R3-2 / R4-M1 / R4-M2 / R4-m1 / #357 / #372] 백업 전 main·temp 뷰/트리거 수집, DDL 재작성 가능성, 명시·생략 스키마 TEMP 트리거 실존/모호성 및 뷰 스냅샷 사전 조기 검증
+      const plan = this.collectPersistentCatalogPlan();
+      for (const idxSql of plan.ownIndexesSql) {
+        ensureMainQualifiedCreateSql(idxSql, 'index');
+      }
+      for (const view of plan.allViews) {
+        ensureMainQualifiedCreateSql(view.sql, 'view');
+      }
+      for (const trg of plan.allTriggers) {
+        ensureMainQualifiedCreateSql(trg.sql, 'trigger');
+      }
+      for (const view of plan.tempViews) {
+        ensureTempCreateSql(view.sql, 'view');
+      }
+      for (const trg of plan.tempTriggers) {
+        ensureTempCreateSql(trg.sql, 'trigger');
+      }
+      this.assertTempTriggersSafeToRecreate(plan.tempTriggers);
+      const preMainViewSnapshot = this.inspectViewsBeforeMigration('main', plan.allViews);
+      const preTempViewSnapshot = this.inspectViewsBeforeMigration('temp', plan.tempViews);
+
+      const beforeCount = this.queryScalarNumber(`SELECT COUNT(*) AS cnt FROM main."${escActualTable}"`);
+
+      if (this.researchDbPath !== ':memory:') {
+        stagedBackup = this.stagePreMigrationBackup();
+      }
+
+      // [R4-M2 / R4-m1] 구 테이블 실제 컬럼 철자 보존 + main 스키마 명시 임시 테이블 생성으로 파일/VFS 쓰기 가능성 확정
+      const targetColumnsSql = buildTargetResearchGenomesColumnsSql(lockedInspected.actualColumnNames);
+      this.db.exec(`CREATE TABLE main.research_genomes_new (${targetColumnsSql})`);
+
+      if (stagedBackup) {
+        publishedBackupPath = this.publishStagedBackup(stagedBackup);
+        stagedBackup = null;
+      }
+
+      // [R3-1 / R4-M2 / R4-m1] rowid 및 원본 컬럼 철자 명시 보존 복사
+      const quotedColsSql = lockedInspected.actualColumnNames
+        .map((col) => `"${escapeSqliteIdentifier(col)}"`)
+        .join(', ');
+      this.db.exec(
+        `INSERT INTO main.research_genomes_new (rowid, ${quotedColsSql}) SELECT rowid, ${quotedColsSql} FROM main."${escActualTable}" ORDER BY rowid ASC`,
+      );
+
+      // [R3-2 / R4-m1] temp·main 트리거·뷰 일괄 임시 해제 후 테이블 교체 및 main/TEMP 스키마 명시 복원
+      for (const trg of plan.tempTriggers) {
+        this.db.exec(`DROP TRIGGER IF EXISTS temp."${escapeSqliteIdentifier(trg.name)}"`);
+      }
+      for (const view of plan.tempViews) {
+        this.db.exec(`DROP VIEW IF EXISTS temp."${escapeSqliteIdentifier(view.name)}"`);
+      }
+      for (const trg of plan.allTriggers) {
+        this.db.exec(`DROP TRIGGER IF EXISTS main."${escapeSqliteIdentifier(trg.name)}"`);
+      }
+      for (const view of plan.allViews) {
+        this.db.exec(`DROP VIEW IF EXISTS main."${escapeSqliteIdentifier(view.name)}"`);
+      }
+
+      const renameTargetSql = formatResearchGenomesIdentifier(lockedInspected.actualTableName);
+      this.db.exec(`DROP TABLE main."${escActualTable}"`);
+      this.db.exec(`ALTER TABLE main.research_genomes_new RENAME TO ${renameTargetSql}`);
+
+      for (const idxSql of plan.ownIndexesSql) {
+        this.db.exec(ensureMainQualifiedCreateSql(idxSql, 'index'));
+      }
+      const lineageColSql = formatResearchGenomesIdentifier(lockedInspected.actualColumnNames[2]);
+      const createdAtColSql = formatResearchGenomesIdentifier(lockedInspected.actualColumnNames[13]);
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS main.idx_research_genomes_lineage ON ${renameTargetSql}(${lineageColSql}, ${createdAtColSql} ASC)`,
+      );
+
+      for (const view of plan.allViews) {
+        this.db.exec(ensureMainQualifiedCreateSql(view.sql, 'view'));
+      }
+      for (const trg of plan.allTriggers) {
+        this.db.exec(ensureMainQualifiedCreateSql(trg.sql, 'trigger'));
+      }
+      for (const view of plan.tempViews) {
+        this.db.exec(ensureTempCreateSql(view.sql, 'view'));
+      }
+      for (const trg of plan.tempTriggers) {
+        this.db.exec(ensureTempCreateSql(trg.sql, 'trigger'));
+      }
+
+      // [R4-M1 / R4-M2 / R4-m1] 복원 직후 main·temp 카탈로그 원본 SQL 일치, 정상 뷰 컬럼명 대소문자 일치, 미등록 확장 에러 동등성 검증
+      this.verifyViewsAndTriggersAfterMigration(
+        'main',
+        plan.allViews,
+        plan.allTriggers,
+        preMainViewSnapshot,
+      );
+      this.verifyViewsAndTriggersAfterMigration(
+        'temp',
+        plan.tempViews,
+        plan.tempTriggers,
+        preTempViewSnapshot,
+      );
+
+      const postFkViolations = this.db.prepare('PRAGMA main.foreign_key_check').all();
+      if (postFkViolations.length > 0) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_FK_VIOLATION', `마이그레이션 후 PRAGMA foreign_key_check 위반(${postFkViolations.length}건)이 감지되었습니다.`);
+      }
+
+      const afterCount = this.queryScalarNumber(`SELECT COUNT(*) AS cnt FROM main."${escActualTable}"`);
+      if (afterCount !== beforeCount) {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_ROW_COUNT_MISMATCH', `마이그레이션 전후 행 수 불일치(before=${beforeCount}, after=${afterCount}).`);
+      }
+
+      if (this.inspectResearchGenomesSchema().state !== 'target') {
+        throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_TYPE_VERIFY_FAILED', 'research_genomes 목표 스키마 검증에 실패했습니다.');
+      }
+
+      this.db.exec('COMMIT');
+      this.preMigrationBackupPath = publishedBackupPath;
+    } catch (err) {
+      let rollbackSucceeded = false;
+      if (this.db.isTransaction) {
+        try {
+          this.db.exec('ROLLBACK');
+          rollbackSucceeded = true;
+        } catch { /* ignore */ }
+      } else {
+        rollbackSucceeded = true;
+      }
+      if (rollbackSucceeded && publishedBackupPath) {
+        try {
+          if (lstatSync(publishedBackupPath, { throwIfNoEntry: false })) unlinkSync(publishedBackupPath);
+        } catch { /* ignore */ }
+        publishedBackupPath = null;
+      }
+      throw err;
+    } finally {
+      if (stagedBackup) {
+        try {
+          if (lstatSync(stagedBackup.stagingFilePath, { throwIfNoEntry: false })) unlinkSync(stagedBackup.stagingFilePath);
+        } catch { /* ignore */ }
+        try {
+          if (lstatSync(stagedBackup.stagingDir, { throwIfNoEntry: false })) rmdirSync(stagedBackup.stagingDir);
+        } catch { /* ignore */ }
+      }
+      try {
+        this.db.exec(`PRAGMA foreign_keys = ${priorForeignKeysOn ? 'ON' : 'OFF'}`);
+      } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * 파일 기반 DB의 `DELETE → WAL` 저널 모드 전환 시 다중 프로세스 동시 기동 경합을 안전하게 흡수한다.
+   * - SQLite에서 `PRAGMA main.journal_mode = WAL`은 내부적으로 `SHARED` 읽기 잠금 획득 후 `RESERVED/EXCLUSIVE`
+   *   쓰기 잠금 업그레이드를 시도하므로, 타 프로세스가 `BEGIN IMMEDIATE`(`RESERVED` 잠금)를 쥐고 있는 찰나와 겹치면
+   *   데드락 회피 규칙에 따라 `busy_timeout = 5000ms` 대기 없이 즉시 `SQLITE_BUSY`(`errcode: 5`)를 반환할 수 있다.
+   * - 이를 해결하기 위해 단일 `this.db` 연결을 유지한 채(raw FD 오픈 `0`건 → POSIX `/proc/locks` 보존)
+   *   `budgetMs` 예산 내에서 `Atomics.wait` 지터 백오프로 재시도하고 완료 후 `busy_timeout = 5000`을 복원한다.
+   */
+  private ensureWalJournalMode(budgetMs = DEFAULT_SYNC_BUSY_TIMEOUT_MS): void {
+    if (this.researchDbPath === ':memory:') {
+      this.db.exec('PRAGMA main.journal_mode = WAL;');
+      return;
+    }
+
+    const sab = new Int32Array(new SharedArrayBuffer(4));
+    const deadlineMs = Date.now() + Math.max(0, Math.floor(budgetMs));
+    let backoffMs = 5;
+
+    try {
+      while (true) {
+        if (this.db.isTransaction) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_ACTIVE_TX',
+            '활성 트랜잭션 내부에서는 PRAGMA main.journal_mode = WAL 전환을 수행할 수 없습니다.',
+          );
+        }
+
+        const remainingBeforeAttempt = Math.max(1, deadlineMs - Date.now());
+        this.db.exec(
+          `PRAGMA busy_timeout = ${Math.min(DEFAULT_SYNC_BUSY_TIMEOUT_MS, remainingBeforeAttempt)};`,
+        );
+
+        try {
+          const modeRow = this.db.prepare('PRAGMA main.journal_mode = WAL').get() as
+            | { journal_mode?: unknown }
+            | undefined;
+          const appliedMode = toSqliteAsciiLower(String(modeRow?.journal_mode ?? ''));
+          if (appliedMode !== 'wal') {
+            throw new ResearchHttpError(
+              500,
+              'WAL_JOURNAL_MODE_FAILED',
+              `연구 DB WAL 저널 모드 전환에 실패했습니다(journal_mode=${String(modeRow?.journal_mode ?? '')}).`,
+            );
+          }
+          return;
+        } catch (err) {
+          const remainingAfterErr = deadlineMs - Date.now();
+          if (!isSqliteBusyError(err) || remainingAfterErr <= 0) {
+            throw err;
+          }
+          const jitter = Math.floor(Math.random() * 4);
+          const waitMs = Math.max(1, Math.min(remainingAfterErr, backoffMs + jitter));
+          Atomics.wait(sab, 0, 0, waitMs);
+          backoffMs = Math.min(50, backoffMs * 2);
+        }
+      }
+    } finally {
+      try {
+        this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_SYNC_BUSY_TIMEOUT_MS};`);
+      } catch {
+        // 연결 손상 시 원본 예외 보존
+      }
     }
   }
 
   private initSchema(): void {
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+    `);
+    this.migrateResearchGenomesPrimaryKeyIfNeeded();
+
+    this.ensureWalJournalMode(DEFAULT_SYNC_BUSY_TIMEOUT_MS);
+    this.db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
       PRAGMA recursive_triggers = ON;
-
-      CREATE TABLE IF NOT EXISTS research_runs (
-        id TEXT PRIMARY KEY,
-        idempotency_key TEXT UNIQUE,
-        request_hash TEXT NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('queued','running','paused','completed','cancelled','failed')),
-        revision INTEGER NOT NULL DEFAULT 1,
-        lease_owner TEXT,
-        lease_expires_at TEXT,
-        fencing_token INTEGER NOT NULL DEFAULT 0,
-        dataset_id TEXT NOT NULL,
-        dataset_kind TEXT NOT NULL,
-        dataset_sha TEXT,
-        seed TEXT NOT NULL,
-        mode TEXT NOT NULL CHECK(mode IN ('evolution','guardrail_induction','ablation')),
-        budget_preset TEXT NOT NULL CHECK(budget_preset IN ('quick','standard','deep')),
-        parent_genome_id TEXT,
-        config_json TEXT NOT NULL,
-        progress_json TEXT NOT NULL,
-        checkpoint_json TEXT,
-        summary_json TEXT,
-        error_code TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_runs_state ON research_runs(state, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS research_run_events (
-        run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
-        seq INTEGER NOT NULL,
-        event_type TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        UNIQUE(run_id, seq)
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_run_events_lookup ON research_run_events(run_id, seq ASC);
-
-      CREATE TABLE IF NOT EXISTS research_trials (
-        trial_id TEXT PRIMARY KEY,
-        run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
-        trial_key TEXT,
-        lineage_id TEXT NOT NULL,
-        genome_id TEXT NOT NULL,
-        parent_genome_id TEXT,
-        family TEXT NOT NULL,
-        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
-        status TEXT NOT NULL CHECK(status IN ('registered','scored','failed','cancelled')),
-        train_score REAL,
-        holdout_score REAL,
-        metric_vector_json TEXT,
-        hard_gates_passed INTEGER,
-        gate_failures_json TEXT,
-        genome_json TEXT,
-        trial_evidence_json TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_trials_run ON research_trials(run_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS research_genomes (
-        genome_id PRIMARY KEY,
-        parent_genome_id TEXT,
-        lineage_id TEXT NOT NULL,
-        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
-        family TEXT NOT NULL,
-        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
-        genome_json TEXT NOT NULL,
-        latest_metrics_json TEXT,
-        ablation_json TEXT,
-        guardrail_evidence_json TEXT,
-        wfo_json TEXT,
-        cpcv_json TEXT,
-        stress_json TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_genomes_lineage ON research_genomes(lineage_id, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS research_arena_sessions (
-        id TEXT PRIMARY KEY,
-        dataset_id TEXT NOT NULL,
-        dataset_kind TEXT NOT NULL,
-        dataset_sha TEXT NOT NULL,
-        speed_mode TEXT NOT NULL CHECK(speed_mode IN ('realtime','accelerated','batch')),
-        state TEXT NOT NULL CHECK(state IN ('ready','running','paused','completed','halted','cancelled')),
-        revision INTEGER NOT NULL DEFAULT 1,
-        tape_cursor INTEGER NOT NULL DEFAULT 0,
-        total_bars INTEGER NOT NULL,
-        halted_at_seq INTEGER,
-        final_ledger_hash TEXT,
-        genome_ids_json TEXT NOT NULL,
-        standings_json TEXT NOT NULL,
-        telemetry_json TEXT NOT NULL,
-        events_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS research_candidates (
-        id TEXT PRIMARY KEY,
-        run_id TEXT NOT NULL REFERENCES research_runs(id),
-        genome_id TEXT NOT NULL REFERENCES research_genomes(genome_id),
-        artifact_hash TEXT NOT NULL,
-        eligible INTEGER NOT NULL CHECK(eligible IN (0, 1)),
-        recommended_stage TEXT NOT NULL CHECK(recommended_stage IN ('research','arena','candidate','paper_probation')),
-        primary_reason TEXT,
-        reasons_json TEXT NOT NULL,
-        compatible_contract_dto_json TEXT,
-        evidence_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_research_candidates_run ON research_candidates(run_id, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS corporate_action_ledger_versions (
-        version INTEGER PRIMARY KEY AUTOINCREMENT,
-        events_sha256 TEXT NOT NULL CHECK (
-          length(events_sha256) = 64 AND
-          events_sha256 GLOB '[0-9a-f]*' AND
-          NOT (events_sha256 GLOB '*[^0-9a-f]*')
-        ),
-        rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
-        coverage_json TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('draft','verified','rejected')),
-        cross_check_report_json TEXT,
-        verified_at TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS corporate_action_events (
-        event_id TEXT PRIMARY KEY,
-        code TEXT NOT NULL CHECK (code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'),
-        event_type TEXT NOT NULL CHECK (
-          event_type IN (
-            'split',
-            'reverse_split',
-            'bonus_issue',
-            'rights_issue',
-            'stock_dividend',
-            'capital_reduction',
-            'merger',
-            'spinoff',
-            'cash_dividend'
-          )
-        ),
-        announce_date TEXT NOT NULL CHECK (
-          announce_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
-          date(announce_date) IS NOT NULL AND
-          date(announce_date) = announce_date
-        ),
-        ex_date TEXT NOT NULL CHECK (
-          ex_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
-          date(ex_date) IS NOT NULL AND
-          date(ex_date) = ex_date AND
-          announce_date <= ex_date
-        ),
-        ratio_num INTEGER NOT NULL CHECK (typeof(ratio_num) = 'integer' AND ratio_num > 0),
-        ratio_den INTEGER NOT NULL CHECK (typeof(ratio_den) = 'integer' AND ratio_den > 0),
-        ex_base_price REAL CHECK (ex_base_price IS NULL OR ex_base_price > 0),
-        prev_close_ref REAL CHECK (prev_close_ref IS NULL OR prev_close_ref > 0),
-        cash_amount REAL CHECK (cash_amount IS NULL OR cash_amount >= 0),
-        source_kind TEXT NOT NULL CHECK (source_kind IN ('dart','kind','ksd','manual')),
-        source_url TEXT NOT NULL CHECK (source_url GLOB 'https://*'),
-        source_doc_sha256 TEXT NOT NULL CHECK (
-          length(source_doc_sha256) = 64 AND
-          source_doc_sha256 GLOB '[0-9a-f]*' AND
-          NOT (source_doc_sha256 GLOB '*[^0-9a-f]*')
-        ),
-        rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
-        supersedes_event_id TEXT CHECK (
-          supersedes_event_id IS NULL OR supersedes_event_id <> event_id
-        ),
-        ledger_version INTEGER NOT NULL REFERENCES corporate_action_ledger_versions(version),
-        recorded_at TEXT NOT NULL,
-        UNIQUE(code, ex_date, event_type, source_doc_sha256)
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_corporate_action_events_code_ex
-      ON corporate_action_events(code, ex_date, event_id);
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_corporate_action_events_supersedes_unique
-      ON corporate_action_events(supersedes_event_id)
-      WHERE supersedes_event_id IS NOT NULL;
     `);
 
-    ensureCorporateActionAppendOnlyTriggers(this.db);
+    // 신규 빈 테이블 생성부터 append-only 트리거·보조 컬럼·인덱스 초기화까지 단일 BEGIN IMMEDIATE 트랜잭션으로 원자화(전 구간 main 스키마 명시)
+    this.inTransaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS main.research_runs (
+          id TEXT PRIMARY KEY,
+          idempotency_key TEXT UNIQUE,
+          request_hash TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('queued','running','paused','completed','cancelled','failed')),
+          revision INTEGER NOT NULL DEFAULT 1,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          fencing_token INTEGER NOT NULL DEFAULT 0,
+          dataset_id TEXT NOT NULL,
+          dataset_kind TEXT NOT NULL,
+          dataset_sha TEXT,
+          seed TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK(mode IN ('evolution','guardrail_induction','ablation')),
+          budget_preset TEXT NOT NULL CHECK(budget_preset IN ('quick','standard','deep')),
+          parent_genome_id TEXT,
+          config_json TEXT NOT NULL,
+          progress_json TEXT NOT NULL,
+          checkpoint_json TEXT,
+          summary_json TEXT,
+          error_code TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
 
-    const ensureColumn = (table: string, column: string, definition: string) => {
-      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: unknown }>;
-      if (!cols.some((c) => String(c.name) === column)) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-      }
-    };
-    ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
-    ensureColumn('research_trials', 'trial_key', 'TEXT');
-    ensureColumn('research_trials', 'genome_json', 'TEXT');
-    ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
-    this.db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_research_trials_run_trial_key
-      ON research_trials(run_id, trial_key)
-      WHERE trial_key IS NOT NULL;
-    `);
+        CREATE INDEX IF NOT EXISTS main.idx_research_runs_state ON research_runs(state, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS main.research_run_events (
+          run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+          seq INTEGER NOT NULL,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(run_id, seq)
+        );
+
+        CREATE INDEX IF NOT EXISTS main.idx_research_run_events_lookup ON research_run_events(run_id, seq ASC);
+
+        CREATE TABLE IF NOT EXISTS main.research_trials (
+          trial_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+          trial_key TEXT,
+          lineage_id TEXT NOT NULL,
+          genome_id TEXT NOT NULL,
+          parent_genome_id TEXT,
+          family TEXT NOT NULL,
+          unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+          status TEXT NOT NULL CHECK(status IN ('registered','scored','failed','cancelled')),
+          train_score REAL,
+          holdout_score REAL,
+          metric_vector_json TEXT,
+          hard_gates_passed INTEGER,
+          gate_failures_json TEXT,
+          genome_json TEXT,
+          trial_evidence_json TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS main.idx_research_trials_run ON research_trials(run_id, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS main.research_genomes (${RESEARCH_GENOMES_TARGET_COLUMNS_SQL});
+
+        CREATE INDEX IF NOT EXISTS main.idx_research_genomes_lineage ON research_genomes(lineage_id, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS main.research_arena_sessions (
+          id TEXT PRIMARY KEY,
+          dataset_id TEXT NOT NULL,
+          dataset_kind TEXT NOT NULL,
+          dataset_sha TEXT NOT NULL,
+          speed_mode TEXT NOT NULL CHECK(speed_mode IN ('realtime','accelerated','batch')),
+          state TEXT NOT NULL CHECK(state IN ('ready','running','paused','completed','halted','cancelled')),
+          revision INTEGER NOT NULL DEFAULT 1,
+          tape_cursor INTEGER NOT NULL DEFAULT 0,
+          total_bars INTEGER NOT NULL,
+          halted_at_seq INTEGER,
+          final_ledger_hash TEXT,
+          genome_ids_json TEXT NOT NULL,
+          standings_json TEXT NOT NULL,
+          telemetry_json TEXT NOT NULL,
+          events_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS main.research_candidates (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES research_runs(id),
+          genome_id TEXT NOT NULL REFERENCES research_genomes(genome_id),
+          artifact_hash TEXT NOT NULL,
+          eligible INTEGER NOT NULL CHECK(eligible IN (0, 1)),
+          recommended_stage TEXT NOT NULL CHECK(recommended_stage IN ('research','arena','candidate','paper_probation')),
+          primary_reason TEXT,
+          reasons_json TEXT NOT NULL,
+          compatible_contract_dto_json TEXT,
+          evidence_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS main.idx_research_candidates_run ON research_candidates(run_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS main.corporate_action_ledger_versions (
+          version INTEGER PRIMARY KEY AUTOINCREMENT,
+          events_sha256 TEXT NOT NULL CHECK (
+            length(events_sha256) = 64 AND
+            events_sha256 GLOB '[0-9a-f]*' AND
+            NOT (events_sha256 GLOB '*[^0-9a-f]*')
+          ),
+          rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
+          coverage_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('draft','verified','rejected')),
+          cross_check_report_json TEXT,
+          verified_at TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS main.corporate_action_events (
+          event_id TEXT PRIMARY KEY,
+          code TEXT NOT NULL CHECK (code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'),
+          event_type TEXT NOT NULL CHECK (
+            event_type IN (
+              'split',
+              'reverse_split',
+              'bonus_issue',
+              'rights_issue',
+              'stock_dividend',
+              'capital_reduction',
+              'merger',
+              'spinoff',
+              'cash_dividend'
+            )
+          ),
+          announce_date TEXT NOT NULL CHECK (
+            announce_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
+            date(announce_date) IS NOT NULL AND
+            date(announce_date) = announce_date
+          ),
+          ex_date TEXT NOT NULL CHECK (
+            ex_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND
+            date(ex_date) IS NOT NULL AND
+            date(ex_date) = ex_date AND
+            announce_date <= ex_date
+          ),
+          ratio_num INTEGER NOT NULL CHECK (typeof(ratio_num) = 'integer' AND ratio_num > 0),
+          ratio_den INTEGER NOT NULL CHECK (typeof(ratio_den) = 'integer' AND ratio_den > 0),
+          ex_base_price REAL CHECK (ex_base_price IS NULL OR ex_base_price > 0),
+          prev_close_ref REAL CHECK (prev_close_ref IS NULL OR prev_close_ref > 0),
+          cash_amount REAL CHECK (cash_amount IS NULL OR cash_amount >= 0),
+          source_kind TEXT NOT NULL CHECK (source_kind IN ('dart','kind','ksd','manual')),
+          source_url TEXT NOT NULL CHECK (source_url GLOB 'https://*'),
+          source_doc_sha256 TEXT NOT NULL CHECK (
+            length(source_doc_sha256) = 64 AND
+            source_doc_sha256 GLOB '[0-9a-f]*' AND
+            NOT (source_doc_sha256 GLOB '*[^0-9a-f]*')
+          ),
+          rule_version TEXT NOT NULL CHECK (length(rule_version) >= 1 AND length(rule_version) <= 64),
+          supersedes_event_id TEXT CHECK (
+            supersedes_event_id IS NULL OR supersedes_event_id <> event_id
+          ),
+          ledger_version INTEGER NOT NULL REFERENCES corporate_action_ledger_versions(version),
+          recorded_at TEXT NOT NULL,
+          UNIQUE(code, ex_date, event_type, source_doc_sha256)
+        );
+
+        CREATE INDEX IF NOT EXISTS main.idx_corporate_action_events_code_ex
+        ON corporate_action_events(code, ex_date, event_id);
+
+        CREATE UNIQUE INDEX IF NOT EXISTS main.idx_corporate_action_events_supersedes_unique
+        ON corporate_action_events(supersedes_event_id)
+        WHERE supersedes_event_id IS NOT NULL;
+      `);
+
+      ensureCorporateActionAppendOnlyTriggers(this.db);
+
+      const ensureColumn = (table: string, column: string, definition: string) => {
+        const cols = this.db.prepare(`PRAGMA main.table_info(${table})`).all() as Array<{ name: unknown }>;
+        if (!cols.some((c) => toSqliteAsciiLower(String(c.name ?? '')) === toSqliteAsciiLower(column))) {
+          this.db.exec(`ALTER TABLE main.${table} ADD COLUMN ${column} ${definition}`);
+        }
+      };
+      ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
+      ensureColumn('research_trials', 'trial_key', 'TEXT');
+      ensureColumn('research_trials', 'genome_json', 'TEXT');
+      ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
+      this.db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS main.idx_research_trials_run_trial_key
+        ON research_trials(run_id, trial_key)
+        WHERE trial_key IS NOT NULL;
+      `);
+    });
   }
 
   /**
@@ -1867,7 +4092,7 @@ export class ResearchStore {
 
     const now = new Date().toISOString();
     const stmt = this.db.prepare(`
-      INSERT OR IGNORE INTO research_genomes (
+      INSERT OR IGNORE INTO main.research_genomes (
         genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
         genome_json, latest_metrics_json, ablation_json, guardrail_evidence_json,
         wfo_json, cpcv_json, stress_json, created_at, updated_at
@@ -1934,7 +4159,7 @@ export class ResearchStore {
       const activeRows = this.db
         .prepare(
           `SELECT id, state, revision, lease_owner, lease_expires_at, updated_at
-           FROM research_runs
+           FROM main.research_runs
            WHERE state IN ('running', 'queued')`,
         )
         .all() as Array<{
@@ -1985,7 +4210,7 @@ export class ResearchStore {
 
         const updateRes = this.db
           .prepare(
-            `UPDATE research_runs
+            `UPDATE main.research_runs
              SET state = 'failed',
                  error_code = 'INTERRUPTED_REQUIRES_VERIFY',
                  lease_owner = NULL,
@@ -2005,7 +4230,7 @@ export class ResearchStore {
 
         this.db
           .prepare(
-            `UPDATE research_trials
+            `UPDATE main.research_trials
              SET status = 'failed', gate_failures_json = ?
              WHERE run_id = ? AND status = 'registered'`,
           )
@@ -2063,12 +4288,12 @@ export class ResearchStore {
     now = new Date(this.nowFn()).toISOString(),
   ): ResearchRunEventRecord {
     const seqRow = this.db
-      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM research_run_events WHERE run_id = ?')
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM main.research_run_events WHERE run_id = ?')
       .get(runId) as { max_seq: unknown } | undefined;
     const nextSeq = Number(seqRow?.max_seq ?? 0) + 1;
     this.db
       .prepare(
-        `INSERT INTO research_run_events (run_id, seq, event_type, payload_json, created_at)
+        `INSERT INTO main.research_run_events (run_id, seq, event_type, payload_json, created_at)
          VALUES (?, ?, ?, ?, ?)`,
       )
       .run(runId, nextSeq, eventType, JSON.stringify(payload), now);
@@ -2113,22 +4338,25 @@ export class ResearchStore {
   }
 
   private mapGenomeRow(row: Record<string, unknown>): ResearchGenomeRecord {
+    const parentRaw = pickGenomeRowField(row, 'parent_genome_id');
     return {
-      genomeId: String(row.genome_id),
-      parentGenomeId: row.parent_genome_id === null ? null : String(row.parent_genome_id),
-      lineageId: String(row.lineage_id),
-      stage: String(row.stage) as PromotionStage,
-      family: String(row.family) as StrategyFamily,
-      unconstrained: Number(row.unconstrained) === 1,
-      genome: JSON.parse(String(row.genome_json)) as StrategyGenomeV1,
-      latestMetrics: parseJsonOrNull<EvaluationResult>(row.latest_metrics_json),
-      ablation: parseJsonOrNull<AblationReport>(row.ablation_json),
-      guardrailEvidence: parseJsonOrNull<GuardrailEvidence[]>(row.guardrail_evidence_json),
-      wfo: parseJsonOrNull<WalkForwardReport>(row.wfo_json),
-      cpcv: parseJsonOrNull<CpcvDiagnosticReport>(row.cpcv_json),
-      stress: parseJsonOrNull<StressMatrixSummary>(row.stress_json),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
+      genomeId: String(pickGenomeRowField(row, 'genome_id')),
+      parentGenomeId: parentRaw === null || parentRaw === undefined ? null : String(parentRaw),
+      lineageId: String(pickGenomeRowField(row, 'lineage_id')),
+      stage: String(pickGenomeRowField(row, 'stage')) as PromotionStage,
+      family: String(pickGenomeRowField(row, 'family')) as StrategyFamily,
+      unconstrained: Number(pickGenomeRowField(row, 'unconstrained')) === 1,
+      genome: JSON.parse(String(pickGenomeRowField(row, 'genome_json'))) as StrategyGenomeV1,
+      latestMetrics: parseJsonOrNull<EvaluationResult>(pickGenomeRowField(row, 'latest_metrics_json')),
+      ablation: parseStoredAblationRecord(pickGenomeRowField(row, 'ablation_json')),
+      guardrailEvidence: parseStoredGuardrailEvidenceOrNull(
+        pickGenomeRowField(row, 'guardrail_evidence_json'),
+      ),
+      wfo: parseJsonOrNull<WalkForwardReport>(pickGenomeRowField(row, 'wfo_json')),
+      cpcv: parseJsonOrNull<CpcvDiagnosticReport>(pickGenomeRowField(row, 'cpcv_json')),
+      stress: parseJsonOrNull<StressMatrixSummary>(pickGenomeRowField(row, 'stress_json')),
+      createdAt: String(pickGenomeRowField(row, 'created_at')),
+      updatedAt: String(pickGenomeRowField(row, 'updated_at')),
     };
   }
 
@@ -3441,11 +5669,237 @@ export class ResearchStore {
     return this.getGenome(genome.id)!;
   }
 
+  /**
+   * 단일 `this.db` 연결을 재사용하여(별도 FD 재오픈 0건 — POSIX `fcntl` 잠금 보존):
+   * 1) 파일 DB의 `lstatSync` 존재·비심볼릭·`dev`/`ino`·물리 격리 검증,
+   * 2) `PRAGMA busy_timeout = 0` 즉시 try-lock `BEGIN IMMEDIATE` 및 `finally` 원복,
+   * 3) 잠금 경합(`SQLITE_BUSY`/`SQLITE_LOCKED`) 시 이벤트 루프를 블로킹하지 않는
+   *    abortable async 지수 백오프 재시도(예산 소진 시 `503 DB_BUSY` + `Retry-After`,
+   *    `signal` 또는 `store.close()` 시 `503 SERVICE_CLOSING` 즉시 중단)
+   * 를 수행한다.
+   */
+  private async runVerifiedImmediateWriteTx<T>(params: {
+    expectedIdentity?: DbFileIdentity | null;
+    retry?: AsyncDbWriteRetryOptions;
+    signal?: AbortSignal;
+    execute: () => { commit: boolean; value: T };
+  }): Promise<T> {
+    const isFileDb = this.researchDbPath !== ':memory:';
+    const effectiveExpectedIdentity =
+      params.expectedIdentity !== undefined ? params.expectedIdentity : this.dbIdentity;
+
+    const retryBudgetMs = Math.max(
+      0,
+      Math.floor(params.retry?.retryBudgetMs ?? DEFAULT_DB_BUSY_RETRY_BUDGET_MS),
+    );
+    const initialBackoffMs = Math.max(
+      1,
+      Math.floor(params.retry?.initialBackoffMs ?? DEFAULT_DB_BUSY_INITIAL_BACKOFF_MS),
+    );
+    const maxBackoffMs = Math.max(
+      initialBackoffMs,
+      Math.floor(params.retry?.maxBackoffMs ?? DEFAULT_DB_BUSY_MAX_BACKOFF_MS),
+    );
+    const retryAfterSec = Math.max(
+      1,
+      Math.floor(params.retry?.retryAfterSec ?? DEFAULT_DB_BUSY_RETRY_AFTER_SEC),
+    );
+
+    const deadlineMs = Date.now() + retryBudgetMs;
+    let backoffMs = initialBackoffMs;
+
+    const throwIfClosedOrAborted = (): void => {
+      if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+        throw new ResearchHttpError(
+          503,
+          'SERVICE_CLOSING',
+          '연구 서비스가 종료 중이어서 DB 쓰기를 중단했습니다.',
+        );
+      }
+    };
+
+    while (true) {
+      throwIfClosedOrAborted();
+
+      let verified: DbFileIdentity | null = null;
+      if (isFileDb) {
+        verified = verifyDbFileForWrite({
+          absPath: this.researchDbPath,
+          workspaceDbPath: this.workspaceDbPath,
+          expectedIdentity: effectiveExpectedIdentity,
+        });
+      }
+
+      throwIfClosedOrAborted();
+
+      const prevBusyTimeoutRow = this.db.prepare('PRAGMA busy_timeout').get() as
+        | { timeout?: unknown }
+        | undefined;
+      const prevBusyTimeout =
+        typeof prevBusyTimeoutRow?.timeout === 'number' &&
+        Number.isFinite(prevBusyTimeoutRow.timeout) &&
+        prevBusyTimeoutRow.timeout >= 0
+          ? Math.floor(prevBusyTimeoutRow.timeout)
+          : DEFAULT_SYNC_BUSY_TIMEOUT_MS;
+
+      let retryWaitMs: number | null = null;
+      let txStarted = false;
+      try {
+        this.db.exec('PRAGMA busy_timeout = 0;');
+        this.db.exec('PRAGMA foreign_keys = ON;');
+        throwIfClosedOrAborted();
+
+        if (this.inTx) {
+          throw new ResearchHttpError(
+            503,
+            'DB_BUSY',
+            '연구 DB 단일 연결이 이미 트랜잭션을 수행 중입니다. 잠시 후 다시 시도하세요.',
+            { retryAfterSec },
+          );
+        }
+
+        this.db.exec('BEGIN IMMEDIATE;');
+        txStarted = true;
+        this.inTx = true;
+
+        throwIfClosedOrAborted();
+        if (isFileDb && verified !== null) {
+          assertPathMatchesVerifiedIdentity(this.researchDbPath, verified, this.workspaceDbPath);
+        }
+
+        const outcome = params.execute();
+        throwIfClosedOrAborted();
+        if (outcome.commit) {
+          this.db.exec('COMMIT;');
+        } else {
+          this.db.exec('ROLLBACK;');
+        }
+        txStarted = false;
+        this.inTx = false;
+        return outcome.value;
+      } catch (err) {
+        if (txStarted) {
+          try {
+            if (!this.closed) {
+              this.db.exec('ROLLBACK;');
+            }
+          } catch {
+            // 롤백 중 이중 예외 무시
+          }
+          txStarted = false;
+          this.inTx = false;
+        }
+
+        if (isSqliteBusyError(err)) {
+          throwIfClosedOrAborted();
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            throw new ResearchHttpError(
+              503,
+              'DB_BUSY',
+              '연구 DB 쓰기 잠금 경합이 지속되어 저장에 실패했습니다. 잠시 후 다시 시도하세요.',
+              { retryAfterSec },
+            );
+          }
+          const jitterMax = Math.min(10, Math.max(2, Math.floor(backoffMs * 0.25)));
+          const jitter = Math.floor(Math.random() * jitterMax);
+          retryWaitMs = Math.min(remainingMs, backoffMs + jitter);
+          backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+        } else {
+          throw err;
+        }
+      } finally {
+        if (!this.closed) {
+          try {
+            this.db.exec(`PRAGMA busy_timeout = ${prevBusyTimeout};`);
+          } catch {
+            // 원복 예외 무시
+          }
+        }
+      }
+
+      if (retryWaitMs !== null) {
+        await sleepAbortable(retryWaitMs, params.signal, this.closeController.signal);
+      }
+    }
+  }
+
   saveGenomeAblation(genomeId: string, ablation: AblationReport): void {
+    const serializedAblation = serializeValidatedAblationInput(ablation);
     const now = new Date().toISOString();
     this.db
-      .prepare('UPDATE research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?')
-      .run(JSON.stringify(ablation), now, genomeId);
+      .prepare('UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?')
+      .run(serializedAblation, now, genomeId);
+  }
+
+  /**
+   * 단일 연결(`this.db`)에서 비차단 async 재시도(`PRAGMA busy_timeout = 0`) +
+   * 파일 식별자(`dev`/`ino`)·심볼릭 링크 검증 하에
+   * `BEGIN IMMEDIATE` 내 `WHERE genome_id = ? AND ablation_json IS NULL` 원자적 CAS UPDATE를 수행한다.
+   */
+  async saveGenomeAblationAtomicCas(params: {
+    genomeId: string;
+    ablation: AblationReport;
+    expectedIdentity?: DbFileIdentity | null;
+    retry?: AsyncDbWriteRetryOptions;
+    signal?: AbortSignal;
+    beforeCommitHook?: (genomeId: string) => void | Promise<void>;
+  }): Promise<AtomicAblationCasResult> {
+    // busy_timeout 변경·beforeCommitHook·트랜잭션 진입 이전에 순수 객체 검증 및 단일 직렬화 수행
+    // (순환 참조·BigInt·throwing toJSON -> 400 INVALID_INPUT 균일 래핑 및 stateful toJSON TOCTOU 원천 차단)
+    const serializedAblation = serializeValidatedAblationInput(params.ablation);
+
+    if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+      return { persisted: false, existingAblation: null };
+    }
+
+    if (params.beforeCommitHook) {
+      await params.beforeCommitHook(params.genomeId);
+    }
+
+    if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+      return { persisted: false, existingAblation: null };
+    }
+
+    return this.runVerifiedImmediateWriteTx<AtomicAblationCasResult>({
+      expectedIdentity: params.expectedIdentity,
+      retry: params.retry,
+      signal: params.signal,
+      execute: () => {
+        if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+          return {
+            commit: false,
+            value: { persisted: false, existingAblation: null },
+          };
+        }
+        const now = new Date().toISOString();
+        const updateResult = this.db
+          .prepare(
+            'UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ? AND ablation_json IS NULL',
+          )
+          .run(serializedAblation, now, params.genomeId);
+
+        if (Number(updateResult.changes ?? 0) === 1) {
+          return {
+            commit: true,
+            value: { persisted: true, existingAblation: null },
+          };
+        }
+
+        const existingRow = this.db
+          .prepare(
+            'SELECT ablation_json AS ablation_json FROM main.research_genomes WHERE genome_id = ?',
+          )
+          .get(params.genomeId) as { ablation_json?: unknown } | undefined;
+        return {
+          commit: false,
+          value: {
+            persisted: false,
+            existingAblation: parseStoredAblationRecord(existingRow?.ablation_json),
+          },
+        };
+      },
+    });
   }
 
   getGenome(genomeId: string): ResearchGenomeRecord | null {
@@ -3629,13 +6083,7 @@ export class ResearchStore {
     return rows.map((r) => this.mapArenaRow(r));
   }
 
-  /**
-   * 불변 승격 후보(Candidate) 레코드를 생성한다.
-   */
-  insertCandidate(candidate: ResearchCandidateRecord): ResearchCandidateRecord {
-    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(candidate.recommendedStage)) {
-      throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 추천 승격 단계입니다.');
-    }
+  private insertCandidateRow(candidate: ResearchCandidateRecord): ResearchCandidateRecord {
     this.db
       .prepare(
         `INSERT INTO research_candidates (
@@ -3657,6 +6105,54 @@ export class ResearchStore {
         candidate.createdAt,
       );
     return this.getCandidate(candidate.id)!;
+  }
+
+  /**
+   * 불변 승격 후보(Candidate) 레코드를 생성한다.
+   */
+  insertCandidate(candidate: ResearchCandidateRecord): ResearchCandidateRecord {
+    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(candidate.recommendedStage)) {
+      throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 추천 승격 단계입니다.');
+    }
+    return this.insertCandidateRow(candidate);
+  }
+
+  /**
+   * 단일 연결(`this.db`)의 `BEGIN IMMEDIATE` 쓰기 잠금 하에서 위험 정지 재검사·
+   * 최신 누적 시행 수(`totalTrials`) 일치 검증·Candidate INSERT를 원자적으로 결합한다.
+   */
+  async insertCandidateIfTrialsMatch(params: {
+    candidate: ResearchCandidateRecord;
+    nBudget: number;
+    expectedEffectiveNCumulative: number;
+    assertNotHalted?: () => void;
+    expectedIdentity?: DbFileIdentity | null;
+    retry?: AsyncDbWriteRetryOptions;
+    signal?: AbortSignal;
+  }): Promise<AtomicCandidateInsertResult> {
+    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(params.candidate.recommendedStage)) {
+      throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 추천 승격 단계입니다.');
+    }
+    return this.runVerifiedImmediateWriteTx<AtomicCandidateInsertResult>({
+      expectedIdentity: params.expectedIdentity,
+      retry: params.retry,
+      signal: params.signal,
+      execute: () => {
+        params.assertNotHalted?.();
+        const lockedTotalTrials = this.countCumulativeTrials();
+        if (Math.max(params.nBudget, lockedTotalTrials) !== params.expectedEffectiveNCumulative) {
+          return {
+            commit: false,
+            value: { kind: 'drift', lockedTotalTrials },
+          };
+        }
+        const inserted = this.insertCandidateRow(params.candidate);
+        return {
+          commit: true,
+          value: { kind: 'committed', candidate: inserted },
+        };
+      },
+    });
   }
 
   getCandidate(candidateId: string): ResearchCandidateRecord | null {
@@ -3992,6 +6488,25 @@ export class ResearchStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.closeController.abort();
     this.db.close();
+  }
+}
+
+/**
+ * 테스트 계측 전용 `ResearchStore` 생성 헬퍼.
+ * 프로덕션 코드에서는 `new ResearchStore(options)`를 사용하고, `DatabaseSync` 레벨
+ * `setAuthorizer`·`PRAGMA`·임시 객체 주입이 필요한 단위 테스트에서만 본 헬퍼를 사용한다.
+ */
+export function createResearchStoreForTesting(
+  options: ResearchStoreOptions,
+  hooks: ResearchStoreTestHooks = {},
+): ResearchStore {
+  const scopedOptions: ResearchStoreOptions = { ...options };
+  PENDING_RESEARCH_STORE_TEST_HOOKS.set(scopedOptions, hooks);
+  try {
+    return new ResearchStore(scopedOptions);
+  } finally {
+    PENDING_RESEARCH_STORE_TEST_HOOKS.delete(scopedOptions);
   }
 }

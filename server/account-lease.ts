@@ -221,6 +221,18 @@ export function isTestRunnerEnvironment(
 }
 
 /**
+ * 프로덕션 호스트 전역 상태 루트 디렉터리(`${XDG_STATE_HOME || ~/.local/state}/gon-stock03`)를 도출한다.
+ */
+export function resolveHostStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  const xdgState = env.XDG_STATE_HOME?.trim();
+  const baseStateHome =
+    xdgState && xdgState.length > 0
+      ? resolve(xdgState)
+      : join(env.HOME?.trim() ? resolve(env.HOME.trim()) : homedir(), '.local', 'state');
+  return join(baseStateHome, 'gon-stock03');
+}
+
+/**
  * 프로덕션 호스트 전역 계좌 Lease 디렉터리(`${XDG_STATE_HOME || ~/.local/state}/gon-stock03/account-leases`)를 도출한다.
  * - `STOCK_ACCOUNT_LEASE_DIR` 환경변수가 지정되면 최우선 적용한다.
  * - 테스트 러너 실행(`NODE_ENV=test`, `NODE_TEST_CONTEXT`, `PLAYWRIGHT_TEST`, `E2E_WORKERS`, `--test` 플래그 등)에서만
@@ -249,14 +261,8 @@ export function resolveDefaultAccountLeaseDir(
     return { leaseDir: `${resolve(dbPath)}.account-leases`, ephemeral: false };
   }
 
-  const xdgState = env.XDG_STATE_HOME?.trim();
-  const baseStateHome =
-    xdgState && xdgState.length > 0
-      ? resolve(xdgState)
-      : join(env.HOME?.trim() ? resolve(env.HOME.trim()) : homedir(), '.local', 'state');
-
   return {
-    leaseDir: join(baseStateHome, 'gon-stock03', 'account-leases'),
+    leaseDir: join(resolveHostStateDir(env), 'account-leases'),
     ephemeral: false,
   };
 }
@@ -2011,24 +2017,26 @@ export class AccountLeaseManager {
     preservedLiveLeaseInstances.delete(this.instanceId);
 
     if (this.db) {
-      try {
-        const db = this.db;
-        let cleanupPlan: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
-          null;
-        this.runImmediateTx(db, () => {
-          cleanupPlan = this.preparePendingLeaseCleanupInTx(db);
-          db.prepare(
-            'DELETE FROM account_leases WHERE pid = ? AND instance_id = ? AND inflight_order_count <= 0',
-          ).run(
-            this.pid,
-            this.instanceId,
-          );
-        });
-        if (cleanupPlan) {
-          this.applyCommittedLeaseCleanup(cleanupPlan);
+      if (ownedToCleanup.size > 0 || this.hasPendingCleanupWork()) {
+        try {
+          const db = this.db;
+          let cleanupPlan: ReturnType<AccountLeaseManager['preparePendingLeaseCleanupInTx']> | null =
+            null;
+          this.runImmediateTx(db, () => {
+            cleanupPlan = this.preparePendingLeaseCleanupInTx(db);
+            db.prepare(
+              'DELETE FROM account_leases WHERE pid = ? AND instance_id = ? AND inflight_order_count <= 0',
+            ).run(
+              this.pid,
+              this.instanceId,
+            );
+          });
+          if (cleanupPlan) {
+            this.applyCommittedLeaseCleanup(cleanupPlan);
+          }
+        } catch {
+          // 종료 정리 중 잠금/트리거 예외 시 pending 항목과 DB 핸들·재시도 타이머를 유지해 후속 완결 보장(R13 Major 2)
         }
-      } catch {
-        // 종료 정리 중 잠금/트리거 예외 시 pending 항목과 DB 핸들·재시도 타이머를 유지해 후속 완결 보장(R13 Major 2)
       }
       if (this.hasPendingCleanupWork()) {
         this.cleanupPendingOnClose = true;

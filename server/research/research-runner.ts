@@ -5,8 +5,6 @@
  *   주입하여 호스트 비밀값·브로커 자격증명·DB 핸들 노출과 메모리 폭주를 원천 차단한다.
  * - 모든 `worker.terminate()` 및 타임아웃 비동기 정리를 `terminatingPromises`로 추적해 `dispose()`가 전수 `await`한다.
  */
-import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { Worker, type WorkerOptions } from 'node:worker_threads';
 import {
   loadResearchDatasetById,
@@ -33,55 +31,28 @@ import {
   type ResearchRunMode,
   type ResearchRunRecord,
 } from './types.ts';
+import {
+  WORKER_RESOURCE_LIMITS,
+  buildIsolatedWorkerOptions,
+  resolveResearchWorkerScriptUrl,
+} from './worker-options.ts';
 
-export { QUEUED_ORPHAN_GRACE_MS };
+export {
+  QUEUED_ORPHAN_GRACE_MS,
+  WORKER_RESOURCE_LIMITS,
+  buildIsolatedWorkerOptions,
+  resolveResearchWorkerScriptUrl,
+};
 
 const DEFAULT_RUN_TIMEOUT_MS = 60_000;
 const DEFAULT_LEASE_MS = 60_000;
-
-export const WORKER_RESOURCE_LIMITS = {
-  maxOldGenerationSizeMb: 512,
-  maxYoungGenerationSizeMb: 64,
-} as const;
-
-/**
- * 호스트 환경변수를 일절 상속하지 않는 격리 워커 생성 옵션을 구성한다.
- */
-export function buildIsolatedWorkerOptions(
-  nodeEnv: string,
-  initData: WorkerInitData,
-): WorkerOptions {
-  const safeNodeEnv =
-    typeof nodeEnv === 'string' && nodeEnv.trim().length > 0 ? nodeEnv.trim() : 'production';
-  return {
-    env: { NODE_ENV: safeNodeEnv },
-    execArgv: ['--no-warnings'],
-    resourceLimits: {
-      maxOldGenerationSizeMb: WORKER_RESOURCE_LIMITS.maxOldGenerationSizeMb,
-      maxYoungGenerationSizeMb: WORKER_RESOURCE_LIMITS.maxYoungGenerationSizeMb,
-    },
-    workerData: initData,
-  };
-}
 
 /**
  * 현재 모듈 위치 기준으로 컴파일 산출물(`research-worker.js`) 우선,
  * 없으면 TypeScript 원본(`research-worker.ts`) URL을 반환한다.
  */
 export function resolveWorkerScriptUrl(): URL {
-  const jsUrl = new URL('./research-worker.js', import.meta.url);
-  if (existsSync(fileURLToPath(jsUrl))) {
-    return jsUrl;
-  }
-  const tsUrl = new URL('./research-worker.ts', import.meta.url);
-  if (existsSync(fileURLToPath(tsUrl))) {
-    return tsUrl;
-  }
-  throw new ResearchHttpError(
-    500,
-    'WORKER_SCRIPT_MISSING',
-    'research-worker 실행 스크립트를 찾을 수 없습니다.',
-  );
+  return resolveResearchWorkerScriptUrl('research-worker');
 }
 
 export interface ResearchRunnerOptions {

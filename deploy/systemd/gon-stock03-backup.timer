@@ -1,5 +1,5 @@
-# /etc/systemd/system/gon-stock03-backup.timer
-# 평일 정규장 마감 이후(16:10 KST) SQLite 온라인 백업 실행 타이머
+# ~/.config/systemd/user/gon-stock03-backup.timer
+# 평일 정규장 마감 이후(16:10 KST) SQLite 온라인 백업 및 복원 리허설 실행 타이머 (비루트 systemd --user)
 
 [Unit]
 Description=Weekday Post-Close SQLite Backup Timer for GON Stock03 (16:10 KST)

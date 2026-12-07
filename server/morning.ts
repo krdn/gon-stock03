@@ -4,6 +4,7 @@ import {
   AFTER_OPEN_BLOCK_REASON,
   APPROVAL_BLOCK_TEXT,
   MISSING_BALANCE_BLOCK_REASON,
+  matchesDisclosureItem,
   type MorningCandidate,
   type MorningItem,
   type MorningReport,
@@ -153,7 +154,7 @@ export function buildMorning(
   }
   candidates.sort((a, b) => b.relativeVolume - a.relativeVolume || a.code.localeCompare(b.code));
   const materialNews = (p: MorningCandidate) =>
-    news.filter((n) => n.title.includes(p.name) && Date.parse(n.publishedAt) <= cutoff);
+    news.filter((n) => matchesDisclosureItem(n, p) && Date.parse(n.publishedAt) <= cutoff);
   const riskDisclosure = (p: MorningCandidate) =>
     materialNews(p).some((n) => /거래정지|상장폐지|감사의견거절|회생절차/.test(n.title));
   const weakerMarket = indicators.some(
@@ -233,8 +234,8 @@ export function buildMorning(
       .filter((n) => Date.parse(n.publishedAt) <= cutoff)
       .sort(
         (a, b) =>
-          Number(picks.some((p) => b.title.includes(p.name))) -
-          Number(picks.some((p) => a.title.includes(p.name))),
+          Number(picks.some((p) => matchesDisclosureItem(b, p))) -
+          Number(picks.some((p) => matchesDisclosureItem(a, p))),
       ),
     gaps: warnings,
     approvalBlocked: approvalBlockReasons.length > 0,

@@ -29,13 +29,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
 import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
-import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrder } from './engine.ts';
+import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrderWithMeta, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
-import { PaperBroker, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
-import type { StateSnapshot } from '../shared/model.ts';
+import { PaperBroker, PaperLocalRejectedError, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
+import type { Order, StateSnapshot } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
 import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts';
@@ -64,6 +64,22 @@ const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
 const UNSENT_ORDER_SUFFIX = '주문은 KIS로 전송되지 않았습니다.';
 const UNKNOWN_DISPATCH_SUFFIX = '전송 여부 미확인 — 모의 매매 화면에서 원장을 대조하세요.';
 
+const SAFE_RISK_HOOK_ERROR_KINDS: ReadonlySet<string> = new Set([
+  'Error',
+  'TypeError',
+  'RangeError',
+  'SyntaxError',
+  'URIError',
+  'EvalError',
+  'ReferenceError',
+  'AggregateError',
+  'AbortError',
+  'SqliteError',
+  'TimeoutError',
+]);
+const SAFE_RISK_HOOK_ERROR_CODE_RE = /^(ERR_[A-Z0-9_]{1,32}|SQLITE_[A-Z0-9_]{1,32})$/;
+type RiskHookFailureMode = 'sync_throw' | 'then_getter_throw' | 'then_call_throw' | 'async_reject';
+
 /**
  * `POST /api/kis/order` 차단 시 기록할 `KIS 주문 요청 차단` 이벤트 상세 사유를 생성한다.
  * - `"주문은 KIS로 전송되지 않았습니다."` 표기는 구조적으로 전송 이전임이 확실한 경우
@@ -87,8 +103,11 @@ export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): strin
   }
 
   // 1-b) 구조적 전송 이전 확정: 단일 호스트 계좌 배타 Lease 충돌 또는 전송 직전 소유권 상실(409)
-  if (error instanceof AccountLeaseConflictError || error instanceof AccountLeaseLostError) {
-    return kis.redactSensitive(`계좌 배타 점유 차단(${cleanText(error.message)}). ${UNSENT_ORDER_SUFFIX}`);
+  if (error instanceof AccountLeaseLostError) {
+    return `계좌 배타 점유 차단(전송 직전 계좌 점유 소유권 변경). ${UNSENT_ORDER_SUFFIX}`;
+  }
+  if (error instanceof AccountLeaseConflictError) {
+    return `계좌 배타 점유 차단(다른 실행기가 동일 계좌를 점유 중). ${UNSENT_ORDER_SUFFIX}`;
   }
   // 2) 주문/정정취소 전송 엔드포인트 오류: 절대 미전송 단정 금지
   const isOrderDispatchEndpoint = (endpoint?: string): boolean =>
@@ -131,33 +150,35 @@ export function formatKisOrderBlockDetail(error: unknown, kis: KisClient): strin
       if (error.code) parts.push(error.code);
       return kis.redactSensitive(`${stageLabel} 실패(${parts.join(', ')})로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`);
     }
-    const isInternalRuntimeError =
-      error instanceof TypeError ||
-      error instanceof RangeError ||
-      error instanceof ReferenceError ||
-      error instanceof SyntaxError;
-    const reason = error instanceof Error && !isInternalRuntimeError ? cleanText(error.message) : '';
-    const suffix = reason ? `(${reason})` : '';
-    return kis.redactSensitive(`${stageLabel} 실패${suffix}로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`);
+    return `${stageLabel} 실패로 주문이 차단되었습니다. ${UNSENT_ORDER_SUFFIX}`;
   }
 
-  // 4) 구조적 전송 이전 확정: KisNotSent (로컬 승인·위험 한도·시세·원장 검증 차단)
-  if (error instanceof KisNotSent) {
+  // 4) 구조적 전송 이전 확정: PaperLocalRejectedError(reason='local-validation') 및 KisNotSent
+  //    내부 경로·원시 예외 문자열이 클라이언트로 노출되지 않도록 정적 공개 분류 문구만 반환한다(m2).
+  if (error instanceof PaperLocalRejectedError || error instanceof KisNotSent) {
     const rawReason = cleanText(error.message);
     if (!rawReason) {
       return `사전 검증 차단으로 주문이 거부되었습니다. ${UNSENT_ORDER_SUFFIX}`;
     }
-    const category =
-      /긴급정지|신규 주문 정지|손실 한도|주문 한도|투자 한도|수량.*한도|위험 설정/.test(rawReason)
-        ? '위험 한도 차단'
-        : /승인|계약|시간창|특별 개장일|달력 스냅샷/.test(rawReason)
-          ? '승인·실행 조건 차단'
-          : /시세|거래정지|가격 제한|호가|지연|신선도/.test(rawReason)
-            ? '시세·종목 검증 차단'
-            : /응답 불명|원장|기록 한도|미체결|중복|동일 요청 ID|보유 수량|매수 가능|매도 가능|현금 여유/.test(rawReason)
-              ? '원장·잔고 검증 차단'
-              : '사전 검증 차단';
-    return kis.redactSensitive(`${category}(${rawReason}). ${UNSENT_ORDER_SUFFIX}`);
+    if (!(error instanceof PaperLocalRejectedError) && error.kind === 'rate-limit') {
+      return `호출 대기열 차단(KIS 요청 대기 상한 초과). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/수동 주문 한도/.test(rawReason)) {
+      return `위험 한도 차단(KIS 수동 주문 한도 초과). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/긴급정지|신규 주문 정지|손실 한도|주문 한도|투자 한도|수량.*한도|위험 설정/.test(rawReason)) {
+      return `위험 한도 차단(긴급정지 또는 주문·투자·손실 한도 조건 미충족). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/승인|계약|시간창|특별 개장일|달력 스냅샷/.test(rawReason)) {
+      return `승인·실행 조건 차단(승인 범위·전략 계약 또는 거래 시간창 불일치). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/시세|거래정지|가격 제한|호가|지연|신선도|상한가/.test(rawReason)) {
+      return `시세·종목 검증 차단(시세 신선도·호가·가격 제한 또는 거래 상태 미충족). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    if (/응답 불명|원장|기록 한도|미체결|중복|동일 요청 ID|보유 수량|매수 가능|매도 가능|현금 여유|모순|아카이브/.test(rawReason)) {
+      return `원장·잔고 검증 차단(미해결 원장·중복 요청 또는 주문 가능 잔고·수량 부족). ${UNSENT_ORDER_SUFFIX}`;
+    }
+    return `사전 검증 차단(주문 전 안전 검증 조건 미충족). ${UNSENT_ORDER_SUFFIX}`;
   }
 
   // 5) 사전 조회 단계 태그 없는 KisFailure (!KisNotSent): 전송 여부 미확인
@@ -270,9 +291,15 @@ export function makeServer(
       try {
         const rows = roDb
           .prepare(
-            `SELECT c.id, c.run_id, c.genome_id, c.artifact_hash, c.eligible,
-                    c.recommended_stage, c.evidence_json,
-                    g.stage AS genome_stage, g.genome_json,
+            `SELECT c.id AS id,
+                    c.run_id AS run_id,
+                    c.genome_id AS genome_id,
+                    c.artifact_hash AS artifact_hash,
+                    c.eligible AS eligible,
+                    c.recommended_stage AS recommended_stage,
+                    c.evidence_json AS evidence_json,
+                    g.stage AS genome_stage,
+                    g.genome_json AS genome_json,
                     r.dataset_sha AS run_dataset_sha
              FROM research_candidates c
              JOIN research_genomes g ON g.genome_id = c.genome_id
@@ -340,6 +367,128 @@ export function makeServer(
     readPromotedStudioCandidates,
     notifier,
   });
+  const emitSafeRiskHookWarningLine = (line: string): void => {
+    try {
+      console.warn(line);
+    } catch {
+      // 로깅 어댑터(console.warn)가 지속 예외를 던져도 커밋된 HTTP 200 응답으로 전파하지 않고 stderr 단일 보조 기록만 시도한다.
+      try {
+        process.stderr.write(`${line}\n`);
+      } catch {
+        // 표준오류 스트림까지 닫힌 경우 커밋 완료된 위험 한도 응답 보존을 최우선으로 무시한다.
+        void 0;
+      }
+    }
+  };
+  const logRiskUpdatedHookWarning = (
+    committedRevision: number,
+    failureMode: RiskHookFailureMode,
+    hookError: unknown,
+  ): void => {
+    try {
+      let errorKind = 'NonError';
+      let errorCode: string | undefined;
+      if (hookError instanceof Error) {
+        errorKind = 'UnknownError';
+        try {
+          const rawName = hookError.name;
+          if (typeof rawName === 'string' && SAFE_RISK_HOOK_ERROR_KINDS.has(rawName)) {
+            errorKind = rawName;
+          }
+        } catch {
+          // 비정상 name getter 예외는 고정 'UnknownError'로 귀결한다.
+          errorKind = 'UnknownError';
+        }
+        try {
+          const rawCode = (hookError as { code?: unknown }).code;
+          if (typeof rawCode === 'string' && SAFE_RISK_HOOK_ERROR_CODE_RE.test(rawCode)) {
+            errorCode = rawCode;
+          }
+        } catch {
+          // 비정상 code getter 예외 시 선택 필드를 생략한다.
+          errorCode = undefined;
+        }
+      }
+      emitSafeRiskHookWarningLine(
+        JSON.stringify({
+          level: 'warn',
+          event: 'risk_updated_hook_isolated',
+          path: '/api/risk',
+          revision: committedRevision,
+          failureMode,
+          errorKind,
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        }),
+      );
+    } catch {
+      // 직렬화 등 예기치 않은 내부 오류 시에도 임의 문자열 없는 최소 고정 레코드만 best-effort로 남긴다.
+      emitSafeRiskHookWarningLine(
+        '{"level":"warn","event":"risk_updated_hook_isolated","path":"/api/risk","errorKind":"UnknownError"}',
+      );
+    }
+  };
+  /**
+   * `PaperAutopilot.onRiskUpdated(): void`는 외부 네트워크 호출이 없는 로컬 SQLite 동기 `void` 계약이다.
+   * 저장소 커밋 직후 동일 동기 턴에서 즉시 호출하며, 비정상 스텁이 thenable을 반환하더라도 `await`로
+   * HTTP 응답·후속 `POST /api/risk` 커밋·종료 드레인을 블로킹하지 않는다.
+   * 완료를 기다리지 않고 이행 시 고정 경고(`risk_updated_hook_async_ignored`)를,
+   * 거부 시 격리 경고(`risk_updated_hook_isolated`)를 남기도록 핸들러만 비차단 부착해 격리한다.
+   */
+  const invokeRiskUpdatedHookSafely = (committedRevision: number): void => {
+    let hookOutcome: unknown;
+    try {
+      hookOutcome = autopilot.onRiskUpdated();
+    } catch (syncError) {
+      logRiskUpdatedHookWarning(committedRevision, 'sync_throw', syncError);
+      return;
+    }
+    if (
+      hookOutcome === null ||
+      (typeof hookOutcome !== 'object' && typeof hookOutcome !== 'function')
+    ) {
+      return;
+    }
+    let thenFn: unknown;
+    try {
+      thenFn = (hookOutcome as { then?: unknown }).then;
+    } catch (getterError) {
+      logRiskUpdatedHookWarning(committedRevision, 'then_getter_throw', getterError);
+      return;
+    }
+    if (typeof thenFn !== 'function') {
+      return;
+    }
+    try {
+      const chained = (
+        thenFn as (
+          onFulfilled: () => void,
+          onRejected: (reason: unknown) => void,
+        ) => unknown
+      ).call(
+        hookOutcome,
+        () => {
+          emitSafeRiskHookWarningLine(
+            JSON.stringify({
+              level: 'warn',
+              event: 'risk_updated_hook_async_ignored',
+              path: '/api/risk',
+              revision: committedRevision,
+            }),
+          );
+        },
+        (asyncReason: unknown) => {
+          logRiskUpdatedHookWarning(committedRevision, 'async_reject', asyncReason);
+        },
+      );
+      if (chained instanceof Promise) {
+        chained.catch((secondaryReason: unknown) => {
+          logRiskUpdatedHookWarning(committedRevision, 'async_reject', secondaryReason);
+        });
+      }
+    } catch (callError) {
+      logRiskUpdatedHookWarning(committedRevision, 'then_call_throw', callError);
+    }
+  };
   let generating = false;
   async function resolveCarryPrevious(day: string) {
     if (!store.pendingCarry(account()) || !realtime.canApproveMorning(day)) return null;
@@ -576,7 +725,7 @@ export function makeServer(
           redactFn,
         );
         const snapshot: StateSnapshot = {
-          ...store.read(),
+          ...sanitizeDemoStateForResponse(store.read()),
           events: safeEvents,
           instanceId,
           startedAt,
@@ -944,20 +1093,53 @@ export function makeServer(
             severity: 'critical',
           });
         }
+        if (path === '/api/risk') {
+          const parsedRisk = riskInput.parse(input);
+          const committedRevision = store.update((state) => {
+            Object.assign(state.risk, parsedRisk);
+            record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.');
+            return state.revision + 1;
+          });
+          invokeRiskUpdatedHookSafely(committedRevision);
+          json(res, 200, {});
+          return;
+        }
+        if (path === '/api/orders/revise') {
+          const parsedRevise = orderReviseInput.parse(input);
+          const idempotentReplaySentinel = Symbol('demo-revise-idempotent-replay');
+          let replayedOrder: Order | null = null;
+          let reviseResponse: { order: Order; message: string };
+          try {
+            reviseResponse = store.update(state => {
+              const outcome = reviseOrderWithMeta(state, parsedRevise);
+              const sanitizedOrder = sanitizeDemoOrderForResponse(outcome.order);
+              // 멱등 재응답은 SQLite 쓰기와 revision 증가 없이 즉시 트랜잭션을 롤백해 무변이를 보장한다.
+              if (outcome.idempotent) {
+                replayedOrder = sanitizedOrder;
+                throw idempotentReplaySentinel;
+              }
+              return { order: sanitizedOrder, message: '미체결 데모 주문을 정정했습니다.' };
+            });
+          } catch (reviseErr) {
+            if (reviseErr === idempotentReplaySentinel && replayedOrder !== null) {
+              reviseResponse = { order: replayedOrder, message: '미체결 데모 주문을 정정했습니다.' };
+            } else {
+              throw reviseErr;
+            }
+          }
+          json(res, 200, reviseResponse);
+          return;
+        }
         const result = store.update(state => {
           switch (path) {
             case '/api/orders': {
-              const order = placeOrder(state, orderInput.parse(input));
+              const order = sanitizeDemoOrderForResponse(placeOrder(state, orderInput.parse(input)));
               return {
                 order,
                 message: (order.orderType ?? 'LIMIT') === 'MARKET'
                   ? '데모 시장가 주문을 현재 합성 시세로 즉시 체결했습니다.'
                   : '데모 주문을 접수했습니다. 체결은 다음 봉에서 평가합니다.',
               };
-            }
-            case '/api/orders/revise': {
-              const order = reviseOrder(state, orderReviseInput.parse(input));
-              return { order, message: '미체결 데모 주문을 정정했습니다.' };
             }
             case '/api/orders/cancel': cancelOrder(state, idInput.parse(input).id); return { message: '미체결 주문을 취소했습니다.' };
             case '/api/tick': advanceTick(state); return { message: `데모 봉 #${state.tick}에서 체결과 전략 신호를 평가했습니다.` };
@@ -996,7 +1178,6 @@ export function makeServer(
               record(state, 'KIS 수동 주문 수량 한도 변경', `1회 최대 ${state.paperManualMaxQty}주`);
               return { maxQty: state.paperManualMaxQty, message: 'KIS 수동 주문 수량 한도를 저장했습니다.' };
             }
-            case '/api/risk': Object.assign(state.risk, riskInput.parse(input)); record(state, '위험 한도 변경', '새 주문부터 변경한 한도를 적용합니다.'); return {};
             case '/api/risk/halt': {
               const { halted } = haltInput.parse(input);
               if (!halted && store.paperOrders().some(o => o.status === 'unknown' || o.status === 'sending')) throw new Error('KIS 불명·전송 중 주문을 대조하기 전에는 재개할 수 없습니다.');
@@ -1107,9 +1288,11 @@ export function makeServer(
         if (error instanceof KisFailure) {
           const status = error.kind === 'rate-limit'
             ? (error instanceof KisNotSent ? 503 : 429)
-            : error.kind === 'network' || error.kind === 'upstream'
-              ? 503
-              : 400;
+            : error.kind === 'contract'
+              ? 502
+              : error.kind === 'network' || error.kind === 'upstream'
+                ? 503
+                : 400;
           json(res, status, { error: error.message, code: `kis-${error.kind}` });
           return;
         }
@@ -1200,18 +1383,40 @@ export function makeServer(
         }, 60000)
       : undefined;
   scheduler?.unref();
+  /**
+   * 연결 소켓별 현재 처리 중인 HTTP 요청 수(`0` = 유휴 keep-alive, `>= 1` = 활성 요청 진행 중).
+   * 종료 시 유휴 keep-alive 소켓은 즉시 정리해 `server.close` 지연을 막고,
+   * 진행 중인 활성 요청 소켓은 응답 `close` 직후까지 보호한다.
+   */
   const sockets = new Map<import('node:net').Socket, number>();
   server.on('connection', socket => {
+    if (socket.destroyed) return;
     sockets.set(socket, 0);
     socket.once('close', () => { sockets.delete(socket); });
   });
   server.on('request', (req, res) => {
     const socket = req.socket;
-    sockets.set(socket, (sockets.get(socket) ?? 0) + 1);
+    if (!socket || socket.destroyed) {
+      if (socket) sockets.delete(socket);
+      return;
+    }
+    const active = sockets.get(socket);
+    if (active === undefined) return;
+    if (res.closed) {
+      if (active <= 0 && !server.listening) socket.destroy();
+      return;
+    }
+    sockets.set(socket, active + 1);
     res.once('close', () => {
-      const remaining = (sockets.get(socket) ?? 1) - 1;
+      const current = sockets.get(socket);
+      if (current === undefined || socket.destroyed) {
+        sockets.delete(socket);
+        return;
+      }
+      const remaining = current - 1;
       if (remaining <= 0) {
         sockets.set(socket, 0);
+        // 수신 중단(`server.close`) 이후 마지막 활성 응답을 마친 소켓만 즉시 닫아 드레인을 마무리한다.
         if (!server.listening) socket.destroy();
       } else {
         sockets.set(socket, remaining);
@@ -1362,6 +1567,66 @@ export function makeServer(
     return shutdownPromise;
   };
 
+  let httpListenerClosePromise: Promise<{
+    ok: boolean;
+    timedOut: boolean;
+    error?: string;
+  }> | null = null;
+
+  /**
+   * 주 HTTP 서버의 신규 연결 수락(`listen`)을 즉시 닫고 유휴 소켓을 파괴한 뒤,
+   * 주어진 예산(`budgetMs`) 동안 인플라이트 HTTP 연결의 드레인을 멱등 대기한다.
+   */
+  const closeHttpListener = (
+    budgetMs: number,
+  ): Promise<{ ok: boolean; timedOut: boolean; error?: string }> => {
+    if (httpListenerClosePromise !== null) {
+      return httpListenerClosePromise;
+    }
+    httpListenerClosePromise = (async () => {
+      server.closeIdleConnections?.();
+      for (const [socket, active] of sockets) {
+        if (active <= 0) socket.destroy();
+      }
+      if (!server.listening) {
+        return { ok: true, timedOut: false };
+      }
+      const httpWaitMs = Math.max(25, Math.floor(budgetMs));
+      return await new Promise<{ ok: boolean; timedOut: boolean; error?: string }>(
+        (resolveClose) => {
+          let settled = false;
+          const finish = (outcome: { ok: boolean; timedOut: boolean; error?: string }) => {
+            if (settled) return;
+            settled = true;
+            resolveClose(outcome);
+          };
+          const fallbackTimer = setTimeout(() => {
+            server.closeAllConnections?.();
+            finish({
+              ok: false,
+              timedOut: true,
+              error: `HTTP server close timed out after ${httpWaitMs}ms`,
+            });
+          }, httpWaitMs);
+          fallbackTimer.unref?.();
+          rawClose((closeErr?: Error) => {
+            clearTimeout(fallbackTimer);
+            if (closeErr) {
+              finish({
+                ok: false,
+                timedOut: false,
+                error: `HTTP server close failed: ${closeErr.message}`,
+              });
+              return;
+            }
+            finish({ ok: true, timedOut: false });
+          });
+        },
+      );
+    })();
+    return httpListenerClosePromise;
+  };
+
   /**
    * 프로덕션 엔트리(`server/index.ts`) 종료 오케스트레이션:
    * HTTP 수신 닫기 → `shutdownGracefully(remainingMs)` → 드레인 미완료/실패 시 `store.close({ preserveHeldLeases: true })`로
@@ -1369,6 +1634,7 @@ export function makeServer(
    */
   const stopAndCloseStore = async (
     timeoutMs = 2_500,
+    externalHttp?: { httpDrainedCleanly?: boolean; httpCloseError?: string },
   ): Promise<{
     ok: boolean;
     drained: boolean;
@@ -1378,42 +1644,26 @@ export function makeServer(
   }> => {
     const boundedMs = Math.max(50, Math.floor(timeoutMs));
     const startedMs = Date.now();
-    let shutdownFailed = false;
-    let httpCloseTimedOut = false;
-    let httpCloseError: string | undefined;
+    let shutdownFailed = externalHttp?.httpDrainedCleanly === false;
+    let httpCloseTimedOut = externalHttp?.httpDrainedCleanly === false;
+    let httpCloseError: string | undefined = externalHttp?.httpCloseError;
 
-    server.closeIdleConnections?.();
-    for (const [socket, active] of sockets) {
-      if (active <= 0) socket.destroy();
-    }
-    await new Promise<void>((resolveClose) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        resolveClose();
-      };
-      if (!server.listening) {
-        finish();
-        return;
-      }
-      const httpWaitMs = Math.min(3_000, Math.max(25, Math.floor(boundedMs / 2)));
-      const fallbackTimer = setTimeout(() => {
+    const httpWaitMs = Math.min(3_000, Math.max(25, Math.floor(boundedMs / 2)));
+    const primaryHttpOutcome = await closeHttpListener(httpWaitMs);
+    if (!primaryHttpOutcome.ok) {
+      shutdownFailed = true;
+      if (primaryHttpOutcome.timedOut) {
         httpCloseTimedOut = true;
-        httpCloseError = `HTTP server close timed out after ${httpWaitMs}ms`;
-        server.closeAllConnections?.();
-        finish();
-      }, httpWaitMs);
-      fallbackTimer.unref?.();
-      rawClose((closeErr?: Error) => {
-        clearTimeout(fallbackTimer);
-        if (closeErr) {
-          shutdownFailed = true;
-          httpCloseError = `HTTP server close failed: ${closeErr.message}`;
-        }
-        finish();
-      });
-    });
+      }
+      if (
+        primaryHttpOutcome.error &&
+        (!httpCloseError || !httpCloseError.includes(primaryHttpOutcome.error))
+      ) {
+        httpCloseError = httpCloseError
+          ? `${httpCloseError} | ${primaryHttpOutcome.error}`
+          : primaryHttpOutcome.error;
+      }
+    }
 
     if (httpCloseTimedOut) {
       shutdownFailed = true;
@@ -1473,6 +1723,11 @@ export function makeServer(
     };
   };
 
+  /**
+   * `server.close` 유휴 keep-alive 소켓 정리 패치:
+   * - `active <= 0`인 유휴 소켓만 즉시 파괴하고, 활성 요청이 진행 중인 소켓(`active > 0`)은 보존한다.
+   * - `rawClose`로 수신을 중단한 뒤 `shutdownGracefully`를 실행해 인플라이트 작업·배타 Lease를 안전하게 정리한다.
+   */
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
     const wasListening = server.listening;
@@ -1508,6 +1763,7 @@ export function makeServer(
   return Object.assign(server, {
     autopilot,
     notifier,
+    closeHttpListener,
     shutdownGracefully,
     stopAndCloseStore,
   });

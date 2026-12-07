@@ -1,150 +1,246 @@
-import type { AddressInfo } from 'node:net';
 import { readPreparedRun } from './trading-plans.ts';
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Store } from './store.ts';
 import { makeServer } from './http.ts';
 import { advanceTick, halt, record } from './engine.ts';
 import { paperApprovalSchema } from './paper.ts';
 import { KisClient } from './kis.ts';
+import { redactSensitive } from './redact.ts';
 import { strategyContractSchema } from './strategy-contract.ts';
 import { evaluateStartupProtectiveResume } from './autopilot/service.ts';
 import { resolveRuntimeDatabasePathsFromEnv } from './db-paths.ts';
+import {
+  bindDualLoopbackRuntime,
+  resolveRuntimeListenerConfig,
+  type DualLoopbackRuntimeHandle,
+} from './runtime-listeners.ts';
 
-const sources = [
-  process.env.KIS_STRATEGY_CONTRACT_FILE, process.env.KIS_PAPER_APPROVAL_FILE,
-  process.env.KIS_STRATEGY_CONTRACT, process.env.KIS_PAPER_APPROVAL,
-];
-if (sources.filter(value => value !== undefined).length > 1) throw new Error('고정 파일과 실행 설정은 하나만 지정하세요.');
-const db = process.env.STOCK_DB;
-const file = process.env.KIS_STRATEGY_CONTRACT_FILE ?? process.env.KIS_PAPER_APPROVAL_FILE;
-const prepared = file === undefined ? undefined : readPreparedRun(file, process.env.KIS_STRATEGY_CONTRACT_FILE !== undefined ? 'strategy' : 'once', db);
-const rawContract = prepared && 'contractId' in prepared.config ? prepared.config : undefined;
-const rawApproval = prepared && 'requestId' in prepared.config ? prepared.config : undefined;
-const contract = process.env.KIS_STRATEGY_CONTRACT === undefined ? rawContract : strategyContractSchema.parse(JSON.parse(process.env.KIS_STRATEGY_CONTRACT));
-const approval = process.env.KIS_PAPER_APPROVAL === undefined ? rawApproval : paperApprovalSchema.parse(JSON.parse(process.env.KIS_PAPER_APPROVAL));
-if (process.env.KIS_STRATEGY_CONTRACT !== undefined && contract?.policy) throw new Error('확장 전략 정책은 매매설정에서 고정한 파일이 필요합니다.');
-const rawPort = process.env.STOCK_PORT ?? process.env.PORT ?? '4304';
-const port = Number(rawPort);
-if (!Number.isInteger(port) || port < 0 || port > 65535) {
-  throw new Error('유효한 STOCK_PORT / PORT 포트 번호(0~65535)를 지정하세요.');
+export interface StartConfiguredServerOptions {
+  env?: NodeJS.ProcessEnv;
+  strictProductionLoopback?: boolean;
+  disallowZeroPort?: boolean;
+  /** `true`이면 `workspace.sqlite` 미존재 시 암묵적 빈 DB·디렉터리 생성을 거부한다(`start-prod.ts` 전용). */
+  requireExistingPersistentDb?: boolean;
+  registerProcessSignals?: boolean;
+  exitOnSignal?: boolean;
+  silent?: boolean;
 }
-const host = process.env.HOST?.trim() || '127.0.0.1';
-if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
-  throw new Error('보안 정책상 서버는 로컬 루프백 인터페이스(127.0.0.1)에만 바인딩할 수 있습니다.');
+
+export interface ConfiguredServerHandle extends DualLoopbackRuntimeHandle {
+  readonly store: Store;
+  readonly kis: KisClient;
 }
-const resolvedDbPaths = resolveRuntimeDatabasePathsFromEnv({
-  env: process.env,
-  allowMemoryDb: true,
-});
-const path = prepared?.path ?? resolvedDbPaths.workspaceDbPath;
-if (contract && (approval || (!prepared && !process.env.STOCK_DB) || path !== contract.ledgerPath || path === ':memory:' || basename(path) !== 'strategy-' + contract.contractId + '.sqlite')) throw new Error('별도 전략 계약에는 명시한 전용 영구 원장이 필요합니다.');
-if (approval && (path === ':memory:' || (!prepared && !process.env.STOCK_DB))) throw new Error('1회 실행에는 확인한 영구 STOCK_DB 경로가 필요합니다.');
-const kis = KisClient.fromEnvironment();
-if (contract && (!existsSync(path) || realpathSync(path) !== contract.ledgerPath || kis.accountFingerprint() !== contract.accountFingerprint)) throw new Error('승인된 전용 원장·계좌가 아닙니다.');
-if (approval?.ledgerPath && (approval.ledgerPath !== path || !existsSync(path) || realpathSync(path)!==path || approval.accountFingerprint !== kis.accountFingerprint())) throw new Error('승인된 전용 원장·계좌가 아닙니다.');
-if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-const store = new Store(path, { contract });
-if ((contract || approval) && kis.configured()) {
-  try {
-    store.accountLease.acquire(kis.accountFingerprint());
-  } catch (err) {
-    store.close();
-    throw err;
+
+/**
+ * 환경변수 및 실행 계약을 검증한 뒤 `Store` · `makeServer` · 단일/듀얼 루프백 리스너를 기동한다.
+ * 프로덕션 런처(`scripts/start-prod.ts`)와 일반 엔트리(`server/index.ts`)가 동일 PID 내에서 공유한다.
+ */
+export async function startConfiguredServer(
+  options: StartConfiguredServerOptions = {},
+): Promise<ConfiguredServerHandle> {
+  const env = options.env ?? process.env;
+  const sources = [
+    env.KIS_STRATEGY_CONTRACT_FILE,
+    env.KIS_PAPER_APPROVAL_FILE,
+    env.KIS_STRATEGY_CONTRACT,
+    env.KIS_PAPER_APPROVAL,
+  ];
+  if (sources.filter((value) => value !== undefined).length > 1) {
+    throw new Error('고정 파일과 실행 설정은 하나만 지정하세요.');
   }
-}
-const server = makeServer(store, kis, [4303, port], approval, undefined, contract, prepared?.checkInstrument);
-const pidFile = process.env.STOCK_PID_FILE?.trim()
-  ? resolve(process.env.STOCK_PID_FILE.trim())
-  : undefined;
 
-const playback = setInterval(() => {
-  if (!store.read().playing) return;
-  try { store.update(advanceTick); }
-  catch { store.update(state => { halt(state, true); record(state, '데모 재생 실패', '상태를 확인한 뒤 재개하세요.', 'error'); }); }
-}, 3000);
-playback.unref?.();
-
-server.listen(port, host, () => {
-  const actual = (server.address() as AddressInfo | null)?.port ?? port;
-  if (pidFile) {
-    mkdirSync(dirname(pidFile), { recursive: true, mode: 0o700 });
-    writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
-  }
-  console.log(`GON Stock local server: http://127.0.0.1:${actual}`);
-  void evaluateStartupProtectiveResume(server.autopilot).catch((err) => {
-    const safeMsg = err instanceof Error ? kis.redactSensitive(err.message) : '알 수 없는 오류';
-    console.warn(`[ProtectiveResume] 기동 평가 중 예외 격리: ${safeMsg}`);
+  const listenerConfig = resolveRuntimeListenerConfig(env, {
+    strictProductionLoopback: options.strictProductionLoopback,
+    disallowZeroPort: options.disallowZeroPort,
   });
-});
 
-let stopping = false;
-function cleanupPidFile() {
-  if (!pidFile) return;
-  try {
-    rmSync(pidFile, { force: true });
-  } catch {
-    // 종료 시 PID 파일 정리 실패 무시
-  }
-}
-
-const shutdownTimeoutMs = (() => {
-  const raw = Number(process.env.STOCK_SHUTDOWN_TIMEOUT_MS ?? '2500');
-  return Number.isFinite(raw) && raw >= 50 ? Math.floor(raw) : 2_500;
-})();
-const forceExitTimeoutMs = (() => {
-  const raw = Number(process.env.STOCK_FORCE_EXIT_TIMEOUT_MS ?? '10000');
-  return Number.isFinite(raw) && raw >= 200 ? Math.floor(raw) : 10_000;
-})();
-
-function stop() {
-  if (stopping) {
-    server.closeAllConnections?.();
-    return;
-  }
-  stopping = true;
-  clearInterval(playback);
-
-  const forceExitTimer = setTimeout(() => {
-    process.exitCode = 1;
-    try {
-      store.close({ preserveHeldLeases: true });
-    } catch {
-      // ignore emergency close error
-    }
-    cleanupPidFile();
-    process.exit(1);
-  }, forceExitTimeoutMs);
-  forceExitTimer.unref?.();
-
-  void server
-    .stopAndCloseStore(shutdownTimeoutMs)
-    .then((result) => {
-      if (!result.ok) {
-        console.error(
-          `[Shutdown] 일부 종료 단계가 비정상 종료되었습니다: ${result.errors.map((e) => kis.redactSensitive(e)).join(' | ')}`,
+  const db = env.STOCK_DB;
+  const file = env.KIS_STRATEGY_CONTRACT_FILE ?? env.KIS_PAPER_APPROVAL_FILE;
+  const prepared =
+    file === undefined
+      ? undefined
+      : readPreparedRun(
+          file,
+          env.KIS_STRATEGY_CONTRACT_FILE !== undefined ? 'strategy' : 'once',
+          db,
         );
-      }
-      return result.ok;
-    })
-    .catch((err) => {
-      console.error(
-        `[Shutdown] 종료 코디네이터 오류: ${err instanceof Error ? kis.redactSensitive(err.message) : '알 수 없는 오류'}`,
+  const rawContract = prepared && 'contractId' in prepared.config ? prepared.config : undefined;
+  const rawApproval = prepared && 'requestId' in prepared.config ? prepared.config : undefined;
+  const contract =
+    env.KIS_STRATEGY_CONTRACT === undefined
+      ? rawContract
+      : strategyContractSchema.parse(JSON.parse(env.KIS_STRATEGY_CONTRACT));
+  const approval =
+    env.KIS_PAPER_APPROVAL === undefined
+      ? rawApproval
+      : paperApprovalSchema.parse(JSON.parse(env.KIS_PAPER_APPROVAL));
+  if (env.KIS_STRATEGY_CONTRACT !== undefined && contract?.policy) {
+    throw new Error('확장 전략 정책은 매매설정에서 고정한 파일이 필요합니다.');
+  }
+
+  const resolvedDbPaths = resolveRuntimeDatabasePathsFromEnv({
+    env,
+    allowMemoryDb: !options.requireExistingPersistentDb,
+  });
+  const path = prepared?.path ?? resolvedDbPaths.workspaceDbPath;
+
+  if (options.requireExistingPersistentDb) {
+    if (path === ':memory:' || !existsSync(path)) {
+      throw new Error(
+        `프로덕션 기동에는 기존 영속 원장(${path})이 이미 존재해야 합니다(빈 DB 자동 생성 금지 · 'npm run prod:ctl -- init'을 먼저 실행하세요).`,
       );
+    }
+  }
+
+  if (
+    contract &&
+    (approval ||
+      (!prepared && !env.STOCK_DB) ||
+      path !== contract.ledgerPath ||
+      path === ':memory:' ||
+      basename(path) !== 'strategy-' + contract.contractId + '.sqlite')
+  ) {
+    throw new Error('별도 전략 계약에는 명시한 전용 영구 원장이 필요합니다.');
+  }
+  if (approval && (path === ':memory:' || (!prepared && !env.STOCK_DB))) {
+    throw new Error('1회 실행에는 확인한 영구 STOCK_DB 경로가 필요합니다.');
+  }
+
+  const kis =
+    env === process.env
+      ? KisClient.fromEnvironment()
+      : new KisClient(
+          {
+            key: env.KIS_APP_KEY ?? '',
+            secret: env.KIS_APP_SECRET ?? '',
+            account: env.KIS_CANO ?? '',
+            product: env.KIS_ACNT_PRDT_CD ?? '',
+          },
+          fetch,
+          1100,
+          undefined,
+          Date.now,
+          env.GON_STOCK_KIS_IPC_DIR ? { ipcDir: env.GON_STOCK_KIS_IPC_DIR } : { ipc: false },
+        );
+  if (
+    contract &&
+    (!existsSync(path) ||
+      realpathSync(path) !== contract.ledgerPath ||
+      kis.accountFingerprint() !== contract.accountFingerprint)
+  ) {
+    throw new Error('승인된 전용 원장·계좌가 아닙니다.');
+  }
+  if (
+    approval?.ledgerPath &&
+    (approval.ledgerPath !== path ||
+      !existsSync(path) ||
+      realpathSync(path) !== path ||
+      approval.accountFingerprint !== kis.accountFingerprint())
+  ) {
+    throw new Error('승인된 전용 원장·계좌가 아닙니다.');
+  }
+
+  if (path !== ':memory:' && !options.requireExistingPersistentDb) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  }
+
+  const store = new Store(path, { contract, leaseOptions: { env } });
+  if ((contract || approval) && kis.configured()) {
+    try {
+      store.accountLease.acquire(kis.accountFingerprint());
+    } catch (err) {
+      store.close();
+      throw err;
+    }
+  }
+
+  const server = makeServer(
+    store,
+    kis,
+    listenerConfig.allowedPorts,
+    approval,
+    undefined,
+    contract,
+    prepared?.checkInstrument,
+  );
+
+  const playback = setInterval(() => {
+    if (!store.read().playing) return;
+    try {
+      store.update(advanceTick);
+    } catch {
+      store.update((state) => {
+        halt(state, true);
+        record(state, '데모 재생 실패', '상태를 확인한 뒤 재개하세요.', 'error');
+      });
+    }
+  }, 3000);
+  playback.unref?.();
+
+  const runtime = await bindDualLoopbackRuntime({
+    primaryServer: server,
+    config: listenerConfig,
+    redactSensitive: (msg) => kis.redactSensitive(msg),
+    onBeforeStop: () => {
+      clearInterval(playback);
+    },
+    onEmergencyForceExit: () => {
       try {
         store.close({ preserveHeldLeases: true });
+        return (
+          store.accountLease.lastPreserveFailedLeaseCount() === 0 &&
+          store.accountLease.lastPreserveLeaseError() === null &&
+          store.accountLease.lastPreservedLeaseCount() > 0
+        );
       } catch {
-        // ignore secondary close error
+        // 긴급 강제 종료 시 2차 close 오류 무시
+        return false;
       }
-      return false;
-    })
-    .then((ok) => {
-      clearTimeout(forceExitTimer);
-      cleanupPidFile();
-      const exitCode =
-        !ok || (process.exitCode !== undefined && process.exitCode !== 0) ? 1 : 0;
-      process.exitCode = exitCode;
-      process.exit(exitCode);
-    });
+    },
+    onReady: () => {
+      void evaluateStartupProtectiveResume(server.autopilot).catch((err) => {
+        const safeMsg = err instanceof Error ? kis.redactSensitive(err.message) : '알 수 없는 오류';
+        console.warn(`[ProtectiveResume] 기동 평가 중 예외 격리: ${safeMsg}`);
+      });
+    },
+    registerProcessSignals: options.registerProcessSignals,
+    exitOnSignal: options.exitOnSignal,
+    silent: options.silent,
+  });
+
+  return {
+    ...runtime,
+    store,
+    kis,
+  };
 }
-process.on('SIGINT', stop); process.on('SIGTERM', stop);
+
+const shouldAutoStart = (() => {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  try {
+    const resolvedEntry = resolve(entryArg);
+    const selfPath = resolve(fileURLToPath(import.meta.url));
+    const e2eServerPath = resolve(
+      fileURLToPath(new URL('../scripts/e2e-server.ts', import.meta.url)),
+    );
+    return resolvedEntry === selfPath || resolvedEntry === e2eServerPath;
+  } catch {
+    return false;
+  }
+})();
+
+if (shouldAutoStart) {
+  try {
+    await startConfiguredServer();
+  } catch (err) {
+    const safeMsg = redactSensitive(
+      err instanceof Error ? err.message : '서버 기동 중 오류가 발생했습니다.',
+    );
+    console.error(`[ServerStartupFailed] ${safeMsg}`);
+    process.exitCode = 1;
+    process.exit(1);
+  }
+}

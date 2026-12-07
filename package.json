@@ -8,8 +8,9 @@
   },
   "scripts": {
     "dev": "tsx scripts/dev.ts",
+    "dev:isolated": "tsx scripts/dev.ts --isolated",
     "dev:realtime": "tsx scripts/dev.ts --realtime",
-    "dev:web": "vite --host 127.0.0.1 --port 4303 --strictPort",
+    "dev:web": "vite --host 127.0.0.1",
     "dev:server": "tsx watch server/index.ts",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
@@ -17,6 +18,8 @@
     "vts:test": "tsx scripts/vts-runner.ts",
     "test:e2e": "playwright test",
     "start": "node --import tsx server/index.ts",
+    "start:prod": "node --import tsx scripts/start-prod.ts",
+    "prod:ctl": "tsx scripts/prod-ctl.ts",
     "backup:sqlite": "tsx scripts/backup-sqlite.ts",
     "backup:verify": "tsx scripts/backup-sqlite.ts --verify",
     "dev:morning": "STOCK_MORNING_REPORT=1 STOCK_MORNING_ANALYST_MODEL=\"${STOCK_MORNING_ANALYST_MODEL:-claude-opus-5-5}\" tsx scripts/dev.ts --realtime"

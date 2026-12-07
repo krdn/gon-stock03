@@ -2,10 +2,13 @@
 
 Node 24와 npm을 사용한다. 프로젝트 루트에서 실행한다.
 
-[Orca 개발 서버 실행 및 테스트 가이드](orca-dev-testing.md)
+[Orca 개발 서버 실행 및 테스트 가이드](orca-dev-testing.md) · [1단계 로컬 상시 운영(`systemd --user`) 및 격리 개발(`dev:isolated`) 가이드](systemd-supervision.md)
 
 ```bash
 npm ci
+# 상시 운영 서버(4303/4304)가 실행 중일 때 충돌 없는 순수 DEMO 격리 개발(웹 4323 / API 4324):
+npm run dev:isolated
+# 상시 운영 서버가 없는 단독 개발 환경(웹 4303 / API 4304):
 npm run dev
 ```
 

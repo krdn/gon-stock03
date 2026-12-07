@@ -137,6 +137,175 @@ export function isPeriodFilterUnavailable(period: OrderPeriodFilter, referenceKs
   return period !== 'all' && (!referenceKstDate || !/^\d{8}$/.test(referenceKstDate));
 }
 
+export type PeriodFilterState = 'inactive' | 'ready' | 'reobserving' | 'unavailable';
+
+export interface PeriodFilterResolution {
+  state: PeriodFilterState;
+  effectiveReferenceKstDate: string | null;
+  unavailable: boolean;
+  reobserving: boolean;
+}
+
+/**
+ * KST 기간 필터의 검증 상태와 유효 기준일을 결정한다.
+ * - 탭 복귀 등 일시 재관측(`statusPhase === 'loading'`) 구간에 직전 검증 기준일이 있으면
+ *   표 DOM·`<details>`·키보드 포커스를 보존하되 재확인 배지·`aria-busy`·내보내기/변경 잠금을 유지하는 `reobserving`을 반환한다.
+ * - 재관측 실패·시각 불일치/만료·최초 미확인 등 `loading`이 아니거나 직전 검증 기준일이 없으면 즉시 Fail-Closed `unavailable`로 차단한다.
+ */
+export function resolvePeriodFilterState(input: {
+  period: OrderPeriodFilter;
+  referenceKstDate: string | null;
+  lastVerifiedKstDate: string | null;
+  statusPhase: DataStatus['phase'];
+}): PeriodFilterResolution {
+  const validCurrent = input.referenceKstDate && /^\d{8}$/.test(input.referenceKstDate)
+    ? input.referenceKstDate
+    : null;
+  const validPrior = input.lastVerifiedKstDate && /^\d{8}$/.test(input.lastVerifiedKstDate)
+    ? input.lastVerifiedKstDate
+    : null;
+
+  if (input.period === 'all') {
+    return {
+      state: 'inactive',
+      effectiveReferenceKstDate: validCurrent,
+      unavailable: false,
+      reobserving: false,
+    };
+  }
+  if (validCurrent) {
+    return {
+      state: 'ready',
+      effectiveReferenceKstDate: validCurrent,
+      unavailable: false,
+      reobserving: false,
+    };
+  }
+  if (input.statusPhase === 'loading' && validPrior) {
+    return {
+      state: 'reobserving',
+      effectiveReferenceKstDate: validPrior,
+      unavailable: false,
+      reobserving: true,
+    };
+  }
+  return {
+    state: 'unavailable',
+    effectiveReferenceKstDate: null,
+    unavailable: true,
+    reobserving: false,
+  };
+}
+
+export type RefreshStateOutcome = 'ok' | 'restarted' | 'failed' | 'ignored';
+export type SyncAfterActionOutcome = 'ok' | 'restarted' | 'failed';
+
+/** 변경 요청 후속 상태 재조회(추월 경합 포함)의 전체 대기 상한(ms). */
+export const SYNC_AFTER_ACTION_TIMEOUT_MS = 15_000;
+
+export interface RefreshTrackerState {
+  appliedSeq: number;
+  appliedOutcome: SyncAfterActionOutcome | null;
+  inFlight: Map<number, Promise<RefreshStateOutcome>>;
+}
+
+export type SyncTimeoutHandle = ReturnType<typeof setTimeout> | number;
+
+export interface RunSyncAfterActionDeps {
+  getIssuedSeq: () => number;
+  tracker: RefreshTrackerState;
+  refreshState: (signal: AbortSignal) => Promise<RefreshStateOutcome>;
+  timeoutMs?: number;
+  maxFollowUpWaits?: number;
+  scheduleTimeout?: (cb: () => void, ms: number) => SyncTimeoutHandle;
+  cancelTimeout?: (id: SyncTimeoutHandle) => void;
+}
+
+/**
+ * 변경 요청 직후 상태 재조회 및 후속 추월 GET 대기를 최대 3회·총량 타임아웃 상한(기본 15초)으로 제어한다.
+ * 총량 상한 초과 시 자체 재조회 요청을 즉시 abort하고 타이머를 정리한 뒤 fail-closed `'failed'`를 반환한다.
+ */
+export async function runSyncStateAfterAction(
+  deps: RunSyncAfterActionDeps,
+): Promise<SyncAfterActionOutcome> {
+  const timeoutMs = deps.timeoutMs ?? SYNC_AFTER_ACTION_TIMEOUT_MS;
+  const maxFollowUpWaits = deps.maxFollowUpWaits ?? 3;
+  const schedule = deps.scheduleTimeout ?? ((cb, ms) => globalThis.setTimeout(cb, ms));
+  const cancel = deps.cancelTimeout ?? (id => globalThis.clearTimeout(id as ReturnType<typeof setTimeout>));
+
+  const minSeq = deps.getIssuedSeq() + 1;
+  const controller = new AbortController();
+  let timedOut = false;
+  let timerId: SyncTimeoutHandle | undefined;
+
+  const timeoutPromise = new Promise<'timeout'>(resolve => {
+    timerId = schedule(() => {
+      timedOut = true;
+      controller.abort();
+      resolve('timeout');
+    }, timeoutMs);
+  });
+
+  const raceWithBudget = <T,>(promise: Promise<T>): Promise<T | 'timeout'> => {
+    if (timedOut) return Promise.resolve('timeout');
+    return Promise.race([promise, timeoutPromise]);
+  };
+
+  try {
+    const initial = await raceWithBudget(deps.refreshState(controller.signal));
+    if (initial === 'timeout' || timedOut) return 'failed';
+    if (initial === 'ok' || initial === 'restarted') return initial;
+
+    // 추월 선행 GET(appliedSeq >= minSeq)이 이미 최신 상태를 성공적으로 반영 완료했다면 후속 정기 폴링까지 추가 대기하지 않는다.
+    const settledSuccess = (): 'ok' | 'restarted' | null => {
+      if (
+        deps.tracker.appliedSeq >= minSeq
+        && (deps.tracker.appliedOutcome === 'ok' || deps.tracker.appliedOutcome === 'restarted')
+      ) {
+        return deps.tracker.appliedOutcome;
+      }
+      return null;
+    };
+    const earlySuccess = settledSuccess();
+    if (earlySuccess !== null) return earlySuccess;
+
+    let lastWaitedSeq = minSeq;
+    // 연쇄 추월·폴링 중첩 시 무한 대기를 막기 위해 후속 inFlight 대기는 최대 3회 및 전체 상한(15초)으로 제한한다.
+    for (let attempt = 0; attempt < maxFollowUpWaits; attempt++) {
+      if (timedOut) return 'failed';
+      const loopSuccess = settledSuccess();
+      if (loopSuccess !== null) return loopSuccess;
+      let latestPendingSeq = -1;
+      let latestPending: Promise<RefreshStateOutcome> | null = null;
+      for (const [seq, promise] of deps.tracker.inFlight.entries()) {
+        if (seq > lastWaitedSeq && seq > deps.tracker.appliedSeq && seq > latestPendingSeq) {
+          latestPendingSeq = seq;
+          latestPending = promise;
+        }
+      }
+      if (!latestPending) break;
+      lastWaitedSeq = latestPendingSeq;
+      const latestOutcome = await raceWithBudget(latestPending);
+      if (latestOutcome === 'timeout' || timedOut) return 'failed';
+      if (
+        (latestOutcome === 'ok' || latestOutcome === 'restarted')
+        && deps.tracker.appliedSeq === latestPendingSeq
+      ) {
+        break;
+      }
+    }
+
+    if (timedOut) return 'failed';
+    // 루프 종료(조기 break 또는 최대 3회 후속 대기 완료) 시 minSeq 이후 마지막 적용 결과를 반환하고, 적용 기록이 없으면 fail-closed로 'failed'를 반환한다.
+    if (deps.tracker.appliedSeq >= minSeq && deps.tracker.appliedOutcome !== null) {
+      return deps.tracker.appliedOutcome;
+    }
+    return 'failed';
+  } finally {
+    if (timerId !== undefined) cancel(timerId);
+  }
+}
+
 /**
  * URL `view` 쿼리를 정규화한다.
  * 누락되거나 알 수 없는 값은 기본값인 KIS 모의 현재 원장(`'kis'`)으로 해석한다.
@@ -1274,6 +1443,7 @@ export interface StableDemoSliceProps {
   statusLastSuccessAt: string | null;
   busy: boolean;
   available: boolean;
+  serverInstanceId: string;
   referenceKstDate: string | null;
 }
 
@@ -1282,6 +1452,7 @@ export interface StableKisSliceProps {
   instruments: readonly Instrument[];
   paperManualMaxQty: number;
   riskHalted: boolean;
+  statusPhase: DataStatus['phase'];
   connectionPhase: DataStatus['phase'];
   paperRiskUnresolved: number | null;
   realtimeReconciledAt: string | null;
@@ -1309,6 +1480,7 @@ export function selectDemoWorkspaceProps(input: OrdersSubscriberInput): StableDe
     statusLastSuccessAt: input.status.lastSuccessAt,
     busy: input.busy,
     available: input.available,
+    serverInstanceId: input.serverInstanceId,
     referenceKstDate: toKstTradeDate(getValidServerNow(input.serverNow)),
   };
 }
@@ -1323,6 +1495,7 @@ export function selectKisWorkspaceProps(
     instruments: input.state.instruments,
     paperManualMaxQty: input.state.paperManualMaxQty ?? 5,
     riskHalted: input.state.risk.halted,
+    statusPhase: input.status.phase,
     connectionPhase: input.connectionPhase,
     paperRiskUnresolved: input.paperRiskUnresolved,
     realtimeReconciledAt: mode === 'kis' ? input.realtimeReconciledAt : null,

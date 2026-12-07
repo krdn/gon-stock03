@@ -2,9 +2,28 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+async function reserveFreeTestPort(): Promise<number> {
+  return await new Promise<number>((resolvePort, rejectPort) => {
+    const srv = createNetServer();
+    srv.once('error', rejectPort);
+    srv.listen(0, '127.0.0.1', () => {
+      const port = (srv.address() as AddressInfo).port;
+      srv.close(() => resolvePort(port));
+    });
+  });
+}
+
+const TEST_DEV_WEB_PORT = String(await reserveFreeTestPort());
+let candidateApiPort = String(await reserveFreeTestPort());
+while (candidateApiPort === TEST_DEV_WEB_PORT) {
+  candidateApiPort = String(await reserveFreeTestPort());
+}
+const TEST_DEV_API_PORT = candidateApiPort;
 
 const fixture = `
 import assert from 'node:assert/strict';
@@ -99,7 +118,7 @@ function run(mode: string, overrides: NodeJS.ProcessEnv = {}) {
     const preload = join(dir, 'preload.mjs'); writeFileSync(preload, fixture);
     return spawnSync(process.execPath, ['--import', 'tsx', '--import', pathToFileURL(preload).href, 'scripts/dev.ts', ...(mode === 'default' ? [] : ['--realtime'])], {
       encoding: 'utf8', timeout: 10000,
-      env: { ...process.env, INFISICAL_AUTH_FILE: '', INFISICAL_CLIENT_ID: undefined, INFISICAL_CLIENT_SECRET: undefined, INFISICAL_PROJECT_ID: undefined, CASE: mode, LOOKUP_FIXTURE: '', INFISICAL_TOKEN: 'test-token', KIS_APP_KEY: 'fixture-app', KIS_APP_SECRET: 'fixture-secret', KIS_CANO: '12345678', KIS_ACNT_PRDT_CD: '01', KIS_STRATEGY_CONTRACT: undefined, KIS_HTS_ID: 'fixture-hts', KIS_WS_APPROVAL_KEY: 'stale-approval', KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":true}', STOCK_DB: '/fixture/preserved.sqlite', KIS_PAPER_APPROVAL: 'preserved-approval', ...overrides },
+      env: { ...process.env, STOCK_DEV_WEB_PORT: TEST_DEV_WEB_PORT, STOCK_PORT: TEST_DEV_API_PORT, INFISICAL_AUTH_FILE: '', INFISICAL_CLIENT_ID: undefined, INFISICAL_CLIENT_SECRET: undefined, INFISICAL_PROJECT_ID: undefined, CASE: mode, LOOKUP_FIXTURE: '', INFISICAL_TOKEN: 'test-token', KIS_APP_KEY: 'fixture-app', KIS_APP_SECRET: 'fixture-secret', KIS_CANO: '12345678', KIS_ACNT_PRDT_CD: '01', KIS_STRATEGY_CONTRACT: undefined, KIS_HTS_ID: 'fixture-hts', KIS_WS_APPROVAL_KEY: 'stale-approval', KIS_WS_SESSION: '{"date":"2026-11-18","open":"09:00","close":"15:30","verified":true}', STOCK_DB: '/fixture/preserved.sqlite', KIS_PAPER_APPROVAL: 'preserved-approval', ...overrides },
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

@@ -65,36 +65,38 @@ async function main() {
   const inspectId = command === 'inspect' ? z.uuid().parse(arg) : undefined;
   const confirmation = command === 'confirm' ? paperRecoveryInput.parse(JSON.parse(readFileSync(0, 'utf8'))) : undefined;
   const kis = KisClient.fromEnvironment();
-  const root = fileURLToPath(new URL('../.local/vts-test-runner/', import.meta.url));
-  const folder = join(root, kis.accountFingerprint());
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  if (realpathSync(folder) !== folder) throw new Error('전용 원장의 실제 경로를 확인하세요.');
-  const lock = new DatabaseSync(join(folder, 'lock.sqlite'));
   try {
-    // An OS-released SQLite lock also protects Store startup recovery across CLI invocations.
-    lock.exec('BEGIN IMMEDIATE');
-    const store = new Store(join(folder, 'ledger.sqlite'), {});
+    const root = fileURLToPath(new URL('../.local/vts-test-runner/', import.meta.url));
+    const folder = join(root, kis.accountFingerprint());
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    if (realpathSync(folder) !== folder) throw new Error('전용 원장의 실제 경로를 확인하세요.');
+    const lock = new DatabaseSync(join(folder, 'lock.sqlite'));
     try {
-      const paper = new PaperBroker(store, kis);
-      if (command === 'status') {
-        const account = await kis.balance(true);
-        console.log(JSON.stringify({ mode: 'vts-test-runner', connected: account.connected, complete: account.status.complete, observedAt: account.status.observedAt, localOrders: store.paperOrders().length, maxOrderAmount: null, maxAttempts: null, signalExpiryMs: null }));
-      } else if (command === 'orders') {
-        console.log(JSON.stringify((await paper.refresh(true)).orders.map(summary)));
-      } else if (inspectId) {
-        const preview = await paper.inspectRecovery(inspectId);
-        console.log(JSON.stringify({ evidenceId: preview.evidenceId, candidates: preview.candidates.map(o => ({brokerId:o.brokerId,organization:o.organization,date:o.date,code:o.code,side:o.side,qty:o.qty,price:o.price,filled:o.filled,remaining:o.remaining})) }));
-      } else if (confirmation) {
-        console.log(JSON.stringify(summary(await paper.confirmRecovery(confirmation))));
-      } else {
-        for (const input of batch) {
-          const order = await testOrder(store, kis, input);
-          console.log(JSON.stringify(summary(order)));
-          if (order.status === 'unknown' || order.status === 'rejected') { process.exitCode = 1; break; }
+      // An OS-released SQLite lock also protects Store startup recovery across CLI invocations.
+      lock.exec('BEGIN IMMEDIATE');
+      const store = new Store(join(folder, 'ledger.sqlite'), {});
+      try {
+        const paper = new PaperBroker(store, kis);
+        if (command === 'status') {
+          const account = await kis.balance(true);
+          console.log(JSON.stringify({ mode: 'vts-test-runner', connected: account.connected, complete: account.status.complete, observedAt: account.status.observedAt, localOrders: store.paperOrders().length, maxOrderAmount: null, maxAttempts: null, signalExpiryMs: null }));
+        } else if (command === 'orders') {
+          console.log(JSON.stringify((await paper.refresh(true)).orders.map(summary)));
+        } else if (inspectId) {
+          const preview = await paper.inspectRecovery(inspectId);
+          console.log(JSON.stringify({ evidenceId: preview.evidenceId, candidates: preview.candidates.map(o => ({brokerId:o.brokerId,organization:o.organization,date:o.date,code:o.code,side:o.side,qty:o.qty,price:o.price,filled:o.filled,remaining:o.remaining})) }));
+        } else if (confirmation) {
+          console.log(JSON.stringify(summary(await paper.confirmRecovery(confirmation))));
+        } else {
+          for (const input of batch) {
+            const order = await testOrder(store, kis, input);
+            console.log(JSON.stringify(summary(order)));
+            if (order.status === 'unknown' || order.status === 'rejected') { process.exitCode = 1; break; }
+          }
         }
-      }
-    } finally { store.close(); }
-  } finally { lock.close(); }
+      } finally { store.close(); }
+    } finally { lock.close(); }
+  } finally { kis.close(); }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

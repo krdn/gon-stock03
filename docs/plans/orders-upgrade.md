@@ -65,9 +65,9 @@
 
 1. **대조 시각(`lastMatchedAt`) 및 체결·취소 근거 추출 (`displayOrders(db)`)**:
    - 주문별로 `SELECT body FROM paper_audit WHERE request_id = ? ORDER BY rowid DESC`를 `iterate()`로 순회한다.
-   - `lastMatchedAt`은 `paper_order_checks`가 없는 구형 원장이나 `unknown` 주문, 역순 시각 삽입 레코드에서도 과거 시각으로 후퇴하지 않도록 조건(`reconcile | recovery-confirm`, 4개 유효 상태, `evidence.tradeDate === order.tradeDate`, 유효 `observedAt`)을 만족하는 **전체 유효 감사 관측시각의 최댓값**과 `paper_order_checks.observed_at` 중 최댓값으로 계산한다. 이때 이미 체결 근거 추출이 끝났거나 체결 보강 대상이 아닌 주문은 `evidence.orders` 배열 순회와 Zod 검증을 건너뛰고 `action`·`after`·`observedAt` 헤더만 확인해 오버헤드를 제거한다.
+   - `lastMatchedAt`은 `paper_order_checks`가 없는 구형 원장이나 `unknown` 주문, 역순 시각 삽입 레코드에서도 과거 시각으로 후퇴하지 않도록 조건(`reconcile | recovery-confirm`, 4개 유효 상태, `evidence.tradeDate === order.tradeDate`, 유효 `observedAt`)을 만족하는 **전체 유효 감사 관측시각의 최댓값**과 `paper_order_checks.observed_at` 중 최댓값으로 계산한다. 이때 이미 체결 근거 추출이 끝났거나 체결 보강 대상이 아닌 주문은 **근거 확정 후 `evidence.orders` 배열 순회 및 Zod 검증을 생략한다(단, 감사 본문 읽기 및 `JSON.parse` 비용은 잔존하며, 감사 3건·근거 있음 실측 `64.3~66.6 ms` 중 본문 읽기·`JSON.parse`가 약 `52 ms`를 차지하지만 폴링 금지 원칙으로 실시간 경로를 차단하지 않는다).**
    - `displayOrders(db)` 반환 표시 객체에서 `brokerId`와 `organization`이 유효한 KIS 계약 문자열(`brokerId`: `/^[0-9]{1,10}$/` 및 `> 0`, `organization`: `/^[0-9]{1,5}$/` 및 `> 0`)이 아니면 문자열 추정 변환 없이 해당 손상 선택 필드를 제거(`undefined` 생략)하고 체결 근거 보강도 생략하여 소비자 `paperLedgerSchema.parse()` 정합성을 보장한다.
-   - `evidence.orders` 순회 시 무관한 주문의 손상 행과 **`server/kis.ts:13` KIS 기관번호 계약(`/^[0-9]{1,5}$/` 및 `Number(org) > 0`)에 부합하는 유효한 다른 기관번호 행만 타 기관 주문으로 제외**하며, `'BROKEN'`·빈 문자열·공백·비문자열·누락 등 판별 불가한 손상 기관번호나 숫자형 주문번호 중복, 유효하지 않은 `orderType`·`remaining` 모순을 가진 동일 `(brokerId, tradeDate, code)` 후보가 있으면 해당 감사를 모호한 것으로 판단해 전체 기각한다.
+   - `evidence.orders` 순회 시 무관한 주문의 손상 행과 **`server/kis.ts`의 `organizationId` 스키마 계약(`/^\d{1,5}$/` 및 `Number(value) > 0`, 주문번호는 동일 파일의 `brokerId` `/^\d{1,10}$/`)에 부합하는 유효한 다른 기관번호 행만 타 기관 주문으로 제외**하며, `'BROKEN'`·빈 문자열·공백·비문자열·누락 등 판별 불가한 손상 기관번호나 숫자형 주문번호 중복, 유효하지 않은 `orderType`·`remaining` 모순을 가진 동일 `(brokerId, tradeDate, code)` 후보가 있으면 해당 감사를 모호한 것으로 판단해 전체 기각한다. *(알려진 경미 엣지: 현행 서버 `peekNormalizedBrokerId`는 공백 포함 주문번호 문자열을 매칭하지 않고 `peek.date !== sanitizedOrder.tradeDate`는 숫자형 날짜를 문자열 거래일과 동치로 보지 않으므로, 공백 패딩 주문번호 또는 숫자형 날짜로 손상된 중복 행은 동일 주문 후보가 아닌 비일치 행으로 건너뛴다.)*
    - `fillAmount`는 `order.filled > 0` 및 양의 안전 정수일 때만 채택하고, `confirmedCancelQty`는 명시적 안전 정수(`>= 0`)이면서 `order.filled + confirmedCancelQty + order.remaining === order.qty`를 만족할 때만 채택한다(서로 다른 감사의 금액·취소수량 혼용 금지).
    - **`realtime.ts` `dailyHolding().entryPrice`와의 관계**: 정상적인 단일 대조 근거에서는 `averageFillPrice(order)`와 `dailyHolding().entryPrice`가 정확히 일치한다. 다만 표시용 보강은 `remaining` 일치, 동일 식별자 내 손상·모순 중복 후보 기각, 서로 다른 감사 근거 혼용 금지, 양의 안전 정수 검증을 추가로 요구하므로 비정상·부분 손상 근거에서는 표시용 보강이 더 보수적으로 `undefined`를 반환한다.
 2. **장전·전략 출처 판정 (`origin`)**:
@@ -80,6 +80,7 @@
      - `${path}-journal`이 존재하거나 `${path}-wal`만 있고 `${path}-shm`이 없는 경우에는 DB를 열지 않고 즉시 `unavailable`로 차단해 미커밋 rollback journal 노출과 새 `-shm` sidecar 생성을 원천 차단한다.
      - `${path}-wal`과 `${path}-shm`이 함께 존재하는 경우(기존 버전 열람 원장, `readPreparedRun()` 호출 원장, WAL 커밋 후 강제 종료 원장)에는 일반 `new DatabaseSync(path, { readOnly: true })`로 열어 새 파일 생성 없이 WAL 최신 커밋 상태까지 정확히 읽는다.
      - sidecar가 전혀 없는 닫힌 아카이브는 `pathToFileURL(path)` 기반 안전 인코딩 URI(`?immutable=1`, 한글·`?`·`#`·`%20`·공백 안전 처리)와 `{ readOnly: true }`로 연다.
+     - *(검사~열람 경합 경계)* `hasSidecarFile`(`lstatSync`) 확인과 `new DatabaseSync(...)` 열람 사이에는 파일시스템 수준의 비원자적 창(TOCTOU)이 존재한다. 본 보장은 외부 프로세스가 닫힌 아카이브 파일을 동시에 다시 열어 쓰기 전환하지 않는 운영 경계(고정 실행 매니페스트·닫힌 아카이브 전용)를 전제로 한다.
 
 ### 3.3 HTTP 엔드포인트 보강 (`server/http.ts`)
 
@@ -137,5 +138,5 @@
 | HTTP `GET /api/kis/ledger` (체결·취소 근거 부재 최악 조건) | — | `52.46 ms` / `57.79 ms` | 3개 감사를 끝까지 순회하는 구형 무근거 원장 조건 |
 | HTTP `GET /api/kis/history` (닫힌 아카이브 1개 `500×3×50`) | `19.93 ms` / `27.01 ms` | `59.27 ms` / `79.81 ms` | `immutable=1` 읽기 전용 열람 + `paperLedgerSchema` 파싱 + 마스터 1회 결합 포함 |
 
-- 기존 `paper_audit_request` 인덱스를 그대로 사용하므로 신규 SQLite 인덱스나 캐시 테이블 추가는 불필요하며, 체결 근거가 전혀 없는 최악 조건(`500×3×50`)에서도 중앙값 약 `53~65 ms` 수준으로 응답한다.
+- 기존 `paper_audit_request` 인덱스를 그대로 사용하므로 신규 SQLite 인덱스나 캐시 테이블 추가는 불필요하다. 감사 3건·근거 있음 조건(`500×3×50`)에서 실측 `64.3~66.6 ms`(체결 근거 부재 최악 조건 포함 약 `52.5~66.6 ms`)가 관측되며, 주원인은 감사 본문 읽기 및 `JSON.parse`(약 `52 ms`)다. 근거 확정 후 `evidence.orders` Zod 검증을 생략해 추가 스키마 비용을 줄이고, 주기적 폴링 금지 원칙으로 실시간 체결 경로를 차단하지 않는다.
 - **주기적 폴링 금지 원칙**: 본 조회는 Node 단일 이벤트 루프 위에서 동기식 SQLite 읽기를 수행하므로 실시간 WebSocket 체결·통보 처리를 방해하지 않도록 `/api/kis/ledger`와 `/api/kis/history`에 주기적 폴링(타이머 반복 호출)을 절대 두지 않으며, 화면 진입·사용자 수동 새로고침·`reconciledAt` 변경 시에만 호출한다.
