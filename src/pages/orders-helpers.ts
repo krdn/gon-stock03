@@ -256,10 +256,25 @@ export async function runSyncStateAfterAction(
     if (initial === 'timeout' || timedOut) return 'failed';
     if (initial === 'ok' || initial === 'restarted') return initial;
 
+    // 추월 선행 GET(appliedSeq >= minSeq)이 이미 최신 상태를 성공적으로 반영 완료했다면 후속 정기 폴링까지 추가 대기하지 않는다.
+    const settledSuccess = (): 'ok' | 'restarted' | null => {
+      if (
+        deps.tracker.appliedSeq >= minSeq
+        && (deps.tracker.appliedOutcome === 'ok' || deps.tracker.appliedOutcome === 'restarted')
+      ) {
+        return deps.tracker.appliedOutcome;
+      }
+      return null;
+    };
+    const earlySuccess = settledSuccess();
+    if (earlySuccess !== null) return earlySuccess;
+
     let lastWaitedSeq = minSeq;
     // 연쇄 추월·폴링 중첩 시 무한 대기를 막기 위해 후속 inFlight 대기는 최대 3회 및 전체 상한(15초)으로 제한한다.
     for (let attempt = 0; attempt < maxFollowUpWaits; attempt++) {
       if (timedOut) return 'failed';
+      const loopSuccess = settledSuccess();
+      if (loopSuccess !== null) return loopSuccess;
       let latestPendingSeq = -1;
       let latestPending: Promise<RefreshStateOutcome> | null = null;
       for (const [seq, promise] of deps.tracker.inFlight.entries()) {
