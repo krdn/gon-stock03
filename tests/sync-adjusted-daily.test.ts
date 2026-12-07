@@ -17,6 +17,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -2803,8 +2804,18 @@ test('[PR A-2] crossCheckDailyBars 단위 경계(날짜 누락·supersedesEventI
     (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_CROSS_CHECK_INPUT',
   );
 
-  // 4) scripts/sync-adjusted-daily.ts 전체 AST에서 adjusted / raw 및 raw / adjusted 순환 유도 나눗셈 0건 검증
-  const scriptSource = readFileSync(path.resolve('scripts/sync-adjusted-daily.ts'), 'utf8');
+  // 4) scripts/sync-adjusted-daily.ts 및 scripts/sync-adjusted-daily/*.ts 전체 AST에서 adjusted / raw 및 raw / adjusted 순환 유도 나눗셈 0건 검증
+  const syncModulesDir = path.resolve('scripts/sync-adjusted-daily');
+  const syncTargetFiles = [
+    path.resolve('scripts/sync-adjusted-daily.ts'),
+    ...(existsSync(syncModulesDir)
+      ? readdirSync(syncModulesDir)
+          .filter((name) => name.endsWith('.ts') && !name.endsWith('.d.ts'))
+          .sort()
+          .map((name) => path.join(syncModulesDir, name))
+      : []),
+  ];
+  assert.ok(syncTargetFiles.length >= 2, '분할된 scripts/sync-adjusted-daily/*.ts 모듈이 스캔 대상에 포함되어야 합니다.');
   type AstNode = { type: string; [key: string]: unknown };
   const isNode = (v: unknown): v is AstNode =>
     typeof v === 'object' && v !== null && typeof (v as Record<string, unknown>).type === 'string';
@@ -2832,27 +2843,30 @@ test('[PR A-2] crossCheckDailyBars 단위 경계(날짜 누락·supersedesEventI
   const hasRawPrice = (tokens: readonly string[]): boolean =>
     tokens.some((t) => /(?:^|_)(?:raw)(?:bar|close|open|high|low|price)?$/.test(t) || t.includes('rawclose'));
 
-  const ast = parseAst(scriptSource, { lang: 'ts' }) as unknown as AstNode;
   const circularFindings: string[] = [];
-  walk(ast, (node) => {
-    if (
-      (node.type === 'BinaryExpression' && node.operator === '/') ||
-      (node.type === 'AssignmentExpression' && node.operator === '/=')
-    ) {
-      const leftTokens = collectTokens(node.left);
-      const rightTokens = collectTokens(node.right);
-      // 상대오차 정규화식 Math.abs(expected - actual) / Math.max(1, actual)만 예외(분모에 raw 포함 시 차단)
-      const isNorm =
-        node.type === 'BinaryExpression' &&
-        isNode(node.left) &&
-        node.left.type === 'CallExpression' &&
-        !hasRawPrice(rightTokens);
-      if (isNorm) return;
-      if ((hasAdjPrice(leftTokens) && hasRawPrice(rightTokens)) || (hasRawPrice(leftTokens) && hasAdjPrice(rightTokens))) {
-        circularFindings.push(`순환 유도 나눗셈 탐지: left=[${leftTokens.join(',')}] right=[${rightTokens.join(',')}]`);
+  for (const targetFile of syncTargetFiles) {
+    const scriptSource = readFileSync(targetFile, 'utf8');
+    const ast = parseAst(scriptSource, { lang: 'ts' }) as unknown as AstNode;
+    walk(ast, (node) => {
+      if (
+        (node.type === 'BinaryExpression' && node.operator === '/') ||
+        (node.type === 'AssignmentExpression' && node.operator === '/=')
+      ) {
+        const leftTokens = collectTokens(node.left);
+        const rightTokens = collectTokens(node.right);
+        // 상대오차 정규화식 Math.abs(expected - actual) / Math.max(1, actual)만 예외(분모에 raw 포함 시 차단)
+        const isNorm =
+          node.type === 'BinaryExpression' &&
+          isNode(node.left) &&
+          node.left.type === 'CallExpression' &&
+          !hasRawPrice(rightTokens);
+        if (isNorm) return;
+        if ((hasAdjPrice(leftTokens) && hasRawPrice(rightTokens)) || (hasRawPrice(leftTokens) && hasAdjPrice(rightTokens))) {
+          circularFindings.push(`${path.basename(targetFile)}: 순환 유도 나눗셈 탐지: left=[${leftTokens.join(',')}] right=[${rightTokens.join(',')}]`);
+        }
       }
-    }
-  });
+    });
+  }
   assert.deepEqual(circularFindings, [], `순환 유도 나눗셈이 발견되었습니다: ${circularFindings.join('; ')}`);
 });
 
