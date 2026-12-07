@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import type { Socket } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -383,6 +384,9 @@ test('항목 6: server.close는 유휴 keep-alive 소켓을 즉시 정리하고 
       assert.ok(elapsedMs < 1_500, `유휴 keep-alive 소켓이 즉시 정리되어야 합니다 (경과: ${elapsedMs}ms)`);
     } finally {
       agent.destroy();
+      if (server.listening) {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
       store.close();
     }
   }
@@ -413,6 +417,7 @@ test('항목 6: server.close는 유휴 keep-alive 소켓을 즉시 정리하고 
     );
     const server = makeServer(store, kis, [0]);
     const agent = new HttpAgent({ keepAlive: true, keepAliveMsecs: 30_000 });
+    let activeClientReq: ReturnType<typeof httpRequest> | null = null;
     let responsePromise: Promise<{ status: number | undefined; body: string }> | null = null;
     let closePromise: Promise<void> | null = null;
     try {
@@ -424,27 +429,28 @@ test('항목 6: server.close는 유휴 keep-alive 소켓을 즉시 정리하고 
         });
       });
 
+      const req = httpRequest(
+        `http://127.0.0.1:${port}/api/kis/orderbook`,
+        {
+          method: 'POST',
+          agent,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Workbench': 'local',
+            Connection: 'keep-alive',
+          },
+        },
+      );
+      activeClientReq = req;
       responsePromise = new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
-        const req = httpRequest(
-          `http://127.0.0.1:${port}/api/kis/orderbook`,
-          {
-            method: 'POST',
-            agent,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Workbench': 'local',
-              Connection: 'keep-alive',
-            },
-          },
-          res => {
-            const chunks: Buffer[] = [];
-            res.on('data', chunk => chunks.push(chunk));
-            res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
-          },
-        );
+        req.on('response', res => {
+          const chunks: Buffer[] = [];
+          res.on('data', chunk => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+        });
         req.on('error', reject);
-        req.end(JSON.stringify({ code: '005930' }));
       });
+      req.end(JSON.stringify({ code: '005930' }));
       responsePromise.catch(() => {});
 
       // C-m3: 활성 요청 진입 대기에 전용 실패 기한(5초)을 적용해 무한 대기를 방지한다.
@@ -487,8 +493,12 @@ test('항목 6: server.close는 유휴 keep-alive 소켓을 즉시 정리하고 
       releaseInFlight();
       if (closePromise) {
         await closePromise.catch(() => {});
-      } else if (server.listening) {
-        await new Promise<void>(resolve => server.close(() => resolve()));
+      } else {
+        activeClientReq?.destroy();
+        agent.destroy();
+        if (server.listening) {
+          await new Promise<void>(resolve => server.close(() => resolve()));
+        }
       }
       agent.destroy();
       store.close();
@@ -1071,14 +1081,18 @@ test('R3 회귀: 구형 500건 버퍼(플래그 누락) fail-closed 409, 정확�
       assert.equal(persisted500.demoReviseReceipts?.length, MAX_DEMO_REVISE_RECEIPTS);
       assert.equal(persisted500.demoReviseReceiptsEvicted, false);
 
-      // demoReviseReceiptsEvicted === false 상태에서 HTTP 원시 JSON 비노출 확인
-      const stateRawFalse = await (await fetch(`${srv.url}/api/state`)).text();
+      // demoReviseReceiptsEvicted === false 상태에서 HTTP 200 및 원시 JSON 비노출 확인
+      const stateResFalse = await fetch(`${srv.url}/api/state`);
+      assert.equal(stateResFalse.status, 200);
+      const stateRawFalse = await stateResFalse.text();
       assertNoInternalKeys(stateRawFalse, 'GET /api/state (evicted=false)');
-      const placeRetryRawFalse = await (await fetch(`${srv.url}/api/orders`, {
+      const placeRetryResFalse = await fetch(`${srv.url}/api/orders`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 60_000, requestId: placeReqId }),
-      })).text();
+      });
+      assert.equal(placeRetryResFalse.status, 200);
+      const placeRetryRawFalse = await placeRetryResFalse.text();
       assertNoInternalKeys(placeRetryRawFalse, 'POST /api/orders (evicted=false)');
     } finally {
       await srv.close();
@@ -1102,14 +1116,18 @@ test('R3 회귀: 구형 500건 버퍼(플래그 누락) fail-closed 409, 정확�
       const persisted501 = store.read() as ReturnType<Store['read']> & { demoReviseReceiptsEvicted?: boolean };
       assert.equal(persisted501.demoReviseReceiptsEvicted, true);
 
-      // demoReviseReceiptsEvicted === true 상태에서 GET /api/state · POST /api/orders 원시 JSON 비노출 확인
-      const stateRawTrue = await (await fetch(`${srv.url}/api/state`)).text();
+      // demoReviseReceiptsEvicted === true 상태에서 HTTP 200 및 GET /api/state · POST /api/orders 원시 JSON 비노출 확인
+      const stateResTrue = await fetch(`${srv.url}/api/state`);
+      assert.equal(stateResTrue.status, 200);
+      const stateRawTrue = await stateResTrue.text();
       assertNoInternalKeys(stateRawTrue, 'GET /api/state (evicted=true)');
-      const placeRetryRawTrue = await (await fetch(`${srv.url}/api/orders`, {
+      const placeRetryResTrue = await fetch(`${srv.url}/api/orders`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ code: '005930', side: 'buy', qty: 1, price: 60_000, requestId: placeReqId }),
-      })).text();
+      });
+      assert.equal(placeRetryResTrue.status, 200);
+      const placeRetryRawTrue = await placeRetryResTrue.text();
       assertNoInternalKeys(placeRetryRawTrue, 'POST /api/orders (evicted=true)');
 
       // 이제 퇴거 발생(true) 이후이므로 무토큰 미적중(퇴거된 firstReqId 및 신규 무토큰) 모두 409 차단 + 원장·revision 불변
@@ -1130,6 +1148,318 @@ test('R3 회귀: 구형 500건 버퍼(플래그 누락) fail-closed 409, 정확�
     } finally {
       await srv.close();
       store.close();
+    }
+  }
+});
+
+test('이슈 #373: 인플라이트 요청 강제 중단으로 socket close 후 res close가 역순 발화해도 종료 소켓이 sockets Map에 재삽입되지 않는다', async () => {
+  const waitWithTimeout = async <T>(promise: Promise<T>, label: string, ms = 5_000): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} 대기 시간(${ms}ms) 초과`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  // 1) server.close 경로: 중단된 소켓 재삽입 누수 0건 + 유휴 keep-alive 즉시 종료 유지
+  {
+    const store = new Store(':memory:');
+    let releaseInFlight: () => void = () => {};
+    let inFlightEntered: () => void = () => {};
+    const inFlightGate = new Promise<void>(resolve => { releaseInFlight = resolve; });
+    const enteredPromise = new Promise<void>(resolve => { inFlightEntered = resolve; });
+    const kis = new KisClient(
+      { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+      async url => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+        if (u.includes('inquire-asking-price-exp-ccn')) {
+          inFlightEntered();
+          await inFlightGate;
+          return Response.json({
+            rt_cd: '0',
+            output1: { askp1: '72900', askp_rsqn1: '10', bidp1: '72800', bidp_rsqn1: '20', total_askp_rsqn: '10', total_bidp_rsqn: '20', aspr_acpt_hour: '100000' },
+          });
+        }
+        return Response.json({ rt_cd: '0' });
+      },
+      0,
+    );
+    const server = makeServer(store, kis, [0]);
+    const idleAgent = new HttpAgent({ keepAlive: true, keepAliveMsecs: 30_000 });
+    let abortedClientReq: ReturnType<typeof httpRequest> | null = null;
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
+      });
+
+      const closeOrder: string[] = [];
+      let capturedServerSocket: Socket | null = null;
+      const serverSocketClosed = new Promise<void>(resolve => {
+        server.once('connection', sock => {
+          capturedServerSocket = sock;
+          sock.once('close', () => {
+            closeOrder.push('socket:close');
+            resolve();
+          });
+        });
+      });
+      const serverResClosed = new Promise<void>(resolve => {
+        server.once('request', (_req, res) => {
+          res.once('close', () => {
+            closeOrder.push('res:close');
+            resolve();
+          });
+        });
+      });
+
+      abortedClientReq = httpRequest(
+        `http://127.0.0.1:${port}/api/kis/orderbook`,
+        {
+          method: 'POST',
+          agent: false,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Workbench': 'local',
+          },
+        },
+      );
+      abortedClientReq.on('error', () => {});
+      abortedClientReq.end(JSON.stringify({ code: '005930' }));
+
+      await waitWithTimeout(enteredPromise, '인플라이트 핸들러 진입');
+      abortedClientReq.destroy();
+
+      await waitWithTimeout(Promise.all([serverSocketClosed, serverResClosed]), '서버 소켓·응답 close 완료');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(closeOrder, ['socket:close', 'res:close']);
+      assert.ok(capturedServerSocket !== null);
+      const closedSocket: Socket = capturedServerSocket;
+      assert.equal(closedSocket.destroyed, true);
+
+      releaseInFlight();
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      // 정상 유휴 keep-alive 소켓도 동시에 열어 즉시 정리 동작이 유지되는지 함께 확인한다.
+      const idleStatus = await new Promise<number | undefined>((resolve, reject) => {
+        const req = httpRequest(
+          `http://127.0.0.1:${port}/api/state`,
+          { method: 'GET', agent: idleAgent, headers: { Connection: 'keep-alive' } },
+          res => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(idleStatus, 200);
+
+      let destroyCallsDuringClose = 0;
+      const origDestroy = closedSocket.destroy.bind(closedSocket);
+      closedSocket.destroy = ((...args: Parameters<typeof origDestroy>) => {
+        destroyCallsDuringClose += 1;
+        return origDestroy(...args);
+      }) as typeof closedSocket.destroy;
+
+      const t0 = Date.now();
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+      const elapsedMs = Date.now() - t0;
+
+      assert.equal(
+        destroyCallsDuringClose,
+        0,
+        '이미 close되어 제거된 소켓이 sockets Map에 재삽입되어 server.close 시 destroy()가 재호출되면 안 됩니다',
+      );
+      assert.ok(elapsedMs < 1_500, `유휴 keep-alive 소켓은 즉시 정리되어야 합니다 (경과: ${elapsedMs}ms)`);
+    } finally {
+      releaseInFlight();
+      abortedClientReq?.destroy();
+      idleAgent.destroy();
+      if (server.listening) {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+      store.close();
+    }
+  }
+
+  // 2) stopAndCloseStore 경로: 중단 소켓 재삽입 0건 + 동일 keep-alive 소켓 순차 요청 및 활성 드레인 보호 유지
+  {
+    const store = new Store(':memory:');
+    let releaseAbortGate: () => void = () => {};
+    let abortEntered: () => void = () => {};
+    const abortGate = new Promise<void>(resolve => { releaseAbortGate = resolve; });
+    const abortEnteredPromise = new Promise<void>(resolve => { abortEntered = resolve; });
+
+    let releaseDrainGate: () => void = () => {};
+    let drainEntered: () => void = () => {};
+    const drainGate = new Promise<void>(resolve => { releaseDrainGate = resolve; });
+    const drainEnteredPromise = new Promise<void>(resolve => { drainEntered = resolve; });
+
+    let orderbookCallIndex = 0;
+    const kis = new KisClient(
+      { key: 'fixture-key', secret: 'fixture-secret', account: '12345678', product: '01' },
+      async url => {
+        const u = String(url);
+        if (u.endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+        if (u.includes('inquire-asking-price-exp-ccn')) {
+          orderbookCallIndex += 1;
+          if (orderbookCallIndex === 1) {
+            abortEntered();
+            await abortGate;
+          } else {
+            drainEntered();
+            await drainGate;
+          }
+          return Response.json({
+            rt_cd: '0',
+            output1: { askp1: '72900', askp_rsqn1: '10', bidp1: '72800', bidp_rsqn1: '20', total_askp_rsqn: '10', total_bidp_rsqn: '20', aspr_acpt_hour: '100000' },
+          });
+        }
+        return Response.json({ rt_cd: '0' });
+      },
+      0,
+    );
+    const server = makeServer(store, kis, [0]);
+    const keepAliveAgent = new HttpAgent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 1 });
+    let abortedReq: ReturnType<typeof httpRequest> | null = null;
+    let activeDrainReq: ReturnType<typeof httpRequest> | null = null;
+    let stopPromise: ReturnType<typeof server.stopAndCloseStore> | null = null;
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
+      });
+
+      let abortedServerSocket: Socket | null = null;
+      const socketClosed = new Promise<void>(resolve => {
+        server.once('connection', sock => {
+          abortedServerSocket = sock;
+          sock.once('close', () => resolve());
+        });
+      });
+      const resClosed = new Promise<void>(resolve => {
+        server.once('request', (_req, res) => {
+          res.once('close', () => resolve());
+        });
+      });
+
+      abortedReq = httpRequest(
+        `http://127.0.0.1:${port}/api/kis/orderbook`,
+        {
+          method: 'POST',
+          agent: false,
+          headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        },
+      );
+      abortedReq.on('error', () => {});
+      abortedReq.end(JSON.stringify({ code: '005930' }));
+
+      await waitWithTimeout(abortEnteredPromise, '1차 중단용 요청 진입');
+      abortedReq.destroy();
+      await waitWithTimeout(Promise.all([socketClosed, resClosed]), '1차 중단 소켓·응답 close');
+      releaseAbortGate();
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      assert.ok(abortedServerSocket !== null);
+      const closedAbortedSocket: Socket = abortedServerSocket;
+      let destroyCallsDuringStop = 0;
+      const origDestroy = closedAbortedSocket.destroy.bind(closedAbortedSocket);
+      closedAbortedSocket.destroy = ((...args: Parameters<typeof origDestroy>) => {
+        destroyCallsDuringStop += 1;
+        return origDestroy(...args);
+      }) as typeof closedAbortedSocket.destroy;
+
+      // 동일 keep-alive 소켓에서 1차 완료(GET /api/state) 후 2차 인플라이트(POST /api/kis/orderbook) 진입
+      const firstStatus = await new Promise<number | undefined>((resolve, reject) => {
+        const req = httpRequest(
+          `http://127.0.0.1:${port}/api/state`,
+          { method: 'GET', agent: keepAliveAgent, headers: { Connection: 'keep-alive' } },
+          res => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(firstStatus, 200);
+
+      const secondReq = httpRequest(
+        `http://127.0.0.1:${port}/api/kis/orderbook`,
+        {
+          method: 'POST',
+          agent: keepAliveAgent,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Workbench': 'local',
+            Connection: 'keep-alive',
+          },
+        },
+      );
+      activeDrainReq = secondReq;
+      const secondResponsePromise = new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+        secondReq.on('response', res => {
+          const chunks: Buffer[] = [];
+          res.on('data', chunk => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+        });
+        secondReq.on('error', reject);
+      });
+      secondReq.end(JSON.stringify({ code: '000660' }));
+      secondResponsePromise.catch(() => {});
+
+      await waitWithTimeout(drainEnteredPromise, '2차 드레인 보호 요청 진입');
+
+      let stopSettled = false;
+      stopPromise = server.stopAndCloseStore(2_500).then(res => {
+        stopSettled = true;
+        return res;
+      });
+
+      await new Promise(resolve => setTimeout(resolve, 40));
+      assert.equal(stopSettled, false, '활성 요청 진행 중에는 stopAndCloseStore가 조기 완료되지 않아야 합니다');
+
+      releaseDrainGate();
+      const secondResponse = await waitWithTimeout(secondResponsePromise, '2차 드레인 요청 응답 수신');
+      assert.equal(secondResponse.status, 200);
+
+      const stopResult = await waitWithTimeout(stopPromise, 'stopAndCloseStore 완료');
+      assert.equal(stopResult.ok, true);
+      assert.equal(stopResult.drained, true);
+      assert.equal(
+        destroyCallsDuringStop,
+        0,
+        'stopAndCloseStore 실행 시 이미 닫힌 소켓에 destroy()가 재호출되면 안 됩니다',
+      );
+    } finally {
+      releaseAbortGate();
+      releaseDrainGate();
+      abortedReq?.destroy();
+      if (stopPromise) {
+        await stopPromise.catch(() => {});
+      } else {
+        activeDrainReq?.destroy();
+        keepAliveAgent.destroy();
+        if (server.listening) {
+          await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+        store.close();
+      }
+      keepAliveAgent.destroy();
     }
   }
 });
