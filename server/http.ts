@@ -430,7 +430,9 @@ export function makeServer(
   /**
    * `PaperAutopilot.onRiskUpdated(): void`는 외부 네트워크 호출이 없는 로컬 SQLite 동기 `void` 계약이다.
    * 저장소 커밋 직후 동일 동기 턴에서 즉시 호출하며, 비정상 스텁이 thenable을 반환하더라도 `await`로
-   * HTTP 응답·후속 `POST /api/risk` 커밋·종료 드레인을 블로킹하지 않고 거부 핸들러만 비차단 부착해 격리한다.
+   * HTTP 응답·후속 `POST /api/risk` 커밋·종료 드레인을 블로킹하지 않는다.
+   * 완료를 기다리지 않고 이행 시 고정 경고(`risk_updated_hook_async_ignored`)를,
+   * 거부 시 격리 경고(`risk_updated_hook_isolated`)를 남기도록 핸들러만 비차단 부착해 격리한다.
    */
   const invokeRiskUpdatedHookSafely = (committedRevision: number): void => {
     let hookOutcome: unknown;

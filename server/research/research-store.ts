@@ -107,8 +107,16 @@ export const DEFAULT_BASELINE_GENOME_ID =
 /** 신규 queued 라운드가 lease 획득 전 오판 회수되지 않도록 보호하는 기본 유예 기간(ms). */
 export const QUEUED_ORPHAN_GRACE_MS = 30_000;
 
+/** 비차단 SQLite 쓰기 잠금 재시도 기본값(단일 연결 `PRAGMA busy_timeout = 0` + async 백오프). */
+export const DEFAULT_DB_BUSY_RETRY_BUDGET_MS = 1_500;
+export const DEFAULT_DB_BUSY_INITIAL_BACKOFF_MS = 10;
+export const DEFAULT_DB_BUSY_MAX_BACKOFF_MS = 120;
+export const DEFAULT_DB_BUSY_RETRY_AFTER_SEC = 2;
+const DEFAULT_SYNC_BUSY_TIMEOUT_MS = 5_000;
+
 const MAX_SYMLINK_HOPS = 40;
 const SQLITE_SIDECAR_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
+const DB_SIDECAR_ONLY_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SEEDS_DIR = path.resolve(MODULE_DIR, '..', '..', 'rsi', 'seeds');
@@ -327,6 +335,219 @@ export function assertIsolatedResearchDbPath(
         }
       }
     }
+  }
+}
+
+export interface DbFileIdentity {
+  readonly absPath: string;
+  readonly dev: number | bigint;
+  readonly ino: number | bigint;
+}
+
+export interface AsyncDbWriteRetryOptions {
+  retryBudgetMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  retryAfterSec?: number;
+}
+
+export interface AtomicAblationCasResult {
+  persisted: boolean;
+  existingAblation: AblationReport | null;
+}
+
+export type AtomicCandidateInsertResult =
+  | { kind: 'committed'; candidate: ResearchCandidateRecord }
+  | { kind: 'drift'; lockedTotalTrials: number };
+
+/**
+ * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED`) 예외 여부를 판별한다.
+ */
+export function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { errcode?: unknown; code?: unknown; errstr?: unknown; message?: unknown };
+  const errcode = typeof rec.errcode === 'number' ? rec.errcode : null;
+  if (errcode === 5 || errcode === 6 || errcode === 261 || errcode === 517) {
+    return true;
+  }
+  const text = `${String(rec.errstr ?? '')} ${String(rec.message ?? '')}`.toLowerCase();
+  return (
+    text.includes('database is locked') ||
+    text.includes('database table is locked') ||
+    text.includes('sqlite_busy') ||
+    text.includes('sqlite_locked')
+  );
+}
+
+/**
+ * 지정 파일 경로의 현재 `{ absPath, dev, ino }` 식별자를 캡처한다(심볼릭 링크·비정규 파일이면 null).
+ * - raw FD를 열지 않고 `lstatSync`만 사용하여 Linux POSIX `fcntl` 잠금을 보존한다.
+ */
+export function captureDbFileIdentity(dbPath: string): DbFileIdentity | null {
+  const trimmed = dbPath.trim();
+  if (trimmed === ':memory:') return null;
+  const absPath = path.resolve(trimmed);
+  const lst = lstatSync(absPath, { throwIfNoEntry: false });
+  if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
+    return null;
+  }
+  return { absPath, dev: lst.dev, ino: lst.ino };
+}
+
+/**
+ * DB 본체 및 사이드카(`-wal`, `-shm`, `-journal`)의 심볼릭 링크·비정규 파일·물리 격리 위반을 검증한다.
+ */
+export function assertDbAndSidecarsSafe(absPath: string, workspaceDbPath?: string): void {
+  if (workspaceDbPath && workspaceDbPath.trim().length > 0) {
+    assertIsolatedResearchDbPath(absPath, workspaceDbPath);
+  }
+  const mainLst = lstatSync(absPath, { throwIfNoEntry: false });
+  if (mainLst && (mainLst.isSymbolicLink() || !mainLst.isFile())) {
+    throw new ResearchHttpError(
+      409,
+      'INVALID_DB_PATH',
+      '연구 DB 경로가 심볼릭 링크이거나 정규 파일이 아닙니다.',
+    );
+  }
+  for (const suffix of DB_SIDECAR_ONLY_SUFFIXES) {
+    const sidecarPath = `${absPath}${suffix}`;
+    const sLst = lstatSync(sidecarPath, { throwIfNoEntry: false });
+    if (sLst && (sLst.isSymbolicLink() || !sLst.isFile())) {
+      throw new ResearchHttpError(
+        409,
+        'INVALID_DB_PATH',
+        `연구 DB 사이드카(${suffix})가 심볼릭 링크이거나 비정상 파일입니다.`,
+      );
+    }
+  }
+}
+
+/**
+ * raw `openSync`/`closeSync` 없이 `lstatSync`만으로 단일 연결 쓰기 진입 직전
+ * 파일 존재·비심볼릭·`dev`/`ino` 일치·물리 격리를 검증한다.
+ */
+function verifyDbFileForWrite(params: {
+  absPath: string;
+  workspaceDbPath?: string;
+  expectedIdentity: DbFileIdentity | null;
+}): DbFileIdentity {
+  const { absPath, workspaceDbPath, expectedIdentity } = params;
+  assertDbAndSidecarsSafe(absPath, workspaceDbPath);
+
+  const st = lstatSync(absPath, { throwIfNoEntry: false });
+  if (!st) {
+    throw new ResearchHttpError(
+      409,
+      'DB_FILE_MISSING',
+      '연구 DB 파일이 존재하지 않아 쓰기 트랜잭션을 중단했습니다.',
+    );
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new ResearchHttpError(
+      409,
+      'INVALID_DB_PATH',
+      '심볼릭 링크이거나 정규 파일이 아닌 경로로는 연구 DB를 기록할 수 없습니다.',
+    );
+  }
+  if (
+    expectedIdentity !== null &&
+    (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)
+  ) {
+    throw new ResearchHttpError(
+      409,
+      'DB_IDENTITY_MISMATCH',
+      '연구 DB 파일 식별자(dev/ino)가 초기 기준과 불일치하여 쓰기를 거부했습니다.',
+    );
+  }
+  if (workspaceDbPath && workspaceDbPath.trim() !== ':memory:') {
+    const wsStat = lstatSync(path.resolve(workspaceDbPath.trim()), { throwIfNoEntry: false });
+    if (wsStat && wsStat.dev === st.dev && wsStat.ino === st.ino) {
+      throw new ResearchHttpError(
+        409,
+        'FORBIDDEN_SHARED_WORKSPACE_DB',
+        '연구 DB 파일이 운영 workspace DB와 동일한 inode를 가리킵니다.',
+      );
+    }
+  }
+  return { absPath, dev: st.dev, ino: st.ino };
+}
+
+/**
+ * `BEGIN IMMEDIATE` 직후 경로의 `dev`/`ino` 및 사이드카 심볼릭 링크를 재확인한다.
+ */
+function assertPathMatchesVerifiedIdentity(
+  absPath: string,
+  verified: DbFileIdentity,
+  workspaceDbPath?: string,
+): void {
+  assertDbAndSidecarsSafe(absPath, workspaceDbPath);
+  const current = lstatSync(absPath, { throwIfNoEntry: false });
+  if (
+    !current ||
+    current.isSymbolicLink() ||
+    !current.isFile() ||
+    current.dev !== verified.dev ||
+    current.ino !== verified.ino
+  ) {
+    throw new ResearchHttpError(
+      409,
+      'DB_IDENTITY_MISMATCH',
+      '트랜잭션 잠금 획득 시점에 연구 DB 파일이 교체되었거나 삭제되었습니다.',
+    );
+  }
+}
+
+function sleepAbortable(
+  ms: number,
+  signal?: AbortSignal,
+  closeSignal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted || closeSignal?.aborted) {
+    return Promise.reject(
+      new ResearchHttpError(
+        503,
+        'SERVICE_CLOSING',
+        '연구 서비스가 종료 중이어서 DB 쓰기 재시도를 중단했습니다.',
+      ),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+      closeSignal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(
+        new ResearchHttpError(
+          503,
+          'SERVICE_CLOSING',
+          '연구 서비스가 종료 중이어서 DB 쓰기 재시도를 중단했습니다.',
+        ),
+      );
+    };
+    // 호출자가 await하는 제한 재시도 타이머이므로 .unref()를 호출하지 않고(독립 프로세스 exit 13 방지)
+    // 정상 완료·abort 모두에서 clearTimeout으로 명시 정리한다.
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    closeSignal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function parseJsonSafeOrNull<T>(raw: unknown): T | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
   }
 }
 
@@ -2291,6 +2512,8 @@ export class ResearchStore {
   preMigrationBackupPath: string | null = null;
   private readonly nowFn: () => number;
   private readonly db: DatabaseSync;
+  private readonly dbIdentity: DbFileIdentity | null;
+  private readonly closeController = new AbortController();
   private inTx = false;
   private closed = false;
 
@@ -2331,11 +2554,20 @@ export class ResearchStore {
       this.initSchema();
       this.loadFrozenSeedsIdempotent(options.seedsDir ?? DEFAULT_SEEDS_DIR);
       this.recoverInterruptedRunsOnBoot();
+      this.dbIdentity =
+        this.researchDbPath === ':memory:' ? null : captureDbFileIdentity(this.researchDbPath);
     } catch (err) {
       this.db.close();
       this.closed = true;
       throw err;
     }
+  }
+
+  /**
+   * 초기화 시점 캡처된 파일 기반 DB의 기준 `{ absPath, dev, ino }` 식별자를 반환한다(`:memory:`는 null).
+   */
+  getDbFileIdentity(): DbFileIdentity | null {
+    return this.dbIdentity;
   }
 
   private queryScalarNumber(sql: string, key = 'cnt'): number {
@@ -5017,11 +5249,230 @@ export class ResearchStore {
     return this.getGenome(genome.id)!;
   }
 
+  /**
+   * 단일 `this.db` 연결을 재사용하여(별도 FD 재오픈 0건 — POSIX `fcntl` 잠금 보존):
+   * 1) 파일 DB의 `lstatSync` 존재·비심볼릭·`dev`/`ino`·물리 격리 검증,
+   * 2) `PRAGMA busy_timeout = 0` 즉시 try-lock `BEGIN IMMEDIATE` 및 `finally` 원복,
+   * 3) 잠금 경합(`SQLITE_BUSY`/`SQLITE_LOCKED`) 시 이벤트 루프를 블로킹하지 않는
+   *    abortable async 지수 백오프 재시도(예산 소진 시 `503 DB_BUSY` + `Retry-After`,
+   *    `signal` 또는 `store.close()` 시 `503 SERVICE_CLOSING` 즉시 중단)
+   * 를 수행한다.
+   */
+  private async runVerifiedImmediateWriteTx<T>(params: {
+    expectedIdentity?: DbFileIdentity | null;
+    retry?: AsyncDbWriteRetryOptions;
+    signal?: AbortSignal;
+    execute: () => { commit: boolean; value: T };
+  }): Promise<T> {
+    const isFileDb = this.researchDbPath !== ':memory:';
+    const effectiveExpectedIdentity =
+      params.expectedIdentity !== undefined ? params.expectedIdentity : this.dbIdentity;
+
+    const retryBudgetMs = Math.max(
+      0,
+      Math.floor(params.retry?.retryBudgetMs ?? DEFAULT_DB_BUSY_RETRY_BUDGET_MS),
+    );
+    const initialBackoffMs = Math.max(
+      1,
+      Math.floor(params.retry?.initialBackoffMs ?? DEFAULT_DB_BUSY_INITIAL_BACKOFF_MS),
+    );
+    const maxBackoffMs = Math.max(
+      initialBackoffMs,
+      Math.floor(params.retry?.maxBackoffMs ?? DEFAULT_DB_BUSY_MAX_BACKOFF_MS),
+    );
+    const retryAfterSec = Math.max(
+      1,
+      Math.floor(params.retry?.retryAfterSec ?? DEFAULT_DB_BUSY_RETRY_AFTER_SEC),
+    );
+
+    const deadlineMs = Date.now() + retryBudgetMs;
+    let backoffMs = initialBackoffMs;
+
+    const throwIfClosedOrAborted = (): void => {
+      if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+        throw new ResearchHttpError(
+          503,
+          'SERVICE_CLOSING',
+          '연구 서비스가 종료 중이어서 DB 쓰기를 중단했습니다.',
+        );
+      }
+    };
+
+    while (true) {
+      throwIfClosedOrAborted();
+
+      let verified: DbFileIdentity | null = null;
+      if (isFileDb) {
+        verified = verifyDbFileForWrite({
+          absPath: this.researchDbPath,
+          workspaceDbPath: this.workspaceDbPath,
+          expectedIdentity: effectiveExpectedIdentity,
+        });
+      }
+
+      throwIfClosedOrAborted();
+
+      const prevBusyTimeoutRow = this.db.prepare('PRAGMA busy_timeout').get() as
+        | { timeout?: unknown }
+        | undefined;
+      const prevBusyTimeout =
+        typeof prevBusyTimeoutRow?.timeout === 'number' &&
+        Number.isFinite(prevBusyTimeoutRow.timeout) &&
+        prevBusyTimeoutRow.timeout >= 0
+          ? Math.floor(prevBusyTimeoutRow.timeout)
+          : DEFAULT_SYNC_BUSY_TIMEOUT_MS;
+
+      let retryWaitMs: number | null = null;
+      let txStarted = false;
+      try {
+        this.db.exec('PRAGMA busy_timeout = 0;');
+        this.db.exec('PRAGMA foreign_keys = ON;');
+        throwIfClosedOrAborted();
+
+        if (this.inTx) {
+          throw new ResearchHttpError(
+            503,
+            'DB_BUSY',
+            '연구 DB 단일 연결이 이미 트랜잭션을 수행 중입니다. 잠시 후 다시 시도하세요.',
+            { retryAfterSec },
+          );
+        }
+
+        this.db.exec('BEGIN IMMEDIATE;');
+        txStarted = true;
+        this.inTx = true;
+
+        throwIfClosedOrAborted();
+        if (isFileDb && verified !== null) {
+          assertPathMatchesVerifiedIdentity(this.researchDbPath, verified, this.workspaceDbPath);
+        }
+
+        const outcome = params.execute();
+        throwIfClosedOrAborted();
+        if (outcome.commit) {
+          this.db.exec('COMMIT;');
+        } else {
+          this.db.exec('ROLLBACK;');
+        }
+        txStarted = false;
+        this.inTx = false;
+        return outcome.value;
+      } catch (err) {
+        if (txStarted) {
+          try {
+            if (!this.closed) {
+              this.db.exec('ROLLBACK;');
+            }
+          } catch {
+            // 롤백 중 이중 예외 무시
+          }
+          txStarted = false;
+          this.inTx = false;
+        }
+
+        if (isSqliteBusyError(err)) {
+          throwIfClosedOrAborted();
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            throw new ResearchHttpError(
+              503,
+              'DB_BUSY',
+              '연구 DB 쓰기 잠금 경합이 지속되어 저장에 실패했습니다. 잠시 후 다시 시도하세요.',
+              { retryAfterSec },
+            );
+          }
+          const jitterMax = Math.min(10, Math.max(2, Math.floor(backoffMs * 0.25)));
+          const jitter = Math.floor(Math.random() * jitterMax);
+          retryWaitMs = Math.min(remainingMs, backoffMs + jitter);
+          backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+        } else {
+          throw err;
+        }
+      } finally {
+        if (!this.closed) {
+          try {
+            this.db.exec(`PRAGMA busy_timeout = ${prevBusyTimeout};`);
+          } catch {
+            // 원복 예외 무시
+          }
+        }
+      }
+
+      if (retryWaitMs !== null) {
+        await sleepAbortable(retryWaitMs, params.signal, this.closeController.signal);
+      }
+    }
+  }
+
   saveGenomeAblation(genomeId: string, ablation: AblationReport): void {
     const now = new Date().toISOString();
     this.db
       .prepare('UPDATE research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?')
       .run(JSON.stringify(ablation), now, genomeId);
+  }
+
+  /**
+   * 단일 연결(`this.db`)에서 비차단 async 재시도(`PRAGMA busy_timeout = 0`) +
+   * 파일 식별자(`dev`/`ino`)·심볼릭 링크 검증 하에
+   * `BEGIN IMMEDIATE` 내 `WHERE genome_id = ? AND ablation_json IS NULL` 원자적 CAS UPDATE를 수행한다.
+   */
+  async saveGenomeAblationAtomicCas(params: {
+    genomeId: string;
+    ablation: AblationReport;
+    expectedIdentity?: DbFileIdentity | null;
+    retry?: AsyncDbWriteRetryOptions;
+    signal?: AbortSignal;
+    beforeCommitHook?: (genomeId: string) => void | Promise<void>;
+  }): Promise<AtomicAblationCasResult> {
+    if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+      return { persisted: false, existingAblation: null };
+    }
+
+    if (params.beforeCommitHook) {
+      await params.beforeCommitHook(params.genomeId);
+    }
+
+    if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+      return { persisted: false, existingAblation: null };
+    }
+
+    return this.runVerifiedImmediateWriteTx<AtomicAblationCasResult>({
+      expectedIdentity: params.expectedIdentity,
+      retry: params.retry,
+      signal: params.signal,
+      execute: () => {
+        if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
+          return {
+            commit: false,
+            value: { persisted: false, existingAblation: null },
+          };
+        }
+        const now = new Date().toISOString();
+        const updateResult = this.db
+          .prepare(
+            'UPDATE research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ? AND ablation_json IS NULL',
+          )
+          .run(JSON.stringify(params.ablation), now, params.genomeId);
+
+        if (Number(updateResult.changes ?? 0) === 1) {
+          return {
+            commit: true,
+            value: { persisted: true, existingAblation: null },
+          };
+        }
+
+        const existingRow = this.db
+          .prepare('SELECT ablation_json FROM research_genomes WHERE genome_id = ?')
+          .get(params.genomeId) as { ablation_json?: unknown } | undefined;
+        return {
+          commit: false,
+          value: {
+            persisted: false,
+            existingAblation: parseJsonSafeOrNull<AblationReport>(existingRow?.ablation_json),
+          },
+        };
+      },
+    });
   }
 
   getGenome(genomeId: string): ResearchGenomeRecord | null {
@@ -5205,13 +5656,7 @@ export class ResearchStore {
     return rows.map((r) => this.mapArenaRow(r));
   }
 
-  /**
-   * 불변 승격 후보(Candidate) 레코드를 생성한다.
-   */
-  insertCandidate(candidate: ResearchCandidateRecord): ResearchCandidateRecord {
-    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(candidate.recommendedStage)) {
-      throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 추천 승격 단계입니다.');
-    }
+  private insertCandidateRow(candidate: ResearchCandidateRecord): ResearchCandidateRecord {
     this.db
       .prepare(
         `INSERT INTO research_candidates (
@@ -5233,6 +5678,54 @@ export class ResearchStore {
         candidate.createdAt,
       );
     return this.getCandidate(candidate.id)!;
+  }
+
+  /**
+   * 불변 승격 후보(Candidate) 레코드를 생성한다.
+   */
+  insertCandidate(candidate: ResearchCandidateRecord): ResearchCandidateRecord {
+    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(candidate.recommendedStage)) {
+      throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 추천 승격 단계입니다.');
+    }
+    return this.insertCandidateRow(candidate);
+  }
+
+  /**
+   * 단일 연결(`this.db`)의 `BEGIN IMMEDIATE` 쓰기 잠금 하에서 위험 정지 재검사·
+   * 최신 누적 시행 수(`totalTrials`) 일치 검증·Candidate INSERT를 원자적으로 결합한다.
+   */
+  async insertCandidateIfTrialsMatch(params: {
+    candidate: ResearchCandidateRecord;
+    nBudget: number;
+    expectedEffectiveNCumulative: number;
+    assertNotHalted?: () => void;
+    expectedIdentity?: DbFileIdentity | null;
+    retry?: AsyncDbWriteRetryOptions;
+    signal?: AbortSignal;
+  }): Promise<AtomicCandidateInsertResult> {
+    if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(params.candidate.recommendedStage)) {
+      throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 추천 승격 단계입니다.');
+    }
+    return this.runVerifiedImmediateWriteTx<AtomicCandidateInsertResult>({
+      expectedIdentity: params.expectedIdentity,
+      retry: params.retry,
+      signal: params.signal,
+      execute: () => {
+        params.assertNotHalted?.();
+        const lockedTotalTrials = this.countCumulativeTrials();
+        if (Math.max(params.nBudget, lockedTotalTrials) !== params.expectedEffectiveNCumulative) {
+          return {
+            commit: false,
+            value: { kind: 'drift', lockedTotalTrials },
+          };
+        }
+        const inserted = this.insertCandidateRow(params.candidate);
+        return {
+          commit: true,
+          value: { kind: 'committed', candidate: inserted },
+        };
+      },
+    });
   }
 
   getCandidate(candidateId: string): ResearchCandidateRecord | null {
@@ -5568,6 +6061,7 @@ export class ResearchStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.closeController.abort();
     this.db.close();
   }
 }

@@ -24,14 +24,7 @@ import type {
   StrategyFamily,
   StrategyGenomeV1,
 } from '../../shared/quant/types.ts';
-import {
-  getStoreDbIdentity,
-  lookupGenomeAblationColdReadOnly,
-  registerStoreDbIdentity,
-  saveGenomeAblationAtomicCas,
-  type AsyncDbWriteRetryOptions,
-  type AtomicAblationCasResult,
-} from './ablation-db.ts';
+import { lookupGenomeAblationColdReadOnly } from './ablation-db.ts';
 import { ArenaEngine } from './arena-engine.ts';
 import { readAutopilotStatus } from './autopilot-status-reader.ts';
 import {
@@ -48,7 +41,12 @@ import {
 import { readPaperFeedback } from './paper-feedback-reader.ts';
 import { evaluateAndCreateCandidate } from './promotion.ts';
 import { ResearchRunner } from './research-runner.ts';
-import { ResearchStore, assertIsolatedResearchDbPath } from './research-store.ts';
+import {
+  ResearchStore,
+  assertIsolatedResearchDbPath,
+  type AsyncDbWriteRetryOptions,
+  type AtomicAblationCasResult,
+} from './research-store.ts';
 import { readLocalRsiRuns } from './rsi-runs-reader.ts';
 import {
   ALLOWED_PROMOTION_STAGES,
@@ -364,8 +362,6 @@ export function createResearchService(options: ResearchMountOptions): ResearchSe
     queuedOrphanGraceMs: options.queuedOrphanGraceMs,
     now: options.now,
   });
-  // 초기 파일 기반 DB의 기준 dev/ino 식별자를 기록해 재오픈 시 교체·삭제를 탐지한다.
-  registerStoreDbIdentity(store);
 
   const runner = new ResearchRunner({
     store,
@@ -1181,12 +1177,10 @@ export function createResearchMount(
               if (svc.isClosed() || svc.shutdownSignal.aborted || svc.store.isClosed()) {
                 return;
               }
-              // 메인 스레드 전용 비차단 async SQL CAS (`PRAGMA busy_timeout = 0` + `BEGIN IMMEDIATE` + `WHERE ablation_json IS NULL`)
-              const casResult = await saveGenomeAblationAtomicCas({
-                store: svc.store,
+              // 단일 연결 비차단 async SQL CAS (`PRAGMA busy_timeout = 0` + `BEGIN IMMEDIATE` + `WHERE ablation_json IS NULL`)
+              const casResult = await svc.store.saveGenomeAblationAtomicCas({
                 genomeId: rec.genomeId,
                 ablation: computed.ablation,
-                expectedIdentity: getStoreDbIdentity(svc.store),
                 retry: mergedOptions.dbWriteRetry,
                 signal: svc.shutdownSignal,
                 beforeCommitHook: mergedOptions.beforeAblationCasCommit,

@@ -33,12 +33,7 @@ import { Worker, type WorkerOptions } from 'node:worker_threads';
 import { parseAst } from 'vite';
 import { makeServer } from '../server/http.ts';
 import { KisClient } from '../server/kis.ts';
-import {
-  lookupGenomeAblationColdReadOnly,
-  registerStoreDbIdentity,
-  runVerifiedImmediateWriteTx,
-  saveGenomeAblationAtomicCas,
-} from '../server/research/ablation-db.ts';
+import { lookupGenomeAblationColdReadOnly } from '../server/research/ablation-db.ts';
 import { ArenaEngine } from '../server/research/arena-engine.ts';
 import {
   ComputePoolOverloadedError,
@@ -53,11 +48,13 @@ import { evaluateAndCreateCandidate } from '../server/research/promotion.ts';
 import {
   DEFAULT_BASELINE_GENOME_ID,
   ResearchStore,
+  createResearchStoreForTesting,
 } from '../server/research/research-store.ts';
 import {
   createResearchMount,
   type ResearchMountOptions,
 } from '../server/research/routes.ts';
+import type { AblationReport } from '../shared/quant/types.ts';
 import { Store } from '../server/store.ts';
 import { runPairedAblation } from '../shared/quant/bootstrap.ts';
 import {
@@ -1286,16 +1283,14 @@ test('8. [R2 M2] 외부 SQLite 연결이 저장 직전 sentinel을 커밋해도 
     });
     try {
       const memGid = DEFAULT_BASELINE_GENOME_ID;
-      const firstWrite = await saveGenomeAblationAtomicCas({
-        store: memStore,
+      const firstWrite = await memStore.saveGenomeAblationAtomicCas({
         genomeId: memGid,
-        ablation: { seed: 'mem-first' } as any,
+        ablation: { seed: 'mem-first' } as unknown as AblationReport,
       });
       assert.equal(firstWrite.persisted, true);
-      const secondWrite = await saveGenomeAblationAtomicCas({
-        store: memStore,
+      const secondWrite = await memStore.saveGenomeAblationAtomicCas({
         genomeId: memGid,
-        ablation: { seed: 'mem-overwrite-attempt' } as any,
+        ablation: { seed: 'mem-overwrite-attempt' } as unknown as AblationReport,
       });
       assert.equal(secondWrite.persisted, false);
       assert.equal((secondWrite.existingAblation as any)?.seed, 'mem-first');
@@ -2201,10 +2196,9 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
     }, 40);
 
     const t0 = performance.now();
-    const casRes1 = await saveGenomeAblationAtomicCas({
-      store: direct.service.store,
+    const casRes1 = await direct.service.store.saveGenomeAblationAtomicCas({
       genomeId: gidSameLoop,
-      ablation: { seed: 'r3-m2-same-loop-ok', arms: { U: {}, H: {}, E: {} } } as any,
+      ablation: { seed: 'r3-m2-same-loop-ok', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
       retry: { retryBudgetMs: 1_500 },
     });
     const elapsed1 = performance.now() - t0;
@@ -2307,10 +2301,9 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
 
     let casRes2;
     try {
-      casRes2 = await saveGenomeAblationAtomicCas({
-        store: direct.service.store,
+      casRes2 = await direct.service.store.saveGenomeAblationAtomicCas({
         genomeId: gidExternalLock,
-        ablation: { seed: 'r3-m2-after-250ms-lock', arms: { U: {}, H: {}, E: {} } } as any,
+        ablation: { seed: 'r3-m2-after-250ms-lock', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
         retry: { retryBudgetMs: 1_500 },
       });
     } finally {
@@ -2333,22 +2326,25 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
       researchDbPath: resPath,
       dbWriteRetry: { retryBudgetMs: 90, initialBackoffMs: 10, maxBackoffMs: 30, retryAfterSec: 3 },
     });
-    const longLock = await spawnControlledExclusiveLock(15_000);
     try {
-      const busyPromoRes = await fetch(
-        `${tightDirect.baseUrl}/api/research/runs/${run1.run.id}/candidates`,
-        {
-          method: 'POST',
-          headers: POST_HEADERS,
-          body: '{}',
-        },
-      );
-      assert.equal(busyPromoRes.status, 503, '재시도 예산 소진 시 HTTP 503을 반환해야 합니다.');
-      assert.equal(busyPromoRes.headers.get('retry-after'), '3');
-      const busyBody = (await busyPromoRes.json()) as Record<string, any>;
-      assert.equal(busyBody.code, 'DB_BUSY');
+      const longLock = await spawnControlledExclusiveLock(15_000);
+      try {
+        const busyPromoRes = await fetch(
+          `${tightDirect.baseUrl}/api/research/runs/${run1.run.id}/candidates`,
+          {
+            method: 'POST',
+            headers: POST_HEADERS,
+            body: '{}',
+          },
+        );
+        assert.equal(busyPromoRes.status, 503, '재시도 예산 소진 시 HTTP 503을 반환해야 합니다.');
+        assert.equal(busyPromoRes.headers.get('retry-after'), '3');
+        const busyBody = (await busyPromoRes.json()) as Record<string, unknown>;
+        assert.equal(busyBody.code, 'DB_BUSY');
+      } finally {
+        await longLock.releaseAndJoin();
+      }
     } finally {
-      await longLock.releaseAndJoin();
       await tightDirect.close();
     }
 
@@ -2391,8 +2387,11 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
       assert.ok(failedState !== null, 'DB_BUSY 발생 시 ablation job이 영구 running에 갇히지 않고 failed로 전이되어야 합니다.');
       assert.equal(failedState.errorCode, 'DB_BUSY');
     } finally {
-      await Promise.all(ablLocks.map((lock) => lock.releaseAndJoin()));
-      await busyAblDirect.close();
+      try {
+        await Promise.allSettled(ablLocks.map((lock) => lock.releaseAndJoin()));
+      } finally {
+        await busyAblDirect.close();
+      }
     }
   } finally {
     await direct.close();
@@ -2404,10 +2403,9 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
   const dir = makeTmpDir('gon-stock03-pr2b-r3-m3-');
   const wsPath = join(dir, 'workspace.sqlite');
 
-  // 1) DB 파일 삭제 후 쓰기 재오픈 -> DB_FILE_MISSING 거부 및 빈 파일 생성 0개
+  // 1) DB 파일 삭제 후 단일 연결 쓰기 진입 -> DB_FILE_MISSING 거부 및 빈 파일 생성 0개
   const delPath = join(dir, 'deleted-case.sqlite');
   const delStore = new ResearchStore({ researchDbPath: delPath, workspaceDbPath: wsPath });
-  registerStoreDbIdentity(delStore);
   try {
     unlinkSync(delPath);
     if (existsSync(`${delPath}-wal`)) unlinkSync(`${delPath}-wal`);
@@ -2415,12 +2413,11 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
 
     await assert.rejects(
       () =>
-        saveGenomeAblationAtomicCas({
-          store: delStore,
+        delStore.saveGenomeAblationAtomicCas({
           genomeId: DEFAULT_BASELINE_GENOME_ID,
-          ablation: { seed: 'must-not-create-empty' } as any,
+          ablation: { seed: 'must-not-create-empty' } as unknown as AblationReport,
         }),
-      (err: any) => err?.code === 'DB_FILE_MISSING',
+      (err: { code?: string }) => err?.code === 'DB_FILE_MISSING',
     );
     assert.equal(
       existsSync(delPath),
@@ -2434,7 +2431,6 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
   // 2) DB 파일을 다른 inode로 교체 -> DB_IDENTITY_MISMATCH 거부 및 교체 파일 무수정
   const swapPath = join(dir, 'swapped-case.sqlite');
   const swapStore = new ResearchStore({ researchDbPath: swapPath, workspaceDbPath: wsPath });
-  registerStoreDbIdentity(swapStore);
   try {
     const replacementContent = 'REPLACEMENT_INODE_SENTINEL_UNTOUCHED';
     unlinkSync(swapPath);
@@ -2444,12 +2440,11 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
 
     await assert.rejects(
       () =>
-        saveGenomeAblationAtomicCas({
-          store: swapStore,
+        swapStore.saveGenomeAblationAtomicCas({
           genomeId: DEFAULT_BASELINE_GENOME_ID,
-          ablation: { seed: 'must-not-touch-swapped' } as any,
+          ablation: { seed: 'must-not-touch-swapped' } as unknown as AblationReport,
         }),
-      (err: any) => err?.code === 'DB_IDENTITY_MISMATCH',
+      (err: { code?: string }) => err?.code === 'DB_IDENTITY_MISMATCH',
     );
     assert.equal(
       readFileSync(swapPath, 'utf8'),
@@ -2464,7 +2459,6 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
   const symMainPath = join(dir, 'sym-main.sqlite');
   const symTargetPath = join(dir, 'sym-target.sqlite');
   const symStore = new ResearchStore({ researchDbPath: symMainPath, workspaceDbPath: wsPath });
-  registerStoreDbIdentity(symStore);
   try {
     writeFileSync(symTargetPath, 'SYMLINK_TARGET_UNTOUCHED', 'utf8');
     unlinkSync(symMainPath);
@@ -2474,12 +2468,11 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
 
     await assert.rejects(
       () =>
-        saveGenomeAblationAtomicCas({
-          store: symStore,
+        symStore.saveGenomeAblationAtomicCas({
           genomeId: DEFAULT_BASELINE_GENOME_ID,
-          ablation: { seed: 'must-reject-symlink' } as any,
+          ablation: { seed: 'must-reject-symlink' } as unknown as AblationReport,
         }),
-      (err: any) => err?.code === 'INVALID_DB_PATH',
+      (err: { code?: string }) => err?.code === 'INVALID_DB_PATH',
     );
     assert.equal(readFileSync(symTargetPath, 'utf8'), 'SYMLINK_TARGET_UNTOUCHED');
   } finally {
@@ -2493,7 +2486,6 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
     writeFileSync(scTarget, 'DECOY', 'utf8');
 
     const scStore = new ResearchStore({ researchDbPath: scPath, workspaceDbPath: wsPath });
-    registerStoreDbIdentity(scStore);
     const scSidecarPath = `${scPath}${suffix}`;
     try {
       if (existsSync(scSidecarPath)) unlinkSync(scSidecarPath);
@@ -2501,12 +2493,11 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
 
       await assert.rejects(
         () =>
-          saveGenomeAblationAtomicCas({
-            store: scStore,
+          scStore.saveGenomeAblationAtomicCas({
             genomeId: DEFAULT_BASELINE_GENOME_ID,
-            ablation: { seed: 'must-reject-sidecar-symlink' } as any,
+            ablation: { seed: 'must-reject-sidecar-symlink' } as unknown as AblationReport,
           }),
-        (err: any) => err?.code === 'INVALID_DB_PATH',
+        (err: { code?: string }) => err?.code === 'INVALID_DB_PATH',
       );
 
       assert.throws(
@@ -2516,7 +2507,7 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
             workspaceDbPath: wsPath,
             genomeId: DEFAULT_BASELINE_GENOME_ID,
           }),
-        (err: any) => err?.code === 'INVALID_DB_PATH',
+        (err: { code?: string }) => err?.code === 'INVALID_DB_PATH',
       );
     } finally {
       if (existsSync(scSidecarPath)) unlinkSync(scSidecarPath);
@@ -2770,13 +2761,19 @@ test('18. [R3-m2] onWorkerSpawned 예외 시 즉시 terminate -> SPAWN_FAILED ·
 // =============================================================================
 
 test('19. [R4-B1] raw openSync/closeSync 0건 및 Linux /proc/locks POSIX 잠금 보존(DELETE 2->2, WAL 1->1) + 타 프로세스 SQLITE_BUSY 차단', async () => {
-  // AST 정적 확인: ablation-db.ts 코드에 raw openSync/closeSync/fstatSync 식별자 참조 0건
+  // AST 정적 확인: ablation-db.ts는 콜드 읽기 전용이며 raw openSync/closeSync/fstatSync 및 별도 쓰기 재오픈이 0건이어야 함
   const ablationDbSrc = readFileSync(
     resolve(REPO_ROOT, 'server/research/ablation-db.ts'),
     'utf8',
   );
   const ablationAst = parseAst(ablationDbSrc, { lang: 'ts' });
-  const forbiddenFsIds = new Set(['openSync', 'closeSync', 'fstatSync']);
+  const forbiddenFsIds = new Set([
+    'openSync',
+    'closeSync',
+    'fstatSync',
+    'runVerifiedImmediateWriteTx',
+    'saveGenomeAblationAtomicCas',
+  ]);
   const foundFsIds: string[] = [];
   const walkIds = (node: unknown): void => {
     if (!node || typeof node !== 'object') return;
@@ -2793,7 +2790,16 @@ test('19. [R4-B1] raw openSync/closeSync 0건 및 Linux /proc/locks POSIX 잠금
     }
   };
   walkIds(ablationAst);
-  assert.deepEqual(foundFsIds, [], `ablation-db.ts에 금지 raw FD 호출이 없어야 합니다: ${JSON.stringify(foundFsIds)}`);
+  assert.deepEqual(
+    foundFsIds,
+    [],
+    `ablation-db.ts에 금지 raw FD 또는 별도 쓰기 재오픈 식별자가 없어야 합니다: ${JSON.stringify(foundFsIds)}`,
+  );
+  assert.equal(
+    ablationDbSrc.includes('?mode=rw'),
+    false,
+    'ablation-db.ts는 별도 ?mode=rw 쓰기 연결을 열지 않아야 합니다.',
+  );
 
   const readLocksForIno = (ino: number): string[] => {
     const raw = readFileSync('/proc/locks', 'utf8');
@@ -2807,13 +2813,30 @@ test('19. [R4-B1] raw openSync/closeSync 0건 및 Linux /proc/locks POSIX 잠금
     const wsPath = join(dir, 'workspace.sqlite');
     const dbPath = join(dir, 'research.sqlite');
 
-    const holder = new DatabaseSync(dbPath);
+    let capturedStoreDb: DatabaseSync | null = null;
+    const store = createResearchStoreForTesting(
+      { researchDbPath: dbPath, workspaceDbPath: wsPath },
+      {
+        configureDatabase: (db) => {
+          capturedStoreDb = db;
+        },
+      },
+    );
+    let holder: DatabaseSync | null = null;
     try {
-      holder.exec(`PRAGMA journal_mode = ${mode};`);
-      holder.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);');
-      holder.exec("INSERT INTO t VALUES (1, 'init');");
+      assert.ok(capturedStoreDb !== null);
+      if (mode === 'DELETE') {
+        const modeRow = (capturedStoreDb as DatabaseSync)
+          .prepare('PRAGMA journal_mode = DELETE')
+          .get() as { journal_mode?: string };
+        assert.equal(modeRow.journal_mode?.toLowerCase(), 'delete');
+      }
+
+      holder = new DatabaseSync(dbPath);
       holder.exec('BEGIN IMMEDIATE;');
-      holder.exec("INSERT INTO t VALUES (2, 'holding');");
+      holder
+        .prepare('UPDATE research_genomes SET updated_at = ? WHERE genome_id = ?')
+        .run(new Date().toISOString(), DEFAULT_BASELINE_GENOME_ID);
 
       const st = statSync(dbPath);
       const beforeLocks = readLocksForIno(st.ino);
@@ -2824,20 +2847,25 @@ test('19. [R4-B1] raw openSync/closeSync 0건 및 Linux /proc/locks POSIX 잠금
         `${mode} 모드 BEGIN IMMEDIATE 직후 /proc/locks 잠금 수는 ${expectedCount}건이어야 합니다(실측=${beforeLocks.length}, lines=${JSON.stringify(beforeLocks)}).`,
       );
 
-      // R4 쓰기 헬퍼 호출 -> DB_BUSY 수신
+      // ResearchStore 단일 연결 비차단 CAS 쓰기 호출 -> 503 DB_BUSY 수신
       await assert.rejects(
         () =>
-          runVerifiedImmediateWriteTx({
-            dbPath,
-            workspaceDbPath: wsPath,
-            expectedIdentity: { absPath: resolve(dbPath), dev: st.dev, ino: st.ino },
+          store.saveGenomeAblationAtomicCas({
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+            ablation: { seed: 'should-not-run' } as unknown as AblationReport,
             retry: { retryBudgetMs: 40, initialBackoffMs: 10, maxBackoffMs: 20, retryAfterSec: 1 },
-            execute: (db) => {
-              db.exec("INSERT INTO t VALUES (3, 'should-not-run');");
-              return { commit: true, value: 'ok' };
-            },
           }),
-        (err: any) => err?.status === 503 && err?.code === 'DB_BUSY',
+        (err: { status?: number; code?: string }) => err?.status === 503 && err?.code === 'DB_BUSY',
+      );
+
+      // 단일 연결 PRAGMA busy_timeout이 0으로 누수되지 않고 기본값(5000ms)으로 원복되었는지 확인
+      const restoredTimeout = (capturedStoreDb as DatabaseSync)
+        .prepare('PRAGMA busy_timeout')
+        .get() as { timeout?: number };
+      assert.equal(
+        restoredTimeout.timeout,
+        5_000,
+        `${mode} 모드 DB_BUSY 후에도 단일 연결 PRAGMA busy_timeout은 5000으로 원복되어야 합니다.`,
       );
 
       // DB_BUSY 반환 직후에도 기존 연결의 본체 POSIX 잠금이 1건도 해제되지 않고 그대로 보존됨
@@ -2879,10 +2907,11 @@ test('19. [R4-B1] raw openSync/closeSync 0건 및 Linux /proc/locks POSIX 잠금
       holder.exec('ROLLBACK;');
     } finally {
       try {
-        holder.close();
+        holder?.close();
       } catch {
         // 무시
       }
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   }
@@ -3108,39 +3137,35 @@ test('22. [R4-m1] 별도 핸들 없는 독립 Node 프로세스에서 40ms 락 �
   const dir = makeTmpDir('gon-stock03-pr2b-r4-m1-standalone-');
   const wsPath = join(dir, 'workspace.sqlite');
   const dbPath = join(dir, 'research.sqlite');
+  const lockFlagPath = join(dir, 'lock-ready.flag');
 
-  const initDb = new DatabaseSync(dbPath);
-  initDb.exec('PRAGMA journal_mode = WAL; CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);');
-  initDb.exec("INSERT INTO kv VALUES ('slot', 'before');");
-  initDb.close();
-
-  const st = statSync(dbPath);
-  const ablationDbUrl = pathToFileURL(
-    resolve(REPO_ROOT, 'server/research/ablation-db.ts'),
+  const researchStoreUrl = pathToFileURL(
+    resolve(REPO_ROOT, 'server/research/research-store.ts'),
   ).href;
 
-  // 부모 프로세스가 BEGIN IMMEDIATE 락을 선점해 두고, 자식 시작 후 40ms 뒤 해제
-  const holder = new DatabaseSync(dbPath);
-  holder.exec('BEGIN IMMEDIATE;');
-  holder.exec("UPDATE kv SET v = 'holding' WHERE k = 'slot';");
-
+  const holderRef: { db: DatabaseSync | null } = { db: null };
   let releaseTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     const childScript = `
-      import { runVerifiedImmediateWriteTx } from ${JSON.stringify(ablationDbUrl)};
+      import { existsSync } from 'node:fs';
+      import { DEFAULT_BASELINE_GENOME_ID, ResearchStore } from ${JSON.stringify(researchStoreUrl)};
+      const store = new ResearchStore({
+        researchDbPath: ${JSON.stringify(dbPath)},
+        workspaceDbPath: ${JSON.stringify(wsPath)},
+      });
+      process.stdout.write('STORE_READY\\n');
+      while (!existsSync(${JSON.stringify(lockFlagPath)})) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
       process.stdout.write('CHILD_READY\\n');
       const startedAt = Date.now();
-      const res = await runVerifiedImmediateWriteTx({
-        dbPath: ${JSON.stringify(dbPath)},
-        workspaceDbPath: ${JSON.stringify(wsPath)},
-        expectedIdentity: { absPath: ${JSON.stringify(resolve(dbPath))}, dev: ${Number(st.dev)}, ino: ${Number(st.ino)} },
+      const res = await store.saveGenomeAblationAtomicCas({
+        genomeId: DEFAULT_BASELINE_GENOME_ID,
+        ablation: { seed: 'committed-from-standalone', arms: { U: {}, H: {}, E: {} } },
         retry: { retryBudgetMs: 1500, initialBackoffMs: 15, maxBackoffMs: 40, retryAfterSec: 1 },
-        execute: (db) => {
-          db.prepare("UPDATE kv SET v = 'committed-from-standalone' WHERE k = 'slot'").run();
-          return { commit: true, value: 'COMMITTED_OK' };
-        },
       });
-      process.stdout.write(res + ':' + (Date.now() - startedAt) + '\\n');
+      store.close();
+      process.stdout.write((res.persisted ? 'COMMITTED_OK' : 'NOT_PERSISTED') + ':' + (Date.now() - startedAt) + '\\n');
     `;
 
     const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
@@ -3149,23 +3174,34 @@ test('22. [R4-m1] 별도 핸들 없는 독립 Node 프로세스에서 40ms 락 �
 
     let stdout = '';
     let stderr = '';
+    let lockAcquired = false;
     let releaseScheduled = false;
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
+      if (!lockAcquired && stdout.includes('STORE_READY')) {
+        lockAcquired = true;
+        holderRef.db = new DatabaseSync(dbPath);
+        holderRef.db.exec('BEGIN IMMEDIATE;');
+        holderRef.db
+          .prepare('UPDATE research_genomes SET updated_at = ? WHERE genome_id = ?')
+          .run(new Date().toISOString(), DEFAULT_BASELINE_GENOME_ID);
+        writeFileSync(lockFlagPath, '1', 'utf8');
+      }
       if (!releaseScheduled && stdout.includes('CHILD_READY')) {
         releaseScheduled = true;
-        // 자식이 첫 BEGIN IMMEDIATE에서 SQLITE_BUSY로 백오프 타이머에 진입한 뒤 정확히 40ms 후 락 해제
+        // 자식이 별도 핸들 없이 첫 BEGIN IMMEDIATE에서 SQLITE_BUSY 백오프 타이머에 진입한 뒤 40ms 후 락 해제
         releaseTimer = setTimeout(() => {
           try {
-            holder.exec('ROLLBACK;');
+            holderRef.db?.exec('ROLLBACK;');
           } catch {
             // 무시
           }
           try {
-            holder.close();
+            holderRef.db?.close();
           } catch {
             // 무시
           }
+          holderRef.db = null;
         }, 40);
       }
     });
@@ -3181,9 +3217,10 @@ test('22. [R4-m1] 별도 핸들 없는 독립 Node 프로세스에서 40ms 락 �
       `독립 프로세스가 exit 13으로 조기 종료되지 않고 exit 0으로 완료해야 합니다(code=${exitCode}, stderr=${stderr}).`,
     );
     const lines = stdout.trim().split('\n');
-    assert.equal(lines[0], 'CHILD_READY');
-    assert.match(lines[1] ?? '', /^COMMITTED_OK:\d+$/);
-    const elapsedMs = Number((lines[1] ?? '').split(':')[1]);
+    assert.equal(lines[0], 'STORE_READY');
+    assert.equal(lines[1], 'CHILD_READY');
+    assert.match(lines[2] ?? '', /^COMMITTED_OK:\d+$/);
+    const elapsedMs = Number((lines[2] ?? '').split(':')[1]);
     assert.ok(
       elapsedMs >= 30,
       `독립 프로세스가 40ms 락 대기를 실제로 거쳐야 합니다(실측=${elapsedMs}ms).`,
@@ -3192,18 +3229,131 @@ test('22. [R4-m1] 별도 핸들 없는 독립 Node 프로세스에서 40ms 락 �
 
     const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      const row = verifyDb.prepare("SELECT v FROM kv WHERE k = 'slot'").get() as { v: string };
-      assert.equal(row.v, 'committed-from-standalone');
+      const row = verifyDb
+        .prepare('SELECT ablation_json FROM research_genomes WHERE genome_id = ?')
+        .get(DEFAULT_BASELINE_GENOME_ID) as { ablation_json: string | null };
+      assert.ok(row.ablation_json !== null);
+      const parsed = JSON.parse(row.ablation_json) as { seed?: string };
+      assert.equal(parsed.seed, 'committed-from-standalone');
     } finally {
       verifyDb.close();
     }
   } finally {
     if (releaseTimer) clearTimeout(releaseTimer);
     try {
-      holder.close();
+      holderRef.db?.close();
     } catch {
       // 이미 닫힘
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('23. [#358 단일 연결 통합] store.close() 직접 호출 시 백오프 즉시 중단(SERVICE_CLOSING) 및 insertCandidateIfTrialsMatch 단일 연결 계약(drift·dev/ino·busy_timeout 복원) 검증', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-358-single-conn-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbPath = join(dir, 'research.sqlite');
+
+  let capturedDb: DatabaseSync | null = null;
+  const store = createResearchStoreForTesting(
+    { researchDbPath: dbPath, workspaceDbPath: wsPath },
+    {
+      configureDatabase: (db) => {
+        capturedDb = db;
+      },
+    },
+  );
+  const blocker = new DatabaseSync(dbPath);
+
+  try {
+    // 1) insertCandidateIfTrialsMatch: drift 감지 시 ROLLBACK 및 busy_timeout=5000 원복
+    const { run: baseRun } = store.createOrReplayRun({
+      idempotencyKey: null,
+      requestHash: 'issue-358-single-conn-req-hash',
+      datasetId: 'synthetic-regime-benchmark',
+      datasetKind: 'synthetic_regime_benchmark',
+      datasetSha: 'issue-358-dataset-sha',
+      seed: 'issue-358-seed',
+      mode: 'evolution',
+      budgetPreset: 'quick',
+      parentGenomeId: DEFAULT_BASELINE_GENOME_ID,
+      lineageId: 'lin-seed-baseline',
+      config: {},
+    });
+    const fakeCandidate = {
+      id: 'cand-issue-358-drift-check',
+      runId: baseRun.id,
+      genomeId: DEFAULT_BASELINE_GENOME_ID,
+      artifactHash: 'artifact-hash-issue-358',
+      eligible: false,
+      recommendedStage: 'research' as const,
+      primaryReason: 'SYNTHETIC_NOT_PROMOTABLE' as const,
+      reasons: ['SYNTHETIC_NOT_PROMOTABLE' as const],
+      compatibleContractDto: null,
+      evidence: {},
+      createdAt: new Date().toISOString(),
+    };
+
+    const driftRes = await store.insertCandidateIfTrialsMatch({
+      candidate: fakeCandidate,
+      nBudget: 1,
+      expectedEffectiveNCumulative: 99,
+      retry: { retryBudgetMs: 200 },
+    });
+    assert.equal(driftRes.kind, 'drift');
+    assert.equal(driftRes.lockedTotalTrials, 0);
+    assert.equal(store.getCandidate(fakeCandidate.id), null, 'drift 시 candidate가 커밋되지 않아야 합니다.');
+    assert.equal(
+      ((capturedDb as unknown as DatabaseSync).prepare('PRAGMA busy_timeout').get() as { timeout?: number })
+        .timeout,
+      5_000,
+    );
+
+    // 2) 외부 AbortSignal 없이도 store.close() 호출 시 백오프 대기가 즉시 SERVICE_CLOSING으로 중단됨
+    blocker.exec('BEGIN IMMEDIATE;');
+    blocker
+      .prepare('UPDATE research_genomes SET updated_at = ? WHERE genome_id = ?')
+      .run(new Date().toISOString(), DEFAULT_BASELINE_GENOME_ID);
+
+    const startedAt = Date.now();
+    const pendingCas = store.saveGenomeAblationAtomicCas({
+      genomeId: DEFAULT_BASELINE_GENOME_ID,
+      ablation: { seed: 'must-abort-on-store-close', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
+      retry: { retryBudgetMs: 2_000, initialBackoffMs: 20, maxBackoffMs: 40, retryAfterSec: 1 },
+    });
+    await new Promise((r) => setTimeout(r, 45));
+    store.close();
+
+    await assert.rejects(
+      () => pendingCas,
+      (err: { status?: number; code?: string }) =>
+        err?.status === 503 && err?.code === 'SERVICE_CLOSING',
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(
+      elapsedMs < 800,
+      `store.close()는 2000ms 재시도 예산을 기다리지 않고 즉시 중단해야 합니다(실측=${elapsedMs}ms).`,
+    );
+
+    blocker.exec('ROLLBACK;');
+    blocker.close();
+
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = verifyDb
+        .prepare('SELECT ablation_json FROM research_genomes WHERE genome_id = ?')
+        .get(DEFAULT_BASELINE_GENOME_ID) as { ablation_json: string | null } | undefined;
+      assert.equal(row?.ablation_json ?? null, null);
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
+    try {
+      blocker.close();
+    } catch {
+      // 이미 닫힘
+    }
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
