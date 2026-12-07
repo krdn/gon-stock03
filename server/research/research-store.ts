@@ -261,6 +261,25 @@ function collectBaseAndSidecarPaths(baseAbsPath: string): string[] {
   return [...expanded];
 }
 
+const SQLITE_FILE_URI_PREFIX_RE = /^\s*file:/i;
+
+/**
+ * SQLite 비지원 `file:` URI 입력(선행 공백·대소문자 무관)을 거부한다.
+ * `path.resolve`로 CWD 하위에 리터럴 `file:...` 파일이 생성되는 오작동을 원천 차단한다.
+ */
+export function assertSupportedSqliteDbPathInput(
+  rawPath: string,
+  fieldName = 'researchDbPath',
+): void {
+  if (SQLITE_FILE_URI_PREFIX_RE.test(rawPath)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_DB_PATH',
+      `비지원 file: URI 형식 경로(${fieldName})는 사용할 수 없습니다. 정규 파일 시스템 경로 또는 ':memory:'를 지정하세요.`,
+    );
+  }
+}
+
 /**
  * `researchDbPath`와 운영 `workspaceDbPath`의 본체 및 모든 SQLite 사이드카(`-wal`, `-shm`, `-journal`)
  * 전체 쌍에 대해 경로 정규화(`lstatSync`/`readlinkSync`/`realpathSync`/조상 `realpathSync`) 및
@@ -286,6 +305,9 @@ export function assertIsolatedResearchDbPath(
       'FORBIDDEN_SHARED_WORKSPACE_DB: 유효한 workspaceDbPath가 필요합니다.',
     );
   }
+
+  assertSupportedSqliteDbPathInput(researchDbPath, 'researchDbPath');
+  assertSupportedSqliteDbPathInput(workspaceDbPath, 'workspaceDbPath');
 
   const trimR = researchDbPath.trim();
   const trimW = workspaceDbPath.trim();
@@ -384,6 +406,7 @@ export function isSqliteBusyError(err: unknown): boolean {
  * - raw FD를 열지 않고 `lstatSync`만 사용하여 Linux POSIX `fcntl` 잠금을 보존한다.
  */
 export function captureDbFileIdentity(dbPath: string): DbFileIdentity | null {
+  assertSupportedSqliteDbPathInput(dbPath, 'researchDbPath');
   const trimmed = dbPath.trim();
   if (trimmed === ':memory:') return null;
   const absPath = path.resolve(trimmed);
@@ -398,6 +421,7 @@ export function captureDbFileIdentity(dbPath: string): DbFileIdentity | null {
  * DB 본체 및 사이드카(`-wal`, `-shm`, `-journal`)의 심볼릭 링크·비정규 파일·물리 격리 위반을 검증한다.
  */
 export function assertDbAndSidecarsSafe(absPath: string, workspaceDbPath?: string): void {
+  assertSupportedSqliteDbPathInput(absPath, 'researchDbPath');
   if (workspaceDbPath && workspaceDbPath.trim().length > 0) {
     assertIsolatedResearchDbPath(absPath, workspaceDbPath);
   }
@@ -546,12 +570,82 @@ function sleepAbortable(
   });
 }
 
-function parseJsonSafeOrNull<T>(raw: unknown): T | null {
+/**
+ * DB `ablation_json` 컬럼의 단일 공유 파서(콜드 `?immutable=1` · 웜 `ResearchStore` · CAS 패배 재조회 공통).
+ * 유효한 순수 JSON 객체(`isPlainObject`)만 `AblationReport`로 인정하고,
+ * SQL `NULL`·빈 문자열·파싱 불가 손상 문자열·비객체 JSON(배열·원시값·문자열 `'null'`)은 일관되게 `null`로 정규화한다.
+ */
+export function parseStoredAblationRecord(raw: unknown): AblationReport | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   try {
-    return JSON.parse(raw) as T;
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainObject(parsed) ? (parsed as unknown as AblationReport) : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * DB `guardrail_evidence_json` 컬럼의 단일 공유 파서(유효한 JSON 배열만 인정하고 손상/비배열은 `null`로 정규화).
+ */
+export function parseStoredGuardrailEvidenceOrNull(raw: unknown): GuardrailEvidence[] | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as GuardrailEvidence[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `ablation` 저장 입력의 순수 객체 여부 및 단일 JSON 직렬화 유효성을 트랜잭션 진입 전에 검증한다.
+ * 순환 참조, `BigInt`, 예외를 던지는 `toJSON`/getter, 비객체를 반환하는 `toJSON` 모두 `400 INVALID_INPUT`으로 변환하며,
+ * 반환된 단일 직렬화 문자열을 SQL 바인딩에 재사용해 stateful `toJSON` TOCTOU를 원천 차단한다.
+ */
+function serializeValidatedAblationInput(ablation: unknown): string {
+  if (!isPlainObject(ablation)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      'ablation 저장 입력은 null·원시값·배열·비순수 인스턴스가 아닌 일반 객체여야 합니다.',
+    );
+  }
+
+  let serialized: string | undefined;
+  let parsedBack: unknown;
+  try {
+    serialized = JSON.stringify(ablation);
+    if (typeof serialized === 'string') {
+      parsedBack = JSON.parse(serialized);
+    }
+  } catch (err) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      `ablation 입력을 유효한 JSON 객체로 직렬화할 수 없습니다: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (typeof serialized !== 'string' || !isPlainObject(parsedBack)) {
+    throw new ResearchHttpError(
+      400,
+      'INVALID_INPUT',
+      'ablation 직렬화 결과는 순수 JSON 객체여야 합니다.',
+    );
+  }
+
+  return serialized;
+}
+
+/**
+ * raw FD(`openSync`/`closeSync`)를 열지 않고 `lstatSync` + `chmodSync`만으로
+ * 신규 생성된 정규 SQLite 파일의 권한을 `0o600`으로 강화한다(Linux POSIX `fcntl` 잠금 보존).
+ */
+function tightenRegularSqliteFileMode(filePath: string): void {
+  const lst = lstatSync(filePath, { throwIfNoEntry: false });
+  if (lst && !lst.isSymbolicLink() && lst.isFile()) {
+    chmodSync(filePath, 0o600);
   }
 }
 
@@ -1932,7 +2026,7 @@ const RESEARCH_GENOMES_TARGET_COLUMNS_SQL = buildTargetResearchGenomesColumnsSql
   RESEARCH_GENOMES_ALL_COLUMNS,
 );
 
-interface SqliteLexToken {
+export interface SqliteLexToken {
   readonly kind: 'ident' | 'string' | 'blob' | 'number' | 'punct' | 'unknown';
   readonly value: string;
   readonly quoted: boolean;
@@ -1940,14 +2034,32 @@ interface SqliteLexToken {
   readonly end: number;
 }
 
-function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
+const SQLITE_IDENT_START_RE = /[A-Za-z_\u0080-\uffff]/;
+const SQLITE_IDENT_CONT_RE = /[A-Za-z0-9_$\u0080-\uffff]/;
+const SQLITE_HEX_DIGIT_RE = /[0-9a-fA-F]/;
+const SQLITE_SINGLE_PUNCT_CHARS = '(),;=<>+-*/.~%&|?:@!';
+
+/**
+ * SQLite DDL/트리거 헤더 토큰 분석기.
+ * 비인용 키워드/식별자 스캔 시 공백뿐 아니라 인용 식별자 여는 문자(`[`, `"`, `` ` ``, `'`),
+ * 주석 시작(`--`, `/*`), 모든 SQL 구두점/연산자 앞에서 즉시 단어 토큰을 종료해
+ * `ON[signal]`, `TRIGGER[t]ON[signal]`, `ON"signal"`, ``ON`signal` `` 등 공백 생략 유효 DDL을 정밀 분리한다.
+ */
+export function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
   const tokens: SqliteLexToken[] = [];
   const len = sql.length;
   let i = 0;
 
   while (i < len) {
     const ch = sql[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === '\f' ||
+      ch === '\v'
+    ) {
       i += 1;
       continue;
     }
@@ -1957,22 +2069,51 @@ function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
       continue;
     }
     if (ch === '/' && sql[i + 1] === '*') {
+      const commentStart = i;
       i += 2;
       while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
-      if (i < len) i += 2;
+      if (i >= len) {
+        tokens.push({
+          kind: 'unknown',
+          value: sql.slice(commentStart),
+          quoted: false,
+          start: commentStart,
+          end: len,
+        });
+        break;
+      }
+      i += 2;
       continue;
     }
     if ((ch === 'X' || ch === 'x') && sql[i + 1] === "'") {
       const start = i;
       i += 2;
-      while (i < len && sql[i] !== "'") i += 1;
-      if (i < len) i += 1;
-      tokens.push({ kind: 'blob', value: sql.slice(start, i), quoted: false, start, end: i });
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "'") {
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      const raw = sql.slice(start, i);
+      const hexBody = closed ? raw.slice(2, -1) : '';
+      const validHex =
+        closed && hexBody.length % 2 === 0 && /^[0-9a-fA-F]*$/.test(hexBody);
+      tokens.push({
+        kind: validHex ? 'blob' : 'unknown',
+        value: raw,
+        quoted: false,
+        start,
+        end: i,
+      });
       continue;
     }
     if (ch === "'") {
       const start = i;
       i += 1;
+      let closed = false;
       while (i < len) {
         if (sql[i] === "'") {
           if (sql[i + 1] === "'") {
@@ -1980,11 +2121,18 @@ function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
             continue;
           }
           i += 1;
+          closed = true;
           break;
         }
         i += 1;
       }
-      tokens.push({ kind: 'string', value: sql.slice(start, i), quoted: true, start, end: i });
+      tokens.push({
+        kind: closed ? 'string' : 'unknown',
+        value: sql.slice(start, i),
+        quoted: true,
+        start,
+        end: i,
+      });
       continue;
     }
     if (ch === '"' || ch === '`') {
@@ -1992,6 +2140,7 @@ function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
       const quote = ch;
       i += 1;
       let unescaped = '';
+      let closed = false;
       while (i < len) {
         if (sql[i] === quote) {
           if (sql[i + 1] === quote) {
@@ -2000,12 +2149,19 @@ function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
             continue;
           }
           i += 1;
+          closed = true;
           break;
         }
         unescaped += sql[i];
         i += 1;
       }
-      tokens.push({ kind: 'ident', value: unescaped, quoted: true, start: tokStart, end: i });
+      tokens.push({
+        kind: closed ? 'ident' : 'unknown',
+        value: closed ? unescaped : sql.slice(tokStart, i),
+        quoted: true,
+        start: tokStart,
+        end: i,
+      });
       continue;
     }
     if (ch === '[') {
@@ -2013,34 +2169,98 @@ function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
       i += 1;
       const innerStart = i;
       while (i < len && sql[i] !== ']') i += 1;
+      if (i >= len) {
+        tokens.push({
+          kind: 'unknown',
+          value: sql.slice(tokStart),
+          quoted: true,
+          start: tokStart,
+          end: len,
+        });
+        break;
+      }
       const ident = sql.slice(innerStart, i);
-      if (i < len) i += 1;
+      i += 1;
       tokens.push({ kind: 'ident', value: ident, quoted: true, start: tokStart, end: i });
       continue;
     }
-    if (ch >= '0' && ch <= '9') {
+    if (
+      (ch >= '0' && ch <= '9') ||
+      (ch === '.' && i + 1 < len && sql[i + 1] >= '0' && sql[i + 1] <= '9')
+    ) {
       const start = i;
-      while (i < len && /[0-9.eE+-]/.test(sql[i])) {
-        if ((sql[i] === '+' || sql[i] === '-') && sql[i - 1] !== 'e' && sql[i - 1] !== 'E') break;
-        i += 1;
+      if (ch === '0' && (sql[i + 1] === 'x' || sql[i + 1] === 'X')) {
+        i += 2;
+        const hexStart = i;
+        while (i < len && SQLITE_HEX_DIGIT_RE.test(sql[i])) i += 1;
+        tokens.push({
+          kind: i > hexStart ? 'number' : 'unknown',
+          value: sql.slice(start, i),
+          quoted: false,
+          start,
+          end: i,
+        });
+        continue;
+      }
+      let sawDot = ch === '.';
+      let sawExp = false;
+      i += 1;
+      while (i < len) {
+        const c = sql[i];
+        if (c >= '0' && c <= '9') {
+          i += 1;
+          continue;
+        }
+        if (c === '.' && !sawDot && !sawExp) {
+          sawDot = true;
+          i += 1;
+          continue;
+        }
+        if ((c === 'e' || c === 'E') && !sawExp) {
+          const next = sql[i + 1];
+          const expDigit =
+            next === '+' || next === '-' ? sql[i + 2] : next;
+          if (expDigit !== undefined && expDigit >= '0' && expDigit <= '9') {
+            sawExp = true;
+            i += next === '+' || next === '-' ? 2 : 1;
+            continue;
+          }
+        }
+        break;
       }
       tokens.push({ kind: 'number', value: sql.slice(start, i), quoted: false, start, end: i });
       continue;
     }
-    if (/[A-Za-z_\u0080-\uffff]/.test(ch)) {
+    if (SQLITE_IDENT_START_RE.test(ch)) {
       const start = i;
       i += 1;
-      while (i < len && /[A-Za-z0-9_$\u0080-\uffff]/.test(sql[i])) i += 1;
+      while (i < len && SQLITE_IDENT_CONT_RE.test(sql[i])) i += 1;
       tokens.push({ kind: 'ident', value: sql.slice(start, i), quoted: false, start, end: i });
       continue;
     }
+    const three = sql.slice(i, i + 3);
+    if (three === '->>') {
+      tokens.push({ kind: 'punct', value: three, quoted: false, start: i, end: i + 3 });
+      i += 3;
+      continue;
+    }
     const two = sql.slice(i, i + 2);
-    if (two === '<>' || two === '!=' || two === '<=' || two === '>=' || two === '||' || two === '==' || two === '<<' || two === '>>') {
+    if (
+      two === '<>' ||
+      two === '!=' ||
+      two === '<=' ||
+      two === '>=' ||
+      two === '||' ||
+      two === '==' ||
+      two === '<<' ||
+      two === '>>' ||
+      two === '->'
+    ) {
       tokens.push({ kind: 'punct', value: two, quoted: false, start: i, end: i + 2 });
       i += 2;
       continue;
     }
-    if ('(),;=<>+-*/.~%&|?'.includes(ch)) {
+    if (SQLITE_SINGLE_PUNCT_CHARS.includes(ch)) {
       tokens.push({ kind: 'punct', value: ch, quoted: false, start: i, end: i + 1 });
       i += 1;
       continue;
@@ -2358,9 +2578,21 @@ function ensureMainQualifiedCreateSql(
     );
   }
   if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
+    const schemaTok = readDdlIdentifierValue(tokens[idx]);
+    const nameTok = readDdlIdentifierValue(tokens[idx + 2]);
+    if (!schemaTok || toSqliteAsciiLower(schemaTok) !== 'main' || !nameTok) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `재생성 DDL 스키마 한정자 검증 실패(${expectedKind}).`,
+      );
+    }
     return sql;
   }
-  return `${sql.slice(0, targetTok.start)}main.${sql.slice(targetTok.start)}`;
+  const prevChar = targetTok.start > 0 ? sql[targetTok.start - 1] : '';
+  const leadingSep =
+    prevChar.length > 0 && SQLITE_IDENT_CONT_RE.test(prevChar) ? ' ' : '';
+  return `${sql.slice(0, targetTok.start)}${leadingSep}main.${sql.slice(targetTok.start)}`;
 }
 
 function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): string {
@@ -2385,24 +2617,51 @@ function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): str
       `임시 객체 재생성 DDL 유형 검증 실패(${expectedKind}).`,
     );
   }
-  return `${sql.slice(0, createEnd)} TEMP${sql.slice(createEnd)}`;
+  let nameIdx = idx + 1;
+  if (
+    isUnquotedKeyword(tokens[nameIdx], 'if') &&
+    isUnquotedKeyword(tokens[nameIdx + 1], 'not') &&
+    isUnquotedKeyword(tokens[nameIdx + 2], 'exists')
+  ) {
+    nameIdx += 3;
+  }
+  if (tokens[nameIdx + 1]?.kind === 'punct' && tokens[nameIdx + 1].value === '.') {
+    const schemaName = readDdlIdentifierValue(tokens[nameIdx]);
+    const objName = readDdlIdentifierValue(tokens[nameIdx + 2]);
+    if (!schemaName || toSqliteAsciiLower(schemaName) !== 'temp' || !objName) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `임시 객체 재생성 DDL 스키마 한정자 검증 실패(${expectedKind}).`,
+      );
+    }
+    return sql;
+  }
+  const nextChar = createEnd < sql.length ? sql[createEnd] : '';
+  const trailingSep =
+    nextChar.length > 0 && SQLITE_IDENT_CONT_RE.test(nextChar) ? ' ' : '';
+  return `${sql.slice(0, createEnd)} TEMP${trailingSep}${sql.slice(createEnd)}`;
 }
 
 interface ParsedTriggerHeader {
   readonly targetSchema: string | null;
   readonly targetTable: string;
+  readonly timing: 'before' | 'after' | 'instead_of';
   readonly event: 'insert' | 'update' | 'delete';
   readonly updateOfColumns: readonly string[] | null;
 }
 
 /**
  * SQLite `CREATE [TEMP|TEMPORARY] TRIGGER` 헤더를 토큰 단위로 해석해
- * 이벤트(`INSERT`/`UPDATE [OF ...]`/`DELETE`)와 `ON [target_schema.]target_table` 대상 스키마·테이블(또는 뷰) 식별자를 추출한다.
- * 빈 문자열 `ATTACH` 스키마 별칭(`""`), 주석·문자열 리터럴·인용 식별자(`"..."`/`[...]`/`` `...` ``)·`UPDATE OF col1, col2` 및
- * `WHEN`/`BEGIN...END` 본문의 오인식을 방지하며, 비표준 헤더는 `null`을 반환해 Fail-Closed 처리한다.
+ * 타이밍(`BEFORE`/`AFTER`/`INSTEAD OF`), 이벤트(`INSERT`/`UPDATE [OF ...]`/`DELETE`)와
+ * `ON [target_schema.]target_table` 대상 스키마·테이블(또는 뷰) 식별자를 추출한다.
+ * 빈 문자열 `ATTACH` 스키마 별칭(`""`), 공백 생략 인용 식별자(`ON[signal]`, `ON"signal"` 등),
+ * 주석·문자열 리터럴·`UPDATE OF col1, col2` 및 `WHEN`/`BEGIN...END` 본문의 오인식을 방지하며,
+ * 비표준 헤더나 닫히지 않은 토큰(`unknown`)은 `null`을 반환해 Fail-Closed 처리한다.
  */
 function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | null {
   const tokens = tokenizeSqliteSql(sql);
+  if (tokens.some((t) => t.kind === 'unknown')) return null;
   let idx = 0;
   if (!isUnquotedKeyword(tokens[idx], 'create')) return null;
   idx += 1;
@@ -2430,9 +2689,15 @@ function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | nul
     idx += 1;
   }
   // 선택 타이밍: BEFORE | AFTER | INSTEAD OF (생략 시 BEFORE)
-  if (isUnquotedKeyword(tokens[idx], 'before') || isUnquotedKeyword(tokens[idx], 'after')) {
+  let timing: 'before' | 'after' | 'instead_of' = 'before';
+  if (isUnquotedKeyword(tokens[idx], 'before')) {
+    timing = 'before';
+    idx += 1;
+  } else if (isUnquotedKeyword(tokens[idx], 'after')) {
+    timing = 'after';
     idx += 1;
   } else if (isUnquotedKeyword(tokens[idx], 'instead') && isUnquotedKeyword(tokens[idx + 1], 'of')) {
+    timing = 'instead_of';
     idx += 2;
   }
   // 이벤트: DELETE | INSERT | UPDATE [OF col1, col2, ...]
@@ -2472,10 +2737,10 @@ function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | nul
   if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
     const targetSecond = readDdlIdentifierValue(tokens[idx + 2]);
     if (!targetSecond) return null;
-    return { targetSchema: targetFirst, targetTable: targetSecond, event, updateOfColumns };
+    return { targetSchema: targetFirst, targetTable: targetSecond, timing, event, updateOfColumns };
   }
   if (!targetFirst) return null;
-  return { targetSchema: null, targetTable: targetFirst, event, updateOfColumns };
+  return { targetSchema: null, targetTable: targetFirst, timing, event, updateOfColumns };
 }
 
 function pickGenomeRowField(row: Record<string, unknown>, lowerColName: string): unknown {
@@ -2551,17 +2816,29 @@ export class ResearchStore {
     );
     this.nowFn = options.now ?? (() => Date.now());
 
+    let shouldTightenFreshFileMode = false;
     if (this.researchDbPath !== ':memory:') {
       mkdirSync(path.dirname(this.researchDbPath), { recursive: true, mode: 0o700 });
-      // 디렉터리 생성 후 한 번 더 물리 격리 재확인
+      // 디렉터리 생성 후 물리 격리 및 심볼릭 링크/비정규 파일 여부 재확인
       assertIsolatedResearchDbPath(this.researchDbPath, this.workspaceDbPath);
+      assertDbAndSidecarsSafe(this.researchDbPath, this.workspaceDbPath);
+      shouldTightenFreshFileMode =
+        lstatSync(this.researchDbPath, { throwIfNoEntry: false }) === undefined;
     }
 
     const testHooks = PENDING_RESEARCH_STORE_TEST_HOOKS.get(options);
     this.db = new DatabaseSync(this.researchDbPath);
     try {
+      if (shouldTightenFreshFileMode) {
+        tightenRegularSqliteFileMode(this.researchDbPath);
+      }
       testHooks?.configureDatabase?.(this.db);
       this.initSchema();
+      if (shouldTightenFreshFileMode) {
+        for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+          tightenRegularSqliteFileMode(`${this.researchDbPath}${suffix}`);
+        }
+      }
       this.loadFrozenSeedsIdempotent(options.seedsDir ?? DEFAULT_SEEDS_DIR);
       this.recoverInterruptedRunsOnBoot();
       if (this.researchDbPath === ':memory:') {
@@ -2578,9 +2855,14 @@ export class ResearchStore {
         this.dbIdentity = identity;
       }
     } catch (err) {
-      this.db.close();
-      this.closed = true;
-      this.closeController.abort();
+      try {
+        this.db.close();
+      } catch {
+        // 부차 close() 예외가 원본 초기화 실패 원인(err)을 덮어쓰지 않도록 보존
+      } finally {
+        this.closed = true;
+        this.closeController.abort();
+      }
       throw err;
     }
   }
@@ -2824,6 +3106,21 @@ export class ResearchStore {
     const escTable = escapeSqliteIdentifier(parsed.targetTable);
     const displaySchema = resolvedSchema === '' ? '""' : resolvedSchema;
 
+    if (targetKind === 'view' && parsed.timing !== 'instead_of') {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})가 뷰(${displaySchema}.${parsed.targetTable})를 대상으로 하지만 INSTEAD OF 트리거가 아니어서 사전 검증에서 마이그레이션을 Fail-Closed 중단했습니다.`,
+      );
+    }
+    if (targetKind === 'table' && parsed.timing === 'instead_of') {
+      throw new ResearchHttpError(
+        409,
+        'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        `임시 트리거(${trg.name})가 일반 테이블(${displaySchema}.${parsed.targetTable})에 INSTEAD OF로 선언되어 사전 검증에서 마이그레이션을 Fail-Closed 중단했습니다.`,
+      );
+    }
+
     let explainSql: string;
     let probedUpdateCol: string | null = null;
     if (parsed.event === 'insert') {
@@ -2843,18 +3140,37 @@ export class ResearchStore {
       const writableCols = xCols
         .filter((c) => typeof c.name === 'string' && c.name.length > 0 && Number(c.hidden ?? 0) === 0)
         .map((c) => String(c.name));
+      const writableColByLower = new Map<string, string>();
+      for (const col of writableCols) {
+        const lower = toSqliteAsciiLower(col);
+        if (!writableColByLower.has(lower)) {
+          writableColByLower.set(lower, col);
+        }
+      }
+      const isValidRowidAlias = (lower: string): boolean =>
+        targetKind === 'table' &&
+        (lower === 'rowid' || lower === '_rowid_' || lower === 'oid') &&
+        !allColNamesLower.has(lower);
+
       if (parsed.updateOfColumns !== null) {
+        // UPDATE OF 목록의 모든 컬럼이 대상 객체에 실존하는지 백업 전에 전수 조기 검증
+        for (const wantedCol of parsed.updateOfColumns) {
+          const lower = toSqliteAsciiLower(wantedCol);
+          if (!writableColByLower.has(lower) && !isValidRowidAlias(lower)) {
+            throw new ResearchHttpError(
+              409,
+              'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+              `임시 트리거(${trg.name})의 UPDATE OF 대상 컬럼(${wantedCol})이 현재 객체(${displaySchema}.${parsed.targetTable})에 존재하지 않거나 쓰기 불가하여 백업 전 마이그레이션을 Fail-Closed 중단했습니다.`,
+            );
+          }
+        }
         const lowerWanted = new Set(parsed.updateOfColumns.map((c) => toSqliteAsciiLower(c)));
         probedUpdateCol = writableCols.find((c) => lowerWanted.has(toSqliteAsciiLower(c))) ?? null;
         // 일반 rowid 테이블의 암시 별칭(rowid/_rowid_/oid)이 사용자 컬럼으로 가려지지 않은 경우 그대로 프로브
         if (probedUpdateCol === null && targetKind === 'table') {
-          const rowidAlias = parsed.updateOfColumns.find((col) => {
-            const lower = toSqliteAsciiLower(col);
-            return (
-              (lower === 'rowid' || lower === '_rowid_' || lower === 'oid') &&
-              !allColNamesLower.has(lower)
-            );
-          });
+          const rowidAlias = parsed.updateOfColumns.find((col) =>
+            isValidRowidAlias(toSqliteAsciiLower(col)),
+          );
           probedUpdateCol = rowidAlias ?? null;
         }
       } else {
@@ -3334,8 +3650,23 @@ export class ResearchStore {
         throw new ResearchHttpError(500, 'SCHEMA_MIGRATION_FK_VIOLATION', `마이그레이션 전 기존 외래키 위반(${preFkViolations.length}건)이 감지되었습니다.`);
       }
 
-      // [R3-2 / R4-M1 / R4-M2 / R4-m1 / #357] 백업 전 main·temp 뷰/트리거 수집, 스키마 생략 TEMP 트리거 모호성 검사 및 뷰 스냅샷 사전 검증
+      // [R3-2 / R4-M1 / R4-M2 / R4-m1 / #357 / #372] 백업 전 main·temp 뷰/트리거 수집, DDL 재작성 가능성, 명시·생략 스키마 TEMP 트리거 실존/모호성 및 뷰 스냅샷 사전 조기 검증
       const plan = this.collectPersistentCatalogPlan();
+      for (const idxSql of plan.ownIndexesSql) {
+        ensureMainQualifiedCreateSql(idxSql, 'index');
+      }
+      for (const view of plan.allViews) {
+        ensureMainQualifiedCreateSql(view.sql, 'view');
+      }
+      for (const trg of plan.allTriggers) {
+        ensureMainQualifiedCreateSql(trg.sql, 'trigger');
+      }
+      for (const view of plan.tempViews) {
+        ensureTempCreateSql(view.sql, 'view');
+      }
+      for (const trg of plan.tempTriggers) {
+        ensureTempCreateSql(trg.sql, 'trigger');
+      }
       this.assertTempTriggersSafeToRecreate(plan.tempTriggers);
       const preMainViewSnapshot = this.inspectViewsBeforeMigration('main', plan.allViews);
       const preTempViewSnapshot = this.inspectViewsBeforeMigration('temp', plan.tempViews);
@@ -3465,6 +3796,72 @@ export class ResearchStore {
     }
   }
 
+  /**
+   * 파일 기반 DB의 `DELETE → WAL` 저널 모드 전환 시 다중 프로세스 동시 기동 경합을 안전하게 흡수한다.
+   * - SQLite에서 `PRAGMA main.journal_mode = WAL`은 내부적으로 `SHARED` 읽기 잠금 획득 후 `RESERVED/EXCLUSIVE`
+   *   쓰기 잠금 업그레이드를 시도하므로, 타 프로세스가 `BEGIN IMMEDIATE`(`RESERVED` 잠금)를 쥐고 있는 찰나와 겹치면
+   *   데드락 회피 규칙에 따라 `busy_timeout = 5000ms` 대기 없이 즉시 `SQLITE_BUSY`(`errcode: 5`)를 반환할 수 있다.
+   * - 이를 해결하기 위해 단일 `this.db` 연결을 유지한 채(raw FD 오픈 `0`건 → POSIX `/proc/locks` 보존)
+   *   `budgetMs` 예산 내에서 `Atomics.wait` 지터 백오프로 재시도하고 완료 후 `busy_timeout = 5000`을 복원한다.
+   */
+  private ensureWalJournalMode(budgetMs = DEFAULT_SYNC_BUSY_TIMEOUT_MS): void {
+    if (this.researchDbPath === ':memory:') {
+      this.db.exec('PRAGMA main.journal_mode = WAL;');
+      return;
+    }
+
+    const sab = new Int32Array(new SharedArrayBuffer(4));
+    const deadlineMs = Date.now() + Math.max(0, Math.floor(budgetMs));
+    let backoffMs = 5;
+
+    try {
+      while (true) {
+        if (this.db.isTransaction) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_ACTIVE_TX',
+            '활성 트랜잭션 내부에서는 PRAGMA main.journal_mode = WAL 전환을 수행할 수 없습니다.',
+          );
+        }
+
+        const remainingBeforeAttempt = Math.max(1, deadlineMs - Date.now());
+        this.db.exec(
+          `PRAGMA busy_timeout = ${Math.min(DEFAULT_SYNC_BUSY_TIMEOUT_MS, remainingBeforeAttempt)};`,
+        );
+
+        try {
+          const modeRow = this.db.prepare('PRAGMA main.journal_mode = WAL').get() as
+            | { journal_mode?: unknown }
+            | undefined;
+          const appliedMode = toSqliteAsciiLower(String(modeRow?.journal_mode ?? ''));
+          if (appliedMode !== 'wal') {
+            throw new ResearchHttpError(
+              500,
+              'WAL_JOURNAL_MODE_FAILED',
+              `연구 DB WAL 저널 모드 전환에 실패했습니다(journal_mode=${String(modeRow?.journal_mode ?? '')}).`,
+            );
+          }
+          return;
+        } catch (err) {
+          const remainingAfterErr = deadlineMs - Date.now();
+          if (!isSqliteBusyError(err) || remainingAfterErr <= 0) {
+            throw err;
+          }
+          const jitter = Math.floor(Math.random() * 4);
+          const waitMs = Math.max(1, Math.min(remainingAfterErr, backoffMs + jitter));
+          Atomics.wait(sab, 0, 0, waitMs);
+          backoffMs = Math.min(50, backoffMs * 2);
+        }
+      }
+    } finally {
+      try {
+        this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_SYNC_BUSY_TIMEOUT_MS};`);
+      } catch {
+        // 연결 손상 시 원본 예외 보존
+      }
+    }
+  }
+
   private initSchema(): void {
     this.db.exec(`
       PRAGMA busy_timeout = 5000;
@@ -3472,16 +3869,17 @@ export class ResearchStore {
     `);
     this.migrateResearchGenomesPrimaryKeyIfNeeded();
 
+    this.ensureWalJournalMode(DEFAULT_SYNC_BUSY_TIMEOUT_MS);
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
       PRAGMA recursive_triggers = ON;
     `);
 
-    // 신규 빈 테이블 생성부터 append-only 트리거·보조 컬럼·인덱스 초기화까지 단일 BEGIN IMMEDIATE 트랜잭션으로 원자화
+    // 신규 빈 테이블 생성부터 append-only 트리거·보조 컬럼·인덱스 초기화까지 단일 BEGIN IMMEDIATE 트랜잭션으로 원자화(전 구간 main 스키마 명시)
     this.inTransaction(() => {
       this.db.exec(`
-        CREATE TABLE IF NOT EXISTS research_runs (
+        CREATE TABLE IF NOT EXISTS main.research_runs (
           id TEXT PRIMARY KEY,
           idempotency_key TEXT UNIQUE,
           request_hash TEXT NOT NULL,
@@ -3506,9 +3904,9 @@ export class ResearchStore {
           updated_at TEXT NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_research_runs_state ON research_runs(state, created_at DESC);
+        CREATE INDEX IF NOT EXISTS main.idx_research_runs_state ON research_runs(state, created_at DESC);
 
-        CREATE TABLE IF NOT EXISTS research_run_events (
+        CREATE TABLE IF NOT EXISTS main.research_run_events (
           run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
           seq INTEGER NOT NULL,
           event_type TEXT NOT NULL,
@@ -3517,9 +3915,9 @@ export class ResearchStore {
           UNIQUE(run_id, seq)
         );
 
-        CREATE INDEX IF NOT EXISTS idx_research_run_events_lookup ON research_run_events(run_id, seq ASC);
+        CREATE INDEX IF NOT EXISTS main.idx_research_run_events_lookup ON research_run_events(run_id, seq ASC);
 
-        CREATE TABLE IF NOT EXISTS research_trials (
+        CREATE TABLE IF NOT EXISTS main.research_trials (
           trial_id TEXT PRIMARY KEY,
           run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
           trial_key TEXT,
@@ -3539,13 +3937,13 @@ export class ResearchStore {
           created_at TEXT NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_research_trials_run ON research_trials(run_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS main.idx_research_trials_run ON research_trials(run_id, created_at ASC);
 
         CREATE TABLE IF NOT EXISTS main.research_genomes (${RESEARCH_GENOMES_TARGET_COLUMNS_SQL});
 
         CREATE INDEX IF NOT EXISTS main.idx_research_genomes_lineage ON research_genomes(lineage_id, created_at ASC);
 
-        CREATE TABLE IF NOT EXISTS research_arena_sessions (
+        CREATE TABLE IF NOT EXISTS main.research_arena_sessions (
           id TEXT PRIMARY KEY,
           dataset_id TEXT NOT NULL,
           dataset_kind TEXT NOT NULL,
@@ -3565,7 +3963,7 @@ export class ResearchStore {
           updated_at TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS research_candidates (
+        CREATE TABLE IF NOT EXISTS main.research_candidates (
           id TEXT PRIMARY KEY,
           run_id TEXT NOT NULL REFERENCES research_runs(id),
           genome_id TEXT NOT NULL REFERENCES research_genomes(genome_id),
@@ -3579,9 +3977,9 @@ export class ResearchStore {
           created_at TEXT NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_research_candidates_run ON research_candidates(run_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS main.idx_research_candidates_run ON research_candidates(run_id, created_at DESC);
 
-        CREATE TABLE IF NOT EXISTS corporate_action_ledger_versions (
+        CREATE TABLE IF NOT EXISTS main.corporate_action_ledger_versions (
           version INTEGER PRIMARY KEY AUTOINCREMENT,
           events_sha256 TEXT NOT NULL CHECK (
             length(events_sha256) = 64 AND
@@ -3596,7 +3994,7 @@ export class ResearchStore {
           created_at TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS corporate_action_events (
+        CREATE TABLE IF NOT EXISTS main.corporate_action_events (
           event_id TEXT PRIMARY KEY,
           code TEXT NOT NULL CHECK (code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'),
           event_type TEXT NOT NULL CHECK (
@@ -3644,10 +4042,10 @@ export class ResearchStore {
           UNIQUE(code, ex_date, event_type, source_doc_sha256)
         );
 
-        CREATE INDEX IF NOT EXISTS idx_corporate_action_events_code_ex
+        CREATE INDEX IF NOT EXISTS main.idx_corporate_action_events_code_ex
         ON corporate_action_events(code, ex_date, event_id);
 
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_corporate_action_events_supersedes_unique
+        CREATE UNIQUE INDEX IF NOT EXISTS main.idx_corporate_action_events_supersedes_unique
         ON corporate_action_events(supersedes_event_id)
         WHERE supersedes_event_id IS NOT NULL;
       `);
@@ -3655,9 +4053,9 @@ export class ResearchStore {
       ensureCorporateActionAppendOnlyTriggers(this.db);
 
       const ensureColumn = (table: string, column: string, definition: string) => {
-        const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: unknown }>;
-        if (!cols.some((c) => String(c.name) === column)) {
-          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+        const cols = this.db.prepare(`PRAGMA main.table_info(${table})`).all() as Array<{ name: unknown }>;
+        if (!cols.some((c) => toSqliteAsciiLower(String(c.name ?? '')) === toSqliteAsciiLower(column))) {
+          this.db.exec(`ALTER TABLE main.${table} ADD COLUMN ${column} ${definition}`);
         }
       };
       ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
@@ -3665,7 +4063,7 @@ export class ResearchStore {
       ensureColumn('research_trials', 'genome_json', 'TEXT');
       ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
       this.db.exec(`
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_research_trials_run_trial_key
+        CREATE UNIQUE INDEX IF NOT EXISTS main.idx_research_trials_run_trial_key
         ON research_trials(run_id, trial_key)
         WHERE trial_key IS NOT NULL;
       `);
@@ -3694,7 +4092,7 @@ export class ResearchStore {
 
     const now = new Date().toISOString();
     const stmt = this.db.prepare(`
-      INSERT OR IGNORE INTO research_genomes (
+      INSERT OR IGNORE INTO main.research_genomes (
         genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
         genome_json, latest_metrics_json, ablation_json, guardrail_evidence_json,
         wfo_json, cpcv_json, stress_json, created_at, updated_at
@@ -3761,7 +4159,7 @@ export class ResearchStore {
       const activeRows = this.db
         .prepare(
           `SELECT id, state, revision, lease_owner, lease_expires_at, updated_at
-           FROM research_runs
+           FROM main.research_runs
            WHERE state IN ('running', 'queued')`,
         )
         .all() as Array<{
@@ -3812,7 +4210,7 @@ export class ResearchStore {
 
         const updateRes = this.db
           .prepare(
-            `UPDATE research_runs
+            `UPDATE main.research_runs
              SET state = 'failed',
                  error_code = 'INTERRUPTED_REQUIRES_VERIFY',
                  lease_owner = NULL,
@@ -3832,7 +4230,7 @@ export class ResearchStore {
 
         this.db
           .prepare(
-            `UPDATE research_trials
+            `UPDATE main.research_trials
              SET status = 'failed', gate_failures_json = ?
              WHERE run_id = ? AND status = 'registered'`,
           )
@@ -3890,12 +4288,12 @@ export class ResearchStore {
     now = new Date(this.nowFn()).toISOString(),
   ): ResearchRunEventRecord {
     const seqRow = this.db
-      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM research_run_events WHERE run_id = ?')
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM main.research_run_events WHERE run_id = ?')
       .get(runId) as { max_seq: unknown } | undefined;
     const nextSeq = Number(seqRow?.max_seq ?? 0) + 1;
     this.db
       .prepare(
-        `INSERT INTO research_run_events (run_id, seq, event_type, payload_json, created_at)
+        `INSERT INTO main.research_run_events (run_id, seq, event_type, payload_json, created_at)
          VALUES (?, ?, ?, ?, ?)`,
       )
       .run(runId, nextSeq, eventType, JSON.stringify(payload), now);
@@ -3950,8 +4348,8 @@ export class ResearchStore {
       unconstrained: Number(pickGenomeRowField(row, 'unconstrained')) === 1,
       genome: JSON.parse(String(pickGenomeRowField(row, 'genome_json'))) as StrategyGenomeV1,
       latestMetrics: parseJsonOrNull<EvaluationResult>(pickGenomeRowField(row, 'latest_metrics_json')),
-      ablation: parseJsonOrNull<AblationReport>(pickGenomeRowField(row, 'ablation_json')),
-      guardrailEvidence: parseJsonOrNull<GuardrailEvidence[]>(
+      ablation: parseStoredAblationRecord(pickGenomeRowField(row, 'ablation_json')),
+      guardrailEvidence: parseStoredGuardrailEvidenceOrNull(
         pickGenomeRowField(row, 'guardrail_evidence_json'),
       ),
       wfo: parseJsonOrNull<WalkForwardReport>(pickGenomeRowField(row, 'wfo_json')),
@@ -5427,10 +5825,11 @@ export class ResearchStore {
   }
 
   saveGenomeAblation(genomeId: string, ablation: AblationReport): void {
+    const serializedAblation = serializeValidatedAblationInput(ablation);
     const now = new Date().toISOString();
     this.db
-      .prepare('UPDATE research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?')
-      .run(JSON.stringify(ablation), now, genomeId);
+      .prepare('UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?')
+      .run(serializedAblation, now, genomeId);
   }
 
   /**
@@ -5446,14 +5845,9 @@ export class ResearchStore {
     signal?: AbortSignal;
     beforeCommitHook?: (genomeId: string) => void | Promise<void>;
   }): Promise<AtomicAblationCasResult> {
-    // busy_timeout 변경·트랜잭션·JSON.stringify 이전에 순수 객체 여부 선검증(문자열 'null' 등 커밋으로 인한 CAS 영구 잠금 차단)
-    if (!isPlainObject(params.ablation)) {
-      throw new ResearchHttpError(
-        400,
-        'INVALID_INPUT',
-        'ablation 저장 입력은 null·원시값·배열·비순수 인스턴스가 아닌 일반 객체여야 합니다.',
-      );
-    }
+    // busy_timeout 변경·beforeCommitHook·트랜잭션 진입 이전에 순수 객체 검증 및 단일 직렬화 수행
+    // (순환 참조·BigInt·throwing toJSON -> 400 INVALID_INPUT 균일 래핑 및 stateful toJSON TOCTOU 원천 차단)
+    const serializedAblation = serializeValidatedAblationInput(params.ablation);
 
     if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
       return { persisted: false, existingAblation: null };
@@ -5465,15 +5859,6 @@ export class ResearchStore {
 
     if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
       return { persisted: false, existingAblation: null };
-    }
-
-    const serializedAblation = JSON.stringify(params.ablation);
-    if (typeof serializedAblation !== 'string' || !serializedAblation.startsWith('{')) {
-      throw new ResearchHttpError(
-        400,
-        'INVALID_INPUT',
-        'ablation 직렬화 결과는 JSON 객체여야 합니다.',
-      );
     }
 
     return this.runVerifiedImmediateWriteTx<AtomicAblationCasResult>({
@@ -5490,7 +5875,7 @@ export class ResearchStore {
         const now = new Date().toISOString();
         const updateResult = this.db
           .prepare(
-            'UPDATE research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ? AND ablation_json IS NULL',
+            'UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ? AND ablation_json IS NULL',
           )
           .run(serializedAblation, now, params.genomeId);
 
@@ -5502,13 +5887,15 @@ export class ResearchStore {
         }
 
         const existingRow = this.db
-          .prepare('SELECT ablation_json AS ablation_json FROM research_genomes WHERE genome_id = ?')
+          .prepare(
+            'SELECT ablation_json AS ablation_json FROM main.research_genomes WHERE genome_id = ?',
+          )
           .get(params.genomeId) as { ablation_json?: unknown } | undefined;
         return {
           commit: false,
           value: {
             persisted: false,
-            existingAblation: parseJsonSafeOrNull<AblationReport>(existingRow?.ablation_json),
+            existingAblation: parseStoredAblationRecord(existingRow?.ablation_json),
           },
         };
       },
