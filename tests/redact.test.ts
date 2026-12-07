@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  JsonDepthCursor,
   isSensitiveFieldName,
   redactSensitive,
   redactSensitiveValue,
@@ -2586,4 +2587,308 @@ test('#360-37 (R9-M2): 커스텀 스킴 <lhs>= <종결어> 단독·민감키 이
     assert.equal(p2, p1);
     assert.equal(p3, p2);
   }
+});
+
+test('#371-1: JsonDepthCursor가 compact·pretty 멀티라인(LF/CRLF)·중첩 객체/배열·루트 JSON 문자열·이중 직렬화 깊이를 일관되게 판정한다', () => {
+  const sampleMsg = 'Authorization: CustomScheme code = "SAMPLE"';
+
+  // 1) compact JSON 객체 vs pretty-printed 멀티라인 JSON 객체(LF/CRLF) vs 루트 JSON 문자열
+  const compactObj = JSON.stringify({ msg: sampleMsg });
+  const prettyLfObj = JSON.stringify({ msg: sampleMsg }, null, 2);
+  const prettyCrlfObj = prettyLfObj.replace(/\n/g, '\r\n');
+  const rootJsonStr = JSON.stringify(sampleMsg);
+  const rootJsonStrPadded = `  ${rootJsonStr}  \r\n`;
+
+  for (const [label, raw, expectedContainerDepth] of [
+    ['compact JSON 객체', compactObj, 1],
+    ['pretty LF JSON 객체', prettyLfObj, 1],
+    ['pretty CRLF JSON 객체', prettyCrlfObj, 1],
+    ['루트 JSON 문자열', rootJsonStr, 0],
+    ['앞뒤 공백+CRLF 루트 JSON 문자열', rootJsonStrPadded, 0],
+  ] as const) {
+    const cursor = new JsonDepthCursor(raw);
+    const idx = raw.indexOf('Authorization');
+    assert.ok(idx > 0, `[${label}] Authorization 위치 확인`);
+    assert.equal(cursor.depthAt(idx), 1, `[${label}] 직렬화 깊이=1 기대`);
+    assert.equal(
+      cursor.containerDepth,
+      expectedContainerDepth,
+      `[${label}] 컨테이너 중첩 깊이 기대값 불일치`,
+    );
+    assert.equal(cursor.depthAt(raw.length), 0, `[${label}] 입력 끝 깊이=0 기대`);
+    assert.equal(cursor.containerDepth, 0, `[${label}] 닫힘 후 컨테이너 깊이=0 기대`);
+  }
+
+  // 2) 중첩 객체/배열·원시값(음수/지수 숫자·boolean·null)·문자열 내부 {/[}/]/\"/\\/\\n 이스케이프 포함 pretty JSON
+  const nestedPretty = JSON.stringify(
+    {
+      meta: 'brackets { [ } ] and "quotes" and \\backslash\\ and \nnewline',
+      metrics: { count: -12.34e+5, active: true, retry: false, note: null },
+      outer: {
+        items: [
+          'first-item',
+          `line1\n${sampleMsg}`,
+        ],
+      },
+      after: sampleMsg,
+    },
+    null,
+    2,
+  );
+  const nestedCursor = new JsonDepthCursor(nestedPretty);
+  const firstAuthIdx = nestedPretty.indexOf('Authorization');
+  const secondAuthIdx = nestedPretty.indexOf('Authorization', firstAuthIdx + 1);
+  assert.ok(firstAuthIdx > 0 && secondAuthIdx > firstAuthIdx);
+  assert.equal(nestedCursor.depthAt(firstAuthIdx), 1, '중첩 배열 내부 문자열 직렬화 깊이=1');
+  assert.equal(nestedCursor.containerDepth, 3, '중첩 { -> { -> [ 컨테이너 깊이=3');
+  assert.equal(nestedCursor.depthAt(secondAuthIdx), 1, '내부 컨테이너 닫힘 후 형제 필드 직렬화 깊이=1');
+  assert.equal(nestedCursor.containerDepth, 1, '내부 컨테이너 닫힘 후 외부 컨테이너 깊이=1');
+  assert.equal(nestedCursor.depthAt(nestedPretty.length), 0);
+  assert.equal(nestedCursor.containerDepth, 0);
+
+  // 값 직전 개행(콜론 뒤 줄바꿈) pretty JSON
+  const newlineAfterColon = '{\n  "msg":\n    "Authorization: CustomScheme code = \\"SAMPLE\\""\n}';
+  const colonCursor = new JsonDepthCursor(newlineAfterColon);
+  assert.equal(colonCursor.depthAt(newlineAfterColon.indexOf('Authorization')), 1);
+  assert.equal(colonCursor.containerDepth, 1);
+
+  // 3) 이중 직렬화(compact·pretty 객체·pretty 배열·루트 문자열·중첩 pretty 객체·말미 리터럴 백슬래시)
+  const doubleCases: Array<[string, string, number]> = [
+    ['이중 직렬화 compact 객체', JSON.stringify(JSON.stringify({ msg: sampleMsg })), 0],
+    ['이중 직렬화 pretty 객체', JSON.stringify(JSON.stringify({ msg: sampleMsg }, null, 2)), 0],
+    ['이중 직렬화 pretty 배열', JSON.stringify(JSON.stringify([sampleMsg], null, 2)), 0],
+    ['이중 직렬화 루트 문자열', JSON.stringify(JSON.stringify(sampleMsg)), 0],
+    [
+      '중첩 pretty 객체 내 이중 직렬화 pretty 객체',
+      JSON.stringify({ outer: { wrapped: JSON.stringify({ msg: sampleMsg }, null, 2) } }, null, 2),
+      2,
+    ],
+    [
+      '이중 직렬화 앞 필드 말미 리터럴 백슬래시(\\\\\\") 뒤 msg',
+      JSON.stringify({ wrapped: JSON.stringify({ prev: 'trail\\', msg: sampleMsg }) }),
+      1,
+    ],
+  ];
+  for (const [label, raw, expectedContainerDepth] of doubleCases) {
+    const cursor = new JsonDepthCursor(raw);
+    const idx = raw.indexOf('Authorization');
+    assert.ok(idx > 0, `[${label}] Authorization 위치 확인`);
+    assert.equal(cursor.depthAt(idx), 2, `[${label}] 이중 직렬화 깊이=2 기대`);
+    assert.equal(cursor.containerDepth, expectedContainerDepth, `[${label}] 컨테이너 깊이 기대`);
+    assert.equal(cursor.depthAt(raw.length), 0);
+    assert.equal(cursor.containerDepth, 0);
+  }
+
+  // 4) 문자별 증분 조회(백슬래시-따옴표 경계 포함) 및 역방향 호출 일관성 검증
+  const incrementalCursor = new JsonDepthCursor(prettyLfObj);
+  const directAuthIdx = prettyLfObj.indexOf('Authorization');
+  const quoteInsideValIdx = prettyLfObj.indexOf('\\"SAMPLE');
+  for (let i = 0; i <= prettyLfObj.length; i += 1) {
+    const d = incrementalCursor.depthAt(i);
+    if (i === directAuthIdx || i === quoteInsideValIdx || i === quoteInsideValIdx + 1) {
+      assert.equal(d, 1, `offset=${i}에서 직렬화 깊이=1 유지`);
+    }
+  }
+  assert.equal(incrementalCursor.depthAt(directAuthIdx), 1, '역방향 재호출 시에도 동일 깊이=1 반환');
+  assert.equal(incrementalCursor.depthAt(0), 0, 'offset=0 역방향 재호출 시 깊이=0 반환');
+});
+
+test('#371-2: JsonDepthCursor가 평문 선행 미닫힘 " 및 손상된 NDJSON 1행에서 오염·드리프트 없이 즉시 리셋한다', () => {
+  // 1) 평문 선행 미닫힘 '"' (중간/0열/닫힌 JSON 뒤) -> depth=0 유지
+  const plainCases = [
+    'incomplete " context Authorization: CustomScheme code = "SAMPLE"',
+    '"unclosed plain text Authorization: CustomScheme code = "SAMPLE"',
+    '"prefix" Authorization: CustomScheme code = "SAMPLE"',
+    '{"a": 1} note: "unclosed Authorization: CustomScheme code = "SAMPLE"',
+    'log {unclosed\nnote: "unclosed Authorization: CustomScheme code = "SAMPLE"',
+    '[INFO] server ready\nnote: "unclosed Authorization: CustomScheme code = "SAMPLE"',
+  ];
+  for (const raw of plainCases) {
+    const cursor = new JsonDepthCursor(raw);
+    const idx = raw.indexOf('Authorization');
+    assert.equal(cursor.depthAt(idx), 0, `평문 케이스 깊이=0 기대: ${raw}`);
+    assert.equal(cursor.containerDepth, 0, `평문 케이스 컨테이너 깊이=0 기대: ${raw}`);
+  }
+
+  // 2) 단일 직렬화 JSON 내부의 비-JSON '{' / 선두 '"'가 L2로 오판되지 않음 -> depth=1 유지
+  const nonL2JsonCases = [
+    JSON.stringify({ msg: '{not json: "Authorization: CustomScheme code = "SAMPLE""' }),
+    JSON.stringify({ msg: '[null: "Authorization: CustomScheme code = "SAMPLE""' }),
+    JSON.stringify({ msg: '"unclosed Authorization: CustomScheme code = "SAMPLE"' }),
+    JSON.stringify({ msg: '"quoted" Authorization: CustomScheme code = "SAMPLE"' }),
+  ];
+  for (const raw of nonL2JsonCases) {
+    const cursor = new JsonDepthCursor(raw);
+    const idx = raw.indexOf('Authorization');
+    assert.equal(cursor.depthAt(idx), 1, `단일 직렬화 JSON 비-L2 문자열 깊이=1 기대: ${raw}`);
+  }
+
+  // 3) 손상된 NDJSON 1행 뒤 2행(평문·compact JSON·pretty JSON·루트 JSON 문자열) 드리프트 0 검증
+  const brokenNdjsonCases: Array<{
+    name: string;
+    raw: string;
+    expectedDepth: 0 | 1;
+    expectedContainerAtAuth: number;
+  }> = [
+    {
+      name: '미닫힘 문자열 NDJSON 1행 뒤 평문 2행',
+      raw: '{"bad": "unclosed\nAuthorization: CustomScheme code = "SAMPLE"',
+      expectedDepth: 0,
+      expectedContainerAtAuth: 0,
+    },
+    {
+      name: '미닫힘 문자열 NDJSON 1행(CRLF) 뒤 정상 JSON 2행',
+      raw: '{"bad": "unclosed\r\n{"msg":"Authorization: CustomScheme code = \\"SAMPLE\\""}',
+      expectedDepth: 1,
+      expectedContainerAtAuth: 1,
+    },
+    {
+      name: '미닫힘 객체(숫자값) NDJSON 1행 뒤 정상 JSON 2행(컨테이너 드리프트 금지)',
+      raw: '{"bad": 123\n{"msg":"Authorization: CustomScheme code = \\"SAMPLE\\""}',
+      expectedDepth: 1,
+      expectedContainerAtAuth: 1,
+    },
+    {
+      name: '미닫힘 객체(숫자값) NDJSON 1행 뒤 평문 2행',
+      raw: '{"bad": 123\nnote: "unclosed Authorization: CustomScheme code = "SAMPLE"',
+      expectedDepth: 0,
+      expectedContainerAtAuth: 0,
+    },
+    {
+      name: '미닫힘 객체(문자열값) NDJSON 1행 뒤 루트 JSON 문자열 2행',
+      raw: '{"bad": "ok"\n"Authorization: CustomScheme code = \\"SAMPLE\\""',
+      expectedDepth: 1,
+      expectedContainerAtAuth: 0,
+    },
+    {
+      name: '미닫힘 객체(후행 콤마) NDJSON 1행 뒤 정상 JSON 2행',
+      raw: '{"bad": 1,\n{"msg":"Authorization: CustomScheme code = \\"SAMPLE\\""}',
+      expectedDepth: 1,
+      expectedContainerAtAuth: 1,
+    },
+    {
+      name: '중첩 pretty 객체 내 미닫힘 문자열 뒤 새 루트 JSON 행',
+      raw: '{\n  "a": {\n    "bad": "unclosed\n{"msg":"Authorization: CustomScheme code = \\"SAMPLE\\""}',
+      expectedDepth: 1,
+      expectedContainerAtAuth: 1,
+    },
+  ];
+  for (const tc of brokenNdjsonCases) {
+    const cursor = new JsonDepthCursor(tc.raw);
+    const idx = tc.raw.indexOf('Authorization');
+    assert.ok(idx >= 0, `[${tc.name}] Authorization 위치 확인`);
+    assert.equal(cursor.depthAt(idx), tc.expectedDepth, `[${tc.name}] 기대 직렬화 깊이 불일치`);
+    assert.equal(
+      cursor.containerDepth,
+      tc.expectedContainerAtAuth,
+      `[${tc.name}] 컨테이너 깊이 드리프트 금지`,
+    );
+    assert.equal(cursor.depthAt(tc.raw.length), 0, `[${tc.name}] 종단 깊이=0`);
+    assert.equal(cursor.containerDepth, 0, `[${tc.name}] 종단 컨테이너 깊이=0`);
+  }
+});
+
+test('#371-3: redactSensitive가 compact·pretty·중첩·루트 JSON·이중 직렬화 pretty·NDJSON·혼합 평문 로그 모두에서 시크릿 제거 및 JSON.parse 무결성을 보장한다', () => {
+  const secretMsg = `Authorization: CustomScheme code = "SAMPLE" | Bearer ${SYNTH_BEARER_JWT} | Basic ${SYNTH_BASIC_USER_SECRET}`;
+  const validJsonPayloads: Array<{ name: string; raw: string; parseDepth: 1 | 2 }> = [
+    { name: 'compact 객체', raw: JSON.stringify({ msg: secretMsg, status: 401 }), parseDepth: 1 },
+    { name: 'pretty LF 객체', raw: JSON.stringify({ msg: secretMsg, status: 401 }, null, 2), parseDepth: 1 },
+    {
+      name: 'pretty CRLF 중첩 객체/배열',
+      raw: JSON.stringify(
+        {
+          meta: 'braces { [ } ] \\"escaped\\"',
+          nested: { items: [`line1\n${secretMsg}`, "Authorization: CustomScheme code = 'a\\'SAMPLE'"] },
+          status: 401,
+        },
+        null,
+        2,
+      ).replace(/\n/g, '\r\n'),
+      parseDepth: 1,
+    },
+    { name: '루트 JSON 문자열', raw: JSON.stringify(secretMsg), parseDepth: 1 },
+    {
+      name: '루트 JSON 문자열(미닫힘 인용·이스케이프 개행·탭 포함)',
+      raw: JSON.stringify('line1\nAuthorization: CustomScheme code\t=\t"SAMPLE'),
+      parseDepth: 1,
+    },
+    {
+      name: '이중 직렬화 pretty 객체',
+      raw: JSON.stringify(
+        JSON.stringify({ msg: "Authorization: CustomScheme code = 'a\\'SAMPLE'", other: 'keep_me' }, null, 2),
+      ),
+      parseDepth: 2,
+    },
+    {
+      name: '이중 직렬화 pretty 배열(탭·이스케이프 작은따옴표)',
+      raw: JSON.stringify(
+        JSON.stringify(
+          [
+            "Authorization: CustomScheme code = 'a\\'SAMPLE'",
+            'Authorization: CustomScheme code\t=\tSAMPLE',
+          ],
+          null,
+          2,
+        ),
+      ),
+      parseDepth: 2,
+    },
+    {
+      name: '이중 직렬화 루트 문자열',
+      raw: JSON.stringify(JSON.stringify('Authorization: CustomScheme code = "SAMPLE"')),
+      parseDepth: 2,
+    },
+    {
+      name: '단일 JSON 내 비-JSON {not json + 인용 시크릿',
+      raw: JSON.stringify({ msg: '{not json: "Authorization: CustomScheme code = "SAMPLE""', status: 401 }),
+      parseDepth: 1,
+    },
+    {
+      name: '단일 JSON 내 선두 미닫힘 " + 인용 시크릿',
+      raw: JSON.stringify({ msg: '"unclosed Authorization: CustomScheme code = "SAMPLE"', status: 401 }),
+      parseDepth: 1,
+    },
+  ];
+
+  for (const tc of validJsonPayloads) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    for (const secret of ['SAMPLE', SYNTH_BEARER_JWT, SYNTH_BASIC_USER_SECRET]) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 시크릿 누출 금지(${secret}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    assert.equal(p3, p2, `[${tc.name}] 3패스 멱등성 불일치`);
+    assert.doesNotThrow(() => {
+      let cur: unknown = p1;
+      for (let i = 0; i < tc.parseDepth; i += 1) {
+        cur = JSON.parse(cur as string);
+      }
+      if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+        const rec = cur as Record<string, unknown>;
+        if ('status' in rec) assert.equal(rec.status, 401);
+        if ('other' in rec) assert.equal(rec.other, 'keep_me');
+      }
+    }, `[${tc.name}] ${tc.parseDepth}회 JSON.parse 무결성 실패: ${p1}`);
+  }
+
+  // 혼합 평문·손상 NDJSON·정상 NDJSON·루트 JSON 문자열 멀티라인 스트림 검증
+  const mixedStream = [
+    '{"bad": "unclosed',
+    '{"msg":"Authorization: CustomScheme code = \\"SAMPLE\\"","other":"keep_1"}',
+    '{"bad": 123',
+    '"Authorization: CustomScheme code = \\"SAMPLE\\""',
+    '"unclosed plain text Authorization: CustomScheme code = "SAMPLE"',
+    '{"a": 1} note: "unclosed Authorization: CustomScheme code = "SAMPLE"',
+    `{"ok":true}\r`,
+    `Digest response="SAMPLE", status=401`,
+  ].join('\n');
+
+  const outStream = redactSensitive(mixedStream, [], {});
+  assert.equal(outStream.includes('SAMPLE'), false, `혼합 스트림 SAMPLE 누출 금지: ${outStream}`);
+  assert.equal(redactSensitive(outStream, [], {}), outStream, '혼합 스트림 2패스 멱등성');
+  const lines = outStream.split('\n');
+  assert.equal((JSON.parse(lines[1]!) as { other: string }).other, 'keep_1');
+  assert.equal(JSON.parse(lines[3]!), 'Authorization=[REDACTED]');
+  assert.ok(lines[7]!.includes('status=401'));
 });
