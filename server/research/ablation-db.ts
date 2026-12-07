@@ -23,7 +23,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compareAsciiLex } from '../../shared/quant/corporate-actions.ts';
 import { validateStrategyGenome } from '../../shared/quant/genome.ts';
 import type { AblationReport, GuardrailEvidence } from '../../shared/quant/types.ts';
-import { assertDbAndSidecarsSafe } from './research-store.ts';
+import {
+  assertDbAndSidecarsSafe,
+  escapeSqliteIdentifier,
+  toSqliteAsciiLower,
+} from './research-store.ts';
 import { ResearchHttpError } from './types.ts';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -125,19 +129,61 @@ function queryGenomeAblationFromReadOnlyDb(
 ): { tableExists: boolean; lookup: ColdAblationLookupResult } {
   const db = new DatabaseSync(openTarget, { readOnly: true });
   try {
-    const tableRow = db
+    const tableRows = db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'research_genomes'",
+        "SELECT name AS name FROM main.sqlite_master WHERE type = 'table' AND name = 'research_genomes' COLLATE NOCASE",
       )
-      .get() as { name?: unknown } | undefined;
+      .all() as Array<{ name?: unknown }>;
+    const matchedTables = tableRows.filter(
+      (r): r is { name: string } =>
+        typeof r.name === 'string' && toSqliteAsciiLower(r.name) === 'research_genomes',
+    );
 
-    if (!tableRow || tableRow.name !== 'research_genomes') {
+    if (matchedTables.length === 0) {
       return { tableExists: false, lookup: { found: false, genomeId } };
     }
+    if (matchedTables.length > 1) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
+        'research_genomes 테이블 식별자가 중복되어 콜드 조회를 수행할 수 없습니다.',
+      );
+    }
+
+    const escTable = escapeSqliteIdentifier(matchedTables[0].name);
+    const pragmaCols = db.prepare(`PRAGMA main.table_info("${escTable}")`).all() as Array<{
+      name?: unknown;
+    }>;
+    const colMap = new Map<string, string>();
+    for (const col of pragmaCols) {
+      if (typeof col.name === 'string') {
+        const lower = toSqliteAsciiLower(col.name);
+        if (!colMap.has(lower)) {
+          colMap.set(lower, col.name);
+        }
+      }
+    }
+
+    const genomeIdCol = colMap.get('genome_id');
+    const ablationCol = colMap.get('ablation_json');
+    if (!genomeIdCol || !ablationCol) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
+        'research_genomes 테이블에 필수 컬럼(genome_id, ablation_json)이 누락되어 콜드 조회를 수행할 수 없습니다.',
+      );
+    }
+
+    const guardrailCol = colMap.get('guardrail_evidence_json');
+    const escGenomeId = escapeSqliteIdentifier(genomeIdCol);
+    const escAblation = escapeSqliteIdentifier(ablationCol);
+    const guardrailSelectExpr = guardrailCol
+      ? `"${escapeSqliteIdentifier(guardrailCol)}" AS guardrail_evidence_json`
+      : 'NULL AS guardrail_evidence_json';
 
     const row = db
       .prepare(
-        'SELECT genome_id, ablation_json, guardrail_evidence_json FROM research_genomes WHERE genome_id = ?',
+        `SELECT "${escGenomeId}" AS genome_id, "${escAblation}" AS ablation_json, ${guardrailSelectExpr} FROM main."${escTable}" WHERE "${escGenomeId}" = ?`,
       )
       .get(genomeId) as
       | {
