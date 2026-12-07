@@ -25,7 +25,10 @@ import { validateStrategyGenome } from '../../shared/quant/genome.ts';
 import type { AblationReport, GuardrailEvidence } from '../../shared/quant/types.ts';
 import {
   assertDbAndSidecarsSafe,
+  assertSupportedSqliteDbPathInput,
   escapeSqliteIdentifier,
+  parseStoredAblationRecord,
+  parseStoredGuardrailEvidenceOrNull,
   toSqliteAsciiLower,
 } from './research-store.ts';
 import { ResearchHttpError } from './types.ts';
@@ -48,15 +51,6 @@ export type ColdAblationLookupResult =
       found: false;
       genomeId: string;
     };
-
-function parseJsonOrNull<T>(raw: unknown): T | null {
-  if (typeof raw !== 'string' || raw.length === 0) return null;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
-}
 
 function areSidecarsAbsent(absPath: string): boolean {
   for (const suffix of DB_SIDECAR_SUFFIXES) {
@@ -202,9 +196,9 @@ function queryGenomeAblationFromReadOnlyDb(
       lookup: {
         found: true,
         genomeId: String(row.genome_id ?? genomeId),
-        ablation: parseJsonOrNull<AblationReport>(row.ablation_json),
+        ablation: parseStoredAblationRecord(row.ablation_json),
         guardrailEvidence:
-          parseJsonOrNull<GuardrailEvidence[]>(row.guardrail_evidence_json) ?? [],
+          parseStoredGuardrailEvidenceOrNull(row.guardrail_evidence_json) ?? [],
       },
     };
   } finally {
@@ -230,6 +224,10 @@ export function lookupGenomeAblationColdReadOnly(params: {
   maxAttempts?: number;
   afterImmutableReadHook?: (attempt: number) => void;
 }): ColdAblationLookupResult {
+  assertSupportedSqliteDbPathInput(params.researchDbPath, 'researchDbPath');
+  if (params.workspaceDbPath !== undefined && params.workspaceDbPath.trim().length > 0) {
+    assertSupportedSqliteDbPathInput(params.workspaceDbPath, 'workspaceDbPath');
+  }
   const trimmedPath = params.researchDbPath.trim();
   const isFileDb = trimmedPath !== ':memory:';
   const maxAttempts = Math.max(

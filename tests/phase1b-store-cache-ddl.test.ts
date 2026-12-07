@@ -8,7 +8,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -17,7 +19,11 @@ import { join } from 'node:path';
 import { DatabaseSync, constants as sqliteConstants } from 'node:sqlite';
 import { test } from 'node:test';
 import { KisClient } from '../server/kis.ts';
-import { ResearchStore, createResearchStoreForTesting } from '../server/research/research-store.ts';
+import {
+  ResearchStore,
+  createResearchStoreForTesting,
+  tokenizeSqliteSql,
+} from '../server/research/research-store.ts';
 import { ResearchHttpError } from '../server/research/types.ts';
 import { Store } from '../server/store.ts';
 import { stateSnapshotSchema } from '../shared/contracts.ts';
@@ -3158,6 +3164,637 @@ test('#357 [TEMP 트리거 스키마 생략 재바인딩 방지]: main.signal �
         err.status === 409 &&
         err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#372-1 [tokenizeSqliteSql 공백 생략 ON[signal] 계열 정밀 토큰화]: 비인용 키워드 직후 인용 식별자·주석·구두점 즉시 분리 및 공백 생략 main/TEMP 트리거 정상 판별(유효 허용 · 모호 409)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-issue372-tokenize-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    // 1) 토크나이저 단위 검증: 공백이 생략된 인용/대괄호/백틱/주석/구두점 경계에서 키워드가 뭉치지 않아야 한다.
+    assert.deepEqual(
+      tokenizeSqliteSql('ON[signal]').map((t) => ({ kind: t.kind, value: t.value, quoted: t.quoted })),
+      [
+        { kind: 'ident', value: 'ON', quoted: false },
+        { kind: 'ident', value: 'signal', quoted: true },
+      ],
+    );
+    assert.deepEqual(
+      tokenizeSqliteSql('TRIGGER[t]ON[signal]').map((t) => ({
+        kind: t.kind,
+        value: t.value,
+        quoted: t.quoted,
+      })),
+      [
+        { kind: 'ident', value: 'TRIGGER', quoted: false },
+        { kind: 'ident', value: 't', quoted: true },
+        { kind: 'ident', value: 'ON', quoted: false },
+        { kind: 'ident', value: 'signal', quoted: true },
+      ],
+    );
+    assert.deepEqual(
+      tokenizeSqliteSql('ON"signal"').map((t) => t.value),
+      ['ON', 'signal'],
+    );
+    assert.deepEqual(
+      tokenizeSqliteSql('ON`signal`').map((t) => t.value),
+      ['ON', 'signal'],
+    );
+    assert.deepEqual(
+      tokenizeSqliteSql("ON'signal'").map((t) => ({ kind: t.kind, value: t.value })),
+      [
+        { kind: 'ident', value: 'ON' },
+        { kind: 'string', value: "'signal'" },
+      ],
+    );
+    assert.deepEqual(
+      tokenizeSqliteSql('UPDATE OF[c1],[c2]/*comment*/ON--line\n[main].[signal]WHEN(NEW.[c1]=1+2)').map(
+        (t) => t.value,
+      ),
+      ['UPDATE', 'OF', 'c1', ',', 'c2', 'ON', 'main', '.', 'signal', 'WHEN', '(', 'NEW', '.', 'c1', '=', '1', '+', '2', ')'],
+    );
+    assert.equal(
+      tokenizeSqliteSql('CREATE TRIGGER [unclosed').some((t) => t.kind === 'unknown'),
+      true,
+      '닫히지 않은 대괄호 식별자는 unknown 토큰으로 표기해 오파싱을 차단해야 한다',
+    );
+
+    const seedLegacyWithSignal = (dbPath: string) => {
+      const db = createLegacyTypelessResearchDb(dbPath);
+      db.exec(`
+        CREATE TABLE main.signal (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+        INSERT INTO main.research_genomes (
+          genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+          genome_json, created_at, updated_at
+        ) VALUES ('000593', NULL, 'lin-372-1', 'research', 'trend_following', 1, '{}', '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z');
+      `);
+      db.close();
+    };
+
+    // 2) 공백이 생략된 유효 영속(main) 트리거 및 단일/명시 스키마 TEMP 트리거는 500 없이 정상 이관·발화 보존
+    const validPath = join(dir, 'compact-valid.sqlite');
+    seedLegacyWithSignal(validPath);
+    const seedMainCompact = new DatabaseSync(validPath);
+    seedMainCompact.exec(`
+      CREATE TABLE main.main_log (src TEXT NOT NULL);
+      CREATE TRIGGER[tr_main_compact]AFTER INSERT ON[signal]BEGIN INSERT INTO main_log(src)VALUES('m:'||NEW.val);END;
+    `);
+    seedMainCompact.close();
+
+    const validStore = createResearchStoreForTesting(
+      {
+        researchDbPath: validPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      },
+      {
+        configureDatabase(db) {
+          db.exec(`
+            CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+            CREATE TEMP TRIGGER[tr_temp_compact]AFTER INSERT ON"signal"BEGIN INSERT INTO temp_log(src)VALUES('t1:'||NEW.val);END;
+            CREATE TEMP TRIGGER\`tr_qual_compact\`AFTER INSERT ON\`main\`.\`signal\`BEGIN INSERT INTO temp_log(src)VALUES('t2:'||NEW.val);END;
+          `);
+        },
+      },
+    );
+    try {
+      const internalDb = (validStore as unknown as { db: DatabaseSync }).db;
+      internalDb.exec("INSERT INTO main.signal (id, val) VALUES (1, 'compact-ok')");
+      const mainRows = (internalDb.prepare('SELECT src FROM main.main_log').all() as Array<{ src: string }>).map(
+        (r) => r.src,
+      );
+      const tempRows = (internalDb.prepare('SELECT src FROM temp.temp_log ORDER BY rowid ASC').all() as Array<{ src: string }>).map(
+        (r) => r.src,
+      );
+      assert.deepEqual(mainRows, ['m:compact-ok']);
+      assert.deepEqual(tempRows, ['t1:compact-ok', 't2:compact-ok']);
+    } finally {
+      validStore.close();
+    }
+
+    // 3) 동명 temp.signal 공존 상태에서 공백 생략 TEMP 트리거(ON[signal], ON"signal", ON`signal`)는 500이 아닌 정확히 409 반환
+    for (const [idx, triggerDdl] of [
+      `CREATE TEMP TRIGGER[tr_amb_b]AFTER INSERT ON[signal]BEGIN INSERT INTO temp_log(src)VALUES(NEW.val);END;`,
+      `CREATE TEMP TRIGGER"tr_amb_q"AFTER INSERT ON"signal"BEGIN INSERT INTO temp_log(src)VALUES(NEW.val);END;`,
+      'CREATE TEMP TRIGGER`tr_amb_bt`AFTER INSERT ON`signal`BEGIN INSERT INTO temp_log(src)VALUES(NEW.val);END;',
+    ].entries()) {
+      const ambPath = join(dir, `compact-amb-${idx}.sqlite`);
+      seedLegacyWithSignal(ambPath);
+      assert.throws(
+        () =>
+          createResearchStoreForTesting(
+            {
+              researchDbPath: ambPath,
+              workspaceDbPath: wsPath,
+              seedsDir: emptySeedsDir,
+            },
+            {
+              configureDatabase(db) {
+                db.exec(`
+                  CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                  ${triggerDdl}
+                  CREATE TEMP TABLE signal (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                `);
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof ResearchHttpError &&
+          err.status === 409 &&
+          err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+      );
+      assert.deepEqual(
+        readdirSync(dir).filter(
+          (f) => f.startsWith(`compact-amb-${idx}.sqlite`) && (f.includes('.bak') || f.includes('.stage-')),
+        ),
+        [],
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#372-2 [명시 스키마 TEMP 트리거 사전 조기 검사]: 미존재 스키마·테이블 및 삭제된 UPDATE OF 컬럼 참조 TEMP 트리거를 백업/임시테이블 생성 전에 조기 409 차단한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-issue372-early-temp-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    // 1) UPDATE OF 일부 컬럼이 DROP COLUMN으로 소실된 명시 스키마 TEMP 트리거 -> 백업(VACUUM INTO) 및 CREATE TABLE research_genomes_new 진입 전 조기 409 차단
+    const dropColDbPath = join(dir, 'drop-col-early.sqlite');
+    const seed1 = createLegacyTypelessResearchDb(dropColDbPath);
+    seed1.exec(`
+      CREATE TABLE main.sig_cols (id INTEGER PRIMARY KEY, keep_col TEXT, dropped_col TEXT);
+      INSERT INTO main.research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000593', NULL, 'lin-372-2', 'research', 'trend_following', 1, '{}', '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z');
+    `);
+    seed1.close();
+
+    let createdTempMigrationTable = false;
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: dropColDbPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_partial_drop AFTER UPDATE OF keep_col, dropped_col ON main.sig_cols
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES (COALESCE(NEW.keep_col, ''));
+                END;
+                ALTER TABLE main.sig_cols DROP COLUMN dropped_col;
+              `);
+              db.setAuthorizer((code, arg1) => {
+                if (code === sqliteConstants.SQLITE_CREATE_TABLE && arg1 === 'research_genomes_new') {
+                  createdTempMigrationTable = true;
+                }
+                return sqliteConstants.SQLITE_OK;
+              });
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.equal(
+      createdTempMigrationTable,
+      false,
+      '백업 및 임시 재구축 테이블 생성 단계로 내려가기 전에 사전 검증에서 조기 차단되어야 한다',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('drop-col-early.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+    );
+
+    // 2) ATTACH aux(테이블 swap_target)에 BEFORE INSERT TEMP 트리거 등록 -> DETACH -> 동명 VIEW swap_target을 가진 aux2 재ATTACH 시
+    //    백업 전 조기 검증에서 객체 유형 불일치(view vs before)를 즉시 감지해 409 차단해야 한다.
+    const kindSwapDbPath = join(dir, 'kind-swap-early.sqlite');
+    const swapAuxTablePath = join(dir, 'kind-swap-aux-tbl.sqlite');
+    const swapAuxViewPath = join(dir, 'kind-swap-aux-view.sqlite');
+    const seed2 = createLegacyTypelessResearchDb(kindSwapDbPath);
+    seed2.exec(`
+      INSERT INTO main.research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000593', NULL, 'lin-372-2b', 'research', 'trend_following', 1, '{}', '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z');
+    `);
+    seed2.close();
+
+    const auxTblDb = new DatabaseSync(swapAuxTablePath);
+    auxTblDb.exec('CREATE TABLE swap_target (id INTEGER PRIMARY KEY, val TEXT NOT NULL);');
+    auxTblDb.close();
+
+    const auxViewDb = new DatabaseSync(swapAuxViewPath);
+    auxViewDb.exec(`
+      CREATE TABLE base_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+      CREATE VIEW swap_target AS SELECT id, val FROM base_sig;
+    `);
+    auxViewDb.close();
+
+    let createdTempMigrationTable2 = false;
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: kindSwapDbPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(swapAuxTablePath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_swap_orphan BEFORE INSERT ON aux.swap_target
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES (NEW.val);
+                END;
+                DETACH DATABASE aux;
+              `);
+              db.prepare('ATTACH DATABASE ? AS aux').run(swapAuxViewPath);
+              db.setAuthorizer((code, arg1) => {
+                if (code === sqliteConstants.SQLITE_CREATE_TABLE && arg1 === 'research_genomes_new') {
+                  createdTempMigrationTable2 = true;
+                }
+                return sqliteConstants.SQLITE_OK;
+              });
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.equal(createdTempMigrationTable2, false);
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('kind-swap-early.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#372-3 & #372-4 [initSchema main. 한정자 일관성 & 신규 파일 DB 0o600 권한 강화]: 동명 TEMP 테이블 무간섭(:memory:·대문자 레거시 포함) 및 신규 파일 0o600·기존 파일 권한 보존·/proc/locks 유지', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-issue372-main-perm-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+  const prevUmask = process.umask(0o022);
+
+  try {
+    // 1) 동명 TEMP 테이블(temp.research_runs, temp.research_trials)이 존재해도 :memory: 및 파일 DB 모두 main 스키마에만 테이블·보조 컬럼·인덱스를 생성한다.
+    for (const dbTarget of [':memory:', join(dir, 'main-qualified-file.sqlite')]) {
+      const store = createResearchStoreForTesting(
+        {
+          researchDbPath: dbTarget,
+          workspaceDbPath: wsPath,
+          seedsDir: emptySeedsDir,
+        },
+        {
+          configureDatabase(db) {
+            db.exec(`
+              CREATE TEMP TABLE research_runs (temp_only_col INTEGER);
+              CREATE TEMP TABLE research_trials (temp_only_col INTEGER);
+            `);
+          },
+        },
+      );
+      try {
+        const internalDb = (store as unknown as { db: DatabaseSync }).db;
+        const mainTables = (
+          internalDb
+            .prepare("SELECT name FROM main.sqlite_master WHERE type = 'table' ORDER BY name ASC")
+            .all() as Array<{ name: string }>
+        ).map((r) => r.name);
+        for (const expectedTable of [
+          'corporate_action_events',
+          'corporate_action_ledger_versions',
+          'research_arena_sessions',
+          'research_candidates',
+          'research_genomes',
+          'research_run_events',
+          'research_runs',
+          'research_trials',
+        ]) {
+          assert.ok(
+            mainTables.includes(expectedTable),
+            `${dbTarget}: main.${expectedTable} 테이블이 생성되어야 한다`,
+          );
+        }
+        const tempRunCols = (
+          internalDb.prepare('PRAGMA temp.table_info(research_runs)').all() as Array<{ name: string }>
+        ).map((c) => c.name);
+        assert.deepEqual(
+          tempRunCols,
+          ['temp_only_col'],
+          'ensureColumn이 temp.research_runs를 오염시키지 않고 main.research_runs만 대상으로 해야 한다',
+        );
+        const mainTrialCols = (
+          internalDb.prepare('PRAGMA main.table_info(research_trials)').all() as Array<{ name: string }>
+        ).map((c) => c.name);
+        assert.ok(mainTrialCols.includes('trial_key'));
+        assert.ok(mainTrialCols.includes('trial_evidence_json'));
+      } finally {
+        store.close();
+      }
+    }
+
+    // 2) 대문자 레거시 RESEARCH_GENOMES DDL에서도 initSchema의 main.idx_research_genomes_lineage 생성이 정상 호환된다.
+    const upperPath = join(dir, 'upper-legacy.sqlite');
+    const upperSeed = new DatabaseSync(upperPath);
+    upperSeed.exec(`
+      CREATE TABLE RESEARCH_GENOMES (
+        GENOME_ID PRIMARY KEY,
+        PARENT_GENOME_ID TEXT,
+        LINEAGE_ID TEXT NOT NULL,
+        STAGE TEXT NOT NULL CHECK(STAGE IN ('research','arena','candidate','paper_probation')),
+        FAMILY TEXT NOT NULL,
+        UNCONSTRAINED INTEGER NOT NULL CHECK(UNCONSTRAINED IN (0, 1)),
+        GENOME_JSON TEXT NOT NULL,
+        LATEST_METRICS_JSON TEXT,
+        ABLATION_JSON TEXT,
+        GUARDRAIL_EVIDENCE_JSON TEXT,
+        WFO_JSON TEXT,
+        CPCV_JSON TEXT,
+        STRESS_JSON TEXT,
+        CREATED_AT TEXT NOT NULL,
+        UPDATED_AT TEXT NOT NULL
+      );
+    `);
+    upperSeed.close();
+    chmodSync(upperPath, 0o644);
+
+    const upperStore = new ResearchStore({
+      researchDbPath: upperPath,
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      assert.equal(
+        statSync(upperPath).mode & 0o777,
+        0o644,
+        '이미 존재하던 기존 DB 파일의 권한(0644)은 임의로 변경하지 않아야 한다',
+      );
+    } finally {
+      upperStore.close();
+    }
+
+    // 3) 신규 생성 파일 DB는 umask(0022) 환경에서도 본체 및 -wal/-shm 사이드카가 즉시 0o600으로 설정되고 /proc/locks 잠금이 보존된다.
+    const freshPermPath = join(dir, 'fresh-0600.sqlite');
+    let capturedFreshDb: DatabaseSync | null = null;
+    const freshPermStore = createResearchStoreForTesting(
+      {
+        researchDbPath: freshPermPath,
+        workspaceDbPath: wsPath,
+      },
+      {
+        configureDatabase(db) {
+          capturedFreshDb = db;
+        },
+      },
+    );
+    try {
+      for (const suffix of ['', '-wal', '-shm']) {
+        const target = `${freshPermPath}${suffix}`;
+        assert.equal(existsSync(target), true, `신규 WAL DB 파일(${suffix || 'main'})이 존재해야 한다`);
+        assert.equal(
+          statSync(target).mode & 0o777,
+          0o600,
+          `신규 생성 파일(${suffix || 'main'}) 권한은 0o600이어야 한다`,
+        );
+      }
+      assert.ok(capturedFreshDb !== null);
+      (capturedFreshDb as DatabaseSync).exec('BEGIN IMMEDIATE;');
+      try {
+        const mainIno = statSync(freshPermPath).ino;
+        const shmIno = statSync(`${freshPermPath}-shm`).ino;
+        const lockLines = readFileSync('/proc/locks', 'utf8').split('\n');
+        const mainLocks = lockLines.filter(
+          (l) => l.includes(`:${mainIno} `) && l.includes(` ${process.pid} `),
+        );
+        const shmLocks = lockLines.filter(
+          (l) => l.includes(`:${shmIno} `) && l.includes(` ${process.pid} `),
+        );
+        assert.equal(mainLocks.length, 1, 'WAL 모드 본체 /proc/locks 잠금 수는 1이어야 한다');
+        assert.equal(shmLocks.length, 3, 'WAL 모드 -shm /proc/locks 잠금 수는 3이어야 한다');
+      } finally {
+        (capturedFreshDb as DatabaseSync).exec('ROLLBACK;');
+      }
+    } finally {
+      freshPermStore.close();
+    }
+  } finally {
+    process.umask(prevUmask);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#380-5 [멀티프로세스 DELETE -> WAL 동시 기동 SQLITE_BUSY 해소]: 타 프로세스 BEGIN IMMEDIATE 보유 중 Lock-Upgrade 경합 및 3-프로세스 DELETE 동시 기동 배리어에서 SQLITE_BUSY 없이 100% WAL 전환된다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-issue380-delete-wal-mp-'));
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    // 1) 결정론적 Lock-Upgrade 충돌 재현:
+    //    자식 프로세스가 DELETE 모드 DB에서 BEGIN IMMEDIATE(RESERVED 잠금)를 200ms 보유한 뒤 COMMIT할 때,
+    //    동시에 기동하는 ResearchStore가 ensureWalJournalMode 재시도로 SQLITE_BUSY(0ms fast-fail)를 흡수하고 성공해야 한다.
+    const lockRaceDbPath = join(dir, 'delete-lock-upgrade.sqlite');
+    const lockRaceWsPath = join(dir, 'ws-lock-upgrade.sqlite');
+    const seedDb = new DatabaseSync(lockRaceDbPath);
+    seedDb.exec(`
+      PRAGMA journal_mode = DELETE;
+      CREATE TABLE main.research_genomes (
+        genome_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(genome_id) = 'text' AND length(trim(genome_id, ' ' || char(9) || char(10) || char(13))) > 0),
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    seedDb.close();
+
+    const holderEntryPath = join(dir, 'delete-reserved-holder.mjs');
+    const lockedFlagPath = join(dir, 'holder-locked');
+    writeFileSync(
+      holderEntryPath,
+      `
+      import fs from 'node:fs';
+      import { DatabaseSync } from 'node:sqlite';
+      const [dbPath, flagPath] = process.argv.slice(2);
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('BEGIN IMMEDIATE;');
+      fs.writeFileSync(flagPath, '1');
+      const sab = new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(sab, 0, 0, 200);
+      db.exec('COMMIT;');
+      db.close();
+      `,
+      'utf8',
+    );
+
+    const holderProc = spawn(process.execPath, [holderEntryPath, lockRaceDbPath, lockedFlagPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const holderExitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
+      holderProc.on('error', rejectExit);
+      holderProc.on('exit', (code) => resolveExit(code));
+    });
+
+    const lockWaitDeadline = Date.now() + 5_000;
+    while (!existsSync(lockedFlagPath) && Date.now() < lockWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(existsSync(lockedFlagPath), true, '자식 홀더가 RESERVED 잠금을 획득해야 한다');
+
+    let capturedRaceDb: DatabaseSync | null = null;
+    const raceStore = createResearchStoreForTesting(
+      {
+        researchDbPath: lockRaceDbPath,
+        workspaceDbPath: lockRaceWsPath,
+        seedsDir: emptySeedsDir,
+      },
+      {
+        configureDatabase(db) {
+          capturedRaceDb = db;
+          // SHARED 읽기 스냅샷을 먼저 열어 PRAGMA main.journal_mode = WAL 내부의 SHARED->RESERVED 즉시 충돌 경로를 결정론적으로 유발
+          db.prepare('SELECT COUNT(*) FROM main.sqlite_master').get();
+        },
+      },
+    );
+    try {
+      assert.ok(capturedRaceDb !== null);
+      const jMode = (
+        (capturedRaceDb as DatabaseSync).prepare('PRAGMA main.journal_mode').get() as {
+          journal_mode?: string;
+        }
+      ).journal_mode;
+      assert.equal(String(jMode).toLowerCase(), 'wal');
+      const bTimeout = (
+        (capturedRaceDb as DatabaseSync).prepare('PRAGMA busy_timeout').get() as {
+          timeout?: number;
+        }
+      ).timeout;
+      assert.equal(bTimeout, 5_000, 'WAL 전환 재시도 후 busy_timeout=5000이 복원되어야 한다');
+    } finally {
+      raceStore.close();
+    }
+    assert.equal(await holderExitPromise, 0);
+
+    // 2) 3개의 OS 자식 프로세스가 DELETE 모드 레거시 DB를 동시에 배리어 동기화 후 기동해도 전원 exit 0으로 성공해야 한다.
+    const stormDbPath = join(dir, 'delete-3proc-storm.sqlite');
+    const stormWsPath = join(dir, 'ws-3proc-storm.sqlite');
+    const stormSetup = createLegacyTypelessResearchDb(stormDbPath);
+    stormSetup.exec('PRAGMA journal_mode = DELETE;');
+    stormSetup.exec(`
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000777', NULL, 'lin-storm', 'research', 'trend_following', 1, '{"id":"000777"}', '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z');
+    `);
+    stormSetup.close();
+
+    const stormWorkerPath = join(dir, 'storm-worker.ts');
+    const storeModulePath = join(import.meta.dirname, '..', 'server', 'research', 'research-store.ts');
+    writeFileSync(
+      stormWorkerPath,
+      `
+      import fs from 'node:fs';
+      import { createResearchStoreForTesting } from ${JSON.stringify(storeModulePath)};
+      const [resPath, wsPath, seedsDir, readyFile, goFile] = process.argv.slice(2);
+      const store = createResearchStoreForTesting(
+        { researchDbPath: resPath, workspaceDbPath: wsPath, seedsDir },
+        {
+          configureDatabase(db) {
+            db.prepare('SELECT COUNT(*) FROM main.sqlite_master').get();
+            fs.writeFileSync(readyFile, '1');
+            const sab = new Int32Array(new SharedArrayBuffer(4));
+            const dl = Date.now() + 5000;
+            while (!fs.existsSync(goFile) && Date.now() < dl) {
+              Atomics.wait(sab, 0, 0, 2);
+            }
+          },
+        },
+      );
+      const found = store.getGenome('000777')?.genomeId === '000777';
+      store.close();
+      process.stdout.write(JSON.stringify({ ok: found }) + '\\n');
+      `,
+      'utf8',
+    );
+
+    const goStorm = join(dir, 'go-storm');
+    const readyFiles = [0, 1, 2].map((idx) => join(dir, `ready-storm-${idx}`));
+    const spawnStormChild = (rf: string) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveChild, rejectChild) => {
+        const p = spawn(
+          process.execPath,
+          ['--no-warnings', '--import', 'tsx', stormWorkerPath, stormDbPath, stormWsPath, emptySeedsDir, rf, goStorm],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let stdout = '';
+        let stderr = '';
+        p.stdout.setEncoding('utf8');
+        p.stderr.setEncoding('utf8');
+        p.stdout.on('data', (c) => {
+          stdout += c;
+        });
+        p.stderr.on('data', (c) => {
+          stderr += c;
+        });
+        p.on('error', rejectChild);
+        p.on('exit', (code) => resolveChild({ code, stdout, stderr }));
+      });
+
+    const stormPromises = readyFiles.map((rf) => spawnStormChild(rf));
+    const stormReadyDeadline = Date.now() + 8_000;
+    while (!readyFiles.every((rf) => existsSync(rf)) && Date.now() < stormReadyDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(readyFiles.every((rf) => existsSync(rf)), true, '3개 자식 프로세스 모두 배리어에 도달해야 한다');
+    writeFileSync(goStorm, 'go', 'utf8');
+
+    const stormResults = await Promise.all(stormPromises);
+    for (let idx = 0; idx < stormResults.length; idx += 1) {
+      assert.equal(
+        stormResults[idx].code,
+        0,
+        `DELETE->WAL 3-proc storm child[${idx}] 실패: ${stormResults[idx].stderr}`,
+      );
+      assert.deepEqual(JSON.parse(stormResults[idx].stdout.trim()), { ok: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

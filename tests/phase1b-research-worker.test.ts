@@ -49,7 +49,11 @@ import { evaluateAndCreateCandidate } from '../server/research/promotion.ts';
 import {
   DEFAULT_BASELINE_GENOME_ID,
   ResearchStore,
+  assertDbAndSidecarsSafe,
+  assertIsolatedResearchDbPath,
+  captureDbFileIdentity,
   createResearchStoreForTesting,
+  parseStoredAblationRecord,
 } from '../server/research/research-store.ts';
 import {
   createResearchMount,
@@ -3899,6 +3903,391 @@ test('26. [#377 Minor-C] saveGenomeAblationAtomicCas 비객체·null·원시값�
     });
   } finally {
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('27. [#380-1] 외부 훼손/비객체 ablation_json 조회 시 콜드(0555 immutable=1 · 사이드카 0) ↔ 웜 ↔ CAS 패배 3경로 대칭 정규화 검증', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-380-1-corrupt-symmetry-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbDir = join(dir, 'corrupt-db');
+  const dbPath = join(dbDir, 'research.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(dbDir, { recursive: true });
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  const malformedCases: ReadonlyArray<{ readonly id: string; readonly rawJson: string }> = [
+    { id: 'genome-corrupt-broken-01', rawJson: '{broken' },
+    { id: 'genome-corrupt-array-02', rawJson: '[1,2]' },
+    { id: 'genome-corrupt-nullstr-03', rawJson: 'null' },
+    { id: 'genome-corrupt-num-04', rawJson: '123' },
+    { id: 'genome-corrupt-bool-05', rawJson: 'true' },
+    { id: 'genome-corrupt-str-06', rawJson: '"str"' },
+  ];
+  const validId = 'genome-corrupt-valid-07';
+  const validAblation = {
+    seed: 'issue-380-1-valid-object',
+    bootstrapB: 50,
+    avgBlockLength: 5,
+    arms: { U: { mean: 0.1 }, H: { mean: 0.2 }, E: { mean: 0.3 } },
+  };
+
+  // 단위 파서 직접 대조
+  for (const item of malformedCases) {
+    assert.equal(parseStoredAblationRecord(item.rawJson), null);
+  }
+  assert.deepEqual(parseStoredAblationRecord(JSON.stringify(validAblation)), validAblation);
+
+  const initStore = new ResearchStore({
+    researchDbPath: dbPath,
+    workspaceDbPath: wsPath,
+    seedsDir: emptySeedsDir,
+  });
+  initStore.close();
+
+  const rawDb = new DatabaseSync(dbPath);
+  try {
+    const nowIso = '2026-12-07T05:00:00.000Z';
+    const ins = rawDb.prepare(`
+      INSERT INTO main.research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, ablation_json, guardrail_evidence_json, created_at, updated_at
+      ) VALUES (?, NULL, 'lin-380-1', 'research', 'single_rule', 1, ?, ?, ?, ?, ?)
+    `);
+    for (const c of malformedCases) {
+      ins.run(
+        c.id,
+        JSON.stringify({ version: '1.0', id: c.id, family: 'single_rule' }),
+        c.rawJson,
+        '{corrupt-guardrail',
+        nowIso,
+        nowIso,
+      );
+    }
+    ins.run(
+      validId,
+      JSON.stringify({ version: '1.0', id: validId, family: 'single_rule' }),
+      JSON.stringify(validAblation),
+      JSON.stringify([{ ruleId: 'gr-380-1', passed: true }]),
+      nowIso,
+      nowIso,
+    );
+    rawDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } finally {
+    rawDb.close();
+  }
+  assert.deepEqual(readdirSync(dbDir).sort(), ['research.sqlite']);
+
+  try {
+    // 1) 콜드 스타트 0555 immutable=1 조회: 훼손/비객체 6종 모두 404 idle, 정상 객체 200, 사이드카 0개
+    chmodSync(dbDir, 0o555);
+    const coldSrv = await startLazyResearchMountServer({
+      workspaceDbPath: wsPath,
+      researchDbPath: dbPath,
+      seedsDir: emptySeedsDir,
+    });
+    const coldStatuses = new Map<string, { status: number; body: Record<string, unknown> }>();
+    try {
+      for (const c of malformedCases) {
+        const res = await fetch(`${coldSrv.baseUrl}/api/research/ablation/${c.id}`);
+        const body = (await res.json()) as Record<string, unknown>;
+        assert.equal(res.status, 404, `콜드 GET(${c.id})은 404 idle이어야 합니다.`);
+        assert.equal(body.code, 'ABLATION_NOT_COMPUTED');
+        assert.equal(body.status, 'idle');
+        coldStatuses.set(c.id, { status: res.status, body });
+      }
+      const okRes = await fetch(`${coldSrv.baseUrl}/api/research/ablation/${validId}`);
+      assert.equal(okRes.status, 200);
+      const okBody = (await okRes.json()) as Record<string, unknown>;
+      assert.deepEqual(okBody.ablation, validAblation);
+      assert.deepEqual(
+        readdirSync(dbDir).sort(),
+        ['research.sqlite'],
+        '0555 콜드 조회 후 -wal/-shm/-journal 사이드카가 0개여야 합니다.',
+      );
+    } finally {
+      await coldSrv.close();
+      chmodSync(dbDir, 0o755);
+    }
+
+    // 2) 웜 GET 및 store.getGenome/listGenomes + 3) CAS 패배 3경로 대칭 확인
+    const warmSrv = await startDirectResearchMountServer({
+      workspaceDbPath: wsPath,
+      researchDbPath: dbPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      const allListed = warmSrv.service.store.listGenomes({ limit: 50 });
+      assert.equal(allListed.length, malformedCases.length + 1);
+
+      for (const c of malformedCases) {
+        const rec = warmSrv.service.store.getGenomeOrThrow(c.id);
+        assert.equal(rec.ablation, null, `웜 getGenome(${c.id}).ablation은 null로 정규화되어야 합니다.`);
+        assert.equal(rec.guardrailEvidence, null);
+
+        const warmRes = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.id}`);
+        const warmBody = (await warmRes.json()) as Record<string, unknown>;
+        assert.equal(warmRes.status, 404, `웜 GET(${c.id})은 500 예외 없이 콜드와 동일한 404여야 합니다.`);
+        assert.deepEqual(
+          { status: warmRes.status, body: warmBody },
+          coldStatuses.get(c.id),
+          `콜드 GET과 웜 GET 응답이 완전히 대칭이어야 합니다(${c.id}).`,
+        );
+
+        const casLoss = await warmSrv.service.store.saveGenomeAblationAtomicCas({
+          genomeId: c.id,
+          ablation: { seed: 'must-not-overwrite-corrupt-row', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
+        });
+        assert.equal(casLoss.persisted, false, `비-NULL 외부 행(${c.id})은 CAS에서 임의 덮어쓰지 않아야 합니다.`);
+        assert.equal(
+          casLoss.existingAblation,
+          null,
+          `CAS 패배(${c.id})의 existingAblation도 콜드·웜과 동일하게 null이어야 합니다.`,
+        );
+      }
+
+      const validCasLoss = await warmSrv.service.store.saveGenomeAblationAtomicCas({
+        genomeId: validId,
+        ablation: { seed: 'challenger', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
+      });
+      assert.equal(validCasLoss.persisted, false);
+      assert.deepEqual(validCasLoss.existingAblation, validAblation);
+    } finally {
+      await warmSrv.close();
+    }
+  } finally {
+    try {
+      chmodSync(dbDir, 0o755);
+    } catch {
+      // 이미 복구된 디렉터리 권한 무시
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('28. [#380-2 & #380-4] 순환 참조·BigInt·throwing/stateful toJSON 400 INVALID_INPUT 래핑(단일 직렬화 재사용)·동기 헬퍼 가드 및 생성자 close() 예외 시 closed/abort 보장', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-380-2-4-hygiene-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbPath = join(dir, 'research.sqlite');
+
+  let capturedDb: DatabaseSync | null = null;
+  const store = createResearchStoreForTesting(
+    { researchDbPath: dbPath, workspaceDbPath: wsPath },
+    {
+      configureDatabase: (db) => {
+        capturedDb = db;
+      },
+    },
+  );
+  try {
+    const circular: Record<string, unknown> = { seed: 'circular' };
+    circular.self = circular;
+    const withBigInt: Record<string, unknown> = { seed: 'bigint', bad: 42n };
+    const throwingToJson: Record<string, unknown> = {
+      seed: 'throw-tojson',
+      toJSON() {
+        throw new RangeError('custom-tojson-explosion');
+      },
+    };
+    const throwingGetter: Record<string, unknown> = {};
+    Object.defineProperty(throwingGetter, 'seed', {
+      enumerable: true,
+      get() {
+        throw new Error('getter-explosion');
+      },
+    });
+
+    let hookCallCount = 0;
+    for (const bad of [circular, withBigInt, throwingToJson, throwingGetter]) {
+      await assert.rejects(
+        () =>
+          store.saveGenomeAblationAtomicCas({
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+            ablation: bad as unknown as AblationReport,
+            beforeCommitHook: () => {
+              hookCallCount += 1;
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.status === 400 && err.code === 'INVALID_INPUT',
+      );
+      assert.throws(
+        () => store.saveGenomeAblation(DEFAULT_BASELINE_GENOME_ID, bad as unknown as AblationReport),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.status === 400 && err.code === 'INVALID_INPUT',
+      );
+    }
+    assert.equal(hookCallCount, 0, '직렬화 불가 입력은 beforeCommitHook 호출 이전에 400으로 거부되어야 합니다.');
+
+    // 동기 saveGenomeAblation 비객체 입력 가드 확인
+    for (const nonPlain of [null, undefined, 'str', 123, [1, 2], { toJSON: () => null }]) {
+      assert.throws(
+        () => store.saveGenomeAblation(DEFAULT_BASELINE_GENOME_ID, nonPlain as unknown as AblationReport),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.status === 400 && err.code === 'INVALID_INPUT',
+      );
+    }
+
+    assert.equal(
+      ((capturedDb as unknown as DatabaseSync).prepare('PRAGMA busy_timeout').get() as {
+        timeout?: number;
+      }).timeout,
+      5_000,
+    );
+
+    // Stateful toJSON 단일 직렬화 문자열 재사용(TOCTOU 원천 차단) 검증:
+    // 1차 호출에서만 유효 객체를 반환하고 2차 이후 호출에서는 null을 반환하도록 구성해도
+    // JSON.stringify가 정확히 1회만 호출되어 1차 스냅샷이 그대로 저장되어야 한다.
+    let toJsonCalls = 0;
+    const statefulAblation: Record<string, unknown> = {
+      toJSON() {
+        toJsonCalls += 1;
+        if (toJsonCalls === 1) {
+          return { seed: 'stateful-single-shot-v1', arms: { U: {}, H: {}, E: {} } };
+        }
+        return null;
+      },
+    };
+    const casRes = await store.saveGenomeAblationAtomicCas({
+      genomeId: DEFAULT_BASELINE_GENOME_ID,
+      ablation: statefulAblation as unknown as AblationReport,
+    });
+    assert.equal(casRes.persisted, true);
+    assert.equal(toJsonCalls, 1, 'saveGenomeAblationAtomicCas는 JSON 직렬화를 정확히 1회만 수행해야 합니다.');
+    assert.deepEqual(store.getGenome(DEFAULT_BASELINE_GENOME_ID)?.ablation, {
+      seed: 'stateful-single-shot-v1',
+      arms: { U: {}, H: {}, E: {} },
+    });
+
+    // 생성자 catch 블록에서 this.db.close() 자체가 예외를 던져도
+    // 원본 초기화 예외(err)가 보존되고 closed=true 및 closeController.abort()가 반드시 실행되어야 한다.
+    let capturedFailedInstance: ResearchStore | null = null;
+    let observedAbortedSignal: boolean | null = null;
+    let closeAttempted = false;
+    const origAbort = AbortController.prototype.abort;
+    const origInitSchema = (
+      ResearchStore.prototype as unknown as { initSchema: () => void }
+    ).initSchema;
+    AbortController.prototype.abort = function patchedAbort(this: AbortController, reason?: unknown) {
+      origAbort.call(this, reason);
+      observedAbortedSignal = this.signal.aborted;
+    };
+    (ResearchStore.prototype as unknown as { initSchema: () => void }).initSchema =
+      function spyInitSchema(this: ResearchStore) {
+        capturedFailedInstance = this;
+        throw new ResearchHttpError(409, 'SIMULATED_INIT_FAILURE', '초기화 의도적 실패');
+      };
+    try {
+      assert.throws(
+        () =>
+          createResearchStoreForTesting(
+            { researchDbPath: join(dir, 'ctor-close-throws.sqlite'), workspaceDbPath: wsPath },
+            {
+              configureDatabase(db) {
+                const origClose = db.close.bind(db);
+                db.close = () => {
+                  closeAttempted = true;
+                  origClose();
+                  throw new Error('simulated-close-failure');
+                };
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.code === 'SIMULATED_INIT_FAILURE',
+      );
+    } finally {
+      (ResearchStore.prototype as unknown as { initSchema: () => void }).initSchema = origInitSchema;
+      AbortController.prototype.abort = origAbort;
+    }
+    assert.equal(closeAttempted, true, '생성자 실패 시 db.close()가 호출되어야 합니다.');
+    assert.equal(
+      observedAbortedSignal,
+      true,
+      'db.close()가 예외를 던져도 finally에서 closeController.abort()가 반드시 실행되어야 합니다.',
+    );
+    assert.ok(capturedFailedInstance !== null);
+    assert.equal(
+      (capturedFailedInstance as ResearchStore).isClosed(),
+      true,
+      'db.close()가 예외를 던져도 finally에서 this.closed = true가 반드시 설정되어야 합니다.',
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('29. [#380-3] researchDbPath/workspaceDbPath 비지원 ^file: URI 입력 명시 거부(INVALID_DB_PATH) 및 CWD 리터럴 파일 미생성 검증', () => {
+  const dir = makeTmpDir('gon-stock03-issue-380-3-file-uri-');
+  const isolatedCwd = join(dir, 'isolated-cwd');
+  const safeDir = join(dir, 'safe');
+  mkdirSync(isolatedCwd, { recursive: true });
+  mkdirSync(safeDir, { recursive: true });
+  const validWsPath = join(safeDir, 'workspace.sqlite');
+  const validResPath = join(safeDir, 'research.sqlite');
+  const prevCwd = process.cwd();
+
+  const fileUriInputs = [
+    'file:research.sqlite',
+    'file:./local.sqlite?mode=rwc',
+    'FILE:///tmp/should-not-open.sqlite',
+    '   file:trimmed.sqlite',
+    '\t\nFiLe:memory.sqlite?cache=shared',
+  ];
+
+  process.chdir(isolatedCwd);
+  try {
+    for (const uri of fileUriInputs) {
+      assert.throws(
+        () => new ResearchStore({ researchDbPath: uri, workspaceDbPath: validWsPath }),
+        (err: unknown) => err instanceof ResearchHttpError && err.code === 'INVALID_DB_PATH',
+        `ResearchStore(researchDbPath=${JSON.stringify(uri)})는 INVALID_DB_PATH로 거부되어야 합니다.`,
+      );
+      assert.throws(
+        () => new ResearchStore({ researchDbPath: validResPath, workspaceDbPath: uri }),
+        (err: unknown) => err instanceof ResearchHttpError && err.code === 'INVALID_DB_PATH',
+        `ResearchStore(workspaceDbPath=${JSON.stringify(uri)})는 INVALID_DB_PATH로 거부되어야 합니다.`,
+      );
+      assert.throws(
+        () => assertIsolatedResearchDbPath(uri, validWsPath),
+        (err: unknown) => err instanceof ResearchHttpError && err.code === 'INVALID_DB_PATH',
+      );
+      assert.throws(
+        () => captureDbFileIdentity(uri),
+        (err: unknown) => err instanceof ResearchHttpError && err.code === 'INVALID_DB_PATH',
+      );
+      assert.throws(
+        () => assertDbAndSidecarsSafe(uri, validWsPath),
+        (err: unknown) => err instanceof ResearchHttpError && err.code === 'INVALID_DB_PATH',
+      );
+      assert.throws(
+        () =>
+          lookupGenomeAblationColdReadOnly({
+            researchDbPath: uri,
+            workspaceDbPath: validWsPath,
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+          }),
+        (err: unknown) => err instanceof ResearchHttpError && err.code === 'INVALID_DB_PATH',
+      );
+      assert.throws(
+        () =>
+          lookupGenomeAblationColdReadOnly({
+            researchDbPath: validResPath,
+            workspaceDbPath: uri,
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+          }),
+        (err: unknown) => err instanceof ResearchHttpError && err.code === 'INVALID_DB_PATH',
+      );
+    }
+
+    assert.deepEqual(
+      readdirSync(isolatedCwd),
+      [],
+      '비지원 file: URI 거부 시 CWD 하위에 리터럴 file:... 파일이나 디렉터리가 단 1개도 생성되어서는 안 됩니다.',
+    );
+  } finally {
+    process.chdir(prevCwd);
     rmSync(dir, { recursive: true, force: true });
   }
 });
