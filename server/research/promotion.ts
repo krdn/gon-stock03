@@ -22,18 +22,16 @@ import type {
   StrategyGenomeV1,
   WalkForwardReport,
 } from '../../shared/quant/types.ts';
-import {
-  getStoreDbIdentity,
-  runVerifiedImmediateWriteTx,
-  type AsyncDbWriteRetryOptions,
-  type DbFileIdentity,
-} from './ablation-db.ts';
 import { ResearchComputePool } from './compute-pool.ts';
 import {
   deriveServerRawExecutionBasis,
   loadResearchDatasetById,
 } from './datasets.ts';
-import type { ResearchStore } from './research-store.ts';
+import type {
+  AsyncDbWriteRetryOptions,
+  DbFileIdentity,
+  ResearchStore,
+} from './research-store.ts';
 import {
   ALLOWED_PROMOTION_STAGES,
   ResearchHttpError,
@@ -508,66 +506,14 @@ export async function evaluateAndCreateCandidate(
 
     throwIfClosing();
 
-    const dbPath = options.store.researchDbPath;
-    if (dbPath === ':memory:') {
-      throwIfClosing();
-      assertPromotionNotHalted(options.getRiskHalted);
-      const verifiedTrials = options.store.countCumulativeTrials();
-      if (Math.max(nBudget, verifiedTrials) !== effectiveNCumulative) {
-        lastObservedTrials = verifiedTrials;
-        continue;
-      }
-      return options.store.insertCandidate(candidate);
-    }
-
-    const expectedIdentity =
-      options.expectedDbIdentity !== undefined
-        ? options.expectedDbIdentity
-        : getStoreDbIdentity(options.store);
-
-    const txOutcome = await runVerifiedImmediateWriteTx<
-      { kind: 'committed' } | { kind: 'drift'; lockedTotalTrials: number }
-    >({
-      dbPath,
-      workspaceDbPath: options.store.workspaceDbPath,
-      expectedIdentity,
+    const txOutcome = await options.store.insertCandidateIfTrialsMatch({
+      candidate,
+      nBudget,
+      expectedEffectiveNCumulative: effectiveNCumulative,
+      assertNotHalted: () => assertPromotionNotHalted(options.getRiskHalted),
+      expectedIdentity: options.expectedDbIdentity,
       retry: options.dbWriteRetry,
       signal: options.signal,
-      execute: (db) => {
-        throwIfClosing();
-        // 쓰기 잠금 획득 후 최종 HALT 재검사 및 누적 시행 수 원자적 검증
-        assertPromotionNotHalted(options.getRiskHalted);
-        const lockedRow = db
-          .prepare('SELECT COUNT(*) AS cnt FROM research_trials')
-          .get() as { cnt: unknown };
-        const lockedTotalTrials = Number(lockedRow.cnt ?? 0);
-        if (Math.max(nBudget, lockedTotalTrials) !== effectiveNCumulative) {
-          return {
-            commit: false,
-            value: { kind: 'drift', lockedTotalTrials },
-          };
-        }
-
-        db.prepare(
-          `INSERT INTO research_candidates (
-            id, run_id, genome_id, artifact_hash, eligible, recommended_stage,
-            primary_reason, reasons_json, compatible_contract_dto_json, evidence_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          candidate.id,
-          candidate.runId,
-          candidate.genomeId,
-          candidate.artifactHash,
-          candidate.eligible ? 1 : 0,
-          candidate.recommendedStage,
-          candidate.primaryReason,
-          JSON.stringify(candidate.reasons),
-          candidate.compatibleContractDto ? JSON.stringify(candidate.compatibleContractDto) : null,
-          JSON.stringify(candidate.evidence),
-          candidate.createdAt,
-        );
-        return { commit: true, value: { kind: 'committed' } };
-      },
     });
 
     if (txOutcome.kind === 'drift') {
@@ -576,7 +522,7 @@ export async function evaluateAndCreateCandidate(
     }
 
     throwIfClosing();
-    return options.store.getCandidate(candidate.id)!;
+    return txOutcome.candidate;
   }
 
   throw new ResearchHttpError(

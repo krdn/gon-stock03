@@ -305,6 +305,7 @@ function createHttpRiskHarness(opts: HttpRiskHarnessOptions) {
     const postJson = async <T = Record<string, unknown>>(
       path: string,
       payload: unknown = {},
+      options?: { signal?: AbortSignal },
     ): Promise<{ status: number; body: T }> => {
       const res = await fetch(`${baseUrl}${path}`, {
         method: 'POST',
@@ -314,6 +315,7 @@ function createHttpRiskHarness(opts: HttpRiskHarnessOptions) {
           'X-Workbench': 'local',
         },
         body: JSON.stringify(payload),
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
       return { status: res.status, body: (await res.json()) as T };
     };
@@ -365,6 +367,32 @@ function closeHttpServerWithDrain(server: ReturnType<typeof makeServer>): Promis
       resolveClose();
     });
   });
+}
+
+async function withFailFastDeadline<T>(
+  label: string,
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+  onTimeout?: () => void,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      run(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          onTimeout?.();
+          reject(new Error(`${label}이 전용 실패 기한(${timeoutMs}ms) 내에 완료되지 않았습니다.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 const ALLOWED_CHILD_PARENT_ENV_KEYS = [
@@ -929,6 +957,8 @@ test(
 
     const srv = await h.startServer();
     let closedExplicitly = false;
+    let releaseControllableGate: (() => void) | null = null;
+    const NON_BLOCKING_HOOK_DEADLINE_MS = 2_000;
     try {
       // (4-a) 실제 onRiskUpdated() 동기 경로에서 8건 동시 POST /api/risk 단조 증가 및 최종 커밋 일치 검증
       const realOnRiskUpdated = srv.server.autopilot.onRiskUpdated.bind(srv.server.autopilot);
@@ -1001,6 +1031,7 @@ test(
       const controllablePromise = new Promise<void>((r) => {
         resolveControllable = r;
       });
+      releaseControllableGate = resolveControllable;
       const neverSettlingPromise = new Promise<void>(() => {
         // 영구 미완료 thenable 시뮬레이션
         void 0;
@@ -1013,12 +1044,27 @@ test(
       };
       srv.server.autopilot.onRiskUpdated = unfulfilledStub as () => void;
 
+      const releaseStalledOnTimeout = () => {
+        releaseControllableGate?.();
+        srv.server.closeAllConnections();
+      };
+
       const revBeforeUnfulfilled = h.store.read().revision;
-      const req1 = await srv.postJson('/api/risk', {
-        maxOrder: 100_008,
-        maxPosition: 3_000_000,
-        dailyLoss: 200_000,
-      });
+      const req1 = await withFailFastDeadline(
+        'POST /api/risk #1 (controllablePromise 미완료 중)',
+        NON_BLOCKING_HOOK_DEADLINE_MS,
+        (signal) =>
+          srv.postJson(
+            '/api/risk',
+            {
+              maxOrder: 100_008,
+              maxPosition: 3_000_000,
+              dailyLoss: 200_000,
+            },
+            { signal },
+          ),
+        releaseStalledOnTimeout,
+      );
       assert.equal(req1.status, 200);
       assert.deepEqual(req1.body, {});
       assert.equal(h.store.read().risk.maxOrder, 100_008);
@@ -1026,11 +1072,21 @@ test(
       assert.equal(unfulfilledHookCalls, 1);
 
       // controllablePromise를 아직 해제하지 않은 상태에서 후속 요청 #2(100_009) 전송 → 즉시 커밋 및 200 {} 반환!
-      const req2 = await srv.postJson('/api/risk', {
-        maxOrder: 100_009,
-        maxPosition: 3_000_000,
-        dailyLoss: 200_000,
-      });
+      const req2 = await withFailFastDeadline(
+        'POST /api/risk #2 (neverSettlingPromise 미완료 중)',
+        NON_BLOCKING_HOOK_DEADLINE_MS,
+        (signal) =>
+          srv.postJson(
+            '/api/risk',
+            {
+              maxOrder: 100_009,
+              maxPosition: 3_000_000,
+              dailyLoss: 200_000,
+            },
+            { signal },
+          ),
+        releaseStalledOnTimeout,
+      );
       assert.equal(req2.status, 200);
       assert.deepEqual(req2.body, {});
       assert.equal(h.store.read().risk.maxOrder, 100_009);
@@ -1047,11 +1103,28 @@ test(
       assert.equal(ignoredObj.revision, revBeforeUnfulfilled + 1);
 
       // 영구 미완료 neverSettlingPromise가 남아 있어도 server.close(cb) 드레인이 즉시 정상 완료된다.
-      await srv.closeServer();
+      await withFailFastDeadline(
+        'server.close() 드레인 (영구 미완료 Promise 훅 잔존)',
+        NON_BLOCKING_HOOK_DEADLINE_MS,
+        () => srv.closeServer(),
+        releaseStalledOnTimeout,
+      );
       closedExplicitly = true;
     } finally {
+      releaseControllableGate?.();
       if (!closedExplicitly) {
-        await srv.closeServer();
+        try {
+          await withFailFastDeadline(
+            'finally server.close() 정리',
+            NON_BLOCKING_HOOK_DEADLINE_MS,
+            () => srv.closeServer(),
+            () => {
+              srv.server.closeAllConnections();
+            },
+          );
+        } catch {
+          srv.server.closeAllConnections();
+        }
       }
       h.cleanup();
     }
