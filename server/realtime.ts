@@ -20,7 +20,7 @@ import { KisNotSent, resolveEffectiveExchangeNotice } from './kis.ts';
 import { record, signal } from './engine.ts';
 import type { PaperOrder, Strategy, StrategyEvaluation } from '../shared/model.ts';
 import type { RealtimeStatus } from '../shared/realtime.ts';
-import { configuredPaperOrderInput, orderInput, type PaperOrderInput, type OrderInput } from '../shared/contracts.ts';
+import { configuredPaperOrderInput, limitOrderInput, type PaperOrderInput, type OrderInput } from '../shared/contracts.ts';
 
 const DEFAULT_WS_URL = 'ws://ops.koreainvestment.com:31000/tryitout';
 const PRICE = 'H0STCNT0', NOTICE = 'H0STCNI9';
@@ -1078,11 +1078,11 @@ export class Realtime {
   async submitSignal(input: Pick<OrderInput, 'requestId' | 'qty'> & { fast: number; slow: number }) {
     this.assertReady(this.state.code!);
     if (!Number.isInteger(input.fast) || !Number.isInteger(input.slow) || input.fast < 1 || input.slow <= input.fast || input.slow > 499) throw new Error('전략 기간을 확인하세요.');
-    const validated = orderInput.pick({ requestId: true, qty: true }).parse({ requestId: input.requestId, qty: input.qty });
+    const validated = limitOrderInput.pick({ requestId: true, qty: true }).parse({ requestId: input.requestId, qty: input.qty });
     if (this.volume <= this.consumed) return null;
     this.consumed = this.volume;
     const side = signal(this.history, input.fast, input.slow);
     if (side === 'hold') return null;
-    return this.paper.submit(orderInput.parse({ ...validated, code: this.state.code!, price: this.state.price!, side }), this.orderGuard(this.state.code!));
+    return this.paper.submit(limitOrderInput.parse({ ...validated, code: this.state.code!, price: this.state.price!, side }), this.orderGuard(this.state.code!));
   }
 }

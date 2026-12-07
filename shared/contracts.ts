@@ -40,12 +40,11 @@ export const DEFAULT_PAPER_MAX_QTY = 5;
 export const MAX_ORDER_QTY = 100000;
 export const paperQuantitySetting = z.object({ maxQty: integer(1, MAX_ORDER_QTY) }).strict();
 export const demoOrderTypeSchema = z.enum(['LIMIT', 'MARKET']);
-const limitOrderInput = z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), qty: integer(1, MAX_ORDER_QTY), price: integer(1, 10000000), requestId: z.uuid() }).strict();
-const demoOrderUnion = z.union([
+export const limitOrderInput = z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), qty: integer(1, MAX_ORDER_QTY), price: integer(1, 10000000), requestId: z.uuid() }).strict();
+export const orderInput = z.union([
   limitOrderInput.extend({ orderType: z.literal('LIMIT').optional() }),
   z.object({ code: codeSchema, side: z.enum(['buy', 'sell']), qty: integer(1, MAX_ORDER_QTY), price: z.int().nonnegative().default(0), orderType: z.literal('MARKET'), requestId: z.uuid() }).strict(),
 ]);
-export const orderInput = Object.assign(demoOrderUnion, { pick: limitOrderInput.pick.bind(limitOrderInput) });
 export const orderReviseInput = z.object({
   id: z.string().min(1).max(80),
   qty: integer(1, MAX_ORDER_QTY),
