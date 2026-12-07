@@ -1165,7 +1165,7 @@ test('4. [1-4] systemd --user 유닛 템플릿 3종 및 한국어 운영 문서 
   );
   assert.ok(backupUnit.includes('UMask=0077'));
   assert.ok(backupUnit.includes('NoNewPrivileges=yes'));
-  assert.ok(backupUnit.includes('/usr/bin/flock -F -w 120 %h/.local/state/gon-stock03/prod-ops.lock'));
+  assert.ok(backupUnit.includes('/usr/bin/flock -F -w 240 %h/.local/state/gon-stock03/prod-ops.lock'));
   assert.ok(
     backupUnit.includes('/usr/bin/env --chdir=%h/srv/gon-stock03/active /usr/bin/node --import tsx'),
   );
@@ -1195,6 +1195,8 @@ test('4. [1-4] systemd --user 유닛 템플릿 3종 및 한국어 운영 문서 
     'protectiveResumeOnRestart',
     'prod-ops.lock',
     '/tmp/gon-stock03-kis.lock',
+    '/tmp/gon-stock03-kis-sync.lock',
+    '-w 240',
     '--chdir=%h/srv/gon-stock03/active',
   ]) {
     assert.ok(guideDoc.includes(keyword), `운영 가이드에 ${keyword} 안내가 포함되어야 한다`);

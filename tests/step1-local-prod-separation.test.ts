@@ -37,9 +37,12 @@ import {
   defaultInspectLoopbackListeners,
   defaultResolveAndVerifyGitTarget,
   evaluateKrxDeployTimeGuard,
+  getStandardInitialResearchSchemaSignature,
+  isResearchLazyCreatedTransition,
   isSqliteSchemaCompatibleForRollback,
   parseProdCtlCliArgs,
   parseSsListenersOutput,
+  probeReleaseInitialResearchSchema,
   ProdCtlError,
   promoteStagingToActiveDirectory,
   readSqliteSchemaSignature,
@@ -1577,6 +1580,7 @@ test('8. [P2-1 & P2-3 & P2-4] TOCTOU 시간 가드 재검증, 자동 롤백 2차
         const sha = requestedRef ?? '1111111111111111111111111111111111111111';
         return { targetSha: sha, shortSha: sha.slice(0, 12) };
       },
+      probeReleaseResearchSchema: () => getStandardInitialResearchSchemaSignature(),
       buildReleaseInStaging: async ({
         targetSha,
         stagingDir,
@@ -2740,6 +2744,7 @@ test('15. [M3 잔여 & m5] systemctl.start() 예외 자동 롤백, 수동 rollba
         const sha = requestedRef ?? '1111111111111111111111111111111111111111';
         return { targetSha: sha, shortSha: sha.slice(0, 12) };
       },
+      probeReleaseResearchSchema: () => getStandardInitialResearchSchemaSignature(),
       buildReleaseInStaging: async ({
         targetSha,
         stagingDir,
@@ -2917,7 +2922,7 @@ test('15. [M3 잔여 & m5] systemctl.start() 예외 자동 롤백, 수동 rollba
   }
 });
 
-test('16. [M5 잔여] defaultAcquireExclusiveFlocks: O_NOFOLLOW 심볼릭 링크·비일반 파일·타 UID 소유 거부 및 flock -n -F 무포크 단일 PID 검증', async () => {
+test('16. [M5 잔여] defaultAcquireExclusiveFlocks: O_NOFOLLOW 심볼릭 링크·비일반 파일·타 UID 소유 거부 및 FD 직접 상속(/usr/bin/flock -n 3) 검증', async () => {
   const root = mkdtempSync(join(tmpdir(), 'gon-step1-m5-flock-'));
   try {
     // (16-a) 심볼릭 링크 잠금 파일 즉시 거부 (SYMLINK_FORBIDDEN)
@@ -2948,7 +2953,7 @@ test('16. [M5 잔여] defaultAcquireExclusiveFlocks: O_NOFOLLOW 심볼릭 링크
       (e: unknown) => e instanceof ProdCtlError && e.code === 'PERMISSION_INVALID',
     );
 
-    // (16-d) 정상 잠금 시 0600 권한 및 flock -n -F 단일 프로세스(하위 고아 cat 자식 0개) 검증
+    // (16-d) 정상 잠금 시 0600 권한 및 FD 직접 상속(/usr/bin/flock -n 3) 배타 잠금·해제 검증
     const flockPath = join(root, 'no-fork.lock');
     const release = await defaultAcquireExclusiveFlocks([flockPath]);
     try {
@@ -3373,6 +3378,7 @@ test('18. [R2-m1 & R2-m2 & R2-m4] 헬스체크 실패 시 정지->확인->스키
         const sha = requestedRef ?? '1111111111111111111111111111111111111111';
         return { targetSha: sha, shortSha: sha.slice(0, 12) };
       },
+      probeReleaseResearchSchema: () => getStandardInitialResearchSchemaSignature(),
       buildReleaseInStaging: async ({
         targetSha,
         stagingDir,
@@ -3753,7 +3759,19 @@ test('19. [R2-m3 & R2-m5 & R2-m6 & R2-m7] 백업 flock 후 --chdir 경합 방어
           resolveExit();
           return;
         }
-        holderProc.once('exit', () => resolveExit());
+        const killFallback = setTimeout(() => {
+          try {
+            holderProc.kill('SIGKILL');
+          } catch {
+            /* ignore */
+          }
+          resolveExit();
+        }, 2_000);
+        killFallback.unref?.();
+        holderProc.once('exit', () => {
+          clearTimeout(killFallback);
+          resolveExit();
+        });
       });
     }
 
@@ -3902,6 +3920,319 @@ test('19. [R2-m3 & R2-m5 & R2-m6 & R2-m7] 백업 flock 후 --chdir 경합 방어
       await new Promise<void>((r) => busyIsoServer.close(() => r()));
     }
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('20. [PR #392 R2 감사 M1·M2·m1·m3·Nit1] 무음 폴백 제거, 실제 프로브 외부 cwd·env 격리·symlink 차단, 지연 프로브, flock 비-1 진단 및 대문자 해시 정규화 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-step1-pr392-audit-fixes-'));
+  const prevCwd = process.cwd();
+  const repoRoot = resolve('.');
+  try {
+    // (20-a) [M1] deploy 시 probe가 null이면 .release-meta.json에 initialResearchSchema를 무음 폴백 기록하지 않고 생략(Fail-Closed)
+    const fakeHome = join(root, 'm1-home');
+    const kisLock = join(root, 'locks', 'm1-kis.lock');
+    const fakeRepo = join(root, 'm1-repo');
+    mkdirSync(fakeRepo, { recursive: true, mode: 0o700 });
+    const layout = resolveProdLayoutPaths({ homeDir: fakeHome, kisLockPath: kisLock });
+    const postCloseMs = Date.parse('2026-12-07T20:00:00+09:00');
+    const mainPid = 96100;
+    let svcState = 'inactive';
+    let healthOk = true;
+
+    await runProdCtl({
+      subcommand: 'init',
+      emptyInit: true,
+      deps: { now: () => postCloseMs, homeDir: fakeHome, kisLockPath: kisLock },
+    });
+
+    const makeM1Deps = (offsetMs: number, probeSpy?: (dir: string) => ReturnType<typeof probeReleaseInitialResearchSchema>) => ({
+      now: () => postCloseMs + offsetMs,
+      homeDir: fakeHome,
+      kisLockPath: kisLock,
+      healthcheckRetries: 0,
+      healthcheckRetryDelayMs: 0,
+      ...(probeSpy ? { probeReleaseResearchSchema: probeSpy } : {}),
+      systemctl: {
+        isActive: async () => svcState,
+        getMainPid: async () => (svcState === 'active' ? mainPid : null),
+        stop: async () => {
+          svcState = 'inactive';
+        },
+        start: async () => {
+          svcState = 'active';
+        },
+      },
+      inspectLoopbackListeners: async (ports: readonly number[]) =>
+        svcState === 'active'
+          ? ports.map((port) => ({ localAddress: '127.0.0.1', port, pids: [mainPid] }))
+          : [],
+      fetchJson: async (url: string) => {
+        if (svcState !== 'active' || !healthOk) return { status: 503, body: null };
+        if (url.endsWith('/api/research/overview')) return { status: 200, body: { ok: true } };
+        if (url.endsWith('/api/kis/ledger')) return { status: 200, body: { orders: [] } };
+        return {
+          status: 200,
+          body: {
+            autopilot: { armed: false, phase: 'disarmed' },
+            foreignOrders: [],
+            foreignOrderBuyBlocked: false,
+          },
+        };
+      },
+      resolveAndVerifyGitTarget: async ({ requestedRef }: { requestedRef?: string }) => {
+        const sha = requestedRef ?? '1111111111111111111111111111111111111111';
+        return { targetSha: sha, shortSha: sha.slice(0, 12) };
+      },
+      buildReleaseInStaging: async ({
+        targetSha,
+        stagingDir,
+      }: {
+        targetSha: string;
+        stagingDir: string;
+      }) => {
+        mkdirSync(join(stagingDir, 'dist'), { recursive: true, mode: 0o700 });
+        mkdirSync(join(stagingDir, 'node_modules'), { recursive: true, mode: 0o700 });
+        writeFileSync(join(stagingDir, 'dist', 'index.html'), `m1:${targetSha}`, { mode: 0o600 });
+      },
+    });
+
+    // v1 배포: mock stagingDir에 research-store.ts가 없어 기본 probe가 null 반환 -> initialResearchSchema 키 생략 확인!
+    const shaV1 = '1111111111111111111111111111111111111111';
+    await runProdCtl({
+      subcommand: 'deploy',
+      offlineService: true,
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV1,
+      deps: makeM1Deps(1_000),
+    });
+    const v1Meta = JSON.parse(
+      readFileSync(join(layout.activeDir, RELEASE_META_FILENAME), 'utf8'),
+    ) as Record<string, unknown>;
+    assert.equal(
+      'initialResearchSchema' in v1Meta,
+      false,
+      'probe가 null일 때 호출자 스키마로 무음 폴백해 initialResearchSchema를 기록하면 안 된다',
+    );
+
+    // v2 배포 실패 + research.sqlite 최초 지연 생성: previous(v1)의 초기 스키마를 검증할 수 없으므로 Fail-Closed 차단!
+    const depsV2Fail = makeM1Deps(5_000);
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: '2222222222222222222222222222222222222222',
+          deps: {
+            ...depsV2Fail,
+            systemctl: {
+              ...depsV2Fail.systemctl,
+              start: async () => {
+                svcState = 'active';
+                healthOk = false;
+                const lazyRes = new ResearchStore({
+                  researchDbPath: join(layout.dataDir, RESEARCH_DB_FILENAME),
+                  workspaceDbPath: join(layout.dataDir, WORKSPACE_DB_FILENAME),
+                });
+                lazyRes.close();
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED',
+    );
+
+    // (20-b) [m1] schemaHash가 동일한 일반 rollback(--dry-run 및 실행)에서는 probeReleaseResearchSchema를 0회 지연 호출
+    healthOk = true;
+    svcState = 'inactive';
+    const shaV3 = '3333333333333333333333333333333333333333';
+    const shaV4 = '4444444444444444444444444444444444444444';
+    await runProdCtl({
+      subcommand: 'deploy',
+      offlineService: true,
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV3,
+      deps: makeM1Deps(10_000),
+    });
+    await runProdCtl({
+      subcommand: 'deploy',
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV4,
+      deps: makeM1Deps(15_000),
+    });
+    let lazyProbeCalls = 0;
+    const countingProbe = (dir: string) => {
+      lazyProbeCalls += 1;
+      return probeReleaseInitialResearchSchema(dir);
+    };
+    const dryRb = await runProdCtl({
+      subcommand: 'rollback',
+      dryRun: true,
+      deps: makeM1Deps(20_000, countingProbe),
+    });
+    assert.equal(dryRb.dryRun, true);
+    assert.equal(lazyProbeCalls, 0, 'schemaHash 불변 rollback --dry-run에서는 프로브를 실행하면 안 된다');
+
+    const realRb = await runProdCtl({
+      subcommand: 'rollback',
+      deps: makeM1Deps(25_000, countingProbe),
+    });
+    assert.equal(realRb.healthOk, true);
+    assert.equal(lazyProbeCalls, 0, 'schemaHash 불변 rollback 실행에서는 프로브를 실행하면 안 된다');
+    assert.equal(
+      isResearchLazyCreatedTransition(
+        readSqliteSchemaSignature(layout.dataDir),
+        readSqliteSchemaSignature(layout.dataDir),
+      ),
+      false,
+    );
+
+    // (20-c) [M2] 실제 spawnSync 프로브 실행: (1) node_modules 없는 외부 cwd에서도 cwd: releaseDir로 성공
+    const stdSig = getStandardInitialResearchSchemaSignature();
+    const externalEmptyCwd = join(root, 'external-no-node-modules');
+    mkdirSync(externalEmptyCwd, { recursive: true, mode: 0o700 });
+    process.chdir(externalEmptyCwd);
+    try {
+      const probedFromOutside = resolveReleaseInitialResearchSchema(repoRoot);
+      assert.deepEqual(
+        probedFromOutside,
+        stdSig,
+        '외부 cwd에서도 cwd: releaseDir을 통해 실제 spawnSync 프로브가 성공해야 한다',
+      );
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // (20-d) [M2] 실제 spawnSync 프로브 환경 격리(NODE_OPTIONS·시크릿·DB env 비유입) 및 커스텀 릴리스 스키마 측정 검증
+    const customRelDir = join(root, 'custom-rel-v7');
+    mkdirSync(join(customRelDir, 'server', 'research'), { recursive: true, mode: 0o700 });
+    // node_modules만 저장소에서 연결해 tsx 로드 가능하게 두고, server/research/research-store.ts 체인은 100% 실디렉터리·실파일 유지
+    symlinkSync(join(repoRoot, 'node_modules'), join(customRelDir, 'node_modules'));
+    writeFileSync(
+      join(customRelDir, 'server', 'research', 'research-store.ts'),
+      `import { DatabaseSync } from 'node:sqlite';
+export class ResearchStore {
+  private readonly db: DatabaseSync;
+  constructor(opts: { researchDbPath: string; workspaceDbPath: string }) {
+    for (const forbidden of ['NODE_OPTIONS', 'KIS_APP_SECRET', 'INFISICAL_CLIENT_SECRET', 'STOCK_DATA_DIR', 'STOCK_DB']) {
+      if (process.env[forbidden] !== undefined) {
+        throw new Error('ENV_LEAK:' + forbidden);
+      }
+    }
+    this.db = new DatabaseSync(opts.researchDbPath);
+    this.db.exec(\`
+      PRAGMA user_version = 7;
+      CREATE TABLE research_runs (id TEXT PRIMARY KEY);
+      CREATE TABLE research_genomes (genome_id TEXT PRIMARY KEY);
+      CREATE TABLE research_candidates (id TEXT PRIMARY KEY);
+      CREATE TABLE corporate_action_events (id TEXT PRIMARY KEY);
+    \`);
+  }
+  close(): void {
+    this.db.close();
+  }
+}
+`,
+      { mode: 0o600 },
+    );
+
+    const savedEnv: Record<string, string | undefined> = {
+      NODE_OPTIONS: process.env.NODE_OPTIONS,
+      KIS_APP_SECRET: process.env.KIS_APP_SECRET,
+      INFISICAL_CLIENT_SECRET: process.env.INFISICAL_CLIENT_SECRET,
+      STOCK_DATA_DIR: process.env.STOCK_DATA_DIR,
+      STOCK_DB: process.env.STOCK_DB,
+    };
+    process.env.NODE_OPTIONS = '--require=/nonexistent/must-not-inherit-in-probe.cjs';
+    process.env.KIS_APP_SECRET = 'forbidden-parent-kis-secret';
+    process.env.INFISICAL_CLIENT_SECRET = 'forbidden-parent-infisical-secret';
+    process.env.STOCK_DATA_DIR = '/tmp/forbidden-parent-data-dir';
+    process.env.STOCK_DB = '/tmp/forbidden-parent.sqlite';
+    try {
+      const customProbed = probeReleaseInitialResearchSchema(customRelDir);
+      assert.ok(
+        customProbed !== null,
+        'NODE_OPTIONS 및 시크릿 환경변수가 제거되어 실제 프로브가 정상 완료되어야 한다',
+      );
+      assert.equal(customProbed.researchUserVersion, 7);
+      assert.notEqual(customProbed.researchSchemaHash, stdSig.researchSchemaHash);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    // (20-e) [M2] 중간 경로 심볼릭 링크 체인 거부(probeReleaseInitialResearchSchema & readReleaseMetadata 모두 null 반환)
+    const symRelDir = join(root, 'sym-intermediate-rel');
+    mkdirSync(symRelDir, { recursive: true, mode: 0o700 });
+    symlinkSync(join(customRelDir, 'server'), join(symRelDir, 'server'));
+    assert.equal(
+      probeReleaseInitialResearchSchema(symRelDir),
+      null,
+      '중간 디렉터리(server)가 심볼릭 링크이면 프로브가 즉시 거부(null)되어야 한다',
+    );
+    assert.equal(resolveReleaseInitialResearchSchema(symRelDir), null);
+
+    const realMetaRel = join(root, 'real-meta-rel');
+    mkdirSync(realMetaRel, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(realMetaRel, RELEASE_META_FILENAME),
+      JSON.stringify({
+        sha: shaV1,
+        initialResearchSchema: {
+          researchUserVersion: stdSig.researchUserVersion,
+          researchSchemaHash: stdSig.researchSchemaHash.toUpperCase(), // [Nit 1] 대문자 hex 정규화도 함께 검증
+        },
+      }),
+      { mode: 0o600 },
+    );
+    // [Nit 1] 대문자 hex 해시가 소문자로 정규화되어 표준 시그니처와 정확히 일치
+    assert.deepEqual(resolveReleaseInitialResearchSchema(realMetaRel), stdSig);
+
+    const symParentRel = join(root, 'sym-parent-rel');
+    symlinkSync(realMetaRel, symParentRel);
+    assert.equal(
+      resolveReleaseInitialResearchSchema(symParentRel),
+      null,
+      '릴리스 디렉터리 자체가 심볼릭 링크이면 메타데이터 판독도 즉시 거부(null)되어야 한다',
+    );
+
+    // (20-f) [m3] /usr/bin/flock -n 3 비-1 종료(exit=65 등) 및 시그널 종료 시 stderr·signal 진단 보존 검증
+    const diagLock = join(root, 'locks', 'diag.lock');
+    await assert.rejects(
+      () =>
+        defaultAcquireExclusiveFlocks([diagLock], {
+          flockRunner: () => ({
+            status: 65,
+            stderr: 'flock: 3: Bad file descriptor\n',
+          }),
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'LOCK_CONTENTION' &&
+        e.message.includes('exit=65') &&
+        e.message.includes('Bad file descriptor') &&
+        !e.message.includes('이미 다른 운영 작업'),
+    );
+    await assert.rejects(
+      () =>
+        defaultAcquireExclusiveFlocks([diagLock], {
+          flockRunner: () => ({
+            status: null,
+            signal: 'SIGKILL',
+            stderr: '',
+          }),
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'LOCK_CONTENTION' &&
+        e.message.includes('signal=SIGKILL'),
+    );
+  } finally {
+    process.chdir(prevCwd);
     rmSync(root, { recursive: true, force: true });
   }
 });

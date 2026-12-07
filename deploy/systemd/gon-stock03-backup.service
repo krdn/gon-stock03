@@ -28,4 +28,4 @@ Environment=STOCK_DATA_DIR=%h/.local/share/gon-stock03/data
 Environment=STOCK_BACKUP_DIR=%h/.local/state/gon-stock03/backups
 Environment=XDG_STATE_HOME=%h/.local/state
 
-ExecStart=/usr/bin/flock -F -w 120 %h/.local/state/gon-stock03/prod-ops.lock /usr/bin/env --chdir=%h/srv/gon-stock03/active /usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify --data-dir %h/.local/share/gon-stock03/data --backup-dir %h/.local/state/gon-stock03/backups --live-data-dir %h/.local/share/gon-stock03/data --temp-dir %h/.local/state/gon-stock03/rehearsal
+ExecStart=/usr/bin/flock -F -w 240 %h/.local/state/gon-stock03/prod-ops.lock /usr/bin/env --chdir=%h/srv/gon-stock03/active /usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify --data-dir %h/.local/share/gon-stock03/data --backup-dir %h/.local/state/gon-stock03/backups --live-data-dir %h/.local/share/gon-stock03/data --temp-dir %h/.local/state/gon-stock03/rehearsal
