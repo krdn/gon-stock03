@@ -1,20 +1,10 @@
 import { defineConfig } from '@playwright/test';
-import { E2E_BASE_URL, E2E_SERVER_PORTS, E2E_WORKERS } from './tests/browser/e2e-port.ts';
-
-/**
- * 개별 `e2e-server` 자식 프로세스용 `webServer.env` 오버라이드를 구성한다.
- * Playwright가 `{ ...process.env, ...webServer.env }`로 병합하므로,
- * 각 서버가 단일 포트(`base + i`)만 담당하도록 `E2E_WORKERS='1'`로 고정하고
- * `TEST_PARALLEL_INDEX: ''`를 명시해 부모 환경 잔존값을 원천 차단한다
- * (`resolveTestParallelIndex`에서 빈 문자열은 미설정과 동일하게 `0`으로 처리된다).
- */
-function buildWebServerEnv(port: number): Record<string, string> {
-  return {
-    E2E_PORT: String(port),
-    E2E_WORKERS: '1',
-    TEST_PARALLEL_INDEX: '',
-  };
-}
+import {
+  buildWebServerEnv,
+  E2E_BASE_URL,
+  E2E_SERVER_PORTS,
+  E2E_WORKERS,
+} from './tests/browser/e2e-port.ts';
 
 export default defineConfig({
   testDir: './tests/browser',

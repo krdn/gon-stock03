@@ -1390,14 +1390,30 @@ export function makeServer(
    */
   const sockets = new Map<import('node:net').Socket, number>();
   server.on('connection', socket => {
+    if (socket.destroyed) return;
     sockets.set(socket, 0);
     socket.once('close', () => { sockets.delete(socket); });
   });
   server.on('request', (req, res) => {
     const socket = req.socket;
-    sockets.set(socket, (sockets.get(socket) ?? 0) + 1);
+    if (!socket || socket.destroyed) {
+      if (socket) sockets.delete(socket);
+      return;
+    }
+    const active = sockets.get(socket);
+    if (active === undefined) return;
+    if (res.closed) {
+      if (active <= 0 && !server.listening) socket.destroy();
+      return;
+    }
+    sockets.set(socket, active + 1);
     res.once('close', () => {
-      const remaining = (sockets.get(socket) ?? 1) - 1;
+      const current = sockets.get(socket);
+      if (current === undefined || socket.destroyed) {
+        sockets.delete(socket);
+        return;
+      }
+      const remaining = current - 1;
       if (remaining <= 0) {
         sockets.set(socket, 0);
         // 수신 중단(`server.close`) 이후 마지막 활성 응답을 마친 소켓만 즉시 닫아 드레인을 마무리한다.
