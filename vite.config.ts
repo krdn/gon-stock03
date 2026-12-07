@@ -43,14 +43,18 @@ export function resolveViteApiProxyTarget(env: NodeJS.ProcessEnv = process.env):
 
 export function buildViteUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig {
   const proxyTarget = resolveViteApiProxyTarget(env);
+  const defaultWebPort = env.STOCK_DEV_DEMO_ONLY?.trim() === '1' ? 4323 : 4303;
   const rawWebPort = env.STOCK_DEV_WEB_PORT?.trim();
-  const webPort = rawWebPort ? Number(rawWebPort) : 4303;
+  const webPort = rawWebPort ? Number(rawWebPort) : defaultWebPort;
 
   return {
     plugins: [react()],
     server: {
       host: '127.0.0.1',
-      port: Number.isInteger(webPort) && webPort >= 1 && webPort <= 65535 ? webPort : 4303,
+      port:
+        Number.isInteger(webPort) && webPort >= 1 && webPort <= 65535
+          ? webPort
+          : defaultWebPort,
       strictPort: true,
       proxy: { '/api': proxyTarget },
       fs: {

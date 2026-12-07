@@ -146,7 +146,7 @@ export async function startConfiguredServer(
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   }
 
-  const store = new Store(path, { contract });
+  const store = new Store(path, { contract, leaseOptions: { env } });
   if ((contract || approval) && kis.configured()) {
     try {
       store.accountLease.acquire(kis.accountFingerprint());
@@ -189,8 +189,14 @@ export async function startConfiguredServer(
     onEmergencyForceExit: () => {
       try {
         store.close({ preserveHeldLeases: true });
+        return (
+          store.accountLease.lastPreserveFailedLeaseCount() === 0 &&
+          store.accountLease.lastPreserveLeaseError() === null &&
+          store.accountLease.lastPreservedLeaseCount() > 0
+        );
       } catch {
         // 긴급 강제 종료 시 2차 close 오류 무시
+        return false;
       }
     },
     onReady: () => {

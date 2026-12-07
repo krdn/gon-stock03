@@ -53,6 +53,29 @@ const DEFAULT_PROD_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_RETRY_DELAYS_MS = [250, 750] as const;
 const SQLITE_SIDECARS = ['', '-wal', '-shm', '-journal'] as const;
 
+const FORBIDDEN_CONTRACT_OR_APPROVAL_ENV_KEYS = [
+  'KIS_STRATEGY_CONTRACT',
+  'KIS_STRATEGY_CONTRACT_FILE',
+  'KIS_PAPER_APPROVAL',
+  'KIS_PAPER_APPROVAL_FILE',
+] as const;
+
+const FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS = [
+  'KIS_APP_KEY',
+  'KIS_APP_SECRET',
+  'KIS_CANO',
+  'KIS_ACNT_PRDT_CD',
+] as const;
+
+const TRACKED_INJECTABLE_SECRET_KEYS = [
+  'KIS_APP_KEY',
+  'KIS_APP_SECRET',
+  'KIS_CANO',
+  'KIS_ACNT_PRDT_CD',
+  'OPENDART_API_KEY',
+  'KIS_HTS_ID',
+] as const;
+
 const safeSecret = z
   .string()
   .refine((v) => v.length > 0 && v === v.trim() && !/[\x00-\x1f\x7f]/.test(v));
@@ -90,11 +113,13 @@ export type ProdBootstrapErrorCode =
   | 'DATA_DIR_UID_MISMATCH'
   | 'DATA_DIR_OVERLAPS_BACKUP'
   | 'STOCK_DB_CONFLICT'
+  | 'CONTRACT_OR_APPROVAL_OVERRIDE_FORBIDDEN'
   | 'WORKSPACE_DB_MISSING'
   | 'DB_FILE_SYMLINK_FORBIDDEN'
   | 'DB_FILE_PERMISSION_INVALID'
   | 'DB_FILE_UID_MISMATCH'
   | 'INLINE_INFISICAL_SECRET_FORBIDDEN'
+  | 'INLINE_KIS_SECRET_FORBIDDEN'
   | 'AUTH_FILE_INVALID'
   | 'AUTH_FILE_SYMLINK_FORBIDDEN'
   | 'AUTH_FILE_PERMISSION_INVALID'
@@ -118,6 +143,26 @@ export interface ValidateProdDataDirOptions {
   expectedUid?: number | null;
 }
 
+export function assertNoContractOrApprovalEnvOverride(env: NodeJS.ProcessEnv): void {
+  const present = FORBIDDEN_CONTRACT_OR_APPROVAL_ENV_KEYS.filter((k) => env[k] !== undefined);
+  if (present.length > 0) {
+    throw new ProdBootstrapError(
+      'CONTRACT_OR_APPROVAL_OVERRIDE_FORBIDDEN',
+      `보안 정책상 상시 운영 런처(start-prod.ts)에서는 검증된 STOCK_DATA_DIR/workspace.sqlite를 우회할 수 있는 전용 계약·승인 환경변수(${present.join(', ')})를 지정할 수 없습니다.`,
+    );
+  }
+}
+
+export function assertNoPreInjectedPlaintextKisEnv(env: NodeJS.ProcessEnv): void {
+  const present = FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS.filter((k) => env[k] !== undefined);
+  if (present.length > 0) {
+    throw new ProdBootstrapError(
+      'INLINE_KIS_SECRET_FORBIDDEN',
+      `보안 정책상 프로덕션 환경변수(/proc/PID/environ)에 평문 KIS 자격증명(${present.join(', ')})을 사전 주입할 수 없습니다. 0600 권한의 INFISICAL_AUTH_FILE을 통한 인프로세스 메모리 주입만 허용됩니다.`,
+    );
+  }
+}
+
 /**
  * 프로덕션 `STOCK_DATA_DIR` 및 기존 SQLite 원장·사이드카 파일의 경로·권한·UID·사전 존재 불변식을 검증한다.
  */
@@ -125,6 +170,7 @@ export function validateProductionDataDirectory(
   options: ValidateProdDataDirOptions,
 ): { dataDir: string; workspaceDbPath: string; researchDbPath: string } {
   const { env } = options;
+  assertNoContractOrApprovalEnvOverride(env);
   const expectedUid =
     options.expectedUid !== undefined
       ? options.expectedUid
@@ -185,6 +231,9 @@ export function validateProductionDataDirectory(
   ];
   if (env.STOCK_BACKUP_DIR?.trim()) {
     protectedBackupPaths.push(resolveCanonicalPhysicalPath(env.STOCK_BACKUP_DIR.trim()));
+  }
+  if (env.BACKUP_DIR?.trim()) {
+    protectedBackupPaths.push(resolveCanonicalPhysicalPath(env.BACKUP_DIR.trim()));
   }
   for (const backupPath of protectedBackupPaths) {
     if (
@@ -510,9 +559,14 @@ export async function bootstrapProductionEnvironment(
   );
   const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   const maxRetries = Math.min(2, retryDelays.length);
+  const injectedSecretKeys: string[] = [];
 
   try {
     env.NODE_ENV = 'production';
+
+    // 0) 전용 계약/승인 파일(STOCK_DATA_DIR 우회) 및 사전 평문 KIS_* 환경변수(/proc/PID/environ 노출) 즉시 거부
+    assertNoContractOrApprovalEnvOverride(env);
+    assertNoPreInjectedPlaintextKisEnv(env);
 
     // 1) 리스너 설정 선검증 (HOST=127.0.0.1 단독, 포트 1..65535, 중복 포트 차단)
     try {
@@ -568,7 +622,14 @@ export async function bootstrapProductionEnvironment(
       );
     }
 
+    const absentBeforeInject = TRACKED_INJECTABLE_SECRET_KEYS.filter((k) => env[k] === undefined);
+
     const applied = applyKisRecords(env, fetchedRecords.records);
+    for (const k of absentBeforeInject) {
+      if (env[k] !== undefined && !injectedSecretKeys.includes(k)) {
+        injectedSecretKeys.push(k);
+      }
+    }
     if (!applied.ok) {
       throw new ProdBootstrapError(
         'KIS_CREDENTIALS_INVALID',
@@ -586,6 +647,11 @@ export async function bootstrapProductionEnvironment(
         );
         if (stockOutcome.ok) {
           applyOptionalRecords(env, stockOutcome.records);
+          for (const k of absentBeforeInject) {
+            if (env[k] !== undefined && !injectedSecretKeys.includes(k)) {
+              injectedSecretKeys.push(k);
+            }
+          }
         }
       } catch {
         // 선택 비밀 조회 실패 격리(시크릿 비노출)
@@ -621,6 +687,9 @@ export async function bootstrapProductionEnvironment(
       attemptsUsed,
     };
   } catch (err) {
+    for (const key of injectedSecretKeys) {
+      delete env[key];
+    }
     deleteAllInfisicalEnvInPlace(env);
     throw err;
   }

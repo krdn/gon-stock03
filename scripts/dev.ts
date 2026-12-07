@@ -26,8 +26,21 @@ import {
   stripInfisicalEnv,
 } from './infisical-dev.ts';
 
-export const DEV_PORT_CONFLICT_MESSAGE =
-  "127.0.0.1:4303 또는 4304 포트가 이미 사용 중입니다(상시 운영 서버 실행 중 가능성). 운영 서버와 충돌 없는 개발 실행은 'npm run dev:isolated'(웹 4323 / API 4324, DEMO 전용)를 사용하세요.";
+export function formatDevPortConflictMessage(
+  ports: readonly number[],
+  host = '127.0.0.1',
+): string {
+  const uniquePorts = [...new Set(ports)];
+  const portsLabel =
+    uniquePorts.length === 0
+      ? '4303 또는 4304'
+      : uniquePorts.length === 1
+        ? String(uniquePorts[0])
+        : `${uniquePorts.slice(0, -1).join(', ')} 또는 ${uniquePorts.at(-1)}`;
+  return `${host}:${portsLabel} 포트가 이미 사용 중입니다(상시 운영 서버 실행 중 가능성). 운영 서버와 충돌 없는 개발 실행은 'npm run dev:isolated'(웹 4323 / API 4324, DEMO 전용)를 사용하세요.`;
+}
+
+export const DEV_PORT_CONFLICT_MESSAGE = formatDevPortConflictMessage([4303, 4304]);
 
 function resolveStockTarget(env: NodeJS.ProcessEnv) {
   return {
@@ -81,7 +94,7 @@ export async function assertDevPortsAvailable(
   for (const port of uniquePorts) {
     const res = await probeLoopbackPortAvailable(port, host);
     if (!res.available) {
-      throw new Error(DEV_PORT_CONFLICT_MESSAGE);
+      throw new Error(formatDevPortConflictMessage(uniquePorts, host));
     }
   }
 }

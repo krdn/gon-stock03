@@ -52,6 +52,11 @@ export class RuntimeListenerBindError extends Error {
 }
 
 export interface PrimaryManageableServer extends Server {
+  closeHttpListener?: (budgetMs: number) => Promise<{
+    ok: boolean;
+    timedOut: boolean;
+    error?: string;
+  }>;
   stopAndCloseStore: (
     timeoutMs?: number,
     externalHttp?: { httpDrainedCleanly?: boolean; httpCloseError?: string },
@@ -135,13 +140,13 @@ export function resolveRuntimeListenerConfig(
   let allowedPorts: number[];
   if (compatPort !== null) {
     allowedPorts = [compatPort, primaryPort];
-  } else if (env.STOCK_DEV_WEB_PORT?.trim()) {
+  } else if (!strictProd && env.STOCK_DEV_WEB_PORT?.trim()) {
     const devWebPort = Number(env.STOCK_DEV_WEB_PORT.trim());
     if (!Number.isInteger(devWebPort) || devWebPort < 1 || devWebPort > 65535) {
       throw new Error('유효한 STOCK_DEV_WEB_PORT 포트 번호(1~65535)를 지정하세요.');
     }
     allowedPorts = [devWebPort, primaryPort];
-  } else if (env.STOCK_DEV_DEMO_ONLY?.trim() === '1') {
+  } else if (!strictProd && env.STOCK_DEV_DEMO_ONLY?.trim() === '1') {
     allowedPorts = [4323, primaryPort];
   } else {
     allowedPorts = [4303, primaryPort];
@@ -321,7 +326,7 @@ export interface BindDualLoopbackOptions {
   config: RuntimeListenerConfig;
   redactSensitive: (text: string) => string;
   onBeforeStop?: () => void;
-  onEmergencyForceExit?: () => void;
+  onEmergencyForceExit?: () => boolean | void;
   onReady?: (bound: { primaryPort: number; compatPort: number | null }) => void;
   /** 기본 `true`: `listen` 전에 `SIGINT`/`SIGTERM`을 선등록하고 종료 시 자동 해제한다. */
   registerProcessSignals?: boolean;
@@ -395,16 +400,36 @@ export async function bindDualLoopbackRuntime(
       let compatTimedOut = false;
       let externalHttpState: { httpDrainedCleanly?: boolean; httpCloseError?: string } | undefined;
 
-      if (compatMirror) {
-        const compatBudgetMs = Math.min(3_000, Math.max(25, Math.floor(totalBudgetMs / 3)));
-        const compatOutcome = await compatMirror.closeCompat(compatBudgetMs);
-        if (!compatOutcome.ok) {
-          compatTimedOut = compatOutcome.timedOut;
-          externalHttpState = {
-            httpDrainedCleanly: false,
-            httpCloseError: compatOutcome.error,
-          };
-        }
+      // compatServer와 primaryServer 모두 즉시 listen 소켓(신규 연결 수락)을 닫고 병렬로 인플라이트 HTTP 연결을 드레인한다.
+      const httpBudgetMs = Math.min(3_000, Math.max(25, Math.floor(totalBudgetMs / 2)));
+      const [compatOutcome, primaryHttpPreClose] = await Promise.all([
+        compatMirror
+          ? compatMirror.closeCompat(httpBudgetMs)
+          : Promise.resolve({ ok: true, timedOut: false } as {
+              ok: boolean;
+              timedOut: boolean;
+              error?: string;
+            }),
+        typeof primaryServer.closeHttpListener === 'function'
+          ? primaryServer.closeHttpListener(httpBudgetMs)
+          : Promise.resolve({ ok: true, timedOut: false } as {
+              ok: boolean;
+              timedOut: boolean;
+              error?: string;
+            }),
+      ]);
+
+      if (!compatOutcome.ok || !primaryHttpPreClose.ok) {
+        compatTimedOut = compatOutcome.timedOut;
+        const combinedHttpErrors = [compatOutcome.error, primaryHttpPreClose.error].filter(
+          (msg): msg is string => typeof msg === 'string' && msg.length > 0,
+        );
+        externalHttpState = {
+          httpDrainedCleanly: false,
+          ...(combinedHttpErrors.length > 0
+            ? { httpCloseError: combinedHttpErrors.join(' | ') }
+            : {}),
+        };
       }
 
       const remainingMs = Math.max(25, totalBudgetMs - (Date.now() - startedMs));
@@ -424,11 +449,16 @@ export async function bindDualLoopbackRuntime(
       } catch (err) {
         const safeErr =
           err instanceof Error ? redactSensitive(err.message) : '알 수 없는 종료 코디네이터 오류';
-        onEmergencyForceExit?.();
+        let emergencyLeasePreserved = false;
+        try {
+          emergencyLeasePreserved = onEmergencyForceExit?.() === true;
+        } catch {
+          emergencyLeasePreserved = false;
+        }
         result = {
           ok: false,
           drained: false,
-          leasePreserved: false,
+          leasePreserved: emergencyLeasePreserved,
           compatTimedOut,
           errors: [safeErr],
           steps: compatMirror ? ['close_compat_listener'] : [],
@@ -506,15 +536,36 @@ export async function bindDualLoopbackRuntime(
         config.host,
       );
     }
-  } catch (bindErr) {
+
     bindingInProgress = false;
     bindSettledResolve();
+
+    if (!signalTriggered) {
+      if (config.pidFile) {
+        mkdirSync(dirname(config.pidFile), { recursive: true, mode: 0o700 });
+        writeFileSync(config.pidFile, `${process.pid}\n`, { mode: 0o600 });
+      }
+
+      if (!silent) {
+        console.log(`GON Stock local server: http://127.0.0.1:${actualPrimaryPort}`);
+        if (compatMirror && actualCompatPort !== null) {
+          console.log(`GON Stock compat loopback server: http://127.0.0.1:${actualCompatPort}`);
+        }
+      }
+
+      onReady?.({
+        primaryPort: actualPrimaryPort,
+        compatPort: compatMirror ? actualCompatPort : null,
+      });
+    }
+  } catch (bindErr) {
+    if (bindingInProgress) {
+      bindingInProgress = false;
+      bindSettledResolve();
+    }
     await stop();
     throw bindErr;
   }
-
-  bindingInProgress = false;
-  bindSettledResolve();
 
   if (signalTriggered) {
     await stop();
@@ -527,23 +578,6 @@ export async function bindDualLoopbackRuntime(
       stop,
     };
   }
-
-  if (config.pidFile) {
-    mkdirSync(dirname(config.pidFile), { recursive: true, mode: 0o700 });
-    writeFileSync(config.pidFile, `${process.pid}\n`, { mode: 0o600 });
-  }
-
-  if (!silent) {
-    console.log(`GON Stock local server: http://127.0.0.1:${actualPrimaryPort}`);
-    if (compatMirror && actualCompatPort !== null) {
-      console.log(`GON Stock compat loopback server: http://127.0.0.1:${actualCompatPort}`);
-    }
-  }
-
-  onReady?.({
-    primaryPort: actualPrimaryPort,
-    compatPort: compatMirror ? actualCompatPort : null,
-  });
 
   return {
     host: config.host,
