@@ -685,11 +685,14 @@ test('2. [1-2] SQLite 온라인 백업·보관 회전·워커 격리·symlink �
     writeFileSync(join(dataDir, 'account-leases.sqlite'), 'lease-db-must-be-excluded', { mode: 0o600 });
 
     try {
+      // 워커 백업(실제 Date.now() + 기본 14일 보관 회전)과 상대 시각을 맞춰
+      // 2026-12-19 이후에도 기본 retentionDays(14일) 만료에 의한 조기 삭제로 maxSnapshots=2 검증이 깨지지 않도록 고정한다.
+      const backupBaseNowMs = Date.now();
       // 1) research.sqlite 미존재 시 skip 기록 + workspace.sqlite 온라인 백업 + account-leases.sqlite 제외
       const res1 = await runSqliteBackup({
         dataDir,
         backupRootDir: backupDir,
-        now: () => Date.parse('2026-12-04T07:10:00.000Z'),
+        now: () => backupBaseNowMs - 2 * 86_400_000,
       });
       assert.equal((statSync(backupDir).mode & 0o777), 0o700, '백업 디렉터리 권한은 0700이어야 한다');
       assert.equal((statSync(res1.snapshotDir).mode & 0o777), 0o700, '세대 디렉터리 권한은 0700이어야 한다');
@@ -771,7 +774,7 @@ test('2. [1-2] SQLite 온라인 백업·보관 회전·워커 격리·symlink �
         dataDir,
         backupRootDir: backupDir,
         maxSnapshots: 2,
-        now: () => Date.parse('2026-12-05T07:10:00.000Z'),
+        now: () => backupBaseNowMs - 86_400_000,
       });
       const workerRes = await runSqliteBackupInWorker({
         dataDir,
