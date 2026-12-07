@@ -449,10 +449,14 @@ function verifyDbFileForWrite(params: {
       '심볼릭 링크이거나 정규 파일이 아닌 경로로는 연구 DB를 기록할 수 없습니다.',
     );
   }
-  if (
-    expectedIdentity !== null &&
-    (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)
-  ) {
+  if (expectedIdentity === null) {
+    throw new ResearchHttpError(
+      409,
+      'DB_IDENTITY_MISMATCH',
+      '파일 기반 연구 DB의 기준 식별자(dev/ino)가 없어 쓰기를 거부했습니다.',
+    );
+  }
+  if (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino) {
     throw new ResearchHttpError(
       409,
       'DB_IDENTITY_MISMATCH',
@@ -2053,11 +2057,17 @@ const ASCII_UPPER_TO_LOWER: Readonly<Record<string, string>> = {
   U: 'u', V: 'v', W: 'w', X: 'x', Y: 'y', Z: 'z',
 };
 
-function toSqliteAsciiLower(value: string): string {
+/**
+ * SQLite `COLLATE NOCASE` 규약과 동일하게 ASCII 영문 대문자(`A-Z`)만 소문자로 변환한다.
+ */
+export function toSqliteAsciiLower(value: string): string {
   return value.replace(/[A-Z]/g, (ch) => ASCII_UPPER_TO_LOWER[ch] ?? ch);
 }
 
-function escapeSqliteIdentifier(name: string): string {
+/**
+ * SQLite 큰따옴표(`"`) 식별자 리터럴 내부용으로 `"`를 이스케이프한다.
+ */
+export function escapeSqliteIdentifier(name: string): string {
   return name.replaceAll('"', '""');
 }
 
@@ -2554,11 +2564,23 @@ export class ResearchStore {
       this.initSchema();
       this.loadFrozenSeedsIdempotent(options.seedsDir ?? DEFAULT_SEEDS_DIR);
       this.recoverInterruptedRunsOnBoot();
-      this.dbIdentity =
-        this.researchDbPath === ':memory:' ? null : captureDbFileIdentity(this.researchDbPath);
+      if (this.researchDbPath === ':memory:') {
+        this.dbIdentity = null;
+      } else {
+        const identity = captureDbFileIdentity(this.researchDbPath);
+        if (identity === null) {
+          throw new ResearchHttpError(
+            409,
+            'DB_IDENTITY_MISMATCH',
+            '연구 DB 초기화 직후 파일 식별자(dev/ino)를 캡처할 수 없어 기동을 중단했습니다.',
+          );
+        }
+        this.dbIdentity = identity;
+      }
     } catch (err) {
       this.db.close();
       this.closed = true;
+      this.closeController.abort();
       throw err;
     }
   }
@@ -5424,6 +5446,15 @@ export class ResearchStore {
     signal?: AbortSignal;
     beforeCommitHook?: (genomeId: string) => void | Promise<void>;
   }): Promise<AtomicAblationCasResult> {
+    // busy_timeout 변경·트랜잭션·JSON.stringify 이전에 순수 객체 여부 선검증(문자열 'null' 등 커밋으로 인한 CAS 영구 잠금 차단)
+    if (!isPlainObject(params.ablation)) {
+      throw new ResearchHttpError(
+        400,
+        'INVALID_INPUT',
+        'ablation 저장 입력은 null·원시값·배열·비순수 인스턴스가 아닌 일반 객체여야 합니다.',
+      );
+    }
+
     if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
       return { persisted: false, existingAblation: null };
     }
@@ -5434,6 +5465,15 @@ export class ResearchStore {
 
     if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
       return { persisted: false, existingAblation: null };
+    }
+
+    const serializedAblation = JSON.stringify(params.ablation);
+    if (typeof serializedAblation !== 'string' || !serializedAblation.startsWith('{')) {
+      throw new ResearchHttpError(
+        400,
+        'INVALID_INPUT',
+        'ablation 직렬화 결과는 JSON 객체여야 합니다.',
+      );
     }
 
     return this.runVerifiedImmediateWriteTx<AtomicAblationCasResult>({
@@ -5452,7 +5492,7 @@ export class ResearchStore {
           .prepare(
             'UPDATE research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ? AND ablation_json IS NULL',
           )
-          .run(JSON.stringify(params.ablation), now, params.genomeId);
+          .run(serializedAblation, now, params.genomeId);
 
         if (Number(updateResult.changes ?? 0) === 1) {
           return {
@@ -5462,7 +5502,7 @@ export class ResearchStore {
         }
 
         const existingRow = this.db
-          .prepare('SELECT ablation_json FROM research_genomes WHERE genome_id = ?')
+          .prepare('SELECT ablation_json AS ablation_json FROM research_genomes WHERE genome_id = ?')
           .get(params.genomeId) as { ablation_json?: unknown } | undefined;
         return {
           commit: false,
