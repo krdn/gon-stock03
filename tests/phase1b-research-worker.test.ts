@@ -47,6 +47,7 @@ import {
 import { loadSyntheticBenchmarkDataset } from '../server/research/datasets.ts';
 import { evaluateAndCreateCandidate } from '../server/research/promotion.ts';
 import {
+  ABLATION_STORED_CORRUPT_ERROR_CODE,
   DEFAULT_BASELINE_GENOME_ID,
   ResearchStore,
   assertDbAndSidecarsSafe,
@@ -417,7 +418,7 @@ test('3. 워커 예외 · 타임아웃 · 비정상 종료(exitCode=137) 시 sta
     delayedSuccessWorkerPath,
     `import { parentPort } from 'node:worker_threads';
      setTimeout(() => {
-       parentPort.postMessage({ ok: true, result: { kind: 'ablation', ablation: { seed: 'from-worker' } } });
+       parentPort.postMessage({ ok: true, result: { kind: 'ablation', ablation: { seed: 'from-worker', arms: { U: {}, H: {}, E: {} } } } });
      }, 120);
     `,
     'utf8',
@@ -563,7 +564,7 @@ test('3. 워커 예외 · 타임아웃 · 비정상 종료(exitCode=137) 시 sta
       assert.equal(triggerRes.status, 202);
 
       // 워커 완료(120ms) 전에 메인 스레드에서 기존 ablation을 먼저 기록
-      const sentinel = { seed: 'already-persisted-sentinel' } as any;
+      const sentinel = { seed: 'already-persisted-sentinel', arms: { U: {}, H: {}, E: {} } } as any;
       casDirect.service.store.saveGenomeAblation(DEFAULT_BASELINE_GENOME_ID, sentinel);
 
       let extraSaveCalls = 0;
@@ -1291,12 +1292,12 @@ test('8. [R2 M2] 외부 SQLite 연결이 저장 직전 sentinel을 커밋해도 
       const memGid = DEFAULT_BASELINE_GENOME_ID;
       const firstWrite = await memStore.saveGenomeAblationAtomicCas({
         genomeId: memGid,
-        ablation: { seed: 'mem-first' } as unknown as AblationReport,
+        ablation: { seed: 'mem-first', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
       });
       assert.equal(firstWrite.persisted, true);
       const secondWrite = await memStore.saveGenomeAblationAtomicCas({
         genomeId: memGid,
-        ablation: { seed: 'mem-overwrite-attempt' } as unknown as AblationReport,
+        ablation: { seed: 'mem-overwrite-attempt', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
       });
       assert.equal(secondWrite.persisted, false);
       assert.equal((secondWrite.existingAblation as any)?.seed, 'mem-first');
@@ -2421,7 +2422,7 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
       () =>
         delStore.saveGenomeAblationAtomicCas({
           genomeId: DEFAULT_BASELINE_GENOME_ID,
-          ablation: { seed: 'must-not-create-empty' } as unknown as AblationReport,
+          ablation: { seed: 'must-not-create-empty', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
         }),
       (err: { code?: string }) => err?.code === 'DB_FILE_MISSING',
     );
@@ -2448,7 +2449,7 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
       () =>
         swapStore.saveGenomeAblationAtomicCas({
           genomeId: DEFAULT_BASELINE_GENOME_ID,
-          ablation: { seed: 'must-not-touch-swapped' } as unknown as AblationReport,
+          ablation: { seed: 'must-not-touch-swapped', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
         }),
       (err: { code?: string }) => err?.code === 'DB_IDENTITY_MISMATCH',
     );
@@ -2476,7 +2477,7 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
       () =>
         symStore.saveGenomeAblationAtomicCas({
           genomeId: DEFAULT_BASELINE_GENOME_ID,
-          ablation: { seed: 'must-reject-symlink' } as unknown as AblationReport,
+          ablation: { seed: 'must-reject-symlink', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
         }),
       (err: { code?: string }) => err?.code === 'INVALID_DB_PATH',
     );
@@ -2501,7 +2502,7 @@ test('16. [R3-M3] 경로 재오픈 시 DB 삭제(빈 파일 생성 0개) · 다�
         () =>
           scStore.saveGenomeAblationAtomicCas({
             genomeId: DEFAULT_BASELINE_GENOME_ID,
-            ablation: { seed: 'must-reject-sidecar-symlink' } as unknown as AblationReport,
+            ablation: { seed: 'must-reject-sidecar-symlink', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
           }),
         (err: { code?: string }) => err?.code === 'INVALID_DB_PATH',
       );
@@ -2858,7 +2859,7 @@ test('19. [R4-B1] raw openSync/closeSync 0건 및 Linux /proc/locks POSIX 잠금
         () =>
           store.saveGenomeAblationAtomicCas({
             genomeId: DEFAULT_BASELINE_GENOME_ID,
-            ablation: { seed: 'should-not-run' } as unknown as AblationReport,
+            ablation: { seed: 'should-not-run', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
             retry: { retryBudgetMs: 40, initialBackoffMs: 10, maxBackoffMs: 20, retryAfterSec: 1 },
           }),
         (err: { status?: number; code?: string }) => err?.status === 503 && err?.code === 'DB_BUSY',
@@ -3484,7 +3485,7 @@ test('24. [#377 Minor-A] 파일 DB 생성자 captureDbFileIdentity null 레이�
       () =>
         freshStore!.saveGenomeAblationAtomicCas({
           genomeId: secondGenome.genomeId,
-          ablation: { seed: 'must-reject-explicit-null-id' } as unknown as AblationReport,
+          ablation: { seed: 'must-reject-explicit-null-id', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
           expectedIdentity: null,
         }),
       (err: unknown) =>
@@ -3499,7 +3500,7 @@ test('24. [#377 Minor-A] 파일 DB 생성자 captureDbFileIdentity null 레이�
       () =>
         freshStore!.saveGenomeAblationAtomicCas({
           genomeId: secondGenome.genomeId,
-          ablation: { seed: 'must-reject-internal-null-id' } as unknown as AblationReport,
+          ablation: { seed: 'must-reject-internal-null-id', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
         }),
       (err: unknown) =>
         err instanceof ResearchHttpError &&
@@ -3706,7 +3707,7 @@ test('25. [#377 Minor-B] 대문자 레거시 DDL(RESEARCH_GENOMES/ABLATION_JSON)
 
       const secondCas = await warmSrv.service.store.saveGenomeAblationAtomicCas({
         genomeId: emptyGenomeId,
-        ablation: { seed: 'upper-empty-second' } as unknown as AblationReport,
+        ablation: { seed: 'upper-empty-second', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
       });
       assert.equal(secondCas.persisted, false);
       assert.deepEqual(secondCas.existingAblation, firstPayload);
@@ -3737,7 +3738,7 @@ test('25. [#377 Minor-B] 대문자 레거시 DDL(RESEARCH_GENOMES/ABLATION_JSON)
       minDb.exec('CREATE TABLE Research_Genomes (Genome_Id TEXT PRIMARY KEY, Ablation_Json TEXT);');
       minDb
         .prepare('INSERT INTO Research_Genomes (Genome_Id, Ablation_Json) VALUES (?, ?)')
-        .run('g-min', JSON.stringify({ seed: 'mixed-min-ok' }));
+        .run('g-min', JSON.stringify({ seed: 'mixed-min-ok', arms: { U: {}, H: {}, E: {} } }));
     } finally {
       minDb.close();
     }
@@ -3749,7 +3750,7 @@ test('25. [#377 Minor-B] 대문자 레거시 DDL(RESEARCH_GENOMES/ABLATION_JSON)
     });
     assert.equal(minLookup.found, true);
     if (minLookup.found) {
-      assert.deepEqual(minLookup.ablation, { seed: 'mixed-min-ok' });
+      assert.deepEqual(minLookup.ablation, { seed: 'mixed-min-ok', arms: { U: {}, H: {}, E: {} } });
       assert.deepEqual(minLookup.guardrailEvidence, []);
     }
 
@@ -4288,6 +4289,435 @@ test('29. [#380-3] researchDbPath/workspaceDbPath 비지원 ^file: URI 입력 �
     );
   } finally {
     process.chdir(prevCwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키마 불일치 "{}") POST 재산출 CAS 패배 시 원본 보존·failed(ABLATION_STORED_CORRUPT) 표기 및 정상 동시 CAS 패배/신규 산출 호환 검증', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-386-minor-1-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbDir = join(dir, 'corrupt-cas-db');
+  const dbPath = join(dbDir, 'research.sqlite');
+  mkdirSync(dbDir, { recursive: true });
+
+  // 시드 게놈을 가진 정상 DB 초기화 후 최소 5개 고유 게놈 확보(3종 사전 손상 + 1종 동시 정상 CAS + 1종 신규 정상 산출)
+  const seedStore = new ResearchStore({
+    researchDbPath: dbPath,
+    workspaceDbPath: wsPath,
+  });
+  let seededGenomes = seedStore.listGenomes({ limit: 20 });
+  const baseGenome = seededGenomes[0]!.genome;
+  for (let extraIdx = 0; seededGenomes.length < 6; extraIdx += 1) {
+    const cloned = structuredClone(baseGenome) as unknown as Record<string, any>;
+    delete cloned.id;
+    cloned.execution = {
+      ...baseGenome.execution,
+      rebalanceDays: (baseGenome.execution.rebalanceDays ?? 1) + extraIdx + 2,
+    };
+    cloned.provenance = {
+      ...baseGenome.provenance,
+      notes: `issue-386-minor-1-clone-${extraIdx}`,
+    };
+    seedStore.saveGenome({ rawGenome: cloned });
+    seededGenomes = seedStore.listGenomes({ limit: 20 });
+  }
+  assert.ok(seededGenomes.length >= 6, '회귀 검증용 고유 게놈이 최소 6개 필요합니다.');
+  const [gBroken, gArray, gEmptyObj, gPartialSchema, gConcurrentValid, gFreshCompute] =
+    seededGenomes;
+  seedStore.close();
+
+  const corruptCases: ReadonlyArray<{
+    readonly label: string;
+    readonly genomeId: string;
+    readonly rawJson: string;
+    readonly sentinelUpdatedAt: string;
+  }> = [
+    {
+      label: '깨진 JSON("{broken")',
+      genomeId: gBroken!.genomeId,
+      rawJson: '{broken',
+      sentinelUpdatedAt: '2026-12-07T01:00:01.000Z',
+    },
+    {
+      label: '비객체 배열("[1,2]")',
+      genomeId: gArray!.genomeId,
+      rawJson: '[1,2]',
+      sentinelUpdatedAt: '2026-12-07T01:00:02.000Z',
+    },
+    {
+      label: '스키마 불일치 빈 객체("{}")',
+      genomeId: gEmptyObj!.genomeId,
+      rawJson: '{}',
+      sentinelUpdatedAt: '2026-12-07T01:00:03.000Z',
+    },
+    {
+      label: 'arms 누락 부분 객체({"seed":"only-seed"})',
+      genomeId: gPartialSchema!.genomeId,
+      rawJson: '{"seed":"only-seed"}',
+      sentinelUpdatedAt: '2026-12-07T01:00:04.000Z',
+    },
+  ];
+
+  for (const c of corruptCases) {
+    assert.equal(
+      parseStoredAblationRecord(c.rawJson),
+      null,
+      `${c.label}: parseStoredAblationRecord는 반드시 null로 정규화해야 합니다.`,
+    );
+  }
+
+  const rawWriter = new DatabaseSync(dbPath);
+  try {
+    const upd = rawWriter.prepare(
+      'UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?',
+    );
+    for (const c of corruptCases) {
+      upd.run(c.rawJson, c.sentinelUpdatedAt, c.genomeId);
+    }
+    rawWriter.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } finally {
+    rawWriter.close();
+  }
+
+  // 0) 콜드 GET(0555 immutable=1): 손상 4종 모두 404 idle 정규화 유지 & 사이드카 0개
+  chmodSync(dbDir, 0o555);
+  const coldSrv = await startLazyResearchMountServer({
+    workspaceDbPath: wsPath,
+    researchDbPath: dbPath,
+  });
+  try {
+    for (const c of corruptCases) {
+      const coldRes = await fetch(`${coldSrv.baseUrl}/api/research/ablation/${c.genomeId}`);
+      assert.equal(coldRes.status, 404);
+      const coldBody = (await coldRes.json()) as Record<string, unknown>;
+      assert.equal(coldBody.code, 'ABLATION_NOT_COMPUTED');
+      assert.equal(coldBody.status, 'idle');
+    }
+    assert.deepEqual(readdirSync(dbDir).sort(), ['research.sqlite']);
+  } finally {
+    await coldSrv.close();
+    chmodSync(dbDir, 0o755);
+  }
+
+  const validConcurrentSentinel = {
+    seed: 'issue-386-concurrent-valid-winner',
+    bootstrapB: 50,
+    avgBlockLength: 5,
+    arms: { U: { mean: 0.11 }, H: { mean: 0.22 }, E: { mean: 0.33 } },
+  };
+  const casObserved = new Map<
+    string,
+    { persisted: boolean; existingAblation: AblationReport | null; storedCorrupt: boolean }
+  >();
+
+  const warmSrv = await startDirectResearchMountServer({
+    workspaceDbPath: wsPath,
+    researchDbPath: dbPath,
+    beforeAblationCasCommit: (gid) => {
+      if (gid === gConcurrentValid!.genomeId) {
+        const extDb = new DatabaseSync(dbPath);
+        try {
+          extDb.exec('PRAGMA busy_timeout = 5000;');
+          extDb
+            .prepare(
+              'UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?',
+            )
+            .run(JSON.stringify(validConcurrentSentinel), '2026-12-07T02:00:00.000Z', gid);
+        } finally {
+          extDb.close();
+        }
+      }
+    },
+    onAblationCasResult: (info) => {
+      casObserved.set(info.genomeId, {
+        persisted: info.persisted,
+        existingAblation: info.existingAblation,
+        storedCorrupt: info.storedCorrupt,
+      });
+    },
+  });
+
+  const origGlobalFetch = globalThis.fetch;
+  try {
+    // 1) 손상 4종("{broken", "[1,2]", "{}", '{"seed":"only-seed"}') POST 재산출:
+    //    ① DB 원본 행 무변이 보존, ② 잡/응답 failed + ABLATION_STORED_CORRUPT 명시 표기
+    for (const c of corruptCases) {
+      const preWarmGet = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.genomeId}`);
+      assert.equal(preWarmGet.status, 404);
+      assert.equal(((await preWarmGet.json()) as Record<string, unknown>).status, 'idle');
+
+      const postRes = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.genomeId}`, {
+        method: 'POST',
+        headers: POST_HEADERS,
+        body: '{}',
+      });
+      assert.equal(postRes.status, 202, `${c.label}: POST 재산출 진입 시 202 running이어야 합니다.`);
+      const postBody = (await postRes.json()) as { jobId: string; status: string; genomeId: string };
+      assert.equal(postBody.status, 'running');
+      assert.equal(postBody.genomeId, c.genomeId);
+
+      // 폴링으로 failed + ABLATION_STORED_CORRUPT 전이 확인
+      let settledBody: Record<string, unknown> | null = null;
+      const pollDeadline = Date.now() + 20_000;
+      while (Date.now() < pollDeadline) {
+        const pollRes = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.genomeId}`);
+        assert.equal(
+          pollRes.status,
+          404,
+          `${c.label}: 손상 행은 절대 200으로 노출되어서는 안 됩니다.`,
+        );
+        const body = (await pollRes.json()) as Record<string, unknown>;
+        if (body.status !== 'running') {
+          settledBody = body;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      assert.ok(settledBody !== null, `${c.label}: 작업이 제한 시간 내에 종결되어야 합니다.`);
+      assert.equal(
+        settledBody.status,
+        'failed',
+        `${c.label}: CAS 패배 시 조용히 idle로 되돌아가지 않고 failed로 명시되어야 합니다.`,
+      );
+      assert.equal(settledBody.code, 'ABLATION_NOT_COMPUTED');
+      assert.equal(settledBody.error, 'ABLATION_NOT_COMPUTED');
+      assert.equal(settledBody.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
+      assert.equal(settledBody.jobId, postBody.jobId);
+      assert.equal(settledBody.genomeId, c.genomeId);
+
+      const jobEntry = warmSrv.service.ablationJobs.get(c.genomeId);
+      assert.ok(jobEntry, `${c.label}: ablationJobs 레지스트리에 failed 항목이 유지되어야 합니다.`);
+      assert.equal(jobEntry.status, 'failed');
+      assert.equal(jobEntry.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
+      assert.equal(jobEntry.jobId, postBody.jobId);
+
+      const casInfo = casObserved.get(c.genomeId);
+      assert.deepEqual(casInfo, {
+        persisted: false,
+        existingAblation: null,
+        storedCorrupt: true,
+      });
+
+      // 프론트엔드 fetchGenomeAblation 클라이언트 파서 호환 검증
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (raw.startsWith('/')) {
+          return origGlobalFetch(`${warmSrv.baseUrl}${raw}`, init);
+        }
+        return origGlobalFetch(input, init);
+      }) as typeof fetch;
+      const clientParsed = await fetchGenomeAblation(c.genomeId);
+      globalThis.fetch = origGlobalFetch;
+      assert.equal(clientParsed.kind, 'not_computed');
+      if (clientParsed.kind === 'not_computed') {
+        assert.equal(clientParsed.status, 'failed');
+        assert.equal(clientParsed.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
+        assert.equal(clientParsed.jobId, postBody.jobId);
+      }
+    }
+
+    // DB 원본 손상 값 및 updated_at 타임스탬프가 1바이트도 덮어써지지 않았음을 직접 확인
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const sel = verifyDb.prepare(
+        'SELECT ablation_json, updated_at FROM main.research_genomes WHERE genome_id = ?',
+      );
+      for (const c of corruptCases) {
+        const row = sel.get(c.genomeId) as { ablation_json: unknown; updated_at: unknown };
+        assert.equal(
+          row.ablation_json,
+          c.rawJson,
+          `${c.label}: 원본 손상 ablation_json 증거가 그대로 보존되어야 합니다.`,
+        );
+        assert.equal(
+          row.updated_at,
+          c.sentinelUpdatedAt,
+          `${c.label}: 원본 행의 updated_at이 변경되지 않아야 합니다.`,
+        );
+      }
+    } finally {
+      verifyDb.close();
+    }
+
+    // 2) 동시 정상 CAS 패배(③): 타 연결이 유효한 AblationReport를 선행 커밋한 경우 failed 오염 없이 기존 유효 결과 200 반환
+    const concPost = await fetch(
+      `${warmSrv.baseUrl}/api/research/ablation/${gConcurrentValid!.genomeId}`,
+      { method: 'POST', headers: POST_HEADERS, body: '{}' },
+    );
+    assert.equal(concPost.status, 202);
+    const concReady = await waitForAblationReady(
+      (p) => fetch(`${warmSrv.baseUrl}${p}`),
+      gConcurrentValid!.genomeId,
+    );
+    assert.deepEqual(concReady.ablation, validConcurrentSentinel);
+    assert.equal(warmSrv.service.ablationJobs.has(gConcurrentValid!.genomeId), false);
+    assert.deepEqual(casObserved.get(gConcurrentValid!.genomeId), {
+      persisted: false,
+      existingAblation: validConcurrentSentinel as unknown as AblationReport,
+      storedCorrupt: false,
+    });
+
+    // 3) 정상 신규 POST 산출 성공 경로 호환 확인
+    const freshPost = await fetch(
+      `${warmSrv.baseUrl}/api/research/ablation/${gFreshCompute!.genomeId}`,
+      { method: 'POST', headers: POST_HEADERS, body: '{}' },
+    );
+    assert.equal(freshPost.status, 202);
+    const freshReady = await waitForAblationReady(
+      (p) => fetch(`${warmSrv.baseUrl}${p}`),
+      gFreshCompute!.genomeId,
+    );
+    assert.ok(
+      freshReady.ablation.arms.U && freshReady.ablation.arms.H && freshReady.ablation.arms.E,
+    );
+    assert.equal(casObserved.get(gFreshCompute!.genomeId)?.persisted, true);
+    assert.equal(casObserved.get(gFreshCompute!.genomeId)?.storedCorrupt, false);
+  } finally {
+    globalThis.fetch = origGlobalFetch;
+    await warmSrv.close();
+    try {
+      chmodSync(dbDir, 0o755);
+    } catch {
+      // 이미 복구됨
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('31. [#386 위생-5b] serializeValidatedAblationInput 비-Error 원시 throw·null-proto throw 안전 포맷 및 필수 필드 누락 객체("{}") 400 INVALID_INPUT 거부 검증', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-386-hygiene-5b-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbPath = join(dir, 'research.sqlite');
+
+  let capturedDb: DatabaseSync | null = null;
+  const store = createResearchStoreForTesting(
+    { researchDbPath: dbPath, workspaceDbPath: wsPath },
+    {
+      configureDatabase: (db) => {
+        capturedDb = db;
+      },
+    },
+  );
+
+  try {
+    const nonErrorThrowCases: ReadonlyArray<{
+      readonly label: string;
+      readonly thrown: unknown;
+      readonly expectedSnippet: string;
+    }> = [
+      { label: 'string', thrown: 'primitive-string-explosion', expectedSnippet: 'primitive-string-explosion' },
+      { label: 'number', thrown: 4242, expectedSnippet: '4242' },
+      { label: 'boolean', thrown: false, expectedSnippet: 'false' },
+      { label: 'null', thrown: null, expectedSnippet: 'null' },
+      { label: 'undefined', thrown: undefined, expectedSnippet: 'undefined' },
+      { label: 'symbol', thrown: Symbol('sym-explosion'), expectedSnippet: 'Symbol(sym-explosion)' },
+      {
+        label: 'null-prototype object',
+        thrown: Object.assign(Object.create(null) as Record<string, unknown>, { code: 'RAW_NULL_PROTO' }),
+        expectedSnippet: '[unstringifiable thrown value]',
+      },
+      {
+        label: 'throwing toString object',
+        thrown: {
+          toString() {
+            throw new TypeError('inner-tostring-failure');
+          },
+        },
+        expectedSnippet: '[unstringifiable thrown value]',
+      },
+    ];
+
+    let beforeHookCalls = 0;
+    for (const item of nonErrorThrowCases) {
+      const viaToJson = {
+        toJSON() {
+          throw item.thrown;
+        },
+      };
+      const viaGetter: Record<string, unknown> = {};
+      Object.defineProperty(viaGetter, 'seed', {
+        enumerable: true,
+        get() {
+          throw item.thrown;
+        },
+      });
+
+      for (const badPayload of [viaToJson, viaGetter]) {
+        await assert.rejects(
+          () =>
+            store.saveGenomeAblationAtomicCas({
+              genomeId: DEFAULT_BASELINE_GENOME_ID,
+              ablation: badPayload as unknown as AblationReport,
+              beforeCommitHook: () => {
+                beforeHookCalls += 1;
+              },
+            }),
+          (err: unknown) =>
+            err instanceof ResearchHttpError &&
+            err.status === 400 &&
+            err.code === 'INVALID_INPUT' &&
+            err.message.includes(item.expectedSnippet),
+          `비-Error throw(${item.label})가 부차 TypeError 없이 400 INVALID_INPUT으로 포맷되어야 합니다.`,
+        );
+        assert.throws(
+          () =>
+            store.saveGenomeAblation(
+              DEFAULT_BASELINE_GENOME_ID,
+              badPayload as unknown as AblationReport,
+            ),
+          (err: unknown) =>
+            err instanceof ResearchHttpError &&
+            err.status === 400 &&
+            err.code === 'INVALID_INPUT' &&
+            err.message.includes(item.expectedSnippet),
+        );
+      }
+    }
+
+    // 스키마 불일치 객체({}, 빈 seed, arms 누락, 부분 arms) 저장 사전 차단(쓰기-읽기 대칭 불변식)
+    for (const incomplete of [
+      {},
+      { seed: '' },
+      { seed: '   ', arms: { U: {}, H: {}, E: {} } },
+      { seed: 'missing-arms' },
+      { seed: 'partial-arms', arms: { U: {}, H: {} } },
+      { seed: 'bad-bootstrap', bootstrapB: -5, arms: { U: {}, H: {}, E: {} } },
+      { toJSON: () => ({}) },
+    ]) {
+      await assert.rejects(
+        () =>
+          store.saveGenomeAblationAtomicCas({
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+            ablation: incomplete as unknown as AblationReport,
+            beforeCommitHook: () => {
+              beforeHookCalls += 1;
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.status === 400 && err.code === 'INVALID_INPUT',
+      );
+      assert.throws(
+        () =>
+          store.saveGenomeAblation(
+            DEFAULT_BASELINE_GENOME_ID,
+            incomplete as unknown as AblationReport,
+          ),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.status === 400 && err.code === 'INVALID_INPUT',
+      );
+    }
+
+    assert.equal(beforeHookCalls, 0);
+    assert.equal(
+      ((capturedDb as unknown as DatabaseSync).prepare('PRAGMA busy_timeout').get() as {
+        timeout?: number;
+      }).timeout,
+      5_000,
+    );
+    assert.equal(store.getGenome(DEFAULT_BASELINE_GENOME_ID)?.ablation, null);
+  } finally {
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
