@@ -2108,6 +2108,7 @@ test('N-6 syncStateAfterAction enforces 15s total timeout cap on chained overtak
 test('N-2 visibilitychange tab return during active period filter preserves table, open details and focus while locking export, then fails closed on error', async ({ page }) => {
   let stateNow = Date.parse('2026-11-15T02:00:00.000Z'); // KST 20261115
   let stateRev = 1;
+  let demoRevisedAt: string | undefined;
   const makeState = () => {
     stateNow += 2000;
     const iso = new Date(stateNow).toISOString();
@@ -2125,6 +2126,7 @@ test('N-2 visibilitychange tab return during active period filter preserves tabl
         price: 70_000,
         status: 'pending',
         createdAt: '2026-11-15T01:00:00.000Z',
+        ...(demoRevisedAt ? { revisedAt: demoRevisedAt } : {}),
         source: 'manual',
         fee: 0,
         orderType: 'LIMIT',
@@ -2207,7 +2209,7 @@ test('N-2 visibilitychange tab return during active period filter preserves tabl
     await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeDisabled();
     await expect(page.getByRole('button', { name: '필터 결과 JSON 내보내기' })).toBeDisabled();
 
-    // 5) 연결 복구 후 DEMO 뷰에서도 동일하게 <details> 열림 + <summary> 포커스 유지 확인
+    // 5) 연결 복구 후 DEMO 뷰에서도 동일하게 <details> 열림 + <summary> 포커스 유지 및 변경 버튼(정정·취소·최신값으로 다시 불러오기) 잠금 확인
     stateMode = 'ok';
     await page.getByRole('button', { name: '다시 확인' }).click();
     await expect(page.locator('.connection-link')).toHaveText('로컬 서버 연결');
@@ -2215,8 +2217,25 @@ test('N-2 visibilitychange tab return during active period filter preserves tabl
     const demoTable = page.getByRole('table', { name: 'DEMO 주문 목록' });
     await expect(demoTable).toBeVisible();
     await page.getByLabel('KST 기간 필터').selectOption('today');
-    const demoDetails = demoTable.locator('tbody details').first();
-    const demoSummary = demoTable.locator('tbody summary').first();
+    const demoRow = demoTable.locator('tbody tr').first();
+    const demoReviseBtn = demoRow.getByRole('button', { name: '정정', exact: true });
+    const demoCancelBtn = demoRow.getByRole('button', { name: '취소', exact: true });
+    const demoDetails = demoRow.locator('details');
+    const demoSummary = demoRow.locator('summary');
+
+    // 인라인 정정 폼을 연 상태에서 원장 revisedAt 변경을 반영해 '최신값으로 다시 불러오기' 버튼을 노출한다.
+    await demoReviseBtn.click();
+    const reviseConfirmBtn = demoTable.getByRole('button', { name: '정정 확인', exact: true });
+    await expect(reviseConfirmBtn).toBeVisible();
+    demoRevisedAt = '2026-11-15T01:30:00.000Z';
+    const staleRefresh = page.waitForResponse(
+      res => res.url().includes('/api/state') && res.status() === 200,
+    );
+    await dispatchResume();
+    await staleRefresh;
+    const reloadLatestBtn = demoTable.getByRole('button', { name: '최신값으로 다시 불러오기', exact: true });
+    await expect(reloadLatestBtn).toBeEnabled();
+
     await demoSummary.click();
     await expect(demoDetails).toHaveAttribute('open', '');
     await demoSummary.focus();
@@ -2231,6 +2250,10 @@ test('N-2 visibilitychange tab return during active period filter preserves tabl
     await expect(demoDetails).toHaveAttribute('open', '');
     await expect(demoSummary).toBeFocused();
     await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeDisabled();
+    await expect(demoReviseBtn).toBeDisabled();
+    await expect(demoCancelBtn).toBeDisabled();
+    await expect(reloadLatestBtn).toBeDisabled();
+    await expect(reviseConfirmBtn).toBeDisabled();
 
     stateMode = 'ok';
     for (const resolve of holdResolvers.splice(0)) resolve();
@@ -2238,6 +2261,10 @@ test('N-2 visibilitychange tab return during active period filter preserves tabl
     await expect(demoDetails).toHaveAttribute('open', '');
     await expect(demoSummary).toBeFocused();
     await expect(page.getByRole('button', { name: '필터 결과 CSV 내보내기' })).toBeEnabled();
+    await expect(demoReviseBtn).toBeEnabled();
+    await expect(demoCancelBtn).toBeEnabled();
+    await expect(reloadLatestBtn).toBeEnabled();
+    await expect(reviseConfirmBtn).toBeEnabled();
   } finally {
     stateMode = 'ok';
     for (const resolve of holdResolvers.splice(0)) resolve();

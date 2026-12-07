@@ -621,7 +621,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   }
 
   function openEdit(order: Order) {
-    if (!available || busy || Boolean(mutating) || order.status !== 'pending' || order.orderType === 'MARKET') {
+    if (!available || periodReobserving || busy || Boolean(mutating) || order.status !== 'pending' || order.orderType === 'MARKET') {
       return;
     }
     setDemoOrderFeedback(null);
@@ -640,7 +640,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
 
   async function submitRevise(event: FormEvent) {
     event.preventDefault();
-    if (!editDraft || busy || Boolean(mutating)) return;
+    if (!available || periodReobserving || !editDraft || busy || Boolean(mutating)) return;
 
     const liveOrder = orders.find(
       o => o.id === editDraft.orderId && o.status === 'pending' && o.orderType !== 'MARKET',
@@ -820,7 +820,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
   }
 
   async function cancelDemoOrder(order: Order) {
-    if (busy || Boolean(mutating) || order.status !== 'pending') return;
+    if (!available || periodReobserving || busy || Boolean(mutating) || order.status !== 'pending') return;
     setMutating({ kind: 'cancel', orderId: order.id });
     setDemoOrderFeedback(null);
     focusFeedbackPendingRef.current = true;
@@ -1328,6 +1328,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 available={available}
                 busy={busy}
                 mutatingAny={Boolean(mutating)}
+                periodReobserving={periodReobserving}
                 isCancellingThis={isCancellingThis}
                 isRevisingThis={isRevisingThis}
                 isEditingThis={isEditingThis}
@@ -1362,7 +1363,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
         <span>미체결 취소는 DEMO 예약을 해제합니다. 다음 봉을 재생하면 체결 조건을 평가합니다.</span>
         <button
           type="button"
-          disabled={busy || !available || Boolean(mutating)}
+          disabled={busy || !available || Boolean(mutating) || periodReobserving}
           className="button secondary"
           onClick={() => void act('tick').catch(() => {})}
         >
@@ -1580,6 +1581,7 @@ function DemoOrderRowGroup({
   available,
   busy,
   mutatingAny,
+  periodReobserving,
   isCancellingThis,
   isRevisingThis,
   isEditingThis,
@@ -1603,6 +1605,7 @@ function DemoOrderRowGroup({
   available: boolean;
   busy: boolean;
   mutatingAny: boolean;
+  periodReobserving: boolean;
   isCancellingThis: boolean;
   isRevisingThis: boolean;
   isEditingThis: boolean;
@@ -1670,7 +1673,7 @@ function DemoOrderRowGroup({
                   ref={onSetTriggerRef}
                   type="button"
                   className="button secondary small-button"
-                  disabled={busy || !available || mutatingAny}
+                  disabled={busy || !available || mutatingAny || periodReobserving}
                   aria-expanded={isEditingThis}
                   onClick={onOpenEdit}
                 >
@@ -1681,7 +1684,7 @@ function DemoOrderRowGroup({
               <button
                 type="button"
                 className="button secondary small-button"
-                disabled={busy || !available || mutatingAny}
+                disabled={busy || !available || mutatingAny || periodReobserving}
                 onClick={onCancelOrder}
               >
                 {isCancellingThis ? '취소 중…' : '취소'}
@@ -1776,7 +1779,7 @@ function DemoOrderRowGroup({
                   <button
                     type="button"
                     className="button secondary small-button"
-                    disabled={isRevisingThis}
+                    disabled={isRevisingThis || !available || busy || mutatingAny || periodReobserving}
                     onClick={onReloadLatest}
                   >
                     최신값으로 다시 불러오기
@@ -1814,7 +1817,7 @@ function DemoOrderRowGroup({
                   <button
                     type="submit"
                     className="button primary small-button"
-                    disabled={busy || !available || mutatingAny}
+                    disabled={busy || !available || mutatingAny || periodReobserving}
                   >
                     {isRevisingThis ? '정정 중…' : '정정 확인'}
                   </button>
