@@ -1567,6 +1567,66 @@ export function makeServer(
     return shutdownPromise;
   };
 
+  let httpListenerClosePromise: Promise<{
+    ok: boolean;
+    timedOut: boolean;
+    error?: string;
+  }> | null = null;
+
+  /**
+   * 주 HTTP 서버의 신규 연결 수락(`listen`)을 즉시 닫고 유휴 소켓을 파괴한 뒤,
+   * 주어진 예산(`budgetMs`) 동안 인플라이트 HTTP 연결의 드레인을 멱등 대기한다.
+   */
+  const closeHttpListener = (
+    budgetMs: number,
+  ): Promise<{ ok: boolean; timedOut: boolean; error?: string }> => {
+    if (httpListenerClosePromise !== null) {
+      return httpListenerClosePromise;
+    }
+    httpListenerClosePromise = (async () => {
+      server.closeIdleConnections?.();
+      for (const [socket, active] of sockets) {
+        if (active <= 0) socket.destroy();
+      }
+      if (!server.listening) {
+        return { ok: true, timedOut: false };
+      }
+      const httpWaitMs = Math.max(25, Math.floor(budgetMs));
+      return await new Promise<{ ok: boolean; timedOut: boolean; error?: string }>(
+        (resolveClose) => {
+          let settled = false;
+          const finish = (outcome: { ok: boolean; timedOut: boolean; error?: string }) => {
+            if (settled) return;
+            settled = true;
+            resolveClose(outcome);
+          };
+          const fallbackTimer = setTimeout(() => {
+            server.closeAllConnections?.();
+            finish({
+              ok: false,
+              timedOut: true,
+              error: `HTTP server close timed out after ${httpWaitMs}ms`,
+            });
+          }, httpWaitMs);
+          fallbackTimer.unref?.();
+          rawClose((closeErr?: Error) => {
+            clearTimeout(fallbackTimer);
+            if (closeErr) {
+              finish({
+                ok: false,
+                timedOut: false,
+                error: `HTTP server close failed: ${closeErr.message}`,
+              });
+              return;
+            }
+            finish({ ok: true, timedOut: false });
+          });
+        },
+      );
+    })();
+    return httpListenerClosePromise;
+  };
+
   /**
    * 프로덕션 엔트리(`server/index.ts`) 종료 오케스트레이션:
    * HTTP 수신 닫기 → `shutdownGracefully(remainingMs)` → 드레인 미완료/실패 시 `store.close({ preserveHeldLeases: true })`로
@@ -1574,6 +1634,7 @@ export function makeServer(
    */
   const stopAndCloseStore = async (
     timeoutMs = 2_500,
+    externalHttp?: { httpDrainedCleanly?: boolean; httpCloseError?: string },
   ): Promise<{
     ok: boolean;
     drained: boolean;
@@ -1583,42 +1644,26 @@ export function makeServer(
   }> => {
     const boundedMs = Math.max(50, Math.floor(timeoutMs));
     const startedMs = Date.now();
-    let shutdownFailed = false;
-    let httpCloseTimedOut = false;
-    let httpCloseError: string | undefined;
+    let shutdownFailed = externalHttp?.httpDrainedCleanly === false;
+    let httpCloseTimedOut = externalHttp?.httpDrainedCleanly === false;
+    let httpCloseError: string | undefined = externalHttp?.httpCloseError;
 
-    server.closeIdleConnections?.();
-    for (const [socket, active] of sockets) {
-      if (active <= 0) socket.destroy();
-    }
-    await new Promise<void>((resolveClose) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        resolveClose();
-      };
-      if (!server.listening) {
-        finish();
-        return;
-      }
-      const httpWaitMs = Math.min(3_000, Math.max(25, Math.floor(boundedMs / 2)));
-      const fallbackTimer = setTimeout(() => {
+    const httpWaitMs = Math.min(3_000, Math.max(25, Math.floor(boundedMs / 2)));
+    const primaryHttpOutcome = await closeHttpListener(httpWaitMs);
+    if (!primaryHttpOutcome.ok) {
+      shutdownFailed = true;
+      if (primaryHttpOutcome.timedOut) {
         httpCloseTimedOut = true;
-        httpCloseError = `HTTP server close timed out after ${httpWaitMs}ms`;
-        server.closeAllConnections?.();
-        finish();
-      }, httpWaitMs);
-      fallbackTimer.unref?.();
-      rawClose((closeErr?: Error) => {
-        clearTimeout(fallbackTimer);
-        if (closeErr) {
-          shutdownFailed = true;
-          httpCloseError = `HTTP server close failed: ${closeErr.message}`;
-        }
-        finish();
-      });
-    });
+      }
+      if (
+        primaryHttpOutcome.error &&
+        (!httpCloseError || !httpCloseError.includes(primaryHttpOutcome.error))
+      ) {
+        httpCloseError = httpCloseError
+          ? `${httpCloseError} | ${primaryHttpOutcome.error}`
+          : primaryHttpOutcome.error;
+      }
+    }
 
     if (httpCloseTimedOut) {
       shutdownFailed = true;
@@ -1718,6 +1763,7 @@ export function makeServer(
   return Object.assign(server, {
     autopilot,
     notifier,
+    closeHttpListener,
     shutdownGracefully,
     stopAndCloseStore,
   });

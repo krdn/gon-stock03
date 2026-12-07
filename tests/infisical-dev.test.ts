@@ -2,12 +2,30 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'vite';
 import viteConfig from '../vite.config.ts';
+
+async function reserveFreeTestPort(): Promise<number> {
+  return await new Promise<number>((resolvePort, rejectPort) => {
+    const srv = createNetServer();
+    srv.once('error', rejectPort);
+    srv.listen(0, '127.0.0.1', () => {
+      const port = (srv.address() as AddressInfo).port;
+      srv.close(() => resolvePort(port));
+    });
+  });
+}
+
+const TEST_DEV_WEB_PORT = String(await reserveFreeTestPort());
+let candidateApiPort = String(await reserveFreeTestPort());
+while (candidateApiPort === TEST_DEV_WEB_PORT) {
+  candidateApiPort = String(await reserveFreeTestPort());
+}
+const TEST_DEV_API_PORT = candidateApiPort;
 import {
   applyKisRecords,
   applyOptionalRecords,
@@ -352,6 +370,8 @@ test('scripts/dev.ts uses machine auth file without invoking CLI and handles mac
         env: {
           PATH: process.env.PATH,
           HOME: dir,
+          STOCK_DEV_WEB_PORT: TEST_DEV_WEB_PORT,
+          STOCK_PORT: TEST_DEV_API_PORT,
           INFISICAL_CLIENT_ID: undefined,
           INFISICAL_CLIENT_SECRET: undefined,
           INFISICAL_PROJECT_ID: undefined,
@@ -556,6 +576,8 @@ test('optionalVariables에 KIS_HTS_ID가 포함되어 /kis·/stock 비밀 조회
         env: {
           PATH: process.env.PATH,
           HOME: dir,
+          STOCK_DEV_WEB_PORT: TEST_DEV_WEB_PORT,
+          STOCK_PORT: TEST_DEV_API_PORT,
           INFISICAL_AUTH_FILE: authFile,
           EXPECT_APPROVAL: '1',
           KIS_WS_SESSION: '{"date":"2026-12-03","open":"09:00","close":"15:30","verified":true}',
@@ -576,6 +598,8 @@ test('optionalVariables에 KIS_HTS_ID가 포함되어 /kis·/stock 비밀 조회
         env: {
           PATH: process.env.PATH,
           HOME: dir,
+          STOCK_DEV_WEB_PORT: TEST_DEV_WEB_PORT,
+          STOCK_PORT: TEST_DEV_API_PORT,
           INFISICAL_AUTH_FILE: authFile,
           EXPECT_APPROVAL: '0',
           KIS_WS_SESSION: '',
@@ -643,6 +667,8 @@ test('optionalVariables에 KIS_HTS_ID가 포함되어 /kis·/stock 비밀 조회
         env: {
           PATH: process.env.PATH,
           HOME: dir,
+          STOCK_DEV_WEB_PORT: TEST_DEV_WEB_PORT,
+          STOCK_PORT: TEST_DEV_API_PORT,
           INFISICAL_AUTH_FILE: authFile,
           KIS_APP_KEY: 'fixture-app',
           KIS_APP_SECRET: 'fixture-secret',
@@ -749,6 +775,8 @@ test('R4 (Astra Minor 1): --realtime에서 기본 /kis 선택 조회가 실패(e
     const commonKisEnv = {
       PATH: process.env.PATH,
       HOME: dir,
+      STOCK_DEV_WEB_PORT: TEST_DEV_WEB_PORT,
+      STOCK_PORT: TEST_DEV_API_PORT,
       KIS_APP_KEY: 'fixture-app',
       KIS_APP_SECRET: 'fixture-secret',
       KIS_CANO: '12345678',

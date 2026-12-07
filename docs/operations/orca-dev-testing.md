@@ -2,8 +2,8 @@
 
 | 포트 | 역할 |
 | --- | --- |
-| `4303` | Vite 개발 화면. `/api` 요청을 `127.0.0.1:4304`로 프록시한다. |
-| `4304` | 로컬 API. 기본 DB는 실행한 checkout의 `.local/workspace.sqlite`다. |
+| `4303` / `4304` | 상시 운영 서버(`systemd --user` 듀얼 루프백 `4303` 호환 + `4304` 주 서버) 또는 단독 `npm run dev`(Vite `4303` → API `4304`). [상시 운영 분리 가이드](systemd-supervision.md) |
+| `4323` / `4324` | `npm run dev:isolated` 격리 개발 모드(Vite `4323` → 순수 DEMO API `4324`). 상시 운영 `4303`/`4304`와 충돌 없이 KIS 키·운영 DB와 완전 분리 실행한다. |
 | `4314..4316` (로컬 기본 `E2E_WORKERS=3` 3포트 블록, CI 기본 `E2E_WORKERS=1` 단일 `4314`; `E2E_PORT`·`E2E_WORKERS`로 변경 가능) | Playwright 워커별 독립 격리 서버. 빌드된 화면과 API를 함께 제공한다. |
 
 ## 워크트리와 실행 중인 서버 확인
