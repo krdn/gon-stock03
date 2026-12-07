@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { DatabaseSync, constants as sqliteConstants } from 'node:sqlite';
 import { test } from 'node:test';
 import { KisClient } from '../server/kis.ts';
-import { ResearchStore } from '../server/research/research-store.ts';
+import { ResearchStore, createResearchStoreForTesting } from '../server/research/research-store.ts';
 import { ResearchHttpError } from '../server/research/types.ts';
 import { Store } from '../server/store.ts';
 import { stateSnapshotSchema } from '../shared/contracts.ts';
@@ -628,24 +628,28 @@ test('1-2(a) [무손실 마이그레이션 & 멱등성]: 구 타입리스 resear
     const { SQLITE_OK, SQLITE_DENY, SQLITE_DROP_TABLE, SQLITE_ALTER_TABLE } = sqliteConstants;
     let dropTableAttempts = 0;
     let alterTableAttempts = 0;
-    const reopenedStore = new ResearchStore({
-      researchDbPath: resPath,
-      workspaceDbPath: wsPath,
-      seedsDir: emptySeedsDir,
-      configureDatabase: (db) => {
-        db.setAuthorizer((actionCode) => {
-          if (actionCode === SQLITE_DROP_TABLE) {
-            dropTableAttempts += 1;
-            return SQLITE_DENY;
-          }
-          if (actionCode === SQLITE_ALTER_TABLE) {
-            alterTableAttempts += 1;
-            return SQLITE_DENY;
-          }
-          return SQLITE_OK;
-        });
+    const reopenedStore = createResearchStoreForTesting(
+      {
+        researchDbPath: resPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
       },
-    });
+      {
+        configureDatabase: (db) => {
+          db.setAuthorizer((actionCode) => {
+            if (actionCode === SQLITE_DROP_TABLE) {
+              dropTableAttempts += 1;
+              return SQLITE_DENY;
+            }
+            if (actionCode === SQLITE_ALTER_TABLE) {
+              alterTableAttempts += 1;
+              return SQLITE_DENY;
+            }
+            return SQLITE_OK;
+          });
+        },
+      },
+    );
     try {
       assert.equal(reopenedStore.preMigrationBackupPath, null, '2차 재오픈 시 백업을 재생성하지 않아야 한다');
       assert.equal(dropTableAttempts, 0);
@@ -905,33 +909,37 @@ test('R2-B1(1) [쓰기 잠금 전 외부 컬럼·행 커밋 레이스 차단]: p
 
     assert.throws(
       () =>
-        new ResearchStore({
-          researchDbPath: resPath,
-          workspaceDbPath: wsPath,
-          seedsDir: emptySeedsDir,
-          configureDatabase: (db) => {
-            db.setAuthorizer((actionCode, arg1) => {
-              if (!interceptedBeforeBegin && actionCode === SQLITE_TRANSACTION && arg1 === 'BEGIN') {
-                interceptedBeforeBegin = true;
-                // A의 pre-check 완료 직후 ~ BEGIN IMMEDIATE 잠금 획득 직전에 외부 연결 B가 스키마+데이터 변경 커밋!
-                const connB = new DatabaseSync(resPath);
-                try {
-                  connB.exec("ALTER TABLE research_genomes ADD COLUMN external_note TEXT");
-                  connB.exec("UPDATE research_genomes SET external_note = 'committed' WHERE genome_id = '000111'");
-                  connB.exec(`
+        createResearchStoreForTesting(
+          {
+            researchDbPath: resPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase: (db) => {
+              db.setAuthorizer((actionCode, arg1) => {
+                if (!interceptedBeforeBegin && actionCode === SQLITE_TRANSACTION && arg1 === 'BEGIN') {
+                  interceptedBeforeBegin = true;
+                  // A의 pre-check 완료 직후 ~ BEGIN IMMEDIATE 잠금 획득 직전에 외부 연결 B가 스키마+데이터 변경 커밋!
+                  const connB = new DatabaseSync(resPath);
+                  try {
+                    connB.exec("ALTER TABLE research_genomes ADD COLUMN external_note TEXT");
+                    connB.exec("UPDATE research_genomes SET external_note = 'committed' WHERE genome_id = '000111'");
+                    connB.exec(`
                     INSERT INTO research_genomes (
                       genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
                       genome_json, created_at, updated_at, external_note
                     ) VALUES ('000222', '000111', 'lin-1', 'research', 'mean_reversion', 0, '{"id":"000222"}', '2026-12-05T00:01:00.000Z', '2026-12-05T00:01:00.000Z', 'committed-row-2');
                   `);
-                } finally {
-                  connB.close();
+                  } finally {
+                    connB.close();
+                  }
                 }
-              }
-              return SQLITE_OK;
-            });
+                return SQLITE_OK;
+              });
+            },
           },
-        }),
+        ),
       (err: unknown) =>
         err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
     );
@@ -984,29 +992,33 @@ test('R2-B1(2) [동시 초기화 단일 재구축 보장]: 두 연결 인터리�
     let connBBuiltBackup: string | null = null;
     let hookedOnce = false;
 
-    const storeA = new ResearchStore({
-      researchDbPath: interleaveDbPath,
-      workspaceDbPath: interleaveWsPath,
-      seedsDir: emptySeedsDir,
-      configureDatabase: (db) => {
-        db.setAuthorizer((actionCode, arg1) => {
-          if (actionCode === SQLITE_DROP_TABLE && arg1 === 'research_genomes') {
-            connADropCount += 1;
-          }
-          if (!hookedOnce && actionCode === SQLITE_TRANSACTION && arg1 === 'BEGIN') {
-            hookedOnce = true;
-            const storeB = new ResearchStore({
-              researchDbPath: interleaveDbPath,
-              workspaceDbPath: interleaveWsPath,
-              seedsDir: emptySeedsDir,
-            });
-            connBBuiltBackup = storeB.preMigrationBackupPath;
-            storeB.close();
-          }
-          return SQLITE_OK;
-        });
+    const storeA = createResearchStoreForTesting(
+      {
+        researchDbPath: interleaveDbPath,
+        workspaceDbPath: interleaveWsPath,
+        seedsDir: emptySeedsDir,
       },
-    });
+      {
+        configureDatabase: (db) => {
+          db.setAuthorizer((actionCode, arg1) => {
+            if (actionCode === SQLITE_DROP_TABLE && arg1 === 'research_genomes') {
+              connADropCount += 1;
+            }
+            if (!hookedOnce && actionCode === SQLITE_TRANSACTION && arg1 === 'BEGIN') {
+              hookedOnce = true;
+              const storeB = new ResearchStore({
+                researchDbPath: interleaveDbPath,
+                workspaceDbPath: interleaveWsPath,
+                seedsDir: emptySeedsDir,
+              });
+              connBBuiltBackup = storeB.preMigrationBackupPath;
+              storeB.close();
+            }
+            return SQLITE_OK;
+          });
+        },
+      },
+    );
     try {
       assert.ok(connBBuiltBackup, '선행 연결 B가 1회 백업을 생성해야 한다');
       assert.equal(storeA.preMigrationBackupPath, null, '후행 연결 A는 백업을 중복 생성하지 않아야 한다');
@@ -1027,33 +1039,37 @@ test('R2-B1(2) [동시 초기화 단일 재구축 보장]: 두 연결 인터리�
       `
       import fs from 'node:fs';
       import { constants as sqliteConstants } from 'node:sqlite';
-      import { ResearchStore } from ${JSON.stringify(storeModulePath)};
+      import { createResearchStoreForTesting } from ${JSON.stringify(storeModulePath)};
 
       const [resPath, wsPath, seedsDir, readyFile, goFile] = process.argv.slice(2);
       let dropGenomesCount = 0;
       let synced = false;
-      const store = new ResearchStore({
-        researchDbPath: resPath,
-        workspaceDbPath: wsPath,
-        seedsDir,
-        configureDatabase: (db) => {
-          db.setAuthorizer((code, arg1) => {
-            if (code === sqliteConstants.SQLITE_DROP_TABLE && arg1 === 'research_genomes') {
-              dropGenomesCount += 1;
-            }
-            if (!synced && code === sqliteConstants.SQLITE_TRANSACTION && arg1 === 'BEGIN') {
-              synced = true;
-              fs.writeFileSync(readyFile, '1');
-              const sab = new Int32Array(new SharedArrayBuffer(4));
-              const deadline = Date.now() + 4000;
-              while (!fs.existsSync(goFile) && Date.now() < deadline) {
-                Atomics.wait(sab, 0, 0, 5);
-              }
-            }
-            return sqliteConstants.SQLITE_OK;
-          });
+      const store = createResearchStoreForTesting(
+        {
+          researchDbPath: resPath,
+          workspaceDbPath: wsPath,
+          seedsDir,
         },
-      });
+        {
+          configureDatabase: (db) => {
+            db.setAuthorizer((code, arg1) => {
+              if (code === sqliteConstants.SQLITE_DROP_TABLE && arg1 === 'research_genomes') {
+                dropGenomesCount += 1;
+              }
+              if (!synced && code === sqliteConstants.SQLITE_TRANSACTION && arg1 === 'BEGIN') {
+                synced = true;
+                fs.writeFileSync(readyFile, '1');
+                const sab = new Int32Array(new SharedArrayBuffer(4));
+                const deadline = Date.now() + 4000;
+                while (!fs.existsSync(goFile) && Date.now() < deadline) {
+                  Atomics.wait(sab, 0, 0, 5);
+                }
+              }
+              return sqliteConstants.SQLITE_OK;
+            });
+          },
+        },
+      );
       const out = {
         dropGenomesCount,
         backupCreated: store.preMigrationBackupPath !== null,
@@ -1673,14 +1689,18 @@ test('R2-m1 [0400 읽기 전용 파일 및 query_only 연결 실패 시 잔류 �
     for (let attempt = 0; attempt < 2; attempt++) {
       assert.throws(
         () =>
-          new ResearchStore({
-            researchDbPath: queryOnlyDbPath,
-            workspaceDbPath: wsPath,
-            seedsDir: emptySeedsDir,
-            configureDatabase: (db) => {
-              db.exec('PRAGMA query_only = ON');
+          createResearchStoreForTesting(
+            {
+              researchDbPath: queryOnlyDbPath,
+              workspaceDbPath: wsPath,
+              seedsDir: emptySeedsDir,
             },
-          }),
+            {
+              configureDatabase: (db) => {
+                db.exec('PRAGMA query_only = ON');
+              },
+            },
+          ),
         (err: unknown) =>
           typeof err === 'object' &&
           err !== null &&
@@ -1855,19 +1875,23 @@ test('R3-2 [컬럼명 동일 상호독립 뷰 · 싱글쿼트 테이블명 뷰 �
     let fkRestoredBeforeClose: number | null = null;
     assert.throws(
       () =>
-        new ResearchStore({
-          researchDbPath: badColViewPath,
-          workspaceDbPath: wsPath,
-          seedsDir: emptySeedsDir,
-          configureDatabase: (db) => {
-            const origClose = db.close.bind(db);
-            db.close = () => {
-              const row = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number };
-              fkRestoredBeforeClose = row.foreign_keys;
-              return origClose();
-            };
+        createResearchStoreForTesting(
+          {
+            researchDbPath: badColViewPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
           },
-        }),
+          {
+            configureDatabase: (db) => {
+              const origClose = db.close.bind(db);
+              db.close = () => {
+                const row = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number };
+                fkRestoredBeforeClose = row.foreign_keys;
+                return origClose();
+              };
+            },
+          },
+        ),
       /no such column: nonexistent_column/i,
     );
     assert.equal(fkRestoredBeforeClose, 1, '뷰 사전 검증 실패 후 finally에서 PRAGMA foreign_keys=1이 복원되어야 한다');
@@ -2422,12 +2446,15 @@ test('R4-m1 [main 스키마 한정 명시 & 동명 TEMP 뷰/트리거 무충돌 
     let origTempPeekSql = '';
     let origTempTrgSql = '';
 
-    const store = new ResearchStore({
-      researchDbPath: dbPath,
-      workspaceDbPath: wsPath,
-      seedsDir: emptySeedsDir,
-      configureDatabase(db) {
-        db.exec(`
+    const store = createResearchStoreForTesting(
+      {
+        researchDbPath: dbPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      },
+      {
+        configureDatabase(db) {
+          db.exec(`
           CREATE TEMP TABLE temp_notes (note TEXT NOT NULL);
           INSERT INTO temp_notes (note) VALUES ('temp-only-row');
           CREATE TEMP TABLE temp_audit (logged_id TEXT NOT NULL);
@@ -2439,17 +2466,18 @@ test('R4-m1 [main 스키마 한정 명시 & 동명 TEMP 뷰/트리거 무충돌 
             INSERT INTO temp_audit (logged_id) VALUES ('temp:' || NEW.genome_id);
           END;
         `);
-        origTempViewSql = String(
-          (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'local_summary'").get() as { sql: string }).sql,
-        );
-        origTempPeekSql = String(
-          (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'temp_genome_peek'").get() as { sql: string }).sql,
-        );
-        origTempTrgSql = String(
-          (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'changed'").get() as { sql: string }).sql,
-        );
+          origTempViewSql = String(
+            (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'local_summary'").get() as { sql: string }).sql,
+          );
+          origTempPeekSql = String(
+            (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'view' AND name = 'temp_genome_peek'").get() as { sql: string }).sql,
+          );
+          origTempTrgSql = String(
+            (db.prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'changed'").get() as { sql: string }).sql,
+          );
+        },
       },
-    });
+    );
 
     try {
       const db = (store as unknown as { db: DatabaseSync }).db;
@@ -2511,6 +2539,625 @@ test('R4-m1 [main 스키마 한정 명시 & 동명 TEMP 뷰/트리거 무충돌 
     } finally {
       store.close();
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#357 [TEMP 트리거 스키마 생략 재바인딩 방지]: main.signal 기준 스키마 생략 TEMP 트리거 등록 후 temp.signal 추가 시 Fail-Closed 차단하고, 단일 스키마·명시 스키마 TEMP 트리거는 정상 보존한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-issue357-temp-trigger-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  const seedLegacyWithSignal = (dbPath: string) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE signal (
+        id INTEGER PRIMARY KEY,
+        "on" TEXT NOT NULL DEFAULT 'ok',
+        val TEXT NOT NULL
+      );
+      CREATE TABLE research_genomes (
+        genome_id PRIMARY KEY,
+        parent_genome_id TEXT,
+        lineage_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('research','arena','candidate','paper_probation')),
+        family TEXT NOT NULL,
+        unconstrained INTEGER NOT NULL CHECK(unconstrained IN (0, 1)),
+        genome_json TEXT NOT NULL,
+        latest_metrics_json TEXT,
+        ablation_json TEXT,
+        guardrail_evidence_json TEXT,
+        wfo_json TEXT,
+        cpcv_json TEXT,
+        stress_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO research_genomes (
+        genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
+        genome_json, created_at, updated_at
+      ) VALUES ('000593', NULL, 'lin-357', 'research', 'trend_following', 1, '{}', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z');
+    `);
+    db.close();
+  };
+
+  try {
+    // (1) 이슈 #357 핵심 재현: main.signal 기준 스키마 생략 TEMP 트리거 등록 후 동명 temp.signal을 뒤늦게 추가한 경우
+    //     재생성 시 temp.signal로 오재바인딩될 위험이 있으므로 백업·DDL 변경 전 Fail-Closed(409) 중단해야 한다.
+    const ambiguousPath = join(dir, 'ambiguous-signal.sqlite');
+    seedLegacyWithSignal(ambiguousPath);
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: ambiguousPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_sig AFTER INSERT ON signal
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('main:' || NEW.val);
+                END;
+                CREATE TEMP TABLE signal (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+
+    const ambBackups = readdirSync(dir).filter(
+      (f) => f.startsWith('ambiguous-signal.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+    );
+    assert.deepEqual(ambBackups, [], '모호한 TEMP 트리거 Fail-Closed 중단 시 백업 파일은 0개여야 한다');
+
+    const verifyUnchangedDb = new DatabaseSync(ambiguousPath, { readOnly: true });
+    try {
+      const schemaRow = verifyUnchangedDb
+        .prepare("SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = 'research_genomes'")
+        .get() as { sql: string };
+      assert.ok(
+        schemaRow.sql.includes('genome_id PRIMARY KEY'),
+        'Fail-Closed 중단 시 원본 레거시 research_genomes 스키마가 변경되지 않아야 한다',
+      );
+      const countRow = verifyUnchangedDb
+        .prepare('SELECT COUNT(*) AS cnt FROM main.research_genomes')
+        .get() as { cnt: number };
+      assert.equal(countRow.cnt, 1);
+    } finally {
+      verifyUnchangedDb.close();
+    }
+
+    // (2) 인용 식별자("on"/[Signal])·대소문자·주석(/* ON main.signal */)·UPDATE OF "on"·WHEN/BEGIN 리터럴이 섞인
+    //     복합 스키마 생략 TEMP 트리거도 오파싱 없이 정확히 모호성을 감지해 Fail-Closed(409) 차단해야 한다.
+    const quotedAmbiguousPath = join(dir, 'quoted-ambiguous-signal.sqlite');
+    seedLegacyWithSignal(quotedAmbiguousPath);
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: quotedAmbiguousPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER "on" AFTER UPDATE OF "on", val /* ON main.signal */ ON [Signal]
+                WHEN NEW.val <> 'ON main.signal'
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('ON main.signal:' || NEW.val);
+                END;
+                CREATE TEMP TABLE "SIGNAL" (id INTEGER PRIMARY KEY, "on" TEXT, val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+
+    // (3) 단일 스키마(main.signal만 존재, temp.signal 부재)의 스키마 생략 TEMP 트리거는 모호하지 않으므로
+    //     정상 마이그레이션·원본 SQL 바이트 일치·main.signal 발화 보존이 유지되어야 한다.
+    const singleSchemaPath = join(dir, 'single-schema-signal.sqlite');
+    seedLegacyWithSignal(singleSchemaPath);
+
+    let origSingleTempSql = '';
+    const singleStore = createResearchStoreForTesting(
+      {
+        researchDbPath: singleSchemaPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      },
+      {
+        configureDatabase(db) {
+          db.exec(`
+            CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+            CREATE TEMP TRIGGER tr_sig_unambiguous AFTER INSERT ON signal
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('main:' || NEW.val);
+            END;
+          `);
+          origSingleTempSql = String(
+            (
+              db
+                .prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'tr_sig_unambiguous'")
+                .get() as { sql: string }
+            ).sql,
+          );
+        },
+      },
+    );
+    try {
+      const db = (singleStore as unknown as { db: DatabaseSync }).db;
+      const postSql = String(
+        (
+          db
+            .prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'tr_sig_unambiguous'")
+            .get() as { sql: string }
+        ).sql,
+      );
+      assert.equal(postSql, origSingleTempSql);
+      db.exec("INSERT INTO main.signal (id, val) VALUES (1, 'alpha')");
+      const logs = (db.prepare('SELECT src FROM temp_log').all() as Array<{ src: string }>).map((r) => r.src);
+      assert.deepEqual(logs, ['main:alpha']);
+    } finally {
+      singleStore.close();
+    }
+
+    // (4) 스키마를 명시(ON main.signal)한 TEMP 트리거는 동명 temp.signal이 공존해도 모호하지 않으므로
+    //     정상 마이그레이션되고, main.signal INSERT에만 발화하며 temp.signal INSERT에는 발화하지 않아야 한다.
+    const qualifiedPath = join(dir, 'qualified-main-signal.sqlite');
+    seedLegacyWithSignal(qualifiedPath);
+
+    let origQualifiedTempSql = '';
+    const qualifiedStore = createResearchStoreForTesting(
+      {
+        researchDbPath: qualifiedPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      },
+      {
+        configureDatabase(db) {
+          db.exec(`
+            CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+            CREATE TEMP TRIGGER tr_sig_qualified AFTER INSERT ON main.signal
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('main:' || NEW.val);
+            END;
+            CREATE TEMP TABLE signal (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+          `);
+          origQualifiedTempSql = String(
+            (
+              db
+                .prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'tr_sig_qualified'")
+                .get() as { sql: string }
+            ).sql,
+          );
+        },
+      },
+    );
+    try {
+      const db = (qualifiedStore as unknown as { db: DatabaseSync }).db;
+      const postSql = String(
+        (
+          db
+            .prepare("SELECT sql FROM sqlite_temp_master WHERE type = 'trigger' AND name = 'tr_sig_qualified'")
+            .get() as { sql: string }
+        ).sql,
+      );
+      assert.equal(postSql, origQualifiedTempSql);
+      db.exec("INSERT INTO temp.signal (id, val) VALUES (1, 'from-temp')");
+      db.exec("INSERT INTO main.signal (id, val) VALUES (2, 'from-main')");
+      const logs = (db.prepare('SELECT src FROM temp_log').all() as Array<{ src: string }>).map((r) => r.src);
+      assert.deepEqual(logs, ['main:from-main']);
+    } finally {
+      qualifiedStore.close();
+    }
+
+    // (5) [C-M1] 빈 문자열 ATTACH 별칭("")의 동명 테이블에 스키마 생략 TEMP 트리거를 등록한 뒤
+    //     temp 동명 테이블을 추가하면 빈 별칭 누락 없이 충돌을 감지해 409 Fail-Closed(백업 0건·원본 무변이)해야 한다.
+    const emptyAliasDbPath = join(dir, 'empty-alias-main.sqlite');
+    const emptyAliasAuxPath = join(dir, 'empty-alias-aux.sqlite');
+    seedLegacyWithSignal(emptyAliasDbPath);
+    const eaAuxInit = new DatabaseSync(emptyAliasAuxPath);
+    eaAuxInit.exec('CREATE TABLE empty_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    eaAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: emptyAliasDbPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS ""').run(emptyAliasAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_empty_alias AFTER INSERT ON empty_sig
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('empty-alias:' || NEW.val);
+                END;
+                CREATE TEMP TABLE empty_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('empty-alias-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      '빈 ATTACH 별칭 충돌 중단 시 백업·스테이징 파일은 0건이어야 한다',
+    );
+    const verifyEmptyAliasDb = new DatabaseSync(emptyAliasDbPath, { readOnly: true });
+    try {
+      const ddl = (
+        verifyEmptyAliasDb
+          .prepare("SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = 'research_genomes'")
+          .get() as { sql: string }
+      ).sql;
+      assert.ok(ddl.includes('genome_id PRIMARY KEY'), '빈 별칭 충돌 중단 시 원본 스키마가 보존되어야 한다');
+    } finally {
+      verifyEmptyAliasDb.close();
+    }
+
+    // (6) [C-M2 ①] ATTACH DB에 스키마 생략 TEMP 트리거 등록 후 DETACH하여 고아 비발화 상태가 된 트리거는
+    //     main에 유일한 동명 테이블이 있더라도 EXPLAIN 실바인딩 검증으로 재활성화(0->1)를 409 Fail-Closed 차단해야 한다.
+    const detachUnqMainPath = join(dir, 'detach-unq-main.sqlite');
+    const detachUnqAuxPath = join(dir, 'detach-unq-aux.sqlite');
+    seedLegacyWithSignal(detachUnqMainPath);
+    const duAuxInit = new DatabaseSync(detachUnqAuxPath);
+    duAuxInit.exec('CREATE TABLE signal (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    duAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: detachUnqMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachUnqAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TABLE aux.only_aux_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_orphan_omitted AFTER INSERT ON only_aux_sig
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-omitted:' || NEW.val);
+                END;
+                DETACH DATABASE aux;
+                CREATE TABLE main.only_aux_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('detach-unq-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      'DETACH 스키마 생략 고아 트리거 차단 시 백업 파일은 0건이어야 한다',
+    );
+
+    // (7) [C-M2 ②] ATTACH DB에 스키마 명시(ON aux.sig) TEMP 트리거 등록 → DETACH → 동일 별칭 aux로 새 DB 재ATTACH 시
+    //     고아 트리거 재활성화(0->1)를 EXPLAIN 실바인딩 검증으로 409 Fail-Closed 차단해야 한다.
+    const detachQualMainPath = join(dir, 'detach-qual-main.sqlite');
+    const detachQualAux1Path = join(dir, 'detach-qual-aux1.sqlite');
+    const detachQualAux2Path = join(dir, 'detach-qual-aux2.sqlite');
+    seedLegacyWithSignal(detachQualMainPath);
+    for (const p of [detachQualAux1Path, detachQualAux2Path]) {
+      const aDb = new DatabaseSync(p);
+      aDb.exec('CREATE TABLE sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+      aDb.close();
+    }
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: detachQualMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachQualAux1Path);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_orphan_qual AFTER INSERT ON aux.sig
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-qual:' || NEW.val);
+                END;
+                DETACH DATABASE aux;
+              `);
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachQualAux2Path);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('detach-qual-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      'DETACH 후 재ATTACH 고아 트리거 차단 시 백업 파일은 0건이어야 한다',
+    );
+
+    // (8) [C-M2 ③] main에 동명 영속 트리거(main.dup)가 살아있고 temp.dup가 DETACH 고아인 경우에도
+    //     EXPLAIN 직계 트리거 개수(1 < 기대 2)로 고아 temp.dup를 정확히 적발해 409 Fail-Closed 차단해야 한다.
+    const detachSameNameMainPath = join(dir, 'detach-samename-main.sqlite');
+    const detachSameNameAuxPath = join(dir, 'detach-samename-aux.sqlite');
+    seedLegacyWithSignal(detachSameNameMainPath);
+    const dsnAux = new DatabaseSync(detachSameNameAuxPath);
+    dsnAux.exec('CREATE TABLE sig_dup (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    dsnAux.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: detachSameNameMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(detachSameNameAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER dup AFTER INSERT ON sig_dup
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-dup:' || NEW.val);
+                END;
+                DETACH DATABASE aux;
+                CREATE TABLE main.sig_dup (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                CREATE TABLE main.sig_dup_audit (val TEXT NOT NULL);
+                CREATE TRIGGER main.dup AFTER INSERT ON sig_dup
+                BEGIN
+                  INSERT INTO sig_dup_audit (val) VALUES (NEW.val);
+                END;
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+
+    // (9) [C-M1/C-M2 정상 보존] 살아있는 main·temp·ATTACH(aux 및 빈 별칭 "") TEMP 트리거(INSERT·UPDATE OF·DELETE·INSTEAD OF 뷰)는
+    //     EXPLAIN 검증을 통과해 정상 마이그레이션되고 원본 발화 대상이 100% 유지되어야 한다.
+    const liveAllMainPath = join(dir, 'live-all-main.sqlite');
+    const liveAllAuxPath = join(dir, 'live-all-aux.sqlite');
+    const liveAllEmptyAliasPath = join(dir, 'live-all-empty-alias.sqlite');
+    seedLegacyWithSignal(liveAllMainPath);
+    const liveAuxInit = new DatabaseSync(liveAllAuxPath);
+    liveAuxInit.exec('CREATE TABLE aux_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    liveAuxInit.close();
+    const liveEaInit = new DatabaseSync(liveAllEmptyAliasPath);
+    liveEaInit.exec('CREATE TABLE ea_sig (id INTEGER PRIMARY KEY, val TEXT NOT NULL)');
+    liveEaInit.close();
+
+    const liveStore = createResearchStoreForTesting(
+      {
+        researchDbPath: liveAllMainPath,
+        workspaceDbPath: wsPath,
+        seedsDir: emptySeedsDir,
+      },
+      {
+        configureDatabase(db) {
+          db.prepare('ATTACH DATABASE ? AS aux').run(liveAllAuxPath);
+          db.prepare('ATTACH DATABASE ? AS ""').run(liveAllEmptyAliasPath);
+          db.exec(`
+            CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+            CREATE TEMP TABLE temp_only (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+            CREATE TABLE main.rowid_tbl (val TEXT NOT NULL);
+            CREATE VIEW main.v_sig AS SELECT id, val FROM main.signal;
+
+            CREATE TEMP TRIGGER tr_live_main_upd AFTER UPDATE OF val ON main.signal
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('main-upd:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_rowid_upd AFTER UPDATE OF rowid ON main.rowid_tbl
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('rowid-upd:' || NEW.rowid);
+            END;
+            CREATE TEMP TRIGGER tr_live_under_rowid_upd AFTER UPDATE OF _rowid_ ON main.rowid_tbl
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('under-rowid-upd:' || NEW._rowid_);
+            END;
+            CREATE TEMP TRIGGER tr_live_oid_upd AFTER UPDATE OF oid ON main.rowid_tbl
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('oid-upd:' || NEW.oid);
+            END;
+            CREATE TEMP TRIGGER tr_live_temp_del BEFORE DELETE ON temp.temp_only
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('temp-del:' || OLD.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_aux_ins AFTER INSERT ON aux.aux_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('aux-ins:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_ea_ins AFTER INSERT ON "".ea_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('ea-ins:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_view_ins INSTEAD OF INSERT ON main.v_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('view-ins:' || NEW.val);
+            END;
+            CREATE TEMP TRIGGER tr_live_view_upd INSTEAD OF UPDATE OF val ON main.v_sig
+            BEGIN
+              INSERT INTO temp_log (src) VALUES ('view-upd:' || NEW.val);
+            END;
+          `);
+        },
+      },
+    );
+    try {
+      const db = (liveStore as unknown as { db: DatabaseSync }).db;
+      db.exec("INSERT INTO main.signal (id, val) VALUES (1, 'v0')");
+      db.exec("UPDATE main.signal SET val = 'v1' WHERE id = 1");
+      db.exec("INSERT INTO main.rowid_tbl (rowid, val) VALUES (1, 'r0')");
+      db.exec('UPDATE main.rowid_tbl SET rowid = 10 WHERE rowid = 1');
+      db.exec('UPDATE main.rowid_tbl SET _rowid_ = 11 WHERE rowid = 10');
+      db.exec('UPDATE main.rowid_tbl SET oid = 12 WHERE rowid = 11');
+      db.exec("INSERT INTO temp.temp_only (id, val) VALUES (1, 't1')");
+      db.exec('DELETE FROM temp.temp_only WHERE id = 1');
+      db.exec("INSERT INTO aux.aux_sig (id, val) VALUES (1, 'a1')");
+      db.exec(`INSERT INTO "".ea_sig (id, val) VALUES (1, 'e1')`);
+      db.exec("INSERT INTO main.v_sig (id, val) VALUES (2, 'vw1')");
+      db.exec("UPDATE main.v_sig SET val = 'vw2' WHERE id = 1");
+      const logs = (db.prepare('SELECT src FROM temp_log').all() as Array<{ src: string }>).map((r) => r.src);
+      assert.deepEqual(logs, [
+        'main-upd:v1',
+        'rowid-upd:10',
+        'under-rowid-upd:11',
+        'oid-upd:12',
+        'temp-del:t1',
+        'aux-ins:a1',
+        'ea-ins:e1',
+        'view-ins:vw1',
+        'view-upd:vw2',
+      ]);
+    } finally {
+      liveStore.close();
+    }
+
+    // (10) [R3 Major] recursive_triggers=ON + UNIQUE ON CONFLICT REPLACE 2개 테이블의 부수 DELETE 연쇄 트리거가
+    //      DETACH 고아 TEMP 트리거와 동명이어도 OR ABORT 프로브로 부수 DELETE를 배제해 409 Fail-Closed 차단해야 한다.
+    const conflictMainPath = join(dir, 'conflict-replace-main.sqlite');
+    const conflictAuxPath = join(dir, 'conflict-replace-aux.sqlite');
+    seedLegacyWithSignal(conflictMainPath);
+    const conflictAuxInit = new DatabaseSync(conflictAuxPath);
+    conflictAuxInit.exec(
+      'CREATE TABLE u2 (a INT UNIQUE ON CONFLICT REPLACE, b INT UNIQUE ON CONFLICT REPLACE)',
+    );
+    conflictAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: conflictMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.exec('PRAGMA recursive_triggers = ON');
+              db.prepare('ATTACH DATABASE ? AS aux').run(conflictAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_chain_spoof AFTER INSERT ON u2
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-spoof:' || COALESCE(NEW.a, 0));
+                END;
+                DETACH DATABASE aux;
+
+                CREATE TABLE main.u2 (
+                  a INT UNIQUE ON CONFLICT REPLACE,
+                  b INT UNIQUE ON CONFLICT REPLACE
+                );
+                CREATE TABLE main.c2 (x INT);
+                CREATE TABLE main.c2_audit (x INT);
+                CREATE TRIGGER main.u2_del AFTER DELETE ON u2
+                BEGIN
+                  INSERT INTO c2 VALUES (OLD.a);
+                END;
+                CREATE TRIGGER main.tr_chain_spoof AFTER INSERT ON c2
+                BEGIN
+                  INSERT INTO c2_audit VALUES (NEW.x);
+                END;
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
+    assert.deepEqual(
+      readdirSync(dir).filter(
+        (f) => f.startsWith('conflict-replace-main.sqlite') && (f.includes('.bak') || f.includes('.stage-')),
+      ),
+      [],
+      'ON CONFLICT REPLACE 연쇄 오인 차단 시 백업 파일은 0건이어야 한다',
+    );
+
+    // (11) [R3 Minor 1] DETACH 고아 UPDATE OF rowid TEMP 트리거도 409 Fail-Closed 차단해야 한다.
+    const rowidOrphanMainPath = join(dir, 'rowid-orphan-main.sqlite');
+    const rowidOrphanAuxPath = join(dir, 'rowid-orphan-aux.sqlite');
+    seedLegacyWithSignal(rowidOrphanMainPath);
+    const rowidAuxInit = new DatabaseSync(rowidOrphanAuxPath);
+    rowidAuxInit.exec('CREATE TABLE rt_orphan (val TEXT NOT NULL)');
+    rowidAuxInit.close();
+
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: rowidOrphanMainPath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+          },
+          {
+            configureDatabase(db) {
+              db.prepare('ATTACH DATABASE ? AS aux').run(rowidOrphanAuxPath);
+              db.exec(`
+                CREATE TEMP TABLE temp_log (src TEXT NOT NULL);
+                CREATE TEMP TRIGGER tr_rowid_orphan AFTER UPDATE OF rowid ON rt_orphan
+                BEGIN
+                  INSERT INTO temp_log (src) VALUES ('orphan-rowid:' || NEW.rowid);
+                END;
+                DETACH DATABASE aux;
+                CREATE TABLE main.rt_orphan (val TEXT NOT NULL);
+              `);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

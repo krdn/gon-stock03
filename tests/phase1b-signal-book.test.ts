@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import {
   alignPortfolioLegsByDate,
   allocateSignalBookBudgets,
@@ -168,12 +168,12 @@ function makeConnection(
   };
 }
 
-function withTempStore(fn: (store: Store, dir: string) => Promise<void> | void) {
-  return async () => {
+function withTempStore(fn: (store: Store, dir: string, t: TestContext) => Promise<void> | void) {
+  return async (t: TestContext) => {
     const dir = mkdtempSync(join(tmpdir(), 'phase1b-signal-book-'));
     const store = new Store(join(dir, 'workspace.sqlite'));
     try {
-      await fn(store, dir);
+      await fn(store, dir, t);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -573,7 +573,7 @@ test('1-2a. matchesDisclosureItem: 2글자 일반명사·동명 우선주·타�
 
 test(
   '1-2b. OpenDART stockCode 채움 및 buildAutopilotSignalBook·buildMorning 위험공시 오탐 제거 통합 검증',
-  withTempStore(async (store) => {
+  withTempStore(async (store, _dir, t) => {
     // OpenDART collectNews가 stockCode를 채우는지 검증
     const cutoff = Date.parse('2026-12-02T23:50:00Z');
     const dartCollected = await collectNews(
@@ -646,7 +646,9 @@ test(
     assert.equal(book.candidates.find((c) => c.code === '005935')?.vetoed, true);
 
     // buildMorning 경로에서도 동일하게 오탐 0건 · 진양성(삼성전자우)만 매수 보류
-    // (store.saveMorningScanSymbol은 현재 시각(2026-12-05)을 recordedAt으로 저장하므로 cutoff는 이후 영업일인 2026-12-07 08:40 KST 사용)
+    // (store.saveMorningScanSymbol의 checked_at 기록 시각을 2026-12-07 08:30 KST로 고정해 실행 시계와 무관하게 cutoff 08:40 KST 이하 유지)
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-07T08:30:00+09:00') });
+    t.after(() => t.mock.timers.reset());
     for (const code of ['001680', '005930', '005935', '005380']) {
       store.saveMorningScanSymbol(code, '20261204', 'cal-v1', 'passed', makeKrxTradingBars(code, '20261204', 60));
     }
