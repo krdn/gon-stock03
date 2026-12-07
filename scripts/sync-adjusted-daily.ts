@@ -6,7 +6,7 @@
  * - 로컬 백엔드 일봉 수집·동기화 조회·데이터셋 조회 화이트리스트 경로만 호출하며 주문·매매 경로를 일절 호출하지 않는다.
  * - Node 24 네이티브 erasable TypeScript 및 `npx tsx` 양쪽 실행을 지원한다.
  * - 허용 Node 내장 모듈: `node:crypto`, `node:fs`, `node:fs/promises`, `node:net`(`createServer` 로컬 소켓 뮤텍스 전용), `node:path`, `node:url`.
- * - 허용 저장소 내부 유틸: `../shared/krx-calendar.ts`, `../shared/market-data.ts` (`server/*` 값·타입 import 0건).
+ * - 허용 저장소 내부 유틸: `../shared/krx-calendar.ts`, `../shared/market-data.ts`, `../shared/quant/corporate-actions.ts`(타입 전용 `import type` 참조; `server/*` 값·타입 import 0건).
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
@@ -94,6 +94,46 @@ const ALLOWED_CA_EVENT_TYPES: ReadonlySet<string> = new Set([
   'cash_dividend',
 ]);
 const ALLOWED_CA_SOURCE_KINDS: ReadonlySet<string> = new Set(['dart', 'kind', 'ksd', 'manual']);
+const ALLOWED_EVENTS_FILE_ROOT_KEYS: ReadonlySet<string> = new Set([
+  'events',
+  'coverage',
+  'crossCheck',
+  'cross_check',
+  'status',
+  'ruleVersion',
+  'rule_version',
+]);
+const ALLOWED_EVENTS_FILE_EVENT_KEYS: ReadonlySet<string> = new Set([
+  'eventId',
+  'event_id',
+  'code',
+  'eventType',
+  'event_type',
+  'announceDate',
+  'announce_date',
+  'exDate',
+  'ex_date',
+  'ratioNum',
+  'ratio_num',
+  'ratioDen',
+  'ratio_den',
+  'exBasePrice',
+  'ex_base_price',
+  'prevCloseRef',
+  'prev_close_ref',
+  'cashAmount',
+  'cash_amount',
+  'sourceKind',
+  'source_kind',
+  'sourceUrl',
+  'source_url',
+  'sourceDocSha256',
+  'source_doc_sha256',
+  'ruleVersion',
+  'rule_version',
+  'supersedesEventId',
+  'supersedes_event_id',
+]);
 const CA_SIX_DIGIT_CODE_RE = /^\d{6}$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SHA256_LOWER_HEX_RE = /^[0-9a-f]{64}$/;
@@ -158,7 +198,7 @@ export const SYNC_ADJUSTED_DAILY_HELP_TEXT = [
   '',
   '옵션:',
   `  --base-url <url>                  로컬 백엔드 URL (기본: ${DEFAULT_BASE_URL}, 루프백 http: 포트 ${DEFAULT_BACKEND_PORT}~65535만 허용)`,
-  `  --codes <csv>                     수집 종목 6자리 영숫자 CSV (기본: ${DEFAULT_SYNC_CODES.join(',')}, 069500 항상 선행)`,
+  `  --codes <csv>                     수집 종목 6자리 영숫자 CSV (기본: ${DEFAULT_SYNC_CODES.join(',')}, 069500 항상 선행; --adjustment both 시 6자리 숫자만 허용)`,
   '  --adjustment <adjusted|raw|both>  수집 주가 구분 (기본: adjusted, raw: 원주가 단독, both: 수정주가·원주가 동반 수집 + 읽기 전용 교차검증)',
   '  --events-file <path>              --adjustment both 전용 독립 공시 이벤트 JSON 파일 (<cwd> 하위 정규 .json, 순환 유도 금지·읽기 전용)',
   `  --cross-check-tolerance <num>     --adjustment both 교차검증 허용 상대오차 (기본: ${DEFAULT_CROSS_CHECK_TOLERANCE}, 범위 (0, ${MAX_CROSS_CHECK_TOLERANCE}])`,
@@ -265,12 +305,26 @@ export interface SyncDailySymbolCrossCheckSummary extends CorporateActionSymbolC
   missingAdjustedDates: string[];
 }
 
+/** 부분 수집 실패로 교차검증 대상에서 제외된 종목 정보. */
+export interface SyncDailyIncompleteCollectionSymbol {
+  code: string;
+  missingAdjustments: SingleDailyAdjustment[];
+}
+
+/** 교차검증 미통과 구조화 사유(수집 실패와 정상 데이터 간 불일치를 명확히 구분). */
+export type SyncDailyCrossCheckFailureReason =
+  | 'COLLECTION_INCOMPLETE'
+  | 'PRICE_OR_DATE_MISMATCH'
+  | 'BOTH';
+
 /** 동반 수집 읽기 전용 교차검증 리포트(순환 유도 0건 · 원장 자동 수정 금지). */
 export interface SyncDailyCrossCheckReport extends Omit<CorporateActionCrossCheckReport, 'symbolSummaries'> {
   eventsSource: 'empty_baseline' | 'events_file';
   eventsFile: string | null;
   eventsCount: number;
   totalUnmatchedDates: number;
+  skippedIncompleteSymbols: SyncDailyIncompleteCollectionSymbol[];
+  failureReason: SyncDailyCrossCheckFailureReason | null;
   symbolSummaries: SyncDailySymbolCrossCheckSummary[];
 }
 
@@ -1124,6 +1178,44 @@ function positiveBigIntFractionToNumber(num: bigint, den: bigint): number {
   return value;
 }
 
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertAllowedEventsFileKeys(
+  obj: Record<string, unknown>,
+  allowedKeys: ReadonlySet<string>,
+  ctx: string,
+): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (!allowedKeys.has(key)) {
+      const safeKeyLabel = containsForbiddenSecretPattern(key) ? '[redacted]' : key;
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        `${ctx}에 허용되지 않은 키('${safeKeyLabel}')가 포함되어 있습니다.`,
+        EX_USAGE,
+      );
+    }
+  }
+}
+
+function assertCorporateActionSixDigitCodes(
+  codes: readonly string[],
+  contextLabel: string,
+): void {
+  for (const code of codes) {
+    if (!CA_SIX_DIGIT_CODE_RE.test(code)) {
+      throw new SyncDailyCliError(
+        'INVALID_CORPORATE_ACTION_CODE',
+        `${contextLabel} 종목코드('${code}')는 기업행위 원장 스키마와 일치하는 6자리 숫자여야 합니다.`,
+        EX_USAGE,
+      );
+    }
+  }
+}
+
 function pickDualField(
   obj: Record<string, unknown>,
   camelKey: string,
@@ -1172,6 +1264,26 @@ function resolveActiveCrossCheckEvents(
       throw new SyncDailyCliError(
         'INVALID_EVENTS_FILE',
         `이벤트('${ev.eventId}') announceDate(${ev.announceDate})는 exDate(${ev.exDate}) 이전이거나 같아야 합니다.`,
+      );
+    }
+    const exDow = new Date(`${ev.exDate}T00:00:00Z`).getUTCDay();
+    if (exDow === 0 || exDow === 6) {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        `이벤트('${ev.eventId}') exDate(${ev.exDate})는 주말일 수 없습니다.`,
+      );
+    }
+    const exYear = Number(ev.exDate.slice(0, 4));
+    if (!isHistoricalCalendarYearCovered(exYear)) {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        `이벤트('${ev.eventId}') exDate(${ev.exDate})는 공식 KRX 거래일 스냅샷 범위(${KRX_HISTORICAL_MIN_YEAR}~${KRX_HISTORICAL_MAX_YEAR}) 밖의 미검증 연도입니다.`,
+      );
+    }
+    if (!isKrxHistoricalTradingDay(ev.exDate)) {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        `이벤트('${ev.eventId}') exDate(${ev.exDate})는 공식 KRX 거래일 스냅샷 기준 휴장일입니다.`,
       );
     }
     if (!Number.isSafeInteger(ev.ratioNum) || ev.ratioNum <= 0 || !Number.isSafeInteger(ev.ratioDen) || ev.ratioDen <= 0) {
@@ -1344,15 +1456,29 @@ export async function loadIndependentCorporateActionEvents(
     );
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!isPlainJsonObject(parsed)) {
     throw new SyncDailyCliError('INVALID_EVENTS_FILE', '--events-file 최상위 구조는 JSON 객체여야 합니다.', EX_USAGE);
   }
-  const root = parsed as Record<string, unknown>;
+  const root = parsed;
+  assertAllowedEventsFileKeys(root, ALLOWED_EVENTS_FILE_ROOT_KEYS, 'events-file');
+  pickDualField(root, 'crossCheck', 'cross_check', 'events-file');
   const ruleVerDual = pickDualField(root, 'ruleVersion', 'rule_version', 'events-file');
-  const topRuleVersion =
-    ruleVerDual.present && ruleVerDual.value !== undefined
-      ? String(ruleVerDual.value)
-      : SYNC_CROSS_CHECK_RULE_VERSION;
+  let topRuleVersion = SYNC_CROSS_CHECK_RULE_VERSION;
+  if (ruleVerDual.present && ruleVerDual.value !== undefined) {
+    if (
+      typeof ruleVerDual.value !== 'string' ||
+      !SAFE_RULE_VERSION_RE.test(ruleVerDual.value) ||
+      FORBIDDEN_EVENT_ID_CHARS_RE.test(ruleVerDual.value) ||
+      containsForbiddenSecretPattern(ruleVerDual.value)
+    ) {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        'events-file 최상위 ruleVersion 형식이 올바르지 않습니다.',
+        EX_USAGE,
+      );
+    }
+    topRuleVersion = ruleVerDual.value;
+  }
 
   const rawEvents = root.events;
   if (!Array.isArray(rawEvents)) {
@@ -1370,10 +1496,11 @@ export async function loadIndependentCorporateActionEvents(
   for (let i = 0; i < rawEvents.length; i += 1) {
     const item = rawEvents[i];
     const ctx = `events[${i}]`;
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    if (!isPlainJsonObject(item)) {
       throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${ctx}는 JSON 객체여야 합니다.`, EX_USAGE);
     }
-    const obj = item as Record<string, unknown>;
+    const obj = item;
+    assertAllowedEventsFileKeys(obj, ALLOWED_EVENTS_FILE_EVENT_KEYS, ctx);
     const code = typeof obj.code === 'string' ? obj.code : '';
     const eventTypeDual = pickDualField(obj, 'eventType', 'event_type', ctx);
     const announceDual = pickDualField(obj, 'announceDate', 'announce_date', ctx);
@@ -1499,6 +1626,7 @@ export function crossCheckDailyBars(input: CrossCheckDailyBarsInput): SyncDailyC
 
   for (const entry of sortedSeries) {
     const code = entry.code.trim().toUpperCase();
+    assertCorporateActionSixDigitCodes([code], 'crossCheckDailyBars');
     const adjByDate = new Map<string, DailyPrice>();
     const rawByDate = new Map<string, DailyPrice>();
 
@@ -1633,6 +1761,12 @@ export function crossCheckDailyBars(input: CrossCheckDailyBarsInput): SyncDailyC
     });
   }
 
+  const passed =
+    totalCheckedDays > 0 &&
+    totalMismatchDays === 0 &&
+    totalUnmatchedDates === 0 &&
+    symbolSummaries.every((s) => s.passed);
+
   return {
     ruleVersion: SYNC_CROSS_CHECK_RULE_VERSION,
     asOf: asOfIso,
@@ -1640,14 +1774,12 @@ export function crossCheckDailyBars(input: CrossCheckDailyBarsInput): SyncDailyC
     eventsSource: input.eventsFile ? 'events_file' : 'empty_baseline',
     eventsFile: input.eventsFile ?? null,
     eventsCount: events.length,
-    passed:
-      totalCheckedDays > 0 &&
-      totalMismatchDays === 0 &&
-      totalUnmatchedDates === 0 &&
-      symbolSummaries.every((s) => s.passed),
+    passed,
     totalCheckedDays,
     totalMismatchDays,
     totalUnmatchedDates,
+    skippedIncompleteSymbols: [],
+    failureReason: passed ? null : 'PRICE_OR_DATE_MISMATCH',
     symbolSummaries,
     mismatchCandidates,
   };
@@ -1665,6 +1797,7 @@ export function buildExportedCrossCheckPayload(
 
   for (const entry of sortedSeries) {
     const code = entry.code.trim().toUpperCase();
+    assertCorporateActionSixDigitCodes([code], 'buildExportedCrossCheckPayload');
     const adjByDate = new Map<string, DailyPrice>();
     for (const bar of entry.adjustedBars) {
       adjByDate.set(normalizeDateToIso(bar.date, `${code}.adjustedBars.date`), bar);
@@ -1978,6 +2111,9 @@ export function parseSyncDailyArgs(
 
   const baseUrl = validateLoopbackDailyBaseUrl(baseUrlRaw);
   const codes = parseAndNormalizeCodes(codesRaw);
+  if (adjustment === 'both') {
+    assertCorporateActionSixDigitCodes(codes, '--adjustment both');
+  }
   const eventsFile = eventsFileRaw !== null ? assertSafeEventsFilePath(eventsFileRaw, cwd) : null;
   const crossCheckOutPath =
     crossCheckOutRaw !== null ? assertSafeCrossCheckOutPath(crossCheckOutRaw, cwd) : null;
@@ -2665,12 +2801,15 @@ async function collectSingleSymbol(
   const finalRun = detailRes.data.run ?? run;
   const bars = Array.isArray(detailRes.data.bars) ? detailRes.data.bars : [];
   const returnedAdjustment = finalRun?.adjustment;
-  if (returnedAdjustment !== undefined && returnedAdjustment !== params.adjustment) {
+  if (returnedAdjustment !== params.adjustment) {
     return {
       run: finalRun,
       bars: [],
-      pages: finalRun.status?.pages ?? stepCount,
-      error: `서버 응답 조정구분(${String(returnedAdjustment)})이 요청(${params.adjustment})과 일치하지 않습니다.`,
+      pages: finalRun?.status?.pages ?? stepCount,
+      error:
+        returnedAdjustment === undefined
+          ? `서버 응답에 조정구분(run.adjustment)이 누락되었습니다(요청: ${params.adjustment}).`
+          : `서버 응답 조정구분(${String(returnedAdjustment)})이 요청(${params.adjustment})과 일치하지 않습니다.`,
     };
   }
   return {
@@ -2691,6 +2830,9 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
   const baseUrl = validateLoopbackDailyBaseUrl(opts.baseUrl);
   const codes = parseAndNormalizeCodes(opts.codes.join(','));
   const adjustment = parseSyncAdjustment(opts.adjustment ?? 'adjusted');
+  if (adjustment === 'both') {
+    assertCorporateActionSixDigitCodes(codes, '--adjustment both');
+  }
   const crossCheckTolerance = opts.crossCheckTolerance ?? DEFAULT_CROSS_CHECK_TOLERANCE;
   if (
     !Number.isFinite(crossCheckTolerance) ||
@@ -3125,31 +3267,67 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
 
     // 7) --adjustment both 전용 읽기 전용 교차검증(순환 유도 0건 · 원장 자동 수정 금지)
     if (adjustment === 'both') {
-      const seriesInput: CrossCheckDailyBarsSeriesInput[] = codes.map((code) => {
+      const completeSeriesInput: CrossCheckDailyBarsSeriesInput[] = [];
+      const skippedIncompleteSymbols: SyncDailyIncompleteCollectionSymbol[] = [];
+      for (const code of codes) {
         const pair = collectedBarsByCode.get(code);
-        return {
-          code,
-          adjustedBars: pair?.adjusted ?? [],
-          rawBars: pair?.raw ?? [],
-        };
-      });
-      crossCheck = crossCheckDailyBars({
+        const adjBars = pair?.adjusted;
+        const rawBars = pair?.raw;
+        const missingAdjustments: SingleDailyAdjustment[] = [];
+        if (!adjBars) missingAdjustments.push('adjusted');
+        if (!rawBars) missingAdjustments.push('raw');
+        if (missingAdjustments.length > 0 || !adjBars || !rawBars) {
+          skippedIncompleteSymbols.push({ code, missingAdjustments });
+        } else {
+          completeSeriesInput.push({
+            code,
+            adjustedBars: adjBars,
+            rawBars,
+          });
+        }
+      }
+      const baseCrossCheck = crossCheckDailyBars({
         asOf: opts.to,
         tolerance: crossCheckTolerance,
         events: loadedEvents,
         eventsFile,
-        series: seriesInput,
+        series: completeSeriesInput,
       });
+      const hasCollectionIncomplete = skippedIncompleteSymbols.length > 0;
+      const hasDataMismatch = !baseCrossCheck.passed;
+      const failureReason: SyncDailyCrossCheckFailureReason | null =
+        hasCollectionIncomplete && hasDataMismatch
+          ? 'BOTH'
+          : hasCollectionIncomplete
+            ? 'COLLECTION_INCOMPLETE'
+            : hasDataMismatch
+              ? 'PRICE_OR_DATE_MISMATCH'
+              : null;
+      crossCheck = {
+        ...baseCrossCheck,
+        passed: baseCrossCheck.passed && !hasCollectionIncomplete,
+        skippedIncompleteSymbols,
+        failureReason,
+      };
       if (crossCheckOutTarget !== null) {
         if (allSymbolsPassed) {
-          const exported = buildExportedCrossCheckPayload(opts.to, crossCheckTolerance, seriesInput);
+          const exported = buildExportedCrossCheckPayload(opts.to, crossCheckTolerance, completeSeriesInput);
           await writeCrossCheckPayloadAtomic(crossCheckOutTarget, exported);
           writtenCrossCheckOutPath = crossCheckOutTarget;
         } else {
           notes.push('일부 종목 수집 실패로 불완전한 --cross-check-out 파일을 기록하지 않았습니다.');
         }
       }
-      if (!crossCheck.passed) {
+      if (hasCollectionIncomplete) {
+        const skippedDesc = skippedIncompleteSymbols
+          .map((item) => `${item.code}(${item.missingAdjustments.join('+')})`)
+          .join(', ');
+        notes.push(
+          `부분 수집 실패로 교차검증 대상에서 제외된 종목 ${skippedIncompleteSymbols.length}건(${skippedDesc}): ` +
+            '정상 데이터 간 공시 불일치가 아닌 일봉 수집 실패이므로 해당 종목을 재수집한 뒤 교차검증을 재실행하세요.',
+        );
+      }
+      if (hasDataMismatch) {
         notes.push(
           `교차검증 불일치 후보 ${crossCheck.totalMismatchDays}건(미대응 거래일 ${crossCheck.totalUnmatchedDates}건) 탐지: ` +
             '원장을 자동 수정하지 않았습니다. DART/KRX KIND 공시 원문을 대조해 scripts/import-corporate-actions.ts로 독립 원장을 큐레이션하세요.',
@@ -3215,9 +3393,17 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
     }
 
     const scopeLabel = adjustment === 'both' ? '수정주가·원주가 동반' : '수정주가';
+    const crossCheckStateLabel =
+      crossCheck === null
+        ? null
+        : crossCheck.passed
+          ? 'passed'
+          : crossCheck.failureReason === 'COLLECTION_INCOMPLETE'
+            ? 'incomplete'
+            : 'mismatch';
     const crossCheckSuffix =
       crossCheck !== null
-        ? `, crossCheck=${crossCheck.passed ? 'passed' : 'mismatch'}(checked=${crossCheck.totalCheckedDays}, mismatch=${crossCheck.totalMismatchDays})`
+        ? `, crossCheck=${crossCheckStateLabel}(checked=${crossCheck.totalCheckedDays}, mismatch=${crossCheck.totalMismatchDays}${crossCheck.skippedIncompleteSymbols.length > 0 ? `, skipped=${crossCheck.skippedIncompleteSymbols.length}` : ''})`
         : '';
 
     if (isStandardPromotionScope) {
@@ -3307,12 +3493,13 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
           ? err.code
           : 'SYNC_DAILY_RUNTIME_ERROR';
     const errMsg = err instanceof Error ? err.message : String(err);
+    const exitCode = err instanceof SyncDailyCliError ? err.exitCode : EX_FAIL;
     return buildReport({
       status: 'FAILED',
       detail: `장기 수정주가 수집 실행 오류(${errCode}): ${errMsg}`,
       errorCode: errCode,
       errorMessage: errMsg,
-      exitCode: EX_FAIL,
+      exitCode,
     });
   } finally {
     if (autopilotLock) {
@@ -3343,7 +3530,7 @@ async function runCliMain(argv: readonly string[]): Promise<void> {
           ? `${report.observedBefore.datasetKind}(${report.observedBefore.tradingDays}일/${report.observedBefore.assetCount}종목)`
           : 'none';
       const ccSummary = report.crossCheck
-        ? ` crossCheck=${report.crossCheck.passed ? 'passed' : 'mismatch'}(checked=${report.crossCheck.totalCheckedDays},mismatch=${report.crossCheck.totalMismatchDays})`
+        ? ` crossCheck=${report.crossCheck.passed ? 'passed' : report.crossCheck.failureReason === 'COLLECTION_INCOMPLETE' ? 'incomplete' : 'mismatch'}(checked=${report.crossCheck.totalCheckedDays},mismatch=${report.crossCheck.totalMismatchDays})`
         : '';
       process.stdout.write(
         `[sync-adjusted-daily] status=${report.status} adjustment=${report.adjustment} range=${report.from}..${report.to} ` +
