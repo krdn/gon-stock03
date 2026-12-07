@@ -14,6 +14,7 @@ import { once } from 'node:events';
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -54,6 +55,7 @@ import {
   createResearchMount,
   type ResearchMountOptions,
 } from '../server/research/routes.ts';
+import { ResearchHttpError } from '../server/research/types.ts';
 import type { AblationReport } from '../shared/quant/types.ts';
 import { Store } from '../server/store.ts';
 import { runPairedAblation } from '../shared/quant/bootstrap.ts';
@@ -3353,6 +3355,549 @@ test('23. [#358 단일 연결 통합] store.close() 직접 호출 시 백오프 
     } catch {
       // 이미 닫힘
     }
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('24. [#377 Minor-A] 파일 DB 생성자 captureDbFileIdentity null 레이스 fail-closed(핸들 누수 0) · dbIdentity null 우회 차단 · 신규/메모리 DB 정상 기동', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-377-minor-a-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const freshPath = join(dir, 'nested', 'fresh-research.sqlite');
+  const unlinkRacePath = join(dir, 'unlink-race.sqlite');
+  const symlinkRacePath = join(dir, 'symlink-race.sqlite');
+  const symlinkTargetPath = join(dir, 'symlink-target.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  let freshStore: ResearchStore | null = null;
+  let memStore: ResearchStore | null = null;
+  try {
+    // 1) 아직 디스크에 없는 정상 신규 파일 DB 기동 및 dev/ino 캡처 유지
+    assert.equal(existsSync(freshPath), false);
+    freshStore = new ResearchStore({
+      researchDbPath: freshPath,
+      workspaceDbPath: wsPath,
+    });
+    const freshStat = statSync(freshPath);
+    const freshIdentity = freshStore.getDbFileIdentity();
+    assert.ok(freshIdentity !== null, '신규 파일 DB는 초기화 후 기준 식별자를 가져야 합니다.');
+    assert.equal(freshIdentity.absPath, resolve(freshPath));
+    assert.equal(freshIdentity.dev, freshStat.dev);
+    assert.equal(freshIdentity.ino, freshStat.ino);
+
+    const freshCas = await freshStore.saveGenomeAblationAtomicCas({
+      genomeId: DEFAULT_BASELINE_GENOME_ID,
+      ablation: { seed: 'minor-a-fresh-ok', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
+    });
+    assert.equal(freshCas.persisted, true);
+
+    // 2) :memory: 인메모리 DB는 dbIdentity === null로 정상 기동·저장 유지
+    memStore = new ResearchStore({
+      researchDbPath: ':memory:',
+      workspaceDbPath: wsPath,
+    });
+    assert.equal(memStore.getDbFileIdentity(), null);
+    const memCas = await memStore.saveGenomeAblationAtomicCas({
+      genomeId: DEFAULT_BASELINE_GENOME_ID,
+      ablation: { seed: 'minor-a-memory-ok', arms: { U: {}, H: {}, E: {} } } as unknown as AblationReport,
+    });
+    assert.equal(memCas.persisted, true);
+
+    // 3) 생성자 중 unlink 레이스 -> DB_IDENTITY_MISMATCH fail-closed + 열린 DatabaseSync 핸들 즉시 close()
+    //    (initSchema WAL 전환 직후 recoverInterruptedRunsOnBoot의 now() 콜백에서 unlink하여 captureDbFileIdentity(null) 경로를 정확히 도달)
+    let leakedUnlinkDb: DatabaseSync | null = null;
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: unlinkRacePath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+            now: () => {
+              if (existsSync(unlinkRacePath)) {
+                unlinkSync(unlinkRacePath);
+              }
+              return Date.now();
+            },
+          },
+          {
+            configureDatabase: (db) => {
+              leakedUnlinkDb = db;
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'DB_IDENTITY_MISMATCH',
+    );
+    assert.ok(leakedUnlinkDb !== null, 'configureDatabase 훅에서 DatabaseSync 핸들이 캡처되어야 합니다.');
+    assert.throws(
+      () => (leakedUnlinkDb as DatabaseSync).prepare('SELECT 1').get(),
+      '생성자 fail-closed 거부 시 열린 DatabaseSync 핸들이 누수 없이 닫혀야 합니다.',
+    );
+
+    // 4) 생성자 중 symlink 교체 레이스 -> DB_IDENTITY_MISMATCH fail-closed + 핸들 즉시 close()
+    writeFileSync(symlinkTargetPath, 'DECOY_TARGET', 'utf8');
+    let leakedSymDb: DatabaseSync | null = null;
+    assert.throws(
+      () =>
+        createResearchStoreForTesting(
+          {
+            researchDbPath: symlinkRacePath,
+            workspaceDbPath: wsPath,
+            seedsDir: emptySeedsDir,
+            now: () => {
+              if (existsSync(symlinkRacePath)) {
+                unlinkSync(symlinkRacePath);
+                symlinkSync(symlinkTargetPath, symlinkRacePath);
+              }
+              return Date.now();
+            },
+          },
+          {
+            configureDatabase: (db) => {
+              leakedSymDb = db;
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'DB_IDENTITY_MISMATCH',
+    );
+    assert.ok(leakedSymDb !== null);
+    assert.throws(() => (leakedSymDb as DatabaseSync).prepare('SELECT 1').get());
+
+    // 5) 런타임 우회 방어: 파일 기반 스토어에서 expectedIdentity: null 명시 또는 내부 dbIdentity === null 상태 거부
+    const secondGenome = freshStore
+      .listGenomes({ limit: 10 })
+      .find((g) => g.genomeId !== DEFAULT_BASELINE_GENOME_ID && g.ablation === null);
+    assert.ok(secondGenome, 'ablation이 비어 있는 보조 시드 게놈이 필요합니다.');
+
+    await assert.rejects(
+      () =>
+        freshStore!.saveGenomeAblationAtomicCas({
+          genomeId: secondGenome.genomeId,
+          ablation: { seed: 'must-reject-explicit-null-id' } as unknown as AblationReport,
+          expectedIdentity: null,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'DB_IDENTITY_MISMATCH',
+    );
+
+    Object.assign(freshStore, { dbIdentity: null });
+    assert.equal(freshStore.getDbFileIdentity(), null);
+    await assert.rejects(
+      () =>
+        freshStore!.saveGenomeAblationAtomicCas({
+          genomeId: secondGenome.genomeId,
+          ablation: { seed: 'must-reject-internal-null-id' } as unknown as AblationReport,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'DB_IDENTITY_MISMATCH',
+    );
+
+    const { run } = freshStore.createOrReplayRun({
+      idempotencyKey: null,
+      requestHash: 'minor-a-null-identity-cand-req',
+      datasetId: 'synthetic-regime-benchmark',
+      datasetKind: 'synthetic_regime_benchmark',
+      datasetSha: 'minor-a-dataset-sha',
+      seed: 'minor-a-seed',
+      mode: 'evolution',
+      budgetPreset: 'quick',
+      parentGenomeId: DEFAULT_BASELINE_GENOME_ID,
+      lineageId: 'lin-seed-baseline',
+      config: {},
+    });
+    await assert.rejects(
+      () =>
+        freshStore!.insertCandidateIfTrialsMatch({
+          candidate: {
+            id: 'cand-minor-a-must-reject',
+            runId: run.id,
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+            artifactHash: 'artifact-minor-a',
+            eligible: false,
+            recommendedStage: 'research',
+            primaryReason: 'SYNTHETIC_NOT_PROMOTABLE',
+            reasons: ['SYNTHETIC_NOT_PROMOTABLE'],
+            compatibleContractDto: null,
+            evidence: {},
+            createdAt: new Date().toISOString(),
+          },
+          nBudget: 1,
+          expectedEffectiveNCumulative: 1,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'DB_IDENTITY_MISMATCH',
+    );
+    assert.equal(freshStore.getGenome(secondGenome.genomeId)?.ablation, null);
+    assert.equal(freshStore.getCandidate('cand-minor-a-must-reject'), null);
+  } finally {
+    freshStore?.close();
+    memStore?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('25. [#377 Minor-B] 대문자 레거시 DDL(RESEARCH_GENOMES/ABLATION_JSON) 콜드 immutable=1(0555·사이드카 0) · 웜 GET · CAS 패배 existingAblation 일치 검증', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-377-minor-b-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbDir = join(dir, 'upper-db');
+  const dbPath = join(dbDir, 'research.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(dbDir, { recursive: true });
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  const filledGenomeId = 'genome-upper-filled-001';
+  const emptyGenomeId = 'genome-upper-empty-002';
+  const expectedAblation = {
+    seed: 'upper-existing-v1',
+    bootstrapB: 50,
+    avgBlockLength: 5,
+    arms: { U: { mean: 0.1 }, H: { mean: 0.2 }, E: { mean: 0.3 } },
+  };
+  const expectedGuardrailEvidence = [{ ruleId: 'gr-upper-01', passed: true }];
+  const nowIso = '2026-12-07T03:00:00.000Z';
+
+  // PR #363 호환 대문자 레거시 15컬럼 RESEARCH_GENOMES / ABLATION_JSON 픽스처 생성(WAL 체크포인트 완료 → 사이드카 0)
+  const rawDb = new DatabaseSync(dbPath);
+  try {
+    rawDb.exec('PRAGMA journal_mode = WAL;');
+    rawDb.exec(`
+      CREATE TABLE RESEARCH_GENOMES (
+        GENOME_ID PRIMARY KEY,
+        PARENT_GENOME_ID TEXT,
+        LINEAGE_ID TEXT NOT NULL,
+        STAGE TEXT NOT NULL CHECK(STAGE IN ('research','arena','candidate','paper_probation')),
+        FAMILY TEXT NOT NULL,
+        UNCONSTRAINED INTEGER NOT NULL CHECK(UNCONSTRAINED IN (0, 1)),
+        GENOME_JSON TEXT NOT NULL,
+        LATEST_METRICS_JSON TEXT,
+        ABLATION_JSON TEXT,
+        GUARDRAIL_EVIDENCE_JSON TEXT,
+        WFO_JSON TEXT,
+        CPCV_JSON TEXT,
+        STRESS_JSON TEXT,
+        CREATED_AT TEXT NOT NULL,
+        UPDATED_AT TEXT NOT NULL
+      );
+    `);
+    const ins = rawDb.prepare(`
+      INSERT INTO RESEARCH_GENOMES (
+        GENOME_ID, PARENT_GENOME_ID, LINEAGE_ID, STAGE, FAMILY, UNCONSTRAINED,
+        GENOME_JSON, ABLATION_JSON, GUARDRAIL_EVIDENCE_JSON, CREATED_AT, UPDATED_AT
+      ) VALUES (?, NULL, 'lin-upper', 'research', 'single_rule', 1, ?, ?, ?, ?, ?)
+    `);
+    ins.run(
+      filledGenomeId,
+      JSON.stringify({ version: '1.0', id: filledGenomeId, family: 'single_rule' }),
+      JSON.stringify(expectedAblation),
+      JSON.stringify(expectedGuardrailEvidence),
+      nowIso,
+      nowIso,
+    );
+    ins.run(
+      emptyGenomeId,
+      JSON.stringify({ version: '1.0', id: emptyGenomeId, family: 'single_rule' }),
+      null,
+      null,
+      nowIso,
+      nowIso,
+    );
+    rawDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } finally {
+    rawDb.close();
+  }
+  assert.deepEqual(readdirSync(dbDir).sort(), ['research.sqlite']);
+
+  try {
+    // 1) 콜드 스타트 ?immutable=1 GET (0555 읽기 전용 디렉터리 · 사이드카 0개)
+    chmodSync(dbDir, 0o555);
+    const coldSrv = await startLazyResearchMountServer({
+      workspaceDbPath: wsPath,
+      researchDbPath: dbPath,
+      seedsDir: emptySeedsDir,
+    });
+    let coldBody: {
+      genomeId: string;
+      ablation: unknown;
+      guardrailEvidence: unknown;
+    };
+    try {
+      const filledRes = await fetch(`${coldSrv.baseUrl}/api/research/ablation/${filledGenomeId}`);
+      assert.equal(filledRes.status, 200, '대문자 RESEARCH_GENOMES/ABLATION_JSON 콜드 GET은 200이어야 합니다.');
+      coldBody = (await filledRes.json()) as {
+        genomeId: string;
+        ablation: unknown;
+        guardrailEvidence: unknown;
+      };
+      assert.equal(coldBody.genomeId, filledGenomeId);
+      assert.deepEqual(coldBody.ablation, expectedAblation);
+      assert.deepEqual(coldBody.guardrailEvidence, expectedGuardrailEvidence);
+
+      const emptyRes = await fetch(`${coldSrv.baseUrl}/api/research/ablation/${emptyGenomeId}`);
+      assert.equal(emptyRes.status, 404);
+      const emptyBody = (await emptyRes.json()) as { code?: string; status?: string };
+      assert.equal(emptyBody.code, 'ABLATION_NOT_COMPUTED');
+      assert.equal(emptyBody.status, 'idle');
+
+      assert.deepEqual(
+        readdirSync(dbDir).sort(),
+        ['research.sqlite'],
+        '0555 콜드 조회 후 -wal/-shm/-journal 사이드카가 0개여야 합니다.',
+      );
+    } finally {
+      await coldSrv.close();
+      chmodSync(dbDir, 0o755);
+    }
+
+    // 2) 웜 GET + 대문자 DDL 철자 보존 + CAS 패배 existingAblation 일치 검증
+    const warmSrv = await startDirectResearchMountServer({
+      workspaceDbPath: wsPath,
+      researchDbPath: dbPath,
+      seedsDir: emptySeedsDir,
+    });
+    try {
+      const warmRes = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${filledGenomeId}`);
+      assert.equal(warmRes.status, 200);
+      const warmBody = (await warmRes.json()) as {
+        genomeId: string;
+        ablation: unknown;
+        guardrailEvidence: unknown;
+      };
+      assert.deepEqual(warmBody, coldBody, '콜드 GET과 웜 GET 응답이 완전히 일치해야 합니다.');
+
+      const casLoss = await warmSrv.service.store.saveGenomeAblationAtomicCas({
+        genomeId: filledGenomeId,
+        ablation: {
+          seed: 'challenger-must-not-overwrite',
+          arms: { U: {}, H: {}, E: {} },
+        } as unknown as AblationReport,
+      });
+      assert.equal(casLoss.persisted, false);
+      assert.deepEqual(
+        casLoss.existingAblation,
+        expectedAblation,
+        '대문자 ABLATION_JSON 행의 CAS 패배 시 existingAblation이 null이 아니라 기존 파싱 객체여야 합니다.',
+      );
+
+      // 비어 있던 대문자 행에 1차 CAS 성공 -> 2차 CAS 패배 시 1차 객체 반환
+      const firstPayload = { seed: 'upper-empty-first', arms: { U: {}, H: {}, E: {} } };
+      const firstCas = await warmSrv.service.store.saveGenomeAblationAtomicCas({
+        genomeId: emptyGenomeId,
+        ablation: firstPayload as unknown as AblationReport,
+      });
+      assert.equal(firstCas.persisted, true);
+      assert.equal(firstCas.existingAblation, null);
+
+      const secondCas = await warmSrv.service.store.saveGenomeAblationAtomicCas({
+        genomeId: emptyGenomeId,
+        ablation: { seed: 'upper-empty-second' } as unknown as AblationReport,
+      });
+      assert.equal(secondCas.persisted, false);
+      assert.deepEqual(secondCas.existingAblation, firstPayload);
+    } finally {
+      await warmSrv.close();
+    }
+
+    // 3) 원본 대문자 테이블/컬럼 철자 유지 + 최소 혼합 대소문자 픽스처 및 필수 컬럼 누락 fail-closed 확인
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const master = checkDb
+        .prepare(
+          "SELECT name AS name FROM main.sqlite_master WHERE type = 'table' AND name = 'research_genomes' COLLATE NOCASE",
+        )
+        .get() as { name?: string };
+      assert.equal(master.name, 'RESEARCH_GENOMES');
+      const cols = checkDb.prepare('PRAGMA main.table_info("RESEARCH_GENOMES")').all() as Array<{
+        name: string;
+      }>;
+      assert.ok(cols.some((c) => c.name === 'ABLATION_JSON'));
+    } finally {
+      checkDb.close();
+    }
+
+    const minimalPath = join(dir, 'minimal-mixed.sqlite');
+    const minDb = new DatabaseSync(minimalPath);
+    try {
+      minDb.exec('CREATE TABLE Research_Genomes (Genome_Id TEXT PRIMARY KEY, Ablation_Json TEXT);');
+      minDb
+        .prepare('INSERT INTO Research_Genomes (Genome_Id, Ablation_Json) VALUES (?, ?)')
+        .run('g-min', JSON.stringify({ seed: 'mixed-min-ok' }));
+    } finally {
+      minDb.close();
+    }
+    const minLookup = lookupGenomeAblationColdReadOnly({
+      researchDbPath: minimalPath,
+      workspaceDbPath: wsPath,
+      genomeId: 'g-min',
+      seedsDir: emptySeedsDir,
+    });
+    assert.equal(minLookup.found, true);
+    if (minLookup.found) {
+      assert.deepEqual(minLookup.ablation, { seed: 'mixed-min-ok' });
+      assert.deepEqual(minLookup.guardrailEvidence, []);
+    }
+
+    const missingColPath = join(dir, 'missing-ablation-col.sqlite');
+    const mcDb = new DatabaseSync(missingColPath);
+    try {
+      mcDb.exec('CREATE TABLE RESEARCH_GENOMES (GENOME_ID TEXT PRIMARY KEY, OTHER_COL TEXT);');
+    } finally {
+      mcDb.close();
+    }
+    assert.throws(
+      () =>
+        lookupGenomeAblationColdReadOnly({
+          researchDbPath: missingColPath,
+          workspaceDbPath: wsPath,
+          genomeId: 'g-mc',
+          seedsDir: emptySeedsDir,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_SCHEMA',
+    );
+  } finally {
+    try {
+      chmodSync(dbDir, 0o755);
+    } catch {
+      // 이미 복구됨
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('26. [#377 Minor-C] saveGenomeAblationAtomicCas 비객체·null·원시값·배열·비순수 인스턴스·toJSON(null) 입력 거부 후 정상 CAS 저장 성공', async () => {
+  const dir = makeTmpDir('gon-stock03-issue-377-minor-c-');
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbPath = join(dir, 'research.sqlite');
+
+  let capturedDb: DatabaseSync | null = null;
+  const store = createResearchStoreForTesting(
+    { researchDbPath: dbPath, workspaceDbPath: wsPath },
+    {
+      configureDatabase: (db) => {
+        capturedDb = db;
+      },
+    },
+  );
+  try {
+    class NonPlainAblation {
+      readonly seed = 'class-instance';
+    }
+    const nonPlainInputs: ReadonlyArray<{ label: string; value: unknown }> = [
+      { label: 'null', value: null },
+      { label: 'undefined', value: undefined },
+      { label: 'string', value: 'str' },
+      { label: 'number', value: 123 },
+      { label: 'boolean', value: false },
+      { label: 'array', value: [] },
+      { label: 'Date', value: new Date('2026-12-07T00:00:00.000Z') },
+      { label: 'Map', value: new Map([['seed', 'x']]) },
+      { label: 'class-instance', value: new NonPlainAblation() },
+    ];
+
+    let beforeHookCalls = 0;
+    for (const item of nonPlainInputs) {
+      await assert.rejects(
+        () =>
+          store.saveGenomeAblationAtomicCas({
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+            ablation: item.value as AblationReport,
+            beforeCommitHook: () => {
+              beforeHookCalls += 1;
+            },
+          }),
+        (err: unknown) =>
+          err instanceof Error &&
+          err instanceof ResearchHttpError &&
+          err.status === 400 &&
+          err.code === 'INVALID_INPUT',
+        `비순수/비객체 입력(${item.label})은 즉시 거부되어야 합니다.`,
+      );
+    }
+    assert.equal(
+      beforeHookCalls,
+      0,
+      '비순수 입력은 beforeCommitHook·busy_timeout·트랜잭션·JSON.stringify 이전에 거부되어야 합니다.',
+    );
+
+    // plain object라도 toJSON()이 null/원시값/배열을 반환해 문자열 'null'을 커밋하려는 시도 차단
+    for (const tricky of [
+      { toJSON: () => null },
+      { toJSON: () => 'null' },
+      { toJSON: () => [1, 2, 3] },
+    ]) {
+      await assert.rejects(
+        () =>
+          store.saveGenomeAblationAtomicCas({
+            genomeId: DEFAULT_BASELINE_GENOME_ID,
+            ablation: tricky as unknown as AblationReport,
+          }),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.status === 400 && err.code === 'INVALID_INPUT',
+      );
+    }
+
+    assert.equal(
+      ((capturedDb as unknown as DatabaseSync).prepare('PRAGMA busy_timeout').get() as { timeout?: number })
+        .timeout,
+      5_000,
+    );
+
+    // DB 내 ablation_json이 문자열 'null'이 아닌 SQL NULL로 보존되었는지 직접 확인
+    const preRow = (capturedDb as unknown as DatabaseSync)
+      .prepare(
+        'SELECT ablation_json AS ablation_json, typeof(ablation_json) AS col_type FROM research_genomes WHERE genome_id = ?',
+      )
+      .get(DEFAULT_BASELINE_GENOME_ID) as { ablation_json: unknown; col_type: string };
+    assert.equal(preRow.ablation_json, null);
+    assert.equal(preRow.col_type, 'null');
+
+    // 직후 정상 plain object로 CAS 저장 성공 검증
+    const validAblation = {
+      seed: 'minor-c-valid-plain',
+      bootstrapB: 50,
+      avgBlockLength: 5,
+      arms: { U: {}, H: {}, E: {} },
+    };
+    const casOk = await store.saveGenomeAblationAtomicCas({
+      genomeId: DEFAULT_BASELINE_GENOME_ID,
+      ablation: validAblation as unknown as AblationReport,
+    });
+    assert.equal(casOk.persisted, true);
+    assert.equal(casOk.existingAblation, null);
+    assert.deepEqual(store.getGenome(DEFAULT_BASELINE_GENOME_ID)?.ablation, validAblation);
+
+    // null 프로토타입 순수 객체(Object.create(null))도 isPlainObject 규약에 따라 정상 저장 허용
+    const secondGenome = store
+      .listGenomes({ limit: 10 })
+      .find((g) => g.genomeId !== DEFAULT_BASELINE_GENOME_ID && g.ablation === null);
+    assert.ok(secondGenome);
+    const nullProtoObj = Object.assign(Object.create(null) as Record<string, unknown>, {
+      seed: 'minor-c-null-proto',
+      arms: { U: {}, H: {}, E: {} },
+    });
+    const nullProtoCas = await store.saveGenomeAblationAtomicCas({
+      genomeId: secondGenome.genomeId,
+      ablation: nullProtoObj as unknown as AblationReport,
+    });
+    assert.equal(nullProtoCas.persisted, true);
+    assert.deepEqual(store.getGenome(secondGenome.genomeId)?.ablation, {
+      seed: 'minor-c-null-proto',
+      arms: { U: {}, H: {}, E: {} },
+    });
+  } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
