@@ -241,7 +241,10 @@ test('KIS orderbook and intraday HTTP endpoints isolate failures from /api/kis/m
   }
 });
 
-test('P1: POST /api/kis/order 사전 잔고 조회 HTTP 500 및 로컬 차단 시 KIS 주문 요청 차단 이벤트 detail에 단계·사유·미전송이 구분 기록되고 paper_orders가 0건 유지된다', async () => {
+test('P1: POST /api/kis/order 사전 잔고 조회 HTTP 500 및 로컬 차단 시 KIS 주문 요청 차단 이벤트 detail에 단계·사유·미전송이 구분 기록되고 paper_orders가 0건 유지된다', async t => {
+  // 미공지 특수 개장일(2027-01-04 · 2027-11-18) 및 2028+ 달력 만료일에도 일반 수동 주문 경로가 결정론적으로 동작하도록 고정한다.
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-16T10:00:00+09:00') });
+  t.after(() => t.mock.timers.reset());
   const { randomUUID } = await import('node:crypto');
   const { stateSnapshotSchema } = await import('../shared/contracts.ts');
   const store = new Store(':memory:');
@@ -349,7 +352,9 @@ test('P1: POST /api/kis/order 사전 잔고 조회 HTTP 500 및 로컬 차단 �
   }
 });
 
-test('R2 Minor #2·#3: 전송 이후 order-cash HTTP 500·네트워크 실패는 원장 unknown 유지 및 미전송 오표기 0건이고, stage 없는 오류는 전송 여부 미확인으로 표기한다', async () => {
+test('R2 Minor #2·#3: 전송 이후 order-cash HTTP 500·네트워크 실패는 원장 unknown 유지 및 미전송 오표기 0건이고, stage 없는 오류는 전송 여부 미확인으로 표기한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-16T10:00:00+09:00') });
+  t.after(() => t.mock.timers.reset());
   const { randomUUID } = await import('node:crypto');
   const { formatKisOrderBlockDetail } = await import('../server/http.ts');
   const { KisFailure } = await import('../server/kis.ts');

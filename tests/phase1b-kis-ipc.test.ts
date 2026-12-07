@@ -1723,16 +1723,32 @@ function unlinkSyncSafeForReacquire(db: DatabaseSync, namespace: string): void {
   db.prepare('UPDATE kis_ipc_token_locks SET cooldown_until_ms = 0 WHERE namespace = ?').run(namespace);
 }
 
-test('14. R2-M2: 짧은 임대(150ms) + 느린 tokenP(400ms)에서 임대 heartbeat로 락을 유지해 대기자 B(P0)와 단일 tokenP(1회)를 공유하고, B의 대기 기한이 먼저 만료돼도 중복 tokenP는 0회다', async () => {
-  // 14-a) A(400ms tokenP)가 150ms 임대를 heartbeat로 연장 -> B(P0 취소)가 대기 후 A의 토큰을 재사용(tokenP = 1회)
+test('14. R2-M2: 짧은 임대(450ms) + 느린 tokenP(1100ms)에서 임대 heartbeat로 락을 유지해 대기자 B(P0)와 단일 tokenP(1회)를 공유하고, B의 대기 기한이 먼저 만료돼도 중복 tokenP는 0회다', async () => {
+  // 병렬 npm test CI 러너의 CPU/SQLite 지터로 150ms 임대(50ms heartbeat)가 일시적 지연에 만료되는 플레이크를 방지하되,
+  // slowTokenDelayMs(1100ms) > 2 * shortLeaseMs(450ms, heartbeat 150ms 주기) 비율을 유지해
+  // 최소 2회 이상 heartbeat 임대 연장이 정상 작동해야만 단일 tokenP(1회) 불변식이 통과하도록 강제한다.
+  const shortLeaseMs = 450;
+  const slowTokenDelayMs = 1_100;
+  const sharedWaitMs = 4_000;
+
+  // 14-a) A(1100ms tokenP)가 450ms 임대를 heartbeat(150ms 주기)로 연장 -> B(P0 취소)가 대기 후 A의 토큰을 재사용(tokenP = 1회)
   const env1 = createIsolatedIpcDir('kis-ipc-r2-m2-hb-');
   let tokenPCalls1 = 0;
+  let markTokenP1Started!: () => void;
+  const tokenP1Started = new Promise<void>((resolve) => {
+    markTokenP1Started = resolve;
+  });
 
-  const makeDelayedTransport = (counter: () => void, tokenDelayMs: number): typeof fetch => {
+  const makeDelayedTransport = (
+    counter: () => void,
+    tokenDelayMs: number,
+    onTokenPStart?: () => void,
+  ): typeof fetch => {
     return async (url) => {
       const u = String(url);
       if (u.endsWith('/oauth2/tokenP')) {
         counter();
+        onTokenPStart?.();
         await new Promise((r) => setTimeout(r, tokenDelayMs));
         return Response.json({ access_token: 'tok-hb-shared-1', expires_in: 3_600 });
       }
@@ -1745,17 +1761,21 @@ test('14. R2-M2: 짧은 임대(150ms) + 느린 tokenP(400ms)에서 임대 heartb
 
   const clientA1 = new KisClient(
     CANARY_CREDS,
-    makeDelayedTransport(() => {
-      tokenPCalls1 += 1;
-    }, 400),
+    makeDelayedTransport(
+      () => {
+        tokenPCalls1 += 1;
+      },
+      slowTokenDelayMs,
+      markTokenP1Started,
+    ),
     0,
     undefined,
     undefined,
     {
       ipc: {
         ipcDir: env1.ipcDir,
-        tokenLockLeaseMs: 150,
-        tokenLockWaitMs: 2_000,
+        tokenLockLeaseMs: shortLeaseMs,
+        tokenLockWaitMs: sharedWaitMs,
       },
     },
   );
@@ -1763,31 +1783,38 @@ test('14. R2-M2: 짧은 임대(150ms) + 느린 tokenP(400ms)에서 임대 heartb
     CANARY_CREDS,
     makeDelayedTransport(() => {
       tokenPCalls1 += 1;
-    }, 400),
+    }, slowTokenDelayMs),
     0,
     undefined,
     undefined,
     {
       ipc: {
         ipcDir: env1.ipcDir,
-        tokenLockLeaseMs: 150,
-        tokenLockWaitMs: 2_000,
+        tokenLockLeaseMs: shortLeaseMs,
+        tokenLockWaitMs: sharedWaitMs,
       },
     },
   );
 
   try {
+    const startedMs = performance.now();
     const pA = clientA1.quote('005930', true);
-    await new Promise((r) => setTimeout(r, 60));
-    // P0 긴급 취소가 도착해 150ms 임대 만료 시점(210ms)을 넘겨 대기하더라도 heartbeat 덕분에 A의 토큰 완료 후 1회 발급만 수행!
+    // 리더 A가 락을 획득해 /oauth2/tokenP 요청에 진입한 뒤 팔로워 B를 투입해 시작 경합을 제거한다.
+    await tokenP1Started;
+    // P0 긴급 취소가 도착해 450ms 초기 임대 만료 시점과 900ms 2차 임대 경계를 넘겨 대기하더라도 heartbeat 덕분에 A의 토큰 완료 후 1회 발급만 수행!
     const pB = clientB1.cancelAll('8800', '00950', () => {}, { priority: 'P0' });
 
     const [quoteRes] = await Promise.all([pA, pB]);
+    const elapsedMs = performance.now() - startedMs;
     assert.equal(quoteRes.price, 71200);
+    assert.ok(
+      elapsedMs >= shortLeaseMs,
+      `느린 tokenP(${slowTokenDelayMs}ms)가 초기 임대(${shortLeaseMs}ms)를 초과해 heartbeat 연장이 실제로 작동해야 합니다(실측: ${elapsedMs.toFixed(1)}ms)`,
+    );
     assert.equal(
       tokenPCalls1,
       1,
-      `짧은 임대(150ms) < 느린 tokenP(400ms) 조건에서도 heartbeat로 단일 tokenP(1회)만 호출되어야 합니다(실측: ${tokenPCalls1}회)`,
+      `짧은 임대(${shortLeaseMs}ms) < 느린 tokenP(${slowTokenDelayMs}ms) 조건에서도 heartbeat로 단일 tokenP(1회)만 호출되어야 합니다(실측: ${tokenPCalls1}회)`,
     );
   } finally {
     clientA1.close();
@@ -1795,23 +1822,31 @@ test('14. R2-M2: 짧은 임대(150ms) + 느린 tokenP(400ms)에서 임대 heartb
     env1.cleanup();
   }
 
-  // 14-b) 소유자 A가 살아 있는 동안(LOCK_HELD_ACTIVE) 대기자 B(P0)의 대기 deadline(110ms)이 먼저 만료돼도 B는 KisNotSent로 종료하고 로컬 중복 tokenP를 절대 발사하지 않는다(tokenP = 1회)!
+  // 14-b) 소유자 A가 살아 있는 동안(LOCK_HELD_ACTIVE) 대기자 B(P0)의 대기 deadline(160ms)이 먼저 만료돼도 B는 KisNotSent로 종료하고 로컬 중복 tokenP를 절대 발사하지 않는다(tokenP = 1회)!
   const env2 = createIsolatedIpcDir('kis-ipc-r2-m2-timeout-');
   let tokenPCalls2 = 0;
+  let markTokenP2Started!: () => void;
+  const tokenP2Started = new Promise<void>((resolve) => {
+    markTokenP2Started = resolve;
+  });
 
   const clientA2 = new KisClient(
     CANARY_CREDS,
-    makeDelayedTransport(() => {
-      tokenPCalls2 += 1;
-    }, 400),
+    makeDelayedTransport(
+      () => {
+        tokenPCalls2 += 1;
+      },
+      slowTokenDelayMs,
+      markTokenP2Started,
+    ),
     0,
     undefined,
     undefined,
     {
       ipc: {
         ipcDir: env2.ipcDir,
-        tokenLockLeaseMs: 150,
-        tokenLockWaitMs: 2_000,
+        tokenLockLeaseMs: shortLeaseMs,
+        tokenLockWaitMs: sharedWaitMs,
       },
     },
   );
@@ -1819,15 +1854,15 @@ test('14. R2-M2: 짧은 임대(150ms) + 느린 tokenP(400ms)에서 임대 heartb
     CANARY_CREDS,
     makeDelayedTransport(() => {
       tokenPCalls2 += 1;
-    }, 400),
+    }, slowTokenDelayMs),
     0,
     undefined,
     undefined,
     {
       ipc: {
         ipcDir: env2.ipcDir,
-        tokenLockLeaseMs: 150,
-        tokenLockWaitMs: 110,
+        tokenLockLeaseMs: shortLeaseMs,
+        tokenLockWaitMs: 160,
       },
     },
   );
@@ -1838,20 +1873,23 @@ test('14. R2-M2: 짧은 임대(150ms) + 느린 tokenP(400ms)에서 임대 heartb
       ipcDir: env2.ipcDir,
       baseOrigin: 'https://openapivts.koreainvestment.com:29443',
       appKey: CANARY_CREDS.key,
-      tokenLockLeaseMs: 150,
-      tokenLockWaitMs: 80,
+      tokenLockLeaseMs: shortLeaseMs,
+      tokenLockWaitMs: 120,
     });
 
     const pHolder = clientA2.quote('005930', true);
-    await new Promise((r) => setTimeout(r, 50));
+    await tokenP2Started;
 
-    await assert.rejects(
-      directProbe.acquireTokenIssueRight({ maxWaitMs: 70 }),
-      KisIpcLockHeldTimeoutError,
-    );
-    directProbe.close();
+    try {
+      await assert.rejects(
+        directProbe.acquireTokenIssueRight({ maxWaitMs: 100 }),
+        KisIpcLockHeldTimeoutError,
+      );
+    } finally {
+      directProbe.close();
+    }
 
-    // P0 취소 호출자 B2의 대기 기한(110ms)이 A2 완료(400ms) 전에 만료 -> KisNotSent 반환 & 중복 tokenP 0회!
+    // P0 취소 호출자 B2의 대기 기한(160ms)이 A2 완료(1100ms) 전에 만료 -> KisNotSent 반환 & 중복 tokenP 0회!
     await assert.rejects(
       clientB2.cancelAll('8802', '00950', () => {}, { priority: 'P0' }),
       KisNotSent,

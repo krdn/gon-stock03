@@ -94,7 +94,9 @@ function fixture(path = ':memory:', approval?: PaperApproval, terms?: Partial<St
 const order = () => ({ code: '005930', side: 'buy' as const, price: 70000, qty: 1, requestId: randomUUID() });
 const row = () => ({ odno: '001', ord_dt: koreaDate(), pdno: '005930', prdt_name: '삼성전자', sll_buy_dvsn_cd: '02', ord_qty: '1', ord_unpr: '70000', tot_ccld_qty: '1', rmn_qty: '0', cncl_yn: 'N', ord_gno_brno: '12345' });
 
-test('모의 구독·AES 통보·중복 제거·REST 원장 대조와 전송 차단', async () => {
+test('모의 구독·AES 통보·중복 제거·REST 원장 대조와 전송 차단', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(base) });
+  t.after(() => t.mock.timers.reset());
   const f = fixture();
   try {
     const ws = f.start();
@@ -147,7 +149,9 @@ test('REST 대조 중 새 통보 또는 끊김은 늦은 성공 응답으로 해
   }
 });
 
-test('전송 대기 중 실시간 끊김은 실제 REST 주문 POST 전에 거부한다', async () => {
+test('전송 대기 중 실시간 끊김은 실제 REST 주문 POST 전에 거부한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(base) });
+  t.after(() => t.mock.timers.reset());
   const f = fixture();
   try {
     const ws = f.start(); ws.frame(priceFrame()); await f.realtime.reconcile();
@@ -200,7 +204,9 @@ test('미설정·휴장/장외와 실전TR·손상 암호문은 fail closed', as
   } finally { f.close(); }
 });
 
-test('같은 시세의 반복 신호 평가는 공통 주문 경로에서 1회만 실행한다', async () => {
+test('같은 시세의 반복 신호 평가는 공통 주문 경로에서 1회만 실행한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(base) });
+  t.after(() => t.mock.timers.reset());
   const f = fixture();
   try {
     const ws = f.start(); await f.realtime.reconcile();
@@ -285,7 +291,9 @@ test('이전 대조의 실패는 통보 이후 시작한 대조를 무효화하�
   } finally { release?.(); f.close(); }
 });
 
-test('잘못된 전략 입력은 유효한 같은 시세 신호를 소모하지 않는다', async () => {
+test('잘못된 전략 입력은 유효한 같은 시세 신호를 소모하지 않는다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(base) });
+  t.after(() => t.mock.timers.reset());
   const f = fixture();
   try {
     const ws = f.start(); await f.realtime.reconcile();
