@@ -289,6 +289,8 @@ test('runSyncStateAfterAction: 추월 선행 기록이 failed면 ignored 후에�
   void pending.then(() => {
     settled = true;
   });
+  // `Promise.race` 해소 → `pending` 완료 → `.then` 관찰까지 3틱 마이크로태스크 여유를 두고 미결 유지를 확인한다.
+  await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(settled, false, 'appliedOutcome=failed인 경우 후속 inFlight 대기 불변식을 유지해야 함');

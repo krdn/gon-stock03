@@ -122,10 +122,10 @@ async function startIsolatedE2eServer(
   const allocatePort = options.allocatePort ?? allocateFreeE2ePort;
   const stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
   const probeDir = mkdtempSync(join(tmpdir(), 'gon-e2e-env-probe-'));
-  options.onProbeDirCreated?.(probeDir);
   let handoffToCaller = false;
 
   try {
+    options.onProbeDirCreated?.(probeDir);
     const probeScript = join(probeDir, 'env-probe.mjs');
     const envSnapshotPath = join(probeDir, 'runtime-env.json');
     const trackedKeys = [
@@ -408,7 +408,26 @@ test('startIsolatedE2eServer: 기동 전 포트 할당·검증 실패 시 probeD
   assert.equal(existsSync(reservedPortProbeDir), false, '예약 포트 거부 시 probeDir이 즉시 삭제되어야 합니다.');
 });
 
-test('terminateChildProcess: SIGTERM 정상 종료 및 미응답 시 SIGKILL 폴백과 임시 디렉터리 정리를 보장한다', async () => {
+test('startIsolatedE2eServer: onProbeDirCreated 콜백이 예외를 던져도 probeDir 임시 디렉터리를 누수 없이 정리한다', async () => {
+  let callbackProbeDir = '';
+  await assert.rejects(
+    () =>
+      startIsolatedE2eServer(
+        {},
+        {
+          onProbeDirCreated: (dir) => {
+            callbackProbeDir = dir;
+            throw new Error('simulated onProbeDirCreated failure');
+          },
+        },
+      ),
+    /simulated onProbeDirCreated failure/,
+  );
+  assert.ok(callbackProbeDir.length > 0, 'probeDir 경로가 기록되어야 합니다.');
+  assert.equal(existsSync(callbackProbeDir), false, 'onProbeDirCreated 예외 시 probeDir이 즉시 삭제되어야 합니다.');
+});
+
+test('terminateChildProcess: SIGTERM 정상 종료 및 미응답 시 SIGKILL 폴백을 보장한다', async () => {
   const spawnReadyChild = async (script: string) => {
     const child = spawn(process.execPath, ['-e', script], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -441,7 +460,10 @@ test('terminateChildProcess: SIGTERM 정상 종료 및 미응답 시 SIGKILL 폴
   assert.equal(gracefulResult.forcedKill, false);
   assert.equal(gracefulResult.exitCode, 0);
 
-  // 2. SIGTERM 미응답 경로: 유예 시간 초과 시 SIGKILL 폴백 종료 및 finally 임시 디렉터리 정리를 보장한다.
+  // 2. SIGTERM 미응답 경로: 유예 시간 초과 시 SIGKILL 폴백으로 정상 반환됨을 검증한다.
+  // 참고: `terminateChildProcess` 자체는 `probeDir`을 소유·삭제하지 않으며, 아래 로컬 `mkdtempSync` + `finally`
+  // 블록은 SIGKILL 폴백 이후 호출자 측 `finally` 정리 흐름이 막힘없이 실행되는지 확인하는 범위다.
+  // 실제 `startIsolatedE2eServer` / `stopServer()`의 `probeDir` 생명주기 정리는 상단 전용 테스트가 담당한다.
   const probeDir = mkdtempSync(join(tmpdir(), 'gon-e2e-sigkill-probe-'));
   const stubborn = await spawnReadyChild(
     "process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 10_000);",
