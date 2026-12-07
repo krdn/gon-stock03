@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { ZodError } from 'zod';
 import { KisClient, koreaDate } from '../server/kis.ts';
 import { paperOrderInput, orderInput, paperLedgerSchema } from '../shared/contracts.ts';
 import { PaperBroker, paperApprovalSchema, preparedApprovalSchema, type PaperApproval } from '../server/paper.ts';
@@ -2607,22 +2608,111 @@ test('R7: (1) env 고정 승인의 exchangeNoticeOrigin 변조/삭제 시 approv
     assert.ok('requestId' in normPrepared.config);
 
     // 레거시 paperApprovalSchema와 configuredApproval 모두 최상위 exchangeNotice 주입을 엄격 거부(.strict())
-    assert.equal(
-      paperApprovalSchema.safeParse({
-        date: normalDate,
-        requestId: randomUUID(),
-        code: '005930',
-        exchangeNotice: normalFake1630,
-      }).success,
-      false,
+    const legacyTopLevelNoticeResult = paperApprovalSchema.safeParse({
+      date: normalDate,
+      requestId: randomUUID(),
+      code: '005930',
+      exchangeNotice: normalFake1630,
+    });
+    assert.equal(legacyTopLevelNoticeResult.success, false);
+    assert.ok(
+      legacyTopLevelNoticeResult.error.issues.some(
+        (issue) =>
+          issue.code === 'unrecognized_keys' &&
+          issue.path.length === 0 &&
+          issue.keys.includes('exchangeNotice'),
+      ),
+      'paperApprovalSchema는 최상위(루트 경로) exchangeNotice를 unrecognized_keys 오류로 거부해야 합니다.',
     );
-    assert.equal(
-      preparedApprovalSchema.safeParse({
-        ...normPrepared.config,
-        exchangeNotice: normalFake1630,
-      }).success,
-      false,
+
+    const preparedTopLevelNoticeResult = preparedApprovalSchema.safeParse({
+      ...normPrepared.config,
+      exchangeNotice: normalFake1630,
+    });
+    assert.equal(preparedTopLevelNoticeResult.success, false);
+    const hasUnrecognizedTopLevelExchangeNotice = (err: ZodError): boolean => {
+      const unionIssue = err.issues.find(
+        (issue) => issue.code === 'invalid_union' && issue.path.length === 0,
+      );
+      if (!unionIssue || unionIssue.code !== 'invalid_union') return false;
+      const allBranchesRejectExchangeNotice =
+        unionIssue.errors.length > 0 &&
+        unionIssue.errors.every((branchIssues) =>
+          branchIssues.some(
+            (issue) =>
+              issue.code === 'unrecognized_keys' &&
+              issue.path.length === 0 &&
+              issue.keys.includes('exchangeNotice'),
+          ),
+        );
+      const configuredBranchRejectsOnlyExchangeNotice = unionIssue.errors.some((branchIssues) =>
+        branchIssues.some(
+          (issue) =>
+            issue.code === 'unrecognized_keys' &&
+            issue.path.length === 0 &&
+            issue.keys.length === 1 &&
+            issue.keys[0] === 'exchangeNotice',
+        ),
+      );
+      return allBranchesRejectExchangeNotice && configuredBranchRejectsOnlyExchangeNotice;
+    };
+    assert.ok(
+      hasUnrecognizedTopLevelExchangeNotice(preparedTopLevelNoticeResult.error),
+      'preparedApprovalSchema는 최상위(루트 경로) exchangeNotice 주입을 unrecognized_keys("exchangeNotice")로 거부해야 합니다.',
     );
+    // 하위 경로(policy.*)의 비인식 키 변이는 최상위 exchangeNotice 거부 매처를 통과하지 않아야 한다.
+    assert.ok('policy' in normPrepared.config && normPrepared.config.policy);
+    const nestedPolicyExtraResult = preparedApprovalSchema.safeParse({
+      ...normPrepared.config,
+      policy: {
+        ...normPrepared.config.policy,
+        exchangeNotice: undefined,
+        unexpectedPolicyKey: true,
+      },
+    });
+    assert.equal(nestedPolicyExtraResult.success, false);
+    assert.equal(hasUnrecognizedTopLevelExchangeNotice(nestedPolicyExtraResult.error), false);
+
+    // [R3 Minor 2] 실제 exchangeNotice unrecognized_keys 이슈의 path만 ['policy']로 이동한 3종 변이도 모두 거부해야 한다.
+    const origIssues = preparedTopLevelNoticeResult.error.issues;
+    const mutatedOuterPathErr = new ZodError(
+      origIssues.map((issue) => ({ ...issue, path: ['policy'] })),
+    );
+    assert.equal(hasUnrecognizedTopLevelExchangeNotice(mutatedOuterPathErr), false);
+
+    const mutatedAllBranchPathErr = new ZodError(
+      origIssues.map((issue) =>
+        issue.code === 'invalid_union' && !('matches' in issue)
+          ? {
+              ...issue,
+              errors: issue.errors.map((branch) =>
+                branch.map((bIssue) => ({ ...bIssue, path: ['policy'] })),
+              ),
+            }
+          : issue,
+      ),
+    );
+    assert.equal(hasUnrecognizedTopLevelExchangeNotice(mutatedAllBranchPathErr), false);
+
+    const mutatedConfiguredBranchPathErr = new ZodError(
+      origIssues.map((issue) =>
+        issue.code === 'invalid_union' && !('matches' in issue)
+          ? {
+              ...issue,
+              errors: issue.errors.map((branch) =>
+                branch.map((bIssue) =>
+                  bIssue.code === 'unrecognized_keys' &&
+                  bIssue.keys.length === 1 &&
+                  bIssue.keys[0] === 'exchangeNotice'
+                    ? { ...bIssue, path: ['policy'] }
+                    : bIssue,
+                ),
+              ),
+            }
+          : issue,
+      ),
+    );
+    assert.equal(hasUnrecognizedTopLevelExchangeNotice(mutatedConfiguredBranchPathErr), false);
 
     const normRunStore = new Store(normPrepared.path);
     try {
@@ -2632,6 +2722,11 @@ test('R7: (1) env 고정 승인의 exchangeNoticeOrigin 변조/삭제 시 approv
             ...normPrepared.config,
             exchangeNotice: normalFake1630,
           } as unknown as PaperApproval),
+        (err: unknown) =>
+          err instanceof ZodError &&
+          hasUnrecognizedTopLevelExchangeNotice(err) &&
+          /"code":\s*"unrecognized_keys"/.test(err.message) &&
+          /Unrecognized key:\s*\\"exchangeNotice\\"/.test(err.message),
       );
 
       // 정상 평일 승인 설정으로 15:45 KST에 실제 submit 호출 시 평시 정규장(15:30 마감) 밖이므로 모의 POST 0건 · paper_orders 0건 차단
