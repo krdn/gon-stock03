@@ -3,10 +3,10 @@
   "project": {
     "id": "gon-stock03",
     "title": "GON Stock · 개발 지도",
-    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오(18종) → CI/E2E 하드닝 → 전 화면 16/16 v2 완성 과정",
-    "basis": "2026-11-30 · main 6ebdcdc",
+    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오(18종) → CI/E2E 하드닝 → 전 화면 16/16 v2 → 화면 고도화·/guide(17라우트) → 7탭 연구실·RSI·원장 단일화 → PaperAutopilot·Phase 0~1B 하드닝 과정",
+    "basis": "2026-12-07 · main 5724d0e2",
     "source_label": "사용자 요구·공식 KIS 자료·로컬 실행 및 GitHub PR/CI 근거",
-    "initial_node": "ui-ux-v2-all-screens"
+    "initial_node": "autopilot-phase0-1b-hardening"
   },
   "nodes": [
     {
@@ -663,6 +663,267 @@
           "문서 최신화 이슈 #302",
           "https://github.com/krdn/gon-stock03/issues/302",
           "STATE.md 및 프로젝트 지도 동기화 기준"
+        ]
+      ]
+    },
+    {
+      "id": "ui-refinement-and-guide",
+      "step": "12",
+      "title": "화면 고도화 · 사용 가이드(/guide) 통합",
+      "short": "/trade 호가·분봉 · /dashboard·/orders 클린 라이트 · 17번째 라우트 /guide",
+      "state": "main 병합 완료(#304~#322 · #338 · #342 · #364 · #366)",
+      "summary": "전 화면 16/16 v2 이후 /design 후속 정리(#304), /trade 10단계 호가·분봉·DEMO 정정/시장가·세율 상수 단일화(#305·#308·#310·#311·#366), /dashboard 클린 라이트 Phase 1(#309), /orders 모듈 분리·KIS 2축·단건 감사 타임라인·탭 복귀 UX(#318·#319·#322·#364), 우측 상단바 읽기 전용 /guide(#338), 모바일 /risk 지름길 복구(#342)를 반영해 총 17개 라우트를 구축했다.",
+      "quote": "PR #304~#366 기준: KIS 모의 기본 클린 라이트 UX, /trade 호가·분봉·세율 단일화, /orders 모듈 분리·온디맨드 감사, 추가 fetch·POST 0건의 읽기 전용 /guide 안내를 통합한다.",
+      "decision": "업무 16개 화면은 기존 좌측 메뉴·/settings/trading/* 구조를 유지하고, /guide는 우측 상단바 진입 100% 읽기 전용(fetch·POST 0건) 17번째 라우트로 분리했다. DEMO 매도 거래세 0.20%(ETF 면제)·수수료 상수는 단일 원천으로 통합하고, /orders 항목 7(raw /api/kis/audit DTO 전환)은 Phase 2 #346 연계로 유지한다.",
+      "before": "v2 기준선(6ebdcdc1)은 16개 라우트였으며 /orders가 Trading.tsx에 결합되어 있었고 /trade에 실시간 10단계 호가·당일 분봉·DEMO 인라인 정정이 없었다. 초보자용 읽기 전용 /guide 화면도 없었다.",
+      "after": "src/pages/Dashboard.tsx, src/pages/Orders.tsx, src/pages/Guide.tsx를 분리·추가해 총 17개 라우트로 정합화하고 이슈 #301·#307·#312·#317을 종결했다. 상세 기준표는 docs/architecture/screen-inventory.md에 분리했다.",
+      "points": [
+        "#304(b905de1): /design 비차단 Low 3건 정리 완료(이슈 #301 종결)",
+        "#305(61d07c7)·#308(34ba2f1)·#310(31b087d)·#311(0518c03)·#366(5396527): /trade 10단계 호가·당일 체결 분봉(30개)·DEMO 지정가/시장가·POST /api/orders/revise·매도 거래세 0.20%(ETF 면제)·수수료 상수 단일화(#307·#312 종결)",
+        "#309(2255fda): /dashboard KIS 모의 기본 65:35 클린 라이트 Phase 1, 오늘 할 일(최대 3건/모바일 2건), 금액 미노출 보조 스트립, POST 0건 읽기 전용",
+        "#318(9e98fda)·#319(e4539cc)·#322(fdf426c)·#364(4970d0b): /orders 모듈 분리(Orders.tsx), KIS 2축 UI, 단건 감사 타임라인 온디맨드, CSV/JSON 내보내기, runSyncStateAfterAction 15초 타임아웃, 기간 필터 탭 복귀 표·details·포커스 유지(#317 종결, #320 항목 1~6 정리)",
+        "#338(4836678): 우측 상단바 읽기 전용 /guide 5개 섹션 시각화 안내(fetch·POST 0건), #342(3faabed): 모바일/태블릿 .risk-shortcut 44px 터치 타깃 복구"
+      ],
+      "limits": [
+        "docs/v1-guide.archify.md의 기존 16개 화면 캡처 PNG는 2026-11-17~20 검증 참고 기록을 보존하며 /guide는 캡처 없이 텍스트·링크·@source로 안내한다.",
+        "#320 항목 7(/paper 호환 raw /api/kis/audit DTO 전환)은 Phase 2 #346 연계 범위로 OPEN 유지.",
+        "비차단 감사 후속 #369(orders)·#373(trade) OPEN 유지."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "PR #304 설계실 후속 정리",
+          "https://github.com/krdn/gon-stock03/pull/304",
+          "이슈 #301 종결 · b905de1"
+        ],
+        [
+          "PR #309 대시보드 클린 라이트",
+          "https://github.com/krdn/gon-stock03/pull/309",
+          "Phase 1 읽기 전용 개편 · 2255fda"
+        ],
+        [
+          "PR #319 주문·체결 모듈 분리",
+          "https://github.com/krdn/gon-stock03/pull/319",
+          "Orders.tsx 2축 UI·단건 감사 · e4539cc"
+        ],
+        [
+          "PR #338 읽기 전용 /guide",
+          "https://github.com/krdn/gon-stock03/pull/338",
+          "17번째 라우트 사용 가이드 · 4836678"
+        ],
+        [
+          "PR #364 /orders 후속 정리",
+          "https://github.com/krdn/gon-stock03/pull/364",
+          "이슈 #320 항목 1~6 정리 · 4970d0b"
+        ],
+        [
+          "PR #366 /trade 후속 정리",
+          "https://github.com/krdn/gon-stock03/pull/366",
+          "이슈 #312 종결 · 5396527"
+        ]
+      ]
+    },
+    {
+      "id": "quant-rsi-research-ledger",
+      "step": "13",
+      "title": "전략 스튜디오 7탭 · 퀀트/RSI · 연구/기업행위 원장 단일화",
+      "short": "무의존 퀀트 코어 · RSI 하네스 · 7탭 UI · 기업행위 원장 · ResearchStore 단일 연결",
+      "state": "main 병합 완료(5724d0e2 · PR #376 · 이슈 #358 종결)",
+      "summary": "무의존 퀀트 코어(shared/quant/*), RSI 2단계 격리 등반 하네스(rsi/*), 격리 연구 원장(.local/research.sqlite), /strategies 7탭 UI/UX v2와 플레이북, KRX 2022~2027 캘린더·2028 Fail-Closed, append-only 기업행위 원장·원주가 교차검증, 연구 워커 격리, ResearchStore 단일 DatabaseSync 연결 통합(#376)까지 완료했다.",
+      "quote": "PR #321~#376 기준: 오프라인 전략 연구(Plane R)와 DEMO Shadow Arena(Plane A)를 운영 원장·브로커 자격증명과 물리적으로 분리하고, 실거래 평면(Plane L)은 영구 잠금을 유지한다.",
+      "decision": "연구 연산은 worker_threads(ResearchComputePool)에서 순수 shared/quant/*만 실행하고, 기업행위는 .local/research.sqlite의 append-only 테이블(corporate_action_ledger_versions·corporate_action_events)과 TEMP 트리거 원자화로 보호한다. 쓰기 CAS와 승격 누적 시행 수 검증은 ResearchStore 단일 연결로 통합하고 ablation-db.ts(292줄)는 콜드 스타트 ?immutable=1 순수 읽기 전용으로 축소했다.",
+      "before": "전략 스튜디오는 단일/다종목 백테스트 18종 중심이었고 독립 연구 SQLite, RSI 등반 하네스, 기업행위 원장, 2027 KRX 캘린더가 없었으며 ablation-db.ts가 별도 쓰기 연결을 열었다.",
+      "after": "main 5724d0e2(PR #376)에서 ResearchStore.saveGenomeAblationAtomicCas·insertCandidateIfTrialsMatch 단일 연결 통합으로 이슈 #358을 종결하고, 7탭 스튜디오에 읽기 전용 autopilot-status·paper-feedback 연동을 완료했다.",
+      "points": [
+        "#321(cc7de2b)·#323(57602c6): 무의존 퀀트 코어(shared/quant/*)와 maskWorktree·eval-pins.json 기반 RSI 2단계 채점기(rsi/eval/scorer.mjs)",
+        "#324(2c863cd)·#325(e6c4c7e)·#326(efaa44b)·#329(d1c91be): .local/research.sqlite·/api/research/*, StrategiesView 7탭 v2, 플레이북·자동화 CLI, 읽기 전용 autopilot-status·paper-feedback 연동",
+        "#330(779e62e)·#335(184ee45): 2022~2026 과거·2027 공식 KRX 캘린더 스냅샷, 2028 Fail-Closed, 장기 수정주가 일봉 수집 CLI(scripts/sync-adjusted-daily.ts)",
+        "#336(4f4a6b1)·#363(8d15b49)·#365(64fc1f2): append-only 기업행위 원장(corporate_action_ledger_versions·corporate_action_events), TEMP 트리거 재바인딩 차단·원자화, --adjustment raw/both 원주가 교차검증 CLI",
+        "#352(05d24bb)·#376(5724d0e): 연구 API 워커 격리(compute-pool.ts·research-worker.ts), ResearchStore 단일 연결 CAS·승격 검증 통합 및 ablation-db.ts 292줄 ?immutable=1 순수 읽기 축소(#358 종결)"
+      ],
+      "limits": [
+        "실거래(Plane L) 영구 잠금 유지; 포워드 승격 폐루프(paper_probation)는 Phase 2 #346 범위.",
+        "2027 KRX 공식 공고 대조(#337) 및 기업행위 원장 상위 추적(#333) OPEN.",
+        "비차단 감사 후속 #370(sync-adjusted-daily)·#372(research-store)·#377(PR #376 Minor 3건) OPEN."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "PR #321 무의존 퀀트 코어",
+          "https://github.com/krdn/gon-stock03/pull/321",
+          "shared/quant/* · cc7de2b"
+        ],
+        [
+          "PR #323 RSI 등반 하네스",
+          "https://github.com/krdn/gon-stock03/pull/323",
+          "rsi/* 2단계 채점기 · 57602c6"
+        ],
+        [
+          "PR #325 전략 스튜디오 7탭",
+          "https://github.com/krdn/gon-stock03/pull/325",
+          "StrategiesView v2 · e6c4c7e"
+        ],
+        [
+          "PR #335 2027 KRX 캘린더",
+          "https://github.com/krdn/gon-stock03/pull/335",
+          "2028 Fail-Closed · 184ee45"
+        ],
+        [
+          "PR #336 기업행위 원장",
+          "https://github.com/krdn/gon-stock03/pull/336",
+          "append-only 원장·진단 · 4f4a6b1"
+        ],
+        [
+          "PR #352 연구 워커 격리",
+          "https://github.com/krdn/gon-stock03/pull/352",
+          "worker_threads·ablation 계약 · 05d24bb"
+        ],
+        [
+          "PR #363 TEMP 트리거 원자화",
+          "https://github.com/krdn/gon-stock03/pull/363",
+          "재바인딩 차단 · 8d15b49"
+        ],
+        [
+          "PR #365 원주가 교차검증 CLI",
+          "https://github.com/krdn/gon-stock03/pull/365",
+          "--adjustment raw/both · 64fc1f2"
+        ],
+        [
+          "PR #376 ResearchStore 단일 연결",
+          "https://github.com/krdn/gon-stock03/pull/376",
+          "이슈 #358 종결 · 5724d0e2"
+        ]
+      ]
+    },
+    {
+      "id": "autopilot-phase0-1b-hardening",
+      "step": "14",
+      "title": "Paper Autopilot 관제판 · Phase 0·1A·1B 원장/KIS IPC/보안 하드닝",
+      "short": "자율 모의 관제판 · 체결/소유권 원장 · KIS 4레인·IPC · 마스킹 · CI 2-shard · 문서 단일화",
+      "state": "main 병합 완료(5724d0e2 기준 최신 완료 단계)",
+      "summary": "/paper 자율 모의매매 백엔드·통합 관제판(PaperAutopilotCockpit, #327·#328·#331), KIS HTTP 500 관측·멱등 GET 재시도(#339), Phase 0 6대 안전 불변식(#342·#343), Phase 1A 정규화 체결 원장·position_owners·foreign_orders·온라인 백업·systemd(#348~#350), Phase 1B KIS 4레인 큐·IPC 토큰/WAL 예산·Store.read() 2중 세대 캐시·위험한도 배선(#353~#356·#359), Authorization 마스킹(#367), CI 2-shard·워커 격리·시계 고정(#314·#315·#361·#374)을 통합했다.",
+      "quote": "Phase 0~1B 및 주간 드리프트 정리 기준: 자율 모의매매의 주문·원장·KIS 호출·민감정보·CI 안전 경계를 하드닝하고, 오래된 graphify-out을 폐기해 Archify와 프로젝트 지도로 구조 기준을 단일화한다.",
+      "decision": "Shadow 관찰과 KIS 모의 자동발주 전환은 명시적 확인을 요구하며 단일 계좌 Lease(account-leases.sqlite)와 4레인 우선순위 큐(P0~P3)·SQLite WAL IPC 예산을 공유한다. KIS HTTP 500은 멱등 GET만 재시도한다. 2026-12-07 기준 graphify-out/을 폐기하고 gon-stock03-structure.html·docs/v1-guide.archify.md·.project-map으로 단일화했다(docs/tasks/83-graphify-handoff.md 보존).",
+      "before": "수동/장전 중심 모의매매 구조였고 정규화 체결 원장, 소유권 단일 진실원, 프로세스 간 KIS 토큰·WAL 예산 공유, 온라인 백업, systemd 감독이 없었다. graphify-out은 2026-11-21 기준에서 정체되어 있었다.",
+      "after": "PaperAutopilot 18개 테이블·broker_executions·position_owners·foreign_orders·kis_ipc_*·account_leases, Authorization/Proxy-Authorization 마스킹(#360 종결), CI 2-shard 병렬화를 main에 통합하고 2026-12-07 문서 단일화(STATE.md 2,000자 이내 압축·screen-inventory.md 분리·Archify/프로젝트 지도 갱신)를 반영했다.",
+      "points": [
+        "#327(54e0d9d)·#328(e7ca118)·#331(19fa476): server/autopilot/*, PaperAutopilotCockpit(Shadow ↔ KIS 모의 자동발주, 후보/포지션/로그 3탭, Arm/Disarm, 세션 자가갱신)",
+        "#339(2c826bb)·#342(3faabed)·#343(8495d86): KIS HTTP 500 관측·멱등 GET 재시도, Phase 0 주문·원장·자율운용 6대 안전 불변식 및 평일 휴장일 단일 원천",
+        "#348(6a24e63)·#349(ae36492)·#350(f9dfcda): Phase 1A broker_executions·position_owners·foreign_orders·SQLite 온라인 백업(server/backup.ts)·단방향 P0 알림(server/notifier.ts)·deploy/systemd/*",
+        "#353(152495b)·#354(f9bdf6d)·#355(a079123)·#356(df16776)·#359(4976f88): Phase 1B 양방향 업종 재클램프, Store.read() 2중 세대 캐시, KIS 4레인 큐, IPC 토큰/WAL 예산, POST /api/risk → onRiskUpdated 배선",
+        "#367(155cbc3): Authorization/Proxy-Authorization 스킴-공백 마스킹(#360 종결), #314(fc805d6)·#315(ae18719)·#361(51d3cb0)·#374(f8c18dd): CI 2-shard·Playwright 워커 격리·시계 고정",
+        "2026-12-07 주간 드리프트 정리(Orchestrator #435): graphify-out/ 폐기(docs/tasks/83-graphify-handoff.md 보존), STATE.md 압축·screen-inventory.md·v1-guide.archify.md·gon-stock03-structure.html·.project-map 일괄 갱신"
+      ],
+      "limits": [
+        "평일 KRX 정규장 /paper shadow 무주문 리허설과 실체결 피드백은 미실증(#334 대기).",
+        "Phase 3 192.168.0.5 Docker 운영 배포와 실전 전환 Go/No-Go는 미착수(#347 대기).",
+        "비차단 감사 후속 #368(e2e)·#371(redact)·#375(테스트 시계 의존성) OPEN."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "PR #327 Paper Autopilot 백엔드",
+          "https://github.com/krdn/gon-stock03/pull/327",
+          "자율 모의매매·세션 자가갱신 · 54e0d9d"
+        ],
+        [
+          "PR #328 PaperAutopilotCockpit UI",
+          "https://github.com/krdn/gon-stock03/pull/328",
+          "통합 관제판 · e7ca118"
+        ],
+        [
+          "PR #339 KIS HTTP 500 하드닝",
+          "https://github.com/krdn/gon-stock03/pull/339",
+          "관측·멱등 GET 재시도 · 2c826bb"
+        ],
+        [
+          "PR #343 Phase 0 안전 불변식",
+          "https://github.com/krdn/gon-stock03/pull/343",
+          "6대 안전 불변식 · 8495d86"
+        ],
+        [
+          "PR #348 정규화 체결 원장",
+          "https://github.com/krdn/gon-stock03/pull/348",
+          "broker_executions · 6a24e63"
+        ],
+        [
+          "PR #349 소유권·외부주문 대조",
+          "https://github.com/krdn/gon-stock03/pull/349",
+          "position_owners·foreign_orders · ae36492"
+        ],
+        [
+          "PR #350 백업·P0 알림·systemd",
+          "https://github.com/krdn/gon-stock03/pull/350",
+          "Phase 1A-2 · f9dfcda"
+        ],
+        [
+          "PR #355 KIS 4레인 우선순위 큐",
+          "https://github.com/krdn/gon-stock03/pull/355",
+          "Phase 1B-1A · a079123"
+        ],
+        [
+          "PR #356 KIS IPC 토큰·WAL 예산",
+          "https://github.com/krdn/gon-stock03/pull/356",
+          "Phase 1B-1B · df16776"
+        ],
+        [
+          "PR #359 위험한도 배선",
+          "https://github.com/krdn/gon-stock03/pull/359",
+          "onRiskUpdated · 4976f88"
+        ],
+        [
+          "PR #367 Authorization 마스킹",
+          "https://github.com/krdn/gon-stock03/pull/367",
+          "이슈 #360 종결 · 155cbc3"
+        ],
+        [
+          "PR #374 시계 의존성 제거",
+          "https://github.com/krdn/gon-stock03/pull/374",
+          "signal-book 통합 테스트 · f8c18dd"
+        ]
+      ]
+    },
+    {
+      "id": "next-phase-roadmap",
+      "step": "15",
+      "title": "다음 단계 · 정규장 Shadow 실증 · Phase 2/3 · OPEN 16건",
+      "short": "#334 정규장 실증 · #346 Phase 2 대통합 · #347 Phase 3 Docker 배포",
+      "state": "대기 · OPEN 이슈 16건 (2026-12-07 기준)",
+      "summary": "정규장 /paper shadow 무주문 리허설 및 체결 피드백 실증(#334), Phase 2 paper_probation 포워드 승격 폐루프·중복/UI/문서 대통합(#346), Phase 3 192.168.0.5 표준 Docker 배포·Lease 검증·Go/No-Go(#347), 장전 승인 기반 모의 운용 수용(#197)과 기능·감사 후속 12건이 남아 있다.",
+      "quote": "2026-12-07 원격 GitHub OPEN 이슈 16건 실측 기준: 실거래(Plane L) 영구 잠금·수익성 보장 금지 원칙 아래 주문·전략 기동·운영 배포는 별도 승인 후 진행한다.",
+      "decision": "평일 KRX 정규장 shadow 실증(#334)으로 체결·피드백 관측 근거를 확보한 뒤 Phase 2(#346)와 Phase 3(#347)로 단계 진행한다. 비차단 Minor 8건은 관련 영역 변경 시 일괄 정리한다.",
+      "before": "Phase 0·1A·1B 오프라인 구현·하드닝과 ResearchStore 단일 연결(#376)이 main 5724d0e2에 병합된 상태다.",
+      "after": "정규장 실증(#334·#197), 포워드 승격 폐루프(#346), 운영 서버 Docker 배포(#347) 및 후속 이슈 12건의 수용·종결을 목표로 한다.",
+      "points": [
+        "로드맵·실증(4건): #334(정규장 /paper shadow·체결 피드백 실증), #346(Phase 2 paper_probation 폐루프·중복/UI/문서 대통합), #347(Phase 3 192.168.0.5 Docker·Lease·Go/No-Go), #197(장전 승인 모의 운용 수용)",
+        "기능·운영 후속(4건): #333(기업행위 원장·진단 상위 추적), #337(2027 KRX 공식 공고 대조), #316(CI/E2E 후속·2026-12-15 필수 체크 재검토), #320(#346 연계 /orders 항목 7)",
+        "감사 비차단 Minor(8건): #368(e2e) · #369(orders) · #370(sync-adjusted-daily) · #371(redact) · #372(research-store) · #373(trade) · #375(테스트 시계) · #377(PR #376)"
+      ],
+      "limits": [
+        "16건 모두 OPEN 상태이며 정규장 실증·운영 Docker 배포·실거래 전환은 미검증·미승인.",
+        "주문·취소·전략 기동·운영 배포는 별도 승인 필수."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "이슈 #334 정규장 shadow 실증",
+          "https://github.com/krdn/gon-stock03/issues/334",
+          "/paper 무주문 리허설·피드백 실증"
+        ],
+        [
+          "이슈 #346 Phase 2 대통합",
+          "https://github.com/krdn/gon-stock03/issues/346",
+          "paper_probation 폐루프·다이어트"
+        ],
+        [
+          "이슈 #347 Phase 3 Docker 배포",
+          "https://github.com/krdn/gon-stock03/issues/347",
+          "192.168.0.5·Lease·Go/No-Go"
+        ],
+        [
+          "이슈 #197 장전 모의 운용 수용",
+          "https://github.com/krdn/gon-stock03/issues/197",
+          "승인 기반 모의 운용"
         ]
       ]
     }

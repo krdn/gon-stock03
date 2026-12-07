@@ -1,0 +1,35 @@
+# 전체 17개 화면 기준표 (Screen Inventory)
+
+- **기준일 · 커밋**: `2026-12-07` · `origin/main` `5724d0e2` (PR `#376` 병합 완료)
+- **라우트 구성**: 총 **17개 라우트** (`/` → `/dashboard` 리다이렉트, [`src/App.tsx:365`](../../src/App.tsx))
+  - **업무 화면 16개**: 기본 메뉴 15개([`src/specs.ts:15-31`](../../src/specs.ts)) + 매매 설정 `/settings/trading/*` 1개([`src/App.tsx:343-365`](../../src/App.tsx))
+  - **상단바 읽기 전용 화면 1개**: 우측 상단바 `사용 가이드` `/guide`([`src/App.tsx:86,90-91,357,365`](../../src/App.tsx), PR `#338`)
+- **관련 기준 문서**: [작업 인수인계](../STATE.md) · [사용 가이드(Archify)](../v1-guide.archify.md) · [프로젝트 구조도](../../gon-stock03-structure.html) · [프로젝트 지도](../../.project-map/index.html) · [시스템 설계](workbench.md) · [전략 기준표](../plans/strategy-rules.md)
+
+## 17개 화면 정적 실측 기준표 (`5724d0e2`)
+
+| # | 라우트 · 화면명 | 진입 경로 | 엔트리 · 주요 하위 모듈 (실측 줄 범위/줄 수) | UI/UX v2 기준선 PR · 후속 반영 (`#304`~`#366`) 및 핵심 동작 |
+| --- | --- | --- | --- | --- |
+| 1 | `/dashboard` 대시보드 | 좌측 메뉴 · `/` 기본 리다이렉트 | `src/pages/Dashboard.tsx:167-1175` (`Workspace.tsx:15` re-export), `dashboard-helpers.ts`(2,273줄), `dashboard-v2.css`(1,413줄), `DashboardHelpPanel.tsx`(293줄) | v2 `#284` `1a17f6f` · `#298` `946d461` · 후속 `#309`(KIS 모의 기본 65:35 클린 라이트 Phase 1, 우측 `오늘 할 일` 최대 3건/모바일 2건, 금액 미노출 보조 환경 1줄 스트립, 장전 계획 1줄 요약, 접힘 `<details>` 진단·백업, POST 0건 읽기 전용). |
+| 2 | `/market` 시장 탐색 | 좌측 메뉴 | `src/pages/MarketExplorer.tsx:134-2064` (`watchOnly=false`), `market-explorer-helpers.ts`(1,484줄) | v2 `#289` `db5429e` · `#298` `946d461` · 공식 종목 마스터 검색·필터(공개 마스터/합성 예시 출처 구분), 페이지 최대 8종목 KIS REST 순차 현재가, 관심 등록/해제, `/trade`·`/paper` 연계. |
+| 3 | `/watchlist` 관심종목 | 좌측 메뉴 | `src/App.tsx:30` → `src/pages/MarketExplorer.tsx:134-2064` (`watchOnly=true`), `WatchlistQuickAdd.tsx`(162줄), `WatchlistLowerWorkbench.tsx`(554줄), `watchlist-helpers.ts`(1,459줄) | v2 `#296` `81828a7` · `#298` `946d461` · 빠른 추가, 하단 비교 작업대, 페이지 최대 8종목 순차 시세, 상세 초점 복귀 및 `/trade`·`/paper` 코드 전달. |
+| 4 | `/trade` 트레이딩 | 좌측 메뉴 · 종목 상세 링크 | `src/pages/Trading.tsx:29-1000`, `src/pages/LiveTrading.tsx:43-964`, `trade-helpers.ts`(984줄) | v2 `#261` `9ddfd30` · 후속 `#305`·`#308`·`#310`·`#311`·`#366`(`#307`·`#312` 종결). 실제 시세 탭 KIS 현재가·일봉·실시간 10단계 호가(`LiveTrading.tsx:750-840`)·당일 체결 분봉(최대 30개). DEMO 탭 지정가·시장가 즉시 체결·미체결 인라인 정정(`POST /api/orders/revise`)·매도 거래세 0.20%(ETF 면제)·수수료 상수 단일화·단축키(`?`, `1~4`). |
+| 5 | `/orders` 주문·체결 | 좌측 메뉴 · 대시보드/모의 매매 링크 | `src/pages/Orders.tsx:156-3208` (`DemoOrdersWorkspace` L386, `KisOrdersWorkspace` L1842), `orders-helpers.ts`(1,504줄), `src/components/HistoryOrder.tsx`(173줄) | v2 `#263` `9460dd2` · 후속 `#318` `9e98fda`·`#319` `e4539cc`·`#322`·`#364`(`#317` 종결, `#320` 항목 1~6 정리·항목 7은 Phase 2 `#346` 연계). `Trading.tsx`에서 분리, KIS 모의 기본 2축 클린 라이트 UI, 단건 감사 타임라인 온디맨드(`GET /api/kis/audit?requestId=...&view=timeline`, L1997), DEMO 인라인 정정·취소·409 경합 안내, CSV/JSON 내보내기, `runSyncStateAfterAction` 15초 타임아웃(`orders-helpers.ts:204-297`), 기간 필터 탭 복귀 표·`<details>`·포커스 유지 + Fail-Closed. |
+| 6 | `/portfolio` 포트폴리오 | 좌측 메뉴 | `src/pages/Workspace.tsx:54-531`, `src/components/MorningPortfolio.tsx:89-580` | v2 `#265` `1808799` · KIS 모의/DEMO 분리 자산·보유·평가손익·비중 바, 장전 포트폴리오 운용 패널(`MorningPortfolio`, Step 0 반대 근거 대비·승인). |
+| 7 | `/strategies` 전략 스튜디오 | 좌측 메뉴 · 대시보드 링크 | `src/pages/Research.tsx:1-9` (re-export) → `src/components/research/StrategiesView.tsx:87-890` (`Strategies` L87, `StrategyStudio` L733), `OverviewTab.tsx`(393줄), `EvolutionTab.tsx`(1,423줄), `GenomesTab.tsx`(812줄), `GuardrailsTab.tsx`(791줄), `ValidationTab.tsx`(398줄), `ArenaTab.tsx`(724줄), `PlaybookGuideSection.tsx`(842줄), `research-api.ts`(1,094줄), `research-helpers.ts`(1,122줄, `STUDIO_TABS` L47-90) | 선행 1~5단계 `#231`~`#254` `f268790`(목표 20종 중 18종 구현, 08·17 제외) · 후속 `#325`·`#326`·`#329`(7탭 UI/UX v2: Overview·Evolution·Genomes·Guardrails·Validation·Arena·운영 전략, 진행과정·수동 재현 5단계·자동화 CLI 프리셋, 읽기 전용 `autopilot-status`·`paper-feedback` 연동 `research-api.ts:1087-1094`, Plane L 영구 잠금). |
+| 8 | `/backtest` 백테스트 | 좌측 메뉴 · 데이터 상태 링크 | `src/components/research/BacktestView.tsx:38-257`, `StoredBacktest.tsx`(1,168줄), `DemoBacktest.tsx`(213줄) | 선행 1~5단계 `#231`~`#254` `f268790` · KIS 저장 일봉(SHA256 고정 입력 재현 검증) 및 DEMO 합성 봉 백테스트 분리 실행·비교. |
+| 9 | `/risk` 위험관리 | 좌측 메뉴 · 전 화면 헤더 우측 `.risk-shortcut` | `src/pages/Operations.tsx:125-950`, `src/styles.css:230-297` | v2 `#267` `7bbb32e` · 후속 `#342`·`#359`. 공통 위험 한도(`POST /api/risk` → `onRiskUpdated` 배선), 긴급정지 켜기/재개(`POST /api/risk/halt`), 전 화면 헤더 우측 비상 지름길(`.risk-shortcut`) 모바일/태블릿 44px 터치 타깃 복구. |
+| 10 | `/journal` 매매일지 | 좌측 메뉴 | `src/pages/Operations.tsx:1101-2004` | v2 `#269` `61eedb1` · 로컬 SQLite 메모(최대 2,000자/2,000건), 자동 복기 태그·검색·스트릭·CSV/JSON 내보내기. |
+| 11 | `/alerts` 알림·이벤트 | 좌측 메뉴 · 상단바 알림 아이콘 | `src/pages/Alerts.tsx:348-1556` (`Operations.tsx:2005` re-export) | v2 `#271` `f387cef` · 최대 1,000건 운영·주문·차단·감사 이벤트 필터·그룹화·읽음 처리·원인 화면 링크·내보내기. |
+| 12 | `/data` 데이터 상태 | 좌측 메뉴 | `src/pages/DataInventory.tsx:917-3013` (`DailyDetail` L503, `Operations.tsx:2006` re-export) | v2 `#273` `59578f5` · 종목 마스터·저장 KIS 일봉(`daily_runs` 달력 누락·중복·수정/원주가 정책)·장후 동기화(`market_sync_runs`)·장전 스캔(`morning_daily_bars`) 출처 분리·신선도·DEMO 합성 출처 점검. |
+| 13 | `/settings` 연결·설정 | 좌측 메뉴 · 상단바 연결 상태 | `src/pages/Settings.tsx:311-1697` (`Operations.tsx:2007` re-export) | v2 `#259` `712ee8f` · `#275` `66aac9d` · 필수 설정·Infisical 주입·KIS 토큰·잔고 단계별 진단 및 오류 복구 안내. |
+| 14 | `/settings/trading/*` 매매 설정 | `/settings` 헤더 버튼 · 주문/위험관리 링크 | `src/pages/TradingSettings.tsx:1585-2258`, `src/components/PaperQuantitySetting.tsx:10-59`, `src/components/RiskLimitSettings.tsx`(137줄), `src/components/TradingPolicyFields.tsx`(351줄) | v2 `#277` `4097a33` · `#282` `d16cc4d` · 일반 한도와 3단계 한정 실행(`once`)·전략 계약(`strategy`) 편집·사전 점검·고정. |
+| 15 | `/paper` KIS 모의 매매 | 좌측 메뉴 · 종목/트레이딩 링크 | `src/pages/Paper.tsx:171-2387`, `src/components/PaperAutopilotCockpit.tsx:87-1818`(마운트 `Paper.tsx:1151`), `src/components/PaperCancellation.tsx`(216줄) | v2 `#280` `363e8e2` · `#282` `d16cc4d` · 후속 `#327`·`#328`·`#331`. 자율 모의매매 통합 관제판(`Shadow 관찰` ↔ `KIS 모의 자동발주` 명시적 확인 전환, 후보/포지션/로그 3탭, Arm/Disarm, 장후 요약) 및 수동 모의 주문·복구·잔량 취소. |
+| 16 | `/design` 설계실 | 좌측 메뉴 · 전 화면 `화면 설계` 버튼 | `src/pages/Design.tsx:101-817` (6탭 정의 L54-56), `src/pages/design-helpers.ts`(1,325줄) | v2 `#300` `6ebdcdc1` · 후속 `#304`(`#301` 비차단 Low 3건 종결). 16업무화면 HUD·통합 검색·안전 경계 매트릭스·로컬 백업·접근성 정리. |
+| 17 | `/guide` 사용 가이드 | 우측 상단바 `사용 가이드` (`App.tsx:86,90-91,357`) | `src/pages/Guide.tsx:62-784` (`GUIDE_SECTIONS` L39-45), `src/pages/guide-helpers.ts`(1,536줄; 6단계 L184, 트러블슈팅 L306, 16화면 카드 L447, 실시간 요약 L633) | `#338` 신규 추가. 100% 읽기 전용(추가 fetch 0건·POST 0건), 5개 섹션(실시간 안전 요약·6단계 사용 흐름·왜 주문이 안 나가지?·16개 화면 지도·핵심 동작 원리) 시각화 안내. |
+
+## 하위 모듈 및 공통 경계 요약
+
+- **라우팅 · 공통 상태**: [`src/App.tsx`](../../src/App.tsx) (371줄) · [`src/specs.ts`](../../src/specs.ts) (31줄) · [`src/components/ui.tsx`](../../src/components/ui.tsx) (35줄) · [`src/styles.css`](../../src/styles.css) (297줄) · [`vite.config.ts`](../../vite.config.ts) (16줄, `.secrets/**`·`.local/**` 403 차단).
+- **시각화·캡처 보존**: [`docs/v1-guide.archify.md`](../v1-guide.archify.md) 내 기존 16개 화면 캡처 PNG는 `2026-11-17~20` 검증 참고 기록으로 보존하며, `/guide`는 캡처 없이 텍스트·링크·`@source`로 안내한다.
+- **안전 경계**: 실거래(Plane L) 영구 잠금, 다종목·`05`·`20` KIS 실시간 차단 유지, 주문·취소·전략 실행·운영 배포는 별도 승인이 필요하다.
