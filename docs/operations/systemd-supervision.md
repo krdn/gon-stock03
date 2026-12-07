@@ -162,7 +162,7 @@ npm run prod:ctl -- status
 - 반면 `npm run dev:isolated`는 KIS 자격증명을 모두 제거한 DEMO 전용 모드이며 `.local/isolated-runtime/{account-leases,kis-ipc}`를 사용하여 운영 상태 디렉터리와 물리적으로도 접촉하지 않습니다.
 
 ### 4.2 일일 정기 온라인 백업 및 복원 리허설 (`backup:sqlite` / `backup:verify`)
-- `gon-stock03-backup.timer`가 평일 `16:10:00 Asia/Seoul`마다 `gon-stock03-backup.service`를 트리거하며, `prod-ops.lock` `flock` 보호 하에 온라인 백업(`scripts/backup-sqlite.ts`)과 `0700` 사본 복원 리허설(`scripts/backup-sqlite.ts --verify`, `npm run backup:verify`와 동일 검증 코어)을 연속 실행합니다.
+- `gon-stock03-backup.timer`가 평일 `16:10:00 Asia/Seoul`마다 `gon-stock03-backup.service`를 트리거하며, 단일 끊김 없는 `prod-ops.lock` 커널 `flock` 보호 하에 온라인 백업과 `0700` 사본 복원 리허설(`scripts/backup-sqlite.ts --and-verify`, `npm run backup:verify`와 동일 검증 코어)을 한 프로세스 안에서 원자적으로 수행합니다.
 - 수동 점검이 필요할 때:
   ```bash
   npm run backup:verify -- --backup-dir ~/.local/state/gon-stock03/backups --live-data-dir ~/.local/share/gon-stock03/data --temp-dir ~/.local/state/gon-stock03/rehearsal

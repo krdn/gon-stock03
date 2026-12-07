@@ -63,15 +63,21 @@ const NON_TERMINAL_ORDER_STATUSES = new Set([
   'revising',
 ]);
 
-const ACTIVE_AUTOPILOT_PHASES = new Set([
-  'armed',
-  'trading',
-  'protective_only',
-  'entering',
-  'exiting',
-  'cancelling',
-  'reconciling',
-  'evaluating',
+export const SAFE_DEPLOY_AUTOPILOT_PHASES: ReadonlySet<string> = new Set([
+  'disarmed',
+  'post_close_done',
+  'restricted_disabled',
+  'halted',
+]);
+
+const KNOWN_SYSTEMCTL_STATES: ReadonlySet<string> = new Set([
+  'active',
+  'reloading',
+  'inactive',
+  'failed',
+  'activating',
+  'deactivating',
+  'maintenance',
 ]);
 
 export type ProdCtlSubcommand = 'status' | 'init' | 'deploy' | 'rollback' | 'restore';
@@ -91,13 +97,16 @@ export type ProdCtlErrorCode =
   | 'LIVE_OPEN_BROKER_ORDERS'
   | 'INIT_ALREADY_EXISTS'
   | 'INIT_SOURCE_INVALID'
+  | 'INIT_SERVICE_NOT_STOPPED'
   | 'GIT_TARGET_INVALID'
   | 'SECRET_FILE_DETECTED'
   | 'REHEARSAL_ROW_COUNT_MISMATCH'
   | 'STAGING_BUILD_FAILED'
   | 'PREVIOUS_RELEASE_MISSING'
+  | 'DEPLOY_METADATA_MISSING_OR_CORRUPT'
   | 'SCHEMA_INCOMPATIBLE_FOR_ROLLBACK'
   | 'HEALTHCHECK_FAILED_AUTO_ROLLED_BACK'
+  | 'AUTO_ROLLBACK_HEALTHCHECK_FAILED'
   | 'HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED'
   | 'HEALTHCHECK_FAILED'
   | 'RESTORE_CONFIRMATION_REQUIRED'
@@ -166,16 +175,22 @@ export interface KrxTimeGuardEvaluation {
 export interface LoopbackListenerEntry {
   localAddress: string;
   port: number;
+  pids: number[];
 }
 
 export interface ProdCtlSystemctlAdapter {
   isActive: () => Promise<string>;
+  getMainPid: () => Promise<number | null>;
   start: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
 export interface ProdCtlDependencies {
   now?: () => number;
+  homeDir?: string;
+  kisLockPath?: string;
+  primaryPort?: number;
+  compatPort?: number;
   systemctl?: ProdCtlSystemctlAdapter;
   fetchJson?: (url: string, timeoutMs?: number) => Promise<{ status: number; body: unknown }>;
   inspectLoopbackListeners?: (ports: readonly number[]) => Promise<LoopbackListenerEntry[]>;
@@ -460,6 +475,46 @@ export async function defaultAcquireExclusiveFlocks(
   }
 }
 
+/**
+ * `systemctl --user is-active` 실행 결과를 안전하게 분류한다(Fail-Closed):
+ * - 정지 또는 미설치 유닛이 stdout에 `'inactive'`/`'failed'`를 출력하고 비0 종료(exit 3/4)하는 것은 정상 정지 상태다.
+ * - 반면 D-Bus 연결 실패·프로세스 오류 등으로 stdout이 비어 있거나 알 수 없는 문자열이면 `'unknown'`을 반환해
+ *   `--offline-service`, `init --import-from`, `restore`, 온라인 `deploy`/`rollback`을 모두 Fail-Closed 차단한다.
+ */
+export function classifySystemctlIsActiveResult(res: {
+  status: number | null;
+  stdout?: string | null;
+  error?: Error;
+}): string {
+  if (res.error) {
+    return 'unknown';
+  }
+  const out = (res.stdout ?? '').trim();
+  if (!out || !KNOWN_SYSTEMCTL_STATES.has(out)) {
+    return 'unknown';
+  }
+  if (out === 'active') {
+    return res.status === 0 ? 'active' : 'unknown';
+  }
+  return out;
+}
+
+export function parseSystemctlMainPidResult(res: {
+  status: number | null;
+  stdout?: string | null;
+  error?: Error;
+}): number | null {
+  if (res.error || res.status !== 0) {
+    return null;
+  }
+  const raw = (res.stdout ?? '').trim();
+  if (!/^\d+$/.test(raw)) {
+    return null;
+  }
+  const pid = Number(raw);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
 export function createDefaultSystemctlAdapter(
   unitName = PROD_SERVICE_UNIT,
 ): ProdCtlSystemctlAdapter {
@@ -469,8 +524,18 @@ export function createDefaultSystemctlAdapter(
         encoding: 'utf8',
         timeout: 10_000,
       });
-      const out = (res.stdout ?? '').trim();
-      return out || (res.status === 0 ? 'active' : 'inactive');
+      return classifySystemctlIsActiveResult(res);
+    },
+    async getMainPid(): Promise<number | null> {
+      const res = spawnSync(
+        'systemctl',
+        ['--user', 'show', '-p', 'MainPID', '--value', unitName],
+        {
+          encoding: 'utf8',
+          timeout: 10_000,
+        },
+      );
+      return parseSystemctlMainPidResult(res);
     },
     async start(): Promise<void> {
       const res = spawnSync('systemctl', ['--user', 'start', unitName], {
@@ -537,22 +602,43 @@ export function parseSsListenersOutput(
     const port = Number(localCol.slice(lastColon + 1));
     if (!Number.isInteger(port) || !portSet.has(port)) continue;
     const cleanAddr = rawAddr.replace(/^\[|\]$/g, '').split('%')[0] ?? rawAddr;
-    entries.push({ localAddress: cleanAddr, port });
+    const pids: number[] = [];
+    const usersIdx = line.indexOf('users:((');
+    if (usersIdx >= 0) {
+      const usersSection = line.slice(usersIdx);
+      for (const match of usersSection.matchAll(/\bpid=(\d+)\b/g)) {
+        const pid = Number(match[1]);
+        if (Number.isSafeInteger(pid) && pid > 0 && !pids.includes(pid)) {
+          pids.push(pid);
+        }
+      }
+    }
+    entries.push({ localAddress: cleanAddr, port, pids });
   }
   return entries;
 }
 
 export async function defaultInspectLoopbackListeners(
   ports: readonly number[],
+  runSs: (args: readonly string[]) => {
+    status: number | null;
+    stdout?: string | null;
+    stderr?: string | null;
+    error?: Error;
+  } = (args) =>
+    spawnSync('/usr/bin/ss', args, {
+      encoding: 'utf8',
+      timeout: 5_000,
+    }),
 ): Promise<LoopbackListenerEntry[]> {
   if (ports.length === 0) return [];
   const expr = `( ${ports.map((p) => `sport = :${p}`).join(' or ')} )`;
-  const res = spawnSync('/usr/bin/ss', ['-H', '-ltn', expr], {
-    encoding: 'utf8',
-    timeout: 5_000,
-  });
-  if (res.status !== 0) {
-    return [];
+  const res = runSs(['-H', '-ltnp', expr]);
+  if (res.error || res.status !== 0) {
+    throw new ProdCtlError(
+      'LIVE_STATE_UNREACHABLE',
+      `루프백 리스너 조회(/usr/bin/ss -H -ltnp) 실패(status=${String(res.status)}): ${res.error?.message ?? (res.stderr || '').trim()}`,
+    );
   }
   return parseSsListenersOutput(res.stdout ?? '', ports);
 }
@@ -770,10 +856,10 @@ function inspectOfflineWorkspaceDbUnsettled(dataDir: string): {
           db.prepare('PRAGMA table_info(foreign_orders)').all() as Array<{ name?: unknown }>
         ).map((c) => String(c.name ?? '')),
       );
-      if (cols.has('status') && cols.has('remaining_qty')) {
+      if (cols.has('status')) {
         const r = db
           .prepare(
-            "SELECT COUNT(*) AS cnt FROM foreign_orders WHERE status IN ('pending_match', 'unacknowledged') OR (status != 'expired_zero_fill' AND remaining_qty > 0)",
+            "SELECT COUNT(*) AS cnt FROM foreign_orders WHERE status IN ('pending_match', 'unacknowledged')",
           )
           .get() as { cnt?: unknown };
         unacknowledgedForeignCount = Number(r?.cnt ?? 0);
@@ -788,6 +874,57 @@ function inspectOfflineWorkspaceDbUnsettled(dataDir: string): {
   } finally {
     db.close();
   }
+}
+
+function verifyLoopbackListenersOwnedByMainPid(params: {
+  listeners: readonly LoopbackListenerEntry[];
+  requiredPorts: readonly number[];
+  mainPid: number;
+}): string | null {
+  const { listeners, requiredPorts, mainPid } = params;
+  const nonLoopback = listeners.filter((l) => l.localAddress !== '127.0.0.1');
+  if (nonLoopback.length > 0) {
+    return `비루프백 바인딩 감지(${nonLoopback.map((l) => `${l.localAddress}:${l.port}`).join(', ')})`;
+  }
+  for (const requiredPort of requiredPorts) {
+    const portListeners = listeners.filter(
+      (l) => l.localAddress === '127.0.0.1' && l.port === requiredPort,
+    );
+    if (portListeners.length === 0) {
+      const foundPorts = [...new Set(listeners.map((l) => l.port))].join(',');
+      return `필수 포트(127.0.0.1:${requiredPort}) 리스너 미확인(감지: ${foundPorts || '없음'})`;
+    }
+    for (const entry of portListeners) {
+      if (!Array.isArray(entry.pids) || entry.pids.length === 0) {
+        return `포트 127.0.0.1:${requiredPort} 리스너의 소유 PID(pid=)가 누락되었습니다(MainPID=${mainPid}).`;
+      }
+      if (entry.pids.some((pid) => pid !== mainPid)) {
+        return `포트 127.0.0.1:${requiredPort} 리스너 소유 PID(${entry.pids.join(',')})가 서비스 MainPID(${mainPid})와 일치하지 않습니다.`;
+      }
+    }
+  }
+  return null;
+}
+
+async function assertServiceStoppedAndPortsFree(params: {
+  paths: ProdLayoutPaths;
+  systemctl: ProdCtlSystemctlAdapter;
+  inspectLoopbackListeners: (ports: readonly number[]) => Promise<LoopbackListenerEntry[]>;
+  errorCode: ProdCtlErrorCode;
+  operationLabel: string;
+}): Promise<{ serviceState: string }> {
+  const { paths, systemctl, inspectLoopbackListeners, errorCode, operationLabel } = params;
+  const serviceState = await systemctl.isActive();
+  const listeners = await inspectLoopbackListeners([paths.compatPort, paths.primaryPort]);
+  const trulyStopped =
+    (serviceState === 'inactive' || serviceState === 'failed') && listeners.length === 0;
+  if (!trulyStopped) {
+    throw new ProdCtlError(
+      errorCode,
+      `${operationLabel}은(는) ${PROD_SERVICE_UNIT}가 실제 정지(inactive/failed) 상태이고 ${paths.compatPort}/${paths.primaryPort} 리스너가 0개일 때만 허용됩니다(현재 service=${serviceState}, listeners=${listeners.length}).`,
+    );
+  }
+  return { serviceState };
 }
 
 async function verifyLiveServiceDeploySafe(params: {
@@ -810,7 +947,7 @@ async function verifyLiveServiceDeploySafe(params: {
     if (!trulyStopped) {
       throw new ProdCtlError(
         'OFFLINE_FLAG_MISMATCH',
-        `--offline-service는 서비스가 실제 정지(inactive/failed)이고 4303/4304 리스너가 0개일 때만 허용됩니다(현재 service=${serviceState}, listeners=${listeners.length}).`,
+        `--offline-service는 서비스가 실제 정지(inactive/failed)이고 ${paths.compatPort}/${paths.primaryPort} 리스너가 0개일 때만 허용됩니다(현재 service=${serviceState}, listeners=${listeners.length}).`,
       );
     }
     const offlineCheck = inspectOfflineWorkspaceDbUnsettled(paths.dataDir);
@@ -820,7 +957,39 @@ async function verifyLiveServiceDeploySafe(params: {
         `오프라인 원장에 비종결 주문(${offlineCheck.unsettledOrderCount}건)이 남아 있어 배포·롤백을 거부했습니다. 먼저 서버를 기동해 /paper 화면에서 원장을 대조·정리하세요.`,
       );
     }
+    if (offlineCheck.unacknowledgedForeignCount > 0) {
+      throw new ProdCtlError(
+        'LIVE_OPEN_BROKER_ORDERS',
+        `오프라인 원장에 미확인 외부 주문(${offlineCheck.unacknowledgedForeignCount}건)이 남아 있어 배포·롤백을 거부했습니다. 먼저 서버를 기동해 /paper 화면에서 원장을 대조·정리하세요.`,
+      );
+    }
     return { serviceState, onlineVerified: false };
+  }
+
+  if (serviceState !== 'active') {
+    throw new ProdCtlError(
+      'OFFLINE_FLAG_MISMATCH',
+      `온라인 배포·롤백은 ${PROD_SERVICE_UNIT}가 active 상태일 때만 허용됩니다(현재 service=${serviceState}). 비관리 외부 프로세스 응답 오인(split-brain)을 막기 위해 차단했습니다. 서비스가 실제 정지된 상태라면 리스너 종료 확인 후 --offline-service를 명시하세요.`,
+    );
+  }
+
+  const mainPid = await systemctl.getMainPid();
+  if (mainPid === null || !Number.isSafeInteger(mainPid) || mainPid <= 0) {
+    throw new ProdCtlError(
+      'OFFLINE_FLAG_MISMATCH',
+      `${PROD_SERVICE_UNIT}의 MainPID(${String(mainPid)})를 확인할 수 없어 온라인 배포·롤백을 차단했습니다(Fail-Closed).`,
+    );
+  }
+  const ownerErr = verifyLoopbackListenersOwnedByMainPid({
+    listeners,
+    requiredPorts: [paths.compatPort, paths.primaryPort],
+    mainPid,
+  });
+  if (ownerErr) {
+    throw new ProdCtlError(
+      'OFFLINE_FLAG_MISMATCH',
+      `${PROD_SERVICE_UNIT} 리스너 PID 소유권 검증 실패로 온라인 배포·롤백을 차단했습니다: ${ownerErr}`,
+    );
   }
 
   let stateResp: { status: number; body: unknown };
@@ -854,10 +1023,10 @@ async function verifyLiveServiceDeploySafe(params: {
   }
 
   const phase = typeof autopilot.phase === 'string' ? autopilot.phase : '';
-  if (ACTIVE_AUTOPILOT_PHASES.has(phase)) {
+  if (!SAFE_DEPLOY_AUTOPILOT_PHASES.has(phase)) {
     throw new ProdCtlError(
       'LIVE_TRADING_PHASE_ACTIVE',
-      `자율 운용이 활성 단계(${phase})에 있어 배포·재기동을 거부했습니다. 먼저 수동 disarm 및 대기열 종료를 확인하세요.`,
+      `자율 운용 단계(${phase || 'unknown'})가 안전 정지 허용 단계(disarmed/post_close_done/restricted_disabled/halted)가 아니어서 배포·재기동을 거부했습니다(Fail-Closed). 먼저 수동 disarm 및 대기열 종료를 확인하세요.`,
     );
   }
 
@@ -874,18 +1043,9 @@ async function verifyLiveServiceDeploySafe(params: {
                 if (typeof item !== 'object' || item === null) return false;
                 const rec = item as {
                   status?: unknown;
-                  remainingQty?: unknown;
                   acknowledgedAt?: unknown;
                 };
                 if (rec.status === 'unacknowledged' || rec.status === 'pending_match') return true;
-                if (
-                  rec.status !== 'expired_zero_fill' &&
-                  rec.status !== 'acknowledged' &&
-                  typeof rec.remainingQty === 'number' &&
-                  rec.remainingQty > 0
-                ) {
-                  return true;
-                }
                 return rec.status === undefined && !rec.acknowledgedAt;
               }).length
             : 0;
@@ -944,19 +1104,94 @@ async function verifyLiveServiceDeploySafe(params: {
   return { serviceState, onlineVerified: true };
 }
 
+export function isForbiddenSecretRelativePath(relPath: string): boolean {
+  const normalized = relPath.replaceAll('\\', '/').replace(/^\.?\//, '');
+  if (!normalized) return false;
+  const segments = normalized.split('/').filter((seg) => seg.length > 0);
+  if (segments.length === 0) return false;
+  if (segments.includes('.secrets')) {
+    return true;
+  }
+  const fileName = segments.at(-1)!;
+  if (fileName === '.env.example') {
+    return false;
+  }
+  if (fileName === '.env' || fileName.startsWith('.env.')) {
+    return true;
+  }
+  if (/\.(pem|key|p12|pfx)$/i.test(fileName)) {
+    return true;
+  }
+  if (/infisical-(?:auth|dev).*\.json$/i.test(fileName)) {
+    return true;
+  }
+  return false;
+}
+
 function assertNoSecretFilesInDirectory(rootDir: string): void {
-  const entries = readdirSync(rootDir);
-  for (const name of entries) {
-    if (name === '.env.example') continue;
-    if (
-      name === '.env' ||
-      name.startsWith('.env.') ||
-      name === '.secrets' ||
-      /\.(pem|key|p12|pfx)$/i.test(name)
-    ) {
+  const walk = (dirPath: string, relPrefix: string): void => {
+    const entries = readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const name = entry.name;
+      if (name === '.git' || name === 'node_modules') continue;
+      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+      if (isForbiddenSecretRelativePath(relPath)) {
+        throw new ProdCtlError(
+          'SECRET_FILE_DETECTED',
+          `스테이징 디렉터리에 평문 시크릿·환경 파일(${relPath})이 감지되어 배포를 차단했습니다.`,
+        );
+      }
+      if (entry.isDirectory()) {
+        walk(join(dirPath, name), relPath);
+      }
+    }
+  };
+  walk(rootDir, '');
+}
+
+function assertNoTrackedOrCommittedSecretPaths(repoDir: string, targetSha: string): void {
+  const lsFiles = spawnSync('git', ['-C', repoDir, 'ls-files', '-z'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (lsFiles.error || lsFiles.status !== 0) {
+    throw new ProdCtlError(
+      'GIT_TARGET_INVALID',
+      `소스 저장소 추적 파일 목록 조회(git ls-files)에 실패했습니다: ${lsFiles.error?.message ?? (lsFiles.stderr || '').trim()}`,
+    );
+  }
+  for (const trackedPath of (lsFiles.stdout ?? '').split('\0')) {
+    if (!trackedPath) continue;
+    if (isForbiddenSecretRelativePath(trackedPath)) {
       throw new ProdCtlError(
         'SECRET_FILE_DETECTED',
-        `워킹트리/스테이징 디렉터리에 평문 시크릿·환경 파일(${name})이 감지되어 배포를 차단했습니다.`,
+        `Git 추적 인덱스에 평문 시크릿·환경 파일(${trackedPath})이 포함되어 배포를 차단했습니다.`,
+      );
+    }
+  }
+
+  const lsTree = spawnSync(
+    'git',
+    ['-C', repoDir, 'ls-tree', '-r', '-z', '--name-only', targetSha],
+    {
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  if (lsTree.error || lsTree.status !== 0) {
+    throw new ProdCtlError(
+      'GIT_TARGET_INVALID',
+      `대상 커밋(${targetSha.slice(0, 12)}) 트리 파일 조회(git ls-tree)에 실패했습니다: ${lsTree.error?.message ?? (lsTree.stderr || '').trim()}`,
+    );
+  }
+  for (const committedPath of (lsTree.stdout ?? '').split('\0')) {
+    if (!committedPath) continue;
+    if (isForbiddenSecretRelativePath(committedPath)) {
+      throw new ProdCtlError(
+        'SECRET_FILE_DETECTED',
+        `대상 커밋(${targetSha.slice(0, 12)})에 평문 시크릿·환경 파일(${committedPath})이 커밋되어 배포를 차단했습니다.`,
       );
     }
   }
@@ -967,7 +1202,6 @@ export async function defaultResolveAndVerifyGitTarget(params: {
   requestedRef?: string;
 }): Promise<{ targetSha: string; shortSha: string }> {
   const repoDir = assertNoSymlinkInChain(params.sourceRepoDir);
-  assertNoSecretFilesInDirectory(repoDir);
 
   const ref = params.requestedRef?.trim() || 'HEAD';
   const rev = spawnSync('git', ['-C', repoDir, 'rev-parse', '--verify', `${ref}^{commit}`], {
@@ -981,6 +1215,9 @@ export async function defaultResolveAndVerifyGitTarget(params: {
     );
   }
   const targetSha = rev.stdout.trim();
+
+  // 미추적 로컬 .gitignore 디렉터리(.secrets/ 등)는 허용하되, Git에 추적/커밋된 시크릿 경로는 즉시 거부한다.
+  assertNoTrackedOrCommittedSecretPaths(repoDir, targetSha);
 
   // origin/main 유효 조상/헤드 검증
   const originRef = spawnSync(
@@ -1102,9 +1339,36 @@ function readReleaseSha(releaseDir: string): string | null {
 }
 
 function readLastDeployMetadata(lastDeployPath: string): LastDeployMetadata | null {
-  if (!existsSync(lastDeployPath)) return null;
+  const st = lstatSync(lastDeployPath, { throwIfNoEntry: false });
+  if (!st) return null;
+  if (st.isSymbolicLink() || !st.isFile()) return null;
   try {
-    return JSON.parse(readFileSync(lastDeployPath, 'utf8')) as LastDeployMetadata;
+    const raw: unknown = JSON.parse(readFileSync(lastDeployPath, 'utf8'));
+    if (typeof raw !== 'object' || raw === null) return null;
+    const obj = raw as Record<string, unknown>;
+    if (obj.schemaVersion !== 1) return null;
+    if (typeof obj.activeSha !== 'string' || obj.activeSha.trim().length === 0) return null;
+    if (obj.previousSha !== null && typeof obj.previousSha !== 'string') return null;
+    if (
+      typeof obj.preDeployBackupSnapshot !== 'string' ||
+      obj.preDeployBackupSnapshot.trim().length === 0
+    ) {
+      return null;
+    }
+    if (
+      typeof obj.preSchemaUserVersion !== 'number' ||
+      !Number.isInteger(obj.preSchemaUserVersion) ||
+      obj.preSchemaUserVersion < 0
+    ) {
+      return null;
+    }
+    if (typeof obj.preSchemaHash !== 'string' || !/^[0-9a-f]{64}$/i.test(obj.preSchemaHash)) {
+      return null;
+    }
+    if (typeof obj.deployedAt !== 'string' || obj.deployedAt.trim().length === 0) return null;
+    if (obj.rolledBackAt !== undefined && typeof obj.rolledBackAt !== 'string') return null;
+    if (obj.rollbackReason !== undefined && typeof obj.rollbackReason !== 'string') return null;
+    return obj as unknown as LastDeployMetadata;
   } catch {
     return null;
   }
@@ -1112,55 +1376,66 @@ function readLastDeployMetadata(lastDeployPath: string): LastDeployMetadata | nu
 
 async function verifyPostStartHealth(params: {
   paths: ProdLayoutPaths;
+  systemctl: ProdCtlSystemctlAdapter;
   fetchJson: (url: string, timeoutMs?: number) => Promise<{ status: number; body: unknown }>;
   inspectLoopbackListeners: (ports: readonly number[]) => Promise<LoopbackListenerEntry[]>;
   retries: number;
   retryDelayMs: number;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const { paths, fetchJson, inspectLoopbackListeners, retries, retryDelayMs } = params;
+  const { paths, systemctl, fetchJson, inspectLoopbackListeners, retries, retryDelayMs } = params;
   let lastReason = '헬스체크 미수행';
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const [primaryState, compatState, researchOverview, listeners] = await Promise.all([
-        fetchJson(`http://127.0.0.1:${paths.primaryPort}/api/state`, 3_000),
-        fetchJson(`http://127.0.0.1:${paths.compatPort}/api/state`, 3_000),
-        fetchJson(`http://127.0.0.1:${paths.primaryPort}/api/research/overview`, 3_000),
-        inspectLoopbackListeners([paths.compatPort, paths.primaryPort]),
+      const [serviceState, mainPid] = await Promise.all([
+        systemctl.isActive(),
+        systemctl.getMainPid(),
       ]);
 
-      const checkDisarmed = (resp: { status: number; body: unknown }, label: string): string | null => {
-        if (resp.status !== 200 || typeof resp.body !== 'object' || resp.body === null) {
-          return `${label} HTTP ${resp.status}`;
+      if (serviceState !== 'active') {
+        lastReason = `${PROD_SERVICE_UNIT} 상태가 active가 아닙니다(현재: ${serviceState})`;
+      } else if (mainPid === null || !Number.isSafeInteger(mainPid) || mainPid <= 0) {
+        lastReason = `${PROD_SERVICE_UNIT} 유효한 MainPID 조회 실패(MainPID=${String(mainPid)})`;
+      } else {
+        const [primaryState, compatState, researchOverview, listeners] = await Promise.all([
+          fetchJson(`http://127.0.0.1:${paths.primaryPort}/api/state`, 3_000),
+          fetchJson(`http://127.0.0.1:${paths.compatPort}/api/state`, 3_000),
+          fetchJson(`http://127.0.0.1:${paths.primaryPort}/api/research/overview`, 3_000),
+          inspectLoopbackListeners([paths.compatPort, paths.primaryPort]),
+        ]);
+
+        const checkDisarmed = (
+          resp: { status: number; body: unknown },
+          label: string,
+        ): string | null => {
+          if (resp.status !== 200 || typeof resp.body !== 'object' || resp.body === null) {
+            return `${label} HTTP ${resp.status}`;
+          }
+          const ap = (resp.body as { autopilot?: { armed?: unknown } }).autopilot;
+          if (!ap || ap.armed !== false) {
+            return `${label} autopilot.armed !== false`;
+          }
+          return null;
+        };
+
+        const errListeners = verifyLoopbackListenersOwnedByMainPid({
+          listeners,
+          requiredPorts: [paths.compatPort, paths.primaryPort],
+          mainPid,
+        });
+        const errPrimary = checkDisarmed(primaryState, `${paths.primaryPort}/api/state`);
+        const errCompat = checkDisarmed(compatState, `${paths.compatPort}/api/state`);
+        const errResearch =
+          researchOverview.status !== 200
+            ? `${paths.primaryPort}/api/research/overview HTTP ${researchOverview.status}`
+            : null;
+
+        const firstErr = errListeners ?? errPrimary ?? errCompat ?? errResearch;
+        if (!firstErr) {
+          return { ok: true };
         }
-        const ap = (resp.body as { autopilot?: { armed?: unknown } }).autopilot;
-        if (!ap || ap.armed !== false) {
-          return `${label} autopilot.armed !== false`;
-        }
-        return null;
-      };
-
-      const errPrimary = checkDisarmed(primaryState, `${paths.primaryPort}/api/state`);
-      const errCompat = checkDisarmed(compatState, `${paths.compatPort}/api/state`);
-      const errResearch =
-        researchOverview.status !== 200
-          ? `${paths.primaryPort}/api/research/overview HTTP ${researchOverview.status}`
-          : null;
-
-      const portsFound = new Set(listeners.map((l) => l.port));
-      const nonLoopback = listeners.filter((l) => l.localAddress !== '127.0.0.1');
-      let errListeners: string | null = null;
-      if (!portsFound.has(paths.primaryPort) || !portsFound.has(paths.compatPort)) {
-        errListeners = `필수 포트(${paths.compatPort}, ${paths.primaryPort}) 리스너 미확인(감지: ${[...portsFound].join(',')})`;
-      } else if (nonLoopback.length > 0) {
-        errListeners = `비루프백 바인딩 감지(${nonLoopback.map((l) => `${l.localAddress}:${l.port}`).join(', ')})`;
+        lastReason = firstErr;
       }
-
-      const firstErr = errPrimary ?? errCompat ?? errResearch ?? errListeners;
-      if (!firstErr) {
-        return { ok: true };
-      }
-      lastReason = firstErr;
     } catch (err) {
       lastReason = err instanceof Error ? err.message : '헬스체크 연결 실패';
     }
@@ -1200,11 +1475,9 @@ function swapActiveAndPreviousDirectories(paths: ProdLayoutPaths): void {
   }
 }
 
-export interface RunProdCtlOptions {
+export interface ProdCtlCliOptions {
   subcommand: ProdCtlSubcommand;
   dryRun?: boolean;
-  homeDir?: string;
-  kisLockPath?: string;
   sourceRepoDir?: string;
   targetRef?: string;
   importFromDir?: string;
@@ -1212,23 +1485,29 @@ export interface RunProdCtlOptions {
   offlineService?: boolean;
   snapshotName?: string;
   confirmRestore?: boolean;
-  primaryPort?: number;
-  compatPort?: number;
+}
+
+export interface RunProdCtlOptions extends ProdCtlCliOptions {
   deps?: ProdCtlDependencies;
 }
 
 /**
  * `prod-ctl.ts` 핵심 오케스트레이션 진입 함수(CLI 및 단위·통합 테스트 공용).
+ * 시각(`now`), 잠금 경로(`kisLockPath`), 홈 경로(`homeDir`), 포트 오버라이드는 CLI 플래그로 노출하지 않으며
+ * 오직 프로그래밍 테스트 진입점의 `deps`를 통해서만 주입 가능하다.
  */
-export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<string, unknown>> {
+export async function runProdCtl(
+  options: RunProdCtlOptions,
+  injectedDeps?: ProdCtlDependencies,
+): Promise<Record<string, unknown>> {
   const dryRun = options.dryRun === true;
+  const deps = injectedDeps ?? options.deps ?? {};
   const paths = resolveProdLayoutPaths({
-    homeDir: options.homeDir,
-    kisLockPath: options.kisLockPath,
-    primaryPort: options.primaryPort,
-    compatPort: options.compatPort,
+    homeDir: deps.homeDir,
+    kisLockPath: deps.kisLockPath,
+    primaryPort: deps.primaryPort,
+    compatPort: deps.compatPort,
   });
-  const deps = options.deps ?? {};
   const nowFn = deps.now ?? Date.now;
   const systemctl = deps.systemctl ?? createDefaultSystemctlAdapter();
   const fetchJson = deps.fetchJson ?? defaultFetchJson;
@@ -1307,6 +1586,25 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
       );
     }
 
+    if (hasImport) {
+      await assertServiceStoppedAndPortsFree({
+        paths,
+        systemctl,
+        inspectLoopbackListeners,
+        errorCode: 'INIT_SERVICE_NOT_STOPPED',
+        operationLabel: '원장 초기 이관(init --import-from)',
+      });
+      const srcDirPreview = assertNoSymlinkInChain(resolve(options.importFromDir!.trim()));
+      const srcWsPreview = join(srcDirPreview, WORKSPACE_DB_FILENAME);
+      const srcWsStatPreview = lstatSync(srcWsPreview, { throwIfNoEntry: false });
+      if (!srcWsStatPreview || srcWsStatPreview.isSymbolicLink() || !srcWsStatPreview.isFile()) {
+        throw new ProdCtlError(
+          'INIT_SOURCE_INVALID',
+          `이관할 원본 workspace.sqlite가 존재하지 않거나 일반 파일이 아닙니다: ${srcWsPreview}`,
+        );
+      }
+    }
+
     if (dryRun) {
       return {
         command: 'init',
@@ -1338,111 +1636,224 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
       ensureDir0700(dir);
     }
 
-    let sourceSignature: SqliteSchemaSignature | undefined;
-    if (hasImport) {
-      const srcDir = assertNoSymlinkInChain(resolve(options.importFromDir!.trim()));
-      const srcWs = join(srcDir, WORKSPACE_DB_FILENAME);
-      const srcWsStat = lstatSync(srcWs, { throwIfNoEntry: false });
-      if (!srcWsStat || srcWsStat.isSymbolicLink() || !srcWsStat.isFile()) {
+    const releaseLocks = await acquireExclusiveLocks([paths.kisLockPath, paths.prodOpsLockPath]);
+    const cleanupInitTempFiles = (): void => {
+      if (!existsSync(paths.dataDir)) return;
+      for (const entryName of readdirSync(paths.dataDir)) {
+        if (entryName.startsWith('.init-tmp-')) {
+          rmSync(join(paths.dataDir, entryName), { force: true });
+        }
+      }
+    };
+
+    try {
+      if (existsSync(destWorkspace)) {
         throw new ProdCtlError(
-          'INIT_SOURCE_INVALID',
-          `이관할 원본 workspace.sqlite가 존재하지 않거나 일반 파일이 아닙니다: ${srcWs}`,
+          'INIT_ALREADY_EXISTS',
+          `운영 원장(${destWorkspace})이 이미 존재합니다. 기존 원장 보호를 위해 재초기화를 거부했습니다.`,
         );
       }
 
-      sourceSignature = readSqliteSchemaSignature(srcDir);
+      let sourceSignature: SqliteSchemaSignature | undefined;
+      if (hasImport) {
+        await assertServiceStoppedAndPortsFree({
+          paths,
+          systemctl,
+          inspectLoopbackListeners,
+          errorCode: 'INIT_SERVICE_NOT_STOPPED',
+          operationLabel: '원장 초기 이관(init --import-from)',
+        });
 
-      // account-leases.sqlite 및 잔존 -wal/-shm은 절대 복사하지 않고, SQLite 온라인 백업 API로 깨끗한 0600 단일 파일만 생성
-      for (const dbName of [WORKSPACE_DB_FILENAME, RESEARCH_DB_FILENAME] as const) {
-        const srcDbPath = join(srcDir, dbName);
-        const st = lstatSync(srcDbPath, { throwIfNoEntry: false });
-        if (!st) continue;
-        if (st.isSymbolicLink() || !st.isFile()) {
+        const srcDir = assertNoSymlinkInChain(resolve(options.importFromDir!.trim()));
+        const srcWs = join(srcDir, WORKSPACE_DB_FILENAME);
+        const srcWsStat = lstatSync(srcWs, { throwIfNoEntry: false });
+        if (!srcWsStat || srcWsStat.isSymbolicLink() || !srcWsStat.isFile()) {
           throw new ProdCtlError(
-            'SYMLINK_FORBIDDEN',
-            `원본 SQLite 파일이 심볼릭 링크이거나 일반 파일이 아닙니다: ${srcDbPath}`,
+            'INIT_SOURCE_INVALID',
+            `이관할 원본 workspace.sqlite가 존재하지 않거나 일반 파일이 아닙니다: ${srcWs}`,
           );
         }
-        const destDbPath = join(paths.dataDir, dbName);
-        const srcDb = new DatabaseSync(srcDbPath, { open: true, readOnly: true, timeout: 5_000 });
+
+        sourceSignature = readSqliteSchemaSignature(srcDir);
+
+        // account-leases.sqlite 및 잔존 -wal/-shm은 절대 복사하지 않고,
+        // .init-tmp-<uuid>.sqlite(0600)에 백업 · integrity_check · 행 수 검증을 모두 통과한 뒤 원자적 renameSync로 게시한다.
+        const stagedImports: Array<{ dbName: string; tmpPath: string; destPath: string }> = [];
         try {
-          await sqliteOnlineBackup(srcDb, destDbPath, { rate: 128 });
-        } finally {
-          srcDb.close();
-        }
-        const verifyDest = new DatabaseSync(destDbPath, { timeout: 5_000 });
-        try {
-          verifyDest.exec('PRAGMA journal_mode = DELETE;');
-          const ic = verifyDest.prepare('PRAGMA integrity_check').all() as Array<{
-            integrity_check?: unknown;
-          }>;
-          if (ic.length !== 1 || String(ic[0]?.integrity_check ?? '').toLowerCase() !== 'ok') {
-            throw new ProdCtlError(
-              'INIT_SOURCE_INVALID',
-              `이관된 ${dbName}의 PRAGMA integrity_check 검증에 실패했습니다.`,
-            );
+          const stagedCounts: Record<string, number> = {};
+          for (const dbName of [WORKSPACE_DB_FILENAME, RESEARCH_DB_FILENAME] as const) {
+            const srcDbPath = join(srcDir, dbName);
+            const st = lstatSync(srcDbPath, { throwIfNoEntry: false });
+            if (!st) continue;
+            if (st.isSymbolicLink() || !st.isFile()) {
+              throw new ProdCtlError(
+                'SYMLINK_FORBIDDEN',
+                `원본 SQLite 파일이 심볼릭 링크이거나 일반 파일이 아닙니다: ${srcDbPath}`,
+              );
+            }
+            const destDbPath = join(paths.dataDir, dbName);
+            const tmpDbPath = join(paths.dataDir, `.init-tmp-${randomUUID()}.sqlite`);
+            assertNoSymlinkInChain(tmpDbPath);
+            stagedImports.push({ dbName, tmpPath: tmpDbPath, destPath: destDbPath });
+
+            const srcDb = new DatabaseSync(srcDbPath, {
+              open: true,
+              readOnly: true,
+              timeout: 5_000,
+            });
+            try {
+              await sqliteOnlineBackup(srcDb, tmpDbPath, { rate: 128 });
+            } finally {
+              srcDb.close();
+            }
+            chmodSync(tmpDbPath, 0o600);
+
+            const verifyTmp = new DatabaseSync(tmpDbPath, { timeout: 5_000 });
+            try {
+              verifyTmp.exec('PRAGMA journal_mode = DELETE;');
+              const ic = verifyTmp.prepare('PRAGMA integrity_check').all() as Array<{
+                integrity_check?: unknown;
+              }>;
+              if (
+                ic.length !== 1 ||
+                String(ic[0]?.integrity_check ?? '').toLowerCase() !== 'ok'
+              ) {
+                throw new ProdCtlError(
+                  'INIT_SOURCE_INVALID',
+                  `이관 사본(${dbName})의 PRAGMA integrity_check 검증에 실패했습니다.`,
+                );
+              }
+
+              const prefix = dbName === WORKSPACE_DB_FILENAME ? 'workspace' : 'research';
+              const reqTables =
+                dbName === WORKSPACE_DB_FILENAME
+                  ? WORKSPACE_REQUIRED_TABLES
+                  : RESEARCH_REQUIRED_TABLES;
+              const existingTables = new Set(
+                (
+                  verifyTmp
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+                    .all() as Array<{ name?: unknown }>
+                ).map((r) => String(r.name ?? '')),
+              );
+              for (const tbl of reqTables) {
+                if (!existingTables.has(tbl)) {
+                  throw new ProdCtlError(
+                    'INIT_SOURCE_INVALID',
+                    `이관 사본(${dbName})에 필수 핵심 테이블(${tbl})이 누락되었습니다.`,
+                  );
+                }
+                const cntRow = verifyTmp
+                  .prepare(`SELECT COUNT(*) AS cnt FROM "${tbl}"`)
+                  .get() as { cnt?: unknown };
+                stagedCounts[`${prefix}.${tbl}`] = Number(cntRow?.cnt ?? 0);
+              }
+            } finally {
+              verifyTmp.close();
+            }
+            for (const sidecar of SQLITE_SIDECAR_ONLY) {
+              rmSync(`${tmpDbPath}${sidecar}`, { force: true });
+            }
+            chmodSync(tmpDbPath, 0o600);
+          }
+
+          for (const [tblKey, srcCnt] of Object.entries(sourceSignature.tableCounts)) {
+            if (stagedCounts[tblKey] !== srcCnt) {
+              throw new ProdCtlError(
+                'REHEARSAL_ROW_COUNT_MISMATCH',
+                `초기 이관 핵심 테이블(${tblKey}) 행 수 불일치: 원본 ${srcCnt} vs 이관 사본 ${String(stagedCounts[tblKey])}`,
+              );
+            }
+          }
+
+          for (const item of stagedImports) {
+            assertNoSymlinkInChain(item.destPath);
+            renameSync(item.tmpPath, item.destPath);
+            chmodSync(item.destPath, 0o600);
           }
         } finally {
-          verifyDest.close();
+          for (const item of stagedImports) {
+            for (const suffix of SQLITE_ALL_SUFFIXES) {
+              rmSync(`${item.tmpPath}${suffix}`, { force: true });
+            }
+          }
+          cleanupInitTempFiles();
         }
-        for (const sidecar of SQLITE_SIDECAR_ONLY) {
-          rmSync(`${destDbPath}${sidecar}`, { force: true });
+      } else {
+        // --empty 명시 신규 빈 원장 부트스트랩 (임시 파일 생성 후 원자적 게시)
+        const tmpEmptyPath = join(paths.dataDir, `.init-tmp-${randomUUID()}.sqlite`);
+        assertNoSymlinkInChain(tmpEmptyPath);
+        try {
+          const store = new Store(tmpEmptyPath, {
+            leaseOptions: { leaseDir: paths.accountLeasesDir },
+          });
+          store.close();
+          const normalizeDb = new DatabaseSync(tmpEmptyPath, { timeout: 5_000 });
+          try {
+            normalizeDb.exec('PRAGMA journal_mode = DELETE;');
+            const ic = normalizeDb.prepare('PRAGMA integrity_check').all() as Array<{
+              integrity_check?: unknown;
+            }>;
+            if (
+              ic.length !== 1 ||
+              String(ic[0]?.integrity_check ?? '').toLowerCase() !== 'ok'
+            ) {
+              throw new ProdCtlError(
+                'INIT_SOURCE_INVALID',
+                '빈 원장 초기화 임시 파일의 PRAGMA integrity_check에 실패했습니다.',
+              );
+            }
+          } finally {
+            normalizeDb.close();
+          }
+          for (const sidecar of SQLITE_SIDECAR_ONLY) {
+            rmSync(`${tmpEmptyPath}${sidecar}`, { force: true });
+          }
+          chmodSync(tmpEmptyPath, 0o600);
+          assertNoSymlinkInChain(destWorkspace);
+          renameSync(tmpEmptyPath, destWorkspace);
+          chmodSync(destWorkspace, 0o600);
+          rmSync(join(paths.dataDir, ACCOUNT_LEASES_DB_FILENAME), { force: true });
+          sourceSignature = readSqliteSchemaSignature(paths.dataDir);
+        } finally {
+          for (const suffix of SQLITE_ALL_SUFFIXES) {
+            rmSync(`${tmpEmptyPath}${suffix}`, { force: true });
+          }
+          cleanupInitTempFiles();
         }
-        chmodSync(destDbPath, 0o600);
       }
 
-      const importedSignature = readSqliteSchemaSignature(paths.dataDir);
-      for (const [tblKey, srcCnt] of Object.entries(sourceSignature.tableCounts)) {
-        if (importedSignature.tableCounts[tblKey] !== srcCnt) {
-          throw new ProdCtlError(
-            'REHEARSAL_ROW_COUNT_MISMATCH',
-            `초기 이관 핵심 테이블(${tblKey}) 행 수 불일치: 원본 ${srcCnt} vs 이관본 ${String(importedSignature.tableCounts[tblKey])}`,
-          );
-        }
-      }
-    } else {
-      // --empty 명시 신규 빈 원장 부트스트랩 (account-leases는 stateRoot/account-leases로 격리)
-      const store = new Store(destWorkspace, {
-        leaseOptions: { leaseDir: paths.accountLeasesDir },
+      const initialBackup = await runSqliteBackup({
+        dataDir: paths.dataDir,
+        backupRootDir: paths.backupDir,
+        now: nowFn,
+        env: {
+          HOME: paths.homeDir,
+          STOCK_DATA_DIR: paths.dataDir,
+          STOCK_BACKUP_DIR: paths.backupDir,
+        },
       });
-      store.close();
-      const normalizeDb = new DatabaseSync(destWorkspace, { timeout: 5_000 });
-      try {
-        normalizeDb.exec('PRAGMA journal_mode = DELETE;');
-      } finally {
-        normalizeDb.close();
-      }
-      for (const sidecar of SQLITE_SIDECAR_ONLY) {
-        rmSync(`${destWorkspace}${sidecar}`, { force: true });
-      }
-      rmSync(join(paths.dataDir, ACCOUNT_LEASES_DB_FILENAME), { force: true });
-      chmodSync(destWorkspace, 0o600);
-      sourceSignature = readSqliteSchemaSignature(paths.dataDir);
+      const rehearsal = rehearseSnapshotWithRowCountCheck({
+        snapshotDir: initialBackup.snapshotDir,
+        liveDataDir: paths.dataDir,
+        rehearsalRoot: paths.rehearsalRoot,
+        preCounts: sourceSignature.tableCounts,
+        postCounts: sourceSignature.tableCounts,
+      });
+
+      return {
+        command: 'init',
+        dryRun: false,
+        mode: hasImport ? 'import' : 'empty',
+        dataDir: paths.dataDir,
+        initialSnapshotName: initialBackup.snapshotName,
+        rehearsalTempCleaned: rehearsal.rehearsalTempCleaned,
+        tableCounts: rehearsal.snapshotTableCounts,
+      };
+    } finally {
+      cleanupInitTempFiles();
+      await releaseLocks();
     }
-
-    const initialBackup = await runSqliteBackup({
-      dataDir: paths.dataDir,
-      backupRootDir: paths.backupDir,
-      now: nowFn,
-      env: { HOME: paths.homeDir, STOCK_DATA_DIR: paths.dataDir, STOCK_BACKUP_DIR: paths.backupDir },
-    });
-    const rehearsal = rehearseSnapshotWithRowCountCheck({
-      snapshotDir: initialBackup.snapshotDir,
-      liveDataDir: paths.dataDir,
-      rehearsalRoot: paths.rehearsalRoot,
-      preCounts: sourceSignature.tableCounts,
-      postCounts: sourceSignature.tableCounts,
-    });
-
-    return {
-      command: 'init',
-      dryRun: false,
-      mode: hasImport ? 'import' : 'empty',
-      dataDir: paths.dataDir,
-      initialSnapshotName: initialBackup.snapshotName,
-      rehearsalTempCleaned: rehearsal.rehearsalTempCleaned,
-      tableCounts: rehearsal.snapshotTableCounts,
-    };
   }
 
   // 3) deploy
@@ -1536,7 +1947,15 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
       });
       chmodSync(stagingDir, 0o700);
 
-      // 정지 직전 TOCTOU 재검증
+      // 정지 직전 TOCTOU 재검증 (빌드 도중 08:00 KST 장전 차단창 진입 여부 및 서비스 무장·미결 상태)
+      const preStopTimeGuard = evaluateKrxDeployTimeGuard(nowFn());
+      if (!preStopTimeGuard.allowed) {
+        throw new ProdCtlError(
+          preStopTimeGuard.reasonCode ?? 'KRX_TRADING_HOURS_BLOCKED',
+          preStopTimeGuard.reason ??
+            '스테이징 빌드 중 KRX 배포 차단 시간대에 진입하여 서비스 정지 없이 배포를 중단했습니다.',
+        );
+      }
       await verifyLiveServiceDeploySafe({
         paths,
         offlineService: options.offlineService === true,
@@ -1587,6 +2006,7 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
 
       const health = await verifyPostStartHealth({
         paths,
+        systemctl,
         fetchJson,
         inspectLoopbackListeners,
         retries: healthRetries,
@@ -1618,19 +2038,37 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
             rollbackReason: health.reason,
           });
           await systemctl.start();
-          await verifyPostStartHealth({
+          const rollbackHealth = await verifyPostStartHealth({
             paths,
+            systemctl,
             fetchJson,
             inspectLoopbackListeners,
             retries: healthRetries,
             retryDelayMs: healthRetryDelayMs,
           });
+          if (!rollbackHealth.ok) {
+            let stopDetail = '';
+            try {
+              await systemctl.stop();
+            } catch (stopErr) {
+              stopDetail = ` (정지 중 추가 오류: ${stopErr instanceof Error ? stopErr.message : String(stopErr)})`;
+            }
+            throw new ProdCtlError(
+              'AUTO_ROLLBACK_HEALTHCHECK_FAILED',
+              `신규 릴리스 헬스체크 실패(${health.reason}) 후 직전 릴리스 자동 코드 롤백마저 헬스체크에 실패(${rollbackHealth.reason})하여 서비스를 안전 정지했습니다${stopDetail}. 수동 복구: systemctl --user status ${PROD_SERVICE_UNIT} 및 journalctl --user -u ${PROD_SERVICE_UNIT}를 점검하거나, 원장 복원이 필요하면 'npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore'를 실행하세요.`,
+            );
+          }
           throw new ProdCtlError(
             'HEALTHCHECK_FAILED_AUTO_ROLLED_BACK',
             `신규 릴리스 헬스체크 실패(${health.reason})로 라이브 SQLite 원장은 유지한 채 직전 릴리스로 자동 코드 롤백했습니다.`,
           );
         }
 
+        try {
+          await systemctl.stop();
+        } catch {
+          /* ignore secondary stop failure on initial deploy */
+        }
         throw new ProdCtlError(
           'HEALTHCHECK_FAILED',
           `배포 후 헬스체크 실패(${health.reason}) 및 롤백 가능한 previous 릴리스가 없습니다.`,
@@ -1682,11 +2120,16 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
     }
 
     const lastDeploy = readLastDeployMetadata(paths.lastDeployPath);
+    if (!lastDeploy) {
+      throw new ProdCtlError(
+        'DEPLOY_METADATA_MISSING_OR_CORRUPT',
+        `배포 메타데이터(${paths.lastDeployPath})가 존재하지 않거나 손상되어 스키마 호환성을 검증할 수 없으므로 코드 롤백을 차단했습니다(Fail-Closed).`,
+      );
+    }
     const currentSchema = readSqliteSchemaSignature(paths.dataDir);
     if (
-      lastDeploy &&
-      (currentSchema.workspaceUserVersion !== lastDeploy.preSchemaUserVersion ||
-        currentSchema.schemaHash !== lastDeploy.preSchemaHash)
+      currentSchema.workspaceUserVersion !== lastDeploy.preSchemaUserVersion ||
+      currentSchema.schemaHash !== lastDeploy.preSchemaHash
     ) {
       throw new ProdCtlError(
         'SCHEMA_INCOMPATIBLE_FOR_ROLLBACK',
@@ -1714,6 +2157,33 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
 
     const releaseLocks = await acquireExclusiveLocks([paths.kisLockPath, paths.prodOpsLockPath]);
     try {
+      const preStopTimeGuard = evaluateKrxDeployTimeGuard(nowFn());
+      if (!preStopTimeGuard.allowed) {
+        throw new ProdCtlError(
+          preStopTimeGuard.reasonCode ?? 'KRX_TRADING_HOURS_BLOCKED',
+          preStopTimeGuard.reason ??
+            '잠금 대기 중 KRX 롤백 차단 시간대에 진입하여 서비스 정지 없이 롤백을 중단했습니다.',
+        );
+      }
+
+      const lockedLastDeploy = readLastDeployMetadata(paths.lastDeployPath);
+      if (!lockedLastDeploy) {
+        throw new ProdCtlError(
+          'DEPLOY_METADATA_MISSING_OR_CORRUPT',
+          `배포 메타데이터(${paths.lastDeployPath})가 존재하지 않거나 손상되어 코드 롤백을 차단했습니다(Fail-Closed).`,
+        );
+      }
+      const lockedSchema = readSqliteSchemaSignature(paths.dataDir);
+      if (
+        lockedSchema.workspaceUserVersion !== lockedLastDeploy.preSchemaUserVersion ||
+        lockedSchema.schemaHash !== lockedLastDeploy.preSchemaHash
+      ) {
+        throw new ProdCtlError(
+          'SCHEMA_INCOMPATIBLE_FOR_ROLLBACK',
+          `현재 라이브 DB 스키마(user_version=${lockedSchema.workspaceUserVersion})가 직전 배포 전 스키마(user_version=${lockedLastDeploy.preSchemaUserVersion})와 달라 코드 단독 롤백을 차단했습니다.`,
+        );
+      }
+
       await verifyLiveServiceDeploySafe({
         paths,
         offlineService: options.offlineService === true,
@@ -1728,19 +2198,18 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
       await systemctl.stop();
       swapActiveAndPreviousDirectories(paths);
 
-      if (lastDeploy) {
-        writeAtomicJson0600(paths.lastDeployPath, {
-          ...lastDeploy,
-          activeSha: targetPrevSha ?? lastDeploy.previousSha ?? 'previous',
-          previousSha: beforeActiveSha,
-          rolledBackAt: new Date(nowFn()).toISOString(),
-          rollbackReason: 'manual_rollback',
-        });
-      }
+      writeAtomicJson0600(paths.lastDeployPath, {
+        ...lockedLastDeploy,
+        activeSha: targetPrevSha ?? lockedLastDeploy.previousSha ?? 'previous',
+        previousSha: beforeActiveSha,
+        rolledBackAt: new Date(nowFn()).toISOString(),
+        rollbackReason: 'manual_rollback',
+      });
 
       await systemctl.start();
       const health = await verifyPostStartHealth({
         paths,
+        systemctl,
         fetchJson,
         inspectLoopbackListeners,
         retries: healthRetries,
@@ -1774,17 +2243,13 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
     const snapshotName = validateSnapshotName(rawSnap);
     const snapshotDir = join(paths.backupDir, snapshotName);
 
-    const serviceState = await systemctl.isActive();
-    const listeners = await inspectLoopbackListeners([paths.compatPort, paths.primaryPort]);
-    if (
-      (serviceState !== 'inactive' && serviceState !== 'failed') ||
-      listeners.length > 0
-    ) {
-      throw new ProdCtlError(
-        'RESTORE_SERVICE_NOT_STOPPED',
-        `원장 복원은 gon-stock03.service가 완전히 정지(inactive)되고 4303/4304 리스너가 0개일 때만 실행할 수 있습니다(현재 service=${serviceState}, listeners=${listeners.length}).`,
-      );
-    }
+    const { serviceState } = await assertServiceStoppedAndPortsFree({
+      paths,
+      systemctl,
+      inspectLoopbackListeners,
+      errorCode: 'RESTORE_SERVICE_NOT_STOPPED',
+      operationLabel: '원장 복원(restore)',
+    });
 
     if (!existsSync(snapshotDir)) {
       throw new ProdCtlError(
@@ -1811,6 +2276,14 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
 
     const releaseLocks = await acquireExclusiveLocks([paths.kisLockPath, paths.prodOpsLockPath]);
     try {
+      await assertServiceStoppedAndPortsFree({
+        paths,
+        systemctl,
+        inspectLoopbackListeners,
+        errorCode: 'RESTORE_SERVICE_NOT_STOPPED',
+        operationLabel: '원장 복원(restore)',
+      });
+
       ensureDir0700(paths.dataDir);
       ensureDir0700(paths.rehearsalRoot);
 
@@ -1819,6 +2292,15 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
         snapshotDir,
         liveDataDir: paths.dataDir,
         rehearsalRoot: paths.rehearsalRoot,
+      });
+
+      // 실제 라이브 DB 대피·교체 직전 정지 및 리스너 0개 재검증(TOCTOU 차단)
+      await assertServiceStoppedAndPortsFree({
+        paths,
+        systemctl,
+        inspectLoopbackListeners,
+        errorCode: 'RESTORE_SERVICE_NOT_STOPPED',
+        operationLabel: '원장 복원(restore)',
       });
 
       // 2) 기존 라이브 DB(+ -wal/-shm/-journal) pre-restore-<timestamp> 대피 보존
@@ -1915,7 +2397,7 @@ export async function runProdCtl(options: RunProdCtlOptions): Promise<Record<str
   throw new ProdCtlError('INVALID_ARGS', `지원하지 않는 서브커맨드입니다: ${String(options.subcommand)}`);
 }
 
-export function parseProdCtlCliArgs(argv: readonly string[]): RunProdCtlOptions {
+export function parseProdCtlCliArgs(argv: readonly string[]): ProdCtlCliOptions {
   const first = argv[0];
   if (
     first !== 'status' &&
@@ -1930,8 +2412,7 @@ export function parseProdCtlCliArgs(argv: readonly string[]): RunProdCtlOptions 
     );
   }
 
-  const out: RunProdCtlOptions = { subcommand: first };
-  let fixedNowMs: number | undefined;
+  const out: ProdCtlCliOptions = { subcommand: first };
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -1945,10 +2426,6 @@ export function parseProdCtlCliArgs(argv: readonly string[]): RunProdCtlOptions 
 
     if (arg === '--dry-run') {
       out.dryRun = true;
-    } else if (arg === '--home-dir') {
-      out.homeDir = nextVal();
-    } else if (arg === '--kis-lock-path') {
-      out.kisLockPath = nextVal();
     } else if (arg === '--repo') {
       out.sourceRepoDir = nextVal();
     } else if (arg === '--target-sha' || arg === '--ref') {
@@ -1963,24 +2440,11 @@ export function parseProdCtlCliArgs(argv: readonly string[]): RunProdCtlOptions 
       out.snapshotName = nextVal();
     } else if (arg === '--confirm-restore') {
       out.confirmRestore = true;
-    } else if (arg === '--primary-port') {
-      out.primaryPort = Number(nextVal());
-    } else if (arg === '--compat-port') {
-      out.compatPort = Number(nextVal());
-    } else if (arg === '--now-iso') {
-      const parsed = Date.parse(nextVal());
-      if (!Number.isFinite(parsed)) {
-        throw new ProdCtlError('INVALID_ARGS', '유효하지 않은 --now-iso 시각 형식입니다.');
-      }
-      fixedNowMs = parsed;
     } else {
       throw new ProdCtlError('INVALID_ARGS', `알 수 없는 옵션입니다: ${arg}`);
     }
   }
 
-  if (fixedNowMs !== undefined) {
-    out.deps = { now: () => fixedNowMs! };
-  }
   return out;
 }
 

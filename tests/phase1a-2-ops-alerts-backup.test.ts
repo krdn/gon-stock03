@@ -1161,9 +1161,16 @@ test('4. [1-4] systemd --user 유닛 템플릿 3종 및 한국어 운영 문서 
   assert.ok(backupUnit.includes('UMask=0077'));
   assert.ok(backupUnit.includes('NoNewPrivileges=yes'));
   assert.ok(backupUnit.includes('/usr/bin/flock -w 120 %h/.local/state/gon-stock03/prod-ops.lock'));
-  assert.ok(backupUnit.includes('scripts/backup-sqlite.ts --data-dir %h/.local/share/gon-stock03/data'));
-  assert.ok(backupUnit.includes('scripts/backup-sqlite.ts --verify'));
-  assert.ok(backupUnit.includes('--temp-dir %h/.local/state/gon-stock03/rehearsal'));
+  assert.equal(
+    backupUnit.includes('ExecStartPost='),
+    false,
+    'flock 재획득 틈을 막기 위해 ExecStartPost 대신 단일 ExecStart --and-verify를 사용해야 한다',
+  );
+  assert.ok(
+    backupUnit.includes(
+      '%h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify --data-dir %h/.local/share/gon-stock03/data --backup-dir %h/.local/state/gon-stock03/backups --live-data-dir %h/.local/share/gon-stock03/data --temp-dir %h/.local/state/gon-stock03/rehearsal',
+    ),
+  );
 
   assert.ok(backupTimer.includes('Mon..Fri'));
   assert.ok(backupTimer.includes('16:10:00'));

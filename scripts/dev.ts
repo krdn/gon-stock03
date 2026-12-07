@@ -86,6 +86,31 @@ export async function assertDevPortsAvailable(
   }
 }
 
+/**
+ * 일반 개발 모드(`npm run dev`)의 Vite 웹 자식 프로세스 환경변수를 조립한다:
+ * - 민감 키(`KIS_*`, `INFISICAL_*`, `OPENDART_*`)를 제거하고,
+ * - `STOCK_PORT` 변경 시에도 Vite 프록시가 정확한 백엔드 포트를 바라보도록 `STOCK_API_PROXY_TARGET`을 명시한다.
+ */
+export function buildNormalDevWebEnv(
+  env: NodeJS.ProcessEnv,
+  apiPort: number,
+  webPort?: number,
+): NodeJS.ProcessEnv {
+  const sanitized = Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !name.startsWith('KIS_') &&
+        !name.startsWith('INFISICAL_') &&
+        !name.startsWith('OPENDART_'),
+    ),
+  );
+  return {
+    ...sanitized,
+    ...(webPort !== undefined ? { STOCK_DEV_WEB_PORT: String(webPort) } : {}),
+    STOCK_API_PROXY_TARGET: `http://127.0.0.1:${apiPort}`,
+  };
+}
+
 function stripAllSensitiveAndAlertEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(
     Object.entries(env).filter(
@@ -623,15 +648,10 @@ async function runDevCliMain(): Promise<void> {
     }
   }
 
+  rawServerEnv.STOCK_PORT = String(apiPort);
+  rawServerEnv.PORT = String(apiPort);
   const serverEnv = stripInfisicalEnv(rawServerEnv);
-  const webEnv = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([name]) =>
-        !name.startsWith('KIS_') &&
-        !name.startsWith('INFISICAL_') &&
-        !name.startsWith('OPENDART_'),
-    ),
-  );
+  const webEnv = buildNormalDevWebEnv(process.env, apiPort, webPort);
   const children = [
     spawn('npm', ['run', 'dev:server'], { stdio: 'inherit', env: serverEnv }),
     spawn(
