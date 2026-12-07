@@ -4,10 +4,12 @@ import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
 import { makeServer } from '../server/http.ts';
 import {
+  buildWebServerEnv,
   DEFAULT_E2E_PORT,
   listenFixtureServer,
   resolveE2ePort,
   resolveOptionalFixturePort,
+  resolveWorkerPort,
   rewriteUrlPort,
 } from './browser/e2e-port.ts';
 
@@ -37,6 +39,70 @@ test('resolveOptionalFixturePort: 미지정·0은 OS 동적 포트 0을 반환�
       `invalid=${JSON.stringify(invalid)}`,
     );
   }
+});
+
+test('buildWebServerEnv: 필수 환경변수 3종을 순수 반환하고 부모 process.env를 변이 없이 격리·보존한다', () => {
+  const beforeEnv = {
+    E2E_PORT: process.env.E2E_PORT,
+    E2E_WORKERS: process.env.E2E_WORKERS,
+    TEST_PARALLEL_INDEX: process.env.TEST_PARALLEL_INDEX,
+  };
+
+  const env4314 = buildWebServerEnv(4314);
+  assert.deepEqual(Object.keys(env4314).sort(), ['E2E_PORT', 'E2E_WORKERS', 'TEST_PARALLEL_INDEX']);
+  assert.deepEqual(env4314, {
+    E2E_PORT: '4314',
+    E2E_WORKERS: '1',
+    TEST_PARALLEL_INDEX: '',
+  });
+  assert.deepEqual(buildWebServerEnv(65535), {
+    E2E_PORT: '65535',
+    E2E_WORKERS: '1',
+    TEST_PARALLEL_INDEX: '',
+  });
+
+  // 기존 부모 환경변수는 보존하면서 워커·병렬 인덱스 잔존값만 안전하게 덮어쓴다.
+  const parentEnv: NodeJS.ProcessEnv = {
+    E2E_PORT: '4314',
+    E2E_WORKERS: '3',
+    TEST_PARALLEL_INDEX: '2',
+    UNRELATED_PARENT_VAR: 'keep-me',
+  };
+  const merged = { ...parentEnv, ...buildWebServerEnv(4525) };
+  assert.equal(merged.E2E_PORT, '4525');
+  assert.equal(merged.E2E_WORKERS, '1');
+  assert.equal(merged.TEST_PARALLEL_INDEX, '');
+  assert.equal(merged.UNRELATED_PARENT_VAR, 'keep-me');
+  assert.equal(parentEnv.E2E_PORT, '4314');
+  assert.equal(parentEnv.E2E_WORKERS, '3');
+  assert.equal(parentEnv.TEST_PARALLEL_INDEX, '2');
+
+  // 호출 전후 process.env 부작용이 없어야 한다.
+  assert.deepEqual(
+    {
+      E2E_PORT: process.env.E2E_PORT,
+      E2E_WORKERS: process.env.E2E_WORKERS,
+      TEST_PARALLEL_INDEX: process.env.TEST_PARALLEL_INDEX,
+    },
+    beforeEnv,
+  );
+
+  for (const invalid of [0, -1, 1023, 4303, 4304, 65536, 4314.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => buildWebServerEnv(invalid), RangeError, `invalid=${String(invalid)}`);
+  }
+});
+
+test('resolveWorkerPort: 활성 슬롯 포트를 결정론적으로 반환하고 범위 이탈·예약 포트를 거부한다', () => {
+  assert.equal(resolveWorkerPort(0, 4314, 3), 4314);
+  assert.equal(resolveWorkerPort(1, 4314, 3), 4315);
+  assert.equal(resolveWorkerPort(2, 4314, 3), 4316);
+  assert.equal(resolveWorkerPort(0, 65535, 1), 65535);
+
+  for (const invalidSlot of [-1, 3, 1.5, Number.NaN]) {
+    assert.throws(() => resolveWorkerPort(invalidSlot, 4314, 3), RangeError, `slot=${String(invalidSlot)}`);
+  }
+  assert.throws(() => resolveWorkerPort(0, 4302, 3), RangeError);
+  assert.throws(() => resolveWorkerPort(0, 65534, 3), RangeError);
 });
 
 test('rewriteUrlPort: 루프백 기준 포트만 대상 포트로 치환하고 쿼리·비일치 포트는 보존한다', () => {

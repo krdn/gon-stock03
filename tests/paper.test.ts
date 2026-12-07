@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
@@ -54,8 +54,15 @@ function fixture(mode: 'success' | 'timeout' | 'reject' | 'unauthorized' | 'erro
 const input = () => ({ code: '005930', side: 'buy' as const, qty: 1, price: 70000, requestId: randomUUID() });
 const brokerRow = (overrides: Record<string, string> = {}) => ({ odno: '0000000001', ord_dt: koreaDate(), pdno: '005930', prdt_name: '삼성전자', sll_buy_dvsn_cd: '02', ord_qty: '1', ord_unpr: '70000', tot_ccld_qty: '0', rmn_qty: '1', cncl_yn: 'N', ord_gno_brno: '12345', ...overrides });
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
+// 미공지 특수 개장일(2027-01-04 · 2027-11-18) 및 2028+ 달력 만료일에도 일반 수동 주문 테스트가 결정론적으로 동작하도록 고정한다.
+const REGULAR_TRADING_NOW = new Date('2026-11-16T10:01:00+09:00');
+function pinRegularTradingDate(t: TestContext): void {
+  t.mock.timers.enable({ apis: ['Date'], now: REGULAR_TRADING_NOW });
+  t.after(() => t.mock.timers.reset());
+}
 
-test('risk order snapshot requires complete REST evidence and is invalidated by failure, submission and restart', async () => {
+test('risk order snapshot requires complete REST evidence and is invalidated by failure, submission and restart', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success');
   try {
     assert.equal(f.broker.riskSnapshot().orders, null);
@@ -76,7 +83,8 @@ test('risk order snapshot requires complete REST evidence and is invalidated by 
   } finally { f.store.close(); }
 });
 
-test('external refresh waits for the complete submit preflight without internal refresh deadlock', { timeout: 3000 }, async () => {
+test('external refresh waits for the complete submit preflight without internal refresh deadlock', { timeout: 3000 }, async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success', 20);
   const quoteEntered = deferred(), releaseQuote = deferred();
   f.response.before = async path => { if (path.endsWith('/inquire-price')) { quoteEntered.resolve(); await releaseQuote.promise; } };
@@ -92,7 +100,8 @@ test('external refresh waits for the complete submit preflight without internal 
   } finally { releaseQuote.resolve(); f.store.close(); }
 });
 
-test('paced unknown recovery preserves request spacing and never resends the order', async () => {
+test('paced unknown recovery preserves request spacing and never resends the order', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('timeout', 20);
   try {
     const order = input();
@@ -113,7 +122,8 @@ test('paced unknown recovery preserves request spacing and never resends the ord
   } finally { f.store.close(); }
 });
 
-test('a receipt without success code or a valid broker identity stays unknown and is never resent', async () => {
+test('a receipt without success code or a valid broker identity stays unknown and is never resent', async t => {
+  pinRegularTradingDate(t);
   for (const receipt of [{ output: { ODNO: '001', KRX_FWDG_ORD_ORGNO: '12345' } }, { rt_cd: '0', output: { ODNO: '0', KRX_FWDG_ORD_ORGNO: '12345' } }, { rt_cd: '0', output: { ODNO: 'fixture-secret', KRX_FWDG_ORD_ORGNO: '12345' } }]) {
     const f = fixture('success'); try {
       f.response.receipt = receipt; const order = input();
@@ -123,7 +133,8 @@ test('a receipt without success code or a valid broker identity stays unknown an
   }
 });
 
-test('non-credit buying power uses the documented quantity query and lower available cash', async () => {
+test('non-credit buying power uses the documented quantity query and lower available cash', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success'); try {
     f.response.nonCreditCash = '60000';
     await assert.rejects(f.broker.submit(input()), /미수 없는/); assert.equal(f.count(), 0);
@@ -132,7 +143,8 @@ test('non-credit buying power uses the documented quantity query and lower avail
   } finally { f.store.close(); }
 });
 
-test('partial fills and contradictory cancellation snapshots cannot regress confirmed fills', async () => {
+test('partial fills and contradictory cancellation snapshots cannot regress confirmed fills', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success'); try {
     await f.broker.submit({ ...input(), qty: 3 });
     f.response.rows = [brokerRow({ ord_qty: '3', tot_ccld_qty: '1', rmn_qty: '2' })];
@@ -148,7 +160,8 @@ test('partial fills and contradictory cancellation snapshots cannot regress conf
   } finally { f.store.close(); }
 });
 
-test('reconciliation rejects a reused broker ID with different price or organization', async () => {
+test('reconciliation rejects a reused broker ID with different price or organization', async t => {
+  pinRegularTradingDate(t);
   for (const mismatch of [{ ord_unpr: '70100' }, { ord_gno_brno: '54321' }] as Record<string, string>[]) {
     const f = fixture('success'); try {
       await f.broker.submit(input()); f.response.rows = [brokerRow(mismatch)];
@@ -158,7 +171,8 @@ test('reconciliation rejects a reused broker ID with different price or organiza
   }
 });
 
-test('impossible fill quantities and duplicate broker rows cannot release an unknown order', async () => {
+test('impossible fill quantities and duplicate broker rows cannot release an unknown order', async t => {
+  pinRegularTradingDate(t);
   // 1) 수량 초과(tot_ccld_qty > ord_qty) 및 0/소수/음수 수량 오염 행은 전체 조회를 죽이지 않고 quantityInconsistent=true로 격리하며 unknown 해제 금지
   for (const rowOverride of [{ tot_ccld_qty: '2', rmn_qty: '0' }, { ord_qty: '0' }, { tot_ccld_qty: '1.5' }, { rmn_qty: '-1' }] as Record<string, string>[]) {
     const f = fixture('success'); try {
@@ -226,7 +240,8 @@ test('blocked duplicate cancellation racing with a fill only changes the ledger 
   });
 });
 
-test('numberless unknown recovery requires recorded inspection and explicit fresh confirmation; duplicates are idempotent', async () => {
+test('numberless unknown recovery requires recorded inspection and explicit fresh confirmation; duplicates are idempotent', async t => {
+  pinRegularTradingDate(t);
   await apiFixture(async (f, post, get) => {
     const order = input(); assert.equal((await f.broker.submit(order)).status, 'unknown');
     f.response.rows = [brokerRow()];
@@ -250,7 +265,8 @@ test('numberless unknown recovery requires recorded inspection and explicit fres
   });
 });
 
-test('empty, ambiguous or changed recovery evidence leaves unknown and sends nothing', async () => {
+test('empty, ambiguous or changed recovery evidence leaves unknown and sends nothing', async t => {
+  pinRegularTradingDate(t);
   await apiFixture(async (f, post) => {
     const order = input(); await f.broker.submit(order);
     for (const rows of [[], [brokerRow(), brokerRow({ odno: '002' })]]) {
@@ -268,7 +284,8 @@ test('empty, ambiguous or changed recovery evidence leaves unknown and sends not
   });
 });
 
-test('unknown recovery holds ambiguous partial cancellation evidence until a consistent inspection and recheck', async () => {
+test('unknown recovery holds ambiguous partial cancellation evidence until a consistent inspection and recheck', async t => {
+  pinRegularTradingDate(t);
   await apiFixture(async (f, post) => {
     const order = { ...input(), qty: 3 };
     await f.broker.submit(order);
@@ -344,7 +361,8 @@ test('restart persists recovery evidence and atomic audit, and audit failure rol
   } finally { db?.close(); store.close(); f.store.close(); rmSync(directory, { recursive: true }); }
 });
 
-test('paper order, queries and recovery only use the documented mock domain and TR IDs without fallback', async () => {
+test('paper order, queries and recovery only use the documented mock domain and TR IDs without fallback', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('timeout'); try {
     const order = await f.broker.submit(input()); f.response.rows = [brokerRow()];
     const preview = await f.broker.inspectRecovery(order.requestId);
@@ -360,14 +378,16 @@ test('paper order, queries and recovery only use the documented mock domain and 
     assert.equal(body.ORD_QTY, '1'); assert.equal(body.ORD_UNPR, '70000');
   } finally { f.store.close(); }
 });
-test('paper order retries and concurrent duplicate requests send once and persist receipt', async () => {
+test('paper order retries and concurrent duplicate requests send once and persist receipt', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success'); try {
     const order = input(); const [first, second] = await Promise.all([f.broker.submit(order), f.broker.submit(order)]);
     assert.equal(first.status, 'accepted'); assert.equal(second.brokerId, '001'); assert.equal(f.count(), 1); assert.equal(f.store.paperOrders().length, 1);
     await assert.rejects(f.broker.submit({ ...order, qty: 2 }), /동일/);
   } finally { f.store.close(); }
 });
-test('paper loss guard uses broker total equity rather than unsettled cash', async () => {
+test('paper loss guard uses broker total equity rather than unsettled cash', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success'); try {
     f.store.paperBaseline(koreaDate(), 10000000);
     f.response.cash = '9000000'; f.response.totalEquity = '10000000';
@@ -379,7 +399,8 @@ test('paper loss guard uses broker total equity rather than unsettled cash', asy
     await assert.rejects(f.broker.submit(input()), /손실/); assert.equal(f.count(), 1);
   } finally { f.store.close(); }
 });
-test('paper reconciliation matches numeric broker IDs and closes partial fills with no remainder', async () => {
+test('paper reconciliation matches numeric broker IDs and closes partial fills with no remainder', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success'); try {
     const order = { ...input(), qty: 3 }; await f.broker.submit(order);
     f.response.rows = [{ odno: '0000000001', ord_dt: koreaDate(), pdno: '005930', prdt_name: '삼성전자', sll_buy_dvsn_cd: '02', ord_qty: '3', ord_unpr: '70000', tot_ccld_qty: '1', rmn_qty: '2', cncl_yn: 'N', ord_gno_brno: '12345' }];
@@ -392,7 +413,8 @@ test('paper reconciliation matches numeric broker IDs and closes partial fills w
     f.response.rows = []; assert.equal((await f.broker.refresh()).orders[0].status, 'cancelled');
   } finally { f.store.close(); }
 });
-test('missing or mismatched broker order remains unknown and prevents another send', async () => {
+test('missing or mismatched broker order remains unknown and prevents another send', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success'); try {
     await f.broker.submit(input());
     f.response.rows = [{ odno: '001', ord_dt: koreaDate(), pdno: '000660', prdt_name: '다른 종목', sll_buy_dvsn_cd: '02', ord_qty: '1', ord_unpr: '70000', tot_ccld_qty: '1', rmn_qty: '0', cncl_yn: 'N', ord_gno_brno: '12345' }];
@@ -400,19 +422,22 @@ test('missing or mismatched broker order remains unknown and prevents another se
     await assert.rejects(f.broker.submit(input()), /응답 불명/); assert.equal(f.count(), 1);
   } finally { f.store.close(); }
 });
-test('ambiguous paper send stays unknown, same ID does not resend, new orders are blocked', async () => {
+test('ambiguous paper send stays unknown, same ID does not resend, new orders are blocked', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('timeout'); try {
     const order = input(); assert.equal((await f.broker.submit(order)).status, 'unknown');
     assert.equal((await f.broker.submit(order)).status, 'unknown'); assert.equal(f.count(), 1);
     await assert.rejects(f.broker.submit(input()), /응답 불명/); assert.equal(f.count(), 1);
   } finally { f.store.close(); }
 });
-test('broker rejection is distinct from unknown and never leaks upstream body', async () => {
+test('broker rejection is distinct from unknown and never leaks upstream body', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('reject'); try {
     const result = await f.broker.submit(input()); assert.equal(result.status, 'rejected'); assert.match(result.message, /TEST_REJECT/); assert.ok(!result.message.includes('secret'));
   } finally { f.store.close(); }
 });
-test('an undocumented order error_code-only response stays unknown and blocks retransmission', async () => {
+test('an undocumented order error_code-only response stays unknown and blocks retransmission', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('error-code-only'); try {
     const order = input(); const result = await f.broker.submit(order);
     assert.equal(result.status, 'unknown'); assert.ok(!result.message.includes('secret'));
@@ -420,7 +445,8 @@ test('an undocumented order error_code-only response stays unknown and blocks re
     await assert.rejects(f.broker.submit(input()), /응답 불명/); assert.equal(f.count(), 1);
   } finally { f.store.close(); }
 });
-test('paper risk limits fail before broker mutation and sell cannot exceed holdings', async () => {
+test('paper risk limits fail before broker mutation and sell cannot exceed holdings', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success'); try {
     f.store.update(state => { state.risk.halted = true; }); await assert.rejects(f.broker.submit(input()), /정지/); assert.equal(f.count(), 0);
     f.store.update(state => { state.risk.halted = false; }); await assert.rejects(f.broker.submit({ ...input(), side: 'sell' }), /보유/); assert.equal(f.count(), 0);
@@ -428,7 +454,8 @@ test('paper risk limits fail before broker mutation and sell cannot exceed holdi
   } finally { f.store.close(); }
 });
 
-test('HTTP 401 on the order POST preserves unknown classification and prevents automatic resend', async () => {
+test('HTTP 401 on the order POST preserves unknown classification and prevents automatic resend', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('unauthorized'); try {
     const order = input(); const result = await f.broker.submit(order);
     assert.equal(result.status, 'unknown'); assert.ok(!result.message.includes('fixture-secret'));
@@ -1037,7 +1064,8 @@ test('UI cancellation candidate is scoped to the valid unsent probe and cannot r
   } finally { f.store.close(); }
 });
 
-test('manual quantity defaults to five and editable settings can exceed five without a broker call', async () => {
+test('manual quantity defaults to five and editable settings can exceed five without a broker call', async t => {
+  pinRegularTradingDate(t);
   await apiFixture(async (f, post) => {
     const order = { ...input(), qty: 6 };
     await assert.rejects(f.broker.submit(order), /수량/);
@@ -1050,7 +1078,8 @@ test('manual quantity defaults to five and editable settings can exceed five wit
   });
 });
 
-test('manual quantity change during preflight blocks outbound order', async () => {
+test('manual quantity change during preflight blocks outbound order', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success');
   try {
     f.response.before = async path => {
@@ -1717,7 +1746,8 @@ for (const outcome of ['cancelled', 'filled-before-send', 'rejected-then-filled'
   });
 }
 
-test('a matched but unchanged order gets a durable check time; a missing row cannot advance it', async () => {
+test('a matched but unchanged order gets a durable check time; a missing row cannot advance it', async t => {
+  pinRegularTradingDate(t);
   const f = fixture('success');
   try {
     const order = await f.broker.submit(input());

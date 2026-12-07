@@ -214,3 +214,137 @@ test('runSyncStateAfterAction: 선행 GET(appliedSeq < minSeq)만 반영되고 �
   assert.equal(outcome, 'failed');
   assert.equal(timers.active.size, 0);
 });
+
+test('runSyncStateAfterAction: 추월 GET(minSeq + 1)이 ok/restarted로 이미 반영된 경우 미결 정기 폴링(minSeq + 2) 대기 없이 즉시 반환한다', async () => {
+  for (const expected of ['ok', 'restarted'] as const) {
+    const timers = createFakeTimerHub();
+    let issued = 10; // minSeq = 11
+    const tracker: RefreshTrackerState = { appliedSeq: 10, appliedOutcome: 'ok', inFlight: new Map() };
+    const initialDeferred = createDeferred<RefreshStateOutcome>();
+    const periodicPollDeferred = createDeferred<RefreshStateOutcome>();
+
+    const pending = runSyncStateAfterAction({
+      getIssuedSeq: () => issued,
+      tracker,
+      refreshState: () => {
+        issued += 1; // seq=11 (minSeq)
+        tracker.inFlight.set(11, initialDeferred.promise);
+        return initialDeferred.promise;
+      },
+      scheduleTimeout: timers.scheduleTimeout,
+      cancelTimeout: timers.cancelTimeout,
+    });
+
+    // 추월 선행 GET(seq=12)이 먼저 완료되어 최신 상태를 성공 반영함
+    issued = 12;
+    tracker.appliedSeq = 12;
+    tracker.appliedOutcome = expected;
+
+    // 직후 3초 정기 폴링(seq=13)이 시작되어 미결 Promise로 inFlight에 존재함
+    issued = 13;
+    tracker.inFlight.set(13, periodicPollDeferred.promise);
+
+    // 초기 요청(seq=11)은 appliedSeq(12)에 추월되어 ignored로 종료
+    tracker.inFlight.delete(11);
+    initialDeferred.resolve('ignored');
+
+    // 미결 periodicPollDeferred를 resolve하지 않은 상태에서도 즉시 expected를 반환해야 함
+    const outcome = await pending;
+    assert.equal(outcome, expected);
+    assert.equal(timers.active.size, 0, '조기 반환 시 타이머가 반드시 정리되어야 함');
+  }
+});
+
+test('runSyncStateAfterAction: 추월 선행 기록이 failed면 ignored 후에도 후속 inFlight GET 완료를 계속 대기한다', async () => {
+  const timers = createFakeTimerHub();
+  let issued = 20; // minSeq = 21
+  const tracker: RefreshTrackerState = { appliedSeq: 20, appliedOutcome: 'ok', inFlight: new Map() };
+  const initialDeferred = createDeferred<RefreshStateOutcome>();
+  const followUpDeferred = createDeferred<RefreshStateOutcome>();
+
+  const pending = runSyncStateAfterAction({
+    getIssuedSeq: () => issued,
+    tracker,
+    refreshState: () => {
+      issued += 1; // seq=21
+      tracker.inFlight.set(21, initialDeferred.promise);
+      return initialDeferred.promise;
+    },
+    scheduleTimeout: timers.scheduleTimeout,
+    cancelTimeout: timers.cancelTimeout,
+  });
+
+  // seq=22(예: resume 무효화 또는 추월 GET 실패)가 failed로 적용되고 seq=23 복구 GET이 진행 중
+  issued = 22;
+  tracker.appliedSeq = 22;
+  tracker.appliedOutcome = 'failed';
+  issued = 23;
+  tracker.inFlight.set(23, followUpDeferred.promise);
+
+  // seq=21이 ignored로 끝나도 appliedOutcome이 failed이므로 조기 반환하지 않고 seq=23을 대기
+  tracker.inFlight.delete(21);
+  initialDeferred.resolve('ignored');
+
+  let settled = false;
+  void pending.then(() => {
+    settled = true;
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(settled, false, 'appliedOutcome=failed인 경우 후속 inFlight 대기 불변식을 유지해야 함');
+
+  tracker.inFlight.delete(23);
+  tracker.appliedSeq = 23;
+  tracker.appliedOutcome = 'ok';
+  followUpDeferred.resolve('ok');
+
+  const outcome = await pending;
+  assert.equal(outcome, 'ok');
+  assert.equal(timers.active.size, 0);
+});
+
+test('runSyncStateAfterAction: 후속 대기 중 연쇄 추월 GET이 ok로 완료되어 ignored된 경우에도 미결 정기 폴링 대기 없이 즉시 반환한다', async () => {
+  const timers = createFakeTimerHub();
+  let issued = 30; // minSeq = 31
+  const tracker: RefreshTrackerState = { appliedSeq: 30, appliedOutcome: 'ok', inFlight: new Map() };
+  const s31 = createDeferred<RefreshStateOutcome>();
+  const s32 = createDeferred<RefreshStateOutcome>();
+  const periodicPoll = createDeferred<RefreshStateOutcome>();
+
+  const pending = runSyncStateAfterAction({
+    getIssuedSeq: () => issued,
+    tracker,
+    refreshState: () => {
+      issued += 1; // seq=31
+      tracker.inFlight.set(31, s31.promise);
+      return s31.promise;
+    },
+    scheduleTimeout: timers.scheduleTimeout,
+    cancelTimeout: timers.cancelTimeout,
+  });
+
+  // seq=31이 조기 실패하고 seq=32 대기 진입
+  issued = 32;
+  tracker.inFlight.set(32, s32.promise);
+  tracker.inFlight.delete(31);
+  tracker.appliedSeq = 31;
+  tracker.appliedOutcome = 'failed';
+  s31.resolve('failed');
+  // Promise.race 해소 및 루프 진입(s32 대기 등록)까지 마이크로태스크를 진행
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // seq=32 대기 중 seq=33이 추월 성공하고, seq=34 정기 폴링이 미결로 진입
+  issued = 33;
+  tracker.appliedSeq = 33;
+  tracker.appliedOutcome = 'ok';
+  issued = 34;
+  tracker.inFlight.set(34, periodicPoll.promise);
+
+  tracker.inFlight.delete(32);
+  s32.resolve('ignored');
+
+  const outcome = await pending;
+  assert.equal(outcome, 'ok');
+  assert.equal(timers.active.size, 0);
+});
