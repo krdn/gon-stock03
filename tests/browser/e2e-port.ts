@@ -110,6 +110,44 @@ export function resolveE2ePortBlock(basePort: number, workers: number): number[]
 }
 
 /**
+ * 지정된 워커 슬롯(`0 .. workers - 1`)에 할당된 독립 `e2e-server` 포트를 반환한다.
+ */
+export function resolveWorkerPort(
+  slot: number,
+  basePort: number = E2E_BASE_PORT,
+  workers: number = E2E_WORKERS,
+): number {
+  const ports = resolveE2ePortBlock(basePort, workers);
+  if (!Number.isSafeInteger(slot) || slot < 0 || slot >= ports.length) {
+    throw new RangeError(
+      `워커 슬롯(${slot})이 허용 범위를 벗어났습니다 (0..${ports.length - 1}).`,
+    );
+  }
+  return ports[slot];
+}
+
+/**
+ * 개별 `e2e-server` 자식 프로세스용 `webServer.env` 오버라이드를 구성한다.
+ * Playwright가 `{ ...process.env, ...webServer.env }`로 병합하므로,
+ * 각 서버가 단일 포트(`base + i`)만 담당하도록 `E2E_WORKERS='1'`로 고정하고
+ * `TEST_PARALLEL_INDEX: ''`를 명시해 부모 환경 잔존값을 원천 차단한다
+ * (`resolveTestParallelIndex`에서 빈 문자열은 미설정과 동일하게 `0`으로 처리된다).
+ */
+export function buildWebServerEnv(port: number): Record<string, string> {
+  if (!Number.isSafeInteger(port)) {
+    throw new RangeError(
+      `유효하지 않은 E2E_PORT 값입니다: ${port} (${MIN_USER_PORT}..${MAX_USER_PORT} 범위의 정수여야 합니다).`,
+    );
+  }
+  const validatedPort = parseValidatedUserPort('E2E_PORT', String(port));
+  return {
+    E2E_PORT: String(validatedPort),
+    E2E_WORKERS: '1',
+    TEST_PARALLEL_INDEX: '',
+  };
+}
+
+/**
  * Playwright 워커의 `TEST_PARALLEL_INDEX` 환경변수를 검증해 `0..workers-1` 범위의 정수를 반환한다.
  * 미지정(`undefined` 또는 빈 문자열)이면 `0`을 반환한다.
  */
