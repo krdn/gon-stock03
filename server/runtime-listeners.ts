@@ -140,16 +140,19 @@ export function resolveRuntimeListenerConfig(
   let allowedPorts: number[];
   if (compatPort !== null) {
     allowedPorts = [compatPort, primaryPort];
-  } else if (!strictProd && env.STOCK_DEV_WEB_PORT?.trim()) {
+  } else if (strictProd) {
+    // 단일 포트 프로덕션(STOCK_COMPAT_PORT 미설정)에서는 실제 바인딩된 주 포트만 Origin/CORS 허용한다.
+    allowedPorts = [primaryPort];
+  } else if (env.STOCK_DEV_WEB_PORT?.trim()) {
     const devWebPort = Number(env.STOCK_DEV_WEB_PORT.trim());
     if (!Number.isInteger(devWebPort) || devWebPort < 1 || devWebPort > 65535) {
       throw new Error('유효한 STOCK_DEV_WEB_PORT 포트 번호(1~65535)를 지정하세요.');
     }
-    allowedPorts = [devWebPort, primaryPort];
-  } else if (!strictProd && env.STOCK_DEV_DEMO_ONLY?.trim() === '1') {
-    allowedPorts = [4323, primaryPort];
+    allowedPorts = [...new Set([devWebPort, primaryPort])];
+  } else if (env.STOCK_DEV_DEMO_ONLY?.trim() === '1') {
+    allowedPorts = [...new Set([4323, primaryPort])];
   } else {
-    allowedPorts = [4303, primaryPort];
+    allowedPorts = [...new Set([4303, primaryPort])];
   }
 
   const pidFile = env.STOCK_PID_FILE?.trim() ? resolve(env.STOCK_PID_FILE.trim()) : undefined;

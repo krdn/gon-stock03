@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -31,6 +31,8 @@ import { parseBackupCliArgs, runBackupCli } from '../scripts/backup-sqlite.ts';
 import {
   assertNoSecretFilesInDirectory,
   classifySystemctlIsActiveResult,
+  DEFAULT_HEALTHCHECK_RETRIES,
+  DEFAULT_HEALTHCHECK_RETRY_DELAY_MS,
   defaultAcquireExclusiveFlocks,
   defaultInspectLoopbackListeners,
   defaultResolveAndVerifyGitTarget,
@@ -41,7 +43,9 @@ import {
   ProdCtlError,
   promoteStagingToActiveDirectory,
   readSqliteSchemaSignature,
+  RELEASE_META_FILENAME,
   resolveProdLayoutPaths,
+  resolveReleaseInitialResearchSchema,
   runProdCtl,
   SAFE_DEPLOY_AUTOPILOT_PHASES,
   swapActiveAndPreviousDirectories,
@@ -49,6 +53,7 @@ import {
 } from '../scripts/prod-ctl.ts';
 import {
   bootstrapProductionEnvironment,
+  FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS,
   ProdBootstrapError,
   startProductionServerInProcess,
   validateProductionDataDirectory,
@@ -3135,7 +3140,7 @@ test('17. [M6 & m1~m5] start-prod.ts 계약/평문 KIS_*/BACKUP_DIR 거부 및 �
       await customEnvHandle.stop();
     }
 
-    // (17-f) [m1] 단일 포트 프로덕션(STOCK_COMPAT_PORT 미설정)에서 STOCK_DEV_WEB_PORT=4323 및 STOCK_DEV_DEMO_ONLY=1 무시 검증
+    // (17-f) [m1 & R2-m7] 단일 포트 프로덕션(STOCK_COMPAT_PORT 미설정)에서 STOCK_DEV_WEB_PORT=4323, STOCK_DEV_DEMO_ONLY=1, 미바인딩 4303 모두 제외 검증
     const singleProdCfg = resolveRuntimeListenerConfig(
       {
         NODE_ENV: 'production',
@@ -3152,7 +3157,30 @@ test('17. [M6 & m1~m5] start-prod.ts 계약/평문 KIS_*/BACKUP_DIR 거부 및 �
       false,
       '프로덕션 모드에서는 STOCK_DEV_WEB_PORT(4323)가 allowedPorts에 포함되면 안 된다',
     );
-    assert.deepEqual(singleProdCfg.allowedPorts, [4303, 4304]);
+    assert.equal(
+      singleProdCfg.allowedPorts.includes(4303),
+      false,
+      '단일 포트 프로덕션에서는 미바인딩 호환 포트(4303)가 allowedPorts에 포함되면 안 된다',
+    );
+    assert.deepEqual(singleProdCfg.allowedPorts, [4304]);
+
+    // 개발 단일 포트 분기: 기본 [4303, primary], DEMO 전용 [4323, primary], 동일 포트 중복 제거 확인
+    assert.deepEqual(
+      resolveRuntimeListenerConfig({ HOST: '127.0.0.1', STOCK_PORT: '4304' }).allowedPorts,
+      [4303, 4304],
+    );
+    assert.deepEqual(
+      resolveRuntimeListenerConfig({ HOST: '127.0.0.1', STOCK_PORT: '4303' }).allowedPorts,
+      [4303],
+    );
+    assert.deepEqual(
+      resolveRuntimeListenerConfig({
+        HOST: '127.0.0.1',
+        STOCK_PORT: '4324',
+        STOCK_DEV_DEMO_ONLY: '1',
+      }).allowedPorts,
+      [4323, 4324],
+    );
 
     // (17-g) [m2] onReady 예외 발생 시 열린 소켓·Store·pidFile 롤백 정리, 종료 시 primary 즉시 수신 차단, 비상 종료 leasePreserved 실제 일치 검증
     const [rPrimary, rCompat] = await reserveDistinctPortPair();
@@ -3284,6 +3312,595 @@ test('17. [M6 & m1~m5] start-prod.ts 계약/평문 KIS_*/BACKUP_DIR 거부 및 �
       true,
       '비상 종료(onEmergencyForceExit)로 실제 디스크에 Lease가 보존되었으면 leasePreserved: true여야 한다',
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('18. [R2-m1 & R2-m2 & R2-m4] 헬스체크 실패 시 정지->확인->스키마판독 순서, previous 기준 research.sqlite 지연 생성 비교, rollback 데이터 디렉터리 무접촉 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-step1-r2-m1-m2-m4-'));
+  try {
+    const fakeHome = join(root, 'home');
+    const kisLock = join(root, 'locks', 'kis.lock');
+    const fakeRepo = join(root, 'repo');
+    mkdirSync(fakeRepo, { recursive: true, mode: 0o700 });
+    const layout = resolveProdLayoutPaths({ homeDir: fakeHome, kisLockPath: kisLock });
+    const postCloseMs = Date.parse('2026-12-07T19:40:00+09:00');
+    const mainPid = 94100;
+    let svcState = 'inactive';
+    let healthOk = true;
+
+    await runProdCtl({
+      subcommand: 'init',
+      emptyInit: true,
+      deps: { now: () => postCloseMs, homeDir: fakeHome, kisLockPath: kisLock },
+    });
+
+    const baseDeps = (offsetMs: number) => ({
+      now: () => postCloseMs + offsetMs,
+      homeDir: fakeHome,
+      kisLockPath: kisLock,
+      healthcheckRetries: 0,
+      healthcheckRetryDelayMs: 0,
+      systemctl: {
+        isActive: async () => svcState,
+        getMainPid: async () => (svcState === 'active' ? mainPid : null),
+        stop: async () => {
+          svcState = 'inactive';
+        },
+        start: async () => {
+          svcState = 'active';
+        },
+      },
+      inspectLoopbackListeners: async (ports: readonly number[]) =>
+        svcState === 'active'
+          ? ports.map((port) => ({ localAddress: '127.0.0.1', port, pids: [mainPid] }))
+          : [],
+      fetchJson: async (url: string) => {
+        if (svcState !== 'active' || !healthOk) return { status: 503, body: null };
+        if (url.endsWith('/api/research/overview')) return { status: 200, body: { ok: true } };
+        if (url.endsWith('/api/kis/ledger')) return { status: 200, body: { orders: [] } };
+        return {
+          status: 200,
+          body: {
+            autopilot: { armed: false, phase: 'disarmed' },
+            foreignOrders: [],
+            foreignOrderBuyBlocked: false,
+          },
+        };
+      },
+      resolveAndVerifyGitTarget: async ({ requestedRef }: { requestedRef?: string }) => {
+        const sha = requestedRef ?? '1111111111111111111111111111111111111111';
+        return { targetSha: sha, shortSha: sha.slice(0, 12) };
+      },
+      buildReleaseInStaging: async ({
+        targetSha,
+        stagingDir,
+      }: {
+        targetSha: string;
+        stagingDir: string;
+      }) => {
+        mkdirSync(join(stagingDir, 'dist'), { recursive: true, mode: 0o700 });
+        mkdirSync(join(stagingDir, 'node_modules'), { recursive: true, mode: 0o700 });
+        writeFileSync(join(stagingDir, 'dist', 'index.html'), `rel:${targetSha}`, { mode: 0o600 });
+      },
+    });
+
+    // v1 정상 배포(research.sqlite 미존재)
+    const shaV1 = '1111111111111111111111111111111111111111';
+    await runProdCtl({
+      subcommand: 'deploy',
+      offlineService: true,
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV1,
+      deps: baseDeps(1_000),
+    });
+
+    // (18-a) [R2-m1] deploy 헬스체크 실패 시 반드시 stop -> isActive -> inspectLoopbackListeners -> readSchemaSignature 순서로 호출되고,
+    // stop 도중 완료된 스키마 마이그레이션(user_version=77)을 정확히 감지해 자동 롤백을 차단해야 한다.
+    const postFailEvents: string[] = [];
+    let trackingPostFail = false;
+    const depsR2m1 = baseDeps(5_000);
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: '2222222222222222222222222222222222222222',
+          deps: {
+            ...depsR2m1,
+            systemctl: {
+              ...depsR2m1.systemctl,
+              start: async () => {
+                svcState = 'active';
+                healthOk = false;
+                trackingPostFail = true;
+              },
+              stop: async () => {
+                if (trackingPostFail) {
+                  postFailEvents.push('stop');
+                  // 정지 중 WAL/마이그레이션이 커밋되는 상황 시뮬레이션
+                  const wsDb = new DatabaseSync(join(layout.dataDir, WORKSPACE_DB_FILENAME));
+                  wsDb.exec('PRAGMA user_version = 77;');
+                  wsDb.close();
+                }
+                svcState = 'inactive';
+              },
+              isActive: async () => {
+                if (trackingPostFail && postFailEvents.includes('stop')) {
+                  postFailEvents.push('isActive');
+                }
+                return svcState;
+              },
+            },
+            inspectLoopbackListeners: async (ports) => {
+              if (trackingPostFail && postFailEvents.includes('stop')) {
+                postFailEvents.push('inspectLoopbackListeners');
+              }
+              return svcState === 'active'
+                ? ports.map((port) => ({ localAddress: '127.0.0.1', port, pids: [mainPid] }))
+                : [];
+            },
+            readSchemaSignature: (dataDir) => {
+              if (trackingPostFail) {
+                postFailEvents.push('readSchemaSignature');
+              }
+              return readSqliteSchemaSignature(dataDir);
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED',
+    );
+    assert.deepEqual(
+      postFailEvents,
+      ['stop', 'isActive', 'inspectLoopbackListeners', 'readSchemaSignature'],
+      '헬스체크 실패 시 반드시 stop 및 정지 확인 직후에 스키마를 판독해야 한다',
+    );
+
+    // 다음 테스트를 위해 workspace user_version=0 및 active=v1 복구
+    const wsReset = new DatabaseSync(join(layout.dataDir, WORKSPACE_DB_FILENAME));
+    wsReset.exec('PRAGMA user_version = 0;');
+    wsReset.close();
+    swapActiveAndPreviousDirectories(layout);
+    svcState = 'active';
+    healthOk = true;
+
+    // (18-b) [R2-m1] stop() 후에도 서비스가 여전히 active이면 스키마 판독 및 디렉터리 교체를 Fail-Closed 중단해야 한다.
+    let schemaReadAfterFailedStop = false;
+    const depsUnstoppable = baseDeps(10_000);
+    const shaV2Stick = '3333333333333333333333333333333333333333';
+    let stuckAfterStart = false;
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV2Stick,
+          deps: {
+            ...depsUnstoppable,
+            systemctl: {
+              ...depsUnstoppable.systemctl,
+              start: async () => {
+                svcState = 'active';
+                healthOk = false;
+                stuckAfterStart = true;
+              },
+              stop: async () => {
+                if (!stuckAfterStart) {
+                  svcState = 'inactive';
+                }
+                // stuckAfterStart === true일 때는 정지 실패 시뮬레이션(svcState가 active로 유지)
+              },
+            },
+            readSchemaSignature: (dataDir) => {
+              if (stuckAfterStart) {
+                schemaReadAfterFailedStop = true;
+              }
+              return readSqliteSchemaSignature(dataDir);
+            },
+          },
+        }),
+      (e: unknown) => e instanceof ProdCtlError && e.code === 'HEALTHCHECK_FAILED',
+    );
+    assert.equal(
+      schemaReadAfterFailedStop,
+      false,
+      '정지 확인 실패 시 스키마 판독이나 자동 롤백을 진행하면 안 된다',
+    );
+    assert.equal(
+      readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'),
+      `rel:${shaV2Stick}`,
+      '정지 확인 실패 시 디렉터리 스왑도 수행하면 안 된다',
+    );
+
+    // (18-c) [R2-m2] previous 릴리스의 초기 research.sqlite 스키마 기준과 불일치하는 absent -> created 전환은 Fail-Closed 차단
+    swapActiveAndPreviousDirectories(layout);
+    svcState = 'active';
+    healthOk = true;
+    // 현재 active(v1)의 .release-meta.json에 의도적으로 구버전 initialResearchSchema 해시 기록 -> v2 배포 시 previous로 이동
+    writeFileSync(
+      join(layout.activeDir, RELEASE_META_FILENAME),
+      JSON.stringify({
+        sha: shaV1,
+        builtAt: new Date(postCloseMs).toISOString(),
+        initialResearchSchema: {
+          researchUserVersion: 0,
+          researchSchemaHash: '0'.repeat(64),
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const depsR2m2 = baseDeps(15_000);
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: '4444444444444444444444444444444444444444',
+          deps: {
+            ...depsR2m2,
+            systemctl: {
+              ...depsR2m2.systemctl,
+              start: async () => {
+                svcState = 'active';
+                healthOk = false;
+                // 신규 릴리스 기동 중 research.sqlite가 최초 지연 생성되지만 previous 기준 해시('000...')와 불일치
+                const lazyRes = new ResearchStore({
+                  researchDbPath: join(layout.dataDir, RESEARCH_DB_FILENAME),
+                  workspaceDbPath: join(layout.dataDir, WORKSPACE_DB_FILENAME),
+                });
+                lazyRes.close();
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED',
+    );
+
+    // previous 릴리스의 기준을 확인할 수 없는 경우(targetReleaseInitialResearchSchema: null) 및 created -> absent 삭제 모두 Fail-Closed
+    const preWithoutResearch = readSqliteSchemaSignature(layout.dataDir);
+    const fakePreAbsent = {
+      workspaceUserVersion: preWithoutResearch.workspaceUserVersion,
+      workspaceSchemaVersion: preWithoutResearch.workspaceSchemaVersion,
+      workspaceSchemaHash: preWithoutResearch.workspaceSchemaHash,
+      researchUserVersion: null,
+      researchSchemaHash: null,
+      schemaHash: 'a'.repeat(64),
+    };
+    assert.equal(
+      isSqliteSchemaCompatibleForRollback(fakePreAbsent, preWithoutResearch, {
+        targetReleaseInitialResearchSchema: null,
+      }),
+      false,
+      'previous 릴리스의 초기 research 스키마 기준이 미확인(null)이면 absent -> created는 Fail-Closed여야 한다',
+    );
+    assert.equal(
+      isSqliteSchemaCompatibleForRollback(fakePreAbsent, preWithoutResearch, {
+        targetReleaseInitialResearchSchema: {
+          researchUserVersion: preWithoutResearch.researchUserVersion!,
+          researchSchemaHash: preWithoutResearch.researchSchemaHash!,
+        },
+      }),
+      true,
+      'previous 릴리스의 초기 research 스키마 기준과 정확히 일치하고 workspace 불변이면 absent -> created는 호환이어야 한다',
+    );
+
+    // created -> absent (research.sqlite 삭제)는 Fail-Closed
+    rmSync(join(layout.dataDir, RESEARCH_DB_FILENAME), { force: true });
+    const afterResearchDeleted = readSqliteSchemaSignature(layout.dataDir);
+    assert.equal(
+      isSqliteSchemaCompatibleForRollback(preWithoutResearch, afterResearchDeleted),
+      false,
+      'research.sqlite가 created -> absent로 삭제된 경우는 비호환(Fail-Closed)이어야 한다',
+    );
+
+    // unverifiable release dir(메타데이터에 initialResearchSchema 없고 research-store.ts도 없음) -> null 반환
+    const emptyRelDir = join(root, 'legacy-rel');
+    mkdirSync(emptyRelDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(emptyRelDir, RELEASE_META_FILENAME), JSON.stringify({ sha: shaV1 }), {
+      mode: 0o600,
+    });
+    assert.equal(resolveReleaseInitialResearchSchema(emptyRelDir), null);
+
+    // (18-d) [R2-m4] rollback은 데이터 디렉터리의 .restore-* 파일을 건드리지 않아야 한다(무원장 코드 롤백 경계)
+    healthOk = true;
+    svcState = 'inactive';
+    const shaV5 = '5555555555555555555555555555555555555555';
+    const shaV6 = '6666666666666666666666666666666666666666';
+    await runProdCtl({
+      subcommand: 'deploy',
+      offlineService: true,
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV5,
+      deps: baseDeps(20_000),
+    });
+    await runProdCtl({
+      subcommand: 'deploy',
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV6,
+      deps: baseDeps(25_000),
+    });
+    const sentinelRestoreFile = join(layout.dataDir, '.restore-unrelated-sentinel');
+    writeFileSync(sentinelRestoreFile, 'keep-untouched', { mode: 0o600 });
+    await runProdCtl({
+      subcommand: 'rollback',
+      deps: baseDeps(30_000),
+    });
+    assert.equal(
+      existsSync(sentinelRestoreFile),
+      true,
+      'rollback 서브커맨드는 dataDir 내 .restore-* 정리를 수행하지 않아야 한다',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('19. [R2-m3 & R2-m5 & R2-m6 & R2-m7] 백업 flock 후 --chdir 경합 방어, 2-프로세스 FD 상속 잠금·fchmodSync 래핑, trashPrev 예외 격리, 경계 UX 및 헬스체크 여유 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-step1-r2-m3-m5-m6-m7-'));
+  try {
+    // (19-a) [R2-m3] flock 대기 중 active 디렉터리가 atomic swap되고 구 trashPrev가 삭제되어도,
+    // flock 획득 직후 /usr/bin/env --chdir=<active>로 재해석해 신규 active를 참조함을 실증
+    const srvRoot = join(root, 'srv-race');
+    const activeDir = join(srvRoot, 'active');
+    const prevDir = join(srvRoot, 'previous');
+    const stagingDir = join(srvRoot, '.staging-new');
+    const raceLock = join(root, 'race-prod-ops.lock');
+    for (const d of [activeDir, prevDir, stagingDir]) {
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+    }
+    writeFileSync(join(activeDir, 'marker.txt'), 'old-active-v1', { mode: 0o600 });
+    writeFileSync(join(prevDir, 'marker.txt'), 'ancient-prev-v0', { mode: 0o600 });
+    writeFileSync(join(stagingDir, 'marker.txt'), 'new-active-v2', { mode: 0o600 });
+
+    const releaseRaceLock = await defaultAcquireExclusiveFlocks([raceLock]);
+    const waiter = spawn(
+      '/usr/bin/flock',
+      [
+        '-F',
+        '-w',
+        '5',
+        raceLock,
+        '/usr/bin/env',
+        `--chdir=${activeDir}`,
+        '/bin/cat',
+        'marker.txt',
+      ],
+      { cwd: srvRoot, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let waiterOut = '';
+    waiter.stdout?.on('data', (chunk: Buffer) => {
+      waiterOut += chunk.toString('utf8');
+    });
+
+    // 잠금 대기 중 active/previous/staging 교체 + 구 trashPrev 삭제
+    await new Promise((r) => setTimeout(r, 80));
+    promoteStagingToActiveDirectory({
+      paths: {
+        ...resolveProdLayoutPaths({ homeDir: root }),
+        srvRoot,
+        activeDir,
+        previousDir: prevDir,
+      },
+      stagingDir,
+    });
+    await releaseRaceLock();
+
+    const waiterExitCode = await new Promise<number | null>((resolveExit) => {
+      waiter.once('exit', (code) => resolveExit(code));
+    });
+    assert.equal(waiterExitCode, 0);
+    assert.equal(
+      waiterOut.trim(),
+      'new-active-v2',
+      'flock 대기 중 active가 교체되어도 --chdir 재해석으로 신규 active를 참조해야 한다',
+    );
+
+    // (19-b) [R2-m5] 실제 2-프로세스 배타 잠금 경합(FD 직접 상속) + 정상 해제 + fchmodSync 예외 PERMISSION_INVALID 래핑 검증
+    const crossLock = join(root, 'locks', 'two-proc.lock');
+    const holderScript = `
+      import { defaultAcquireExclusiveFlocks } from ${JSON.stringify(resolve('scripts/prod-ctl.ts'))};
+      const release = await defaultAcquireExclusiveFlocks([${JSON.stringify(crossLock)}]);
+      process.stdout.write('HELD\\n');
+      process.stdin.resume();
+      await new Promise((r) => process.stdin.once('end', r));
+      await release();
+    `;
+    const holderProc = spawn(
+      process.execPath,
+      ['--import', 'tsx', '--input-type=module', '-e', holderScript],
+      { cwd: resolve('.'), stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    try {
+      await new Promise<void>((resolveHeld, rejectHeld) => {
+        let buf = '';
+        const t = setTimeout(() => rejectHeld(new Error('holder timeout')), 8_000);
+        holderProc.stdout?.on('data', (c: Buffer) => {
+          buf += c.toString('utf8');
+          if (buf.includes('HELD')) {
+            clearTimeout(t);
+            resolveHeld();
+          }
+        });
+        holderProc.once('exit', (code) => {
+          clearTimeout(t);
+          rejectHeld(new Error(`holder exited early: ${String(code)}`));
+        });
+      });
+
+      // 다른 프로세스가 FD 상속 flock 보유 중: Node 측 및 외부 /usr/bin/flock -n 모두 즉시 거부
+      await assert.rejects(
+        () => defaultAcquireExclusiveFlocks([crossLock]),
+        (e: unknown) => e instanceof ProdCtlError && e.code === 'LOCK_CONTENTION',
+      );
+      const externalFlockCheck = spawnSync('/usr/bin/flock', ['-n', crossLock, 'true'], {
+        encoding: 'utf8',
+      });
+      assert.notEqual(
+        externalFlockCheck.status,
+        0,
+        '자식 프로세스가 보유 중인 FD 상속 flock에 대해 외부 /usr/bin/flock -n도 차단되어야 한다',
+      );
+    } finally {
+      holderProc.stdin?.end();
+      await new Promise<void>((resolveExit) => {
+        if (holderProc.exitCode !== null) {
+          resolveExit();
+          return;
+        }
+        holderProc.once('exit', () => resolveExit());
+      });
+    }
+
+    // 자식 프로세스 해제 후 정상 획득·권한 보정(0644 -> 0600) 확인
+    chmodSync(crossLock, 0o644);
+    const reacquired = await defaultAcquireExclusiveFlocks([crossLock]);
+    try {
+      assert.equal(lstatSync(crossLock).mode & 0o777, 0o600);
+    } finally {
+      await reacquired();
+    }
+
+    // fchmodSync 실패가 원시 예외가 아닌 ProdCtlError('PERMISSION_INVALID')로 래핑되고 FD가 누수되지 않음 검증
+    chmodSync(crossLock, 0o644);
+    await assert.rejects(
+      () =>
+        defaultAcquireExclusiveFlocks([crossLock], {
+          fchmodFn: () => {
+            const err = new Error('operation not permitted') as NodeJS.ErrnoException;
+            err.code = 'EPERM';
+            throw err;
+          },
+        }),
+      (e: unknown) => e instanceof ProdCtlError && e.code === 'PERMISSION_INVALID',
+    );
+    // 실패 후 잠금이 남지 않았는지 재획득으로 확인
+    const afterFchmodErr = await defaultAcquireExclusiveFlocks([crossLock]);
+    await afterFchmodErr();
+
+    // (19-c) [R2-m6] promoteStagingToActiveDirectory: trashPrev 정리(rmSync) 예외 격리 및 경고 기록 검증
+    const trashHome = join(root, 'trash-home');
+    const trashLayout = resolveProdLayoutPaths({
+      homeDir: trashHome,
+      kisLockPath: join(root, 'locks', 'trash-kis.lock'),
+    });
+    const trashStage = join(trashLayout.srvRoot, '.staging-v3');
+    for (const d of [trashLayout.activeDir, trashLayout.previousDir, trashStage]) {
+      mkdirSync(join(d, 'dist'), { recursive: true, mode: 0o700 });
+    }
+    writeFileSync(join(trashLayout.previousDir, 'dist', 'index.html'), 'prev-v1', { mode: 0o600 });
+    writeFileSync(join(trashLayout.activeDir, 'dist', 'index.html'), 'active-v2', { mode: 0o600 });
+    writeFileSync(join(trashStage, 'dist', 'index.html'), 'stage-v3', { mode: 0o600 });
+
+    const warnings: string[] = [];
+    const promoteRes = promoteStagingToActiveDirectory({
+      paths: trashLayout,
+      stagingDir: trashStage,
+      rmFn: () => {
+        const err = new Error('resource busy') as NodeJS.ErrnoException;
+        err.code = 'EBUSY';
+        throw err;
+      },
+      onWarn: (msg) => warnings.push(msg),
+    });
+    assert.equal(warnings.length, 1, 'trashPrev 정리 실패 시 경고가 1건 기록되어야 한다');
+    assert.match(warnings[0]!, /\.trash-prev-/);
+    assert.equal(promoteRes.trashCleanupWarning, warnings[0]);
+    assert.equal(
+      readFileSync(join(trashLayout.activeDir, 'dist', 'index.html'), 'utf8'),
+      'stage-v3',
+      'trashPrev 정리 실패와 무관하게 active 교체가 완료되어야 한다',
+    );
+    assert.equal(
+      readFileSync(join(trashLayout.previousDir, 'dist', 'index.html'), 'utf8'),
+      'active-v2',
+    );
+
+    // (19-d) [R2-m7] 기본 헬스체크 대기 여유 상향(30회 × 1,000ms = 30초) 및 선택 비밀키 사전 주입 차단 + dev:isolated 충돌 안내 검증
+    assert.equal(DEFAULT_HEALTHCHECK_RETRIES, 30);
+    assert.equal(DEFAULT_HEALTHCHECK_RETRY_DELAY_MS, 1_000);
+
+    assert.ok(FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS.includes('OPENDART_API_KEY'));
+    assert.ok(FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS.includes('KIS_HTS_ID'));
+
+    const prodDataDir = join(root, 'm7-data');
+    const prodLeaseDir = join(root, 'm7-leases');
+    createSampleWorkspaceAndResearchDbs(prodDataDir, prodLeaseDir);
+    const prodCfgDir = join(root, '.config', 'gon-stock03');
+    mkdirSync(prodCfgDir, { recursive: true, mode: 0o700 });
+    chmodSync(prodCfgDir, 0o700);
+    const prodAuthFile = join(prodCfgDir, 'infisical-auth.json');
+    writeFileSync(
+      prodAuthFile,
+      JSON.stringify({
+        clientId: 'cid-m7',
+        clientSecret: 'csec-m7',
+        projectId: 'proj-m7',
+        domain: 'https://app.infisical.com',
+      }),
+      { mode: 0o600 },
+    );
+
+    for (const optSecretKey of ['OPENDART_API_KEY', 'KIS_HTS_ID'] as const) {
+      await assert.rejects(
+        () =>
+          bootstrapProductionEnvironment({
+            env: {
+              STOCK_DATA_DIR: prodDataDir,
+              INFISICAL_AUTH_FILE: prodAuthFile,
+              [optSecretKey]: 'plaintext-optional-secret',
+            },
+          }),
+        (e: unknown) => e instanceof ProdBootstrapError && e.code === 'INLINE_KIS_SECRET_FORBIDDEN',
+        `사전 평문 주입 ${optSecretKey}는 INLINE_KIS_SECRET_FORBIDDEN으로 차단되어야 한다`,
+      );
+    }
+
+    // dev:isolated 포트 충돌 안내 문구 검증(기존 운영 서버 안내 대신 격리 개발 인스턴스 충돌 및 포트 변경 안내)
+    const isoMsg = formatDevPortConflictMessage([4323, 4324], '127.0.0.1', { isolated: true });
+    assert.match(isoMsg, /격리 개발 포트/);
+    assert.match(isoMsg, /STOCK_DEV_WEB_PORT=/);
+    assert.equal(
+      isoMsg.includes('상시 운영 서버 실행 중 가능성'),
+      false,
+      'dev:isolated 충돌 시 상시 운영 서버 충돌 문구를 출력하면 안 된다',
+    );
+
+    const busyIsoServer = createNetServer();
+    await new Promise<void>((r) => busyIsoServer.listen(0, '127.0.0.1', r));
+    const busyIsoPort = (busyIsoServer.address() as AddressInfo).port;
+    let freeIsoCompanion = await reserveEphemeralPort();
+    while (freeIsoCompanion === busyIsoPort || freeIsoCompanion === 4303 || freeIsoCompanion === 4304) {
+      freeIsoCompanion = await reserveEphemeralPort();
+    }
+    try {
+      const isoCli = spawnSync(
+        process.execPath,
+        ['--import', 'tsx', 'scripts/dev.ts', '--isolated'],
+        {
+          cwd: resolve('.'),
+          encoding: 'utf8',
+          timeout: 10_000,
+          env: {
+            PATH: process.env.PATH,
+            HOME: root,
+            STOCK_DEV_WEB_PORT: String(busyIsoPort),
+            STOCK_PORT: String(freeIsoCompanion),
+          },
+        },
+      );
+      assert.notEqual(isoCli.status, 0);
+      assert.match(isoCli.stderr, /격리 개발 포트/);
+      assert.match(isoCli.stderr, /STOCK_DEV_WEB_PORT=/);
+      assert.equal(isoCli.stderr.includes('상시 운영 서버 실행 중 가능성'), false);
+    } finally {
+      await new Promise<void>((r) => busyIsoServer.close(() => r()));
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

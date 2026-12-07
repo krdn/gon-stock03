@@ -17,7 +17,7 @@
 | 영속 SQLite 원장 | `/home/gon/.local/share/gon-stock03/data` | `0700` | 코드 폴더 외부 영속 DB (`workspace.sqlite` `0600`, `research.sqlite` `0600`) |
 | 백업 스냅샷 | `/home/gon/.local/state/gon-stock03/backups` | `0700` | 평일 `16:10 KST` 및 장후 배포 직전 온라인 백업 보관소 |
 | 복원 리허설 임시 | `/home/gon/.local/state/gon-stock03/rehearsal` | `0700` | 사본 무결성(`PRAGMA integrity_check`) · 행 수 검증 후 `finally` 즉시 삭제 |
-| 배타 잠금 | `/home/gon/.local/state/gon-stock03/prod-ops.lock` · `/tmp/gon-stock03-kis.lock` | `0600` | 정기 백업 타이머와 `prod:ctl` 배포·롤백·복원 간 커널 `flock` 직렬화 |
+| 배타 잠금 | `/home/gon/.local/state/gon-stock03/prod-ops.lock` · `/tmp/gon-stock03-kis.lock` | `0600` | `prod-ops.lock`(정기 백업↔`prod:ctl` 원장·릴리스 교체 직렬화) 및 `kis.lock`(`prod:ctl`↔KIS 배치 CLI 직렬화, 세부 경계는 4.2절 참조) |
 | 호스트 공유 상태 | `/home/gon/.local/state/gon-stock03/{account-leases,kis-ipc}` | `0700` | 단일 호스트 KIS 계좌 배타 Lease 및 토큰/호출 간격 IPC 공유 원장 |
 | 운영 설정/인증 | `/home/gon/.config/gon-stock03/` | `0700` | `infisical-auth.json`(`0600`), 선택 `alert-webhook.env`(`0600`) |
 | 상시 운영 포트 | `127.0.0.1:4303` (호환 UI+API) · `127.0.0.1:4304` (주 API+UI) | 루프백 전용 | 기존 북마크(`http://127.0.0.1:4303/dashboard`, `/paper`) 100% 그대로 유지 |
@@ -161,8 +161,16 @@ npm run prod:ctl -- status
 - 상시 운영 서비스(`Environment=XDG_STATE_HOME=%h/.local/state`)와 동일 사용자의 일반 CLI 실행 모두 동일한 호스트 전역 계좌 Lease 원장(`/home/gon/.local/state/gon-stock03/account-leases/account-leases.sqlite`) 및 KIS IPC 디렉터리(`/home/gon/.local/state/gon-stock03/kis-ipc`)를 공유하여 동일 모의계좌 중복 점유를 커널/SQLite 수준에서 차단합니다.
 - 반면 `npm run dev:isolated`는 KIS 자격증명을 모두 제거한 DEMO 전용 모드이며 `.local/isolated-runtime/{account-leases,kis-ipc}`를 사용하여 운영 상태 디렉터리와 물리적으로도 접촉하지 않습니다.
 
-### 4.2 일일 정기 온라인 백업 및 복원 리허설 (`backup:sqlite` / `backup:verify`)
+### 4.2 일일 정기 온라인 백업 및 복원 리허설 (`backup:sqlite` / `backup:verify`) 및 배타 잠금 경계
 - `gon-stock03-backup.timer`가 평일 `16:10:00 Asia/Seoul`마다 `gon-stock03-backup.service`를 트리거하며, 단일 끊김 없는 `prod-ops.lock` 커널 `flock` 보호 하에 온라인 백업과 `0700` 사본 복원 리허설(`scripts/backup-sqlite.ts --and-verify`, `npm run backup:verify`와 동일 검증 코어)을 한 프로세스 안에서 원자적으로 수행합니다.
+- **잠금 파일 2종의 역할·보장 경계**:
+  | 잠금 파일 | 참여 주체 | 보장 경계 |
+  | --- | --- | --- |
+  | `~/.local/state/gon-stock03/prod-ops.lock` (`0600`) | `gon-stock03-backup.service` ↔ `prod-ctl.ts` (`init`/`deploy`/`rollback`/`restore`) | SQLite 온라인 백업·복원 리허설과 운영 원장 교체·`active`/`previous` 디렉터리 원자적 교체 간 동시 실행 충돌을 직렬화합니다. 사용자 상태 디렉터리(`%h/.local/state`)에 위치하므로 `PrivateTmp=yes` 환경에서도 호스트와 동일 inode를 공유합니다. |
+  | `/tmp/gon-stock03-kis.lock` (`0600`) | `prod-ctl.ts` (`init`/`deploy`/`rollback`/`restore`) ↔ KIS 배치·동기화·모의전략 CLI(`scripts/sync-adjusted-daily.ts` 등) | 장후 일봉 동기화·기업행위 수집·외부 KIS 배치 실행 중 `prod:ctl`이 운영 서비스를 정지·교체·복원하지 못하도록 직렬화합니다. `gon-stock03-backup.service`는 KIS API를 호출하지 않는 읽기 전용 SQLite 온라인 백업이므로 `/tmp/gon-stock03-kis.lock`을 획득하지 않습니다. (`prod-ctl.ts`는 항상 `kis.lock` → `prod-ops.lock` 고정 순서로 양쪽 잠금을 모두 획득해 교착을 방지합니다.) |
+- **`active` 디렉터리 교체 경합 방어 (`WorkingDirectory` vs `flock` 후 `--chdir`)**:
+  - `gon-stock03-backup.service`는 `WorkingDirectory=%h/srv/gon-stock03`(교체되지 않는 상위 루트)에서 시작하고, `/usr/bin/flock -F -w 120 %h/.local/state/gon-stock03/prod-ops.lock`으로 배타 잠금을 획득한 **직후** `/usr/bin/env --chdir=%h/srv/gon-stock03/active`로 작업 디렉터리를 재해석한 뒤 `/usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify ...`를 실행합니다.
+  - 이를 통해 `flock` 대기 도중 `prod:ctl deploy`/`rollback`이 `active`를 교체(`rename`)하고 구 `.trash-prev-*`를 삭제하더라도, 백업 프로세스가 구 inode에서 `tsx` 로더를 로드하거나 `ENOENT`로 실패하는 경합을 원천 차단합니다.
 - 수동 점검이 필요할 때:
   ```bash
   npm run backup:verify -- --backup-dir ~/.local/state/gon-stock03/backups --live-data-dir ~/.local/share/gon-stock03/data --temp-dir ~/.local/state/gon-stock03/rehearsal

@@ -29,14 +29,20 @@ import {
 export function formatDevPortConflictMessage(
   ports: readonly number[],
   host = '127.0.0.1',
+  options: { isolated?: boolean } = {},
 ): string {
   const uniquePorts = [...new Set(ports)];
   const portsLabel =
     uniquePorts.length === 0
-      ? '4303 또는 4304'
+      ? options.isolated
+        ? '4323 또는 4324'
+        : '4303 또는 4304'
       : uniquePorts.length === 1
         ? String(uniquePorts[0])
         : `${uniquePorts.slice(0, -1).join(', ')} 또는 ${uniquePorts.at(-1)}`;
+  if (options.isolated) {
+    return `${host}:${portsLabel} 격리 개발 포트가 이미 사용 중입니다(다른 'npm run dev:isolated' 인스턴스 또는 로컬 프로세스 실행 중 가능성). 기존 격리 개발 서버를 종료하거나 'STOCK_DEV_WEB_PORT=<웹포트> STOCK_PORT=<API포트> npm run dev:isolated'로 다른 포트를 지정하세요.`;
+  }
   return `${host}:${portsLabel} 포트가 이미 사용 중입니다(상시 운영 서버 실행 중 가능성). 운영 서버와 충돌 없는 개발 실행은 'npm run dev:isolated'(웹 4323 / API 4324, DEMO 전용)를 사용하세요.`;
 }
 
@@ -89,12 +95,13 @@ export function probeLoopbackPortAvailable(
 export async function assertDevPortsAvailable(
   ports: readonly number[],
   host = '127.0.0.1',
+  options: { isolated?: boolean } = {},
 ): Promise<void> {
   const uniquePorts = [...new Set(ports)];
   for (const port of uniquePorts) {
     const res = await probeLoopbackPortAvailable(port, host);
     if (!res.available) {
-      throw new Error(formatDevPortConflictMessage(uniquePorts, host));
+      throw new Error(formatDevPortConflictMessage(uniquePorts, host, options));
     }
   }
 }
@@ -560,7 +567,7 @@ async function runDevCliMain(): Promise<void> {
     let plan: IsolatedDevEnvironmentPlan;
     try {
       plan = prepareIsolatedDevEnvironment({ env: process.env, cwd: process.cwd() });
-      await assertDevPortsAvailable([plan.webPort, plan.apiPort], '127.0.0.1');
+      await assertDevPortsAvailable([plan.webPort, plan.apiPort], '127.0.0.1', { isolated: true });
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
       process.exit(1);

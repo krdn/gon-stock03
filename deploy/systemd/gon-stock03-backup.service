@@ -3,13 +3,19 @@
 #
 # prod-ctl.ts 배포·롤백·복원과 동일한 배타 잠금(%h/.local/state/gon-stock03/prod-ops.lock)을 flock으로 공유하여
 # 정기 백업과 장후 배포·복원 간 동시 실행 충돌을 원천 차단합니다.
+# (참고: 백업 유닛은 KIS API를 호출하지 않으므로 /tmp/gon-stock03-kis.lock 대신 prod-ops.lock만 획득합니다.)
+#
+# WorkingDirectory는 교체되지 않는 고정 상위 루트(%h/srv/gon-stock03)로 두고,
+# flock 배타 잠금을 획득한 직후 /usr/bin/env --chdir=%h/srv/gon-stock03/active로 작업 디렉터리를 재해석하여
+# 잠금 대기 중 active/previous 원자적 교체(rename)가 일어나도 구 릴리스 inode나 삭제된 .trash-prev-*에서
+# tsx 로더를 참조하는 경합을 원천 차단합니다.
 
 [Unit]
 Description=GON Stock03 Online SQLite Backup and Restore Rehearsal (User Service)
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/srv/gon-stock03/active
+WorkingDirectory=%h/srv/gon-stock03
 
 UMask=0077
 NoNewPrivileges=yes
@@ -22,4 +28,4 @@ Environment=STOCK_DATA_DIR=%h/.local/share/gon-stock03/data
 Environment=STOCK_BACKUP_DIR=%h/.local/state/gon-stock03/backups
 Environment=XDG_STATE_HOME=%h/.local/state
 
-ExecStart=/usr/bin/flock -w 120 %h/.local/state/gon-stock03/prod-ops.lock /usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify --data-dir %h/.local/share/gon-stock03/data --backup-dir %h/.local/state/gon-stock03/backups --live-data-dir %h/.local/share/gon-stock03/data --temp-dir %h/.local/state/gon-stock03/rehearsal
+ExecStart=/usr/bin/flock -F -w 120 %h/.local/state/gon-stock03/prod-ops.lock /usr/bin/env --chdir=%h/srv/gon-stock03/active /usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify --data-dir %h/.local/share/gon-stock03/data --backup-dir %h/.local/state/gon-stock03/backups --live-data-dir %h/.local/share/gon-stock03/data --temp-dir %h/.local/state/gon-stock03/rehearsal
