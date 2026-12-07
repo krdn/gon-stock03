@@ -128,8 +128,70 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
 }
 
 /**
+ * 컨테이너 내부(`expectsKey || expectsValue`)의 여는 `"`가 유효한 JSON 키/값 문자열인지
+ * 첫 비이스케이프 닫는 `"`와 직후 RFC 8259 구조 토큰까지 단방향으로 검증한다(#371 R2 Major 1).
+ *
+ * - 문자열 내부 원시 개행(`\n`/`\r`)은 즉시 `false`를 반환한다(미닫힘 문자열).
+ * - 닫는 `"` 없이 순수 EOF에 도달하거나 닫는 `"` 뒤 공백만 남고 EOF에 도달한 경우(길이 상한 윈도우 절단)는 `true`를 반환한다.
+ * - 닫는 `"` 뒤 첫 비공백 문자가 `expectsKey`면 `:`, `expectsValue`면 `,` 또는 매칭 닫힘(`}`/`]`)일 때만 `true`를 반환한다.
+ * - 본문 `(openQuotePos, closeQuotePos)` 내부의 `"`는 모두 홀수 백슬래시 뒤 `\"`이며, `!inL1`에서 `\`가 즉시 `resetContainers()`를
+ *   수행하므로 후속 호출은 `closeQuotePos` 이후에서만 가능하다. 후행 공백 구간도 `"`를 포함하지 않으므로 누적 비용은 엄격히 `<= 2N` (`O(N)`)이다.
+ */
+function isValidContainerJsonStringAt(
+  text: string,
+  openQuotePos: number,
+  expectsKey: boolean,
+  containerTop: number,
+): boolean {
+  const len = text.length;
+  let i = openQuotePos + 1;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10 /* '\n' */ || ch === 13 /* '\r' */) {
+      return false;
+    }
+    if (ch === 92 /* '\\' */) {
+      if (i + 1 >= len) {
+        return true;
+      }
+      const next = text.charCodeAt(i + 1);
+      if (next === 10 /* '\n' */ || next === 13 /* '\r' */) {
+        return false;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === 34 /* '"' */) {
+      let j = i + 1;
+      while (j < len) {
+        const tail = text.charCodeAt(j);
+        if (
+          tail === 32 /* ' ' */ ||
+          tail === 9 /* '\t' */ ||
+          tail === 10 /* '\n' */ ||
+          tail === 13 /* '\r' */
+        ) {
+          j += 1;
+          continue;
+        }
+        if (expectsKey) {
+          return tail === 58 /* ':' */;
+        }
+        const closingBracket = containerTop === 123 /* '{' */ ? 125 /* '}' */ : 93 /* ']' */;
+        return tail === 44 /* ',' */ || tail === closingBracket;
+      }
+      return true;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+/**
  * L1 JSON 문자열 시작 직후의 `\"`가 유효한 L2 루트 JSON 문자열(`JSON.stringify(JSON.stringify("..."))` 등)인지
  * 현재 L1 문자열 경계까지 단방향 스캔으로 확인한다. L1 문자열당 최대 1회 호출되므로 전체 누적 O(N) 이하를 보장한다.
+ * 원시 개행·L1 닫는 `"`·조기 `\"` 뒤 비종료 문자·원시 L2 제어문자(홀수 백슬래시 `\n`/`\r`/`\t`) 없이
+ * 순수 EOF에 도달한 경우(`redactSensitive` 길이 상한 윈도우 절단)는 절단된 L2 루트 문자열로 허용한다(#371 R2 Major 2).
  */
 function isValidL2RootJsonStringAt(text: string, openQuotePos: number): boolean {
   const len = text.length;
@@ -143,7 +205,7 @@ function isValidL2RootJsonStringAt(text: string, openQuotePos: number): boolean 
       let bsEnd = i;
       while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
       const bs = bsEnd - i;
-      if (bsEnd >= len) return false;
+      if (bsEnd >= len) return true;
       const after = text.charCodeAt(bsEnd);
       if (after === 34 /* '"' */) {
         if (bs % 2 === 0) {
@@ -169,17 +231,26 @@ function isValidL2RootJsonStringAt(text: string, openQuotePos: number): boolean 
             }
             return c === 34 /* '"' */;
           }
-          return false;
+          return true;
         }
         i = bsEnd + 1;
         continue;
+      }
+      if (after === 10 /* '\n' */ || after === 13 /* '\r' */) {
+        return false;
+      }
+      if (
+        bs % 2 === 1 &&
+        (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */)
+      ) {
+        return false;
       }
       i = bsEnd;
       continue;
     }
     i += 1;
   }
-  return false;
+  return true;
 }
 
 /**
@@ -341,8 +412,11 @@ export class JsonDepthCursor {
         }
 
         if (inL2) {
-          // L2 문자열 내부에 원시 L2 개행('\n'/'\r', 홀수 백슬래시)이 나타나면 미닫힘 L2 문자열로 간주하고 L1 깊이로 복구한다.
-          if (bs % 2 === 1 && (ch === 110 /* 'n' */ || ch === 114 /* 'r' */)) {
+          // L2 문자열 내부에 원시 L2 제어문자('\n'/'\r'/'\t', 홀수 백슬래시)가 나타나면 미닫힘/비-L2 문자열로 간주하고 L1 깊이로 복구한다(#371 R2 Minor 1).
+          if (
+            bs % 2 === 1 &&
+            (ch === 110 /* 'n' */ || ch === 114 /* 'r' */ || ch === 116 /* 't' */)
+          ) {
             inL2 = false;
             l1ContainerDepth = 0;
             l1LastNonWsCode = 0;
@@ -470,7 +544,10 @@ export class JsonDepthCursor {
             (phase === JSON_PHASE_AFTER_OPEN || phase === JSON_PHASE_AFTER_COMMA));
 
         if (ch === 34 /* '"' */) {
-          if (expectsKey || expectsValue) {
+          if (
+            (expectsKey || expectsValue) &&
+            isValidContainerJsonStringAt(text, pos, expectsKey, top)
+          ) {
             inL1 = true;
             inL2 = false;
             l1IsKey = expectsKey;
@@ -482,7 +559,7 @@ export class JsonDepthCursor {
             pos += 1;
             continue;
           }
-          // 손상된 컨테이너 뒤 새 루트 문자열 시작 복구
+          // 비-JSON 평문 미닫힘 '"' 또는 손상된 컨테이너 뒤 새 루트 문자열 시작 복구(#371 R2 Major 1)
           resetContainers();
         } else if (ch === 123 /* '{' */ || ch === 91 /* '[' */) {
           if (expectsValue) {

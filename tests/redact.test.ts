@@ -2892,3 +2892,239 @@ test('#371-3: redactSensitive가 compact·pretty·중첩·루트 JSON·이중 �
   assert.equal(JSON.parse(lines[3]!), 'Authorization=[REDACTED]');
   assert.ok(lines[7]!.includes('status=401'));
 });
+
+test('#371-4 (R2 Major 1): 선행 행 말미 {/[ 및 손상 NDJSON 미닫힘 컨테이너 뒤 미닫힘 평문 " 인용 시크릿 Fail-Open 차단 및 절단 JSON 무회귀 검증', () => {
+  const major1Cases: Array<{
+    name: string;
+    raw: string;
+    anchor: string;
+    forbidden: string[];
+    preserved?: string[];
+  }> = [
+    {
+      name: '평문 행 말미 { 뒤 미닫힘 " + CustomScheme 인용 시크릿',
+      raw: '2026-12-08 INFO handler start {\n"unclosed plain text Authorization: CustomScheme code = "SAMPLE"',
+      anchor: 'Authorization',
+      forbidden: ['SAMPLE'],
+    },
+    {
+      name: '평문 행 말미 [ 뒤 미닫힘 " + Bearer 인용 JWT',
+      raw: `2026-12-08 WARN dump items [\n"unclosed plain text Bearer "${SYNTH_BEARER_JWT}"`,
+      anchor: 'Bearer',
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+    {
+      name: '손상 NDJSON {"bad":\\n 뒤 미닫힘 " + Bearer 인용 JWT',
+      raw: `{"bad":\n"unclosed plain text Bearer "${SYNTH_BEARER_JWT}"`,
+      anchor: 'Bearer',
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+    {
+      name: '손상 NDJSON {"bad": 1,\\n 뒤 미닫힘 " + Basic 인용 Base64',
+      raw: `{"bad": 1,\n"unclosed plain text Basic "${SYNTH_BASIC_USER_SECRET}"`,
+      anchor: 'Basic',
+      forbidden: [SYNTH_BASIC_USER_SECRET],
+    },
+    {
+      name: '손상 NDJSON [1,\\n 뒤 미닫힘 " + Digest 인용 response 및 status=401 보존',
+      raw: '[1,\n"unclosed plain text Digest response="SAMPLE", status=401',
+      anchor: 'Digest',
+      forbidden: ['SAMPLE'],
+      preserved: ['status=401'],
+    },
+    {
+      name: '단일행 손상 컨테이너 {"bad": "unclosed ... "SAMPLE" Fail-Open 차단',
+      raw: '{"bad": "unclosed plain text Authorization: CustomScheme code = "SAMPLE"',
+      anchor: 'Authorization',
+      forbidden: ['SAMPLE'],
+    },
+    {
+      name: 'CRLF 평문 행 말미 { 뒤 미닫힘 " + Bearer 인용 JWT',
+      raw: `2026-12-08 INFO start {\r\n"unclosed plain text Bearer "${SYNTH_BEARER_JWT}"`,
+      anchor: 'Bearer',
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+  ];
+
+  for (const tc of major1Cases) {
+    const cursor = new JsonDepthCursor(tc.raw);
+    const idx = tc.raw.indexOf(tc.anchor);
+    assert.ok(idx > 0, `[${tc.name}] 앵커(${tc.anchor}) 위치 확인`);
+    assert.equal(cursor.depthAt(idx), 0, `[${tc.name}] 평문 미닫힘 "은 depth=0이어야 한다`);
+    assert.equal(cursor.containerDepth, 0, `[${tc.name}] 컨테이너 스택 리셋(0) 확인`);
+
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 시크릿 평문 유출 금지(${secret}): ${p1}`);
+    }
+    for (const keep of tc.preserved ?? []) {
+      assert.ok(p1.includes(keep), `[${tc.name}] 비민감 문맥 보존(${keep}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    assert.equal(p3, p2, `[${tc.name}] 3패스 멱등성 불일치`);
+  }
+
+  // 손상 NDJSON {"bad":\n 뒤 유효 루트 JSON 문자열 + 3행 평문 복구 검증
+  const brokenThenRootThenPlain =
+    '{"bad":\n"Authorization: CustomScheme code = \\"SAMPLE\\""\nAuthorization: Bearer "SAMPLE2"';
+  const bCursor = new JsonDepthCursor(brokenThenRootThenPlain);
+  const firstAuth = brokenThenRootThenPlain.indexOf('Authorization');
+  const secondAuth = brokenThenRootThenPlain.indexOf('Authorization', firstAuth + 1);
+  assert.equal(bCursor.depthAt(firstAuth), 1, '2행 유효 루트 JSON 문자열은 depth=1 유지');
+  assert.equal(bCursor.containerDepth, 0, '손상 1행 컨테이너 리셋 후 루트 컨텍스트(0)');
+  assert.equal(bCursor.depthAt(secondAuth), 0, '3행 평문은 depth=0 복구');
+  const outBtp = redactSensitive(brokenThenRootThenPlain, [], {});
+  assert.equal(outBtp.includes('SAMPLE'), false);
+  assert.equal(JSON.parse(outBtp.split('\n')[1]!), 'Authorization=[REDACTED]');
+
+  // 정상 pretty-printed 멀티라인 JSON 및 길이 상한 절단 JSON 무회귀 검증
+  for (const raw of [
+    JSON.stringify({ msg: `prefix Authorization: CustomScheme code = "SAMPLE" ${'z'.repeat(1200)}` }),
+    JSON.stringify({ msg: `prefix Authorization: CustomScheme code = "SAMPLE" ${'z'.repeat(1200)}` }, null, 2),
+    JSON.stringify({ msg: `prefix Bearer "${SYNTH_BEARER_JWT}" ${'z'.repeat(1200)}` }, null, 2),
+  ]) {
+    const truncated = raw.slice(0, 256);
+    const tCursor = new JsonDepthCursor(truncated);
+    const anchorIdx = truncated.includes('Authorization')
+      ? truncated.indexOf('Authorization')
+      : truncated.indexOf('Bearer');
+    assert.equal(tCursor.depthAt(anchorIdx), 1, 'EOF 절단 유효 JSON은 depth=1 유지');
+    const out = redactSensitive(raw, [], {}, 256);
+    assert.equal(out.includes('SAMPLE'), false, `절단 JSON SAMPLE 누출 금지: ${out}`);
+    assert.equal(out.includes(SYNTH_BEARER_JWT), false, `절단 JSON JWT 누출 금지: ${out}`);
+  }
+});
+
+test('#371-5 (R2 Major 2): 길이 상한 윈도우 절단에 걸린 이중 직렬화 루트·래핑 JSON 문자열에서 depth=2 유지 및 시크릿 누출 0건 검증', () => {
+  // 1) 기본 길이 상한(8,192 + slack 1,024 = 9,216) 초과 유효 이중 직렬화 루트 JSON 문자열
+  const longPayloads: Array<{ name: string; inner: string; forbidden: string[] }> = [
+    {
+      name: '기본 상한 초과 이중 루트 Bearer\\t<JWT>',
+      inner: `${'x'.repeat(7500)} Bearer\t${SYNTH_BEARER_JWT} ${'y'.repeat(3000)}`,
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+    {
+      name: '기본 상한 초과 이중 루트 Basic\\t<Base64>',
+      inner: `${'x'.repeat(7500)} Basic\t${SYNTH_BASIC_USER_SECRET} ${'y'.repeat(3000)}`,
+      forbidden: [SYNTH_BASIC_USER_SECRET],
+    },
+    {
+      name: '기본 상한 초과 이중 루트 CustomScheme code\\t=\\tSAMPLE',
+      inner: `${'x'.repeat(7500)} Authorization: CustomScheme code\t=\tSAMPLE ${'y'.repeat(3000)}`,
+      forbidden: ['SAMPLE'],
+    },
+    {
+      name: "기본 상한 초과 이중 루트 CustomScheme 'a\\'SAMPLE'",
+      inner: `${'x'.repeat(7500)} Authorization: CustomScheme code = 'a\\'SAMPLE' ${'y'.repeat(3000)}`,
+      forbidden: ['SAMPLE'],
+    },
+  ];
+  for (const tc of longPayloads) {
+    const raw = JSON.stringify(JSON.stringify(tc.inner));
+    const out = redactSensitive(raw, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(out.includes(secret), false, `[${tc.name}] 시크릿 유출 금지(${secret}): ${out.slice(-200)}`);
+    }
+    assert.ok(out.includes('[REDACTED]'), `[${tc.name}] 마스킹 표식 포함 필수`);
+    assert.equal(redactSensitive(out, [], {}), out, `[${tc.name}] 2패스 멱등성`);
+  }
+
+  // 2) 소형 maxLength=256 절단: 이중 직렬화 루트 문자열 & 이중 직렬화 래핑 객체(pretty)
+  const smallMaxPayloads: Array<{ name: string; raw: string; forbidden: string[] }> = [
+    {
+      name: 'maxLength=256 이중 루트 Bearer\\t<JWT>',
+      raw: JSON.stringify(JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1200)}`)),
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+    {
+      name: 'maxLength=256 이중 루트 Basic\\t<Base64>',
+      raw: JSON.stringify(JSON.stringify(`prefix Basic\t${SYNTH_BASIC_USER_SECRET} ${'z'.repeat(1200)}`)),
+      forbidden: [SYNTH_BASIC_USER_SECRET],
+    },
+    {
+      name: "maxLength=256 이중 루트 CustomScheme 'a\\'SAMPLE'",
+      raw: JSON.stringify(JSON.stringify(`prefix Authorization: CustomScheme code = 'a\\'SAMPLE' ${'z'.repeat(1200)}`)),
+      forbidden: ['SAMPLE'],
+    },
+    {
+      name: 'maxLength=256 pretty 래핑 이중 루트 문자열',
+      raw: JSON.stringify(
+        { wrapped: JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1200)}`) },
+        null,
+        2,
+      ),
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+  ];
+  for (const tc of smallMaxPayloads) {
+    const out = redactSensitive(tc.raw, [], {}, 256);
+    for (const secret of tc.forbidden) {
+      assert.equal(out.includes(secret), false, `[${tc.name}] 시크릿 유출 금지(${secret}): ${out}`);
+    }
+    assert.ok(out.includes('[REDACTED]'), `[${tc.name}] 마스킹 표식 포함 필수`);
+  }
+
+  // 3) JsonDepthCursor 직접 단위 검증: 순수 EOF 절단(본문·말미 '\'·L2 닫힘 직후) = depth 2, 비-L2 단일 문자열 = depth 1 유지
+  const fullDoubleRoot = JSON.stringify(JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} tail`));
+  for (const sliceEnd of [fullDoubleRoot.length - 1, fullDoubleRoot.indexOf('tail')]) {
+    const sliced = fullDoubleRoot.slice(0, sliceEnd);
+    const c = new JsonDepthCursor(sliced);
+    assert.equal(c.depthAt(sliced.indexOf('Bearer')), 2, `EOF 절단(len=${sliceEnd}) 이중 루트 depth=2 유지`);
+  }
+  const truncatedSingleQuoteWithTab = JSON.stringify({
+    msg: `"unclosed Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1200)}`,
+  }).slice(0, 256);
+  const sCursor = new JsonDepthCursor(truncatedSingleQuoteWithTab);
+  assert.equal(
+    sCursor.depthAt(truncatedSingleQuoteWithTab.indexOf('Bearer')),
+    1,
+    '원시 L1 탭(\\t) 포함 선두 " 단일 JSON 절단 문자열은 depth=1 유지(L2 오진입 차단)',
+  );
+  const outTruncSingle = redactSensitive(
+    JSON.stringify({ msg: `"unclosed Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1200)}` }),
+    [],
+    {},
+    256,
+  );
+  assert.equal(outTruncSingle.includes(SYNTH_BEARER_JWT), false);
+});
+
+test('#371-6 (R2 Minor 1): 단일 JSON 내부 ["Bearer\\t<JWT>"] 홀수 백슬래시 제어문자 복구·마스킹 및 이중 직렬화 리터럴 \\\\t 비오탐 검증', () => {
+  // 1) 단일 직렬화 JSON 내 L2 모양 문자열 + 원시 탭(\t) -> 시크릿 누출 0건 + JSON.parse 무결성
+  const minor1Payloads = [
+    JSON.stringify({ msg: `["Bearer\t${SYNTH_BEARER_JWT}"]` }),
+    JSON.stringify({ msg: `{"k":"Bearer\t${SYNTH_BEARER_JWT}"}` }),
+    JSON.stringify({ msg: `["prefix\tBearer\t${SYNTH_BEARER_JWT}"]` }),
+    JSON.stringify({ msg: `["Basic\t${SYNTH_BASIC_USER_SECRET}"]` }),
+    JSON.stringify({ msg: '["Authorization: CustomScheme code\t=\tSAMPLE"]' }),
+    JSON.stringify({ msg: '["Digest\tusername=\\"alice\\",\tresponse=\\"SAMPLE\\""]' }),
+  ];
+
+  for (const raw of minor1Payloads) {
+    const p1 = redactSensitive(raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    for (const secret of [SYNTH_BEARER_JWT, SYNTH_BASIC_USER_SECRET, 'SAMPLE']) {
+      assert.equal(p1.includes(secret), false, `[Minor 1] 시크릿 누출 금지(${secret}): ${p1}`);
+    }
+    assert.ok(p1.includes('[REDACTED]'), `[Minor 1] 마스킹 표식 포함 필수: ${p1}`);
+    assert.equal(p2, p1, `[Minor 1] 2패스 멱등성 불일치: ${raw}`);
+    assert.equal(p3, p2, `[Minor 1] 3패스 멱등성 불일치: ${raw}`);
+    assert.doesNotThrow(() => JSON.parse(p1), `[Minor 1] JSON.parse 무결성 실패: ${p1}`);
+  }
+
+  // 2) JsonDepthCursor가 홀수 백슬래시 \t 이후 즉시 depth=1로 복구함을 직접 검증
+  const afterTab = JSON.stringify({ msg: `["prefix\tBearer\t${SYNTH_BEARER_JWT}"]` });
+  const tabCursor = new JsonDepthCursor(afterTab);
+  assert.equal(tabCursor.depthAt(afterTab.indexOf('Bearer')), 1, '홀수 백슬래시 \\t 이후 depth=1 복구');
+
+  // 3) 유효 이중 직렬화 JSON 내부 리터럴 \t(4개 백슬래시 \\\\t)은 공백으로 오탐 소비하지 않는다
+  const literalTabDouble = JSON.stringify(JSON.stringify({ msg: 'Bearer\\tLiteralNotAToken' }));
+  assert.equal(
+    redactSensitive(literalTabDouble, [], {}),
+    literalTabDouble,
+    '이중 직렬화 리터럴 \\\\t 비오탐 유지',
+  );
+});

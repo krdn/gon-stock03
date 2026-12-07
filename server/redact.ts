@@ -838,6 +838,15 @@ function skipHws(text: string, pos: number, jsonDepth: JsonDepth = 0): number {
           i += 3;
           continue;
         }
+        // 단일 JSON 문자열 내부 '["Bearer\t..."]' 형태에서 L2로 진입한 직후의 원시 L1 탭(\t)도 공백으로 소비한다(#371 R2 Minor 1).
+        if (
+          i + 1 < len &&
+          text.charCodeAt(i + 1) === 116 /* 't' */ &&
+          (i === pos ? countPrecedingBackslashes(text, i) % 2 === 0 : true)
+        ) {
+          i += 2;
+          continue;
+        }
       } else if (
         i + 1 < len &&
         text.charCodeAt(i + 1) === 116 /* 't' */ &&
@@ -881,7 +890,7 @@ function skipParamListSeparator(text: string, pos: number, jsonDepth: JsonDepth 
         i += 3;
         continue;
       }
-      if (jsonDepth !== 2 && i + 1 < len && text.charCodeAt(i + 1) === 116 /* 't' */) {
+      if (i + 1 < len && text.charCodeAt(i + 1) === 116 /* 't' */) {
         i += 2;
         continue;
       }
