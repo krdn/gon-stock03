@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Badge, Panel } from './ui';
 import type { PaperCancellation } from '../../shared/contracts';
 import { won, type PaperOrder, type BrokerOrder } from '../../shared/model';
@@ -22,7 +22,8 @@ interface Props {
  * 전용 1회 승인 원주문(`cancelProbe`)에 한해 유효시간 내 1회 잔량 취소 및 즉시 대조를 제공한다.
  */
 export function PaperCancellationPanel({ info, orders, refreshOrders }: Props) {
-  const { act, available, busy, serverNow } = useWorkbench();
+  const { act, available, busy } = useWorkbench();
+  const serverNow = useServerNow();
   const [selected, setSelected] = useState<string | null>(null);
   const [attempted, setAttempted] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');

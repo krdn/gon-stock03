@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ArrowRight, RefreshCw, Star } from 'lucide-react';
 import { z } from 'zod';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Badge, Change, Chart, Empty } from '../components/ui';
 import { TradeInlineTooltip } from '../components/TradeInlineTooltip';
 import { DEFAULT_PAPER_MAX_QTY, kisIntradaySchema, kisOrderbookSchema } from '../../shared/contracts';
@@ -142,7 +142,8 @@ export function LiveTrading({ code, compactHelp = false }: { code: string; compa
 type LiveChartRange = 20 | 60 | 100 | 'intraday';
 
 function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: boolean; compactHelp: boolean }) {
-  const { state, available, serverNow, connection, realtime, paperRisk } = useWorkbench();
+  const { state, available, connection, realtime, paperRisk } = useWorkbench();
+  const serverNow = useServerNow();
   const [params, setParams] = useSearchParams();
   const requested = params.get('range');
   const chartRange: LiveChartRange = requested === '20'

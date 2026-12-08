@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 
 export function RealtimeStatus({ code }: { code?: string }) {
-  const { realtime, available, act, busy, serverNow } = useWorkbench();
+  const { realtime, available, act, busy } = useWorkbench();
+  const serverNow = useServerNow();
   const [stopping, setStopping] = useState(false);
   const age = realtime?.lastQuoteAt && Number.isFinite(serverNow) ? serverNow - Date.parse(realtime.lastQuoteAt) : Infinity;
   const fresh = available && realtime?.fresh && age >= 0 && age <= (realtime.quoteSeconds ?? 5) * 1000;
