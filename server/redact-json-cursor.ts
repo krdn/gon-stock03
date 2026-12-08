@@ -187,11 +187,19 @@ function isValidContainerJsonStringAt(
   return true;
 }
 
+function isJsonHexDigitCode(ch: number): boolean {
+  return (
+    (ch >= 48 && ch <= 57) /* '0'-'9' */ ||
+    (ch >= 65 && ch <= 70) /* 'A'-'F' */ ||
+    (ch >= 97 && ch <= 102) /* 'a'-'f' */
+  );
+}
+
 /**
  * L1 JSON 문자열 시작 직후의 `\"`가 유효한 L2 루트 JSON 문자열(`JSON.stringify(JSON.stringify("..."))` 등)인지
  * 현재 L1 문자열 경계까지 단방향 스캔으로 확인한다. L1 문자열당 최대 1회 호출되므로 전체 누적 O(N) 이하를 보장한다.
- * 원시 개행·L1 닫는 `"`·조기 `\"` 뒤 비종료 문자·원시 L2 제어문자(홀수 백슬래시 `\n`/`\r`/`\t`) 없이
- * 순수 EOF에 도달한 경우(`redactSensitive` 길이 상한 윈도우 절단)는 절단된 L2 루트 문자열로 허용한다(#371 R2 Major 2).
+ * 원시 개행·L1 닫는 `"`·조기 `\"` 뒤 비종료 문자·비-L2 백슬래시 시퀀스(홀수 백슬래시 또는 비-RFC 8259 이스케이프) 없이
+ * 순수 EOF에 도달한 경우(`redactSensitive` 길이 상한 윈도우 절단)는 절단된 L2 루트 문자열로 허용한다(#371 R2 Major 2·R3 Minor 1).
  */
 function isValidL2RootJsonStringAt(text: string, openQuotePos: number): boolean {
   const len = text.length;
@@ -239,13 +247,39 @@ function isValidL2RootJsonStringAt(text: string, openQuotePos: number): boolean 
       if (after === 10 /* '\n' */ || after === 13 /* '\r' */) {
         return false;
       }
-      if (
-        bs % 2 === 1 &&
-        (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */)
-      ) {
+      // 유효한 L2 JSON 문자열(JSON.stringify(JSON.stringify(s))) 본문에서 비따옴표 문자 앞 연속 백슬래시는
+      // bs % 4 === 0(원본 리터럴 '\' m개 -> L2 4m개)이거나,
+      // bs % 4 === 2이면서 RFC 8259 단일 이스케이프('/', 'b', 'f', 'n', 'r', 't', 'uXXXX')일 때만 가능하다(#371 R3 Minor 1).
+      if (bs % 2 === 1) {
         return false;
       }
-      i = bsEnd;
+      if (bs % 4 === 2) {
+        if (
+          after === 47 /* '/' */ ||
+          after === 98 /* 'b' */ ||
+          after === 102 /* 'f' */ ||
+          after === 110 /* 'n' */ ||
+          after === 114 /* 'r' */ ||
+          after === 116 /* 't' */
+        ) {
+          i = bsEnd + 1;
+          continue;
+        }
+        if (after === 117 /* 'u' */) {
+          for (let k = 1; k <= 4; k += 1) {
+            if (bsEnd + k >= len) {
+              return true;
+            }
+            if (!isJsonHexDigitCode(text.charCodeAt(bsEnd + k))) {
+              return false;
+            }
+          }
+          i = bsEnd + 5;
+          continue;
+        }
+        return false;
+      }
+      i = bsEnd + 1;
       continue;
     }
     i += 1;

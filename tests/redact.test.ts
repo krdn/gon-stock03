@@ -2980,11 +2980,13 @@ test('#371-4 (R2 Major 1): 선행 행 말미 {/[ 및 손상 NDJSON 미닫힘 컨
   assert.equal(JSON.parse(outBtp.split('\n')[1]!), 'Authorization=[REDACTED]');
 
   // 정상 pretty-printed 멀티라인 JSON 및 길이 상한 절단 JSON 무회귀 검증
+  // 1차 슬랙 윈도우(maxLength 256 + slack 1,024 = 1,280자)를 확실히 초과하도록 패딩을 1,500자 이상으로 고정한다(#371 R3 Nit 1).
   for (const raw of [
-    JSON.stringify({ msg: `prefix Authorization: CustomScheme code = "SAMPLE" ${'z'.repeat(1200)}` }),
-    JSON.stringify({ msg: `prefix Authorization: CustomScheme code = "SAMPLE" ${'z'.repeat(1200)}` }, null, 2),
-    JSON.stringify({ msg: `prefix Bearer "${SYNTH_BEARER_JWT}" ${'z'.repeat(1200)}` }, null, 2),
+    JSON.stringify({ msg: `prefix Authorization: CustomScheme code = "SAMPLE" ${'z'.repeat(1500)}` }),
+    JSON.stringify({ msg: `prefix Authorization: CustomScheme code = "SAMPLE" ${'z'.repeat(1500)}` }, null, 2),
+    JSON.stringify({ msg: `prefix Bearer "${SYNTH_BEARER_JWT}" ${'z'.repeat(1500)}` }, null, 2),
   ]) {
+    assert.ok(raw.length > 256 + 1024, `1차 슬랙 윈도우(1,280자) 초과 확인: len=${raw.length}`);
     const truncated = raw.slice(0, 256);
     const tCursor = new JsonDepthCursor(truncated);
     const anchorIdx = truncated.includes('Authorization')
@@ -3032,26 +3034,27 @@ test('#371-5 (R2 Major 2): 길이 상한 윈도우 절단에 걸린 이중 직�
   }
 
   // 2) 소형 maxLength=256 절단: 이중 직렬화 루트 문자열 & 이중 직렬화 래핑 객체(pretty)
+  // 모든 케이스가 1차 슬랙 윈도우(256 + 1,024 = 1,280자)를 초과해 실제 윈도우 절단 경로를 타도록 1,500자 패딩을 사용한다(#371 R3 Nit 1).
   const smallMaxPayloads: Array<{ name: string; raw: string; forbidden: string[] }> = [
     {
       name: 'maxLength=256 이중 루트 Bearer\\t<JWT>',
-      raw: JSON.stringify(JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1200)}`)),
+      raw: JSON.stringify(JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1500)}`)),
       forbidden: [SYNTH_BEARER_JWT],
     },
     {
       name: 'maxLength=256 이중 루트 Basic\\t<Base64>',
-      raw: JSON.stringify(JSON.stringify(`prefix Basic\t${SYNTH_BASIC_USER_SECRET} ${'z'.repeat(1200)}`)),
+      raw: JSON.stringify(JSON.stringify(`prefix Basic\t${SYNTH_BASIC_USER_SECRET} ${'z'.repeat(1500)}`)),
       forbidden: [SYNTH_BASIC_USER_SECRET],
     },
     {
       name: "maxLength=256 이중 루트 CustomScheme 'a\\'SAMPLE'",
-      raw: JSON.stringify(JSON.stringify(`prefix Authorization: CustomScheme code = 'a\\'SAMPLE' ${'z'.repeat(1200)}`)),
+      raw: JSON.stringify(JSON.stringify(`prefix Authorization: CustomScheme code = 'a\\'SAMPLE' ${'z'.repeat(1500)}`)),
       forbidden: ['SAMPLE'],
     },
     {
       name: 'maxLength=256 pretty 래핑 이중 루트 문자열',
       raw: JSON.stringify(
-        { wrapped: JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1200)}`) },
+        { wrapped: JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1500)}`) },
         null,
         2,
       ),
@@ -3059,6 +3062,7 @@ test('#371-5 (R2 Major 2): 길이 상한 윈도우 절단에 걸린 이중 직�
     },
   ];
   for (const tc of smallMaxPayloads) {
+    assert.ok(tc.raw.length > 256 + 1024, `[${tc.name}] 1차 슬랙 윈도우(1,280자) 초과 확인: len=${tc.raw.length}`);
     const out = redactSensitive(tc.raw, [], {}, 256);
     for (const secret of tc.forbidden) {
       assert.equal(out.includes(secret), false, `[${tc.name}] 시크릿 유출 금지(${secret}): ${out}`);
@@ -3127,4 +3131,144 @@ test('#371-6 (R2 Minor 1): 단일 JSON 내부 ["Bearer\\t<JWT>"] 홀수 백슬�
     literalTabDouble,
     '이중 직렬화 리터럴 \\\\t 비오탐 유지',
   );
+});
+
+test('#371-7 (R3 Minor 1): 절단 선두 " 단일 JSON 문자열의 비-L2 백슬래시 시퀀스 거부 및 정상 L2 이스케이프·EOF 경계 무회귀 검증', () => {
+  // 1) 4중 교집합 경계(9,216자 초과 절단 + 선두 '"' 단일 JSON + '\\'' 아포스트로피 이스케이프 단일따옴표 자격증명):
+  //    L2 오진입을 차단하고 depth=1로 유지해 꼬리 시크릿('SAMPLE') 유출이 0건이어야 한다.
+  const fourWayCases: Array<{ name: string; raw: string; anchor: string; maxLength?: number }> = [
+    {
+      name: "기본 상한 초과 절단 선두 \" 단일 JSON Digest username='O\\'Brien', response='SAMPLE'",
+      raw: JSON.stringify({
+        msg: `"unclosed ${'x'.repeat(7500)} Digest username='O\\'Brien', response='SAMPLE' ${'z'.repeat(3000)}`,
+      }),
+      anchor: 'Digest',
+    },
+    {
+      name: "기본 상한 초과 절단 선두 \" 단일 JSON CustomScheme code = 'a\\'SAMPLE'",
+      raw: JSON.stringify({
+        msg: `"unclosed ${'x'.repeat(7500)} Authorization: CustomScheme code = 'a\\'SAMPLE' ${'z'.repeat(3000)}`,
+      }),
+      anchor: 'Authorization',
+    },
+    {
+      name: "maxLength=256 절단 선두 \" 단일 JSON Digest username='O\\'Brien', response='SAMPLE'",
+      raw: JSON.stringify({
+        msg: `"unclosed Digest username='O\\'Brien', response='SAMPLE' ${'z'.repeat(1500)}`,
+      }),
+      anchor: 'Digest',
+      maxLength: 256,
+    },
+  ];
+
+  for (const tc of fourWayCases) {
+    const windowLimit = (tc.maxLength ?? 8192) + 1024;
+    assert.ok(tc.raw.length > windowLimit, `[${tc.name}] 1차 슬랙 윈도우(${windowLimit}자) 초과 확인`);
+    const sliced = tc.raw.slice(0, windowLimit);
+    const cursor = new JsonDepthCursor(sliced);
+    const anchorIdx = sliced.indexOf(tc.anchor);
+    assert.ok(anchorIdx > 0, `[${tc.name}] 앵커(${tc.anchor}) 존재 확인`);
+    assert.equal(cursor.depthAt(anchorIdx), 1, `[${tc.name}] 비-L2 \\\\' 포함 절단 단일 JSON은 depth=1 유지`);
+
+    const p1 = tc.maxLength !== undefined ? redactSensitive(tc.raw, [], {}, tc.maxLength) : redactSensitive(tc.raw, [], {});
+    const p2 = tc.maxLength !== undefined ? redactSensitive(p1, [], {}, tc.maxLength) : redactSensitive(p1, [], {});
+    const p3 = tc.maxLength !== undefined ? redactSensitive(p2, [], {}, tc.maxLength) : redactSensitive(p2, [], {});
+    assert.equal(p1.includes('SAMPLE'), false, `[${tc.name}] 꼬리 시크릿 SAMPLE 유출 금지: ${p1.slice(-240)}`);
+    assert.ok(p1.includes('[REDACTED]'), `[${tc.name}] 마스킹 표식 포함 필수`);
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성`);
+    assert.equal(p3, p2, `[${tc.name}] 3패스 멱등성`);
+  }
+
+  // 2) 기타 비-L2 백슬래시 시퀀스(홀수 백슬래시 \b/\f/\u0001 및 비-16진 \\u 경로 C:\\users)는 L2 오진입 거부(depth=1)
+  const nonL2Escapes: Array<{ name: string; raw: string }> = [
+    {
+      name: '단일 JSON 원시 \\b (bs=1)',
+      raw: JSON.stringify({ msg: `"unclosed \b Digest username='O\\'Brien', response='SAMPLE' ${'z'.repeat(1500)}` }),
+    },
+    {
+      name: '단일 JSON 원시 \\f (bs=1)',
+      raw: JSON.stringify({ msg: `"unclosed \f Bearer ${SYNTH_BEARER_JWT} ${'z'.repeat(1500)}` }),
+    },
+    {
+      name: '단일 JSON 원시 \\u0001 (bs=1)',
+      raw: JSON.stringify({ msg: `"unclosed \u0001 Bearer ${SYNTH_BEARER_JWT} ${'z'.repeat(1500)}` }),
+    },
+    {
+      name: '단일 JSON 비-16진 C:\\users (bs=2, after=u + non-hex)',
+      raw: JSON.stringify({ msg: `"unclosed C:\\users Bearer ${SYNTH_BEARER_JWT} ${'z'.repeat(1500)}` }),
+    },
+  ];
+  for (const tc of nonL2Escapes) {
+    const sliced = tc.raw.slice(0, 1280);
+    const cursor = new JsonDepthCursor(sliced);
+    const anchorIdx = sliced.includes('Digest') ? sliced.indexOf('Digest') : sliced.indexOf('Bearer');
+    assert.equal(cursor.depthAt(anchorIdx), 1, `[${tc.name}] L2 오진입 차단(depth=1)`);
+    const out = redactSensitive(tc.raw, [], {}, 256);
+    assert.equal(out.includes('SAMPLE'), false, `[${tc.name}] SAMPLE 유출 금지`);
+    assert.equal(out.includes(SYNTH_BEARER_JWT), false, `[${tc.name}] JWT 유출 금지`);
+  }
+
+  // 3) 정상 이중 직렬화 JSON(depth=2)의 모든 RFC 8259 이스케이프(\\\\\\', \\\\, \\\", \\/, \\b, \\f, \\n, \\r, \\t, \\uXXXX) 및
+  //    절단 EOF 경계(\\u, \\u0, \\u00, \\u001, \\) 무회귀 검증
+  const validL2Cases: Array<{ name: string; raw: string; forbidden: string[] }> = [
+    {
+      name: "정상 L2 \\\\\\\\' (bs=4) + CustomScheme 절단",
+      raw: JSON.stringify(
+        JSON.stringify(`${'x'.repeat(7500)} Authorization: CustomScheme code = 'a\\'SAMPLE' ${'z'.repeat(3000)}`),
+      ),
+      forbidden: ['SAMPLE'],
+    },
+    {
+      name: '정상 L2 \\\\b\\\\f\\\\n\\\\r\\\\t + \\\\\\" + \\\\\\\\ + Bearer\\t<JWT> 절단',
+      raw: JSON.stringify(
+        JSON.stringify(
+          `${'x'.repeat(7500)} \b\f\n\r\t "quoted" C:\\temp\\track Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(3000)}`,
+        ),
+      ),
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+    {
+      name: '정상 L2 \\\\uXXXX (bs=2 + 4HEX) + Bearer\\t<JWT> 절단',
+      raw: JSON.stringify(
+        JSON.stringify(`${'x'.repeat(7500)} \u0001\u001f Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(3000)}`),
+      ),
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+    {
+      name: '정상 L2 RFC 8259 \\\\/ (bs=2, after=/) + Bearer\\t<JWT> 절단',
+      raw: JSON.stringify(`"${'x'.repeat(7500)} a\\/b Bearer\\t${SYNTH_BEARER_JWT} ${'z'.repeat(3000)}"`),
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+  ];
+
+  for (const tc of validL2Cases) {
+    assert.ok(tc.raw.length > 9216, `[${tc.name}] 기본 상한(9,216자) 초과 확인`);
+    const sliced = tc.raw.slice(0, 9216);
+    const cursor = new JsonDepthCursor(sliced);
+    const anchorIdx = sliced.includes('Authorization')
+      ? sliced.indexOf('Authorization')
+      : sliced.indexOf('Bearer');
+    assert.equal(cursor.depthAt(anchorIdx), 2, `[${tc.name}] 절단 정상 L2 문자열은 depth=2 유지`);
+
+    const out = redactSensitive(tc.raw, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(out.includes(secret), false, `[${tc.name}] 시크릿 유출 금지(${secret}): ${out.slice(-240)}`);
+    }
+    assert.ok(out.includes('[REDACTED]'), `[${tc.name}] 마스킹 표식 포함 필수`);
+    assert.equal(redactSensitive(out, [], {}), out, `[${tc.name}] 2패스 멱등성`);
+  }
+
+  // 4) \\uXXXX 중간 절단 EOF 경계(\\, \\\\, \\\\u, \\\\u0, \\\\u00, \\\\u001)에서도 depth=2 유지
+  const unicodeDouble = JSON.stringify(JSON.stringify(`prefix Bearer\t${SYNTH_BEARER_JWT} tail\u001f`));
+  const uEscapeStart = unicodeDouble.indexOf('\\\\u001f');
+  assert.ok(uEscapeStart > 0, '이중 직렬화 \\\\u001f 시퀀스 위치 확인');
+  for (let delta = 1; delta <= 7; delta += 1) {
+    const partial = unicodeDouble.slice(0, uEscapeStart + delta);
+    const c = new JsonDepthCursor(partial);
+    assert.equal(
+      c.depthAt(partial.indexOf('Bearer')),
+      2,
+      `\\\\u001f 중간 절단(delta=${delta}, tail=${JSON.stringify(partial.slice(uEscapeStart))}) depth=2 유지`,
+    );
+  }
 });
