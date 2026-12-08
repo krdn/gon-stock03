@@ -58,12 +58,16 @@ import {
 } from '../../shared/quant/corporate-actions.ts';
 import { computeGenomeId, validateStrategyGenome } from '../../shared/quant/genome.ts';
 import type {
+  AblationArmId,
+  AblationArmResult,
   AblationReport,
+  BootstrapCi,
   CpcvDiagnosticReport,
   DatasetKind,
   EvaluationResult,
   GuardrailEvidence,
   MetricVector6,
+  PairedMetricDiffs,
   PromotionRejectionCode,
   PromotionStage,
   StrategyFamily,
@@ -573,43 +577,123 @@ function sleepAbortable(
   });
 }
 
+const PAIRED_METRIC_DIFF_KEYS = [
+  'cvar95',
+  'mdd',
+  'cvar95Improvement',
+  'mddImprovement',
+  'calmar',
+  'dsr',
+  'netReturn',
+] as const;
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isValidBootstrapCiShape(value: unknown): value is BootstrapCi {
+  if (!isPlainObject(value)) return false;
+  if (!isFiniteNumber(value.mean)) return false;
+  if (!isFiniteNumber(value.std) || value.std < 0) return false;
+  if (!isFiniteNumber(value.ciLow)) return false;
+  if (!isFiniteNumber(value.ciHigh)) return false;
+  if (typeof value.b !== 'number' || !Number.isSafeInteger(value.b) || value.b < 0) {
+    return false;
+  }
+  if (
+    !isFiniteNumber(value.pValueOneSided) ||
+    value.pValueOneSided < 0 ||
+    value.pValueOneSided > 1
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidPairedMetricDiffsShape(value: unknown): value is PairedMetricDiffs {
+  if (!isPlainObject(value)) return false;
+  for (const key of PAIRED_METRIC_DIFF_KEYS) {
+    if (!isValidBootstrapCiShape(value[key])) return false;
+  }
+  return true;
+}
+
+function isValidStoredAblationArmShape(
+  value: unknown,
+  expectedArm: AblationArmId,
+): value is AblationArmResult {
+  if (!isPlainObject(value)) return false;
+  if (value.arm !== expectedArm) return false;
+  if (typeof value.genomeId !== 'string' || value.genomeId.trim().length === 0) return false;
+  if (
+    typeof value.ruleCount !== 'number' ||
+    !Number.isSafeInteger(value.ruleCount) ||
+    value.ruleCount < 0
+  ) {
+    return false;
+  }
+  if (typeof value.unconstrained !== 'boolean') return false;
+
+  if (!isPlainObject(value.simulation)) return false;
+  const sim = value.simulation;
+  if (typeof sim.frictionVersion !== 'string' || sim.frictionVersion.trim().length === 0) {
+    return false;
+  }
+  if (!isFiniteNumber(sim.initialCapital) || sim.initialCapital <= 0) return false;
+  if (!Array.isArray(sim.dates) || !sim.dates.every((d) => typeof d === 'string')) return false;
+  if (!Array.isArray(sim.equityCurve) || !sim.equityCurve.every(isFiniteNumber)) return false;
+  if (!Array.isArray(sim.dailyReturns) || !sim.dailyReturns.every(isFiniteNumber)) return false;
+
+  if (!isPlainObject(value.evaluation) || !isPlainObject(value.evaluation.metrics)) return false;
+  const m = value.evaluation.metrics;
+  if (
+    !isFiniteNumber(m.dsrCumulative) ||
+    !isFiniteNumber(m.calmar) ||
+    !isFiniteNumber(m.cvar95) ||
+    !isFiniteNumber(m.maxDrawdown) ||
+    !isFiniteNumber(m.totalReturnPct) ||
+    !isFiniteNumber(m.turnover) ||
+    typeof m.independentRoundTrips !== 'number' ||
+    !Number.isSafeInteger(m.independentRoundTrips) ||
+    m.independentRoundTrips < 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function isValidStoredAblationShape(value: unknown): value is AblationReport {
   if (!isPlainObject(value)) return false;
   if (typeof value.seed !== 'string' || value.seed.trim().length === 0) return false;
+  if (
+    typeof value.bootstrapB !== 'number' ||
+    !Number.isSafeInteger(value.bootstrapB) ||
+    value.bootstrapB <= 0
+  ) {
+    return false;
+  }
+  if (!isFiniteNumber(value.avgBlockLength) || value.avgBlockLength <= 0) {
+    return false;
+  }
   if (!isPlainObject(value.arms)) return false;
   if (
-    !isPlainObject(value.arms.U) ||
-    !isPlainObject(value.arms.H) ||
-    !isPlainObject(value.arms.E)
+    !isValidStoredAblationArmShape(value.arms.U, 'U') ||
+    !isValidStoredAblationArmShape(value.arms.H, 'H') ||
+    !isValidStoredAblationArmShape(value.arms.E, 'E')
   ) {
     return false;
   }
-  if (
-    value.bootstrapB !== undefined &&
-    (typeof value.bootstrapB !== 'number' ||
-      !Number.isFinite(value.bootstrapB) ||
-      value.bootstrapB <= 0)
-  ) {
-    return false;
-  }
-  if (
-    value.avgBlockLength !== undefined &&
-    (typeof value.avgBlockLength !== 'number' ||
-      !Number.isFinite(value.avgBlockLength) ||
-      value.avgBlockLength <= 0)
-  ) {
-    return false;
-  }
-  if (value.eMinusU !== undefined && !isPlainObject(value.eMinusU)) return false;
-  if (value.eMinusH !== undefined && !isPlainObject(value.eMinusH)) return false;
+  if (!isValidPairedMetricDiffsShape(value.eMinusU)) return false;
+  if (!isValidPairedMetricDiffsShape(value.eMinusH)) return false;
   return true;
 }
 
 function formatUnknownThrownValue(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message;
-  }
   try {
+    if (err instanceof Error) {
+      const msg: unknown = err.message;
+      return typeof msg === 'string' ? msg : String(msg);
+    }
     return String(err);
   } catch {
     return '[unstringifiable thrown value]';
@@ -618,8 +702,9 @@ function formatUnknownThrownValue(err: unknown): string {
 
 /**
  * DB `ablation_json` 컬럼의 단일 공유 파서(콜드 `?immutable=1` · 웜 `ResearchStore` · CAS 패배 재조회 공통).
- * 필수 구조(`seed` 비공백 문자열 및 `arms.{U,H,E}` 순수 객체)를 갖춘 유효한 JSON 객체만 `AblationReport`로 인정하고,
- * SQL `NULL`·빈 문자열·파싱 불가 손상 문자열·비객체 JSON(배열·원시값·문자열 `'null'`)·필수 필드 누락 객체(`{}` 등)는
+ * 필수 구조(`seed`, 양의 안전 정수 `bootstrapB`, 유한 양수 `avgBlockLength`, `arms.{U,H,E}`의 `simulation`·`evaluation.metrics`,
+ * 및 `eMinusU`/`eMinusH` `BootstrapCi` 유한 수치)를 갖춘 유효한 JSON 객체만 `AblationReport`로 인정하고,
+ * SQL `NULL`·빈 문자열·파싱 불가 손상 문자열·비객체 JSON(배열·원시값·문자열 `'null'`)·필수 필드 누락 객체는
  * 일관되게 `null`로 정규화한다.
  */
 export function parseStoredAblationRecord(raw: unknown): AblationReport | null {
@@ -679,7 +764,7 @@ function serializeValidatedAblationInput(ablation: unknown): string {
     throw new ResearchHttpError(
       400,
       'INVALID_INPUT',
-      'ablation 직렬화 결과는 필수 필드(seed, arms.{U,H,E})를 갖춘 순수 JSON 객체여야 합니다.',
+      'ablation 직렬화 결과는 필수 스키마(seed, bootstrapB, avgBlockLength, arms.{U,H,E}, eMinusU, eMinusH)를 갖춘 유효한 JSON 객체여야 합니다.',
     );
   }
 
@@ -704,10 +789,13 @@ export interface SqliteFileModeFsOps {
  * `lstatSync` + `chmodSync(filePath, 0o600)` 조합만 유지해야 한다.
  *
  * 또한 신규 DB 생성·`DELETE → WAL` 전환 직후 일시적 `-journal` 사이드카가 이미 정리되어
- * `lstatSync` 또는 `chmodSync` 시점에 발생하는 순수 파일 소멸(`ENOENT`)만 안전하게 무시하고,
- * 심볼릭 링크(깨진 심볼릭 링크 교체에 의한 `ENOENT` 포함)·비정규 파일·권한 오류(`EACCES`/`EPERM`) 등
- * 보안·시스템 실패는 절대 삼키지 않고 즉시 예외를 전파한다.
+ * `lstatSync` 또는 `chmodSync` 시점에 엔트리가 완전히 소멸한 순수 `ENOENT`만 안전하게 무시한다.
+ * `chmodSync` `ENOENT` 직후 새 정규 파일이 재생성된 경합은 제한 횟수(`MAX_TIGHTEN_CHMOD_ENOENT_RETRIES`)만큼
+ * `chmodSync(0o600)`를 재시도해 `0o644` 방치를 막고, 상한 초과 경합·심볼릭 링크(깨진 심볼릭 링크 치환 포함)·
+ * 비정규 파일·권한 오류(`EACCES`/`EPERM`) 등 보안·시스템 실패는 절대 삼키지 않고 즉시 예외를 전파한다.
  */
+const MAX_TIGHTEN_CHMOD_ENOENT_RETRIES = 2;
+
 export function tightenRegularSqliteFileMode(
   filePath: string,
   fsOps?: SqliteFileModeFsOps,
@@ -736,12 +824,17 @@ export function tightenRegularSqliteFileMode(
     );
   }
 
-  try {
-    chmodFn(filePath, 0o600);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      chmodFn(filePath, 0o600);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
       // chmod(2)는 심볼릭 링크를 따라가므로 깨진(dangling) 심볼릭 링크로 치환된 경우에도 ENOENT가 발생한다.
-      // 재확인 시 엔트리가 완전히 사라진 경우(일시적 -journal 정리 등)만 무시하고 잔존 심볼릭 링크/비정규 파일은 차단한다.
+      // 재확인 시 엔트리가 완전히 사라진 경우(일시적 -journal 정리 등)만 무시하고 잔존 심볼릭 링크/비정규 파일은 차단하며,
+      // 새 정규 파일이 재생성된 경합은 제한 횟수만큼 chmod(0o600)를 재시도하고 상한 초과 시 안전 예외로 차단한다.
       let afterLst: ReturnType<typeof lstatSync>;
       try {
         afterLst = lstatFn(filePath, { throwIfNoEntry: false });
@@ -761,9 +854,14 @@ export function tightenRegularSqliteFileMode(
           `연구 DB 또는 사이드카 권한 설정 중 심볼릭 링크/비정규 파일 치환이 감지되었습니다(${filePath}).`,
         );
       }
-      return;
+      if (attempt >= MAX_TIGHTEN_CHMOD_ENOENT_RETRIES) {
+        throw new ResearchHttpError(
+          409,
+          'INVALID_DB_PATH',
+          `연구 DB 또는 사이드카 권한(0o600) 강화 중 반복적인 파일 재생성 경합(재시도 ${MAX_TIGHTEN_CHMOD_ENOENT_RETRIES}회 초과)이 감지되어 비강화 파일 방치를 차단했습니다(${filePath}).`,
+        );
+      }
     }
-    throw err;
   }
 }
 
@@ -2175,8 +2273,7 @@ export function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
       ch === '\t' ||
       ch === '\n' ||
       ch === '\r' ||
-      ch === '\f' ||
-      ch === '\v'
+      ch === '\f'
     ) {
       i += 1;
       continue;
@@ -2655,7 +2752,20 @@ function isUnregisteredSqliteExtensionError(message: string): boolean {
   return /\bno such (?:function|module|collation sequence):\s*\S+/i.test(message);
 }
 
-const DISALLOWED_DDL_CONTROL_CHAR_RE = /[\u0000-\u0008\u000E-\u001F\u007F]/;
+// SQLite 3 lexer(sqlite3Isspace: ' ', '\t', '\n', '\f', '\r')와 일치하도록 수직 탭(\u000B, \v)도 제어문자로 차단한다.
+const DISALLOWED_DDL_CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000E-\u001F\u007F]/;
+
+const VIEW_BODY_STATEMENT_STARTERS: ReadonlySet<string> = new Set(['select', 'with', 'values']);
+
+const TRIGGER_BODY_STATEMENT_STARTERS: ReadonlySet<string> = new Set([
+  'select',
+  'values',
+  'insert',
+  'replace',
+  'update',
+  'delete',
+  'with',
+]);
 
 function tokenizeValidatedCreateDdl(
   sql: string,
@@ -2670,7 +2780,7 @@ function tokenizeValidatedCreateDdl(
     throw new ResearchHttpError(
       500,
       'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
-      `${contextLabel} DDL 입력에 빈 값 또는 허용되지 않는 제어문자(NUL 등)가 포함되었습니다(${expectedKind}).`,
+      `${contextLabel} DDL 입력에 빈 값 또는 허용되지 않는 제어문자(NUL/수직 탭 등)가 포함되었습니다(${expectedKind}).`,
     );
   }
   const tokens = tokenizeSqliteSql(sql);
@@ -2684,15 +2794,82 @@ function tokenizeValidatedCreateDdl(
   return tokens;
 }
 
+function resolveSingleStatementEndWithoutInnerSemicolons(
+  tokens: readonly SqliteLexToken[],
+  contextLabel: string,
+  expectedKind: 'view' | 'index',
+): number {
+  const lastTok = tokens[tokens.length - 1];
+  const stmtEnd =
+    lastTok?.kind === 'punct' && lastTok.value === ';' ? tokens.length - 1 : tokens.length;
+  if (stmtEnd <= 0) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} DDL 문장이 비어 있습니다(${expectedKind}).`,
+    );
+  }
+  for (let i = 0; i < stmtEnd; i += 1) {
+    if (tokens[i].kind === 'punct' && tokens[i].value === ';') {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} DDL에 최상위 다중 문장 세미콜론이 포함되었습니다(${expectedKind}).`,
+      );
+    }
+  }
+  return stmtEnd;
+}
+
+function assertBalancedParensAndCaseInSlice(
+  tokens: readonly SqliteLexToken[],
+  startIdx: number,
+  endIdx: number,
+  contextLabel: string,
+  expectedKind: 'view' | 'index',
+): void {
+  let parenDepth = 0;
+  let caseDepth = 0;
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const tok = tokens[i];
+    const prevTok = i > 0 ? tokens[i - 1] : undefined;
+    const precededByDot = prevTok?.kind === 'punct' && prevTok.value === '.';
+    if (tok.kind === 'punct' && tok.value === '(') {
+      parenDepth += 1;
+    } else if (tok.kind === 'punct' && tok.value === ')') {
+      parenDepth -= 1;
+      if (parenDepth < 0) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} ${expectedKind.toUpperCase()} 괄호 균형 검증 실패.`,
+        );
+      }
+    } else if (isUnquotedKeyword(tok, 'case') && !precededByDot) {
+      caseDepth += 1;
+    } else if (caseDepth > 0 && isUnquotedKeyword(tok, 'end') && !precededByDot) {
+      caseDepth -= 1;
+    }
+  }
+  if (parenDepth !== 0 || caseDepth !== 0) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} ${expectedKind.toUpperCase()} 미종결 괄호 또는 CASE...END 블록이 감지되었습니다.`,
+    );
+  }
+}
+
 function assertValidViewBodyAfterIdentifier(
   tokens: readonly SqliteLexToken[],
   afterNameIdx: number,
   contextLabel: string,
 ): void {
+  const stmtEnd = resolveSingleStatementEndWithoutInnerSemicolons(tokens, contextLabel, 'view');
   let cursor = afterNameIdx;
-  if (tokens[cursor]?.kind === 'punct' && tokens[cursor].value === '(') {
+  if (cursor < stmtEnd && tokens[cursor]?.kind === 'punct' && tokens[cursor].value === '(') {
     cursor += 1;
-    const firstCol = readDdlIdentifierValue(tokens[cursor]);
+    const firstCol = cursor < stmtEnd ? readDdlIdentifierValue(tokens[cursor]) : null;
     if (!firstCol) {
       throw new ResearchHttpError(
         500,
@@ -2701,9 +2878,9 @@ function assertValidViewBodyAfterIdentifier(
       );
     }
     cursor += 1;
-    while (tokens[cursor]?.kind === 'punct' && tokens[cursor].value === ',') {
+    while (cursor < stmtEnd && tokens[cursor]?.kind === 'punct' && tokens[cursor].value === ',') {
       cursor += 1;
-      const nextCol = readDdlIdentifierValue(tokens[cursor]);
+      const nextCol = cursor < stmtEnd ? readDdlIdentifierValue(tokens[cursor]) : null;
       if (!nextCol) {
         throw new ResearchHttpError(
           500,
@@ -2713,7 +2890,7 @@ function assertValidViewBodyAfterIdentifier(
       }
       cursor += 1;
     }
-    if (tokens[cursor]?.kind !== 'punct' || tokens[cursor].value !== ')') {
+    if (cursor >= stmtEnd || tokens[cursor]?.kind !== 'punct' || tokens[cursor].value !== ')') {
       throw new ResearchHttpError(
         500,
         'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
@@ -2723,12 +2900,86 @@ function assertValidViewBodyAfterIdentifier(
     cursor += 1;
   }
 
-  if (!isUnquotedKeyword(tokens[cursor], 'as') || cursor + 1 >= tokens.length) {
+  const bodyStart = cursor + 1;
+  if (cursor >= stmtEnd || !isUnquotedKeyword(tokens[cursor], 'as') || bodyStart >= stmtEnd) {
     throw new ResearchHttpError(
       500,
       'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
       `${contextLabel} VIEW AS 본문 검증 실패.`,
     );
+  }
+  const starterTok = tokens[bodyStart];
+  if (
+    !starterTok ||
+    starterTok.kind !== 'ident' ||
+    starterTok.quoted ||
+    !VIEW_BODY_STATEMENT_STARTERS.has(toSqliteAsciiLower(starterTok.value))
+  ) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} VIEW AS 뒤 SELECT/WITH/VALUES 시작 키워드 검증 실패.`,
+    );
+  }
+  assertBalancedParensAndCaseInSlice(tokens, bodyStart, stmtEnd, contextLabel, 'view');
+}
+
+function assertValidIndexBodyAfterIdentifier(
+  tokens: readonly SqliteLexToken[],
+  afterNameIdx: number,
+  contextLabel: string,
+): void {
+  const stmtEnd = resolveSingleStatementEndWithoutInnerSemicolons(tokens, contextLabel, 'index');
+  const tblIdent = afterNameIdx + 1 < stmtEnd ? readDdlIdentifierValue(tokens[afterNameIdx + 1]) : null;
+  const openParenIdx = afterNameIdx + 2;
+  // SQLite CREATE [UNIQUE] INDEX ... ON table(...)에서 ON 대상 테이블은 스키마 한정자(main. 등)를 사용할 수 없으며 즉시 '('가 뒤따라야 한다.
+  if (
+    afterNameIdx >= stmtEnd ||
+    !isUnquotedKeyword(tokens[afterNameIdx], 'on') ||
+    !tblIdent ||
+    openParenIdx >= stmtEnd ||
+    tokens[openParenIdx]?.kind !== 'punct' ||
+    tokens[openParenIdx].value !== '('
+  ) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} INDEX ON 비한정 대상 테이블 및 컬럼 목록('(') 검증 실패.`,
+    );
+  }
+
+  let depth = 0;
+  let closeParenIdx = -1;
+  for (let i = openParenIdx; i < stmtEnd; i += 1) {
+    if (tokens[i].kind === 'punct' && tokens[i].value === '(') {
+      depth += 1;
+    } else if (tokens[i].kind === 'punct' && tokens[i].value === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        closeParenIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeParenIdx === -1 || closeParenIdx <= openParenIdx + 1) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} INDEX 컬럼 목록 괄호 검증 실패.`,
+    );
+  }
+  assertBalancedParensAndCaseInSlice(tokens, openParenIdx + 1, closeParenIdx, contextLabel, 'index');
+
+  if (closeParenIdx + 1 < stmtEnd) {
+    const whereIdx = closeParenIdx + 1;
+    if (!isUnquotedKeyword(tokens[whereIdx], 'where') || whereIdx + 1 >= stmtEnd) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} INDEX WHERE 조건절 또는 후행 토큰 검증 실패.`,
+      );
+    }
+    assertBalancedParensAndCaseInSlice(tokens, whereIdx + 1, stmtEnd, contextLabel, 'index');
   }
 }
 
@@ -2793,22 +3044,9 @@ export function ensureMainQualifiedCreateSql(
   if (expectedKind === 'view') {
     assertValidViewBodyAfterIdentifier(tokens, afterNameIdx, '재생성');
   } else if (expectedKind === 'trigger') {
-    if (parseTriggerHeaderFromCreateSql(sql) === null) {
-      throw new ResearchHttpError(
-        500,
-        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
-        '재생성 TRIGGER 헤더 검증 실패.',
-      );
-    }
+    assertValidTriggerDdlTokens(tokens, 'main', '재생성');
   } else {
-    const tblIdent = readDdlIdentifierValue(tokens[afterNameIdx + 1]);
-    if (!isUnquotedKeyword(tokens[afterNameIdx], 'on') || !tblIdent) {
-      throw new ResearchHttpError(
-        500,
-        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
-        '재생성 INDEX ON 대상 테이블 검증 실패.',
-      );
-    }
+    assertValidIndexBodyAfterIdentifier(tokens, afterNameIdx, '재생성');
   }
 
   if (alreadyMainQualified) {
@@ -2888,12 +3126,8 @@ export function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger
 
   if (expectedKind === 'view') {
     assertValidViewBodyAfterIdentifier(tokens, afterNameIdx, '임시 객체 재생성');
-  } else if (parseTriggerHeaderFromCreateSql(sql) === null) {
-    throw new ResearchHttpError(
-      500,
-      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
-      '임시 객체 재생성 TRIGGER 헤더 검증 실패.',
-    );
+  } else {
+    assertValidTriggerDdlTokens(tokens, 'temp', '임시 객체 재생성');
   }
 
   if (hasTempKeyword || alreadyTempQualified) {
@@ -2921,8 +3155,9 @@ interface ParsedTriggerHeader {
  * 주석·문자열 리터럴·`UPDATE OF col1, col2` 및 `WHEN`/`BEGIN...END` 본문의 오인식을 방지하며,
  * 비표준 헤더나 닫히지 않은 토큰(`unknown`)은 `null`을 반환해 Fail-Closed 처리한다.
  */
-function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | null {
-  const tokens = tokenizeSqliteSql(sql);
+function parseTriggerHeaderFromTokens(
+  tokens: readonly SqliteLexToken[],
+): { readonly header: ParsedTriggerHeader; readonly afterTargetIdx: number } | null {
   if (tokens.some((t) => t.kind === 'unknown')) return null;
   let idx = 0;
   if (!isUnquotedKeyword(tokens[idx], 'create')) return null;
@@ -2999,10 +3234,265 @@ function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | nul
   if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
     const targetSecond = readDdlIdentifierValue(tokens[idx + 2]);
     if (!targetSecond) return null;
-    return { targetSchema: targetFirst, targetTable: targetSecond, timing, event, updateOfColumns };
+    return {
+      header: {
+        targetSchema: targetFirst,
+        targetTable: targetSecond,
+        timing,
+        event,
+        updateOfColumns,
+      },
+      afterTargetIdx: idx + 3,
+    };
   }
   if (!targetFirst) return null;
-  return { targetSchema: null, targetTable: targetFirst, timing, event, updateOfColumns };
+  return {
+    header: { targetSchema: null, targetTable: targetFirst, timing, event, updateOfColumns },
+    afterTargetIdx: idx + 1,
+  };
+}
+
+function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | null {
+  return parseTriggerHeaderFromTokens(tokenizeSqliteSql(sql))?.header ?? null;
+}
+
+/**
+ * `CREATE [TEMP|TEMPORARY] TRIGGER` 토큰 스트림의 헤더·`ON` 대상·`FOR EACH ROW`·`WHEN`·`BEGIN ... END` 본문
+ * (`CASE ... END` 중첩 깊이 및 세미콜론 종결 포함) 및 최상위 단일 문장 불변식을 검증한다.
+ * - 영속(`main`) 트리거는 SQLite 문법에 따라 `ON` 대상 테이블이 비한정(`targetSchema === null`)이어야 한다(`ON aux.t`·`ON temp.t`·`ON main.t` 모두 차단).
+ * - 임시(`temp`) 트리거는 SQLite 교차 스키마 TEMP 트리거 규약(`ON [schema.]table`)을 지원하되 다단계 점(`ON a.b.c`) 등은 후속 절 검증에서 차단한다.
+ */
+function assertValidTriggerDdlTokens(
+  tokens: readonly SqliteLexToken[],
+  mode: 'main' | 'temp',
+  contextLabel: string,
+): void {
+  const parsed = parseTriggerHeaderFromTokens(tokens);
+  if (parsed === null) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER 헤더 검증 실패.`,
+    );
+  }
+  if (mode === 'main' && parsed.header.targetSchema !== null) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER ON 대상 테이블은 스키마 한정자 없이 비한정 식별자여야 합니다.`,
+    );
+  }
+
+  let idx = parsed.afterTargetIdx;
+  if (isUnquotedKeyword(tokens[idx], 'for')) {
+    if (
+      !isUnquotedKeyword(tokens[idx + 1], 'each') ||
+      !isUnquotedKeyword(tokens[idx + 2], 'row')
+    ) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} TRIGGER FOR EACH ROW 절 검증 실패.`,
+      );
+    }
+    idx += 3;
+  }
+
+  if (isUnquotedKeyword(tokens[idx], 'when')) {
+    idx += 1;
+    let whenParenDepth = 0;
+    let whenCaseDepth = 0;
+    let whenExprTokens = 0;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      const prevTok = tokens[idx - 1];
+      const precededByDot = prevTok?.kind === 'punct' && prevTok.value === '.';
+      if (tok.kind === 'punct' && tok.value === ';') {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER WHEN 절 내부 세미콜론은 허용되지 않습니다.`,
+        );
+      }
+      if (tok.kind === 'punct' && tok.value === '(') {
+        whenParenDepth += 1;
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (tok.kind === 'punct' && tok.value === ')') {
+        whenParenDepth -= 1;
+        if (whenParenDepth < 0) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `${contextLabel} TRIGGER WHEN 절 괄호 균형 검증 실패.`,
+          );
+        }
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (isUnquotedKeyword(tok, 'case') && !precededByDot) {
+        whenCaseDepth += 1;
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (isUnquotedKeyword(tok, 'end') && !precededByDot) {
+        if (whenCaseDepth <= 0) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `${contextLabel} TRIGGER WHEN 절 CASE...END 균형 검증 실패.`,
+          );
+        }
+        whenCaseDepth -= 1;
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (
+        whenParenDepth === 0 &&
+        whenCaseDepth === 0 &&
+        isUnquotedKeyword(tok, 'begin') &&
+        !precededByDot
+      ) {
+        break;
+      }
+      whenExprTokens += 1;
+      idx += 1;
+    }
+    if (whenExprTokens === 0 || whenParenDepth !== 0 || whenCaseDepth !== 0) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} TRIGGER WHEN 조건식 검증 실패.`,
+      );
+    }
+  }
+
+  if (!isUnquotedKeyword(tokens[idx], 'begin')) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER BEGIN...END 본문 시작 키워드가 누락되었습니다.`,
+    );
+  }
+  idx += 1;
+
+  let bodyParenDepth = 0;
+  let bodyCaseDepth = 0;
+  let completedStatements = 0;
+  let currentStmtTokens = 0;
+  let triggerEndIdx = -1;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    const prevTok = tokens[idx - 1];
+    const precededByDot = prevTok?.kind === 'punct' && prevTok.value === '.';
+
+    if (currentStmtTokens === 0) {
+      if (
+        bodyParenDepth === 0 &&
+        bodyCaseDepth === 0 &&
+        isUnquotedKeyword(tok, 'end') &&
+        !precededByDot
+      ) {
+        if (completedStatements < 1) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `${contextLabel} TRIGGER BEGIN...END 본문이 비어 있습니다.`,
+          );
+        }
+        triggerEndIdx = idx;
+        break;
+      }
+      if (
+        tok.kind !== 'ident' ||
+        tok.quoted ||
+        !TRIGGER_BODY_STATEMENT_STARTERS.has(toSqliteAsciiLower(tok.value))
+      ) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER BEGIN...END 내부 허용 문장 검증 실패.`,
+        );
+      }
+      currentStmtTokens = 1;
+      idx += 1;
+      continue;
+    }
+
+    if (tok.kind === 'punct' && tok.value === '(') {
+      bodyParenDepth += 1;
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === 'punct' && tok.value === ')') {
+      bodyParenDepth -= 1;
+      if (bodyParenDepth < 0) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER 본문 괄호 균형 검증 실패.`,
+        );
+      }
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (isUnquotedKeyword(tok, 'case') && !precededByDot) {
+      bodyCaseDepth += 1;
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (bodyCaseDepth > 0 && isUnquotedKeyword(tok, 'end') && !precededByDot) {
+      bodyCaseDepth -= 1;
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === 'punct' && tok.value === ';') {
+      if (bodyParenDepth !== 0 || bodyCaseDepth !== 0) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER 본문 내부 미종결 괄호/CASE 상태의 세미콜론이 감지되었습니다.`,
+        );
+      }
+      completedStatements += 1;
+      currentStmtTokens = 0;
+      idx += 1;
+      continue;
+    }
+
+    currentStmtTokens += 1;
+    idx += 1;
+  }
+
+  if (triggerEndIdx === -1) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER BEGIN...END 종결 키워드(END) 검증 실패.`,
+    );
+  }
+
+  const hasSingleTrailingSemicolon =
+    triggerEndIdx === tokens.length - 2 &&
+    tokens[tokens.length - 1]?.kind === 'punct' &&
+    tokens[tokens.length - 1].value === ';';
+  if (triggerEndIdx !== tokens.length - 1 && !hasSingleTrailingSemicolon) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER END 이후 최상위 다중 문장 또는 후행 토큰은 허용되지 않습니다.`,
+    );
+  }
 }
 
 function pickGenomeRowField(row: Record<string, unknown>, lowerColName: string): unknown {
@@ -4077,7 +4567,11 @@ export class ResearchStore {
     }
 
     const sab = new Int32Array(new SharedArrayBuffer(4));
-    const deadlineMs = monotonicNow() + Math.max(0, Math.floor(budgetMs));
+    const safeBudgetMs = Number.isFinite(budgetMs)
+      ? Math.max(0, Math.floor(budgetMs))
+      : DEFAULT_SYNC_BUSY_TIMEOUT_MS;
+    const startMs = monotonicNow();
+    const deadlineMs = Number.isFinite(startMs) ? startMs + safeBudgetMs : Number.NaN;
     let backoffMs = 5;
 
     try {
@@ -4090,7 +4584,10 @@ export class ResearchStore {
           );
         }
 
-        const remainingBeforeAttempt = Math.max(1, Math.ceil(deadlineMs - monotonicNow()));
+        const nowBefore = monotonicNow();
+        const rawRemainingBefore =
+          Number.isFinite(deadlineMs) && Number.isFinite(nowBefore) ? deadlineMs - nowBefore : 0;
+        const remainingBeforeAttempt = Math.max(1, Math.ceil(rawRemainingBefore));
         this.db.exec(
           `PRAGMA busy_timeout = ${Math.min(DEFAULT_SYNC_BUSY_TIMEOUT_MS, remainingBeforeAttempt)};`,
         );
@@ -4109,8 +4606,10 @@ export class ResearchStore {
           }
           return;
         } catch (err) {
-          const remainingAfterErr = deadlineMs - monotonicNow();
-          if (!isSqliteBusyError(err) || remainingAfterErr <= 0) {
+          const nowAfter = monotonicNow();
+          const remainingAfterErr =
+            Number.isFinite(deadlineMs) && Number.isFinite(nowAfter) ? deadlineMs - nowAfter : 0;
+          if (!isSqliteBusyError(err) || !Number.isFinite(remainingAfterErr) || remainingAfterErr <= 0) {
             throw err;
           }
           const jitter = Math.floor(Math.random() * 4);

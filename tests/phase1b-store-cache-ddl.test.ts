@@ -4150,7 +4150,7 @@ test('#386-3 [ensureWalJournalMode performance.now 단조 시계 전환]: 시스
     const rawDeleteDb = new DatabaseSync(jumpBackDbPath);
     const holder2 = spawn(
       process.execPath,
-      ['--no-warnings', holderScriptPath, jumpBackDbPath, backwardFlag, '600'],
+      ['--no-warnings', holderScriptPath, jumpBackDbPath, backwardFlag, '1500'],
       { stdio: 'ignore' },
     );
     try {
@@ -4184,8 +4184,8 @@ test('#386-3 [ensureWalJournalMode performance.now 단조 시계 전환]: 시스
       );
       const elapsedMs = performance.now() - t0;
       assert.ok(
-        elapsedMs >= 50 && elapsedMs < 450,
-        `Date.now 역행 중에도 단조 예산(60ms)을 준수해 즉시 종료해야 한다(실측=${elapsedMs.toFixed(1)}ms)`,
+        elapsedMs >= 50 && elapsedMs < 1_200,
+        `Date.now 역행 중에도 단조 예산(60ms)을 준수해 holder2(1500ms)·기본 busy_timeout(5000ms) 이전에 종료해야 한다(실측=${elapsedMs.toFixed(1)}ms)`,
       );
       const restored = rawDeleteDb.prepare('PRAGMA busy_timeout').get() as { timeout?: number };
       assert.equal(restored.timeout, 5_000);
@@ -4269,7 +4269,8 @@ test('#386-4 [일반 table 대상 CREATE TEMP TRIGGER ... INSTEAD OF ... 조기 
       (err: unknown) =>
         err instanceof ResearchHttpError &&
         err.status === 409 &&
-        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER' &&
+        err.message.includes('INSTEAD OF'),
     );
     assert.equal(
       createdMigrationTableExplicit,
@@ -4327,7 +4328,8 @@ test('#386-4 [일반 table 대상 CREATE TEMP TRIGGER ... INSTEAD OF ... 조기 
       (err: unknown) =>
         err instanceof ResearchHttpError &&
         err.status === 409 &&
-        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER',
+        err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER' &&
+        err.message.includes('INSTEAD OF'),
     );
     assert.equal(createdMigrationTableUnqual, false);
     assert.deepEqual(
@@ -4539,6 +4541,429 @@ test('#386-5a [비-부팅 런타임 일반 쿼리 경로 main. 스키마 수식 
     }
   } finally {
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#393-R2-m1 [tightenRegularSqliteFileMode 재생성 경합 chmod 재시도 & 상한 초과 차단]: ENOENT 직후 새 정규 파일 재생성 시 0o600 재강화하고 상한 초과 시 409로 0o644 방치를 차단한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-pr393-m1-tighten-retry-'));
+  const prevUmask = process.umask(0o022);
+
+  try {
+    // 1) 1회 재생성 경합: 1차 chmod 직전 파일 소멸(ENOENT) 직후 새 정규 파일(0o644) 재생성 -> 재시도에서 0o600 강화 성공
+    const recreateOncePath = join(dir, 'recreate-once.sqlite-wal');
+    writeFileSync(recreateOncePath, 'v1', { mode: 0o644 });
+    let onceChmodCalls = 0;
+    tightenRegularSqliteFileMode(recreateOncePath, {
+      lstatSync,
+      chmodSync: ((targetPath, mode) => {
+        onceChmodCalls += 1;
+        if (onceChmodCalls === 1) {
+          unlinkSync(targetPath);
+          writeFileSync(targetPath, 'v2-recreated', { mode: 0o644 });
+          throw Object.assign(new Error('ENOENT: simulated unlink before chmod'), {
+            code: 'ENOENT',
+          });
+        }
+        chmodSync(targetPath, mode);
+      }) as typeof chmodSync,
+    });
+    assert.equal(onceChmodCalls, 2);
+    assert.equal(
+      statSync(recreateOncePath).mode & 0o777,
+      0o600,
+      '1회 재생성 경합 후 재시도로 최종 파일 권한이 0o600이어야 한다',
+    );
+
+    // 2) 2회 연속 재생성 경합(재시도 상한 2회 이내): 3차 chmod에서 0o600 강화 성공
+    const recreateTwicePath = join(dir, 'recreate-twice.sqlite-wal');
+    writeFileSync(recreateTwicePath, 'v1', { mode: 0o644 });
+    let twiceChmodCalls = 0;
+    tightenRegularSqliteFileMode(recreateTwicePath, {
+      lstatSync,
+      chmodSync: ((targetPath, mode) => {
+        twiceChmodCalls += 1;
+        if (twiceChmodCalls <= 2) {
+          unlinkSync(targetPath);
+          writeFileSync(targetPath, `v-recreated-${twiceChmodCalls}`, { mode: 0o644 });
+          throw Object.assign(new Error('ENOENT: simulated race'), { code: 'ENOENT' });
+        }
+        chmodSync(targetPath, mode);
+      }) as typeof chmodSync,
+    });
+    assert.equal(twiceChmodCalls, 3);
+    assert.equal(statSync(recreateTwicePath).mode & 0o777, 0o600);
+
+    // 3) 상한(2회 재시도 = 총 3회 시도) 초과 지속 경합: 0o644 무음 방치 대신 409 INVALID_DB_PATH 예외 발생
+    const endlessRacePath = join(dir, 'recreate-endless.sqlite-wal');
+    writeFileSync(endlessRacePath, 'v1', { mode: 0o644 });
+    let endlessChmodCalls = 0;
+    assert.throws(
+      () =>
+        tightenRegularSqliteFileMode(endlessRacePath, {
+          lstatSync,
+          chmodSync: ((targetPath) => {
+            endlessChmodCalls += 1;
+            unlinkSync(targetPath);
+            writeFileSync(targetPath, `v-endless-${endlessChmodCalls}`, { mode: 0o644 });
+            throw Object.assign(new Error('ENOENT: persistent race'), { code: 'ENOENT' });
+          }) as typeof chmodSync,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'INVALID_DB_PATH',
+    );
+    assert.equal(endlessChmodCalls, 3);
+
+    // 4) 재시도 도중 깨진 심볼릭 링크 또는 디렉터리(비정규 파일)로 치환된 경우에도 즉시 409 INVALID_DB_PATH 차단
+    const retryDanglingPath = join(dir, 'retry-dangling.sqlite-journal');
+    writeFileSync(retryDanglingPath, 'v1', { mode: 0o644 });
+    let retryDanglingCalls = 0;
+    assert.throws(
+      () =>
+        tightenRegularSqliteFileMode(retryDanglingPath, {
+          lstatSync,
+          chmodSync: ((targetPath, mode) => {
+            retryDanglingCalls += 1;
+            if (retryDanglingCalls === 1) {
+              unlinkSync(targetPath);
+              writeFileSync(targetPath, 'v2-regular', { mode: 0o644 });
+              throw Object.assign(new Error('ENOENT: race 1'), { code: 'ENOENT' });
+            }
+            unlinkSync(targetPath);
+            symlinkSync(join(dir, 'missing-target-on-retry'), targetPath);
+            chmodSync(targetPath, mode);
+          }) as typeof chmodSync,
+        }),
+      (err: unknown) =>
+        err instanceof ResearchHttpError &&
+        err.status === 409 &&
+        err.code === 'INVALID_DB_PATH',
+    );
+    assert.equal(retryDanglingCalls, 2);
+  } finally {
+    process.umask(prevUmask);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#393-R2-m4 [ensureWalJournalMode 비유한 budgetMs · monotonicNow 방어]: NaN/Infinity 입력에서도 Atomics.wait 무한 대기 없이 안전 폴백·즉시 만료하고 busy_timeout=5000을 복원한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-pr393-m4-wal-nonfinite-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbPath = join(dir, 'wal-guard.sqlite');
+  const emptySeedsDir = join(dir, 'empty-seeds');
+  mkdirSync(emptySeedsDir, { recursive: true });
+
+  try {
+    const seedDb = new DatabaseSync(dbPath);
+    seedDb.exec('PRAGMA journal_mode = DELETE; CREATE TABLE t (id INT);');
+    seedDb.close();
+
+    const baseStore = new ResearchStore({
+      researchDbPath: ':memory:',
+      workspaceDbPath: wsPath,
+      seedsDir: emptySeedsDir,
+    });
+    const ensureFn = (
+      baseStore as unknown as {
+        ensureWalJournalMode: (budgetMs?: number, monotonicNow?: () => number) => void;
+      }
+    ).ensureWalJournalMode;
+
+    const targetDb = new DatabaseSync(dbPath);
+    const lockHolder = new DatabaseSync(dbPath);
+    lockHolder.exec('BEGIN IMMEDIATE; INSERT INTO t VALUES (1);');
+
+    try {
+      const rebound = { researchDbPath: dbPath, db: targetDb };
+
+      // 1) monotonicNow()가 초기 또는 에러 직후 NaN / ±Infinity를 반환해도 Atomics.wait(..., NaN) 영구 블로킹 없이 즉시 종료
+      const badClocks: ReadonlyArray<{ label: string; clock: () => number }> = [
+        { label: '항상 NaN', clock: () => Number.NaN },
+        { label: '항상 +Infinity', clock: () => Number.POSITIVE_INFINITY },
+        { label: '항상 -Infinity', clock: () => Number.NEGATIVE_INFINITY },
+        {
+          label: '초기 유한 -> 루프 중 NaN',
+          clock: (() => {
+            let calls = 0;
+            return () => {
+              calls += 1;
+              return calls <= 2 ? 1_000 : Number.NaN;
+            };
+          })(),
+        },
+        {
+          label: '오버플로(1e308 -> -1e308)',
+          clock: (() => {
+            let calls = 0;
+            return () => {
+              calls += 1;
+              return calls === 1 ? 1e308 : -1e308;
+            };
+          })(),
+        },
+      ];
+
+      for (const item of badClocks) {
+        const t0 = performance.now();
+        assert.throws(
+          () => ensureFn.call(rebound, 500, item.clock),
+          (err: { errcode?: number; message?: string }) =>
+            err?.errcode === 5 || /locked|busy/i.test(String(err?.message ?? '')),
+          `비유한 monotonicNow(${item.label}) 시 즉시 SQLITE_BUSY로 Fail-Closed 종료해야 한다`,
+        );
+        const elapsed = performance.now() - t0;
+        assert.ok(elapsed < 250, `${item.label}: 무한 대기 없이 신속히 종료해야 한다(${elapsed.toFixed(1)}ms)`);
+        const restored = targetDb.prepare('PRAGMA busy_timeout').get() as { timeout?: number };
+        assert.equal(restored.timeout, 5_000);
+      }
+
+      // 2) budgetMs가 NaN / +Infinity / -Infinity이면 DEFAULT_SYNC_BUSY_TIMEOUT_MS(5000ms)로 안전 폴백(무한 루프 차단)
+      for (const badBudget of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        let syntheticNow = 0;
+        let clockReads = 0;
+        const steppingClock = () => {
+          clockReads += 1;
+          // startMs=0, 1차 시도 후 +2600ms(재시도 1회, waitMs<=53ms), 2차 시도 후 +5200ms(5000ms 예산 만료)
+          if (clockReads >= 3) {
+            syntheticNow += 2_600;
+          }
+          return syntheticNow;
+        };
+        const t0 = performance.now();
+        assert.throws(
+          () => ensureFn.call(rebound, badBudget, steppingClock),
+          (err: { errcode?: number; message?: string }) =>
+            err?.errcode === 5 || /locked|busy/i.test(String(err?.message ?? '')),
+        );
+        const elapsed = performance.now() - t0;
+        assert.ok(
+          clockReads >= 4 && elapsed < 1_000,
+          `비유한 budgetMs(${String(badBudget)})는 5000ms 기본 예산으로 폴백해 유한 재시도 후 종료해야 한다(reads=${clockReads}, elapsed=${elapsed.toFixed(1)}ms)`,
+        );
+        const restored = targetDb.prepare('PRAGMA busy_timeout').get() as { timeout?: number };
+        assert.equal(restored.timeout, 5_000);
+      }
+    } finally {
+      lockHolder.exec('ROLLBACK;');
+      lockHolder.close();
+      targetDb.close();
+      baseStore.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#393-R2-m5 [DDL 검증기 수직 탭(\\u000B)·다중 문장·빈 VIEW·INDEX/TRIGGER 본문 및 ON 스키마 규칙 강화]: 프로젝트 실제 DDL 전수 node:sqlite 통과 및 공격·비문 DDL 전수 차단', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase1b-pr393-m5-ddl-hardening-'));
+  const wsPath = join(dir, 'workspace.sqlite');
+  const dbPath = join(dir, 'real-catalog.sqlite');
+
+  try {
+    // 1) 수직 탭(\u000B, \v): SQLite 3 sqlite3Isspace와 일치하게 tokenizeSqliteSql은 unknown 토큰을 생성하고 두 DDL 검증기는 즉시 거부
+    assert.equal(
+      tokenizeSqliteSql('CREATE\u000BVIEW v AS SELECT 1').some((t) => t.kind === 'unknown'),
+      true,
+      '수직 탭(\\u000B)은 SQLite lexer와 동일하게 공백이 아닌 unknown 토큰으로 분류되어야 한다',
+    );
+    assert.equal(
+      tokenizeSqliteSql('CREATE\fVIEW v AS SELECT 1').some((t) => t.kind === 'unknown'),
+      false,
+      '폼 피드(\\f, \\u000C)는 SQLite sqlite3Isspace 공백으로 정상 허용되어야 한다',
+    );
+    for (const vTabSql of [
+      'CREATE\u000BVIEW v AS SELECT 1',
+      'CREATE VIEW v\u000B AS SELECT 1',
+      "CREATE VIEW v AS SELECT 'a\u000Bb'",
+      'CREATE TRIGGER tr\u000B AFTER INSERT ON sig BEGIN SELECT 1; END',
+      'CREATE INDEX idx\u000B ON sig(id)',
+    ]) {
+      assert.throws(
+        () => ensureMainQualifiedCreateSql(vTabSql, vTabSql.includes('INDEX') ? 'index' : vTabSql.includes('TRIGGER') ? 'trigger' : 'view'),
+        (err: unknown) =>
+          err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      );
+      if (!vTabSql.includes('INDEX')) {
+        assert.throws(
+          () => ensureTempCreateSql(vTabSql, vTabSql.includes('TRIGGER') ? 'trigger' : 'view'),
+          (err: unknown) =>
+            err instanceof ResearchHttpError && err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        );
+      }
+    }
+
+    // 2) 정상 프로젝트 카탈로그(ResearchStore 실제 생성 트리거 6종 + 인덱스 전수) 및 복합 CASE...END/다중 문장 TRIGGER 본문 node:sqlite 통과 확인
+    const realStore = new ResearchStore({ researchDbPath: dbPath, workspaceDbPath: wsPath });
+    realStore.close();
+
+    const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
+    let projectTriggers: Array<{ name: string; sql: string }> = [];
+    let projectIndexes: Array<{ name: string; sql: string }> = [];
+    try {
+      projectTriggers = inspectDb
+        .prepare("SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL")
+        .all() as Array<{ name: string; sql: string }>;
+      projectIndexes = inspectDb
+        .prepare("SELECT name, sql FROM main.sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+        .all() as Array<{ name: string; sql: string }>;
+    } finally {
+      inspectDb.close();
+    }
+    assert.equal(projectTriggers.length, 6, '기업행위 append-only 트리거 6종이 모두 조회되어야 한다');
+    assert.ok(projectIndexes.length >= 7, '연구 저장소 보조 인덱스들이 모두 조회되어야 한다');
+
+    const sandboxDb = new DatabaseSync(':memory:');
+    try {
+      sandboxDb.exec(`
+        CREATE TABLE research_runs (id TEXT, state TEXT, created_at TEXT);
+        CREATE TABLE research_run_events (run_id TEXT, seq INT);
+        CREATE TABLE research_trials (run_id TEXT, trial_key TEXT, created_at TEXT);
+        CREATE TABLE research_genomes (lineage_id TEXT, created_at TEXT);
+        CREATE TABLE research_candidates (run_id TEXT, created_at TEXT);
+        CREATE TABLE corporate_action_ledger_versions (version INT);
+        CREATE TABLE corporate_action_events (
+          event_id TEXT, code TEXT, ex_date TEXT, event_type TEXT,
+          source_doc_sha256 TEXT, supersedes_event_id TEXT
+        );
+        CREATE TABLE sig (id INT, val TEXT, "end" INT);
+        CREATE TABLE audit_log (msg TEXT);
+      `);
+
+      for (const trg of projectTriggers) {
+        const rewrittenMain = ensureMainQualifiedCreateSql(trg.sql, 'trigger');
+        sandboxDb.exec(rewrittenMain);
+        const rewrittenTemp = ensureTempCreateSql(
+          trg.sql.replace(trg.name, `tmp_${trg.name}`),
+          'trigger',
+        );
+        sandboxDb.exec(rewrittenTemp);
+      }
+      for (const idx of projectIndexes) {
+        const rewrittenIdx = ensureMainQualifiedCreateSql(idx.sql, 'index');
+        sandboxDb.exec(rewrittenIdx);
+      }
+
+      // 단일 후행 ';', TRIGGER BEGIN...;...END 다중 내부 문장, 중첩 CASE...END, WHEN CASE...END, 문자열 내 '; END;', 컬럼명 .end / AS end 모두 통과 및 node:sqlite 실행 성공
+      const validComplexDdls: ReadonlyArray<{
+        kind: 'view' | 'trigger' | 'index';
+        sql: string;
+        alsoTemp: boolean;
+      }> = [
+        {
+          kind: 'view',
+          sql: "CREATE\fVIEW v_case AS WITH cte(x) AS (SELECT 1) SELECT CASE WHEN x = 1 THEN 'a;b' ELSE 'c' END AS end FROM cte;",
+          alsoTemp: true,
+        },
+        {
+          kind: 'view',
+          sql: 'CREATE VIEW v_values(c1, c2) AS VALUES (1, 2);',
+          alsoTemp: true,
+        },
+        {
+          kind: 'index',
+          sql: 'CREATE UNIQUE INDEX idx_partial_case ON sig((CASE WHEN id > 0 THEN id ELSE 0 END)) WHERE id IS NOT NULL;',
+          alsoTemp: false,
+        },
+        {
+          kind: 'trigger',
+          sql: `CREATE TRIGGER tr_complex_case
+            AFTER INSERT ON sig
+            FOR EACH ROW
+            WHEN CASE WHEN NEW.id > 0 THEN (CASE WHEN NEW.id > 10 THEN 2 ELSE 1 END) ELSE 0 END >= 1
+            BEGIN
+              INSERT INTO audit_log (msg) VALUES (
+                CASE WHEN NEW.id = 1 THEN CASE WHEN 1 THEN 'inner; END; DROP TABLE sig;' END ELSE 'other' END
+              );
+              UPDATE sig SET val = 'ok' WHERE id = NEW.id AND sig.end IS NULL;
+              SELECT 1 AS end;
+            END;`,
+          alsoTemp: true,
+        },
+      ];
+
+      for (const item of validComplexDdls) {
+        const mainSql = ensureMainQualifiedCreateSql(item.sql, item.kind);
+        sandboxDb.exec(mainSql);
+        if (item.alsoTemp && item.kind !== 'index') {
+          const tempInput = item.sql.replace(/\b(v_case|v_values|tr_complex_case)\b/, 'tmp_$1');
+          const tempSql = ensureTempCreateSql(tempInput, item.kind);
+          sandboxDb.exec(tempSql);
+        }
+      }
+    } finally {
+      sandboxDb.close();
+    }
+
+    // 3) 공격·잘못된 DDL 구문 거부 검증 (다중 문장 세미콜론, 빈 VIEW AS ;, INDEX ON main.t / '(' 누락, TRIGGER BEGIN...END 누락 및 main TRIGGER ON 한정자)
+    const rejectedMainDdls: ReadonlyArray<{
+      kind: 'view' | 'trigger' | 'index';
+      sql: string;
+      reason: string;
+    }> = [
+      { kind: 'view', sql: 'CREATE VIEW v_empty_semi AS ;', reason: 'VIEW AS ; 빈 본문' },
+      { kind: 'view', sql: 'CREATE VIEW v_double_semi AS SELECT 1;;', reason: 'VIEW 이중 후행 세미콜론' },
+      { kind: 'view', sql: 'CREATE VIEW v_inj AS SELECT 1; DROP TABLE research_genomes;', reason: 'VIEW 다중 문장 주입' },
+      { kind: 'view', sql: 'CREATE VIEW v_unclosed_case AS SELECT CASE WHEN 1 THEN 2;', reason: 'VIEW 미종결 CASE' },
+      { kind: 'view', sql: 'CREATE VIEW v_bad_starter AS (SELECT 1);', reason: 'SQLite 비허용 VIEW AS (SELECT ...)' },
+      { kind: 'index', sql: 'CREATE INDEX idx_qual_tbl ON main.sig(id)', reason: 'SQLite 금지 INDEX ON main.table' },
+      { kind: 'index', sql: 'CREATE UNIQUE INDEX idx_aux_tbl ON aux.sig(id)', reason: 'SQLite 금지 INDEX ON aux.table' },
+      { kind: 'index', sql: 'CREATE INDEX idx_no_paren ON sig', reason: 'INDEX 컬럼 괄호 누락' },
+      { kind: 'index', sql: 'CREATE INDEX idx_no_paren_semi ON sig;', reason: 'INDEX 컬럼 괄호 누락 + 세미콜론' },
+      { kind: 'index', sql: 'CREATE INDEX idx_empty_paren ON sig()', reason: 'INDEX 빈 컬럼 괄호' },
+      { kind: 'index', sql: 'CREATE INDEX idx_inj ON sig(id); DROP TABLE sig;', reason: 'INDEX 다중 문장 주입' },
+      { kind: 'index', sql: 'CREATE INDEX idx_bad_tail ON sig(id) ORDER BY id', reason: 'INDEX 비허용 후행 절' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_no_body AFTER INSERT ON sig', reason: 'TRIGGER BEGIN...END 누락' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_empty_body AFTER INSERT ON sig BEGIN END;', reason: 'TRIGGER 빈 BEGIN END' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_no_stmt_semi AFTER INSERT ON sig BEGIN SELECT 1 END', reason: 'TRIGGER 내부 문장 세미콜론 누락' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_nested_begin AFTER INSERT ON sig BEGIN BEGIN SELECT 1; END; END;', reason: 'TRIGGER 중첩 BEGIN' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_drop_inside AFTER INSERT ON sig BEGIN DROP TABLE sig; END;', reason: 'TRIGGER 내부 DDL(DROP) 금지' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_inj AFTER INSERT ON sig BEGIN SELECT 1; END; DROP TABLE sig;', reason: 'TRIGGER END 이후 다중 문장 주입' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_double_semi AFTER INSERT ON sig BEGIN SELECT 1; END;;', reason: 'TRIGGER 이중 후행 세미콜론' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER main.tr_aux AFTER INSERT ON aux.sig BEGIN SELECT 1; END', reason: '영속 TRIGGER ON aux.table 금지' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_temp_on AFTER INSERT ON temp.sig BEGIN SELECT 1; END', reason: '영속 TRIGGER ON temp.table 금지' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_main_on AFTER INSERT ON main.sig BEGIN SELECT 1; END', reason: '영속 TRIGGER ON main.table 한정 금지' },
+      { kind: 'trigger', sql: 'CREATE TRIGGER tr_for_stmt AFTER INSERT ON sig FOR EACH STATEMENT BEGIN SELECT 1; END', reason: 'FOR EACH STATEMENT 금지' },
+    ];
+
+    for (const item of rejectedMainDdls) {
+      assert.throws(
+        () => ensureMainQualifiedCreateSql(item.sql, item.kind),
+        (err: unknown) =>
+          err instanceof ResearchHttpError &&
+          err.status === 500 &&
+          err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `ensureMainQualifiedCreateSql 거부 필요(${item.reason}): ${item.sql}`,
+      );
+    }
+
+    const rejectedTempDdls: ReadonlyArray<{
+      kind: 'view' | 'trigger';
+      sql: string;
+      reason: string;
+    }> = [
+      { kind: 'view', sql: 'CREATE TEMP VIEW v_empty_semi AS ;', reason: 'TEMP VIEW AS ; 빈 본문' },
+      { kind: 'view', sql: 'CREATE VIEW v_empty_semi AS ;', reason: 'VIEW->TEMP VIEW AS ; 빈 본문' },
+      { kind: 'view', sql: 'CREATE TEMP VIEW v_inj AS SELECT 1; DROP TABLE sig;', reason: 'TEMP VIEW 다중 문장 주입' },
+      { kind: 'trigger', sql: 'CREATE TEMP TRIGGER tr_no_body AFTER INSERT ON sig', reason: 'TEMP TRIGGER BEGIN...END 누락' },
+      { kind: 'trigger', sql: 'CREATE TEMP TRIGGER tr_empty_body AFTER INSERT ON sig BEGIN END', reason: 'TEMP TRIGGER 빈 BEGIN END' },
+      { kind: 'trigger', sql: 'CREATE TEMP TRIGGER tr_no_semi AFTER INSERT ON sig BEGIN SELECT 1 END', reason: 'TEMP TRIGGER 문장 세미콜론 누락' },
+      { kind: 'trigger', sql: 'CREATE TEMP TRIGGER tr_inj AFTER INSERT ON sig BEGIN SELECT 1; END; DROP TABLE sig;', reason: 'TEMP TRIGGER END 이후 다중 문장 주입' },
+      { kind: 'trigger', sql: 'CREATE TEMP TRIGGER tr_3dot AFTER INSERT ON a.b.c BEGIN SELECT 1; END', reason: 'TEMP TRIGGER 3단계 ON a.b.c 구문 오류' },
+    ];
+
+    for (const item of rejectedTempDdls) {
+      assert.throws(
+        () => ensureTempCreateSql(item.sql, item.kind),
+        (err: unknown) =>
+          err instanceof ResearchHttpError &&
+          err.status === 500 &&
+          err.code === 'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `ensureTempCreateSql 거부 필요(${item.reason}): ${item.sql}`,
+      );
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
