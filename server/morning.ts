@@ -157,15 +157,26 @@ export function buildMorning(
     news.filter((n) => matchesDisclosureItem(n, p) && Date.parse(n.publishedAt) <= cutoff);
   const riskDisclosure = (p: MorningCandidate) =>
     materialNews(p).some((n) => /거래정지|상장폐지|감사의견거절|회생절차/.test(n.title));
+  // 지연(stale) 거시 지표는 거시 주의 레짐 판정에 사용하지 않고 경고로만 분리 노출한다.
   const weakerMarket = indicators.some(
-    (i) => i.id === 'SP500' && i.latest !== null && i.previous !== null && i.latest < i.previous,
+    (i) => i.id === 'SP500' && i.stale !== true && i.latest !== null && i.previous !== null && i.latest < i.previous,
   );
   const weakerWon = indicators.some(
-    (i) => i.id === 'DEXKOUS' && i.latest !== null && i.previous !== null && i.latest > i.previous,
+    (i) => i.id === 'DEXKOUS' && i.stale !== true && i.latest !== null && i.previous !== null && i.latest > i.previous,
   );
   const cautious = weakerMarket && weakerWon;
   const picks = [...candidates.filter((p) => p.held > 0), ...candidates.filter((p) => !p.held).slice(0, 5)];
   const warnings = [...gaps];
+  for (const indicator of indicators) {
+    if (indicator.stale === true && indicator.date !== null) {
+      const ageLabel = typeof indicator.ageDays === 'number' ? `${indicator.ageDays}일 경과` : '신선 기준 초과';
+      const regimeSuffix =
+        indicator.id === 'SP500' || indicator.id === 'DEXKOUS' ? ' · 거시 주의 판정 제외' : '';
+      warnings.push(
+        `${indicator.name}(${indicator.id}) 지연 관측(${indicator.date}, ${ageLabel})${regimeSuffix}`,
+      );
+    }
+  }
   const approvalBlockReasons: string[] = [];
   const addBlockReason = (reason: string) => {
     if (!approvalBlockReasons.includes(reason)) approvalBlockReasons.push(reason);
