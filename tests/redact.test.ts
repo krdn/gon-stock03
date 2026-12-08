@@ -3272,3 +3272,400 @@ test('#371-7 (R3 Minor 1): 절단 선두 " 단일 JSON 문자열의 비-L2 백�
     );
   }
 });
+
+test('#371-8 (R4 Major 1): L1 내부 컨테이너 문맥의 L2 진입 대칭 검증 및 인용 자격증명 Fail-Open 차단·정상 L2 무회귀 검증', () => {
+  const S = 'SAMPLE';
+  // 1) 감사 보고서 필수 재현 3종 + compact·배열·루트 문자열·CRLF·대칭 엣지 케이스(: 공백, [\"..., 중첩 키/값, 콤마/작은따옴표 위장)
+  const nonL2ContainerCases: Array<{
+    name: string;
+    raw: string;
+    anchor: string;
+    forbidden: string[];
+    parseRootJson?: boolean;
+  }> = [
+    {
+      name: '재현 1 (pretty): 객체 msg 내 비이스케이프 인용 Bearer',
+      raw: JSON.stringify({ msg: `{"a":"Authorization: Bearer "${S}""}`, n: 1 }, null, 2),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '재현 2 (pretty): 객체 msg 내 비이스케이프 인용 Digest username/response',
+      raw: JSON.stringify({ msg: `{"a":"Authorization: Digest username="u", response="${S}""}`, n: 1 }, null, 2),
+      anchor: 'Authorization',
+      forbidden: [S, '"u"'],
+      parseRootJson: true,
+    },
+    {
+      name: '재현 3 (루트 문자열 + key=): headers={"x":"Authorization: Bearer "SAMPLE""}',
+      raw: JSON.stringify(`headers={"x":"Authorization: Bearer "${S}""}`),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '재현 1 compact 변형',
+      raw: JSON.stringify({ msg: `{"a":"Authorization: Bearer "${S}""}`, n: 1 }),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '재현 2 compact 변형',
+      raw: JSON.stringify({ msg: `{"a":"Authorization: Digest username="u", response="${S}""}`, n: 1 }),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '루트 JSON 문자열 직접 래핑',
+      raw: JSON.stringify(`{"a":"Authorization: Bearer "${S}""}`),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '배열 래핑 pretty + 콜론 뒤 공백(: )',
+      raw: JSON.stringify([`{"a": "Authorization: Bearer "${S}""}`], null, 2),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: 'CRLF pretty + [\\"... 배열 모양 L1 문자열',
+      raw: JSON.stringify({ msg: `["Authorization: Bearer "${SYNTH_BEARER_JWT}""]` }, null, 2).replace(/\n/g, '\r\n'),
+      anchor: 'Authorization',
+      forbidden: [SYNTH_BEARER_JWT],
+      parseRootJson: true,
+    },
+    {
+      name: 'L2 키 위치 비이스케이프 인용 Bearer',
+      raw: JSON.stringify({ msg: `{"Authorization: Bearer "${S}"": 1}` }, null, 2),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '중첩 객체/배열 모양 L1 문자열 내 CustomScheme 인용 시크릿',
+      raw: JSON.stringify(
+        { msg: `{"outer":{"inner":["ok", "Authorization: CustomScheme code = "${S}""]}}` },
+        null,
+        2,
+      ),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '객체 값 내 콤마(,) 경계 위장 Digest realm=", something", response 인용 시크릿',
+      raw: JSON.stringify({ msg: `{"a":"Authorization: Digest realm=", something", response="${S}""}` }, null, 2),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '배열 원소 내 콤마(,) + t 시작 단어(", token") 위장 Digest 인용 시크릿',
+      raw: JSON.stringify({ msg: `["Authorization: Digest realm=", token", response="${S}""]` }, null, 2),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '미닫힘 L2 모양 + 리터럴 백슬래시 작은따옴표(\\\\\') 뒤 후속 시크릿',
+      raw: JSON.stringify({ msg: `{"a":"Authorization: CustomScheme code = 'a\\\\', token='${S}'` }, null, 2),
+      anchor: 'Authorization',
+      forbidden: [S],
+      parseRootJson: true,
+    },
+    {
+      name: '자유 텍스트 Basic 인용 Base64 (L1 내 객체 모양)',
+      raw: JSON.stringify({ msg: `{"a":"Basic "${SYNTH_BASIC_USER_SECRET}""}` }, null, 2),
+      anchor: 'Basic',
+      forbidden: [SYNTH_BASIC_USER_SECRET],
+      parseRootJson: true,
+    },
+  ];
+
+  for (const tc of nonL2ContainerCases) {
+    const cursor = new JsonDepthCursor(tc.raw);
+    const idx = tc.raw.indexOf(tc.anchor);
+    assert.ok(idx > 0, `[${tc.name}] 앵커(${tc.anchor}) 위치 확인`);
+    assert.equal(cursor.depthAt(idx), 1, `[${tc.name}] 비-L2 컨테이너 문자열은 depth=1이어야 한다`);
+
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 시크릿 누출 금지(${secret}): ${p1}`);
+    }
+    assert.ok(p1.includes('[REDACTED]'), `[${tc.name}] 마스킹 표식 포함 필수: ${p1}`);
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    assert.equal(p3, p2, `[${tc.name}] 3패스 멱등성 불일치`);
+    if (tc.parseRootJson) {
+      assert.doesNotThrow(() => JSON.parse(p1), `[${tc.name}] 바깥 JSON.parse 무결성 실패: ${p1}`);
+    }
+  }
+
+  // 2) 정상 이중 직렬화(L2, depth=2) 대칭 케이스(내부 \\\" 인용, 중첩 객체/배열/원시값, headers= 접두, 프리뷰/EOF 절단) 무회귀
+  const validL2ContainerCases: Array<{
+    name: string;
+    raw: string;
+    anchor: string;
+    forbidden: string[];
+    doubleParse?: boolean;
+  }> = [
+    {
+      name: 'pretty 바깥 + pretty 안쪽 이중 직렬화 인용 Bearer(\\\\\\"SAMPLE\\\\\\")',
+      raw: JSON.stringify(
+        { msg: JSON.stringify({ a: `Authorization: Bearer "${S}"` }, null, 2), n: 1 },
+        null,
+        2,
+      ),
+      anchor: 'Authorization',
+      forbidden: [S],
+      doubleParse: true,
+    },
+    {
+      name: '중첩 L2 객체/배열 + boolean/null/숫자 + Digest \\\\\\" 인용',
+      raw: JSON.stringify(
+        {
+          msg: JSON.stringify({
+            meta: { ok: true, off: false, empty: null, count: -42.5 },
+            items: [`Authorization: Digest username="u", response="${S}"`],
+          }),
+        },
+        null,
+        2,
+      ),
+      anchor: 'Authorization',
+      forbidden: [S],
+      doubleParse: true,
+    },
+    {
+      name: '루트 JSON 문자열 내 headers= + 정상 이중 직렬화 객체',
+      raw: JSON.stringify(`headers=${JSON.stringify({ x: `Authorization: Bearer "${S}"` })}`),
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: '내부 JSON 슬라이스 프리뷰 절단(L1 닫는 " 직전 L2 닫는 \\")',
+      raw: JSON.stringify({
+        preview: JSON.stringify({ a: `Bearer\t${SYNTH_BEARER_JWT}` }).slice(0, -1),
+      }),
+      anchor: 'Bearer',
+      forbidden: [SYNTH_BEARER_JWT],
+    },
+  ];
+
+  for (const tc of validL2ContainerCases) {
+    const cursor = new JsonDepthCursor(tc.raw);
+    const idx = tc.raw.indexOf(tc.anchor);
+    assert.ok(idx > 0, `[${tc.name}] 앵커 위치 확인`);
+    assert.equal(cursor.depthAt(idx), 2, `[${tc.name}] 정상 L2 컨테이너 문자열은 depth=2 유지`);
+
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 시크릿 누출 금지(${secret}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    assert.doesNotThrow(() => {
+      const outer = JSON.parse(p1) as unknown;
+      if (tc.doubleParse && outer && typeof outer === 'object' && 'msg' in outer) {
+        JSON.parse((outer as { msg: string }).msg);
+      }
+    }, `[${tc.name}] JSON.parse 무결성 실패: ${p1}`);
+  }
+
+  // 슬랙 윈도우(maxLength=256 -> 1,280자) 초과 절단된 중첩 L2 컨테이너 문자열 depth=2 유지
+  const truncatedL2ContainerRaw = JSON.stringify(
+    { msg: JSON.stringify({ a: `prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1500)}` }) },
+    null,
+    2,
+  );
+  assert.ok(truncatedL2ContainerRaw.length > 256 + 1024);
+  const slicedL2 = truncatedL2ContainerRaw.slice(0, 256);
+  assert.equal(new JsonDepthCursor(slicedL2).depthAt(slicedL2.indexOf('Bearer')), 2);
+  const outTruncL2 = redactSensitive(truncatedL2ContainerRaw, [], {}, 256);
+  assert.equal(outTruncL2.includes(SYNTH_BEARER_JWT), false);
+});
+
+test('#371-9 (R4 Minor 1): = 직후 직렬화 JSON 판정(isSerializedJsonAfterEquals) 닫힘·경계 보강 및 평문 혼합 Fail-Open 차단 검증', () => {
+  const S = 'SAMPLE';
+  // 1) 감사 보고서 재현(a="[] ...", a="{} ...", a="[{ ...") 및 변형 -> 모두 depth=0 판정 및 시크릿 완전 마스킹
+  const plainAfterEqualsCases: Array<{
+    name: string;
+    raw: string;
+    anchor: string;
+    forbidden: string[];
+    preserved?: string[];
+  }> = [
+    {
+      name: 'a="[] Authorization: Bearer "SAMPLE""',
+      raw: `a="[] Authorization: Bearer "${S}""`,
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: 'a="[] Authorization: Bearer "SAMPLE" (후행 따옴표 1개)',
+      raw: `a="[] Authorization: Bearer "${S}"`,
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: 'a="{} Authorization: Bearer "SAMPLE""',
+      raw: `a="{} Authorization: Bearer "${S}""`,
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: 'a="[{ Authorization: Bearer "SAMPLE""',
+      raw: `a="[{ Authorization: Bearer "${S}""`,
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: 'a="[[ Authorization: Bearer "SAMPLE""',
+      raw: `a="[[ Authorization: Bearer "${S}""`,
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: 'a="{\\tAuthorization: Bearer "SAMPLE""',
+      raw: `a="{\\tAuthorization: Bearer "${S}""`,
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: 'a="\\"unclosed Authorization: Bearer "SAMPLE""',
+      raw: `a="\\"unclosed Authorization: Bearer "${S}""`,
+      anchor: 'Authorization',
+      forbidden: [S],
+    },
+    {
+      name: 'a="[] Authorization: Digest username="u", response="SAMPLE""',
+      raw: `a="[] Authorization: Digest username="u", response="${S}""`,
+      anchor: 'Authorization',
+      forbidden: [S, '"u"'],
+    },
+    {
+      name: 'emptyObj="{}" 뒤 같은 줄 평문 인용 Bearer',
+      raw: `emptyObj="{}" Authorization: Bearer "${S}"`,
+      anchor: 'Authorization',
+      forbidden: [S],
+      preserved: ['emptyObj="{}"'],
+    },
+    {
+      name: 'emptyArr="[]" 뒤 같은 줄 평문 인용 Basic',
+      raw: `emptyArr="[]" Basic "${SYNTH_BASIC_USER_SECRET}"`,
+      anchor: 'Basic',
+      forbidden: [SYNTH_BASIC_USER_SECRET],
+      preserved: ['emptyArr="[]"'],
+    },
+  ];
+
+  for (const tc of plainAfterEqualsCases) {
+    const cursor = new JsonDepthCursor(tc.raw);
+    const idx = tc.raw.indexOf(tc.anchor);
+    assert.ok(idx > 0, `[${tc.name}] 앵커 위치 확인`);
+    assert.equal(cursor.depthAt(idx), 0, `[${tc.name}] 비-JSON k=v 인용값은 depth=0이어야 한다`);
+
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 시크릿 누출 금지(${secret}): ${p1}`);
+    }
+    for (const keep of tc.preserved ?? []) {
+      assert.ok(p1.includes(keep), `[${tc.name}] 비민감 접두 보존(${keep}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    assert.equal(p3, p2, `[${tc.name}] 3패스 멱등성 불일치`);
+  }
+
+  // 2) 정상 logfmt key="<직렬화 JSON>" (객체·배열·중첩 배열 내 객체·루트 문자열·절단 윈도우) 무회귀
+  const validAfterEqualsCases: Array<{
+    name: string;
+    raw: string;
+    anchor: string;
+    expectedDepth: 1 | 2;
+    forbidden: string[];
+    preserved: string[];
+  }> = [
+    {
+      name: 'payload="<이중 직렬화 객체>" status=401',
+      raw: `payload=${JSON.stringify(JSON.stringify({ msg: `Authorization: CustomScheme code = "${S}"` }))} status=401`,
+      anchor: 'Authorization',
+      expectedDepth: 2,
+      forbidden: [S],
+      preserved: ['status=401'],
+    },
+    {
+      name: 'items="<이중 직렬화 배열>", retry=false',
+      raw: `items=${JSON.stringify(JSON.stringify([`Authorization: CustomScheme code = "${S}"`]))}, retry=false`,
+      anchor: 'Authorization',
+      expectedDepth: 2,
+      forbidden: [S],
+      preserved: ['retry=false'],
+    },
+    {
+      name: 'nested="[{\\"msg\\":...}]"; ok=1',
+      raw: `nested=${JSON.stringify(JSON.stringify([{ msg: `Bearer\t${SYNTH_BEARER_JWT}` }]))}; ok=1`,
+      anchor: 'Bearer',
+      expectedDepth: 2,
+      forbidden: [SYNTH_BEARER_JWT],
+      preserved: ['ok=1'],
+    },
+    {
+      name: 'rootStr="<이중 직렬화 루트 문자열>"',
+      raw: `rootStr=${JSON.stringify(JSON.stringify(`Authorization: Bearer "${S}"`))}`,
+      anchor: 'Authorization',
+      expectedDepth: 2,
+      forbidden: [S],
+      preserved: ['rootStr='],
+    },
+    {
+      name: 'payload="<선두 따옴표 포함 단일 직렬화 L1 문자열(이스케이프 작은따옴표)>" status=401',
+      raw: `ts=1 payload=${JSON.stringify(`"unclosed Authorization: Bearer 'a\\'${S}'`)} status=401`,
+      anchor: 'Authorization',
+      expectedDepth: 1,
+      forbidden: [S],
+      preserved: ['ts=1', 'status=401'],
+    },
+    {
+      name: '[INFO] 평문 접두사 뒤 인라인 이중 직렬화 pretty JSON 문자열',
+      raw: `[INFO] ${JSON.stringify(JSON.stringify({ a: `Authorization: Bearer 'a\\'${S}'` }, null, 2))} done`,
+      anchor: 'Authorization',
+      expectedDepth: 2,
+      forbidden: [S],
+      preserved: ['[INFO]', 'done'],
+    },
+  ];
+
+  for (const tc of validAfterEqualsCases) {
+    const cursor = new JsonDepthCursor(tc.raw);
+    const idx = tc.raw.indexOf(tc.anchor);
+    assert.ok(idx > 0, `[${tc.name}] 앵커 위치 확인`);
+    assert.equal(cursor.depthAt(idx), tc.expectedDepth, `[${tc.name}] 정상 k=v 직렬화 JSON 깊이 유지`);
+
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 시크릿 누출 금지(${secret}): ${p1}`);
+    }
+    for (const keep of tc.preserved) {
+      assert.ok(p1.includes(keep), `[${tc.name}] 메타데이터 보존(${keep}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+  }
+
+  // 슬랙 윈도우 절단된 logfmt 직렬화 JSON에서도 depth=2 유지 및 시크릿 누출 0건
+  const truncEqRaw = `payload=${JSON.stringify(
+    JSON.stringify({ msg: `prefix Bearer\t${SYNTH_BEARER_JWT} ${'z'.repeat(1500)}` }),
+  )}`;
+  assert.ok(truncEqRaw.length > 256 + 1024);
+  const truncEqSlice = truncEqRaw.slice(0, 256);
+  assert.equal(new JsonDepthCursor(truncEqSlice).depthAt(truncEqSlice.indexOf('Bearer')), 2);
+  assert.equal(redactSensitive(truncEqRaw, [], {}, 256).includes(SYNTH_BEARER_JWT), false);
+});

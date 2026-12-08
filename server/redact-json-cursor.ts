@@ -47,18 +47,110 @@ function isJsonNumberContCode(ch: number): boolean {
   );
 }
 
-function isJsonNonStringLiteralChar(ch: number): boolean {
-  return (
-    isJsonNumberContCode(ch) ||
-    ch === 116 /* 't' */ ||
-    ch === 114 /* 'r' */ ||
-    ch === 117 /* 'u' */ ||
-    ch === 102 /* 'f' */ ||
-    ch === 97 /* 'a' */ ||
-    ch === 108 /* 'l' */ ||
-    ch === 115 /* 's' */ ||
-    ch === 110 /* 'n' */
-  );
+/**
+ * L1 문자열 내부에서 L2 JSON 구조 공백(`' '`, `'\t'`, 이스케이프 `\n`·`\r`·`\t`)을 단방향으로 건너뛴다.
+ */
+function skipL2StructWs(text: string, pos: number): number {
+  const len = text.length;
+  let i = pos;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 32 /* ' ' */ || ch === 9 /* '\t' */) {
+      i += 1;
+      continue;
+    }
+    if (ch === 92 /* '\\' */ && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 110 /* 'n' */ || next === 114 /* 'r' */ || next === 116 /* 't' */) {
+        i += 2;
+        continue;
+      }
+    }
+    break;
+  }
+  return i;
+}
+
+function isL2AfterLiteralBoundary(text: string, pos: number): boolean {
+  const len = text.length;
+  if (pos >= len) return true;
+  const ch = text.charCodeAt(pos);
+  if (
+    ch === 32 /* ' ' */ ||
+    ch === 9 /* '\t' */ ||
+    ch === 44 /* ',' */ ||
+    ch === 125 /* '}' */ ||
+    ch === 93 /* ']' */ ||
+    ch === 34 /* '"' */
+  ) {
+    return true;
+  }
+  if (ch === 92 /* '\\' */) {
+    if (pos + 1 >= len) return true;
+    const next = text.charCodeAt(pos + 1);
+    return next === 110 /* 'n' */ || next === 114 /* 'r' */ || next === 116 /* 't' */;
+  }
+  return false;
+}
+
+function matchesL2KeywordOrTruncated(text: string, pos: number, kw: string): boolean {
+  const len = text.length;
+  for (let k = 1; k < kw.length; k += 1) {
+    const idx = pos + k;
+    if (idx >= len) return true;
+    const c = text.charCodeAt(idx);
+    if (c === 34 /* '"' */) return true;
+    if (c !== kw.charCodeAt(k)) return false;
+  }
+  return isL2AfterLiteralBoundary(text, pos + kw.length);
+}
+
+/**
+ * L2 컨테이너 내부에서 `:` 뒤(객체 값) 또는 `[` 내부 `,` 뒤(배열 원소)의 첫 비공백 위치가
+ * 유효한 L2 JSON 값 시작 토큰(또는 L1 닫힘·EOF 절단)인지 O(1)로 확인한다.
+ */
+function isValidL2ValueStartAt(text: string, pos: number): boolean {
+  const len = text.length;
+  if (pos >= len) return true;
+  const ch = text.charCodeAt(pos);
+  if (ch === 34 /* '"' */ || ch === 123 /* '{' */ || ch === 91 /* '[' */) {
+    return true;
+  }
+  if (ch >= 48 && ch <= 57) {
+    return true;
+  }
+  if (ch === 45 /* '-' */) {
+    if (pos + 1 >= len) return true;
+    const next = text.charCodeAt(pos + 1);
+    return next === 34 /* '"' */ || (next >= 48 && next <= 57);
+  }
+  if (ch === 116 /* 't' */) {
+    return matchesL2KeywordOrTruncated(text, pos, 'true');
+  }
+  if (ch === 102 /* 'f' */) {
+    return matchesL2KeywordOrTruncated(text, pos, 'false');
+  }
+  if (ch === 110 /* 'n' */) {
+    return matchesL2KeywordOrTruncated(text, pos, 'null');
+  }
+  if (ch === 92 /* '\\' */) {
+    return pos + 1 >= len || text.charCodeAt(pos + 1) === 34 /* '"' */;
+  }
+  return false;
+}
+
+/**
+ * L2 객체(`{`) 내부에서 `,` 뒤 첫 비공백 위치가 다음 키의 여는 `\"` (또는 L1 닫힘·EOF 절단)인지 O(1)로 확인한다.
+ */
+function isValidL2KeyStartAt(text: string, pos: number): boolean {
+  const len = text.length;
+  if (pos >= len) return true;
+  const ch = text.charCodeAt(pos);
+  if (ch === 34 /* '"' */) return true;
+  if (ch === 92 /* '\\' */) {
+    return pos + 1 >= len || text.charCodeAt(pos + 1) === 34 /* '"' */;
+  }
+  return false;
 }
 
 /**
@@ -107,8 +199,29 @@ function isValidRootJsonStringAt(text: string, openQuotePos: number): boolean {
   return false;
 }
 
+function isAfterEqualsClosingBoundary(text: string, afterClosePos: number): boolean {
+  if (afterClosePos >= text.length) return true;
+  const tail = text.charCodeAt(afterClosePos);
+  return (
+    tail === 32 /* ' ' */ ||
+    tail === 9 /* '\t' */ ||
+    tail === 10 /* '\n' */ ||
+    tail === 13 /* '\r' */ ||
+    tail === 44 /* ',' */ ||
+    tail === 59 /* ';' */ ||
+    tail === 41 /* ')' */ ||
+    tail === 93 /* ']' */ ||
+    tail === 125 /* '}' */
+  );
+}
+
 /**
- * 평문 `key="{\"...\"}"`처럼 `=` 직후에 이중 직렬화 JSON 문자열이 시작하는지 O(1)로 확인한다.
+ * 평문 `key="{\"...\"}"`처럼 `=` 직후에 직렬화 JSON 문자열이 시작하는지
+ * 선두 구조 토큰과 첫 비이스케이프 닫는 `"` 직전·직후 경계까지 단방향으로 검증한다(#371 R4 Minor 1).
+ *
+ * - `a="[] Authorization: ..."` / `a="{} ..."` / `a="[{ ..."`처럼 JSON 시작 문자 뒤에 평문이 이어진 비-JSON 인용값을 거부한다.
+ * - 호출 가능한 여는 `"`는 모두 비이스케이프 `"`이고 첫 비이스케이프 닫는 `"`에서 즉시 정지하므로
+ *   스캔 구간끼리 겹치지 않아 행당·전체 누적 비용 모두 엄격히 O(N)을 유지한다.
  */
 function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolean {
   const len = text.length;
@@ -116,15 +229,83 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
   const c1 = text.charCodeAt(openQuotePos + 1);
   const c2 = text.charCodeAt(openQuotePos + 2);
   if (c1 === 123 /* '{' */) {
-    return c2 === 92 /* '\\' */ || c2 === 125 /* '}' */;
+    if (c2 !== 92 /* '\\' */ && c2 !== 125 /* '}' */) return false;
+    if (c2 === 125 /* '}' */) {
+      const closePos = skipL2StructWs(text, openQuotePos + 3);
+      if (closePos >= len) return true;
+      if (text.charCodeAt(closePos) !== 34 /* '"' */) return false;
+      return isAfterEqualsClosingBoundary(text, closePos + 1);
+    }
+    const firstTok = skipL2StructWs(text, openQuotePos + 2);
+    if (firstTok < len && !isValidL2KeyStartAt(text, firstTok) && text.charCodeAt(firstTok) !== 125 /* '}' */) {
+      return false;
+    }
+  } else if (c1 === 91 /* '[' */) {
+    if (
+      c2 !== 92 /* '\\' */ &&
+      c2 !== 93 /* ']' */ &&
+      c2 !== 123 /* '{' */ &&
+      c2 !== 91 /* '[' */
+    ) {
+      return false;
+    }
+    if (c2 === 93 /* ']' */) {
+      const closePos = skipL2StructWs(text, openQuotePos + 3);
+      if (closePos >= len) return true;
+      if (text.charCodeAt(closePos) !== 34 /* '"' */) return false;
+      return isAfterEqualsClosingBoundary(text, closePos + 1);
+    }
+    if (c2 === 123 /* '{' */) {
+      const innerTok = skipL2StructWs(text, openQuotePos + 3);
+      if (innerTok < len && !isValidL2KeyStartAt(text, innerTok) && text.charCodeAt(innerTok) !== 125 /* '}' */) {
+        return false;
+      }
+    } else if (c2 === 91 /* '[' */) {
+      const innerTok = skipL2StructWs(text, openQuotePos + 3);
+      if (innerTok < len && text.charCodeAt(innerTok) !== 93 /* ']' */ && !isValidL2ValueStartAt(text, innerTok)) {
+        return false;
+      }
+    }
+  } else if (c1 === 92 /* '\\' */) {
+    if (c2 !== 34 /* '"' */) return false;
+  } else {
+    return false;
   }
-  if (c1 === 91 /* '[' */) {
-    return c2 === 92 /* '\\' */ || c2 === 93 /* ']' */ || c2 === 123 /* '{' */ || c2 === 91 /* '[' */;
+
+  let i = openQuotePos + 1;
+  let lastNonWs = 0;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10 /* '\n' */ || ch === 13 /* '\r' */) {
+      return false;
+    }
+    if (ch === 92 /* '\\' */) {
+      if (i + 1 >= len) {
+        return true;
+      }
+      const next = text.charCodeAt(i + 1);
+      if (next === 10 /* '\n' */ || next === 13 /* '\r' */) {
+        return false;
+      }
+      if (next === 34 /* '"' */) {
+        lastNonWs = -34;
+      } else if (next !== 110 /* 'n' */ && next !== 114 /* 'r' */ && next !== 116 /* 't' */) {
+        lastNonWs = 92;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === 34 /* '"' */) {
+      if (c1 === 123 /* '{' */ && lastNonWs !== 125 /* '}' */) return false;
+      if (c1 === 91 /* '[' */ && lastNonWs !== 93 /* ']' */) return false;
+      return isAfterEqualsClosingBoundary(text, i + 1);
+    }
+    if (ch !== 32 /* ' ' */ && ch !== 9 /* '\t' */) {
+      lastNonWs = ch;
+    }
+    i += 1;
   }
-  if (c1 === 92 /* '\\' */) {
-    return c2 === 34 /* '"' */;
-  }
-  return false;
+  return true;
 }
 
 /**
@@ -288,6 +469,102 @@ function isValidL2RootJsonStringAt(text: string, openQuotePos: number): boolean 
 }
 
 /**
+ * L1 내부 컨테이너 문맥(`expectsKey || expectsValue`)의 여는 `\"`가 유효한 이중 직렬화(L2) JSON 키/값 문자열인지
+ * 첫 L2 닫는 `\"` (`bs % 4 === 1`)와 직후 RFC 8259 구조 토큰까지 단방향으로 대칭 검증한다(#371 R4 Major 1).
+ *
+ * - 원시 개행(`\n`/`\r`), L2 닫힘 전 L1 닫는 `"`(`bs % 2 === 0`), 비-L2 백슬래시 시퀀스(홀수 백슬래시 또는 비-RFC 8259 이스케이프)는 즉시 `false`를 반환한다.
+ * - 첫 `bs % 4 === 1` 닫는 `\"` 뒤 L2 공백(`' '`, `'\t'`, `\n`·`\r`·`\t` 이스케이프)을 건너뛴 첫 비공백 문자가
+ *   `expectsKey`면 `:`(+ 유효 값 시작), `expectsValue`면 매칭 닫힘(`}`/`]`) 또는 `,`(+ 유효 후속 키/값 시작)일 때만 `true`를 반환한다(L1 닫힘 `"`·순수 EOF 절단 허용).
+ * - 스캔 본문 `(openQuotePos, firstL2ClosePos)` 내부에는 `bs === 1`인 `\"`가 존재하지 않고, 실패 시 L2 컨테이너 스택을 즉시 리셋하므로
+ *   호출 구간끼리 겹치지 않아 전체 누적 비용은 엄격히 `O(N)`을 보장한다.
+ */
+function isValidL2ContainerJsonStringAt(
+  text: string,
+  openQuotePos: number,
+  expectsKey: boolean,
+  containerTop: number,
+): boolean {
+  const len = text.length;
+  let i = openQuotePos + 1;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10 /* '\n' */ || ch === 13 /* '\r' */ || ch === 34 /* '"' */) {
+      return false;
+    }
+    if (ch === 92 /* '\\' */) {
+      let bsEnd = i;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      const bs = bsEnd - i;
+      if (bsEnd >= len) return true;
+      const after = text.charCodeAt(bsEnd);
+      if (after === 34 /* '"' */) {
+        if (bs % 2 === 0) {
+          return false;
+        }
+        if (bs % 4 === 1) {
+          const j = skipL2StructWs(text, bsEnd + 1);
+          if (j >= len) return true;
+          const tail = text.charCodeAt(j);
+          if (tail === 92 /* '\\' */ && j + 1 >= len) return true;
+          if (tail === 34 /* '"' */) return true;
+          if (expectsKey) {
+            if (tail !== 58 /* ':' */) return false;
+            return isValidL2ValueStartAt(text, skipL2StructWs(text, j + 1));
+          }
+          const closingBracket = containerTop === 123 /* '{' */ ? 125 /* '}' */ : 93 /* ']' */;
+          if (tail === closingBracket) return true;
+          if (tail === 44 /* ',' */) {
+            const afterComma = skipL2StructWs(text, j + 1);
+            return containerTop === 123 /* '{' */
+              ? isValidL2KeyStartAt(text, afterComma)
+              : isValidL2ValueStartAt(text, afterComma);
+          }
+          return false;
+        }
+        i = bsEnd + 1;
+        continue;
+      }
+      if (after === 10 /* '\n' */ || after === 13 /* '\r' */) {
+        return false;
+      }
+      if (bs % 2 === 1) {
+        return false;
+      }
+      if (bs % 4 === 2) {
+        if (
+          after === 47 /* '/' */ ||
+          after === 98 /* 'b' */ ||
+          after === 102 /* 'f' */ ||
+          after === 110 /* 'n' */ ||
+          after === 114 /* 'r' */ ||
+          after === 116 /* 't' */
+        ) {
+          i = bsEnd + 1;
+          continue;
+        }
+        if (after === 117 /* 'u' */) {
+          for (let k = 1; k <= 4; k += 1) {
+            if (bsEnd + k >= len) {
+              return true;
+            }
+            if (!isJsonHexDigitCode(text.charCodeAt(bsEnd + k))) {
+              return false;
+            }
+          }
+          i = bsEnd + 5;
+          continue;
+        }
+        return false;
+      }
+      i = bsEnd + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+/**
  * 입력 문자열을 단방향 O(N)으로 따라가며 각 앵커 시작 위치의 JSON 직렬화 깊이(`JsonDepth`: 0=원문, 1=JSON, 2=이중 JSON)와
  * 구조적 컨테이너 중첩(`{`/`[`)을 추적한다(R8-M3·#371).
  *
@@ -305,9 +582,14 @@ export class JsonDepthCursor {
   private inL1 = false;
   private inL2 = false;
   private l1IsKey = false;
+  private l2IsKey = false;
   private l1OpenPos = -1;
   private pendingBs = 0;
-  private l1ContainerDepth = 0;
+  private l1ContainerStack: number[] = [];
+  private l1Phase = JSON_PHASE_ROOT;
+  private l1LiteralTarget = '';
+  private l1LiteralIdx = 0;
+  private l1InNumber = false;
   private l1LastNonWsCode = 0;
   private containerStack: number[] = [];
   private phase = JSON_PHASE_ROOT;
@@ -334,9 +616,14 @@ export class JsonDepthCursor {
     this.inL1 = false;
     this.inL2 = false;
     this.l1IsKey = false;
+    this.l2IsKey = false;
     this.l1OpenPos = -1;
     this.pendingBs = 0;
-    this.l1ContainerDepth = 0;
+    this.l1ContainerStack.length = 0;
+    this.l1Phase = JSON_PHASE_ROOT;
+    this.l1LiteralTarget = '';
+    this.l1LiteralIdx = 0;
+    this.l1InNumber = false;
     this.l1LastNonWsCode = 0;
     this.containerStack.length = 0;
     this.phase = JSON_PHASE_ROOT;
@@ -359,9 +646,14 @@ export class JsonDepthCursor {
     let inL1 = this.inL1;
     let inL2 = this.inL2;
     let l1IsKey = this.l1IsKey;
+    let l2IsKey = this.l2IsKey;
     let l1OpenPos = this.l1OpenPos;
     let pendingBs = this.pendingBs;
-    let l1ContainerDepth = this.l1ContainerDepth;
+    const l1ContainerStack = this.l1ContainerStack;
+    let l1Phase = this.l1Phase;
+    let l1LiteralTarget = this.l1LiteralTarget;
+    let l1LiteralIdx = this.l1LiteralIdx;
+    let l1InNumber = this.l1InNumber;
     let l1LastNonWsCode = this.l1LastNonWsCode;
     const containerStack = this.containerStack;
     let phase = this.phase;
@@ -379,6 +671,14 @@ export class JsonDepthCursor {
       inNumber = false;
     };
 
+    const resetL1Containers = (): void => {
+      l1ContainerStack.length = 0;
+      l1Phase = JSON_PHASE_ROOT;
+      l1LiteralTarget = '';
+      l1LiteralIdx = 0;
+      l1InNumber = false;
+    };
+
     while (pos < clampedTarget) {
       const ch = text.charCodeAt(pos);
 
@@ -388,9 +688,10 @@ export class JsonDepthCursor {
           inL1 = false;
           inL2 = false;
           l1IsKey = false;
+          l2IsKey = false;
           l1OpenPos = -1;
           pendingBs = 0;
-          l1ContainerDepth = 0;
+          resetL1Containers();
           l1LastNonWsCode = 0;
           resetContainers();
           lastNonWsCode = 0;
@@ -407,117 +708,239 @@ export class JsonDepthCursor {
         const bs = pendingBs;
         pendingBs = 0;
 
-        if (ch === 34 /* '"' */) {
-          if (bs % 2 === 0) {
-            // 짝수 백슬래시 뒤 '"'는 L1 JSON 문자열의 닫는 따옴표
-            inL1 = false;
-            inL2 = false;
-            l1OpenPos = -1;
-            l1ContainerDepth = 0;
-            l1LastNonWsCode = 0;
-            if (containerStack.length > 0) {
-              phase = l1IsKey ? JSON_PHASE_AFTER_KEY : JSON_PHASE_AFTER_VALUE;
-            }
-            l1IsKey = false;
-            lastNonWsCode = 34;
-          } else if (inL2) {
-            // L2 닫는 따옴표는 bs % 4 === 1 ('\"', '\\\\\"', ...); bs % 4 === 3 ('\\\"')은 L2 내부 이스케이프 따옴표
-            if (bs % 4 === 1) {
-              inL2 = false;
-              l1LastNonWsCode = 34;
-            }
-          } else if (bs === 1) {
-            if (
-              l1ContainerDepth > 0 &&
-              (l1LastNonWsCode === 123 /* '{' */ ||
-                l1LastNonWsCode === 91 /* '[' */ ||
-                l1LastNonWsCode === 58 /* ':' */ ||
-                l1LastNonWsCode === 44 /* ',' */)
-            ) {
-              inL2 = true;
-            } else if (pos - 1 === l1OpenPos + 1 && isValidL2RootJsonStringAt(text, pos)) {
-              inL2 = true;
-            } else {
-              l1LastNonWsCode = 34;
-            }
+        if (ch === 34 /* '"' */ && bs % 2 === 0) {
+          // 짝수 백슬래시 뒤 '"'는 L1 JSON 문자열의 닫는 따옴표
+          inL1 = false;
+          inL2 = false;
+          l2IsKey = false;
+          l1OpenPos = -1;
+          resetL1Containers();
+          l1LastNonWsCode = 0;
+          if (containerStack.length > 0) {
+            phase = l1IsKey ? JSON_PHASE_AFTER_KEY : JSON_PHASE_AFTER_VALUE;
           }
+          l1IsKey = false;
+          lastNonWsCode = 34;
           pos += 1;
           continue;
         }
 
         if (inL2) {
-          // L2 문자열 내부에 원시 L2 제어문자('\n'/'\r'/'\t', 홀수 백슬래시)가 나타나면 미닫힘/비-L2 문자열로 간주하고 L1 깊이로 복구한다(#371 R2 Minor 1).
-          if (
+          if (ch === 34 /* '"' */) {
+            // L2 닫는 따옴표는 bs % 4 === 1 ('\"', '\\\\\"', ...); bs % 4 === 3 ('\\\"')은 L2 내부 이스케이프 따옴표
+            if (bs % 4 === 1) {
+              inL2 = false;
+              if (l1ContainerStack.length > 0) {
+                l1Phase = l2IsKey ? JSON_PHASE_AFTER_KEY : JSON_PHASE_AFTER_VALUE;
+              }
+              l2IsKey = false;
+              l1LastNonWsCode = 34;
+            }
+          } else if (
             bs % 2 === 1 &&
             (ch === 110 /* 'n' */ || ch === 114 /* 'r' */ || ch === 116 /* 't' */)
           ) {
+            // L2 문자열 내부에 원시 L2 제어문자('\n'/'\r'/'\t', 홀수 백슬래시)가 나타나면 미닫힘/비-L2 문자열로 간주하고 L1 깊이로 복구한다(#371 R2 Minor 1).
             inL2 = false;
-            l1ContainerDepth = 0;
+            l2IsKey = false;
+            resetL1Containers();
             l1LastNonWsCode = 0;
           }
           pos += 1;
           continue;
         }
 
-        // inL1 && !inL2: L1 내부 이스케이프 공백(\n, \r, \t)은 직전 구조 문자를 덮어쓰지 않고 건너뛴다.
-        if (bs === 1 && (ch === 110 /* 'n' */ || ch === 114 /* 'r' */ || ch === 116 /* 't' */)) {
-          pos += 1;
-          continue;
+        // inL1 && !inL2: L2 리터럴/숫자 진행 검사 후 L2 구조 공백(' ', '\t', 이스케이프 \n·\r·\t)을 건너뛴다.
+        const isL2Ws =
+          (bs === 0 && (ch === 32 /* ' ' */ || ch === 9 /* '\t' */)) ||
+          (bs === 1 && (ch === 110 /* 'n' */ || ch === 114 /* 'r' */ || ch === 116 /* 't' */));
+        const isL2Delim =
+          isL2Ws ||
+          (bs === 0 && (ch === 44 /* ',' */ || ch === 125 /* '}' */ || ch === 93 /* ']' */));
+
+        if (l1LiteralTarget.length > 0) {
+          if (l1LiteralIdx < l1LiteralTarget.length) {
+            if (bs === 0 && ch === l1LiteralTarget.charCodeAt(l1LiteralIdx)) {
+              l1LiteralIdx += 1;
+              l1LastNonWsCode = ch;
+              pos += 1;
+              continue;
+            }
+            resetL1Containers();
+          } else if (isL2Delim) {
+            l1LiteralTarget = '';
+            l1LiteralIdx = 0;
+            l1Phase = JSON_PHASE_AFTER_VALUE;
+          } else {
+            resetL1Containers();
+          }
+        } else if (l1InNumber) {
+          if (bs === 0 && isJsonNumberContCode(ch)) {
+            l1LastNonWsCode = ch;
+            pos += 1;
+            continue;
+          }
+          if (isL2Delim) {
+            l1InNumber = false;
+            l1Phase = JSON_PHASE_AFTER_VALUE;
+          } else {
+            resetL1Containers();
+          }
         }
-        if (bs === 0 && (ch === 32 /* ' ' */ || ch === 9 /* '\t' */)) {
+
+        if (isL2Ws) {
           pos += 1;
           continue;
         }
 
-        if (bs % 2 === 0) {
-          if (ch === 123 /* '{' */ || ch === 91 /* '[' */) {
-            if (l1ContainerDepth > 0 && l1LastNonWsCode === 123 /* '{' */) {
-              // 객체 여는 '{' 직후에 '{'/'['가 오면 유효 L2 JSON이 아니므로 L2 컨테이너 추적을 리셋한다.
-              l1ContainerDepth = 0;
-            } else if (
-              l1ContainerDepth > 0 ||
-              l1LastNonWsCode === 0 ||
-              l1LastNonWsCode === 61 /* '=' */
-            ) {
-              l1ContainerDepth += 1;
-            }
-            l1LastNonWsCode = ch;
-          } else if (ch === 125 /* '}' */ || ch === 93 /* ']' */) {
-            if (l1ContainerDepth > 0) {
-              l1ContainerDepth -= 1;
-            }
-            l1LastNonWsCode = ch;
-          } else if (ch === 58 /* ':' */) {
-            if (l1ContainerDepth > 0 && l1LastNonWsCode !== 34 /* '"' */) {
-              l1ContainerDepth = 0;
-            }
-            l1LastNonWsCode = ch;
-          } else if (ch === 44 /* ',' */) {
+        if (l1ContainerStack.length > 0) {
+          const l1Top = l1ContainerStack[l1ContainerStack.length - 1]!;
+          const l2ExpectsKey =
+            l1Top === 123 /* '{' */ &&
+            (l1Phase === JSON_PHASE_AFTER_OPEN || l1Phase === JSON_PHASE_AFTER_COMMA);
+          const l2ExpectsValue =
+            (l1Top === 123 /* '{' */ && l1Phase === JSON_PHASE_AFTER_COLON) ||
+            (l1Top === 91 /* '[' */ &&
+              (l1Phase === JSON_PHASE_AFTER_OPEN || l1Phase === JSON_PHASE_AFTER_COMMA));
+
+          if (ch === 34 /* '"' */) {
             if (
-              l1ContainerDepth > 0 &&
-              (l1LastNonWsCode === 123 /* '{' */ ||
-                l1LastNonWsCode === 91 /* '[' */ ||
-                l1LastNonWsCode === 58 /* ':' */ ||
-                l1LastNonWsCode === 44 /* ',' */)
+              bs === 1 &&
+              (l2ExpectsKey || l2ExpectsValue) &&
+              isValidL2ContainerJsonStringAt(text, pos, l2ExpectsKey, l1Top)
             ) {
-              l1ContainerDepth = 0;
+              inL2 = true;
+              l2IsKey = l2ExpectsKey;
+              l1LastNonWsCode = 34;
+              pos += 1;
+              continue;
             }
-            l1LastNonWsCode = ch;
+            resetL1Containers();
+            l1LastNonWsCode = 34;
+            pos += 1;
+            continue;
+          }
+          if (bs === 0) {
+            if (ch === 123 /* '{' */ || ch === 91 /* '[' */) {
+              if (l2ExpectsValue) {
+                l1ContainerStack.push(ch);
+                l1Phase = JSON_PHASE_AFTER_OPEN;
+                l1LastNonWsCode = ch;
+                pos += 1;
+                continue;
+              }
+              resetL1Containers();
+            } else if (ch === 125 /* '}' */) {
+              if (
+                l1Top === 123 /* '{' */ &&
+                (l1Phase === JSON_PHASE_AFTER_OPEN || l1Phase === JSON_PHASE_AFTER_VALUE)
+              ) {
+                l1ContainerStack.pop();
+                l1Phase = l1ContainerStack.length > 0 ? JSON_PHASE_AFTER_VALUE : JSON_PHASE_ROOT;
+              } else {
+                resetL1Containers();
+              }
+              l1LastNonWsCode = 125;
+              pos += 1;
+              continue;
+            } else if (ch === 93 /* ']' */) {
+              if (
+                l1Top === 91 /* '[' */ &&
+                (l1Phase === JSON_PHASE_AFTER_OPEN || l1Phase === JSON_PHASE_AFTER_VALUE)
+              ) {
+                l1ContainerStack.pop();
+                l1Phase = l1ContainerStack.length > 0 ? JSON_PHASE_AFTER_VALUE : JSON_PHASE_ROOT;
+              } else {
+                resetL1Containers();
+              }
+              l1LastNonWsCode = 93;
+              pos += 1;
+              continue;
+            } else if (ch === 58 /* ':' */) {
+              if (l1Top === 123 /* '{' */ && l1Phase === JSON_PHASE_AFTER_KEY) {
+                l1Phase = JSON_PHASE_AFTER_COLON;
+              } else {
+                resetL1Containers();
+              }
+              l1LastNonWsCode = 58;
+              pos += 1;
+              continue;
+            } else if (ch === 44 /* ',' */) {
+              if (l1Phase === JSON_PHASE_AFTER_VALUE) {
+                l1Phase = JSON_PHASE_AFTER_COMMA;
+              } else {
+                resetL1Containers();
+              }
+              l1LastNonWsCode = 44;
+              pos += 1;
+              continue;
+            } else if (l2ExpectsValue) {
+              if (ch === 116 /* 't' */) {
+                l1LiteralTarget = 'true';
+                l1LiteralIdx = 1;
+                l1LastNonWsCode = ch;
+                pos += 1;
+                continue;
+              }
+              if (ch === 102 /* 'f' */) {
+                l1LiteralTarget = 'false';
+                l1LiteralIdx = 1;
+                l1LastNonWsCode = ch;
+                pos += 1;
+                continue;
+              }
+              if (ch === 110 /* 'n' */) {
+                l1LiteralTarget = 'null';
+                l1LiteralIdx = 1;
+                l1LastNonWsCode = ch;
+                pos += 1;
+                continue;
+              }
+              if (ch === 45 /* '-' */ || (ch >= 48 && ch <= 57)) {
+                l1InNumber = true;
+                l1LastNonWsCode = ch;
+                pos += 1;
+                continue;
+              }
+              resetL1Containers();
+              l1LastNonWsCode = ch;
+              pos += 1;
+              continue;
+            } else {
+              resetL1Containers();
+              l1LastNonWsCode = ch;
+              pos += 1;
+              continue;
+            }
           } else {
-            if (
-              l1ContainerDepth > 0 &&
-              (l1LastNonWsCode === 123 /* '{' */ || !isJsonNonStringLiteralChar(ch))
-            ) {
-              l1ContainerDepth = 0;
-            }
-            l1LastNonWsCode = ch;
+            resetL1Containers();
+            l1LastNonWsCode = 92;
+            pos += 1;
+            continue;
           }
-        } else {
-          if (l1ContainerDepth > 0) {
-            l1ContainerDepth = 0;
-          }
-          l1LastNonWsCode = 92;
         }
+
+        if (
+          bs === 0 &&
+          (ch === 123 /* '{' */ || ch === 91 /* '[' */) &&
+          (l1LastNonWsCode === 0 || l1LastNonWsCode === 61 /* '=' */)
+        ) {
+          l1ContainerStack.push(ch);
+          l1Phase = JSON_PHASE_AFTER_OPEN;
+          l1LastNonWsCode = ch;
+          pos += 1;
+          continue;
+        }
+        if (ch === 34 /* '"' */) {
+          if (bs === 1 && pos - 1 === l1OpenPos + 1 && isValidL2RootJsonStringAt(text, pos)) {
+            inL2 = true;
+            l2IsKey = false;
+          }
+          l1LastNonWsCode = 34;
+          pos += 1;
+          continue;
+        }
+        l1LastNonWsCode = bs % 2 === 0 ? ch : 92;
         pos += 1;
         continue;
       }
@@ -585,9 +1008,10 @@ export class JsonDepthCursor {
             inL1 = true;
             inL2 = false;
             l1IsKey = expectsKey;
+            l2IsKey = false;
             l1OpenPos = pos;
             pendingBs = 0;
-            l1ContainerDepth = 0;
+            resetL1Containers();
             l1LastNonWsCode = 0;
             lastNonWsCode = 34;
             pos += 1;
@@ -698,16 +1122,26 @@ export class JsonDepthCursor {
         continue;
       }
       if (ch === 34 /* '"' */) {
+        const prevCh = pos > 0 ? text.charCodeAt(pos - 1) : 0;
+        const canStartInlineSerializedJson =
+          lastNonWsCode === 61 /* '=' */ ||
+          prevCh === 32 /* ' ' */ ||
+          prevCh === 9 /* '\t' */ ||
+          prevCh === 58 /* ':' */ ||
+          prevCh === 44 /* ',' */ ||
+          prevCh === 59 /* ';' */ ||
+          prevCh === 40 /* '(' */;
         if (
           (wasLineStart && isValidRootJsonStringAt(text, pos)) ||
-          (lastNonWsCode === 61 /* '=' */ && isSerializedJsonAfterEquals(text, pos))
+          (canStartInlineSerializedJson && isSerializedJsonAfterEquals(text, pos))
         ) {
           inL1 = true;
           inL2 = false;
           l1IsKey = false;
+          l2IsKey = false;
           l1OpenPos = pos;
           pendingBs = 0;
-          l1ContainerDepth = 0;
+          resetL1Containers();
           l1LastNonWsCode = 0;
         }
         lastNonWsCode = 34;
@@ -722,9 +1156,13 @@ export class JsonDepthCursor {
     this.inL1 = inL1;
     this.inL2 = inL2;
     this.l1IsKey = l1IsKey;
+    this.l2IsKey = l2IsKey;
     this.l1OpenPos = l1OpenPos;
     this.pendingBs = pendingBs;
-    this.l1ContainerDepth = l1ContainerDepth;
+    this.l1Phase = l1Phase;
+    this.l1LiteralTarget = l1LiteralTarget;
+    this.l1LiteralIdx = l1LiteralIdx;
+    this.l1InNumber = l1InNumber;
     this.l1LastNonWsCode = l1LastNonWsCode;
     this.phase = phase;
     this.literalTarget = literalTarget;

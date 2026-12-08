@@ -1037,8 +1037,25 @@ function scanQuotedValueAtDepth(
       return { kind: 'empty', end: pos };
     }
     if (jsonDepth >= 1) {
-      // JSON 문자열 내부의 비이스케이프 '"'는 여는 값이 아니라 닫는 경계
-      return null;
+      // JSON 문자열 내부의 비이스케이프 '"'가 닫는 경계(':', ',', '}', ']', 개행, EOF)면 보존하되,
+      // 비경계 토큰 문자가 바로 이어지는 비-JSON 오판 문맥에서는 Fail-Closed로 depth=0 인용 값 스캔으로 폴백한다(#371 R4).
+      let j = pos + 1;
+      while (j < len && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) {
+        j += 1;
+      }
+      if (j >= len) return null;
+      const next = text.charCodeAt(j);
+      if (
+        next === 58 /* ':' */ ||
+        next === 44 /* ',' */ ||
+        next === 125 /* '}' */ ||
+        next === 93 /* ']' */ ||
+        next === 10 /* '\n' */ ||
+        next === 13 /* '\r' */
+      ) {
+        return null;
+      }
+      return { kind: 'quoted', end: scanDoubleQuotedBodyAtDepth(text, pos + 1, 0) };
     }
     // `":` 같은 JSON 키 닫는 경계 거부
     let j = pos + 1;
@@ -1071,7 +1088,33 @@ function scanQuotedValueAtDepth(
         if (ESCAPED_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) {
           return { kind: 'empty', end: pos };
         }
-        return null;
+        // L2 닫는 경계('"', ':', ',', '}', ']', 개행/이스케이프 개행, EOF)는 보존하고,
+        // 비경계 일반 토큰 문자가 바로 이어지는 비-L2 오판 문맥만 Fail-Closed로 depth=1 인용 값 스캔으로 폴백한다(#371 R4).
+        let j = bsEnd + 1;
+        while (j < len && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) {
+          j += 1;
+        }
+        if (j >= len) return null;
+        const next = text.charCodeAt(j);
+        if (
+          next === 34 /* '"' */ ||
+          next === 58 /* ':' */ ||
+          next === 44 /* ',' */ ||
+          next === 125 /* '}' */ ||
+          next === 93 /* ']' */ ||
+          next === 10 /* '\n' */ ||
+          next === 13 /* '\r' */
+        ) {
+          return null;
+        }
+        if (next === 92 /* '\\' */) {
+          if (j + 1 >= len) return null;
+          const esc = text.charCodeAt(j + 1);
+          if (esc === 110 /* 'n' */ || esc === 114 /* 'r' */ || esc === 116 /* 't' */) {
+            return null;
+          }
+        }
+        return { kind: 'quoted', end: scanDoubleQuotedBodyAtDepth(text, bsEnd + 1, 1) };
       }
       if (jsonDepth === 0) {
         ESCAPED_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = pos;
