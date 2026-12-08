@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { BookOpen, Check, Copy, Download, Layers, Search } from 'lucide-react';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Empty, Panel } from '../components/ui';
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { AlertsHelpPanel } from '../components/AlertsHelpPanel';
@@ -346,7 +346,8 @@ function buildDisplayItems(events: WorkspaceEvent[], groupInfo: boolean): Displa
  * 개별·일괄 읽음 확인 및 동일 요청 ID 정확 일치 추적, 하단 3카드 진단·감사·로컬 백업 허브를 제공한다.
  */
 export function Alerts() {
-  const { state, act, status, server, serverNow, realtime, connection, paperRisk, available, busy } = useWorkbench();
+  const { state, act, status, server, realtime, connection, paperRisk, available, busy } = useWorkbench();
+  const serverNow = useServerNow();
   const location = useLocation();
   const [params, setParams] = useSearchParams();
   const helpPanelId = useId();

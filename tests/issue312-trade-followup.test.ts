@@ -1242,6 +1242,8 @@ test('이슈 #373: 인플라이트 요청 강제 중단으로 socket close 후 r
 
       await waitWithTimeout(Promise.all([serverSocketClosed, serverResClosed]), '서버 소켓·응답 close 완료');
       await new Promise<void>(resolve => setImmediate(resolve));
+      // Node 24(`engines.node >=24.0.0 <25`)의 내부 `ServerResponse` 지연 `emitCloseNT` 리스너 순서 전제로
+      // `socket:close` → `res:close` 역순 발화가 실제 재현됐는지 고정 검증한다(차기 Node 메이저 업그레이드 시 재확인 대상).
       assert.deepEqual(closeOrder, ['socket:close', 'res:close']);
       assert.ok(capturedServerSocket !== null);
       const closedSocket: Socket = capturedServerSocket;
@@ -1251,18 +1253,21 @@ test('이슈 #373: 인플라이트 요청 강제 중단으로 socket close 후 r
       await new Promise<void>(resolve => setImmediate(resolve));
 
       // 정상 유휴 keep-alive 소켓도 동시에 열어 즉시 정리 동작이 유지되는지 함께 확인한다.
-      const idleStatus = await new Promise<number | undefined>((resolve, reject) => {
-        const req = httpRequest(
-          `http://127.0.0.1:${port}/api/state`,
-          { method: 'GET', agent: idleAgent, headers: { Connection: 'keep-alive' } },
-          res => {
-            res.resume();
-            res.on('end', () => resolve(res.statusCode));
-          },
-        );
-        req.on('error', reject);
-        req.end();
-      });
+      const idleStatus = await waitWithTimeout(
+        new Promise<number | undefined>((resolve, reject) => {
+          const req = httpRequest(
+            `http://127.0.0.1:${port}/api/state`,
+            { method: 'GET', agent: idleAgent, headers: { Connection: 'keep-alive' } },
+            res => {
+              res.resume();
+              res.on('end', () => resolve(res.statusCode));
+            },
+          );
+          req.on('error', reject);
+          req.end();
+        }),
+        '유휴 keep-alive GET /api/state 응답',
+      );
       assert.equal(idleStatus, 200);
 
       let destroyCallsDuringClose = 0;
@@ -1273,7 +1278,10 @@ test('이슈 #373: 인플라이트 요청 강제 중단으로 socket close 후 r
       }) as typeof closedSocket.destroy;
 
       const t0 = Date.now();
-      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+      await waitWithTimeout(
+        new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve()))),
+        'server.close 완료',
+      );
       const elapsedMs = Date.now() - t0;
 
       assert.equal(
@@ -1344,16 +1352,23 @@ test('이슈 #373: 인플라이트 요청 강제 중단으로 socket close 후 r
         });
       });
 
+      const closeOrder: string[] = [];
       let abortedServerSocket: Socket | null = null;
       const socketClosed = new Promise<void>(resolve => {
         server.once('connection', sock => {
           abortedServerSocket = sock;
-          sock.once('close', () => resolve());
+          sock.once('close', () => {
+            closeOrder.push('socket:close');
+            resolve();
+          });
         });
       });
       const resClosed = new Promise<void>(resolve => {
         server.once('request', (_req, res) => {
-          res.once('close', () => resolve());
+          res.once('close', () => {
+            closeOrder.push('res:close');
+            resolve();
+          });
         });
       });
 
@@ -1371,11 +1386,16 @@ test('이슈 #373: 인플라이트 요청 강제 중단으로 socket close 후 r
       await waitWithTimeout(abortEnteredPromise, '1차 중단용 요청 진입');
       abortedReq.destroy();
       await waitWithTimeout(Promise.all([socketClosed, resClosed]), '1차 중단 소켓·응답 close');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      // 상단 `server.close` 경로와 대칭으로 Node 24 `emitCloseNT` 역순 발화(`socket:close` → `res:close`)를 확인한다.
+      assert.deepEqual(closeOrder, ['socket:close', 'res:close']);
+      assert.ok(abortedServerSocket !== null);
+      const closedAbortedSocket: Socket = abortedServerSocket;
+      assert.equal(closedAbortedSocket.destroyed, true);
+
       releaseAbortGate();
       await new Promise<void>(resolve => setImmediate(resolve));
 
-      assert.ok(abortedServerSocket !== null);
-      const closedAbortedSocket: Socket = abortedServerSocket;
       let destroyCallsDuringStop = 0;
       const origDestroy = closedAbortedSocket.destroy.bind(closedAbortedSocket);
       closedAbortedSocket.destroy = ((...args: Parameters<typeof origDestroy>) => {
@@ -1384,18 +1404,21 @@ test('이슈 #373: 인플라이트 요청 강제 중단으로 socket close 후 r
       }) as typeof closedAbortedSocket.destroy;
 
       // 동일 keep-alive 소켓에서 1차 완료(GET /api/state) 후 2차 인플라이트(POST /api/kis/orderbook) 진입
-      const firstStatus = await new Promise<number | undefined>((resolve, reject) => {
-        const req = httpRequest(
-          `http://127.0.0.1:${port}/api/state`,
-          { method: 'GET', agent: keepAliveAgent, headers: { Connection: 'keep-alive' } },
-          res => {
-            res.resume();
-            res.on('end', () => resolve(res.statusCode));
-          },
-        );
-        req.on('error', reject);
-        req.end();
-      });
+      const firstStatus = await waitWithTimeout(
+        new Promise<number | undefined>((resolve, reject) => {
+          const req = httpRequest(
+            `http://127.0.0.1:${port}/api/state`,
+            { method: 'GET', agent: keepAliveAgent, headers: { Connection: 'keep-alive' } },
+            res => {
+              res.resume();
+              res.on('end', () => resolve(res.statusCode));
+            },
+          );
+          req.on('error', reject);
+          req.end();
+        }),
+        '1차 keep-alive GET /api/state 응답',
+      );
       assert.equal(firstStatus, 200);
 
       const secondReq = httpRequest(

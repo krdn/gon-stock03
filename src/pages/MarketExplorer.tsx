@@ -17,7 +17,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Badge, Change, Empty, Panel } from '../components/ui';
 import { MarketHelpPanel } from '../components/MarketHelpPanel';
 import { WatchlistHelpPanel } from '../components/WatchlistHelpPanel';
@@ -132,7 +132,8 @@ function CopyStockCode({ code }: { code: string }) {
  * 하단 관제 HUD·주의/섹터 레이더·마스터/시세 진단 허브·로컬 진단 스냅샷 백업을 제공한다.
  */
 export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
-  const { state, act, busy, available, server, status, connection, paperRisk, serverNow } = useWorkbench();
+  const { state, act, busy, available, server, status, connection, paperRisk } = useWorkbench();
+  const serverNow = useServerNow();
   const serverConfirmed = Boolean(server);
   const watchlist = useMemo(() => (server ? state.watchlist : []), [state.watchlist, server?.instanceId]);
   const [data, setData] = useState<MasterDataSnapshot>({ instruments: [], removed: [], sources: [] });

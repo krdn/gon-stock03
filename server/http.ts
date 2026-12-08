@@ -1387,6 +1387,7 @@ export function makeServer(
    * 연결 소켓별 현재 처리 중인 HTTP 요청 수(`0` = 유휴 keep-alive, `>= 1` = 활성 요청 진행 중).
    * 종료 시 유휴 keep-alive 소켓은 즉시 정리해 `server.close` 지연을 막고,
    * 진행 중인 활성 요청 소켓은 응답 `close` 직후까지 보호한다.
+   * 클라이언트 조기 종료 시 `socket` `'close'` → `res` `'close'` 역순 발화에서도 이미 제거·파괴된 소켓은 재삽입하지 않는다.
    */
   const sockets = new Map<import('node:net').Socket, number>();
   server.on('connection', socket => {
@@ -1401,7 +1402,10 @@ export function makeServer(
       return;
     }
     const active = sockets.get(socket);
+    // `connection`을 거치지 않은 수동 `emit('request')`나 이미 `socket` `'close'`로 제거된 소켓은 재삽입하지 않는다.
     if (active === undefined) return;
+    // 선행 `request` 리스너(`createServer`)에서 동기 종료되었거나 소켓 조기 종료 직후 이미 닫힌 응답은
+    // `res` `'close'`가 재발화하지 않으므로 활성 카운트를 증가시키지 않는다.
     if (res.closed) {
       if (active <= 0 && !server.listening) socket.destroy();
       return;
