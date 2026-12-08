@@ -9,9 +9,14 @@ import {
   KRX_HISTORICAL_MIN_YEAR,
 } from '../../shared/krx-calendar.ts';
 import {
+  assertCorporateActionSymbolCode,
+  assertStrictIsoCalendarDate,
   checkCorporateActionKrxTradingDay,
+  compareAsciiLex,
   containsForbiddenSecretPattern,
   deriveDeterministicCorporateActionEventId,
+  isCorporateActionLedgerStatus,
+  normalizeToIsoDate,
   resolveActiveCorporateActionEvents,
   validateCorporateActionRuleVersion,
   type CorporateActionEventRecord,
@@ -20,6 +25,7 @@ import {
 } from '../../shared/quant/corporate-actions.ts';
 import {
   EX_USAGE,
+  MAX_CROSS_CHECK_TOLERANCE,
   MAX_EVENTS_JSON_FILE_BYTES,
   MAX_EVENTS_PER_FILE,
   SYNC_CROSS_CHECK_RULE_VERSION,
@@ -68,10 +74,51 @@ const ALLOWED_EVENTS_FILE_EVENT_KEYS: ReadonlySet<string> = new Set([
   'supersedes_event_id',
 ]);
 
+const ALLOWED_COVERAGE_ROOT_KEYS: ReadonlySet<string> = new Set(['symbols']);
+const ALLOWED_COVERAGE_SYMBOL_KEYS: ReadonlySet<string> = new Set([
+  'code',
+  'fromDate',
+  'from_date',
+  'toDate',
+  'to_date',
+]);
+
+const ALLOWED_CROSS_CHECK_KEYS: ReadonlySet<string> = new Set([
+  'asOf',
+  'as_of',
+  'tolerance',
+  'symbols',
+]);
+const ALLOWED_CROSS_CHECK_SYMBOL_KEYS: ReadonlySet<string> = new Set(['code', 'observations']);
+const ALLOWED_CROSS_CHECK_OBS_KEYS: ReadonlySet<string> = new Set([
+  'date',
+  'rawClose',
+  'raw_close',
+  'adjustedClose',
+  'adjusted_close',
+]);
+
+const MAX_CROSS_CHECK_OBSERVATIONS_PER_SYMBOL = 5_000;
+const MAX_SAFE_KEY_LABEL_LEN = 48;
+
 function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function formatSafeKeyLabel(key: string): string {
+  if (containsForbiddenSecretPattern(key)) {
+    return '[redacted]';
+  }
+  const escaped = key.replace(/[\u0000-\u001f\u007f-\u009f]/g, (ch) => {
+    const hex = ch.charCodeAt(0).toString(16).padStart(2, '0');
+    return `\\x${hex}`;
+  });
+  if (escaped.length > MAX_SAFE_KEY_LABEL_LEN) {
+    return `${escaped.slice(0, MAX_SAFE_KEY_LABEL_LEN)}...(truncated,${key.length}chars)`;
+  }
+  return escaped;
 }
 
 function assertAllowedEventsFileKeys(
@@ -81,7 +128,7 @@ function assertAllowedEventsFileKeys(
 ): void {
   for (const key of Object.getOwnPropertyNames(obj)) {
     if (!allowedKeys.has(key)) {
-      const safeKeyLabel = containsForbiddenSecretPattern(key) ? '[redacted]' : key;
+      const safeKeyLabel = formatSafeKeyLabel(key);
       throw new SyncDailyCliError(
         'INVALID_EVENTS_FILE',
         `${ctx}에 허용되지 않은 키('${safeKeyLabel}')가 포함되어 있습니다.`,
@@ -200,7 +247,6 @@ export async function loadIndependentCorporateActionEvents(
   }
   const root = parsed;
   assertAllowedEventsFileKeys(root, ALLOWED_EVENTS_FILE_ROOT_KEYS, 'events-file');
-  pickDualField(root, 'crossCheck', 'cross_check', 'events-file');
   const ruleVerDual = pickDualField(root, 'ruleVersion', 'rule_version', 'events-file');
   let topRuleVersion = SYNC_CROSS_CHECK_RULE_VERSION;
   if (ruleVerDual.present && ruleVerDual.value !== undefined) {
@@ -212,6 +258,195 @@ export async function loadIndependentCorporateActionEvents(
         'events-file 최상위 ruleVersion 형식이 올바르지 않습니다.',
         EX_USAGE,
       );
+    }
+  }
+
+  // `status` 호환 키 엄격 검증: 오타·비문자열 차단 + 폐기 초안('rejected') 교차검증 투입 Fail-Closed 차단
+  if (Object.hasOwn(root, 'status') && root.status !== undefined) {
+    if (!isCorporateActionLedgerStatus(root.status)) {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        "events-file.status는 허용된 원장 상태('draft', 'verified')여야 합니다.",
+        EX_USAGE,
+      );
+    }
+    if (root.status === 'rejected') {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        "events-file.status가 'rejected'(폐기 초안)인 파일은 교차검증에 사용할 수 없습니다.",
+        EX_USAGE,
+      );
+    }
+  }
+
+  // `coverage` 호환 키 엄격 검증(`parseStrictCorporateActionImportPayload` 계약 1:1 정합)
+  if (Object.hasOwn(root, 'coverage') && root.coverage !== undefined) {
+    const covCtx = 'events-file.coverage';
+    if (!isPlainJsonObject(root.coverage)) {
+      throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${covCtx}는 JSON 객체여야 합니다.`, EX_USAGE);
+    }
+    assertAllowedEventsFileKeys(root.coverage, ALLOWED_COVERAGE_ROOT_KEYS, covCtx);
+    const rawSyms = root.coverage.symbols;
+    if (!Array.isArray(rawSyms)) {
+      throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${covCtx}.symbols는 배열이어야 합니다.`, EX_USAGE);
+    }
+    const seenCovCodes = new Set<string>();
+    for (let i = 0; i < rawSyms.length; i += 1) {
+      const s = rawSyms[i];
+      const sCtx = `${covCtx}.symbols[${i}]`;
+      if (!isPlainJsonObject(s)) {
+        throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${sCtx}는 JSON 객체여야 합니다.`, EX_USAGE);
+      }
+      assertAllowedEventsFileKeys(s, ALLOWED_COVERAGE_SYMBOL_KEYS, sCtx);
+      const fromDual = pickDualField(s, 'fromDate', 'from_date', sCtx);
+      const toDual = pickDualField(s, 'toDate', 'to_date', sCtx);
+      let symCode: string;
+      let fromDate: string;
+      let toDate: string;
+      try {
+        symCode = assertCorporateActionSymbolCode(s.code, `${sCtx}.code`);
+        fromDate = assertStrictIsoCalendarDate(fromDual.value, `${sCtx}.fromDate`);
+        toDate = assertStrictIsoCalendarDate(toDual.value, `${sCtx}.toDate`);
+      } catch (err) {
+        throw new SyncDailyCliError(
+          'INVALID_EVENTS_FILE',
+          err instanceof Error ? err.message : `${sCtx} 형식이 올바르지 않습니다.`,
+          EX_USAGE,
+        );
+      }
+      if (compareAsciiLex(fromDate, toDate) > 0) {
+        throw new SyncDailyCliError(
+          'INVALID_EVENTS_FILE',
+          `${sCtx}: fromDate(${fromDate})는 toDate(${toDate}) 이전이거나 같아야 합니다.`,
+          EX_USAGE,
+        );
+      }
+      if (seenCovCodes.has(symCode)) {
+        throw new SyncDailyCliError(
+          'INVALID_EVENTS_FILE',
+          `${sCtx}: 중복된 종목 커버리지('${symCode}')입니다.`,
+          EX_USAGE,
+        );
+      }
+      seenCovCodes.add(symCode);
+    }
+  }
+
+  // `crossCheck` / `cross_check` 호환 키 엄격 검증(`parseStrictCorporateActionImportPayload` 계약 1:1 정합)
+  const crossDual = pickDualField(root, 'crossCheck', 'cross_check', 'events-file');
+  if (crossDual.present && crossDual.value !== undefined) {
+    const rawCc = crossDual.value;
+    const ccCtx = 'events-file.crossCheck';
+    if (!isPlainJsonObject(rawCc)) {
+      throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${ccCtx}는 JSON 객체여야 합니다.`, EX_USAGE);
+    }
+    assertAllowedEventsFileKeys(rawCc, ALLOWED_CROSS_CHECK_KEYS, ccCtx);
+    const asOfDual = pickDualField(rawCc, 'asOf', 'as_of', ccCtx);
+    if (typeof asOfDual.value !== 'string') {
+      throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${ccCtx}.asOf는 문자열이어야 합니다.`, EX_USAGE);
+    }
+    let asOfIso: string;
+    try {
+      asOfIso = normalizeToIsoDate(asOfDual.value, `${ccCtx}.asOf`);
+    } catch (err) {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        err instanceof Error ? err.message : `${ccCtx}.asOf 형식이 올바르지 않습니다.`,
+        EX_USAGE,
+      );
+    }
+    if (Object.hasOwn(rawCc, 'tolerance') && rawCc.tolerance !== undefined) {
+      if (
+        typeof rawCc.tolerance !== 'number' ||
+        !Number.isFinite(rawCc.tolerance) ||
+        rawCc.tolerance <= 0 ||
+        rawCc.tolerance > MAX_CROSS_CHECK_TOLERANCE
+      ) {
+        throw new SyncDailyCliError(
+          'INVALID_EVENTS_FILE',
+          `${ccCtx}.tolerance는 (0, ${MAX_CROSS_CHECK_TOLERANCE}] 범위의 양수여야 합니다.`,
+          EX_USAGE,
+        );
+      }
+    }
+    if (!Array.isArray(rawCc.symbols) || rawCc.symbols.length === 0) {
+      throw new SyncDailyCliError(
+        'INVALID_EVENTS_FILE',
+        `${ccCtx}.symbols는 최소 1개 이상의 종목 배열이어야 합니다.`,
+        EX_USAGE,
+      );
+    }
+    for (let i = 0; i < rawCc.symbols.length; i += 1) {
+      const sym = rawCc.symbols[i];
+      const symCtx = `${ccCtx}.symbols[${i}]`;
+      if (!isPlainJsonObject(sym)) {
+        throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${symCtx}는 JSON 객체여야 합니다.`, EX_USAGE);
+      }
+      assertAllowedEventsFileKeys(sym, ALLOWED_CROSS_CHECK_SYMBOL_KEYS, symCtx);
+      try {
+        assertCorporateActionSymbolCode(sym.code, `${symCtx}.code`);
+      } catch (err) {
+        throw new SyncDailyCliError(
+          'INVALID_EVENTS_FILE',
+          err instanceof Error ? err.message : `${symCtx}.code 형식이 올바르지 않습니다.`,
+          EX_USAGE,
+        );
+      }
+      if (
+        !Array.isArray(sym.observations) ||
+        sym.observations.length === 0 ||
+        sym.observations.length > MAX_CROSS_CHECK_OBSERVATIONS_PER_SYMBOL
+      ) {
+        throw new SyncDailyCliError(
+          'INVALID_EVENTS_FILE',
+          `${symCtx}.observations는 1~${MAX_CROSS_CHECK_OBSERVATIONS_PER_SYMBOL}개 범위의 배열이어야 합니다.`,
+          EX_USAGE,
+        );
+      }
+      for (let obsIdx = 0; obsIdx < sym.observations.length; obsIdx += 1) {
+        const obsItem = sym.observations[obsIdx];
+        const obsCtx = `${symCtx}.observations[${obsIdx}]`;
+        if (!isPlainJsonObject(obsItem)) {
+          throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${obsCtx}는 JSON 객체여야 합니다.`, EX_USAGE);
+        }
+        assertAllowedEventsFileKeys(obsItem, ALLOWED_CROSS_CHECK_OBS_KEYS, obsCtx);
+        const rawCloseDual = pickDualField(obsItem, 'rawClose', 'raw_close', obsCtx);
+        const adjCloseDual = pickDualField(obsItem, 'adjustedClose', 'adjusted_close', obsCtx);
+        if (typeof obsItem.date !== 'string') {
+          throw new SyncDailyCliError('INVALID_EVENTS_FILE', `${obsCtx}.date는 문자열이어야 합니다.`, EX_USAGE);
+        }
+        let obsDate: string;
+        try {
+          obsDate = normalizeToIsoDate(obsItem.date, `${obsCtx}.date`);
+        } catch (err) {
+          throw new SyncDailyCliError(
+            'INVALID_EVENTS_FILE',
+            err instanceof Error ? err.message : `${obsCtx}.date 형식이 올바르지 않습니다.`,
+            EX_USAGE,
+          );
+        }
+        if (compareAsciiLex(obsDate, asOfIso) > 0) {
+          throw new SyncDailyCliError(
+            'INVALID_EVENTS_FILE',
+            `${obsCtx}.date(${obsDate})는 ${ccCtx}.asOf(${asOfIso}) 이전이거나 같아야 합니다.`,
+            EX_USAGE,
+          );
+        }
+        if (
+          typeof rawCloseDual.value !== 'number' ||
+          !Number.isFinite(rawCloseDual.value) ||
+          rawCloseDual.value <= 0 ||
+          typeof adjCloseDual.value !== 'number' ||
+          !Number.isFinite(adjCloseDual.value) ||
+          adjCloseDual.value <= 0
+        ) {
+          throw new SyncDailyCliError(
+            'INVALID_EVENTS_FILE',
+            `${obsCtx}: rawClose 및 adjustedClose는 양의 유한 실수여야 합니다.`,
+            EX_USAGE,
+          );
+        }
+      }
     }
   }
 

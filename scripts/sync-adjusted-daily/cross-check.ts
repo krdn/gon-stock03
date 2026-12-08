@@ -26,6 +26,7 @@ import {
   type CrossCheckDailyBarsInput,
   type CrossCheckDailyBarsSeriesInput,
   type ExportedCrossCheckPayload,
+  type SyncDailyCrossCheckFailureReason,
   type SyncDailyCrossCheckReport,
   type SyncDailySymbolCrossCheckSummary,
 } from './types.ts';
@@ -72,7 +73,9 @@ export function crossCheckDailyBars(input: CrossCheckDailyBarsInput): SyncDailyC
     }
   }
 
-  const sortedSeries = [...input.series].sort((a, b) => compareAsciiLex(a.code, b.code));
+  const sortedSeries = [...input.series].sort((a, b) =>
+    compareAsciiLex(a.code.trim().toUpperCase(), b.code.trim().toUpperCase()),
+  );
   const symbolSummaries: SyncDailySymbolCrossCheckSummary[] = [];
   const mismatchCandidates: CorporateActionMismatchCandidate[] = [];
   let totalCheckedDays = 0;
@@ -231,6 +234,13 @@ export function crossCheckDailyBars(input: CrossCheckDailyBarsInput): SyncDailyC
     totalUnmatchedDates === 0 &&
     symbolSummaries.every((s) => s.passed);
 
+  const hasAnyMismatchOrUnmatched = totalMismatchDays > 0 || totalUnmatchedDates > 0;
+  const failureReason: SyncDailyCrossCheckFailureReason | null = passed
+    ? null
+    : hasAnyMismatchOrUnmatched
+      ? 'PRICE_OR_DATE_MISMATCH'
+      : 'EMPTY_SERIES';
+
   return {
     ruleVersion: SYNC_CROSS_CHECK_RULE_VERSION,
     asOf: asOfIso,
@@ -243,7 +253,7 @@ export function crossCheckDailyBars(input: CrossCheckDailyBarsInput): SyncDailyC
     totalMismatchDays,
     totalUnmatchedDates,
     skippedIncompleteSymbols: [],
-    failureReason: passed ? null : 'PRICE_OR_DATE_MISMATCH',
+    failureReason,
     symbolSummaries,
     mismatchCandidates,
   };
@@ -256,7 +266,9 @@ export function buildExportedCrossCheckPayload(
   series: readonly CrossCheckDailyBarsSeriesInput[],
 ): ExportedCrossCheckPayload {
   const asOfIso = normalizeCrossCheckDate(asOf, 'asOf');
-  const sortedSeries = [...series].sort((a, b) => compareAsciiLex(a.code, b.code));
+  const sortedSeries = [...series].sort((a, b) =>
+    compareAsciiLex(a.code.trim().toUpperCase(), b.code.trim().toUpperCase()),
+  );
   const symbols: ExportedCrossCheckPayload['symbols'] = [];
 
   for (const entry of sortedSeries) {

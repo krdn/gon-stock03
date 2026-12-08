@@ -91,7 +91,7 @@ export const ADJUSTED_SYNC_DRY_RUN_NOTE =
 
 /** CLI `--help` / `-h` 사용법 안내 문구. */
 export const SYNC_ADJUSTED_DAILY_HELP_TEXT = [
-  '장기 수정주가·원주가 일봉 수집 및 교차검증 오케스트레이터 CLI (KRX 2022~2026 다년 검증)',
+  '장기 수정주가·원주가 일봉 수집 및 교차검증 오케스트레이터 CLI (KRX 2022~2027 다년 검증)',
   '',
   '사용법:',
   '  node --no-warnings scripts/sync-adjusted-daily.ts [옵션]',
@@ -106,7 +106,7 @@ export const SYNC_ADJUSTED_DAILY_HELP_TEXT = [
   `  --cross-check-tolerance <num>     --adjustment both 교차검증 허용 상대오차 (기본: ${DEFAULT_CROSS_CHECK_TOLERANCE}, 범위 (0, ${MAX_CROSS_CHECK_TOLERANCE}])`,
   '  --cross-check-out <path>          --adjustment both 교차검증 관측치 JSON 저장 경로 (<cwd>/.local 하위 .json, --dry-run 시 미기록)',
   `  --years <4..5>                    --from 미지정 시 수집 연수 (기본: ${DEFAULT_YEARS}, 표준 4~5년 / --allow-short 시 1~5년; 3년은 ~730거래일로 --allow-short 필요)`,
-  '  --from <YYYYMMDD>                 수집 시작일 (선택, 2022~2026 커버 범위)',
+  '  --from <YYYYMMDD>                 수집 시작일 (선택, 2022~2027 커버 범위)',
   '  --to <YYYYMMDD>                   수집 종료일 (선택, 기본: 15:45 KST 이전 직전 거래일 / 이후 당일 또는 최근 거래일)',
   `  --kis-lock-path <path>            내부 KIS 동기화 락 경로 (기본: ${DEFAULT_KIS_LOCK_PATH}, OS flock 파일과 분리된 .lock 전용)`,
   '  --autopilot-lock-path <path>      연구 자동화 상호 배제 락 경로 (기본: <cwd>/.local/research-autopilot.lock, .lock 전용)',
@@ -213,11 +213,12 @@ export interface SyncDailyIncompleteCollectionSymbol {
   missingAdjustments: SingleDailyAdjustment[];
 }
 
-/** 교차검증 미통과 구조화 사유(수집 실패와 정상 데이터 간 불일치를 명확히 구분). */
+/** 교차검증 미통과 구조화 사유(수집 실패·빈 시계열·정상 데이터 간 불일치를 명확히 구분). */
 export type SyncDailyCrossCheckFailureReason =
   | 'COLLECTION_INCOMPLETE'
   | 'PRICE_OR_DATE_MISMATCH'
-  | 'BOTH';
+  | 'BOTH'
+  | 'EMPTY_SERIES';
 
 /** 동반 수집 읽기 전용 교차검증 리포트(순환 유도 0건 · 원장 자동 수정 금지). */
 export interface SyncDailyCrossCheckReport extends Omit<CorporateActionCrossCheckReport, 'symbolSummaries'> {
