@@ -946,8 +946,8 @@ export interface RollbackSchemaCompatibilityOptions {
 }
 
 /**
- * `workspace.sqlite` 스키마는 100% 불변인 상태에서 `research.sqlite`만 `absent -> created`로
- * 최초 지연 생성된 전환인지 판별한다.
+ * `workspace.sqlite` 스키마(`workspaceUserVersion`·`workspaceSchemaVersion`·`workspaceSchemaHash`)는
+ * 100% 불변인 상태에서 `research.sqlite`만 `absent -> created`로 최초 지연 생성된 전환인지 판별한다.
  */
 export function isResearchLazyCreatedTransition(
   pre: SqliteSchemaBaseline,
@@ -955,6 +955,9 @@ export function isResearchLazyCreatedTransition(
 ): boolean {
   return (
     current.schemaHash !== pre.schemaHash &&
+    current.workspaceUserVersion === pre.workspaceUserVersion &&
+    (pre.workspaceSchemaVersion === undefined ||
+      current.workspaceSchemaVersion === pre.workspaceSchemaVersion) &&
     pre.workspaceSchemaHash !== undefined &&
     current.workspaceSchemaHash === pre.workspaceSchemaHash &&
     pre.researchUserVersion === null &&
@@ -1765,9 +1768,11 @@ store.close();
  * 지정된 릴리스 디렉터리 자체의 `server/research/research-store.ts`를 격리 임시 디렉터리에서 초기화해
  * 해당 릴리스의 표준 초기 `research.sqlite` 스키마 시그니처를 측정한다.
  * - `assertNoSymlinkInChain`으로 중간 디렉터리·모듈 파일 심볼릭 링크를 즉시 거부한다.
- * - `cwd: releaseDir` 및 최소 화이트리스트 환경(`PATH`, `HOME`, `TZ`, `LANG` — `NODE_OPTIONS`·시크릿·DB 경로 제외)으로
- *   서브프로세스를 격리 실행하며, 경로 인자는 코드 보간 대신 `process.argv`로 전달한다.
- * - 측정 불가·오류 시 `null`을 반환하여 상위 호출자가 Fail-Closed 판정하도록 한다.
+ * - `cwd: releaseDir` 및 최소 화이트리스트 환경(`PATH`, `HOME`, 격리 `TMPDIR`, `TSX_DISABLE_CACHE=1`, `TZ`, `LANG`
+ *   — `NODE_OPTIONS`·시크릿·DB 경로 제외)으로 서브프로세스를 격리 실행하며,
+ *   자식 `tsx`가 전역 `/tmp/tsx-<uid>`에 쓰기 시도하지 않도록 막는다.
+ * - 경로 인자는 코드 보간 대신 `process.argv`로 전달한다.
+ * - 임시 디렉터리 생성/권한 설정을 포함한 모든 측정 불가·오류 시 `null`을 반환하여 상위 호출자가 Fail-Closed 판정하도록 한다.
  */
 export function probeReleaseInitialResearchSchema(
   releaseDir: string,
@@ -1788,15 +1793,18 @@ export function probeReleaseInitialResearchSchema(
     return null;
   }
 
-  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-rel-research-schema-'));
-  chmodSync(tmpDir, 0o700);
+  let tmpDir: string | null = null;
   try {
+    tmpDir = mkdtempSync(join(tmpdir(), 'gon-rel-research-schema-'));
+    chmodSync(tmpDir, 0o700);
     const resPath = join(tmpDir, RESEARCH_DB_FILENAME);
     const wsPath = join(tmpDir, WORKSPACE_DB_FILENAME);
     const moduleUrl = pathToFileURL(storeModulePath).href;
     const cleanProbeEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: process.env.HOME ?? homedir(),
+      TMPDIR: tmpDir,
+      TSX_DISABLE_CACHE: '1',
       TZ: 'Asia/Seoul',
       ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
     };
@@ -1835,12 +1843,15 @@ export function probeReleaseInitialResearchSchema(
   } catch {
     return null;
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    if (tmpDir) {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 }
 
 /**
  * 롤백 대상(`previous` 등) 릴리스 디렉터리가 기대하는 표준 초기 `research.sqlite` 스키마 시그니처를 해석한다:
+ * 0) 진입 시 `assertNoSymlinkInChain(releaseDir)`으로 심볼릭 링크 체인을 선검사해 커스텀 `probeFn` 주입 시에도 심볼릭 링크를 즉시 거부한다.
  * 1) `.release-meta.json`의 `initialResearchSchema`를 우선 사용한다(심볼릭 링크 체인 거부 포함).
  * 2) 메타데이터에 없으면 해당 릴리스 디렉터리의 `server/research/research-store.ts`를 격리 프로브한다.
  * 3) 둘 다 확인할 수 없으면 `null`을 반환해 `absent -> created` 전환을 Fail-Closed 차단한다.
@@ -1849,11 +1860,17 @@ export function resolveReleaseInitialResearchSchema(
   releaseDir: string,
   probeFn: (dir: string) => ResearchSchemaSignature | null = probeReleaseInitialResearchSchema,
 ): ResearchSchemaSignature | null {
-  const meta = readReleaseMetadata(releaseDir);
+  let safeReleaseDir: string;
+  try {
+    safeReleaseDir = assertNoSymlinkInChain(releaseDir);
+  } catch {
+    return null;
+  }
+  const meta = readReleaseMetadata(safeReleaseDir);
   if (meta?.initialResearchSchema) {
     return meta.initialResearchSchema;
   }
-  return probeFn(releaseDir);
+  return probeFn(safeReleaseDir);
 }
 
 function readLastDeployMetadata(lastDeployPath: string): LastDeployMetadata | null {

@@ -4105,14 +4105,18 @@ test('20. [PR #392 R2 감사 M1·M2·m1·m3·Nit1] 무음 폴백 제거, 실제 
       process.chdir(prevCwd);
     }
 
-    // (20-d) [M2] 실제 spawnSync 프로브 환경 격리(NODE_OPTIONS·시크릿·DB env 비유입) 및 커스텀 릴리스 스키마 측정 검증
+    // (20-d) [M2 / R2-new-m1 / R2-new-n1 / R2-new-n4] 실제 spawnSync 프로브 환경 격리
+    // (NODE_OPTIONS·시크릿·DB env 비유입 + TMPDIR===tmpDir + TSX_DISABLE_CACHE==='1') 및 커스텀 릴리스 스키마 측정 검증
     const customRelDir = join(root, 'custom-rel-v7');
+    const parentProbeTmpDir = join(root, 'parent-probe-tmp');
     mkdirSync(join(customRelDir, 'server', 'research'), { recursive: true, mode: 0o700 });
+    mkdirSync(parentProbeTmpDir, { recursive: true, mode: 0o700 });
     // node_modules만 저장소에서 연결해 tsx 로드 가능하게 두고, server/research/research-store.ts 체인은 100% 실디렉터리·실파일 유지
     symlinkSync(join(repoRoot, 'node_modules'), join(customRelDir, 'node_modules'));
     writeFileSync(
       join(customRelDir, 'server', 'research', 'research-store.ts'),
-      `import { DatabaseSync } from 'node:sqlite';
+      `import { basename, dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 export class ResearchStore {
   private readonly db: DatabaseSync;
   constructor(opts: { researchDbPath: string; workspaceDbPath: string }) {
@@ -4120,6 +4124,19 @@ export class ResearchStore {
       if (process.env[forbidden] !== undefined) {
         throw new Error('ENV_LEAK:' + forbidden);
       }
+    }
+    const expectedTmpDir = dirname(opts.researchDbPath);
+    if (process.env.TMPDIR !== expectedTmpDir) {
+      throw new Error('TMPDIR_MISMATCH:' + String(process.env.TMPDIR) + '!==' + expectedTmpDir);
+    }
+    if (process.env.TMPDIR === ${JSON.stringify(parentProbeTmpDir)}) {
+      throw new Error('TMPDIR_INHERITED_PARENT');
+    }
+    if (!basename(expectedTmpDir).startsWith('gon-rel-research-schema-')) {
+      throw new Error('TMPDIR_UNEXPECTED_NAME:' + expectedTmpDir);
+    }
+    if (process.env.TSX_DISABLE_CACHE !== '1') {
+      throw new Error('TSX_DISABLE_CACHE_MISSING:' + String(process.env.TSX_DISABLE_CACHE));
     }
     this.db = new DatabaseSync(opts.researchDbPath);
     this.db.exec(\`
@@ -4144,20 +4161,38 @@ export class ResearchStore {
       INFISICAL_CLIENT_SECRET: process.env.INFISICAL_CLIENT_SECRET,
       STOCK_DATA_DIR: process.env.STOCK_DATA_DIR,
       STOCK_DB: process.env.STOCK_DB,
+      TMPDIR: process.env.TMPDIR,
+      TSX_DISABLE_CACHE: process.env.TSX_DISABLE_CACHE,
     };
     process.env.NODE_OPTIONS = '--require=/nonexistent/must-not-inherit-in-probe.cjs';
     process.env.KIS_APP_SECRET = 'forbidden-parent-kis-secret';
     process.env.INFISICAL_CLIENT_SECRET = 'forbidden-parent-infisical-secret';
     process.env.STOCK_DATA_DIR = '/tmp/forbidden-parent-data-dir';
     process.env.STOCK_DB = '/tmp/forbidden-parent.sqlite';
+    process.env.TMPDIR = parentProbeTmpDir;
+    delete process.env.TSX_DISABLE_CACHE;
+    let customProbed: ReturnType<typeof probeReleaseInitialResearchSchema> = null;
     try {
-      const customProbed = probeReleaseInitialResearchSchema(customRelDir);
+      customProbed = probeReleaseInitialResearchSchema(customRelDir);
       assert.ok(
         customProbed !== null,
-        'NODE_OPTIONS 및 시크릿 환경변수가 제거되어 실제 프로브가 정상 완료되어야 한다',
+        'NODE_OPTIONS·시크릿 제거 및 격리 TMPDIR·TSX_DISABLE_CACHE=1로 실제 프로브가 정상 완료되어야 한다',
       );
       assert.equal(customProbed.researchUserVersion, 7);
       assert.notEqual(customProbed.researchSchemaHash, stdSig.researchSchemaHash);
+      assert.deepEqual(
+        readdirSync(parentProbeTmpDir),
+        [],
+        '프로브 완료 후 부모 TMPDIR 아래에 임시 디렉터리나 tsx 캐시가 남지 않아야 한다',
+      );
+
+      // [R2-new-n1] mkdtempSync 실패(미존재 TMPDIR) 시 원시 예외 대신 null Fail-Closed 반환
+      process.env.TMPDIR = join(root, 'nonexistent-probe-tmpdir-nit1');
+      assert.equal(
+        probeReleaseInitialResearchSchema(customRelDir),
+        null,
+        'TMPDIR 미존재 등으로 mkdtempSync가 실패하면 예외 대신 null Fail-Closed를 반환해야 한다',
+      );
     } finally {
       for (const [k, v] of Object.entries(savedEnv)) {
         if (v === undefined) delete process.env[k];
@@ -4165,14 +4200,58 @@ export class ResearchStore {
       }
     }
 
-    // (20-e) [M2] 중간 경로 심볼릭 링크 체인 거부(probeReleaseInitialResearchSchema & readReleaseMetadata 모두 null 반환)
+    // [R2-new-m2 / R2-new-n4] customProbed 불일치를 isSqliteSchemaCompatibleForRollback에 직접 연결해 false 검증 + workspace 버전 불일치 시 isResearchLazyCreatedTransition false 검증
+    const baseSig = readSqliteSchemaSignature(layout.dataDir);
+    const preNoResearch = {
+      workspaceUserVersion: baseSig.workspaceUserVersion,
+      workspaceSchemaVersion: baseSig.workspaceSchemaVersion,
+      workspaceSchemaHash: baseSig.workspaceSchemaHash,
+      researchUserVersion: null,
+      researchSchemaHash: null,
+      schemaHash: '0'.repeat(64),
+    };
+    const currWithStdResearch = {
+      ...baseSig,
+      researchUserVersion: stdSig.researchUserVersion,
+      researchSchemaHash: stdSig.researchSchemaHash,
+      schemaHash: '1'.repeat(64),
+    };
+    assert.equal(
+      isSqliteSchemaCompatibleForRollback(preNoResearch, currWithStdResearch, {
+        targetReleaseInitialResearchSchema: customProbed,
+      }),
+      false,
+      'previous 릴리스의 커스텀 research 스키마(v7)와 현재 표준 research 스키마가 불일치하면 false(Fail-Closed)여야 한다',
+    );
+    assert.equal(
+      isResearchLazyCreatedTransition(
+        { ...preNoResearch, workspaceUserVersion: baseSig.workspaceUserVersion + 1 },
+        currWithStdResearch,
+      ),
+      false,
+      'workspaceUserVersion이 불일치하면 isResearchLazyCreatedTransition은 false를 반환해야 한다',
+    );
+    assert.equal(
+      isResearchLazyCreatedTransition(
+        {
+          ...preNoResearch,
+          workspaceSchemaVersion: (baseSig.workspaceSchemaVersion ?? 0) + 1,
+        },
+        currWithStdResearch,
+      ),
+      false,
+      'workspaceSchemaVersion이 불일치하면 isResearchLazyCreatedTransition은 false를 반환해야 한다',
+    );
+
+    // (20-e) [M2 / R2-new-m2 / R2-new-n3] 중간 경로 심볼릭 링크 체인 거부(비플라시보 node_modules 연결 + 커스텀 probeFn 미호출)
     const symRelDir = join(root, 'sym-intermediate-rel');
     mkdirSync(symRelDir, { recursive: true, mode: 0o700 });
+    symlinkSync(join(repoRoot, 'node_modules'), join(symRelDir, 'node_modules'));
     symlinkSync(join(customRelDir, 'server'), join(symRelDir, 'server'));
     assert.equal(
       probeReleaseInitialResearchSchema(symRelDir),
       null,
-      '중간 디렉터리(server)가 심볼릭 링크이면 프로브가 즉시 거부(null)되어야 한다',
+      '중간 디렉터리(server)가 심볼릭 링크이면 node_modules가 연결되어 있어도 프로브가 즉시 거부(null)되어야 한다',
     );
     assert.equal(resolveReleaseInitialResearchSchema(symRelDir), null);
 
@@ -4198,6 +4277,20 @@ export class ResearchStore {
       resolveReleaseInitialResearchSchema(symParentRel),
       null,
       '릴리스 디렉터리 자체가 심볼릭 링크이면 메타데이터 판독도 즉시 거부(null)되어야 한다',
+    );
+    let symCustomProbeCalls = 0;
+    assert.equal(
+      resolveReleaseInitialResearchSchema(symParentRel, () => {
+        symCustomProbeCalls += 1;
+        return stdSig;
+      }),
+      null,
+      '릴리스 디렉터리가 심볼릭 링크이면 커스텀 probeFn 진입 전 즉시 null을 반환해야 한다',
+    );
+    assert.equal(
+      symCustomProbeCalls,
+      0,
+      '심볼릭 링크 릴리스 디렉터리에 대해서는 커스텀 probeFn이 0회 호출되어야 한다',
     );
 
     // (20-f) [m3] /usr/bin/flock -n 3 비-1 종료(exit=65 등) 및 시그널 종료 시 stderr·signal 진단 보존 검증
