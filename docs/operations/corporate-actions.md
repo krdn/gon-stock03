@@ -159,7 +159,9 @@ flock -n /tmp/gon-stock03-kis.lock \
   --json
 ```
 
-- 네트워크 쓰기 없는 사전 점검은 `--dry-run`을 함께 지정한다(`--dry-run` 시 서버 쓰기 및 `--cross-check-out` 디스크 기록 0건, 단 `--events-file` 스키마·경로 오류는 사전 Fail-Closed 거부).
+- 네트워크 쓰기 없는 사전 점검은 `--dry-run`을 함께 지정한다(`--dry-run` 시 서버 쓰기 및 `--cross-check-out` 디스크 기록 0건, 단 `--events-file` 스키마·허용 키 화이트리스트·`exDate` 공식 KRX 거래일·경로 오류는 사전 Fail-Closed 거부).
+- `--adjustment both` 교차검증 및 `--cross-check-out` 출력은 `research-store.ts` 기업행위 원장 스키마와 동일하게 숫자 6자리 종목코드(`/^\d{6}$/`)만 허용하며, 일부 종목 수집 실패 시에는 `crossCheck.failureReason: 'COLLECTION_INCOMPLETE'` 및 `skippedIncompleteSymbols`로 수집 실패 사유를 공시 불일치와 분리 보고한다.
+- 내부 구현은 얇은 CLI 진입점(`scripts/sync-adjusted-daily.ts`)과 책임별 모듈(`scripts/sync-adjusted-daily/{types,lock,cli-args,events-schema,cross-check,kis-client,orchestrator}.ts`)로 분할되어 있으며, `shared/quant/corporate-actions.ts`의 순수 검증·기약분수 연산 단일 원천을 재사용한다.
 - 실제 10종목(`DEFAULT_SYNC_CODES`) KIS 모의 API 장기 수집과 DART·KRX KIND 공식 공시 데이터 운영 투입은 외부 네트워크 호출 및 공시 원문 큐레이션이 필요한 별도 운영 단계에서 수행한다.
 
 ### 5.2 불일치 탐지 시 DART · KRX KIND 공시 대조 및 `verified` 원장 등록

@@ -58,12 +58,16 @@ import {
 } from '../../shared/quant/corporate-actions.ts';
 import { computeGenomeId, validateStrategyGenome } from '../../shared/quant/genome.ts';
 import type {
+  AblationArmId,
+  AblationArmResult,
   AblationReport,
+  BootstrapCi,
   CpcvDiagnosticReport,
   DatasetKind,
   EvaluationResult,
   GuardrailEvidence,
   MetricVector6,
+  PairedMetricDiffs,
   PromotionRejectionCode,
   PromotionStage,
   StrategyFamily,
@@ -373,9 +377,12 @@ export interface AsyncDbWriteRetryOptions {
   retryAfterSec?: number;
 }
 
+export const ABLATION_STORED_CORRUPT_ERROR_CODE = 'ABLATION_STORED_CORRUPT' as const;
+
 export interface AtomicAblationCasResult {
   persisted: boolean;
   existingAblation: AblationReport | null;
+  storedCorrupt: boolean;
 }
 
 export type AtomicCandidateInsertResult =
@@ -570,16 +577,141 @@ function sleepAbortable(
   });
 }
 
+const PAIRED_METRIC_DIFF_KEYS = [
+  'cvar95',
+  'mdd',
+  'cvar95Improvement',
+  'mddImprovement',
+  'calmar',
+  'dsr',
+  'netReturn',
+] as const;
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isValidBootstrapCiShape(value: unknown): value is BootstrapCi {
+  if (!isPlainObject(value)) return false;
+  if (!isFiniteNumber(value.mean)) return false;
+  if (!isFiniteNumber(value.std) || value.std < 0) return false;
+  if (!isFiniteNumber(value.ciLow)) return false;
+  if (!isFiniteNumber(value.ciHigh)) return false;
+  if (typeof value.b !== 'number' || !Number.isSafeInteger(value.b) || value.b < 0) {
+    return false;
+  }
+  if (
+    !isFiniteNumber(value.pValueOneSided) ||
+    value.pValueOneSided < 0 ||
+    value.pValueOneSided > 1
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidPairedMetricDiffsShape(value: unknown): value is PairedMetricDiffs {
+  if (!isPlainObject(value)) return false;
+  for (const key of PAIRED_METRIC_DIFF_KEYS) {
+    if (!isValidBootstrapCiShape(value[key])) return false;
+  }
+  return true;
+}
+
+function isValidStoredAblationArmShape(
+  value: unknown,
+  expectedArm: AblationArmId,
+): value is AblationArmResult {
+  if (!isPlainObject(value)) return false;
+  if (value.arm !== expectedArm) return false;
+  if (typeof value.genomeId !== 'string' || value.genomeId.trim().length === 0) return false;
+  if (
+    typeof value.ruleCount !== 'number' ||
+    !Number.isSafeInteger(value.ruleCount) ||
+    value.ruleCount < 0
+  ) {
+    return false;
+  }
+  if (typeof value.unconstrained !== 'boolean') return false;
+
+  if (!isPlainObject(value.simulation)) return false;
+  const sim = value.simulation;
+  if (typeof sim.frictionVersion !== 'string' || sim.frictionVersion.trim().length === 0) {
+    return false;
+  }
+  if (!isFiniteNumber(sim.initialCapital) || sim.initialCapital <= 0) return false;
+  if (!Array.isArray(sim.dates) || !sim.dates.every((d) => typeof d === 'string')) return false;
+  if (!Array.isArray(sim.equityCurve) || !sim.equityCurve.every(isFiniteNumber)) return false;
+  if (!Array.isArray(sim.dailyReturns) || !sim.dailyReturns.every(isFiniteNumber)) return false;
+
+  if (!isPlainObject(value.evaluation) || !isPlainObject(value.evaluation.metrics)) return false;
+  const m = value.evaluation.metrics;
+  if (
+    !isFiniteNumber(m.dsrCumulative) ||
+    !isFiniteNumber(m.calmar) ||
+    !isFiniteNumber(m.cvar95) ||
+    !isFiniteNumber(m.maxDrawdown) ||
+    !isFiniteNumber(m.totalReturnPct) ||
+    !isFiniteNumber(m.turnover) ||
+    typeof m.independentRoundTrips !== 'number' ||
+    !Number.isSafeInteger(m.independentRoundTrips) ||
+    m.independentRoundTrips < 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidStoredAblationShape(value: unknown): value is AblationReport {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.seed !== 'string' || value.seed.trim().length === 0) return false;
+  if (
+    typeof value.bootstrapB !== 'number' ||
+    !Number.isSafeInteger(value.bootstrapB) ||
+    value.bootstrapB <= 0
+  ) {
+    return false;
+  }
+  if (!isFiniteNumber(value.avgBlockLength) || value.avgBlockLength <= 0) {
+    return false;
+  }
+  if (!isPlainObject(value.arms)) return false;
+  if (
+    !isValidStoredAblationArmShape(value.arms.U, 'U') ||
+    !isValidStoredAblationArmShape(value.arms.H, 'H') ||
+    !isValidStoredAblationArmShape(value.arms.E, 'E')
+  ) {
+    return false;
+  }
+  if (!isValidPairedMetricDiffsShape(value.eMinusU)) return false;
+  if (!isValidPairedMetricDiffsShape(value.eMinusH)) return false;
+  return true;
+}
+
+function formatUnknownThrownValue(err: unknown): string {
+  try {
+    if (err instanceof Error) {
+      const msg: unknown = err.message;
+      return typeof msg === 'string' ? msg : String(msg);
+    }
+    return String(err);
+  } catch {
+    return '[unstringifiable thrown value]';
+  }
+}
+
 /**
  * DB `ablation_json` 컬럼의 단일 공유 파서(콜드 `?immutable=1` · 웜 `ResearchStore` · CAS 패배 재조회 공통).
- * 유효한 순수 JSON 객체(`isPlainObject`)만 `AblationReport`로 인정하고,
- * SQL `NULL`·빈 문자열·파싱 불가 손상 문자열·비객체 JSON(배열·원시값·문자열 `'null'`)은 일관되게 `null`로 정규화한다.
+ * 필수 구조(`seed`, 양의 안전 정수 `bootstrapB`, 유한 양수 `avgBlockLength`, `arms.{U,H,E}`의 `simulation`·`evaluation.metrics`,
+ * 및 `eMinusU`/`eMinusH` `BootstrapCi` 유한 수치)를 갖춘 유효한 JSON 객체만 `AblationReport`로 인정하고,
+ * SQL `NULL`·빈 문자열·파싱 불가 손상 문자열·비객체 JSON(배열·원시값·문자열 `'null'`)·필수 필드 누락 객체는
+ * 일관되게 `null`로 정규화한다.
  */
 export function parseStoredAblationRecord(raw: unknown): AblationReport | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    return isPlainObject(parsed) ? (parsed as unknown as AblationReport) : null;
+    return isValidStoredAblationShape(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -599,9 +731,10 @@ export function parseStoredGuardrailEvidenceOrNull(raw: unknown): GuardrailEvide
 }
 
 /**
- * `ablation` 저장 입력의 순수 객체 여부 및 단일 JSON 직렬화 유효성을 트랜잭션 진입 전에 검증한다.
- * 순환 참조, `BigInt`, 예외를 던지는 `toJSON`/getter, 비객체를 반환하는 `toJSON` 모두 `400 INVALID_INPUT`으로 변환하며,
- * 반환된 단일 직렬화 문자열을 SQL 바인딩에 재사용해 stateful `toJSON` TOCTOU를 원천 차단한다.
+ * `ablation` 저장 입력의 순수 객체·필수 구조 여부 및 단일 JSON 직렬화 유효성을 트랜잭션 진입 전에 검증한다.
+ * 순환 참조, `BigInt`, 예외(비-`Error` 원시값 포함)를 던지는 `toJSON`/getter, 비객체 또는 필수 필드 누락 객체를
+ * 반환하는 입력 모두 `400 INVALID_INPUT`으로 변환하며, 반환된 단일 직렬화 문자열을 SQL 바인딩에 재사용해
+ * stateful `toJSON` TOCTOU를 원천 차단한다.
  */
 function serializeValidatedAblationInput(ablation: unknown): string {
   if (!isPlainObject(ablation)) {
@@ -623,29 +756,112 @@ function serializeValidatedAblationInput(ablation: unknown): string {
     throw new ResearchHttpError(
       400,
       'INVALID_INPUT',
-      `ablation 입력을 유효한 JSON 객체로 직렬화할 수 없습니다: ${err instanceof Error ? err.message : String(err)}`,
+      `ablation 입력을 유효한 JSON 객체로 직렬화할 수 없습니다: ${formatUnknownThrownValue(err)}`,
     );
   }
 
-  if (typeof serialized !== 'string' || !isPlainObject(parsedBack)) {
+  if (typeof serialized !== 'string' || !isValidStoredAblationShape(parsedBack)) {
     throw new ResearchHttpError(
       400,
       'INVALID_INPUT',
-      'ablation 직렬화 결과는 순수 JSON 객체여야 합니다.',
+      'ablation 직렬화 결과는 필수 스키마(seed, bootstrapB, avgBlockLength, arms.{U,H,E}, eMinusU, eMinusH)를 갖춘 유효한 JSON 객체여야 합니다.',
     );
   }
 
   return serialized;
 }
 
+export interface SqliteFileModeFsOps {
+  readonly lstatSync?: typeof lstatSync;
+  readonly chmodSync?: typeof chmodSync;
+}
+
 /**
- * raw FD(`openSync`/`closeSync`)를 열지 않고 `lstatSync` + `chmodSync`만으로
- * 신규 생성된 정규 SQLite 파일의 권한을 `0o600`으로 강화한다(Linux POSIX `fcntl` 잠금 보존).
+ * 신규 생성된 정규 SQLite DB 본체 및 사이드카(`-wal`, `-shm`, `-journal`) 파일의 권한을 `0o600`으로 강화한다.
+ *
+ * @remarks
+ * **[POSIX `fcntl` 레코드 잠금 보존 불변식 — 향후 리팩터링 경고]**
+ * Linux 커널의 POSIX `fcntl` 레코드 잠금(`/proc/locks`)은 파일 디스크립터(FD) 단위가 아니라
+ * `(프로세스 PID, 물리 inode)` 쌍 단위로 귀속되며, 동일 inode를 가리키는 프로세스 내 **임의의 FD가 단 하나라도
+ * `close(fd)`되는 즉시 해당 프로세스가 보유한 SQLite 잠금 전체가 해제**되는 특성이 있다.
+ * 따라서 이미 열려 있는 `DatabaseSync` 연결의 잠금을 파괴하지 않도록 별도 raw FD를 여는
+ * `openSync` / `fchmodSync` / `closeSync` 패턴으로 **절대 변경해서는 안 되며**, 반드시 경로 기반
+ * `lstatSync` + `chmodSync(filePath, 0o600)` 조합만 유지해야 한다.
+ *
+ * 또한 신규 DB 생성·`DELETE → WAL` 전환 직후 일시적 `-journal` 사이드카가 이미 정리되어
+ * `lstatSync` 또는 `chmodSync` 시점에 엔트리가 완전히 소멸한 순수 `ENOENT`만 안전하게 무시한다.
+ * `chmodSync` `ENOENT` 직후 새 정규 파일이 재생성된 경합은 제한 횟수(`MAX_TIGHTEN_CHMOD_ENOENT_RETRIES`)만큼
+ * `chmodSync(0o600)`를 재시도해 `0o644` 방치를 막고, 상한 초과 경합·심볼릭 링크(깨진 심볼릭 링크 치환 포함)·
+ * 비정규 파일·권한 오류(`EACCES`/`EPERM`) 등 보안·시스템 실패는 절대 삼키지 않고 즉시 예외를 전파한다.
  */
-function tightenRegularSqliteFileMode(filePath: string): void {
-  const lst = lstatSync(filePath, { throwIfNoEntry: false });
-  if (lst && !lst.isSymbolicLink() && lst.isFile()) {
-    chmodSync(filePath, 0o600);
+const MAX_TIGHTEN_CHMOD_ENOENT_RETRIES = 2;
+
+export function tightenRegularSqliteFileMode(
+  filePath: string,
+  fsOps?: SqliteFileModeFsOps,
+): void {
+  const lstatFn = fsOps?.lstatSync ?? lstatSync;
+  const chmodFn = fsOps?.chmodSync ?? chmodSync;
+
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatFn(filePath, { throwIfNoEntry: false });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return;
+    }
+    throw err;
+  }
+
+  if (!lst) {
+    return;
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new ResearchHttpError(
+      409,
+      'INVALID_DB_PATH',
+      `연구 DB 또는 사이드카 경로(${filePath})가 심볼릭 링크이거나 정규 파일이 아닙니다.`,
+    );
+  }
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      chmodFn(filePath, 0o600);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+      // chmod(2)는 심볼릭 링크를 따라가므로 깨진(dangling) 심볼릭 링크로 치환된 경우에도 ENOENT가 발생한다.
+      // 재확인 시 엔트리가 완전히 사라진 경우(일시적 -journal 정리 등)만 무시하고 잔존 심볼릭 링크/비정규 파일은 차단하며,
+      // 새 정규 파일이 재생성된 경합은 제한 횟수만큼 chmod(0o600)를 재시도하고 상한 초과 시 안전 예외로 차단한다.
+      let afterLst: ReturnType<typeof lstatSync>;
+      try {
+        afterLst = lstatFn(filePath, { throwIfNoEntry: false });
+      } catch (reprobeErr) {
+        if ((reprobeErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return;
+        }
+        throw reprobeErr;
+      }
+      if (!afterLst) {
+        return;
+      }
+      if (afterLst.isSymbolicLink() || !afterLst.isFile()) {
+        throw new ResearchHttpError(
+          409,
+          'INVALID_DB_PATH',
+          `연구 DB 또는 사이드카 권한 설정 중 심볼릭 링크/비정규 파일 치환이 감지되었습니다(${filePath}).`,
+        );
+      }
+      if (attempt >= MAX_TIGHTEN_CHMOD_ENOENT_RETRIES) {
+        throw new ResearchHttpError(
+          409,
+          'INVALID_DB_PATH',
+          `연구 DB 또는 사이드카 권한(0o600) 강화 중 반복적인 파일 재생성 경합(재시도 ${MAX_TIGHTEN_CHMOD_ENOENT_RETRIES}회 초과)이 감지되어 비강화 파일 방치를 차단했습니다(${filePath}).`,
+        );
+      }
+    }
   }
 }
 
@@ -1737,7 +1953,7 @@ export function readCorporateActionSnapshotReadOnly(
   const roDb = new DatabaseSync(openTarget, { readOnly: true });
   try {
     const tableRows = roDb
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'")
       .all() as Array<{ name: unknown }>;
     const tables = new Set(tableRows.map((r) => String(r.name)));
     if (
@@ -1748,12 +1964,12 @@ export function readCorporateActionSnapshotReadOnly(
     }
 
     const evRows = roDb
-      .prepare('SELECT * FROM corporate_action_events ORDER BY ledger_version ASC, rowid ASC')
+      .prepare('SELECT * FROM main.corporate_action_events ORDER BY ledger_version ASC, rowid ASC')
       .all() as Array<Record<string, unknown>>;
     const existingEvents = evRows.map(mapCorporateActionEventRowStatic);
 
     const verRow = roDb
-      .prepare('SELECT * FROM corporate_action_ledger_versions ORDER BY version DESC LIMIT 1')
+      .prepare('SELECT * FROM main.corporate_action_ledger_versions ORDER BY version DESC LIMIT 1')
       .get() as Record<string, unknown> | undefined;
     if (!verRow) {
       if (existingEvents.length > 0) {
@@ -2057,8 +2273,7 @@ export function tokenizeSqliteSql(sql: string): SqliteLexToken[] {
       ch === '\t' ||
       ch === '\n' ||
       ch === '\r' ||
-      ch === '\f' ||
-      ch === '\v'
+      ch === '\f'
     ) {
       i += 1;
       continue;
@@ -2537,11 +2752,242 @@ function isUnregisteredSqliteExtensionError(message: string): boolean {
   return /\bno such (?:function|module|collation sequence):\s*\S+/i.test(message);
 }
 
-function ensureMainQualifiedCreateSql(
+// SQLite 3 lexer(sqlite3Isspace: ' ', '\t', '\n', '\f', '\r')와 일치하도록 수직 탭(\u000B, \v)도 제어문자로 차단한다.
+const DISALLOWED_DDL_CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000E-\u001F\u007F]/;
+
+const VIEW_BODY_STATEMENT_STARTERS: ReadonlySet<string> = new Set(['select', 'with', 'values']);
+
+const TRIGGER_BODY_STATEMENT_STARTERS: ReadonlySet<string> = new Set([
+  'select',
+  'values',
+  'insert',
+  'replace',
+  'update',
+  'delete',
+  'with',
+]);
+
+function tokenizeValidatedCreateDdl(
+  sql: string,
+  contextLabel: string,
+  expectedKind: 'view' | 'trigger' | 'index',
+): SqliteLexToken[] {
+  if (
+    typeof sql !== 'string' ||
+    sql.trim().length === 0 ||
+    DISALLOWED_DDL_CONTROL_CHAR_RE.test(sql)
+  ) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} DDL 입력에 빈 값 또는 허용되지 않는 제어문자(NUL/수직 탭 등)가 포함되었습니다(${expectedKind}).`,
+    );
+  }
+  const tokens = tokenizeSqliteSql(sql);
+  if (tokens.length === 0 || tokens.some((t) => t.kind === 'unknown')) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} DDL 토큰 검증 실패(${expectedKind}).`,
+    );
+  }
+  return tokens;
+}
+
+function resolveSingleStatementEndWithoutInnerSemicolons(
+  tokens: readonly SqliteLexToken[],
+  contextLabel: string,
+  expectedKind: 'view' | 'index',
+): number {
+  const lastTok = tokens[tokens.length - 1];
+  const stmtEnd =
+    lastTok?.kind === 'punct' && lastTok.value === ';' ? tokens.length - 1 : tokens.length;
+  if (stmtEnd <= 0) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} DDL 문장이 비어 있습니다(${expectedKind}).`,
+    );
+  }
+  for (let i = 0; i < stmtEnd; i += 1) {
+    if (tokens[i].kind === 'punct' && tokens[i].value === ';') {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} DDL에 최상위 다중 문장 세미콜론이 포함되었습니다(${expectedKind}).`,
+      );
+    }
+  }
+  return stmtEnd;
+}
+
+function assertBalancedParensAndCaseInSlice(
+  tokens: readonly SqliteLexToken[],
+  startIdx: number,
+  endIdx: number,
+  contextLabel: string,
+  expectedKind: 'view' | 'index',
+): void {
+  let parenDepth = 0;
+  let caseDepth = 0;
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const tok = tokens[i];
+    const prevTok = i > 0 ? tokens[i - 1] : undefined;
+    const precededByDot = prevTok?.kind === 'punct' && prevTok.value === '.';
+    if (tok.kind === 'punct' && tok.value === '(') {
+      parenDepth += 1;
+    } else if (tok.kind === 'punct' && tok.value === ')') {
+      parenDepth -= 1;
+      if (parenDepth < 0) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} ${expectedKind.toUpperCase()} 괄호 균형 검증 실패.`,
+        );
+      }
+    } else if (isUnquotedKeyword(tok, 'case') && !precededByDot) {
+      caseDepth += 1;
+    } else if (caseDepth > 0 && isUnquotedKeyword(tok, 'end') && !precededByDot) {
+      caseDepth -= 1;
+    }
+  }
+  if (parenDepth !== 0 || caseDepth !== 0) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} ${expectedKind.toUpperCase()} 미종결 괄호 또는 CASE...END 블록이 감지되었습니다.`,
+    );
+  }
+}
+
+function assertValidViewBodyAfterIdentifier(
+  tokens: readonly SqliteLexToken[],
+  afterNameIdx: number,
+  contextLabel: string,
+): void {
+  const stmtEnd = resolveSingleStatementEndWithoutInnerSemicolons(tokens, contextLabel, 'view');
+  let cursor = afterNameIdx;
+  if (cursor < stmtEnd && tokens[cursor]?.kind === 'punct' && tokens[cursor].value === '(') {
+    cursor += 1;
+    const firstCol = cursor < stmtEnd ? readDdlIdentifierValue(tokens[cursor]) : null;
+    if (!firstCol) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} VIEW 컬럼 목록 검증 실패.`,
+      );
+    }
+    cursor += 1;
+    while (cursor < stmtEnd && tokens[cursor]?.kind === 'punct' && tokens[cursor].value === ',') {
+      cursor += 1;
+      const nextCol = cursor < stmtEnd ? readDdlIdentifierValue(tokens[cursor]) : null;
+      if (!nextCol) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} VIEW 컬럼 목록 검증 실패.`,
+        );
+      }
+      cursor += 1;
+    }
+    if (cursor >= stmtEnd || tokens[cursor]?.kind !== 'punct' || tokens[cursor].value !== ')') {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} VIEW 컬럼 목록 닫는 괄호 검증 실패.`,
+      );
+    }
+    cursor += 1;
+  }
+
+  const bodyStart = cursor + 1;
+  if (cursor >= stmtEnd || !isUnquotedKeyword(tokens[cursor], 'as') || bodyStart >= stmtEnd) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} VIEW AS 본문 검증 실패.`,
+    );
+  }
+  const starterTok = tokens[bodyStart];
+  if (
+    !starterTok ||
+    starterTok.kind !== 'ident' ||
+    starterTok.quoted ||
+    !VIEW_BODY_STATEMENT_STARTERS.has(toSqliteAsciiLower(starterTok.value))
+  ) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} VIEW AS 뒤 SELECT/WITH/VALUES 시작 키워드 검증 실패.`,
+    );
+  }
+  assertBalancedParensAndCaseInSlice(tokens, bodyStart, stmtEnd, contextLabel, 'view');
+}
+
+function assertValidIndexBodyAfterIdentifier(
+  tokens: readonly SqliteLexToken[],
+  afterNameIdx: number,
+  contextLabel: string,
+): void {
+  const stmtEnd = resolveSingleStatementEndWithoutInnerSemicolons(tokens, contextLabel, 'index');
+  const tblIdent = afterNameIdx + 1 < stmtEnd ? readDdlIdentifierValue(tokens[afterNameIdx + 1]) : null;
+  const openParenIdx = afterNameIdx + 2;
+  // SQLite CREATE [UNIQUE] INDEX ... ON table(...)에서 ON 대상 테이블은 스키마 한정자(main. 등)를 사용할 수 없으며 즉시 '('가 뒤따라야 한다.
+  if (
+    afterNameIdx >= stmtEnd ||
+    !isUnquotedKeyword(tokens[afterNameIdx], 'on') ||
+    !tblIdent ||
+    openParenIdx >= stmtEnd ||
+    tokens[openParenIdx]?.kind !== 'punct' ||
+    tokens[openParenIdx].value !== '('
+  ) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} INDEX ON 비한정 대상 테이블 및 컬럼 목록('(') 검증 실패.`,
+    );
+  }
+
+  let depth = 0;
+  let closeParenIdx = -1;
+  for (let i = openParenIdx; i < stmtEnd; i += 1) {
+    if (tokens[i].kind === 'punct' && tokens[i].value === '(') {
+      depth += 1;
+    } else if (tokens[i].kind === 'punct' && tokens[i].value === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        closeParenIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeParenIdx === -1 || closeParenIdx <= openParenIdx + 1) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} INDEX 컬럼 목록 괄호 검증 실패.`,
+    );
+  }
+  assertBalancedParensAndCaseInSlice(tokens, openParenIdx + 1, closeParenIdx, contextLabel, 'index');
+
+  if (closeParenIdx + 1 < stmtEnd) {
+    const whereIdx = closeParenIdx + 1;
+    if (!isUnquotedKeyword(tokens[whereIdx], 'where') || whereIdx + 1 >= stmtEnd) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} INDEX WHERE 조건절 또는 후행 토큰 검증 실패.`,
+      );
+    }
+    assertBalancedParensAndCaseInSlice(tokens, whereIdx + 1, stmtEnd, contextLabel, 'index');
+  }
+}
+
+export function ensureMainQualifiedCreateSql(
   sql: string,
   expectedKind: 'view' | 'trigger' | 'index',
 ): string {
-  const tokens = tokenizeSqliteSql(sql);
+  const tokens = tokenizeValidatedCreateDdl(sql, '재생성', expectedKind);
   let idx = 0;
   if (!isUnquotedKeyword(tokens[idx], 'create')) {
     throw new ResearchHttpError(
@@ -2570,23 +3016,40 @@ function ensureMainQualifiedCreateSql(
     idx += 3;
   }
   const targetTok = tokens[idx];
-  if (!targetTok || readDdlIdentifierValue(targetTok) === null) {
+  const firstIdent = readDdlIdentifierValue(targetTok);
+  if (!targetTok || firstIdent === null || firstIdent.length === 0) {
     throw new ResearchHttpError(
       500,
       'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
       `재생성 DDL 객체 식별자 검증 실패(${expectedKind}).`,
     );
   }
+  let afterNameIdx: number;
+  let alreadyMainQualified = false;
   if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
-    const schemaTok = readDdlIdentifierValue(tokens[idx]);
     const nameTok = readDdlIdentifierValue(tokens[idx + 2]);
-    if (!schemaTok || toSqliteAsciiLower(schemaTok) !== 'main' || !nameTok) {
+    if (toSqliteAsciiLower(firstIdent) !== 'main' || !nameTok) {
       throw new ResearchHttpError(
         500,
         'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
         `재생성 DDL 스키마 한정자 검증 실패(${expectedKind}).`,
       );
     }
+    afterNameIdx = idx + 3;
+    alreadyMainQualified = true;
+  } else {
+    afterNameIdx = idx + 1;
+  }
+
+  if (expectedKind === 'view') {
+    assertValidViewBodyAfterIdentifier(tokens, afterNameIdx, '재생성');
+  } else if (expectedKind === 'trigger') {
+    assertValidTriggerDdlTokens(tokens, 'main', '재생성');
+  } else {
+    assertValidIndexBodyAfterIdentifier(tokens, afterNameIdx, '재생성');
+  }
+
+  if (alreadyMainQualified) {
     return sql;
   }
   const prevChar = targetTok.start > 0 ? sql[targetTok.start - 1] : '';
@@ -2595,8 +3058,8 @@ function ensureMainQualifiedCreateSql(
   return `${sql.slice(0, targetTok.start)}${leadingSep}main.${sql.slice(targetTok.start)}`;
 }
 
-function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): string {
-  const tokens = tokenizeSqliteSql(sql);
+export function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): string {
+  const tokens = tokenizeValidatedCreateDdl(sql, '임시 객체 재생성', expectedKind);
   let idx = 0;
   if (!isUnquotedKeyword(tokens[idx], 'create')) {
     throw new ResearchHttpError(
@@ -2607,8 +3070,10 @@ function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): str
   }
   const createEnd = tokens[idx].end;
   idx += 1;
-  if (isUnquotedKeyword(tokens[idx], 'temp') || isUnquotedKeyword(tokens[idx], 'temporary')) {
-    return sql;
+  const hasTempKeyword =
+    isUnquotedKeyword(tokens[idx], 'temp') || isUnquotedKeyword(tokens[idx], 'temporary');
+  if (hasTempKeyword) {
+    idx += 1;
   }
   if (!isUnquotedKeyword(tokens[idx], expectedKind)) {
     throw new ResearchHttpError(
@@ -2625,16 +3090,47 @@ function ensureTempCreateSql(sql: string, expectedKind: 'view' | 'trigger'): str
   ) {
     nameIdx += 3;
   }
+  const targetTok = tokens[nameIdx];
+  const firstIdent = readDdlIdentifierValue(targetTok);
+  if (!targetTok || firstIdent === null || firstIdent.length === 0) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `임시 객체 재생성 DDL 객체 식별자 검증 실패(${expectedKind}).`,
+    );
+  }
+  let afterNameIdx: number;
+  let alreadyTempQualified = false;
   if (tokens[nameIdx + 1]?.kind === 'punct' && tokens[nameIdx + 1].value === '.') {
-    const schemaName = readDdlIdentifierValue(tokens[nameIdx]);
+    // SQLite는 CREATE TEMP TRIGGER temp.tr 구문을 거부한다(temporary trigger may not have qualified name).
+    if (hasTempKeyword && expectedKind === 'trigger') {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        '임시 트리거(CREATE TEMP TRIGGER)는 스키마 한정자(schema.trigger)를 함께 사용할 수 없습니다.',
+      );
+    }
     const objName = readDdlIdentifierValue(tokens[nameIdx + 2]);
-    if (!schemaName || toSqliteAsciiLower(schemaName) !== 'temp' || !objName) {
+    if (toSqliteAsciiLower(firstIdent) !== 'temp' || !objName) {
       throw new ResearchHttpError(
         500,
         'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
         `임시 객체 재생성 DDL 스키마 한정자 검증 실패(${expectedKind}).`,
       );
     }
+    afterNameIdx = nameIdx + 3;
+    alreadyTempQualified = true;
+  } else {
+    afterNameIdx = nameIdx + 1;
+  }
+
+  if (expectedKind === 'view') {
+    assertValidViewBodyAfterIdentifier(tokens, afterNameIdx, '임시 객체 재생성');
+  } else {
+    assertValidTriggerDdlTokens(tokens, 'temp', '임시 객체 재생성');
+  }
+
+  if (hasTempKeyword || alreadyTempQualified) {
     return sql;
   }
   const nextChar = createEnd < sql.length ? sql[createEnd] : '';
@@ -2659,8 +3155,9 @@ interface ParsedTriggerHeader {
  * 주석·문자열 리터럴·`UPDATE OF col1, col2` 및 `WHEN`/`BEGIN...END` 본문의 오인식을 방지하며,
  * 비표준 헤더나 닫히지 않은 토큰(`unknown`)은 `null`을 반환해 Fail-Closed 처리한다.
  */
-function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | null {
-  const tokens = tokenizeSqliteSql(sql);
+function parseTriggerHeaderFromTokens(
+  tokens: readonly SqliteLexToken[],
+): { readonly header: ParsedTriggerHeader; readonly afterTargetIdx: number } | null {
   if (tokens.some((t) => t.kind === 'unknown')) return null;
   let idx = 0;
   if (!isUnquotedKeyword(tokens[idx], 'create')) return null;
@@ -2737,10 +3234,265 @@ function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | nul
   if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.') {
     const targetSecond = readDdlIdentifierValue(tokens[idx + 2]);
     if (!targetSecond) return null;
-    return { targetSchema: targetFirst, targetTable: targetSecond, timing, event, updateOfColumns };
+    return {
+      header: {
+        targetSchema: targetFirst,
+        targetTable: targetSecond,
+        timing,
+        event,
+        updateOfColumns,
+      },
+      afterTargetIdx: idx + 3,
+    };
   }
   if (!targetFirst) return null;
-  return { targetSchema: null, targetTable: targetFirst, timing, event, updateOfColumns };
+  return {
+    header: { targetSchema: null, targetTable: targetFirst, timing, event, updateOfColumns },
+    afterTargetIdx: idx + 1,
+  };
+}
+
+function parseTriggerHeaderFromCreateSql(sql: string): ParsedTriggerHeader | null {
+  return parseTriggerHeaderFromTokens(tokenizeSqliteSql(sql))?.header ?? null;
+}
+
+/**
+ * `CREATE [TEMP|TEMPORARY] TRIGGER` 토큰 스트림의 헤더·`ON` 대상·`FOR EACH ROW`·`WHEN`·`BEGIN ... END` 본문
+ * (`CASE ... END` 중첩 깊이 및 세미콜론 종결 포함) 및 최상위 단일 문장 불변식을 검증한다.
+ * - 영속(`main`) 트리거는 SQLite 문법에 따라 `ON` 대상 테이블이 비한정(`targetSchema === null`)이어야 한다(`ON aux.t`·`ON temp.t`·`ON main.t` 모두 차단).
+ * - 임시(`temp`) 트리거는 SQLite 교차 스키마 TEMP 트리거 규약(`ON [schema.]table`)을 지원하되 다단계 점(`ON a.b.c`) 등은 후속 절 검증에서 차단한다.
+ */
+function assertValidTriggerDdlTokens(
+  tokens: readonly SqliteLexToken[],
+  mode: 'main' | 'temp',
+  contextLabel: string,
+): void {
+  const parsed = parseTriggerHeaderFromTokens(tokens);
+  if (parsed === null) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER 헤더 검증 실패.`,
+    );
+  }
+  if (mode === 'main' && parsed.header.targetSchema !== null) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER ON 대상 테이블은 스키마 한정자 없이 비한정 식별자여야 합니다.`,
+    );
+  }
+
+  let idx = parsed.afterTargetIdx;
+  if (isUnquotedKeyword(tokens[idx], 'for')) {
+    if (
+      !isUnquotedKeyword(tokens[idx + 1], 'each') ||
+      !isUnquotedKeyword(tokens[idx + 2], 'row')
+    ) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} TRIGGER FOR EACH ROW 절 검증 실패.`,
+      );
+    }
+    idx += 3;
+  }
+
+  if (isUnquotedKeyword(tokens[idx], 'when')) {
+    idx += 1;
+    let whenParenDepth = 0;
+    let whenCaseDepth = 0;
+    let whenExprTokens = 0;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      const prevTok = tokens[idx - 1];
+      const precededByDot = prevTok?.kind === 'punct' && prevTok.value === '.';
+      if (tok.kind === 'punct' && tok.value === ';') {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER WHEN 절 내부 세미콜론은 허용되지 않습니다.`,
+        );
+      }
+      if (tok.kind === 'punct' && tok.value === '(') {
+        whenParenDepth += 1;
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (tok.kind === 'punct' && tok.value === ')') {
+        whenParenDepth -= 1;
+        if (whenParenDepth < 0) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `${contextLabel} TRIGGER WHEN 절 괄호 균형 검증 실패.`,
+          );
+        }
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (isUnquotedKeyword(tok, 'case') && !precededByDot) {
+        whenCaseDepth += 1;
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (isUnquotedKeyword(tok, 'end') && !precededByDot) {
+        if (whenCaseDepth <= 0) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `${contextLabel} TRIGGER WHEN 절 CASE...END 균형 검증 실패.`,
+          );
+        }
+        whenCaseDepth -= 1;
+        whenExprTokens += 1;
+        idx += 1;
+        continue;
+      }
+      if (
+        whenParenDepth === 0 &&
+        whenCaseDepth === 0 &&
+        isUnquotedKeyword(tok, 'begin') &&
+        !precededByDot
+      ) {
+        break;
+      }
+      whenExprTokens += 1;
+      idx += 1;
+    }
+    if (whenExprTokens === 0 || whenParenDepth !== 0 || whenCaseDepth !== 0) {
+      throw new ResearchHttpError(
+        500,
+        'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+        `${contextLabel} TRIGGER WHEN 조건식 검증 실패.`,
+      );
+    }
+  }
+
+  if (!isUnquotedKeyword(tokens[idx], 'begin')) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER BEGIN...END 본문 시작 키워드가 누락되었습니다.`,
+    );
+  }
+  idx += 1;
+
+  let bodyParenDepth = 0;
+  let bodyCaseDepth = 0;
+  let completedStatements = 0;
+  let currentStmtTokens = 0;
+  let triggerEndIdx = -1;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    const prevTok = tokens[idx - 1];
+    const precededByDot = prevTok?.kind === 'punct' && prevTok.value === '.';
+
+    if (currentStmtTokens === 0) {
+      if (
+        bodyParenDepth === 0 &&
+        bodyCaseDepth === 0 &&
+        isUnquotedKeyword(tok, 'end') &&
+        !precededByDot
+      ) {
+        if (completedStatements < 1) {
+          throw new ResearchHttpError(
+            500,
+            'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+            `${contextLabel} TRIGGER BEGIN...END 본문이 비어 있습니다.`,
+          );
+        }
+        triggerEndIdx = idx;
+        break;
+      }
+      if (
+        tok.kind !== 'ident' ||
+        tok.quoted ||
+        !TRIGGER_BODY_STATEMENT_STARTERS.has(toSqliteAsciiLower(tok.value))
+      ) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER BEGIN...END 내부 허용 문장 검증 실패.`,
+        );
+      }
+      currentStmtTokens = 1;
+      idx += 1;
+      continue;
+    }
+
+    if (tok.kind === 'punct' && tok.value === '(') {
+      bodyParenDepth += 1;
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === 'punct' && tok.value === ')') {
+      bodyParenDepth -= 1;
+      if (bodyParenDepth < 0) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER 본문 괄호 균형 검증 실패.`,
+        );
+      }
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (isUnquotedKeyword(tok, 'case') && !precededByDot) {
+      bodyCaseDepth += 1;
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (bodyCaseDepth > 0 && isUnquotedKeyword(tok, 'end') && !precededByDot) {
+      bodyCaseDepth -= 1;
+      currentStmtTokens += 1;
+      idx += 1;
+      continue;
+    }
+    if (tok.kind === 'punct' && tok.value === ';') {
+      if (bodyParenDepth !== 0 || bodyCaseDepth !== 0) {
+        throw new ResearchHttpError(
+          500,
+          'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+          `${contextLabel} TRIGGER 본문 내부 미종결 괄호/CASE 상태의 세미콜론이 감지되었습니다.`,
+        );
+      }
+      completedStatements += 1;
+      currentStmtTokens = 0;
+      idx += 1;
+      continue;
+    }
+
+    currentStmtTokens += 1;
+    idx += 1;
+  }
+
+  if (triggerEndIdx === -1) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER BEGIN...END 종결 키워드(END) 검증 실패.`,
+    );
+  }
+
+  const hasSingleTrailingSemicolon =
+    triggerEndIdx === tokens.length - 2 &&
+    tokens[tokens.length - 1]?.kind === 'punct' &&
+    tokens[tokens.length - 1].value === ';';
+  if (triggerEndIdx !== tokens.length - 1 && !hasSingleTrailingSemicolon) {
+    throw new ResearchHttpError(
+      500,
+      'SCHEMA_MIGRATION_UNSUPPORTED_DEPENDENCY',
+      `${contextLabel} TRIGGER END 이후 최상위 다중 문장 또는 후행 토큰은 허용되지 않습니다.`,
+    );
+  }
 }
 
 function pickGenomeRowField(row: Record<string, unknown>, lowerColName: string): unknown {
@@ -3802,16 +4554,24 @@ export class ResearchStore {
    *   쓰기 잠금 업그레이드를 시도하므로, 타 프로세스가 `BEGIN IMMEDIATE`(`RESERVED` 잠금)를 쥐고 있는 찰나와 겹치면
    *   데드락 회피 규칙에 따라 `busy_timeout = 5000ms` 대기 없이 즉시 `SQLITE_BUSY`(`errcode: 5`)를 반환할 수 있다.
    * - 이를 해결하기 위해 단일 `this.db` 연결을 유지한 채(raw FD 오픈 `0`건 → POSIX `/proc/locks` 보존)
-   *   `budgetMs` 예산 내에서 `Atomics.wait` 지터 백오프로 재시도하고 완료 후 `busy_timeout = 5000`을 복원한다.
+   *   단조 시계(`performance.now()`) 기반 `budgetMs` 예산 내에서 `Atomics.wait` 지터 백오프로 재시도해
+   *   시스템 벽시계(NTP 등) 역행 영향을 원천 배제하고, 완료 후 `busy_timeout = 5000`을 복원한다.
    */
-  private ensureWalJournalMode(budgetMs = DEFAULT_SYNC_BUSY_TIMEOUT_MS): void {
+  private ensureWalJournalMode(
+    budgetMs = DEFAULT_SYNC_BUSY_TIMEOUT_MS,
+    monotonicNow: () => number = () => performance.now(),
+  ): void {
     if (this.researchDbPath === ':memory:') {
       this.db.exec('PRAGMA main.journal_mode = WAL;');
       return;
     }
 
     const sab = new Int32Array(new SharedArrayBuffer(4));
-    const deadlineMs = Date.now() + Math.max(0, Math.floor(budgetMs));
+    const safeBudgetMs = Number.isFinite(budgetMs)
+      ? Math.max(0, Math.floor(budgetMs))
+      : DEFAULT_SYNC_BUSY_TIMEOUT_MS;
+    const startMs = monotonicNow();
+    const deadlineMs = Number.isFinite(startMs) ? startMs + safeBudgetMs : Number.NaN;
     let backoffMs = 5;
 
     try {
@@ -3824,7 +4584,10 @@ export class ResearchStore {
           );
         }
 
-        const remainingBeforeAttempt = Math.max(1, deadlineMs - Date.now());
+        const nowBefore = monotonicNow();
+        const rawRemainingBefore =
+          Number.isFinite(deadlineMs) && Number.isFinite(nowBefore) ? deadlineMs - nowBefore : 0;
+        const remainingBeforeAttempt = Math.max(1, Math.ceil(rawRemainingBefore));
         this.db.exec(
           `PRAGMA busy_timeout = ${Math.min(DEFAULT_SYNC_BUSY_TIMEOUT_MS, remainingBeforeAttempt)};`,
         );
@@ -3843,12 +4606,14 @@ export class ResearchStore {
           }
           return;
         } catch (err) {
-          const remainingAfterErr = deadlineMs - Date.now();
-          if (!isSqliteBusyError(err) || remainingAfterErr <= 0) {
+          const nowAfter = monotonicNow();
+          const remainingAfterErr =
+            Number.isFinite(deadlineMs) && Number.isFinite(nowAfter) ? deadlineMs - nowAfter : 0;
+          if (!isSqliteBusyError(err) || !Number.isFinite(remainingAfterErr) || remainingAfterErr <= 0) {
             throw err;
           }
           const jitter = Math.floor(Math.random() * 4);
-          const waitMs = Math.max(1, Math.min(remainingAfterErr, backoffMs + jitter));
+          const waitMs = Math.max(1, Math.min(Math.ceil(remainingAfterErr), backoffMs + jitter));
           Atomics.wait(sab, 0, 0, waitMs);
           backoffMs = Math.min(50, backoffMs * 2);
         }
@@ -4430,7 +5195,7 @@ export class ResearchStore {
    */
   countCumulativeTrials(): number {
     const row = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM research_trials')
+      .prepare('SELECT COUNT(*) AS cnt FROM main.research_trials')
       .get() as { cnt: unknown };
     return Number(row.cnt ?? 0);
   }
@@ -4441,7 +5206,7 @@ export class ResearchStore {
    */
   countPriorTrialsExcludingRun(runId: string): number {
     const row = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM research_trials WHERE run_id != ?')
+      .prepare('SELECT COUNT(*) AS cnt FROM main.research_trials WHERE run_id != ?')
       .get(runId) as { cnt: unknown };
     return Number(row.cnt ?? 0);
   }
@@ -4449,7 +5214,7 @@ export class ResearchStore {
   countActiveRuns(): number {
     this.reclaimExpiredAndOrphanRuns();
     const row = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM research_runs WHERE state IN ('queued','running')")
+      .prepare("SELECT COUNT(*) AS cnt FROM main.research_runs WHERE state IN ('queued','running')")
       .get() as { cnt: unknown };
     return Number(row.cnt ?? 0);
   }
@@ -4464,7 +5229,7 @@ export class ResearchStore {
     return this.inTransaction(() => {
       if (req.idempotencyKey !== null) {
         const existingRow = this.db
-          .prepare('SELECT * FROM research_runs WHERE idempotency_key = ?')
+          .prepare('SELECT * FROM main.research_runs WHERE idempotency_key = ?')
           .get(req.idempotencyKey) as Record<string, unknown> | undefined;
         if (existingRow) {
           const existing = this.mapRunRow(existingRow);
@@ -4507,7 +5272,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `INSERT INTO research_runs (
+          `INSERT INTO main.research_runs (
             id, idempotency_key, request_hash, state, revision,
             lease_owner, lease_expires_at, fencing_token,
             dataset_id, dataset_kind, dataset_sha, seed, mode, budget_preset,
@@ -4558,7 +5323,7 @@ export class ResearchStore {
   acquireRunLease(runId: string, leaseMs = 60_000): ResearchRunRecord | null {
     return this.inTransaction(() => {
       const row = this.db
-        .prepare('SELECT * FROM research_runs WHERE id = ?')
+        .prepare('SELECT * FROM main.research_runs WHERE id = ?')
         .get(runId) as Record<string, unknown> | undefined;
       if (!row) return null;
       const run = this.mapRunRow(row);
@@ -4571,7 +5336,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET state = 'running',
                lease_owner = ?,
                lease_expires_at = ?,
@@ -4609,7 +5374,7 @@ export class ResearchStore {
       const expiresIso = new Date(nowMs + (params.leaseMs ?? 60_000)).toISOString();
       const res = this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET lease_expires_at = ?,
                updated_at = ?
            WHERE id = ?
@@ -4658,7 +5423,7 @@ export class ResearchStore {
       }
 
       const row = this.db
-        .prepare('SELECT * FROM research_runs WHERE id = ?')
+        .prepare('SELECT * FROM main.research_runs WHERE id = ?')
         .get(params.runId) as Record<string, unknown> | undefined;
       if (!row) {
         return {
@@ -4694,7 +5459,7 @@ export class ResearchStore {
 
       if (normalizedTrialKey !== null) {
         const existingTrialRow = this.db
-          .prepare('SELECT * FROM research_trials WHERE run_id = ? AND trial_key = ?')
+          .prepare('SELECT * FROM main.research_trials WHERE run_id = ? AND trial_key = ?')
           .get(params.runId, normalizedTrialKey) as Record<string, unknown> | undefined;
 
         if (existingTrialRow) {
@@ -4709,7 +5474,7 @@ export class ResearchStore {
 
           this.db
             .prepare(
-              `UPDATE research_runs
+              `UPDATE main.research_runs
                SET lease_expires_at = ?, updated_at = ?
                WHERE id = ? AND state = 'running' AND lease_owner = ? AND fencing_token = ?`,
             )
@@ -4728,7 +5493,7 @@ export class ResearchStore {
 
           this.db
             .prepare(
-              `UPDATE research_trials
+              `UPDATE main.research_trials
                SET status = 'registered',
                    parent_genome_id = ?,
                    family = ?,
@@ -4759,7 +5524,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `INSERT INTO research_trials (
+          `INSERT INTO main.research_trials (
             trial_id, run_id, trial_key, lineage_id, genome_id, parent_genome_id,
             family, unconstrained, status,
             train_score, holdout_score, metric_vector_json, hard_gates_passed, gate_failures_json,
@@ -4782,7 +5547,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET lease_expires_at = ?, updated_at = ?
            WHERE id = ? AND state = 'running' AND lease_owner = ? AND fencing_token = ?`,
         )
@@ -4846,7 +5611,7 @@ export class ResearchStore {
       }
 
       const row = this.db
-        .prepare('SELECT * FROM research_runs WHERE id = ?')
+        .prepare('SELECT * FROM main.research_runs WHERE id = ?')
         .get(params.runId) as Record<string, unknown> | undefined;
       if (!row) return false;
       const run = this.mapRunRow(row);
@@ -4856,13 +5621,13 @@ export class ResearchStore {
         run.fencingToken !== params.fencingToken
       ) {
         this.db
-          .prepare("UPDATE research_trials SET status = 'cancelled' WHERE trial_id = ? AND status = 'registered'")
+          .prepare("UPDATE main.research_trials SET status = 'cancelled' WHERE trial_id = ? AND status = 'registered'")
           .run(params.trialId);
         return false;
       }
 
       const trialRow = this.db
-        .prepare('SELECT genome_id, status FROM research_trials WHERE trial_id = ? AND run_id = ?')
+        .prepare('SELECT genome_id, status FROM main.research_trials WHERE trial_id = ? AND run_id = ?')
         .get(params.trialId, params.runId) as { genome_id: unknown; status: unknown } | undefined;
       if (!trialRow) {
         throw new ResearchHttpError(
@@ -4904,7 +5669,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `UPDATE research_trials
+          `UPDATE main.research_trials
            SET status = 'scored',
                train_score = ?,
                holdout_score = ?,
@@ -4931,7 +5696,7 @@ export class ResearchStore {
       if (params.checkpoint) {
         this.db
           .prepare(
-            `UPDATE research_runs
+            `UPDATE main.research_runs
              SET checkpoint_json = ?, updated_at = ?
              WHERE id = ? AND state = 'running' AND lease_owner = ? AND fencing_token = ?`,
           )
@@ -4987,7 +5752,7 @@ export class ResearchStore {
       }
 
       const row = this.db
-        .prepare('SELECT * FROM research_runs WHERE id = ?')
+        .prepare('SELECT * FROM main.research_runs WHERE id = ?')
         .get(params.runId) as Record<string, unknown> | undefined;
       if (!row) return false;
       const run = this.mapRunRow(row);
@@ -4997,13 +5762,13 @@ export class ResearchStore {
         run.fencingToken !== params.fencingToken
       ) {
         this.db
-          .prepare("UPDATE research_trials SET status = 'cancelled' WHERE trial_id = ? AND status = 'registered'")
+          .prepare("UPDATE main.research_trials SET status = 'cancelled' WHERE trial_id = ? AND status = 'registered'")
           .run(params.trialId);
         return false;
       }
 
       const trialRow = this.db
-        .prepare('SELECT genome_id, status FROM research_trials WHERE trial_id = ? AND run_id = ?')
+        .prepare('SELECT genome_id, status FROM main.research_trials WHERE trial_id = ? AND run_id = ?')
         .get(params.trialId, params.runId) as { genome_id: unknown; status: unknown } | undefined;
       if (!trialRow) {
         throw new ResearchHttpError(
@@ -5046,7 +5811,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `UPDATE research_trials
+          `UPDATE main.research_trials
            SET status = 'scored',
                train_score = ?,
                holdout_score = ?,
@@ -5082,7 +5847,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET progress_json = ?,
                checkpoint_json = ?,
                updated_at = ?
@@ -5133,7 +5898,7 @@ export class ResearchStore {
   }): ResearchRunRecord | null {
     return this.inTransaction(() => {
       const row = this.db
-        .prepare('SELECT * FROM research_runs WHERE id = ?')
+        .prepare('SELECT * FROM main.research_runs WHERE id = ?')
         .get(params.runId) as Record<string, unknown> | undefined;
       if (!row) return null;
       const run = this.mapRunRow(row);
@@ -5165,7 +5930,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET state = 'completed',
                dataset_sha = COALESCE(?, dataset_sha),
                progress_json = ?,
@@ -5215,7 +5980,7 @@ export class ResearchStore {
   }): ResearchRunRecord | null {
     return this.inTransaction(() => {
       const row = this.db
-        .prepare('SELECT * FROM research_runs WHERE id = ?')
+        .prepare('SELECT * FROM main.research_runs WHERE id = ?')
         .get(params.runId) as Record<string, unknown> | undefined;
       if (!row) return null;
       const run = this.mapRunRow(row);
@@ -5232,7 +5997,7 @@ export class ResearchStore {
       const now = new Date(this.nowFn()).toISOString();
       this.db
         .prepare(
-          `UPDATE research_trials
+          `UPDATE main.research_trials
            SET status = 'failed', gate_failures_json = ?
            WHERE run_id = ? AND status = 'registered'`,
         )
@@ -5240,7 +6005,7 @@ export class ResearchStore {
 
       this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET state = 'failed',
                error_code = ?,
                lease_owner = NULL,
@@ -5285,12 +6050,12 @@ export class ResearchStore {
 
       const now = new Date(this.nowFn()).toISOString();
       this.db
-        .prepare("UPDATE research_trials SET status = 'cancelled' WHERE run_id = ? AND status = 'registered'")
+        .prepare("UPDATE main.research_trials SET status = 'cancelled' WHERE run_id = ? AND status = 'registered'")
         .run(runId);
 
       const pauseRes = this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET state = 'paused',
                lease_owner = NULL,
                lease_expires_at = NULL,
@@ -5351,7 +6116,7 @@ export class ResearchStore {
       const now = new Date(this.nowFn()).toISOString();
       const resumeRes = this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET state = 'queued',
                fencing_token = fencing_token + 1,
                revision = revision + 1,
@@ -5424,7 +6189,7 @@ export class ResearchStore {
 
       const now = new Date(this.nowFn()).toISOString();
       this.db
-        .prepare("UPDATE research_trials SET status = 'cancelled' WHERE run_id = ? AND status = 'registered'")
+        .prepare("UPDATE main.research_trials SET status = 'cancelled' WHERE run_id = ? AND status = 'registered'")
         .run(runId);
 
       const partialSummary: ResearchRunSummary = run.summary ?? {
@@ -5448,7 +6213,7 @@ export class ResearchStore {
 
       const cancelRes = this.db
         .prepare(
-          `UPDATE research_runs
+          `UPDATE main.research_runs
            SET state = 'cancelled',
                summary_json = ?,
                lease_owner = NULL,
@@ -5484,7 +6249,7 @@ export class ResearchStore {
 
   getRun(runId: string): ResearchRunRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM research_runs WHERE id = ?')
+      .prepare('SELECT * FROM main.research_runs WHERE id = ?')
       .get(runId) as Record<string, unknown> | undefined;
     return row ? this.mapRunRow(row) : null;
   }
@@ -5501,10 +6266,10 @@ export class ResearchStore {
     const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
     const rows = options.state
       ? (this.db
-          .prepare('SELECT * FROM research_runs WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+          .prepare('SELECT * FROM main.research_runs WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
           .all(options.state, limit) as Array<Record<string, unknown>>)
       : (this.db
-          .prepare('SELECT * FROM research_runs ORDER BY created_at DESC, rowid DESC LIMIT ?')
+          .prepare('SELECT * FROM main.research_runs ORDER BY created_at DESC, rowid DESC LIMIT ?')
           .all(limit) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapRunRow(r));
   }
@@ -5518,14 +6283,14 @@ export class ResearchStore {
     const rows = this.db
       .prepare(
         `SELECT run_id, seq, event_type, payload_json, created_at
-         FROM research_run_events
+         FROM main.research_run_events
          WHERE run_id = ? AND seq > ?
          ORDER BY seq ASC`,
       )
       .all(runId, afterSeq) as Array<Record<string, unknown>>;
 
     const maxRow = this.db
-      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM research_run_events WHERE run_id = ?')
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM main.research_run_events WHERE run_id = ?')
       .get(runId) as { max_seq: unknown };
 
     const events = rows.map((r) => ({
@@ -5545,7 +6310,7 @@ export class ResearchStore {
 
   listTrialsForRun(runId: string): ResearchTrialRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM research_trials WHERE run_id = ? ORDER BY rowid ASC')
+      .prepare('SELECT * FROM main.research_trials WHERE run_id = ? ORDER BY rowid ASC')
       .all(runId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapTrialRow(r));
   }
@@ -5556,7 +6321,7 @@ export class ResearchStore {
   getScoredTrialForRunAndGenome(runId: string, genomeId: string): ResearchTrialRecord | null {
     const row = this.db
       .prepare(
-        `SELECT * FROM research_trials
+        `SELECT * FROM main.research_trials
          WHERE run_id = ? AND genome_id = ? AND status = 'scored'
          ORDER BY rowid DESC LIMIT 1`,
       )
@@ -5580,10 +6345,14 @@ export class ResearchStore {
     if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(params.stage)) {
       throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 승격 단계입니다.');
     }
+    const serializedAblation =
+      params.ablation !== undefined && params.ablation !== null
+        ? serializeValidatedAblationInput(params.ablation)
+        : null;
     const now = params.now ?? new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO research_genomes (
+        `INSERT INTO main.research_genomes (
           genome_id, parent_genome_id, lineage_id, stage, family, unconstrained,
           genome_json, latest_metrics_json, ablation_json, guardrail_evidence_json,
           wfo_json, cpcv_json, stress_json, created_at, updated_at
@@ -5606,7 +6375,7 @@ export class ResearchStore {
         params.genome.risk.unconstrained ? 1 : 0,
         JSON.stringify(params.genome),
         params.latestMetrics ? JSON.stringify(params.latestMetrics) : null,
-        params.ablation ? JSON.stringify(params.ablation) : null,
+        serializedAblation,
         params.guardrailEvidence ? JSON.stringify(params.guardrailEvidence) : null,
         params.wfo ? JSON.stringify(params.wfo) : null,
         params.cpcv ? JSON.stringify(params.cpcv) : null,
@@ -5850,7 +6619,7 @@ export class ResearchStore {
     const serializedAblation = serializeValidatedAblationInput(params.ablation);
 
     if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
-      return { persisted: false, existingAblation: null };
+      return { persisted: false, existingAblation: null, storedCorrupt: false };
     }
 
     if (params.beforeCommitHook) {
@@ -5858,7 +6627,7 @@ export class ResearchStore {
     }
 
     if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
-      return { persisted: false, existingAblation: null };
+      return { persisted: false, existingAblation: null, storedCorrupt: false };
     }
 
     return this.runVerifiedImmediateWriteTx<AtomicAblationCasResult>({
@@ -5869,7 +6638,7 @@ export class ResearchStore {
         if (this.closed || this.closeController.signal.aborted || params.signal?.aborted) {
           return {
             commit: false,
-            value: { persisted: false, existingAblation: null },
+            value: { persisted: false, existingAblation: null, storedCorrupt: false },
           };
         }
         const now = new Date().toISOString();
@@ -5882,7 +6651,7 @@ export class ResearchStore {
         if (Number(updateResult.changes ?? 0) === 1) {
           return {
             commit: true,
-            value: { persisted: true, existingAblation: null },
+            value: { persisted: true, existingAblation: null, storedCorrupt: false },
           };
         }
 
@@ -5890,12 +6659,22 @@ export class ResearchStore {
           .prepare(
             'SELECT ablation_json AS ablation_json FROM main.research_genomes WHERE genome_id = ?',
           )
-          .get(params.genomeId) as { ablation_json?: unknown } | undefined;
+          .get(params.genomeId) as Record<string, unknown> | undefined;
+        const rawStored = existingRow
+          ? pickGenomeRowField(existingRow, 'ablation_json')
+          : undefined;
+        const parsedExisting = parseStoredAblationRecord(rawStored);
+        const storedCorrupt =
+          existingRow !== undefined &&
+          rawStored !== null &&
+          rawStored !== undefined &&
+          parsedExisting === null;
         return {
           commit: false,
           value: {
             persisted: false,
-            existingAblation: parseStoredAblationRecord(existingRow?.ablation_json),
+            existingAblation: parsedExisting,
+            storedCorrupt,
           },
         };
       },
@@ -5904,7 +6683,7 @@ export class ResearchStore {
 
   getGenome(genomeId: string): ResearchGenomeRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM research_genomes WHERE genome_id = ?')
+      .prepare('SELECT * FROM main.research_genomes WHERE genome_id = ?')
       .get(genomeId) as Record<string, unknown> | undefined;
     return row ? this.mapGenomeRow(row) : null;
   }
@@ -5923,7 +6702,7 @@ export class ResearchStore {
 
   listChildGenomes(parentGenomeId: string): ResearchGenomeRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM research_genomes WHERE parent_genome_id = ? ORDER BY created_at ASC')
+      .prepare('SELECT * FROM main.research_genomes WHERE parent_genome_id = ? ORDER BY created_at ASC')
       .all(parentGenomeId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapGenomeRow(r));
   }
@@ -5953,7 +6732,7 @@ export class ResearchStore {
     args.push(limit);
 
     const rows = this.db
-      .prepare(`SELECT * FROM research_genomes ${whereSql} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
+      .prepare(`SELECT * FROM main.research_genomes ${whereSql} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
       .all(...args) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapGenomeRow(r));
   }
@@ -5964,7 +6743,7 @@ export class ResearchStore {
   createArenaSession(session: ResearchArenaSessionRecord): ResearchArenaSessionRecord {
     this.db
       .prepare(
-        `INSERT INTO research_arena_sessions (
+        `INSERT INTO main.research_arena_sessions (
           id, dataset_id, dataset_kind, dataset_sha, speed_mode, state,
           revision, tape_cursor, total_bars, halted_at_seq, final_ledger_hash,
           genome_ids_json, standings_json, telemetry_json, events_json,
@@ -6004,7 +6783,7 @@ export class ResearchStore {
     return this.inTransaction(() => {
       const result = this.db
         .prepare(
-          `UPDATE research_arena_sessions
+          `UPDATE main.research_arena_sessions
            SET state = ?,
                revision = revision + 1,
                tape_cursor = ?,
@@ -6052,7 +6831,7 @@ export class ResearchStore {
 
   getArenaSession(arenaId: string): ResearchArenaSessionRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM research_arena_sessions WHERE id = ?')
+      .prepare('SELECT * FROM main.research_arena_sessions WHERE id = ?')
       .get(arenaId) as Record<string, unknown> | undefined;
     return row ? this.mapArenaRow(row) : null;
   }
@@ -6074,11 +6853,11 @@ export class ResearchStore {
     const rows = options.state
       ? (this.db
           .prepare(
-            'SELECT * FROM research_arena_sessions WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+            'SELECT * FROM main.research_arena_sessions WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
           )
           .all(options.state, limit) as Array<Record<string, unknown>>)
       : (this.db
-          .prepare('SELECT * FROM research_arena_sessions ORDER BY created_at DESC, rowid DESC LIMIT ?')
+          .prepare('SELECT * FROM main.research_arena_sessions ORDER BY created_at DESC, rowid DESC LIMIT ?')
           .all(limit) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapArenaRow(r));
   }
@@ -6086,7 +6865,7 @@ export class ResearchStore {
   private insertCandidateRow(candidate: ResearchCandidateRecord): ResearchCandidateRecord {
     this.db
       .prepare(
-        `INSERT INTO research_candidates (
+        `INSERT INTO main.research_candidates (
           id, run_id, genome_id, artifact_hash, eligible, recommended_stage,
           primary_reason, reasons_json, compatible_contract_dto_json, evidence_json, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -6157,7 +6936,7 @@ export class ResearchStore {
 
   getCandidate(candidateId: string): ResearchCandidateRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM research_candidates WHERE id = ?')
+      .prepare('SELECT * FROM main.research_candidates WHERE id = ?')
       .get(candidateId) as Record<string, unknown> | undefined;
     return row ? this.mapCandidateRow(row) : null;
   }
@@ -6168,11 +6947,11 @@ export class ResearchStore {
       options.eligible !== undefined
         ? (this.db
             .prepare(
-              'SELECT * FROM research_candidates WHERE eligible = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+              'SELECT * FROM main.research_candidates WHERE eligible = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
             )
             .all(options.eligible ? 1 : 0, limit) as Array<Record<string, unknown>>)
         : (this.db
-            .prepare('SELECT * FROM research_candidates ORDER BY created_at DESC, rowid DESC LIMIT ?')
+            .prepare('SELECT * FROM main.research_candidates ORDER BY created_at DESC, rowid DESC LIMIT ?')
             .all(limit) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapCandidateRow(r));
   }
@@ -6187,7 +6966,7 @@ export class ResearchStore {
     const versionNum = Number(row.version);
     const evRows = this.db
       .prepare(
-        'SELECT * FROM corporate_action_events WHERE ledger_version <= ? ORDER BY ledger_version ASC, rowid ASC',
+        'SELECT * FROM main.corporate_action_events WHERE ledger_version <= ? ORDER BY ledger_version ASC, rowid ASC',
       )
       .all(versionNum) as Array<Record<string, unknown>>;
     const eventsUpToVersion = evRows.map((r) => this.mapCorporateActionEventRow(r));
@@ -6199,7 +6978,7 @@ export class ResearchStore {
    */
   getLatestCorporateActionLedgerVersion(): CorporateActionLedgerVersionRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM corporate_action_ledger_versions ORDER BY version DESC LIMIT 1')
+      .prepare('SELECT * FROM main.corporate_action_ledger_versions ORDER BY version DESC LIMIT 1')
       .get() as Record<string, unknown> | undefined;
     if (!row) {
       if (this.countCorporateActionEvents() > 0) {
@@ -6220,7 +6999,7 @@ export class ResearchStore {
   getCorporateActionLedgerVersion(version: number): CorporateActionLedgerVersionRecord | null {
     if (!Number.isSafeInteger(version) || version < 1) return null;
     const row = this.db
-      .prepare('SELECT * FROM corporate_action_ledger_versions WHERE version = ?')
+      .prepare('SELECT * FROM main.corporate_action_ledger_versions WHERE version = ?')
       .get(version) as Record<string, unknown> | undefined;
     return row ? this.mapAndVerifyCorporateActionLedgerVersionRow(row) : null;
   }
@@ -6231,7 +7010,7 @@ export class ResearchStore {
   listCorporateActionLedgerVersions(limit = 50): CorporateActionLedgerVersionRecord[] {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
-      .prepare('SELECT * FROM corporate_action_ledger_versions ORDER BY version DESC LIMIT ?')
+      .prepare('SELECT * FROM main.corporate_action_ledger_versions ORDER BY version DESC LIMIT ?')
       .all(safeLimit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapAndVerifyCorporateActionLedgerVersionRow(r));
   }
@@ -6281,7 +7060,7 @@ export class ResearchStore {
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
       .prepare(
-        `SELECT * FROM corporate_action_events ${whereSql} ORDER BY code ASC, ex_date ASC, event_id ASC`,
+        `SELECT * FROM main.corporate_action_events ${whereSql} ORDER BY code ASC, ex_date ASC, event_id ASC`,
       )
       .all(...args) as Array<Record<string, unknown>>;
 
@@ -6315,7 +7094,7 @@ export class ResearchStore {
   countCorporateActionEvents(): number {
     return Number(
       (
-        this.db.prepare('SELECT COUNT(*) AS cnt FROM corporate_action_events').get() as {
+        this.db.prepare('SELECT COUNT(*) AS cnt FROM main.corporate_action_events').get() as {
           cnt: unknown;
         }
       ).cnt ?? 0,
@@ -6339,7 +7118,7 @@ export class ResearchStore {
       const latestVersion = this.getLatestCorporateActionLedgerVersion();
       const existingRows = this.db
         .prepare(
-          'SELECT * FROM corporate_action_events ORDER BY ledger_version ASC, rowid ASC',
+          'SELECT * FROM main.corporate_action_events ORDER BY ledger_version ASC, rowid ASC',
         )
         .all() as Array<Record<string, unknown>>;
       const existingEvents = existingRows.map((r) => this.mapCorporateActionEventRow(r));
@@ -6386,7 +7165,7 @@ export class ResearchStore {
       const verifiedAt = evaluated.resolvedStatus === 'verified' ? nowIso : null;
       const verRes = this.db
         .prepare(
-          `INSERT INTO corporate_action_ledger_versions (
+          `INSERT INTO main.corporate_action_ledger_versions (
             events_sha256, rule_version, coverage_json, status,
             cross_check_report_json, verified_at, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -6403,7 +7182,7 @@ export class ResearchStore {
 
       const newVersionNum = Number(verRes.lastInsertRowid);
       const insEventStmt = this.db.prepare(
-        `INSERT INTO corporate_action_events (
+        `INSERT INTO main.corporate_action_events (
           event_id, code, event_type, announce_date, ex_date,
           ratio_num, ratio_den, ex_base_price, prev_close_ref, cash_amount,
           source_kind, source_url, source_doc_sha256, rule_version,
@@ -6470,14 +7249,14 @@ export class ResearchStore {
     const countQuery = (sql: string) =>
       Number((this.db.prepare(sql).get() as { cnt: unknown }).cnt ?? 0);
     return {
-      genomes: countQuery('SELECT COUNT(*) AS cnt FROM research_genomes'),
-      seeds: countQuery("SELECT COUNT(*) AS cnt FROM research_genomes WHERE lineage_id LIKE 'lin-seed-%'"),
-      runs: countQuery('SELECT COUNT(*) AS cnt FROM research_runs'),
-      activeRuns: countQuery("SELECT COUNT(*) AS cnt FROM research_runs WHERE state IN ('queued','running')"),
-      completedRuns: countQuery("SELECT COUNT(*) AS cnt FROM research_runs WHERE state = 'completed'"),
-      trialsCumulative: countQuery('SELECT COUNT(*) AS cnt FROM research_trials'),
-      arenaSessions: countQuery('SELECT COUNT(*) AS cnt FROM research_arena_sessions'),
-      candidates: countQuery('SELECT COUNT(*) AS cnt FROM research_candidates'),
+      genomes: countQuery('SELECT COUNT(*) AS cnt FROM main.research_genomes'),
+      seeds: countQuery("SELECT COUNT(*) AS cnt FROM main.research_genomes WHERE lineage_id LIKE 'lin-seed-%'"),
+      runs: countQuery('SELECT COUNT(*) AS cnt FROM main.research_runs'),
+      activeRuns: countQuery("SELECT COUNT(*) AS cnt FROM main.research_runs WHERE state IN ('queued','running')"),
+      completedRuns: countQuery("SELECT COUNT(*) AS cnt FROM main.research_runs WHERE state = 'completed'"),
+      trialsCumulative: countQuery('SELECT COUNT(*) AS cnt FROM main.research_trials'),
+      arenaSessions: countQuery('SELECT COUNT(*) AS cnt FROM main.research_arena_sessions'),
+      candidates: countQuery('SELECT COUNT(*) AS cnt FROM main.research_candidates'),
     };
   }
 

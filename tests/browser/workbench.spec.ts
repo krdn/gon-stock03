@@ -78,7 +78,10 @@ test('manual order is confirmed, filled later, and reflected in portfolio; watch
   await page.request.post('/api/watchlist', { headers: { 'X-Workbench': 'local' }, data: { code: '035420' } });
 });
 test('strategy saves, automatic replay advances, backtest computes, halt stops and blocks new orders', async ({ page, request }) => {
-  await page.goto('/strategies'); await page.getByLabel('전략 이름').fill('브라우저 검증 전략'); await page.getByRole('button', { name: '전략 저장', exact: true }).click();
+  await page.goto('/strategies');
+  await expect(page.getByRole('button', { name: '전략 저장', exact: true })).toBeEnabled();
+  await page.getByLabel('전략 이름').fill('브라우저 검증 전략');
+  await page.getByRole('button', { name: '전략 저장', exact: true }).click();
   await expect(page.getByRole('heading', { name: '브라우저 검증 전략' })).toBeVisible();
   await page.getByRole('button', { name: '전략 시작', exact: true }).first().click();
   const before = (await (await request.get('/api/state')).json()).tick;

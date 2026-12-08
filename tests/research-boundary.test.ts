@@ -1791,10 +1791,15 @@ test('scripts/research-autopilot.ts 음성(negative) 우회 테스트: 비허용
   assert.ok(violations.some((v) => v.includes('동적 import')), `동적 import 차단 누락: ${violations.join('; ')}`);
 });
 
-/** scripts/sync-adjusted-daily.ts에서 허용하는 상대 유틸 import 화이트리스트(순수 공유 모듈만 허용, server/* 전면 금지). */
-const ALLOWED_SYNC_DAILY_RELATIVE_IMPORTS = new Set([
-  '../shared/krx-calendar.ts',
-  '../shared/market-data.ts',
+/** scripts/sync-adjusted-daily.ts 및 하위 분할 모듈 디렉터리 경로. */
+const SYNC_DAILY_ENTRY_PATH = join(REPO_ROOT, 'scripts', 'sync-adjusted-daily.ts');
+const SYNC_DAILY_MODULE_DIR = join(REPO_ROOT, 'scripts', 'sync-adjusted-daily');
+
+/** scripts/sync-adjusted-daily 모듈군에서 허용하는 저장소 공유 유틸 화이트리스트(순수 공유 모듈만 허용, server/* 전면 금지). */
+const ALLOWED_SYNC_DAILY_SHARED_TARGETS = new Set([
+  'shared/krx-calendar.ts',
+  'shared/market-data.ts',
+  'shared/quant/corporate-actions.ts',
 ]);
 
 /**
@@ -2320,6 +2325,18 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
       continue;
     }
     if (entry.kind === 'export') {
+      const isEntryReexportOfSubmodule =
+        resolve(filePath) === resolve(SYNC_DAILY_ENTRY_PATH) &&
+        entry.specifier.startsWith('./') &&
+        entry.specifier.endsWith('.ts') &&
+        isPathInsideDir(resolve(dirname(filePath), entry.specifier), SYNC_DAILY_MODULE_DIR);
+      if (isEntryReexportOfSubmodule) {
+        const resolvedSub = resolve(dirname(filePath), entry.specifier);
+        if (!existsSync(resolvedSub)) {
+          violations.push(`${relFile}: 존재하지 않는 내부 분할 모듈 re-export('${entry.specifier}').`);
+        }
+        continue;
+      }
       violations.push(`${relFile}: 외부 모듈 re-export는 금지됩니다('${entry.specifier}').`);
       continue;
     }
@@ -2339,8 +2356,21 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
       }
       continue;
     }
-    if (ALLOWED_SYNC_DAILY_RELATIVE_IMPORTS.has(entry.specifier)) {
-      continue;
+    if (entry.specifier.startsWith('./') || entry.specifier.startsWith('../')) {
+      if (!entry.specifier.endsWith('.ts')) {
+        violations.push(`${relFile}: 상대 import에는 .ts 확장자를 명시해야 합니다('${entry.specifier}').`);
+        continue;
+      }
+      const cand = resolve(dirname(filePath), entry.specifier);
+      const relTarget = relative(REPO_ROOT, cand).replaceAll('\\', '/');
+      const isAllowedShared = ALLOWED_SYNC_DAILY_SHARED_TARGETS.has(relTarget);
+      const isAllowedSubmodule = isPathInsideDir(cand, SYNC_DAILY_MODULE_DIR);
+      if (isAllowedShared || isAllowedSubmodule) {
+        if (!existsSync(cand)) {
+          violations.push(`${relFile}: 존재하지 않는 상대 모듈 import('${entry.specifier}').`);
+        }
+        continue;
+      }
     }
     violations.push(`${relFile}: 허용 목록 외 값 import가 금지됩니다('${entry.specifier}').`);
   }
@@ -2348,15 +2378,78 @@ function checkSyncAdjustedDailyScriptSource(filePath: string, source: string): s
   return Array.from(new Set(violations));
 }
 
-test('scripts/sync-adjusted-daily.ts는 허용 import 화이트리스트·최상위 단일 dailyApiRequest fetch·UNIX_SOCKET_PATH listen·금지 경로/식별자 0건을 만족한다', () => {
-  const syncScriptPath = join(REPO_ROOT, 'scripts', 'sync-adjusted-daily.ts');
-  assert.equal(existsSync(syncScriptPath), true, 'scripts/sync-adjusted-daily.ts 파일이 존재해야 합니다.');
-  const source = readFileSync(syncScriptPath, 'utf8');
-  const violations = checkSyncAdjustedDailyScriptSource(syncScriptPath, source);
+test('scripts/sync-adjusted-daily.ts 및 scripts/sync-adjusted-daily/*.ts 전체는 허용 import 화이트리스트·단일 dailyApiRequest fetch·UNIX_SOCKET_PATH listen·순환 의존 0건·금지 경로/식별자 0건을 만족한다', () => {
+  assert.equal(existsSync(SYNC_DAILY_ENTRY_PATH), true, 'scripts/sync-adjusted-daily.ts 파일이 존재해야 합니다.');
+  const subModuleFiles = collectTsFiles(SYNC_DAILY_MODULE_DIR);
+  assert.ok(subModuleFiles.length >= 4, `분할 하위 모듈이 최소 4개 이상 존재해야 합니다(현재: ${subModuleFiles.length}개).`);
+
+  const allSyncFiles = [SYNC_DAILY_ENTRY_PATH, ...subModuleFiles];
+  const allViolations: string[] = [];
+  const adjGraph = new Map<string, string[]>();
+  let filesWithFetch = 0;
+  let filesWithNodeNet = 0;
+
+  for (const filePath of allSyncFiles) {
+    const source = readFileSync(filePath, 'utf8');
+    allViolations.push(...checkSyncAdjustedDailyScriptSource(filePath, source));
+
+    const analysis = analyzeSourceAst(source);
+    const deps: string[] = [];
+    for (const entry of analysis.specifiers) {
+      if (entry.specifier === 'node:net' && !entry.isTypeOnly) {
+        filesWithNodeNet += 1;
+      }
+      if (!entry.isTypeOnly && (entry.specifier.startsWith('./') || entry.specifier.startsWith('../'))) {
+        const cand = resolve(dirname(filePath), entry.specifier);
+        if (cand === resolve(SYNC_DAILY_ENTRY_PATH) || isPathInsideDir(cand, SYNC_DAILY_MODULE_DIR)) {
+          deps.push(cand);
+        }
+      }
+    }
+    adjGraph.set(resolve(filePath), deps);
+
+    let hasFetchIdent = false;
+    walkAst(analysis.ast, (n) => {
+      if (n.type === 'Identifier' && n.name === 'fetch') hasFetchIdent = true;
+    });
+    if (hasFetchIdent) filesWithFetch += 1;
+  }
+
   assert.deepEqual(
-    violations,
+    allViolations,
     [],
-    `scripts/sync-adjusted-daily.ts 경계 위반:\n${violations.join('\n')}`,
+    `scripts/sync-adjusted-daily 모듈군 경계 위반:\n${allViolations.join('\n')}`,
+  );
+  assert.equal(filesWithFetch, 1, `sync-adjusted-daily 모듈군 전체에서 fetch 사용 파일은 1개(kis-client.ts)만 허용됩니다(현재: ${filesWithFetch}개).`);
+  assert.equal(filesWithNodeNet, 1, `sync-adjusted-daily 모듈군 전체에서 node:net 사용 파일은 1개(lock.ts)만 허용됩니다(현재: ${filesWithNodeNet}개).`);
+
+  // 순환 import 0건 검증 (3-color DFS)
+  const color = new Map<string, 0 | 1 | 2>();
+  const cycles: string[] = [];
+  const dfs = (node: string, stack: string[]): void => {
+    color.set(node, 1);
+    for (const next of adjGraph.get(node) ?? []) {
+      const c = color.get(next) ?? 0;
+      if (c === 1) {
+        cycles.push([...stack, next].map((p) => relative(REPO_ROOT, p)).join(' -> '));
+      } else if (c === 0) {
+        dfs(next, [...stack, next]);
+      }
+    }
+    color.set(node, 2);
+  };
+  for (const node of adjGraph.keys()) {
+    if ((color.get(node) ?? 0) === 0) {
+      dfs(node, [node]);
+    }
+  }
+  assert.deepEqual(cycles, [], `sync-adjusted-daily 모듈군에 순환 import가 발견되었습니다: ${cycles.join('; ')}`);
+
+  const transitiveViolations = checkTransitiveImportGraph(allSyncFiles);
+  assert.deepEqual(
+    transitiveViolations,
+    [],
+    `sync-adjusted-daily 모듈군 전이 import 그래프 위반: ${transitiveViolations.join(', ')}`,
   );
 });
 

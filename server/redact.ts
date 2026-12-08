@@ -9,6 +9,10 @@
  * 한국투자증권(KIS) 자격증명·계좌번호 패턴을 구조화 객체 재귀 마스킹 및 문자열 정규식 양쪽에서 완전히 제거한다.
  */
 
+import { JsonDepthCursor, type JsonDepth } from './redact-json-cursor.ts';
+
+export { JsonDepthCursor, type JsonDepth };
+
 const ENV_SECRET_KEYS = [
   'GON_STOCK_ALERT_WEBHOOK_URL',
   'KIS_APP_KEY',
@@ -797,161 +801,6 @@ type ScanAuthParamListResult =
       firstKey: string;
     };
 
-type JsonDepth = 0 | 1 | 2;
-
-/**
- * 입력 문자열을 단방향 O(N)으로 따라가며 각 앵커 시작 위치의 JSON 직렬화 깊이(0=원문, 1=JSON, 2=이중 JSON)를
- * 정확히 추적한다(R8-M3). `"`가 없는 입력은 O(1) 즉시 `0`을 반환한다.
- */
-class JsonDepthCursor {
-  private readonly text: string;
-  private readonly enabled: boolean;
-  private pos = 0;
-  private inL1 = false;
-  private inL2 = false;
-  private sawJsonContainer = false;
-  private lastNonWsCode = 0;
-
-  constructor(text: string) {
-    this.text = text;
-    this.enabled = text.includes('"');
-  }
-
-  depthAt(target: number): JsonDepth {
-    if (!this.enabled) return 0;
-    const text = this.text;
-    let pos = this.pos;
-    let inL1 = this.inL1;
-    let inL2 = this.inL2;
-    let sawJsonContainer = this.sawJsonContainer;
-    let lastNonWsCode = this.lastNonWsCode;
-
-    while (pos < target) {
-      const ch = text.charCodeAt(pos);
-      if (ch === 10 /* '\n' */ || ch === 13 /* '\r' */) {
-        inL1 = false;
-        inL2 = false;
-        sawJsonContainer = false;
-        lastNonWsCode = ch;
-        pos += 1;
-        continue;
-      }
-
-      if (!inL1) {
-        if (ch === 123 /* '{' */ || ch === 91 /* '[' */) {
-          sawJsonContainer = true;
-          lastNonWsCode = ch;
-          pos += 1;
-          continue;
-        }
-        if (ch === 34 /* '"' */) {
-          // R9-M1: 평문 선행 `"` 오판 방지 — JSON 컨테이너({/[) 내부 구조 문맥 또는 직렬화 루트 문자열("{ / "[ / "\)일 때만 depth=1 진입
-          const isJsonStructPrev =
-            sawJsonContainer &&
-            (lastNonWsCode === 123 /* '{' */ ||
-              lastNonWsCode === 91 /* '[' */ ||
-              lastNonWsCode === 58 /* ':' */ ||
-              lastNonWsCode === 44 /* ',' */);
-          const nextCh = pos + 1 < text.length ? text.charCodeAt(pos + 1) : 0;
-          const isSerializedRootString =
-            (lastNonWsCode === 0 ||
-              lastNonWsCode === 10 ||
-              lastNonWsCode === 13 ||
-              lastNonWsCode === 61 /* '=' */) &&
-            (nextCh === 123 /* '{' */ || nextCh === 91 /* '[' */ || nextCh === 92 /* '\\' */);
-          if (isJsonStructPrev || isSerializedRootString) {
-            inL1 = true;
-            inL2 = false;
-          }
-          lastNonWsCode = 34;
-          pos += 1;
-          continue;
-        }
-        if (ch === 92 /* '\\' */) {
-          let bsEnd = pos;
-          while (bsEnd < target && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
-          const bs = bsEnd - pos;
-          if (bsEnd < target && text.charCodeAt(bsEnd) === 34 /* '"' */) {
-            if (
-              bs === 1 &&
-              (lastNonWsCode === 123 /* '{' */ ||
-                lastNonWsCode === 91 /* '[' */ ||
-                lastNonWsCode === 58 /* ':' */ ||
-                lastNonWsCode === 44 /* ',' */)
-            ) {
-              inL2 = !inL2;
-            }
-            lastNonWsCode = 34;
-            pos = bsEnd + 1;
-            continue;
-          }
-          lastNonWsCode = 92;
-          pos = bsEnd;
-          continue;
-        }
-        if (ch !== 32 && ch !== 9) {
-          lastNonWsCode = ch;
-        }
-        pos += 1;
-        continue;
-      }
-
-      // inL1 === true
-      if (ch === 34 /* '"' */) {
-        inL1 = false;
-        inL2 = false;
-        lastNonWsCode = 34;
-        pos += 1;
-        continue;
-      }
-      if (ch === 92 /* '\\' */) {
-        let bsEnd = pos;
-        while (bsEnd < target && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
-        const bs = bsEnd - pos;
-        if (bsEnd < target && text.charCodeAt(bsEnd) === 34 /* '"' */) {
-          if (bs % 2 === 0) {
-            // 짝수 백슬래시 뒤 '"'는 L1 JSON 문자열의 닫는 따옴표
-            inL1 = false;
-            inL2 = false;
-            lastNonWsCode = 34;
-          } else if (bs === 1) {
-            if (inL2) {
-              inL2 = false;
-              lastNonWsCode = 34;
-            } else if (
-              lastNonWsCode === 123 /* '{' */ ||
-              lastNonWsCode === 91 /* '[' */ ||
-              lastNonWsCode === 58 /* ':' */ ||
-              lastNonWsCode === 44 /* ',' */ ||
-              (lastNonWsCode === 34 /* '"' */ && pos === 1)
-            ) {
-              inL2 = true;
-            }
-          }
-          pos = bsEnd + 1;
-          continue;
-        }
-        if (!inL2) {
-          lastNonWsCode = 92;
-        }
-        pos = bsEnd;
-        continue;
-      }
-      if (!inL2 && ch !== 32 && ch !== 9) {
-        lastNonWsCode = ch;
-      }
-      pos += 1;
-    }
-
-    this.pos = pos;
-    this.inL1 = inL1;
-    this.inL2 = inL2;
-    this.sawJsonContainer = sawJsonContainer;
-    this.lastNonWsCode = lastNonWsCode;
-    return inL2 ? 2 : inL1 ? 1 : 0;
-  }
-}
-
 /**
  * `text[pos]` 직전에 연속된 백슬래시 개수를 반환한다.
  */
@@ -987,6 +836,15 @@ function skipHws(text: string, pos: number, jsonDepth: JsonDepth = 0): number {
           (i === pos ? countPrecedingBackslashes(text, i) % 4 === 0 : true)
         ) {
           i += 3;
+          continue;
+        }
+        // 단일 JSON 문자열 내부 '["Bearer\t..."]' 형태에서 L2로 진입한 직후의 원시 L1 탭(\t)도 공백으로 소비한다(#371 R2 Minor 1).
+        if (
+          i + 1 < len &&
+          text.charCodeAt(i + 1) === 116 /* 't' */ &&
+          (i === pos ? countPrecedingBackslashes(text, i) % 2 === 0 : true)
+        ) {
+          i += 2;
           continue;
         }
       } else if (
@@ -1032,7 +890,7 @@ function skipParamListSeparator(text: string, pos: number, jsonDepth: JsonDepth 
         i += 3;
         continue;
       }
-      if (jsonDepth !== 2 && i + 1 < len && text.charCodeAt(i + 1) === 116 /* 't' */) {
+      if (i + 1 < len && text.charCodeAt(i + 1) === 116 /* 't' */) {
         i += 2;
         continue;
       }
@@ -1179,8 +1037,25 @@ function scanQuotedValueAtDepth(
       return { kind: 'empty', end: pos };
     }
     if (jsonDepth >= 1) {
-      // JSON 문자열 내부의 비이스케이프 '"'는 여는 값이 아니라 닫는 경계
-      return null;
+      // JSON 문자열 내부의 비이스케이프 '"'가 닫는 경계(':', ',', '}', ']', 개행, EOF)면 보존하되,
+      // 비경계 토큰 문자가 바로 이어지는 비-JSON 오판 문맥에서는 Fail-Closed로 depth=0 인용 값 스캔으로 폴백한다(#371 R4).
+      let j = pos + 1;
+      while (j < len && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) {
+        j += 1;
+      }
+      if (j >= len) return null;
+      const next = text.charCodeAt(j);
+      if (
+        next === 58 /* ':' */ ||
+        next === 44 /* ',' */ ||
+        next === 125 /* '}' */ ||
+        next === 93 /* ']' */ ||
+        next === 10 /* '\n' */ ||
+        next === 13 /* '\r' */
+      ) {
+        return null;
+      }
+      return { kind: 'quoted', end: scanDoubleQuotedBodyAtDepth(text, pos + 1, 0) };
     }
     // `":` 같은 JSON 키 닫는 경계 거부
     let j = pos + 1;
@@ -1213,7 +1088,33 @@ function scanQuotedValueAtDepth(
         if (ESCAPED_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) {
           return { kind: 'empty', end: pos };
         }
-        return null;
+        // L2 닫는 경계('"', ':', ',', '}', ']', 개행/이스케이프 개행, EOF)는 보존하고,
+        // 비경계 일반 토큰 문자가 바로 이어지는 비-L2 오판 문맥만 Fail-Closed로 depth=1 인용 값 스캔으로 폴백한다(#371 R4).
+        let j = bsEnd + 1;
+        while (j < len && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) {
+          j += 1;
+        }
+        if (j >= len) return null;
+        const next = text.charCodeAt(j);
+        if (
+          next === 34 /* '"' */ ||
+          next === 58 /* ':' */ ||
+          next === 44 /* ',' */ ||
+          next === 125 /* '}' */ ||
+          next === 93 /* ']' */ ||
+          next === 10 /* '\n' */ ||
+          next === 13 /* '\r' */
+        ) {
+          return null;
+        }
+        if (next === 92 /* '\\' */) {
+          if (j + 1 >= len) return null;
+          const esc = text.charCodeAt(j + 1);
+          if (esc === 110 /* 'n' */ || esc === 114 /* 'r' */ || esc === 116 /* 't' */) {
+            return null;
+          }
+        }
+        return { kind: 'quoted', end: scanDoubleQuotedBodyAtDepth(text, bsEnd + 1, 1) };
       }
       if (jsonDepth === 0) {
         ESCAPED_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = pos;

@@ -7,6 +7,7 @@ import {
   type RefreshTrackerState,
   type SyncTimeoutHandle,
 } from '../src/pages/orders-helpers.ts';
+import { createAppResumeController } from '../src/lib/app-resume.ts';
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -289,6 +290,8 @@ test('runSyncStateAfterAction: 추월 선행 기록이 failed면 ignored 후에�
   void pending.then(() => {
     settled = true;
   });
+  // `Promise.race` 해소 → `pending` 완료 → `.then` 관찰까지 3틱 마이크로태스크 여유를 두고 미결 유지를 확인한다.
+  await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(settled, false, 'appliedOutcome=failed인 경우 후속 inFlight 대기 불변식을 유지해야 함');
@@ -347,4 +350,238 @@ test('runSyncStateAfterAction: 후속 대기 중 연쇄 추월 GET이 ok로 완�
   const outcome = await pending;
   assert.equal(outcome, 'ok');
   assert.equal(timers.active.size, 0);
+});
+
+test('createAppResumeController: 느린 네트워크 visible → hidden → visible 빠른 연속 전환 시 재관측 건너뛰기 및 구 응답 역전 차단', async () => {
+  const requests = { issued: 1, applied: 1 };
+  const tracker: RefreshTrackerState = { appliedSeq: 1, appliedOutcome: 'ok', inFlight: new Map() };
+  const resumeInFlightSeqRef: { current: number | null } = { current: null };
+  const resumeAbortRef: { current: AbortController | null } = { current: null };
+
+  let appliedLabel = 'initial';
+  let invalidateCount = 0;
+  let pollingActive = false;
+
+  interface PendingFetch {
+    seq: number;
+    signal?: AbortSignal;
+    deferred: ReturnType<typeof createDeferred<{ label: string }>>;
+    promise: Promise<RefreshStateOutcome>;
+  }
+  const fetches: PendingFetch[] = [];
+
+  // App.tsx의 refreshState 단조 시퀀스·finally 조건부 해제 계약을 그대로 재현
+  const refreshState = (externalSignal?: AbortSignal): Promise<RefreshStateOutcome> => {
+    const seq = ++requests.issued;
+    const deferred = createDeferred<{ label: string }>();
+    const run = (async (): Promise<RefreshStateOutcome> => {
+      try {
+        const payload = await deferred.promise;
+        if (seq < requests.applied) return 'ignored';
+        requests.applied = seq;
+        appliedLabel = payload.label;
+        tracker.appliedSeq = seq;
+        tracker.appliedOutcome = 'ok';
+        return 'ok';
+      } catch {
+        if (seq < requests.applied) return 'ignored';
+        requests.applied = seq;
+        tracker.appliedSeq = seq;
+        tracker.appliedOutcome = 'failed';
+        return 'failed';
+      } finally {
+        tracker.inFlight.delete(seq);
+        if (resumeInFlightSeqRef.current === seq) {
+          resumeInFlightSeqRef.current = null;
+          if (resumeAbortRef.current && externalSignal === resumeAbortRef.current.signal) {
+            resumeAbortRef.current = null;
+          }
+        }
+      }
+    })();
+    tracker.inFlight.set(seq, run);
+    fetches.push({ seq, signal: externalSignal, deferred, promise: run });
+    return run;
+  };
+
+  const controller = createAppResumeController({
+    requests,
+    tracker,
+    resumeInFlightSeqRef,
+    resumeAbortRef,
+    invalidateResume: () => {
+      invalidateCount += 1;
+    },
+    refreshState,
+    startPolling: () => {
+      pollingActive = true;
+    },
+    stopPolling: () => {
+      pollingActive = false;
+    },
+  });
+
+  // 1) 첫 번째 visible 복귀: 요청 A 발행
+  controller.resume();
+  assert.equal(fetches.length, 1);
+  assert.equal(invalidateCount, 1);
+  assert.equal(pollingActive, true);
+  const reqA = fetches[0];
+  assert.equal(reqA.signal?.aborted, false);
+  assert.equal(resumeInFlightSeqRef.current, reqA.seq);
+
+  // 동일 복귀 시점의 중복 pageshow(persisted)는 추가 요청 없이 중복 차단 유지
+  controller.resume();
+  assert.equal(fetches.length, 1, '동일 복귀 시점의 중복 resume은 1회로 병합되어야 함');
+
+  // 2) 요청 A가 느린 네트워크에서 아직 in-flight인 채로 즉시 hidden 전환
+  controller.onHide();
+  assert.equal(pollingActive, false);
+  assert.equal(reqA.signal?.aborted, true, 'hidden 전환 시 진행 중 복귀 요청을 AbortController로 취소해야 함');
+  assert.equal(resumeInFlightSeqRef.current, null);
+  assert.equal(resumeAbortRef.current, null);
+
+  // 3) 직후 두 번째 visible 복귀: 이전 취소된 seq 때문에 건너뛰지 않고 즉시 요청 B 발행
+  controller.resume();
+  assert.equal(fetches.length, 2, 'hidden 후 재복귀 시 새 재관측 요청을 건너뛰면 안 됨');
+  assert.equal(invalidateCount, 2);
+  const reqB = fetches[1];
+  assert.equal(reqB.signal?.aborted, false);
+  assert.equal(resumeInFlightSeqRef.current, reqB.seq);
+
+  // 4) 요청 B가 먼저 신 상태로 완료
+  reqB.deferred.resolve({ label: 'fresh-state-B' });
+  assert.equal(await reqB.promise, 'ok');
+  assert.equal(appliedLabel, 'fresh-state-B');
+  assert.equal(resumeInFlightSeqRef.current, null);
+  assert.equal(resumeAbortRef.current, null);
+
+  // 5) 요청 A가 AbortSignal을 무시하고 뒤늦게 구 상태로 도착해도 신 상태를 덮어쓰지 않음
+  reqA.deferred.resolve({ label: 'stale-state-A' });
+  assert.equal(await reqA.promise, 'ignored');
+  assert.equal(appliedLabel, 'fresh-state-B', '지연 도착한 구 응답이 최신 상태를 덮어쓰면 안 됨');
+});
+
+test('createAppResumeController: 구 요청이 신 요청 완료 전에 늦게 응답해도 신 요청의 resumeInFlightSeqRef나 상태를 건드리지 않는다', async () => {
+  const requests = { issued: 0, applied: 0 };
+  const tracker: RefreshTrackerState = { appliedSeq: 0, appliedOutcome: null, inFlight: new Map() };
+  const resumeInFlightSeqRef: { current: number | null } = { current: null };
+  const resumeAbortRef: { current: AbortController | null } = { current: null };
+  let appliedLabel = 'none';
+
+  const pending: { seq: number; deferred: ReturnType<typeof createDeferred<string>>; promise: Promise<RefreshStateOutcome> }[] = [];
+  const refreshState = (): Promise<RefreshStateOutcome> => {
+    const seq = ++requests.issued;
+    const deferred = createDeferred<string>();
+    const run = (async (): Promise<RefreshStateOutcome> => {
+      try {
+        const label = await deferred.promise;
+        if (seq < requests.applied) return 'ignored';
+        requests.applied = seq;
+        appliedLabel = label;
+        tracker.appliedSeq = seq;
+        tracker.appliedOutcome = 'ok';
+        return 'ok';
+      } finally {
+        tracker.inFlight.delete(seq);
+        if (resumeInFlightSeqRef.current === seq) {
+          resumeInFlightSeqRef.current = null;
+        }
+      }
+    })();
+    tracker.inFlight.set(seq, run);
+    pending.push({ seq, deferred, promise: run });
+    return run;
+  };
+
+  const controller = createAppResumeController({
+    requests,
+    tracker,
+    resumeInFlightSeqRef,
+    resumeAbortRef,
+    invalidateResume: () => {},
+    refreshState,
+    startPolling: () => {},
+    stopPolling: () => {},
+  });
+
+  controller.resume(); // req1
+  controller.onHide();
+  controller.resume(); // req2
+  assert.equal(pending.length, 2);
+  const [req1, req2] = pending;
+
+  // req2 진행 중에 req1이 먼저 해소돼도 req1은 ignored이며 req2의 resumeInFlightSeqRef를 덮어지우지 않음
+  req1.deferred.resolve('stale-1');
+  assert.equal(await req1.promise, 'ignored');
+  assert.equal(appliedLabel, 'none');
+  assert.equal(resumeInFlightSeqRef.current, req2.seq, '구 요청 finally가 신 요청 seq를 해제하면 안 됨');
+
+  req2.deferred.resolve('fresh-2');
+  assert.equal(await req2.promise, 'ok');
+  assert.equal(appliedLabel, 'fresh-2');
+  assert.equal(resumeInFlightSeqRef.current, null);
+});
+
+test('createAppResumeController: 요청 예외·취소·동기 throw 모든 경로에서 resumeInFlightSeqRef가 영구 잠기지 않는다', async () => {
+  const requests = { issued: 0, applied: 0 };
+  const tracker: RefreshTrackerState = { appliedSeq: 0, appliedOutcome: null, inFlight: new Map() };
+  const resumeInFlightSeqRef: { current: number | null } = { current: null };
+  const resumeAbortRef: { current: AbortController | null } = { current: null };
+
+  let mode: 'reject' | 'sync-throw' | 'ok' = 'reject';
+  let calls = 0;
+
+  const controller = createAppResumeController({
+    requests,
+    tracker,
+    resumeInFlightSeqRef,
+    resumeAbortRef,
+    invalidateResume: () => {},
+    refreshState: () => {
+      calls += 1;
+      const seq = ++requests.issued;
+      if (mode === 'sync-throw') {
+        throw new Error('sync_failure');
+      }
+      if (mode === 'reject') {
+        const rejected = Promise.reject(new Error('network_error'));
+        tracker.inFlight.set(seq, rejected);
+        void rejected.catch(() => {
+          tracker.inFlight.delete(seq);
+        });
+        return rejected;
+      }
+      const ok = Promise.resolve<'ok'>('ok');
+      tracker.inFlight.set(seq, ok);
+      void ok.finally(() => {
+        tracker.inFlight.delete(seq);
+      });
+      return ok;
+    },
+    startPolling: () => {},
+    stopPolling: () => {},
+  });
+
+  // 1) 비동기 reject 경로
+  controller.resume();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(resumeInFlightSeqRef.current, null, '비동기 reject 후 resumeInFlightSeqRef 해제 필요');
+  assert.equal(resumeAbortRef.current, null);
+
+  // 2) 동기 throw 경로
+  mode = 'sync-throw';
+  assert.throws(() => controller.resume(), /sync_failure/);
+  assert.equal(resumeInFlightSeqRef.current, null, '동기 throw 후에도 resumeInFlightSeqRef 해제 필요');
+  assert.equal(resumeAbortRef.current, null);
+
+  // 3) 복구 후 다음 resume이 영구 잠김 없이 정상 실행
+  mode = 'ok';
+  controller.resume();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(calls, 3);
+  assert.equal(resumeInFlightSeqRef.current, null);
+  assert.equal(resumeAbortRef.current, null);
 });

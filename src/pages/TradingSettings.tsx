@@ -36,7 +36,7 @@ import { PaperQuantitySetting } from '../components/PaperQuantitySetting';
 import { RiskLimitSettings } from '../components/RiskLimitSettings';
 import { TradingSettingsHelpPanel } from '../components/TradingSettingsHelpPanel';
 import { NumberField, priceNames, TradingPolicyFields } from '../components/TradingPolicyFields';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { formatRuleSummary } from './research-rule-form';
 import {
   buildFixedFilePath,
@@ -576,7 +576,8 @@ function Editor({
   refresh: () => void;
   checking: boolean;
 }) {
-  const { state, act, available, busy, server, serverNow } = useWorkbench();
+  const { state, act, available, busy, server } = useWorkbench();
+  const serverNow = useServerNow();
   const validServerNow = getValidServerNow(serverNow);
   const navigationState = useLocation().state;
   const [params] = useSearchParams();
@@ -1583,7 +1584,8 @@ function Editor({
  * - 전용 실행 원장 읽기 전용(`data.active`): 사용량 프로그레스 바 + JSON 복사 + 단일 textbox 불변식 + 진단 백업
  */
 export function TradingSettings() {
-  const { state, available, server, serverNow, status, connection } = useWorkbench();
+  const { state, available, server, status, connection } = useWorkbench();
+  const serverNow = useServerNow();
   const validServerNow = getValidServerNow(serverNow);
   const loc = useLocation();
   const [params] = useSearchParams();

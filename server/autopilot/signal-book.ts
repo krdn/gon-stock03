@@ -1102,11 +1102,12 @@ export async function buildAutopilotSignalBook(
     ...(options.extraDisclosures ?? []),
   ];
   const indicators = options.extraIndicators ?? morningReport?.indicators ?? [];
+  // 지연(stale) 거시 지표는 신선 레짐으로 오판하지 않도록 제외한다.
   const sp500Weak = indicators.some(
-    (i) => i.id === 'SP500' && i.latest !== null && i.previous !== null && i.latest < i.previous,
+    (i) => i.id === 'SP500' && i.stale !== true && i.latest !== null && i.previous !== null && i.latest < i.previous,
   );
   const krwWeak = indicators.some(
-    (i) => i.id === 'DEXKOUS' && i.latest !== null && i.previous !== null && i.latest > i.previous,
+    (i) => i.id === 'DEXKOUS' && i.stale !== true && i.latest !== null && i.previous !== null && i.latest > i.previous,
   );
   const cautiousMacro = sp500Weak && krwWeak;
   const warnings: string[] = [];
@@ -1115,6 +1116,14 @@ export async function buildAutopilotSignalBook(
   }
   if (cautiousMacro) {
     warnings.push('거시 주의 레짐(SP500 하락 + 원/달러 상승) 감지로 신규 배분 한도를 50%로 축소했습니다.');
+  }
+  for (const indicator of indicators) {
+    if ((indicator.id === 'SP500' || indicator.id === 'DEXKOUS') && indicator.stale === true && indicator.date !== null) {
+      const ageLabel = typeof indicator.ageDays === 'number' ? `${indicator.ageDays}일 경과` : '신선 기준 초과';
+      warnings.push(
+        `거시 지표 ${indicator.name}(${indicator.id}) 지연 관측(${indicator.date}, ${ageLabel})으로 거시 주의 판정에서 제외했습니다.`,
+      );
+    }
   }
   if (calendarStale) {
     warnings.push(

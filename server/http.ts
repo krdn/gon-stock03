@@ -24,9 +24,9 @@ import type { StrategyContract } from './strategy-contract.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, join, resolve, extname, sep } from 'node:path';
+import { basename, dirname, join, resolve, extname, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
 import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
 import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrderWithMeta, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
@@ -40,7 +40,7 @@ import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
 import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts';
 import { attachInstrumentNames, orderHistory, projectAuditTimeline } from './order-history.ts';
-import { MarketData } from './market-data.ts';
+import { MarketData, MarketDataClosedError } from './market-data.ts';
 import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
 import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
 import { validateStrategyGenome } from '../shared/quant/genome.ts';
@@ -198,8 +198,58 @@ async function body(req: IncomingMessage, limit = 16384) {
   for await (const chunk of req) { size += chunk.length; if (size > limit) throw new Error('입력 크기 제한을 초과했습니다.'); chunks.push(chunk); }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as unknown; } catch { throw new Error('올바른 JSON 입력이 필요합니다.'); }
 }
-function json(res: ServerResponse, status: number, data: unknown) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(data));
+const API_CSP_HEADER = "default-src 'none'; frame-ancestors 'none'";
+const STATIC_CSP_SCRIPT_PREFIX = "default-src 'self'; script-src 'self'";
+const STATIC_CSP_SUFFIX =
+  "; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+const STATIC_CSP_HEADER = `${STATIC_CSP_SCRIPT_PREFIX}${STATIC_CSP_SUFFIX}`;
+
+const STATIC_MIME_TYPES: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+};
+
+/**
+ * 정적 파일 응답용 `Content-Security-Policy` 헤더를 생성한다.
+ * - 기본 SPA 및 정적 자산은 `script-src 'self'`만 허용한다(`'unsafe-inline'`·`'unsafe-eval'` 금지).
+ * - 단일 오프라인 뷰어 `/project-map.html`은 브라우저로 서빙되는 바이트 원문 그대로(별도 CRLF/개행 변형 없이)
+ *   정적 인라인 `<script>` 블록의 SHA-256 해시를 계산해 선택적으로 허용한다.
+ */
+function buildStaticCspHeader(path: string, bytes: Buffer): string {
+  if (path !== '/project-map.html') return STATIC_CSP_HEADER;
+  const html = bytes.toString('utf8');
+  const scriptHashes: string[] = [];
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  for (const match of html.matchAll(scriptRe)) {
+    const attrs = match[1] ?? '';
+    const scriptBody = match[2] ?? '';
+    if (/\bsrc\s*=/i.test(attrs) || scriptBody.length === 0) continue;
+    const digest = createHash('sha256').update(scriptBody, 'utf8').digest('base64');
+    scriptHashes.push(`'sha256-${digest}'`);
+  }
+  if (scriptHashes.length === 0) return STATIC_CSP_HEADER;
+  return `${STATIC_CSP_SCRIPT_PREFIX} ${scriptHashes.join(' ')}${STATIC_CSP_SUFFIX}`;
+}
+
+function json(res: ServerResponse, status: number, data: unknown, method?: string) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': API_CSP_HEADER,
+  });
+  res.end(method === 'HEAD' ? undefined : JSON.stringify(data));
 }
 export function makeServer(
   store: Store,
@@ -640,6 +690,7 @@ export function makeServer(
   const startedAt = new Date().toISOString();
   const origins = new Set(ports.filter(port => port > 0).flatMap(port => [`http://127.0.0.1:${port}`, `http://localhost:${port}`]));
   const hosts = new Set([...origins].map(origin => new URL(origin).host));
+  let shuttingDown = false;
   let inFlightHttpHandlers = 0;
   const httpIdleWaiters = new Set<() => void>();
   const waitForHttpHandlersIdle = async (waitMs: number): Promise<boolean> => {
@@ -676,8 +727,45 @@ export function makeServer(
     try {
       if (!hosts.has(req.headers.host ?? '') || (req.headers.origin && !origins.has(req.headers.origin)) || req.headers['sec-fetch-site'] === 'cross-site') { json(res, 403, { error: '로컬 워크스페이스에서만 접근할 수 있습니다.' }); return; }
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    if ((path === '/api' || path.startsWith('/api/')) && !res.hasHeader('Content-Security-Policy')) {
+      res.setHeader('Content-Security-Policy', API_CSP_HEADER);
+    }
     let eventRequestId: string | undefined;
     try {
+      if (path === '/api/healthz') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          json(res, 405, { error: '허용하지 않는 요청 방식입니다.' });
+          return;
+        }
+        if (shuttingDown) {
+          json(res, 503, { ok: false, status: 'shutting_down' }, req.method);
+          return;
+        }
+        json(res, 200, { ok: true, status: 'alive' }, req.method);
+        return;
+      }
+      if (path === '/api/readyz') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          json(res, 405, { error: '허용하지 않는 요청 방식입니다.' });
+          return;
+        }
+        if (shuttingDown) {
+          json(res, 503, { ok: false, status: 'not_ready', reason: 'shutting_down' }, req.method);
+          return;
+        }
+        let readiness: { ok: true } | { ok: false; reason: 'store_closed' | 'store_unreadable' };
+        try {
+          readiness = store.checkReady();
+        } catch {
+          readiness = { ok: false, reason: 'store_unreadable' };
+        }
+        if (!readiness.ok) {
+          json(res, 503, { ok: false, status: 'not_ready', reason: readiness.reason }, req.method);
+          return;
+        }
+        json(res, 200, { ok: true, status: 'ready' }, req.method);
+        return;
+      }
       if (path === '/api/research' || path.startsWith('/api/research/')) {
         await research.handle(req, res, path); return;
       }
@@ -1200,16 +1288,49 @@ export function makeServer(
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') { json(res, 405, { error: '지원하지 않는 요청 방식입니다.' }); return; }
       const root = resolve('dist'); const file = path.startsWith('/assets/') || path === '/project-map.html' ? resolve(root, '.' + path) : resolve(root, 'index.html');
-      if (!file.startsWith(root + sep)) { json(res, 404, { error: '파일이 없습니다.' }); return; }
+      const ext = extname(file).toLowerCase();
+      const baseNameLower = basename(file).toLowerCase();
+      let decodedPathEndsWithMap = false;
+      try {
+        decodedPathEndsWithMap = decodeURIComponent(path).toLowerCase().endsWith('.map');
+      } catch {
+        // 잘못된 퍼센트 인코딩 경로는 아래 404/ENOENT 분기로 안전하게 처리한다.
+      }
+      if (
+        !file.startsWith(root + sep) ||
+        ext === '.map' ||
+        baseNameLower === '.map' ||
+        baseNameLower.endsWith('.map') ||
+        decodedPathEndsWithMap
+      ) {
+        json(res, 404, { error: '파일이 없습니다.' }, req.method);
+        return;
+      }
       let bytes: Buffer;
       try { bytes = await readFile(file); }
       catch (error) {
         const missing = error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR');
-        json(res, missing ? 404 : 500, { error: missing ? '파일이 없습니다.' : '파일을 읽지 못했습니다.' }); return;
+        json(res, missing ? 404 : 500, { error: missing ? '파일이 없습니다.' : '파일을 읽지 못했습니다.' }, req.method); return;
       }
-      const type = ({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' } as Record<string, string>)[extname(file)] ?? 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' }); res.end(req.method === 'HEAD' ? undefined : bytes);
+      const type = STATIC_MIME_TYPES[ext] ?? 'application/octet-stream';
+      const csp = buildStaticCspHeader(path, bytes);
+      res.writeHead(200, {
+        'Content-Type': type,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-cache',
+        'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': csp,
+      });
+      res.end(req.method === 'HEAD' ? undefined : bytes);
     } catch (error) {
+      if (error instanceof MarketDataClosedError) {
+        json(res, 503, {
+          code: error.code,
+          error: '서버가 종료 중이라 시세 수집 요청을 처리할 수 없습니다.',
+        });
+        return;
+      }
       if (error instanceof AccountLeaseConflictError || error instanceof AccountLeaseLostError) {
         if (path === '/api/kis/order') {
           try {
@@ -1387,6 +1508,7 @@ export function makeServer(
    * 연결 소켓별 현재 처리 중인 HTTP 요청 수(`0` = 유휴 keep-alive, `>= 1` = 활성 요청 진행 중).
    * 종료 시 유휴 keep-alive 소켓은 즉시 정리해 `server.close` 지연을 막고,
    * 진행 중인 활성 요청 소켓은 응답 `close` 직후까지 보호한다.
+   * 클라이언트 조기 종료 시 `socket` `'close'` → `res` `'close'` 역순 발화에서도 이미 제거·파괴된 소켓은 재삽입하지 않는다.
    */
   const sockets = new Map<import('node:net').Socket, number>();
   server.on('connection', socket => {
@@ -1401,7 +1523,10 @@ export function makeServer(
       return;
     }
     const active = sockets.get(socket);
+    // `connection`을 거치지 않은 수동 `emit('request')`나 이미 `socket` `'close'`로 제거된 소켓은 재삽입하지 않는다.
     if (active === undefined) return;
+    // 선행 `request` 리스너(`createServer`)에서 동기 종료되었거나 소켓 조기 종료 직후 이미 닫힌 응답은
+    // `res` `'close'`가 재발화하지 않으므로 활성 카운트를 증가시키지 않는다.
     if (res.closed) {
       if (active <= 0 && !server.listening) socket.destroy();
       return;
@@ -1433,6 +1558,7 @@ export function makeServer(
     timeoutMs = 2_500,
     options?: { httpDrainedCleanly?: boolean; httpCloseError?: string },
   ): Promise<{ ok: boolean; drained: boolean; errors: string[]; steps: string[] }> => {
+    shuttingDown = true;
     if (shutdownPromise !== null) {
       return shutdownPromise;
     }
@@ -1443,13 +1569,23 @@ export function makeServer(
       const deadlineMs = Date.now() + boundedMs;
       const remainingBudgetMs = () => Math.max(10, deadlineMs - Date.now());
 
-      // 1단계: 신규 스케줄러·스캔·자율 운용·실시간 작업 즉시 중단 (계좌 Lease 해제는 전 경로 drain 완료 뒤까지 유예)
+      // 1단계: 신규 스케줄러·스캔·장후 시세 동기화·자율 운용·실시간 작업 즉시 중단 (계좌 Lease 해제는 전 경로 drain 완료 뒤까지 유예)
       steps.push('stop_accepting_and_workers');
       clearInterval(scheduler);
       try {
         scan.close();
       } catch (err) {
         errors.push(`scan.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        sync.close();
+      } catch (err) {
+        errors.push(`sync.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        market.close();
+      } catch (err) {
+        errors.push(`market.close failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       try {
         autopilot.close({ deferLeaseRelease: true });
@@ -1580,6 +1716,7 @@ export function makeServer(
   const closeHttpListener = (
     budgetMs: number,
   ): Promise<{ ok: boolean; timedOut: boolean; error?: string }> => {
+    shuttingDown = true;
     if (httpListenerClosePromise !== null) {
       return httpListenerClosePromise;
     }
@@ -1642,6 +1779,7 @@ export function makeServer(
     errors: string[];
     steps: string[];
   }> => {
+    shuttingDown = true;
     const boundedMs = Math.max(50, Math.floor(timeoutMs));
     const startedMs = Date.now();
     let shutdownFailed = externalHttp?.httpDrainedCleanly === false;
@@ -1730,6 +1868,7 @@ export function makeServer(
    */
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
+    shuttingDown = true;
     const wasListening = server.listening;
     server.closeIdleConnections?.();
     for (const [socket, active] of sockets) {

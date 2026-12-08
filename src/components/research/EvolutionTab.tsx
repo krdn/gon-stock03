@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { GitBranch, Pause, Play, RefreshCw, Square, Terminal } from 'lucide-react';
 import { Badge, Panel } from '../ui';
+import { isDocumentVisible, usePageVisibility } from '../../lib/usePageVisibility';
 import {
   ResearchApiError,
   branchResearchRun,
@@ -316,12 +317,18 @@ export function EvolutionTab({
   // 활성(queued/running) 라운드에 한해 직렬 setTimeout 체인으로 폴링
   // - 일시 오류(5xx/408/429/네트워크): 600ms 후 자동 재시도·복구
   // - 영구 4xx 오류(예: 404 RUN_NOT_FOUND): 즉시 폴링 중지(추가 요청 0건) 및 알림 배너 유지
+  const isVisible = usePageVisibility();
+  const wasHiddenRef = useRef(false);
   const listedRunState = effectiveRunId ? (runs.find(r => r.id === effectiveRunId)?.state ?? null) : null;
   const activeRunState =
     activeRun && activeRun.id === effectiveRunId ? activeRun.state : listedRunState;
   const pollStoppedPermanent = Boolean(pollError && !pollError.retryable);
 
   useEffect(() => {
+    if (!isVisible) {
+      wasHiddenRef.current = true;
+      return;
+    }
     if (
       !effectiveRunId ||
       !activeRunState ||
@@ -329,8 +336,11 @@ export function EvolutionTab({
       pollStoppedPermanent ||
       permanentPollErrorRunIdsRef.current.has(effectiveRunId)
     ) {
+      wasHiddenRef.current = false;
       return;
     }
+    const resumedFromHidden = wasHiddenRef.current;
+    wasHiddenRef.current = false;
     let cancelled = false;
     let timerId: number | null = null;
     const controller = new AbortController();
@@ -340,6 +350,7 @@ export function EvolutionTab({
         !mountedRef.current ||
         cancelled ||
         controller.signal.aborted ||
+        !isDocumentVisible() ||
         permanentPollErrorRunIdsRef.current.has(effectiveRunId)
       ) {
         return;
@@ -349,6 +360,7 @@ export function EvolutionTab({
         !mountedRef.current ||
         cancelled ||
         controller.signal.aborted ||
+        !isDocumentVisible() ||
         result.kind === 'aborted_or_stale' ||
         result.kind === 'permanent_error'
       ) {
@@ -376,16 +388,20 @@ export function EvolutionTab({
       }
     };
 
-    timerId = window.setTimeout(() => {
+    if (resumedFromHidden) {
       void pollOnce();
-    }, 350);
+    } else {
+      timerId = window.setTimeout(() => {
+        void pollOnce();
+      }, 350);
+    }
 
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
       controller.abort();
     };
-  }, [effectiveRunId, activeRunState, pollStoppedPermanent, loadRunSnapshot]);
+  }, [isVisible, effectiveRunId, activeRunState, pollStoppedPermanent, loadRunSnapshot]);
 
   // 마운트 생명주기 추적(React StrictMode 더블 마운트 호환) 및 언마운트 시 지연 응답·수동 새로고침 차단
   useEffect(() => {

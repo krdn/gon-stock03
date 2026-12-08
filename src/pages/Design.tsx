@@ -16,7 +16,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { screens, sources } from '../specs';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Badge, Panel } from '../components/ui';
 import { DesignHelpPanel } from '../components/DesignHelpPanel';
 import {
@@ -99,7 +99,8 @@ function triggerLocalDownload(filename: string, content: string, mimeType: strin
 }
 
 export function Design() {
-  const { serverNow, state, status, connection, realtime, paperRisk, available } = useWorkbench();
+  const { state, status, connection, realtime, paperRisk, available } = useWorkbench();
+  const serverNow = useServerNow();
   const [params, setParams] = useSearchParams();
   const [helpOpen, setHelpOpen] = useState(false);
   const [screenQuery, setScreenQuery] = useState('');
