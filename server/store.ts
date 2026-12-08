@@ -7284,6 +7284,28 @@ export class Store {
       }
     }
   }
+  /** 저장소 SQLite 연결 열림 여부(쓰기·외부 I/O 없음). */
+  get isOpen(): boolean {
+    return !this.closed;
+  }
+  /**
+   * 무부하 readiness 점검용 극경량 읽기 프로브(`SELECT 1`).
+   * DB 쓰기나 테이블 스캔 없이 SQLite 연결이 실제로 열려 있고 읽기 가능한지만 확인한다.
+   */
+  checkReady(): { ok: true } | { ok: false; reason: 'store_closed' | 'store_unreadable' } {
+    if (this.closed) {
+      return { ok: false, reason: 'store_closed' };
+    }
+    try {
+      const row = this.db.prepare('SELECT 1 AS ok').get() as { ok?: unknown } | undefined;
+      if (row?.ok === 1) {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'store_unreadable' };
+    } catch {
+      return { ok: false, reason: 'store_unreadable' };
+    }
+  }
   close(options?: { preserveHeldLeases?: boolean }): void {
     if (this.closed) return;
     this.closed = true;
