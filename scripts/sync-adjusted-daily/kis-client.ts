@@ -306,6 +306,35 @@ export interface CollectSingleSymbolOutcome {
   pages: number;
 }
 
+function validateRunAdjustmentOutcome(
+  candidateRun: DailyRun | null | undefined,
+  expectedAdjustment: SingleDailyAdjustment,
+  stepCount: number,
+  stageLabel: 'start' | 'step' | 'detail',
+): CollectSingleSymbolOutcome | null {
+  if (!candidateRun || typeof candidateRun !== 'object' || Array.isArray(candidateRun)) {
+    return {
+      run: null,
+      bars: [],
+      pages: stepCount,
+      error: `서버 응답에 수집 상태 객체(run)가 누락되었습니다(요청: ${expectedAdjustment}, 단계: ${stageLabel}).`,
+    };
+  }
+  const returnedAdjustment = candidateRun.adjustment;
+  if (returnedAdjustment !== expectedAdjustment) {
+    return {
+      run: candidateRun,
+      bars: [],
+      pages: candidateRun.status?.pages ?? stepCount,
+      error:
+        returnedAdjustment === undefined
+          ? `서버 응답에 조정구분(run.adjustment)이 누락되었습니다(요청: ${expectedAdjustment}, 단계: ${stageLabel}).`
+          : `서버 응답 조정구분(${String(returnedAdjustment)})이 요청(${expectedAdjustment})과 일치하지 않습니다(단계: ${stageLabel}).`,
+    };
+  }
+  return null;
+}
+
 export async function collectSingleSymbol(
   callApi: <T>(
     method: 'GET' | 'POST',
@@ -345,6 +374,11 @@ export async function collectSingleSymbol(
     },
   });
 
+  const startInvalid = validateRunAdjustmentOutcome(startRes.data?.run, params.adjustment, 0, 'start');
+  if (startInvalid) {
+    return startInvalid;
+  }
+
   let run = startRes.data.run;
   let stepCount = 0;
 
@@ -365,6 +399,10 @@ export async function collectSingleSymbol(
     const stepRes = await callApi<DailyRunResponse>('POST', '/api/data/daily/step', {
       id: params.runId,
     });
+    const stepInvalid = validateRunAdjustmentOutcome(stepRes.data?.run, params.adjustment, stepCount, 'step');
+    if (stepInvalid) {
+      return stepInvalid;
+    }
     run = stepRes.data.run;
     if (typeof run.status?.error === 'string' && run.status.error.trim().length > 0) {
       return {
@@ -380,20 +418,12 @@ export async function collectSingleSymbol(
     throw new SyncDailyCliError('INVALID_RUN_ID', `유효하지 않은 수집 ID입니다: ${params.runId}`);
   }
   const detailRes = await callApi<DailyDetailResponse>('GET', `/api/data/daily/${params.runId}`);
-  const finalRun = detailRes.data.run ?? run;
-  const bars = Array.isArray(detailRes.data.bars) ? detailRes.data.bars : [];
-  const returnedAdjustment = finalRun?.adjustment;
-  if (returnedAdjustment !== params.adjustment) {
-    return {
-      run: finalRun,
-      bars: [],
-      pages: finalRun?.status?.pages ?? stepCount,
-      error:
-        returnedAdjustment === undefined
-          ? `서버 응답에 조정구분(run.adjustment)이 누락되었습니다(요청: ${params.adjustment}).`
-          : `서버 응답 조정구분(${String(returnedAdjustment)})이 요청(${params.adjustment})과 일치하지 않습니다.`,
-    };
+  const finalRun = detailRes.data?.run;
+  const detailInvalid = validateRunAdjustmentOutcome(finalRun, params.adjustment, stepCount, 'detail');
+  if (detailInvalid) {
+    return detailInvalid;
   }
+  const bars = Array.isArray(detailRes.data.bars) ? detailRes.data.bars : [];
   return {
     run: finalRun,
     bars,

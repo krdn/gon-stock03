@@ -58,6 +58,7 @@ import {
   checkMidnightSafety,
   computeKernelSocketHash,
   crossCheckDailyBars,
+  formatSyncDailyTextReport,
   isJsonMimeContentType,
   isNearKstMidnight,
   loadIndependentCorporateActionEvents,
@@ -67,6 +68,7 @@ import {
   resolveDefaultTargetToDate,
   runSyncAdjustedDaily,
   validateLoopbackDailyBaseUrl,
+  type SyncDailyReport,
 } from '../scripts/sync-adjusted-daily.ts';
 
 const execFileAsync = promisify(execFile);
@@ -2804,18 +2806,40 @@ test('[PR A-2] crossCheckDailyBars 단위 경계(날짜 누락·supersedesEventI
     (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_CROSS_CHECK_INPUT',
   );
 
-  // 4) scripts/sync-adjusted-daily.ts 및 scripts/sync-adjusted-daily/*.ts 전체 AST에서 adjusted / raw 및 raw / adjusted 순환 유도 나눗셈 0건 검증
+  // 4) scripts/sync-adjusted-daily.ts 및 scripts/sync-adjusted-daily/**/*.ts 전체 AST에서 adjusted / raw 및 raw / adjusted 순환 유도 나눗셈 0건 검증(재귀 탐색)
+  const collectSyncTsFiles = (dirPath: string): string[] => {
+    if (!existsSync(dirPath)) return [];
+    const out: string[] = [];
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...collectSyncTsFiles(fullPath));
+      } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts')) {
+        out.push(fullPath);
+      }
+    }
+    return out.sort();
+  };
+  const nestedScanTmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-n2-'));
+  try {
+    mkdirSync(path.join(nestedScanTmp, 'nested', 'deep'), { recursive: true });
+    writeFileSync(path.join(nestedScanTmp, 'nested', 'deep', 'probe.ts'), 'export const x = 1;\n', 'utf8');
+    writeFileSync(path.join(nestedScanTmp, 'nested', 'deep', 'ignore.d.ts'), 'export type X = 1;\n', 'utf8');
+    const foundNested = collectSyncTsFiles(nestedScanTmp);
+    assert.deepEqual(
+      foundNested,
+      [path.join(nestedScanTmp, 'nested', 'deep', 'probe.ts')],
+      '재귀 디렉터리 탐색은 중첩 하위 폴더의 .ts 파일을 포함하고 .d.ts를 제외해야 합니다.',
+    );
+  } finally {
+    rmSync(nestedScanTmp, { recursive: true, force: true });
+  }
   const syncModulesDir = path.resolve('scripts/sync-adjusted-daily');
   const syncTargetFiles = [
     path.resolve('scripts/sync-adjusted-daily.ts'),
-    ...(existsSync(syncModulesDir)
-      ? readdirSync(syncModulesDir)
-          .filter((name) => name.endsWith('.ts') && !name.endsWith('.d.ts'))
-          .sort()
-          .map((name) => path.join(syncModulesDir, name))
-      : []),
+    ...collectSyncTsFiles(syncModulesDir),
   ];
-  assert.ok(syncTargetFiles.length >= 2, '분할된 scripts/sync-adjusted-daily/*.ts 모듈이 스캔 대상에 포함되어야 합니다.');
+  assert.ok(syncTargetFiles.length >= 8, `분할된 scripts/sync-adjusted-daily/**/*.ts 전체 모듈이 스캔 대상에 포함되어야 합니다(현재: ${syncTargetFiles.length}개).`);
   type AstNode = { type: string; [key: string]: unknown };
   const isNode = (v: unknown): v is AstNode =>
     typeof v === 'object' && v !== null && typeof (v as Record<string, unknown>).type === 'string';
@@ -3744,4 +3768,591 @@ test('[이슈 #370 M-4 + Nit N-1] 부분 수집 실패 시 교차검증 오탐 �
     await closeServer(server);
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('[이슈 #395 m-1 + n-3] --events-file 최상위 호환 키(status/coverage/crossCheck) 값·중첩 키·폐기 초안(rejected) Fail-Closed 차단 및 미허용 키 안전 포맷을 검증한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-395-m1-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const baseEvent = {
+      code: '005930',
+      eventType: 'split',
+      announceDate: '2025-05-20',
+      exDate: '2025-06-02',
+      ratioNum: 1,
+      ratioDen: 2,
+      sourceKind: 'dart',
+      sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250520000100',
+      sourceDocSha256: 'b'.repeat(64),
+    };
+
+    // 1) 정상 import-corporate-actions.ts 공용 JSON(camelCase + snake_case, draft/verified) 통과 및 research-store 계약 일치
+    const validPayloads = [
+      {
+        name: 'camelCase verified',
+        payload: {
+          status: 'verified',
+          ruleVersion: 'krx-ca-asof-v1',
+          coverage: {
+            symbols: [{ code: '005930', fromDate: '2025-01-02', toDate: '2025-12-30' }],
+          },
+          crossCheck: {
+            asOf: '2025-06-02',
+            tolerance: 0.001,
+            symbols: [
+              {
+                code: '005930',
+                observations: [{ date: '2025-06-02', rawClose: 50000, adjustedClose: 50000 }],
+              },
+            ],
+          },
+          events: [baseEvent],
+        },
+      },
+      {
+        name: 'snake_case draft',
+        payload: {
+          status: 'draft',
+          rule_version: 'krx-ca-asof-v1',
+          coverage: {
+            symbols: [{ code: '005930', from_date: '2025-01-02', to_date: '2025-12-30' }],
+          },
+          cross_check: {
+            as_of: '2025-06-02',
+            symbols: [
+              {
+                code: '005930',
+                observations: [{ date: '20250602', raw_close: 50000, adjusted_close: 50000 }],
+              },
+            ],
+          },
+          events: [baseEvent],
+        },
+      },
+    ];
+    for (const tc of validPayloads) {
+      const p = path.join(tmp, '.local', `valid-${tc.name.replace(/\W+/g, '_')}.json`);
+      writeFileSync(p, JSON.stringify(tc.payload), 'utf8');
+      const loaded = await loadIndependentCorporateActionEvents(p);
+      assert.equal(loaded.length, 1, `${tc.name} 정상 공용 JSON이 통과해야 합니다.`);
+      const storeParsed = parseStrictCorporateActionImportPayload(tc.payload);
+      assert.equal(storeParsed.events.length, 1, `${tc.name}은 research-store 계약과도 일치해야 합니다.`);
+    }
+
+    // 2) status 오타 / rejected 폐기 초안 / 비문자열, coverage null·오타·__proto__·중복, crossCheck 중첩 미허용 키·범위 위반 거부
+    const invalidCases: Array<{ name: string; raw: string; msgRe?: RegExp }> = [
+      {
+        name: 'status typo verify',
+        raw: JSON.stringify({ status: 'verify', events: [baseEvent] }),
+      },
+      {
+        name: 'status rejected discarded draft',
+        raw: JSON.stringify({ status: 'rejected', events: [baseEvent] }),
+        msgRe: /rejected/,
+      },
+      {
+        name: 'status null',
+        raw: JSON.stringify({ status: null, events: [baseEvent] }),
+      },
+      {
+        name: 'coverage null',
+        raw: JSON.stringify({ coverage: null, events: [baseEvent] }),
+      },
+      {
+        name: 'coverage typo symbls',
+        raw: JSON.stringify({ coverage: { symbls: [] }, events: [baseEvent] }),
+      },
+      {
+        name: 'coverage __proto__',
+        raw: `{"coverage":{"symbols":[],"__proto__":{"x":1}},"events":[${JSON.stringify(baseEvent)}]}`,
+      },
+      {
+        name: 'coverage symbol typo key',
+        raw: JSON.stringify({
+          coverage: { symbols: [{ code: '005930', from_dt: '2025-01-02', toDate: '2025-12-30' }] },
+          events: [baseEvent],
+        }),
+      },
+      {
+        name: 'coverage symbol __proto__',
+        raw: `{"coverage":{"symbols":[{"code":"005930","fromDate":"2025-01-02","toDate":"2025-12-30","__proto__":{"x":1}}]},"events":[${JSON.stringify(baseEvent)}]}`,
+      },
+      {
+        name: 'coverage symbol fromDate > toDate',
+        raw: JSON.stringify({
+          coverage: { symbols: [{ code: '005930', fromDate: '2025-12-30', toDate: '2025-01-02' }] },
+          events: [baseEvent],
+        }),
+      },
+      {
+        name: 'coverage duplicate symbol',
+        raw: JSON.stringify({
+          coverage: {
+            symbols: [
+              { code: '005930', fromDate: '2025-01-02', toDate: '2025-06-02' },
+              { code: '005930', fromDate: '2025-06-03', toDate: '2025-12-30' },
+            ],
+          },
+          events: [baseEvent],
+        }),
+      },
+      {
+        name: 'crossCheck null',
+        raw: JSON.stringify({ crossCheck: null, events: [baseEvent] }),
+      },
+      {
+        name: 'crossCheck unknown key',
+        raw: JSON.stringify({
+          crossCheck: {
+            asOf: '2025-06-02',
+            unknown: 1,
+            symbols: [{ code: '005930', observations: [{ date: '2025-06-02', rawClose: 50000, adjustedClose: 50000 }] }],
+          },
+          events: [baseEvent],
+        }),
+      },
+      {
+        name: 'crossCheck symbol __proto__',
+        raw: `{"crossCheck":{"asOf":"2025-06-02","symbols":[{"code":"005930","__proto__":{"x":1},"observations":[{"date":"2025-06-02","rawClose":50000,"adjustedClose":50000}]}]},"events":[${JSON.stringify(baseEvent)}]}`,
+      },
+      {
+        name: 'crossCheck observation unknown key',
+        raw: JSON.stringify({
+          crossCheck: {
+            asOf: '2025-06-02',
+            symbols: [
+              {
+                code: '005930',
+                observations: [{ date: '2025-06-02', rawClose: 50000, adjustedClose: 50000, extraObs: true }],
+              },
+            ],
+          },
+          events: [baseEvent],
+        }),
+      },
+      {
+        name: 'cross_check observation date > asOf',
+        raw: JSON.stringify({
+          cross_check: {
+            as_of: '2025-06-02',
+            symbols: [
+              {
+                code: '005930',
+                observations: [{ date: '2025-06-03', raw_close: 50000, adjusted_close: 50000 }],
+              },
+            ],
+          },
+          events: [baseEvent],
+        }),
+      },
+      {
+        name: 'crossCheck non-positive rawClose',
+        raw: JSON.stringify({
+          crossCheck: {
+            asOf: '2025-06-02',
+            symbols: [
+              {
+                code: '005930',
+                observations: [{ date: '2025-06-02', rawClose: 0, adjustedClose: 50000 }],
+              },
+            ],
+          },
+          events: [baseEvent],
+        }),
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const p = path.join(tmp, '.local', `bad-${tc.name.replace(/\W+/g, '_')}.json`);
+      writeFileSync(p, tc.raw, 'utf8');
+      await assert.rejects(
+        () => loadIndependentCorporateActionEvents(p),
+        (err: unknown) =>
+          err instanceof SyncDailyCliError &&
+          err.code === 'INVALID_EVENTS_FILE' &&
+          err.exitCode === 2 &&
+          (tc.msgRe ? tc.msgRe.test(err.message) : true),
+        `${tc.name} 케이스가 INVALID_EVENTS_FILE(exit 2)로 거부되어야 합니다.`,
+      );
+    }
+
+    // 3) [n-3] assertAllowedEventsFileKeys: 초장문 키 길이 상한 절단 + 제어문자 이스케이프 + 비밀 패턴 마스킹
+    const longKey = 'k'.repeat(160);
+    const longKeyPath = path.join(tmp, '.local', 'bad-long-key.json');
+    writeFileSync(longKeyPath, JSON.stringify({ [longKey]: 1, events: [baseEvent] }), 'utf8');
+    await assert.rejects(
+      () => loadIndependentCorporateActionEvents(longKeyPath),
+      (err: unknown) =>
+        err instanceof SyncDailyCliError &&
+        err.code === 'INVALID_EVENTS_FILE' &&
+        err.exitCode === 2 &&
+        err.message.includes('...(truncated,160chars)') &&
+        !err.message.includes(longKey),
+    );
+
+    const ctrlKeyPath = path.join(tmp, '.local', 'bad-ctrl-key.json');
+    writeFileSync(ctrlKeyPath, JSON.stringify({ ['bad\r\n\u001b[31mkey']: 1, events: [baseEvent] }), 'utf8');
+    await assert.rejects(
+      () => loadIndependentCorporateActionEvents(ctrlKeyPath),
+      (err: unknown) =>
+        err instanceof SyncDailyCliError &&
+        err.code === 'INVALID_EVENTS_FILE' &&
+        err.message.includes('\\x0d\\x0a\\x1b') &&
+        !/[\r\n\u001b]/.test(err.message),
+    );
+
+    const secretKeyPath = path.join(tmp, '.local', 'bad-secret-key.json');
+    writeFileSync(secretKeyPath, JSON.stringify({ ['api_key=supersecret999']: 1, events: [baseEvent] }), 'utf8');
+    await assert.rejects(
+      () => loadIndependentCorporateActionEvents(secretKeyPath),
+      (err: unknown) =>
+        err instanceof SyncDailyCliError &&
+        err.code === 'INVALID_EVENTS_FILE' &&
+        err.message.includes('[redacted]') &&
+        !err.message.includes('supersecret999'),
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[이슈 #395 m-2] run.adjustment 불일치·누락을 start/step 단계에서 즉시 Fail-Closed 중단(불필요 페이지네이션 0회)하고 detail run 생략 시 이전 run 폴백을 금지한다', async () => {
+  const shortFrom = '20250526';
+  const shortTo = '20250602';
+  const expectedDates = krxHistoricalTradingDates(shortFrom, shortTo);
+
+  type FaultMode = 'start_mismatch' | 'start_missing' | 'step_mismatch' | 'detail_omit_run' | 'detail_null_run';
+  let faultMode: FaultMode = 'start_mismatch';
+  let stepCalls = 0;
+  let detailCalls = 0;
+
+  const runs = new Map<string, Record<string, unknown>>();
+  const server = createServer(async (req, res) => {
+    const urlPath = req.url ?? '/';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.end(JSON.stringify({ active: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      res.end(JSON.stringify({ datasets: [] }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const baseRun: Record<string, unknown> = {
+        id,
+        code: String(body.code),
+        from: String(body.from),
+        to: String(body.to),
+        adjustment: faultMode === 'start_mismatch' ? 'adjusted' : String(body.adjustment),
+        calendar: body.calendar,
+        source: 'kis-rest',
+        exchange: 'KRX',
+        endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+        startedAt: AFTER_CLOSE_NOW.toISOString(),
+        captureDate: '20261203',
+        nextDate: shortFrom,
+        coverageComplete: false,
+        status: {
+          environment: 'kis-paper',
+          source: 'kis-rest',
+          phase: 'partial',
+          complete: false,
+          staleAfterMs: 86_400_000,
+          observedAt: AFTER_CLOSE_NOW.toISOString(),
+          lastSuccessAt: null,
+          error: null,
+          pages: 0,
+        },
+        quality: {
+          state: 'pending',
+          missingDates: [],
+          unexpectedDates: [],
+          candidateMissingDates: [],
+          duplicates: 0,
+          emptyWindows: [],
+        },
+      };
+      if (faultMode === 'start_missing') {
+        delete baseRun.adjustment;
+      }
+      runs.set(id, baseRun);
+      res.end(JSON.stringify({ run: baseRun }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily/step') {
+      stepCalls += 1;
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const prev = runs.get(id)!;
+      if (faultMode === 'step_mismatch') {
+        // 여전히 coverageComplete=false, nextDate 존재 -> 즉시 중단하지 않으면 2회 이상 step을 소진하게 된다.
+        const poisoned = {
+          ...prev,
+          adjustment: 'adjusted',
+          nextDate: '20250528',
+          coverageComplete: false,
+          status: { ...(prev.status as Record<string, unknown>), pages: stepCalls },
+        };
+        runs.set(id, poisoned);
+        res.end(JSON.stringify({ run: poisoned }));
+        return;
+      }
+      const done = {
+        ...prev,
+        nextDate: null,
+        coverageComplete: true,
+        status: { ...(prev.status as Record<string, unknown>), phase: 'ready', complete: true, pages: stepCalls },
+        quality: { ...(prev.quality as Record<string, unknown>), state: 'passed' },
+      };
+      runs.set(id, done);
+      res.end(JSON.stringify({ run: done }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      detailCalls += 1;
+      const bars = expectedDates.map((date) => ({
+        date,
+        open: 50000,
+        high: 50500,
+        low: 49500,
+        close: 50000,
+        volume: 1000,
+      }));
+      if (faultMode === 'detail_omit_run') {
+        res.end(JSON.stringify({ bars }));
+        return;
+      }
+      if (faultMode === 'detail_null_run') {
+        res.end(JSON.stringify({ run: null, bars }));
+        return;
+      }
+      const id = urlPath.slice('/api/data/daily/'.length);
+      res.end(JSON.stringify({ run: runs.get(id), bars }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-395-m2-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const kisLock = path.join(tmp, '.local', 'kis.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+    const makeOpts = () =>
+      parseSyncDailyArgs(
+        [
+          '--base-url',
+          `http://127.0.0.1:${port}`,
+          '--adjustment',
+          'raw',
+          '--allow-short',
+          '--from',
+          shortFrom,
+          '--to',
+          shortTo,
+          '--codes',
+          '069500',
+          '--step-delay-ms',
+          '0',
+          '--max-steps-per-symbol',
+          '10',
+          '--kis-lock-path',
+          kisLock,
+          '--autopilot-lock-path',
+          autoLock,
+        ],
+        { cwd: tmp, now: AFTER_CLOSE_NOW },
+      );
+
+    // 1) start 불일치: step 0회, detail 0회 즉시 중단
+    faultMode = 'start_mismatch';
+    stepCalls = 0;
+    detailCalls = 0;
+    const startMismatchReport = await runSyncAdjustedDaily(makeOpts());
+    assert.equal(startMismatchReport.status, 'FAILED_REFERENCE_COLLECTION');
+    assert.equal(startMismatchReport.exitCode, 1);
+    assert.equal(stepCalls, 0, 'start 단계 adjustment 불일치 시 step 호출이 0회여야 합니다.');
+    assert.equal(detailCalls, 0, 'start 단계 adjustment 불일치 시 detail 호출이 0회여야 합니다.');
+    assert.equal(startMismatchReport.symbols[0]?.barsCount, 0);
+    assert.match(startMismatchReport.errorMessage ?? '', /일치하지 않습니다.*start/);
+
+    // 2) start 누락: step 0회, detail 0회 즉시 중단
+    faultMode = 'start_missing';
+    stepCalls = 0;
+    detailCalls = 0;
+    const startMissingReport = await runSyncAdjustedDaily(makeOpts());
+    assert.equal(startMissingReport.status, 'FAILED_REFERENCE_COLLECTION');
+    assert.equal(stepCalls, 0);
+    assert.equal(detailCalls, 0);
+    assert.match(startMissingReport.errorMessage ?? '', /조정구분\(run\.adjustment\)이 누락.*start/);
+
+    // 3) step 1회 불일치: step 정확히 1회, detail 0회 즉시 중단
+    faultMode = 'step_mismatch';
+    stepCalls = 0;
+    detailCalls = 0;
+    const stepMismatchReport = await runSyncAdjustedDaily(makeOpts());
+    assert.equal(stepMismatchReport.status, 'FAILED_REFERENCE_COLLECTION');
+    assert.equal(stepMismatchReport.exitCode, 1);
+    assert.equal(stepCalls, 1, 'step 단계 adjustment 불일치 시 1회 직후 즉시 중단해야 합니다.');
+    assert.equal(detailCalls, 0, 'step 단계 adjustment 불일치 시 detail 호출이 0회여야 합니다.');
+    assert.equal(stepMismatchReport.symbols[0]?.barsCount, 0);
+    assert.match(stepMismatchReport.errorMessage ?? '', /일치하지 않습니다.*step/);
+
+    // 4) detail 응답에서 run 생략(undefined) 및 null 시 이전 run 폴백 금지
+    for (const mode of ['detail_omit_run', 'detail_null_run'] as const) {
+      faultMode = mode;
+      stepCalls = 0;
+      detailCalls = 0;
+      const detailMissingRunReport = await runSyncAdjustedDaily(makeOpts());
+      assert.equal(detailMissingRunReport.status, 'FAILED_REFERENCE_COLLECTION', `${mode} 거부 누락`);
+      assert.equal(detailMissingRunReport.exitCode, 1);
+      assert.equal(stepCalls, 1);
+      assert.equal(detailCalls, 1);
+      assert.equal(detailMissingRunReport.symbols[0]?.barsCount, 0);
+      assert.match(detailMissingRunReport.errorMessage ?? '', /수집 상태 객체\(run\)가 누락.*detail/);
+    }
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[이슈 #395 m-3 + n-1 + n-3] 빈 시계열 EMPTY_SERIES 분리 · 비-JSON ccSummary skipped 표시 · 도움말 2022~2027 · 정규화 코드 결정론 정렬을 검증한다', async () => {
+  // 1) [m-3] crossCheckDailyBars 빈 시계열(series: [] 및 bars: []) -> PRICE_OR_DATE_MISMATCH 오탐 대신 EMPTY_SERIES 분리
+  const emptySeriesReport = crossCheckDailyBars({ asOf: '2025-06-02', series: [] });
+  assert.equal(emptySeriesReport.passed, false);
+  assert.equal(emptySeriesReport.totalCheckedDays, 0);
+  assert.equal(emptySeriesReport.totalMismatchDays, 0);
+  assert.equal(emptySeriesReport.totalUnmatchedDates, 0);
+  assert.equal(emptySeriesReport.failureReason, 'EMPTY_SERIES');
+
+  const emptyBarsReport = crossCheckDailyBars({
+    asOf: '2025-06-02',
+    series: [{ code: '005930', adjustedBars: [], rawBars: [] }],
+  });
+  assert.equal(emptyBarsReport.passed, false);
+  assert.equal(emptyBarsReport.totalCheckedDays, 0);
+  assert.equal(emptyBarsReport.totalMismatchDays, 0);
+  assert.equal(emptyBarsReport.totalUnmatchedDates, 0);
+  assert.equal(emptyBarsReport.failureReason, 'EMPTY_SERIES');
+
+  // 2) [n-3] crossCheckDailyBars / buildExportedCrossCheckPayload 정규화(.trim().toUpperCase()) 기준 결정론 정렬
+  const sampleBar: DailyPrice = {
+    date: '20250602',
+    open: 50000,
+    high: 50500,
+    low: 49500,
+    close: 50000,
+    volume: 1000,
+  };
+  const paddedSeries = [
+    { code: ' 005930 ', adjustedBars: [sampleBar], rawBars: [sampleBar] },
+    { code: '000660', adjustedBars: [sampleBar], rawBars: [sampleBar] },
+  ];
+  const sortedCcReport = crossCheckDailyBars({ asOf: '2025-06-02', series: paddedSeries });
+  assert.equal(sortedCcReport.passed, true);
+  assert.equal(sortedCcReport.failureReason, null);
+  assert.deepEqual(
+    sortedCcReport.symbolSummaries.map((s) => s.code),
+    ['000660', '005930'],
+    '공백 패딩 코드도 trim/uppercase 정규화 기준으로 결정론 정렬되어야 합니다.',
+  );
+  const sortedExported = buildExportedCrossCheckPayload('2025-06-02', 1e-3, paddedSeries);
+  assert.deepEqual(
+    sortedExported.symbols.map((s) => s.code),
+    ['000660', '005930'],
+  );
+
+  // 3) [n-3] 도움말 연도 2022~2027 현행화 검증
+  assert.match(SYNC_ADJUSTED_DAILY_HELP_TEXT, /KRX 2022~2027 다년 검증/);
+  assert.match(SYNC_ADJUSTED_DAILY_HELP_TEXT, /2022~2027 커버 범위/);
+  assert.equal(SYNC_ADJUSTED_DAILY_HELP_TEXT.includes('2022~2026'), false);
+
+  // 4) [n-1] 비-JSON 표준출력 첫 줄 ccSummary에 skipped=${N} 포함(COLLECTION_INCOMPLETE / BOTH) 및 미누락 시 생략
+  const makeBaseReport = (crossCheck: SyncDailyReport['crossCheck']): SyncDailyReport => ({
+    schemaVersion: 'sync-adjusted-daily-report/1',
+    generatedAt: AFTER_CLOSE_NOW.toISOString(),
+    baseUrl: 'http://127.0.0.1:4304',
+    adjustment: 'both',
+    status: crossCheck?.passed ? 'COMPLETED_PARTIAL_SCOPE' : 'PARTIAL',
+    promotionReady: false,
+    detail: 'detail line',
+    promotionNotice: ADJUSTED_SYNC_PROMOTION_NOTICE,
+    dryRun: false,
+    from: '20250526',
+    to: '20250602',
+    captureDate: '20261203',
+    years: 1,
+    calendarSource: 'krx-historical-snapshot',
+    calendarVersion: 'v1',
+    calendarSha256: '0'.repeat(64),
+    expectedTradingDays: 5,
+    referenceCode: '069500',
+    codes: ['069500', '005930'],
+    syncRunning: false,
+    referenceCalendarCheck: null,
+    referenceRawCalendarCheck: null,
+    symbols: [],
+    crossCheck,
+    crossCheckOutPath: null,
+    observedBefore: null,
+    observedAfter: null,
+    notes: [],
+    errorCode: null,
+    errorMessage: null,
+    exitCode: crossCheck?.passed ? 0 : 1,
+  });
+
+  const incompleteLine = formatSyncDailyTextReport(
+    makeBaseReport({
+      ...sortedCcReport,
+      passed: false,
+      totalCheckedDays: 5,
+      totalMismatchDays: 0,
+      skippedIncompleteSymbols: [{ code: '005930', missingAdjustments: ['raw'] }],
+      failureReason: 'COLLECTION_INCOMPLETE',
+    }),
+  ).split('\n')[0]!;
+  assert.ok(
+    incompleteLine.includes('crossCheck=incomplete(checked=5,mismatch=0,skipped=1)'),
+    `incomplete 첫 줄 요약선에 skipped=1이 포함되어야 합니다: ${incompleteLine}`,
+  );
+
+  const bothLine = formatSyncDailyTextReport(
+    makeBaseReport({
+      ...sortedCcReport,
+      passed: false,
+      totalCheckedDays: 5,
+      totalMismatchDays: 2,
+      skippedIncompleteSymbols: [{ code: '005930', missingAdjustments: ['raw'] }],
+      failureReason: 'BOTH',
+    }),
+  ).split('\n')[0]!;
+  assert.ok(
+    bothLine.includes('crossCheck=mismatch(checked=5,mismatch=2,skipped=1)'),
+    `BOTH 첫 줄 요약선에도 skipped=1이 포함되어야 합니다: ${bothLine}`,
+  );
+
+  const passedLine = formatSyncDailyTextReport(
+    makeBaseReport({
+      ...sortedCcReport,
+      passed: true,
+      totalCheckedDays: 5,
+      totalMismatchDays: 0,
+      skippedIncompleteSymbols: [],
+      failureReason: null,
+    }),
+  ).split('\n')[0]!;
+  assert.ok(passedLine.includes('crossCheck=passed(checked=5,mismatch=0)'));
+  assert.equal(passedLine.includes('skipped='), false);
+
+  const emptyLine = formatSyncDailyTextReport(makeBaseReport(emptySeriesReport)).split('\n')[0]!;
+  assert.ok(
+    emptyLine.includes('crossCheck=empty(checked=0,mismatch=0)'),
+    `EMPTY_SERIES 첫 줄 요약선이 empty로 표시되어야 합니다: ${emptyLine}`,
+  );
 });
