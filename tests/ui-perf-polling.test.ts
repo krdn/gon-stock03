@@ -165,6 +165,8 @@ test('buildRiskMorningFetchKey: DEMO/비연결은 null, 평상시 3초 status.ob
     connectionObservedAt: '2026-12-08T01:00:00.000Z',
     stateRevision: 10,
     eventsLength: 3,
+    latestEventId: 'evt-3',
+    latestEventTime: '2026-12-08T01:00:00.000Z',
     reloadToken: 0,
   };
 
@@ -184,7 +186,65 @@ test('buildRiskMorningFetchKey: DEMO/비연결은 null, 평상시 3초 status.ob
   assert.notEqual(buildRiskMorningFetchKey({ ...base, connectionObservedAt: '2026-12-08T01:05:00.000Z' }), key0);
   assert.notEqual(buildRiskMorningFetchKey({ ...base, stateRevision: 11 }), key0);
   assert.notEqual(buildRiskMorningFetchKey({ ...base, eventsLength: 4 }), key0);
+  assert.notEqual(buildRiskMorningFetchKey({ ...base, latestEventId: 'evt-4' }), key0);
+  assert.notEqual(buildRiskMorningFetchKey({ ...base, latestEventTime: '2026-12-08T01:00:05.000Z' }), key0);
   assert.notEqual(buildRiskMorningFetchKey({ ...base, reloadToken: 1 }), key0);
+});
+
+test('buildRiskMorningFetchKey: events 1,000건 포화 롤링 시(길이 불변) 신규 이벤트 유입에 키 갱신, status.observedAt 폴링에는 불변, reloadToken 증가 시 재조회 트리거', () => {
+  // 서버 store.events()와 동일하게 최신 우선(newest-first) 정렬된 1,000건 배열 시뮬레이션
+  const baseMs = Date.UTC(2026, 11, 8, 1, 0, 0);
+  const events = Array.from({ length: 1000 }, (_, idx) => ({
+    id: `paper:evt-${1000 - idx}`,
+    time: new Date(baseMs - idx * 1000).toISOString(),
+  }));
+  assert.equal(events.length, 1000);
+
+  const makeCtx = (evList: typeof events, reloadToken = 0): RiskMorningFetchContext => ({
+    demo: false,
+    available: true,
+    serverInstanceId: 'srv-1',
+    paperRiskDay: '20261208',
+    currentSeoulDay: '2026-12-08',
+    connectionObservedAt: '2026-12-08T01:00:00.000Z',
+    stateRevision: 42,
+    eventsLength: evList.length,
+    latestEventId: evList[0]?.id ?? null,
+    latestEventTime: evList[0]?.time ?? null,
+    reloadToken,
+  });
+
+  const keyInitial = buildRiskMorningFetchKey(makeCtx(events, 0));
+  assert.ok(keyInitial !== null);
+
+  // status.observedAt만 3초마다 갱신되어도(컨텍스트 동일) 키 불변
+  const keyAfterObservedAtPoll = buildRiskMorningFetchKey(makeCtx(events, 0));
+  assert.equal(keyAfterObservedAtPoll, keyInitial);
+
+  // 1,000건 상한 포화 후 가장 오래된 1건 탈락 + 신규 1건 유입(events.length === 1000 유지, stateRevision 불변)
+  const rolledEvents = [
+    { id: 'paper:evt-1001', time: new Date(baseMs + 3000).toISOString() },
+    ...events.slice(0, 999),
+  ];
+  assert.equal(rolledEvents.length, 1000);
+  const keyAfterRollingEvent = buildRiskMorningFetchKey(makeCtx(rolledEvents, 0));
+  assert.notEqual(keyAfterRollingEvent, keyInitial, '1,000건 포화 롤링 시 최신 이벤트 식별자 변경으로 키가 갱신되어야 함');
+
+  // 동일 타임스탬프에 다른 ID의 신규 이벤트가 선두에 추가돼도 키 갱신
+  const sameTimeNewIdEvents = [
+    { id: 'paper:evt-1002', time: rolledEvents[0].time },
+    ...rolledEvents.slice(0, 999),
+  ];
+  assert.notEqual(
+    buildRiskMorningFetchKey(makeCtx(sameTimeNewIdEvents, 0)),
+    keyAfterRollingEvent,
+  );
+
+  // 초기 일시 실패 후 사용자 수동 새로고침(reloadToken 증가) 시 다른 필드가 동일해도 키 갱신
+  const keyRetry1 = buildRiskMorningFetchKey(makeCtx(rolledEvents, 1));
+  const keyRetry2 = buildRiskMorningFetchKey(makeCtx(rolledEvents, 2));
+  assert.notEqual(keyRetry1, keyAfterRollingEvent);
+  assert.notEqual(keyRetry2, keyRetry1);
 });
 
 test('성능·폴링 지혈 불변식: 루트 1초 타이머 분리, WorkbenchContext useMemo 안정화, /risk observedAt 제거, 4곳 visibilitychange 적용 확인', () => {
@@ -203,9 +263,12 @@ test('성능·폴링 지혈 불변식: 루트 1초 타이머 분리, WorkbenchCo
   assert.match(appSrc, /const act = useCallback/);
   assert.match(appSrc, /const actJson = useCallback/);
 
-  // 2) /risk에서 로컬 status.observedAt 의존성 제거(connection.status.observedAt는 유지) 및 요청 시퀀스 가드 적용
+  // 2) /risk에서 로컬 status.observedAt 의존성 제거(connection.status.observedAt는 유지), 최신 이벤트/reloadToken 연결 및 요청 시퀀스 가드 적용
   assert.equal(/(?<!connection\.)\bstatus\.observedAt\b/.test(opsSrc), false, '/risk에 로컬 status.observedAt 의존성이 남아 있으면 안 됨');
   assert.match(opsSrc, /buildRiskMorningFetchKey/);
+  assert.match(opsSrc, /latestEventId:\s*latestEvent\?\.id/);
+  assert.match(opsSrc, /reloadToken:\s*morningReloadToken/);
+  assert.match(opsSrc, /장전 상태 다시 확인/);
   assert.match(opsSrc, /morningRequestSeqRef/);
 
   // 3) 4곳 숨김 탭 폴링 정지 적용

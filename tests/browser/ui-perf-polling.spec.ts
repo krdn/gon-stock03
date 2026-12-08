@@ -289,3 +289,183 @@ test('EvolutionTab pauses 350ms active run polling while hidden and immediately 
   expect(detailCount).toBe(detailAtHide + 1);
   expect(eventsCount).toBe(eventsAtHide + 1);
 });
+
+test('/risk recovers from initial /api/morning 503 via manual retry button and refreshes when 1,000-cap events roll over', async ({ page }) => {
+  await page.clock.install();
+  const state = snapshot();
+  const baseObserved = Date.parse(state.status.observedAt!);
+  const seoulDay = new Date(baseObserved + 9 * 3_600_000).toISOString().slice(0, 10);
+  const seoulCompact = seoulDay.replaceAll('-', '');
+
+  state.connection.connected = true;
+  state.connection.configured = true;
+  state.connection.status = {
+    ...state.connection.status,
+    phase: 'ready',
+    complete: true,
+    observedAt: new Date(baseObserved).toISOString(),
+    lastSuccessAt: new Date(baseObserved).toISOString(),
+    pages: 1,
+  };
+  state.connection.balance = { cash: 900_000, totalEquity: 900_000, positions: [] };
+  state.paperRisk = {
+    day: seoulCompact,
+    baselineEquity: 1_000_000,
+    unresolvedCount: 0,
+    orders: { observedAt: new Date(baseObserved).toISOString(), rows: [] },
+  };
+  // 1,000건 상한 포화 상태 구성(최신 우선 정렬)
+  state.events = Array.from({ length: 1000 }, (_, idx) => ({
+    id: `paper:evt-${1000 - idx}`,
+    time: new Date(baseObserved - idx * 1000).toISOString(),
+    level: 'info' as const,
+    title: '일반 이벤트',
+    detail: `detail-${1000 - idx}`,
+    read: true,
+    environment: 'kis-paper' as const,
+  }));
+
+  let stateCount = 0;
+  let morningCount = 0;
+  let morningStatusCode = 503;
+
+  await page.route('**/api/state', route => {
+    stateCount += 1;
+    const nextIso = new Date(baseObserved + stateCount * 3_000).toISOString();
+    state.status.observedAt = nextIso;
+    state.status.lastSuccessAt = nextIso;
+    return route.fulfill({ json: state });
+  });
+  await page.route('**/api/morning', route => {
+    morningCount += 1;
+    if (morningStatusCode !== 200) {
+      return route.fulfill({ status: morningStatusCode, json: { error: 'transient morning failure' } });
+    }
+    return route.fulfill({
+      json: {
+        report: { id: 'rep-recover', day: seoulDay, dailyLoss: 200_000, equity: 1_000_000, approvedAt: new Date(baseObserved).toISOString() },
+        run: { armed: true, buyId: 'rep-recover' },
+        signals: [],
+      },
+    });
+  });
+
+  // 1) 초기 /api/morning 503 실패 시 Fail-Closed 문구 + 수동 재시도 버튼 표시
+  await page.goto('/risk?env=kis');
+  await expect.poll(() => morningCount).toBe(1);
+  const retryButton = page.getByRole('button', { name: '장전 상태 다시 확인', exact: true });
+  await expect(retryButton).toBeVisible();
+
+  // 자동 무한 재시도 금지: 3초 폴링 2회 동안 state.revision·events 불변이면 /api/morning 1회 유지
+  for (let i = 0; i < 2; i++) {
+    const polled = page.waitForResponse('**/api/state');
+    await page.clock.fastForward(3_000);
+    await polled;
+  }
+  expect(morningCount).toBe(1);
+
+  // 2) 사용자 수동 재시도 클릭 → state.revision 불변이어도 reloadToken 증가로 재조회 및 복구
+  morningStatusCode = 200;
+  const recovered = page.waitForResponse('**/api/morning');
+  await retryButton.click();
+  await recovered;
+  expect(morningCount).toBe(2);
+  await expect(retryButton).toHaveCount(0);
+  await expect(page.getByRole('region', { name: '위험관리 및 주문 게이트 종합 진단 허브' })).toContainText('장전 운용 계획 병행');
+
+  // 3) 1,000건 상한 포화 상태에서 가장 오래된 1건 탈락 + 신규 1건 유입(events.length === 1000, state.revision 불변)
+  state.events = [
+    {
+      id: 'paper:evt-1001',
+      time: new Date(baseObserved + 30_000).toISOString(),
+      level: 'info',
+      title: '신규 감사 이벤트',
+      detail: 'rolling-cap-new-event',
+      read: false,
+      environment: 'kis-paper',
+    },
+    ...state.events.slice(0, 999),
+  ];
+  expect(state.events.length).toBe(1000);
+  const refreshedAfterRollover = page.waitForResponse('**/api/morning');
+  await page.clock.fastForward(3_000);
+  await refreshedAfterRollover;
+  expect(morningCount).toBe(3);
+
+  // 4) 롤오버 후 다시 status.observedAt만 변하는 3초 폴링에서는 추가 호출 0건
+  const steadyPoll = page.waitForResponse('**/api/state');
+  await page.clock.fastForward(3_000);
+  await steadyPoll;
+  expect(morningCount).toBe(3);
+});
+
+test('App fast visible -> hidden -> visible transition cancels stale resume and applies only newer response', async ({ page }) => {
+  const initialState = snapshot();
+  const baseMs = Date.parse(initialState.status.observedAt!);
+  let requestSeq = 0;
+  let releaseFirstResume!: () => void;
+  const firstResumeGate = new Promise<void>(resolve => {
+    releaseFirstResume = resolve;
+  });
+  let secondResumeRequested!: () => void;
+  const secondResumeSeen = new Promise<void>(resolve => {
+    secondResumeRequested = resolve;
+  });
+
+  await page.route('**/api/morning', route => route.fulfill({ json: { report: null, signals: [] } }));
+  await page.route('**/api/state', async route => {
+    requestSeq += 1;
+    const seq = requestSeq;
+    const iso = new Date(baseMs + seq * 3_000).toISOString();
+    if (seq === 1) {
+      const s1 = structuredClone(initialState);
+      s1.revision = 10;
+      s1.status.observedAt = iso;
+      s1.status.lastSuccessAt = iso;
+      await route.fulfill({ json: s1 });
+      return;
+    }
+    if (seq === 2) {
+      // 첫 번째 복귀 요청: 느린 네트워크 시뮬레이션(구 상태 halted=true)
+      await firstResumeGate;
+      const stale = structuredClone(initialState);
+      stale.revision = 11;
+      stale.risk.halted = true;
+      stale.status.observedAt = iso;
+      stale.status.lastSuccessAt = iso;
+      await route.fulfill({ json: stale }).catch(() => {});
+      return;
+    }
+    // 두 번째 복귀 요청: 최신 상태(halted=false, 높은 revision)
+    secondResumeRequested();
+    const fresh = structuredClone(initialState);
+    fresh.revision = 12;
+    fresh.risk.halted = false;
+    fresh.status.observedAt = iso;
+    fresh.status.lastSuccessAt = iso;
+    await route.fulfill({ json: fresh });
+  });
+
+  await page.goto('/dashboard');
+  await expect(page.locator('.connection-link')).toHaveText('로컬 서버 연결');
+  expect(requestSeq).toBe(1);
+
+  // 숨김 → 1차 복귀(요청 #2 in-flight 시작)
+  await setPageVisibility(page, 'hidden');
+  const firstReq = page.waitForRequest('**/api/state');
+  await setPageVisibility(page, 'visible');
+  await firstReq;
+  expect(requestSeq).toBe(2);
+
+  // 요청 #2가 아직 미결인 상태에서 즉시 hidden → visible 재전환: 요청 #3이 건너뛰어지지 않고 발행되어야 함
+  await setPageVisibility(page, 'hidden');
+  await setPageVisibility(page, 'visible');
+  await secondResumeSeen;
+  expect(requestSeq).toBeGreaterThanOrEqual(3);
+
+  // 최신 요청 #3 반영 확인 후 뒤늦게 요청 #2 해소: 구 상태(halted=true)로 절대 되돌아가면 안 됨
+  await expect(page.getByRole('status', { name: '긴급정지 상태' })).toContainText('긴급정지 꺼짐');
+  releaseFirstResume();
+  await page.waitForTimeout(150);
+  await expect(page.getByRole('status', { name: '긴급정지 상태' })).toContainText('긴급정지 꺼짐');
+});

@@ -138,8 +138,10 @@ export function Risk() {
   const [eventFilter, setEventFilter] = useState<RiskEventFilter>('all');
   const [morningStatus, setMorningStatus] = useState<RiskMorningStatus>('idle');
   const [morningData, setMorningData] = useState<RiskMorningPayload | null>(null);
+  const [morningReloadToken, setMorningReloadToken] = useState(0);
   const morningRequestSeqRef = useRef(0);
   const currentSeoulDay = riskSeoulDay(serverNow, paperRisk?.day);
+  const latestEvent = state.events[0];
   const morningFetchKey = buildRiskMorningFetchKey({
     demo,
     available,
@@ -149,7 +151,14 @@ export function Risk() {
     connectionObservedAt: connection.status.observedAt,
     stateRevision: state.revision,
     eventsLength: state.events.length,
+    latestEventId: latestEvent?.id ?? null,
+    latestEventTime: latestEvent?.time ?? null,
+    reloadToken: morningReloadToken,
   });
+
+  function retryMorningFetch() {
+    setMorningReloadToken(token => token + 1);
+  }
 
   useEffect(() => {
     const reqSeq = ++morningRequestSeqRef.current;
@@ -822,7 +831,17 @@ export function Risk() {
           <dl className="risk-hub-list">
             <div>
               <dt>선택 환경 · 손실 기준</dt>
-              <dd>{demo ? '로컬 합성 · 시작 자산 기준' : `KIS REST · 거래일 ${paperRisk?.day ?? '미확인'} 첫 주문 기준${morningActive ? ' · 장전 운용 계획 병행' : morningSyncNote ? ` · ${morningSyncNote}` : ''}`}</dd>
+              <dd>
+                {demo ? '로컬 합성 · 시작 자산 기준' : `KIS REST · 거래일 ${paperRisk?.day ?? '미확인'} 첫 주문 기준${morningActive ? ' · 장전 운용 계획 병행' : morningSyncNote ? ` · ${morningSyncNote}` : ''}`}
+                {!demo && available && morningStatus === 'error' && (
+                  <>
+                    {' · '}
+                    <button type="button" className="text-link" onClick={retryMorningFetch}>
+                      장전 상태 다시 확인
+                    </button>
+                  </>
+                )}
+              </dd>
             </div>
             <div>
               <dt>기준 자산 · 현재 평가자산</dt>

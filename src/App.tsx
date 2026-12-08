@@ -16,6 +16,7 @@ import {
   type DemoOrderFeedback,
   type Workbench,
 } from './context';
+import { createAppResumeController } from './lib/app-resume';
 import { isDocumentVisible } from './lib/usePageVisibility';
 import { Badge, DataStatusLine, phaseLabels } from './components/ui';
 import { Dashboard, Market, Portfolio } from './pages/Workspace';
@@ -78,6 +79,7 @@ export default function App() {
     inFlight: new Map<number, Promise<RefreshStateOutcome>>(),
   });
   const resumeInFlightSeqRef = useRef<number | null>(null);
+  const resumeAbortRef = useRef<AbortController | null>(null);
   const localExpired = localStatus.phase === 'ready' && (!trustedClock || !localStatus.complete || tick >= clock.current.local.until);
   const status = useMemo<DataStatusContract>(
     () => (localExpired ? { ...localStatus, phase: localStatus.lastSuccessAt ? 'stale' : 'disconnected' } : localStatus),
@@ -224,6 +226,9 @@ export default function App() {
         refreshTracker.current.inFlight.delete(sequence);
         if (resumeInFlightSeqRef.current === sequence) {
           resumeInFlightSeqRef.current = null;
+          if (resumeAbortRef.current && externalSignal === resumeAbortRef.current.signal) {
+            resumeAbortRef.current = null;
+          }
         }
       }
     })();
@@ -267,34 +272,28 @@ export default function App() {
     }
 
     // A suspended browser may pause its monotonic clock. Require a new GET before accepting actions on return.
-    const resume = () => {
-      const pendingResumeSeq = resumeInFlightSeqRef.current;
-      if (pendingResumeSeq !== null && refreshTracker.current.inFlight.has(pendingResumeSeq)) {
-        startPolling();
-        return;
-      }
-      const resumeSeq = ++requests.current.issued;
-      requests.current.applied = resumeSeq;
-      refreshTracker.current.appliedSeq = resumeSeq;
-      refreshTracker.current.appliedOutcome = 'failed';
-      invalidate('resume');
-      const nextSeq = requests.current.issued + 1;
-      resumeInFlightSeqRef.current = nextSeq;
-      void refreshState();
-      startPolling();
-    };
+    const resumeController = createAppResumeController({
+      requests: requests.current,
+      tracker: refreshTracker.current,
+      resumeInFlightSeqRef,
+      resumeAbortRef,
+      invalidateResume: () => invalidate('resume'),
+      refreshState,
+      startPolling,
+      stopPolling,
+    });
     const onVisibilityChange = () => {
       if (!isDocumentVisible()) {
-        stopPolling();
+        resumeController.onHide();
         return;
       }
-      resume();
+      resumeController.resume();
     };
-    const restored = (event: PageTransitionEvent) => { if (event.persisted) resume(); };
+    const restored = (event: PageTransitionEvent) => { if (event.persisted) resumeController.resume(); };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pageshow', restored);
     return () => {
-      stopPolling();
+      resumeController.dispose();
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pageshow', restored);
     };
