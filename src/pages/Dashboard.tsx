@@ -13,7 +13,8 @@ import {
 } from 'lucide-react';
 import { DashboardHelpPanel } from '../components/DashboardHelpPanel';
 import { Badge, Change, Chart, DataStatusLine, PageLink, Stat, confirmedAt, phaseLabels } from '../components/ui';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
+import { usePageVisibility } from '../lib/usePageVisibility';
 import { won, type Instrument } from '../../shared/model';
 import { portfolioValue } from '../../shared/portfolio';
 import {
@@ -165,7 +166,9 @@ export function InstrumentTable({ instruments }: { instruments: Instrument[] }) 
  * - 진입·새로고침·폴링·환경 전환·도움말·진단 백업 전 과정이 `POST` 0건(100% 읽기 전용)으로 동작한다.
  */
 export function Dashboard() {
-  const { state, status, connection, paperRisk, available, realtime, server, serverNow } = useWorkbench();
+  const { state, status, connection, paperRisk, available, realtime, server } = useWorkbench();
+  const serverNow = useServerNow();
+  const isVisible = usePageVisibility();
 
   // 순수 React 세션 메모리 UI 상태 (서버 쓰기 0건, 재진입·새로고침 시 항상 KIS 모의 기본 복귀)
   const [primaryEnv, setPrimaryEnv] = useState<DashboardPrimaryEnv>('kis');
@@ -211,31 +214,30 @@ export function Dashboard() {
   const [morningVersion, setMorningVersion] = useState(0);
 
   useEffect(() => {
+    if (!available || !isVisible) return;
     const controller = new AbortController();
-    if (available) {
-      void fetch('/api/morning', { signal: controller.signal })
-        .then(async response => {
-          if (!response.ok) throw new Error();
-          const data: MorningSummaryResponse = await response.json();
-          if (!controller.signal.aborted) {
-            setMorningView(data);
-            setMorningLoaded(true);
-            setMorningLoadError(false);
-          }
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) {
-            setMorningLoadError(true);
-            setMorningLoaded(true);
-          }
-        });
-    }
-    const timer = available ? window.setTimeout(() => setMorningVersion(v => v + 1), 10000) : undefined;
+    void fetch('/api/morning', { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const data: MorningSummaryResponse = await response.json();
+        if (!controller.signal.aborted) {
+          setMorningView(data);
+          setMorningLoaded(true);
+          setMorningLoadError(false);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setMorningLoadError(true);
+          setMorningLoaded(true);
+        }
+      });
+    const timer = window.setTimeout(() => setMorningVersion(v => v + 1), 10000);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [available, server?.instanceId, morningVersion]);
+  }, [available, isVisible, server?.instanceId, morningVersion]);
 
   useEffect(() => {
     if (!backupFeedback) return;

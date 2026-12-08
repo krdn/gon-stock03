@@ -4,7 +4,7 @@ import { Play, Square } from 'lucide-react';
 import { type Strategy } from '../../../shared/model';
 import { PORTFOLIO_CATALOG, isPortfolioRule, portfolioOnly } from '../../../shared/portfolio-rules';
 import { STRATEGY_CATALOG } from '../../../shared/strategy-rules';
-import { useWorkbench } from '../../context';
+import { useServerNow, useWorkbench } from '../../context';
 import { Badge, Panel } from '../ui';
 import {
   evaluationLabels,
@@ -18,7 +18,8 @@ import {
 
 /** 저장된 전략 1건을 규칙 요약·검증 실험 배지·실행 제어와 함께 표시하는 카드. */
 export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: boolean }) {
-  const { state, realtime, act, available, busy, serverNow, status } = useWorkbench();
+  const { state, realtime, act, available, busy, status } = useWorkbench();
+  const serverNow = useServerNow();
   const instrument = state.instruments.find(i => i.code === s.code);
   const quoteAge = realtime?.lastQuoteAt ? serverNow - Date.parse(realtime.lastQuoteAt) : Infinity;
   const freshQuote = quoteAge >= 0 && quoteAge <= (realtime?.quoteSeconds ?? 5) * 1000;

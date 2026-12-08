@@ -6,7 +6,7 @@ import './DataInventory.css';
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { DataInventoryHelpPanel } from '../components/DataInventoryHelpPanel';
 import { Badge, Empty, Panel } from '../components/ui';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import {
   addDays,
   marketDate,
@@ -515,7 +515,7 @@ function DailyDetail({
   onSettled: (id: string | null) => void;
   onBarsObserved: (run: DailyRun, barCount: number) => void;
 }) {
-  const { serverNow } = useWorkbench();
+  const serverNow = useServerNow();
   const validServerNow = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0
     ? serverNow
     : null;
@@ -915,7 +915,8 @@ function DailyDetail({
  * 하단 3카드 커버리지·건강도·로컬 백업 진단 허브를 완전 읽기 전용(POST 0건)으로 제공한다.
  */
 export function DataStatus() {
-  const { state, server, available, status, serverNow, realtime, connection } = useWorkbench();
+  const { state, server, available, status, realtime, connection } = useWorkbench();
+  const serverNow = useServerNow();
   const location = useLocation();
   const { search, hash } = location;
   const params = new URLSearchParams(search);

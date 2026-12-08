@@ -13,7 +13,7 @@ import {
 } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, Download, History, Pencil, RefreshCw, SlidersHorizontal } from 'lucide-react';
-import { useWorkbench, type ActJsonOptions, type ActJsonResult, type DemoOrderFeedback } from '../context';
+import { useServerNow, useWorkbench, type ActJsonOptions, type ActJsonResult, type DemoOrderFeedback } from '../context';
 import { OrdersHelpPanel } from '../components/OrdersHelpPanel';
 import { HistoryOrder, paperStatus, type LedgerOrder } from '../components/HistoryOrder';
 import { RealtimeStatus } from '../components/RealtimeStatus';
@@ -155,6 +155,7 @@ function downloadTextFile(filename: string, content: string, mimeType: string) {
  */
 export function Orders() {
   const workbench = useWorkbench();
+  const serverNow = useServerNow();
   const [params, navigate] = useSearchParams();
   const environment = parseOrderView(params.get('view'));
   const filter = parseOrderStatus(environment, params.get('status'));
@@ -172,8 +173,8 @@ export function Orders() {
   setDemoOrderFeedbackRef.current = workbench.setDemoOrderFeedback;
   const clearOrdersToastRef = useRef(workbench.clearOrdersToast);
   clearOrdersToastRef.current = workbench.clearOrdersToast;
-  const serverNowRef = useRef(workbench.serverNow);
-  serverNowRef.current = workbench.serverNow;
+  const serverNowRef = useRef(serverNow);
+  serverNowRef.current = serverNow;
 
   const searchFocusRef = useRef<(() => boolean) | null>(null);
   const escHandlerRef = useRef<(() => boolean) | null>(null);
@@ -277,7 +278,7 @@ export function Orders() {
     realtimeReconciledAt: workbench.realtime?.reconciledAt ?? null,
     urgentRealtime,
     serverInstanceId: workbench.server?.instanceId ?? 'preview',
-    serverNow: workbench.serverNow,
+    serverNow,
     busy: workbench.busy,
     available: workbench.available,
   };

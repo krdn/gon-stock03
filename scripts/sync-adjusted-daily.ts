@@ -17,6 +17,7 @@ import {
   EX_OK,
   SYNC_ADJUSTED_DAILY_HELP_TEXT,
   SyncDailyCliError,
+  type SyncDailyReport,
 } from './sync-adjusted-daily/types.ts';
 
 export {
@@ -76,6 +77,41 @@ export {
 export { isJsonMimeContentType } from './sync-adjusted-daily/kis-client.ts';
 export { runSyncAdjustedDaily } from './sync-adjusted-daily/orchestrator.ts';
 
+/** 비-JSON CLI 표준출력 텍스트 요약(첫 줄 핵심 지표·`ccSummary` + 상세/승격 안내)을 생성한다. */
+export function formatSyncDailyTextReport(report: SyncDailyReport): string {
+  const passedCount = report.symbols.filter((s) => s.status === 'passed').length;
+  const totalRuns = report.adjustment === 'both' ? report.codes.length * 2 : report.codes.length;
+  const obsSummary = report.observedAfter
+    ? `${report.observedAfter.datasetKind}(${report.observedAfter.tradingDays}일/${report.observedAfter.assetCount}종목/promotable=${String(report.observedAfter.promotable)})`
+    : report.observedBefore
+      ? `${report.observedBefore.datasetKind}(${report.observedBefore.tradingDays}일/${report.observedBefore.assetCount}종목)`
+      : 'none';
+  const ccStateLabel =
+    report.crossCheck === null
+      ? null
+      : report.crossCheck.passed
+        ? 'passed'
+        : report.crossCheck.failureReason === 'COLLECTION_INCOMPLETE'
+          ? 'incomplete'
+          : report.crossCheck.failureReason === 'EMPTY_SERIES'
+            ? 'empty'
+            : 'mismatch';
+  const ccSkippedSuffix =
+    report.crossCheck && report.crossCheck.skippedIncompleteSymbols.length > 0
+      ? `,skipped=${report.crossCheck.skippedIncompleteSymbols.length}`
+      : '';
+  const ccSummary = report.crossCheck
+    ? ` crossCheck=${ccStateLabel}(checked=${report.crossCheck.totalCheckedDays},mismatch=${report.crossCheck.totalMismatchDays}${ccSkippedSuffix})`
+    : '';
+  return (
+    `[sync-adjusted-daily] status=${report.status} adjustment=${report.adjustment} range=${report.from}..${report.to} ` +
+    `expectedDays=${report.expectedTradingDays} symbols=${passedCount}/${totalRuns} ` +
+    `observed=${obsSummary}${ccSummary} exit=${report.exitCode}\n` +
+    `${report.detail}\n` +
+    `안내: ${report.promotionNotice}\n`
+  );
+}
+
 async function runCliMain(argv: readonly string[]): Promise<void> {
   const wantsJson = argv.includes('--json');
   try {
@@ -89,23 +125,7 @@ async function runCliMain(argv: readonly string[]): Promise<void> {
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     } else {
-      const passedCount = report.symbols.filter((s) => s.status === 'passed').length;
-      const totalRuns = report.adjustment === 'both' ? report.codes.length * 2 : report.codes.length;
-      const obsSummary = report.observedAfter
-        ? `${report.observedAfter.datasetKind}(${report.observedAfter.tradingDays}일/${report.observedAfter.assetCount}종목/promotable=${String(report.observedAfter.promotable)})`
-        : report.observedBefore
-          ? `${report.observedBefore.datasetKind}(${report.observedBefore.tradingDays}일/${report.observedBefore.assetCount}종목)`
-          : 'none';
-      const ccSummary = report.crossCheck
-        ? ` crossCheck=${report.crossCheck.passed ? 'passed' : report.crossCheck.failureReason === 'COLLECTION_INCOMPLETE' ? 'incomplete' : 'mismatch'}(checked=${report.crossCheck.totalCheckedDays},mismatch=${report.crossCheck.totalMismatchDays})`
-        : '';
-      process.stdout.write(
-        `[sync-adjusted-daily] status=${report.status} adjustment=${report.adjustment} range=${report.from}..${report.to} ` +
-          `expectedDays=${report.expectedTradingDays} symbols=${passedCount}/${totalRuns} ` +
-          `observed=${obsSummary}${ccSummary} exit=${report.exitCode}\n` +
-          `${report.detail}\n` +
-          `안내: ${report.promotionNotice}\n`,
-      );
+      process.stdout.write(formatSyncDailyTextReport(report));
     }
     process.exitCode = report.exitCode;
   } catch (err) {

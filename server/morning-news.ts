@@ -1,8 +1,28 @@
-import { canonicalSourceUrl, type MorningItem } from '../shared/morning.ts';
+import { canonicalSourceUrl, type MorningIndicator, type MorningItem } from '../shared/morning.ts';
 
-const feeds = [
-  { publisher: '삼성전자 뉴스룸', url: 'https://news.samsung.com/kr/feed' },
-  { publisher: '엔비디아 뉴스룸', url: 'https://nvidianews.nvidia.com/releases.xml' },
+export interface NewsFeedDefinition {
+  publisher: string;
+  url: string;
+  /** 피드 자체 origin 외에 명시 허용할 https 기본 포트 링크 origin 목록. */
+  allowedLinkOrigins?: readonly string[];
+  /** KST(+09:00) 시각을 +0000/GMT/UTC로 오표기한 당일 미래 기사만 KST로 보정. */
+  fixUtcLabeledKst?: boolean;
+}
+
+const KST_OFFSET_MS = 9 * 3600000;
+const UTC_TIMEZONE_SUFFIX = /(?:\s(?:GMT|UTC)|(?:\s|\d)[+-]00:?00|\dZ)$/i;
+
+export const INDICATOR_FRESH_MAX_DAYS = 10;
+export const INDICATOR_STALE_MAX_DAYS = 45;
+const INDICATOR_LOOKBACK_DAYS = 60;
+
+const feeds: readonly NewsFeedDefinition[] = [
+  { publisher: '삼성전자 뉴스룸', url: 'https://news.samsung.com/kr/feed', fixUtcLabeledKst: true },
+  {
+    publisher: '엔비디아 뉴스룸',
+    url: 'https://nvidianews.nvidia.com/releases.xml',
+    allowedLinkOrigins: ['https://blogs.nvidia.com'],
+  },
   { publisher: '금융감독원 DART', url: 'https://dart.fss.or.kr/api/todayRSS.xml' },
   // allSettled 결과는 피드 순서이므로 중복 원문은 통화정책 채널 표기를 보존한다.
   { publisher: '한국은행 통화정책', url: 'https://www.bok.or.kr/portal/bbs/P0000559/news.rss?menuNo=200690' },
@@ -27,22 +47,78 @@ function field(item: string, name: string) {
   return decodeEntities(new RegExp('<' + name + '>([\\s\\S]*?)</' + name + '>', 'i').exec(item)?.[1] ?? '').trim();
 }
 
-export function parseNews(xml: string, feed: (typeof feeds)[number], cutoff: number) {
+function isSafeHttpsDefaultOrigin(url: URL): boolean {
+  return (
+    url.protocol === 'https:' &&
+    url.port === '' &&
+    url.username === '' &&
+    url.password === '' &&
+    !url.hostname.includes('*')
+  );
+}
+
+/**
+ * RSS 항목 링크가 해당 피드 자체 origin 또는 피드별 명시 https 기본 포트 화이트리스트 origin인지 검증합니다.
+ */
+function isAllowedFeedLink(link: string, feed: NewsFeedDefinition): boolean {
+  if (!URL.canParse(link) || !URL.canParse(feed.url)) return false;
+  const linkUrl = new URL(link);
+  const feedUrl = new URL(feed.url);
+  if (!isSafeHttpsDefaultOrigin(linkUrl)) return false;
+  if (isSafeHttpsDefaultOrigin(feedUrl) && linkUrl.origin === feedUrl.origin) return true;
+  if (!feed.allowedLinkOrigins?.length) return false;
+  return feed.allowedLinkOrigins.some((allowed) => {
+    if (!URL.canParse(allowed)) return false;
+    const allowedUrl = new URL(allowed);
+    if (
+      !isSafeHttpsDefaultOrigin(allowedUrl) ||
+      allowedUrl.pathname !== '/' ||
+      allowedUrl.search !== '' ||
+      allowedUrl.hash !== ''
+    ) {
+      return false;
+    }
+    return linkUrl.origin === allowedUrl.origin;
+  });
+}
+
+/**
+ * RSS 발행 시각을 검증하고, KST 오표기 보정 대상 피드에서 UTC/GMT/+0000으로 오표기된
+ * 당일 미래 시각을 KST(-9시간)로 보정해 cutoff 이하인 경우에만 허용합니다.
+ */
+function resolvePublishedTimestamp(
+  rawPubDate: string,
+  feed: NewsFeedDefinition,
+  cutoff: number,
+): { published: number; rawPublishedAt?: string } | null {
+  const rawPublished = Date.parse(rawPubDate);
+  if (!Number.isFinite(rawPublished)) return null;
+
+  let published = rawPublished;
+  let rawPublishedAt: string | undefined;
+
+  if (feed.fixUtcLabeledKst && rawPublished > cutoff && UTC_TIMEZONE_SUFFIX.test(rawPubDate)) {
+    const kstAdjusted = rawPublished - KST_OFFSET_MS;
+    if (kstAdjusted <= cutoff) {
+      published = kstAdjusted;
+      rawPublishedAt = new Date(rawPublished).toISOString();
+    }
+  }
+
+  if (published > cutoff || cutoff - published > 7 * 86400000) return null;
+  return { published, rawPublishedAt };
+}
+
+export function parseNews(xml: string, feed: NewsFeedDefinition, cutoff: number) {
   const items: MorningItem[] = [];
   if (!/<rss\b/i.test(xml) || !/<\/rss>/i.test(xml)) throw new Error('공개 자료 형식 오류');
   for (const match of xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)) {
     const title = field(match[1], 'title'),
-      link = field(match[1], 'link');
-    const published = Date.parse(field(match[1], 'pubDate'));
-    if (
-      !title ||
-      !URL.canParse(link) ||
-      new URL(link).origin !== new URL(feed.url).origin ||
-      !Number.isFinite(published) ||
-      published > cutoff ||
-      cutoff - published > 7 * 86400000
-    )
-      continue;
+      link = field(match[1], 'link'),
+      rawPubDate = field(match[1], 'pubDate');
+    if (!title || !isAllowedFeedLink(link, feed)) continue;
+    const resolved = resolvePublishedTimestamp(rawPubDate, feed, cutoff);
+    if (!resolved) continue;
     const summary = field(match[1], 'description')
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
@@ -52,7 +128,8 @@ export function parseNews(xml: string, feed: (typeof feeds)[number], cutoff: num
       summary: summary.slice(0, 420),
       title: title.slice(0, 500),
       url: link,
-      publishedAt: new Date(published).toISOString(),
+      publishedAt: new Date(resolved.published).toISOString(),
+      ...(resolved.rawPublishedAt ? { rawPublishedAt: resolved.rawPublishedAt } : {}),
     });
   }
   return items;
@@ -117,7 +194,7 @@ function dartItem(row: Record<string, unknown>, day: string, publishedAt: string
   };
 }
 
-async function collectDart(feed: (typeof feeds)[number], cutoff: number, transport: typeof fetch, key: string, signal: AbortSignal) {
+async function collectDart(feed: NewsFeedDefinition, cutoff: number, transport: typeof fetch, key: string, signal: AbortSignal) {
   const publishedAt = new Date(cutoff).toISOString();
   const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(cutoff).replaceAll('-', '');
   const url = new URL('https://opendart.fss.or.kr/api/list.json');
@@ -196,36 +273,59 @@ const series = [
   { id: 'DGS10', name: '미국 10년 국채 금리' },
 ] as const;
 
-export async function collectIndicators(now: number, transport = fetch) {
-  const from = new Date(now - 28 * 86400000).toISOString().slice(0, 10);
+export async function collectIndicators(now: number, transport = fetch): Promise<MorningIndicator[]> {
+  const from = new Date(now - INDICATOR_LOOKBACK_DAYS * 86400000).toISOString().slice(0, 10);
   return Promise.all(
-    series.map(async (s) => {
+    series.map(async (s): Promise<MorningIndicator> => {
       const url = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=' + s.id + '&cosd=' + from;
-      const empty = { ...s, url, date: null, latest: null, previous: null };
+      const empty: MorningIndicator = { ...s, url, date: null, latest: null, previous: null, stale: false, ageDays: null };
       try {
         const response = await transport(url, { redirect: 'error', signal: AbortSignal.timeout(7000) });
         if (!response.ok) return empty;
-        const text = (await response.text()).trim();
-        if (text.length > 16384 || !text.startsWith('observation_date,' + s.id)) return empty;
-        const rows = text
-          .split(/\r?\n/)
-          .slice(1)
-          .map((line) => line.split(','))
-          .filter(
-            ([date, n]) =>
-              /^\d{4}-\d{2}-\d{2}$/.test(date) &&
-              date >= from &&
-              Date.parse(date) <= now &&
-              n?.trim() &&
-              Number.isFinite(Number(n)),
-          );
-        if (rows.length < 2 || now - Date.parse(rows.at(-1)![0]) > 10 * 86400000) return empty;
+        const text = (await response.text()).replace(/^\uFEFF/, '').trim();
+        const lines = text.split(/\r?\n/);
+        if (text.length > 16384 || lines[0]?.trim() !== 'observation_date,' + s.id) return empty;
+        const byDate = new Map<string, number>();
+        for (const line of lines.slice(1)) {
+          const cols = line.split(',');
+          if (cols.length !== 2) continue;
+          const [rawDate, rawValue] = cols;
+          const date = rawDate.trim();
+          const trimmedValue = rawValue.trim();
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || !trimmedValue) continue;
+          const parsedDate = Date.parse(date);
+          if (
+            !Number.isFinite(parsedDate) ||
+            new Date(parsedDate).toISOString().slice(0, 10) !== date ||
+            parsedDate > now
+          ) {
+            continue;
+          }
+          const value = Number(trimmedValue);
+          if (!Number.isFinite(value)) continue;
+          byDate.set(date, value);
+        }
+        const rows = [...byDate.entries()].sort(([a], [b]) => a.localeCompare(b));
+        if (rows.length < 2) return empty;
+        const [latestDate, latestValue] = rows.at(-1)!;
+        const [, previousValue] = rows.at(-2)!;
+        const ageMs = now - Date.parse(latestDate);
+        if (ageMs < 0 || ageMs > INDICATOR_STALE_MAX_DAYS * 86400000) return empty;
+        const ageDays = Math.round((ageMs / 86400000) * 10) / 10;
+        const stale = ageMs > INDICATOR_FRESH_MAX_DAYS * 86400000;
         return {
           ...s,
           url,
-          date: rows.at(-1)![0],
-          latest: Number(rows.at(-1)![1]),
-          previous: Number(rows.at(-2)![1]),
+          date: latestDate,
+          latest: latestValue,
+          previous: previousValue,
+          stale,
+          ageDays,
+          ...(stale
+            ? {
+                staleReason: `최신 공식 관측일(${latestDate})이 ${ageDays}일 경과해 신선 기준(${INDICATOR_FRESH_MAX_DAYS}일)을 초과했습니다.`,
+              }
+            : {}),
         };
       } catch {
         return empty;

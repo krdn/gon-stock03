@@ -42,6 +42,7 @@ import { readPaperFeedback } from './paper-feedback-reader.ts';
 import { evaluateAndCreateCandidate } from './promotion.ts';
 import { ResearchRunner } from './research-runner.ts';
 import {
+  ABLATION_STORED_CORRUPT_ERROR_CODE,
   ResearchStore,
   assertIsolatedResearchDbPath,
   type AsyncDbWriteRetryOptions,
@@ -1192,7 +1193,24 @@ export function createResearchMount(
                 genomeId: rec.genomeId,
                 ...casResult,
               });
-              // changes === 1(신규 저장) 및 changes === 0(타 커넥션 선행 커밋 승계) 모두 정상 완료로 정리
+              if (!casResult.persisted && casResult.storedCorrupt) {
+                // [Minor-1 Fail-Closed] WHERE ablation_json IS NULL 불변식으로 원본 손상 행을 보존하고
+                // 조용한 idle 복귀 대신 failed + ABLATION_STORED_CORRUPT로 명시 표기한다.
+                if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
+                  svc.ablationJobs.set(rec.genomeId, {
+                    jobId,
+                    genomeId: rec.genomeId,
+                    status: 'failed',
+                    errorCode: ABLATION_STORED_CORRUPT_ERROR_CODE,
+                    message:
+                      '저장된 ablation_json 레코드가 손상되었거나 필수 스키마를 충족하지 않아 원본 행 보존(Fail-Closed)을 위해 덮어쓰기를 중단했습니다.',
+                    updatedAt: Date.now(),
+                  });
+                  pruneFailedAblationJobs(svc.ablationJobs);
+                }
+                return;
+              }
+              // changes === 1(신규 저장) 및 유효 선행 커밋 승계(existingAblation !== null)만 정상 완료로 정리
               if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
                 svc.ablationJobs.delete(rec.genomeId);
               }
