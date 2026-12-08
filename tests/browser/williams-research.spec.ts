@@ -4,15 +4,32 @@ import { addDays, type DailyRun, type StoredBar } from '../../shared/market-data
 
 const RUN_ID = 'b3d5c8a1-4f72-4c1a-9e52-81d3f4a6b701';
 const COLLECTED_RUN_ID = 'c4e6d9b2-5a83-4d2b-8f63-92e4a5b7c812';
+const FAILED_RUN_ID = 'd5f7e0c3-6b94-4e3c-9a74-03f5b6c8d923';
+const SHORT_RUN_ID = 'e6a8f1d4-7c05-4f4d-ab85-14a6c7d9e034';
+const SAMSUNG_RUN_ID = 'f7b9a2e5-8d16-4a5e-bc96-25b7d8eaf145';
+const FLAT_RUN_ID = 'a1c2d3e4-9f01-4b2c-8d3e-4f5a6b7c8d90';
 
-/** 테스트용 결정론적 KODEX 200 (069500) 일봉 데이터셋 (`2025-08-29` ~ `2026-12-03`). */
-function buildKodexFixture(runId = RUN_ID): { run: DailyRun; bars: StoredBar[] } {
+/** 테스트용 결정론적 일봉 데이터셋 생성기 (기본 `2025-05-15` ~ `2026-12-03`, SMA 120 완전 워밍업 포괄). */
+function buildKodexFixture(
+  runId = RUN_ID,
+  opts: {
+    code?: string;
+    from?: string;
+    to?: string;
+    flat?: boolean;
+    qualityState?: DailyRun['quality']['state'];
+    missingDates?: string[];
+  } = {},
+): { run: DailyRun; bars: StoredBar[] } {
+  const code = opts.code ?? '069500';
+  const from = opts.from ?? '20250515';
+  const to = opts.to ?? '20261203';
   const bars: StoredBar[] = [];
-  let cursor = '20250829';
+  let cursor = from;
   let price = 34_500;
   let idx = 0;
 
-  while (cursor <= '20261203') {
+  while (cursor <= to) {
     const [y, m, d] = [
       Number(cursor.slice(0, 4)),
       Number(cursor.slice(4, 6)),
@@ -20,34 +37,50 @@ function buildKodexFixture(runId = RUN_ID): { run: DailyRun; bars: StoredBar[] }
     ];
     const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
     if (dow !== 0 && dow !== 6) {
-      const drift = Math.sin(idx * 0.27) * 380 + (idx % 4 === 0 ? 290 : -70) + 35;
-      const open = Math.round(price / 5) * 5;
-      const close = Math.max(10_000, Math.round((open + drift) / 5) * 5);
-      const high = Math.max(open, close) + 195 + (idx % 3) * 85;
-      const low = Math.min(open, close) - (115 + (idx % 2) * 55);
-      bars.push({
-        date: cursor,
-        code: '069500',
-        adjustment: 'adjusted',
-        source: 'kis-rest',
-        collectedAt: '2026-12-05T07:00:00.000Z',
-        open,
-        high,
-        low,
-        close,
-        volume: 4_200_000 + (idx % 6) * 350_000,
-      });
-      price = close + 20;
+      if (opts.flat) {
+        bars.push({
+          date: cursor,
+          code,
+          adjustment: 'adjusted',
+          source: 'kis-rest',
+          collectedAt: '2026-12-05T07:00:00.000Z',
+          open: 35_000,
+          high: 35_000,
+          low: 35_000,
+          close: 35_000,
+          volume: 1_000_000,
+        });
+      } else {
+        const drift = Math.sin(idx * 0.27) * 380 + (idx % 4 === 0 ? 290 : -70) + 35;
+        const open = Math.round(price / 5) * 5;
+        const close = Math.max(10_000, Math.round((open + drift) / 5) * 5);
+        const high = Math.max(open, close) + 195 + (idx % 3) * 85;
+        const low = Math.min(open, close) - (115 + (idx % 2) * 55);
+        bars.push({
+          date: cursor,
+          code,
+          adjustment: 'adjusted',
+          source: 'kis-rest',
+          collectedAt: '2026-12-05T07:00:00.000Z',
+          open,
+          high,
+          low,
+          close,
+          volume: 4_200_000 + (idx % 6) * 350_000,
+        });
+        price = close + 20;
+      }
       idx += 1;
     }
     cursor = addDays(cursor, 1);
   }
 
+  const qualityState = opts.qualityState ?? 'unverified';
   const run: DailyRun = {
     id: runId,
-    code: '069500',
-    from: '20250829',
-    to: '20261203',
+    code,
+    from,
+    to,
     adjustment: 'adjusted',
     triggerSource: 'manual',
     source: 'kis-rest',
@@ -60,17 +93,17 @@ function buildKodexFixture(runId = RUN_ID): { run: DailyRun; bars: StoredBar[] }
     status: {
       environment: 'kis-paper',
       source: 'kis-rest',
-      phase: 'ready',
-      complete: true,
+      phase: qualityState === 'passed' ? 'ready' : 'partial',
+      complete: qualityState === 'passed',
       observedAt: '2026-12-05T07:00:00.000Z',
       lastSuccessAt: '2026-12-05T07:00:00.000Z',
       staleAfterMs: 86_400_000,
-      pages: 6,
+      pages: 7,
       error: null,
     },
     quality: {
-      state: 'unverified',
-      missingDates: [],
+      state: qualityState,
+      missingDates: opts.missingDates ?? [],
       unexpectedDates: [],
       candidateMissingDates: [],
       duplicates: 0,
@@ -108,6 +141,14 @@ async function setupCommonRoutes(
             kind: 'etf',
             group: 'EF',
           },
+          {
+            code: '005930',
+            isin: 'KR7005930003',
+            name: '삼성전자',
+            exchange: 'KOSPI',
+            kind: 'stock',
+            group: 'ST',
+          },
         ],
         removed: [],
         sources: [],
@@ -133,7 +174,7 @@ async function setupCommonRoutes(
 test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 로드, 7대 섹션, 즉시 재계산, 데스크톱·모바일 오버플로 0px 검증', async ({
   page,
 }) => {
-  const fixture = buildKodexFixture();
+  const fixture = buildKodexFixture(RUN_ID, { qualityState: 'passed' });
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   page.on('console', msg => {
@@ -154,7 +195,6 @@ test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 
     getDetail: id => (id === fixture.run.id ? fixture : null),
   });
 
-  // 1) /backtest 상단 헤더 바로가기 및 좌측 사이드바 서브 메뉴 확인
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/backtest');
   const nav = page.getByRole('navigation', { name: '주 메뉴' });
@@ -176,14 +216,14 @@ test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 
     '/design?screen=backtest',
   );
 
-  // 2) 저장된 069500 수정주가 일봉 자동 로드 및 7개 섹션 렌더링 확인 (POST 0건)
   await expect(page.getByLabel('저장된 수집 데이터 선택')).toHaveValue(fixture.run.id);
   const verdict = page.getByRole('status', { name: '수익성 종합 판정' });
   await expect(verdict).toBeVisible();
   await expect(verdict).toContainText('평가 거래일');
-  await expect(verdict).toContainText('사전 워밍업');
+  await expect(verdict).toContainText('30조합 120봉 기준 충분');
+  await expect(verdict).toContainText('달력 검증 통과 (passed)');
 
-  await expect(page.getByRole('article', { name: /단순 보유/ })).toBeVisible();
+  await expect(page.getByRole('article', { name: /① KODEX 200 단순 보유/ })).toBeVisible();
   await expect(page.getByRole('article', { name: /순수 윌리엄스 원형/ })).toBeVisible();
   await expect(page.getByRole('article', { name: /노이즈·추세 개량형/ })).toBeVisible();
   await expect(page.getByRole('article', { name: /변동성 패리티 풀스택/ })).toBeVisible();
@@ -200,8 +240,8 @@ test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 
 
   const heatmap = page.getByRole('table', { name: 'K 곱하기 추세 이평 30개 조합 민감도 히트맵' });
   await expect(heatmap.locator('tbody td.wr-heat-cell')).toHaveCount(30);
+  await expect(heatmap.locator('.wr-col-warn')).toHaveCount(0);
 
-  // 3) 섹션 7 체결 로그 탭 키보드(ArrowRight / ArrowLeft) 접근성 확인
   const tablist = page.getByRole('tablist', { name: '체결 로그 전략 선택' });
   const tabs = tablist.getByRole('tab');
   await expect(tabs).toHaveCount(3);
@@ -213,7 +253,6 @@ test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 
   await page.keyboard.press('ArrowLeft');
   await expect(tabs.nth(1)).toBeFocused();
 
-  // 4) 비용 프리셋 및 세부 입력 변경 시 서버 재호출 없이 즉시 재계산 검증
   const initialDetailGets = detailGetCount;
   const rawCard = page.getByRole('article', { name: /순수 윌리엄스 원형/ });
   const beforeReturnText = await rawCard.locator('.wr-strat-return').innerText();
@@ -227,7 +266,6 @@ test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 
   expect(detailGetCount).toBe(initialDetailGets);
   expect(postCount).toBe(0);
 
-  // 5) 데스크톱(1440×900) 및 모바일(390×844) 가로 오버플로 0px 검증
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
   ).toBe(true);
@@ -242,13 +280,23 @@ test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 
   expect(pageErrors).toEqual([]);
 });
 
-test('저장 일봉이 없을 때 원클릭 KIS 수정주가 수집(start -> step 반복 -> 로드) 및 오류 안내 배너가 정상 동작한다', async ({
+test('저장 일봉이 없을 때 원클릭 KIS 수정주가 수집이 완료되면 상세 GET을 중복 없이 정확히 1회만 호출한다', async ({
   page,
 }) => {
   const collected = buildKodexFixture(COLLECTED_RUN_ID);
   let storedRuns: DailyRun[] = [];
   let stepCalls = 0;
+  let detailGetCalls = 0;
   let shouldFailStart = true;
+
+  page.on('request', req => {
+    if (
+      req.method() === 'GET' &&
+      new URL(req.url()).pathname === `/api/data/daily/${COLLECTED_RUN_ID}`
+    ) {
+      detailGetCalls += 1;
+    }
+  });
 
   await setupCommonRoutes(page, {
     getRuns: () => storedRuns,
@@ -269,6 +317,8 @@ test('저장 일봉이 없을 때 원클릭 KIS 수정주가 수집(start -> ste
     expect(route.request().headers()['x-workbench']).toBe('local');
     expect(body.code).toBe('069500');
     expect(body.adjustment).toBe('adjusted');
+    // SMA 120 완전 충족용 210일 선행 워밍업 시작일(20250605) 요청 확인
+    expect(body.from).toBe('20250605');
 
     if (shouldFailStart) {
       return route.fulfill({
@@ -305,35 +355,35 @@ test('저장 일봉이 없을 때 원클릭 KIS 수정주가 수집(start -> ste
   await page.goto('/backtest/williams');
   await expect(page.getByRole('heading', { name: /069500 \(KODEX 200\) 분석 대기 중/ })).toBeVisible();
 
-  // 1) KIS 오류 시 친절한 안내 배너 및 복구 링크 노출 확인
   const collectBtn = page.getByRole('button', {
     name: 'KIS 수정주가 일봉 원클릭 수집 및 리서치 실행',
   });
   await collectBtn.click();
   const alertBox = page.locator('.wr-alert-box');
   await expect(alertBox).toContainText('KIS 모의 토큰 인증을 확인할 수 없습니다.');
+  await expect(alertBox.locator('code')).toHaveText('npm run dev');
   await expect(
     alertBox.getByRole('link', { name: /연결·설정 화면에서 KIS 상태 확인/ }),
   ).toHaveAttribute('href', '/settings');
 
-  // 2) 복구 후 원클릭 수집 재실행 -> 2회 step 후 자동 리서치 화면 전환 확인
   shouldFailStart = false;
   await collectBtn.click();
   await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toBeVisible();
   expect(stepCalls).toBe(2);
   await expect(page.getByLabel('저장된 수집 데이터 선택')).toHaveValue(collected.run.id);
+  // 잠시 대기해도 useEffect 중복 호출 없이 상세 GET이 정확히 1회여야 함
+  await page.waitForTimeout(100);
+  expect(detailGetCalls).toBe(1);
 });
 
 test('기기 시계 왜곡(2030년)에서도 서버 관측 시각으로 수집 종료일을 클램프하며 수집 중단 버튼과 모바일 메뉴 이동이 정상 동작한다', async ({
   page,
 }) => {
-  // 브라우저 벽시계를 2030년으로 왜곡해도 기본 입력 상수(2026-01-01~2026-11-30)와 서버 시각 기준 클램프가 유지되어야 함
   const skewedEpoch = Date.UTC(2030, 5, 15, 3, 0, 0);
   await page.clock.install({ time: skewedEpoch });
 
   const collected = buildKodexFixture(COLLECTED_RUN_ID);
   const state = snapshot();
-  // 서버 시각: 2026-12-02 10:00 KST (장중 -> 마감 전이므로 최대 수집 허용일은 전일 20261201로 클램프되어야 함!)
   state.status.observedAt = '2026-12-02T01:00:00.000Z';
   state.status.lastSuccessAt = '2026-12-02T01:00:00.000Z';
 
@@ -373,7 +423,6 @@ test('기기 시계 왜곡(2030년)에서도 서버 관측 시각으로 수집 �
     await route.fulfill({ json: { run: collected.run } }).catch(() => {});
   });
 
-  // 모바일 390×844에서 햄버거 메뉴로 /backtest/williams 진입
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/backtest');
   await page.getByRole('button', { name: '메뉴 열기' }).click();
@@ -393,13 +442,100 @@ test('기기 시계 왜곡(2030년)에서도 서버 관측 시각으로 수집 �
 
   const stopBtn = page.getByRole('button', { name: '수집 중단' });
   await expect(stopBtn).toBeVisible();
-  expect(postedWindow).toEqual({ from: '20250829', to: '20261201' });
+  expect(postedWindow).toEqual({ from: '20250605', to: '20261201' });
 
   await stopBtn.click();
   releaseStep();
   await expect(page.locator('.wr-progress-box')).toContainText('중단했습니다');
 
-  // 헤더 '일반 백테스트' 버튼으로 복귀
   await page.locator('.title-actions').getByRole('link', { name: '일반 백테스트' }).click();
   await expect(page).toHaveURL(/\/backtest$/);
+});
+
+test('failed 런 자동선택 제외, 단기 런 SMA 120 워밍업 경고, 빈 선택 보존, 종목 전환 404 시 이전 리포트 비노출, 0거래 중립 표시를 검증한다', async ({
+  page,
+}) => {
+  // 069500용: failed 런(자동선택 제외 대상), 단기 런(워밍업 86봉 < 120), 0거래 보합 런
+  const failedWide = buildKodexFixture(FAILED_RUN_ID, {
+    from: '20250401',
+    to: '20261203',
+    qualityState: 'failed',
+    missingDates: ['20260305', '20260306'],
+  });
+  const shortWarmup = buildKodexFixture(SHORT_RUN_ID, {
+    from: '20250901',
+    to: '20261203',
+    qualityState: 'unverified',
+  });
+  const flatZeroTrades = buildKodexFixture(FLAT_RUN_ID, {
+    from: '20250515',
+    to: '20261203',
+    flat: true,
+    qualityState: 'passed',
+  });
+  // 005930(삼성전자)용: 목록에는 있으나 상세 조회가 404 실패하는 런
+  const samsungBrokenRun = buildKodexFixture(SAMSUNG_RUN_ID, {
+    code: '005930',
+    from: '20250515',
+    to: '20261203',
+    qualityState: 'passed',
+  }).run;
+
+  const detailMap = new Map([
+    [failedWide.run.id, failedWide],
+    [shortWarmup.run.id, shortWarmup],
+    [flatZeroTrades.run.id, flatZeroTrades],
+  ]);
+
+  let currentRuns: DailyRun[] = [failedWide.run, shortWarmup.run, samsungBrokenRun];
+
+  await setupCommonRoutes(page, {
+    getRuns: () => currentRuns,
+    getDetail: id => detailMap.get(id) ?? null,
+  });
+
+  // 1) failed 런과 워밍업 미달 런만 있을 때 자동 선택하지 않고 대기 상태 표시
+  await page.goto('/backtest/williams');
+  const select = page.getByLabel('저장된 수집 데이터 선택');
+  await expect(select).toHaveValue('');
+  await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toHaveCount(0);
+
+  // 2) 단기 워밍업 런 수동 선택 -> 상단 배너 워밍업 미달 경고 + 히트맵 SMA 120 열 초반 대기 배지 표시
+  await select.selectOption(SHORT_RUN_ID);
+  const verdict = page.getByRole('status', { name: '수익성 종합 판정' });
+  await expect(verdict).toContainText('히트맵 120봉 기준 미달');
+  const heatmap = page.getByRole('table', { name: 'K 곱하기 추세 이평 30개 조합 민감도 히트맵' });
+  await expect(heatmap.locator('.wr-col-warn')).toContainText('거래일 워밍업 대기');
+
+  // 3) failed 런 수동 선택 -> 달력 검증 실패 경고 칩 노출
+  await select.selectOption(FAILED_RUN_ID);
+  await expect(verdict).toContainText('경고: 달력 검증 실패 (failed · 누락 2일 주의)');
+
+  // 4) 드롭다운 빈 옵션("") 명시 선택 시 자동 재선택 없이 해제 유지 및 리포트 즉시 숨김
+  currentRuns = [flatZeroTrades.run, failedWide.run, shortWarmup.run, samsungBrokenRun];
+  await page.getByRole('button', { name: '저장 목록 새로고침' }).click();
+  await select.selectOption(FLAT_RUN_ID);
+  await expect(verdict).toContainText('체결 없음 · 보합 (0.00%)');
+  await expect(heatmap.locator('td.wr-heat-cell.cell-neutral')).toHaveCount(30);
+  await expect(heatmap.locator('td.wr-heat-cell.cell-negative')).toHaveCount(0);
+
+  await select.selectOption('');
+  await expect(select).toHaveValue('');
+  await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toHaveCount(0);
+  await expect(page.getByText('수집 데이터 선택이 해제되었습니다')).toBeVisible();
+
+  // 다시 069500 런 로드 후 미완성 코드('00593') 및 상세 404 종목('005930')으로 변경 시 이전 리포트/타 종목명 오표시 0건 검증
+  await select.selectOption(SHORT_RUN_ID);
+  await expect(page.getByRole('article', { name: /① KODEX 200 단순 보유/ })).toBeVisible();
+
+  const codeInput = page.getByLabel('종목코드 (6자리)');
+  await codeInput.fill('00593');
+  await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toHaveCount(0);
+  await expect(page.getByRole('article', { name: /단순 보유/ })).toHaveCount(0);
+
+  await codeInput.fill('005930');
+  await expect(page.locator('.wr-alert-box')).toContainText('선택한 수집 기록의 일봉 데이터를 불러오지 못했습니다.');
+  await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toHaveCount(0);
+  await expect(page.getByRole('article', { name: /삼성전자 단순 보유/ })).toHaveCount(0);
+  await expect(page.getByRole('article', { name: /KODEX 200 단순 보유/ })).toHaveCount(0);
 });

@@ -5,9 +5,8 @@
  * - 브라우저 기기 시계 API를 일절 호출하지 않으며, 모든 날짜 연산은 순수 정수 달력 산술로 수행한다.
  * - 워밍업(`date < evalFrom`)과 평가 구간(`evalFrom <= date <= evalTo`), 기간 말 후속 시가 청산(`date > evalTo`),
  *   KRX ETF(5원)/주식 호가단위 올림, 수수료·슬리피지·거래세 차감, 현금 비음수(`cash >= 0`) 불변식,
- *   4자 전략 동시 비교 및 `6 × 5 = 30` 민감도 히트맵을 단일 파이프라인으로 산출한다.
+ *   4자 전략 동시 비교 및 `6 × 5 = 30` 민감도 히트맵(SMA 120 워밍업 충족도 추적 포함)을 단일 파이프라인으로 산출한다.
  */
-
 import { addDays } from '../../shared/market-data';
 import { afterCloseBuffer } from '../../shared/trading-policy';
 
@@ -143,6 +142,8 @@ export interface WilliamsTrade {
   sellSlippageWon: number;
   /** 왕복 총 마찰비용 합계 (수수료 + 슬리피지 + 세금, 원). */
   roundTripCostWon: number;
+  /** 기말 미청산(`isOpen === true`)일 때 마지막 종가 기준 추정 매도 청산 마찰비용 (원, 완결 거래는 `0`). */
+  estimatedExitFrictionWon: number;
   /** 비용 차감 후 순손익 (원). */
   netProfitWon: number;
   /** 투입 원금(매수금액+매수수수료) 대비 순수익률 (%). */
@@ -178,6 +179,8 @@ export interface WilliamsStrategyResult {
   shortLabel: string;
   description: string;
   finalEquity: number;
+  /** 기말 미청산 포지션에 예상 매도 마찰비용까지 차감한 보수적 추정 순청산 자산 (`openPositionAtEnd === false`이면 `finalEquity`와 동일). */
+  estimatedNetLiquidationEquity: number;
   netProfitWon: number;
   returnPct: number;
   maxDrawdownPct: number;
@@ -185,6 +188,7 @@ export interface WilliamsStrategyResult {
   tradeCount: number;
   winCount: number;
   lossCount: number;
+  flatCount: number;
   winRatePct: number;
   avgWinPct: number;
   avgLossPct: number;
@@ -198,9 +202,22 @@ export interface WilliamsStrategyResult {
   totalTaxWon: number;
   totalFrictionWon: number;
   openPositionAtEnd: boolean;
+  /** 워밍업 부족으로 평가 구간 초반에 진입이 보류된 거래일 수 (`0`이면 첫 평가일부터 즉시 진입 가능). */
+  warmupWaitEvalDays: number;
   equityCurve: WilliamsEquityPoint[];
   monthlyReturns: WilliamsMonthlyReturn[];
   trades: WilliamsTrade[];
+}
+
+/** 민감도 히트맵 열 헤더 메타데이터. */
+export interface WilliamsSensitivityColumnHeader {
+  id: string;
+  label: string;
+  trendMaPeriod: number | null;
+  /** 사전 워밍업 부족으로 인해 해당 열에서 평가 초반 진입이 대기된 거래일 수. */
+  warmupWaitEvalDays: number;
+  /** 해당 열이 실제 신규 진입 판정을 시작할 수 있는 첫 유효 평가 거래일 (`'YYYYMMDD'`, 전체 구간 미달 시 `null`). */
+  effectiveStartDate: string | null;
 }
 
 /** 민감도 히트맵 단일 셀 (`K × 추세 이평`). */
@@ -219,17 +236,27 @@ export interface WilliamsSensitivityCell {
   winRatePct: number;
   sharpeRatio: number;
   beatsZero: boolean;
+  isLoss: boolean;
+  isNeutral: boolean;
   beatsBuyHold: boolean;
+  /** 사전 워밍업 부족으로 평가 구간 초반에 진입이 대기된 거래일 수 (`0`이면 첫 평가일부터 완전 평가). */
+  warmupWaitEvalDays: number;
+  /** 실제 진입 판정이 활성화된 첫 평가 거래일 (`'YYYYMMDD'`, 전체 구간 미달 시 `null`). */
+  effectiveStartDate: string | null;
 }
 
 /** 30개 조합 민감도 히트맵 전체 요약. */
 export interface WilliamsSensitivitySummary {
   rowHeaders: { id: string; label: string; useAdaptiveNoise: boolean; k: number }[];
-  colHeaders: { id: string; label: string; trendMaPeriod: number | null }[];
+  colHeaders: WilliamsSensitivityColumnHeader[];
   cells: WilliamsSensitivityCell[];
   grid: WilliamsSensitivityCell[][];
   totalCombinations: number;
   positiveCount: number;
+  lossCount: number;
+  neutralCount: number;
+  zeroTradeCount: number;
+  truncatedCellCount: number;
   positiveRatioPct: number;
   beatsBuyHoldCount: number;
   beatsBuyHoldRatioPct: number;
@@ -240,7 +267,12 @@ export interface WilliamsSensitivitySummary {
 
 /** 수익성 및 과최적화 종합 판정 요약. */
 export interface WilliamsVerdict {
-  tone: 'robust_edge' | 'defensive_edge' | 'fragile_overfit' | 'unprofitable';
+  tone:
+    | 'robust_edge'
+    | 'defensive_edge'
+    | 'fragile_overfit'
+    | 'neutral_no_trades'
+    | 'unprofitable';
   badgeLabel: string;
   headline: string;
   overfitLabel: string;
@@ -256,7 +288,13 @@ export interface WilliamsResearchReport {
     excludedInvalidCount: number;
     duplicateRemovedCount: number;
     warmupBarCount: number;
+    /** 4자 비교 전략 자체에 필요한 사전 워밍업 거래일 수. */
+    strategyRequiredWarmupBars: number;
+    /** 30조합 민감도 히트맵(`SMA 120` 포함) 완전 평가에 필요한 사전 워밍업 거래일 수. */
+    gridRequiredWarmupBars: number;
+    /** 4자 전략과 30조합 히트맵을 모두 첫 거래일부터 무절단 평가하기 위한 요구 워밍업 봉 수. */
     requiredWarmupBars: number;
+    strategyWarmupSufficient: boolean;
     warmupSufficient: boolean;
     evalBarCount: number;
     postEvalBarCount: number;
@@ -293,12 +331,24 @@ export interface DailyRunCandidate {
   coverageComplete: boolean;
   startedAt?: string;
   captureDate?: string;
-  status?: { error?: string | null; phase?: string };
+  status?: { error?: string | null; phase?: string; complete?: boolean };
+  quality?: {
+    state?: 'pending' | 'unverified' | 'passed' | 'failed' | string;
+    missingDates?: readonly string[];
+    unexpectedDates?: readonly string[];
+    candidateMissingDates?: readonly string[];
+    emptyWindows?: readonly unknown[];
+  };
 }
 
 const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const MS_PER_DAY = 86_400_000;
 const FLOAT_CLEAN_SCALE = 1e8;
+/** 서버 `shared/market-data.ts` `dailyInput` 최대 허용 달력 구간 (`to - from <= 3659`일 = 최대 3,660일). */
+const MAX_SERVER_DAILY_SPAN_DAYS = 3659;
+
+/** 30조합 민감도 히트맵의 최대 추세 이동평균 기간 (`SMA 120`). */
+export const SENSITIVITY_MAX_TREND_MA = 120;
 
 /** 기본 리서치 설정 상수 (`KODEX 200` · `2026-01-01 ~ 2026-11-30` · 국내 ETF 실전 마찰비용). */
 export const DEFAULT_WILLIAMS_CONFIG: Readonly<WilliamsResearchConfig> = {
@@ -484,6 +534,27 @@ export function kstYmdFromEpochMs(epochMs: number | null | undefined): string | 
 }
 
 /**
+ * 요구되는 사전 워밍업 거래일 수(`requiredTradingBars`, 기본 `120` = `SMA 120` 완전 충족)를
+ * 주말 및 장기 명절(설·추석·연말 휴장) 여유분까지 감안해 안전한 달력 일수로 환산한다.
+ * - 기본 `120` 거래일일 때 `210` 달력일(예: `2026-01-01` 평가 시 `2025-06-05`부터 수집하여 약 140봉 확보).
+ */
+export function computeRequiredWarmupCalendarDays(
+  requiredTradingBars = SENSITIVITY_MAX_TREND_MA,
+): number {
+  const bars = Math.max(SENSITIVITY_MAX_TREND_MA, Math.trunc(requiredTradingBars));
+  return Math.max(210, Math.ceil(bars * 1.62) + 15);
+}
+
+/**
+ * 보유 거래일(`holdDays`)을 고려해 기간 말 진입 포지션이 후속 시가 청산을 완결할 수 있는
+ * 평가 종료일 이후 여유 달력 일수를 산출한다.
+ */
+export function computePostEvalCalendarDays(holdDays = 1): number {
+  const safeHold = Math.max(1, Math.trunc(holdDays));
+  return Math.max(10, safeHold * 2 + 6);
+}
+
+/**
  * 서버 관측 시각(`serverEpochMs`)과 기존 수집 런 목록의 최신 `captureDate`를 바탕으로
  * `POST /api/data/daily`가 거부하지 않는 안전한 최대 수집 가능 일자(`'YYYYMMDD'`)를 산출한다.
  * 서울 기준 오늘 장 마감 버퍼(`afterCloseBuffer`) 이전이거나 휴장일이면 전일(`today - 1`)로 제한한다.
@@ -508,43 +579,70 @@ export function resolveMaxCollectableYmd(
 
 /**
  * 평가 구간(`evalFrom` ~ `evalTo`) 분석에 필요한 워밍업 포함 수집 요청 구간(`from` ~ `to`)을 계산한다.
- * - 워밍업 시작일: `addDays(evalFrom, -125)` (기본 `'20260101'`일 때 `'20250829'`).
- * - 종료일: `addDays(evalTo, 5)` (기본 `'20261130'`일 때 `'20261205'`, 기간 말 진입 포지션의 익일 시가 청산 완결용),
+ * - 워밍업 시작일: 기본 `210` 달력일 전(`SMA 120` 30조합 히트맵이 첫 평가일부터 100% 작동하도록 충분한 워밍업 확보).
+ * - 종료일: 기본 `10` 달력일 후(기간 말 진입 포지션의 후속 만기 시가 청산 완결용),
  *   단 `maxCollectableYmd`(서버 스냅샷 기준 마감 완료 허용일)가 주어지면 미래 날짜 요청 오류를 막기 위해 클램프한다.
+ * - `evalFrom > maxCollectableYmd`(미래 평가 시작일)일 때는 불필요한 KIS 수집을 시작하기 전에 즉시 예외를 던진다.
  */
 export function buildCollectionWindow(
   evalFromInput: string,
   evalToInput: string,
   maxCollectableYmd?: string | null,
-  warmupCalendarDays = 125,
-  postEvalCalendarDays = 5,
+  warmupCalendarDays = computeRequiredWarmupCalendarDays(SENSITIVITY_MAX_TREND_MA),
+  postEvalCalendarDays = computePostEvalCalendarDays(1),
 ): { from: string; to: string } {
   const evalFrom = normalizeYmd(evalFromInput);
   const evalTo = normalizeYmd(evalToInput);
   if (!evalFrom || !evalTo || evalFrom > evalTo) {
     throw new Error('평가 시작일과 종료일 형식을 확인하세요 (시작일 <= 종료일).');
   }
-  const from = addDays(evalFrom, -Math.max(30, Math.trunc(warmupCalendarDays)));
-  let to = addDays(evalTo, Math.max(0, Math.trunc(postEvalCalendarDays)));
   const normCap = maxCollectableYmd ? normalizeYmd(maxCollectableYmd) : null;
+  if (normCap && evalFrom > normCap) {
+    throw new Error(
+      `평가 시작일(${formatYmdIso(evalFrom)})이 수집 가능한 최신 마감일(${formatYmdIso(normCap)}) 이후입니다. 과거 거래일 구간을 지정하세요.`,
+    );
+  }
+  if (ymdToEpochDays(evalTo) - ymdToEpochDays(evalFrom) > MAX_SERVER_DAILY_SPAN_DAYS) {
+    throw new Error('단일 일봉 수집 기간은 최대 3,660일을 넘을 수 없습니다. 평가 구간을 좁혀 주세요.');
+  }
+
+  let from = addDays(evalFrom, -Math.max(30, Math.trunc(warmupCalendarDays)));
+  let to = addDays(evalTo, Math.max(0, Math.trunc(postEvalCalendarDays)));
   if (normCap && to > normCap) {
     to = normCap;
   }
   if (to < from) {
     throw new Error('수집 가능한 종료일이 수집 시작일보다 앞섭니다. 평가 기간과 서버 기준 날짜를 확인하세요.');
   }
+  // 워밍업 확장을 합친 총 기간이 서버 dailyInput 상한(3,660일)을 넘으면 시작일을 허용 상한 안으로 클램프
+  if (ymdToEpochDays(to) - ymdToEpochDays(from) > MAX_SERVER_DAILY_SPAN_DAYS) {
+    from = shiftYmdDays(to, -MAX_SERVER_DAILY_SPAN_DAYS);
+  }
   return { from, to };
+}
+
+/** 일봉 수집 기록의 품질 등급(`passed > unverified > pending > failed`) 우선순위를 반환한다. */
+function runQualityRank(run: DailyRunCandidate): number {
+  const state = run.quality?.state;
+  if (state === 'failed') return 0;
+  if (state === 'passed') return 3;
+  if (state === 'unverified' || state === undefined) return 2;
+  return 1;
 }
 
 /**
  * 저장된 일봉 수집 목록(`runs`) 중 선택 종목(`code`)과 평가 구간(`evalFrom` ~ `evalTo`)을
- * 가장 넓고 완전하게 포괄하는 수정주가(`adjusted`) 런을 자동 선택한다.
+ * 완전하고 신뢰성 있게 포괄하는 수정주가(`adjusted`) 런을 자동 선택한다.
+ * - 미완료(`!coverageComplete`), 수집 오류(`status.error`), 달력 검증 실패(`quality.state === 'failed'`) 런은
+ *   자동 선택에서 엄격히 제외한다.
+ * - 워밍업 임계는 기본 `SMA 120` 히트맵까지 충족하는 달력 범위(약 186일 이상 선행)를 요구한다.
  */
 export function selectBestStoredRun<T extends DailyRunCandidate>(
   runs: readonly T[],
   code: string,
   evalFromInput: string,
   evalToInput: string,
+  options: { requiredWarmupBars?: number } = {},
 ): {
   autoSelectedRun: T | null;
   candidateRuns: T[];
@@ -553,38 +651,65 @@ export function selectBestStoredRun<T extends DailyRunCandidate>(
   const normCode = code.trim().toUpperCase();
   const evalFrom = normalizeYmd(evalFromInput) ?? '20260101';
   const evalTo = normalizeYmd(evalToInput) ?? '20261130';
-  // 평가 시작일 약 108일 전(예: 2026-01-01일 때 2025-09-15) 이전에 시작하면 충분한 워밍업 포괄로 인정
-  const warmupThreshold = shiftYmdDays(evalFrom, -108);
+  const reqBars = Math.max(
+    SENSITIVITY_MAX_TREND_MA,
+    Math.trunc(options.requiredWarmupBars ?? SENSITIVITY_MAX_TREND_MA),
+  );
+  // 120 거래일 기준 최소 186 달력일(예: 2026-01-01일 때 2025-06-29 이전 시작) 확보 요구
+  const warmupThresholdDays = Math.max(186, Math.ceil(reqBars * 1.55));
+  const warmupThreshold = shiftYmdDays(evalFrom, -warmupThresholdDays);
 
   const sameCodeRuns = runs.filter(r => r.code.toUpperCase() === normCode);
+  const normRange = (r: T) => ({
+    from: normalizeYmd(r.from) ?? '',
+    to: normalizeYmd(r.to) ?? '',
+  });
   const spanDays = (r: T) => {
-    const f = normalizeYmd(r.from);
-    const t = normalizeYmd(r.to);
-    return f && t ? ymdToEpochDays(t) - ymdToEpochDays(f) : -1;
+    const { from, to } = normRange(r);
+    return from && to ? ymdToEpochDays(to) - ymdToEpochDays(from) : -1;
   };
 
   const sortedCandidates = [...sameCodeRuns].sort((a, b) => {
     const aAdj = a.adjustment === 'adjusted' ? 1 : 0;
     const bAdj = b.adjustment === 'adjusted' ? 1 : 0;
     if (aAdj !== bAdj) return bAdj - aAdj;
-    const aComp = a.coverageComplete && !a.status?.error ? 1 : 0;
-    const bComp = b.coverageComplete && !b.status?.error ? 1 : 0;
-    if (aComp !== bComp) return bComp - aComp;
-    const aCoversEval = a.from <= evalFrom && a.to >= evalTo ? 1 : 0;
-    const bCoversEval = b.from <= evalFrom && b.to >= evalTo ? 1 : 0;
+
+    const aHealthy =
+      a.coverageComplete && !a.status?.error && a.quality?.state !== 'failed' ? 1 : 0;
+    const bHealthy =
+      b.coverageComplete && !b.status?.error && b.quality?.state !== 'failed' ? 1 : 0;
+    if (aHealthy !== bHealthy) return bHealthy - aHealthy;
+
+    const ra = normRange(a);
+    const rb = normRange(b);
+    const aFullWarm = ra.from !== '' && ra.from <= warmupThreshold && ra.to >= evalTo ? 1 : 0;
+    const bFullWarm = rb.from !== '' && rb.from <= warmupThreshold && rb.to >= evalTo ? 1 : 0;
+    if (aFullWarm !== bFullWarm) return bFullWarm - aFullWarm;
+
+    const aCoversEval = ra.from !== '' && ra.from <= evalFrom && ra.to >= evalTo ? 1 : 0;
+    const bCoversEval = rb.from !== '' && rb.from <= evalFrom && rb.to >= evalTo ? 1 : 0;
     if (aCoversEval !== bCoversEval) return bCoversEval - aCoversEval;
+
+    const qDiff = runQualityRank(b) - runQualityRank(a);
+    if (qDiff !== 0) return qDiff;
+
     const spanDiff = spanDays(b) - spanDays(a);
     if (spanDiff !== 0) return spanDiff;
     return (b.startedAt ?? '').localeCompare(a.startedAt ?? '');
   });
 
-  const completeAdjusted = sortedCandidates.filter(
-    r => r.adjustment === 'adjusted' && r.coverageComplete && !r.status?.error,
+  const eligibleAdjusted = sortedCandidates.filter(
+    r =>
+      r.adjustment === 'adjusted' &&
+      r.coverageComplete &&
+      !r.status?.error &&
+      r.quality?.state !== 'failed',
   );
 
-  const fullWarmupMatches = completeAdjusted.filter(
-    r => r.from <= warmupThreshold && r.to >= evalTo,
-  );
+  const fullWarmupMatches = eligibleAdjusted.filter(r => {
+    const { from, to } = normRange(r);
+    return from !== '' && from <= warmupThreshold && to >= evalTo;
+  });
 
   if (fullWarmupMatches.length > 0) {
     return {
@@ -703,44 +828,49 @@ export function computeDailyNoiseRatio(bar: Pick<WilliamsBar, 'open' | 'high' | 
   return Math.min(1, Math.max(0, ratio));
 }
 
-/** 배열 마지막 `period`개 원소의 단순 산술평균(SMA)을 계산한다. */
-export function computeTrailingSma(values: readonly number[], period: number): number {
-  if (period <= 0 || values.length < period) {
-    throw new Error(`SMA 계산에 최소 ${period}개 표본이 필요합니다 (현재 ${values.length}개).`);
+/**
+ * 배열의 `[endExclusive - period, endExclusive)` 구간 단순 산술평균(SMA)을 무할당(`O(period)`)으로 계산한다.
+ */
+export function computeTrailingSma(
+  values: readonly number[],
+  period: number,
+  endExclusive = values.length,
+): number {
+  if (period <= 0 || endExclusive < period || endExclusive > values.length) {
+    throw new Error(`SMA 계산에 최소 ${period}개 표본이 필요합니다 (현재 ${endExclusive}개).`);
   }
   let sum = 0;
-  for (let i = values.length - period; i < values.length; i++) {
+  for (let i = endExclusive - period; i < endExclusive; i++) {
     sum += values[i];
   }
   return sum / period;
 }
 
 /**
- * 직전 확정 일봉(`priorBars`)에서 마지막 `volLookback`개 단순 종가 수익률($r_t = C_t / C_{t-1} - 1$)의
- * 모집단 표준편차 기반 연환산 실현 변동성($\sigma_{\text{pop}} \times \sqrt{252} \times 100$, %)을 계산한다.
+ * 확정 일봉(`bars[0 .. endExclusive - 1]`)에서 직전 `volLookback`개 단순 종가 수익률($r_t = C_t / C_{t-1} - 1$)의
+ * 모집단 표준편차 기반 연환산 실현 변동성($\sigma_{\text{pop}} \times \sqrt{252} \times 100$, %)을 무할당으로 계산한다.
  */
 export function computeRealizedAnnualVolPct(
-  priorBars: readonly WilliamsBar[],
+  bars: readonly WilliamsBar[],
   volLookback: number,
+  endExclusive = bars.length,
 ): number {
-  if (volLookback <= 0 || priorBars.length < volLookback + 1) {
+  if (volLookback <= 0 || endExclusive < volLookback + 1 || endExclusive > bars.length) {
     return 0;
   }
-  const start = priorBars.length - (volLookback + 1);
-  const returns: number[] = [];
+  const start = endExclusive - (volLookback + 1);
   let sum = 0;
-  for (let i = start + 1; i < priorBars.length; i++) {
-    const r = priorBars[i].close / priorBars[i - 1].close - 1;
-    returns.push(r);
-    sum += r;
+  for (let i = start + 1; i < endExclusive; i++) {
+    sum += bars[i].close / bars[i - 1].close - 1;
   }
-  const mean = sum / returns.length;
+  const mean = sum / volLookback;
   let sqSum = 0;
-  for (const r of returns) {
+  for (let i = start + 1; i < endExclusive; i++) {
+    const r = bars[i].close / bars[i - 1].close - 1;
     const diff = r - mean;
     sqSum += diff * diff;
   }
-  const popVariance = sqSum / returns.length;
+  const popVariance = sqSum / volLookback;
   return Math.sqrt(Math.max(0, popVariance)) * Math.sqrt(252) * 100;
 }
 
@@ -820,11 +950,11 @@ function buildMonthlyReturns(
   }
   if (evalMonths.length === 0) return [];
 
-  // 각 평가 월의 마지막 자산 기록을 찾는다 (마지막 평가 월은 후속 시가 청산 완결분까지 반영한 finalEquity 사용)
+  const evalMonthSet = new Set(evalMonths);
   const lastEquityByMonth = new Map<string, number>();
   for (const point of equityCurve) {
     const ym = `${point.date.slice(0, 4)}-${point.date.slice(4, 6)}`;
-    if (evalMonths.includes(ym)) {
+    if (evalMonthSet.has(ym)) {
       lastEquityByMonth.set(ym, point.equity);
     }
   }
@@ -864,11 +994,13 @@ function finalizeStrategyMetrics(params: {
   evalBars: readonly WilliamsBar[];
   exposedEvalDays: number;
   finalEquity: number;
+  estimatedNetLiquidationEquity: number;
   maxDrawdownPct: number;
   totalFeeWon: number;
   totalSlippageWon: number;
   totalTaxWon: number;
   openPositionAtEnd: boolean;
+  warmupWaitEvalDays: number;
   equityCurve: WilliamsEquityPoint[];
   trades: WilliamsTrade[];
 }): WilliamsStrategyResult {
@@ -881,11 +1013,13 @@ function finalizeStrategyMetrics(params: {
     evalBars,
     exposedEvalDays,
     finalEquity,
+    estimatedNetLiquidationEquity,
     maxDrawdownPct,
     totalFeeWon,
     totalSlippageWon,
     totalTaxWon,
     openPositionAtEnd,
+    warmupWaitEvalDays,
     equityCurve,
     trades,
   } = params;
@@ -899,6 +1033,7 @@ function finalizeStrategyMetrics(params: {
   const losses = trades.filter(t => t.netProfitWon < 0);
   const winCount = wins.length;
   const lossCount = losses.length;
+  const flatCount = tradeCount - winCount - lossCount;
   const winRatePct = tradeCount > 0 ? (winCount / tradeCount) * 100 : 0;
   const avgWinPct = winCount > 0 ? wins.reduce((s, t) => s + t.returnPct, 0) / winCount : 0;
   const avgLossPct = lossCount > 0 ? losses.reduce((s, t) => s + t.returnPct, 0) / lossCount : 0;
@@ -928,6 +1063,7 @@ function finalizeStrategyMetrics(params: {
     shortLabel,
     description,
     finalEquity,
+    estimatedNetLiquidationEquity,
     netProfitWon,
     returnPct,
     maxDrawdownPct,
@@ -935,6 +1071,7 @@ function finalizeStrategyMetrics(params: {
     tradeCount,
     winCount,
     lossCount,
+    flatCount,
     winRatePct,
     avgWinPct,
     avgLossPct,
@@ -946,6 +1083,7 @@ function finalizeStrategyMetrics(params: {
     totalTaxWon,
     totalFrictionWon: totalFeeWon + totalSlippageWon + totalTaxWon,
     openPositionAtEnd,
+    warmupWaitEvalDays,
     equityCurve,
     monthlyReturns,
     trades,
@@ -1017,6 +1155,7 @@ function simulateBuyAndHold(
         buySlippageWon,
         sellSlippageWon,
         roundTripCostWon: buyFeeWon + sellFeeWon + sellTaxWon + buySlippageWon + sellSlippageWon,
+        estimatedExitFrictionWon: 0,
         netProfitWon,
         returnPct: invested > 0 ? (netProfitWon / invested) * 100 : 0,
       });
@@ -1040,11 +1179,13 @@ function simulateBuyAndHold(
     evalBars,
     exposedEvalDays: qty > 0 ? evalBars.length : 0,
     finalEquity,
+    estimatedNetLiquidationEquity: finalEquity,
     maxDrawdownPct,
     totalFeeWon,
     totalSlippageWon,
     totalTaxWon,
     openPositionAtEnd: false,
+    warmupWaitEvalDays: 0,
     equityCurve,
     trades,
   });
@@ -1068,9 +1209,14 @@ interface BreakoutVariantSpec {
   } | null;
 }
 
-/** 단일 윌리엄스 돌파 변형 전략을 전처리 완료된 전체 일봉(`bars`) 위에서 결정론적으로 시뮬레이션한다. */
+/**
+ * 단일 윌리엄스 돌파 변형 전략을 전처리 완료된 전체 일봉(`bars`) 위에서 결정론적으로 시뮬레이션한다.
+ * `precomputedCloses`와 `precomputedNoises`를 공유하고 인덱스 범위 조회를 사용해 내부 루프 배열 복사를 `0회`로 유지한다.
+ */
 function simulateWilliamsVariant(
   bars: readonly WilliamsBar[],
+  precomputedCloses: readonly number[],
+  precomputedNoises: readonly number[],
   evalStartIndex: number,
   evalEndIndex: number,
   evalBars: readonly WilliamsBar[],
@@ -1080,15 +1226,15 @@ function simulateWilliamsVariant(
   const { capital, feeBps, slippageBps, taxBps, tickMode } = config;
   const allowSameDayReentry = config.allowSameDayReentry === true;
 
-  // 사전 계산: 종가 배열 및 일별 노이즈 비율 배열
-  const closes = bars.map(b => b.close);
-  const dailyNoises = bars.map(computeDailyNoiseRatio);
-
   const minPriorBars = Math.max(
     1,
     variant.trendMaPeriod ?? 0,
     variant.useAdaptiveNoise ? variant.noiseLookback : 0,
     variant.volatilityParity ? variant.volatilityParity.volLookback + 1 : 0,
+  );
+  const warmupWaitEvalDays = Math.min(
+    evalBars.length,
+    Math.max(0, minPriorBars - evalStartIndex),
   );
 
   let cash = capital;
@@ -1122,7 +1268,6 @@ function simulateWilliamsVariant(
     const today = bars[i];
     const inEvalWindow = i <= evalEndIndex;
 
-    // 평가 구간 종료 이후 보유 포지션이 없으면 즉시 종료
     if (!inEvalWindow && openPos === null) {
       break;
     }
@@ -1167,6 +1312,7 @@ function simulateWilliamsVariant(
         sellSlippageWon,
         roundTripCostWon:
           openPos.buyFeeWon + sellFeeWon + sellTaxWon + openPos.buySlippageWon + sellSlippageWon,
+        estimatedExitFrictionWon: 0,
         netProfitWon,
         returnPct: invested > 0 ? (netProfitWon / invested) * 100 : 0,
       });
@@ -1175,7 +1321,7 @@ function simulateWilliamsVariant(
       exitedToday = true;
     }
 
-    // 2) 평가 구간 내 신규 돌파 매수 진입 판정 (청산 당일 즉시 재진입은 allowSameDayReentry 옵션에 따름)
+    // 2) 평가 구간 내 신규 돌파 매수 진입 판정 (인덱스 범위 조회로 배열 복사 0회)
     if (
       inEvalWindow &&
       openPos === null &&
@@ -1187,12 +1333,12 @@ function simulateWilliamsVariant(
       if (prevRange > 0) {
         let trendOk = true;
         if (variant.trendMaPeriod !== null) {
-          const smaVal = computeTrailingSma(closes.slice(0, i), variant.trendMaPeriod);
+          const smaVal = computeTrailingSma(precomputedCloses, variant.trendMaPeriod, i);
           trendOk = prev.close > smaVal;
         }
         if (trendOk) {
           const effK = variant.useAdaptiveNoise
-            ? computeTrailingSma(dailyNoises.slice(0, i), variant.noiseLookback)
+            ? computeTrailingSma(precomputedNoises, variant.noiseLookback, i)
             : variant.k;
           const rawTargetPrice = today.open + effK * prevRange;
           const triggerPrice = applyTickCeil(Math.max(today.open, rawTargetPrice), tickMode);
@@ -1201,10 +1347,10 @@ function simulateWilliamsVariant(
             const buyExecPrice = triggerPrice * (1 + slippageBps / 10_000);
             let allocationWeight = 1;
             if (variant.volatilityParity !== null) {
-              const priorSlice = bars.slice(0, i);
               const annualVolPct = computeRealizedAnnualVolPct(
-                priorSlice,
+                bars,
                 variant.volatilityParity.volLookback,
+                i,
               );
               const maxCap = variant.volatilityParity.maxAllocationPct / 100;
               allocationWeight =
@@ -1252,18 +1398,27 @@ function simulateWilliamsVariant(
     maxDrawdownPct = Math.max(maxDrawdownPct, drawdownPct);
     equityCurve.push({ date: today.date, equity, drawdownPct });
 
-    // 평가 구간 바깥에서 시가 청산이 완료된 당일이면 즉시 루프를 마친다
     if (!inEvalWindow && openPos === null) {
       break;
     }
   }
 
-  // 입력 데이터의 맨 마지막 봉에서도 미청산 상태라면 마지막 봉 종가로 정직하게 계상하고 openPositionAtEnd 표기
+  const finalEquity = equityCurve.at(-1)?.equity ?? capital;
+  let estimatedNetLiquidationEquity = finalEquity;
+
+  // 입력 데이터의 맨 마지막 봉에서도 미청산 상태라면 마지막 봉 종가로 정직하게 계상하고 추정 청산 마찰비용도 함께 기록
   if (openPos !== null) {
     openPositionAtEnd = true;
     const lastBar = bars[bars.length - 1];
     const invested = openPos.qty * openPos.buyExecPrice + openPos.buyFeeWon;
     const markValue = openPos.qty * lastBar.close;
+    const estSellExec = lastBar.close * (1 - slippageBps / 10_000);
+    const estSellFee = Math.round((openPos.qty * estSellExec * feeBps) / 10_000);
+    const estSellTax = Math.round((openPos.qty * estSellExec * taxBps) / 10_000);
+    const estSellSlippage = Math.abs(lastBar.close - estSellExec) * openPos.qty;
+    const estimatedExitFrictionWon = estSellFee + estSellTax + estSellSlippage;
+    estimatedNetLiquidationEquity = Math.max(0, finalEquity - estimatedExitFrictionWon);
+
     const netProfitWon = markValue - invested;
     trades.push({
       entryDate: openPos.entryDate,
@@ -1285,12 +1440,12 @@ function simulateWilliamsVariant(
       buySlippageWon: openPos.buySlippageWon,
       sellSlippageWon: 0,
       roundTripCostWon: openPos.buyFeeWon + openPos.buySlippageWon,
+      estimatedExitFrictionWon,
       netProfitWon,
       returnPct: invested > 0 ? (netProfitWon / invested) * 100 : 0,
     });
   }
 
-  const finalEquity = equityCurve.at(-1)?.equity ?? capital;
   return finalizeStrategyMetrics({
     id: variant.id,
     label: variant.label,
@@ -1300,11 +1455,13 @@ function simulateWilliamsVariant(
     evalBars,
     exposedEvalDays,
     finalEquity,
+    estimatedNetLiquidationEquity,
     maxDrawdownPct,
     totalFeeWon,
     totalSlippageWon,
     totalTaxWon,
     openPositionAtEnd,
+    warmupWaitEvalDays,
     equityCurve,
     trades,
   });
@@ -1313,6 +1470,8 @@ function simulateWilliamsVariant(
 /** 6행(K 5종 + 적응형 Noise) × 5열(추세 필터 5종) = 30개 조합 민감도 히트맵을 계산한다. */
 function computeSensitivityGrid(
   bars: readonly WilliamsBar[],
+  precomputedCloses: readonly number[],
+  precomputedNoises: readonly number[],
   evalStartIndex: number,
   evalEndIndex: number,
   evalBars: readonly WilliamsBar[],
@@ -1333,7 +1492,7 @@ function computeSensitivityGrid(
     },
   ];
 
-  const colHeaders: { id: string; label: string; trendMaPeriod: number | null }[] = [
+  const baseCols: { id: string; label: string; trendMaPeriod: number | null }[] = [
     { id: 'none', label: '필터 없음', trendMaPeriod: null },
     { id: 'sma_10', label: 'SMA 10', trendMaPeriod: 10 },
     { id: 'sma_20', label: 'SMA 20', trendMaPeriod: 20 },
@@ -1341,24 +1500,50 @@ function computeSensitivityGrid(
     { id: 'sma_120', label: 'SMA 120', trendMaPeriod: 120 },
   ];
 
+  const colHeaders: WilliamsSensitivityColumnHeader[] = baseCols.map(col => {
+    const colReq = Math.max(1, col.trendMaPeriod ?? 0);
+    const waitDays = Math.min(evalBars.length, Math.max(0, colReq - evalStartIndex));
+    const effectiveStartDate =
+      waitDays < evalBars.length ? evalBars[waitDays].date : null;
+    return {
+      ...col,
+      warmupWaitEvalDays: waitDays,
+      effectiveStartDate,
+    };
+  });
+
   const cells: WilliamsSensitivityCell[] = [];
   const grid: WilliamsSensitivityCell[][] = [];
 
   for (const row of rowHeaders) {
     const rowCells: WilliamsSensitivityCell[] = [];
     for (const col of colHeaders) {
-      const sim = simulateWilliamsVariant(bars, evalStartIndex, evalEndIndex, evalBars, config, {
-        id: 'williams_filtered',
-        label: `${row.label} · ${col.label}`,
-        shortLabel: `${row.label}/${col.label}`,
-        description: '',
-        k: row.k,
-        useAdaptiveNoise: row.useAdaptiveNoise,
-        noiseLookback: config.noiseLookback,
-        trendMaPeriod: col.trendMaPeriod,
-        holdDays: config.holdDays,
-        volatilityParity: null,
-      });
+      const sim = simulateWilliamsVariant(
+        bars,
+        precomputedCloses,
+        precomputedNoises,
+        evalStartIndex,
+        evalEndIndex,
+        evalBars,
+        config,
+        {
+          id: 'williams_filtered',
+          label: `${row.label} · ${col.label}`,
+          shortLabel: `${row.label}/${col.label}`,
+          description: '',
+          k: row.k,
+          useAdaptiveNoise: row.useAdaptiveNoise,
+          noiseLookback: config.noiseLookback,
+          trendMaPeriod: col.trendMaPeriod,
+          holdDays: config.holdDays,
+          volatilityParity: null,
+        },
+      );
+
+      const effectiveStartDate =
+        sim.warmupWaitEvalDays < evalBars.length
+          ? evalBars[sim.warmupWaitEvalDays].date
+          : null;
 
       const cell: WilliamsSensitivityCell = {
         rowId: row.id,
@@ -1375,7 +1560,11 @@ function computeSensitivityGrid(
         winRatePct: sim.winRatePct,
         sharpeRatio: sim.sharpeRatio,
         beatsZero: sim.returnPct > 0,
+        isLoss: sim.returnPct < 0,
+        isNeutral: sim.returnPct === 0,
         beatsBuyHold: sim.returnPct > buyHoldReturnPct,
+        warmupWaitEvalDays: sim.warmupWaitEvalDays,
+        effectiveStartDate,
       };
       rowCells.push(cell);
       cells.push(cell);
@@ -1385,6 +1574,10 @@ function computeSensitivityGrid(
 
   const totalCombinations = cells.length;
   const positiveCount = cells.filter(c => c.beatsZero).length;
+  const lossCount = cells.filter(c => c.isLoss).length;
+  const neutralCount = cells.filter(c => c.isNeutral).length;
+  const zeroTradeCount = cells.filter(c => c.tradeCount === 0).length;
+  const truncatedCellCount = cells.filter(c => c.warmupWaitEvalDays > 0).length;
   const beatsBuyHoldCount = cells.filter(c => c.beatsBuyHold).length;
   const sortedReturns = cells.map(c => c.returnPct).sort((a, b) => a - b);
   const mid = Math.floor(sortedReturns.length / 2);
@@ -1406,6 +1599,10 @@ function computeSensitivityGrid(
     grid,
     totalCombinations,
     positiveCount,
+    lossCount,
+    neutralCount,
+    zeroTradeCount,
+    truncatedCellCount,
     positiveRatioPct: (positiveCount / totalCombinations) * 100,
     beatsBuyHoldCount,
     beatsBuyHoldRatioPct: (beatsBuyHoldCount / totalCombinations) * 100,
@@ -1415,9 +1612,10 @@ function computeSensitivityGrid(
   };
 }
 
-/** 부호 포함 수익률 포맷터 (`+12.34%` / `-3.21%`). */
+/** 부호 포함 수익률 포맷터 (`+12.34%` / `-3.21%` / `0.00%`). */
 function fmtSignedPct(value: number): string {
-  return `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
+  const fixed = Math.abs(value) < 1e-12 ? 0 : value;
+  return `${fixed > 0 ? '+' : ''}${fixed.toFixed(2)}%`;
 }
 
 /** 4자 성과와 30조합 민감도 집계를 바탕으로 수익성·과최적화 종합 판정(`verdict`)을 생성한다. */
@@ -1428,44 +1626,59 @@ function buildVerdict(
   williamsFullstack: WilliamsStrategyResult,
   sensitivity: WilliamsSensitivitySummary,
 ): WilliamsVerdict {
-  const bestBreakout = [williamsRaw, williamsFiltered, williamsFullstack].sort(
+  const breakouts = [williamsRaw, williamsFiltered, williamsFullstack];
+  const bestBreakout = [...breakouts].sort(
     (a, b) => b.returnPct - a.returnPct || b.sharpeRatio - a.sharpeRatio,
   )[0];
 
-  const anyPositive =
-    williamsRaw.returnPct > 0 ||
-    williamsFiltered.returnPct > 0 ||
-    williamsFullstack.returnPct > 0;
+  const allZeroTrades = breakouts.every(s => s.tradeCount === 0);
+  const allFlatOrNoTrade = breakouts.every(s => s.returnPct === 0);
+  const anyPositive = breakouts.some(s => s.returnPct > 0);
   const beatsBhReturn = bestBreakout.returnPct > buyAndHold.returnPct;
+  const hasRiskAdjustedEdge =
+    bestBreakout.sharpeRatio >= buyAndHold.sharpeRatio ||
+    bestBreakout.maxDrawdownPct <= buyAndHold.maxDrawdownPct;
   const beatsBhSharpeOrMdd =
     bestBreakout.returnPct > 0 &&
     (bestBreakout.sharpeRatio > buyAndHold.sharpeRatio ||
       bestBreakout.maxDrawdownPct < buyAndHold.maxDrawdownPct);
 
+  const truncationNote =
+    sensitivity.truncatedCellCount > 0
+      ? ` (단, ${sensitivity.truncatedCellCount}개 셀은 사전 워밍업 부족으로 초반 대기 구간이 존재하므로 완전 워밍업 재수집을 권장합니다.)`
+      : '';
+
   let overfitLabel: string;
   let overfitDetail: string;
-  if (sensitivity.positiveCount >= 21 && sensitivity.medianReturnPct > 0) {
+  if (sensitivity.positiveCount === 0 && sensitivity.lossCount === 0) {
+    overfitLabel = '전 조합 미체결·보합 (거래 0건)';
+    overfitDetail = `30개 조합 전원에서 돌파 체결이 발생하지 않아 자본금이 0.00% 보합으로 유지되었습니다.${truncationNote}`;
+  } else if (sensitivity.positiveCount >= 21 && sensitivity.medianReturnPct > 0) {
     overfitLabel = '과최적화 위험 낮음 (파라미터 견고성 확인)';
-    overfitDetail = `30개 조합 중 ${sensitivity.positiveCount}개(${sensitivity.positiveRatioPct.toFixed(1)}%)가 비용 차감 후 흑자이며 중앙값 수익률도 ${fmtSignedPct(sensitivity.medianReturnPct)}로 특정 단일 파라미터에 의존하지 않습니다.`;
+    overfitDetail = `30개 조합 중 ${sensitivity.positiveCount}개(${sensitivity.positiveRatioPct.toFixed(1)}%)가 비용 차감 후 흑자이며 중앙값 수익률도 ${fmtSignedPct(sensitivity.medianReturnPct)}로 특정 단일 파라미터에 의존하지 않습니다.${truncationNote}`;
   } else if (sensitivity.positiveCount >= 15) {
     overfitLabel = '조건부 유효 (추세 필터·K 선택 민감)';
-    overfitDetail = `30개 조합 중 ${sensitivity.positiveCount}개(${sensitivity.positiveRatioPct.toFixed(1)}%)가 흑자(중앙값 ${fmtSignedPct(sensitivity.medianReturnPct)})로 절반 이상 양수이나 추세 필터 유무에 따라 성과 편차가 존재합니다.`;
+    overfitDetail = `30개 조합 중 ${sensitivity.positiveCount}개(${sensitivity.positiveRatioPct.toFixed(1)}%)가 흑자(중앙값 ${fmtSignedPct(sensitivity.medianReturnPct)})로 절반 이상 양수이나 추세 필터 유무에 따라 성과 편차가 존재합니다.${truncationNote}`;
   } else if (sensitivity.positiveCount > 0) {
     overfitLabel = '과최적화 주의 (소수 조합만 흑자)';
-    overfitDetail = `30개 조합 중 ${sensitivity.positiveCount}개(${sensitivity.positiveRatioPct.toFixed(1)}%)만 흑자이고 중앙값 수익률이 ${fmtSignedPct(sensitivity.medianReturnPct)}에 그쳐, 사후 최적 조합 선택 시 과최적화 위험이 높습니다.`;
+    overfitDetail = `30개 조합 중 ${sensitivity.positiveCount}개(${sensitivity.positiveRatioPct.toFixed(1)}%)만 흑자이고 중앙값 수익률이 ${fmtSignedPct(sensitivity.medianReturnPct)}에 그쳐, 사후 최적 조합 선택 시 과최적화 위험이 높습니다.${truncationNote}`;
   } else {
     overfitLabel = '전 조합 손실 (돌파 알파 부재)';
-    overfitDetail = `30개 조합 전원에서 마찰비용 차감 후 흑자 달성 조합이 0개(중앙값 ${fmtSignedPct(sensitivity.medianReturnPct)})로 해당 구간의 일봉 돌파 우위가 확인되지 않습니다.`;
+    overfitDetail = `30개 조합 전원에서 흑자 달성 조합이 0개(손실 ${sensitivity.lossCount}개 · 보합 ${sensitivity.neutralCount}개, 중앙값 ${fmtSignedPct(sensitivity.medianReturnPct)})로 해당 구간의 일봉 돌파 우위가 확인되지 않습니다.${truncationNote}`;
   }
 
   let tone: WilliamsVerdict['tone'];
   let badgeLabel: string;
   let headline: string;
 
-  if (anyPositive && beatsBhReturn && sensitivity.positiveCount >= 18) {
+  if (allZeroTrades || allFlatOrNoTrade) {
+    tone = 'neutral_no_trades';
+    badgeLabel = '체결 없음 · 보합 (0.00%)';
+    headline = `선택한 평가 구간·필터 조건에서 윌리엄스 돌파 3종 모두 매수 체결이 0건(보합 0.00%)으로 원금이 그대로 유지되었습니다 (동일 구간 단순 보유 ${fmtSignedPct(buyAndHold.returnPct)}).`;
+  } else if (anyPositive && beatsBhReturn && hasRiskAdjustedEdge && sensitivity.positiveCount >= 18) {
     tone = 'robust_edge';
     badgeLabel = '절대·위험조정 우위 실증';
-    headline = `마찰비용 차감 후 ${bestBreakout.shortLabel}(${fmtSignedPct(bestBreakout.returnPct)}, MDD ${bestBreakout.maxDrawdownPct.toFixed(2)}%, 샤프 ${bestBreakout.sharpeRatio.toFixed(2)})이 단순 보유(${fmtSignedPct(buyAndHold.returnPct)})를 상회하며, 30조합 중 ${sensitivity.positiveCount}개 흑자로 견고성이 확인됩니다.`;
+    headline = `마찰비용 차감 후 ${bestBreakout.shortLabel}(${fmtSignedPct(bestBreakout.returnPct)}, MDD ${bestBreakout.maxDrawdownPct.toFixed(2)}%, 샤프 ${bestBreakout.sharpeRatio.toFixed(2)})이 단순 보유(${fmtSignedPct(buyAndHold.returnPct)}) 대비 절대수익과 위험조정 지표를 함께 상회하며, 30조합 중 ${sensitivity.positiveCount}개 흑자로 견고성이 확인됩니다.`;
   } else if (anyPositive && beatsBhSharpeOrMdd && sensitivity.positiveCount >= 15) {
     tone = 'defensive_edge';
     badgeLabel = '순수익 달성 · 방어형(MDD/샤프) 우위';
@@ -1598,17 +1811,27 @@ export function runWilliamsResearch(
   const evalBars = bars.slice(evalStartIndex, evalEndIndex + 1);
   const warmupBarCount = evalStartIndex;
   const postEvalBarCount = bars.length - 1 - evalEndIndex;
-  const requiredWarmupBars = Math.max(
+
+  // 4자 전략 요구 워밍업과 30조합 히트맵(SMA 120 + 적응형 Noise 행 포함) 요구 워밍업을 모두 계산
+  const strategyRequiredWarmupBars = Math.max(
     1,
     trendMaPeriod ?? 0,
     normalizedConfig.useAdaptiveNoise ? noiseLookback : 0,
     volLookback + 1,
   );
+  const gridRequiredWarmupBars = Math.max(SENSITIVITY_MAX_TREND_MA, noiseLookback);
+  const requiredWarmupBars = Math.max(strategyRequiredWarmupBars, gridRequiredWarmupBars);
+
+  // 전 전략·30조합이 공유하는 종가 및 일별 노이즈 비율 1회 사전 계산 (내부 루프 배열 복사 0회)
+  const precomputedCloses = bars.map(b => b.close);
+  const precomputedNoises = bars.map(computeDailyNoiseRatio);
 
   const buyAndHold = simulateBuyAndHold(evalBars, normalizedConfig);
 
   const williamsRaw = simulateWilliamsVariant(
     bars,
+    precomputedCloses,
+    precomputedNoises,
     evalStartIndex,
     evalEndIndex,
     evalBars,
@@ -1634,6 +1857,8 @@ export function runWilliamsResearch(
 
   const williamsFiltered = simulateWilliamsVariant(
     bars,
+    precomputedCloses,
+    precomputedNoises,
     evalStartIndex,
     evalEndIndex,
     evalBars,
@@ -1654,6 +1879,8 @@ export function runWilliamsResearch(
 
   const williamsFullstack = simulateWilliamsVariant(
     bars,
+    precomputedCloses,
+    precomputedNoises,
     evalStartIndex,
     evalEndIndex,
     evalBars,
@@ -1678,6 +1905,8 @@ export function runWilliamsResearch(
 
   const sensitivity = computeSensitivityGrid(
     bars,
+    precomputedCloses,
+    precomputedNoises,
     evalStartIndex,
     evalEndIndex,
     evalBars,
@@ -1714,7 +1943,10 @@ export function runWilliamsResearch(
       excludedInvalidCount,
       duplicateRemovedCount,
       warmupBarCount,
+      strategyRequiredWarmupBars,
+      gridRequiredWarmupBars,
       requiredWarmupBars,
+      strategyWarmupSufficient: warmupBarCount >= strategyRequiredWarmupBars,
       warmupSufficient: warmupBarCount >= requiredWarmupBars,
       evalBarCount: evalBars.length,
       postEvalBarCount,

@@ -237,6 +237,11 @@
   border-color: #ebd6a7;
 }
 
+.wr-verdict-banner.tone-neutral_no_trades {
+  background: #f4f7f9;
+  border-color: #cbd7de;
+}
+
 .wr-verdict-banner.tone-unprofitable {
   background: #fdf3f2;
   border-color: #e8c3c0;
@@ -455,6 +460,11 @@
   font-weight: 600;
 }
 
+.wr-neutral {
+  color: #4e626e;
+  font-weight: 600;
+}
+
 /* 섹션 4: 누적 자산곡선 & 낙폭 SVG 차트 */
 .wr-chart-legend {
   display: flex;
@@ -588,9 +598,38 @@
   border-color: #c2e3d7;
 }
 
+.wr-heat-cell.cell-neutral {
+  background: #f4f7f9;
+  border-color: #d5dfe5;
+}
+
 .wr-heat-cell.cell-negative {
   background: #fbf2f2;
   border-color: #ead0d0;
+}
+
+.wr-col-warn {
+  display: block;
+  margin-top: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #8a5610;
+  background: #fff4df;
+  border: 1px solid #ebd2a4;
+  border-radius: 4px;
+  padding: 2px 5px;
+  white-space: normal;
+}
+
+.wr-heat-warn {
+  display: inline-block;
+  margin-top: 4px;
+  font-size: 9px;
+  font-weight: 600;
+  color: #8a5610;
+  background: #fff4df;
+  border-radius: 3px;
+  padding: 1px 5px;
 }
 
 .wr-heat-ret {
