@@ -170,8 +170,10 @@ export function buildMorning(
   for (const indicator of indicators) {
     if (indicator.stale === true && indicator.date !== null) {
       const ageLabel = typeof indicator.ageDays === 'number' ? `${indicator.ageDays}일 경과` : '신선 기준 초과';
+      const regimeSuffix =
+        indicator.id === 'SP500' || indicator.id === 'DEXKOUS' ? ' · 거시 주의 판정 제외' : '';
       warnings.push(
-        `${indicator.name}(${indicator.id}) 지연 관측(${indicator.date}, ${ageLabel}) · 거시 주의 판정 제외`,
+        `${indicator.name}(${indicator.id}) 지연 관측(${indicator.date}, ${ageLabel})${regimeSuffix}`,
       );
     }
   }

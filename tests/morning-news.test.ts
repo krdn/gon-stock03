@@ -15,7 +15,12 @@ import { KisClient } from '../server/kis.ts';
 import { Store } from '../server/store.ts';
 import { disconnectedConnection } from '../shared/status.ts';
 import { addDays, masterUrl } from '../shared/market-data.ts';
-import type { MorningIndicator } from '../shared/morning.ts';
+import {
+  APPROVAL_BLOCK_TEXT,
+  isIndependentCounter,
+  sourceInstitutionId,
+  type MorningIndicator,
+} from '../shared/morning.ts';
 import { dailyFixture } from './backtest-fixture.ts';
 
 const SAMSUNG_FEED = 'https://news.samsung.com/kr/feed';
@@ -144,6 +149,105 @@ test('collectPublicDocuments는 https://blogs.nvidia.com 원문을 허용하되 
   );
   assert.equal(coverage.attempted, 1);
   assert.equal(coverage.collected, 1);
+});
+
+test('엔비디아 복수 공식 호스트는 단일 기관 슬롯(nvidia.com)으로 통합되고 failedPublishers 중복을 제거한다', async () => {
+  const newsroom = {
+    publisher: '엔비디아 뉴스룸',
+    title: 'NVIDIA quarterly earnings release',
+    url: 'https://nvidianews.nvidia.com/news/earnings-2026',
+    publishedAt: '2026-12-07T20:00:00.000Z',
+  };
+  const blog = {
+    publisher: '엔비디아 뉴스룸',
+    title: 'NVIDIA Blackwell architecture projection',
+    url: 'https://blogs.nvidia.com/blog/blackwell-projection/',
+    publishedAt: '2026-12-07T19:00:00.000Z',
+  };
+
+  assert.equal(sourceInstitutionId(newsroom), 'nvidia.com');
+  assert.equal(sourceInstitutionId(blog), 'nvidia.com');
+  // 명시적 매핑만 허용(와일드카드 금지)
+  assert.equal(
+    sourceInstitutionId({ publisher: 'NVIDIA Dev', url: 'https://developer.nvidia.com/blog/post' }),
+    'developer.nvidia.com',
+  );
+  assert.equal(isIndependentCounter([newsroom], blog), false);
+
+  const items = [
+    newsroom,
+    blog,
+    {
+      publisher: '미국 연준',
+      title: 'Federal Reserve monetary policy statement',
+      url: 'https://www.federalreserve.gov/newsevents/pressreleases/monetary20261207a.htm',
+      publishedAt: '2026-12-07T18:00:00.000Z',
+    },
+    {
+      publisher: '유럽중앙은행',
+      title: 'ECB inflation projection update',
+      url: 'https://www.ecb.europa.eu/press/pr/date/2026/html/ecb.mp261207.en.html',
+      publishedAt: '2026-12-07T17:00:00.000Z',
+    },
+    {
+      publisher: '한국은행 통화정책',
+      title: '통화정책방향(2026.12.07)',
+      url: 'https://www.bok.or.kr/portal/bbs/P0000559/view.do?nttId=1207',
+      publishedAt: '2026-12-07T16:00:00.000Z',
+    },
+    {
+      publisher: '삼성전자 뉴스룸',
+      title: '삼성전자 4분기 실적 전망 발표',
+      url: 'https://news.samsung.com/kr/earnings-outlook-2026',
+      publishedAt: '2026-12-07T15:00:00.000Z',
+    },
+  ];
+
+  const { docs, coverage } = await collectPublicDocuments(items, async (item) => ({ item, text: 'A'.repeat(250) }));
+  assert.equal(docs.length, 5);
+  assert.equal(coverage.attempted, 5);
+  assert.equal(coverage.collected, 5);
+  const institutions = docs.map((d) => sourceInstitutionId(d.item));
+  assert.equal(new Set(institutions).size, 5);
+  assert.equal(institutions.filter((id) => id === 'nvidia.com').length, 1);
+
+  // 두 엔비디아 URL 수집이 모두 실패해도 기관 슬롯 단일화로 failedPublishers에 1회만 기록
+  const nvidiaFailed = await collectPublicDocuments([newsroom, blog], async () => {
+    throw new Error('upstream timeout');
+  });
+  assert.deepEqual(nvidiaFailed.coverage, {
+    attempted: 1,
+    collected: 0,
+    failed: 1,
+    failedPublishers: ['엔비디아 뉴스룸'],
+  });
+
+  // 서로 다른 기관이 동일 발행자명을 갖더라도 failedPublishers 중복 제거 및 failed 건수 보존
+  const duplicatePublisherFailed = await collectPublicDocuments(
+    [
+      {
+        publisher: '공통 발행처',
+        title: 'Fed policy',
+        url: 'https://www.federalreserve.gov/newsevents/pressreleases/dup1.htm',
+        publishedAt: '2026-12-07T18:00:00.000Z',
+      },
+      {
+        publisher: '공통 발행처',
+        title: 'ECB policy',
+        url: 'https://www.ecb.europa.eu/press/pr/date/2026/html/dup2.en.html',
+        publishedAt: '2026-12-07T17:00:00.000Z',
+      },
+    ],
+    async () => {
+      throw new Error('network error');
+    },
+  );
+  assert.deepEqual(duplicatePublisherFailed.coverage, {
+    attempted: 2,
+    collected: 0,
+    failed: 2,
+    failedPublishers: ['공통 발행처'],
+  });
 });
 
 test('삼성전자 뉴스룸 당일 오전 기사의 +0000/GMT/UTC 오표기를 KST로 보정하고 원시 시각 보존 및 과도한 미래·타 피드 차단을 유지한다', async () => {
@@ -350,6 +454,23 @@ test('collectIndicators는 정확히 10일·45일 경계와 오염 CSV 헤더를
     }) as typeof fetch,
   );
   assert.equal(badHeader.every((i) => i.latest === null), true);
+
+  // UTF-8 BOM(\uFEFF 및 원시 바이트 EF BB BF)이 선두에 포함된 FRED CSV도 정상 파싱
+  const bomParsed = await collectIndicators(
+    baseMs + 86400000,
+    (async (input: string | URL | Request) => {
+      const id = new URL(String(input)).searchParams.get('id')!;
+      if (id === 'SP500') {
+        const bytes = Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from(csvFor(id), 'utf8'),
+        ]);
+        return new Response(bytes, { status: 200, headers: { 'content-type': 'text/csv; charset=utf-8' } });
+      }
+      return new Response('\uFEFF' + csvFor(id), { status: 200 });
+    }) as typeof fetch,
+  );
+  assert.equal(bomParsed.every((i) => i.date === baseDate && i.latest === 105 && i.previous === 100), true);
 });
 
 test('buildMorning은 stale DEXKOUS를 거시 주의(50% 축소)로 오판하지 않고 경고 분리 및 삼성 보정 기사를 보존한다', () => {
@@ -425,6 +546,53 @@ test('buildMorning은 stale DEXKOUS를 거시 주의(50% 축소)로 오판하지
     assert.ok(staleKrwReport.gaps.some((g) => g.includes('DEXKOUS') && g.includes('지연 관측')));
     assert.equal(staleKrwReport.news.length, 1);
     assert.equal(staleKrwReport.news[0]!.rawPublishedAt, '2026-12-08T08:00:00.000Z');
+
+    // 비레짐 지표(DGS10) 지연 경고는 '거시 주의 판정 제외'를 포함하지 않고, SP500/DEXKOUS만 포함한다.
+    const mixedStaleIndicators: MorningIndicator[] = [
+      {
+        id: 'SP500',
+        name: '미국 S&P 500 지수',
+        url: 'https://fred.stlouisfed.org/sp500',
+        date: '2026-11-22',
+        latest: 5900,
+        previous: 6000,
+        stale: true,
+        ageDays: 16.3,
+      },
+      {
+        id: 'DEXKOUS',
+        name: '달러당 원화 환율',
+        url: 'https://fred.stlouisfed.org/krw',
+        date: '2026-11-23',
+        latest: 1415,
+        previous: 1395,
+        stale: true,
+        ageDays: 15.3,
+      },
+      {
+        id: 'DGS10',
+        name: '미국 10년 국채 금리',
+        url: 'https://fred.stlouisfed.org/dgs10',
+        date: '2026-11-24',
+        latest: 4.25,
+        previous: 4.18,
+        stale: true,
+        ageDays: 14.3,
+      },
+    ];
+    const mixedStaleReport = buildMorning(store, conn, now, [], [], mixedStaleIndicators);
+    assert.equal(mixedStaleReport.approvalBlocked, false);
+    const sp500Warn = mixedStaleReport.gaps.find((g) => g.includes('(SP500)'));
+    const krwWarn = mixedStaleReport.gaps.find((g) => g.includes('(DEXKOUS)'));
+    const dgs10Warn = mixedStaleReport.gaps.find((g) => g.includes('(DGS10)'));
+    assert.ok(sp500Warn?.includes('지연 관측(2026-11-22, 16.3일 경과)') && sp500Warn.includes('거시 주의 판정 제외'));
+    assert.ok(krwWarn?.includes('지연 관측(2026-11-23, 15.3일 경과)') && krwWarn.includes('거시 주의 판정 제외'));
+    assert.ok(dgs10Warn?.includes('지연 관측(2026-11-24, 14.3일 경과)'));
+    assert.equal(dgs10Warn?.includes('거시 주의 판정 제외'), false);
+    assert.equal(
+      [sp500Warn, krwWarn, dgs10Warn].some((w) => w?.includes(APPROVAL_BLOCK_TEXT)),
+      false,
+    );
   } finally {
     store.close();
   }

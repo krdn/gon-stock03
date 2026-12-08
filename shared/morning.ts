@@ -115,12 +115,19 @@ export function canonicalSourceUrl(raw: string): string {
   }
 }
 
+const INSTITUTION_HOST_ALIASES: Readonly<Record<string, string>> = {
+  'nvidianews.nvidia.com': 'nvidia.com',
+  'blogs.nvidia.com': 'nvidia.com',
+};
+
 /**
- * 출처의 기관 식별자(정규화된 URL hostname, 파싱 불가 시 정규화된 발행자명)를 반환합니다.
+ * 출처의 기관 식별자(정규화된 공식 기관 ID 또는 URL hostname, 파싱 불가 시 정규화된 발행자명)를 반환합니다.
+ * 동일 기관의 복수 공식 호스트(`nvidianews.nvidia.com`, `blogs.nvidia.com`)는 단일 기관 ID(`nvidia.com`)로 통합합니다.
  */
 export function sourceInstitutionId(source: Pick<SourcedView, 'publisher' | 'url'>): string {
   try {
-    return new URL(source.url).hostname.toLowerCase();
+    const hostname = new URL(source.url).hostname.toLowerCase();
+    return INSTITUTION_HOST_ALIASES[hostname] ?? hostname;
   } catch {
     return source.publisher.trim().toLowerCase();
   }

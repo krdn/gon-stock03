@@ -282,7 +282,7 @@ export async function collectIndicators(now: number, transport = fetch): Promise
       try {
         const response = await transport(url, { redirect: 'error', signal: AbortSignal.timeout(7000) });
         if (!response.ok) return empty;
-        const text = (await response.text()).trim();
+        const text = (await response.text()).replace(/^\uFEFF/, '').trim();
         const lines = text.split(/\r?\n/);
         if (text.length > 16384 || lines[0]?.trim() !== 'observation_date,' + s.id) return empty;
         const byDate = new Map<string, number>();

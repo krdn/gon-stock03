@@ -164,17 +164,22 @@ export async function collectPublicDocuments(
   const targets = [...selected.values()].slice(0, 5);
   const results = await Promise.allSettled(targets.map((item) => fetchArticle(item)));
   const docs: PublicDocument[] = [];
+  let failed = 0;
   const failedPublishers: string[] = [];
   results.forEach((result, idx) => {
     if (result.status === 'fulfilled') docs.push(result.value);
-    else failedPublishers.push(targets[idx].publisher);
+    else {
+      failed += 1;
+      const publisher = targets[idx].publisher;
+      if (!failedPublishers.includes(publisher)) failedPublishers.push(publisher);
+    }
   });
   return {
     docs,
     coverage: {
       attempted: targets.length,
       collected: docs.length,
-      failed: failedPublishers.length,
+      failed,
       ...(failedPublishers.length ? { failedPublishers } : {}),
     },
   };

@@ -573,6 +573,11 @@ test('거시 지표 지연 관측(stale)은 최근 값과 경과 일수를 구�
   );
   await page.goto('/portfolio');
   await page.getByText('근거와 종목별 매매 조건 보기').click();
-  await expect(page.getByText('2026-12-07 기준 6050.25 → 6012.5')).toBeVisible();
-  await expect(page.getByText('2026-11-23 기준 1398.4 → 1405.2 · 지연 관측(15.3일 경과)')).toBeVisible();
+  const sp500Line = page.locator('p', { hasText: '미국 S&P 500 지수' });
+  await expect(sp500Line).toBeVisible();
+  await expect(sp500Line).toContainText('2026-12-07 기준 6050.25 → 6012.5');
+  await expect(sp500Line).not.toContainText('지연 관측');
+  const krwLine = page.locator('p', { hasText: '달러당 원화 환율' });
+  await expect(krwLine).toBeVisible();
+  await expect(krwLine).toContainText('2026-11-23 기준 1398.4 → 1405.2 · 지연 관측(15.3일 경과)');
 });
