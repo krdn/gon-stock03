@@ -6,7 +6,7 @@ import type { SyncInventory } from '../shared/data-inventory.ts';
 import { afterCloseBuffer } from '../shared/trading-policy.ts';
 import { koreaDate, type KisClient } from './kis.ts';
 import type { Store } from './store.ts';
-import type { MarketData } from './market-data.ts';
+import { MarketDataClosedError, type MarketData } from './market-data.ts';
 
 export class MarketDataSync {
   private active: SyncRun | null = null;
@@ -125,10 +125,10 @@ export class MarketDataSync {
     this.active = run;
     const job = Promise.resolve()
       .then(() => this.collect(run, includeMaster))
-      .catch(() => {
+      .catch((error) => {
         if (!this.canWriteStore()) return;
         run.status = run.succeededSymbols ? 'partial' : 'failed';
-        run.reasonCode ??= 'COLLECTION_FAILED';
+        run.reasonCode ??= error instanceof MarketDataClosedError ? error.code : 'COLLECTION_FAILED';
       })
       .finally(() => {
         if (!this.canWriteStore()) {

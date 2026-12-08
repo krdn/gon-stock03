@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../server/store.ts';
 import { makeServer } from '../server/http.ts';
 import { KisClient } from '../server/kis.ts';
-import { MarketData } from '../server/market-data.ts';
+import { MarketData, MarketDataClosedError } from '../server/market-data.ts';
 import { MarketDataSync } from '../server/market-sync.ts';
 import {
   DEFAULT_ZIP_EXTRACT_LIMITS,
@@ -303,14 +303,20 @@ test('1. /api/healthz 및 /api/readyz는 무헤더 로컬 프로브·no-store·�
   }
 });
 
-test('1-b. /api/readyz는 SQLite 읽기 예외 발생 시 스택트레이스 없이 503 store_unreadable로 Fail-Closed한다', async (t) => {
+test('1-b. Store.checkReady() 내부 catch 분기와 /api/readyz가 SQLite 읽기 예외 시 스택트레이스 없이 503 store_unreadable로 Fail-Closed한다', async (t) => {
   const store = new Store(':memory:');
   const kis = new KisClient({ key: '', secret: '', account: '', product: '' });
   const { port, close } = await startTestServer(store, kis);
   try {
-    t.mock.method(store, 'checkReady', () => {
+    // 비플라시보: Store.checkReady() 메서드 자체가 아니라 내부 db.prepare를 실패시켜 실제 catch 분기 실행을 검증한다.
+    const internalDb = (store as unknown as { db: { prepare: (sql: string) => unknown } }).db;
+    const prepareMock = t.mock.method(internalDb, 'prepare', () => {
       throw new Error('SQLITE_CORRUPT: /home/gon/secret/path/workspace.sqlite');
     });
+
+    const directReady = store.checkReady();
+    assert.deepEqual(directReady, { ok: false, reason: 'store_unreadable' });
+
     const res = await rawHttpGet(port, '/api/readyz', 'GET');
     assert.equal(res.status, 503);
     assert.equal(res.headers['cache-control'], 'no-store');
@@ -321,6 +327,7 @@ test('1-b. /api/readyz는 SQLite 읽기 예외 발생 시 스택트레이스 없
     });
     assert.ok(!res.body.includes('SQLITE_CORRUPT'));
     assert.ok(!res.body.includes('/home/gon'));
+    assert.ok(prepareMock.mock.callCount() >= 2);
   } finally {
     await close();
     store.close();
@@ -587,6 +594,29 @@ test('2-c. server.stopAndCloseStore() 중 다중 종목 동기화가 중단되�
   assert.ok(address && typeof address !== 'string');
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
+  let storeWritesAfterClose = 0;
+  let storeClosed = false;
+  const origSaveSync = store.saveSync.bind(store);
+  const origSaveDaily = store.saveDaily.bind(store);
+  const origSaveMasters = store.saveMasters.bind(store);
+  const origStoreClose = store.close.bind(store);
+  t.mock.method(store, 'saveSync', (...args: Parameters<Store['saveSync']>) => {
+    if (storeClosed) storeWritesAfterClose++;
+    return origSaveSync(...args);
+  });
+  t.mock.method(store, 'saveDaily', (...args: Parameters<Store['saveDaily']>) => {
+    if (storeClosed) storeWritesAfterClose++;
+    return origSaveDaily(...args);
+  });
+  t.mock.method(store, 'saveMasters', (...args: Parameters<Store['saveMasters']>) => {
+    if (storeClosed) storeWritesAfterClose++;
+    return origSaveMasters(...args);
+  });
+  t.mock.method(store, 'close', (...args: Parameters<Store['close']>) => {
+    storeClosed = true;
+    return origStoreClose(...args);
+  });
+
   const res = await fetch(`${baseUrl}/api/data/sync`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
@@ -604,11 +634,225 @@ test('2-c. server.stopAndCloseStore() 중 다중 종목 동기화가 중단되�
   await delay(20);
   releaseFirst();
   const stopRes = await stopPromise;
+  await delay(20);
   assert.equal(stopRes.ok, true, `stopAndCloseStore failed: ${JSON.stringify(stopRes)}`);
   assert.equal(stopRes.drained, true);
   assert.equal(store.isOpen, false);
-  // sync.close()로 인해 2·3번째 종목(229200, 005930) 수집으로 진행하지 않는다.
+  // sync.close()로 인해 2·3번째 종목(229200, 005930) 수집으로 진행하지 않으며 닫힌 Store 쓰기도 0건이다.
   assert.deepEqual(requestedCodes, ['069500']);
+  assert.equal(storeWritesAfterClose, 0);
+});
+
+test('2-d. includeMaster=false 경로에서도 MarketData.step()이 dailyPage에 AbortSignal을 전달하고 close() 시 즉시 abort 및 waitForIdle 후 닫힌 Store 쓰기 0건을 보장한다', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-26T16:00:00+09:00') });
+  const store = new Store(':memory:');
+  store.saveMasters([
+    {
+      exchange: 'KOSPI',
+      source: 'fixture',
+      collectedAt: new Date().toISOString(),
+      sha256: 'd'.repeat(64),
+      rows: [
+        {
+          code: '069500',
+          exchange: 'KOSPI',
+          kind: 'etf',
+          isin: 'KR7069500007',
+          name: 'KODEX 200',
+          group: 'EF',
+          tradingHalted: false,
+          liquidation: false,
+        },
+      ],
+    },
+  ]);
+
+  let capturedSignal: AbortSignal | undefined;
+  let releaseDaily!: () => void;
+  const dailyGate = new Promise<void>((resolve) => {
+    releaseDaily = resolve;
+  });
+  const kis = new KisClient(
+    { key: 'k', secret: 's', account: '00000000', product: '01' },
+    async () => Response.json({ access_token: 'tok', expires_in: 3600 }),
+    0,
+  );
+  t.mock.method(kis, 'dailyPage', async (_input: unknown, _from: string, _to: string, signal?: AbortSignal) => {
+    capturedSignal = signal;
+    await dailyGate;
+    return [];
+  });
+
+  const market = new MarketData(store, kis);
+  const sync = new MarketDataSync(store, kis, market, () => false);
+
+  let writesAfterClose = 0;
+  let storeClosed = false;
+  const origSaveSync = store.saveSync.bind(store);
+  const origSaveDaily = store.saveDaily.bind(store);
+  const origSaveMasters = store.saveMasters.bind(store);
+  t.mock.method(store, 'saveSync', (...args: Parameters<Store['saveSync']>) => {
+    if (storeClosed) writesAfterClose++;
+    return origSaveSync(...args);
+  });
+  t.mock.method(store, 'saveDaily', (...args: Parameters<Store['saveDaily']>) => {
+    if (storeClosed) writesAfterClose++;
+    return origSaveDaily(...args);
+  });
+  t.mock.method(store, 'saveMasters', (...args: Parameters<Store['saveMasters']>) => {
+    if (storeClosed) writesAfterClose++;
+    return origSaveMasters(...args);
+  });
+
+  const started = sync.start({ trigger: 'manual', targetDate: '20261126', includeMaster: false });
+  assert.equal(started.code, 202);
+
+  for (let i = 0; !capturedSignal && i < 100; i++) {
+    await delay(5);
+  }
+  assert.ok(capturedSignal, 'dailyPage에 AbortSignal이 전달되어야 합니다');
+  assert.equal(capturedSignal.aborted, false);
+
+  sync.close();
+  assert.equal(capturedSignal.aborted, true, 'close() 시 진행 중 dailyPage signal이 즉시 abort되어야 합니다');
+
+  storeClosed = true;
+  store.close();
+  releaseDaily();
+  await sync.waitForIdle();
+  assert.equal(writesAfterClose, 0);
+});
+
+test('2-e. market.close() 단독 호출 이후 Fail-Open 오기록·HTTP 200 빈 응답을 차단하고 MarketDataClosedError/503으로 거부한다', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-26T16:00:00+09:00') });
+
+  // 1) 직접 호출 및 sync.close() 없는 market.close() 시 masterRefreshed 미오염 검증
+  const store1 = new Store(':memory:');
+  try {
+    let capturedStepSignal: AbortSignal | undefined;
+    let releaseStep!: () => void;
+    const stepGate = new Promise<void>((resolve) => {
+      releaseStep = resolve;
+    });
+    const kis1 = new KisClient(
+      { key: 'k', secret: 's', account: '00000000', product: '01' },
+      async () => Response.json({ access_token: 'tok', expires_in: 3600 }),
+      0,
+    );
+    t.mock.method(kis1, 'dailyPage', async (_input: unknown, _from: string, _to: string, signal?: AbortSignal) => {
+      capturedStepSignal = signal;
+      await stepGate;
+      return [];
+    });
+    const market1 = new MarketData(store1, kis1);
+    const sync1 = new MarketDataSync(store1, kis1, market1, () => false);
+
+    // step() 진행 중 market.close() → signal.aborted === true + MarketDataClosedError reject
+    const dailyRun = market1.start({
+      id: '00000000-0000-4000-8000-000000000347',
+      code: '069500',
+      from: '20261120',
+      to: '20261126',
+      adjustment: 'raw',
+    });
+    const stepPromise = market1.step(dailyRun.id);
+    for (let i = 0; !capturedStepSignal && i < 100; i++) {
+      await delay(5);
+    }
+    assert.ok(capturedStepSignal);
+    assert.equal(capturedStepSignal.aborted, false);
+
+    market1.close();
+    assert.equal(capturedStepSignal.aborted, true);
+    releaseStep();
+    await assert.rejects(
+      stepPromise,
+      (err: unknown) => err instanceof MarketDataClosedError && err.code === 'MARKET_DATA_CLOSED',
+    );
+
+    // market.close() 이후 직접 호출 모두 Fail-Closed 예외
+    await assert.rejects(
+      () => market1.syncMastersAtomic('sync-after-close'),
+      (err: unknown) => err instanceof MarketDataClosedError && err.code === 'MARKET_DATA_CLOSED',
+    );
+    assert.throws(
+      () => market1.refreshMaster(),
+      (err: unknown) => err instanceof MarketDataClosedError && err.code === 'MARKET_DATA_CLOSED',
+    );
+    assert.throws(
+      () =>
+        market1.start({
+          id: '00000000-0000-4000-8000-000000000348',
+          code: '069500',
+          from: '20261120',
+          to: '20261126',
+          adjustment: 'raw',
+        }),
+      (err: unknown) => err instanceof MarketDataClosedError && err.code === 'MARKET_DATA_CLOSED',
+    );
+    await assert.rejects(
+      () => market1.step(dailyRun.id),
+      (err: unknown) => err instanceof MarketDataClosedError && err.code === 'MARKET_DATA_CLOSED',
+    );
+
+    // sync.close() 없이 market.close()만 된 상태에서 includeMaster: true 실행 시 masterRefreshed=true 오기록 금지
+    const started = sync1.start({ trigger: 'manual', targetDate: '20261126', includeMaster: true });
+    assert.equal(started.code, 202);
+    await sync1.waitForIdle();
+    const latestRun = store1.syncRuns(1, true)[0];
+    assert.ok(latestRun);
+    assert.equal(latestRun.masterRefreshed, false, '닫힌 MarketData에서 masterRefreshed=true가 오기록되면 안 됩니다');
+    assert.equal(latestRun.status, 'failed');
+    assert.equal(latestRun.reasonCode, 'MARKET_DATA_CLOSED');
+  } finally {
+    store1.close();
+  }
+
+  // 2) HTTP 라우트: shutdownGracefully(market.close()) 이후 503 Service Unavailable + Cache-Control: no-store + 내부 스택 미노출
+  const store2 = new Store(':memory:');
+  const kis2 = new KisClient({ key: '', secret: '', account: '', product: '' });
+  const { server, port, close } = await startTestServer(store2, kis2);
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    await server.shutdownGracefully(500);
+
+    const endpoints: Array<{ path: string; body: Record<string, unknown> }> = [
+      { path: '/api/data/master/refresh', body: {} },
+      {
+        path: '/api/data/daily',
+        body: {
+          id: '00000000-0000-4000-8000-000000000349',
+          code: '069500',
+          from: '20261120',
+          to: '20261126',
+          adjustment: 'raw',
+        },
+      },
+      {
+        path: '/api/data/daily/step',
+        body: { id: '00000000-0000-4000-8000-000000000349' },
+      },
+    ];
+
+    for (const ep of endpoints) {
+      const res = await fetch(`${baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
+        body: JSON.stringify(ep.body),
+      });
+      const text = await res.text();
+      assert.equal(res.status, 503, ep.path);
+      assert.equal(res.headers.get('cache-control'), 'no-store', ep.path);
+      assert.equal(res.headers.get('content-security-policy'), "default-src 'none'; frame-ancestors 'none'", ep.path);
+      const payload = JSON.parse(text) as { code?: string; error?: string };
+      assert.equal(payload.code, 'MARKET_DATA_CLOSED', ep.path);
+      assert.ok(!text.includes('MarketDataClosedError'), ep.path);
+      assert.ok(!text.includes('server/market-data.ts'), ep.path);
+    }
+  } finally {
+    await close();
+    store2.close();
+  }
 });
 
 // ============================================================================
@@ -818,6 +1062,94 @@ test('3-b. extractZipEntry는 CRC 불일치·Zip Bomb·Zip Slip·심볼릭 링�
   );
 });
 
+test('3-c. extractZipEntry는 deflate 후행 비검증 바이트·Darwin 특수 파일·무슬래시 UNIX_MODE_DIR·CD bit 13 암호화를 Fail-Closed로 거부한다', () => {
+  const payload = Buffer.from('KRX master deflate payload '.repeat(12), 'utf8');
+  const cleanDeflate = deflateRawSync(payload);
+
+  // 대조군: 쓰레기 없는 정상 deflate는 통과한다.
+  const cleanZip = buildZipArchive([{ name: 'kospi_code.mst', data: payload, method: 8 }]);
+  assert.deepEqual(extractZipEntry(cleanZip, 'kospi_code.mst'), payload);
+
+  // [m1] 정상 deflate 데이터 뒤에 1~16바이트 쓰레기를 붙이고 CD/LFH compressedSize를 조작한 ZIP 거부
+  for (const trailingBytes of [Buffer.from([0xaa]), Buffer.from([0x00]), Buffer.alloc(16, 0x55)]) {
+    const pollutedDeflate = Buffer.concat([cleanDeflate, trailingBytes]);
+    const trailingGarbageZip = buildZipArchive([
+      {
+        name: 'kospi_code.mst',
+        data: payload,
+        method: 8,
+        overrideCompressedData: pollutedDeflate,
+        overrideCompSize: pollutedDeflate.length,
+      },
+    ]);
+    assert.throws(
+      () => extractZipEntry(trailingGarbageZip, 'kospi_code.mst'),
+      (err: unknown) => err instanceof ZipExtractError && err.code === 'DECOMPRESS_FAILED',
+      `후행 ${trailingBytes.length}바이트 쓰레기가 거부되어야 합니다`,
+    );
+  }
+
+  // [Nit] Darwin(hostOs=19) 일반 파일은 허용하되 특수 파일 모드(FIFO 0o010644)는 거부
+  const darwinRegularZip = buildZipArchive([
+    {
+      name: 'kospi_code.mst',
+      data: payload,
+      method: 0,
+      versionMadeBy: (19 << 8) | 20,
+      externalFileAttributes: 0o100644 << 16,
+    },
+  ]);
+  assert.deepEqual(extractZipEntry(darwinRegularZip, 'kospi_code.mst'), payload);
+
+  const darwinFifoZip = buildZipArchive([
+    {
+      name: 'kospi_code.mst',
+      data: payload,
+      method: 0,
+      versionMadeBy: (19 << 8) | 20,
+      externalFileAttributes: 0o010644 << 16,
+    },
+  ]);
+  assert.throws(
+    () => extractZipEntry(darwinFifoZip, 'kospi_code.mst'),
+    (err: unknown) => err instanceof ZipExtractError && err.code === 'UNSUPPORTED_FILE_TYPE',
+  );
+
+  // [Nit] 무슬래시 UNIX_MODE_DIR(0o040755) 거부 (슬래시 포함 정상 디렉터리 엔트리는 허용)
+  const slashDirZip = buildZipArchive([
+    {
+      name: 'subdir/',
+      data: Buffer.alloc(0),
+      method: 0,
+      externalFileAttributes: 0o040755 << 16,
+    },
+    { name: 'kospi_code.mst', data: payload, method: 0 },
+  ]);
+  assert.deepEqual(extractZipEntry(slashDirZip, 'kospi_code.mst'), payload);
+
+  const noSlashDirZip = buildZipArchive([
+    {
+      name: 'kospi_code.mst',
+      data: payload,
+      method: 0,
+      externalFileAttributes: 0o040755 << 16,
+    },
+  ]);
+  assert.throws(
+    () => extractZipEntry(noSlashDirZip, 'kospi_code.mst'),
+    (err: unknown) => err instanceof ZipExtractError && err.code === 'UNSUPPORTED_FILE_TYPE',
+  );
+
+  // [Nit] CD bit 13 (0x2000, strong/CD encryption) 거부
+  const cdEncryptedZip = buildZipArchive([
+    { name: 'kospi_code.mst', data: payload, method: 0, flags: 0x2000 },
+  ]);
+  assert.throws(
+    () => extractZipEntry(cdEncryptedZip, 'kospi_code.mst'),
+    (err: unknown) => err instanceof ZipExtractError && err.code === 'ENCRYPTED_ENTRY',
+  );
+});
+
 // ============================================================================
 // 4. 정적 MIME 맵 확장(.png/.ico/.woff2/.json 등), .map 미노출, CSP 헤더
 // ============================================================================
@@ -858,6 +1190,8 @@ test('4. 정적 서빙 MIME 맵 확장·.map 404 차단·CSP 헤더(SPA/project-
       await writeFile(join('dist', rel), body);
     }
     await writeFile('dist/assets/bundle.js.map', '{"version":3,"sources":["secret.ts"]}');
+    await writeFile('dist/assets/bundle.js.MAP', '{"version":3,"sources":["secret-upper.ts"]}');
+    await writeFile('dist/assets/.map', '{"version":3,"sources":["secret-dotfile.ts"]}');
 
     // MIME 타입 및 기본 정적 CSP 검증
     for (const [rel, body, expectedMime] of mimeFixtures) {
@@ -904,15 +1238,43 @@ test('4. 정적 서빙 MIME 맵 확장·.map 404 차단·CSP 헤더(SPA/project-
     assert.ok(!mapScriptDirective.includes("'unsafe-inline'"));
     assert.ok(!mapScriptDirective.includes("'unsafe-eval'"));
 
-    // 소스맵(.map) 파일은 디스크에 존재하더라도 404로 미노출
-    const mapFileRes = await rawHttpGet(address.port, '/assets/bundle.js.map', 'GET');
-    assert.equal(mapFileRes.status, 404);
-    assert.ok(!mapFileRes.body.includes('secret.ts'));
+    // 소스맵(.map) 파일(소문자·대문자·확장자 없는 도트파일·퍼센트 인코딩·HEAD)은 디스크에 존재하더라도 404로 미노출
+    for (const [mapPath, method] of [
+      ['/assets/bundle.js.map', 'GET'],
+      ['/assets/bundle.js.map', 'HEAD'],
+      ['/assets/bundle.js.MAP', 'GET'],
+      ['/assets/.map', 'GET'],
+      ['/assets/.map', 'HEAD'],
+      ['/assets/bundle.js.%6dap', 'GET'],
+      ['/assets/%2emap', 'GET'],
+    ] as const) {
+      const mapFileRes = await rawHttpGet(address.port, mapPath, method);
+      assert.equal(mapFileRes.status, 404, `${method} ${mapPath}`);
+      if (method === 'HEAD') {
+        assert.equal(mapFileRes.body, '', `${method} ${mapPath}`);
+      }
+      assert.ok(!mapFileRes.body.includes('secret'), `${method} ${mapPath}`);
+    }
 
-    // API JSON 응답 최소 CSP 검증
+    // API JSON 응답 최소 CSP 검증 (/api/state 및 server/research/routes.ts 무수정 직교 /api/research* 포함)
     const apiRes = await rawHttpGet(address.port, '/api/state', 'GET');
     assert.equal(apiRes.status, 200);
     assert.equal(apiRes.headers['content-security-policy'], "default-src 'none'; frame-ancestors 'none'");
+
+    const researchDatasetsRes = await rawHttpGet(address.port, '/api/research/datasets', 'GET');
+    assert.equal(researchDatasetsRes.status, 200);
+    assert.equal(
+      researchDatasetsRes.headers['content-security-policy'],
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+    assert.equal(researchDatasetsRes.headers['x-content-type-options'], 'nosniff');
+
+    const researchMissingRes = await rawHttpGet(address.port, '/api/research/nonexistent-csp-probe', 'GET');
+    assert.equal(researchMissingRes.status, 404);
+    assert.equal(
+      researchMissingRes.headers['content-security-policy'],
+      "default-src 'none'; frame-ancestors 'none'",
+    );
   } finally {
     server.closeAllConnections();
     server.close();

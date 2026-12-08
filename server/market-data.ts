@@ -17,6 +17,17 @@ export { configuredExchangeNotice } from './kis.ts';
 
 const endpoint = '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice';
 
+/**
+ * `MarketData.close()` 또는 `Store` 종료 이후 시세 수집·저장 호출을 Fail-Closed로 거부할 때 던지는 예외.
+ */
+export class MarketDataClosedError extends Error {
+  readonly code = 'MARKET_DATA_CLOSED' as const;
+  constructor(message = '서버가 종료 중이라 시세 수집 작업을 처리할 수 없습니다.') {
+    super(message);
+    this.name = 'MarketDataClosedError';
+  }
+}
+
 export function parseMaster(bytes: Buffer, exchange: Exchange): MasterSnapshot {
   let content: string;
   try { content = new TextDecoder('euc-kr', { fatal: true }).decode(bytes); }
@@ -95,8 +106,13 @@ export class MarketData {
   private canWriteStore(): boolean {
     return !this.closed && this.store.isOpen;
   }
+  private assertWritable(message?: string): void {
+    if (!this.canWriteStore()) {
+      throw new MarketDataClosedError(message);
+    }
+  }
   /**
-   * 서버 종료 시 진행 중인 마스터 다운로드를 중단하고 후속 `Store` 쓰기를 차단한다(멱등).
+   * 서버 종료 시 진행 중인 마스터 다운로드·일봉 조회를 중단하고 후속 `Store` 쓰기를 차단한다(멱등).
    */
   close(): void {
     if (this.closed) return;
@@ -141,30 +157,37 @@ export class MarketData {
   }
   get busy() { return this.stepping || !!this.refreshing; }
   async syncMastersAtomic(syncId?:string) {
-    if (!this.canWriteStore()) return;
+    this.assertWritable('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
     const controller = new AbortController();
     this.activeAborts.add(controller);
     try {
       const snapshots: MasterSnapshot[] = [];
       for (const exchange of ['KOSPI','KOSDAQ'] as const) {
-        if (!this.canWriteStore()) return;
+        this.assertWritable('서버가 종료 중이라 마스터 수집을 중단했습니다.');
         snapshots.push(await downloadMaster(exchange, this.transport, controller.signal));
       }
-      if (!this.canWriteStore()) return;
+      this.assertWritable('서버가 종료 중이라 마스터 저장을 중단했습니다.');
       this.store.saveMasters(snapshots, syncId);
+    } catch (error) {
+      if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
+        throw error instanceof MarketDataClosedError
+          ? error
+          : new MarketDataClosedError('서버가 종료 중이라 마스터 수집을 중단했습니다.');
+      }
+      throw error;
     } finally {
       this.activeAborts.delete(controller);
     }
   }
   refreshMaster() {
-    if (!this.canWriteStore()) throw Error('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
+    this.assertWritable('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
     if (this.syncRunning()) throw Error('장후 시세를 동기화하고 있습니다.');
     if (this.refreshing) return this.refreshing;
     this.refreshing = this.loadMasters().finally(() => { this.refreshing = undefined; });
     return this.refreshing;
   }
   private async loadMasters() {
-    if (!this.canWriteStore()) return { sources: [], instruments: [], removed: [] };
+    this.assertWritable('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
     const previousSources = this.store.masterData().sources;
     const states = (['KOSPI', 'KOSDAQ'] as const).map(exchange => {
       const previous = previousSources.find(row => row.exchange === exchange);
@@ -173,15 +196,19 @@ export class MarketData {
     this.store.saveMasterStates(states);
     try {
       await this.syncMastersAtomic();
-    } catch {
-      if (!this.canWriteStore()) return { sources: [], instruments: [], removed: [] };
+    } catch (error) {
+      if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
+        throw error instanceof MarketDataClosedError
+          ? error
+          : new MarketDataClosedError('서버가 종료 중이라 마스터 수집을 중단했습니다.');
+      }
       this.store.saveMasterStates(states.map(state => ({ ...state, phase: 'error', observedAt: new Date().toISOString(), error: '두 시장의 마스터 수집·검증·저장에 실패해 전체 교체를 보류했습니다. 이전 성공 자료를 보존했습니다. 다시 수집하세요.' })));
     }
-    if (!this.canWriteStore()) return { sources: [], instruments: [], removed: [] };
+    this.assertWritable('서버가 종료 중이라 마스터 수집 결과를 반환할 수 없습니다.');
     return this.store.masterData();
   }
   start(input: unknown, sync?: { triggerSource: 'post_close_sync' | 'manual_sync'; syncRunId: string }) {
-    if (!this.canWriteStore()) throw new Error('서버가 종료 중이라 일봉 수집을 시작할 수 없습니다.');
+    this.assertWritable('서버가 종료 중이라 일봉 수집을 시작할 수 없습니다.');
     const config = dailyInput.parse(input);
     const today = koreaDate();
     if (config.to > today || (config.to === today && !afterCloseBuffer(today, Date.now(), this.noticeFor(today)))) throw new Error('일봉 수집 종료일은 서울 기준 오늘 마감 허용 시각 이후에만 수집할 수 있습니다.');
@@ -202,7 +229,7 @@ export class MarketData {
     source: 'post_close_sync'|'manual_sync';
     calendar: (page: DailyPrice[]) => DailyInput['calendar'];
   }) {
-    if (!this.canWriteStore()) throw new Error('서버가 종료 중이라 일봉 수집을 진행할 수 없습니다.');
+    this.assertWritable('서버가 종료 중이라 일봉 수집을 진행할 수 없습니다.');
     const run = this.store.dailyRun(id);
     if (!run) throw new Error('수집 ID를 찾지 못했습니다.');
     if (this.stepping) throw new Error('다른 일봉 구간을 수집 중입니다. 완료 후 재개하세요.');
@@ -210,10 +237,12 @@ export class MarketData {
     if (run.captureDate !== koreaDate()) throw new Error('수집 날짜가 바뀌었습니다. 수정 기준 혼합을 피하려면 새 ID로 전체 기간을 수집하세요.');
     this.stepping = true;
     const from = run.nextDate, to = [addDays(from, 89), run.to].sort()[0];
+    const controller = new AbortController();
+    this.activeAborts.add(controller);
     try {
       this.store.saveDaily({ ...run, status: { ...run.status, phase: 'loading', error: null } });
-      const page = await this.kis.dailyPage(run, from, to);
-      if (!this.canWriteStore()) return run;
+      const page = await this.kis.dailyPage(run, from, to, controller.signal);
+      this.assertWritable('서버가 종료 중이라 일봉 수집을 중단했습니다.');
       if (run.captureDate !== koreaDate()) throw new KisDataError('contract', '수집 중 서울 날짜가 바뀌었습니다. 새 수집 ID가 필요합니다.');
       const unique = new Map<string, DailyPrice>(); let duplicates = 0;
       for (const row of page) {
@@ -231,13 +260,20 @@ export class MarketData {
       next.quality = quality(next, [...this.store.dailyBars(id).map(bar => bar.date), ...bars.map(bar => bar.date)]);
       const complete = next.coverageComplete && next.quality.state === 'passed';
       next.status = { ...run.status, phase: complete ? 'ready' : 'partial', complete, observedAt: now, lastSuccessAt: complete ? now : null, error: null, pages: run.status.pages + 1 };
-      if (!this.canWriteStore()) return run;
+      this.assertWritable('서버가 종료 중이라 일봉 저장을 중단했습니다.');
       this.store.saveDaily(next, bars, sync && next.calendar ? {syncId:sync.syncId,source:sync.source,hash:createHash('sha256').update(next.calendar.dates.join(',')).digest('hex')} : undefined); return next;
     } catch (error) {
-      if (!this.canWriteStore()) return run;
+      if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
+        throw error instanceof MarketDataClosedError
+          ? error
+          : new MarketDataClosedError('서버가 종료 중이라 일봉 수집을 중단했습니다.');
+      }
       const message = error instanceof KisDataError ? `${error.message} ${error.kind === 'contract' ? '원천 데이터·수집 날짜를 확인하세요. 반복 재개로 품질 오류를 해소하지 않습니다.' : '연결·인증·제한 상태를 확인한 뒤 마지막 저장 구간부터 재개하세요.'}` : '일봉 저장에 실패했습니다. 저장소 상태를 확인한 뒤 재개하세요.';
       const failed: DailyRun = { ...run, status: { ...run.status, phase: run.status.pages ? 'partial' : 'error', complete: false, observedAt: new Date().toISOString(), error: message } };
       this.store.saveDaily(failed); return failed;
-    } finally { this.stepping = false; }
+    } finally {
+      this.activeAborts.delete(controller);
+      this.stepping = false;
+    }
   }
 }

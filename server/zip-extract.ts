@@ -14,6 +14,11 @@ const LFH_FIXED_BYTES = 30;
 const FLAG_ENCRYPTED = 0x0001;
 const FLAG_DATA_DESCRIPTOR = 0x0008;
 const FLAG_STRONG_ENCRYPTED = 0x0040;
+const FLAG_CD_ENCRYPTED = 0x2000;
+const FLAG_ANY_ENCRYPTION = FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTED | FLAG_CD_ENCRYPTED;
+
+const HOST_OS_UNIX = 3;
+const HOST_OS_DARWIN = 19;
 
 const EXTRA_ID_ZIP64 = 0x0001;
 const EXTRA_ID_STRONG_ENCRYPTION = 0x0017;
@@ -360,7 +365,7 @@ export function extractZipEntry(
     if (diskNumberStart !== 0) {
       throw new ZipExtractError('MULTI_DISK_UNSUPPORTED', '멀티디스크 ZIP 엔트리는 지원하지 않습니다.');
     }
-    if ((generalPurposeBitFlag & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTED)) !== 0) {
+    if ((generalPurposeBitFlag & FLAG_ANY_ENCRYPTION) !== 0) {
       throw new ZipExtractError('ENCRYPTED_ENTRY', '암호화된 ZIP 엔트리는 지원하지 않습니다.');
     }
     if (compressionMethod !== METHOD_STORED && compressionMethod !== METHOD_DEFLATE) {
@@ -371,13 +376,14 @@ export function extractZipEntry(
     }
 
     const hostOs = versionMadeBy >> 8;
+    const isUnixLikeHost = hostOs === HOST_OS_UNIX || hostOs === HOST_OS_DARWIN;
     const unixMode = (externalFileAttributes >>> 16) & 0xffff;
     const unixType = unixMode & UNIX_MODE_TYPE_MASK;
     if (unixType === UNIX_MODE_SYMLINK) {
       throw new ZipExtractError('SYMLINK_FORBIDDEN', '심볼릭 링크 ZIP 엔트리는 허용되지 않습니다.');
     }
     if (
-      hostOs === 3 &&
+      isUnixLikeHost &&
       unixType !== 0 &&
       unixType !== UNIX_MODE_REGULAR &&
       unixType !== UNIX_MODE_DIR
@@ -394,6 +400,9 @@ export function extractZipEntry(
       throw new ZipExtractError('UNSAFE_ENTRY_NAME', 'ZIP 엔트리 이름의 UTF-8 인코딩이 올바르지 않습니다.');
     }
     validateEntryName(name, true);
+    if (isUnixLikeHost && unixType === UNIX_MODE_DIR && !name.endsWith('/')) {
+      throw new ZipExtractError('UNSUPPORTED_FILE_TYPE', '디렉터리 모드의 ZIP 엔트리 이름이 슬래시(/)로 끝나지 않습니다.');
+    }
 
     if (seenNames.has(name)) {
       throw new ZipExtractError('DUPLICATE_ENTRY', `중복된 ZIP 엔트리 이름이 감지되었습니다: ${name}`);
@@ -465,7 +474,7 @@ export function extractZipEntry(
   const lfhNameLen = archive.readUInt16LE(lfhOffset + 26);
   const lfhExtraLen = archive.readUInt16LE(lfhOffset + 28);
 
-  if ((lfhFlags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTED)) !== 0) {
+  if ((lfhFlags & FLAG_ANY_ENCRYPTION) !== 0) {
     throw new ZipExtractError('ENCRYPTED_ENTRY', 'Local File Header에 암호화 플래그가 설정되어 있습니다.');
   }
   if (lfhMethod !== targetEntry.compressionMethod) {
@@ -526,8 +535,12 @@ export function extractZipEntry(
   } else {
     // Node `inflateRawSync`의 `maxOutputLength`는 1 이상 정수만 허용하므로 0바이트 엔트리에는 1을 상한으로 둔다.
     const outputCap = Math.max(1, Math.min(maxEntryBytes, targetEntry.uncompressedSize));
+    let inflated: { buffer: Buffer; engine: { bytesWritten: number } };
     try {
-      output = inflateRawSync(compressed, { maxOutputLength: outputCap });
+      inflated = inflateRawSync(compressed, {
+        maxOutputLength: outputCap,
+        info: true,
+      }) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'ERR_BUFFER_TOO_LARGE') {
         throw new ZipExtractError(
@@ -537,6 +550,17 @@ export function extractZipEntry(
       }
       throw new ZipExtractError('DECOMPRESS_FAILED', 'ZIP deflate 스트림 해제에 실패했습니다.');
     }
+    if (
+      !Buffer.isBuffer(inflated.buffer) ||
+      typeof inflated.engine?.bytesWritten !== 'number' ||
+      inflated.engine.bytesWritten !== compressed.length
+    ) {
+      throw new ZipExtractError(
+        'DECOMPRESS_FAILED',
+        'ZIP deflate 스트림 종료 이후 후행 미소비 바이트가 감지되었습니다.',
+      );
+    }
+    output = inflated.buffer;
   }
 
   if (output.length !== targetEntry.uncompressedSize || output.length > maxEntryBytes) {
