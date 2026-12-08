@@ -5,7 +5,8 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import './Risk.css';
 import './Journal.css';
 import { BookOpen, Check, Copy, Download, Square } from 'lucide-react';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
+import { buildRiskMorningFetchKey } from '../lib/risk-morning-key';
 import { Badge, Empty, Panel } from '../components/ui';
 import { equity, won, type Event as WorkspaceEvent, type Journal as JournalEntry } from '../../shared/model';
 
@@ -123,7 +124,8 @@ function classifyRiskEvent(title: string): Exclude<RiskEventFilter, 'all'> {
 }
 
 export function Risk() {
-  const { state, status, server, serverNow, act, busy, available, connection, paperRisk } = useWorkbench();
+  const { state, status, server, act, busy, available, connection, paperRisk } = useWorkbench();
+  const serverNow = useServerNow();
   const [params, setParams] = useSearchParams();
   const demo = params.get('env') !== 'kis';
   const [helpOpen, setHelpOpen] = useState(false);
@@ -136,9 +138,22 @@ export function Risk() {
   const [eventFilter, setEventFilter] = useState<RiskEventFilter>('all');
   const [morningStatus, setMorningStatus] = useState<RiskMorningStatus>('idle');
   const [morningData, setMorningData] = useState<RiskMorningPayload | null>(null);
+  const morningRequestSeqRef = useRef(0);
+  const currentSeoulDay = riskSeoulDay(serverNow, paperRisk?.day);
+  const morningFetchKey = buildRiskMorningFetchKey({
+    demo,
+    available,
+    serverInstanceId: server?.instanceId,
+    paperRiskDay: paperRisk?.day,
+    currentSeoulDay,
+    connectionObservedAt: connection.status.observedAt,
+    stateRevision: state.revision,
+    eventsLength: state.events.length,
+  });
 
   useEffect(() => {
-    if (demo || !available) {
+    const reqSeq = ++morningRequestSeqRef.current;
+    if (morningFetchKey === null) {
       setMorningStatus('idle');
       setMorningData(null);
       return;
@@ -207,19 +222,21 @@ export function Risk() {
         } satisfies RiskMorningPayload;
       })
       .then(parsed => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && reqSeq === morningRequestSeqRef.current) {
           setMorningData(parsed);
           setMorningStatus('loaded');
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && reqSeq === morningRequestSeqRef.current) {
           setMorningData(null);
           setMorningStatus('error');
         }
       });
-    return () => controller.abort();
-  }, [demo, available, server?.instanceId, paperRisk?.day, status.observedAt, connection.status.observedAt, state.events.length]);
+    return () => {
+      controller.abort();
+    };
+  }, [morningFetchKey]);
 
   function closeHelp() {
     setHelpOpen(false);
@@ -258,7 +275,6 @@ export function Risk() {
   const baseline = demo ? state.startingEquity : paperRisk?.baselineEquity;
   const currentEquity = demo ? equity(state) : connection.balance?.totalEquity;
   const loss = baseline != null && currentEquity != null ? Math.max(0, baseline - currentEquity) : null;
-  const currentSeoulDay = riskSeoulDay(serverNow, paperRisk?.day);
   const morningReport = morningStatus === 'loaded' ? morningData?.report ?? null : null;
   const morningRun = morningStatus === 'loaded' ? morningData?.run ?? null : null;
   const morningActive = !demo
@@ -1099,7 +1115,8 @@ function downloadJournalFile(filename: string, content: string, mimeType: string
 }
 
 export function Journal() {
-  const { state, server, serverNow, status, connection, act, refresh, available, busy } = useWorkbench();
+  const { state, server, status, connection, act, refresh, available, busy } = useWorkbench();
+  const serverNow = useServerNow();
   const { key: visit } = useLocation();
   const helpPanelId = useId();
   const [helpOpen, setHelpOpen] = useState(false);

@@ -18,7 +18,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Panel, confirmedAt } from '../components/ui';
 import {
   GUIDE_MUTUAL_EXCLUSION_MODES,
@@ -60,7 +60,8 @@ const TONE_SVG_COLORS: Record<GuideTone, { stroke: string; fill: string; pillBg:
  * - 실행·토글·주문·긴급정지 버튼을 두지 않으며 모든 조치 동선은 기존 화면 `<Link>`로만 안내한다.
  */
 export function Guide() {
-  const { state, status, connection, paperRisk, realtime, available, serverNow } = useWorkbench();
+  const { state, status, connection, paperRisk, realtime, available } = useWorkbench();
+  const serverNow = useServerNow();
 
   const [selectedStep, setSelectedStep] = useState<number>(1);
   const [troubleshootCategory, setTroubleshootCategory] = useState<GuideTroubleshootCategory>('all');

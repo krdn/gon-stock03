@@ -3,7 +3,7 @@ import { MorningPortfolio } from '../components/MorningPortfolio';
 import { PortfolioHelpPanel } from '../components/PortfolioHelpPanel';
 import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, RefreshCw } from 'lucide-react';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Badge, Empty, Panel, Stat, confirmedAt, phaseLabels } from '../components/ui';
 import { calcDemoFee } from '../../shared/contracts';
 import { equity, won } from '../../shared/model';
@@ -52,7 +52,8 @@ function compareNullable(a: number | null, b: number | null, dir: 'desc' | 'asc'
 }
 
 export function Portfolio() {
-  const { state, status, connection, paperRisk, act, busy, available, serverNow } = useWorkbench();
+  const { state, status, connection, paperRisk, act, busy, available } = useWorkbench();
+  const serverNow = useServerNow();
   const [params, setParams] = useSearchParams();
   const kis = params.get('environment') !== 'demo';
   const [helpOpen, setHelpOpen] = useState(false);

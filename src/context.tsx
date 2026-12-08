@@ -1,5 +1,13 @@
 import { createContext, useContext } from 'react';
 import type { State, DataStatus, ConnectionState, PaperRiskSnapshot } from '../shared/model';
+export {
+  ClockContext,
+  ClockProvider,
+  UNTRUSTED_CLOCK_SOURCE,
+  computeServerNow,
+  useServerNow,
+  type ClockSource,
+} from './context/ClockContext';
 
 /** DEMO 주문 변경 작업(정정·취소)의 영속 피드백(화면 전환·재마운트 후에도 유지). */
 export interface DemoOrderFeedback {
@@ -33,7 +41,6 @@ export interface ActJsonResult {
 }
 
 export interface Workbench {
-  serverNow: number;
   server?: { instanceId: string; startedAt: string };
   realtime?: import('../shared/realtime').RealtimeStatus;
   state: State;

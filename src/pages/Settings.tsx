@@ -17,7 +17,7 @@ import {
 import './Settings.css';
 import { SettingsHelpPanel } from '../components/SettingsHelpPanel';
 import { Badge, Panel } from '../components/ui';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import { won, type ConnectionFailure, type ConnectionState, type Event as WorkspaceEvent } from '../../shared/model';
 import { portfolioValue } from '../../shared/portfolio';
@@ -309,7 +309,8 @@ function summarizeConnectionStatus(
  * 최근 KIS 연결 이력 타임라인·비밀값 0바이트 로컬 진단 백업을 단일 `GET /api/state` 원천으로 제공한다.
  */
 export function Settings() {
-  const { state, act, busy, available, connection, realtime, paperRisk, refresh, server, serverNow, status } = useWorkbench();
+  const { state, act, busy, available, connection, realtime, paperRisk, refresh, server, status } = useWorkbench();
+  const serverNow = useServerNow();
   const location = useLocation();
   const [params, setParams] = useSearchParams();
   const showGuide = params.get('guide') === 'setup';
