@@ -450,7 +450,11 @@ export function MorningPortfolio({ hideEmpty = false }: { hideEmpty?: boolean })
                 <SourceLink url={i.url} label={i.name} /> ·{' '}
                 {i.latest === null || i.previous === null
                   ? '최근 관측 미확인'
-                  : i.date + ' 기준 ' + i.previous + ' → ' + i.latest}
+                  : `${i.date} 기준 ${i.previous} → ${i.latest}${
+                      i.stale
+                        ? ` · 지연 관측(${typeof i.ageDays === 'number' ? `${i.ageDays}일 경과` : '기준 초과'})`
+                        : ''
+                    }`}
               </p>
             ))}
             <p>

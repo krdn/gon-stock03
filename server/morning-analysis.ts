@@ -18,6 +18,7 @@ const publishers = new Set([
   'www.ecb.europa.eu',
   'www.bok.or.kr',
   'nvidianews.nvidia.com',
+  'blogs.nvidia.com',
   'news.samsung.com',
 ]);
 const schema = z
@@ -147,7 +148,15 @@ export async function collectPublicDocuments(
     }
     const institution = sourceInstitutionId(item);
     const canonical = canonicalSourceUrl(item.url);
-    if (url.protocol === 'https:' && publishers.has(url.hostname) && !selected.has(institution) && !seenUrls.has(canonical)) {
+    if (
+      url.protocol === 'https:' &&
+      url.port === '' &&
+      url.username === '' &&
+      url.password === '' &&
+      publishers.has(url.hostname) &&
+      !selected.has(institution) &&
+      !seenUrls.has(canonical)
+    ) {
       selected.set(institution, item);
       seenUrls.add(canonical);
     }

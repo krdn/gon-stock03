@@ -538,3 +538,41 @@ test('canClose가 true이면 수동 마감 후 경고가 해제되고 390px 모�
     true,
   );
 });
+
+test('거시 지표 지연 관측(stale)은 최근 값과 경과 일수를 구분해 표시한다', async ({ page }) => {
+  const report = closeWarningFixture({
+    id: 'fixture-stale-indicator',
+    day: '2026-12-08',
+    approvedAt: null,
+    indicators: [
+      {
+        id: 'SP500',
+        name: '미국 S&P 500 지수',
+        url: 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=SP500',
+        date: '2026-12-07',
+        latest: 6012.5,
+        previous: 6050.25,
+        stale: false,
+        ageDays: 1.3,
+      },
+      {
+        id: 'DEXKOUS',
+        name: '달러당 원화 환율',
+        url: 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXKOUS',
+        date: '2026-11-23',
+        latest: 1405.2,
+        previous: 1398.4,
+        stale: true,
+        ageDays: 15.3,
+        staleReason: '최신 공식 관측일(2026-11-23)이 15.3일 경과해 신선 기준(10일)을 초과했습니다.',
+      },
+    ],
+  });
+  await page.route('**/api/morning', (route) =>
+    route.fulfill({ json: { report, signals: [] } }),
+  );
+  await page.goto('/portfolio');
+  await page.getByText('근거와 종목별 매매 조건 보기').click();
+  await expect(page.getByText('2026-12-07 기준 6050.25 → 6012.5')).toBeVisible();
+  await expect(page.getByText('2026-11-23 기준 1398.4 → 1405.2 · 지연 관측(15.3일 경과)')).toBeVisible();
+});

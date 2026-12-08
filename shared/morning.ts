@@ -4,8 +4,24 @@ export interface MorningItem {
   title: string;
   url: string;
   publishedAt: string;
+  /** 피드 타임존 오표기(+0000/GMT/UTC) 보정 전 원시 발행 시각(ISO-8601). 보정 미적용 시 생략. */
+  rawPublishedAt?: string;
   /** OpenDART 등 구조화 공시 원천에서 검증된 6자리 종목코드(`/^\d{6}$/`). */
   stockCode?: string;
+}
+export interface MorningIndicator {
+  id: string;
+  name: string;
+  url: string;
+  date: string | null;
+  latest: number | null;
+  previous: number | null;
+  /** 최신 공식 관측일이 신선 기준(10일)을 초과한 지연 관측인지 여부. */
+  stale?: boolean;
+  /** 수집 시각 기준 최신 관측일 경과 일수(소수 첫째 자리). 관측 미확인 시 null. */
+  ageDays?: number | null;
+  /** 지연 관측 경고 사유(신선 관측 또는 미확인 시 생략). */
+  staleReason?: string;
 }
 export interface MorningCandidate {
   code: string;
@@ -74,14 +90,7 @@ export interface MorningReport {
   };
   costBps?: { buy: number; sell: number };
   dailyLoss: number;
-  indicators: {
-    id: string;
-    name: string;
-    url: string;
-    date: string | null;
-    latest: number | null;
-    previous: number | null;
-  }[];
+  indicators: MorningIndicator[];
   news: MorningItem[];
   gaps: string[];
   approvalBlocked?: boolean;
