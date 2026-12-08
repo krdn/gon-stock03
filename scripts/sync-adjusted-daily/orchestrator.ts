@@ -542,15 +542,17 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
         series: completeSeriesInput,
       });
       const hasCollectionIncomplete = skippedIncompleteSymbols.length > 0;
-      const hasDataMismatch = !baseCrossCheck.passed;
+      const hasDataMismatch = completeSeriesInput.length > 0 && !baseCrossCheck.passed;
       const failureReason: SyncDailyCrossCheckFailureReason | null =
         hasCollectionIncomplete && hasDataMismatch
           ? 'BOTH'
           : hasCollectionIncomplete
             ? 'COLLECTION_INCOMPLETE'
             : hasDataMismatch
-              ? 'PRICE_OR_DATE_MISMATCH'
-              : null;
+              ? (baseCrossCheck.failureReason ?? 'PRICE_OR_DATE_MISMATCH')
+              : completeSeriesInput.length === 0
+                ? 'EMPTY_SERIES'
+                : null;
       crossCheck = {
         ...baseCrossCheck,
         passed: baseCrossCheck.passed && !hasCollectionIncomplete,
@@ -648,7 +650,9 @@ export async function runSyncAdjustedDaily(opts: SyncDailyCliOptions): Promise<S
           ? 'passed'
           : crossCheck.failureReason === 'COLLECTION_INCOMPLETE'
             ? 'incomplete'
-            : 'mismatch';
+            : crossCheck.failureReason === 'EMPTY_SERIES'
+              ? 'empty'
+              : 'mismatch';
     const crossCheckSuffix =
       crossCheck !== null
         ? `, crossCheck=${crossCheckStateLabel}(checked=${crossCheck.totalCheckedDays}, mismatch=${crossCheck.totalMismatchDays}${crossCheck.skippedIncompleteSymbols.length > 0 ? `, skipped=${crossCheck.skippedIncompleteSymbols.length}` : ''})`
