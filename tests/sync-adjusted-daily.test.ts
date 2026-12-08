@@ -17,6 +17,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -53,11 +54,13 @@ import {
   assertSafeEventsFilePath,
   assertSafeLockPath,
   buildDeterministicUuid,
+  buildExportedCrossCheckPayload,
   checkMidnightSafety,
   computeKernelSocketHash,
   crossCheckDailyBars,
   isJsonMimeContentType,
   isNearKstMidnight,
+  loadIndependentCorporateActionEvents,
   parseAndNormalizeCodes,
   parseSyncAdjustment,
   parseSyncDailyArgs,
@@ -2801,8 +2804,18 @@ test('[PR A-2] crossCheckDailyBars 단위 경계(날짜 누락·supersedesEventI
     (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_CROSS_CHECK_INPUT',
   );
 
-  // 4) scripts/sync-adjusted-daily.ts 전체 AST에서 adjusted / raw 및 raw / adjusted 순환 유도 나눗셈 0건 검증
-  const scriptSource = readFileSync(path.resolve('scripts/sync-adjusted-daily.ts'), 'utf8');
+  // 4) scripts/sync-adjusted-daily.ts 및 scripts/sync-adjusted-daily/*.ts 전체 AST에서 adjusted / raw 및 raw / adjusted 순환 유도 나눗셈 0건 검증
+  const syncModulesDir = path.resolve('scripts/sync-adjusted-daily');
+  const syncTargetFiles = [
+    path.resolve('scripts/sync-adjusted-daily.ts'),
+    ...(existsSync(syncModulesDir)
+      ? readdirSync(syncModulesDir)
+          .filter((name) => name.endsWith('.ts') && !name.endsWith('.d.ts'))
+          .sort()
+          .map((name) => path.join(syncModulesDir, name))
+      : []),
+  ];
+  assert.ok(syncTargetFiles.length >= 2, '분할된 scripts/sync-adjusted-daily/*.ts 모듈이 스캔 대상에 포함되어야 합니다.');
   type AstNode = { type: string; [key: string]: unknown };
   const isNode = (v: unknown): v is AstNode =>
     typeof v === 'object' && v !== null && typeof (v as Record<string, unknown>).type === 'string';
@@ -2830,27 +2843,30 @@ test('[PR A-2] crossCheckDailyBars 단위 경계(날짜 누락·supersedesEventI
   const hasRawPrice = (tokens: readonly string[]): boolean =>
     tokens.some((t) => /(?:^|_)(?:raw)(?:bar|close|open|high|low|price)?$/.test(t) || t.includes('rawclose'));
 
-  const ast = parseAst(scriptSource, { lang: 'ts' }) as unknown as AstNode;
   const circularFindings: string[] = [];
-  walk(ast, (node) => {
-    if (
-      (node.type === 'BinaryExpression' && node.operator === '/') ||
-      (node.type === 'AssignmentExpression' && node.operator === '/=')
-    ) {
-      const leftTokens = collectTokens(node.left);
-      const rightTokens = collectTokens(node.right);
-      // 상대오차 정규화식 Math.abs(expected - actual) / Math.max(1, actual)만 예외(분모에 raw 포함 시 차단)
-      const isNorm =
-        node.type === 'BinaryExpression' &&
-        isNode(node.left) &&
-        node.left.type === 'CallExpression' &&
-        !hasRawPrice(rightTokens);
-      if (isNorm) return;
-      if ((hasAdjPrice(leftTokens) && hasRawPrice(rightTokens)) || (hasRawPrice(leftTokens) && hasAdjPrice(rightTokens))) {
-        circularFindings.push(`순환 유도 나눗셈 탐지: left=[${leftTokens.join(',')}] right=[${rightTokens.join(',')}]`);
+  for (const targetFile of syncTargetFiles) {
+    const scriptSource = readFileSync(targetFile, 'utf8');
+    const ast = parseAst(scriptSource, { lang: 'ts' }) as unknown as AstNode;
+    walk(ast, (node) => {
+      if (
+        (node.type === 'BinaryExpression' && node.operator === '/') ||
+        (node.type === 'AssignmentExpression' && node.operator === '/=')
+      ) {
+        const leftTokens = collectTokens(node.left);
+        const rightTokens = collectTokens(node.right);
+        // 상대오차 정규화식 Math.abs(expected - actual) / Math.max(1, actual)만 예외(분모에 raw 포함 시 차단)
+        const isNorm =
+          node.type === 'BinaryExpression' &&
+          isNode(node.left) &&
+          node.left.type === 'CallExpression' &&
+          !hasRawPrice(rightTokens);
+        if (isNorm) return;
+        if ((hasAdjPrice(leftTokens) && hasRawPrice(rightTokens)) || (hasRawPrice(leftTokens) && hasAdjPrice(rightTokens))) {
+          circularFindings.push(`${path.basename(targetFile)}: 순환 유도 나눗셈 탐지: left=[${leftTokens.join(',')}] right=[${rightTokens.join(',')}]`);
+        }
       }
-    }
-  });
+    });
+  }
   assert.deepEqual(circularFindings, [], `순환 유도 나눗셈이 발견되었습니다: ${circularFindings.join('; ')}`);
 });
 
@@ -3094,6 +3110,636 @@ test('[PR A-2] 표준 5종목 4년 --adjustment raw COMPLETED(promotionReady=fal
       (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_EVENTS_FILE' && err.exitCode === 2,
     );
     assert.equal(httpCalls, 0, '손상된 --events-file은 서버 요청 전 Fail-Closed 거부되어야 합니다.');
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[이슈 #370 M-1] --events-file 허용 키 화이트리스트(오타·__proto__·constructor·prototype 차단) 및 exDate KRX 공식 거래일 검증(주말·휴장일·2028+ Fail-Closed)을 수행한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-m1-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const baseEvent = {
+      code: '005930',
+      eventType: 'split',
+      announceDate: '2025-05-20',
+      exDate: '2025-06-02', // 2025-06-02 월요일 (공식 KRX 개장일)
+      ratioNum: 1,
+      ratioDen: 2,
+      sourceKind: 'dart',
+      sourceUrl: 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250520000100',
+      sourceDocSha256: 'a'.repeat(64),
+    };
+
+    // 1) import-corporate-actions.ts 호환 최상위 키(status, coverage, ruleVersion, events)는 정상 통과
+    const validPath = path.join(tmp, '.local', 'valid-compat.json');
+    writeFileSync(
+      validPath,
+      JSON.stringify({
+        status: 'draft',
+        ruleVersion: 'krx-ca-asof-v1',
+        coverage: { symbols: [{ code: '005930', fromDate: '2025-01-02', toDate: '2025-12-30' }] },
+        events: [baseEvent],
+      }),
+      'utf8',
+    );
+    const loaded = await loadIndependentCorporateActionEvents(validPath);
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0]?.exDate, '2025-06-02');
+
+    // 2) 최상위 미허용 키 및 프로토타입 오염 키 차단
+    const badRootPayloads: Array<{ name: string; raw: string }> = [
+      {
+        name: 'unknownRootField',
+        raw: JSON.stringify({ unknownRootField: true, events: [baseEvent] }),
+      },
+      {
+        name: 'root __proto__',
+        raw: `{"__proto__":{"polluted":true},"events":[${JSON.stringify(baseEvent)}]}`,
+      },
+      {
+        name: 'root constructor',
+        raw: `{"constructor":{"polluted":true},"events":[${JSON.stringify(baseEvent)}]}`,
+      },
+      {
+        name: 'root prototype',
+        raw: `{"prototype":{},"events":[${JSON.stringify(baseEvent)}]}`,
+      },
+    ];
+    for (const tc of badRootPayloads) {
+      const p = path.join(tmp, '.local', `bad-root-${tc.name.replace(/\W+/g, '_')}.json`);
+      writeFileSync(p, tc.raw, 'utf8');
+      await assert.rejects(
+        () => loadIndependentCorporateActionEvents(p),
+        (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_EVENTS_FILE' && err.exitCode === 2,
+        `${tc.name} 차단이 누락되었습니다.`,
+      );
+    }
+
+    // 3) 이벤트 객체 오타 키(supersedeEventId) 및 __proto__/constructor/prototype 차단
+    const badEventPayloads: Array<{ name: string; raw: string }> = [
+      {
+        name: 'typo supersedeEventId',
+        raw: JSON.stringify({ events: [{ ...baseEvent, supersedeEventId: 'ca-prev' }] }),
+      },
+      {
+        name: 'event __proto__',
+        raw: `{"events":[{${JSON.stringify(baseEvent).slice(1, -1)},"__proto__":{"x":1}}]}`,
+      },
+      {
+        name: 'event constructor',
+        raw: `{"events":[{${JSON.stringify(baseEvent).slice(1, -1)},"constructor":{}}]}`,
+      },
+      {
+        name: 'event prototype',
+        raw: `{"events":[{${JSON.stringify(baseEvent).slice(1, -1)},"prototype":{}}]}`,
+      },
+    ];
+    for (const tc of badEventPayloads) {
+      const p = path.join(tmp, '.local', `bad-ev-${tc.name.replace(/\W+/g, '_')}.json`);
+      writeFileSync(p, tc.raw, 'utf8');
+      await assert.rejects(
+        () => loadIndependentCorporateActionEvents(p),
+        (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_EVENTS_FILE' && err.exitCode === 2,
+        `${tc.name} 차단이 누락되었습니다.`,
+      );
+    }
+
+    // 4) exDate KRX 공식 거래일 검증: 주말 · KRX 공식 휴장일 · 2028+ 및 2021 미커버 연도 차단
+    const badExDates: Array<{ label: string; announceDate: string; exDate: string; msgRe: RegExp }> = [
+      { label: '주말(토요일)', announceDate: '2025-05-20', exDate: '2025-06-07', msgRe: /주말/ },
+      { label: 'KRX 현충일 휴장일', announceDate: '2025-05-20', exDate: '2025-06-06', msgRe: /휴장일/ },
+      { label: 'KRX 21대 대선 임시공휴일', announceDate: '2025-05-20', exDate: '2025-06-03', msgRe: /휴장일/ },
+      { label: '2028+ 미검증 연도 Fail-Closed', announceDate: '2027-12-20', exDate: '2028-01-03', msgRe: /미검증 연도/ },
+      { label: '2021 미커버 과거 연도 Fail-Closed', announceDate: '2021-12-20', exDate: '2021-12-30', msgRe: /미검증 연도/ },
+    ];
+    for (const tc of badExDates) {
+      const p = path.join(tmp, '.local', `bad-ex-${tc.exDate}.json`);
+      writeFileSync(
+        p,
+        JSON.stringify({
+          events: [{ ...baseEvent, announceDate: tc.announceDate, exDate: tc.exDate }],
+        }),
+        'utf8',
+      );
+      await assert.rejects(
+        () => loadIndependentCorporateActionEvents(p),
+        (err: unknown) =>
+          err instanceof SyncDailyCliError &&
+          err.code === 'INVALID_EVENTS_FILE' &&
+          err.exitCode === 2 &&
+          tc.msgRe.test(err.message),
+        `${tc.label}(${tc.exDate}) 차단이 누락되었습니다.`,
+      );
+
+      assert.throws(
+        () =>
+          crossCheckDailyBars({
+            asOf: '2028-12-31',
+            events: [
+              {
+                eventId: `ca-test-${tc.exDate}`,
+                code: '005930',
+                eventType: 'split',
+                announceDate: tc.announceDate,
+                exDate: tc.exDate,
+                ratioNum: 1,
+                ratioDen: 2,
+                sourceKind: 'dart',
+                sourceUrl: baseEvent.sourceUrl,
+                sourceDocSha256: baseEvent.sourceDocSha256,
+                ruleVersion: 'krx-ca-asof-v1',
+              },
+            ],
+            series: [
+              {
+                code: '005930',
+                adjustedBars: [{ date: '20250602', open: 50000, high: 50000, low: 50000, close: 50000, volume: 100 }],
+                rawBars: [{ date: '20250602', open: 50000, high: 50000, low: 50000, close: 50000, volume: 100 }],
+              },
+            ],
+          }),
+        (err: unknown) => err instanceof SyncDailyCliError && err.code === 'INVALID_EVENTS_FILE' && tc.msgRe.test(err.message),
+        `crossCheckDailyBars 직접 호출에서도 ${tc.label}(${tc.exDate})이 차단되어야 합니다.`,
+      );
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[이슈 #370 M-2] 종목코드 스키마 정합화: 일반 일봉(adjusted/raw) 영숫자 6자리 유지 + 기업행위 교차검증 경로(--adjustment both·crossCheckDailyBars·buildExportedCrossCheckPayload) 숫자 6자리(/^\d{6}$/) 강제', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-m2-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+
+    // 1) 일반 일봉 수집(adjusted / raw)에서는 shared/market-data.ts 계약과 동일하게 영숫자 6자리(예: 신종 우선주 00593K) 허용
+    assert.deepEqual(parseAndNormalizeCodes('00593K'), ['069500', '00593K']);
+    const adjAlphaOpts = parseSyncDailyArgs(
+      ['--adjustment', 'adjusted', '--codes', '00593K', '--allow-short', '--from', '20250526', '--to', '20250602'],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    assert.deepEqual(adjAlphaOpts.codes, ['069500', '00593K']);
+    const rawAlphaOpts = parseSyncDailyArgs(
+      ['--adjustment', 'raw', '--codes', '00593K', '--allow-short', '--from', '20250526', '--to', '20250602'],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    assert.deepEqual(rawAlphaOpts.codes, ['069500', '00593K']);
+
+    // 2) --adjustment both(기업행위 교차검증·원장 호환 경로)에서는 영숫자 종목코드 사전 Fail-Closed 거부(exitCode 2)
+    for (const extraArgs of [
+      [],
+      ['--events-file', '.local/events.json'],
+      ['--cross-check-out', '.local/out.json'],
+    ]) {
+      assert.throws(
+        () =>
+          parseSyncDailyArgs(
+            [
+              '--adjustment',
+              'both',
+              '--codes',
+              '069500,00593K',
+              '--allow-short',
+              '--from',
+              '20250526',
+              '--to',
+              '20250602',
+              ...extraArgs,
+            ],
+            { cwd: tmp, now: AFTER_CLOSE_NOW },
+          ),
+        (err: unknown) =>
+          err instanceof SyncDailyCliError && err.code === 'INVALID_CORPORATE_ACTION_CODE' && err.exitCode === 2,
+      );
+    }
+
+    // 3) crossCheckDailyBars · buildExportedCrossCheckPayload 직접 호출에서도 영숫자 종목코드 거부
+    const sampleBar: DailyPrice = { date: '20250602', open: 50000, high: 50000, low: 50000, close: 50000, volume: 100 };
+    assert.throws(
+      () =>
+        crossCheckDailyBars({
+          asOf: '2025-06-02',
+          series: [{ code: '00593K', adjustedBars: [sampleBar], rawBars: [sampleBar] }],
+        }),
+      (err: unknown) =>
+        err instanceof SyncDailyCliError && err.code === 'INVALID_CORPORATE_ACTION_CODE' && err.exitCode === 2,
+    );
+    assert.throws(
+      () =>
+        buildExportedCrossCheckPayload('2025-06-02', 1e-3, [
+          { code: '00593K', adjustedBars: [sampleBar], rawBars: [sampleBar] },
+        ]),
+      (err: unknown) =>
+        err instanceof SyncDailyCliError && err.code === 'INVALID_CORPORATE_ACTION_CODE' && err.exitCode === 2,
+    );
+
+    // 4) 숫자 6자리 종목으로 생성한 payload는 research-store.ts parseStrictCorporateActionImportPayload와 100% 호환
+    const validPayload = buildExportedCrossCheckPayload('2025-06-02', 1e-3, [
+      { code: '005930', adjustedBars: [sampleBar], rawBars: [sampleBar] },
+    ]);
+    const parsedStrict = parseStrictCorporateActionImportPayload({
+      events: [],
+      crossCheck: validPayload,
+    });
+    assert.equal(parsedStrict.crossCheck?.symbols[0]?.code, '005930');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[이슈 #370 M-3] 서버 응답 run.adjustment 누락(undefined) 또는 비정상 값일 때 raw·adjusted 모두 Fail-Closed 차단한다', async () => {
+  const shortFrom = '20250526';
+  const shortTo = '20250602';
+  const expectedDates = krxHistoricalTradingDates(shortFrom, shortTo);
+  let omitAdjustment = true;
+  let invalidAdjustmentValue: unknown = undefined;
+
+  const runs = new Map<string, Record<string, unknown>>();
+  const server = createServer(async (req, res) => {
+    const urlPath = req.url ?? '/';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.end(JSON.stringify({ active: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      res.end(JSON.stringify({ datasets: [] }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const runRecord: Record<string, unknown> = {
+        id,
+        code: String(body.code),
+        from: String(body.from),
+        to: String(body.to),
+        adjustment: body.adjustment === 'raw' ? 'raw' : 'adjusted',
+        calendar: body.calendar,
+        source: 'kis-rest',
+        exchange: 'KRX',
+        endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+        startedAt: AFTER_CLOSE_NOW.toISOString(),
+        captureDate: '20261203',
+        nextDate: null,
+        coverageComplete: true,
+        status: {
+          environment: 'kis-paper',
+          source: 'kis-rest',
+          phase: 'ready',
+          complete: true,
+          staleAfterMs: 86_400_000,
+          observedAt: AFTER_CLOSE_NOW.toISOString(),
+          lastSuccessAt: AFTER_CLOSE_NOW.toISOString(),
+          error: null,
+          pages: 1,
+        },
+        quality: {
+          state: 'passed',
+          missingDates: [],
+          unexpectedDates: [],
+          candidateMissingDates: [],
+          duplicates: 0,
+          emptyWindows: [],
+        },
+      };
+      runs.set(id, runRecord);
+      res.end(JSON.stringify({ run: runRecord }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      const id = urlPath.slice('/api/data/daily/'.length);
+      const baseRun = { ...(runs.get(id) ?? {}) };
+      if (omitAdjustment) {
+        delete baseRun.adjustment;
+      } else if (invalidAdjustmentValue !== undefined) {
+        baseRun.adjustment = invalidAdjustmentValue;
+      }
+      const bars = expectedDates.map((date) => ({
+        date,
+        open: 50000,
+        high: 50500,
+        low: 49500,
+        close: 50000,
+        volume: 1000,
+      }));
+      res.end(JSON.stringify({ run: baseRun, bars }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-m3-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const kisLock = path.join(tmp, '.local', 'kis.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+
+    for (const mode of ['raw', 'adjusted'] as const) {
+      omitAdjustment = true;
+      invalidAdjustmentValue = undefined;
+      const opts = parseSyncDailyArgs(
+        [
+          '--base-url',
+          `http://127.0.0.1:${port}`,
+          '--adjustment',
+          mode,
+          '--allow-short',
+          '--from',
+          shortFrom,
+          '--to',
+          shortTo,
+          '--codes',
+          '069500',
+          '--step-delay-ms',
+          '0',
+          '--kis-lock-path',
+          kisLock,
+          '--autopilot-lock-path',
+          autoLock,
+        ],
+        { cwd: tmp, now: AFTER_CLOSE_NOW },
+      );
+      const report = await runSyncAdjustedDaily(opts);
+      assert.equal(report.status, 'FAILED_REFERENCE_COLLECTION', `${mode} 모드에서 run.adjustment 누락 시 차단되어야 합니다.`);
+      assert.equal(report.exitCode, 1);
+      assert.match(report.errorMessage ?? '', /조정구분\(run\.adjustment\)이 누락/);
+    }
+
+    // 비정상 문자열 값(예: 'weird')도 차단
+    omitAdjustment = false;
+    invalidAdjustmentValue = 'weird';
+    const invalidOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'raw',
+        '--allow-short',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--codes',
+        '069500',
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const invalidReport = await runSyncAdjustedDaily(invalidOpts);
+    assert.equal(invalidReport.status, 'FAILED_REFERENCE_COLLECTION');
+    assert.equal(invalidReport.exitCode, 1);
+    assert.match(invalidReport.errorMessage ?? '', /일치하지 않습니다/);
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[이슈 #370 M-4 + Nit N-1] 부분 수집 실패 시 교차검증 오탐 노트를 수집 실패 사유로 분리 보고하고 TOCTOU SyncDailyCliError(exitCode 2)를 보존한다', async () => {
+  const shortFrom = '20250526';
+  const shortTo = '20250602';
+  const expectedDates = krxHistoricalTradingDates(shortFrom, shortTo);
+  let failSamsungRaw = true;
+  let triggerRefMismatch = false;
+  let poisonOutPathOnAfterDatasets: string | null = null;
+
+  const runs = new Map<string, DailyRun>();
+  const barsByRun = new Map<string, DailyPrice[]>();
+
+  const server = createServer(async (req, res) => {
+    const urlPath = req.url ?? '/';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && urlPath === '/api/data/sync') {
+      res.end(JSON.stringify({ active: null, runs: [] }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/research/datasets') {
+      const completed = [...runs.values()].filter((r) => r.coverageComplete && r.quality.state === 'passed');
+      res.end(
+        JSON.stringify({
+          datasets: [
+            {
+              id: 'observed-daily-local',
+              datasetKind: 'observed_daily_adjusted',
+              available: completed.length > 0,
+              promotable: false,
+              tradingDays: completed.length > 0 ? expectedDates.length : 0,
+              assetCount: new Set(completed.map((r) => r.code)).size,
+              datasetSha: completed.length > 0 ? 'sha-m4' : null,
+              sufficiencyStatus: 'INSUFFICIENT_FOR_PROMOTION',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const code = String(body.code);
+      const adj = body.adjustment === 'raw' ? 'raw' : 'adjusted';
+      const run: DailyRun = {
+        id,
+        code,
+        from: String(body.from),
+        to: String(body.to),
+        adjustment: adj,
+        calendar: body.calendar as DailyRun['calendar'],
+        source: 'kis-rest',
+        exchange: 'KRX',
+        endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+        startedAt: AFTER_CLOSE_NOW.toISOString(),
+        captureDate: '20261203',
+        nextDate: String(body.from),
+        coverageComplete: false,
+        status: {
+          environment: 'kis-paper',
+          source: 'kis-rest',
+          phase: 'partial',
+          complete: false,
+          staleAfterMs: 86_400_000,
+          observedAt: AFTER_CLOSE_NOW.toISOString(),
+          lastSuccessAt: null,
+          error: null,
+          pages: 0,
+        },
+        quality: {
+          state: 'pending',
+          missingDates: [],
+          unexpectedDates: [],
+          candidateMissingDates: [],
+          duplicates: 0,
+          emptyWindows: [],
+        },
+      };
+      runs.set(id, run);
+      res.end(JSON.stringify({ run }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/api/data/daily/step') {
+      const body = await readJsonBody(req);
+      const id = String(body.id);
+      const prev = runs.get(id)!;
+      if (failSamsungRaw && prev.code === '005930' && prev.adjustment === 'raw') {
+        const failedRun: DailyRun = {
+          ...prev,
+          status: { ...prev.status, error: 'KIS 일시 오류(원주가 수집 실패 시뮬레이션)', pages: 1 },
+          quality: { ...prev.quality, state: 'failed' },
+        };
+        runs.set(id, failedRun);
+        res.end(JSON.stringify({ run: failedRun }));
+        return;
+      }
+      const closePrice =
+        triggerRefMismatch && prev.code === '069500' && prev.adjustment === 'raw' ? 80000 : 50000;
+      barsByRun.set(
+        id,
+        expectedDates.map((date) => ({
+          date,
+          open: closePrice,
+          high: closePrice + 500,
+          low: closePrice - 500,
+          close: closePrice,
+          volume: 10000,
+        })),
+      );
+      const done: DailyRun = {
+        ...prev,
+        nextDate: null,
+        coverageComplete: true,
+        status: { ...prev.status, phase: 'ready', complete: true, pages: 1 },
+        quality: { ...prev.quality, state: 'passed' },
+      };
+      runs.set(id, done);
+      if (poisonOutPathOnAfterDatasets && prev.code === '069500' && prev.adjustment === 'raw') {
+        // 수집 도중 출력 경로에 디렉터리를 생성해 TOCTOU 상황을 재현한다.
+        mkdirSync(poisonOutPathOnAfterDatasets, { recursive: true });
+      }
+      res.end(JSON.stringify({ run: done }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/api/data/daily/')) {
+      const id = urlPath.slice('/api/data/daily/'.length);
+      res.end(JSON.stringify({ run: runs.get(id), bars: barsByRun.get(id) ?? [] }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const port = await listenEphemeral(server);
+  const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-m4-'));
+  try {
+    mkdirSync(path.join(tmp, '.local'), { recursive: true });
+    const kisLock = path.join(tmp, '.local', 'kis.lock');
+    const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+    const outPath = path.join(tmp, '.local', 'cc-out.json');
+
+    // 1) M-4 케이스 A: 069500 정상 일치 + 005930 raw 수집 실패 -> COLLECTION_INCOMPLETE 분리, 오탐 노트·미대응 거래일 0건
+    failSamsungRaw = true;
+    triggerRefMismatch = false;
+    const partialOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'both',
+        '--allow-short',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--codes',
+        '069500,005930',
+        '--cross-check-out',
+        '.local/cc-out.json',
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const partialReport = await runSyncAdjustedDaily(partialOpts);
+    assert.equal(partialReport.status, 'PARTIAL');
+    assert.equal(partialReport.exitCode, 1);
+    assert.equal(partialReport.crossCheckOutPath, null);
+    assert.equal(existsSync(outPath), false);
+    assert.equal(partialReport.crossCheck?.passed, false);
+    assert.equal(partialReport.crossCheck?.failureReason, 'COLLECTION_INCOMPLETE');
+    assert.equal(partialReport.crossCheck?.totalUnmatchedDates, 0, '수집 실패 종목이 미대응 거래일 오탐으로 집계되면 안 됩니다.');
+    assert.equal(partialReport.crossCheck?.totalMismatchDays, 0);
+    assert.deepEqual(partialReport.crossCheck?.skippedIncompleteSymbols, [
+      { code: '005930', missingAdjustments: ['raw'] },
+    ]);
+    assert.ok(
+      partialReport.notes.some((n) => n.includes('부분 수집 실패로 교차검증 대상에서 제외된 종목') && n.includes('005930(raw)')),
+      `수집 실패 분리 노트가 누락되었습니다: ${partialReport.notes.join(' | ')}`,
+    );
+    assert.equal(
+      partialReport.notes.some((n) => n.includes('DART/KRX KIND 공시 원문을 대조')),
+      false,
+      '수집 실패만 발생했을 때 공시 불일치 오탐 노트가 추가되면 안 됩니다.',
+    );
+
+    // 2) M-4 케이스 B: 069500 실제 가격 불일치 + 005930 수집 실패 -> failureReason='BOTH', 두 노트 모두 명확히 분리
+    runs.clear();
+    barsByRun.clear();
+    failSamsungRaw = true;
+    triggerRefMismatch = true;
+    const bothReasonReport = await runSyncAdjustedDaily(partialOpts);
+    assert.equal(bothReasonReport.status, 'PARTIAL');
+    assert.equal(bothReasonReport.crossCheck?.failureReason, 'BOTH');
+    assert.equal(bothReasonReport.crossCheck?.totalUnmatchedDates, 0);
+    assert.equal(bothReasonReport.crossCheck?.totalMismatchDays, expectedDates.length);
+    assert.ok(bothReasonReport.notes.some((n) => n.includes('부분 수집 실패로 교차검증 대상에서 제외된 종목')));
+    assert.ok(bothReasonReport.notes.some((n) => n.includes('DART/KRX KIND 공시 원문을 대조')));
+
+    // 3) Nit N-1: 수집 도중 --cross-check-out 대상이 디렉터리로 교체된 TOCTOU 상황에서 SyncDailyCliError.exitCode(2) 보존
+    runs.clear();
+    barsByRun.clear();
+    failSamsungRaw = false;
+    triggerRefMismatch = false;
+    const toctouOutPath = path.join(tmp, '.local', 'toctou-out.json');
+    poisonOutPathOnAfterDatasets = toctouOutPath;
+    const toctouOpts = parseSyncDailyArgs(
+      [
+        '--base-url',
+        `http://127.0.0.1:${port}`,
+        '--adjustment',
+        'both',
+        '--allow-short',
+        '--from',
+        shortFrom,
+        '--to',
+        shortTo,
+        '--codes',
+        '069500',
+        '--cross-check-out',
+        '.local/toctou-out.json',
+        '--step-delay-ms',
+        '0',
+        '--kis-lock-path',
+        kisLock,
+        '--autopilot-lock-path',
+        autoLock,
+      ],
+      { cwd: tmp, now: AFTER_CLOSE_NOW },
+    );
+    const toctouReport = await runSyncAdjustedDaily(toctouOpts);
+    assert.equal(toctouReport.status, 'FAILED');
+    assert.equal(toctouReport.errorCode, 'FORBIDDEN_FILE_TYPE');
+    assert.equal(toctouReport.exitCode, 2, 'SyncDailyCliError의 exitCode(2)가 EX_FAIL(1)로 덮어써지면 안 됩니다.');
   } finally {
     await closeServer(server);
     rmSync(tmp, { recursive: true, force: true });
