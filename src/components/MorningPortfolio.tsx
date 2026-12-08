@@ -9,7 +9,8 @@ import {
   type SourcedView,
 } from '../../shared/morning';
 import { won } from '../../shared/model';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
+import { usePageVisibility } from '../lib/usePageVisibility';
 import { Badge, Chart, Panel, confirmedAt } from './ui';
 
 interface View {
@@ -87,7 +88,9 @@ function EvidenceBlock({
 }
 
 export function MorningPortfolio({ hideEmpty = false }: { hideEmpty?: boolean }) {
-  const { act, busy, available, server, serverNow } = useWorkbench();
+  const { act, busy, available, server } = useWorkbench();
+  const serverNow = useServerNow();
+  const isVisible = usePageVisibility();
   const [view, setView] = useState<View>({ report: null, signals: [] });
   const [loaded, setLoaded] = useState(false);
   // 조회 실패(loadError)와 사용자 액션 실패(actionError)를 분리해 10초 폴링 성공이 액션 오류를 지우지 않게 한다.
@@ -97,34 +100,34 @@ export function MorningPortfolio({ hideEmpty = false }: { hideEmpty?: boolean })
   const [version, setVersion] = useState(0);
   const prevReportIdRef = useRef<string | null>(null);
   useEffect(() => {
+    if (!available || !isVisible) return;
     const controller = new AbortController();
-    if (available)
-      void fetch('/api/morning' + (day ? '?day=' + encodeURIComponent(day) : ''), { signal: controller.signal })
-        .then(async (r) => {
-          if (!r.ok) throw new Error();
-          const data: View = await r.json();
-          if (!controller.signal.aborted) {
-            const prevReportId = prevReportIdRef.current;
-            const nextReportId = data.report?.id ?? null;
-            prevReportIdRef.current = nextReportId;
-            setView(data);
-            setLoaded(true);
-            setLoadError('');
-            // 빈 상태(!r)에서 새 보고서가 수신되거나 보고서가 바뀌면 이전 액션 오류를 초기화한다.
-            if (nextReportId && nextReportId !== prevReportId) {
-              setActionError('');
-            }
+    void fetch('/api/morning' + (day ? '?day=' + encodeURIComponent(day) : ''), { signal: controller.signal })
+      .then(async (r) => {
+        if (!r.ok) throw new Error();
+        const data: View = await r.json();
+        if (!controller.signal.aborted) {
+          const prevReportId = prevReportIdRef.current;
+          const nextReportId = data.report?.id ?? null;
+          prevReportIdRef.current = nextReportId;
+          setView(data);
+          setLoaded(true);
+          setLoadError('');
+          // 빈 상태(!r)에서 새 보고서가 수신되거나 보고서가 바뀌면 이전 액션 오류를 초기화한다.
+          if (nextReportId && nextReportId !== prevReportId) {
+            setActionError('');
           }
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setLoadError('장전 계획을 읽지 못했습니다.');
-        });
-    const timer = available ? window.setTimeout(() => setVersion((v) => v + 1), 10000) : undefined;
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setLoadError('장전 계획을 읽지 못했습니다.');
+      });
+    const timer = window.setTimeout(() => setVersion((v) => v + 1), 10000);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [available, server?.instanceId, version, day]);
+  }, [available, isVisible, server?.instanceId, version, day]);
   async function action(path: string, body?: unknown) {
     setActionError('');
     try {

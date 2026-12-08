@@ -26,7 +26,7 @@ import {
   type PaperCancellation,
   type PaperOrderInput,
 } from '../../shared/contracts';
-import { useWorkbench } from '../context';
+import { useServerNow, useWorkbench } from '../context';
 import { Badge, Change, Chart, DataStatusLine, Empty, Panel, Stat } from '../components/ui';
 import { emptyStatus, freshness, QUOTE_REFRESH_MS } from '../../shared/status';
 import {
@@ -174,7 +174,8 @@ export function Paper() {
 }
 
 function PaperForm() {
-  const { state, act, busy, available, connection, realtime, paperRisk, server, serverNow, status } = useWorkbench();
+  const { state, act, busy, available, connection, realtime, paperRisk, server, status } = useWorkbench();
+  const serverNow = useServerNow();
   const [params] = useSearchParams();
   const location = useLocation();
 
