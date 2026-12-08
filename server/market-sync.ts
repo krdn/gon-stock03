@@ -11,8 +11,23 @@ import type { MarketData } from './market-data.ts';
 export class MarketDataSync {
   private active: SyncRun | null = null;
   private activeJob: Promise<void> | null = null;
+  private closed = false;
   get running() {
-    return this.active !== null;
+    return !this.closed && this.active !== null;
+  }
+  /**
+   * 서버 종료 시 장후 시세 동기화 진입과 후속 `Store` 쓰기를 즉시 중단한다(멱등).
+   * 진행 중인 비동기 작업이 늦게 완료·실패하더라도 닫힌 `Store`에 쓰기를 시도하지 않도록 가드한다.
+   */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.active = null;
+    try {
+      this.market.close();
+    } catch {
+      // 종료 경계에서 하위 마스터 수집 중단 예외를 격리한다.
+    }
   }
   async waitForIdle(): Promise<void> {
     if (this.activeJob) {
@@ -25,9 +40,20 @@ export class MarketDataSync {
     private market: MarketData,
     private scanning: () => boolean,
   ) {}
+  private canWriteStore(): boolean {
+    return !this.closed && this.store.isOpen;
+  }
   private persistFinished() {
+    if (!this.canWriteStore()) {
+      this.active = null;
+      return;
+    }
     if (this.active?.finishedAt) {
-      this.store.saveSync(this.active);
+      try {
+        this.store.saveSync(this.active);
+      } catch {
+        // 종료 경계에서 저장소가 이미 닫힌 경우 쓰기 예외를 격리한다.
+      }
       this.active = null;
     }
   }
@@ -43,6 +69,16 @@ export class MarketDataSync {
     };
   }
   start(input: unknown) {
+    if (!this.canWriteStore()) {
+      return {
+        code: 503,
+        body: {
+          reasonCode: 'SERVER_SHUTTING_DOWN',
+          error: '서버가 종료 중이라 동기화를 시작할 수 없습니다.',
+          scopeNotice,
+        },
+      };
+    }
     const { trigger, targetDate = koreaDate(), limit, includeMaster } = syncInput.parse(input);
     const today = koreaDate();
     if (targetDate > today) throw Error('미래일을 수집할 수 없습니다.');
@@ -90,15 +126,25 @@ export class MarketDataSync {
     const job = Promise.resolve()
       .then(() => this.collect(run, includeMaster))
       .catch(() => {
+        if (!this.canWriteStore()) return;
         run.status = run.succeededSymbols ? 'partial' : 'failed';
         run.reasonCode ??= 'COLLECTION_FAILED';
       })
       .finally(() => {
+        if (!this.canWriteStore()) {
+          this.active = null;
+          if (this.activeJob === job) this.activeJob = null;
+          return;
+        }
         run.finishedAt = new Date().toISOString();
         this.persistFinished();
         if (this.activeJob === job) this.activeJob = null;
       })
-      .catch(() => console.error('동기화 종료 상태를 저장하지 못했습니다.'));
+      .catch(() => {
+        if (this.canWriteStore()) {
+          console.error('동기화 종료 상태를 저장하지 못했습니다.');
+        }
+      });
     this.activeJob = job;
     return { code: 202, body: { ...run, scopeNotice, deduplicated: false } };
   }
@@ -149,11 +195,14 @@ export class MarketDataSync {
     return symbols;
   }
   private async collect(run: SyncRun, includeMaster: boolean) {
+    if (!this.canWriteStore()) return;
     if (includeMaster) {
       await this.market.syncMastersAtomic(run.runId);
+      if (!this.canWriteStore()) return;
       run.masterRefreshed = true;
       this.store.saveSync(run);
     }
+    if (!this.canWriteStore()) return;
     const symbols = this.symbols(run);
     run.totalSymbols = symbols.length;
     this.store.saveSync(run);
@@ -165,6 +214,7 @@ export class MarketDataSync {
       from = addDays(to, -60);
     let calendar: DailyInput['calendar'];
     for (const code of symbols) {
+      if (!this.canWriteStore()) return;
       const source = run.trigger === 'manual' ? 'manual_sync' : 'post_close_sync';
       const daily = this.market.start({ id: randomUUID(), code, from, to, adjustment: 'raw' },
         { triggerSource: source, syncRunId: run.runId });
@@ -181,6 +231,7 @@ export class MarketDataSync {
           return calendar;
         },
       });
+      if (!this.canWriteStore()) return;
       if (result.quality.state === 'passed') run.succeededSymbols++;
       else {
         run.failedSymbols++;
@@ -195,6 +246,7 @@ export class MarketDataSync {
         throw Error();
       }
     }
+    if (!this.canWriteStore()) return;
     run.status = run.failedSymbols ? (run.succeededSymbols ? 'partial' : 'failed') : 'succeeded';
     if (!run.calendarVerified) run.reasonCode = 'CALENDAR_UNVERIFIED';
   }
