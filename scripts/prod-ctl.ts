@@ -9,7 +9,7 @@
  * - 영속 SQLite 원장(`~/.local/share/gon-stock03/data`, `0700`)은 코드 릴리스 폴더 외부에 물리 분리되어
  *   배포·코드 롤백 시 라이브 SQLite 파일을 단 1바이트도 덮어쓰지 않는다.
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -32,7 +32,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { backup as sqliteOnlineBackup, DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ACCOUNT_LEASES_DB_FILENAME,
   assertNoSymlinkInChain,
@@ -55,6 +55,12 @@ import {
 
 export const PROD_SERVICE_UNIT = 'gon-stock03.service';
 export const RELEASE_META_FILENAME = '.release-meta.json';
+/**
+ * 배포·롤백 기동 후 기본 헬스체크 대기 여유 (`30회 × 1,000ms = 30초`).
+ * Infisical 일시 타임아웃(10초) + 백오프 재시도 + 콜드 스타트 지연 시 불필요한 자동 롤백을 방지한다.
+ */
+export const DEFAULT_HEALTHCHECK_RETRIES = 30;
+export const DEFAULT_HEALTHCHECK_RETRY_DELAY_MS = 1_000;
 const SQLITE_SIDECAR_ONLY = ['-wal', '-shm', '-journal'] as const;
 const SQLITE_ALL_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
 
@@ -217,6 +223,8 @@ export interface ProdCtlDependencies {
     targetSha: string;
     stagingDir: string;
   }) => Promise<void>;
+  readSchemaSignature?: (dataDir: string) => SqliteSchemaSignature;
+  probeReleaseResearchSchema?: (releaseDir: string) => ResearchSchemaSignature | null;
   healthcheckRetries?: number;
   healthcheckRetryDelayMs?: number;
 }
@@ -398,16 +406,38 @@ export function evaluateKrxDeployTimeGuard(nowMs: number): KrxTimeGuardEvaluatio
 }
 
 /**
- * `/usr/bin/flock -n -F` 단일 무포크 홀더 프로세스를 통해 실제 커널 `flock(2)` 배타 잠금을 획득한다.
+ * `openSync(..., O_NOFOLLOW)` 검증을 마친 파일 서술자(FD)를 `/usr/bin/flock -n 3`에 직접 상속하여
+ * 실제 커널 `flock(2)` 배타 잠금을 획득한다.
  * - 잠금 파일(`/tmp/gon-stock03-kis.lock`, `prod-ops.lock`)을 `O_CREAT | O_RDONLY | O_NOFOLLOW` + `fstatSync`로 검증하여
  *   심볼릭 링크·비일반 파일·타 UID 소유 파일을 즉시 Fail-Closed 거부한다.
- * - `-F`(`--no-fork`)로 고아 자식 프로세스가 잠금 FD를 쥐고 남을 가능성을 원천 제거한다.
+ * - `fchmodSync` 권한 강제 실패는 원시 예외 대신 `ProdCtlError('PERMISSION_INVALID')`로 래핑한다.
+ * - 검증이 끝난 동일 FD를 `stdio` 3번 슬롯으로 `/usr/bin/flock -n 3`에 직접 전달하므로 경로 재오픈 TOCTOU 창이 없고,
+ *   `flock(2)` 잠금은 커널 open file description에 귀속되어 `flock` 프로세스 종료 후에도 부모가 `closeSync(fd)`할 때까지
+ *   별도 상주 자식 프로세스 없이 안전하게 유지된다(부모 비정상 종료 시 커널이 자동 해제).
  */
 export async function defaultAcquireExclusiveFlocks(
   lockPaths: readonly string[],
-  options: { expectedUid?: number | null } = {},
+  options: {
+    expectedUid?: number | null;
+    fchmodFn?: (fd: number, mode: number) => void;
+    flockRunner?: (fd: number) => {
+      status: number | null;
+      signal?: NodeJS.Signals | null;
+      stderr?: string | null;
+      error?: Error;
+    };
+  } = {},
 ): Promise<() => Promise<void>> {
-  const holders: ChildProcess[] = [];
+  const heldFds: number[] = [];
+  const fchmodFn = options.fchmodFn ?? fchmodSync;
+  const flockRunner =
+    options.flockRunner ??
+    ((fd: number) =>
+      spawnSync('/usr/bin/flock', ['-n', '3'], {
+        stdio: ['ignore', 'ignore', 'pipe', fd],
+        encoding: 'utf8',
+        timeout: 5_000,
+      }));
   const expectedUid =
     options.expectedUid !== undefined
       ? options.expectedUid
@@ -416,35 +446,12 @@ export async function defaultAcquireExclusiveFlocks(
         : null;
 
   const releaseAll = async () => {
-    for (const child of holders.splice(0).reverse()) {
-      await new Promise<void>((resolveExit) => {
-        if (child.exitCode !== null || child.killed) {
-          resolveExit();
-          return;
-        }
-        const killTimer = setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            /* ignore */
-          }
-          resolveExit();
-        }, 1_000);
-        killTimer.unref?.();
-        child.once('exit', () => {
-          clearTimeout(killTimer);
-          resolveExit();
-        });
-        try {
-          child.stdin?.end();
-        } catch {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            /* ignore */
-          }
-        }
-      });
+    for (const fd of heldFds.splice(0).reverse()) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* already closed */
+      }
     }
   };
 
@@ -482,6 +489,7 @@ export async function defaultAcquireExclusiveFlocks(
         );
       }
 
+      let fdHeld = false;
       try {
         const st = fstatSync(fd);
         if (!st.isFile() || st.nlink !== 1) {
@@ -497,7 +505,15 @@ export async function defaultAcquireExclusiveFlocks(
           );
         }
         if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o600) {
-          fchmodSync(fd, 0o600);
+          try {
+            fchmodFn(fd, 0o600);
+          } catch (chmodErr) {
+            const chmodCode = (chmodErr as NodeJS.ErrnoException | undefined)?.code;
+            throw new ProdCtlError(
+              'PERMISSION_INVALID',
+              `잠금 파일(${lockPath}) 권한(0600) 설정에 실패했습니다${chmodCode ? `(${chmodCode})` : ''}.`,
+            );
+          }
           const afterSt = fstatSync(fd);
           if ((afterSt.mode & 0o777) !== 0o600) {
             throw new ProdCtlError(
@@ -506,62 +522,44 @@ export async function defaultAcquireExclusiveFlocks(
             );
           }
         }
+
+        const flockRes = flockRunner(fd);
+        if (flockRes.error) {
+          throw new ProdCtlError(
+            'LOCK_CONTENTION',
+            `잠금 프로세스 실행 실패(${lockPath}): ${redactSensitive(flockRes.error.message)}`,
+          );
+        }
+        if (flockRes.status === 1) {
+          throw new ProdCtlError(
+            'LOCK_CONTENTION',
+            `이미 다른 운영 작업(정기 백업·배포·KIS 작업)이 배타 잠금(${lockPath}, exit=1)을 보유 중입니다(Fail-Closed).`,
+          );
+        }
+        if (flockRes.status !== 0) {
+          const safeStderr = redactSensitive((flockRes.stderr ?? '').trim()).slice(0, 200);
+          const detailParts = [
+            `exit=${String(flockRes.status)}`,
+            ...(flockRes.signal ? [`signal=${flockRes.signal}`] : []),
+            ...(safeStderr ? [`stderr=${safeStderr}`] : []),
+          ];
+          throw new ProdCtlError(
+            'LOCK_CONTENTION',
+            `배타 잠금 획득(/usr/bin/flock -n 3) 중 비정상 종료가 발생했습니다(${lockPath}, ${detailParts.join(', ')} · Fail-Closed).`,
+          );
+        }
+
+        heldFds.push(fd);
+        fdHeld = true;
       } finally {
-        closeSync(fd);
-      }
-
-      const child = spawn(
-        '/usr/bin/flock',
-        ['-n', '-F', lockPath, '/bin/sh', '-c', 'echo LOCKED; exec cat'],
-        { stdio: ['pipe', 'pipe', 'pipe'] },
-      );
-
-      await new Promise<void>((resolveLocked, rejectLocked) => {
-        let out = '';
-        let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
+        if (!fdHeld) {
           try {
-            child.kill('SIGKILL');
+            closeSync(fd);
           } catch {
-            /* ignore */
+            /* ignore close error */
           }
-          rejectLocked(
-            new ProdCtlError('LOCK_CONTENTION', `배타 잠금 획득 시간 초과: ${lockPath}`),
-          );
-        }, 3_000);
-        timer.unref?.();
-
-        child.stdout?.on('data', (chunk: Buffer) => {
-          out += chunk.toString('utf8');
-          if (out.includes('LOCKED') && !settled) {
-            settled = true;
-            clearTimeout(timer);
-            holders.push(child);
-            resolveLocked();
-          }
-        });
-        child.once('error', (err) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          rejectLocked(
-            new ProdCtlError('LOCK_CONTENTION', `잠금 프로세스 실행 실패(${lockPath}): ${err.message}`),
-          );
-        });
-        child.once('exit', (code) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          rejectLocked(
-            new ProdCtlError(
-              'LOCK_CONTENTION',
-              `이미 다른 운영 작업(정기 백업·배포·KIS 작업)이 배타 잠금(${lockPath}, exit=${String(code)})을 보유 중입니다(Fail-Closed).`,
-            ),
-          );
-        });
-      });
+        }
+      }
     }
     return releaseAll;
   } catch (err) {
@@ -927,15 +925,69 @@ export interface SqliteSchemaBaseline {
   schemaHash: string;
 }
 
+export interface ResearchSchemaSignature {
+  researchUserVersion: number;
+  researchSchemaHash: string;
+}
+
+export interface RollbackSchemaCompatibilityOptions {
+  /**
+   * 롤백 대상(`previous` 릴리스)이 기대하는 표준 초기 `research.sqlite` 스키마 시그니처(또는 지연 평가 함수).
+   * - `research.sqlite`가 `absent -> created`로 최초 지연 생성된 경우에만 평가되며, 신규 릴리스(`active`)가 아니라
+   *   롤백 대상(`previous`)의 초기 `ResearchStore` 스키마와 정확히 일치할 때만 호환(`true`)으로 판정한다.
+   * - `null`을 반환/명시하면 롤백 대상 릴리스의 초기 연구 스키마 기준을 검증할 수 없는 상태로 간주하여
+   *   `absent -> created` 전환을 Fail-Closed(`false`)로 차단한다.
+   * - 생략(`undefined`) 시에는 현재 프로세스의 표준 초기 `ResearchStore` 스키마를 기본 기준으로 사용한다.
+   */
+  targetReleaseInitialResearchSchema?:
+    | ResearchSchemaSignature
+    | null
+    | (() => ResearchSchemaSignature | null);
+}
+
 /**
- * 배포 전 기록된 기준 스키마(`pre`)와 현재 라이브 DB 스키마(`current`)의 코드 롤백 호환성을 판정한다:
- * - `workspaceUserVersion`, `workspaceSchemaVersion`, `researchUserVersion`, DDL 해시가 모두 일치하면 호환(`true`).
- * - 배포 전 `research.sqlite`가 미존재(`researchUserVersion === null`)였다가 배포 후 헬스체크(`GET /api/research/overview`)로
- *   표준 초기 `ResearchStore` 스키마가 최초 지연 생성된 경우(단, `workspace` 스키마 100% 불변)도 호환(`true`)으로 인정한다.
+ * `workspace.sqlite` 스키마(`workspaceUserVersion`·`workspaceSchemaVersion`·`workspaceSchemaHash`)는
+ * 100% 불변인 상태에서 `research.sqlite`만 `absent -> created`로 최초 지연 생성된 전환인지 판별한다.
+ */
+export function isResearchLazyCreatedTransition(
+  pre: SqliteSchemaBaseline,
+  current: SqliteSchemaSignature,
+): boolean {
+  return (
+    current.schemaHash !== pre.schemaHash &&
+    current.workspaceUserVersion === pre.workspaceUserVersion &&
+    (pre.workspaceSchemaVersion === undefined ||
+      current.workspaceSchemaVersion === pre.workspaceSchemaVersion) &&
+    pre.workspaceSchemaHash !== undefined &&
+    current.workspaceSchemaHash === pre.workspaceSchemaHash &&
+    pre.researchUserVersion === null &&
+    pre.researchSchemaHash === null &&
+    current.researchUserVersion !== null &&
+    current.researchSchemaHash !== null
+  );
+}
+
+/**
+ * 배포 전 기록된 기준 스키마(`pre`)와 현재 라이브 DB 스키마(`current`)의 코드 롤백 호환성을 판정한다.
+ *
+ * 호환 판정 기준(Fail-Closed):
+ * 1. `workspace.sqlite`는 `workspaceUserVersion`, `workspaceSchemaVersion`, `workspaceSchemaHash`가
+ *    단 하나라도 달라지면 무조건 비호환(`false`)이다.
+ * 2. 전체 `schemaHash`가 동일하고 `researchUserVersion`·`researchSchemaHash`도 일치하면 호환(`true`)이다.
+ * 3. `research.sqlite`가 배포 전 미존재(`pre.researchUserVersion === null && pre.researchSchemaHash === null`)였다가
+ *    배포 후 최초 지연 생성(`absent -> created`)된 경우:
+ *    - `workspace.sqlite` 스키마가 100% 불변이고,
+ *    - 롤백 대상(`previous` 릴리스)의 표준 초기 `ResearchStore` 스키마(`targetReleaseInitialResearchSchema`)가
+ *      확정(non-null)되어 있으며,
+ *    - 새로 생성된 `current.researchUserVersion` 및 `current.researchSchemaHash`가 해당 대상 릴리스 기준과
+ *      완전히 일치할 때만 코드 롤백 호환(`true`)으로 인정한다.
+ *    - 신규 릴리스에서 `ResearchStore` DDL·`user_version`이 변경되어 생성되었거나, `previous` 릴리스의
+ *      기준 스키마를 확인할 수 없는 경우(`null`), 또는 `created -> absent` 삭제·스키마 변경은 모두 Fail-Closed(`false`)로 차단한다.
  */
 export function isSqliteSchemaCompatibleForRollback(
   pre: SqliteSchemaBaseline,
   current: SqliteSchemaSignature,
+  options: RollbackSchemaCompatibilityOptions = {},
 ): boolean {
   if (current.workspaceUserVersion !== pre.workspaceUserVersion) {
     return false;
@@ -969,19 +1021,20 @@ export function isSqliteSchemaCompatibleForRollback(
     return true;
   }
 
-  // research.sqlite가 배포 전 absent였다가 표준 초기 스키마로 최초 지연 생성된 경우만 예외 허용
-  if (
-    pre.workspaceSchemaHash !== undefined &&
-    current.workspaceSchemaHash === pre.workspaceSchemaHash &&
-    pre.researchUserVersion === null &&
-    pre.researchSchemaHash === null &&
-    current.researchUserVersion !== null &&
-    current.researchSchemaHash !== null
-  ) {
-    const stdResearch = getStandardInitialResearchSchemaSignature();
+  // research.sqlite가 배포 전 absent였다가 롤백 대상(previous)과 동일한 표준 초기 스키마로 최초 지연 생성된 경우만 지연 평가 후 예외 허용
+  if (isResearchLazyCreatedTransition(pre, current)) {
+    const expectedResearch =
+      typeof options.targetReleaseInitialResearchSchema === 'function'
+        ? options.targetReleaseInitialResearchSchema()
+        : options.targetReleaseInitialResearchSchema !== undefined
+          ? options.targetReleaseInitialResearchSchema
+          : getStandardInitialResearchSchemaSignature();
+    if (expectedResearch === null) {
+      return false;
+    }
     return (
-      current.researchUserVersion === stdResearch.researchUserVersion &&
-      current.researchSchemaHash === stdResearch.researchSchemaHash
+      current.researchUserVersion === expectedResearch.researchUserVersion &&
+      current.researchSchemaHash === expectedResearch.researchSchemaHash
     );
   }
 
@@ -1637,19 +1690,187 @@ export async function defaultBuildReleaseInStaging(params: {
   assertNoSecretFilesInDirectory(params.stagingDir);
 }
 
+interface ReleaseMetadata {
+  sha: string;
+  builtAt?: string;
+  initialResearchSchema?: ResearchSchemaSignature;
+}
+
+function parseResearchSchemaSignature(raw: unknown): ResearchSchemaSignature | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.researchUserVersion !== 'number' ||
+    !Number.isInteger(obj.researchUserVersion) ||
+    obj.researchUserVersion < 0
+  ) {
+    return null;
+  }
+  if (
+    typeof obj.researchSchemaHash !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(obj.researchSchemaHash)
+  ) {
+    return null;
+  }
+  return {
+    researchUserVersion: obj.researchUserVersion,
+    researchSchemaHash: obj.researchSchemaHash.toLowerCase(),
+  };
+}
+
+function readReleaseMetadata(releaseDir: string): ReleaseMetadata | null {
+  let metaPath: string;
+  try {
+    metaPath = assertNoSymlinkInChain(join(releaseDir, RELEASE_META_FILENAME));
+  } catch {
+    return null;
+  }
+  const st = lstatSync(metaPath, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      sha?: unknown;
+      builtAt?: unknown;
+      initialResearchSchema?: unknown;
+    };
+    if (typeof parsed.sha !== 'string' || parsed.sha.trim().length === 0) {
+      return null;
+    }
+    const initialResearchSchema = parseResearchSchemaSignature(parsed.initialResearchSchema);
+    return {
+      sha: parsed.sha.trim(),
+      ...(typeof parsed.builtAt === 'string' ? { builtAt: parsed.builtAt } : {}),
+      ...(initialResearchSchema ? { initialResearchSchema } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function readReleaseSha(releaseDir: string): string | null {
-  const metaPath = join(releaseDir, RELEASE_META_FILENAME);
-  if (existsSync(metaPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as { sha?: unknown };
-      if (typeof parsed.sha === 'string' && parsed.sha.trim().length > 0) {
-        return parsed.sha.trim();
-      }
-    } catch {
-      /* ignore */
+  return readReleaseMetadata(releaseDir)?.sha ?? null;
+}
+
+const RELEASE_RESEARCH_PROBE_SCRIPT = `
+const [moduleUrl, resPath, wsPath] = process.argv.slice(1);
+if (!moduleUrl || !resPath || !wsPath) {
+  process.exit(2);
+}
+const { ResearchStore } = await import(moduleUrl);
+const store = new ResearchStore({
+  researchDbPath: resPath,
+  workspaceDbPath: wsPath,
+});
+store.close();
+`;
+
+/**
+ * 지정된 릴리스 디렉터리 자체의 `server/research/research-store.ts`를 격리 임시 디렉터리에서 초기화해
+ * 해당 릴리스의 표준 초기 `research.sqlite` 스키마 시그니처를 측정한다.
+ * - `assertNoSymlinkInChain`으로 중간 디렉터리·모듈 파일 심볼릭 링크를 즉시 거부한다.
+ * - `cwd: releaseDir` 및 최소 화이트리스트 환경(`PATH`, `HOME`, 격리 `TMPDIR`, `TSX_DISABLE_CACHE=1`, `TZ`, `LANG`
+ *   — `NODE_OPTIONS`·시크릿·DB 경로 제외)으로 서브프로세스를 격리 실행하며,
+ *   자식 `tsx`가 전역 `/tmp/tsx-<uid>`에 쓰기 시도하지 않도록 막는다.
+ * - 경로 인자는 코드 보간 대신 `process.argv`로 전달한다.
+ * - 임시 디렉터리 생성/권한 설정을 포함한 모든 측정 불가·오류 시 `null`을 반환하여 상위 호출자가 Fail-Closed 판정하도록 한다.
+ */
+export function probeReleaseInitialResearchSchema(
+  releaseDir: string,
+): ResearchSchemaSignature | null {
+  let safeReleaseDir: string;
+  let storeModulePath: string;
+  try {
+    safeReleaseDir = assertNoSymlinkInChain(releaseDir);
+    storeModulePath = assertNoSymlinkInChain(
+      join(safeReleaseDir, 'server', 'research', 'research-store.ts'),
+    );
+  } catch {
+    return null;
+  }
+
+  const st = lstatSync(storeModulePath, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    return null;
+  }
+
+  let tmpDir: string | null = null;
+  try {
+    tmpDir = mkdtempSync(join(tmpdir(), 'gon-rel-research-schema-'));
+    chmodSync(tmpDir, 0o700);
+    const resPath = join(tmpDir, RESEARCH_DB_FILENAME);
+    const wsPath = join(tmpDir, WORKSPACE_DB_FILENAME);
+    const moduleUrl = pathToFileURL(storeModulePath).href;
+    const cleanProbeEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: process.env.HOME ?? homedir(),
+      TMPDIR: tmpDir,
+      TSX_DISABLE_CACHE: '1',
+      TZ: 'Asia/Seoul',
+      ...(process.env.LANG ? { LANG: process.env.LANG } : {}),
+    };
+    const res = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        RELEASE_RESEARCH_PROBE_SCRIPT,
+        '--',
+        moduleUrl,
+        resPath,
+        wsPath,
+      ],
+      {
+        cwd: safeReleaseDir,
+        env: cleanProbeEnv,
+        encoding: 'utf8',
+        timeout: 10_000,
+      },
+    );
+    if (res.error || res.status !== 0 || !existsSync(resPath)) {
+      return null;
+    }
+    const inspected = inspectSingleSqliteDatabaseSignature({
+      dbPath: resPath,
+      prefix: 'research',
+      requiredTables: RESEARCH_REQUIRED_TABLES,
+    });
+    return {
+      researchUserVersion: inspected.userVersion,
+      researchSchemaHash: inspected.partHash,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (tmpDir) {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   }
-  return null;
+}
+
+/**
+ * 롤백 대상(`previous` 등) 릴리스 디렉터리가 기대하는 표준 초기 `research.sqlite` 스키마 시그니처를 해석한다:
+ * 0) 진입 시 `assertNoSymlinkInChain(releaseDir)`으로 심볼릭 링크 체인을 선검사해 커스텀 `probeFn` 주입 시에도 심볼릭 링크를 즉시 거부한다.
+ * 1) `.release-meta.json`의 `initialResearchSchema`를 우선 사용한다(심볼릭 링크 체인 거부 포함).
+ * 2) 메타데이터에 없으면 해당 릴리스 디렉터리의 `server/research/research-store.ts`를 격리 프로브한다.
+ * 3) 둘 다 확인할 수 없으면 `null`을 반환해 `absent -> created` 전환을 Fail-Closed 차단한다.
+ */
+export function resolveReleaseInitialResearchSchema(
+  releaseDir: string,
+  probeFn: (dir: string) => ResearchSchemaSignature | null = probeReleaseInitialResearchSchema,
+): ResearchSchemaSignature | null {
+  let safeReleaseDir: string;
+  try {
+    safeReleaseDir = assertNoSymlinkInChain(releaseDir);
+  } catch {
+    return null;
+  }
+  const meta = readReleaseMetadata(safeReleaseDir);
+  if (meta?.initialResearchSchema) {
+    return meta.initialResearchSchema;
+  }
+  return probeFn(safeReleaseDir);
 }
 
 function readLastDeployMetadata(lastDeployPath: string): LastDeployMetadata | null {
@@ -1855,14 +2076,20 @@ export function swapActiveAndPreviousDirectories(
  * 스테이징 디렉터리(`stagingDir`)를 `active`로 승격하고 기존 `active`를 `previous`로 보존한다.
  * 중간 `renameSync` 단계가 실패할 경우 역순 보상 복구(compensating rollback)를 수행하여
  * 어떤 경우에도 기존 `active` 디렉터리가 사라진 채로 끝나지 않도록 보호한다.
+ * 교체가 확정된 뒤 구 `previous` 임시 폴더(`.trash-prev-*`) 정리 실패는 예외를 격리하고 경고만 기록하여
+ * 후속 `last-deploy.json` 기록과 서비스 재기동을 차단하지 않는다.
  */
 export function promoteStagingToActiveDirectory(params: {
   paths: ProdLayoutPaths;
   stagingDir: string;
   renameFn?: (oldPath: string, newPath: string) => void;
-}): void {
+  rmFn?: (targetPath: string, options: { recursive: boolean; force: boolean }) => void;
+  onWarn?: (message: string) => void;
+}): { trashCleanupWarning?: string } {
   const { paths, stagingDir } = params;
   const renameFn = params.renameFn ?? renameSync;
+  const rmFn = params.rmFn ?? rmSync;
+  const onWarn = params.onWarn ?? ((msg: string) => console.warn(msg));
 
   assertNoSymlinkInChain(paths.activeDir);
   assertNoSymlinkInChain(paths.previousDir);
@@ -1922,9 +2149,23 @@ export function promoteStagingToActiveDirectory(params: {
     throw swapErr;
   }
 
+  let trashCleanupWarning: string | undefined;
   if (hadPrev && existsSync(trashPrev)) {
-    rmSync(trashPrev, { recursive: true, force: true });
+    try {
+      rmFn(trashPrev, { recursive: true, force: true });
+    } catch (cleanupErr) {
+      const detail = redactSensitive(
+        cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+      );
+      trashCleanupWarning = `[prod-ctl] 구 previous 임시 디렉터리(${trashPrev}) 정리에 실패했으나 디렉터리 교체는 완료되어 배포를 계속 진행합니다: ${detail}`;
+      try {
+        onWarn(trashCleanupWarning);
+      } catch {
+        /* 경고 출력기 오류 격리 */
+      }
+    }
   }
+  return trashCleanupWarning ? { trashCleanupWarning } : {};
 }
 
 function toBaselineFromMetadata(meta: LastDeployMetadata): SqliteSchemaBaseline {
@@ -1980,8 +2221,11 @@ export async function runProdCtl(
   const resolveAndVerifyGitTarget =
     deps.resolveAndVerifyGitTarget ?? defaultResolveAndVerifyGitTarget;
   const buildReleaseInStaging = deps.buildReleaseInStaging ?? defaultBuildReleaseInStaging;
-  const healthRetries = deps.healthcheckRetries ?? 15;
-  const healthRetryDelayMs = deps.healthcheckRetryDelayMs ?? 500;
+  const readSchemaSignature = deps.readSchemaSignature ?? readSqliteSchemaSignature;
+  const probeReleaseResearchSchema =
+    deps.probeReleaseResearchSchema ?? probeReleaseInitialResearchSchema;
+  const healthRetries = deps.healthcheckRetries ?? DEFAULT_HEALTHCHECK_RETRIES;
+  const healthRetryDelayMs = deps.healthcheckRetryDelayMs ?? DEFAULT_HEALTHCHECK_RETRY_DELAY_MS;
 
   // 1) status
   if (options.subcommand === 'status') {
@@ -2374,7 +2618,7 @@ export async function runProdCtl(
       }
 
       // 정지 전 스키마 측정 + 온라인 백업 + 0700 사본 복원 리허설(행 수 일치 검증)
-      const preSchema = readSqliteSchemaSignature(paths.dataDir);
+      const preSchema = readSchemaSignature(paths.dataDir);
       const backupSummary = await runSqliteBackup({
         dataDir: paths.dataDir,
         backupRootDir: paths.backupDir,
@@ -2385,7 +2629,7 @@ export async function runProdCtl(
           STOCK_BACKUP_DIR: paths.backupDir,
         },
       });
-      const postBackupSchema = readSqliteSchemaSignature(paths.dataDir);
+      const postBackupSchema = readSchemaSignature(paths.dataDir);
       const rehearsal = rehearseSnapshotWithRowCountCheck({
         snapshotDir: backupSummary.snapshotDir,
         liveDataDir: paths.dataDir,
@@ -2404,9 +2648,11 @@ export async function runProdCtl(
         targetSha: gitTarget.targetSha,
         stagingDir,
       });
+      const stagingResearchSchema = probeReleaseResearchSchema(stagingDir);
       writeAtomicJson0600(join(stagingDir, RELEASE_META_FILENAME), {
         sha: gitTarget.targetSha,
         builtAt: new Date(nowFn()).toISOString(),
+        ...(stagingResearchSchema ? { initialResearchSchema: stagingResearchSchema } : {}),
       });
       chmodSync(stagingDir, 0o700);
 
@@ -2434,7 +2680,7 @@ export async function runProdCtl(
       await systemctl.stop();
 
       // 원자적 실디렉터리 교체: old previous -> trash, active -> previous, staging -> active (부분 실패 보상 복구)
-      promoteStagingToActiveDirectory({ paths, stagingDir });
+      const promoteResult = promoteStagingToActiveDirectory({ paths, stagingDir });
       stagingDir = null;
 
       const deployMeta: LastDeployMetadata = {
@@ -2471,27 +2717,60 @@ export async function runProdCtl(
       }
 
       if (!health.ok) {
-        const postFailSchema = readSqliteSchemaSignature(paths.dataDir);
-        const schemaUnchanged = isSqliteSchemaCompatibleForRollback(preSchema, postFailSchema);
+        // R2-m1: WAL·기동 중 스키마 변경 경합을 차단하기 위해 반드시 서비스 정지 및 정지 상태 확인을
+        // 먼저 완료한 뒤 DB 스키마를 판독한다.
+        let stopErrMessage: string | null = null;
+        try {
+          await systemctl.stop();
+        } catch (stopErr) {
+          stopErrMessage = stopErr instanceof Error ? stopErr.message : String(stopErr);
+        }
+        let stoppedState: string;
+        try {
+          stoppedState = await systemctl.isActive();
+        } catch (stateErr) {
+          const detail = stateErr instanceof Error ? stateErr.message : String(stateErr);
+          throw new ProdCtlError(
+            'HEALTHCHECK_FAILED',
+            `배포 후 헬스체크 실패(${health.reason}) 후 ${PROD_SERVICE_UNIT} 정지 상태 조회에 실패해 스키마 판독·자동 롤백을 중단했습니다(${detail}${stopErrMessage ? `; stop 오류: ${stopErrMessage}` : ''}).`,
+          );
+        }
+        let remainingListeners: LoopbackListenerEntry[];
+        try {
+          remainingListeners = await inspectLoopbackListeners([paths.compatPort, paths.primaryPort]);
+        } catch (listenerErr) {
+          const detail = listenerErr instanceof Error ? listenerErr.message : String(listenerErr);
+          throw new ProdCtlError(
+            'HEALTHCHECK_FAILED',
+            `배포 후 헬스체크 실패(${health.reason}) 후 정지 상태 루프백 리스너 확인에 실패해 스키마 판독·자동 롤백을 중단했습니다(${detail}${stopErrMessage ? `; stop 오류: ${stopErrMessage}` : ''}).`,
+          );
+        }
+        const confirmedStopped =
+          (stoppedState === 'inactive' || stoppedState === 'failed') &&
+          remainingListeners.length === 0;
+        if (!confirmedStopped) {
+          throw new ProdCtlError(
+            'HEALTHCHECK_FAILED',
+            `배포 후 헬스체크 실패(${health.reason}) 후 ${PROD_SERVICE_UNIT} 정지 확인에 실패해(service=${stoppedState}, listeners=${remainingListeners.length}${stopErrMessage ? `, stop 오류: ${stopErrMessage}` : ''}) 스키마 판독 및 자동 롤백을 중단했습니다(Fail-Closed).`,
+          );
+        }
+
+        const postFailSchema = readSchemaSignature(paths.dataDir);
+        const hasPreviousRelease = existsSync(paths.previousDir);
+        const schemaUnchanged = isSqliteSchemaCompatibleForRollback(preSchema, postFailSchema, {
+          targetReleaseInitialResearchSchema: hasPreviousRelease
+            ? () => resolveReleaseInitialResearchSchema(paths.previousDir, probeReleaseResearchSchema)
+            : () => getStandardInitialResearchSchemaSignature(),
+        });
 
         if (!schemaUnchanged) {
-          try {
-            await systemctl.stop();
-          } catch {
-            /* 기동 자체가 실패해 이미 정지 상태일 수 있음 */
-          }
           throw new ProdCtlError(
             'HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED',
             `배포 후 헬스체크 실패(${health.reason}) 및 DB 스키마 변경(workspace user_version ${preSchema.workspaceUserVersion}->${postFailSchema.workspaceUserVersion}, schema_version ${String(preSchema.workspaceSchemaVersion)}->${String(postFailSchema.workspaceSchemaVersion)}, research user_version ${String(preSchema.researchUserVersion)}->${String(postFailSchema.researchUserVersion)})이 감지되어 자동 코드 롤백을 중단했습니다. 수동 복구: npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore`,
           );
         }
 
-        if (existsSync(paths.previousDir)) {
-          try {
-            await systemctl.stop();
-          } catch {
-            /* 기동 자체가 실패해 이미 정지 상태일 수 있음 */
-          }
+        if (hasPreviousRelease) {
           swapActiveAndPreviousDirectories(paths);
           writeAtomicJson0600(paths.lastDeployPath, {
             ...deployMeta,
@@ -2538,11 +2817,6 @@ export async function runProdCtl(
           );
         }
 
-        try {
-          await systemctl.stop();
-        } catch {
-          /* ignore secondary stop failure on initial deploy */
-        }
         throw new ProdCtlError(
           'HEALTHCHECK_FAILED',
           `배포 후 헬스체크 실패(${health.reason}) 및 롤백 가능한 previous 릴리스가 없습니다.`,
@@ -2557,6 +2831,9 @@ export async function runProdCtl(
         preDeployBackupSnapshot: backupSummary.snapshotName,
         rehearsalTempCleaned: rehearsal.rehearsalTempCleaned,
         healthOk: true,
+        ...(promoteResult.trashCleanupWarning
+          ? { warnings: [promoteResult.trashCleanupWarning] }
+          : {}),
       };
     } finally {
       if (stagingDir && existsSync(stagingDir)) {
@@ -2600,8 +2877,13 @@ export async function runProdCtl(
         `배포 메타데이터(${paths.lastDeployPath})가 존재하지 않거나 손상되어 스키마 호환성을 검증할 수 없으므로 코드 롤백을 차단했습니다(Fail-Closed).`,
       );
     }
-    const currentSchema = readSqliteSchemaSignature(paths.dataDir);
-    if (!isSqliteSchemaCompatibleForRollback(toBaselineFromMetadata(lastDeploy), currentSchema)) {
+    const currentSchema = readSchemaSignature(paths.dataDir);
+    if (
+      !isSqliteSchemaCompatibleForRollback(toBaselineFromMetadata(lastDeploy), currentSchema, {
+        targetReleaseInitialResearchSchema: () =>
+          resolveReleaseInitialResearchSchema(paths.previousDir, probeReleaseResearchSchema),
+      })
+    ) {
       throw new ProdCtlError(
         'SCHEMA_INCOMPATIBLE_FOR_ROLLBACK',
         `현재 라이브 DB 스키마(workspace user_version=${currentSchema.workspaceUserVersion}, schema_version=${String(currentSchema.workspaceSchemaVersion)}, research user_version=${String(currentSchema.researchUserVersion)})가 직전 배포 전 스키마(user_version=${lastDeploy.preSchemaUserVersion})와 달라 코드 단독 롤백을 차단했습니다. 스냅샷 복원이 필요하면 'npm run prod:ctl -- restore --snapshot ${lastDeploy.preDeployBackupSnapshot} --confirm-restore'를 사용하세요.`,
@@ -2627,14 +2909,6 @@ export async function runProdCtl(
     }
 
     const releaseLocks = await acquireExclusiveLocks([paths.kisLockPath, paths.prodOpsLockPath]);
-    const cleanupRestoreTempFiles = (): void => {
-      if (!existsSync(paths.dataDir)) return;
-      for (const entryName of readdirSync(paths.dataDir)) {
-        if (entryName.startsWith('.restore-')) {
-          rmSync(join(paths.dataDir, entryName), { force: true });
-        }
-      }
-    };
     try {
       const preStopTimeGuard = evaluateKrxDeployTimeGuard(nowFn());
       if (!preStopTimeGuard.allowed) {
@@ -2652,11 +2926,15 @@ export async function runProdCtl(
           `배포 메타데이터(${paths.lastDeployPath})가 존재하지 않거나 손상되어 코드 롤백을 차단했습니다(Fail-Closed).`,
         );
       }
-      const lockedSchema = readSqliteSchemaSignature(paths.dataDir);
+      const lockedSchema = readSchemaSignature(paths.dataDir);
       if (
         !isSqliteSchemaCompatibleForRollback(
           toBaselineFromMetadata(lockedLastDeploy),
           lockedSchema,
+          {
+            targetReleaseInitialResearchSchema: () =>
+              resolveReleaseInitialResearchSchema(paths.previousDir, probeReleaseResearchSchema),
+          },
         )
       ) {
         throw new ProdCtlError(
@@ -2721,7 +2999,6 @@ export async function runProdCtl(
         healthOk: true,
       };
     } finally {
-      cleanupRestoreTempFiles();
       await releaseLocks();
     }
   }

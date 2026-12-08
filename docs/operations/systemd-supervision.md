@@ -17,7 +17,7 @@
 | 영속 SQLite 원장 | `/home/gon/.local/share/gon-stock03/data` | `0700` | 코드 폴더 외부 영속 DB (`workspace.sqlite` `0600`, `research.sqlite` `0600`) |
 | 백업 스냅샷 | `/home/gon/.local/state/gon-stock03/backups` | `0700` | 평일 `16:10 KST` 및 장후 배포 직전 온라인 백업 보관소 |
 | 복원 리허설 임시 | `/home/gon/.local/state/gon-stock03/rehearsal` | `0700` | 사본 무결성(`PRAGMA integrity_check`) · 행 수 검증 후 `finally` 즉시 삭제 |
-| 배타 잠금 | `/home/gon/.local/state/gon-stock03/prod-ops.lock` · `/tmp/gon-stock03-kis.lock` | `0600` | 정기 백업 타이머와 `prod:ctl` 배포·롤백·복원 간 커널 `flock` 직렬화 |
+| 배타 잠금 | `/home/gon/.local/state/gon-stock03/prod-ops.lock` · `/tmp/gon-stock03-kis.lock` | `0600` | `prod-ops.lock`(정기 백업↔`prod:ctl` 원장·릴리스 교체 직렬화) 및 `kis.lock`(`prod:ctl`↔KIS 배치 CLI 직렬화, 세부 경계는 4.2절 참조) |
 | 호스트 공유 상태 | `/home/gon/.local/state/gon-stock03/{account-leases,kis-ipc}` | `0700` | 단일 호스트 KIS 계좌 배타 Lease 및 토큰/호출 간격 IPC 공유 원장 |
 | 운영 설정/인증 | `/home/gon/.config/gon-stock03/` | `0700` | `infisical-auth.json`(`0600`), 선택 `alert-webhook.env`(`0600`) |
 | 상시 운영 포트 | `127.0.0.1:4303` (호환 UI+API) · `127.0.0.1:4304` (주 API+UI) | 루프백 전용 | 기존 북마크(`http://127.0.0.1:4303/dashboard`, `/paper`) 100% 그대로 유지 |
@@ -123,7 +123,32 @@ npm run prod:ctl -- deploy
   4. 서비스 정지 **전** 온라인 SQLite 백업 생성 + `0700` 격리 사본 복원 리허설(`PRAGMA integrity_check` + 핵심 테이블 행 수 일치 확인 후 임시 사본 즉시 삭제)
   5. 서비스 정지 **전** `.staging-<sha>`에서 `npm ci` + `npm run build` 완료(다운타임 수 초 이내 최소화)
   6. 정지 직전 TOCTOU 재검증 → 단시간 정지 → `active`/`previous` 원자적 교체 → 재기동 → `4304`·`4303` `/api/state`, `/api/research/overview`, `ss` `127.0.0.1` 루프백 단독 바인딩 4중 헬스체크
-  7. 헬스체크 실패 시 DB 스키마 버전(`PRAGMA user_version`)이 동일하면 라이브 SQLite를 건드리지 않고 직전 `previous` 릴리스로 즉시 자동 롤백하며, 스키마가 변경된 경우에는 자동 롤백을 멈추고 안전한 수동 `restore` 명령을 안내합니다.
+  7. 헬스체크 실패 시 WAL·기동 중 스키마 변경 경합을 막기 위해 먼저 `systemctl --user stop gon-stock03.service`로 서비스를 정지한 뒤, 정지 상태와 `4303`/`4304` 루프백 리스너 종료를 검증합니다.
+     - **정지 미확인 Fail-Closed 3개 분기(`HEALTHCHECK_FAILED`)**: ① `systemctl --user is-active` 정지 상태 조회 실패, ② `4303`/`4304` 루프백 리스너 조회 실패, ③ 정지 미확인(서비스가 `inactive`/`failed`가 아니거나 리스너가 1개 이상 잔존) 중 하나라도 발생하면 DB 스키마 판독 및 자동 롤백을 즉시 중단(Fail-Closed)합니다. 이때 `active`에는 실패한 신규 릴리스가, `previous`에는 직전 릴리스가 그대로 남아 있으므로 아래 수동 점검·복구 절차를 따릅니다.
+     - **정지 확인 후 스키마 호환성 판정**: `workspace.sqlite`·`research.sqlite` 스키마가 직전 배포 전 기준과 호환되면 라이브 SQLite를 건드리지 않고 직전 `previous` 릴리스로 즉시 자동 롤백·재기동(`HEALTHCHECK_FAILED_AUTO_ROLLED_BACK`; 롤백 기동마저 실패하면 서비스를 안전 정지하고 `AUTO_ROLLBACK_HEALTHCHECK_FAILED` 보고)합니다. 스키마가 변경되었거나 호환성을 검증할 수 없으면 자동 롤백을 중단(`HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED`)하고 사전 백업 스냅샷 기반 수동 `restore` 명령을 안내합니다.
+- **수동 점검·복구 명령 (Fail-Closed 정지 미확인 또는 자동 롤백 중단 시)**:
+  ```bash
+  # 1) 서비스 상태 · 최근 로그 · 4303/4304 리스너 · 배포 메타(preDeployBackupSnapshot) 확인
+  systemctl --user status gon-stock03.service
+  journalctl --user -u gon-stock03.service -n 100 --no-pager
+  ss -ltnp | grep -E '4303|4304'
+  npm run prod:ctl -- status
+
+  # 2) DB 스키마 변경이 없는 경우 직전 릴리스(previous)로 코드 롤백
+  #    - 서비스가 active로 정상 응답 중이면:
+  npm run prod:ctl -- rollback
+  #    - 서비스가 정지(inactive/failed)되고 4303/4304 리스너가 0건이면(필요 시 먼저 systemctl --user stop gon-stock03.service):
+  npm run prod:ctl -- rollback --offline-service
+
+  # 3) 스키마 변경 등으로 코드 단독 롤백이 차단된 경우(사전 백업 스냅샷 복원 후 오프라인 코드 롤백)
+  systemctl --user stop gon-stock03.service
+  ss -ltnp | grep -E '4303|4304'
+  npm run prod:ctl -- restore --snapshot <사전백업스냅샷> --confirm-restore
+  npm run prod:ctl -- rollback --offline-service
+  ```
+- **병합 후 첫 배포 시 레거시 `previous` 릴리스(`initialResearchSchema` 부재) 주의사항**:
+  - 이 변경 이전 버전으로 배포된 기존 운영 `active` 릴리스(`.release-meta.json`)에는 `initialResearchSchema` 메타데이터가 없습니다. 따라서 병합 후 첫 배포에서 기존 원장에 없던 `research.sqlite`가 실패한 신규 릴리스 기동 중 최초 생성(`absent → created`)되고 헬스체크 실패·자동 롤백 판정에 진입하는 경우에만, `previous` 릴리스의 `server/research/research-store.ts`를 격리 실행하는 레거시 런타임 프로브(10초 타임아웃)에 의존합니다.
+  - 레거시 프로브가 실패(10초 타임아웃 초과, 구 `ResearchStore` 생성자 불일치 등)하면 의도된 Fail-Closed 정지(`HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED`)가 발생하며 자동 롤백이 중단됩니다. 이 경우 `deploy`가 서비스 정지 전에 자동 생성한 사전 백업 스냅샷(`~/srv/gon-stock03/last-deploy.json`의 `preDeployBackupSnapshot`)을 확인해 위 3번 절차대로 수동 `restore --snapshot <사전백업스냅샷> --confirm-restore` 후 `npm run prod:ctl -- rollback --offline-service`로 복구합니다. (장기 운영 원장에 `research.sqlite`가 이미 존재하는 경우에는 이 경로가 발동하지 않으며, 첫 배포 이후 릴리스부터는 `.release-meta.json`에 `initialResearchSchema`가 기록됩니다.)
 - 변경 없이 사전 가드와 실행 계획만 점검하려면 `--dry-run`을 붙입니다(파일·DB·서비스 변이 0바이트 보장):
   ```bash
   npm run prod:ctl -- deploy --dry-run
@@ -161,8 +186,17 @@ npm run prod:ctl -- status
 - 상시 운영 서비스(`Environment=XDG_STATE_HOME=%h/.local/state`)와 동일 사용자의 일반 CLI 실행 모두 동일한 호스트 전역 계좌 Lease 원장(`/home/gon/.local/state/gon-stock03/account-leases/account-leases.sqlite`) 및 KIS IPC 디렉터리(`/home/gon/.local/state/gon-stock03/kis-ipc`)를 공유하여 동일 모의계좌 중복 점유를 커널/SQLite 수준에서 차단합니다.
 - 반면 `npm run dev:isolated`는 KIS 자격증명을 모두 제거한 DEMO 전용 모드이며 `.local/isolated-runtime/{account-leases,kis-ipc}`를 사용하여 운영 상태 디렉터리와 물리적으로도 접촉하지 않습니다.
 
-### 4.2 일일 정기 온라인 백업 및 복원 리허설 (`backup:sqlite` / `backup:verify`)
+### 4.2 일일 정기 온라인 백업 및 복원 리허설 (`backup:sqlite` / `backup:verify`) 및 배타 잠금 경계
 - `gon-stock03-backup.timer`가 평일 `16:10:00 Asia/Seoul`마다 `gon-stock03-backup.service`를 트리거하며, 단일 끊김 없는 `prod-ops.lock` 커널 `flock` 보호 하에 온라인 백업과 `0700` 사본 복원 리허설(`scripts/backup-sqlite.ts --and-verify`, `npm run backup:verify`와 동일 검증 코어)을 한 프로세스 안에서 원자적으로 수행합니다.
+- **잠금 파일 2종의 역할·보장 경계**:
+  | 잠금 파일 | 참여 주체 | 보장 경계 |
+  | --- | --- | --- |
+  | `~/.local/state/gon-stock03/prod-ops.lock` (`0600`) | `gon-stock03-backup.service` ↔ `prod-ctl.ts` (`init`/`deploy`/`rollback`/`restore`) | SQLite 온라인 백업·복원 리허설과 운영 원장 교체·`active`/`previous` 디렉터리 원자적 교체 간 동시 실행 충돌을 직렬화합니다. 사용자 상태 디렉터리(`%h/.local/state`)에 위치하므로 `PrivateTmp=yes` 환경에서도 호스트와 동일 inode를 공유합니다. |
+  | `/tmp/gon-stock03-kis.lock` (`0600`) | `prod-ctl.ts` (`init`/`deploy`/`rollback`/`restore`) ↔ OS `flock -n /tmp/gon-stock03-kis.lock ...`로 래핑 실행하는 KIS 배치·동기화·모의전략 CLI | 장후 일봉 동기화(`flock -n /tmp/gon-stock03-kis.lock npx tsx scripts/sync-adjusted-daily.ts`)·기업행위 수집·외부 KIS 배치 실행 중 `prod:ctl`이 운영 서비스를 정지·교체·복원하지 못하도록 직렬화합니다. (`scripts/sync-adjusted-daily.ts`의 스크립트 내부 자체 잠금 기본값은 `/tmp/gon-stock03-kis-sync.lock`으로 별도이며, `prod:ctl`과의 상호 배제는 위 외부 `flock -n /tmp/gon-stock03-kis.lock` 래핑 실행을 전제로 합니다.) `gon-stock03-backup.service`는 KIS API를 호출하지 않는 읽기 전용 SQLite 온라인 백업이므로 `/tmp/gon-stock03-kis.lock`을 획득하지 않습니다. (`prod-ctl.ts`는 항상 `kis.lock` → `prod-ops.lock` 고정 순서로 양쪽 잠금을 모두 획득해 교착을 방지합니다.) |
+- **`active` 디렉터리 교체 경합 방어 (`WorkingDirectory` vs `flock` 후 `--chdir`) 및 잠금 대기 여유(`-w 240`)**:
+  - `gon-stock03-backup.service`는 `WorkingDirectory=%h/srv/gon-stock03`(교체되지 않는 상위 루트)에서 시작하고, `/usr/bin/flock -F -w 240 %h/.local/state/gon-stock03/prod-ops.lock`으로 배타 잠금을 획득한 **직후** `/usr/bin/env --chdir=%h/srv/gon-stock03/active`로 작업 디렉터리를 재해석한 뒤 `/usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify ...`를 실행합니다.
+  - 이를 통해 `flock` 대기 도중 `prod:ctl deploy`/`rollback`이 `active`를 교체(`rename`)하고 구 `.trash-prev-*`를 삭제하더라도, 백업 프로세스가 구 inode에서 `tsx` 로더를 로드하거나 `ENOENT`로 실패하는 경합을 원천 차단합니다.
+  - 대기 한도 `-w 240`(4분)은 짧은 잠금 경합을 넘기기 위한 상한입니다. 실제 `scripts/prod-ctl.ts`의 기동 헬스체크는 `attempt <= 30`(31회 시도) × (최대 3초 `fetch` + 1초 대기)로 **헬스체크 1회 최악 약 124초**, 자동 롤백 포함 **최악 약 248초**가 걸리며, 여기에 `prod-ops.lock`을 연속 보유한 채 수행하는 사전 온라인 백업·복원 리허설·스테이징 빌드(`npm ci`·`npm run build`) 시간까지 더해집니다. 따라서 평일 정규 `16:10 KST` 백업은 KRX 시간 가드(`08:00~16:45 KST`)로 배포와 분리되지만, 호스트 재부팅 후 `Persistent=true` 지연 백업이나 수동 백업이 장후 배포와 겹치면 `-w 240`이 이를 흡수하지 못하고 `flock` 타임아웃(비0 종료)이 발생하는 것이 정상 기대 동작입니다. 이 경우에도 데이터·SQLite 원장 오염 없이 Fail-Closed로 안전하게 종료되며(배포 직전 온라인 백업은 `deploy`가 별도로 생성), 장후 배포 창에서는 `gon-stock03-backup.timer`/수동 백업 비실행 여부를 먼저 확인(`systemctl --user is-active gon-stock03-backup.service`)하고 타임아웃으로 종료된 백업은 배포 완료 후 `systemctl --user start gon-stock03-backup.service`로 재실행합니다.
 - 수동 점검이 필요할 때:
   ```bash
   npm run backup:verify -- --backup-dir ~/.local/state/gon-stock03/backups --live-data-dir ~/.local/share/gon-stock03/data --temp-dir ~/.local/state/gon-stock03/rehearsal

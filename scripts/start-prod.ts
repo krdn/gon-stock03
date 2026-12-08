@@ -60,14 +60,7 @@ const FORBIDDEN_CONTRACT_OR_APPROVAL_ENV_KEYS = [
   'KIS_PAPER_APPROVAL_FILE',
 ] as const;
 
-const FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS = [
-  'KIS_APP_KEY',
-  'KIS_APP_SECRET',
-  'KIS_CANO',
-  'KIS_ACNT_PRDT_CD',
-] as const;
-
-const TRACKED_INJECTABLE_SECRET_KEYS = [
+export const FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS = [
   'KIS_APP_KEY',
   'KIS_APP_SECRET',
   'KIS_CANO',
@@ -75,6 +68,8 @@ const TRACKED_INJECTABLE_SECRET_KEYS = [
   'OPENDART_API_KEY',
   'KIS_HTS_ID',
 ] as const;
+
+const TRACKED_INJECTABLE_SECRET_KEYS = FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS;
 
 const safeSecret = z
   .string()
@@ -158,7 +153,7 @@ export function assertNoPreInjectedPlaintextKisEnv(env: NodeJS.ProcessEnv): void
   if (present.length > 0) {
     throw new ProdBootstrapError(
       'INLINE_KIS_SECRET_FORBIDDEN',
-      `보안 정책상 프로덕션 환경변수(/proc/PID/environ)에 평문 KIS 자격증명(${present.join(', ')})을 사전 주입할 수 없습니다. 0600 권한의 INFISICAL_AUTH_FILE을 통한 인프로세스 메모리 주입만 허용됩니다.`,
+      `보안 정책상 프로덕션 환경변수(/proc/PID/environ)에 평문 KIS·외부 API 자격증명(${present.join(', ')})을 사전 주입할 수 없습니다. 0600 권한의 INFISICAL_AUTH_FILE을 통한 인프로세스 메모리 주입만 허용됩니다.`,
     );
   }
 }

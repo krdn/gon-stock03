@@ -1157,10 +1157,18 @@ test('4. [1-4] systemd --user 유닛 템플릿 3종 및 한국어 운영 문서 
   assert.equal(mainUnit.includes('User=root'), false, '비루트 실행이어야 한다');
 
   assert.ok(backupUnit.includes('Type=oneshot'));
-  assert.ok(backupUnit.includes('WorkingDirectory=%h/srv/gon-stock03/active'));
+  assert.ok(backupUnit.includes('WorkingDirectory=%h/srv/gon-stock03\n'));
+  assert.equal(
+    backupUnit.includes('WorkingDirectory=%h/srv/gon-stock03/active'),
+    false,
+    'flock 대기 중 active 교체 경합을 막기 위해 WorkingDirectory는 고정 상위 루트여야 한다',
+  );
   assert.ok(backupUnit.includes('UMask=0077'));
   assert.ok(backupUnit.includes('NoNewPrivileges=yes'));
-  assert.ok(backupUnit.includes('/usr/bin/flock -w 120 %h/.local/state/gon-stock03/prod-ops.lock'));
+  assert.ok(backupUnit.includes('/usr/bin/flock -F -w 240 %h/.local/state/gon-stock03/prod-ops.lock'));
+  assert.ok(
+    backupUnit.includes('/usr/bin/env --chdir=%h/srv/gon-stock03/active /usr/bin/node --import tsx'),
+  );
   assert.equal(
     backupUnit.includes('ExecStartPost='),
     false,
@@ -1179,7 +1187,18 @@ test('4. [1-4] systemd --user 유닛 템플릿 3종 및 한국어 운영 문서 
   assert.ok(backupTimer.includes('AccuracySec=1min'));
   assert.ok(backupTimer.includes('WantedBy=timers.target'));
 
-  for (const keyword of ['0600', '127.0.0.1', 'backup:verify', 'GON_STOCK_ALERT_WEBHOOK_URL', 'protectiveResumeOnRestart']) {
+  for (const keyword of [
+    '0600',
+    '127.0.0.1',
+    'backup:verify',
+    'GON_STOCK_ALERT_WEBHOOK_URL',
+    'protectiveResumeOnRestart',
+    'prod-ops.lock',
+    '/tmp/gon-stock03-kis.lock',
+    '/tmp/gon-stock03-kis-sync.lock',
+    '-w 240',
+    '--chdir=%h/srv/gon-stock03/active',
+  ]) {
     assert.ok(guideDoc.includes(keyword), `운영 가이드에 ${keyword} 안내가 포함되어야 한다`);
   }
 });
