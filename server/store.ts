@@ -7897,6 +7897,46 @@ export class Store {
   }
 
   /**
+   * 지정 `verified` 스냅샷보다 `as_of_date`가 더 최신이거나, 동일 `as_of_date`에서 더 뒤에 적재된
+   * 모든 `rejected` 스냅샷 메타데이터를 최신순으로 동기 조회한다(내용 검증 거부에 의한 과거 `verified` 무효화 판정용).
+   */
+  listEtfRejectedSnapshotsNewerThan(params: {
+    readonly etfCode: string;
+    readonly asOfDate: string;
+    readonly fetchedAt: string;
+    readonly id: number;
+  }): StoredEtfConstituentSnapshotMeta[] {
+    if (!ETF_SYMBOL_CODE_REGEX.test(params.etfCode)) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT *
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ?
+           AND status = 'rejected'
+           AND (
+             as_of_date > ?
+             OR (
+               as_of_date = ?
+               AND (
+                 fetched_at > ?
+                 OR (fetched_at = ? AND id > ?)
+               )
+             )
+           )
+         ORDER BY as_of_date DESC, fetched_at DESC, id DESC`,
+      )
+      .all(
+        params.etfCode,
+        params.asOfDate,
+        params.asOfDate,
+        params.fetchedAt,
+        params.fetchedAt,
+        params.id,
+      ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapEtfSnapshotMetaRow(r));
+  }
+
+  /**
    * 저장된 ETF별 최신 `verified`·`rejected` 스냅샷 요약을 조회한다 (`GET /api/data/etf-pdf`용).
    * - `codes`가 명시되면(`[]` 포함) 해당 코드만 조회하고, 생략(`undefined`) 시 `defaultLimit`(기본 `50`)까지만 조회한다.
    */

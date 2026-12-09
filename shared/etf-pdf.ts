@@ -71,6 +71,13 @@ export const ALLOWED_EXACT_KRW_CASH_NAMES: ReadonlySet<string> = new Set([
   'KRW',
 ]);
 
+/** `KRD010010001` 표준 원화현금 코드에 결합 가능한 허용 명칭 집합(`ALLOWED_EXACT_KRW_CASH_NAMES` + `설정현금` + 빈 문자열). */
+export const ALLOWED_KSD_KRW_CASH_CODE_NAMES: ReadonlySet<string> = new Set([
+  ...ALLOWED_EXACT_KRW_CASH_NAMES,
+  '설정현금',
+  '',
+]);
+
 /**
  * 파생상품·상장지수채권(선물·옵션·스왑·워런트·ELW·ETN·레버리지·인버스 등) 행 즉시 거부 정규식.
  * - KRX 전체 비-ETF 상장주 2,772종 전수 대조 검증 결과 `007610`(`선도전기`) 오탐 방지를 위해
@@ -363,6 +370,7 @@ export type ClassifiedEtfPdfRow =
       readonly code: string;
       readonly name: string;
       readonly isFundOfFunds: boolean;
+      readonly isCashCodeNameConflict?: boolean;
       readonly reason: string;
     }
   | {
@@ -410,6 +418,24 @@ export function classifyEtfPdfRow(
     };
   }
 
+  if (code === KSD_KRW_CASH_CODE) {
+    if (ALLOWED_KSD_KRW_CASH_CODE_NAMES.has(name)) {
+      return {
+        kind: 'cash',
+        code: KSD_KRW_CASH_CODE,
+        name: name || '원화예금',
+      };
+    }
+    return {
+      kind: 'non_equity',
+      code,
+      name,
+      isFundOfFunds: false,
+      isCashCodeNameConflict: true,
+      reason: 'KRD010010001 현금 코드와 비현금 명칭 모순',
+    };
+  }
+
   if (EXPLICIT_NON_CASH_NON_EQUITY_NAME_PATTERN.test(name)) {
     return {
       kind: 'non_equity',
@@ -420,24 +446,26 @@ export function classifyEtfPdfRow(
     };
   }
 
-  if (code === KSD_KRW_CASH_CODE) {
-    return {
-      kind: 'cash',
-      code: KSD_KRW_CASH_CODE,
-      name: name || '원화예금',
-    };
-  }
-
-  if (ALLOWED_EXACT_KRW_CASH_NAMES.has(name)) {
+  if (ALLOWED_EXACT_KRW_CASH_NAMES.has(name) || name === '설정현금') {
     const collidesWithListedSecurity =
       Boolean(context?.knownEtfCodes?.has(code)) ||
       Boolean(context?.knownStockCodes?.has(code)) ||
       (DOMESTIC_EQUITY_CODE_REGEX.test(code) && code !== '000000');
-    if (!collidesWithListedSecurity) {
+    if (!collidesWithListedSecurity && ALLOWED_EXACT_KRW_CASH_NAMES.has(name)) {
       return {
         kind: 'cash',
         code: KSD_KRW_CASH_CODE,
         name,
+      };
+    }
+    if (collidesWithListedSecurity) {
+      return {
+        kind: 'non_equity',
+        code,
+        name,
+        isFundOfFunds: Boolean(code && context?.knownEtfCodes?.has(code)),
+        isCashCodeNameConflict: true,
+        reason: '현금 명칭과 상장 증권 코드 모순',
       };
     }
   }
@@ -520,6 +548,7 @@ export type EtfPdfRejectReasonCode =
   | 'MISSING_WEIGHT_BASIS'
   | 'PARTIAL_REPORTED_RATIO'
   | 'DERIVATIVE_ROW_DETECTED'
+  | 'CASH_CODE_NAME_CONFLICT'
   | 'FUND_OF_FUNDS_CONSTITUENT'
   | 'NON_EQUITY_NONZERO_SHARES'
   | 'NON_POSITIVE_TOTAL_EVAL_AMOUNT'
@@ -659,6 +688,9 @@ export function validateAndNormalizeEtfPdfRows(
     });
     if (classified.kind === 'derivative') {
       return reject('DERIVATIVE_ROW_DETECTED', `파생상품 행 감지(${classified.reason})`);
+    }
+    if (classified.kind === 'non_equity' && classified.isCashCodeNameConflict) {
+      return reject('CASH_CODE_NAME_CONFLICT', `현금 코드·명칭 모순 감지(${classified.reason})`);
     }
     if (classified.kind === 'non_equity' && classified.isFundOfFunds) {
       return reject(
