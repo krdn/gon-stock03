@@ -11,6 +11,8 @@ import type {
   FrozenDatasetManifest,
   FrozenSymbolManifestEntry,
   FrozenSymbolPayload,
+  Stage3ExtendedManifest,
+  Stage3SymbolManifestEntry,
 } from '../../scripts/collect-alpha-2024-2026-cache.ts';
 import type { MacroSeriesId } from '../macro-history.ts';
 import {
@@ -26,6 +28,7 @@ import type {
   AlignedAssetSeries,
   MacroSeriesMap,
   ResearchDailyBar,
+  StrategyTierScope,
 } from './alpha-2024-2026-types.ts';
 import type { AlphaUniverseTier } from './alpha-2024-2026-universe.ts';
 
@@ -1066,18 +1069,37 @@ export function computeAxis3MeanReversionSignalsAtMorning(params: {
   baseCandidateCodes: readonly string[];
   pair2xByBase1xCode: ReadonlyMap<string, string>;
   cfg: Axis3MeanReversionParams;
+  /**
+   * 다중 슬리브 앙상블 격리용: 이 슬리브 자신이 진입한 가상 보유 상태(`code -> entryDayIndex`).
+   * 지정 시 `ctx.holdings`(타 슬리브 보유분 포함)를 읽지 않아 슬리브 간 상태 오염을 100% 차단한다.
+   */
+  isolatedSleeveHoldings?: ReadonlyMap<string, number>;
 }): {
   keepCodes: Set<string>;
   newEntryCodes: string[];
 } {
-  const { ctx, assetsByCode, baseCandidateCodes, pair2xByBase1xCode, cfg } = params;
+  const {
+    ctx,
+    assetsByCode,
+    baseCandidateCodes,
+    pair2xByBase1xCode,
+    cfg,
+    isolatedSleeveHoldings,
+  } = params;
   const rsiP = Math.max(2, Math.round(cfg.rsiPeriod));
   const maxHold = Math.max(1, Math.round(cfg.maxHoldDays));
   const maxPos = Math.max(1, Math.round(cfg.maxPositions));
 
   const keepCodes = new Set<string>();
-  for (const [heldCode, held] of ctx.holdings.entries()) {
-    if (held.holdingTradingDays >= maxHold) continue;
+  const heldEntries: Array<[string, number]> = isolatedSleeveHoldings
+    ? [...isolatedSleeveHoldings.entries()].map(([code, entryIdx]) => [
+        code,
+        Math.max(0, ctx.dayIndex - entryIdx),
+      ])
+    : [...ctx.holdings.entries()].map(([code, held]) => [code, held.holdingTradingDays]);
+
+  for (const [heldCode, holdingTradingDays] of heldEntries) {
+    if (holdingTradingDays >= maxHold) continue;
     const h = ctx.history(heldCode);
     const prev = h?.prevBar();
     const prev2 = h && h.endExclusive >= 2 ? h.barAt(h.endExclusive - 2) : null;
@@ -1161,24 +1183,40 @@ export function buildAxis3OversoldMeanReversionStrategy(
     axis: 'axis3_reversion',
     tierScope: cfg.tierScope,
     allowsLeverageAndInverse: cfg.allowLeverage,
-    createRunner: () => (ctx: MorningDecisionContext): MorningExecutionPlan => {
-      const { keepCodes, newEntryCodes } = computeAxis3MeanReversionSignalsAtMorning({
-        ctx,
-        assetsByCode,
-        baseCandidateCodes,
-        pair2xByBase1xCode,
-        cfg,
-      });
+    createRunner: () => {
+      // 슬리브 전용 독립 보유 상태 (타 슬리브의 ctx.holdings 오염 원천 차단!)
+      const ownSleeveHoldings = new Map<string, number>(); // code -> entryDayIndex
+      return (ctx: MorningDecisionContext): MorningExecutionPlan => {
+        const { keepCodes, newEntryCodes } = computeAxis3MeanReversionSignalsAtMorning({
+          ctx,
+          assetsByCode,
+          baseCandidateCodes,
+          pair2xByBase1xCode,
+          cfg,
+          isolatedSleeveHoldings: ownSleeveHoldings,
+        });
 
-      const activeCodes = [...keepCodes, ...newEntryCodes];
-      const slotW = 1 / maxPos;
-      const weights: Record<string, number> = {};
-      for (const c of activeCodes) {
-        weights[c] = slotW;
-      }
-      return {
-        openTargetWeights: weights,
-        rebalanceBandAbs: 0.08,
+        for (const existingCode of [...ownSleeveHoldings.keys()]) {
+          if (!keepCodes.has(existingCode)) {
+            ownSleeveHoldings.delete(existingCode);
+          }
+        }
+        for (const newCode of newEntryCodes) {
+          if (!ownSleeveHoldings.has(newCode)) {
+            ownSleeveHoldings.set(newCode, ctx.dayIndex);
+          }
+        }
+
+        const activeCodes = [...keepCodes, ...newEntryCodes];
+        const slotW = 1 / maxPos;
+        const weights: Record<string, number> = {};
+        for (const c of activeCodes) {
+          weights[c] = slotW;
+        }
+        return {
+          openTargetWeights: weights,
+          rebalanceBandAbs: 0.08,
+        };
       };
     },
   };
@@ -1363,9 +1401,18 @@ export function buildAxis4OrthogonalEnsembleStrategy(
       let latestMrW: Record<string, number> = {};
 
       return (ctx: MorningDecisionContext): MorningExecutionPlan => {
-        const pMom = runMom(ctx);
-        const pBrk = runBrk(ctx);
-        const pMr = runMr(ctx);
+        const filterHoldingsForSleeve = (
+          sleeveWeights: Readonly<Record<string, number>>,
+        ): MorningDecisionContext => {
+          const filtered = new Map(
+            [...ctx.holdings.entries()].filter(([code]) => (sleeveWeights[code] ?? 0) > 1e-6),
+          );
+          return { ...ctx, holdings: filtered };
+        };
+
+        const pMom = runMom(filterHoldingsForSleeve(latestMomW));
+        const pBrk = runBrk(filterHoldingsForSleeve(latestBrkW));
+        const pMr = runMr(filterHoldingsForSleeve(latestMrW));
 
         let anyUpdated = false;
         if (pMom.openTargetWeights !== null) {
@@ -1442,6 +1489,676 @@ export function buildAxis4OrthogonalEnsembleStrategy(
         return {
           openTargetWeights: combined,
           rebalanceBandAbs: 0.06,
+        };
+      };
+    },
+  };
+}
+
+// ============================================================================
+// 7. Stage 3: Zero-Snooping Extended Dataset Loader & Pure Canonical Strategies
+//    (<= 4 Standard Textbook Parameters, Zero Hand-Crafted Magic Constants)
+// ============================================================================
+
+export interface LoadedStage3ResearchDataset {
+  readonly manifest: Stage3ExtendedManifest;
+  readonly calendarDates: readonly string[];
+  readonly macro: MacroSeriesMap;
+  readonly allAssetsByCode: ReadonlyMap<string, AlignedAssetSeries>;
+  /** KRX 마스터 전수 점검 통과 비-머니마켓 ETF 전체 코드 목록. */
+  readonly allMasterEtfCodes: readonly string[];
+  /** 순수 거시(Tier A) 비-머니마켓 ETF 코드 목록. */
+  readonly tierAMasterEtfCodes: readonly string[];
+  /** 머니마켓·단기금리(KOFR/CD금리) 참고 ETF 코드 목록. */
+  readonly cashParkingEtfCodes: readonly string[];
+  /** 2022년(2022-01-03..2022-12-29) 연간 중앙값 거래대금 상위 30개 국내 대형 보통주 (합병 소멸주 포함). */
+  readonly top30Stock2022MedianCodes: readonly string[];
+  /** 2022년 연간 중앙값 거래대금 상위 40개 국내 대형 보통주 (합병 소멸주 포함). */
+  readonly top40Stock2022MedianCodes: readonly string[];
+  /** 2022년 연간 일평균 거래대금 상위 30개 국내 대형 보통주 (합병 소멸주 포함). */
+  readonly top30Stock2022MeanCodes: readonly string[];
+  /** 2022년 연간 일평균 거래대금 상위 40개 국내 대형 보통주 (합병 소멸주 포함). */
+  readonly top40Stock2022MeanCodes: readonly string[];
+  /** 2022년 상위 대형주 중 2023~2026 사이 흡수합병·상장폐지로 중도 소멸한 종목 목록. */
+  readonly mergedOrDelistedStockEntries: readonly Stage3SymbolManifestEntry[];
+}
+
+export function loadStage3ExtendedResearchDataset(
+  cacheDir: string,
+): LoadedStage3ResearchDataset {
+  const manifestRaw = readFileSync(join(cacheDir, 'manifest-stage3.json'), 'utf8');
+  const manifest = JSON.parse(manifestRaw) as Stage3ExtendedManifest;
+
+  const macroAbs = join(cacheDir, manifest.macroFile.fileRelPath);
+  const macroRaw = readFileSync(macroAbs, 'utf8');
+  if (sha256Hex(macroRaw) !== manifest.macroFile.sha256) {
+    throw new Error('macro.json SHA-256 무결성 검증에 실패했습니다.');
+  }
+  const macro = (JSON.parse(macroRaw) as { series: MacroSeriesMap }).series;
+
+  const etfCensusRaw = readFileSync(
+    join(cacheDir, manifest.etfMasterCensusSummary.censusFileRelPath),
+    'utf8',
+  );
+  if (sha256Hex(etfCensusRaw) !== manifest.etfMasterCensusSummary.censusSha256) {
+    throw new Error('etf-master-census.json SHA-256 무결성 검증에 실패했습니다.');
+  }
+  const stockCensusRaw = readFileSync(
+    join(cacheDir, manifest.stock2022CensusSummary.censusFileRelPath),
+    'utf8',
+  );
+  if (sha256Hex(stockCensusRaw) !== manifest.stock2022CensusSummary.censusSha256) {
+    throw new Error('stock-2022-census.json SHA-256 무결성 검증에 실패했습니다.');
+  }
+
+  const rawPayloads = new Map<
+    string,
+    { entry: Stage3SymbolManifestEntry; payload: FrozenSymbolPayload }
+  >();
+  for (const entry of manifest.symbols) {
+    const absPath = join(cacheDir, entry.fileRelPath);
+    const raw = readFileSync(absPath, 'utf8');
+    if (sha256Hex(raw) !== entry.sha256) {
+      throw new Error(`종목 ${entry.code} 캐시 파일 SHA-256 불일치!`);
+    }
+    rawPayloads.set(entry.code, {
+      entry,
+      payload: JSON.parse(raw) as FrozenSymbolPayload,
+    });
+  }
+
+  const master069500 = rawPayloads.get('069500');
+  if (!master069500 || master069500.payload.bars.length === 0) {
+    throw new Error('마스터 달력 기준 종목(069500) 캐시 누락');
+  }
+  const calendarDates = master069500.payload.bars.map((b) => b.date);
+  const dateToIdx = new Map<string, number>();
+  calendarDates.forEach((d, i) => dateToIdx.set(d, i));
+
+  const allAssetsByCode = new Map<string, AlignedAssetSeries>();
+  for (const [code, { entry, payload }] of rawPayloads.entries()) {
+    if (payload.bars.length === 0) continue;
+    const aligned: (ResearchDailyBar | null)[] = new Array(calendarDates.length).fill(null);
+    for (const b of payload.bars) {
+      const idx = dateToIdx.get(b.date);
+      if (idx !== undefined) {
+        aligned[idx] = {
+          date: b.date,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume,
+          tradingValue: b.tradingValue,
+        };
+      }
+    }
+    allAssetsByCode.set(code, {
+      spec: entry,
+      actualName: entry.actualName,
+      firstBarDate: entry.firstBarDate ?? payload.bars[0].date,
+      lastBarDate: entry.lastBarDate ?? payload.bars[payload.bars.length - 1].date,
+      median2022TradingValueWon: entry.median2022TradingValueWon,
+      mean2022TradingValueWon: entry.mean2022TradingValueWon,
+      rank2022StockMedianTv: entry.rank2022StockMedianTv,
+      rank2022StockMeanTv: entry.rank2022StockMeanTv,
+      delistedOrMergedBeforeEnd: entry.delistedOrMergedBeforeEnd,
+      median2023TradingValueWon: entry.median2023TradingValueWon,
+      mean2023TradingValueWon: entry.mean2023TradingValueWon,
+      warmupBarsBefore2023: entry.warmupBarsBefore2023,
+      warmupBarsBefore2024: entry.warmupBarsBefore2024,
+      alignedBars: aligned,
+    });
+  }
+
+  const etfEntries = manifest.symbols.filter(
+    (s) => s.instrumentKind !== 'stock' && s.eligibleDateRange,
+  );
+  const allMasterEtfCodes = etfEntries
+    .filter((s) => s.role !== 'cash_parking_1x')
+    .map((s) => s.code);
+  const tierAMasterEtfCodes = etfEntries
+    .filter((s) => s.tier === 'A' && s.role !== 'cash_parking_1x')
+    .map((s) => s.code);
+  const cashParkingEtfCodes = etfEntries
+    .filter((s) => s.role === 'cash_parking_1x')
+    .map((s) => s.code);
+
+  const stockEntries = manifest.symbols.filter((s) => s.instrumentKind === 'stock');
+  const byMed22 = stockEntries
+    .filter((s) => s.rank2022StockMedianTv !== null)
+    .sort((a, b) => a.rank2022StockMedianTv! - b.rank2022StockMedianTv!);
+  const byMean22 = stockEntries
+    .filter((s) => s.rank2022StockMeanTv !== null)
+    .sort((a, b) => a.rank2022StockMeanTv! - b.rank2022StockMeanTv!);
+
+  return {
+    manifest,
+    calendarDates,
+    macro,
+    allAssetsByCode,
+    allMasterEtfCodes,
+    tierAMasterEtfCodes,
+    cashParkingEtfCodes,
+    top30Stock2022MedianCodes: byMed22
+      .filter((s) => s.rank2022StockMedianTv! <= 30)
+      .map((s) => s.code),
+    top40Stock2022MedianCodes: byMed22
+      .filter((s) => s.rank2022StockMedianTv! <= 40)
+      .map((s) => s.code),
+    top30Stock2022MeanCodes: byMean22
+      .filter((s) => s.rank2022StockMeanTv! <= 30)
+      .map((s) => s.code),
+    top40Stock2022MeanCodes: byMean22
+      .filter((s) => s.rank2022StockMeanTv! <= 40)
+      .map((s) => s.code),
+    mergedOrDelistedStockEntries: stockEntries.filter((s) => s.delistedOrMergedBeforeEnd),
+  };
+}
+
+/**
+ * 실험 A: 무스누핑(Zero-Snooping) KRX ETF 마스터 전수 기반 `T-1` 롤링 유동성 + 동적 기초지수 클러스터 중복 제거 표준 모멘텀.
+ *
+ * 자유도 제약 (표준 파라미터 <= 4개, 수작업 매직 넘버 0개):
+ * 1. `baseLookbackDays` (표준 `20`일 -> `[L, 3L, 6L] = [20, 60, 120]` 1/3 균등 가중 수익률 ÷ `L`일 실현변동성)
+ * 2. `trendSmaDays` (표준 `60`일 또는 `120`일 절대 추세 필터: `Close[T-1] > SMA[T-1]` & `평균수익률 > 0`)
+ * 3. `topN` (표준 `2` 또는 `3`종목 슬롯)
+ * 4. `rebalanceEveryDays` (표준 `5`일 주간 또는 `10`일 격주 정기 리밸런싱 전용)
+ */
+export interface ZeroSnoopingMasterEtfMomentumParams {
+  readonly baseLookbackDays: number; // 표준 20
+  readonly trendSmaDays: number; // 표준 60 또는 120
+  readonly topN: number; // 표준 2 또는 3
+  readonly rebalanceEveryDays: number; // 표준 5 또는 10
+  /** 매 시점 T-1 60거래일 중앙값 거래대금 하한 (10억 / 20억 / 30억 / 50억 / 100억 연속 스윕). */
+  readonly rolling60dMinAdvWon: number;
+  readonly tierScope: 'A' | 'AB';
+  /** 1x 전용(false) vs T-1 고유동성 1x/2x 변동성 타기팅 + 하락장 방어 자산 허용(true). */
+  readonly allowLeverageAndInverse: boolean;
+  /** allowLeverageAndInverse === true 일 때 표준 목표 변동성 (예: 30 또는 35; 1x 전용에서는 미사용). */
+  readonly targetAnnualVolPct?: number;
+  /** 선택된 자산 수가 topN 미만일 때 빈 슬롯을 현금으로 둘지(false, 기본 1/topN 고정 슬롯) 선택 자산에 재분배할지(true, 1/K). */
+  readonly concentrateAvailableWinners?: boolean;
+  /**
+   * 추가 자유도 0개 표준 보호 청산: 이미 정의된 단기 주기 `L`(`baseLookbackDays`, 예: 20일)의 `SMA(L)`을 함께 사용해
+   * 진입 시 `Close > SMA(L) && Close > SMA(trendSmaDays)`를 요구하고, 비리밸런싱 날에도 보유 종목이 `Close < SMA(L)`로 이탈하면
+   * 익일 시가에 해당 종목만 현금으로 즉시 청산할지 여부 (매직 배수 0.99/0.985 일절 없음).
+   */
+  readonly useFastSmaProtectiveExit?: boolean;
+}
+
+export function buildZeroSnoopingMasterEtfMomentumStrategy(
+  id: string,
+  label: string,
+  assetsByCode: ReadonlyMap<string, AlignedAssetSeries>,
+  masterEtfCodes: readonly string[],
+  cfg: ZeroSnoopingMasterEtfMomentumParams,
+): MultiAssetStrategyDefinition {
+  const L = Math.max(5, Math.round(cfg.baseLookbackDays));
+  const smaP = Math.max(15, Math.round(cfg.trendSmaDays));
+  const topN = Math.max(1, Math.round(cfg.topN));
+  const rebDays = Math.max(1, Math.round(cfg.rebalanceEveryDays));
+  const minAdv60 = Math.max(0, cfg.rolling60dMinAdvWon);
+
+  return {
+    id,
+    label,
+    axis: 'expA_etf_master',
+    tierScope: cfg.tierScope,
+    allowsLeverageAndInverse: cfg.allowLeverageAndInverse,
+    createRunner: () => {
+      let stepCounter = 0;
+      return (ctx: MorningDecisionContext): MorningExecutionPlan => {
+        const isRebalance = stepCounter % rebDays === 0;
+        stepCounter += 1;
+        if (!isRebalance) {
+          if (cfg.useFastSmaProtectiveExit && ctx.holdings.size > 0) {
+            const exits: string[] = [];
+            for (const [heldCode] of ctx.holdings.entries()) {
+              const h = ctx.history(heldCode);
+              const prev = h?.prevBar();
+              const smaFast = h?.smaClose(L) ?? null;
+              if (prev && smaFast !== null && prev.close < smaFast) {
+                exits.push(heldCode);
+              }
+            }
+            if (exits.length > 0) {
+              return { openTargetWeights: null, explicitExitAtOpenCodes: exits };
+            }
+          }
+          return { openTargetWeights: null };
+        }
+
+        // 1) T-1 60일 중앙값 거래대금 >= minAdv60 통과 종목만 추출 후,
+        //    동일 기초지수 클러스터(duplicateBenchmarkGroup) 내 T-1 최고 유동성 대표 1종만 동적 선택
+        const best1xByCluster = new Map<string, { code: string; adv60: number }>();
+        const best2xByFamily = new Map<string, { code: string; adv60: number }>();
+
+        for (const code of masterEtfCodes) {
+          const series = assetsByCode.get(code);
+          if (!series) continue;
+          const { spec } = series;
+          if (spec.role === 'cash_parking_1x' || spec.instrumentKind === 'stock') continue;
+          if (cfg.tierScope === 'A' && spec.tier !== 'A') continue;
+
+          const h = ctx.history(code);
+          const adv60 = h?.medianTradingValue(60) ?? null;
+          if (adv60 === null || adv60 < minAdv60) continue;
+
+          if (Math.abs(spec.leverageMultiple) === 1) {
+            if (!cfg.allowLeverageAndInverse && spec.role.includes('inverse')) continue;
+            const prevBest = best1xByCluster.get(spec.duplicateBenchmarkGroup);
+            if (!prevBest || adv60 > prevBest.adv60) {
+              best1xByCluster.set(spec.duplicateBenchmarkGroup, { code, adv60 });
+            }
+          } else if (cfg.allowLeverageAndInverse && Math.abs(spec.leverageMultiple) === 2) {
+            if (spec.leveragePairFamily) {
+              const prev2x = best2xByFamily.get(spec.leveragePairFamily);
+              if (!prev2x || adv60 > prev2x.adv60) {
+                best2xByFamily.set(spec.leveragePairFamily, { code, adv60 });
+              }
+            } else {
+              // 1x 쌍이 없는 단독 -2x (예: 달러인버스2X)
+              const prevBest = best1xByCluster.get(spec.duplicateBenchmarkGroup);
+              if (!prevBest || adv60 > prevBest.adv60) {
+                best1xByCluster.set(spec.duplicateBenchmarkGroup, { code, adv60 });
+              }
+            }
+          }
+        }
+
+        const kospiH = ctx.history('069500');
+        const kospiPrev = kospiH?.prevBar()?.close ?? null;
+        const kospiSma = kospiH?.smaClose(smaP) ?? null;
+        const kospiBear =
+          kospiPrev !== null && kospiSma !== null && kospiPrev < kospiSma;
+
+        interface ClusterScore {
+          code: string;
+          score: number;
+          volPct: number;
+          isInverse: boolean;
+          pairFamily: string | null;
+        }
+        const longWinners: ClusterScore[] = [];
+        const inverseWinners: ClusterScore[] = [];
+
+        for (const { code } of best1xByCluster.values()) {
+          const series = assetsByCode.get(code)!;
+          const isInverse = series.spec.role.includes('inverse');
+          if (isInverse && !kospiBear) continue;
+
+          const h = ctx.history(code);
+          if (!h) continue;
+          const prev = h.prevBar();
+          const sma = h.smaClose(smaP);
+          const smaFast = cfg.useFastSmaProtectiveExit ? h.smaClose(L) : sma;
+          const r1 = h.returnPct(L);
+          const r3 = h.returnPct(3 * L);
+          const r6 = h.returnPct(6 * L);
+          const vol = h.realizedAnnualVolPct(L);
+          if (
+            !prev ||
+            sma === null ||
+            smaFast === null ||
+            r1 === null ||
+            r3 === null ||
+            r6 === null ||
+            vol === null ||
+            vol <= 0.5
+          ) {
+            continue;
+          }
+
+          const blended = (r1 + r3 + r6) / 3;
+          if (prev.close <= sma || prev.close <= smaFast || blended <= 0) continue;
+
+          const score = blended / vol;
+          const item: ClusterScore = {
+            code,
+            score,
+            volPct: vol,
+            isInverse,
+            pairFamily: series.spec.leveragePairFamily,
+          };
+          if (isInverse) inverseWinners.push(item);
+          else longWinners.push(item);
+        }
+
+        longWinners.sort((a, b) => b.score - a.score);
+        inverseWinners.sort((a, b) => b.score - a.score);
+
+        // 정방향/안전자산(주식·금·달러·채권) 상승 추세 우선 배정 후 빈 슬롯에만 하락장 인버스 폴백
+        const selected = [
+          ...longWinners.slice(0, topN),
+          ...inverseWinners.slice(0, Math.max(0, topN - longWinners.length)),
+        ].slice(0, topN);
+
+        if (selected.length === 0) {
+          return { openTargetWeights: {}, rebalanceBandAbs: 0.05 };
+        }
+
+        const slotShare = cfg.concentrateAvailableWinners
+          ? 1 / selected.length
+          : 1 / topN;
+        const weights: Record<string, number> = {};
+
+        for (const item of selected) {
+          if (!cfg.allowLeverageAndInverse || !cfg.targetAnnualVolPct) {
+            weights[item.code] = (weights[item.code] ?? 0) + slotShare;
+            continue;
+          }
+          const pair2xCode = item.pairFamily
+            ? best2xByFamily.get(item.pairFamily)?.code
+            : undefined;
+          const interp = interpolateSpot1x2xWeights({
+            targetAnnualVolPct: cfg.targetAnnualVolPct,
+            realizedAnnualVolPct: item.volPct,
+            allow2x: true,
+            has2xPair: pair2xCode !== undefined,
+            maxLeverage: 2.0,
+          });
+          if (interp.weight1x > 1e-6) {
+            weights[item.code] = (weights[item.code] ?? 0) + slotShare * interp.weight1x;
+          }
+          if (pair2xCode && interp.weight2x > 1e-6) {
+            weights[pair2xCode] = (weights[pair2xCode] ?? 0) + slotShare * interp.weight2x;
+          }
+        }
+
+        return {
+          openTargetWeights: weights,
+          rebalanceBandAbs: 0.05,
+        };
+      };
+    },
+  };
+}
+
+/**
+ * 실험 B: 양도세·금융소득종합과세 0% 국내 초유동성 대형 보통주(2022년 거래대금 기계적 상위 N종) + 거시 방어 ETF 하이브리드 표준 전략.
+ *
+ * 자유도 제약 (표준 파라미터 <= 4개, 수작업 매직 넘버 0개):
+ * 1. `baseLookbackDays` (표준 `20`일 -> `[20, 60, 120]` 1/3 균등 가중 위험조정 모멘텀)
+ * 2. `trendSmaDays` (표준 `60`일 또는 `120`일 추세 필터)
+ * 3. `topN` (표준 `3`, `4`, `5`종목 균등 슬롯)
+ * 4. `rebalanceEveryDays` (표준 `5`일 주간 또는 `10`일 격주 정기 리밸런싱)
+ */
+export interface ZeroSnoopingLargeCapStockHybridParams {
+  readonly baseLookbackDays: number; // 표준 20
+  readonly trendSmaDays: number; // 표준 60 또는 120
+  readonly topN: number; // 표준 3, 4, 5
+  readonly rebalanceEveryDays: number; // 표준 5 또는 10
+  /** T-1 60일 중앙값 거래대금 하한 (기본 20억 원). */
+  readonly rolling60dMinAdvWon: number;
+  /**
+   * 하락장 방어 결합 방식:
+   * - `'cash_only'`: 100% 국내 대형주 + 현금만 사용 (일반계좌 배당소득세·금융소득종합과세 완벽 0원!)
+   * - `'defensive_etf_fallback'`: 상승 추세 국내 대형주가 topN 미만일 때만 빈 슬롯에 T-1 고유동성 거시 방어 ETF(달러/금/인버스/미국지수) 배정
+   * - `'joint_competition'`: 2022 상위 대형주와 T-1 중복제거 거시 1x ETF가 동일 점수로 경쟁
+   */
+  readonly defensiveMode: 'cash_only' | 'defensive_etf_fallback' | 'joint_competition';
+  readonly concentrateAvailableWinners?: boolean;
+  /** 추가 자유도 0개 표준 보호 청산: `Close > SMA(L)` 진입 정렬 및 비리밸런싱일 `Close < SMA(L)` 즉시 현금 청산. */
+  readonly useFastSmaProtectiveExit?: boolean;
+  /**
+   * Clenow(2015) 표준 시장 레짐 게이트(추가 수치 파라미터 0개):
+   * 국내 대표지수(`069500` KODEX 200)가 `Close[T-1] > SMA(trendSmaDays)[T-1]` 상승장일 때만 국내 개별주를 보유/매수하고,
+   * 국내 대표지수가 이동평균 하방(`약세장`)일 때는 개별주 데드캣 바운스 추격을 전면 중단하고 현금(`cash_only`) 또는 거시 방어 ETF로 대피한다.
+   */
+  readonly requireDomesticIndexBullForStocks?: boolean;
+}
+
+export function buildZeroSnoopingLargeCapStockHybridStrategy(
+  id: string,
+  label: string,
+  assetsByCode: ReadonlyMap<string, AlignedAssetSeries>,
+  stockCodes2022Top: readonly string[],
+  macroDefensiveEtfCodes: readonly string[],
+  cfg: ZeroSnoopingLargeCapStockHybridParams,
+): MultiAssetStrategyDefinition {
+  const L = Math.max(5, Math.round(cfg.baseLookbackDays));
+  const smaP = Math.max(15, Math.round(cfg.trendSmaDays));
+  const topN = Math.max(1, Math.round(cfg.topN));
+  const rebDays = Math.max(1, Math.round(cfg.rebalanceEveryDays));
+  const minAdv60 = Math.max(0, cfg.rolling60dMinAdvWon);
+
+  return {
+    id,
+    label,
+    axis: 'expB_stock_hybrid',
+    tierScope: 'STOCK_HYBRID',
+    allowsLeverageAndInverse: cfg.defensiveMode === 'defensive_etf_fallback',
+    createRunner: () => {
+      let stepCounter = 0;
+      return (ctx: MorningDecisionContext): MorningExecutionPlan => {
+        const isRebalance = stepCounter % rebDays === 0;
+        stepCounter += 1;
+        if (!isRebalance) {
+          if (cfg.useFastSmaProtectiveExit && ctx.holdings.size > 0) {
+            const exits: string[] = [];
+            for (const [heldCode] of ctx.holdings.entries()) {
+              const h = ctx.history(heldCode);
+              const prev = h?.prevBar();
+              const smaFast = h?.smaClose(L) ?? null;
+              if (prev && smaFast !== null && prev.close < smaFast) {
+                exits.push(heldCode);
+              }
+            }
+            if (exits.length > 0) {
+              return { openTargetWeights: null, explicitExitAtOpenCodes: exits };
+            }
+          }
+          return { openTargetWeights: null };
+        }
+
+        const scoreCode = (code: string): number | null => {
+          const h = ctx.history(code);
+          if (!h) return null;
+          const adv60 = h.medianTradingValue(60);
+          if (adv60 === null || adv60 < minAdv60) return null;
+          const prev = h.prevBar();
+          if (!prev || prev.open <= 0 || prev.volume <= 0) return null;
+          const sma = h.smaClose(smaP);
+          const smaFast = cfg.useFastSmaProtectiveExit ? h.smaClose(L) : sma;
+          const r1 = h.returnPct(L);
+          const r3 = h.returnPct(3 * L);
+          const r6 = h.returnPct(6 * L);
+          const vol = h.realizedAnnualVolPct(L);
+          if (
+            sma === null ||
+            smaFast === null ||
+            r1 === null ||
+            r3 === null ||
+            r6 === null ||
+            vol === null ||
+            vol <= 1.0
+          ) {
+            return null;
+          }
+          const blended = (r1 + r3 + r6) / 3;
+          if (prev.close <= sma || prev.close <= smaFast || blended <= 0) return null;
+          return blended / vol;
+        };
+
+        const kospiH = ctx.history('069500');
+        const kospiClose = kospiH?.prevBar()?.close ?? null;
+        const kospiSma = kospiH?.smaClose(smaP) ?? null;
+        const kospiBull =
+          kospiClose !== null && kospiSma !== null && kospiClose > kospiSma;
+
+        const stockWinners: Array<{ code: string; score: number }> = [];
+        if (!cfg.requireDomesticIndexBullForStocks || kospiBull) {
+          for (const code of stockCodes2022Top) {
+            const sc = scoreCode(code);
+            if (sc !== null) {
+              stockWinners.push({ code, score: sc });
+            }
+          }
+          stockWinners.sort((a, b) => b.score - a.score);
+        }
+
+        // 거시 방어 ETF 클러스터별 T-1 최고 유동성 1종 동적 중복 제거
+        const dedupMacroWinners: Array<{ code: string; score: number }> = [];
+        if (cfg.defensiveMode !== 'cash_only') {
+          const kospiBear = !kospiBull;
+          const bestMacroByCluster = new Map<string, { code: string; adv60: number }>();
+
+          for (const eCode of macroDefensiveEtfCodes) {
+            const series = assetsByCode.get(eCode);
+            if (!series || series.spec.role === 'cash_parking_1x') continue;
+            if (Math.abs(series.spec.leverageMultiple) !== 1) continue;
+            if (series.spec.role.includes('inverse') && !kospiBear) continue;
+            // joint_competition 모드에서는 국내 대형주 ETF(069500) 제외하고 해외/금/달러/채권 1x만 결합
+            if (
+              cfg.defensiveMode === 'joint_competition' &&
+              series.spec.role.includes('inverse')
+            ) {
+              continue;
+            }
+            const adv60 = ctx.history(eCode)?.medianTradingValue(60) ?? null;
+            if (adv60 === null || adv60 < minAdv60) continue;
+            const prev = bestMacroByCluster.get(series.spec.duplicateBenchmarkGroup);
+            if (!prev || adv60 > prev.adv60) {
+              bestMacroByCluster.set(series.spec.duplicateBenchmarkGroup, {
+                code: eCode,
+                adv60,
+              });
+            }
+          }
+
+          for (const { code } of bestMacroByCluster.values()) {
+            const sc = scoreCode(code);
+            if (sc !== null) dedupMacroWinners.push({ code, score: sc });
+          }
+          dedupMacroWinners.sort((a, b) => b.score - a.score);
+        }
+
+        let selectedCodes: string[];
+        if (cfg.defensiveMode === 'cash_only') {
+          selectedCodes = stockWinners.slice(0, topN).map((x) => x.code);
+        } else if (cfg.defensiveMode === 'defensive_etf_fallback') {
+          const primary = stockWinners.slice(0, topN).map((x) => x.code);
+          const remaining = Math.max(0, topN - primary.length);
+          const fallback = dedupMacroWinners.slice(0, remaining).map((x) => x.code);
+          selectedCodes = [...primary, ...fallback];
+        } else {
+          const all = [...stockWinners, ...dedupMacroWinners].sort(
+            (a, b) => b.score - a.score,
+          );
+          selectedCodes = all.slice(0, topN).map((x) => x.code);
+        }
+
+        if (selectedCodes.length === 0) {
+          return { openTargetWeights: {}, rebalanceBandAbs: 0.05 };
+        }
+
+        const slotW = cfg.concentrateAvailableWinners
+          ? 1 / selectedCodes.length
+          : 1 / topN;
+        const weights: Record<string, number> = {};
+        for (const c of selectedCodes) {
+          weights[c] = slotW;
+        }
+        return {
+          openTargetWeights: weights,
+          rebalanceBandAbs: 0.05,
+        };
+      };
+    },
+  };
+}
+
+/**
+ * 실험 B 보조: 문헌 표준 Turtle / Donchian N일 신고가 추세 돌파 + M일 이동평균 청산 (자유도 3개, 매직 넘버 0개).
+ */
+export function buildZeroSnoopingLargeCapDonchianStrategy(
+  id: string,
+  label: string,
+  stockCodes2022Top: readonly string[],
+  params: {
+    readonly entryChannelDays: number; // 표준 20 또는 55
+    readonly exitSmaDays: number; // 표준 20
+    readonly maxSlots: number; // 표준 3, 4, 5
+    readonly rolling60dMinAdvWon: number;
+  },
+): MultiAssetStrategyDefinition {
+  const chDays = Math.max(5, Math.round(params.entryChannelDays));
+  const exSma = Math.max(5, Math.round(params.exitSmaDays));
+  const maxSlots = Math.max(1, Math.round(params.maxSlots));
+  const minAdv60 = Math.max(0, params.rolling60dMinAdvWon);
+
+  return {
+    id,
+    label,
+    axis: 'expB_stock_hybrid',
+    tierScope: 'STOCK_HYBRID',
+    allowsLeverageAndInverse: false,
+    createRunner: () => {
+      const heldSet = new Set<string>();
+      return (ctx: MorningDecisionContext): MorningExecutionPlan => {
+        let changed = false;
+
+        // 1) 보유 종목 추세 이탈(Close[T-1] < SMA(exitSmaDays)[T-1]) 점검
+        for (const code of [...heldSet]) {
+          const h = ctx.history(code);
+          const prev = h?.prevBar();
+          const sma = h?.smaClose(exSma) ?? null;
+          if (!prev || prev.open <= 0 || prev.volume <= 0 || sma === null) continue;
+          if (prev.close < sma) {
+            heldSet.delete(code);
+            changed = true;
+          }
+        }
+
+        // 2) 빈 슬롯이 있을 때 T-1 종가 N일 최고 종가 돌파 종목을 T-1 위험조정 수익률 순으로 편입
+        if (heldSet.size < maxSlots) {
+          const cands: Array<{ code: string; score: number }> = [];
+          for (const code of stockCodes2022Top) {
+            if (heldSet.has(code)) continue;
+            const h = ctx.history(code);
+            if (!h) continue;
+            const adv60 = h.medianTradingValue(60);
+            if (adv60 === null || adv60 < minAdv60) continue;
+            const prev = h.prevBar();
+            const hiClose = h.highestClose(chDays);
+            const sma = h.smaClose(exSma);
+            const ret = h.returnPct(chDays);
+            const vol = h.realizedAnnualVolPct(20);
+            if (
+              !prev ||
+              prev.open <= 0 ||
+              prev.volume <= 0 ||
+              hiClose === null ||
+              sma === null ||
+              ret === null ||
+              vol === null ||
+              vol <= 1.0
+            ) {
+              continue;
+            }
+            if (prev.close >= hiClose && prev.close > sma && ret > 0) {
+              cands.push({ code, score: ret / vol });
+            }
+          }
+          cands.sort((a, b) => b.score - a.score);
+          for (const c of cands) {
+            if (heldSet.size >= maxSlots) break;
+            heldSet.add(c.code);
+            changed = true;
+          }
+        }
+
+        if (!changed && ctx.dayIndex % 10 !== 0) {
+          return { openTargetWeights: null };
+        }
+
+        const slotW = 1 / maxSlots;
+        const weights: Record<string, number> = {};
+        for (const c of heldSet) weights[c] = slotW;
+        return {
+          openTargetWeights: weights,
+          rebalanceBandAbs: 0.05,
         };
       };
     },

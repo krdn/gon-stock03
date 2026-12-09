@@ -7,15 +7,22 @@ import {
   runPortfolioSimulation,
   type MultiAssetStrategyDefinition,
 } from './alpha-2024-2026-engine.ts';
-import type { LoadedFrozenResearchDataset } from './alpha-2024-2026-strategies.ts';
 import type {
+  AlignedAssetSeries,
   BacktestCostAndTaxConfig,
   CapacityAuditSummary,
   DailyEquityPoint,
+  MacroSeriesMap,
   MonthlyReturnCell,
   PortfolioSimulationResult,
   TaxAccountingMode,
 } from './alpha-2024-2026-types.ts';
+
+export interface ResearchDatasetCoreView {
+  readonly calendarDates: readonly string[];
+  readonly allAssetsByCode: ReadonlyMap<string, AlignedAssetSeries>;
+  readonly macro: MacroSeriesMap;
+}
 
 export const DEFAULT_REALISTIC_COST_CONFIG: BacktestCostAndTaxConfig = {
   initialCapitalWon: 100_000_000,
@@ -23,7 +30,11 @@ export const DEFAULT_REALISTIC_COST_CONFIG: BacktestCostAndTaxConfig = {
   slippageBps: 5,
   adverseEtfTickRounding: true,
   taxMode: 'pretax',
-  isaAnnualExemptionWon: 2_000_000,
+  isaLifetimeExemptionWon: 2_000_000,
+  enforceAdvCapacityCap: true,
+  maxOrderPctOf20dMedianAdv: 1.0,
+  minEntry60dMedianAdvWon: 2_000_000_000,
+  signalLagDays: 0,
 };
 
 export interface FourYearScorecard {
@@ -63,8 +74,10 @@ export interface FourYearScorecard {
   readonly payoffRatio: number | null;
   readonly profitFactor: number | null;
   readonly totalFeeWon: number;
+  readonly totalSellTransactionTaxWon: number;
   readonly totalSlippageWon: number;
   readonly totalTaxWon: number;
+  readonly annualTaxableDividendIncomeWon: Readonly<Record<string, number>>;
   readonly monthlyReturns2024To2026: readonly MonthlyReturnCell[];
   readonly capacity100M: CapacityAuditSummary;
 }
@@ -74,7 +87,7 @@ export interface FourYearScorecard {
  * `2024-01-02 ~ 2026-12-09` 3개년 연속 복리 성적을 동시에 정밀 산출한다.
  */
 export function evaluateFourYearScorecard(params: {
-  dataset: LoadedFrozenResearchDataset;
+  dataset: ResearchDatasetCoreView;
   strategy: MultiAssetStrategyDefinition;
   eligibleCodes: readonly string[];
   costAndTax?: BacktestCostAndTaxConfig;
@@ -149,8 +162,10 @@ export function evaluateFourYearScorecard(params: {
       payoffRatio: cont.payoffRatio,
       profitFactor: cont.profitFactor,
       totalFeeWon: cont.totalFeeWon,
+      totalSellTransactionTaxWon: cont.totalSellTransactionTaxWon,
       totalSlippageWon: cont.totalSlippageWon,
       totalTaxWon: cont.totalTaxWon,
+      annualTaxableDividendIncomeWon: cont.annualTaxableDividendIncomeWon,
       monthlyReturns2024To2026: cont.monthlyReturns,
       capacity100M: cont.capacityAudit,
     },
@@ -173,6 +188,10 @@ export interface WalkForwardCandidateEntry<TParam> {
   readonly paramSummary: string;
   readonly params: TParam;
   readonly strategy: MultiAssetStrategyDefinition;
+  /** 구조적 Walk-Forward 용: 후보별 허용 유니버스 코드(예: 상이한 유동성 컷). 미지정 시 상위 `eligibleCodes` 사용. */
+  readonly candidateEligibleCodes?: readonly string[];
+  /** 구조적 Walk-Forward 용: 후보별 최소 진입 60일 중앙값 거래대금 오버라이드. */
+  readonly minEntry60dMedianAdvWonOverride?: number;
 }
 
 export interface WalkForwardFoldResult {
@@ -219,7 +238,7 @@ export interface WalkForwardOosReport {
  */
 export function runExpandingWalkForwardOos<TParam>(params: {
   familyLabel: string;
-  dataset: LoadedFrozenResearchDataset;
+  dataset: ResearchDatasetCoreView;
   eligibleCodes: readonly string[];
   candidates: readonly WalkForwardCandidateEntry<TParam>[];
   costAndTax?: BacktestCostAndTaxConfig;
@@ -264,15 +283,19 @@ export function runExpandingWalkForwardOos<TParam>(params: {
     let bestObj = -Infinity;
 
     for (const cand of candidates) {
+      const candCost: BacktestCostAndTaxConfig =
+        cand.minEntry60dMedianAdvWonOverride !== undefined
+          ? { ...costAndTax, minEntry60dMedianAdvWon: cand.minEntry60dMedianAdvWonOverride }
+          : costAndTax;
       const trainSim = runPortfolioSimulation({
         calendarDates: dataset.calendarDates,
         assetsByCode: dataset.allAssetsByCode,
-        eligibleCodes,
+        eligibleCodes: cand.candidateEligibleCodes ?? eligibleCodes,
         macro: dataset.macro,
         strategy: cand.strategy,
         evalFrom: trainFrom,
         evalTo: spec.trainTo,
-        costAndTax,
+        costAndTax: candCost,
         liquidateAtEnd: true,
       });
       const obj = computeTrainObjective(trainSim);
@@ -283,15 +306,19 @@ export function runExpandingWalkForwardOos<TParam>(params: {
       }
     }
 
+    const bestCost: BacktestCostAndTaxConfig =
+      bestCand.minEntry60dMedianAdvWonOverride !== undefined
+        ? { ...costAndTax, minEntry60dMedianAdvWon: bestCand.minEntry60dMedianAdvWonOverride }
+        : costAndTax;
     const oosSim = runPortfolioSimulation({
       calendarDates: dataset.calendarDates,
       assetsByCode: dataset.allAssetsByCode,
-      eligibleCodes,
+      eligibleCodes: bestCand.candidateEligibleCodes ?? eligibleCodes,
       macro: dataset.macro,
       strategy: bestCand.strategy,
       evalFrom: spec.oosFrom,
       evalTo: spec.oosTo,
-      costAndTax,
+      costAndTax: bestCost,
       liquidateAtEnd: true,
     });
 
@@ -431,7 +458,7 @@ function calcQuantiles(values: readonly number[]): DistributionQuantiles {
 
 export function runPerturbationPlateauTest(params: {
   baseStrategyLabel: string;
-  dataset: LoadedFrozenResearchDataset;
+  dataset: ResearchDatasetCoreView;
   eligibleCodes: readonly string[];
   neighborStrategies: readonly {
     readonly id: string;
@@ -505,23 +532,35 @@ export interface FrictionTaxSensitivityRow {
   readonly mdd2024To2026Pct: number;
   readonly sharpe2024To2026: number;
   readonly totalTaxWon: number;
+  readonly totalSellTransactionTaxWon: number;
   readonly totalFrictionPlusTaxWon: number;
+  readonly annualTaxableDividendIncomeWon: Readonly<Record<string, number>>;
   readonly passes40PctAll3YearsContinuous: boolean;
   readonly passes40PctAll3YearsStandalone: boolean;
 }
 
 export function evaluateFrictionTaxAndCapacityMatrix(params: {
-  dataset: LoadedFrozenResearchDataset;
+  dataset: ResearchDatasetCoreView;
   strategy: MultiAssetStrategyDefinition;
   eligibleCodes: readonly string[];
+  minEntry60dMedianAdvWon?: number;
+  enforceAdvCapacityCap?: boolean;
 }): {
   sensitivityRows: readonly FrictionTaxSensitivityRow[];
   capacity100M: CapacityAuditSummary;
   capacity500M: CapacityAuditSummary;
 } {
   const { dataset, strategy, eligibleCodes } = params;
+  const minAdv60 = params.minEntry60dMedianAdvWon ?? 2_000_000_000;
+  const enforceCap = params.enforceAdvCapacityCap ?? true;
   const slippages: readonly (5 | 10 | 15)[] = [5, 10, 15];
-  const taxModes: readonly TaxAccountingMode[] = ['pretax', 'isa_9_9', 'general_15_4'];
+  const taxModes: readonly TaxAccountingMode[] = [
+    'pretax',
+    'isa_9_9',
+    'general_15_4',
+    'general_comp_26_4',
+    'general_comp_38_5',
+  ];
 
   const rows: FrictionTaxSensitivityRow[] = [];
   let cap100M: CapacityAuditSummary | null = null;
@@ -538,7 +577,10 @@ export function evaluateFrictionTaxAndCapacityMatrix(params: {
           slippageBps,
           adverseEtfTickRounding: true,
           taxMode,
-          isaAnnualExemptionWon: 2_000_000,
+          isaLifetimeExemptionWon: 2_000_000,
+          enforceAdvCapacityCap: enforceCap,
+          maxOrderPctOf20dMedianAdv: 1.0,
+          minEntry60dMedianAdvWon: minAdv60,
         },
       });
       if (slippageBps === 5 && taxMode === 'pretax') {
@@ -558,8 +600,13 @@ export function evaluateFrictionTaxAndCapacityMatrix(params: {
         mdd2024To2026Pct: scorecard.maxDrawdown2024To2026Pct,
         sharpe2024To2026: scorecard.sharpe2024To2026,
         totalTaxWon: scorecard.totalTaxWon,
+        totalSellTransactionTaxWon: scorecard.totalSellTransactionTaxWon,
         totalFrictionPlusTaxWon:
-          scorecard.totalFeeWon + scorecard.totalSlippageWon + scorecard.totalTaxWon,
+          scorecard.totalFeeWon +
+          scorecard.totalSellTransactionTaxWon +
+          scorecard.totalSlippageWon +
+          scorecard.totalTaxWon,
+        annualTaxableDividendIncomeWon: scorecard.annualTaxableDividendIncomeWon,
         passes40PctAll3YearsContinuous: scorecard.passes40PctAll3YearsContinuous,
         passes40PctAll3YearsStandalone: scorecard.passes40PctAll3YearsStandalone,
       });
@@ -581,6 +628,9 @@ export function evaluateFrictionTaxAndCapacityMatrix(params: {
       slippageBps: 5,
       adverseEtfTickRounding: true,
       taxMode: 'pretax',
+      enforceAdvCapacityCap: enforceCap,
+      maxOrderPctOf20dMedianAdv: 1.0,
+      minEntry60dMedianAdvWon: minAdv60,
     },
     liquidateAtEnd: true,
   });
@@ -589,5 +639,77 @@ export function evaluateFrictionTaxAndCapacityMatrix(params: {
     sensitivityRows: rows,
     capacity100M: cap100M!,
     capacity500M: sim500M.capacityAudit,
+  };
+}
+
+export interface SignalLagAuditResult {
+  readonly strategyId: string;
+  readonly label: string;
+  readonly lag0: {
+    readonly r2023: number;
+    readonly r2024: number;
+    readonly r2025: number;
+    readonly r2026: number;
+    readonly min3Year: number;
+    readonly cagr: number;
+    readonly mdd: number;
+    readonly sharpe: number;
+  };
+  readonly lag1Day: {
+    readonly r2023: number;
+    readonly r2024: number;
+    readonly r2025: number;
+    readonly r2026: number;
+    readonly min3Year: number;
+    readonly cagr: number;
+    readonly mdd: number;
+    readonly sharpe: number;
+  };
+}
+
+/** `T-1 -> T 시가`(0일 지연) vs `T-2 -> T 시가`(1일 신호 지연) 경로 의존성 비교 검증기. */
+export function evaluateSignalLagAudit(params: {
+  dataset: ResearchDatasetCoreView;
+  strategy: MultiAssetStrategyDefinition;
+  eligibleCodes: readonly string[];
+  baseCostAndTax?: BacktestCostAndTaxConfig;
+}): SignalLagAuditResult {
+  const base = params.baseCostAndTax ?? DEFAULT_REALISTIC_COST_CONFIG;
+  const s0 = evaluateFourYearScorecard({
+    dataset: params.dataset,
+    strategy: params.strategy,
+    eligibleCodes: params.eligibleCodes,
+    costAndTax: { ...base, signalLagDays: 0 },
+  }).scorecard;
+  const s1 = evaluateFourYearScorecard({
+    dataset: params.dataset,
+    strategy: params.strategy,
+    eligibleCodes: params.eligibleCodes,
+    costAndTax: { ...base, signalLagDays: 1 },
+  }).scorecard;
+
+  return {
+    strategyId: params.strategy.id,
+    label: params.strategy.label,
+    lag0: {
+      r2023: s0.return2023Pct,
+      r2024: s0.continuous2024Pct,
+      r2025: s0.continuous2025Pct,
+      r2026: s0.continuous2026Pct,
+      min3Year: s0.min3YearContinuousPct,
+      cagr: s0.cagr2024To2026Pct,
+      mdd: s0.maxDrawdown2024To2026Pct,
+      sharpe: s0.sharpe2024To2026,
+    },
+    lag1Day: {
+      r2023: s1.return2023Pct,
+      r2024: s1.continuous2024Pct,
+      r2025: s1.continuous2025Pct,
+      r2026: s1.continuous2026Pct,
+      min3Year: s1.min3YearContinuousPct,
+      cagr: s1.cagr2024To2026Pct,
+      mdd: s1.maxDrawdown2024To2026Pct,
+      sharpe: s1.sharpe2024To2026,
+    },
   };
 }

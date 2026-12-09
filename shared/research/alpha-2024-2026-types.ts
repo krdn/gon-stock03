@@ -23,11 +23,16 @@ export interface AlignedAssetSeries {
   readonly actualName: string;
   readonly firstBarDate: string;
   readonly lastBarDate: string;
+  readonly median2022TradingValueWon?: number;
+  readonly mean2022TradingValueWon?: number;
+  readonly rank2022StockMedianTv?: number | null;
+  readonly rank2022StockMeanTv?: number | null;
+  readonly delistedOrMergedBeforeEnd?: boolean;
   readonly median2023TradingValueWon: number;
   readonly mean2023TradingValueWon: number;
   readonly warmupBarsBefore2023: number;
   readonly warmupBarsBefore2024: number;
-  /** 마스터 KRX 거래일 달력(`calendarDates`)과 동일한 길이의 정렬 배열 (`null`이면 해당 일자 미상장/결측). */
+  /** 마스터 KRX 거래일 달력(`calendarDates`)과 동일한 길이의 정렬 배열 (`null`이면 해당 일자 미상장/결측/상장폐지 이후). */
   readonly alignedBars: readonly (ResearchDailyBar | null)[];
 }
 
@@ -60,9 +65,11 @@ export interface PointInTimeMacroSnapshot {
 
 /** 세금 회계 모드. */
 export type TaxAccountingMode =
-  | 'pretax' // 마찰비용(수수료+슬리피지+5원 불리호가) 차감 완료 세전 순수익률
-  | 'general_15_4' // 일반 위탁계좌: 비과세 국내주식형 제외 매도 차익 발생 건마다 15.4% 즉시 원천징수 (손실 상계 없음)
-  | 'isa_9_9'; // ISA 계좌: 연간 과세대상 순손익 통산 후 200만 원 비과세 초과분 연말 9.9% 분리과세 차감
+  | 'pretax' // 마찰비용(수수료+슬리피지+증권거래세+불리호가) 차감 완료 세전 순수익률 (연금저축펀드 과세이연 기준선)
+  | 'general_15_4' // 일반 위탁계좌(원천징수만): 국내주식/국내주식형ETF 0%, 과세형 ETF 매도 차익 건별 15.4% 원천징수 (손실 상계 없음)
+  | 'general_comp_26_4' // 일반계좌 + 금융소득종합과세(지방세 포함 한계세율 26.4%): 연 2,000만 원 초과 과세 ETF 양(+)의 차익에 +11.0%p 연말 정산
+  | 'general_comp_38_5' // 일반계좌 + 금융소득종합과세(지방세 포함 한계세율 38.5%): 연 2,000만 원 초과 과세 ETF 양(+)의 차익에 +23.1%p 연말 정산
+  | 'isa_9_9'; // ISA 계좌: 계좌 전 기간 단 1회 200만 원 비과세 한도 적용 + 손익통산 후 초과분 9.9% 분리과세
 
 export interface BacktestCostAndTaxConfig {
   readonly initialCapitalWon: number;
@@ -70,12 +77,29 @@ export interface BacktestCostAndTaxConfig {
   readonly feeBps: number;
   /** 편도 슬리피지 (bps, 기본 5 = 0.05%, 스트레스 10 / 15). */
   readonly slippageBps: number;
-  /** KRX ETF 5원 불리 호가 라운딩 적용 여부 (기본 true). */
+  /** KRX 증권별(ETF 5원/1원, 국내주식 가격대별 호가표) 불리 호가 라운딩 적용 여부 (기본 true). */
   readonly adverseEtfTickRounding: boolean;
   /** 세금 회계 기준. */
   readonly taxMode: TaxAccountingMode;
-  /** ISA 연간 비과세 한도 (원, 기본 2,000,000원 일반형 보수적 기준). */
+  /**
+   * ISA 계좌 전 기간(3년 만기 통산) 단 1회만 적용되는 비과세 한도 (원, 기본 2,000,000원 일반형).
+   * (주의: 매년 200만 원 중복 차감이 아니라 시뮬레이션 전체 기간 동안 합산 최대 200만 원만 비과세!)
+   */
+  readonly isaLifetimeExemptionWon?: number;
+  /** 하위 호환 별칭 (지정 시에도 계좌 전체 단 1회 한도로만 처리됨). */
   readonly isaAnnualExemptionWon?: number;
+  /**
+   * 체결 용량 하드 캡 활성화 여부 (Stage 3 기본값: `true`).
+   * - 1회 주문 금액 <= `T-1` 20거래일 중앙값 거래대금의 `maxOrderPctOf20dMedianAdv`(기본 1.0%).
+   * - 신규 진입/비중 확대 시 `T-1` 60거래일 중앙값 거래대금 < `minEntry60dMedianAdvWon`(기본 20억 원)이면 진입 차단.
+   */
+  readonly enforceAdvCapacityCap?: boolean;
+  /** 1회 최대 주문 금액 비율 (`T-1` 20거래일 중앙값 거래대금 대비 %, 기본 1.0). */
+  readonly maxOrderPctOf20dMedianAdv?: number;
+  /** 신규 진입 허용 최소 `T-1` 60거래일 중앙값 거래대금 (원, 기본 2,000,000,000 = 20억 원; 0이면 비활성). */
+  readonly minEntry60dMedianAdvWon?: number;
+  /** 신호 지연 일수 (기본 0 = `T-1` 종가 신호 -> `T` 시가 체결; 1 = `T-2` 종가 신호 -> `T` 시가 체결). */
+  readonly signalLagDays?: number;
 }
 
 export interface ExecutedTradeRecord {
@@ -88,14 +112,20 @@ export interface ExecutedTradeRecord {
   readonly qty: number;
   readonly grossNotionalWon: number;
   readonly feeWon: number;
+  /** 국내 상장 개별주식 매도 시 증권거래세·농특세 (보수적 20 bps; ETF는 0원). */
+  readonly sellTransactionTaxWon: number;
   readonly slippageWon: number;
   readonly taxWithheldWon: number;
   readonly realizedPreTaxPnlWon: number;
   readonly realizedAfterTaxPnlWon: number;
   readonly taxCategory: EtfTaxCategory;
   readonly dailyTradingValueWon: number;
-  /** 당일 해당 종목 거래대금 대비 체결금액 비중 (%). */
+  /** 당일 해당 종목 실제 거래대금 대비 체결금액 비중 (%, 사후 참고치). */
   readonly participationPct: number;
+  /** 사전(`T-1` 기준 최근 20거래일 중앙값 거래대금) 원화 금액. */
+  readonly exAnte20dMedianAdvWon: number;
+  /** 사전(`T-1` 20일 중앙값 거래대금) 대비 체결금액 비중 (%, 하드 캡 활성 시 <= 1.0%). */
+  readonly exAnte20dAdvParticipationPct: number;
   readonly sleeveId?: string;
 }
 
@@ -157,20 +187,34 @@ export interface CapacityAuditSummary {
   readonly p99ParticipationPct: number;
   readonly medianParticipationPct: number;
   readonly exceeds1PctFillCount: number;
+  readonly maxExAnte20dAdvPct: number;
+  readonly exceeds1PctExAnte20dAdvCount: number;
+  readonly advCapTrimmedOrBlockedOrderCount: number;
   readonly worstFill: {
     readonly date: string;
     readonly code: string;
     readonly grossNotionalWon: number;
     readonly dailyTradingValueWon: number;
     readonly participationPct: number;
+    readonly exAnte20dMedianAdvWon: number;
+    readonly exAnte20dAdvParticipationPct: number;
   } | null;
 }
+
+export type StrategyTierScope = AlphaUniverseTier | 'AB' | 'STOCK_HYBRID';
 
 export interface PortfolioSimulationResult {
   readonly strategyId: string;
   readonly label: string;
-  readonly axis: 'axis1_breakout' | 'axis2_momentum' | 'axis3_reversion' | 'axis4_ensemble' | 'benchmark';
-  readonly tierScope: AlphaUniverseTier | 'AB';
+  readonly axis:
+    | 'axis1_breakout'
+    | 'axis2_momentum'
+    | 'axis3_reversion'
+    | 'axis4_ensemble'
+    | 'expA_etf_master'
+    | 'expB_stock_hybrid'
+    | 'benchmark';
+  readonly tierScope: StrategyTierScope;
   readonly allowsLeverageAndInverse: boolean;
   readonly evalFrom: string;
   readonly evalTo: string;
@@ -191,8 +235,11 @@ export interface PortfolioSimulationResult {
   readonly payoffRatio: number | null;
   readonly profitFactor: number | null;
   readonly totalFeeWon: number;
+  readonly totalSellTransactionTaxWon: number;
   readonly totalSlippageWon: number;
   readonly totalTaxWon: number;
+  /** 연도별 금융소득종합과세 대상 과세형 ETF 양(+)의 실현 매매차익 합계 (원). */
+  readonly annualTaxableDividendIncomeWon: Readonly<Record<string, number>>;
   readonly cashFloorViolations: number;
   readonly capacityAudit: CapacityAuditSummary;
   readonly equityCurve: readonly DailyEquityPoint[];

@@ -11,9 +11,11 @@
  *    - `dividend_income_15_4`: 국내 파생형(레버리지/인버스/선물)·해외주식/파생·통화·원자재·채권 ETF (일반계좌 매도 차익 건별 15.4% 배당소득세 보수적 원천징수)
  */
 
-export type AlphaUniverseTier = 'A' | 'B';
+export type AlphaUniverseTier = 'A' | 'B' | 'STOCK';
 
 export type EtfTaxCategory = 'kr_equity_exempt' | 'dividend_income_15_4';
+
+export type ResearchInstrumentKind = 'etf' | 'stock';
 
 export type AssetDirectionRole =
   | 'equity_long_1x'
@@ -25,27 +27,29 @@ export type AssetDirectionRole =
   | 'fx_usd_inverse_2x'
   | 'gold_1x'
   | 'bond_1x'
-  | 'commodity_1x';
+  | 'bond_long_2x'
+  | 'bond_inverse_1x'
+  | 'commodity_1x'
+  | 'commodity_inverse_1x'
+  | 'cash_parking_1x'
+  | 'kr_stock_1x';
 
 export interface AlphaUniverseCandidateSpec {
   readonly code: string;
   readonly expectedName: string;
   readonly tier: AlphaUniverseTier;
   readonly role: AssetDirectionRole;
-  /** 동일 기초지수·배율 중복 상장 ETF 중 2023년 중앙값 거래대금 최상위 1종목만 대표로 선택하기 위한 그룹 키. */
+  /** 동일 기초지수·배율 중복 상장 ETF 중 T-1 롤링 중앙값 거래대금 최상위 1종목만 대표로 선택하기 위한 클러스터 키. */
   readonly duplicateBenchmarkGroup: string;
   /** 현물계좌 1x/2x 연속 변동성 타기팅 보간용 기초자산 패밀리 키 (`null`이면 단독 1x/인버스 자산). */
-  readonly leveragePairFamily:
-    | 'KOSPI200_LONG'
-    | 'KOSDAQ150_LONG'
-    | 'KOSPI200_SHORT'
-    | 'US_NDX_LONG'
-    | 'US_SPX_LONG'
-    | 'USD_FX_LONG'
-    | null;
+  readonly leveragePairFamily: string | null;
   readonly leverageMultiple: 1 | 2 | -1 | -2;
   readonly taxCategory: EtfTaxCategory;
   readonly assetClassLabel: string;
+  /** 증권 종류 (`'etf'` 기본값, `'stock'` 국내 상장 보통주). */
+  readonly instrumentKind?: ResearchInstrumentKind;
+  /** 매도 시 증권거래세·농특세 합산 비용 (bps; ETF = 0, 국내 상장 개별주식 = 보수적 20 bps). */
+  readonly sellTransactionTaxBps?: number;
 }
 
 /** 사전 편입 자격 하드 필터 상수 (2024-01-02 이전 데이터만 참조). */
@@ -617,4 +621,347 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     taxCategory: 'dividend_income_15_4',
     assetClassLabel: '원자재 · WTI원유선물',
   },
+] as const;
+
+const EXISTING_SPEC_BY_CODE = new Map<string, AlphaUniverseCandidateSpec>(
+  ALPHA_2024_2026_CANDIDATE_SPECS.map((s) => [s.code, s]),
+);
+
+/**
+ * KRX 종목 마스터(`group === 'EF'`)의 모든 ETF에 대해 수작업 선별 없이 종목명·코드만으로
+ * 과세 구분(`0%` vs `15.4%`), 레버리지/인버스 배율, 기초지수 중복 클러스터(`duplicateBenchmarkGroup`),
+ * 현물 `1x/2x` 쌍 패밀리(`leveragePairFamily`)를 결정론적으로 분류한다.
+ */
+export function classifyKrxEtfFromMaster(
+  code: string,
+  name: string,
+): AlphaUniverseCandidateSpec {
+  const existing = EXISTING_SPEC_BY_CODE.get(code);
+  if (existing) {
+    return {
+      ...existing,
+      instrumentKind: 'etf',
+      sellTransactionTaxBps: 0,
+    };
+  }
+
+  const trimmed = name.trim();
+  const isInverse2x = /(인버스\s*2X|선물인버스2X)/i.test(trimmed);
+  const isInverse1x = !isInverse2x && /인버스/i.test(trimmed);
+  const isLeverage2x =
+    !isInverse2x &&
+    !isInverse1x &&
+    /(레버리지|2X|울트라선물)/i.test(trimmed) &&
+    !/국채울트라/i.test(trimmed);
+  const leverageMultiple: 1 | 2 | -1 | -2 = isInverse2x
+    ? -2
+    : isInverse1x
+      ? -1
+      : isLeverage2x
+        ? 2
+        : 1;
+
+  const isForeign =
+    /(미국|차이나|중국|일본|니케이|Nikkei|TOPIX|인도|Nifty|베트남|VN30|인도네시아|유럽|유로스톡스|독일|글로벌|선진국|신흥국|S&P|나스닥|필라델피아|다우존스|항셍|HSCEI|CSI|심천|ChiNext|과창판|STAR50|라틴|러시아|대만|MSCI\s*(?!Korea))/i.test(
+      trimmed,
+    );
+  const isDerivativeOrSynthetic =
+    /(레버리지|인버스|2X|선물|\(합성|합성\)|합성 H|\(H\)|\sH\)|커버드콜|울트라|스트립|TRF|TDF)/i.test(
+      trimmed,
+    );
+  const isCashParking =
+    /(CD금리|KOFR|머니마켓|단기통안채|단기채권|단기국공채|단기변동금리|전단채)/i.test(trimmed);
+  const isBond =
+    !isCashParking &&
+    /(채권|국고채|국채|통안채|회사채|금융채|중장기국채)/i.test(trimmed) &&
+    !/채권혼합|미국채혼합/i.test(trimmed);
+  const isMixedOrReit = /(채권혼합|미국채혼합|TRF|TDF|리츠|인프라)/i.test(trimmed);
+  const isGold = /(골드|금현물)/i.test(trimmed) && !/금은선물/i.test(trimmed);
+  const isCommodity =
+    !isGold && /(은선물|금은선물|구리|원유|WTI|농산물|원자재|탄소|팔라듐)/i.test(trimmed);
+  const isUsdFx = /미국달러선물/i.test(trimmed);
+  const isOtherFx = !isUsdFx && /(엔선물|유로선물)/i.test(trimmed);
+
+  const taxCategory: EtfTaxCategory =
+    !isForeign &&
+    !isDerivativeOrSynthetic &&
+    !isCashParking &&
+    !isBond &&
+    !isMixedOrReit &&
+    !isGold &&
+    !isCommodity &&
+    !isUsdFx &&
+    !isOtherFx
+      ? 'kr_equity_exempt'
+      : 'dividend_income_15_4';
+
+  let role: AssetDirectionRole = 'equity_long_1x';
+  if (isCashParking) {
+    role = 'cash_parking_1x';
+  } else if (isUsdFx) {
+    role =
+      leverageMultiple === 2
+        ? 'fx_usd_long_2x'
+        : leverageMultiple === -2
+          ? 'fx_usd_inverse_2x'
+          : leverageMultiple === -1
+            ? 'equity_inverse_1x'
+            : 'fx_usd_long_1x';
+  } else if (isGold) {
+    role = 'gold_1x';
+  } else if (isCommodity || isOtherFx) {
+    role = leverageMultiple < 0 ? 'commodity_inverse_1x' : 'commodity_1x';
+  } else if (isBond) {
+    role =
+      leverageMultiple === 2
+        ? 'bond_long_2x'
+        : leverageMultiple < 0
+          ? 'bond_inverse_1x'
+          : 'bond_1x';
+  } else if (leverageMultiple === 2) {
+    role = 'equity_long_2x';
+  } else if (leverageMultiple === -1) {
+    role = 'equity_inverse_1x';
+  } else if (leverageMultiple === -2) {
+    role = 'equity_inverse_2x';
+  }
+
+  let tier: AlphaUniverseTier = 'B';
+  let duplicateBenchmarkGroup = `MASTER_ETF_${code}`;
+  let leveragePairFamily: string | null = null;
+  let assetClassLabel = `KRX 마스터 ETF · ${trimmed}`;
+  const multSuffix =
+    leverageMultiple === 2
+      ? '2X'
+      : leverageMultiple === -1
+        ? 'INV1X'
+        : leverageMultiple === -2
+          ? 'INV2X'
+          : '1X';
+
+  if (isCashParking) {
+    tier = 'A';
+    duplicateBenchmarkGroup = 'KR_CASH_PARKING_1X';
+    assetClassLabel = '단기금리·머니마켓 1x';
+  } else if (isUsdFx) {
+    tier = 'A';
+    duplicateBenchmarkGroup =
+      leverageMultiple === -2 ? 'USD_FX_INV2X' : `USD_FX_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'USD_FX_LONG' : null;
+    assetClassLabel = `미국달러선물 ${leverageMultiple}x`;
+  } else if (isGold) {
+    tier = 'A';
+    duplicateBenchmarkGroup = /\(H\)|선물\(H\)/i.test(trimmed)
+      ? 'GOLD_HEDGED_1X'
+      : 'GOLD_SPOT_UNHEDGED_1X';
+    assetClassLabel = '금 현물/선물 1x';
+  } else if (isBond) {
+    tier = 'A';
+    if (/미국.*30년/i.test(trimmed)) {
+      duplicateBenchmarkGroup = `US_BOND30Y_${multSuffix}`;
+    } else if (/미국.*10년/i.test(trimmed)) {
+      duplicateBenchmarkGroup = `US_BOND10Y_${multSuffix}`;
+    } else if (/30년/i.test(trimmed)) {
+      duplicateBenchmarkGroup = `KR_BOND30Y_${multSuffix}`;
+    } else if (/10년/i.test(trimmed)) {
+      duplicateBenchmarkGroup = `KR_BOND10Y_${multSuffix}`;
+      if (leverageMultiple > 0) leveragePairFamily = 'KR_BOND10Y_LONG';
+    } else {
+      duplicateBenchmarkGroup = `KR_BOND_BROAD_${multSuffix}`;
+    }
+    assetClassLabel = `채권 ${leverageMultiple}x`;
+  } else if (
+    /(^|\s)(200|200TR|200ESG|코스피|코스피100|코스피50|코스피TR|코스피액티브|MSCI Korea|코리아TOP10|Top5Plus|KRX300)/i.test(
+      trimmed,
+    ) &&
+    !/(IT|중공업|건설|헬스케어|금융|철강|에너지|소비재|미국채혼합)/i.test(trimmed)
+  ) {
+    tier = 'A';
+    duplicateBenchmarkGroup = `KOSPI200_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'KOSPI200_LONG' : 'KOSPI200_SHORT';
+    assetClassLabel = `국내 대표지수 ${leverageMultiple}x`;
+  } else if (
+    /(레버리지|인버스|200선물)/i.test(trimmed) &&
+    !isForeign &&
+    !/(코스닥|2차전지|반도체|200IT|국채|국고채|원유|달러|금은|은선물)/i.test(trimmed)
+  ) {
+    tier = 'A';
+    duplicateBenchmarkGroup = `KOSPI200_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'KOSPI200_LONG' : 'KOSPI200_SHORT';
+    assetClassLabel = `국내 대표지수 파생 ${leverageMultiple}x`;
+  } else if (/코스닥150/i.test(trimmed) && !/바이오/i.test(trimmed)) {
+    tier = 'A';
+    duplicateBenchmarkGroup = `KOSDAQ150_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'KOSDAQ150_LONG' : null;
+    assetClassLabel = `국내 코스닥150 ${leverageMultiple}x`;
+  } else if (/미국S&P500/i.test(trimmed) && !/(에너지|산업재|바이오|배당|커버드콜)/i.test(trimmed)) {
+    tier = 'A';
+    duplicateBenchmarkGroup = `US_SPX_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'US_SPX_LONG' : null;
+    assetClassLabel = `미국 S&P500 ${leverageMultiple}x`;
+  } else if (/미국나스닥100/i.test(trimmed)) {
+    tier = 'A';
+    duplicateBenchmarkGroup = `US_NDX_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'US_NDX_LONG' : null;
+    assetClassLabel = `미국 나스닥100 ${leverageMultiple}x`;
+  } else if (/(미국필라델피아반도체|미국반도체|글로벌AI반도체)/i.test(trimmed)) {
+    duplicateBenchmarkGroup =
+      leverageMultiple === 1 ? 'SECTOR_US_SEMI' : `SECTOR_US_SEMI_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'SECTOR_US_SEMI_LONG' : null;
+    assetClassLabel = `글로벌 섹터 · 미국반도체 ${leverageMultiple}x`;
+  } else if (/(미국테크TOP10|미국빅테크|미국나스닥테크|미국나스닥AI테크)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_US_TECH_TOP10';
+    assetClassLabel = '글로벌 섹터 · 미국빅테크';
+  } else if (/(미국배당다우존스|S&P500배당|미국다우존스)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_US_DIVIDEND_DOW';
+    assetClassLabel = '글로벌 섹터 · 미국배당/다우';
+  } else if (!isForeign && /(반도체|200\s*IT|200IT|IT플러스)/i.test(trimmed)) {
+    duplicateBenchmarkGroup =
+      leverageMultiple === 1 ? 'SECTOR_KR_SEMI' : `SECTOR_KR_SEMI_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'SECTOR_KR_SEMI_LONG' : null;
+    assetClassLabel = `국내 섹터 · 반도체/IT ${leverageMultiple}x`;
+  } else if (!isForeign && /2차전지/i.test(trimmed)) {
+    duplicateBenchmarkGroup =
+      leverageMultiple === 1 ? 'SECTOR_KR_BATTERY' : `SECTOR_KR_BATTERY_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'SECTOR_KR_BATTERY_LONG' : null;
+    assetClassLabel = `국내 섹터 · 2차전지 ${leverageMultiple}x`;
+  } else if (/삼성그룹/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_SAMSUNG_GROUP';
+    assetClassLabel = '국내 그룹 · 삼성그룹';
+  } else if (/(현대차그룹|자동차)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_AUTO';
+    assetClassLabel = '국내 섹터 · 자동차/현대차그룹';
+  } else if (!isForeign && /(바이오|헬스케어)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = /헬스케어/i.test(trimmed) ? 'SECTOR_KR_HEALTHCARE' : 'SECTOR_KR_BIO';
+    assetClassLabel = '국내 섹터 · 바이오/헬스케어';
+  } else if (!isForeign && /은행/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_BANK';
+    assetClassLabel = '국내 섹터 · 은행';
+  } else if (!isForeign && /(증권|200 금융)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_SECURITIES';
+    assetClassLabel = '국내 섹터 · 증권/금융';
+  } else if (!isForeign && /(고배당|배당성장)/i.test(trimmed) && !isMixedOrReit) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_DIVIDEND';
+    assetClassLabel = '국내 스타일 · 고배당';
+  } else if (!isForeign && /(중공업|조선)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_HEAVY_SHIP';
+    assetClassLabel = '국내 섹터 · 중공업/조선';
+  } else if (!isForeign && /건설/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_CONSTRUCT';
+    assetClassLabel = '국내 섹터 · 건설';
+  } else if (/(차이나전기차|글로벌리튬)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_CN_EV';
+    assetClassLabel = '글로벌 섹터 · 차이나전기차/리튬';
+  } else if (/(차이나항셍테크|차이나AI테크)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_CN_HSTECH';
+    assetClassLabel = '글로벌 섹터 · 차이나항셍테크';
+  } else if (/차이나반도체/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_CN_SEMI';
+    assetClassLabel = '글로벌 섹터 · 차이나반도체';
+  } else if (/(차이나|중국)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = `COUNTRY_CHINA_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'COUNTRY_CHINA_LONG' : null;
+    assetClassLabel = `글로벌 국가 · 중국본토/H ${leverageMultiple}x`;
+  } else if (/(일본|니케이|Nikkei|TOPIX)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = `COUNTRY_JAPAN_${multSuffix}`;
+    leveragePairFamily = leverageMultiple > 0 ? 'COUNTRY_JAPAN_LONG' : null;
+    assetClassLabel = `글로벌 국가 · 일본 ${leverageMultiple}x`;
+  } else if (/(인도|Nifty)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'COUNTRY_INDIA_1X';
+    assetClassLabel = '글로벌 국가 · 인도';
+  } else if (/(베트남|VN30)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'COUNTRY_VIETNAM_1X';
+    assetClassLabel = '글로벌 국가 · 베트남';
+  } else if (/(원유|WTI)/i.test(trimmed)) {
+    duplicateBenchmarkGroup =
+      leverageMultiple < 0 ? 'COMMODITY_WTI_INV1X' : 'COMMODITY_WTI_OIL';
+    assetClassLabel = `원자재 · WTI원유 ${leverageMultiple}x`;
+  } else if (/(은선물|금은선물)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'COMMODITY_SILVER_1X';
+    assetClassLabel = '원자재 · 은선물';
+  } else if (/구리/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'COMMODITY_COPPER_1X';
+    assetClassLabel = '원자재 · 구리';
+  }
+
+  return {
+    code,
+    expectedName: trimmed,
+    tier,
+    role,
+    duplicateBenchmarkGroup,
+    leveragePairFamily,
+    leverageMultiple,
+    taxCategory,
+    assetClassLabel,
+    instrumentKind: 'etf',
+    sellTransactionTaxBps: 0,
+  };
+}
+
+/**
+ * 국내 상장 보통주(`group === 'ST'`)를 리서치 유니버스 스펙으로 변환한다.
+ * - 일반 위탁계좌(`1억 ~ 5억 원`, 대주주 요건 미해당)에서 양도소득세·배당소득세·금융소득종합과세 `0%` (`kr_equity_exempt`).
+ * - 매도 시 증권거래세·농어촌특별세 합산 보수적 `20 bps`(`0.20%`) 및 KRX 가격대별 주식 호가 단위 라운딩 적용.
+ */
+export function buildDomesticCommonStockSpec(
+  code: string,
+  name: string,
+  exchangeLabel: 'KOSPI' | 'KOSDAQ' | 'MERGED_EX_2022' = 'KOSPI',
+): AlphaUniverseCandidateSpec {
+  return {
+    code,
+    expectedName: name.trim(),
+    tier: 'STOCK',
+    role: 'kr_stock_1x',
+    duplicateBenchmarkGroup: `KR_STOCK_${code}`,
+    leveragePairFamily: null,
+    leverageMultiple: 1,
+    taxCategory: 'kr_equity_exempt',
+    assetClassLabel: `국내 대형주(${exchangeLabel})`,
+    instrumentKind: 'stock',
+    sellTransactionTaxBps: 20,
+  };
+}
+
+/**
+ * 2026년 현재 종목 마스터에서 흡수합병·상장폐지·시장 이전·시총 급락으로 누락될 수 있는
+ * 2022년 당시 주요 고유동성 대형주 생존편향 점검 필수 후보 목록.
+ * (편입 여부는 사람이 정하지 않고 오직 2022년 실측 거래대금 순위 규칙으로만 기계적으로 결정한다!)
+ */
+export const HISTORICAL_2022_SURVIVORSHIP_AUDIT_STOCKS: readonly {
+  readonly code: string;
+  readonly name: string;
+  readonly note: string;
+}[] = [
+  { code: '091990', name: '셀트리온헬스케어', note: '2022 코스닥 시총 1~2위 · 2023.12 셀트리온 흡수합병 상장폐지' },
+  { code: '008560', name: '메리츠증권', note: '2022 KOSPI200 · 2023.04 메리츠금융지주 완전자회사 주식교환 상장폐지' },
+  { code: '000060', name: '메리츠화재', note: '2022 KOSPI200 · 2023.02 메리츠금융지주 완전자회사 주식교환 상장폐지' },
+  { code: '066970', name: '엘앤에프', note: '2022 코스닥 거래대금 최상위 · 2024.01 KOSPI 이전상장으로 마스터 상장일 갱신' },
+  { code: '022100', name: '포스코DX', note: '2024.01 KOSPI 이전상장으로 마스터 상장일 갱신' },
+  { code: '034230', name: '파라다이스', note: '2024.06 KOSPI 이전상장' },
+  { code: '112040', name: '위메이드', note: '2022 코인/게임 테마 거래대금 상위 후 시총 급락' },
+  { code: '293490', name: '카카오게임즈', note: '2022 대형 게임주 후 시총 급락' },
+  { code: '263750', name: '펄어비스', note: '2022 대형 게임주' },
+  { code: '036570', name: '엔씨소프트', note: '2022 KOSPI 대형 게임주 후 급락' },
+  { code: '251270', name: '넷마블', note: '2022 KOSPI 대형 게임주' },
+  { code: '377300', name: '카카오페이', note: '2022 대형 플랫폼주 후 급락' },
+  { code: '323410', name: '카카오뱅크', note: '2022 대형 금융플랫폼주' },
+  { code: '302440', name: 'SK바이오사이언스', note: '2022 백신 대형주 후 급락' },
+  { code: '361610', name: 'SK아이이테크놀로지', note: '2022 분리막 대형주 후 급락' },
+  { code: '051900', name: 'LG생활건강', note: '2022 화장품 황제주 후 급락' },
+  { code: '090430', name: '아모레퍼시픽', note: '2022 화장품 대형주' },
+  { code: '034220', name: 'LG디스플레이', note: '2022 디스플레이 대형주' },
+  { code: '011790', name: 'SKC', note: '2022 동박/소재 대형주' },
+  { code: '278280', name: '천보', note: '2022 코스닥 2차전지 전해질 상위 후 급락' },
+  { code: '020560', name: '아시아나항공', note: '2022 항공 거래대금 상위' },
+  { code: '011170', name: '롯데케미칼', note: '2022 석유화학 대형주 후 급락' },
+  { code: '009830', name: '한화솔루션', note: '2022 태양광 거래대금 상위' },
+  { code: '028300', name: 'HLB', note: '2022 코스닥 바이오 거래대금 상위' },
+  { code: '010950', name: 'S-Oil', note: '2022 고유가 정유 대형주' },
+  { code: '011200', name: 'HMM', note: '2022 해운 거래대금 최상위' },
+  { code: '003490', name: '대한항공', note: '2022 항공 대형주' },
+  { code: '034020', name: '두산에너빌리티', note: '2022 원전 거래대금 최상위' },
+  { code: '196170', name: '알테오젠', note: '2022 실측 거래대금 순위 통과 여부 객관 검증용' },
+  { code: '003230', name: '삼양식품', note: '2022 실측 거래대금 순위 통과 여부 객관 검증용' },
 ] as const;

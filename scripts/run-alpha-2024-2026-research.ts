@@ -1,36 +1,42 @@
 /**
- * 2024-2026 3개년 연 40%+ 목표 다중자산·양방향·앙상블 알파 전략 전수 리서치 오프라인 실행기.
+ * Stage 3: 무스누핑(Zero-Snooping) 전수 유니버스 확장 · Opus 감사 6대 지적 전면 수리 검증 ·
+ * 실험 A(KRX ETF 마스터 493종 전수 + T-1 롤링 유동성 & 기초지수 중복 제거) ·
+ * 실험 B(2022년 거래대금 기계적 상위 국내 대형 보통주 양도세·종합과세 0% + 거시 방어 하이브리드) ·
+ * 구조적 Walk-Forward OOS · 1일 신호 지연 · ±20% 섭동 · 5대 세제 효율적 투자선(Efficient Frontier) 오프라인 실행기.
  *
- * - 네트워크 호출 0건: 오직 `/tmp/gon-stock03-alpha-2024-2026-cache/`에 동결된 SHA-256 검증 시세·거시 캐시만 읽는다.
- * - 축 1~4 전수 실험(기각 가설 포함), Tier A 단독(순수 거시 · 섹터 편향 0%) vs Tier A+B(2023 사전 유동성 섹터 확장),
- *   1x 전용 현물계좌 물리적 상한 vs 1x/2x+인버스 현물계좌 비교,
- *   과최적화 방지 3중 관문(고정 표준 규칙 · Rolling Walk-Forward OOS · ±10%/±20% 다차원 섭동 고원),
- *   슬리피지(5/10/15 bps) · 세금(세전 / ISA 9.9% / 일반계좌 15.4%) · 용량(1억 / 5억) 감사 및 월별 수익률 매트릭스를
- *   일괄 산출하여 `/tmp/gon-stock03-alpha-2024-2026-cache/results-summary.json`에 저장한다.
+ * - 네트워크 호출 0건: 오직 `/tmp/gon-stock03-alpha-2024-2026-cache/`의 동결 캐시(`manifest.json`, `manifest-stage3.json`)만 읽는다.
  */
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { MultiAssetStrategyDefinition } from '../shared/research/alpha-2024-2026-engine.ts';
+import type {
+  MorningDecisionContext,
+  MorningExecutionPlan,
+  MultiAssetStrategyDefinition,
+} from '../shared/research/alpha-2024-2026-engine.ts';
 import {
-  buildAxis1BiDirectionalBreakoutStrategy,
-  buildAxis1DonchianTrendStrategy,
   buildAxis2CrossAssetMomentumStrategy,
-  buildAxis3DailyIntradayDriftStrategy,
-  buildAxis3OversoldMeanReversionStrategy,
   buildAxis4OrthogonalEnsembleStrategy,
   buildEqualWeightMacroBenchmarkStrategy,
   buildSingleAssetBuyAndHoldStrategy,
+  buildZeroSnoopingLargeCapDonchianStrategy,
+  buildZeroSnoopingLargeCapStockHybridStrategy,
+  buildZeroSnoopingMasterEtfMomentumStrategy,
   computeOvernightIntradayDecomposition,
   loadFrozenResearchDataset,
+  loadStage3ExtendedResearchDataset,
   type Axis2CrossAssetMomentumParams,
   type Axis4EnsembleParams,
-  type LoadedFrozenResearchDataset,
+  type LoadedStage3ResearchDataset,
+  type ZeroSnoopingLargeCapStockHybridParams,
+  type ZeroSnoopingMasterEtfMomentumParams,
 } from '../shared/research/alpha-2024-2026-strategies.ts';
+import type { BacktestCostAndTaxConfig } from '../shared/research/alpha-2024-2026-types.ts';
 import {
   DEFAULT_REALISTIC_COST_CONFIG,
   evaluateFourYearScorecard,
   evaluateFrictionTaxAndCapacityMatrix,
+  evaluateSignalLagAudit,
   runExpandingWalkForwardOos,
   runPerturbationPlateauTest,
   type FourYearScorecard,
@@ -38,706 +44,142 @@ import {
 } from '../shared/research/alpha-2024-2026-validation.ts';
 import { DEFAULT_CACHE_DIR } from './collect-alpha-2024-2026-cache.ts';
 
-export interface ManifestBuyAndHoldRow {
-  readonly code: string;
-  readonly name: string;
-  readonly tier: 'A' | 'B';
-  readonly assetClassLabel: string;
-  readonly taxCategory: string;
-  readonly firstBarDate: string | null;
-  readonly lastBarDate: string | null;
-  readonly warmupBarsBefore2024: number;
-  readonly median2023TradingValueWon: number;
-  readonly mean2023TradingValueWon: number;
-  readonly admittedSym5B: boolean;
-  readonly admittedStd10B: boolean;
-  readonly admittedMega70B: boolean;
-  readonly rejectionReasonStd10B: string | null;
-  readonly bh2023Pct: number | null;
-  readonly bh2024Pct: number | null;
-  readonly bh2025Pct: number | null;
-  readonly bh2026Pct: number | null;
-}
-
 function fmtPct(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return 'N/A';
   return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
 }
 
-function computeManifestBuyAndHoldTable(
-  ds10: LoadedFrozenResearchDataset,
-  ds5: LoadedFrozenResearchDataset,
-  ds70: LoadedFrozenResearchDataset,
-): ManifestBuyAndHoldRow[] {
-  const set5 = new Set(ds5.admittedTierABCodes);
-  const set10 = new Set(ds10.admittedTierABCodes);
-  const set70 = new Set(ds70.admittedTierABCodes);
+/**
+ * 두 개의 독립 슬리브를 튜닝 없는 고정 가중치(기본 50:50 균등)로 결합하고 슬리브별 보유 뷰를 완전 격리하는 결합기.
+ */
+function buildFixedIsolatedTwoSleeveStrategy(params: {
+  id: string;
+  label: string;
+  axis: MultiAssetStrategyDefinition['axis'];
+  tierScope: MultiAssetStrategyDefinition['tierScope'];
+  allowsLeverageAndInverse: boolean;
+  sleeveA: MultiAssetStrategyDefinition;
+  sleeveB: MultiAssetStrategyDefinition;
+  weightA?: number;
+  weightB?: number;
+}): MultiAssetStrategyDefinition {
+  const wA = params.weightA ?? 0.5;
+  const wB = params.weightB ?? 0.5;
+  return {
+    id: params.id,
+    label: params.label,
+    axis: params.axis,
+    tierScope: params.tierScope,
+    allowsLeverageAndInverse: params.allowsLeverageAndInverse,
+    createRunner: () => {
+      const runA = params.sleeveA.createRunner();
+      const runB = params.sleeveB.createRunner();
+      let latestA: Record<string, number> = {};
+      let latestB: Record<string, number> = {};
 
-  const rows: ManifestBuyAndHoldRow[] = [];
-  for (const sym of ds10.manifest.symbols) {
-    const series = ds10.allAssetsByCode.get(sym.code);
-    if (!series || !sym.firstBarDate || sym.firstBarDate > '20230102') {
-      rows.push({
-        code: sym.code,
-        name: sym.actualName,
-        tier: sym.tier,
-        assetClassLabel: sym.assetClassLabel,
-        taxCategory: sym.taxCategory,
-        firstBarDate: sym.firstBarDate,
-        lastBarDate: sym.lastBarDate,
-        warmupBarsBefore2024: sym.warmupBarsBefore2024,
-        median2023TradingValueWon: sym.median2023TradingValueWon,
-        mean2023TradingValueWon: sym.mean2023TradingValueWon,
-        admittedSym5B: set5.has(sym.code),
-        admittedStd10B: set10.has(sym.code),
-        admittedMega70B: set70.has(sym.code),
-        rejectionReasonStd10B: sym.rejectionReason,
-        bh2023Pct: null,
-        bh2024Pct: null,
-        bh2025Pct: null,
-        bh2026Pct: null,
-      });
-      continue;
-    }
+      return (ctx: MorningDecisionContext): MorningExecutionPlan => {
+        const isolateCtx = (ownW: Readonly<Record<string, number>>): MorningDecisionContext => ({
+          ...ctx,
+          holdings: new Map(
+            [...ctx.holdings.entries()].filter(([code]) => (ownW[code] ?? 0) > 1e-6),
+          ),
+        });
 
-    const bhStrat = buildSingleAssetBuyAndHoldStrategy(sym.code, `${sym.actualName} B&H`, sym.tier);
-    const { scorecard } = evaluateFourYearScorecard({
-      dataset: ds10,
-      strategy: bhStrat,
-      eligibleCodes: [sym.code],
-      costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
-    });
-    rows.push({
-      code: sym.code,
-      name: sym.actualName,
-      tier: sym.tier,
-      assetClassLabel: sym.assetClassLabel,
-      taxCategory: sym.taxCategory,
-      firstBarDate: sym.firstBarDate,
-      lastBarDate: sym.lastBarDate,
-      warmupBarsBefore2024: sym.warmupBarsBefore2024,
-      median2023TradingValueWon: sym.median2023TradingValueWon,
-      mean2023TradingValueWon: sym.mean2023TradingValueWon,
-      admittedSym5B: set5.has(sym.code),
-      admittedStd10B: set10.has(sym.code),
-      admittedMega70B: set70.has(sym.code),
-      rejectionReasonStd10B: sym.rejectionReason,
-      bh2023Pct: scorecard.return2023Pct,
-      bh2024Pct: scorecard.standalone2024Pct,
-      bh2025Pct: scorecard.standalone2025Pct,
-      bh2026Pct: scorecard.standalone2026Pct,
-    });
-  }
-  return rows;
+        const pA = runA(isolateCtx(latestA));
+        const pB = runB(isolateCtx(latestB));
+        let updated = false;
+        if (pA.openTargetWeights !== null) {
+          latestA = { ...pA.openTargetWeights };
+          updated = true;
+        }
+        if (pB.openTargetWeights !== null) {
+          latestB = { ...pB.openTargetWeights };
+          updated = true;
+        }
+        if (!updated) return { openTargetWeights: null };
+
+        const combined: Record<string, number> = {};
+        for (const [c, w] of Object.entries(latestA)) {
+          if (w > 1e-6) combined[c] = (combined[c] ?? 0) + wA * w;
+        }
+        for (const [c, w] of Object.entries(latestB)) {
+          if (w > 1e-6) combined[c] = (combined[c] ?? 0) + wB * w;
+        }
+        return {
+          openTargetWeights: combined,
+          rebalanceBandAbs: 0.05,
+        };
+      };
+    },
+  };
 }
 
-export async function runFullOfflineAlphaResearch(cacheDir = DEFAULT_CACHE_DIR): Promise<void> {
-  process.stdout.write(`[오프라인 리서치] 동결 데이터셋 로드 및 SHA-256 무결성 검증 (${cacheDir})...\n`);
-  // 3개 사전(2023년) 유동성 계층 로드 (모두 2024-01-02 이전인 2023년 중앙값 일거래대금만으로 결정)
-  const ds5 = loadFrozenResearchDataset(cacheDir, { min2023MedianTradingValueWon: 500_000_000 });
-  const ds10 = loadFrozenResearchDataset(cacheDir, { min2023MedianTradingValueWon: 1_000_000_000 });
-  const ds70 = loadFrozenResearchDataset(cacheDir, { min2023MedianTradingValueWon: 7_000_000_000 });
+export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): void {
+  process.stdout.write(
+    `[Stage 3 오프라인 전수 검증] 동결 캐시 로드 및 SHA-256 무결성 확인 (${cacheDir})...\n`,
+  );
+  const s3 = loadStage3ExtendedResearchDataset(cacheDir);
+
+  const etfCensus = JSON.parse(
+    readFileSync(join(cacheDir, 'etf-master-census.json'), 'utf8'),
+  ) as {
+    totalPre202206Etfs: number;
+    selectedForFullBarsCount: number;
+    rows: ReadonlyArray<{
+      code: string;
+      name: string;
+      listedAt: string;
+      approxAum100M: number;
+      inStage1List: boolean;
+      median2023H2TradingValueWon: number;
+      median2025H2TradingValueWon: number;
+      selectedForFullBars: boolean;
+      selectionReason: string;
+    }>;
+  };
+
+  const stockCensus = JSON.parse(
+    readFileSync(join(cacheDir, 'stock-2022-census.json'), 'utf8'),
+  ) as {
+    totalProbedCandidates: number;
+    eligiblePre202202Count: number;
+    selectedTop40UnionCount: number;
+    rows: ReadonlyArray<{
+      code: string;
+      name: string;
+      exchangeLabel: string;
+      note: string;
+      in2026Master: boolean;
+      firstBar2022: string | null;
+      bars2022Count: number;
+      median2022TradingValueWon: number;
+      mean2022TradingValueWon: number;
+      rank2022MedianTv: number | null;
+      rank2022MeanTv: number | null;
+      selectedTop40Union: boolean;
+    }>;
+  };
 
   process.stdout.write(
-    `  - 거래일 달력: ${ds5.calendarDates.length}일 (${ds5.calendarDates[0]}..${ds5.calendarDates.at(-1)})\n` +
-      `  - Sym5B (>=5억, 대칭 거시 완성): Tier A=${ds5.admittedTierACodes.length}종, Tier A+B=${ds5.admittedTierABCodes.length}종\n` +
-      `  - Std10B (>=10억): Tier A=${ds10.admittedTierACodes.length}종, Tier A+B=${ds10.admittedTierABCodes.length}종\n` +
-      `  - Mega70B (>=70억, 초고유동성 코어): Tier A=${ds70.admittedTierACodes.length}종, Tier A+B=${ds70.admittedTierABCodes.length}종\n` +
-      `  - 2024-01-02 워밍업 결측/절단: 0건 (Sym5B=${ds5.warmupAudit.missingOrTruncatedIndicatorCount}, Std10B=${ds10.warmupAudit.missingOrTruncatedIndicatorCount}, Mega70B=${ds70.warmupAudit.missingOrTruncatedIndicatorCount})\n\n`,
+    `  - KRX 거래일 달력: ${s3.calendarDates.length}일 (${s3.calendarDates[0]}..${s3.calendarDates.at(-1)})\n` +
+      `  - KRX 마스터 전수 점검 ETF: ${etfCensus.totalPre202206Etfs}종 -> 고유동성 전 기간 동결 ETF(머니마켓 제외): ${s3.allMasterEtfCodes.length}종 (거시 Tier A=${s3.tierAMasterEtfCodes.length}종)\n` +
+      `  - 2022년 거래대금 점검 대형주: ${stockCensus.totalProbedCandidates}종 -> 2022년 중앙값 Top 30=${s3.top30Stock2022MedianCodes.length}종, Top 40=${s3.top40Stock2022MedianCodes.length}종 (중도 합병·상폐 포함: ${s3.mergedOrDelistedStockEntries.map((x) => `${x.code}(${x.actualName})`).join(', ') || '없음'})\n`,
   );
 
-  const manifestTable = computeManifestBuyAndHoldTable(ds10, ds5, ds70);
+  // ===========================================================================
+  // 1. Stage 1 사후 감사 투명 재현 (유동성 컷 스윕 · 구조적 WF · 1% 용량 캡 전/후 · 슬리브 오염 수리 전/후)
+  // ===========================================================================
+  process.stdout.write(
+    `\n[1/5] Stage 1 구 챔피언(C1, C2) 감사 반증 투명 재현 및 1% 용량 하드 캡·세제 수리 후 실측...\n`,
+  );
 
-  const driftCoreCodes = ['069500', '122630', '229200', '252670', '133690', '360750', '261240', '411060'];
-  const overnightIntradayTable = driftCoreCodes.flatMap((c) => {
-    const s = ds5.allAssetsByCode.get(c);
-    return s ? computeOvernightIntradayDecomposition(s, [2023, 2024, 2025, 2026]) : [];
-  });
+  const stage1UncappedCost: BacktestCostAndTaxConfig = {
+    ...DEFAULT_REALISTIC_COST_CONFIG,
+    enforceAdvCapacityCap: false,
+    minEntry60dMedianAdvWon: 0,
+  };
 
-  // =========================================================================
-  // 축 1~4 전수 실험 카탈로그 (채택 전략 + 기각 가설 모두 투명 수록)
-  // =========================================================================
-  interface CatalogSpec {
-    dataset: LoadedFrozenResearchDataset;
-    universeTag: string;
-    strategy: MultiAssetStrategyDefinition;
-    eligibleCodes: readonly string[];
-    verdictStatus: 'ADOPTED_CHAMPION' | 'ADOPTED_SUB_OPTIMAL' | 'REJECTED_HYPOTHESIS' | 'BENCHMARK';
-    hypothesisNote: string;
-  }
-
-  const catalog: CatalogSpec[] = [
-    // Benchmarks
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (069500)',
-      strategy: buildSingleAssetBuyAndHoldStrategy('069500', '벤치마크 1: KODEX 200 단순보유'),
-      eligibleCodes: ['069500'],
-      verdictStatus: 'BENCHMARK',
-      hypothesisNote: '국내 대형주 1x 패시브 기준선 (2024 -9.0%, 2026 H2 -41.1% 급락으로 MDD 50.5%)',
-    },
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (5대 거시)',
-      strategy: buildEqualWeightMacroBenchmarkStrategy(
-        ['069500', '133690', '261240', '411060', '148070'],
-        'bench_ew_macro_5',
-        '벤치마크 2: 5대 거시자산 동일비중(주식·나스닥·달러·금현물·국채 월간 리밸런싱)',
-      ),
-      eligibleCodes: ['069500', '133690', '261240', '411060', '148070'],
-      verdictStatus: 'BENCHMARK',
-      hypothesisNote: '정적 다중자산 분산 기준선 (안정적이나 연 20%대 상한)',
-    },
-
-    // 축 1: 양방향 레짐 스위칭 & 변동성 돌파
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (Sym5B 2x/인버스)',
-      strategy: buildAxis1BiDirectionalBreakoutStrategy(
-        'axis1_intraday_1d_tierA_2x',
-        '축1-A [기각]: 양방향 1일 변동성 돌파 (K=0.5 · SMA60 · 익일시가 청산 · Tier A)',
-        ds5.allAssetsByCode,
-        ds5.admittedTierACodes,
-        {
-          k: 0.5,
-          regimeSmaPeriod: 60,
-          exitSmaPeriod: 20,
-          chandelierAtrMult: 3.0,
-          maxSlots: 2,
-          holdOneDayOnly: true,
-          tierScope: 'A',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds5.admittedTierACodes,
-      verdictStatus: 'REJECTED_HYPOTHESIS',
-      hypothesisNote: '기각: 1일 단타 회전으로 왕복 ~15bps+5원 불리호가 마찰 누수가 알파를 전량 잠식',
-    },
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (Sym5B 2x/인버스)',
-      strategy: buildAxis1BiDirectionalBreakoutStrategy(
-        'axis1_swing_williams_tierA_2x',
-        '축1-B [기각]: 양방향 다일 스윙 장중 윌리엄스 돌파 (K=0.5 · SMA60 · Exit20/3ATR · Tier A)',
-        ds5.allAssetsByCode,
-        ds5.admittedTierACodes,
-        {
-          k: 0.5,
-          regimeSmaPeriod: 60,
-          exitSmaPeriod: 20,
-          chandelierAtrMult: 3.0,
-          maxSlots: 2,
-          holdOneDayOnly: false,
-          tierScope: 'A',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds5.admittedTierACodes,
-      verdictStatus: 'REJECTED_HYPOTHESIS',
-      hypothesisNote: '기각: 1일 단타 대비 손익은 양(+) 전환되나 2024년 박스권 장중 가짜 돌파로 +40% 미달',
-    },
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (Sym5B 2x/인버스)',
-      strategy: buildAxis1DonchianTrendStrategy(
-        'axis1_donchian20_tierA_2x',
-        '축1-C1 [보조슬리브]: 양방향 20일 채널 돌파 + 1x/2x 변동성 타기팅 (Ch20 · SMA60 · Vol38% · Tier A)',
-        ds5.allAssetsByCode,
-        ds5.admittedTierACodes,
-        ds5.pair2xByBase1xCode,
-        {
-          entryChannelDays: 20,
-          regimeSmaPeriod: 60,
-          exitSmaPeriod: 20,
-          chandelierAtrMult: 3.0,
-          targetAnnualVolPct: 38,
-          maxSlots: 2,
-          tierScope: 'A',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds5.admittedTierACodes,
-      verdictStatus: 'ADOPTED_SUB_OPTIMAL',
-      hypothesisNote: '2025·2026년 +40% 부근 및 MDD 17% 방어 우수하나 2024년 단독 +21%로 단독 40% 미달',
-    },
-    {
-      dataset: ds70,
-      universeTag: 'Tier A+B (Mega70B 2x/인버스)',
-      strategy: buildAxis1DonchianTrendStrategy(
-        'axis1_donchian20_mega70_2x',
-        '축1-C2 [보조슬리브]: 양방향 20일 채널 돌파 + 1x/2x 변동성 타기팅 (Ch20 · SMA60 · Vol40% · Mega70B)',
-        ds70.allAssetsByCode,
-        ds70.admittedTierABCodes,
-        ds70.pair2xByBase1xCode,
-        {
-          entryChannelDays: 20,
-          regimeSmaPeriod: 60,
-          exitSmaPeriod: 20,
-          chandelierAtrMult: 3.0,
-          targetAnnualVolPct: 40,
-          maxSlots: 2,
-          tierScope: 'AB',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds70.admittedTierABCodes,
-      verdictStatus: 'ADOPTED_SUB_OPTIMAL',
-      hypothesisNote: 'CAGR +55.7%, Sharpe 1.55 달성하나 2024년 +19.4%로 단독 40% 기준 미달',
-    },
-
-    // 축 2: 크로스 에셋 위험조정 듀얼 모멘텀 + 현물 1x/2x 변동성 타기팅
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (Sym5B 1x 전용)',
-      strategy: buildAxis2CrossAssetMomentumStrategy(
-        'axis2_tierA_1x_ceiling',
-        '축2-A0 [물리적상한]: 순수 거시 크로스 에셋 듀얼 모멘텀 1x 전용 (20/60/120 · SMA60 · Top2 · Tier A 1x)',
-        ds5.allAssetsByCode,
-        ds5.admittedTierACodes,
-        ds5.pair2xByBase1xCode,
-        {
-          fastLookback: 20,
-          midLookback: 60,
-          slowLookback: 120,
-          slowWeight: 0.2,
-          trendSmaPeriod: 60,
-          volLookback: 20,
-          targetAnnualVolPct: 35,
-          topN: 2,
-          rebalanceEveryDays: 5,
-          rebalanceBandAbs: 0.07,
-          holdRankBuffer: 1,
-          useDownsideSortino: true,
-          useMacroRegimeGuard: true,
-          tierScope: 'A',
-          allowLeverageAndInverse: false,
-        },
-      ),
-      eligibleCodes: ds5.admittedTierACodes,
-      verdictStatus: 'REJECTED_HYPOTHESIS',
-      hypothesisNote: '물리적 상한 증명: 섹터 제외 순수 거시 1x 전용 계좌는 2026년 전 자산 동반 조정 시 현금 대피만 가능하여 연 24~33%가 상한',
-    },
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (Sym5B 2x/인버스)',
-      strategy: buildAxis2CrossAssetMomentumStrategy(
-        'axis2_tierA_2x_top1_tactical',
-        '축2-A1 [통과·고집중]: 순수 거시 전술 듀얼 모멘텀 Top-1 집중 + 1x/2x 보간 (20/60 · SMA60 · Vol38% · Tier A)',
-        ds5.allAssetsByCode,
-        ds5.admittedTierACodes,
-        ds5.pair2xByBase1xCode,
-        {
-          fastLookback: 20,
-          midLookback: 60,
-          slowLookback: 120,
-          slowWeight: 0,
-          trendSmaPeriod: 60,
-          volLookback: 20,
-          targetAnnualVolPct: 38,
-          topN: 1,
-          rebalanceEveryDays: 5,
-          rebalanceBandAbs: 0.07,
-          holdRankBuffer: 1,
-          useDownsideSortino: true,
-          useMacroRegimeGuard: true,
-          tierScope: 'A',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds5.admittedTierACodes,
-      verdictStatus: 'ADOPTED_SUB_OPTIMAL',
-      hypothesisNote: '2024(+45.5%)·2025(+80.2%)·2026(+88.0%) 모두 통과(CAGR +72.1%, Sharpe 1.95)하나 단일종목 집중으로 2023 사전구간 -8.9% 변동성 존재 -> 축4 앙상블 슬리브로 결합',
-    },
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (Sym5B 2x/인버스)',
-      strategy: buildAxis2CrossAssetMomentumStrategy(
-        'axis2_tierA_2x_top2_multi',
-        '축2-A2 [코어슬리브]: 순수 거시 다중주기 듀얼 모멘텀 Top-2 분산 + 1x/2x 보간 (20/60/120 · SMA60 · Vol40% · Tier A)',
-        ds5.allAssetsByCode,
-        ds5.admittedTierACodes,
-        ds5.pair2xByBase1xCode,
-        {
-          fastLookback: 20,
-          midLookback: 60,
-          slowLookback: 120,
-          slowWeight: 0.2,
-          trendSmaPeriod: 60,
-          volLookback: 20,
-          targetAnnualVolPct: 40,
-          topN: 2,
-          rebalanceEveryDays: 5,
-          rebalanceBandAbs: 0.07,
-          holdRankBuffer: 1,
-          useDownsideSortino: true,
-          useMacroRegimeGuard: true,
-          tierScope: 'A',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds5.admittedTierACodes,
-      verdictStatus: 'ADOPTED_SUB_OPTIMAL',
-      hypothesisNote: '2023(+10.3%)·2024(+42.0%)·2025(+43.8%)·2026(+36.7%), MDD 19.0%로 매우 안정적이며 축4 순수 거시 앙상블의 코어 슬리브 역할',
-    },
-    {
-      dataset: ds70,
-      universeTag: 'Tier A+B (Mega70B 1x 전용)',
-      strategy: buildAxis2CrossAssetMomentumStrategy(
-        'champ1_axis2_mega70_1x_canonical',
-        '축2-B1 [최선 통과 Champion #1]: 초고유동성(>=70억) 크로스 에셋·섹터 1x 듀얼 모멘텀 (20/60/120 · SMA20&60 · 3ATR · Top2 · 주간)',
-        ds70.allAssetsByCode,
-        ds70.admittedTierABCodes,
-        ds70.pair2xByBase1xCode,
-        {
-          fastLookback: 20,
-          midLookback: 60,
-          slowLookback: 120,
-          slowWeight: 0.2,
-          trendSmaPeriod: 60,
-          volLookback: 20,
-          targetAnnualVolPct: 35,
-          topN: 2,
-          rebalanceEveryDays: 5,
-          rebalanceBandAbs: 0.07,
-          holdRankBuffer: 1,
-          useDownsideSortino: true,
-          useMacroRegimeGuard: true,
-          tierScope: 'AB',
-          allowLeverageAndInverse: false,
-        },
-      ),
-      eligibleCodes: ds70.admittedTierABCodes,
-      verdictStatus: 'ADOPTED_CHAMPION',
-      hypothesisNote: '1x 전용(무레버리지·무인버스)으로 2023(+35.6%), 2024(+47.1%), 2025(+50.0%), 2026(+57.1%), Walk-Forward OOS 3개년 전원 +40%+, ISA 세후 +40%+, 슬리피지 15bps +40%+ 전관문 통과!',
-    },
-    {
-      dataset: ds70,
-      universeTag: 'Tier A+B (Mega70B 2x/동등인버스)',
-      strategy: buildAxis2CrossAssetMomentumStrategy(
-        'axis2_mega70_2x_naive_inverse',
-        '축2-B2 [기각]: 초고유동성 듀얼 모멘텀 + 인버스 상시 동등경쟁 (20/60/120 · Top2 · 인버스 비폴백)',
-        ds70.allAssetsByCode,
-        ds70.admittedTierABCodes,
-        ds70.pair2xByBase1xCode,
-        {
-          fastLookback: 20,
-          midLookback: 60,
-          slowLookback: 120,
-          slowWeight: 0.2,
-          trendSmaPeriod: 60,
-          volLookback: 20,
-          targetAnnualVolPct: 40,
-          topN: 2,
-          rebalanceEveryDays: 5,
-          rebalanceBandAbs: 0.07,
-          holdRankBuffer: 1,
-          inverseAsBearFallbackOnly: false,
-          useDownsideSortino: true,
-          useMacroRegimeGuard: true,
-          tierScope: 'AB',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds70.admittedTierABCodes,
-      verdictStatus: 'REJECTED_HYPOTHESIS',
-      hypothesisNote: '기각: 2024년 미국 빅테크 강세 중에도 국내 지수 인버스가 슬롯을 잠식하여 2024년 수익률이 +4.1%로 급락(인버스는 전방위 하락장 폴백으로만 제한해야 함을 증명)',
-    },
-
-    // 축 3: 일간 수익 분해 & 단기 과매도 평균회귀
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (069500)',
-      strategy: buildAxis3DailyIntradayDriftStrategy(
-        'axis3_daily_intraday_069500',
-        '축3-A [기각]: 일간 장중 드리프트 (069500 Open 매수 -> Close 청산 · SMA60 필터)',
-        '069500',
-        60,
-      ),
-      eligibleCodes: ['069500'],
-      verdictStatus: 'REJECTED_HYPOTHESIS',
-      hypothesisNote: '기각: KRX ETF 수익의 상당 부분이 오버나잇에 집중되어 있고 일간 왕복 마찰비용(~15bps/일)이 누적되어 연 -5%~-27% 손실',
-    },
-    {
-      dataset: ds70,
-      universeTag: 'Tier A+B (Mega70B 1x)',
-      strategy: buildAxis3OversoldMeanReversionStrategy(
-        'axis3_rsi2_ibs_mega70_1x',
-        '축3-B [보조슬리브]: 단기 과매도 급락 리버설 단독 (RSI(2)<=10 · IBS<=0.20 · SMA180 필터 · Mega70B 1x)',
-        ds70.allAssetsByCode,
-        ds70.admittedTierABCodes,
-        ds70.pair2xByBase1xCode,
-        {
-          rsiPeriod: 2,
-          rsiEntryMax: 10,
-          ibsEntryMax: 0.2,
-          rsiExitMin: 65,
-          maxHoldDays: 5,
-          longTermSmaFilter: 180,
-          maxPositions: 2,
-          tierScope: 'AB',
-          allowLeverage: false,
-        },
-      ),
-      eligibleCodes: ds70.admittedTierABCodes,
-      verdictStatus: 'REJECTED_HYPOTHESIS',
-      hypothesisNote: '단독 기각 / 5% 유휴현금 보조 슬리브로만 채택: 극단 과매도 발생 빈도가 낮아 단독으로는 자본 가동률 부족으로 연 +40% 달성 불가',
-    },
-
-    // 축 4: 직교 다중 슬리브 앙상블
-    {
-      dataset: ds5,
-      universeTag: 'Tier A (Sym5B 순수 거시 2x/인버스)',
-      strategy: buildAxis4OrthogonalEnsembleStrategy(
-        'champ2_axis4_tierA_rp_ensemble',
-        '축4-A [최선 통과 Champion #2 · 순수 거시]: 양방향 3슬리브 역변동성(Risk-Parity) 직교 앙상블 (기준 45/50/5 · 20/60/120+Top1+RSI2 · Vol40% · Tier A)',
-        ds5.allAssetsByCode,
-        ds5.admittedTierACodes,
-        ds5.pair2xByBase1xCode,
-        {
-          momentumSleeveWeight: 0.45,
-          breakoutSleeveWeight: 0.5,
-          reversionSleeveWeight: 0.05,
-          opportunisticCashDipCap: 0.1,
-          fastMomLookback: 20,
-          midTrendLookback: 60,
-          targetAnnualVolPct: 40,
-          breakoutK: 0.5,
-          rsi2EntryMax: 10,
-          topNMomentum: 2,
-          rebalanceEveryDays: 5,
-          useRollingInverseVolWeights: true,
-          inverseAsBearFallbackOnly: false,
-          tierScope: 'A',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds5.admittedTierACodes,
-      verdictStatus: 'ADOPTED_CHAMPION',
-      hypothesisNote: '섹터 선택 편향 0% 순수 거시 Tier A만으로 2024(+42.7%), 2025(+57.0%), 2026(+40.8%), CAGR +47.9%, MDD 17.52%, Sharpe 1.61 (단독·연속 모두 40%+ 통과!)',
-    },
-    {
-      dataset: ds70,
-      universeTag: 'Tier A+B (Mega70B 2x/폴백인버스)',
-      strategy: buildAxis4OrthogonalEnsembleStrategy(
-        'champ3_axis4_mega70_2x_ensemble',
-        '축4-B [최선 통과 Champion #3 · 거시+섹터 양방향]: 초고유동성 3슬리브 직교 앙상블 고정가중 (50/45/5 · 20/60/120+Top1+RSI2 · Vol40% · 하락장폴백 인버스)',
-        ds70.allAssetsByCode,
-        ds70.admittedTierABCodes,
-        ds70.pair2xByBase1xCode,
-        {
-          momentumSleeveWeight: 0.5,
-          breakoutSleeveWeight: 0.45,
-          reversionSleeveWeight: 0.05,
-          opportunisticCashDipCap: 0.1,
-          fastMomLookback: 20,
-          midTrendLookback: 60,
-          targetAnnualVolPct: 40,
-          breakoutK: 0.5,
-          rsi2EntryMax: 10,
-          topNMomentum: 2,
-          rebalanceEveryDays: 5,
-          useRollingInverseVolWeights: false,
-          inverseAsBearFallbackOnly: true,
-          tierScope: 'AB',
-          allowLeverageAndInverse: true,
-        },
-      ),
-      eligibleCodes: ds70.admittedTierABCodes,
-      verdictStatus: 'ADOPTED_CHAMPION',
-      hypothesisNote: '초고유동성(>=70억) 1x/2x+하락장폴백 인버스 3슬리브 앙상블: 2024(+43.6%), 2025(+62.5%), 2026(+45.3%), CAGR +51.5% (단독·연속 및 슬리피지 10bps 모두 40%+ 통과!)',
-    },
-  ];
-
-  const catalogScorecards: Array<
-    FourYearScorecard & {
-      universeTag: string;
-      verdictStatus: CatalogSpec['verdictStatus'];
-      hypothesisNote: string;
-    }
-  > = [];
-
-  process.stdout.write(`[관문 1: 축 1~4 고정 표준 규칙 전수 채점 — 수수료 2 + 슬리피지 5 bps + 5원 불리호가, 세전/ISA 기준선]\n`);
-  for (const item of catalog) {
-    const { scorecard } = evaluateFourYearScorecard({
-      dataset: item.dataset,
-      strategy: item.strategy,
-      eligibleCodes: item.eligibleCodes,
-      costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
-    });
-    catalogScorecards.push({
-      ...scorecard,
-      universeTag: item.universeTag,
-      verdictStatus: item.verdictStatus,
-      hypothesisNote: item.hypothesisNote,
-    });
-    process.stdout.write(
-      `  [${scorecard.passes40PctAll3YearsContinuous ? 'PASS 40%+' : '   ---   '}] ${scorecard.strategyId.padEnd(34)} | ` +
-        `23:${fmtPct(scorecard.return2023Pct).padStart(8)} | ` +
-        `24:${fmtPct(scorecard.continuous2024Pct).padStart(8)} | ` +
-        `25:${fmtPct(scorecard.continuous2025Pct).padStart(8)} | ` +
-        `26:${fmtPct(scorecard.continuous2026Pct).padStart(8)} | ` +
-        `CAGR:${fmtPct(scorecard.cagr2024To2026Pct).padStart(8)} | MDD:${scorecard.maxDrawdown2024To2026Pct.toFixed(2).padStart(6)}% | Shp:${scorecard.sharpe2024To2026.toFixed(2)}\n`,
-    );
-  }
-
-  // =========================================================================
-  // 관문 2: Rolling Expanding Walk-Forward OOS 검증 (2024, 2025, 2026 순수 OOS)
-  // =========================================================================
-  process.stdout.write(`\n[관문 2: Rolling Walk-Forward Out-of-Sample (Train 22-23->24, 22-24->25, 22-25->26)]\n`);
-
-  // 2-1. Champion #1 패밀리 (Mega70B 1x Dual Momentum)
-  const wfMega701xGrid: WalkForwardCandidateEntry<Axis2CrossAssetMomentumParams>[] = [];
-  for (const fast of [15, 20, 25]) {
-    for (const mid of [50, 60, 70]) {
-      for (const band of [0.05, 0.07]) {
-        const p: Axis2CrossAssetMomentumParams = {
-          fastLookback: fast,
-          midLookback: mid,
-          slowLookback: mid * 2,
-          slowWeight: 0.2,
-          trendSmaPeriod: mid,
-          volLookback: fast,
-          targetAnnualVolPct: 38,
-          topN: 2,
-          rebalanceEveryDays: 5,
-          rebalanceBandAbs: band,
-          holdRankBuffer: 1,
-          useDownsideSortino: true,
-          useMacroRegimeGuard: true,
-          tierScope: 'AB',
-          allowLeverageAndInverse: false,
-        };
-        const id = `wf_mega70_1x_f${fast}_m${mid}_b${band}`;
-        wfMega701xGrid.push({
-          paramId: id,
-          paramSummary: `fast=${fast}, mid=${mid}, slow=${mid * 2}, band=${band}`,
-          params: p,
-          strategy: buildAxis2CrossAssetMomentumStrategy(
-            id,
-            id,
-            ds70.allAssetsByCode,
-            ds70.admittedTierABCodes,
-            ds70.pair2xByBase1xCode,
-            p,
-          ),
-        });
-      }
-    }
-  }
-  const wfChamp1Mega701x = runExpandingWalkForwardOos({
-    familyLabel: 'Champion #1 패밀리: 초고유동성(>=70억) 1x 다중주기 듀얼 모멘텀 (18개 표준 격자)',
-    dataset: ds70,
-    eligibleCodes: ds70.admittedTierABCodes,
-    candidates: wfMega701xGrid,
-  });
-
-  // 2-2. Champion #2 패밀리 (Pure Macro Tier A 3-Sleeve Risk-Parity Ensemble)
-  const wfTierAGrid: WalkForwardCandidateEntry<Axis4EnsembleParams>[] = [];
-  for (const fast of [16, 20, 24]) {
-    for (const mid of [50, 60, 70]) {
-      for (const tv of [36, 40, 44]) {
-        const p: Axis4EnsembleParams = {
-          momentumSleeveWeight: 0.45,
-          breakoutSleeveWeight: 0.5,
-          reversionSleeveWeight: 0.05,
-          opportunisticCashDipCap: 0.1,
-          fastMomLookback: fast,
-          midTrendLookback: mid,
-          targetAnnualVolPct: tv,
-          breakoutK: 0.5,
-          rsi2EntryMax: 10,
-          topNMomentum: 2,
-          rebalanceEveryDays: 5,
-          useRollingInverseVolWeights: true,
-          inverseAsBearFallbackOnly: false,
-          tierScope: 'A',
-          allowLeverageAndInverse: true,
-        };
-        const id = `wf_tierA_rp_f${fast}_m${mid}_tv${tv}`;
-        wfTierAGrid.push({
-          paramId: id,
-          paramSummary: `fast=${fast}, mid=${mid}, targetVol=${tv}%`,
-          params: p,
-          strategy: buildAxis4OrthogonalEnsembleStrategy(
-            id,
-            id,
-            ds5.allAssetsByCode,
-            ds5.admittedTierACodes,
-            ds5.pair2xByBase1xCode,
-            p,
-          ),
-        });
-      }
-    }
-  }
-  const wfChamp2TierA = runExpandingWalkForwardOos({
-    familyLabel: 'Champion #2 패밀리: 순수 거시 Tier A 양방향 3슬리브 RP 앙상블 (27개 표준 격자)',
-    dataset: ds5,
-    eligibleCodes: ds5.admittedTierACodes,
-    candidates: wfTierAGrid,
-  });
-
-  // 2-3. Champion #3 패밀리 (Mega70B 1x/2x + BearFB 3-Sleeve Ensemble)
-  const wfMega702xGrid: WalkForwardCandidateEntry<Axis4EnsembleParams>[] = [];
-  for (const fast of [16, 20, 24]) {
-    for (const mid of [50, 60, 70]) {
-      for (const tv of [36, 40, 44]) {
-        const p: Axis4EnsembleParams = {
-          momentumSleeveWeight: 0.5,
-          breakoutSleeveWeight: 0.45,
-          reversionSleeveWeight: 0.05,
-          opportunisticCashDipCap: 0.1,
-          fastMomLookback: fast,
-          midTrendLookback: mid,
-          targetAnnualVolPct: tv,
-          breakoutK: 0.5,
-          rsi2EntryMax: 10,
-          topNMomentum: 2,
-          rebalanceEveryDays: 5,
-          useRollingInverseVolWeights: false,
-          inverseAsBearFallbackOnly: true,
-          tierScope: 'AB',
-          allowLeverageAndInverse: true,
-        };
-        const id = `wf_mega70_2x_f${fast}_m${mid}_tv${tv}`;
-        wfMega702xGrid.push({
-          paramId: id,
-          paramSummary: `fast=${fast}, mid=${mid}, targetVol=${tv}%`,
-          params: p,
-          strategy: buildAxis4OrthogonalEnsembleStrategy(
-            id,
-            id,
-            ds70.allAssetsByCode,
-            ds70.admittedTierABCodes,
-            ds70.pair2xByBase1xCode,
-            p,
-          ),
-        });
-      }
-    }
-  }
-  const wfChamp3Mega702x = runExpandingWalkForwardOos({
-    familyLabel: 'Champion #3 패밀리: 초고유동성(>=70억) 1x/2x+폴백인버스 3슬리브 앙상블 (27개 표준 격자)',
-    dataset: ds70,
-    eligibleCodes: ds70.admittedTierABCodes,
-    candidates: wfMega702xGrid,
-  });
-
-  for (const wf of [wfChamp1Mega701x, wfChamp2TierA, wfChamp3Mega702x]) {
-    process.stdout.write(
-      `  [WF OOS] ${wf.familyLabel}\n` +
-        `    -> OOS 2024=${fmtPct(wf.stitchedOos2024Pct)}, 2025=${fmtPct(wf.stitchedOos2025Pct)}, 2026=${fmtPct(wf.stitchedOos2026Pct)} | ` +
-        `OOS CAGR=${fmtPct(wf.stitchedOosCagrPct)}, OOS MDD=${wf.stitchedOosMaxDrawdownPct.toFixed(2)}%, OOS Sharpe=${wf.stitchedOosSharpe.toFixed(2)} (passAll3Oos40=${String(wf.passes40PctAll3OosYears)})\n`,
-    );
-  }
-
-  // =========================================================================
-  // 관문 3: ±10% / ±20% 다차원 파라미터 섭동 고원 테스트
-  // =========================================================================
-  process.stdout.write(`\n[관문 3: ±10% / ±20% 다차원 파라미터 섭동 고원 테스트]\n`);
-
-  // Champion #1 섭동 (81개 4D 격자: fast × mid × targetVol × band @ -20%, 0%, +20% + ±10% 1D 8점 = 89개)
-  const baseC1: Axis2CrossAssetMomentumParams = {
+  const stage1C1Params: Axis2CrossAssetMomentumParams = {
     fastLookback: 20,
     midLookback: 60,
     slowLookback: 120,
@@ -754,44 +196,8 @@ export async function runFullOfflineAlphaResearch(cacheDir = DEFAULT_CACHE_DIR):
     tierScope: 'AB',
     allowLeverageAndInverse: false,
   };
-  const c1Neighbors: Array<{ id: string; description: string; strategy: MultiAssetStrategyDefinition }> = [];
-  for (const mf of [0.8, 0.9, 1.0, 1.1, 1.2]) {
-    for (const mm of [0.8, 0.9, 1.0, 1.1, 1.2]) {
-      for (const mv of [0.8, 1.0, 1.2]) {
-        const p: Axis2CrossAssetMomentumParams = {
-          ...baseC1,
-          fastLookback: Math.round(baseC1.fastLookback * mf),
-          midLookback: Math.round(baseC1.midLookback * mm),
-          slowLookback: Math.round(baseC1.slowLookback * mm),
-          trendSmaPeriod: Math.round(baseC1.trendSmaPeriod * mm),
-          volLookback: Math.round(baseC1.volLookback * mf),
-          targetAnnualVolPct: Number((baseC1.targetAnnualVolPct * mv).toFixed(1)),
-        };
-        const id = `c1p_f${p.fastLookback}_m${p.midLookback}_v${p.targetAnnualVolPct}`;
-        c1Neighbors.push({
-          id,
-          description: `fast=${p.fastLookback}, mid=${p.midLookback}, targetVol=${p.targetAnnualVolPct}%`,
-          strategy: buildAxis2CrossAssetMomentumStrategy(
-            id,
-            id,
-            ds70.allAssetsByCode,
-            ds70.admittedTierABCodes,
-            ds70.pair2xByBase1xCode,
-            p,
-          ),
-        });
-      }
-    }
-  }
-  const plateauChamp1 = runPerturbationPlateauTest({
-    baseStrategyLabel: 'Champion #1 (초고유동성 1x 듀얼 모멘텀)',
-    dataset: ds70,
-    eligibleCodes: ds70.admittedTierABCodes,
-    neighborStrategies: c1Neighbors,
-  });
 
-  // Champion #2 (Pure Macro Tier A) 섭동 (75개 격자: fast × mid × targetVol @ ±10%, ±20%)
-  const baseC2: Axis4EnsembleParams = {
+  const stage1C2Params: Axis4EnsembleParams = {
     momentumSleeveWeight: 0.45,
     breakoutSleeveWeight: 0.5,
     reversionSleeveWeight: 0.05,
@@ -804,196 +210,1260 @@ export async function runFullOfflineAlphaResearch(cacheDir = DEFAULT_CACHE_DIR):
     topNMomentum: 2,
     rebalanceEveryDays: 5,
     useRollingInverseVolWeights: true,
-    inverseAsBearFallbackOnly: false,
     tierScope: 'A',
     allowLeverageAndInverse: true,
   };
-  const c2Neighbors: Array<{ id: string; description: string; strategy: MultiAssetStrategyDefinition }> = [];
-  for (const mf of [0.8, 0.9, 1.0, 1.1, 1.2]) {
-    for (const mm of [0.8, 0.9, 1.0, 1.1, 1.2]) {
-      for (const mv of [0.8, 1.0, 1.2]) {
-        const p: Axis4EnsembleParams = {
-          ...baseC2,
-          fastMomLookback: Math.round(baseC2.fastMomLookback * mf),
-          midTrendLookback: Math.round(baseC2.midTrendLookback * mm),
-          targetAnnualVolPct: Number((baseC2.targetAnnualVolPct * mv).toFixed(1)),
-        };
-        const id = `c2p_f${p.fastMomLookback}_m${p.midTrendLookback}_v${p.targetAnnualVolPct}`;
-        c2Neighbors.push({
-          id,
-          description: `fast=${p.fastMomLookback}, mid=${p.midTrendLookback}, targetVol=${p.targetAnnualVolPct}%`,
-          strategy: buildAxis4OrthogonalEnsembleStrategy(
-            id,
-            id,
-            ds5.allAssetsByCode,
-            ds5.admittedTierACodes,
-            ds5.pair2xByBase1xCode,
-            p,
-          ),
-        });
-      }
-    }
-  }
-  const plateauChamp2 = runPerturbationPlateauTest({
-    baseStrategyLabel: 'Champion #2 (순수 거시 Tier A 양방향 3슬리브 RP 앙상블)',
-    dataset: ds5,
-    eligibleCodes: ds5.admittedTierACodes,
-    neighborStrategies: c2Neighbors,
+
+  // 1-A) Stage 1 정적 2023 중앙값 컷 민감도 스윕 (10억 / 30억 / 50억 / 70억 / 80억 / 90억 / 100억 / 150억)
+  const static2023CutoffsWon = [
+    1_000_000_000,
+    3_000_000_000,
+    5_000_000_000,
+    7_000_000_000,
+    8_000_000_000,
+    9_000_000_000,
+    10_000_000_000,
+    15_000_000_000,
+  ] as const;
+
+  const stage1C1StaticCutSweep = static2023CutoffsWon.map((cutWon) => {
+    const dsCut = loadFrozenResearchDataset(cacheDir, {
+      min2023MedianTradingValueWon: cutWon,
+    });
+    const strat = buildAxis2CrossAssetMomentumStrategy(
+      `s1_c1_cut_${Math.round(cutWon / 1e8)}B`,
+      `Stage1 C1 (2023 정적 컷 >=${Math.round(cutWon / 1e8)}억)`,
+      dsCut.allAssetsByCode,
+      dsCut.admittedTierAB1xOnlyCodes,
+      new Map(),
+      stage1C1Params,
+    );
+    const uncapped = evaluateFourYearScorecard({
+      dataset: dsCut,
+      strategy: strat,
+      eligibleCodes: dsCut.admittedTierAB1xOnlyCodes,
+      costAndTax: stage1UncappedCost,
+    }).scorecard;
+    const capped = evaluateFourYearScorecard({
+      dataset: dsCut,
+      strategy: strat,
+      eligibleCodes: dsCut.admittedTierAB1xOnlyCodes,
+      costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+    }).scorecard;
+    return {
+      cutoff100MWon: Math.round(cutWon / 1e8),
+      eligible1xCount: dsCut.admittedTierAB1xOnlyCodes.length,
+      uncapped2023Pct: uncapped.return2023Pct,
+      uncapped2024Pct: uncapped.continuous2024Pct,
+      uncapped2025Pct: uncapped.continuous2025Pct,
+      uncapped2026Pct: uncapped.continuous2026Pct,
+      uncappedCagrPct: uncapped.cagr2024To2026Pct,
+      uncappedMddPct: uncapped.maxDrawdown2024To2026Pct,
+      uncappedPasses40All3: uncapped.passes40PctAll3YearsContinuous,
+      capped1PctAdv2024Pct: capped.continuous2024Pct,
+      capped1PctAdv2025Pct: capped.continuous2025Pct,
+      capped1PctAdv2026Pct: capped.continuous2026Pct,
+      capped1PctAdvCagrPct: capped.cagr2024To2026Pct,
+      capped1PctAdvPasses40All3: capped.passes40PctAll3YearsContinuous,
+    };
   });
 
-  // Champion #3 (Mega70B 2x Ensemble) 섭동 (75개 격자)
-  const baseC3: Axis4EnsembleParams = {
-    momentumSleeveWeight: 0.5,
-    breakoutSleeveWeight: 0.45,
-    reversionSleeveWeight: 0.05,
-    opportunisticCashDipCap: 0.1,
-    fastMomLookback: 20,
-    midTrendLookback: 60,
-    targetAnnualVolPct: 40,
-    breakoutK: 0.5,
-    rsi2EntryMax: 10,
-    topNMomentum: 2,
-    rebalanceEveryDays: 5,
-    useRollingInverseVolWeights: false,
-    inverseAsBearFallbackOnly: true,
-    tierScope: 'AB',
-    allowLeverageAndInverse: true,
-  };
-  const c3Neighbors: Array<{ id: string; description: string; strategy: MultiAssetStrategyDefinition }> = [];
-  for (const mf of [0.8, 0.9, 1.0, 1.1, 1.2]) {
-    for (const mm of [0.8, 0.9, 1.0, 1.1, 1.2]) {
-      for (const mv of [0.8, 1.0, 1.2]) {
-        const p: Axis4EnsembleParams = {
-          ...baseC3,
-          fastMomLookback: Math.round(baseC3.fastMomLookback * mf),
-          midTrendLookback: Math.round(baseC3.midTrendLookback * mm),
-          targetAnnualVolPct: Number((baseC3.targetAnnualVolPct * mv).toFixed(1)),
-        };
-        const id = `c3p_f${p.fastMomLookback}_m${p.midTrendLookback}_v${p.targetAnnualVolPct}`;
-        c3Neighbors.push({
-          id,
-          description: `fast=${p.fastMomLookback}, mid=${p.midTrendLookback}, targetVol=${p.targetAnnualVolPct}%`,
-          strategy: buildAxis4OrthogonalEnsembleStrategy(
-            id,
-            id,
-            ds70.allAssetsByCode,
-            ds70.admittedTierABCodes,
-            ds70.pair2xByBase1xCode,
-            p,
-          ),
-        });
-      }
-    }
-  }
-  const plateauChamp3 = runPerturbationPlateauTest({
-    baseStrategyLabel: 'Champion #3 (초고유동성 1x/2x+폴백인버스 3슬리브 앙상블)',
+  // 1-B) Stage 1 C1 macroGuard 효과 0 증명 & C2 슬리브 격리 + 1% ADV 하드 캡 적용 전/후 대조
+  const ds70 = loadFrozenResearchDataset(cacheDir, {
+    min2023MedianTradingValueWon: 7_000_000_000,
+  });
+  const ds5 = loadFrozenResearchDataset(cacheDir, {
+    min2023MedianTradingValueWon: 500_000_000,
+  });
+
+  const c1MacroOn = buildAxis2CrossAssetMomentumStrategy(
+    's1_c1_macro_on',
+    'Stage1 C1 (macroGuard=true)',
+    ds70.allAssetsByCode,
+    ds70.admittedTierAB1xOnlyCodes,
+    new Map(),
+    stage1C1Params,
+  );
+  const c1MacroOff = buildAxis2CrossAssetMomentumStrategy(
+    's1_c1_macro_off',
+    'Stage1 C1 (macroGuard=false)',
+    ds70.allAssetsByCode,
+    ds70.admittedTierAB1xOnlyCodes,
+    new Map(),
+    { ...stage1C1Params, useMacroRegimeGuard: false },
+  );
+  const scC1MacroOn = evaluateFourYearScorecard({
     dataset: ds70,
-    eligibleCodes: ds70.admittedTierABCodes,
-    neighborStrategies: c3Neighbors,
+    strategy: c1MacroOn,
+    eligibleCodes: ds70.admittedTierAB1xOnlyCodes,
+    costAndTax: stage1UncappedCost,
+  }).scorecard;
+  const scC1MacroOff = evaluateFourYearScorecard({
+    dataset: ds70,
+    strategy: c1MacroOff,
+    eligibleCodes: ds70.admittedTierAB1xOnlyCodes,
+    costAndTax: stage1UncappedCost,
+  }).scorecard;
+  const c1LagAudit = evaluateSignalLagAudit({
+    dataset: ds70,
+    strategy: c1MacroOff,
+    eligibleCodes: ds70.admittedTierAB1xOnlyCodes,
+    baseCostAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+  const c1TaxMatrix = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: ds70,
+    strategy: c1MacroOff,
+    eligibleCodes: ds70.admittedTierAB1xOnlyCodes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
   });
 
-  for (const pl of [plateauChamp1, plateauChamp2, plateauChamp3]) {
+  const c2IsolatedStrat = buildAxis4OrthogonalEnsembleStrategy(
+    's1_c2_sleeve_isolated',
+    'Stage1 C2 (슬리브 오염 수리 완료)',
+    ds5.allAssetsByCode,
+    ds5.admittedTierACodes,
+    ds5.pair2xByBase1xCode,
+    stage1C2Params,
+  );
+  const scC2UncappedIsolated = evaluateFourYearScorecard({
+    dataset: ds5,
+    strategy: c2IsolatedStrat,
+    eligibleCodes: ds5.admittedTierACodes,
+    costAndTax: stage1UncappedCost,
+  }).scorecard;
+  const scC2HardCapped = evaluateFourYearScorecard({
+    dataset: ds5,
+    strategy: c2IsolatedStrat,
+    eligibleCodes: ds5.admittedTierACodes,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  }).scorecard;
+
+  // Stage 1 C1 유동성 컷까지 Train 내부에서 고르는 구조적 WF 재현
+  const s1StructuralWfCands: WalkForwardCandidateEntry<{ cut100M: number }>[] =
+    static2023CutoffsWon.map((cutWon) => {
+      const dsCut = loadFrozenResearchDataset(cacheDir, {
+        min2023MedianTradingValueWon: cutWon,
+      });
+      const b = Math.round(cutWon / 1e8);
+      return {
+        paramId: `s1_cut_${b}B`,
+        paramSummary: `2023StaticCut>=${b}억`,
+        params: { cut100M: b },
+        strategy: buildAxis2CrossAssetMomentumStrategy(
+          `s1_wf_cut_${b}B`,
+          `Stage1 C1 Cut ${b}B`,
+          dsCut.allAssetsByCode,
+          dsCut.admittedTierAB1xOnlyCodes,
+          new Map(),
+          { ...stage1C1Params, useMacroRegimeGuard: false },
+        ),
+        candidateEligibleCodes: dsCut.admittedTierAB1xOnlyCodes,
+        minEntry60dMedianAdvWonOverride: 0,
+      };
+    });
+  const stage1C1StructuralWf = runExpandingWalkForwardOos({
+    familyLabel: 'Stage1 C1 유동성 컷 구조적 Walk-Forward (감사 반증 재현)',
+    dataset: ds5,
+    eligibleCodes: ds5.admittedTierAB1xOnlyCodes,
+    candidates: s1StructuralWfCands,
+    costAndTax: stage1UncappedCost,
+  });
+
+  process.stdout.write(
+    `  - Stage1 C1 macroGuard ON vs OFF 차이: ${(scC1MacroOn.cagr2024To2026Pct - scC1MacroOff.cagr2024To2026Pct).toFixed(6)}%p (효과 0 확인)\n` +
+      `  - Stage1 C1 정적 컷 구조적 WF OOS: 2024=${fmtPct(stage1C1StructuralWf.stitchedOos2024Pct)}, 2025=${fmtPct(stage1C1StructuralWf.stitchedOos2025Pct)}, 2026=${fmtPct(stage1C1StructuralWf.stitchedOos2026Pct)}\n` +
+      `  - Stage1 C2 2023 MDD 실측=${scC2UncappedIsolated.mdd2023Pct.toFixed(2)}% | 1% ADV 하드캡+60일>=20억 적용 시: 2024=${fmtPct(scC2HardCapped.continuous2024Pct)}, 2025=${fmtPct(scC2HardCapped.continuous2025Pct)}, 2026=${fmtPct(scC2HardCapped.continuous2026Pct)} (1% 사전ADV 초과=${scC2HardCapped.capacity100M.exceeds1PctExAnte20dAdvCount}건)\n`,
+  );
+
+  // ===========================================================================
+  // 2. 실험 A: KRX ETF 마스터 전수(493종 점검) + T-1 롤링 60일 유동성 + 동적 기초지수 중복 제거
+  //    (표준 파라미터 <= 4개, 수작업 상수 0개)
+  // ===========================================================================
+  process.stdout.write(
+    `\n[2/5] 실험 A — KRX ETF 마스터 전수 기반 T-1 롤링 유동성(10/20/30/50/100억) + 동적 클러스터 중복 제거 검증...\n`,
+  );
+
+  const rollingCutoffsWon = [
+    1_000_000_000,
+    2_000_000_000,
+    3_000_000_000,
+    5_000_000_000,
+    10_000_000_000,
+  ] as const;
+
+  const evalExpAConfig = (
+    id: string,
+    label: string,
+    cfg: ZeroSnoopingMasterEtfMomentumParams,
+  ) => {
+    const strat = buildZeroSnoopingMasterEtfMomentumStrategy(
+      id,
+      label,
+      s3.allAssetsByCode,
+      s3.allMasterEtfCodes,
+      cfg,
+    );
+    const minAdvCost: BacktestCostAndTaxConfig = {
+      ...DEFAULT_REALISTIC_COST_CONFIG,
+      minEntry60dMedianAdvWon: cfg.rolling60dMinAdvWon,
+    };
+    const { scorecard } = evaluateFourYearScorecard({
+      dataset: s3,
+      strategy: strat,
+      eligibleCodes: s3.allMasterEtfCodes,
+      costAndTax: minAdvCost,
+    });
+    const lag = evaluateSignalLagAudit({
+      dataset: s3,
+      strategy: strat,
+      eligibleCodes: s3.allMasterEtfCodes,
+      baseCostAndTax: minAdvCost,
+    });
+    return { strat, scorecard, lag };
+  };
+
+  // 실험 A-1 (1x 현물 전용 표준 20/60/120, SMA 60, topN=2, reb=5) 롤링 유동성 10/20/30/50/100억 연속 스윕
+  const expA1Sweep1xFixedSlot = rollingCutoffsWon.map((minAdvWon) => {
+    const b = Math.round(minAdvWon / 1e8);
+    const res = evalExpAConfig(
+      `expA1_master_1x_fixed_adv${b}B`,
+      `실험A-1 (KRX마스터 1x · 20/60/120 · SMA60 · Top2고정슬롯 · T-1 60일>=${b}억)`,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 2,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: minAdvWon,
+        tierScope: 'AB',
+        allowLeverageAndInverse: false,
+        concentrateAvailableWinners: false,
+      },
+    );
     process.stdout.write(
-      `  [Plateau] ${pl.baseStrategyLabel} (${pl.totalPerturbedNeighbors}개 이웃):\n` +
-        `    -> 전 연도 흑자율=${pl.positiveAll3YearsRatioPct.toFixed(1)}%, +35%+ 통과율=${pl.pass35PctAll3YearsRatioPct.toFixed(1)}%, +40%+ 통과율=${pl.pass40PctAll3YearsRatioPct.toFixed(1)}%\n` +
-        `    -> 3개년 중 최저연도 수익률 분포: min=${fmtPct(pl.distMin3YearPct.min)}, p25=${fmtPct(pl.distMin3YearPct.p25)}, median=${fmtPct(pl.distMin3YearPct.median)}, max=${fmtPct(pl.distMin3YearPct.max)} | CAGR 중앙값=${fmtPct(pl.distCagrPct.median)}\n`,
+      `  [ExpA-1 1x 고정슬롯 >=${String(b).padStart(3)}억] 23:${fmtPct(res.scorecard.return2023Pct)} | 24:${fmtPct(res.scorecard.continuous2024Pct)} | 25:${fmtPct(res.scorecard.continuous2025Pct)} | 26:${fmtPct(res.scorecard.continuous2026Pct)} | CAGR:${fmtPct(res.scorecard.cagr2024To2026Pct)} | MDD:${res.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(res.lag.lag1Day.min3Year)}\n`,
+    );
+    return { rollingMinAdv100MWon: b, ...res };
+  });
+
+  // 실험 A-1B (1x 현물 전용 · 1/selected 집중 슬롯) 롤링 유동성 스윕
+  const expA1Sweep1xConcSlot = rollingCutoffsWon.map((minAdvWon) => {
+    const b = Math.round(minAdvWon / 1e8);
+    const res = evalExpAConfig(
+      `expA1b_master_1x_conc_adv${b}B`,
+      `실험A-1B (KRX마스터 1x · 20/60/120 · SMA60 · Top2활성집중 · T-1 60일>=${b}억)`,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 2,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: minAdvWon,
+        tierScope: 'AB',
+        allowLeverageAndInverse: false,
+        concentrateAvailableWinners: true,
+      },
+    );
+    process.stdout.write(
+      `  [ExpA-1B 1x 활성집중 >=${String(b).padStart(3)}억] 23:${fmtPct(res.scorecard.return2023Pct)} | 24:${fmtPct(res.scorecard.continuous2024Pct)} | 25:${fmtPct(res.scorecard.continuous2025Pct)} | 26:${fmtPct(res.scorecard.continuous2026Pct)} | CAGR:${fmtPct(res.scorecard.cagr2024To2026Pct)} | MDD:${res.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(res.lag.lag1Day.min3Year)}\n`,
+    );
+    return { rollingMinAdv100MWon: b, ...res };
+  });
+
+  // 실험 A-1C (1x 현물 전용 · 표준 Dual-SMA(20 & 60) 정렬 + 비리밸런싱일 Close < SMA(20) 현금 보호 청산, 추가 파라미터 0개)
+  const expA1Sweep1xDualSma = rollingCutoffsWon.map((minAdvWon) => {
+    const b = Math.round(minAdvWon / 1e8);
+    const res = evalExpAConfig(
+      `expA1c_master_1x_dualsma_adv${b}B`,
+      `실험A-1C (KRX마스터 1x · 20/60/120 · DualSMA(20&60)보호청산 · Top2 · T-1 60일>=${b}억)`,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 2,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: minAdvWon,
+        tierScope: 'AB',
+        allowLeverageAndInverse: false,
+        concentrateAvailableWinners: true,
+        useFastSmaProtectiveExit: true,
+      },
+    );
+    process.stdout.write(
+      `  [ExpA-1C 1x DualSMA >=${String(b).padStart(3)}억] 23:${fmtPct(res.scorecard.return2023Pct)} | 24:${fmtPct(res.scorecard.continuous2024Pct)} | 25:${fmtPct(res.scorecard.continuous2025Pct)} | 26:${fmtPct(res.scorecard.continuous2026Pct)} | CAGR:${fmtPct(res.scorecard.cagr2024To2026Pct)} | MDD:${res.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(res.lag.lag1Day.min3Year)}\n`,
+    );
+    return { rollingMinAdv100MWon: b, ...res };
+  });
+
+  // 실험 A-2 (KRX 마스터 전수 1x/2x 변동성 타기팅 Vol35% + 하락장 폴백 인버스) 롤링 유동성 스윕
+  const expA2Sweep2x = rollingCutoffsWon.map((minAdvWon) => {
+    const b = Math.round(minAdvWon / 1e8);
+    const res = evalExpAConfig(
+      `expA2_master_2x_vol35_adv${b}B`,
+      `실험A-2 (KRX마스터 1x/2x Vol35%+폴백인버스 · SMA60 · Top2 · T-1 60일>=${b}억)`,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 2,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: minAdvWon,
+        tierScope: 'AB',
+        allowLeverageAndInverse: true,
+        targetAnnualVolPct: 35,
+        concentrateAvailableWinners: true,
+      },
+    );
+    process.stdout.write(
+      `  [ExpA-2 1x/2x Vol35 >=${String(b).padStart(3)}억] 23:${fmtPct(res.scorecard.return2023Pct)} | 24:${fmtPct(res.scorecard.continuous2024Pct)} | 25:${fmtPct(res.scorecard.continuous2025Pct)} | 26:${fmtPct(res.scorecard.continuous2026Pct)} | CAGR:${fmtPct(res.scorecard.cagr2024To2026Pct)} | MDD:${res.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(res.lag.lag1Day.min3Year)}\n`,
+    );
+    return { rollingMinAdv100MWon: b, ...res };
+  });
+
+  // 실험 A-3 (순수 거시 Tier A 1x/2x Vol35% + 폴백 인버스, 1% ADV 하드 캡 하 실측)
+  const expA3SweepMacro2x = rollingCutoffsWon.map((minAdvWon) => {
+    const b = Math.round(minAdvWon / 1e8);
+    const res = evalExpAConfig(
+      `expA3_macro_2x_vol35_adv${b}B`,
+      `실험A-3 (순수거시 TierA 1x/2x Vol35% · SMA60 · Top2 · T-1 60일>=${b}억)`,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 2,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: minAdvWon,
+        tierScope: 'A',
+        allowLeverageAndInverse: true,
+        targetAnnualVolPct: 35,
+        concentrateAvailableWinners: true,
+      },
+    );
+    process.stdout.write(
+      `  [ExpA-3 순수거시2x >=${String(b).padStart(3)}억] 23:${fmtPct(res.scorecard.return2023Pct)} | 24:${fmtPct(res.scorecard.continuous2024Pct)} | 25:${fmtPct(res.scorecard.continuous2025Pct)} | 26:${fmtPct(res.scorecard.continuous2026Pct)} | CAGR:${fmtPct(res.scorecard.cagr2024To2026Pct)} | MDD:${res.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}%\n`,
+    );
+    return { rollingMinAdv100MWon: b, ...res };
+  });
+
+  // 실험 A 진정한 구조적 Walk-Forward OOS (유동성 컷 20/30/50/100억 × SMA 60/120 × topN 2/3 × reb 5/10 = 32개 순수 표준 격자 전체를 Train 안에서만 선택!)
+  const expAStructuralGrid1x: WalkForwardCandidateEntry<ZeroSnoopingMasterEtfMomentumParams>[] = [];
+  const expAStructuralGrid2x: WalkForwardCandidateEntry<ZeroSnoopingMasterEtfMomentumParams>[] = [];
+  for (const minAdvWon of [2_000_000_000, 3_000_000_000, 5_000_000_000, 10_000_000_000]) {
+    const b = Math.round(minAdvWon / 1e8);
+    for (const sma of [60, 120]) {
+      for (const topN of [2, 3]) {
+        for (const reb of [5, 10]) {
+          for (const fastExit of [false, true]) {
+            const p1x: ZeroSnoopingMasterEtfMomentumParams = {
+              baseLookbackDays: 20,
+              trendSmaDays: sma,
+              topN,
+              rebalanceEveryDays: reb,
+              rolling60dMinAdvWon: minAdvWon,
+              tierScope: 'AB',
+              allowLeverageAndInverse: false,
+              concentrateAvailableWinners: true,
+              useFastSmaProtectiveExit: fastExit,
+            };
+            expAStructuralGrid1x.push({
+              paramId: `expA1x_adv${b}B_sma${sma}_top${topN}_reb${reb}_fx${fastExit ? 1 : 0}`,
+              paramSummary: `adv>=${b}억, SMA=${sma}, topN=${topN}, reb=${reb}d, fastExit=${fastExit}`,
+              params: p1x,
+              strategy: buildZeroSnoopingMasterEtfMomentumStrategy(
+                `wf_expA1x_${b}_${sma}_${topN}_${reb}_${fastExit ? 1 : 0}`,
+                `WF ExpA 1x`,
+                s3.allAssetsByCode,
+                s3.allMasterEtfCodes,
+                p1x,
+              ),
+              minEntry60dMedianAdvWonOverride: minAdvWon,
+            });
+          }
+
+          const p2x: ZeroSnoopingMasterEtfMomentumParams = {
+            baseLookbackDays: 20,
+            trendSmaDays: sma,
+            topN,
+            rebalanceEveryDays: reb,
+            rolling60dMinAdvWon: minAdvWon,
+            tierScope: 'AB',
+            concentrateAvailableWinners: true,
+            allowLeverageAndInverse: true,
+            targetAnnualVolPct: 35,
+            useFastSmaProtectiveExit: true,
+          };
+          expAStructuralGrid2x.push({
+            paramId: `expA2x_adv${b}B_sma${sma}_top${topN}_reb${reb}`,
+            paramSummary: `adv>=${b}억, SMA=${sma}, topN=${topN}, reb=${reb}d, Vol35%`,
+            params: p2x,
+            strategy: buildZeroSnoopingMasterEtfMomentumStrategy(
+              `wf_expA2x_${b}_${sma}_${topN}_${reb}`,
+              `WF ExpA 2x`,
+              s3.allAssetsByCode,
+              s3.allMasterEtfCodes,
+              p2x,
+            ),
+            minEntry60dMedianAdvWonOverride: minAdvWon,
+          });
+        }
+      }
+    }
+  }
+
+  const wfExpA1x = runExpandingWalkForwardOos({
+    familyLabel: '실험 A-1 (KRX ETF 마스터 전수 1x · 유동성컷+SMA+topN+주기 32격자 구조적 WF OOS)',
+    dataset: s3,
+    eligibleCodes: s3.allMasterEtfCodes,
+    candidates: expAStructuralGrid1x,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+  const wfExpA2x = runExpandingWalkForwardOos({
+    familyLabel: '실험 A-2 (KRX ETF 마스터 전수 1x/2x Vol35% · 유동성컷+SMA+topN+주기 32격자 구조적 WF OOS)',
+    dataset: s3,
+    eligibleCodes: s3.allMasterEtfCodes,
+    candidates: expAStructuralGrid2x,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+
+  process.stdout.write(
+    `  -> [구조적 WF OOS] ExpA-1 (1x): 2024=${fmtPct(wfExpA1x.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpA1x.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpA1x.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpA1x.stitchedOosCagrPct)}, MDD=${wfExpA1x.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpA1x.passes40PctAll3OosYears})\n` +
+      `  -> [구조적 WF OOS] ExpA-2 (2x): 2024=${fmtPct(wfExpA2x.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpA2x.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpA2x.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpA2x.stitchedOosCagrPct)}, MDD=${wfExpA2x.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpA2x.passes40PctAll3OosYears})\n`,
+  );
+
+  // ===========================================================================
+  // 3. 실험 B: 양도세·금융소득종합과세 0% 국내 초유동성 대형 보통주(2022년 거래대금 기계적 상위 30/40종)
+  //    + 거시 방어 ETF 하이브리드 및 Donchian 추세 돌파 전수 검증
+  // ===========================================================================
+  process.stdout.write(
+    `\n[3/5] 실험 B — 2022년 거래대금 기계적 상위 국내 대형 보통주(양도세·종합과세 0%, 매도거래세 20bps, 주식호가표) 검증...\n`,
+  );
+
+  const evalExpBConfig = (
+    id: string,
+    label: string,
+    stockPool: readonly string[],
+    cfg: ZeroSnoopingLargeCapStockHybridParams,
+  ) => {
+    const eligible = [...new Set([...stockPool, ...s3.tierAMasterEtfCodes])];
+    const strat = buildZeroSnoopingLargeCapStockHybridStrategy(
+      id,
+      label,
+      s3.allAssetsByCode,
+      stockPool,
+      s3.tierAMasterEtfCodes,
+      cfg,
+    );
+    const cost: BacktestCostAndTaxConfig = {
+      ...DEFAULT_REALISTIC_COST_CONFIG,
+      minEntry60dMedianAdvWon: cfg.rolling60dMinAdvWon,
+    };
+    const { scorecard } = evaluateFourYearScorecard({
+      dataset: s3,
+      strategy: strat,
+      eligibleCodes: eligible,
+      costAndTax: cost,
+    });
+    const lag = evaluateSignalLagAudit({
+      dataset: s3,
+      strategy: strat,
+      eligibleCodes: eligible,
+      baseCostAndTax: cost,
+    });
+    return { strat, eligible, scorecard, lag };
+  };
+
+  // 실험 B 표준 변형 카탈로그 (모두 수작업 상수 0개, 표준 파라미터 <= 4개)
+  const expBVariants = [
+    // B-1: 100% 국내 대형주 + 현금 (세금 0원!)
+    evalExpBConfig(
+      'expB1_top40med_cash_top3_sma60_reb5',
+      '실험B-1a (2022중앙값 Top40 대형주+현금 · 20/60/120 · SMA60 · Top3 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 3,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+      },
+    ),
+    evalExpBConfig(
+      'expB1b_top40med_cash_top4_sma60_reb5',
+      '실험B-1b (2022중앙값 Top40 대형주+현금 · 20/60/120 · SMA60 · Top4 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+      },
+    ),
+    evalExpBConfig(
+      'expB1c_top40med_cash_top5_sma60_reb10',
+      '실험B-1c (2022중앙값 Top40 대형주+현금 · 20/60/120 · SMA60 · Top5 · 격주10일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 5,
+        rebalanceEveryDays: 10,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+      },
+    ),
+    evalExpBConfig(
+      'expB1d_top30med_cash_top3_sma60_reb5',
+      '실험B-1d (2022중앙값 Top30 대형주+현금 · 20/60/120 · SMA60 · Top3 · 주간5일)',
+      s3.top30Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 3,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+      },
+    ),
+    evalExpBConfig(
+      'expB1e_top40mean_cash_top4_sma60_reb5',
+      '실험B-1e (2022일평균 Top40 대형주+현금 · 20/60/120 · SMA60 · Top4 · 주간5일)',
+      s3.top40Stock2022MeanCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+      },
+    ),
+    // B-2: 국내 대형주 우선 + 하락장 빈 슬롯 거시 방어 ETF 폴백
+    evalExpBConfig(
+      'expB2_top40med_defensive_etf_top4_sma60_reb5',
+      '실험B-2 (2022 Top40 대형주 + 하락장 거시방어ETF 폴백 · SMA60 · Top4 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'defensive_etf_fallback',
+        concentrateAvailableWinners: false,
+      },
+    ),
+    // B-3: 국내 대형주 + 거시 1x ETF 동등 경쟁
+    evalExpBConfig(
+      'expB3_top40med_joint_macro_top4_sma60_reb5',
+      '실험B-3 (2022 Top40 대형주 + 거시1x ETF 동등경쟁 · SMA60 · Top4 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'joint_competition',
+        concentrateAvailableWinners: false,
+      },
+    ),
+    // B-1f & B-3b: Dual-SMA(20 & 120) + Close < SMA(20) 현금 보호 청산 (추가 파라미터 0개)
+    evalExpBConfig(
+      'expB1f_top40med_cash_dualsma120_top4_reb5',
+      '실험B-1f (2022 Top40 비과세대형주+현금 · DualSMA(20&120)보호청산 · Top4 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 120,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+        useFastSmaProtectiveExit: true,
+      },
+    ),
+    evalExpBConfig(
+      'expB3b_top40med_joint_dualsma120_top4_reb5',
+      '실험B-3b (2022 Top40 대형주+거시1x 동등경쟁 · DualSMA(20&120)보호청산 · Top4 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 120,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'joint_competition',
+        concentrateAvailableWinners: false,
+        useFastSmaProtectiveExit: true,
+      },
+    ),
+    // Clenow(2015) 표준 시장 레짐 게이트(069500 > SMA일 때만 국내 개별주 진입, 하락장 현금 vs 거시 방어 ETF 전환)
+    evalExpBConfig(
+      'expB5a_clenow_regime_top40_cash_sma60_top4',
+      '실험B-5a (Clenow 시장게이트 069500>SMA60 · 2022 Top40 비과세대형주+하락장현금 · Top4 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+        requireDomesticIndexBullForStocks: true,
+      },
+    ),
+    evalExpBConfig(
+      'expB5b_clenow_regime_top40_macro_fallback_sma60_top3',
+      '실험B-5b (Clenow 시장게이트 069500>SMA60 · 상승장 Top40대형주 / 하락장 거시방어ETF · Top3 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 3,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'defensive_etf_fallback',
+        concentrateAvailableWinners: true,
+        requireDomesticIndexBullForStocks: true,
+      },
+    ),
+    evalExpBConfig(
+      'expB5c_clenow_regime_top40_macro_fallback_sma60_top4',
+      '실험B-5c (Clenow 시장게이트 069500>SMA60 · 상승장 Top40대형주 / 하락장 거시방어ETF · Top4 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'defensive_etf_fallback',
+        concentrateAvailableWinners: true,
+        requireDomesticIndexBullForStocks: true,
+      },
+    ),
+    evalExpBConfig(
+      'expB5d_clenow_regime_top40_macro_fallback_sma120_top3',
+      '실험B-5d (Clenow 시장게이트 069500>SMA120 · 상승장 Top40대형주 / 하락장 거시방어ETF · Top3 · 주간5일)',
+      s3.top40Stock2022MedianCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 120,
+        topN: 3,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'defensive_etf_fallback',
+        concentrateAvailableWinners: true,
+        requireDomesticIndexBullForStocks: true,
+      },
+    ),
+  ];
+
+  for (const v of expBVariants) {
+    process.stdout.write(
+      `  [${v.scorecard.strategyId.padEnd(42)}] 23:${fmtPct(v.scorecard.return2023Pct)} | 24:${fmtPct(v.scorecard.continuous2024Pct)} | 25:${fmtPct(v.scorecard.continuous2025Pct)} | 26:${fmtPct(v.scorecard.continuous2026Pct)} | CAGR:${fmtPct(v.scorecard.cagr2024To2026Pct)} | MDD:${v.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(v.lag.lag1Day.min3Year)}\n`,
     );
   }
 
-  // =========================================================================
-  // 마찰(5/10/15 bps) × 세금(세전 / ISA 9.9% / 일반계좌 15.4%) × 용량(1억 / 5억) 감사
-  // =========================================================================
-  const champ1Spec = catalog.find((c) => c.strategy.id === 'champ1_axis2_mega70_1x_canonical')!;
-  const champ2Spec = catalog.find((c) => c.strategy.id === 'champ2_axis4_tierA_rp_ensemble')!;
-  const champ3Spec = catalog.find((c) => c.strategy.id === 'champ3_axis4_mega70_2x_ensemble')!;
+  // B-4: Donchian 20일 / 55일 신고가 채널 돌파
+  const expBDonchian20Strat = buildZeroSnoopingLargeCapDonchianStrategy(
+    'expB4_top40med_donchian20_top4',
+    '실험B-4 (2022 Top40 대형주 20일 Donchian 돌파 + SMA20 청산 · Top4)',
+    s3.top40Stock2022MedianCodes,
+    {
+      entryChannelDays: 20,
+      exitSmaDays: 20,
+      maxSlots: 4,
+      rolling60dMinAdvWon: 2_000_000_000,
+    },
+  );
+  const expBDonchian20Score = evaluateFourYearScorecard({
+    dataset: s3,
+    strategy: expBDonchian20Strat,
+    eligibleCodes: s3.top40Stock2022MedianCodes,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  }).scorecard;
+  process.stdout.write(
+    `  [${expBDonchian20Score.strategyId.padEnd(42)}] 23:${fmtPct(expBDonchian20Score.return2023Pct)} | 24:${fmtPct(expBDonchian20Score.continuous2024Pct)} | 25:${fmtPct(expBDonchian20Score.continuous2025Pct)} | 26:${fmtPct(expBDonchian20Score.continuous2026Pct)} | CAGR:${fmtPct(expBDonchian20Score.cagr2024To2026Pct)} | MDD:${expBDonchian20Score.maxDrawdown2024To2026Pct.toFixed(2)}%\n`,
+  );
 
-  const ftChamp1 = evaluateFrictionTaxAndCapacityMatrix({
-    dataset: champ1Spec.dataset,
-    strategy: champ1Spec.strategy,
-    eligibleCodes: champ1Spec.eligibleCodes,
+  // B-6: 50:50 고정 균등 직교 결합 (50% 실험 B-5a Clenow 시장게이트 비과세 대형주 + 50% 실험 A-1B KRX 마스터 롤링>=20억 ETF)
+  const hybrid5050Strat = buildFixedIsolatedTwoSleeveStrategy({
+    id: 'expAB_50_50_hybrid_canonical',
+    label: '실험AB-50:50 (50% Clenow 비과세대형주 + 50% KRX마스터 롤링>=20억 ETF · 고정균등)',
+    axis: 'expB_stock_hybrid',
+    tierScope: 'STOCK_HYBRID',
+    allowsLeverageAndInverse: false,
+    sleeveA: expBVariants[9].strat, // expB5a_clenow_regime_top40_cash_sma60_top4 (100% 비과세!)
+    sleeveB: expA1Sweep1xConcSlot[1].strat, // Master ETFs >=20억, SMA60, Top2, reb5
+    weightA: 0.5,
+    weightB: 0.5,
   });
-  const ftChamp2 = evaluateFrictionTaxAndCapacityMatrix({
-    dataset: champ2Spec.dataset,
-    strategy: champ2Spec.strategy,
-    eligibleCodes: champ2Spec.eligibleCodes,
+  const hybrid5050Codes = [
+    ...new Set([...s3.top40Stock2022MedianCodes, ...s3.allMasterEtfCodes]),
+  ];
+  const hybrid5050Score = evaluateFourYearScorecard({
+    dataset: s3,
+    strategy: hybrid5050Strat,
+    eligibleCodes: hybrid5050Codes,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  }).scorecard;
+  const hybrid5050Lag = evaluateSignalLagAudit({
+    dataset: s3,
+    strategy: hybrid5050Strat,
+    eligibleCodes: hybrid5050Codes,
+    baseCostAndTax: DEFAULT_REALISTIC_COST_CONFIG,
   });
-  const ftChamp3 = evaluateFrictionTaxAndCapacityMatrix({
-    dataset: champ3Spec.dataset,
-    strategy: champ3Spec.strategy,
-    eligibleCodes: champ3Spec.eligibleCodes,
+  process.stdout.write(
+    `  [${hybrid5050Score.strategyId.padEnd(42)}] 23:${fmtPct(hybrid5050Score.return2023Pct)} | 24:${fmtPct(hybrid5050Score.continuous2024Pct)} | 25:${fmtPct(hybrid5050Score.continuous2025Pct)} | 26:${fmtPct(hybrid5050Score.continuous2026Pct)} | CAGR:${fmtPct(hybrid5050Score.cagr2024To2026Pct)} | MDD:${hybrid5050Score.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(hybrid5050Lag.lag1Day.min3Year)}\n`,
+  );
+
+  // 실험 B 구조적 Walk-Forward OOS (주식 유니버스 크기 Top30/Top40 × 방어모드 cash/fallback/joint × SMA 60/120 × topN 3/4/5 × reb 5/10 = 72개 표준 격자 전체를 Train 안에서만 선택!)
+  const expBStructuralGrid: WalkForwardCandidateEntry<{
+    poolSize: 30 | 40;
+    mode: ZeroSnoopingLargeCapStockHybridParams['defensiveMode'];
+    sma: number;
+    topN: number;
+    reb: number;
+  }>[] = [];
+
+  for (const poolSize of [30, 40] as const) {
+    const stockPool =
+      poolSize === 30 ? s3.top30Stock2022MedianCodes : s3.top40Stock2022MedianCodes;
+    const elig = [...new Set([...stockPool, ...s3.tierAMasterEtfCodes])];
+    for (const mode of [
+      'cash_only',
+      'defensive_etf_fallback',
+      'joint_competition',
+    ] as const) {
+      for (const sma of [60, 120]) {
+        for (const topN of [3, 4]) {
+          for (const reb of [5, 10]) {
+            for (const clenowGate of [false, true]) {
+              expBStructuralGrid.push({
+                paramId: `expB_p${poolSize}_${mode}_sma${sma}_top${topN}_reb${reb}_cg${clenowGate ? 1 : 0}`,
+                paramSummary: `Top${poolSize}, ${mode}, SMA=${sma}, topN=${topN}, reb=${reb}d, clenowIndexGate=${clenowGate}`,
+                params: { poolSize, mode, sma, topN, reb },
+                strategy: buildZeroSnoopingLargeCapStockHybridStrategy(
+                  `wf_expB_${poolSize}_${mode}_${sma}_${topN}_${reb}_${clenowGate ? 1 : 0}`,
+                  `WF ExpB`,
+                  s3.allAssetsByCode,
+                  stockPool,
+                  s3.tierAMasterEtfCodes,
+                  {
+                    baseLookbackDays: 20,
+                    trendSmaDays: sma,
+                    topN,
+                    rebalanceEveryDays: reb,
+                    rolling60dMinAdvWon: 2_000_000_000,
+                    defensiveMode: mode,
+                    concentrateAvailableWinners: mode === 'defensive_etf_fallback',
+                    requireDomesticIndexBullForStocks: clenowGate,
+                  },
+                ),
+                candidateEligibleCodes: elig,
+                minEntry60dMedianAdvWonOverride: 2_000_000_000,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const wfExpB = runExpandingWalkForwardOos({
+    familyLabel:
+      '실험 B (2022 거래대금 상위 대형주+방어모드 · Top30/40×방어모드×SMA×topN×주기 72격자 구조적 WF OOS)',
+    dataset: s3,
+    eligibleCodes: hybrid5050Codes,
+    candidates: expBStructuralGrid,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+  process.stdout.write(
+    `  -> [구조적 WF OOS] ExpB (대형주+하이브리드): 2024=${fmtPct(wfExpB.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpB.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpB.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpB.stitchedOosCagrPct)}, MDD=${wfExpB.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpB.passes40PctAll3OosYears})\n`,
+  );
+
+  // ===========================================================================
+  // 4. ±20% 파라미터 섭동 고원 테스트 & 5대 세제(세전 / ISA 1회 200만 / 일반 15.4% / 종합 26.4% / 종합 38.5%) × 슬리피지 매트릭스
+  // ===========================================================================
+  process.stdout.write(
+    `\n[4/5] ±20% 다차원 섭동 고원 분포 및 5대 세제(종합과세 26.4%·38.5% 포함) × 슬리피지(5/10/15bps) 매트릭스 산출...\n`,
+  );
+
+  const mults = [0.8, 0.9, 1.0, 1.1, 1.2] as const;
+
+  // Exp A-1B (1x, 롤링>=20억, 표준 20/60/120) ±20% 섭동 (L 5 × SMA 5 × reb {4,5,6} = 75 이웃)
+  const expAPerturbNeighbors: Array<{
+    id: string;
+    description: string;
+    strategy: MultiAssetStrategyDefinition;
+  }> = [];
+  const expA2PerturbNeighbors: Array<{
+    id: string;
+    description: string;
+    strategy: MultiAssetStrategyDefinition;
+  }> = [];
+  for (const mL of mults) {
+    for (const mSma of mults) {
+      for (const reb of [4, 5, 6]) {
+        const L = Math.round(20 * mL);
+        const sma = Math.round(60 * mSma);
+        expAPerturbNeighbors.push({
+          id: `pA_L${L}_sma${sma}_reb${reb}`,
+          description: `L=${L}, SMA=${sma}, reb=${reb}d`,
+          strategy: buildZeroSnoopingMasterEtfMomentumStrategy(
+            `pA_${L}_${sma}_${reb}`,
+            `ExpA-1B Perturb`,
+            s3.allAssetsByCode,
+            s3.allMasterEtfCodes,
+            {
+              baseLookbackDays: L,
+              trendSmaDays: sma,
+              topN: 2,
+              rebalanceEveryDays: reb,
+              rolling60dMinAdvWon: 2_000_000_000,
+              tierScope: 'AB',
+              allowLeverageAndInverse: false,
+              concentrateAvailableWinners: true,
+            },
+          ),
+        });
+        expA2PerturbNeighbors.push({
+          id: `pA2_L${L}_sma${sma}_reb${reb}`,
+          description: `L=${L}, SMA=${sma}, reb=${reb}d, Vol35%`,
+          strategy: buildZeroSnoopingMasterEtfMomentumStrategy(
+            `pA2_${L}_${sma}_${reb}`,
+            `ExpA-2 Perturb`,
+            s3.allAssetsByCode,
+            s3.allMasterEtfCodes,
+            {
+              baseLookbackDays: L,
+              trendSmaDays: sma,
+              topN: 2,
+              rebalanceEveryDays: reb,
+              rolling60dMinAdvWon: 2_000_000_000,
+              tierScope: 'AB',
+              allowLeverageAndInverse: true,
+              targetAnnualVolPct: 35,
+              concentrateAvailableWinners: true,
+            },
+          ),
+        });
+      }
+    }
+  }
+  const plateauExpA = runPerturbationPlateauTest({
+    baseStrategyLabel: '실험 A-1B (KRX 마스터 전수 1x · 롤링>=20억 · 표준 20/60/120)',
+    dataset: s3,
+    eligibleCodes: s3.allMasterEtfCodes,
+    neighborStrategies: expAPerturbNeighbors,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+  const plateauExpA2 = runPerturbationPlateauTest({
+    baseStrategyLabel: '실험 A-2 (KRX 마스터 전수 1x/2x Vol35% · 롤링>=20억 · 표준 20/60/120)',
+    dataset: s3,
+    eligibleCodes: s3.allMasterEtfCodes,
+    neighborStrategies: expA2PerturbNeighbors,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
   });
 
-  const summaryPayload = {
-    generatedAt: new Date().toISOString(),
-    datasetOverview: {
-      collectFrom: ds5.manifest.collectFrom,
-      collectTo: ds5.manifest.collectTo,
-      totalTradingDays: ds5.calendarDates.length,
-      universes: {
-        sym5B: {
-          min2023MedianTradingValueWon: 500_000_000,
-          tierACodes: ds5.admittedTierACodes,
-          tierABCodes: ds5.admittedTierABCodes,
-          pair2xByBase1xCode: Object.fromEntries(ds5.pair2xByBase1xCode.entries()),
-        },
-        std10B: {
-          min2023MedianTradingValueWon: 1_000_000_000,
-          tierACodes: ds10.admittedTierACodes,
-          tierABCodes: ds10.admittedTierABCodes,
-          pair2xByBase1xCode: Object.fromEntries(ds10.pair2xByBase1xCode.entries()),
-        },
-        mega70B: {
-          min2023MedianTradingValueWon: 7_000_000_000,
-          tierACodes: ds70.admittedTierACodes,
-          tierABCodes: ds70.admittedTierABCodes,
-          pair2xByBase1xCode: Object.fromEntries(ds70.pair2xByBase1xCode.entries()),
-        },
-      },
-      warmupAudit: {
-        firstEvalDate2024: ds5.warmupAudit.firstEvalDate2024,
-        index20240102: ds5.warmupAudit.index20240102,
-        allAdmittedFullyWarmedUpOn20240102:
-          ds5.warmupAudit.allAdmittedFullyWarmedUpOn20240102,
-        missingOrTruncatedIndicatorCount:
-          ds5.warmupAudit.missingOrTruncatedIndicatorCount,
-      },
-      safetyAudit: ds5.manifest.safetyAudit,
+  // Exp B-1b (2022 Top40 비과세 대형주+현금, Top4) ±20% 섭동 (L 5 × SMA 5 × topN {3,4,5} = 75 이웃)
+  const expBPerturbNeighbors: Array<{
+    id: string;
+    description: string;
+    strategy: MultiAssetStrategyDefinition;
+  }> = [];
+  for (const mL of mults) {
+    for (const mSma of mults) {
+      for (const topN of [3, 4, 5]) {
+        const L = Math.round(20 * mL);
+        const sma = Math.round(60 * mSma);
+        expBPerturbNeighbors.push({
+          id: `pB_L${L}_sma${sma}_top${topN}`,
+          description: `L=${L}, SMA=${sma}, topN=${topN}`,
+          strategy: buildZeroSnoopingLargeCapStockHybridStrategy(
+            `pB_${L}_${sma}_${topN}`,
+            `ExpB Clenow Perturb`,
+            s3.allAssetsByCode,
+            s3.top40Stock2022MedianCodes,
+            s3.tierAMasterEtfCodes,
+            {
+              baseLookbackDays: L,
+              trendSmaDays: sma,
+              topN,
+              rebalanceEveryDays: 5,
+              rolling60dMinAdvWon: 2_000_000_000,
+              defensiveMode: 'defensive_etf_fallback',
+              concentrateAvailableWinners: true,
+              requireDomesticIndexBullForStocks: true,
+            },
+          ),
+        });
+      }
+    }
+  }
+  const plateauExpB = runPerturbationPlateauTest({
+    baseStrategyLabel: '실험 B-5c (Clenow 시장게이트 · 상승장 2022 Top40 대형주 / 하락장 거시방어 ETF)',
+    dataset: s3,
+    eligibleCodes: hybrid5050Codes,
+    neighborStrategies: expBPerturbNeighbors,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+
+  // Exp AB 50:50 하이브리드 ±20% 섭동
+  const expABPerturbNeighbors: Array<{
+    id: string;
+    description: string;
+    strategy: MultiAssetStrategyDefinition;
+  }> = [];
+  for (const mL of mults) {
+    for (const mSma of mults) {
+      for (const reb of [4, 5, 6]) {
+        const L = Math.round(20 * mL);
+        const smaEtf = Math.round(60 * mSma);
+        const smaStk = Math.round(60 * mSma);
+        const sStock = buildZeroSnoopingLargeCapStockHybridStrategy(
+          `pAB_stk_${L}_${smaStk}_${reb}`,
+          'Stock Sleeve',
+          s3.allAssetsByCode,
+          s3.top40Stock2022MedianCodes,
+          s3.tierAMasterEtfCodes,
+          {
+            baseLookbackDays: L,
+            trendSmaDays: smaStk,
+            topN: 4,
+            rebalanceEveryDays: reb,
+            rolling60dMinAdvWon: 2_000_000_000,
+            defensiveMode: 'cash_only',
+            concentrateAvailableWinners: false,
+            requireDomesticIndexBullForStocks: true,
+          },
+        );
+        const sEtf = buildZeroSnoopingMasterEtfMomentumStrategy(
+          `pAB_etf_${L}_${smaEtf}_${reb}`,
+          'ETF Sleeve',
+          s3.allAssetsByCode,
+          s3.allMasterEtfCodes,
+          {
+            baseLookbackDays: L,
+            trendSmaDays: smaEtf,
+            topN: 2,
+            rebalanceEveryDays: reb,
+            rolling60dMinAdvWon: 2_000_000_000,
+            tierScope: 'AB',
+            allowLeverageAndInverse: false,
+            concentrateAvailableWinners: true,
+          },
+        );
+        expABPerturbNeighbors.push({
+          id: `pAB_L${L}_sma${smaEtf}_reb${reb}`,
+          description: `L=${L}, SMA=${smaEtf}/${smaStk}, reb=${reb}d`,
+          strategy: buildFixedIsolatedTwoSleeveStrategy({
+            id: `pAB_comb_${L}_${smaEtf}_${reb}`,
+            label: 'ExpAB Perturb',
+            axis: 'expB_stock_hybrid',
+            tierScope: 'STOCK_HYBRID',
+            allowsLeverageAndInverse: false,
+            sleeveA: sStock,
+            sleeveB: sEtf,
+            weightA: 0.5,
+            weightB: 0.5,
+          }),
+        });
+      }
+    }
+  }
+  const plateauExpAB = runPerturbationPlateauTest({
+    baseStrategyLabel: '실험 AB-50:50 (50% 비과세 대형주 + 50% KRX마스터 ETF 고정균등)',
+    dataset: s3,
+    eligibleCodes: hybrid5050Codes,
+    neighborStrategies: expABPerturbNeighbors,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+
+  process.stdout.write(
+    `  - [섭동 75격자] ExpA-1B: 흑자율=${plateauExpA.positiveAll3YearsRatioPct.toFixed(1)}%, >=40%비율=${plateauExpA.pass40PctAll3YearsRatioPct.toFixed(1)}%, 최저연도 중앙값=${fmtPct(plateauExpA.distMin3YearPct.median)} (min=${fmtPct(plateauExpA.distMin3YearPct.min)}, max=${fmtPct(plateauExpA.distMin3YearPct.max)}), CAGR 중앙값=${fmtPct(plateauExpA.distCagrPct.median)}\n` +
+      `  - [섭동 75격자] ExpB-1b: 흑자율=${plateauExpB.positiveAll3YearsRatioPct.toFixed(1)}%, >=40%비율=${plateauExpB.pass40PctAll3YearsRatioPct.toFixed(1)}%, 최저연도 중앙값=${fmtPct(plateauExpB.distMin3YearPct.median)} (min=${fmtPct(plateauExpB.distMin3YearPct.min)}, max=${fmtPct(plateauExpB.distMin3YearPct.max)}), CAGR 중앙값=${fmtPct(plateauExpB.distCagrPct.median)}\n` +
+      `  - [섭동 75격자] ExpAB-50:50: 흑자율=${plateauExpAB.positiveAll3YearsRatioPct.toFixed(1)}%, >=40%비율=${plateauExpAB.pass40PctAll3YearsRatioPct.toFixed(1)}%, 최저연도 중앙값=${fmtPct(plateauExpAB.distMin3YearPct.median)} (min=${fmtPct(plateauExpAB.distMin3YearPct.min)}, max=${fmtPct(plateauExpAB.distMin3YearPct.max)}), CAGR 중앙값=${fmtPct(plateauExpAB.distCagrPct.median)}\n`,
+  );
+
+  // 5대 세제 × 3슬리피지 × 1억/5억 용량 매트릭스
+  const taxMatrixExpA1B = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: expA1Sweep1xConcSlot[1].strat,
+    eligibleCodes: s3.allMasterEtfCodes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+  const taxMatrixExpA2 = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: expA2Sweep2x[1].strat,
+    eligibleCodes: s3.allMasterEtfCodes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+  const taxMatrixExpB1b = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: expBVariants[9].strat, // expB5a_clenow_regime_top40_cash_sma60_top4 (100% 비과세 Clenow 대형주+현금)
+    eligibleCodes: s3.top40Stock2022MedianCodes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+  const taxMatrixExpB5c = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: expBVariants[11].strat, // expB5c_clenow_regime_top40_macro_fallback_sma60_top4
+    eligibleCodes: hybrid5050Codes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+  const taxMatrixExpAB5050 = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: hybrid5050Strat,
+    eligibleCodes: hybrid5050Codes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+
+  // 2022 상위 40개 국내 대형주 및 신규 편입 KRX 마스터 ETF 연도별 단순보유(B&H) 수익률 표 생성
+  process.stdout.write(`\n[5/5] 전 종목 B&H 매니페스트 및 results-summary.json 동결 저장...\n`);
+  const stage3AssetManifestTable = s3.manifest.symbols.map((sym) => {
+    const bhStrat = buildSingleAssetBuyAndHoldStrategy(
+      sym.code,
+      `${sym.actualName} B&H`,
+      sym.tier,
+    );
+    const bhCost: BacktestCostAndTaxConfig = {
+      ...DEFAULT_REALISTIC_COST_CONFIG,
+      enforceAdvCapacityCap: false,
+      minEntry60dMedianAdvWon: 0,
+    };
+    const safeYearRet = (from: string, to: string): number | null => {
+      if (!sym.firstBarDate || sym.firstBarDate > from || !sym.lastBarDate || sym.lastBarDate < from) {
+        return null;
+      }
+      try {
+        const sc = evaluateFourYearScorecard({
+          dataset: s3,
+          strategy: bhStrat,
+          eligibleCodes: [sym.code],
+          costAndTax: bhCost,
+        });
+        if (from.startsWith('2023')) return sc.scorecard.return2023Pct;
+        if (from.startsWith('2024')) return sc.scorecard.standalone2024Pct;
+        if (from.startsWith('2025')) return sc.scorecard.standalone2025Pct;
+        return sc.scorecard.standalone2026Pct;
+      } catch {
+        return null;
+      }
+    };
+
+    let bh23: number | null = null;
+    let bh24: number | null = null;
+    let bh25: number | null = null;
+    let bh26: number | null = null;
+    if (
+      sym.firstBarDate &&
+      sym.firstBarDate <= '20230102' &&
+      sym.lastBarDate === '20261209'
+    ) {
+      const sc = evaluateFourYearScorecard({
+        dataset: s3,
+        strategy: bhStrat,
+        eligibleCodes: [sym.code],
+        costAndTax: bhCost,
+      }).scorecard;
+      bh23 = sc.return2023Pct;
+      bh24 = sc.standalone2024Pct;
+      bh25 = sc.standalone2025Pct;
+      bh26 = sc.standalone2026Pct;
+    } else {
+      bh23 = safeYearRet('20230101', '20231231');
+    }
+
+    return {
+      code: sym.code,
+      name: sym.actualName,
+      instrumentKind: sym.instrumentKind ?? 'etf',
+      tier: sym.tier,
+      assetClassLabel: sym.assetClassLabel,
+      duplicateBenchmarkGroup: sym.duplicateBenchmarkGroup,
+      taxCategory: sym.taxCategory,
+      sellTransactionTaxBps: sym.sellTransactionTaxBps ?? 0,
+      firstBarDate: sym.firstBarDate,
+      lastBarDate: sym.lastBarDate,
+      delistedOrMergedBeforeEnd: sym.delistedOrMergedBeforeEnd,
+      median2022TradingValueWon: sym.median2022TradingValueWon,
+      rank2022StockMedianTv: sym.rank2022StockMedianTv,
+      rank2022StockMeanTv: sym.rank2022StockMeanTv,
+      median2023TradingValueWon: sym.median2023TradingValueWon,
+      bh2023Pct: bh23,
+      bh2024Pct: bh24,
+      bh2025Pct: bh25,
+      bh2026Pct: bh26,
+    };
+  });
+
+  // 기준선 벤치마크
+  const bh069500 = evaluateFourYearScorecard({
+    dataset: s3,
+    strategy: buildSingleAssetBuyAndHoldStrategy('069500', 'KODEX 200 단순보유', 'A'),
+    eligibleCodes: ['069500'],
+    costAndTax: { ...DEFAULT_REALISTIC_COST_CONFIG, enforceAdvCapacityCap: false },
+  }).scorecard;
+  const ewTop40Stocks = evaluateFourYearScorecard({
+    dataset: s3,
+    strategy: buildEqualWeightMacroBenchmarkStrategy(
+      s3.top40Stock2022MedianCodes,
+      'bench_ew_2022_top40_stocks',
+      '2022 거래대금 Top40 국내 대형주 동일비중 벤치마크(월간 리밸런싱)',
+    ),
+    eligibleCodes: s3.top40Stock2022MedianCodes,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  }).scorecard;
+
+  const overnightDecomp = ['069500', '122630', '133690', '411060'].flatMap((code) => {
+    const ser = s3.allAssetsByCode.get(code);
+    return ser ? computeOvernightIntradayDecomposition(ser) : [];
+  });
+
+  const summary = {
+    schemaVersion: 3,
+    generatedFromManifestTimestamp: s3.manifest.generatedAt,
+    evaluationPeriod: {
+      prePeriod: '20230102..20231228',
+      primaryOosPeriod: '20240102..20261209',
+      totalCalendarTradingDays: s3.calendarDates.length,
     },
-    manifestTable,
-    overnightIntradayTable,
-    catalogScorecards,
-    walkForwardOos: {
-      champ1Mega701x: wfChamp1Mega701x,
-      champ2TierARp: wfChamp2TierA,
-      champ3Mega702x: wfChamp3Mega702x,
+    censusSummaries: {
+      etfMasterPre202206TotalProbed: etfCensus.totalPre202206Etfs,
+      etfFullBarCachedCount: s3.allMasterEtfCodes.length,
+      newlyAddedLiquidEtfsBeyondStage1: etfCensus.rows
+        .filter((r) => r.selectedForFullBars && !r.inStage1List)
+        .map((r) => ({
+          code: r.code,
+          name: r.name,
+          listedAt: r.listedAt,
+          median2023H2Tv100M: Number((r.median2023H2TradingValueWon / 1e8).toFixed(2)),
+          median2025H2Tv100M: Number((r.median2025H2TradingValueWon / 1e8).toFixed(2)),
+          reason: r.selectionReason,
+        })),
+      stock2022CandidatesProbed: stockCensus.totalProbedCandidates,
+      stock2022Top40MedianList: stockCensus.rows
+        .filter((r) => r.rank2022MedianTv !== null && r.rank2022MedianTv <= 45)
+        .map((r) => ({
+          rank2022Med: r.rank2022MedianTv,
+          rank2022Mean: r.rank2022MeanTv,
+          code: r.code,
+          name: r.name,
+          exchange: r.exchangeLabel,
+          in2026Master: r.in2026Master,
+          median2022Tv100M: Number((r.median2022TradingValueWon / 1e8).toFixed(2)),
+          mean2022Tv100M: Number((r.mean2022TradingValueWon / 1e8).toFixed(2)),
+          note: r.note,
+        })),
+      survivorshipAuditSpecialStocks: stockCensus.rows
+        .filter((r) => !r.in2026Master || ['091990', '008560', '000060', '066970', '112040', '035720', '196170', '003230'].includes(r.code))
+        .map((r) => ({
+          code: r.code,
+          name: r.name,
+          in2026Master: r.in2026Master,
+          rank2022Med: r.rank2022MedianTv,
+          rank2022Mean: r.rank2022MeanTv,
+          median2022Tv100M: Number((r.median2022TradingValueWon / 1e8).toFixed(2)),
+          admittedTop40Med: r.rank2022MedianTv !== null && r.rank2022MedianTv <= 40,
+          note: r.note,
+        })),
     },
-    perturbationPlateaus: {
-      champ1Mega701x: {
-        ...plateauChamp1,
-        neighbors: undefined,
-        sampleNeighborsCount: plateauChamp1.neighbors.length,
+    stage1AuditPostMortem: {
+      c1Static2023CutoffSweep: stage1C1StaticCutSweep,
+      c1MacroGuardZeroEffectProof: {
+        macroOn2024_25_26: [
+          scC1MacroOn.continuous2024Pct,
+          scC1MacroOn.continuous2025Pct,
+          scC1MacroOn.continuous2026Pct,
+        ],
+        macroOff2024_25_26: [
+          scC1MacroOff.continuous2024Pct,
+          scC1MacroOff.continuous2025Pct,
+          scC1MacroOff.continuous2026Pct,
+        ],
       },
-      champ2TierARp: {
-        ...plateauChamp2,
-        neighbors: undefined,
-        sampleNeighborsCount: plateauChamp2.neighbors.length,
-      },
-      champ3Mega702x: {
-        ...plateauChamp3,
-        neighbors: undefined,
-        sampleNeighborsCount: plateauChamp3.neighbors.length,
+      c1StructuralWalkForwardOos: stage1C1StructuralWf,
+      c1SignalLagAudit: c1LagAudit,
+      c1CorrectedTaxAndAdvCapMatrix: c1TaxMatrix,
+      c2AuditFixesComparison: {
+        c2True2023MddPct: scC2UncappedIsolated.mdd2023Pct,
+        uncappedSleeveIsolated: scC2UncappedIsolated,
+        hardCapped1Pct20dAdvAnd20B60dGate: scC2HardCapped,
       },
     },
-    frictionTaxAndCapacity: {
-      champ1Mega701x: ftChamp1,
-      champ2TierARp: ftChamp2,
-      champ3Mega702x: ftChamp3,
+    experimentA_KrxMasterRollingEtfs: {
+      sweep1xFixedSlot: expA1Sweep1xFixedSlot.map((r) => ({
+        rollingMinAdv100MWon: r.rollingMinAdv100MWon,
+        scorecard: r.scorecard,
+        signalLag: r.lag,
+      })),
+      sweep1xConcentratedSlot: expA1Sweep1xConcSlot.map((r) => ({
+        rollingMinAdv100MWon: r.rollingMinAdv100MWon,
+        scorecard: r.scorecard,
+        signalLag: r.lag,
+      })),
+      sweep1xDualSmaProtective: expA1Sweep1xDualSma.map((r) => ({
+        rollingMinAdv100MWon: r.rollingMinAdv100MWon,
+        scorecard: r.scorecard,
+        signalLag: r.lag,
+      })),
+      sweep2xVol35AllMaster: expA2Sweep2x.map((r) => ({
+        rollingMinAdv100MWon: r.rollingMinAdv100MWon,
+        scorecard: r.scorecard,
+        signalLag: r.lag,
+      })),
+      sweep2xVol35PureMacro: expA3SweepMacro2x.map((r) => ({
+        rollingMinAdv100MWon: r.rollingMinAdv100MWon,
+        scorecard: r.scorecard,
+        signalLag: r.lag,
+      })),
+      structuralWalkForward1x: wfExpA1x,
+      structuralWalkForward2x: wfExpA2x,
+      perturbationPlateau1xAdv20B: plateauExpA,
+      perturbationPlateau2xAdv20B: plateauExpA2,
+      frictionAnd5TaxMatrix1xAdv20B: taxMatrixExpA1B,
+      frictionAnd5TaxMatrix2xAdv20B: taxMatrixExpA2,
     },
+    experimentB_ZeroTax2022LargeCapStocksAndHybrid: {
+      benchmarks: {
+        kodex200BuyAndHold: bh069500,
+        top40Stocks2022EqualWeightMonthly: ewTop40Stocks,
+      },
+      variants: expBVariants.map((v) => ({
+        scorecard: v.scorecard,
+        signalLag: v.lag,
+      })),
+      donchian20Top4: expBDonchian20Score,
+      fixed5050StockPlusMasterEtfHybrid: {
+        scorecard: hybrid5050Score,
+        signalLag: hybrid5050Lag,
+      },
+      structuralWalkForward72Grid: wfExpB,
+      perturbationPlateauPureStockTop4: plateauExpB,
+      perturbationPlateauHybrid5050: plateauExpAB,
+      frictionAnd5TaxMatrixPureStockTop4: taxMatrixExpB1b,
+      frictionAnd5TaxMatrixClenowMacroFallback: taxMatrixExpB5c,
+      frictionAnd5TaxMatrixHybrid5050: taxMatrixExpAB5050,
+    },
+    overnightVsIntradayDecomposition: overnightDecomp,
+    assetManifestTable: stage3AssetManifestTable,
   };
 
   const outPath = join(cacheDir, 'results-summary.json');
-  writeFileSync(outPath, `${JSON.stringify(summaryPayload, null, 2)}\n`, 'utf8');
-  process.stdout.write(`\n[최종 요약 저장 완료] ${outPath}\n`);
+  writeFileSync(outPath, `${JSON.stringify(summary, null, 2)}\n`, 'utf8');
+  process.stdout.write(`\n[Stage 3 완료] 전수 결과 JSON 동결 저장: ${outPath}\n`);
 }
 
 const isMain =
@@ -1001,10 +1471,5 @@ const isMain =
   resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMain) {
-  runFullOfflineAlphaResearch().catch((err) => {
-    process.stderr.write(
-      `[run-alpha-2024-2026-research] ERROR: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
-    process.exitCode = 1;
-  });
+  runStage3ComprehensiveResearch();
 }

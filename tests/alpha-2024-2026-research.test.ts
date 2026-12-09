@@ -8,11 +8,14 @@ import {
   PointInTimeAssetHistory,
   applyEtfTickCeil,
   applyEtfTickFloor,
+  applyKrxTickCeil,
+  applyKrxTickFloor,
   buildPointInTimeMacroSnapshot,
   computeAdverseBuyExecPrice,
   computeAdverseSellExecPrice,
   computeSafeIntegerBuyQty,
   interpolateSpot1x2xWeights,
+  krxStockTickStep,
   runPortfolioSimulation,
   type MultiAssetStrategyDefinition,
 } from '../shared/research/alpha-2024-2026-engine.ts';
@@ -34,7 +37,11 @@ import type {
   MacroSeriesMap,
   ResearchDailyBar,
 } from '../shared/research/alpha-2024-2026-types.ts';
-import { ALPHA_2024_2026_CANDIDATE_SPECS } from '../shared/research/alpha-2024-2026-universe.ts';
+import {
+  ALPHA_2024_2026_CANDIDATE_SPECS,
+  buildDomesticCommonStockSpec,
+  classifyKrxEtfFromMaster,
+} from '../shared/research/alpha-2024-2026-universe.ts';
 
 function makeSyntheticSeries(
   code: string,
@@ -555,4 +562,439 @@ test('신규 리서치 코어 모듈에 기기 시계 직접 호출(Date.now / n
     const src = readFileSync(resolve(process.cwd(), rel), 'utf8');
     assert.equal(/@ts-ignore|@ts-expect-error|eslint-disable/.test(src), false, `${rel} contains suppression`);
   }
+});
+
+test('Stage 3 체결 용량 하드 캡: T-1 60일 중앙값 < 20억 진입 차단 및 1회 주문 <= T-1 20일 중앙값 거래대금의 1.0% 강제', () => {
+  const dates: string[] = [];
+  const illiquidBars: ResearchDailyBar[] = []; // 60일 중앙값 15억 (< 20억 -> 진입 전면 차단)
+  const midLiquidBars: ResearchDailyBar[] = []; // 60일/20일 중앙값 30억 (-> 1회 주문 상한 = 3,000만 원)
+
+  for (let i = 0; i < 65; i++) {
+    const d = `202401${String(i + 1).padStart(2, '0')}`;
+    dates.push(d);
+    illiquidBars.push({
+      date: d,
+      open: 10000,
+      high: 10100,
+      low: 9900,
+      close: 10000,
+      volume: 150000,
+      tradingValue: 1_500_000_000, // 15억
+    });
+    midLiquidBars.push({
+      date: d,
+      open: 10000,
+      high: 10100,
+      low: 9900,
+      close: 10000,
+      volume: 300000,
+      tradingValue: 3_000_000_000, // 30억
+    });
+  }
+
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['261240', makeSyntheticSeries('261240', illiquidBars)],
+    ['132030', makeSyntheticSeries('132030', midLiquidBars)],
+  ]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+
+  const target100Pct = (code: string): MultiAssetStrategyDefinition => ({
+    id: `cap_${code}`,
+    label: '용량 캡 검증',
+    axis: 'axis2_momentum',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx) =>
+      ctx.dayIndex === 61 ? { openTargetWeights: { [code]: 1.0 } } : { openTargetWeights: null },
+  });
+
+  // 1) T-1 60일 중앙값 15억(< 20억) 종목은 신규 매수 체결이 0건이어야 한다
+  const resBlocked = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['261240'],
+    macro: emptyMacro,
+    strategy: target100Pct('261240'),
+    evalFrom: dates[61],
+    evalTo: dates[64],
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 2,
+      slippageBps: 5,
+      adverseEtfTickRounding: true,
+      taxMode: 'pretax',
+      enforceAdvCapacityCap: true,
+      maxOrderPctOf20dMedianAdv: 1.0,
+      minEntry60dMedianAdvWon: 2_000_000_000,
+    },
+  });
+  assert.equal(resBlocked.trades.length, 0);
+  assert.ok(resBlocked.capacityAudit.advCapTrimmedOrBlockedOrderCount >= 1);
+
+  // 2) T-1 20일 중앙값 30억 종목에 1억 원(100%) 주문을 요청해도 1.0%(3,000만 원) 이하로 하드 캡되고 잔여 현금은 보존된다
+  const resCapped = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['132030'],
+    macro: emptyMacro,
+    strategy: target100Pct('132030'),
+    evalFrom: dates[61],
+    evalTo: dates[64],
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 2,
+      slippageBps: 5,
+      adverseEtfTickRounding: true,
+      taxMode: 'pretax',
+      enforceAdvCapacityCap: true,
+      maxOrderPctOf20dMedianAdv: 1.0,
+      minEntry60dMedianAdvWon: 2_000_000_000,
+    },
+  });
+  const buyFill = resCapped.trades.find((t) => t.side === 'buy');
+  assert.ok(buyFill);
+  assert.ok(buyFill.grossNotionalWon <= 30_000_000);
+  assert.ok(buyFill.exAnte20dAdvParticipationPct <= 1.0 + 1e-9);
+  assert.equal(resCapped.capacityAudit.exceeds1PctExAnte20dAdvCount, 0);
+});
+
+test('Stage 3 슬리브 상태 오염 격리: 모멘텀 슬리브 보유 종목을 축3 평균회귀 슬리브가 자기 보유로 오인하지 않음', () => {
+  // 완만한 단조 상승 시계열 생성 -> RSI(2) = 100 (절대 과매도 아님, 축3 평균회귀는 0%여야 함)
+  const dates: string[] = [];
+  const barsUp: ResearchDailyBar[] = [];
+  for (let i = 0; i < 220; i++) {
+    const y = i < 110 ? '2023' : '2024';
+    const m = String((Math.floor(i / 20) % 9) + 1).padStart(2, '0');
+    const d = String((i % 20) + 1).padStart(2, '0');
+    const ymd = `${y}${m}${d}`;
+    dates.push(ymd);
+    const p = 20000 + i * 50;
+    barsUp.push({
+      date: ymd,
+      open: p,
+      high: p + 40,
+      low: p - 10,
+      close: p + 30,
+      volume: 1_000_000,
+      tradingValue: 100_000_000_000,
+    });
+  }
+
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['069500', makeSyntheticSeries('069500', barsUp)],
+  ]);
+  const mrOnly = buildAxis3OversoldMeanReversionStrategy(
+    'mr_iso',
+    'MR 격리 검증',
+    assets,
+    ['069500'],
+    new Map(),
+    {
+      rsiPeriod: 2,
+      rsiEntryMax: 10,
+      ibsEntryMax: 0.2,
+      rsiExitMin: 65,
+      maxHoldDays: 5,
+      longTermSmaFilter: 180,
+      maxPositions: 2,
+      tierScope: 'A',
+      allowLeverage: false,
+    },
+  );
+
+  const runner = mrOnly.createRunner();
+  const fakeHoldingsFromOtherSleeve = new Map([
+    [
+      '069500',
+      {
+        code: '069500',
+        qty: 1000,
+        entryDate: dates[200],
+        entryDayIndex: 200,
+        holdingTradingDays: 1, // 과거 버그에서는 타 슬리브 보유분(holdingDays < 5)을 보고 축3이 비중을 배정했음!
+        avgCostPerShareWon: 30000,
+        highestCloseSinceEntry: 30500,
+      },
+    ],
+  ]);
+
+  const plan = runner({
+    dayIndex: 210,
+    evalDate: dates[210],
+    prevDate: dates[209],
+    macro: {
+      evalDate: dates[210],
+      spxLatest: null,
+      spxPrev: null,
+      spxSma20: null,
+      spxRet20Pct: null,
+      ndxLatest: null,
+      ndxPrev: null,
+      ndxRet20Pct: null,
+      vixLatest: null,
+      vixPrev: null,
+      vixSma20: null,
+      dgs10Latest: null,
+      dgs10Prev: null,
+      dgs10SkippedUnpublishedDate: null,
+      dgs10Change20PctPt: null,
+    },
+    holdings: fakeHoldingsFromOtherSleeve,
+    history: (code) => {
+      const s = assets.get(code);
+      return s ? new PointInTimeAssetHistory(s, 210) : null;
+    },
+    eligibleCodes: ['069500'],
+  });
+
+  // 축3 자신이 진입한 적 없으므로 타 슬리브가 069500을 보유 중이어도 축3 목표 비중은 완전히 비어 있어야 한다!
+  assert.deepEqual(plan.openTargetWeights, {});
+});
+
+test('Stage 3 세금 정밀화: ISA 3년 통산 단 1회 200만 원 비과세 + 일반계좌 금융소득종합과세(26.4%/38.5%) + 국내 개별주 0% 양도세/20bps 증권거래세', () => {
+  // 2024, 2025, 2026 매년 정확히 +30,000,000원 세전 차익이 발생하는 3개년 시나리오
+  const dates = ['20240102', '20241230', '20250102', '20251230', '20260102', '20261209'];
+  // 매년 10,000원에 매수해 13,000원(+30%)에 매도 (원금 1억 고정 재매수 시 첫해 +3,000만 원 차익)
+  const bars3Yr: ResearchDailyBar[] = [
+    { date: '20240102', open: 10000, high: 10000, low: 10000, close: 10000, volume: 1e7, tradingValue: 1e11 },
+    { date: '20241230', open: 13000, high: 13000, low: 13000, close: 13000, volume: 1e7, tradingValue: 1e11 },
+    { date: '20250102', open: 10000, high: 10000, low: 10000, close: 10000, volume: 1e7, tradingValue: 1e11 },
+    { date: '20251230', open: 13000, high: 13000, low: 13000, close: 13000, volume: 1e7, tradingValue: 1e11 },
+    { date: '20260102', open: 10000, high: 10000, low: 10000, close: 10000, volume: 1e7, tradingValue: 1e11 },
+    { date: '20261209', open: 13000, high: 13000, low: 13000, close: 13000, volume: 1e7, tradingValue: 1e11 },
+  ];
+
+  const stockSpec = buildDomesticCommonStockSpec('005930', '삼성전자', 'KOSPI');
+  const stockSeries: AlignedAssetSeries = {
+    spec: stockSpec,
+    actualName: '삼성전자',
+    firstBarDate: '20240102',
+    lastBarDate: '20261209',
+    median2023TradingValueWon: 1e12,
+    mean2023TradingValueWon: 1e12,
+    warmupBarsBefore2023: 250,
+    warmupBarsBefore2024: 500,
+    alignedBars: bars3Yr,
+  };
+
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['133690', makeSyntheticSeries('133690', bars3Yr)], // 해외 ETF (15.4% 배당소득 + 종합과세 대상)
+    ['005930', stockSeries], // 국내 상장 개별 보통주 (양도세·종합과세 0%, 매도 증권거래세 20bps)
+  ]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+
+  const makeYearlyTrade = (code: string): MultiAssetStrategyDefinition => ({
+    id: `tax3y_${code}`,
+    label: '3개년 세금 검증',
+    axis: 'expB_stock_hybrid',
+    tierScope: 'STOCK_HYBRID',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx) => {
+      if (ctx.evalDate.endsWith('0102')) return { openTargetWeights: { [code]: 1.0 } };
+      return { openTargetWeights: {} };
+    },
+  });
+
+  // 1) 2024 단일 연도(+3,000만 원 차익)에서 일반계좌 15.4% vs 종합과세 26.4% vs 38.5% 정확성 검증
+  const run1Yr = (code: string, taxMode: BacktestCostAndTaxConfig['taxMode']) =>
+    runPortfolioSimulation({
+      calendarDates: dates,
+      assetsByCode: assets,
+      eligibleCodes: [code],
+      macro: emptyMacro,
+      strategy: makeYearlyTrade(code),
+      evalFrom: '20240102',
+      evalTo: '20241230',
+      costAndTax: {
+        initialCapitalWon: 100_000_000,
+        feeBps: 0,
+        slippageBps: 0,
+        adverseEtfTickRounding: false,
+        taxMode,
+        enforceAdvCapacityCap: false,
+      },
+    });
+
+  const g15 = run1Yr('133690', 'general_15_4');
+  const g26 = run1Yr('133690', 'general_comp_26_4');
+  const g38 = run1Yr('133690', 'general_comp_38_5');
+  // 3,000만 * 15.4% = 4,620,000원
+  assert.equal(g15.totalTaxWon, 4_620_000);
+  // + (3,000만 - 2,000만) * (26.4% - 15.4% = 11.0%) = 4,620,000 + 1,100,000 = 5,720,000원
+  assert.equal(g26.totalTaxWon, 5_720_000);
+  // + (3,000만 - 2,000만) * (38.5% - 15.4% = 23.1%) = 4,620,000 + 2,310,000 = 6,930,000원
+  assert.equal(g38.totalTaxWon, 6_930_000);
+
+  // 2) 국내 상장 보통주(005930)는 최고 한계세율 38.5% 종합과세 계좌에서도 소득세·종합과세가 0원이고, 매도 증권거래세(20bps)만 부과!
+  const stockComp38 = run1Yr('005930', 'general_comp_38_5');
+  assert.equal(stockComp38.totalTaxWon, 0);
+  assert.equal(stockComp38.annualTaxableDividendIncomeWon['2024'] ?? 0, 0);
+  // 매도 대금 130,000,000원 * 20 bps (0.0020) = 260,000원 증권거래세 차감 확인
+  assert.equal(stockComp38.totalSellTransactionTaxWon, 260_000);
+  assert.equal(stockComp38.finalEquityWon, 130_000_000 - 260_000);
+
+  // 3) ISA 3년 연속 운용 시 200만 원 비과세 한도가 매년 중복 차감되지 않고 3년 통산 단 1회만 적용되는지 검증
+  const isa3Yr = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['133690'],
+    macro: emptyMacro,
+    strategy: makeYearlyTrade('133690'),
+    evalFrom: '20240102',
+    evalTo: '20261209',
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 0,
+      slippageBps: 0,
+      adverseEtfTickRounding: false,
+      taxMode: 'isa_9_9',
+      isaLifetimeExemptionWon: 2_000_000,
+      enforceAdvCapacityCap: false,
+    },
+  });
+  // 총 세전 누적 과세이익 = (최종 세후자산 + 총세금) - 초기자본
+  const totalRealizedGain3Yr = isa3Yr.finalEquityWon + isa3Yr.totalTaxWon - 100_000_000;
+  // 단 1회 200만 원 공제 시 정확한 세금 = round((총이익 - 2,000,000) * 0.099) (±2원 이내 반올림 일치, 만약 매년 200만씩 총 600만 공제했다면 ~39.6만 원 차이가 남!)
+  const expectedOneTimeExemptionTax = Math.round((totalRealizedGain3Yr - 2_000_000) * 0.099);
+  assert.ok(
+    Math.abs(isa3Yr.totalTaxWon - expectedOneTimeExemptionTax) <= 5,
+    `expected ~${expectedOneTimeExemptionTax}, got ${isa3Yr.totalTaxWon}`,
+  );
+});
+
+test('Stage 3 KRX 보통주 가격대별 호가 단위, KRX 마스터 ETF 자동 분류기 및 1일 신호 지연(T-2 -> T 시가) 검증', () => {
+  // KRX 통합 주식 호가표 검증
+  assert.equal(krxStockTickStep(1500), 1);
+  assert.equal(krxStockTickStep(3500), 5);
+  assert.equal(krxStockTickStep(15000), 10);
+  assert.equal(krxStockTickStep(42000), 50);
+  assert.equal(krxStockTickStep(85000), 100);
+  assert.equal(krxStockTickStep(250000), 500);
+  assert.equal(krxStockTickStep(750000), 1000);
+  assert.equal(applyKrxTickCeil(85010, 'stock'), 85100);
+  assert.equal(applyKrxTickFloor(85090, 'stock'), 85000);
+
+  // KRX 마스터 ETF 결정론적 과세·클러스터 자동 분류 검증
+  const samsungGroup = classifyKrxEtfFromMaster('102780', 'KODEX 삼성그룹');
+  assert.equal(samsungGroup.taxCategory, 'kr_equity_exempt');
+  assert.equal(samsungGroup.duplicateBenchmarkGroup, 'SECTOR_KR_SAMSUNG_GROUP');
+
+  const nikkei = classifyKrxEtfFromMaster('241180', 'TIGER 일본니케이225');
+  assert.equal(nikkei.taxCategory, 'dividend_income_15_4');
+  assert.equal(nikkei.duplicateBenchmarkGroup, 'COUNTRY_JAPAN_1X');
+
+  const kofr = classifyKrxEtfFromMaster('423160', 'KODEX KOFR금리액티브(합성)');
+  assert.equal(kofr.role, 'cash_parking_1x');
+  assert.equal(kofr.taxCategory, 'dividend_income_15_4');
+
+  // 1일 신호 지연(signalLagDays = 1) 시 평가일 t=2에서 t-1(idx=1) 참조 시도가 LookAheadViolationError로 차단되는지 확인
+  const dates = ['20240102', '20240103', '20240104'];
+  const bars: ResearchDailyBar[] = dates.map((d, i) => ({
+    date: d,
+    open: 10000 + i * 100,
+    high: 10100 + i * 100,
+    low: 9900 + i * 100,
+    close: 10050 + i * 100,
+    volume: 100000,
+    tradingValue: 5e10,
+  }));
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['069500', makeSyntheticSeries('069500', bars)],
+  ]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+
+  let observedEndExclusiveAtDay2 = -1;
+  const lagProbeStrategy: MultiAssetStrategyDefinition = {
+    id: 'lag_probe',
+    label: '1일 지연 검증',
+    axis: 'axis2_momentum',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx) => {
+      const h = ctx.history('069500')!;
+      observedEndExclusiveAtDay2 = h.endExclusive;
+      // signalLagDays=1 이면 t=2 평가일 아침에 endExclusive=1(즉 T-2인 idx=0만 열람 가능, idx=1 접근 시 예외!)
+      assert.throws(() => h.barAt(1), LookAheadViolationError);
+      return { openTargetWeights: null };
+    },
+  };
+
+  runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['069500'],
+    macro: emptyMacro,
+    strategy: lagProbeStrategy,
+    evalFrom: '20240104',
+    evalTo: '20240104',
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 2,
+      slippageBps: 5,
+      adverseEtfTickRounding: true,
+      taxMode: 'pretax',
+      signalLagDays: 1,
+    },
+  });
+  assert.equal(observedEndExclusiveAtDay2, 1);
+});
+
+test('Stage 3 흡수합병·상장폐지 종목(lastBarDate < evalDate) 중도 소멸 시 마찰·증권거래세 차감 현금 정산 무결성', () => {
+  const dates = ['20231214', '20231215', '20240112', '20240115'];
+  const mergedSpec = buildDomesticCommonStockSpec('091990', '셀트리온헬스케어', 'MERGED_EX_2022');
+  const mergedSeries: AlignedAssetSeries = {
+    spec: mergedSpec,
+    actualName: '셀트리온헬스케어',
+    firstBarDate: '20231214',
+    lastBarDate: '20231215', // 2023-12-15 이후 합병 거래정지 및 2024-01-12 상장폐지 시뮬레이션
+    delistedOrMergedBeforeEnd: true,
+    median2023TradingValueWon: 50_000_000_000,
+    mean2023TradingValueWon: 50_000_000_000,
+    warmupBarsBefore2023: 250,
+    warmupBarsBefore2024: 490,
+    alignedBars: [
+      { date: '20231214', open: 70000, high: 72000, low: 69500, close: 71000, volume: 500000, tradingValue: 35_000_000_000 },
+      { date: '20231215', open: 71000, high: 75000, low: 70500, close: 74000, volume: 800000, tradingValue: 58_000_000_000 },
+      null,
+      null,
+    ],
+  };
+
+  const assets = new Map<string, AlignedAssetSeries>([['091990', mergedSeries]]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+  const holdMerged: MultiAssetStrategyDefinition = {
+    id: 'hold_merged',
+    label: '합병 정산 검증',
+    axis: 'expB_stock_hybrid',
+    tierScope: 'STOCK_HYBRID',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx) =>
+      ctx.evalDate === '20231214' ? { openTargetWeights: { '091990': 1.0 } } : { openTargetWeights: null },
+  };
+
+  const sim = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['091990'],
+    macro: emptyMacro,
+    strategy: holdMerged,
+    evalFrom: '20231214',
+    evalTo: '20240115',
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 2,
+      slippageBps: 5,
+      adverseEtfTickRounding: true,
+      taxMode: 'general_comp_38_5',
+      enforceAdvCapacityCap: false,
+    },
+  });
+
+  const settleTrade = sim.trades.find((t) => t.sleeveId === 'delisting_merger_settlement');
+  assert.ok(settleTrade, '상장폐지일 도달 시 자동 현금 정산 체결이 기록되어야 함');
+  assert.equal(settleTrade.date, '20240112');
+  assert.ok(settleTrade.sellTransactionTaxWon > 0);
+  assert.equal(sim.cashFloorViolations, 0);
+  // 최종 시점에 미청산 유령 포지션 0건 (marketValueWon === 0)
+  assert.equal(sim.equityCurve.at(-1)?.marketValueWon, 0);
 });

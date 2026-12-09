@@ -34,8 +34,12 @@ import type {
   PointInTimeMacroSnapshot,
   PortfolioSimulationResult,
   ResearchDailyBar,
+  StrategyTierScope,
 } from './alpha-2024-2026-types.ts';
-import type { AlphaUniverseTier, EtfTaxCategory } from './alpha-2024-2026-universe.ts';
+import type {
+  EtfTaxCategory,
+  ResearchInstrumentKind,
+} from './alpha-2024-2026-universe.ts';
 
 const FLOAT_CLEAN_SCALE = 1e8;
 const MACRO_MAX_STALE_CALENDAR_DAYS = 14;
@@ -53,47 +57,102 @@ export function clampNumber(value: number, min: number, max: number): number {
 }
 
 /**
+ * KRX 유가증권·코스닥 통합 보통주 가격대별 호가 단위(`2023-01-25` 시행 KRX 표준 호가표).
+ */
+export function krxStockTickStep(price: number): number {
+  if (price < 2_000) return 1;
+  if (price < 5_000) return 5;
+  if (price < 20_000) return 10;
+  if (price < 50_000) return 50;
+  if (price < 200_000) return 100;
+  if (price < 500_000) return 500;
+  return 1_000;
+}
+
+export function krxInstrumentTickStep(
+  price: number,
+  instrumentKind: ResearchInstrumentKind = 'etf',
+): number {
+  if (instrumentKind === 'stock') {
+    return krxStockTickStep(price);
+  }
+  return price >= 2_000 ? 5 : 1;
+}
+
+/**
  * KRX ETF 호가 단위(`>= 2,000원: 5원`, `< 2,000원: 1원`) 매수 불리 방향(올림) 보정.
  */
 export function applyEtfTickCeil(rawPrice: number): number {
-  if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
-    throw new Error(`유효하지 않은 매수 가격입니다: ${String(rawPrice)}`);
-  }
-  const cleaned = Math.round(rawPrice * FLOAT_CLEAN_SCALE) / FLOAT_CLEAN_SCALE;
-  const step = cleaned >= 2000 ? 5 : 1;
-  return Math.ceil(cleaned / step) * step;
+  return applyKrxTickCeil(rawPrice, 'etf');
 }
 
 /**
  * KRX ETF 호가 단위(`>= 2,000원: 5원`, `< 2,000원: 1원`) 매도 불리 방향(내림) 보정.
  */
 export function applyEtfTickFloor(rawPrice: number): number {
+  return applyKrxTickFloor(rawPrice, 'etf');
+}
+
+/** KRX 증권 유형별(`etf` 또는 `stock`) 호가 단위 매수 불리 방향(올림) 보정. */
+export function applyKrxTickCeil(
+  rawPrice: number,
+  instrumentKind: ResearchInstrumentKind = 'etf',
+): number {
+  if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
+    throw new Error(`유효하지 않은 매수 가격입니다: ${String(rawPrice)}`);
+  }
+  const cleaned = Math.round(rawPrice * FLOAT_CLEAN_SCALE) / FLOAT_CLEAN_SCALE;
+  const step = krxInstrumentTickStep(cleaned, instrumentKind);
+  return Math.ceil(cleaned / step) * step;
+}
+
+/** KRX 증권 유형별(`etf` 또는 `stock`) 호가 단위 매도 불리 방향(내림) 보정. */
+export function applyKrxTickFloor(
+  rawPrice: number,
+  instrumentKind: ResearchInstrumentKind = 'etf',
+): number {
   if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
     throw new Error(`유효하지 않은 매도 가격입니다: ${String(rawPrice)}`);
   }
   const cleaned = Math.round(rawPrice * FLOAT_CLEAN_SCALE) / FLOAT_CLEAN_SCALE;
-  const step = cleaned >= 2000 ? 5 : 1;
+  const step = krxInstrumentTickStep(cleaned, instrumentKind);
   return Math.max(1, Math.floor(cleaned / step) * step);
 }
 
-/** 매수 기준가에 슬리피지(`+slippageBps`)와 불리한 5원 호가 올림을 순서대로 적용한 실행 단가를 반환한다. */
+/** 매수 기준가에 슬리피지(`+slippageBps`)와 불리한 호가 올림을 순서대로 적용한 실행 단가를 반환한다. */
 export function computeAdverseBuyExecPrice(
   refPrice: number,
   slippageBps: number,
   adverseTickRounding: boolean,
+  instrumentKind: ResearchInstrumentKind = 'etf',
 ): number {
   const slipped = refPrice * (1 + Math.max(0, slippageBps) / 10_000);
-  return adverseTickRounding ? applyEtfTickCeil(slipped) : slipped;
+  return adverseTickRounding ? applyKrxTickCeil(slipped, instrumentKind) : slipped;
 }
 
-/** 매도 기준가에 슬리피지(`-slippageBps`)와 불리한 5원 호가 내림을 순서대로 적용한 실행 단가를 반환한다. */
+/** 매도 기준가에 슬리피지(`-slippageBps`)와 불리한 호가 내림을 순서대로 적용한 실행 단가를 반환한다. */
 export function computeAdverseSellExecPrice(
   refPrice: number,
   slippageBps: number,
   adverseTickRounding: boolean,
+  instrumentKind: ResearchInstrumentKind = 'etf',
 ): number {
   const slipped = Math.max(1, refPrice * (1 - Math.max(0, slippageBps) / 10_000));
-  return adverseTickRounding ? applyEtfTickFloor(slipped) : slipped;
+  return adverseTickRounding ? applyKrxTickFloor(slipped, instrumentKind) : slipped;
+}
+
+/** 해당 일봉이 거래정지(`open === 0` 또는 `volume === 0`)가 아닌 정상 체결 가능 봉인지 판정한다. */
+export function isTradableDailyBar(
+  bar: ResearchDailyBar | null | undefined,
+): bar is ResearchDailyBar {
+  return Boolean(
+    bar &&
+      bar.open > 0 &&
+      bar.high > 0 &&
+      bar.low > 0 &&
+      bar.close > 0 &&
+      bar.volume > 0,
+  );
 }
 
 /**
@@ -465,6 +524,44 @@ export class PointInTimeAssetHistory {
     if (path <= 1e-12) return 0;
     return clampNumber(Math.abs(latest - anchor) / path, 0, 1);
   }
+
+  /**
+   * 직전 `period`개 확정 거래일(`[t - period .. t - 1]`)의 일별 거래대금 중앙값(원)을 반환한다.
+   * 결측이 있거나 봉 수가 부족하면 `null`을 반환한다 (`idx >= t` 접근은 `barAt`이 원천 차단).
+   */
+  medianTradingValue(period: number): number | null {
+    if (period <= 0 || !this.hasCompleteBars(period)) return null;
+    const vals: number[] = [];
+    for (let i = this.endExclusive - period; i < this.endExclusive; i++) {
+      const b = this.barAt(i)!;
+      vals.push(b.tradingValue);
+    }
+    vals.sort((a, b) => a - b);
+    const mid = Math.floor(vals.length / 2);
+    return vals.length % 2 === 1
+      ? vals[mid]
+      : Math.round((vals[mid - 1] + vals[mid]) / 2);
+  }
+
+  /**
+   * 초기 짧은 합성 단위 테스트 호환용: 가용한 과거 봉(`최대 maxPeriod개, strictly < t`)의 거래대금 중앙값을 반환한다.
+   * 과거 봉이 0개인 첫 봉(`t === 0`)이면 `null`을 반환한다.
+   */
+  availableMedianTradingValue(maxPeriod: number): number | null {
+    if (maxPeriod <= 0 || this.endExclusive <= 0) return null;
+    const start = Math.max(0, this.endExclusive - maxPeriod);
+    const vals: number[] = [];
+    for (let i = start; i < this.endExclusive; i++) {
+      const b = this.barAt(i);
+      if (b !== null) vals.push(b.tradingValue);
+    }
+    if (vals.length === 0) return null;
+    vals.sort((a, b) => a - b);
+    const mid = Math.floor(vals.length / 2);
+    return vals.length % 2 === 1
+      ? vals[mid]
+      : Math.round((vals[mid - 1] + vals[mid]) / 2);
+  }
 }
 
 // ============================================================================
@@ -530,7 +627,7 @@ export interface MultiAssetStrategyDefinition {
   readonly id: string;
   readonly label: string;
   readonly axis: PortfolioSimulationResult['axis'];
-  readonly tierScope: AlphaUniverseTier | 'AB';
+  readonly tierScope: StrategyTierScope;
   readonly allowsLeverageAndInverse: boolean;
   /** 평가 시작 시 전략 내부 상태(예: 리밸런싱 카운터)를 초기화하고 일별 의사결정 함수를 생성한다. */
   readonly createRunner: () => (ctx: MorningDecisionContext) => MorningExecutionPlan;
@@ -587,7 +684,21 @@ export function runPortfolioSimulation(
     adverseEtfTickRounding,
     taxMode,
   } = costAndTax;
-  const isaExemptionWon = costAndTax.isaAnnualExemptionWon ?? 2_000_000;
+  // ISA 비과세 한도는 시뮬레이션 전 기간(계좌 전체) 동안 단 1회만 차감한다 (연간 반복 차감 결함 수리 완료)
+  let isaRemainingExemptionWon = Math.max(
+    0,
+    costAndTax.isaLifetimeExemptionWon ?? costAndTax.isaAnnualExemptionWon ?? 2_000_000,
+  );
+  let isaCarryLossWon = 0;
+
+  const enforceAdvCap = costAndTax.enforceAdvCapacityCap ?? true;
+  const maxOrderPct20dAdv = clampNumber(
+    costAndTax.maxOrderPctOf20dMedianAdv ?? 1.0,
+    0.01,
+    100.0,
+  );
+  const minEntry60dAdvWon = Math.max(0, costAndTax.minEntry60dMedianAdvWon ?? 2_000_000_000);
+  const signalLagDays = Math.max(0, Math.round(costAndTax.signalLagDays ?? 0));
 
   let evalStartIdx = -1;
   let evalEndIdx = -1;
@@ -602,21 +713,46 @@ export function runPortfolioSimulation(
 
   const decide = strategy.createRunner();
   const positions = new Map<string, MutablePosition>();
+  const pendingFullExitCodes = new Set<string>();
   const trades: ExecutedTradeRecord[] = [];
   const roundTrips: CompletedRoundTripStat[] = [];
   const equityCurve: DailyEquityPoint[] = [];
+  const lastSeenTradableBar = new Map<string, ResearchDailyBar>();
 
   let cashWon = initialCapitalWon;
   let peakEquityWon = initialCapitalWon;
   let maxDrawdownPct = 0;
   let totalFeeWon = 0;
+  let totalSellTransactionTaxWon = 0;
   let totalSlippageWon = 0;
   let totalTaxWon = 0;
   let cashFloorViolations = 0;
+  let advCapTrimmedOrBlockedOrderCount = 0;
 
-  // ISA 연간 과세대상 실현 순손익 누적기 (연도별)
+  // ISA 연간 과세대상 실현 순손익 누적기 및 일반계좌 금융소득종합과세 대상 양(+)의 배당소득 누적기
   const isaAnnualTaxableNetPnl = new Map<string, number>();
+  const annualPositiveDividendIncome = new Map<string, number>();
+  const yearEndSettledTaxByYear = new Map<string, number>();
   const isaSettledYears = new Set<string>();
+  const compTaxSettledYears = new Set<string>();
+
+  const resolveExAnteAdvMetrics = (
+    code: string,
+    dayIndex: number,
+  ): { adv20Won: number; adv60Won: number } => {
+    const series = assetsByCode.get(code);
+    if (!series) return { adv20Won: 0, adv60Won: 0 };
+    if (dayIndex <= 0) {
+      const fallback = Math.max(0, series.median2023TradingValueWon);
+      return { adv20Won: fallback, adv60Won: fallback };
+    }
+    const hist = new PointInTimeAssetHistory(series, dayIndex);
+    const adv20Won =
+      hist.medianTradingValue(20) ?? hist.availableMedianTradingValue(20) ?? 0;
+    const adv60Won =
+      hist.medianTradingValue(60) ?? hist.availableMedianTradingValue(60) ?? 0;
+    return { adv20Won, adv60Won };
+  };
 
   const assertCashNonNegative = () => {
     if (cashWon < 0) {
@@ -624,6 +760,11 @@ export function runPortfolioSimulation(
       throw new Error(`현물계좌 현금 음수 불변식 위반: cashWon=${cashWon}`);
     }
   };
+
+  const isGeneralWithholdingMode =
+    taxMode === 'general_15_4' ||
+    taxMode === 'general_comp_26_4' ||
+    taxMode === 'general_comp_38_5';
 
   const executeSell = (
     code: string,
@@ -633,17 +774,41 @@ export function runPortfolioSimulation(
     timing: ExecutedTradeRecord['executionTiming'],
     dayIndex: number,
     sleeveId?: string,
+    tradeDateOverride?: string,
   ): void => {
     const pos = positions.get(code);
     if (!pos || sellQty <= 0) return;
-    const qty = Math.min(pos.qty, Math.floor(sellQty));
+    if (timing === 'open' && !isTradableDailyBar(bar)) return;
+
+    const asset = assetsByCode.get(code);
+    const instrumentKind = asset?.spec.instrumentKind ?? 'etf';
+    const sellTxTaxBps = Math.max(0, asset?.spec.sellTransactionTaxBps ?? 0);
+    const execPrice = computeAdverseSellExecPrice(
+      refPrice,
+      slippageBps,
+      adverseEtfTickRounding,
+      instrumentKind,
+    );
+
+    const { adv20Won } = resolveExAnteAdvMetrics(code, dayIndex);
+    let qty = Math.min(pos.qty, Math.floor(sellQty));
+    if (enforceAdvCap && timing === 'open') {
+      const maxOrderAdvWon = Math.floor(adv20Won * (maxOrderPct20dAdv / 100));
+      const maxQtyByAdv = execPrice > 0 ? Math.floor(maxOrderAdvWon / execPrice) : 0;
+      if (qty > maxQtyByAdv) {
+        advCapTrimmedOrBlockedOrderCount += 1;
+        qty = Math.max(0, maxQtyByAdv);
+      }
+    }
     if (qty <= 0) return;
 
-    const execPrice = computeAdverseSellExecPrice(refPrice, slippageBps, adverseEtfTickRounding);
+    const effectiveTradeDate = tradeDateOverride ?? bar.date;
+    const yearKey = effectiveTradeDate.slice(0, 4);
     const grossNotionalWon = qty * execPrice;
     const feeWon = Math.round((grossNotionalWon * feeBps) / 10_000);
+    const sellTransactionTaxWon = Math.round((grossNotionalWon * sellTxTaxBps) / 10_000);
     const slippageWon = Math.max(0, Math.round((refPrice - execPrice) * qty));
-    const netProceedsBeforeTaxWon = grossNotionalWon - feeWon;
+    const netProceedsBeforeTaxWon = grossNotionalWon - feeWon - sellTransactionTaxWon;
 
     const proportionalCostWon =
       qty === pos.qty
@@ -653,10 +818,15 @@ export function runPortfolioSimulation(
 
     let taxWithheldWon = 0;
     if (pos.taxCategory === 'dividend_income_15_4') {
-      if (taxMode === 'general_15_4' && realizedPreTaxPnlWon > 0) {
+      if (realizedPreTaxPnlWon > 0) {
+        annualPositiveDividendIncome.set(
+          yearKey,
+          (annualPositiveDividendIncome.get(yearKey) ?? 0) + realizedPreTaxPnlWon,
+        );
+      }
+      if (isGeneralWithholdingMode && realizedPreTaxPnlWon > 0) {
         taxWithheldWon = Math.round(realizedPreTaxPnlWon * 0.154);
       } else if (taxMode === 'isa_9_9') {
-        const yearKey = bar.date.slice(0, 4);
         isaAnnualTaxableNetPnl.set(
           yearKey,
           (isaAnnualTaxableNetPnl.get(yearKey) ?? 0) + realizedPreTaxPnlWon,
@@ -669,14 +839,17 @@ export function runPortfolioSimulation(
     if (cashWon < 0) cashFloorViolations += 1;
 
     totalFeeWon += feeWon;
+    totalSellTransactionTaxWon += sellTransactionTaxWon;
     totalSlippageWon += slippageWon;
     totalTaxWon += taxWithheldWon;
 
-    const tv = bar.tradingValue > 0 ? bar.tradingValue : Math.max(1, bar.close * bar.volume);
+    const tv = bar.tradingValue > 0 ? bar.tradingValue : Math.max(1, bar.close * Math.max(1, bar.volume));
     const participationPct = (grossNotionalWon / tv) * 100;
+    const exAnte20dAdvParticipationPct =
+      adv20Won > 0 ? (grossNotionalWon / adv20Won) * 100 : 0;
 
     trades.push({
-      date: bar.date,
+      date: effectiveTradeDate,
       code,
       side: 'sell',
       executionTiming: timing,
@@ -685,6 +858,7 @@ export function runPortfolioSimulation(
       qty,
       grossNotionalWon,
       feeWon,
+      sellTransactionTaxWon,
       slippageWon,
       taxWithheldWon,
       realizedPreTaxPnlWon,
@@ -692,6 +866,8 @@ export function runPortfolioSimulation(
       taxCategory: pos.taxCategory,
       dailyTradingValueWon: tv,
       participationPct,
+      exAnte20dMedianAdvWon: adv20Won,
+      exAnte20dAdvParticipationPct,
       ...(sleeveId ? { sleeveId } : {}),
     });
 
@@ -700,13 +876,14 @@ export function runPortfolioSimulation(
     pos.roundTripNetProceedsAfterTaxWon += netCashInflowWon;
 
     if (pos.qty === 0) {
+      pendingFullExitCodes.delete(code);
       const invested = pos.roundTripInvestedWon;
       const proceeds = pos.roundTripNetProceedsAfterTaxWon;
       const netPnlWon = proceeds - invested;
       roundTrips.push({
         code,
         entryDate: pos.entryDate,
-        exitDate: bar.date,
+        exitDate: effectiveTradeDate,
         holdingDays: Math.max(0, dayIndex - pos.entryDayIndex),
         investedWon: invested,
         netProceedsAfterTaxWon: proceeds,
@@ -731,11 +908,36 @@ export function runPortfolioSimulation(
   ): number => {
     const asset = assetsByCode.get(code);
     if (!asset || budgetWon <= 0 || maxAllowedCashWon <= 0) return 0;
+    if (!isTradableDailyBar(bar)) return 0;
 
-    const execPrice = computeAdverseBuyExecPrice(refPrice, slippageBps, adverseEtfTickRounding);
+    const { adv20Won, adv60Won } = resolveExAnteAdvMetrics(code, dayIndex);
+    let effectiveBudgetWon = budgetWon;
+    if (enforceAdvCap) {
+      if (minEntry60dAdvWon > 0 && adv60Won < minEntry60dAdvWon) {
+        advCapTrimmedOrBlockedOrderCount += 1;
+        return 0;
+      }
+      const maxOrderAdvWon = Math.floor(adv20Won * (maxOrderPct20dAdv / 100));
+      if (maxOrderAdvWon <= 0) {
+        advCapTrimmedOrBlockedOrderCount += 1;
+        return 0;
+      }
+      if (effectiveBudgetWon > maxOrderAdvWon) {
+        advCapTrimmedOrBlockedOrderCount += 1;
+        effectiveBudgetWon = maxOrderAdvWon;
+      }
+    }
+
+    const instrumentKind = asset.spec.instrumentKind ?? 'etf';
+    const execPrice = computeAdverseBuyExecPrice(
+      refPrice,
+      slippageBps,
+      adverseEtfTickRounding,
+      instrumentKind,
+    );
     const { qty, feeWon, totalOutflowWon } = computeSafeIntegerBuyQty(
       Math.min(cashWon, maxAllowedCashWon),
-      budgetWon,
+      effectiveBudgetWon,
       execPrice,
       feeBps,
     );
@@ -749,8 +951,10 @@ export function runPortfolioSimulation(
     totalFeeWon += feeWon;
     totalSlippageWon += slippageWon;
 
-    const tv = bar.tradingValue > 0 ? bar.tradingValue : Math.max(1, bar.close * bar.volume);
+    const tv = bar.tradingValue > 0 ? bar.tradingValue : Math.max(1, bar.close * Math.max(1, bar.volume));
     const participationPct = (grossNotionalWon / tv) * 100;
+    const exAnte20dAdvParticipationPct =
+      adv20Won > 0 ? (grossNotionalWon / adv20Won) * 100 : 0;
 
     trades.push({
       date: bar.date,
@@ -762,6 +966,7 @@ export function runPortfolioSimulation(
       qty,
       grossNotionalWon,
       feeWon,
+      sellTransactionTaxWon: 0,
       slippageWon,
       taxWithheldWon: 0,
       realizedPreTaxPnlWon: 0,
@@ -769,6 +974,8 @@ export function runPortfolioSimulation(
       taxCategory: asset.spec.taxCategory,
       dailyTradingValueWon: tv,
       participationPct,
+      exAnte20dMedianAdvWon: adv20Won,
+      exAnte20dAdvParticipationPct,
       ...(sleeveId ? { sleeveId } : {}),
     });
 
@@ -796,41 +1003,133 @@ export function runPortfolioSimulation(
     return totalOutflowWon;
   };
 
-  const settleIsaYearTaxIfDue = (yearKey: string, dayIndex: number, dateStr: string) => {
+  const coverCashDeficitForTax = (requiredTaxWon: number, dayIndex: number, reason: string) => {
+    if (cashWon >= requiredTaxWon || positions.size === 0) return;
+    for (const [code, pos] of [...positions.entries()]) {
+      if (cashWon >= requiredTaxWon) break;
+      const bar = assetsByCode.get(code)?.alignedBars[dayIndex];
+      if (!isTradableDailyBar(bar) || pos.qty <= 0) continue;
+      const deficit = requiredTaxWon - cashWon;
+      const approxNetPerShare = Math.max(1, bar.close * 0.992);
+      const sellQty = Math.min(pos.qty, Math.ceil(deficit / approxNetPerShare));
+      executeSell(code, sellQty, bar.close, bar, 'close_terminal', dayIndex, reason);
+    }
+  };
+
+  const settleIsaYearTaxIfDue = (yearKey: string, dayIndex: number) => {
     if (taxMode !== 'isa_9_9' || isaSettledYears.has(yearKey)) return;
     isaSettledYears.add(yearKey);
-    const netTaxable = isaAnnualTaxableNetPnl.get(yearKey) ?? 0;
-    const taxableExcess = Math.max(0, netTaxable - isaExemptionWon);
-    if (taxableExcess <= 0) return;
-    let isaTaxDueWon = Math.round(taxableExcess * 0.099);
-    if (isaTaxDueWon <= 0) return;
 
-    // 현금이 부족한 다년도 미청산 연말 경계일 경우 필요한 만큼만 보유 자산을 종가 매도해 현금 비음수 유지
-    if (cashWon < isaTaxDueWon && positions.size > 0) {
-      for (const [code, pos] of [...positions.entries()]) {
-        if (cashWon >= isaTaxDueWon) break;
-        const bar = assetsByCode.get(code)?.alignedBars[dayIndex];
-        if (!bar || pos.qty <= 0) continue;
-        const deficit = isaTaxDueWon - cashWon;
-        const approxNetPerShare = Math.max(1, bar.close * 0.995);
-        const sellQty = Math.min(pos.qty, Math.ceil(deficit / approxNetPerShare));
-        executeSell(code, sellQty, bar.close, bar, 'close_terminal', dayIndex, 'isa_tax_cover');
+    const computeIsaTaxState = (annualNet: number) => {
+      const netAfterLoss = annualNet - isaCarryLossWon;
+      if (netAfterLoss <= 0) {
+        return {
+          nextCarryLoss: -netAfterLoss,
+          exemptionUsed: 0,
+          taxDueWon: 0,
+        };
       }
-      // 추가 매도로 인해 해당 연도 과세 손익이 소폭 변동했을 수 있으므로 재계산
-      const updatedNet = isaAnnualTaxableNetPnl.get(yearKey) ?? 0;
-      isaTaxDueWon = Math.round(Math.max(0, updatedNet - isaExemptionWon) * 0.099);
+      const exemptionUsed = Math.min(isaRemainingExemptionWon, netAfterLoss);
+      const taxableExcess = netAfterLoss - exemptionUsed;
+      return {
+        nextCarryLoss: 0,
+        exemptionUsed,
+        taxDueWon: Math.round(taxableExcess * 0.099),
+      };
+    };
+
+    const initialState = computeIsaTaxState(isaAnnualTaxableNetPnl.get(yearKey) ?? 0);
+    if (initialState.taxDueWon > 0 && cashWon < initialState.taxDueWon) {
+      coverCashDeficitForTax(initialState.taxDueWon, dayIndex, 'isa_tax_cover');
     }
 
-    const actualDeducted = Math.min(cashWon, isaTaxDueWon);
+    const finalState = computeIsaTaxState(isaAnnualTaxableNetPnl.get(yearKey) ?? 0);
+    isaCarryLossWon = finalState.nextCarryLoss;
+    isaRemainingExemptionWon = Math.max(0, isaRemainingExemptionWon - finalState.exemptionUsed);
+
+    if (finalState.taxDueWon <= 0) return;
+    const actualDeducted = Math.min(cashWon, finalState.taxDueWon);
     cashWon -= actualDeducted;
     totalTaxWon += actualDeducted;
+    yearEndSettledTaxByYear.set(
+      yearKey,
+      (yearEndSettledTaxByYear.get(yearKey) ?? 0) + actualDeducted,
+    );
     assertCashNonNegative();
   };
+
+  const settleComprehensiveIncomeTaxIfDue = (yearKey: string, dayIndex: number) => {
+    if (
+      (taxMode !== 'general_comp_26_4' && taxMode !== 'general_comp_38_5') ||
+      compTaxSettledYears.has(yearKey)
+    ) {
+      return;
+    }
+    compTaxSettledYears.add(yearKey);
+    const marginalRate = taxMode === 'general_comp_26_4' ? 0.264 : 0.385;
+    const surtaxRate = marginalRate - 0.154; // 11.0%p 또는 23.1%p 추가 과세
+    const thresholdWon = 20_000_000;
+
+    const calcSurtax = () => {
+      const divIncome = annualPositiveDividendIncome.get(yearKey) ?? 0;
+      const excess = Math.max(0, divIncome - thresholdWon);
+      return Math.round(excess * surtaxRate);
+    };
+
+    let surtaxDueWon = calcSurtax();
+    if (surtaxDueWon <= 0) return;
+
+    if (cashWon < surtaxDueWon) {
+      coverCashDeficitForTax(surtaxDueWon, dayIndex, 'comp_tax_cover');
+      surtaxDueWon = calcSurtax();
+    }
+
+    const actualDeducted = Math.min(cashWon, surtaxDueWon);
+    cashWon -= actualDeducted;
+    totalTaxWon += actualDeducted;
+    yearEndSettledTaxByYear.set(
+      yearKey,
+      (yearEndSettledTaxByYear.get(yearKey) ?? 0) + actualDeducted,
+    );
+    assertCashNonNegative();
+  };
+
+  // 평가 시작 전 구간의 최근 거래 가능 봉을 초기화(상장폐지/흡수합병 정산 안전망)
+  for (let preIdx = 0; preIdx < evalStartIdx; preIdx++) {
+    for (const [code, series] of assetsByCode.entries()) {
+      const b = series.alignedBars[preIdx];
+      if (isTradableDailyBar(b)) {
+        lastSeenTradableBar.set(code, b);
+      }
+    }
+  }
 
   for (let t = evalStartIdx; t <= evalEndIdx; t++) {
     const evalDate = calendarDates[t];
     const prevDate = t >= 1 ? calendarDates[t - 1] : null;
-    const macroSnap = buildPointInTimeMacroSnapshot(macro, evalDate);
+    const decisionDayIdx = Math.max(0, t - signalLagDays);
+    const macroDecisionDate = calendarDates[decisionDayIdx];
+    const macroSnap = buildPointInTimeMacroSnapshot(macro, macroDecisionDate);
+
+    // 0) 합병·상장폐지로 공식 거래가 영구 종료된(`lastBarDate < evalDate`) 보유 종목이 있으면 직전 최종 종가로 마찰·세금 차감 정산
+    for (const [code, pos] of [...positions.entries()]) {
+      const series = assetsByCode.get(code);
+      if (series && series.lastBarDate < evalDate) {
+        const lastBar = lastSeenTradableBar.get(code);
+        if (lastBar) {
+          executeSell(
+            code,
+            pos.qty,
+            lastBar.close,
+            lastBar,
+            'close_terminal',
+            t,
+            'delisting_merger_settlement',
+            evalDate,
+          );
+        }
+      }
+    }
 
     // 1) 장 시작 전 보유 포지션 읽기 전용 스냅샷 생성 (오직 t-1까지의 정보만 반영)
     const holdingsView = new Map<string, HeldPositionView>();
@@ -850,27 +1149,50 @@ export function runPortfolioSimulation(
     const getHistory = (code: string): PointInTimeAssetHistory | null => {
       if (historyCache.has(code)) return historyCache.get(code)!;
       const series = assetsByCode.get(code);
-      const view = series ? new PointInTimeAssetHistory(series, t) : null;
+      const view = series ? new PointInTimeAssetHistory(series, decisionDayIdx) : null;
       historyCache.set(code, view);
       return view;
     };
 
     const plan = decide({
-      dayIndex: t,
-      evalDate,
-      prevDate,
+      dayIndex: decisionDayIdx,
+      evalDate: macroDecisionDate,
+      prevDate: decisionDayIdx >= 1 ? calendarDates[decisionDayIdx - 1] : null,
       macro: macroSnap,
       holdings: holdingsView,
       history: getHistory,
       eligibleCodes,
     });
 
-    // 2) 09:00 KST 시가 명시적 청산 또는 목표 비중 리밸런싱 집행
+    // 2) 09:00 KST 시가 명시적 청산, 전일 ADV 캡 잔여 청산 연속 집행, 또는 목표 비중 리밸런싱 집행
     if (plan.explicitExitAtOpenCodes && plan.explicitExitAtOpenCodes.length > 0) {
       for (const exitCode of plan.explicitExitAtOpenCodes) {
+        if (positions.has(exitCode)) {
+          pendingFullExitCodes.add(exitCode);
+        }
+      }
+    }
+
+    if (plan.openTargetWeights !== null) {
+      for (const [heldCode] of positions.entries()) {
+        const rawW = plan.openTargetWeights[heldCode] ?? 0;
+        if (!Number.isFinite(rawW) || rawW <= 1e-6) {
+          pendingFullExitCodes.add(heldCode);
+        } else {
+          pendingFullExitCodes.delete(heldCode);
+        }
+      }
+    }
+
+    if (pendingFullExitCodes.size > 0) {
+      for (const exitCode of [...pendingFullExitCodes]) {
         const pos = positions.get(exitCode);
+        if (!pos) {
+          pendingFullExitCodes.delete(exitCode);
+          continue;
+        }
         const bar = assetsByCode.get(exitCode)?.alignedBars[t];
-        if (pos && bar) {
+        if (isTradableDailyBar(bar)) {
           executeSell(exitCode, pos.qty, bar.open, bar, 'open', t);
         }
       }
@@ -882,7 +1204,7 @@ export function runPortfolioSimulation(
       let weightSum = 0;
       for (const [code, rawW] of Object.entries(plan.openTargetWeights)) {
         if (!Number.isFinite(rawW) || rawW <= 1e-6) continue;
-        if (!assetsByCode.get(code)?.alignedBars[t]) continue;
+        if (!isTradableDailyBar(assetsByCode.get(code)?.alignedBars[t])) continue;
         cleanWeights.set(code, rawW);
         weightSum += rawW;
       }
@@ -896,7 +1218,11 @@ export function runPortfolioSimulation(
       let openPortfolioEquity = cashWon;
       for (const [code, pos] of positions.entries()) {
         const bar = assetsByCode.get(code)?.alignedBars[t];
-        const markOpen = bar ? bar.open : pos.totalCostBasisWon / Math.max(1, pos.qty);
+        const fallbackClose =
+          bar?.close ??
+          lastSeenTradableBar.get(code)?.close ??
+          pos.totalCostBasisWon / Math.max(1, pos.qty);
+        const markOpen = isTradableDailyBar(bar) ? bar.open : fallbackClose;
         openPortfolioEquity += pos.qty * markOpen;
       }
 
@@ -905,7 +1231,7 @@ export function runPortfolioSimulation(
       // 2-A) 매도(전량 청산 + 비중 축소)를 먼저 실행해 현금을 확보한다
       for (const [code, pos] of [...positions.entries()]) {
         const bar = assetsByCode.get(code)?.alignedBars[t];
-        if (!bar) continue;
+        if (!isTradableDailyBar(bar)) continue;
         const targetW = cleanWeights.get(code) ?? 0;
         if (targetW <= 1e-6) {
           executeSell(code, pos.qty, bar.open, bar, 'open', t);
@@ -927,7 +1253,11 @@ export function runPortfolioSimulation(
       let postSellEquity = cashWon;
       for (const [code, pos] of positions.entries()) {
         const bar = assetsByCode.get(code)?.alignedBars[t];
-        const markOpen = bar ? bar.open : pos.totalCostBasisWon / Math.max(1, pos.qty);
+        const fallbackClose =
+          bar?.close ??
+          lastSeenTradableBar.get(code)?.close ??
+          pos.totalCostBasisWon / Math.max(1, pos.qty);
+        const markOpen = isTradableDailyBar(bar) ? bar.open : fallbackClose;
         postSellEquity += pos.qty * markOpen;
       }
 
@@ -936,7 +1266,7 @@ export function runPortfolioSimulation(
 
       for (const [code, targetW] of cleanWeights.entries()) {
         const bar = assetsByCode.get(code)?.alignedBars[t];
-        if (!bar) continue;
+        if (!isTradableDailyBar(bar)) continue;
         const pos = positions.get(code);
         const currentVal = pos ? pos.qty * bar.open : 0;
         const currentW = postSellEquity > 0 ? currentVal / postSellEquity : 0;
@@ -985,7 +1315,7 @@ export function runPortfolioSimulation(
         const series = assetsByCode.get(slot.code);
         const todayBar = series?.alignedBars[t];
         const prevBar = t >= 1 ? series?.alignedBars[t - 1] : null;
-        if (!todayBar || !prevBar) continue;
+        if (!isTradableDailyBar(todayBar) || !isTradableDailyBar(prevBar)) continue;
         const prevRange = prevBar.high - prevBar.low;
         if (prevRange <= 0) continue;
 
@@ -994,8 +1324,11 @@ export function runPortfolioSimulation(
         );
         if (reservedSlotBudgetWon <= 0) continue;
 
+        const instrumentKind = series?.spec.instrumentKind ?? 'etf';
         const rawTrigger = Math.max(todayBar.open, todayBar.open + slot.k * prevRange);
-        const triggerPrice = adverseEtfTickRounding ? applyEtfTickCeil(rawTrigger) : rawTrigger;
+        const triggerPrice = adverseEtfTickRounding
+          ? applyKrxTickCeil(rawTrigger, instrumentKind)
+          : rawTrigger;
 
         // 당일 고가가 돌파 기준가 이상일 때만 해당 슬롯의 고정 예산 범위 안에서 체결
         if (todayBar.high >= triggerPrice) {
@@ -1014,11 +1347,18 @@ export function runPortfolioSimulation(
       }
     }
 
+    for (const [code, series] of assetsByCode.entries()) {
+      const b = series.alignedBars[t];
+      if (isTradableDailyBar(b)) {
+        lastSeenTradableBar.set(code, b);
+      }
+    }
+
     // 4) 당일 종가 청산 예약 포지션(`exitAtSameDayClose`) 처리
     for (const [code, pos] of [...positions.entries()]) {
       if (!pos.exitAtSameDayClose) continue;
       const bar = assetsByCode.get(code)?.alignedBars[t];
-      if (bar) {
+      if (isTradableDailyBar(bar)) {
         executeSell(code, pos.qty, bar.close, bar, 'close_terminal', t, 'same_day_close');
       }
     }
@@ -1027,27 +1367,39 @@ export function runPortfolioSimulation(
     const isLastEvalDay = t === evalEndIdx;
     if (isLastEvalDay && liquidateAtEnd && positions.size > 0) {
       for (const [code, pos] of [...positions.entries()]) {
-        const bar = assetsByCode.get(code)?.alignedBars[t];
-        if (bar) {
-          executeSell(code, pos.qty, bar.close, bar, 'close_terminal', t, 'eval_end_liquidation');
+        const bar =
+          assetsByCode.get(code)?.alignedBars[t] ?? lastSeenTradableBar.get(code) ?? null;
+        if (bar && bar.close > 0) {
+          executeSell(
+            code,
+            pos.qty,
+            bar.close,
+            bar,
+            'close_terminal',
+            t,
+            'eval_end_liquidation',
+            evalDate,
+          );
         }
       }
     }
 
-    // 6) 연말(또는 평가 종료일) 도달 시 ISA 연간 손익통산 9.9% 분리과세 정산
+    // 6) 연말(또는 평가 종료일) 도달 시 ISA(계좌 전체 단 1회 200만 원 비과세 + 9.9%) 또는 금융소득종합과세(26.4% / 38.5%) 정산
     const currentYear = evalDate.slice(0, 4);
     const nextEvalYear = t + 1 <= evalEndIdx ? calendarDates[t + 1].slice(0, 4) : null;
     if (nextEvalYear !== currentYear) {
-      settleIsaYearTaxIfDue(currentYear, t, evalDate);
+      settleIsaYearTaxIfDue(currentYear, t);
+      settleComprehensiveIncomeTaxIfDue(currentYear, t);
     }
 
     // 7) 장 마감 종가 기준 보유 포지션 고점 갱신 및 일별 총자산·낙폭 기록
     let marketValueWon = 0;
     for (const [code, pos] of positions.entries()) {
       const bar = assetsByCode.get(code)?.alignedBars[t];
-      if (bar) {
-        pos.highestCloseSinceEntry = Math.max(pos.highestCloseSinceEntry, bar.close);
-        marketValueWon += pos.qty * bar.close;
+      const markClose = bar?.close ?? lastSeenTradableBar.get(code)?.close ?? 0;
+      if (markClose > 0) {
+        pos.highestCloseSinceEntry = Math.max(pos.highestCloseSinceEntry, markClose);
+        marketValueWon += pos.qty * markClose;
       } else {
         marketValueWon += pos.totalCostBasisWon;
       }
@@ -1069,6 +1421,11 @@ export function runPortfolioSimulation(
     });
   }
 
+  const annualTaxableDividendIncomeObj: Record<string, number> = {};
+  for (const [y, val] of annualPositiveDividendIncome.entries()) {
+    annualTaxableDividendIncomeObj[y] = val;
+  }
+
   return summarizeSimulationResult({
     strategy,
     evalFrom: calendarDates[evalStartIdx],
@@ -1079,9 +1436,13 @@ export function runPortfolioSimulation(
     roundTrips,
     maxDrawdownPct,
     totalFeeWon,
+    totalSellTransactionTaxWon,
     totalSlippageWon,
     totalTaxWon,
+    yearEndSettledTaxByYear,
+    annualTaxableDividendIncomeWon: annualTaxableDividendIncomeObj,
     cashFloorViolations,
+    advCapTrimmedOrBlockedOrderCount,
   });
 }
 
@@ -1138,6 +1499,7 @@ function summarizeRoundTrips(rts: readonly CompletedRoundTripStat[]): {
 function buildCapacityAudit(
   initialCapitalWon: number,
   trades: readonly ExecutedTradeRecord[],
+  advCapTrimmedOrBlockedOrderCount: number,
 ): CapacityAuditSummary {
   if (trades.length === 0) {
     return {
@@ -1147,6 +1509,9 @@ function buildCapacityAudit(
       p99ParticipationPct: 0,
       medianParticipationPct: 0,
       exceeds1PctFillCount: 0,
+      maxExAnte20dAdvPct: 0,
+      exceeds1PctExAnte20dAdvCount: 0,
+      advCapTrimmedOrBlockedOrderCount,
       worstFill: null,
     };
   }
@@ -1156,9 +1521,19 @@ function buildCapacityAudit(
   const midIdx = Math.floor(parts.length / 2);
   let worst: ExecutedTradeRecord = trades[0];
   let exceeds1PctFillCount = 0;
+  let maxExAnte20dAdvPct = 0;
+  let exceeds1PctExAnte20dAdvCount = 0;
+
   for (const t of trades) {
-    if (t.participationPct > 1.0) exceeds1PctFillCount += 1;
+    if (t.participationPct > 1.0 + 1e-9) exceeds1PctFillCount += 1;
     if (t.participationPct > worst.participationPct) worst = t;
+    // 자발적 시장 주문(open / intraday_stop) 기준 사전 20일 중앙값 거래대금 비중 점검
+    if (t.executionTiming !== 'close_terminal') {
+      maxExAnte20dAdvPct = Math.max(maxExAnte20dAdvPct, t.exAnte20dAdvParticipationPct);
+      if (t.exAnte20dAdvParticipationPct > 1.0 + 1e-9) {
+        exceeds1PctExAnte20dAdvCount += 1;
+      }
+    }
   }
   return {
     initialCapitalWon,
@@ -1167,12 +1542,17 @@ function buildCapacityAudit(
     p99ParticipationPct: parts[p99Idx],
     medianParticipationPct: parts[midIdx],
     exceeds1PctFillCount,
+    maxExAnte20dAdvPct,
+    exceeds1PctExAnte20dAdvCount,
+    advCapTrimmedOrBlockedOrderCount,
     worstFill: {
       date: worst.date,
       code: worst.code,
       grossNotionalWon: worst.grossNotionalWon,
       dailyTradingValueWon: worst.dailyTradingValueWon,
       participationPct: worst.participationPct,
+      exAnte20dMedianAdvWon: worst.exAnte20dMedianAdvWon,
+      exAnte20dAdvParticipationPct: worst.exAnte20dAdvParticipationPct,
     },
   };
 }
@@ -1187,9 +1567,13 @@ function summarizeSimulationResult(params: {
   roundTrips: readonly CompletedRoundTripStat[];
   maxDrawdownPct: number;
   totalFeeWon: number;
+  totalSellTransactionTaxWon: number;
   totalSlippageWon: number;
   totalTaxWon: number;
+  yearEndSettledTaxByYear: ReadonlyMap<string, number>;
+  annualTaxableDividendIncomeWon: Readonly<Record<string, number>>;
   cashFloorViolations: number;
+  advCapTrimmedOrBlockedOrderCount: number;
 }): PortfolioSimulationResult {
   const {
     strategy,
@@ -1201,9 +1585,13 @@ function summarizeSimulationResult(params: {
     roundTrips,
     maxDrawdownPct,
     totalFeeWon,
+    totalSellTransactionTaxWon,
     totalSlippageWon,
     totalTaxWon,
+    yearEndSettledTaxByYear,
+    annualTaxableDividendIncomeWon,
     cashFloorViolations,
+    advCapTrimmedOrBlockedOrderCount,
   } = params;
 
   const startEquityWon = costAndTax.initialCapitalWon;
@@ -1283,7 +1671,9 @@ function summarizeSimulationResult(params: {
       profitFactor: yRtStats.profitFactor,
       totalFeeWon: yTrades.reduce((s, tr) => s + tr.feeWon, 0),
       totalSlippageWon: yTrades.reduce((s, tr) => s + tr.slippageWon, 0),
-      totalTaxWon: yTrades.reduce((s, tr) => s + tr.taxWithheldWon, 0),
+      totalTaxWon:
+        yTrades.reduce((s, tr) => s + tr.taxWithheldWon, 0) +
+        (yearEndSettledTaxByYear.get(yStr) ?? 0),
     };
     yearStartEq = yEndEq;
   }
@@ -1342,10 +1732,16 @@ function summarizeSimulationResult(params: {
     payoffRatio: rtStats.payoffRatio,
     profitFactor: rtStats.profitFactor,
     totalFeeWon,
+    totalSellTransactionTaxWon,
     totalSlippageWon,
     totalTaxWon,
+    annualTaxableDividendIncomeWon,
     cashFloorViolations,
-    capacityAudit: buildCapacityAudit(startEquityWon, trades),
+    capacityAudit: buildCapacityAudit(
+      startEquityWon,
+      trades,
+      advCapTrimmedOrBlockedOrderCount,
+    ),
     equityCurve,
     trades,
   };
