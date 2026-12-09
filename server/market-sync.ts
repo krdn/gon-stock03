@@ -39,7 +39,21 @@ export class MarketDataSync {
     private kis: KisClient,
     private market: MarketData,
     private scanning: () => boolean,
+    private onPostSync?: (ctx: {
+      runId: string;
+      targetDate: string;
+      trigger: 'manual' | 'post_close';
+    }) => Promise<void> | void,
   ) {}
+  setPostSyncHook(
+    hook: (ctx: {
+      runId: string;
+      targetDate: string;
+      trigger: 'manual' | 'post_close';
+    }) => Promise<void> | void,
+  ): void {
+    this.onPostSync = hook;
+  }
   private canWriteStore(): boolean {
     return !this.closed && this.store.isOpen;
   }
@@ -253,5 +267,16 @@ export class MarketDataSync {
     if (!this.canWriteStore()) return;
     run.status = run.failedSymbols ? (run.succeededSymbols ? 'partial' : 'failed') : 'succeeded';
     if (!run.calendarVerified) run.reasonCode = 'CALENDAR_UNVERIFIED';
+    if (this.onPostSync && this.canWriteStore()) {
+      try {
+        await this.onPostSync({
+          runId: run.runId,
+          targetDate: run.targetDate,
+          trigger: run.trigger,
+        });
+      } catch {
+        // 비치명적 후속 연계: ETF PDF 수집 예외가 일봉 동기화(SyncRun) 결과를 실패시키지 않는다.
+      }
+    }
   }
 }

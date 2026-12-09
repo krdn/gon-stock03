@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { atr, averageVolume, rollingHighest, rollingLowest } from '../../shared/indicators.ts';
+import { verifyEtfBasketInvariants } from '../../shared/etf-pdf.ts';
+import { resolveEtfBasketThreeTier } from '../etf-pdf-sync.ts';
 import { addDays, type MasterInstrument, type StoredBar } from '../../shared/market-data.ts';
 import type { ConnectionState, State } from '../../shared/model.ts';
 import { matchesDisclosureItem, type MorningItem, type MorningReport } from '../../shared/morning.ts';
@@ -639,9 +641,21 @@ export function mergeHoldingsForReclamp(
   return merged;
 }
 
+function readOptionalWeightLookup(
+  lookup: ReadonlyMap<string, number> | Readonly<Record<string, number>> | undefined,
+  code: string,
+): number | undefined {
+  if (!lookup) return undefined;
+  if (lookup instanceof Map) {
+    return (lookup as ReadonlyMap<string, number>).get(code);
+  }
+  const rec = lookup as Readonly<Record<string, number>>;
+  return Object.prototype.hasOwnProperty.call(rec, code) ? rec[code] : undefined;
+}
+
 /**
- * 지정 ETF 종목에 대해 신뢰할 수 있는 구성비 바스켓(1개 이상, 모든 비중 유한 (0,1], 합계 0.995~1.005)이
- * 존재하는지 검증한다(M2 Fail-Closed).
+ * 지정 ETF 종목에 대해 단일 공유 불변식 검증기(`verifyEtfBasketInvariants`)를 통과하는
+ * 신뢰 바스켓(`equity` + `cash` + `non_equity`)이 존재하는지 검증한다(M2 · #415 Fail-Closed).
  */
 export function hasTrustedEtfBasket(
   etfBaskets:
@@ -649,30 +663,25 @@ export function hasTrustedEtfBasket(
     | Readonly<Record<string, Readonly<Record<string, number>>>>
     | undefined,
   code: string,
+  etfCashWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  etfNonEquityWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
 ): boolean {
   if (!etfBaskets) return false;
-  let entries: [string, number][];
+  let constituents: ReadonlyMap<string, number> | Readonly<Record<string, number>> | undefined;
   if (etfBaskets instanceof Map) {
-    const m = (etfBaskets as ReadonlyMap<string, ReadonlyMap<string, number>>).get(code);
-    if (!m || m.size === 0) return false;
-    entries = [...m.entries()];
+    constituents = (etfBaskets as ReadonlyMap<string, ReadonlyMap<string, number>>).get(code);
   } else {
     const rec = etfBaskets as Readonly<Record<string, Readonly<Record<string, number>>>>;
-    if (!Object.prototype.hasOwnProperty.call(rec, code)) return false;
-    const basket = rec[code];
-    if (!basket || typeof basket !== 'object') return false;
-    entries = Object.entries(basket);
+    constituents = Object.prototype.hasOwnProperty.call(rec, code) ? rec[code] : undefined;
   }
-  if (entries.length === 0) return false;
-  let sum = 0;
-  for (const [compCode, weight] of entries) {
-    if (!/^[0-9A-Z]{6}$/.test(compCode)) return false;
-    if (typeof weight !== 'number' || !Number.isFinite(weight) || weight <= 0 || weight > 1) {
-      return false;
-    }
-    sum += weight;
-  }
-  return sum >= ETF_WEIGHT_SUM_MIN && sum <= ETF_WEIGHT_SUM_MAX;
+  if (!constituents || typeof constituents !== 'object') return false;
+  const cashWeight = readOptionalWeightLookup(etfCashWeights, code);
+  const nonEquityWeight = readOptionalWeightLookup(etfNonEquityWeights, code);
+  return verifyEtfBasketInvariants({
+    constituents,
+    cashWeight,
+    nonEquityWeight,
+  }).ok;
 }
 
 export interface SignalBookAllocationInput {
@@ -687,6 +696,8 @@ export interface SignalBookAllocationInput {
   etfBaskets:
     | ReadonlyMap<string, ReadonlyMap<string, number>>
     | Readonly<Record<string, Readonly<Record<string, number>>>>;
+  etfCashWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  etfNonEquityWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
   unvaluedHeldEtf: boolean;
   resolveSector: (code: string) => string | undefined;
   totalEquity: number | null;
@@ -909,6 +920,8 @@ function summarizeHoldingsExposure(params: {
   etfBaskets:
     | ReadonlyMap<string, ReadonlyMap<string, number>>
     | Readonly<Record<string, Readonly<Record<string, number>>>>;
+  etfCashWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  etfNonEquityWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
   unvaluedHeldEtf: boolean;
   effectiveBalanceConfirmed: boolean;
   componentsOf: (code: string) => [string, number][];
@@ -935,7 +948,15 @@ function summarizeHoldingsExposure(params: {
       continue;
     }
     const heldValue = Math.max(0, h.value);
-    if (h.kind === 'etf' && !hasTrustedEtfBasket(params.etfBaskets, h.code)) {
+    if (
+      h.kind === 'etf' &&
+      !hasTrustedEtfBasket(
+        params.etfBaskets,
+        h.code,
+        params.etfCashWeights,
+        params.etfNonEquityWeights,
+      )
+    ) {
       // #401-2: 평가액 V_e > 0이 확정된 보유 미확인 ETF는 임의 단일 종목·섹터 100% 집중 최악 상한으로 합산한다.
       unknownHeldEtfExposure += heldValue;
       continue;
@@ -950,6 +971,13 @@ function summarizeHoldingsExposure(params: {
         sectorExposure.set(sec, (sectorExposure.get(sec) ?? 0) + added);
       } else {
         unclassifiedSectorExposure += added;
+      }
+    }
+    if (h.kind === 'etf') {
+      const heldNonEquity = readOptionalWeightLookup(params.etfNonEquityWeights, h.code) ?? 0;
+      if (heldNonEquity > 0) {
+        // #415: 비주식 잔여 비중(<= 0.005)은 절대 노출 0으로 숨기지 않고 최악 상한(100% 중첩)에 합산한다.
+        unknownHeldEtfExposure += heldValue * heldNonEquity;
       }
     }
   }
@@ -974,6 +1002,8 @@ function computeCandidateWorstCaseExposureRoom(params: {
   etfBaskets:
     | ReadonlyMap<string, ReadonlyMap<string, number>>
     | Readonly<Record<string, Readonly<Record<string, number>>>>;
+  etfCashWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  etfNonEquityWeights?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
   componentsOf: (code: string) => [string, number][];
   resolveSector: (code: string) => string | undefined;
 }): {
@@ -981,21 +1011,35 @@ function computeCandidateWorstCaseExposureRoom(params: {
   weights: [string, number][];
   sectorWeights: Map<string, number>;
   unclassifiedWeight: number;
+  candNonEquityWeight: number;
 } {
   // 불변식 2: 구성비 미확인 ETF 자체에 대한 신규 매수 후보는 항상 노출 여유 0원으로 차단
-  if (params.cand.kind === 'etf' && !hasTrustedEtfBasket(params.etfBaskets, params.cand.code)) {
+  if (
+    params.cand.kind === 'etf' &&
+    !hasTrustedEtfBasket(
+      params.etfBaskets,
+      params.cand.code,
+      params.etfCashWeights,
+      params.etfNonEquityWeights,
+    )
+  ) {
     return {
       room: 0,
       weights: [],
       sectorWeights: new Map<string, number>(),
       unclassifiedWeight: 0,
+      candNonEquityWeight: 0,
     };
   }
 
+  const candNonEquityWeight =
+    params.cand.kind === 'etf'
+      ? Math.max(0, readOptionalWeightLookup(params.etfNonEquityWeights, params.cand.code) ?? 0)
+      : 0;
   const effectiveCap = Math.max(0, params.effectiveMaxPosition - params.unknownHeldEtfExposure);
   const weights = params.componentsOf(params.cand.code);
   const sectorWeights = new Map<string, number>();
-  let unclassifiedWeight = 0;
+  let unclassifiedWeight = candNonEquityWeight;
 
   for (const [compCode, weight] of weights) {
     if (weight <= 0) continue;
@@ -1011,7 +1055,7 @@ function computeCandidateWorstCaseExposureRoom(params: {
   }
 
   if (effectiveCap <= 0) {
-    return { room: 0, weights, sectorWeights, unclassifiedWeight };
+    return { room: 0, weights, sectorWeights, unclassifiedWeight, candNonEquityWeight };
   }
 
   let constituentRoom = params.effectiveMaxPosition;
@@ -1020,7 +1064,21 @@ function computeCandidateWorstCaseExposureRoom(params: {
     const rem = effectiveCap - (params.constituentExposure.get(compCode) ?? 0);
     constituentRoom = Math.min(
       constituentRoom,
-      safeWeightedRoom(rem, weight, params.effectiveMaxPosition),
+      safeWeightedRoom(rem, weight + candNonEquityWeight, params.effectiveMaxPosition),
+    );
+  }
+  if (candNonEquityWeight > 0) {
+    let maxExistingConstituentExposure = 0;
+    for (const exp of params.constituentExposure.values()) {
+      if (exp > maxExistingConstituentExposure) maxExistingConstituentExposure = exp;
+    }
+    constituentRoom = Math.min(
+      constituentRoom,
+      safeWeightedRoom(
+        effectiveCap - maxExistingConstituentExposure,
+        candNonEquityWeight,
+        params.effectiveMaxPosition,
+      ),
     );
   }
 
@@ -1053,6 +1111,7 @@ function computeCandidateWorstCaseExposureRoom(params: {
     weights,
     sectorWeights,
     unclassifiedWeight,
+    candNonEquityWeight,
   };
 }
 
@@ -1093,6 +1152,8 @@ export function allocateSignalBookBudgets(
   const exposureState = summarizeHoldingsExposure({
     holdings: input.holdings,
     etfBaskets: input.etfBaskets,
+    etfCashWeights: input.etfCashWeights,
+    etfNonEquityWeights: input.etfNonEquityWeights,
     unvaluedHeldEtf: input.unvaluedHeldEtf,
     effectiveBalanceConfirmed,
     componentsOf,
@@ -1102,9 +1163,8 @@ export function allocateSignalBookBudgets(
     return input.candidates.map(() => ({ exposureRoom: 0, allocatedBudget: 0 }));
   }
 
-  const { constituentExposure, sectorExposure, slotExemptCodes, unknownHeldEtfExposure } =
-    exposureState;
-  let { unclassifiedSectorExposure } = exposureState;
+  const { constituentExposure, sectorExposure, slotExemptCodes } = exposureState;
+  let { unclassifiedSectorExposure, unknownHeldEtfExposure } = exposureState;
 
   // Fail-Closed (m3 · R3-4 · R3-6):
   // - totalEquity / availableCash를 각각 독립 검증해 한쪽이 null이어도 다른 쪽의 비유한·음수·0 값을 놓치지 않는다.
@@ -1140,7 +1200,7 @@ export function allocateSignalBookBudgets(
       Boolean(input.downwardOnly) ||
       (Boolean(input.capByOriginalBudget) && cand.originalAllocatedBudget === undefined);
 
-    const { room, weights, sectorWeights, unclassifiedWeight } =
+    const { room, weights, sectorWeights, unclassifiedWeight, candNonEquityWeight } =
       computeCandidateWorstCaseExposureRoom({
         cand,
         effectiveMaxPosition,
@@ -1149,6 +1209,8 @@ export function allocateSignalBookBudgets(
         sectorExposure,
         unclassifiedSectorExposure,
         etfBaskets: input.etfBaskets,
+        etfCashWeights: input.etfCashWeights,
+        etfNonEquityWeights: input.etfNonEquityWeights,
         componentsOf,
         resolveSector: input.resolveSector,
       });
@@ -1198,8 +1260,11 @@ export function allocateSignalBookBudgets(
         if (weight <= 0) continue;
         sectorExposure.set(sec, (sectorExposure.get(sec) ?? 0) + budget * weight);
       }
-      if (unclassifiedWeight > 0) {
-        unclassifiedSectorExposure += budget * unclassifiedWeight;
+      if (unclassifiedWeight > candNonEquityWeight) {
+        unclassifiedSectorExposure += budget * (unclassifiedWeight - candNonEquityWeight);
+      }
+      if (candNonEquityWeight > 0) {
+        unknownHeldEtfExposure += budget * candNonEquityWeight;
       }
     }
   }
@@ -1275,6 +1340,8 @@ export function reclampSignalBook(
     cautiousMacro: book.cautiousMacro,
     holdings: normalizedHoldings,
     etfBaskets: book.etfBaskets ?? {},
+    etfCashWeights: book.etfCashWeights,
+    etfNonEquityWeights: book.etfNonEquityWeights,
     unvaluedHeldEtf: effectiveUnvaluedHeldEtf,
     resolveSector,
     totalEquity: options.totalEquity,
@@ -1426,8 +1493,10 @@ export async function buildAutopilotSignalBook(
     );
   }
 
-  // ETF 구성종목 비중 확인(노출도 합산 및 미확인 ETF 매수 거부용)
+  // ETF 구성종목 비중 확인(SQLite 신선 verified 스냅샷 우선 → kis.etfWeights 폴백 → Fail-Closed)
   const etfBaskets = new Map<string, Map<string, number>>();
+  const etfCashWeights = new Map<string, number>();
+  const etfNonEquityWeights = new Map<string, number>();
   const unverifiedEtfs = new Set<string>();
   const resolveKind = (code: string): 'stock' | 'etf' => {
     const m = masterMap.get(code);
@@ -1448,17 +1517,26 @@ export async function buildAutopilotSignalBook(
   const etfFailureReasons = new Map<string, string>();
   for (const code of [...sourceTags.keys()].sort((a, b) => a.localeCompare(b))) {
     if (resolveKind(code) !== 'etf') continue;
-    try {
-      const weights = await kis.etfWeights(code);
-      if (hasTrustedEtfBasket(new Map([[code, weights]]), code)) {
-        etfBaskets.set(code, weights);
-      } else {
-        unverifiedEtfs.add(code);
-        etfFailureReasons.set(code, summarizeUntrustedEtfBasket(weights));
+    const resolved = await resolveEtfBasketThreeTier({
+      store,
+      kis,
+      etfCode: code,
+      refDay: day,
+      nowMs,
+      masterInstruments: masterMap,
+    });
+    if (resolved.ok) {
+      etfBaskets.set(code, resolved.weights);
+      etfCashWeights.set(code, resolved.cashWeight);
+      if (resolved.nonEquityWeight > 0) {
+        etfNonEquityWeights.set(code, resolved.nonEquityWeight);
       }
-    } catch (err) {
+    } else if (resolved.origin === 'kis_untrusted') {
       unverifiedEtfs.add(code);
-      etfFailureReasons.set(code, summarizeEtfWeightsFailure(err));
+      etfFailureReasons.set(code, summarizeUntrustedEtfBasket(resolved.untrustedWeights));
+    } else {
+      unverifiedEtfs.add(code);
+      etfFailureReasons.set(code, summarizeEtfWeightsFailure(resolved.kisError));
     }
   }
 
@@ -1490,7 +1568,10 @@ export async function buildAutopilotSignalBook(
         hasUnvaluedHeldStock = true;
         unvaluedHeldStockCodes.push(h.code);
       }
-    } else if (kind === 'etf' && !hasTrustedEtfBasket(etfBaskets, h.code)) {
+    } else if (
+      kind === 'etf' &&
+      !hasTrustedEtfBasket(etfBaskets, h.code, etfCashWeights, etfNonEquityWeights)
+    ) {
       valuedUnverifiedHeldEtfs.push({
         code: h.code,
         value,
@@ -1510,6 +1591,8 @@ export async function buildAutopilotSignalBook(
   const initialExposureState = summarizeHoldingsExposure({
     holdings: allocationHoldings,
     etfBaskets,
+    etfCashWeights,
+    etfNonEquityWeights,
     unvaluedHeldEtf,
     effectiveBalanceConfirmed: balanceConfirmed,
     componentsOf: buildComponentsOf,
@@ -1664,6 +1747,8 @@ export async function buildAutopilotSignalBook(
             sectorExposure: initialExposureState.sectorExposure,
             unclassifiedSectorExposure: initialExposureState.unclassifiedSectorExposure,
             etfBaskets,
+            etfCashWeights,
+            etfNonEquityWeights,
             componentsOf: buildComponentsOf,
             resolveSector,
           }).room <= 0);
@@ -1771,6 +1856,8 @@ export async function buildAutopilotSignalBook(
     cautiousMacro,
     holdings: allocationHoldings,
     etfBaskets,
+    etfCashWeights,
+    etfNonEquityWeights,
     unvaluedHeldEtf,
     resolveSector,
     totalEquity,
@@ -1786,6 +1873,8 @@ export async function buildAutopilotSignalBook(
   }
 
   const serializedEtfBaskets: Record<string, Record<string, number>> = {};
+  const serializedEtfCashWeights: Record<string, number> = {};
+  const serializedEtfNonEquityWeights: Record<string, number> = {};
   for (const etfCode of [...etfBaskets.keys()].sort((a, b) => a.localeCompare(b))) {
     const weightsMap = etfBaskets.get(etfCode)!;
     const weightsObj: Record<string, number> = {};
@@ -1796,6 +1885,14 @@ export async function buildAutopilotSignalBook(
       }
     }
     serializedEtfBaskets[etfCode] = weightsObj;
+    const cashW = etfCashWeights.get(etfCode);
+    if (typeof cashW === 'number' && Number.isFinite(cashW) && cashW >= 0 && cashW <= 0.2) {
+      serializedEtfCashWeights[etfCode] = cashW;
+    }
+    const neW = etfNonEquityWeights.get(etfCode);
+    if (typeof neW === 'number' && Number.isFinite(neW) && neW > 0 && neW <= 0.005) {
+      serializedEtfNonEquityWeights[etfCode] = neW;
+    }
   }
 
   const serializedConstituentSectors: Record<string, string> = {};
@@ -1883,6 +1980,12 @@ export async function buildAutopilotSignalBook(
     candidates: rawCandidates,
     warnings,
     etfBaskets: serializedEtfBaskets,
+    ...(Object.keys(serializedEtfCashWeights).length > 0
+      ? { etfCashWeights: serializedEtfCashWeights }
+      : {}),
+    ...(Object.keys(serializedEtfNonEquityWeights).length > 0
+      ? { etfNonEquityWeights: serializedEtfNonEquityWeights }
+      : {}),
     unvaluedHeldEtf,
     constituentSectors: serializedConstituentSectors,
   };
