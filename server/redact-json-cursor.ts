@@ -1,15 +1,16 @@
 /**
  * JSON 직렬화 깊이·구조 컨테이너 중첩 단방향 O(N) 커서 (`server/redact-json-cursor.ts`).
  *
- * `server/redact.ts`의 선형 인증 스캐너가 평문(`0`), 단일 JSON 문자열(`1`), 이중 직렬화 JSON 문자열(`2`)을
- * 역추적 없이 구분할 수 있도록 상태 머신을 독립 모듈로 제공한다(순환 의존 0).
+ * `server/redact.ts`의 선형 스캐너가 평문(`0`), 단일 JSON 문자열(`1`), 이중 직렬화 JSON 문자열(`2`)까지
+ * 최대 구조 추적 깊이 `2`(`d0`~`d2`)를 역추적 없이 구분할 수 있도록 상태 머신을 독립 모듈로 제공한다(순환 의존 0).
+ * (`d3` 이상의 다중 직렬화 인용 이스케이프 `\\\"`, `\\\\\\\"` 등은 `server/redact.ts`의 백슬래시 깊이 스캐너가 직접 처리한다.)
  */
 
 /**
- * JSON 문자열 직렬화(이스케이프) 깊이.
+ * JSON 문자열 직렬화(이스케이프) 깊이 (구조 추적 상한: 최대 `2`, 즉 `d0`~`d2`).
  * - `0`: 평문 원문(JSON 문자열 외부)
  * - `1`: 1회 `JSON.stringify`된 JSON 문자열 리터럴 내부(compact·pretty-print 멀티라인 객체/배열의 키·값, 루트 JSON 문자열 모두 포함)
- * - `2`: 2회 `JSON.stringify`된 이중 직렬화 JSON 문자열 내부(예: `JSON.stringify(JSON.stringify(...))`, `{ wrapped: JSON.stringify(...) }`)
+ * - `2`: 2회 이상 `JSON.stringify`된 이중(및 다중) 직렬화 JSON 문자열 내부(구조 컨테이너 추적 최대 깊이 `2`)
  *
  * 참고: 객체/배열의 구조적 중첩 깊이(`{`/`[` 중첩 수)는 직렬화 깊이와 별개로 `JsonDepthCursor.containerDepth`에서 추적한다.
  * 중첩된 단일 직렬화 JSON(`{ "a": { "msg": "..." } }`)의 문자열 값은 컨테이너 중첩 깊이가 `2`이지만
@@ -199,7 +200,7 @@ function isValidRootJsonStringAt(text: string, openQuotePos: number): boolean {
   return false;
 }
 
-function isAfterEqualsClosingBoundary(text: string, afterClosePos: number): boolean {
+function isInlineSerializedJsonClosingBoundary(text: string, afterClosePos: number): boolean {
   if (afterClosePos >= text.length) return true;
   const tail = text.charCodeAt(afterClosePos);
   return (
@@ -216,14 +217,15 @@ function isAfterEqualsClosingBoundary(text: string, afterClosePos: number): bool
 }
 
 /**
- * 평문 `key="{\"...\"}"`처럼 `=` 직후에 직렬화 JSON 문자열이 시작하는지
- * 선두 구조 토큰과 첫 비이스케이프 닫는 `"` 직전·직후 경계까지 단방향으로 검증한다(#371 R4 Minor 1).
+ * 평문 루트 문맥에서 인라인 구분자(`=`, 공백, `\t`, `:`, `,`, `;`, `(`) 직후의 여는 `"`(`openQuotePos`)가
+ * 유효한 인라인 직렬화 JSON 문자열(`"{\"...\"}"`, `"[...]"`, `"\"...\""`)인지
+ * 선두 구조 토큰과 첫 비이스케이프 닫는 `"` 직전·직후 경계까지 단방향으로 검증한다(#371 R4 Minor 1 · #405 [#391 n1]).
  *
- * - `a="[] Authorization: ..."` / `a="{} ..."` / `a="[{ ..."`처럼 JSON 시작 문자 뒤에 평문이 이어진 비-JSON 인용값을 거부한다.
+ * - `a="[] Authorization: ..."` / `payload: "{} ..."` / `log("[{ ...")`처럼 JSON 시작 문자 뒤에 평문이 이어진 비-JSON 인용값을 거부한다.
  * - 호출 가능한 여는 `"`는 모두 비이스케이프 `"`이고 첫 비이스케이프 닫는 `"`에서 즉시 정지하므로
  *   스캔 구간끼리 겹치지 않아 행당·전체 누적 비용 모두 엄격히 O(N)을 유지한다.
  */
-function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolean {
+function isInlineSerializedJsonStringAt(text: string, openQuotePos: number): boolean {
   const len = text.length;
   if (openQuotePos + 2 >= len) return false;
   const c1 = text.charCodeAt(openQuotePos + 1);
@@ -234,7 +236,7 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
       const closePos = skipL2StructWs(text, openQuotePos + 3);
       if (closePos >= len) return true;
       if (text.charCodeAt(closePos) !== 34 /* '"' */) return false;
-      return isAfterEqualsClosingBoundary(text, closePos + 1);
+      return isInlineSerializedJsonClosingBoundary(text, closePos + 1);
     }
     const firstTok = skipL2StructWs(text, openQuotePos + 2);
     if (firstTok < len && !isValidL2KeyStartAt(text, firstTok) && text.charCodeAt(firstTok) !== 125 /* '}' */) {
@@ -253,7 +255,7 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
       const closePos = skipL2StructWs(text, openQuotePos + 3);
       if (closePos >= len) return true;
       if (text.charCodeAt(closePos) !== 34 /* '"' */) return false;
-      return isAfterEqualsClosingBoundary(text, closePos + 1);
+      return isInlineSerializedJsonClosingBoundary(text, closePos + 1);
     }
     if (c2 === 123 /* '{' */) {
       const innerTok = skipL2StructWs(text, openQuotePos + 3);
@@ -298,7 +300,7 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
     if (ch === 34 /* '"' */) {
       if (c1 === 123 /* '{' */ && lastNonWs !== 125 /* '}' */) return false;
       if (c1 === 91 /* '[' */ && lastNonWs !== 93 /* ']' */) return false;
-      return isAfterEqualsClosingBoundary(text, i + 1);
+      return isInlineSerializedJsonClosingBoundary(text, i + 1);
     }
     if (ch !== 32 /* ' ' */ && ch !== 9 /* '\t' */) {
       lastNonWs = ch;
@@ -565,11 +567,11 @@ function isValidL2ContainerJsonStringAt(
 }
 
 /**
- * 입력 문자열을 단방향 O(N)으로 따라가며 각 앵커 시작 위치의 JSON 직렬화 깊이(`JsonDepth`: 0=원문, 1=JSON, 2=이중 JSON)와
- * 구조적 컨테이너 중첩(`{`/`[`)을 추적한다(R8-M3·#371).
+ * 입력 문자열을 단방향 O(N)으로 따라가며 각 앵커 시작 위치의 JSON 직렬화 깊이(`JsonDepth`: 0=원문, 1=JSON, 2=이중 JSON;
+ * 구조 추적 최대 깊이 `2` (`d0`~`d2`))와 구조적 컨테이너 중첩(`{`/`[`)을 추적한다(R8-M3·#371·#404).
  *
  * - compact JSON 객체/배열, pretty-printed 멀티라인 JSON(LF/CRLF·중첩 `{`/`[`), 루트 JSON 문자열(`JSON.stringify("...")`) 모두
- *   동일 문자열 값 위치에서 일관되게 직렬화 깊이 `1`(이중 직렬화 시 `2`)을 반환한다.
+ *   동일 문자열 값 위치에서 일관되게 직렬화 깊이 `1`(이중 이상 직렬화 시 최대 `2`)을 반환한다.
  * - 미닫힘 문자열(`"`)은 개행(`\n`/`\r\n`)에서 즉시 전체 상태를 리셋해 평문 선행 미닫힘 `"`의 오염 전파를 차단한다.
  * - 손상된 NDJSON 행(미닫힘 문자열 또는 미닫힘 `{`/`[` 뒤 평문/새 루트 JSON 시작)은 RFC 8259 구조 문법 검증으로
  *   즉시 컨테이너 스택을 리셋해 다음 행의 깊이 드리프트를 방지한다.
@@ -591,6 +593,7 @@ export class JsonDepthCursor {
   private l1LiteralIdx = 0;
   private l1InNumber = false;
   private l1LastNonWsCode = 0;
+  private l1PrevWasWs = false;
   private containerStack: number[] = [];
   private phase = JSON_PHASE_ROOT;
   private literalTarget = '';
@@ -625,6 +628,7 @@ export class JsonDepthCursor {
     this.l1LiteralIdx = 0;
     this.l1InNumber = false;
     this.l1LastNonWsCode = 0;
+    this.l1PrevWasWs = false;
     this.containerStack.length = 0;
     this.phase = JSON_PHASE_ROOT;
     this.literalTarget = '';
@@ -655,6 +659,7 @@ export class JsonDepthCursor {
     let l1LiteralIdx = this.l1LiteralIdx;
     let l1InNumber = this.l1InNumber;
     let l1LastNonWsCode = this.l1LastNonWsCode;
+    let l1PrevWasWs = this.l1PrevWasWs;
     const containerStack = this.containerStack;
     let phase = this.phase;
     let literalTarget = this.literalTarget;
@@ -693,6 +698,7 @@ export class JsonDepthCursor {
           pendingBs = 0;
           resetL1Containers();
           l1LastNonWsCode = 0;
+          l1PrevWasWs = false;
           resetContainers();
           lastNonWsCode = 0;
           atLineStart = true;
@@ -716,6 +722,7 @@ export class JsonDepthCursor {
           l1OpenPos = -1;
           resetL1Containers();
           l1LastNonWsCode = 0;
+          l1PrevWasWs = false;
           if (containerStack.length > 0) {
             phase = l1IsKey ? JSON_PHASE_AFTER_KEY : JSON_PHASE_AFTER_VALUE;
           }
@@ -735,6 +742,7 @@ export class JsonDepthCursor {
               }
               l2IsKey = false;
               l1LastNonWsCode = 34;
+              l1PrevWasWs = false;
             }
           } else if (
             bs % 2 === 1 &&
@@ -745,6 +753,7 @@ export class JsonDepthCursor {
             l2IsKey = false;
             resetL1Containers();
             l1LastNonWsCode = 0;
+            l1PrevWasWs = false;
           }
           pos += 1;
           continue;
@@ -763,6 +772,7 @@ export class JsonDepthCursor {
             if (bs === 0 && ch === l1LiteralTarget.charCodeAt(l1LiteralIdx)) {
               l1LiteralIdx += 1;
               l1LastNonWsCode = ch;
+              l1PrevWasWs = false;
               pos += 1;
               continue;
             }
@@ -777,6 +787,7 @@ export class JsonDepthCursor {
         } else if (l1InNumber) {
           if (bs === 0 && isJsonNumberContCode(ch)) {
             l1LastNonWsCode = ch;
+            l1PrevWasWs = false;
             pos += 1;
             continue;
           }
@@ -789,9 +800,12 @@ export class JsonDepthCursor {
         }
 
         if (isL2Ws) {
+          l1PrevWasWs = true;
           pos += 1;
           continue;
         }
+        const wasL2Ws = l1PrevWasWs;
+        l1PrevWasWs = false;
 
         if (l1ContainerStack.length > 0) {
           const l1Top = l1ContainerStack[l1ContainerStack.length - 1]!;
@@ -920,10 +934,18 @@ export class JsonDepthCursor {
           }
         }
 
+        const canStartInlineL2Container =
+          wasL2Ws ||
+          l1LastNonWsCode === 0 ||
+          l1LastNonWsCode === 61 /* '=' */ ||
+          l1LastNonWsCode === 58 /* ':' */ ||
+          l1LastNonWsCode === 44 /* ',' */ ||
+          l1LastNonWsCode === 59 /* ';' */ ||
+          l1LastNonWsCode === 40 /* '(' */;
         if (
           bs === 0 &&
           (ch === 123 /* '{' */ || ch === 91 /* '[' */) &&
-          (l1LastNonWsCode === 0 || l1LastNonWsCode === 61 /* '=' */)
+          canStartInlineL2Container
         ) {
           l1ContainerStack.push(ch);
           l1Phase = JSON_PHASE_AFTER_OPEN;
@@ -1013,6 +1035,7 @@ export class JsonDepthCursor {
             pendingBs = 0;
             resetL1Containers();
             l1LastNonWsCode = 0;
+            l1PrevWasWs = false;
             lastNonWsCode = 34;
             pos += 1;
             continue;
@@ -1133,7 +1156,7 @@ export class JsonDepthCursor {
           prevCh === 40 /* '(' */;
         if (
           (wasLineStart && isValidRootJsonStringAt(text, pos)) ||
-          (canStartInlineSerializedJson && isSerializedJsonAfterEquals(text, pos))
+          (canStartInlineSerializedJson && isInlineSerializedJsonStringAt(text, pos))
         ) {
           inL1 = true;
           inL2 = false;
@@ -1143,6 +1166,7 @@ export class JsonDepthCursor {
           pendingBs = 0;
           resetL1Containers();
           l1LastNonWsCode = 0;
+          l1PrevWasWs = false;
         }
         lastNonWsCode = 34;
         pos += 1;
@@ -1164,6 +1188,7 @@ export class JsonDepthCursor {
     this.l1LiteralIdx = l1LiteralIdx;
     this.l1InNumber = l1InNumber;
     this.l1LastNonWsCode = l1LastNonWsCode;
+    this.l1PrevWasWs = l1PrevWasWs;
     this.phase = phase;
     this.literalTarget = literalTarget;
     this.literalIdx = literalIdx;

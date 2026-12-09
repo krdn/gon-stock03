@@ -10,6 +10,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -38,6 +40,7 @@ import {
   defaultResolveAndVerifyGitTarget,
   evaluateKrxDeployTimeGuard,
   getStandardInitialResearchSchemaSignature,
+  inspectOfflineWorkspaceDbUnsettled,
   isResearchLazyCreatedTransition,
   isSqliteSchemaCompatibleForRollback,
   parseProdCtlCliArgs,
@@ -3650,54 +3653,105 @@ test('18. [R2-m1 & R2-m2 & R2-m4] 헬스체크 실패 시 정지->확인->스키
 test('19. [R2-m3 & R2-m5 & R2-m6 & R2-m7] 백업 flock 후 --chdir 경합 방어, 2-프로세스 FD 상속 잠금·fchmodSync 래핑, trashPrev 예외 격리, 경계 UX 및 헬스체크 여유 검증', async () => {
   const root = mkdtempSync(join(tmpdir(), 'gon-step1-r2-m3-m5-m6-m7-'));
   try {
-    // (19-a) [R2-m3] flock 대기 중 active 디렉터리가 atomic swap되고 구 trashPrev가 삭제되어도,
-    // flock 획득 직후 /usr/bin/env --chdir=<active>로 재해석해 신규 active를 참조함을 실증
-    const srvRoot = join(root, 'srv-race');
-    const activeDir = join(srvRoot, 'active');
-    const prevDir = join(srvRoot, 'previous');
+    // (19-a) [R2-m3 & #392 n2] flock 대기 중 active 디렉터리가 atomic swap되고 구 trashPrev가 삭제되어도,
+    // backup 유닛 템플릿에서 동적 해석한 WorkingDirectory·ExecStart(--chdir=<active>)로 신규 active를 참조함을 결정론적 상태 폴링으로 실증
+    const raceHome = join(root, 'race-home');
+    const raceLayout = resolveProdLayoutPaths({
+      homeDir: raceHome,
+      kisLockPath: join(root, 'locks', 'race-kis.lock'),
+    });
+    const { srvRoot, activeDir, previousDir: prevDir, prodOpsLockPath: raceLock } = raceLayout;
     const stagingDir = join(srvRoot, '.staging-new');
-    const raceLock = join(root, 'race-prod-ops.lock');
-    for (const d of [activeDir, prevDir, stagingDir]) {
+    for (const d of [activeDir, prevDir, stagingDir, join(raceLayout.stateRoot)]) {
       mkdirSync(d, { recursive: true, mode: 0o700 });
     }
     writeFileSync(join(activeDir, 'marker.txt'), 'old-active-v1', { mode: 0o600 });
     writeFileSync(join(prevDir, 'marker.txt'), 'ancient-prev-v0', { mode: 0o600 });
     writeFileSync(join(stagingDir, 'marker.txt'), 'new-active-v2', { mode: 0o600 });
 
+    const backupUnitTemplate = readFileSync(
+      resolve('deploy/systemd/gon-stock03-backup.service'),
+      'utf8',
+    );
+    const workingDirMatch = backupUnitTemplate.match(/^WorkingDirectory=(.+)$/m);
+    const execStartMatch = backupUnitTemplate.match(/^ExecStart=(.+)$/m);
+    assert.ok(workingDirMatch?.[1], 'backup 유닛에 WorkingDirectory가 정의되어야 한다');
+    assert.ok(execStartMatch?.[1], 'backup 유닛에 ExecStart가 정의되어야 한다');
+
+    const resolvedWorkingDir = workingDirMatch[1].trim().replaceAll('%h', raceHome);
+    assert.equal(resolvedWorkingDir, srvRoot);
+    const execTokens = execStartMatch[1]
+      .trim()
+      .replaceAll('%h', raceHome)
+      .split(/\s+/);
+    const chdirTokenIdx = execTokens.findIndex((tok) => tok.startsWith('--chdir='));
+    assert.ok(chdirTokenIdx >= 5, 'backup 유닛 ExecStart에 flock 뒤 --chdir 토큰이 포함되어야 한다');
+    assert.equal(execTokens[0], '/usr/bin/flock');
+    assert.equal(execTokens[chdirTokenIdx - 1], '/usr/bin/env');
+    assert.equal(execTokens[chdirTokenIdx], `--chdir=${activeDir}`);
+
+    const dynamicFlockPrefix = execTokens.slice(0, chdirTokenIdx + 1).map((tok, idx, arr) =>
+      idx > 0 && arr[idx - 1] === '-w' ? '10' : tok,
+    );
+    assert.equal(dynamicFlockPrefix[3], '10');
+    assert.equal(dynamicFlockPrefix[4], raceLock);
+
     const releaseRaceLock = await defaultAcquireExclusiveFlocks([raceLock]);
     const waiter = spawn(
-      '/usr/bin/flock',
-      [
-        '-F',
-        '-w',
-        '5',
-        raceLock,
-        '/usr/bin/env',
-        `--chdir=${activeDir}`,
-        '/bin/cat',
-        'marker.txt',
-      ],
-      { cwd: srvRoot, stdio: ['ignore', 'pipe', 'pipe'] },
+      dynamicFlockPrefix[0]!,
+      [...dynamicFlockPrefix.slice(1), '/bin/cat', 'marker.txt'],
+      { cwd: resolvedWorkingDir, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     let waiterOut = '';
     waiter.stdout?.on('data', (chunk: Buffer) => {
       waiterOut += chunk.toString('utf8');
     });
 
-    // 잠금 대기 중 active/previous/staging 교체 + 구 trashPrev 삭제
-    await new Promise((r) => setTimeout(r, 80));
+    // 고정 80ms sleep 대신 waiter 프로세스가 실제 raceLock FD를 열고 커널 flock 대기(S 상태)에 진입할 때까지 결정론적 폴링
+    const waitDeadline = Date.now() + 5_000;
+    let enteredFlockWait = false;
+    while (Date.now() < waitDeadline) {
+      if (waiter.exitCode !== null) {
+        throw new Error(`flock waiter exited prematurely with code ${String(waiter.exitCode)}`);
+      }
+      if (waiter.pid) {
+        try {
+          const fdDir = `/proc/${waiter.pid}/fd`;
+          const hasLockFd = readdirSync(fdDir).some((fdName) => {
+            try {
+              return readlinkSync(join(fdDir, fdName)) === raceLock;
+            } catch {
+              return false;
+            }
+          });
+          if (hasLockFd) {
+            const procStat = readFileSync(`/proc/${waiter.pid}/stat`, 'utf8');
+            const afterComm = procStat.slice(procStat.lastIndexOf(')') + 2);
+            const procState = afterComm[0];
+            if (procState === 'S' || procState === 'D') {
+              enteredFlockWait = true;
+              break;
+            }
+          }
+        } catch {
+          /* /proc 엔트리 초기화 중 재시도 */
+        }
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(enteredFlockWait, true, 'waiter가 실제 raceLock을 열고 flock 대기에 진입해야 한다');
+
     promoteStagingToActiveDirectory({
-      paths: {
-        ...resolveProdLayoutPaths({ homeDir: root }),
-        srvRoot,
-        activeDir,
-        previousDir: prevDir,
-      },
+      paths: raceLayout,
       stagingDir,
     });
     await releaseRaceLock();
 
     const waiterExitCode = await new Promise<number | null>((resolveExit) => {
+      if (waiter.exitCode !== null) {
+        resolveExit(waiter.exitCode);
+        return;
+      }
       waiter.once('exit', (code) => resolveExit(code));
     });
     assert.equal(waiterExitCode, 0);
@@ -4326,6 +4380,411 @@ export class ResearchStore {
     );
   } finally {
     process.chdir(prevCwd);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('21. [#405-A 섹션 1] stop 후 승격·교체·메타 기록 예외 보상 복구 및 best-effort 재기동, 정지 미확인·롤백 진단 안내, 실패 경로 trashCleanupWarning 보존, 오프라인 DB 비문자열 status Fail-Closed 대칭화 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-step1-405a-sec1-'));
+  try {
+    const fakeHome = join(root, 'home');
+    const kisLock = join(root, 'locks', 'kis.lock');
+    const fakeRepo = join(root, 'repo');
+    mkdirSync(fakeRepo, { recursive: true, mode: 0o700 });
+    const layout = resolveProdLayoutPaths({ homeDir: fakeHome, kisLockPath: kisLock });
+    const postCloseMs = Date.parse('2026-12-07T20:00:00+09:00');
+    const mainPid = 97100;
+    let svcState = 'inactive';
+    let healthOk = true;
+    let startCalls = 0;
+    let failNextRestartWith: Error | null = null;
+
+    await runProdCtl({
+      subcommand: 'init',
+      emptyInit: true,
+      deps: { now: () => postCloseMs, homeDir: fakeHome, kisLockPath: kisLock },
+    });
+
+    const makeDeps = (offsetMs: number) => ({
+      now: () => postCloseMs + offsetMs,
+      homeDir: fakeHome,
+      kisLockPath: kisLock,
+      healthcheckRetries: 0,
+      healthcheckRetryDelayMs: 0,
+      systemctl: {
+        isActive: async () => svcState,
+        getMainPid: async () => (svcState === 'active' ? mainPid : null),
+        stop: async () => {
+          svcState = 'inactive';
+        },
+        start: async () => {
+          startCalls += 1;
+          if (failNextRestartWith) {
+            const err = failNextRestartWith;
+            failNextRestartWith = null;
+            throw err;
+          }
+          svcState = 'active';
+        },
+      },
+      inspectLoopbackListeners: async (ports: readonly number[]) =>
+        svcState === 'active'
+          ? ports.map((port) => ({ localAddress: '127.0.0.1', port, pids: [mainPid] }))
+          : [],
+      fetchJson: async (url: string) => {
+        if (svcState !== 'active' || !healthOk) return { status: 503, body: null };
+        if (url.endsWith('/api/research/overview')) return { status: 200, body: { ok: true } };
+        if (url.endsWith('/api/kis/ledger')) return { status: 200, body: { orders: [] } };
+        return {
+          status: 200,
+          body: {
+            autopilot: { armed: false, phase: 'disarmed' },
+            foreignOrders: [],
+            foreignOrderBuyBlocked: false,
+          },
+        };
+      },
+      resolveAndVerifyGitTarget: async ({ requestedRef }: { requestedRef?: string }) => {
+        const sha = requestedRef ?? '1111111111111111111111111111111111111111';
+        return { targetSha: sha, shortSha: sha.slice(0, 12) };
+      },
+      buildReleaseInStaging: async ({
+        targetSha,
+        stagingDir,
+      }: {
+        targetSha: string;
+        stagingDir: string;
+      }) => {
+        mkdirSync(join(stagingDir, 'dist'), { recursive: true, mode: 0o700 });
+        mkdirSync(join(stagingDir, 'node_modules'), { recursive: true, mode: 0o700 });
+        writeFileSync(join(stagingDir, 'dist', 'index.html'), `rel:${targetSha}`, { mode: 0o600 });
+      },
+    });
+
+    const shaV1 = '1111111111111111111111111111111111111111';
+    const shaV2 = '2222222222222222222222222222222222222222';
+    const shaV3 = '3333333333333333333333333333333333333333';
+    const shaV4 = '4444444444444444444444444444444444444444';
+
+    // 초기 v1·v2 배포 (active=v2, previous=v1, svcState=active)
+    await runProdCtl({
+      subcommand: 'deploy',
+      offlineService: true,
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV1,
+      deps: makeDeps(1_000),
+    });
+    await runProdCtl({
+      subcommand: 'deploy',
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV2,
+      deps: makeDeps(2_000),
+    });
+    assert.equal(svcState, 'active');
+
+    // (21-a) [#388-spot m1] deploy: stop() 직후 (1) 디렉터리 승격 EACCES 실패 + best-effort 재기동 성공,
+    // (2) 승격 완료 후 last-deploy.json 기록 ENOSPC 실패 + trashPrev 보존 시 active/previous 원상 복구 + best-effort 재기동 실패 안내 + [#392 n3] trashCleanupWarning 보존
+    startCalls = 0;
+    let renameStep = 0;
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV3,
+          deps: {
+            ...makeDeps(3_000),
+            renameFn: (oldPath, newPath) => {
+              renameStep += 1;
+              if (renameStep === 3) {
+                const err = new Error('EACCES: permission denied, rename staging->active') as NodeJS.ErrnoException;
+                err.code = 'EACCES';
+                throw err;
+              }
+              renameSync(oldPath, newPath);
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'RELEASE_SWAP_FAILED' &&
+        e.message.includes('EACCES') &&
+        e.message.includes('active 원상 복구 완료') &&
+        e.message.includes('best-effort 재기동 1회 성공') &&
+        e.message.includes('systemctl --user status gon-stock03.service') &&
+        e.message.includes('journalctl --user -u gon-stock03.service -n 100 --no-pager'),
+    );
+    assert.equal(startCalls, 1, 'stop() 후 승격 실패 시 best-effort start()가 정확히 1회 호출되어야 한다');
+    assert.equal(svcState, 'active');
+    assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+    assert.equal(readFileSync(join(layout.previousDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV1}`);
+
+    // deploy: 승격 완료 후 last-deploy.json ENOSPC 실패 + trashRmFn 실패 + best-effort start()마저 실패하는 경우
+    startCalls = 0;
+    failNextRestartWith = new Error('unit start timeout');
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV3,
+          deps: {
+            ...makeDeps(4_000),
+            trashRmFn: () => {
+              const err = new Error('EBUSY: trash busy') as NodeJS.ErrnoException;
+              err.code = 'EBUSY';
+              throw err;
+            },
+            onWarn: () => {},
+            writeLastDeployMetadata: () => {
+              const err = new Error('ENOSPC: no space left on device') as NodeJS.ErrnoException;
+              err.code = 'ENOSPC';
+              throw err;
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'RELEASE_SWAP_FAILED' &&
+        e.message.includes('ENOSPC') &&
+        e.message.includes('active 원상 복구 완료') &&
+        e.message.includes('best-effort 재기동 1회 실패(unit start timeout)') &&
+        e.warnings?.length === 1 &&
+        e.warnings[0]!.includes('EBUSY'),
+    );
+    assert.equal(startCalls, 1);
+    assert.equal(svcState, 'inactive');
+    assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+    assert.equal(
+      readFileSync(join(layout.previousDir, 'dist', 'index.html'), 'utf8'),
+      `rel:${shaV1}`,
+      'trashPrev가 남아 있던 경우 previous까지 원상 복구되어야 한다',
+    );
+    assert.equal(
+      readdirSync(layout.srvRoot).some((name) => name.startsWith('.staging-')),
+      false,
+      '보상 복구 후 스테이징 임시 디렉터리가 finally에서 정리되어야 한다',
+    );
+
+    // 다음 온라인 테스트를 위해 서비스 재활성화
+    svcState = 'active';
+
+    // (21-b) [#388-spot m1] rollback: stop() 직후 last-deploy.json 기록 ENOSPC 실패 시 active/previous 재스왑 원상 복구 + best-effort 재기동 1회 검증
+    startCalls = 0;
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'rollback',
+          deps: {
+            ...makeDeps(5_000),
+            writeLastDeployMetadata: () => {
+              const err = new Error('ENOSPC: disk full on rollback meta') as NodeJS.ErrnoException;
+              err.code = 'ENOSPC';
+              throw err;
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'RELEASE_SWAP_FAILED' &&
+        e.message.includes('ENOSPC') &&
+        e.message.includes('active/previous 원상 복구 완료') &&
+        e.message.includes('best-effort 재기동 1회 성공') &&
+        e.message.includes('systemctl --user status gon-stock03.service') &&
+        e.message.includes('journalctl --user -u gon-stock03.service -n 100 --no-pager'),
+    );
+    assert.equal(startCalls, 1);
+    assert.equal(svcState, 'active');
+    assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+    assert.equal(readFileSync(join(layout.previousDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV1}`);
+
+    // (21-c) [#392 n1-code & #388-spot n3 & #392 n3 & #392 n5]
+    // 1) deploy 헬스체크 실패 + 정지 미확인 Fail-Closed 시 trashCleanupWarning 보존 및 systemctl status / journalctl 복구 안내 확인
+    const baseFailDeps = makeDeps(6_000);
+    let stopCalledInDeployFail = false;
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV3,
+          deps: {
+            ...baseFailDeps,
+            trashRmFn: () => {
+              throw new Error('EACCES: cannot remove old trash');
+            },
+            onWarn: () => {},
+            systemctl: {
+              ...baseFailDeps.systemctl,
+              start: async () => {
+                svcState = 'active';
+                healthOk = false;
+              },
+              stop: async () => {
+                if (!healthOk) {
+                  stopCalledInDeployFail = true;
+                  // 정지 미확인 상태 시뮬레이션 (여전히 active)
+                  svcState = 'active';
+                  return;
+                }
+                svcState = 'inactive';
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED' &&
+        e.message.includes('systemctl --user status gon-stock03.service') &&
+        e.message.includes('journalctl --user -u gon-stock03.service -n 100 --no-pager') &&
+        e.message.includes('rollback --offline-service') &&
+        e.warnings?.length === 1 &&
+        e.warnings[0]!.includes('EACCES: cannot remove old trash'),
+    );
+    assert.equal(stopCalledInDeployFail, true);
+    // 방금 실패로 남았던 .trash-prev-* 정리 및 상태 정상화 후 자동 롤백 경로에서의 trashCleanupWarning 보존 확인
+    for (const entry of readdirSync(layout.srvRoot)) {
+      if (entry.startsWith('.trash-prev-')) {
+        rmSync(join(layout.srvRoot, entry), { recursive: true, force: true });
+      }
+    }
+    healthOk = true;
+    svcState = 'active';
+
+    // 2) deploy 자동 롤백(HEALTHCHECK_FAILED_AUTO_ROLLED_BACK) 경로에서도 trashCleanupWarning과 lastDeploy.warnings가 보존되는지 확인
+    const autoRbDeps = makeDeps(7_000);
+    let deployStartAttempt = 0;
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV4,
+          deps: {
+            ...autoRbDeps,
+            trashRmFn: () => {
+              throw new Error('EPERM: trash cleanup warning on auto-rollback');
+            },
+            onWarn: () => {},
+            systemctl: {
+              ...autoRbDeps.systemctl,
+              start: async () => {
+                deployStartAttempt += 1;
+                svcState = 'active';
+                healthOk = deployStartAttempt >= 2; // 첫 기동 실패 -> 자동 롤백 기동 성공
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED_AUTO_ROLLED_BACK' &&
+        e.warnings?.length === 1 &&
+        e.warnings[0]!.includes('EPERM: trash cleanup warning on auto-rollback') &&
+        e.message.includes('EPERM: trash cleanup warning on auto-rollback'),
+    );
+    const statusAfterAutoRb = await runProdCtl({
+      subcommand: 'status',
+      deps: makeDeps(7_500),
+    });
+    const lastDeployAfterAutoRb = statusAfterAutoRb.lastDeploy as { warnings?: string[] } | null;
+    assert.equal(lastDeployAfterAutoRb?.warnings?.length, 1);
+    assert.match(lastDeployAfterAutoRb?.warnings?.[0] ?? '', /EPERM: trash cleanup warning on auto-rollback/);
+
+    // 3) 수동 rollback 헬스체크 실패([#388-spot n3]) 시 systemctl status / journalctl 복구 안내 확인
+    const manualRbDeps = makeDeps(8_000);
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'rollback',
+          deps: {
+            ...manualRbDeps,
+            systemctl: {
+              ...manualRbDeps.systemctl,
+              start: async () => {
+                svcState = 'active';
+                healthOk = false;
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED' &&
+        e.message.includes('systemctl --user status gon-stock03.service') &&
+        e.message.includes('journalctl --user -u gon-stock03.service -n 100 --no-pager') &&
+        e.message.includes('restore --snapshot'),
+    );
+
+    // 4) [#392 n5] 운영 문서에 AUTO_ROLLBACK_HEALTHCHECK_FAILED 후 수동 rollback 재실행 주의 문구가 명시되어 있는지 검증
+    const opsDoc = readFileSync(resolve('docs/operations/systemd-supervision.md'), 'utf8');
+    assert.match(opsDoc, /AUTO_ROLLBACK_HEALTHCHECK_FAILED.*이미.*교체/s);
+    assert.match(opsDoc, /실패했던 신규 릴리스로 다시 되돌아/);
+
+    // (21-d) [#388-spot n1] inspectOfflineWorkspaceDbUnsettled 비문자열·손상 status 레코드 Fail-Closed 대칭화 검증
+    const dbCheckDir = join(root, 'corrupt-status-db');
+    mkdirSync(dbCheckDir, { recursive: true, mode: 0o700 });
+    const wsCorruptPath = join(dbCheckDir, WORKSPACE_DB_FILENAME);
+    const corruptDb = new DatabaseSync(wsCorruptPath);
+    corruptDb.exec(`
+      CREATE TABLE paper_orders (request_id TEXT PRIMARY KEY, body BLOB);
+      CREATE TABLE foreign_orders (id TEXT PRIMARY KEY, status BLOB);
+    `);
+    const insOrder = corruptDb.prepare('INSERT INTO paper_orders (request_id, body) VALUES (?, ?)');
+    insOrder.run('ok-filled', JSON.stringify({ status: 'filled' }));
+    insOrder.run('ok-cancelled', JSON.stringify({ status: 'cancelled' }));
+    insOrder.run('bad-null-status', JSON.stringify({ status: null }));
+    insOrder.run('bad-num-status', JSON.stringify({ status: 200 }));
+    insOrder.run('bad-obj-status', JSON.stringify({ status: { state: 'filled' } }));
+    insOrder.run('bad-missing-status', JSON.stringify({ qty: 1 }));
+    insOrder.run('bad-empty-status', JSON.stringify({ status: '   ' }));
+    insOrder.run('bad-primitive-json', '12345');
+    insOrder.run('bad-array-json', '[]');
+    insOrder.run('bad-sql-null-body', null);
+    insOrder.run('bad-sql-int-body', 999);
+
+    const insForeign = corruptDb.prepare('INSERT INTO foreign_orders (id, status) VALUES (?, ?)');
+    insForeign.run('f-ok-1', 'acknowledged');
+    insForeign.run('f-ok-2', 'expired_zero_fill');
+    insForeign.run('f-bad-null', null);
+    insForeign.run('f-bad-int', 1);
+    corruptDb.close();
+
+    const inspected = inspectOfflineWorkspaceDbUnsettled(dbCheckDir);
+    assert.equal(
+      inspected.unsettledOrderCount,
+      9,
+      '정상 종결 문자열(filled/cancelled) 2건을 제외한 비문자열·누락·비객체·비텍스트 9건 모두 미결(Fail-Closed)로 집계되어야 한다',
+    );
+    assert.equal(
+      inspected.unacknowledgedForeignCount,
+      2,
+      'NULL 및 정수형 foreign_orders.status 2건 모두 미확인 외부 주문으로 집계되어야 한다',
+    );
+
+    // 실제 runProdCtl --offline-service 배포 게이트에서도 status: null 손상 레코드를 LIVE_UNSETTLED_ORDERS로 즉시 차단하는지 확인
+    const liveWsDb = new DatabaseSync(join(layout.dataDir, WORKSPACE_DB_FILENAME));
+    liveWsDb
+      .prepare('INSERT INTO paper_orders (request_id, body) VALUES (?, ?)')
+      .run(
+        'corrupt-live-null-status',
+        JSON.stringify({ requestId: 'corrupt-live-null-status', status: null }),
+      );
+    liveWsDb.close();
+
+    svcState = 'inactive';
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          offlineService: true,
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV1,
+          deps: makeDeps(9_000),
+        }),
+      (e: unknown) => e instanceof ProdCtlError && e.code === 'LIVE_UNSETTLED_ORDERS',
+    );
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

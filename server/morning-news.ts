@@ -5,12 +5,17 @@ export interface NewsFeedDefinition {
   url: string;
   /** 피드 자체 origin 외에 명시 허용할 https 기본 포트 링크 origin 목록. */
   allowedLinkOrigins?: readonly string[];
-  /** KST(+09:00) 시각을 +0000/GMT/UTC로 오표기한 당일 미래 기사만 KST로 보정. */
+  /**
+   * KST(+09:00) 벽시계 시각을 +0000/GMT/UTC로 오표기하는 피드 여부.
+   * 피드 내 KST-as-UTC 미래 오표기 항목이 감지되면 피드 전체 UTC 표기 항목에 일관되게 -9시간 보정을 적용한다.
+   */
   fixUtcLabeledKst?: boolean;
 }
 
 const KST_OFFSET_MS = 9 * 3600000;
 const UTC_TIMEZONE_SUFFIX = /(?:\s(?:GMT|UTC)|(?:\s|\d)[+-]00:?00|\dZ)$/i;
+export const FRED_RESPONSE_MAX_BYTES = 16 * 1024;
+const RSS_FEED_MAX_BYTES = 1024 * 1024;
 
 export const INDICATOR_FRESH_MAX_DAYS = 10;
 export const INDICATOR_STALE_MAX_DAYS = 45;
@@ -82,52 +87,94 @@ function isAllowedFeedLink(link: string, feed: NewsFeedDefinition): boolean {
   });
 }
 
+interface RawParsedFeedCandidate {
+  readonly title: string;
+  readonly link: string;
+  readonly summary: string;
+  readonly rawPublished: number;
+  readonly hasUtcSuffix: boolean;
+}
+
 /**
- * RSS 발행 시각을 검증하고, KST 오표기 보정 대상 피드에서 UTC/GMT/+0000으로 오표기된
- * 당일 미래 시각을 KST(-9시간)로 보정해 cutoff 이하인 경우에만 허용합니다.
+ * 피드 단위로 KST-as-UTC 오표기 여부를 일관 판정한다.
+ * - `feed.fixUtcLabeledKst` 대상 피드에서 기준 관측 시각(`referenceTime = Math.max(cutoff, observedAt)`)보다 미래이면서
+ *   +9시간 이내(`referenceTime < rawPublished <= referenceTime + 9h`)인 UTC 접미사 항목이 1건이라도 감지되면
+ *   해당 피드 응답 전체를 KST-as-UTC 피드로 판별해 모든 UTC 접미사 항목에 동일하게 `-9시간` 오프셋을 적용한다.
+ * - 피드가 향후 정상 `+0900` 또는 실제 UTC로 전환되면 미래 오표기 항목이 없으므로 오보정이 0건으로 유지된다.
+ */
+function shouldApplyFeedWideKstOffset(
+  candidates: readonly RawParsedFeedCandidate[],
+  feed: NewsFeedDefinition,
+  referenceTime: number,
+): boolean {
+  if (!feed.fixUtcLabeledKst) return false;
+  return candidates.some(
+    (entry) =>
+      entry.hasUtcSuffix &&
+      entry.rawPublished > referenceTime &&
+      entry.rawPublished - KST_OFFSET_MS <= referenceTime,
+  );
+}
+
+/**
+ * RSS 발행 시각을 피드 단위 일관 오프셋 정책으로 정규화하고 `[cutoff - 7일, cutoff]` 범위만 허용한다.
  */
 function resolvePublishedTimestamp(
-  rawPubDate: string,
-  feed: NewsFeedDefinition,
+  rawPublished: number,
+  hasUtcSuffix: boolean,
+  applyFeedKstOffset: boolean,
   cutoff: number,
 ): { published: number; rawPublishedAt?: string } | null {
-  const rawPublished = Date.parse(rawPubDate);
-  if (!Number.isFinite(rawPublished)) return null;
-
   let published = rawPublished;
   let rawPublishedAt: string | undefined;
 
-  if (feed.fixUtcLabeledKst && rawPublished > cutoff && UTC_TIMEZONE_SUFFIX.test(rawPubDate)) {
-    const kstAdjusted = rawPublished - KST_OFFSET_MS;
-    if (kstAdjusted <= cutoff) {
-      published = kstAdjusted;
-      rawPublishedAt = new Date(rawPublished).toISOString();
-    }
+  if (applyFeedKstOffset && hasUtcSuffix) {
+    published = rawPublished - KST_OFFSET_MS;
+    rawPublishedAt = new Date(rawPublished).toISOString();
   }
 
   if (published > cutoff || cutoff - published > 7 * 86400000) return null;
   return { published, rawPublishedAt };
 }
 
-export function parseNews(xml: string, feed: NewsFeedDefinition, cutoff: number) {
+export function parseNews(xml: string, feed: NewsFeedDefinition, cutoff: number, observedAt = cutoff) {
   const items: MorningItem[] = [];
   if (!/<rss\b/i.test(xml) || !/<\/rss>/i.test(xml)) throw new Error('공개 자료 형식 오류');
+  const candidates: RawParsedFeedCandidate[] = [];
   for (const match of xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)) {
     const title = field(match[1], 'title'),
       link = field(match[1], 'link'),
       rawPubDate = field(match[1], 'pubDate');
     if (!title || !isAllowedFeedLink(link, feed)) continue;
-    const resolved = resolvePublishedTimestamp(rawPubDate, feed, cutoff);
-    if (!resolved) continue;
+    const rawPublished = Date.parse(rawPubDate);
+    if (!Number.isFinite(rawPublished)) continue;
     const summary = field(match[1], 'description')
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    candidates.push({
+      title,
+      link,
+      summary,
+      rawPublished,
+      hasUtcSuffix: UTC_TIMEZONE_SUFFIX.test(rawPubDate),
+    });
+  }
+  const referenceTime = Number.isFinite(observedAt) ? Math.max(cutoff, observedAt) : cutoff;
+  const applyFeedKstOffset = shouldApplyFeedWideKstOffset(candidates, feed, referenceTime);
+  for (const candidate of candidates) {
+    const resolved = resolvePublishedTimestamp(
+      candidate.rawPublished,
+      candidate.hasUtcSuffix,
+      applyFeedKstOffset,
+      cutoff,
+    );
+    if (!resolved) continue;
     items.push({
       publisher: feed.publisher,
-      summary: summary.slice(0, 420),
-      title: title.slice(0, 500),
-      url: link,
+      summary: candidate.summary.slice(0, 420),
+      title: candidate.title.slice(0, 500),
+      url: candidate.link,
       publishedAt: new Date(resolved.published).toISOString(),
       ...(resolved.rawPublishedAt ? { rawPublishedAt: resolved.rawPublishedAt } : {}),
     });
@@ -141,7 +188,11 @@ function maskedCredential(url: URL) {
   return url.searchParams.has('crtfc_key') ? ' (crtfc_key=***)' : '';
 }
 
-async function readLimitedText(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal) {
+async function readLimitedText(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal,
+  maxBytes = RSS_FEED_MAX_BYTES,
+) {
   const chunks: Uint8Array[] = [];
   let bytes = 0;
   for (;;) {
@@ -149,12 +200,12 @@ async function readLimitedText(reader: ReadableStreamDefaultReader<Uint8Array>, 
     const { value, done } = await reader.read();
     if (done) return Buffer.concat(chunks).toString('utf8');
     bytes += value.byteLength;
-    if (bytes > 1024 * 1024) throw new Error('자료 크기 초과');
+    if (bytes > maxBytes) throw new Error('자료 크기 초과');
     chunks.push(value);
   }
 }
 
-async function readFeed(url: URL, transport: typeof fetch, signal: AbortSignal) {
+async function readFeed(url: URL, transport: typeof fetch, signal: AbortSignal, maxBytes = RSS_FEED_MAX_BYTES) {
   signal.throwIfAborted();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let abort!: () => void;
@@ -166,14 +217,18 @@ async function readFeed(url: URL, transport: typeof fetch, signal: AbortSignal) 
     const res = await Promise.race([transport(url.href, { redirect: 'error', signal }), cancelled]);
     reader = res.body?.getReader();
     if (!res.ok || !reader) throw new Error();
-    return await Promise.race([readLimitedText(reader, signal), cancelled]);
+    return await Promise.race([readLimitedText(reader, signal, maxBytes), cancelled]);
   } catch {
-    void reader?.cancel().catch(() => {});
+    await reader?.cancel().catch(() => {});
     // Transport errors may contain the full request URL.
     throw new Error('수집 실패' + maskedCredential(url));
   } finally {
     signal.removeEventListener('abort', abort);
-    reader?.releaseLock();
+    try {
+      reader?.releaseLock();
+    } catch {
+      // 스트림 취소 경합 시 잠금 해제 예외를 무시한다.
+    }
   }
 }
 
@@ -235,13 +290,18 @@ async function collectDart(feed: NewsFeedDefinition, cutoff: number, transport: 
   }
 }
 
-export async function collectNews(cutoff: number, transport = fetch, dartKey = process.env.OPENDART_API_KEY ?? '') {
+export async function collectNews(
+  cutoff: number,
+  transport = fetch,
+  dartKey = process.env.OPENDART_API_KEY ?? '',
+  observedAt = cutoff,
+) {
   const results = await Promise.allSettled(
     feeds.map(async (feed) => {
       const signal = AbortSignal.timeout(7000);
       if (feed.publisher === dartPublisher && dartKey.trim()) return collectDart(feed, cutoff, transport, dartKey.trim(), signal);
       const xml = await readFeed(new URL(feed.url), transport, signal);
-      return { items: parseNews(xml, feed, cutoff), gap: undefined };
+      return { items: parseNews(xml, feed, cutoff, observedAt), gap: undefined };
     }),
   );
   const news: MorningItem[] = [], gaps: string[] = [];
@@ -280,11 +340,11 @@ export async function collectIndicators(now: number, transport = fetch): Promise
       const url = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=' + s.id + '&cosd=' + from;
       const empty: MorningIndicator = { ...s, url, date: null, latest: null, previous: null, stale: false, ageDays: null };
       try {
-        const response = await transport(url, { redirect: 'error', signal: AbortSignal.timeout(7000) });
-        if (!response.ok) return empty;
-        const text = (await response.text()).replace(/^\uFEFF/, '').trim();
+        const signal = AbortSignal.timeout(7000);
+        const rawText = await readFeed(new URL(url), transport, signal, FRED_RESPONSE_MAX_BYTES);
+        const text = rawText.replace(/^\uFEFF/, '').trim();
         const lines = text.split(/\r?\n/);
-        if (text.length > 16384 || lines[0]?.trim() !== 'observation_date,' + s.id) return empty;
+        if (lines[0]?.trim() !== 'observation_date,' + s.id) return empty;
         const byDate = new Map<string, number>();
         for (const line of lines.slice(1)) {
           const cols = line.split(',');
