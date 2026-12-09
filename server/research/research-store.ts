@@ -577,7 +577,14 @@ function sleepAbortable(
   });
 }
 
-const PAIRED_METRIC_DIFF_KEYS = [
+/**
+ * `AblationReport` 및 `research_genomes` 아티팩트 컬럼 정합성 기준 상수.
+ * - 향후 `shared/quant/types.ts`의 `AblationReport`/`PairedMetricDiffs` 필수 필드를 변경하거나
+ *   `research_genomes` 테이블의 `*_json` 아티팩트 컬럼을 추가·변경할 때는
+ *   반드시 아래 상수, `isValidStoredAblationShape`(`parseStoredAblationRecord` / `serializeValidatedAblationInput`),
+ *   그리고 `tests/phase1b-research-worker.test.ts`의 `Test 32` 대칭 검증 매트릭스를 동시에 갱신해야 한다.
+ */
+export const PAIRED_METRIC_DIFF_KEYS = [
   'cvar95',
   'mdd',
   'cvar95Improvement',
@@ -585,6 +592,25 @@ const PAIRED_METRIC_DIFF_KEYS = [
   'calmar',
   'dsr',
   'netReturn',
+] as const;
+
+export const ABLATION_REQUIRED_TOP_LEVEL_KEYS = [
+  'seed',
+  'bootstrapB',
+  'avgBlockLength',
+  'arms',
+  'eMinusU',
+  'eMinusH',
+] as const;
+
+export const RESEARCH_GENOMES_ARTIFACT_COLUMNS = [
+  'genome_json',
+  'latest_metrics_json',
+  'ablation_json',
+  'guardrail_evidence_json',
+  'wfo_json',
+  'cpcv_json',
+  'stress_json',
 ] as const;
 
 function isFiniteNumber(value: unknown): value is number {
@@ -640,9 +666,43 @@ function isValidStoredAblationArmShape(
     return false;
   }
   if (!isFiniteNumber(sim.initialCapital) || sim.initialCapital <= 0) return false;
-  if (!Array.isArray(sim.dates) || !sim.dates.every((d) => typeof d === 'string')) return false;
-  if (!Array.isArray(sim.equityCurve) || !sim.equityCurve.every(isFiniteNumber)) return false;
-  if (!Array.isArray(sim.dailyReturns) || !sim.dailyReturns.every(isFiniteNumber)) return false;
+  if (!Array.isArray(sim.dates) || sim.dates.length === 0) return false;
+  if (!sim.dates.every((d) => typeof d === 'string' && d.trim().length > 0)) return false;
+  if (
+    !Array.isArray(sim.equityCurve) ||
+    sim.equityCurve.length !== sim.dates.length ||
+    !sim.equityCurve.every(isFiniteNumber)
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(sim.dailyReturns) ||
+    sim.dailyReturns.length === 0 ||
+    sim.dailyReturns.length > sim.dates.length ||
+    !sim.dailyReturns.every(isFiniteNumber)
+  ) {
+    return false;
+  }
+  if (sim.evalStartIndex !== undefined) {
+    if (
+      typeof sim.evalStartIndex !== 'number' ||
+      !Number.isSafeInteger(sim.evalStartIndex) ||
+      sim.evalStartIndex < 0 ||
+      sim.evalStartIndex >= sim.dates.length ||
+      sim.dailyReturns.length !== sim.dates.length - sim.evalStartIndex
+    ) {
+      return false;
+    }
+  }
+  if (sim.evalDates !== undefined) {
+    if (
+      !Array.isArray(sim.evalDates) ||
+      sim.evalDates.length !== sim.dailyReturns.length ||
+      !sim.evalDates.every((d) => typeof d === 'string' && d.trim().length > 0)
+    ) {
+      return false;
+    }
+  }
 
   if (!isPlainObject(value.evaluation) || !isPlainObject(value.evaluation.metrics)) return false;
   const m = value.evaluation.metrics;
@@ -680,6 +740,19 @@ function isValidStoredAblationShape(value: unknown): value is AblationReport {
     !isValidStoredAblationArmShape(value.arms.U, 'U') ||
     !isValidStoredAblationArmShape(value.arms.H, 'H') ||
     !isValidStoredAblationArmShape(value.arms.E, 'E')
+  ) {
+    return false;
+  }
+  const simU = value.arms.U.simulation;
+  const simH = value.arms.H.simulation;
+  const simE = value.arms.E.simulation;
+  if (
+    simU.dates.length !== simE.dates.length ||
+    simH.dates.length !== simE.dates.length ||
+    simU.equityCurve.length !== simE.equityCurve.length ||
+    simH.equityCurve.length !== simE.equityCurve.length ||
+    simU.dailyReturns.length !== simE.dailyReturns.length ||
+    simH.dailyReturns.length !== simE.dailyReturns.length
   ) {
     return false;
   }
@@ -4570,8 +4643,23 @@ export class ResearchStore {
     const safeBudgetMs = Number.isFinite(budgetMs)
       ? Math.max(0, Math.floor(budgetMs))
       : DEFAULT_SYNC_BUSY_TIMEOUT_MS;
-    const startMs = monotonicNow();
-    const deadlineMs = Number.isFinite(startMs) ? startMs + safeBudgetMs : Number.NaN;
+    const readValidMonotonicSample = (floorMs: number): number => {
+      let sample: number;
+      try {
+        sample = monotonicNow();
+      } catch {
+        return Number.NaN;
+      }
+      if (typeof sample !== 'number' || !Number.isFinite(sample) || sample < 0 || sample < floorMs) {
+        return Number.NaN;
+      }
+      return sample;
+    };
+
+    const startMs = readValidMonotonicSample(0);
+    let lastSampleMs = startMs;
+    let prevWaitSampleMs: number | null = null;
+    let accumulatedWaitMs = 0;
     let backoffMs = 5;
 
     try {
@@ -4584,9 +4672,17 @@ export class ResearchStore {
           );
         }
 
-        const nowBefore = monotonicNow();
-        const rawRemainingBefore =
-          Number.isFinite(deadlineMs) && Number.isFinite(nowBefore) ? deadlineMs - nowBefore : 0;
+        const nowBefore = Number.isFinite(lastSampleMs)
+          ? readValidMonotonicSample(lastSampleMs)
+          : Number.NaN;
+        lastSampleMs = nowBefore;
+        const effectiveElapsedBefore =
+          Number.isFinite(startMs) && Number.isFinite(nowBefore)
+            ? Math.max(nowBefore - startMs, accumulatedWaitMs)
+            : Number.NaN;
+        const rawRemainingBefore = Number.isFinite(effectiveElapsedBefore)
+          ? safeBudgetMs - effectiveElapsedBefore
+          : 0;
         const remainingBeforeAttempt = Math.max(1, Math.ceil(rawRemainingBefore));
         this.db.exec(
           `PRAGMA busy_timeout = ${Math.min(DEFAULT_SYNC_BUSY_TIMEOUT_MS, remainingBeforeAttempt)};`,
@@ -4606,15 +4702,29 @@ export class ResearchStore {
           }
           return;
         } catch (err) {
-          const nowAfter = monotonicNow();
-          const remainingAfterErr =
-            Number.isFinite(deadlineMs) && Number.isFinite(nowAfter) ? deadlineMs - nowAfter : 0;
+          const nowAfter = Number.isFinite(lastSampleMs)
+            ? readValidMonotonicSample(lastSampleMs)
+            : Number.NaN;
+          lastSampleMs = nowAfter;
+          // [#393 n5] 테스트 시계 주입 시 Atomics.wait(>=1ms) 이후에도 증가하지 않는 고정 상수 시계나
+          // NaN/음수/역행 시계가 들어오면 무한 대기 루프에 빠지지 않도록 즉시 예산을 만료시켜 Fail-Closed 탈출한다.
+          const clockStalledAcrossWait =
+            prevWaitSampleMs !== null && (!Number.isFinite(nowAfter) || nowAfter <= prevWaitSampleMs);
+          const effectiveElapsedAfter =
+            !clockStalledAcrossWait && Number.isFinite(startMs) && Number.isFinite(nowAfter)
+              ? Math.max(nowAfter - startMs, accumulatedWaitMs)
+              : Number.NaN;
+          const remainingAfterErr = Number.isFinite(effectiveElapsedAfter)
+            ? safeBudgetMs - effectiveElapsedAfter
+            : 0;
           if (!isSqliteBusyError(err) || !Number.isFinite(remainingAfterErr) || remainingAfterErr <= 0) {
             throw err;
           }
           const jitter = Math.floor(Math.random() * 4);
           const waitMs = Math.max(1, Math.min(Math.ceil(remainingAfterErr), backoffMs + jitter));
+          prevWaitSampleMs = nowAfter;
           Atomics.wait(sab, 0, 0, waitMs);
+          accumulatedWaitMs += waitMs;
           backoffMs = Math.min(50, backoffMs * 2);
         }
       }
@@ -6329,6 +6439,21 @@ export class ResearchStore {
     return row ? this.mapTrialRow(row) : null;
   }
 
+  /**
+   * 게놈 메타데이터 및 채점 산출물(`latest_metrics_json`, `ablation_json`, `wfo_json` 등)을 내부 UPSERT한다.
+   *
+   * 원본 보존 불변식 설계 의도 (`COALESCE` 경로 vs `saveGenomeAblationAtomicCas` CAS 경로):
+   * 1) 불변 식별·계보·단계 컬럼(`genome_id`, `parent_genome_id`, `lineage_id`, `stage`, `family`,
+   *    `unconstrained`, `genome_json`, `created_at`)은 `ON CONFLICT DO UPDATE` 대상에서 제외하여 최초 등록 원본을
+   *    영구 보존한다(`stage` 전이는 별도 승격 심사 게이트에서만 허용).
+   * 2) 본 메서드의 `COALESCE(excluded.ablation_json, research_genomes.ablation_json)` 경로는
+   *    - `saveGenome` 등 산출물 미지정(`NULL`) 호출 시에는 기존 저장 산출물을 그대로 보존하고,
+   *    - `recordScoredTrial*` 등 권위 있는 신규 시행 채점 커밋이 `serializeValidatedAblationInput` 검증을 통과한
+   *      산출물 묶음을 명시 전달할 때만 최신 채점 아티팩트로 일괄 갱신한다.
+   * 3) 반면 HTTP 온디맨드 계산 경로(`POST /api/research/ablation/:genomeId` → `saveGenomeAblationAtomicCas`)는
+   *    `WHERE genome_id = ? AND ablation_json IS NULL` Write-Once CAS 불변식을 적용하여, 기존 유효 산출물뿐 아니라
+   *    외부 훼손된 비-`NULL` `ablation_json` 레코드까지 단 1바이트도 덮어쓰지 않고 포렌식 원본 보존(`ABLATION_STORED_CORRUPT`)한다.
+   */
   private upsertGenomeInternal(params: {
     genome: StrategyGenomeV1;
     parentGenomeId: string | null;
@@ -6345,6 +6470,9 @@ export class ResearchStore {
     if (!(ALLOWED_PROMOTION_STAGES as readonly string[]).includes(params.stage)) {
       throw new ResearchHttpError(400, 'INVALID_STAGE', '허용되지 않는 승격 단계입니다.');
     }
+    // [#393 n4] 향후 AblationReport 스키마 또는 research_genomes 아티팩트 컬럼 변경 시
+    // RESEARCH_GENOMES_ARTIFACT_COLUMNS · isValidStoredAblationShape · serializeValidatedAblationInput과
+    // tests/phase1b-research-worker.test.ts Test 32 대칭 검증을 반드시 함께 갱신한다.
     const serializedAblation =
       params.ablation !== undefined && params.ablation !== null
         ? serializeValidatedAblationInput(params.ablation)
@@ -6357,6 +6485,8 @@ export class ResearchStore {
           genome_json, latest_metrics_json, ablation_json, guardrail_evidence_json,
           wfo_json, cpcv_json, stress_json, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        -- [#393 n2] 권위 채점 UPSERT(COALESCE: NULL이면 기존 보존, 검증된 비-NULL이면 갱신).
+        -- 온디맨드 HTTP CAS(WHERE ablation_json IS NULL: 비-NULL 손상 행 덮어쓰기 금지)와 역할이 분리됨.
         ON CONFLICT(genome_id) DO UPDATE SET
           latest_metrics_json = COALESCE(excluded.latest_metrics_json, research_genomes.latest_metrics_json),
           ablation_json = COALESCE(excluded.ablation_json, research_genomes.ablation_json),
@@ -6698,6 +6828,56 @@ export class ResearchStore {
       );
     }
     return rec;
+  }
+
+  /**
+   * `POST /api/research/ablation/:genomeId` 연산 진입 전 조기 무결성·손상 판정(`[#393 n1]`).
+   * - `computePool` 워커 permit 획득 및 3팔 시뮬레이션 선행 전에 원시 `ablation_json`·`genome_json`·부속 JSON 컬럼의
+   *   비-`NULL` 손상 여부를 단일 조회로 판별하여 불필요한 무거운 백그라운드 연산을 차단한다.
+   */
+  inspectGenomeForAblationOrThrow(genomeId: string): {
+    genomeId: string;
+    record: ResearchGenomeRecord | null;
+    ablationStoredCorrupt: boolean;
+    genomeStoredCorrupt: boolean;
+  } {
+    const row = this.db
+      .prepare('SELECT * FROM main.research_genomes WHERE genome_id = ?')
+      .get(genomeId) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw new ResearchHttpError(
+        404,
+        'GENOME_NOT_FOUND',
+        `전략 게놈을 찾을 수 없습니다(${genomeId}).`,
+      );
+    }
+
+    const resolvedGenomeId = String(pickGenomeRowField(row, 'genome_id') ?? genomeId);
+    const rawAblation = pickGenomeRowField(row, 'ablation_json');
+    const parsedAblation = parseStoredAblationRecord(rawAblation);
+    const ablationStoredCorrupt =
+      rawAblation !== null && rawAblation !== undefined && parsedAblation === null;
+
+    let record: ResearchGenomeRecord | null = null;
+    let genomeStoredCorrupt = false;
+    try {
+      const mapped = this.mapGenomeRow(row);
+      const genomeCheck = validateStrategyGenome(mapped.genome);
+      if (!genomeCheck.ok) {
+        genomeStoredCorrupt = true;
+      } else {
+        record = mapped;
+      }
+    } catch {
+      genomeStoredCorrupt = true;
+    }
+
+    return {
+      genomeId: resolvedGenomeId,
+      record,
+      ablationStoredCorrupt,
+      genomeStoredCorrupt,
+    };
   }
 
   listChildGenomes(parentGenomeId: string): ResearchGenomeRecord[] {

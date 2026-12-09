@@ -50,6 +50,8 @@ export const MACRO_SERIES_META: Readonly<
   },
 };
 
+/** 허용 가능한 매크로 시리즈 조회 최소 기준일 (`1900-01-01`). */
+export const MIN_MACRO_SERIES_FROM_YMD = '19000101';
 /** 단일 조회 허용 최대 포괄 달력 일수 (`to - from <= 3,659`일 = 양 끝 포함 최대 `3,660`일). */
 export const MAX_MACRO_SERIES_SPAN_DAYS = 3660;
 const MAX_SPAN_DIFF_MS = (MAX_MACRO_SERIES_SPAN_DAYS - 1) * 86_400_000;
@@ -127,7 +129,7 @@ const parsedMacroQuerySchema = z
 /**
  * `URLSearchParams`로부터 `GET /api/data/macro-series` 쿼리를 엄격히 파싱·검증한다.
  * - 허용 키(`from`, `to`, 선택 `series`) 외의 임의 파라미터(`url`, `id`, `cosd` 등)는 즉시 거부한다.
- * - `from`, `to`는 실재 달력일(`YYYYMMDD`, 예: `20260230` 거부), `from <= to`, 최대 `3,660일`,
+ * - `from`, `to`는 실재 달력일(`YYYYMMDD`, 예: `20260230` 거부), `19000101 <= from <= to`, 최대 `3,660일`,
  *   `to <= 서버 서울 오늘 + 1일`을 모두 만족해야 한다.
  */
 export function parseMacroSeriesSearchParams(
@@ -181,6 +183,14 @@ export function parseMacroSeriesSearchParams(
   if (!checked.success) {
     throw new MacroQueryValidationError(
       '조회 날짜 형식(YYYYMMDD), 실재 달력일 여부 또는 최대 허용 기간(3,660일)을 확인하세요.',
+    );
+  }
+  if (
+    checked.data.from < MIN_MACRO_SERIES_FROM_YMD ||
+    checked.data.to < MIN_MACRO_SERIES_FROM_YMD
+  ) {
+    throw new MacroQueryValidationError(
+      `조회 시작일(from)과 종료일(to)은 ${MIN_MACRO_SERIES_FROM_YMD} 이후여야 합니다.`,
     );
   }
 

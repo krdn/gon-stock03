@@ -13,11 +13,15 @@ import {
   MACRO_SERIES_TIMEOUT_MS,
   MAX_MACRO_CACHE_ENTRIES,
   MacroHistoryService,
+  buildFixedFredCsvUrl,
+  clampMacroBucketFromYmd,
   parseFredCsv,
+  resolveMacroBucketPlan,
 } from '../server/macro-history.ts';
 import { Store } from '../server/store.ts';
 import {
   ALLOWED_MACRO_SERIES,
+  MIN_MACRO_SERIES_FROM_YMD,
   MacroQueryValidationError,
   macroSeriesResponseSchema,
   parseMacroSeriesSearchParams,
@@ -130,8 +134,9 @@ test('FRED 브리지 기본 보안 상수 및 CSV 스냅샷 파싱(observation_d
   assert.throws(() => parseFredCsv('observation_date,SP500\n2026-01-01,.\n', 'SP500', '20261209'));
 });
 
-test('쿼리 입력 검증: 비실재 달력일·역전 구간·3,660일 초과·미래일(오늘+1일 초과)·미허용 시리즈/임의 파라미터 주입을 거부한다', () => {
+test('쿼리 입력 검증: 비실재 달력일·1900년 이전 하한 미만·역전 구간·3,660일 초과·미래일(오늘+1일 초과)·미허용 시리즈/임의 파라미터 주입을 거부한다', () => {
   const serverToday = '20261209';
+  assert.equal(MIN_MACRO_SERIES_FROM_YMD, '19000101');
 
   const valid = parseMacroSeriesSearchParams(
     new URLSearchParams('from=20250515&to=20261210&series=SP500,DGS10'),
@@ -143,9 +148,23 @@ test('쿼리 입력 검증: 비실재 달력일·역전 구간·3,660일 초과�
     series: ['SP500', 'DGS10'],
   });
 
+  // 하한 경계값(19000101)은 정상 허용
+  const minBoundary = parseMacroSeriesSearchParams(
+    new URLSearchParams('from=19000101&to=19001231&series=SP500'),
+    serverToday,
+  );
+  assert.deepEqual(minBoundary, {
+    from: '19000101',
+    to: '19001231',
+    series: ['SP500'],
+  });
+
   const invalidQueries = [
     '',
     'from=20260101',
+    'from=18991231&to=19000105', // from < 19000101
+    'from=18000101&to=18001231', // from, to 모두 < 19000101
+    'from=18991231&to=18991231', // 하한 직전 단일일
     'from=20260230&to=20260305', // 존재하지 않는 달력일
     'from=20260501&to=20260430', // from > to
     'from=20161201&to=20261210', // 3,662일 (> 3,660일)
@@ -163,6 +182,82 @@ test('쿼리 입력 검증: 비실재 달력일·역전 구간·3,660일 초과�
       `Expected query "${qs}" to be rejected with MacroQueryValidationError`,
     );
   }
+});
+
+test('1900년 이전 하한 이중 가드: service.query 거부 및 내부 버킷 시작일 하한(19000101) 클램프가 캐시·single-flight 우회를 차단한다', async () => {
+  const fixedNowMs = Date.parse('2026-12-09T04:00:00Z');
+  let transportCalls = 0;
+
+  // 1) 내부 버킷 하한 클램프 함수 및 URL 빌더 검증
+  assert.equal(clampMacroBucketFromYmd('18000101'), '19000101');
+  assert.equal(clampMacroBucketFromYmd('18991231'), '19000101');
+  assert.equal(clampMacroBucketFromYmd('19000101'), '19000101');
+  assert.equal(clampMacroBucketFromYmd('20250101'), '20250101');
+
+  assert.deepEqual(resolveMacroBucketPlan('18500101', '20261209'), {
+    bucketKind: 'extended',
+    desiredBucketFromYmd: '19000101',
+    effectiveRequiredFromYmd: '19000101',
+  });
+  // 서버 오늘 일자가 1900년 초반인 가상 경계에서도 defaultBucketFromYmd가 19000101 미만으로 내려가지 않음
+  assert.deepEqual(resolveMacroBucketPlan('19010101', '19050101'), {
+    bucketKind: 'default',
+    desiredBucketFromYmd: '19000101',
+    effectiveRequiredFromYmd: '19010101',
+  });
+  assert.equal(
+    buildFixedFredCsvUrl('SP500', '18500101'),
+    `${FRED_FIXED_ORIGIN}${FRED_FIXED_CSV_PATH}?id=SP500&cosd=1900-01-01`,
+  );
+
+  // 2) MacroHistoryService.query 직접 호출 시에도 from/to < 19000101은 외부 호출 0회로 즉시 MacroQueryValidationError 거부
+  const service = new MacroHistoryService({
+    now: () => fixedNowMs,
+    transport: async input => {
+      transportCalls += 1;
+      const id = new URL(String(input)).searchParams.get('id') as MacroSeriesId;
+      return makeFredResponse(id, FRED_CSV_FIXTURES[id]);
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      service.query({
+        from: '18991231',
+        to: '19000105',
+        series: ['SP500'],
+      }),
+    err => err instanceof MacroQueryValidationError && err.status === 400,
+  );
+  await assert.rejects(
+    () =>
+      service.query({
+        from: '18000101',
+        to: '18001231',
+        series: ['SP500'],
+      }),
+    err => err instanceof MacroQueryValidationError && err.status === 400,
+  );
+  assert.equal(transportCalls, 0);
+
+  // 3) 하한 경계값(19000101) 요청은 확장 버킷(19000101)으로 수집 후 즉시 캐시 적중되어 재호출 시 외부 fetch 0회
+  const first = await service.query({
+    from: '19000101',
+    to: '19050101',
+    series: ['SP500'],
+  });
+  assert.equal(first.series.SP500?.ok, true);
+  assert.equal(first.series.SP500?.cached, false);
+  assert.equal(transportCalls, 1);
+
+  const second = await service.query({
+    from: '19000101',
+    to: '19020101',
+    series: ['SP500'],
+  });
+  assert.equal(second.series.SP500?.ok, true);
+  assert.equal(second.series.SP500?.cached, true);
+  assert.equal(transportCalls, 1);
 });
 
 test('네트워크 보안 가드: redirect=error, 응답 origin 재검증, text/html 차단, 512KiB 스트리밍 즉시 중단, 타임아웃을 검증한다', async () => {
@@ -490,6 +585,8 @@ test('server/http.ts GET /api/data/macro-series 라우트가 기존 /api/data/* 
     // 2) 잘못된 쿼리 -> HTTP 400 (업스트림 URL/스택 미노출)
     for (const bad of [
       '',
+      '?from=18991231&to=19000105',
+      '?from=18000101&to=18001231',
       '?from=20260230&to=20260301',
       '?from=20260101&&to=20261130',
       '?from=20260101&to=20261225',

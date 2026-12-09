@@ -38,6 +38,77 @@ export interface DailyRun extends DailyInput {
 export type Exchange = 'KOSPI' | 'KOSDAQ';
 export const masterUrl = (exchange: Exchange) => `https://new.real.download.dws.co.kr/common/master/${exchange.toLowerCase()}_code.mst.zip`;
 
+/**
+ * KIS 공개 업종코드 마스터(`idxcode.mst.zip`, 시장구분 `'0'`) 기준 KOSPI 공식 표준 업종코드 매핑 테이블.
+ * 시장·규모·배당·변동성 지수 코드(`0001`~`0004`, `0163`~`0503`)는 제외하고 표준 업종코드 24종만 수록한다.
+ */
+export const KOSPI_STANDARD_SECTOR_BY_CODE: ReadonlyMap<string, string> = new Map<string, string>([
+  ['0005', '음식료·담배'],
+  ['0006', '섬유·의류'],
+  ['0007', '종이·목재'],
+  ['0008', '화학'],
+  ['0009', '제약'],
+  ['0010', '비금속'],
+  ['0011', '금속'],
+  ['0012', '기계·장비'],
+  ['0013', '전기·전자'],
+  ['0014', '의료·정밀기기'],
+  ['0015', '운송장비·부품'],
+  ['0016', '유통'],
+  ['0017', '전기·가스'],
+  ['0018', '건설'],
+  ['0019', '운송·창고'],
+  ['0020', '통신'],
+  ['0021', '금융'],
+  ['0024', '증권'],
+  ['0025', '보험'],
+  ['0026', '일반서비스'],
+  ['0027', '제조'],
+  ['0028', '부동산'],
+  ['0029', 'IT 서비스'],
+  ['0030', '오락·문화'],
+]);
+
+/**
+ * KIS 공개 업종코드 마스터(`idxcode.mst.zip`, 시장구분 `'1'`) 기준 KOSDAQ 공식 표준 업종코드 매핑 테이블.
+ * 시장·규모·소속부·거버넌스 지수 코드(`1001`~`1004`, `1042`~`1331`)는 제외하고 표준 업종코드 22종만 수록한다.
+ */
+export const KOSDAQ_STANDARD_SECTOR_BY_CODE: ReadonlyMap<string, string> = new Map<string, string>([
+  ['1006', '일반서비스'],
+  ['1009', '제조'],
+  ['1010', '건설'],
+  ['1011', '유통'],
+  ['1013', '운송·창고'],
+  ['1014', '금융'],
+  ['1015', '오락·문화'],
+  ['1019', '음식료·담배'],
+  ['1020', '섬유·의류'],
+  ['1021', '종이·목재'],
+  ['1022', '출판·매체복제'],
+  ['1023', '화학'],
+  ['1024', '제약'],
+  ['1025', '비금속'],
+  ['1026', '금속'],
+  ['1027', '기계·장비'],
+  ['1028', '전기·전자'],
+  ['1029', '의료·정밀기기'],
+  ['1030', '운송장비·부품'],
+  ['1031', '기타제조'],
+  ['1032', '통신'],
+  ['1033', 'IT 서비스'],
+]);
+
+/**
+ * 종목 마스터 꼬리 레코드의 4자리 표준 업종코드(`bstp_medm_div_code` · `bstp_larg_div_code`)를
+ * 공식 업종명으로 변환한다. `'0000'`(미분류) 또는 미등록 코드는 `undefined`를 반환한다.
+ */
+export function resolveMasterStandardSector(exchange: Exchange, rawCode: string): string | undefined {
+  if (!/^\d{4}$/.test(rawCode) || rawCode === '0000') return undefined;
+  return exchange === 'KOSPI'
+    ? KOSPI_STANDARD_SECTOR_BY_CODE.get(rawCode)
+    : KOSDAQ_STANDARD_SECTOR_BY_CODE.get(rawCode);
+}
+
 export function masterSourceLabel(state?: MasterState) {
   if (!state?.lastSuccessAt) return '목록 출처 미확인';
   if (state.source === masterUrl(state.exchange) && /^[a-f0-9]{64}$/.test(state.sha256 ?? '')) return 'KIS 공개 종목 마스터';
