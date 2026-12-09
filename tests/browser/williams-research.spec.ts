@@ -539,3 +539,243 @@ test('failed 런 자동선택 제외, 단기 런 SMA 120 워밍업 경고, 빈 �
   await expect(page.getByRole('article', { name: /삼성전자 단순 보유/ })).toHaveCount(0);
   await expect(page.getByRole('article', { name: /KODEX 200 단순 보유/ })).toHaveCount(0);
 });
+
+test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+FRED 원클릭 묶음 수집, 6단계 Ablation, 베이스라인·레버리지 스위칭 및 모바일 390px 무오버플로를 검증한다', async ({
+  page,
+}) => {
+  const LEV_RUN_ID = '12263000-1111-4222-8333-444455556666';
+  const FX_RUN_ID = '26124000-1111-4222-8333-444455557777';
+
+  const baseFixture = buildKodexFixture(RUN_ID, { code: '069500', qualityState: 'passed' });
+  const levFixture = buildKodexFixture(LEV_RUN_ID, { code: '122630', qualityState: 'passed' });
+  const fxFixture = buildKodexFixture(FX_RUN_ID, { code: '261240', qualityState: 'passed' });
+
+  // 적극 공격(>= +1.5)과 위험 차단(<= -1.5)이 모두 발생하도록 결정론적 매크로 시계열 구성
+  const spxObs = baseFixture.bars.map((b, idx) => ({
+    date: b.date,
+    value: Number((5800 + idx * 4.2 + Math.sin(idx * 0.25) * 65).toFixed(2)),
+  }));
+  const ndxObs = baseFixture.bars.map((b, idx) => ({
+    date: b.date,
+    value: Number((18900 + idx * 14 + Math.sin(idx * 0.25) * 230).toFixed(2)),
+  }));
+  const vixObs = baseFixture.bars.map((b, idx) => ({
+    date: b.date,
+    value: idx % 13 === 0 ? 27.4 : 15.6,
+  }));
+  const dgsObs = baseFixture.bars.map((b, idx) => ({
+    date: b.date,
+    value: Number((4.15 + (idx % 17 === 0 ? 0.11 : 0)).toFixed(2)),
+  }));
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  let storedRuns: DailyRun[] = [];
+  const startedCodes: string[] = [];
+  let macroGetCalls = 0;
+
+  const detailById = new Map([
+    [baseFixture.run.id, baseFixture],
+    [levFixture.run.id, levFixture],
+    [fxFixture.run.id, fxFixture],
+  ]);
+  const fixtureByCode = new Map([
+    ['069500', baseFixture],
+    ['122630', levFixture],
+    ['261240', fxFixture],
+  ]);
+  const pendingByRunId = new Map<string, DailyRun>();
+
+  await setupCommonRoutes(page, {
+    getRuns: () => storedRuns,
+    getDetail: id => detailById.get(id) ?? null,
+  });
+
+  await page.route('**/api/data/daily', async route => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ json: { runs: storedRuns } });
+    }
+    const body = route.request().postDataJSON() as {
+      code: string;
+      from: string;
+      to: string;
+      adjustment: 'adjusted' | 'raw';
+    };
+    startedCodes.push(body.code);
+    const matched = fixtureByCode.get(body.code)!;
+    const initialRun: DailyRun = {
+      ...matched.run,
+      from: body.from,
+      to: body.to,
+      nextDate: body.from,
+      coverageComplete: false,
+    };
+    pendingByRunId.set(initialRun.id, matched.run);
+    return route.fulfill({ json: { run: initialRun } });
+  });
+
+  await page.route('**/api/data/daily/step', async route => {
+    const { id } = route.request().postDataJSON() as { id: string };
+    const completed = pendingByRunId.get(id)!;
+    storedRuns = [...storedRuns.filter(r => r.id !== completed.id), completed];
+    return route.fulfill({ json: { run: completed } });
+  });
+
+  await page.route('**/api/data/macro-series*', async route => {
+    macroGetCalls += 1;
+    const url = new URL(route.request().url());
+    const from = url.searchParams.get('from') ?? '20250515';
+    const to = url.searchParams.get('to') ?? '20261205';
+    return route.fulfill({
+      json: {
+        from,
+        to,
+        requestedAt: '2026-12-05T08:00:00.000Z',
+        series: {
+          SP500: {
+            id: 'SP500',
+            name: '미국 S&P 500 지수',
+            ok: true,
+            observations: spxObs,
+            fetchedAt: '2026-12-05T08:00:00.000Z',
+          },
+          NASDAQCOM: {
+            id: 'NASDAQCOM',
+            name: '미국 나스닥 종합지수',
+            ok: true,
+            observations: ndxObs,
+            fetchedAt: '2026-12-05T08:00:00.000Z',
+          },
+          VIXCLS: {
+            id: 'VIXCLS',
+            name: 'CBOE VIX 변동성 지수',
+            ok: true,
+            observations: vixObs,
+            fetchedAt: '2026-12-05T08:00:00.000Z',
+          },
+          DGS10: {
+            id: 'DGS10',
+            name: '미국 10년 국채 금리 (연준 H.15)',
+            ok: true,
+            observations: dgsObs,
+            fetchedAt: '2026-12-05T08:00:00.000Z',
+          },
+        },
+      },
+    });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/backtest/williams');
+
+  // 1) 상단 리서치 실험 모드 탭 키보드 전환 (① 기본 -> ② 장전 사전정보 조건부 알파 실험실)
+  const modeTablist = page.getByRole('tablist', { name: '리서치 실험 모드 선택' });
+  const basicTab = modeTablist.getByRole('tab', { name: /① 기본 무조건 돌파 분석/ });
+  const exAnteTab = modeTablist.getByRole('tab', { name: /② 장전 사전정보 조건부 알파 실험실/ });
+  await expect(basicTab).toHaveAttribute('aria-selected', 'true');
+  await basicTab.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(exAnteTab).toHaveAttribute('aria-selected', 'true');
+
+  // 2) 원클릭 묶음 수집 실행 -> 069500, 122630, 261240 순차 수집 + FRED 매크로 브리지 조회
+  const bundleBtn = page.getByRole('button', {
+    name: '장전 조건부 3종 일봉 + FRED 매크로 원클릭 묶음 수집',
+  });
+  await bundleBtn.click();
+
+  const exVerdict = page.getByRole('status', { name: '장전 조건부 알파 종합 판정' });
+  await expect(exVerdict).toBeVisible();
+  await expect(exVerdict).toContainText('Point-in-Time 시차 무결 (usDate < T · DGS10 H.15 T-2 보정)');
+  expect(startedCodes).toEqual(['069500', '122630', '261240']);
+  expect(macroGetCalls).toBeGreaterThanOrEqual(1);
+
+  const statusStrip = page.getByLabel('조건부 실험실 데이터 연결 현황');
+  await expect(statusStrip).toContainText('4 / 4 정상');
+  await expect(statusStrip).toContainText('122630');
+  await expect(statusStrip).toContainText('261240');
+
+  // 3) 6단계 Ablation 테이블·차트·버킷 단조성·하위 기간 안정성·신선도 감사 표 확인
+  const ablationTable = page.getByRole('table', {
+    name: '6단계 장전 조건부 Ablation 상세 비교표',
+  });
+  await expect(ablationTable.locator('tbody tr')).toHaveCount(6);
+  await expect(
+    page.getByRole('img', {
+      name: /6단계 장전 조건부 Ablation 누적 자산곡선 및 낙폭 비교 차트/,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('table', { name: '4단계 장전 레짐 버킷 사후 단조성 검증표' }).locator('tbody tr'),
+  ).toHaveCount(4);
+  await expect(
+    page.getByRole('table', { name: '전반기와 후반기 하위 기간 안정성 비교표' }).locator('tbody tr'),
+  ).toHaveCount(6);
+  await expect(
+    page.getByRole('table', { name: '외부 사전정보 시차 및 신선도 감사 표' }).locator('tbody tr'),
+  ).toHaveCount(5);
+
+  // 4) 무통신 즉시 재계산 검증: Baseline A -> Baseline B 전환 및 레버리지 스위칭 토글
+  let postAfterReady = 0;
+  page.on('request', req => {
+    if (req.method() === 'POST') postAfterReady += 1;
+  });
+
+  const baselineSelect = page.getByLabel('기준 베이스라인 전략 (전환 즉시 6단계 재계산)');
+  const step0Card = page.getByRole('article', { name: '0. 무조건 Baseline' });
+  const beforeBaseRet = await step0Card.locator('.wr-strat-return').innerText();
+
+  // Baseline A -> Baseline B 전환 시 기준선 설명 즉시 반영 확인
+  await baselineSelect.selectOption('baseline_b_raw');
+  await expect(exVerdict).toContainText('Baseline B (K=0.5 · 순수 원형)');
+
+  // Baseline B -> Baseline C (적응형 Noise 20 · SMA 20) 전환 시 무통신 수익률 즉시 재계산 확인
+  await baselineSelect.selectOption('baseline_c_adaptive_sma20');
+  await expect(exVerdict).toContainText('Baseline C (Noise 20 · SMA 20)');
+  const afterBaseRet = await step0Card.locator('.wr-strat-return').innerText();
+  expect(afterBaseRet).not.toBe(beforeBaseRet);
+
+  // 다시 Baseline B로 복원 후 레버리지 스위칭 검증
+  await baselineSelect.selectOption('baseline_b_raw');
+
+  // Step 5 체결 로그에서 122630 레버리지 스위칭 확인 및 토글 해제 시 0회 전환 확인
+  const stepLogTabs = page.getByRole('tablist', { name: '조건부 실험 단계별 체결 로그 선택' });
+  await stepLogTabs.getByRole('tab', { name: /5\. 통합 \+ 레버리지 스위칭/ }).click();
+
+  const levCheckbox = page.getByRole('checkbox', {
+    name: 'Step 5 강세일 122630 레버리지 스위칭',
+  });
+  await expect(levCheckbox).toBeChecked();
+  const step5Card = page.getByRole('article', { name: '5. 통합 + 레버리지 스위칭' });
+  await levCheckbox.uncheck();
+  await expect(step5Card).toContainText('0회 · 결측스킵 0회');
+  await levCheckbox.check();
+  expect(postAfterReady).toBe(0);
+
+  // 5) 데스크톱 1440×900 및 모바일 390×844 가로 오버플로 0px + 기본 탭 복귀 무회귀 검증
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+  ).toBe(true);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(exVerdict).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+  ).toBe(true);
+
+  await basicTab.click();
+  await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toBeVisible();
+  await expect(
+    page.getByRole('table', { name: 'K 곱하기 추세 이평 30개 조합 민감도 히트맵' }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+  ).toBe(true);
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
