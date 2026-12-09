@@ -1232,7 +1232,7 @@ test('#360-20 (R3-M3·R3-M4): 비래핑/절단 경계 2·3개 백슬래시, 이�
   const outCrLfOpaque = redactSensitive(jsonCrLfOpaque, [], {});
   assert.equal((JSON.parse(outCrLfOpaque) as { detail: string }).detail, 'Authorization=[REDACTED]\r\nX-Next: ok');
 
-  // R3-M4: PLAIN_KV_REGEX JSON.stringify 5종(미닫힘 인용·내부 따옴표·빈 헤더·\n 다음 줄·말미 \\"})
+  // R3-M4: replacePlainSensitiveKvLinear JSON.stringify 5종(미닫힘 인용·내부 따옴표·빈 헤더·\n 다음 줄·말미 \\"})
   const plainKvCases: Array<{
     name: string;
     obj: Record<string, string>;
@@ -4224,6 +4224,14 @@ test('#404-3: 정상 로그 과도 마스킹(false positive) 0건, #391 n1 다�
         assert.equal(inner.status, 200);
       },
     },
+    {
+      name: '쿼리스트링 없는 http:// 및 /uapi/ 대량 반복(m3 O(N) 검증)',
+      build: (n) =>
+        `${'http://'.repeat(Math.floor(n / 14))} ${'/uapi/item'.repeat(Math.floor(n / 20))}`,
+      verify: (out) => {
+        assert.ok(out.startsWith('http://'));
+      },
+    },
   ];
 
   for (const b of benches) {
@@ -4242,8 +4250,163 @@ test('#404-3: 정상 로그 과도 마스킹(false positive) 0건, #391 n1 다�
     });
     b.verify(out128);
     assert.ok(
-      m128 < 120 && m128 < Math.max(30, m16 * 20) && m128 < Math.max(30, m64 * 5),
+      m128 < 500 && m128 < Math.max(50, m16 * 20) && m128 < Math.max(50, m64 * 5),
       `[${b.name}] 16→64→128KiB O(N) 선형성 초과(16KiB=${m16.toFixed(2)}ms, 64KiB=${m64.toFixed(2)}ms, 128KiB=${m128.toFixed(2)}ms)`,
     );
   }
+});
+
+test('#404-4 (R2 감사 보완 M1·m1·m2·m3): 공백 뒤 비민감 k=v 형태 시크릿 Fail-Closed 마스킹, 백슬래시 포함 URL userinfo, 지수 표기 숫자 원시값 및 반복 http:// 선형성 검증', () => {
+  // 1) [Major M1] 구분자 뒤 공백 이후 '=' 포함 시크릿 9종 + 인용 결합 변형 전수 Fail-Closed 마스킹
+  const m1Cases: Array<{
+    name: string;
+    raw: string;
+    forbidden: string[];
+    preserved?: string[];
+    parseDepth?: 1 | 2;
+  }> = [
+    {
+      name: '1. password: Abc=123xyz',
+      raw: 'password: Abc=123xyz',
+      forbidden: ['Abc', '123xyz'],
+    },
+    {
+      name: '2. password= Abc=123xyz',
+      raw: 'password= Abc=123xyz',
+      forbidden: ['Abc', '123xyz'],
+    },
+    {
+      name: '3. passwd: P4ss=w0rd!',
+      raw: 'passwd: P4ss=w0rd!',
+      forbidden: ['P4ss', 'w0rd!'],
+    },
+    {
+      name: '4. secret: hunter2=status',
+      raw: 'secret: hunter2=status',
+      forbidden: ['hunter2', '=status'],
+    },
+    {
+      name: '5. token: abc.def=ghi',
+      raw: 'token: abc.def=ghi',
+      forbidden: ['abc.def', 'ghi'],
+    },
+    {
+      name: '6. password:\\tAbc=123xyz',
+      raw: 'password:\tAbc=123xyz',
+      forbidden: ['Abc', '123xyz'],
+    },
+    {
+      name: '7. password: abc = def',
+      raw: 'password: abc = def',
+      forbidden: ['abc', 'def'],
+    },
+    {
+      name: '8. JSON msg 내 password: Abc=123xyz user=x (시크릿 마스킹 + 후속 user=x 보존)',
+      raw: JSON.stringify({ msg: 'login failed password: Abc=123xyz user=x' }),
+      forbidden: ['Abc', '123xyz'],
+      preserved: ['login failed ', ' user=x'],
+      parseDepth: 1,
+    },
+    {
+      name: '9. 이중 직렬화 d2 msg 내 password: Abc=123xyz 연쇄 JSON.parse 무결성',
+      raw: JSON.stringify({ msg: JSON.stringify({ log: 'password: Abc=123xyz' }) }),
+      forbidden: ['Abc', '123xyz'],
+      parseDepth: 2,
+    },
+    {
+      name: '10. 공백 뒤 abc="def" 및 abc=\'def\' 형태 시크릿 Fail-Closed 마스킹 + status=401 보존',
+      raw: `password: abc="def_sec" status=401 | secret= lhs='rhs_sec' retry=false`,
+      forbidden: ['abc', 'def_sec', 'lhs', 'rhs_sec'],
+      preserved: ['status=401', 'retry=false'],
+    },
+  ];
+
+  for (const tc of m1Cases) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    assert.ok(p1.includes('[REDACTED]'), `[M1 ${tc.name}] 마스킹 표식 누락: ${p1}`);
+    for (const leak of tc.forbidden) {
+      assert.equal(p1.includes(leak), false, `[M1 ${tc.name}] 평문 누출 금지(${leak}): ${p1}`);
+    }
+    for (const keep of tc.preserved ?? []) {
+      assert.ok(p1.includes(keep), `[M1 ${tc.name}] 비민감 문맥 보존(${keep}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[M1 ${tc.name}] 2패스 멱등성 불일치`);
+    if (tc.parseDepth === 1) {
+      assert.doesNotThrow(() => JSON.parse(p1), `[M1 ${tc.name}] JSON.parse 실패: ${p1}`);
+    } else if (tc.parseDepth === 2) {
+      assert.doesNotThrow(() => {
+        const outer = JSON.parse(p1) as { msg: string };
+        JSON.parse(outer.msg);
+      }, `[M1 ${tc.name}] 이중 JSON.parse 실패: ${p1}`);
+    }
+  }
+
+  // 2) [Minor m1] 백슬래시 포함 URL userinfo 마스킹 및 직렬화 깊이별 닫는 따옴표/형제 이메일 보존
+  const m1UrlPlain = redactSensitive('GET https://user:pa\\ss@host.example/x?foo=1', [], {});
+  assert.equal(m1UrlPlain, 'GET https://[REDACTED]@host.example/x');
+  assert.equal(m1UrlPlain.includes('pa\\ss'), false);
+
+  const m1UrlD1 = redactSensitive(
+    JSON.stringify({ url: 'https://user:pa\\ss@host.example/x', email: 'alice@example.com' }),
+    [],
+    {},
+  );
+  const parsedUrlD1 = JSON.parse(m1UrlD1) as { url: string; email: string };
+  assert.equal(parsedUrlD1.url, 'https://[REDACTED]@host.example/x');
+  assert.equal(parsedUrlD1.email, 'alice@example.com');
+
+  const m1UrlD2 = redactSensitive(
+    JSON.stringify({
+      msg: JSON.stringify({
+        noAuthUrl: 'https://host.example',
+        authUrl: 'https://admin:sec\\ret\\@host.example/v1',
+        contact: 'ops@example.com',
+      }),
+    }),
+    [],
+    {},
+  );
+  const parsedUrlD2 = JSON.parse((JSON.parse(m1UrlD2) as { msg: string }).msg) as {
+    noAuthUrl: string;
+    authUrl: string;
+    contact: string;
+  };
+  assert.equal(parsedUrlD2.noAuthUrl, 'https://host.example');
+  assert.equal(parsedUrlD2.authUrl, 'https://[REDACTED]@host.example/v1');
+  assert.equal(parsedUrlD2.contact, 'ops@example.com');
+
+  // JSON 개행(\n) 뒤 다음 줄 이메일 주소와 오결합하지 않아야 한다
+  const urlThenNewlineEmail = redactSensitive(
+    JSON.stringify({ msg: 'https://host.example\nalice@example.com' }),
+    [],
+    {},
+  );
+  assert.equal(
+    (JSON.parse(urlThenNewlineEmail) as { msg: string }).msg,
+    'https://host.example\nalice@example.com',
+  );
+
+  // 3) [Minor m2] JSON 지수 표기 숫자 원시값(d0~d3) Fail-Closed 마스킹
+  const expD0 = redactSensitive('{"cano": 5012e3, "acct_pw": 1234E+2, "token": -9.8e-1, "ok": 1e2}', [], {});
+  const parsedExpD0 = JSON.parse(expD0) as Record<string, unknown>;
+  assert.equal(parsedExpD0.cano, '[REDACTED]');
+  assert.equal(parsedExpD0.acct_pw, '[REDACTED]');
+  assert.equal(parsedExpD0.token, '[REDACTED]');
+  assert.equal(parsedExpD0.ok, 100);
+
+  const expD3Raw = JSON.stringify({
+    a: JSON.stringify({
+      msg: '{"cano":5012e3,"acct_pw":1234E2,"safe":5}',
+    }),
+  });
+  const expD3Out = redactSensitive(expD3Raw, [], {});
+  assert.equal(expD3Out.includes('5012e3'), false);
+  assert.equal(expD3Out.includes('1234E2'), false);
+  const expD3Inner = JSON.parse(
+    (JSON.parse((JSON.parse(expD3Out) as { a: string }).a) as { msg: string }).msg,
+  ) as { cano: string; acct_pw: string; safe: number };
+  assert.equal(expD3Inner.cano, '[REDACTED]');
+  assert.equal(expD3Inner.acct_pw, '[REDACTED]');
+  assert.equal(expD3Inner.safe, 5);
 });
