@@ -1,7 +1,17 @@
 import { isoDay } from '../shared/krx-calendar.ts';
 import { afterCloseBuffer, exchangeNotice, type ExchangeNotice } from '../shared/trading-policy.ts';
 import { createHash } from 'node:crypto';
-import { dailyInput, addDays, masterUrl, type DailyInput, type DailyPrice, type DailyRun, type Exchange, type MasterSnapshot } from '../shared/market-data.ts';
+import {
+  addDays,
+  dailyInput,
+  masterUrl,
+  resolveMasterStandardSector,
+  type DailyInput,
+  type DailyPrice,
+  type DailyRun,
+  type Exchange,
+  type MasterSnapshot,
+} from '../shared/market-data.ts';
 import { emptyStatus } from '../shared/status.ts';
 import {
   configuredExchangeNotice,
@@ -28,25 +38,60 @@ export class MarketDataClosedError extends Error {
   }
 }
 
+/**
+ * 표준 업종코드(`bstp_medm_div_code` · `bstp_larg_div_code`)가 `'0000'`/미매핑인 비-ETF 종목에 한해
+ * 보조 폴백으로 사용하는 유효 KRX 섹터지수 플래그(`KOSPI tail[26..39]`, `KOSDAQ tail[21..34]`).
+ * 구 `krx_car_yn` 자리였던 슬롯 0(`KOSPI tail[25]`, `KOSDAQ tail[20]`)은 원천 마스터에서
+ * 저PBR 150개사 플래그로 전용되어 비자동차 오분류를 일으키므로 제외한다.
+ */
+const VALID_KRX_SECTOR_FLAGS = [
+  '반도체',
+  '바이오',
+  '은행',
+  '',
+  '에너지·화학',
+  '철강',
+  '',
+  '미디어·통신',
+  '건설',
+  '',
+  '증권',
+  '선박',
+  '보험',
+  '운송',
+] as const;
+
+/**
+ * CP949(`euc-kr`) 고정폭 KIS 종목 마스터(`kospi_code.mst` · `kosdaq_code.mst`) 바이트를 파싱한다.
+ * - ETF(`group === 'EF'`)는 기초자산 투시 합산 및 섹터 편중 경고 호환을 위해 `sector: undefined`를 유지한다.
+ * - 비-ETF 종목은 ① 중분류(`tail[7..10]`) → ② 대분류(`tail[3..6]`) → ③ 슬롯 0을 제외한 유효 KRX 섹터 플래그 순으로 결정하며,
+ *   모두 부재 시 임의 값을 발명하지 않고 `undefined`로 둔다.
+ */
 export function parseMaster(bytes: Buffer, exchange: Exchange): MasterSnapshot {
   let content: string;
   try { content = new TextDecoder('euc-kr', { fatal: true }).decode(bytes); }
   catch { throw new Error('종목 마스터 문자 인코딩이 올바르지 않습니다.'); }
   const tail = exchange === 'KOSPI' ? 227 : 221;
+  const krxSectorStartOffset = exchange === 'KOSPI' ? 26 : 21;
   const rows: MasterSnapshot['rows'] = []; const seen = new Set<string>();
   for (const line of content.split(/\r?\n/)) {
     if (!line) continue;
     if (line.length <= 21 + tail) throw new Error('종목 마스터 고정폭 형식이 일치하지 않습니다.');
-    const group = line.slice(-tail, -tail + 2);
+    const tailSlice = line.slice(-tail);
+    const group = tailSlice.slice(0, 2);
     if (!['ST', 'MF', 'RT', 'SC', 'IF', 'DR', 'FS', 'EF'].includes(group)) continue;
     const code = line.slice(0, 9).trim(), isin = line.slice(9, 21).trim(), name = line.slice(21, -tail).trim();
     if (!/^[0-9A-Z]{6}$/.test(code) || !/^[A-Z0-9]{12}$/.test(isin) || !name || seen.has(code)) throw new Error('종목 마스터 코드·이름이 잘못되었거나 중복되었습니다.');
     const flagOffset = exchange === 'KOSPI' ? 60 : 55;
-    const flag = (offset: number) => line.at(-tail + offset) === 'Y' ? true : line.at(-tail + offset) === 'N' ? false : undefined;
-    // KIS master fields KRX자동차 through KRX섹터운송. KOSDAQ has five fewer flags before this block.
-    const sectorFlags = ['자동차','반도체','바이오','은행','','에너지·화학','철강','','미디어·통신','건설','','증권','선박','보험','운송'];
-    const sector = sectorFlags.find((label,i) => label && flag((exchange==='KOSPI'?25:20)+i)===true);
-    seen.add(code); rows.push({ code, isin, name, exchange, ...(sector && {sector}), kind: group === 'EF' ? 'etf' : 'stock', group, tradingHalted: flag(flagOffset), liquidation: flag(flagOffset + 1) });
+    const flag = (offset: number) => tailSlice[offset] === 'Y' ? true : tailSlice[offset] === 'N' ? false : undefined;
+    const kind = group === 'EF' ? 'etf' : 'stock';
+    const sector =
+      kind === 'etf'
+        ? undefined
+        : resolveMasterStandardSector(exchange, tailSlice.slice(7, 11)) ??
+          resolveMasterStandardSector(exchange, tailSlice.slice(3, 7)) ??
+          VALID_KRX_SECTOR_FLAGS.find((label, i) => label !== '' && flag(krxSectorStartOffset + i) === true);
+    seen.add(code); rows.push({ code, isin, name, exchange, ...(sector && {sector}), kind, group, tradingHalted: flag(flagOffset), liquidation: flag(flagOffset + 1) });
   }
   if (!rows.length) throw new Error('종목 마스터에 주식·ETF가 없습니다.');
   return { exchange, source: masterUrl(exchange), sha256: createHash('sha256').update(bytes).digest('hex'), collectedAt: new Date().toISOString(), rows };
