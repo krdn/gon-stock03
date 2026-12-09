@@ -1189,6 +1189,14 @@ test('401-2-417B. summarizeEtfWeightsFailure 단방향 선형 태그 제거 및 
     const shortPaddedDot = ['Ab9x', 'K2=='].join('') + '.' + ['Qr7v', 'L4=='].join(''); // 17자 (< 24)
     const bareHost = ['openapivts', 'koreainvestment', 'com'].join('.'); // 10.15.3 (세그먼트당 < 24, 총 28자)
     const partialEnvCompound = `hdr12abc.${runtimeEnvSecret}.tail98xyz`;
+    const ipv4Internal = ['10', '0', '12', '34'].join('.');
+    const ipv4Lan = ['192', '168', '0', '5'].join('.');
+    const internalLocalHost = ['kis-int', 'corp', 'local'].join('.');
+    const internalLanHost = ['gw-node1', 'lan'].join('.');
+    const internalSvcHost = ['order-api', 'internal'].join('.');
+    const internalCorpHost = ['broker-gw', 'corp'].join('.');
+    const sessionNodeToken = ['JSESSIONID', '4F2A9B1C'].join('.');
+    const hexPairToken = ['7f3a9c', '1b2e4d'].join('.');
 
     for (const [label, rawToken, probes] of [
       ['shortSegJwt', shortSegJwt, [jwtSeg1, jwtSeg2, jwtSeg3]],
@@ -1198,6 +1206,14 @@ test('401-2-417B. summarizeEtfWeightsFailure 단방향 선형 태그 제거 및 
       ['shortPaddedDot', shortPaddedDot, ['Ab9xK2', 'Qr7vL4']],
       ['bareHost', bareHost, ['openapivts', 'koreainvestment']],
       ['partialEnvCompound', partialEnvCompound, ['hdr12abc', runtimeEnvSecret, 'tail98xyz']],
+      ['ipv4Internal', ipv4Internal, ['10.0.12.34']],
+      ['ipv4Lan', ipv4Lan, ['192.168.0.5']],
+      ['internalLocalHost', internalLocalHost, ['kis-int', 'corp.local']],
+      ['internalLanHost', internalLanHost, ['gw-node1']],
+      ['internalSvcHost', internalSvcHost, ['order-api']],
+      ['internalCorpHost', internalCorpHost, ['broker-gw']],
+      ['sessionNodeToken', sessionNodeToken, ['JSESSIONID', '4F2A9B1C']],
+      ['hexPairToken', hexPairToken, ['7f3a9c', '1b2e4d']],
     ] as const) {
       const out = summarizeEtfWeightsFailure(new Error(`Upstream error ${rawToken}.`));
       for (const probe of probes) {
@@ -1206,8 +1222,14 @@ test('401-2-417B. summarizeEtfWeightsFailure 단방향 선형 태그 제거 및 
       assert.equal(out.includes('[REDACTED]'), true, `${label} 마스킹 마커 누락: ${out}`);
     }
 
-    // 3) 정상 실패 사유(일반 속성 경로·수치·버전·타임아웃 문구) 가독성 보존 검증
+    // 3) 정상 실패 사유(HTTP 500, 0.995, 99.5%, v1.2.3, res.body.getReader 등) 100% 보존 검증
     for (const readableMsg of [
+      'HTTP 500',
+      '0.995',
+      '99.5%',
+      'v1.2.3',
+      'res.body.getReader',
+      'Upstream HTTP 500: weight 0.995 (99.5%) schema v1.2.3 at res.body.getReader',
       'fetch failed: ETIMEDOUT after 5.0s.',
       'TypeError: res.body.getReader is not a function',
       'Invalid ratio 99.42 in output2.0.ratio (schema v1.2.3)',

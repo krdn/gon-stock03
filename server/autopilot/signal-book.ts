@@ -752,25 +752,62 @@ function stripAngleBracketBlocksLinear(input: string): string {
   return out.join('');
 }
 
+const IPV4_DOT_TOKEN_PATTERN =
+  /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const INTERNAL_DOMAIN_TLD_SET: ReadonlySet<string> = new Set([
+  'local',
+  'internal',
+  'corp',
+  'lan',
+  'intranet',
+  'private',
+  'arpa',
+  'svc',
+  'localhost',
+]);
+
 /**
  * 점(`.`)으로 분절된 복합 토큰(`seg1.seg2...`, 개별 세그먼트가 24자 미만인 경우 포함)이
- * 마스킹 대상 민감 토큰(JWT/JWS·서명 토큰·프리픽스 키·내부 호스트명 등)인지 판정한다(`#417`).
- * 숫자·버전(`99.5`, `v1.2.3`) 및 짧은 일반 속성 경로(`res.body.getReader`, `output2.0.ratio`)의 가독성은 보존한다.
+ * 마스킹 대상 민감 토큰(IPv4·내부 도메인·JWT/JWS·세션키·`hex.hex`·서명 토큰·프리픽스 키 등)인지 판정한다(`#417`, `PR #418 m4`).
+ * 일반 상태·수치·버전(`HTTP 500`, `0.995`, `99.5%`, `v1.2.3`) 및 짧은 일반 속성 경로(`res.body.getReader`, `output2.0.ratio`)는 보존한다.
  */
 function shouldRedactDotSegmentedToken(token: string): boolean {
   const segments = token.split('.');
   if (segments.length < 2) return false;
+  if (segments.length === 4 && IPV4_DOT_TOKEN_PATTERN.test(token)) {
+    return true;
+  }
   if (/^v?\d+(?:\.\d+)+$/i.test(token)) return false;
+  const lastSegLower = segments.at(-1)!.toLowerCase();
+  if (
+    INTERNAL_DOMAIN_TLD_SET.has(lastSegLower) &&
+    segments.every((s) => s.length >= 1 && /^[A-Za-z0-9_-]+$/.test(s)) &&
+    /[A-Za-z]/.test(segments[0]!)
+  ) {
+    return true;
+  }
   if (/^eyJ[A-Za-z0-9+/=_-]{3,}/.test(segments[0]!) || /[+/=]/.test(token)) {
     return true;
   }
   if (token.length >= 24) {
     return true;
   }
-  if (/(?:^|[._-])(?:sk|pk|rk|ak|tok|key|sec)[_-]/i.test(token)) {
+  if (
+    /(?:^|[._-])(?:sk|pk|rk|ak|tok|key|sec)[_-]/i.test(token) ||
+    /(?:^|[._-])(?:j?session(?:id)?|phpsessid|aspsessionid|connect[_-]?sid|sid|csrf|xsrf|auth|token|secret|passwd|pwd)(?:$|[._-])/i.test(
+      token,
+    )
+  ) {
     return true;
   }
-  if (token.length >= 15) {
+  if (
+    segments.every((s) => /^[0-9a-f]{4,}$/i.test(s)) &&
+    /[a-f]/i.test(token) &&
+    /\d/.test(token)
+  ) {
+    return true;
+  }
+  if (token.length >= 14) {
     const alnumMixedSegs = segments.filter(
       (s) => s.length >= 4 && /[A-Za-z]/.test(s) && /\d/.test(s),
     );

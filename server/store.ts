@@ -188,6 +188,16 @@ export type BrokerExecutionReconcileResult =
     };
 const SETTLED_PAPER_STATUSES = new Set<PaperOrder['status']>(['filled', 'cancelled', 'rejected']);
 
+const SAVE_SYNC_ATTEMPT_BUSY_CAP_MS = 200;
+const SAVE_SYNC_MAX_BUSY_ELAPSED_MS = 1_200;
+const SAVE_SYNC_RETRY_DELAYS_MS = [15, 35, 70] as const;
+const DAILY_CLOSE_ALLOWED_TOP_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(paperAutopilotDailyCloseSchema.shape),
+);
+const DAILY_CLOSE_ALLOWED_CARRIED_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(paperAutopilotDailyCloseSchema.shape.carriedPositions.element.shape),
+);
+
 /**
  * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED` / `database is locked`) 예외 여부를 판별한다.
  */
@@ -720,8 +730,9 @@ export class Store {
   }
   /**
    * `market_sync_runs` 진행·확정 상태 및 연동된 `autopilot_daily_close` 마감 동기화 메타데이터를 원자적으로 저장한다.
-   * - 최외곽 호출(`!this.db.isTransaction`)에서 일시적인 쓰기 잠금 경합(`SQLITE_BUSY`)이 발생하면
-   *   짧은 유한 지터 백오프(`15ms → 35ms → 70ms`)로 최대 3회 재시도해 장후 확정 상태 유실을 방지한다(`#417 n9`).
+   * - 최외곽 호출(`!this.db.isTransaction`)에서 쓰기 잠금 경합(`SQLITE_BUSY`)이 발생하면 시도당 `PRAGMA busy_timeout`을
+   *   짧은 상한(`200ms`, 호출자가 더 낮게 설정한 경우 그 값 유지)으로 캡핑하고 단조 시계 총 경과 상한(`1,200ms`) 안에서만
+   *   짧은 지터 백오프(`15ms → 35ms → 70ms`)로 재시도한 뒤 `finally`에서 기존 `busy_timeout`(`5,000ms`)을 복원한다(`#417 n9`, `PR #418 m1`).
    */
   saveSync(r: SyncRun) {
     const apply = () => {
@@ -749,18 +760,66 @@ export class Store {
       this.runInImmediateTx(apply);
       return;
     }
-    const retryDelaysMs = [15, 35, 70] as const;
+    let prevTimeoutMs = 5_000;
+    let mutatedBusyTimeout = false;
+    try {
+      const row = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: unknown } | undefined;
+      if (typeof row?.timeout === 'number' && Number.isFinite(row.timeout)) {
+        prevTimeoutMs = Math.max(0, Math.trunc(row.timeout));
+      }
+    } catch {
+      prevTimeoutMs = 5_000;
+    }
+    const baseAttemptCapMs = Math.min(prevTimeoutMs, SAVE_SYNC_ATTEMPT_BUSY_CAP_MS);
+    const startedMs = performance.now();
     const waitBuf = new Int32Array(new SharedArrayBuffer(4));
-    for (let attempt = 0; ; attempt++) {
-      try {
-        this.runInImmediateTx(apply);
-        return;
-      } catch (err) {
-        if (this.closed || !isSqliteBusyError(err) || attempt >= retryDelaysMs.length) {
-          throw err;
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const elapsedBeforeMs = Math.max(0, performance.now() - startedMs);
+        const remainingBeforeMs = SAVE_SYNC_MAX_BUSY_ELAPSED_MS - elapsedBeforeMs;
+        const attemptCapMs =
+          attempt === 0
+            ? baseAttemptCapMs
+            : Math.min(baseAttemptCapMs, Math.max(1, Math.floor(remainingBeforeMs)));
+        if (prevTimeoutMs > attemptCapMs) {
+          try {
+            this.db.exec(`PRAGMA busy_timeout = ${attemptCapMs}`);
+            mutatedBusyTimeout = true;
+          } catch {
+            // PRAGMA 적용 실패 시 기존 설정으로 계속 진행한다.
+          }
         }
-        const jitterMs = Math.floor(Math.random() * 6);
-        Atomics.wait(waitBuf, 0, 0, retryDelaysMs[attempt]! + jitterMs);
+        try {
+          this.runInImmediateTx(apply);
+          return;
+        } catch (err) {
+          const elapsedAfterMs = Math.max(0, performance.now() - startedMs);
+          const remainingAfterMs = SAVE_SYNC_MAX_BUSY_ELAPSED_MS - elapsedAfterMs;
+          if (
+            this.closed ||
+            !isSqliteBusyError(err) ||
+            attempt >= SAVE_SYNC_RETRY_DELAYS_MS.length ||
+            remainingAfterMs <= 0
+          ) {
+            throw err;
+          }
+          const jitterMs = Math.floor(Math.random() * 6);
+          const waitMs = Math.min(
+            Math.ceil(remainingAfterMs),
+            SAVE_SYNC_RETRY_DELAYS_MS[attempt]! + jitterMs,
+          );
+          if (waitMs > 0) {
+            Atomics.wait(waitBuf, 0, 0, waitMs);
+          }
+        }
+      }
+    } finally {
+      if (mutatedBusyTimeout && !this.closed) {
+        try {
+          this.db.exec(`PRAGMA busy_timeout = ${prevTimeoutMs}`);
+        } catch {
+          // 연결이 이미 닫힌 경우 복원 오류는 무시한다.
+        }
       }
     }
   }
@@ -5505,11 +5564,14 @@ export class Store {
   /**
    * SQLite `autopilot_daily_close.body` JSON을 역직렬화하고 `paperAutopilotDailyCloseSchema`(`z.strictObject`)로 검증한다.
    *
-   * [롤백 시 `strictObject` 호환 메모 (`#417 n3`)]
+   * [롤백 시 `strictObject` 호환 메모 (`#417 n3` · `PR #418 m3, n2`)]
    * - 쓰기·외부 계약 경계(`saveAutopilotDailyClose*`, `updateAutopilotDailyCloseSync`, `paperAutopilotSnapshotSchema`)는
    *   `z.strictObject`를 그대로 유지하여 미선언 키 유입을 Fail-Closed로 거부한다.
-   * - 반면 저장소 읽기 경계에서는 차기 릴리스가 선택 필드를 추가 기록한 뒤 본 버전으로 코드 롤백(`prod:ctl rollback`)되더라도
-   *   `unrecognized_keys` 예외로 기동 복구·마감 조회가 중단되지 않도록 현행 스키마 선언 키만 투영한 뒤 엄격 타입 검증을 수행한다.
+   * - 저장소 읽기 경계에서는 `shared/paper-autopilot.ts`의 `paperAutopilotDailyCloseSchema.shape` 및
+   *   `carriedPositions.element.shape`에서 직접 파생한 선언 키 집합만 투영한 뒤 엄격 타입 검증을 수행하여,
+   *   스키마 드리프트 없이 코드 롤백(`prod:ctl rollback`) 후 `unrecognized_keys` 기동·조회 실패를 방지한다.
+   * - 투영 읽기를 거친 레코드가 이후 동기화 상태 갱신(`updateAutopilotDailyCloseSync`, `saveSync` 대조, 기동 복구)으로
+   *   재저장(`UPDATE autopilot_daily_close`)될 때는 현행 선언 필드만 직렬화되어 저장되고 차기 버전의 미선언 선택 필드는 함께 정리된다.
    * - 단, PR #411(`37ad38db`) 이전 구 바이너리는 읽기 투영 없이 구 `z.strictObject`를 직접 호출하므로,
    *   `syncRunId`·`syncCompletedAt`·`syncReasonCode`가 영속화된 뒤 `#411` 이전 릴리스로 되돌릴 때는 사전 백업 스냅샷 복원(`prod:ctl restore`)을 병행한다.
    */
@@ -5522,17 +5584,15 @@ export class Store {
     if (direct.success) {
       return direct.data;
     }
-    const allowedTopKeys = new Set(Object.keys(paperAutopilotDailyCloseSchema.shape));
-    const allowedCarriedKeys = new Set(['code', 'qty', 'highestPrice', 'effectiveStopPrice']);
     const projected: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!allowedTopKeys.has(key)) continue;
+      if (!DAILY_CLOSE_ALLOWED_TOP_KEYS.has(key)) continue;
       if (key === 'carriedPositions' && Array.isArray(value)) {
         projected[key] = value.map((item) => {
           if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
           const cleanItem: Record<string, unknown> = {};
           for (const [itemKey, itemVal] of Object.entries(item as Record<string, unknown>)) {
-            if (allowedCarriedKeys.has(itemKey)) cleanItem[itemKey] = itemVal;
+            if (DAILY_CLOSE_ALLOWED_CARRIED_KEYS.has(itemKey)) cleanItem[itemKey] = itemVal;
           }
           return cleanItem;
         });
@@ -5662,29 +5722,37 @@ export class Store {
       try {
         const existing = this.parseStoredAutopilotDailyClose(String(row.body));
         const exactRunMatch = existing.syncRunId === r.runId;
-        const legacyEligibleRun =
-          r.status !== 'skipped' &&
-          (r.trigger === 'post_close' ||
-            (r.startedAt <= existing.completedAt &&
-              (r.finishedAt === null || r.finishedAt >= existing.completedAt)));
-        const sameDayLegacyRunningMatch =
+        if (exactRunMatch && existing.syncStatus !== 'running' && existing.syncCompletedAt) {
+          this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
+          continue;
+        }
+        let resolvedRun: SyncRun | null = null;
+        if (exactRunMatch) {
+          resolvedRun = r;
+        } else if (
           !existing.syncRunId &&
           existing.day === targetIsoDay &&
-          existing.syncStatus === 'running' &&
-          legacyEligibleRun;
-        if ((!exactRunMatch && !sameDayLegacyRunningMatch) || (existing.syncStatus !== 'running' && existing.syncCompletedAt)) {
+          existing.syncStatus === 'running'
+        ) {
+          // [PR #418 m2] 레거시 행(syncRunId == null)은 findLegacyPostCloseSyncRun과 동일한 0 > 1 > 2 버킷 우선순위로 확정 대상을 선택한다.
+          const preferred = this.findLegacyPostCloseSyncRun(r.targetDate, existing.completedAt);
+          if (preferred && preferred.status !== 'running') {
+            resolvedRun = preferred;
+          }
+        }
+        if (!resolvedRun) {
           this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
           continue;
         }
         const safeCompletedAt =
-          typeof r.finishedAt === 'string' && !Number.isNaN(Date.parse(r.finishedAt))
-            ? new Date(Date.parse(r.finishedAt)).toISOString()
+          typeof resolvedRun.finishedAt === 'string' && !Number.isNaN(Date.parse(resolvedRun.finishedAt))
+            ? new Date(Date.parse(resolvedRun.finishedAt)).toISOString()
             : fallbackIso;
-        const safeRunId = (existing.syncRunId ?? r.runId).slice(0, 80) || null;
-        const safeReason = r.reasonCode ? r.reasonCode.slice(0, 80) : null;
+        const safeRunId = (existing.syncRunId ?? resolvedRun.runId).slice(0, 80) || null;
+        const safeReason = resolvedRun.reasonCode ? resolvedRun.reasonCode.slice(0, 80) : null;
         const updated = paperAutopilotDailyCloseSchema.parse({
           ...existing,
-          syncStatus: r.status,
+          syncStatus: resolvedRun.status,
           syncRunId: safeRunId,
           syncCompletedAt: safeCompletedAt,
           syncReasonCode: safeReason,

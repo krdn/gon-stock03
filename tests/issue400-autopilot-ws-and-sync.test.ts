@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { isKrxTradingDay, krxTradingDates } from '../shared/krx-calendar.ts';
 import type { StoredBar } from '../shared/market-data.ts';
+import { paperAutopilotDailyCloseSchema } from '../shared/paper-autopilot.ts';
 import { PaperAutopilot } from '../server/autopilot/service.ts';
 import { KisClient } from '../server/kis.ts';
 import { MarketData } from '../server/market-data.ts';
@@ -1972,6 +1973,270 @@ test('#417-B (n7 · n8 · n9 · n3): disarm 워처 키 정리·레거시 post_cl
       assert.equal(priorComplete.closingEquity, 10_200_000);
     } finally {
       rolledBackStore.close();
+    }
+
+    // [n2] 롤백 투영 읽기 후 기동 복구 재저장을 거친 SQLite 원시 JSON 본문에는 선언 필드만 남고 미선언 필드는 정리됨
+    const verifyRawDb = new DatabaseSync(dbPath);
+    try {
+      const persistedRow = verifyRawDb
+        .prepare('SELECT body FROM autopilot_daily_close WHERE account = ? AND day = ?')
+        .get('acct-n3', '2026-12-07') as { body: string } | undefined;
+      assert.ok(persistedRow);
+      const rawPersistedObj = JSON.parse(persistedRow.body) as Record<string, unknown>;
+      assert.equal('futureDiagnosticField' in rawPersistedObj, false);
+      const rawCarried = (rawPersistedObj.carriedPositions as Array<Record<string, unknown>>)[0]!;
+      assert.equal('futurePositionTag' in rawCarried, false);
+      assert.deepEqual(
+        Object.keys(rawCarried).sort(),
+        Object.keys(paperAutopilotDailyCloseSchema.shape.carriedPositions.element.shape).sort(),
+      );
+    } finally {
+      verifyRawDb.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('#418 R2 (m1 · m2): saveSync 실측 잠금 대기 상한(<=1.8초)·busy_timeout(5000ms) 복원 및 saveSync 경로 레거시 버킷 우선순위(0>1>2) 일관성을 검증한다', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-pr418-r2-store-'));
+  const dbPath = join(tmpDir, 'workspace.sqlite');
+  const baseSummary = {
+    scopeNotice: '우선 범위 수집 기준(범위 밖 미검증)',
+    tier1: 2,
+    tier2: 8,
+    tier1Truncated: false,
+    omitted: [] as string[],
+    halted: [] as string[],
+    mismatch: [] as string[],
+    failures: [] as { code: string; reason: string }[],
+  };
+
+  try {
+    const store = new Store(dbPath);
+    const lockerDb = new DatabaseSync(dbPath);
+    try {
+      const internalDb = (store as unknown as { db: DatabaseSync }).db;
+      const beforePragma = internalDb.prepare('PRAGMA busy_timeout').get() as { timeout?: number };
+      assert.equal(beforePragma.timeout, 5_000);
+
+      // [m1] 별도 연결이 BEGIN IMMEDIATE 쓰기 잠금을 계속 쥐고 있을 때 ~20초가 아닌 1~2초 이내에 탈출하고 5000ms를 복원해야 함
+      lockerDb.exec('BEGIN IMMEDIATE');
+      const startMs = performance.now();
+      assert.throws(
+        () =>
+          store.saveSync({
+            runId: 'm1-real-locked',
+            trigger: 'post_close',
+            sourceLabel: '장후 동기화',
+            targetDate: '20261209',
+            status: 'succeeded',
+            reasonCode: null,
+            calendarSource: 'https://global.krx.co.kr',
+            calendarVerified: true,
+            scopeLimit: 30,
+            totalSymbols: 10,
+            succeededSymbols: 10,
+            failedSymbols: 0,
+            masterRefreshed: false,
+            startedAt: '2026-12-09T06:40:00.000Z',
+            finishedAt: '2026-12-09T06:41:00.000Z',
+            summary: baseSummary,
+          }),
+        /SQLITE_BUSY|database is locked/i,
+      );
+      const elapsedMs = performance.now() - startMs;
+      assert.ok(
+        elapsedMs >= 180 && elapsedMs < 1_800,
+        `saveSync 최악 잠금 블로킹이 1.8초 이내여야 한다(실측=${elapsedMs.toFixed(1)}ms)`,
+      );
+      lockerDb.exec('ROLLBACK');
+
+      const afterPragma = internalDb.prepare('PRAGMA busy_timeout').get() as { timeout?: number };
+      assert.equal(afterPragma.timeout, 5_000, 'saveSync 종료 후 기존 busy_timeout(5000ms)이 복원되어야 한다');
+
+      // 잠금 해제 직후 정상 저장 확인
+      store.saveSync({
+        runId: 'm1-after-unlock',
+        trigger: 'post_close',
+        sourceLabel: '장후 동기화',
+        targetDate: '20261209',
+        status: 'succeeded',
+        reasonCode: null,
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: true,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: 10,
+        failedSymbols: 0,
+        masterRefreshed: false,
+        startedAt: '2026-12-09T06:40:00.000Z',
+        finishedAt: '2026-12-09T06:41:00.000Z',
+        summary: baseSummary,
+      });
+      assert.equal(store.syncRunById('m1-after-unlock')?.status, 'succeeded');
+
+      // [m2-A] 버킷 1(마감 시각에 진행 중인 중복 결합 manual run)이 아직 running일 때,
+      //        버킷 2(무관한 후행 post_close 실패 run)가 saveSync로 먼저 들어와도 레거시 마감을 오매칭으로 덮어쓰지 않아야 함
+      store.saveSync({
+        runId: 'm2-bucket1-active-manual',
+        trigger: 'manual',
+        sourceLabel: '수동 실행',
+        targetDate: '20261206',
+        status: 'running',
+        reasonCode: null,
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: false,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: 0,
+        failedSymbols: 0,
+        masterRefreshed: false,
+        startedAt: '2026-12-06T06:39:50.000Z',
+        finishedAt: null,
+        summary: baseSummary,
+      });
+      store.saveAutopilotDailyClose(
+        'acct-m2',
+        '2026-12-06',
+        {
+          day: '2026-12-06',
+          completedAt: '2026-12-06T06:40:01.000Z',
+          completeness: 'complete',
+          completenessNote: null,
+          baselineEquity: 10_000_000,
+          closingEquity: 10_000_000,
+          closingCash: 10_000_000,
+          pnlAmount: 0,
+          pnlPct: 0,
+          ordersCount: 0,
+          filledBuyCount: 0,
+          filledSellCount: 0,
+          carriedPositions: [],
+          syncTriggered: true,
+          syncStatus: 'running',
+          journalId: null,
+        },
+        '2026-12-06T06:40:01.000Z',
+      );
+      store.saveSync({
+        runId: 'm2-bucket2-late-post-close-fail',
+        trigger: 'post_close',
+        sourceLabel: '장후 동기화',
+        targetDate: '20261206',
+        status: 'failed',
+        reasonCode: 'COLLECTION_FAILED',
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: false,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: 0,
+        failedSymbols: 10,
+        masterRefreshed: false,
+        startedAt: '2026-12-06T08:30:00.000Z',
+        finishedAt: '2026-12-06T08:31:00.000Z',
+        summary: baseSummary,
+      });
+      assert.equal(
+        store.autopilotDailyClose('acct-m2', '2026-12-06')?.syncStatus,
+        'running',
+        '상위 버킷(버킷 1)이 running인 동안 하위 버킷(버킷 2) 종료가 레거시 마감을 선점하면 안 된다',
+      );
+
+      // 버킷 1 manual 실행이 정상 완료되면 해당 run으로 정확히 확정 전이
+      store.saveSync({
+        runId: 'm2-bucket1-active-manual',
+        trigger: 'manual',
+        sourceLabel: '수동 실행',
+        targetDate: '20261206',
+        status: 'succeeded',
+        reasonCode: null,
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: true,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: 10,
+        failedSymbols: 0,
+        masterRefreshed: false,
+        startedAt: '2026-12-06T06:39:50.000Z',
+        finishedAt: '2026-12-06T06:40:40.000Z',
+        summary: baseSummary,
+      });
+      const settledDec6 = store.autopilotDailyClose('acct-m2', '2026-12-06');
+      assert.equal(settledDec6?.syncStatus, 'succeeded');
+      assert.equal(settledDec6?.syncRunId, 'm2-bucket1-active-manual');
+
+      // [m2-B] 버킷 0(마감 시각 겹침 post_close 성공)이 이미 존재할 때 후행 버킷 2(post_close 실패) saveSync가 호출되면 버킷 0으로 귀속
+      store.saveSync({
+        runId: 'm2-bucket0-post-close-ok',
+        trigger: 'post_close',
+        sourceLabel: '장후 동기화',
+        targetDate: '20261205',
+        status: 'succeeded',
+        reasonCode: null,
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: true,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: 10,
+        failedSymbols: 0,
+        masterRefreshed: false,
+        startedAt: '2026-12-05T06:40:00.000Z',
+        finishedAt: '2026-12-05T06:41:10.000Z',
+        summary: baseSummary,
+      });
+      store.saveAutopilotDailyClose(
+        'acct-m2',
+        '2026-12-05',
+        {
+          day: '2026-12-05',
+          completedAt: '2026-12-05T06:40:01.000Z',
+          completeness: 'complete',
+          completenessNote: null,
+          baselineEquity: 10_000_000,
+          closingEquity: 10_000_000,
+          closingCash: 10_000_000,
+          pnlAmount: 0,
+          pnlPct: 0,
+          ordersCount: 0,
+          filledBuyCount: 0,
+          filledSellCount: 0,
+          carriedPositions: [],
+          syncTriggered: true,
+          syncStatus: 'running',
+          journalId: null,
+        },
+        '2026-12-05T06:40:01.000Z',
+      );
+      store.saveSync({
+        runId: 'm2-bucket2-post-close-fail',
+        trigger: 'post_close',
+        sourceLabel: '장후 동기화',
+        targetDate: '20261205',
+        status: 'failed',
+        reasonCode: 'COLLECTION_FAILED',
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: false,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: 0,
+        failedSymbols: 10,
+        masterRefreshed: false,
+        startedAt: '2026-12-05T08:00:00.000Z',
+        finishedAt: '2026-12-05T08:01:00.000Z',
+        summary: baseSummary,
+      });
+      const settledDec5 = store.autopilotDailyClose('acct-m2', '2026-12-05');
+      assert.equal(settledDec5?.syncStatus, 'succeeded');
+      assert.equal(settledDec5?.syncRunId, 'm2-bucket0-post-close-ok');
+    } finally {
+      try {
+        if (lockerDb.isTransaction) lockerDb.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      lockerDb.close();
+      store.close();
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
