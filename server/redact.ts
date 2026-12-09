@@ -204,6 +204,7 @@ const QUOTED_SENSITIVE_KEY_ANCHOR_REGEX = new RegExp(
 const SENSITIVE_FIELD_ANCHOR_REGEX = new RegExp(SENSITIVE_FIELD_PATTERN, 'gi');
 const JSON_NUMBER_PRIMITIVE_STEP_REGEX = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const ABS_URL_PREFIX_REGEX = /https?:(?:\/\/|\\+\/\\+\/)/gi;
+const ABS_URL_PREFIX_STEP_REGEX = /https?:(?:\/\/|\\+\/\\+\/)/iy;
 const REL_API_URL_PREFIX_REGEX = /\/(?:uapi|oauth2)\//gi;
 const RESIDUAL_QUERY_ANCHOR_REGEX = /\?([A-Za-z0-9_.-]+)=/g;
 
@@ -2372,8 +2373,10 @@ function scanPlainKvQuotedValue(
 }
 
 /**
- * `k=v` / `k:v` 비인용 민감 값을 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404).
- * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 이스케이프 개행·탭(`\n`, `\\n`, `\\\\n` 등) 직전에서 정확히 정지한다.
+ * `k=v` / `k:v` 비인용 민감 값을 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1).
+ * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 검증된 JSON 이스케이프 개행·탭(`tz < jsonDepth`: d0/d1의 `\n`·`\t`, d2의 `\n`·`\\n`·`\\t`) 직전에서 정지한다.
+ * - 다중 직렬화(d2/d3) 내부의 리터럴 백슬래시+`n`/`r`/`t`(`\\\\n`, `\\\\t` 등 `tz >= jsonDepth`)에서는 조기 정지하지 않고
+ *   끝까지 소비해 리터럴 `\n`/`\t` 뒤 시크릿 꼬리 잔류를 Fail-Closed로 원천 차단한다.
  * - 값 내부의 리터럴 이스케이프 따옴표(`foo\"bar_secret`) 및 말미 리터럴 백슬래시(`SECRET\\"` -> `\\`)는 빠짐없이 소비한다.
  */
 function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: JsonDepth): number {
@@ -2437,6 +2440,8 @@ function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: Jso
       }
       if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
         const tz = countFactorsOfTwo(bs);
+        // R2-n1 Fail-Closed: d2/d3 리터럴 `\n`/`\t`(`bs >= 4`, `tz >= jsonDepth`)에서 조기 정지하면 후행 시크릿이 잔류하므로
+        // 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`, d0는 `tz === 0`)에서만 정지한다.
         const isEscapedWs = jsonDepth <= 1 ? tz === 0 : tz < jsonDepth;
         if (isEscapedWs) {
           return bsEnd - 2 ** tz;
@@ -2456,13 +2461,106 @@ function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: Jso
 }
 
 /**
- * `key=` / `key:` 뒤 공백(`valStart > sepPos + 1`)이 있을 때 `valStart`의 토큰이 빈 값 뒤 이어지는 별도 필드인지 판정한다(#404 R2 M1).
- * - Fail-Closed 원칙에 따라 오직 `rhsKey`가 등록된 민감 필드(`isSensitiveFieldName`)이거나
- *   허용된 비-인증 로그 메타데이터 키(`NON_AUTH_LOG_METADATA_KEY_SET`)일 때만 별도 필드로 인정한다.
- * - `password: Abc=123xyz`, `passwd: P4ss=w0rd!`, `secret: hunter2=status`, `password: abc = def` 등
- *   일반 `lhs=rhs` 형태 시크릿은 모두 앞 민감 키의 값으로 간주해 누락 없이 마스킹한다.
+ * 빈 `key= ` 직후에 이어진 `<rhsKey>=<rhsVal>`에서 `<rhsVal>`이 명백히 안전한 비민감 로그 메타데이터 리터럴인지 O(1)(최대 24자)로 검증한다(#404 R3 R2-m1).
+ * - `status=hunter2`, `code=SYNTHPW9`, `host=SYNTHPW9` 등 자유 문자열이나 시크릿 후보 값은 모두 `false`로 거부해 Fail-Closed 마스킹한다.
  */
-function isSeparateFollowingKvAt(text: string, valStart: number, jsonDepth: JsonDepth): boolean {
+function isSafeFollowingLogMetadataValue(
+  text: string,
+  rhsKeyLower: string,
+  metaValStart: number,
+): boolean {
+  const len = text.length;
+  if (metaValStart >= len) return false;
+  const maxScanEnd = Math.min(len, metaValStart + 25);
+  let k = metaValStart;
+  while (k < maxScanEnd) {
+    const ch = text.charCodeAt(k);
+    if (
+      ch === 32 /* ' ' */ ||
+      ch === 9 /* '\t' */ ||
+      ch === 13 /* '\r' */ ||
+      ch === 10 /* '\n' */ ||
+      ch === 44 /* ',' */ ||
+      ch === 59 /* ';' */ ||
+      ch === 38 /* '&' */ ||
+      ch === 125 /* '}' */ ||
+      ch === 93 /* ']' */ ||
+      ch === 41 /* ')' */ ||
+      ch === 34 /* '"' */ ||
+      ch === 39 /* '\'' */
+    ) {
+      break;
+    }
+    if (ch === 92 /* '\\' */) {
+      let bsEnd = k;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      if (bsEnd < len) {
+        const after = text.charCodeAt(bsEnd);
+        if (
+          after !== 34 /* '"' */ &&
+          after !== 110 /* 'n' */ &&
+          after !== 114 /* 'r' */ &&
+          after !== 116 /* 't' */ &&
+          after !== 13 /* '\r' */ &&
+          after !== 10 /* '\n' */
+        ) {
+          return false;
+        }
+      }
+      break;
+    }
+    k += 1;
+  }
+  if (k === metaValStart || k - metaValStart > 24) {
+    return false;
+  }
+  const rawVal = text.slice(metaValStart, k);
+
+  switch (rhsKeyLower) {
+    case 'status':
+    case 'httpstatus':
+    case 'http_status':
+    case 'statuscode':
+    case 'status_code':
+    case 'code':
+    case 'port':
+    case 'attempt':
+    case 'count':
+      return /^\d{1,6}$/.test(rawVal);
+    case 'retry':
+    case 'retried':
+      return /^(?:true|false|\d{1,3})$/i.test(rawVal);
+    case 'method':
+      return /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$/i.test(rawVal);
+    case 'elapsed':
+    case 'elapsedms':
+    case 'duration':
+    case 'durationms':
+    case 'latency':
+    case 'latencyms':
+      return /^\d+(?:\.\d+)?(?:ms|s)?$/i.test(rawVal);
+    case 'level':
+      return /^(?:info|warn|warning|error|debug|trace|fatal)$/i.test(rawVal);
+    case 'host':
+      return /^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?$/i.test(rawVal);
+    default:
+      return false;
+  }
+}
+
+/**
+ * `key=` / `key:` 뒤 공백(`valStart > sepPos + 1`)이 있을 때 `valStart`의 토큰이 빈 값 뒤 이어지는 별도 필드인지 판정한다(#404 R2 M1 · R3 R2-m1).
+ * - `rhsKey`가 등록된 민감 필드(`isSensitiveFieldName`)이면 다음 루프에서 즉시 마스킹되므로 항상 별도 필드로 인정한다.
+ * - 비민감 로그 메타데이터 키는 ① 앞 구분자가 `=`인 빈 값 패턴(`appsecret= status=401`)이고 ② `=` 앞 공백이 없으며
+ *   ③ 키별 안전 리터럴 형식(`isSafeFollowingLogMetadataValue`)을 충족할 때만 별도 필드로 인정하고,
+ *   `password: status=hunter2`, `password= code=SYNTHPW9`, `password: host=SYNTHPW9` 등은 모두 Fail-Closed 마스킹한다.
+ */
+function isSeparateFollowingKvAt(
+  text: string,
+  sepCh: number,
+  valStart: number,
+  jsonDepth: JsonDepth,
+): boolean {
   PARAM_KEY_STEP_REGEX.lastIndex = valStart;
   const m = PARAM_KEY_STEP_REGEX.exec(text);
   if (!m) return false;
@@ -2472,8 +2570,13 @@ function isSeparateFollowingKvAt(text: string, valStart: number, jsonDepth: Json
   if (eqPos >= text.length || text.charCodeAt(eqPos) !== 61 /* '=' */) {
     return false;
   }
-  const rhsKeyLower = rhsKey.toLowerCase();
-  return isSensitiveFieldName(rhsKey) || NON_AUTH_LOG_METADATA_KEY_SET.has(rhsKeyLower);
+  if (isSensitiveFieldName(rhsKey)) {
+    return true;
+  }
+  if (sepCh !== 61 /* '=' */ || eqPos !== rhsKeyEnd) {
+    return false;
+  }
+  return isSafeFollowingLogMetadataValue(text, rhsKey.toLowerCase(), eqPos + 1);
 }
 
 /**
@@ -2519,7 +2622,7 @@ function replacePlainSensitiveKvLinear(text: string): string {
       continue;
     }
 
-    if (valStart > sepPos + 1 && isSeparateFollowingKvAt(text, valStart, jsonDepth)) {
+    if (valStart > sepPos + 1 && isSeparateFollowingKvAt(text, sepCh, valStart, jsonDepth)) {
       cursor = valStart;
       continue;
     }
@@ -2604,8 +2707,10 @@ function isUrlClosingBoundaryAfterEscapedQuote(text: string, afterQuotePos: numb
 }
 
 /**
- * URL 쿼리스트링(`?...`) 끝 인덱스를 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404).
- * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`) 및 이스케이프 개행·탭(`\n`, `\\n`, `\\\\n`)을 침범하지 않아 `JSON.parse` 무결성을 유지한다.
+ * URL 쿼리스트링(`?...`) 끝 인덱스를 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1).
+ * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`) 및 외곽 직렬화 계층의 이스케이프 개행·탭(`tz < jsonDepth`)을 침범하지 않아 `JSON.parse` 무결성을 유지한다.
+ * - 다중 직렬화(d2/d3) 쿼리 값 내 리터럴 백슬래시+`n`/`r`/`t`(`\\\\n`, `\\\\t` 등 `tz >= jsonDepth`)에서는 조기 정지하지 않고
+ *   후행 쿼리 파라미터 시크릿까지 Fail-Closed로 완전히 제거한다.
  * - 쿼리 값 내부의 인용(`?appsecret=\"...\"`, `&appsecret=\\\"...\\\"`)은 닫는 인용까지 함께 제거해 잔여 조각 누출을 차단한다.
  */
 function scanUrlQueryEnd(text: string, qMarkPos: number, jsonDepth: JsonDepth): number {
@@ -2652,6 +2757,8 @@ function scanUrlQueryEnd(text: string, qMarkPos: number, jsonDepth: JsonDepth): 
       }
       if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
         const tz = countFactorsOfTwo(bs);
+        // R2-n1 Fail-Closed: d2/d3 리터럴 `\n`/`\t`(`bs >= 4`, `tz >= jsonDepth`)에서 조기 정지하면 후행 시크릿이 잔류하므로
+        // 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`, d0는 `tz === 0`)에서만 정지한다.
         const isEscapedWs = jsonDepth <= 1 ? tz === 0 : tz < jsonDepth;
         if (isEscapedWs) {
           return bsEnd - 2 ** tz;
@@ -2694,10 +2801,15 @@ function replaceUrlUserinfoLinear(text: string): string {
 
     let i = userinfoStart;
     let atPos = -1;
+    let slashStopColonAfterPos = -1;
     while (i < len) {
       const ch = text.charCodeAt(i);
       if (ch === 64 /* '@' */) {
         atPos = i;
+        break;
+      }
+      if (ch === 47 /* '/' */) {
+        slashStopColonAfterPos = i;
         break;
       }
       if (
@@ -2705,7 +2817,6 @@ function replaceUrlUserinfoLinear(text: string): string {
         ch === 9 /* '\t' */ ||
         ch === 13 /* '\r' */ ||
         ch === 10 /* '\n' */ ||
-        ch === 47 /* '/' */ ||
         ch === 63 /* '?' */ ||
         ch === 35 /* '#' */ ||
         ch === 60 /* '<' */ ||
@@ -2724,9 +2835,13 @@ function replaceUrlUserinfoLinear(text: string): string {
           break;
         }
         const after = text.charCodeAt(bsEnd);
+        if (after === 47 /* '/' */) {
+          slashStopColonAfterPos = i;
+          i = bsEnd;
+          break;
+        }
         if (
           after === 34 /* '"' */ ||
-          after === 47 /* '/' */ ||
           after === 13 /* '\r' */ ||
           after === 10 /* '\n' */
         ) {
@@ -2762,13 +2877,26 @@ function replaceUrlUserinfoLinear(text: string): string {
       continue;
     }
 
-    // `http://http://user:pass@host`처럼 접두 직후 새 스킴이 이어진 경우만 userinfoStart에서 재진입하고, 그 외는 스캔 끝(i)으로 직진해 O(N)을 보장한다.
-    const nextLower = text.slice(userinfoStart, userinfoStart + 8).toLowerCase();
-    if (nextLower.startsWith('http://') || nextLower.startsWith('https://') || nextLower.startsWith('http:\\') || nextLower.startsWith('https:\\')) {
-      cursor = userinfoStart;
-    } else {
-      cursor = Math.max(userinfoStart, i);
+    // R2-M1: 첫 URL에 '@'가 없고 ',', ';', '|', ')' 또는 인접 스킴 뒤 두 번째 'https?://'의 '/'에서 정지한 경우,
+    // 해당 슬래시 직전(5='http:' 또는 6='https:')에서 시작하는 다음 스킴 접두 위치를 O(1)로 복원해 두 번째 URL userinfo 누락을 차단한다.
+    let nextPrefixPos = -1;
+    if (slashStopColonAfterPos >= userinfoStart + 5) {
+      const cand6 = slashStopColonAfterPos - 6;
+      if (cand6 >= userinfoStart) {
+        ABS_URL_PREFIX_STEP_REGEX.lastIndex = cand6;
+        if (ABS_URL_PREFIX_STEP_REGEX.exec(text)) {
+          nextPrefixPos = cand6;
+        }
+      }
+      if (nextPrefixPos < 0) {
+        const cand5 = slashStopColonAfterPos - 5;
+        ABS_URL_PREFIX_STEP_REGEX.lastIndex = cand5;
+        if (ABS_URL_PREFIX_STEP_REGEX.exec(text)) {
+          nextPrefixPos = cand5;
+        }
+      }
     }
+    cursor = nextPrefixPos >= 0 ? nextPrefixPos : Math.max(userinfoStart, i);
   }
 
   if (lastWritten === 0) return text;

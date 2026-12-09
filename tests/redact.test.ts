@@ -4410,3 +4410,204 @@ test('#404-4 (R2 감사 보완 M1·m1·m2·m3): 공백 뒤 비민감 k=v 형태 
   assert.equal(expD3Inner.acct_pw, '[REDACTED]');
   assert.equal(expD3Inner.safe, 5);
 });
+
+test('#404-5 (R3 감사 보완 R2-M1·R2-m1·R2-n1·R2-n2): 다중 URL 목록 userinfo 커서 점프 회귀 봉합, 메타데이터 키 형태 시크릿 Fail-Closed 마스킹 및 다중 직렬화 리터럴 \\n/\\t 보호 검증', () => {
+  const wrapAtDepth = (base: string, depth: 0 | 1 | 2 | 3): string => {
+    if (depth === 0) return base;
+    if (depth === 1) return JSON.stringify({ msg: base });
+    if (depth === 2) return JSON.stringify({ msg: JSON.stringify({ log: base }) });
+    return JSON.stringify({ outer: JSON.stringify({ msg: JSON.stringify({ log: base }) }) });
+  };
+
+  const unwrapAtDepth = (input: string, depth: 0 | 1 | 2 | 3): string => {
+    if (depth === 0) return input;
+    const p1 = JSON.parse(input) as Record<string, string>;
+    if (depth === 1) return p1.msg!;
+    if (depth === 2) return (JSON.parse(p1.msg!) as { log: string }).log;
+    const p2 = JSON.parse(p1.outer!) as { msg: string };
+    return (JSON.parse(p2.msg) as { log: string }).log;
+  };
+
+  // 1) [Major R2-M1] 다중 URL 목록(콤마·세미콜론·파이프·괄호·인접 스킴) 6종 + 비밀번호 내 ,/; 포함 케이스 (d0~d3 전수)
+  const urlListFixtures: Array<{ name: string; raw: string; expected: string }> = [
+    {
+      name: '1. origins 콤마 구분 2번째 URL userinfo',
+      raw: 'origins=https://a.example,https://user:SYNTHPW@b.example/x',
+      expected: 'origins=https://a.example,https://[REDACTED]@b.example/x',
+    },
+    {
+      name: '2. proxy 포트 포함 콤마 구분 2번째 URL userinfo',
+      raw: 'proxy=http://a:1,http://u:SYNTHPW@p:8080',
+      expected: 'proxy=http://a:1,http://[REDACTED]@p:8080',
+    },
+    {
+      name: '3. 세미콜론(;) 구분 2번째 URL userinfo',
+      raw: 'https://a.example;https://user:SYNTHPW@b.example',
+      expected: 'https://a.example;https://[REDACTED]@b.example',
+    },
+    {
+      name: '4. 파이프(|) 구분 2번째 URL userinfo',
+      raw: 'https://a.example|http://u:SYNTHPW@b.example',
+      expected: 'https://a.example|http://[REDACTED]@b.example',
+    },
+    {
+      name: '5. 닫는 괄호()) 직후 2번째 URL userinfo',
+      raw: '(https://a.example)https://u:SYNTHPW@b',
+      expected: '(https://a.example)https://[REDACTED]@b',
+    },
+    {
+      name: '6. 공백·구분자 없이 인접한 https://xhttps:// userinfo',
+      raw: 'https://xhttps://u:SYNTHPW@h/',
+      expected: 'https://xhttps://[REDACTED]@h/',
+    },
+    {
+      name: '7. 단일 URL 비밀번호 내 콤마(,)·세미콜론(;) 포함 userinfo 정상 마스킹',
+      raw: 'https://user:p,a;ss_SYNTHPW@host.example/x',
+      expected: 'https://[REDACTED]@host.example/x',
+    },
+    {
+      name: '8. 양쪽 URL 모두 userinfo 포함 콤마 목록',
+      raw: 'https://u1:SYNTHPW@a.example,https://u2:SYNTHPW@b.example',
+      expected: 'https://[REDACTED]@a.example,https://[REDACTED]@b.example',
+    },
+    {
+      name: '9. 첫 URL에 경로(/v1) 포함 + 콤마 구분 2·3번째 URL userinfo',
+      raw: 'origins=https://a.example/v1,http://b.example,https://user:SYNTHPW@c.example/x',
+      expected: 'origins=https://a.example/v1,http://b.example,https://[REDACTED]@c.example/x',
+    },
+  ];
+
+  for (const uf of urlListFixtures) {
+    for (const depth of [0, 1, 2, 3] as const) {
+      const wrapped = wrapAtDepth(uf.raw, depth);
+      const p1 = redactSensitive(wrapped, [], {});
+      const p2 = redactSensitive(p1, [], {});
+      assert.equal(
+        p1.includes('SYNTHPW'),
+        false,
+        `[R2-M1 ${uf.name} d=${depth}] SYNTHPW 누출 금지: ${p1}`,
+      );
+      assert.equal(p2, p1, `[R2-M1 ${uf.name} d=${depth}] 2패스 멱등성 불일치`);
+      const actualInner = unwrapAtDepth(p1, depth);
+      assert.equal(
+        actualInner,
+        uf.expected,
+        `[R2-M1 ${uf.name} d=${depth}] 언래핑 결과 불일치`,
+      );
+    }
+  }
+
+  // 2) [Minor R2-m1] 메타데이터 키 이름으로 시작하는 시크릿 값(status=hunter2, code=SYNTHPW9, host=SYNTHPW9 등) d0~d3 전수 Fail-Closed 마스킹
+  const metadataShapedSecrets: Array<{
+    name: string;
+    raw: string;
+    forbidden: string[];
+    expected: string;
+  }> = [
+    {
+      name: 'password: status=hunter2',
+      raw: 'password: status=hunter2',
+      forbidden: ['hunter2', 'status=hunter2'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password= status=hunter2',
+      raw: 'password= status=hunter2',
+      forbidden: ['hunter2'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password: code=SYNTHPW9',
+      raw: 'password: code=SYNTHPW9',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password= code=SYNTHPW9',
+      raw: 'password= code=SYNTHPW9',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password: host=SYNTHPW9 next',
+      raw: 'password: host=SYNTHPW9 next',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED] next',
+    },
+    {
+      name: 'password= host=SYNTHPW9 next',
+      raw: 'password= host=SYNTHPW9 next',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED] next',
+    },
+    {
+      name: 'secret: reason=SYNTHPW9',
+      raw: 'secret: reason=SYNTHPW9',
+      forbidden: ['SYNTHPW9'],
+      expected: 'secret=[REDACTED]',
+    },
+    {
+      name: 'password: status=401 (콜론 구분자는 숫자여도 Fail-Closed 마스킹)',
+      raw: 'password: status=401',
+      forbidden: ['status=401'],
+      expected: 'password=[REDACTED]',
+    },
+  ];
+
+  for (const ms of metadataShapedSecrets) {
+    for (const depth of [0, 1, 2, 3] as const) {
+      const wrapped = wrapAtDepth(ms.raw, depth);
+      const p1 = redactSensitive(wrapped, [], {});
+      const p2 = redactSensitive(p1, [], {});
+      for (const secret of ms.forbidden) {
+        assert.equal(
+          p1.includes(secret),
+          false,
+          `[R2-m1 ${ms.name} d=${depth}] 시크릿 누출 금지(${secret}): ${p1}`,
+        );
+      }
+      assert.equal(p2, p1, `[R2-m1 ${ms.name} d=${depth}] 2패스 멱등성 불일치`);
+      assert.equal(
+        unwrapAtDepth(p1, depth),
+        ms.expected,
+        `[R2-m1 ${ms.name} d=${depth}] 기대 결과 불일치`,
+      );
+    }
+  }
+
+  // 빈 `key=` 뒤 검증된 안전 비민감 메타데이터 리터럴(status=401, method=GET, retry=false, elapsed=15ms)은 기존처럼 보존
+  for (const safeEmptyKv of [
+    'appsecret= status=401',
+    'appsecret= method=GET',
+    'appsecret= retry=false',
+    'appsecret= elapsed=15ms',
+    'appsecret= host=localhost:4303',
+  ]) {
+    for (const depth of [0, 1, 2] as const) {
+      const wrapped = wrapAtDepth(safeEmptyKv, depth);
+      const out = redactSensitive(wrapped, [], {});
+      assert.equal(unwrapAtDepth(out, depth), safeEmptyKv, `안전 메타데이터 보존(${safeEmptyKv} d=${depth})`);
+    }
+  }
+
+  // 3) [Nit R2-n1] 다중 직렬화(d1/d2/d3) 내 리터럴 백슬래시+n/t(`\\n`, `\\t`)가 포함된 시크릿 및 URL 쿼리 꼬리 잔류 0건 검증
+  for (const depth of [1, 2, 3] as const) {
+    const kvWithLiteralBs = wrapAtDepth(
+      'appsecret=head\\nSYNTH_LITERAL_N_TAIL appkey=head\\tSYNTH_LITERAL_T_TAIL ok=1',
+      depth,
+    );
+    const outKv = redactSensitive(kvWithLiteralBs, [], {});
+    assert.equal(outKv.includes('SYNTH_LITERAL_N_TAIL'), false, `[R2-n1 kv d=${depth}] 리터럴 \\n 뒤 시크릿 잔류 금지`);
+    assert.equal(outKv.includes('SYNTH_LITERAL_T_TAIL'), false, `[R2-n1 kv d=${depth}] 리터럴 \\t 뒤 시크릿 잔류 금지`);
+    assert.equal(unwrapAtDepth(outKv, depth), 'appsecret=[REDACTED] appkey=[REDACTED] ok=1');
+
+    const urlWithLiteralBs = wrapAtDepth(
+      'https://openapi.example.test/uapi/check?token=head\\nSYNTH_QS_N_TAIL&b=head\\tSYNTH_QS_T_TAIL',
+      depth,
+    );
+    const outUrl = redactSensitive(urlWithLiteralBs, [], {});
+    assert.equal(outUrl.includes('SYNTH_QS_N_TAIL'), false, `[R2-n1 url d=${depth}] 쿼리 리터럴 \\n 꼬리 잔류 금지`);
+    assert.equal(outUrl.includes('SYNTH_QS_T_TAIL'), false, `[R2-n1 url d=${depth}] 쿼리 리터럴 \\t 꼬리 잔류 금지`);
+    assert.equal(unwrapAtDepth(outUrl, depth), 'https://openapi.example.test/uapi/check');
+  }
+});
