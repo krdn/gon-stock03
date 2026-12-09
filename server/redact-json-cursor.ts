@@ -199,7 +199,7 @@ function isValidRootJsonStringAt(text: string, openQuotePos: number): boolean {
   return false;
 }
 
-function isAfterEqualsClosingBoundary(text: string, afterClosePos: number): boolean {
+function isInlineSerializedJsonClosingBoundary(text: string, afterClosePos: number): boolean {
   if (afterClosePos >= text.length) return true;
   const tail = text.charCodeAt(afterClosePos);
   return (
@@ -216,14 +216,15 @@ function isAfterEqualsClosingBoundary(text: string, afterClosePos: number): bool
 }
 
 /**
- * 평문 `key="{\"...\"}"`처럼 `=` 직후에 직렬화 JSON 문자열이 시작하는지
- * 선두 구조 토큰과 첫 비이스케이프 닫는 `"` 직전·직후 경계까지 단방향으로 검증한다(#371 R4 Minor 1).
+ * 평문 루트 문맥에서 인라인 구분자(`=`, 공백, `\t`, `:`, `,`, `;`, `(`) 직후의 여는 `"`(`openQuotePos`)가
+ * 유효한 인라인 직렬화 JSON 문자열(`"{\"...\"}"`, `"[...]"`, `"\"...\""`)인지
+ * 선두 구조 토큰과 첫 비이스케이프 닫는 `"` 직전·직후 경계까지 단방향으로 검증한다(#371 R4 Minor 1 · #405 [#391 n1]).
  *
- * - `a="[] Authorization: ..."` / `a="{} ..."` / `a="[{ ..."`처럼 JSON 시작 문자 뒤에 평문이 이어진 비-JSON 인용값을 거부한다.
+ * - `a="[] Authorization: ..."` / `payload: "{} ..."` / `log("[{ ...")`처럼 JSON 시작 문자 뒤에 평문이 이어진 비-JSON 인용값을 거부한다.
  * - 호출 가능한 여는 `"`는 모두 비이스케이프 `"`이고 첫 비이스케이프 닫는 `"`에서 즉시 정지하므로
  *   스캔 구간끼리 겹치지 않아 행당·전체 누적 비용 모두 엄격히 O(N)을 유지한다.
  */
-function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolean {
+function isInlineSerializedJsonStringAt(text: string, openQuotePos: number): boolean {
   const len = text.length;
   if (openQuotePos + 2 >= len) return false;
   const c1 = text.charCodeAt(openQuotePos + 1);
@@ -234,7 +235,7 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
       const closePos = skipL2StructWs(text, openQuotePos + 3);
       if (closePos >= len) return true;
       if (text.charCodeAt(closePos) !== 34 /* '"' */) return false;
-      return isAfterEqualsClosingBoundary(text, closePos + 1);
+      return isInlineSerializedJsonClosingBoundary(text, closePos + 1);
     }
     const firstTok = skipL2StructWs(text, openQuotePos + 2);
     if (firstTok < len && !isValidL2KeyStartAt(text, firstTok) && text.charCodeAt(firstTok) !== 125 /* '}' */) {
@@ -253,7 +254,7 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
       const closePos = skipL2StructWs(text, openQuotePos + 3);
       if (closePos >= len) return true;
       if (text.charCodeAt(closePos) !== 34 /* '"' */) return false;
-      return isAfterEqualsClosingBoundary(text, closePos + 1);
+      return isInlineSerializedJsonClosingBoundary(text, closePos + 1);
     }
     if (c2 === 123 /* '{' */) {
       const innerTok = skipL2StructWs(text, openQuotePos + 3);
@@ -298,7 +299,7 @@ function isSerializedJsonAfterEquals(text: string, openQuotePos: number): boolea
     if (ch === 34 /* '"' */) {
       if (c1 === 123 /* '{' */ && lastNonWs !== 125 /* '}' */) return false;
       if (c1 === 91 /* '[' */ && lastNonWs !== 93 /* ']' */) return false;
-      return isAfterEqualsClosingBoundary(text, i + 1);
+      return isInlineSerializedJsonClosingBoundary(text, i + 1);
     }
     if (ch !== 32 /* ' ' */ && ch !== 9 /* '\t' */) {
       lastNonWs = ch;
@@ -591,6 +592,7 @@ export class JsonDepthCursor {
   private l1LiteralIdx = 0;
   private l1InNumber = false;
   private l1LastNonWsCode = 0;
+  private l1PrevWasWs = false;
   private containerStack: number[] = [];
   private phase = JSON_PHASE_ROOT;
   private literalTarget = '';
@@ -625,6 +627,7 @@ export class JsonDepthCursor {
     this.l1LiteralIdx = 0;
     this.l1InNumber = false;
     this.l1LastNonWsCode = 0;
+    this.l1PrevWasWs = false;
     this.containerStack.length = 0;
     this.phase = JSON_PHASE_ROOT;
     this.literalTarget = '';
@@ -655,6 +658,7 @@ export class JsonDepthCursor {
     let l1LiteralIdx = this.l1LiteralIdx;
     let l1InNumber = this.l1InNumber;
     let l1LastNonWsCode = this.l1LastNonWsCode;
+    let l1PrevWasWs = this.l1PrevWasWs;
     const containerStack = this.containerStack;
     let phase = this.phase;
     let literalTarget = this.literalTarget;
@@ -693,6 +697,7 @@ export class JsonDepthCursor {
           pendingBs = 0;
           resetL1Containers();
           l1LastNonWsCode = 0;
+          l1PrevWasWs = false;
           resetContainers();
           lastNonWsCode = 0;
           atLineStart = true;
@@ -716,6 +721,7 @@ export class JsonDepthCursor {
           l1OpenPos = -1;
           resetL1Containers();
           l1LastNonWsCode = 0;
+          l1PrevWasWs = false;
           if (containerStack.length > 0) {
             phase = l1IsKey ? JSON_PHASE_AFTER_KEY : JSON_PHASE_AFTER_VALUE;
           }
@@ -735,6 +741,7 @@ export class JsonDepthCursor {
               }
               l2IsKey = false;
               l1LastNonWsCode = 34;
+              l1PrevWasWs = false;
             }
           } else if (
             bs % 2 === 1 &&
@@ -745,6 +752,7 @@ export class JsonDepthCursor {
             l2IsKey = false;
             resetL1Containers();
             l1LastNonWsCode = 0;
+            l1PrevWasWs = false;
           }
           pos += 1;
           continue;
@@ -763,6 +771,7 @@ export class JsonDepthCursor {
             if (bs === 0 && ch === l1LiteralTarget.charCodeAt(l1LiteralIdx)) {
               l1LiteralIdx += 1;
               l1LastNonWsCode = ch;
+              l1PrevWasWs = false;
               pos += 1;
               continue;
             }
@@ -777,6 +786,7 @@ export class JsonDepthCursor {
         } else if (l1InNumber) {
           if (bs === 0 && isJsonNumberContCode(ch)) {
             l1LastNonWsCode = ch;
+            l1PrevWasWs = false;
             pos += 1;
             continue;
           }
@@ -789,9 +799,12 @@ export class JsonDepthCursor {
         }
 
         if (isL2Ws) {
+          l1PrevWasWs = true;
           pos += 1;
           continue;
         }
+        const wasL2Ws = l1PrevWasWs;
+        l1PrevWasWs = false;
 
         if (l1ContainerStack.length > 0) {
           const l1Top = l1ContainerStack[l1ContainerStack.length - 1]!;
@@ -920,10 +933,18 @@ export class JsonDepthCursor {
           }
         }
 
+        const canStartInlineL2Container =
+          wasL2Ws ||
+          l1LastNonWsCode === 0 ||
+          l1LastNonWsCode === 61 /* '=' */ ||
+          l1LastNonWsCode === 58 /* ':' */ ||
+          l1LastNonWsCode === 44 /* ',' */ ||
+          l1LastNonWsCode === 59 /* ';' */ ||
+          l1LastNonWsCode === 40 /* '(' */;
         if (
           bs === 0 &&
           (ch === 123 /* '{' */ || ch === 91 /* '[' */) &&
-          (l1LastNonWsCode === 0 || l1LastNonWsCode === 61 /* '=' */)
+          canStartInlineL2Container
         ) {
           l1ContainerStack.push(ch);
           l1Phase = JSON_PHASE_AFTER_OPEN;
@@ -1013,6 +1034,7 @@ export class JsonDepthCursor {
             pendingBs = 0;
             resetL1Containers();
             l1LastNonWsCode = 0;
+            l1PrevWasWs = false;
             lastNonWsCode = 34;
             pos += 1;
             continue;
@@ -1133,7 +1155,7 @@ export class JsonDepthCursor {
           prevCh === 40 /* '(' */;
         if (
           (wasLineStart && isValidRootJsonStringAt(text, pos)) ||
-          (canStartInlineSerializedJson && isSerializedJsonAfterEquals(text, pos))
+          (canStartInlineSerializedJson && isInlineSerializedJsonStringAt(text, pos))
         ) {
           inL1 = true;
           inL2 = false;
@@ -1143,6 +1165,7 @@ export class JsonDepthCursor {
           pendingBs = 0;
           resetL1Containers();
           l1LastNonWsCode = 0;
+          l1PrevWasWs = false;
         }
         lastNonWsCode = 34;
         pos += 1;
@@ -1164,6 +1187,7 @@ export class JsonDepthCursor {
     this.l1LiteralIdx = l1LiteralIdx;
     this.l1InNumber = l1InNumber;
     this.l1LastNonWsCode = l1LastNonWsCode;
+    this.l1PrevWasWs = l1PrevWasWs;
     this.phase = phase;
     this.literalTarget = literalTarget;
     this.literalIdx = literalIdx;
