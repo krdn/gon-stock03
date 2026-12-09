@@ -9,11 +9,13 @@ import type { BrokerOrder, ConnectionState, KisQuote, PaperOrder } from '../../s
 import {
   AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LEDGER_HARD_CAP,
+  AUTOPILOT_LIVE_WS_STALE_HOLDING_MS,
   AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   AUTOPILOT_WS_INITIAL_RECONNECT_MS,
   AUTOPILOT_WS_RETRY_BASE_MS,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   paperAutopilotArmInputSchema,
+  paperAutopilotDailyCloseSchema,
   paperAutopilotDisarmInputSchema,
   paperAutopilotHaltReasonSchema,
   paperAutopilotPolicyUpdateInputSchema,
@@ -352,7 +354,9 @@ export class PaperAutopilot {
   private lastDefensePollMs = -Infinity;
   private nextWsReconnectAtMs = -Infinity;
   private wsConnectStartedAtMs = -Infinity;
+  private liveWsEstablishedAtMs = -Infinity;
   private wsReconnectAttempts = 0;
+  private readonly activePostCloseSyncWatchers = new Set<string>();
   private supervisorFailureCount = 0;
   private nextSupervisorRetryAtMs = -Infinity;
   private supervisorTimer?: ReturnType<typeof setInterval>;
@@ -482,6 +486,7 @@ export class PaperAutopilot {
         this.wsReconnectAttempts = 0;
         this.nextWsReconnectAtMs = -Infinity;
         this.wsConnectStartedAtMs = -Infinity;
+        this.liveWsEstablishedAtMs = this.now();
         this.recordEvent(
           'info',
           'ws_mode',
@@ -1153,6 +1158,7 @@ export class PaperAutopilot {
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
+    this.liveWsEstablishedAtMs = -Infinity;
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
       this.haltReason = null;
@@ -1294,6 +1300,8 @@ export class PaperAutopilot {
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
+    this.liveWsEstablishedAtMs = -Infinity;
+    this.activePostCloseSyncWatchers.clear();
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
     }
@@ -3533,6 +3541,7 @@ export class PaperAutopilot {
       this.wsReconnectAttempts = 0;
       this.nextWsReconnectAtMs = -Infinity;
       this.wsConnectStartedAtMs = -Infinity;
+      this.liveWsEstablishedAtMs = -Infinity;
       this.supervisorFailureCount = 0;
       this.nextSupervisorRetryAtMs = -Infinity;
       this.pendingArmedStatePersist = null;
@@ -3736,6 +3745,7 @@ export class PaperAutopilot {
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
+    this.liveWsEstablishedAtMs = -Infinity;
     if (!this.dedicatedRun) {
       this.phase = 'disarmed';
     }
@@ -3830,6 +3840,7 @@ export class PaperAutopilot {
     const changed = this.wsMode !== 'defense_only_rest' || (this.armed && this.phase !== targetPhase);
     this.wsMode = 'defense_only_rest';
     this.wsConnectStartedAtMs = -Infinity;
+    this.liveWsEstablishedAtMs = -Infinity;
     if (this.armed) {
       this.phase = targetPhase;
     }
@@ -3936,6 +3947,7 @@ export class PaperAutopilot {
       if (this.realtime.status().phase === 'ready' && this.realtime.socketOwner() === 'autopilot') {
         this.wsMode = 'live_ws';
         this.wsConnectStartedAtMs = -Infinity;
+        this.liveWsEstablishedAtMs = this.now();
         this.phase = this.protectiveOnlyLatch ? 'protective_only' : 'live_ws';
       } else if (this.wsMode === 'connecting') {
         // 아직 구독/대조 진행 중이면 live_ws 전환 전까지 매수는 닫혀 있음(장중 재연결 시 기존 defense_only_rest 유지)
@@ -3985,6 +3997,7 @@ export class PaperAutopilot {
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
+    this.liveWsEstablishedAtMs = -Infinity;
     this.lastDefensePollMs = -Infinity;
     this.inFlightSignalKeys.clear();
     this.shadowRecordedKeys.clear();
@@ -4216,11 +4229,33 @@ export class PaperAutopilot {
     }
   }
 
-  private unsubscribedHeldPositions(account: string): PaperAutopilotPositionState[] {
+  /**
+   * `live_ws` 상태에서 REST 방어 감시가 필요한 관리 보유 종목 집합을 도출한다.
+   * 1) WS 18종목 구독 상한 초과 미구독 보유분
+   * 2) WS 구독 목록에 있으나 `live_ws` 진입 이후 실시간 시세가 `staleThresholdMs`(기본 30초) 이상 갱신되지 않은 무틱 보유분(좀비 세션 손절 공백 차단)
+   */
+  private liveWsDefenseTargetCodes(account: string, nowMs: number): Set<string> {
     const subscribed = new Set(this.realtime.autopilotSubscribedCodes());
-    return this.store
-      .autopilotPositions(account)
-      .filter((p) => p.qty > 0 && p.managedByAutopilot && !subscribed.has(p.code));
+    const silenceMs = Math.max(5_000, (this.paper.timingPolicy?.silenceSeconds ?? 45) * 1_000);
+    const staleThresholdMs = Math.min(AUTOPILOT_LIVE_WS_STALE_HOLDING_MS, silenceMs);
+    const targets = new Set<string>();
+    for (const p of this.store.autopilotPositions(account)) {
+      if (p.qty <= 0 || !p.managedByAutopilot) continue;
+      if (!subscribed.has(p.code)) {
+        targets.add(p.code);
+        continue;
+      }
+      if ((p.managedQty ?? p.qty) <= 0) continue;
+      const posObsMs = this.getPositionObservedAtMs(p);
+      const baselineMs = Math.max(
+        Number.isFinite(posObsMs) ? posObsMs : -Infinity,
+        Number.isFinite(this.liveWsEstablishedAtMs) ? this.liveWsEstablishedAtMs : -Infinity,
+      );
+      if (!Number.isFinite(baselineMs) || nowMs - baselineMs >= staleThresholdMs) {
+        targets.add(p.code);
+      }
+    }
+    return targets;
   }
 
   /**
@@ -4392,12 +4427,12 @@ export class PaperAutopilot {
           await this.runDefensePollOnce();
         }
       } else if (this.wsMode === 'live_ws') {
-        // WS 18종목 구독 상한 초과 보유분에 대한 저빈도 직렬 REST 방어 감시 병행
-        const overflowPositions = this.unsubscribedHeldPositions(account);
-        if (overflowPositions.length > 0 && !this.queue.hasHighPriorityPendingOrActive()) {
-          const overflowIntervalMs = Math.max(overflowPositions.length * 3_000, 10_000);
-          if (this.now() - this.lastDefensePollMs >= overflowIntervalMs) {
-            await this.runDefensePollOnce({ onlyUnsubscribed: true });
+        // WS 18종목 구독 상한 초과 보유분 및 실시간 틱이 장시간 멈춘 무틱 보유분에 대한 저빈도 직렬 REST 방어 감시 병행
+        const defenseTargets = this.liveWsDefenseTargetCodes(account, this.now());
+        if (defenseTargets.size > 0 && !this.queue.hasHighPriorityPendingOrActive()) {
+          const defenseIntervalMs = Math.max(defenseTargets.size * 3_000, 10_000);
+          if (this.now() - this.lastDefensePollMs >= defenseIntervalMs) {
+            await this.runDefensePollOnce({ targetCodes: defenseTargets });
           }
         }
       }
@@ -4419,7 +4454,10 @@ export class PaperAutopilot {
    * - 첫 손절 대상 종목이 미체결·청구·거부 쿨다운 등으로 스킵되면 조기 종료하지 않고 다음 보유 종목을 계속 평가하며,
    *   실제 보호매도 주문이 큐에 삽입된 경우에만 이번 폴링 턴을 종료한다.
    */
-  async runDefensePollOnce(options?: { onlyUnsubscribed?: boolean }): Promise<void> {
+  async runDefensePollOnce(options?: {
+    onlyUnsubscribed?: boolean;
+    targetCodes?: ReadonlySet<string>;
+  }): Promise<void> {
     if (!this.armed) return;
     const nowMs = this.now();
     const day = seoulDay(nowMs);
@@ -4459,9 +4497,11 @@ export class PaperAutopilot {
       });
       const managedPositions = allPositions.filter((p) => p.managedByAutopilot);
       const subscribedSet = new Set(this.realtime.autopilotSubscribedCodes());
-      const targetPositions = options?.onlyUnsubscribed
-        ? managedPositions.filter((p) => !subscribedSet.has(p.code))
-        : managedPositions;
+      const targetPositions = options?.targetCodes
+        ? managedPositions.filter((p) => options.targetCodes!.has(p.code))
+        : options?.onlyUnsubscribed
+          ? managedPositions.filter((p) => !subscribedSet.has(p.code))
+          : managedPositions;
       if (targetPositions.length === 0) return;
 
       // 손절 근접 순(distanceToStopPct 오름차순) 정렬
@@ -6009,7 +6049,7 @@ export class PaperAutopilot {
       try {
         matchedRun = current.syncRunId
           ? this.store.syncRunById(current.syncRunId)
-          : this.store.latestSyncRunForTargetDate(dayCompact);
+          : this.store.findLegacyPostCloseSyncRun(dayCompact, current.completedAt);
       } catch (err) {
         if (!isSqliteBusyError(err)) throw err;
         return current;
@@ -6017,31 +6057,41 @@ export class PaperAutopilot {
     }
 
     let resolvedStatus: string | null = null;
-    let resolvedRunId: string | null = current.syncRunId ?? matchedRun?.runId ?? null;
+    const rawResolvedRunId = current.syncRunId ?? matchedRun?.runId ?? null;
+    const resolvedRunId: string | null = rawResolvedRunId ? rawResolvedRunId.slice(0, 80) : null;
     let resolvedCompletedAt: string | null = null;
     let resolvedReasonCode: string | null = null;
+    const nowIso = new Date(this.now()).toISOString();
 
     if (matchedRun && matchedRun.status !== 'running') {
       resolvedStatus = matchedRun.status;
-      resolvedCompletedAt = matchedRun.finishedAt ?? new Date(this.now()).toISOString();
-      resolvedReasonCode = matchedRun.reasonCode ?? null;
+      resolvedCompletedAt =
+        typeof matchedRun.finishedAt === 'string' && !Number.isNaN(Date.parse(matchedRun.finishedAt))
+          ? new Date(Date.parse(matchedRun.finishedAt)).toISOString()
+          : nowIso;
+      resolvedReasonCode = matchedRun.reasonCode ? matchedRun.reasonCode.slice(0, 80) : null;
     } else if (!this.sync.running) {
       resolvedStatus = matchedRun ? 'interrupted' : 'failed';
-      resolvedCompletedAt = new Date(this.now()).toISOString();
-      resolvedReasonCode = matchedRun?.reasonCode ?? 'SYNC_NOT_RUNNING';
+      resolvedCompletedAt = nowIso;
+      const fallbackReason = matchedRun?.reasonCode ?? 'SYNC_NOT_RUNNING';
+      resolvedReasonCode = fallbackReason ? fallbackReason.slice(0, 80) : null;
     }
 
     if (resolvedStatus === null) {
       return current;
     }
 
-    const projected: PaperAutopilotDailyClose = {
+    const parsedProjected = paperAutopilotDailyCloseSchema.safeParse({
       ...current,
       syncStatus: resolvedStatus,
       syncRunId: resolvedRunId,
       syncCompletedAt: resolvedCompletedAt,
       syncReasonCode: resolvedReasonCode,
-    };
+    });
+    if (!parsedProjected.success) {
+      return current;
+    }
+    const projected: PaperAutopilotDailyClose = parsedProjected.data;
 
     if (!shouldPersist || this.closed || !this.store.isOpen) {
       return projected;
@@ -6067,8 +6117,15 @@ export class PaperAutopilot {
     }
   }
 
-  private attachPostCloseSyncCompletionWatcher(account: string, day: string): void {
+  private attachPostCloseSyncCompletionWatcher(
+    account: string,
+    day: string,
+    syncRunId?: string | null,
+  ): void {
     if (typeof this.sync.waitForIdle !== 'function') return;
+    const watcherKey = `${account}:${day}:${syncRunId ?? 'legacy'}`;
+    if (this.activePostCloseSyncWatchers.has(watcherKey)) return;
+    this.activePostCloseSyncWatchers.add(watcherKey);
     void this.sync
       .waitForIdle()
       .then(() => {
@@ -6080,6 +6137,9 @@ export class PaperAutopilot {
       })
       .catch(() => {
         // 종료·잠금 경합 시 후속 snapshot/재진입/재기동 경로에서 자가 정합화된다.
+      })
+      .finally(() => {
+        this.activePostCloseSyncWatchers.delete(watcherKey);
       });
   }
 
@@ -6097,7 +6157,7 @@ export class PaperAutopilot {
     if (existing) {
       const reconciled = this.reconcileDailyCloseSyncIfRunning(account, day, existing);
       if (reconciled.syncStatus === 'running') {
-        this.attachPostCloseSyncCompletionWatcher(account, day);
+        this.attachPostCloseSyncCompletionWatcher(account, day, reconciled.syncRunId);
       }
       return reconciled;
     }
@@ -6112,7 +6172,7 @@ export class PaperAutopilot {
       if (doubleCheck) {
         const reconciled = this.reconcileDailyCloseSyncIfRunning(account, day, doubleCheck);
         if (reconciled.syncStatus === 'running') {
-          this.attachPostCloseSyncCompletionWatcher(account, day);
+          this.attachPostCloseSyncCompletionWatcher(account, day, reconciled.syncRunId);
         }
         return reconciled;
       }
@@ -6200,12 +6260,21 @@ export class PaperAutopilot {
       let syncCompletedAt: string | null = null;
       let syncReasonCode: string | null = null;
       if (!this.dedicatedRun && this.kis.configured()) {
+        let syncRes: ReturnType<MarketDataSync['start']> | null = null;
         try {
-          const syncRes = this.sync.start({
+          syncRes = this.sync.start({
             trigger: 'post_close',
             targetDate: dayCompact,
             includeMaster: false,
           });
+        } catch {
+          syncTriggered = false;
+          syncStatus = 'failed';
+          syncRunId = null;
+          syncCompletedAt = completedIso;
+          syncReasonCode = 'SYNC_START_FAILED';
+        }
+        if (syncRes !== null) {
           const bodyObj = (syncRes.body ?? {}) as {
             runId?: unknown;
             targetDate?: unknown;
@@ -6243,7 +6312,15 @@ export class PaperAutopilot {
             } else {
               syncTriggered = true;
               syncRunId = resRunId;
-              const persistedRun = resRunId ? this.store.syncRunById(resRunId) : null;
+              let persistedRun: ReturnType<Store['syncRunById']> = null;
+              if (resRunId) {
+                try {
+                  persistedRun = this.store.syncRunById(resRunId);
+                } catch {
+                  // start()가 이미 202로 비동기 잡을 기동한 뒤 후속 조회에서 일시 예외가 나더라도 running + syncRunId를 보존한다.
+                  persistedRun = null;
+                }
+              }
               if (persistedRun && persistedRun.status !== 'running') {
                 syncStatus = persistedRun.status;
                 syncCompletedAt = persistedRun.finishedAt ?? completedIso;
@@ -6266,12 +6343,6 @@ export class PaperAutopilot {
             syncCompletedAt = resFinishedAt ?? completedIso;
             syncReasonCode = resReasonCode;
           }
-        } catch {
-          syncTriggered = false;
-          syncStatus = 'failed';
-          syncRunId = null;
-          syncCompletedAt = completedIso;
-          syncReasonCode = 'SYNC_START_FAILED';
         }
       }
 
@@ -6322,7 +6393,7 @@ export class PaperAutopilot {
       }
       const settledRecord = this.reconcileDailyCloseSyncIfRunning(account, day, saved.record);
       if (settledRecord.syncStatus === 'running') {
-        this.attachPostCloseSyncCompletionWatcher(account, day);
+        this.attachPostCloseSyncCompletionWatcher(account, day, settledRecord.syncRunId);
       }
       return settledRecord;
     });
@@ -7381,6 +7452,10 @@ export class PaperAutopilot {
         this.activeDay = currentDay;
         this.haltReason = null;
         this.phase = 'protective_only';
+        this.wsReconnectAttempts = 0;
+        this.nextWsReconnectAtMs = -Infinity;
+        this.wsConnectStartedAtMs = -Infinity;
+        this.liveWsEstablishedAtMs = -Infinity;
         this.supervisorFailureCount = 0;
         this.nextSupervisorRetryAtMs = -Infinity;
         this.pendingArmedStatePersist = null;

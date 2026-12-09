@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { isKrxTradingDay, krxTradingDates } from '../shared/krx-calendar.ts';
 import type { StoredBar } from '../shared/market-data.ts';
@@ -196,9 +197,13 @@ function createIssue400Harness(opts: {
   dbPath?: string;
   sessionDate?: string;
   scanning?: () => boolean;
+  useGlobalDateNow?: boolean;
 }) {
   let nowMs = opts.initialNowMs;
-  setMockDate(opts.t, nowMs);
+  if (!opts.useGlobalDateNow) {
+    setMockDate(opts.t, nowMs);
+  }
+  const readNow = () => (opts.useGlobalDateNow ? Date.now() : nowMs);
 
   const store = new Store(opts.dbPath ?? ':memory:');
   const sockets: FakeIssue400Socket[] = [];
@@ -347,7 +352,7 @@ function createIssue400Harness(opts: {
       const rawBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, string>;
       submittedOrders.push({ tr, body: rawBody });
       const odno = String(80_000 + submittedOrders.length).padStart(8, '0');
-      const tradeDate = new Date(nowMs + 9 * 3_600_000)
+      const tradeDate = new Date(readNow() + 9 * 3_600_000)
         .toISOString()
         .slice(0, 10)
         .replaceAll('-', '');
@@ -383,7 +388,7 @@ function createIssue400Harness(opts: {
     transport,
     0,
     undefined,
-    () => nowMs,
+    readNow,
     { ipc: false },
   );
   const paper = new PaperBroker(store, kis);
@@ -403,7 +408,7 @@ function createIssue400Harness(opts: {
       session: { date: sessionDate, open: '09:00', close: '15:30', verified: true },
     },
     connect,
-    () => nowMs,
+    readNow,
   );
   const market = new MarketData(store, kis);
   const sync = new MarketDataSync(store, kis, market, opts.scanning ?? (() => false));
@@ -420,7 +425,7 @@ function createIssue400Harness(opts: {
     realtime,
     sync,
     dedicatedRun: false,
-    now: () => nowMs,
+    now: readNow,
     notifier,
   });
 
@@ -437,14 +442,23 @@ function createIssue400Harness(opts: {
     submittedOrders,
     alerts,
     mockState,
-    now: () => nowMs,
+    now: readNow,
     setNow: (nextMs: number) => {
       nowMs = nextMs;
-      setMockDate(opts.t, nowMs);
+      if (opts.useGlobalDateNow) {
+        opts.t.mock.timers.setTime(nextMs);
+      } else {
+        setMockDate(opts.t, nowMs);
+      }
     },
     advanceMs: (deltaMs: number) => {
-      nowMs += deltaMs;
-      setMockDate(opts.t, nowMs);
+      if (opts.useGlobalDateNow) {
+        opts.t.mock.timers.tick(deltaMs);
+        nowMs = Date.now();
+      } else {
+        nowMs += deltaMs;
+        setMockDate(opts.t, nowMs);
+      }
     },
     cleanup: async () => {
       autopilot.close();
@@ -546,7 +560,7 @@ test('#400-1: 매 시각 정각(13:00:01 · 14:00:01 · 15:00:02 KST) 외부 WS 
   }
 });
 
-test('#400-2: 재사용 approval_key 재연결 연속 실패 시 2차 시도에서 새 키를 재발급하며, 제어 프레임 ping/pong 생존 갱신과 진짜 시세 단절 시 Fail-Closed DEFENSE_ONLY 손절 보호가 모두 유지된다', async (t) => {
+test('#400-2: 전송 계층 pong만 응답하고 앱 시세 틱이 46초간 0건인 좀비 세션에서도 45초 watchdog이 정상 발화해 DEFENSE_ONLY 전환·보호매도(VTTC0011U)를 집행하며, ping 무응답 조기 감지와 2차 키 재발급·쿨다운이 모두 유지된다', async (t) => {
   t.mock.timers.enable({
     apis: ['Date', 'setInterval', 'setTimeout'],
     now: Date.parse('2026-12-08T10:00:00+09:00'),
@@ -558,6 +572,7 @@ test('#400-2: 재사용 approval_key 재연결 연속 실패 시 2차 시도에�
     t,
     initialNowMs: Date.parse('2026-12-08T10:00:00+09:00'),
     sessionDate: '2026-12-08',
+    useGlobalDateNow: true,
   });
   try {
     h.mockState.positions = [
@@ -598,84 +613,86 @@ test('#400-2: 재사용 approval_key 재연결 연속 실패 시 2차 시도에�
     assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
     assert.equal(h.mockState.approvalKeySeq, 1);
 
-    // 1) 초기 시세 수신 후 25초간 체결 틱이 없어도 클라이언트 ping 송신 + 서버 pong 응답 시 소켓은 유지되되,
-    //    5초 시세 신선도 가드(fresh=false / autopilotTick=null)는 절대 완화되지 않음을 검증
+    // 1) [M1 적대적 좀비 세션 시나리오]:
+    //    초기 체결 1건 수신 후 46초 이상 앱 시세 틱은 0건이고 전송 계층 pong만 계속 돌아오는 좀비 게이트웨이 상태 +
+    //    그 사이 실제 시장가가 손절선(67,900원) 이하(67,000원)로 급락한 상황!
     ws1.frame(buildWsPriceFrame('005930', 70_200, 10, '100000', '20261208'));
     assert.notEqual(h.realtime.autopilotTick('005930'), null);
-
-    h.advanceMs(25_000);
-    t.mock.timers.tick(25_000);
-    assert.ok(ws1.pings >= 1, '20초 이상 프레임 무음 시 클라이언트 WS ping 제어 프레임을 송신해야 한다');
-    ws1.emit('pong');
-
-    h.advanceMs(25_000);
-    t.mock.timers.tick(25_000);
-    // 총 50초(> 45초 silenceSeconds)가 지났으나 25초 시점 pong 수신으로 소켓은 끊기지 않음
-    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
-    // 그러나 마지막 체결 시세(quoteTime)는 50초 전이므로 시세 신선도는 반드시 false(Fail-Closed)!
-    assert.equal(h.realtime.status().fresh, false);
-    assert.equal(h.realtime.status().ordersAllowed, false);
-    assert.equal(h.realtime.autopilotTick('005930'), null);
-
-    // 2) 진짜 네트워크 단절(46초간 아무 프레임·pong도 없음) → watchdog이 소켓을 종료하고 즉시 Fail-Closed DEFENSE_ONLY 전환
-    h.advanceMs(46_000);
-    t.mock.timers.tick(46_000);
-    await new Promise<void>((r) => setImmediate(r));
-    assert.equal(ws1.closed, true);
-    assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
-    assert.equal(h.autopilot.snapshot().phase, 'defense_only_rest');
-
-    // 1.5초 경과 후 1차 재연결 시도(기존 당일 approval_key 재사용)
-    h.advanceMs(1_500);
-    const reconnect1Promise = h.autopilot.runSupervisorTick();
-    await flushMockedAsync();
-    await reconnect1Promise;
-    const ws2 = h.sockets.at(-1)!;
-    assert.notEqual(ws2, ws1);
-    assert.equal(h.autopilot.snapshot().wsMode, 'connecting');
-    assert.equal(h.autopilot.snapshot().phase, 'defense_only_rest');
-    assert.equal(h.mockState.approvalKeySeq, 1, '1차 재연결은 기존 키 재사용');
-
-    // connecting 상태로 핸드셰이크가 6초 이상 지연되더라도 보유 종목 REST 손절 감시가 굶주리지 않고 실행된다
-    const balanceBeforeConnectingStall = h.restCalls.filter((c) =>
-      c.path.endsWith('/inquire-balance'),
-    ).length;
-    h.advanceMs(6_500);
-    const tickDuringStall = h.autopilot.runSupervisorTick();
-    await flushMockedAsync();
-    await tickDuringStall;
-    assert.ok(
-      h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length >
-        balanceBeforeConnectingStall,
-      'connecting 지연(>=6초) 중에도 autoReconcile 미진행 시 REST 방어 폴링이 실행되어야 한다',
-    );
-
-    // 3) 1차 재연결(기존 키 재사용)이 서버 측 키 만료·거절로 실패하면 2차 재연결에서는 새 approval_key를 발급한다
-    ws2.terminate();
-    assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
-
-    // 단절 상태에서 보유 종목 가격이 손절선(67,900원) 이하(67,000원)로 급락하면 REST 방어 감시가 보호매도를 정상 집행한다
     h.mockState.quotes.set('005930', {
       price: 67_000,
       upper: 91_000,
       lower: 49_000,
       tickSize: 100,
     });
-    const defensePromise = h.autopilot.runDefensePollOnce();
+
+    // 22초 경과: 클라이언트 ping이 나가고 서버가 전송 계층 pong만 응답(앱 메시지는 0건)
+    h.advanceMs(22_000);
+    assert.ok(ws1.pings >= 1, '20초 이상 앱 무음 시 클라이언트 WS ping 제어 프레임을 송신해야 한다');
+    ws1.emit('pong');
+    // 5초 시세 신선도 가드는 이미 닫혀 있어야 함(Fail-Closed)
+    assert.equal(h.realtime.status().fresh, false);
+    assert.equal(h.realtime.status().ordersAllowed, false);
+    assert.equal(h.realtime.autopilotTick('005930'), null);
+
+    // 24초 추가 경과(총 46초 > 45초 silenceSeconds): 중간에 pong이 또 돌아오더라도 앱 메시지가 0건이므로
+    // 절대 live_ws에 고착되지 않고 45초 watchdog이 좀비 소켓을 종료해 DEFENSE_ONLY로 전환해야 한다!
+    h.advanceMs(18_000);
+    ws1.emit('pong');
+    h.advanceMs(6_000);
     await flushMockedAsync();
-    await defensePromise;
+
+    assert.equal(ws1.closed, true, 'pong만 오는 46초 앱 무음 좀비 세션은 반드시 종료되어야 한다');
+
+    // 수퍼바이저 방어 폴링(또는 전환 직후 방어 감시)으로 손절선 이탈 보유 종목 보호매도(VTTC0011U) 1건 정확히 집행!
+    if (
+      h.submittedOrders.filter((o) => o.tr === 'VTTC0011U' && o.body.PDNO === '005930').length === 0
+    ) {
+      const defensePromise = h.autopilot.runDefensePollOnce();
+      await flushMockedAsync();
+      await defensePromise;
+    }
     assert.equal(
       h.submittedOrders.filter((o) => o.tr === 'VTTC0011U' && o.body.PDNO === '005930').length,
       1,
-      'DEFENSE_ONLY 상태에서 손절선 이탈 보유 종목의 REST 보호매도가 정상 집행되어야 한다',
+      '좀비 세션 차단 후 손절선 이탈 보유 종목의 보호매도(VTTC0011U) 1건이 정확히 실행되어야 한다',
     );
     assert.equal(
       h.submittedOrders.filter((o) => o.tr === 'VTTC0012U').length,
       0,
-      'DEFENSE_ONLY 상태에서 신규 매수는 0건이어야 한다',
+      '신규 매수는 0건이어야 한다',
     );
 
-    // 최초 발급 후 이미 60초 이상 경과했으므로 지수 백오프(5초) 경과 직후 2차 재연결에서 새 approval_key(#2) 발급 및 복구
+    // 2) 1차 재연결 시도(기존 당일 approval_key 재사용) 및 connecting 지연 중 방어 폴링 확인
+    if (h.sockets.length === 1) {
+      h.advanceMs(1_500);
+      const reconnect1Promise = h.autopilot.runSupervisorTick();
+      await flushMockedAsync();
+      await reconnect1Promise;
+    }
+    const ws2 = h.sockets.at(-1)!;
+    assert.notEqual(ws2, ws1);
+    assert.equal(h.autopilot.snapshot().wsMode, 'connecting');
+    assert.equal(h.autopilot.snapshot().phase, 'defense_only_rest');
+    assert.equal(h.mockState.approvalKeySeq, 1, '1차 재연결은 기존 키 재사용');
+
+    // 보호매도 체결 반영 후 남은 보유분 가정(방어 폴링 동작 확인용)
+    const balanceBeforeConnectingStall = h.restCalls.filter((c) =>
+      c.path.endsWith('/inquire-balance'),
+    ).length;
+    h.advanceMs(10_500);
+    const tickDuringStall = h.autopilot.runSupervisorTick();
+    await flushMockedAsync();
+    await tickDuringStall;
+    assert.ok(
+      h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length >
+        balanceBeforeConnectingStall,
+      'connecting 지연 중에도 autoReconcile 미진행 시 REST 방어 폴링이 실행되어야 한다',
+    );
+
+    // 3) 1차 재연결(기존 키 재사용) 실패 → 2차 재연결에서 새 approval_key(#2) 발급 및 복구
+    ws2.terminate();
+    assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+
     h.advanceMs(6_000);
     const reconnect2Promise = h.autopilot.runSupervisorTick();
     await flushMockedAsync();
@@ -689,18 +706,32 @@ test('#400-2: 재사용 approval_key 재연결 연속 실패 시 2차 시도에�
     assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
     assert.equal(h.autopilot.snapshot().phase, 'live_ws');
 
-    // 4) 새 approval_key(#2) 발급 직후 10초 만에 연속 2회 단절되면, 2차 키 재발급 시도는 잔여 60초 쿨다운(~50초)을 정확히 준수한다
-    h.advanceMs(10_000);
-    ws3.terminate();
-    h.advanceMs(1_500);
-    const fastRetry = h.autopilot.runSupervisorTick();
-    await flushMockedAsync();
-    await fastRetry;
+    // 4) [조기 죽은 TCP 소켓 감지 검증]:
+    //    20초 유휴 후 socket.ping()을 보냈으나 pong도 앱 프레임도 13초간 오지 않으면 45초를 기다리지 않고 총 34초(< 45초) 시점에 조기 종료한다!
+    h.advanceMs(21_000);
+    assert.ok(ws3.pings >= 1, '20초 유휴 시 ping 송신');
+    assert.equal(ws3.closed, false);
+
+    h.advanceMs(13_000);
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(
+      ws3.closed,
+      true,
+      'socket.ping() 무응답(pong 미수신) 죽은 TCP 소켓은 45초 이전(34초 시점)에 조기 종료되어야 한다',
+    );
+
+    // 5) 키 #2 발급 후 60초 미경과 상태에서 연속 2회 단절 시 잔여 60초 쿨다운 준수 검증
+    if (h.sockets.at(-1) === ws3) {
+      h.advanceMs(1_500);
+      const fastRetry = h.autopilot.runSupervisorTick();
+      await flushMockedAsync();
+      await fastRetry;
+    }
     const ws4 = h.sockets.at(-1)!;
     assert.notEqual(ws4, ws3);
     assert.equal(h.mockState.approvalKeySeq, 2, '1차 재시도는 키 #2 재사용');
 
-    // 키 #2 재사용까지 즉시 실패 → 직전 키 발급으로부터 ~11.5초만 지났으므로 잔여 ~48.5초 쿨다운 전에는 재발급을 시도하지 않음
+    // 키 #2 재사용까지 즉시 실패 → 직전 키 #2 발급으로부터 아직 60초 미만(~36초) 경과했으므로 조기 재발급 보류
     ws4.terminate();
     h.advanceMs(10_000);
     const prematureRetry = h.autopilot.runSupervisorTick();
@@ -709,14 +740,78 @@ test('#400-2: 재사용 approval_key 재연결 연속 실패 시 2차 시도에�
     assert.equal(h.sockets.at(-1), ws4, '60초 접속키 재발급 쿨다운 미경과 시 조기 재연결을 보류해야 한다');
     assert.equal(h.mockState.approvalKeySeq, 2);
 
-    // 잔여 쿨다운(40초 추가 경과 → 총 61.5초) 도달 후에는 정상적으로 키 #3을 발급해 복구한다
-    h.advanceMs(40_000);
+    // 잔여 쿨다운(20초 추가 경과 → 총 60초 초과) 도달 후에는 정상적으로 키 #3을 발급해 복구한다
+    h.advanceMs(20_000);
     const cooledRetry = h.autopilot.runSupervisorTick();
     await flushMockedAsync();
     await cooledRetry;
     const ws5 = h.sockets.at(-1)!;
     assert.notEqual(ws5, ws4);
     assert.equal(h.mockState.approvalKeySeq, 3);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('#400-2b: [M1 이중 방어] 앱 PINGPONG으로 live_ws 소켓이 살아 있더라도 보유 종목 시세 틱이 30초 이상 멈추고 가격이 손절선을 이탈하면 live_ws 무틱 방어 폴링이 보호매도(VTTC0011U)를 집행한다', async (t) => {
+  const h = createIssue400Harness({
+    t,
+    initialNowMs: Date.parse('2026-12-08T11:00:00+09:00'),
+    sessionDate: '2026-12-08',
+  });
+  try {
+    h.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '4',
+        ord_psbl_qty: '4',
+        pchs_avg_pric: '70000',
+        prpr: '70000',
+      },
+    ];
+    seedMasterAndHistory(
+      h.store,
+      [{ code: '005930', name: '삼성전자', sector: '반도체' }],
+      '20261208',
+    );
+    seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-08', 10_000_000);
+    h.autopilot.updatePolicy({
+      expectedRevision: 1,
+      policy: { useChandelierTrail: false, stopLossPct: 3.0 }, // 유효 손절선 67,900원
+    });
+
+    await h.autopilot.arm({ adoptExistingHoldings: ['005930'] });
+    const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+    const ws = h.sockets[0]!;
+    ws.emit('open');
+    ws.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await new Promise((r) => setTimeout(r, 30));
+    await h.autopilot.flushQueue();
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+    // KIS 앱 계층 PINGPONG 메시지는 계속 도착해 소켓은 live_ws로 유지되지만 005930 체결 틱만 31초간 누락된 상황
+    h.advanceMs(20_000);
+    ws.frame(JSON.stringify({ header: { tr_id: 'PINGPONG' } }));
+    h.mockState.quotes.set('005930', {
+      price: 67_000,
+      upper: 91_000,
+      lower: 49_000,
+      tickSize: 100,
+    });
+
+    h.advanceMs(12_000); // 총 32초 무틱(>= 30초 AUTOPILOT_LIVE_WS_STALE_HOLDING_MS)
+    ws.frame(JSON.stringify({ header: { tr_id: 'PINGPONG' } }));
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+    await h.autopilot.runSupervisorTick();
+    await h.autopilot.flushQueue();
+
+    assert.equal(
+      h.submittedOrders.filter((o) => o.tr === 'VTTC0011U' && o.body.PDNO === '005930').length,
+      1,
+      'live_ws 유지 중에도 보유 종목 무틱 30초 초과 + 손절선 이탈 시 REST 방어 폴링으로 보호매도 1건이 집행되어야 한다',
+    );
   } finally {
     await h.cleanup();
   }
@@ -1097,6 +1192,398 @@ test('#400-4: post_close_sync 부분 실패(partial)·전체 실패/비동기 �
       assert.equal(recoveredDec8.syncStatus, 'interrupted');
       assert.equal(recoveredDec8.syncReasonCode, 'SERVER_RESTART');
       assert.ok(recoveredDec8.syncCompletedAt);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('#400-5: [R2 m1~m5] sync.start 후처리 예외 격리(m1)·saveSync SAVEPOINT 격리(m2)·기동 복구 손상 행 방어(m3)·waitForIdle 워처 단일화(m4)·레거시 post_close 정밀 매칭(m5)을 모두 보장한다', async (t) => {
+  // 1) [m1 + m4] sync.start()가 202(runId)를 반환한 뒤 syncRunById에서 일시 예외가 발생해도
+  //    SYNC_START_FAILED로 오분류하지 않고 running + syncRunId를 유지하며, 반복 재진입에도 waitForIdle 워처는 1회만 부착된다.
+  {
+    const h = createIssue400Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-08T15:40:00+09:00'),
+      sessionDate: '2026-12-08',
+    });
+    try {
+      seedMasterAndHistory(
+        h.store,
+        [{ code: '005930', name: '삼성전자', sector: '반도체' }],
+        '20261208',
+      );
+      let releaseGate!: () => void;
+      h.mockState.dailyItemGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+
+      const origSyncRunById = h.store.syncRunById.bind(h.store);
+      let throwOnce = true;
+      t.mock.method(h.store, 'syncRunById', (runId: string) => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('transient post-start lookup error');
+        }
+        return origSyncRunById(runId);
+      });
+
+      const origWaitForIdle = h.sync.waitForIdle.bind(h.sync);
+      let waitForIdleCalls = 0;
+      t.mock.method(h.sync, 'waitForIdle', () => {
+        waitForIdleCalls += 1;
+        return origWaitForIdle();
+      });
+
+      const initialClose = await h.autopilot.runPostCloseIfDue('2026-12-08');
+      assert.ok(initialClose);
+      assert.equal(initialClose.syncTriggered, true);
+      assert.equal(
+        initialClose.syncStatus,
+        'running',
+        'sync.start(202) 성공 후 syncRunById 예외 시 SYNC_START_FAILED로 오분류되면 안 된다',
+      );
+      assert.ok(initialClose.syncRunId, '기동된 syncRunId가 보존되어야 한다');
+      assert.equal(waitForIdleCalls, 1);
+
+      // running 도중 수퍼바이저/재진입이 여러 번 호출되어도 waitForIdle 완료 워처는 중복 부착되지 않는다(m4)
+      await h.autopilot.runPostCloseIfDue('2026-12-08');
+      await h.autopilot.runPostCloseIfDue('2026-12-08');
+      await h.autopilot.runPostCloseIfDue('2026-12-08');
+      assert.equal(waitForIdleCalls, 1, '동일 account:day:runId에 대해 waitForIdle 워처는 단일 1개만 유지되어야 한다');
+
+      h.setNow(Date.parse('2026-12-08T15:41:10+09:00'));
+      releaseGate();
+      await origWaitForIdle();
+      await Promise.resolve();
+      assert.equal(h.autopilot.snapshot().dailyClose?.syncStatus, 'succeeded');
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 2) [m2 + m3 + m5] saveSync SAVEPOINT 롤백 격리, 손상 레거시 행이 섞인 DB 기동 방어,
+  //    그리고 레거시(syncRunId=null) 행의 post_close 우선 매칭(무관한 manual 실패 및 KIS_UNCONFIGURED 스킵 제외) 검증
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-issue400-r2-m235-'));
+  try {
+    const dbPath = join(tmpDir, 'workspace.sqlite');
+    const h = createIssue400Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-08T16:00:00+09:00'),
+      dbPath,
+      sessionDate: '2026-12-08',
+    });
+    const acct = h.kis.accountFingerprint();
+    const rawDb = (h.store as unknown as { db: DatabaseSync }).db;
+
+    // [m2] 손상된 autopilot_daily_close 행(스키마 불일치 + 트리거 강제 오류 유도)이 있어도 saveSync 본체(market_sync_runs)는 커밋되어야 함
+    rawDb.exec(`
+      CREATE TEMP TRIGGER fail_corrupt_close_update
+      BEFORE UPDATE ON autopilot_daily_close
+      WHEN NEW.account = 'corrupt-acct'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated daily_close update failure');
+      END;
+    `);
+    h.store.saveAutopilotDailyClose(
+      'corrupt-acct',
+      '2026-12-06',
+      {
+        day: '2026-12-06',
+        completedAt: '2026-12-06T06:40:01.000Z',
+        completeness: 'complete',
+        completenessNote: null,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_000_000,
+        closingCash: 10_000_000,
+        pnlAmount: 0,
+        pnlPct: 0,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+        carriedPositions: [],
+        syncTriggered: true,
+        syncStatus: 'running',
+        syncRunId: 'run-m2-isolated',
+        journalId: null,
+      },
+      '2026-12-06T06:40:01.000Z',
+    );
+    h.store.saveAutopilotDailyClose(
+      acct,
+      '2026-12-06',
+      {
+        day: '2026-12-06',
+        completedAt: '2026-12-06T06:40:01.000Z',
+        completeness: 'complete',
+        completenessNote: null,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_000_000,
+        closingCash: 10_000_000,
+        pnlAmount: 0,
+        pnlPct: 0,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+        carriedPositions: [],
+        syncTriggered: true,
+        syncStatus: 'running',
+        syncRunId: 'run-m2-isolated',
+        journalId: null,
+      },
+      '2026-12-06T06:40:01.000Z',
+    );
+
+    // corrupt-acct 행 UPDATE가 ABORT를 던져도 SAVEPOINT 격리로 market_sync_runs와 정상 계좌 마감 행은 모두 succeeded로 커밋됨!
+    h.store.saveSync({
+      runId: 'run-m2-isolated',
+      trigger: 'post_close',
+      sourceLabel: '장후 동기화',
+      targetDate: '20261206',
+      status: 'succeeded',
+      reasonCode: null,
+      calendarSource: 'https://global.krx.co.kr',
+      calendarVerified: true,
+      scopeLimit: 30,
+      totalSymbols: 10,
+      succeededSymbols: 10,
+      failedSymbols: 0,
+      masterRefreshed: false,
+      startedAt: '2026-12-06T06:40:00.000Z',
+      finishedAt: '2026-12-06T06:41:00.000Z',
+      summary: {
+        scopeNotice: '우선 범위 수집 기준(범위 밖 미검증)',
+        tier1: 2,
+        tier2: 8,
+        tier1Truncated: false,
+        omitted: [],
+        halted: [],
+        mismatch: [],
+        failures: [],
+      },
+    });
+    assert.equal(
+      h.store.syncRunById('run-m2-isolated')?.status,
+      'succeeded',
+      '부가 마감 갱신 예외로 market_sync_runs 확정 저장이 롤백되면 안 된다',
+    );
+    assert.equal(h.store.autopilotDailyClose(acct, '2026-12-06')?.syncStatus, 'succeeded');
+
+    // [m5] 2026-12-07: 장후 post_close 성공(15:41:20) 이후 무관한 manual 실패(16:30)와 KIS_UNCONFIGURED 스킵(16:40)이 추가된 상태
+    for (const run of [
+      {
+        runId: 'run-20261207-post-close-ok',
+        trigger: 'post_close' as const,
+        sourceLabel: '장후 동기화',
+        status: 'succeeded' as const,
+        reasonCode: null,
+        startedAt: '2026-12-07T06:40:00.000Z',
+        finishedAt: '2026-12-07T06:41:20.000Z',
+      },
+      {
+        runId: 'run-20261207-manual-fail',
+        trigger: 'manual' as const,
+        sourceLabel: '수동 실행',
+        status: 'failed' as const,
+        reasonCode: 'COLLECTION_FAILED',
+        startedAt: '2026-12-07T07:30:00.000Z',
+        finishedAt: '2026-12-07T07:31:00.000Z',
+      },
+      {
+        runId: 'run-20261207-unconfigured-skip',
+        trigger: 'post_close' as const,
+        sourceLabel: '장후 동기화',
+        status: 'skipped' as const,
+        reasonCode: 'KIS_UNCONFIGURED',
+        startedAt: '2026-12-07T07:40:00.000Z',
+        finishedAt: '2026-12-07T07:40:00.000Z',
+      },
+    ]) {
+      h.store.saveSync({
+        ...run,
+        targetDate: '20261207',
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: true,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: run.status === 'succeeded' ? 10 : 0,
+        failedSymbols: run.status === 'failed' ? 10 : 0,
+        masterRefreshed: false,
+        summary: {
+          scopeNotice: '우선 범위 수집 기준(범위 밖 미검증)',
+          tier1: 2,
+          tier2: 8,
+          tier1Truncated: false,
+          omitted: [],
+          halted: [],
+          mismatch: [],
+          failures: [],
+        },
+      });
+    }
+    // syncRunId가 없는 레거시 running 레코드 삽입
+    h.store.saveAutopilotDailyClose(
+      acct,
+      '2026-12-07',
+      {
+        day: '2026-12-07',
+        completedAt: '2026-12-07T06:40:01.000Z',
+        completeness: 'complete',
+        completenessNote: null,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_000_000,
+        closingCash: 10_000_000,
+        pnlAmount: 0,
+        pnlPct: 0,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+        carriedPositions: [],
+        syncTriggered: true,
+        syncStatus: 'running',
+        journalId: null,
+      },
+      '2026-12-07T06:40:01.000Z',
+    );
+
+    // [m5 케이스 B] 2026-12-05: KIS_UNCONFIGURED 스킵과 시간대가 전혀 다른 후행 manual 실행만 존재할 때 오매칭 금지
+    for (const run of [
+      {
+        runId: 'run-20261205-skip-only',
+        trigger: 'post_close' as const,
+        sourceLabel: '장후 동기화',
+        status: 'skipped' as const,
+        reasonCode: 'KIS_UNCONFIGURED',
+        startedAt: '2026-12-05T06:40:00.000Z',
+        finishedAt: '2026-12-05T06:40:00.000Z',
+      },
+      {
+        runId: 'run-20261205-unrelated-manual',
+        trigger: 'manual' as const,
+        sourceLabel: '수동 실행',
+        status: 'succeeded' as const,
+        reasonCode: null,
+        startedAt: '2026-12-05T08:00:00.000Z',
+        finishedAt: '2026-12-05T08:01:00.000Z',
+      },
+    ]) {
+      h.store.saveSync({
+        ...run,
+        targetDate: '20261205',
+        calendarSource: 'https://global.krx.co.kr',
+        calendarVerified: true,
+        scopeLimit: 30,
+        totalSymbols: 10,
+        succeededSymbols: 10,
+        failedSymbols: 0,
+        masterRefreshed: false,
+        summary: {
+          scopeNotice: '우선 범위 수집 기준(범위 밖 미검증)',
+          tier1: 2,
+          tier2: 8,
+          tier1Truncated: false,
+          omitted: [],
+          halted: [],
+          mismatch: [],
+          failures: [],
+        },
+      });
+    }
+    h.store.saveAutopilotDailyClose(
+      acct,
+      '2026-12-05',
+      {
+        day: '2026-12-05',
+        completedAt: '2026-12-05T06:40:01.000Z',
+        completeness: 'complete',
+        completenessNote: null,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_000_000,
+        closingCash: 10_000_000,
+        pnlAmount: 0,
+        pnlPct: 0,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+        carriedPositions: [],
+        syncTriggered: true,
+        syncStatus: 'running',
+        journalId: null,
+      },
+      '2026-12-05T06:40:01.000Z',
+    );
+
+    // [m3] 비정상 레거시 손상 행(잘못된 JSON 및 비-ISO finished_at) 직접 주입 → Store 재기동이 죽지 않아야 함!
+    rawDb
+      .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+      .run(
+        'malformed-legacy-acct',
+        '2026-12-04',
+        JSON.stringify({ day: 'not-iso-day', syncStatus: 'running' }),
+        '2026-12-04T06:40:00.000Z',
+      );
+    rawDb
+      .prepare(
+        `INSERT INTO market_sync_runs
+         (id, trigger, source_label, target_date, status, reason_code, calendar_source, calendar_verified,
+          scope_limit, total_symbols, succeeded_symbols, failed_symbols, master_refreshed, started_at, finished_at, summary_json)
+         VALUES (?, 'post_close', '장후 동기화', '20261203', 'succeeded', NULL, 'https://global.krx.co.kr', 1,
+                 30, 10, 10, 0, 0, '2026-12-03T06:40:00.000Z', 'NOT_AN_ISO_TIMESTAMP', '{}')`,
+      )
+      .run('run-bad-finished-ts');
+    h.store.saveAutopilotDailyClose(
+      acct,
+      '2026-12-03',
+      {
+        day: '2026-12-03',
+        completedAt: '2026-12-03T06:40:01.000Z',
+        completeness: 'complete',
+        completenessNote: null,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_000_000,
+        closingCash: 10_000_000,
+        pnlAmount: 0,
+        pnlPct: 0,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+        carriedPositions: [],
+        syncTriggered: true,
+        syncStatus: 'running',
+        syncRunId: 'run-bad-finished-ts',
+        journalId: null,
+      },
+      '2026-12-03T06:40:01.000Z',
+    );
+    await h.cleanup();
+
+    // Store 재기동: 손상 행에도 예외 없이 정상 오픈되며 m5 정밀 매칭 결과가 정확히 반영되어야 한다!
+    const reopened = new Store(dbPath);
+    try {
+      const dec7 = reopened.autopilotDailyClose(acct, '2026-12-07');
+      assert.ok(dec7);
+      assert.equal(
+        dec7.syncStatus,
+        'succeeded',
+        '후행 manual 실패나 KIS_UNCONFIGURED 스킵에 오염되지 않고 post_close 성공 run에 매칭되어야 한다',
+      );
+      assert.equal(dec7.syncRunId, 'run-20261207-post-close-ok');
+
+      const dec5 = reopened.autopilotDailyClose(acct, '2026-12-05');
+      assert.ok(dec5);
+      assert.equal(
+        dec5.syncStatus,
+        'interrupted',
+        'KIS_UNCONFIGURED 스킵 및 비겹침 후행 manual run만 존재할 때는 오매칭 없이 interrupted로 정리되어야 한다',
+      );
+      assert.equal(dec5.syncReasonCode, 'SERVER_RESTART');
+
+      const dec3 = reopened.autopilotDailyClose(acct, '2026-12-03');
+      assert.ok(dec3);
+      assert.equal(dec3.syncStatus, 'succeeded');
+      assert.ok(dec3.syncCompletedAt, '비-ISO finished_at 레거시 run도 bootNowIso 폴백으로 안전 복구되어야 한다');
     } finally {
       reopened.close();
     }

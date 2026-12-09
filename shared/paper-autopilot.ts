@@ -379,6 +379,8 @@ export const AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT = 15;
 export const AUTOPILOT_WS_INITIAL_RECONNECT_MS = 1_000;
 /** 2차 이상 연속 WS 실패 또는 접속키 재발급이 필요한 재연결의 지수 백오프 기본값(ms). */
 export const AUTOPILOT_WS_RETRY_BASE_MS = 5_000;
+/** `live_ws` 상태에서도 관리 보유 종목의 실시간 틱이 이 시간(ms) 이상 갱신되지 않으면 REST 손절 방어 폴링을 병행한다. */
+export const AUTOPILOT_LIVE_WS_STALE_HOLDING_MS = 30_000;
 
 /**
  * 2023년 이후 통합 KRX 호가단위(코스피·코스닥 공통 주식 / 국내 상장 ETF)를 계산한다.

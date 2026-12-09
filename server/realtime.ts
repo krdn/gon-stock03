@@ -50,6 +50,7 @@ export interface AutopilotRealtimeHooks {
 }
 type Socket = Pick<WebSocket, 'on' | 'send' | 'pong' | 'terminate'> & { ping?: () => void };
 const CLIENT_WS_PING_INTERVAL_MS = 20_000;
+const CLIENT_WS_PONG_TIMEOUT_MS = 12_000;
 export type SocketFactory = (url: string) => Socket;
 
 /**
@@ -444,7 +445,9 @@ export class Realtime {
   private watchdog?: ReturnType<typeof setInterval>;
   private attempts = 0;
   private lastFrame = 0;
+  private lastControlFrame = 0;
   private lastPingSentAt = 0;
+  private pendingPingAt: number | null = null;
   private required: boolean;
   private readonly wsUrl: string;
   constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now, wsUrl = DEFAULT_WS_URL, private envNotice?: ExchangeNotice) {
@@ -735,7 +738,9 @@ export class Realtime {
     this.quoteTime = 0; this.volume = -1; this.stopped = false; this.history = []; this.seen.clear();
     this.invalidate('구독 확인과 REST 대조 전 신규 주문 차단'); this.state.phase = 'connecting';
     this.lastFrame = this.now();
+    this.lastControlFrame = this.lastFrame;
     this.lastPingSentAt = this.lastFrame;
+    this.pendingPingAt = null;
     let socket: Socket;
     try {
       const safeWsUrl = assertPaperKisWsEndpoint(this.wsUrl);
@@ -759,35 +764,52 @@ export class Realtime {
       try { if (binary) throw new Error(); this.receive(data.toString()); }
       catch { this.failed(generation, '실시간 응답 계약 오류 · REST 대조 필요'); }
     });
-    // RFC 6455 제어 프레임(ping/pong)은 전송 계층 생존 시각(lastFrame)만 갱신하며 시세 신선도(quoteTime 5초 가드)는 절대 갱신하지 않는다.
+    // RFC 6455 제어 프레임(ping/pong)은 TCP 전송 응답(lastControlFrame·pendingPingAt) 확인에만 사용하며,
+    // 앱 계층 무음 감시(lastFrame 45초 watchdog)와 시세 신선도(quoteTime 5초 가드)는 절대 갱신하지 않는다(좀비 세션 차단).
     socket.on('ping', () => {
-      if (generation === this.generation) this.lastFrame = this.now();
+      if (generation === this.generation) {
+        this.lastControlFrame = this.now();
+        this.pendingPingAt = null;
+      }
     });
     socket.on('pong', () => {
-      if (generation === this.generation) this.lastFrame = this.now();
+      if (generation === this.generation) {
+        this.lastControlFrame = this.now();
+        this.pendingPingAt = null;
+      }
     });
     socket.on('error', () => this.failed(generation));
     socket.on('close', () => this.failed(generation));
     this.watchdog = setInterval(() => {
       const currentNow = this.now();
       const silenceMs = (this.paper.timingPolicy?.silenceSeconds ?? 45) * 1000;
+      const pingIntervalMs = Math.min(CLIENT_WS_PING_INTERVAL_MS, Math.max(1_000, Math.floor(silenceMs / 2)));
+      const pongTimeoutMs = Math.min(CLIENT_WS_PONG_TIMEOUT_MS, Math.max(1_000, silenceMs - pingIntervalMs));
       if (!this.sessionOpen() || this.store.read().risk.halted) this.stop(true);
-      else if (currentNow - this.lastFrame > silenceMs || currentNow < this.lastFrame) this.failed(generation, '실시간 수신 시간 초과 · REST 대조 필요');
-      else {
+      else if (
+        currentNow - this.lastFrame > silenceMs ||
+        currentNow < this.lastFrame ||
+        (this.pendingPingAt !== null &&
+          (currentNow - this.pendingPingAt > pongTimeoutMs || currentNow < this.pendingPingAt))
+      ) {
+        this.failed(generation, '실시간 수신 시간 초과 · REST 대조 필요');
+      } else {
         if (this.paper.contractExpired() || (this.state.phase === 'ready' && !this.status().fresh)) this.pauseStrategies();
-        const pingIntervalMs = Math.min(CLIENT_WS_PING_INTERVAL_MS, Math.max(1_000, Math.floor(silenceMs / 2)));
         if (
           silenceMs > 2_000 &&
           this.acknowledgements.size === 2 &&
           typeof socket.ping === 'function' &&
+          this.pendingPingAt === null &&
           currentNow - this.lastFrame >= pingIntervalMs &&
+          currentNow - this.lastControlFrame >= pingIntervalMs &&
           currentNow - this.lastPingSentAt >= pingIntervalMs
         ) {
           try {
             this.lastPingSentAt = currentNow;
+            this.pendingPingAt = currentNow;
             socket.ping();
           } catch {
-            // 송신 실패 시 lastFrame이 전진하지 않으므로 silenceMs 경계에서 Fail-Closed 전환된다.
+            this.failed(generation, '실시간 연결끊김 · REST 대조 필요');
           }
         }
       }
@@ -799,6 +821,7 @@ export class Realtime {
     clearTimeout(this.opening); this.morningBuyId=null;this.morningArmed = false;
     ++this.generation;
     clearInterval(this.watchdog); clearTimeout(this.retry); this.watchdog = undefined; this.retry = undefined;
+    this.pendingPingAt = null;
     const socket = this.socket; this.socket = undefined;
     socket?.terminate(); this.key = undefined; this.iv = undefined;
   }
@@ -854,7 +877,10 @@ export class Realtime {
   }
   private receive(raw: string) {
     if (Buffer.byteLength(raw) > 65536) throw new Error();
-    this.lastFrame = this.now();
+    const frameNow = this.now();
+    this.lastFrame = frameNow;
+    this.lastControlFrame = frameNow;
+    this.pendingPingAt = null;
     if (raw.startsWith('{')) {
       const message = JSON.parse(raw);
       const tr = message.header?.tr_id;

@@ -729,7 +729,15 @@ export class Store {
         .run(r.runId,r.trigger,r.sourceLabel,r.targetDate,r.status,r.reasonCode,r.calendarSource,+r.calendarVerified,r.scopeLimit,
           r.totalSymbols,r.succeededSymbols,r.failedSymbols,+r.masterRefreshed,r.startedAt,r.finishedAt,JSON.stringify(r.summary));
       if (r.status !== 'running') {
-        this.reconcileAutopilotDailyCloseForSyncRun(r);
+        const sp = `sp_sync_daily_close_${randomUUID().replaceAll('-', '')}`;
+        this.db.exec(`SAVEPOINT ${sp}`);
+        try {
+          this.reconcileAutopilotDailyCloseForSyncRun(r);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        }
       }
     };
     if (r.status !== 'running') {
@@ -749,6 +757,37 @@ export class Store {
       .prepare('SELECT * FROM market_sync_runs WHERE target_date = ? ORDER BY started_at DESC, rowid DESC LIMIT 1')
       .get(targetDate) as Record<string, unknown> | undefined;
     return row ? this.mapSyncRunRow(row) : null;
+  }
+  /**
+   * `syncRunId`가 없는 레거시 `autopilot_daily_close`(`syncStatus === 'running'`) 대조용:
+   * - `KIS_UNCONFIGURED`·`BEFORE_CLOSE_BUFFER` 등 처음부터 `running`에 진입하지 않은 `skipped` 실행은 제외한다.
+   * - `trigger = 'post_close'` 장후 동기화 실행을 최우선 매칭하고, 없을 때만 마감 시각(`closeCompletedAt`)에 실제 진행 중이던 중복 결합 실행을 매칭한다.
+   */
+  findLegacyPostCloseSyncRun(targetDate: string, closeCompletedAt?: string | null): SyncRun | null {
+    const postCloseRow = this.db
+      .prepare(
+        `SELECT * FROM market_sync_runs
+         WHERE target_date = ? AND trigger = 'post_close' AND status != 'skipped'
+         ORDER BY started_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(targetDate) as Record<string, unknown> | undefined;
+    if (postCloseRow) {
+      return this.mapSyncRunRow(postCloseRow);
+    }
+    if (typeof closeCompletedAt === 'string' && closeCompletedAt.length > 0) {
+      const overlappingRow = this.db
+        .prepare(
+          `SELECT * FROM market_sync_runs
+           WHERE target_date = ? AND status != 'skipped'
+             AND started_at <= ? AND (finished_at IS NULL OR finished_at >= ?)
+           ORDER BY started_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(targetDate, closeCompletedAt, closeCompletedAt) as Record<string, unknown> | undefined;
+      if (overlappingRow) {
+        return this.mapSyncRunRow(overlappingRow);
+      }
+    }
+    return null;
   }
   syncRuns(limit:number, finishedOnly=false): SyncRun[] {
     return (
@@ -5530,72 +5569,120 @@ export class Store {
             OR (day = ? AND json_extract(body, '$.syncStatus') = 'running')`,
       )
       .all(r.runId, targetIsoDay) as Array<{ account: string; day: string; body: string }>;
+    const fallbackIso = new Date().toISOString();
     for (const row of rows) {
-      let existing: PaperAutopilotDailyClose;
+      const rowSp = `sp_reconcile_close_row_${randomUUID().replaceAll('-', '')}`;
+      this.db.exec(`SAVEPOINT ${rowSp}`);
       try {
-        existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
-      } catch {
-        continue;
-      }
-      const exactRunMatch = existing.syncRunId === r.runId;
-      const sameDayLegacyRunningMatch =
-        !existing.syncRunId && existing.day === targetIsoDay && existing.syncStatus === 'running';
-      if (!exactRunMatch && !sameDayLegacyRunningMatch) continue;
-      if (existing.syncStatus !== 'running' && existing.syncCompletedAt) continue;
-      const updated = paperAutopilotDailyCloseSchema.parse({
-        ...existing,
-        syncStatus: r.status,
-        syncRunId: existing.syncRunId ?? r.runId,
-        syncCompletedAt: r.finishedAt ?? new Date().toISOString(),
-        syncReasonCode: r.reasonCode ?? null,
-      });
-      this.db
-        .prepare('UPDATE autopilot_daily_close SET body = ? WHERE account = ? AND day = ?')
-        .run(JSON.stringify(updated), String(row.account), String(row.day));
-    }
-  }
-  private recoverRunningAutopilotDailyCloseSync(bootNowIso: string): void {
-    const rows = this.db
-      .prepare(
-        `SELECT account, day, body FROM autopilot_daily_close
-         WHERE json_extract(body, '$.syncStatus') = 'running'`,
-      )
-      .all() as Array<{ account: string; day: string; body: string }>;
-    if (rows.length === 0) return;
-    this.runInImmediateTx(() => {
-      for (const row of rows) {
-        let existing: PaperAutopilotDailyClose;
-        try {
-          existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
-        } catch {
+        const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+        const exactRunMatch = existing.syncRunId === r.runId;
+        const legacyEligibleRun =
+          r.status !== 'skipped' &&
+          (r.trigger === 'post_close' ||
+            (r.startedAt <= existing.completedAt &&
+              (r.finishedAt === null || r.finishedAt >= existing.completedAt)));
+        const sameDayLegacyRunningMatch =
+          !existing.syncRunId &&
+          existing.day === targetIsoDay &&
+          existing.syncStatus === 'running' &&
+          legacyEligibleRun;
+        if ((!exactRunMatch && !sameDayLegacyRunningMatch) || (existing.syncStatus !== 'running' && existing.syncCompletedAt)) {
+          this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
           continue;
         }
-        if (existing.syncStatus !== 'running') continue;
-        const matchedRun = existing.syncRunId
-          ? this.syncRunById(existing.syncRunId)
-          : this.latestSyncRunForTargetDate(existing.day.replaceAll('-', ''));
-        const nextStatus =
-          matchedRun && matchedRun.status !== 'running' ? matchedRun.status : 'interrupted';
-        const nextReason =
-          matchedRun && matchedRun.status !== 'running'
-            ? (matchedRun.reasonCode ?? null)
-            : 'SERVER_RESTART';
-        const nextCompletedAt =
-          matchedRun && matchedRun.status !== 'running'
-            ? (matchedRun.finishedAt ?? bootNowIso)
-            : bootNowIso;
+        const safeCompletedAt =
+          typeof r.finishedAt === 'string' && !Number.isNaN(Date.parse(r.finishedAt))
+            ? new Date(Date.parse(r.finishedAt)).toISOString()
+            : fallbackIso;
+        const safeRunId = (existing.syncRunId ?? r.runId).slice(0, 80) || null;
+        const safeReason = r.reasonCode ? r.reasonCode.slice(0, 80) : null;
         const updated = paperAutopilotDailyCloseSchema.parse({
           ...existing,
-          syncStatus: nextStatus,
-          syncRunId: existing.syncRunId ?? matchedRun?.runId ?? null,
-          syncCompletedAt: nextCompletedAt,
-          syncReasonCode: nextReason,
+          syncStatus: r.status,
+          syncRunId: safeRunId,
+          syncCompletedAt: safeCompletedAt,
+          syncReasonCode: safeReason,
         });
         this.db
           .prepare('UPDATE autopilot_daily_close SET body = ? WHERE account = ? AND day = ?')
           .run(JSON.stringify(updated), String(row.account), String(row.day));
+        this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
+      } catch {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${rowSp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
       }
-    });
+    }
+  }
+  private recoverRunningAutopilotDailyCloseSync(bootNowIso: string): void {
+    let rows: Array<{ account: string; day: string; body: string }>;
+    try {
+      rows = this.db
+        .prepare(
+          `SELECT account, day, body FROM autopilot_daily_close
+           WHERE json_extract(body, '$.syncStatus') = 'running'`,
+        )
+        .all() as Array<{ account: string; day: string; body: string }>;
+    } catch {
+      return;
+    }
+    if (rows.length === 0) return;
+    try {
+      this.runInImmediateTx(() => {
+        for (const row of rows) {
+          const rowSp = `sp_recover_close_row_${randomUUID().replaceAll('-', '')}`;
+          this.db.exec(`SAVEPOINT ${rowSp}`);
+          try {
+            const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+            if (existing.syncStatus !== 'running') {
+              this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
+              continue;
+            }
+            let matchedRun: SyncRun | null = null;
+            try {
+              matchedRun = existing.syncRunId
+                ? this.syncRunById(existing.syncRunId)
+                : this.findLegacyPostCloseSyncRun(
+                    existing.day.replaceAll('-', ''),
+                    existing.completedAt,
+                  );
+            } catch {
+              matchedRun = null;
+            }
+            const nextStatus =
+              matchedRun && matchedRun.status !== 'running' ? matchedRun.status : 'interrupted';
+            const rawReason =
+              matchedRun && matchedRun.status !== 'running'
+                ? (matchedRun.reasonCode ?? null)
+                : 'SERVER_RESTART';
+            const nextReason = rawReason ? rawReason.slice(0, 80) : null;
+            const rawFinished =
+              matchedRun && matchedRun.status !== 'running' ? matchedRun.finishedAt : null;
+            const nextCompletedAt =
+              typeof rawFinished === 'string' && !Number.isNaN(Date.parse(rawFinished))
+                ? new Date(Date.parse(rawFinished)).toISOString()
+                : bootNowIso;
+            const rawRunId = existing.syncRunId ?? matchedRun?.runId ?? null;
+            const safeRunId = rawRunId ? rawRunId.slice(0, 80) : null;
+            const updated = paperAutopilotDailyCloseSchema.parse({
+              ...existing,
+              syncStatus: nextStatus,
+              syncRunId: safeRunId,
+              syncCompletedAt: nextCompletedAt,
+              syncReasonCode: nextReason,
+            });
+            this.db
+              .prepare('UPDATE autopilot_daily_close SET body = ? WHERE account = ? AND day = ?')
+              .run(JSON.stringify(updated), String(row.account), String(row.day));
+            this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
+          } catch {
+            this.db.exec(`ROLLBACK TO SAVEPOINT ${rowSp}`);
+            this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
+          }
+        }
+      });
+    } catch {
+      // 비정상 레거시 행이 존재하더라도 Store 생성자(서버 기동)는 절대 중단되지 않아야 한다.
+    }
   }
   /**
    * 로컬 종목 마스터(`market_instruments` → `market_removed` → 워크스페이스 기본 `instruments`)에서
