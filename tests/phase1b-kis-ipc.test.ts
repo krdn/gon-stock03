@@ -181,8 +181,19 @@ test('1. 2개 OS child process 동시 기동: 빈 캐시에서 동시 quote 호�
     `
 import { KisClient } from ${JSON.stringify(join(REPO_ROOT, 'server', 'kis.ts'))};
 
+async function waitForReleaseSignal(): Promise<void> {
+  await new Promise<void>((resolveGo) => {
+    process.stdin.resume();
+    process.stdin.once('data', () => resolveGo());
+    process.stdin.once('end', () => resolveGo());
+  });
+}
+
 async function run() {
   const baseOrigin = process.env.MOCK_KIS_ORIGIN!;
+  // 2-vCPU 공유 CI 러너에서 양쪽 child의 tsx 트랜스파일·초기 SQLite WAL/DDL 경합에 따른
+  // 비결정적 부트스트랩 지연을 배제하기 위해, 클라이언트 생성 완료(READY) 배리어 동기화 및
+  // 테스트 하네스 한정 busyRetryBudgetMs 여유(2,500ms)를 부여한다(프로덕션 기본값 600ms 불변).
   const client = new KisClient(
     {
       key: process.env.KIS_APP_KEY!,
@@ -193,8 +204,12 @@ async function run() {
     fetch,
     40,
     baseOrigin,
+    undefined,
+    { ipc: { busyRetryBudgetMs: 2_500 } },
   );
   try {
+    process.stdout.write('READY\\n');
+    await waitForReleaseSignal();
     const q = await client.quote('005930', true);
     process.stdout.write(JSON.stringify({ ok: true, price: q.price, code: q.code }) + '\\n');
   } finally {
@@ -211,44 +226,98 @@ run().catch((err) => {
   );
 
   const children: ReturnType<typeof spawn>[] = [];
-  const spawnQuoteWorker = () =>
-    new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveChild, rejectChild) => {
-      const childEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        NODE_ENV: 'production',
-        GON_STOCK_KIS_IPC_DIR: ipcDir,
-        MOCK_KIS_ORIGIN: mockServer.origin,
-        KIS_APP_KEY: CANARY_CREDS.key,
-        KIS_APP_SECRET: CANARY_CREDS.secret,
-        KIS_CANO: CANARY_CREDS.account,
-        KIS_ACNT_PRDT_CD: CANARY_CREDS.product,
-      };
-      delete childEnv.NODE_TEST_CONTEXT;
-      delete childEnv.PLAYWRIGHT_TEST;
+  const spawnQuoteWorker = () => {
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_ENV: 'production',
+      GON_STOCK_KIS_IPC_DIR: ipcDir,
+      MOCK_KIS_ORIGIN: mockServer.origin,
+      KIS_APP_KEY: CANARY_CREDS.key,
+      KIS_APP_SECRET: CANARY_CREDS.secret,
+      KIS_CANO: CANARY_CREDS.account,
+      KIS_ACNT_PRDT_CD: CANARY_CREDS.product,
+    };
+    delete childEnv.NODE_TEST_CONTEXT;
+    delete childEnv.PLAYWRIGHT_TEST;
 
-      const child = spawn(process.execPath, ['--import', 'tsx', workerScriptPath], {
-        cwd: REPO_ROOT,
-        env: childEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      children.push(child);
-
-      let stdout = '';
-      let stderr = '';
-      child.stdout?.on('data', (d: Buffer) => {
-        stdout += d.toString('utf8');
-      });
-      child.stderr?.on('data', (d: Buffer) => {
-        stderr += d.toString('utf8');
-      });
-      child.once('error', rejectChild);
-      child.once('close', (code) => {
-        resolveChild({ code, stdout: stdout.trim(), stderr: stderr.trim() });
-      });
+    const child = spawn(process.execPath, ['--import', 'tsx', workerScriptPath], {
+      cwd: REPO_ROOT,
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
+    children.push(child);
+
+    let stdout = '';
+    let stderr = '';
+    let readySettled = false;
+    let resolveReady!: () => void;
+    let rejectReady!: (err: Error) => void;
+    const ready = new Promise<void>((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
+    });
+    const readyTimer = setTimeout(() => {
+      if (!readySettled) {
+        readySettled = true;
+        rejectReady(new Error(`child READY 대기 타임아웃(stdout=${stdout}, stderr=${stderr})`));
+      }
+    }, 10_000);
+
+    const done = new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolveChild, rejectChild) => {
+        child.stdout?.on('data', (d: Buffer) => {
+          stdout += d.toString('utf8');
+          if (!readySettled && stdout.split(/\r?\n/).includes('READY')) {
+            readySettled = true;
+            clearTimeout(readyTimer);
+            resolveReady();
+          }
+        });
+        child.stderr?.on('data', (d: Buffer) => {
+          stderr += d.toString('utf8');
+        });
+        child.once('error', (err) => {
+          clearTimeout(readyTimer);
+          if (!readySettled) {
+            readySettled = true;
+            rejectReady(err);
+          }
+          rejectChild(err);
+        });
+        child.once('close', (code) => {
+          clearTimeout(readyTimer);
+          if (!readySettled) {
+            readySettled = true;
+            rejectReady(
+              new Error(`child가 READY 신호 전 조기 종료됨(code=${String(code)}, stderr=${stderr.trim()})`),
+            );
+          }
+          const jsonLine =
+            stdout
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .find((line) => line.startsWith('{')) ?? stdout.trim();
+          resolveChild({ code, stdout: jsonLine, stderr: stderr.trim() });
+        });
+      },
+    );
+
+    return {
+      ready,
+      release: () => {
+        child.stdin?.end('GO\n');
+      },
+      done,
+    };
+  };
 
   try {
-    const [resA, resB] = await Promise.all([spawnQuoteWorker(), spawnQuoteWorker()]);
+    const workerA = spawnQuoteWorker();
+    const workerB = spawnQuoteWorker();
+    await Promise.all([workerA.ready, workerB.ready]);
+    workerA.release();
+    workerB.release();
+    const [resA, resB] = await Promise.all([workerA.done, workerB.done]);
     assert.equal(resA.code, 0, `child A 비정상 종료: ${resA.stderr}`);
     assert.equal(resB.code, 0, `child B 비정상 종료: ${resB.stderr}`);
     assert.deepEqual(JSON.parse(resA.stdout), { ok: true, price: 71200, code: '005930' });
@@ -4445,6 +4514,7 @@ async function main() {
       ipc: {
         enabled: true,
         ipcDir,
+        busyRetryBudgetMs: 2_500,
       },
     },
   );

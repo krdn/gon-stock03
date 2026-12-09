@@ -109,7 +109,7 @@ jobs:
   e2e:
     needs: [fast]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -137,12 +137,35 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.os-info.outputs.version }}-${{ hashFiles('package-lock.json') }}
-      - name: Install Playwright system dependencies (cache hit)
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
-      - name: Install Playwright browsers and dependencies (cache miss)
+      - name: Configure APT mirror timeout and retry resilience
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            'Acquire::Retries "3";' \
+            'Acquire::http::Timeout "20";' \
+            'Acquire::https::Timeout "20";' \
+            'Acquire::http::Pipeline-Depth "0";' \
+            'Acquire::Languages "none";' \
+            'DPkg::Lock::Timeout "60";' \
+            | sudo tee /etc/apt/apt.conf.d/99-playwright-ci-resilience.conf > /dev/null
+      - name: Install Playwright browser binary (cache miss)
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install chromium
+      - name: Install Playwright system dependencies
+        run: |
+          set -euo pipefail
+          if ! timeout --foreground -k 10s 180s npx playwright install-deps chromium; then
+            echo "::warning::Ubuntu APT 미러 지연(180초 초과 또는 일시 오류) 감지 — 클라우드 미러 우선순위를 강등하고 공식 아카이브 미러로 재시도합니다."
+            sudo dpkg --configure -a
+            if [ -f /etc/apt/apt-mirrors.txt ] && grep -Eq '(ec2|azure)\.archive\.ubuntu\.com' /etc/apt/apt-mirrors.txt; then
+              awk '/(ec2|azure)\.archive\.ubuntu\.com/ { gsub(/priority:[0-9]+/, "priority:99"); print; next } /^https?:\/\// && !/priority:/ { print $0 "\tpriority:1"; next } { print }' /etc/apt/apt-mirrors.txt > /tmp/apt-mirrors.reordered.txt
+              if [ -s /tmp/apt-mirrors.reordered.txt ]; then
+                sudo install -m 0644 /tmp/apt-mirrors.reordered.txt /etc/apt/apt-mirrors.txt
+              fi
+              rm -f /tmp/apt-mirrors.reordered.txt
+            fi
+            timeout --foreground -k 10s 240s npx playwright install-deps chromium
+          fi
       - name: Run Playwright shard
         run: npx playwright test --shard=${{ matrix.shard }}
       - name: Upload Playwright test results on failure

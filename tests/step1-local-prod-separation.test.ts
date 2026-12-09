@@ -4519,8 +4519,10 @@ test('21. [#405-A 섹션 1] stop 후 승격·교체·메타 기록 예외 보상
     assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
     assert.equal(readFileSync(join(layout.previousDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV1}`);
 
-    // deploy: 승격 완료 후 last-deploy.json ENOSPC 실패 + trashRmFn 실패 + best-effort start()마저 실패하는 경우
+    // deploy: 승격 완료 후 last-deploy.json ENOSPC 실패 시 지연 삭제 덕분에 trashRmFn은 0회 호출되고(Opus m1),
+    // 기본 rmSync 환경에서도 previous까지 완벽히 원상 복구되며 best-effort start() 실패도 진단됨
     startCalls = 0;
+    let trashRmCalledOnEnospc = 0;
     failNextRestartWith = new Error('unit start timeout');
     await assert.rejects(
       () =>
@@ -4531,9 +4533,7 @@ test('21. [#405-A 섹션 1] stop 후 승격·교체·메타 기록 예외 보상
           deps: {
             ...makeDeps(4_000),
             trashRmFn: () => {
-              const err = new Error('EBUSY: trash busy') as NodeJS.ErrnoException;
-              err.code = 'EBUSY';
-              throw err;
+              trashRmCalledOnEnospc += 1;
             },
             onWarn: () => {},
             writeLastDeployMetadata: () => {
@@ -4548,9 +4548,12 @@ test('21. [#405-A 섹션 1] stop 후 승격·교체·메타 기록 예외 보상
         e.code === 'RELEASE_SWAP_FAILED' &&
         e.message.includes('ENOSPC') &&
         e.message.includes('active 원상 복구 완료') &&
-        e.message.includes('best-effort 재기동 1회 실패(unit start timeout)') &&
-        e.warnings?.length === 1 &&
-        e.warnings[0]!.includes('EBUSY'),
+        e.message.includes('best-effort 재기동 1회 실패(unit start timeout)'),
+    );
+    assert.equal(
+      trashRmCalledOnEnospc,
+      0,
+      'writeLastDeployMetadata 실패 시 지연된 trashPrev 물리 삭제는 호출되면 안 된다(Opus m1)',
     );
     assert.equal(startCalls, 1);
     assert.equal(svcState, 'inactive');
@@ -4558,7 +4561,7 @@ test('21. [#405-A 섹션 1] stop 후 승격·교체·메타 기록 예외 보상
     assert.equal(
       readFileSync(join(layout.previousDir, 'dist', 'index.html'), 'utf8'),
       `rel:${shaV1}`,
-      'trashPrev가 남아 있던 경우 previous까지 원상 복구되어야 한다',
+      'writeLastDeployMetadata 실패 시 trashPrev 물리 삭제가 지연되어 previous가 100% 원상 복구되어야 한다',
     );
     assert.equal(
       readdirSync(layout.srvRoot).some((name) => name.startsWith('.staging-')),
@@ -4784,6 +4787,336 @@ test('21. [#405-A 섹션 1] stop 후 승격·교체·메타 기록 예외 보상
         }),
       (e: unknown) => e instanceof ProdCtlError && e.code === 'LIVE_UNSETTLED_ORDERS',
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('22. [#417-A 항목 2] 기본 rmSync 하 writeLastDeployMetadata ENOSPC 시 previous 롤백 능력 보존(Opus m1) 및 AUTO_ROLLBACK 스왑·메타·스키마 예외 안전 진단 검증', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'gon-step1-417a-prodctl-'));
+  try {
+    const fakeHome = join(root, 'home');
+    const kisLock = join(root, 'locks', 'kis.lock');
+    const fakeRepo = join(root, 'repo');
+    mkdirSync(fakeRepo, { recursive: true, mode: 0o700 });
+    const layout = resolveProdLayoutPaths({ homeDir: fakeHome, kisLockPath: kisLock });
+    const postCloseMs = Date.parse('2026-12-09T20:00:00+09:00');
+    const mainPid = 98100;
+    let svcState = 'inactive';
+    let healthOk = true;
+    let startCalls = 0;
+
+    await runProdCtl({
+      subcommand: 'init',
+      emptyInit: true,
+      deps: { now: () => postCloseMs, homeDir: fakeHome, kisLockPath: kisLock },
+    });
+
+    const makeDeps = (offsetMs: number) => ({
+      now: () => postCloseMs + offsetMs,
+      homeDir: fakeHome,
+      kisLockPath: kisLock,
+      healthcheckRetries: 0,
+      healthcheckRetryDelayMs: 0,
+      systemctl: {
+        isActive: async () => svcState,
+        getMainPid: async () => (svcState === 'active' ? mainPid : null),
+        stop: async () => {
+          svcState = 'inactive';
+        },
+        start: async () => {
+          startCalls += 1;
+          svcState = 'active';
+        },
+      },
+      inspectLoopbackListeners: async (ports: readonly number[]) =>
+        svcState === 'active'
+          ? ports.map((port) => ({ localAddress: '127.0.0.1', port, pids: [mainPid] }))
+          : [],
+      fetchJson: async (url: string) => {
+        if (svcState !== 'active' || !healthOk) return { status: 503, body: null };
+        if (url.endsWith('/api/research/overview')) return { status: 200, body: { ok: true } };
+        if (url.endsWith('/api/kis/ledger')) return { status: 200, body: { orders: [] } };
+        return {
+          status: 200,
+          body: {
+            autopilot: { armed: false, phase: 'disarmed' },
+            foreignOrders: [],
+            foreignOrderBuyBlocked: false,
+          },
+        };
+      },
+      resolveAndVerifyGitTarget: async ({ requestedRef }: { requestedRef?: string }) => {
+        const sha = requestedRef ?? '1111111111111111111111111111111111111111';
+        return { targetSha: sha, shortSha: sha.slice(0, 12) };
+      },
+      buildReleaseInStaging: async ({
+        targetSha,
+        stagingDir,
+      }: {
+        targetSha: string;
+        stagingDir: string;
+      }) => {
+        mkdirSync(join(stagingDir, 'dist'), { recursive: true, mode: 0o700 });
+        mkdirSync(join(stagingDir, 'node_modules'), { recursive: true, mode: 0o700 });
+        writeFileSync(join(stagingDir, 'dist', 'index.html'), `rel:${targetSha}`, { mode: 0o600 });
+      },
+    });
+
+    const shaV1 = '1111111111111111111111111111111111111111';
+    const shaV2 = '2222222222222222222222222222222222222222';
+    const shaV3 = '3333333333333333333333333333333333333333';
+    const shaV4 = '4444444444444444444444444444444444444444';
+
+    // 1) 정상 배포 순서 검증: writeLastDeployMetadata가 trashRmFn보다 반드시 먼저 호출되어야 함
+    await runProdCtl({
+      subcommand: 'deploy',
+      offlineService: true,
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV1,
+      deps: makeDeps(1_000),
+    });
+    const orderEvents: string[] = [];
+    await runProdCtl({
+      subcommand: 'deploy',
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV2,
+      deps: {
+        ...makeDeps(2_000),
+        writeLastDeployMetadata: (filePath, payload) => {
+          orderEvents.push('writeMeta');
+          writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+          chmodSync(filePath, 0o600);
+        },
+        trashRmFn: (targetPath, opts) => {
+          orderEvents.push('trashRm');
+          rmSync(targetPath, opts);
+        },
+      },
+    });
+    // v1 -> v2 배포 시에는 hadPrev=false이므로 trashRm은 아직 없음; v3 배포로 순서 확인 후 v2/v1 상태로 되돌림
+    orderEvents.length = 0;
+    await runProdCtl({
+      subcommand: 'deploy',
+      sourceRepoDir: fakeRepo,
+      targetRef: shaV3,
+      deps: {
+        ...makeDeps(2_500),
+        writeLastDeployMetadata: (filePath, payload) => {
+          orderEvents.push('writeMeta');
+          writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+          chmodSync(filePath, 0o600);
+        },
+        trashRmFn: (targetPath, opts) => {
+          orderEvents.push('trashRm');
+          rmSync(targetPath, opts);
+        },
+      },
+    });
+    assert.deepEqual(
+      orderEvents,
+      ['writeMeta', 'trashRm'],
+      'trashPrev 물리 삭제는 반드시 writeLastDeployMetadata 성공 이후에 실행되어야 한다(Opus m1)',
+    );
+
+    // 현재 active=v3, previous=v2. 기본 rmSync(trashRmFn 미주입!) 상태에서 v4 배포 중 writeLastDeployMetadata ENOSPC 실패 시:
+    // active=v3, previous=v2가 모두 온전히 보존되고 즉시 수동 rollback(v3 -> v2)까지 정상 동작해야 한다!
+    startCalls = 0;
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV4,
+          deps: {
+            ...makeDeps(3_000),
+            writeLastDeployMetadata: () => {
+              const err = new Error('ENOSPC: disk full writing last-deploy.json') as NodeJS.ErrnoException;
+              err.code = 'ENOSPC';
+              throw err;
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'RELEASE_SWAP_FAILED' &&
+        e.message.includes('ENOSPC') &&
+        e.message.includes('active 원상 복구 완료') &&
+        e.message.includes('best-effort 재기동 1회 성공'),
+    );
+    assert.equal(startCalls, 1);
+    assert.equal(svcState, 'active');
+    assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV3}`);
+    assert.equal(
+      existsSync(layout.previousDir),
+      true,
+      '기본 rmSync 하에서도 writeLastDeployMetadata ENOSPC 실패 시 previous 디렉터리가 삭제되지 않고 보존되어야 한다',
+    );
+    assert.equal(readFileSync(join(layout.previousDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+    assert.equal(
+      readdirSync(layout.srvRoot).some((n) => n.startsWith('.trash-prev-') || n.startsWith('.staging-')),
+      false,
+      '보상 복구 완료 후 .trash-prev-* 및 .staging-* 잔여 임시 디렉터리가 0건이어야 한다',
+    );
+
+    // 보존된 previous(v2)로 즉시 1명령 코드 롤백이 성공하는지 검증!
+    const rbRes = await runProdCtl({
+      subcommand: 'rollback',
+      deps: makeDeps(3_500),
+    });
+    assert.equal(rbRes.healthOk, true);
+    assert.equal(rbRes.activeSha, shaV2);
+    assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+
+    // 2) AUTO_ROLLBACK 구간 스왑 예외 감싸기 검증:
+    // 신규 릴리스(v4) 승격 성공 -> 기동 후 헬스체크 실패 -> 서비스 정지 -> AUTO_ROLLBACK의 swapActiveAndPreviousDirectories에서 EACCES 발생
+    let renameCallCount = 0;
+    startCalls = 0;
+    const autoSwapFailBase = makeDeps(4_000);
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV4,
+          deps: {
+            ...autoSwapFailBase,
+            trashRmFn: () => {
+              throw new Error('EBUSY: deferred trash busy');
+            },
+            onWarn: () => {},
+            renameFn: (oldPath, newPath) => {
+              renameCallCount += 1;
+              // promoteStagingToActiveDirectory는 3회 rename(prev->trash, active->prev, staging->active),
+              // 이후 AUTO_ROLLBACK의 swapActiveAndPreviousDirectories 두 번째 rename(step 5)에서 EACCES 주입
+              if (renameCallCount === 5) {
+                const err = new Error('EACCES: auto-rollback swap blocked') as NodeJS.ErrnoException;
+                err.code = 'EACCES';
+                throw err;
+              }
+              renameSync(oldPath, newPath);
+            },
+            systemctl: {
+              ...autoSwapFailBase.systemctl,
+              start: async () => {
+                startCalls += 1;
+                svcState = 'active';
+                healthOk = false;
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'RELEASE_SWAP_FAILED' &&
+        e.cause instanceof Error &&
+        e.message.includes('자동 코드 롤백 디렉터리 교체(active<->previous)를 시도했으나 스왑 중 추가 예외가 발생') &&
+        e.message.includes('EACCES: auto-rollback swap blocked') &&
+        e.message.includes(`현재 active=${shaV4}`) &&
+        e.message.includes(`previous=${shaV2}`) &&
+        e.message.includes('systemctl --user status gon-stock03.service') &&
+        e.warnings?.length === 1 &&
+        e.warnings[0]!.includes('EBUSY: deferred trash busy'),
+    );
+    assert.equal(startCalls, 1, 'AUTO_ROLLBACK 스왑 실패 시 깨진 신규 릴리스를 재기동하면 안 된다');
+    assert.equal(svcState, 'inactive', 'AUTO_ROLLBACK 스왑 실패 시 서비스는 정지 상태로 안전 유지되어야 한다');
+
+    // 잔여 trash 정리 및 정상 상태 복구(offline rollback으로 v2 복귀 후 online 전환)
+    for (const entry of readdirSync(layout.srvRoot)) {
+      if (entry.startsWith('.trash-prev-')) {
+        rmSync(join(layout.srvRoot, entry), { recursive: true, force: true });
+      }
+    }
+    healthOk = true;
+    await runProdCtl({
+      subcommand: 'rollback',
+      offlineService: true,
+      deps: makeDeps(4_500),
+    });
+    assert.equal(svcState, 'active');
+    assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+
+    // 3) AUTO_ROLLBACK 구간 스왑 성공 후 last-deploy.json 기록만 ENOSPC 실패 시:
+    // 예외를 경고로 격리하고 복구된 직전 릴리스(v2)를 정상 재기동한 뒤 HEALTHCHECK_FAILED_AUTO_ROLLED_BACK + 메타 경고 반환
+    let metaWriteCalls = 0;
+    let autoRbMetaStartCalls = 0;
+    const autoMetaFailBase = makeDeps(5_000);
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV4,
+          deps: {
+            ...autoMetaFailBase,
+            onWarn: () => {},
+            writeLastDeployMetadata: (filePath, payload) => {
+              metaWriteCalls += 1;
+              if (metaWriteCalls >= 2) {
+                const err = new Error('ENOSPC: auto-rollback metadata full') as NodeJS.ErrnoException;
+                err.code = 'ENOSPC';
+                throw err;
+              }
+              writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+              chmodSync(filePath, 0o600);
+            },
+            systemctl: {
+              ...autoMetaFailBase.systemctl,
+              start: async () => {
+                autoRbMetaStartCalls += 1;
+                svcState = 'active';
+                healthOk = autoRbMetaStartCalls >= 2;
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED_AUTO_ROLLED_BACK' &&
+        e.warnings?.length === 1 &&
+        e.warnings[0]!.includes('ENOSPC: auto-rollback metadata full') &&
+        e.message.includes('ENOSPC: auto-rollback metadata full'),
+    );
+    assert.equal(autoRbMetaStartCalls, 2, '롤백 메타 기록 실패 시에도 스왑된 정상 직전 릴리스는 재기동되어야 한다');
+    assert.equal(svcState, 'active');
+    assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+
+    // 4) AUTO_ROLLBACK 진입 직전 DB 스키마 호환성 판독(readSchemaSignature) 예외 발생 시 Fail-Closed 정지 유지 검증
+    let schemaReadCalls = 0;
+    const schemaErrBase = makeDeps(6_000);
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV4,
+          deps: {
+            ...schemaErrBase,
+            readSchemaSignature: (dataDir) => {
+              schemaReadCalls += 1;
+              if (schemaReadCalls >= 3) {
+                throw new Error('SQLITE_IOERR: disk I/O error reading post-fail schema');
+              }
+              return readSqliteSchemaSignature(dataDir);
+            },
+            systemctl: {
+              ...schemaErrBase.systemctl,
+              start: async () => {
+                svcState = 'active';
+                healthOk = false;
+              },
+            },
+          },
+        }),
+      (e: unknown) =>
+        e instanceof ProdCtlError &&
+        e.code === 'HEALTHCHECK_FAILED' &&
+        e.cause instanceof Error &&
+        e.message.includes('자동 롤백 전 DB 스키마 호환성 판독 중 추가 예외가 발생해 자동 코드 롤백을 중단') &&
+        e.message.includes('SQLITE_IOERR') &&
+        e.message.includes('restore --snapshot'),
+    );
+    assert.equal(svcState, 'inactive', '스키마 판독 예외 시 무분별한 자동 롤백 없이 정지 상태를 유지해야 한다');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

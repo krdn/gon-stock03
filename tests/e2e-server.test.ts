@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
@@ -510,6 +510,57 @@ test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소,
     appWorkflow,
     /key: playwright-\$\{\{ runner\.os \}\}-\$\{\{ steps\.os-info\.outputs\.version \}\}-\$\{\{ hashFiles\('package-lock\.json'\) \}\}/,
   );
+  assert.match(appWorkflow, /99-playwright-ci-resilience\.conf/);
+  assert.match(appWorkflow, /Acquire::Retries "3";/);
+  assert.match(appWorkflow, /Acquire::http::Timeout "20";/);
+  assert.match(appWorkflow, /Acquire::http::Pipeline-Depth "0";/);
+  assert.match(appWorkflow, /DPkg::Lock::Timeout "60";/);
+  assert.match(appWorkflow, /timeout --foreground -k 10s 180s npx playwright install-deps chromium/);
+
+  const awkMatch = /awk '([^']+)' \/etc\/apt\/apt-mirrors\.txt/.exec(appWorkflow);
+  assert.ok(awkMatch, 'application.yml에 apt-mirrors.txt 우선순위 강등 awk 스크립트가 존재해야 한다');
+  const awkProgram = awkMatch[1]!;
+
+  const prioritizedMirrors = [
+    'http://us-east-1.ec2.archive.ubuntu.com/ubuntu/\tpriority:1',
+    'https://archive.ubuntu.com/ubuntu/\tpriority:2',
+    'https://security.ubuntu.com/ubuntu/\tpriority:3',
+    '',
+  ].join('\n');
+  const awkRes1 = spawnSync('awk', [awkProgram], {
+    input: prioritizedMirrors,
+    encoding: 'utf8',
+  });
+  assert.equal(awkRes1.status, 0);
+  assert.equal(
+    awkRes1.stdout,
+    [
+      'http://us-east-1.ec2.archive.ubuntu.com/ubuntu/\tpriority:99',
+      'https://archive.ubuntu.com/ubuntu/\tpriority:2',
+      'https://security.ubuntu.com/ubuntu/\tpriority:3',
+      '',
+    ].join('\n'),
+  );
+
+  const unprioritizedMirrors = [
+    'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/',
+    'https://archive.ubuntu.com/ubuntu/',
+    '',
+  ].join('\n');
+  const awkRes2 = spawnSync('awk', [awkProgram], {
+    input: unprioritizedMirrors,
+    encoding: 'utf8',
+  });
+  assert.equal(awkRes2.status, 0);
+  assert.equal(
+    awkRes2.stdout,
+    [
+      'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/',
+      'https://archive.ubuntu.com/ubuntu/\tpriority:1',
+      '',
+    ].join('\n'),
+  );
+
   assert.match(appWorkflow, /\n  application:\n    needs: \[fast, e2e\]\n    if: always\(\)\n/);
 
   const uploadBlocks = appWorkflow.split(/uses:\s*actions\/upload-artifact@[0-9a-f]{40}/).slice(1);

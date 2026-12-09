@@ -2112,11 +2112,46 @@ export function swapActiveAndPreviousDirectories(
 }
 
 /**
+ * 승격 완료된 구 `previous` 임시 디렉터리(`.trash-prev-*`)를 물리 삭제하고, 삭제 실패 시 예외를 격리해 경고로 반환한다(#417).
+ * `deploy` 경로에서는 `writeLastDeployMetadata`가 성공한 이후에만 호출해 메타 기록(`ENOSPC` 등) 실패 시 `previous` 복구 능력을 보존한다(`Opus m1`).
+ */
+export function cleanupPromotedTrashDirectory(params: {
+  trashPrevPath: string | undefined;
+  rmFn?: (targetPath: string, options: { recursive: boolean; force: boolean }) => void;
+  onWarn?: (message: string) => void;
+}): { trashCleanupWarning?: string; trashPrevPath?: string } {
+  const { trashPrevPath } = params;
+  if (!trashPrevPath || !existsSync(trashPrevPath)) {
+    return {};
+  }
+  const rmFn = params.rmFn ?? rmSync;
+  const onWarn = params.onWarn ?? ((msg: string) => console.warn(msg));
+  try {
+    rmFn(trashPrevPath, { recursive: true, force: true });
+    return {};
+  } catch (cleanupErr) {
+    const detail = redactSensitive(
+      cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+    );
+    const trashCleanupWarning = `[prod-ctl] 구 previous 임시 디렉터리(${trashPrevPath}) 정리에 실패했으나 디렉터리 교체는 완료되어 배포를 계속 진행합니다: ${detail}`;
+    try {
+      onWarn(trashCleanupWarning);
+    } catch {
+      /* 경고 출력기 오류 격리 */
+    }
+    return {
+      trashCleanupWarning,
+      ...(existsSync(trashPrevPath) ? { trashPrevPath } : {}),
+    };
+  }
+}
+
+/**
  * 스테이징 디렉터리(`stagingDir`)를 `active`로 승격하고 기존 `active`를 `previous`로 보존한다.
  * 중간 `renameSync` 단계가 실패할 경우 역순 보상 복구(compensating rollback)를 수행하여
  * 어떤 경우에도 기존 `active` 디렉터리가 사라진 채로 끝나지 않도록 보호한다.
- * 교체가 확정된 뒤 구 `previous` 임시 폴더(`.trash-prev-*`) 정리 실패는 예외를 격리하고 경고만 기록하여
- * 후속 `last-deploy.json` 기록과 서비스 재기동을 차단하지 않는다.
+ * `deferTrashCleanup: true` 지정 시 구 `previous` 임시 폴더(`.trash-prev-*`) 물리 삭제를 지연하고 경로만 반환하여
+ * 후속 `last-deploy.json` 기록 실패 시에도 직전 `previous`를 완벽히 원상 복구할 수 있게 한다(`Opus m1`).
  */
 export function promoteStagingToActiveDirectory(params: {
   paths: ProdLayoutPaths;
@@ -2124,11 +2159,10 @@ export function promoteStagingToActiveDirectory(params: {
   renameFn?: (oldPath: string, newPath: string) => void;
   rmFn?: (targetPath: string, options: { recursive: boolean; force: boolean }) => void;
   onWarn?: (message: string) => void;
+  deferTrashCleanup?: boolean;
 }): { trashCleanupWarning?: string; trashPrevPath?: string } {
   const { paths, stagingDir } = params;
   const renameFn = params.renameFn ?? renameSync;
-  const rmFn = params.rmFn ?? rmSync;
-  const onWarn = params.onWarn ?? ((msg: string) => console.warn(msg));
 
   assertNoSymlinkInChain(paths.activeDir);
   assertNoSymlinkInChain(paths.previousDir);
@@ -2188,41 +2222,34 @@ export function promoteStagingToActiveDirectory(params: {
     throw swapErr;
   }
 
-  let trashCleanupWarning: string | undefined;
-  if (hadPrev && existsSync(trashPrev)) {
-    try {
-      rmFn(trashPrev, { recursive: true, force: true });
-    } catch (cleanupErr) {
-      const detail = redactSensitive(
-        cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
-      );
-      trashCleanupWarning = `[prod-ctl] 구 previous 임시 디렉터리(${trashPrev}) 정리에 실패했으나 디렉터리 교체는 완료되어 배포를 계속 진행합니다: ${detail}`;
-      try {
-        onWarn(trashCleanupWarning);
-      } catch {
-        /* 경고 출력기 오류 격리 */
-      }
-    }
+  if (params.deferTrashCleanup === true) {
+    return hadPrev && existsSync(trashPrev) ? { trashPrevPath: trashPrev } : {};
   }
-  return trashCleanupWarning
-    ? {
-        trashCleanupWarning,
-        ...(existsSync(trashPrev) ? { trashPrevPath: trashPrev } : {}),
-      }
-    : {};
+
+  return cleanupPromotedTrashDirectory({
+    trashPrevPath: hadPrev ? trashPrev : undefined,
+    rmFn: params.rmFn,
+    onWarn: params.onWarn,
+  });
 }
 
 function createProdCtlErrorWithWarnings(
   code: ProdCtlErrorCode,
   message: string,
-  trashCleanupWarning?: string,
+  extraWarnings?: string | readonly (string | undefined)[],
   cause?: unknown,
 ): ProdCtlError {
-  if (!trashCleanupWarning) {
+  const list =
+    typeof extraWarnings === 'string'
+      ? [extraWarnings]
+      : Array.isArray(extraWarnings)
+        ? extraWarnings.filter((w): w is string => typeof w === 'string' && w.length > 0)
+        : [];
+  if (list.length === 0) {
     return new ProdCtlError(code, message, cause !== undefined ? { cause } : undefined);
   }
-  return new ProdCtlError(code, `${message} [부차 경고: ${trashCleanupWarning}]`, {
-    warnings: [trashCleanupWarning],
+  return new ProdCtlError(code, `${message} [부차 경고: ${list.join(' | ')}]`, {
+    warnings: list,
     ...(cause !== undefined ? { cause } : {}),
   });
 }
@@ -2759,20 +2786,20 @@ export async function runProdCtl(
       };
 
       try {
-        // 원자적 실디렉터리 교체: old previous -> trash, active -> previous, staging -> active (부분 실패 보상 복구)
+        // 원자적 실디렉터리 교체: old previous -> trash(삭제 지연), active -> previous, staging -> active (부분 실패 보상 복구)
+        // Opus m1(#417): writeLastDeployMetadata가 성공하기 전까지 trashPrev 물리 삭제를 지연하여
+        // ENOSPC 등으로 메타 기록이 실패해도 직전 previous를 100% 원상 복구하고 롤백 능력을 보존한다.
         promoteResult = promoteStagingToActiveDirectory({
           paths,
           stagingDir: stagingPathToPromote,
           renameFn: deps.renameFn,
           rmFn: deps.trashRmFn,
           onWarn: deps.onWarn,
+          deferTrashCleanup: true,
         });
         stagingDir = null;
         promotedToActive = true;
 
-        if (promoteResult.trashCleanupWarning) {
-          deployMeta.warnings = [promoteResult.trashCleanupWarning];
-        }
         writeLastDeployMetadata(paths.lastDeployPath, deployMeta);
       } catch (swapOrMetaErr) {
         if (promotedToActive) {
@@ -2814,7 +2841,7 @@ export async function runProdCtl(
         const restoreSummary = activeRestored
           ? hadActiveBeforeStop
             ? hadPreviousBeforeStop && !existsSync(paths.previousDir)
-              ? 'active 원상 복구 완료(구 previous는 교체 중 정리됨)'
+              ? 'active 원상 복구 완료(구 previous 복구 미확인)'
               : 'active 원상 복구 완료'
             : '초기 미배치 상태 복구 완료'
           : 'active 원상 복구 미확인';
@@ -2847,6 +2874,23 @@ export async function runProdCtl(
           promoteResult.trashCleanupWarning,
           swapOrMetaErr,
         );
+      }
+
+      // writeLastDeployMetadata 성공 이후에만 지연된 trashPrev 물리 삭제를 수행한다(Opus m1).
+      if (promoteResult.trashPrevPath) {
+        promoteResult = cleanupPromotedTrashDirectory({
+          trashPrevPath: promoteResult.trashPrevPath,
+          rmFn: deps.trashRmFn,
+          onWarn: deps.onWarn,
+        });
+        if (promoteResult.trashCleanupWarning) {
+          deployMeta.warnings = [promoteResult.trashCleanupWarning];
+          try {
+            writeLastDeployMetadata(paths.lastDeployPath, deployMeta);
+          } catch {
+            /* 이미 커밋된 last-deploy.json 메타데이터는 그대로 보존 */
+          }
+        }
       }
 
       const trashWarning = promoteResult.trashCleanupWarning;
@@ -2912,13 +2956,29 @@ export async function runProdCtl(
           );
         }
 
-        const postFailSchema = readSchemaSignature(paths.dataDir);
-        const hasPreviousRelease = existsSync(paths.previousDir);
-        const schemaUnchanged = isSqliteSchemaCompatibleForRollback(preSchema, postFailSchema, {
-          targetReleaseInitialResearchSchema: hasPreviousRelease
-            ? () => resolveReleaseInitialResearchSchema(paths.previousDir, probeReleaseResearchSchema)
-            : () => getStandardInitialResearchSchemaSignature(),
-        });
+        let postFailSchema: SqliteSchemaSignature;
+        let hasPreviousRelease: boolean;
+        let schemaUnchanged: boolean;
+        try {
+          postFailSchema = readSchemaSignature(paths.dataDir);
+          hasPreviousRelease = existsSync(paths.previousDir);
+          schemaUnchanged = isSqliteSchemaCompatibleForRollback(preSchema, postFailSchema, {
+            targetReleaseInitialResearchSchema: hasPreviousRelease
+              ? () =>
+                  resolveReleaseInitialResearchSchema(paths.previousDir, probeReleaseResearchSchema)
+              : () => getStandardInitialResearchSchemaSignature(),
+          });
+        } catch (schemaInspectErr) {
+          const schemaErrDetail = redactSensitive(
+            schemaInspectErr instanceof Error ? schemaInspectErr.message : String(schemaInspectErr),
+          );
+          throw createProdCtlErrorWithWarnings(
+            'HEALTHCHECK_FAILED',
+            `배포 후 헬스체크 실패(${health.reason})로 서비스를 안전 정지했으나, 자동 롤백 전 DB 스키마 호환성 판독 중 추가 예외가 발생해 자동 코드 롤백을 중단했습니다(${schemaErrDetail}). ${stopVerifyManualHint}`,
+            trashWarning,
+            schemaInspectErr,
+          );
+        }
 
         if (!schemaUnchanged) {
           throw createProdCtlErrorWithWarnings(
@@ -2929,14 +2989,60 @@ export async function runProdCtl(
         }
 
         if (hasPreviousRelease) {
-          swapActiveAndPreviousDirectories(paths);
-          writeLastDeployMetadata(paths.lastDeployPath, {
-            ...deployMeta,
-            activeSha: previousActiveSha ?? 'rolled-back',
-            previousSha: gitTarget.targetSha,
-            rolledBackAt: new Date(nowFn()).toISOString(),
-            rollbackReason: health.reason,
-          });
+          try {
+            swapActiveAndPreviousDirectories(paths, deps.renameFn);
+          } catch (autoSwapErr) {
+            const swapErrCode: ProdCtlErrorCode =
+              autoSwapErr instanceof ProdCtlError ? autoSwapErr.code : 'RELEASE_SWAP_FAILED';
+            const swapErrDetail = redactSensitive(
+              autoSwapErr instanceof Error ? autoSwapErr.message : String(autoSwapErr),
+            );
+            let curActiveDesc = 'missing';
+            let curPrevDesc = 'missing';
+            try {
+              if (existsSync(paths.activeDir)) {
+                curActiveDesc = readReleaseSha(paths.activeDir) ?? 'present(sha-unreadable)';
+              }
+            } catch {
+              curActiveDesc = 'inspect-failed';
+            }
+            try {
+              if (existsSync(paths.previousDir)) {
+                curPrevDesc = readReleaseSha(paths.previousDir) ?? 'present(sha-unreadable)';
+              }
+            } catch {
+              curPrevDesc = 'inspect-failed';
+            }
+            throw createProdCtlErrorWithWarnings(
+              swapErrCode,
+              `신규 릴리스 헬스체크 실패(${health.reason})로 서비스를 정지하고 자동 코드 롤백 디렉터리 교체(active<->previous)를 시도했으나 스왑 중 추가 예외가 발생해 서비스를 정지 상태로 유지했습니다(${swapErrDetail}; 현재 active=${curActiveDesc}, previous=${curPrevDesc}). ${stopVerifyManualHint}`,
+              trashWarning,
+              autoSwapErr,
+            );
+          }
+
+          let autoRollbackMetaWarning: string | undefined;
+          try {
+            writeLastDeployMetadata(paths.lastDeployPath, {
+              ...deployMeta,
+              activeSha: previousActiveSha ?? 'rolled-back',
+              previousSha: gitTarget.targetSha,
+              rolledBackAt: new Date(nowFn()).toISOString(),
+              rollbackReason: health.reason,
+            });
+          } catch (autoMetaErr) {
+            const metaErrDetail = redactSensitive(
+              autoMetaErr instanceof Error ? autoMetaErr.message : String(autoMetaErr),
+            );
+            autoRollbackMetaWarning = `[prod-ctl] 자동 코드 롤백 디렉터리 교체는 완료되었으나 last-deploy.json 롤백 메타데이터 기록에 실패했습니다: ${metaErrDetail}`;
+            try {
+              (deps.onWarn ?? ((msg: string) => console.warn(msg)))(autoRollbackMetaWarning);
+            } catch {
+              /* 경고 출력기 오류 격리 */
+            }
+          }
+          const rollbackWarnings = [trashWarning, autoRollbackMetaWarning];
+
           let rollbackHealth: { ok: true } | { ok: false; reason: string };
           try {
             await systemctl.start();
@@ -2967,13 +3073,13 @@ export async function runProdCtl(
             throw createProdCtlErrorWithWarnings(
               'AUTO_ROLLBACK_HEALTHCHECK_FAILED',
               `신규 릴리스 헬스체크 실패(${health.reason}) 후 직전 릴리스 자동 코드 롤백마저 헬스체크에 실패(${rollbackHealth.reason})하여 서비스를 안전 정지했습니다${stopDetail}. 수동 복구: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager'를 점검하거나(현재 active/previous가 이미 자동 롤백으로 교체된 상태이므로 수동 rollback 재실행 주의), 원장 복원이 필요하면 'npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore'를 실행하세요.`,
-              trashWarning,
+              rollbackWarnings,
             );
           }
           throw createProdCtlErrorWithWarnings(
             'HEALTHCHECK_FAILED_AUTO_ROLLED_BACK',
             `신규 릴리스 헬스체크 실패(${health.reason})로 라이브 SQLite 원장은 유지한 채 직전 릴리스로 자동 코드 롤백했습니다.`,
-            trashWarning,
+            rollbackWarnings,
           );
         }
 
