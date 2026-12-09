@@ -24,6 +24,12 @@ export const MACRO_SERIES_MAX_BYTES = 512 * 1024;
 export const MACRO_CACHE_TTL_MS = 15 * 60 * 1000;
 /** 기본 버킷 선행 수집 일수 (`서버 오늘 - 3,665일`, 10년 평가 + 워밍업 포괄). */
 export const DEFAULT_MACRO_BUCKET_LOOKBACK_DAYS = 3665;
+/**
+ * 기본 버킷보다 과거 구간 요청(`from < 오늘 - 3,665일`)에 사용하는 단일 고정 확장 버킷 시작일.
+ * FRED 4종 전 역사 시계열 최대 크기가 약 275KiB(`<< 512KiB`)이므로 단일 고정 시작일로 정규화해
+ * 과거 `from` 변조 스탬피드(동시·순차 구간 이동)에서도 시리즈당 업스트림 호출을 정확히 1회로 제한한다.
+ */
+export const EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD = '19000101';
 /** 전체 인메모리 버킷 캐시 최대 엔트리 상한 (`4시리즈 × {default, extended} = 8`). */
 export const MAX_MACRO_CACHE_ENTRIES = 8;
 
@@ -330,7 +336,8 @@ export class MacroHistoryService {
     const bucketKind: 'default' | 'extended' =
       fromYmd >= defaultBucketFromYmd ? 'default' : 'extended';
     const bucketKey = `${seriesId}:${bucketKind}`;
-    const desiredBucketFromYmd = bucketKind === 'default' ? defaultBucketFromYmd : fromYmd;
+    const desiredBucketFromYmd =
+      bucketKind === 'default' ? defaultBucketFromYmd : EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD;
 
     // 1) 유효한 인메모리 버킷 캐시 히트 검사
     const existing = this.cache.get(bucketKey);
@@ -352,7 +359,7 @@ export class MacroHistoryService {
 
     // 2) single-flight 진행 중 요청 합류 또는 신규 외부 수집
     try {
-      const bucket = await this.acquireBucketSingleFlight(
+      const { bucket, fromCache } = await this.acquireBucketSingleFlight(
         seriesId,
         bucketKind,
         bucketKey,
@@ -366,7 +373,7 @@ export class MacroHistoryService {
         ok: true,
         observations: sliceObservationsInRange(bucket.observations, fromYmd, toYmd),
         fetchedAt: bucket.fetchedAt,
-        cached: false,
+        cached: fromCache,
       };
     } catch (err) {
       const safeMessage =
@@ -391,38 +398,44 @@ export class MacroHistoryService {
     desiredBucketFromYmd: string,
     requiredFromYmd: string,
     maxAllowedYmd: string,
-  ): Promise<CachedMacroBucket> {
-    const running = this.inFlight.get(bucketKey);
-    if (running) {
-      if (running.bucketFromYmd <= requiredFromYmd) {
-        return running.promise;
+  ): Promise<{ bucket: CachedMacroBucket; fromCache: boolean }> {
+    for (;;) {
+      const cached = this.cache.get(bucketKey);
+      if (cached && this.now() < cached.expiresAtMs && cached.bucketFromYmd <= requiredFromYmd) {
+        return { bucket: cached, fromCache: true };
       }
-      // 확장 버킷에서 더 과거 구간 요청이 겹친 경우 선행 요청 정착을 기다린 뒤 필요 시 재수집
-      await running.promise.catch(() => undefined);
-      const afterWait = this.cache.get(bucketKey);
-      if (afterWait && this.now() < afterWait.expiresAtMs && afterWait.bucketFromYmd <= requiredFromYmd) {
-        return afterWait;
+
+      const running = this.inFlight.get(bucketKey);
+      if (running) {
+        if (running.bucketFromYmd <= requiredFromYmd) {
+          const joined = await running.promise;
+          return { bucket: joined, fromCache: false };
+        }
+        // 자정 경계 등에서 선행 기본 버킷 시작일이 더 최신인 예외 케이스: 선행 정착 대기 후 루프 재확인
+        await running.promise.catch(() => undefined);
+        continue;
       }
-    }
 
-    const promise = this.fetchBucketFromUpstream(
-      seriesId,
-      bucketKind,
-      desiredBucketFromYmd,
-      maxAllowedYmd,
-    ).then(entry => {
-      // 오직 정상 검증·파싱 완료(유효 행 >= 1)된 응답만 15분 캐시에 저장
-      this.putCacheBounded(bucketKey, entry);
-      return entry;
-    });
+      const promise = this.fetchBucketFromUpstream(
+        seriesId,
+        bucketKind,
+        desiredBucketFromYmd,
+        maxAllowedYmd,
+      ).then(entry => {
+        // 오직 정상 검증·파싱 완료(유효 행 >= 1)된 응답만 15분 캐시에 저장
+        this.putCacheBounded(bucketKey, entry);
+        return entry;
+      });
 
-    const job: InFlightBucketJob = { bucketFromYmd: desiredBucketFromYmd, promise };
-    this.inFlight.set(bucketKey, job);
-    try {
-      return await promise;
-    } finally {
-      if (this.inFlight.get(bucketKey) === job) {
-        this.inFlight.delete(bucketKey);
+      const job: InFlightBucketJob = { bucketFromYmd: desiredBucketFromYmd, promise };
+      this.inFlight.set(bucketKey, job);
+      try {
+        const fetched = await promise;
+        return { bucket: fetched, fromCache: false };
+      } finally {
+        if (this.inFlight.get(bucketKey) === job) {
+          this.inFlight.delete(bucketKey);
+        }
       }
     }
   }

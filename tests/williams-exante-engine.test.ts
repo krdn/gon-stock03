@@ -513,6 +513,27 @@ test('레짐 등급 경계값 매핑 및 이진 탐색 헬퍼가 정확히 동�
   assert.equal(findLastIndexStrictlyBefore(dates, '20260105'), 0);
   assert.equal(findLastIndexStrictlyBefore(dates, '20260106'), 1);
   assert.equal(findLastIndexStrictlyBefore(dates, '20260110'), 2);
+
+  // R2 구조적 보장: evaluateExAnteDailySignal에 당일 이상 날짜가 섞인 priorBaseBars 전달 시 즉시 시차 무결성 예외 발생
+  assert.throws(
+    () =>
+      evaluateExAnteDailySignal({
+        todayOpenOnly: { date: '20260105', open: 30_000 },
+        priorBaseBars: [
+          { date: '20260105', open: 30_000, high: 30_500, low: 29_900, close: 30_200, volume: 1000 },
+        ],
+        priorBaseRanges: [600],
+        priorBaseVolumes: [1000],
+        spxObs: [],
+        spxValues: [],
+        ndxObs: [],
+        vixObs: [],
+        dgs10Obs: [],
+        fxBars: [],
+        fxCloses: [],
+      }),
+    /Point-in-Time 시차 무결성 위반/,
+  );
 });
 
 test('신규 2단계 모듈 및 화면·브리지 전체에 금지된 억제 주석이 0건이며 프론트엔드/엔진 내 기기 시계 직접 호출이 0건이다', () => {

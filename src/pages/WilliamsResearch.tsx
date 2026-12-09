@@ -927,11 +927,7 @@ export function WilliamsResearch() {
         );
         return null;
       } finally {
-        if (
-          seq === macroSeqRef.current &&
-          !internalController.signal.aborted &&
-          !externalSignal?.aborted
-        ) {
+        if (seq === macroSeqRef.current) {
           setMacroLoading(false);
         }
       }
@@ -1042,6 +1038,7 @@ export function WilliamsResearch() {
   useEffect(() => {
     if (labMode !== 'exante') return;
     if (!autoLevRunId) {
+      auxLevSeqRef.current += 1;
       setLeverageDetail(null);
       return;
     }
@@ -1058,13 +1055,20 @@ export function WilliamsResearch() {
         const res = await fetch(`/api/data/daily/${encodeURIComponent(autoLevRunId)}`, {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (seq === auxLevSeqRef.current && !controller.signal.aborted) {
+            setLeverageDetail(null);
+          }
+          return;
+        }
         const parsed = dailyDetailSchema.safeParse(await res.json());
-        if (seq === auxLevSeqRef.current && !controller.signal.aborted && parsed.success) {
-          setLeverageDetail(parsed.data);
+        if (seq === auxLevSeqRef.current && !controller.signal.aborted) {
+          setLeverageDetail(parsed.success ? parsed.data : null);
         }
       } catch {
-        /* 보조 일봉 조회 실패 시 미연결 상태로 유지 */
+        if (seq === auxLevSeqRef.current && !controller.signal.aborted) {
+          setLeverageDetail(null);
+        }
       }
     })();
     return () => controller.abort();
@@ -1075,6 +1079,7 @@ export function WilliamsResearch() {
   useEffect(() => {
     if (labMode !== 'exante') return;
     if (!autoFxRunId) {
+      auxFxSeqRef.current += 1;
       setFxDetail(null);
       return;
     }
@@ -1091,36 +1096,88 @@ export function WilliamsResearch() {
         const res = await fetch(`/api/data/daily/${encodeURIComponent(autoFxRunId)}`, {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (seq === auxFxSeqRef.current && !controller.signal.aborted) {
+            setFxDetail(null);
+          }
+          return;
+        }
         const parsed = dailyDetailSchema.safeParse(await res.json());
-        if (seq === auxFxSeqRef.current && !controller.signal.aborted && parsed.success) {
-          setFxDetail(parsed.data);
+        if (seq === auxFxSeqRef.current && !controller.signal.aborted) {
+          setFxDetail(parsed.success ? parsed.data : null);
         }
       } catch {
-        /* 보조 일봉 조회 실패 시 중립 폴백 유지 */
+        if (seq === auxFxSeqRef.current && !controller.signal.aborted) {
+          setFxDetail(null);
+        }
       }
     })();
     return () => controller.abort();
   }, [labMode, autoFxRunId, activeDetail, fxDetail?.run.id]);
 
-  // 2단계 실험실 모드에서 필요한 매크로 조회 창 계산
+  /** 현재 `autoLevRunId` 및 `122630` 종목코드와 100% 일치하는 레버리지 보조 상세만 활성화한다. */
+  const activeLeverageDetail = useMemo(
+    () =>
+      autoLevRunId !== '' &&
+      leverageDetail !== null &&
+      leverageDetail.run.id === autoLevRunId &&
+      leverageDetail.run.code.toUpperCase() === LEVERAGE_SYMBOL_CODE
+        ? leverageDetail
+        : null,
+    [autoLevRunId, leverageDetail],
+  );
+
+  /** 현재 `autoFxRunId` 및 `261240` 종목코드와 100% 일치하는 달러선물 보조 상세만 활성화한다. */
+  const activeFxDetail = useMemo(
+    () =>
+      autoFxRunId !== '' &&
+      fxDetail !== null &&
+      fxDetail.run.id === autoFxRunId &&
+      fxDetail.run.code.toUpperCase() === FX_SYMBOL_CODE
+        ? fxDetail
+        : null,
+    [autoFxRunId, fxDetail],
+  );
+
+  // 2단계 실험실 모드에서 필요한 매크로 조회 창 계산 (묶음 수집 창과 동일한 워밍업·후속 여유일 적용)
   const computedMacroWindow = useMemo<{ from: string; to: string } | null>(() => {
     const normFrom = normalizeYmd(evalFromIso);
     const normTo = normalizeYmd(evalToIso);
     if (!normFrom || !normTo || normFrom > normTo) return null;
     try {
       const maxYmd = resolveMaxCollectableYmd(resolveEffectiveServerMs(), runs);
-      return buildCollectionWindow(normFrom, normTo, maxYmd, 210, 10);
+      const warmupCalDays = computeRequiredWarmupCalendarDays(SENSITIVITY_MAX_TREND_MA);
+      const postEvalCalDays = computePostEvalCalendarDays(2);
+      return buildCollectionWindow(normFrom, normTo, maxYmd, warmupCalDays, postEvalCalDays);
     } catch {
       return null;
     }
   }, [evalFromIso, evalToIso, resolveEffectiveServerMs, runs]);
 
+  const currentMacroWindowKey = computedMacroWindow
+    ? `${computedMacroWindow.from}:${computedMacroWindow.to}`
+    : '';
+
+  /** 현재 계산된 매크로 창 키(`currentMacroWindowKey`)와 정확히 일치하는 응답만 활성화해 구 창 재사용을 차단한다. */
+  const activeMacroPayload = useMemo(
+    () =>
+      currentMacroWindowKey !== '' && macroWindowKey === currentMacroWindowKey
+        ? macroPayload
+        : null,
+    [currentMacroWindowKey, macroWindowKey, macroPayload],
+  );
+
+  // 기본 탭('basic') 복귀 시 진행 중 매크로 조회를 중단하고 macroLoading 고착을 즉시 해제
+  useEffect(() => {
+    if (labMode !== 'basic') return;
+    macroAbortRef.current?.abort();
+    setMacroLoading(false);
+  }, [labMode]);
+
   // 2단계 실험실 모드 진입 시 FRED 매크로 시계열 자동 로드 (동일 구간 중복 호출 방지)
   useEffect(() => {
     if (labMode !== 'exante' || collecting || !computedMacroWindow) return;
-    const targetKey = `${computedMacroWindow.from}:${computedMacroWindow.to}`;
-    if (macroWindowKey === targetKey && macroPayload !== null) return;
+    if (activeMacroPayload !== null) return;
     const controller = new AbortController();
     void loadMacroSeries(computedMacroWindow.from, computedMacroWindow.to, controller.signal);
     return () => controller.abort();
@@ -1128,8 +1185,7 @@ export function WilliamsResearch() {
     labMode,
     collecting,
     computedMacroWindow,
-    macroWindowKey,
-    macroPayload,
+    activeMacroPayload,
     loadMacroSeries,
   ]);
 
@@ -1465,7 +1521,7 @@ export function WilliamsResearch() {
     }
   }, [activeDetail, researchConfig]);
 
-  // 2단계 장전 조건부 알파 리포트 (무통신 즉시 재계산)
+  // 2단계 장전 조건부 알파 리포트 (창·런 정합성 검증 완료 데이터만 사용해 무통신 즉시 재계산)
   const exAnteComputed = useMemo<{
     report: WilliamsExAnteReport | null;
     error: string | null;
@@ -1475,18 +1531,24 @@ export function WilliamsResearch() {
       const effectiveLevBars =
         normalizedCode === LEVERAGE_SYMBOL_CODE
           ? activeDetail.bars
-          : (leverageDetail?.bars ?? []);
+          : (activeLeverageDetail?.bars ?? []);
       const effectiveFxBars =
-        normalizedCode === FX_SYMBOL_CODE ? activeDetail.bars : (fxDetail?.bars ?? []);
+        normalizedCode === FX_SYMBOL_CODE ? activeDetail.bars : (activeFxDetail?.bars ?? []);
 
-      const macroInput = macroPayload
+      const macroInput = activeMacroPayload
         ? {
-            SP500: macroPayload.series.SP500?.ok ? macroPayload.series.SP500.observations : [],
-            NASDAQCOM: macroPayload.series.NASDAQCOM?.ok
-              ? macroPayload.series.NASDAQCOM.observations
+            SP500: activeMacroPayload.series.SP500?.ok
+              ? activeMacroPayload.series.SP500.observations
               : [],
-            VIXCLS: macroPayload.series.VIXCLS?.ok ? macroPayload.series.VIXCLS.observations : [],
-            DGS10: macroPayload.series.DGS10?.ok ? macroPayload.series.DGS10.observations : [],
+            NASDAQCOM: activeMacroPayload.series.NASDAQCOM?.ok
+              ? activeMacroPayload.series.NASDAQCOM.observations
+              : [],
+            VIXCLS: activeMacroPayload.series.VIXCLS?.ok
+              ? activeMacroPayload.series.VIXCLS.observations
+              : [],
+            DGS10: activeMacroPayload.series.DGS10?.ok
+              ? activeMacroPayload.series.DGS10.observations
+              : [],
           }
         : undefined;
 
@@ -1527,9 +1589,9 @@ export function WilliamsResearch() {
     labMode,
     activeDetail,
     normalizedCode,
-    leverageDetail,
-    fxDetail,
-    macroPayload,
+    activeLeverageDetail,
+    activeFxDetail,
+    activeMacroPayload,
     evalFromIso,
     evalToIso,
     exAnteBaselineId,
@@ -1609,17 +1671,26 @@ export function WilliamsResearch() {
     : null;
 
   const macroOkCount = useMemo(() => {
-    if (!macroPayload) return 0;
-    return ALLOWED_MACRO_SERIES.filter(id => macroPayload.series[id]?.ok).length;
-  }, [macroPayload]);
+    if (!activeMacroPayload) return 0;
+    return ALLOWED_MACRO_SERIES.filter(id => activeMacroPayload.series[id]?.ok).length;
+  }, [activeMacroPayload]);
 
   const macroFailedNames = useMemo(() => {
-    if (!macroPayload) return [];
-    return ALLOWED_MACRO_SERIES.filter(id => macroPayload.series[id] && !macroPayload.series[id]?.ok);
-  }, [macroPayload]);
+    if (!activeMacroPayload) return [];
+    return ALLOWED_MACRO_SERIES.filter(
+      id => activeMacroPayload.series[id] && !activeMacroPayload.series[id]?.ok,
+    );
+  }, [activeMacroPayload]);
+
+  const activeModeTabPanelId =
+    labMode === 'basic' ? 'wr-mode-tabpanel-basic' : 'wr-mode-tabpanel-exante';
+  const activeModeTabId = labMode === 'basic' ? 'wr-mode-tab-basic' : 'wr-mode-tab-exante';
 
   return (
-    <div className="wr-page" aria-busy={collecting || detailLoading || macroLoading}>
+    <div
+      className="wr-page"
+      aria-busy={collecting || detailLoading || (labMode === 'exante' && macroLoading)}
+    >
       <ServerClockRefSync targetRef={serverNowRef} />
 
       {/* 상단 연구 모드 전환 탭 */}
@@ -1629,6 +1700,7 @@ export function WilliamsResearch() {
           type="button"
           role="tab"
           aria-selected={labMode === 'basic'}
+          aria-controls="wr-mode-tabpanel-basic"
           tabIndex={labMode === 'basic' ? 0 : -1}
           className={labMode === 'basic' ? 'wr-mode-tab active' : 'wr-mode-tab'}
           onClick={() => setLabMode('basic')}
@@ -1645,6 +1717,7 @@ export function WilliamsResearch() {
           type="button"
           role="tab"
           aria-selected={labMode === 'exante'}
+          aria-controls="wr-mode-tabpanel-exante"
           tabIndex={labMode === 'exante' ? 0 : -1}
           className={labMode === 'exante' ? 'wr-mode-tab active' : 'wr-mode-tab'}
           onClick={() => setLabMode('exante')}
@@ -1656,6 +1729,13 @@ export function WilliamsResearch() {
           </span>
         </button>
       </div>
+
+      <div
+        id={activeModeTabPanelId}
+        className="wr-mode-tabpanel"
+        role="tabpanel"
+        aria-labelledby={activeModeTabId}
+      >
 
       {/* 섹션 1 — 리서치 대상 & 마찰비용·파라미터 제어판 */}
       <section className="wr-panel" aria-labelledby="wr-sec-controls">
@@ -1839,7 +1919,7 @@ export function WilliamsResearch() {
 
             <div
               className={
-                leverageDetail || normalizedCode === LEVERAGE_SYMBOL_CODE
+                activeLeverageDetail || normalizedCode === LEVERAGE_SYMBOL_CODE
                   ? 'wr-source-pill ready'
                   : 'wr-source-pill partial'
               }
@@ -1849,13 +1929,13 @@ export function WilliamsResearch() {
                 <span>
                   {normalizedCode === LEVERAGE_SYMBOL_CODE
                     ? '기준 동일'
-                    : leverageDetail
-                      ? `${leverageDetail.bars.length}봉 연결`
+                    : activeLeverageDetail
+                      ? `${activeLeverageDetail.bars.length}봉 연결`
                       : '미연결'}
                 </span>
               </div>
               <small>
-                {leverageDetail || normalizedCode === LEVERAGE_SYMBOL_CODE
+                {activeLeverageDetail || normalizedCode === LEVERAGE_SYMBOL_CODE
                   ? 'Step 5 적극 공격일 실제 122630 OHLC 체결 준비 완료'
                   : '미수집 시 Step 5 강세일 진입 스킵(결측 집계)'}
               </small>
@@ -1863,7 +1943,7 @@ export function WilliamsResearch() {
 
             <div
               className={
-                fxDetail || normalizedCode === FX_SYMBOL_CODE
+                activeFxDetail || normalizedCode === FX_SYMBOL_CODE
                   ? 'wr-source-pill ready'
                   : 'wr-source-pill partial'
               }
@@ -1873,13 +1953,13 @@ export function WilliamsResearch() {
                 <span>
                   {normalizedCode === FX_SYMBOL_CODE
                     ? '기준 동일'
-                    : fxDetail
-                      ? `${fxDetail.bars.length}봉 연결`
+                    : activeFxDetail
+                      ? `${activeFxDetail.bars.length}봉 연결`
                       : '중립 폴백'}
                 </span>
               </div>
               <small>
-                {fxDetail || normalizedCode === FX_SYMBOL_CODE
+                {activeFxDetail || normalizedCode === FX_SYMBOL_CODE
                   ? '장전 T-1 확정 원/달러 유동성 점수 반영 중'
                   : '미수집 시 환율 세부 기여도 0(중립) 처리'}
               </small>
@@ -2859,10 +2939,11 @@ export function WilliamsResearch() {
                       EX-ANTE LAB 01 · HONEST SIGNAL ADOPTION &amp; REJECTION AUDIT
                     </span>
                     <h2 id="wr-sec-exante-judgments">
-                      사전정보 축별 정직한 채택 / 기각 판정 (무튜닝 문헌 상수 검증)
+                      사전정보 축별 정직한 채택 / 기각 판정 (사전 고정 임계 규칙 검증)
                     </h2>
                     <p>
-                      기준선({exAnteReport.baselinePreset.shortLabel}) 대비 각 축 단독(Step 1~3) 및 통합(Step 4~5)의 수익률·MDD·샤프지수 변화와 일별 초과수익 페어드 부트스트랩(1,000회) 결과를 바탕으로 노이즈 신호를 숨김없이 기각합니다.
+                      채택/기각은 과최적화 방지를 위한 사전 고정 임계 규칙(기준선{' '}
+                      {exAnteReport.baselinePreset.shortLabel} 대비 수익률·MDD·샤프 변화량)으로 판정하며, 일별 초과수익 페어드 부트스트랩(1,000회) 우위 확률은 보조 참고 지표입니다. 단일 구간(예: 2026년 223거래일) 표본 한계가 있으므로 다년도 외표본 교차검증과 함께 해석하세요.
                     </p>
                   </div>
                 </div>
@@ -3413,6 +3494,7 @@ export function WilliamsResearch() {
           )}
         </>
       )}
+      </div>
     </div>
   );
 }

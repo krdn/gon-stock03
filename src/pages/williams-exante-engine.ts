@@ -342,7 +342,11 @@ export interface ExAnteRegimeBucketRow {
   independentAvgReturnPct: number;
 }
 
-/** 개별 사전정보 축(`Step 1, 2, 3`) 및 통합 단계(`Step 4, 5`)에 대한 정직한 채택/기각 통계 판정. */
+/**
+ * 개별 사전정보 축(`Step 1, 2, 3`) 및 통합 단계(`Step 4, 5`)에 대한 사전 고정 임계 규칙 채택/기각 판정.
+ * - `verdictCode`는 과최적화 방지를 위해 사전 고정된 수익률·MDD·샤프 변화량 임계 규칙으로 결정되며,
+ *   `meanDailyExcessBps` 및 `bootstrapOutperformProbPct`(일별 차이 i.i.d. 재표본)는 보조 참고 지표로 함께 제공된다.
+ */
 export interface ExAnteSignalJudgment {
   targetId: 'macro' | 'micro' | 'gap' | 'combined_1x' | 'combined_leverage';
   stepId: ExAnteStepId;
@@ -487,15 +491,14 @@ export function classifyExAnteRegime(score: number): ExAnteRegime {
 
 /**
  * 한국 평가일 `T`(`todayOpenOnly.date`) 아침 `09:00 KST` 시가 확정 시점의 3대 사전정보 점수를 계산한다.
- * - 입력 타입 `TodayOpenOnlyBar`에 `high`, `low`, `close`, `volume` 필드가 존재하지 않으므로
- *   당일 장중/종가 미래 정보 참조가 구조적으로 불가능하다.
+ * - 당일 시가 전용 `TodayOpenOnlyBar`(`open`만 포함)와 `date < T` 확정 과거 슬라이스(`priorBaseBars`)만 전달받으므로,
+ *   타입과 런타임 양쪽 모두에서 당일 `high/low/close/volume` 및 미래 봉 참조가 구조적으로 불가능하다.
  */
 export function evaluateExAnteDailySignal(params: {
   todayOpenOnly: TodayOpenOnlyBar;
-  baseBars: readonly WilliamsBar[];
-  baseIndex: number;
-  baseRanges: readonly number[];
-  baseVolumes: readonly number[];
+  priorBaseBars: readonly WilliamsBar[];
+  priorBaseRanges: readonly number[];
+  priorBaseVolumes: readonly number[];
   spxObs: readonly MacroObservation[];
   spxValues: readonly number[];
   ndxObs: readonly MacroObservation[];
@@ -506,10 +509,9 @@ export function evaluateExAnteDailySignal(params: {
 }): ExAnteDailySignal {
   const {
     todayOpenOnly,
-    baseBars,
-    baseIndex,
-    baseRanges,
-    baseVolumes,
+    priorBaseBars,
+    priorBaseRanges,
+    priorBaseVolumes,
     spxObs,
     spxValues,
     ndxObs,
@@ -520,6 +522,19 @@ export function evaluateExAnteDailySignal(params: {
   } = params;
 
   const evalDate = todayOpenOnly.date;
+  const priorCount = priorBaseBars.length;
+  if (
+    priorCount < 1 ||
+    priorBaseRanges.length !== priorCount ||
+    priorBaseVolumes.length !== priorCount
+  ) {
+    throw new Error('사전 신호 평가에는 최소 1개 이상의 정렬된 직전 확정 일봉 슬라이스가 필요합니다.');
+  }
+  if (priorBaseBars[priorCount - 1].date >= evalDate) {
+    throw new Error(
+      `Point-in-Time 시차 무결성 위반: priorBaseBars 마지막 날짜(${priorBaseBars[priorCount - 1].date})는 평가일(${evalDate}) 이전이어야 합니다.`,
+    );
+  }
   const evalEpochDays = ymdToEpochDays(evalDate);
 
   // -------------------------------------------------------------------------
@@ -633,19 +648,19 @@ export function evaluateExAnteDailySignal(params: {
   const macroScore = clamp(usMomentumPart + vixPart + rateFxPart, -2.0, 2.0);
 
   // -------------------------------------------------------------------------
-  // 축 2: 전일 KRX 미시구조·에너지 응축 점수 [-2.0, +2.0] (오직 T-1 이하 확정 봉만 참조)
+  // 축 2: 전일 KRX 미시구조·에너지 응축 점수 [-2.0, +2.0] (오직 T-1 이하 확정 슬라이스만 참조)
   // -------------------------------------------------------------------------
-  const prev = baseBars[baseIndex - 1];
-  const prev2 = baseIndex >= 2 ? baseBars[baseIndex - 2] : null;
-  const prevRange = baseRanges[baseIndex - 1];
+  const prev = priorBaseBars[priorCount - 1];
+  const prev2 = priorCount >= 2 ? priorBaseBars[priorCount - 2] : null;
+  const prevRange = priorBaseRanges[priorCount - 1];
   const meanRange20 =
-    baseIndex >= 20 ? computeTrailingSma(baseRanges, 20, baseIndex) : prevRange;
+    priorCount >= 20 ? computeTrailingSma(priorBaseRanges, 20, priorCount) : prevRange;
 
   let isNr4 = false;
-  if (baseIndex >= 4) {
+  if (priorCount >= 4) {
     isNr4 = true;
-    for (let k = baseIndex - 4; k < baseIndex - 1; k++) {
-      if (prevRange > baseRanges[k]) {
+    for (let k = priorCount - 4; k < priorCount - 1; k++) {
+      if (prevRange > priorBaseRanges[k]) {
         isNr4 = false;
         break;
       }
@@ -653,10 +668,10 @@ export function evaluateExAnteDailySignal(params: {
   }
 
   let isNr7 = false;
-  if (baseIndex >= 7) {
+  if (priorCount >= 7) {
     isNr7 = true;
-    for (let k = baseIndex - 7; k < baseIndex - 1; k++) {
-      if (prevRange > baseRanges[k]) {
+    for (let k = priorCount - 7; k < priorCount - 1; k++) {
+      if (prevRange > priorBaseRanges[k]) {
         isNr7 = false;
         break;
       }
@@ -676,7 +691,7 @@ export function evaluateExAnteDailySignal(params: {
 
   const prevIbs = prevRange > 0 ? (prev.close - prev.low) / prevRange : 0.5;
   const volSma20 =
-    baseIndex >= 20 ? computeTrailingSma(baseVolumes, 20, baseIndex) : prev.volume;
+    priorCount >= 20 ? computeTrailingSma(priorBaseVolumes, 20, priorCount) : prev.volume;
   const prevRelVol20 = volSma20 > 0 ? prev.volume / volSma20 : 1.0;
 
   let closeStrengthPart = 0;
@@ -1616,8 +1631,10 @@ function computeRegimeBucketMonotonicity(params: {
 }
 
 /**
- * 결정론적 `xorshift32` PRNG 기반 일별 초과수익률 페어드 부트스트랩(1,000회)을 수행한다.
- * `Math.random()`을 전혀 사용하지 않아 동일 입력에서 항상 비트 단위로 동일한 수치를 반환한다.
+ * 결정론적 `xorshift32` PRNG 기반 날짜 정렬 일별 초과수익률 페어드 부트스트랩(1,000회) 보조 참고 지표를 계산한다.
+ * - 두 자산 곡선의 날짜 합집합을 오름차순 정렬하여 기간 말 후속 청산 포인트(`date > evalTo`)가 한쪽에만 존재하더라도
+ *   절단 누락 없이 먼저 청산 완료된 곡선의 최종 확정 자산을 유지(`일별 수익률 0%`)하며 일대일 페어링한다.
+ * - `Math.random()`을 전혀 사용하지 않아 동일 입력에서 항상 비트 단위로 동일한 수치를 반환한다.
  */
 function computePairedDailyExcessStats(
   capital: number,
@@ -1625,20 +1642,32 @@ function computePairedDailyExcessStats(
   stepCurve: readonly WilliamsEquityPoint[],
   seed = 0x5eed_2026,
 ): { meanDailyExcessBps: number; bootstrapOutperformProbPct: number } {
-  const len = Math.min(baseCurve.length, stepCurve.length);
-  if (len < 2 || capital <= 0) {
+  if (baseCurve.length < 2 || stepCurve.length < 2 || capital <= 0) {
     return { meanDailyExcessBps: 0, bootstrapOutperformProbPct: 50 };
   }
+
+  const dateSet = new Set<string>();
+  for (const pt of baseCurve) dateSet.add(pt.date);
+  for (const pt of stepCurve) dateSet.add(pt.date);
+  const alignedDates = [...dateSet].sort();
+  if (alignedDates.length < 2) {
+    return { meanDailyExcessBps: 0, bootstrapOutperformProbPct: 50 };
+  }
+
+  const baseByDate = new Map(baseCurve.map(pt => [pt.date, pt.equity]));
+  const stepByDate = new Map(stepCurve.map(pt => [pt.date, pt.equity]));
 
   const diffs: number[] = [];
   let prevBase = capital;
   let prevStep = capital;
-  for (let i = 0; i < len; i++) {
-    const rBase = prevBase > 0 ? baseCurve[i].equity / prevBase - 1 : 0;
-    const rStep = prevStep > 0 ? stepCurve[i].equity / prevStep - 1 : 0;
+  for (const d of alignedDates) {
+    const curBase = baseByDate.get(d) ?? prevBase;
+    const curStep = stepByDate.get(d) ?? prevStep;
+    const rBase = prevBase > 0 ? curBase / prevBase - 1 : 0;
+    const rStep = prevStep > 0 ? curStep / prevStep - 1 : 0;
     diffs.push(rStep - rBase);
-    prevBase = baseCurve[i].equity;
-    prevStep = stepCurve[i].equity;
+    prevBase = curBase;
+    prevStep = curStep;
   }
 
   let sum = 0;
@@ -1716,19 +1745,19 @@ function judgeStepAgainstBaseline(
   if (returnImproved && (sharpeImproved || deltaMddPct <= 0.25)) {
     verdictCode = 'adopt_both';
     baseLabel = '채택 (절대·위험조정 동반 개선)';
-    rationale = `Baseline 대비 수익률(${deltaReturnPct >= 0 ? '+' : ''}${deltaReturnPct.toFixed(2)}%p)과 위험조정 성과(샤프 ${deltaSharpe >= 0 ? '+' : ''}${deltaSharpe.toFixed(2)}, MDD ${deltaMddPct >= 0 ? '+' : ''}${deltaMddPct.toFixed(2)}%p)가 동반 개선되었습니다.`;
+    rationale = `[사전 고정 임계 규칙] Baseline 대비 수익률(${deltaReturnPct >= 0 ? '+' : ''}${deltaReturnPct.toFixed(2)}%p)과 위험조정 성과(샤프 ${deltaSharpe >= 0 ? '+' : ''}${deltaSharpe.toFixed(2)}, MDD ${deltaMddPct >= 0 ? '+' : ''}${deltaMddPct.toFixed(2)}%p)가 동반 개선되었습니다 (부트스트랩은 참고 지표이며 단일 구간 표본 한계 유의).`;
   } else if ((sharpeImproved || significantMddCut) && (returnDefended || deltaReturnPct >= 0)) {
     verdictCode = 'adopt_defensive';
     baseLabel = '채택 (방어/위험조정 알파 유효)';
-    rationale = `절대수익 변화(${deltaReturnPct >= 0 ? '+' : ''}${deltaReturnPct.toFixed(2)}%p) 대비 최대낙폭(${mddRelativeChangePct.toFixed(1)}%) 축소 또는 샤프지수(${deltaSharpe >= 0 ? '+' : ''}${deltaSharpe.toFixed(2)}) 방어 알파가 유의미합니다.`;
+    rationale = `[사전 고정 임계 규칙] 절대수익 변화(${deltaReturnPct >= 0 ? '+' : ''}${deltaReturnPct.toFixed(2)}%p) 대비 최대낙폭(${mddRelativeChangePct.toFixed(1)}%) 축소 또는 샤프지수(${deltaSharpe >= 0 ? '+' : ''}${deltaSharpe.toFixed(2)}) 방어 알파가 기준 임계를 충족했습니다 (부트스트랩은 참고 지표이며 단일 구간 표본 한계 유의).`;
   } else if (returnImproved) {
     verdictCode = 'reject_noise';
     baseLabel = '기각 권장 (노이즈 / 역효과)';
-    rationale = `절대수익률은 +${deltaReturnPct.toFixed(2)}%p 상승했으나 최대낙폭 확대(+${deltaMddPct.toFixed(2)}%p) 및 샤프지수 하락(${deltaSharpe.toFixed(2)})으로 위험조정 효율이 악화되어 보수적 기준에서 기각합니다.`;
+    rationale = `[사전 고정 임계 규칙] 절대수익률은 +${deltaReturnPct.toFixed(2)}%p 상승했으나 최대낙폭 확대(+${deltaMddPct.toFixed(2)}%p) 및 샤프지수 하락(${deltaSharpe.toFixed(2)})으로 위험조정 효율이 악화되어 보수적 기준에서 기각합니다.`;
   } else {
     verdictCode = 'reject_noise';
     baseLabel = '기각 권장 (노이즈 / 역효과)';
-    rationale = `Baseline 대비 수익률(${deltaReturnPct >= 0 ? '+' : ''}${deltaReturnPct.toFixed(2)}%p) 및 샤프지수(${deltaSharpe >= 0 ? '+' : ''}${deltaSharpe.toFixed(2)})에서 유의미한 개선이 확인되지 않아 과최적화 방지를 위해 단독 채택을 기각합니다.`;
+    rationale = `[사전 고정 임계 규칙] Baseline 대비 수익률(${deltaReturnPct >= 0 ? '+' : ''}${deltaReturnPct.toFixed(2)}%p) 및 샤프지수(${deltaSharpe >= 0 ? '+' : ''}${deltaSharpe.toFixed(2)})에서 고정 임계 이상의 개선이 확인되지 않아 과최적화 방지를 위해 단독 채택을 기각합니다.`;
   }
 
   const verdictLabel = lowSampleWarning ? `${baseLabel} · 표본 부족 주의` : baseLabel;
@@ -1865,10 +1894,9 @@ export function runWilliamsExAnteResearch(params: {
     eligibleMask[i] = true;
     const signal = evaluateExAnteDailySignal({
       todayOpenOnly: { date: baseBars[i].date, open: baseBars[i].open },
-      baseBars,
-      baseIndex: i,
-      baseRanges,
-      baseVolumes,
+      priorBaseBars: baseBars.slice(0, i),
+      priorBaseRanges: baseRanges.slice(0, i),
+      priorBaseVolumes: baseVolumes.slice(0, i),
       spxObs,
       spxValues,
       ndxObs,

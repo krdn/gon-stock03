@@ -673,14 +673,23 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/backtest/williams');
 
-  // 1) 상단 리서치 실험 모드 탭 키보드 전환 (① 기본 -> ② 장전 사전정보 조건부 알파 실험실)
+  // 1) 상단 리서치 실험 모드 탭 키보드 전환 및 aria-controls / tabpanel 연결 검증
   const modeTablist = page.getByRole('tablist', { name: '리서치 실험 모드 선택' });
   const basicTab = modeTablist.getByRole('tab', { name: /① 기본 무조건 돌파 분석/ });
   const exAnteTab = modeTablist.getByRole('tab', { name: /② 장전 사전정보 조건부 알파 실험실/ });
   await expect(basicTab).toHaveAttribute('aria-selected', 'true');
+  await expect(basicTab).toHaveAttribute('aria-controls', 'wr-mode-tabpanel-basic');
+  await expect(exAnteTab).toHaveAttribute('aria-controls', 'wr-mode-tabpanel-exante');
+  await expect(page.locator('#wr-mode-tabpanel-basic')).toHaveAttribute('role', 'tabpanel');
+
   await basicTab.focus();
   await page.keyboard.press('ArrowRight');
   await expect(exAnteTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#wr-mode-tabpanel-exante')).toHaveAttribute('role', 'tabpanel');
+  await expect(page.locator('#wr-mode-tabpanel-exante')).toHaveAttribute(
+    'aria-labelledby',
+    'wr-mode-tab-exante',
+  );
 
   // 2) 원클릭 묶음 수집 실행 -> 069500, 122630, 261240 순차 수집 + FRED 매크로 브리지 조회
   const bundleBtn = page.getByRole('button', {
@@ -778,4 +787,98 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
+});
+
+test('R2 정합성: 매크로 지연 중 기본 탭 복귀 시 aria-busy 고착이 없고, 평가 기간 변경·보조 일봉 404 시 이전 창/런 데이터를 재사용하지 않는다', async ({
+  page,
+}) => {
+  const LEV_RUN_1 = '12263011-1111-4222-8333-444455551111';
+  const LEV_RUN_2_BROKEN = '12263022-1111-4222-8333-444455552222';
+
+  const baseFixture = buildKodexFixture(RUN_ID, {
+    code: '069500',
+    from: '20250401',
+    to: '20261203',
+    qualityState: 'passed',
+  });
+  const levFixture1 = buildKodexFixture(LEV_RUN_1, {
+    code: '122630',
+    from: '20250515',
+    to: '20261203',
+    qualityState: 'passed',
+  });
+  const levBrokenRun = buildKodexFixture(LEV_RUN_2_BROKEN, {
+    code: '122630',
+    from: '20250401',
+    to: '20261203',
+    qualityState: 'passed',
+  }).run;
+
+  let currentRuns: DailyRun[] = [baseFixture.run, levFixture1.run];
+  let holdMacro = false;
+  let releaseMacro!: () => void;
+  const macroGate = new Promise<void>(resolve => {
+    releaseMacro = resolve;
+  });
+
+  await setupCommonRoutes(page, {
+    getRuns: () => currentRuns,
+    getDetail: id => {
+      if (id === baseFixture.run.id) return baseFixture;
+      if (id === levFixture1.run.id) return levFixture1;
+      return null; // LEV_RUN_2_BROKEN은 404
+    },
+  });
+
+  await page.route('**/api/data/macro-series*', async route => {
+    if (holdMacro) {
+      await macroGate;
+    }
+    const url = new URL(route.request().url());
+    const from = url.searchParams.get('from') ?? '20250515';
+    const to = url.searchParams.get('to') ?? '20261205';
+    const obs = baseFixture.bars.map(b => ({ date: b.date, value: 6000 }));
+    await route
+      .fulfill({
+        json: {
+          from,
+          to,
+          requestedAt: '2026-12-05T08:00:00.000Z',
+          series: {
+            SP500: { id: 'SP500', name: 'S&P 500', ok: true, observations: obs, fetchedAt: '2026-12-05T08:00:00.000Z' },
+            NASDAQCOM: { id: 'NASDAQCOM', name: 'NASDAQ', ok: true, observations: obs, fetchedAt: '2026-12-05T08:00:00.000Z' },
+            VIXCLS: { id: 'VIXCLS', name: 'VIX', ok: true, observations: obs, fetchedAt: '2026-12-05T08:00:00.000Z' },
+            DGS10: { id: 'DGS10', name: 'DGS10', ok: true, observations: obs, fetchedAt: '2026-12-05T08:00:00.000Z' },
+          },
+        },
+      })
+      .catch(() => {});
+  });
+
+  await page.goto('/backtest/williams');
+  const modeTablist = page.getByRole('tablist', { name: '리서치 실험 모드 선택' });
+  const basicTab = modeTablist.getByRole('tab', { name: /① 기본 무조건 돌파 분석/ });
+  const exAnteTab = modeTablist.getByRole('tab', { name: /② 장전 사전정보 조건부 알파 실험실/ });
+
+  // 1) 실험실 진입 시 매크로 4/4 및 122630 연결 확인
+  await exAnteTab.click();
+  const statusStrip = page.getByLabel('조건부 실험실 데이터 연결 현황');
+  await expect(statusStrip).toContainText('4 / 4 정상');
+  await expect(statusStrip).toContainText(`${levFixture1.bars.length}봉 연결`);
+
+  // 2) 평가 시작일 변경 시 새 매크로 요청을 보류시키면 이전 창의 4/4가 즉시 비활성(0/4 · 조회 중...)되고,
+  //    더 넓은 122630 런(LEV_RUN_2_BROKEN)이 404 실패할 때 이전 122630 상세가 미연결로 즉시 초기화됨
+  holdMacro = true;
+  currentRuns = [baseFixture.run, levBrokenRun];
+  await page.getByRole('button', { name: '저장 목록 새로고침' }).click();
+  await page.getByLabel('평가 시작일').fill('2025-12-01');
+
+  await expect(statusStrip).toContainText('조회 중...');
+  await expect(statusStrip).toContainText('미연결');
+  await expect(page.locator('.wr-page')).toHaveAttribute('aria-busy', 'true');
+
+  // 3) 매크로 응답이 지연 중인 상태에서 기본 탭으로 복귀하면 aria-busy가 즉시 false로 해제되어야 함
+  await basicTab.click();
+  await expect(page.locator('.wr-page')).toHaveAttribute('aria-busy', 'false');
+  releaseMacro();
 });

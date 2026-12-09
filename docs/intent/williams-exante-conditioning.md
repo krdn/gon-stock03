@@ -39,11 +39,11 @@
    - 미 증시 모멘텀: `usRetPct = (spxRetPct + ndxRetPct) / 2` (`obs.date < T`). `usRetPct >= +0.40% && spx > spxSma20` → `+1.0`, `usRetPct <= -0.80%` → `-1.0`, 그 외 `0`.
    - 변동성 공포 레짐(`VIXCLS`): 위험 우선 판정으로 `vix >= 25 || vixChangePct >= +10.0%` → `-1.0`, 아닐 때 `vix < 18 || vixChangePct <= -5.0%` → `+0.5`, 그 외 `0`.
    - 금리·원화 유동성(`DGS10` H.15 `T-2` 일간 변화 `dgs10Diff` & `261240` `date < T` 종가/20봉 SMA): 달러 급등(`fxRetPct >= +0.70%` 또는 `fxClose > fxSma20 && fxRetPct > +0.25%`) 또는 금리 발작(`dgs10Diff >= +0.08%p`) → `-0.5`; 아닐 때 원화 강세 안정(`fxClose < fxSma20 && dgs10Diff <= +0.05%p`) → `+0.5`; 그 외 `0`.
-2. **축 2 — 전일 KRX 미시구조 점수 `microScore` (`[-2.0, +2.0]`, Toby Crabel 기준, `T-1` 이하만 참조)**:
+2. **축 2 — 전일 KRX 미시구조 점수 `microScore` (`[-2.0, +2.0]`, Toby Crabel 기준, `priorBaseBars = baseBars.slice(0, i)` 슬라이스 격리)**:
    - 수축 vs 소진: `prevRange >= 1.8 * meanRange20` → `-1.0`; 아닐 때 `NR7 || NR4 || Inside Day` → `+1.0`; 그 외 `0`.
    - 전일 종가 강도(`IBS`) & 상대 거래량(`RelVol20`): `prevIbs >= 0.65 && prevRelVol20 >= 1.0` → `+1.0`, `prevIbs <= 0.30 && prevRelVol20 >= 1.1` → `-1.0`, 그 외 `0`.
 3. **축 3 — 개장 시가 갭 점수 `gapScore` (`[-1.5, +0.5]`, `today.open`과 `prev.close`만 입력)**:
-   - `0.0% <= gapPct <= +1.0%` → `+0.5`, `gapPct > +2.0%`(과열 소진) → `-1.5`, `gapPct < -1.5%`(하락 충격) → `-1.0`, 그 외 `0`. (당일 `high/low/close/volume` 참조 `0비트`를 `TodayOpenOnlyBar` 타입으로 구조적 보장).
+   - `0.0% <= gapPct <= +1.0%` → `+0.5`, `gapPct > +2.0%`(과열 소진) → `-1.5`, `gapPct < -1.5%`(하락 충격) → `-1.0`, 그 외 `0`. (`evaluateExAnteDailySignal`에 `TodayOpenOnlyBar`와 `date < T` 과거 슬라이스 `priorBaseBars`만 전달해 타입·런타임 양쪽에서 당일 `high/low/close/volume` 참조 `0비트`를 구조적으로 보장).
 4. **4단계 레짐 매핑 및 단일 포지션 상태머신**:
    - `aggressive` (`score >= +1.5`): 동적 $K = \max(0.25, K_{\text{base}} - 0.12)$, 비중 `100%`, 목표 보유 `2거래일`(보유 중 중복 진입 금지). `Step 5`에서는 당일 진입 자산을 `122630`(`KODEX 레버리지`)으로 전환해 `122630` 자체의 전일 변동폭·당일 시가·5원 호가 올림 돌파·만기 시가 청산으로 집행(`122630` 결측 시 `069500` 대체 없이 스킵 집계).
    - `normal` (`0.0 <= score < +1.5`): $K = K_{\text{base}}$, `069500` 비중 `80%`, 보유 `1거래일`.
@@ -56,6 +56,7 @@
 
 - **공통 비용 기준**: 초기 자본 `10,000,000원` · 편도 수수료 `2 bps` · 편도 슬리피지 `5 bps` · ETF 거래세 `0 bps` · `5원` 호가 올림.
 - **시차·신선도 검증**: `SP500`(392건)·`NASDAQCOM`(392건)·`VIXCLS`(404건)·`DGS10`(389건, H.15 `T-2`)·`261240`(382봉) 모두 223거래일 전수 신선 매칭(`staleNeutralDays = 0`, 최대 달력 시차 `4~6일 <= 10일`).
+- **채택/기각 규칙 및 표본 한계 명시**: 각 단계의 채택/기각 판정(`signalJudgments`)은 과최적화 방지를 위해 사전 고정된 수익률·MDD·샤프지수 변화량 임계 규칙으로 결정되며, 날짜 합집합 정렬 페어드 부트스트랩(1,000회) 우위 확률은 보조 참고 지표다. 본 실증은 `2026년` 단일 연도 `223거래일` 표본 한계가 있으므로 다년도 외표본 교차검증과 함께 해석해야 한다.
 
 ### 4.1 `Baseline B (순수 원형: K=0.5 · 추세 필터 없음)` 위에서의 6단계 Ablation
 

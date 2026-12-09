@@ -942,7 +942,7 @@ export function makeServer(
             json(res, 400, { error: macroErr.message, code: macroErr.code });
             return;
           }
-          json(res, 400, { error: '외부 매크로 시리즈 조회 요청을 확인하세요.' });
+          json(res, 500, { error: '외부 매크로 시리즈 조회 처리 중 내부 오류가 발생했습니다.' });
         }
         return;
       }

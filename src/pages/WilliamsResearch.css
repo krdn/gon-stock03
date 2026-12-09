@@ -7,6 +7,13 @@
   max-width: 100%;
 }
 
+.wr-mode-tabpanel {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .wr-panel {
   background: #fff;
   border: 1px solid var(--line);

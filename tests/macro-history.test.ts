@@ -5,6 +5,7 @@ import { request as httpRequest } from 'node:http';
 import { makeServer } from '../server/http.ts';
 import { KisClient } from '../server/kis.ts';
 import {
+  EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD,
   FRED_FIXED_CSV_PATH,
   FRED_FIXED_ORIGIN,
   MACRO_CACHE_TTL_MS,
@@ -400,15 +401,49 @@ test('single-flight 스탬피드 차단(동시 100건 서로 다른 구간 -> �
   assert.equal(recoveredRes.series.DGS10?.ok, true);
   assert.equal(recoveredRes.series.DGS10?.cached, false);
 
-  // 3) 기본 버킷보다 과거인 extended 버킷 다수 요청 시 총 캐시 상한(<= 8) 엄수 검증
-  for (const oldFrom of ['20100101', '20080101', '20050101']) {
-    await service.query({
-      from: oldFrom,
-      to: '20120101',
+  // 3) 기본 버킷보다 과거인 extended 버킷 동시 스탬피드(서로 다른 과거 from 20건)도 단일 고정 시작일(1900-01-01)로 합류되어 시리즈당 정확히 1회만 fetch!
+  const beforeExtCounts = { ...fetchCounts };
+  const observedExtendedCosd = new Set<string>();
+  const extService = new MacroHistoryService({
+    now: () => clockMs,
+    transport: async input => {
+      const parsed = new URL(String(input));
+      const id = parsed.searchParams.get('id') as MacroSeriesId;
+      observedExtendedCosd.add(parsed.searchParams.get('cosd') ?? '');
+      fetchCounts[id] += 1;
+      await new Promise(resolve => setTimeout(resolve, 15));
+      return makeFredResponse(id, FRED_CSV_FIXTURES[id]);
+    },
+  });
+
+  const concurrentExtended = Array.from({ length: 20 }, (_, idx) => {
+    const year = 1995 + idx; // 19950101 ~ 20140101 (모두 오늘 - 3665일보다 과거 & 서로 다른 from)
+    return extService.query({
+      from: `${year}0101`,
+      to: `${year + 2}1231`,
       series: ['SP500', 'NASDAQCOM', 'VIXCLS', 'DGS10'],
     });
-  }
-  assert.ok(service.cacheSize() <= MAX_MACRO_CACHE_ENTRIES);
+  });
+  await Promise.all(concurrentExtended);
+
+  assert.equal(EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD, '19000101');
+  assert.deepEqual([...observedExtendedCosd], ['1900-01-01']);
+  assert.equal(fetchCounts.SP500 - beforeExtCounts.SP500, 1);
+  assert.equal(fetchCounts.NASDAQCOM - beforeExtCounts.NASDAQCOM, 1);
+  assert.equal(fetchCounts.VIXCLS - beforeExtCounts.VIXCLS, 1);
+  assert.equal(fetchCounts.DGS10 - beforeExtCounts.DGS10, 1);
+
+  // 순차로 더 과거의 from(19750101)을 요청해도 단일 확장 버킷 캐시(19000101)에 히트해 추가 fetch 0회!
+  const deeperPast = await extService.query({
+    from: '19750101',
+    to: '19800101',
+    series: ['SP500', 'DGS10'],
+  });
+  assert.equal(deeperPast.series.SP500?.cached, true);
+  assert.equal(deeperPast.series.DGS10?.cached, true);
+  assert.equal(fetchCounts.SP500 - beforeExtCounts.SP500, 1);
+  assert.equal(fetchCounts.DGS10 - beforeExtCounts.DGS10, 1);
+  assert.ok(extService.cacheSize() <= MAX_MACRO_CACHE_ENTRIES);
 });
 
 test('server/http.ts GET /api/data/macro-series 라우트가 기존 /api/data/* 미들웨어·보안 헤더·에러 처리 체인과 100% 일치한다', async () => {
@@ -512,5 +547,44 @@ test('server/http.ts GET /api/data/macro-series 라우트가 기존 /api/data/* 
   } finally {
     await srv2.close();
     store2.close();
+  }
+
+  // 예기치 못한 비검증 내부 예외는 HTTP 400이 아닌 일반화된 HTTP 500으로 분리 반환(URL/스택 미노출)
+  const store3 = new Store(':memory:');
+  const crashingMacroService = {
+    queryFromSearchParams: async () => {
+      throw new Error('unexpected internal crash https://fred.stlouisfed.org/secret');
+    },
+    close: () => {},
+  } as unknown as MacroHistoryService;
+  const server3 = makeServer(
+    store3,
+    kis,
+    [0],
+    undefined,
+    { now: () => fixedNowMs },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    crashingMacroService,
+  );
+  server3.listen(0, '127.0.0.1');
+  await once(server3, 'listening');
+  const addr3 = server3.address();
+  if (!addr3 || typeof addr3 === 'string') throw new Error('port missing');
+  try {
+    const res500 = await fetch(
+      `http://127.0.0.1:${addr3.port}/api/data/macro-series?from=20260101&to=20261130`,
+    );
+    assert.equal(res500.status, 500);
+    const errText = await res500.text();
+    assert.ok(!errText.includes('fred.stlouisfed.org'));
+    assert.ok(!errText.includes('unexpected internal crash'));
+  } finally {
+    server3.closeAllConnections();
+    server3.close();
+    await once(server3, 'close');
+    store3.close();
   }
 });
