@@ -14,7 +14,7 @@ import {
 } from '../shared/morning.ts';
 import { researchDecision } from './morning-replay.ts';
 import { isKstWeekend } from '../shared/trading-policy.ts';
-import { closeMorning, morningCloseWarning } from './morning-close.ts';
+import { closeMorning, morningCloseWarning, resolveMorningCloseTime } from './morning-close.ts';
 import { applyExposure } from './morning-exposure.ts';
 import { MorningScan } from './morning-scan.ts';
 import { buildMorning, seoulDay } from './morning.ts';
@@ -225,10 +225,10 @@ const STATIC_MIME_TYPES: Readonly<Record<string, string>> = {
 /**
  * 정적 파일 응답용 `Content-Security-Policy` 헤더를 생성한다.
  * - 기본 SPA 및 정적 자산은 `script-src 'self'`만 허용한다(`'unsafe-inline'`·`'unsafe-eval'` 금지).
- * - 단일 오프라인 뷰어 `/project-map.html`은 브라우저로 서빙되는 바이트 원문 그대로(별도 CRLF/개행 변형 없이)
- *   정적 인라인 `<script>` 블록의 SHA-256 해시를 계산해 선택적으로 허용한다.
+ * - 단일 오프라인 뷰어 `/project-map.html`은 WHATWG HTML 입력 스트림 개행 정규화(`\r\n`·`\r` → `\n`)를
+ *   동일하게 적용한 정적 인라인 `<script>` 블록의 SHA-256 해시를 계산해 CRLF/LF 환경 차이에 따른 해시 불일치를 방지한다.
  */
-function buildStaticCspHeader(path: string, bytes: Buffer): string {
+export function buildStaticCspHeader(path: string, bytes: Buffer): string {
   if (path !== '/project-map.html') return STATIC_CSP_HEADER;
   const html = bytes.toString('utf8');
   const scriptHashes: string[] = [];
@@ -237,7 +237,8 @@ function buildStaticCspHeader(path: string, bytes: Buffer): string {
     const attrs = match[1] ?? '';
     const scriptBody = match[2] ?? '';
     if (/\bsrc\s*=/i.test(attrs) || scriptBody.length === 0) continue;
-    const digest = createHash('sha256').update(scriptBody, 'utf8').digest('base64');
+    const normalizedScriptBody = scriptBody.replace(/\r\n?/g, '\n');
+    const digest = createHash('sha256').update(normalizedScriptBody, 'utf8').digest('base64');
     scriptHashes.push(`'sha256-${digest}'`);
   }
   if (scriptHashes.length === 0) return STATIC_CSP_HEADER;
@@ -575,11 +576,12 @@ export function makeServer(
     if (prior?.approvedAt) throw new Error('이미 승인한 오늘 계획입니다.');
     generating = true;
     try {
-      const cutoff = Math.min(morningNow(), opening);
+      const observedNow = morningNow();
+      const cutoff = Math.min(observedNow, opening);
       const [{ news, gaps }, indicators] = await Promise.all([
-        collectNews(cutoff),
-        morningNow() <= opening
-          ? collectIndicators(morningNow())
+        collectNews(cutoff, undefined, undefined, observedNow),
+        observedNow <= opening
+          ? collectIndicators(observedNow)
           : Promise.resolve([]),
       ]);
       const connection =
@@ -731,7 +733,7 @@ export function makeServer(
     try {
       if (!hosts.has(req.headers.host ?? '') || (req.headers.origin && !origins.has(req.headers.origin)) || req.headers['sec-fetch-site'] === 'cross-site') { json(res, 403, { error: '로컬 워크스페이스에서만 접근할 수 있습니다.' }); return; }
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-    if ((path === '/api' || path.startsWith('/api/')) && !res.hasHeader('Content-Security-Policy')) {
+    if (path === '/api' || path.startsWith('/api/')) {
       res.setHeader('Content-Security-Policy', API_CSP_HEADER);
     }
     let eventRequestId: string | undefined;
@@ -1049,7 +1051,7 @@ export function makeServer(
           const { id } = idInput.parse(input),
             day = seoulDay(morningNow());
           const report = store.morning(account(), day),
-            close = realtime.morningCloseTime(day);
+            close = resolveMorningCloseTime(day, realtime.morningCloseTime(day), market.noticeFor(day));
           if (!report || report.id !== id || !close || approval || contract)
             throw new Error('당일 계획과 공식 거래시간을 확인하세요.');
           if (store.morningClose(id)?.hold == null) store.saveMorningClose(id, await closeMorning(report, kis, close, store.morningOrders(account(), day), morningNow));

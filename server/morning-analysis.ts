@@ -98,7 +98,9 @@ export function verifiedAnalysis(
 
 async function article(item: MorningItem): Promise<PublicDocument> {
   const response = await fetch(item.url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
-  if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/html'))
+  const contentType = response.headers.get('content-type') ?? '';
+  const mediaType = contentType.split(';')[0].trim().toLowerCase();
+  if (!response.ok || !response.body || mediaType !== 'text/html')
     throw new Error('원문 수집 실패');
   const chunks: Uint8Array[] = [];
   let bytes = 0;

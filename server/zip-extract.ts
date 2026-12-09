@@ -1,6 +1,7 @@
 import { crc32, inflateRawSync } from 'node:zlib';
 
 const EOCD_SIGNATURE = 0x06054b50;
+const EOCD64_SIGNATURE = 0x06064b50;
 const EOCD64_LOCATOR_SIGNATURE = 0x07064b50;
 const CD_HEADER_SIGNATURE = 0x02014b50;
 const LFH_SIGNATURE = 0x04034b50;
@@ -204,18 +205,28 @@ function checkCompressionRatio(
   }
 }
 
+function hasDisguisedZip64Signature(archive: Buffer, start: number, end: number): boolean {
+  if (start + 4 > end) return false;
+  const sig = archive.readUInt32LE(start);
+  return sig === EOCD64_SIGNATURE || sig === EOCD64_LOCATOR_SIGNATURE;
+}
+
 function verifyDataDescriptor(
   archive: Buffer,
   dataEnd: number,
   cdOffset: number,
   entry: CentralDirectoryEntry,
-): void {
-  if (dataEnd + 16 <= cdOffset && archive.readUInt32LE(dataEnd) === DATA_DESCRIPTOR_SIGNATURE) {
+  preferredEnd?: number,
+): number {
+  const canTrySigned =
+    dataEnd + 16 <= cdOffset &&
+    (preferredEnd === undefined || preferredEnd < dataEnd + 12 || preferredEnd >= dataEnd + 16);
+  if (canTrySigned && archive.readUInt32LE(dataEnd) === DATA_DESCRIPTOR_SIGNATURE) {
     const ddCrc = archive.readUInt32LE(dataEnd + 4);
     const ddComp = archive.readUInt32LE(dataEnd + 8);
     const ddUncomp = archive.readUInt32LE(dataEnd + 12);
     if (ddCrc === entry.crc32 && ddComp === entry.compressedSize && ddUncomp === entry.uncompressedSize) {
-      return;
+      return dataEnd + 16;
     }
   }
   if (dataEnd + 12 <= cdOffset) {
@@ -223,10 +234,94 @@ function verifyDataDescriptor(
     const ddComp = archive.readUInt32LE(dataEnd + 4);
     const ddUncomp = archive.readUInt32LE(dataEnd + 8);
     if (ddCrc === entry.crc32 && ddComp === entry.compressedSize && ddUncomp === entry.uncompressedSize) {
-      return;
+      return dataEnd + 12;
     }
   }
   throw new ZipExtractError('HEADER_MISMATCH', 'ZIP data descriptor 값이 Central Directory와 일치하지 않거나 잘려 있습니다.');
+}
+
+function verifyLocalEntryRecord(
+  archive: Buffer,
+  entry: CentralDirectoryEntry,
+  cdOffset: number,
+  preferredNextOffset: number,
+  hasFollowingEntry: boolean,
+): { dataOffset: number; dataEnd: number; recordEnd: number } {
+  const lfhOffset = entry.localHeaderOffset;
+  if (lfhOffset + LFH_FIXED_BYTES > cdOffset) {
+    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP Local File Header 위치가 손상되었습니다.');
+  }
+  if (archive.readUInt32LE(lfhOffset) !== LFH_SIGNATURE) {
+    throw new ZipExtractError('HEADER_MISMATCH', 'ZIP Local File Header 시그니처가 일치하지 않습니다.');
+  }
+
+  const lfhFlags = archive.readUInt16LE(lfhOffset + 6);
+  const lfhMethod = archive.readUInt16LE(lfhOffset + 8);
+  const lfhCrc32 = archive.readUInt32LE(lfhOffset + 14);
+  const lfhCompSize = archive.readUInt32LE(lfhOffset + 18);
+  const lfhUncompSize = archive.readUInt32LE(lfhOffset + 22);
+  const lfhNameLen = archive.readUInt16LE(lfhOffset + 26);
+  const lfhExtraLen = archive.readUInt16LE(lfhOffset + 28);
+
+  if ((lfhFlags & FLAG_ANY_ENCRYPTION) !== 0) {
+    throw new ZipExtractError('ENCRYPTED_ENTRY', 'Local File Header에 암호화 플래그가 설정되어 있습니다.');
+  }
+  if (lfhMethod !== entry.compressionMethod) {
+    throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 압축 방식이 다릅니다.');
+  }
+
+  const lfhNameStart = lfhOffset + LFH_FIXED_BYTES;
+  const lfhExtraStart = lfhNameStart + lfhNameLen;
+  const dataOffset = lfhExtraStart + lfhExtraLen;
+  if (dataOffset > cdOffset) {
+    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP Local File Header가 Central Directory 영역을 침범합니다.');
+  }
+
+  const lfhNameBytes = archive.subarray(lfhNameStart, lfhNameStart + lfhNameLen);
+  if (Buffer.compare(lfhNameBytes, entry.nameBytes) !== 0) {
+    throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 엔트리 이름이 다릅니다.');
+  }
+  if (lfhExtraLen > 0) {
+    inspectExtraFields(archive.subarray(lfhExtraStart, dataOffset));
+  }
+
+  const cdHasDescriptor = (entry.generalPurposeBitFlag & FLAG_DATA_DESCRIPTOR) !== 0;
+  const lfhHasDescriptor = (lfhFlags & FLAG_DATA_DESCRIPTOR) !== 0;
+  if (cdHasDescriptor !== lfhHasDescriptor) {
+    throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 data descriptor 플래그가 다릅니다.');
+  }
+
+  if (!cdHasDescriptor) {
+    if (
+      lfhCrc32 !== entry.crc32 ||
+      lfhCompSize !== entry.compressedSize ||
+      lfhUncompSize !== entry.uncompressedSize
+    ) {
+      throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 크기 또는 CRC-32가 다릅니다.');
+    }
+  } else {
+    if (
+      (lfhCrc32 !== 0 && lfhCrc32 !== entry.crc32) ||
+      (lfhCompSize !== 0 && lfhCompSize !== entry.compressedSize) ||
+      (lfhUncompSize !== 0 && lfhUncompSize !== entry.uncompressedSize)
+    ) {
+      throw new ZipExtractError('HEADER_MISMATCH', 'data descriptor 엔트리의 Local File Header 메타데이터가 모순됩니다.');
+    }
+  }
+
+  const dataEnd = dataOffset + entry.compressedSize;
+  if (dataEnd > cdOffset) {
+    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP 압축 데이터가 잘려 있거나 Central Directory를 침범합니다.');
+  }
+  const minRecordEnd = cdHasDescriptor ? dataEnd + 12 : dataEnd;
+  if (hasFollowingEntry && minRecordEnd > preferredNextOffset) {
+    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP 엔트리 바이트 범위가 서로 겹칩니다.');
+  }
+  const recordEnd = cdHasDescriptor
+    ? verifyDataDescriptor(archive, dataEnd, cdOffset, entry, preferredNextOffset)
+    : dataEnd;
+
+  return { dataOffset, dataEnd, recordEnd };
 }
 
 /**
@@ -317,15 +412,23 @@ export function extractZipEntry(
       `ZIP 엔트리 수(${totalEntries})가 상한(${maxEntries})을 초과했습니다.`,
     );
   }
-  if (cdOffset + cdSize > eocdOffset || cdSize < totalEntries * CD_HEADER_FIXED_BYTES) {
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > eocdOffset || cdSize < totalEntries * CD_HEADER_FIXED_BYTES) {
     throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP Central Directory 범위가 손상되었습니다.');
+  }
+  if (cdEnd < eocdOffset) {
+    if (hasDisguisedZip64Signature(archive, cdEnd, eocdOffset)) {
+      throw new ZipExtractError('ZIP64_UNSUPPORTED', 'Zip64 아카이브는 지원하지 않습니다.');
+    }
+    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP Central Directory 끝과 EOCD 사이에 미해석 바이트가 존재합니다.');
   }
 
   const seenNames = new Set<string>();
+  const seenLocalHeaderOffsets = new Set<number>();
+  const cdEntries: CentralDirectoryEntry[] = [];
   let targetEntry: CentralDirectoryEntry | null = null;
   let totalDeclaredUncompressed = 0;
   let cursor = cdOffset;
-  const cdEnd = cdOffset + cdSize;
 
   for (let i = 0; i < totalEntries; i++) {
     if (cursor + CD_HEADER_FIXED_BYTES > cdEnd) {
@@ -409,6 +512,14 @@ export function extractZipEntry(
     }
     seenNames.add(name);
 
+    if (seenLocalHeaderOffsets.has(localHeaderOffset)) {
+      throw new ZipExtractError(
+        'INVALID_ARCHIVE',
+        '중복(에일리어싱)된 ZIP Local File Header 오프셋이 감지되었습니다.',
+      );
+    }
+    seenLocalHeaderOffsets.add(localHeaderOffset);
+
     const extraStart = nameStart + fileNameLength;
     if (extraFieldLength > 0) {
       inspectExtraFields(archive.subarray(extraStart, extraStart + extraFieldLength));
@@ -432,18 +543,20 @@ export function extractZipEntry(
     }
     checkCompressionRatio(compressedSize, uncompressedSize, maxCompressionRatio, minRatioCheckBytes);
 
+    const cdEntry: CentralDirectoryEntry = {
+      name,
+      nameBytes,
+      generalPurposeBitFlag,
+      compressionMethod,
+      crc32: entryCrc32,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      isDirectory: name.endsWith('/'),
+    };
+    cdEntries.push(cdEntry);
     if (name === targetEntryName) {
-      targetEntry = {
-        name,
-        nameBytes,
-        generalPurposeBitFlag,
-        compressionMethod,
-        crc32: entryCrc32,
-        compressedSize,
-        uncompressedSize,
-        localHeaderOffset,
-        isDirectory: name.endsWith('/'),
-      };
+      targetEntry = cdEntry;
     }
 
     cursor = recordEnd;
@@ -453,82 +566,58 @@ export function extractZipEntry(
     throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP Central Directory 끝에 미해석 바이트가 남아 있습니다.');
   }
 
+  // 전 엔트리 바이트 레이아웃 연속성 및 Local File Header ↔ Central Directory 교차 검증
+  // (SFX 선두 접두 바이트, 엔트리 범위 겹침, LFH 에일리어싱, 엔트리 간/CD 앞 미해석 공백 및 위장 Zip64 차단)
+  const sortedEntries = [...cdEntries].sort((a, b) => a.localHeaderOffset - b.localHeaderOffset);
+  if (sortedEntries[0].localHeaderOffset !== 0) {
+    if (hasDisguisedZip64Signature(archive, 0, sortedEntries[0].localHeaderOffset)) {
+      throw new ZipExtractError('ZIP64_UNSUPPORTED', 'Zip64 레코드는 지원하지 않습니다.');
+    }
+    throw new ZipExtractError(
+      'INVALID_ARCHIVE',
+      'ZIP 아카이브 선두에 비허용 접두(SFX/쓰레기) 바이트가 존재합니다.',
+    );
+  }
+
+  let expectedOffset = 0;
+  let targetDataOffset = 0;
+  let targetDataEnd = 0;
+  for (let idx = 0; idx < sortedEntries.length; idx++) {
+    const entry = sortedEntries[idx];
+    if (entry.localHeaderOffset < expectedOffset) {
+      throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP 엔트리 바이트 범위가 서로 겹칩니다.');
+    }
+    if (entry.localHeaderOffset > expectedOffset) {
+      if (hasDisguisedZip64Signature(archive, expectedOffset, entry.localHeaderOffset)) {
+        throw new ZipExtractError('ZIP64_UNSUPPORTED', 'Zip64 레코드는 지원하지 않습니다.');
+      }
+      throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP 엔트리 사이에 미해석 공백 바이트가 존재합니다.');
+    }
+    const hasFollowingEntry = idx + 1 < sortedEntries.length;
+    const nextUpper = hasFollowingEntry ? sortedEntries[idx + 1].localHeaderOffset : cdOffset;
+    const verified = verifyLocalEntryRecord(archive, entry, cdOffset, nextUpper, hasFollowingEntry);
+    expectedOffset = verified.recordEnd;
+    if (entry === targetEntry) {
+      targetDataOffset = verified.dataOffset;
+      targetDataEnd = verified.dataEnd;
+    }
+  }
+
+  if (expectedOffset < cdOffset) {
+    if (hasDisguisedZip64Signature(archive, expectedOffset, cdOffset)) {
+      throw new ZipExtractError('ZIP64_UNSUPPORTED', 'Zip64 레코드는 지원하지 않습니다.');
+    }
+    throw new ZipExtractError(
+      'INVALID_ARCHIVE',
+      '마지막 ZIP 엔트리와 Central Directory 사이에 미해석 공백 바이트가 존재합니다.',
+    );
+  }
+
   if (!targetEntry || targetEntry.isDirectory) {
     throw new ZipExtractError('ENTRY_NOT_FOUND', `ZIP 아카이브에서 대상 엔트리(${targetEntryName})를 찾지 못했습니다.`);
   }
 
-  // Local File Header(LFH)와 Central Directory 양쪽 교차 검증
-  const lfhOffset = targetEntry.localHeaderOffset;
-  if (lfhOffset + LFH_FIXED_BYTES > cdOffset) {
-    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP Local File Header 위치가 손상되었습니다.');
-  }
-  if (archive.readUInt32LE(lfhOffset) !== LFH_SIGNATURE) {
-    throw new ZipExtractError('HEADER_MISMATCH', 'ZIP Local File Header 시그니처가 일치하지 않습니다.');
-  }
-
-  const lfhFlags = archive.readUInt16LE(lfhOffset + 6);
-  const lfhMethod = archive.readUInt16LE(lfhOffset + 8);
-  const lfhCrc32 = archive.readUInt32LE(lfhOffset + 14);
-  const lfhCompSize = archive.readUInt32LE(lfhOffset + 18);
-  const lfhUncompSize = archive.readUInt32LE(lfhOffset + 22);
-  const lfhNameLen = archive.readUInt16LE(lfhOffset + 26);
-  const lfhExtraLen = archive.readUInt16LE(lfhOffset + 28);
-
-  if ((lfhFlags & FLAG_ANY_ENCRYPTION) !== 0) {
-    throw new ZipExtractError('ENCRYPTED_ENTRY', 'Local File Header에 암호화 플래그가 설정되어 있습니다.');
-  }
-  if (lfhMethod !== targetEntry.compressionMethod) {
-    throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 압축 방식이 다릅니다.');
-  }
-
-  const lfhNameStart = lfhOffset + LFH_FIXED_BYTES;
-  const lfhExtraStart = lfhNameStart + lfhNameLen;
-  const dataOffset = lfhExtraStart + lfhExtraLen;
-  if (dataOffset > cdOffset) {
-    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP Local File Header가 Central Directory 영역을 침범합니다.');
-  }
-
-  const lfhNameBytes = archive.subarray(lfhNameStart, lfhNameStart + lfhNameLen);
-  if (Buffer.compare(lfhNameBytes, targetEntry.nameBytes) !== 0) {
-    throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 엔트리 이름이 다릅니다.');
-  }
-  if (lfhExtraLen > 0) {
-    inspectExtraFields(archive.subarray(lfhExtraStart, dataOffset));
-  }
-
-  const cdHasDescriptor = (targetEntry.generalPurposeBitFlag & FLAG_DATA_DESCRIPTOR) !== 0;
-  const lfhHasDescriptor = (lfhFlags & FLAG_DATA_DESCRIPTOR) !== 0;
-  if (cdHasDescriptor !== lfhHasDescriptor) {
-    throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 data descriptor 플래그가 다릅니다.');
-  }
-
-  if (!cdHasDescriptor) {
-    if (
-      lfhCrc32 !== targetEntry.crc32 ||
-      lfhCompSize !== targetEntry.compressedSize ||
-      lfhUncompSize !== targetEntry.uncompressedSize
-    ) {
-      throw new ZipExtractError('HEADER_MISMATCH', 'Local File Header와 Central Directory의 크기 또는 CRC-32가 다릅니다.');
-    }
-  } else {
-    if (
-      (lfhCrc32 !== 0 && lfhCrc32 !== targetEntry.crc32) ||
-      (lfhCompSize !== 0 && lfhCompSize !== targetEntry.compressedSize) ||
-      (lfhUncompSize !== 0 && lfhUncompSize !== targetEntry.uncompressedSize)
-    ) {
-      throw new ZipExtractError('HEADER_MISMATCH', 'data descriptor 엔트리의 Local File Header 메타데이터가 모순됩니다.');
-    }
-  }
-
-  const dataEnd = dataOffset + targetEntry.compressedSize;
-  if (dataEnd > cdOffset) {
-    throw new ZipExtractError('INVALID_ARCHIVE', 'ZIP 압축 데이터가 잘려 있거나 Central Directory를 침범합니다.');
-  }
-  if (cdHasDescriptor) {
-    verifyDataDescriptor(archive, dataEnd, cdOffset, targetEntry);
-  }
-
-  const compressed = archive.subarray(dataOffset, dataEnd);
+  const compressed = archive.subarray(targetDataOffset, targetDataEnd);
   let output: Buffer;
   if (targetEntry.compressionMethod === METHOD_STORED) {
     output = Buffer.from(compressed);

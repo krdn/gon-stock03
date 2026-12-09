@@ -250,12 +250,12 @@ test('엔비디아 복수 공식 호스트는 단일 기관 슬롯(nvidia.com)�
   });
 });
 
-test('삼성전자 뉴스룸 당일 오전 기사의 +0000/GMT/UTC 오표기를 KST로 보정하고 원시 시각 보존 및 과도한 미래·타 피드 차단을 유지한다', async () => {
+test('삼성전자 뉴스룸 KST-as-UTC 피드는 피드 전체 UTC 표기 항목에 일관 -9h 보정을 적용하고 정상 UTC 전환 피드는 오보정이 0건이다', async () => {
   // 2026-12-08 08:55:00 KST (= 2026-12-07T23:55:00.000Z)
   const cutoffMorning = Date.parse('2026-12-08T08:55:00+09:00');
   const samsungXml = rss(
     [
-      // 당일 08:00 KST 기사를 +0000으로 오표기 (실제 17:00 KST처럼 보이지만 -9h 보정 시 08:00 KST <= 08:55 KST)
+      // 당일 08:00 KST 기사를 +0000으로 오표기 (-9h 보정 시 08:00 KST <= 08:55 KST)
       rssItem('삼성 당일 오전 +0000 오표기', 'https://news.samsung.com/kr/morning-plus0000', 'Tue, 08 Dec 2026 08:00:00 +0000'),
       // GMT 표기 오표기
       rssItem('삼성 당일 오전 GMT 오표기', 'https://news.samsung.com/kr/morning-gmt', 'Tue, 08 Dec 2026 08:30:00 GMT'),
@@ -265,8 +265,8 @@ test('삼성전자 뉴스룸 당일 오전 기사의 +0000/GMT/UTC 오표기를 
       rssItem('삼성 cutoff 1초 초과 미래', 'https://news.samsung.com/kr/future-1s', 'Tue, 08 Dec 2026 08:55:01 +0000'),
       // 내일 기사 -> 차단
       rssItem('삼성 내일 기사', 'https://news.samsung.com/kr/future-tomorrow', 'Wed, 09 Dec 2026 08:00:00 +0000'),
-      // 이미 정상 UTC로 과거 시각 발행(전일 23:00 +0000 = 당일 08:00 KST <= cutoff) -> 보정 없이 원시 유지
-      rssItem('삼성 정상 UTC 과거', 'https://news.samsung.com/kr/normal-utc', 'Mon, 07 Dec 2026 23:00:00 +0000'),
+      // 같은 KST-as-UTC 피드 내 전일 심야 기사(23:00 KST 오표기) -> 피드 단위 일관 -9h 보정으로 정렬 역전 방지
+      rssItem('삼성 전일 심야 KST-as-UTC', 'https://news.samsung.com/kr/prev-night-kst', 'Mon, 07 Dec 2026 23:00:00 +0000'),
     ].join(''),
   );
   // 타 피드(한국은행)에 동일한 +0000 미래 시각이 주어져도 절대 보정되지 않고 차단되어야 한다.
@@ -298,12 +298,26 @@ test('삼성전자 뉴스룸 당일 오전 기사의 +0000/GMT/UTC 오표기를 
   assert.equal(boundary.publishedAt, '2026-12-07T23:55:00.000Z');
   assert.equal(boundary.rawPublishedAt, '2026-12-08T08:55:00.000Z');
 
-  const normalUtc = byUrl.get('https://news.samsung.com/kr/normal-utc')!;
-  assert.equal(normalUtc.publishedAt, '2026-12-07T23:00:00.000Z');
-  assert.equal(normalUtc.rawPublishedAt, undefined);
+  const prevNight = byUrl.get('https://news.samsung.com/kr/prev-night-kst')!;
+  assert.equal(prevNight.publishedAt, '2026-12-07T14:00:00.000Z');
+  assert.equal(prevNight.rawPublishedAt, '2026-12-07T23:00:00.000Z');
+  assert.ok(plus0000.publishedAt > prevNight.publishedAt);
 
   assert.equal(byUrl.has('https://news.samsung.com/kr/future-1s'), false);
   assert.equal(byUrl.has('https://news.samsung.com/kr/future-tomorrow'), false);
+
+  // 정상 UTC로 전환된 피드(미래 오표기 항목 없음)는 오보정 0건으로 원시 UTC 시각을 그대로 유지한다.
+  const convertedUtcXml = rss(
+    rssItem('삼성 정상 UTC 전환 기사', 'https://news.samsung.com/kr/normal-utc', 'Mon, 07 Dec 2026 23:00:00 +0000'),
+  );
+  const { news: convertedNews } = await collectNews(
+    cutoffMorning,
+    mockFeedTransport({ [SAMSUNG_FEED]: convertedUtcXml }),
+    '',
+  );
+  assert.equal(convertedNews.length, 1);
+  assert.equal(convertedNews[0]!.publishedAt, '2026-12-07T23:00:00.000Z');
+  assert.equal(convertedNews[0]!.rawPublishedAt, undefined);
 });
 
 test('삼성전자 뉴스룸이 향후 정상 +0900으로 발행하면 보정이 적용되지 않고 +0900 미래 기사는 엄격 차단된다', async () => {
