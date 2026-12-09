@@ -17,6 +17,7 @@ import {
   interpolateSpot1x2xWeights,
   krxStockTickStep,
   runPortfolioSimulation,
+  type MorningExecutionPlan,
   type MultiAssetStrategyDefinition,
 } from '../shared/research/alpha-2024-2026-engine.ts';
 import {
@@ -28,6 +29,7 @@ import {
   type LoadedFrozenResearchDataset,
 } from '../shared/research/alpha-2024-2026-strategies.ts';
 import {
+  DEFAULT_REALISTIC_COST_CONFIG,
   runExpandingWalkForwardOos,
   runPerturbationPlateauTest,
 } from '../shared/research/alpha-2024-2026-validation.ts';
@@ -997,4 +999,356 @@ test('Stage 3 흡수합병·상장폐지 종목(lastBarDate < evalDate) 중도 �
   assert.equal(sim.cashFloorViolations, 0);
   // 최종 시점에 미청산 유령 포지션 0건 (marketValueWon === 0)
   assert.equal(sim.equityCurve.at(-1)?.marketValueWon, 0);
+});
+
+test('Stage 5 동일일 이중 매도 및 중복 주문 1.0% ADV 우회 원천 차단 + (date, code) 일간 합산 용량 감사 검증', () => {
+  // 0~60일(61봉): 거래대금 100억(1% ADV = 1억 원) -> 61일 아침 9,000만 원 매수 성공
+  // 62~82일(21봉): 거래대금이 30억 원으로 축소(20일 중앙값 ADV = 30억 -> 일간 1.0% 한도 = 3,000만 원)
+  // 83일: explicitExitAtOpenCodes + openTargetWeights:{} 동시 전량 청산 요청, 84일에도 openTargetWeights:{} 리밸런싱 재요청!
+  // 과거 버그에서는 pendingFullExitCodes와 openTargetWeights 매도 루프가 같은 날 중복 실행되어 하루 6,000만 원(2.0% ADV) 체결되었으나,
+  // 수리 후에는 매 거래일 (date, code) 합산 체결액이 정확히 <= 3,000만 원(<= 1.0% ADV)으로 강제되고 잔량이 83 -> 84 -> 85일 3거래일에 걸쳐 순차 청산되어야 한다.
+  const dates: string[] = [];
+  const bars: ResearchDailyBar[] = [];
+  for (let i = 0; i < 87; i++) {
+    const month = String(Math.floor(i / 25) + 1).padStart(2, '0');
+    const day = String((i % 25) + 1).padStart(2, '0');
+    const d = `2024${month}${day}`;
+    dates.push(d);
+    const tv = i <= 61 ? 10_000_000_000 : 3_000_000_000;
+    bars.push({
+      date: d,
+      open: 10000,
+      high: 10200,
+      low: 9900,
+      close: 10000,
+      volume: Math.floor(tv / 10000),
+      tradingValue: tv,
+    });
+  }
+
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['069500', makeSyntheticSeries('069500', bars)],
+  ]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+
+  const doubleSellProbe: MultiAssetStrategyDefinition = {
+    id: 'double_sell_adv_probe',
+    label: '동일일 이중 매도 차단 검증',
+    axis: 'axis2_momentum',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx): MorningExecutionPlan => {
+      if (ctx.dayIndex === 61) {
+        return { openTargetWeights: { '069500': 0.9 } };
+      }
+      if (ctx.dayIndex === 83 || ctx.dayIndex === 84) {
+        // pendingFullExitCodes 잔량 이월 상태에서 리밸런싱 전량 매도(openTargetWeights: {})와 명시적 시가 청산이 동시에 겹치는 최악 조건
+        return {
+          openTargetWeights: {},
+          explicitExitAtOpenCodes: ['069500'],
+        };
+      }
+      return { openTargetWeights: null };
+    },
+  };
+
+  const simCapped = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['069500'],
+    macro: emptyMacro,
+    strategy: doubleSellProbe,
+    evalFrom: dates[61],
+    evalTo: dates[86],
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 0,
+      slippageBps: 0,
+      adverseEtfTickRounding: false,
+      taxMode: 'pretax',
+      enforceAdvCapacityCap: true,
+      maxOrderPctOf20dMedianAdv: 1.0,
+      minEntry60dMedianAdvWon: 2_000_000_000,
+    },
+    liquidateAtEnd: false,
+  });
+
+  const sells = simCapped.trades.filter((t) => t.side === 'sell');
+  assert.equal(sells.length, 3, '9,000만 원 포지션이 하루 3,000만 원씩 3거래일(83, 84, 85일)에 걸쳐 분할 청산되어야 함');
+  for (const s of sells) {
+    assert.ok(s.grossNotionalWon <= 30_000_000, `매도 체결액 초과: ${s.date} ${s.grossNotionalWon}`);
+  }
+  assert.equal(simCapped.capacityAudit.exceeds1PctExAnte20dAdvCount, 0);
+  assert.ok(simCapped.capacityAudit.maxExAnte20dAdvPct <= 1.0 + 1e-9);
+  assert.equal(simCapped.equityCurve.at(-1)?.marketValueWon, 0, '85일차에 잔량 0원 완전 청산');
+
+  // 추가로 시가 매수(0.6% ADV) + 장중 돌파 매수(0.6% ADV 요청)가 동일일·동일종목에 발생했을 때:
+  // 1) enforceAdvCapacityCap=true 이면 장중 체결이 잔여 0.4% ADV로 차감 캡되어 일간 합산 <= 1.0% ADV(위반 0건)이고,
+  // 2) enforceAdvCapacityCap=false 이면 개별 체결은 각 0.6%(<=1%)라도 buildCapacityAudit이 (date, code) 일간 합산 1.2% 위반(1건)을 정확히 적발해야 한다!
+  const sameDaySplitBuys: MultiAssetStrategyDefinition = {
+    id: 'same_day_split_buys',
+    label: '동일일 시가+장중 분할 매수 합산 검증',
+    axis: 'axis1_breakout',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx) => {
+      if (ctx.dayIndex === 83) {
+        // 20d ADV = 30억 (1% = 3,000만). 시가 1,800만(0.6%) + 남은 현금 중 장중 슬롯 1,800만(~0.6%) 요청
+        return {
+          openTargetWeights: { '069500': 0.18 },
+          intradayBreakoutSlots: [
+            { code: '069500', k: 0.2, slotCashFraction: 0.22 },
+          ],
+        };
+      }
+      return { openTargetWeights: null };
+    },
+  };
+
+  const splitCapped = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['069500'],
+    macro: emptyMacro,
+    strategy: sameDaySplitBuys,
+    evalFrom: dates[83],
+    evalTo: dates[85],
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 0,
+      slippageBps: 0,
+      adverseEtfTickRounding: false,
+      taxMode: 'pretax',
+      enforceAdvCapacityCap: true,
+      maxOrderPctOf20dMedianAdv: 1.0,
+      minEntry60dMedianAdvWon: 2_000_000_000,
+    },
+    liquidateAtEnd: false,
+  });
+  const day83CappedSum = splitCapped.trades
+    .filter((t) => t.date === dates[83] && t.code === '069500')
+    .reduce((acc, t) => acc + t.grossNotionalWon, 0);
+  assert.ok(day83CappedSum <= 30_000_000);
+  assert.equal(splitCapped.capacityAudit.exceeds1PctExAnte20dAdvCount, 0);
+
+  const splitUncapped = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['069500'],
+    macro: emptyMacro,
+    strategy: sameDaySplitBuys,
+    evalFrom: dates[83],
+    evalTo: dates[85],
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 0,
+      slippageBps: 0,
+      adverseEtfTickRounding: false,
+      taxMode: 'pretax',
+      enforceAdvCapacityCap: false,
+    },
+    liquidateAtEnd: false,
+  });
+  assert.equal(
+    splitUncapped.capacityAudit.exceeds1PctExAnte20dAdvCount,
+    1,
+    '개별 체결이 각 0.6% ADV라도 동일일·동일종목 합산 1.2% ADV 초과를 buildCapacityAudit이 적발해야 함',
+  );
+});
+
+test('Stage 5 ETF 클러스터 키 9쌍 표준 통일 및 292560 일본엔선물 통화 클러스터(FX_JPY_1X) 분리 검증', () => {
+  // 1) 미국 반도체: 381180 (Stage 1) === 390390 (마스터 자동)
+  assert.equal(
+    classifyKrxEtfFromMaster('381180', 'TIGER 미국필라델피아반도체나스닥').duplicateBenchmarkGroup,
+    'SECTOR_US_SEMI',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('390390', 'KODEX 미국반도체').duplicateBenchmarkGroup,
+    'SECTOR_US_SEMI',
+  );
+
+  // 2) 국내 국고채 10년: 148070 === 365780
+  assert.equal(
+    classifyKrxEtfFromMaster('148070', 'KIWOOM 국고채10년').duplicateBenchmarkGroup,
+    'KR_BOND10Y_1X',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('365780', 'ACE 국고채10년').duplicateBenchmarkGroup,
+    'KR_BOND10Y_1X',
+  );
+
+  // 3) 미국채 10년: 305080 === 마스터 자동 미국채10년
+  assert.equal(
+    classifyKrxEtfFromMaster('305080', 'TIGER 미국채10년선물').duplicateBenchmarkGroup,
+    'US_BOND10Y_1X',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('308620', 'KODEX 미국채10년선물').duplicateBenchmarkGroup,
+    'US_BOND10Y_1X',
+  );
+
+  // 4) 국내 고배당: 161510 === 279530
+  assert.equal(
+    classifyKrxEtfFromMaster('161510', 'PLUS 고배당주').duplicateBenchmarkGroup,
+    'SECTOR_KR_DIVIDEND',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('279530', 'KODEX 고배당주').duplicateBenchmarkGroup,
+    'SECTOR_KR_DIVIDEND',
+  );
+
+  // 5) 국내 반도체/IT: 266370 (KODEX IT) === 091160 (KODEX 반도체) === 139260 (TIGER 200 IT)
+  assert.equal(
+    classifyKrxEtfFromMaster('266370', 'KODEX IT').duplicateBenchmarkGroup,
+    'SECTOR_KR_SEMI',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('091160', 'KODEX 반도체').duplicateBenchmarkGroup,
+    'SECTOR_KR_SEMI',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('139260', 'TIGER 200 IT').duplicateBenchmarkGroup,
+    'SECTOR_KR_SEMI',
+  );
+
+  // 6) 국내 중공업/조선: 139230 === 마스터 조선/중공업
+  assert.equal(
+    classifyKrxEtfFromMaster('139230', 'TIGER 200 중공업').duplicateBenchmarkGroup,
+    'SECTOR_KR_HEAVY_SHIP',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('300640', 'HANARO Fn조선해운').duplicateBenchmarkGroup,
+    'SECTOR_KR_HEAVY_SHIP',
+  );
+
+  // 7) 국내 건설: 117700 === 마스터 건설
+  assert.equal(
+    classifyKrxEtfFromMaster('117700', 'KODEX 건설').duplicateBenchmarkGroup,
+    'SECTOR_KR_CONSTRUCT',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('139220', 'TIGER 200 건설').duplicateBenchmarkGroup,
+    'SECTOR_KR_CONSTRUCT',
+  );
+
+  // 8) 국내 금현물(환노출): 411060 === 마스터 금현물
+  assert.equal(
+    classifyKrxEtfFromMaster('411060', 'ACE KRX금현물').duplicateBenchmarkGroup,
+    'GOLD_SPOT_UNHEDGED_1X',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('473640', 'TIGER KRX금현물').duplicateBenchmarkGroup,
+    'GOLD_SPOT_UNHEDGED_1X',
+  );
+
+  // 9) 국내 미디어/콘텐츠: 266360 === 228810 (TIGER 미디어컨텐츠)
+  assert.equal(
+    classifyKrxEtfFromMaster('266360', 'KODEX K콘텐츠').duplicateBenchmarkGroup,
+    'SECTOR_KR_MEDIA',
+  );
+  assert.equal(
+    classifyKrxEtfFromMaster('228810', 'TIGER 미디어컨텐츠').duplicateBenchmarkGroup,
+    'SECTOR_KR_MEDIA',
+  );
+
+  // 10) 292560 TIGER 일본엔선물: COUNTRY_JAPAN_1X(일본 주식)와 분리되어 FX_JPY_1X로 분류
+  const jpyFut = classifyKrxEtfFromMaster('292560', 'TIGER 일본엔선물');
+  const jpnEq = classifyKrxEtfFromMaster('241180', 'TIGER 일본니케이225');
+  assert.equal(jpyFut.duplicateBenchmarkGroup, 'FX_JPY_1X');
+  assert.equal(jpyFut.taxCategory, 'dividend_income_15_4');
+  assert.notEqual(jpyFut.duplicateBenchmarkGroup, jpnEq.duplicateBenchmarkGroup);
+});
+
+test('Stage 5 Walk-Forward OOS 연초 리밸런싱 시계 리셋 착시 제거: 동일 후보 선택 시 단일 연속 운용과 0.0000 bp 일치', () => {
+  // 2023(14봉, 10의 배수 아님) + 2024(14봉) + 2025(13봉) + 2026(14봉) 합성 달력에서
+  // 격주(10거래일) 리밸런싱 전략이 3개 Fold 모두 선택될 때,
+  // runExpandingWalkForwardOos의 연속 OOS 결과가 runPortfolioSimulation('20240101'..'20261209') 단일 연속 실행과 완벽히 일치해야 한다.
+  const makeYearDates = (year: string, count: number) =>
+    Array.from({ length: count }, (_, i) => `${year}01${String(i + 2).padStart(2, '0')}`);
+  const dates = [
+    ...makeYearDates('2023', 14),
+    ...makeYearDates('2024', 14),
+    ...makeYearDates('2025', 13),
+    ...makeYearDates('2026', 14),
+  ];
+
+  // 홀수·짝수 일자에 수익률이 크게 교차하는 시계열을 구성해 연초 stepCounter 리셋 시 수익률이 달라지도록 설계
+  const bars: ResearchDailyBar[] = [];
+  let price = 10000;
+  for (let i = 0; i < dates.length; i++) {
+    const swing = i % 10 < 5 ? 1.015 : 0.988;
+    const nextPrice = Math.max(1000, Math.round(price * swing));
+    bars.push({
+      date: dates[i],
+      open: price,
+      high: Math.max(price, nextPrice) + 50,
+      low: Math.min(price, nextPrice) - 50,
+      close: nextPrice,
+      volume: 1_000_000,
+      tradingValue: 50_000_000_000,
+    });
+    price = nextPrice;
+  }
+
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['069500', makeSyntheticSeries('069500', bars)],
+  ]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+
+  const biweeklyToggleStrategy: MultiAssetStrategyDefinition = {
+    id: 'biweekly_10d_toggle',
+    label: '10일 주기 토글',
+    axis: 'expB_stock_hybrid',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => {
+      let step = 0;
+      let on = false;
+      return (): MorningExecutionPlan => {
+        const isReb = step % 10 === 0;
+        step += 1;
+        if (!isReb) return { openTargetWeights: null };
+        on = !on;
+        const weights: Record<string, number> = on ? { '069500': 1.0 } : {};
+        return { openTargetWeights: weights };
+      };
+    },
+  };
+
+  const wf = runExpandingWalkForwardOos({
+    familyLabel: 'Biweekly No-Reset Verification',
+    dataset: { calendarDates: dates, allAssetsByCode: assets, macro: emptyMacro },
+    eligibleCodes: ['069500'],
+    candidates: [
+      {
+        paramId: 'biweekly10',
+        paramSummary: 'reb=10d',
+        params: 10,
+        strategy: biweeklyToggleStrategy,
+      },
+    ],
+    trainFrom: '20230102',
+  });
+
+  const directContinuous = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['069500'],
+    macro: emptyMacro,
+    strategy: biweeklyToggleStrategy,
+    evalFrom: '20240101',
+    evalTo: '20261209',
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+
+  assert.ok(Math.abs(wf.stitchedOosCagrPct - directContinuous.cagrPct) < 1e-9);
+  assert.ok(
+    Math.abs(wf.stitchedOos2024Pct - (directContinuous.annualMetrics['2024']?.returnPct ?? 0)) < 1e-9,
+  );
+  assert.ok(
+    Math.abs(wf.stitchedOos2025Pct - (directContinuous.annualMetrics['2025']?.returnPct ?? 0)) < 1e-9,
+  );
+  assert.ok(
+    Math.abs(wf.stitchedOos2026Pct - (directContinuous.annualMetrics['2026']?.returnPct ?? 0)) < 1e-9,
+  );
 });

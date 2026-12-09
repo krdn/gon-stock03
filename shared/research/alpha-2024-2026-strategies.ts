@@ -30,7 +30,10 @@ import type {
   ResearchDailyBar,
   StrategyTierScope,
 } from './alpha-2024-2026-types.ts';
-import type { AlphaUniverseTier } from './alpha-2024-2026-universe.ts';
+import {
+  classifyKrxEtfFromMaster,
+  type AlphaUniverseTier,
+} from './alpha-2024-2026-universe.ts';
 
 // ============================================================================
 // 1. Frozen Dataset Loader & Warmup Integrity Verifier
@@ -133,8 +136,12 @@ export function loadFrozenResearchDataset(
         };
       }
     }
+    const normalizedEntry: FrozenSymbolManifestEntry = {
+      ...entry,
+      ...classifyKrxEtfFromMaster(entry.code, entry.actualName || entry.expectedName),
+    };
     allAssetsByCode.set(code, {
-      spec: entry,
+      spec: normalizedEntry,
       actualName: entry.actualName,
       firstBarDate: entry.firstBarDate ?? payload.bars[0].date,
       lastBarDate: entry.lastBarDate ?? payload.bars[payload.bars.length - 1].date,
@@ -146,10 +153,15 @@ export function loadFrozenResearchDataset(
     });
   }
 
+  const normalizedManifestSymbols: FrozenSymbolManifestEntry[] = manifest.symbols.map((s) => ({
+    ...s,
+    ...classifyKrxEtfFromMaster(s.code, s.actualName || s.expectedName),
+  }));
+
   // 2023년 사전 유동성 임계치(minTvWon) 및 동일 기초지수(duplicateBenchmarkGroup) 최상위 대표 종목 일원화
   const bestCodeByGroup = new Map<string, string>();
   const bestTvByGroup = new Map<string, number>();
-  for (const s of manifest.symbols) {
+  for (const s of normalizedManifestSymbols) {
     if (!s.eligibleDateRange || s.median2023TradingValueWon < minTvWon) continue;
     const prevTv = bestTvByGroup.get(s.duplicateBenchmarkGroup) ?? -1;
     if (s.median2023TradingValueWon > prevTv) {
@@ -157,7 +169,7 @@ export function loadFrozenResearchDataset(
       bestCodeByGroup.set(s.duplicateBenchmarkGroup, s.code);
     }
   }
-  const admittedEntries = manifest.symbols.filter(
+  const admittedEntries = normalizedManifestSymbols.filter(
     (s) =>
       s.eligibleDateRange &&
       s.median2023TradingValueWon >= minTvWon &&
@@ -1513,8 +1525,14 @@ export interface LoadedStage3ResearchDataset {
   readonly cashParkingEtfCodes: readonly string[];
   /** 2022년(2022-01-03..2022-12-29) 연간 중앙값 거래대금 상위 30개 국내 대형 보통주 (합병 소멸주 포함). */
   readonly top30Stock2022MedianCodes: readonly string[];
+  /** 2022년 연간 중앙값 거래대금 상위 35개 국내 대형 보통주. */
+  readonly top35Stock2022MedianCodes: readonly string[];
   /** 2022년 연간 중앙값 거래대금 상위 40개 국내 대형 보통주 (합병 소멸주 포함). */
   readonly top40Stock2022MedianCodes: readonly string[];
+  /** 2022년 연간 중앙값 거래대금 상위 45개 국내 대형 보통주 (#42 셀트리온헬스케어 포함). */
+  readonly top45Stock2022MedianCodes: readonly string[];
+  /** 동결된 2022년 보통주 전체 코드 목록 (#42 셀트리온헬스케어, #85 메리츠화재, #86 메리츠증권 포함 46종). */
+  readonly allFrozenStock2022Codes: readonly string[];
   /** 2022년 연간 일평균 거래대금 상위 30개 국내 대형 보통주 (합병 소멸주 포함). */
   readonly top30Stock2022MeanCodes: readonly string[];
   /** 2022년 연간 일평균 거래대금 상위 40개 국내 대형 보통주 (합병 소멸주 포함). */
@@ -1593,8 +1611,15 @@ export function loadStage3ExtendedResearchDataset(
         };
       }
     }
+    const normalizedStage3Spec: Stage3SymbolManifestEntry =
+      entry.instrumentKind === 'stock'
+        ? entry
+        : {
+            ...entry,
+            ...classifyKrxEtfFromMaster(entry.code, entry.actualName || entry.expectedName),
+          };
     allAssetsByCode.set(code, {
-      spec: entry,
+      spec: normalizedStage3Spec,
       actualName: entry.actualName,
       firstBarDate: entry.firstBarDate ?? payload.bars[0].date,
       lastBarDate: entry.lastBarDate ?? payload.bars[payload.bars.length - 1].date,
@@ -1611,7 +1636,16 @@ export function loadStage3ExtendedResearchDataset(
     });
   }
 
-  const etfEntries = manifest.symbols.filter(
+  const normalizedStage3Symbols: Stage3SymbolManifestEntry[] = manifest.symbols.map((s) =>
+    s.instrumentKind === 'stock'
+      ? s
+      : {
+          ...s,
+          ...classifyKrxEtfFromMaster(s.code, s.actualName || s.expectedName),
+        },
+  );
+
+  const etfEntries = normalizedStage3Symbols.filter(
     (s) => s.instrumentKind !== 'stock' && s.eligibleDateRange,
   );
   const allMasterEtfCodes = etfEntries
@@ -1624,7 +1658,7 @@ export function loadStage3ExtendedResearchDataset(
     .filter((s) => s.role === 'cash_parking_1x')
     .map((s) => s.code);
 
-  const stockEntries = manifest.symbols.filter((s) => s.instrumentKind === 'stock');
+  const stockEntries = normalizedStage3Symbols.filter((s) => s.instrumentKind === 'stock');
   const byMed22 = stockEntries
     .filter((s) => s.rank2022StockMedianTv !== null)
     .sort((a, b) => a.rank2022StockMedianTv! - b.rank2022StockMedianTv!);
@@ -1633,7 +1667,10 @@ export function loadStage3ExtendedResearchDataset(
     .sort((a, b) => a.rank2022StockMeanTv! - b.rank2022StockMeanTv!);
 
   return {
-    manifest,
+    manifest: {
+      ...manifest,
+      symbols: normalizedStage3Symbols,
+    },
     calendarDates,
     macro,
     allAssetsByCode,
@@ -1643,9 +1680,16 @@ export function loadStage3ExtendedResearchDataset(
     top30Stock2022MedianCodes: byMed22
       .filter((s) => s.rank2022StockMedianTv! <= 30)
       .map((s) => s.code),
+    top35Stock2022MedianCodes: byMed22
+      .filter((s) => s.rank2022StockMedianTv! <= 35)
+      .map((s) => s.code),
     top40Stock2022MedianCodes: byMed22
       .filter((s) => s.rank2022StockMedianTv! <= 40)
       .map((s) => s.code),
+    top45Stock2022MedianCodes: byMed22
+      .filter((s) => s.rank2022StockMedianTv! <= 45)
+      .map((s) => s.code),
+    allFrozenStock2022Codes: byMed22.map((s) => s.code),
     top30Stock2022MeanCodes: byMean22
       .filter((s) => s.rank2022StockMeanTv! <= 30)
       .map((s) => s.code),
@@ -1685,6 +1729,8 @@ export interface ZeroSnoopingMasterEtfMomentumParams {
    * 익일 시가에 해당 종목만 현금으로 즉시 청산할지 여부 (매직 배수 0.99/0.985 일절 없음).
    */
   readonly useFastSmaProtectiveExit?: boolean;
+  /** 리밸런싱 요일·위상 민감도 감사용 오프셋 (`0 .. rebalanceEveryDays - 1`, 기본값 `0`, 전략 튜닝 파라미터 아님). */
+  readonly rebalancePhaseOffset?: number;
 }
 
 export function buildZeroSnoopingMasterEtfMomentumStrategy(
@@ -1698,6 +1744,7 @@ export function buildZeroSnoopingMasterEtfMomentumStrategy(
   const smaP = Math.max(15, Math.round(cfg.trendSmaDays));
   const topN = Math.max(1, Math.round(cfg.topN));
   const rebDays = Math.max(1, Math.round(cfg.rebalanceEveryDays));
+  const phaseOffset = ((Math.round(cfg.rebalancePhaseOffset ?? 0) % rebDays) + rebDays) % rebDays;
   const minAdv60 = Math.max(0, cfg.rolling60dMinAdvWon);
 
   return {
@@ -1709,7 +1756,7 @@ export function buildZeroSnoopingMasterEtfMomentumStrategy(
     createRunner: () => {
       let stepCounter = 0;
       return (ctx: MorningDecisionContext): MorningExecutionPlan => {
-        const isRebalance = stepCounter % rebDays === 0;
+        const isRebalance = stepCounter % rebDays === phaseOffset;
         stepCounter += 1;
         if (!isRebalance) {
           if (cfg.useFastSmaProtectiveExit && ctx.holdings.size > 0) {
@@ -1907,6 +1954,8 @@ export interface ZeroSnoopingLargeCapStockHybridParams {
    * 국내 대표지수가 이동평균 하방(`약세장`)일 때는 개별주 데드캣 바운스 추격을 전면 중단하고 현금(`cash_only`) 또는 거시 방어 ETF로 대피한다.
    */
   readonly requireDomesticIndexBullForStocks?: boolean;
+  /** 리밸런싱 요일·위상 민감도 감사용 오프셋 (`0 .. rebalanceEveryDays - 1`, 기본값 `0`, 전략 튜닝 파라미터 아님). */
+  readonly rebalancePhaseOffset?: number;
 }
 
 export function buildZeroSnoopingLargeCapStockHybridStrategy(
@@ -1921,6 +1970,7 @@ export function buildZeroSnoopingLargeCapStockHybridStrategy(
   const smaP = Math.max(15, Math.round(cfg.trendSmaDays));
   const topN = Math.max(1, Math.round(cfg.topN));
   const rebDays = Math.max(1, Math.round(cfg.rebalanceEveryDays));
+  const phaseOffset = ((Math.round(cfg.rebalancePhaseOffset ?? 0) % rebDays) + rebDays) % rebDays;
   const minAdv60 = Math.max(0, cfg.rolling60dMinAdvWon);
 
   return {
@@ -1932,7 +1982,7 @@ export function buildZeroSnoopingLargeCapStockHybridStrategy(
     createRunner: () => {
       let stepCounter = 0;
       return (ctx: MorningDecisionContext): MorningExecutionPlan => {
-        const isRebalance = stepCounter % rebDays === 0;
+        const isRebalance = stepCounter % rebDays === phaseOffset;
         stepCounter += 1;
         if (!isRebalance) {
           if (cfg.useFastSmaProtectiveExit && ctx.holdings.size > 0) {

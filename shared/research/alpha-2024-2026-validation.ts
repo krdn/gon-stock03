@@ -5,6 +5,8 @@
 import { ymdToEpochDays } from '../../src/pages/williams-research-engine.ts';
 import {
   runPortfolioSimulation,
+  type MorningDecisionContext,
+  type MorningExecutionPlan,
   type MultiAssetStrategyDefinition,
 } from './alpha-2024-2026-engine.ts';
 import type {
@@ -207,11 +209,15 @@ export interface WalkForwardFoldResult {
   readonly trainMddPct: number;
   readonly trainSharpe: number;
   readonly trainObjectiveScore: number;
+  /** 연초 시계·현금 리셋 없는 2024~2026 연속 OOS 운용 기준 해당 연도 수익률 (%). */
   readonly oosReturnPct: number;
+  /** 연초 리셋 없는 연속 OOS 운용 기준 해당 연도 연중 최대낙폭 (%). */
   readonly oosMddPct: number;
   readonly oosSharpe: number;
   readonly oosSortino: number;
   readonly oosRoundTripCount: number;
+  /** 참고 진단용: 매년 1월 2일 시계(`stepCounter=0`)와 현금을 리셋해 독립 실행했을 때의 단일 연도 수익률 (%). */
+  readonly standaloneAnnualResetOosReturnPct: number;
 }
 
 export interface WalkForwardOosReport {
@@ -219,6 +225,7 @@ export interface WalkForwardOosReport {
   readonly candidateGridSize: number;
   readonly trainStartFrom: string;
   readonly folds: readonly [WalkForwardFoldResult, WalkForwardFoldResult, WalkForwardFoldResult];
+  /** 연초 시계·현금 리셋 없는 2024-01-02 ~ 2026-12-09 연속 OOS 운용 연도별·복리 성적 (정식 기준). */
   readonly stitchedOos2024Pct: number;
   readonly stitchedOos2025Pct: number;
   readonly stitchedOos2026Pct: number;
@@ -227,14 +234,18 @@ export interface WalkForwardOosReport {
   readonly stitchedOosMaxDrawdownPct: number;
   readonly stitchedOosSharpe: number;
   readonly passes40PctAll3OosYears: boolean;
+  /** 참고 진단용: 연초 리밸런싱 시계 리셋(`stepCounter=0`) 체이닝 시 발생하는 위상 착시 CAGR (%). */
+  readonly annualResetArtifactCagrPct: number;
 }
 
 /**
  * 사전 학습(Train) 구간 성과만으로 최적 후보를 동결 선택해 다음 해(Test OOS)를 단 1회 평가한다.
- * - Fold 1: Train `20220901..20231231` -> OOS `20240101..20241231`
- * - Fold 2: Train `20220901..20241231` -> OOS `20250101..20251231`
- * - Fold 3: Train `20220901..20251231` -> OOS `20260101..20261209`
- * (2022-09-01부터 Train 평가를 시작하여 2022년 초~중순 상장 자산들의 초기 지표 워밍업을 보장한다.)
+ * - Fold 1: Train `20221001..20231231` -> OOS `20240101..20241231`
+ * - Fold 2: Train `20221001..20241231` -> OOS `20250101..20251231`
+ * - Fold 3: Train `20221001..20251231` -> OOS `20260101..20261209`
+ * - 연초(`1월 2일`)에 리밸런싱 주기 카운터(`stepCounter`)나 포트폴리오를 인위적으로 초기화·청산하지 않고,
+ *   `2024-01-02 ~ 2026-12-09` 단일 연속 포트폴리오 위에서 각 연도 시작 시점에 사전 동결된 Fold 선택 규칙만 적용하여
+ *   연초 시계 리셋 위상 착시를 원천 제거한다.
  */
 export function runExpandingWalkForwardOos<TParam>(params: {
   familyLabel: string;
@@ -270,12 +281,15 @@ export function runExpandingWalkForwardOos<TParam>(params: {
     return 0.45 * sim.sharpe + 0.35 * cappedCalmar + 0.015 * sim.cagrPct - mddPenalty;
   };
 
-  const foldResults: WalkForwardFoldResult[] = [];
-  const stitchedDailyRets: number[] = [];
-  const stitchedPoints: DailyEquityPoint[] = [];
-  let runningStitchedEquity = costAndTax.initialCapitalWon;
-  let runningStitchedPeak = runningStitchedEquity;
-  let stitchedMaxDdPct = 0;
+  interface SelectedFoldEntry {
+    readonly spec: (typeof foldSpecs)[number];
+    readonly bestCand: WalkForwardCandidateEntry<TParam>;
+    readonly bestTrainSim: PortfolioSimulationResult;
+    readonly bestObj: number;
+    readonly standaloneResetSim: PortfolioSimulationResult;
+  }
+  const selectedFolds: SelectedFoldEntry[] = [];
+  let runningAnnualResetEquity = costAndTax.initialCapitalWon;
 
   for (const spec of foldSpecs) {
     let bestCand = candidates[0];
@@ -310,7 +324,7 @@ export function runExpandingWalkForwardOos<TParam>(params: {
       bestCand.minEntry60dMedianAdvWonOverride !== undefined
         ? { ...costAndTax, minEntry60dMedianAdvWon: bestCand.minEntry60dMedianAdvWonOverride }
         : costAndTax;
-    const oosSim = runPortfolioSimulation({
+    const standaloneResetSim = runPortfolioSimulation({
       calendarDates: dataset.calendarDates,
       assetsByCode: dataset.allAssetsByCode,
       eligibleCodes: bestCand.candidateEligibleCodes ?? eligibleCodes,
@@ -322,61 +336,152 @@ export function runExpandingWalkForwardOos<TParam>(params: {
       liquidateAtEnd: true,
     });
 
-    // 순수 OOS 일별 수익률 체이닝
     let prevFoldEq = costAndTax.initialCapitalWon;
-    for (const pt of oosSim.equityCurve) {
+    for (const pt of standaloneResetSim.equityCurve) {
       const dailyRet = prevFoldEq > 0 ? pt.equityWon / prevFoldEq - 1 : 0;
       prevFoldEq = pt.equityWon;
-      stitchedDailyRets.push(dailyRet);
-      runningStitchedEquity = runningStitchedEquity * (1 + dailyRet);
-      runningStitchedPeak = Math.max(runningStitchedPeak, runningStitchedEquity);
-      const dd =
-        runningStitchedPeak > 0
-          ? ((runningStitchedPeak - runningStitchedEquity) / runningStitchedPeak) * 100
-          : 0;
-      stitchedMaxDdPct = Math.max(stitchedMaxDdPct, dd);
-      stitchedPoints.push({
-        ...pt,
-        equityWon: runningStitchedEquity,
-        drawdownPct: dd,
-      });
+      runningAnnualResetEquity = runningAnnualResetEquity * (1 + dailyRet);
     }
 
-    foldResults.push({
-      foldIndex: spec.foldIndex,
-      trainFrom,
-      trainTo: spec.trainTo,
-      oosYear: spec.oosYear,
-      oosFrom: oosSim.evalFrom,
-      oosTo: oosSim.evalTo,
-      selectedParamId: bestCand.paramId,
-      selectedParamSummary: bestCand.paramSummary,
-      trainCagrPct: bestTrainSim!.cagrPct,
-      trainMddPct: bestTrainSim!.maxDrawdownPct,
-      trainSharpe: bestTrainSim!.sharpe,
-      trainObjectiveScore: bestObj,
-      oosReturnPct: oosSim.totalReturnPct,
-      oosMddPct: oosSim.maxDrawdownPct,
-      oosSharpe: oosSim.sharpe,
-      oosSortino: oosSim.sortino,
-      oosRoundTripCount: oosSim.roundTripCount,
+    selectedFolds.push({
+      spec,
+      bestCand,
+      bestTrainSim: bestTrainSim!,
+      bestObj,
+      standaloneResetSim,
     });
   }
 
+  // 연초 시계·포트폴리오 리셋 없는 단일 연속 OOS 시뮬레이션 (2024-01-02 ~ 2026-12-09)
+  const unionEligibleSet = new Set<string>();
+  const minAdvOverrides: number[] = [];
+  for (const sf of selectedFolds) {
+    for (const c of sf.bestCand.candidateEligibleCodes ?? eligibleCodes) {
+      unionEligibleSet.add(c);
+    }
+    if (sf.bestCand.minEntry60dMedianAdvWonOverride !== undefined) {
+      minAdvOverrides.push(sf.bestCand.minEntry60dMedianAdvWonOverride);
+    }
+  }
+  const continuousOosCost: BacktestCostAndTaxConfig =
+    minAdvOverrides.length > 0
+      ? {
+          ...costAndTax,
+          minEntry60dMedianAdvWon: Math.min(...minAdvOverrides),
+        }
+      : costAndTax;
+
+  const continuousPiecewiseOosStrategy: MultiAssetStrategyDefinition = {
+    id: 'wf_continuous_no_reset_oos',
+    label: `${familyLabel} (연속 무리셋 OOS)`,
+    axis: selectedFolds[0].bestCand.strategy.axis,
+    tierScope: selectedFolds[0].bestCand.strategy.tierScope,
+    allowsLeverageAndInverse: selectedFolds.some(
+      (sf) => sf.bestCand.strategy.allowsLeverageAndInverse,
+    ),
+    createRunner: () => {
+      const runnerByParamId = new Map<
+        string,
+        ReturnType<MultiAssetStrategyDefinition['createRunner']>
+      >();
+      const allowedSetByParamId = new Map<string, ReadonlySet<string>>();
+      const latestWeightsByParamId = new Map<string, Record<string, number>>();
+      for (const sf of selectedFolds) {
+        if (!runnerByParamId.has(sf.bestCand.paramId)) {
+          runnerByParamId.set(sf.bestCand.paramId, sf.bestCand.strategy.createRunner());
+          allowedSetByParamId.set(
+            sf.bestCand.paramId,
+            new Set(sf.bestCand.candidateEligibleCodes ?? eligibleCodes),
+          );
+        }
+      }
+
+      let prevActiveParamId: string | null = null;
+
+      return (ctx: MorningDecisionContext): MorningExecutionPlan => {
+        // 모든 선택 후보 러너를 2024년 첫 거래일부터 매 거래일 연속 진행시켜 연초 stepCounter 리셋을 원천 차단
+        const planByParamId = new Map<string, MorningExecutionPlan>();
+        for (const [paramId, runner] of runnerByParamId.entries()) {
+          const allowed = allowedSetByParamId.get(paramId)!;
+          const subPlan = runner({
+            ...ctx,
+            eligibleCodes: [...allowed],
+          });
+          planByParamId.set(paramId, subPlan);
+          if (subPlan.openTargetWeights !== null) {
+            latestWeightsByParamId.set(paramId, { ...subPlan.openTargetWeights });
+          }
+        }
+
+        const activeFold =
+          ctx.evalDate <= foldSpecs[0].oosTo
+            ? selectedFolds[0]
+            : ctx.evalDate <= foldSpecs[1].oosTo
+              ? selectedFolds[1]
+              : selectedFolds[2];
+        const activeParamId = activeFold.bestCand.paramId;
+        const activePlan = planByParamId.get(activeParamId)!;
+        const switchedModel = prevActiveParamId !== null && prevActiveParamId !== activeParamId;
+        prevActiveParamId = activeParamId;
+
+        if (switchedModel && activePlan.openTargetWeights === null) {
+          const cachedWeights = latestWeightsByParamId.get(activeParamId);
+          if (cachedWeights !== undefined) {
+            return {
+              ...activePlan,
+              openTargetWeights: { ...cachedWeights },
+              rebalanceBandAbs: 0.05,
+            };
+          }
+        }
+        return activePlan;
+      };
+    },
+  };
+
+  const continuousOosSim = runPortfolioSimulation({
+    calendarDates: dataset.calendarDates,
+    assetsByCode: dataset.allAssetsByCode,
+    eligibleCodes: [...unionEligibleSet],
+    macro: dataset.macro,
+    strategy: continuousPiecewiseOosStrategy,
+    evalFrom: foldSpecs[0].oosFrom,
+    evalTo: foldSpecs[2].oosTo,
+    costAndTax: continuousOosCost,
+    liquidateAtEnd: true,
+  });
+
+  const foldResults: WalkForwardFoldResult[] = selectedFolds.map((sf) => {
+    const yKey = String(sf.spec.oosYear);
+    const ann = continuousOosSim.annualMetrics[yKey];
+    return {
+      foldIndex: sf.spec.foldIndex,
+      trainFrom,
+      trainTo: sf.spec.trainTo,
+      oosYear: sf.spec.oosYear,
+      oosFrom: sf.standaloneResetSim.evalFrom,
+      oosTo: sf.standaloneResetSim.evalTo,
+      selectedParamId: sf.bestCand.paramId,
+      selectedParamSummary: sf.bestCand.paramSummary,
+      trainCagrPct: sf.bestTrainSim.cagrPct,
+      trainMddPct: sf.bestTrainSim.maxDrawdownPct,
+      trainSharpe: sf.bestTrainSim.sharpe,
+      trainObjectiveScore: sf.bestObj,
+      oosReturnPct: ann?.returnPct ?? sf.standaloneResetSim.totalReturnPct,
+      oosMddPct: ann?.maxDrawdownPct ?? sf.standaloneResetSim.maxDrawdownPct,
+      oosSharpe: ann?.sharpe ?? sf.standaloneResetSim.sharpe,
+      oosSortino: ann?.sortino ?? sf.standaloneResetSim.sortino,
+      oosRoundTripCount: sf.standaloneResetSim.roundTripCount,
+      standaloneAnnualResetOosReturnPct: sf.standaloneResetSim.totalReturnPct,
+    };
+  });
+
   const firstOosDate = foldResults[0].oosFrom;
   const lastOosDate = foldResults[2].oosTo;
-  const years = Math.max(1, ymdToEpochDays(lastOosDate) - ymdToEpochDays(firstOosDate) + 1) / 365.25;
-  const totalMult = runningStitchedEquity / costAndTax.initialCapitalWon;
-  const stitchedCagrPct = (Math.pow(totalMult, 1 / years) - 1) * 100;
-
-  let meanR = 0;
-  for (const r of stitchedDailyRets) meanR += r;
-  meanR /= Math.max(1, stitchedDailyRets.length);
-  let sq = 0;
-  for (const r of stitchedDailyRets) sq += (r - meanR) ** 2;
-  const stdR =
-    stitchedDailyRets.length > 1 ? Math.sqrt(sq / (stitchedDailyRets.length - 1)) : 0;
-  const stitchedSharpe = stdR > 1e-12 ? (meanR / stdR) * Math.sqrt(252) : 0;
+  const years =
+    Math.max(1, ymdToEpochDays(lastOosDate) - ymdToEpochDays(firstOosDate) + 1) / 365.25;
+  const resetArtifactMult = runningAnnualResetEquity / costAndTax.initialCapitalWon;
+  const annualResetArtifactCagrPct = (Math.pow(resetArtifactMult, 1 / years) - 1) * 100;
 
   return {
     familyLabel,
@@ -386,14 +491,15 @@ export function runExpandingWalkForwardOos<TParam>(params: {
     stitchedOos2024Pct: foldResults[0].oosReturnPct,
     stitchedOos2025Pct: foldResults[1].oosReturnPct,
     stitchedOos2026Pct: foldResults[2].oosReturnPct,
-    stitchedOosCagrPct: stitchedCagrPct,
-    stitchedOosTotalReturnPct: (totalMult - 1) * 100,
-    stitchedOosMaxDrawdownPct: stitchedMaxDdPct,
-    stitchedOosSharpe: stitchedSharpe,
+    stitchedOosCagrPct: continuousOosSim.cagrPct,
+    stitchedOosTotalReturnPct: continuousOosSim.totalReturnPct,
+    stitchedOosMaxDrawdownPct: continuousOosSim.maxDrawdownPct,
+    stitchedOosSharpe: continuousOosSim.sharpe,
     passes40PctAll3OosYears:
       foldResults[0].oosReturnPct >= 40.0 &&
       foldResults[1].oosReturnPct >= 40.0 &&
       foldResults[2].oosReturnPct >= 40.0,
+    annualResetArtifactCagrPct,
   };
 }
 
@@ -711,5 +817,96 @@ export function evaluateSignalLagAudit(params: {
       mdd: s1.maxDrawdown2024To2026Pct,
       sharpe: s1.sharpe2024To2026,
     },
+  };
+}
+
+export interface RebalancePhaseOffsetRow {
+  readonly offset: number;
+  readonly return2024Pct: number;
+  readonly return2025Pct: number;
+  readonly return2026Pct: number;
+  readonly min3YearPct: number;
+  readonly cagr2024To2026Pct: number;
+  readonly mdd2024To2026Pct: number;
+  readonly sharpe2024To2026: number;
+}
+
+export interface RebalancePhaseSensitivityReport {
+  readonly label: string;
+  readonly periodDays: number;
+  readonly offset0CagrPct: number;
+  readonly minCagrPct: number;
+  readonly medianCagrPct: number;
+  readonly meanCagrPct: number;
+  readonly maxCagrPct: number;
+  readonly median2024Pct: number;
+  readonly median2025Pct: number;
+  readonly median2026Pct: number;
+  readonly medianMin3YearPct: number;
+  readonly medianMddPct: number;
+  readonly pass40All3YearsCount: number;
+  readonly rows: readonly RebalancePhaseOffsetRow[];
+}
+
+function exactStatisticalMedian(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * 주간(5거래일, offset 0..4) 또는 격주(10거래일, offset 0..9) 리밸런싱 요일·위상 전수 민감도 평가기.
+ */
+export function evaluateRebalancePhaseSensitivity(params: {
+  label: string;
+  periodDays: number;
+  dataset: ResearchDatasetCoreView;
+  eligibleCodes: readonly string[];
+  buildStrategyAtOffset: (offset: number) => MultiAssetStrategyDefinition;
+  costAndTax?: BacktestCostAndTaxConfig;
+}): RebalancePhaseSensitivityReport {
+  const { label, periodDays, dataset, eligibleCodes, buildStrategyAtOffset } = params;
+  const costAndTax = params.costAndTax ?? DEFAULT_REALISTIC_COST_CONFIG;
+  const rows: RebalancePhaseOffsetRow[] = [];
+
+  for (let offset = 0; offset < periodDays; offset++) {
+    const { scorecard } = evaluateFourYearScorecard({
+      dataset,
+      strategy: buildStrategyAtOffset(offset),
+      eligibleCodes,
+      costAndTax,
+    });
+    rows.push({
+      offset,
+      return2024Pct: scorecard.continuous2024Pct,
+      return2025Pct: scorecard.continuous2025Pct,
+      return2026Pct: scorecard.continuous2026Pct,
+      min3YearPct: scorecard.min3YearContinuousPct,
+      cagr2024To2026Pct: scorecard.cagr2024To2026Pct,
+      mdd2024To2026Pct: scorecard.maxDrawdown2024To2026Pct,
+      sharpe2024To2026: scorecard.sharpe2024To2026,
+    });
+  }
+
+  const cagrs = rows.map((r) => r.cagr2024To2026Pct);
+  const sortedCagrs = [...cagrs].sort((a, b) => a - b);
+  const meanCagr = cagrs.reduce((s, v) => s + v, 0) / Math.max(1, cagrs.length);
+
+  return {
+    label,
+    periodDays,
+    offset0CagrPct: rows[0]?.cagr2024To2026Pct ?? 0,
+    minCagrPct: sortedCagrs[0] ?? 0,
+    medianCagrPct: exactStatisticalMedian(cagrs),
+    meanCagrPct: meanCagr,
+    maxCagrPct: sortedCagrs[sortedCagrs.length - 1] ?? 0,
+    median2024Pct: exactStatisticalMedian(rows.map((r) => r.return2024Pct)),
+    median2025Pct: exactStatisticalMedian(rows.map((r) => r.return2025Pct)),
+    median2026Pct: exactStatisticalMedian(rows.map((r) => r.return2026Pct)),
+    medianMin3YearPct: exactStatisticalMedian(rows.map((r) => r.min3YearPct)),
+    medianMddPct: exactStatisticalMedian(rows.map((r) => r.mdd2024To2026Pct)),
+    pass40All3YearsCount: rows.filter((r) => r.min3YearPct >= 40.0).length,
+    rows,
   };
 }

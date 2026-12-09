@@ -736,6 +736,29 @@ export function runPortfolioSimulation(
   const isaSettledYears = new Set<string>();
   const compTaxSettledYears = new Set<string>();
 
+  // 동일 거래일·동일 종목((date, code)) 당일 누적 자발적 체결 금액 추적기 (이중 매도·중복 주문 1.0% ADV 우회 원천 차단)
+  const dailyUsedAdvNotional = new Map<string, number>();
+
+  const getRemainingDailyAdvWon = (
+    tradeDate: string,
+    code: string,
+    adv20Won: number,
+  ): number => {
+    const maxDailyAdvWon = Math.floor(adv20Won * (maxOrderPct20dAdv / 100));
+    const usedTodayWon = dailyUsedAdvNotional.get(`${tradeDate}:${code}`) ?? 0;
+    return Math.max(0, maxDailyAdvWon - usedTodayWon);
+  };
+
+  const recordDailyUsedAdvWon = (
+    tradeDate: string,
+    code: string,
+    grossNotionalWon: number,
+  ): void => {
+    if (grossNotionalWon <= 0) return;
+    const key = `${tradeDate}:${code}`;
+    dailyUsedAdvNotional.set(key, (dailyUsedAdvNotional.get(key) ?? 0) + grossNotionalWon);
+  };
+
   const resolveExAnteAdvMetrics = (
     code: string,
     dayIndex: number,
@@ -790,11 +813,12 @@ export function runPortfolioSimulation(
       instrumentKind,
     );
 
+    const effectiveTradeDate = tradeDateOverride ?? bar.date;
     const { adv20Won } = resolveExAnteAdvMetrics(code, dayIndex);
     let qty = Math.min(pos.qty, Math.floor(sellQty));
-    if (enforceAdvCap && timing === 'open') {
-      const maxOrderAdvWon = Math.floor(adv20Won * (maxOrderPct20dAdv / 100));
-      const maxQtyByAdv = execPrice > 0 ? Math.floor(maxOrderAdvWon / execPrice) : 0;
+    if (enforceAdvCap && timing !== 'close_terminal') {
+      const remainingAdvWon = getRemainingDailyAdvWon(effectiveTradeDate, code, adv20Won);
+      const maxQtyByAdv = execPrice > 0 ? Math.floor(remainingAdvWon / execPrice) : 0;
       if (qty > maxQtyByAdv) {
         advCapTrimmedOrBlockedOrderCount += 1;
         qty = Math.max(0, maxQtyByAdv);
@@ -802,9 +826,11 @@ export function runPortfolioSimulation(
     }
     if (qty <= 0) return;
 
-    const effectiveTradeDate = tradeDateOverride ?? bar.date;
     const yearKey = effectiveTradeDate.slice(0, 4);
     const grossNotionalWon = qty * execPrice;
+    if (timing !== 'close_terminal') {
+      recordDailyUsedAdvWon(effectiveTradeDate, code, grossNotionalWon);
+    }
     const feeWon = Math.round((grossNotionalWon * feeBps) / 10_000);
     const sellTransactionTaxWon = Math.round((grossNotionalWon * sellTxTaxBps) / 10_000);
     const slippageWon = Math.max(0, Math.round((refPrice - execPrice) * qty));
@@ -917,14 +943,14 @@ export function runPortfolioSimulation(
         advCapTrimmedOrBlockedOrderCount += 1;
         return 0;
       }
-      const maxOrderAdvWon = Math.floor(adv20Won * (maxOrderPct20dAdv / 100));
-      if (maxOrderAdvWon <= 0) {
+      const remainingAdvWon = getRemainingDailyAdvWon(bar.date, code, adv20Won);
+      if (remainingAdvWon <= 0) {
         advCapTrimmedOrBlockedOrderCount += 1;
         return 0;
       }
-      if (effectiveBudgetWon > maxOrderAdvWon) {
+      if (effectiveBudgetWon > remainingAdvWon) {
         advCapTrimmedOrBlockedOrderCount += 1;
-        effectiveBudgetWon = maxOrderAdvWon;
+        effectiveBudgetWon = remainingAdvWon;
       }
     }
 
@@ -944,6 +970,7 @@ export function runPortfolioSimulation(
     if (qty <= 0) return 0;
 
     const grossNotionalWon = qty * execPrice;
+    recordDailyUsedAdvWon(bar.date, code, grossNotionalWon);
     const slippageWon = Math.max(0, Math.round((execPrice - refPrice) * qty));
     cashWon -= totalOutflowWon;
     assertCashNonNegative();
@@ -1229,12 +1256,17 @@ export function runPortfolioSimulation(
       const band = Math.max(0, plan.rebalanceBandAbs ?? 0);
 
       // 2-A) 매도(전량 청산 + 비중 축소)를 먼저 실행해 현금을 확보한다
+      // (전량 청산 대상은 직전 pendingFullExitCodes 루프에서 이미 당일 ADV 한도까지 매도되었으며,
+      //  미청산 잔량은 pendingFullExitCodes에 남아 익일로 자동 이월된다; 설령 중복 호출되더라도 dailyUsedAdvNotional이 차단한다.)
       for (const [code, pos] of [...positions.entries()]) {
         const bar = assetsByCode.get(code)?.alignedBars[t];
         if (!isTradableDailyBar(bar)) continue;
         const targetW = cleanWeights.get(code) ?? 0;
         if (targetW <= 1e-6) {
-          executeSell(code, pos.qty, bar.open, bar, 'open', t);
+          if (!pendingFullExitCodes.has(code)) {
+            pendingFullExitCodes.add(code);
+            executeSell(code, pos.qty, bar.open, bar, 'open', t);
+          }
           continue;
         }
         const currentVal = pos.qty * bar.open;
@@ -1515,26 +1547,89 @@ function buildCapacityAudit(
       worstFill: null,
     };
   }
-  const parts = trades.map((t) => t.participationPct).sort((a, b) => a - b);
+  // 개별 체결 행이 아닌 (date, code) 일간 합산 체결 금액 기준으로 당일 거래대금 비중 및 사전 20일 ADV 1.0% 위반 건수를 집계한다.
+  interface DailySymbolFillAgg {
+    date: string;
+    code: string;
+    allGrossNotionalWon: number;
+    voluntaryGrossNotionalWon: number;
+    dailyTradingValueWon: number;
+    exAnte20dMedianAdvWon: number;
+  }
+  const byDateCode = new Map<string, DailySymbolFillAgg>();
+  for (const t of trades) {
+    const key = `${t.date}:${t.code}`;
+    const existing = byDateCode.get(key);
+    const voluntaryAdd = t.executionTiming !== 'close_terminal' ? t.grossNotionalWon : 0;
+    if (existing) {
+      existing.allGrossNotionalWon += t.grossNotionalWon;
+      existing.voluntaryGrossNotionalWon += voluntaryAdd;
+      existing.dailyTradingValueWon = Math.max(
+        existing.dailyTradingValueWon,
+        t.dailyTradingValueWon,
+      );
+      existing.exAnte20dMedianAdvWon = Math.max(
+        existing.exAnte20dMedianAdvWon,
+        t.exAnte20dMedianAdvWon,
+      );
+    } else {
+      byDateCode.set(key, {
+        date: t.date,
+        code: t.code,
+        allGrossNotionalWon: t.grossNotionalWon,
+        voluntaryGrossNotionalWon: voluntaryAdd,
+        dailyTradingValueWon: t.dailyTradingValueWon,
+        exAnte20dMedianAdvWon: t.exAnte20dMedianAdvWon,
+      });
+    }
+  }
+
+  const dailyAggs = [...byDateCode.values()];
+  const parts = dailyAggs
+    .map((a) =>
+      a.dailyTradingValueWon > 0 ? (a.allGrossNotionalWon / a.dailyTradingValueWon) * 100 : 0,
+    )
+    .sort((a, b) => a - b);
   const maxParticipationPct = parts[parts.length - 1];
   const p99Idx = Math.min(parts.length - 1, Math.floor(parts.length * 0.99));
   const midIdx = Math.floor(parts.length / 2);
-  let worst: ExecutedTradeRecord = trades[0];
+
+  let worstAgg = dailyAggs[0];
+  let worstPartPct =
+    worstAgg.dailyTradingValueWon > 0
+      ? (worstAgg.allGrossNotionalWon / worstAgg.dailyTradingValueWon) * 100
+      : 0;
   let exceeds1PctFillCount = 0;
   let maxExAnte20dAdvPct = 0;
   let exceeds1PctExAnte20dAdvCount = 0;
 
-  for (const t of trades) {
-    if (t.participationPct > 1.0 + 1e-9) exceeds1PctFillCount += 1;
-    if (t.participationPct > worst.participationPct) worst = t;
-    // 자발적 시장 주문(open / intraday_stop) 기준 사전 20일 중앙값 거래대금 비중 점검
-    if (t.executionTiming !== 'close_terminal') {
-      maxExAnte20dAdvPct = Math.max(maxExAnte20dAdvPct, t.exAnte20dAdvParticipationPct);
-      if (t.exAnte20dAdvParticipationPct > 1.0 + 1e-9) {
+  for (const agg of dailyAggs) {
+    const partPct =
+      agg.dailyTradingValueWon > 0
+        ? (agg.allGrossNotionalWon / agg.dailyTradingValueWon) * 100
+        : 0;
+    if (partPct > 1.0 + 1e-9) exceeds1PctFillCount += 1;
+    if (partPct > worstPartPct) {
+      worstAgg = agg;
+      worstPartPct = partPct;
+    }
+    if (agg.voluntaryGrossNotionalWon > 0) {
+      const exAnteAdvPct =
+        agg.exAnte20dMedianAdvWon > 0
+          ? (agg.voluntaryGrossNotionalWon / agg.exAnte20dMedianAdvWon) * 100
+          : 0;
+      maxExAnte20dAdvPct = Math.max(maxExAnte20dAdvPct, exAnteAdvPct);
+      if (exAnteAdvPct > 1.0 + 1e-9) {
         exceeds1PctExAnte20dAdvCount += 1;
       }
     }
   }
+
+  const worstExAntePct =
+    worstAgg.exAnte20dMedianAdvWon > 0
+      ? (worstAgg.allGrossNotionalWon / worstAgg.exAnte20dMedianAdvWon) * 100
+      : 0;
+
   return {
     initialCapitalWon,
     totalExecutedFills: trades.length,
@@ -1546,13 +1641,13 @@ function buildCapacityAudit(
     exceeds1PctExAnte20dAdvCount,
     advCapTrimmedOrBlockedOrderCount,
     worstFill: {
-      date: worst.date,
-      code: worst.code,
-      grossNotionalWon: worst.grossNotionalWon,
-      dailyTradingValueWon: worst.dailyTradingValueWon,
-      participationPct: worst.participationPct,
-      exAnte20dMedianAdvWon: worst.exAnte20dMedianAdvWon,
-      exAnte20dAdvParticipationPct: worst.exAnte20dAdvParticipationPct,
+      date: worstAgg.date,
+      code: worstAgg.code,
+      grossNotionalWon: worstAgg.allGrossNotionalWon,
+      dailyTradingValueWon: worstAgg.dailyTradingValueWon,
+      participationPct: worstPartPct,
+      exAnte20dMedianAdvWon: worstAgg.exAnte20dMedianAdvWon,
+      exAnte20dAdvParticipationPct: worstExAntePct,
     },
   };
 }

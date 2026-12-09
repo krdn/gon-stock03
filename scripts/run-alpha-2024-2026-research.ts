@@ -36,6 +36,7 @@ import {
   DEFAULT_REALISTIC_COST_CONFIG,
   evaluateFourYearScorecard,
   evaluateFrictionTaxAndCapacityMatrix,
+  evaluateRebalancePhaseSensitivity,
   evaluateSignalLagAudit,
   runExpandingWalkForwardOos,
   runPerturbationPlateauTest,
@@ -574,33 +575,33 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
               ),
               minEntry60dMedianAdvWonOverride: minAdvWon,
             });
-          }
 
-          const p2x: ZeroSnoopingMasterEtfMomentumParams = {
-            baseLookbackDays: 20,
-            trendSmaDays: sma,
-            topN,
-            rebalanceEveryDays: reb,
-            rolling60dMinAdvWon: minAdvWon,
-            tierScope: 'AB',
-            concentrateAvailableWinners: true,
-            allowLeverageAndInverse: true,
-            targetAnnualVolPct: 35,
-            useFastSmaProtectiveExit: true,
-          };
-          expAStructuralGrid2x.push({
-            paramId: `expA2x_adv${b}B_sma${sma}_top${topN}_reb${reb}`,
-            paramSummary: `adv>=${b}억, SMA=${sma}, topN=${topN}, reb=${reb}d, Vol35%`,
-            params: p2x,
-            strategy: buildZeroSnoopingMasterEtfMomentumStrategy(
-              `wf_expA2x_${b}_${sma}_${topN}_${reb}`,
-              `WF ExpA 2x`,
-              s3.allAssetsByCode,
-              s3.allMasterEtfCodes,
-              p2x,
-            ),
-            minEntry60dMedianAdvWonOverride: minAdvWon,
-          });
+            const p2x: ZeroSnoopingMasterEtfMomentumParams = {
+              baseLookbackDays: 20,
+              trendSmaDays: sma,
+              topN,
+              rebalanceEveryDays: reb,
+              rolling60dMinAdvWon: minAdvWon,
+              tierScope: 'AB',
+              concentrateAvailableWinners: true,
+              allowLeverageAndInverse: true,
+              targetAnnualVolPct: 35,
+              useFastSmaProtectiveExit: fastExit,
+            };
+            expAStructuralGrid2x.push({
+              paramId: `expA2x_adv${b}B_sma${sma}_top${topN}_reb${reb}_fx${fastExit ? 1 : 0}`,
+              paramSummary: `adv>=${b}억, SMA=${sma}, topN=${topN}, reb=${reb}d, Vol35%, fastExit=${fastExit}`,
+              params: p2x,
+              strategy: buildZeroSnoopingMasterEtfMomentumStrategy(
+                `wf_expA2x_${b}_${sma}_${topN}_${reb}_${fastExit ? 1 : 0}`,
+                `WF ExpA 2x`,
+                s3.allAssetsByCode,
+                s3.allMasterEtfCodes,
+                p2x,
+              ),
+              minEntry60dMedianAdvWonOverride: minAdvWon,
+            });
+          }
         }
       }
     }
@@ -979,14 +980,222 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
 
   const wfExpB = runExpandingWalkForwardOos({
     familyLabel:
-      '실험 B (2022 거래대금 상위 대형주+방어모드 · Top30/40×방어모드×SMA×topN×주기 72격자 구조적 WF OOS)',
+      '실험 B (2022 거래대금 상위 대형주+방어모드 · Top30/40×방어모드×SMA×topN×주기×Clenow게이트 96격자 연속 무리셋 구조적 WF OOS)',
     dataset: s3,
     eligibleCodes: hybrid5050Codes,
     candidates: expBStructuralGrid,
     costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
   });
+  const wfExpBComp38 = runExpandingWalkForwardOos({
+    familyLabel:
+      '실험 B (96격자 연속 무리셋 구조적 WF OOS · 일반계좌 종합과세 38.5% 기준)',
+    dataset: s3,
+    eligibleCodes: hybrid5050Codes,
+    candidates: expBStructuralGrid,
+    costAndTax: { ...DEFAULT_REALISTIC_COST_CONFIG, taxMode: 'general_comp_38_5' },
+  });
   process.stdout.write(
-    `  -> [구조적 WF OOS] ExpB (대형주+하이브리드): 2024=${fmtPct(wfExpB.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpB.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpB.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpB.stitchedOosCagrPct)}, MDD=${wfExpB.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpB.passes40PctAll3OosYears})\n`,
+    `  -> [구조적 연속 무리셋 WF OOS] ExpB (대형주+하이브리드): 2024=${fmtPct(wfExpB.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpB.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpB.stitchedOos2026Pct)} | 연속OOS CAGR=${fmtPct(wfExpB.stitchedOosCagrPct)} (38.5%세후=${fmtPct(wfExpBComp38.stitchedOosCagrPct)}, 연초리셋착시참고=${fmtPct(wfExpB.annualResetArtifactCagrPct)}), MDD=${wfExpB.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpB.passes40PctAll3OosYears})\n`,
+  );
+
+  // 2022 거래대금 유니버스 경계(Top 30 / Top 35 / Top 40 / Mean Top 40 / Top 45 #42 셀트리온헬스케어 포함 / All 46 메리츠 합병주 포함) 민감도
+  const stock2022PoolBoundarySensitivity = (
+    [
+      ['Top30_Median', '2022 중앙값 Top 30', s3.top30Stock2022MedianCodes],
+      ['Top35_Median', '2022 중앙값 Top 35', s3.top35Stock2022MedianCodes],
+      ['Top40_Median', '2022 중앙값 Top 40 (기준 B-5a)', s3.top40Stock2022MedianCodes],
+      ['Top40_Mean', '2022 일평균 Mean Top 40', s3.top40Stock2022MeanCodes],
+      ['Top45_Median', '2022 중앙값 Top 45 (#42 셀트리온헬스케어 포함)', s3.top45Stock2022MedianCodes],
+      ['All46_Frozen', '동결 46종 전체 (#85 메리츠화재·#86 메리츠증권 포함)', s3.allFrozenStock2022Codes],
+    ] as const
+  ).map(([poolId, poolLabel, poolCodes]) => {
+    const res = evalExpBConfig(
+      `expB5a_pool_${poolId}`,
+      `실험B-5a 유니버스경계 (${poolLabel})`,
+      poolCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+        requireDomesticIndexBullForStocks: true,
+      },
+    );
+    return {
+      poolId,
+      poolLabel,
+      stockCount: poolCodes.length,
+      return2023Pct: res.scorecard.return2023Pct,
+      return2024Pct: res.scorecard.continuous2024Pct,
+      return2025Pct: res.scorecard.continuous2025Pct,
+      return2026Pct: res.scorecard.continuous2026Pct,
+      cagr2024To2026Pct: res.scorecard.cagr2024To2026Pct,
+      mdd2024To2026Pct: res.scorecard.maxDrawdown2024To2026Pct,
+    };
+  });
+
+  // 주간(5거래일 offset 0..4) 및 격주(10거래일 offset 0..9) 리밸런싱 요일·위상 민감도 검증
+  const phaseExpA1B = evaluateRebalancePhaseSensitivity({
+    label: '실험 A-1B (KRX 마스터 1x >=20억 · 주간 5요일 offset 0..4)',
+    periodDays: 5,
+    dataset: s3,
+    eligibleCodes: s3.allMasterEtfCodes,
+    buildStrategyAtOffset: (offset) =>
+      buildZeroSnoopingMasterEtfMomentumStrategy(
+        `phase_expA1b_off${offset}`,
+        `ExpA-1B offset=${offset}`,
+        s3.allAssetsByCode,
+        s3.allMasterEtfCodes,
+        {
+          baseLookbackDays: 20,
+          trendSmaDays: 60,
+          topN: 2,
+          rebalanceEveryDays: 5,
+          rolling60dMinAdvWon: 2_000_000_000,
+          tierScope: 'AB',
+          allowLeverageAndInverse: false,
+          concentrateAvailableWinners: true,
+          rebalancePhaseOffset: offset,
+        },
+      ),
+  });
+
+  const phaseExpA2Adv30B = evaluateRebalancePhaseSensitivity({
+    label: '실험 A-2 (KRX 마스터 1x/2x Vol35% >=30억 · 주간 5요일 offset 0..4)',
+    periodDays: 5,
+    dataset: s3,
+    eligibleCodes: s3.allMasterEtfCodes,
+    costAndTax: { ...DEFAULT_REALISTIC_COST_CONFIG, minEntry60dMedianAdvWon: 3_000_000_000 },
+    buildStrategyAtOffset: (offset) =>
+      buildZeroSnoopingMasterEtfMomentumStrategy(
+        `phase_expA2_30B_off${offset}`,
+        `ExpA-2 >=30억 offset=${offset}`,
+        s3.allAssetsByCode,
+        s3.allMasterEtfCodes,
+        {
+          baseLookbackDays: 20,
+          trendSmaDays: 60,
+          topN: 2,
+          rebalanceEveryDays: 5,
+          rolling60dMinAdvWon: 3_000_000_000,
+          tierScope: 'AB',
+          allowLeverageAndInverse: true,
+          targetAnnualVolPct: 35,
+          concentrateAvailableWinners: true,
+          rebalancePhaseOffset: offset,
+        },
+      ),
+  });
+
+  const phaseExpB5a = evaluateRebalancePhaseSensitivity({
+    label: '실험 B-5a (Clenow 069500>SMA60 · 2022 Top40 비과세 대형주 · 주간 5요일 offset 0..4)',
+    periodDays: 5,
+    dataset: s3,
+    eligibleCodes: s3.top40Stock2022MedianCodes,
+    buildStrategyAtOffset: (offset) =>
+      buildZeroSnoopingLargeCapStockHybridStrategy(
+        `phase_expB5a_off${offset}`,
+        `ExpB-5a offset=${offset}`,
+        s3.allAssetsByCode,
+        s3.top40Stock2022MedianCodes,
+        s3.tierAMasterEtfCodes,
+        {
+          baseLookbackDays: 20,
+          trendSmaDays: 60,
+          topN: 4,
+          rebalanceEveryDays: 5,
+          rolling60dMinAdvWon: 2_000_000_000,
+          defensiveMode: 'cash_only',
+          concentrateAvailableWinners: false,
+          requireDomesticIndexBullForStocks: true,
+          rebalancePhaseOffset: offset,
+        },
+      ),
+  });
+
+  const phaseExpAB5050 = evaluateRebalancePhaseSensitivity({
+    label: '실험 AB-50:50 (50% B-5a 대형주 + 50% A-1B 마스터 ETF · 주간 5요일 offset 0..4)',
+    periodDays: 5,
+    dataset: s3,
+    eligibleCodes: hybrid5050Codes,
+    buildStrategyAtOffset: (offset) =>
+      buildFixedIsolatedTwoSleeveStrategy({
+        id: `phase_expAB_off${offset}`,
+        label: `ExpAB-50:50 offset=${offset}`,
+        axis: 'expB_stock_hybrid',
+        tierScope: 'STOCK_HYBRID',
+        allowsLeverageAndInverse: false,
+        sleeveA: buildZeroSnoopingLargeCapStockHybridStrategy(
+          `phase_ab_stk_${offset}`,
+          `B5a off=${offset}`,
+          s3.allAssetsByCode,
+          s3.top40Stock2022MedianCodes,
+          s3.tierAMasterEtfCodes,
+          {
+            baseLookbackDays: 20,
+            trendSmaDays: 60,
+            topN: 4,
+            rebalanceEveryDays: 5,
+            rolling60dMinAdvWon: 2_000_000_000,
+            defensiveMode: 'cash_only',
+            concentrateAvailableWinners: false,
+            requireDomesticIndexBullForStocks: true,
+            rebalancePhaseOffset: offset,
+          },
+        ),
+        sleeveB: buildZeroSnoopingMasterEtfMomentumStrategy(
+          `phase_ab_etf_${offset}`,
+          `A1B off=${offset}`,
+          s3.allAssetsByCode,
+          s3.allMasterEtfCodes,
+          {
+            baseLookbackDays: 20,
+            trendSmaDays: 60,
+            topN: 2,
+            rebalanceEveryDays: 5,
+            rolling60dMinAdvWon: 2_000_000_000,
+            tierScope: 'AB',
+            allowLeverageAndInverse: false,
+            concentrateAvailableWinners: true,
+            rebalancePhaseOffset: offset,
+          },
+        ),
+        weightA: 0.5,
+        weightB: 0.5,
+      }),
+  });
+
+  const phaseWfExpBSelected = evaluateRebalancePhaseSensitivity({
+    label: '실험 B WF 선택 전략 (Top40, joint_competition, SMA=60, topN=3, 격주 10일 offset 0..9, clenowIndexGate=false)',
+    periodDays: 10,
+    dataset: s3,
+    eligibleCodes: hybrid5050Codes,
+    buildStrategyAtOffset: (offset) =>
+      buildZeroSnoopingLargeCapStockHybridStrategy(
+        `phase_wfExpB_off${offset}`,
+        `WF ExpB Selected offset=${offset}`,
+        s3.allAssetsByCode,
+        s3.top40Stock2022MedianCodes,
+        s3.tierAMasterEtfCodes,
+        {
+          baseLookbackDays: 20,
+          trendSmaDays: 60,
+          topN: 3,
+          rebalanceEveryDays: 10,
+          rolling60dMinAdvWon: 2_000_000_000,
+          defensiveMode: 'joint_competition',
+          concentrateAvailableWinners: false,
+          requireDomesticIndexBullForStocks: false,
+          rebalancePhaseOffset: offset,
+        },
+      ),
+  });
+
+  process.stdout.write(
+    `  -> [리밸런싱 요일/위상 중앙값] ExpB-5a=${fmtPct(phaseExpB5a.medianCagrPct)} (${fmtPct(phaseExpB5a.minCagrPct)}~${fmtPct(phaseExpB5a.maxCagrPct)}) | ExpA-1B=${fmtPct(phaseExpA1B.medianCagrPct)} (${fmtPct(phaseExpA1B.minCagrPct)}~${fmtPct(phaseExpA1B.maxCagrPct)}) | ExpA-2(>=30억)=${fmtPct(phaseExpA2Adv30B.medianCagrPct)} | ExpAB-50:50=${fmtPct(phaseExpAB5050.medianCagrPct)} (${fmtPct(phaseExpAB5050.minCagrPct)}~${fmtPct(phaseExpAB5050.maxCagrPct)}) | WF ExpB(10위상)=${fmtPct(phaseWfExpBSelected.medianCagrPct)} (${fmtPct(phaseWfExpBSelected.minCagrPct)}~${fmtPct(phaseWfExpBSelected.maxCagrPct)})\n`,
   );
 
   // ===========================================================================
@@ -1206,6 +1415,13 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
     strategy: expA2Sweep2x[1].strat,
     eligibleCodes: s3.allMasterEtfCodes,
     minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+  const taxMatrixExpA2Adv30B = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: expA2Sweep2x[2].strat,
+    eligibleCodes: s3.allMasterEtfCodes,
+    minEntry60dMedianAdvWon: 3_000_000_000,
     enforceAdvCapacityCap: true,
   });
   const taxMatrixExpB1b = evaluateFrictionTaxAndCapacityMatrix({
@@ -1433,14 +1649,18 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
       structuralWalkForward2x: wfExpA2x,
       perturbationPlateau1xAdv20B: plateauExpA,
       perturbationPlateau2xAdv20B: plateauExpA2,
+      rebalancePhase5Day1xAdv20B: phaseExpA1B,
+      rebalancePhase5Day2xAdv30B: phaseExpA2Adv30B,
       frictionAnd5TaxMatrix1xAdv20B: taxMatrixExpA1B,
       frictionAnd5TaxMatrix2xAdv20B: taxMatrixExpA2,
+      frictionAnd5TaxMatrix2xAdv30B: taxMatrixExpA2Adv30B,
     },
     experimentB_ZeroTax2022LargeCapStocksAndHybrid: {
       benchmarks: {
         kodex200BuyAndHold: bh069500,
         top40Stocks2022EqualWeightMonthly: ewTop40Stocks,
       },
+      stock2022PoolBoundarySensitivity,
       variants: expBVariants.map((v) => ({
         scorecard: v.scorecard,
         signalLag: v.lag,
@@ -1451,6 +1671,10 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
         signalLag: hybrid5050Lag,
       },
       structuralWalkForward72Grid: wfExpB,
+      structuralWalkForward96GridComp38_5: wfExpBComp38,
+      rebalancePhase5DayExpB5a: phaseExpB5a,
+      rebalancePhase5DayExpAB5050: phaseExpAB5050,
+      rebalancePhase10DayWfExpBSelected: phaseWfExpBSelected,
       perturbationPlateauPureStockTop4: plateauExpB,
       perturbationPlateauHybrid5050: plateauExpAB,
       frictionAnd5TaxMatrixPureStockTop4: taxMatrixExpB1b,

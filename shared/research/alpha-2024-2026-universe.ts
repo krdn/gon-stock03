@@ -270,7 +270,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'KODEX 골드선물(H)',
     tier: 'A',
     role: 'gold_1x',
-    duplicateBenchmarkGroup: 'GOLD_FUTURES_H',
+    duplicateBenchmarkGroup: 'GOLD_HEDGED_1X',
     leveragePairFamily: null,
     leverageMultiple: 1,
     taxCategory: 'dividend_income_15_4',
@@ -281,7 +281,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'ACE KRX금현물',
     tier: 'A',
     role: 'gold_1x',
-    duplicateBenchmarkGroup: 'GOLD_SPOT_KRW',
+    duplicateBenchmarkGroup: 'GOLD_SPOT_UNHEDGED_1X',
     leveragePairFamily: null,
     leverageMultiple: 1,
     taxCategory: 'dividend_income_15_4',
@@ -292,8 +292,8 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'KIWOOM 국고채10년',
     tier: 'A',
     role: 'bond_1x',
-    duplicateBenchmarkGroup: 'KR_BOND_10Y',
-    leveragePairFamily: null,
+    duplicateBenchmarkGroup: 'KR_BOND10Y_1X',
+    leveragePairFamily: 'KR_BOND10Y_LONG',
     leverageMultiple: 1,
     taxCategory: 'dividend_income_15_4',
     assetClassLabel: '국내 국고채 10년 1x',
@@ -303,7 +303,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'TIGER 미국채10년선물',
     tier: 'A',
     role: 'bond_1x',
-    duplicateBenchmarkGroup: 'US_BOND_10Y',
+    duplicateBenchmarkGroup: 'US_BOND10Y_1X',
     leveragePairFamily: null,
     leverageMultiple: 1,
     taxCategory: 'dividend_income_15_4',
@@ -319,7 +319,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     tier: 'B',
     role: 'equity_long_1x',
     duplicateBenchmarkGroup: 'SECTOR_KR_SEMI',
-    leveragePairFamily: null,
+    leveragePairFamily: 'SECTOR_KR_SEMI_LONG',
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
     assetClassLabel: '국내 섹터 · 반도체',
@@ -330,7 +330,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     tier: 'B',
     role: 'equity_long_1x',
     duplicateBenchmarkGroup: 'SECTOR_KR_SEMI',
-    leveragePairFamily: null,
+    leveragePairFamily: 'SECTOR_KR_SEMI_LONG',
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
     assetClassLabel: '국내 섹터 · 반도체TOP10',
@@ -341,7 +341,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     tier: 'B',
     role: 'equity_long_1x',
     duplicateBenchmarkGroup: 'SECTOR_KR_BATTERY',
-    leveragePairFamily: null,
+    leveragePairFamily: 'SECTOR_KR_BATTERY_LONG',
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
     assetClassLabel: '국내 섹터 · 2차전지',
@@ -352,7 +352,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     tier: 'B',
     role: 'equity_long_1x',
     duplicateBenchmarkGroup: 'SECTOR_KR_BATTERY',
-    leveragePairFamily: null,
+    leveragePairFamily: 'SECTOR_KR_BATTERY_LONG',
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
     assetClassLabel: '국내 섹터 · 2차전지테마',
@@ -428,7 +428,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'TIGER 200 중공업',
     tier: 'B',
     role: 'equity_long_1x',
-    duplicateBenchmarkGroup: 'SECTOR_KR_HEAVY_IND',
+    duplicateBenchmarkGroup: 'SECTOR_KR_HEAVY_SHIP',
     leveragePairFamily: null,
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
@@ -472,7 +472,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'KODEX 건설',
     tier: 'B',
     role: 'equity_long_1x',
-    duplicateBenchmarkGroup: 'SECTOR_KR_CONSTRUCTION',
+    duplicateBenchmarkGroup: 'SECTOR_KR_CONSTRUCT',
     leveragePairFamily: null,
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
@@ -505,11 +505,11 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'KODEX IT',
     tier: 'B',
     role: 'equity_long_1x',
-    duplicateBenchmarkGroup: 'SECTOR_KR_IT',
-    leveragePairFamily: null,
+    duplicateBenchmarkGroup: 'SECTOR_KR_SEMI',
+    leveragePairFamily: 'SECTOR_KR_SEMI_LONG',
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
-    assetClassLabel: '국내 섹터 · IT',
+    assetClassLabel: '국내 섹터 · 반도체/IT',
   },
   {
     code: '266390',
@@ -560,7 +560,7 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'PLUS 고배당주',
     tier: 'B',
     role: 'equity_long_1x',
-    duplicateBenchmarkGroup: 'SECTOR_KR_HIGH_DIV',
+    duplicateBenchmarkGroup: 'SECTOR_KR_DIVIDEND',
     leveragePairFamily: null,
     leverageMultiple: 1,
     taxCategory: 'kr_equity_exempt',
@@ -571,8 +571,8 @@ export const ALPHA_2024_2026_CANDIDATE_SPECS: readonly AlphaUniverseCandidateSpe
     expectedName: 'TIGER 미국필라델피아반도체나스닥',
     tier: 'B',
     role: 'equity_long_1x',
-    duplicateBenchmarkGroup: 'SECTOR_US_PHLX_SEMI',
-    leveragePairFamily: null,
+    duplicateBenchmarkGroup: 'SECTOR_US_SEMI',
+    leveragePairFamily: 'SECTOR_US_SEMI_LONG',
     leverageMultiple: 1,
     taxCategory: 'dividend_income_15_4',
     assetClassLabel: '글로벌 섹터 · 미국반도체',
@@ -749,6 +749,14 @@ export function classifyKrxEtfFromMaster(
       leverageMultiple === -2 ? 'USD_FX_INV2X' : `USD_FX_${multSuffix}`;
     leveragePairFamily = leverageMultiple > 0 ? 'USD_FX_LONG' : null;
     assetClassLabel = `미국달러선물 ${leverageMultiple}x`;
+  } else if (isOtherFx) {
+    if (/엔선물/i.test(trimmed)) {
+      duplicateBenchmarkGroup = `FX_JPY_${multSuffix}`;
+      assetClassLabel = `통화 · 일본엔선물 ${leverageMultiple}x`;
+    } else {
+      duplicateBenchmarkGroup = `FX_EUR_${multSuffix}`;
+      assetClassLabel = `통화 · 유로선물 ${leverageMultiple}x`;
+    }
   } else if (isGold) {
     tier = 'A';
     duplicateBenchmarkGroup = /\(H\)|선물\(H\)/i.test(trimmed)
@@ -815,11 +823,14 @@ export function classifyKrxEtfFromMaster(
   } else if (/(미국배당다우존스|S&P500배당|미국다우존스)/i.test(trimmed)) {
     duplicateBenchmarkGroup = 'SECTOR_US_DIVIDEND_DOW';
     assetClassLabel = '글로벌 섹터 · 미국배당/다우';
-  } else if (!isForeign && /(반도체|200\s*IT|200IT|IT플러스)/i.test(trimmed)) {
+  } else if (!isForeign && /(반도체|200\s*IT|200IT|IT플러스|(?:\s|^)IT(?:\s|$))/i.test(trimmed)) {
     duplicateBenchmarkGroup =
       leverageMultiple === 1 ? 'SECTOR_KR_SEMI' : `SECTOR_KR_SEMI_${multSuffix}`;
     leveragePairFamily = leverageMultiple > 0 ? 'SECTOR_KR_SEMI_LONG' : null;
     assetClassLabel = `국내 섹터 · 반도체/IT ${leverageMultiple}x`;
+  } else if (!isForeign && /(콘텐츠|컨텐츠|미디어)/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_MEDIA';
+    assetClassLabel = '국내 섹터 · 미디어/콘텐츠';
   } else if (!isForeign && /2차전지/i.test(trimmed)) {
     duplicateBenchmarkGroup =
       leverageMultiple === 1 ? 'SECTOR_KR_BATTERY' : `SECTOR_KR_BATTERY_${multSuffix}`;
