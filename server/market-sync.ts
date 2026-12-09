@@ -136,6 +136,10 @@ export class MarketDataSync {
           if (this.activeJob === job) this.activeJob = null;
           return;
         }
+        if (run.status === 'running') {
+          run.status = run.succeededSymbols ? 'partial' : 'failed';
+          run.reasonCode ??= 'COLLECTION_INCOMPLETE';
+        }
         run.finishedAt = new Date().toISOString();
         this.persistFinished();
         if (this.activeJob === job) this.activeJob = null;
