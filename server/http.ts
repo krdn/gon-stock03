@@ -48,6 +48,8 @@ import { AccountLeaseConflictError, AccountLeaseLostError } from './account-leas
 import { AutopilotHttpError, PaperAutopilot } from './autopilot/service.ts';
 import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
 import { P0AlertNotifier } from './notifier.ts';
+import { MacroQueryValidationError } from '../shared/macro-history.ts';
+import { MacroHistoryService } from './macro-history.ts';
 
 const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
   missing: 'KIS 모의 설정 미주입',
@@ -261,6 +263,7 @@ export function makeServer(
   checkInstrument?: () => void,
   researchOptions?: ResearchMountOptions,
   alertNotifier?: P0AlertNotifier,
+  macroHistoryService?: MacroHistoryService,
 ) {
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
   let research: ResearchMountHandle;
@@ -287,6 +290,7 @@ export function makeServer(
   );
   paper.setEnvExchangeNotice(market.envNotice);
   const morningNow = realtimeOptions?.now ?? (() => Date.now());
+  const macroHistory = macroHistoryService ?? new MacroHistoryService({ now: morningNow });
   const startupDay = seoulDay(morningNow());
   const startupNotice = paper.isDedicatedRun()
     ? (paper.effectiveNoticeFor(startupDay) ?? paper.pinnedRunNotice())
@@ -917,6 +921,30 @@ export function makeServer(
       if (path.startsWith('/api/data/daily/') && req.method === 'GET') {
         const id = idInput.parse({ id: path.slice('/api/data/daily/'.length) }).id;
         const run = store.dailyRun(id); json(res, run ? 200 : 404, run ? { run, bars: store.dailyBars(id) } : { error: '수집 ID를 찾지 못했습니다.' }); return;
+      }
+      if (path === '/api/data/macro-series') {
+        if (req.method !== 'GET') {
+          json(res, 405, { error: '허용하지 않는 요청 방식입니다.' });
+          return;
+        }
+        try {
+          const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
+          const rawSearch = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : '';
+          if (rawSearch.length === 0 || rawSearch.split('&').some(seg => seg.length === 0)) {
+            throw new MacroQueryValidationError(
+              '조회 시작일(from)과 종료일(to)을 YYYYMMDD 형식으로 정확히 지정하세요.',
+            );
+          }
+          const macroPayload = await macroHistory.queryFromSearchParams(parsedUrl.searchParams);
+          json(res, 200, macroPayload);
+        } catch (macroErr) {
+          if (macroErr instanceof MacroQueryValidationError) {
+            json(res, 400, { error: macroErr.message, code: macroErr.code });
+            return;
+          }
+          json(res, 500, { error: '외부 매크로 시리즈 조회 처리 중 내부 오류가 발생했습니다.' });
+        }
+        return;
       }
       if (path === '/api/backtest/experiments' && req.method === 'GET') { json(res, 200, { experiments: store.experiments() }); return; }
       if (path.startsWith('/api/backtest/experiments/') && req.method === 'GET') {
@@ -1586,6 +1614,13 @@ export function makeServer(
         market.close();
       } catch (err) {
         errors.push(`market.close failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        macroHistory.close();
+      } catch (err) {
+        errors.push(
+          `macroHistory.close failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
       try {
         autopilot.close({ deferLeaseRelease: true });

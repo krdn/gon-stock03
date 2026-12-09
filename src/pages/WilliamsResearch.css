@@ -7,6 +7,13 @@
   max-width: 100%;
 }
 
+.wr-mode-tabpanel {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .wr-panel {
   background: #fff;
   border: 1px solid var(--line);
@@ -46,6 +53,228 @@
   color: var(--teal);
   margin-bottom: 4px;
   text-transform: uppercase;
+}
+
+/* 상단 연구 모드 전환 탭 (① 기본 무조건 돌파 분석 / ② 장전 사전정보 조건부 알파 실험실) */
+.wr-mode-switcher {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  background: #f3f7f9;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px;
+  min-width: 0;
+}
+
+.wr-mode-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 12px 15px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #3f5562;
+  text-align: left;
+  min-height: 54px;
+  min-width: 0;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.wr-mode-tab:hover {
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.wr-mode-tab.active {
+  background: #fff;
+  border-color: var(--teal);
+  color: #075e52;
+  box-shadow: 0 1px 3px rgba(16, 40, 52, 0.07);
+}
+
+.wr-mode-tab-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.wr-mode-tab-sub {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* 장전 조건부 알파 실험실 전용 컨트롤·상태·판정·6단계 카드 */
+.wr-exante-status-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+  padding: 12px;
+  background: #f7fafb;
+  border: 1px solid #e3ecee;
+  border-radius: 8px;
+}
+
+.wr-source-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  background: #fff;
+  border: 1px solid #dce5ea;
+  border-radius: 7px;
+  min-width: 0;
+}
+
+.wr-source-pill.ready {
+  border-color: #9fd3c1;
+  background: #f3fbf8;
+}
+
+.wr-source-pill.partial {
+  border-color: #e6cc99;
+  background: #fffaf0;
+}
+
+.wr-source-pill-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1f333e;
+}
+
+.wr-source-pill small {
+  font-size: 10px;
+  color: #556a76;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.wr-exante-controls-grid {
+  display: grid;
+  grid-template-columns: minmax(240px, 2fr) minmax(180px, 1fr) minmax(180px, 1fr);
+  gap: 12px;
+  margin-top: 14px;
+  padding: 14px;
+  background: #f5faf8;
+  border: 1px solid #cfe4dc;
+  border-radius: 8px;
+  align-items: end;
+}
+
+.wr-toggle-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  background: #fff;
+  border: 1px solid #cfe0da;
+  border-radius: 6px;
+  min-height: 40px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1e333e;
+  cursor: pointer;
+}
+
+.wr-toggle-check input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: #087d72;
+}
+
+.wr-verdict-banner.tone-alpha_confirmed {
+  background: #eef8f4;
+  border-color: #9fd3c1;
+}
+
+.wr-verdict-banner.tone-defensive_only {
+  background: #f1f6fb;
+  border-color: #bdd3ea;
+}
+
+.wr-verdict-banner.tone-rejected_keep_baseline {
+  background: #fff9ec;
+  border-color: #ebd6a7;
+}
+
+.wr-judgment-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.wr-judgment-grid.combined-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 0;
+}
+
+.wr-judgment-card {
+  border: 1px solid #dde6eb;
+  border-radius: 9px;
+  padding: 14px;
+  background: #fbfcfd;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wr-judgment-card.adopt_both {
+  background: #eff9f5;
+  border-color: #9ed2c0;
+}
+
+.wr-judgment-card.adopt_defensive {
+  background: #f2f7fc;
+  border-color: #b7d0ea;
+}
+
+.wr-judgment-card.reject_noise {
+  background: #fffaf2;
+  border-color: #e7d2a8;
+}
+
+.wr-judgment-card h3 {
+  font-size: 12px;
+  font-weight: 700;
+  color: #1c303b;
+  line-height: 1.4;
+}
+
+.wr-judgment-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: #344a56;
+  font-variant-numeric: tabular-nums;
+}
+
+.wr-judgment-rationale {
+  font-size: 11px;
+  color: #485e6a;
+  line-height: 1.55;
+  margin-top: auto;
+  overflow-wrap: anywhere;
+}
+
+.wr-exante-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
 }
 
 /* 섹션 1: 제어판 */
@@ -716,6 +945,14 @@
   .wr-cards-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .wr-exante-status-strip,
+  .wr-exante-steps-grid,
+  .wr-judgment-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wr-exante-controls-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .wr-sens-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -728,10 +965,19 @@
   .wr-verdict-banner {
     padding: 15px;
   }
+  .wr-mode-switcher,
   .wr-target-grid,
   .wr-cards-grid,
-  .wr-sens-summary {
+  .wr-sens-summary,
+  .wr-exante-status-strip,
+  .wr-exante-controls-grid,
+  .wr-exante-steps-grid,
+  .wr-judgment-grid,
+  .wr-judgment-grid.combined-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .wr-mode-tab {
+    min-height: 48px;
   }
   .wr-param-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
